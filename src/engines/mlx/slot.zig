@@ -82,7 +82,8 @@ pub const Slot = struct {
     restored_entry: u64 = 0,
     skip_prefix_cache: bool = false,
     /// What the request changes about the model's state (`ModuleBinding.variant`; a directional ablation's key): a
-    /// module-owned cache keys its entries by it, the KV prefix cache is neither read nor written.
+    /// module-owned cache keys its entries by it, the KV prefix cache is neither read nor written. A `shared` ablation
+    /// adds nothing to it (`ablation.cacheVariant`).
     cache_variant: u64 = 0,
     /// Set while the slot is prefilled at another prefill's chunk boundary: the most uncached tokens it
     /// may forward there. A restore that covers less than the pre-filter peeked hands the request back.
