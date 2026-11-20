@@ -247,10 +247,13 @@ pub const Engine = extern struct {
     // ── a host_gpu_thread engine's memory side
     admission: ?*const Admission = null,
 
-    // ── appended: the host reads each by size (`contextFor`)
+    // ── appended: the host reads each by size
     /// The context `o` would open, prompt + reply, before any open: pure, no GPU, no memory read (`o.context` 0 =
     /// the engine's own). Null = known only once it opens.
     context_for: ?*const fn (o: *const Open, out: *u32) callconv(.c) Verdict = null,
+    /// The atom a host-rendered template writes for an image, borrowed until close. An engine that expands
+    /// its own image atoms declares `Caps.images` and provides this hook, `tokenize` and `token_bytes`.
+    image_placeholder: ?*const fn (e: *anyopaque) callconv(.c) Str = null,
 
     /// The smallest table this host takes: an engine built before the appended members.
     pub const min_size: u32 = @offsetOf(Engine, "context_for");
@@ -259,6 +262,13 @@ pub const Engine = extern struct {
     pub fn contextFor(t: *const Engine) ?*const fn (o: *const Open, out: *u32) callconv(.c) Verdict {
         if (t.size < @offsetOf(Engine, "context_for") + @sizeOf(usize)) return null;
         return t.context_for;
+    }
+
+    /// An empty atom means the opened engine did not announce one.
+    pub fn imagePlaceholder(t: *const Engine, e: *anyopaque) Str {
+        if (t.size < @offsetOf(Engine, "image_placeholder") + @sizeOf(usize)) return .{};
+        const placeholder = t.image_placeholder orelse return .{};
+        return placeholder(e);
     }
 };
 
@@ -398,7 +408,7 @@ test "engine abi: extern layouts are pinned (64-bit)" {
     try expectLayout(Memory, 32, .{ .size = 0, .active = 8, .cache = 16, .peak = 24 });
     try expectLayout(Admission, 48, .{ .size = 0, .context = 8, .pin_context = 16, .max_safe_context = 24, .cache_budget = 32, .admit = 40 });
     try expectLayout(Bill, 48, .{ .size = 0, .needed = 8, .available = 16, .evictable = 24, .reclaimable = 32, .chunk = 40 });
-    try expectLayout(Engine, 168, .{ .size = 0, .version = 4, .probe = 8, .load_bytes = 16, .open = 24, .close = 32, .submit = 40, .cancel = 48, .step = 56, .status = 64, .memory = 72, .report_json = 80, .trim = 88, .media_rows = 96, .embed = 104, .decide = 112, .tokenize = 120, .token_bytes = 128, .chat_template = 136, .render = 144, .admission = 152, .context_for = 160 });
+    try expectLayout(Engine, 176, .{ .size = 0, .version = 4, .probe = 8, .load_bytes = 16, .open = 24, .close = 32, .submit = 40, .cancel = 48, .step = 56, .status = 64, .memory = 72, .report_json = 80, .trim = 88, .media_rows = 96, .embed = 104, .decide = 112, .tokenize = 120, .token_bytes = 128, .chat_template = 136, .render = 144, .admission = 152, .context_for = 160, .image_placeholder = 168 });
     try testing.expectEqual(@as(u32, 160), Engine.min_size);
 }
 

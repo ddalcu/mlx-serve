@@ -36,6 +36,8 @@ pub fn loadGguf(sch: *Scheduler, params: anytype, route: GgufRoute) !void {
             .dspark = params.ds4_dspark,
             .ssd_streaming = params.ds4_ssd_streaming,
             .prefill_chunk = generate_mod.explicitPrefillChunkU32(),
+            .vision = scheduler_mod.coldLoadVision(true),
+            .prefix_cache_disk_bytes = params.prefix_cache_disk_bytes,
         }, .{}),
         else => try std.json.Stringify.valueAlloc(sch.allocator, params.llama, .{}),
     };
@@ -244,6 +246,7 @@ fn install(sch: *Scheduler, params: anytype, s: *Served, drafter_path: []const u
     entry.releaseRetainedCpuState();
     entry.config = params.config;
     entry.tokenizer = params.tok;
+    if (s.imagePlaceholder()) |atom| params.chat_config.image_placeholder = atom;
     entry.chat_config = params.chat_config;
     entry.weights = null;
     entry.transformer = null;

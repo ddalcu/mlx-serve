@@ -936,6 +936,9 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
             }
         }
 
+        // One ds4 engine per process: an idle resident ds4 model goes first, a busy one refuses this load.
+        entry.ds4_route = if (owned.gguf) |g| g.engine == .ds4 else false;
+
         // Claim the slot.
         std.debug.assert(self.registry.tryBeginLoadLocked(entry));
         // From the claim: while victims unload or the queue waits, not the last load's numbers.
@@ -959,7 +962,12 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
         // (multi-victim). On failure — every other resident model is pinned
         // by an in-flight request — roll back and surface a 503 instead of
         // loading anyway and crashing.
-        const n = self.registry.planEvictionsAfterUnloadsLocked(entry.id, &victims_buf, mlxActiveBytes) orelse {
+        const plan = self.registry.planEvictionsAfterUnloadsLocked(entry, &victims_buf, mlxActiveBytes) catch |err| {
+            self.registry.markUnloadedLocked(entry);
+            self.registry.mutex.unlock(self.io);
+            return err;
+        };
+        const n = plan orelse {
             // Name the numbers. A refusal that logs NOTHING sends the user
             // hunting for a concurrent request that does not exist: on an
             // idle server the cause is always the static cap (#126), and
