@@ -21,7 +21,10 @@ Set-Location $Root
 
 # MSVC's environment is only needed when staging MLX or reading llama DLL exports (warm hits skip it).
 $mlxReady = (Test-Path "lib\mlx-win\bin\mlx.dll") -and (Test-Path "lib\mlx-win\.version")
-$llamaReady = (Test-Path "lib\llama-win\lib\llama.lib") -and (Test-Path "lib\llama-win\include\llama.h") -and (Test-Path "lib\llama-win\.version")
+$llamaReady = (Test-Path "lib\llama-win\lib\llama.lib") -and (Test-Path "lib\llama-win\lib\mtmd.lib") `
+    -and (Test-Path "lib\llama-win\bin\mtmd.dll") `
+    -and (Test-Path "lib\llama-win\include\llama.h") -and (Test-Path "lib\llama-win\include\mtmd.h") `
+    -and (Test-Path "lib\llama-win\include\mtmd-helper.h") -and (Test-Path "lib\llama-win\.version")
 if (-not ($mlxReady -and $llamaReady)) { Import-MsvcEnv }
 $gitBash = Get-GitBash
 function Bash($script) {
@@ -52,7 +55,7 @@ New-Item -ItemType Directory -Force $pkg | Out-Null
 Copy-Item zig-out\bin\mlx-serve.exe, lib\mlx-win\bin\*.dll, LICENSE, LICENSE-APACHE-2.0, NOTICE $pkg
 if (-not $NoZip) { Copy-Item -Recurse lib\mlx-win\include "$pkg\include" }
 $llama = "lib\llama-win\bin"
-Copy-Item "$llama\llama.dll", "$llama\ggml.dll", "$llama\ggml-base.dll", "$llama\ggml-cuda.dll", "$llama\ggml-cpu-*.dll", "$llama\libomp.dll" $pkg
+Copy-Item "$llama\llama.dll", "$llama\mtmd.dll", "$llama\ggml.dll", "$llama\ggml-base.dll", "$llama\ggml-cuda.dll", "$llama\ggml-cpu-*.dll", "$llama\libomp.dll" $pkg
 if ($NoZip) { Write-Host "== built $pkg"; exit 0 }
 Compress-Archive -Force -Path "$pkg\*" -DestinationPath "$pkg.zip"
 Write-Host "== built $pkg.zip"
