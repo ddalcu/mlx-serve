@@ -1393,16 +1393,16 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
         _ = mlx.mlx_array_free(mrope_pos);
     };
     if (xfm.config.plugin) |pb| {
-        if (pb.parsed.mrope.hy4_layout and ctx.mrope_pos != null and rows > 1) {
-        const total = ctx.mrope_total;
-        const rr: usize = rows;
-        if (base + rr <= total) {
-            const buf = try xfm.allocator.alloc(i32, 3 * rr);
-            defer xfm.allocator.free(buf);
-            for (0..3) |ax| @memcpy(buf[ax * rr ..][0..rr], ctx.mrope_pos.?[ax * total + base ..][0..rr]);
-            mrope_pos = mlx.mlx_array_new_data(buf.ptr, &[_]c_int{ 3, @intCast(rows) }, 2, .int32);
-            mrope_pos_owned = true;
-        }
+        if (pb.parsed.mrope.mrope_newline_rows and ctx.mrope_pos != null and rows > 1) {
+            const total = ctx.mrope_total;
+            const rr: usize = rows;
+            if (base + rr <= total) {
+                const buf = try xfm.allocator.alloc(i32, 3 * rr);
+                defer xfm.allocator.free(buf);
+                for (0..3) |ax| @memcpy(buf[ax * rr ..][0..rr], ctx.mrope_pos.?[ax * total + base ..][0..rr]);
+                mrope_pos = mlx.mlx_array_new_data(buf.ptr, &[_]c_int{ 3, @intCast(rows) }, 2, .int32);
+                mrope_pos_owned = true;
+            }
         }
     }
     // A capturing forward leaves each recurrent row's state for the partial-accept rollback (`Ctx.capture_spec`).
