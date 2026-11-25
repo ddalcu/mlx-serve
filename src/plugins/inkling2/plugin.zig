@@ -23,6 +23,7 @@ const dflash2 = @import("dflash2.zig");
 const kv = @import("../../sdk/bases/kv.zig");
 const rounds = @import("../../sdk/spec/rounds.zig");
 const sdk_bill = @import("../../sdk/bill/prefill.zig");
+const mlxAllocBytes = @import("../../sdk/bill/alloc.zig").mlxAllocBytes;
 const sdk_host = @import("../../sdk/host.zig");
 pub const config = @import("config.zig");
 
@@ -1348,8 +1349,8 @@ fn stepGroup(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) !abi.V
 
 /// The request's rates (`BillFlags.prices_request`): a global visit keeps each row's K and V, the drafter's full
 /// layers their context row; a local visit keeps its ring (`Config.ring`; every row without one); every visit its
-/// conv window, `sconv_kernel - 1` f32 rows of the k, v, attention and MLP convs; one forward's working set from the
-/// trunk and its routed experts.
+/// conv window, `sconv_kernel - 1` f32 rows of the k, v, attention and MLP convs in one buffer (at MLX's allocation
+/// size); one forward's working set from the trunk and its routed experts.
 fn bill(p: *const abi.Parsed, shape: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
     const c = config.of(p);
     const row: u64 = @as(u64, c.kvDim()) * 2 * 2;
@@ -1363,7 +1364,7 @@ fn bill(p: *const abi.Parsed, shape: *const abi.Shape, out: *abi.Bill) callconv(
     out.* = .{
         .kv_per_token = sdk_bill.kvBytesPerTokenAtBits(global * row, bits) + config.draftStatePerToken(p),
         .fixed_slot_bytes = sdk_bill.kvBytesPerTokenAtBits(local * row, bits),
-        .ssm_checkpoint = @as(u64, c.visits()) * conv,
+        .ssm_checkpoint = @as(u64, c.visits()) * mlxAllocBytes(conv),
         .prefill_score_width = c.head_dim,
         .prefill_bytes = &prefillBytes,
         .flags = .{ .prices_request = true },
@@ -2377,7 +2378,8 @@ test "inkling2 bill: the fixture's 16 visits price their global rows, their loca
     try std.testing.expectEqual(@as(u64, 5 * 128), got.kv_per_token);
     // The 11 local visits keep a ring of those rows.
     try std.testing.expectEqual(@as(u64, 11 * 128), got.fixed_slot_bytes);
-    // 16 visits x 3 rows x (k 32 + v 32 + attention 64 + MLP 64 columns) x f32: the engine billed none.
+    // 16 visits x 3 rows x (k 32 + v 32 + attention 64 + MLP 64 columns) x f32, a buffer under a page each: the engine
+    // billed none.
     try std.testing.expectEqual(@as(u64, 16 * 3 * 192 * 4), got.ssm_checkpoint);
     try std.testing.expectEqual(@as(u64, 0), got.state_per_token);
 }

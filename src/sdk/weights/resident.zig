@@ -191,6 +191,37 @@ pub fn freeShardSet(set: *std.StringHashMapUnmanaged(void)) void {
     set.deinit(std.heap.page_allocator);
 }
 
+/// The safetensors bytes `model_dir`'s index names (every `*.safetensors` when it has no usable index): the `shards` a
+/// plugin's `WeightHooks.resident_bytes` prices from. 0 when the directory can't be read. A stray shard beside the
+/// indexed ones (issue #274) is dead weight and not counted; symlinked weights count (an HF hub-cache snapshot is all
+/// symlinks).
+pub fn shardBytes(io: std.Io, model_dir: []const u8) u64 {
+    var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{ .iterate = true }) catch return 0;
+    defer dir.close(io);
+    var referenced = indexShardSet(io, dir);
+    defer if (referenced) |*r| freeShardSet(r);
+    var it = dir.iterate();
+    var total: u64 = 0;
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .file and entry.kind != .sym_link) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
+        if (referenced) |r| if (!r.contains(entry.name)) continue;
+        const st = dir.statFile(io, entry.name, .{}) catch continue;
+        if (st.kind != .file) continue;
+        total += @intCast(st.size);
+    }
+    // Shards the index names in a subdirectory.
+    if (referenced) |r| {
+        var kit = r.keyIterator();
+        while (kit.next()) |name| {
+            if (std.mem.indexOfScalar(u8, name.*, '/') == null or std.mem.indexOf(u8, name.*, "..") != null) continue;
+            const st = dir.statFile(io, name.*, .{}) catch continue;
+            if (st.kind == .file) total += @intCast(st.size);
+        }
+    }
+    return total;
+}
+
 /// Load ONE safetensors file into a Weights map, tensors as stored (lazy), on
 /// `mlx.weightLoadStream()` (Metal has no GPU `Load`). The iterator hands a +1
 /// reference in `value`; it transfers straight into the map.

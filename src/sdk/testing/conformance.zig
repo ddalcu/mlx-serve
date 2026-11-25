@@ -15,7 +15,8 @@ const sdk_plugin = @import("../plugin.zig");
 const fixture = @import("fixture.zig");
 const test_cache = @import("cache_ops.zig");
 const mlx = @import("../../mlx/ffi.zig");
-const Resident = @import("../weights/resident.zig").Resident;
+const resident_weights = @import("../weights/resident.zig");
+const Resident = resident_weights.Resident;
 const loadWeightsOpt = @import("../weights/load.zig").loadWeightsOpt;
 const streamed = @import("../weights/streamed.zig");
 const KVCache = @import("../kv/cache.zig").KVCache;
@@ -241,7 +242,11 @@ pub const Loaded = struct {
             self.staged.deinit();
         }
         if (opts.quantize_experts) try quantizeExperts(io, a, self.staged.path, fx);
-        if (opts.gpu) _ = mlx.mlx_get_active_memory(&self.active_before_load);
+        if (opts.gpu) {
+            // An empty buffer cache: every buffer the load keeps is a fresh one, at MLX's allocation size.
+            _ = mlx.mlx_clear_cache();
+            _ = mlx.mlx_get_active_memory(&self.active_before_load);
+        }
         try expectOk(name, "parse of its fixture", table.parse(&self.staged.dir, .of(cfg), .of(opts.settings), null, false, &self.parsed));
         errdefer table.free_parsed(&self.parsed);
         // The engine's loader reads the fixture's tensors, as it does for a served pack.
@@ -732,19 +737,23 @@ fn expectVerifyRound(a: Allocator, pack: *Loaded, cache: *test_cache.TestCache, 
     }
 }
 
-/// A priced plugin's `WeightHooks.resident_bytes_on` at the stream kind of its load is at least what the load keeps in
-/// MLX active memory, read right after the load, before any forward.
+/// A priced plugin's `WeightHooks.resident_bytes_on` at the stream kind of its load is exactly what the load keeps in
+/// MLX active memory, read right after the load, before any forward: each resident buffer at MLX's allocation size
+/// (`kit.bill.mlxAllocBytes`), no tolerance.
 fn expectResidentBytes(t: *const model_abi.ModelTable, pack: *const Loaded, priced: bool) !void {
     if (!priced or pack.kind != .gpu) return;
     const f = t.weights.residentBytesOn() orelse return;
     var est: u64 = 0;
-    if (!f(&pack.parsed, .of(pack.staged.path), .of(""), 1, pack.kind, &est).isOk()) return;
+    // `shards` is what the ABI names: the safetensors bytes the staged pack's index names, as the engine's preflight
+    // hands it (after any rewrite of the staged files, `Opts.quantize_experts`).
+    const shards = resident_weights.shardBytes(pack.staged.io, pack.staged.path);
+    if (!f(&pack.parsed, .of(pack.staged.path), .of(""), shards, pack.kind, &est).isOk()) return;
     _ = mlx.mlx_synchronize(pack.stream);
     var now: usize = 0;
     _ = mlx.mlx_get_active_memory(&now);
     const kept = now -| pack.active_before_load;
-    if (est < kept) {
-        priceGap(pack.name, "the load keeps more than its resident_bytes_on", 0, kept, est);
+    if (est != kept) {
+        priceGap(pack.name, "the load keeps other bytes than its resident_bytes_on", 0, kept, est);
         return error.Conformance;
     }
 }

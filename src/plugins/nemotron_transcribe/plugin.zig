@@ -13,6 +13,7 @@ const json = @import("../../sdk/config/json.zig");
 const nh = @import("../nemotron_h/plugin.zig");
 const nh_config = @import("../nemotron_h/config.zig");
 const sdk_bill = @import("../../sdk/bill/prefill.zig");
+const mlxAllocBytes = @import("../../sdk/bill/alloc.zig").mlxAllocBytes;
 pub const config = @import("config.zig");
 const perception = @import("perception.zig");
 
@@ -37,8 +38,8 @@ pub const table = blk: {
 };
 
 /// The request's rates (`BillFlags.prices_request`): only the trunk's attention layers keep K and V rows (bf16); each
-/// Mamba2 layer holds its f32 scan state and its last `kernel - 1` bf16 conv input rows; one forward's working set
-/// from the trunk.
+/// Mamba2 layer holds its f32 scan state and its last `kernel - 1` bf16 conv input rows, each a buffer of its own (at
+/// MLX's allocation size); one forward's working set from the trunk.
 fn bill(p: *const abi.Parsed, shape: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
     const c = nh_config.of(p);
     var attn: u64 = 0;
@@ -54,7 +55,7 @@ fn bill(p: *const abi.Parsed, shape: *const abi.Shape, out: *abi.Bill) callconv(
     const conv: u64 = @as(u64, m.kernel - 1) * (inner + 2 * @as(u64, m.groups) * m.state) * 2;
     out.* = .{
         .kv_per_token = sdk_bill.kvBytesPerTokenAtBits(attn * c.num_key_value_heads * c.head_dim * 2 * 2, if (shape.kv_bits == 0) 16 else shape.kv_bits),
-        .ssm_checkpoint = mamba * (scan + conv),
+        .ssm_checkpoint = mamba * (mlxAllocBytes(scan) + mlxAllocBytes(conv)),
         .prefill_score_width = c.head_dim,
         .prefill_bytes = &prefillBytes,
         .flags = .{ .prices_request = true },
@@ -369,6 +370,7 @@ test "nemotron_transcribe bill: KV on the attention layer only, a Mamba2 layer's
     try std.testing.expect(@as(u32, @bitCast(got.flags)) & (1 << 5) != 0);
     // One attention layer of four x 2 KV heads x 128 x (K, V) x bf16; the engine counted every layer.
     try std.testing.expectEqual(@as(u64, 1024), got.kv_per_token);
-    // One Mamba2 layer: 64 heads x 64 x 128 states x f32, and 3 rows x (4,096 + 2 x 8 x 128) x bf16 of conv window.
-    try std.testing.expectEqual(@as(u64, 64 * 64 * 128 * 4 + 3 * 6144 * 2), got.ssm_checkpoint);
+    // One Mamba2 layer: 64 heads x 64 x 128 states x f32 (whole pages), and 3 rows x (4,096 + 2 x 8 x 128) x bf16 of
+    // conv window (36,864 B, three pages as MLX allocates it).
+    try std.testing.expectEqual(@as(u64, 64 * 64 * 128 * 4 + 3 * 16_384), got.ssm_checkpoint);
 }

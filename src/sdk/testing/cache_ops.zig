@@ -4,6 +4,7 @@
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const abi = @import("../../abi/plugin.zig");
+const mlxAllocBytes = @import("../bill/alloc.zig").mlxAllocBytes;
 
 const Allocator = std.mem.Allocator;
 const Array = mlx.mlx_array;
@@ -32,11 +33,12 @@ pub const TestCache = struct {
         return @ptrCast(self);
     }
 
-    /// The bytes layer `layer` holds: its K/V rows (every row, a ring's too) and its recurrent state (conv and ssm,
-    /// the copy a checkpoint takes), and the ring rows its last `append_ring` asked to keep (0 = none).
+    /// The bytes layer `layer` holds: its K/V rows (every row, a ring's too, read against `Bill.kv_per_token`, a rate)
+    /// and its recurrent state (conv and ssm, the copy a checkpoint takes, each buffer at MLX's allocation size as
+    /// `Bill.ssm_checkpoint` counts it), and the ring rows its last `append_ring` asked to keep (0 = none).
     pub fn held(self: *const TestCache, layer: usize) struct { kv: u64, state: u64, ring: u32 } {
         const l = &self.layers[layer];
-        return .{ .kv = bytesOf(l.k) + bytesOf(l.v), .state = bytesOf(l.conv) + bytesOf(l.ssm), .ring = l.ring };
+        return .{ .kv = bytesOf(l.k) + bytesOf(l.v), .state = mlxAllocBytes(bytesOf(l.conv)) + mlxAllocBytes(bytesOf(l.ssm)), .ring = l.ring };
     }
 };
 

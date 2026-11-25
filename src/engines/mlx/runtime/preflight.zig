@@ -12,10 +12,10 @@ const abi = @import("../../../abi/plugin.zig");
 const log = @import("../../../sdk/util/log.zig");
 const modelopt_pack = @import("../../../sdk/quant/nvfp4/modelopt_pack.zig");
 const model_registry_mod = @import("../../../host/registry/registry.zig");
-const model_discovery = @import("../../../host/registry/discovery.zig");
 const mlx_gguf = @import("../../../sdk/quant/gguf/claim.zig");
 const status = @import("../../../host/status.zig");
 const streamed = @import("../../../sdk/weights/streamed.zig");
+const resident = @import("../../../sdk/weights/resident.zig");
 const testing = std.testing;
 
 /// A load whose own bill exceeds the memory cap is refused whatever else is resident.
@@ -99,31 +99,7 @@ pub fn pleTableBill(io: std.Io, config: *const model_mod.ModelConfig) u64 {
 /// count (statFile follows links) — an HF hub-cache snapshot is ALL symlinks.
 pub fn modelDiskBytes(io: std.Io, model_dir: []const u8) u64 {
     if (mlx_gguf.weightBytes(io, model_dir)) |bytes| return bytes;
-    var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{ .iterate = true }) catch return 0;
-    defer dir.close(io);
-    // A pack's index names the shards the loader reads; a stray shard beside
-    // them (issue #274) is dead weight and must not be billed.
-    var referenced: ?std.StringHashMapUnmanaged(void) = model_discovery.indexShardSet(io, dir);
-    defer if (referenced) |*r| model_discovery.freeShardSet(r);
-    var it = dir.iterate();
-    var total: u64 = 0;
-    while (it.next(io) catch null) |entry| {
-        if (entry.kind != .file and entry.kind != .sym_link) continue;
-        if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
-        if (referenced) |r| if (!r.contains(entry.name)) continue;
-        const st = dir.statFile(io, entry.name, .{}) catch continue;
-        if (st.kind != .file) continue;
-        total += @intCast(st.size);
-    }
-    if (referenced) |r| {
-        var kit = r.keyIterator();
-        while (kit.next()) |name| {
-            if (std.mem.indexOfScalar(u8, name.*, '/') == null or std.mem.indexOf(u8, name.*, "..") != null) continue;
-            const st = dir.statFile(io, name.*, .{}) catch continue;
-            if (st.kind == .file) total += @intCast(st.size);
-        }
-    }
-    return total;
+    return resident.shardBytes(io, model_dir);
 }
 
 fn streamRefused() error{StreamExpertsUnsupported} {

@@ -67,9 +67,12 @@ pub const bases = struct {
         pub const state = @import("sdk/bases/blocks/state.zig");
     };
 };
-/// The prompt pass's memory bill a model plugin reports in `Bill.prefill_bytes`.
+/// The prompt pass's memory bill a model plugin reports in `Bill.prefill_bytes`, and MLX's allocation size of one buffer.
 pub const bill = struct {
     pub const prefill = @import("sdk/bill/prefill.zig");
+    /// MLX's allocation size of one buffer (`mlxAllocBytes`): every per-buffer byte count a Bill gives goes through it.
+    pub const alloc = @import("sdk/bill/alloc.zig");
+    pub const mlxAllocBytes = alloc.mlxAllocBytes;
 };
 /// The engine's KV cache and its capacity rule (`KVCache.capacityFor`, `nextCapacity`): a priced plugin that keeps its
 /// own KV grows it by this rule to the rows the engine asks for (`AuxHooks.reserve`).

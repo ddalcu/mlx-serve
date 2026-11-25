@@ -12,6 +12,7 @@ const block = @import("../../sdk/bases/block.zig");
 const run_mod = @import("../../sdk/bases/run.zig");
 const reader = @import("../../sdk/bases/reader.zig");
 const sdk_bill = @import("../../sdk/bill/prefill.zig");
+const mlxAllocBytes = @import("../../sdk/bill/alloc.zig").mlxAllocBytes;
 pub const config = @import("config.zig");
 const vision = @import("vision.zig");
 const media = @import("media.zig");
@@ -62,7 +63,8 @@ pub const table = abi.ModelTable{
 };
 
 /// The request's rates (`BillFlags.prices_request`): every full and sliding layer keeps each row's bf16 K and V (no
-/// ring), each conv layer its last `conv_kernel - 1` bf16 input rows; one forward's working set from the trunk.
+/// ring), each conv layer its last `conv_kernel - 1` bf16 input rows in a buffer of its own (at MLX's allocation size);
+/// one forward's working set from the trunk.
 fn bill(p: *const abi.Parsed, shape: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
     const c = config.of(p);
     var attn: u64 = 0;
@@ -74,7 +76,7 @@ fn bill(p: *const abi.Parsed, shape: *const abi.Shape, out: *abi.Bill) callconv(
     const dense = attn * c.num_key_value_heads * c.head_dim * 2 * 2;
     out.* = .{
         .kv_per_token = sdk_bill.kvBytesPerTokenAtBits(dense, if (shape.kv_bits == 0) 16 else shape.kv_bits),
-        .ssm_checkpoint = convs * (c.conv_kernel - 1) * c.hidden_size * 2,
+        .ssm_checkpoint = convs * mlxAllocBytes((c.conv_kernel - 1) * c.hidden_size * 2),
         .prefill_score_width = c.head_dim,
         .prefill_bytes = &prefillBytes,
         .flags = .{ .prices_request = true },
@@ -336,8 +338,8 @@ test "lfm3 bill: LFM3-1.7B prices 22,528 B of KV a token over its 11 attention l
     try std.testing.expect(@as(u32, @bitCast(got.flags)) & (1 << 5) != 0);
     // 6 full + 5 sliding layers x 4 KV heads x 128 x (K, V) x bf16; the engine billed all 24 layers (49,152).
     try std.testing.expectEqual(@as(u64, 22_528), got.kv_per_token);
-    // 13 conv layers x 6 rows x 2,048 x bf16, the same at every position.
-    try std.testing.expectEqual(@as(u64, 319_488), got.ssm_checkpoint);
+    // 13 conv layers x 6 rows x 2,048 x bf16 (24,576 B, two pages as MLX allocates it), the same at every position.
+    try std.testing.expectEqual(@as(u64, 13 * 32_768), got.ssm_checkpoint);
     try std.testing.expectEqual(@as(u64, 0), got.fixed_slot_bytes + got.state_per_token);
     var q: abi.Bill = .{};
     table.bill(&p, &.{ .context = 65_536, .kv_bits = 8 }, &q);

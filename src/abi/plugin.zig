@@ -416,8 +416,8 @@ pub const Bill = extern struct {
     /// Not a memory term; unread. Must be 0 with `prices_request`.
     load_bytes: u64 = 0,
     /// With `prices_request`, at `Shape.context` = p: the bytes of one copy of the slot's state at position p
-    /// (recurrent state, conv windows, indexer keys and histories, fixed per-slot buffers). The engine counts the live
-    /// copy and each checkpoint it files.
+    /// (recurrent state, conv windows, indexer keys and histories, fixed per-slot buffers), each buffer at MLX's
+    /// allocation size (`kit.bill.mlxAllocBytes`). The engine counts the live copy and each checkpoint it files.
     ssm_checkpoint: u64 = 0,
     /// With `prices_request`: the width one prompt forward's score sheet contracts over; 0 = the forward forms no score
     /// sheet, so the engine never narrows its chunk for one.
@@ -1295,8 +1295,9 @@ pub const WeightHooks = extern struct {
     keep_key: ?*const fn (p: *const Parsed, key: Str) callconv(.c) bool = null,
     /// Layer `layer`'s projection `which` as loaded (borrowed until `unload`); refused where the layer has none.
     layer_weight: ?*const fn (m: *anyopaque, layer: u32, which: LayerWeight, out: *quant.Weight) callconv(.c) Verdict = null,
-    /// The bytes a load of the pack at `model_dir` holds resident, from `shards` (the safetensors bytes its index
-    /// names) and the load's `settings_json` (`LoadCtx.settings_json`); null = `shards`.
+    /// The bytes a load of the pack at `model_dir` holds resident, each buffer at MLX's allocation size
+    /// (`kit.bill.mlxAllocBytes`), from `shards` (the safetensors bytes its index names) and the load's `settings_json`
+    /// (`LoadCtx.settings_json`); null = `shards`.
     resident_bytes: ?*const fn (p: *const Parsed, model_dir: Str, settings_json: Str, shards: u64, out: *u64) callconv(.c) Verdict = null,
     /// `resident_bytes` at the stream kind the engine loads on (`LoadCtx.stream_kind`); the engine calls it in place of
     /// `resident_bytes` when set. Read through `residentBytesOn`.
