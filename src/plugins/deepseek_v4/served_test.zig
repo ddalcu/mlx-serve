@@ -518,10 +518,15 @@ const TestReserve = struct {
     }
 
     fn attach(self: *TestReserve, sch: *scheduler.Scheduler) void {
+        self.attachPriced(sch, &noTerms);
+    }
+
+    /// With `terms` pricing each slot (`admit.prefillTermsNow` for the engine's own price).
+    fn attachPriced(self: *TestReserve, sch: *scheduler.Scheduler, terms: @TypeOf(scheduler.prefill_admission_terms)) void {
         self.bound = .{ .reserve = .init(.{ .ctx = self, .read = read, .held = reserve_live.heldByRule }) };
         sch.reserve = &self.bound;
         self.old_terms = scheduler.prefill_admission_terms;
-        scheduler.prefill_admission_terms = &noTerms;
+        scheduler.prefill_admission_terms = terms;
     }
 
     fn detach(self: *TestReserve, sch: *scheduler.Scheduler) void {
@@ -614,11 +619,22 @@ test "deepseek_v41 served: idle staging pressure cancels its source before mater
     finish_request.releasePluginSlot(s);
     const hc = h.entry.prefix_cache.?;
     try testing.expect(hc.nextModuleStagingBytes() > 0);
-    const limits = @import("../../host/registry/memory_ceiling.zig").overrides();
-    const old = limits.*;
-    defer limits.* = old;
-    limits.* = .{ .static_ceiling = 1, .wired_limit_mb = 0 };
+    // No room while the hot cache holds anything, and its bytes are the eviction credit: the staging slice's claim
+    // evicts, which cancels the pending source before it materializes, and then fits.
+    const Pressure = struct {
+        var cache: *prefix_cache.HotPrefixCache = undefined;
+        fn read(_: ?*anyopaque) reserve.Live {
+            if (cache.residentBytes() == 0) return .{ .ceiling = 1 << 50 };
+            return .{ .ceiling = 0, .credit = 1 << 50 };
+        }
+    };
+    Pressure.cache = hc;
+    var bound: reserve_live.Bound = .{ .reserve = .init(.{ .read = Pressure.read, .held = reserve_live.heldByRule }) };
+    h.sch.reserve = &bound;
+    defer h.sch.reserve = null;
+    reserve_live.beginPass(&h.sch);
     try testing.expectEqual(.done, @import("../../engines/mlx/cache/budget.zig").flushOwedDiskSlices(&h.sch));
+    try testing.expect(bound.reserve.records == null);
     try testing.expectEqual(@as(u64, 0), hc.disk.?.bytes_persisted);
     try testing.expectEqual(@as(u64, 0), hc.residentBytes());
     try testing.expectEqual(@as(u64, 1), hc.module_export_losses_total);
@@ -1414,4 +1430,107 @@ test "deepseek_v41 served: a prefill that fails after admission gives its memory
     try testing.expectEqual(@as(u64, 0), h.sch.promise_ledger.promised);
     try testing.expectEqual(@as(u64, 0), s.memory_promised);
     finish_request.releasePluginSlot(s);
+}
+
+/// The lfm3 tiny pack: a priced plugin on the engine's own KV cache.
+fn lfm3Files() []const sdk.fixture.File {
+    return &.{
+        .{ .name = "config.json", .bytes = @embedFile("../lfm3/fixtures/tiny/config.json") },
+        .{ .name = "model.safetensors", .bytes = @embedFile("../lfm3/fixtures/tiny/model.safetensors") },
+    };
+}
+
+/// Where a slot's life is when it ends.
+const Stage = enum { waiting, prefilled, decoding };
+/// How it ends: its finish (`finishSlot`), a client cancel (`complete`, under `queue_mu`), or the reserve's refusal.
+const End = enum { finish, cancel, refused };
+
+test "served reserve: each stage of a slot's life, ended each way, stops counting at its end and goes at its release" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const p = try Served.open(&@import("../lfm3/plugin.zig").table, lfm3Files(), "");
+    defer p.close();
+    const h = try Requests.open(p);
+    defer h.close();
+    var rs: TestReserve = .{};
+    rs.attachPriced(&h.sch, &@import("../../engines/mlx/admission/admit.zig").prefillTermsNow);
+    defer rs.detach(&h.sch);
+    const prompt = [_]u32{ 1, 17, 42, 125, 3, 99, 7, 80, 64, 5, 122, 31 };
+    inline for (@typeInfo(Stage).@"enum".field_names) |stage_name| inline for (@typeInfo(End).@"enum".field_names) |end_name| {
+        const stage = @field(Stage, stage_name);
+        const end = @field(End, end_name);
+        if (end != .refused or stage == .waiting) {
+            const s = try h.newSlot(&prompt);
+            defer s.deinit();
+            if (stage == .waiting) {
+                // No room now, room alone: the prompt waits, holding nothing.
+                rs.live = .{ .ceiling = 0, .credit_live = 1 << 50 };
+                try testing.expectError(error.HeldForMemory, prefill_request.runPrefill(&h.sch, s));
+                try testing.expectEqual(@as(u64, 0), reserve_live.slotHeld(s));
+            } else {
+                rs.live = .{ .ceiling = 1 << 50 };
+                try prefill_request.runPrefill(&h.sch, s);
+                if (stage == .decoding) reserve_live.enterDecode(&h.sch, s);
+                // The real buffers: never more than the record's priced persistent class.
+                const held = reserve_live.slotHeld(s);
+                try testing.expect(held > 0);
+                try testing.expect(held <= s.rec.terms.persistent);
+            }
+            switch (end) {
+                .finish => reserve_live.finish(&h.sch, s, false),
+                .cancel => {
+                    h.sch.queue_mu.lockUncancelable(h.sch.io);
+                    defer h.sch.queue_mu.unlock(h.sch.io);
+                    reserve_live.finish(&h.sch, s, true);
+                },
+                .refused => {
+                    // Nothing runs that could make room: the reserve refuses the waiting prompt by name.
+                    h.sch.queue_mu.lockUncancelable(h.sch.io);
+                    const refused = rs.bound.reserve.refuseOne();
+                    h.sch.queue_mu.unlock(h.sch.io);
+                    try testing.expectEqual(&s.rec, refused.?);
+                    try testing.expectError(error.PrefillDoesNotFit, prefill_request.runPrefill(&h.sch, s));
+                },
+            }
+            try testing.expectEqual(@as(u64, 0), s.rec.unreserved());
+            try testing.expect(rs.bound.reserve.grows.head == null and rs.bound.reserve.new_work.head == null);
+            h.sch.queue_mu.lockUncancelable(h.sch.io);
+            reserve_live.releaseLocked(&h.sch, &s.rec);
+            h.sch.queue_mu.unlock(h.sch.io);
+            try testing.expect(!s.rec.linked);
+            try testing.expect(rs.bound.reserve.records == null);
+            finish_request.releasePluginSlot(s);
+        }
+    };
+}
+
+test "served reserve: a second prompt's check counts what the first, decoding, has priced and does not hold yet" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const p = try Served.open(&@import("../lfm3/plugin.zig").table, lfm3Files(), "");
+    defer p.close();
+    const h = try Requests.open(p);
+    defer h.close();
+    var rs: TestReserve = .{ .live = .{ .ceiling = 1 << 50 } };
+    rs.attachPriced(&h.sch, &@import("../../engines/mlx/admission/admit.zig").prefillTermsNow);
+    defer rs.detach(&h.sch);
+    const a_slot = try h.prefill(&.{ 1, 17, 42, 125, 3, 99, 7, 80 });
+    defer a_slot.deinit();
+    reserve_live.enterDecode(&h.sch, a_slot);
+    const b_slot = try h.newSlot(&.{ 5, 122, 31, 64, 9, 11 });
+    defer b_slot.deinit();
+    h.sch.queue_mu.lockUncancelable(h.sch.io);
+    _ = rs.bound.reserve.read();
+    const a_held = reserve_live.slotHeld(a_slot);
+    const t = a_slot.rec.terms;
+    // 5/4 x (priced - measured) for A's persistent class, plus its whole decode class.
+    try testing.expectEqual(reserve.withMargin((t.persistent -| a_held) +| t.decode), a_slot.rec.unreserved());
+    const need = rs.bound.reserve.need(&b_slot.rec, .{ .persistent = 1 << 20 }, .prompt, .new_work);
+    h.sch.queue_mu.unlock(h.sch.io);
+    try testing.expectEqual(a_slot.rec.unreserved() + reserve.withMargin(1 << 20) + reserve.sibling_margin_bytes, need);
+    for ([_]*RequestSlot{ a_slot }) |sl| {
+        reserve_live.finish(&h.sch, sl, false);
+        h.sch.queue_mu.lockUncancelable(h.sch.io);
+        reserve_live.releaseLocked(&h.sch, &sl.rec);
+        h.sch.queue_mu.unlock(h.sch.io);
+        finish_request.releasePluginSlot(sl);
+    }
 }

@@ -189,6 +189,12 @@ const GiveBack = struct {
     }
 };
 
+/// PURE: the width a prefill runs at after its re-ask: never wider than the width the slot's record priced
+/// (`admitted`, 0 = unchecked), whose working set is all that is reserved; a narrower re-ask stands.
+pub fn pricedWidth(reasked: u32, admitted: u32) u32 {
+    return if (admitted > 0 and reasked > admitted) admitted else reasked;
+}
+
 /// The one check, before any restore (`admission/reserve.zig`): the slot's cold price (no matched rows, no checkout)
 /// plus its restore's transient. A slot that waits restores and allocates nothing until its grant; one that cannot fit
 /// even alone is refused by name. A slot already admitted (the QSA-gap retry) is not checked again.
@@ -538,8 +544,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             hot_checked_out,
             admit_spec,
         );
-        // Never wider than the width the slot's record priced: a wider forward's working set is not reserved.
-        break :blk if (slot.admitted_chunk > 0 and reasked > slot.admitted_chunk) slot.admitted_chunk else reasked;
+        break :blk pricedWidth(reasked, slot.admitted_chunk);
     } else 0;
 
     // Chunk-boundary decode yields: the hook advances already-decoding
@@ -751,4 +756,11 @@ test "sumInflightGeneratedTokens sums active slots, excludes finished/cancelled/
     a.finished = true;
     b.finished = true;
     try testing.expectEqual(@as(u64, 0), sumInflightGeneratedTokens(active[0..]));
+}
+
+test "pricedWidth: a re-ask after an eviction never widens past the record's priced width; a narrower one runs" {
+    try testing.expectEqual(@as(u32, 1024), pricedWidth(4096, 1024));
+    try testing.expectEqual(@as(u32, 512), pricedWidth(512, 1024));
+    // An unchecked slot (no reserve, a test scheduler) keeps the re-ask.
+    try testing.expectEqual(@as(u32, 4096), pricedWidth(4096, 0));
 }

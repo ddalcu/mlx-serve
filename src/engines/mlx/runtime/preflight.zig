@@ -427,6 +427,32 @@ test "residentModelDiskBytes: a served pack is billed by its plugin's resident_b
     try std.testing.expectError(error.ResidentBytesRefused, residentModelDiskBytes(std.testing.allocator, io, dir, &config));
 }
 
+test "residentModelDiskBytes: a plugin that prices by stream kind is asked at the kind the load runs on" {
+    const T = struct {
+        fn resident(_: *const abi.Parsed, _: abi.Str, _: abi.Str, _: u64, out: *u64) callconv(.c) abi.Verdict {
+            out.* = 1;
+            return .ok;
+        }
+        fn residentOn(_: *const abi.Parsed, _: abi.Str, _: abi.Str, shards: u64, kind: abi.StreamKind, out: *u64) callconv(.c) abi.Verdict {
+            out.* = if (kind == .gpu) shards - 2 else shards - 4;
+            return .ok;
+        }
+    };
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = "0123456789" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const table: abi.ModelTable = .{ .name = .of("t"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = undefined, .weights = &.{ .resident_bytes = &T.resident, .resident_bytes_on = &T.residentOn } };
+    var binding: plugin_config.Binding = .{ .table = &table };
+    var config: model_mod.ModelConfig = .{ .num_hidden_layers = 2, .hidden_size = 64 };
+    config.plugin = &binding;
+    // The kind-blind hook is never asked once the kind-aware one is there.
+    const want: u64 = if (plugin_config.servedStreamKind() == .gpu) 8 else 6;
+    try std.testing.expectEqual(want, try residentModelDiskBytes(std.testing.allocator, io, dir, &config));
+}
+
 test "modelDiskBytes follows HF-cache symlinks (a snapshot dir measured ZERO)" {
     // A model served straight out of the HuggingFace hub cache is a snapshot
     // dir of SYMLINKS into ../../blobs. Skipping .sym_link entries measured a

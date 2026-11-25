@@ -145,6 +145,7 @@ test {
     _ = @import("admission/pending.zig");
     _ = @import("admission/reserve.zig");
     _ = @import("admission/reserve_live.zig");
+    _ = @import("admission/reserve_rows_test.zig");
     _ = @import("batching/tick.zig");
     _ = @import("batching/verdict.zig");
     _ = @import("cache/budget.zig");

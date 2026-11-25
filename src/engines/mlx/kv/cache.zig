@@ -1566,6 +1566,7 @@ test "a verify's KV snapshot makes its write copy each buffer it writes once, at
     // Affine 8-bit and 4-bit: all six arrays copy once, the cache's own bytes at that width.
     inline for (.{ 8, 4 }) |bits| {
         const q = try verifyRise(.affine(bits), 1, true, s);
+        if (!(q.rise >= q.held and q.rise < q.held + q.held / 2)) std.debug.print("affine {d}-bit verify: rise {d} B, held {d} B\n", .{ bits, q.rise, q.held });
         try testing.expect(q.rise >= q.held and q.rise < q.held + q.held / 2);
     }
     // Two layers: each layer's buffer copies once, never more.

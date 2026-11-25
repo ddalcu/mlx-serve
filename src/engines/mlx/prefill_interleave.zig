@@ -787,6 +787,7 @@ const BoundaryFixture = struct {
         f.sch.allocator = testing.allocator;
         f.sch.io = testing.io;
         f.sch.queue_mu = .init;
+        f.sch.reserve = null;
         f.sch.pending = .empty;
         f.sch.decoding = .empty;
         f.sch.boundary_depth = 0;
@@ -813,6 +814,8 @@ const BoundaryFixture = struct {
         const s = &f.slots[f.n_slots];
         f.n_slots += 1;
         s.* = undefined;
+        // No reserve record yet: not waiting in its new-work queue.
+        s.rec = .{};
         s.model = &f.model;
         s.full_prompt = f.prompt[0..tail];
         s.prompt_tokens = @intCast(tail);
