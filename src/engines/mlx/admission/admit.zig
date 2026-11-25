@@ -15,6 +15,7 @@ const currentGpuMemoryCeiling = @import("../../../host/registry/memory_ceiling.z
 const explicitPrefillChunk = @import("prefill_chunk.zig").explicitPrefillChunk;
 const qsaScoreFusedOffGuard = @import("bills_test.zig").qsaScoreFusedOffGuard;
 const WarmPrefix = @import("bills.zig").WarmPrefix;
+const Spec = @import("bills.zig").Spec;
 const prefillNeededAtChunk = @import("prefill_chunk.zig").prefillNeededAtChunk;
 const perRequestPrefillChunkEnabled = @import("prefill_chunk.zig").perRequestPrefillChunkEnabled;
 const chooseRequestPrefillChunk = @import("prefill_chunk.zig").chooseRequestPrefillChunk;
@@ -159,29 +160,31 @@ fn logAdmissionDecision(bill: AdmissionBill) void {
 /// Inference-thread predicate behind the scheduler's admission hook: does this request fit
 /// right now, with live memory re-read? Every input is forwarded, none defaulted (a hardcoded
 /// `kv_override = null` priced a `kv_quant: 4` request at fp16 and evicted a cache for nothing).
-pub fn prefillFitsNow(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, warm_matched: u64, warm_capacity: u64, warm_will_donate: bool, enable_mtp: bool) bool {
+pub fn prefillFitsNow(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, warm_matched: u64, warm_capacity: u64, warm_will_donate: bool, spec: Spec) bool {
     return prefillAdmissionBill(config, prompt_len, max_tokens, kv_cfg, null, .{
         .matched_tokens = warm_matched,
         .capacity_tokens = warm_capacity,
         .will_donate = warm_will_donate,
-        .mtp_on = enable_mtp,
+        .mtp_on = spec.mtp,
+        .verify_snapshot = spec.verify_snapshot,
     }).fits();
 }
 
 /// {needed, available} of the cold bill, live memory re-read, for the scheduler's sibling ledger.
-pub fn prefillBillNumbersNow(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, enable_mtp: bool) [2]u64 {
-    const bill = prefillAdmissionBill(config, prompt_len, max_tokens, kv_cfg, null, .{ .mtp_on = enable_mtp });
+pub fn prefillBillNumbersNow(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, spec: Spec) [2]u64 {
+    const bill = prefillAdmissionBill(config, prompt_len, max_tokens, kv_cfg, null, .{ .mtp_on = spec.mtp, .verify_snapshot = spec.verify_snapshot });
     return .{ bill.needed, bill.available };
 }
 
 /// The inference thread's refusal, quoting the numbers it compared; returns {needed, available} for the client.
-pub fn logPrefillRefusal(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, warm_matched: u64, warm_capacity: u64, warm_will_donate: bool, enable_mtp: bool) [2]u64 {
+pub fn logPrefillRefusal(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, warm_matched: u64, warm_capacity: u64, warm_will_donate: bool, spec: Spec) [2]u64 {
     // The same warm inputs the probe was refused on, the checkout decision included.
     const bill = prefillAdmissionBill(config, prompt_len, max_tokens, kv_cfg, null, .{
         .matched_tokens = warm_matched,
         .capacity_tokens = warm_capacity,
         .will_donate = warm_will_donate,
-        .mtp_on = enable_mtp,
+        .mtp_on = spec.mtp,
+        .verify_snapshot = spec.verify_snapshot,
     });
     const mb = 1024 * 1024;
     // "Narrowest width tried" is only true where the ladder was walked.

@@ -1448,3 +1448,87 @@ test "KVCache sliding ring: a sliding layer keeps its newest rows and serves the
     var ytrim = try ysnap.trimmedCopy(2, s);
     ytrim.deinit();
 }
+
+/// `n` rows `[1, 1, n, 8]` f32 of 0, 1, 2, ... from `base`, for the grow and snapshot tests.
+fn rowsFrom(base: usize, n: usize, s: mlx.mlx_stream) !mlx.mlx_array {
+    var flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(flat);
+    const lo: f64 = @floatFromInt(base * 8);
+    try mlx.check(mlx.mlx_arange(&flat, lo, lo + @as(f64, @floatFromInt(n * 8)), 1.0, .float32, s));
+    var k = mlx.mlx_array_new();
+    const shape = [_]c_int{ 1, 1, @intCast(n), 8 };
+    try mlx.check(mlx.mlx_reshape(&k, flat, &shape, 4, s));
+    return k;
+}
+
+test "growAhead grows each layer the next rows pass, one at a time, and keeps its rows" {
+    const t = std.testing;
+    if (mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var cache = try KVCache.init(t.allocator, 2);
+    defer cache.deinit();
+    for (0..2) |l| {
+        const k = try rowsFrom(0, 250, s);
+        defer _ = mlx.mlx_array_free(k);
+        var view = try cache.update(@intCast(l), k, k, s, 0);
+        view.deinit();
+    }
+    try t.expectEqual(@as(usize, 256), KVCache.bufferCapacity(cache.entries[0].keys));
+    // A verify's 17 rows pass 256: both layers grow to the policy's 512, before the step.
+    try t.expectEqual(@as(usize, 2), try cache.growAhead(17, s));
+    for (cache.entries) |*e| try t.expectEqual(@as(usize, 512), KVCache.bufferCapacity(e.keys));
+    try t.expectEqual(KVCache.FullFacts{ .cap = 512, .used = 250, .layer_bytes = 2 * 512 * 8 * 4 }, cache.fullFacts());
+    // The step then writes in place, and the rows kept their values.
+    const grows = KVCache.kv_cap_buf_grows;
+    const k = try rowsFrom(250, 17, s);
+    defer _ = mlx.mlx_array_free(k);
+    var view = try cache.update(0, k, k, s, 0);
+    defer view.deinit();
+    try t.expectEqual(grows, KVCache.kv_cap_buf_grows);
+    const got = try @import("../../../sdk/testing/conformance.zig").consumeF32(t.allocator, .{ .ctx = (try copyOf(view.k, s)).ctx });
+    defer t.allocator.free(got);
+    for (got, 0..) |v, i| try t.expectEqual(@as(f32, @floatFromInt(i)), v);
+    // Nothing more to grow.
+    try t.expectEqual(@as(usize, 0), try cache.growAhead(17, s));
+}
+
+fn copyOf(x: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
+    return materializedOwnedCopy(s, x);
+}
+
+test "a verify's KV snapshot makes its append copy the whole buffer: the price's verify_snapshot term" {
+    const t = std.testing;
+    if (mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var cache = try KVCache.init(t.allocator, 1);
+    defer cache.deinit();
+    cache.reserve(1024);
+    {
+        const k = try rowsFrom(0, 600, s);
+        defer _ = mlx.mlx_array_free(k);
+        var view = try cache.update(0, k, k, s, 0);
+        view.deinit();
+    }
+    _ = mlx.mlx_synchronize(s);
+    const held = cache.heldBytes().full;
+    try t.expectEqual(@as(u64, 1024 * 8 * 4 * 2), held);
+    _ = mlx.mlx_clear_cache();
+    var before: usize = 0;
+    _ = mlx.mlx_get_active_memory(&before);
+    var snap = try cache.snapshot();
+    defer snap.deinit();
+    const k = try rowsFrom(600, 3, s);
+    defer _ = mlx.mlx_array_free(k);
+    var view = try cache.update(0, k, k, s, 0);
+    defer view.deinit();
+    const vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(vec);
+    _ = mlx.mlx_vector_array_append_value(vec, cache.entries[0].keys);
+    _ = mlx.mlx_vector_array_append_value(vec, cache.entries[0].values);
+    try mlx.check(mlx.mlx_eval(vec));
+    var after: usize = 0;
+    _ = mlx.mlx_get_active_memory(&after);
+    // The snapshot keeps the old buffers, so the append holds a second copy of both: the term the price adds.
+    try t.expect(after - before >= held);
+    try t.expect(after - before < held + held / 2);
+}

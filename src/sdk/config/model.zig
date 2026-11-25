@@ -1052,8 +1052,16 @@ pub const ModelConfig = struct {
         return self.sliding_window + SLIDING_RING_SLACK;
     }
 
+    /// Whether this model's plugin prices its requests (`BillFlags.prices_request`): `admission/price.zig` then owns
+    /// its request bytes, and the generic accessors below that a price replaces must not be asked.
+    pub fn pricesRequest(self: *const ModelConfig) bool {
+        const b = self.plugin orelse return false;
+        return b.billTerms().prices();
+    }
+
     /// Dense bytes of ONE row across every ring layer (0 off `slidingRing`).
     pub fn slidingRowBytes(self: *const ModelConfig) u64 {
+        std.debug.assert(!self.pricesRequest());
         if (!self.slidingRing()) return 0;
         var sum: u64 = 0;
         for (0..self.num_hidden_layers) |i| {
@@ -1074,6 +1082,7 @@ pub const ModelConfig = struct {
     /// memory estimate that sizes a KV cache reads this one helper so the
     /// auto-context sizer and the prefill admission guard cannot disagree.
     pub fn kvBytesPerToken(self: *const ModelConfig) u64 {
+        std.debug.assert(!self.pricesRequest());
         if (self.plugin) |b| {
             const kv = b.billTerms().kv_per_token;
             if (kv > 0) return kv;
@@ -1140,6 +1149,7 @@ pub const ModelConfig = struct {
     /// The raw indexer keys every live slot holds: `QSA_RING_ROWS` rows per
     /// full-attn layer, context-independent, billed once per slot.
     pub fn qsaRingBytes(self: *const ModelConfig) u64 {
+        std.debug.assert(!self.pricesRequest());
         if (self.indexer_budget == 0 or self.indexer_head_dim == 0) return 0;
         const n = @as(u64, self.attnCacheLayerCount());
         const hd = @as(u64, self.indexer_head_dim);
@@ -1161,6 +1171,7 @@ pub const ModelConfig = struct {
     /// Bytes one SSM checkpoint holds: recurrent state + conv window of every linear layer.
     /// The QSA key history is not here (it lands on the newest checkpoint only).
     pub fn ssmCheckpointBytes(self: *const ModelConfig) u64 {
+        std.debug.assert(!self.pricesRequest());
         if (self.linear_num_value_heads == 0) return 0;
         const linear_layers: u64 = @as(u64, self.num_hidden_layers) -| self.attnCacheLayerCount();
         if (linear_layers == 0) return 0;
@@ -1508,8 +1519,9 @@ pub const ModelConfig = struct {
     /// score budget that exists for exactly this materializing path never
     /// applies. A new arch scoring wider than it stores adds its arm here.
     /// 0 = no score tensor at all: MiMo's prefill attention is always a fused
-    /// kernel (`fusedSinkAttnPrefill`), whatever its width.
+    /// kernel (`fusedSinkAttnPrefill`), whatever its width. A priced plugin's is its `Bill.prefill_score_width`.
     pub fn prefillScoreHeadDim(self: *const ModelConfig) u32 {
+        if (self.pricesRequest()) return self.plugin.?.billTerms().score_width;
         if (self.isMimo()) return 0;
         // GLM-5-Next: the sparse rows never form a score matrix (indexed kernel), and the
         // dense ones end at the indexer budget (~2k), whatever the chunk.

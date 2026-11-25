@@ -27,6 +27,7 @@ const qwen4RequestTestConfig = @import("bills_test.zig").qwen4RequestTestConfig;
 const kvBytesPerTokenAtBits = @import("bills.zig").kvBytesPerTokenAtBits;
 const statePerTokenBilled = @import("bills.zig").statePerTokenBilled;
 const sessionBytesPerToken = @import("bills.zig").sessionBytesPerToken;
+const price_mod = @import("price.zig");
 const clampMaxTokens = @import("../../../host/api/sampling.zig").clampMaxTokens;
 
 /// Percentage of the memory-derived ceiling we actually admit as context when
@@ -181,9 +182,7 @@ pub fn computeMemoryContext(config: *const model_mod.ModelConfig) u32 {
     const heads: u64 = config.num_attention_heads;
     if (heads == 0) return 16384;
 
-    //   KV cache: the arch's own caching-layer count and K/V widths, billed at the active kv-quant width.
     const kv_bits: u64 = defaultKvBits(config);
-    const per_tok: u64 = sessionBytesPerToken(config, kv_bits);
 
     // `total_ctx = 0` asks for the unshrunk cap: the widest forward any prompt can run.
     const chunk: u64 = @intCast(config.cappedPrefillChunk(generate_mod.effectivePrefillChunk(
@@ -201,6 +200,9 @@ pub fn computeMemoryContext(config: *const model_mod.ModelConfig) u32 {
 
     // Real reachable ceiling, so auto-context shrinks under external memory pressure (#64).
     const ceiling = currentGpuMemoryCeiling(config, active_mem);
+    if (price_mod.priced(config)) return pricedContext(config, kv_bits, ceiling, active_mem, chunk);
+    //   KV cache: the arch's own caching-layer count and K/V widths, billed at the active kv-quant width.
+    const per_tok: u64 = sessionBytesPerToken(config, kv_bits);
     const transient = prefillTransientReserve(config, kv_bits, chunk);
     return safeContextForBudget(
         ceiling,
@@ -214,6 +216,15 @@ pub fn computeMemoryContext(config: *const model_mod.ModelConfig) u32 {
         // 0 = do not clamp to the checkpoint's max here; the caller applies it after the margin.
         0,
     );
+}
+
+/// A priced model's memory context: the longest prompt whose whole price fits what the weights and the hot cache's
+/// share leave under `ceiling` (`price.contextFor`), at width `chunk`; never under 1024, as `safeContextForBudget`.
+pub fn pricedContext(config: *const model_mod.ModelConfig, kv_bits: u64, ceiling: u64, active_mem: u64, chunk: u64) u32 {
+    const transient = prefillTransientReserve(config, kv_bits, chunk);
+    const budget = ceiling -| active_mem -| ctxCacheShare(ctxSizingCacheReserve(config), ceiling, active_mem, transient);
+    const ctx = price_mod.contextFor(config, kv_bits, chunk, budget, config.contextCap());
+    return @intCast(@max(@min(ctx, std.math.maxInt(u32)), 1024));
 }
 
 /// The cache reserve the context sizer bills. Gated: the ask-independent constant. Ungated:

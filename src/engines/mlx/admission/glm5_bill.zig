@@ -100,6 +100,8 @@ fn streamedTerms(config: *const model_mod.ModelConfig) ?BillTerms {
 }
 
 fn decodeRoomOf(config: *const model_mod.ModelConfig, terms: BillTerms) bool {
+    // A priced model has no decode room of its own: its reply is a bounded headroom and priced grows.
+    if (terms.prices()) return false;
     const room: abi.DecodeRoom = if (terms.flags) |f| f.decode_room else .by_name;
     return switch (room) {
         .billed => true,

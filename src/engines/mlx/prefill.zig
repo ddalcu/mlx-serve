@@ -40,7 +40,8 @@ const postEvictionPrefillChunk = @import("scheduler/params.zig").postEvictionPre
 const adaptiveChunkWidthFor = @import("scheduler/params.zig").adaptiveChunkWidthFor;
 const Slot = @import("slot.zig").Slot;
 const dflashGateMinimum = @import("spec/dflash_gate.zig").dflashGateMinimum;
-const specInitWiring = @import("spec/wiring.zig").specInitWiring;
+const slotWiring = @import("spec/wiring.zig").slotWiring;
+const specOfWiring = @import("spec/wiring.zig").specOfWiring;
 const publishLiveKvResidency = @import("step.zig").publishLiveKvResidency;
 const scheduler_mod = @import("scheduler.zig");
 const intree = @import("plugin/intree.zig");
@@ -53,6 +54,16 @@ fn beginModulePrompt(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, n: us
         log.err("[hot-cache] module prompt setup failed: {s}\n", .{v.why.slice()});
         return error.PluginForwardFailed;
     }
+    // A priced plugin that keeps its own KV holds the rows the engine priced for this request.
+    if (slot.model.config) |cfg| if (cfg.pricesRequest() and cfg.plugin.?.parsed.caps.owns_decode_state) {
+        const cap = @import("admission/price.zig").promptCapacity(cfg, slot.full_prompt.len, slot.max_tokens);
+        const r = plugin_driver.auxReserve(binding.xfm, id, cap);
+        if (!r.isOk()) {
+            log.err("[admission] module KV reserve of {d} rows failed: {s}\n", .{ cap, r.why.slice() });
+            return error.PluginForwardFailed;
+        }
+        slot.module_kv_cap = cap;
+    };
     slot.cache.step = n;
     slot.moe_seq_offset = n;
 }
@@ -241,25 +252,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // "model's native head" semantics): the server defaults enable_mtp ON for a
     // stage-bearing dsv4, the n-gram prompt gate never touches it, and
     // enable_mtp:false opts out.
-    // Module CLASS (owned or shared-readonly), not ownership alone: qwen4
-    // batches its plain slots but its spec wiring stays the module one.
-    const owns_module_state = slot.model.transformer != null and
-        slot.model.transformer.?.moduleSpecWiring();
-    const has_native_draft = slot.model.transformer != null and
-        (intree.dsv4(slot.model.transformer.?) != null or intree.dsv41(slot.model.transformer.?) != null or plugin_driver.nativeDrafter(slot.model.transformer.?) != null);
-    const module_spec_rollback = slot.model.transformer != null and
-        slot.model.transformer.?.moduleStateSpecRollback();
-    const wiring = specInitWiring(
-        owns_module_state,
-        module_spec_rollback,
-        has_native_draft,
-        slot.enable_mtp,
-        slot.mtp != null,
-        slot.enable_drafter,
-        slot.drafter != null,
-        slot.dflash != null,
-        slot.enable_pld,
-    );
+    const wiring = slotWiring(slot);
+    const admit_spec = specOfWiring(slot, wiring);
     const use_mtp = wiring.use_mtp;
     const use_drafter = wiring.use_drafter;
     const use_dflash = wiring.use_dflash;
@@ -443,11 +437,11 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 warm_capacity: u64,
                 /// Only a checked-out restore is credited: a refcount share is copied by the first append.
                 warm_will_donate: bool,
-                enable_mtp: bool,
-                fits: *const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, u64, u64, bool, bool) bool,
+                spec: scheduler_mod.AdmitSpec,
+                fits: *const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, u64, u64, bool, scheduler_mod.AdmitSpec) bool,
                 fn call(ctx: ?*anyopaque) bool {
                     const self: *@This() = @ptrCast(@alignCast(ctx.?));
-                    return self.fits(self.cfg, self.seq, self.max_tokens, self.kv_cfg, self.warm_matched, self.warm_capacity, self.warm_will_donate, self.enable_mtp);
+                    return self.fits(self.cfg, self.seq, self.max_tokens, self.kv_cfg, self.warm_matched, self.warm_capacity, self.warm_will_donate, self.spec);
                 }
             };
             var probe = Probe{
@@ -458,7 +452,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 .warm_matched = hot_matched,
                 .warm_capacity = slot.cache.residentCapacityTokens(),
                 .warm_will_donate = hot_checked_out,
-                .enable_mtp = slot.enable_mtp,
+                .spec = admit_spec,
                 .fits = fits_fn,
             };
             var fits = Probe.call(&probe);
@@ -484,7 +478,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             if (!fits) {
                 // The width admission was billed at, read before anything is evicted.
                 if (scheduler_mod.prefill_request_chunk) |pick_pre| {
-                    admitted_prefill_chunk = pick_pre(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate, probe.enable_mtp);
+                    admitted_prefill_chunk = pick_pre(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate, probe.spec);
                 }
                 // Per-model, off the slot: `sch.hot_prefix_cache` is whichever model loaded last.
                 // Captured by pointer: a `|hc|` capture would evict from a stack copy.
@@ -516,7 +510,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 if (!fits) {
                     log.warn("[scheduler] prefill refused: {d} tokens do not fit even with an empty hot cache\n", .{slot.full_prompt.len});
                     if (scheduler_mod.prefill_admission_refused_log) |report_fn| {
-                        slot.refused_bill = report_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate, probe.enable_mtp);
+                        slot.refused_bill = report_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate, probe.spec);
                     }
                     // Not `error.OutOfMemory` (the MLX latch's name, a 503): this is a request the
                     // machine cannot hold, a named 400.
@@ -539,7 +533,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             hot_matched,
             slot.cache.residentCapacityTokens(),
             hot_checked_out,
-            slot.enable_mtp,
+            admit_spec,
         );
         const decision = postEvictionPrefillChunk(admitted_prefill_chunk, reasked);
         if (decision.widened) {

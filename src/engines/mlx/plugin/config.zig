@@ -28,7 +28,8 @@ pub const Binding = struct {
     /// without it, which reads the bill at each use.
     bill_terms: ?BillTerms = null,
 
-    /// The bill terms admission reads at every request; none depends on the shape.
+    /// The bill terms admission reads at every request; none depends on the shape. The rates and layer counts are a
+    /// priced bill's (`BillFlags.prices_request`) at the activation dtype, read by `admission/price.zig` alone.
     pub const BillTerms = struct {
         /// null from a plugin whose Bill predates them.
         flags: ?abi.BillFlags,
@@ -37,13 +38,26 @@ pub const Binding = struct {
         fixed_slot_bytes: u64 = 0,
         state_per_token: u64 = 0,
         prefill_attn_keys: ?*const fn (p: *const abi.Parsed, seq: u64) callconv(.c) u64 = null,
+        ring_row_bytes: u64 = 0,
+        score_width: u32 = 0,
+        prefill_bytes: @FieldType(abi.Bill, "prefill_bytes") = null,
+        /// The plugin's own row stores (`Bill.row_groups`), `row_group_count` of them.
+        row_groups: [abi.max_row_groups]abi.RowGroup = @splat(.{}),
+        row_group_count: u32 = 0,
+        /// Full-attention and sliding layers that keep their own KV (`CacheHooks.layout`).
+        full_layers: u32 = 0,
+        sliding_layers: u32 = 0,
+
+        pub fn prices(t: BillTerms) bool {
+            return if (t.flags) |f| f.prices_request else false;
+        }
     };
 
     pub fn billTerms(b: *const Binding) BillTerms {
         if (b.bill_terms) |t| return t;
         var bill: abi.Bill = .{};
         b.table.bill(&b.parsed, &.{ .context = abi.stream_room_cell }, &bill);
-        return .{
+        var t: BillTerms = .{
             .flags = bill.billFlags(),
             .prices_prompt = bill.prefill_bytes != null,
             .kv_per_token = bill.kv_per_token,
@@ -51,6 +65,35 @@ pub const Binding = struct {
             .state_per_token = bill.state_per_token,
             .prefill_attn_keys = bill.prefill_attn_keys,
         };
+        if (!t.prices()) return t;
+        t.ring_row_bytes = bill.fixed_slot_bytes;
+        t.score_width = bill.prefill_score_width;
+        t.prefill_bytes = bill.prefill_bytes;
+        const groups = bill.rowGroups();
+        @memcpy(t.row_groups[0..groups.len], groups);
+        t.row_group_count = @intCast(groups.len);
+        if (b.table.cache.layout) |layout| {
+            var buf: [128]abi.LayerCache = undefined;
+            const n = layout(&b.parsed, null, &buf, buf.len);
+            for (buf[0..@min(n, buf.len)]) |l| if (l.kv_source < 0) switch (l.kind) {
+                .full => t.full_layers += 1,
+                .sliding => t.sliding_layers += 1,
+                else => {},
+            };
+        } else t.full_layers = b.parsed.shell.num_hidden_layers;
+        return t;
+    }
+
+    /// Why a priced bill cannot be served, or null: the bounded reply headroom replaces a whole-request reservation and a
+    /// decode room of its own, and its state's bytes are `ssm_checkpoint`'s.
+    pub fn pricedRefusal(b: *const Binding) ?[]const u8 {
+        const t = b.billTerms();
+        if (!t.prices()) return null;
+        const f = t.flags.?;
+        if (f.reserves_request) return "a Bill that sets prices_request cannot set reserves_request";
+        if (f.decode_room != .by_name) return "a Bill that sets prices_request cannot name a decode room";
+        if (t.state_per_token != 0) return "a Bill that sets prices_request bills its state in ssm_checkpoint, not state_per_token";
+        return null;
     }
 
     /// Called once, after the parse and before any other thread reads the binding.
@@ -89,6 +132,9 @@ pub fn parseServed(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, conf
 
 /// The generic `ModelConfig` of a binding's facts, owning it: for a type the legacy parse cannot read.
 pub fn adapted(b: *Binding) ModelConfig {
+    // Without the contract bit the engine's generic estimate over the shell prices the request, which a plugin's
+    // own geometry can drift from.
+    if (!b.billTerms().prices()) log.warn("[plugin] {s}: its Bill does not set prices_request; admission estimates its requests from the shell\n", .{b.table.name.slice()});
     var cfg = modelConfig(&b.parsed);
     applyLayout(&cfg, b.table, &b.parsed);
     // An outside plugin's images ride the host's patch-grid path (`host/media/plugin_media.zig`).
@@ -138,6 +184,11 @@ pub fn bindTableWith(io: std.Io, a: std.mem.Allocator, dir: []const u8, table: *
         return null;
     }
     b.readBillTerms();
+    if (b.pricedRefusal()) |reason| {
+        log.err("[plugin] {s}: {s}\n", .{ table.name.slice(), reason });
+        b.destroy(a);
+        return null;
+    }
     return b;
 }
 
@@ -195,6 +246,10 @@ pub fn resolve(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, raw_json
         return .{ .declined = "an embedding pack by its folder name" };
     }
     b.readBillTerms();
+    if (b.pricedRefusal()) |reason| {
+        b.destroy(a);
+        return .{ .declined = reason };
+    }
     return .{ .bound = b };
 }
 

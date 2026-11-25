@@ -32,6 +32,8 @@ const kvBytesPerTokenAtBits = @import("bills.zig").kvBytesPerTokenAtBits;
 const statePerTokenBilled = @import("bills.zig").statePerTokenBilled;
 const retainedSsmCheckpointBytes = @import("bills.zig").retainedSsmCheckpointBytes;
 const sessionBytesPerToken = @import("bills.zig").sessionBytesPerToken;
+const contextBytes = @import("bills.zig").contextBytes;
+const price_mod = @import("price.zig");
 const perRequestPrefillChunkEnabled = @import("prefill_chunk.zig").perRequestPrefillChunkEnabled;
 const streamedHotCacheCapped = @import("glm5_bill.zig").streamedHotCacheCapped;
 const GLM5_HOT_CACHE_BYTES = @import("glm5_bill.zig").GLM5_HOT_CACHE_BYTES;
@@ -44,8 +46,9 @@ const PREFIX_CACHE_MEM_DEFAULT = http_server.PREFIX_CACHE_MEM_DEFAULT;
 /// Bytes one cached session at `ctx_tokens` holds: its KV and state, plus the SSM checkpoints
 /// a cold prefill of that length retains, which the commit path bills to the entry.
 pub fn oneSessionEntryBytes(config: *const model_mod.ModelConfig, kv_bits: u64, ctx_tokens: u64, chunk: u64) u64 {
-    return sessionBytesPerToken(config, kv_bits) *| ctx_tokens +| slotFixedKvBytes(config, kv_bits, chunk) +|
-        retainedSsmCheckpointBytes(config, ctx_tokens, 0, chunk);
+    // A priced model's session bytes hold its checkpoints.
+    if (price_mod.priced(config)) return contextBytes(config, kv_bits, ctx_tokens, chunk);
+    return contextBytes(config, kv_bits, ctx_tokens, chunk) +| retainedSsmCheckpointBytes(config, ctx_tokens, 0, chunk);
 }
 
 pub fn defaultPrefixCacheAsk(requested: u64, explicit: bool, session_kv: u64) u64 {
@@ -149,7 +152,7 @@ pub fn planHotCache(
     const chunk = billedPrefillChunk(config, kv_bits, ceiling, active_weights, sizer_ctx_kv, requested, chunk_override);
     const reserve_chunk = clampReserveWidth(config, chunk);
     const reserve = prefillTransientReserve(config, kv_bits, reserve_chunk);
-    const ctx_kv: u64 = sessionBytesPerToken(config, kv_bits) *| ctx_tokens +| slotFixedKvBytes(config, kv_bits, chunk);
+    const ctx_kv: u64 = contextBytes(config, kv_bits, ctx_tokens, chunk);
     return .{
         .chunk = chunk,
         .reserve_chunk = reserve_chunk,
@@ -209,10 +212,18 @@ pub fn resolvedContextForLoad(
     ), ctx_cap);
 }
 
+/// `resolvedContextForLoad` for a priced model: an explicit or pinned context, else the sizer's (`context.pricedContext`).
+fn pricedContextForLoad(config: *const model_mod.ModelConfig, kv_bits: u64, ceiling: u64, active_mem: u64, chunk: u32) u32 {
+    if (manualContext(config) > 0) return manualContext(config);
+    if (config.pinned_context > 0) return config.pinned_context;
+    return autoContextFrom(@import("context.zig").pricedContext(config, kv_bits, ceiling, active_mem, chunk), config.contextCap());
+}
+
 /// The SSD-first call site. Takes the static ceiling (the budget is a property of the machine),
 /// the same reserve constant the RAM arm and `computeMemoryContext` pass, and the boot's
 /// configured KV width (billing at bf16 on a `--kv-quant 8` boot was the 22,464-vs-13,824 MB defect).
 pub fn ssdFirstSessionTokensNow(config: *const model_mod.ModelConfig, kv_bits: u64, ceiling: u64, active_mem: u64, chunk: u32) u32 {
+    if (price_mod.priced(config)) return pricedContextForLoad(config, kv_bits, ceiling, active_mem, chunk);
     return resolvedContextForLoad(
         manualContext(config),
         config.pinned_context,
@@ -227,8 +238,7 @@ pub fn ssdFirstSessionTokensNow(config: *const model_mod.ModelConfig, kv_bits: u
 
 /// The bytes the SSD-first budget floors at: one session at the working context, at the width the cache stores.
 pub fn ssdFirstSessionKvBytes(config: *const model_mod.ModelConfig, kv_bits: u64, ceiling: u64, active_mem: u64, chunk: u32) u64 {
-    return sessionBytesPerToken(config, kv_bits) *|
-        ssdFirstSessionTokensNow(config, kv_bits, ceiling, active_mem, chunk) +| slotFixedKvBytes(config, kv_bits, chunk);
+    return contextBytes(config, kv_bits, ssdFirstSessionTokensNow(config, kv_bits, ceiling, active_mem, chunk), chunk);
 }
 
 /// The SSD-first arm of `prefixCacheMemForLoad`, gate and log included. Null when the arch
@@ -306,6 +316,7 @@ pub fn legacyPrefixCacheAsk() u64 {
 
 /// The context the RAM-first clamp bills, through the one shared pure resolver.
 fn ramFirstContextForLoad(config: *const model_mod.ModelConfig, kv_bits: u64, active_mem: u64, chunk: u32) u32 {
+    if (price_mod.priced(config)) return pricedContextForLoad(config, kv_bits, currentGpuMemoryCeiling(config, active_mem), active_mem, chunk);
     return resolvedContextForLoad(
         manualContext(config),
         config.pinned_context,
@@ -332,9 +343,7 @@ pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, rev
     // Ungated is the previous `prefixCacheMemForLoad`.
     if (!config.longCtxGated()) {
         const chunk: u64 = pinPrefillChunk(config);
-        // `statePerTokenBilled` is 0 off qwen4_exp and a plugin that bills its own state.
-        const ctx_kv: u64 = (kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) +| statePerTokenBilled(config)) *|
-            getEffectiveContextLength(config) +| slotFixedKvBytes(config, kv_bits, chunk);
+        const ctx_kv: u64 = contextBytes(config, kv_bits, getEffectiveContextLength(config), chunk);
         const ask = ungatedHotCacheAsk(config, requested, http_server.launch().prefix_cache_mem_explicit, kv_bits, getEffectiveContextLength(config), chunk);
         const idle_ceiling = idleCacheGpuMemoryCeiling(config, active_mem);
         const transient = prefillTransientReserve(config, kv_bits, chunk);

@@ -931,7 +931,7 @@ test "deepseek_v41 served: restored state is discarded once when only cold prefi
         var refuse_cold = false;
         var mdl: *@import("../deepseek_v41/deepseek_v41.zig").Dsv41Model = undefined;
         var cache: *prefix_cache.HotPrefixCache = undefined;
-        fn fits(_: *const model.ModelConfig, _: usize, _: u32, _: KVQuantConfig, n: u64, _: u64, _: bool, _: bool) bool {
+        fn fits(_: *const model.ModelConfig, _: usize, _: u32, _: KVQuantConfig, n: u64, _: u64, _: bool, _: scheduler.AdmitSpec) bool {
             calls += 1;
             return n == 0 and mdl.dec_state.?.n == 0 and cache.entries.items.len == 0 and !refuse_cold;
         }

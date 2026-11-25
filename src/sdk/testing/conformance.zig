@@ -406,7 +406,124 @@ fn expectModel(io: std.Io, a: Allocator, s: Subject, t: *const model_abi.ModelTa
     if (attention == 0 and b1.kv_per_token != 0) return fail(name, "bills KV with no attention layer", .{});
 
     inline for (@typeInfo(model_abi.Mode).@"enum".field_names) |f| try expectForward(a, &pack, @field(model_abi.Mode, f));
+    try expectPrice(a, &pack, if (t.cache.layout != null) layers[0..n] else null);
     if (pack.parsed.caps.experts_stream) try expectStreamedExperts(io, a, name, t, fx);
+}
+
+/// The rows the price check's prompt writes: past the sliding ring and the 2,048-key threshold some plugins switch at,
+/// across several chunk ends, and bounded for a fixture's run.
+fn pricePromptRows(ring: u32) u64 {
+    return @min(@max(@as(u64, ring) + 4 * price_chunk, 2048 + 2 * price_chunk), 16_384);
+}
+const price_chunk: u64 = 256;
+
+/// Says one gap the price check found. The check stops at the first: it fails a plugin that sets
+/// `BillFlags.prices_request`, and only prints for one that does not (it keeps the engine's estimate until it moves).
+fn priceGap(name: []const u8, comptime what: []const u8, at: u64, held: u64, billed: u64) void {
+    std.debug.print("conformance: plugin {s}: " ++ what ++ " at {d} rows: holds {d} B, its Bill says {d} B\n", .{ name, at, held, billed });
+}
+
+/// The price contract (`BillFlags.prices_request`, `docs/plugin-abi.md`): a prompt run through a plain cache in chunks
+/// past the sliding ring, then a few decode steps. At every step the full layers' KV is the rows times `kv_per_token`,
+/// the rings' rows times `fixed_slot_bytes` (this cache keeps every row), the recurrent state the `ssm_checkpoint` of
+/// that position (one state copy), and every ring append keeps `CacheFacts.sliding_ring` rows. On a real GPU a prompt
+/// forward's peak past what it adds is at most its `prefill_bytes`. Every plugin leaves the deprecated
+/// `CacheFacts.ssm_state.checkpoint_bytes` at 0.
+fn expectPrice(a: Allocator, pack: *Loaded, layout: ?[]const model_abi.LayerCache) !void {
+    const name = pack.name;
+    const p = &pack.parsed;
+    if (p.cache.ssm_state.checkpoint_bytes != 0) return fail(name, "sets the deprecated CacheFacts.ssm_state.checkpoint_bytes (a checkpoint's bytes are Bill.ssm_checkpoint)", .{});
+    var b0: model_abi.Bill = .{};
+    pack.table.bill(p, &.{ .context = 4096 }, &b0);
+    const priced = if (b0.billFlags()) |f| f.prices_request else false;
+    if (priced) {
+        const f = b0.flags;
+        if (b0.state_per_token != 0) return fail(name, "a priced Bill sets state_per_token (its bytes are ssm_checkpoint's)", .{});
+        if (f.reserves_request or f.decode_room != .by_name) return fail(name, "a priced Bill sets reserves_request or a decode room", .{});
+    }
+    if (p.caps.embed or p.caps.owns_decode_state) {
+        if (priced and p.caps.owns_decode_state) std.debug.print("conformance: plugin {s}: keeps its own decode state; its price terms are its own test's to check\n", .{name});
+        return;
+    }
+    const n_layers = p.shell.num_hidden_layers;
+    const vocab = p.shell.vocab_size;
+    const ring = p.cache.sliding_ring;
+    // A plugin without the bit is only read for its first gap.
+    const total = if (priced) pricePromptRows(ring) else 2 * price_chunk;
+    var cache = try test_cache.TestCache.init(a, n_layers);
+    defer cache.deinit();
+    const handles = [_]model_abi.Handle{cache.handle()};
+    const gpu = !mlx.noGpuBackend() and !mlx.virtualGpu();
+    var pos: u64 = 0;
+    while (pos < total + 3) {
+        const rows: u32 = if (pos < total) @intCast(@min(price_chunk, total - pos)) else 1;
+        const tokens = try a.alloc(u32, rows);
+        for (tokens, 0..) |*tok, i| tok.* = @intCast((pos + i) * 7 % vocab + 1);
+        const held_before = heldKv(&cache, layout, n_layers, ring);
+        var active_before: usize = 0;
+        if (gpu) {
+            _ = mlx.mlx_synchronize(pack.stream);
+            _ = mlx.mlx_clear_cache();
+            _ = mlx.mlx_get_active_memory(&active_before);
+            _ = mlx.mlx_reset_peak_memory();
+        }
+        var fo: model_abi.ForwardOut = .{};
+        const mode: model_abi.Mode = if (rows > 1) .prefill else .decode;
+        try expectOk(name, "a prompt chunk of the price check", pack.table.forward(pack.model, &.{ .mode = mode, .rows = rows, .tokens = .of(tokens), .slots = .of(&[_]u32{0}), .positions = .of(&[_]u32{@intCast(pos)}), .caches = .of(&handles), .cache_ops = &test_cache.ops }, &fo));
+        if (fo.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = fo.hidden.ctx });
+        _ = try consumeF32(a, fo.logits);
+        pos += rows;
+        var bill: model_abi.Bill = .{};
+        pack.table.bill(p, &.{ .context = pos }, &bill);
+        const h = heldKv(&cache, layout, n_layers, ring);
+        var gap = true;
+        if (h.full != pos * bill.kv_per_token) {
+            priceGap(name, "full-attention KV is not rows x kv_per_token", pos, h.full, pos * bill.kv_per_token);
+        } else if (h.ring != pos * bill.fixed_slot_bytes) {
+            priceGap(name, "ring KV is not rows x fixed_slot_bytes", pos, h.ring, pos * bill.fixed_slot_bytes);
+        } else if (h.state != bill.ssm_checkpoint) {
+            priceGap(name, "the recurrent state is not ssm_checkpoint at its position", pos, h.state, bill.ssm_checkpoint);
+        } else if (h.ring_ask != 0 and h.ring_ask != ring) {
+            priceGap(name, "a ring append keeps other rows than CacheFacts.sliding_ring", pos, h.ring_ask, ring);
+        } else gap = false;
+        if (!gap and gpu and rows > 1) {
+            var peak: usize = 0;
+            _ = mlx.mlx_get_peak_memory(&peak);
+            const added = (h.full + h.ring + h.state) -| (held_before.full + held_before.ring + held_before.state);
+            const ws = peak -| active_before -| added;
+            const billed = if (bill.prefill_bytes) |f| f(p, pos, rows, 0, 0) else 0;
+            gap = ws > billed;
+            if (gap) priceGap(name, "a prompt forward's working set passes its prefill_bytes", pos, ws, billed);
+        }
+        if (gap) {
+            if (priced) return error.Conformance;
+            return;
+        }
+    }
+}
+
+const HeldKv = struct { full: u64 = 0, ring: u64 = 0, state: u64 = 0, ring_ask: u32 = 0 };
+
+/// What `cache` holds by the price's terms; a sliding layer without a ring (`ring` 0) keeps every row, a full layer's.
+fn heldKv(cache: *const test_cache.TestCache, layout: ?[]const model_abi.LayerCache, n_layers: u32, ring: u32) HeldKv {
+    var h: HeldKv = .{};
+    for (0..n_layers) |i| {
+        const got = cache.held(i);
+        h.state += got.state;
+        if (got.ring != 0) h.ring_ask = got.ring;
+        const l: model_abi.LayerCache = if (layout) |ls| ls[i] else .{};
+        if (l.kv_source >= 0) continue;
+        switch (l.kind) {
+            .full => h.full += got.kv,
+            .sliding => if (ring == 0) {
+                h.full += got.kv;
+            } else {
+                h.ring += got.kv;
+            },
+            else => {},
+        }
+    }
+    return h;
 }
 
 /// A plugin that streams its experts (`Caps.experts_stream`) serves the same logits streamed as in memory, over its

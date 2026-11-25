@@ -43,16 +43,17 @@ pub const PrefillRequestTerms = struct {
     dq_min_rows: u64 = PREFILL_DQ_GEMM_MIN_M,
 };
 
-pub fn prefillMemoryNeeded(seq: u64, heads: u64, kv_heads: u64, kv_per_tok: u64, hdim: u64, score_hdim: u64, hidden: u64, ffn: u64, kv_bits: u64, chunk: u64, attn_keys: u64, stream_per_tok: u64, dequant_weights: u64, req: PrefillRequestTerms) u64 {
+/// The working set of one dense prompt forward of `chunk` rows whose keys end at `seq`, without its KV, its floor or
+/// the 5/4 margin: the score sheet a composed SDPA forms (none for a fused head width) and the QKV/MLP envelope. A
+/// priced plugin's `Bill.prefill_bytes` may return it from its own geometry.
+pub fn forwardWorkingSet(seq: u64, chunk: u64, heads: u64, score_hdim: u64, hidden: u64, ffn: u64, attn_keys: u64, stream_per_tok: u64) u64 {
     // A forward is never wider than the prompt: a prompt shorter than the
     // chunk runs ONE seq-wide forward, so the per-chunk transient envelope
     // scales with min(chunk, seq) — billing the raw chunk cap rejected a
     // 31-token prompt for "needing" 6.2 GB on a memory-squeezed hy_v3 host
     // No-op for prompts >= one chunk.
     const fwd: u64 = @min(chunk, @max(seq, 1));
-    const kv_bytes: u64 = seq * kvBytesPerTokenAtBits(kv_per_tok, kv_bits);
     const scores: u64 = if (!prefillHeadDimFused(@intCast(score_hdim))) heads * fwd * @min(attn_keys, seq) * 2 else 0;
-    const dequant: u64 = if (kv_bits < 16) (if (req.dequant_width_per_token) |width| seq * width else 2 * seq * kv_heads * hdim * 2) else 0;
     const mlp: u64 = 8 * fwd * @max(hidden, ffn) * 2;
     // The MLP envelope alone is not the whole per-token working set: an arch
     // with its own prefill streams (linear-attention layers, MoE gather-sort
@@ -60,7 +61,14 @@ pub fn prefillMemoryNeeded(seq: u64, heads: u64, kv_heads: u64, kv_per_tok: u64,
     // historical 3-envelope bill so no arch's admission ever LOOSENS: that
     // figure is measured 1.7x-5x conservative on plain attention archs (muse,
     // lfm2) and would be a 33% UNDER-bill on a GatedDeltaNet hybrid.
-    const envelope: u64 = @max(3 * mlp, mlp + fwd * stream_per_tok);
+    return scores + @max(3 * mlp, mlp + fwd * stream_per_tok);
+}
+
+pub fn prefillMemoryNeeded(seq: u64, heads: u64, kv_heads: u64, kv_per_tok: u64, hdim: u64, score_hdim: u64, hidden: u64, ffn: u64, kv_bits: u64, chunk: u64, attn_keys: u64, stream_per_tok: u64, dequant_weights: u64, req: PrefillRequestTerms) u64 {
+    const fwd: u64 = @min(chunk, @max(seq, 1));
+    const kv_bytes: u64 = seq * kvBytesPerTokenAtBits(kv_per_tok, kv_bits);
+    const dequant: u64 = if (kv_bits < 16) (if (req.dequant_width_per_token) |width| seq * width else 2 * seq * kv_heads * hdim * 2) else 0;
+    const scores_and_envelope = forwardWorkingSet(seq, chunk, heads, score_hdim, hidden, ffn, attn_keys, stream_per_tok);
     // The dequant+GEMM prefill route (transformer.prefillDqGemm) materializes
     // a bf16 copy of the weight it is about to multiply plus its transpose,
     // and only at forwards wide enough to take that route. Measured
@@ -69,7 +77,7 @@ pub fn prefillMemoryNeeded(seq: u64, heads: u64, kv_heads: u64, kv_per_tok: u64,
     // already dominates.
     const dq_weights: u64 = if (fwd >= req.dq_min_rows) dequant_weights else 0;
     const gross: u64 = kv_bytes + req.reserved_kv_bytes + req.state_bytes + req.checkpoint_bytes +
-        req.grow_coexist_bytes + req.slot_fixed_kv_bytes + req.mtp_head_kv_bytes + scores + dequant + envelope + dq_weights + PREFILL_RUNTIME_FLOOR_BYTES;
+        req.grow_coexist_bytes + req.slot_fixed_kv_bytes + req.mtp_head_kv_bytes + scores_and_envelope + dequant + dq_weights + PREFILL_RUNTIME_FLOOR_BYTES;
     // The one place a warm turn's resident rows leave the bill, inside the 5/4.
     return (gross -| req.shared_resident_bytes) * 5 / 4;
 }

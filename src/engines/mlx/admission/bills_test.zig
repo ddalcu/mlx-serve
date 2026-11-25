@@ -1730,3 +1730,7 @@ test "a plugin's state per token joins the session and admission bills" {
     qwen4.plugin = &binding;
     try t.expectEqual(own, statePerTokenBilled(&qwen4));
 }
+
+test {
+    _ = @import("price_rows_test.zig");
+}

@@ -47,6 +47,7 @@ const prefillMemoryNeeded = @import("bills.zig").prefillMemoryNeeded;
 const dsv4PrefillMemoryNeeded = @import("../../../plugins/deepseek_v4/bill.zig").dsv4PrefillMemoryNeeded;
 const dsv41_mod = @import("../../../plugins/deepseek_v41/deepseek_v41.zig");
 const PREFILL_RUNTIME_FLOOR_BYTES = @import("bills.zig").PREFILL_RUNTIME_FLOOR_BYTES;
+const price_mod = @import("price.zig");
 
 /// DeepSeek-V4.1's prompt pass (`deepseek_v41.prefillBytes`) over the engine's config.
 pub fn dsv41PrefillMemoryNeeded(config: *const model_mod.ModelConfig, seq: u64, chunk: u64) u64 {
@@ -58,6 +59,7 @@ const prefillFfnWidth = @import("bills.zig").prefillFfnWidth;
 const statePerTokenBilled = @import("bills.zig").statePerTokenBilled;
 const reservedCacheTokens = @import("bills.zig").reservedCacheTokens;
 const sessionBytesPerToken = @import("bills.zig").sessionBytesPerToken;
+const contextBytes = @import("bills.zig").contextBytes;
 const glm5PrefillMemoryNeeded = @import("glm5_bill.zig").glm5PrefillMemoryNeeded;
 const prefillRequestTerms = @import("bills.zig").prefillRequestTerms;
 const AdmissionVerdict = @import("admit.zig").AdmissionVerdict;
@@ -182,7 +184,7 @@ pub fn sizerCtxKvBytes(config: *const model_mod.ModelConfig, kv_bits: u64) u64 {
     if (manualContext(config) == 0) return 0;
     // Runs inside `pinPrefillChunk`: before the pin, bill the widest rung.
     const chunk: u64 = if (config.pinned_prefill_chunk > 0) config.pinned_prefill_chunk else generate_mod.WIDE_PREFILL_CHUNK;
-    return sessionBytesPerToken(config, kv_bits) *| manualContext(config) +| slotFixedKvBytes(config, kv_bits, chunk);
+    return contextBytes(config, kv_bits, manualContext(config), chunk);
 }
 
 /// Freeze this model's prefill chunk at load, from live memory. Idempotent.
@@ -245,6 +247,11 @@ pub fn prefillNeededAtChunk(
     chunk: u64,
     warm: WarmPrefix,
 ) u64 {
+    // A priced plugin's request is its price. A streamed one's room was reserved at load (`plugin/driver.zig`).
+    if (price_mod.priced(config)) {
+        if (config.plugin.?.parsed.caps.streamed_weights) return 0;
+        return price_mod.admissionPrice(config, seq, max_tokens, kv_bits, chunk, warm);
+    }
     // deepseek_v4 gets its own estimator: it sub-chunks prefill internally and its state is module-owned f32.
     const is_dsv4: bool = std.mem.eql(u8, config.model_type, "deepseek_v4") and config.dsv4_n_compress_ratios > 0;
     const heads: u64 = config.num_attention_heads;
@@ -337,7 +344,7 @@ pub fn requestPrefillChunkNow(
     warm_matched: u64,
     warm_capacity: u64,
     warm_will_donate: bool,
-    enable_mtp: bool,
+    spec: @import("bills.zig").Spec,
 ) u32 {
     const pin: u32 = config.pinned_prefill_chunk;
     const explicit: u32 = explicitPrefillChunk();
@@ -349,12 +356,14 @@ pub fn requestPrefillChunkNow(
     var active_mem: usize = 0;
     _ = mlx.mlx_get_active_memory(&active_mem);
     const available: u64 = currentGpuMemoryCeiling(config, active_mem) -| active_mem;
-    const warm = WarmPrefix{ .matched_tokens = warm_matched, .capacity_tokens = warm_capacity, .will_donate = warm_will_donate, .mtp_on = enable_mtp };
+    const warm = WarmPrefix{ .matched_tokens = warm_matched, .capacity_tokens = warm_capacity, .will_donate = warm_will_donate, .mtp_on = spec.mtp, .verify_snapshot = spec.verify_snapshot };
     const chosen = chooseRequestPrefillChunk(config, seq, max_tokens, kv_bits, available, pin, 0, warm);
     if (chosen != pin) {
         const width: u64 = chosen;
-        const terms = prefillRequestTerms(config, seq, max_tokens, kv_bits, width, warm);
-        const kv_bytes: u64 = seq *| kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) +| terms.reserved_kv_bytes;
+        const kv_bytes: u64 = if (price_mod.priced(config))
+            price_mod.requestPrice(config, .{ .seq = seq, .max_tokens = max_tokens, .kv_bits = kv_bits, .chunk = width, .warm = warm }).kv
+        else
+            seq *| kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) +| prefillRequestTerms(config, seq, max_tokens, kv_bits, width, warm).reserved_kv_bytes;
         log.debug("[prefill] chunk {d} for this request (reserve {d} MB beside KV {d} MB)\n", .{ width, prefillTransientReserve(config, kv_bits, width) >> 20, kv_bytes >> 20 });
     }
     return chosen;
@@ -385,6 +394,7 @@ pub fn prefillChunkCost(
     width: u64,
     kv_len: u64,
 ) u64 {
+    if (price_mod.priced(config)) return price_mod.chunkCost(config, kv_bits, width, kv_len);
     const per_tok: u64 = kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) +|
         statePerTokenBilled(config);
     return prefillTransientReserveAtKv(config, kv_bits, width, kv_len) +| (width *| per_tok);

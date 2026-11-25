@@ -130,6 +130,12 @@ pub const Slot = struct {
     serial_reason_logged: bool = false,
     memory_hold_logged: bool = false,
     memory_promised: u64 = 0,
+    /// A priced model's decode grow promised to the ledger until this tick ends (`admission/pending.zig`).
+    grow_promised: u64 = 0,
+    grow_wait_logged: bool = false,
+    /// The KV rows a priced plugin that keeps its own KV holds for this slot, as the engine last asked it
+    /// (`AuxHooks.reserve`); 0 = none asked.
+    module_kv_cap: u64 = 0,
     /// This tick decodes plain (batched) although the slot's MTP head is armed: the
     /// batched forward captures its hidden so the next solo tick can resume speculating.
     mtp_plain_tick: bool = false,

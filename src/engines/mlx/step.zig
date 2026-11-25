@@ -9,6 +9,7 @@ const log = @import("../../sdk/util/log.zig");
 const io_util = @import("../../sdk/util/io_util.zig");
 const sleep_inhibit = @import("runtime/sleep_inhibit.zig");
 const testing = std.testing;
+const mlx_ffi = @import("../../mlx/ffi.zig");
 
 const slotHoldsForMemory = @import("admission/pending.zig").slotHoldsForMemory;
 const releasePromise = @import("admission/pending.zig").releasePromise;
@@ -110,6 +111,10 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
         return .finished;
     }
     if (slotHoldsForMemory(sch, slot)) return .held;
+    var active_before: usize = 0;
+    _ = mlx_ffi.mlx_get_active_memory(&active_before);
+    var peak_before: usize = 0;
+    _ = mlx_ffi.mlx_get_peak_memory(&peak_before);
     var prefill_sw = io_util.Stopwatch.init(sch.io);
     var qsa_gap_retried = false;
     prefill: while (true) {
@@ -140,6 +145,11 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
     }
     if (slot.state == .errored or slot.cancelled.load(.acquire)) return .errored;
     slot.prefill_ns = prefill_sw.read() -| slot.prefill_interleaved_ns;
+    if (slot.model.config) |cfg| if (cfg.pricesRequest()) {
+        var active_now: usize = 0;
+        _ = mlx_ffi.mlx_get_active_memory(&active_now);
+        @import("admission/held.zig").logHeld(slot, .prompt, active_before, peak_before, @import("../../host/registry/memory_ceiling.zig").currentGpuMemoryCeiling(cfg, active_now) -| active_before);
+    };
     slot.emitPrefilled();
     publishFirstToken(slot);
     if (slot.prefill_interleaved_ns > 0) log.debug("[interleave] prefill {d} ms, hosted decode {d} ms\n", .{

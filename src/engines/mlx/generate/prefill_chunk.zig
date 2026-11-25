@@ -421,7 +421,8 @@ pub const ChunkPool = struct {
 /// Tokens of KV capacity this prefill reserves up front (#353). A multi-chunk prompt reserves
 /// itself plus one chunk of slack on every arch, since each chunk-by-chunk grow copies the whole
 /// cache; generation headroom is pre-bought only under `longCtxGated`. A request whose bill reserves it
-/// (`glm5_bill.reservesRequest`) reserves it all, so its decode never grows.
+/// (`glm5_bill.reservesRequest`) reserves it all, so its decode never grows; a priced model's every request reserves
+/// its prompt, a bounded reply headroom and one chunk.
 pub fn reservedPrefillTokens(
     config: *const model_mod.ModelConfig,
     seq: u64,
@@ -429,6 +430,8 @@ pub fn reservedPrefillTokens(
     chunk: u64,
 ) u64 {
     if (glm5_bill.reservesRequest(config)) return wholeRequestTokens(seq, max_tokens, getEffectiveContextLength(config));
+    // A priced model's request reserves the rows its price counts (`admission/price.zig` `reservedRows`).
+    if (config.pricesRequest()) return @import("../admission/price.zig").reservedRows(seq, max_tokens, @min(chunk, @max(seq, 1)), getEffectiveContextLength(config));
     const prompt = if (seq > chunk) seq +| chunk else 0;
     if (!config.longCtxGated()) return prompt;
     return @max(prompt, transformer_mod.KVCache.reservedTokens(seq, max_tokens, chunk, config.max_position_embeddings));

@@ -13,7 +13,7 @@ pub const TestCache = struct {
     a: Allocator,
     layers: []Layer,
 
-    const Layer = struct { k: Array = .{}, v: Array = .{}, conv: Array = .{}, ssm: Array = .{}, conv_input: Array = .{}, state_seq: Array = .{}, rows: u64 = 0 };
+    const Layer = struct { k: Array = .{}, v: Array = .{}, conv: Array = .{}, ssm: Array = .{}, conv_input: Array = .{}, state_seq: Array = .{}, rows: u64 = 0, ring: u32 = 0 };
 
     pub fn init(a: Allocator, n_layers: usize) !TestCache {
         const layers = try a.alloc(Layer, n_layers);
@@ -31,7 +31,19 @@ pub const TestCache = struct {
     pub fn handle(self: *TestCache) abi.Handle {
         return @ptrCast(self);
     }
+
+    /// The bytes layer `layer` holds: its K/V rows (every row, a ring's too) and its recurrent state (conv and ssm,
+    /// the copy a checkpoint takes), and the ring rows its last `append_ring` asked to keep (0 = none).
+    pub fn held(self: *const TestCache, layer: usize) struct { kv: u64, state: u64, ring: u32 } {
+        const l = &self.layers[layer];
+        return .{ .kv = bytesOf(l.k) + bytesOf(l.v), .state = bytesOf(l.conv) + bytesOf(l.ssm), .ring = l.ring };
+    }
 };
+
+fn bytesOf(x: Array) u64 {
+    if (x.ctx == null) return 0;
+    return @as(u64, mlx.mlx_array_size(x)) * mlx.mlx_array_itemsize(x);
+}
 
 pub const ops: abi.CacheOps = .{
     .len = len,
@@ -114,8 +126,9 @@ fn append(h: abi.Handle, layer: u32, k: abi.Array, v: abi.Array, keep: u32, s: a
     return .ok;
 }
 
-/// Keeps every row: a ring only bounds memory, and the view is the same tail.
-fn appendRing(h: abi.Handle, layer: u32, k: abi.Array, v: abi.Array, keep: u32, _: u32, _: u32, s: abi.Stream, out: *abi.KvView) callconv(.c) abi.Verdict {
+/// Keeps every row: a ring only bounds memory, and the view is the same tail. Records the ring it was asked to keep.
+fn appendRing(h: abi.Handle, layer: u32, k: abi.Array, v: abi.Array, keep: u32, _: u32, ring: u32, s: abi.Stream, out: *abi.KvView) callconv(.c) abi.Verdict {
+    of(h).layers[layer].ring = ring;
     return append(h, layer, k, v, keep, s, out);
 }
 

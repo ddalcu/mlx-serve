@@ -12,6 +12,7 @@ const configuredKvQuantFor = @import("../../../host/http/server.zig").configured
 const resolvedPrefixCacheMem = @import("hot_cache_plan.zig").resolvedPrefixCacheMem;
 const getEffectiveContextLength = @import("context.zig").getEffectiveContextLength;
 const qsaMaskBytes = @import("../../../plugins/qwen4_exp/bill.zig").qsaMaskBytes;
+const price_mod = @import("price.zig");
 
 /// The process-wide KV width a request gets when it names none — the same
 /// expression `checkAttentionMemory` falls back to, so the sizer and the
@@ -51,6 +52,7 @@ pub fn prefillTransientReserveAtKv(
     chunk: u64,
     kv_len: u64,
 ) u64 {
+    if (price_mod.priced(config)) return price_mod.transientReserve(config, kv_bits, chunk, kv_len);
     const seq: u64 = @max(kv_len, chunk);
     // The arch that bills its own prompt pass is priced the same way here as at admission (`prefillNeededAtChunk`).
     if (config.isDsv41()) return @import("prefill_chunk.zig").dsv41PrefillMemoryNeeded(config, seq, chunk);
@@ -92,6 +94,9 @@ pub fn aneGateHeadroom(config: *const model_mod.ModelConfig, chunk: u32) u64 {
         @min(ane_mod.MIN_CONTEXT_TOKENS, config.max_position_embeddings)
     else
         ane_mod.MIN_CONTEXT_TOKENS;
+    if (price_mod.priced(config)) return ane_mod.GATE_BASELINE_BYTES +|
+        price_mod.requestPrice(config, .{ .seq = ctx, .max_tokens = 0, .kv_bits = kv_bits, .chunk = chunk }).total() +|
+        resolvedPrefixCacheMem();
     return ane_mod.GATE_BASELINE_BYTES +|
         (kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) *| ctx) +|
         resolvedPrefixCacheMem() +|
@@ -177,6 +182,12 @@ pub const prefillMemoryNeeded = sdk_bill.prefillMemoryNeeded;
 /// every 4th layer, so 4 layers' worth is what the peak holds.
 const MOE_PREFILL_COEXIST: u64 = transformer_mod.Transformer.PREFILL_EVAL_CADENCE_DEFAULT;
 
+/// What a request's spec path holds beside its KV, as the engine wires it for its slot (`spec/wiring.zig` `slotSpec`):
+/// the MTP head's own rows, and a KV snapshot at every verify (PLD, the drafter round and the engine's MTP round on a
+/// trunk without recurrent entries that does not truncate), which shares every layer's buffer, so each appended layer
+/// is copied whole.
+pub const Spec = struct { mtp: bool = false, verify_snapshot: bool = false };
+
 /// What a warm turn already holds. A RAM hot-cache restore hands the slot the entry's KV
 /// buffers without allocating another copy, so `available` is already net of them and
 /// billing them again refused a 786k warm turn whose own entry was resident. KV only: the
@@ -192,6 +203,8 @@ pub const WarmPrefix = struct {
     /// is copied whole by the first append, so crediting it is an under-bill.
     will_donate: bool = false,
     mtp_on: bool = false,
+    /// The request's spec path takes a KV snapshot at every verify (`Spec.verify_snapshot`).
+    verify_snapshot: bool = false,
 
     /// Rows of KV this request will not allocate: the rows the restored buffer already holds.
     /// Capacity is a ceiling on the credit, never a switch: a growing chain outruns its capacity
@@ -283,6 +296,7 @@ pub fn glm5DequantWidth(config: *const model_mod.ModelConfig) u64 {
 ///
 /// Attention-only archs return 0 and keep exactly the bill they had.
 pub fn prefillStreamBytesPerToken(config: *const model_mod.ModelConfig) u64 {
+    std.debug.assert(!config.pricesRequest());
     return prefillStreamBytesPerTokenOn(config, transformer_mod.verifyQmmNaxAvailable());
 }
 
@@ -413,6 +427,13 @@ fn mtpHeadStateBytesPerToken(config: *const model_mod.ModelConfig) u64 {
 /// A loaded head drafts by default, so its KV is billed unless the model opts out.
 pub fn mtpHeadBilled(config: *const model_mod.ModelConfig) bool {
     return config.mtp_override != false;
+}
+
+/// What a session of `ctx` tokens holds at width `chunk` (its KV, state and rings; a priced model's whole persistent
+/// price): the context bar's and the hot cache's session bytes.
+pub fn contextBytes(config: *const model_mod.ModelConfig, kv_bits: u64, ctx: u64, chunk: u64) u64 {
+    if (price_mod.priced(config)) return price_mod.sessionBytes(config, kv_bits, ctx, chunk);
+    return sessionBytesPerToken(config, kv_bits) *| ctx +| slotFixedKvBytes(config, kv_bits, chunk);
 }
 
 pub fn sessionBytesPerToken(config: *const model_mod.ModelConfig, kv_bits: u64) u64 {

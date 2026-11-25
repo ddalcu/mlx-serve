@@ -218,7 +218,38 @@ fn ceilingFor(config: ?*const model_mod.ModelConfig, active_mem: u64, holder: Ho
     ) -| ane_bytes;
 }
 
+/// PURE: the base pool's room to grow, `limit` less the `cache_mem` it holds, while free RAM binds the ceiling: MLX
+/// takes that growth from the free RAM the ceiling counts as available. 0 while the working-set limit or the wired floor
+/// binds (MLX frees its pool before it passes the working set) and under MLX's own pool limit (`limit` 0).
+pub fn poolRoomFrom(working_set_limit: u64, footprint: u64, free_system: u64, wired_floor: u64, cache_mem: u64, limit: u64) u64 {
+    if (limit == 0) return 0;
+    const physical = physicalMemoryCeiling(working_set_limit, footprint, free_system);
+    if (physical >= working_set_limit or wired_floor >= physical) return 0;
+    return limit -| cache_mem;
+}
+
+/// `poolRoomFrom` read off the machine, at the pool limit `mlx/state.zig` set.
+pub fn poolRoomNow(config: ?*const model_mod.ModelConfig, active_mem: u64) u64 {
+    var cache_mem: usize = 0;
+    _ = mlx.mlx_get_cache_memory(&cache_mem);
+    const limit = @import("../../mlx/state.zig").mlxCacheLimitFromEnv(env.span(.MLX_SERVE_CACHE_LIMIT), metrics.getTotalMemBytes());
+    return poolRoomFrom(getGpuWorkingSetLimit(), active_mem +| @as(u64, cache_mem), freeFor(.request), wiredCeilingFloorFor(config), cache_mem, limit);
+}
+
 // ── tests ──
+
+test "poolRoomFrom: the pool's room counts only while free RAM binds the ceiling" {
+    const gb: u64 = 1 << 30;
+    // Free RAM binds (60 + 2 + 20 < 100): the pool may still grow 6 GB out of that free RAM.
+    try testing.expectEqual(6 * gb, poolRoomFrom(100 * gb, 62 * gb, 20 * gb, 0, 2 * gb, 8 * gb));
+    // The working set binds: MLX frees its pool first.
+    try testing.expectEqual(@as(u64, 0), poolRoomFrom(100 * gb, 62 * gb, 60 * gb, 0, 2 * gb, 8 * gb));
+    // A wired floor above the physical ceiling binds.
+    try testing.expectEqual(@as(u64, 0), poolRoomFrom(100 * gb, 62 * gb, 20 * gb, 90 * gb, 2 * gb, 8 * gb));
+    // MLX's own limit (the off-switch) and a full pool add nothing.
+    try testing.expectEqual(@as(u64, 0), poolRoomFrom(100 * gb, 62 * gb, 20 * gb, 0, 2 * gb, 0));
+    try testing.expectEqual(@as(u64, 0), poolRoomFrom(100 * gb, 62 * gb, 20 * gb, 0, 9 * gb, 8 * gb));
+}
 
 test "an explicitly raised iogpu.wired_limit_mb is a FLOOR under the ceiling" {
     // Bar: a raised sysctl lifts the free-RAM term and nothing else; every other arch and the

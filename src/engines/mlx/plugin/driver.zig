@@ -202,20 +202,7 @@ fn streamRoomDecodeAt(config: *const ModelConfig, ceiling: u64, margin: u64) u64
     return ceiling -| need -| coarse -| margin;
 }
 
-/// The chunk the engine runs for a `seq`-token prompt (generate/init.zig's, at the prompt's final KV length): an explicit
-/// `--prefill-chunk`, else the default, never past `prefillChunkMax`, narrowed so one layer's score sheet stays within
-/// `PREFILL_SCORES_BUDGET_BYTES` (`boundedPrefillChunk`). A model that forms no score sheet keeps the base chunk.
-fn promptChunkAt(config: *const ModelConfig, seq: u64) u32 {
-    return @intCast(config.cappedPrefillChunk(@import("../generate/prefill_chunk.zig").effectivePrefillChunk(
-        config.prefillScoreHeadDim(),
-        config.num_attention_heads,
-        @intCast(seq),
-        config.has_sliding_window,
-        config.isMoe(),
-        config.longCtxGated(),
-        config.pinned_prefill_chunk,
-    )));
-}
+const promptChunkAt = @import("../admission/price.zig").promptChunkAt;
 
 /// A streamed plugin's prompt bill for a `seq`-token request at `chunk`: its own term, plus the checkpoints a
 /// whole-prompt pass holds (`ssm_checkpoint` each, in the prompt bill's 5/4), or a built-in GLM's engine bill
@@ -223,6 +210,8 @@ fn promptChunkAt(config: *const ModelConfig, seq: u64) u32 {
 fn streamPromptNeed(config: *const ModelConfig, seq: u64, chunk: u32) ?u64 {
     const b = config.plugin orelse return null;
     if (!b.parsed.caps.streamed_weights) return null;
+    // A priced plugin's `prefill_bytes` is one forward's working set: the room is the engine's price of the request.
+    if (b.billTerms().prices()) return @import("../admission/price.zig").requestPrice(config, .{ .seq = seq, .max_tokens = 0, .chunk = chunk }).total();
     var bill: abi.Bill = .{};
     b.table.bill(&b.parsed, &.{ .context = seq }, &bill);
     if (bill.prefill_bytes) |prefill| {
@@ -1067,6 +1056,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     const fit_key: ?[]u8 = if (b.parsed.caps.streamed_weights) @import("fit_key.zig").hostKey(a, io, fs.root, config, &dir) catch null else null;
     defer if (fit_key) |k| a.free(k);
     const grow = streamGrowAt(config, @import("../admission/context.zig").getEffectiveContextLength(config), growthStart(&dir, ceiling, fit_key));
+    const kv = @import("../../../host/http/server.zig").configuredKvQuantFor(config);
     const m = b.table.load(&.{
         .model_dir = abi.Str.of(model_dir),
         .dir = &dir,
@@ -1085,6 +1075,8 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
         .pair_remote = if (config.dist_dsv41) |p| .{ .first = @intCast(p.lo), .count = @intCast(p.hi - p.lo) } else .{},
         .tp_rank = if (config.dist_shard) |sh| sh.rank else 0,
         .tp_size = if (config.dist_shard) |sh| sh.size else 0,
+        .kv_bits = if (kv.scheme == .off) 0 else @intCast(kv.bits),
+        .kv_group_size = if (kv.scheme == .off) 0 else @intCast(kv.group_size),
     }, &why) orelse {
         if (why.code == .too_large) {
             log.warn("[plugin] {s}: load refused: {s}\n", .{ b.table.name.slice(), why.why.slice() });
@@ -1919,6 +1911,13 @@ pub fn auxDescribe(xfm: *const Transformer, snap: abi.Handle, out: *abi.AuxSnaps
 pub fn auxPrefixKey(xfm: *const Transformer, ids: []const u32, media: ?Array, out: *u64) abi.Verdict {
     const b = auxBinding(xfm) orelse return abi.Verdict.refuse(.unsupported, "model auxiliary hooks are unavailable or too short");
     return b.hooks.prefix_key(b.model, .of(ids), .{ .ctx = if (media) |m| m.ctx else null }, out);
+}
+
+/// Asks the plugin to hold `tokens` rows of KV for `slot` (`AuxHooks.reserve`): a priced plugin that keeps its own KV
+/// grows it to the rows the engine priced, by the engine's capacity rule (`KVCache.capacityFor`).
+pub fn auxReserve(xfm: *const Transformer, slot: u32, tokens: u64) abi.Verdict {
+    const b = auxBinding(xfm) orelse return abi.Verdict.refuse(.unsupported, "model auxiliary hooks are unavailable or too short");
+    return b.hooks.reserve(b.model, slot, tokens);
 }
 
 pub fn auxBeginPrompt(xfm: *const Transformer, slot: u32, prompt: []const u32, media: ?Array, restored_at: u64, capture: bool) abi.Verdict {
@@ -2816,4 +2815,34 @@ test "plugin driver: a native round that reports a position other than its start
     Fake.extra = 0;
     _ = try nativeRound(&x, &ctx, 5, .{ .cap = 4 });
     try t.expectEqual(@as(usize, 14), kv.step);
+}
+
+/// A streamed plugin whose Bill sets `BillFlags.prices_request`: `kv` bytes a KV row and a 1 GiB forward.
+const PricedStreamProbe = struct {
+    var kv: u64 = 0;
+    fn prefill(_: *const abi.Parsed, _: u64, _: u32, _: u8, _: u64) callconv(.c) u64 {
+        return 1 << 30;
+    }
+    fn bill(_: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
+        // `BillFlags.prices_request`, bit 5 of the flag word.
+        out.* = .{ .kv_per_token = kv, .prefill_bytes = &prefill, .flags = @bitCast(@as(u32, 1 << 5)) };
+    }
+};
+
+test "driver: a priced streamed plugin's room leaves the engine's price of the cell request, its KV rows included" {
+    var table: abi.ModelTable = undefined;
+    table.bill = &PricedStreamProbe.bill;
+    table.cache = &.{};
+    var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true } } };
+    var cfg = ModelConfig{ .plugin = &binding, .pinned_prefill_chunk = 4096, .pinned_context = 1 << 20 };
+    const l = @import("../../../host/http/server.zig").launch();
+    const saved = l.prefix_cache_capacity;
+    defer l.prefix_cache_capacity = saved;
+    l.prefix_cache_capacity = 0;
+    PricedStreamProbe.kv = 0;
+    const without = streamRoomAt(&cfg, 100 << 30, 8 << 30);
+    PricedStreamProbe.kv = 81_920;
+    const with = streamRoomAt(&cfg, 100 << 30, 8 << 30);
+    // The cell's 17,408 prompt rows at least, at the 5/4 margin: the room was its own forward term alone.
+    try std.testing.expect(without -| with >= abi.stream_room_cell * 81_920 * 5 / 4);
 }
