@@ -1503,6 +1503,9 @@ pub fn nativeEveryRound(xfm: *const Transformer) bool {
 pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) !abi.Round {
     const b = xfm.plugin.?;
     if (ctx.ablation != null) try roundServes(xfm, b, ctx);
+    // Nothing grows inside the round's graph: its token and up to `cap` drafts grow the engine's KV first, rows the
+    // decode tick's grow gate priced (`price.decodeRows`). `settleNativeRound` alone truncates after it.
+    try growAheadOf(xfm, ctx, 1 + @as(usize, @min(cap, abi.max_round_tokens)));
     const nd = nativeDrafter(xfm).?;
     const tokens = [_]u32{t1};
     const slot_ids = [_]u32{settle.slotId(b, ctx)};
@@ -1630,6 +1633,9 @@ pub const DraftLaw = struct { temperature: f32, seed: u64 };
 pub fn nativeVerify(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) !Verified {
     const b = xfm.plugin.?;
     if (ctx.ablation != null) try roundServes(xfm, b, ctx);
+    // Nothing grows inside the round's graph: its token and up to `cap` drafts grow the engine's KV first, rows the
+    // decode tick's grow gate priced (`price.decodeRows`). `settleNativeRound` alone truncates after it.
+    try growAheadOf(xfm, ctx, 1 + @as(usize, @min(cap, abi.max_round_tokens)));
     const nd = nativeDrafter(xfm).?;
     const tokens = [_]u32{t1};
     const slot_ids = [_]u32{settle.slotId(b, ctx)};
@@ -2708,6 +2714,8 @@ test "plugin driver: a native verify carries the slot's cache, its ops and the s
     var bound: Bound = .{ .table = &Fake.table, .model = &m, .positions = .hybrid };
     var x: Transformer = undefined;
     x.plugin = &bound;
+    // An unpriced model: its round grows nothing ahead.
+    x.config.plugin = null;
     x.batched_kv_append_override = null;
     const zero = [_]u8{0};
     const suppress = mlx.mlx_array_new_data(&zero, &[_]c_int{1}, 1, .bool_);
@@ -2751,6 +2759,8 @@ test "plugin driver: a native round and a finish move moe_seq_offset with cache.
     var bound: Bound = .{ .table = &Fake.table, .model = &m, .positions = .hybrid };
     var x: Transformer = undefined;
     x.plugin = &bound;
+    // An unpriced model: its round grows nothing ahead.
+    x.config.plugin = null;
     x.suppress_mask = null;
     // A model whose layers the engine's cache does not hold (no entries): the settle checks positions only.
     var kv: KVCache = undefined;
@@ -2835,6 +2845,8 @@ test "plugin driver: a native round that reports a position other than its start
     var bound: Bound = .{ .table = &Fake.table, .model = &m, .positions = .hybrid };
     var x: Transformer = undefined;
     x.plugin = &bound;
+    // An unpriced model: its round grows nothing ahead.
+    x.config.plugin = null;
     x.suppress_mask = null;
     var kv: KVCache = undefined;
     kv.entries = &.{};
@@ -2853,6 +2865,75 @@ test "plugin driver: a native round that reports a position other than its start
     Fake.extra = 0;
     _ = try nativeRound(&x, &ctx, 5, .{ .cap = 4 });
     try t.expectEqual(@as(usize, 14), kv.step);
+}
+
+// Bar: nothing grows inside a native round's graph. A priced model's engine KV covers the round's token and drafts
+// before the plugin's step runs; the step then writes inside the capacity it was handed.
+test "plugin driver: a priced native round grows the engine's KV for its rows before its graph" {
+    const t = std.testing;
+    if (mlx.virtualGpu() or mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const Fake = struct {
+        var cache: *KVCache = undefined;
+        var cap_at_step: u64 = 0;
+        fn rowsOf(n: usize) !mlx.mlx_array {
+            var flat = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(flat);
+            try mlx.check(mlx.mlx_arange(&flat, 0, @floatFromInt(n * 8), 1.0, .float32, mlx.gpuStream()));
+            var k = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_reshape(&k, flat, &[_]c_int{ 1, 1, @intCast(n), 8 }, 4, mlx.gpuStream()));
+            return k;
+        }
+        fn step(_: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            cap_at_step = cache.fullFacts().cap;
+            // The round keeps its token alone: one row written, inside the capacity.
+            const k = rowsOf(1) catch return abi.Verdict.refuse(.unsupported, "fixture rows");
+            defer _ = mlx.mlx_array_free(k);
+            var view = cache.update(0, k, k, mlx.gpuStream(), 0) catch return abi.Verdict.refuse(.unsupported, "fixture write");
+            view.deinit();
+            out.round = .{ .n = 1, .accepted = 0, .next_token = 9, .rows = 1, .position = f.positions.slice()[0] + 1 };
+            return .ok;
+        }
+        const drafter: abi.NativeDrafter = .{ .step = &step };
+        const spec: abi.SpecHooks = .{ .native_drafter = &drafter };
+        const cache_hooks: abi.CacheHooks = .{};
+        const weights: abi.WeightHooks = .{};
+        const table: abi.ModelTable = .{ .name = .of("native_fixture"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = &cache_hooks, .spec = &spec, .weights = &weights };
+    };
+    var m: u8 = 0;
+    var bound: Bound = .{ .table = &Fake.table, .model = &m, .positions = .hybrid };
+    // A priced binding: its bill terms say `prices_request`.
+    var binding: plugin_config.Binding = .{ .table = &Fake.table, .bill_terms = .{ .flags = .{ .prices_request = true }, .prices_prompt = false } };
+    var x: Transformer = undefined;
+    x.plugin = &bound;
+    x.suppress_mask = null;
+    x.config.plugin = &binding;
+    x.s = s;
+    x.batched_kv_append_override = null;
+    var kv = try KVCache.init(t.allocator, 1);
+    defer kv.deinit();
+    // Fill the layer's buffer to its capacity: the round's rows pass it.
+    {
+        const k = try Fake.rowsOf(600);
+        defer _ = mlx.mlx_array_free(k);
+        var view = try kv.update(0, k, k, s, 0);
+        view.deinit();
+    }
+    const full = kv.fullFacts().cap;
+    if (full > 600) {
+        const k = try Fake.rowsOf(full - 600);
+        defer _ = mlx.mlx_array_free(k);
+        var view = try kv.update(0, k, k, s, 0);
+        view.deinit();
+    }
+    kv.step = full;
+    Fake.cache = &kv;
+    var off: usize = full;
+    var ctx: ForwardCtx = .{ .cache = &kv, .moe_seq_offset = &off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    _ = try nativeRound(&x, &ctx, 5, 4, &.{});
+    // The step saw room for the token and its 4 drafts already allocated.
+    try t.expect(Fake.cap_at_step >= full + 5);
+    try t.expectEqual(full + 1, kv.step);
 }
 
 /// A streamed plugin whose Bill sets `BillFlags.prices_request`: `kv` bytes a KV row and a 1 GiB forward.

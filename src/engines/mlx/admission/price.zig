@@ -24,6 +24,12 @@ const ModelConfig = model_mod.ModelConfig;
 /// The most rows one decode step writes past its last token: a verify's (`verify_rows_max`).
 pub const verify_rows: u64 = @import("../generate/init.zig").verify_rows_max;
 
+/// The rows one decode step of a slot of `config` may write at most: the widest engine verify, or a plugin's native
+/// drafter round (its token and up to `max_round_tokens` drafts). Grows and the decode working set are priced at it.
+pub fn decodeRows(config: *const ModelConfig) u64 {
+    return if (config.spec_facts.has_native_draft) @max(verify_rows, abi.max_round_tokens + 1) else verify_rows;
+}
+
 /// Whether `config`'s plugin prices its requests (`BillFlags.prices_request`).
 pub fn priced(config: *const ModelConfig) bool {
     return config.pricesRequest();
@@ -378,7 +384,7 @@ pub fn requestPrice(config: *const ModelConfig, r: Request) Price {
     // decode working set.
     if (r.spec.verify_snapshot and !b.parsed.caps.owns_decode_state)
         p.verify_snapshot = cap *| t.kv_per_token +| ring_cap *| t.ring_row +| (if (engine_state) t.stateAt(rows) else 0);
-    p.decode_ws = t.decodeSet(r.seq +| reply, verify_rows);
+    p.decode_ws = t.decodeSet(r.seq +| reply, decodeRows(config));
     return p;
 }
 
@@ -448,13 +454,15 @@ pub const GrowQuery = struct {
     grow_limit: u64 = 0,
     snapshots: bool = false,
     engine_layer_bytes: ?u64 = null,
+    /// The rows the next step writes (`decodeRows`).
+    rows: u64 = verify_rows,
 };
 
 /// The new rows times `kv_per_token` (twice on a spec path that snapshots: the verify copies them too), each row
 /// group's new rows, and the one old buffer that stands beside the new ones while the engine or the plugin grows one
 /// layer or store at a time. Null when the next step's rows still fit.
 pub fn growPrice(config: *const ModelConfig, q: GrowQuery) ?Grow {
-    const needed = q.used +| verify_rows;
+    const needed = q.used +| q.rows;
     if (needed <= q.cap) return null;
     const t = ratesOf(config, q.kv_bits, plugin_config.servedStreamKind(), 0);
     const next: u64 = KVCache.capacityFor(@intCast(q.reserve_tokens), @intCast(q.grow_limit), @intCast(q.cap), @intCast(needed));
@@ -560,12 +568,17 @@ const Probe = struct {
     var state: u64 = 0;
     var ws: u64 = 0;
     var groups: []const abi.RowGroup = &.{};
+    /// `decode_bytes` per row asked: 0 = a decode forward of no working set.
+    var decode_row: u64 = 0;
     fn bill(_: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
-        out.* = .{ .kv_per_token = kv, .ssm_checkpoint = state, .prefill_bytes = &prefill, .flags = .{ .prices_request = true }, .row_group_count = @intCast(groups.len) };
+        out.* = .{ .kv_per_token = kv, .ssm_checkpoint = state, .prefill_bytes = &prefill, .decode_bytes = &decode, .flags = .{ .prices_request = true }, .row_group_count = @intCast(groups.len) };
         @memcpy(out.row_groups[0..groups.len], groups);
     }
     fn prefill(_: *const abi.Parsed, _: u64, _: u32, _: u8, _: u64) callconv(.c) u64 {
         return ws;
+    }
+    fn decode(_: *const abi.Parsed, _: u64, rows: u32, _: u8) callconv(.c) u64 {
+        return rows * decode_row;
     }
     fn config(table: *abi.ModelTable, b: *plugin_config.Binding) ModelConfig {
         table.* = undefined;
@@ -575,6 +588,26 @@ const Probe = struct {
         return .{ .plugin = b };
     }
 };
+
+test "decodeRows: a native drafter's round of its token and every draft is priced before it passes the capacity" {
+    var table: abi.ModelTable = undefined;
+    var b: plugin_config.Binding = undefined;
+    var cfg = Probe.config(&table, &b);
+    try testing.expectEqual(verify_rows, decodeRows(&cfg));
+    cfg.spec_facts.has_native_draft = true;
+    const rows = decodeRows(&cfg);
+    try testing.expect(rows >= abi.max_round_tokens + 1);
+    // 1,024 rows held, `1024 - rows + 1` written: the round would pass the capacity, so the gate grows first.
+    const used = 1024 - rows + 1;
+    try testing.expect(growPrice(&cfg, .{ .kv_bits = 16, .cap = 1024, .used = used, .engine_layer_bytes = 5000, .rows = rows }) != null);
+    try testing.expect(growPrice(&cfg, .{ .kv_bits = 16, .cap = 1024, .used = used - 1, .engine_layer_bytes = 5000, .rows = rows }) == null);
+    // The round's working set is the plugin's decode_bytes at the round's rows, not at the engine's verify width.
+    Probe.decode_row = 1 << 20;
+    defer Probe.decode_row = 0;
+    try testing.expectEqual(rows << 20, requestPrice(&cfg, .{ .seq = 4096, .max_tokens = 64, .chunk = 512 }).decode_ws);
+    cfg.spec_facts.has_native_draft = false;
+    try testing.expectEqual(verify_rows << 20, requestPrice(&cfg, .{ .seq = 4096, .max_tokens = 64, .chunk = 512 }).decode_ws);
+}
 
 test "growPrice: the new rows at kv_per_token and one layer's old buffer, twice the rows when the verify snapshots" {
     var table: abi.ModelTable = undefined;

@@ -15,7 +15,7 @@ const plugin_settle = @import("../plugin/settle.zig");
 const finishSlot = @import("../finish.zig").finishSlot;
 
 /// A decode KV grow the next step of a priced slot needs: its price and where it grows to.
-const SlotGrow = struct { grow: price_mod.Grow, module_owned: bool };
+const SlotGrow = struct { grow: price_mod.Grow, module_owned: bool, rows: u64 };
 
 fn slotGrow(slot: *Slot) ?SlotGrow {
     // A model the engine does not serve here (no transformer) has no engine cache to grow.
@@ -25,19 +25,21 @@ fn slotGrow(slot: *Slot) ?SlotGrow {
     const bits = price_mod.kvBitsOf(slot.cache.config);
     const b = cfg.plugin orelse return null;
     if (xfm.plugin == null) return null;
+    // A native drafter round writes its token and drafts in one forward: the grow covers all of them first.
+    const rows = price_mod.decodeRows(cfg);
     if (b.parsed.caps.owns_decode_state) {
         // The plugin keeps the slot's KV and grows it by the engine's rule (`KVCache.capacityFor`) when asked.
         const cap = slot.module_kv_cap;
         if (cap == 0) return null;
         const used: u64 = @as(u64, slot.full_prompt.len) + slot.completion_tokens;
-        const g = price_mod.growPrice(cfg, .{ .kv_bits = bits, .cap = cap, .used = used, .grow_limit = slot.cache.grow_limit }) orelse return null;
-        return .{ .grow = g, .module_owned = true };
+        const g = price_mod.growPrice(cfg, .{ .kv_bits = bits, .cap = cap, .used = used, .grow_limit = slot.cache.grow_limit, .rows = rows }) orelse return null;
+        return .{ .grow = g, .module_owned = true, .rows = rows };
     }
     const f = slot.cache.fullFacts();
     if (f.cap == 0) return null;
     const snapshots = @import("../spec/wiring.zig").slotSpec(slot).verify_snapshot;
-    const g = price_mod.growPrice(cfg, .{ .kv_bits = bits, .cap = f.cap, .used = f.used, .reserve_tokens = slot.cache.reserve_tokens, .grow_limit = slot.cache.grow_limit, .snapshots = snapshots, .engine_layer_bytes = f.layer_bytes }) orelse return null;
-    return .{ .grow = g, .module_owned = false };
+    const g = price_mod.growPrice(cfg, .{ .kv_bits = bits, .cap = f.cap, .used = f.used, .reserve_tokens = slot.cache.reserve_tokens, .grow_limit = slot.cache.grow_limit, .snapshots = snapshots, .engine_layer_bytes = f.layer_bytes, .rows = rows }) orelse return null;
+    return .{ .grow = g, .module_owned = false, .rows = rows };
 }
 
 /// Before a decode tick, for each slot of a priced model whose next step passes its KV capacity: prices the grow
@@ -94,7 +96,7 @@ fn growSlot(slot: *Slot, sg: SlotGrow) !void {
         slot.module_kv_cap = sg.grow.cap;
         return;
     }
-    _ = try slot.cache.growAhead(price_mod.verify_rows, xfm.s);
+    _ = try slot.cache.growAhead(sg.rows, xfm.s);
 }
 
 /// One pending-drain candidate (or live decoding slot), reduced to what
