@@ -18,6 +18,7 @@ const mlx = @import("../../mlx/ffi.zig");
 const Resident = @import("../weights/resident.zig").Resident;
 const loadWeightsOpt = @import("../weights/load.zig").loadWeightsOpt;
 const streamed = @import("../weights/streamed.zig");
+const KVCache = @import("../kv/cache.zig").KVCache;
 
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
@@ -466,10 +467,10 @@ fn expectPrice(a: Allocator, pack: *Loaded, layout: ?[]const model_abi.LayerCach
         if (b0.state_per_token != 0) return fail(name, "a priced Bill sets state_per_token (its bytes are ssm_checkpoint's)", .{});
         if (f.reserves_request or f.decode_room != .by_name) return fail(name, "a priced Bill sets reserves_request or a decode room", .{});
     }
-    if (p.caps.embed or p.caps.owns_decode_state) {
-        if (priced and p.caps.owns_decode_state) std.debug.print("conformance: plugin {s}: keeps its own decode state; its price terms are its own test's to check\n", .{name});
-        return;
-    }
+    // A priced plugin with its own prefix-cache state (`CacheHooks.aux`): its reserve, snapshot, restore and decode-end
+    // copy against the price, on a real GPU.
+    if (priced and !mlx.noGpuBackend() and !mlx.virtualGpu()) try expectAuxPrice(a, pack, b0);
+    if (p.caps.embed or p.caps.owns_decode_state) return;
     const n_layers = p.shell.num_hidden_layers;
     const vocab = p.shell.vocab_size;
     const ring = p.cache.sliding_ring;
@@ -520,12 +521,179 @@ fn expectPrice(a: Allocator, pack: *Loaded, layout: ?[]const model_abi.LayerCach
             gap = ws > billed;
             if (gap) priceGap(name, "a prompt forward's working set passes its prefill_bytes", pos, ws, billed);
         }
+        if (!gap and gpu and h.state > 0 and rows > 1) {
+            // A checkpoint at this position: the engine files one owned copy of every layer's state, which the price
+            // counts as one `ssm_checkpoint`.
+            const ws = try checkpointCopyPeak(pack, &cache);
+            gap = ws > bill.ssm_checkpoint;
+            if (gap) priceGap(name, "a checkpoint's copy of the state passes ssm_checkpoint", pos, ws, bill.ssm_checkpoint);
+        }
         if (gap) {
             if (priced) return error.Conformance;
             return;
         }
     }
     if (priced and gpu) try expectVerifyRound(a, pack, &cache, pos);
+}
+
+/// The peak of one checkpoint of `cache`'s recurrent state: an owned copy of each layer's conv and scan state, as the
+/// engine's checkpoint capture makes.
+fn checkpointCopyPeak(pack: *Loaded, cache: *const test_cache.TestCache) !u64 {
+    const copy = @import("../../mlx/array.zig").materializedOwnedCopy;
+    var copies: [2 * 256]mlx.mlx_array = undefined;
+    var n: usize = 0;
+    defer for (copies[0..n]) |c| {
+        _ = mlx.mlx_array_free(c);
+    };
+    const r = Rise.begin(pack.stream);
+    for (cache.layers) |l| for ([_]mlx.mlx_array{ l.conv, l.ssm }) |st| {
+        if (st.ctx == null or n == copies.len) continue;
+        copies[n] = try copy(pack.stream, st);
+        n += 1;
+    };
+    return r.peak(pack.stream);
+}
+
+/// The test-only reply headroom past the prompt the aux phases reserve, so a short reply passes it.
+const aux_reply_rows: u64 = 256;
+
+/// Bytes a priced plugin keeps for `tokens` reserved rows: its KV rows (`KVCache.capacityFor`) and each row group's.
+fn reservedKvBytes(b: model_abi.Bill, tokens: u64) u64 {
+    const rows: u64 = KVCache.capacityFor(@intCast(tokens), @intCast(tokens), 0, @intCast(tokens));
+    var bytes = rows *| b.kv_per_token;
+    for (b.rowGroups()) |g| {
+        const want = (tokens + g.ratio - 1) / @max(g.ratio, 1);
+        bytes +|= @as(u64, KVCache.capacityFor(@intCast(want), @intCast(want), 0, @intCast(want))) *| g.row_bytes;
+    }
+    return bytes;
+}
+
+/// A snapshot of a slot at `seq`: its KV there and one state copy (the price's snapshot and decode-end copy terms).
+fn snapshotPrice(pack: *Loaded, seq: u64) u64 {
+    var b: model_abi.Bill = .{};
+    pack.table.bill(&pack.parsed, &.{ .context = seq, .stream_kind = pack.kind }, &b);
+    var bytes = seq *| b.kv_per_token +| b.ssm_checkpoint;
+    for (b.rowGroups()) |g| bytes +|= (seq + g.ratio - 1) / @max(g.ratio, 1) *| g.row_bytes;
+    return bytes;
+}
+
+/// MLX's peak above active memory since `begin`.
+const Rise = struct {
+    before: usize = 0,
+    fn begin(stream: mlx.mlx_stream) Rise {
+        var r: Rise = .{};
+        _ = mlx.mlx_synchronize(stream);
+        _ = mlx.mlx_clear_cache();
+        _ = mlx.mlx_get_active_memory(&r.before);
+        _ = mlx.mlx_reset_peak_memory();
+        return r;
+    }
+    fn peak(r: Rise, stream: mlx.mlx_stream) u64 {
+        _ = mlx.mlx_synchronize(stream);
+        var p: usize = 0;
+        _ = mlx.mlx_get_peak_memory(&p);
+        return p -| r.before;
+    }
+};
+
+/// The aux phases of a priced plugin with its own prefix-cache state, on slot 0 (and slot 1 for the restore):
+/// `AuxHooks.reserve` at the prompt plus a short reply allocates at most the KV and row-group bytes of those rows;
+/// the prompt-end snapshot holds at most the price's snapshot; a restore's peak is at most `restore_peak` (twice the
+/// snapshot's bytes without it); a reply past the reservation grows by the engine's rule; and the decode-end copy's peak
+/// is at most the price's copy at the committed rows.
+fn expectAuxPrice(a: Allocator, pack: *Loaded, b0: model_abi.Bill) !void {
+    const name = pack.name;
+    const p = &pack.parsed;
+    if (pack.table.cache.size < @offsetOf(model_abi.CacheHooks, "aux") + @sizeOf(?*const model_abi.AuxHooks)) return;
+    const hooks = pack.table.cache.aux orelse return;
+    if (hooks.size < model_abi.AuxHooks.min_size or !hooks.enabled(pack.model)) return;
+    const m = pack.model;
+    const n: u64 = 2 * price_chunk;
+    const prompt = try a.alloc(u32, n + 8);
+    for (prompt, 0..) |*tok, i| tok.* = tokenAt(i, p.shell.vocab_size);
+    var cache = try test_cache.TestCache.init(a, p.shell.num_hidden_layers);
+    defer cache.deinit();
+    const handles = [_]model_abi.Handle{cache.handle()};
+
+    // The reserve: the KV for the prompt and the test reply, allocated before any forward.
+    try expectOk(name, "an aux prompt setup", hooks.begin_prompt(m, 0, .of(prompt[0..n]), .{ .ctx = null }, 0, true));
+    const reserved = n + aux_reply_rows;
+    const r0 = Rise.begin(pack.stream);
+    try expectOk(name, "AuxHooks.reserve at the prompt and a short reply", hooks.reserve(m, 0, reserved));
+    const reserve_peak = r0.peak(pack.stream);
+    const reserve_price = reservedKvBytes(b0, reserved);
+    if (reserve_peak > reserve_price) {
+        priceGap(name, "AuxHooks.reserve allocates more than the KV of its rows", reserved, reserve_peak, reserve_price);
+        return error.Conformance;
+    }
+    var pos: u64 = 0;
+    while (pos < n) : (pos += price_chunk) {
+        var fo: model_abi.ForwardOut = .{};
+        try expectOk(name, "an aux prompt chunk", pack.table.forward(m, &.{ .mode = .prefill, .rows = @intCast(price_chunk), .tokens = .of(prompt[pos..][0..price_chunk]), .slots = .of(&[_]u32{0}), .positions = .of(&[_]u32{@intCast(pos)}), .caches = .of(&handles), .cache_ops = &test_cache.ops }, &fo));
+        if (fo.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = fo.hidden.ctx });
+        _ = try consumeF32(a, fo.logits);
+    }
+
+    // The prompt-end snapshot: at most the price's snapshot of the slot at the prompt.
+    var snap: model_abi.Handle = null;
+    try expectOk(name, "the prompt-end snapshot", hooks.snapshot(m, 0, &snap));
+    defer if (snap != null) hooks.free(m, snap);
+    const snap_bytes = hooks.bytes(m, snap);
+    const snap_price = snapshotPrice(pack, n);
+    if (snap_bytes > snap_price) {
+        priceGap(name, "the prompt-end snapshot holds more than the price's snapshot", n, snap_bytes, snap_price);
+        return error.Conformance;
+    }
+
+    // A restore of it on another slot: its peak is what the engine claims before it.
+    try expectOk(name, "an aux restore's prompt setup", hooks.begin_prompt(m, 1, .of(prompt[0..n]), .{ .ctx = null }, n, false));
+    const claim = if (hooks.restorePeak()) |f| f(m, snap, n) else 2 *| snap_bytes;
+    const r1 = Rise.begin(pack.stream);
+    try expectOk(name, "an aux restore", hooks.restore_at(m, 1, snap, n));
+    const restore_peak = r1.peak(pack.stream);
+    if (restore_peak > claim) {
+        priceGap(name, "a restore's peak passes its restore_peak (or twice the snapshot)", n, restore_peak, claim);
+        return error.Conformance;
+    }
+
+    // A reply past the reservation: each grow by the engine's rule, one store at a time.
+    var cap: u64 = reserved;
+    var at: u64 = n;
+    while (at < reserved + 8) : (at += 1) {
+        if (at + 1 > cap) {
+            const next: u64 = KVCache.capacityFor(@intCast(reserved), 0, @intCast(cap), @intCast(at + 1));
+            const rg = Rise.begin(pack.stream);
+            try expectOk(name, "AuxHooks.reserve of a grow past the reservation", hooks.reserve(m, 0, next));
+            const grow_peak = rg.peak(pack.stream);
+            // The new rows and one old store beside them.
+            const grow_price = reservedKvBytes(b0, next) -| reservedKvBytes(b0, cap) +| reservedKvBytes(b0, cap) / @max(p.shell.num_hidden_layers, 1);
+            if (grow_peak > grow_price) {
+                priceGap(name, "a grow past the reservation allocates more than its new rows and one old store", next, grow_peak, grow_price);
+                return error.Conformance;
+            }
+            cap = next;
+        }
+        var fo: model_abi.ForwardOut = .{};
+        const tok = [_]u32{tokenAt(at, p.shell.vocab_size)};
+        try expectOk(name, "an aux decode step", pack.table.forward(m, &.{ .mode = .decode, .rows = 1, .tokens = .of(&tok), .slots = .of(&[_]u32{0}), .positions = .of(&[_]u32{@intCast(at)}), .caches = .of(&handles), .cache_ops = &test_cache.ops }, &fo));
+        if (fo.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = fo.hidden.ctx });
+        _ = try consumeF32(a, fo.logits);
+    }
+
+    // The decode-end copy: the slot's tokens as a prompt it stands at the end of, captured once more.
+    const held = try a.alloc(u32, at + 1);
+    for (held, 0..) |*tok, i| tok.* = tokenAt(i, p.shell.vocab_size);
+    const rc = Rise.begin(pack.stream);
+    try expectOk(name, "the decode-end capture", hooks.begin_prompt(m, 0, .of(held), .{ .ctx = null }, at, true));
+    var tail: model_abi.Handle = null;
+    try expectOk(name, "the decode-end snapshot", hooks.snapshot(m, 0, &tail));
+    defer if (tail != null) hooks.free(m, tail);
+    const copy_peak = rc.peak(pack.stream);
+    const copy_price = snapshotPrice(pack, at);
+    if (copy_peak > copy_price) {
+        priceGap(name, "the decode-end copy's peak passes the price's copy at its rows", at, copy_peak, copy_price);
+        return error.Conformance;
+    }
 }
 
 /// The rows a verify round of the price check forwards: a draft of three and the token before it.

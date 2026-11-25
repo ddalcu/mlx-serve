@@ -60,6 +60,8 @@ src/sdk/testing/conformance.zig	expectVerifyRound	mlx_get_active_memory	report-o
 src/sdk/testing/conformance.zig	expectVerifyRound	mlx_get_peak_memory	report-only: the conformance check measures the price
 src/sdk/testing/conformance.zig	openWith	mlx_get_active_memory	report-only: the conformance check measures the price
 src/sdk/testing/conformance.zig	expectResidentBytes	mlx_get_active_memory	report-only: the conformance check measures the price
+src/sdk/testing/conformance.zig	begin	mlx_get_active_memory	report-only: the conformance check measures the price
+src/sdk/testing/conformance.zig	peak	mlx_get_peak_memory	report-only: the conformance check measures the price
 src/sdk/testing/fake_host.zig	init	memoryCeiling	report-only: a test host
 src/sdk/media/job.zig	gpuHeadroom	mlx_get_active_memory	engine-owned: a media job tunes its own working set inside its job record
 src/sdk/media/job.zig	gpuHeadroom	maxRecommendedWorkingSet	engine-owned: a media job tunes its own working set inside its job record
