@@ -1346,7 +1346,6 @@ fn stepGroup(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) !abi.V
     return .ok;
 }
 
-/// The engine's default arithmetic over the shell and the layout, plus the drafter's context (`draftStatePerToken`).
 /// The request's rates (`BillFlags.prices_request`): a global visit keeps each row's K and V, the drafter's full
 /// layers their context row; a local visit keeps its ring (`Config.ring`; every row without one); every visit its
 /// conv window, `sconv_kernel - 1` f32 rows of the k, v, attention and MLP convs; one forward's working set from the
@@ -1368,7 +1367,15 @@ fn bill(p: *const abi.Parsed, shape: *const abi.Shape, out: *abi.Bill) callconv(
         .prefill_score_width = c.head_dim,
         .prefill_bytes = &prefillBytes,
         .flags = .{ .prices_request = true },
+        .decode_bytes = &decodeBytes,
+        // The engine's cache stores these rows: the activation dtype or its affine widths.
+        .kv_widths = .{ .activation = true, .q8 = true, .q4 = true },
     };
+}
+
+/// A decode or verify forward of `rows` rows over `seq` keys: the prompt forward's formula at that width.
+fn decodeBytes(p: *const abi.Parsed, seq: u64, rows: u32, kv_bits: u8) callconv(.c) u64 {
+    return prefillBytes(p, seq, rows, kv_bits, 0);
 }
 
 fn prefillBytes(p: *const abi.Parsed, seq: u64, chunk: u32, _: u8, _: u64) callconv(.c) u64 {

@@ -58,7 +58,15 @@ fn bill(p: *const abi.Parsed, shape: *const abi.Shape, out: *abi.Bill) callconv(
         .prefill_score_width = c.head_dim,
         .prefill_bytes = &prefillBytes,
         .flags = .{ .prices_request = true },
+        .decode_bytes = &decodeBytes,
+        // The engine's cache stores these rows: the activation dtype or its affine widths.
+        .kv_widths = .{ .activation = true, .q8 = true, .q4 = true },
     };
+}
+
+/// A decode or verify forward of `rows` rows over `seq` keys: the prompt forward's formula at that width.
+fn decodeBytes(p: *const abi.Parsed, seq: u64, rows: u32, kv_bits: u8) callconv(.c) u64 {
+    return prefillBytes(p, seq, rows, kv_bits, 0);
 }
 
 fn prefillBytes(p: *const abi.Parsed, seq: u64, chunk: u32, _: u8, _: u64) callconv(.c) u64 {
