@@ -11,9 +11,12 @@ comptime {
     @import("plugin_host_check.zig").reexports(@This());
 }
 
-/// The test process caps MLX's buffer pool as the server's `main` does; `build/test_runner.zig` calls it first.
+/// The test process caps MLX's buffer pool and latches MLX's errors as the server's `main` does;
+/// `build/test_runner.zig` calls it first. Without the latch, mlx-c's default handler prints a failed op to stdout (the
+/// runner's protocol channel, so the message is lost) and exits with 255, ending every test after it unnamed.
 export fn msv_test_process_init() void {
     @import("mlx/state.zig").applyMlxCacheLimit();
+    mlx.installErrorHandler();
 }
 
 test {

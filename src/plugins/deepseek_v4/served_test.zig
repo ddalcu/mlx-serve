@@ -1473,6 +1473,10 @@ test "served reserve: each stage of a slot's life, ended each way, stops countin
                 // The real buffers: never more than the record's priced persistent class.
                 const held = reserve_live.slotHeld(s);
                 try testing.expect(held > 0);
+                if (held > s.rec.terms.persistent) {
+                    const kv = s.cache.ownedBytes(s.checked_out_restore);
+                    std.debug.print("served reserve: {s} slot holds {d} B (KV {d}, state and checkpoints {d}) past its persistent {d} B\n", .{ stage_name, held, kv, held - kv, s.rec.terms.persistent });
+                }
                 try testing.expect(held <= s.rec.terms.persistent);
             }
             switch (end) {
