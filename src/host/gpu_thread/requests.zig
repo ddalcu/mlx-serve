@@ -151,6 +151,8 @@ pub const GenRequest = struct {
     /// This job's own MLX peak when the request moves it (a 1536 cascade peaks 12 GB above a 1024 one);
     /// 0 bills the model's resident estimate.
     peak_bytes: u64 = 0,
+    /// The reserve refused the job: its peak cannot fit even alone. The job never ran; its caller answers by name.
+    refused: bool = false,
     done: bool = false,
     done_mu: std.Io.Mutex = .init,
     done_cond: std.Io.Condition = .init,

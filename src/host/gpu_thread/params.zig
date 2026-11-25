@@ -1,4 +1,4 @@
-//! What a load and a request hand the GPU thread, and the ledger of memory promised to admitted requests.
+//! What a load and a request hand the GPU thread.
 
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
@@ -19,7 +19,6 @@ const Tokenizer = tokenizer_mod.Tokenizer;
 const ChatConfig = chat_mod.ChatConfig;
 const ModelRegistry = model_registry_mod.ModelRegistry;
 const LoadedModel = model_registry_mod.LoadedModel;
-const testing = std.testing;
 
 /// Phase A1: model-load plan executed on the scheduler's inference thread.
 ///
@@ -246,57 +245,3 @@ pub const SubmitParams = struct {
     model: *LoadedModel,
 };
 
-/// Bytes admitted requests were promised and have not allocated yet. A restored prefix shares
-/// the cached buffers until its first append, so live memory does not show a sibling's claim
-/// when the next one is billed; four such requests each fit alone and overran together.
-pub const PromiseLedger = struct {
-    base_active: u64 = 0,
-    promised: u64 = 0,
-
-    pub fn outstanding(self: PromiseLedger, active_now: u64) u64 {
-        return self.promised -| (active_now -| self.base_active);
-    }
-
-    pub fn admit(self: *PromiseLedger, needed: u64, active_now: u64) void {
-        if (self.promised == 0) self.base_active = active_now;
-        self.promised +|= needed;
-    }
-
-    pub fn release(self: *PromiseLedger, needed: u64) void {
-        self.promised -|= needed;
-    }
-};
-
-/// A slot's promise stands only until its claim shows in live memory: the restored KV is
-/// copied on the first append and the verify transients are steady a few rounds in.
-pub const PROMISE_MATERIALIZED_TOKENS: usize = 64;
-/// Slack a sibling's bill keeps under the ceiling: a group's verify transients grow with its
-/// lanes, which no per-request bill prices.
-pub const SIBLING_MARGIN_BYTES: u64 = 2 << 30;
-
-pub fn promiseMaterialized(completion_tokens: usize) bool {
-    return completion_tokens >= PROMISE_MATERIALIZED_TOKENS;
-}
-
-// ── tests ──
-
-test "promiseMaterialized: a promise is dropped once the slot is decoding steadily" {
-    try testing.expect(!promiseMaterialized(0));
-    try testing.expect(!promiseMaterialized(PROMISE_MATERIALIZED_TOKENS - 1));
-    try testing.expect(promiseMaterialized(PROMISE_MATERIALIZED_TOKENS));
-}
-
-test "PromiseLedger: a sibling is billed against what earlier admits have not allocated yet" {
-    var l: PromiseLedger = .{};
-    const gb: u64 = 1 << 30;
-    try testing.expectEqual(@as(u64, 0), l.outstanding(20 * gb));
-    l.admit(3 * gb, 20 * gb);
-    l.admit(3 * gb, 20 * gb); // restored prefixes share buffers: active has not moved
-    try testing.expectEqual(6 * gb, l.outstanding(20 * gb));
-    try testing.expectEqual(2 * gb, l.outstanding(24 * gb)); // 4 GB of the promise materialized
-    try testing.expectEqual(@as(u64, 0), l.outstanding(30 * gb));
-    l.release(3 * gb);
-    l.release(3 * gb);
-    l.admit(1 * gb, 30 * gb); // an empty ledger re-bases
-    try testing.expectEqual(1 * gb, l.outstanding(30 * gb));
-}

@@ -227,6 +227,9 @@ pub const LookupResult = struct {
     /// Did a disk restore hand the slot rows it owns outright? The restore copies its chunks
     /// into slot-held arrays, so those rows are the slot's own without a RAM entry moving.
     slot_owned: bool = false,
+    /// Did the RAM restore share its checkpoint's state with the slot? It stays the entry's until the first forward
+    /// writes the slot's own (the ownership rule's state mark).
+    state_shared: bool = false,
     /// `Entry.id` of the RAM entry restored from; 0 = none.
     entry_id: u64 = 0,
 };
@@ -914,6 +917,7 @@ pub const HotPrefixCache = struct {
             log.warn("  [hot-cache] {s} restore failed: {s} — starts blind\n", .{ what, @errorName(err) });
             return null;
         };
+        t.cache.markShared();
         t.cache.truncate(want, s) catch |err| {
             log.warn("  [hot-cache] {s} clamp failed: {s} — starts blind\n", .{ what, @errorName(err) });
             return null;
@@ -1529,6 +1533,19 @@ pub const HotPrefixCache = struct {
         return 0;
     }
 
+    /// The peak a RAM restore of `match` allocates (`AuxHooks.restore_peak`, at the cut when it has one), read
+    /// without restoring: the slot's one check counts it before the restore. 0 for a disk match or a lost entry.
+    pub fn moduleRestorePeak(self: *const HotPrefixCache, binding: ModuleBinding, match: ModuleMatch) u64 {
+        if (match.source != .ram) return 0;
+        for (self.entries.items) |*e| {
+            if (e.id != match.entry_id) continue;
+            const payload = e.module orelse return 0;
+            if (!ModuleBinding.same(payload.binding, binding)) return 0;
+            return plugin_driver.auxRestorePeak(binding.xfm, payload.snapshot, if (match.cut > 0) match.cut else payload.n);
+        }
+        return 0;
+    }
+
     /// `restoreModule` of an entry that outruns the prompt or leaves it: the plugin cuts a snapshot of at most `cut`
     /// tokens off the entry's, the slot is restored from that, and the entry stays as it was. Returns where the slot
     /// stands; zero when the plugin holds no such prefix, with nothing restored and no entry lost.
@@ -1892,6 +1909,7 @@ pub const HotPrefixCache = struct {
             self.last_restored_used = null;
         }
         try target_cache.restore(&e.snapshot);
+        target_cache.markShared();
 
         // Hybrid path: if the entry carries SSM checkpoints, restore the SSM
         // state at the largest stride-aligned position ≤ m.shared and clamp
@@ -2007,6 +2025,7 @@ pub const HotPrefixCache = struct {
             .dflash_base = restoreDflash(e, dflash_target, matched, s),
             .mtp_base = restoreMtp(e, mtp_target, matched, s),
             .entry_id = e.id,
+            .state_shared = target_ssm_entries != null,
         };
         if (!full_reuse) {
             res.checked_out = self.checkoutIfEligible(m.idx, m.shared, prompt_ids.len, slot_id);
@@ -13209,6 +13228,7 @@ test "failed and cancelled requests keep the restored module entry and its expor
         slot.ctx.plugin_slot = 1;
         slot.cached_tokens = 512;
         var scheduler: @import("../scheduler.zig").Scheduler = undefined;
+        scheduler.reserve = null;
         @import("../commit.zig").commitSlotIfApplicable(&scheduler, &slot);
         try testing.expectEqual(@as(usize, 0), snap.frees);
         const cpu = mlx.weightLoadStream();

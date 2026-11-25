@@ -95,7 +95,7 @@ pub fn aneGateHeadroom(config: *const model_mod.ModelConfig, chunk: u32) u64 {
     else
         ane_mod.MIN_CONTEXT_TOKENS;
     if (price_mod.priced(config)) return ane_mod.GATE_BASELINE_BYTES +|
-        price_mod.requestPrice(config, .{ .seq = ctx, .max_tokens = 0, .kv_bits = kv_bits, .chunk = chunk }).total() +|
+        price_mod.requestPrice(config, price_mod.priceInputs(config, .{ .seq = ctx, .max_tokens = 0, .kv_bits = kv_bits, .chunk = chunk, .ctx = 0 })).total() +|
         resolvedPrefixCacheMem();
     return ane_mod.GATE_BASELINE_BYTES +|
         (kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) *| ctx) +|
@@ -187,6 +187,9 @@ const MOE_PREFILL_COEXIST: u64 = transformer_mod.Transformer.PREFILL_EVAL_CADENC
 /// trunk without recurrent entries that does not truncate), which shares every layer's buffer, so each appended layer
 /// is copied whole.
 pub const Spec = struct { mtp: bool = false, verify_snapshot: bool = false };
+
+/// A request's speculative switches, as it asked them (`spec/wiring.zig` `specPath` turns them into a `Spec`).
+pub const SpecSwitches = struct { mtp: bool = false, pld: bool = false, drafter: bool = false };
 
 /// What a warm turn already holds. A RAM hot-cache restore hands the slot the entry's KV
 /// buffers without allocating another copy, so `available` is already net of them and
@@ -296,7 +299,7 @@ pub fn glm5DequantWidth(config: *const model_mod.ModelConfig) u64 {
 ///
 /// Attention-only archs return 0 and keep exactly the bill they had.
 pub fn prefillStreamBytesPerToken(config: *const model_mod.ModelConfig) u64 {
-    std.debug.assert(!config.pricesRequest());
+    if (std.debug.runtime_safety and config.pricesRequest()) @panic("a generic per-token accessor asked on a priced config");
     return prefillStreamBytesPerTokenOn(config, transformer_mod.verifyQmmNaxAvailable());
 }
 

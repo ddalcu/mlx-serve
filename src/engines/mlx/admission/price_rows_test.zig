@@ -1,7 +1,6 @@
-//! One test for each failing row of the request-price map (the Hy4-flash and turboexl3_qwen38 path tables and the
-//! plugin census): a fixture plugin whose Bill sets `BillFlags.prices_request`, priced through the entry points
-//! admission, the ledger, the sizer and the chunk pin already call. Each moves one Bill rate and asserts what the
-//! price does with it.
+//! The request price's contract, one test per way a price went wrong: a fixture plugin whose Bill sets
+//! `BillFlags.prices_request`, priced through the entry points admission, the reserve, the sizer and the chunk pin
+//! call. Each moves one Bill rate and asserts what the price does with it.
 
 const std = @import("std");
 const testing = std.testing;
@@ -43,15 +42,22 @@ fn bill(p: *const abi.Parsed, shape: *const abi.Shape, out: *abi.Bill) callconv(
         .kv_per_token = if (shape.kv_bits == 8) f.kv8 else f.kv,
         .fixed_slot_bytes = f.ring,
         .ssm_checkpoint = f.state,
-        .prefill_bytes = if (f.ws > 0 or f.verify_ws > 0) &prefill else null,
+        .prefill_bytes = if (f.ws > 0) &prefill else null,
         // `BillFlags.prices_request`, bit 5 of the flag word.
         .flags = @bitCast(@as(u32, 1 << 5)),
     };
+    // A decode or verify forward's working set (`Bill.decode_bytes`); a Bill from before it has no such field.
+    if (comptime @hasField(abi.Bill, "decode_bytes")) {
+        if (f.verify_ws > 0) out.decode_bytes = &decode;
+    }
 }
 
-fn prefill(p: *const abi.Parsed, _: u64, chunk: u32, _: u8, _: u64) callconv(.c) u64 {
-    const f = fxOf(p);
-    return if (chunk == verify_rows) f.verify_ws else f.ws;
+fn prefill(p: *const abi.Parsed, _: u64, _: u32, _: u8, _: u64) callconv(.c) u64 {
+    return fxOf(p).ws;
+}
+
+fn decode(p: *const abi.Parsed, _: u64, rows: u32, _: u8) callconv(.c) u64 {
+    return if (rows == verify_rows) fxOf(p).verify_ws else 0;
 }
 
 fn layout(p: *const abi.Parsed, _: ?*const abi.LayerSpan, out: [*]abi.LayerCache, cap: u32) callconv(.c) u32 {
@@ -150,7 +156,7 @@ fn reservedCap(seq: u64, reply: u64, fwd: u64) u64 {
     return (rows + 255) / 256 * 256;
 }
 
-test "price row P01: a priced plugin's kv_per_token, not the shell's generic width, prices its KV rows" {
+test "price: a priced plugin's kv_per_token, not the shell's generic width, prices its KV rows" {
     const q = Quiet.on(false);
     defer q.off();
     var a: Rig = undefined;
@@ -161,7 +167,7 @@ test "price row P01: a priced plugin's kv_per_token, not the shell's generic wid
     try expectNear(reservedCap(seq_256k, reply_1k, 512) * 33_792 * 5 / 4, d);
 }
 
-test "price row P02 and Q08: the slot's live state is one ssm_checkpoint copy" {
+test "price: the slot's live state is one ssm_checkpoint copy" {
     const q = Quiet.on(false);
     defer q.off();
     var a: Rig = undefined;
@@ -171,7 +177,7 @@ test "price row P02 and Q08: the slot's live state is one ssm_checkpoint copy" {
     try expectNear((400 << 20) * 5 / 4, b.need(seq_256k, reply_1k, 16, 512, .{}) -| a.need(seq_256k, reply_1k, 16, 512, .{}));
 }
 
-test "price row P19: the prompt's checkpoints are each one more state copy" {
+test "price: the prompt's checkpoints are each one more state copy" {
     const q = Quiet.on(true);
     defer q.off();
     var a: Rig = undefined;
@@ -183,7 +189,7 @@ test "price row P19: the prompt's checkpoints are each one more state copy" {
     try expectNear(17 * (64 << 20) * 5 / 4, d);
 }
 
-test "price row P03 and P23: ring rows are the engine's, keep plus a chunk at least, times the ring row bytes" {
+test "price: ring rows are the engine's, keep plus a chunk at least, times the ring row bytes" {
     const q = Quiet.on(false);
     defer q.off();
     var a: Rig = undefined;
@@ -196,7 +202,7 @@ test "price row P03 and P23: ring rows are the engine's, keep plus a chunk at le
     try testing.expect(d < 2 * (2560 + 4096 + 8192) * 69_120 * 5 / 4);
 }
 
-test "price row P05b, P31 and Q05: one forward's working set is the plugin's prefill_bytes" {
+test "price: one forward's working set is the plugin's prefill_bytes" {
     const q = Quiet.on(false);
     defer q.off();
     var a: Rig = undefined;
@@ -206,17 +212,19 @@ test "price row P05b, P31 and Q05: one forward's working set is the plugin's pre
     try expectNear(3 * gb * 5 / 4, b.need(seq_256k, reply_1k, 16, 512, .{}) -| a.need(seq_256k, reply_1k, 16, 512, .{}));
 }
 
-test "price row Q09: the decode-time copies at the verify rows are priced, the larger of the two forwards" {
+test "price: the decode-time copies at the verify rows are priced, the larger of the two forwards" {
     const q = Quiet.on(false);
     defer q.off();
     var a: Rig = undefined;
     a.init(.{ .kv = 1024, .ws = gb }, .{});
     var b: Rig = undefined;
     b.init(.{ .kv = 1024, .ws = gb, .verify_ws = 2 * gb }, .{});
-    try expectNear(gb * 5 / 4, b.need(seq_256k, reply_1k, 16, 512, .{}) -| a.need(seq_256k, reply_1k, 16, 512, .{}));
+    // The decode class (2 GiB at the verify rows) passes the prompt class (1 GiB and the runtime floor): the price holds
+    // the larger.
+    try expectNear((2 * gb - gb - bills.PREFILL_RUNTIME_FLOOR_BYTES) * 5 / 4, b.need(seq_256k, reply_1k, 16, 512, .{}) -| a.need(seq_256k, reply_1k, 16, 512, .{}));
 }
 
-test "price row P05a, Q11 and Q12: the shell's generic MoE and dequant widths do not move a priced request" {
+test "price: the shell's generic MoE and dequant widths do not move a priced request" {
     const q = Quiet.on(false);
     defer q.off();
     var a: Rig = undefined;
@@ -226,7 +234,7 @@ test "price row P05a, Q11 and Q12: the shell's generic MoE and dequant widths do
     try testing.expectEqual(a.need(16_384, reply_1k, 16, 4096, .{}), b.need(16_384, reply_1k, 16, 4096, .{}));
 }
 
-test "price row Q01 and M1: the price does not depend on the shell's model_type" {
+test "price: the price does not depend on the shell's model_type" {
     const q = Quiet.on(false);
     defer q.off();
     var neutral: Rig = undefined;
@@ -240,13 +248,13 @@ test "price row Q01 and M1: the price does not depend on the shell's model_type"
     }
 }
 
-test "price row P06: prefill_score_width 0 means no score sheet, so the chunk is never narrowed for one" {
+test "price: prefill_score_width 0 means no score sheet, so the chunk is never narrowed for one" {
     var r: Rig = undefined;
     r.init(.{ .kv = 33_792 }, .{});
     try testing.expectEqual(@as(u32, 0), r.cfg.prefillScoreHeadDim());
 }
 
-test "price row P07: the load-time chunk pin's reserve is the price's transient terms" {
+test "price: the load-time chunk pin's reserve is the price's transient terms" {
     const q = Quiet.on(false);
     defer q.off();
     var a: Rig = undefined;
@@ -258,7 +266,7 @@ test "price row P07: the load-time chunk pin's reserve is the price's transient 
     try testing.expectEqual(bills.prefillTransientReserve(&a.cfg, 16, 4096), bills.prefillTransientReserve(&b.cfg, 16, 4096));
 }
 
-test "price row P04: a priced request reserves its reply headroom at every prompt length" {
+test "price: a priced request reserves its reply headroom at every prompt length" {
     var r: Rig = undefined;
     r.init(.{ .kv = 33_792 }, .{});
     try testing.expectEqual(@as(u64, seq_256k + reply_1k + 512), generate_chunk.reservedPrefillTokens(&r.cfg, seq_256k, reply_1k, 512));
@@ -266,7 +274,7 @@ test "price row P04: a priced request reserves its reply headroom at every promp
     try testing.expectEqual(@as(u64, 4096 + 8192 + 4096), generate_chunk.reservedPrefillTokens(&r.cfg, 4096, std.math.maxInt(u32) / 4, 4096));
 }
 
-test "price row Q07: a plugin that keeps its own prefix-cache snapshot is priced one KV copy and one state copy at the prompt" {
+test "price: a plugin that keeps its own prefix-cache snapshot is priced one KV copy and one state copy at the prompt" {
     const q = Quiet.on(true);
     defer q.off();
     var a: Rig = undefined;
@@ -277,7 +285,7 @@ test "price row Q07: a plugin that keeps its own prefix-cache snapshot is priced
     try expectNear((seq_256k * 24_576 + (1 << 20)) * 5 / 4, d);
 }
 
-test "price row Q16: a quantized cache is priced at the plugin's own rate for that width, never a rescaled one" {
+test "price: a quantized cache is priced at the plugin's own rate for that width, never a rescaled one" {
     const q = Quiet.on(false);
     defer q.off();
     var a: Rig = undefined;
@@ -287,7 +295,7 @@ test "price row Q16: a quantized cache is priced at the plugin's own rate for th
     try expectNear(reservedCap(seq_256k, reply_1k, 512) * 9_000 * 5 / 4, b.need(seq_256k, reply_1k, 8, 512, .{}) -| a.need(seq_256k, reply_1k, 8, 512, .{}));
 }
 
-test "price row Q14: the per-request ladder prices each rung with the price" {
+test "price: the per-request ladder prices each rung with the price" {
     const q = Quiet.on(false);
     defer q.off();
     const saved = admission_chunk.per_request_chunk_override;
@@ -301,7 +309,7 @@ test "price row Q14: the per-request ladder prices each rung with the price" {
     try testing.expect(chosen >= 8192);
 }
 
-test "price row P27 and Q13: the bill the sibling ledger promises is the price" {
+test "price: the bill the connection thread checks is the price" {
     const q = Quiet.on(false);
     defer q.off();
     var a: Rig = undefined;
@@ -313,7 +321,7 @@ test "price row P27 and Q13: the bill the sibling ledger promises is the price" 
     try testing.expect(db -| da >= seq_256k * 33_792 * 5 / 4);
 }
 
-test "price row P28 and Q13: the auto-context sizer never advertises a prompt whose price passes the ceiling" {
+test "price: the auto-context sizer never advertises a prompt whose price passes the ceiling" {
     const q = Quiet.on(false);
     defer q.off();
     // The working set binds (free RAM is plenty), so the ceiling is this limit.

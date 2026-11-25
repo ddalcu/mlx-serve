@@ -139,6 +139,23 @@ const EngineRun = struct {
     }
 };
 
+/// A prompt token of the suite's runs: `1 + 7i mod (vocab - 1)`, never 0 and never past the last id. A vocabulary under
+/// 2 has no such token.
+pub fn tokenAt(i: u64, vocab: u32) u32 {
+    std.debug.assert(vocab >= 2);
+    return @intCast(i * 7 % (vocab - 1) + 1);
+}
+
+test "tokenAt: every token is an id of the vocabulary and none is 0" {
+    for ([_]u32{ 2, 7, 8, 64, 151_936 }) |v| {
+        var i: u64 = 0;
+        while (i < 3 * v) : (i += 1) {
+            const t = tokenAt(i, v);
+            try testing.expect(t >= 1 and t < v);
+        }
+    }
+}
+
 fn fail(name: []const u8, comptime what: []const u8, why: Str) error{Conformance} {
     std.debug.print("conformance: plugin {s}: " ++ what ++ " ({s})\n", .{ name, why.slice() });
     return error.Conformance;
@@ -193,6 +210,10 @@ pub const Loaded = struct {
     model: *anyopaque = undefined,
     /// The map's zeroed experts (`Opts.zero_experts`), held to ask whether anything evaluated them.
     zeroed: std.ArrayList(mlx.mlx_array) = .empty,
+    /// The kind of the stream the load runs on (`LoadCtx.stream_kind`); the price check bills at it.
+    kind: model_abi.StreamKind = .cpu,
+    /// MLX active memory before the fixture's weights loaded, on the GPU stream (0 elsewhere).
+    active_before_load: usize = 0,
 
     pub const Opts = struct {
         /// The load's settings (`LoadCtx.settings_json`, the parse's too).
@@ -213,12 +234,13 @@ pub const Loaded = struct {
 
     pub fn openWith(io: std.Io, a: Allocator, name: []const u8, table: *const model_abi.ModelTable, fx: fixture.Fixture, opts: Opts) !Loaded {
         const cfg = fx.file("config.json") orelse return error.FixtureWithoutConfig;
-        var self: Loaded = .{ .name = name, .table = table, .staged = try Staged.init(io, a, fx), .stream = if (opts.gpu) mlx.mlx_default_gpu_stream_new() else mlx.mlx_default_cpu_stream_new() };
+        var self: Loaded = .{ .name = name, .table = table, .staged = try Staged.init(io, a, fx), .stream = if (opts.gpu) mlx.mlx_default_gpu_stream_new() else mlx.mlx_default_cpu_stream_new(), .kind = if (opts.gpu) .gpu else .cpu };
         errdefer {
             _ = mlx.mlx_stream_free(self.stream);
             self.staged.deinit();
         }
         if (opts.quantize_experts) try quantizeExperts(io, a, self.staged.path, fx);
+        if (opts.gpu) _ = mlx.mlx_get_active_memory(&self.active_before_load);
         try expectOk(name, "parse of its fixture", table.parse(&self.staged.dir, .of(cfg), .of(opts.settings), null, false, &self.parsed));
         errdefer table.free_parsed(&self.parsed);
         // The engine's loader reads the fixture's tensors, as it does for a served pack.
@@ -240,7 +262,7 @@ pub const Loaded = struct {
         }
         const src = weights.source();
         var why: Verdict = .{};
-        self.model = table.load(&.{ .model_dir = .of(self.staged.path), .dir = &self.staged.dir, .parsed = &self.parsed, .settings_json = .of(opts.settings), .stream = .{ .ctx = self.stream.ctx }, .weights = &src, .host = opts.host }, &why) orelse {
+        self.model = table.load(&.{ .model_dir = .of(self.staged.path), .dir = &self.staged.dir, .parsed = &self.parsed, .settings_json = .of(opts.settings), .stream = .{ .ctx = self.stream.ctx }, .weights = &src, .host = opts.host, .stream_kind = self.kind }, &why) orelse {
             // A plugin whose kernels this device cannot run says so by name; the suite has nothing to check here.
             if (why.code == .unsupported) return error.UnsupportedOnThisDevice;
             return fail(name, "load of its fixture", why.why);
@@ -380,7 +402,8 @@ fn expectModel(io: std.Io, a: Allocator, s: Subject, t: *const model_abi.ModelTa
     const v = t.parse(&dir, .of("{"), .{}, null, true, &bad);
     if (v.isOk() or v.why.len == 0 or bad.private != null) return fail(name, "a broken config.json is not refused by name", .{});
 
-    var pack = Loaded.open(io, a, name, t, fx) catch |e| if (e == error.UnsupportedOnThisDevice) return else return e;
+    // The load runs on the stream kind the engine serves: the GPU's where it runs Metal kernels.
+    var pack = Loaded.openWith(io, a, name, t, fx, .{ .gpu = servesGpu() }) catch |e| if (e == error.UnsupportedOnThisDevice) return else return e;
     defer pack.close();
     try expectParsed(name, &pack.parsed);
 
@@ -404,6 +427,8 @@ fn expectModel(io: std.Io, a: Allocator, s: Subject, t: *const model_abi.ModelTa
     if (b1.size != @sizeOf(model_abi.Bill)) return fail(name, "bill has another size", .{});
     inline for (@typeInfo(model_abi.Bill).@"struct".field_names) |f| if (!std.meta.eql(@field(b1, f), @field(b2, f))) return fail(name, "bill is not deterministic: " ++ f, .{});
     if (attention == 0 and b1.kv_per_token != 0) return fail(name, "bills KV with no attention layer", .{});
+    try expectBillOnTwoThreads(name, t, &pack.parsed, pack.kind);
+    try expectResidentBytes(t, &pack, if (b1.billFlags()) |f| f.prices_request else false);
 
     inline for (@typeInfo(model_abi.Mode).@"enum".field_names) |f| try expectForward(a, &pack, @field(model_abi.Mode, f));
     try expectPrice(a, &pack, if (t.cache.layout != null) layers[0..n] else null);
@@ -434,7 +459,7 @@ fn expectPrice(a: Allocator, pack: *Loaded, layout: ?[]const model_abi.LayerCach
     const p = &pack.parsed;
     if (p.cache.ssm_state.checkpoint_bytes != 0) return fail(name, "sets the deprecated CacheFacts.ssm_state.checkpoint_bytes (a checkpoint's bytes are Bill.ssm_checkpoint)", .{});
     var b0: model_abi.Bill = .{};
-    pack.table.bill(p, &.{ .context = 4096 }, &b0);
+    pack.table.bill(p, &.{ .context = 4096, .stream_kind = pack.kind }, &b0);
     const priced = if (b0.billFlags()) |f| f.prices_request else false;
     if (priced) {
         const f = b0.flags;
@@ -458,7 +483,7 @@ fn expectPrice(a: Allocator, pack: *Loaded, layout: ?[]const model_abi.LayerCach
     while (pos < total + 3) {
         const rows: u32 = if (pos < total) @intCast(@min(price_chunk, total - pos)) else 1;
         const tokens = try a.alloc(u32, rows);
-        for (tokens, 0..) |*tok, i| tok.* = @intCast((pos + i) * 7 % vocab + 1);
+        for (tokens, 0..) |*tok, i| tok.* = tokenAt(pos + i, vocab);
         const held_before = heldKv(&cache, layout, n_layers, ring);
         var active_before: usize = 0;
         if (gpu) {
@@ -474,7 +499,7 @@ fn expectPrice(a: Allocator, pack: *Loaded, layout: ?[]const model_abi.LayerCach
         _ = try consumeF32(a, fo.logits);
         pos += rows;
         var bill: model_abi.Bill = .{};
-        pack.table.bill(p, &.{ .context = pos }, &bill);
+        pack.table.bill(p, &.{ .context = pos, .stream_kind = pack.kind }, &bill);
         const h = heldKv(&cache, layout, n_layers, ring);
         var gap = true;
         if (h.full != pos * bill.kv_per_token) {
@@ -500,6 +525,88 @@ fn expectPrice(a: Allocator, pack: *Loaded, layout: ?[]const model_abi.LayerCach
             return;
         }
     }
+    if (priced and gpu) try expectVerifyRound(a, pack, &cache, pos);
+}
+
+/// The rows a verify round of the price check forwards: a draft of three and the token before it.
+const price_verify_rows: u32 = 4;
+
+/// One verify round at `pos`: its working set past what it adds is at most `Bill.decode_bytes` at its rows (the engine
+/// prices a decode or verify forward there; without the hook it prices none).
+fn expectVerifyRound(a: Allocator, pack: *Loaded, cache: *test_cache.TestCache, pos: u64) !void {
+    const p = &pack.parsed;
+    const tokens = try a.alloc(u32, price_verify_rows);
+    for (tokens, 0..) |*tok, i| tok.* = tokenAt(pos + i, p.shell.vocab_size);
+    const handles = [_]model_abi.Handle{cache.handle()};
+    const n_layers = p.shell.num_hidden_layers;
+    const ring = p.cache.sliding_ring;
+    const before = heldKv(cache, null, n_layers, ring);
+    var active_before: usize = 0;
+    _ = mlx.mlx_synchronize(pack.stream);
+    _ = mlx.mlx_clear_cache();
+    _ = mlx.mlx_get_active_memory(&active_before);
+    _ = mlx.mlx_reset_peak_memory();
+    var fo: model_abi.ForwardOut = .{};
+    try expectOk(pack.name, "a verify round of the price check", pack.table.forward(pack.model, &.{ .mode = .verify, .logits = .all_rows, .rows = price_verify_rows, .tokens = .of(tokens), .slots = .of(&[_]u32{0}), .positions = .of(&[_]u32{@intCast(pos)}), .caches = .of(&handles), .cache_ops = &test_cache.ops }, &fo));
+    if (fo.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = fo.hidden.ctx });
+    _ = try consumeF32(a, fo.logits);
+    var peak: usize = 0;
+    _ = mlx.mlx_get_peak_memory(&peak);
+    const after = heldKv(cache, null, n_layers, ring);
+    const added = (after.full + after.ring + after.state) -| (before.full + before.ring + before.state);
+    const ws = peak -| active_before -| added;
+    var bill: model_abi.Bill = .{};
+    pack.table.bill(p, &.{ .context = pos + price_verify_rows, .stream_kind = pack.kind }, &bill);
+    const billed = if (bill.decodeBytes()) |f| f(p, pos + price_verify_rows, price_verify_rows, 0) else 0;
+    if (ws > billed) {
+        priceGap(pack.name, "a verify round's working set passes its decode_bytes", pos, ws, billed);
+        return error.Conformance;
+    }
+}
+
+/// A priced plugin's `WeightHooks.resident_bytes_on` at the stream kind of its load is at least what the load keeps in
+/// MLX active memory, read right after the load, before any forward.
+fn expectResidentBytes(t: *const model_abi.ModelTable, pack: *const Loaded, priced: bool) !void {
+    if (!priced or pack.kind != .gpu) return;
+    const f = t.weights.residentBytesOn() orelse return;
+    var est: u64 = 0;
+    if (!f(&pack.parsed, .of(pack.staged.path), .of(""), 1, pack.kind, &est).isOk()) return;
+    _ = mlx.mlx_synchronize(pack.stream);
+    var now: usize = 0;
+    _ = mlx.mlx_get_active_memory(&now);
+    const kept = now -| pack.active_before_load;
+    if (est < kept) {
+        priceGap(pack.name, "the load keeps more than its resident_bytes_on", 0, kept, est);
+        return error.Conformance;
+    }
+}
+
+/// Whether the engine serves this device's plugins on the GPU stream: it runs Metal kernels there.
+fn servesGpu() bool {
+    return !mlx.noGpuBackend() and !mlx.virtualGpu();
+}
+
+/// `bill` is pure and called from any thread: the same Bills on two threads at once as on one, at several contexts.
+fn expectBillOnTwoThreads(name: []const u8, t: *const model_abi.ModelTable, p: *const model_abi.Parsed, kind: model_abi.StreamKind) !void {
+    const contexts = [_]u64{ 1, 4096, 65_536, 1 << 20 };
+    const Run = struct {
+        fn bills(tt: *const model_abi.ModelTable, pp: *const model_abi.Parsed, k: model_abi.StreamKind, out: *[contexts.len]model_abi.Bill) void {
+            for (contexts, out) |c, *b| {
+                b.* = .{};
+                tt.bill(pp, &.{ .context = c, .stream_kind = k }, b);
+            }
+        }
+    };
+    var one: [contexts.len]model_abi.Bill = undefined;
+    Run.bills(t, p, kind, &one);
+    var left: [contexts.len]model_abi.Bill = undefined;
+    var right: [contexts.len]model_abi.Bill = undefined;
+    const th = try std.Thread.spawn(.{}, Run.bills, .{ t, p, kind, &left });
+    Run.bills(t, p, kind, &right);
+    th.join();
+    for (one, left, right) |o, l, r| inline for (@typeInfo(model_abi.Bill).@"struct".field_names) |f| {
+        if (!std.meta.eql(@field(o, f), @field(l, f)) or !std.meta.eql(@field(o, f), @field(r, f))) return fail(name, "bill differs on two threads at once: " ++ f, .{});
+    };
 }
 
 const HeldKv = struct { full: u64 = 0, ring: u64 = 0, state: u64 = 0, ring_ask: u32 = 0 };
@@ -606,7 +713,7 @@ fn promptThenStep(a: Allocator, pack: *Loaded) ![]f32 {
     const out = try a.alloc(f32, 2 * vocab);
     for ([_]u32{ 4, 1 }, [_]u32{ 0, 4 }, 0..) |rows, pos, k| {
         const tokens = try a.alloc(u32, rows);
-        for (tokens, 0..) |*tok, i| tok.* = @intCast((pos + i) * 7 % vocab + 1);
+        for (tokens, 0..) |*tok, i| tok.* = tokenAt(pos + i, vocab);
         const handles = [_]model_abi.Handle{cache.handle()};
         var fo: model_abi.ForwardOut = .{};
         const mode: model_abi.Mode = if (rows > 1) .prefill else .decode;

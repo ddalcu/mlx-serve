@@ -250,6 +250,10 @@ pub fn initWithOptions(
         for (ssm_checkpoints.items) |*cp| cp.deinit(allocator);
         ssm_checkpoints.deinit(allocator);
     }
+    if (options.checkpoints_seen) |seen| seen.* = &ssm_checkpoints;
+    defer if (options.checkpoints_seen) |seen| {
+        seen.* = null;
+    };
     const has_vision = ctx.vision_embeddings != null;
     const want_ssm_cp = shouldCheckpointSsmPrefill(
         options.ssm_checkpoint_stride,

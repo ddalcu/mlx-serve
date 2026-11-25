@@ -1,18 +1,23 @@
 //! The one price of a request on a model whose plugin sets `BillFlags.prices_request`: the engine's counts (KV rows,
-//! ring rows, checkpoint positions, copies) times the plugin's byte rates (`abi.Bill`), plus the plugin's working set
-//! and the engine's own terms (runtime floor, pool room, its drafter, the warm-prefix credit, the 5/4 margin).
-//! Admission, the promise ledger, the auto-context sizer, the load-time chunk pin and the streamed room call it, and no
-//! other code computes request bytes for such a model. Nothing here reads the shell's `model_type`.
+//! ring rows, checkpoint positions, copies) times the plugin's byte rates (`abi.Bill`), plus the plugin's working sets
+//! and the engine's own terms (runtime floor, its drafter, the 5/4 margin), in three classes the reserve
+//! (`reserve.zig`) counts by a slot's phase. Every caller builds its inputs through `priceInputs`. Pure: it keeps no
+//! state, reads no live memory and reads nothing of the shell's `model_type`.
 
 const std = @import("std");
 const abi = @import("../../../abi/plugin.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
 const KVCache = @import("../../../sdk/kv/cache.zig").KVCache;
+const KVQuantConfig = @import("../../../sdk/blocks/attention/kv_quant.zig").KVQuantConfig;
 const sdk_bill = @import("../../../sdk/bill/prefill.zig");
 const generate_mod = @import("../generate.zig");
 const prefill_plan = @import("../generate/prefill_chunk.zig");
 const http_server = @import("../../../host/http/server.zig");
-const WarmPrefix = @import("bills.zig").WarmPrefix;
+const bills = @import("bills.zig");
+const WarmPrefix = bills.WarmPrefix;
+const Spec = bills.Spec;
+const SpecSwitches = bills.SpecSwitches;
+const plugin_config = @import("../plugin/config.zig");
 
 const ModelConfig = model_mod.ModelConfig;
 
@@ -24,71 +29,159 @@ pub fn priced(config: *const ModelConfig) bool {
     return config.pricesRequest();
 }
 
-/// One request as the price reads it. `chunk` is the width the forward runs (`effectivePrefillChunk`'s); `ctx` is
-/// the server's context, 0 = unknown (no clamp, the sizer's case).
+/// One request as the price reads it, built by `priceInputs` alone. `chunk` is the width the forward runs; `ctx` is the
+/// server's context, 0 = unknown (no clamp).
 pub const Request = struct {
     seq: u64,
     max_tokens: u64,
+    /// The width the engine serves (`servedKvBits`): 16 the activation dtype, 32 f32, 8 or 4.
     kv_bits: u64 = 16,
     chunk: u64,
     ctx: u64 = 0,
-    warm: WarmPrefix = .{},
-    /// The base pool's room to grow, billed only while free RAM binds the ceiling (`memory_ceiling.poolRoomNow`).
-    pool_room: u64 = 0,
+    spec: Spec = .{},
+    stream_kind: abi.StreamKind = .gpu,
+    /// Prompt rows a restore put in place: the prefill files no checkpoint at or below them.
+    matched: u64 = 0,
+    /// The capacity of a checked-out restore's buffers, which the first forward grows past; 0 = no checkout.
+    checkout_capacity: u64 = 0,
 };
 
-/// The price's terms, in bytes before the 5/4 margin.
+/// What a caller knows of a request. `chunk` null = the width the engine runs for this prompt (`promptChunkAt`).
+pub const Query = struct {
+    seq: u64,
+    max_tokens: u64,
+    kv_bits: u64 = 16,
+    chunk: ?u64 = null,
+    warm: WarmPrefix = .{},
+    /// null = the server's context (`getEffectiveContextLength`); 0 = no clamp.
+    ctx: ?u64 = null,
+};
+
+/// The one builder of a request's price inputs: the served KV width, the chunk, the context, the stream kind, the spec
+/// path and the restore, each from its one owner.
+pub fn priceInputs(config: *const ModelConfig, q: Query) Request {
+    return .{
+        .seq = q.seq,
+        .max_tokens = q.max_tokens,
+        .kv_bits = servedKvBits(config, q.kv_bits),
+        .chunk = q.chunk orelse promptChunkAt(config, q.seq),
+        .ctx = q.ctx orelse @import("context.zig").getEffectiveContextLength(config),
+        .spec = .{ .mtp = q.warm.mtp_on, .verify_snapshot = q.warm.verify_snapshot },
+        .stream_kind = plugin_config.servedStreamKind(),
+        .matched = q.warm.matched_tokens,
+        .checkout_capacity = if (q.warm.will_donate and q.warm.matched_tokens > 0) q.warm.capacity_tokens else 0,
+    };
+}
+
+/// The spec path a model serves when a request names none (`D2`: the advertised context and the load-time prices).
+pub fn defaultSpec(config: *const ModelConfig) Spec {
+    const f = config.spec_facts;
+    const switches: SpecSwitches = .{
+        .mtp = f.has_mtp and config.mtp_override != false,
+        .pld = http_server.serverState().server_config.default_enable_pld,
+        .drafter = f.has_drafter or f.has_dflash,
+    };
+    return @import("../spec/wiring.zig").specPath(f, switches);
+}
+
+/// The KV width the engine serves a priced plugin at for a request asking `asked` bits (16 = the activation dtype): the
+/// nearest the plugin declares (`Bill.kv_widths`), the wider on a tie; `asked` when it declares none.
+pub fn servedKvBits(config: *const ModelConfig, asked: u64) u64 {
+    if (!config.pricesRequest()) return asked;
+    const w = config.plugin.?.billTerms().kv_widths;
+    const have = [_]struct { on: bool, bits: u64 }{ .{ .on = w.f32, .bits = 32 }, .{ .on = w.activation, .bits = 16 }, .{ .on = w.q8, .bits = 8 }, .{ .on = w.q4, .bits = 4 } };
+    var best: ?u64 = null;
+    var best_d: u64 = std.math.maxInt(u64);
+    for (have) |h| if (h.on) {
+        const d = if (h.bits > asked) h.bits / asked else asked / h.bits;
+        if (d < best_d) {
+            best_d = d;
+            best = h.bits;
+        }
+    };
+    return best orelse asked;
+}
+
+/// The KV scheme a priced slot's cache runs at for `asked`: dense for the activation dtype and f32 (the plugin writes
+/// its own dtype), affine at the served bits otherwise.
+pub fn servedKvQuant(config: *const ModelConfig, asked: KVQuantConfig) KVQuantConfig {
+    if (!config.pricesRequest()) return asked;
+    const bits = servedKvBits(config, if (asked.scheme == .off) 16 else asked.bits);
+    if (bits >= 16) return .dense;
+    return .affine(@intCast(bits));
+}
+
+/// The price's terms, in bytes before the 5/4 margin, in the reserve's three classes.
 pub const Price = struct {
+    // Persistent: from admission to release.
     kv: u64 = 0,
     rings: u64 = 0,
     /// The live copy of the slot's state, at its reserved rows.
     state: u64 = 0,
     checkpoints: u64 = 0,
     snapshot: u64 = 0,
-    /// The copy a verify's KV snapshot forces of every buffer it appends to, on a spec path that snapshots
-    /// (`WarmPrefix.verify_snapshot`).
-    verify_snapshot: u64 = 0,
-    working_set: u64 = 0,
     /// The engine's own drafter context (`ModelConfig.drafter_ctx_bytes_per_token`).
     drafter: u64 = 0,
-    pool_room: u64 = 0,
+    // Prompt: from admission to decode start.
+    prompt_ws: u64 = 0,
     floor: u64 = sdk_bill.PREFILL_RUNTIME_FLOOR_BYTES,
-    /// A warm append that grows its restored buffers holds the old ones beside the new until the forward evaluates.
+    /// A checked-out restore's buffers beside their replacement until the first forward evaluates.
     warm_grow: u64 = 0,
-    warm_credit: u64 = 0,
-    /// The KV rows the request reserves (`reservedRows`), which the allocator reserves too.
+    // Prompt and decode: one sliding layer's old ring while `growAhead` regrows the rings a layer at a time.
+    ring_old: u64 = 0,
+    // Decode: from admission to the slot's finish.
+    /// The copy a verify's KV snapshot forces of every buffer it writes, and one state copy on engine state entries.
+    verify_snapshot: u64 = 0,
+    decode_ws: u64 = 0,
+    /// The KV rows the request reserves (`reservedRows`) and the capacity their first write allocates.
     rows: u64 = 0,
+    cap: u64 = 0,
 
+    pub fn persistent(p: Price) u64 {
+        return p.kv +| p.rings +| p.state +| p.checkpoints +| p.snapshot +| p.drafter;
+    }
+
+    pub fn promptClass(p: Price) u64 {
+        return p.prompt_ws +| p.floor +| p.warm_grow +| p.ring_old;
+    }
+
+    pub fn decodeClass(p: Price) u64 {
+        return p.verify_snapshot +| p.decode_ws +| p.ring_old;
+    }
+
+    /// Before decode: the persistent class and the larger of the two others, which never live at once.
     pub fn gross(p: Price) u64 {
-        return (p.kv +| p.rings +| p.state +| p.checkpoints +| p.snapshot +| p.verify_snapshot +| p.working_set +| p.drafter +| p.pool_room +|
-            p.floor +| p.warm_grow) -| p.warm_credit;
+        return p.persistent() +| @max(p.promptClass(), p.decodeClass());
     }
 
     pub fn total(p: Price) u64 {
         return p.gross() *| 5 / 4;
     }
 
-    /// What one forward needs beside the persistent terms, at the 5/4 margin: the load-time chunk pin's reserve.
+    /// One forward's reserve beside the persistent terms, at the 5/4 margin: the load-time chunk pin's.
     pub fn transient(p: Price) u64 {
-        return (p.rings +| p.working_set +| p.pool_room +| p.floor) *| 5 / 4;
-    }
-
-    /// What a session holds once its prompt is in, unmargined: the hot cache's and the context bar's session bytes.
-    pub fn persistent(p: Price) u64 {
-        return p.kv +| p.rings +| p.state +| p.checkpoints +| p.snapshot;
+        return @max(p.promptClass(), p.decodeClass()) *| 5 / 4;
     }
 };
 
-/// The plugin's rates at one KV width, and the layers its rings span.
+/// The plugin's rates at one KV width and one request's reservation, and the layers its stores span.
 const Rates = struct {
-    b: *const @import("../plugin/config.zig").Binding,
+    b: *const plugin_config.Binding,
     bits: u8,
+    kind: abi.StreamKind,
+    reserved: u64,
     kv_per_token: u64,
     ring_row: u64,
     sliding_layers: u64,
+    full_layers: u64,
     prefill: @FieldType(abi.Bill, "prefill_bytes"),
+    decode: @FieldType(abi.Bill, "decode_bytes"),
     groups: [abi.max_row_groups]abi.RowGroup = @splat(.{}),
     group_count: usize = 0,
+
+    fn shape(r: Rates, p: u64) abi.Shape {
+        return .{ .context = p, .kv_bits = r.bits, .stream_kind = r.kind, .reserved_tokens = r.reserved };
+    }
 
     /// The plugin's own row stores at `tokens` reserved tokens: each group's `capacityFor(ceil(tokens / ratio))` rows
     /// times its row bytes (`Bill.row_groups`).
@@ -105,35 +198,51 @@ const Rates = struct {
         return most;
     }
 
+    /// One full layer's KV buffer at `cap` rows: the old buffer beside a grow of a plugin-owned cache, which grows one
+    /// store at a time (`AuxHooks.reserve`).
+    fn layerBytes(r: Rates, cap: u64) u64 {
+        return cap *| r.kv_per_token / @max(r.full_layers, 1);
+    }
+
     /// One copy of the slot's state at position `p` (`Bill.ssm_checkpoint` at `Shape.context` = p).
     fn stateAt(r: Rates, p: u64) u64 {
         var bill: abi.Bill = .{};
-        r.b.table.bill(&r.b.parsed, &.{ .context = p, .kv_bits = r.bits }, &bill);
+        const sh = r.shape(p);
+        r.b.table.bill(&r.b.parsed, &sh, &bill);
         return bill.ssm_checkpoint;
     }
 
-    /// One forward of `chunk` rows whose keys end at `seq`; a bill without the hook has none beyond the floor.
-    fn workingSet(r: Rates, seq: u64, chunk: u64) u64 {
+    /// One prompt forward of `chunk` rows whose keys end at `seq`; a bill without the hook has none beyond the floor.
+    fn promptSet(r: Rates, seq: u64, chunk: u64) u64 {
         const f = r.prefill orelse return 0;
         return f(&r.b.parsed, seq, @intCast(@min(chunk, std.math.maxInt(u32))), r.bits, 0);
     }
+
+    /// One decode or verify forward of `rows` rows whose keys end at `seq`.
+    fn decodeSet(r: Rates, seq: u64, rows: u64) u64 {
+        const f = r.decode orelse return 0;
+        return f(&r.b.parsed, seq, @intCast(@min(rows, std.math.maxInt(u32))), r.bits);
+    }
 };
 
-/// `Shape.kv_bits` for the engine's KV width (16 = the activation dtype, 0 in the ABI).
-fn shapeBits(kv_bits: u64) u8 {
-    return if (kv_bits >= 16) 0 else @intCast(kv_bits);
+/// `Shape.kv_bits` for the engine's KV width (16 = the activation dtype, 0 in the ABI; 32 = f32).
+pub fn shapeBits(kv_bits: u64) u8 {
+    return if (kv_bits == 16) 0 else @intCast(kv_bits);
 }
 
-fn ratesOf(config: *const ModelConfig, kv_bits: u64) Rates {
+fn ratesOf(config: *const ModelConfig, kv_bits: u64, kind: abi.StreamKind, reserved: u64) Rates {
     const b = config.plugin.?;
     const t = b.billTerms();
-    var r: Rates = .{ .b = b, .bits = shapeBits(kv_bits), .kv_per_token = t.kv_per_token, .ring_row = t.ring_row_bytes, .sliding_layers = @max(t.sliding_layers, 1), .prefill = t.prefill_bytes, .groups = t.row_groups, .group_count = t.row_group_count };
-    if (r.bits != 0) {
-        // A quantized cache's rates are the plugin's at that width: the engine never rescales a plugin rate.
+    var r: Rates = .{ .b = b, .bits = shapeBits(kv_bits), .kind = kind, .reserved = reserved, .kv_per_token = t.kv_per_token, .ring_row = t.ring_row_bytes, .sliding_layers = @max(t.sliding_layers, 1), .full_layers = @max(t.full_layers, 1), .prefill = t.prefill_bytes, .decode = t.decode_bytes, .groups = t.row_groups, .group_count = t.row_group_count };
+    if (r.bits != 0 or kind != .gpu or reserved != 0) {
+        // The rates at this width, kind and reservation are the plugin's own: the engine never rescales one.
         var bill: abi.Bill = .{};
-        b.table.bill(&b.parsed, &.{ .context = abi.stream_room_cell, .kv_bits = r.bits }, &bill);
+        const sh = r.shape(abi.stream_room_cell);
+        b.table.bill(&b.parsed, &sh, &bill);
         r.kv_per_token = bill.kv_per_token;
         r.ring_row = bill.fixed_slot_bytes;
+        r.prefill = bill.prefill_bytes;
+        r.decode = bill.decodeBytes();
         const groups = bill.rowGroups();
         @memcpy(r.groups[0..groups.len], groups);
         r.group_count = groups.len;
@@ -160,16 +269,15 @@ pub fn reservedCapacity(rows: u64, ctx: u64, fwd: u64) u64 {
     return KVCache.capacityFor(@intCast(rows), @intCast(growLimit(ctx)), 0, @intCast(@max(fwd, 1)));
 }
 
-/// The KV capacity a priced request of `seq` prompt tokens and a `max_tokens` reply holds after its prompt, on the
-/// server's live context: what a plugin that keeps its own KV is asked to reserve (`AuxHooks.reserve`).
-pub fn promptCapacity(config: *const ModelConfig, seq: u64, max_tokens: u64) u64 {
-    const ctx = @import("context.zig").getEffectiveContextLength(config);
-    const fwd: u64 = @min(promptChunkAt(config, seq), @max(seq, 1));
-    return reservedCapacity(reservedRows(seq, max_tokens, fwd, ctx), ctx, fwd);
+/// The KV capacity request `r` holds after its first write: what a plugin that keeps its own KV is asked to hold
+/// (`AuxHooks.reserve`) at the record's rows.
+pub fn capacityOf(r: Request) u64 {
+    const fwd: u64 = @min(r.chunk, @max(r.seq, 1));
+    return reservedCapacity(reservedRows(r.seq, r.max_tokens, fwd, r.ctx), r.ctx, fwd);
 }
 
 /// The grow limit every request's cache holds (`ForwardCtx.cache.limitGrowth`): the context plus the widest verify.
-fn growLimit(ctx: u64) u64 {
+pub fn growLimit(ctx: u64) u64 {
     return if (ctx == 0) 0 else ctx +| verify_rows;
 }
 
@@ -241,107 +349,169 @@ fn keepsSnapshot(config: *const ModelConfig) bool {
     return http_server.launch().prefix_cache_capacity > 0;
 }
 
-/// Test seam for `poolRoomNow`: a fixed pool room instead of the machine's reading.
-pub var pool_room_override: ?u64 = null;
-
-/// The base pool's room the price bills now (`memory_ceiling.poolRoomNow`).
-pub fn poolRoomNow(config: *const ModelConfig) u64 {
-    if (pool_room_override) |v| return v;
-    var active: usize = 0;
-    _ = @import("../../../mlx/ffi.zig").mlx_get_active_memory(&active);
-    return @import("../../../host/registry/memory_ceiling.zig").poolRoomNow(config, active);
-}
-
-/// The price of `seq` prompt tokens and a `max_tokens` reply at width `chunk` on a server's live memory: admission's
-/// and the promise ledger's.
-pub fn admissionPrice(config: *const ModelConfig, seq: u64, max_tokens: u64, kv_bits: u64, chunk: u64, warm: WarmPrefix) u64 {
-    const ctx = @import("context.zig").getEffectiveContextLength(config);
-    return requestPrice(config, .{ .seq = seq, .max_tokens = max_tokens, .kv_bits = kv_bits, .chunk = chunk, .ctx = ctx, .warm = warm, .pool_room = poolRoomNow(config) }).total();
-}
-
 /// The price of request `r` on a priced model.
 pub fn requestPrice(config: *const ModelConfig, r: Request) Price {
-    const t = ratesOf(config, r.kv_bits);
     const fwd: u64 = @min(r.chunk, @max(r.seq, 1));
     const rows = reservedRows(r.seq, r.max_tokens, fwd, r.ctx);
+    const t = ratesOf(config, r.kv_bits, r.stream_kind, rows);
     const cap = reservedCapacity(rows, r.ctx, fwd);
     const reply = rows -| r.seq -| fwd;
-    var p: Price = .{ .rows = rows, .pool_room = r.pool_room };
+    const b = config.plugin.?;
+    const engine_state = !b.parsed.caps.owns_decode_state and b.parsed.cache.ssm_state.entries > 0;
+    var p: Price = .{ .rows = rows, .cap = cap };
     p.kv = cap *| t.kv_per_token +| t.groupBytes(cap);
     var ring_cap: u64 = 0;
     if (t.ring_row > 0) {
-        const keep: u64 = config.plugin.?.parsed.cache.sliding_ring;
+        const keep: u64 = b.parsed.cache.sliding_ring;
         const ring = ringRows(keep, r.seq, fwd, reply);
         ring_cap = ring.cap;
-        p.rings = ring.cap *| t.ring_row +| ring.old *| t.ring_row / t.sliding_layers;
+        p.rings = ring.cap *| t.ring_row;
+        p.ring_old = ring.old *| t.ring_row / t.sliding_layers;
     }
-    if (r.warm.verify_snapshot) p.verify_snapshot = cap *| t.kv_per_token +| ring_cap *| t.ring_row;
     p.state = t.stateAt(rows);
-    p.checkpoints = checkpointBytes(config, t, r.seq, r.warm.matched_tokens, fwd);
-    if (keepsSnapshot(config)) p.snapshot = r.seq *| t.kv_per_token +| t.groupBytes(r.seq) +| t.stateAt(r.seq);
-    p.working_set = @max(t.workingSet(r.seq, fwd), t.workingSet(r.seq +| reply, verify_rows));
+    p.checkpoints = checkpointBytes(config, t, r.seq, r.matched, fwd);
+    if (keepsSnapshot(config)) p.snapshot = snapshotBytes(t, r.seq);
     p.drafter = (r.seq +| @min(r.max_tokens, KVCache.RESERVE_GEN_HEADROOM)) *| config.drafter_ctx_bytes_per_token;
-    p.warm_credit = r.warm.creditedRows(rows) *| t.kv_per_token;
-    if (r.warm.grows(r.seq)) p.warm_grow = r.warm.capacity_tokens *| t.kv_per_token;
+    p.prompt_ws = t.promptSet(r.seq, fwd);
+    if (r.checkout_capacity > 0 and r.checkout_capacity < cap) p.warm_grow = r.checkout_capacity *| t.kv_per_token;
+    // A plugin that keeps its own decode state copies nothing of the engine's cache at a verify: its copies are its
+    // decode working set.
+    if (r.spec.verify_snapshot and !b.parsed.caps.owns_decode_state)
+        p.verify_snapshot = cap *| t.kv_per_token +| ring_cap *| t.ring_row +| (if (engine_state) t.stateAt(rows) else 0);
+    p.decode_ws = t.decodeSet(r.seq +| reply, verify_rows);
     return p;
 }
 
-/// One forward's reserve at width `chunk` over `kv_len` keys (`bills.prefillTransientReserveAtKv` for a priced model).
+/// The prompt-end snapshot a plugin with `CacheHooks.aux` keeps of a slot at `seq`: its KV there and one state copy. The
+/// module decode-end commit copy is the same formula at the committed rows.
+fn snapshotBytes(t: Rates, seq: u64) u64 {
+    return seq *| t.kv_per_token +| t.groupBytes(seq) +| t.stateAt(seq);
+}
+
+/// The module decode-end commit copy at `rows` committed rows (`commit.zig`, claimed before the copy).
+pub fn moduleCopyBytes(config: *const ModelConfig, kv_bits: u64, rows: u64) u64 {
+    return snapshotBytes(ratesOf(config, kv_bits, plugin_config.servedStreamKind(), rows), rows);
+}
+
+/// One prompt forward's reserve at width `chunk` over `kv_len` keys, at the 5/4 margin (`bills.prefillTransientReserveAtKv`
+/// for a priced model): the prompt class.
 pub fn transientReserve(config: *const ModelConfig, kv_bits: u64, chunk: u64, kv_len: u64) u64 {
-    return requestPrice(config, .{ .seq = @max(kv_len, chunk), .max_tokens = 0, .kv_bits = kv_bits, .chunk = chunk }).transient();
+    const seq = @max(kv_len, chunk);
+    return requestPrice(config, priceInputs(config, .{ .seq = seq, .max_tokens = 0, .kv_bits = kv_bits, .chunk = chunk, .ctx = 0 })).promptClass() *| 5 / 4;
 }
 
 /// What a session of `ctx` tokens holds once its prompt is in (`Price.persistent`).
 pub fn sessionBytes(config: *const ModelConfig, kv_bits: u64, ctx: u64, chunk: u64) u64 {
-    return requestPrice(config, .{ .seq = ctx, .max_tokens = 0, .kv_bits = kv_bits, .chunk = chunk }).persistent();
+    return requestPrice(config, priceInputs(config, .{ .seq = ctx, .max_tokens = 0, .kv_bits = kv_bits, .chunk = chunk, .ctx = 0 })).persistent();
 }
 
 /// What the next prompt chunk of `width` rows at `kv_len` keys costs beyond what is resident: its forward's reserve
 /// and the state it adds (the KV is reserved at admission).
 pub fn chunkCost(config: *const ModelConfig, kv_bits: u64, width: u64, kv_len: u64) u64 {
-    const t = ratesOf(config, kv_bits);
+    const t = ratesOf(config, servedKvBits(config, kv_bits), plugin_config.servedStreamKind(), 0);
     return transientReserve(config, kv_bits, width, kv_len) +| (t.stateAt(kv_len +| width) -| t.stateAt(kv_len));
 }
 
-/// The largest prompt whose price at a reply of one token fits `budget`, at the width `chunk` the sizer bills; 0 when
-/// none does. The price grows with the prompt, so a bisection finds it.
+/// The largest prompt whose price at a reply of one token on the default spec path (D2) fits `budget`, at the width
+/// `chunk` the sizer bills; 0 when none does. The price grows with the prompt, so a bisection finds it.
 pub fn contextFor(config: *const ModelConfig, kv_bits: u64, chunk: u64, budget: u64, cap: u64) u64 {
+    const spec = defaultSpec(config);
     const fits = struct {
-        fn at(c: *const ModelConfig, bits: u64, w: u64, seq: u64, room: u64) bool {
-            return requestPrice(c, .{ .seq = seq, .max_tokens = 1, .kv_bits = bits, .chunk = w }).total() <= room;
+        fn at(c: *const ModelConfig, bits: u64, w: u64, sp: Spec, seq: u64, room: u64) bool {
+            var in = priceInputs(c, .{ .seq = seq, .max_tokens = 1, .kv_bits = bits, .chunk = w, .ctx = 0 });
+            in.spec = sp;
+            return requestPrice(c, in).total() <= room;
         }
     }.at;
     var lo: u64 = 0;
     var hi: u64 = if (cap > 0) cap else 1 << 21;
-    if (fits(config, kv_bits, chunk, hi, budget)) return hi;
+    if (fits(config, kv_bits, chunk, spec, hi, budget)) return hi;
     while (lo + 1 < hi) {
         const m = lo + (hi - lo) / 2;
-        if (fits(config, kv_bits, chunk, m, budget)) lo = m else hi = m;
+        if (fits(config, kv_bits, chunk, spec, m, budget)) lo = m else hi = m;
     }
     return lo;
 }
 
-/// One decode KV grow of a slot whose full-attention buffers hold `cap` rows, `used` of them written: the capacity
-/// it grows to (`KVCache.capacityFor`) and its price, the new rows times `kv_per_token` plus one layer's old buffer
-/// (`layer_old_bytes`), which stands beside the new ones while the engine grows a layer at a time, and on a spec path
-/// that snapshots (`snapshots`) the new rows once more for the verify's copy. Null when the next step's rows still fit.
-pub const Grow = struct { cap: u64, bytes: u64 };
+/// One decode KV grow: the capacity a slot's buffers grow to (`KVCache.capacityFor`), its price, and the part of it
+/// that is the one old buffer standing beside the new ones until that layer or store evaluates.
+pub const Grow = struct { cap: u64, bytes: u64, old: u64 = 0 };
 
-pub fn growPrice(config: *const ModelConfig, kv_bits: u64, cap: u64, used: u64, reserve_tokens: u64, grow_limit: u64, layer_old_bytes: u64, snapshots: bool) ?Grow {
-    const needed = used +| verify_rows;
-    if (needed <= cap) return null;
-    const t = ratesOf(config, kv_bits);
-    const next: u64 = KVCache.capacityFor(@intCast(reserve_tokens), @intCast(grow_limit), @intCast(cap), @intCast(needed));
-    const copies: u64 = if (snapshots) 2 else 1;
-    // A plugin's own row stores grow by their own counts, one store at a time beside the rest.
-    const groups = t.groupBytes(next) -| t.groupBytes(cap);
-    const old = @max(layer_old_bytes, if (groups > 0) t.largestStore(cap) else 0);
-    return .{ .cap = next, .bytes = (next -| cap) *| t.kv_per_token *| copies +| groups +| old };
+/// What a grow is asked from: the slot's full-attention capacity and its written rows, its reservation and grow limit,
+/// whether its spec path snapshots at a verify, and the largest engine layer's buffer when the engine holds the cache
+/// (null = a plugin-owned cache, whose layer the price computes).
+pub const GrowQuery = struct {
+    kv_bits: u64,
+    cap: u64,
+    used: u64,
+    reserve_tokens: u64 = 0,
+    grow_limit: u64 = 0,
+    snapshots: bool = false,
+    engine_layer_bytes: ?u64 = null,
+};
+
+/// The new rows times `kv_per_token` (twice on a spec path that snapshots: the verify copies them too), each row
+/// group's new rows, and the one old buffer that stands beside the new ones while the engine or the plugin grows one
+/// layer or store at a time. Null when the next step's rows still fit.
+pub fn growPrice(config: *const ModelConfig, q: GrowQuery) ?Grow {
+    const needed = q.used +| verify_rows;
+    if (needed <= q.cap) return null;
+    const t = ratesOf(config, q.kv_bits, plugin_config.servedStreamKind(), 0);
+    const next: u64 = KVCache.capacityFor(@intCast(q.reserve_tokens), @intCast(q.grow_limit), @intCast(q.cap), @intCast(needed));
+    const copies: u64 = if (q.snapshots) 2 else 1;
+    const groups = t.groupBytes(next) -| t.groupBytes(q.cap);
+    const layer = q.engine_layer_bytes orelse t.layerBytes(q.cap);
+    const old = @max(layer, if (groups > 0) t.largestStore(q.cap) else 0);
+    return .{ .cap = next, .bytes = (next -| q.cap) *| t.kv_per_token *| copies +| groups +| old, .old = old };
+}
+
+/// What a plugin that keeps a slot's KV holds once the engine reserved it `cap` rows (`AuxHooks.reserve`, D3's mark):
+/// the KV and row groups at `cap` and one state copy there.
+pub fn moduleHeldBytes(config: *const ModelConfig, kv_bits: u64, cap: u64) u64 {
+    if (!config.pricesRequest()) return 0;
+    const t = ratesOf(config, servedKvBits(config, kv_bits), plugin_config.servedStreamKind(), cap);
+    return cap *| t.kv_per_token +| t.groupBytes(cap) +| t.stateAt(cap);
+}
+
+/// An SSD restore's transient: its peak above the bytes it then holds. The read keeps every chunk array alive while it
+/// builds the cache buffers (`restoreKvInto`), so the peak is about twice the matched KV plus one state copy; the
+/// capacity and the live state then read as held. `per_token` is the unpriced estimate's KV rate.
+pub fn restoreTransient(config: *const ModelConfig, kv_bits: u64, rows: u64, per_token: u64) u64 {
+    if (rows == 0) return 0;
+    if (!config.pricesRequest()) return rows *| per_token;
+    const t = ratesOf(config, servedKvBits(config, kv_bits), plugin_config.servedStreamKind(), rows);
+    return rows *| t.kv_per_token +| t.groupBytes(rows) +| t.stateAt(rows);
+}
+
+/// A vision job's claim: the tower's working set for its largest item plus every item's output rows, plus the embedding
+/// cache's room up to its cap (`cache_room`). An item yields at most `ENGINE_MAX_PIXELS / patch^2` patch rows. A plugin
+/// tower prices its forward with `Bill.media_tower_bytes`; an engine tower at one layer's f32 activations per row (a
+/// first rate the GPU window's working-set bar checks, D8).
+pub fn visionJobBytes(model: ?*const ModelConfig, vision: *const ModelConfig, items: u64, cache_room: u64) u64 {
+    const patch: u64 = @max(vision.vision_patch_size, 1);
+    const rows: u64 = @as(u64, @import("../../../sdk/vision/qwen_vision.zig").ENGINE_MAX_PIXELS) / (patch * patch);
+    const out_row: u64 = @as(u64, vision.hidden_size) * 2;
+    const tower: u64 = blk: {
+        if (model) |m| if (m.plugin) |b| if (b.billTerms().media_tower_bytes) |f| break :blk f(&b.parsed, rows);
+        break :blk rows *| 4 *| (6 * @as(u64, vision.vision_hidden_size) + 2 * @as(u64, vision.vision_intermediate_size));
+    };
+    return tower +| rows *| out_row *| items +| cache_room;
+}
+
+/// An embedding job's claim: one unchunked forward over its largest sub-batch of `rows` padded rows (at least the token
+/// budget, or the longest input, which runs alone), the KV of those rows and the hidden output. The working set is one
+/// layer's f32 activations per row (a first rate, checked like the vision rate).
+pub fn embedJobBytes(config: *const ModelConfig, rows: u64) u64 {
+    const hidden: u64 = config.hidden_size;
+    const ws_row = 4 * (4 * hidden + 2 * @as(u64, config.intermediate_size));
+    const kv_row: u64 = if (config.pricesRequest()) ratesOf(config, 16, plugin_config.servedStreamKind(), rows).kv_per_token else config.kvBytesPerToken();
+    return rows *| (ws_row +| kv_row +| hidden * 4);
 }
 
 /// The chunk the engine runs for a `seq`-token prompt (generate/init.zig's, at the prompt's final KV length): an explicit
-/// `--prefill-chunk`, else the default, never past `prefillChunkMax`, narrowed so one layer's score sheet stays within
-/// `PREFILL_SCORES_BUDGET_BYTES` (`boundedPrefillChunk`). A model that forms no score sheet keeps the base chunk.
+/// `--prefill-chunk`, else the default, narrowed so one layer's score sheet stays within `PREFILL_SCORES_BUDGET_BYTES`
+/// (`boundedPrefillChunk`). A model that forms no score sheet keeps the base chunk; a priced config takes no cap keyed
+/// by its name (`prefillChunkMax`).
 pub fn promptChunkAt(config: *const ModelConfig, seq: u64) u32 {
     return @intCast(config.cappedPrefillChunk(prefill_plan.effectivePrefillChunk(
         config.prefillScoreHeadDim(),
@@ -354,8 +524,8 @@ pub fn promptChunkAt(config: *const ModelConfig, seq: u64) u32 {
     )));
 }
 
-/// The kv bits a priced model's own decode KV rows cost at, from its slot's scheme.
-pub fn kvBitsOf(scheme: @import("../transformer.zig").KVQuantConfig) u64 {
+/// The kv bits a cache scheme stores at (16 = dense).
+pub fn kvBitsOf(scheme: KVQuantConfig) u64 {
     return if (scheme.scheme == .off) 16 else scheme.bits;
 }
 
@@ -397,7 +567,7 @@ const Probe = struct {
     fn prefill(_: *const abi.Parsed, _: u64, _: u32, _: u8, _: u64) callconv(.c) u64 {
         return ws;
     }
-    fn config(table: *abi.ModelTable, b: *@import("../plugin/config.zig").Binding) ModelConfig {
+    fn config(table: *abi.ModelTable, b: *plugin_config.Binding) ModelConfig {
         table.* = undefined;
         table.bill = &bill;
         table.cache = &.{};
@@ -408,54 +578,59 @@ const Probe = struct {
 
 test "growPrice: the new rows at kv_per_token and one layer's old buffer, twice the rows when the verify snapshots" {
     var table: abi.ModelTable = undefined;
-    var b: @import("../plugin/config.zig").Binding = undefined;
+    var b: plugin_config.Binding = undefined;
     const cfg = Probe.config(&table, &b);
     // The next step's rows still fit: no grow.
-    try testing.expect(growPrice(&cfg, 16, 1024, 1000, 0, 0, 5000, false) == null);
-    const g = growPrice(&cfg, 16, 1024, 1020, 0, 0, 5000, false).?;
+    try testing.expect(growPrice(&cfg, .{ .kv_bits = 16, .cap = 1024, .used = 1000, .engine_layer_bytes = 5000 }) == null);
+    const g = growPrice(&cfg, .{ .kv_bits = 16, .cap = 1024, .used = 1020, .engine_layer_bytes = 5000 }).?;
     // +25% of 1,024, at least a 256-row step: 1,280 rows.
     try testing.expectEqual(@as(u64, 1280), g.cap);
     try testing.expectEqual(@as(u64, 256 * 1000 + 5000), g.bytes);
-    try testing.expectEqual(@as(u64, 2 * 256 * 1000 + 5000), growPrice(&cfg, 16, 1024, 1020, 0, 0, 5000, true).?.bytes);
+    // The old layer stands beside the new one only until it evaluates: the reserve ends it after the grow.
+    try testing.expectEqual(@as(u64, 5000), g.old);
+    try testing.expectEqual(@as(u64, 2 * 256 * 1000 + 5000), growPrice(&cfg, .{ .kv_bits = 16, .cap = 1024, .used = 1020, .engine_layer_bytes = 5000, .snapshots = true }).?.bytes);
     // Held to the context's limit (1,100 rows + the verify, rounded to 256).
-    try testing.expectEqual(@as(u64, 1280), growPrice(&cfg, 16, 1024, 1020, 0, 1100, 5000, false).?.cap);
+    try testing.expectEqual(@as(u64, 1280), growPrice(&cfg, .{ .kv_bits = 16, .cap = 1024, .used = 1020, .grow_limit = 1100 }).?.cap);
+    // A plugin-owned cache's old layer is the price's: one layer of the capacity (the fixture has one full layer).
+    try testing.expectEqual(@as(u64, 256 * 1000 + 1024 * 1000), growPrice(&cfg, .{ .kv_bits = 16, .cap = 1024, .used = 1020 }).?.bytes);
 }
 
-test "requestPrice: a verify snapshot on the slot's spec path is one more copy of its KV buffers" {
+test "requestPrice: a verify snapshot on the slot's spec path is one more copy of its KV buffers, in the decode class" {
     var table: abi.ModelTable = undefined;
-    var b: @import("../plugin/config.zig").Binding = undefined;
+    var b: plugin_config.Binding = undefined;
     const cfg = Probe.config(&table, &b);
     const l = http_server.launch();
     const saved = l.prefix_cache_capacity;
     defer l.prefix_cache_capacity = saved;
     l.prefix_cache_capacity = 0;
     const plain = requestPrice(&cfg, .{ .seq = 4096, .max_tokens = 1024, .chunk = 512 });
-    const snap = requestPrice(&cfg, .{ .seq = 4096, .max_tokens = 1024, .chunk = 512, .warm = .{ .verify_snapshot = true } });
+    const snap = requestPrice(&cfg, .{ .seq = 4096, .max_tokens = 1024, .chunk = 512, .spec = .{ .verify_snapshot = true } });
     try testing.expectEqual(@as(u64, 0), plain.verify_snapshot);
     try testing.expectEqual(plain.kv, snap.verify_snapshot);
-    try testing.expectEqual(plain.gross() + plain.kv, snap.gross());
+    try testing.expectEqual(plain.decodeClass() + plain.kv, snap.decodeClass());
+    try testing.expectEqual(plain.persistent(), snap.persistent());
 }
 
-test "requestPrice: a warm restore credits its resident rows and a warm grow holds its old buffer" {
+test "requestPrice: a checkout's buffers stand beside their replacement in the prompt class; no restore is credited" {
     var table: abi.ModelTable = undefined;
-    var b: @import("../plugin/config.zig").Binding = undefined;
+    var b: plugin_config.Binding = undefined;
     const cfg = Probe.config(&table, &b);
     const l = http_server.launch();
     const saved = l.prefix_cache_capacity;
     defer l.prefix_cache_capacity = saved;
     l.prefix_cache_capacity = 0;
-    const fits = requestPrice(&cfg, .{ .seq = 4096, .max_tokens = 0, .chunk = 512, .warm = .{ .matched_tokens = 3000, .capacity_tokens = 8192, .will_donate = true } });
-    try testing.expectEqual(@as(u64, 3000 * 1000), fits.warm_credit);
-    try testing.expectEqual(@as(u64, 0), fits.warm_grow);
-    const grows = requestPrice(&cfg, .{ .seq = 4096, .max_tokens = 0, .chunk = 512, .warm = .{ .matched_tokens = 3000, .capacity_tokens = 3072, .will_donate = true } });
+    const cold = requestPrice(&cfg, .{ .seq = 4096, .max_tokens = 0, .chunk = 512 });
+    const grows = requestPrice(&cfg, .{ .seq = 4096, .max_tokens = 0, .chunk = 512, .matched = 3000, .checkout_capacity = 3072 });
     try testing.expectEqual(@as(u64, 3072 * 1000), grows.warm_grow);
-    // A shared restore is copied whole by its first append: no credit.
-    try testing.expectEqual(@as(u64, 0), requestPrice(&cfg, .{ .seq = 4096, .max_tokens = 0, .chunk = 512, .warm = .{ .matched_tokens = 3000, .capacity_tokens = 8192 } }).warm_credit);
+    try testing.expectEqual(cold.kv, grows.kv);
+    try testing.expectEqual(cold.promptClass() + 3072 * 1000, grows.promptClass());
+    // A checkout whose buffers already hold the reservation grows nothing.
+    try testing.expectEqual(@as(u64, 0), requestPrice(&cfg, .{ .seq = 4096, .max_tokens = 0, .chunk = 512, .matched = 3000, .checkout_capacity = 8192 }).warm_grow);
 }
 
 test "contextFor: the longest prompt whose price fits, the cap when every prompt does, 0 when none does" {
     var table: abi.ModelTable = undefined;
-    var b: @import("../plugin/config.zig").Binding = undefined;
+    var b: plugin_config.Binding = undefined;
     const cfg = Probe.config(&table, &b);
     const l = http_server.launch();
     const saved = l.prefix_cache_capacity;
@@ -474,7 +649,7 @@ test "contextFor: the longest prompt whose price fits, the cap when every prompt
 
 test "price row sushi_ds41: row stores at ratios 1, 4 and 128 are priced by the kit's row count, not a truncated rate" {
     var table: abi.ModelTable = undefined;
-    var b: @import("../plugin/config.zig").Binding = undefined;
+    var b: plugin_config.Binding = undefined;
     const cfg = Probe.config(&table, &b);
     const l = http_server.launch();
     const saved = l.prefix_cache_capacity;
@@ -494,7 +669,7 @@ test "price row sushi_ds41: row stores at ratios 1, 4 and 128 are priced by the 
     // One kv_per_token of 896 + 704 / 4 + 288 / 128 (2.25 truncated to 2) under-bills these rows.
     try testing.expect(21_504 * (896 + 704 / 4 + 288 / 128) < want);
     // A grow past 21,504 tokens to 26,880: each group's new rows, and the largest one store's old buffer beside them.
-    const g = growPrice(&cfg, 16, 21_504, 21_504, 0, 0, 0, false).?;
+    const g = growPrice(&cfg, .{ .kv_bits = 16, .cap = 21_504, .used = 21_504, .engine_layer_bytes = 0 }).?;
     try testing.expectEqual(@as(u64, 26_880), g.cap);
     try testing.expectEqual(@as(u64, 5376 * 896 + 1536 * 704 + 0 * 288 + 21_504 * 896), g.bytes);
 }

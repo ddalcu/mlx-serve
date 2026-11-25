@@ -205,6 +205,8 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, reason: []const u8) void {
     }
     if (slot.completion_tokens <= 2 and !slot.warm) logShortGen(slot, reason);
     commitSlotIfApplicable(sch, slot);
+    // The slot's classes stop counting and its queued grow goes; the cleanup drain releases the record.
+    @import("admission/reserve_live.zig").finish(sch, slot, false);
     releasePluginSlot(slot);
     publishHotCacheResidency(sch);
     // Restore by move: a slot that ended without committing still holds its checkout, and

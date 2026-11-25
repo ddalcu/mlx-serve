@@ -29,6 +29,8 @@ const prefill_request = @import("../../engines/mlx/prefill.zig");
 const commit_request = @import("../../engines/mlx/commit.zig");
 const finish_request = @import("../../engines/mlx/finish.zig");
 const scheduler = @import("../../engines/mlx/scheduler.zig");
+const reserve = @import("../../engines/mlx/admission/reserve.zig");
+const reserve_live = @import("../../engines/mlx/admission/reserve_live.zig");
 const RequestSlot = @import("../../engines/mlx/slot.zig").Slot;
 const registry = @import("../../host/registry/registry.zig");
 const metrics_mod = @import("../../host/metrics/metrics.zig");
@@ -326,7 +328,8 @@ const Requests = struct {
         h.sch.queue_mu = .init;
         h.sch.decoding = .empty;
         h.sch.pending = .empty;
-        h.sch.cleanup_queue = .empty;
+        h.sch.cleanup_queue = .{};
+        h.sch.reserve = null;
         h.sch.offloaded = .empty;
         h.sch.vision_queue = .empty;
         h.sch.embed_queue = .empty;
@@ -349,7 +352,6 @@ const Requests = struct {
         h.entry.config = null;
         h.entry.tokenizer = null;
         h.sch.registry.deinit();
-        h.sch.cleanup_queue.deinit(testing.allocator);
         testing.allocator.free(h.sch.hot_cache_digests);
         h.tok.deinit();
         testing.allocator.destroy(h);
@@ -499,11 +501,37 @@ test "deepseek_v41 served: entries zero and RAM disabled bypass a valid disk his
     }
 }
 
-test "deepseek_v41 served: peak refusal precedes tensor loading and preserves the disk record" {
+/// A reserve over a fixture reading of memory, its held bytes by the engine's ownership rule, and a slot price of no
+/// bytes: what a check then decides is the restore's transient alone.
+const TestReserve = struct {
+    live: reserve.Live = .{},
+    bound: reserve_live.Bound = undefined,
+    old_terms: @TypeOf(scheduler.prefill_admission_terms) = null,
+
+    fn read(ctx: ?*anyopaque) reserve.Live {
+        const self: *TestReserve = @ptrCast(@alignCast(ctx.?));
+        return self.live;
+    }
+
+    fn noTerms(_: *const model.ModelConfig, _: usize, _: u32, _: KVQuantConfig, _: scheduler.AdmitSpec) scheduler.AdmitTerms {
+        return .{ .terms = .{}, .chunk = 0 };
+    }
+
+    fn attach(self: *TestReserve, sch: *scheduler.Scheduler) void {
+        self.bound = .{ .reserve = .init(.{ .ctx = self, .read = read, .held = reserve_live.heldByRule }) };
+        sch.reserve = &self.bound;
+        self.old_terms = scheduler.prefill_admission_terms;
+        scheduler.prefill_admission_terms = &noTerms;
+    }
+
+    fn detach(self: *TestReserve, sch: *scheduler.Scheduler) void {
+        sch.reserve = null;
+        scheduler.prefill_admission_terms = self.old_terms;
+    }
+};
+
+test "deepseek_v41 served: a prompt whose SSD import does not fit loads no part and keeps the disk record" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    const old_fits = scheduler.prefill_admission_fits;
-    defer scheduler.prefill_admission_fits = old_fits;
-    scheduler.prefill_admission_fits = null;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const p = try Served.open(&@import("../deepseek_v41/plugin.zig").table, try fixture.v41Files(arena.allocator(), 7), "");
@@ -518,21 +546,56 @@ test "deepseek_v41 served: peak refusal precedes tensor loading and preserves th
     const original = try std.Io.Dir.cwd().readFileAlloc(h.sch.io, part, testing.allocator, .limited(64 << 20));
     defer testing.allocator.free(original);
     try std.Io.Dir.cwd().writeFile(h.sch.io, .{ .sub_path = part, .data = "temporarily unavailable tensor file" });
-    const limits = @import("../../host/registry/memory_ceiling.zig").overrides();
-    const old = limits.*;
-    defer limits.* = old;
-    limits.* = .{ .static_ceiling = 1, .wired_limit_mb = 0 };
-    const s = try h.prefill(&prompt);
+    // No room: the import's planned peak is the slot's whole need, so it cannot fit even alone and is refused before
+    // any part is read (a read of the corrupted part would retire the record).
+    var rs: TestReserve = .{};
+    rs.attach(&h.sch);
+    defer rs.detach(&h.sch);
+    const s = try h.newSlot(&prompt);
     defer s.deinit();
-    try testing.expectEqual(@as(u32, 0), s.cached_tokens);
-    finish_request.releasePluginSlot(s);
+    try testing.expectError(error.PrefillDoesNotFit, prefill_request.runPrefill(&h.sch, s));
+    try testing.expectEqual(@as(usize, 0), s.cache.step);
     try std.Io.Dir.cwd().writeFile(h.sch.io, .{ .sub_path = part, .data = original });
     try testing.expect(h.entry.prefix_cache.?.disk.?.entryWholeOnDisk(id));
-    limits.* = old;
+    rs.live = .{ .ceiling = 1 << 50 };
     const warm = try h.prefill(&prompt);
     defer warm.deinit();
     try testing.expectEqual(@as(u32, 512), warm.cached_tokens);
     finish_request.releasePluginSlot(warm);
+}
+
+test "deepseek_v41 served: a prompt that waits for its SSD import's room reads nothing until its grant, then restores" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const p = try Served.open(&@import("../deepseek_v41/plugin.zig").table, try fixture.v41Files(arena.allocator(), 7), "");
+    defer p.close();
+    const h = try Requests.open(p);
+    defer h.close();
+    try h.attachDisk(p);
+    const prompt = diskPrompt();
+    const id = try h.seedDisk(&prompt);
+    // No room now, but the request fits alone (the hot cache's shared entries come back when their records end): it
+    // waits in the new-work queue.
+    var rs: TestReserve = .{ .live = .{ .ceiling = 0, .credit_live = 1 << 50 } };
+    rs.attach(&h.sch);
+    defer rs.detach(&h.sch);
+    const s = try h.newSlot(&prompt);
+    defer s.deinit();
+    try testing.expectError(error.HeldForMemory, prefill_request.runPrefill(&h.sch, s));
+    try testing.expectEqual(reserve.Queue.new_work, s.rec.queue);
+    try testing.expectEqual(@as(usize, 0), s.cache.step);
+    try testing.expect(h.entry.prefix_cache.?.disk.?.entryWholeOnDisk(id));
+    // A retry before the grant reads nothing either.
+    try testing.expectError(error.HeldForMemory, prefill_request.runPrefill(&h.sch, s));
+    // Room comes back: the pass grants the oldest entry, and the granted prompt restores inside its grant.
+    rs.live = .{ .ceiling = 1 << 50 };
+    reserve_live.grantPass(&h.sch);
+    try testing.expect(s.rec.granted);
+    try prefill_request.runPrefill(&h.sch, s);
+    try testing.expectEqual(@as(u32, 512), s.cached_tokens);
+    try testing.expect(!s.rec.granted);
+    finish_request.releasePluginSlot(s);
 }
 
 test "deepseek_v41 served: idle staging pressure cancels its source before materialization" {
@@ -782,7 +845,7 @@ test "deepseek_v41 served: cancel, pad-only, failed forward and mismatched snaps
     defer g.deinit();
     try ops.eval(try g.adopt(try p.xfm.forwardWith(&abandoned.ctx, try g.fromSlice(i32, &.{ 3, 17, 42, 9, 7, 25, 1 }, &.{ 1, 7 }))));
     abandoned.cancelled.store(true, .release);
-    try h.sch.cleanup_queue.append(testing.allocator, abandoned);
+    @import("../../engines/mlx/scheduler.zig").pushCleanup(&h.sch.cleanup_queue, abandoned);
     try testing.expect(@import("../../engines/mlx/runtime/loop.zig").drainSideQueues(&h.sch));
     try testing.expectEqual(@as(usize, 0), h.entry.prefix_cache.?.entries.items.len);
     try testing.expectEqual(@as(u64, 0), driver.stateBytes(&p.xfm));
@@ -909,7 +972,7 @@ test "deepseek_v41 served: a request that ends inside a decode tick is charged t
     try testing.expect(charged <= total);
 }
 
-test "deepseek_v41 served: restored state is discarded once when only cold prefill fits" {
+test "deepseek_v41 served: a prompt whose restore does not fit restores nothing and evicts nothing" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -926,39 +989,22 @@ test "deepseek_v41 served: restored state is discarded once when only cold prefi
     defer idle.deinit();
     commit_request.commitSlotIfApplicable(&h.sch, idle);
     finish_request.releasePluginSlot(idle);
-    const Guard = struct {
-        var calls: usize = 0;
-        var refuse_cold = false;
-        var mdl: *@import("../deepseek_v41/deepseek_v41.zig").Dsv41Model = undefined;
-        var cache: *prefix_cache.HotPrefixCache = undefined;
-        fn fits(_: *const model.ModelConfig, _: usize, _: u32, _: KVQuantConfig, n: u64, _: u64, _: bool, _: scheduler.AdmitSpec) bool {
-            calls += 1;
-            return n == 0 and mdl.dec_state.?.n == 0 and cache.entries.items.len == 0 and !refuse_cold;
-        }
-    };
-    const old = scheduler.prefill_admission_fits;
-    defer scheduler.prefill_admission_fits = old;
-    scheduler.prefill_admission_fits = &Guard.fits;
-    Guard.calls = 0;
-    Guard.refuse_cold = false;
-    Guard.mdl = intree.dsv41(&p.xfm).?;
-    Guard.cache = h.entry.prefix_cache.?;
-    const next = try h.prefill(&prompt);
-    defer next.deinit();
-    try testing.expectEqual(@as(u32, 0), next.cached_tokens);
-    try testing.expectEqual(@as(usize, prompt.len), next.cache.step);
-    try testing.expect(Guard.calls <= 7);
-    try testing.expectEqual(@as(usize, 0), h.entry.prefix_cache.?.entries.items.len);
-    commit_request.commitSlotIfApplicable(&h.sch, next);
-    finish_request.releasePluginSlot(next);
-    Guard.calls = 0;
-    Guard.refuse_cold = true;
+    // No room: the restore's peak (twice the entry's snapshot, the plugin keeps no `restore_peak`) cannot fit even
+    // alone. The check runs before any restore, so nothing is restored and nothing is evicted.
+    var rs: TestReserve = .{};
+    rs.attach(&h.sch);
+    defer rs.detach(&h.sch);
     const refused = try h.newSlot(&prompt);
     defer refused.deinit();
     try testing.expectError(error.PrefillDoesNotFit, prefill_request.runPrefill(&h.sch, refused));
-    try testing.expect(Guard.calls <= 6);
     try testing.expectEqual(@as(usize, 0), refused.cache.step);
-    finish_request.releasePluginSlot(refused);
+    try testing.expectEqual(@as(usize, 2), h.entry.prefix_cache.?.entries.items.len);
+    // With room, the same prompt restores what the first request committed.
+    rs.live = .{ .ceiling = 1 << 50 };
+    const next = try h.prefill(&prompt);
+    defer next.deinit();
+    try testing.expect(next.cached_tokens > 0);
+    finish_request.releasePluginSlot(next);
 }
 
 test "deepseek_v41 served: two models retain separate histories even with a foreign current-cache view" {

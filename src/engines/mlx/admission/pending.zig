@@ -1,55 +1,19 @@
-//! Admission of pending requests: the live-memory hold and the single-flight pending tick.
+//! Admission of pending requests: the decode grow gate (through the reserve) and the single-flight pending tick.
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
-const generate_mod = @import("../generate.zig");
 const log = @import("../../../sdk/util/log.zig");
 const testing = std.testing;
 
-const holdsForMemory = @import("../batching/verdict.zig").holdsForMemory;
-const admissionFits = @import("../batching/verdict.zig").admissionFits;
-const liveDecodingCount = @import("../batching/verdict.zig").liveDecodingCount;
 const Scheduler = @import("../scheduler.zig").Scheduler;
 const Slot = @import("../slot.zig").Slot;
-const scheduler_mod = @import("../scheduler.zig");
 const price_mod = @import("price.zig");
 const held_mod = @import("held.zig");
+const reserve_live = @import("reserve_live.zig");
 const plugin_driver = @import("../plugin/driver.zig");
 const plugin_settle = @import("../plugin/settle.zig");
 const finishSlot = @import("../finish.zig").finishSlot;
-const currentGpuMemoryCeiling = @import("../../../host/registry/memory_ceiling.zig").currentGpuMemoryCeiling;
 
-/// Cold bill against live memory; the gated arch runs its own warm pass inside `runPrefill`. A priced model's bill is
-/// its price on either arm, and its promise stands beside its decode grows' (`gateDecodeGrows`).
-pub fn slotHoldsForMemory(sch: *Scheduler, slot: *Slot) bool {
-    const cfg = slot.model.config orelse return false;
-    if (cfg.longCtxGated() and !cfg.pricesRequest()) return false;
-    if (slot.model.transformer == null) return false;
-    const numbers_fn = scheduler_mod.prefill_admission_numbers orelse return false;
-    // A prefill hosting a nested admission holds memory but is in no list: it is company too.
-    const live = liveDecodingCount(sch) + @intFromBool(sch.boundary_outer != null);
-    if (live == 0) sch.promise_ledger = .{};
-    const bill = numbers_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, @import("../spec/wiring.zig").slotSpec(slot));
-    var active_now: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active_now);
-    const fits = admissionFits(bill[0], bill[1], sch.promise_ledger.outstanding(active_now), sch.gen_reserve_bytes, live);
-    if (!holdsForMemory(fits, live > 0 or sch.gen_reserve_bytes > 0)) {
-        if (slot.memory_promised == 0) {
-            slot.memory_promised = bill[0];
-            sch.promise_ledger.admit(bill[0], active_now);
-        }
-        return false;
-    }
-    if (!slot.memory_hold_logged) {
-        slot.memory_hold_logged = true;
-        log.info("[admission] held: {d} tokens do not fit beside {d} live request(s) and {d} MB of media job; waiting for one to finish\n", .{ slot.full_prompt.len, live, sch.gen_reserve_bytes >> 20 });
-    }
-    return true;
-}
-
-pub fn releasePromise(sch: *Scheduler, slot: *Slot) void {
-    sch.promise_ledger.release(slot.memory_promised);
-    slot.memory_promised = 0;
 /// A decode KV grow the next step of a priced slot needs: its price and where it grows to.
 const SlotGrow = struct { grow: price_mod.Grow, module_owned: bool };
 
@@ -65,78 +29,58 @@ fn slotGrow(slot: *Slot) ?SlotGrow {
         // The plugin keeps the slot's KV and grows it by the engine's rule (`KVCache.capacityFor`) when asked.
         const cap = slot.module_kv_cap;
         if (cap == 0) return null;
-        const terms = b.billTerms();
-        const layer = cap *| terms.kv_per_token / @max(terms.full_layers, 1);
         const used: u64 = @as(u64, slot.full_prompt.len) + slot.completion_tokens;
-        const g = price_mod.growPrice(cfg, bits, cap, used, 0, slot.cache.grow_limit, layer, false) orelse return null;
+        const g = price_mod.growPrice(cfg, .{ .kv_bits = bits, .cap = cap, .used = used, .grow_limit = slot.cache.grow_limit }) orelse return null;
         return .{ .grow = g, .module_owned = true };
     }
     const f = slot.cache.fullFacts();
     if (f.cap == 0) return null;
     const snapshots = @import("../spec/wiring.zig").slotSpec(slot).verify_snapshot;
-    const g = price_mod.growPrice(cfg, bits, f.cap, f.used, slot.cache.reserve_tokens, slot.cache.grow_limit, f.layer_bytes, snapshots) orelse return null;
+    const g = price_mod.growPrice(cfg, .{ .kv_bits = bits, .cap = f.cap, .used = f.used, .reserve_tokens = slot.cache.reserve_tokens, .grow_limit = slot.cache.grow_limit, .snapshots = snapshots, .engine_layer_bytes = f.layer_bytes }) orelse return null;
     return .{ .grow = g, .module_owned = false };
 }
 
-/// PURE: whether the newest of `waiting` slots ends its reply: no other slot decodes beside them (none ready and no
-/// prefill hosting the tick), so none can finish and free memory for a grow.
-pub fn growRefused(ready: usize, waiting: usize, prefill_hosting: bool) bool {
-    return waiting > 0 and ready == 0 and !prefill_hosting;
-}
-
-/// The index of the slot that arrived last.
-pub fn newestSlot(slots: []const *Slot) usize {
-    var best: usize = 0;
-    for (slots, 0..) |s, i| {
-        if (s.request_start_ts.nanoseconds > slots[best].request_start_ts.nanoseconds) best = i;
-    }
-    return best;
-}
-
 /// Before a decode tick, for each slot of a priced model whose next step passes its KV capacity: prices the grow
-/// (`price.growPrice`) and checks it with `admissionFits` beside the ledger's promises. A grow that fits is promised
-/// until the tick ends (`releaseGrowPromises`) and is made one layer at a time (`KVCache.growAhead`). One that does not
-/// waits while another slot decodes; when none does, or every other one waits on a grow too, the newest waiting slot
-/// ends its reply with `finish_reason` `length`. Returns the slots that decode this tick, in `out`.
+/// (`price.growPrice`) and asks the reserve (`reserve_live.growOrWait`). A grow that fits joins the slot's record and is
+/// made one layer at a time (`KVCache.growAhead`). One that does not waits in the grow queue, ahead of all new work (D15),
+/// and the slot sits the tick out. A grow the reserve refused (no record will end on its own) ends its reply with
+/// `finish_reason` `length`. Returns the slots that decode this tick, in `out`.
 pub fn gateDecodeGrows(sch: *Scheduler, active: []*Slot, out: []*Slot) []*Slot {
     if (active.len > out.len) return active;
     var n: usize = 0;
-    var waiting_buf: [256]*Slot = undefined;
-    var waiting: usize = 0;
     for (active) |slot| {
         const sg = slotGrow(slot) orelse {
             out[n] = slot;
             n += 1;
             continue;
         };
+        switch (reserve_live.growOrWait(sch, &slot.rec, sg.grow)) {
+            .grow => {},
+            .waiting => {
+                if (!slot.memory_hold_logged) {
+                    slot.memory_hold_logged = true;
+                    log.info("[admission] decode grow waits: {d} MB to grow to {d} rows does not fit beside the other records; waiting in the grow queue\n", .{ sg.grow.bytes >> 20, sg.grow.cap });
+                }
+                continue;
+            },
+            .refused => {
+                log.info("[admission] decode grow refused: no other request can free memory; ending the reply at {d} tokens (finish_reason length)\n", .{slot.completion_tokens});
+                finishSlot(sch, slot, "length");
+                continue;
+            },
+        }
+        slot.memory_hold_logged = false;
         var active_now: usize = 0;
         _ = mlx.mlx_get_active_memory(&active_now);
-        const available = currentGpuMemoryCeiling(slot.model.config, active_now) -| active_now;
-        const company = active.len - 1 + @intFromBool(sch.boundary_outer != null);
-        if (!admissionFits(sg.grow.bytes, available, sch.promise_ledger.outstanding(active_now), sch.gen_reserve_bytes, company)) {
-            waiting_buf[waiting] = slot;
-            waiting += 1;
-            if (!slot.grow_wait_logged) {
-                slot.grow_wait_logged = true;
-                log.info("[admission] decode grow held: {d} MB to grow to {d} rows does not fit {d} MB available beside {d} live request(s); waiting for one to finish\n", .{ sg.grow.bytes >> 20, sg.grow.cap, available >> 20, company });
-            }
-            continue;
-        }
-        slot.grow_wait_logged = false;
-        sch.promise_ledger.admit(sg.grow.bytes, active_now);
-        slot.grow_promised +|= sg.grow.bytes;
-        growSlot(slot, sg) catch |e| {
+        const grown = growSlot(slot, sg);
+        reserve_live.grew(sch, &slot.rec, sg.grow);
+        grown catch |e| {
             slot.markError(@errorName(e));
             continue;
         };
-        held_mod.logHeld(slot, .grow, active_now, 0, available);
+        held_mod.logHeld(slot, .grow, active_now, 0, reserve_live.aloneRoom(sch) orelse std.math.maxInt(u64));
         out[n] = slot;
         n += 1;
-    }
-    if (growRefused(n, waiting, sch.boundary_outer != null)) {
-        const newest = waiting_buf[newestSlot(waiting_buf[0..waiting])];
-        log.info("[admission] decode grow refused: no other request can free memory; ending the reply at {d} tokens (finish_reason length)\n", .{newest.completion_tokens});
-        finishSlot(sch, newest, "length");
     }
     return out[0..n];
 }
@@ -151,14 +95,6 @@ fn growSlot(slot: *Slot, sg: SlotGrow) !void {
         return;
     }
     _ = try slot.cache.growAhead(price_mod.verify_rows, xfm.s);
-}
-
-/// After a decode tick: its slots' grows have evaluated, so their promises leave the ledger.
-pub fn releaseGrowPromises(sch: *Scheduler, active: []const *Slot) void {
-    for (active) |slot| if (slot.grow_promised > 0) {
-        sch.promise_ledger.release(slot.grow_promised);
-        slot.grow_promised = 0;
-    };
 }
 
 /// One pending-drain candidate (or live decoding slot), reduced to what
@@ -294,22 +230,4 @@ test "admitPendingTick: non-exclusive concurrency and queue order preserved" {
         try testing.expectEqual(@as(usize, 0), small[0]);
         try testing.expectEqual(@as(usize, 1), small[1]);
     }
-}
-
-test "growRefused: a grow that does not fit waits while another request decodes, and the newest waiting one ends otherwise" {
-    // Another slot decodes, or a prefill hosts the tick: it can finish and free memory.
-    try testing.expect(!growRefused(1, 1, false));
-    try testing.expect(!growRefused(0, 2, true));
-    // Every slot waits on a grow, or the one slot does.
-    try testing.expect(growRefused(0, 1, false));
-    try testing.expect(growRefused(0, 3, false));
-    try testing.expect(!growRefused(0, 0, false));
-}
-
-test "newestSlot: the slot whose request arrived last" {
-    var slots: [3]Slot = undefined;
-    for (&slots, [_]i96{ 30, 90, 60 }) |*s, ns| s.request_start_ts = .{ .nanoseconds = ns };
-    const ptrs = [_]*Slot{ &slots[0], &slots[1], &slots[2] };
-    try testing.expectEqual(@as(usize, 1), newestSlot(&ptrs));
-    try testing.expectEqual(@as(usize, 0), newestSlot(ptrs[0..1]));
 }

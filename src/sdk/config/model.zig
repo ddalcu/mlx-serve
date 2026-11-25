@@ -142,6 +142,20 @@ pub const ForcedAlignerConfig = struct {
     languages: u32 = 0,
 };
 
+/// A loaded model's speculative paths, as `spec/wiring.zig` `specInitWiring` reads them for a slot.
+pub const SpecFacts = struct {
+    known: bool = false,
+    owns_module_state: bool = false,
+    module_spec_rollback: bool = false,
+    has_native_draft: bool = false,
+    has_mtp: bool = false,
+    has_drafter: bool = false,
+    has_dflash: bool = false,
+    /// A slot of the model keeps engine state entries (`Slot.ssm_entries`).
+    recurrent_entries: bool = false,
+    verify_truncates: bool = false,
+};
+
 pub const ModelConfig = struct {
     // Architecture identity
     model_type: []const u8 = "gemma3",
@@ -543,6 +557,9 @@ pub const ModelConfig = struct {
     stream_experts_override: ?@import("../weights/streamed.zig").Setting = null,
     /// Dense context K/V a loaded DFlash drafter keeps per trunk token, per request. Stamped at load.
     drafter_ctx_bytes_per_token: u64 = 0,
+    /// What the loaded model's speculative paths are, for the one spec-path function (`spec/wiring.zig` `specPath`).
+    /// Stamped at load; `known` false before.
+    spec_facts: SpecFacts = .{},
     /// `drafter` setting: null or "auto" = the in-dir probe, "off", or a path. Owned.
     drafter_override: ?[]const u8 = null,
     /// The plugin serving this pack and its parse (`engines/mlx/plugin/config.zig`); null = the legacy path.
@@ -1022,6 +1039,8 @@ pub const ModelConfig = struct {
     /// chunk replays a window through its decoder layers, reading their whole expert banks, and fuller expert tiles
     /// pay; past 8192 its per-row costs grow).
     pub fn prefillChunkMax(self: *const ModelConfig) u32 {
+        // A priced config's chunk is the engine's rule alone, never one keyed by its shell's name.
+        if (self.pricesRequest()) return 0;
         return if (self.isDsv41()) 8192 else 0;
     }
 
@@ -1061,7 +1080,7 @@ pub const ModelConfig = struct {
 
     /// Dense bytes of ONE row across every ring layer (0 off `slidingRing`).
     pub fn slidingRowBytes(self: *const ModelConfig) u64 {
-        std.debug.assert(!self.pricesRequest());
+        if (std.debug.runtime_safety and self.pricesRequest()) @panic("a generic per-token accessor asked on a priced config");
         if (!self.slidingRing()) return 0;
         var sum: u64 = 0;
         for (0..self.num_hidden_layers) |i| {
@@ -1082,7 +1101,7 @@ pub const ModelConfig = struct {
     /// memory estimate that sizes a KV cache reads this one helper so the
     /// auto-context sizer and the prefill admission guard cannot disagree.
     pub fn kvBytesPerToken(self: *const ModelConfig) u64 {
-        std.debug.assert(!self.pricesRequest());
+        if (std.debug.runtime_safety and self.pricesRequest()) @panic("a generic per-token accessor asked on a priced config");
         if (self.plugin) |b| {
             const kv = b.billTerms().kv_per_token;
             if (kv > 0) return kv;
@@ -1149,7 +1168,7 @@ pub const ModelConfig = struct {
     /// The raw indexer keys every live slot holds: `QSA_RING_ROWS` rows per
     /// full-attn layer, context-independent, billed once per slot.
     pub fn qsaRingBytes(self: *const ModelConfig) u64 {
-        std.debug.assert(!self.pricesRequest());
+        if (std.debug.runtime_safety and self.pricesRequest()) @panic("a generic per-token accessor asked on a priced config");
         if (self.indexer_budget == 0 or self.indexer_head_dim == 0) return 0;
         const n = @as(u64, self.attnCacheLayerCount());
         const hd = @as(u64, self.indexer_head_dim);
@@ -1171,7 +1190,7 @@ pub const ModelConfig = struct {
     /// Bytes one SSM checkpoint holds: recurrent state + conv window of every linear layer.
     /// The QSA key history is not here (it lands on the newest checkpoint only).
     pub fn ssmCheckpointBytes(self: *const ModelConfig) u64 {
-        std.debug.assert(!self.pricesRequest());
+        if (std.debug.runtime_safety and self.pricesRequest()) @panic("a generic per-token accessor asked on a priced config");
         if (self.linear_num_value_heads == 0) return 0;
         const linear_layers: u64 = @as(u64, self.num_hidden_layers) -| self.attnCacheLayerCount();
         if (linear_layers == 0) return 0;

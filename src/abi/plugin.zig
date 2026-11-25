@@ -369,8 +369,31 @@ pub const Shape = extern struct {
     size: u32 = @sizeOf(Shape),
     context: u64 = 0,
     slots: u32 = 1,
-    /// KV precision: 0 = the activation dtype, else 8 or 4.
+    /// KV precision: 0 = the activation dtype, 32 = f32, else 8 or 4. With `prices_request` it is one of the widths the
+    /// Bill declares (`Bill.kv_widths`): the engine serves the nearest declared width.
     kv_bits: u8 = 0,
+    /// The stream kind the engine serves the model on (`LoadCtx.stream_kind`): the plugin prices the options of that kind.
+    stream_kind: StreamKind = .gpu,
+    /// The KV rows the engine reserves for the request this Shape prices (`admission/price.zig` `reservedRows`); 0 = a
+    /// load-time shape. A plugin that sizes a store of its own by the reservation reads it here.
+    reserved_tokens: u64 = 0,
+};
+
+/// Whether a stream runs the engine's custom Metal kernels (`.gpu`, `mlx.streamIsGpu`) or not (`.cpu`: the CPU, or a
+/// GPU backend without them). The engine decides it once a load and hands it to `bill`, `resident_bytes_on` and `load`; a
+/// load handed a stream of the other kind refuses it.
+pub const StreamKind = enum(u8) { gpu, cpu };
+
+/// The KV widths a plugin's forward stores (`Bill.kv_widths`); none set = every width the engine serves.
+pub const KvWidths = packed struct(u8) {
+    /// The activation dtype (`Shape.kv_bits` 0).
+    activation: bool = false,
+    /// f32 rows (`Shape.kv_bits` 32).
+    f32: bool = false,
+    /// Affine 8-bit and 4-bit (`Shape.kv_bits` 8 and 4).
+    q8: bool = false,
+    q4: bool = false,
+    _: u4 = 0,
 };
 
 /// The plugin's memory terms. Without `BillFlags.prices_request` the engine reads only `flags`, `state_per_token`, whether
@@ -388,9 +411,9 @@ pub const Bill = extern struct {
     fixed_slot_bytes: u64 = 0,
     /// Without `prices_request`: per-token state beside the KV. With it: must be 0 (its bytes are in `ssm_checkpoint`).
     state_per_token: u64 = 0,
-    /// Not a memory term; unread.
+    /// Not a memory term; unread. Must be 0 with `prices_request`.
     prefill_streams: u64 = 0,
-    /// Not a memory term; unread.
+    /// Not a memory term; unread. Must be 0 with `prices_request`.
     load_bytes: u64 = 0,
     /// With `prices_request`, at `Shape.context` = p: the bytes of one copy of the slot's state at position p
     /// (recurrent state, conv windows, indexer keys and histories, fixed per-slot buffers). The engine counts the live
@@ -399,13 +422,13 @@ pub const Bill = extern struct {
     /// With `prices_request`: the width one prompt forward's score sheet contracts over; 0 = the forward forms no score
     /// sheet, so the engine never narrows its chunk for one.
     prefill_score_width: u32 = 0,
-    /// Not a memory term; unread.
+    /// Not a memory term; unread. Must be null with `prices_request`.
     prefill_attn_keys: ?*const fn (p: *const Parsed, seq: u64) callconv(.c) u64 = null,
-    /// With `prices_request`: the working set of one forward of `chunk` rows whose keys end at `seq`, at the options the
-    /// load runs, its copies and any pool raise included, and no KV, ring, state, checkpoint, floor or margin. The
-    /// engine passes `warm` = 0 and also asks at the verify rows of the reply's last position.
+    /// With `prices_request`: the working set of one prompt forward of `chunk` rows whose keys end at `seq`, at the
+    /// options the load runs (`Shape.stream_kind`), its copies and any pool raise included, and no KV, ring, state,
+    /// checkpoint, floor or margin. The engine passes `warm` = 0. A decode or verify forward is `decode_bytes`.
     prefill_bytes: ?*const fn (p: *const Parsed, seq: u64, chunk: u32, kv_bits: u8, warm: u64) callconv(.c) u64 = null,
-    /// Not a memory term; unread.
+    /// Not a memory term; unread. Must be null with `prices_request`.
     batched_kv_len: ?*const fn (p: *const Parsed, kv: u32, gather_on: bool, min: u32) callconv(.c) u32 = null,
     /// A u32 at offset 88, read through `billFlags`. Zero keeps the host's rules from before it.
     flags: BillFlags = .{},
@@ -417,6 +440,16 @@ pub const Bill = extern struct {
     /// (`KVCache.capacityFor` of a row every `ratio` positions), so `kv_per_token` leaves them out.
     row_group_count: u32 = 0,
     row_groups: [max_row_groups]RowGroup = @splat(.{}),
+    /// With `prices_request`: the working set of one decode or verify forward of `rows` rows whose keys end at `seq`
+    /// (the decode-time copies, such as a verify's state capture, included), as `prefill_bytes` is for a prompt
+    /// forward. The engine asks at the widest verify at the reply's last position. Null = none beyond the floor.
+    decode_bytes: ?*const fn (p: *const Parsed, seq: u64, rows: u32, kv_bits: u8) callconv(.c) u64 = null,
+    /// With `prices_request`, for a plugin with its own media tower (`MediaHooks.tower`): the tower forward's working set
+    /// for one item that yields `rows` rows, its output rows included. Null = the engine's estimate of its own towers.
+    media_tower_bytes: ?*const fn (p: *const Parsed, rows: u64) callconv(.c) u64 = null,
+    /// With `prices_request`: the KV widths the plugin's forward stores; none = every width. The engine serves the
+    /// nearest declared width to the one asked (`--kv-quant`, a request's `kv_quant`) and logs it when they differ.
+    kv_widths: KvWidths = .{},
 
     /// `flags`, or null from a plugin whose Bill predates it.
     pub fn billFlags(b: *const Bill) ?BillFlags {
@@ -428,6 +461,20 @@ pub const Bill = extern struct {
     pub fn rowGroups(b: *const Bill) []const RowGroup {
         if (b.size < @offsetOf(Bill, "row_groups") + @sizeOf([max_row_groups]RowGroup)) return &.{};
         return b.row_groups[0..@min(b.row_group_count, max_row_groups)];
+    }
+
+    /// `decode_bytes`, `media_tower_bytes` and `kv_widths`, or their defaults from a Bill that predates them.
+    pub fn decodeBytes(b: *const Bill) @FieldType(Bill, "decode_bytes") {
+        if (b.size < @offsetOf(Bill, "decode_bytes") + @sizeOf(usize)) return null;
+        return b.decode_bytes;
+    }
+    pub fn mediaTowerBytes(b: *const Bill) @FieldType(Bill, "media_tower_bytes") {
+        if (b.size < @offsetOf(Bill, "media_tower_bytes") + @sizeOf(usize)) return null;
+        return b.media_tower_bytes;
+    }
+    pub fn kvWidths(b: *const Bill) KvWidths {
+        if (b.size < @offsetOf(Bill, "kv_widths") + @sizeOf(KvWidths)) return .{};
+        return b.kv_widths;
     }
 };
 
@@ -516,6 +563,15 @@ pub const LoadCtx = extern struct {
     /// `kv_group_size`. The engine's alone (`--kv-quant`, the model's override): a plugin reads it here, never the flag.
     kv_bits: u8 = 0,
     kv_group_size: u32 = 0,
+    /// The stream kind the engine serves the model on (`StreamKind`), as `stream` runs; the plugin's `bill`,
+    /// `resident_bytes_on` and load options follow it, and a load whose options need the other kind refuses.
+    stream_kind: StreamKind = .gpu,
+
+    /// The engine's stream kind, or null from a host that predates it.
+    pub fn streamKind(c: *const LoadCtx) ?StreamKind {
+        if (c.size < @offsetOf(LoadCtx, "stream_kind") + @sizeOf(StreamKind)) return null;
+        return c.stream_kind;
+    }
 
     /// The engine's KV scheme (`kv_bits`, `kv_group_size`), or null from a host that predates it.
     pub fn kvQuant(c: *const LoadCtx) ?struct { bits: u8, group_size: u32 } {
@@ -582,6 +638,23 @@ test "abi plugin: a Bill's flag word is one u32 at its offset, read past an olde
     try testing.expectEqual(@as(u32, 1 << 4), @as(u32, @bitCast(BillFlags{ .prefill_keep_cache = true })));
     // The contract bit is bit 5: a host built before it reads the word with the bit in its padding.
     try testing.expectEqual(@as(u32, 1 << 5), @as(u32, @bitCast(BillFlags{ .prices_request = true })));
+}
+
+test "abi plugin: a hook table from before restore_peak and resident_bytes_on reads them as null" {
+    var aux: AuxHooks = undefined;
+    aux.size = @sizeOf(AuxHooks);
+    aux.restore_peak = null;
+    try testing.expect(aux.restorePeak() == null);
+    aux.size = AuxHooks.min_size;
+    try testing.expect(aux.restorePeak() == null);
+    var w: WeightHooks = .{};
+    try testing.expect(w.residentBytesOn() == null);
+    w.size = WeightHooks.min_size;
+    try testing.expect(w.residentBytesOn() == null);
+    var b: Bill = .{ .kv_widths = .{ .f32 = true } };
+    try testing.expect(b.kvWidths().f32);
+    b.size = @offsetOf(Bill, "decode_bytes");
+    try testing.expect(!b.kvWidths().f32 and b.decodeBytes() == null and b.mediaTowerBytes() == null);
 }
 
 test "abi plugin: a Bill's row groups lie past an older plugin's struct and read as none from it" {
@@ -947,6 +1020,11 @@ pub const AuxExport = extern struct {
 /// model down after the inference thread has exited. A snapshot's caller owns it until `free`.
 pub const AuxHooks = extern struct {
     size: u32 = @sizeOf(AuxHooks),
+    /// Holds KV capacity for `tokens` rows of `slot`. With `prices_request` the engine calls it before every forward that
+    /// passes the slot's capacity, and nowhere inside one: the plugin grows each store to
+    /// `KVCache.capacityFor(reserve, reserve, cap, needed)` (the kit's rule; a row group's store at `ceil(tokens / ratio)`
+    /// rows), one store at a time, evaluating each new buffer before it grows the next, so only one old store stands
+    /// beside the new ones.
     reserve: *const fn (m: *anyopaque, slot: u32, tokens: u64) callconv(.c) Verdict,
     commit: *const fn (m: *anyopaque, slot: u32, len: u64) callconv(.c) Verdict,
     /// Transfers the slot's completed capture to the caller; a plugin that can also hands over the state where an
@@ -980,6 +1058,19 @@ pub const AuxHooks = extern struct {
     /// Borrows all inputs; validates every name/shape/dtype before allocating destination state. Success returns
     /// an evaluated, independent snapshot with growth headroom; failure frees partial state and leaves out null.
     import_arrays: *const fn (m: *anyopaque, ids: Span(u32), header: Str, arrays: Span(AuxTensor), out: *Handle) callconv(.c) Verdict,
+    /// Allocation-free: the most bytes a restore of `snap` at `len` allocates at once, a cut's `slice` and `restore_at`
+    /// together, before the old state is released. Null (or a table that predates it, read through `restorePeak`) = the
+    /// engine claims `2 x bytes(snap)`.
+    restore_peak: ?*const fn (m: *anyopaque, snap: Handle, len: u64) callconv(.c) u64 = null,
+
+    /// `restore_peak`, or null from a table that predates it.
+    pub fn restorePeak(h: *const AuxHooks) @FieldType(AuxHooks, "restore_peak") {
+        if (h.size < @offsetOf(AuxHooks, "restore_peak") + @sizeOf(usize)) return null;
+        return h.restore_peak;
+    }
+
+    /// The table size before `restore_peak`: the host takes a table of at least this size.
+    pub const min_size: u32 = @offsetOf(AuxHooks, "restore_peak");
 };
 
 pub const CacheHooks = extern struct {
@@ -1206,6 +1297,18 @@ pub const WeightHooks = extern struct {
     /// The bytes a load of the pack at `model_dir` holds resident, from `shards` (the safetensors bytes its index
     /// names) and the load's `settings_json` (`LoadCtx.settings_json`); null = `shards`.
     resident_bytes: ?*const fn (p: *const Parsed, model_dir: Str, settings_json: Str, shards: u64, out: *u64) callconv(.c) Verdict = null,
+    /// `resident_bytes` at the stream kind the engine loads on (`LoadCtx.stream_kind`); the engine calls it in place of
+    /// `resident_bytes` when set. Read through `residentBytesOn`.
+    resident_bytes_on: ?*const fn (p: *const Parsed, model_dir: Str, settings_json: Str, shards: u64, kind: StreamKind, out: *u64) callconv(.c) Verdict = null,
+
+    /// `resident_bytes_on`, or null from a table that predates it.
+    pub fn residentBytesOn(h: *const WeightHooks) @FieldType(WeightHooks, "resident_bytes_on") {
+        if (h.size < @offsetOf(WeightHooks, "resident_bytes_on") + @sizeOf(usize)) return null;
+        return h.resident_bytes_on;
+    }
+
+    /// The table size before `resident_bytes_on`: the host takes a table of at least this size.
+    pub const min_size: u32 = @offsetOf(WeightHooks, "resident_bytes_on");
 };
 
 // ── The table ──
@@ -1305,6 +1408,8 @@ test "abi plugin: auxiliary callbacks are required function pointers" {
     const info = @typeInfo(AuxHooks).@"struct";
     inline for (info.field_names, info.field_types, info.field_attrs) |name, T, attrs| {
         if (comptime std.mem.eql(u8, name, "size")) continue;
+        // The one optional hook, past the size an older table writes.
+        if (comptime std.mem.eql(u8, name, "restore_peak")) continue;
         try testing.expect(@typeInfo(T) == .pointer);
         try testing.expect(attrs.defaultValue(T) == null);
     }

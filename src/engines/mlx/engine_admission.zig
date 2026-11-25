@@ -39,11 +39,11 @@ fn cacheBudget() callconv(.c) u64 {
     return resolvedPrefixCacheMem();
 }
 
-fn admit(model: *const anyopaque, keep: abi.Str, prompt: abi.Span(u32), max_tokens: u32, kv_bits: u8, mtp: bool, media_bytes: u64, out: *abi.Bill) callconv(.c) bool {
+fn admit(model: *const anyopaque, keep: abi.Str, prompt: abi.Span(u32), max_tokens: u32, kv_bits: u8, spec: abi.AdmitSpec, media_bytes: u64, out: *abi.Bill) callconv(.c) bool {
     const kv: ?KVQuantConfig = switch (kv_bits) {
         abi.kv_configured => null,
         0 => .dense,
         else => .affine(kv_bits),
     };
-    return admit_mod.admitPrompt(config(model), abi.items(u8, keep), abi.items(u32, prompt), max_tokens, kv, mtp, media_bytes, out);
+    return admit_mod.admitPrompt(config(model), abi.items(u8, keep), abi.items(u32, prompt), max_tokens, kv, .{ .mtp = spec.mtp, .pld = spec.pld, .drafter = spec.drafter }, media_bytes, out);
 }

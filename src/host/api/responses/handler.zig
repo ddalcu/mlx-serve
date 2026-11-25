@@ -701,7 +701,7 @@ fn handleResponsesInner(
     enable_mtp_resp = admitMtpForCtx(enable_mtp_resp, prompt_ids.len);
 
     // Check if attention computation would exceed GPU memory.
-    if (!try checkAttentionMemory(allocator, stream, prompt_ids, effective_max_tokens, config, false, kv_quant_override, lm, enable_mtp_resp, mm.bytes(config))) return;
+    if (!try checkAttentionMemory(allocator, stream, prompt_ids, effective_max_tokens, config, false, kv_quant_override, lm, .{ .mtp = enable_mtp_resp, .pld = http_server.serverState().server_config.default_enable_pld }, mm.bytes(config))) return;
 
     // ── sampling ──
     var sampling = request_mod.SamplingParams{

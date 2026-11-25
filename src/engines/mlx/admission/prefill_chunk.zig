@@ -250,7 +250,7 @@ pub fn prefillNeededAtChunk(
     // A priced plugin's request is its price. A streamed one's room was reserved at load (`plugin/driver.zig`).
     if (price_mod.priced(config)) {
         if (config.plugin.?.parsed.caps.streamed_weights) return 0;
-        return price_mod.admissionPrice(config, seq, max_tokens, kv_bits, chunk, warm);
+        return price_mod.requestPrice(config, price_mod.priceInputs(config, .{ .seq = seq, .max_tokens = max_tokens, .kv_bits = kv_bits, .chunk = chunk, .warm = warm })).total();
     }
     // deepseek_v4 gets its own estimator: it sub-chunks prefill internally and its state is module-owned f32.
     const is_dsv4: bool = std.mem.eql(u8, config.model_type, "deepseek_v4") and config.dsv4_n_compress_ratios > 0;
@@ -307,7 +307,8 @@ pub fn chooseRequestPrefillChunk(
     for (PREFILL_CHUNK_LADDER) |rung| {
         const width: u64 = rungWidth(config, seq, rung, config.longCtxGated());
         const bill = prefillNeededAtChunk(config, seq, max_tokens, kv_bits, width, warm);
-        const needed = if (width > rungWidth(config, seq, rung, false))
+        // The margin corrects the generic estimate's under-bill of a wide rung; a price needs none.
+        const needed = if (!price_mod.priced(config) and width > rungWidth(config, seq, rung, false))
             bill *| (100 + PREFILL_WIDE_RUNG_MARGIN_PCT) / 100
         else
             bill;
@@ -334,8 +335,8 @@ fn rungWidth(config: *const model_mod.ModelConfig, seq: u64, rung: u32, long_ctx
     );
 }
 
-/// Impure wrapper the scheduler reaches through `prefill_request_chunk`, mirroring
-/// `prefillFitsNow`'s inputs. Reads live memory, so it must run after the eviction pass.
+/// Impure wrapper the scheduler reaches through `prefill_request_chunk`, after the restore. Reads live memory to narrow
+/// the width; the prefill never runs it wider than the slot's record priced.
 pub fn requestPrefillChunkNow(
     config: *const model_mod.ModelConfig,
     prompt_len: usize,
@@ -361,7 +362,7 @@ pub fn requestPrefillChunkNow(
     if (chosen != pin) {
         const width: u64 = chosen;
         const kv_bytes: u64 = if (price_mod.priced(config))
-            price_mod.requestPrice(config, .{ .seq = seq, .max_tokens = max_tokens, .kv_bits = kv_bits, .chunk = width, .warm = warm }).kv
+            price_mod.requestPrice(config, price_mod.priceInputs(config, .{ .seq = seq, .max_tokens = max_tokens, .kv_bits = kv_bits, .chunk = width, .warm = warm })).kv
         else
             seq *| kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) +| prefillRequestTerms(config, seq, max_tokens, kv_bits, width, warm).reserved_kv_bytes;
         log.debug("[prefill] chunk {d} for this request (reserve {d} MB beside KV {d} MB)\n", .{ width, prefillTransientReserve(config, kv_bits, width) >> 20, kv_bytes >> 20 });
@@ -1202,11 +1203,10 @@ test "admission tries the ladder DOWN before refusing: a prompt that fits only a
     try t.expect(prefillNeededAtChunk(&cfg, seq, 2048, kv_bits, forced, .{}) > available);
 }
 
-test "the post-eviction re-ask never exceeds what live memory affords, and never runs on an arch that has no per-request width" {
+test "the width chooser never exceeds what memory affords, and never runs on an arch that has no per-request width" {
     const qsa_fused_off = qsaScoreFusedOffGuard();
     defer qsa_fused_off.deinit();
-    // The composition the scheduler runs: the chooser is asked before and after the eviction
-    // pass, and the second reading (live memory) runs.
+    // The chooser at two readings of memory: the wider rung only where the room affords it.
     const t = std.testing;
     const cfg = qwen4RequestTestConfig();
     const kv_bits: u64 = 8;
@@ -1218,16 +1218,10 @@ test "the post-eviction re-ask never exceeds what live memory affords, and never
     const admitted = chooseRequestPrefillChunk(&cfg, seq, 2048, kv_bits, 0, pin, 0, .{});
     try t.expectEqual(floor_width, admitted);
 
-    // Post-eviction, with the cache's bytes returned: a wider rung fits.
+    // With the cache's bytes returned: a wider rung fits.
     const roomy: u64 = prefillNeededAtChunk(&cfg, seq, 2048, kv_bits, widthForRung(&cfg, seq, 4096), .{});
     const reasked = chooseRequestPrefillChunk(&cfg, seq, 2048, kv_bits, roomy, pin, 0, .{});
     try t.expect(reasked > admitted);
-    try t.expectEqual(reasked, scheduler_mod.postEvictionPrefillChunk(admitted, reasked).width);
-
-    try t.expectEqual(admitted, scheduler_mod.postEvictionPrefillChunk(0, admitted).width);
-
-    // The reverse reading (memory moved between the asks) runs at the floor.
-    try t.expectEqual(admitted, scheduler_mod.postEvictionPrefillChunk(reasked, admitted).width);
 
     // A non-qwen4 arch is untouched end to end.
     var other = qwen4RequestTestConfig();
@@ -1237,13 +1231,13 @@ test "the post-eviction re-ask never exceeds what live memory affords, and never
     const other_post = chooseRequestPrefillChunk(&other, seq, 2048, kv_bits, roomy, pin, 0, .{});
     try t.expectEqual(pin, other_pre);
     try t.expectEqual(pin, other_post);
-    try t.expectEqual(pin, scheduler_mod.postEvictionPrefillChunk(other_pre, other_post).width);
 
     per_request_chunk_override = false;
     defer per_request_chunk_override = null;
     const off_pre = chooseRequestPrefillChunk(&cfg, seq, 2048, kv_bits, 0, pin, 0, .{});
     const off_post = chooseRequestPrefillChunk(&cfg, seq, 2048, kv_bits, roomy, pin, 0, .{});
-    try t.expectEqual(pin, scheduler_mod.postEvictionPrefillChunk(off_pre, off_post).width);
+    try t.expectEqual(pin, off_pre);
+    try t.expectEqual(pin, off_post);
 }
 
 test "admissionLogLevel: free on the first request after a load and at the edge, quiet in the middle" {

@@ -129,10 +129,21 @@ pub const Slot = struct {
     speech: ?@import("../../sdk/request/speech.zig").Request = null,
     serial_reason_logged: bool = false,
     memory_hold_logged: bool = false,
-    memory_promised: u64 = 0,
-    /// A priced model's decode grow promised to the ledger until this tick ends (`admission/pending.zig`).
-    grow_promised: u64 = 0,
-    grow_wait_logged: bool = false,
+    /// The reserve's record of this slot (`admission/reserve.zig`): from its first check to its cleanup drain.
+    rec: @import("admission/reserve.zig").Record = .{},
+    /// The prefill width the slot's record priced (`AdmitTerms.chunk`); the forward never runs wider. 0 = unchecked.
+    admitted_chunk: u32 = 0,
+    /// The give-back steps ran once before the slot first joined the new-work queue (D14).
+    gave_back: bool = false,
+    /// The restore took its hot-cache entry by checkout: the restored KV is the slot's (the ownership rule).
+    checked_out_restore: bool = false,
+    /// The cache step at which the hot cache's RAM restore shared its checkpoint's state with this slot; the state is
+    /// the slot's once a forward passes it. null = not shared.
+    state_shared_step: ?usize = null,
+    /// The prefill's checkpoint list, reachable from its first chunk (the Generator takes it at the end).
+    prefill_checkpoints: ?*const std.ArrayList(@import("ssm/checkpoint.zig").SSMCheckpoint) = null,
+    /// The cleanup list, through the slot: `complete` never allocates, so it never frees a slot inline.
+    cleanup_next: ?*Slot = null,
     /// The KV rows a priced plugin that keeps its own KV holds for this slot, as the engine last asked it
     /// (`AuxHooks.reserve`); 0 = none asked.
     module_kv_cap: u64 = 0,
@@ -419,6 +430,12 @@ pub const Slot = struct {
     /// observe the slot anymore (i.e. after the inference thread has
     /// finished/errored it AND the connection thread has consumed the final
     /// `done`/`err` from `waitNext`).
+    /// Whether the slot's state is still the one the hot cache's RAM restore shared.
+    pub fn stateShared(self: *const Slot) bool {
+        const at = self.state_shared_step orelse return false;
+        return self.cache.step <= at;
+    }
+
     pub fn deinit(self: *Slot) void {
         // A slot freed before its terminator (a cancel pulled into cleanup) still tells its stream it is done.
         if (self.sink != null) self.emitFinished(.cancelled, null);

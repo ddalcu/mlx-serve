@@ -55,23 +55,14 @@ pub fn doLoadGenOnInferenceThread(sch: *Scheduler, params: anytype, modality: ge
             });
             return error.InsufficientMemory;
         }
+        // The media model's GPU working set is a claim on the reserve, beside every record.
         if (bill.gpu > 0) {
-            var active: usize = 0;
-            _ = mlx.mlx_get_active_memory(&active);
-            const gpu_free = mlx.maxRecommendedWorkingSet() -| active;
-            log.info("[preflight] media working set ~{d:.2} GB on the GPU, {d:.2} GB free\n", .{
-                @as(f64, @floatFromInt(bill.gpu)) / gb,
-                @as(f64, @floatFromInt(gpu_free)) / gb,
-            });
-            if (gpu_free > 0 and bill.gpu > gpu_free) {
-                log.err("Insufficient GPU memory for this media model: its working set needs ~{d:.1} GB but only {d:.1} GB of GPU memory is free. Unload other models and retry; pass --skip-mem-preflight to override.\n", .{
-                    @as(f64, @floatFromInt(bill.gpu)) / gb,
-                    @as(f64, @floatFromInt(gpu_free)) / gb,
-                });
-                return error.InsufficientMemory;
-            }
+            log.info("[preflight] media working set ~{d:.2} GB on the GPU\n", .{@as(f64, @floatFromInt(bill.gpu)) / gb});
+            try @import("../admission/reserve_live.zig").loadClaim(sch, bill.gpu, null);
         }
     }
+    // The claim ends with the load, either way.
+    defer @import("../admission/reserve_live.zig").endJob(sch, .load);
 
     // Build the engine FIRST. On failure the engine's own errdefer cleans up
     // its partial state, the slot stays null, and the stub config (still owned

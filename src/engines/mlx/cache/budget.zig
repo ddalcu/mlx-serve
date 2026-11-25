@@ -203,7 +203,7 @@ pub fn flushOwedDiskSlices(sch: *Scheduler) prefix_cache_mod.FlushResult {
     var owed: [16]prefix_cache_mod.FlushTarget = undefined;
     var result: prefix_cache_mod.FlushResult = .done;
     for (owed[0..diskCaches(sch, &owed, true)]) |o| {
-        const slice = if (admitModuleStaging(sch, o.hc)) o.hc.flushOwedSlice(o.s) else .busy;
+        const slice = stagedSlice(sch, o);
         if (slice == .progress) result = .progress;
         if (slice == .busy and result != .progress) result = .busy;
         if (slice == .quiet and result == .done) result = .quiet;
@@ -225,37 +225,22 @@ pub fn stagedHostBytes(sch: *Scheduler) u64 {
     return bytes;
 }
 
-const ModuleStagingProbe = struct {
-    sch: *Scheduler,
-    hc: *prefix_cache_mod.HotPrefixCache,
-    cfg: *const model_mod.ModelConfig,
-
-    fn fits(ctx: ?*anyopaque) bool {
-        const self: *@This() = @ptrCast(@alignCast(ctx.?));
-        const need = self.hc.nextModuleStagingBytes();
-        if (need == 0) return true;
-        return need <= @import("../admission/prefill_chunk.zig").prefillHeadroomNow(self.cfg, stagedHostBytes(self.sch));
+/// One owed slice, its next staging bytes claimed on the reserve first (a record until the slice is staged; the staged
+/// bytes then count in the room as the writer's). A claim that waits or is refused leaves the slice owed: `.busy`.
+fn stagedSlice(sch: *Scheduler, o: prefix_cache_mod.FlushTarget) prefix_cache_mod.FlushResult {
+    const reserve_live = @import("../admission/reserve_live.zig");
+    const bytes = o.hc.nextModuleStagingBytes();
+    if (bytes == 0) return o.hc.flushOwedSlice(o.s);
+    switch (reserve_live.startJob(sch, .staging, bytes)) {
+        .started => {},
+        .waiting => return .busy,
+        .refused => {
+            log.info("[disk-cache] module slice staging of {d} MB does not fit even alone; the slice stays owed\n", .{bytes >> 20});
+            return .busy;
+        },
     }
-};
-
-fn admitModuleStaging(sch: *Scheduler, hc: *prefix_cache_mod.HotPrefixCache) bool {
-    if (hc.nextModuleStagingBytes() == 0) return true;
-    const cfg = cacheConfig(sch, hc) orelse return false;
-    var probe: ModuleStagingProbe = .{ .sch = sch, .hc = hc, .cfg = cfg };
-    const report = hc.evictLruToAdmit(0, &probe, ModuleStagingProbe.fits, false);
-    if (report.entries > 0) publishHotCacheResidency(sch);
-    return report.admitted;
-}
-
-fn cacheConfig(sch: *Scheduler, hc: *prefix_cache_mod.HotPrefixCache) ?*const model_mod.ModelConfig {
-    sch.registry.mutex.lockUncancelable(sch.io);
-    defer sch.registry.mutex.unlock(sch.io);
-    var it = sch.registry.entries.valueIterator();
-    while (it.next()) |entry_ptr| {
-        const entry = entry_ptr.*;
-        if (entry.state == .ready and entry.prefix_cache == hc) return entry.config;
-    }
-    return null;
+    defer reserve_live.endJob(sch, .staging);
+    return o.hc.flushOwedSlice(o.s);
 }
 
 /// Neural Engine requests run on their workers while this thread parks, and still keep the Mac awake.
@@ -336,6 +321,7 @@ test "staged host bytes include every ready model writer regardless of the curre
         try testing.expectEqual(.accepted, try w.trySubmit(path, bytes));
     }
     var sch: Scheduler = undefined;
+    sch.reserve = null;
     sch.registry = reg;
     sch.io = testing.io;
     sch.hot_prefix_cache = b.prefix_cache;
@@ -387,6 +373,7 @@ test "idle flush reports busy while submitted module files await their writer" {
     entry.transformer = &xfm;
     defer entry.transformer = null;
     var sch: Scheduler = undefined;
+    sch.reserve = null;
     sch.registry = reg;
     sch.io = testing.io;
     try testing.expectEqual(.busy, flushOwedDiskSlices(&sch));
@@ -400,6 +387,7 @@ test "idle flush reports busy while submitted module files await their writer" {
 
 test "a parked inference thread keeps the Mac awake only while Neural Engine requests run" {
     var sch: Scheduler = undefined;
+    sch.reserve = null;
     sch.offloaded = .empty;
     defer sch.offloaded.deinit(testing.allocator);
     try testing.expect(!holdsSleepWhileParked(&sch));
@@ -430,6 +418,7 @@ test "hot-cache view: a model's cache leaving takes the view with it, to the def
     tts.config = &tts_cfg;
     reg.default_id = "c";
     var sch: Scheduler = undefined;
+    sch.reserve = null;
     sch.registry = reg;
     sch.io = reg.io;
 
@@ -471,6 +460,7 @@ test "hot-cache view: a revise that follows an unload raises a budget but never 
     m.prefix_cache = try testHotCache();
     const hc = m.prefix_cache.?;
     var sch: Scheduler = undefined;
+    sch.reserve = null;
     sch.registry = reg;
     sch.io = reg.io;
     sch.allocator = testing.allocator;
@@ -530,6 +520,7 @@ test "module live residency is counted once per model and cannot be credited as 
     m.transformer = &xfm;
     defer m.transformer = null;
     var sch: Scheduler = undefined;
+    sch.reserve = null;
     sch.registry = reg;
     sch.io = reg.io;
     sch.allocator = testing.allocator;
@@ -540,7 +531,7 @@ test "module live residency is counted once per model and cannot be credited as 
     sch.queue_mu = .init;
     sch.decoding = .empty;
     sch.pending = .empty;
-    sch.cleanup_queue = .empty;
+    sch.cleanup_queue = .{};
     sch.offloaded = .empty;
     sch.resident_hot_cache_bytes = .init(0);
     sch.reclaimable_hot_cache_bytes = .init(0);

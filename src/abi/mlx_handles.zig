@@ -14,3 +14,4 @@ pub const MtpHeadRef = if (host_only) opaque {} else @import("../engines/mlx/spe
 pub const HotPrefixCache = if (host_only) opaque {} else @import("../engines/mlx/cache/prefix_cache.zig").HotPrefixCache;
 pub const WarmUp = if (host_only) opaque {} else @import("../engines/mlx/warm_requests.zig").Idle;
 pub const Slot = if (host_only) opaque {} else @import("../engines/mlx/slot.zig").Slot;
+pub const Reserve = if (host_only) opaque {} else @import("../engines/mlx/admission/reserve_live.zig").Bound;

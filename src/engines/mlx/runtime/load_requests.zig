@@ -20,6 +20,7 @@ const loadRamRoom = @import("preflight.zig").loadRamRoom;
 const loadRequirementBytes = @import("preflight.zig").loadRequirementBytes;
 const scheduler_mod = @import("../scheduler.zig");
 const warm_requests = @import("../warm_requests.zig");
+const reserve_live = @import("../admission/reserve_live.zig");
 
 /// Plan 05 Phase D: service a cold-load work item on the inference thread.
 /// Conn thread has already:
@@ -106,6 +107,17 @@ pub fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) void {
     // the failure path).
     const had_error = mlx.errorPending();
     doLoadOnInferenceThread(sch, req) catch |err| {
+        // The load's claim waits in the reserve's new-work queue: back at the head of the load queue, untouched.
+        if (err == error.LoadWaitsForMemory) {
+            sch.queue_mu.lockUncancelable(sch.io);
+            const queued = sch.load_queue.insert(sch.allocator, 0, req);
+            sch.queue_mu.unlock(sch.io);
+            queued catch |e| {
+                reserve_live.endJob(sch, .load);
+                return failLoadRequest(sch, req, e);
+            };
+            return;
+        }
         // The load's own MLX error is reported here; latched, it would fail the next request. Its eval's other
         // command buffers fail after it, so they are waited out before the latch is dropped.
         mlx.drainGpu();

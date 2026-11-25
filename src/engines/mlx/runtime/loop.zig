@@ -34,13 +34,15 @@ const ThreadCtx = @import("thread.zig").ThreadCtx;
 const signalStarted = @import("thread.zig").signalStarted;
 const recordLoadError = @import("thread.zig").recordLoadError;
 const runGenRequests = @import("media_runner.zig").runGenRequests;
+const popCleanup = @import("../scheduler.zig").popCleanup;
+const reserve_live = @import("../admission/reserve_live.zig");
 
 pub fn hasWorkPendingLocked(sch: *const Scheduler) bool {
     return sch.pending.items.len > 0 or
         sch.decoding.items.len > 0 or
         sch.vision_queue.items.len > 0 or
         sch.embed_queue.items.len > 0 or
-        sch.cleanup_queue.items.len > 0 or
+        sch.cleanup_queue.len > 0 or
         sch.load_queue.items.len > 0 or
         sch.gen_queue.items.len > 0 or
         sch.unload_queue.items.len > 0 or
@@ -105,13 +107,15 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
         {
             sch.queue_mu.lockUncancelable(sch.io);
             defer sch.queue_mu.unlock(sch.io);
-            if (sch.load_queue.items.len > 0) {
+            // A load whose claim waits stays at the head of the load queue until its grant.
+            if (sch.load_queue.items.len > 0 and !reserve_live.jobWaitsLocked(sch, .load)) {
                 load_req = sch.load_queue.orderedRemove(0);
             }
             if (sch.unload_queue.items.len > 0) {
                 unload_req = sch.unload_queue.orderedRemove(0);
             }
-            if (sch.gen_queue.items.len > 0) {
+            // A parked media batch waits on its reserve entry; no other media job passes it.
+            if (sch.gen_queue.items.len > 0 and !reserve_live.genParkedLocked(sch)) {
                 gen_batch[0] = sch.gen_queue.orderedRemove(0);
                 gen_n = takeMergeable(&sch.gen_queue, &gen_batch, 1);
                 const window_us = if (gen_batch[0].merge) |m| m.window_us else 0;
@@ -162,15 +166,16 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
     {
         sch.queue_mu.lockUncancelable(sch.io);
         defer sch.queue_mu.unlock(sch.io);
-        while (cleanup_n < cleanup_batch.len and sch.cleanup_queue.items.len > 0) {
-            cleanup_batch[cleanup_n] = sch.cleanup_queue.orderedRemove(0);
+        while (cleanup_n < cleanup_batch.len) {
+            cleanup_batch[cleanup_n] = popCleanup(&sch.cleanup_queue) orelse break;
             cleanup_n += 1;
         }
-        while (vision_n < vision_batch.len and sch.vision_queue.items.len > 0) {
+        // A job whose claim waits in the reserve's new-work queue stays at the head of its queue until its grant.
+        while (vision_n < vision_batch.len and sch.vision_queue.items.len > 0 and !reserve_live.jobWaitsLocked(sch, .vision)) {
             vision_batch[vision_n] = sch.vision_queue.orderedRemove(0);
             vision_n += 1;
         }
-        while (embed_n < embed_batch.len and sch.embed_queue.items.len > 0) {
+        while (embed_n < embed_batch.len and sch.embed_queue.items.len > 0 and !reserve_live.jobWaitsLocked(sch, .embed)) {
             embed_batch[embed_n] = sch.embed_queue.orderedRemove(0);
             embed_n += 1;
         }
@@ -199,6 +204,12 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
         if (s.prefix_cache) |hc| hc.releaseCheckout(@intFromPtr(s), "slot cleanup");
         releasePluginSlot(s);
         if (s.model.transformer) |xfm| if (xfm.qwen4Trunk()) |t| t.resetQsaPooledRope();
+        // The record goes with the slot: its bytes are freed just below.
+        {
+            sch.queue_mu.lockUncancelable(sch.io);
+            defer sch.queue_mu.unlock(sch.io);
+            reserve_live.releaseLocked(sch, &s.rec);
+        }
         s.deinit();
     }
     if (cleanup_n > 0) {
@@ -206,9 +217,28 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
         // finishSlot's clear ran before these slots were freed, and a decode-phase cancel never reached it.
         _ = mlx.mlx_clear_cache();
     }
-    for (vision_batch[0..vision_n]) |req| runVisionEncode(sch, req);
-    for (embed_batch[0..embed_n]) |req| runEmbedRequest(sch, req);
+    for (vision_batch[0..vision_n], 0..) |req, i| if (!runVisionEncode(sch, req)) {
+        requeueFront(sch, *VisionEncodeRequest, &sch.vision_queue, vision_batch[i..vision_n]);
+        break;
+    };
+    for (embed_batch[0..embed_n], 0..) |req, i| if (!runEmbedRequest(sch, req)) {
+        requeueFront(sch, *EmbedRequest, &sch.embed_queue, embed_batch[i..embed_n]);
+        break;
+    };
     return cleanup_n + vision_n + embed_n > 0;
+}
+
+/// Puts jobs whose claim waits back at the head of their queue, in order.
+fn requeueFront(sch: *Scheduler, comptime T: type, queue: *std.ArrayList(T), jobs: []const T) void {
+    sch.queue_mu.lockUncancelable(sch.io);
+    defer sch.queue_mu.unlock(sch.io);
+    queue.insertSlice(sch.allocator, 0, jobs) catch for (jobs) |j| {
+        j.done_mu.lockUncancelable(sch.io);
+        defer j.done_mu.unlock(sch.io);
+        if (j.error_name == null) j.error_name = j.allocator.dupe(u8, "OutOfMemory") catch null;
+        j.done = true;
+        j.done_cond.broadcast(sch.io);
+    };
 }
 
 // ── tests ──

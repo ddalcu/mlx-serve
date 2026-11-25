@@ -199,6 +199,9 @@ pub const InitOptions = struct {
     /// cache commit from them. Null keeps the old drop-everything
     /// behaviour.
     cancelled_checkpoint_sink: ?*CancelledCheckpointSink = null,
+    /// The prefill's checkpoint list, published here from the first chunk and cleared before init returns (the
+    /// Generator then owns the list): the reserve reads a slot's checkpoints as held while it prefills.
+    checkpoints_seen: ?*?*const std.ArrayList(SSMCheckpoint) = null,
     /// Per-token logprobs count for this request (0 = disabled). Callers
     /// that set `Generator.logprobs_n` after init must ALSO pass it here:
     /// init's split-prefill final-token forward reads it for the first token.

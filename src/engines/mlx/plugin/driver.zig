@@ -211,7 +211,12 @@ fn streamPromptNeed(config: *const ModelConfig, seq: u64, chunk: u32) ?u64 {
     const b = config.plugin orelse return null;
     if (!b.parsed.caps.streamed_weights) return null;
     // A priced plugin's `prefill_bytes` is one forward's working set: the room is the engine's price of the request.
-    if (b.billTerms().prices()) return @import("../admission/price.zig").requestPrice(config, .{ .seq = seq, .max_tokens = 0, .chunk = chunk }).total();
+    if (b.billTerms().prices()) {
+        const price = @import("../admission/price.zig");
+        var in = price.priceInputs(config, .{ .seq = seq, .max_tokens = 0, .chunk = chunk });
+        in.spec = price.defaultSpec(config);
+        return price.requestPrice(config, in).total();
+    }
     var bill: abi.Bill = .{};
     b.table.bill(&b.parsed, &.{ .context = seq }, &bill);
     if (bill.prefill_bytes) |prefill| {
@@ -1056,7 +1061,19 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     const fit_key: ?[]u8 = if (b.parsed.caps.streamed_weights) @import("fit_key.zig").hostKey(a, io, fs.root, config, &dir) catch null else null;
     defer if (fit_key) |k| a.free(k);
     const grow = streamGrowAt(config, @import("../admission/context.zig").getEffectiveContextLength(config), growthStart(&dir, ceiling, fit_key));
-    const kv = @import("../../../host/http/server.zig").configuredKvQuantFor(config);
+    const asked_kv = @import("../../../host/http/server.zig").configuredKvQuantFor(config);
+    // A priced plugin is loaded, served and priced at the nearest KV width it declares (D7).
+    const price_m = @import("../admission/price.zig");
+    const kv = price_m.servedKvQuant(config, asked_kv);
+    if (!std.meta.eql(kv, asked_kv)) {
+        log.info("[plugin] {s}: kv width {d} served as {d}, the nearest it stores\n", .{ b.table.name.slice(), @import("../admission/price.zig").kvBitsOf(asked_kv), @import("../admission/price.zig").kvBitsOf(kv) });
+        config.kv_quant_override = kv;
+    }
+    // The kind the price and the resident preflight priced at; a load on a stream of another kind is the engine's
+    // error, never the plugin's choice.
+    const kind = plugin_config.servedStreamKind();
+    const on: abi.StreamKind = if (mlx.streamIsGpu(s)) .gpu else .cpu;
+    if (b.billTerms().prices() and on != kind) return error.StreamKindMismatch;
     const m = b.table.load(&.{
         .model_dir = abi.Str.of(model_dir),
         .dir = &dir,
@@ -1075,8 +1092,9 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
         .pair_remote = if (config.dist_dsv41) |p| .{ .first = @intCast(p.lo), .count = @intCast(p.hi - p.lo) } else .{},
         .tp_rank = if (config.dist_shard) |sh| sh.rank else 0,
         .tp_size = if (config.dist_shard) |sh| sh.size else 0,
-        .kv_bits = if (kv.scheme == .off) 0 else @intCast(kv.bits),
+        .kv_bits = if (b.billTerms().prices()) price_m.shapeBits(price_m.servedKvBits(config, price_m.kvBitsOf(asked_kv))) else if (kv.scheme == .off) 0 else @intCast(kv.bits),
         .kv_group_size = if (kv.scheme == .off) 0 else @intCast(kv.group_size),
+        .stream_kind = kind,
     }, &why) orelse {
         if (why.code == .too_large) {
             log.warn("[plugin] {s}: load refused: {s}\n", .{ b.table.name.slice(), why.why.slice() });
@@ -1384,6 +1402,7 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
         .adopt_len = if (ctx.prefill) ctx.adopt_len else 0,
     };
     if (ctx.prefill) ctx.adopt_slot = 0;
+    if (!module) try growAheadOf(xfm, ctx, rows);
     var out: abi.ForwardOut = .{ .captured = &captured };
     intree.enter(ctx);
     const v = b.table.forward(b.model, &f, &out);
@@ -1436,6 +1455,14 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
 }
 
 /// The served model's own block drafter (`SpecHooks.native_drafter`), null without one.
+/// A priced model's KV buffers never grow inside a forward's graph: every buffer the next `rows` rows pass grows here
+/// first, one layer at a time, so only one layer's old buffer stands beside the new ones (`KVCache.growAhead`). A
+/// model without the bit keeps growing inside its forward.
+fn growAheadOf(xfm: *Transformer, ctx: *const ForwardCtx, rows: usize) !void {
+    if (!xfm.config.pricesRequest()) return;
+    _ = try ctx.cache.growAhead(rows, xfm.s);
+}
+
 pub fn nativeDrafter(xfm: *const Transformer) ?*const abi.NativeDrafter {
     const b = xfm.plugin orelse return null;
     const spec = b.table.spec orelse return null;
@@ -1884,7 +1911,7 @@ pub fn auxBinding(xfm: *const Transformer) ?AuxBinding {
     const cache = b.table.cache;
     if (cache.size < @sizeOf(abi.CacheHooks)) return null;
     const hooks = cache.aux orelse return null;
-    if (hooks.size < @sizeOf(abi.AuxHooks)) return null;
+    if (hooks.size < abi.AuxHooks.min_size) return null;
     return .{ .model = b.model, .hooks = hooks };
 }
 
@@ -1976,6 +2003,15 @@ pub fn auxBytes(xfm: *const Transformer, snap: abi.Handle) u64 {
     return b.hooks.bytes(b.model, snap);
 }
 
+/// The most bytes a restore of `snap` at `len` allocates at once, a cut's `slice` and `restore_at` together
+/// (`AuxHooks.restore_peak`); twice the snapshot's bytes from a plugin without the hook. The engine claims it first.
+pub fn auxRestorePeak(xfm: *const Transformer, snap: abi.Handle, len: u64) u64 {
+    const b = auxBinding(xfm) orelse return 0;
+    if (snap == null) return 0;
+    if (b.hooks.restorePeak()) |f| return f(b.model, snap, len);
+    return 2 *| b.hooks.bytes(b.model, snap);
+}
+
 pub fn auxFree(xfm: *const Transformer, snap: abi.Handle) void {
     const b = auxBinding(xfm) orelse return;
     if (snap == null) return;
@@ -2023,6 +2059,7 @@ pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ct
         .ablation = try ablated.init(ctxs),
     };
     var out: abi.ForwardOut = .{};
+    for (ctxs) |c| try growAheadOf(xfm, c, 1);
     intree.enterBatch(ctxs);
     const v = b.table.forward(b.model, &f, &out);
     intree.leaveBatch();
@@ -2094,6 +2131,7 @@ pub fn forwardBatchedVerify(xfm: *Transformer, b: *Bound, token_arr: Array, ctxs
         .ablation = try ablated.init(ctxs),
     };
     var out: abi.ForwardOut = .{};
+    for (ctxs) |c| try growAheadOf(xfm, c, @intCast(width));
     intree.enterBatch(ctxs);
     const v = b.table.forward(b.model, &f, &out);
     intree.leaveBatch();
@@ -2414,7 +2452,7 @@ test "absent and short auxiliary tables refuse without calling hooks" {
             7 => hooks.size = @offsetOf(abi.AuxHooks, "import_plan"),
             8 => hooks.size = @offsetOf(abi.AuxHooks, "export_arrays"),
             9 => hooks.size = @offsetOf(abi.AuxHooks, "import_arrays"),
-            10 => hooks.size = @sizeOf(abi.AuxHooks) - 1,
+            10 => hooks.size = abi.AuxHooks.min_size - 1,
             11 => {
                 hooks.size = @sizeOf(abi.AuxHooks);
                 cache.size = @offsetOf(abi.CacheHooks, "aux");

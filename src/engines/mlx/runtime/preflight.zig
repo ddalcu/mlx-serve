@@ -6,6 +6,7 @@ const ple_gpu = @import("../../../plugins/qwen4_exp/ple_gpu.zig");
 const gen_mod = @import("../../../host/media_jobs/gen.zig");
 const mtp_mod = @import("../../../sdk/spec/mtp/mtp.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
+const plugin_config = @import("../plugin/config.zig");
 const plugin_driver = @import("../plugin/driver.zig");
 const abi = @import("../../../abi/plugin.zig");
 const log = @import("../../../sdk/util/log.zig");
@@ -147,10 +148,16 @@ fn shardResidentBytes(allocator: std.mem.Allocator, io: std.Io, model_dir: []con
         shards = shards -| s.experts +| s.slots;
     }
     const b = config.plugin orelse return shards;
-    const f = b.table.weights.resident_bytes orelse return shards;
     var settings: [128]u8 = undefined;
+    const set = plugin_driver.loadSettings(&settings, config);
     var out = shards;
-    const v = f(&b.parsed, .of(model_dir), .of(plugin_driver.loadSettings(&settings, config)), shards, &out);
+    // At the stream kind the load runs on, when the plugin prices by kind.
+    const v = if (b.table.weights.residentBytesOn()) |f|
+        f(&b.parsed, .of(model_dir), .of(set), shards, plugin_config.servedStreamKind(), &out)
+    else if (b.table.weights.resident_bytes) |f|
+        f(&b.parsed, .of(model_dir), .of(set), shards, &out)
+    else
+        return shards;
     if (!v.isOk()) {
         log.err("[preflight] {s}: {s}\n", .{ b.table.name.slice(), v.why.slice() });
         return error.ResidentBytesRefused;

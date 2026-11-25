@@ -447,7 +447,30 @@ The load-time shape `bill` prices.
 | `size` | `u32` | `@sizeOf(Shape)` |  |
 | `context` | `u64` | `0` |  |
 | `slots` | `u32` | `1` |  |
-| `kv_bits` | `u8` | `0` | KV precision: 0 = the activation dtype, else 8 or 4. |
+| `kv_bits` | `u8` | `0` | KV precision: 0 = the activation dtype, 32 = f32, else 8 or 4. With `prices_request` it is one of the widths the Bill declares (`Bill.kv_widths`): the engine serves the nearest declared width. |
+| `stream_kind` | `StreamKind` | `.gpu` | The stream kind the engine serves the model on (`LoadCtx.stream_kind`): the plugin prices the options of that kind. |
+| `reserved_tokens` | `u64` | `0` | The KV rows the engine reserves for the request this Shape prices (`admission/price.zig` `reservedRows`); 0 = a load-time shape. A plugin that sizes a store of its own by the reservation reads it here. |
+
+### `StreamKind` (enum(u8))
+
+Whether a stream runs the engine's custom Metal kernels (`.gpu`, `mlx.streamIsGpu`) or not (`.cpu`: the CPU, or a GPU backend without them). The engine decides it once a load and hands it to `bill`, `resident_bytes_on` and `load`; a load handed a stream of the other kind refuses it.
+
+| Member | Value | |
+|---|---|---|
+| `gpu` | |  |
+| `cpu` | |  |
+
+### `KvWidths` (packed struct(u8))
+
+The KV widths a plugin's forward stores (`Bill.kv_widths`); none set = every width the engine serves.
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `activation` | `bool` | `false` | The activation dtype (`Shape.kv_bits` 0). |
+| `f32` | `bool` | `false` | f32 rows (`Shape.kv_bits` 32). |
+| `q8` | `bool` | `false` | Affine 8-bit and 4-bit (`Shape.kv_bits` 8 and 4). |
+| `q4` | `bool` | `false` |  |
+| `_` | `u4` | `0` |  |
 
 ### `Bill` (extern struct)
 
@@ -459,17 +482,20 @@ The plugin's memory terms. Without `BillFlags.prices_request` the engine reads o
 | `kv_per_token` | `u64` | `0` | With `prices_request`: the bytes one token adds to the slot's KV buffers, every full-attention layer and served head included, at `Shape.kv_bits`; the same at every shape. |
 | `fixed_slot_bytes` | `u64` | `0` | With `prices_request`: the bytes one ring row adds over every sliding layer (`CacheFacts.sliding_ring` rows); 0 without a ring. |
 | `state_per_token` | `u64` | `0` | Without `prices_request`: per-token state beside the KV. With it: must be 0 (its bytes are in `ssm_checkpoint`). |
-| `prefill_streams` | `u64` | `0` | Not a memory term; unread. |
-| `load_bytes` | `u64` | `0` | Not a memory term; unread. |
+| `prefill_streams` | `u64` | `0` | Not a memory term; unread. Must be 0 with `prices_request`. |
+| `load_bytes` | `u64` | `0` | Not a memory term; unread. Must be 0 with `prices_request`. |
 | `ssm_checkpoint` | `u64` | `0` | With `prices_request`, at `Shape.context` = p: the bytes of one copy of the slot's state at position p (recurrent state, conv windows, indexer keys and histories, fixed per-slot buffers). The engine counts the live copy and each checkpoint it files. |
 | `prefill_score_width` | `u32` | `0` | With `prices_request`: the width one prompt forward's score sheet contracts over; 0 = the forward forms no score sheet, so the engine never narrows its chunk for one. |
-| `prefill_attn_keys` | `?*const fn (p: *const Parsed, seq: u64) callconv(.c) u64` | `null` | Not a memory term; unread. |
-| `prefill_bytes` | `?*const fn (p: *const Parsed, seq: u64, chunk: u32, kv_bits: u8, warm: u64) callconv(.c) u64` | `null` | With `prices_request`: the working set of one forward of `chunk` rows whose keys end at `seq`, at the options the load runs, its copies and any pool raise included, and no KV, ring, state, checkpoint, floor or margin. The engine passes `warm` = 0 and also asks at the verify rows of the reply's last position. |
-| `batched_kv_len` | `?*const fn (p: *const Parsed, kv: u32, gather_on: bool, min: u32) callconv(.c) u32` | `null` | Not a memory term; unread. |
+| `prefill_attn_keys` | `?*const fn (p: *const Parsed, seq: u64) callconv(.c) u64` | `null` | Not a memory term; unread. Must be null with `prices_request`. |
+| `prefill_bytes` | `?*const fn (p: *const Parsed, seq: u64, chunk: u32, kv_bits: u8, warm: u64) callconv(.c) u64` | `null` | With `prices_request`: the working set of one prompt forward of `chunk` rows whose keys end at `seq`, at the options the load runs (`Shape.stream_kind`), its copies and any pool raise included, and no KV, ring, state, checkpoint, floor or margin. The engine passes `warm` = 0. A decode or verify forward is `decode_bytes`. |
+| `batched_kv_len` | `?*const fn (p: *const Parsed, kv: u32, gather_on: bool, min: u32) callconv(.c) u32` | `null` | Not a memory term; unread. Must be null with `prices_request`. |
 | `flags` | `BillFlags` | `.{}` | A u32 at offset 88, read through `billFlags`. Zero keeps the host's rules from before it. |
 | `_pre_row_groups` | `u32` | `0` | Ends the struct at the size a plugin built before `row_group_count` writes (96 bytes: `flags` ends at 92, the rest was padding it may have left unset), so the row groups lie past it and the size gate reads them absent. |
 | `row_group_count` | `u32` | `0` | With `prices_request`, for a plugin that keeps its own compressed row stores (`Caps.owns_decode_state`): the first `row_group_count` of `row_groups`, read through `rowGroups`. The engine counts those stores' rows itself (`KVCache.capacityFor` of a row every `ratio` positions), so `kv_per_token` leaves them out. |
 | `row_groups` | `[max_row_groups]RowGroup` | `@splat(.{})` |  |
+| `decode_bytes` | `?*const fn (p: *const Parsed, seq: u64, rows: u32, kv_bits: u8) callconv(.c) u64` | `null` | With `prices_request`: the working set of one decode or verify forward of `rows` rows whose keys end at `seq` (the decode-time copies, such as a verify's state capture, included), as `prefill_bytes` is for a prompt forward. The engine asks at the widest verify at the reply's last position. Null = none beyond the floor. |
+| `media_tower_bytes` | `?*const fn (p: *const Parsed, rows: u64) callconv(.c) u64` | `null` | With `prices_request`, for a plugin with its own media tower (`MediaHooks.tower`): the tower forward's working set for one item that yields `rows` rows, its output rows included. Null = the engine's estimate of its own towers. |
+| `kv_widths` | `KvWidths` | `.{}` | With `prices_request`: the KV widths the plugin's forward stores; none = every width. The engine serves the nearest declared width to the one asked (`--kv-quant`, a request's `kv_quant`) and logs it when they differ. |
 
 ### `RowGroup` (extern struct)
 
@@ -530,6 +556,7 @@ Valid during `load` only: the model keeps none of its pointers.
 | `bank_fit_key` | `Str` | `.{}` | The key a bank calibration must carry to apply on this server (`bank-fit.json` v3): the canonical key text (`sdk/quant/bank_fit_key.zig`), empty when the host has none. |
 | `kv_bits` | `u8` | `0` | The KV scheme the engine runs this model's caches at: 0 = the activation dtype, else affine at `kv_bits` with `kv_group_size`. The engine's alone (`--kv-quant`, the model's override): a plugin reads it here, never the flag. |
 | `kv_group_size` | `u32` | `0` |  |
+| `stream_kind` | `StreamKind` | `.gpu` | The stream kind the engine serves the model on (`StreamKind`), as `stream` runs; the plugin's `bill`, `resident_bytes_on` and load options follow it, and a load whose options need the other kind refuses. |
 
 ### `Mode` (enum(u8))
 
@@ -812,7 +839,7 @@ A plugin's opaque per-slot state beside the KV cache, under the RAM prefix cache
 | Field | Type | Default | |
 |---|---|---|---|
 | `size` | `u32` | `@sizeOf(AuxHooks)` |  |
-| `reserve` | `*const fn (m: *anyopaque, slot: u32, tokens: u64) callconv(.c) Verdict` |  |  |
+| `reserve` | `*const fn (m: *anyopaque, slot: u32, tokens: u64) callconv(.c) Verdict` |  | Holds KV capacity for `tokens` rows of `slot`. With `prices_request` the engine calls it before every forward that passes the slot's capacity, and nowhere inside one: the plugin grows each store to `KVCache.capacityFor(reserve, reserve, cap, needed)` (the kit's rule; a row group's store at `ceil(tokens / ratio)` rows), one store at a time, evaluating each new buffer before it grows the next, so only one old store stands beside the new ones. |
 | `commit` | `*const fn (m: *anyopaque, slot: u32, len: u64) callconv(.c) Verdict` |  |  |
 | `snapshot` | `*const fn (m: *anyopaque, slot: u32, out: *Handle) callconv(.c) Verdict` |  | Transfers the slot's completed capture to the caller; a plugin that can also hands over the state where an armed prompt it never finished stopped (`describe` says where). Null means neither. |
 | `restore_at` | `*const fn (m: *anyopaque, slot: u32, snap: Handle, pos: u64) callconv(.c) Verdict` |  | Accepts only `pos == snap.n`; builds the replacement before installing it. The caller keeps the snapshot. |
@@ -827,6 +854,7 @@ A plugin's opaque per-slot state beside the KV cache, under the RAM prefix cache
 | `import_plan` | `*const fn (m: *anyopaque, header: Str, out_peak_bytes: *u64) callconv(.c) Verdict` |  | Allocation-free validation of the complete header/inventory against the loaded instance. Reports the additional simultaneous load/construction/restore peak, including MLX copy scratch. Disk hooks may return named `.unsupported` while the instance retains its RAM snapshot capability. |
 | `export_arrays` | `*const fn (m: *anyopaque, snap: Handle, out: *AuxExport) callconv(.c) Verdict` |  | Exports used rows, not spare capacity, into caller-owned storage; insufficient capacity is named. |
 | `import_arrays` | `*const fn (m: *anyopaque, ids: Span(u32), header: Str, arrays: Span(AuxTensor), out: *Handle) callconv(.c) Verdict` |  | Borrows all inputs; validates every name/shape/dtype before allocating destination state. Success returns an evaluated, independent snapshot with growth headroom; failure frees partial state and leaves out null. |
+| `restore_peak` | `?*const fn (m: *anyopaque, snap: Handle, len: u64) callconv(.c) u64` | `null` | Allocation-free: the most bytes a restore of `snap` at `len` allocates at once, a cut's `slice` and `restore_at` together, before the old state is released. Null (or a table that predates it, read through `restorePeak`) = the engine claims `2 x bytes(snap)`. |
 
 ### `CacheHooks` (extern struct)
 
@@ -1023,6 +1051,7 @@ A layer projection the engine reads beside the forward (`WeightHooks.layer_weigh
 | `keep_key` | `?*const fn (p: *const Parsed, key: Str) callconv(.c) bool` | `null` | Whether the loader keeps tensor `key`; null = all. |
 | `layer_weight` | `?*const fn (m: *anyopaque, layer: u32, which: LayerWeight, out: *quant.Weight) callconv(.c) Verdict` | `null` | Layer `layer`'s projection `which` as loaded (borrowed until `unload`); refused where the layer has none. |
 | `resident_bytes` | `?*const fn (p: *const Parsed, model_dir: Str, settings_json: Str, shards: u64, out: *u64) callconv(.c) Verdict` | `null` | The bytes a load of the pack at `model_dir` holds resident, from `shards` (the safetensors bytes its index names) and the load's `settings_json` (`LoadCtx.settings_json`); null = `shards`. |
+| `resident_bytes_on` | `?*const fn (p: *const Parsed, model_dir: Str, settings_json: Str, shards: u64, kind: StreamKind, out: *u64) callconv(.c) Verdict` | `null` | `resident_bytes` at the stream kind the engine loads on (`LoadCtx.stream_kind`); the engine calls it in place of `resident_bytes` when set. Read through `residentBytesOn`. |
 
 ### `ModelTable` (extern struct)
 
@@ -1998,7 +2027,18 @@ What an engine on the host's GPU thread prices against memory: the context it ad
 | `pin_context` | `*const fn (model: *anyopaque, announce: bool) callconv(.c) u32` |  | freezes it; `announce` logs how |
 | `max_safe_context` | `*const fn (model: *const anyopaque) callconv(.c) u32` |  | the largest that fits now, no headroom |
 | `cache_budget` | `*const fn () callconv(.c) u64` |  | the resolved prefix-cache byte budget; 0 = none |
-| `admit` | `*const fn (model: *const anyopaque, keep: Str, prompt: Span(u32), max_tokens: u32, kv_bits: u8, mtp: bool, media_bytes: u64, out: *Bill) callconv(.c) bool` |  | true admits; false refuses, `out` holding what was compared. `keep` names the model no idle unload may take; `kv_bits`: 0 dense, 4 or 8, `kv_configured` = the model's own scheme. |
+| `admit` | `*const fn (model: *const anyopaque, keep: Str, prompt: Span(u32), max_tokens: u32, kv_bits: u8, spec: AdmitSpec, media_bytes: u64, out: *Bill) callconv(.c) bool` |  | true admits; false refuses, `out` holding what was compared. `keep` names the model no idle unload may take; `kv_bits`: 0 dense, 4 or 8, `kv_configured` = the model's own scheme. |
+
+### `AdmitSpec` (packed struct(u8))
+
+The request's speculative switches an admission prices (a verify that snapshots the KV costs a copy of it). One byte: bit 0 is the `mtp` bool this argument was before.
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `mtp` | `bool` | `false` |  |
+| `pld` | `bool` | `false` |  |
+| `drafter` | `bool` | `false` |  |
+| `_` | `u5` | `0` |  |
 
 ### `Bill` (extern struct)
 

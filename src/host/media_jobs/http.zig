@@ -71,6 +71,11 @@ pub fn handleGen(allocator: std.mem.Allocator, stream: *Conn, body: []const u8, 
             try sendErrorResponse(allocator, stream, "503 Service Unavailable", "shutting_down", "Server is shutting down", 503);
             return;
         },
+        // The reserve refused the job before it ran: its peak cannot fit in GPU memory even alone.
+        error.MediaDoesNotFit => {
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "media_does_not_fit", "This request's memory peak does not fit in GPU memory even with nothing else running.", 400);
+            return;
+        },
         else => return err,
     };
     // The job body wrote the full HTTP/SSE response on the inference thread.

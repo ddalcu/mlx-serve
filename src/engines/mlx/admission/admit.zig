@@ -38,18 +38,24 @@ pub fn fitAfterUnloadingIdle(ctx: anytype, fits: fn (@TypeOf(ctx)) bool, unloadO
 }
 
 pub fn prefillAdmissionBill(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_override: ?transformer_mod.KVQuantConfig, prompt_tokens: ?[]const u32, warm: WarmPrefix) AdmissionBill {
-    const heads = config.num_attention_heads;
-    if (heads == 0) return .{ .needed = 0, .available = std.math.maxInt(u64) };
+    // An unknown architecture skips the estimate; a priced one is priced whatever its shell says.
+    if (config.num_attention_heads == 0 and !config.pricesRequest()) return .{ .needed = 0, .available = std.math.maxInt(u64) };
     const seq: u64 = @intCast(prompt_len);
 
     const kv_cfg: transformer_mod.KVQuantConfig = kv_override orelse configuredKvQuantFor(config);
     const kv_bits: u64 = if (kv_cfg.scheme == .off) 16 else kv_cfg.bits;
     // Available = the lesser of Metal's static working-set max and what is physically reachable
     // now (#64). Read before the width is chosen: on a per-request arch the width is a function of it.
-    var active_mem: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active_mem);
-    const total_limit: u64 = currentGpuMemoryCeiling(config, active_mem);
-    const available = if (total_limit > active_mem) total_limit - active_mem else 0;
+    // The reserve's `aloneRoom` once it has read memory (D13): the room a request can have alone, the hot cache's
+    // credit and the entries live records share already in it, so no eviction credit is added below. Before its first
+    // reading (the first request after boot) the live ceiling stands in.
+    const alone = @import("reserve_live.zig").aloneRoomNow();
+    const available: u64 = alone orelse blk: {
+        var active_mem: usize = 0;
+        _ = mlx.mlx_get_active_memory(&active_mem);
+        const total_limit: u64 = currentGpuMemoryCeiling(config, active_mem);
+        break :blk if (total_limit > active_mem) total_limit - active_mem else 0;
+    };
 
     // A vision prefill chunks like text since issue #197 (the splice resumes its row index across
     // chunks). The width comes from `chooseRequestPrefillChunk`, the same rule the scheduler pins
@@ -74,13 +80,13 @@ pub fn prefillAdmissionBill(config: *const model_mod.ModelConfig, prompt_len: us
     const needed: u64 = prefillNeededAtChunk(config, seq, max_tokens, kv_bits, chunk, warm);
     // Published number, never the pointer: `hot_prefix_cache` is inference-thread state, freed
     // on every model switch. Stale by at most one entry, which is all a hint has to be.
-    const evictable: u64 = if (http_server.launch().global_scheduler) |sch|
+    const evictable: u64 = if (alone != null) 0 else if (http_server.launch().global_scheduler) |sch|
         sch.resident_hot_cache_bytes.load(.monotonic)
     else
         0;
     // Prompt-aware when the caller has the ids: an entry this prompt could not restore from is
     // genuinely evictable. Still a published snapshot, never the cache pointer.
-    const reclaimable: u64 = if (http_server.launch().global_scheduler) |sch|
+    const reclaimable: u64 = if (alone != null) 0 else if (http_server.launch().global_scheduler) |sch|
         if (prompt_tokens) |toks|
             scheduler_mod.reclaimableHotCacheBytesFor(sch, toks)
         else
@@ -157,23 +163,18 @@ fn logAdmissionDecision(bill: AdmissionBill) void {
     });
 }
 
-/// Inference-thread predicate behind the scheduler's admission hook: does this request fit
-/// right now, with live memory re-read? Every input is forwarded, none defaulted (a hardcoded
-/// `kv_override = null` priced a `kv_quant: 4` request at fp16 and evicted a cache for nothing).
-pub fn prefillFitsNow(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, warm_matched: u64, warm_capacity: u64, warm_will_donate: bool, spec: Spec) bool {
-    return prefillAdmissionBill(config, prompt_len, max_tokens, kv_cfg, null, .{
-        .matched_tokens = warm_matched,
-        .capacity_tokens = warm_capacity,
-        .will_donate = warm_will_donate,
-        .mtp_on = spec.mtp,
-        .verify_snapshot = spec.verify_snapshot,
-    }).fits();
-}
-
-/// {needed, available} of the cold bill, live memory re-read, for the scheduler's sibling ledger.
-pub fn prefillBillNumbersNow(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, spec: Spec) [2]u64 {
+/// The inference thread's one check prices a slot through this (`scheduler.prefill_admission_terms`): a priced model's
+/// cold price in the reserve's classes, at the chunk it runs; an unpriced model's estimate as one persistent term (D1 d),
+/// less the margin the reserve adds back.
+pub fn prefillTermsNow(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, spec: Spec) scheduler_mod.AdmitTerms {
+    if (config.pricesRequest()) {
+        const price = @import("price.zig");
+        var in = price.priceInputs(config, .{ .seq = prompt_len, .max_tokens = max_tokens, .kv_bits = price.kvBitsOf(kv_cfg), .warm = .{ .mtp_on = spec.mtp, .verify_snapshot = spec.verify_snapshot } });
+        in.spec = spec;
+        return .{ .terms = @import("reserve_live.zig").termsOf(price.requestPrice(config, in)), .chunk = @intCast(in.chunk) };
+    }
     const bill = prefillAdmissionBill(config, prompt_len, max_tokens, kv_cfg, null, .{ .mtp_on = spec.mtp, .verify_snapshot = spec.verify_snapshot });
-    return .{ bill.needed, bill.available };
+    return .{ .terms = .{ .persistent = bill.needed / 5 * 4 }, .chunk = @intCast(bill.chunk) };
 }
 
 /// The inference thread's refusal, quoting the numbers it compared; returns {needed, available} for the client.
@@ -206,8 +207,7 @@ pub fn logPrefillRefusal(config: *const model_mod.ModelConfig, prompt_len: usize
 
 /// The scheduler's admission and prefill-width hooks, live while the server runs (`on`); unit tests leave them null.
 pub fn installSchedulerHooks(on: bool) void {
-    scheduler_mod.prefill_admission_fits = if (on) &prefillFitsNow else null;
-    scheduler_mod.prefill_admission_numbers = if (on) &prefillBillNumbersNow else null;
+    scheduler_mod.prefill_admission_terms = if (on) &prefillTermsNow else null;
     scheduler_mod.prefill_request_chunk = if (on) &requestPrefillChunkNow else null;
     // The published budget is per model; retire it whenever the scheduler drops the cache.
     scheduler_mod.hot_cache_budget_invalidate = if (on) &clearResolvedPrefixCacheMem else null;
@@ -222,11 +222,13 @@ pub fn installSchedulerHooks(on: bool) void {
 /// The connection thread's guard: true admits (outright, once the hot cache gives back what it
 /// can, or deferred to the warm bill); false refuses, `out` holding the bill it compared after
 /// unloading every idle model but `keep`.
-pub fn admitPrompt(config: *const model_mod.ModelConfig, keep: []const u8, prompt_ids: []const u32, max_tokens: u32, kv_override: ?transformer_mod.KVQuantConfig, enable_mtp: bool, media_bytes: u64, out: *AdmissionBill) bool {
+pub fn admitPrompt(config: *const model_mod.ModelConfig, keep: []const u8, prompt_ids: []const u32, max_tokens: u32, kv_override: ?transformer_mod.KVQuantConfig, switches: @import("bills.zig").SpecSwitches, media_bytes: u64, out: *AdmissionBill) bool {
+    // The same spec path the inference thread prices, from the model's facts and the request's switches.
+    const spec = @import("../spec/wiring.zig").specPath(config.spec_facts, switches);
     const prompt_len: usize = prompt_ids.len;
-    if (config.num_attention_heads == 0) return true; // unknown architecture, skip check
+    if (config.num_attention_heads == 0 and !config.pricesRequest()) return true; // unknown architecture, skip check
     // The connection thread has no slot and no cache: it bills cold and defers a warm prompt.
-    var bill = prefillAdmissionBill(config, prompt_len, max_tokens, kv_override, prompt_ids, .{ .mtp_on = enable_mtp });
+    var bill = prefillAdmissionBill(config, prompt_len, max_tokens, kv_override, prompt_ids, .{ .mtp_on = spec.mtp, .verify_snapshot = spec.verify_snapshot });
     // The request's media rows are one more tensor the prefill allocates.
     bill.needed += media_bytes;
     logAdmissionDecision(bill);
@@ -258,7 +260,7 @@ pub fn admitPrompt(config: *const model_mod.ModelConfig, keep: []const u8, promp
             prompt_ids: []const u32,
             max_tokens: u32,
             kv_override: ?transformer_mod.KVQuantConfig,
-            enable_mtp: bool,
+            spec: Spec,
             media_bytes: u64,
             fn fits(r: *@This()) bool {
                 return r.bill.fits();
@@ -267,12 +269,12 @@ pub fn admitPrompt(config: *const model_mod.ModelConfig, keep: []const u8, promp
                 const id = scheduler_mod.idleModelToUnload(r.sch, r.keep) orelse return false;
                 log.info("  prompt {d} tokens does not fit — unloading idle model {s} first\n", .{ r.prompt_ids.len, id });
                 r.sch.unloadModelIfIdle(id, 0) catch return false;
-                r.bill.* = prefillAdmissionBill(r.config, r.prompt_ids.len, r.max_tokens, r.kv_override, r.prompt_ids, .{ .mtp_on = r.enable_mtp });
+                r.bill.* = prefillAdmissionBill(r.config, r.prompt_ids.len, r.max_tokens, r.kv_override, r.prompt_ids, .{ .mtp_on = r.spec.mtp, .verify_snapshot = r.spec.verify_snapshot });
                 r.bill.needed += r.media_bytes;
                 return true;
             }
         };
-        var rebill = Rebill{ .sch = sch, .keep = keep, .bill = &bill, .config = config, .prompt_ids = prompt_ids, .max_tokens = max_tokens, .kv_override = kv_override, .enable_mtp = enable_mtp, .media_bytes = media_bytes };
+        var rebill = Rebill{ .sch = sch, .keep = keep, .bill = &bill, .config = config, .prompt_ids = prompt_ids, .max_tokens = max_tokens, .kv_override = kv_override, .spec = spec, .media_bytes = media_bytes };
         if (fitAfterUnloadingIdle(&rebill, Rebill.fits, Rebill.unloadOne)) return true;
     };
     if (bill.needed > bill.available) {

@@ -15,6 +15,8 @@ const testing = std.testing;
 const publishHotCacheResidency = @import("cache/budget.zig").publishHotCacheResidency;
 const Scheduler = @import("scheduler.zig").Scheduler;
 const Slot = @import("slot.zig").Slot;
+const reserve_live = @import("admission/reserve_live.zig");
+const price_mod = @import("admission/price.zig");
 
 fn dflashContextCoversPrefix(context_len: usize, prefix_len: usize) bool {
     return context_len == prefix_len;
@@ -89,6 +91,14 @@ fn commitModuleDecodeEnd(sch: *Scheduler, slot: *Slot, gen: *Generator, binding:
         const held = heldTokens(sch.allocator, slot.full_prompt, forwarded, stop, 1) catch return;
         defer sch.allocator.free(held);
         const ids = held[0 .. held.len - 1];
+        // The decode-end copy lives beside the prompt-end snapshot until both are handed over: claimed first, and a
+        // refused claim skips the commit.
+        const copy: u64 = if (slot.model.config) |cfg| price_mod.moduleCopyBytes(cfg, price_mod.kvBitsOf(slot.cache.config), ids.len) else 0;
+        if (reserve_live.claim(sch, &slot.rec, copy, .running) != .started) {
+            log.info("[hot-cache] decode-end checkpoint skipped: its {d} MB copy does not fit beside the records\n", .{copy >> 20});
+            return;
+        }
+        defer reserve_live.endClaim(sch, &slot.rec, copy);
         const had_error = mlx.errorPending();
         if (!plugin_driver.auxBeginPrompt(binding.xfm, gen.ctx.plugin_slot, held, slot.vision_embeddings, ids.len, true).isOk()) {
             mlx.dropLatchedErrorUnless(had_error);
@@ -143,6 +153,8 @@ fn commitCancelledModule(sch: *Scheduler, slot: *Slot, xfm: *transformer_mod.Tra
 /// `waitNext`). Skipped for pad-only generations, vision-bearing slots
 /// (stale embeddings would be reused), and slots with no generated tokens.
 pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
+    // Every commit path ends the slot: what it committed leaves the slot's record (`handOver`).
+    defer reserve_live.handOver(sch, slot);
     // Phase D: per-model prefix cache — read off the slot's LoadedModel.
     const hc: *prefix_cache_mod.HotPrefixCache = if (slot.prefix_cache) |p| p else return;
     if (slot.error_code != null) return;
@@ -199,6 +211,14 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
     const total_tokens = heldTokens(sch.allocator, slot.full_prompt, forwarded, stop_tail, 0) catch return;
     defer sch.allocator.free(total_tokens);
     const total_len = total_tokens.len;
+    // The commit's trimmed copy lives beside the slot's buffers until the slot is freed: at most the slot's own KV.
+    // Claimed before anything is taken from the slot; a refused claim skips the commit.
+    const copy = slot.cache.ownedBytes(true);
+    if (reserve_live.claim(sch, &slot.rec, copy, .running) != .started) {
+        log.info("[hot-cache] commit skipped: its {d} MB copy does not fit beside the records\n", .{copy >> 20});
+        return;
+    }
+    defer reserve_live.endClaim(sch, &slot.rec, copy);
 
     // Phase 1: drain any SSM checkpoints captured by the Generator's prefill
     // loop and hand them to the cache alongside the KV snapshot. For plain-

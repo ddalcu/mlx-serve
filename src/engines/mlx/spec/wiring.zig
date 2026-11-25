@@ -85,15 +85,34 @@ pub fn specInitWiring(
     };
 }
 
-/// `specInitWiring` for `slot`: its request's switches over what its model carries. Module CLASS (owned or
-/// shared-readonly), not ownership alone: qwen4 batches its plain slots but its spec wiring stays the module one.
-pub fn slotWiring(slot: *const Slot) SpecInitWiring {
-    const xfm = slot.model.transformer;
-    const owns_module_state = xfm != null and xfm.?.moduleSpecWiring();
-    const has_native_draft = xfm != null and
-        (intree.dsv4(xfm.?) != null or intree.dsv41(xfm.?) != null or plugin_driver.nativeDrafter(xfm.?) != null);
-    const module_spec_rollback = xfm != null and xfm.?.moduleStateSpecRollback();
-    return specInitWiring(owns_module_state, module_spec_rollback, has_native_draft, slot.enable_mtp, slot.mtp != null, slot.enable_drafter, slot.drafter != null, slot.dflash != null, slot.enable_pld);
+/// What a loaded model's spec paths are (`model.SpecFacts`), read once at load from what it carries. Module CLASS
+/// (owned or shared-readonly), not ownership alone: qwen4 batches its plain slots but its spec wiring stays the module
+/// one.
+pub fn factsOf(lm: anytype) model_mod.SpecFacts {
+    const xfm = lm.transformer;
+    const cfg = lm.config orelse return .{};
+    return .{
+        .known = true,
+        .owns_module_state = xfm != null and xfm.?.moduleSpecWiring(),
+        .module_spec_rollback = xfm != null and xfm.?.moduleStateSpecRollback(),
+        .has_native_draft = xfm != null and (intree.dsv4(xfm.?) != null or intree.dsv41(xfm.?) != null or plugin_driver.nativeDrafter(xfm.?) != null),
+        .has_mtp = lm.mtp != null,
+        .has_drafter = lm.drafter != null,
+        .has_dflash = lm.dflash != null,
+        .recurrent_entries = cfg.needsSsmEntries(),
+        .verify_truncates = cfg.caps().verify_truncates,
+    };
+}
+
+/// `specInitWiring` over a model's facts and a request's switches.
+pub fn wiringOf(f: model_mod.SpecFacts, s: Switches) SpecInitWiring {
+    return specInitWiring(f.owns_module_state, f.module_spec_rollback, f.has_native_draft, s.mtp, f.has_mtp, s.drafter, f.has_drafter, f.has_dflash, s.pld);
+}
+
+pub const Switches = @import("../admission/bills.zig").SpecSwitches;
+
+fn switchesOf(slot: *const Slot) Switches {
+    return .{ .mtp = slot.enable_mtp, .pld = slot.enable_pld, .drafter = slot.enable_drafter };
 }
 
 /// PURE: whether a verify on `w`'s spec path takes a KV snapshot: PLD and the drafter round always do, the engine's
@@ -103,14 +122,17 @@ pub fn verifySnapshots(w: SpecInitWiring, has_recurrent_entries: bool, truncates
     return w.use_pld or w.use_drafter or (w.use_mtp and !has_recurrent_entries and !truncates);
 }
 
-/// What `slot`'s spec path holds beside its KV, for admission (`admission/bills.zig` `Spec`).
-pub fn specOfWiring(slot: *const Slot, w: SpecInitWiring) @import("../admission/bills.zig").Spec {
-    const truncates = if (slot.model.config) |c| c.caps().verify_truncates else false;
-    return .{ .mtp = slot.enable_mtp, .verify_snapshot = verifySnapshots(w, slot.ssm_entries != null, truncates) };
+/// PURE, the one spec path the price reads: what a request with switches `s` holds beside its KV on a model with facts
+/// `f`. The connection thread, the inference thread, the sizer and the room all call it; the Generator may arm a path
+/// that snapshots less, never more. A model not yet loaded (`known` false) has no spec path.
+pub fn specPath(f: model_mod.SpecFacts, s: Switches) @import("../admission/bills.zig").Spec {
+    if (!f.known) return .{ .mtp = s.mtp };
+    return .{ .mtp = s.mtp, .verify_snapshot = verifySnapshots(wiringOf(f, s), f.recurrent_entries, f.verify_truncates) };
 }
 
 pub fn slotSpec(slot: *const Slot) @import("../admission/bills.zig").Spec {
-    return specOfWiring(slot, slotWiring(slot));
+    const f = if (slot.model.config) |c| c.spec_facts else model_mod.SpecFacts{};
+    return specPath(f, switchesOf(slot));
 }
 
 /// Resolve the request-level switch shared by the classic external drafter

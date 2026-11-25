@@ -13,7 +13,12 @@ const manualContext = @import("../../../host/http/server.zig").manualContext;
 const autoContextFrom = @import("context.zig").autoContextFrom;
 const getEffectiveContextLength = @import("context.zig").getEffectiveContextLength;
 const staticGpuMemoryCeiling = @import("../../../host/registry/memory_ceiling.zig").staticGpuMemoryCeiling;
-const currentGpuMemoryCeiling = @import("../../../host/registry/memory_ceiling.zig").currentGpuMemoryCeiling;
+/// The ceiling the cache's plan sizes against: `active + aloneRoom` once the reserve has read memory, so the budget does
+/// not depend on the requests running at load; the live ceiling before its first reading.
+fn planCeiling(config: *const model_mod.ModelConfig, active_mem: u64) u64 {
+    if (@import("reserve_live.zig").aloneRoomNow()) |alone| return active_mem +| alone;
+    return @import("../../../host/registry/memory_ceiling.zig").currentGpuMemoryCeiling(config, active_mem);
+}
 const idleCacheGpuMemoryCeiling = @import("../../../host/registry/memory_ceiling.zig").idleCacheGpuMemoryCeiling;
 const safeContextForBudget = @import("context.zig").safeContextForBudget;
 const defaultKvBits = @import("bills.zig").defaultKvBits;
@@ -316,11 +321,11 @@ pub fn legacyPrefixCacheAsk() u64 {
 
 /// The context the RAM-first clamp bills, through the one shared pure resolver.
 fn ramFirstContextForLoad(config: *const model_mod.ModelConfig, kv_bits: u64, active_mem: u64, chunk: u32) u32 {
-    if (price_mod.priced(config)) return pricedContextForLoad(config, kv_bits, currentGpuMemoryCeiling(config, active_mem), active_mem, chunk);
+    if (price_mod.priced(config)) return pricedContextForLoad(config, kv_bits, planCeiling(config, active_mem), active_mem, chunk);
     return resolvedContextForLoad(
         manualContext(config),
         config.pinned_context,
-        currentGpuMemoryCeiling(config, active_mem),
+        planCeiling(config, active_mem),
         active_mem,
         ctxSizingCacheReserve(config),
         prefillTransientReserve(config, kv_bits, chunk),
@@ -396,7 +401,7 @@ pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, rev
     publishResolvedPrefixCacheMem(plan.budget);
     if (revise.quiet) return plan.budget;
     // Say so when the box is under external pressure right now, but do not shrink the budget for it.
-    const live_ceiling: u64 = currentGpuMemoryCeiling(config, active_mem);
+    const live_ceiling: u64 = planCeiling(config, active_mem);
     if (live_ceiling < staticGpuMemoryCeiling()) {
         const free_gb = @as(f64, @floatFromInt(live_ceiling -| active_mem)) / (1024.0 * 1024.0 * 1024.0);
         log.info("[hot-cache] budget {d} MB (static ceiling); free at load {d:.1} GB — live admission will evict as needed\n", .{ plan.budget >> 20, free_gb });

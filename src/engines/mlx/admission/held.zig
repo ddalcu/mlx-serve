@@ -9,7 +9,6 @@ const Slot = @import("../slot.zig").Slot;
 const admissionLogLevel = @import("admit.zig").admissionLogLevel;
 const ssmEntryBytes = @import("../ssm/entry.zig").ssmEntryBytes;
 const ssmCheckpointBytes = @import("../ssm/checkpoint.zig").ssmCheckpointBytes;
-const getEffectiveContextLength = @import("context.zig").getEffectiveContextLength;
 
 pub const Phase = enum { prompt, grow };
 
@@ -23,6 +22,8 @@ fn heldOf(slot: *const Slot, active_before: u64, peak_before: u64) Held {
     if (slot.ssm_entries) |ents| for (ents) |*e| {
         h.state += ssmEntryBytes(e);
     };
+    // Report only: the plugin's model-wide state. A record's held bytes come from the ownership rule
+    // (`reserve_live.slotHeld`), never from this.
     if (slot.model.transformer) |xfm| h.state += @import("../plugin/driver.zig").stateBytes(xfm);
     if (slot.legacy_gen) |*g| for (g.ssm_checkpoints.items) |*cp| {
         h.checkpoints += ssmCheckpointBytes(cp);
@@ -42,20 +43,19 @@ pub fn logHeld(slot: *const Slot, phase: Phase, active_before: u64, peak_before:
     const cfg = slot.model.config orelse return;
     if (!cfg.pricesRequest()) return;
     const seq: u64 = slot.full_prompt.len;
-    const p = price_mod.requestPrice(cfg, .{
+    const sp = @import("../spec/wiring.zig").slotSpec(slot);
+    const p = price_mod.requestPrice(cfg, price_mod.priceInputs(cfg, .{
         .seq = seq,
         .max_tokens = slot.max_tokens,
         .kv_bits = price_mod.kvBitsOf(slot.cache.config),
-        .chunk = price_mod.promptChunkAt(cfg, seq),
-        .ctx = getEffectiveContextLength(cfg),
-        .warm = .{ .verify_snapshot = @import("../spec/wiring.zig").slotSpec(slot).verify_snapshot },
-    });
+        .warm = .{ .verify_snapshot = sp.verify_snapshot, .mtp_on = sp.mtp },
+    }));
     const level = admissionLogLevel(p.total(), available, false);
     if (!log.enabled(level)) return;
     const h = heldOf(slot, active_before, peak_before);
     const persistent = h.kv +| h.rings +| h.state +| h.checkpoints;
     const mb = 1 << 20;
-    log.atLevel(level, "[held] {s} at {d} tokens, MB held/priced: kv={d}/{d} rings={d}/{d} state={d}/{d} checkpoints={d}/{d} snapshot=-/{d} working_set={d}/{d} pool={d}/{d}\n", .{
+    log.atLevel(level, "[held] {s} at {d} tokens, MB held/priced: kv={d}/{d} rings={d}/{d} state={d}/{d} checkpoints={d}/{d} snapshot=-/{d} prompt_ws={d}/{d} decode_ws=-/{d} verify=-/{d} pool={d} record: held={d} unreserved={d}\n", .{
         @tagName(phase),
         seq + slot.completion_tokens,
         h.kv / mb,
@@ -68,8 +68,11 @@ pub fn logHeld(slot: *const Slot, phase: Phase, active_before: u64, peak_before:
         p.checkpoints / mb,
         p.snapshot / mb,
         (if (h.peak > 0) h.peak -| persistent else 0) / mb,
-        p.working_set / mb,
+        p.prompt_ws / mb,
+        p.decode_ws / mb,
+        p.verify_snapshot / mb,
         h.pool / mb,
-        p.pool_room / mb,
+        @import("reserve_live.zig").slotHeld(slot) / mb,
+        slot.rec.unreserved() / mb,
     });
 }

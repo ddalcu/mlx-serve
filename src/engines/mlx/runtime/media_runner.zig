@@ -18,6 +18,7 @@ const chatPass = @import("../step.zig").chatPass;
 const GenRequest = @import("../../../host/gpu_thread/requests.zig").GenRequest;
 const MAX_MERGED_WEIGHT = @import("../../../host/gpu_thread/requests.zig").MAX_MERGED_WEIGHT;
 const scheduler_mod = @import("../scheduler.zig");
+const reserve_live = @import("../admission/reserve_live.zig");
 
 /// Chat's share of wall time while a media job runs: equal, so neither side starves.
 const GEN_CHAT_SHARE: f32 = 0.5;
@@ -88,17 +89,30 @@ pub fn genYieldEnabled(cuda: bool) bool {
 /// merged jobs (`takeMergeable`) run as one `run_many` call.
 pub fn runGenRequests(sch: *Scheduler, reqs: []*GenRequest) void {
     const req = reqs[0];
+    // The job's whole estimated peak, though live memory already holds part of it (the side that cannot OOM): a claim
+    // on the media record, behind every waiting grow. A claim that waits parks the batch until its grant.
+    const peak = if (req.peak_bytes > 0) req.peak_bytes else scheduler_mod.mediaPeakFor(sch, req.model);
+    switch (reserve_live.startJob(sch, .media, peak)) {
+        .started => {},
+        .waiting => {
+            log.info("[admission] media job waits: its {d} MB peak does not fit beside the other records\n", .{peak >> 20});
+            reserve_live.parkGen(sch, reqs);
+            return;
+        },
+        .refused => {
+            log.warn("[admission] media job refused: its {d} MB peak does not fit even alone\n", .{peak >> 20});
+            for (reqs) |r| reserve_live.endGen(sch, r);
+            return;
+        },
+    }
+    defer reserve_live.endJob(sch, .media);
     req.model.gen_busy = true;
     var gy = GenYield{ .sch = sch, .step_sw = io_util.Stopwatch.init(sch.io) };
     const hook = gen_sse.Yield{ .ctx = &gy, .step = GenYield.step, .serve_until = GenYield.serveUntil, .wake = GenYield.wake };
     if (scheduler_mod.gen_yield_enabled) media_progress.genYield().* = &hook;
-    // The whole estimated peak, though live memory already holds part of it: the side that
-    // cannot OOM.
-    sch.gen_reserve_bytes = if (req.peak_bytes > 0) req.peak_bytes else scheduler_mod.mediaPeakFor(sch, req.model);
     defer {
         media_progress.genYield().* = null;
         media_progress.streamKeepalive().* = null;
-        sch.gen_reserve_bytes = 0;
         sch.queue_mu.lockUncancelable(sch.io);
         invalidateDecodeClocks(sch.decoding.items);
         sch.queue_mu.unlock(sch.io);
@@ -123,7 +137,8 @@ pub fn runGenRequests(sch: *Scheduler, reqs: []*GenRequest) void {
         }
     }
     var prev_mem_limit: usize = 0;
-    const gen_mem_limit = genMemoryLimit(mlx.cudaAvailable(), sch.gen_reserve_bytes);
+    // The media record's claim bounds MLX on CUDA.
+    const gen_mem_limit = genMemoryLimit(mlx.cudaAvailable(), peak);
     if (gen_mem_limit) |lim| _ = mlx.mlx_set_memory_limit(&prev_mem_limit, lim);
     runGenJobs(reqs);
     if (gen_mem_limit != null) {

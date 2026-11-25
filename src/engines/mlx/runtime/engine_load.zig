@@ -90,6 +90,10 @@ pub fn loadOutside(sch: *Scheduler, params: anytype, p: *const outside.Plugin) !
     }
     makeRoomInRam(sch, params.entry.id, need);
     if (!scheduler_mod.skip_mem_preflight and memInsufficientForLoad(need, availForLoad(sch.io, need))) return error.NotEnoughMemory;
+    // An engine beside MLX takes GPU memory too: a claim on the reserve.
+    try @import("../admission/reserve_live.zig").loadClaim(sch, need, null);
+    // The claim ends with the load, either way.
+    defer @import("../admission/reserve_live.zig").endJob(sch, .load);
     const s = try Served.openTable(gpa, .plugin, t, .{
         .model_dir = params.model_dir,
         .model_type = params.config.model_type,

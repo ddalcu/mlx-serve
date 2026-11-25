@@ -136,7 +136,9 @@ const Head = extern struct { size: u32, version: u32 };
 /// its missing tail would be read as garbage).
 fn sized(comptime T: type, p: ?*const anyopaque) bool {
     const s = p orelse return true;
-    return @as(*const u32, @ptrCast(@alignCast(s))).* >= @sizeOf(T);
+    // A table whose optional tail grew takes an older build's size (`min_size`); the host reads the tail by size.
+    const min: u32 = if (@hasDecl(T, "min_size")) T.min_size else @sizeOf(T);
+    return @as(*const u32, @ptrCast(@alignCast(s))).* >= min;
 }
 
 /// The host's checks on a manifest, before any other member is read: refuses by name a manifest, table or hook table

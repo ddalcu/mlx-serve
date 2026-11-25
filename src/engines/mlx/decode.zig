@@ -37,7 +37,6 @@ const plannerOutputClock = @import("spec/wiring.zig").plannerOutputClock;
 const publishSpeculativeBlock = @import("spec/wiring.zig").publishSpeculativeBlock;
 const loopGuardTick = @import("loop_stop.zig").loopGuardTick;
 const gateDecodeGrows = @import("admission/pending.zig").gateDecodeGrows;
-const releaseGrowPromises = @import("admission/pending.zig").releaseGrowPromises;
 
 var kv_skew_split_logged: bool = false; // one-shot log guard
 
@@ -63,10 +62,10 @@ pub fn runDecodeTick(sch: *Scheduler, active_in: []*Slot) !void {
     // slot's completion drives this to 0 (live == total at rest).
     defer sch.inflight_generated_tokens.store(sumInflightGeneratedTokens(active_in), .monotonic);
 
-    // A priced model's decode KV grow is priced before the step that needs it; a slot it does not fit waits.
+    // A priced model's decode KV grow is priced before the step that needs it and asks the reserve; a slot it does not
+    // fit waits in the grow queue.
     var gated: [256]*Slot = undefined;
     const active = gateDecodeGrows(sch, active_in, &gated);
-    defer releaseGrowPromises(sch, active_in);
     if (active.len == 0) return;
 
     // Contention discipline for the spec cost model's kv term: it learns
@@ -452,8 +451,8 @@ fn expectSoloMtpRoundFailure(latched: ?[:0]const u8, want: []const u8) !void {
     slot.error_code = null;
     slot.cancelled = std.atomic.Value(bool).init(false);
     slot.completion_tokens = 0;
-    slot.grow_promised = 0;
     var sch: Scheduler = undefined;
+    sch.reserve = null;
     sch.force_batched = false;
     sch.inflight_generated_tokens = std.atomic.Value(u64).init(0);
     var active = [_]*Slot{&slot};

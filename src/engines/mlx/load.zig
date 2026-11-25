@@ -156,6 +156,15 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             },
         }
     }
+    // The load's GPU bytes are a claim on the reserve, behind every waiting grow; the host-RAM preflight above is the
+    // loader's own (mapped shards page in from RAM no record reserves).
+    {
+        const sidecar: []const u8 = chosen_drafter orelse in_dir_drafter orelse "";
+        const drafter_bytes: u64 = if (sidecar.len == 0) 0 else drafterResidentBytes(modelDiskBytes(sch.io, sidecar), dflash_mod.sidecarQuantBits(sch.io, sch.allocator, sidecar));
+        try @import("admission/reserve_live.zig").loadClaim(sch, loadRequirementBytes(model_bytes + drafter_bytes), params.config);
+    }
+    // The weights are the process's once loaded (in active memory): the claim ends with the load, either way.
+    defer @import("admission/reserve_live.zig").endJob(sch, .load);
 
     {
         const sidecar = chosen_drafter orelse in_dir_drafter orelse "";
@@ -812,6 +821,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // walks them in the same `*X` pointer form they came in.
     entry.releaseRetainedCpuState();
     entry.config = params.config;
+    params.config.spec_facts = @import("spec/wiring.zig").factsOf(entry);
     entry.tokenizer = params.tok;
     entry.chat_config = params.chat_config;
     // Per-model hot prefix cache (Plan 03 → Plan 05 move). Hybrid recurrent

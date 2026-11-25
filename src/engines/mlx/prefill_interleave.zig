@@ -288,6 +288,9 @@ pub fn emptySlotCache(slot: *Slot) void {
     }
     slot.moe_seq_offset = 0;
     slot.cached_tokens = 0;
+    // Nothing restored is left: no checkout (`returnCheckout`), nothing shared with the hot cache.
+    slot.checked_out_restore = false;
+    slot.state_shared_step = null;
 }
 
 /// The first pending request that passes the boundary gate, removed from `pending` with its
@@ -313,6 +316,8 @@ fn takeBoundaryCandidate(sch: *Scheduler, outer: *Slot, priority_room_ns: u64, c
     const n = @min(sch.pending.items.len, 32);
     for (sch.pending.items[0..n], 0..) |s, i| {
         if (s.cancelled.load(.acquire)) continue;
+        // A prompt waiting in the reserve's new-work queue runs only at its grant.
+        if (s.rec.queue != .none) continue;
         const c: BoundaryCand = .{
             .exclusive = slotExclusiveDecode(s),
             .has_media = s.vision_embeddings != null or s.media.len > 0,

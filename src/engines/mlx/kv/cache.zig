@@ -666,6 +666,7 @@ test "KVCache: an append after a short restore sizes its copy from the prefix, n
         var cache = try KVCache.initWithConfig(testing.allocator, 1, cfg);
         defer cache.deinit();
         try cache.restore(&snap);
+        cache.markShared();
         try cache.truncate(100, s);
         const k = try mk(s, 1);
         defer _ = mlx.mlx_array_free(k);
@@ -1496,39 +1497,88 @@ fn copyOf(x: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
     return materializedOwnedCopy(s, x);
 }
 
-test "a verify's KV snapshot makes its append copy the whole buffer: the price's verify_snapshot term" {
-    const t = std.testing;
-    if (mlx.virtualGpu()) return error.SkipZigTest;
-    const s = mlx.gpuStream();
-    var cache = try KVCache.init(t.allocator, 1);
+/// `n` rows of width `dim` from `base`, `[1, 1, n, dim]` f32.
+fn rowsWide(base: usize, n: usize, dim: usize, s: mlx.mlx_stream) !mlx.mlx_array {
+    var flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(flat);
+    const lo: f64 = @floatFromInt(base * dim);
+    try mlx.check(mlx.mlx_arange(&flat, lo, lo + @as(f64, @floatFromInt(n * dim)), 1.0, .float32, s));
+    var k = mlx.mlx_array_new();
+    const shape = [_]c_int{ 1, 1, @intCast(n), @intCast(dim) };
+    try mlx.check(mlx.mlx_reshape(&k, flat, &shape, 4, s));
+    return k;
+}
+
+/// Evaluates every buffer a layer holds.
+fn evalLayers(cache: *const KVCache) !void {
+    const vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(vec);
+    for (cache.entries) |*e| {
+        inline for (.{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases }) |arr| {
+            if (arr.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, arr);
+        }
+    }
+    try mlx.check(mlx.mlx_eval(vec));
+}
+
+/// A 3-row verify after 600 rows written into each layer's 1,024-row buffer: the rise in active memory once the verify's
+/// write is evaluated, beside the cache's held bytes, with or without the verify's KV snapshot standing. The first write
+/// is evaluated before the first reading, so the rise is the verify's alone.
+fn verifyRise(cfg: KVQuantConfig, layers: u32, snapshot: bool, s: mlx.mlx_stream) !struct { held: u64, rise: u64 } {
+    var cache = try KVCache.initWithConfig(testing.allocator, layers, cfg);
     defer cache.deinit();
     cache.reserve(1024);
-    {
-        const k = try rowsFrom(0, 600, s);
-        defer _ = mlx.mlx_array_free(k);
-        var view = try cache.update(0, k, k, s, 0);
+    const first = try rowsWide(0, 600, 64, s);
+    defer _ = mlx.mlx_array_free(first);
+    for (0..layers) |l| {
+        var view = try cache.update(@intCast(l), first, first, s, 0);
         view.deinit();
     }
-    _ = mlx.mlx_synchronize(s);
+    try evalLayers(&cache);
     const held = cache.heldBytes().full;
-    try t.expectEqual(@as(u64, 1024 * 8 * 4 * 2), held);
     _ = mlx.mlx_clear_cache();
     var before: usize = 0;
     _ = mlx.mlx_get_active_memory(&before);
-    var snap = try cache.snapshot();
-    defer snap.deinit();
-    const k = try rowsFrom(600, 3, s);
+    var snap: ?KVCacheSnapshot = if (snapshot) try cache.snapshot() else null;
+    defer if (snap) |*sn| sn.deinit();
+    const k = try rowsWide(600, 3, 64, s);
     defer _ = mlx.mlx_array_free(k);
-    var view = try cache.update(0, k, k, s, 0);
-    defer view.deinit();
-    const vec = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(vec);
-    _ = mlx.mlx_vector_array_append_value(vec, cache.entries[0].keys);
-    _ = mlx.mlx_vector_array_append_value(vec, cache.entries[0].values);
-    try mlx.check(mlx.mlx_eval(vec));
+    for (0..layers) |l| {
+        var view = try cache.update(@intCast(l), k, k, s, 0);
+        view.deinit();
+    }
+    try evalLayers(&cache);
     var after: usize = 0;
     _ = mlx.mlx_get_active_memory(&after);
-    // The snapshot keeps the old buffers, so the append holds a second copy of both: the term the price adds.
-    try t.expect(after - before >= held);
-    try t.expect(after - before < held + held / 2);
+    return .{ .held = held, .rise = after -| before };
+}
+
+test "a verify's KV snapshot makes its write copy each buffer it writes once, at its capacity: the price's verify_snapshot term" {
+    if (mlx.virtualGpu() or mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    // Dense, one layer: the snapshot keeps the old buffers, so the write allocates one more copy of both.
+    const dense = try verifyRise(.dense, 1, true, s);
+    try testing.expectEqual(@as(u64, 1024 * 64 * 4 * 2), dense.held);
+    try testing.expect(dense.rise >= dense.held and dense.rise < dense.held + dense.held / 2);
+    // Without a snapshot the write is donated in place: no copy.
+    const donated = try verifyRise(.dense, 1, false, s);
+    try testing.expect(donated.rise < donated.held / 4);
+    // Affine 8-bit and 4-bit: all six arrays copy once, the cache's own bytes at that width.
+    inline for (.{ 8, 4 }) |bits| {
+        const q = try verifyRise(.affine(bits), 1, true, s);
+        try testing.expect(q.rise >= q.held and q.rise < q.held + q.held / 2);
+    }
+    // Two layers: each layer's buffer copies once, never more.
+    const two = try verifyRise(.dense, 2, true, s);
+    try testing.expectEqual(2 * dense.held, two.held);
+    try testing.expect(two.rise >= two.held and two.rise < two.held + two.held / 2);
+}
+
+test "blockStoreRows: a block-grown store holds its rows plus the slack, in whole blocks" {
+    const t = std.testing;
+    try t.expectEqual(@as(u64, 1024), KVCache.blockStoreRows(0));
+    try t.expectEqual(@as(u64, 1024), KVCache.blockStoreRows(512));
+    try t.expectEqual(@as(u64, 2048), KVCache.blockStoreRows(513));
+    // 256K positions at ratio 4: 65,536 groups and the 512-row slack round up to 66,560 rows.
+    try t.expectEqual(@as(u64, 66_560), KVCache.blockStoreRows(65_536));
 }

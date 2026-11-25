@@ -41,6 +41,11 @@ pub const Binding = struct {
         ring_row_bytes: u64 = 0,
         score_width: u32 = 0,
         prefill_bytes: @FieldType(abi.Bill, "prefill_bytes") = null,
+        decode_bytes: @FieldType(abi.Bill, "decode_bytes") = null,
+        media_tower_bytes: @FieldType(abi.Bill, "media_tower_bytes") = null,
+        kv_widths: abi.KvWidths = .{},
+        /// Why the priced Bill breaks the contract (`validatePriced`); null = it keeps it.
+        refusal: ?[]const u8 = null,
         /// The plugin's own row stores (`Bill.row_groups`), `row_group_count` of them.
         row_groups: [abi.max_row_groups]abi.RowGroup = @splat(.{}),
         row_group_count: u32 = 0,
@@ -56,7 +61,7 @@ pub const Binding = struct {
     pub fn billTerms(b: *const Binding) BillTerms {
         if (b.bill_terms) |t| return t;
         var bill: abi.Bill = .{};
-        b.table.bill(&b.parsed, &.{ .context = abi.stream_room_cell }, &bill);
+        b.table.bill(&b.parsed, &.{ .context = abi.stream_room_cell, .stream_kind = servedStreamKind() }, &bill);
         var t: BillTerms = .{
             .flags = bill.billFlags(),
             .prices_prompt = bill.prefill_bytes != null,
@@ -69,6 +74,10 @@ pub const Binding = struct {
         t.ring_row_bytes = bill.fixed_slot_bytes;
         t.score_width = bill.prefill_score_width;
         t.prefill_bytes = bill.prefill_bytes;
+        t.decode_bytes = bill.decodeBytes();
+        t.media_tower_bytes = bill.mediaTowerBytes();
+        t.kv_widths = bill.kvWidths();
+        t.refusal = validatePriced(&bill, &b.parsed);
         const groups = bill.rowGroups();
         @memcpy(t.row_groups[0..groups.len], groups);
         t.row_group_count = @intCast(groups.len);
@@ -93,7 +102,7 @@ pub const Binding = struct {
         if (f.reserves_request) return "a Bill that sets prices_request cannot set reserves_request";
         if (f.decode_room != .by_name) return "a Bill that sets prices_request cannot name a decode room";
         if (t.state_per_token != 0) return "a Bill that sets prices_request bills its state in ssm_checkpoint, not state_per_token";
-        return null;
+        return t.refusal;
     }
 
     /// Called once, after the parse and before any other thread reads the binding.
@@ -106,6 +115,30 @@ pub const Binding = struct {
         a.destroy(b);
     }
 };
+
+/// Why a priced Bill breaks the contract the engine prices it by, or null. The unread fields must stay unset, so no
+/// unread number reads as a price; the row groups and the ring rate must be ones the engine can count.
+pub fn validatePriced(bill: *const abi.Bill, p: *const abi.Parsed) ?[]const u8 {
+    if (bill.prefill_streams != 0 or bill.load_bytes != 0 or bill.prefill_attn_keys != null or bill.batched_kv_len != null)
+        return "a Bill that sets prices_request leaves prefill_streams, load_bytes, prefill_attn_keys and batched_kv_len unset";
+    if (bill.fixed_slot_bytes != 0 and p.cache.sliding_ring == 0) return "a Bill prices ring rows (fixed_slot_bytes) without CacheFacts.sliding_ring";
+    if (bill.size >= @offsetOf(abi.Bill, "row_groups") + @sizeOf([abi.max_row_groups]abi.RowGroup)) {
+        if (bill.row_group_count > abi.max_row_groups) return "a Bill declares more row groups than max_row_groups";
+        const groups = bill.rowGroups();
+        if (groups.len > 0 and !p.caps.owns_decode_state) return "a Bill declares row groups without keeping its own decode state";
+        for (groups) |g| {
+            if (g.size != @sizeOf(abi.RowGroup)) return "a row group's size is not this host's";
+            if (g.ratio == 0) return "a row group's ratio is 0";
+        }
+    }
+    return null;
+}
+
+/// The stream kind the engine serves every model on (`abi.StreamKind`): the one decider, read by the price, the
+/// resident-bytes preflight and the load (`LoadCtx.stream_kind`).
+pub fn servedStreamKind() abi.StreamKind {
+    return if (@import("../../../mlx/ffi.zig").servesMetalKernels()) .gpu else .cpu;
+}
 
 /// The pack's claimant: a loaded outside plugin that wins it over the built-ins, else the registry's when its type is
 /// served; null otherwise (two claimants at one rank too).

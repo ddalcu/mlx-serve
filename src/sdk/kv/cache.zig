@@ -195,6 +195,8 @@ pub const KVCache = struct {
     /// Replace cache state with `snap`. Frees current entries' arrays first;
     /// re-binds via refcount-share from snapshot. After restore, the next
     /// `update()` will recreate `*_view` fields from the restored buffers.
+    /// A rollback to the slot's own snapshot (PLD, the drafter, the MTP round) leaves the buffers the slot's; only the
+    /// hot cache's restore marks them shared with its entry (`markShared`).
     pub fn restore(self: *KVCache, snap: *const KVCacheSnapshot) !void {
         std.debug.assert(self.entries.len == snap.entries.len);
         for (self.entries, snap.entries) |*dst, src| {
@@ -214,8 +216,6 @@ pub const KVCache = struct {
                     try mlx.check(mlx.mlx_array_set(&dst.values_scales, src.values_scales));
                     try mlx.check(mlx.mlx_array_set(&dst.values_biases, src.values_biases));
                 }
-                dst.shared_view = true;
-                dst.shared_rows = src.offset - src.base;
             }
         }
         self.step = snap.step;
@@ -296,6 +296,24 @@ pub const KVCache = struct {
             dst.shared_view = true;
             dst.shared_rows = src.offset - src.base;
         }
+    /// The hot cache's RAM restore, its one site: the restored buffers are its entry's until the first write copies
+    /// them (`shared_view`), so they are not the slot's held bytes.
+    pub fn markShared(self: *KVCache) void {
+        for (self.entries) |*e| if (e.initialized) {
+            e.shared_view = true;
+            e.shared_rows = e.offset - e.base;
+        };
+    }
+
+    /// The bytes this cache's buffers hold for the slot: its own buffers, and the shared ones too when the slot took
+    /// their entry by checkout (`shared_too`).
+    pub fn ownedBytes(self: *const KVCache, shared_too: bool) u64 {
+        var total: u64 = 0;
+        for (self.entries) |*e| {
+            if (!e.initialized or (e.shared_view and !shared_too)) continue;
+            total += entryBytes(e);
+        }
+        return total;
     }
 
     const chunk_step = 256;
@@ -382,6 +400,16 @@ pub const KVCache = struct {
         const n_chunks = (reserve_tokens + chunk_step - 1) / chunk_step;
         return limitedCapacity(n_chunks * chunk_step, needed, grow_limit);
     }
+
+    /// PURE: the rows of a store that grows in whole blocks (`store_block_rows`) with `store_block_slack` rows of headroom
+    /// past its `units` written rows: the count a plugin's block-grown store (indexed group keys) holds, which the
+    /// plugin's `Bill.ssm_checkpoint` prices by this same rule. Grown in its own step before the forward, never inside one.
+    pub fn blockStoreRows(units: u64) u64 {
+        return (units + store_block_slack + store_block_rows - 1) / store_block_rows * store_block_rows;
+    }
+
+    pub const store_block_rows: u64 = 1024;
+    pub const store_block_slack: u64 = 512;
 
     /// The full-attention buffers' capacity in rows (the fewest across layers), the rows written into them, and the
     /// largest one layer's buffers hold: what a decode grow is priced from (`admission/price.zig` `growPrice`).

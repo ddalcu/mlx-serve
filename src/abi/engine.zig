@@ -263,7 +263,16 @@ pub const Admission = extern struct {
     cache_budget: *const fn () callconv(.c) u64, // the resolved prefix-cache byte budget; 0 = none
     /// true admits; false refuses, `out` holding what was compared. `keep` names the model no idle unload may take;
     /// `kv_bits`: 0 dense, 4 or 8, `kv_configured` = the model's own scheme.
-    admit: *const fn (model: *const anyopaque, keep: Str, prompt: Span(u32), max_tokens: u32, kv_bits: u8, mtp: bool, media_bytes: u64, out: *Bill) callconv(.c) bool,
+    admit: *const fn (model: *const anyopaque, keep: Str, prompt: Span(u32), max_tokens: u32, kv_bits: u8, spec: AdmitSpec, media_bytes: u64, out: *Bill) callconv(.c) bool,
+};
+
+/// The request's speculative switches an admission prices (a verify that snapshots the KV costs a copy of it). One
+/// byte: bit 0 is the `mtp` bool this argument was before.
+pub const AdmitSpec = packed struct(u8) {
+    mtp: bool = false,
+    pld: bool = false,
+    drafter: bool = false,
+    _: u5 = 0,
 };
 
 pub const kv_configured: u8 = 0xff;

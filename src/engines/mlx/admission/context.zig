@@ -179,8 +179,7 @@ pub fn computeMaxSafeContext(config: *const model_mod.ModelConfig) u32 {
 
 /// The largest context this model's per-token footprint fits into RAM right now, ignoring the checkpoint's own maximum.
 pub fn computeMemoryContext(config: *const model_mod.ModelConfig) u32 {
-    const heads: u64 = config.num_attention_heads;
-    if (heads == 0) return 16384;
+    if (config.num_attention_heads == 0 and !config.pricesRequest()) return 16384;
 
     const kv_bits: u64 = defaultKvBits(config);
 
@@ -198,8 +197,10 @@ pub fn computeMemoryContext(config: *const model_mod.ModelConfig) u32 {
     var active_mem: usize = 0;
     _ = mlx.mlx_get_active_memory(&active_mem);
 
-    // Real reachable ceiling, so auto-context shrinks under external memory pressure (#64).
-    const ceiling = currentGpuMemoryCeiling(config, active_mem);
+    // Real reachable ceiling, so auto-context shrinks under external memory pressure (#64). Once the reserve has read
+    // memory it is the room a request has alone above what is active (`aloneRoom`), so the advertised context does not
+    // depend on the requests running at the time.
+    const ceiling = if (@import("reserve_live.zig").aloneRoomNow()) |alone| active_mem +| alone else currentGpuMemoryCeiling(config, active_mem);
     if (price_mod.priced(config)) return pricedContext(config, kv_bits, ceiling, active_mem, chunk);
     //   KV cache: the arch's own caching-layer count and K/V widths, billed at the active kv-quant width.
     const per_tok: u64 = sessionBytesPerToken(config, kv_bits);
