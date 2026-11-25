@@ -71,6 +71,9 @@ pub const bases = struct {
 pub const bill = struct {
     pub const prefill = @import("sdk/bill/prefill.zig");
 };
+/// The engine's KV cache and its capacity rule (`KVCache.capacityFor`, `nextCapacity`): a priced plugin that keeps its
+/// own KV grows it by this rule to the rows the engine asks for (`AuxHooks.reserve`).
+pub const kv_cache = @import("sdk/kv/cache.zig");
 /// A model plugin's side of an outside quant plugin's pack: its stored projections, resident experts and the bank's fit.
 pub const outside_model = @import("sdk/quant/outside_model.zig");
 /// The kernel contract (`sdk/testing/kernel_contract/REGISTERING.md`): a plugin registers its own kernels' specs and runs

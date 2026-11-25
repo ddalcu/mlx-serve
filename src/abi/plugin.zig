@@ -18,7 +18,7 @@ pub const PackDir = common.PackDir;
 
 /// Moves when a struct the plugin writes whole (`Parsed`, `Bill`) grows: an older host refuses the newer table, so a
 /// plugin never writes past the host's shorter struct; this host takes every older table, whose structs it reads by size.
-pub const version: u32 = 2;
+pub const version: u32 = 3;
 
 const nan = std.math.nan(f32);
 
@@ -206,6 +206,7 @@ pub const SsmState = extern struct {
     entries: u32 = 0,
     dtype: DType = .unset,
     snapshot_policy: SnapshotPolicy = .lagged,
+    /// Deprecated, must be 0: no engine reads it. A checkpoint's bytes are `Bill.ssm_checkpoint`.
     checkpoint_bytes: u64 = 0,
 };
 
@@ -372,34 +373,82 @@ pub const Shape = extern struct {
     kv_bits: u8 = 0,
 };
 
-/// The plugin's memory terms. A zero or null term is the engine's default arithmetic over the shell and layout.
-/// `flags`, `state_per_token` and whether `prefill_bytes` is set hold at every shape: the host reads them once a load.
+/// The plugin's memory terms. Without `BillFlags.prices_request` the engine reads only `flags`, `state_per_token`, whether
+/// `prefill_bytes` is set, and, for a streamed plugin's load-time room, `prefill_bytes` and `ssm_checkpoint`; it prices a
+/// request with its own arithmetic over the shell and layout and leaves every other term unread. With the bit the engine
+/// prices every request from these rates and its own counts (rows, positions, copies), as each field says, and calls
+/// `bill` per request from any thread, so `bill` must be pure. `flags` and `state_per_token` hold at every shape.
 pub const Bill = extern struct {
     size: u32 = @sizeOf(Bill),
+    /// With `prices_request`: the bytes one token adds to the slot's KV buffers, every full-attention layer and served
+    /// head included, at `Shape.kv_bits`; the same at every shape.
     kv_per_token: u64 = 0,
+    /// With `prices_request`: the bytes one ring row adds over every sliding layer (`CacheFacts.sliding_ring` rows); 0
+    /// without a ring.
     fixed_slot_bytes: u64 = 0,
+    /// Without `prices_request`: per-token state beside the KV. With it: must be 0 (its bytes are in `ssm_checkpoint`).
     state_per_token: u64 = 0,
+    /// Not a memory term; unread.
     prefill_streams: u64 = 0,
+    /// Not a memory term; unread.
     load_bytes: u64 = 0,
+    /// With `prices_request`, at `Shape.context` = p: the bytes of one copy of the slot's state at position p
+    /// (recurrent state, conv windows, indexer keys and histories, fixed per-slot buffers). The engine counts the live
+    /// copy and each checkpoint it files.
     ssm_checkpoint: u64 = 0,
+    /// With `prices_request`: the width one prompt forward's score sheet contracts over; 0 = the forward forms no score
+    /// sheet, so the engine never narrows its chunk for one.
     prefill_score_width: u32 = 0,
+    /// Not a memory term; unread.
     prefill_attn_keys: ?*const fn (p: *const Parsed, seq: u64) callconv(.c) u64 = null,
+    /// With `prices_request`: the working set of one forward of `chunk` rows whose keys end at `seq`, at the options the
+    /// load runs, its copies and any pool raise included, and no KV, ring, state, checkpoint, floor or margin. The
+    /// engine passes `warm` = 0 and also asks at the verify rows of the reply's last position.
     prefill_bytes: ?*const fn (p: *const Parsed, seq: u64, chunk: u32, kv_bits: u8, warm: u64) callconv(.c) u64 = null,
+    /// Not a memory term; unread.
     batched_kv_len: ?*const fn (p: *const Parsed, kv: u32, gather_on: bool, min: u32) callconv(.c) u32 = null,
     /// A u32 at offset 88, read through `billFlags`. Zero keeps the host's rules from before it.
     flags: BillFlags = .{},
+    /// Ends the struct at the size a plugin built before `row_group_count` writes (96 bytes: `flags` ends at 92, the
+    /// rest was padding it may have left unset), so the row groups lie past it and the size gate reads them absent.
+    _pre_row_groups: u32 = 0,
+    /// With `prices_request`, for a plugin that keeps its own compressed row stores (`Caps.owns_decode_state`): the
+    /// first `row_group_count` of `row_groups`, read through `rowGroups`. The engine counts those stores' rows itself
+    /// (`KVCache.capacityFor` of a row every `ratio` positions), so `kv_per_token` leaves them out.
+    row_group_count: u32 = 0,
+    row_groups: [max_row_groups]RowGroup = @splat(.{}),
 
     /// `flags`, or null from a plugin whose Bill predates it.
     pub fn billFlags(b: *const Bill) ?BillFlags {
         if (b.size < @offsetOf(Bill, "flags") + @sizeOf(BillFlags)) return null;
         return b.flags;
     }
+
+    /// The row groups a priced plugin declares; none from a plugin whose Bill predates them.
+    pub fn rowGroups(b: *const Bill) []const RowGroup {
+        if (b.size < @offsetOf(Bill, "row_groups") + @sizeOf([max_row_groups]RowGroup)) return &.{};
+        return b.row_groups[0..@min(b.row_group_count, max_row_groups)];
+    }
+};
+
+pub const max_row_groups = 4;
+
+/// One group of a plugin's own row stores at one ratio (`Bill.row_groups`): a row every `ratio` positions, `row_bytes`
+/// a row summed over the group's `stores` (0 = one). The engine counts each store's rows as
+/// `KVCache.capacityFor(ceil(tokens / ratio))` for the tokens it reserves, and a decode grow as the new rows times
+/// `row_bytes` plus one store's old buffer. As an array element, this layout is frozen for ABI version 3.
+pub const RowGroup = extern struct {
+    size: u32 = @sizeOf(RowGroup),
+    ratio: u32 = 0,
+    stores: u32 = 0,
+    row_bytes: u64 = 0,
 };
 
 pub const BillFlags = packed struct(u32) {
     decode_room: DecodeRoom = .by_name,
     /// A decode-billed request reserves its whole KV (prompt, reply to the context, verify rows) at its prompt and
-    /// its decode bill prices that KV once (`reservedPrefillTokens`, `glm5DecodeMemoryNeeded`).
+    /// its decode bill prices that KV once (`reservedPrefillTokens`, `glm5DecodeMemoryNeeded`). Refused with
+    /// `prices_request`.
     reserves_request: bool = false,
     /// The prompt's SSM checkpoint stride rounds up to a multiple of the chunk the prefill runs, so every checkpoint
     /// lands on a chunk end (`chunkAlignedSsmCheckpointStride`), as `MLX_SERVE_CP_STRIDE_ON_CHUNK=1` does for any model.
@@ -407,7 +456,11 @@ pub const BillFlags = packed struct(u32) {
     /// The prefill loop keeps MLX's buffer pool between two chunks of the same width while no other request runs
     /// (`ChunkPool`), as `MLX_SERVE_PREFILL_KEEP_CACHE=1` does for any model.
     prefill_keep_cache: bool = false,
-    _: u27 = 0,
+    /// This Bill prices the whole request: every term means what its field says under `prices_request`, and the
+    /// engine prices each request and each decode KV grow from them (`admission/price.zig`). `decode_room` must stay
+    /// `.by_name` and `reserves_request` false: the load refuses the bit otherwise.
+    prices_request: bool = false,
+    _: u26 = 0,
 };
 
 /// Whether a streamed model's decode phase gets a room of its own (`LoadCtx.stream_room_decode`, `stream_grow_decode`).
@@ -436,7 +489,8 @@ pub const LoadCtx = extern struct {
     /// The pack's tensors as the engine loaded them (`sdk/weights/resident.zig`); null = the plugin reads its own.
     weights: ?*const Source = null,
     /// GPU bytes a streamed expert bank may fill (with what is resident): the GPU ceiling less one prompt's bill at
-    /// 16K + 1K and the wired margin; 0 = none.
+    /// 16K + 1K (with `BillFlags.prices_request`, the engine's whole price of that request) and the wired margin; 0 =
+    /// none. A priced plugin sizes its bank from it and prices no request term of its own.
     stream_room: u64 = 0,
     /// A two-Mac pair's layers on the other Mac (DeepSeek-V4.1's worker run); `count` 0 = no pair.
     pair_remote: LayerSpan = .{},
@@ -458,6 +512,16 @@ pub const LoadCtx = extern struct {
     /// The key a bank calibration must carry to apply on this server (`bank-fit.json` v3): the canonical key text
     /// (`sdk/quant/bank_fit_key.zig`), empty when the host has none.
     bank_fit_key: Str = .{},
+    /// The KV scheme the engine runs this model's caches at: 0 = the activation dtype, else affine at `kv_bits` with
+    /// `kv_group_size`. The engine's alone (`--kv-quant`, the model's override): a plugin reads it here, never the flag.
+    kv_bits: u8 = 0,
+    kv_group_size: u32 = 0,
+
+    /// The engine's KV scheme (`kv_bits`, `kv_group_size`), or null from a host that predates it.
+    pub fn kvQuant(c: *const LoadCtx) ?struct { bits: u8, group_size: u32 } {
+        if (c.size < @offsetOf(LoadCtx, "kv_group_size") + @sizeOf(u32)) return null;
+        return .{ .bits = c.kv_bits, .group_size = c.kv_group_size };
+    }
 
     /// The decode phase's room: `stream_room_decode`, or `stream_room` from a host that sets none or predates it.
     pub fn decodeRoom(c: *const LoadCtx) u64 {
@@ -516,6 +580,19 @@ test "abi plugin: a Bill's flag word is one u32 at its offset, read past an olde
     // The prefill switches are bits 3 and 4 of the word, after `decode_room` (0-1) and `reserves_request` (2).
     try testing.expectEqual(@as(u32, 1 << 3), @as(u32, @bitCast(BillFlags{ .cp_stride_on_chunk = true })));
     try testing.expectEqual(@as(u32, 1 << 4), @as(u32, @bitCast(BillFlags{ .prefill_keep_cache = true })));
+    // The contract bit is bit 5: a host built before it reads the word with the bit in its padding.
+    try testing.expectEqual(@as(u32, 1 << 5), @as(u32, @bitCast(BillFlags{ .prices_request = true })));
+}
+
+test "abi plugin: a Bill's row groups lie past an older plugin's struct and read as none from it" {
+    try testing.expectEqual(@as(usize, 96), @offsetOf(Bill, "row_group_count"));
+    var b: Bill = .{ .row_group_count = 2, .row_groups = .{ .{ .ratio = 1, .row_bytes = 704 }, .{ .ratio = 128, .row_bytes = 288 }, .{}, .{} } };
+    try testing.expectEqual(@as(usize, 2), b.rowGroups().len);
+    try testing.expectEqual(@as(u64, 288), b.rowGroups()[1].row_bytes);
+    b.row_group_count = 9;
+    try testing.expectEqual(@as(usize, max_row_groups), b.rowGroups().len);
+    b.size = @offsetOf(Bill, "row_group_count");
+    try testing.expectEqual(@as(usize, 0), b.rowGroups().len);
 }
 
 test "abi plugin: a decode room is named by_name or billed; every other value is the host's rule" {
@@ -828,6 +905,8 @@ pub const LayerCache = extern struct {
     kv_source: i16 = -1,
     window: u32 = 0,
     kv_heads: u32 = 0,
+    /// The layer's key and value widths, read for the layer's kind and geometry only: not a memory fact (the KV
+    /// bytes are `Bill.kv_per_token` and `Bill.fixed_slot_bytes`).
     k_dim: u32 = 0,
     v_dim: u32 = 0,
 };
@@ -1205,7 +1284,7 @@ test "abi plugin: a Parsed of an older size ends before engine_config, which it 
 }
 
 test "abi plugin: every struct opens with its size, set by default" {
-    inline for (.{ Ablation, LayerSpan, Quant, GenDefaults, Shell, NoThink, SamplingDefaults, ChatFacts, MarkerAlias, TokenizerFacts, SsmState, CacheFacts, SpecPolicy, SpecFacts, PlaceholderIds, EmbedFacts, WeightFacts, MropeFacts, Parsed, Shape, Bill, ForwardOut, KvView, LayerCache, CacheHooks, SpecHooks, EmbedHooks, WeightHooks, MediaItem, MediaInput, SpeechFacts, SpeechSampling }) |T| {
+    inline for (.{ Ablation, LayerSpan, Quant, GenDefaults, Shell, NoThink, SamplingDefaults, ChatFacts, MarkerAlias, TokenizerFacts, SsmState, CacheFacts, SpecPolicy, SpecFacts, PlaceholderIds, EmbedFacts, WeightFacts, MropeFacts, Parsed, Shape, Bill, RowGroup, ForwardOut, KvView, LayerCache, CacheHooks, SpecHooks, EmbedHooks, WeightHooks, MediaItem, MediaInput, SpeechFacts, SpeechSampling }) |T| {
         try testing.expectEqual(@as(usize, 0), @offsetOf(T, "size"));
         const v: T = .{};
         try testing.expectEqual(@as(u32, @sizeOf(T)), v.size);

@@ -22,9 +22,10 @@ The model plugin table (`ModelTable`) and every struct that crosses it. Extern l
 | `Stream` | `common.Stream` |  |
 | `Claim` | `common.Claim` |  |
 | `PackDir` | `common.PackDir` |  |
-| `version` | `u32 = 2` | Moves when a struct the plugin writes whole (`Parsed`, `Bill`) grows: an older host refuses the newer table, so a plugin never writes past the host's shorter struct; this host takes every older table, whose structs it reads by size. |
+| `version` | `u32 = 3` | Moves when a struct the plugin writes whole (`Parsed`, `Bill`) grows: an older host refuses the newer table, so a plugin never writes past the host's shorter struct; this host takes every older table, whose structs it reads by size. |
 | `Handle` | `?*anyopaque` | An object the engine owns and the plugin only passes back (a slot's KV cache): opaque until P3 types it. |
 | `max_eos` | `16` |  |
+| `max_row_groups` | `4` |  |
 | `stream_room_cell` | `u64 = 16_384 + 1_024` | The request the stream rooms are billed at (16K prompt + 1K reply): a bank calibration's evidence cell. |
 | `max_round_tokens` | `32` | The most tokens a native drafter's round commits (`Round.tokens`). |
 
@@ -283,7 +284,7 @@ How the engine keeps a recurrent layer's state across a pipelined step.
 | `entries` | `u32` | `0` | Per-request recurrent entries; 0 = none. |
 | `dtype` | `DType` | `.unset` |  |
 | `snapshot_policy` | `SnapshotPolicy` | `.lagged` |  |
-| `checkpoint_bytes` | `u64` | `0` |  |
+| `checkpoint_bytes` | `u64` | `0` | Deprecated, must be 0: no engine reads it. A checkpoint's bytes are `Bill.ssm_checkpoint`. |
 
 ### `CacheFacts` (extern struct)
 
@@ -450,32 +451,47 @@ The load-time shape `bill` prices.
 
 ### `Bill` (extern struct)
 
-The plugin's memory terms. A zero or null term is the engine's default arithmetic over the shell and layout. `flags`, `state_per_token` and whether `prefill_bytes` is set hold at every shape: the host reads them once a load.
+The plugin's memory terms. Without `BillFlags.prices_request` the engine reads only `flags`, `state_per_token`, whether `prefill_bytes` is set, and, for a streamed plugin's load-time room, `prefill_bytes` and `ssm_checkpoint`; it prices a request with its own arithmetic over the shell and layout and leaves every other term unread. With the bit the engine prices every request from these rates and its own counts (rows, positions, copies), as each field says, and calls `bill` per request from any thread, so `bill` must be pure. `flags` and `state_per_token` hold at every shape.
 
 | Field | Type | Default | |
 |---|---|---|---|
 | `size` | `u32` | `@sizeOf(Bill)` |  |
-| `kv_per_token` | `u64` | `0` |  |
-| `fixed_slot_bytes` | `u64` | `0` |  |
-| `state_per_token` | `u64` | `0` |  |
-| `prefill_streams` | `u64` | `0` |  |
-| `load_bytes` | `u64` | `0` |  |
-| `ssm_checkpoint` | `u64` | `0` |  |
-| `prefill_score_width` | `u32` | `0` |  |
-| `prefill_attn_keys` | `?*const fn (p: *const Parsed, seq: u64) callconv(.c) u64` | `null` |  |
-| `prefill_bytes` | `?*const fn (p: *const Parsed, seq: u64, chunk: u32, kv_bits: u8, warm: u64) callconv(.c) u64` | `null` |  |
-| `batched_kv_len` | `?*const fn (p: *const Parsed, kv: u32, gather_on: bool, min: u32) callconv(.c) u32` | `null` |  |
+| `kv_per_token` | `u64` | `0` | With `prices_request`: the bytes one token adds to the slot's KV buffers, every full-attention layer and served head included, at `Shape.kv_bits`; the same at every shape. |
+| `fixed_slot_bytes` | `u64` | `0` | With `prices_request`: the bytes one ring row adds over every sliding layer (`CacheFacts.sliding_ring` rows); 0 without a ring. |
+| `state_per_token` | `u64` | `0` | Without `prices_request`: per-token state beside the KV. With it: must be 0 (its bytes are in `ssm_checkpoint`). |
+| `prefill_streams` | `u64` | `0` | Not a memory term; unread. |
+| `load_bytes` | `u64` | `0` | Not a memory term; unread. |
+| `ssm_checkpoint` | `u64` | `0` | With `prices_request`, at `Shape.context` = p: the bytes of one copy of the slot's state at position p (recurrent state, conv windows, indexer keys and histories, fixed per-slot buffers). The engine counts the live copy and each checkpoint it files. |
+| `prefill_score_width` | `u32` | `0` | With `prices_request`: the width one prompt forward's score sheet contracts over; 0 = the forward forms no score sheet, so the engine never narrows its chunk for one. |
+| `prefill_attn_keys` | `?*const fn (p: *const Parsed, seq: u64) callconv(.c) u64` | `null` | Not a memory term; unread. |
+| `prefill_bytes` | `?*const fn (p: *const Parsed, seq: u64, chunk: u32, kv_bits: u8, warm: u64) callconv(.c) u64` | `null` | With `prices_request`: the working set of one forward of `chunk` rows whose keys end at `seq`, at the options the load runs, its copies and any pool raise included, and no KV, ring, state, checkpoint, floor or margin. The engine passes `warm` = 0 and also asks at the verify rows of the reply's last position. |
+| `batched_kv_len` | `?*const fn (p: *const Parsed, kv: u32, gather_on: bool, min: u32) callconv(.c) u32` | `null` | Not a memory term; unread. |
 | `flags` | `BillFlags` | `.{}` | A u32 at offset 88, read through `billFlags`. Zero keeps the host's rules from before it. |
+| `_pre_row_groups` | `u32` | `0` | Ends the struct at the size a plugin built before `row_group_count` writes (96 bytes: `flags` ends at 92, the rest was padding it may have left unset), so the row groups lie past it and the size gate reads them absent. |
+| `row_group_count` | `u32` | `0` | With `prices_request`, for a plugin that keeps its own compressed row stores (`Caps.owns_decode_state`): the first `row_group_count` of `row_groups`, read through `rowGroups`. The engine counts those stores' rows itself (`KVCache.capacityFor` of a row every `ratio` positions), so `kv_per_token` leaves them out. |
+| `row_groups` | `[max_row_groups]RowGroup` | `@splat(.{})` |  |
+
+### `RowGroup` (extern struct)
+
+One group of a plugin's own row stores at one ratio (`Bill.row_groups`): a row every `ratio` positions, `row_bytes` a row summed over the group's `stores` (0 = one). The engine counts each store's rows as `KVCache.capacityFor(ceil(tokens / ratio))` for the tokens it reserves, and a decode grow as the new rows times `row_bytes` plus one store's old buffer. As an array element, this layout is frozen for ABI version 3.
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `size` | `u32` | `@sizeOf(RowGroup)` |  |
+| `ratio` | `u32` | `0` |  |
+| `stores` | `u32` | `0` |  |
+| `row_bytes` | `u64` | `0` |  |
 
 ### `BillFlags` (packed struct(u32))
 
 | Field | Type | Default | |
 |---|---|---|---|
 | `decode_room` | `DecodeRoom` | `.by_name` |  |
-| `reserves_request` | `bool` | `false` | A decode-billed request reserves its whole KV (prompt, reply to the context, verify rows) at its prompt and its decode bill prices that KV once (`reservedPrefillTokens`, `glm5DecodeMemoryNeeded`). |
+| `reserves_request` | `bool` | `false` | A decode-billed request reserves its whole KV (prompt, reply to the context, verify rows) at its prompt and its decode bill prices that KV once (`reservedPrefillTokens`, `glm5DecodeMemoryNeeded`). Refused with `prices_request`. |
 | `cp_stride_on_chunk` | `bool` | `false` | The prompt's SSM checkpoint stride rounds up to a multiple of the chunk the prefill runs, so every checkpoint lands on a chunk end (`chunkAlignedSsmCheckpointStride`), as `MLX_SERVE_CP_STRIDE_ON_CHUNK=1` does for any model. |
 | `prefill_keep_cache` | `bool` | `false` | The prefill loop keeps MLX's buffer pool between two chunks of the same width while no other request runs (`ChunkPool`), as `MLX_SERVE_PREFILL_KEEP_CACHE=1` does for any model. |
-| `_` | `u27` | `0` |  |
+| `prices_request` | `bool` | `false` | This Bill prices the whole request: every term means what its field says under `prices_request`, and the engine prices each request and each decode KV grow from them (`admission/price.zig`). `decode_room` must stay `.by_name` and `reserves_request` false: the load refuses the bit otherwise. |
+| `_` | `u26` | `0` |  |
 
 ### `DecodeRoom` (enum(u2))
 
@@ -502,7 +518,7 @@ Valid during `load` only: the model keeps none of its pointers.
 | `stream` | `Stream` | `.{}` |  |
 | `host` | `?*const Host` | `null` | The process's host table (`host/plugin_host_impl.zig`); null outside a server. |
 | `weights` | `?*const Source` | `null` | The pack's tensors as the engine loaded them (`sdk/weights/resident.zig`); null = the plugin reads its own. |
-| `stream_room` | `u64` | `0` | GPU bytes a streamed expert bank may fill (with what is resident): the GPU ceiling less one prompt's bill at 16K + 1K and the wired margin; 0 = none. |
+| `stream_room` | `u64` | `0` | GPU bytes a streamed expert bank may fill (with what is resident): the GPU ceiling less one prompt's bill at 16K + 1K (with `BillFlags.prices_request`, the engine's whole price of that request) and the wired margin; 0 = none. A priced plugin sizes its bank from it and prices no request term of its own. |
 | `pair_remote` | `LayerSpan` | `.{}` | A two-Mac pair's layers on the other Mac (DeepSeek-V4.1's worker run); `count` 0 = no pair. |
 | `wired_margin_bytes` | `u64` | `8 << 30` | The host's wired-limit margin (`--wired-margin-gib`): the GPU ceiling's stop a streamed bank leaves unplanned. |
 | `tp_rank` | `u32` | `0` | Tensor parallel (DeepSeek-V4.1): this rank's slice of every expert and attention head, the weights already sliced; `tp_size` 0 = whole. |
@@ -512,6 +528,8 @@ Valid during `load` only: the model keeps none of its pointers.
 | `stream_grow_prompt` | `u64` | `0` | Each phase's bill growth from the rooms' cell (`stream_room_cell`) to the server's context limit: what a bank calibrated at the cell gives up for a longer context; 0 = none or unknown. |
 | `stream_grow_decode` | `u64` | `0` |  |
 | `bank_fit_key` | `Str` | `.{}` | The key a bank calibration must carry to apply on this server (`bank-fit.json` v3): the canonical key text (`sdk/quant/bank_fit_key.zig`), empty when the host has none. |
+| `kv_bits` | `u8` | `0` | The KV scheme the engine runs this model's caches at: 0 = the activation dtype, else affine at `kv_bits` with `kv_group_size`. The engine's alone (`--kv-quant`, the model's override): a plugin reads it here, never the flag. |
+| `kv_group_size` | `u32` | `0` |  |
 
 ### `Mode` (enum(u8))
 
@@ -746,7 +764,7 @@ The forward's results: every array is a new reference the host owns. `logits` is
 | `kv_source` | `i16` | `-1` | The layer whose KV this one reads; -1 = its own. |
 | `window` | `u32` | `0` |  |
 | `kv_heads` | `u32` | `0` |  |
-| `k_dim` | `u32` | `0` |  |
+| `k_dim` | `u32` | `0` | The layer's key and value widths, read for the layer's kind and geometry only: not a memory fact (the KV bytes are `Bill.kv_per_token` and `Bill.fixed_slot_bytes`). |
 | `v_dim` | `u32` | `0` |  |
 
 ### `AuxSnapshotInfo` (extern struct)

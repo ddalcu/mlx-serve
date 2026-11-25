@@ -402,7 +402,7 @@ fn expectModel(io: std.Io, a: Allocator, s: Subject, t: *const model_abi.ModelTa
     t.bill(&pack.parsed, &shape, &b1);
     t.bill(&pack.parsed, &shape, &b2);
     if (b1.size != @sizeOf(model_abi.Bill)) return fail(name, "bill has another size", .{});
-    inline for (@typeInfo(model_abi.Bill).@"struct".field_names) |f| if (@field(b1, f) != @field(b2, f)) return fail(name, "bill is not deterministic: " ++ f, .{});
+    inline for (@typeInfo(model_abi.Bill).@"struct".field_names) |f| if (!std.meta.eql(@field(b1, f), @field(b2, f))) return fail(name, "bill is not deterministic: " ++ f, .{});
     if (attention == 0 and b1.kv_per_token != 0) return fail(name, "bills KV with no attention layer", .{});
 
     inline for (@typeInfo(model_abi.Mode).@"enum".field_names) |f| try expectForward(a, &pack, @field(model_abi.Mode, f));
