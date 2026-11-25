@@ -11,6 +11,7 @@ const bases = @import("../../sdk/bases/bases.zig");
 const block = @import("../../sdk/bases/block.zig");
 const run_mod = @import("../../sdk/bases/run.zig");
 const reader = @import("../../sdk/bases/reader.zig");
+const sdk_bill = @import("../../sdk/bill/prefill.zig");
 pub const config = @import("config.zig");
 const vision = @import("vision.zig");
 const media = @import("media.zig");
@@ -60,9 +61,29 @@ pub const table = abi.ModelTable{
     .speech = &speech.hooks,
 };
 
-/// Every term is the engine's default arithmetic over the shell and the layout.
-fn bill(_: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
-    out.* = .{};
+/// The request's rates (`BillFlags.prices_request`): every full and sliding layer keeps each row's bf16 K and V (no
+/// ring), each conv layer its last `conv_kernel - 1` bf16 input rows; one forward's working set from the trunk.
+fn bill(p: *const abi.Parsed, shape: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
+    const c = config.of(p);
+    var attn: u64 = 0;
+    var convs: u64 = 0;
+    for (c.layers[0..c.num_hidden_layers]) |k| switch (k) {
+        .conv => convs += 1,
+        .full, .sliding => attn += 1,
+    };
+    const dense = attn * c.num_key_value_heads * c.head_dim * 2 * 2;
+    out.* = .{
+        .kv_per_token = sdk_bill.kvBytesPerTokenAtBits(dense, if (shape.kv_bits == 0) 16 else shape.kv_bits),
+        .ssm_checkpoint = convs * (c.conv_kernel - 1) * c.hidden_size * 2,
+        .prefill_score_width = c.head_dim,
+        .prefill_bytes = &prefillBytes,
+        .flags = .{ .prices_request = true },
+    };
+}
+
+fn prefillBytes(p: *const abi.Parsed, seq: u64, chunk: u32, _: u8, _: u64) callconv(.c) u64 {
+    const c = config.of(p);
+    return sdk_bill.forwardWorkingSet(seq, chunk, c.num_attention_heads, c.head_dim, c.hidden_size, c.intermediate_size, seq, 0);
 }
 
 pub const Loaded = struct {
@@ -292,4 +313,25 @@ test {
     _ = audio;
     _ = depth;
     _ = codec;
+}
+
+test "lfm3 bill: LFM3-1.7B prices 22,528 B of KV a token over its 11 attention layers and a 6-row conv window a conv layer" {
+    const js = config.lfm3_1_7b;
+    const mem: sdk.fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = js }} };
+    const dir = mem.packDir();
+    var p: abi.Parsed = .{};
+    try std.testing.expect(config.parse(&dir, abi.Str.of(js), .{}, null, true, &p).isOk());
+    defer config.freeParsed(&p);
+    var got: abi.Bill = .{};
+    table.bill(&p, &.{ .context = 65_536 }, &got);
+    // `BillFlags.prices_request`, bit 5 of the flag word.
+    try std.testing.expect(@as(u32, @bitCast(got.flags)) & (1 << 5) != 0);
+    // 6 full + 5 sliding layers x 4 KV heads x 128 x (K, V) x bf16; the engine billed all 24 layers (49,152).
+    try std.testing.expectEqual(@as(u64, 22_528), got.kv_per_token);
+    // 13 conv layers x 6 rows x 2,048 x bf16, the same at every position.
+    try std.testing.expectEqual(@as(u64, 319_488), got.ssm_checkpoint);
+    try std.testing.expectEqual(@as(u64, 0), got.fixed_slot_bytes + got.state_per_token);
+    var q: abi.Bill = .{};
+    table.bill(&p, &.{ .context = 65_536, .kv_bits = 8 }, &q);
+    try std.testing.expectEqual(@as(u64, 22_528 * 17 / 32), q.kv_per_token);
 }

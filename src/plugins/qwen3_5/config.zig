@@ -221,7 +221,7 @@ pub fn parseAs(comptime variant: Variant, dir: *const abi.PackDir, config_json: 
         .model_type = abi.Str.of(if (next) "qwen3_next" else "qwen3_5_moe"),
     };
     q3.shellCommon(root, cfg, s) catch return unsupported("bos or eos ids");
-    p.cache.ssm_state = .{ .entries = c.num_hidden_layers, .dtype = if (prism) .f32 else .bf16, .checkpoint_bytes = checkpointBytes(&c) };
+    p.cache.ssm_state = .{ .entries = c.num_hidden_layers, .dtype = if (prism) .f32 else .bf16 };
     p.chat.tool_dialect = .qwen_xml;
     p.chat.sampling_defaults = .{ .top_k = 20, .top_p = 0.95 };
     if (!stub) generation.apply(dir, s);
@@ -287,17 +287,6 @@ fn hadamardBlock(root: std.json.ObjectMap) ?u32 {
     return if (blk == 0) null else blk;
 }
 
-/// One snapshot of every linear layer's recurrent state and conv window (`ModelConfig.ssmCheckpointBytes`).
-fn checkpointBytes(c: *const Config) u64 {
-    var linear: u64 = 0;
-    for (0..c.num_hidden_layers) |i| {
-        if (c.linear(@intCast(i))) linear += 1;
-    }
-    const elem: u64 = if (c.hadamard_block > 0) 4 else 2;
-    const state: u64 = @as(u64, c.linear_num_value_heads) * c.linear_value_head_dim * c.linear_key_head_dim * elem;
-    const conv_dim: u64 = 2 * @as(u64, c.linear_num_key_heads) * c.linear_key_head_dim + @as(u64, c.linear_num_value_heads) * c.linear_value_head_dim;
-    return linear * (state + (c.linear_conv_kernel_dim - 1) * conv_dim * 2);
-}
 
 /// Linear layers keep a recurrent state, every `full_attention_interval`-th layer full attention KV.
 pub fn layout(p: *const abi.Parsed, span: ?*const abi.LayerSpan, out: [*]abi.LayerCache, cap: u32) callconv(.c) u32 {
@@ -358,8 +347,6 @@ test "qwen3_5 config: a Qwen3.6-35B-A3B text pack parses into the shell, its lay
     var lay: [41]abi.LayerCache = undefined;
     try testing.expectEqual(@as(u32, 40), layout(&p, null, &lay, 41));
     try testing.expect(lay[0].kind == .linear and lay[3].kind == .full and lay[3].k_dim == 256);
-    // 30 linear layers x (32 x 128 x 128 bf16 state + 3 x 8192 bf16 conv rows).
-    try testing.expectEqual(@as(u64, 30 * (32 * 128 * 128 * 2 + 3 * 8192 * 2)), p.cache.ssm_state.checkpoint_bytes);
     try testing.expectEqual(abi.ToolDialect.qwen_xml, p.chat.tool_dialect);
 }
 

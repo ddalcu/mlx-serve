@@ -114,7 +114,6 @@ fn expectEngineParse(files: []const fixture.File) !void {
     try testing.expectEqualDeep(want, got);
     try testing.expectEqual(want.contextCap(), @as(u32, @intCast(p.shell.context_cap)));
     try testing.expectEqualSlices(u32, want.eosTokenSlice(), p.shell.eos[0..p.shell.eos_count]);
-    try testing.expectEqual(want.ssmCheckpointBytes(), p.cache.ssm_state.checkpoint_bytes);
     try testing.expectEqual(want.attnCacheLayerCount(), config.of(&p).attnLayers());
     try testing.expectEqualStrings(want.cacheLayoutNamespace() orelse "", p.cache.layout_namespace.slice());
 }

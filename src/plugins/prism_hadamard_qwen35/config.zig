@@ -56,8 +56,6 @@ test "prism config: a Bonsai pack parses as the dense trunk in f16 with an f32 G
     try testing.expect(p.shell.act_dtype == .f16 and p.shell.state_dtype == .f32 and p.cache.ssm_state.dtype == .f32);
     try testing.expectEqual(@as(u8, 2), p.spec.mtp_default_depth);
     try testing.expectEqualStrings("qwen3_5_moe", p.shell.model_type.slice());
-    // 48 linear layers x (48 x 128 x 128 f32 state + 3 x 10240 bf16 conv rows).
-    try testing.expectEqual(@as(u64, 48 * (48 * 128 * 128 * 4 + 3 * 10240 * 2)), p.cache.ssm_state.checkpoint_bytes);
 }
 
 test "prism config: modules without one shared block, and a qwen3_5 pack, are not this plugin's" {

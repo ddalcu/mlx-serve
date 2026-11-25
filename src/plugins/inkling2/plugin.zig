@@ -22,6 +22,7 @@ const draft = @import("draft.zig");
 const dflash2 = @import("dflash2.zig");
 const kv = @import("../../sdk/bases/kv.zig");
 const rounds = @import("../../sdk/spec/rounds.zig");
+const sdk_bill = @import("../../sdk/bill/prefill.zig");
 const sdk_host = @import("../../sdk/host.zig");
 pub const config = @import("config.zig");
 
@@ -1346,8 +1347,36 @@ fn stepGroup(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) !abi.V
 }
 
 /// The engine's default arithmetic over the shell and the layout, plus the drafter's context (`draftStatePerToken`).
-fn bill(p: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
-    out.* = .{ .state_per_token = config.draftStatePerToken(p) };
+/// The request's rates (`BillFlags.prices_request`): a global visit keeps each row's K and V, the drafter's full
+/// layers their context row; a local visit keeps its ring (`Config.ring`; every row without one); every visit its
+/// conv window, `sconv_kernel - 1` f32 rows of the k, v, attention and MLP convs; one forward's working set from the
+/// trunk and its routed experts.
+fn bill(p: *const abi.Parsed, shape: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
+    const c = config.of(p);
+    const row: u64 = @as(u64, c.kvDim()) * 2 * 2;
+    var global: u64 = 0;
+    var local: u64 = 0;
+    for (0..c.visits()) |v| {
+        if (c.global[c.visit(@intCast(v)).layer] or c.ring == 0) global += 1 else local += 1;
+    }
+    const bits: u64 = if (shape.kv_bits == 0) 16 else shape.kv_bits;
+    const conv: u64 = @as(u64, c.sconv_kernel - 1) * (2 * @as(u64, c.kvDim()) + 2 * @as(u64, c.hidden_size)) * 4;
+    out.* = .{
+        .kv_per_token = sdk_bill.kvBytesPerTokenAtBits(global * row, bits) + config.draftStatePerToken(p),
+        .fixed_slot_bytes = sdk_bill.kvBytesPerTokenAtBits(local * row, bits),
+        .ssm_checkpoint = @as(u64, c.visits()) * conv,
+        .prefill_score_width = c.head_dim,
+        .prefill_bytes = &prefillBytes,
+        .flags = .{ .prices_request = true },
+    };
+}
+
+fn prefillBytes(p: *const abi.Parsed, seq: u64, chunk: u32, _: u8, _: u64) callconv(.c) u64 {
+    const c = config.of(p);
+    const routed: u64 = @as(u64, c.top_k) * c.moe_intermediate_size;
+    // A routed prefill sorts and gathers: the hidden and expert rows replicated top_k times, 4 layers at a time.
+    const stream: u64 = 4 * @as(u64, c.top_k) * 2 * (@as(u64, c.hidden_size) + c.moe_intermediate_size) * 2;
+    return sdk_bill.forwardWorkingSet(seq, chunk, c.num_attention_heads, c.head_dim, c.hidden_size, routed, seq, stream);
 }
 
 pub const Loaded = struct {
@@ -2324,4 +2353,24 @@ test "inkling2 draft: bundledGroupRows stays within packed_rows and adapts to ac
         try std.testing.expect(n * @as(usize, high) <= @as(usize, @intCast(kernels.packed_rows)));
     }
     try std.testing.expect(bundledGroupRows(2, 8, 0.65) >= 5);
+}
+
+test "inkling2 bill: the fixture's 16 visits price their global rows, their local rings and an f32 conv window each" {
+    const js = config.fixture_config;
+    const mem: sdk.fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = js }} };
+    const dir = mem.packDir();
+    var p: abi.Parsed = .{};
+    try std.testing.expect(config.parse(&dir, abi.Str.of(js), .{}, null, true, &p).isOk());
+    defer config.freeParsed(&p);
+    var got: abi.Bill = .{};
+    table.bill(&p, &.{ .context = 4096 }, &got);
+    // `BillFlags.prices_request`, bit 5 of the flag word.
+    try std.testing.expect(@as(u32, @bitCast(got.flags)) & (1 << 5) != 0);
+    // 5 global visits (layer 1, layer 5 on each of 3 passes, layer 7) x 2 KV heads x 16 x (K, V) x bf16.
+    try std.testing.expectEqual(@as(u64, 5 * 128), got.kv_per_token);
+    // The 11 local visits keep a ring of those rows.
+    try std.testing.expectEqual(@as(u64, 11 * 128), got.fixed_slot_bytes);
+    // 16 visits x 3 rows x (k 32 + v 32 + attention 64 + MLP 64 columns) x f32: the engine billed none.
+    try std.testing.expectEqual(@as(u64, 16 * 3 * 192 * 4), got.ssm_checkpoint);
+    try std.testing.expectEqual(@as(u64, 0), got.state_per_token);
 }
