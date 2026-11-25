@@ -121,6 +121,7 @@ pub const Binding = struct {
 pub fn validatePriced(bill: *const abi.Bill, p: *const abi.Parsed) ?[]const u8 {
     if (bill.prefill_streams != 0 or bill.load_bytes != 0 or bill.prefill_attn_keys != null or bill.batched_kv_len != null)
         return "a Bill that sets prices_request leaves prefill_streams, load_bytes, prefill_attn_keys and batched_kv_len unset";
+    if (bill.decodeBytes() == null) return "a Bill that sets prices_request gives no decode_bytes (a decode or verify forward's working set)";
     if (bill.fixed_slot_bytes != 0 and p.cache.sliding_ring == 0) return "a Bill prices ring rows (fixed_slot_bytes) without CacheFacts.sliding_ring";
     if (bill.size >= @offsetOf(abi.Bill, "row_groups") + @sizeOf([abi.max_row_groups]abi.RowGroup)) {
         if (bill.row_group_count > abi.max_row_groups) return "a Bill declares more row groups than max_row_groups";
@@ -649,4 +650,19 @@ test "outside model plugin keeps the engine's config: asked, a type the engine c
     var c = try ToyOutside.parseConfig("{\"model_type\":\"toy_outside_arch\",\"hidden_size\":4096,\"num_hidden_layers\":45}", true);
     defer c.deinit(testing.allocator);
     try ToyOutside.expectAdapted(&c);
+}
+
+test "validatePriced: a priced Bill must price its decode forward; a clean one passes" {
+    const Fx = struct {
+        fn decode(_: *const abi.Parsed, _: u64, _: u32, _: u8) callconv(.c) u64 {
+            return 0;
+        }
+    };
+    const p: abi.Parsed = .{};
+    var bill: abi.Bill = .{ .flags = .{ .prices_request = true } };
+    try std.testing.expect(std.mem.indexOf(u8, validatePriced(&bill, &p).?, "decode_bytes") != null);
+    bill.decode_bytes = &Fx.decode;
+    try std.testing.expect(validatePriced(&bill, &p) == null);
+    bill.load_bytes = 1;
+    try std.testing.expect(validatePriced(&bill, &p) != null);
 }

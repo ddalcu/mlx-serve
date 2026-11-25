@@ -442,7 +442,8 @@ pub const Bill = extern struct {
     row_groups: [max_row_groups]RowGroup = @splat(.{}),
     /// With `prices_request`: the working set of one decode or verify forward of `rows` rows whose keys end at `seq`
     /// (the decode-time copies, such as a verify's state capture, included), as `prefill_bytes` is for a prompt
-    /// forward. The engine asks at the widest verify at the reply's last position. Null = none beyond the floor.
+    /// forward. The engine asks at the widest verify (or native drafter round) at the reply's last position. Required
+    /// with `prices_request`: a priced Bill without it is refused at load by name.
     decode_bytes: ?*const fn (p: *const Parsed, seq: u64, rows: u32, kv_bits: u8) callconv(.c) u64 = null,
     /// With `prices_request`, for a plugin with its own media tower (`MediaHooks.tower`): the tower forward's working set
     /// for one item that yields `rows` rows, its output rows included. Null = the engine's estimate of its own towers.

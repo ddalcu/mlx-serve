@@ -392,7 +392,7 @@ test "abi dylib: auxiliary tables require the complete tail" {
         @offsetOf(model_abi.AuxHooks, "import_plan"),
         @offsetOf(model_abi.AuxHooks, "export_arrays"),
         @offsetOf(model_abi.AuxHooks, "import_arrays"),
-        @sizeOf(model_abi.AuxHooks) - 1,
+        model_abi.AuxHooks.min_size - 1,
     }) |size| {
         aux.size = size;
         const v = negotiate(&m, "p");
