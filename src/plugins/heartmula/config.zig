@@ -13,6 +13,8 @@ pub const plugin = @import("../../sdk/plugin.zig").Plugin{
     .gate_models = &.{"ddalcu/HeartMuLa-3B-MLX-Serve-8bit"},
 };
 
+pub const modality: abi.Modality = .audio;
+
 pub const model_types = [_][]const u8{"heartmula"};
 
 pub const claims = sdk.mediaClaimsByType(&model_types);
