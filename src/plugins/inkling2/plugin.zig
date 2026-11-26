@@ -23,7 +23,8 @@ const dflash2 = @import("dflash2.zig");
 const kv = @import("../../sdk/bases/kv.zig");
 const rounds = @import("../../sdk/spec/rounds.zig");
 const sdk_bill = @import("../../sdk/bill/prefill.zig");
-const mlxAllocBytes = @import("../../sdk/bill/alloc.zig").mlxAllocBytes;
+const bill_alloc = @import("../../sdk/bill/alloc.zig");
+const mlxAllocBytes = bill_alloc.mlxAllocBytes;
 const sdk_host = @import("../../sdk/host.zig");
 pub const config = @import("config.zig");
 
@@ -1353,17 +1354,17 @@ fn stepGroup(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) !abi.V
 /// size); one forward's working set from the trunk and its routed experts.
 fn bill(p: *const abi.Parsed, shape: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
     const c = config.of(p);
-    const row: u64 = @as(u64, c.kvDim()) * 2 * 2;
+    // A visit's K and V rows hold the pack's activation dtype (amendment A4), or its affine widths.
+    const row = bill_alloc.kvLayerRowBytes(c.num_key_value_heads, c.head_dim, c.head_dim, .atShapeBits(shape.kv_bits, p.shell.act_dtype));
     var global: u64 = 0;
     var local: u64 = 0;
     for (0..c.visits()) |v| {
         if (c.global[c.visit(@intCast(v)).layer] or c.ring == 0) global += 1 else local += 1;
     }
-    const bits: u64 = if (shape.kv_bits == 0) 16 else shape.kv_bits;
     const conv: u64 = @as(u64, c.sconv_kernel - 1) * (2 * @as(u64, c.kvDim()) + 2 * @as(u64, c.hidden_size)) * 4;
     out.* = .{
-        .kv_per_token = sdk_bill.kvBytesPerTokenAtBits(global * row, bits) + config.draftStatePerToken(p),
-        .fixed_slot_bytes = sdk_bill.kvBytesPerTokenAtBits(local * row, bits),
+        .kv_per_token = global * row + config.draftStatePerToken(p),
+        .fixed_slot_bytes = local * row,
         .ssm_checkpoint = @as(u64, c.visits()) * mlxAllocBytes(conv),
         .prefill_score_width = c.head_dim,
         .prefill_bytes = &prefillBytes,
@@ -2112,7 +2113,7 @@ fn loadLayer(at: At, c: *const config.Config, i: u32) !layers.Layer {
 pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
     const fx = sdk.fixture;
     return .{ .files = try a.dupe(fx.File, &.{
-        .{ .name = "config.json", .bytes = config.fixture_config },
+        .{ .name = "config.json", .bytes = config.fixture_config_f32 },
         .{ .name = "model.safetensors", .bytes = try fx.safetensors(a, try fixtureTensors(a)) },
     }) };
 }
@@ -2361,6 +2362,22 @@ test "inkling2 draft: bundledGroupRows stays within packed_rows and adapts to ac
         try std.testing.expect(n * @as(usize, high) <= @as(usize, @intCast(kernels.packed_rows)));
     }
     try std.testing.expect(bundledGroupRows(2, 8, 0.65) >= 5);
+}
+
+test "inkling2 bill: the pack's activation dtype sizes each row: the f32 fixture at 4 bytes an element, bf16 at 2" {
+    for ([_]struct { js: []const u8, elem: u64 }{ .{ .js = config.fixture_config_f32, .elem = 4 }, .{ .js = config.fixture_config, .elem = 2 } }) |case| {
+        const mem: sdk.fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = case.js }} };
+        const dir = mem.packDir();
+        var p: abi.Parsed = .{};
+        try std.testing.expect(config.parse(&dir, abi.Str.of(case.js), .{}, null, true, &p).isOk());
+        defer config.freeParsed(&p);
+        var got: abi.Bill = .{};
+        table.bill(&p, &.{ .context = 4096 }, &got);
+        // 5 global visits x 2 KV heads x 16 x (K, V); 256 rows of them are what conformance's cache holds.
+        try std.testing.expectEqual(5 * 2 * 16 * 2 * case.elem, got.kv_per_token);
+        try std.testing.expectEqual(11 * 2 * 16 * 2 * case.elem, got.fixed_slot_bytes);
+        try std.testing.expectEqual(@as(u64, if (case.elem == 4) 327_680 else 163_840), 256 * got.kv_per_token);
+    }
 }
 
 test "inkling2 bill: the fixture's 16 visits price their global rows, their local rings and an f32 conv window each" {

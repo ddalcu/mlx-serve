@@ -4,6 +4,12 @@
 //! at a capacity are `kvLayerBytes`, from the layout's geometry and the KV store.
 
 const std = @import("std");
+const DType = @import("../../abi/plugin.zig").DType;
+
+/// The bytes of one element of the activation dtype `d` (amendment A4): 4 for f32, 2 for f16 and bf16 (and unset).
+pub fn actBytes(d: DType) u8 {
+    return if (d == .f32) 4 else 2;
+}
 
 /// `vm_page_size` on Apple silicon: the unit MLX rounds a buffer past one page up to.
 pub const page_bytes: u64 = 16 * 1024;
@@ -18,19 +24,19 @@ pub fn mlxAllocBytes(n: u64) u64 {
 }
 
 /// What one layer's K and V buffers store (`CacheHooks.layout`'s `kv_heads`, `k_dim`, `v_dim` under
-/// `BillFlags.prices_request`): `bits` 0 = dense rows of `elem_bytes` each (2 = the activation dtype, 4 = f32), or 4 or 8
-/// = the engine's affine scheme, a packed buffer and a scale and a bias buffer per side, one pair every `affine_group`
-/// elements, in the activation dtype.
+/// `BillFlags.prices_request`): `bits` 0 = dense rows of `elem_bytes` each, or 4 or 8 = the engine's affine scheme, a
+/// packed buffer and a scale and a bias buffer per side, one pair every `affine_group` elements of `elem_bytes` each.
 pub const KvStore = struct {
     bits: u8 = 0,
     elem_bytes: u8 = 2,
 
-    /// The store at `Shape.kv_bits` (0 = the activation dtype, 32 = f32, 8 or 4 = affine).
-    pub fn atShapeBits(bits: u8) KvStore {
+    /// The store at `Shape.kv_bits` (0 = the activation dtype, 32 = f32, 8 or 4 = affine) for a pack whose activation
+    /// dtype is `act`: its elements, and an affine store's scales and biases, are that dtype's.
+    pub fn atShapeBits(bits: u8, act: DType) KvStore {
         return switch (bits) {
-            0, 16 => .{},
+            0, 16 => .{ .elem_bytes = actBytes(act) },
             32 => .{ .elem_bytes = 4 },
-            else => .{ .bits = bits },
+            else => .{ .bits = bits, .elem_bytes = actBytes(act) },
         };
     }
 };
@@ -76,7 +82,10 @@ test "kvLayerBytes: each of a layer's K and V buffers at MLX's allocation size, 
     try std.testing.expectEqual(@import("prefill.zig").kvBytesPerTokenAtBits(dense, 8), kvLayerRowBytes(8, 128, 128, .{ .bits = 8 }));
     try std.testing.expectEqual(@import("prefill.zig").kvBytesPerTokenAtBits(dense, 4), kvLayerRowBytes(8, 128, 128, .{ .bits = 4 }));
     // MLA-shaped: keys 192 wide, values 128; f32.
-    try std.testing.expectEqual(@as(u64, mlxAllocBytes(100 * 192 * 4) + mlxAllocBytes(100 * 128 * 4)), kvLayerBytes(1, 192, 128, 100, .atShapeBits(32)));
+    try std.testing.expectEqual(@as(u64, mlxAllocBytes(100 * 192 * 4) + mlxAllocBytes(100 * 128 * 4)), kvLayerBytes(1, 192, 128, 100, .atShapeBits(32, .bf16)));
+    // An f32 pack's activation width is f32: twice a bf16 pack's rows, and f32 scales under an affine store.
+    try std.testing.expectEqual(2 * kvLayerRowBytes(8, 128, 128, .atShapeBits(0, .bf16)), kvLayerRowBytes(8, 128, 128, .atShapeBits(0, .f32)));
+    try std.testing.expectEqual(@as(u64, 2 * (1024 + 2 * 16 * 4)), kvLayerRowBytes(8, 128, 128, .atShapeBits(8, .f32)));
     try std.testing.expectEqual(@as(u64, 0), kvLayerBytes(8, 128, 128, 0, .{}));
 }
 

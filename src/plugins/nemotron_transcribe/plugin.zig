@@ -13,7 +13,8 @@ const json = @import("../../sdk/config/json.zig");
 const nh = @import("../nemotron_h/plugin.zig");
 const nh_config = @import("../nemotron_h/config.zig");
 const sdk_bill = @import("../../sdk/bill/prefill.zig");
-const mlxAllocBytes = @import("../../sdk/bill/alloc.zig").mlxAllocBytes;
+const bill_alloc = @import("../../sdk/bill/alloc.zig");
+const mlxAllocBytes = bill_alloc.mlxAllocBytes;
 pub const config = @import("config.zig");
 const perception = @import("perception.zig");
 
@@ -52,9 +53,11 @@ fn bill(p: *const abi.Parsed, shape: *const abi.Shape, out: *abi.Bill) callconv(
     const m = c.mamba;
     const inner: u64 = @as(u64, m.heads) * m.head_dim;
     const scan: u64 = inner * m.state * 4;
-    const conv: u64 = @as(u64, m.kernel - 1) * (inner + 2 * @as(u64, m.groups) * m.state) * 2;
+    // The KV and the conv window hold the pack's activation dtype (amendment A4); the scan state is f32.
+    const act = p.shell.act_dtype;
+    const conv: u64 = @as(u64, m.kernel - 1) * (inner + 2 * @as(u64, m.groups) * m.state) * bill_alloc.actBytes(act);
     out.* = .{
-        .kv_per_token = sdk_bill.kvBytesPerTokenAtBits(attn * c.num_key_value_heads * c.head_dim * 2 * 2, if (shape.kv_bits == 0) 16 else shape.kv_bits),
+        .kv_per_token = attn * bill_alloc.kvLayerRowBytes(c.num_key_value_heads, c.head_dim, c.head_dim, .atShapeBits(shape.kv_bits, act)),
         .ssm_checkpoint = mamba * (mlxAllocBytes(scan) + mlxAllocBytes(conv)),
         .prefill_score_width = c.head_dim,
         .prefill_bytes = &prefillBytes,

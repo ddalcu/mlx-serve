@@ -475,7 +475,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         .head_dim = c.head_dim,
         .num_experts_per_tok = c.top_k,
         .moe_intermediate_size = c.moe_intermediate_size,
-        .act_dtype = .bf16,
+        .act_dtype = @import("../../sdk/config/json.zig").actDtype(root, cfg),
         .model_type = abi.Str.of(model_types[0]),
     };
     llama.readShell(cfg, root, s) catch return unsupported("a token id or the context out of range");
@@ -558,6 +558,8 @@ pub const fixture_text =
     \\"use_gate_bias":true,"loop_config":{"core_start":2,"core_end":6,"num_passes":3,"gate_rank":8,"is_varloop":false}}
 ;
 pub const fixture_config = "{\"model_type\":\"inkling2_loop\",\"eos_token_id\":2," ++ fixture_text ++ "}";
+/// The conformance fixture's config: its tensors are f32, so its activation dtype is (amendment A4).
+pub const fixture_config_f32 = "{\"model_type\":\"inkling2_loop\",\"eos_token_id\":2,\"torch_dtype\":\"float32\"," ++ fixture_text ++ "}";
 
 fn parseJson(json: []const u8, out: *abi.Parsed) abi.Verdict {
     const mem: fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = json }} };

@@ -321,7 +321,7 @@ pub fn trunkTensors(t: *sdk.tensors.Tensors, comptime root: []const u8, comptime
 }
 
 pub const fixture_trunk_json =
-    \\{"model_type":"nemotron_h","vocab_size":64,"hidden_size":64,"intermediate_size":128,"num_hidden_layers":4,
+    \\{"model_type":"nemotron_h","torch_dtype":"float32","vocab_size":64,"hidden_size":64,"intermediate_size":128,"num_hidden_layers":4,
     \\ "num_attention_heads":2,"num_key_value_heads":1,"head_dim":32,"max_position_embeddings":4096,
     \\ "layer_norm_epsilon":1e-5,"hybrid_override_pattern":"M*E-","mamba_num_heads":2,"mamba_head_dim":32,
     \\ "n_groups":1,"ssm_state_size":16,"conv_kernel":4,"n_routed_experts":4,"num_experts_per_tok":2,

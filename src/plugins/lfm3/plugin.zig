@@ -12,7 +12,8 @@ const block = @import("../../sdk/bases/block.zig");
 const run_mod = @import("../../sdk/bases/run.zig");
 const reader = @import("../../sdk/bases/reader.zig");
 const sdk_bill = @import("../../sdk/bill/prefill.zig");
-const mlxAllocBytes = @import("../../sdk/bill/alloc.zig").mlxAllocBytes;
+const bill_alloc = @import("../../sdk/bill/alloc.zig");
+const mlxAllocBytes = bill_alloc.mlxAllocBytes;
 pub const config = @import("config.zig");
 const vision = @import("vision.zig");
 const media = @import("media.zig");
@@ -73,10 +74,11 @@ fn bill(p: *const abi.Parsed, shape: *const abi.Shape, out: *abi.Bill) callconv(
         .conv => convs += 1,
         .full, .sliding => attn += 1,
     };
-    const dense = attn * c.num_key_value_heads * c.head_dim * 2 * 2;
+    // Every element is the pack's activation dtype (amendment A4), the KV's and the conv window's.
+    const act = p.shell.act_dtype;
     out.* = .{
-        .kv_per_token = sdk_bill.kvBytesPerTokenAtBits(dense, if (shape.kv_bits == 0) 16 else shape.kv_bits),
-        .ssm_checkpoint = convs * mlxAllocBytes((c.conv_kernel - 1) * c.hidden_size * 2),
+        .kv_per_token = attn * bill_alloc.kvLayerRowBytes(c.num_key_value_heads, c.head_dim, c.head_dim, .atShapeBits(shape.kv_bits, act)),
+        .ssm_checkpoint = convs * mlxAllocBytes((c.conv_kernel - 1) * c.hidden_size * bill_alloc.actBytes(act)),
         .prefill_score_width = c.head_dim,
         .prefill_bytes = &prefillBytes,
         .flags = .{ .prices_request = true },
@@ -307,7 +309,7 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
     }
     return .{ .files = try a.dupe(sdk.fixture.File, &.{
         .{ .name = "config.json", .bytes =
-        \\{"model_type":"lfm3","vocab_size":64,"hidden_size":64,"intermediate_size":96,"num_hidden_layers":3,
+        \\{"model_type":"lfm3","torch_dtype":"float32","vocab_size":64,"hidden_size":64,"intermediate_size":96,"num_hidden_layers":3,
         \\ "num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"max_position_embeddings":4096,"norm_eps":1e-5,
         \\ "conv_L_cache":7,"sliding_window":4,"layer_types":["conv","full_attention","sliding_attention"],"eos_token_id":2}
         },
@@ -323,6 +325,33 @@ test {
     _ = audio;
     _ = depth;
     _ = codec;
+}
+
+test "lfm3 bill: the pack's activation dtype sizes each KV and conv element: the tiny f32 pack at 4 bytes, bf16 at 2" {
+    const f32_cfg = @embedFile("fixtures/tiny/config.json");
+    const bf16_cfg = try std.mem.replaceOwned(u8, std.testing.allocator, f32_cfg, "\"dtype\": \"float32\"", "\"dtype\": \"bfloat16\"");
+    defer std.testing.allocator.free(bf16_cfg);
+    // Three attention layers of one 16-wide head, K and V; two conv layers of a 6-row, 32-wide window.
+    for ([_]struct { js: []const u8, elem: u64 }{ .{ .js = f32_cfg, .elem = 4 }, .{ .js = bf16_cfg, .elem = 2 } }) |case| {
+        const mem: sdk.fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = case.js }} };
+        const dir = mem.packDir();
+        var p: abi.Parsed = .{};
+        try std.testing.expect(config.parse(&dir, abi.Str.of(case.js), .{}, null, true, &p).isOk());
+        defer config.freeParsed(&p);
+        var got: abi.Bill = .{};
+        table.bill(&p, &.{ .context = 256 }, &got);
+        try std.testing.expectEqual(3 * 16 * 2 * case.elem, got.kv_per_token);
+        try std.testing.expectEqual(2 * 6 * 32 * case.elem, got.ssm_checkpoint);
+    }
+    // At 256 rows: what the served f32 slot holds (98,304 B), and half of it at bf16.
+    const mem: sdk.fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = f32_cfg }} };
+    const dir = mem.packDir();
+    var p: abi.Parsed = .{};
+    try std.testing.expect(config.parse(&dir, abi.Str.of(f32_cfg), .{}, null, true, &p).isOk());
+    defer config.freeParsed(&p);
+    var got: abi.Bill = .{};
+    table.bill(&p, &.{ .context = 256 }, &got);
+    try std.testing.expectEqual(@as(u64, 98_304), 256 * got.kv_per_token);
 }
 
 test "lfm3 bill: LFM3-1.7B prices 22,528 B of KV a token over its 11 attention layers and a 6-row conv window a conv layer" {

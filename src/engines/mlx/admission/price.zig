@@ -191,6 +191,8 @@ const Rates = struct {
     kv_shapes: [plugin_config.Binding.max_kv_shapes]plugin_config.Binding.KvLayers = @splat(.{}),
     kv_shape_count: usize = 0,
     store: alloc.KvStore = .{},
+    /// The pack's activation dtype (`Shell.act_dtype`, amendment A4): the element of a dense row and of the scales.
+    act: abi.DType = .bf16,
 
     fn kvLayers(r: *const Rates) []const plugin_config.Binding.KvLayers {
         return r.kv_shapes[0..r.kv_shape_count];
@@ -199,7 +201,7 @@ const Rates = struct {
     /// The store layers of geometry `k` hold at this width: the activation dtype at every width for a layer that names
     /// `LayerCache.activation_width`.
     fn storeOf(r: *const Rates, k: plugin_config.Binding.KvLayers) alloc.KvStore {
-        return if (k.activation) .{} else r.store;
+        return if (k.activation) .atShapeBits(0, r.act) else r.store;
     }
 
     fn shape(r: Rates, p: u64) abi.Shape {
@@ -296,7 +298,7 @@ fn ratesOf(config: *const ModelConfig, kv_bits: u64, kind: abi.StreamKind, reser
     const b = config.plugin.?;
     const t = b.billTerms();
     const bits = shapeBits(kv_bits);
-    var r: Rates = .{ .b = b, .bits = bits, .kind = kind, .reserved = reserved, .kv_per_token = t.kv_per_token, .ring_row = t.ring_row_bytes, .sliding_layers = @max(t.sliding_layers, 1), .full_layers = @max(t.full_layers, 1), .prefill = t.prefill_bytes, .decode = t.decode_bytes, .groups = t.row_groups, .group_count = t.row_group_count, .kv_shapes = t.kv_shapes, .kv_shape_count = t.kv_shape_count, .store = .atShapeBits(bits) };
+    var r: Rates = .{ .b = b, .bits = bits, .kind = kind, .reserved = reserved, .kv_per_token = t.kv_per_token, .ring_row = t.ring_row_bytes, .sliding_layers = @max(t.sliding_layers, 1), .full_layers = @max(t.full_layers, 1), .prefill = t.prefill_bytes, .decode = t.decode_bytes, .groups = t.row_groups, .group_count = t.row_group_count, .kv_shapes = t.kv_shapes, .kv_shape_count = t.kv_shape_count, .store = .atShapeBits(bits, b.parsed.shell.act_dtype), .act = b.parsed.shell.act_dtype };
     if (r.bits != 0 or kind != .gpu or reserved != 0) {
         // The rates at this width, kind and reservation are the plugin's own: the engine never rescales one.
         var bill: abi.Bill = .{};

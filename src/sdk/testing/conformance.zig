@@ -531,8 +531,8 @@ fn pricePass(a: Allocator, pack: *Loaded, layout: ?[]const model_abi.LayerCache,
         const h = heldKv(&cache, layout, n_layers, ring);
         var gap = true;
         // Each K and V buffer at MLX's allocation size on both sides: this cache keeps exactly `pos` rows a layer.
-        const full_price = layerBuffersAt(bill, layout, ring > 0, false, pos);
-        const ring_price = layerBuffersAt(bill, layout, ring > 0, true, pos);
+        const full_price = layerBuffersAt(bill, p.shell.act_dtype, layout, ring > 0, false, pos);
+        const ring_price = layerBuffersAt(bill, p.shell.act_dtype, layout, ring > 0, true, pos);
         if (h.full != full_price) {
             priceGap(name, "full-attention KV is not the layout's buffers at its rows (kv_per_token)", pos, h.full, full_price);
         } else if (h.ring != ring_price) {
@@ -598,7 +598,8 @@ fn expectLayoutRates(pack: *Loaded, layout: ?[]const model_abi.LayerCache) !void
             if (l.kv_source >= 0 or (l.kind != .full and l.kind != .sliding) or l.kv_heads == 0) continue;
             if (l.k_dim == 0) return fail(name, "an attention layer of a priced plugin's cache layout names kv_heads but no k_dim", .{});
             // A layer at the activation dtype whatever the width (`activation_width`) counts so at every width.
-            const row = kit_alloc.kvLayerRowBytes(l.kv_heads, l.k_dim, l.v_dim, if (l.activation_width) .{} else .atShapeBits(x.bits));
+            const act = pack.parsed.shell.act_dtype;
+            const row = kit_alloc.kvLayerRowBytes(l.kv_heads, l.k_dim, l.v_dim, .atShapeBits(if (l.activation_width) 0 else x.bits, act));
             if (l.kind == .sliding and rings) ring += row else full += row;
         }
         if (full != b.kv_per_token) {
@@ -633,24 +634,24 @@ fn checkpointCopyPeak(pack: *Loaded, cache: *const test_cache.TestCache) !u64 {
 /// The test-only reply headroom past the prompt the aux phases reserve, so a short reply passes it.
 const aux_reply_rows: u64 = 256;
 
-/// The store the price check's Bill (`Shape.kv_bits` 0) prices: the activation dtype, or f32 for a plugin that
-/// declares f32 alone.
-fn checkStore(b: model_abi.Bill) kit_alloc.KvStore {
+/// The store the price check's Bill (`Shape.kv_bits` 0) prices: the pack's activation dtype `act`, or f32 for a
+/// plugin that declares f32 alone.
+fn checkStore(b: model_abi.Bill, act: model_abi.DType) kit_alloc.KvStore {
     const w = b.kvWidths();
-    return if (w.f32 and !w.activation) .atShapeBits(32) else .{};
+    return .atShapeBits(if (w.f32 and !w.activation) 32 else 0, act);
 }
 
 /// The full layers' KV buffers (`ring` false) or the ring layers' (`ring` true, with `rings` on) at `rows` rows, as the
 /// price counts them: each own-KV layer of `layout` at MLX's allocation size (`kit.bill.kvLayerBytes`), and any part of
 /// the rate (`kv_per_token`, `fixed_slot_bytes`) the layout does not name at the rate.
-fn layerBuffersAt(b: model_abi.Bill, layout: ?[]const model_abi.LayerCache, rings: bool, ring: bool, rows: u64) u64 {
-    const store = checkStore(b);
+fn layerBuffersAt(b: model_abi.Bill, act: model_abi.DType, layout: ?[]const model_abi.LayerCache, rings: bool, ring: bool, rows: u64) u64 {
+    const store = checkStore(b, act);
     var bytes: u64 = 0;
     var rate: u64 = 0;
     if (layout) |ls| for (ls) |l| {
         if (l.kv_source >= 0 or (l.kind != .full and l.kind != .sliding)) continue;
         if ((l.kind == .sliding and rings) != ring) continue;
-        const at: kit_alloc.KvStore = if (l.activation_width) .{} else store;
+        const at: kit_alloc.KvStore = if (l.activation_width) .atShapeBits(0, act) else store;
         bytes +|= kit_alloc.kvLayerBytes(l.kv_heads, l.k_dim, l.v_dim, rows, at);
         rate +|= kit_alloc.kvLayerRowBytes(l.kv_heads, l.k_dim, l.v_dim, at);
     };
@@ -658,8 +659,8 @@ fn layerBuffersAt(b: model_abi.Bill, layout: ?[]const model_abi.LayerCache, ring
     return bytes +| rows *| (named -| rate);
 }
 
-fn kvBuffersAt(b: model_abi.Bill, layout: ?[]const model_abi.LayerCache, rings: bool, rows: u64) u64 {
-    return layerBuffersAt(b, layout, rings, false, rows);
+fn kvBuffersAt(b: model_abi.Bill, act: model_abi.DType, layout: ?[]const model_abi.LayerCache, rings: bool, rows: u64) u64 {
+    return layerBuffersAt(b, act, layout, rings, false, rows);
 }
 
 /// Group `g`'s stores at `rows` rows each, one buffer a store at MLX's allocation size.
@@ -670,9 +671,9 @@ fn storesAt(g: model_abi.RowGroup, rows: u64) u64 {
 
 /// Bytes a priced plugin keeps for `tokens` reserved rows: its KV buffers at `KVCache.capacityFor` rows and each row
 /// group's stores, each buffer at MLX's allocation size.
-fn reservedKvBytes(b: model_abi.Bill, layout: ?[]const model_abi.LayerCache, rings: bool, tokens: u64) u64 {
+fn reservedKvBytes(b: model_abi.Bill, act: model_abi.DType, layout: ?[]const model_abi.LayerCache, rings: bool, tokens: u64) u64 {
     const rows: u64 = KVCache.capacityFor(@intCast(tokens), @intCast(tokens), 0, @intCast(tokens));
-    var bytes = kvBuffersAt(b, layout, rings, rows);
+    var bytes = kvBuffersAt(b, act, layout, rings, rows);
     for (b.rowGroups()) |g| {
         const want = (tokens + g.ratio - 1) / @max(g.ratio, 1);
         bytes +|= storesAt(g, KVCache.capacityFor(@intCast(want), @intCast(want), 0, @intCast(want)));
@@ -685,7 +686,7 @@ fn reservedKvBytes(b: model_abi.Bill, layout: ?[]const model_abi.LayerCache, rin
 fn snapshotPrice(pack: *Loaded, layout: ?[]const model_abi.LayerCache, seq: u64) u64 {
     var b: model_abi.Bill = .{};
     pack.table.bill(&pack.parsed, &.{ .context = seq, .stream_kind = pack.kind }, &b);
-    var bytes = kvBuffersAt(b, layout, pack.parsed.cache.sliding_ring > 0, seq) +| b.ssm_checkpoint;
+    var bytes = kvBuffersAt(b, pack.parsed.shell.act_dtype, layout, pack.parsed.cache.sliding_ring > 0, seq) +| b.ssm_checkpoint;
     for (b.rowGroups()) |g| bytes +|= storesAt(g, (seq + g.ratio - 1) / @max(g.ratio, 1));
     return bytes;
 }
@@ -735,7 +736,7 @@ fn expectAuxPrice(a: Allocator, pack: *Loaded, b0: model_abi.Bill, layout: ?[]co
     const r0 = Rise.begin(pack.stream);
     try expectOk(name, "AuxHooks.reserve at the prompt and a short reply", hooks.reserve(m, 0, reserved));
     const reserve_peak = r0.peak(pack.stream);
-    const reserve_price = reservedKvBytes(b0, layout, rings, reserved);
+    const reserve_price = reservedKvBytes(b0, p.shell.act_dtype, layout, rings, reserved);
     if (reserve_peak > reserve_price) {
         priceGap(name, "AuxHooks.reserve allocates more than the KV of its rows", reserved, reserve_peak, reserve_price);
         return error.Conformance;
@@ -780,7 +781,7 @@ fn expectAuxPrice(a: Allocator, pack: *Loaded, b0: model_abi.Bill, layout: ?[]co
             try expectOk(name, "AuxHooks.reserve of a grow past the reservation", hooks.reserve(m, 0, next));
             const grow_peak = rg.peak(pack.stream);
             // The new rows and one old store beside them.
-            const grow_price = reservedKvBytes(b0, layout, rings, next) -| reservedKvBytes(b0, layout, rings, cap) +| reservedKvBytes(b0, layout, rings, cap) / @max(p.shell.num_hidden_layers, 1);
+            const grow_price = reservedKvBytes(b0, p.shell.act_dtype, layout, rings, next) -| reservedKvBytes(b0, p.shell.act_dtype, layout, rings, cap) +| reservedKvBytes(b0, p.shell.act_dtype, layout, rings, cap) / @max(p.shell.num_hidden_layers, 1);
             if (grow_peak > grow_price) {
                 priceGap(name, "a grow past the reservation allocates more than its new rows and one old store", next, grow_peak, grow_price);
                 return error.Conformance;

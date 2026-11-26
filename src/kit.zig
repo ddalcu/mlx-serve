@@ -20,6 +20,9 @@ pub const host = @import("sdk/host.zig");
 pub const dylib = @import("sdk/dylib.zig");
 /// `generation_config.json` into `Shell.gen`.
 pub const generation = @import("sdk/config/generation.zig");
+/// A config.json read the way the engine reads it: fields, the quant block, the eos ids and the pack's activation dtype
+/// (`actDtype`, amendment A4).
+pub const json = @import("sdk/config/json.zig");
 /// WAV encoding for audio backends.
 pub const wav = @import("sdk/media/wav.zig");
 /// The Neural Engine's MIL builder: its text and weight blob are what `Host.ane().program_create` compiles.
@@ -76,6 +79,9 @@ pub const bill = struct {
     /// A layer's own K and V buffers at a capacity, and the rate a row adds to them, from the layout's geometry.
     pub const kvLayerBytes = alloc.kvLayerBytes;
     pub const kvLayerRowBytes = alloc.kvLayerRowBytes;
+    /// The KV store at a width for a pack's activation dtype, and that dtype's element bytes (amendment A4).
+    pub const KvStore = alloc.KvStore;
+    pub const actBytes = alloc.actBytes;
     /// A load's resident bytes from its pack's safetensors headers, each kept tensor at MLX's allocation size: what a
     /// plugin's `WeightHooks.resident_bytes_on` builds on (`readPackHeaders`, `residentTensorBytes`).
     pub const resident = @import("sdk/bill/resident.zig");
