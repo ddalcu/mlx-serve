@@ -181,6 +181,16 @@ pub fn effectivePrefillChunk(head_dim: u32, n_heads: u32, total_ctx: usize, slid
     return boundedPrefillChunk(base, head_dim, n_heads, total_ctx, sliding_band_arch, is_moe, long_ctx_gated);
 }
 
+/// The width a prompt of `total_ctx` keys forwards at for `cfg`, `pinned` the load pin or the request's chosen width
+/// (0 = none). A priced plugin that declares its width (`Bill.prefill_chunk`, amendment A5) runs it verbatim, never
+/// wider (admission already stepped it down where its price did not fit); any other model narrows by the engine's rule
+/// (`effectivePrefillChunk`, `cappedPrefillChunk`). The one decider the forward, admission and the price read.
+pub fn servedPrefillChunk(cfg: *const model_mod.ModelConfig, total_ctx: usize, pinned: usize) usize {
+    const declared: usize = cfg.declaredPrefillChunk();
+    if (declared > 0) return if (pinned > 0) @min(pinned, declared) else declared;
+    return cfg.cappedPrefillChunk(effectivePrefillChunk(cfg.prefillScoreHeadDim(), cfg.num_attention_heads, total_ctx, cfg.has_sliding_window, cfg.isMoe(), cfg.longCtxGated(), pinned));
+}
+
 /// A prefill width under the decode share's cap (0 = no cap).
 pub fn decodeShareCapped(width: usize, cap: usize) usize {
     return if (cap == 0) width else @min(width, cap);

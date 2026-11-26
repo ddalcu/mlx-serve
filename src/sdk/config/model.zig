@@ -1078,6 +1078,13 @@ pub const ModelConfig = struct {
         return b.billTerms().prices();
     }
 
+    /// The prompt chunk width a priced plugin serves at (`Bill.prefill_chunk`, amendment A5); 0 = the engine's rule.
+    pub fn declaredPrefillChunk(self: *const ModelConfig) u32 {
+        const b = self.plugin orelse return 0;
+        const t = b.billTerms();
+        return if (t.prices()) t.prefill_chunk else 0;
+    }
+
     /// Dense bytes of ONE row across every ring layer (0 off `slidingRing`).
     pub fn slidingRowBytes(self: *const ModelConfig) u64 {
         if (std.debug.runtime_safety and self.pricesRequest()) @panic("a generic per-token accessor asked on a priced config");

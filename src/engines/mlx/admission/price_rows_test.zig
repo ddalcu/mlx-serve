@@ -30,6 +30,8 @@ const Fx = struct {
     verify_ws: u64 = 0,
     /// The first `sliding` layers are sliding, the rest full.
     sliding: u32 = 0,
+    /// `Bill.prefill_chunk`: the width the plugin serves at (0 = the engine's rule).
+    chunk: u32 = 0,
 };
 
 fn fxOf(p: *const abi.Parsed) *const Fx {
@@ -42,6 +44,7 @@ fn bill(p: *const abi.Parsed, shape: *const abi.Shape, out: *abi.Bill) callconv(
         .kv_per_token = if (shape.kv_bits == 8) f.kv8 else f.kv,
         .fixed_slot_bytes = f.ring,
         .ssm_checkpoint = f.state,
+        .prefill_chunk = f.chunk,
         .prefill_bytes = if (f.ws > 0) &prefill else null,
         // `BillFlags.prices_request`, bit 5 of the flag word.
         .flags = @bitCast(@as(u32, 1 << 5)),
@@ -156,6 +159,16 @@ fn expectNear(want: u64, got: u64) !void {
     }
 }
 
+/// The engine's write-input term (`Price.write_inputs`) for the fixture's 8 layers of one bf16 head whose rate is
+/// `kv`, a forward of `fwd` rows, and `bits` (0 = dense) for the store.
+fn writeInputs(kv: u64, fwd: u64, bits: u8) u64 {
+    const kit = @import("../../../sdk/bill/alloc.zig");
+    const dim = kv / 32;
+    var per = kit.kvLayerBytes(1, dim, dim, fwd, .{});
+    if (bits != 0) per += kit.kvLayerBytes(1, dim, dim, fwd, .{ .bits = bits });
+    return 8 * per;
+}
+
 const seq_256k: u64 = 262_144;
 const reply_1k: u32 = 1024;
 
@@ -174,7 +187,8 @@ test "price: a priced plugin's kv_per_token, not the shell's generic width, pric
     var b: Rig = undefined;
     b.init(.{ .kv = 33_792 }, .{});
     const d = b.need(seq_256k, reply_1k, 16, 512, .{}) -| a.need(seq_256k, reply_1k, 16, 512, .{});
-    try expectNear(reservedCap(seq_256k, reply_1k, 512) * 33_792 * 5 / 4, d);
+    // The KV rows, and the write inputs a forward of 512 rows leaves alive (none on the fixture without KV).
+    try expectNear((reservedCap(seq_256k, reply_1k, 512) * 33_792 + writeInputs(33_792, 512, 0)) * 5 / 4, d);
 }
 
 test "price: the slot's live state is one ssm_checkpoint copy" {
@@ -231,7 +245,7 @@ test "price: the decode-time copies at the verify rows are priced, the larger of
     b.init(.{ .kv = 1024, .ws = gb, .verify_ws = 2 * gb }, .{});
     // The decode class (2 GiB at the verify rows) passes the prompt class (1 GiB and the runtime floor): the price holds
     // the larger.
-    try expectNear((2 * gb - gb - bills.PREFILL_RUNTIME_FLOOR_BYTES) * 5 / 4, b.need(seq_256k, reply_1k, 16, 512, .{}) -| a.need(seq_256k, reply_1k, 16, 512, .{}));
+    try expectNear((2 * gb - gb - bills.PREFILL_RUNTIME_FLOOR_BYTES - writeInputs(1024, 512, 0)) * 5 / 4, b.need(seq_256k, reply_1k, 16, 512, .{}) -| a.need(seq_256k, reply_1k, 16, 512, .{}));
 }
 
 test "price: the shell's generic MoE and dequant widths do not move a priced request" {
@@ -271,8 +285,9 @@ test "price: the load-time chunk pin's reserve is the price's transient terms" {
     a.init(.{ .kv = 33_792, .ws = gb }, .{});
     var b: Rig = undefined;
     b.init(.{ .kv = 33_792, .ws = gb }, .{ .top_k = 16, .moe_intermediate = 4096 });
-    // The working set and the runtime floor, at the 5/4 margin: no KV, no generic envelope over the shell.
-    try expectNear((gb + bills.PREFILL_RUNTIME_FLOOR_BYTES) * 5 / 4, bills.prefillTransientReserve(&a.cfg, 16, 4096));
+    // The working set, the runtime floor and the write inputs of a 4,096-row forward, at the 5/4 margin: no KV, no
+    // generic envelope over the shell.
+    try expectNear((gb + bills.PREFILL_RUNTIME_FLOOR_BYTES + writeInputs(33_792, 4096, 0)) * 5 / 4, bills.prefillTransientReserve(&a.cfg, 16, 4096));
     try testing.expectEqual(bills.prefillTransientReserve(&a.cfg, 16, 4096), bills.prefillTransientReserve(&b.cfg, 16, 4096));
 }
 
@@ -309,7 +324,8 @@ test "price: a quantized cache is priced from the layout at the engine's affine 
     // Each scale and bias buffer is 547.2 pages at this capacity, so 548: the rate alone under-prices it.
     const want = 8 * alloc.kvLayerBytes(1, 1056, 1056, cap, q8);
     try testing.expect(want > cap * b.fx.kv8);
-    try expectNear(want * 5 / 4, b.need(seq_256k, reply_1k, 8, 512, .{}) -| a.need(seq_256k, reply_1k, 8, 512, .{}));
+    // And the write inputs: the bf16 rows and the quantized rows of a 512-row forward.
+    try expectNear((want + writeInputs(33_792, 512, 8)) * 5 / 4, b.need(seq_256k, reply_1k, 8, 512, .{}) -| a.need(seq_256k, reply_1k, 8, 512, .{}));
 }
 
 test "price: the per-request ladder prices each rung with the price" {
@@ -350,4 +366,44 @@ test "price: the auto-context sizer never advertises a prompt whose price passes
     // KV and the runtime floor are the fixture's whole price.
     const price = (reservedCap(ctx, 1, 512) * 65_536 + bills.PREFILL_RUNTIME_FLOOR_BYTES) * 5 / 4;
     try testing.expect(price <= 20 * gb);
+}
+
+test "price: a declared chunk width is served whenever its price fits, stepped down only when it does not, never above" {
+    const q = Quiet.on(false);
+    defer q.off();
+    var r: Rig = undefined;
+    r.init(.{ .kv = 1024, .ws = gb, .chunk = 2048 }, .{});
+    const seq: u64 = 100_000;
+    const at2048 = r.need(seq, reply_1k, 16, 2048, .{});
+    const at1024 = r.need(seq, reply_1k, 16, 1024, .{});
+    try testing.expect(at1024 < at2048);
+    // Fits at the declared width: that width, not a wider rung however much room there is.
+    try testing.expectEqual(@as(u32, 2048), admission_chunk.chooseRequestPrefillChunk(&r.cfg, seq, reply_1k, 16, at2048, 512, 0, .{}));
+    try testing.expectEqual(@as(u32, 2048), admission_chunk.chooseRequestPrefillChunk(&r.cfg, seq, reply_1k, 16, 1 << 50, 512, 0, .{}));
+    // One byte short at 2048: the widest rung below it that fits.
+    try testing.expectEqual(@as(u32, 1024), admission_chunk.chooseRequestPrefillChunk(&r.cfg, seq, reply_1k, 16, at2048 - 1, 512, 0, .{}));
+    try testing.expect(at1024 <= at2048 - 1);
+    // An operator's width never raises it.
+    try testing.expectEqual(@as(u32, 2048), admission_chunk.chooseRequestPrefillChunk(&r.cfg, seq, reply_1k, 16, 1 << 50, 512, 8192, .{}));
+    // The forward runs the chosen width verbatim.
+    try testing.expectEqual(@as(usize, 2048), @import("../generate/prefill_chunk.zig").servedPrefillChunk(&r.cfg, seq, 2048));
+}
+
+test "price: the load pin takes a declared width without the quarter-of-remaining cap, and steps down only when it does not fit" {
+    const q = Quiet.on(false);
+    defer q.off();
+    var r: Rig = undefined;
+    r.init(.{ .kv = 1024, .ws = gb, .chunk = 2048 }, .{});
+    const reserve2048 = bills.prefillTransientReserve(&r.cfg, 16, 2048);
+    const reserve1024 = bills.prefillTransientReserve(&r.cfg, 16, 1024);
+    try testing.expect(reserve1024 < reserve2048);
+    // Room for the declared width, though far more than a quarter of it: the declared width.
+    try testing.expectEqual(@as(u32, 2048), admission_chunk.resolvePrefillChunk(&r.cfg, 16, reserve2048, 0, 0, 0));
+    try testing.expectEqual(@as(u32, 1024), admission_chunk.resolvePrefillChunk(&r.cfg, 16, reserve2048 - 1, 0, 0, 0));
+    // Without a declared width the engine's rule holds: a quarter of the room caps the reserve.
+    var plain: Rig = undefined;
+    plain.init(.{ .kv = 1024, .ws = gb }, .{});
+    const got = admission_chunk.resolvePrefillChunk(&plain.cfg, 16, reserve2048, 0, 0, 0);
+    try testing.expect(bills.prefillTransientReserve(&plain.cfg, 16, got) <= reserve2048 / 4 or got == admission_chunk.PREFILL_CHUNK_LADDER[admission_chunk.PREFILL_CHUNK_LADDER.len - 1]);
+    try testing.expect(got < 2048);
 }

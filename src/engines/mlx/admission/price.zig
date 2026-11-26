@@ -135,6 +135,10 @@ pub const Price = struct {
     floor: u64 = sdk_bill.PREFILL_RUNTIME_FLOOR_BYTES,
     /// A checked-out restore's buffers beside their replacement until the first forward evaluates.
     warm_grow: u64 = 0,
+    /// What each cache keeps alive after an evaluated write until the next (amendment A5): one chunk of the write's
+    /// input K and V rows at the activation dtype, and the quantized rows under an affine store, per layer. Decode
+    /// writes shrink it to a row, so it ends at decode start.
+    write_inputs: u64 = 0,
     // Prompt and decode: one sliding layer's old ring while `growAhead` regrows the rings a layer at a time.
     ring_old: u64 = 0,
     // Decode: from admission to the slot's finish.
@@ -150,7 +154,7 @@ pub const Price = struct {
     }
 
     pub fn promptClass(p: Price) u64 {
-        return p.prompt_ws +| p.floor +| p.warm_grow +| p.ring_old;
+        return p.prompt_ws +| p.floor +| p.warm_grow +| p.ring_old +| p.write_inputs;
     }
 
     pub fn decodeClass(p: Price) u64 {
@@ -253,6 +257,20 @@ const Rates = struct {
     /// The ring layers' KV buffers at `cap` ring rows.
     fn ringAt(r: Rates, cap: u64) u64 {
         return r.buffersAt(true, cap);
+    }
+
+    /// What the layout's own-KV layers keep alive after an evaluated write of `fwd` rows: the input K and V rows the
+    /// plugin appended, at the served dense store's element (an f32 store takes f32 rows) or, for an affine store, at
+    /// the activation dtype beside the quantized rows; each buffer at MLX's allocation size.
+    fn writeInputs(r: Rates, fwd: u64) u64 {
+        var sum: u64 = 0;
+        for (r.kvLayers()) |k| {
+            const st = r.storeOf(k);
+            var per: u64 = alloc.kvLayerBytes(k.heads, k.k_dim, k.v_dim, fwd, if (st.bits == 0) st else .atShapeBits(0, r.act));
+            if (st.bits != 0) per +|= alloc.kvLayerBytes(k.heads, k.k_dim, k.v_dim, fwd, st);
+            sum +|= @as(u64, k.layers) *| per;
+        }
+        return sum;
     }
 
     /// One layer's KV buffers at `cap` rows, the largest of the full layers (`ring` false) or the ring layers: the old
@@ -444,6 +462,7 @@ pub fn requestPrice(config: *const ModelConfig, r: Request) Price {
     if (keepsSnapshot(config)) p.snapshot = snapshotBytes(t, r.seq);
     p.drafter = (r.seq +| @min(r.max_tokens, KVCache.RESERVE_GEN_HEADROOM)) *| config.drafter_ctx_bytes_per_token;
     p.prompt_ws = t.promptSet(r.seq, fwd);
+    p.write_inputs = t.writeInputs(fwd);
     if (r.checkout_capacity > 0 and r.checkout_capacity < cap) p.warm_grow = t.kvAt(r.checkout_capacity);
     // A plugin that keeps its own decode state copies nothing of the engine's cache at a verify: its copies are its
     // decode working set.
@@ -586,15 +605,7 @@ pub fn embedJobBytes(config: *const ModelConfig, rows: u64) u64 {
 /// (`boundedPrefillChunk`). A model that forms no score sheet keeps the base chunk; a priced config takes no cap keyed
 /// by its name (`prefillChunkMax`).
 pub fn promptChunkAt(config: *const ModelConfig, seq: u64) u32 {
-    return @intCast(config.cappedPrefillChunk(prefill_plan.effectivePrefillChunk(
-        config.prefillScoreHeadDim(),
-        config.num_attention_heads,
-        @intCast(seq),
-        config.has_sliding_window,
-        config.isMoe(),
-        config.longCtxGated(),
-        config.pinned_prefill_chunk,
-    )));
+    return @intCast(prefill_plan.servedPrefillChunk(config, @intCast(seq), config.pinned_prefill_chunk));
 }
 
 /// The kv bits a cache scheme stores at (16 = dense).
@@ -605,6 +616,26 @@ pub fn kvBitsOf(scheme: KVQuantConfig) u64 {
 // ── tests ──
 
 const testing = std.testing;
+
+test "writeInputs: dense inputs at the served store's element (f32 rows into an f32 store), affine at the activation dtype beside the codes" {
+    var r: Rates = .{ .b = undefined, .bits = 32, .kind = .gpu, .reserved = 0, .kv_per_token = 0, .ring_row = 0, .sliding_layers = 1, .full_layers = 1, .prefill = null, .decode = null, .act = .bf16 };
+    r.kv_shapes[0] = .{ .heads = 8, .k_dim = 128, .v_dim = 128, .ring = false, .activation = false, .layers = 2 };
+    r.kv_shape_count = 1;
+    // A bf16 pack served at f32: the plugin appends f32 rows, 8 x 128 x 4 B a side.
+    r.store = .atShapeBits(32, .bf16);
+    try testing.expectEqual(2 * alloc.kvLayerBytes(8, 128, 128, 2048, .{ .elem_bytes = 4 }), r.writeInputs(2048));
+    try testing.expectEqual(@as(u64, 2 * 2 * 2048 * 8 * 128 * 4), r.writeInputs(2048));
+    // Served at the activation dtype: bf16 rows.
+    r.store = .atShapeBits(0, .bf16);
+    try testing.expectEqual(@as(u64, 2 * 2 * 2048 * 8 * 128 * 2), r.writeInputs(2048));
+    // Affine 8-bit: the bf16 rows the quantizer read, and the codes, scales and biases it wrote.
+    r.store = .atShapeBits(8, .bf16);
+    try testing.expectEqual(2 * (alloc.kvLayerBytes(8, 128, 128, 2048, .{}) + alloc.kvLayerBytes(8, 128, 128, 2048, .{ .bits = 8 })), r.writeInputs(2048));
+    // A layer marked activation_width keeps activation-dtype rows whatever the store.
+    r.store = .atShapeBits(32, .bf16);
+    r.kv_shapes[0].activation = true;
+    try testing.expectEqual(@as(u64, 2 * 2 * 2048 * 8 * 128 * 2), r.writeInputs(2048));
+}
 
 test "ringRows: a ring regrows to a fresh buffer of its size once its rows pass it, the old one beside it" {
     // 2,560 kept rows written 4,096 at a time: 4,096, then 2,560 + 4,096 = 6,656, then a fresh 6,656 each chunk.

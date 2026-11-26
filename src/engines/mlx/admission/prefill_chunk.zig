@@ -136,6 +136,16 @@ pub fn resolvePrefillChunk(
     ctx_kv_bytes: u64,
     hot_cache_ask: u64,
 ) u32 {
+    // A priced plugin that declares its width: that width whenever its prompt reserve fits what the weights and the
+    // pinned context leave, else the widest rung below it that does; no quarter-of-remaining cap (amendment A5).
+    if (config.declaredPrefillChunk() > 0) {
+        const room: u64 = (ceiling -| active_mem) -| ctx_kv_bytes;
+        return declaredWidthThatFits(config, room, struct {
+            fn cost(c: *const model_mod.ModelConfig, w: u64, bits: u64) u64 {
+                return prefillTransientReserve(c, bits, w);
+            }
+        }.cost, kv_bits);
+    }
     const cap: u64 = prefillChunkCap(config, ceiling, active_mem, ctx_kv_bytes, hot_cache_ask);
     for (PREFILL_CHUNK_LADDER) |chunk| {
         if (chunk == generate_mod.WIDE_PREFILL_CHUNK and config.prefillScoreHeadDim() != 0) continue;
@@ -146,6 +156,18 @@ pub fn resolvePrefillChunk(
     // rung: it is the smallest bill this box can be asked for, and returning 0
     // would read as "not pinned" and hand the forward the launch width.
     return PREFILL_CHUNK_LADDER[PREFILL_CHUNK_LADDER.len - 1];
+}
+
+/// A declared width's step-down (amendment A5): the declared width when `cost` at it fits `room`, else the widest ladder
+/// rung below it that fits, else the narrowest rung; never wider than the declared width.
+fn declaredWidthThatFits(config: *const model_mod.ModelConfig, room: u64, comptime cost: fn (*const model_mod.ModelConfig, u64, u64) u64, kv_bits: u64) u32 {
+    const declared: u32 = config.declaredPrefillChunk();
+    if (cost(config, declared, kv_bits) <= room) return declared;
+    for (PREFILL_CHUNK_LADDER) |rung| {
+        if (rung >= declared) continue;
+        if (cost(config, rung, kv_bits) <= room) return rung;
+    }
+    return @min(declared, PREFILL_CHUNK_LADDER[PREFILL_CHUNK_LADDER.len - 1]);
 }
 
 /// The width `--prefill-chunk` asked for, or 0. The bill must let it outrank the pin as the
@@ -283,6 +305,8 @@ pub var per_request_chunk_override: ?bool = null;
 
 /// The arch capability; the override is a test seam.
 pub fn perRequestPrefillChunkEnabled(config: *const model_mod.ModelConfig) bool {
+    // A declared width is chosen per request: it steps down only where this request's price does not fit.
+    if (config.declaredPrefillChunk() > 0) return per_request_chunk_override orelse true;
     if (!config.perRequestPrefillChunk()) return false;
     return per_request_chunk_override orelse true;
 }
@@ -303,7 +327,17 @@ pub fn chooseRequestPrefillChunk(
 ) u32 {
     // The arch gate first: an ungated arch's answer is the load-time pin, as before.
     if (!perRequestPrefillChunkEnabled(config)) return load_time_pin;
-    if (chunk_override > 0) return chunk_override;
+    const declared = config.declaredPrefillChunk();
+    if (chunk_override > 0) return if (declared > 0) @min(chunk_override, declared) else chunk_override;
+    if (declared > 0) {
+        // The declared width whenever this request's price at it fits, verbatim; else the widest rung below it.
+        if (prefillNeededAtChunk(config, seq, max_tokens, kv_bits, declared, warm) <= available) return declared;
+        for (PREFILL_CHUNK_LADDER) |rung| {
+            if (rung >= declared) continue;
+            if (prefillNeededAtChunk(config, seq, max_tokens, kv_bits, rung, warm) <= available) return rung;
+        }
+        return @min(declared, PREFILL_CHUNK_LADDER[PREFILL_CHUNK_LADDER.len - 1]);
+    }
     for (PREFILL_CHUNK_LADDER) |rung| {
         const width: u64 = rungWidth(config, seq, rung, config.longCtxGated());
         const bill = prefillNeededAtChunk(config, seq, max_tokens, kv_bits, width, warm);
@@ -349,7 +383,8 @@ pub fn requestPrefillChunkNow(
 ) u32 {
     const pin: u32 = config.pinned_prefill_chunk;
     const explicit: u32 = explicitPrefillChunk();
-    if (explicit > 0) return @intCast(config.cappedPrefillChunk(explicit));
+    // An operator's width outranks the engine's rule, never a declared width's ceiling.
+    if (explicit > 0) return if (config.declaredPrefillChunk() > 0) @min(explicit, config.declaredPrefillChunk()) else @intCast(config.cappedPrefillChunk(explicit));
     if (!perRequestPrefillChunkEnabled(config)) return pin;
 
     const seq: u64 = @intCast(prompt_len);
@@ -375,6 +410,8 @@ pub var adaptive_chunk_override: ?bool = null;
 
 /// The per-chunk adaptive width: subordinate to the per-request gate, plus "no operator pinned a width".
 pub fn adaptivePrefillChunkEnabled(config: *const model_mod.ModelConfig) bool {
+    // A declared width keeps its chunk boundaries: no widening between chunks.
+    if (config.declaredPrefillChunk() > 0) return false;
     // Arch first: the cheapest and most selective, and this runs once per chunk boundary.
     if (!config.perRequestPrefillChunk()) return false;
     if (explicitPrefillChunk() > 0) return false;

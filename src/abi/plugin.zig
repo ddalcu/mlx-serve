@@ -452,6 +452,26 @@ pub const Bill = extern struct {
     /// With `prices_request`: the KV widths the plugin's forward stores; none = every width. The engine serves the
     /// nearest declared width to the one asked (`--kv-quant`, a request's `kv_quant`) and logs it when they differ.
     kv_widths: KvWidths = .{},
+    /// Ends the struct at the size a plugin built before `prefill_chunk` writes (`kv_widths` ends 8-aligned there), so
+    /// the fields past it lie beyond that size and the size gate reads them absent.
+    _pre_chunk: [7]u8 = @splat(0),
+    /// With `prices_request`: the prompt chunk width the plugin serves at. The engine runs it whenever the request's
+    /// price at it fits the room, steps down the ladder only when it does not, and never runs wider; 0 = the engine's
+    /// own rule. Read through `prefillChunk`.
+    prefill_chunk: u32 = 0,
+    /// Layers the cache layout names past `Shell.num_hidden_layers`: spec-head layers (an MTP head) the plugin keeps KV
+    /// for. 0 = none. Read through `specLayers`.
+    spec_layers: u32 = 0,
+
+    /// `prefill_chunk` and `spec_layers`, or 0 from a Bill that predates them.
+    pub fn prefillChunk(b: *const Bill) u32 {
+        if (b.size < @offsetOf(Bill, "prefill_chunk") + @sizeOf(u32)) return 0;
+        return b.prefill_chunk;
+    }
+    pub fn specLayers(b: *const Bill) u32 {
+        if (b.size < @offsetOf(Bill, "spec_layers") + @sizeOf(u32)) return 0;
+        return b.spec_layers;
+    }
 
     /// `flags`, or null from a plugin whose Bill predates it.
     pub fn billFlags(b: *const Bill) ?BillFlags {
@@ -679,6 +699,17 @@ test "abi plugin: a layout from a plugin built before activation_width reads at 
         }
     };
     try testing.expectEqual(@as(u32, 0), (CacheHooks{ .layout = &Bad.bad }).readLayout(&p, null, &out));
+}
+
+test "abi plugin: a Bill from before prefill_chunk and spec_layers reads them as 0, past its old size" {
+    // A Bill built before them ends 8 bytes past `kv_widths`: the new fields start there.
+    try testing.expectEqual(@offsetOf(Bill, "kv_widths") + 8, @offsetOf(Bill, "prefill_chunk"));
+    var b: Bill = .{ .prefill_chunk = 2048, .spec_layers = 1 };
+    try testing.expectEqual(@as(u32, 2048), b.prefillChunk());
+    try testing.expectEqual(@as(u32, 1), b.specLayers());
+    b.size = @offsetOf(Bill, "prefill_chunk");
+    try testing.expectEqual(@as(u32, 0), b.prefillChunk());
+    try testing.expectEqual(@as(u32, 0), b.specLayers());
 }
 
 test "abi plugin: a hook table from before restore_peak and resident_bytes_on reads them as null" {
@@ -1360,6 +1391,30 @@ pub const DistHooks = extern struct {
     serve: *const fn (m: *anyopaque, f: *const Forward, out: *ForwardOut) callconv(.c) Verdict,
 };
 
+/// One tensor of a pack as the engine's `TensorVisitor` yields it; borrowed for the call.
+pub const StoredTensor = extern struct {
+    size: u32 = @sizeOf(StoredTensor),
+    name: Str = .{},
+    /// The safetensors dtype as stored: "F16", "BF16", "F32", "U32", "U8", "I8", ...
+    dtype: Str = .{},
+    elements: u64 = 0,
+    /// Its bytes once loaded as one buffer, at MLX's allocation size (`kit.bill.mlxAllocBytes`).
+    bytes: u64 = 0,
+    /// The file under the pack it is stored in.
+    file: Str = .{},
+};
+
+/// The engine's reader of a pack's tensors (`WeightHooks.resident_bytes_of`): the I/O and the header parse are the
+/// engine's.
+pub const TensorVisitor = extern struct {
+    size: u32 = @sizeOf(TensorVisitor),
+    ctx: ?*anyopaque = null,
+    /// Calls `each(user, &t)` for every tensor the load keeps (`WeightHooks.keep_key`) of the shards the pack's index
+    /// names and of the files `extra` names (paths under the pack, such as a drafter's own `.safetensors`), each in the
+    /// file the index gives it; `each` returning false stops the walk. Refuses by name a file it cannot read.
+    visit: *const fn (ctx: ?*anyopaque, extra: Span(Str), user: ?*anyopaque, each: *const fn (user: ?*anyopaque, t: *const StoredTensor) callconv(.c) bool) callconv(.c) Verdict,
+};
+
 /// A layer projection the engine reads beside the forward (`WeightHooks.layer_weight`).
 pub const LayerWeight = enum(u8) { mlp_gate, mlp_up, mlp_down, gdn_qkv, gdn_z };
 
@@ -1378,11 +1433,22 @@ pub const WeightHooks = extern struct {
     /// `resident_bytes` at the stream kind the engine loads on (`LoadCtx.stream_kind`); the engine calls it in place of
     /// `resident_bytes` when set. Read through `residentBytesOn`.
     resident_bytes_on: ?*const fn (p: *const Parsed, model_dir: Str, settings_json: Str, shards: u64, kind: StreamKind, out: *u64) callconv(.c) Verdict = null,
+    /// `resident_bytes_on` over the pack's tensors as the engine reads them (`TensorVisitor`: each kept tensor's name,
+    /// stored dtype, element count and bytes at MLX's allocation size), so the plugin parses no header and needs no
+    /// I/O of its own. The engine calls it in place of `resident_bytes_on` and `resident_bytes` when set. Read through
+    /// `residentBytesOf`.
+    resident_bytes_of: ?*const fn (p: *const Parsed, settings_json: Str, kind: StreamKind, tensors: *const TensorVisitor, out: *u64) callconv(.c) Verdict = null,
 
     /// `resident_bytes_on`, or null from a table that predates it.
     pub fn residentBytesOn(h: *const WeightHooks) @FieldType(WeightHooks, "resident_bytes_on") {
         if (h.size < @offsetOf(WeightHooks, "resident_bytes_on") + @sizeOf(usize)) return null;
         return h.resident_bytes_on;
+    }
+
+    /// `resident_bytes_of`, or null from a table that predates it.
+    pub fn residentBytesOf(h: *const WeightHooks) @FieldType(WeightHooks, "resident_bytes_of") {
+        if (h.size < @offsetOf(WeightHooks, "resident_bytes_of") + @sizeOf(usize)) return null;
+        return h.resident_bytes_of;
     }
 
     /// The table size before `resident_bytes_on`: the host takes a table of at least this size.

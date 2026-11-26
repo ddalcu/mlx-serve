@@ -1645,3 +1645,61 @@ test "blockStoreRows: a block-grown store holds its rows plus the slack, in whol
     // 256K positions at ratio 4: 65,536 groups and the 512-row slack round up to 66,560 rows.
     try t.expectEqual(@as(u64, 66_560), KVCache.blockStoreRows(65_536));
 }
+
+/// `n` rows of `heads` heads of width `dim` from `base`, in `dt`, evaluated.
+fn headRows(base: usize, n: usize, heads: usize, dim: usize, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
+    var flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(flat);
+    const lo: f64 = @floatFromInt(base * dim);
+    try mlx.check(mlx.mlx_arange(&flat, lo, lo + @as(f64, @floatFromInt(n * heads * dim)), 1.0, .float32, s));
+    const tiny = mlx.mlx_array_new_float(1e-4);
+    defer _ = mlx.mlx_array_free(tiny);
+    var scaled = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(scaled);
+    try mlx.check(mlx.mlx_multiply(&scaled, flat, tiny, s));
+    var shaped = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(shaped);
+    const shape = [_]c_int{ 1, @intCast(heads), @intCast(n), @intCast(dim) };
+    try mlx.check(mlx.mlx_reshape(&shaped, scaled, &shape, 4, s));
+    var out = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_astype(&out, shaped, dt, s));
+    try mlx.check(mlx.mlx_array_eval(out));
+    return out;
+}
+
+test "a cache keeps one chunk of its last write's inputs alive, exactly the price's write-inputs term, never a chain" {
+    if (mlx.virtualGpu() or mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const alloc = @import("../../../sdk/bill/alloc.zig");
+    // 8 heads of 128, 512-row chunks into a 4,096-row reservation: bf16 rows into a dense and an affine 8-bit cache,
+    // and f32 rows into a dense cache (an f32 store: its inputs are f32 rows, whatever the activation dtype).
+    const Case = struct { cfg: KVQuantConfig, dt: mlx.mlx_dtype, elem: u8 };
+    inline for (.{ Case{ .cfg = KVQuantConfig.dense, .dt = .bfloat16, .elem = 2 }, Case{ .cfg = KVQuantConfig.affine(8), .dt = .bfloat16, .elem = 2 }, Case{ .cfg = KVQuantConfig.dense, .dt = .float32, .elem = 4 } }) |c| {
+        const cfg = c.cfg;
+        var cache = try KVCache.initWithConfig(testing.allocator, 1, cfg);
+        defer cache.deinit();
+        cache.reserve(4096);
+        var want: u64 = alloc.kvLayerBytes(8, 128, 128, 512, .{ .elem_bytes = c.elem });
+        if (cfg.scheme != .off) want += alloc.kvLayerBytes(8, 128, 128, 512, .{ .bits = cfg.bits });
+        _ = mlx.mlx_clear_cache();
+        var base: usize = 0;
+        _ = mlx.mlx_get_active_memory(&base);
+        var beyonds: [4]u64 = undefined;
+        for (0..4) |i| {
+            const k = try headRows(i * 512, 512, 8, 128, c.dt, s);
+            const v = try headRows(i * 512 + 7, 512, 8, 128, c.dt, s);
+            var view = try cache.update(0, k, v, s, 0);
+            view.deinit();
+            try evalLayers(&cache);
+            _ = mlx.mlx_array_free(k);
+            _ = mlx.mlx_array_free(v);
+            _ = mlx.mlx_clear_cache();
+            var now: usize = 0;
+            _ = mlx.mlx_get_active_memory(&now);
+            const beyond = now - base - cache.heldBytes().full;
+            beyonds[i] = beyond;
+            if (beyond != want) std.debug.print("write inputs {d}-bit, {d}-byte rows, chunk {d}: {d} B alive beyond the buffers, priced {d} B\n", .{ cfg.bits, c.elem, i, beyond, want });
+        }
+        for (beyonds) |beyond| try testing.expectEqual(want, beyond);
+    }
+}

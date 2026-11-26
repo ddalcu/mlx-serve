@@ -127,8 +127,13 @@ fn shardResidentBytes(allocator: std.mem.Allocator, io: std.Io, model_dir: []con
     var settings: [128]u8 = undefined;
     const set = plugin_driver.loadSettings(&settings, config);
     var out = shards;
-    // At the stream kind the load runs on, when the plugin prices by kind.
-    const v = if (b.table.weights.residentBytesOn()) |f|
+    // Over the engine's tensor visitor when the plugin reads the pack's tensors that way (amendment A5), else at the
+    // stream kind the load runs on when the plugin prices by kind.
+    var pv: @import("../../../sdk/bill/resident.zig").PackVisitor = .{ .io = io, .gpa = allocator, .model_dir = model_dir, .keep = .{ .p = &b.parsed, .key = b.table.weights.keep_key } };
+    const tensors = pv.visitor();
+    const v = if (b.table.weights.residentBytesOf()) |f|
+        f(&b.parsed, .of(set), plugin_config.servedStreamKind(), &tensors, &out)
+    else if (b.table.weights.residentBytesOn()) |f|
         f(&b.parsed, .of(model_dir), .of(set), shards, plugin_config.servedStreamKind(), &out)
     else if (b.table.weights.resident_bytes) |f|
         f(&b.parsed, .of(model_dir), .of(set), shards, &out)

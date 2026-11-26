@@ -496,6 +496,9 @@ The plugin's memory terms. Without `BillFlags.prices_request` the engine reads o
 | `decode_bytes` | `?*const fn (p: *const Parsed, seq: u64, rows: u32, kv_bits: u8) callconv(.c) u64` | `null` | With `prices_request`: the working set of one decode or verify forward of `rows` rows whose keys end at `seq` (the decode-time copies, such as a verify's state capture, included), as `prefill_bytes` is for a prompt forward. The engine asks at the widest verify (or native drafter round) at the reply's last position. Required with `prices_request`: a priced Bill without it is refused at load by name. |
 | `media_tower_bytes` | `?*const fn (p: *const Parsed, rows: u64) callconv(.c) u64` | `null` | With `prices_request`, for a plugin with its own media tower (`MediaHooks.tower`): the tower forward's working set for one item that yields `rows` rows, its output rows included. Null = the engine's estimate of its own towers. |
 | `kv_widths` | `KvWidths` | `.{}` | With `prices_request`: the KV widths the plugin's forward stores; none = every width. The engine serves the nearest declared width to the one asked (`--kv-quant`, a request's `kv_quant`) and logs it when they differ. |
+| `_pre_chunk` | `[7]u8` | `@splat(0)` | Ends the struct at the size a plugin built before `prefill_chunk` writes (`kv_widths` ends 8-aligned there), so the fields past it lie beyond that size and the size gate reads them absent. |
+| `prefill_chunk` | `u32` | `0` | With `prices_request`: the prompt chunk width the plugin serves at. The engine runs it whenever the request's price at it fits the room, steps down the ladder only when it does not, and never runs wider; 0 = the engine's own rule. Read through `prefillChunk`. |
+| `spec_layers` | `u32` | `0` | Layers the cache layout names past `Shell.num_hidden_layers`: spec-head layers (an MTP head) the plugin keeps KV for. 0 = none. Read through `specLayers`. |
 
 ### `RowGroup` (extern struct)
 
@@ -1031,6 +1034,29 @@ Speech output (`Parsed.speech`); every hook runs on the inference thread.
 | `plan` | `*const fn (p: *const Parsed, hosts: u32, out: [*]LayerSpan, cap: u32) callconv(.c) u32` |  | Splits the model across `hosts` machines: one span per host into `out`; returns the count. |
 | `serve` | `*const fn (m: *anyopaque, f: *const Forward, out: *ForwardOut) callconv(.c) Verdict` |  | This machine's part of a forward. |
 
+### `StoredTensor` (extern struct)
+
+One tensor of a pack as the engine's `TensorVisitor` yields it; borrowed for the call.
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `size` | `u32` | `@sizeOf(StoredTensor)` |  |
+| `name` | `Str` | `.{}` |  |
+| `dtype` | `Str` | `.{}` | The safetensors dtype as stored: "F16", "BF16", "F32", "U32", "U8", "I8", ... |
+| `elements` | `u64` | `0` |  |
+| `bytes` | `u64` | `0` | Its bytes once loaded as one buffer, at MLX's allocation size (`kit.bill.mlxAllocBytes`). |
+| `file` | `Str` | `.{}` | The file under the pack it is stored in. |
+
+### `TensorVisitor` (extern struct)
+
+The engine's reader of a pack's tensors (`WeightHooks.resident_bytes_of`): the I/O and the header parse are the engine's.
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `size` | `u32` | `@sizeOf(TensorVisitor)` |  |
+| `ctx` | `?*anyopaque` | `null` |  |
+| `visit` | `*const fn (ctx: ?*anyopaque, extra: Span(Str), user: ?*anyopaque, each: *const fn (user: ?*anyopaque, t: *const StoredTensor) callconv(.c) bool) callconv(.c) Verdict` |  | Calls `each(user, &t)` for every tensor the load keeps (`WeightHooks.keep_key`) of the shards the pack's index names and of the files `extra` names (paths under the pack, such as a drafter's own `.safetensors`), each in the file the index gives it; `each` returning false stops the walk. Refuses by name a file it cannot read. |
+
 ### `LayerWeight` (enum(u8))
 
 A layer projection the engine reads beside the forward (`WeightHooks.layer_weight`).
@@ -1053,6 +1079,7 @@ A layer projection the engine reads beside the forward (`WeightHooks.layer_weigh
 | `layer_weight` | `?*const fn (m: *anyopaque, layer: u32, which: LayerWeight, out: *quant.Weight) callconv(.c) Verdict` | `null` | Layer `layer`'s projection `which` as loaded (borrowed until `unload`); refused where the layer has none. |
 | `resident_bytes` | `?*const fn (p: *const Parsed, model_dir: Str, settings_json: Str, shards: u64, out: *u64) callconv(.c) Verdict` | `null` | The bytes a load of the pack at `model_dir` holds resident, each buffer at MLX's allocation size (`kit.bill.mlxAllocBytes`), from `shards` (the safetensors bytes its index names) and the load's `settings_json` (`LoadCtx.settings_json`); null = `shards`. |
 | `resident_bytes_on` | `?*const fn (p: *const Parsed, model_dir: Str, settings_json: Str, shards: u64, kind: StreamKind, out: *u64) callconv(.c) Verdict` | `null` | `resident_bytes` at the stream kind the engine loads on (`LoadCtx.stream_kind`); the engine calls it in place of `resident_bytes` when set. Read through `residentBytesOn`. |
+| `resident_bytes_of` | `?*const fn (p: *const Parsed, settings_json: Str, kind: StreamKind, tensors: *const TensorVisitor, out: *u64) callconv(.c) Verdict` | `null` | `resident_bytes_on` over the pack's tensors as the engine reads them (`TensorVisitor`: each kept tensor's name, stored dtype, element count and bytes at MLX's allocation size), so the plugin parses no header and needs no I/O of its own. The engine calls it in place of `resident_bytes_on` and `resident_bytes` when set. Read through `residentBytesOf`. |
 
 ### `ModelTable` (extern struct)
 

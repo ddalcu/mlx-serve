@@ -57,6 +57,8 @@ pub const Binding = struct {
         /// to `kv_per_token` and `fixed_slot_bytes`.
         kv_shapes: [max_kv_shapes]KvLayers = @splat(.{}),
         kv_shape_count: u32 = 0,
+        /// The prompt chunk width the plugin serves at (`Bill.prefill_chunk`); 0 = the engine's rule.
+        prefill_chunk: u32 = 0,
 
         pub fn kvLayers(t: *const BillTerms) []const KvLayers {
             return t.kv_shapes[0..t.kv_shape_count];
@@ -91,6 +93,7 @@ pub const Binding = struct {
         t.decode_bytes = bill.decodeBytes();
         t.media_tower_bytes = bill.mediaTowerBytes();
         t.kv_widths = bill.kvWidths();
+        t.prefill_chunk = bill.prefillChunk();
         t.refusal = validatePriced(&bill, &b.parsed);
         const groups = bill.rowGroups();
         @memcpy(t.row_groups[0..groups.len], groups);

@@ -17,6 +17,7 @@ const test_cache = @import("cache_ops.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const resident_weights = @import("../weights/resident.zig");
 const kit_alloc = @import("../bill/alloc.zig");
+const kit_resident = @import("../bill/resident.zig");
 const run_mod = @import("../bases/run.zig");
 const Resident = resident_weights.Resident;
 const loadWeightsOpt = @import("../weights/load.zig").loadWeightsOpt;
@@ -415,11 +416,14 @@ fn expectModel(io: std.Io, a: Allocator, s: Subject, t: *const model_abi.ModelTa
     defer pack.close();
     try expectParsed(name, &pack.parsed);
 
-    // Cache layout: one sized entry per layer; it decides whether the bill may price KV.
-    const n_layers = pack.parsed.shell.num_hidden_layers;
+    // Cache layout: one sized entry per layer, the trunk's and the spec-head layers the Bill declares
+    // (`Bill.spec_layers`); it decides whether the bill may price KV.
+    var b_spec: model_abi.Bill = .{};
+    t.bill(&pack.parsed, &.{ .context = 4096, .stream_kind = pack.kind }, &b_spec);
+    const n_layers = pack.parsed.shell.num_hidden_layers + b_spec.specLayers();
     const layers = try a.alloc(model_abi.LayerCache, n_layers + 1);
     const n = if (t.cache.layout != null) t.cache.readLayout(&pack.parsed, null, layers) else n_layers;
-    if (n != n_layers) return fail(name, "cache layout length is not num_hidden_layers", .{});
+    if (n != n_layers) return fail(name, "cache layout length is not num_hidden_layers plus Bill.spec_layers", .{});
     var attention: u32 = if (t.cache.layout == null) n else 0;
     if (t.cache.layout != null) for (layers[0..n]) |l| {
         if (l.size < model_abi.LayerCache.min_size or l.size > @sizeOf(model_abi.LayerCache)) return fail(name, "a cache layout entry has a size this host does not know", .{});
@@ -855,12 +859,20 @@ fn expectVerifyRound(a: Allocator, pack: *Loaded, cache: *test_cache.TestCache, 
 /// (`kit.bill.mlxAllocBytes`), no tolerance.
 fn expectResidentBytes(t: *const model_abi.ModelTable, pack: *const Loaded, priced: bool) !void {
     if (!priced or pack.kind != .gpu) return;
-    const f = t.weights.residentBytesOn() orelse return;
     var est: u64 = 0;
-    // `shards` is what the ABI names: the safetensors bytes the staged pack's index names, as the engine's preflight
-    // hands it (after any rewrite of the staged files, `Opts.quantize_experts`).
-    const shards = resident_weights.shardBytes(pack.staged.io, pack.staged.path);
-    if (!f(&pack.parsed, .of(pack.staged.path), .of(""), shards, pack.kind, &est).isOk()) return;
+    if (t.weights.residentBytesOf()) |f| {
+        // The engine's tensor visitor over the staged pack, as its preflight hands it.
+        var pv: kit_resident.PackVisitor = .{ .io = pack.staged.io, .gpa = std.heap.c_allocator, .model_dir = pack.staged.path, .keep = .{ .p = &pack.parsed, .key = t.weights.keep_key } };
+        const tensors = pv.visitor();
+        const v = f(&pack.parsed, .of(""), pack.kind, &tensors, &est);
+        if (!v.isOk()) return fail(pack.name, "resident_bytes_of refuses its own fixture", v.why);
+    } else {
+        const f = t.weights.residentBytesOn() orelse return;
+        // `shards` is what the ABI names: the safetensors bytes the staged pack's index names, as the engine's
+        // preflight hands it (after any rewrite of the staged files, `Opts.quantize_experts`).
+        const shards = resident_weights.shardBytes(pack.staged.io, pack.staged.path);
+        if (!f(&pack.parsed, .of(pack.staged.path), .of(""), shards, pack.kind, &est).isOk()) return;
+    }
     _ = mlx.mlx_synchronize(pack.stream);
     var now: usize = 0;
     _ = mlx.mlx_get_active_memory(&now);
