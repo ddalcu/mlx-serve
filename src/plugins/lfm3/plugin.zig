@@ -11,7 +11,7 @@ const bases = @import("../../sdk/bases/bases.zig");
 const block = @import("../../sdk/bases/block.zig");
 const run_mod = @import("../../sdk/bases/run.zig");
 const reader = @import("../../sdk/bases/reader.zig");
-const sdk_bill = @import("../../sdk/bill/prefill.zig");
+const bill_mod = @import("bill.zig");
 const bill_alloc = @import("../../sdk/bill/alloc.zig");
 const mlxAllocBytes = bill_alloc.mlxAllocBytes;
 pub const config = @import("config.zig");
@@ -88,14 +88,14 @@ fn bill(p: *const abi.Parsed, shape: *const abi.Shape, out: *abi.Bill) callconv(
     };
 }
 
-fn prefillBytes(p: *const abi.Parsed, seq: u64, chunk: u32, _: u8, _: u64) callconv(.c) u64 {
-    const c = config.of(p);
-    return sdk_bill.forwardWorkingSet(seq, chunk, c.num_attention_heads, c.head_dim, c.hidden_size, c.intermediate_size, seq, 0);
+/// A prompt forward of `chunk` rows over `seq` keys (`bill.zig`): a cadence group's layers beside the stream.
+fn prefillBytes(p: *const abi.Parsed, seq: u64, chunk: u32, kv_bits: u8, _: u64) callconv(.c) u64 {
+    return bill_mod.prefillBytes(p, seq, chunk, kv_bits);
 }
 
-/// A decode or verify forward of `rows` rows over `seq` keys: the prompt forward's formula at that width.
-fn decodeBytes(p: *const abi.Parsed, seq: u64, rows: u32, kv_bits: u8) callconv(.c) u64 {
-    return prefillBytes(p, seq, rows, kv_bits, 0);
+/// A decode or verify forward of `rows` rows over `seq` keys (`bill.zig`): one graph.
+fn decodeBytes(p: *const abi.Parsed, seq: u64, rows: u32, _: u8) callconv(.c) u64 {
+    return bill_mod.decodeBytes(p, seq, rows);
 }
 
 pub const Loaded = struct {
@@ -325,6 +325,7 @@ test {
     _ = audio;
     _ = depth;
     _ = codec;
+    _ = bill_mod;
 }
 
 test "lfm3 bill: the pack's activation dtype sizes each KV and conv element: the tiny f32 pack at 4 bytes, bf16 at 2" {
