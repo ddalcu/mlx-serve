@@ -982,6 +982,10 @@ pub const NativeDrafter = extern struct {
     /// reads its own sampling params and seed from `fs[k]`), writing each lane's committed block into `outs[k].round`.
     /// Null = use `step` / `verify_group` + `finish_group`. Read only when `size` reaches it.
     step_group: ?*const fn (m: *anyopaque, fs: [*]const Forward, outs: [*]ForwardOut, n: u32) callconv(.c) Verdict = null,
+    /// The model drafts every round: the engine runs no drafting backoff for it (no plain ticks that time a step, no
+    /// skipped rounds, no probes), as a model whose rounds always pay asks. False = the engine's backoff. Read it only
+    /// when `size` reaches it.
+    every_round: bool = false,
 };
 
 /// A trunk tensor a drafter reads beside the trunk's forward.
