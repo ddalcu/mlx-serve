@@ -390,6 +390,40 @@ test "price: a priced plugin whose memory fits gets the unpriced engine rule's c
     try testing.expect(admission_chunk.chooseRequestPrefillChunk(&r.cfg, seq, reply_1k, 16, need - 1, 512, 0, .{}) < wide);
 }
 
+test "price: a ceiling between the ladder's rungs is honoured exactly: 3584 runs 3584, the unpriced engine's chunks at that width (A5 corrected)" {
+    const q = Quiet.on(false);
+    defer q.off();
+    const seq: u64 = 17_492;
+    // The load pin, with the memory to spare: the ceiling itself, not the 2048 rung below it.
+    var pin: Rig = undefined;
+    pin.init(.{ .kv = 1024, .ws = gb, .ws_row = 64 << 10, .chunk = 3584 }, .{});
+    try testing.expectEqual(@as(u32, 3584), admission_chunk.resolvePrefillChunk(&pin.cfg, 16, 1 << 50, 0, 0, 0));
+    // The forward at that pin runs the engine's own rule at 3584, as an unpriced model pinned to 3584 does, and its
+    // spans are the engine's at that width (3584 x4, then the rest).
+    const c = &pin.cfg;
+    const served = generate_chunk.servedPrefillChunk(c, seq, 3584);
+    try testing.expectEqual(generate_chunk.effectivePrefillChunk(c.prefillScoreHeadDim(), c.num_attention_heads, seq, c.has_sliding_window, c.isMoe(), c.longCtxGated(), 3584), served);
+    try testing.expectEqual(@as(usize, 3584), served);
+    var plan = try generate_chunk.wholePromptPlan(testing.allocator, seq, served, false, 0, 0, false, false, .{});
+    defer plan.deinit(testing.allocator);
+    try testing.expect(plan.spans.len >= 5);
+    try testing.expectEqualSlices(u64, &.{ 3584, 7168, 10752, 14336 }, plan.spans[0..4]);
+    // The rest, 3,156 rows: one chunk under the width, through to the prompt's end.
+    try testing.expect(plan.spans[plan.spans.len - 1] >= seq - 1);
+    for (plan.spans[4..]) |end| try testing.expect(end > 14336 and end <= seq);
+    // The per-request rule on a long-context arch: the ceiling exactly when it fits, a rung below only when it does not.
+    const saved = admission_chunk.per_request_chunk_override;
+    admission_chunk.per_request_chunk_override = true;
+    defer admission_chunk.per_request_chunk_override = saved;
+    var r: Rig = undefined;
+    r.init(.{ .kv = 1024, .ws = gb, .ws_row = 64 << 10, .chunk = 3584 }, .{ .long_ctx = true });
+    try testing.expectEqual(@as(u32, 3584), admission_chunk.chooseRequestPrefillChunk(&r.cfg, seq, reply_1k, 16, 1 << 50, 512, 0, .{}));
+    const need = r.need(seq, reply_1k, 16, 3584, .{});
+    try testing.expect(admission_chunk.chooseRequestPrefillChunk(&r.cfg, seq, reply_1k, 16, need - 1, 512, 0, .{}) < 3584);
+    try testing.expectEqual(@as(u32, 3584), admission_chunk.resolvePrefillChunk(&pin.cfg, 16, bills.prefillTransientReserve(c, 16, 3584), 0, 0, 0));
+    try testing.expect(admission_chunk.resolvePrefillChunk(&pin.cfg, 16, bills.prefillTransientReserve(c, 16, 3584) - 1, 0, 0, 0) < 3584);
+}
+
 test "price: the load pin takes a declared width without the quarter-of-remaining cap, and steps down only when it does not fit" {
     const q = Quiet.on(false);
     defer q.off();

@@ -139,6 +139,10 @@ pub fn resolvePrefillChunk(
     // A priced plugin's widest rung under its ceiling (`prefillChunkMax`) whose price fits what the weights and the
     // pinned context leave: no quarter-of-remaining cap (amendment A5 as corrected).
     const cap: u64 = if (price_mod.priced(config)) (ceiling -| active_mem) -| ctx_kv_bytes else prefillChunkCap(config, ceiling, active_mem, ctx_kv_bytes, hot_cache_ask);
+    // The ceiling itself first, honoured exactly when its price fits (a ceiling between rungs, such as 3584, runs at
+    // 3584); the rungs below it after.
+    const top: u32 = if (price_mod.priced(config)) config.prefillChunkMax() else 0;
+    if (top > 0 and prefillTransientReserve(config, kv_bits, top) <= cap) return top;
     for (PREFILL_CHUNK_LADDER) |chunk| {
         if (chunk == generate_mod.WIDE_PREFILL_CHUNK and config.prefillScoreHeadDim() != 0) continue;
         if (config.prefillChunkMax() != 0 and chunk > config.prefillChunkMax()) continue;
