@@ -33,12 +33,12 @@ pub const TestCache = struct {
         return @ptrCast(self);
     }
 
-    /// The bytes layer `layer` holds: its K/V rows (every row, a ring's too, read against `Bill.kv_per_token`, a rate)
-    /// and its recurrent state (conv and ssm, the copy a checkpoint takes, each buffer at MLX's allocation size as
-    /// `Bill.ssm_checkpoint` counts it), and the ring rows its last `append_ring` asked to keep (0 = none).
+    /// The bytes layer `layer` holds, each buffer at MLX's allocation size as the price counts it: its K and V buffers
+    /// (every row, a ring's too) and its recurrent state (conv and ssm, the copy a checkpoint takes), and the ring rows
+    /// its last `append_ring` asked to keep (0 = none).
     pub fn held(self: *const TestCache, layer: usize) struct { kv: u64, state: u64, ring: u32 } {
         const l = &self.layers[layer];
-        return .{ .kv = bytesOf(l.k) + bytesOf(l.v), .state = mlxAllocBytes(bytesOf(l.conv)) + mlxAllocBytes(bytesOf(l.ssm)), .ring = l.ring };
+        return .{ .kv = mlxAllocBytes(bytesOf(l.k)) + mlxAllocBytes(bytesOf(l.v)), .state = mlxAllocBytes(bytesOf(l.conv)) + mlxAllocBytes(bytesOf(l.ssm)), .ring = l.ring };
     }
 };
 
@@ -333,4 +333,15 @@ test "bases cache ops: the plain test cache passes its own conformance checks" {
     var c2 = try TestCache.init(testing.allocator, LAYERS);
     defer c2.deinit();
     try expectConforms(&ops, c1.handle(), c2.handle());
+}
+
+test "bases cache ops: the test cache counts each K and V buffer at MLX's allocation size, as the price does" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var cache = try TestCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    // A 20,480 B K buffer (80 rows of one 64-wide f32 head) is two pages; an 8,192 B V buffer is its own length.
+    try mlx.check(mlx.mlx_zeros(&cache.layers[0].k, &[_]c_int{ 1, 1, 80, 64 }, 4, .float32, s));
+    try mlx.check(mlx.mlx_zeros(&cache.layers[0].v, &[_]c_int{ 1, 1, 32, 64 }, 4, .float32, s));
+    try testing.expectEqual(@as(u64, 32_768 + 8_192), cache.held(0).kv);
 }

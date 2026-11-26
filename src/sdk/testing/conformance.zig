@@ -510,10 +510,13 @@ fn expectPrice(a: Allocator, pack: *Loaded, layout: ?[]const model_abi.LayerCach
         pack.table.bill(p, &.{ .context = pos, .stream_kind = pack.kind }, &bill);
         const h = heldKv(&cache, layout, n_layers, ring);
         var gap = true;
-        if (h.full != pos * bill.kv_per_token) {
-            priceGap(name, "full-attention KV is not rows x kv_per_token", pos, h.full, pos * bill.kv_per_token);
-        } else if (h.ring != pos * bill.fixed_slot_bytes) {
-            priceGap(name, "ring KV is not rows x fixed_slot_bytes", pos, h.ring, pos * bill.fixed_slot_bytes);
+        // Each K and V buffer at MLX's allocation size on both sides: this cache keeps exactly `pos` rows a layer.
+        const full_price = layerBuffersAt(bill, layout, ring > 0, false, pos);
+        const ring_price = layerBuffersAt(bill, layout, ring > 0, true, pos);
+        if (h.full != full_price) {
+            priceGap(name, "full-attention KV is not the layout's buffers at its rows (kv_per_token)", pos, h.full, full_price);
+        } else if (h.ring != ring_price) {
+            priceGap(name, "ring KV is not the layout's ring buffers at its rows (fixed_slot_bytes)", pos, h.ring, ring_price);
         } else if (h.state != bill.ssm_checkpoint) {
             priceGap(name, "the recurrent state is not ssm_checkpoint at its position", pos, h.state, bill.ssm_checkpoint);
         } else if (h.ring_ask != 0 and h.ring_ask != ring) {
@@ -608,17 +611,32 @@ fn checkpointCopyPeak(pack: *Loaded, cache: *const test_cache.TestCache) !u64 {
 /// The test-only reply headroom past the prompt the aux phases reserve, so a short reply passes it.
 const aux_reply_rows: u64 = 256;
 
-/// The full layers' KV buffers at `rows` rows, as the price counts them: each own-KV layer of `layout` at MLX's
-/// allocation size (`kit.bill.kvLayerBytes`), and any part of `kv_per_token` the layout does not name at the rate.
-fn kvBuffersAt(b: model_abi.Bill, layout: ?[]const model_abi.LayerCache, rings: bool, rows: u64) u64 {
+/// The store the price check's Bill (`Shape.kv_bits` 0) prices: the activation dtype, or f32 for a plugin that
+/// declares f32 alone.
+fn checkStore(b: model_abi.Bill) kit_alloc.KvStore {
+    const w = b.kvWidths();
+    return if (w.f32 and !w.activation) .atShapeBits(32) else .{};
+}
+
+/// The full layers' KV buffers (`ring` false) or the ring layers' (`ring` true, with `rings` on) at `rows` rows, as the
+/// price counts them: each own-KV layer of `layout` at MLX's allocation size (`kit.bill.kvLayerBytes`), and any part of
+/// the rate (`kv_per_token`, `fixed_slot_bytes`) the layout does not name at the rate.
+fn layerBuffersAt(b: model_abi.Bill, layout: ?[]const model_abi.LayerCache, rings: bool, ring: bool, rows: u64) u64 {
+    const store = checkStore(b);
     var bytes: u64 = 0;
     var rate: u64 = 0;
     if (layout) |ls| for (ls) |l| {
-        if (l.kv_source >= 0 or (l.kind != .full and l.kind != .sliding) or (l.kind == .sliding and rings)) continue;
-        bytes +|= kit_alloc.kvLayerBytes(l.kv_heads, l.k_dim, l.v_dim, rows, .{});
-        rate +|= kit_alloc.kvLayerRowBytes(l.kv_heads, l.k_dim, l.v_dim, .{});
+        if (l.kv_source >= 0 or (l.kind != .full and l.kind != .sliding)) continue;
+        if ((l.kind == .sliding and rings) != ring) continue;
+        bytes +|= kit_alloc.kvLayerBytes(l.kv_heads, l.k_dim, l.v_dim, rows, store);
+        rate +|= kit_alloc.kvLayerRowBytes(l.kv_heads, l.k_dim, l.v_dim, store);
     };
-    return bytes +| rows *| (b.kv_per_token -| rate);
+    const named = if (ring) b.fixed_slot_bytes else b.kv_per_token;
+    return bytes +| rows *| (named -| rate);
+}
+
+fn kvBuffersAt(b: model_abi.Bill, layout: ?[]const model_abi.LayerCache, rings: bool, rows: u64) u64 {
+    return layerBuffersAt(b, layout, rings, false, rows);
 }
 
 /// Group `g`'s stores at `rows` rows each, one buffer a store at MLX's allocation size.
