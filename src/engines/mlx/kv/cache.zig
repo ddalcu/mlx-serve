@@ -1576,6 +1576,48 @@ test "a verify's KV snapshot makes its write copy each buffer it writes once, at
     try testing.expect(two.rise >= two.held and two.rise < two.held + two.held / 2);
 }
 
+test "a layer's KV buffers hold what the kit's kvLayerBytes prices at their capacity: MLX's allocation size, exactly" {
+    if (mlx.virtualGpu() or mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const alloc = @import("../../../sdk/bill/alloc.zig");
+    // f32 rows (the store's activation dtype here); 1,280 rows of capacity. Dense 72 wide is 22.5 pages a buffer;
+    // affine 4-bit at 64 wide packs 2.5 pages, its scales and biases under a page.
+    const Case = struct { cfg: KVQuantConfig, dim: usize, store: alloc.KvStore };
+    const cases = [_]Case{
+        .{ .cfg = .dense, .dim = 72, .store = .{ .elem_bytes = 4 } },
+        .{ .cfg = .affine(8), .dim = 64, .store = .{ .bits = 8, .elem_bytes = 4 } },
+        .{ .cfg = .affine(4), .dim = 64, .store = .{ .bits = 4, .elem_bytes = 4 } },
+    };
+    for (cases) |c| {
+        const first = try rowsWide(0, 600, c.dim, s);
+        defer _ = mlx.mlx_array_free(first);
+        try mlx.check(mlx.mlx_array_eval(first));
+        _ = mlx.mlx_clear_cache();
+        var before: usize = 0;
+        _ = mlx.mlx_get_active_memory(&before);
+        var cache = try KVCache.initWithConfig(testing.allocator, 1, c.cfg);
+        var freed = false;
+        defer if (!freed) cache.deinit();
+        cache.reserve(1280);
+        var view = try cache.update(0, first, first, s, 0);
+        view.deinit();
+        try evalLayers(&cache);
+        var after: usize = 0;
+        _ = mlx.mlx_get_active_memory(&after);
+        const want = alloc.kvLayerBytes(1, c.dim, c.dim, 1280, c.store);
+        try testing.expectEqual(@as(usize, 1280), KVCache.bufferCapacity(cache.entries[0].keys));
+        const held = cache.heldBytes().full;
+        // What MLX gives back when the cache's buffers go: exactly their allocated lengths.
+        cache.deinit();
+        freed = true;
+        var gone: usize = 0;
+        _ = mlx.mlx_get_active_memory(&gone);
+        if (held != want or after - gone != want) std.debug.print("kvLayerBytes {d}-bit: held {d} B, rise {d} B, freed {d} B, priced {d} B\n", .{ c.cfg.bits, held, after - before, after - gone, want });
+        try testing.expectEqual(want, held);
+        try testing.expectEqual(want, after - gone);
+    }
+}
+
 test "blockStoreRows: a block-grown store holds its rows plus the slack, in whole blocks" {
     const t = std.testing;
     try t.expectEqual(@as(u64, 1024), KVCache.blockStoreRows(0));

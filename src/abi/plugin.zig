@@ -404,7 +404,8 @@ pub const KvWidths = packed struct(u8) {
 pub const Bill = extern struct {
     size: u32 = @sizeOf(Bill),
     /// With `prices_request`: the bytes one token adds to the slot's KV buffers, every full-attention layer and served
-    /// head included, at `Shape.kv_bits`; the same at every shape.
+    /// head included, at `Shape.kv_bits`; the same at every shape. The sum of the layout's rows (`LayerCache.kv_heads`):
+    /// the engine rounds each buffer from the layout.
     kv_per_token: u64 = 0,
     /// With `prices_request`: the bytes one ring row adds over every sliding layer (`CacheFacts.sliding_ring` rows); 0
     /// without a ring.
@@ -978,9 +979,13 @@ pub const LayerCache = extern struct {
     /// The layer whose KV this one reads; -1 = its own.
     kv_source: i16 = -1,
     window: u32 = 0,
+    /// The KV heads the layer stores. With `BillFlags.prices_request`, `kv_heads`, `k_dim` and `v_dim` of every layer
+    /// that keeps its own KV are the memory facts of its K and V buffers: the engine sizes each buffer from them, its
+    /// KV width and its affine scheme at the buffer's capacity, at MLX's allocation size (`kit.bill.kvLayerBytes`).
+    /// Their rows (`kit.bill.kvLayerRowBytes`) must sum to `Bill.kv_per_token` over the full layers and to
+    /// `Bill.fixed_slot_bytes` over the ring layers at every declared width; conformance checks it.
     kv_heads: u32 = 0,
-    /// The layer's key and value widths, read for the layer's kind and geometry only: not a memory fact (the KV
-    /// bytes are `Bill.kv_per_token` and `Bill.fixed_slot_bytes`).
+    /// The layer's key and value widths (see `kv_heads`).
     k_dim: u32 = 0,
     v_dim: u32 = 0,
 };

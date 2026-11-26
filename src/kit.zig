@@ -73,6 +73,9 @@ pub const bill = struct {
     /// MLX's allocation size of one buffer (`mlxAllocBytes`): every per-buffer byte count a Bill gives goes through it.
     pub const alloc = @import("sdk/bill/alloc.zig");
     pub const mlxAllocBytes = alloc.mlxAllocBytes;
+    /// A layer's own K and V buffers at a capacity, and the rate a row adds to them, from the layout's geometry.
+    pub const kvLayerBytes = alloc.kvLayerBytes;
+    pub const kvLayerRowBytes = alloc.kvLayerRowBytes;
 };
 /// The engine's KV cache and its capacity rule (`KVCache.capacityFor`, `nextCapacity`): a priced plugin that keeps its
 /// own KV grows it by this rule to the rows the engine asks for (`AuxHooks.reserve`).

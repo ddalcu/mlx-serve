@@ -9,10 +9,16 @@ const KVQuantConfig = kv_quant.KVQuantConfig;
 const log = @import("../util/log.zig");
 const materializedOwnedCopy = @import("../../mlx/array.zig").materializedOwnedCopy;
 const DenseKVView = @import("../blocks/attention/kv_view.zig").DenseKVView;
+const mlxAllocBytes = @import("../bill/alloc.zig").mlxAllocBytes;
 
 pub fn arrayBytes(arr: mlx.mlx_array) u64 {
     if (arr.ctx == null) return 0;
     return @as(u64, mlx.mlx_array_size(arr)) * @as(u64, mlx.mlx_array_itemsize(arr));
+}
+
+/// What MLX counts for the buffer `arr` holds: its bytes at MLX's allocation size.
+pub fn bufferBytes(arr: mlx.mlx_array) u64 {
+    return mlxAllocBytes(arrayBytes(arr));
 }
 
 // ── KV Cache (standard attention) ──
@@ -152,7 +158,7 @@ pub const KVCache = struct {
         for (self.entries) |e| {
             if (!e.initialized or e.shared_view) continue;
             inline for (.{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases }) |arr| {
-                total += arrayBytes(arr);
+                total += bufferBytes(arr);
             }
         }
         return total;
@@ -441,7 +447,7 @@ pub const KVCache = struct {
 
     fn entryBytes(e: *const KVCacheEntry) u64 {
         var total: u64 = 0;
-        inline for (.{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases }) |arr| total += arrayBytes(arr);
+        inline for (.{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases }) |arr| total += bufferBytes(arr);
         return total;
     }
 

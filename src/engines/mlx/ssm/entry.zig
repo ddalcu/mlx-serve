@@ -86,14 +86,15 @@ pub const SSMCacheEntry = struct {
 };
 
 pub const arrayBytes = @import("../../../sdk/kv/cache.zig").arrayBytes;
+const bufferBytes = @import("../../../sdk/kv/cache.zig").bufferBytes;
 
 pub fn qsaRawKeyBytes(e: *const SSMCacheEntry) u64 {
     return arrayBytes(if (e.qsa_key_buf.ctx != null) e.qsa_key_buf else e.aux_state);
 }
 
-/// A live request's recurrent state: the hybrid's counterpart of its KV.
+/// A live request's recurrent state: the hybrid's counterpart of its KV, each buffer at MLX's allocation size.
 pub fn ssmEntryBytes(e: *const SSMCacheEntry) u64 {
-    return arrayBytes(e.conv_state) + arrayBytes(e.ssm_state) + qsaRawKeyBytes(e);
+    return bufferBytes(e.conv_state) + bufferBytes(e.ssm_state) + bufferBytes(if (e.qsa_key_buf.ctx != null) e.qsa_key_buf else e.aux_state);
 }
 
 /// SSM snapshot value. Holds clones of conv_state and ssm_state via refcount —

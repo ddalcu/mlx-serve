@@ -60,9 +60,19 @@ fn decode(p: *const abi.Parsed, _: u64, rows: u32, _: u8) callconv(.c) u64 {
     return if (rows == verify_rows) fxOf(p).verify_ws else 0;
 }
 
+/// The fixture's layers, each one bf16 KV head as wide as its rate makes it: the full layers' rows sum to `kv`, the
+/// ring layers' to `ring`, as conformance checks a priced plugin's layout (no head where the rate is 0).
 fn layout(p: *const abi.Parsed, _: ?*const abi.LayerSpan, out: [*]abi.LayerCache, cap: u32) callconv(.c) u32 {
+    const f = fxOf(p);
     const n = @min(p.shell.num_hidden_layers, cap);
-    for (out[0..n], 0..) |*o, i| o.* = if (i < fxOf(p).sliding) .{ .kind = .sliding, .window = 128, .kv_heads = 1, .k_dim = 256, .v_dim = 256 } else .{ .kind = .full, .kv_heads = 1, .k_dim = 256, .v_dim = 256 };
+    const rings: u32 = if (p.cache.sliding_ring > 0) f.sliding else 0;
+    const full_dim: u32 = @intCast(f.kv / (@as(u64, n - rings) * 4));
+    const ring_dim: u32 = if (rings > 0) @intCast(f.ring / (@as(u64, rings) * 4)) else 0;
+    for (out[0..n], 0..) |*o, i| {
+        const sliding = i < f.sliding;
+        const dim = if (sliding and rings > 0) ring_dim else full_dim;
+        o.* = .{ .kind = if (sliding) .sliding else .full, .window = if (sliding) 128 else 0, .kv_heads = @intFromBool(dim > 0), .k_dim = dim, .v_dim = dim };
+    }
     return n;
 }
 
@@ -285,14 +295,21 @@ test "price: a plugin that keeps its own prefix-cache snapshot is priced one KV 
     try expectNear((seq_256k * 24_576 + (1 << 20)) * 5 / 4, d);
 }
 
-test "price: a quantized cache is priced at the plugin's own rate for that width, never a rescaled one" {
+test "price: a quantized cache is priced from the layout at the engine's affine scheme for that width, never a rescaled rate" {
     const q = Quiet.on(false);
     defer q.off();
+    const alloc = @import("../../../sdk/bill/alloc.zig");
     var a: Rig = undefined;
-    a.init(.{ .kv = 33_792 }, .{});
+    a.init(.{}, .{});
+    // 8 layers of one 1,056-wide head: packed rows and a scale and a bias every 64, the plugin's rate at 8 bits.
+    const q8: alloc.KvStore = .{ .bits = 8 };
     var b: Rig = undefined;
-    b.init(.{ .kv = 33_792, .kv8 = 9_000 }, .{});
-    try expectNear(reservedCap(seq_256k, reply_1k, 512) * 9_000 * 5 / 4, b.need(seq_256k, reply_1k, 8, 512, .{}) -| a.need(seq_256k, reply_1k, 8, 512, .{}));
+    b.init(.{ .kv = 33_792, .kv8 = 8 * alloc.kvLayerRowBytes(1, 1056, 1056, q8) }, .{});
+    const cap = reservedCap(seq_256k, reply_1k, 512);
+    // Each scale and bias buffer is 547.2 pages at this capacity, so 548: the rate alone under-prices it.
+    const want = 8 * alloc.kvLayerBytes(1, 1056, 1056, cap, q8);
+    try testing.expect(want > cap * b.fx.kv8);
+    try expectNear(want * 5 / 4, b.need(seq_256k, reply_1k, 8, 512, .{}) -| a.need(seq_256k, reply_1k, 8, 512, .{}));
 }
 
 test "price: the per-request ladder prices each rung with the price" {

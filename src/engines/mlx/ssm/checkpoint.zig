@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
+const bufferBytes = @import("../../../sdk/kv/cache.zig").bufferBytes;
 const applyQsaHistoryAt = @import("../../../plugins/qwen4_exp/qsa/checkpoint.zig").applyQsaHistoryAt;
 const attachQsaHistoryToLatest = @import("../../../plugins/qwen4_exp/qsa/checkpoint.zig").attachQsaHistoryToLatest;
 const qsaHistoryRows = @import("../../../plugins/qwen4_exp/qsa/checkpoint.zig").qsaHistoryRows;
@@ -261,15 +262,12 @@ pub fn restoreSsmCheckpoint(
     }
 }
 
-/// Total bytes held by an SSM checkpoint (sum of conv_state + ssm_state across
-/// all layers). Used for hot-cache memory budgeting alongside `KVCacheSnapshot`
-/// bytes.
+/// Total bytes held by an SSM checkpoint (its conv, ssm, aux and pooled buffers across all layers, each at MLX's
+/// allocation size). Used for hot-cache memory budgeting alongside `KVCacheSnapshot` bytes.
 pub fn ssmCheckpointBytes(cp: *const SSMCheckpoint) u64 {
     var total: u64 = 0;
     for (cp.layers) |l| {
-        inline for (.{ l.conv_state, l.ssm_state, l.aux_state, l.qsa_pooled }) |arr| {
-            if (arr.ctx != null) total += @as(u64, mlx.mlx_array_size(arr)) * @as(u64, mlx.mlx_array_itemsize(arr));
-        }
+        inline for (.{ l.conv_state, l.ssm_state, l.aux_state, l.qsa_pooled }) |arr| total += bufferBytes(arr);
     }
     return total;
 }

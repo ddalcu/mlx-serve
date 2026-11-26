@@ -479,7 +479,7 @@ The plugin's memory terms. Without `BillFlags.prices_request` the engine reads o
 | Field | Type | Default | |
 |---|---|---|---|
 | `size` | `u32` | `@sizeOf(Bill)` |  |
-| `kv_per_token` | `u64` | `0` | With `prices_request`: the bytes one token adds to the slot's KV buffers, every full-attention layer and served head included, at `Shape.kv_bits`; the same at every shape. |
+| `kv_per_token` | `u64` | `0` | With `prices_request`: the bytes one token adds to the slot's KV buffers, every full-attention layer and served head included, at `Shape.kv_bits`; the same at every shape. The sum of the layout's rows (`LayerCache.kv_heads`): the engine rounds each buffer from the layout. |
 | `fixed_slot_bytes` | `u64` | `0` | With `prices_request`: the bytes one ring row adds over every sliding layer (`CacheFacts.sliding_ring` rows); 0 without a ring. |
 | `state_per_token` | `u64` | `0` | Without `prices_request`: per-token state beside the KV. With it: must be 0 (its bytes are in `ssm_checkpoint`). |
 | `prefill_streams` | `u64` | `0` | Not a memory term; unread. Must be 0 with `prices_request`. |
@@ -790,8 +790,8 @@ The forward's results: every array is a new reference the host owns. `logits` is
 | `nope` | `bool` | `false` | No rotary position on this layer. |
 | `kv_source` | `i16` | `-1` | The layer whose KV this one reads; -1 = its own. |
 | `window` | `u32` | `0` |  |
-| `kv_heads` | `u32` | `0` |  |
-| `k_dim` | `u32` | `0` | The layer's key and value widths, read for the layer's kind and geometry only: not a memory fact (the KV bytes are `Bill.kv_per_token` and `Bill.fixed_slot_bytes`). |
+| `kv_heads` | `u32` | `0` | The KV heads the layer stores. With `BillFlags.prices_request`, `kv_heads`, `k_dim` and `v_dim` of every layer that keeps its own KV are the memory facts of its K and V buffers: the engine sizes each buffer from them, its KV width and its affine scheme at the buffer's capacity, at MLX's allocation size (`kit.bill.kvLayerBytes`). Their rows (`kit.bill.kvLayerRowBytes`) must sum to `Bill.kv_per_token` over the full layers and to `Bill.fixed_slot_bytes` over the ring layers at every declared width; conformance checks it. |
+| `k_dim` | `u32` | `0` | The layer's key and value widths (see `kv_heads`). |
 | `v_dim` | `u32` | `0` |  |
 
 ### `AuxSnapshotInfo` (extern struct)

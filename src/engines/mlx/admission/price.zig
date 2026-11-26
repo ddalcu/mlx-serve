@@ -10,6 +10,8 @@ const model_mod = @import("../../../sdk/config/model.zig");
 const KVCache = @import("../../../sdk/kv/cache.zig").KVCache;
 const KVQuantConfig = @import("../../../sdk/blocks/attention/kv_quant.zig").KVQuantConfig;
 const sdk_bill = @import("../../../sdk/bill/prefill.zig");
+const alloc = @import("../../../sdk/bill/alloc.zig");
+const mlxAllocBytes = alloc.mlxAllocBytes;
 const generate_mod = @import("../generate.zig");
 const prefill_plan = @import("../generate/prefill_chunk.zig");
 const http_server = @import("../../../host/http/server.zig");
@@ -184,30 +186,78 @@ const Rates = struct {
     decode: @FieldType(abi.Bill, "decode_bytes"),
     groups: [abi.max_row_groups]abi.RowGroup = @splat(.{}),
     group_count: usize = 0,
+    /// The layout's own-KV layer geometries (`BillTerms.kv_shapes`) and the store at this width: each KV buffer's
+    /// bytes at a capacity come from them, at MLX's allocation size.
+    kv_shapes: [plugin_config.Binding.max_kv_shapes]plugin_config.Binding.KvLayers = @splat(.{}),
+    kv_shape_count: usize = 0,
+    store: alloc.KvStore = .{},
+
+    fn kvLayers(r: *const Rates) []const plugin_config.Binding.KvLayers {
+        return r.kv_shapes[0..r.kv_shape_count];
+    }
 
     fn shape(r: Rates, p: u64) abi.Shape {
         return .{ .context = p, .kv_bits = r.bits, .stream_kind = r.kind, .reserved_tokens = r.reserved };
     }
 
-    /// The plugin's own row stores at `tokens` reserved tokens: each group's `capacityFor(ceil(tokens / ratio))` rows
-    /// times its row bytes (`Bill.row_groups`).
+    /// The plugin's own row stores at `tokens` reserved tokens: each group's `capacityFor(ceil(tokens / ratio))` rows of
+    /// each of its stores (`Bill.row_groups`), one buffer a store at MLX's allocation size.
     fn groupBytes(r: Rates, tokens: u64) u64 {
         var sum: u64 = 0;
-        for (r.groups[0..r.group_count]) |g| sum +|= groupRows(g, tokens) *| g.row_bytes;
+        for (r.groups[0..r.group_count]) |g| sum +|= @as(u64, @max(g.stores, 1)) *| storeBytes(g, tokens);
         return sum;
     }
 
     /// The largest one store's buffer of any group at `tokens`: what stands beside a store's grow.
     fn largestStore(r: Rates, tokens: u64) u64 {
         var most: u64 = 0;
-        for (r.groups[0..r.group_count]) |g| most = @max(most, groupRows(g, tokens) *| g.row_bytes / @max(g.stores, 1));
+        for (r.groups[0..r.group_count]) |g| most = @max(most, storeBytes(g, tokens));
         return most;
     }
 
-    /// One full layer's KV buffer at `cap` rows: the old buffer beside a grow of a plugin-owned cache, which grows one
-    /// store at a time (`AuxHooks.reserve`).
-    fn layerBytes(r: Rates, cap: u64) u64 {
-        return cap *| r.kv_per_token / @max(r.full_layers, 1);
+    /// The bytes a row adds over the layout's own-KV layers, ring layers or the rest: the part of `kv_per_token` (or
+    /// `fixed_slot_bytes`) the layout names.
+    fn layoutRate(r: Rates, ring: bool) u64 {
+        var sum: u64 = 0;
+        for (r.kvLayers()) |k| if (k.ring == ring) {
+            sum +|= @as(u64, k.layers) *| alloc.kvLayerRowBytes(k.heads, k.k_dim, k.v_dim, r.store);
+        };
+        return sum;
+    }
+
+    /// The KV buffers of the full layers (`ring` false) or the ring layers at `cap` rows: each layout layer's K and V
+    /// buffers at MLX's allocation size (`kit.bill.kvLayerBytes`), and any part of the plugin's rate the layout does
+    /// not name at the rate (none once conformance passes).
+    fn buffersAt(r: Rates, ring: bool, cap: u64) u64 {
+        var sum: u64 = 0;
+        for (r.kvLayers()) |k| if (k.ring == ring) {
+            sum +|= @as(u64, k.layers) *| alloc.kvLayerBytes(k.heads, k.k_dim, k.v_dim, cap, r.store);
+        };
+        const rate = if (ring) r.ring_row else r.kv_per_token;
+        return sum +| cap *| (rate -| r.layoutRate(ring));
+    }
+
+    /// The full layers' KV buffers at `cap` rows.
+    fn kvAt(r: Rates, cap: u64) u64 {
+        return r.buffersAt(false, cap);
+    }
+
+    /// The ring layers' KV buffers at `cap` ring rows.
+    fn ringAt(r: Rates, cap: u64) u64 {
+        return r.buffersAt(true, cap);
+    }
+
+    /// One layer's KV buffers at `cap` rows, the largest of the full layers (`ring` false) or the ring layers: the old
+    /// buffers beside a layer's grow, which the engine and a plugin-owned cache (`AuxHooks.reserve`) make one layer or
+    /// store at a time.
+    fn oneLayerAt(r: Rates, ring: bool, cap: u64) u64 {
+        var most: u64 = 0;
+        for (r.kvLayers()) |k| if (k.ring == ring) {
+            most = @max(most, alloc.kvLayerBytes(k.heads, k.k_dim, k.v_dim, cap, r.store));
+        };
+        const rate = if (ring) r.ring_row else r.kv_per_token;
+        const layers: u64 = if (ring) r.sliding_layers else r.full_layers;
+        return most +| cap *| (rate -| r.layoutRate(ring)) / @max(layers, 1);
     }
 
     /// One copy of the slot's state at position `p` (`Bill.ssm_checkpoint` at `Shape.context` = p).
@@ -239,7 +289,8 @@ pub fn shapeBits(kv_bits: u64) u8 {
 fn ratesOf(config: *const ModelConfig, kv_bits: u64, kind: abi.StreamKind, reserved: u64) Rates {
     const b = config.plugin.?;
     const t = b.billTerms();
-    var r: Rates = .{ .b = b, .bits = shapeBits(kv_bits), .kind = kind, .reserved = reserved, .kv_per_token = t.kv_per_token, .ring_row = t.ring_row_bytes, .sliding_layers = @max(t.sliding_layers, 1), .full_layers = @max(t.full_layers, 1), .prefill = t.prefill_bytes, .decode = t.decode_bytes, .groups = t.row_groups, .group_count = t.row_group_count };
+    const bits = shapeBits(kv_bits);
+    var r: Rates = .{ .b = b, .bits = bits, .kind = kind, .reserved = reserved, .kv_per_token = t.kv_per_token, .ring_row = t.ring_row_bytes, .sliding_layers = @max(t.sliding_layers, 1), .full_layers = @max(t.full_layers, 1), .prefill = t.prefill_bytes, .decode = t.decode_bytes, .groups = t.row_groups, .group_count = t.row_group_count, .kv_shapes = t.kv_shapes, .kv_shape_count = t.kv_shape_count, .store = .atShapeBits(bits) };
     if (r.bits != 0 or kind != .gpu or reserved != 0) {
         // The rates at this width, kind and reservation are the plugin's own: the engine never rescales one.
         var bill: abi.Bill = .{};
@@ -254,6 +305,12 @@ fn ratesOf(config: *const ModelConfig, kv_bits: u64, kind: abi.StreamKind, reser
         r.group_count = groups.len;
     }
     return r;
+}
+
+/// One store of group `g` at `tokens` reserved tokens: its rows times its share of the group's row bytes (the stores
+/// of a group are alike), at MLX's allocation size.
+fn storeBytes(g: abi.RowGroup, tokens: u64) u64 {
+    return mlxAllocBytes(groupRows(g, tokens) *| (g.row_bytes / @max(g.stores, 1)));
 }
 
 /// A row-store group's rows at `tokens` reserved tokens, by the kit's capacity rule over a row every `ratio` positions,
@@ -365,25 +422,25 @@ pub fn requestPrice(config: *const ModelConfig, r: Request) Price {
     const b = config.plugin.?;
     const engine_state = !b.parsed.caps.owns_decode_state and b.parsed.cache.ssm_state.entries > 0;
     var p: Price = .{ .rows = rows, .cap = cap };
-    p.kv = cap *| t.kv_per_token +| t.groupBytes(cap);
+    p.kv = t.kvAt(cap) +| t.groupBytes(cap);
     var ring_cap: u64 = 0;
     if (t.ring_row > 0) {
         const keep: u64 = b.parsed.cache.sliding_ring;
         const ring = ringRows(keep, r.seq, fwd, reply);
         ring_cap = ring.cap;
-        p.rings = ring.cap *| t.ring_row;
-        p.ring_old = ring.old *| t.ring_row / t.sliding_layers;
+        p.rings = t.ringAt(ring.cap);
+        p.ring_old = t.oneLayerAt(true, ring.old);
     }
     p.state = t.stateAt(rows);
     p.checkpoints = checkpointBytes(config, t, r.seq, r.matched, fwd);
     if (keepsSnapshot(config)) p.snapshot = snapshotBytes(t, r.seq);
     p.drafter = (r.seq +| @min(r.max_tokens, KVCache.RESERVE_GEN_HEADROOM)) *| config.drafter_ctx_bytes_per_token;
     p.prompt_ws = t.promptSet(r.seq, fwd);
-    if (r.checkout_capacity > 0 and r.checkout_capacity < cap) p.warm_grow = r.checkout_capacity *| t.kv_per_token;
+    if (r.checkout_capacity > 0 and r.checkout_capacity < cap) p.warm_grow = t.kvAt(r.checkout_capacity);
     // A plugin that keeps its own decode state copies nothing of the engine's cache at a verify: its copies are its
     // decode working set.
     if (r.spec.verify_snapshot and !b.parsed.caps.owns_decode_state)
-        p.verify_snapshot = cap *| t.kv_per_token +| ring_cap *| t.ring_row +| (if (engine_state) t.stateAt(rows) else 0);
+        p.verify_snapshot = t.kvAt(cap) +| t.ringAt(ring_cap) +| (if (engine_state) t.stateAt(rows) else 0);
     p.decode_ws = t.decodeSet(r.seq +| reply, decodeRows(config));
     return p;
 }
@@ -391,7 +448,7 @@ pub fn requestPrice(config: *const ModelConfig, r: Request) Price {
 /// The prompt-end snapshot a plugin with `CacheHooks.aux` keeps of a slot at `seq`: its KV there and one state copy. The
 /// module decode-end commit copy is the same formula at the committed rows.
 fn snapshotBytes(t: Rates, seq: u64) u64 {
-    return seq *| t.kv_per_token +| t.groupBytes(seq) +| t.stateAt(seq);
+    return t.kvAt(seq) +| t.groupBytes(seq) +| t.stateAt(seq);
 }
 
 /// The module decode-end commit copy at `rows` committed rows (`commit.zig`, claimed before the copy).
@@ -458,8 +515,8 @@ pub const GrowQuery = struct {
     rows: u64 = verify_rows,
 };
 
-/// The new rows times `kv_per_token` (twice on a spec path that snapshots: the verify copies them too), each row
-/// group's new rows, and the one old buffer that stands beside the new ones while the engine or the plugin grows one
+/// The KV buffers' growth to the new capacity, each at MLX's allocation size (twice on a spec path that snapshots: the
+/// verify copies them too), each row group's new rows, and the one old buffer that stands beside the new ones while the engine or the plugin grows one
 /// layer or store at a time. Null when the next step's rows still fit.
 pub fn growPrice(config: *const ModelConfig, q: GrowQuery) ?Grow {
     const needed = q.used +| q.rows;
@@ -468,9 +525,9 @@ pub fn growPrice(config: *const ModelConfig, q: GrowQuery) ?Grow {
     const next: u64 = KVCache.capacityFor(@intCast(q.reserve_tokens), @intCast(q.grow_limit), @intCast(q.cap), @intCast(needed));
     const copies: u64 = if (q.snapshots) 2 else 1;
     const groups = t.groupBytes(next) -| t.groupBytes(q.cap);
-    const layer = q.engine_layer_bytes orelse t.layerBytes(q.cap);
+    const layer = q.engine_layer_bytes orelse t.oneLayerAt(false, q.cap);
     const old = @max(layer, if (groups > 0) t.largestStore(q.cap) else 0);
-    return .{ .cap = next, .bytes = (next -| q.cap) *| t.kv_per_token *| copies +| groups +| old, .old = old };
+    return .{ .cap = next, .bytes = (t.kvAt(next) -| t.kvAt(q.cap)) *| copies +| groups +| old, .old = old };
 }
 
 /// What a plugin that keeps a slot's KV holds once the engine reserved it `cap` rows (`AuxHooks.reserve`, D3's mark):
@@ -478,7 +535,7 @@ pub fn growPrice(config: *const ModelConfig, q: GrowQuery) ?Grow {
 pub fn moduleHeldBytes(config: *const ModelConfig, kv_bits: u64, cap: u64) u64 {
     if (!config.pricesRequest()) return 0;
     const t = ratesOf(config, servedKvBits(config, kv_bits), plugin_config.servedStreamKind(), cap);
-    return cap *| t.kv_per_token +| t.groupBytes(cap) +| t.stateAt(cap);
+    return t.kvAt(cap) +| t.groupBytes(cap) +| t.stateAt(cap);
 }
 
 /// An SSD restore's transient: its peak above the bytes it then holds. The read keeps every chunk array alive while it
@@ -488,7 +545,7 @@ pub fn restoreTransient(config: *const ModelConfig, kv_bits: u64, rows: u64, per
     if (rows == 0) return 0;
     if (!config.pricesRequest()) return rows *| per_token;
     const t = ratesOf(config, servedKvBits(config, kv_bits), plugin_config.servedStreamKind(), rows);
-    return rows *| t.kv_per_token +| t.groupBytes(rows) +| t.stateAt(rows);
+    return t.kvAt(rows) +| t.groupBytes(rows) +| t.stateAt(rows);
 }
 
 /// A vision job's claim: the tower's working set for its largest item plus every item's output rows, plus the embedding
@@ -512,8 +569,8 @@ pub fn visionJobBytes(model: ?*const ModelConfig, vision: *const ModelConfig, it
 pub fn embedJobBytes(config: *const ModelConfig, rows: u64) u64 {
     const hidden: u64 = config.hidden_size;
     const ws_row = 4 * (4 * hidden + 2 * @as(u64, config.intermediate_size));
-    const kv_row: u64 = if (config.pricesRequest()) ratesOf(config, 16, plugin_config.servedStreamKind(), rows).kv_per_token else config.kvBytesPerToken();
-    return rows *| (ws_row +| kv_row +| hidden * 4);
+    const kv: u64 = if (config.pricesRequest()) ratesOf(config, 16, plugin_config.servedStreamKind(), rows).kvAt(rows) else rows *| config.kvBytesPerToken();
+    return rows *| (ws_row +| hidden * 4) +| kv;
 }
 
 /// The chunk the engine runs for a `seq`-token prompt (generate/init.zig's, at the prompt's final KV length): an explicit
@@ -565,13 +622,14 @@ test "reservedRows: every prompt reserves its reply, held to 8,192 tokens and th
 /// A priced fixture for the price's own terms: `kv` bytes a row, `state` a copy, an `ws` working set.
 const Probe = struct {
     var kv: u64 = 1000;
+    var ring: u64 = 0;
     var state: u64 = 0;
     var ws: u64 = 0;
     var groups: []const abi.RowGroup = &.{};
     /// `decode_bytes` per row asked: 0 = a decode forward of no working set.
     var decode_row: u64 = 0;
     fn bill(_: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
-        out.* = .{ .kv_per_token = kv, .ssm_checkpoint = state, .prefill_bytes = &prefill, .decode_bytes = &decode, .flags = .{ .prices_request = true }, .row_group_count = @intCast(groups.len) };
+        out.* = .{ .kv_per_token = kv, .fixed_slot_bytes = ring, .ssm_checkpoint = state, .prefill_bytes = &prefill, .decode_bytes = &decode, .flags = .{ .prices_request = true }, .row_group_count = @intCast(groups.len) };
         @memcpy(out.row_groups[0..groups.len], groups);
     }
     fn prefill(_: *const abi.Parsed, _: u64, _: u32, _: u8, _: u64) callconv(.c) u64 {
@@ -696,8 +754,9 @@ test "price row sushi_ds41: row stores at ratios 1, 4 and 128 are priced by the 
         Probe.groups = &.{};
     }
     const p = requestPrice(&cfg, .{ .seq = 16_384, .max_tokens = 1024, .chunk = 4096 });
-    // 21,504 reserved tokens: 21,504 rows at ratio 1, 5,376 at 4, and ceil(168) rounded to one 256-row step at 128.
-    const want: u64 = 21_504 * 896 + 5376 * 704 + 256 * 288;
+    // 21,504 reserved tokens: 21,504 rows at ratio 1, 5,376 at 4, and ceil(168) rounded to one 256-row step at 128,
+    // each store at MLX's allocation size (the first two are whole pages; 73,728 B is 4.5 pages, so 5).
+    const want: u64 = 21_504 * 896 + 5376 * 704 + 5 * 16_384;
     try testing.expectEqual(want, p.kv);
     // One kv_per_token of 896 + 704 / 4 + 288 / 128 (2.25 truncated to 2) under-bills these rows.
     try testing.expect(21_504 * (896 + 704 / 4 + 288 / 128) < want);
@@ -705,4 +764,58 @@ test "price row sushi_ds41: row stores at ratios 1, 4 and 128 are priced by the 
     const g = growPrice(&cfg, .{ .kv_bits = 16, .cap = 21_504, .used = 21_504, .engine_layer_bytes = 0 }).?;
     try testing.expectEqual(@as(u64, 26_880), g.cap);
     try testing.expectEqual(@as(u64, 5376 * 896 + 1536 * 704 + 0 * 288 + 21_504 * 896), g.bytes);
+}
+
+test "price row: the KV, ring and grow terms are each layout layer's K and V buffers at MLX's allocation size" {
+    const Layout = struct {
+        /// Two full layers of one 72-wide head and one sliding layer of two, bf16: 144 B a row a side on a full layer.
+        fn layout(_: *const abi.Parsed, _: ?*const abi.LayerSpan, out: [*]abi.LayerCache, cap: u32) callconv(.c) u32 {
+            const ls = [_]abi.LayerCache{
+                .{ .kind = .full, .kv_heads = 1, .k_dim = 72, .v_dim = 72 },
+                .{ .kind = .sliding, .kv_heads = 2, .k_dim = 72, .v_dim = 72 },
+                .{ .kind = .full, .kv_heads = 1, .k_dim = 72, .v_dim = 72 },
+            };
+            for (ls[0..@min(cap, ls.len)], 0..) |l, i| out[i] = l;
+            return ls.len;
+        }
+    };
+    var table: abi.ModelTable = undefined;
+    var b: plugin_config.Binding = undefined;
+    var cfg = Probe.config(&table, &b);
+    table.cache = &.{ .layout = &Layout.layout };
+    b.parsed.cache.sliding_ring = 1024;
+    const l = http_server.launch();
+    const saved = l.prefix_cache_capacity;
+    defer l.prefix_cache_capacity = saved;
+    l.prefix_cache_capacity = 0;
+    // The rates the layout sums to, as conformance checks them; 100 B a row more names a store the layout does not.
+    Probe.kv = 2 * 2 * 144 + 100;
+    Probe.ring = 2 * 2 * 144;
+    defer {
+        Probe.kv = 1000;
+        Probe.ring = 0;
+    }
+    const p = requestPrice(&cfg, .{ .seq = 700, .max_tokens = 64, .chunk = 512, .spec = .{ .verify_snapshot = true } });
+    // 1,280 rows: each 184,320 B buffer is 11.25 pages, so 12; the unnamed 100 B a row stay at the rate.
+    try testing.expectEqual(@as(u64, 1280), p.cap);
+    const full: u64 = 4 * 12 * 16_384 + 1280 * 100;
+    try testing.expectEqual(full, p.kv);
+    try testing.expect(full > 1280 * Probe.kv);
+    // The ring's buffers at the ring's capacity, the same way, and one ring layer's old buffers beside its regrow.
+    const ring = ringRows(1024, 700, 512, p.rows -| 700 -| 512);
+    try testing.expectEqual(alloc.kvLayerBytes(2, 72, 72, ring.cap, .{}), p.rings);
+    try testing.expectEqual(alloc.kvLayerBytes(2, 72, 72, ring.old, .{}), p.ring_old);
+    // A verify's copy is every buffer once more, at the same sizes.
+    try testing.expectEqual(full + p.rings, p.verify_snapshot);
+    // A grow to 1,792 rows: each buffer's growth (15.75 pages, so 16, past 12) and one full layer's old buffers with
+    // its share of the unnamed rows.
+    const g = growPrice(&cfg, .{ .kv_bits = 16, .cap = 1280, .used = 1278 }).?;
+    try testing.expectEqual(@as(u64, 1792), g.cap);
+    const one_layer: u64 = 2 * 12 * 16_384 + 1280 * 100 / 2;
+    try testing.expectEqual(one_layer, g.old);
+    try testing.expectEqual(4 * 4 * 16_384 + 512 * 100 + one_layer, g.bytes);
+    // At 8 bits the store is the engine's affine scheme: packed, scale and bias buffers a side.
+    const q = requestPrice(&cfg, .{ .seq = 700, .max_tokens = 64, .chunk = 512, .kv_bits = 8 });
+    const q_rest = Probe.kv - 2 * alloc.kvLayerRowBytes(1, 72, 72, .{ .bits = 8 });
+    try testing.expectEqual(2 * alloc.kvLayerBytes(1, 72, 72, 1280, .{ .bits = 8 }) + 1280 * q_rest, q.kv);
 }

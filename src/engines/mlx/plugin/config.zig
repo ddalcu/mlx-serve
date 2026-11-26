@@ -52,11 +52,25 @@ pub const Binding = struct {
         /// Full-attention and sliding layers that keep their own KV (`CacheHooks.layout`).
         full_layers: u32 = 0,
         sliding_layers: u32 = 0,
+        /// The geometries of the layers that keep their own KV (`CacheHooks.layout`'s `kv_heads`, `k_dim`, `v_dim`),
+        /// `kv_shape_count` of them: the memory facts the price rounds each KV buffer from. Conformance checks they sum
+        /// to `kv_per_token` and `fixed_slot_bytes`.
+        kv_shapes: [max_kv_shapes]KvLayers = @splat(.{}),
+        kv_shape_count: u32 = 0,
+
+        pub fn kvLayers(t: *const BillTerms) []const KvLayers {
+            return t.kv_shapes[0..t.kv_shape_count];
+        }
 
         pub fn prices(t: BillTerms) bool {
             return if (t.flags) |f| f.prices_request else false;
         }
     };
+
+    /// One geometry of layers that keep their own KV, how many layers have it, and whether they keep a ring
+    /// (`CacheFacts.sliding_ring`; a sliding layer without one keeps every row, as a full layer does).
+    pub const KvLayers = struct { heads: u32 = 0, k_dim: u32 = 0, v_dim: u32 = 0, ring: bool = false, layers: u32 = 0 };
+    pub const max_kv_shapes = 8;
 
     pub fn billTerms(b: *const Binding) BillTerms {
         if (b.bill_terms) |t| return t;
@@ -85,12 +99,27 @@ pub const Binding = struct {
             var buf: [128]abi.LayerCache = undefined;
             const n = layout(&b.parsed, null, &buf, buf.len);
             for (buf[0..@min(n, buf.len)]) |l| if (l.kv_source < 0) switch (l.kind) {
-                .full => t.full_layers += 1,
-                .sliding => t.sliding_layers += 1,
+                .full, .sliding => {
+                    if (l.kind == .full) t.full_layers += 1 else t.sliding_layers += 1;
+                    addKvLayer(&t, l, l.kind == .sliding and b.parsed.cache.sliding_ring > 0);
+                },
                 else => {},
             };
         } else t.full_layers = b.parsed.shell.num_hidden_layers;
         return t;
+    }
+
+    /// Counts layer `l`'s KV geometry in `t`. A layer that names none, or a layout with more geometries than
+    /// `max_kv_shapes`, leaves its rows to the rate (`kv_per_token`), which conformance then fails by name.
+    fn addKvLayer(t: *BillTerms, l: abi.LayerCache, ring: bool) void {
+        if (l.kv_heads == 0 or l.k_dim == 0) return;
+        for (t.kv_shapes[0..t.kv_shape_count]) |*k| if (k.heads == l.kv_heads and k.k_dim == l.k_dim and k.v_dim == l.v_dim and k.ring == ring) {
+            k.layers += 1;
+            return;
+        };
+        if (t.kv_shape_count == max_kv_shapes) return;
+        t.kv_shapes[t.kv_shape_count] = .{ .heads = l.kv_heads, .k_dim = l.k_dim, .v_dim = l.v_dim, .ring = ring, .layers = 1 };
+        t.kv_shape_count += 1;
     }
 
     /// Why a priced bill cannot be served, or null: the bounded reply headroom replaces a whole-request reservation and a

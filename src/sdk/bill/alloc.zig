@@ -1,6 +1,7 @@
 //! MLX's allocation size: the bytes MLX's Metal allocator counts in active memory for one buffer of `n` bytes, at the
 //! MLX pin (`lib/mlx-src/mlx/backend/metal/allocator.cpp`, `MetalAllocator::malloc`). Every byte count the price or a
-//! plugin's Bill gives for one buffer goes through `mlxAllocBytes`; no other code rounds.
+//! plugin's Bill gives for one buffer goes through `mlxAllocBytes`; no other code rounds. A layer's own K and V buffers
+//! at a capacity are `kvLayerBytes`, from the layout's geometry and the KV store.
 
 const std = @import("std");
 
@@ -14,6 +15,69 @@ pub const page_bytes: u64 = 16 * 1024;
 pub fn mlxAllocBytes(n: u64) u64 {
     if (n <= page_bytes) return n;
     return ((n - 1) / page_bytes + 1) *| page_bytes;
+}
+
+/// What one layer's K and V buffers store (`CacheHooks.layout`'s `kv_heads`, `k_dim`, `v_dim` under
+/// `BillFlags.prices_request`): `bits` 0 = dense rows of `elem_bytes` each (2 = the activation dtype, 4 = f32), or 4 or 8
+/// = the engine's affine scheme, a packed buffer and a scale and a bias buffer per side, one pair every `affine_group`
+/// elements, in the activation dtype.
+pub const KvStore = struct {
+    bits: u8 = 0,
+    elem_bytes: u8 = 2,
+
+    /// The store at `Shape.kv_bits` (0 = the activation dtype, 32 = f32, 8 or 4 = affine).
+    pub fn atShapeBits(bits: u8) KvStore {
+        return switch (bits) {
+            0, 16 => .{},
+            32 => .{ .elem_bytes = 4 },
+            else => .{ .bits = bits },
+        };
+    }
+};
+
+/// The engine's affine KV group (`KVQuantConfig.affine`).
+pub const affine_group: u64 = 64;
+
+/// The row bytes of each buffer one side (K or V) of a layer keeps, `heads` heads of width `dim`: one buffer dense;
+/// packed, scales and biases affine.
+fn sideRows(heads: u64, dim: u64, store: KvStore) [3]u64 {
+    if (store.bits == 0) return .{ heads * dim * store.elem_bytes, 0, 0 };
+    const pair = heads * ((dim + affine_group - 1) / affine_group);
+    return .{ heads * dim * store.bits / 8, pair * store.elem_bytes, pair * store.elem_bytes };
+}
+
+/// The bytes one row adds to a layer's own K and V buffers: the rate `Bill.kv_per_token` sums over its layers (and
+/// `Bill.fixed_slot_bytes` over its ring layers). Not rounded: a rate is not a buffer.
+pub fn kvLayerRowBytes(heads: u64, k_dim: u64, v_dim: u64, store: KvStore) u64 {
+    var sum: u64 = 0;
+    for (sideRows(heads, k_dim, store) ++ sideRows(heads, v_dim, store)) |r| sum += r;
+    return sum;
+}
+
+/// The bytes MLX allocates for a layer's own K and V buffers at `rows` rows of capacity: each buffer through
+/// `mlxAllocBytes`.
+pub fn kvLayerBytes(heads: u64, k_dim: u64, v_dim: u64, rows: u64, store: KvStore) u64 {
+    var sum: u64 = 0;
+    for (sideRows(heads, k_dim, store) ++ sideRows(heads, v_dim, store)) |r| sum +|= mlxAllocBytes(rows *| r);
+    return sum;
+}
+
+test "kvLayerBytes: each of a layer's K and V buffers at MLX's allocation size, dense and affine" {
+    // Dense bf16, 8 heads x 128: 2,048 B a row a side; 768 rows is 96 pages a side, already whole.
+    try std.testing.expectEqual(@as(u64, 2 * 768 * 2048), kvLayerBytes(8, 128, 128, 768, .{}));
+    try std.testing.expectEqual(@as(u64, 4096), kvLayerRowBytes(8, 128, 128, .{}));
+    // Affine 8-bit: 1,024 B packed and 32 B each of scales and biases a row a side. At 384 rows the packed buffers are
+    // whole pages and each 12,288 B scale or bias buffer is under a page, so its own length.
+    try std.testing.expectEqual(@as(u64, 2 * (384 * 1024 + 2 * 12_288)), kvLayerBytes(8, 128, 128, 384, .{ .bits = 8 }));
+    // At 768 rows a scale buffer is 24,576 B: two pages.
+    try std.testing.expectEqual(@as(u64, 2 * (768 * 1024 + 2 * 32_768)), kvLayerBytes(8, 128, 128, 768, .{ .bits = 8 }));
+    // The rate is the kit's kvBytesPerTokenAtBits on a 64-wide group.
+    const dense = kvLayerRowBytes(8, 128, 128, .{});
+    try std.testing.expectEqual(@import("prefill.zig").kvBytesPerTokenAtBits(dense, 8), kvLayerRowBytes(8, 128, 128, .{ .bits = 8 }));
+    try std.testing.expectEqual(@import("prefill.zig").kvBytesPerTokenAtBits(dense, 4), kvLayerRowBytes(8, 128, 128, .{ .bits = 4 }));
+    // MLA-shaped: keys 192 wide, values 128; f32.
+    try std.testing.expectEqual(@as(u64, mlxAllocBytes(100 * 192 * 4) + mlxAllocBytes(100 * 128 * 4)), kvLayerBytes(1, 192, 128, 100, .atShapeBits(32)));
+    try std.testing.expectEqual(@as(u64, 0), kvLayerBytes(8, 128, 128, 0, .{}));
 }
 
 test "mlxAllocBytes: nothing for an empty array, a buffer's own length up to a page, whole pages past one" {
