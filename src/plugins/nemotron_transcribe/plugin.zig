@@ -12,7 +12,7 @@ const quant_abi = @import("../../abi/quant.zig");
 const json = @import("../../sdk/config/json.zig");
 const nh = @import("../nemotron_h/plugin.zig");
 const nh_config = @import("../nemotron_h/config.zig");
-const sdk_bill = @import("../../sdk/bill/prefill.zig");
+const bill_mod = @import("bill.zig");
 const bill_alloc = @import("../../sdk/bill/alloc.zig");
 const mlxAllocBytes = bill_alloc.mlxAllocBytes;
 pub const config = @import("config.zig");
@@ -69,15 +69,14 @@ fn bill(p: *const abi.Parsed, shape: *const abi.Shape, out: *abi.Bill) callconv(
 }
 
 /// A decode or verify forward of `rows` rows over `seq` keys: the prompt forward's formula at that width.
-fn decodeBytes(p: *const abi.Parsed, seq: u64, rows: u32, kv_bits: u8) callconv(.c) u64 {
-    return prefillBytes(p, seq, rows, kv_bits, 0);
+/// A decode or verify forward of `rows` rows over `seq` keys (`bill.zig`): one graph, every layer at once.
+fn decodeBytes(p: *const abi.Parsed, seq: u64, rows: u32, _: u8) callconv(.c) u64 {
+    return bill_mod.decodeBytes(p, seq, rows);
 }
 
-fn prefillBytes(p: *const abi.Parsed, seq: u64, chunk: u32, _: u8, _: u64) callconv(.c) u64 {
-    const c = nh_config.of(p);
-    const routed: u64 = @as(u64, c.moe.top_k) * c.moe.intermediate + c.moe.shared_intermediate;
-    const stream: u64 = if (c.moe.experts > 0) 4 * @as(u64, c.moe.top_k) * 2 * (@as(u64, c.hidden_size) + c.moe.intermediate) * 2 else 0;
-    return sdk_bill.forwardWorkingSet(seq, chunk, c.num_attention_heads, c.head_dim, c.hidden_size, @max(c.intermediate_size, routed), seq, stream);
+/// A prompt forward of `chunk` rows over `seq` keys (`bill.zig`): a cadence group's layers beside the stream.
+fn prefillBytes(p: *const abi.Parsed, seq: u64, chunk: u32, kv_bits: u8, _: u64) callconv(.c) u64 {
+    return bill_mod.prefillBytes(p, seq, chunk, kv_bits);
 }
 
 // The trunk's MTP head (`nemotron_h`'s, read from `llm.mtp.*` in this pack) and its table for drafters, on the trunk
@@ -358,6 +357,7 @@ test {
     _ = config;
     _ = perception;
     _ = @import("ctc_align.zig");
+    _ = bill_mod;
 }
 
 test "nemotron_transcribe bill: KV on the attention layer only, a Mamba2 layer's f32 scan and bf16 conv window in the state" {
