@@ -20,7 +20,6 @@ const log = @import("../../sdk/util/log.zig");
 const rel = @import("../inkling/attention.zig");
 const layers = @import("layers.zig");
 const MoeBank = @import("../../sdk/bases/blocks/moe.zig").Bank;
-const log = @import("../../sdk/util/log.zig");
 
 const lever = @import("config.zig").lever;
 const optIn = @import("config.zig").optIn;
