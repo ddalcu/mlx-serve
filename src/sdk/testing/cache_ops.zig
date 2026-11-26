@@ -95,7 +95,14 @@ const Entry = kv_ops.Entry;
 const Adapter = kv_ops.For(Entry);
 
 /// The test cache's `CacheOps`: the kit's adapter over `KVCache`, as the engine and a plugin-driven trunk use it.
-pub const ops: abi.CacheOps = Adapter.ops;
+/// The kit's adapter over the test cache's own slots. They are not the engine's `cache_ops.Slot` (its entries are
+/// another type), so the table does not claim `sdk_slots`: an in-tree model that reads an engine slot directly
+/// (qwen4_exp) keeps its own caches here instead of reading this slot as one.
+pub const ops: abi.CacheOps = blk: {
+    var o = Adapter.ops;
+    o.sdk_slots = false;
+    break :blk o;
+};
 
 fn mx(a: abi.Array) Array {
     return .{ .ctx = a.ctx };
