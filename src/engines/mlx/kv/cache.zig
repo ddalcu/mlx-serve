@@ -1521,10 +1521,11 @@ fn evalLayers(cache: *const KVCache) !void {
     try mlx.check(mlx.mlx_eval(vec));
 }
 
-/// A 3-row verify after 600 rows written into each layer's 1,024-row buffer: the rise in active memory once the verify's
-/// write is evaluated, beside the cache's held bytes, with or without the verify's KV snapshot standing. The first write
-/// is evaluated before the first reading, so the rise is the verify's alone.
-fn verifyRise(cfg: KVQuantConfig, layers: u32, snapshot: bool, s: mlx.mlx_stream) !struct { held: u64, rise: u64 } {
+/// A 3-row verify after 600 rows written into each layer's 1,024-row buffer, with or without the verify's KV snapshot
+/// standing: the cache's held bytes before it, and the bytes of the buffers the write left in new storage (the ones it
+/// copied rather than wrote in place), each at MLX's allocation size. Read per buffer: active memory at that point also
+/// gives back what the first write left alive, so it is not the copy.
+fn verifyCopy(cfg: KVQuantConfig, layers: u32, snapshot: bool, s: mlx.mlx_stream) !struct { held: u64, copied: u64, buffers: u32 } {
     var cache = try KVCache.initWithConfig(testing.allocator, layers, cfg);
     defer cache.deinit();
     cache.reserve(1024);
@@ -1536,9 +1537,15 @@ fn verifyRise(cfg: KVQuantConfig, layers: u32, snapshot: bool, s: mlx.mlx_stream
     }
     try evalLayers(&cache);
     const held = cache.heldBytes().full;
-    _ = mlx.mlx_clear_cache();
-    var before: usize = 0;
-    _ = mlx.mlx_get_active_memory(&before);
+    // Where each buffer's storage is before the verify writes.
+    var before: [8 * 6]usize = undefined;
+    var n: usize = 0;
+    for (cache.entries) |*e| inline for (.{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases }) |arr| {
+        if (arr.ctx != null) {
+            before[n] = @intFromPtr(mlx.mlx_array_data_uint32(arr));
+            n += 1;
+        }
+    };
     var snap: ?KVCacheSnapshot = if (snapshot) try cache.snapshot() else null;
     defer if (snap) |*sn| sn.deinit();
     const k = try rowsWide(600, 3, 64, s);
@@ -1548,32 +1555,44 @@ fn verifyRise(cfg: KVQuantConfig, layers: u32, snapshot: bool, s: mlx.mlx_stream
         view.deinit();
     }
     try evalLayers(&cache);
-    var after: usize = 0;
-    _ = mlx.mlx_get_active_memory(&after);
-    return .{ .held = held, .rise = after -| before };
+    var copied: u64 = 0;
+    var buffers: u32 = 0;
+    var i: usize = 0;
+    for (cache.entries) |*e| inline for (.{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases }) |arr| {
+        if (arr.ctx != null) {
+            if (@intFromPtr(mlx.mlx_array_data_uint32(arr)) != before[i]) {
+                copied += sdk_cache.bufferBytes(arr);
+                buffers += 1;
+            }
+            i += 1;
+        }
+    };
+    return .{ .held = held, .copied = copied, .buffers = buffers };
 }
 
 test "a verify's KV snapshot makes its write copy each buffer it writes once, at its capacity: the price's verify_snapshot term" {
     if (mlx.virtualGpu() or mlx.noGpuBackend()) return error.SkipZigTest;
     const s = mlx.gpuStream();
-    // Dense, one layer: the snapshot keeps the old buffers, so the write allocates one more copy of both.
-    const dense = try verifyRise(.dense, 1, true, s);
+    // Dense, one layer: the snapshot keeps the old buffers, so the write copies both, exactly the held bytes.
+    const dense = try verifyCopy(.dense, 1, true, s);
     try testing.expectEqual(@as(u64, 1024 * 64 * 4 * 2), dense.held);
-    try testing.expect(dense.rise >= dense.held and dense.rise < dense.held + dense.held / 2);
+    try testing.expectEqual(dense.held, dense.copied);
+    try testing.expectEqual(@as(u32, 2), dense.buffers);
     // Without a snapshot the write is donated in place: no copy.
-    const donated = try verifyRise(.dense, 1, false, s);
-    try testing.expect(donated.rise < donated.held / 4);
-    // Affine 8-bit and 4-bit: the write copies at most the cache's own bytes at that width, the term the price counts
-    // (measured 40,728 B of 147,456 at 8 bits: the price is conservative there).
+    const donated = try verifyCopy(.dense, 1, false, s);
+    try testing.expectEqual(@as(u64, 0), donated.copied);
+    // Affine 8-bit and 4-bit: all six buffers copy once, exactly the cache's own bytes at that width (147,456 B at
+    // 8 bits here; the active-memory rise read 40,728 B only because the first write's quantized rows went then).
     inline for (.{ 8, 4 }) |bits| {
-        const q = try verifyRise(.affine(bits), 1, true, s);
-        if (!(q.rise > 0 and q.rise <= q.held)) std.debug.print("affine {d}-bit verify: rise {d} B, held {d} B\n", .{ bits, q.rise, q.held });
-        try testing.expect(q.rise > 0 and q.rise <= q.held);
+        const q = try verifyCopy(.affine(bits), 1, true, s);
+        if (q.copied != q.held) std.debug.print("affine {d}-bit verify: copied {d} B in {d} buffers, held {d} B\n", .{ bits, q.copied, q.buffers, q.held });
+        try testing.expectEqual(q.held, q.copied);
+        try testing.expectEqual(@as(u32, 6), q.buffers);
     }
-    // Two layers: each layer's buffer copies once, never more.
-    const two = try verifyRise(.dense, 2, true, s);
+    // Two layers: each layer's buffers copy once, never more.
+    const two = try verifyCopy(.dense, 2, true, s);
     try testing.expectEqual(2 * dense.held, two.held);
-    try testing.expect(two.rise >= two.held and two.rise < two.held + two.held / 2);
+    try testing.expectEqual(two.held, two.copied);
 }
 
 test "a layer's KV buffers hold what the kit's kvLayerBytes prices at their capacity: MLX's allocation size, exactly" {
