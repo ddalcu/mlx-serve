@@ -22,7 +22,7 @@ const draft = @import("draft.zig");
 const dflash2 = @import("dflash2.zig");
 const kv = @import("../../sdk/bases/kv.zig");
 const rounds = @import("../../sdk/spec/rounds.zig");
-const sdk_bill = @import("../../sdk/bill/prefill.zig");
+const bill_mod = @import("bill.zig");
 const bill_alloc = @import("../../sdk/bill/alloc.zig");
 const mlxAllocBytes = bill_alloc.mlxAllocBytes;
 const sdk_host = @import("../../sdk/host.zig");
@@ -305,10 +305,19 @@ pub const Model = struct {
                     loop_stack = blocks;
                     loop_blocks = n_blocks;
                 } else {
-                    bank = try g.sliceAxis(blocks.?, 2, loop_blocks + 1, n_blocks);
-                    bank_partial = try layers.passOutput(g, &w.body, h);
+                    // The pass before's bank and stack go once the next pass's are made: the graph that reads them
+                    // holds what it still needs, and a handle kept to the end of the forward holds a stack per pass.
+                    const next_bank = try g.sliceAxis(blocks.?, 2, loop_blocks + 1, n_blocks);
+                    const next_partial = try layers.passOutput(g, &w.body, h);
+                    if (bank.ctx != null) {
+                        g.drop(bank);
+                        g.drop(bank_partial);
+                    }
+                    bank = next_bank;
+                    bank_partial = next_partial;
                     if (h.ctx != loop_in.ctx) g.drop(h);
                     h = loop_in;
+                    dropStack(g, blocks, loop_stack);
                     blocks = loop_stack;
                     n_blocks = loop_blocks;
                 }
@@ -316,23 +325,16 @@ pub const Model = struct {
             if (spec) |sp| for (sp.visits, 0..) |tap, k| if (tap == v) {
                 taps[k] = try g.keep(h);
             };
-            var lg = g.scope();
-            defer lg.deinit();
-            c.g = &lg;
             c.layer = @intCast(v);
-            const L = &w.body.layers[at.layer];
-            const messaged = at.pass > 0;
             const open: ?*kernels.Open = if (spec) |sp| (if (sp.opens) |o| &o[v] else null) else null;
-            const stepped: ?layers.Post = try kernels.visit(&c, L, &w.body, h, blocks, if (messaged) .{ bank, bank_partial } else null, open);
-            // A verify's rows must not reach the caches, nor batched slots the one-sequence chain.
-            if (stepped == null and (open != null or batched)) return error.Inkling2KernelVisit;
-            const out = stepped orelse try layers.layerForward(L, &w.body, &c, h, blocks, if (messaged) try layers.messagesFor(&lg, L, bank, bank_partial) else null);
-            c.g = g;
+            const out = try visitScoped(g, &c, &w.body.layers[at.layer], &w.body, h, blocks, if (at.pass > 0) .{ bank, bank_partial } else null, open, batched);
             const old = h;
-            h = try g.keep(out.h);
+            h = out.h;
             if (out.blocks) |stack| {
-                blocks = try g.keep(stack);
+                const before = blocks;
+                blocks = stack;
                 n_blocks += 1;
+                dropStack(g, before, loop_stack);
             }
             if (old.ctx != loop_in.ctx) g.drop(old);
             try run.capture(g, @intCast(v), h);
@@ -356,6 +358,29 @@ pub const Model = struct {
         return run.finish(g, &c, final, layers.Head, &w.head);
     }
 };
+
+/// One layer visit in a scope of its own: its arrays are released before the forward's eval point, so only its output
+/// stream and the stack it opened (both kept by `g`) stay held, never the visit's every intermediate at once.
+/// `bank` is the last pass's bank and normed output on a later loop pass.
+fn visitScoped(g: *ops.Graph, c: *block.Ctx, L: *const layers.Layer, body: *const layers.Body, h: ops.Array, blocks: ?ops.Array, bank: ?[2]ops.Array, open: ?*kernels.Open, batched: bool) !layers.Post {
+    var lg = g.scope();
+    defer lg.deinit();
+    c.g = &lg;
+    defer c.g = g;
+    const stepped: ?layers.Post = try kernels.visit(c, L, body, h, blocks, bank, open);
+    // A verify's rows must not reach the caches, nor batched slots the one-sequence chain.
+    if (stepped == null and (open != null or batched)) return error.Inkling2KernelVisit;
+    const out = stepped orelse try layers.layerForward(L, body, c, h, blocks, if (bank) |bk| try layers.messagesFor(&lg, L, bk[0], bk[1]) else null);
+    return .{ .h = try g.keep(out.h), .blocks = if (out.blocks) |stack| try g.keep(stack) else null };
+}
+
+/// Frees `old`, a block stack a newer one replaced, unless it is the loop's saved stack: only the newest stack, the
+/// loop's and the bank's stay held through the forward.
+fn dropStack(g: *ops.Graph, old: ?ops.Array, loop_stack: ?ops.Array) void {
+    const o = old orelse return;
+    if (loop_stack) |l| if (l.ctx == o.ctx) return;
+    g.drop(o);
+}
 
 pub const table = abi.ModelTable{
     .name = abi.Str.of(plugin.name),
@@ -1373,19 +1398,19 @@ fn bill(p: *const abi.Parsed, shape: *const abi.Shape, out: *abi.Bill) callconv(
         // The engine's cache stores these rows: the activation dtype or its affine widths.
         .kv_widths = .{ .activation = true, .q8 = true, .q4 = true },
     };
+    bill_mod.writeRetained(p, out);
 }
 
-/// A decode or verify forward of `rows` rows over `seq` keys: the prompt forward's formula at that width.
-fn decodeBytes(p: *const abi.Parsed, seq: u64, rows: u32, kv_bits: u8) callconv(.c) u64 {
-    return prefillBytes(p, seq, rows, kv_bits, 0);
+/// A decode or verify forward of `rows` rows over `seq` keys (`bill.zig`): one graph, a draft verify's visits joining
+/// the cache's rows with their own.
+fn decodeBytes(p: *const abi.Parsed, seq: u64, rows: u32, _: u8) callconv(.c) u64 {
+    return bill_mod.decodeBytes(p, seq, rows, rows > 1);
 }
 
-fn prefillBytes(p: *const abi.Parsed, seq: u64, chunk: u32, _: u8, _: u64) callconv(.c) u64 {
-    const c = config.of(p);
-    const routed: u64 = @as(u64, c.top_k) * c.moe_intermediate_size;
-    // A routed prefill sorts and gathers: the hidden and expert rows replicated top_k times, 4 layers at a time.
-    const stream: u64 = 4 * @as(u64, c.top_k) * 2 * (@as(u64, c.hidden_size) + c.moe_intermediate_size) * 2;
-    return sdk_bill.forwardWorkingSet(seq, chunk, c.num_attention_heads, c.head_dim, c.hidden_size, routed, seq, stream);
+/// A prompt forward of `chunk` rows over `seq` keys (`bill.zig`): the visits between two eval points beside what the
+/// forward holds.
+fn prefillBytes(p: *const abi.Parsed, seq: u64, chunk: u32, kv_bits: u8, _: u64) callconv(.c) u64 {
+    return bill_mod.prefillBytes(p, seq, chunk, kv_bits);
 }
 
 pub const Loaded = struct {
@@ -2211,6 +2236,7 @@ test {
     _ = media;
     _ = draft;
     _ = dflash2;
+    _ = bill_mod;
 }
 
 // Bar: two slots that take turns each keep the taps of their own sequence; with every place taken a new slot

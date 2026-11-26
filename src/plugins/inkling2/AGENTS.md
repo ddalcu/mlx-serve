@@ -143,6 +143,18 @@ load, the draft round and the fixture; `vision.zig` + `media.zig` the image towe
   the parts alone): the tensor unit's quantized matmul takes no other output width, and a verify's rows fell to a slow lane.
 - **The q, k and v gates' down projections are a matmul a gate from 16 rows** (`gateDowns`): MLX's batched matmul leaves
   its few-row kernel there for one several times slower.
+## Memory (the Bill)
+
+- `bill.zig` names every working-set term from the config, each buffer at MLX's allocation size. A prompt forward runs at
+  the engine's served cadence (4 visits between eval points at 256 rows), so the price is a cadence group's visits'
+  arrays beside what the forward holds across visits (stream, newest stack, the loop's input and stack, the bank).
+- **A visit's scope holds every array the visit makes until the visit returns** (`visitScoped`), so evaluating inside a
+  visit does not lower its peak: one fixture visit at 256 rows holds about 1.9 MB (a looped one about 4 MB) against a
+  largest single stage of 0.64 MB. Lowering it needs each stage in a scope of its own that keeps only its outputs.
+- A forward keeps only the newest block stack, the loop's saved one and the bank's (`dropStack`); it kept a stack per
+  boundary until the forward ended before.
+- Evaluating after every prompt visit (cadence 1) holds about 4.4 MB against 12.7 MB at cadence 4 on the fixture at 256
+  rows; it is not served, because no A/B on a real pack has measured its speed.
 
 ## Packs and proof
 
