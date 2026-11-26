@@ -58,6 +58,8 @@ src/sdk/testing/conformance.zig	pricePass	mlx_get_active_memory	report-only: the
 src/sdk/testing/conformance.zig	pricePass	mlx_get_peak_memory	report-only: the conformance check measures the price
 src/sdk/testing/conformance.zig	expectVerifyRound	mlx_get_active_memory	report-only: the conformance check measures the price
 src/sdk/testing/conformance.zig	expectVerifyRound	mlx_get_peak_memory	report-only: the conformance check measures the price
+src/sdk/testing/conformance.zig	expectDrafterRound	mlx_get_active_memory	report-only: the conformance check measures the price
+src/sdk/testing/conformance.zig	expectDrafterRound	mlx_get_peak_memory	report-only: the conformance check measures the price
 src/sdk/testing/conformance.zig	openWith	mlx_get_active_memory	report-only: the conformance check measures the price
 src/sdk/testing/conformance.zig	expectResidentBytes	mlx_get_active_memory	report-only: the conformance check measures the price
 src/sdk/testing/conformance.zig	begin	mlx_get_active_memory	report-only: the conformance check measures the price

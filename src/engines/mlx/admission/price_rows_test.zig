@@ -234,11 +234,9 @@ test "price: the decode-time copies at the verify rows are priced, the larger of
     a.init(.{ .kv = 1024, .ws = gb }, .{});
     var b: Rig = undefined;
     b.init(.{ .kv = 1024, .ws = gb, .verify_ws = 2 * gb }, .{});
-    // The decode class (2 GiB at the verify rows, and the step's written rows its handlers may still hold: 8 layers of
-    // one 32-wide bf16 head) passes the prompt class (1 GiB and the runtime floor): the price holds the larger.
-    const kit = @import("../../../sdk/bill/alloc.zig");
-    const race = 8 * kit.kvLayerBytes(1, 32, 32, @import("price.zig").decodeRows(&b.cfg), .{});
-    try expectNear((2 * gb + race - gb - bills.PREFILL_RUNTIME_FLOOR_BYTES) * 5 / 4, b.need(seq_256k, reply_1k, 16, 512, .{}) -| a.need(seq_256k, reply_1k, 16, 512, .{}));
+    // The decode class (2 GiB at the verify rows, twice: the step and the previous step's set its handler still holds,
+    // amendment A8) passes the prompt class (1 GiB and the runtime floor): the price holds the larger.
+    try expectNear((2 * 2 * gb - gb - bills.PREFILL_RUNTIME_FLOOR_BYTES) * 5 / 4, b.need(seq_256k, reply_1k, 16, 512, .{}) -| a.need(seq_256k, reply_1k, 16, 512, .{}));
 }
 
 test "price: the shell's generic MoE and dequant widths do not move a priced request" {

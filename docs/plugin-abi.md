@@ -26,7 +26,6 @@ The model plugin table (`ModelTable`) and every struct that crosses it. Extern l
 | `Handle` | `?*anyopaque` | An object the engine owns and the plugin only passes back (a slot's KV cache): opaque until P3 types it. |
 | `max_eos` | `16` |  |
 | `max_row_groups` | `4` |  |
-| `max_write_retained` | `4` |  |
 | `stream_room_cell` | `u64 = 16_384 + 1_024` | The request the stream rooms are billed at (16K prompt + 1K reply): a bank calibration's evidence cell. |
 | `max_round_tokens` | `32` | The most tokens a native drafter's round commits (`Round.tokens`). |
 
@@ -500,19 +499,6 @@ The plugin's memory terms. Without `BillFlags.prices_request` the engine reads o
 | `_pre_chunk` | `[7]u8` | `@splat(0)` | Ends the struct at the size a plugin built before `prefill_chunk` writes (`kv_widths` ends 8-aligned there), so the fields past it lie beyond that size and the size gate reads them absent. |
 | `prefill_chunk` | `u32` | `0` | With `prices_request`: the widest prompt chunk the plugin serves at, a ceiling. Under it the engine runs its own per-request width rule and its widening between chunks, with no quarter-of-remaining cap, and steps down only where the request's price does not fit; 0 = no ceiling. Read through `prefillChunk`. |
 | `spec_layers` | `u32` | `0` | Layers the cache layout names past `Shell.num_hidden_layers`: spec-head layers (an MTP head) the plugin keeps KV for. 0 = none. Read through `specLayers`. |
-| `write_retained_count` | `u32` | `0` | With `prices_request` (amendments A6, A7): the buffers beyond its K and V rows that a decode or verify step's write keeps alive until its command buffer's handler is released (such as the other outputs of the kernel that emits K and V, which share its lifetime), over every cache of the model: the first `write_retained_count` of `write_retained`, read through `writeRetained`. The engine adds each entry's `count` buffers at the step's rows, at MLX's allocation size, to the decode class; none = the K and V rows alone. |
-| `write_retained` | `[max_write_retained]Retained` | `@splat(.{})` |  |
-
-### `Retained` (extern struct)
-
-`count` buffers a step's write keeps alive, each `row_bytes` a written row plus `fixed_bytes` (amendment A6).
-
-| Field | Type | Default | |
-|---|---|---|---|
-| `size` | `u32` | `@sizeOf(Retained)` |  |
-| `count` | `u32` | `0` |  |
-| `row_bytes` | `u64` | `0` |  |
-| `fixed_bytes` | `u64` | `0` |  |
 
 ### `RowGroup` (extern struct)
 

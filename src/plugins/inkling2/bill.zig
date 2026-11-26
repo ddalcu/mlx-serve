@@ -16,6 +16,7 @@ const config = @import("config.zig");
 const kernels = @import("kernels.zig");
 const layers = @import("layers.zig");
 const run = @import("../../sdk/bases/run.zig");
+const mlxComposesPrefill = @import("../../sdk/blocks/attention/attn256.zig").mlxComposesPrefill;
 
 const a = bill_alloc.mlxAllocBytes;
 const f32b: u64 = 4;
@@ -120,6 +121,16 @@ fn readInputBytes(g: Geo, vi: Visit, s: u64) u64 {
     return sum;
 }
 
+/// Whether MLX composes attention of `s` query rows at head width `hd` (its scores materialized): its vector kernel
+/// (up to 8 rows) takes 64, 96, 128, 256 and 512 at the pin, its full kernel the widths `mlxComposesPrefill` names.
+fn composed(hd: u64, s: u64) bool {
+    if (s <= 8) return switch (hd) {
+        64, 96, 128, 256, 512 => false,
+        else => true,
+    };
+    return mlxComposesPrefill(@intCast(hd));
+}
+
 /// The read (`kernels.attend`): one row's attention under its bias; a few rows' split read or masked attention over the
 /// keys with a zero key joined (each with the scores of a composed attention); a prompt's flash read. `open`: a verify's rows read the cache's rows with their own
 /// joined behind them (`cached` rows held).
@@ -128,7 +139,7 @@ fn attendBytes(g: Geo, vi: Visit, s: u64, keys: u64, open: bool) u64 {
     const out = a(s * g.h * g.hd * e);
     // A masked attention MLX composes (a head width its fused kernels do not take): the scores, the masked scores and
     // their softmax, f32, over the keys and the sink.
-    const scores = 3 * a(g.h * s * (keys + 1) * f32b);
+    const scores = if (composed(g.hd, s)) 3 * a(g.h * s * (keys + 1) * f32b) else 0;
     if (s == 1) return 2 * out + scores;
     var sum: u64 = readInputBytes(g, vi, s) + 2 * out + 4 * tiny;
     if (open) sum += 2 * a(g.kvh * (keys + s) * g.hd * e);
@@ -173,12 +184,6 @@ fn expertBytes(g: Geo, s: u64) u64 {
 fn visitBytes(g: Geo, vi: Visit, s: u64, total: u64, open: bool) u64 {
     const keys = keysOf(g, vi, total, s);
     return preBytes(g, vi, s) + prepBytes(g, s, keys) + attendBytes(g, vi, s, keys, open) + midBytes(g, vi, s) + expertBytes(g, s);
-}
-
-/// What a whole-graph forward keeps of one visit until its end: the conv state's inputs (the k and v projections, the
-/// output projection, the MLP output, which holds the visit's stream beside it).
-fn heldToEnd(g: Geo, s: u64) u64 {
-    return 2 * a(s * g.kv * g.e) + 3 * a(s * g.d * g.e);
 }
 
 /// The final stream kernel and the head over `head_rows` rows: the padded logits, the real ones in f32 and the soft
@@ -284,7 +289,7 @@ pub fn prefillBytes(p: *const abi.Parsed, seq: u64, chunk: u64, kv_bits: u8) u64
 }
 
 /// One decode or verify forward of `rows` rows whose keys end at `seq`, one graph: the stream and stacks, every visit's
-/// arrays the conv state reads at the end, the largest visit's own arrays, and the head over every row. `open`: a
+/// arrays (the graph's command buffers hold each op's inputs until they complete), and the head over every row. `open`: a
 /// draft verify, whose visits join the cache's rows with their own and keep their keys, values and conv window for
 /// the finish.
 pub fn decodeBytes(p: *const abi.Parsed, seq: u64, rows: u64, open: bool) u64 {
@@ -292,42 +297,20 @@ pub fn decodeBytes(p: *const abi.Parsed, seq: u64, rows: u64, open: bool) u64 {
     const g = Geo.of(p);
     const s = @max(rows, 1);
     var w: Walk = .{ .c = c, .g = g, .s = s };
-    var to_end: u64 = 0;
-    var most: u64 = 0;
+    var all: u64 = 0;
     var held: u64 = 0;
     for (0..c.visits()) |v| {
         const vi = w.enter(@intCast(v));
         held = @max(held, w.held());
-        most = @max(most, visitBytes(g, vi, s, seq, open));
-        to_end += heldToEnd(g, s);
+        // One graph whose command buffers hold every op's inputs until they complete (amendment A8): every visit's
+        // arrays at once.
+        all += visitBytes(g, vi, s, seq, open);
         // A draft verify keeps, for its finish, each visit's keys and values and its conv window (the state before
         // its rows, then every row's conv inputs, f32: `kernels.Open`).
-        if (open) to_end += 2 * a(g.kvh * s * g.hd * g.e) + a((g.kt - 1 + s) * (2 * g.kv + 2 * g.d) * f32b);
+        if (open) all += 2 * a(g.kvh * s * g.hd * g.e) + a((g.kt - 1 + s) * (2 * g.kv + 2 * g.d) * f32b);
         w.leave(vi);
     }
-    // A one-row step's prep outputs include each visit's bias over its keys, which the step's command buffers hold
-    // until their handlers are released (amendment A7's decode race; the rows' share is `writeRetained`'s).
-    var race: u64 = 0;
-    if (s == 1) for (0..c.visits()) |v| {
-        race += a(g.h * keysOf(g, visitOf(c, @intCast(v), 0), seq, 1) * g.e);
-    };
-    return @max(held, w.held()) + to_end + most + headBytes(g, s, s) + race;
-}
-
-/// The buffers beyond K and V a decode or verify step's write keeps alive until its command buffer's handler is
-/// released (`Bill.write_retained`, amendments A6 and A7): the prep kernel's other outputs, which share its lifetime, at
-/// every visit (q, the gate's sigmoid in f32, the relative states, and a 4 B unused output). None where the kernels do
-/// not run, whose K and V are outputs of their own. A one-row step's bias over the keys is in `decodeBytes`.
-pub fn writeRetained(p: *const abi.Parsed, out: *abi.Bill) void {
-    if (!config.fusedOn()) return;
-    const c = config.of(p);
-    const g = Geo.of(p);
-    const n: u32 = c.visits();
-    out.write_retained[0] = .{ .count = n, .row_bytes = g.h * g.hd * g.e };
-    out.write_retained[1] = .{ .count = n, .row_bytes = g.h * g.hd * f32b };
-    out.write_retained[2] = .{ .count = n, .row_bytes = g.h * g.dr * g.e };
-    out.write_retained[3] = .{ .count = n, .fixed_bytes = tiny };
-    out.write_retained_count = 4;
+    return @max(held, w.held()) + all + headBytes(g, s, s);
 }
 
 // ── tests ──
@@ -389,32 +372,21 @@ test "inkling2 bill: a prompt forward is a cadence group's visits beside what th
 
 // Bar: a decode forward keeps every visit's conv-state inputs to its end, beside the largest visit; a draft verify adds
 // the cache's rows its visits join with their own, so it grows with the keys.
-test "inkling2 bill: a decode forward holds each visit's conv inputs to the end; a verify's joined keys grow with the context" {
+test "inkling2 bill: a decode forward holds every visit's arrays at once; a verify's joined keys grow with the context" {
     var p: abi.Parsed = .{};
     try parsed(config.fixture_config_f32, &p);
     defer config.freeParsed(&p);
     const g = Geo.of(&p);
     const one = decodeBytes(&p, 1000, 1, false);
-    try testing.expect(one >= 16 * heldToEnd(g, 1));
+    // Every visit's arrays at once: more than the largest visit's alone.
+    var w: Walk = .{ .c = config.of(&p), .g = g, .s = 1 };
+    var largest: u64 = 0;
+    for (0..16) |v| {
+        const vi = w.enter(@intCast(v));
+        largest = @max(largest, visitBytes(g, vi, 1, 1000, false));
+        w.leave(vi);
+    }
+    try testing.expect(one > 2 * largest);
     try testing.expect(decodeBytes(&p, 4000, 8, true) > decodeBytes(&p, 1000, 8, true));
     try testing.expect(decodeBytes(&p, 1000, 8, true) > decodeBytes(&p, 1000, 8, false));
-}
-
-test "inkling2 bill: a step's retained buffers are the prep kernel's other outputs at every visit" {
-    var p: abi.Parsed = .{};
-    try parsed(config.fixture_config_f32, &p);
-    defer config.freeParsed(&p);
-    var b: abi.Bill = .{};
-    writeRetained(&p, &b);
-    if (!config.fusedOn()) return testing.expectEqual(@as(usize, 0), b.writeRetained().len);
-    // 16 visits each: q 4 x 16 f32, the gate's sigmoid 4 x 16 f32, relative states 4 x 4 f32 a row, and a 4 B output.
-    const e = b.writeRetained();
-    try testing.expectEqual(@as(usize, 4), e.len);
-    for (e) |x| try testing.expectEqual(@as(u32, 16), x.count);
-    try testing.expectEqual(@as(u64, 256), e[0].row_bytes);
-    try testing.expectEqual(@as(u64, 256), e[1].row_bytes);
-    try testing.expectEqual(@as(u64, 64), e[2].row_bytes);
-    try testing.expectEqual(@as(u64, 4), e[3].fixed_bytes);
-    // A one-row step prices each visit's bias over its keys: more keys, more bytes.
-    try testing.expect(decodeBytes(&p, 4000, 1, false) > decodeBytes(&p, 1000, 1, false));
 }

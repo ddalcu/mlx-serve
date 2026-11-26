@@ -1669,7 +1669,7 @@ fn headRows(base: usize, n: usize, heads: usize, dim: usize, dt: mlx.mlx_dtype, 
     return out;
 }
 
-test "a decode or verify step's write holds at most the price's decode race right after its eval, unsynchronized (amendment A7)" {
+test "a decode or verify step leaves at most two steps' working sets held right after its eval, unsynchronized (amendment A8)" {
     if (mlx.virtualGpu() or mlx.noGpuBackend()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const alloc = @import("../../../sdk/bill/alloc.zig");
@@ -1691,10 +1691,11 @@ test "a decode or verify step's write holds at most the price's decode race righ
             var base: usize = 0;
             _ = mlx.mlx_get_active_memory(&base);
             const held0 = cache.heldBytes().full;
-            // The price's `decode_race` for this layer: the step's rows at the store's element, an affine store's at the
-            // activation dtype beside the quantized rows.
-            var race: u64 = alloc.kvLayerBytes(8, 128, 128, rows, .{ .elem_bytes = c.elem });
-            if (c.cfg.scheme != .off) race += alloc.kvLayerBytes(8, 128, 128, rows, .{ .bits = c.cfg.bits });
+            // This step's working set: the rows it writes at the store's element, an affine store's at the activation
+            // dtype beside the quantized rows. The price holds two (`Price.decode_held`): the step's and the previous
+            // step's its completion handler still holds.
+            var ws: u64 = alloc.kvLayerBytes(8, 128, 128, rows, .{ .elem_bytes = c.elem });
+            if (c.cfg.scheme != .off) ws += alloc.kvLayerBytes(8, 128, 128, rows, .{ .bits = c.cfg.bits });
             for (0..8) |i| {
                 const k = try headRows(512 + i * rows, rows, 8, 128, c.dt, s);
                 const v = try headRows(512 + i * rows + 3, rows, 8, 128, c.dt, s);
@@ -1707,8 +1708,8 @@ test "a decode or verify step's write holds at most the price's decode race righ
                 var now: usize = 0;
                 _ = mlx.mlx_get_active_memory(&now);
                 const beyond = now -| base -| (cache.heldBytes().full - held0);
-                if (beyond > race) std.debug.print("decode race {d}-bit, {d}-row steps, step {d}: {d} B held beyond the buffers, priced {d} B\n", .{ c.cfg.bits, rows, i, beyond, race });
-                try testing.expect(beyond <= race);
+                if (beyond > 2 * ws) std.debug.print("decode steps {d}-bit, {d}-row steps, step {d}: {d} B held beyond the buffers, two working sets {d} B\n", .{ c.cfg.bits, rows, i, beyond, 2 * ws });
+                try testing.expect(beyond <= 2 * ws);
             }
         }
     }

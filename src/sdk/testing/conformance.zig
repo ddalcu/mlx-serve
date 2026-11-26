@@ -509,7 +509,7 @@ fn pricePass(a: Allocator, pack: *Loaded, layout: ?[]const model_abi.LayerCache,
     var cache = try test_cache.TestCache.init(a, n_layers);
     defer cache.deinit();
     // The prompt and the decode steps reserved up front, as the engine reserves a request's rows: no append grows.
-    cache.reserve(@intCast(total + 3 + price_verify_rows));
+    cache.reserve(@intCast(total + 3 + price_verify_rows + model_abi.max_round_tokens + 1));
     const handles = [_]model_abi.Handle{cache.handle()};
     var pos: u64 = 0;
     while (pos < total + 3) {
@@ -549,14 +549,22 @@ fn pricePass(a: Allocator, pack: *Loaded, layout: ?[]const model_abi.LayerCache,
         } else if (h.ring_ask != 0 and h.ring_ask != ring) {
             priceGap(name, "a ring append keeps other rows than CacheFacts.sliding_ring", pos, h.ring_ask, ring);
         } else gap = false;
-        if (!gap and gpu and rows > 1) {
+        if (!gap and gpu) {
+            // Every forward kind the engine serves is barred against its bill (amendment A8): a prompt chunk against
+            // `prefill_bytes`, a decode step against `decode_bytes`.
             var peak: usize = 0;
             _ = mlx.mlx_get_peak_memory(&peak);
             const added = (h.full + h.ring + h.state) -| (held_before.full + held_before.ring + held_before.state);
             const ws = peak -| active_before -| added;
-            const billed = if (bill.prefill_bytes) |f| f(p, pos, rows, 0, 0) else 0;
-            gap = ws > billed;
-            if (gap) priceGap(name, "a prompt forward's working set passes its prefill_bytes", pos, ws, billed);
+            if (rows > 1) {
+                const billed = if (bill.prefill_bytes) |f| f(p, pos, rows, 0, 0) else 0;
+                gap = ws > billed;
+                if (gap) priceGap(name, "a prompt forward's working set passes its prefill_bytes", pos, ws, billed);
+            } else if (priced) {
+                const billed = if (bill.decodeBytes()) |f| f(p, pos, 1, 0) else 0;
+                gap = ws > billed;
+                if (gap) priceGap(name, "a decode step's working set passes its decode_bytes", pos, ws, billed);
+            }
         }
         if (!gap and gpu and h.state > 0 and rows > 1) {
             // A checkpoint at this position: the engine files one owned copy of every layer's state, which the price
@@ -570,7 +578,53 @@ fn pricePass(a: Allocator, pack: *Loaded, layout: ?[]const model_abi.LayerCache,
             return;
         }
     }
-    if (last and priced and gpu) try expectVerifyRound(a, pack, &cache, pos);
+    // The verify window and the drafter round, every pass: the bar holds on the worst run (amendment A8).
+    _ = last;
+    if (priced and gpu) {
+        try expectVerifyRound(a, pack, &cache, pos);
+        try expectDrafterRound(a, pack, &cache, pos);
+    }
+}
+
+/// A priced plugin with its own drafter (`SpecHooks.native_drafter`, active on this load): one greedy round from the
+/// price check's position, as the engine's `nativeRound` runs it, against `decode_bytes` at the round's widest rows (its
+/// token and every draft, `price.decodeRows`'s for a native drafter). Nothing without one.
+fn expectDrafterRound(a: Allocator, pack: *Loaded, cache: *test_cache.TestCache, pos: u64) !void {
+    const spec = pack.table.spec orelse return;
+    if (spec.size < @offsetOf(model_abi.SpecHooks, "native_drafter") + @sizeOf(?*const model_abi.NativeDrafter)) return;
+    const nd = spec.native_drafter orelse return;
+    if (nd.size >= @offsetOf(model_abi.NativeDrafter, "active") + @sizeOf(?*const fn (*anyopaque) callconv(.c) bool)) {
+        if (nd.active) |f| if (!f(pack.model)) return;
+    }
+    const p = &pack.parsed;
+    const tokens = [_]u32{tokenAt(pos, p.shell.vocab_size)};
+    const handles = [_]model_abi.Handle{cache.handle()};
+    const n_layers = p.shell.num_hidden_layers;
+    const ring = p.cache.sliding_ring;
+    const before = heldKv(cache, null, n_layers, ring);
+    var active_before: usize = 0;
+    _ = mlx.mlx_synchronize(pack.stream);
+    _ = mlx.mlx_clear_cache();
+    _ = mlx.mlx_get_active_memory(&active_before);
+    _ = mlx.mlx_reset_peak_memory();
+    const cap: u32 = model_abi.max_round_tokens;
+    var out: model_abi.ForwardOut = .{};
+    try expectOk(pack.name, "a drafter round of the price check", nd.step(pack.model, &.{ .mode = .decode, .rows = 1, .tokens = .of(&tokens), .slots = .of(&[_]u32{0}), .positions = .of(&[_]u32{@intCast(pos)}), .caches = .of(&handles), .cache_ops = &test_cache.ops, .accept_cap = cap, .settles_round = true }, &out));
+    _ = mlx.mlx_synchronize(pack.stream);
+    if (out.logits.ctx != null) _ = try consumeF32(a, out.logits);
+    var peak: usize = 0;
+    _ = mlx.mlx_get_peak_memory(&peak);
+    const after = heldKv(cache, null, n_layers, ring);
+    const added = (after.full + after.ring + after.state) -| (before.full + before.ring + before.state);
+    const ws = peak -| active_before -| added;
+    const rows: u32 = cap + 1;
+    var bill: model_abi.Bill = .{};
+    pack.table.bill(p, &.{ .context = pos + rows, .stream_kind = pack.kind }, &bill);
+    const billed = if (bill.decodeBytes()) |f| f(p, pos + rows, rows, 0) else 0;
+    if (ws > billed) {
+        priceGap(pack.name, "a drafter round's working set passes its decode_bytes", pos, ws, billed);
+        return error.Conformance;
+    }
 }
 
 /// A priced plugin's cache layout names each own-KV layer's geometry (`kv_heads`, `k_dim`, `v_dim`), and at each width

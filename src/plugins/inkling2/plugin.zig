@@ -1398,7 +1398,6 @@ fn bill(p: *const abi.Parsed, shape: *const abi.Shape, out: *abi.Bill) callconv(
         // The engine's cache stores these rows: the activation dtype or its affine widths.
         .kv_widths = .{ .activation = true, .q8 = true, .q4 = true },
     };
-    bill_mod.writeRetained(p, out);
 }
 
 /// A decode or verify forward of `rows` rows over `seq` keys (`bill.zig`): one graph, a draft verify's visits joining

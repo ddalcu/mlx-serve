@@ -1454,8 +1454,8 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
 /// A prompt chunk's end (amendment A7, revised): a priced model's stream is synchronized after each prompt chunk's eval
 /// point. A GPU op hands its input buffers (and its outputs' siblings) to its command buffer's completion handler, and
 /// they stay active until that handler is released, which an eval's return does not wait for; the synchronize does, so
-/// a chunk's written inputs are never held past it. Decode and verify steps keep their pipelining and are not
-/// synchronized: one step's written inputs are priced instead (`price.Price.decode_race`). The one site: the prompt
+/// a chunk's working set is never held past it. Decode and verify steps keep their pipelining and are not synchronized:
+/// the previous step's working set is priced instead (`price.Price.decode_held`, amendment A8). The one site: the prompt
 /// chunk loop.
 pub fn forwardEnd(xfm: *const Transformer) void {
     if (!xfm.config.pricesRequest()) return;
