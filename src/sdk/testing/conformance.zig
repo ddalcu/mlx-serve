@@ -504,6 +504,8 @@ fn pricePass(a: Allocator, pack: *Loaded, layout: ?[]const model_abi.LayerCache,
     const score_width: u32 = if (priced) b0.prefill_score_width else p.shell.head_dim;
     var cache = try test_cache.TestCache.init(a, n_layers);
     defer cache.deinit();
+    // The prompt and the decode steps reserved up front, as the engine reserves a request's rows: no append grows.
+    cache.reserve(@intCast(total + 3 + price_verify_rows));
     const handles = [_]model_abi.Handle{cache.handle()};
     var pos: u64 = 0;
     while (pos < total + 3) {
@@ -530,9 +532,10 @@ fn pricePass(a: Allocator, pack: *Loaded, layout: ?[]const model_abi.LayerCache,
         pack.table.bill(p, &.{ .context = pos, .stream_kind = pack.kind }, &bill);
         const h = heldKv(&cache, layout, n_layers, ring);
         var gap = true;
-        // Each K and V buffer at MLX's allocation size on both sides: this cache keeps exactly `pos` rows a layer.
-        const full_price = layerBuffersAt(bill, p.shell.act_dtype, layout, ring > 0, false, pos);
-        const ring_price = layerBuffersAt(bill, p.shell.act_dtype, layout, ring > 0, true, pos);
+        // Each K and V buffer at MLX's allocation size on both sides, at the capacity the engine's cache holds it at:
+        // the reserved rows for the full layers, the ring's own for a ring.
+        const full_price = layerBuffersAt(bill, p.shell.act_dtype, layout, ring > 0, false, h.full_cap);
+        const ring_price = layerBuffersAt(bill, p.shell.act_dtype, layout, ring > 0, true, h.ring_cap);
         if (h.full != full_price) {
             priceGap(name, "full-attention KV is not the layout's buffers at its rows (kv_per_token)", pos, h.full, full_price);
         } else if (h.ring != ring_price) {
@@ -623,7 +626,7 @@ fn checkpointCopyPeak(pack: *Loaded, cache: *const test_cache.TestCache) !u64 {
         _ = mlx.mlx_array_free(c);
     };
     const r = Rise.begin(pack.stream);
-    for (cache.layers) |l| for ([_]mlx.mlx_array{ l.conv, l.ssm }) |st| {
+    for (cache.entries) |l| for ([_]mlx.mlx_array{ l.conv_state, l.ssm_state }) |st| {
         if (st.ctx == null or n == copies.len) continue;
         copies[n] = try copy(pack.stream, st);
         n += 1;
@@ -896,9 +899,10 @@ fn expectBillOnTwoThreads(name: []const u8, t: *const model_abi.ModelTable, p: *
     };
 }
 
-const HeldKv = struct { full: u64 = 0, ring: u64 = 0, state: u64 = 0, ring_ask: u32 = 0 };
+/// What `cache` holds by the price's terms, and the capacity the full layers' and the ring layers' buffers are at.
+const HeldKv = struct { full: u64 = 0, ring: u64 = 0, state: u64 = 0, ring_ask: u32 = 0, full_cap: u64 = 0, ring_cap: u64 = 0 };
 
-/// What `cache` holds by the price's terms; a sliding layer without a ring (`ring` 0) keeps every row, a full layer's.
+/// What `cache` holds by the price's terms; a sliding layer without a ring (`ring` 0) is held as a full layer is.
 fn heldKv(cache: *const test_cache.TestCache, layout: ?[]const model_abi.LayerCache, n_layers: u32, ring: u32) HeldKv {
     var h: HeldKv = .{};
     for (0..n_layers) |i| {
@@ -907,14 +911,14 @@ fn heldKv(cache: *const test_cache.TestCache, layout: ?[]const model_abi.LayerCa
         if (got.ring != 0) h.ring_ask = got.ring;
         const l: model_abi.LayerCache = if (layout) |ls| ls[i] else .{};
         if (l.kv_source >= 0) continue;
-        switch (l.kind) {
-            .full => h.full += got.kv,
-            .sliding => if (ring == 0) {
-                h.full += got.kv;
-            } else {
-                h.ring += got.kv;
-            },
-            else => {},
+        const as_ring = l.kind == .sliding and ring > 0;
+        if (l.kind != .full and l.kind != .sliding) continue;
+        if (as_ring) {
+            h.ring += got.kv;
+            h.ring_cap = @max(h.ring_cap, got.cap);
+        } else {
+            h.full += got.kv;
+            h.full_cap = @max(h.full_cap, got.cap);
         }
     }
     return h;

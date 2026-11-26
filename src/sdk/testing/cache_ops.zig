@@ -1,70 +1,101 @@
-//! A plain `CacheOps` for conformance (dense K/V grown by concatenation, states in slots) and `expectConforms`, the
-//! behaviour every `CacheOps` owes: the engine's adapter and this one both pass it.
+//! The test cache conformance runs a plugin through (the kit's `KVCache` behind the kit's own `CacheOps` adapter, as
+//! the engine holds a slot) and `expectConforms`, the behaviour every `CacheOps` owes.
 
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const abi = @import("../../abi/plugin.zig");
-const mlxAllocBytes = @import("../bill/alloc.zig").mlxAllocBytes;
 
 const Allocator = std.mem.Allocator;
 const Array = mlx.mlx_array;
 
-/// One slot's state: per layer the whole K/V history and the two recurrent states.
+/// One slot's state, held as the engine holds it: the kit's `KVCache` (reserved capacity, grown only by
+/// `KVCache.capacityFor`, rings by `updateSliding`) and one recurrent `Entry` per layer, through the kit's own adapter
+/// (`kv/cache_ops.zig`). No second model of the cache: an append within capacity writes in place.
 pub const TestCache = struct {
     a: Allocator,
-    layers: []Layer,
-
-    const Layer = struct { k: Array = .{}, v: Array = .{}, conv: Array = .{}, ssm: Array = .{}, conv_input: Array = .{}, state_seq: Array = .{}, rows: u64 = 0, ring: u32 = 0 };
+    kv: *KVCache,
+    entries: []Entry,
+    slot: Adapter.Slot = undefined,
 
     pub fn init(a: Allocator, n_layers: usize) !TestCache {
-        const layers = try a.alloc(Layer, n_layers);
-        @memset(layers, .{});
-        return .{ .a = a, .layers = layers };
+        const kv = try a.create(KVCache);
+        errdefer a.destroy(kv);
+        kv.* = try KVCache.initWithConfig(a, @intCast(n_layers), .dense);
+        errdefer kv.deinit();
+        const entries = try a.alloc(Entry, n_layers);
+        @memset(entries, .{});
+        return .{ .a = a, .kv = kv, .entries = entries };
     }
 
     pub fn deinit(self: *TestCache) void {
-        for (self.layers) |l| for ([_]Array{ l.k, l.v, l.conv, l.ssm, l.conv_input, l.state_seq }) |x| {
-            if (x.ctx != null) _ = mlx.mlx_array_free(x);
+        for (self.entries) |*e| inline for (.{ &e.conv_state, &e.ssm_state, &e.spec_state_seq, &e.spec_conv_input, &e.spec_state_in, &e.spec_prework.k, &e.spec_prework.v, &e.spec_prework.gb }) |x| {
+            if (x.ctx != null) _ = mlx.mlx_array_free(x.*);
         };
-        self.a.free(self.layers);
+        self.a.free(self.entries);
+        self.kv.deinit();
+        self.a.destroy(self.kv);
+    }
+
+    /// Reserves `rows` rows of KV capacity, as the engine reserves a request's rows: an append within them grows
+    /// nothing.
+    pub fn reserve(self: *TestCache, rows: usize) void {
+        self.kv.reserve(rows);
     }
 
     pub fn handle(self: *TestCache) abi.Handle {
-        return @ptrCast(self);
+        self.slot = .{ .kv = self.kv, .ssm = self.entries };
+        return self.slot.handle();
     }
 
     /// The bytes layer `layer` holds, each buffer at MLX's allocation size as the price counts it: its K and V buffers
-    /// (every row, a ring's too) and its recurrent state (conv and ssm, the copy a checkpoint takes), and the ring rows
-    /// its last `append_ring` asked to keep (0 = none).
-    pub fn held(self: *const TestCache, layer: usize) struct { kv: u64, state: u64, ring: u32 } {
-        const l = &self.layers[layer];
-        return .{ .kv = mlxAllocBytes(bytesOf(l.k)) + mlxAllocBytes(bytesOf(l.v)), .state = mlxAllocBytes(bytesOf(l.conv)) + mlxAllocBytes(bytesOf(l.ssm)), .ring = l.ring };
+    /// at their capacity (`cap` rows; a ring's at its own) and its recurrent state (conv and ssm, the copy a checkpoint
+    /// takes), and the ring rows the layer keeps (0 = none).
+    pub fn held(self: *const TestCache, layer: usize) struct { kv: u64, state: u64, ring: u32, cap: u64 } {
+        const e = &self.kv.entries[layer];
+        var kv: u64 = 0;
+        if (e.initialized) inline for (.{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases }) |x| {
+            kv += sdk_cache.bufferBytes(x);
+        };
+        const st = &self.entries[layer];
+        return .{
+            .kv = kv,
+            .state = sdk_cache.bufferBytes(st.conv_state) + sdk_cache.bufferBytes(st.ssm_state),
+            .ring = @intCast(e.keep),
+            .cap = if (e.initialized) KVCache.bufferCapacity(e.keys) else 0,
+        };
+    }
+
+    /// Layer `layer`'s conv state slot (a test that drops or swaps it).
+    pub fn conv(self: *TestCache, layer: usize) *Array {
+        return &self.entries[layer].conv_state;
+    }
+
+    /// Layer `dst` reads layer `src`'s KV from here on (a test that makes two layers share keys): it takes a reference
+    /// to each of `src`'s buffers and its rows.
+    pub fn shareKv(self: *TestCache, dst: usize, src: usize) !void {
+        const from = &self.kv.entries[src];
+        const to = &self.kv.entries[dst];
+        sdk_cache.freeKVEntry(to);
+        to.* = sdk_cache.newEmptyKVEntry();
+        inline for (.{ "keys", "values", "keys_scales", "keys_biases", "values_scales", "values_biases" }) |f| {
+            if (@field(from, f).ctx != null) try mlx.check(mlx.mlx_array_set(&@field(to, f), @field(from, f)));
+        }
+        to.offset = from.offset;
+        to.base = from.base;
+        to.keep = from.keep;
+        to.window = from.window;
+        to.initialized = from.initialized;
     }
 };
 
-fn bytesOf(x: Array) u64 {
-    if (x.ctx == null) return 0;
-    return @as(u64, mlx.mlx_array_size(x)) * mlx.mlx_array_itemsize(x);
-}
+const sdk_cache = @import("../kv/cache.zig");
+const KVCache = sdk_cache.KVCache;
+const kv_ops = @import("../kv/cache_ops.zig");
+const Entry = kv_ops.Entry;
+const Adapter = kv_ops.For(Entry);
 
-pub const ops: abi.CacheOps = .{
-    .len = len,
-    .append = append,
-    .append_ring = appendRing,
-    .view = view,
-    .release = release,
-    .append_rows = appendRows,
-    .state = state,
-    .set_state = setState,
-    .state_rows = Rows.stateRows,
-    .set_state_rows = Rows.setStateRows,
-};
-
-const Rows = @import("../util/state_rows.zig").Rows(state, setState);
-
-fn of(h: abi.Handle) *TestCache {
-    return @ptrCast(@alignCast(h.?));
-}
+/// The test cache's `CacheOps`: the kit's adapter over `KVCache`, as the engine and a plugin-driven trunk use it.
+pub const ops: abi.CacheOps = Adapter.ops;
 
 fn mx(a: abi.Array) Array {
     return .{ .ctx = a.ctx };
@@ -72,125 +103,6 @@ fn mx(a: abi.Array) Array {
 
 fn ab(a: Array) abi.Array {
     return .{ .ctx = a.ctx };
-}
-
-fn failed(e: anyerror) abi.Verdict {
-    return .{ .code = .failed, .why = abi.Str.of(@errorName(e)) };
-}
-
-fn len(h: abi.Handle, layer: u32) callconv(.c) u64 {
-    return of(h).layers[layer].rows;
-}
-
-fn grow(buf: *Array, x: Array, s: mlx.mlx_stream) !void {
-    var out = mlx.mlx_array_new();
-    if (buf.ctx == null) {
-        _ = mlx.mlx_array_set(&out, x);
-    } else {
-        const v = mlx.mlx_vector_array_new_data(&[_]Array{ buf.*, x }, 2);
-        defer _ = mlx.mlx_vector_array_free(v);
-        try mlx.check(mlx.mlx_concatenate_axis(&out, v, 2, s));
-        _ = mlx.mlx_array_free(buf.*);
-    }
-    buf.* = out;
-}
-
-/// The newest `keep` rows of `buf` (all when 0), a new reference.
-fn tail(buf: Array, keep: u32, s: mlx.mlx_stream) !Array {
-    const sh = mlx.getShape(buf);
-    const lo: c_int = if (keep > 0 and sh[2] > keep) sh[2] - @as(c_int, @intCast(keep)) else 0;
-    var out = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_slice(&out, buf, &[_]c_int{ 0, 0, lo, 0 }, 4, &[_]c_int{ sh[0], sh[1], sh[2], sh[3] }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
-    return out;
-}
-
-fn viewOf(l: *const TestCache.Layer, keep: u32, s: mlx.mlx_stream, out: *abi.KvView) !void {
-    if (l.k.ctx == null) {
-        out.* = .{};
-        return;
-    }
-    const k = try tail(l.k, keep, s);
-    errdefer _ = mlx.mlx_array_free(k);
-    out.* = .{ .k = ab(k), .v = ab(try tail(l.v, keep, s)), .owned = true };
-}
-
-fn appendInto(l: *TestCache.Layer, k: Array, v: Array, s: mlx.mlx_stream) !void {
-    try grow(&l.k, k, s);
-    try grow(&l.v, v, s);
-    l.rows += @intCast(mlx.getShape(k)[2]);
-}
-
-fn append(h: abi.Handle, layer: u32, k: abi.Array, v: abi.Array, keep: u32, s: abi.Stream, out: *abi.KvView) callconv(.c) abi.Verdict {
-    const l = &of(h).layers[layer];
-    const st: mlx.mlx_stream = .{ .ctx = s.ctx };
-    appendInto(l, mx(k), mx(v), st) catch |e| return failed(e);
-    viewOf(l, keep, st, out) catch |e| return failed(e);
-    return .ok;
-}
-
-/// Keeps every row: a ring only bounds memory, and the view is the same tail. Records the ring it was asked to keep.
-fn appendRing(h: abi.Handle, layer: u32, k: abi.Array, v: abi.Array, keep: u32, _: u32, ring: u32, s: abi.Stream, out: *abi.KvView) callconv(.c) abi.Verdict {
-    of(h).layers[layer].ring = ring;
-    return append(h, layer, k, v, keep, s, out);
-}
-
-fn view(h: abi.Handle, layer: u32, s: abi.Stream, out: *abi.KvView) callconv(.c) abi.Verdict {
-    viewOf(&of(h).layers[layer], 0, .{ .ctx = s.ctx }, out) catch |e| return failed(e);
-    return .ok;
-}
-
-fn release(v: *abi.KvView) callconv(.c) void {
-    if (v.owned) {
-        _ = mlx.mlx_array_free(mx(v.k));
-        _ = mlx.mlx_array_free(mx(v.v));
-    }
-    v.* = .{};
-}
-
-fn appendRows(caches: [*]const abi.Handle, n: u32, layer: u32, k: abi.Array, v: abi.Array, _: u32, s: abi.Stream) callconv(.c) abi.Verdict {
-    const st: mlx.mlx_stream = .{ .ctx = s.ctx };
-    const sh = mlx.getShape(mx(k));
-    for (caches[0..n], 0..) |h, i| {
-        const r: c_int = @intCast(i);
-        var rows: [2]Array = .{ mlx.mlx_array_new(), mlx.mlx_array_new() };
-        defer for (rows) |x| {
-            _ = mlx.mlx_array_free(x);
-        };
-        for ([_]abi.Array{ k, v }, 0..) |src, j| {
-            const ssh = mlx.getShape(mx(src));
-            mlx.check(mlx.mlx_slice(&rows[j], mx(src), &[_]c_int{ r, 0, 0, 0 }, 4, &[_]c_int{ r + 1, ssh[1], ssh[2], ssh[3] }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, st)) catch |e| return failed(e);
-        }
-        _ = sh;
-        appendInto(&of(h).layers[layer], rows[0], rows[1], st) catch |e| return failed(e);
-    }
-    return .ok;
-}
-
-fn state(h: abi.Handle, layer: u32, which: abi.StateSlot) callconv(.c) abi.Array {
-    const l = &of(h).layers[layer];
-    return ab(switch (which) {
-        .conv => l.conv,
-        .ssm => l.ssm,
-        .conv_input => l.conv_input,
-        .state_seq => l.state_seq,
-        .state_in, .prework_k, .prework_v, .prework_gb => Array{ .ctx = null },
-    });
-}
-
-fn setState(h: abi.Handle, layer: u32, which: abi.StateSlot, value: abi.Array) callconv(.c) abi.Verdict {
-    const l = &of(h).layers[layer];
-    const dst = switch (which) {
-        .conv => &l.conv,
-        .ssm => &l.ssm,
-        .conv_input => &l.conv_input,
-        .state_seq => &l.state_seq,
-        .state_in, .prework_k, .prework_v, .prework_gb => return abi.Verdict.refuse(.unsupported, "no draft-tree state"),
-    };
-    var r = mlx.mlx_array_new();
-    _ = mlx.mlx_array_set(&r, mx(value));
-    if (dst.ctx != null) _ = mlx.mlx_array_free(dst.*);
-    dst.* = r;
-    return .ok;
 }
 
 // ── conformance ──
@@ -335,13 +247,38 @@ test "bases cache ops: the plain test cache passes its own conformance checks" {
     try expectConforms(&ops, c1.handle(), c2.handle());
 }
 
-test "bases cache ops: the test cache counts each K and V buffer at MLX's allocation size, as the price does" {
-    const s = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
+test "bases cache ops: an append within the reserved capacity writes in place and allocates nothing new" {
+    if (mlx.virtualGpu() or mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
     var cache = try TestCache.init(testing.allocator, 1);
     defer cache.deinit();
-    // A 20,480 B K buffer (80 rows of one 64-wide f32 head) is two pages; an 8,192 B V buffer is its own length.
-    try mlx.check(mlx.mlx_zeros(&cache.layers[0].k, &[_]c_int{ 1, 1, 80, 64 }, 4, .float32, s));
-    try mlx.check(mlx.mlx_zeros(&cache.layers[0].v, &[_]c_int{ 1, 1, 32, 64 }, 4, .float32, s));
-    try testing.expectEqual(@as(u64, 32_768 + 8_192), cache.held(0).kv);
+    cache.reserve(1024);
+    const h = cache.handle();
+    const as: abi.Stream = .{ .ctx = s.ctx };
+    var out: abi.KvView = .{};
+    // 600 rows of one 64-wide f32 head, then 3 more: the first write allocates the whole reserved capacity.
+    const k1 = try iota(s, 0, &.{ 1, 1, 600, 64 });
+    defer _ = mlx.mlx_array_free(k1);
+    try testing.expect(ops.append(h, 0, ab(k1), ab(k1), 0, as, &out).isOk());
+    ops.release(&out);
+    const e = &cache.kv.entries[0];
+    try mlx.check(mlx.mlx_array_eval(e.keys));
+    try mlx.check(mlx.mlx_array_eval(e.values));
+    const before = cache.held(0);
+    try testing.expectEqual(@as(u64, 1024), before.cap);
+    // Each buffer at MLX's allocation size: 1,024 rows x 64 x f32 is 16 pages a side.
+    try testing.expectEqual(@as(u64, 2 * 1024 * 64 * 4), before.kv);
+    const kp = @intFromPtr(mlx.mlx_array_data_uint32(e.keys));
+    const vp = @intFromPtr(mlx.mlx_array_data_uint32(e.values));
+    const k2 = try iota(s, 9, &.{ 1, 1, 3, 64 });
+    defer _ = mlx.mlx_array_free(k2);
+    try testing.expect(ops.append(h, 0, ab(k2), ab(k2), 0, as, &out).isOk());
+    ops.release(&out);
+    try mlx.check(mlx.mlx_array_eval(e.keys));
+    try mlx.check(mlx.mlx_array_eval(e.values));
+    // The same buffers, the same bytes: the rows went in place, no copy of the history.
+    try testing.expectEqual(kp, @intFromPtr(mlx.mlx_array_data_uint32(e.keys)));
+    try testing.expectEqual(vp, @intFromPtr(mlx.mlx_array_data_uint32(e.values)));
+    try testing.expectEqual(before.kv, cache.held(0).kv);
+    try testing.expectEqual(@as(u64, 603), ops.len(h, 0));
 }
