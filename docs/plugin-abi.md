@@ -791,8 +791,9 @@ The forward's results: every array is a new reference the host owns. `logits` is
 | `kv_source` | `i16` | `-1` | The layer whose KV this one reads; -1 = its own. |
 | `window` | `u32` | `0` |  |
 | `kv_heads` | `u32` | `0` | The KV heads the layer stores. With `BillFlags.prices_request`, `kv_heads`, `k_dim` and `v_dim` of every layer that keeps its own KV are the memory facts of its K and V buffers: the engine sizes each buffer from them, its KV width and its affine scheme at the buffer's capacity, at MLX's allocation size (`kit.bill.kvLayerBytes`). Their rows (`kit.bill.kvLayerRowBytes`) must sum to `Bill.kv_per_token` over the full layers and to `Bill.fixed_slot_bytes` over the ring layers at every declared width; conformance checks it. |
-| `k_dim` | `u32` | `0` | The layer's key and value widths (see `kv_heads`). |
+| `k_dim` | `u32` | `0` | The layer's key and value widths (see `kv_heads`). A layer whose rows live in a row group (`Bill.row_groups`) names `kv_heads` 0: its bytes are the group's, and the layout's sum leaves it out. |
 | `v_dim` | `u32` | `0` |  |
+| `activation_width` | `bool` | `false` | The layer's buffers hold the activation dtype at every KV width the engine serves (an MTP head kept at bf16 beside an affine trunk): the price sizes them at the activation dtype, and its sum to `Bill.kv_per_token` counts them so at every width. Absent from a plugin built before it (`min_size`); read the layout through `CacheHooks.readLayout`. |
 
 ### `AuxSnapshotInfo` (extern struct)
 

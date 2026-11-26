@@ -69,7 +69,7 @@ pub const Binding = struct {
 
     /// One geometry of layers that keep their own KV, how many layers have it, and whether they keep a ring
     /// (`CacheFacts.sliding_ring`; a sliding layer without one keeps every row, as a full layer does).
-    pub const KvLayers = struct { heads: u32 = 0, k_dim: u32 = 0, v_dim: u32 = 0, ring: bool = false, layers: u32 = 0 };
+    pub const KvLayers = struct { heads: u32 = 0, k_dim: u32 = 0, v_dim: u32 = 0, ring: bool = false, activation: bool = false, layers: u32 = 0 };
     pub const max_kv_shapes = 8;
 
     pub fn billTerms(b: *const Binding) BillTerms {
@@ -95,10 +95,10 @@ pub const Binding = struct {
         const groups = bill.rowGroups();
         @memcpy(t.row_groups[0..groups.len], groups);
         t.row_group_count = @intCast(groups.len);
-        if (b.table.cache.layout) |layout| {
+        if (b.table.cache.layout != null) {
             var buf: [128]abi.LayerCache = undefined;
-            const n = layout(&b.parsed, null, &buf, buf.len);
-            for (buf[0..@min(n, buf.len)]) |l| if (l.kv_source < 0) switch (l.kind) {
+            const n = b.table.cache.readLayout(&b.parsed, null, &buf);
+            for (buf[0..n]) |l| if (l.kv_source < 0) switch (l.kind) {
                 .full, .sliding => {
                     if (l.kind == .full) t.full_layers += 1 else t.sliding_layers += 1;
                     addKvLayer(&t, l, l.kind == .sliding and b.parsed.cache.sliding_ring > 0);
@@ -109,16 +109,18 @@ pub const Binding = struct {
         return t;
     }
 
-    /// Counts layer `l`'s KV geometry in `t`. A layer that names none, or a layout with more geometries than
-    /// `max_kv_shapes`, leaves its rows to the rate (`kv_per_token`), which conformance then fails by name.
+    /// Counts layer `l`'s KV geometry in `t`. A layer that names no heads keeps its rows in a row group (amendment
+    /// A3) and counts nothing here; a layout with more geometries than `max_kv_shapes` leaves the rest to the rate
+    /// (`kv_per_token`), which conformance then fails by name.
     fn addKvLayer(t: *BillTerms, l: abi.LayerCache, ring: bool) void {
         if (l.kv_heads == 0 or l.k_dim == 0) return;
-        for (t.kv_shapes[0..t.kv_shape_count]) |*k| if (k.heads == l.kv_heads and k.k_dim == l.k_dim and k.v_dim == l.v_dim and k.ring == ring) {
+        const act = l.activation_width;
+        for (t.kv_shapes[0..t.kv_shape_count]) |*k| if (k.heads == l.kv_heads and k.k_dim == l.k_dim and k.v_dim == l.v_dim and k.ring == ring and k.activation == act) {
             k.layers += 1;
             return;
         };
         if (t.kv_shape_count == max_kv_shapes) return;
-        t.kv_shapes[t.kv_shape_count] = .{ .heads = l.kv_heads, .k_dim = l.k_dim, .v_dim = l.v_dim, .ring = ring, .layers = 1 };
+        t.kv_shapes[t.kv_shape_count] = .{ .heads = l.kv_heads, .k_dim = l.k_dim, .v_dim = l.v_dim, .ring = ring, .activation = act, .layers = 1 };
         t.kv_shape_count += 1;
     }
 
@@ -427,9 +429,9 @@ pub fn applyMedia(c: *ModelConfig, table: *const abi.ModelTable, p: *const abi.P
 /// The per-layer facts the engine reads off the config (`isGlobalLayer`, the sliding window, KV sharing), from the
 /// plugin's cache layout: a model without the hook keeps every layer full attention.
 pub fn applyLayout(c: *ModelConfig, table: *const abi.ModelTable, p: *const abi.Parsed) void {
-    const layout = table.cache.layout orelse return;
+    if (table.cache.layout == null) return;
     var buf: [128]abi.LayerCache = undefined;
-    const n = layout(p, null, &buf, buf.len);
+    const n = table.cache.readLayout(p, null, &buf);
     var window: u32 = 0;
     for (buf[0..n], 0..) |l, i| {
         if (l.kind == .sliding and (window == 0 or l.window < window)) window = l.window;
@@ -446,9 +448,9 @@ pub fn applyLayout(c: *ModelConfig, table: *const abi.ModelTable, p: *const abi.
 /// layer still reads.
 fn ringCoversWindows(table: *const abi.ModelTable, p: *const abi.Parsed) bool {
     if (p.cache.sliding_ring == 0) return true;
-    const layout = table.cache.layout orelse return true;
+    if (table.cache.layout == null) return true;
     var buf: [128]abi.LayerCache = undefined;
-    const n = layout(p, null, &buf, buf.len);
+    const n = table.cache.readLayout(p, null, &buf);
     for (buf[0..n]) |l| if (l.kind == .sliding and l.window > p.cache.sliding_ring) return false;
     return true;
 }

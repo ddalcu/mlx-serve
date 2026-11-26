@@ -28,6 +28,7 @@ test {
     _ = @import("plugins/gemma4/gelu_ple_test.zig");
     _ = @import("sdk/quant/gguf/claim_test.zig");
     _ = @import("sdk/bill/alloc.zig");
+    _ = @import("sdk/bill/resident.zig");
     _ = @import("sdk/vision/qwen_vision_test.zig");
     _ = @import("sdk/blocks/attention/batched_test.zig");
     _ = @import("sdk/blocks/attention/kv_quant_attn_test.zig");

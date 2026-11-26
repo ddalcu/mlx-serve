@@ -196,6 +196,12 @@ const Rates = struct {
         return r.kv_shapes[0..r.kv_shape_count];
     }
 
+    /// The store layers of geometry `k` hold at this width: the activation dtype at every width for a layer that names
+    /// `LayerCache.activation_width`.
+    fn storeOf(r: *const Rates, k: plugin_config.Binding.KvLayers) alloc.KvStore {
+        return if (k.activation) .{} else r.store;
+    }
+
     fn shape(r: Rates, p: u64) abi.Shape {
         return .{ .context = p, .kv_bits = r.bits, .stream_kind = r.kind, .reserved_tokens = r.reserved };
     }
@@ -220,7 +226,7 @@ const Rates = struct {
     fn layoutRate(r: Rates, ring: bool) u64 {
         var sum: u64 = 0;
         for (r.kvLayers()) |k| if (k.ring == ring) {
-            sum +|= @as(u64, k.layers) *| alloc.kvLayerRowBytes(k.heads, k.k_dim, k.v_dim, r.store);
+            sum +|= @as(u64, k.layers) *| alloc.kvLayerRowBytes(k.heads, k.k_dim, k.v_dim, r.storeOf(k));
         };
         return sum;
     }
@@ -231,7 +237,7 @@ const Rates = struct {
     fn buffersAt(r: Rates, ring: bool, cap: u64) u64 {
         var sum: u64 = 0;
         for (r.kvLayers()) |k| if (k.ring == ring) {
-            sum +|= @as(u64, k.layers) *| alloc.kvLayerBytes(k.heads, k.k_dim, k.v_dim, cap, r.store);
+            sum +|= @as(u64, k.layers) *| alloc.kvLayerBytes(k.heads, k.k_dim, k.v_dim, cap, r.storeOf(k));
         };
         const rate = if (ring) r.ring_row else r.kv_per_token;
         return sum +| cap *| (rate -| r.layoutRate(ring));
@@ -253,7 +259,7 @@ const Rates = struct {
     fn oneLayerAt(r: Rates, ring: bool, cap: u64) u64 {
         var most: u64 = 0;
         for (r.kvLayers()) |k| if (k.ring == ring) {
-            most = @max(most, alloc.kvLayerBytes(k.heads, k.k_dim, k.v_dim, cap, r.store));
+            most = @max(most, alloc.kvLayerBytes(k.heads, k.k_dim, k.v_dim, cap, r.storeOf(k)));
         };
         const rate = if (ring) r.ring_row else r.kv_per_token;
         const layers: u64 = if (ring) r.sliding_layers else r.full_layers;
@@ -818,4 +824,91 @@ test "price row: the KV, ring and grow terms are each layout layer's K and V buf
     const q = requestPrice(&cfg, .{ .seq = 700, .max_tokens = 64, .chunk = 512, .kv_bits = 8 });
     const q_rest = Probe.kv - 2 * alloc.kvLayerRowBytes(1, 72, 72, .{ .bits = 8 });
     try testing.expectEqual(2 * alloc.kvLayerBytes(1, 72, 72, 1280, .{ .bits = 8 }) + 1280 * q_rest, q.kv);
+}
+
+test "price row sushi_ds41: its real layout names no heads where the rows live in row groups, so they are billed once" {
+    // The STQ pack's geometry (sushi_ds41 `tests/stq.json`): 40 layers, head_dim 512, a 128-row window, compress ratios
+    // 0 (window only), 2 and 1, KV sources at 2, 8, 14, 20, each also an index source. A source keeps one KV row a
+    // `ratio` positions (FP4, 288 B at 512 wide) and one index key (68 B at 128 wide), in the Bill's row groups.
+    const Sushi = struct {
+        const ratios: [40]u8 = blk: {
+            var r: [40]u8 = @splat(1);
+            r[0] = 0;
+            r[1] = 0;
+            for (r[2..20]) |*x| x.* = 2;
+            break :blk r;
+        };
+        fn source(l: usize) bool {
+            return l == 2 or l == 8 or l == 14 or l == 20;
+        }
+        /// The plugin's layout as amendment A3 has it: the window and compressed layers name no heads.
+        fn layout(_: *const abi.Parsed, _: ?*const abi.LayerSpan, out: [*]abi.LayerCache, cap: u32) callconv(.c) u32 {
+            var src: i16 = -1;
+            for (out[0..@min(cap, ratios.len)], 0..) |*l, li| {
+                if (source(li)) src = @intCast(li);
+                l.* = if (ratios[li] == 0)
+                    .{ .kind = .sliding, .window = 128 }
+                else
+                    .{ .kind = .full, .kv_source = if (source(li)) -1 else src };
+            }
+            return ratios.len;
+        }
+    };
+    var table: abi.ModelTable = undefined;
+    var b: plugin_config.Binding = undefined;
+    var cfg = Probe.config(&table, &b);
+    table.cache = &.{ .layout = &Sushi.layout };
+    b.parsed.caps.owns_decode_state = true;
+    const l = http_server.launch();
+    const saved = l.prefix_cache_capacity;
+    defer l.prefix_cache_capacity = saved;
+    l.prefix_cache_capacity = 0;
+    // The plugin's groups (`rowGroups`): KV rows and index keys apart, by ratio.
+    const groups = [_]abi.RowGroup{
+        .{ .ratio = 2, .stores = 3, .row_bytes = 3 * 288 },
+        .{ .ratio = 2, .stores = 3, .row_bytes = 3 * 68 },
+        .{ .ratio = 1, .stores = 1, .row_bytes = 288 },
+        .{ .ratio = 1, .stores = 1, .row_bytes = 68 },
+    };
+    Probe.kv = 0;
+    Probe.groups = &groups;
+    defer {
+        Probe.kv = 1000;
+        Probe.groups = &.{};
+    }
+    try testing.expectEqual(@as(usize, 0), b.billTerms().kv_shape_count);
+    const p = requestPrice(&cfg, .{ .seq = 16_384, .max_tokens = 1024, .chunk = 4096 });
+    // Only the row groups, each store one buffer at MLX's allocation size: no layer KV beside them.
+    var want: u64 = 0;
+    for (groups) |g| want += g.stores * mlxAllocBytes(groupRows(g, p.cap) * (g.row_bytes / g.stores));
+    try testing.expectEqual(want, p.kv);
+}
+
+test "price row turboexl3_qwen38: a layer at the activation width keeps its bf16 rows when the trunk serves affine" {
+    // Two trunk layers of one 128-wide head, and an MTP head layer that keeps bf16 rows at every width.
+    const Head = struct {
+        fn layout(_: *const abi.Parsed, _: ?*const abi.LayerSpan, out: [*]abi.LayerCache, cap: u32) callconv(.c) u32 {
+            const ls = [_]abi.LayerCache{
+                .{ .kv_heads = 1, .k_dim = 128, .v_dim = 128 },
+                .{ .kv_heads = 1, .k_dim = 128, .v_dim = 128 },
+                .{ .kv_heads = 1, .k_dim = 128, .v_dim = 128, .activation_width = true },
+            };
+            for (ls[0..@min(cap, ls.len)], 0..) |x, i| out[i] = x;
+            return ls.len;
+        }
+    };
+    var table: abi.ModelTable = undefined;
+    var b: plugin_config.Binding = undefined;
+    var cfg = Probe.config(&table, &b);
+    table.cache = &.{ .layout = &Head.layout };
+    const l = http_server.launch();
+    const saved = l.prefix_cache_capacity;
+    defer l.prefix_cache_capacity = saved;
+    l.prefix_cache_capacity = 0;
+    const q8: alloc.KvStore = .{ .bits = 8 };
+    // The plugin's rate at 8 bits: the two trunk layers affine, the head layer bf16.
+    Probe.kv = 2 * alloc.kvLayerRowBytes(1, 128, 128, q8) + alloc.kvLayerRowBytes(1, 128, 128, .{});
+    defer Probe.kv = 1000;
+    const p = requestPrice(&cfg, .{ .seq = 700, .max_tokens = 64, .chunk = 512, .kv_bits = 8 });
+    try testing.expectEqual(2 * alloc.kvLayerBytes(1, 128, 128, p.cap, q8) + alloc.kvLayerBytes(1, 128, 128, p.cap, .{}), p.kv);
 }

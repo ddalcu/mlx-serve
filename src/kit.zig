@@ -76,6 +76,10 @@ pub const bill = struct {
     /// A layer's own K and V buffers at a capacity, and the rate a row adds to them, from the layout's geometry.
     pub const kvLayerBytes = alloc.kvLayerBytes;
     pub const kvLayerRowBytes = alloc.kvLayerRowBytes;
+    /// A load's resident bytes from its pack's safetensors headers, each kept tensor at MLX's allocation size: what a
+    /// plugin's `WeightHooks.resident_bytes_on` builds on (`readPackHeaders`, `residentTensorBytes`).
+    pub const resident = @import("sdk/bill/resident.zig");
+    pub const residentTensorBytes = resident.residentTensorBytes;
 };
 /// The engine's KV cache and its capacity rule (`KVCache.capacityFor`, `nextCapacity`): a priced plugin that keeps its
 /// own KV grows it by this rule to the rows the engine asks for (`AuxHooks.reserve`).

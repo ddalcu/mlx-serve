@@ -642,6 +642,45 @@ test "abi plugin: a Bill's flag word is one u32 at its offset, read past an olde
     try testing.expectEqual(@as(u32, 1 << 5), @as(u32, @bitCast(BillFlags{ .prices_request = true })));
 }
 
+test "abi plugin: a layout from a plugin built before activation_width reads at its own entry size, the flag off" {
+    // A plugin built before the flag writes 24-byte entries; it names its geometry and nothing more.
+    const Old = extern struct { size: u32 = LayerCache.min_size, kind: LayerKind = .full, nope: bool = false, kv_source: i16 = -1, window: u32 = 0, kv_heads: u32 = 0, k_dim: u32 = 0, v_dim: u32 = 0 };
+    comptime std.debug.assert(@sizeOf(Old) == LayerCache.min_size);
+    const T = struct {
+        fn old(_: *const Parsed, _: ?*const LayerSpan, out: [*]LayerCache, cap: u32) callconv(.c) u32 {
+            const entries: [*]Old = @ptrCast(out);
+            for (0..@min(cap, 3)) |i| entries[i] = .{ .kind = if (i == 1) .sliding else .full, .window = @intCast(8 * i), .kv_heads = 2, .k_dim = @intCast(64 + i), .v_dim = 64 };
+            return 3;
+        }
+        fn new(_: *const Parsed, _: ?*const LayerSpan, out: [*]LayerCache, cap: u32) callconv(.c) u32 {
+            for (out[0..@min(cap, 2)], 0..) |*o, i| o.* = .{ .kv_heads = 1, .k_dim = 16, .v_dim = 16, .activation_width = i == 1 };
+            return 2;
+        }
+    };
+    var out: [4]LayerCache = undefined;
+    const p: Parsed = .{};
+    const old: CacheHooks = .{ .layout = &T.old };
+    try testing.expectEqual(@as(u32, 3), old.readLayout(&p, null, &out));
+    for (out[0..3], 0..) |l, i| {
+        try testing.expectEqual(if (i == 1) LayerKind.sliding else LayerKind.full, l.kind);
+        try testing.expectEqual(@as(u32, @intCast(8 * i)), l.window);
+        try testing.expectEqual(@as(u32, @intCast(64 + i)), l.k_dim);
+        try testing.expect(!l.activation_width);
+    }
+    const new: CacheHooks = .{ .layout = &T.new };
+    try testing.expectEqual(@as(u32, 2), new.readLayout(&p, null, &out));
+    try testing.expect(!out[0].activation_width and out[1].activation_width);
+    // No hook, or an entry size the host does not know: nothing read.
+    try testing.expectEqual(@as(u32, 0), (CacheHooks{}).readLayout(&p, null, &out));
+    const Bad = struct {
+        fn bad(_: *const Parsed, _: ?*const LayerSpan, o: [*]LayerCache, _: u32) callconv(.c) u32 {
+            o[0] = .{ .size = 8 };
+            return 1;
+        }
+    };
+    try testing.expectEqual(@as(u32, 0), (CacheHooks{ .layout = &Bad.bad }).readLayout(&p, null, &out));
+}
+
 test "abi plugin: a hook table from before restore_peak and resident_bytes_on reads them as null" {
     var aux: AuxHooks = undefined;
     aux.size = @sizeOf(AuxHooks);
@@ -985,9 +1024,18 @@ pub const LayerCache = extern struct {
     /// Their rows (`kit.bill.kvLayerRowBytes`) must sum to `Bill.kv_per_token` over the full layers and to
     /// `Bill.fixed_slot_bytes` over the ring layers at every declared width; conformance checks it.
     kv_heads: u32 = 0,
-    /// The layer's key and value widths (see `kv_heads`).
+    /// The layer's key and value widths (see `kv_heads`). A layer whose rows live in a row group (`Bill.row_groups`)
+    /// names `kv_heads` 0: its bytes are the group's, and the layout's sum leaves it out.
     k_dim: u32 = 0,
     v_dim: u32 = 0,
+    /// The layer's buffers hold the activation dtype at every KV width the engine serves (an MTP head kept at bf16
+    /// beside an affine trunk): the price sizes them at the activation dtype, and its sum to `Bill.kv_per_token`
+    /// counts them so at every width. Absent from a plugin built before it (`min_size`); read the layout through
+    /// `CacheHooks.readLayout`.
+    activation_width: bool = false,
+
+    /// The entry size before `activation_width`: a plugin built before it writes entries this long.
+    pub const min_size: u32 = @offsetOf(LayerCache, "activation_width");
 };
 
 /// Snapshot metadata; `ids` is borrowed until the snapshot's `free`, and `n == ids.len`.
@@ -1092,6 +1140,29 @@ pub const CacheHooks = extern struct {
     resume_prompt: ?*const fn (m: *anyopaque, slot: u32, prompt: Span(u32), media_rows: Array) callconv(.c) u64 = null,
     /// Bytes that module-owned state holds now (the cache budget's resident figures).
     state_bytes: ?*const fn (m: *anyopaque) callconv(.c) u64 = null,
+
+    /// `layout` into `out`, whatever `LayerCache` size the plugin was built with: it writes entries at its own size,
+    /// which its first entry names; an entry from before a field reads that field's default. Returns the count (at
+    /// most `out.len`); 0 without the hook or with an entry size the host does not know.
+    pub fn readLayout(h: *const CacheHooks, p: *const Parsed, span: ?*const LayerSpan, out: []LayerCache) u32 {
+        const f = h.layout orelse return 0;
+        @memset(out, .{});
+        const n = @min(f(p, span, out.ptr, @intCast(out.len)), @as(u32, @intCast(out.len)));
+        if (n == 0) return 0;
+        const stride = out[0].size;
+        if (stride == @sizeOf(LayerCache)) return n;
+        if (stride < LayerCache.min_size or stride > @sizeOf(LayerCache)) return 0;
+        // Spread the plugin's shorter entries back to front, so no entry is overwritten before it moves.
+        const bytes = std.mem.sliceAsBytes(out);
+        var i: usize = n;
+        while (i > 0) {
+            i -= 1;
+            var e: LayerCache = .{};
+            @memcpy(std.mem.asBytes(&e)[0..stride], bytes[i * stride ..][0..stride]);
+            out[i] = e;
+        }
+        return n;
+    }
 };
 
 /// An MTP head's calls. `forward` takes the head's token rows (`ids` or `tokens`), the trunk's hidden rows in

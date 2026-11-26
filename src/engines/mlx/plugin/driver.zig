@@ -88,7 +88,7 @@ pub const Positions = enum { kv_step, gdn, hybrid };
 
 fn bind(b: *Bound, p: *const abi.Parsed) void {
     var layers: [128]abi.LayerCache = undefined;
-    const n = if (b.table.cache.layout) |layout| layout(p, null, &layers, layers.len) else 0;
+    const n = b.table.cache.readLayout(p, null, &layers);
     for (layers[0..n], 0..) |l, i| b.kinds[i] = l.kind;
     b.positions = if (p.cache.ssm_state.entries == 0) .kv_step else if (n > 0 and layers[0].kind == .linear) .gdn else .hybrid;
 }

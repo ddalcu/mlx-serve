@@ -418,11 +418,11 @@ fn expectModel(io: std.Io, a: Allocator, s: Subject, t: *const model_abi.ModelTa
     // Cache layout: one sized entry per layer; it decides whether the bill may price KV.
     const n_layers = pack.parsed.shell.num_hidden_layers;
     const layers = try a.alloc(model_abi.LayerCache, n_layers + 1);
-    const n = if (t.cache.layout) |f| f(&pack.parsed, null, layers.ptr, @intCast(layers.len)) else n_layers;
+    const n = if (t.cache.layout != null) t.cache.readLayout(&pack.parsed, null, layers) else n_layers;
     if (n != n_layers) return fail(name, "cache layout length is not num_hidden_layers", .{});
     var attention: u32 = if (t.cache.layout == null) n else 0;
     if (t.cache.layout != null) for (layers[0..n]) |l| {
-        if (l.size != @sizeOf(model_abi.LayerCache)) return fail(name, "a cache layout entry has another size", .{});
+        if (l.size < model_abi.LayerCache.min_size or l.size > @sizeOf(model_abi.LayerCache)) return fail(name, "a cache layout entry has a size this host does not know", .{});
         if (l.kind == .full or l.kind == .sliding) attention += 1;
     };
 
@@ -585,7 +585,7 @@ fn expectLayoutRates(pack: *Loaded, layout: ?[]const model_abi.LayerCache) !void
     };
     // The engine's affine scheme quantizes whole groups: a width no layer's dims divide into is not one it can store.
     var groups_fit = true;
-    for (ls) |l| if (l.kv_source < 0 and (l.kind == .full or l.kind == .sliding)) {
+    for (ls) |l| if (l.kv_source < 0 and (l.kind == .full or l.kind == .sliding) and l.kv_heads > 0 and !l.activation_width) {
         groups_fit = groups_fit and l.k_dim % kit_alloc.affine_group == 0 and l.v_dim % kit_alloc.affine_group == 0;
     };
     for (widths) |x| if (x.on and (x.bits == 0 or x.bits == 32 or groups_fit)) {
@@ -594,9 +594,11 @@ fn expectLayoutRates(pack: *Loaded, layout: ?[]const model_abi.LayerCache) !void
         var full: u64 = 0;
         var ring: u64 = 0;
         for (ls) |l| {
-            if (l.kv_source >= 0 or (l.kind != .full and l.kind != .sliding)) continue;
-            if (l.kv_heads == 0 or l.k_dim == 0) return fail(name, "an attention layer of a priced plugin's cache layout names no kv_heads or k_dim", .{});
-            const row = kit_alloc.kvLayerRowBytes(l.kv_heads, l.k_dim, l.v_dim, .atShapeBits(x.bits));
+            // A layer whose rows live in a row group names no heads (amendment A3): its bytes are the group's.
+            if (l.kv_source >= 0 or (l.kind != .full and l.kind != .sliding) or l.kv_heads == 0) continue;
+            if (l.k_dim == 0) return fail(name, "an attention layer of a priced plugin's cache layout names kv_heads but no k_dim", .{});
+            // A layer at the activation dtype whatever the width (`activation_width`) counts so at every width.
+            const row = kit_alloc.kvLayerRowBytes(l.kv_heads, l.k_dim, l.v_dim, if (l.activation_width) .{} else .atShapeBits(x.bits));
             if (l.kind == .sliding and rings) ring += row else full += row;
         }
         if (full != b.kv_per_token) {
@@ -648,8 +650,9 @@ fn layerBuffersAt(b: model_abi.Bill, layout: ?[]const model_abi.LayerCache, ring
     if (layout) |ls| for (ls) |l| {
         if (l.kv_source >= 0 or (l.kind != .full and l.kind != .sliding)) continue;
         if ((l.kind == .sliding and rings) != ring) continue;
-        bytes +|= kit_alloc.kvLayerBytes(l.kv_heads, l.k_dim, l.v_dim, rows, store);
-        rate +|= kit_alloc.kvLayerRowBytes(l.kv_heads, l.k_dim, l.v_dim, store);
+        const at: kit_alloc.KvStore = if (l.activation_width) .{} else store;
+        bytes +|= kit_alloc.kvLayerBytes(l.kv_heads, l.k_dim, l.v_dim, rows, at);
+        rate +|= kit_alloc.kvLayerRowBytes(l.kv_heads, l.k_dim, l.v_dim, at);
     };
     const named = if (ring) b.fixed_slot_bytes else b.kv_per_token;
     return bytes +| rows *| (named -| rate);
