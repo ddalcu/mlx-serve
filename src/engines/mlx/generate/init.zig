@@ -575,6 +575,8 @@ pub fn initWithOptions(
                     }
                 }
                 _ = mlx.mlx_eval(eval_vec);
+                // The chunk's forward ends synchronized (amendment A7).
+                plugin_driver.forwardEnd(xfm);
             }
             // The next chunk's width as the next iteration computes it (a width that can move is never kept).
             const next_len: usize = if (end < loop_end) nextChunkEnd(end, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid) - end else 0;

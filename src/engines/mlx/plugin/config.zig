@@ -59,6 +59,9 @@ pub const Binding = struct {
         kv_shape_count: u32 = 0,
         /// The prompt chunk width the plugin serves at (`Bill.prefill_chunk`); 0 = the engine's rule.
         prefill_chunk: u32 = 0,
+        /// The buffers beyond K and V a decode step's write keeps alive (`Bill.write_retained`, A6).
+        write_retained: [abi.max_write_retained]abi.Retained = @splat(.{}),
+        write_retained_count: u32 = 0,
 
         pub fn kvLayers(t: *const BillTerms) []const KvLayers {
             return t.kv_shapes[0..t.kv_shape_count];
@@ -94,6 +97,9 @@ pub const Binding = struct {
         t.media_tower_bytes = bill.mediaTowerBytes();
         t.kv_widths = bill.kvWidths();
         t.prefill_chunk = bill.prefillChunk();
+        const retained = bill.writeRetained();
+        @memcpy(t.write_retained[0..retained.len], retained);
+        t.write_retained_count = @intCast(retained.len);
         t.refusal = validatePriced(&bill, &b.parsed);
         const groups = bill.rowGroups();
         @memcpy(t.row_groups[0..groups.len], groups);

@@ -1451,6 +1451,17 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
     return shaped;
 }
 
+/// A prompt chunk's end (amendment A7, revised): a priced model's stream is synchronized after each prompt chunk's eval
+/// point. A GPU op hands its input buffers (and its outputs' siblings) to its command buffer's completion handler, and
+/// they stay active until that handler is released, which an eval's return does not wait for; the synchronize does, so
+/// a chunk's written inputs are never held past it. Decode and verify steps keep their pipelining and are not
+/// synchronized: one step's written inputs are priced instead (`price.Price.decode_race`). The one site: the prompt
+/// chunk loop.
+pub fn forwardEnd(xfm: *const Transformer) void {
+    if (!xfm.config.pricesRequest()) return;
+    _ = mlx.mlx_synchronize(xfm.s);
+}
+
 /// The served model's own block drafter (`SpecHooks.native_drafter`), null without one.
 /// A priced model's KV buffers never grow inside a forward's graph: every buffer the next `rows` rows pass grows here
 /// first, one layer at a time, so only one layer's old buffer stands beside the new ones (`KVCache.growAhead`). A

@@ -135,16 +135,17 @@ pub const Price = struct {
     floor: u64 = sdk_bill.PREFILL_RUNTIME_FLOOR_BYTES,
     /// A checked-out restore's buffers beside their replacement until the first forward evaluates.
     warm_grow: u64 = 0,
-    /// What each cache keeps alive after an evaluated write until the next (amendment A5): one chunk of the write's
-    /// input K and V rows at the activation dtype, and the quantized rows under an affine store, per layer. Decode
-    /// writes shrink it to a row, so it ends at decode start.
-    write_inputs: u64 = 0,
     // Prompt and decode: one sliding layer's old ring while `growAhead` regrows the rings a layer at a time.
     ring_old: u64 = 0,
     // Decode: from admission to the slot's finish.
     /// The copy a verify's KV snapshot forces of every buffer it writes, and one state copy on engine state entries.
     verify_snapshot: u64 = 0,
     decode_ws: u64 = 0,
+    /// What a decode or verify step's write keeps alive until its command buffer's handler is released (amendment A7,
+    /// revised): the step's K and V rows at the served store's element (an affine store's at the activation dtype
+    /// beside the quantized rows) and the plugin's retained buffers (`Bill.write_retained`), each at the step's rows.
+    /// A prompt chunk ends synchronized and keeps none.
+    decode_race: u64 = 0,
     /// The KV rows the request reserves (`reservedRows`) and the capacity their first write allocates.
     rows: u64 = 0,
     cap: u64 = 0,
@@ -154,11 +155,11 @@ pub const Price = struct {
     }
 
     pub fn promptClass(p: Price) u64 {
-        return p.prompt_ws +| p.floor +| p.warm_grow +| p.ring_old +| p.write_inputs;
+        return p.prompt_ws +| p.floor +| p.warm_grow +| p.ring_old;
     }
 
     pub fn decodeClass(p: Price) u64 {
-        return p.verify_snapshot +| p.decode_ws +| p.ring_old;
+        return p.verify_snapshot +| p.decode_ws +| p.decode_race +| p.ring_old;
     }
 
     /// Before decode: the persistent class and the larger of the two others, which never live at once.
@@ -197,6 +198,9 @@ const Rates = struct {
     store: alloc.KvStore = .{},
     /// The pack's activation dtype (`Shell.act_dtype`, amendment A4): the element of a dense row and of the scales.
     act: abi.DType = .bf16,
+    /// `Bill.write_retained` at this width (A6).
+    retained: [abi.max_write_retained]abi.Retained = @splat(.{}),
+    retained_count: usize = 0,
 
     fn kvLayers(r: *const Rates) []const plugin_config.Binding.KvLayers {
         return r.kv_shapes[0..r.kv_shape_count];
@@ -259,17 +263,18 @@ const Rates = struct {
         return r.buffersAt(true, cap);
     }
 
-    /// What the layout's own-KV layers keep alive after an evaluated write of `fwd` rows: the input K and V rows the
-    /// plugin appended, at the served dense store's element (an f32 store takes f32 rows) or, for an affine store, at
-    /// the activation dtype beside the quantized rows; each buffer at MLX's allocation size.
-    fn writeInputs(r: Rates, fwd: u64) u64 {
+    /// What one step's write of `rows` rows keeps alive until its command buffer's handler is released (`Price.decode_race`):
+    /// each own-KV layer's K and V rows, at the served dense store's element or, for an affine store, at the activation
+    /// dtype beside the quantized rows, and the plugin's retained buffers, each at MLX's allocation size.
+    fn stepRace(r: Rates, rows: u64) u64 {
         var sum: u64 = 0;
         for (r.kvLayers()) |k| {
             const st = r.storeOf(k);
-            var per: u64 = alloc.kvLayerBytes(k.heads, k.k_dim, k.v_dim, fwd, if (st.bits == 0) st else .atShapeBits(0, r.act));
-            if (st.bits != 0) per +|= alloc.kvLayerBytes(k.heads, k.k_dim, k.v_dim, fwd, st);
+            var per: u64 = alloc.kvLayerBytes(k.heads, k.k_dim, k.v_dim, rows, if (st.bits == 0) st else .atShapeBits(0, r.act));
+            if (st.bits != 0) per +|= alloc.kvLayerBytes(k.heads, k.k_dim, k.v_dim, rows, st);
             sum +|= @as(u64, k.layers) *| per;
         }
+        for (r.retained[0..r.retained_count]) |e| sum +|= @as(u64, e.count) *| alloc.mlxAllocBytes(rows *| e.row_bytes +| e.fixed_bytes);
         return sum;
     }
 
@@ -316,7 +321,7 @@ fn ratesOf(config: *const ModelConfig, kv_bits: u64, kind: abi.StreamKind, reser
     const b = config.plugin.?;
     const t = b.billTerms();
     const bits = shapeBits(kv_bits);
-    var r: Rates = .{ .b = b, .bits = bits, .kind = kind, .reserved = reserved, .kv_per_token = t.kv_per_token, .ring_row = t.ring_row_bytes, .sliding_layers = @max(t.sliding_layers, 1), .full_layers = @max(t.full_layers, 1), .prefill = t.prefill_bytes, .decode = t.decode_bytes, .groups = t.row_groups, .group_count = t.row_group_count, .kv_shapes = t.kv_shapes, .kv_shape_count = t.kv_shape_count, .store = .atShapeBits(bits, b.parsed.shell.act_dtype), .act = b.parsed.shell.act_dtype };
+    var r: Rates = .{ .b = b, .bits = bits, .kind = kind, .reserved = reserved, .kv_per_token = t.kv_per_token, .ring_row = t.ring_row_bytes, .sliding_layers = @max(t.sliding_layers, 1), .full_layers = @max(t.full_layers, 1), .prefill = t.prefill_bytes, .decode = t.decode_bytes, .groups = t.row_groups, .group_count = t.row_group_count, .kv_shapes = t.kv_shapes, .kv_shape_count = t.kv_shape_count, .store = .atShapeBits(bits, b.parsed.shell.act_dtype), .act = b.parsed.shell.act_dtype, .retained = t.write_retained, .retained_count = t.write_retained_count };
     if (r.bits != 0 or kind != .gpu or reserved != 0) {
         // The rates at this width, kind and reservation are the plugin's own: the engine never rescales one.
         var bill: abi.Bill = .{};
@@ -326,6 +331,9 @@ fn ratesOf(config: *const ModelConfig, kv_bits: u64, kind: abi.StreamKind, reser
         r.ring_row = bill.fixed_slot_bytes;
         r.prefill = bill.prefill_bytes;
         r.decode = bill.decodeBytes();
+        const retained = bill.writeRetained();
+        @memcpy(r.retained[0..retained.len], retained);
+        r.retained_count = retained.len;
         const groups = bill.rowGroups();
         @memcpy(r.groups[0..groups.len], groups);
         r.group_count = groups.len;
@@ -462,13 +470,13 @@ pub fn requestPrice(config: *const ModelConfig, r: Request) Price {
     if (keepsSnapshot(config)) p.snapshot = snapshotBytes(t, r.seq);
     p.drafter = (r.seq +| @min(r.max_tokens, KVCache.RESERVE_GEN_HEADROOM)) *| config.drafter_ctx_bytes_per_token;
     p.prompt_ws = t.promptSet(r.seq, fwd);
-    p.write_inputs = t.writeInputs(fwd);
     if (r.checkout_capacity > 0 and r.checkout_capacity < cap) p.warm_grow = t.kvAt(r.checkout_capacity);
     // A plugin that keeps its own decode state copies nothing of the engine's cache at a verify: its copies are its
     // decode working set.
     if (r.spec.verify_snapshot and !b.parsed.caps.owns_decode_state)
         p.verify_snapshot = t.kvAt(cap) +| t.ringAt(ring_cap) +| (if (engine_state) t.stateAt(rows) else 0);
     p.decode_ws = t.decodeSet(r.seq +| reply, decodeRows(config));
+    p.decode_race = t.stepRace(decodeRows(config));
     return p;
 }
 
@@ -617,24 +625,28 @@ pub fn kvBitsOf(scheme: KVQuantConfig) u64 {
 
 const testing = std.testing;
 
-test "writeInputs: dense inputs at the served store's element (f32 rows into an f32 store), affine at the activation dtype beside the codes" {
+test "stepRace: a step's rows at the served store's element (f32 rows into an f32 store), affine at the activation dtype beside the codes, plus the retained buffers, each rounded" {
     var r: Rates = .{ .b = undefined, .bits = 32, .kind = .gpu, .reserved = 0, .kv_per_token = 0, .ring_row = 0, .sliding_layers = 1, .full_layers = 1, .prefill = null, .decode = null, .act = .bf16 };
     r.kv_shapes[0] = .{ .heads = 8, .k_dim = 128, .v_dim = 128, .ring = false, .activation = false, .layers = 2 };
     r.kv_shape_count = 1;
-    // A bf16 pack served at f32: the plugin appends f32 rows, 8 x 128 x 4 B a side.
+    // A bf16 pack served at f32: one row of 8 x 128 f32 a side, 4 KiB, its own size under a page.
     r.store = .atShapeBits(32, .bf16);
-    try testing.expectEqual(2 * alloc.kvLayerBytes(8, 128, 128, 2048, .{ .elem_bytes = 4 }), r.writeInputs(2048));
-    try testing.expectEqual(@as(u64, 2 * 2 * 2048 * 8 * 128 * 4), r.writeInputs(2048));
-    // Served at the activation dtype: bf16 rows.
+    try testing.expectEqual(@as(u64, 2 * 2 * 8 * 128 * 4), r.stepRace(1));
+    try testing.expectEqual(2 * alloc.kvLayerBytes(8, 128, 128, 4, .{ .elem_bytes = 4 }), r.stepRace(4));
+    // The activation dtype's rows: bf16.
     r.store = .atShapeBits(0, .bf16);
-    try testing.expectEqual(@as(u64, 2 * 2 * 2048 * 8 * 128 * 2), r.writeInputs(2048));
-    // Affine 8-bit: the bf16 rows the quantizer read, and the codes, scales and biases it wrote.
+    try testing.expectEqual(@as(u64, 2 * 2 * 8 * 128 * 2), r.stepRace(1));
+    // Affine 8-bit: the bf16 rows the quantizer read and the codes, scales and biases it wrote.
     r.store = .atShapeBits(8, .bf16);
-    try testing.expectEqual(2 * (alloc.kvLayerBytes(8, 128, 128, 2048, .{}) + alloc.kvLayerBytes(8, 128, 128, 2048, .{ .bits = 8 })), r.writeInputs(2048));
-    // A layer marked activation_width keeps activation-dtype rows whatever the store.
+    try testing.expectEqual(2 * (alloc.kvLayerBytes(8, 128, 128, 1, .{}) + alloc.kvLayerBytes(8, 128, 128, 1, .{ .bits = 8 })), r.stepRace(1));
+    // An activation-width layer keeps activation-dtype rows; the retained buffers add each at the step's rows,
+    // rounded: 16 of 10,000 B a row at 1 row (its own size, under a page) and at 2 rows (20,000 B, 2 pages).
     r.store = .atShapeBits(32, .bf16);
     r.kv_shapes[0].activation = true;
-    try testing.expectEqual(@as(u64, 2 * 2 * 2048 * 8 * 128 * 2), r.writeInputs(2048));
+    r.retained[0] = .{ .count = 16, .row_bytes = 10_000 };
+    r.retained_count = 1;
+    try testing.expectEqual(@as(u64, 2 * 2 * 8 * 128 * 2 + 16 * 10_000), r.stepRace(1));
+    try testing.expectEqual(@as(u64, 2 * 2 * 2 * 8 * 128 * 2 + 16 * 2 * 16384), r.stepRace(2));
 }
 
 test "ringRows: a ring regrows to a fresh buffer of its size once its rows pass it, the old one beside it" {

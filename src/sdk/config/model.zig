@@ -1039,8 +1039,9 @@ pub const ModelConfig = struct {
     /// chunk replays a window through its decoder layers, reading their whole expert banks, and fuller expert tiles
     /// pay; past 8192 its per-row costs grow).
     pub fn prefillChunkMax(self: *const ModelConfig) u32 {
-        // A priced config's chunk is the engine's rule alone, never one keyed by its shell's name.
-        if (self.pricesRequest()) return 0;
+        // A priced config's chunk is the engine's rule under the plugin's ceiling (`Bill.prefill_chunk`, the A5
+        // correction), never one keyed by its shell's name.
+        if (self.pricesRequest()) return self.declaredPrefillChunk();
         return if (self.isDsv41()) 8192 else 0;
     }
 
@@ -1078,7 +1079,7 @@ pub const ModelConfig = struct {
         return b.billTerms().prices();
     }
 
-    /// The prompt chunk width a priced plugin serves at (`Bill.prefill_chunk`, amendment A5); 0 = the engine's rule.
+    /// The prompt chunk ceiling a priced plugin declares (`Bill.prefill_chunk`, amendment A5 as corrected); 0 = none.
     pub fn declaredPrefillChunk(self: *const ModelConfig) u32 {
         const b = self.plugin orelse return 0;
         const t = b.billTerms();

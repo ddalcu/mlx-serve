@@ -455,13 +455,20 @@ pub const Bill = extern struct {
     /// Ends the struct at the size a plugin built before `prefill_chunk` writes (`kv_widths` ends 8-aligned there), so
     /// the fields past it lie beyond that size and the size gate reads them absent.
     _pre_chunk: [7]u8 = @splat(0),
-    /// With `prices_request`: the prompt chunk width the plugin serves at. The engine runs it whenever the request's
-    /// price at it fits the room, steps down the ladder only when it does not, and never runs wider; 0 = the engine's
-    /// own rule. Read through `prefillChunk`.
+    /// With `prices_request`: the widest prompt chunk the plugin serves at, a ceiling. Under it the engine runs its own
+    /// per-request width rule and its widening between chunks, with no quarter-of-remaining cap, and steps down only
+    /// where the request's price does not fit; 0 = no ceiling. Read through `prefillChunk`.
     prefill_chunk: u32 = 0,
     /// Layers the cache layout names past `Shell.num_hidden_layers`: spec-head layers (an MTP head) the plugin keeps KV
     /// for. 0 = none. Read through `specLayers`.
     spec_layers: u32 = 0,
+    /// With `prices_request` (amendments A6, A7): the buffers beyond its K and V rows that a decode or verify step's
+    /// write keeps alive until its command buffer's handler is released (such as the other outputs of the kernel that
+    /// emits K and V, which share its lifetime), over every cache of the model: the first `write_retained_count` of
+    /// `write_retained`, read through `writeRetained`. The engine adds each entry's `count` buffers at the step's rows,
+    /// at MLX's allocation size, to the decode class; none = the K and V rows alone.
+    write_retained_count: u32 = 0,
+    write_retained: [max_write_retained]Retained = @splat(.{}),
 
     /// `prefill_chunk` and `spec_layers`, or 0 from a Bill that predates them.
     pub fn prefillChunk(b: *const Bill) u32 {
@@ -471,6 +478,11 @@ pub const Bill = extern struct {
     pub fn specLayers(b: *const Bill) u32 {
         if (b.size < @offsetOf(Bill, "spec_layers") + @sizeOf(u32)) return 0;
         return b.spec_layers;
+    }
+    /// The `write_retained` entries the plugin set, none from a Bill that predates them.
+    pub fn writeRetained(b: *const Bill) []const Retained {
+        if (b.size < @offsetOf(Bill, "write_retained") + @sizeOf([max_write_retained]Retained)) return &.{};
+        return b.write_retained[0..@min(b.write_retained_count, max_write_retained)];
     }
 
     /// `flags`, or null from a plugin whose Bill predates it.
@@ -501,6 +513,16 @@ pub const Bill = extern struct {
 };
 
 pub const max_row_groups = 4;
+
+pub const max_write_retained = 4;
+
+/// `count` buffers a step's write keeps alive, each `row_bytes` a written row plus `fixed_bytes` (amendment A6).
+pub const Retained = extern struct {
+    size: u32 = @sizeOf(Retained),
+    count: u32 = 0,
+    row_bytes: u64 = 0,
+    fixed_bytes: u64 = 0,
+};
 
 /// One group of a plugin's own row stores at one ratio (`Bill.row_groups`): a row every `ratio` positions, `row_bytes`
 /// a row summed over the group's `stores` (0 = one). The engine counts each store's rows as
@@ -710,6 +732,20 @@ test "abi plugin: a Bill from before prefill_chunk and spec_layers reads them as
     b.size = @offsetOf(Bill, "prefill_chunk");
     try testing.expectEqual(@as(u32, 0), b.prefillChunk());
     try testing.expectEqual(@as(u32, 0), b.specLayers());
+}
+
+test "abi plugin: a Bill from before write_retained (A5's size) reads none" {
+    // A5's Bill ends with `spec_layers`, 8-aligned: the entries start past it.
+    try testing.expectEqual(@offsetOf(Bill, "spec_layers") + 4, @offsetOf(Bill, "write_retained_count"));
+    var b: Bill = .{ .write_retained_count = 1 };
+    b.write_retained[0] = .{ .count = 16, .row_bytes = 256 };
+    try testing.expectEqual(@as(usize, 1), b.writeRetained().len);
+    try testing.expectEqual(@as(u64, 256), b.writeRetained()[0].row_bytes);
+    // More entries than the array holds read as the array.
+    b.write_retained_count = 9;
+    try testing.expectEqual(@as(usize, max_write_retained), b.writeRetained().len);
+    b.size = @offsetOf(Bill, "write_retained");
+    try testing.expectEqual(@as(usize, 0), b.writeRetained().len);
 }
 
 test "abi plugin: a hook table from before restore_peak and resident_bytes_on reads them as null" {

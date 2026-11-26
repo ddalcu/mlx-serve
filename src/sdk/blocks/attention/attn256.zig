@@ -146,8 +146,33 @@ pub fn fused256CausalMode() Fused256CausalMode {
 /// Keyed on causal mode: at `.all` (the default since the budgeted-dispatch
 /// flip) no hd-256 score tensor materializes; the test seam's composed causal
 /// moves the guards' score billing with it. Guards and dispatch must never drift (the effectivePrefillChunk rule).
+/// It decides served chunk widths and cadences, so it stays as it is; a priced plugin's price reads
+/// `mlxComposesPrefill`, MLX's exact set.
 pub fn prefillHeadDimFused(head_dim: u32) bool {
     return head_dim <= 128 or (head_dim == 256 and fused256CausalMode() == .all);
+}
+
+/// Whether prefill attention at `head_dim` (query and value alike) is composed, its scores materialized: MLX at the pin
+/// (c69303b0, `has_fused_kernel` and `ScaledDotProductAttention::use_fallback` past 8 query rows) fuses head dims 64,
+/// 72, 80, 96 and 128 and prefers the composed path at 192 and 256 (but for NAX- and length-gated exceptions this rule
+/// does not count on), takes 512 only on NAX GPUs, and composes every other width; our hd-256 kernel fuses 256 at
+/// `.all`. What a priced plugin's price reads; `prefillHeadDimFused` keeps deciding the served widths and cadences.
+pub fn mlxComposesPrefill(head_dim: u32) bool {
+    return switch (head_dim) {
+        64, 72, 80, 96, 128 => false,
+        256 => fused256CausalMode() != .all,
+        else => true,
+    };
+}
+
+test "mlxComposesPrefill: MLX's fused prefill widths at the pin, and hd 256 through our kernel" {
+    const t = @import("std").testing;
+    for ([_]u32{ 64, 72, 80, 96, 128 }) |d| try t.expect(!mlxComposesPrefill(d));
+    // Widths MLX composes: no kernel (16, 32, 48, 112, 160) or one it declines past 8 rows (192), or one only NAX takes.
+    for ([_]u32{ 16, 32, 48, 112, 160, 192, 512 }) |d| try t.expect(mlxComposesPrefill(d));
+    try t.expectEqual(fused256CausalMode() != .all, mlxComposesPrefill(256));
+    // The served rule is unchanged: every width to 128 counts as fused there.
+    for ([_]u32{ 16, 48, 112, 128 }) |d| try t.expect(prefillHeadDimFused(d));
 }
 
 /// Shortest query block the fused hd-256 kernel accepts. Below it MLX's
