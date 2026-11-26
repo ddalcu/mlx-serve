@@ -1,16 +1,19 @@
-//! The census of the code that reads live memory or the ceiling (design v3.1 section 4). Only the reserve
+//! The census of the code that reads live memory or the ceiling (design v3.1 section 4), and of the work committed to
+//! the GPU without waiting (amendment A2). Only the reserve
 //! (`reserve_live.zig`) decides from live memory whether bytes a record could reserve fit; every other reader is listed
 //! in `census.txt` with its verdict. The test scans `src/` and fails on a call site the census does not list, and on a
 //! census line no call site matches any more, so a new decider in a listed file fails too.
 
 const std = @import("std");
 
-/// The readers the census covers.
+/// The readers the census covers, then (amendment A2) the commits that do not wait: `mlx_async_eval` and the helpers
+/// that wrap it, each call site listed with its bound.
 pub const symbols = [_][]const u8{
     "mlx_get_active_memory",    "currentGpuMemoryCeiling",  "idleCacheGpuMemoryCeiling", "prefillHeadroomNow",
     "mlx_get_cache_memory",     "mlx_get_peak_memory",      "maxRecommendedWorkingSet",  "memoryCeiling",
     "getAvailableMemBytes",     "getGpuWorkingSetLimit",    "getLoadAvailableMemBytes",  "getProcAvailableMemBytes",
-    "getLoadRoomBytes",         "poolRoomNow",
+    "getLoadRoomBytes",         "poolRoomNow",              "mlx_async_eval",            "ladderStepMulti",
+    "scope_mod.queue",          "asyncEvalAll",             "asyncKick",
 };
 
 /// One call site: the file, the function it is in (`-` at container level) and the symbol it reads.

@@ -17,6 +17,7 @@ const test_cache = @import("cache_ops.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const resident_weights = @import("../weights/resident.zig");
 const kit_alloc = @import("../bill/alloc.zig");
+const run_mod = @import("../bases/run.zig");
 const Resident = resident_weights.Resident;
 const loadWeightsOpt = @import("../weights/load.zig").loadWeightsOpt;
 const streamed = @import("../weights/streamed.zig");
@@ -478,15 +479,32 @@ fn expectPrice(a: Allocator, pack: *Loaded, layout: ?[]const model_abi.LayerCach
     // copy against the price, on a real GPU.
     if (priced and !mlx.noGpuBackend() and !mlx.virtualGpu()) try expectAuxPrice(a, pack, b0, layout);
     if (p.caps.embed or p.caps.owns_decode_state) return;
+    // A plugin without the bit is only read for its first gap.
+    const total = if (priced) pricePromptRows(p.cache.sliding_ring) else 2 * price_chunk;
+    const gpu = !mlx.noGpuBackend() and !mlx.virtualGpu();
+    // Work the forward leaves in flight on the GPU is part of its working set and varies run to run (amendment A2):
+    // a priced plugin's prompt runs `price_passes` times, each chunk at the eval cadence the engine serves, and every
+    // peak seen must hold, so the bar holds on the largest.
+    const passes: u32 = if (priced and gpu) price_passes else 1;
+    for (0..passes) |pass| try pricePass(a, pack, layout, priced, total, gpu, pass + 1 == passes);
+}
+
+/// The times a priced plugin's price-check prompt runs on a real GPU.
+const price_passes: u32 = 3;
+
+/// One run of the price check's prompt through a fresh test cache, then (on the last pass) its verify round.
+fn pricePass(a: Allocator, pack: *Loaded, layout: ?[]const model_abi.LayerCache, priced: bool, total: u64, gpu: bool, last: bool) !void {
+    const name = pack.name;
+    const p = &pack.parsed;
     const n_layers = p.shell.num_hidden_layers;
     const vocab = p.shell.vocab_size;
     const ring = p.cache.sliding_ring;
-    // A plugin without the bit is only read for its first gap.
-    const total = if (priced) pricePromptRows(ring) else 2 * price_chunk;
+    var b0: model_abi.Bill = .{};
+    pack.table.bill(p, &.{ .context = 4096, .stream_kind = pack.kind }, &b0);
+    const score_width: u32 = if (priced) b0.prefill_score_width else p.shell.head_dim;
     var cache = try test_cache.TestCache.init(a, n_layers);
     defer cache.deinit();
     const handles = [_]model_abi.Handle{cache.handle()};
-    const gpu = !mlx.noGpuBackend() and !mlx.virtualGpu();
     var pos: u64 = 0;
     while (pos < total + 3) {
         const rows: u32 = if (pos < total) @intCast(@min(price_chunk, total - pos)) else 1;
@@ -502,7 +520,9 @@ fn expectPrice(a: Allocator, pack: *Loaded, layout: ?[]const model_abi.LayerCach
         }
         var fo: model_abi.ForwardOut = .{};
         const mode: model_abi.Mode = if (rows > 1) .prefill else .decode;
-        try expectOk(name, "a prompt chunk of the price check", pack.table.forward(pack.model, &.{ .mode = mode, .rows = rows, .tokens = .of(tokens), .slots = .of(&[_]u32{0}), .positions = .of(&[_]u32{@intCast(pos)}), .caches = .of(&handles), .cache_ops = &test_cache.ops }, &fo));
+        // The eval cadence the engine's driver hands this forward (`run.servedEvalEvery`).
+        const every = run_mod.servedEvalEvery(p.cache.ssm_state.entries > 0, score_width, p.shell.head_dim, p.shell.num_attention_heads, p.shell.num_key_value_heads, rows, pos + rows, false);
+        try expectOk(name, "a prompt chunk of the price check", pack.table.forward(pack.model, &.{ .mode = mode, .rows = rows, .tokens = .of(tokens), .slots = .of(&[_]u32{0}), .positions = .of(&[_]u32{@intCast(pos)}), .caches = .of(&handles), .cache_ops = &test_cache.ops, .eval_every = every }, &fo));
         if (fo.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = fo.hidden.ctx });
         _ = try consumeF32(a, fo.logits);
         pos += rows;
@@ -543,7 +563,7 @@ fn expectPrice(a: Allocator, pack: *Loaded, layout: ?[]const model_abi.LayerCach
             return;
         }
     }
-    if (priced and gpu) try expectVerifyRound(a, pack, &cache, pos);
+    if (last and priced and gpu) try expectVerifyRound(a, pack, &cache, pos);
 }
 
 /// A priced plugin's cache layout names each own-KV layer's geometry (`kv_heads`, `k_dim`, `v_dim`), and at each width

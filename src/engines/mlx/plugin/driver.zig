@@ -11,7 +11,6 @@ const log = @import("../../../sdk/util/log.zig");
 const model = @import("../../../sdk/config/model.zig");
 const served = @import("served.zig");
 const cache_ops = @import("../kv/cache_ops.zig");
-const eval_cadence = @import("../eval_cadence.zig");
 const transformer_mod = @import("../transformer.zig");
 const qmm_int8 = @import("../../../sdk/blocks/qmm/qmm_int8.zig");
 const lmHeadMxfp8On = @import("../../../sdk/quant/mxfp8.zig").lmHeadMxfp8On;
@@ -1252,10 +1251,8 @@ fn mropeAngles(xfm: *const Transformer, ctx: *const ForwardCtx, base: usize, row
 
 /// The engine's eval cadence for a forward of `rows` over `total_kv` keys (the legacy dense forward's).
 fn evalEvery(cfg: *const ModelConfig, positions: Positions, rows: u32, total_kv: u64, kv_dequant: bool) u32 {
-    if (!eval_cadence.prefillEvalCadenceApplies(@intCast(rows))) return 0;
     // A recurrent model's linear layers each hold a chunk-wide stream until the next point, as the admission bill counts.
-    if (positions != .kv_step) return eval_cadence.prefillEvalCadenceFor(eval_cadence.PREFILL_EVAL_CADENCE_DEFAULT, cfg, rows, total_kv, kv_dequant);
-    return eval_cadence.prefillEvalCadence(eval_cadence.EVAL_EVERY_N_LAYERS, cfg.head_dim, cfg.head_dim, cfg.num_attention_heads, cfg.num_key_value_heads, rows, total_kv, kv_dequant);
+    return @import("../../../sdk/bases/run.zig").servedEvalEvery(positions != .kv_step, cfg.prefillScoreHeadDim(), cfg.head_dim, cfg.num_attention_heads, cfg.num_key_value_heads, rows, total_kv, kv_dequant);
 }
 
 fn slotFor(xfm: *const Transformer, ctx: *const ForwardCtx) cache_ops.Slot {

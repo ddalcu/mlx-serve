@@ -5312,12 +5312,6 @@ fn hostToken(t: A) !u32 {
     };
 }
 
-fn asyncEval(x: A) !void {
-    const vec = mlx.mlx_vector_array_new_data(&[_]A{x}, 1);
-    defer _ = mlx.mlx_vector_array_free(vec);
-    try mlx.check(mlx.mlx_async_eval(vec));
-}
-
 pub fn evalAll(xs: []const A) !void {
     const vec = mlx.mlx_vector_array_new_data(xs.ptr, xs.len);
     defer _ = mlx.mlx_vector_array_free(vec);

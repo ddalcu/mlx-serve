@@ -54,8 +54,8 @@ src/sdk/util/system.zig	getLoadRoomBytes	getLoadAvailableMemBytes	engine-owned: 
 src/sdk/weights/streamed/expert/stream.zig	mlxActive	mlx_get_active_memory	report-only: the streamed expert bank log
 src/sdk/ane/offload.zig	mediaFits	mlx_get_active_memory	engine-owned: the Neural Engine offload fits host RAM beside a media job, outside the GPU room
 src/sdk/ane/offload.zig	mediaFits	getAvailableMemBytes	engine-owned: the Neural Engine offload fits host RAM beside a media job, outside the GPU room
-src/sdk/testing/conformance.zig	expectPrice	mlx_get_active_memory	report-only: the conformance check measures the price
-src/sdk/testing/conformance.zig	expectPrice	mlx_get_peak_memory	report-only: the conformance check measures the price
+src/sdk/testing/conformance.zig	pricePass	mlx_get_active_memory	report-only: the conformance check measures the price
+src/sdk/testing/conformance.zig	pricePass	mlx_get_peak_memory	report-only: the conformance check measures the price
 src/sdk/testing/conformance.zig	expectVerifyRound	mlx_get_active_memory	report-only: the conformance check measures the price
 src/sdk/testing/conformance.zig	expectVerifyRound	mlx_get_peak_memory	report-only: the conformance check measures the price
 src/sdk/testing/conformance.zig	openWith	mlx_get_active_memory	report-only: the conformance check measures the price
@@ -109,3 +109,58 @@ src/engines/mlx/runtime/preflight.zig	loadRamRoom	getLoadRoomBytes	engine-owned:
 src/engines/mlx/runtime/preflight.zig	loadGpuLimit	maxRecommendedWorkingSet	engine-owned: the static working-set cap on loaded weights
 src/mlx/ffi.zig	applyWiredPolicy	maxRecommendedWorkingSet	engine-owned: the wired-memory policy at load
 src/mlx/ffi.zig	applyWiredPolicy	mlx_get_active_memory	engine-owned: the wired-memory policy at load
+# Work committed to the GPU without waiting (amendment A2): every mlx_async_eval and commit helper call site, with its
+# bound: how many commits may be in flight past it. "unbounded" names a site with no depth bound of its own.
+src/engines/mlx/ane_prefill.zig	denseMLPAneChannel	mlx_async_eval	bound 1: the GPU partial of one layer's MLP runs beside the ANE; the layer waits for both (waitAll) before the next
+src/engines/mlx/ane_prefill.zig	gdnProjAneChannel	mlx_async_eval	bound 1: the GPU partial of one layer's projections beside the ANE; the layer waits for both before the next
+src/engines/mlx/cluster/distributed.zig	sendOrdered	mlx_async_eval	bound 1: one step's ordered sends to the worker; the step's own eval reads past them
+src/engines/mlx/eval_cadence.zig	ladderStep	ladderStepMulti	unbounded: the decode async ladder (off by default); see ladderStepMulti
+src/engines/mlx/eval_cadence.zig	ladderStepMulti	mlx_async_eval	unbounded: a decode-width forward (one row) commits every `stride` layers without waiting, up to layers/stride commits in flight before the step's terminal eval; off by default, on for qwen4_exp batched decode
+src/engines/mlx/generate/init.zig	f	mlx_async_eval	bound 1: the first decode step committed, then its token read at once
+src/engines/mlx/generate/pipeline.zig	commitForcedTokens	mlx_async_eval	bound 1: one step ahead: the pending logits are read before the next step commits
+src/engines/mlx/generate/step.zig	lazyForward	mlx_async_eval	bound 1: the sampled token as its own batch, read by the step it feeds
+src/engines/mlx/generate/step.zig	next	mlx_async_eval	bound 1: one decode step ahead (build next, commit, resolve the pending token): two decode forwards in flight at most
+src/engines/mlx/generate/step.zig	nextChoiceStep	mlx_async_eval	bound 1: one decode step ahead, read before the next commits
+src/engines/mlx/generate/step.zig	nextConstrainedToken	mlx_async_eval	bound 1: one decode step ahead, read before the next commits
+src/engines/mlx/generate/step.zig	nextReasoningStep	mlx_async_eval	bound 1: one decode step ahead, read before the next commits
+src/engines/mlx/generate/step.zig	startAsyncForward	mlx_async_eval	bound 1: one decode step ahead, read before the next commits
+src/engines/mlx/grammar/constraint.zig	commitForcedConstraintToken	mlx_async_eval	bound 1: one decode step ahead, read before the next commits
+src/engines/mlx/load.zig	doLoadOnInferenceThread	mlx_async_eval	bound 0: the load's timing forward commits, then waits on the same array at once
+src/engines/mlx/sampling/spec_sampling.zig	readChainConfidence	mlx_async_eval	bound 0: the drafts and their confidences commit, then the confidences are read at once
+src/engines/mlx/spec/dflash_tree.zig	dflashTreeRound	mlx_async_eval	bound 1: one round's drafter-context append, read by the next round
+src/engines/mlx/spec/dflash.zig	dflashEvalPark	mlx_async_eval	bound 1: one forward's taps, parked and read by the next round
+src/engines/mlx/spec/dflash.zig	dflashFlushPending	mlx_async_eval	bound 1: the parked appends of one round, read by the next round
+src/engines/mlx/spec/dflash.zig	dflashPlainRound	mlx_async_eval	bound 1: one round's appends, read by the next round
+src/engines/mlx/spec/dflash.zig	dflashVerify	mlx_async_eval	bound 1: one verify's results commit; its argmax or sample is read at once
+src/engines/mlx/spec/drafter.zig	nextDrafter	mlx_async_eval	bound 1: one round's drafts and verify commit; the drafts are read at once
+src/engines/mlx/spec/dspark.zig	stochasticVerdict	mlx_async_eval	bound 0: the verdict's arrays commit and are read at once
+src/engines/mlx/spec/mtp/chain_build.zig	mtpChainDispatch	mlx_async_eval	bound 1: one round's draft chain, behind the round's verify; the host read settles both
+src/engines/mlx/spec/mtp/chain_build.zig	mtpChainDispatchBatched	mlx_async_eval	bound 1: one round's draft chains for the group, read by the round
+src/engines/mlx/spec/mtp/round_finish.zig	mtpRoundFinish	mlx_async_eval	bound 1: one verify round; round N+1's chain queues behind it and the host read settles it
+src/engines/mlx/spec/mtp/round.zig	mtpGroupAccept	mlx_async_eval	bound 1: one group verify round, read before the next
+src/mlx/scope.zig	queue	mlx_async_eval	bound 1: commits y and waits for prev: one block in flight
+src/plugins/deepseek_v41/deepseek_v41.zig	asyncEvalAll	mlx_async_eval	plugin: the commit helper; each caller is listed with its bound
+src/plugins/deepseek_v41/deepseek_v41.zig	block	mlx_async_eval	bound 1: the shared expert committed inside one layer, read by the layer's own post step
+src/plugins/deepseek_v41/deepseek_v41.zig	commitEarly	asyncEvalAll	bound 1: one layer's routes, next-layer routes and attention tail, each its own commit; the routing barrier waits on the first and the layer's end evaluates the rest
+src/plugins/deepseek_v41/deepseek_v41.zig	dsparkDraftLaunch	mlx_async_eval	bound 1: one draft ahead, collected by dsparkDraftCollect before the next launch
+src/plugins/deepseek_v41/deepseek_v41.zig	extendBatchedUnder	mlx_async_eval	unbounded: a batched decode step hands each layer to the GPU as it is built, no wait (all layers may be in flight; decode width); the step's outputs commit at its end, read by the next step
+src/plugins/deepseek_v41/deepseek_v41.zig	extendIds	asyncEvalAll	bound 1: an encoder-only prefill chunk commits its layer states at its end; the next call reads them
+src/plugins/deepseek_v41/deepseek_v41.zig	extendIds	mlx_async_eval	bound 1: the device ids, the engram prefix (read at once by hostToken) and the forward's outputs at its end, read by the next step
+src/plugins/deepseek_v41/deepseek_v41.zig	runLayers	mlx_async_eval	unbounded: a wide prompt layer with a wide one after it commits without waiting, and a decode layer is handed over as it is built: no depth bound (amendment A2)
+src/plugins/deepseek_v41/deepseek_v41.zig	wideLayer	asyncEvalAll	bound 1: the last span group's streams of one wide layer, found under way by the layer's last eval (runLayers)
+src/plugins/flux2/flux.zig	endStage	scope_mod.queue	bound 1: one encoder stage in flight (queue waits for the previous)
+src/plugins/idol/denoiser.zig	joint	scope_mod.queue	bound 1: one block in flight (queue waits for the previous)
+src/plugins/idol/denoiser.zig	stream	scope_mod.queue	bound 1: one block in flight (queue waits for the previous)
+src/plugins/inkling2/draft.zig	appendFull	mlx_async_eval	bound 1: the drafter context's rows of one forward, read by the next forward
+src/plugins/inkling2/plugin.zig	push	mlx_async_eval	bound 1: the tap ring of one forward, read by the next forward
+src/plugins/mimo_v2/mtp_head.zig	record	mlx_async_eval	bound 1: the head ring's owned copy of one forward, read by the next forward
+src/plugins/ming_tts/model.zig	asyncEvalAll	mlx_async_eval	plugin: the commit helper; each caller is listed with its bound
+src/plugins/ming_tts/model.zig	sampleLatents	asyncEvalAll	bound 1: one latent step ahead, read by the next sampling step
+src/plugins/qwen3_tts/tts.zig	asyncKick	mlx_async_eval	plugin: the commit helper; each caller is listed with its bound
+src/plugins/qwen3_tts/tts.zig	generateCodes	asyncKick	bound frame: the codebook kicks of one frame (one token each), evaluated at the frame's end
+src/plugins/qwen3_tts/tts.zig	predictCodesCachedLazy	asyncKick	bound frame: the codebook kicks of one frame (one token each), evaluated at the frame's end
+src/plugins/qwen3_tts/tts.zig	predictCodesLazy	asyncKick	bound frame: the codebook kicks of one frame (one token each), evaluated at the frame's end
+src/plugins/qwen4_exp/forward.zig	forwardQwen4With	ladderStepMulti	unbounded: the decode async ladder over its layers (batched decode default); see eval_cadence.zig ladderStepMulti
+src/sdk/ane/offload.zig	mediaMlp	mlx_async_eval	bound 1: the GPU partial beside the ANE units, waited for before its rows are read
+src/sdk/bases/run.zig	cadence	mlx_async_eval	unbounded: a verify (Forward.pipeline_every, the DFlash tree's) commits the residual every pipeline_every layers without waiting, up to layers/pipeline_every commits in flight; a prompt forward evaluates and waits at eval_every
+src/sdk/vision/dinov3.zig	forward	scope_mod.queue	bound 1: one block in flight (queue waits for the previous)

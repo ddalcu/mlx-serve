@@ -306,6 +306,16 @@ pub fn prefillEvalCadence(
     return if (scores + dequant > PREFILL_EVAL_TRANSIENT_BUDGET) 1 else default_cadence;
 }
 
+/// The `Forward.eval_every` the engine serves a plugin's forward of `rows` rows over `total_kv` keys at: none under
+/// `PREFILL_EVAL_MIN_SEQ` rows; a recurrent model (`recurrent`, its linear layers each hold a chunk-wide stream until
+/// the next point) at the prefill default narrowed by its score sheet of `score_head_dim`; any other at
+/// `EVAL_EVERY_N_LAYERS` narrowed the same way. The one rule the driver hands and conformance measures at.
+pub fn servedEvalEvery(recurrent: bool, score_head_dim: u32, head_dim: u32, n_heads: u32, kv_heads: u32, rows: u32, total_kv: u64, kv_dequant: bool) u32 {
+    if (@as(c_int, @intCast(@min(rows, std.math.maxInt(c_int)))) < PREFILL_EVAL_MIN_SEQ) return 0;
+    if (recurrent) return prefillEvalCadence(PREFILL_EVAL_CADENCE_DEFAULT, score_head_dim, head_dim, n_heads, kv_heads, rows, total_kv, kv_dequant);
+    return prefillEvalCadence(EVAL_EVERY_N_LAYERS, head_dim, head_dim, n_heads, kv_heads, rows, total_kv, kv_dequant);
+}
+
 /// A trailing remainder smaller than this merges into the preceding chunk
 /// instead of becoming its own chunk. Chat-templated prompts routinely land a
 /// token or two past a chunk multiple (an "8192-token" prompt tokenizes to
