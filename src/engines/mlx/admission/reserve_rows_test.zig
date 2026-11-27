@@ -266,3 +266,21 @@ test "reserve contract: a commit's copy is claimed at its layout bytes and ends 
     try testing.expectEqual(@as(u64, 0), slot.rec.unreserved());
     try testing.expect(slot.rec.linked);
 }
+
+test "reserve contract: a bank's fill room is the room less every owner's footprint; its claim lands on the load" {
+    var m = Machine.init(40 * gib);
+    defer m.deinit();
+    var sch: Scheduler = undefined;
+    var bound: reserve_live.Bound = undefined;
+    schedulerOver(&sch, &bound, &m);
+    // A prompt has claimed 10 GiB of KV and allocated none of it; the process holds 5 GiB.
+    _ = m.other(&bound.reserve, 5 * gib);
+    var prompt: Record = .{};
+    bound.reserve.admit(&prompt, .{ .persistent = 10 * gib }, .prompt);
+    // The load itself claims its 8 GiB of weights.
+    bound.reserve.admit(&bound.load, .{ .exact = 8 * gib }, .prompt);
+    try testing.expectEqual(40 * gib - 5 * gib - 10 * gib - 8 * gib, reserve_live.bankRoom(&sch));
+    try testing.expect(reserve_live.bankClaim(&sch, 6 * gib));
+    try testing.expectEqual(8 * gib + 6 * gib, bound.load.terms.exact);
+    try testing.expect(!reserve_live.bankClaim(&sch, 12 * gib));
+}

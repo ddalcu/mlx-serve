@@ -1555,6 +1555,12 @@ One custom kernel as mlx-c's `mlx_fast_{metal,cuda}_kernel_new` takes it. The ca
 | `gpu` | `*const HostGpu` |  |  |
 | `ane` | `?*const HostAne` | `null` | The Neural Engine; read it through `aneOf`, which also answers null for a host older than this field. |
 | `quant_claimant` | `?*const fn (ctx: ?*anyopaque, block_json: Str, config_json: Str) callconv(.c) ?*const quant.QuantTable` | `null` | The outside quant table the host loaded that claims a pack's quantization block `block_json` of `config_json`: the highest claim; null when none claims or two tie (the host logs a tie by name). A model plugin's own dylib holds no quant table, so its loads ask here (`outside.Format.open`). Read it through `quantClaimantOf`, which also answers null for a host older than this field. Any thread. |
+| `bank_room` | `?*const fn (ctx: ?*anyopaque) callconv(.c) u64` | `null` | A streamed bank's fill at a load, asked before the bank allocates: `bank_room`, the bytes a claim on the loading model can take now beside every other owner's footprint (a bank sized from the machine alone would count bytes other work has claimed but not allocated yet as free); `bank_claim`, the claim of the bytes the bank will fill (true = claimed; the fill then lands in the model's account). Read them through `bankFillOf`, which answers null for a host older than these fields or one without a reserve; such a plugin sizes its bank as before. Inference thread, inside the model's load. |
+| `bank_claim` | `?*const fn (ctx: ?*anyopaque, bytes: u64) callconv(.c) bool` | `null` |  |
+
+### `bankFillOf(h: *const Host) ?struct { room: *const fn (ctx: ?*anyopaque) callconv(.c) u64, claim: *const fn (ctx: ?*anyopaque, bytes: u64) callconv(.c) bool }`
+
+`h.bank_room` and `h.bank_claim`, or null where the host has none or predates them.
 
 ### `quantClaimantOf(h: *const Host) ?*const fn (ctx: ?*anyopaque, block_json: Str, config_json: Str) callconv(.c) ?*const quant.QuantTable`
 

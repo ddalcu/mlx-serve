@@ -317,7 +317,33 @@ pub const Opened = struct {
 
 /// The pack's streamed bank over `geo` at the rows `budget` buys, after the load's freed buffers go back to the system
 /// (a budget reads the memory in use). `StreamedBankUnclaimed` when the table streams none.
+/// The host's answer for a bank's fill (`Host.bank_room`, `Host.bank_claim`, through `abi.host.bankFillOf`): the room
+/// a claim on the loading model can take, and the claim of the bytes the bank will fill.
+pub const Fill = struct {
+    ctx: ?*anyopaque = null,
+    room: *const fn (ctx: ?*anyopaque) callconv(.c) u64,
+    claim: *const fn (ctx: ?*anyopaque, bytes: u64) callconv(.c) bool,
+
+    /// The host's, or null from a host without them (the bank is then sized from the machine alone).
+    pub fn ofHost(h: ?*const @import("../../abi/host.zig").Host) ?Fill {
+        const host = h orelse return null;
+        const f = @import("../../abi/host.zig").bankFillOf(host) orelse return null;
+        return .{ .ctx = host.ctx, .room = f.room, .claim = f.claim };
+    }
+};
+
+/// The bytes a bank of `rows` takes on the GPU: one slot row in every layer for the larger phase's rows.
+pub fn bankFillBytes(rows: quant_abi.BankRows) u64 {
+    return rows.row_bytes *| @max(rows.prompt, rows.decode);
+}
+
 pub fn openBank(f: *const outside.Format, geo: quant_abi.BankGeometry, budget: Budget, s: mlx.mlx_stream) !Opened {
+    return openBankFilled(f, geo, budget, s, null);
+}
+
+/// `openBank` with the host's fill answers: each phase's budget no larger than the reserve's room, and the rows' bytes
+/// claimed before the bank allocates (a refused claim opens nothing).
+pub fn openBankFilled(f: *const outside.Format, geo: quant_abi.BankGeometry, budget: Budget, s: mlx.mlx_stream, fill: ?Fill) !Opened {
     _ = mlx.mlx_synchronize(s);
     _ = mlx.mlx_clear_cache();
     var context: u64 = 0;
@@ -341,9 +367,15 @@ pub fn openBank(f: *const outside.Format, geo: quant_abi.BankGeometry, budget: B
             break :blk o.budget;
         },
     };
-    const rows = (try f.bankRows(geo, at)) orelse return error.StreamedBankUnclaimed;
-    const b = (try f.openBank(geo, at)) orelse return error.StreamedBankUnclaimed;
-    return .{ .bank = b, .rows = rows, .context = context, .budget = at, .reading = reading, .read = read, .refused = refused };
+    var capped = at;
+    if (fill) |h| {
+        const room = h.room(h.ctx);
+        capped = .{ .prompt = @min(at.prompt, room), .decode = @min(at.decode, room) };
+    }
+    const rows = (try f.bankRows(geo, capped)) orelse return error.StreamedBankUnclaimed;
+    if (fill) |h| if (!h.claim(h.ctx, bankFillBytes(rows))) return error.StreamedBankDoesNotFit;
+    const b = (try f.openBank(geo, capped)) orelse return error.StreamedBankUnclaimed;
+    return .{ .bank = b, .rows = rows, .context = context, .budget = capped, .reading = reading, .read = read, .refused = refused };
 }
 
 // ── tests ──
@@ -539,6 +571,48 @@ test "outside model: a bank opens at a fixed budget, or at the largest rung keep
     var p = try toyLoad(&plain);
     defer p.deinit();
     try testing.expectError(error.StreamedBankUnclaimed, openBank(p.format.?, geo, .{ .fixed = .{ .prompt = 700, .decode = 700 } }, s));
+}
+
+/// A host's fill answers for the tests: `room` bytes, and the claims it took.
+const ToyFill = struct {
+    var room: u64 = 0;
+    var refuse: bool = false;
+    var claimed: u64 = 0;
+    var opened_at_claim: u32 = 0;
+    fn roomOf(_: ?*anyopaque) callconv(.c) u64 {
+        return room;
+    }
+    fn claimOf(_: ?*anyopaque, bytes: u64) callconv(.c) bool {
+        opened_at_claim = Toy.opened;
+        if (refuse) return false;
+        claimed += bytes;
+        return true;
+    }
+    const fill: Fill = .{ .room = &roomOf, .claim = &claimOf };
+};
+
+test "loads path LJ21: a streamed bank fills no more than the reserve's room, claimed before it opens" {
+    var l = try toyLoad(&Toy.table);
+    defer l.deinit();
+    const geo: quant_abi.BankGeometry = .{ .hidden = 8, .inter = 4, .top_k = 2, .n_experts = 16, .n_layers = 2 };
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    // The machine would give the bank 700 / 900 bytes; other work has claimed all but 500 of them.
+    ToyFill.room = 500;
+    ToyFill.refuse = false;
+    ToyFill.claimed = 0;
+    const before = Toy.opened;
+    const o = try openBankFilled(l.format.?, geo, .{ .fixed = .{ .prompt = 700, .decode = 900 } }, s, ToyFill.fill);
+    try testing.expect(Toy.last_budget.prompt <= 500 and Toy.last_budget.decode <= 500);
+    // Its 5 rows of 100 bytes were claimed, before the bank opened.
+    try testing.expectEqual(@as(u64, 500), ToyFill.claimed);
+    try testing.expectEqual(before, ToyFill.opened_at_claim);
+    try testing.expectEqual(before + 1, Toy.opened);
+    o.bank.close();
+    // A refused claim opens nothing.
+    ToyFill.refuse = true;
+    try testing.expectError(error.StreamedBankDoesNotFit, openBankFilled(l.format.?, geo, .{ .fixed = .{ .prompt = 700, .decode = 900 } }, s, ToyFill.fill));
+    try testing.expectEqual(before + 1, Toy.opened);
 }
 
 test "outside model: a routed layer binds to a source bank whatever its banks' layout; a model's own kernel refuses" {

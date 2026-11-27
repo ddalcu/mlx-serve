@@ -76,6 +76,8 @@ pub const Bound = struct {
     /// grant, so the main loop does not spin on it.
     parked_gen: [MAX_MERGED_WEIGHT]*GenRequest = undefined,
     n_parked_gen: usize = 0,
+    /// The bytes a streamed bank claimed during the running load (`bankClaim`).
+    bank_claimed: u64 = 0,
     /// Alarms already logged once (an overrun, a leftover at a synchronize point, a reconciliation gap).
     overruns_logged: u64 = 0,
     /// The records of models and jobs beyond the ones above (`models.zig`).
@@ -360,7 +362,7 @@ pub fn loadClaim(sch: *Scheduler, resident: u64, transient: u64, config: ?*const
         b.load.keep = model;
     }
     switch (startOrWait(sch, &b.load, .{ .exact = resident, .claim = transient }, .prompt, 0, .{})) {
-        .started => {},
+        .started => bankFillOn(sch),
         .waiting => {
             log.info("[admission] load waits: its {d} MB do not fit beside the other records\n", .{(resident + transient) >> 20});
             return error.LoadWaitsForMemory;
@@ -370,6 +372,62 @@ pub fn loadClaim(sch: *Scheduler, resident: u64, transient: u64, config: ?*const
             return error.InsufficientMemory;
         },
     }
+}
+
+// ── a streamed bank's fill at a load ──
+
+/// The scheduler whose load the bank-fill hooks answer for, while a load runs.
+var bank_sch: ?*Scheduler = null;
+
+/// The bytes a claim on the loading model can take now: the room less every owner's footprint and the claims queued
+/// ahead, the load's own included. A bank sized from it never counts other work's claimed, unallocated bytes as free.
+pub fn bankRoom(sch: *Scheduler) u64 {
+    const b = sch.reserve orelse return std.math.maxInt(u64);
+    sch.queue_mu.lockUncancelable(sch.io);
+    defer sch.queue_mu.unlock(sch.io);
+    const live = b.reserve.read();
+    return live.room() -| b.reserve.need(&b.load, .{}, .prompt, .new_work);
+}
+
+/// The claim of the bytes a bank will fill, before it allocates: exact layout bytes on the load's record, whose model
+/// account then holds them. False = they do not fit beside the other owners; the plugin sizes a smaller bank.
+pub fn bankClaim(sch: *Scheduler, bytes: u64) bool {
+    const b = sch.reserve orelse return true;
+    sch.queue_mu.lockUncancelable(sch.io);
+    defer sch.queue_mu.unlock(sch.io);
+    const c = b.reserve.check(&b.load, .{ .exact = bytes }, .prompt, .running);
+    if (c.verdict != .start) return false;
+    b.reserve.admit(&b.load, .{ .exact = bytes }, .prompt);
+    b.bank_claimed +|= bytes;
+    return true;
+}
+
+/// The bytes a streamed bank claimed during the running load, or null when no load runs.
+pub fn bankClaimedNow() ?u64 {
+    const sch = bank_sch orelse return null;
+    return sch.reserve.?.bank_claimed;
+}
+
+fn bankRoomNow() u64 {
+    return bankRoom(bank_sch orelse return std.math.maxInt(u64));
+}
+
+fn bankClaimNow(bytes: u64) bool {
+    return bankClaim(bank_sch orelse return true, bytes);
+}
+
+/// The hooks answer for `sch`'s load from its claim to its end.
+fn bankFillOn(sch: *Scheduler) void {
+    bank_sch = sch;
+    sch.reserve.?.bank_claimed = 0;
+    @import("../../../sdk/quant/bank_hooks.zig").room.get().f = &bankRoomNow;
+    @import("../../../sdk/quant/bank_hooks.zig").claim.get().f = &bankClaimNow;
+}
+
+fn bankFillOff() void {
+    bank_sch = null;
+    @import("../../../sdk/quant/bank_hooks.zig").room.get().f = null;
+    @import("../../../sdk/quant/bank_hooks.zig").claim.get().f = null;
 }
 
 /// Whether the job record of `kind` waits in the new-work queue. Caller holds `queue_mu`.
@@ -396,6 +454,7 @@ pub fn endJobInto(sch: *Scheduler, kind: reserve_mod.Kind, heir: Handle) void {
     defer sch.queue_mu.unlock(sch.io);
     const r = b.job(kind);
     b.reserve.release(r);
+    if (kind == .load) bankFillOff();
     if (kind != .load) {
         _ = b.reserve.close(r.work, heir);
         r.work = .none;

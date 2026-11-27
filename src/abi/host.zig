@@ -95,7 +95,21 @@ pub const Host = extern struct {
     /// holds no quant table, so its loads ask here (`outside.Format.open`). Read it through `quantClaimantOf`, which
     /// also answers null for a host older than this field. Any thread.
     quant_claimant: ?*const fn (ctx: ?*anyopaque, block_json: Str, config_json: Str) callconv(.c) ?*const quant.QuantTable = null,
+    /// A streamed bank's fill at a load, asked before the bank allocates: `bank_room`, the bytes a claim on the loading
+    /// model can take now beside every other owner's footprint (a bank sized from the machine alone would count
+    /// bytes other work has claimed but not allocated yet as free); `bank_claim`, the claim of the bytes the bank will
+    /// fill (true = claimed; the fill then lands in the model's account). Read them through `bankFillOf`, which answers
+    /// null for a host older than these fields or one without a reserve; such a plugin sizes its bank as before.
+    /// Inference thread, inside the model's load.
+    bank_room: ?*const fn (ctx: ?*anyopaque) callconv(.c) u64 = null,
+    bank_claim: ?*const fn (ctx: ?*anyopaque, bytes: u64) callconv(.c) bool = null,
 };
+
+/// `h.bank_room` and `h.bank_claim`, or null where the host has none or predates them.
+pub fn bankFillOf(h: *const Host) ?struct { room: *const fn (ctx: ?*anyopaque) callconv(.c) u64, claim: *const fn (ctx: ?*anyopaque, bytes: u64) callconv(.c) bool } {
+    if (h.size < @offsetOf(Host, "bank_claim") + @sizeOf(@FieldType(Host, "bank_claim"))) return null;
+    return .{ .room = h.bank_room orelse return null, .claim = h.bank_claim orelse return null };
+}
 
 /// `h.quant_claimant`, or null where the host has none or predates it (its `size` ends before the field).
 pub fn quantClaimantOf(h: *const Host) ?*const fn (ctx: ?*anyopaque, block_json: Str, config_json: Str) callconv(.c) ?*const quant.QuantTable {

@@ -1110,6 +1110,11 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
         return if (std.mem.eql(u8, why.why.slice(), "MissingWeight")) error.MissingWeight else error.PluginLoadFailed;
     };
     errdefer b.table.unload(m);
+    // A streamed bank the plugin sized from the machine alone (it does not claim through `Host.bank_claim`) may hold
+    // bytes other work has claimed and not allocated yet: say so once per load; its buffers still count in the model's
+    // account.
+    if (streamRoom(config) > 0) if (@import("../admission/reserve_live.zig").bankClaimedNow()) |n| if (n == 0)
+        log.warn("[admission] {s}: its streamed bank was sized from the machine, not claimed on the reserve (Host.bank_claim unused)\n", .{b.table.name.slice()});
     var xfm = try moduleShell(a, config.*, s);
     errdefer xfm.deinit();
     xfm.cache.deinit();
