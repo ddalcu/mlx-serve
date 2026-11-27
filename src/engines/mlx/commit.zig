@@ -215,7 +215,7 @@ fn commitCancelledModule(sch: *Scheduler, slot: *Slot, xfm: *transformer_mod.Tra
     } else plugin_settle.slotId(xfm.plugin orelse return, &slot.ctx);
     // The snapshot copies the slot's state as far as it got: claimed at the copy's layout bytes first, at most the
     // whole prompt's; a refused claim skips the commit.
-    const copy: u64 = if (slot.model.config) |cfg| price_mod.moduleCopyBytes(cfg, price_mod.kvBitsOf(slot.cache.config), slot.full_prompt.len) else 0;
+    const copy: u64 = if (slot.model.config) |cfg| (if (cfg.plugin != null) price_mod.moduleCopyBytes(cfg, price_mod.kvBitsOf(slot.cache.config), slot.full_prompt.len) else 0) else 0;
     if (reserve_live.claimExact(sch, &slot.rec, copy, .running) != .started) {
         log.info("[hot-cache] cancelled module commit skipped: its {d} MB copy does not fit beside the records\n", .{copy >> 20});
         return;

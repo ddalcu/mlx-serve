@@ -1001,27 +1001,32 @@ test "hot path PC17: a cancelled module commit claims its copy first: with no ro
     var prompt: [900]u32 = undefined;
     for (&prompt, 0..) |*id, i| id.* = @intCast((i * 7 + 3) % 90 + 2);
     p.cfg.pinned_prefill_chunk = 128;
-    var rs: TestReserve = .{ .live = .{ .ceiling = 1 << 50 } };
-    rs.attach(&h.sch);
+    // Each prompt is priced at a small estimate; the room is what every account holds plus `spare`.
+    const Priced = struct {
+        fn terms(_: *const model.ModelConfig, _: usize, _: u32, _: KVQuantConfig, _: scheduler.AdmitSpec) scheduler.AdmitTerms {
+            return .{ .terms = .{ .persistent = 1 << 20 }, .chunk = 0 };
+        }
+    };
+    const Spare = struct {
+        var spare: u64 = 1 << 50;
+        fn read(_: ?*anyopaque, recorded: u64) reserve.Live {
+            return .{ .ceiling = recorded +| spare };
+        }
+    };
+    var rs: TestReserve = .{};
+    rs.attachPriced(&h.sch, &Priced.terms);
     defer rs.detach(&h.sch);
-    // The client leaves after 256 rows; at that moment every byte is claimed by a job that runs.
+    rs.bound.reserve.env.read = Spare.read;
+    // The client leaves after 256 rows: the prefill stops at the next chunk.
     const Leave = struct {
         var original: *const fn (*anyopaque, *const abi.Forward, *abi.ForwardOut) callconv(.c) abi.Verdict = undefined;
         var slot: ?*RequestSlot = null;
         var rows: usize = 0;
-        var reserve_of: ?*TestReserve = null;
-        var sch: *scheduler.Scheduler = undefined;
         fn forward(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
             const v = original(m, f, out);
             const s = slot orelse return v;
             rows += f.rows;
-            if (rows >= prefix_cache.MIN_CANCELLED_COMMIT_TOKENS) {
-                s.cancelled.store(true, .release);
-                if (reserve_of) |r| {
-                    r.block(sch);
-                    reserve_of = null;
-                }
-            }
+            if (rows >= prefix_cache.MIN_CANCELLED_COMMIT_TOKENS) s.cancelled.store(true, .release);
             return v;
         }
     };
@@ -1032,16 +1037,17 @@ test "hot path PC17: a cancelled module commit claims its copy first: with no ro
     Leave.original = old.forward;
     table.forward = &Leave.forward;
     bound.table = &table;
-    Leave.sch = &h.sch;
     const binding = prefix_cache.ModuleBinding.init(&p.xfm).?;
     for ([_]bool{ true, false }) |no_room| {
+        Spare.spare = 1 << 50;
         const abandoned = try h.newSlot(&prompt);
         Leave.rows = 0;
         Leave.slot = abandoned;
-        Leave.reserve_of = if (no_room) &rs else null;
-        const outcome = @import("../../engines/mlx/step.zig").prefillAdmitted(&h.sch, abandoned);
+        try testing.expectError(error.Cancelled, prefill_request.runPrefill(&h.sch, abandoned));
         Leave.slot = null;
-        try testing.expectEqual(.finished, outcome);
+        // The cancelled request's commit, as the scheduler runs it: with no room past what is held, or with room.
+        if (no_room) Spare.spare = 0;
+        finish_request.finishSlot(&h.sch, abandoned, "cancelled");
         // Whatever the commit claimed ended with it.
         try testing.expectEqual(@as(u64, 0), abandoned.rec.terms.exact);
         reserve_live.unstart(&h.sch, abandoned);
@@ -1051,7 +1057,6 @@ test "hot path PC17: a cancelled module commit claims its copy first: with no ro
             // The claim was refused: no snapshot, no entry.
             try testing.expect(hit == null);
             try testing.expectEqual(@as(usize, 0), h.entry.prefix_cache.?.entryCount());
-            rs.unblock(&h.sch);
         } else {
             // Room: the copy's claim is granted and the commit lands.
             try testing.expect(hit != null);
