@@ -517,8 +517,11 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     const model_mark = @import("admission/steps.zig").markModel(sch, slot.model);
     defer model_mark.leave();
     defer {
+        const steps = @import("admission/steps.zig");
+        const evaluated = steps.endPrompt(sch, slot);
         work_scope.leave();
-        @import("admission/steps.zig").sweep(sch, slot);
+        steps.sweep(sch, slot);
+        if (evaluated) steps.syncPoint(sch, slot.rec.work, "prompt end");
     }
     // A cancelled prefill keeps its state for `finishSlot`, which commits what was forwarded and then releases it.
     var cancelled_prefill = false;
