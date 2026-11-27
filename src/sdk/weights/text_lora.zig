@@ -31,8 +31,10 @@ pub inline fn cli() *Cli {
     return cli_shared.get();
 }
 
-/// One projection's adapter, as its forward reads it. `a` `[in, r]` in the projection's INPUT basis (rotated for a
-/// Hadamard projection); `b` `[r, out]`, with the scale folded in under `.act`.
+/// One projection's adapter, as its forward reads it. `a` is Aᵀ, `[r, in]` contiguous, in the projection's INPUT basis
+/// (rotated for a Hadamard projection): at one decode row `x·A` over A stored `[in, r]` takes MLX's column-reduction
+/// GEMV, ~10x slower than the row GEMV it takes over the transposed view of `[r, in]` (MEASURED 2026-11-27, 107-244 us
+/// vs 12-15 us per call at in 5120, r 16). `b` `[r, out]`, with the scale folded in under `.act`.
 pub const Pair = struct {
     a: mlx.mlx_array,
     b: mlx.mlx_array,
@@ -45,7 +47,10 @@ pub fn apply(y: mlx.mlx_array, x: mlx.mlx_array, p: *const Pair, s: mlx.mlx_stre
     const dt = mlx.mlx_array_dtype(y);
     var xa = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(xa);
-    try mlx.check(mlx.mlx_matmul(&xa, x, p.a, s));
+    var a_view = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(a_view);
+    try mlx.check(mlx.mlx_transpose(&a_view, p.a, s));
+    try mlx.check(mlx.mlx_matmul(&xa, x, a_view, s));
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     switch (p.math) {
@@ -75,23 +80,20 @@ pub fn build(a_raw: mlx.mlx_array, b_raw: mlx.mlx_array, signs: ?mlx.mlx_array, 
     var a32 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(a32);
     try mlx.check(mlx.mlx_astype(&a32, a_raw, .float32, s));
+    // Aᵀ `[r, in]`: its rows are A's columns, so a Hadamard projection's rotation runs along `in` as on its input.
+    var at = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(at);
+    try mlx.check(mlx.mlx_transpose(&at, a32, s));
+    var atc = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(atc);
+    try mlx.check(mlx.mlx_contiguous(&atc, at, false, s));
     var a_in = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(a_in);
     if (signs) |sg| {
-        // Rows of Aᵀ are A's columns: rotate each along `in`, then back to `[in, r]`.
-        var at = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(at);
-        try mlx.check(mlx.mlx_transpose(&at, a32, s));
-        var atc = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(atc);
-        try mlx.check(mlx.mlx_contiguous(&atc, at, false, s));
         const rot = try rht.transform(atc, sg, block, false, s);
         defer _ = mlx.mlx_array_free(rot);
-        var back = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(back);
-        try mlx.check(mlx.mlx_transpose(&back, rot, s));
-        try mlx.check(mlx.mlx_contiguous(&a_in, back, false, s));
-    } else try mlx.check(mlx.mlx_array_set(&a_in, a32));
+        try mlx.check(mlx.mlx_array_set(&a_in, rot));
+    } else try mlx.check(mlx.mlx_array_set(&a_in, atc));
     var out: Pair = .{ .a = mlx.mlx_array_new(), .b = mlx.mlx_array_new(), .scale = scale, .math = math };
     errdefer {
         _ = mlx.mlx_array_free(out.a);
@@ -127,7 +129,7 @@ fn evalPair(p: *const Pair) !void {
     try mlx.check(mlx.mlx_eval(v));
 }
 
-/// One pair over a row-joined group (`[p0 | p1 | ...]` along out, part `i` `widths[i]` wide): A's ranks side by side,
+/// One pair over a row-joined group (`[p0 | p1 | ...]` along out, part `i` `widths[i]` wide): Aᵀ's ranks stacked,
 /// B block-diagonal with zero rows and columns where a part has no adapter, so each part's slice of the joined delta
 /// is exactly its own. Null = no part has one. Every pair must share one `math` and `scale`; new handles, evaluated.
 pub fn join(parts: []const ?*const Pair, widths: []const c_int, act: mlx.mlx_dtype, s: mlx.mlx_stream) !?Pair {
@@ -141,12 +143,12 @@ pub fn join(parts: []const ?*const Pair, widths: []const c_int, act: mlx.mlx_dty
         if (first == null) first = q;
     }
     const f = first orelse return null;
-    const in = mlx.getShape(f.a)[0];
+    const in = mlx.getShape(f.a)[1];
     const bdt: mlx.mlx_dtype = if (f.math == .f32) .float32 else act;
     const av = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(av);
     for (parts) |p| if (p) |q| {
-        if (mlx.getShape(q.a)[0] != in) return error.TextLoraShape;
+        if (mlx.getShape(q.a)[1] != in) return error.TextLoraShape;
         try mlx.check(mlx.mlx_vector_array_append_value(av, q.a));
     };
     // B: one row band per adapter, each band [r_i, total] = zeros | b_i | zeros.
@@ -156,7 +158,7 @@ pub fn join(parts: []const ?*const Pair, widths: []const c_int, act: mlx.mlx_dty
     for (parts, widths) |p, w| {
         defer at += w;
         const q = p orelse continue;
-        const r = mlx.getShape(q.a)[1];
+        const r = mlx.getShape(q.a)[0];
         if (mlx.getShape(q.b)[1] != w) return error.TextLoraShape;
         const row = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(row);
@@ -183,7 +185,7 @@ pub fn join(parts: []const ?*const Pair, widths: []const c_int, act: mlx.mlx_dty
         _ = mlx.mlx_array_free(out.a);
         _ = mlx.mlx_array_free(out.b);
     }
-    try mlx.check(mlx.mlx_concatenate_axis(&out.a, av, 1, s));
+    try mlx.check(mlx.mlx_concatenate_axis(&out.a, av, 0, s));
     try mlx.check(mlx.mlx_concatenate_axis(&out.b, bands, 0, s));
     try evalPair(&out);
     return out;
