@@ -455,6 +455,15 @@ fn mediaFits(what: []const u8, layers: usize, hidden: u32, ffn: u32, k: u32, row
     const gib = 1024 * 1024 * 1024;
     const bill = engineBillBytes(layers, 0, hidden, k, 0, 0, rows, units);
     const peak = buildPeakBytes(hidden, ffn);
+    // Inside a media job on a server the copies and their build transient are a claim inside the job (LJ20), decided
+    // by the reserve beside every record: no gate against total or available RAM.
+    if (@import("../media/job_hooks.zig").job_claim.get().f) |claim| {
+        if (!claim(bill +| peak)) {
+            log.warn("[ane] {s} offload: ~{d:.1} GB int8 + ~{d:.1} GB build transient do not fit beside the other records — {s}\n", .{ what, @as(f64, @floatFromInt(bill)) / gib, @as(f64, @floatFromInt(peak)) / gib, fallback });
+            return false;
+        }
+        return diskFits(what, fallback);
+    }
     var resident: usize = 0;
     _ = mlx.mlx_get_active_memory(&resident);
     const avail_mem = status.getAvailableMemBytes();
@@ -465,6 +474,11 @@ fn mediaFits(what: []const u8, layers: usize, hidden: u32, ffn: u32, k: u32, row
         }
         return false;
     }
+    return diskFits(what, fallback);
+}
+
+fn diskFits(what: []const u8, fallback: []const u8) bool {
+    const gib = 1024 * 1024 * 1024;
     const free_disk = internalFreeDiskBytes();
     if (free_disk > 0 and free_disk < BUILD_DISK_FLOOR_BYTES) {
         log.warn("[ane] {s} offload: under the {d} GB internal-disk build floor, where compiles fail bare — {s}\n", .{ what, BUILD_DISK_FLOOR_BYTES / gib, fallback });

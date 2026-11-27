@@ -158,12 +158,6 @@ pub const EmbeddingCache = struct {
         self.bytes += bytes;
     }
 
-    /// Whether rows are kept under `key`.
-    pub fn has(self: *const EmbeddingCache, key: u64) bool {
-        for (self.entries.items) |*e| if (e.key == key) return true;
-        return false;
-    }
-
     /// Drop everything: the bytes go back to a request that needs them.
     pub fn clear(self: *EmbeddingCache) void {
         for (self.entries.items) |e| _ = mlx.mlx_array_free(e.emb);
@@ -183,8 +177,8 @@ pub const VisionEncoder = struct {
     s: mlx.mlx_stream,
     allocator: std.mem.Allocator,
     emb_cache: EmbeddingCache = .{},
-    /// The encoder cache's entry account in the reserve: the rows it keeps (the store move puts them there).
-    emb_account: @import("admission/accounts.zig").Handle = .none,
+    /// The encoder cache's entry account (`admission/accounts.zig` handle bits; 0 = not opened yet).
+    cache_account: u64 = 0,
 
     // Patch embedding
     patch_proj_w: mlx.mlx_array, // [hidden, patch_dim] = [768, 768]

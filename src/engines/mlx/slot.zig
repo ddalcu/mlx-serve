@@ -147,6 +147,8 @@ pub const Slot = struct {
     admitted_chunk: u32 = 0,
     /// The give-back steps ran once before the slot first joined the new-work queue (D14).
     gave_back: bool = false,
+    /// The model account this slot leases for its life (`admission/models.zig` handle bits; 0 = none).
+    model_lease: u64 = 0,
     /// The restore took its hot-cache entry by checkout: the restored KV is the slot's (the ownership rule).
     checked_out_restore: bool = false,
     /// The cache step at which the hot cache's RAM restore shared its checkpoint's state with this slot; the state is

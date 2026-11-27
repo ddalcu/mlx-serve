@@ -222,6 +222,8 @@ pub const LoadedModel = struct {
     /// caches, and its batched decode steps. Opened by the reserve at the load, closed at the one teardown.
     account: u64 = 0,
     step_account: u64 = 0,
+    /// The model's foreign account beside it (the `--ane-prefill` int8 copies), closed at the same teardown.
+    foreign_account: u64 = 0,
     /// Phase 1 (perf-plan): SSM/conv state snapshot stride during prefill,
     /// in tokens. 0 = disabled (hybrid models bypass the hot prefix cache,
     /// preserving legacy behavior). Non-zero enables multi-turn warm reuse
@@ -1306,8 +1308,9 @@ pub const ModelRegistry = struct {
     /// Idle models a load needing `need` bytes of RAM unloads with `room` free, oldest first: as few
     /// as make it fit, none when it already fits or when even all of them cannot. Marks each
     /// `.evicting` into `out`. Engines serving mmapped files (ds4, llama.cpp) are skipped: their
-    /// pages already count as free. Caller holds `mutex`.
-    pub fn planRamEvictionsLocked(self: *ModelRegistry, exclude_id: []const u8, out: []*LoadedModel, room: u64, need: u64) usize {
+    /// pages already count as free. A victim frees `credit.of(victim)`: what its accounts hold, as the engine reads
+    /// them (the load's figure and the victims' are the reserve's, LJ06). Caller holds `mutex`.
+    pub fn planRamEvictionsLocked(self: *ModelRegistry, exclude_id: []const u8, out: []*LoadedModel, room: u64, need: u64, credit: anytype) usize {
         if (need <= room) return 0;
         var idle: [16]*LoadedModel = undefined;
         var n_idle: usize = 0;
@@ -1320,7 +1323,7 @@ pub const ModelRegistry = struct {
             if (mlx_engine.api().holds_pair(e.path)) continue;
             idle[n_idle] = e;
             n_idle += 1;
-            reachable +|= e.bytes_resident;
+            reachable +|= credit.of(e);
         }
         if (reachable < need) return 0;
         std.sort.pdq(*LoadedModel, idle[0..n_idle], {}, struct {
@@ -1333,7 +1336,7 @@ pub const ModelRegistry = struct {
         while (free < need and n < out.len) : (n += 1) {
             self.markEvictingLocked(idle[n]);
             out[n] = idle[n];
-            free +|= idle[n].bytes_resident;
+            free +|= credit.of(idle[n]);
         }
         return n;
     }
@@ -1488,6 +1491,13 @@ pub const ModelRegistry = struct {
 // covered by integration tests once Phase D lands.
 
 const testing = std.testing;
+
+/// A victim's credit at its resident bill (tests without an engine).
+const ResidentCredit = struct {
+    pub fn of(_: ResidentCredit, v: *const LoadedModel) u64 {
+        return v.bytes_resident;
+    }
+};
 
 fn makeReadyStub(reg: *ModelRegistry, id: []const u8, bytes: u64) !*LoadedModel {
     const stub = try reg.registerStub(id, id, bytes);
@@ -2337,8 +2347,8 @@ test "RAM: idle models unload oldest first, as few as fit the load" {
     reg.mutex.lockUncancelable(io);
     defer reg.mutex.unlock(io);
     var buf: [16]*LoadedModel = undefined;
-    try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked(c.id, &buf, 140, 140));
-    try testing.expectEqual(@as(usize, 1), reg.planRamEvictionsLocked(c.id, &buf, 80, 140));
+    try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked(c.id, &buf, 140, 140, ResidentCredit{}));
+    try testing.expectEqual(@as(usize, 1), reg.planRamEvictionsLocked(c.id, &buf, 80, 140, ResidentCredit{}));
     try testing.expectEqualStrings("a", buf[0].id);
     try testing.expectEqual(LoadState.evicting, buf[0].state);
     try testing.expectEqual(LoadState.ready, reg.entries.get("b").?.state);
@@ -2357,9 +2367,9 @@ test "RAM: nothing unloads when even every idle model cannot fit the load, and b
     reg.mutex.lockUncancelable(io);
     defer reg.mutex.unlock(io);
     var buf: [16]*LoadedModel = undefined;
-    try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked(c.id, &buf, 20, 100));
+    try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked(c.id, &buf, 20, 100, ResidentCredit{}));
     try testing.expectEqual(LoadState.ready, b.state);
-    try testing.expectEqual(@as(usize, 1), reg.planRamEvictionsLocked(c.id, &buf, 20, 25));
+    try testing.expectEqual(@as(usize, 1), reg.planRamEvictionsLocked(c.id, &buf, 20, 25, ResidentCredit{}));
     try testing.expectEqualStrings("b", buf[0].id);
     try testing.expectEqual(LoadState.ready, a.state);
 }

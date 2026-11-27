@@ -19,8 +19,46 @@ pub const page_bytes: u64 = 16 * 1024;
 /// rounded up to whole pages past one page. A buffer MLX reuses from its cache may be longer (up to two pages, or twice
 /// a small size); a caller that reads active memory against this clears the cache first.
 pub fn mlxAllocBytes(n: u64) u64 {
-    if (n <= page_bytes) return n;
-    return ((n - 1) / page_bytes + 1) *| page_bytes;
+    return mlxAllocBytesOn(backend(), n);
+}
+
+/// The allocator whose fresh-allocation rule prices a buffer: Metal on Apple builds; CUDA where the engine found a CUDA
+/// device at start (`setBackend`), so prices and the recorder's sized bytes agree there.
+pub const Backend = enum(u8) { metal, cuda };
+
+const backend_shared = @import("../util/shared.zig").Shared(struct { b: Backend = .metal }, "mlx_alloc_backend", .{});
+
+pub fn backend() Backend {
+    if (comptime @import("builtin").os.tag.isDarwin()) return .metal;
+    return backend_shared.get().b;
+}
+
+/// The engine names its backend once, at start, before any price is read.
+pub fn setBackend(b: Backend) void {
+    backend_shared.get().b = b;
+}
+
+/// The page CUDA's allocator rounds to past one page, and the size up to which it hands out small blocks
+/// (`lib/mlx-src/mlx/backend/cuda/allocator.cpp`, `page_size`, `small_block_size`).
+pub const cuda_page_bytes: u64 = 16384;
+pub const cuda_small_block_bytes: u64 = 8;
+
+/// PURE: the fresh-allocation length on `b`. Metal: `n` up to one page, whole pages past it. CUDA
+/// (`CudaAllocator::malloc_async`): 8 B up to the small-block size, the next power of two below a page, whole pages
+/// from a page on.
+pub fn mlxAllocBytesOn(b: Backend, n: u64) u64 {
+    switch (b) {
+        .metal => {
+            if (n <= page_bytes) return n;
+            return ((n - 1) / page_bytes + 1) *| page_bytes;
+        },
+        .cuda => {
+            if (n == 0) return 0;
+            if (n <= cuda_small_block_bytes) return cuda_small_block_bytes;
+            if (n < cuda_page_bytes) return std.math.ceilPowerOfTwoAssert(u64, n);
+            return ((n + cuda_page_bytes - 1) / cuda_page_bytes) *| cuda_page_bytes;
+        },
+    }
 }
 
 /// What one layer's K and V buffers store (`CacheHooks.layout`'s `kv_heads`, `k_dim`, `v_dim` under
@@ -38,6 +76,13 @@ pub const KvStore = struct {
             32 => .{ .elem_bytes = 4 },
             else => .{ .bits = bits, .elem_bytes = actBytes(act) },
         };
+    }
+
+    /// The store of a layer that declares its affine scales' dtype (`LayerCache.scale_dtype`): an affine store's scales
+    /// and biases at that dtype; a dense store, or `unset`, unchanged.
+    pub fn withScales(s: KvStore, scale: DType) KvStore {
+        if (s.bits == 0 or scale == .unset) return s;
+        return .{ .bits = s.bits, .elem_bytes = actBytes(scale) };
     }
 };
 
@@ -144,4 +189,18 @@ test "mlxAllocBytes follows MLX's Metal allocator at the pin: empty buffers, pag
     // `vm_page_size` here is the page the function rounds to.
     if (@import("builtin").os.tag == .macos and @import("builtin").cpu.arch == .aarch64)
         try std.testing.expectEqual(page_bytes, @as(u64, std.heap.pageSize()));
+}
+
+test "loads CUDA: a price on CUDA rounds as CUDA's allocator does, so it agrees with the recorder's sized bytes" {
+    const t = std.testing;
+    // Small blocks, the next power of two below a page, whole pages from a page on.
+    try t.expectEqual(@as(u64, 0), mlxAllocBytesOn(.cuda, 0));
+    try t.expectEqual(@as(u64, 8), mlxAllocBytesOn(.cuda, 3));
+    try t.expectEqual(@as(u64, 16), mlxAllocBytesOn(.cuda, 9));
+    try t.expectEqual(@as(u64, 8192), mlxAllocBytesOn(.cuda, 5000));
+    try t.expectEqual(@as(u64, 16384), mlxAllocBytesOn(.cuda, 16384));
+    try t.expectEqual(@as(u64, 32768), mlxAllocBytesOn(.cuda, 16385));
+    // Metal keeps its rule: a buffer up to a page is its own length.
+    try t.expectEqual(@as(u64, 5000), mlxAllocBytesOn(.metal, 5000));
+    try t.expectEqual(@as(u64, 32768), mlxAllocBytesOn(.metal, 16385));
 }

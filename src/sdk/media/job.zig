@@ -95,8 +95,15 @@ pub const Body = struct {
     }
 };
 
-/// What the GPU can still take: Metal's working set less live MLX memory.
+/// The engine's answers while a job runs (`job_hooks.zig`).
+pub const job_headroom = @import("job_hooks.zig").job_headroom;
+pub const job_claim = @import("job_hooks.zig").job_claim;
+
+
+/// What the job can still take: inside a running job, the room its claim leaves (LJ11), never live memory beside other
+/// owners' unheld claims; outside one, Metal's working set less live MLX memory.
 pub fn gpuHeadroom() u64 {
+    if (job_headroom.get().f) |f| if (f()) |room| return room;
     var active: usize = 0;
     _ = mlx.mlx_get_active_memory(&active);
     return mlx.maxRecommendedWorkingSet() -| @as(u64, active);

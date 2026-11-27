@@ -33,10 +33,20 @@ pub fn mlxCacheLimitBytes(total_ram: u64) u64 {
 /// same-boot A/B off-switch. Anything unparseable falls through to the default
 /// rather than silently disabling the cap.
 pub fn mlxCacheLimitFromEnv(raw: ?[]const u8, total_ram: u64) u64 {
+    return mlxCacheLimitOn(raw, total_ram, @import("build_options").ios);
+}
+
+/// The iOS value of the one pool limit: under iOS jetsam ceilings pool growth DURING a diffusion denoise loop is what
+/// kills the app, and 384 MB keeps step-to-step buffer reuse while returning everything else to the OS as it frees.
+pub const ios_pool_limit_bytes: u64 = 384 << 20;
+
+/// PURE: the one pool limit on a platform (`ios`), the env override first.
+pub fn mlxCacheLimitOn(raw: ?[]const u8, total_ram: u64, ios: bool) u64 {
     if (raw) |v| {
         const trimmed = std.mem.trim(u8, v, " \t\r\n");
         if (std.fmt.parseInt(u64, trimmed, 10) catch null) |n| return n;
     }
+    if (ios) return ios_pool_limit_bytes;
     return mlxCacheLimitBytes(total_ram);
 }
 

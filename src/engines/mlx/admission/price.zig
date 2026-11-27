@@ -203,9 +203,9 @@ const Rates = struct {
     }
 
     /// The store layers of geometry `k` hold at this width: the activation dtype at every width for a layer that names
-    /// `LayerCache.activation_width`.
+    /// `LayerCache.activation_width`; an affine store's scales at the dtype the layer declares.
     fn storeOf(r: *const Rates, k: plugin_config.Binding.KvLayers) alloc.KvStore {
-        return if (k.activation) .atShapeBits(0, r.act) else r.store;
+        return if (k.activation) .atShapeBits(0, r.act) else r.store.withScales(k.scale);
     }
 
     fn shape(r: Rates, p: u64) abi.Shape {
@@ -910,4 +910,32 @@ test "price row turboexl3_qwen38: a layer at the activation width keeps its bf16
     defer Probe.kv = 1000;
     const p = requestPrice(&cfg, .{ .seq = 700, .max_tokens = 64, .chunk = 512, .kv_bits = 8 });
     try testing.expectEqual(2 * alloc.kvLayerBytes(1, 128, 128, p.cap, q8) + alloc.kvLayerBytes(1, 128, 128, p.cap, .{}), p.kv);
+}
+
+test "price row: a layer's affine scales at the dtype its layout declares, not the activation dtype" {
+    // Two layers of two 128-wide heads at 8 bits: one keeps f32 scales and biases (a plugin's own KV), one bf16.
+    const Scales = struct {
+        fn layout(_: *const abi.Parsed, _: ?*const abi.LayerSpan, out: [*]abi.LayerCache, cap: u32) callconv(.c) u32 {
+            const ls = [_]abi.LayerCache{
+                .{ .kv_heads = 2, .k_dim = 128, .v_dim = 128, .scale_dtype = .f32 },
+                .{ .kv_heads = 2, .k_dim = 128, .v_dim = 128 },
+            };
+            for (ls[0..@min(cap, ls.len)], 0..) |x, i| out[i] = x;
+            return ls.len;
+        }
+    };
+    var table: abi.ModelTable = undefined;
+    var b: plugin_config.Binding = undefined;
+    var cfg = Probe.config(&table, &b);
+    table.cache = &.{ .layout = &Scales.layout };
+    const l = http_server.launch();
+    const saved = l.prefix_cache_capacity;
+    defer l.prefix_cache_capacity = saved;
+    l.prefix_cache_capacity = 0;
+    const f32_scales: alloc.KvStore = .{ .bits = 8, .elem_bytes = 4 };
+    const bf16_scales: alloc.KvStore = .{ .bits = 8, .elem_bytes = 2 };
+    Probe.kv = alloc.kvLayerRowBytes(2, 128, 128, f32_scales) + alloc.kvLayerRowBytes(2, 128, 128, bf16_scales);
+    defer Probe.kv = 1000;
+    const p = requestPrice(&cfg, .{ .seq = 700, .max_tokens = 64, .chunk = 512, .kv_bits = 8 });
+    try testing.expectEqual(alloc.kvLayerBytes(2, 128, 128, p.cap, f32_scales) + alloc.kvLayerBytes(2, 128, 128, p.cap, bf16_scales), p.kv);
 }

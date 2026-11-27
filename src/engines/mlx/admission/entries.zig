@@ -513,15 +513,3 @@ pub fn baseBytesOf(l: Ledger) u64 {
     }
     return sum;
 }
-
-const VisionEncoder = @import("../vision_encoder.zig").VisionEncoder;
-const mlx_ffi = @import("../../../mlx/ffi.zig");
-
-/// A vision job's rows the encoder cache keeps move to its entry account (opened at the first), so they are the
-/// cache's bytes, not the job's, once the job ends.
-pub fn storeEmbedding(sch: *Scheduler, ve: *VisionEncoder, emb: mlx_ffi.mlx_array) void {
-    const l = schLedger(sch) orelse return;
-    if (!l.live(ve.emb_account)) ve.emb_account = l.open();
-    if (ve.emb_account.isNone()) return;
-    _ = l.move(.store, &.{emb.ctx}, ve.emb_account);
-}

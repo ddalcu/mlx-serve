@@ -13,6 +13,7 @@ const model_registry_mod = @import("../../host/registry/registry.zig");
 const log = @import("../../sdk/util/log.zig");
 const price_mod = @import("admission/price.zig");
 const reserve_live = @import("admission/reserve_live.zig");
+const models = @import("admission/models.zig");
 const transformer_mod = @import("transformer.zig");
 const VisionEncoder = vision_mod.VisionEncoder;
 
@@ -42,8 +43,9 @@ pub fn runVisionEncode(sch: *Scheduler, req: *VisionEncodeRequest) bool {
         finishVisionRequest(sch, req, "EmptyImages");
         return true;
     }
-    const cache_room = vision_mod.EmbeddingCache.CAP_BYTES -| vision_enc.emb_cache.bytes;
-    const claim = price_mod.visionJobBytes(req.model.config, &vision_enc.config, req.items.len, cache_room);
+    // The rows the cache keeps are the job's own output rows, moved into the encoder cache's account when cached
+    // (LJ14): the claim prices them once, as rows, and no cache room beside them.
+    const claim = price_mod.visionJobBytes(req.model.config, &vision_enc.config, req.items.len, 0);
     switch (reserve_live.startJob(sch, .vision, claim)) {
         .started => {},
         .waiting => return false,
@@ -53,7 +55,11 @@ pub fn runVisionEncode(sch: *Scheduler, req: *VisionEncodeRequest) bool {
             return true;
         },
     }
-    defer reserve_live.endJob(sch, .vision);
+    // The rows handed back to the request outlive the job: they are the process's until the prompt that splices them
+    // frees them (the prompt's claim prices its media rows).
+    defer reserve_live.endJobInto(sch, .vision, .{ .index = @import("admission/accounts.zig").process, .gen = 1 });
+    const job_scope = reserve_live.scope(sch, reserve_live.jobAccount(sch, .vision));
+    defer job_scope.leave();
     encodeVisionClaimed(sch, req, vision_enc);
     return true;
 }
@@ -81,8 +87,8 @@ fn encodeVisionClaimed(sch: *Scheduler, req: *VisionEncodeRequest, vision_enc: *
                 return;
             };
             vision_enc.emb_cache.put(vision_enc.allocator, key, emb, vision_mod.EmbeddingCache.CAP_BYTES, epoch);
-            // Kept: the rows leave the vision job's account for the encoder cache's (the store move).
-            if (vision_enc.emb_cache.has(key)) @import("admission/entries.zig").storeEmbedding(sch, vision_enc, emb);
+            // A cached piece's rows move from the job to the encoder cache's entry account (the store move).
+            models.storeEncoderRows(sch, vision_enc, emb);
         }
         req.item_tokens[i] = @intCast(mlx.getShape(emb)[1]);
         if (vision_enc.plugin_media) |*pm| keepRun(req, pm, key, i) catch |err| {
@@ -311,6 +317,8 @@ pub fn runEmbedRequest(sch: *Scheduler, req: *EmbedRequest) bool {
         },
     }
     defer reserve_live.endJob(sch, .embed);
+    const job_scope = reserve_live.scope(sch, reserve_live.jobAccount(sch, .embed));
+    defer job_scope.leave();
     embedClaimed(sch, req, xfm_ptr);
     return true;
 }

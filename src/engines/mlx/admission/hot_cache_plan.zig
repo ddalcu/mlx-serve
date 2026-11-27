@@ -16,8 +16,8 @@ const staticGpuMemoryCeiling = @import("../../../host/registry/memory_ceiling.zi
 /// The ceiling the cache's plan sizes against: `active + aloneRoom` once the reserve has read memory, so the budget does
 /// not depend on the requests running at load; the live ceiling before its first reading.
 fn planCeiling(config: *const model_mod.ModelConfig, active_mem: u64) u64 {
-    if (@import("reserve_live.zig").aloneRoomNow()) |alone| return active_mem +| alone;
-    return @import("../../../host/registry/memory_ceiling.zig").currentGpuMemoryCeiling(config, active_mem);
+    // Read now: the plan at a load sizes after the weights are in their account (LJ25).
+    return @import("models.zig").sizerCeiling(config, active_mem);
 }
 const idleCacheGpuMemoryCeiling = @import("../../../host/registry/memory_ceiling.zig").idleCacheGpuMemoryCeiling;
 const safeContextForBudget = @import("context.zig").safeContextForBudget;

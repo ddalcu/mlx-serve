@@ -652,17 +652,11 @@ fn expectLayoutRates(pack: *Loaded, layout: ?[]const model_abi.LayerCache) !void
     for (widths) |x| if (x.on and (x.bits == 0 or x.bits == 32 or groups_fit)) {
         var b: model_abi.Bill = .{};
         pack.table.bill(&pack.parsed, &.{ .context = 4096, .kv_bits = x.bits, .stream_kind = pack.kind }, &b);
-        var full: u64 = 0;
-        var ring: u64 = 0;
-        for (ls) |l| {
-            // A layer whose rows live in a row group names no heads (amendment A3): its bytes are the group's.
-            if (l.kv_source >= 0 or (l.kind != .full and l.kind != .sliding) or l.kv_heads == 0) continue;
-            if (l.k_dim == 0) return fail(name, "an attention layer of a priced plugin's cache layout names kv_heads but no k_dim", .{});
-            // A layer at the activation dtype whatever the width (`activation_width`) counts so at every width.
-            const act = pack.parsed.shell.act_dtype;
-            const row = kit_alloc.kvLayerRowBytes(l.kv_heads, l.k_dim, l.v_dim, .atShapeBits(if (l.activation_width) 0 else x.bits, act));
-            if (l.kind == .sliding and rings) ring += row else full += row;
-        }
+        for (ls) |l| if (l.kv_source < 0 and (l.kind == .full or l.kind == .sliding) and l.kv_heads > 0 and l.k_dim == 0)
+            return fail(name, "an attention layer of a priced plugin's cache layout names kv_heads but no k_dim", .{});
+        const rows = layoutRowRates(ls, pack.parsed.shell.act_dtype, x.bits, rings);
+        const full = rows.full;
+        const ring = rows.ring;
         if (full != b.kv_per_token) {
             priceGap(name, "the cache layout's own-KV layers do not sum to kv_per_token (the 'rows' are the KV bits)", x.bits, full, b.kv_per_token);
             return error.Conformance;
@@ -672,6 +666,38 @@ fn expectLayoutRates(pack: *Loaded, layout: ?[]const model_abi.LayerCache) !void
             return error.Conformance;
         }
     };
+}
+
+/// The row bytes a priced layout's own-KV layers add at KV width `bits`, the full layers' and the ring layers' (with
+/// `rings` on): each layer at the store it declares, its affine scales at its `scale_dtype` (the activation dtype when
+/// unset), a layer at `activation_width` at the activation dtype at every width. A layer that names no heads keeps its
+/// rows in a row group and counts nothing here.
+pub fn layoutRowRates(ls: []const model_abi.LayerCache, act: model_abi.DType, bits: u8, rings: bool) struct { full: u64, ring: u64 } {
+    var full: u64 = 0;
+    var ring: u64 = 0;
+    for (ls) |l| {
+        if (l.kv_source >= 0 or (l.kind != .full and l.kind != .sliding) or l.kv_heads == 0 or l.k_dim == 0) continue;
+        const store = kit_alloc.KvStore.atShapeBits(if (l.activation_width) 0 else bits, act).withScales(l.scale_dtype);
+        const row = kit_alloc.kvLayerRowBytes(l.kv_heads, l.k_dim, l.v_dim, store);
+        if (l.kind == .sliding and rings) ring += row else full += row;
+    }
+    return .{ .full = full, .ring = ring };
+}
+
+test "conformance: a layout's affine scales count at the dtype the layer declares, not the activation dtype" {
+    // Two 64-wide layers of 2 heads at 8 bits: one declares f32 scales (a plugin's own KV), one leaves them at bf16.
+    const ls = [_]model_abi.LayerCache{
+        .{ .kv_heads = 2, .k_dim = 128, .v_dim = 128, .scale_dtype = .f32 },
+        .{ .kv_heads = 2, .k_dim = 128, .v_dim = 128 },
+    };
+    const f32_scales: kit_alloc.KvStore = .{ .bits = 8, .elem_bytes = 4 };
+    const bf16_scales: kit_alloc.KvStore = .{ .bits = 8, .elem_bytes = 2 };
+    const got = layoutRowRates(&ls, .bf16, 8, false);
+    try std.testing.expectEqual(kit_alloc.kvLayerRowBytes(2, 128, 128, f32_scales) + kit_alloc.kvLayerRowBytes(2, 128, 128, bf16_scales), got.full);
+    // Packed 2 x 128 bytes a side, plus 2 x 2 groups of scales and biases a side: 4 bytes each at f32, 2 at bf16.
+    try std.testing.expectEqual(@as(u64, 2 * (256 + 2 * 4 * 4)) + 2 * (256 + 2 * 4 * 2), got.full);
+    // Dense widths ignore the scales' dtype.
+    try std.testing.expectEqual(@as(u64, 2 * 2 * (2 * 128 * 2)), layoutRowRates(&ls, .bf16, 0, false).full);
 }
 
 /// The peak of one checkpoint of `cache`'s recurrent state: an owned copy of each layer's conv and scan state, as the
@@ -712,7 +738,7 @@ fn layerBuffersAt(b: model_abi.Bill, act: model_abi.DType, layout: ?[]const mode
     if (layout) |ls| for (ls) |l| {
         if (l.kv_source >= 0 or (l.kind != .full and l.kind != .sliding)) continue;
         if ((l.kind == .sliding and rings) != ring) continue;
-        const at: kit_alloc.KvStore = if (l.activation_width) .atShapeBits(0, act) else store;
+        const at: kit_alloc.KvStore = if (l.activation_width) .atShapeBits(0, act) else store.withScales(l.scale_dtype);
         bytes +|= kit_alloc.kvLayerBytes(l.kv_heads, l.k_dim, l.v_dim, rows, at);
         rate +|= kit_alloc.kvLayerRowBytes(l.kv_heads, l.k_dim, l.v_dim, at);
     };

@@ -61,7 +61,11 @@ fn waitForWorkLocked(sch: *Scheduler) void {
             // A tip inside its quiet period is written later: look again once a second, or at the next request.
             .quiet => waitForDiskRetryLocked(sch, 1000),
             .progress => {},
-            .done => parkLocked(sch, wake_ms),
+            .done => {
+                parkLocked(sch, wake_ms);
+                // A parked claim is asked again by the next pass's grants once the tick passed.
+                if (@import("runtime/loop.zig").parkedTickMsLocked(sch) != null) break;
+            },
         }
     }
 }
@@ -71,6 +75,8 @@ fn parkLocked(sch: *Scheduler, wake_ms: ?u32) void {
     // No later tick runs while parked, so release here.
     sleep_inhibit.setActive(holdsSleepWhileParked(sch));
     if (wake_ms) |ms| return waitForDiskRetryLocked(sch, ms);
+    // Work parked in the reserve's queues waits on free RAM too: look again on the idle tick (R2).
+    if (@import("runtime/loop.zig").parkedTickMsLocked(sch)) |ms| return waitForDiskRetryLocked(sch, ms);
     sch.queue_cond.waitUncancelable(sch.io, &sch.queue_mu);
 }
 

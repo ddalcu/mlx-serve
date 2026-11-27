@@ -797,6 +797,7 @@ The forward's results: every array is a new reference the host owns. `logits` is
 | `k_dim` | `u32` | `0` | The layer's key and value widths (see `kv_heads`). A layer whose rows live in a row group (`Bill.row_groups`) names `kv_heads` 0: its bytes are the group's, and the layout's sum leaves it out. |
 | `v_dim` | `u32` | `0` |  |
 | `activation_width` | `bool` | `false` | The layer's buffers hold the activation dtype at every KV width the engine serves (an MTP head kept at bf16 beside an affine trunk): the price sizes them at the activation dtype, and its sum to `Bill.kv_per_token` counts them so at every width. Absent from a plugin built before it (`min_size`); read the layout through `CacheHooks.readLayout`. |
+| `scale_dtype` | `DType` | `.unset` | The dtype of an affine store's scales and biases in this layer's buffers: `unset` = the activation dtype. The price (`kit.bill.kvLayerBytes`) and conformance size the scales from it, never from an assumption. Absent from a plugin built before it; read the layout through `CacheHooks.readLayout`. |
 
 ### `AuxSnapshotInfo` (extern struct)
 
@@ -859,6 +860,7 @@ A plugin's opaque per-slot state beside the KV cache, under the RAM prefix cache
 | `export_arrays` | `*const fn (m: *anyopaque, snap: Handle, out: *AuxExport) callconv(.c) Verdict` |  | Exports used rows, not spare capacity, into caller-owned storage; insufficient capacity is named. |
 | `import_arrays` | `*const fn (m: *anyopaque, ids: Span(u32), header: Str, arrays: Span(AuxTensor), out: *Handle) callconv(.c) Verdict` |  | Borrows all inputs; validates every name/shape/dtype before allocating destination state. Success returns an evaluated, independent snapshot with growth headroom; failure frees partial state and leaves out null. |
 | `restore_peak` | `?*const fn (m: *anyopaque, snap: Handle, len: u64) callconv(.c) u64` | `null` | Allocation-free: the most bytes a restore of `snap` at `len` allocates at once, a cut's `slice` and `restore_at` together, before the old state is released. Null (or a table that predates it, read through `restorePeak`) = the engine claims `2 x bytes(snap)`. |
+| `slot_arrays` | `?*const fn (m: *anyopaque, slot: u32, at: u32, out: [*]Array, cap: u32) callconv(.c) u32` | `null` | Allocation-free: the arrays the model keeps for `slot` beside the engine's caches (its own KV, state, drafter state), from the `at`-th, at most `cap` into `out` (borrowed); returns how many it wrote. The engine moves their buffers into the slot's account after each forward, so a model that keeps per-slot memory lists every such array here or allocates it in `reserve` (a list shorter than `cap` ends it). Null (or an older table) = none. |
 
 ### `CacheHooks` (extern struct)
 
