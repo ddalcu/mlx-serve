@@ -1512,7 +1512,8 @@ pub const RoundAsk = struct {
     top_p: f32 = 1.0,
     min_p: f32 = 0.0,
 };
-/// Whether the served model's native drafter drafts every round (`NativeDrafter.every_round`): no drafting backoff.
+
+/// Whether the served model's native drafter drafts every round (`NativeDrafter.every_round`): no round policy.
 pub fn nativeEveryRound(xfm: *const Transformer) bool {
     const nd = nativeDrafter(xfm) orelse return false;
     return nd.size >= @offsetOf(abi.NativeDrafter, "every_round") + @sizeOf(bool) and nd.every_round;
@@ -1609,12 +1610,13 @@ pub fn adoptFor(xfm: *const Transformer, prompt: []const u32) ?Adopt {
     return best;
 }
 
-/// The one owner of a slot's caches and position after a native round (`NativeDrafter`'s rows rule): the round
-/// started at `p0` and committed `committed` tokens, so the model stands at `p0 + committed`. Every layer that holds at
-/// least `p0` rows (the layers the round could append to; one that reads another layer's KV, or was never written,
-/// holds fewer) must hold at least that many; the rows past it, a verify's rejected drafts, leave the cache. Then
-/// `cache.step` and `moe_seq_offset` (a recurrent model's next forward is positioned from it) move to it. A round that
-/// breaks the rule fails the request: a cache that disagrees with its position reads the wrong history.
+/// The one owner of a slot's caches and position after a native round (`NativeDrafter`'s rows rule), one slot's or a
+/// group's (`nativeRound`, `nativeFinish`, `nativeStepGroup`, `nativeFinishGroup`): the round started at `p0` and
+/// committed `committed` tokens, so the model stands at `p0 + committed`. Every layer that holds at least `p0` rows
+/// (the layers the round could append to; one that reads another layer's KV, or was never written, holds fewer) must
+/// hold at least that many; the rows past it, a verify's rejected drafts, leave the cache. Then `cache.step` and
+/// `moe_seq_offset` (a recurrent model's next forward is positioned from it) move to it. A round that breaks the rule
+/// fails the request: a cache that disagrees with its position reads the wrong history.
 fn settleNativeRound(xfm: *Transformer, ctx: *ForwardCtx, p0: u64, committed: u64, position: u64) !void {
     const name = xfm.plugin.?.table.name.slice();
     if (position != p0 + committed) {
@@ -1721,8 +1723,9 @@ pub fn nativeStepGroupAvail(xfm: *const Transformer) bool {
 }
 
 /// Fused single-call round for `n` slots (`NativeDrafter.step_group`): greedy or sampled, each slot with its own
-/// sampling parameters, writing each slot's committed block into `out[k]` and advancing `cache.step`/`moe_seq_offset`.
-/// Returns `error.PluginStepGroupUnsupported` when the plugin declines (caller falls back to split verify/finish).
+/// sampling parameters, writing each slot's committed block into `out[k]`; each slot's caches settle from its start
+/// (`settleNativeRound`). Returns `error.PluginStepGroupUnsupported` when the plugin declines (caller falls back to
+/// split verify/finish).
 pub fn nativeStepGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []const u32, asks: []const RoundAsk, out: []abi.Round) !void {
     const b = xfm.plugin.?;
     const nd = nativeDrafter(xfm).?;
@@ -1764,6 +1767,7 @@ pub fn nativeStepGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []cons
             .top_k = ask.top_k,
             .top_p = ask.top_p,
             .min_p = ask.min_p,
+            .settles_round = true,
         };
     }
     if (n == 1) intree.enter(ctxs[0]);
@@ -1776,9 +1780,8 @@ pub fn nativeStepGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []cons
         log.err("[plugin] {s}: step_group failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
         return error.PluginForwardFailed;
     }
-    for (ctxs, outs[0..n], out[0..n]) |ctx, o, *r| {
-        ctx.cache.step = @intCast(o.round.position);
-        ctx.moe_seq_offset.* = @intCast(o.round.position);
+    for (ctxs, pos[0..n], outs[0..n], out[0..n]) |ctx, p, o, *r| {
+        try settleNativeRound(xfm, ctx, p[0], o.round.n, o.round.position);
         r.* = o.round;
     }
 }
@@ -1800,8 +1803,8 @@ pub fn nativeGroupWidth(xfm: *const Transformer) u32 {
 }
 
 /// `nativeVerify` for several slots of one model at once (`NativeDrafter.verify_group`): `ctxs[k]` asks `asks[k]` after
-/// `t1s[k]`; the blocks are read as one forward and stay open together until `nativeFinishGroup`. The caller frees every
-/// `out[k].logits` and `out[k].law`.
+/// `t1s[k]`; the blocks are read as one forward and stay open together until `nativeFinishGroup`, each slot's start
+/// kept in its context for the settle. The caller frees every `out[k].logits` and `out[k].law`.
 pub fn nativeVerifyGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []const u32, asks: []const RoundAsk, out: []Verified) !void {
     const b = xfm.plugin.?;
     const nd = nativeDrafter(xfm).?;
@@ -1819,6 +1822,7 @@ pub fn nativeVerifyGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []co
         slot_ids[k] = .{settle.slotId(b, ctx)};
         pos[k] = .{@intCast(ctx.cache.step)};
         ctx.native_slot = slotFor(xfm, ctx);
+        ctx.native_p0 = pos[k][0];
         handles[k] = .{ctx.native_slot.handle()};
         fs[k] = .{
             .mode = .verify,
@@ -1835,6 +1839,7 @@ pub fn nativeVerifyGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []co
             .draft_temperature = if (ask.law) |l| l.temperature else 0,
             .draft_seed = if (ask.law) |l| l.seed else 0,
             .round_ms = .of(ask.round_ms),
+            .settles_round = true,
         };
     }
     const v = nd.verify_group.?(b.model, &fs, &outs, @intCast(n));
@@ -1849,7 +1854,7 @@ pub fn nativeVerifyGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []co
 }
 
 /// `nativeFinish` for the group `nativeVerifyGroup` left open: `accepted[k]` drafts kept of `ctxs[k]`'s round, in the
-/// order it was verified; each slot's state and position move to its round's.
+/// order it was verified; each slot's caches settle from the start its verify kept.
 pub fn nativeFinishGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, accepted: []const u32) !void {
     const b = xfm.plugin.?;
     const nd = nativeDrafter(xfm).?;
@@ -1862,9 +1867,8 @@ pub fn nativeFinishGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, accepted:
         log.err("[plugin] {s}: group finish failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
         return error.PluginForwardFailed;
     }
-    for (ctxs, outs[0..n]) |ctx, o| {
-        ctx.cache.step = @intCast(o.round.position);
-        ctx.moe_seq_offset.* = @intCast(o.round.position);
+    for (ctxs, accepted, outs[0..n]) |ctx, a, o| {
+        try settleNativeRound(xfm, ctx, ctx.native_p0, 1 + @as(u64, a), o.round.position);
     }
 }
 
