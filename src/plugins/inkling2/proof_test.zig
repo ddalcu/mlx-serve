@@ -5556,3 +5556,88 @@ test "inkling2 kernels: a launch does no pipeline-record work once the record is
     try testing.expectEqual(kept, kernels.pipes.n);
     try testing.expectEqualStrings(closed, try recordText(&buf, path));
 }
+
+const kernelSource = @import("../../mlx/kernels.zig").source;
+/// Main's norm.metal and prep.metal, held as test-only sources: the byte references of the kernels that replaced them.
+var norm_main_kernel: kernels.Kernel = .{ .name = "msv_inkling2_norm_main", .ins = &.{ "Y", "NW0", "NW1", "NW2", "RT", "PR" }, .outs = &.{ "X", "SCORES" }, .source = kernelSource("plugins/inkling2/kernels/norm_main.metal") };
+var prep_main_kernel: kernels.Kernel = .{ .name = "msv_inkling2_prep_main", .ins = kernels.prep_ins, .outs = kernels.prep_outs, .source = kernelSource("plugins/inkling2/kernels/prep_main.metal") };
+
+// Bar: the norm kernel writes main's norm.metal bytes at one row, a verify's 8, batched decode's 16 and a prompt's 512
+// (each load's grid, D / TG threadgroups a row, and at 512 a prompt's one threadgroup a row too), three streams and the
+// MLP input with the router, f32 and bf16 outputs.
+test "inkling2 kernels: the norm kernel writes main's norm bytes at every load" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    fx_stream = mlx.gpuStream();
+    const ov = @import("../../env.zig").override(.MLX_SERVE_INKLING2_STREAM_ROW, "1");
+    defer ov.restore();
+    const d: c_int = 2304;
+    const experts: c_int = 128;
+    var cfg: @import("config.zig").Config = undefined;
+    cfg.hidden_size = @intCast(d);
+    cfg.num_experts = @intCast(experts);
+    cfg.rms_norm_eps = 1e-6;
+    var seed: u64 = 8300;
+    for ([_]c_int{ 1, 8, 16, 512 }) |rows| for ([_]bool{ false, true }) |routed| for ([_]ops.Dtype{ .float32, .bfloat16 }) |dt| {
+        var g = ops.Graph.init(a, fx_stream);
+        defer g.deinit();
+        seed += 10;
+        const n: c_int = if (routed) 1 else 3;
+        const y = try randomRow(&g, a, seed, &.{ n, rows, d }, 1.0, .float32);
+        var nw: [3]ops.Array = undefined;
+        for (&nw, 0..) |*w, i| w.* = try randomRow(&g, a, seed + 1 + i, &.{d}, 0.1, .bfloat16);
+        const rt = try randomRow(&g, a, seed + 5, &.{ experts, d }, 0.2, .float32);
+        const eps = try g.fromSlice(f32, &.{cfg.rms_norm_eps}, &.{1});
+        const tg = kernels.streamGroup(@intCast(d)).?;
+        const extra: c_int = if (routed) @divTrunc(experts * 32 + tg - 1, tg) * tg else 0;
+        const want = try kernels.launchGrid(&g, &norm_main_kernel, &.{ y, nw[0], nw[1], nw[2], if (routed) rt else y, eps }, 2, .{
+            .{ .shape = &.{ n, rows, d }, .dtype = dt },
+            if (routed) .{ .shape = &.{ rows, experts }, .dtype = .float32 } else kernels.unused,
+        }, .{ d + extra, rows, 1 }, .{ tg, 1, 1 }, &.{
+            .{ "T", .{ .dtype = dt } }, .{ "TG", .{ .int = tg } }, .{ "D", .{ .int = d } }, .{ "J", .{ .int = n } }, .{ "E", .{ .int = if (routed) experts else 0 } },
+        });
+        for ([_]kernels.Load{ .step, .prompt }) |load| {
+            if (load == .prompt and rows != 512) continue;
+            const got = try kernels.normAt(&g, load, &cfg, y, nw, n, dt, if (routed) rt else null);
+            try expectClose(got[0], want[0], 0, "norm against main's");
+            if (routed) try expectClose(got[1], want[1], 0, "router scores against main's");
+        }
+    };
+}
+
+// Bar: the prep kernel on contiguous projections (every one-row decode, and a verify or batched step) writes main's
+// prep.metal bytes, every output, at 1 row (log-scaled and not), 8, 16 and 512 rows, a sliding and a global layer, f32
+// and bf16.
+test "inkling2 kernels: the prep kernel writes main's prep bytes on contiguous projections" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    var s = try Stage.init(a);
+    defer s.deinit();
+    const body = s.body;
+    const cfg = &body.cfg;
+    const kt: c_int = @intCast(cfg.sconv_kernel);
+    const width: c_int = @intCast(2 * cfg.kvDim() + 2 * cfg.hidden_size);
+    var seed: u64 = 8400;
+    for ([_]usize{ 0, 1 }) |li| for ([_]ops.Dtype{ .float32, .bfloat16 }) |dt| for ([_]c_int{ 1, 8, 16, 512 }) |rows| for ([_]f32{ 1.0, 1.25 }) |tau| {
+        if (rows > 1 and tau != 1.0) continue;
+        const L = &body.layers[li];
+        var g = ops.Graph.init(a, fx_stream);
+        defer g.deinit();
+        seed += 100;
+        const proj = try randomProjected(&g, a, seed, L, cfg, rows, dt);
+        const st = try randomRow(&g, a, seed + 60, &.{ 1, kt - 1, width }, 1.0, .float32);
+        const dynamic = L.k_conv == .dynamic;
+        const kw = if (dynamic) L.k_conv.dynamic.static else L.k_conv.static;
+        const vw = if (dynamic) L.v_conv.dynamic.static else L.v_conv.static;
+        const dyn: [2]ops.Array = proj.dyn orelse .{ proj.proj[4], proj.proj[5] };
+        const keys: c_int = if (rows == 1) 3 else 0;
+        const conv_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(if (dynamic) 2 * kt + 1 else kt + 1)));
+        const pr = try g.fromSlice(f32, &.{ cfg.qk_clip, cfg.rel_clip, cfg.rms_norm_eps, tau, conv_scale, @floatFromInt(keys) }, &.{6});
+        const ins = [_]ops.Array{ proj.proj[0], proj.proj[1], proj.proj[2], proj.proj[4], proj.proj[5], dyn[0], dyn[1], st, kw, vw, L.q_scale, L.rel_scale, L.rel_proj_rev, pr, try g.zeros(&.{1}, .int32) };
+        const dims: kernels.PrepDims = .{ .heads = @intCast(cfg.num_attention_heads), .kv_heads = @intCast(cfg.num_key_value_heads), .hd = @intCast(cfg.head_dim), .d_rel = @intCast(cfg.d_rel), .kt = kt, .keys = keys, .dynamic = dynamic };
+        const want = try kernels.prepLaunchOn(&g, &prep_main_kernel, &ins, dims);
+        const got = try kernels.prepLaunch(&g, &ins, dims, false);
+        for ([_]usize{ 0, 1, 2, 3 }) |i| try expectClose(got[i], want[i], 0, "prep against main's");
+        try expectClose(got[if (rows == 1) 4 else 5], want[if (rows == 1) 4 else 5], 0, if (rows == 1) "bias against main's" else "relative states against main's");
+    };
+}

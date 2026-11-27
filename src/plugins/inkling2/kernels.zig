@@ -97,8 +97,8 @@ const bank_rows: c_int = 1;
 const bank_groups: c_int = 8;
 
 pub var pre_kernel: Kernel = .{ .name = "msv_inkling2_pre", .ins = &.{ "HIN", "BLK", "QY", "NW0", "NW1", "NW2", "BANK", "BPART", "MQ", "PR" }, .outs = &.{ "X", "NORMED", "A", "MSGO", "BOTH" }, .source = kernelSource("plugins/inkling2/kernels/pre.metal") };
-const prep_ins = &[_][*:0]const u8{ "QP", "GP", "RP", "KP", "VP", "KDY", "VDY", "ST", "KW", "VW", "QS", "RS", "RJ", "PR", "PARENT" };
-const prep_outs = &[_][*:0]const u8{ "Q", "GATE", "K", "V", "BIAS", "REL" };
+pub const prep_ins = &[_][*:0]const u8{ "QP", "GP", "RP", "KP", "VP", "KDY", "VDY", "ST", "KW", "VW", "QS", "RS", "RJ", "PR", "PARENT" };
+pub const prep_outs = &[_][*:0]const u8{ "Q", "GATE", "K", "V", "BIAS", "REL" };
 pub var prep_kernel: Kernel = .{ .name = "msv_inkling2_prep", .ins = prep_ins, .outs = prep_outs, .source = kernelSource("plugins/inkling2/kernels/prep.metal") };
 /// `prep_kernel` taking its inputs as they are (`MLX_SERVE_INKLING2_PREP_STRIDED`): a joined projection's parts read
 /// by their strides, not copied first.
@@ -852,10 +852,15 @@ pub const PrepDims = struct { heads: c_int, kv_heads: c_int, hd: c_int, d_rel: c
 /// `prep.metal` over `ins` (`prep_ins`' order) at the rows of `ins[0]`: `prep_strided_kernel` with `strided` (the
 /// projections read as they are), else `prep_kernel`. Q, GATE, K, V, then BIAS (one row) or REL (more).
 pub fn prepLaunch(g: *Graph, ins: []const Array, d: PrepDims, strided: bool) ![6]Array {
+    return prepLaunchOn(g, if (strided) &prep_strided_kernel else &prep_kernel, ins, d);
+}
+
+/// `prepLaunch` on the kernel `k` (a source of `prep.metal`'s interface).
+pub fn prepLaunchOn(g: *Graph, k: *Kernel, ins: []const Array, d: PrepDims) ![6]Array {
     const dt = ops.dtype(ins[0]);
     const s = ops.shape(ins[0])[1];
     const wide = s > 1;
-    return launchGrid(g, if (strided) &prep_strided_kernel else &prep_kernel, ins, 6, .{
+    return launchGrid(g, k, ins, 6, .{
         .{ .shape = if (wide) &.{ 1, s, d.heads, d.hd } else &.{ 1, d.heads, 1, d.hd }, .dtype = dt },
         .{ .shape = &.{s * d.heads * d.hd}, .dtype = .float32 },
         .{ .shape = &.{ 1, d.kv_heads, s, d.hd }, .dtype = dt },

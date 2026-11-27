@@ -3,7 +3,8 @@
 // E > 0 also SCORES [S, E] f32 = the router's rows RT [E, D] f32 over X's first stream: a row's last E * 32 threads,
 // a SIMD group per expert, redo the sums as their threadgroup.
 // ROW 1 (a prompt's rows): grid (TG + the router's threads, S), one threadgroup a row's stream, each thread writing its
-// D / TG elements; ROW 0: grid (D + the router's threads, S). The same sums either way.
+// D / TG elements (at most 4: `kernels.row_elems`), kept in registers; ROW 0: grid (D + the router's threads, S), each
+// thread keeping the one element it writes. The same sums either way.
 const uint t = thread_position_in_threadgroup.x;
 const uint e = thread_position_in_grid.x;
 const uint row = thread_position_in_grid.y;
@@ -14,12 +15,15 @@ constexpr uint NSG = TG / 32;
 threadgroup float red[NSG * J];
 // The streams' folds of the SIMD groups' partial sums, each by one thread in the order every thread used to run it.
 threadgroup float fold[J];
-float ss[J], mine[J][D / TG];
+constexpr uint KEEP = ROW ? D / TG : 1;
+float ss[J], mine[J][KEEP];
 for (uint j = 0; j < J; j++) ss[j] = 0.0f;
-for (uint i = t, k = 0; i < D; i += TG, k++) for (uint j = 0; j < J; j++) {
+for (uint k = 0; k < D / TG; k++) for (uint j = 0; j < J; j++) {
+    const uint i = t + k * TG;
     const float y = Y[(j * S + row) * D + i];
     ss[j] += y * y;
-    mine[j][k] = y;
+    if (ROW) mine[j][k] = y;
+    else if (i == e) mine[j][0] = y;
 }
 for (uint j = 0; j < J; j++) {
     ss[j] = simd_sum(ss[j]);
@@ -43,7 +47,7 @@ if (e >= W) {
     return;
 }
 for (uint q = 0; q < (ROW ? D / TG : 1); q++) {
-    const uint k = ROW ? q : e / TG;
+    const uint k = ROW ? q : 0;
     const uint c = ROW ? t + q * TG : e;
     for (uint j = 0; j < J; j++) {
         const float nw = float(j == 0 ? NW0[c] : (j == 1 ? NW1[c] : NW2[c]));
