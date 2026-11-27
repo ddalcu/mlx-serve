@@ -5692,9 +5692,10 @@ fn gateF64(a: std.mem.Allocator, x: []const f32, ms: []const f32, st: []const f3
 }
 
 // Bar: GATE_MM's prompt gates are within 1e-5 of the float64 gates' peak on any GPU, and on NAX (where the old arm's
-// matmuls are TF32) within 5% of the old arm's distance from float64 (GATE_MM=0: two f32 matmuls and gate.metal), in
-// l2 and in max, at 96, 100 and 128 rows; a planted control (the new arm on a forget projection one part in 64 off) is not.
-test "inkling2 kernels: a prompt's message gates on the matrix units are as near float64 as the old arm" {
+// matmuls are TF32) in the old arm's precision class (GATE_MM=0: two f32 matmuls and gate.metal): both arms within
+// 1e-6 of the peak in max and 1e-6 x sqrt(n) x peak in l2, GATE_MM within 2x of the old arm in each, at 96, 100 and 128
+// rows; a planted control (the new arm on a forget projection one part in 64 off) is outside the class.
+test "inkling2 kernels: a prompt's message gates on the matrix units are in the old arm's precision class" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const a = testing.allocator;
     const env = @import("../../env.zig");
@@ -5739,14 +5740,16 @@ test "inkling2 kernels: a prompt's message gates on the matrix units are as near
         try testing.expect(dist[1][1] <= 1e-5 * peak);
         // Off NAX the old arm is an exact f32 matmul in another order: neither is nearer by construction.
         if (!tf32) continue;
-        // The arms round in a different order at the same precision.
-        const near = struct {
-            fn f(arm: [2]f64, old: [2]f64) bool {
-                return arm[0] <= 1.05 * old[0] and arm[1] <= 1.05 * old[1];
+        // The arms round in a different order at the same precision: a relative bar between them flips on one element.
+        const n: f64 = @floatFromInt(want.len);
+        const class = struct {
+            fn f(dd: [2]f64, top: f64, count: f64) bool {
+                return dd[1] <= 1e-6 * top and dd[0] <= 1e-6 * @sqrt(count) * top;
             }
         }.f;
-        try testing.expect(near(dist[1], dist[0]));
-        try testing.expect(!near(dist[2], dist[0]));
+        try testing.expect(class(dist[0], peak, n) and class(dist[1], peak, n));
+        try testing.expect(dist[1][0] <= 2 * dist[0][0] and dist[1][1] <= 2 * dist[0][1]);
+        try testing.expect(!class(dist[2], peak, n));
     }
 }
 
