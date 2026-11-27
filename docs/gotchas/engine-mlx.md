@@ -1735,8 +1735,10 @@ host to drop the rejected ones; the host had moved to "the plugin commits throug
 the kept rows) and only copied the round's position into `cache.step` and `moe_seq_offset`. `CacheOps` has no truncate,
 and nothing told the plugin which rule held. Fix: one owner, `settleNativeRound`, ends every greedy and sampled round:
 the position must be the start plus the tokens committed, no layer may hold fewer rows, the rows past it are dropped,
-and both counters follow. The rule is on `NativeDrafter`; `Forward.settles_round` says the host keeps it. Guards: `plugin
-native drafter: a drafter on the engine's cache verifies several rows and the rejected ones leave the cache`, `... the
-cache a drafted request leaves restores to the plain stream`, `... a sampled round's finish leaves the committed rows
-only`, `... a round that appends less than it commits fails`, `plugin driver: a native round that reports a position
-other than its start plus its tokens fails`.
+and both counters follow. Group rounds (`step_group`, `verify_group` and `finish_group`) settle each slot through the
+same step. The rule is on `NativeDrafter`; `Forward.settles_round` says the host keeps it. Guards: `plugin native
+drafter: a drafter on the engine's cache verifies several rows and the rejected ones leave the cache`, `... the cache a
+drafted request leaves restores to the plain stream`, `... a sampled round's finish leaves the committed rows only`,
+`... a round that appends less than it commits fails`, `... a fused group round leaves each slot's layers and counters
+at its round's position`, `... a split group round leaves each slot's layers and counters at its round's position`,
+`plugin driver: a native round that reports a position other than its start plus its tokens fails`.

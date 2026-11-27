@@ -4,7 +4,8 @@
 //! leaves its last token in the model's state: the next round publishes it and never feeds it to the drafter again.
 //! A second test drafter verifies several rows on the slot's own cache (`Forward.caches`) and leaves the rejected ones
 //! there: the engine's settle drops them (`NativeDrafter`'s rows rule), so every layer holds the committed positions
-//! after each round, on every tick, and in what the request leaves for the prefix cache. A third breaks the rule.
+//! after each round, on every tick, and in what the request leaves for the prefix cache; a group round of two slots
+//! settles each the same way. A third breaks the rule.
 
 const std = @import("std");
 const abi = @import("../../../abi/plugin.zig");
@@ -203,6 +204,44 @@ const sampled_hooks: abi.SpecHooks = .{ .native_drafter = &sampled, .trunk_weigh
 const sampled_table: abi.ModelTable = blk: {
     var t = llama.table;
     t.spec = &sampled_hooks;
+    break :blk t;
+};
+
+/// What a group drafter saw and left open: whether the host settles its rounds, and where each slot's verify started.
+var group_seen: struct { settles: bool = false, p0: [2]u64 = .{ 0, 0 } } = .{};
+
+/// `step_group`: each lane's greedy round as `dStep` runs it, every verified row left in that slot's cache.
+fn gStepGroup(m: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
+    group_seen.settles = true;
+    for (fs[0..n], outs[0..n]) |*f, *out| {
+        group_seen.settles = group_seen.settles and f.settles_round;
+        draftingRound(m, f, out) catch return abi.Verdict.refuse(.failed, "test group round");
+    }
+    return .ok;
+}
+
+/// `verify_group`: each lane's block verified as `sVerify` does, every row appended to that slot's cache.
+fn gVerifyGroup(m: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
+    group_seen.settles = true;
+    for (fs[0..n], outs[0..n], 0..) |*f, *out, k| {
+        group_seen.settles = group_seen.settles and f.settles_round;
+        const v = sVerify(m, f, out);
+        if (!v.isOk()) return v;
+        group_seen.p0[k] = open_verify.p0;
+    }
+    return .ok;
+}
+
+fn gFinishGroup(_: *anyopaque, _: [*]const u32, accepted: [*]const u32, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
+    for (accepted[0..n], outs[0..n], group_seen.p0[0..n]) |a, *out, p0| out.round = .{ .position = p0 + 1 + a };
+    return .ok;
+}
+
+const grouped: abi.NativeDrafter = .{ .step = &dStep, .verify = &sVerify, .finish = &sFinish, .verify_group = &gVerifyGroup, .finish_group = &gFinishGroup, .step_group = &gStepGroup };
+const grouped_hooks: abi.SpecHooks = .{ .native_drafter = &grouped, .trunk_weight = llama.table.spec.?.trunk_weight };
+const grouped_table: abi.ModelTable = blk: {
+    var t = llama.table;
+    t.spec = &grouped_hooks;
     break :blk t;
 };
 
@@ -504,6 +543,83 @@ test "plugin native drafter: a round that appends less than it commits fails" {
     _ = try g.adopt(try b.xfm.forwardWith(&s.ctx, try fixture.tokens(&g, &.{ 3, 7, 1 })));
     try testing.expectError(error.PluginForwardFailed, driver.nativeRound(&b.xfm, &s.ctx, 12, .{ .cap = 4 }));
     try testing.expectEqual(@as(usize, 3), s.kv.step);
+}
+
+/// Two slots of `b`'s model at the end of the same prompt, for a group round.
+fn groupSlots(b: *proof.Served, s: *[2]proof.Slot) !void {
+    const prompt = [_]i32{ 3, 7, 1, 12, 30, 5 };
+    var g = ops.Graph.init(testing.allocator, b.xfm.s);
+    defer g.deinit();
+    for (s) |*x| _ = try g.adopt(try b.xfm.forwardWith(&x.ctx, try fixture.tokens(&g, &prompt)));
+}
+
+/// The plain stream after the prompt, and `b`'s model served by the group drafter.
+fn groupModel(b: *proof.Served, want: []u32) !void {
+    try decode(&b.xfm, false, false, want.len, &.{}, want);
+    oracle = .{ .want = want, .prompt_len = 6 };
+    b.xfm.plugin.?.table = &grouped_table;
+}
+
+// Bar: a fused group round (`step_group`), one greedy slot and one sampled, settles each slot as a one-slot round does:
+// the drafter leaves every verified row in each slot's cache, and after the round each slot's layers hold its round's
+// position and both counters equal it.
+test "plugin native drafter: a fused group round leaves each slot's layers and counters at its round's position" {
+    var b: proof.Served = undefined;
+    try b.open(.{ .quantized = true }, 0x9a7e);
+    defer b.close();
+    var want: [8]u32 = undefined;
+    try groupModel(&b, &want);
+    defer oracle = .{};
+    var s: [2]proof.Slot = undefined;
+    try s[0].init(b.layers);
+    defer s[0].deinit();
+    try s[1].init(b.layers);
+    defer s[1].deinit();
+    try groupSlots(&b, &s);
+    const ctxs = [_]*ForwardCtx{ &s[0].ctx, &s[1].ctx };
+    // Three drafts each, the second wrong: the greedy slot keeps one, the sampled one (cap 0) none.
+    const asks = [_]driver.RoundAsk{ .{ .cap = 4 }, .{ .cap = 0, .law = .{ .temperature = 1.0, .seed = 7 } } };
+    var out: [2]abi.Round = undefined;
+    try driver.nativeStepGroup(&b.xfm, &ctxs, &.{ want[0], want[0] }, &asks, &out);
+    for (&s, out, [_]u64{ 6 + 2, 6 + 1 }) |*x, r, at| {
+        try testing.expectEqual(@as(u32, 4), r.rows);
+        try testing.expectEqual(at, r.position);
+        try expectSettled(&x.ctx);
+        try testing.expectEqual(@as(usize, at), x.kv.step);
+    }
+    try testing.expect(group_seen.settles);
+}
+
+// Bar: a split group round (`verify_group`, the engine's accepts, `finish_group`), one greedy slot and one sampled,
+// settles each slot from where its verify started: each slot's layers hold its round's position and both counters
+// equal it, though the verify appended every row.
+test "plugin native drafter: a split group round leaves each slot's layers and counters at its round's position" {
+    var b: proof.Served = undefined;
+    try b.open(.{ .quantized = true }, 0x9a7e);
+    defer b.close();
+    var want: [8]u32 = undefined;
+    try groupModel(&b, &want);
+    defer oracle = .{};
+    var s: [2]proof.Slot = undefined;
+    try s[0].init(b.layers);
+    defer s[0].deinit();
+    try s[1].init(b.layers);
+    defer s[1].deinit();
+    try groupSlots(&b, &s);
+    const ctxs = [_]*ForwardCtx{ &s[0].ctx, &s[1].ctx };
+    open_verify = .{ .drafts = 3 };
+    const asks = [_]driver.RoundAsk{ .{ .cap = 4 }, .{ .cap = 4, .law = .{ .temperature = 1.0, .seed = 7 } } };
+    var v: [2]driver.Verified = undefined;
+    try driver.nativeVerifyGroup(&b.xfm, &ctxs, &.{ want[0], want[0] }, &asks, &v);
+    for (v) |x| _ = mlx.mlx_array_free(x.logits);
+    // The verify appended `t1` and three drafts to each slot.
+    for (&s) |*x| try testing.expectEqual(@as(usize, 6 + 4), x.kv.step);
+    try driver.nativeFinishGroup(&b.xfm, &ctxs, &.{ 1, 0 });
+    for (&s, [_]usize{ 6 + 2, 6 + 1 }) |*x, at| {
+        try expectSettled(&x.ctx);
+        try testing.expectEqual(at, x.kv.step);
+    }
+    try testing.expect(group_seen.settles);
 }
 
 /// A greedy request of `out.len` tokens of DSpark rounds under the policy init gives `x`'s drafter; the plain ticks it ran.
