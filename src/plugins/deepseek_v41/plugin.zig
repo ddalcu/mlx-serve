@@ -301,6 +301,8 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     const pair: ?dsv41.Pair = if (ctx.pair_remote.count > 0) .{ .lo = ctx.pair_remote.first, .hi = ctx.pair_remote.first + ctx.pair_remote.count, .worker = false } else null;
     m.s = s;
     m.caps = ctx.parsed.caps;
+    // The prompt pass parks its wide layers' buffers in MLX's pool through the host, never by setting its limit.
+    @import("prompt/transient_keep.zig").bind(ctx.host);
     // The weights the pack stores in an outside quant plugin's format load and run through it.
     const quant = try outside.Format.open(gpa, ctx.dir, ctx.model_dir.slice(), m.weights.source(), s, ctx.host);
     defer if (quant) |q| q.close();

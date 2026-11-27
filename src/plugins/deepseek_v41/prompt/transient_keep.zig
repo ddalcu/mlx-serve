@@ -41,7 +41,18 @@ pub const max_kept = 4;
 const State = struct {
     kept: [max_kept]A = undefined,
     n_kept: usize = 0,
+    /// The host's buffer pool (`Host.pool`), bound at the load: the plugin never sets MLX's pool limit itself.
+    pool: ?@import("../../../sdk/host.zig").Host.Pool = null,
 };
+
+/// Binds the host's pool hook from the load's host table (null outside a server: kept buffers are then freed as any).
+pub fn bind(host: ?*const anyopaque) void {
+    const h = @import("../../../sdk/host.zig").Host.of(host) catch {
+        ps().pool = null;
+        return;
+    };
+    ps().pool = h.pool();
+}
 pub const shared_state = @import("../../../sdk/util/shared.zig").Shared(State, "dsv41_transient_keep", .{});
 pub inline fn ps() *State {
     return shared_state.get();
@@ -79,21 +90,21 @@ pub fn layerEnd(xs: []const A, keep: bool) void {
     }
 }
 
-/// The next wide layer's start: the kept buffers to MLX's cache (the limit lifted while they are freed, then put back),
-/// for this layer's arrays of their sizes.
+/// The next wide layer's start: the kept buffers to MLX's cache past its limit, through the host's pool hook (a keep:
+/// their bytes stay this prompt's working set), for this layer's arrays of their sizes. `wq_b`'s heads (the largest,
+/// kept first) are freed last: the newest in the cache, the last a trim would take. Without the hook (no host) they are
+/// freed as any array.
 pub fn release() void {
     if (ps().n_kept == 0) return;
-    var prev: usize = 0;
-    const lifted = mlx.mlx_set_cache_limit(&prev, std.math.maxInt(usize)) == 0;
-    // `wq_b`'s heads (the largest, kept first) freed last: the newest in the cache, the last a trim would take.
-    var i = ps().n_kept;
-    while (i > 0) {
-        i -= 1;
-        _ = mlx.mlx_array_free(ps().kept[i]);
-    }
-    if (lifted) {
-        var tmp: usize = 0;
-        _ = mlx.mlx_set_cache_limit(&tmp, prev);
+    const kept = ps().kept[0..ps().n_kept];
+    if (ps().pool) |p| {
+        p.keep(@ptrCast(kept));
+    } else {
+        var i = kept.len;
+        while (i > 0) {
+            i -= 1;
+            _ = mlx.mlx_array_free(kept[i]);
+        }
     }
     ps().n_kept = 0;
 }

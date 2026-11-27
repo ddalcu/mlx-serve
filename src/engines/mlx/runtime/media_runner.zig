@@ -127,14 +127,12 @@ pub fn runGenRequests(sch: *Scheduler, reqs: []*GenRequest) void {
         const total = status.getTotalMemBytes();
         break :blk total > 0 and total <= 17 * 1024 * 1024 * 1024;
     };
-    var prev_cache_limit: usize = 0;
+    const pool_state = @import("../../../mlx/state.zig");
+    var prev_cache_limit: u64 = 0;
     if (small_ram) {
-        const cap: usize = 1024 * 1024 * 1024;
-        _ = mlx.mlx_set_cache_limit(&prev_cache_limit, cap);
-        if (prev_cache_limit < cap) {
-            var tmp: usize = 0;
-            _ = mlx.mlx_set_cache_limit(&tmp, prev_cache_limit);
-        }
+        const cap: u64 = 1024 * 1024 * 1024;
+        prev_cache_limit = pool_state.setPoolLimit(cap);
+        if (prev_cache_limit < cap) _ = pool_state.setPoolLimit(prev_cache_limit);
     }
     var prev_mem_limit: usize = 0;
     // The media record's claim bounds MLX on CUDA.
@@ -145,10 +143,7 @@ pub fn runGenRequests(sch: *Scheduler, reqs: []*GenRequest) void {
         var tmp: usize = 0;
         _ = mlx.mlx_set_memory_limit(&tmp, prev_mem_limit);
     }
-    if (small_ram) {
-        var tmp: usize = 0;
-        _ = mlx.mlx_set_cache_limit(&tmp, prev_cache_limit);
-    }
+    if (small_ram) _ = pool_state.setPoolLimit(prev_cache_limit);
     req.model.gen_busy = false;
     // Return the generation's transients to the OS. MLX parks freed buffers
     // in its allocator cache (RSS stays), and unlike chat decode (which

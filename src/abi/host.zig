@@ -95,7 +95,23 @@ pub const Host = extern struct {
     /// holds no quant table, so its loads ask here (`outside.Format.open`). Read it through `quantClaimantOf`, which
     /// also answers null for a host older than this field. Any thread.
     quant_claimant: ?*const fn (ctx: ?*anyopaque, block_json: Str, config_json: Str) callconv(.c) ?*const quant.QuantTable = null,
+
+    /// MLX's buffer pool, whose limit only the host sets (a plugin never calls `mlx_set_cache_limit`). `.raise`: the
+    /// limit becomes at least `bytes` (inside the claim of the job or slot that asks) and `prev` receives the limit to
+    /// put back; `.restore`: the limit becomes `bytes` (the `prev` a raise gave). `.keep`: frees the `n` arrays `xs` into
+    /// the pool even past its limit, so the next forward of their sizes reuses their buffers; their bytes stay the
+    /// caller's prompt class. Read it through `poolOf`, which answers null for a host older than this field. GPU thread.
+    pool: ?*const fn (ctx: ?*anyopaque, op: PoolOp, bytes: u64, xs: [*]const Array, n: usize, prev: *u64) callconv(.c) void = null,
 };
+
+/// What a plugin asks of MLX's buffer pool (`Host.pool`).
+pub const PoolOp = enum(u8) { raise, restore, keep };
+
+/// `h.pool`, or null where the host has none or predates it (its `size` ends before the field).
+pub fn poolOf(h: *const Host) @FieldType(Host, "pool") {
+    if (h.size < @offsetOf(Host, "pool") + @sizeOf(@FieldType(Host, "pool"))) return null;
+    return h.pool;
+}
 
 /// `h.quant_claimant`, or null where the host has none or predates it (its `size` ends before the field).
 pub fn quantClaimantOf(h: *const Host) ?*const fn (ctx: ?*anyopaque, block_json: Str, config_json: Str) callconv(.c) ?*const quant.QuantTable {
@@ -337,10 +353,10 @@ test "abi host: the table layouts are pinned (size first, offsets fixed, growth 
         .{ "latch_pending", 64 },    .{ "latch_check", 72 },     .{ "latch_drop_unless", 80 },
         .{ "gpu_context_lost", 88 }, .{ "kernel", 96 },          .{ "lever", 104 },
         .{ "counter", 112 },         .{ "memory_ceiling", 120 }, .{ "gpu", 128 },
-        .{ "ane", 136 },             .{ "quant_claimant", 144 },
+        .{ "ane", 136 },             .{ "quant_claimant", 144 }, .{ "pool", 152 },
     };
     inline for (host_fields) |f| try t.expectEqual(f[1], @offsetOf(Host, f[0]));
-    try t.expectEqual(@as(usize, 152), @sizeOf(Host));
+    try t.expectEqual(@as(usize, 160), @sizeOf(Host));
     try t.expectEqual(host_fields.len, @typeInfo(Host).@"struct".field_names.len);
 
     const gpu_fields = [_]struct { []const u8, usize }{

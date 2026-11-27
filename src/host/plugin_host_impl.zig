@@ -48,6 +48,7 @@ pub const Builtin = struct {
             .gpu = &gpu_table,
             .ane = @import("plugin_ane.zig").table(),
             .quant_claimant = quantClaimant,
+            .pool = pool,
         } };
     }
 
@@ -234,6 +235,22 @@ fn counter(ctx: ?*anyopaque, name: abi.Str) callconv(.c) ?*u64 {
         if (T == metrics.Counter and std.mem.eql(u8, f, name.slice())) return &@field(m, f).value.raw;
     }
     return null;
+}
+
+/// `Host.pool`: the engine's one pool-limit setter (`mlx/state.zig`).
+fn pool(_: ?*anyopaque, op: abi.PoolOp, bytes: u64, xs: [*]const abi.Array, n: usize, prev: *u64) callconv(.c) void {
+    const state = @import("../mlx/state.zig");
+    switch (op) {
+        .raise => {
+            const r = state.raisePool(bytes);
+            prev.* = if (r.raised) r.prev else state.poolLimit();
+        },
+        .restore => _ = state.setPoolLimit(bytes),
+        .keep => {
+            const arrs: [*]const mlx.mlx_array = @ptrCast(xs);
+            state.keepInPool(arrs[0..n]);
+        },
+    }
 }
 
 fn memoryCeiling(ctx: ?*anyopaque) callconv(.c) u64 {

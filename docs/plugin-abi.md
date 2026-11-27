@@ -859,6 +859,7 @@ A plugin's opaque per-slot state beside the KV cache, under the RAM prefix cache
 | `export_arrays` | `*const fn (m: *anyopaque, snap: Handle, out: *AuxExport) callconv(.c) Verdict` |  | Exports used rows, not spare capacity, into caller-owned storage; insufficient capacity is named. |
 | `import_arrays` | `*const fn (m: *anyopaque, ids: Span(u32), header: Str, arrays: Span(AuxTensor), out: *Handle) callconv(.c) Verdict` |  | Borrows all inputs; validates every name/shape/dtype before allocating destination state. Success returns an evaluated, independent snapshot with growth headroom; failure frees partial state and leaves out null. |
 | `restore_peak` | `?*const fn (m: *anyopaque, snap: Handle, len: u64) callconv(.c) u64` | `null` | Allocation-free: the most bytes a restore of `snap` at `len` allocates at once, a cut's `slice` and `restore_at` together, before the old state is released. Null (or a table that predates it, read through `restorePeak`) = the engine claims `2 x bytes(snap)`. |
+| `slot_arrays` | `?*const fn (m: *anyopaque, slot: u32, at: u32, out: [*]Array, cap: u32) callconv(.c) u32` | `null` | Allocation-free: the arrays the model keeps for `slot` beside the engine's caches (its own KV, state, drafter state), from the `at`-th, at most `cap` into `out` (borrowed); returns how many it wrote. The engine moves their buffers into the slot's account after each forward, so a model that keeps per-slot memory lists every such array here or allocates it in `reserve` (a list shorter than `cap` ends it). Null (or an older table) = none. |
 
 ### `CacheHooks` (extern struct)
 
@@ -1553,6 +1554,21 @@ One custom kernel as mlx-c's `mlx_fast_{metal,cuda}_kernel_new` takes it. The ca
 | `gpu` | `*const HostGpu` |  |  |
 | `ane` | `?*const HostAne` | `null` | The Neural Engine; read it through `aneOf`, which also answers null for a host older than this field. |
 | `quant_claimant` | `?*const fn (ctx: ?*anyopaque, block_json: Str, config_json: Str) callconv(.c) ?*const quant.QuantTable` | `null` | The outside quant table the host loaded that claims a pack's quantization block `block_json` of `config_json`: the highest claim; null when none claims or two tie (the host logs a tie by name). A model plugin's own dylib holds no quant table, so its loads ask here (`outside.Format.open`). Read it through `quantClaimantOf`, which also answers null for a host older than this field. Any thread. |
+| `pool` | `?*const fn (ctx: ?*anyopaque, op: PoolOp, bytes: u64, xs: [*]const Array, n: usize, prev: *u64) callconv(.c) void` | `null` | MLX's buffer pool, whose limit only the host sets (a plugin never calls `mlx_set_cache_limit`). `.raise`: the limit becomes at least `bytes` (inside the claim of the job or slot that asks) and `prev` receives the limit to put back; `.restore`: the limit becomes `bytes` (the `prev` a raise gave). `.keep`: frees the `n` arrays `xs` into the pool even past its limit, so the next forward of their sizes reuses their buffers; their bytes stay the caller's prompt class. Read it through `poolOf`, which answers null for a host older than this field. GPU thread. |
+
+### `PoolOp` (enum(u8))
+
+What a plugin asks of MLX's buffer pool (`Host.pool`).
+
+| Member | Value | |
+|---|---|---|
+| `raise` | |  |
+| `restore` | |  |
+| `keep` | |  |
+
+### `poolOf(h: *const Host) @FieldType(Host, "pool")`
+
+`h.pool`, or null where the host has none or predates it (its `size` ends before the field).
 
 ### `quantClaimantOf(h: *const Host) ?*const fn (ctx: ?*anyopaque, block_json: Str, config_json: Str) callconv(.c) ?*const quant.QuantTable`
 

@@ -125,8 +125,7 @@ fn run(models_dir: []const u8, host: []const u8, port: u16, ctx_size: u32, max_r
     // the post-generation clear in the scheduler only helps between requests.
     // 384 MB keeps step-to-step buffer reuse (the perf win) while returning
     // everything else to the OS as it frees.
-    var old_cache_limit: usize = 0;
-    _ = mlx.mlx_set_cache_limit(&old_cache_limit, 384 * 1024 * 1024);
+    const old_cache_limit = @import("mlx/state.zig").setPoolLimit(384 * 1024 * 1024);
     log.info("[ios] mlx cache limit: 384 MB (was {d} MB)\n", .{old_cache_limit / (1024 * 1024)});
 
     // Discover models under the app's models root (empty/missing dir → none;
