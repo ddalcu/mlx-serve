@@ -3,6 +3,12 @@
 //! those exports (`sdk/util/shared.zig`). A new `Shared` goes on this list.
 
 comptime {
+    _ = @import("host/media_jobs/gen.zig").media_leased;
+    _ = @import("sdk/bill/alloc.zig").backend_shared;
+    _ = @import("sdk/media/job_hooks.zig").job_headroom;
+    _ = @import("sdk/media/job_hooks.zig").job_claim;
+    _ = @import("sdk/quant/bank_hooks.zig").room;
+    _ = @import("sdk/quant/bank_hooks.zig").claim;
     _ = @import("sdk/util/err_name.zig").last_tls;
     _ = @import("sdk/weights/streamed/expert.zig").expertState_shared;
     _ = @import("host/plugins/loader.zig").process;
