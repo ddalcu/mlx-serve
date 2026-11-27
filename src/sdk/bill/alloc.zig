@@ -26,7 +26,7 @@ pub fn mlxAllocBytes(n: u64) u64 {
 /// device at start (`setBackend`), so prices and the recorder's sized bytes agree there.
 pub const Backend = enum(u8) { metal, cuda };
 
-const backend_shared = @import("../util/shared.zig").Shared(struct { b: Backend = .metal }, "mlx_alloc_backend", .{});
+pub const backend_shared = @import("../util/shared.zig").Shared(struct { b: Backend = .metal }, "mlx_alloc_backend", .{});
 
 pub fn backend() Backend {
     if (comptime @import("builtin").os.tag.isDarwin()) return .metal;

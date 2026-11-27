@@ -49,7 +49,7 @@ src/plugins/deepseek_v41/deepseek_v41.zig	extendChunk	getAvailableMemBytes	plugi
 src/plugins/qwen4_exp/ple_gpu.zig	load	maxRecommendedWorkingSet	plugin: an unpriced load-time placement from the static working set
 src/plugins/qwen4_exp/trunk_load.zig	load	mlx_get_active_memory	report-only: a load log
 src/sdk/quant/outside_model.zig	roomBudget	getAvailableMemBytes	engine-owned: host RAM for an outside model bank, which no record reserves
-src/sdk/quant/outside_model.zig	openBank	getAvailableMemBytes	engine-owned: host RAM for an outside model bank, which no record reserves
+src/sdk/quant/outside_model.zig	openBankFilled	getAvailableMemBytes	engine-owned: host RAM for an outside model bank, which no record reserves
 src/sdk/util/system.zig	getTotalMemBytes	maxRecommendedWorkingSet	engine-owned: the machine total
 src/sdk/util/system.zig	returnedNotShown	mlx_get_active_memory	report-only: the status free-RAM line
 src/sdk/util/system.zig	returnedNotShown	mlx_get_cache_memory	report-only: the status free-RAM line
