@@ -1622,7 +1622,7 @@ const At = struct {
     /// their rows, a looped layer's gates and message queries stacked under the layer.
     oq: bool = false,
     /// The dense attention projections, dynamic-conv projections, embedding and head as 8-bit affine at load
-    /// (default; `MLX_SERVE_INKLING2_TRUNK_Q8=0` keeps them dense): MLX's quantize at group 64, the values
+    /// (`MLX_SERVE_INKLING2_TRUNK_Q8=1`, opt-in; unset keeps them dense): MLX's quantize at group 64, the values
     /// `tests/convert_inkling2.py --bits 8` stores.
     q8: bool = false,
 
