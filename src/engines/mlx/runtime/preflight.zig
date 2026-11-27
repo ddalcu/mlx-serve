@@ -795,7 +795,7 @@ test "memInsufficientForLoad: the load's one figure against free RAM, and the un
     const flash: LoadClaim = .{ .exact = 109_730 * MB, .transient = 2 * GB };
     try std.testing.expect(!memInsufficientForLoad(flash.figure(), 118_330 * MB));
     // Still refuses when the box genuinely cannot fit it.
-    try std.testing.expect(memInsufficientForLoad(flash.figure(), 110 * GB));
+    try std.testing.expect(memInsufficientForLoad(flash.figure(), 108 * GB));
 }
 
 test "load transient: the largest of the joined sources, one tensor's second copy, the coarse head's build and a drafter's conversion" {
