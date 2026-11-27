@@ -4572,11 +4572,16 @@ fn distances(got: []const f32, want: []const f64) [2]f64 {
 /// The float64 relative read: q `[S, H, 128]`, k, v `[HKV, keys, 128]`, the states `[S, H, 16]` times the projection
 /// `[16, R]` as the bias below R, the sinks `[S, H]`, the rows the last S of the keys under `window` (0: none).
 fn readF64(a: std.mem.Allocator, q: []const f32, k: []const f32, v: []const f32, st: []const f32, p: []const f32, sinks: []const f32, rows: usize, heads: usize, kvh: usize, keys: usize, r: usize, window: usize, scale: f64) ![]f64 {
-    const out = try a.alloc(f64, rows * heads * 128);
+    return readF64Rows(a, q, k, v, st, p, sinks, rows, heads, kvh, keys, r, window, scale, 0, rows);
+}
+
+/// `readF64` of rows `from .. to` only: `[to - from, H, 128]`.
+fn readF64Rows(a: std.mem.Allocator, q: []const f32, k: []const f32, v: []const f32, st: []const f32, p: []const f32, sinks: []const f32, rows: usize, heads: usize, kvh: usize, keys: usize, r: usize, window: usize, scale: f64, from: usize, to: usize) ![]f64 {
+    const out = try a.alloc(f64, (to - from) * heads * 128);
     const logit = try a.alloc(f64, keys);
     defer a.free(logit);
     const off = keys - rows;
-    for (0..rows) |i| for (0..heads) |h| {
+    for (from..to) |i| for (0..heads) |h| {
         const kh = h / (heads / kvh);
         const qi = q[(i * heads + h) * 128 ..][0..128];
         const si = st[(i * heads + h) * 16 ..][0..16];
@@ -4596,7 +4601,7 @@ fn readF64(a: std.mem.Allocator, q: []const f32, k: []const f32, v: []const f32,
             mx = @max(mx, logit[c]);
         }
         var den: f64 = @exp(@as(f64, sinks[i * heads + h]) - mx);
-        const o = out[(i * heads + h) * 128 ..][0..128];
+        const o = out[((i - from) * heads + h) * 128 ..][0..128];
         @memset(o, 0);
         for (0..keys) |c| {
             if (logit[c] == -std.math.inf(f64)) continue;
@@ -5640,4 +5645,156 @@ test "inkling2 kernels: the prep kernel writes main's prep bytes on contiguous p
         for ([_]usize{ 0, 1, 2, 3 }) |i| try expectClose(got[i], want[i], 0, "prep against main's");
         try expectClose(got[if (rows == 1) 4 else 5], want[if (rows == 1) 4 else 5], 0, if (rows == 1) "bias against main's" else "relative states against main's");
     };
+}
+
+/// l2 and max distance of the rows `from .. to` of `got` (`[S, H, 128]` values) from `want` (those rows in float64).
+fn rowDistances(got: []const f32, want: []const f64, from: usize, to: usize, heads: usize) [2]f64 {
+    return distances(got[from * heads * 128 .. to * heads * 128], want);
+}
+
+fn joinDistances(x: [2]f64, y: [2]f64) [2]f64 {
+    return .{ @sqrt(x[0] * x[0] + y[0] * y[0]), @max(x[1], y[1]) };
+}
+
+// Bar: NAX_PREFILL's read as served (its in-read bias) is no farther from the float64 read than main's relattn_nax read,
+// in l2 and in max, at the release's shapes (24 heads over 8, R 1,024): sliding 1,024 and global, 100 and 128 rows
+// behind 1,100 keys, and a global read of 128 rows at 16,384 keys (its first and last 16 rows against float64); a
+// planted control (main's read on states one part in 64 off) is farther. The projected bias (BIAS_IN_ATTN=0, rounded to
+// bf16 before the read, where main's is f32) is printed beside them.
+test "inkling2 kernels: the tensor-unit prompt read is no farther from float64 than main's relattn_nax" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    fx_stream = mlx.gpuStream();
+    const ov = @import("../../env.zig").override(.MLX_SERVE_INKLING2_NAX_PREFILL, "1");
+    defer ov.restore();
+    const H = 24;
+    const HKV = 8;
+    const R = 1024;
+    const scale = 1.0 / @sqrt(128.0);
+    const Case = struct { window: c_int, rows: c_int, keys: c_int };
+    const cases = [_]Case{
+        .{ .window = 1024, .rows = 128, .keys = 1024 + 128 - 1 }, .{ .window = 1024, .rows = 100, .keys = 1024 + 100 - 1 },
+        .{ .window = 0, .rows = 128, .keys = 1100 + 128 },        .{ .window = 0, .rows = 100, .keys = 1100 + 100 },
+        .{ .window = 0, .rows = 128, .keys = 16384 },
+    };
+    var seed: u64 = 19000;
+    for (cases) |c| {
+        var g = ops.Graph.init(a, fx_stream);
+        defer g.deinit();
+        seed += 10;
+        const rows = c.rows;
+        const keys = c.keys;
+        const q_rows = try randomRow(&g, a, seed, &.{ 1, rows, H, 128 }, 0.6, .bfloat16);
+        const q = try g.transpose(q_rows, &.{ 0, 2, 1, 3 });
+        const st = try randomRow(&g, a, seed + 1, &.{ 1, rows, H, 16 }, 2.0, .bfloat16);
+        const proj = try randomRow(&g, a, seed + 5, &.{ 16, R }, 1.0, .bfloat16);
+        const sinks = try randomRow(&g, a, seed + 2, &.{ 1, rows, H }, 1.0, .float32);
+        const k = try randomRow(&g, a, seed + 3, &.{ 1, HKV, keys, 128 }, 0.6, .bfloat16);
+        const v = try randomRow(&g, a, seed + 4, &.{ 1, HKV, keys, 128 }, 1.0, .bfloat16);
+        const rproj = try g.contiguous(try g.transpose(proj, &.{ 1, 0 }));
+        const old = try kernels.naxRead(&g, q, k, v, try g.contiguous(st), rproj, sinks, c.window);
+        const off_st = try g.astype(try g.mul(try g.astype(st, .float32), try g.scalar(1.0 + 1.0 / 64.0, .float32)), .bfloat16);
+        const control = try kernels.naxRead(&g, q, k, v, try g.contiguous(off_st), rproj, sinks, c.window);
+        const projected = (try kernels.relativeNaxTiles(&g, H, HKV, q, k, v, try g.matmul(st, proj), sinks, c.window, rows, keys, R, scale)) orelse return error.TestUnexpectedResult;
+        const relp = try g.contiguous(try g.concat(&.{ try g.zeros(&.{ 16, kernels.relp_before }, .bfloat16), proj, try g.zeros(&.{ 16, 64 }, .bfloat16) }, 1));
+        const inread = (try kernels.relativeNaxStates(&g, H, HKV, q, k, v, st, relp, sinks, c.window, rows, keys, R, scale)) orelse return error.TestUnexpectedResult;
+        const hq = try hostValues(a, &g, q_rows);
+        defer a.free(hq);
+        const hk = try hostValues(a, &g, k);
+        defer a.free(hk);
+        const hv = try hostValues(a, &g, v);
+        defer a.free(hv);
+        const hs = try hostValues(a, &g, st);
+        defer a.free(hs);
+        const hp = try hostValues(a, &g, proj);
+        defer a.free(hp);
+        const hsk = try hostValues(a, &g, sinks);
+        defer a.free(hsk);
+        const n: usize = @intCast(rows);
+        // The long read's float64 rows are its first and last 16: the rest cost minutes on the CPU.
+        const spans: [2][2]usize = if (keys > 4096) .{ .{ 0, 16 }, .{ n - 16, n } } else .{ .{ 0, n }, .{ n, n } };
+        var want: [2][]f64 = undefined;
+        for (&want, spans) |*w, sp| w.* = try readF64Rows(a, hq, hk, hv, hs, hp, hsk, n, H, HKV, @intCast(keys), R, @intCast(c.window), scale, sp[0], sp[1]);
+        defer for (want) |w| a.free(w);
+        var dist: [4][2]f64 = undefined;
+        for ([_]ops.Array{ old, inread, projected, control }, 0..) |x, i| {
+            const hx = try hostValues(a, &g, x);
+            defer a.free(hx);
+            dist[i] = joinDistances(rowDistances(hx, want[0], spans[0][0], spans[0][1], H), rowDistances(hx, want[1], spans[1][0], spans[1][1], H));
+        }
+        std.debug.print("[inkling2 kernels] prompt read, window {d}, {d} rows, {d} keys: l2 / max from float64: main {e:.4} / {e:.4}, in-read {e:.4} / {e:.4}, projected {e:.4} / {e:.4}, planted control {e:.4} / {e:.4}\n", .{ c.window, rows, keys, dist[0][0], dist[0][1], dist[1][0], dist[1][1], dist[2][0], dist[2][1], dist[3][0], dist[3][1] });
+        try testing.expect(dist[1][0] <= dist[0][0] and dist[1][1] <= dist[0][1]);
+        try testing.expect(!(dist[3][0] <= dist[0][0] and dist[3][1] <= dist[0][1]));
+    }
+}
+
+/// The float64 message gates: `(1 - tanh(F st)) a + tanh(G st) ms` over `n` gates of `rows` rows, `d` wide, `rank` deep.
+fn gateF64(a: std.mem.Allocator, x: []const f32, ms: []const f32, st: []const f32, f: []const f32, gm: []const f32, n: usize, rows: usize, d: usize, rank: usize) ![]f64 {
+    const out = try a.alloc(f64, n * rows * d);
+    for (0..n) |j| for (0..rows) |r| for (0..d) |c| {
+        var fp: f64 = 0;
+        var gp: f64 = 0;
+        const s_row = st[(j * rows + r) * rank ..][0..rank];
+        for (s_row, f[(j * d + c) * rank ..][0..rank], gm[(j * d + c) * rank ..][0..rank]) |sv, fv, gv| {
+            fp += @as(f64, sv) * @as(f64, fv);
+            gp += @as(f64, sv) * @as(f64, gv);
+        }
+        const at = (j * rows + r) * d + c;
+        out[at] = (1.0 - std.math.tanh(fp)) * @as(f64, x[at]) + std.math.tanh(gp) * @as(f64, ms[at]);
+    };
+    return out;
+}
+
+// Bar: GATE_MM's prompt gates are within 1e-5 of the float64 gates' peak on any GPU, and on NAX (where the old arm's
+// matmuls are TF32) no farther from float64 than the old arm (GATE_MM=0: two f32 matmuls and gate.metal), in l2 and in
+// max, at 96, 100 and 128 rows; a planted control (the new arm on a forget projection one part in 64 off) is farther.
+test "inkling2 kernels: a prompt's message gates on the matrix units are no farther from float64 than the old arm" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const env = @import("../../env.zig");
+    fx_stream = mlx.gpuStream();
+    const tf32 = @import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable();
+    const d: c_int = 2304;
+    const rank: c_int = 64;
+    for ([_]c_int{ 96, 100, 128 }) |rows| {
+        var g = ops.Graph.init(a, fx_stream);
+        defer g.deinit();
+        const seed: u64 = 7800 + @as(u64, @intCast(rows));
+        const x = try randomRow(&g, a, seed, &.{ 3, rows, d }, 1.0, .float32);
+        const ms = try randomRow(&g, a, seed + 1, &.{ 3, rows, d }, 1.0, .float32);
+        const st = try randomRow(&g, a, seed + 2, &.{ 3, rows, rank }, 1.0, .bfloat16);
+        const gates: layers.Gates = .{ .down = st, .forget = try randomRow(&g, a, seed + 3, &.{ 3, d, rank }, 0.2, .bfloat16), .message = try randomRow(&g, a, seed + 4, &.{ 3, d, rank }, 0.2, .bfloat16) };
+        var off = gates;
+        off.forget = try g.astype(try g.mul(try g.astype(gates.forget, .float32), try g.scalar(1.0 + 1.0 / 64.0, .float32)), .bfloat16);
+        var arms: [3]ops.Array = undefined;
+        {
+            const o = env.override(.MLX_SERVE_INKLING2_GATE_MM, "0");
+            defer o.restore();
+            arms[0] = try kernels.gateAt(&g, .prompt, &gates, x, ms, st, 0, 3);
+        }
+        const o = env.override(.MLX_SERVE_INKLING2_GATE_MM, "1");
+        defer o.restore();
+        arms[1] = try kernels.gateAt(&g, .prompt, &gates, x, ms, st, 0, 3);
+        arms[2] = try kernels.gateAt(&g, .prompt, &off, x, ms, st, 0, 3);
+        var host: [5][]f32 = undefined;
+        for ([_]ops.Array{ x, ms, st, gates.forget, gates.message }, &host) |arr, *h| h.* = try hostValues(a, &g, arr);
+        defer for (host) |h| a.free(h);
+        const want = try gateF64(a, host[0], host[1], host[2], host[3], host[4], 3, @intCast(rows), @intCast(d), @intCast(rank));
+        defer a.free(want);
+        var peak: f64 = 0;
+        for (want) |w| peak = @max(peak, @abs(w));
+        var dist: [3][2]f64 = undefined;
+        for (arms, 0..) |arm, i| {
+            const hx = try hostValues(a, &g, arm);
+            defer a.free(hx);
+            dist[i] = distances(hx, want);
+        }
+        std.debug.print("[inkling2 kernels] prompt gates at {d} rows: l2 / max from float64 (peak {d:.3}): old arm {e:.4} / {e:.4}, GATE_MM {e:.4} / {e:.4}, planted control {e:.4} / {e:.4}\n", .{ rows, peak, dist[0][0], dist[0][1], dist[1][0], dist[1][1], dist[2][0], dist[2][1] });
+        try testing.expect(dist[1][1] <= 1e-5 * peak);
+        // Off NAX the old arm is an exact f32 matmul in another order: neither is nearer by construction.
+        if (!tf32) continue;
+        try testing.expect(dist[1][0] <= dist[0][0] and dist[1][1] <= dist[0][1]);
+        try testing.expect(!(dist[2][0] <= dist[0][0] and dist[2][1] <= dist[0][1]));
+    }
 }

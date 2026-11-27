@@ -5359,7 +5359,8 @@ pub fn register(set: *kc.Set) !void {
         .sums = .{ .f16 = 32, .bf16 = 0, .why = "positive squares: a pairwise bf16 sum stays near the output's rounding" },
     }, null);
     // NAX_PREFILL with BIAS_IN_ATTN, a sliding (1024) and a global layer: 9 ragged rows behind 1,291 keys (one simdgroup
-    // of four holds rows), 100 rows (a remainder of 64) and 256 (whole threadgroups), ragged keys.
+    // of four holds rows), 100 rows (a remainder of 64) and 256 (whole threadgroups), ragged keys; a global layer's 9
+    // rows at 16,384 keys (a long prompt's chunk, past the bias's 1,024 distances).
     inline for (.{ 1024, 0 }) |window| try set.add(RelNax, .init(set.a, window), .{
         .name = if (window > 0) "inkling2 relnax bf16 (in-read bias, sliding 1024)" else "inkling2 relnax bf16 (in-read bias, global)",
         .nax = true,
@@ -5367,7 +5368,7 @@ pub fn register(set: *kc.Set) !void {
         .depth = host.depthOne,
         .out = .bf16,
         .tiles = .{ .{}, .{ .size = NBQ, .min = 2 }, .{} },
-        .served = if (window > 0) &.{ .{ .rows = 8, .n = 9, .k = 1300 }, .{ .rows = 8, .n = 100, .k = 1123 }, .{ .rows = 8, .n = 256, .k = 1279 } } else &.{ .{ .rows = 8, .n = 9, .k = 1300 }, .{ .rows = 8, .n = 100, .k = 1200 }, .{ .rows = 8, .n = 256, .k = 1290 } },
+        .served = if (window > 0) &.{ .{ .rows = 8, .n = 9, .k = 1300 }, .{ .rows = 8, .n = 100, .k = 1123 }, .{ .rows = 8, .n = 256, .k = 1279 } } else &.{ .{ .rows = 8, .n = 9, .k = 1300 }, .{ .rows = 8, .n = 100, .k = 1200 }, .{ .rows = 8, .n = 256, .k = 1290 }, .{ .rows = 8, .n = 9, .k = 16384 } },
         .sums = .{ .exact = false },
     }, null);
     inline for (.{ 2, 3, 4, 5, 6, 8 }) |bits| try set.add(OProj, .init(set.a, bits, 64), oprojSpec(std.fmt.comptimePrint("inkling2 oproj bf16 ({d}-bit g64)", .{bits}), 64, .{}), null);
