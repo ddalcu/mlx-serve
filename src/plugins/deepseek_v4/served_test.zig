@@ -1004,21 +1004,30 @@ test "hot path PC17: a cancelled module commit claims its copy first: with no ro
     var rs: TestReserve = .{ .live = .{ .ceiling = 1 << 50 } };
     rs.attach(&h.sch);
     defer rs.detach(&h.sch);
-    // The client leaves after 256 rows; at that moment every byte is claimed by a job that runs.
+    // The room is what every account holds plus `spare`: everything already held fits, nothing new does.
+    const Spare = struct {
+        var spare: u64 = 1 << 50;
+        fn read(_: ?*anyopaque, recorded: u64) reserve.Live {
+            return .{ .ceiling = recorded +| spare };
+        }
+    };
+    Spare.spare = 1 << 50;
+    rs.bound.reserve.env.read = Spare.read;
+    // The client leaves after 256 rows; from then on the room is exactly what is held.
     const Leave = struct {
         var original: *const fn (*anyopaque, *const abi.Forward, *abi.ForwardOut) callconv(.c) abi.Verdict = undefined;
         var slot: ?*RequestSlot = null;
         var rows: usize = 0;
         var reserve_of: ?*TestReserve = null;
-        var sch: *scheduler.Scheduler = undefined;
+        var spare_of: *u64 = undefined;
         fn forward(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
             const v = original(m, f, out);
             const s = slot orelse return v;
             rows += f.rows;
             if (rows >= prefix_cache.MIN_CANCELLED_COMMIT_TOKENS) {
                 s.cancelled.store(true, .release);
-                if (reserve_of) |r| {
-                    r.block(sch);
+                if (reserve_of != null) {
+                    spare_of.* = 0;
                     reserve_of = null;
                 }
             }
@@ -1032,7 +1041,7 @@ test "hot path PC17: a cancelled module commit claims its copy first: with no ro
     Leave.original = old.forward;
     table.forward = &Leave.forward;
     bound.table = &table;
-    Leave.sch = &h.sch;
+    Leave.spare_of = &Spare.spare;
     const binding = prefix_cache.ModuleBinding.init(&p.xfm).?;
     for ([_]bool{ true, false }) |no_room| {
         const abandoned = try h.newSlot(&prompt);
@@ -1051,7 +1060,7 @@ test "hot path PC17: a cancelled module commit claims its copy first: with no ro
             // The claim was refused: no snapshot, no entry.
             try testing.expect(hit == null);
             try testing.expectEqual(@as(usize, 0), h.entry.prefix_cache.?.entryCount());
-            rs.unblock(&h.sch);
+            Spare.spare = 1 << 50;
         } else {
             // Room: the copy's claim is granted and the commit lands.
             try testing.expect(hit != null);

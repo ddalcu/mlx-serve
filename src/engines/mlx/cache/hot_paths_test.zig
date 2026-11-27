@@ -27,6 +27,15 @@ const Handle = accounts.Handle;
 const Terms = reserve_mod.Terms;
 const MiB: u64 = 1 << 20;
 
+/// Equal within one page.
+fn near(want: u64, got: u64) !void {
+    const d = if (want > got) want - got else got - want;
+    if (d > 16384) {
+        std.debug.print("want {d}, got {d}\n", .{ want, got });
+        return error.TestExpectedEqual;
+    }
+}
+
 fn gpu() bool {
     return mlx.metalKernelsAvailable() and !mlx.noGpuBackend() and !mlx.virtualGpu();
 }
@@ -333,7 +342,7 @@ test "hot path PC04: a pending SSD holder is an account inside the cache, given 
     var toks: [600]u32 = undefined;
     seq(&toks, 1);
     // A budget below the session: the RAM entry is a trimmed copy, the holder keeps the live KV.
-    b.hc.max_kv_bytes = 512 * 1024;
+    b.hc.max_kv_bytes = 1280 * 1024;
     const keep = b.open(.keep);
     var cache = try slotCache(b, keep, 2, toks.len);
     _ = try b.hc.commit(&cache, &toks, false);
@@ -364,7 +373,7 @@ test "hot path PC11: the cache's resident bytes count its pending holders, each 
     try attachDisk(b, &tmp, &buf);
     var toks: [600]u32 = undefined;
     seq(&toks, 1);
-    b.hc.max_kv_bytes = 512 * 1024;
+    b.hc.max_kv_bytes = 1280 * 1024;
     const keep = b.open(.keep);
     var cache = try slotCache(b, keep, 2, toks.len);
     _ = try b.hc.commit(&cache, &toks, false);
@@ -418,9 +427,9 @@ test "hot path PC06: an eviction whose buffers a command buffer still holds wait
     // The product's own buffer is the test's (unscoped): taken out of the comparison by evaluating it first once.
     try mlx.check(mlx.mlx_multiply(&out, keys, keys, s));
     const vec = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(vec);
     _ = mlx.mlx_vector_array_append_value(vec, out);
     try mlx.check(mlx.mlx_async_eval(vec));
+    _ = mlx.mlx_vector_array_free(vec);
     _ = mlx.mlx_array_free(out);
     out = mlx.mlx_array_new();
     _ = b.rs.read();
@@ -932,7 +941,7 @@ test "hot path PC30: a blob is the writer's staged host bytes from its submit, w
     const bytes = try testing.allocator.alloc(u8, 4096);
     @memset(bytes, 7);
     w.submit(path, bytes);
-    try testing.expectEqual(@as(u64, 4096), rs.heldOf(sink.h) + rs.facts[sink.h.index].foreign);
+    try testing.expectEqual(@as(u64, 4096), rs.facts[sink.h.index].foreign);
     // The tier's own staging (a module file not accepted yet) counts in the same account.
     w.noteHost(1000);
     try testing.expectEqual(@as(u64, 5096), rs.facts[sink.h.index].foreign);
@@ -991,7 +1000,8 @@ test "hot path PC32: a budget sizes beside the weights alone: live requests and 
     };
     defer _ = mlx.mlx_array_free(ma);
     const base1 = entries.baseBytesOf(b.ledger());
-    try testing.expectEqual(base0 + b.held(m), base1);
+    // Within a page: the test's own small host-side arrays come and go in unscoped meanwhile.
+    try near(base0 + b.held(m), base1);
     // A live prefill's KV and a committed entry: the base does not move.
     var toks: [600]u32 = undefined;
     seq(&toks, 1);
@@ -999,7 +1009,7 @@ test "hot path PC32: a budget sizes beside the weights alone: live requests and 
     var live = try slotCache(b, keep, 2, 900);
     defer live.deinit();
     _ = try entryOf(b, &toks);
-    try testing.expectEqual(base1, entries.baseBytesOf(b.ledger()));
+    try near(base1, entries.baseBytesOf(b.ledger()));
 }
 
 test "hot path PC33: the budget's base is read when asked, so a model loaded a moment ago is in it" {
@@ -1014,5 +1024,5 @@ test "hot path PC33: the budget's base is read when asked, so a model loaded a m
     try mlx.check(mlx.mlx_zeros(&flat, &[_]c_int{ 1 << 20 }, 1, .float32, mlx.gpuStream()));
     _ = mlx.mlx_array_eval(flat);
     scope.leave();
-    try testing.expectEqual(before + b.held(m), entries.baseBytesOf(b.ledger()));
+    try near(before + b.held(m), entries.baseBytesOf(b.ledger()));
 }

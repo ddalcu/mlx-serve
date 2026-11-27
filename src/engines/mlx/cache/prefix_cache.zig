@@ -13179,8 +13179,10 @@ test "failed and cancelled requests keep the restored module entry and its expor
         var model: @import("../../../host/registry/registry.zig").LoadedModel = undefined;
         model.prefix_cache = &hc;
         model.transformer = &xfm;
+        model.config = null;
         var slot: @import("../slot.zig").Slot = undefined;
         slot.model = &model;
+        slot.rec = .{};
         slot.prefix_cache = &hc;
         slot.error_code = if (cancelled) null else "test_failed_request";
         slot.cancelled = std.atomic.Value(bool).init(cancelled);
