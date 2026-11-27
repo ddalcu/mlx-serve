@@ -1379,7 +1379,7 @@ const prep_starts = [_]usize{ 0, PQD, 2 * PQD, 2 * PQD + PH * PDREL, 2 * PQD + P
 const prep_ins_c = &[_][*:0]const u8{ "QP", "GP", "RP", "KP", "VP", "KDY", "VDY", "ST", "KW", "VW", "QS", "RS", "RJ", "PR", "PARENT" };
 const prep_outs_c = &[_][*:0]const u8{ "Q", "GATE", "K", "V", "BIAS", "REL" };
 const prep_launch = metal.Launch{ .name = "msv_inkling2_prep", .inputs = prep_ins_c, .outputs = prep_outs_c, .source = source("plugins/inkling2/kernels/prep.metal"), .tg_bytes = 4 * SD, .m1 = 1024, .m2 = 1024 };
-const prep_strided_launch = metal.Launch{ .name = "msv_inkling2_prep_strided", .inputs = prep_ins_c, .outputs = prep_outs_c, .source = source("plugins/inkling2/kernels/prep.metal"), .contiguous = false, .tg_bytes = 4 * SD, .m1 = 1024, .m2 = 1024 };
+const prep_strided_launch = metal.Launch{ .name = "msv_inkling2_prep_strided", .inputs = prep_ins_c, .outputs = prep_outs_c, .source = source("plugins/inkling2/kernels/prep.metal"), .contiguous = false, .tg_bytes = 4 * SD, .m1 = 928, .m2 = 928 };
 
 /// PREP_STRIDED: `prep.metal` reading q, gate, relative, k and v as views of one joined projection (their row
 /// strides), bit-equal to the kernel on contiguous copies. rows = S, n = a one-row read's keys (0 for more), k = R.
