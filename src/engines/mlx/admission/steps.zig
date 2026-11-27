@@ -105,6 +105,17 @@ pub fn sweep(sch: *Scheduler, slot: *Slot) void {
     batch.flush();
 }
 
+/// The end of a prompt, inside its work scope: the slot's arrays are evaluated there, so a state its last forward
+/// left lazy (the final span runs after the chunk loop's last synchronize point) frees the graph inputs it held in
+/// the work account. True when they evaluated; the caller's sweep then leaves the work account empty, a synchronize
+/// point. Nothing runs after a latched MLX error.
+pub fn endPrompt(sch: *Scheduler, slot: *Slot) bool {
+    if (sch.reserve == null) return false;
+    if (mlx.peekErrorName() != null) return false;
+    sweep_mod.evalSlot(sch, slot) catch return false;
+    return true;
+}
+
 /// The spec caches a prompt's chunk loop builds before its Generator holds them (the MTP head's history, the DFlash
 /// context), moved to `slot`'s keep account at a chunk boundary.
 pub fn sweepPromptSpec(sch: *Scheduler, slot: *Slot, mtp: ?*const @import("../generate.zig").MtpCacheRef, dflash: ?*const @import("../spec/dflash/dflash.zig").DflashCtx) void {

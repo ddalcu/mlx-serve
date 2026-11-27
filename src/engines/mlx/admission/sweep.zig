@@ -30,9 +30,15 @@ pub const Walk = struct {
     still: [4]bool = @splat(false),
     /// A row or the state a RAM restore shares stayed the entry's (skipped): no loan ends this time.
     saw_shared: bool = false,
+    /// Set by `evalSlot`: the walk collects the arrays to evaluate them, and moves nothing.
+    eval_vec: ?mlx.mlx_vector_array = null,
 
     pub fn add(w: *Walk, a: mlx.mlx_array) void {
         if (a.ctx == null) return;
+        if (w.eval_vec) |v| {
+            _ = mlx.mlx_vector_array_append_value(v, a);
+            return;
+        }
         // A buffer still tagged with a loaned entry's account is still that entry's (a plugin's restored state the
         // first write has not copied yet): it stays there, and the loan stands.
         if (w.loans.len > 0) if (recorder_mlx.ownerOf(a)) |o| for (w.loans, 0..) |h, k| {
@@ -98,18 +104,39 @@ pub fn sweepSlot(sch: *Scheduler, slot: *Slot) void {
         n_loans += 1;
     };
     var w: Walk = .{ .sch = sch, .slot = slot, .loans = if (n_loans > 0) &loans else &.{} };
-    addKv(&w, &slot.cache, slot.checked_out_restore);
+    collect(&w, slot);
+    w.flush();
+    // A loan ends once the slot holds none of its entry's buffers: no shared row or state left, and no buffer of the
+    // entry's account among the slot's arrays.
+    if (n_loans > 0 and !w.saw_shared) for (loans, 0..) |h, k| {
+        if (!h.isNone() and !w.still[k]) @import("entries.zig").unloanFromSlot(sch, slot, h);
+    };
+}
+
+/// Evaluates every array the sweep of `slot` reaches, in the calling thread's account: an array still lazy holds its
+/// graph's inputs (a forward's temporaries) until it evaluates. The end of a prompt calls it before its last sweep, so
+/// its work account is then empty (`steps.endPrompt`).
+pub fn evalSlot(sch: *Scheduler, slot: *Slot) !void {
+    const vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var w: Walk = .{ .sch = sch, .slot = slot, .eval_vec = vec };
+    collect(&w, slot);
+    if (mlx.mlx_vector_array_size(vec) > 0) try mlx.check(mlx.mlx_eval(vec));
+}
+
+fn collect(w: *Walk, slot: *Slot) void {
+    addKv(w, &slot.cache, slot.checked_out_restore);
     if (slot.ssm_entries) |ents| {
-        if (!slot.stateShared()) addState(&w, ents) else w.saw_shared = true;
+        if (!slot.stateShared()) addState(w, ents) else w.saw_shared = true;
     }
-    if (slot.prefill_checkpoints) |cps| addCheckpoints(&w, cps.items);
+    if (slot.prefill_checkpoints) |cps| addCheckpoints(w, cps.items);
     if (slot.legacy_gen) |*g| {
-        addCheckpoints(&w, g.ssm_checkpoints.items);
+        addCheckpoints(w, g.ssm_checkpoints.items);
         if (g.mtp_cache) |*mc| switch (mc.*) {
-            .qwen => |*c| addKv(&w, c, true),
+            .qwen => |*c| addKv(w, c, true),
             .plugin => |*r| {
-                addKv(&w, &r.kv, true);
-                addState(&w, r.ssm);
+                addKv(w, &r.kv, true);
+                addState(w, r.ssm);
             },
             .qwen4 => {},
         };
@@ -127,11 +154,5 @@ pub fn sweepSlot(sch: *Scheduler, slot: *Slot) void {
             if (n < arrays.len) break;
             at += @intCast(n);
         }
-    };
-    w.flush();
-    // A loan ends once the slot holds none of its entry's buffers: no shared row or state left, and no buffer of the
-    // entry's account among the slot's arrays.
-    if (n_loans > 0 and !w.saw_shared) for (loans, 0..) |h, k| {
-        if (!h.isNone() and !w.still[k]) @import("entries.zig").unloanFromSlot(sch, slot, h);
     };
 }
