@@ -41,15 +41,21 @@ pub fn plan(rows: c_int, experts: c_int, k: c_int, n: c_int, paired: bool) Plan 
     return .{ .sched = .seg, .bm = 128, .bk = 128, .gx = 32, .pad = 8192 };
 }
 
+/// The bank layouts the sorted and row-mapped kernels decode (`supported`'s layout half): an FP4 bank (`mx`: 4 bits at
+/// group 16, NVFP4, or 32, MXFP4, u8 scales, no biases) or affine at 2, 3, 4 or 8 bits, group 32, 64 or 128, bf16 scales
+/// and biases. A caller asks this before it builds a call, and names a layout it is false for (MXFP8, affine 5 or 6
+/// bits, f16 scales).
+pub fn bankLayoutOk(bits: u32, group: u32, mx: bool, scales: mlx.mlx_dtype, biases: ?mlx.mlx_dtype) bool {
+    if (mx) return bits == 4 and (group == 32 or group == 16) and biases == null and scales == .uint8;
+    const b = biases orelse return false;
+    return (bits == 2 or bits == 3 or bits == 4 or bits == 8) and (group == 32 or group == 64 or group == 128) and scales == .bfloat16 and b == .bfloat16;
+}
+
 fn supported(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, bits: u32, group: u32, mx: bool, row_map: ?mlx.mlx_array, prompt: bool) bool {
     if (x.ctx == null or w.ctx == null or sc.ctx == null or idx.ctx == null) return false;
-    if (mx) {
-        if (bits != 4 or (group != 32 and group != 16) or bi.ctx != null or mlx.mlx_array_dtype(sc) != .uint8) return false;
-    } else {
-        if (bi.ctx == null) return false;
-        if (bits != 2 and bits != 3 and bits != 4 and bits != 8) return false;
-        if (group != 32 and group != 64 and group != 128) return false;
-        if (mlx.mlx_array_dtype(sc) != .bfloat16 or mlx.mlx_array_dtype(bi) != .bfloat16 or mlx.mlx_array_ndim(bi) != 3) return false;
+    if (!bankLayoutOk(bits, group, mx, mlx.mlx_array_dtype(sc), if (bi.ctx != null) mlx.mlx_array_dtype(bi) else null)) return false;
+    if (!mx) {
+        if (mlx.mlx_array_ndim(bi) != 3) return false;
         if (!std.mem.eql(c_int, mlx.getShape(sc), mlx.getShape(bi))) return false;
     }
     if (mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(w) != .uint32 or mlx.mlx_array_dtype(idx) != .uint32) return false;
@@ -1117,9 +1123,34 @@ test "segmented NAX sorted gather: weighted paired SwiGLU matches unweighted tim
 test "segmented NAX sorted gather: the interleaved soft-capped SwiGLU epilogue is the soft-capped SwiGLU of the mapped products" {
     try requireNax();
     errdefer dropOwnLatch();
+    // Every layout `bankLayoutOk` takes: NVFP4 g16 (the release), MXFP4 g32, affine 2, 3, 4 and 8 bits at g32, 64, 128.
+    try interleavedCase(4, 16, true, 0x2267);
+    try interleavedCase(4, 32, true, 0x2268);
+    var seed: u64 = 0x2270;
+    for ([_]u32{ 2, 3, 4, 8 }) |bits| for ([_]u32{ 32, 64, 128 }) |group| {
+        seed += 1;
+        try interleavedCase(bits, group, false, seed);
+    };
+}
+
+test "segmented NAX sorted gather: a bank layout the mapped kernels do not decode is not taken" {
+    try std.testing.expect(bankLayoutOk(4, 16, true, .uint8, null));
+    try std.testing.expect(bankLayoutOk(4, 32, true, .uint8, null));
+    try std.testing.expect(bankLayoutOk(4, 64, false, .bfloat16, .bfloat16));
+    try std.testing.expect(bankLayoutOk(8, 64, false, .bfloat16, .bfloat16));
+    // MXFP8, affine 5 and 6 bits, f16 scales, an affine bank without biases.
+    try std.testing.expect(!bankLayoutOk(8, 32, true, .uint8, null));
+    try std.testing.expect(!bankLayoutOk(5, 64, false, .bfloat16, .bfloat16));
+    try std.testing.expect(!bankLayoutOk(6, 64, false, .bfloat16, .bfloat16));
+    try std.testing.expect(!bankLayoutOk(4, 64, false, .float16, .float16));
+    try std.testing.expect(!bankLayoutOk(4, 64, false, .bfloat16, null));
+}
+
+/// The interleaved epilogue against the f64 soft-capped SwiGLU of the plain mapped call's products, on a bank of
+/// `bits` at `group` (`mx`: FP4) at Inkling 2 Mini's expert shape (2304 -> 2 x 1152, 128 experts, top 8), a short prompt.
+fn interleavedCase(bits: u32, group: u32, mx: bool, bank_seed: u64) !void {
     const s = mlx.gpuStream();
     const alloc = std.testing.allocator;
-    // Inkling 2 Mini's expert shape (2304 -> 2 x 1152 NVFP4, 128 experts, top 8) over a short prompt.
     const tokens: c_int = 700;
     const rows = tokens * 8;
     const experts: c_int = 128;
@@ -1135,7 +1166,7 @@ test "segmented NAX sorted gather: the interleaved soft-capped SwiGLU epilogue i
     defer _ = mlx.mlx_array_free(ids);
     const row_map = mlx.mlx_array_new_data(map_data.ptr, &[_]c_int{rows}, 1, .uint32);
     defer _ = mlx.mlx_array_free(row_map);
-    const bank = try randomBank(experts, n2, k, 4, 16, true, 0x2267, s);
+    const bank = try randomBank(experts, n2, k, bits, group, mx, bank_seed, s);
     defer bank.deinit();
     var x = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(x);
@@ -1149,9 +1180,9 @@ test "segmented NAX sorted gather: the interleaved soft-capped SwiGLU epilogue i
     for (aux_host[4..], 0..) |*v, e| v.* = 0.5 + @as(f32, @floatFromInt(e)) / 64.0;
     const aux = mlx.mlx_array_new_data(&aux_host, &[_]c_int{aux_host.len}, 1, .float32);
     defer _ = mlx.mlx_array_free(aux);
-    const prod = (try sortedGatherMappedPrompt(x, row_map, bank.w, bank.sc, bank.bi, ids, 4, 16, true, true, s)) orelse return error.KernelDeclinedTestShape;
+    const prod = (try sortedGatherMappedPrompt(x, row_map, bank.w, bank.sc, bank.bi, ids, bits, group, mx, true, s)) orelse return error.KernelDeclinedTestShape;
     defer _ = mlx.mlx_array_free(prod);
-    const got = (try sortedGateUpInterleaved(x, row_map, bank.w, bank.sc, bank.bi, ids, aux, 4, 16, true, true, s)) orelse return error.KernelDeclinedTestShape;
+    const got = (try sortedGateUpInterleaved(x, row_map, bank.w, bank.sc, bank.bi, ids, aux, bits, group, mx, true, s)) orelse return error.KernelDeclinedTestShape;
     defer _ = mlx.mlx_array_free(got);
     var p32 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(p32);
@@ -1176,7 +1207,7 @@ test "segmented NAX sorted gather: the interleaved soft-capped SwiGLU epilogue i
         const err = @abs(have - want) / (@abs(want) * 0x1p-7 + 0x1p-30);
         worst = @max(worst, err);
     };
-    std.debug.print("[gather-nax] interleaved SwiGLU epilogue: worst error {d:.3} of 2^-7 relative over {d} outputs\n", .{ worst, gd.len });
+    std.debug.print("[gather-nax] interleaved SwiGLU epilogue, {s} {d}-bit g{d}: worst error {d:.3} of 2^-7 relative over {d} outputs\n", .{ std.mem.span(modeName(mx, group)), bits, group, worst, gd.len });
     try std.testing.expect(worst <= 1.0);
 }
 

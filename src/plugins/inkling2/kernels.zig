@@ -24,6 +24,7 @@ const MoeBank = @import("../../sdk/bases/blocks/moe.zig").Bank;
 const lever = @import("config.zig").lever;
 const optIn = @import("config.zig").optIn;
 const nax = @import("../../sdk/blocks/linear/verify_qmm_nax.zig");
+const gnax = @import("../../sdk/blocks/moe/gather_qmm_nax.zig");
 const Config = @import("config.zig").Config;
 
 const Graph = ops.Graph;
@@ -915,6 +916,31 @@ fn engagedFlag(comptime name: @EnumLiteral()) *bool {
         var told = false;
     };
     return &once.told;
+}
+
+/// The reasons `declined` has logged, by hash.
+var declines: [32]u64 = @splat(0);
+var declines_n: usize = 0;
+
+fn declineKey(comptime name: @EnumLiteral(), why: []const u8) u64 {
+    return (std.hash.Wyhash.hash(0x1e7e, @tagName(name)) ^ std.hash.Wyhash.hash(0xdec1, why)) | 1;
+}
+
+/// Logs `[inkling2] <name> declined: <why>` once for each reason: a layout a lever leaves out is named in the log,
+/// never silently slower.
+pub fn declined(comptime name: @EnumLiteral(), why: []const u8) void {
+    const key = declineKey(name, why);
+    if (std.mem.indexOfScalar(u64, declines[0..declines_n], key) != null) return;
+    if (declines_n < declines.len) {
+        declines[declines_n] = key;
+        declines_n += 1;
+    }
+    log.info("[inkling2] {s} declined: {s}\n", .{ @tagName(name), why });
+}
+
+/// Whether `declined(name, why)` has logged.
+pub fn wasDeclined(comptime name: @EnumLiteral(), why: []const u8) bool {
+    return std.mem.indexOfScalar(u64, declines[0..declines_n], declineKey(name, why)) != null;
 }
 
 /// The load a forward serves, as the speed levers named for a prompt's rows read it (`PREP_STRIDED`, `STREAM_ROW`,
@@ -2215,15 +2241,36 @@ fn biasesOf(bank: anytype) Array {
     return if (bank.b.ctx != null) bank.b else bank.s;
 }
 
+/// GATHER_ROWMAP's gate, and so GU_ACT's: a prompt chunk's rows on NAX with the lever on, over a bank the mapped kernels'
+/// own layout check takes (`rowMapTakes`). A bank it does not take is declined by name and keeps MLX's gather.
+fn rowMapped(load: Load, s: c_int, bank: *const MoeBank) bool {
+    if (load != .prompt or s <= 1 or !lever(.MLX_SERVE_INKLING2_GATHER_ROWMAP) or !nax.verifyQmmNaxAvailable()) return false;
+    if (rowMapTakes(bank)) return true;
+    var buf: [96]u8 = undefined;
+    declined(.MLX_SERVE_INKLING2_GATHER_ROWMAP, rowMapLayout(&buf, bank));
+    return false;
+}
+
+/// Whether the row-mapped kernels decode `bank` (`gather_qmm_nax.bankLayoutOk`: NVFP4, MXFP4, affine 2, 3, 4, 8 bits).
+pub fn rowMapTakes(bank: *const MoeBank) bool {
+    if (bank.s.ctx == null or ops.dtype(bank.w) != .uint32) return false;
+    return gnax.bankLayoutOk(bank.qp.bits, bank.qp.group_size, bank.qp.mode != .affine, ops.dtype(bank.s), if (bank.b.ctx != null) ops.dtype(bank.b) else null);
+}
+
+/// A bank's layout as a decline names it: `mxfp8 8-bit g32 experts`, `dense experts`.
+pub fn rowMapLayout(buf: []u8, bank: *const MoeBank) []const u8 {
+    if (bank.s.ctx == null) return "dense experts";
+    return std.fmt.bufPrint(buf, "{s} {d}-bit g{d} experts, {s} scales", .{ @tagName(bank.qp.mode), bank.qp.bits, bank.qp.group_size, @tagName(ops.dtype(bank.s)) }) catch "an expert layout";
+}
+
 /// The sorted pairs' gate_up over the prompt rows `x` `[1, S, D]` read through `token` (each pair's row): the NAX
 /// gather's mapped kernel, `[N, 1, out]`; null where it does not serve (no NAX, another format).
 fn gatherMapped(g: *Graph, x: Array, token: Array, bank: *const MoeBank, sel: Array) !?Array {
-    const gnax = @import("../../sdk/blocks/moe/gather_qmm_nax.zig");
     const sh = ops.shape(x);
     const rows = try g.reshape(x, &.{ sh[1], 1, sh[2] });
     const map = try g.contiguous(try g.astype(token, .uint32));
     const ids = try g.contiguous(try g.astype(sel, .uint32));
-    const y = (try gnax.sortedGatherMappedPrompt(rows, map, bank.w, bank.s, bank.b, ids, bank.qp.bits, bank.qp.group_size, bank.qp.mode.isFp4(), nax.verifyQmmNaxAvailable(), g.s)) orelse return null;
+    const y = (try gnax.sortedGatherMappedPrompt(rows, map, bank.w, bank.s, bank.b, ids, bank.qp.bits, bank.qp.group_size, bank.qp.mode != .affine, nax.verifyQmmNaxAvailable(), g.s)) orelse return null;
     return try g.adopt(y);
 }
 
@@ -2232,7 +2279,6 @@ fn gatherMapped(g: *Graph, x: Array, token: Array, bank: *const MoeBank, sel: Ar
 /// through act.metal's soft-capped SwiGLU under `caps`: `[N, 1, I]`, the same values. Null where it does not serve.
 fn gatherMappedAct(g: *Graph, x: Array, token: Array, bank: *const MoeBank, sel: Array, scale: ?Array, caps: Array) !?Array {
     if (!lever(.MLX_SERVE_INKLING2_GU_ACT)) return null;
-    const gnax = @import("../../sdk/blocks/moe/gather_qmm_nax.zig");
     const sh = ops.shape(x);
     const banks = ops.shape(bank.w)[0];
     const per = if (scale) |sc| try g.reshape(try g.astype(sc, .float32), &.{banks}) else try g.ones(&.{banks}, .float32);
@@ -2240,7 +2286,7 @@ fn gatherMappedAct(g: *Graph, x: Array, token: Array, bank: *const MoeBank, sel:
     const rows = try g.reshape(x, &.{ sh[1], 1, sh[2] });
     const map = try g.contiguous(try g.astype(token, .uint32));
     const ids = try g.contiguous(try g.astype(sel, .uint32));
-    const y = (try gnax.sortedGateUpInterleaved(rows, map, bank.w, bank.s, bank.b, ids, aux, bank.qp.bits, bank.qp.group_size, bank.qp.mode.isFp4(), nax.verifyQmmNaxAvailable(), g.s)) orelse return null;
+    const y = (try gnax.sortedGateUpInterleaved(rows, map, bank.w, bank.s, bank.b, ids, aux, bank.qp.bits, bank.qp.group_size, bank.qp.mode != .affine, nax.verifyQmmNaxAvailable(), g.s)) orelse return null;
     return try g.adopt(y);
 }
 
@@ -2496,7 +2542,7 @@ fn expertsWithConsts(g: *Graph, load: Load, L: *const Layer, cfg: *const Config,
     // `MLX_SERVE_INKLING2_GATHER_ROWMAP` (default on): a prompt chunk's gate_up reads each sorted pair's row through its
     // row map (the NAX gather's mapped kernel, the same tile and bytes), so the pairs' rows are never written out. A
     // verify or batched slots keep MLX's gather and its bits.
-    const mapped: ?Array = if (load == .prompt and s > 1 and L.gate_up.qp.mode.isFp4() and ops.dtype(m.x) == .bfloat16 and lever(.MLX_SERVE_INKLING2_GATHER_ROWMAP)) pairs.token else null;
+    const mapped: ?Array = if (rowMapped(load, s, &L.gate_up)) pairs.token else null;
 
     const act: [1]Array = if (up) |u| .{u[0]} else blk: {
         if (mapped) |t| if (try gatherMappedAct(g, m.x, t, &L.gate_up, sel, if (L.gate_up_scale.ctx != null) L.gate_up_scale else null, caps)) |act_rows| {

@@ -5433,3 +5433,68 @@ test "inkling2 proof: batched slots and a grouped verify take main's path with t
     a.free(try step(a, &s.pack, &fresh, &long, 0, .last_row));
     try testing.expect(promptLeverEngaged(.prep) and promptLeverEngaged(.stream_row));
 }
+
+// Bar: the row map's gate takes exactly the expert layouts its kernel's own check decodes (NVFP4, MXFP4, affine 2, 3, 4,
+// 8 bits at g32, g64, g128 with bf16 scales) and no other (MXFP8, affine 5 and 6 bits, f32 scales); on NAX a prompt over
+// an MXFP8 bank keeps MLX's gather and is declined by name in the log.
+test "inkling2 kernels: the row map takes the expert layouts its kernel decodes and declines the others by name" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    var s = try Stage.init(a);
+    defer s.deinit();
+    defer resetPromptLevers();
+    var body = s.body.*;
+    const hidden: c_int = @intCast(body.cfg.hidden_size);
+    const experts: c_int = @intCast(body.cfg.num_experts);
+    const inter: c_int = 64;
+    var g = ops.Graph.init(a, fx_stream);
+    defer g.deinit();
+    var seed: u64 = 7700;
+    const Case = struct { mode: QuantMode, bits: u32, group: u32, takes: bool };
+    var cases: [5 + 4 * 3]Case = undefined;
+    cases[0] = .{ .mode = .nvfp4, .bits = 4, .group = 16, .takes = true };
+    cases[1] = .{ .mode = .mxfp4, .bits = 4, .group = 32, .takes = true };
+    cases[2] = .{ .mode = .mxfp8, .bits = 8, .group = 32, .takes = false };
+    cases[3] = .{ .mode = .affine, .bits = 5, .group = 64, .takes = false };
+    cases[4] = .{ .mode = .affine, .bits = 6, .group = 64, .takes = false };
+    var n: usize = 5;
+    for ([_]u32{ 2, 3, 4, 8 }) |bits| for ([_]u32{ 32, 64, 128 }) |group| {
+        cases[n] = .{ .mode = .affine, .bits = bits, .group = group, .takes = true };
+        n += 1;
+    };
+    for (cases) |c| {
+        seed += 1;
+        // 256 inputs: every group size divides them (the gate reads only the layout).
+        var bank = try packedBank(&g, a, seed, &.{ experts, 2 * inter, 256 }, c.bits, c.group, c.mode);
+        if (c.mode == .affine) {
+            // A pack's affine experts carry bf16 scales and biases; the helper quantizes f32 rows.
+            try testing.expect(!kernels.rowMapTakes(&bank));
+            bank.s = try g.astype(bank.s, .bfloat16);
+            bank.b = try g.astype(bank.b, .bfloat16);
+        }
+        if (kernels.rowMapTakes(&bank) != c.takes) std.debug.print("[inkling2 kernels] row map gate on {s} {d}-bit g{d}: want {}\n", .{ @tagName(c.mode), c.bits, c.group, c.takes });
+        try testing.expectEqual(c.takes, kernels.rowMapTakes(&bank));
+    }
+    if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return;
+    const env = @import("../../env.zig");
+    const o1 = env.override(.MLX_SERVE_INKLING2_GATHER_ROWMAP, "1");
+    defer o1.restore();
+    const kv_dim: c_int = @intCast(body.cfg.kvDim());
+    const taps: c_int = @intCast(body.cfg.sconv_kernel);
+    const rows: c_int = 72;
+    var L = body.layers[3];
+    body.cfg.moe_intermediate_size = @intCast(inter);
+    L.gate_up = try packedBank(&g, a, 7790, &.{ experts, 2 * inter, hidden }, 8, 32, .mxfp8);
+    L.down = try packedBank(&g, a, 7791, &.{ experts, hidden, inter }, 8, 32, .mxfp8);
+    const x = try randomRow(&g, a, 7792, &.{ 1, rows, hidden }, 1.0, .bfloat16);
+    const scores = try g.matmul(try g.astype(x, .float32), try g.transpose(L.router, &.{ 1, 0 }));
+    const m: kernels.Middle = .{ .x = x, .scores = scores, .residual = try randomRow(&g, a, 7793, &.{ 1, rows, hidden }, 1.0, .float32), .blocks = null, .op = try randomRow(&g, a, 7794, &.{ 1, rows, hidden }, 1.0, .bfloat16) };
+    const st = try randomRow(&g, a, 7795, &.{ 1, taps - 1, 2 * kv_dim + 2 * hidden }, 1.0, .float32);
+    const kp = try randomRow(&g, a, 7796, &.{ 1, rows, kv_dim }, 1.0, .bfloat16);
+    const vp = try randomRow(&g, a, 7797, &.{ 1, rows, kv_dim }, 1.0, .bfloat16);
+    resetPromptLevers();
+    try ops.evalMany(&.{(try kernels.expertsAt(&g, .prompt, &L, &body.cfg, &m, kp, vp, st, null)).h});
+    try testing.expect(!promptLeverEngaged(.rowmap) and !promptLeverEngaged(.gu_act));
+    var buf: [96]u8 = undefined;
+    try testing.expect(kernels.wasDeclined(.MLX_SERVE_INKLING2_GATHER_ROWMAP, kernels.rowMapLayout(&buf, &L.gate_up)));
+}

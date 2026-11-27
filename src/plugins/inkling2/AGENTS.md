@@ -146,6 +146,8 @@ load, the draft round and the fixture; `vision.zig` + `media.zig` the image towe
 - **A lever named for a prompt's rows asks the forward's load** (`kernels.Load`, from `abi.Mode`; `visit` and `sequence`
   own it), never its row count: a grouped verify passes 64 rows at 11 DFlash2 lanes and batched decode 8 at 9 slots, and
   those loads keep main's path (PREP_STRIDED, STREAM_ROW, GATE_MM, GATHER_ROWMAP, GU_ACT, PREFILL_ASYNC).
+- **GATHER_ROWMAP and GU_ACT take the expert banks the SDK kernel's own check decodes** (`gather_qmm_nax.bankLayoutOk`:
+  NVFP4, MXFP4, affine 2/3/4/8 at g32-128, bf16 scales); MXFP8 and affine 5/6 bits keep MLX's gather, logged `declined`.
 - **The 8-bit trunk is made at load** (`TRUNK_Q8`: attention and conv projections, embedding, head; affine 8, group
   64), byte for byte as `convert_inkling2.py --bits 8` stores it (`INKLING2_Q8_REF`). The proofs pin the dense trunk.
 - **The first-launch pipelines are kept per build, machine and composition** (`fit_key.zig`, `~/.mlx-serve/inkling2`):
