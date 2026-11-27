@@ -1526,7 +1526,8 @@ pub const RoundAsk = struct {
     top_p: f32 = 1.0,
     min_p: f32 = 0.0,
 };
-/// Whether the served model's native drafter drafts every round (`NativeDrafter.every_round`): no drafting backoff.
+
+/// Whether the served model's native drafter drafts every round (`NativeDrafter.every_round`): no round policy.
 pub fn nativeEveryRound(xfm: *const Transformer) bool {
     const nd = nativeDrafter(xfm) orelse return false;
     return nd.size >= @offsetOf(abi.NativeDrafter, "every_round") + @sizeOf(bool) and nd.every_round;
