@@ -1064,6 +1064,10 @@ pub const LayerCache = extern struct {
     /// counts them so at every width. Absent from a plugin built before it (`min_size`); read the layout through
     /// `CacheHooks.readLayout`.
     activation_width: bool = false,
+    /// The dtype of an affine store's scales and biases in this layer's buffers: `unset` = the activation dtype. The
+    /// price (`kit.bill.kvLayerBytes`) and conformance size the scales from it, never from an assumption. Absent from a
+    /// plugin built before it; read the layout through `CacheHooks.readLayout`.
+    scale_dtype: DType = .unset,
 
     /// The entry size before `activation_width`: a plugin built before it writes entries this long.
     pub const min_size: u32 = @offsetOf(LayerCache, "activation_width");

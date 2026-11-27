@@ -39,6 +39,13 @@ pub const KvStore = struct {
             else => .{ .bits = bits, .elem_bytes = actBytes(act) },
         };
     }
+
+    /// The store of a layer that declares its affine scales' dtype (`LayerCache.scale_dtype`): an affine store's scales
+    /// and biases at that dtype; a dense store, or `unset`, unchanged.
+    pub fn withScales(s: KvStore, scale: DType) KvStore {
+        if (s.bits == 0 or scale == .unset) return s;
+        return .{ .bits = s.bits, .elem_bytes = actBytes(scale) };
+    }
 };
 
 /// The engine's affine KV group (`KVQuantConfig.affine`).

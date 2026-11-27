@@ -71,7 +71,9 @@ pub const Binding = struct {
 
     /// One geometry of layers that keep their own KV, how many layers have it, and whether they keep a ring
     /// (`CacheFacts.sliding_ring`; a sliding layer without one keeps every row, as a full layer does).
-    pub const KvLayers = struct { heads: u32 = 0, k_dim: u32 = 0, v_dim: u32 = 0, ring: bool = false, activation: bool = false, layers: u32 = 0 };
+    /// One own-KV layer geometry of the layout: its heads and widths, whether it is a ring, whether it keeps the
+    /// activation dtype at every width, and its affine scales' dtype (`LayerCache.scale_dtype`, unset = activation).
+    pub const KvLayers = struct { heads: u32 = 0, k_dim: u32 = 0, v_dim: u32 = 0, ring: bool = false, activation: bool = false, scale: abi.DType = .unset, layers: u32 = 0 };
     pub const max_kv_shapes = 8;
 
     pub fn billTerms(b: *const Binding) BillTerms {
@@ -118,12 +120,12 @@ pub const Binding = struct {
     fn addKvLayer(t: *BillTerms, l: abi.LayerCache, ring: bool) void {
         if (l.kv_heads == 0 or l.k_dim == 0) return;
         const act = l.activation_width;
-        for (t.kv_shapes[0..t.kv_shape_count]) |*k| if (k.heads == l.kv_heads and k.k_dim == l.k_dim and k.v_dim == l.v_dim and k.ring == ring and k.activation == act) {
+        for (t.kv_shapes[0..t.kv_shape_count]) |*k| if (k.heads == l.kv_heads and k.k_dim == l.k_dim and k.v_dim == l.v_dim and k.ring == ring and k.activation == act and k.scale == l.scale_dtype) {
             k.layers += 1;
             return;
         };
         if (t.kv_shape_count == max_kv_shapes) return;
-        t.kv_shapes[t.kv_shape_count] = .{ .heads = l.kv_heads, .k_dim = l.k_dim, .v_dim = l.v_dim, .ring = ring, .activation = act, .layers = 1 };
+        t.kv_shapes[t.kv_shape_count] = .{ .heads = l.kv_heads, .k_dim = l.k_dim, .v_dim = l.v_dim, .ring = ring, .activation = act, .scale = l.scale_dtype, .layers = 1 };
         t.kv_shape_count += 1;
     }
 
