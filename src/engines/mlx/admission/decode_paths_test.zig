@@ -88,6 +88,11 @@ fn initSlot(r: *Rig, slot: *Slot, prompt: []u32) void {
     slot.enable_mtp = false;
     slot.enable_pld = false;
     slot.enable_drafter = false;
+    slot.prefill_checkpoints = null;
+    slot.checked_out_restore = false;
+    slot.entry_loans = @splat(.none);
+    slot.ctx = undefined;
+    slot.ctx.plugin_slot = 0;
     slot.rec = .{ .keep = r.open(.keep) };
     r.rs().admit(&slot.rec, .{}, .decode);
 }
@@ -371,13 +376,18 @@ test "decode path A10: an unpriced slot's prompt working set is its prompt class
     try testing.expectEqual(in_prompt - reserve_mod.withMargin(t.terms.estimate + t.terms.prompt) + reserve_mod.withMargin(t.terms.estimate), rs.need(null, .{}, .prompt, .running));
 }
 
-test "decode path A14: an unpriced model whose shell names no attention heads has an empty estimate, refused by name" {
-    var cfg = denseCfg();
-    cfg.num_attention_heads = 0;
-    try testing.expect(prefill_chunk.unpricedEstimateEmpty(&cfg));
-    const t = admit.prefillTermsNow(&cfg, 4096, 256, .dense, .{});
-    try testing.expectEqual(@as(u64, 0), t.terms.at(.prompt));
-    // A model with heads has an estimate.
+test "decode path A14: only an unpriced model whose estimate is empty is refused; no attention heads is not enough" {
+    // No attention heads named, but KV and state a token: an estimate, served.
+    var heads0 = denseCfg();
+    heads0.num_attention_heads = 0;
+    try testing.expect(!prefill_chunk.unpricedEstimateEmpty(&heads0));
+    try testing.expect(admit.prefillTermsNow(&heads0, 4096, 256, .dense, .{}).terms.at(.prompt) > 0);
+    // Nothing a token and nothing a slot: the estimate would reserve nothing its requests keep. Refused by name.
+    var empty = denseCfg();
+    empty.num_attention_heads = 0;
+    empty.num_key_value_heads = 0;
+    empty.head_dim = 0;
+    try testing.expect(prefill_chunk.unpricedEstimateEmpty(&empty));
     const ok = denseCfg();
     try testing.expect(!prefill_chunk.unpricedEstimateEmpty(&ok));
 }
@@ -466,4 +476,223 @@ test "decode path A07: every width's claim carries the request's media rows besi
     const media: u64 = 20 * 1024 * 5120 * 2;
     steps.widthClaims(ladder[0..n], 0, media, widths[0..n]);
     for (ladder[0..n], widths[0..n]) |l, w| try testing.expectEqual(l.terms.prompt + media, w.prompt);
+}
+
+// ── the plugin's own state, the decode group, the model's lazy builds ──
+
+const abi = @import("../../../abi/plugin.zig");
+const plugin_driver = @import("../plugin/driver.zig");
+const sweep_mod = @import("sweep.zig");
+const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
+
+fn zerosIn(s: mlx.mlx_stream, shape: []const c_int) !mlx.mlx_array {
+    var a = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(a);
+    try mlx.check(mlx.mlx_zeros(&a, shape.ptr, shape.len, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(a));
+    return a;
+}
+
+/// A plugin whose one array is listed under the slot id `fake_owner` (`CacheHooks.slot_arrays`).
+const Fake = struct {
+    var owner: u32 = 0;
+    var arr: mlx.mlx_array = .{ .ctx = null };
+
+    fn slotArrays(_: *anyopaque, slot: u32, at: u32, out: [*]abi.Array, cap: u32) callconv(.c) u32 {
+        if (slot != owner or at > 0 or cap == 0 or arr.ctx == null) return 0;
+        out[0] = .{ .ctx = arr.ctx };
+        return 1;
+    }
+
+    const cache: abi.CacheHooks = .{ .slot_arrays = &slotArrays };
+    const table: abi.ModelTable = blk: {
+        var t = @import("../../../plugins/llama/plugin.zig").table;
+        t.cache = &cache;
+        break :blk t;
+    };
+};
+
+test "decode path continue: a slot's listed plugin state parks in its model's account at close; the slot that continues it takes it" {
+    if (comptime !metal) return error.SkipZigTest;
+    var r: Rig = undefined;
+    r.init(64 * gib);
+    defer r.deinit();
+    const model = r.open(.model);
+    r.model.account = @bitCast(model);
+    var dummy: u8 = 0;
+    var bound: plugin_driver.Bound = .{ .table = &Fake.table, .model = &dummy };
+    r.xfm.plugin = &bound;
+    var prompt: [16]u32 = @splat(0);
+    var a: Slot = undefined;
+    initSlot(&r, &a, &prompt);
+    a.cache = try KVCache.init(testing.allocator, 0);
+    defer a.cache.deinit();
+    a.ctx.plugin_slot = 7;
+    Fake.owner = 7;
+    // The plugin's drafter ring for slot 7, built in a forward's step account.
+    const step = r.open(.step);
+    {
+        const prev = mlx_accounts.enter(step.index);
+        defer mlx_accounts.leave(prev);
+        Fake.arr = try zerosIn(r.xfm.s, &.{ 1024, 1024 });
+    }
+    defer {
+        _ = mlx.mlx_array_free(Fake.arr);
+        Fake.arr = .{ .ctx = null };
+    }
+    // The sweep after the forward: the slot's.
+    sweep_mod.sweepSlot(&r.sch, &a);
+    try testing.expectEqual(a.rec.keep.index, recorder_mlx.ownerOf(Fake.arr).?);
+    // The slot ends, the plugin keeps the ring parked: the model's, and its accounts close without taking it.
+    steps.parkToModel(&r.sch, &a, 7);
+    try testing.expectEqual(model.index, recorder_mlx.ownerOf(Fake.arr).?);
+    reserve_live.closeAccounts(&r.sch, a.rec);
+    try testing.expectEqual(model.index, recorder_mlx.ownerOf(Fake.arr).?);
+    try testing.expect(r.rs().heldNow(model) >= 4 * mib);
+    // A new request continues slot 7's ring (`Forward.adopt_slot`): the plugin lists it under slot 9 now, and the
+    // new slot's first sweep takes it (continue, model to keep).
+    var b: Slot = undefined;
+    initSlot(&r, &b, &prompt);
+    b.cache = try KVCache.init(testing.allocator, 0);
+    defer b.cache.deinit();
+    b.ctx.plugin_slot = 9;
+    Fake.owner = 9;
+    sweep_mod.sweepSlot(&r.sch, &b);
+    try testing.expectEqual(b.rec.keep.index, recorder_mlx.ownerOf(Fake.arr).?);
+    try testing.expectEqual(@as(u64, 0), r.rs().heldNow(model));
+    // The id the park reads is the slot's before its release clears it.
+    b.ctx.plugin_slot = 0;
+    b.legacy_gen = null;
+    try testing.expectEqual(@as(u32, 0), steps.pluginSlotOf(&b));
+}
+
+test "decode path D5: an unpriced plugin's observed claim is never 0 when its listed state is empty" {
+    // A slot whose keep account holds nothing (state outside MLX, or not listed): the model's own rate a token still
+    // claims the headroom's rows.
+    try testing.expectEqual(@as(u64, 0), steps.observedBytes(0, 512, 256));
+    try testing.expectEqual(@as(u64, 256 * 4096), steps.observedClaimBytes(0, 512, 256, 4096));
+    // A recorded rate above the model's is kept.
+    try testing.expectEqual(@as(u64, 256 * 8192), steps.observedClaimBytes(512 * 8192, 512, 256, 4096));
+    // The engine's rate for an unpriced shell is not 0.
+    const cfg = denseCfg();
+    try testing.expect(@import("bills.zig").sessionBytesPerToken(&cfg, 16) > 0);
+}
+
+test "decode path GDN group: the merged state is an exact claim made before the merge, in the decode class, released at the split" {
+    if (comptime !metal) return error.SkipZigTest;
+    const group_mod = @import("../ssm/group.zig");
+    const SSMCacheEntry = @import("../ssm/entry.zig").SSMCacheEntry;
+    var r: Rig = undefined;
+    r.init(64 * gib);
+    defer r.deinit();
+    r.xfm.ssm_group = .{};
+    defer r.xfm.ssm_group.deinit();
+    const g = &r.xfm.ssm_group;
+    var prompt: [64]u32 = @splat(0);
+    var slots: [2]Slot = undefined;
+    var ents: [2][1]SSMCacheEntry = undefined;
+    var ctxs: [2]ForwardCtx = undefined;
+    var cps: [2]*ForwardCtx = undefined;
+    var active: [2]*Slot = undefined;
+    for (&slots, &ents, &ctxs, &cps, &active) |*s, *e, *c, *cp, *a| {
+        initSlot(&r, s, &prompt);
+        s.cache = try KVCache.init(testing.allocator, 0);
+        const prev = mlx_accounts.enter(s.rec.keep.index);
+        defer mlx_accounts.leave(prev);
+        e[0] = .{ .conv_state = try zerosIn(r.xfm.s, &.{ 1, 3, 4096 }), .ssm_state = try zerosIn(r.xfm.s, &.{ 1, 16, 128, 128 }), .initialized = true };
+        s.ssm_entries = e[0..];
+        c.* = undefined;
+        c.ssm_entries = e[0..];
+        c.ssm_member_gen = group_mod.nextSsmMemberGen();
+        cp.* = c;
+        a.* = s;
+    }
+    defer for (&slots, &ents) |*s, *e| {
+        s.cache.deinit();
+        for (e) |*x| {
+            if (x.conv_state.ctx != null) _ = mlx.mlx_array_free(x.conv_state);
+            if (x.ssm_state.ctx != null) _ = mlx.mlx_array_free(x.ssm_state);
+        }
+    };
+    const one: u64 = (3 * 4096 + 16 * 128 * 128) * 4;
+    try testing.expectEqual(2 * one, steps.groupMergeBytes(g, &active));
+    // No room for the merge: no claim, and the step runs the slots one at a time (no merge made).
+    _ = r.rs().read();
+    const ceiling = r.ceiling;
+    r.ceiling = r.rs().recorded + one;
+    try testing.expect(!steps.claimGroup(&r.sch, &active));
+    try testing.expectEqual(@as(u64, 0), g.rec.terms.exact);
+    r.ceiling = ceiling;
+    // Room: the merge's bytes are the group record's exact claim before it allocates, in the decode class.
+    try testing.expect(steps.claimGroup(&r.sch, &active));
+    try testing.expectEqual(2 * one, g.rec.terms.exact);
+    try testing.expectEqual(reserve_mod.Phase.decode, g.rec.phase);
+    // The merge, in the model's step account; the step's adoption moves the merged layers to the group account.
+    const kinds = [_]group_mod.SsmMergeKind{.{ .linear = true }};
+    {
+        const sc = steps.enterStep(&r.sch, &r.model);
+        defer sc.leave();
+        const bound = try group_mod.ssmBindTickState(testing.allocator, r.xfm.s, g, &cps, &kinds, true);
+        for (bound.merged) |*m| {
+            try mlx.check(mlx.mlx_array_eval(m.conv_state));
+            try mlx.check(mlx.mlx_array_eval(m.ssm_state));
+        }
+    }
+    steps.adoptGroups(&r.sch, &r.model);
+    const gh: reserve_mod.Handle = @bitCast(g.account);
+    try testing.expectEqual(gh.index, g.rec.keep.index);
+    const held = r.rs().heldNow(gh);
+    try testing.expect(held >= 2 * one and held < 2 * one + 64 * 1024);
+    // Held and claimed are the same bytes, counted once.
+    steps.settleGroup(&r.sch, &r.model);
+    try testing.expect(g.rec.terms.exact <= 2 * one);
+    // The same members again: a stable group merges nothing and claims nothing more.
+    try testing.expectEqual(@as(u64, 0), steps.groupMergeBytes(g, &active));
+    try testing.expect(steps.claimGroup(&r.sch, &active));
+    try testing.expect(g.rec.terms.exact <= 2 * one);
+    // The split: each member takes its row back; the group is no longer live and its claim ends.
+    for (&cps) |c| try group_mod.ssmGroupReleaseCtx(g, r.xfm.s, c);
+    try testing.expect(!g.live);
+    steps.settleGroup(&r.sch, &r.model);
+    try testing.expectEqual(@as(u64, 0), g.rec.terms.exact);
+}
+
+test "decode path model_scope: a plugin's model-level build in the host's model scope is its model's, not the forward's" {
+    if (comptime !metal) return error.SkipZigTest;
+    var r: Rig = undefined;
+    r.init(64 * gib);
+    defer r.deinit();
+    const model = r.open(.model);
+    r.model.account = @bitCast(model);
+    var builtin_host: @import("../../../host/plugin_host_impl.zig").Builtin = undefined;
+    builtin_host.init(.{ .allocator = testing.allocator });
+    defer builtin_host.deinit();
+    const host = try @import("../../../sdk/host.zig").Host.of(builtin_host.host());
+    const ms = host.modelScope() orelse return error.NoModelScope;
+    // A prompt forward of the model: its work account, the model marked.
+    const work = r.open(.work);
+    const prev = mlx_accounts.enter(work.index);
+    defer mlx_accounts.leave(prev);
+    const mark = steps.markModel(&r.sch, &r.model);
+    // qwen4_exp's QSA block constants, a model-level cache built lazily inside the forward.
+    const Trunk = @import("../../../plugins/qwen4_exp/trunk.zig").Trunk;
+    var t: Trunk = undefined;
+    t.qsa_consts = .{};
+    defer t.qsa_consts.deinit();
+    t.s = r.xfm.s;
+    t.model_scope = ms;
+    try t.ensureQsaConsts(65536, 4);
+    try mlx.check(mlx.mlx_synchronize(r.xfm.s));
+    try testing.expect(r.rs().heldNow(model) >= 2 * 65536 * 4);
+    try testing.expectEqual(@as(u64, 0), r.rs().heldNow(work));
+    // After the scope the forward's own allocations are the forward's again.
+    const x = try zerosIn(r.xfm.s, &.{ 256, 1024 });
+    defer _ = mlx.mlx_array_free(x);
+    try testing.expect(r.rs().heldNow(work) >= 1 * mib);
+    // No model marked: the scope keeps the thread's account.
+    mark.leave();
+    const tok = ms.enter();
+    try testing.expectEqual(work.index, mlx_accounts.current());
+    ms.leave(tok);
+    try testing.expectEqual(work.index, mlx_accounts.current());
 }

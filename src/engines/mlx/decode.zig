@@ -70,6 +70,13 @@ pub fn runDecodeTick(sch: *Scheduler, active_in: []*Slot) !void {
     defer {
         step_scope.leave();
         for (active_in) |s| if (!s.finished) steps.sweep(sch, s);
+        // A group that split during the tick (a member stepped alone, or finished) releases its claim.
+        for (active_in, 0..) |s, i| {
+            const first = for (active_in[0..i]) |o| {
+                if (o.model == s.model) break false;
+            } else true;
+            if (first) steps.settleGroup(sch, s.model);
+        }
     }
 
     // Every slot's decode grow is priced before the step that needs it and asks the reserve; a slot it does not fit

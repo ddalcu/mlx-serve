@@ -25,8 +25,17 @@ pub fn runBatchedDecodeTick(sch: *Scheduler, active: []*Slot) !void {
     // One model's batched step, in that model's step account.
     const step_scope = @import("../admission/steps.zig").enterStep(sch, active[0].model);
     defer step_scope.leave();
-    // The merged state the step kept for its group is the model's group account's.
-    defer @import("../admission/steps.zig").adoptGroups(sch, active[0].model);
+    const steps = @import("../admission/steps.zig");
+    // The merge of the slots' recurrent state is a claim; when it does not fit they step one at a time.
+    if (!steps.claimGroup(sch, active)) {
+        for (active) |s| try runSingleDecodeTick(sch, s);
+        return;
+    }
+    // The merged state the step kept for its group is the model's group account's; a group that split releases its claim.
+    defer {
+        steps.adoptGroups(sch, active[0].model);
+        steps.settleGroup(sch, active[0].model);
+    }
     var inner_err: ?anyerror = null;
     runBatchedDecodeTickInner(sch, active) catch |e| {
         inner_err = e;

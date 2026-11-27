@@ -238,7 +238,10 @@ pub fn drainCleanup(sch: *Scheduler) usize {
         // record must not outlive the bytes `s.deinit()` frees.
         if (s.prefix_cache) |hc| hc.releaseCheckout(@import("../admission/entries.zig").slotKey(s), "slot cleanup");
         @import("../admission/entries.zig").holdFor(sch, s, .none);
+        const park_id = @import("../admission/steps.zig").pluginSlotOf(s);
         releasePluginSlot(s);
+        // What the model keeps of the slot's arrays past its end (a parked drafter ring) is the model's from here on.
+        @import("../admission/steps.zig").parkToModel(sch, s, park_id);
         if (s.model.transformer) |xfm| if (xfm.qwen4Trunk()) |t| t.resetQsaPooledRope();
         // The record goes with the slot; its accounts close once its buffers are freed, so a buffer still alive (a
         // command buffer's, or one the sweep missed) moves to unscoped, where it still counts.
@@ -251,9 +254,12 @@ pub fn drainCleanup(sch: *Scheduler) usize {
             reserve_live.releaseLocked(sch, &s.rec);
         }
         const lease: models.Handle = @bitCast(s.model_lease);
+        const model = s.model;
         s.deinit();
         @import("../admission/entries.zig").endLoans(sch, loans);
         reserve_live.closeAccounts(sch, rec);
+        // A decode group the slot left that no longer runs releases its claim before its model can unload.
+        @import("../admission/steps.zig").settleGroup(sch, model);
         // Its model's lease ends with the slot's buffers (OL3).
         models.unlease(sch, lease);
     }

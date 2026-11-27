@@ -208,6 +208,66 @@ pub fn adoptGroups(sch: *Scheduler, m: *LoadedModel) void {
 
 const PersistentSsmGroup = @import("../ssm/group.zig").PersistentSsmGroup;
 
+/// The persistent decode group a batched step of model `m` merges into: a plugin trunk's own, else the engine's.
+fn groupOf(m: *LoadedModel) ?*PersistentSsmGroup {
+    const xfm = m.transformer orelse return null;
+    if (xfm.qwen4Trunk()) |t| return &t.ssm_group;
+    return &xfm.ssm_group;
+}
+
+/// The bytes a merge of `group`'s slots allocates: one copy of each slot's recurrent state (the merged layers are their
+/// rows concatenated; the slots keep their own). 0 when the slots keep no recurrent state, or when the live group
+/// already holds exactly these members (a stable group merges nothing).
+pub fn groupMergeBytes(group: *const PersistentSsmGroup, slots: []const *Slot) u64 {
+    var sum: u64 = 0;
+    var same = group.live and group.n == slots.len;
+    for (slots, 0..) |s, i| {
+        const ents = s.ssm_entries orelse continue;
+        if (same and (i >= group.keys.len or group.keys[i] != @intFromPtr(ents.ptr))) same = false;
+        for (ents) |*e| sum +|= @import("../ssm/entry.zig").ssmEntryBytes(e);
+    }
+    return if (same) 0 else sum;
+}
+
+/// Before a batched step of `slots` (one model): the merge of their recurrent state into the model's group is an
+/// exact claim on the group's record, whose account then holds the merged layers. False when it does not fit beside
+/// the other records: the slots then step one at a time, merging nothing.
+pub fn claimGroup(sch: *Scheduler, slots: []const *Slot) bool {
+    if (slots.len == 0) return true;
+    const rs = reserve_live.of(sch) orelse return true;
+    const g = groupOf(slots[0].model) orelse return true;
+    const want = groupMergeBytes(g, slots);
+    {
+        sch.queue_mu.lockUncancelable(sch.io);
+        defer sch.queue_mu.unlock(sch.io);
+        var h: reserve_mod.Handle = @bitCast(g.account);
+        if (rs.resolve(h) == null) {
+            h = rs.open(.group) orelse return true;
+            g.account = @bitCast(h);
+        }
+        g.rec.keep = h;
+        g.rec.phase = .decode;
+    }
+    if (want <= g.rec.terms.exact) return true;
+    return reserve_live.claimExact(sch, &g.rec, want - g.rec.terms.exact, .running) == .started;
+}
+
+/// After a model's decode tick: a group that split releases its claim; a live one keeps what its account holds.
+pub fn settleGroup(sch: *Scheduler, m: *LoadedModel) void {
+    const rs = reserve_live.of(sch) orelse return;
+    const g = groupOf(m) orelse return;
+    if (g.rec.terms.exact == 0) return;
+    sch.queue_mu.lockUncancelable(sch.io);
+    defer sch.queue_mu.unlock(sch.io);
+    if (!g.live) {
+        rs.endExact(&g.rec, g.rec.terms.exact);
+        rs.release(&g.rec);
+        return;
+    }
+    const held = rs.heldNow(g.rec.keep);
+    if (held < g.rec.terms.exact) rs.endExact(&g.rec, g.rec.terms.exact - held);
+}
+
 /// Idle, `queue_mu` held: no request decodes or prefills, so every model's step account must be empty; a leftover (a
 /// buffer no sweep reached) moves to unscoped, where it still counts, and is logged.
 pub fn syncIdleLocked(sch: *Scheduler) void {
@@ -218,6 +278,38 @@ pub fn syncIdleLocked(sch: *Scheduler) void {
         const left = rs.checkEmpty(h);
         if (left > 0) log.warn("[admission] idle: {d} KB left in a model's step account (moved to unscoped)\n", .{left >> 10});
     }
+}
+
+/// The cleanup drain, before a slot's accounts close: what the model keeps of the slot's own arrays after it ends (a
+/// native drafter's ring parked for a later request to continue, a module's state another request resumes) goes to
+/// the model's account (close with an heir), so it neither dies with the slot nor counts as unscoped. A later request
+/// that continues it takes it with its first sweep (the continue move, model to keep). `id` is the plugin slot the
+/// slot had before its release (`pluginSlotOf`, read before `releasePluginSlot` clears it).
+pub fn parkToModel(sch: *Scheduler, slot: *Slot, id: u32) void {
+    const rs = reserve_live.of(sch) orelse return;
+    const xfm = slot.model.transformer orelse return;
+    if (xfm.plugin == null or id == 0) return;
+    var arrays: [64]mlx.mlx_array = undefined;
+    var buf: [64]accounts.Recorder.Array = undefined;
+    sch.queue_mu.lockUncancelable(sch.io);
+    defer sch.queue_mu.unlock(sch.io);
+    const model: reserve_mod.Handle = @bitCast(slot.model.account);
+    if (rs.resolve(model) == null) return;
+    var at: u32 = 0;
+    while (true) {
+        const n = plugin_driver.auxSlotArrays(xfm, id, at, &arrays);
+        for (arrays[0..n], buf[0..n]) |a, *b| b.* = recorder_mlx.arr(a);
+        _ = rs.move(.close_with_heir, buf[0..n], model);
+        if (n < arrays.len) break;
+        at += @intCast(n);
+    }
+}
+
+/// The plugin slot id `slot`'s arrays are listed under (its own context's, else its Generator's), 0 when none.
+pub fn pluginSlotOf(slot: *const Slot) u32 {
+    if (slot.ctx.plugin_slot != 0) return slot.ctx.plugin_slot;
+    if (slot.legacy_gen) |*g| return g.ctx.plugin_slot;
+    return 0;
 }
 
 // ── decode grows ──
@@ -294,6 +386,12 @@ pub fn observedClaimDue(slot: *const Slot) bool {
     return used + price_mod.decodeRows(cfg) > slot.module_kv_cap;
 }
 
+/// PURE: the observed claim of `headroom` rows: the slot's recorded bytes per token over them, never below `rate` (the
+/// model's own bytes a token) over them, so a plugin whose recorded state is empty still claims its growth.
+pub fn observedClaimBytes(held: u64, used: u64, headroom: u64, rate: u64) u64 {
+    return @max(observedBytes(held, used, headroom), headroom *| rate);
+}
+
 /// What `slot`'s next step needs grown, or null. Priced and unpriced models alike; allocation-free. `keep_held` is the
 /// slot's keep account's bytes (read by `keepHeldNow` when the plugin keeps its own unpriced state).
 pub fn planSlotGrow(slot: *Slot, keep_held: u64) ?SlotGrow {
@@ -317,7 +415,10 @@ pub fn planSlotGrow(slot: *Slot, keep_held: u64) ?SlotGrow {
             const headroom = observedHeadroom(slot.max_tokens, slot.completion_tokens, rows);
             sg.module = .observed;
             sg.module_cap = used + headroom;
-            sg.grow.bytes = observedBytes(keep_held, used, headroom);
+            // The slot's recorded bytes per token, never below the model's own rate a token (a state the plugin does
+            // not list, or host mirrors outside MLX's allocator, would otherwise claim nothing).
+            const rate = @import("bills.zig").sessionBytesPerToken(cfg, price_mod.kvBitsOf(slot.cache.config));
+            sg.grow.bytes = observedClaimBytes(keep_held, used, headroom, rate);
             sg.grow.cap = sg.module_cap;
         }
     }
