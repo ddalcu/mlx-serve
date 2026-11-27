@@ -114,7 +114,8 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     // Before any forward: a position-0 run would reset the live state for rows nobody reads.
     if (f.want_hidden) return Verdict.refuse(.unsupported, "deepseek_v4: no hidden-state output (embeddings)");
     if (f.slots.len > 1 or f.rows == 0) return Verdict.refuse(.unsupported, "deepseek_v4: one slot's rows at a time");
-    m.owner = f.slots.slice()[0];
+    // A forward that names no slot (a direct call) keeps the owner the last slot set.
+    if (f.slots.len > 0) m.owner = f.slots.slice()[0];
     const in = Ids.of(f) catch return Verdict.refuse(.failed, "deepseek_v4: the token ids do not read back");
     defer in.deinit();
     const pos: usize = if (f.positions.len > 0) f.positions.slice()[0] else 0;
