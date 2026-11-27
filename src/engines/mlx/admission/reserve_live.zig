@@ -78,6 +78,8 @@ pub const Bound = struct {
     n_parked_gen: usize = 0,
     /// Alarms already logged once (an overrun, a leftover at a synchronize point, a reconciliation gap).
     overruns_logged: u64 = 0,
+    /// The records of models and jobs beyond the ones above (`models.zig`).
+    models: @import("models.zig").State = .{},
 
     fn job(b: *Bound, kind: reserve_mod.Kind) *Record {
         return switch (kind) {
@@ -124,7 +126,7 @@ fn read(ctx: ?*anyopaque, recorded: u64) reserve_mod.Live {
     _ = mlx.mlx_get_active_memory(&active);
     const cfg = b.ceiling_config;
     return .{
-        .ceiling = memory_ceiling.currentGpuMemoryCeiling(cfg, recorded),
+        .ceiling = memory_ceiling.recordedGpuMemoryCeiling(cfg, recorded),
         .pool_room = memory_ceiling.poolRoomNow(cfg, recorded),
         .active = active,
     };
@@ -134,6 +136,7 @@ fn read(ctx: ?*anyopaque, recorded: u64) reserve_mod.Live {
 /// is kept: the reserve's reading touches only accounts (OL1).
 pub fn beginPass(sch: *Scheduler) void {
     const b = sch.reserve orelse return;
+    @import("models.zig").refreshIdle(sch);
     var gated: ?*const model_mod.ModelConfig = null;
     var ungated = false;
     var n: usize = 0;
@@ -153,7 +156,8 @@ pub fn beginPass(sch: *Scheduler) void {
     sch.queue_mu.lockUncancelable(sch.io);
     defer sch.queue_mu.unlock(sch.io);
     b.n_models = n;
-    b.ceiling_config = if (ungated) null else gated;
+    // A waiting load's grant reads the ceiling with its own wired floor in it (LJ05).
+    b.ceiling_config = @import("models.zig").passCeilingConfig(gated, ungated, n, @import("models.zig").waitingLoadConfigLocked(b));
     alarmsLocked(b);
 }
 
@@ -174,6 +178,8 @@ fn openSlotLocked(b: *Bound, slot: *Slot) void {
     if (rs.resolve(slot.rec.keep) == null) slot.rec.keep = rs.open(.keep) orelse .none;
     if (rs.resolve(slot.rec.work) == null) slot.rec.work = rs.open(.work) orelse .none;
     slot.rec.step = stepOfLocked(b, slot.model);
+    // A streamed model's standing prompt room is this slot's to take over (A13).
+    @import("models.zig").takeStandingLocked(b, @bitCast(slot.model.account));
 }
 
 /// A model's step account, opened at its first decode.
@@ -350,6 +356,7 @@ pub fn loadClaim(sch: *Scheduler, resident: u64, transient: u64, config: ?*const
         if (b.n_models == 0) {
             b.ceiling_config = if (own_gated) config else null;
         } else if (!own_gated) b.ceiling_config = null;
+        b.models.load_config = config;
         b.load.keep = model;
     }
     switch (startOrWait(sch, &b.load, .{ .exact = resident, .claim = transient }, .prompt, 0, .{})) {

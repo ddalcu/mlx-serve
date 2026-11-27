@@ -183,16 +183,32 @@ fn freeFor(holder: Holder) u64 {
         .request => m.request,
         .idle_cache => m.idle,
     };
-    return switch (holder) {
+    const machine = switch (holder) {
         .request => metrics.getLoadRoomBytes(),
         .idle_cache => metrics.getAvailableMemBytes() -| metrics.osReserveBytes(metrics.getTotalMemBytes(), mlx.weightsInDeviceMemory()),
     };
+    return freeWithProcLimit(machine, metrics.getProcAvailableMemBytes());
+}
+
+/// PURE: free RAM as the ceiling counts it. On iOS the process is killed at its own limit (jetsam), which
+/// `os_proc_available_memory` reports (`proc`, 0 elsewhere): free RAM is the lower of the two there.
+pub fn freeWithProcLimit(machine: u64, proc: u64) u64 {
+    return if (proc > 0) @min(machine, proc) else machine;
 }
 
 /// THE ceiling helper: `available`, `/props`, the auto-context pin and the admission bill all read
 /// it, so the wired-limit floor cannot reach some of them and not others.
 pub fn currentGpuMemoryCeiling(config: ?*const model_mod.ModelConfig, active_mem: u64) u64 {
     return ceilingFor(config, active_mem, .request);
+}
+
+/// The reserve's ceiling, given every account's bytes (`recorded`: MLX's buffers and every foreign account, the
+/// Neural Engine's int8 copies among them). Each foreign byte is added back to free RAM once, as part of `recorded`,
+/// and counts once against the working-set limit, in the sum of footprints; nothing is added back twice (A04).
+pub fn recordedGpuMemoryCeiling(config: ?*const model_mod.ModelConfig, recorded: u64) u64 {
+    var cache_mem: usize = 0;
+    _ = mlx.mlx_get_cache_memory(&cache_mem);
+    return gpuCeilingWithWiredFloor(getGpuWorkingSetLimit(), recorded +| @as(u64, cache_mem), freeFor(.request), wiredCeilingFloorFor(config));
 }
 
 /// The ceiling the hot-cache clamp reads: the same terms over the idle figure.

@@ -54,8 +54,27 @@ const mtpCoarseBytes = @import("runtime/preflight.zig").mtpCoarseBytes;
 const drafterResidentBytes = @import("runtime/preflight.zig").drafterResidentBytes;
 const preflightVerdict = @import("runtime/preflight.zig").preflightVerdict;
 const mlxActiveBytes = @import("runtime/preflight.zig").mlxActiveBytes;
-const loadRequirementBytes = @import("runtime/preflight.zig").loadRequirementBytes;
 const scheduler_mod = @import("scheduler.zig");
+const reserve_live = @import("admission/reserve_live.zig");
+const models = @import("admission/models.zig");
+const preflight = @import("runtime/preflight.zig");
+
+/// A text load's claims with and without its sidecar: the bytes it keeps (the resident tensor bytes, the drafter at
+/// its loaded width, the MTP sidecar, the coarse head, the n-gram table) and its own transient (`preflight.zig`
+/// `loadTransientBytes`). The load path and the registry gate read the same two figures (LJ07).
+pub const TextClaims = struct { with: preflight.LoadClaim, without: preflight.LoadClaim };
+
+pub fn textClaims(io: std.Io, gpa: std.mem.Allocator, model_dir: []const u8, config: *const model_mod.ModelConfig, model_bytes: u64, sidecar: []const u8, mtp_on: bool) TextClaims {
+    const drafter_disk: u64 = if (sidecar.len == 0) 0 else modelDiskBytes(io, sidecar);
+    const drafter_bytes: u64 = if (sidecar.len == 0) 0 else drafterResidentBytes(drafter_disk, dflash_mod.sidecarQuantBits(io, gpa, sidecar));
+    const mtp_bytes = mtpSidecarDiskBytes(io, gpa, model_dir, mtp_on);
+    const coarse_bytes = if (mtp_on) mtpCoarseBytes(config, mtp_mod.hasMtpHead(io, gpa, model_dir)) else 0;
+    const pack = preflight.packTransient(io, gpa, model_dir, config);
+    return .{
+        .with = preflight.textLoadClaim(io, config, pack, model_bytes, drafter_bytes, drafter_disk, mtp_bytes, coarse_bytes),
+        .without = preflight.textLoadClaim(io, config, pack, model_bytes, 0, 0, mtp_bytes, coarse_bytes),
+    };
+}
 
 /// Phase A1 → Plan 05: do the full model load on the inference thread.
 /// mlx ops here bind to this thread's GPU stream from t0; subsequent
@@ -72,6 +91,17 @@ const scheduler_mod = @import("scheduler.zig");
 /// caller decides how to surface (startup → recordLoadError + signal
 /// started; on-demand → req.error_name + done broadcast).
 pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
+    // Every early return before the weights are in gives its grant back (a load that waited and was granted, then
+    // failed before it ran on the grant, leaves no claim behind: LJ04) and closes the model's accounts; a load whose
+    // claim waits keeps its queue entry. No grant outlives the load either way.
+    defer _ = models.loadEnded(sch);
+    loadBody(sch, params) catch |err| {
+        if (err != error.LoadWaitsForMemory) models.loadFailed(sch, params.entry);
+        return err;
+    };
+}
+
+fn loadBody(sch: *Scheduler, params: anytype) !void {
     // ── An engine beside MLX: a GGUF on ds4 or llama.cpp (the stub config/tok/chat_config move onto the entry),
     //    or an MLX pack on the Neural Engine. `params` is `LoadParams` (startup) or `*LoadRequest` (cold load).
     const Ty = @TypeOf(params);
@@ -81,7 +111,15 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // A model an outside engine plugin names is its, over every built-in.
     if (@import("../../host/plugins/loader.zig").engineFor(std.fs.path.basename(params.model_dir))) |p| return engines_load.loadOutside(sch, params, p);
     const ane_declined = if (@hasField(Inner, "ane_declined")) params.ane_declined else false;
-    if (params.gguf == null and engines_served.aneWanted(params.config, params.ane) and !ane_declined and engines_load.aneAdmit(sch, params) and try engines_load.aneOpen(sch, params)) return;
+    if (params.gguf == null and engines_served.aneWanted(params.config, params.ane) and !ane_declined and engines_load.aneAdmit(sch, params)) {
+        const built = engines_load.aneOpen(sch, params) catch |e| {
+            models.aneBuilt(sch, params.entry, null);
+            return e;
+        };
+        // Built: its copies are the model's foreign bytes; declined: the claim goes back and the GPU serves it.
+        models.aneBuilt(sch, params.entry, if (built) engines_load.aneBytes(sch.allocator, params.model_dir, params.ane_slots) else null);
+        if (built) return;
+    }
     if (params.gguf) |route| return engines_load.loadGguf(sch, params, route);
     // ── media-gen fast path: the (stub) config's model_type marks an image/
     //    audio/video model (FLUX / Qwen3-TTS / LTX). Build the modality engine
@@ -92,7 +130,12 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         try doLoadGenOnInferenceThread(sch, params, modality);
         return;
     }
-    const model_bytes = params.resident_model_bytes orelse blk: {
+    // A Thunderbolt pair plans the model before it loads (a type with no multi-Mac path is refused by name there),
+    // and before the claim: the plan's one reading of free memory sets the split, and the local share is what this
+    // load claims (LJ23). Once planned, `residentModelDiskBytes` bills the plan's share.
+    const paired = params.config.plugin != null and distributed.serves(params.model_dir);
+    if (params.config.plugin != null) _ = try distributed.planFor(params.model_dir, params.config);
+    const model_bytes = (if (paired) null else params.resident_model_bytes) orelse blk: {
         const scanned = try residentModelDiskBytes(sch.allocator, sch.io, params.model_dir, params.config);
         break :blk residentGateBytes(scanned, params.entry.bytes_on_disk, true).?;
     };
@@ -115,40 +158,38 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     else
         null;
     defer if (in_dir_drafter) |p| sch.allocator.free(p);
-    makeRoomInRam(sch, params.entry.id, model_bytes);
+    const sidecar_found: []const u8 = chosen_drafter orelse in_dir_drafter orelse "";
+    const claims = textClaims(sch.io, sch.allocator, params.model_dir, params.config, model_bytes, sidecar_found, params.config.mtp_override orelse params.mtp_enabled);
+    var claim = claims.with;
+    makeRoomInRam(sch, params.entry.id, claim.figure());
     const live_before = mlxActiveBytes();
     if (!scheduler_mod.skip_mem_preflight) {
         const gb = 1024.0 * 1024.0 * 1024.0;
-        const sidecar: []const u8 = chosen_drafter orelse in_dir_drafter orelse "";
-        const drafter_bytes: u64 = if (sidecar.len == 0) 0 else drafterResidentBytes(modelDiskBytes(sch.io, sidecar), dflash_mod.sidecarQuantBits(sch.io, sch.allocator, sidecar));
-        const mtp_on = params.config.mtp_override orelse params.mtp_enabled;
-        const mtp_bytes = mtpSidecarDiskBytes(sch.io, sch.allocator, params.model_dir, mtp_on);
-        const coarse_bytes = if (mtp_on) mtpCoarseBytes(params.config, mtp_mod.hasMtpHead(sch.io, sch.allocator, params.model_dir)) else 0;
-        const weights_bytes = model_bytes + drafter_bytes + mtp_bytes + coarse_bytes;
-        const avail_bytes = availForLoad(sch.io, weights_bytes);
-        log.info("[preflight] weights ~{d:.2} GB, available {d:.2} GB\n", .{
+        const avail_bytes = availForLoad(sch.io, claim.figure());
+        log.info("[preflight] weights ~{d:.2} GB, load transient ~{d:.2} GB, available {d:.2} GB\n", .{
             @as(f64, @floatFromInt(model_bytes)) / gb,
+            @as(f64, @floatFromInt(claim.transient)) / gb,
             @as(f64, @floatFromInt(avail_bytes)) / gb,
         });
-        if (drafter_bytes > 0) log.info("[preflight] drafter ~{d:.2} GB at {s}\n", .{ @as(f64, @floatFromInt(drafter_bytes)) / gb, sidecar });
-        if (mtp_bytes > 0) log.info("[preflight] mtp sidecar ~{d:.2} GB\n", .{@as(f64, @floatFromInt(mtp_bytes)) / gb});
-        if (coarse_bytes > 0) log.info("[preflight] mtp coarse head ~{d:.2} GB\n", .{@as(f64, @floatFromInt(coarse_bytes)) / gb});
-        switch (preflightVerdict(model_bytes, drafter_bytes, avail_bytes, in_dir_drafter != null)) {
+        if (claims.with.exact > claims.without.exact) log.info("[preflight] drafter ~{d:.2} GB at {s}\n", .{ @as(f64, @floatFromInt(claims.with.exact - claims.without.exact)) / gb, sidecar_found });
+        switch (preflightVerdict(claims.with, claims.without, avail_bytes, in_dir_drafter != null)) {
             .fits => {},
             .drop_drafter => {
                 log.warn("[dflash] sidecar at {s} skipped: model + drafter need ~{d:.1} GB free, {d:.1} GB available; the model loads without it\n", .{
-                    sidecar,
-                    @as(f64, @floatFromInt(loadRequirementBytes(weights_bytes))) / gb,
+                    sidecar_found,
+                    @as(f64, @floatFromInt(claims.with.figure())) / gb,
                     @as(f64, @floatFromInt(avail_bytes)) / gb,
                 });
                 sch.allocator.free(in_dir_drafter.?);
                 in_dir_drafter = null;
+                claim = claims.without;
             },
             .refuse => {
-                log.err("Insufficient memory to load model: needs ~{d:.1} GB free ({d:.1} GB of weights{s} plus headroom for warmup buffers and a baseline KV cache) but only {d:.1} GB is available. Close other models/apps (or wait for a prior mlx-serve to fully exit) and retry; pass --skip-mem-preflight to override.{s}\n", .{
-                    @as(f64, @floatFromInt(loadRequirementBytes(weights_bytes))) / gb,
-                    @as(f64, @floatFromInt(weights_bytes)) / gb,
-                    if (drafter_bytes > 0) " and drafter" else "",
+                log.err("Insufficient memory to load model: needs ~{d:.1} GB free ({d:.1} GB of weights{s} plus {d:.1} GB the load itself holds beside them) but only {d:.1} GB is available. Close other models/apps (or wait for a prior mlx-serve to fully exit) and retry; pass --skip-mem-preflight to override.{s}\n", .{
+                    @as(f64, @floatFromInt(claim.figure())) / gb,
+                    @as(f64, @floatFromInt(claim.exact)) / gb,
+                    if (claims.with.exact > claims.without.exact) " and drafter" else "",
+                    @as(f64, @floatFromInt(claim.figure() - claim.exact)) / gb,
                     @as(f64, @floatFromInt(avail_bytes)) / gb,
                     if (params.config.exl3 != null) " This Sushi pack keeps its experts resident here; `sushi` can stream them from SSD." else "",
                 });
@@ -156,15 +197,15 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             },
         }
     }
-    // The load's GPU bytes are a claim on the reserve, behind every waiting grow; the host-RAM preflight above is the
-    // loader's own (mapped shards page in from RAM no record reserves).
-    {
-        const sidecar: []const u8 = chosen_drafter orelse in_dir_drafter orelse "";
-        const drafter_bytes: u64 = if (sidecar.len == 0) 0 else drafterResidentBytes(modelDiskBytes(sch.io, sidecar), dflash_mod.sidecarQuantBits(sch.io, sch.allocator, sidecar));
-        try @import("admission/reserve_live.zig").loadClaim(sch, model_bytes + drafter_bytes, @import("runtime/preflight.zig").loadTransientBytes(model_bytes + drafter_bytes), params.config, @import("admission/reserve_live.zig").openModel(sch, params.entry));
-    }
-    // The weights are the process's once loaded (in active memory): the claim ends with the load, either way.
-    defer @import("admission/reserve_live.zig").endJob(sch, .load);
+    // The load's claim, bare: its kept bytes exact and its own transient estimated, the figure RAM eviction and the
+    // registry gate read (C1). The model's account opens now; the load runs in it, so its held bytes cover the claim as
+    // the weights land, and they stay the model's after the claim ends.
+    const model_account = reserve_live.openModel(sch, params.entry);
+    try reserve_live.loadClaim(sch, claim.exact, claim.transient, params.config, model_account);
+    var claim_open = true;
+    defer if (claim_open) reserve_live.endJob(sch, .load);
+    const load_scope = reserve_live.scope(sch, model_account);
+    defer load_scope.leave();
 
     {
         const sidecar = chosen_drafter orelse in_dir_drafter orelse "";
@@ -185,8 +226,6 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // Weights — first mlx call. Binds the stream on this thread.
     const weights_ptr = try sch.allocator.create(Weights);
     errdefer sch.allocator.destroy(weights_ptr);
-    // A Thunderbolt pair plans the model before it loads (a type with no multi-Mac path is refused by name there).
-    if (params.config.plugin != null) _ = try distributed.planFor(params.model_dir, params.config);
     // A served plugin reads the pack's tensors itself (`plugin/driver.zig`): the entry's map holds only the vision
     // tower, for the encoder below.
     const served = params.config.plugin != null;
@@ -690,6 +729,14 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         _ = modules.call("qwen4_build_draft_rerank", .{t});
     };
 
+    // The weights, heads and towers are in: the load's claim ends here, before any warm-up (LJ03). What they hold
+    // stays in the model's account; a warm request is a slot with its own claim.
+    reserve_live.endJob(sch, .load);
+    claim_open = false;
+    // A streamed load sized its bank to leave one prompt's room: that room stands as the model's claim until the
+    // prompt's slot takes it over (A13).
+    if (served) models.standRoom(sch, model_account, plugin_driver.streamPromptRoom(params.config));
+
     // ANE prefill-MLP offload (`--ane-prefill`, perf-plan-aug-17 P5): built
     // HERE because the mlx dequant must run on the inference thread (sole
     // MLX caller), with the chunk width resolved through the server's own
@@ -727,7 +774,10 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 cfg.longCtxGated(),
                 pinned,
             ));
+            // The int8 copies are a foreign account of the model, claimed before the build (LJ18, LJ19).
+            models.anePrefillBegin(sch, params.entry);
             xfm_ptr.buildAnePrefill(sch.io, chunk, ane_mod.splitShare(), sch.ane_headroom_resolver);
+            models.anePrefillEnd(sch, params.entry);
         } else {
             log.warn("[ane] --ane-prefill: no prefill-chunk resolver on this load path — disabled\n", .{});
         }

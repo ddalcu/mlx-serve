@@ -36,17 +36,33 @@ const recordLoadError = @import("thread.zig").recordLoadError;
 const runGenRequests = @import("media_runner.zig").runGenRequests;
 const popCleanup = @import("../scheduler.zig").popCleanup;
 const reserve_live = @import("../admission/reserve_live.zig");
+const models = @import("../admission/models.zig");
 
+/// Whether the loop has work it can run now. A load, vision, embedding or media job whose claim waits is parked: it
+/// left the head of its queue for the reserve's, and it is no work until its grant wakes the loop (R2), so the loop
+/// sleeps instead of spinning on it.
 pub fn hasWorkPendingLocked(sch: *const Scheduler) bool {
     return sch.pending.items.len > 0 or
         sch.decoding.items.len > 0 or
-        sch.vision_queue.items.len > 0 or
-        sch.embed_queue.items.len > 0 or
+        (sch.vision_queue.items.len > 0 and !reserve_live.jobWaitsLocked(@constCast(sch), .vision)) or
+        (sch.embed_queue.items.len > 0 and !reserve_live.jobWaitsLocked(@constCast(sch), .embed)) or
         sch.cleanup_queue.len > 0 or
-        sch.load_queue.items.len > 0 or
-        sch.gen_queue.items.len > 0 or
+        (sch.load_queue.items.len > 0 and !models.loadParkedLocked(sch)) or
+        (sch.gen_queue.items.len > 0 and !reserve_live.genParkedLocked(sch)) or
         sch.unload_queue.items.len > 0 or
         warm_requests.owesStepLocked(sch);
+}
+
+/// The idle tick a parked wait is checked again on.
+pub const parked_tick_ms: u32 = 1000;
+
+/// How long the loop may park while work waits in the reserve's queues: a wait only another process can end (free
+/// RAM coming back) is checked again on the idle tick; a grant within the process wakes the loop at once. Null = no
+/// parked work, park until woken. Caller holds `queue_mu`.
+pub fn parkedTickMsLocked(sch: *const Scheduler) ?u32 {
+    const b = sch.reserve orelse return null;
+    if (b.reserve.new_work.head == null and b.reserve.grows.head == null) return null;
+    return parked_tick_ms;
 }
 
 pub const idleEvictTickMs = @import("../../../host/http/server.zig").idleEvictTickMs;
@@ -107,8 +123,8 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
         {
             sch.queue_mu.lockUncancelable(sch.io);
             defer sch.queue_mu.unlock(sch.io);
-            // A load whose claim waits stays at the head of the load queue until its grant.
-            if (sch.load_queue.items.len > 0 and !reserve_live.jobWaitsLocked(sch, .load)) {
+            // A load whose claim waits stays at the head of the load queue, parked, until its grant.
+            if (sch.load_queue.items.len > 0 and !models.loadParkedLocked(sch)) {
                 load_req = sch.load_queue.orderedRemove(0);
             }
             if (sch.unload_queue.items.len > 0) {
@@ -148,13 +164,7 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
 /// Cleanup, vision and embed work, drained on the inference thread. Returns
 /// whether there was any.
 pub fn drainSideQueues(sch: *Scheduler) bool {
-    // 0a. Drain slots queued for cleanup. Conn threads hand finished
-    //     slots here in `complete()` — we own the mlx stream binding,
-    //     so freeing per-slot KVCache + vision_embeddings + ssm_entries
-    //     is safe here even though those slots' arrays might trigger
-    //     real GPU memory release on refcount-zero.
-    var cleanup_batch: [16]*Slot = undefined;
-    var cleanup_n: usize = 0;
+    const cleanup_n = drainCleanup(sch);
     // 0b. Drain any pending vision/embed work. These run synchronously on
     //     behalf of conn threads waiting in `encodeVision` /
     //     `computeEmbedding`. Processed here (not concurrently with decode
@@ -166,10 +176,6 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
     {
         sch.queue_mu.lockUncancelable(sch.io);
         defer sch.queue_mu.unlock(sch.io);
-        while (cleanup_n < cleanup_batch.len) {
-            cleanup_batch[cleanup_n] = popCleanup(&sch.cleanup_queue) orelse break;
-            cleanup_n += 1;
-        }
         // A job whose claim waits in the reserve's new-work queue stays at the head of its queue until its grant.
         while (vision_n < vision_batch.len and sch.vision_queue.items.len > 0 and !reserve_live.jobWaitsLocked(sch, .vision)) {
             vision_batch[vision_n] = sch.vision_queue.orderedRemove(0);
@@ -178,6 +184,32 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
         while (embed_n < embed_batch.len and sch.embed_queue.items.len > 0 and !reserve_live.jobWaitsLocked(sch, .embed)) {
             embed_batch[embed_n] = sch.embed_queue.orderedRemove(0);
             embed_n += 1;
+        }
+    }
+    for (vision_batch[0..vision_n], 0..) |req, i| if (!runVisionEncode(sch, req)) {
+        requeueFront(sch, *VisionEncodeRequest, &sch.vision_queue, vision_batch[i..vision_n]);
+        break;
+    };
+    for (embed_batch[0..embed_n], 0..) |req, i| if (!runEmbedRequest(sch, req)) {
+        requeueFront(sch, *EmbedRequest, &sch.embed_queue, embed_batch[i..embed_n]);
+        break;
+    };
+    return cleanup_n + vision_n + embed_n > 0;
+}
+
+/// 0a. Drains up to 16 slots queued for cleanup and returns how many. Conn threads hand finished slots here in
+/// `complete()` — we own the mlx stream binding, so freeing per-slot KVCache + vision_embeddings + ssm_entries is
+/// safe here even though those slots' arrays might trigger real GPU memory release on refcount-zero. A model's
+/// teardown runs it until the model's leases drain.
+pub fn drainCleanup(sch: *Scheduler) usize {
+    var cleanup_batch: [16]*Slot = undefined;
+    var cleanup_n: usize = 0;
+    {
+        sch.queue_mu.lockUncancelable(sch.io);
+        defer sch.queue_mu.unlock(sch.io);
+        while (cleanup_n < cleanup_batch.len) {
+            cleanup_batch[cleanup_n] = popCleanup(&sch.cleanup_queue) orelse break;
+            cleanup_n += 1;
         }
     }
     for (cleanup_batch[0..cleanup_n]) |s| {
@@ -212,23 +244,18 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
             defer sch.queue_mu.unlock(sch.io);
             reserve_live.releaseLocked(sch, &s.rec);
         }
+        const lease: models.Handle = @bitCast(s.model_lease);
         s.deinit();
         reserve_live.closeAccounts(sch, rec);
+        // Its model's lease ends with the slot's buffers (OL3).
+        models.unlease(sch, lease);
     }
     if (cleanup_n > 0) {
         publishHotCacheResidency(sch);
         // finishSlot's clear ran before these slots were freed, and a decode-phase cancel never reached it.
         _ = mlx.mlx_clear_cache();
     }
-    for (vision_batch[0..vision_n], 0..) |req, i| if (!runVisionEncode(sch, req)) {
-        requeueFront(sch, *VisionEncodeRequest, &sch.vision_queue, vision_batch[i..vision_n]);
-        break;
-    };
-    for (embed_batch[0..embed_n], 0..) |req, i| if (!runEmbedRequest(sch, req)) {
-        requeueFront(sch, *EmbedRequest, &sch.embed_queue, embed_batch[i..embed_n]);
-        break;
-    };
-    return cleanup_n + vision_n + embed_n > 0;
+    return cleanup_n;
 }
 
 /// Puts jobs whose claim waits back at the head of their queue, in order.

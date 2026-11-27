@@ -15,6 +15,9 @@ src/host/registry/memory_ceiling.zig	wiredCeilingFloorForRam	getGpuWorkingSetLim
 src/host/registry/memory_ceiling.zig	staticGpuMemoryCeiling	getGpuWorkingSetLimit	engine-owned: the static ceiling the load-time bills price
 src/host/registry/memory_ceiling.zig	freeFor	getLoadRoomBytes	engine-owned: the ceiling helper, read by the reserve
 src/host/registry/memory_ceiling.zig	freeFor	getAvailableMemBytes	engine-owned: the ceiling helper, read by the reserve
+src/host/registry/memory_ceiling.zig	freeFor	getProcAvailableMemBytes	engine-owned: the ceiling helper, read by the reserve (iOS's per-process limit)
+src/host/registry/memory_ceiling.zig	recordedGpuMemoryCeiling	mlx_get_cache_memory	engine-owned: the reserve's ceiling over its recorded accounts
+src/host/registry/memory_ceiling.zig	recordedGpuMemoryCeiling	getGpuWorkingSetLimit	engine-owned: the reserve's ceiling over its recorded accounts
 src/host/registry/memory_ceiling.zig	ceilingFor	mlx_get_cache_memory	engine-owned: the ceiling helper, read by the reserve
 src/host/registry/memory_ceiling.zig	ceilingFor	getGpuWorkingSetLimit	engine-owned: the ceiling helper, read by the reserve
 src/host/registry/memory_ceiling.zig	poolRoomNow	mlx_get_cache_memory	engine-owned: the base pool room, read by the reserve
@@ -65,6 +68,7 @@ src/sdk/testing/conformance.zig	expectResidentBytes	mlx_get_active_memory	report
 src/sdk/testing/conformance.zig	begin	mlx_get_active_memory	report-only: the conformance check measures the price
 src/sdk/testing/conformance.zig	peak	mlx_get_peak_memory	report-only: the conformance check measures the price
 src/sdk/testing/fake_host.zig	init	memoryCeiling	report-only: a test host
+src/engines/mlx/runtime/media_runner.zig	runGenRequests	mlx_get_active_memory	engine-owned: the CUDA media throttle's limit, active at the job's start plus its claim
 src/sdk/media/job.zig	gpuHeadroom	mlx_get_active_memory	engine-owned: a media job tunes its own working set inside its job record
 src/sdk/media/job.zig	gpuHeadroom	maxRecommendedWorkingSet	engine-owned: a media job tunes its own working set inside its job record
 src/engines/mlx/ane_prefill.zig	buildAnePrefill	mlx_get_active_memory	report-only: the Neural Engine build log
@@ -82,11 +86,10 @@ src/engines/mlx/cache/prefix_cache.zig	evictAtWithCancellation	mlx_get_active_me
 src/engines/mlx/cache/prefix_cache.zig	evictLruToAdmit	mlx_get_active_memory	report-only: what an eviction returned; the reserve decides when it stops
 src/engines/mlx/admission/admit.zig	prefillAdmissionBill	mlx_get_active_memory	engine-owned: the fallback before the reserve first reads memory; aloneRoom after
 src/engines/mlx/admission/admit.zig	prefillAdmissionBill	currentGpuMemoryCeiling	engine-owned: the fallback before the reserve first reads memory; aloneRoom after
-src/engines/mlx/admission/context.zig	computeMemoryContext	mlx_get_active_memory	engine-owned: the sizer reads aloneRoom once the reserve has read memory; the live ceiling before
-src/engines/mlx/admission/context.zig	computeMemoryContext	currentGpuMemoryCeiling	engine-owned: the sizer reads aloneRoom once the reserve has read memory; the live ceiling before
+src/engines/mlx/admission/context.zig	computeMemoryContext	mlx_get_active_memory	engine-owned: the sizer reads the room alone, read now after a load; the live ceiling before the reserve
+src/engines/mlx/admission/models.zig	sizerCeiling	currentGpuMemoryCeiling	engine-owned: the sizers' ceiling, the room alone read now; the live ceiling before the reserve exists
 src/engines/mlx/admission/held.zig	heldOf	mlx_get_peak_memory	report-only: the [held] line
 src/engines/mlx/admission/held.zig	heldOf	mlx_get_cache_memory	report-only: the [held] line
-src/engines/mlx/admission/hot_cache_plan.zig	planCeiling	currentGpuMemoryCeiling	engine-owned: the cache plan reads aloneRoom once the reserve has read memory; the live ceiling before
 src/engines/mlx/admission/hot_cache_plan.zig	prefixCacheMemForLoad	mlx_get_active_memory	engine-owned: the cache budget at load; its idle allowance counts only what nobody holds
 src/engines/mlx/admission/hot_cache_plan.zig	prefixCacheMemForLoad	idleCacheGpuMemoryCeiling	engine-owned: the cache budget at load; its idle allowance counts only what nobody holds
 src/engines/mlx/admission/pending.zig	gateDecodeGrows	mlx_get_active_memory	report-only: the [held] line of a grow
@@ -99,7 +102,7 @@ src/engines/mlx/admission/prefill_chunk.zig	prefillHeadroomNow	currentGpuMemoryC
 src/engines/mlx/admission/prefill_chunk.zig	adaptivePrefillWidenStillFits	prefillHeadroomNow	engine-owned: the adaptive width narrows inside its record
 src/engines/mlx/admission/prefill_chunk.zig	adaptivePrefillWidthNow	prefillHeadroomNow	engine-owned: the adaptive width narrows inside its record
 src/engines/mlx/admission/reserve_live.zig	read	mlx_get_active_memory	reserve: the reserve reads live memory, the ceiling and the base pool here
-src/engines/mlx/admission/reserve_live.zig	read	currentGpuMemoryCeiling	reserve: the reserve reads live memory, the ceiling and the base pool here
+src/engines/mlx/admission/reserve_live.zig	read	recordedGpuMemoryCeiling	reserve: the reserve reads live memory, the ceiling and the base pool here
 src/engines/mlx/admission/reserve_live.zig	read	poolRoomNow	reserve: the reserve reads live memory, the ceiling and the base pool here
 src/engines/mlx/runtime/media_runner.zig	runGenRequests	mlx_get_cache_memory	engine-owned: when to clear the MLX pool after a decision job
 src/engines/mlx/runtime/preflight.zig	mlxActiveBytes	mlx_get_active_memory	report-only: the load lines
@@ -127,7 +130,7 @@ src/engines/mlx/generate/step.zig	nextConstrainedToken	mlx_async_eval	bound 1: o
 src/engines/mlx/generate/step.zig	nextReasoningStep	mlx_async_eval	bound 1: one decode step ahead, read before the next commits
 src/engines/mlx/generate/step.zig	startAsyncForward	mlx_async_eval	bound 1: one decode step ahead, read before the next commits
 src/engines/mlx/grammar/constraint.zig	commitForcedConstraintToken	mlx_async_eval	bound 1: one decode step ahead, read before the next commits
-src/engines/mlx/load.zig	doLoadOnInferenceThread	mlx_async_eval	bound 0: the load's timing forward commits, then waits on the same array at once
+src/engines/mlx/load.zig	loadBody	mlx_async_eval	bound 0: the load's timing forward commits, then waits on the same array at once
 src/engines/mlx/sampling/spec_sampling.zig	readChainConfidence	mlx_async_eval	bound 0: the drafts and their confidences commit, then the confidences are read at once
 src/engines/mlx/spec/dflash_tree.zig	dflashTreeRound	mlx_async_eval	bound 1: one round's drafter-context append, read by the next round
 src/engines/mlx/spec/dflash.zig	dflashEvalPark	mlx_async_eval	bound 1: one forward's taps, parked and read by the next round

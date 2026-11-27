@@ -12,7 +12,8 @@ const mediaBill = @import("preflight.zig").mediaBill;
 const genLoadResidentBytes = @import("preflight.zig").genLoadResidentBytes;
 const availForLoad = @import("preflight.zig").availForLoad;
 const memInsufficientForLoad = @import("preflight.zig").memInsufficientForLoad;
-const loadRequirementBytes = @import("preflight.zig").loadRequirementBytes;
+const preflight = @import("preflight.zig");
+const reserve_live = @import("../admission/reserve_live.zig");
 const scheduler_mod = @import("../scheduler.zig");
 
 /// Media-gen load on the inference thread. Mirrors `doLoadDs4OnInferenceThread`:
@@ -29,6 +30,11 @@ pub fn doLoadGenOnInferenceThread(sch: *Scheduler, params: anytype, modality: ge
     // bill is per-BACKEND: a staged-residency model (minimax_h3 frees its text
     // encoder before the DiT loads) is billed its true peak, not the sum of
     // every safetensors in the dir, which refused loads that would have worked.
+    //
+    // A media load claims like any load (LJ08): its weights exact (the pack's files, at most its peak: a staged pack
+    // never holds its whole sum), the rest of its peak as its own estimated transient. The model's account opens
+    // here and the engine builds in it.
+    const model_account = reserve_live.openModel(sch, entry);
     if (!scheduler_mod.skip_mem_preflight) {
         // The stub config's model_type is a MODALITY static ("AudioVideo" for
         // every video backend — the per-modality-vs-per-backend class), so the
@@ -39,30 +45,29 @@ pub fn doLoadGenOnInferenceThread(sch: *Scheduler, params: anytype, modality: ge
         defer if (peeked) |p| sch.allocator.free(p);
         const backend_type = peeked orelse params.config.model_type;
         const peak = gen_mod.estimatePeakResidentBytes(sch.io, params.model_dir, backend_type);
-        const cuda = mlx.cudaAvailable();
-        const bill = mediaBill(peak, if (cuda) gen_mod.sumSafetensorsAt(sch.io, params.model_dir) else 0, cuda);
-        const avail = availForLoad(sch.io, bill.ram);
+        const split = mediaBill(peak, gen_mod.sumSafetensorsAt(sch.io, params.model_dir), true);
+        const claim: preflight.LoadClaim = .{ .exact = split.ram, .transient = split.gpu };
+        const avail = availForLoad(sch.io, claim.figure());
         const gb = 1024.0 * 1024.0 * 1024.0;
         log.info("[preflight] media peak ~{d:.2} GB (staged residency), available {d:.2} GB\n", .{
             @as(f64, @floatFromInt(peak)) / gb,
             @as(f64, @floatFromInt(avail)) / gb,
         });
-        if (memInsufficientForLoad(bill.ram, avail)) {
-            log.err("Insufficient memory for this media model: needs ~{d:.1} GB free ({d:.1} GB for the model plus headroom for warmup buffers) but only {d:.1} GB is available. Unload the chat model or close other apps and retry; pass --skip-mem-preflight to override.\n", .{
-                @as(f64, @floatFromInt(loadRequirementBytes(bill.ram))) / gb,
-                @as(f64, @floatFromInt(bill.ram)) / gb,
+        if (memInsufficientForLoad(claim.figure(), avail)) {
+            log.err("Insufficient memory for this media model: needs ~{d:.1} GB free ({d:.1} GB of weights plus {d:.1} GB its generation holds beside them) but only {d:.1} GB is available. Unload the chat model or close other apps and retry; pass --skip-mem-preflight to override.\n", .{
+                @as(f64, @floatFromInt(claim.figure())) / gb,
+                @as(f64, @floatFromInt(claim.exact)) / gb,
+                @as(f64, @floatFromInt(claim.figure() - claim.exact)) / gb,
                 @as(f64, @floatFromInt(avail)) / gb,
             });
             return error.InsufficientMemory;
         }
-        // The media model's GPU working set is a claim on the reserve, beside every record.
-        if (bill.gpu > 0) {
-            log.info("[preflight] media working set ~{d:.2} GB on the GPU\n", .{@as(f64, @floatFromInt(bill.gpu)) / gb});
-            try @import("../admission/reserve_live.zig").loadClaim(sch, bill.gpu, 0, null, .none);
-        }
+        try reserve_live.loadClaim(sch, claim.exact, claim.transient, null, model_account);
     }
-    // The claim ends with the load, either way.
-    defer @import("../admission/reserve_live.zig").endJob(sch, .load);
+    // The claim ends with the load, either way; what the engine keeps stays in the model's account.
+    defer reserve_live.endJob(sch, .load);
+    const load_scope = reserve_live.scope(sch, model_account);
+    defer load_scope.leave();
 
     // Build the engine FIRST. On failure the engine's own errdefer cleans up
     // its partial state, the slot stays null, and the stub config (still owned

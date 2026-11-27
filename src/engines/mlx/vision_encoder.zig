@@ -177,6 +177,8 @@ pub const VisionEncoder = struct {
     s: mlx.mlx_stream,
     allocator: std.mem.Allocator,
     emb_cache: EmbeddingCache = .{},
+    /// The encoder cache's entry account (`admission/accounts.zig` handle bits; 0 = not opened yet).
+    cache_account: u64 = 0,
 
     // Patch embedding
     patch_proj_w: mlx.mlx_array, // [hidden, patch_dim] = [768, 768]

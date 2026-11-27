@@ -138,7 +138,6 @@ const pleTableBill = @import("runtime/preflight.zig").pleTableBill;
 const residentModelDiskBytes = @import("runtime/preflight.zig").residentModelDiskBytes;
 const residentGateBytes = @import("runtime/preflight.zig").residentGateBytes;
 const ggufGateBytes = @import("runtime/preflight.zig").ggufGateBytes;
-pub const loadRequirementBytes = @import("runtime/preflight.zig").loadRequirementBytes;
 
 test {
     _ = @import("admission/census.zig");
@@ -147,6 +146,7 @@ test {
     _ = @import("admission/reserve_live.zig");
     _ = @import("admission/reserve_rows_test.zig");
     _ = @import("admission/invariant_test.zig");
+    _ = @import("admission/loads_test.zig");
     _ = @import("batching/tick.zig");
     _ = @import("batching/verdict.zig");
     _ = @import("cache/budget.zig");
@@ -324,6 +324,10 @@ pub fn init(
 
     self.reserve = try @import("admission/reserve_live.zig").create(self);
     errdefer @import("admission/reserve_live.zig").destroy(self);
+    // The give-back's media and idle-model steps (D7).
+    @import("admission/models.zig").install(self);
+    // Prices round as this backend's allocator does (CUDA's rule on a CUDA device).
+    @import("../../sdk/bill/alloc.zig").setBackend(if (mlx.cudaAvailable()) .cuda else .metal);
     const ctx = ThreadCtx{ .scheduler = self, .params = params };
     self.inference_thread = try std.Thread.spawn(.{}, inferenceLoop, .{ctx});
 
@@ -596,6 +600,8 @@ fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {
         if (slot.holds_session) releaseSessionLocked(self, slot);
         return err;
     };
+    // The slot leases its model for its life: the model's teardown waits for the cleanup drain to release it (OL3).
+    slot.model_lease = @bitCast(@import("admission/models.zig").leaseLocked(self, params.model));
     self.in_flight += 1;
     self.queue_cond.broadcast(self.io);
     return slot;
@@ -910,6 +916,16 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     else
         null;
     const gate_model_bytes: ?u64 = if (ane_bytes) |b| @max(b, resident_model_bytes orelse 0) else resident_model_bytes;
+    // The text load's claim, as the load will make it: the same sidecar, MTP head and n-gram table (outside the mutex:
+    // it reads the pack's headers).
+    const text_claim: ?@import("runtime/preflight.zig").LoadClaim = if (mlx_text and resident_model_bytes != null and resident_model_bytes.? > 0) blk: {
+        const drafter_dir = coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path);
+        const chosen = @import("runtime/cold_load.zig").drafterFor(self.no_drafter, drafter_dir, owned.config.drafter_override);
+        const in_dir: ?[]u8 = if (chosen == null) @import("spec/dflash/dflash.zig").resolveInDirDrafter(self.io, self.allocator, entry.path) else null;
+        defer if (in_dir) |d| self.allocator.free(d);
+        const sidecar: []const u8 = chosen orelse in_dir orelse "";
+        break :blk @import("load.zig").textClaims(self.io, self.allocator, entry.path, owned.config, resident_model_bytes.?, sidecar, owned.config.mtp_override orelse self.mtp_enabled).with;
+    } else null;
 
     // ── Stage 1 (registry mutex): claim .loading, plan eviction.
     {
@@ -945,7 +961,9 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
 
         // Estimate post-load bytes (see `gateEstimateBytes` for why a media
         // entry cannot be billed by its directory's size).
-        const estimated: u64 = gateEstimateBytes(media_peak, gate_model_bytes, owned.config.num_hidden_layers, owned.config.hidden_size) +
+        // A text load's gate reads the claim the load itself makes and the reserve checks (LJ07): its kept bytes and
+        // 5/4 of its own transient, no other headroom.
+        const estimated: u64 = if (text_claim) |c| @max(c.figure(), ane_bytes orelse 0) else gateEstimateBytes(media_peak, gate_model_bytes, owned.config.num_hidden_layers, owned.config.hidden_size) +
             pleTableBill(self.io, owned.config);
 
         // Reserve this load's estimate BEFORE planning eviction, so a
