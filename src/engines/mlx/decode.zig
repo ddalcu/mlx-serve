@@ -37,6 +37,7 @@ const plannerOutputClock = @import("spec/wiring.zig").plannerOutputClock;
 const publishSpeculativeBlock = @import("spec/wiring.zig").publishSpeculativeBlock;
 const loopGuardTick = @import("loop_stop.zig").loopGuardTick;
 const gateDecodeGrows = @import("admission/pending.zig").gateDecodeGrows;
+const steps = @import("admission/steps.zig");
 
 var kv_skew_split_logged: bool = false; // one-shot log guard
 
@@ -62,18 +63,21 @@ pub fn runDecodeTick(sch: *Scheduler, active_in: []*Slot) !void {
     // slot's completion drives this to 0 (live == total at rest).
     defer sch.inflight_generated_tokens.store(sumInflightGeneratedTokens(active_in), .monotonic);
 
-    // The tick's steps (and its grows) run in the model's step account; after it each live slot's arrays move to its
-    // keep account. A finished slot is skipped: its commit handed its buffers to the hot cache's entry.
-    const step_scope = @import("admission/reserve_live.zig").scopeStep(sch, active_in[0].model);
+    // The tick's steps run in their model's step account: here the first slot's, and each forward below in its own
+    // model's (`steps.enterStep`, one ticket per model). After the tick each live slot's arrays move to its keep
+    // account; a slot that finished during the tick was swept before its commit (`finishSlot`).
+    const step_scope = steps.enterStep(sch, active_in[0].model);
     defer {
         step_scope.leave();
-        for (active_in) |s| if (!s.finished) @import("admission/sweep.zig").sweepSlot(sch, s);
+        for (active_in) |s| if (!s.finished) steps.sweep(sch, s);
     }
 
-    // A priced model's decode KV grow is priced before the step that needs it and asks the reserve; a slot it does not
-    // fit waits in the grow queue.
-    var gated: [256]*Slot = undefined;
-    const active = gateDecodeGrows(sch, active_in, &gated);
+    // Every slot's decode grow is priced before the step that needs it and asks the reserve; a slot it does not fit
+    // waits in the grow queue. No slot-count limit: every active slot is gated.
+    var gated_buf: [256]*Slot = undefined;
+    const gated = if (active_in.len <= gated_buf.len) gated_buf[0..active_in.len] else try sch.allocator.alloc(*Slot, active_in.len);
+    defer if (active_in.len > gated_buf.len) sch.allocator.free(gated);
+    const active = gateDecodeGrows(sch, active_in, gated);
     if (active.len == 0) return;
 
     // Contention discipline for the spec cost model's kv term: it learns
@@ -269,6 +273,9 @@ pub fn runDecodeTick(sch: *Scheduler, active_in: []*Slot) !void {
 }
 
 pub fn runSingleDecodeTick(sch: *Scheduler, slot: *Slot) !void {
+    // The slot's step runs in its own model's step account.
+    const step_scope = steps.enterStep(sch, slot.model);
+    defer step_scope.leave();
     var inner_err: ?anyerror = null;
     runSingleDecodeTickInner(sch, slot) catch |e| switch (e) {
         // A reasoning-protocol dead end is this request's failure; the tick
@@ -461,6 +468,7 @@ fn expectSoloMtpRoundFailure(latched: ?[:0]const u8, want: []const u8) !void {
     slot.completion_tokens = 0;
     var sch: Scheduler = undefined;
     sch.reserve = null;
+    sch.allocator = testing.allocator;
     sch.force_batched = false;
     sch.inflight_generated_tokens = std.atomic.Value(u64).init(0);
     var active = [_]*Slot{&slot};
@@ -525,6 +533,8 @@ test "a batched row whose per-tick guard fails errors alone and the tick returns
     slot.out_cond = .init;
     slot.out_event = .unset;
     var sch: Scheduler = undefined;
+    sch.reserve = null;
+    sch.allocator = testing.allocator;
     sch.force_batched = true;
     sch.metrics = null;
     sch.inflight_generated_tokens = std.atomic.Value(u64).init(0);
@@ -612,6 +622,7 @@ test "a crowded MTP row runs the per-tick guards before it joins the batched tic
         a.* = slot;
     }
     var sch: Scheduler = undefined;
+    sch.reserve = null;
     sch.allocator = testing.allocator;
     sch.force_batched = false;
     sch.metrics = null;

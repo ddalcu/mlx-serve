@@ -2221,6 +2221,12 @@ fn collectArrays(gpa: std.mem.Allocator, xs: *std.ArrayList(A), v: anytype) !voi
 /// compressed rows, attention scores and an indexer score block, one MoE call its transients.
 /// State is the compressed caches per token plus the windows per layer.
 pub fn prefillBytes(config: anytype, kv_per_token: u64, seq: u64, chunk: u64, floor: u64) u64 {
+    return prefillSplit(config, kv_per_token, seq, chunk, floor).total() * 5 / 4;
+}
+
+/// `prefillBytes` bare, in the reserve's classes: the state the slot keeps (its KV and the window rings,
+/// `persistent`) and what one chunk's forward holds beside it (`prompt`).
+pub fn prefillSplit(config: anytype, kv_per_token: u64, seq: u64, chunk: u64, floor: u64) @import("../../sdk/bill/prefill.zig").PrefillSplit {
     const c: u64 = @min(chunk, @max(seq, 1));
     const span: u64 = @min(SPAN, c);
     const d: u64 = config.hidden_size;
@@ -2240,7 +2246,7 @@ pub fn prefillBytes(config: anytype, kv_per_token: u64, seq: u64, chunk: u64, fl
     const idx_bytes = span * seq * 4 * 3;
     // A pair's gate/up rows, its activation and its down row, in the activation dtype (bf16).
     const moe_bytes = @min(c, MOE_ROWS) * config.num_experts_per_tok * (3 * config.moe_intermediate_size + d) * 2;
-    return (state + held + attn + idx_bytes + moe_bytes + wideEarlyBytes(config, c) + woaJoinBytes(config, c) + floor) * 5 / 4;
+    return .{ .persistent = state, .prompt = held + attn + idx_bytes + moe_bytes + wideEarlyBytes(config, c) + woaJoinBytes(config, c) + floor };
 }
 /// a streamed bank's wide call of `rows` rows holds its early shared expert's evaluation through the MoE
 /// stage (`wide_early.bytes`); 0 with no streamed bank or a call no wider than a span (the decode phase's bill: only wide
@@ -2614,6 +2620,34 @@ pub fn stateBytes(st: *const State) u64 {
     for (st.ds) |r| bytes += arrayBytes(r.buf);
     if (st.snap) |*sn| bytes += sn.bytes();
     return bytes + arrayBytes(st.mh) + abl.retainedBytes(st.ablation);
+}
+
+/// The arrays `st` holds (its window rings, compressed and indexer rows, open groups, DSpark rings and the last hidden),
+/// from the `at`-th, at most `out.len`, in one fixed order; returns how many it wrote (`AuxHooks.slot_arrays`).
+/// Allocation-free. The prompt-end snapshot waiting for its transfer is not the slot's state and is not listed.
+pub fn stateArrays(st: *const State, at: usize, out: []A) usize {
+    var i: usize = 0;
+    var n: usize = 0;
+    const Put = struct {
+        fn put(a: A, idx: *usize, wrote: *usize, from: usize, dst: []A) void {
+            if (a.ctx == null) return;
+            if (idx.* >= from and wrote.* < dst.len) {
+                dst[wrote.*] = a;
+                wrote.* += 1;
+            }
+            idx.* += 1;
+        }
+    };
+    for (st.layers) |*l| {
+        Put.put(l.win.buf, &i, &n, at, out);
+        Put.put(l.pend_kv, &i, &n, at, out);
+        Put.put(l.pend_gate, &i, &n, at, out);
+        if (l.comp) |r| Put.put(r.buf, &i, &n, at, out);
+        if (l.idx_k) |r| Put.put(r.buf, &i, &n, at, out);
+    }
+    for (st.ds) |r| Put.put(r.buf, &i, &n, at, out);
+    Put.put(st.mh, &i, &n, at, out);
+    return n;
 }
 
 pub fn initState(m: *const Dsv41Model, gpa: std.mem.Allocator) !State {

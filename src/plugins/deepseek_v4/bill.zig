@@ -23,6 +23,12 @@ const prefillMemoryNeeded = @import("../../sdk/bill/prefill.zig").prefillMemoryN
 /// 3/2 x raw covers the lot; kv-quant never applies to this module-owned
 /// state, so the bill is unconditionally f32.
 pub fn dsv4PrefillMemoryNeeded(seq: u64, layers: u64, latent: u64, hidden: u64, ffn: u64, sub_chunk: u64, attn_keys: u64) u64 {
+    return dsv4PrefillSplit(seq, layers, latent, hidden, ffn, sub_chunk, attn_keys).total() * 5 / 4;
+}
+
+/// `dsv4PrefillMemoryNeeded` bare, in the reserve's classes: the module's f32 state the slot keeps (`persistent`), and
+/// one sub-chunk's gather and MLP envelope with the runtime floor (`prompt`).
+pub fn dsv4PrefillSplit(seq: u64, layers: u64, latent: u64, hidden: u64, ffn: u64, sub_chunk: u64, attn_keys: u64) PrefillSplit {
     const fwd: u64 = @min(sub_chunk, @max(seq, 1));
     const kv_bytes: u64 = layers * seq * latent * 4 * 3 / 2;
     const gather: u64 = fwd * @min(attn_keys, seq) * latent * 4;
@@ -30,8 +36,10 @@ pub fn dsv4PrefillMemoryNeeded(seq: u64, layers: u64, latent: u64, hidden: u64, 
     // Same chunk-independent runtime floor the generic estimator bills: it is
     // a property of the MLX runtime and the KV cache's growth, not of the arch
     // (the live case still admits — 2984 MB against 3610 free).
-    return (kv_bytes + gather + 3 * mlp + PREFILL_RUNTIME_FLOOR_BYTES) * 5 / 4;
+    return .{ .persistent = kv_bytes, .prompt = gather + 3 * mlp + PREFILL_RUNTIME_FLOOR_BYTES };
 }
+
+const PrefillSplit = @import("../../sdk/bill/prefill.zig").PrefillSplit;
 
 /// The table's `bill`. The engine bills KV as the dense rows of every layer; the module keeps its own f32 state,
 /// which `prefill_bytes` prices.

@@ -244,11 +244,20 @@ pub fn poolRoomFrom(working_set_limit: u64, footprint: u64, free_system: u64, wi
     return limit -| cache_mem;
 }
 
-/// `poolRoomFrom` read off the machine, at the pool limit `mlx/state.zig` set.
+/// The pool limit the pool room is read at: the one the engine recorded (`mlx/state.zig` `poolLimit`), which a
+/// plugin's raise moves too; before the engine set any, the limit it will set.
+pub fn poolLimitNow() u64 {
+    const state = @import("../../mlx/state.zig");
+    const recorded = state.poolLimit();
+    return if (recorded != 0) recorded else state.mlxCacheLimitFromEnv(env.span(.MLX_SERVE_CACHE_LIMIT), metrics.getTotalMemBytes());
+}
+
+/// `poolRoomFrom` read off the machine, at the one pool limit the engine recorded (`mlx/state.zig` `poolLimit`, which a
+/// plugin's raise moves too); before the engine set any, the limit it will set.
 pub fn poolRoomNow(config: ?*const model_mod.ModelConfig, active_mem: u64) u64 {
     var cache_mem: usize = 0;
     _ = mlx.mlx_get_cache_memory(&cache_mem);
-    const limit = @import("../../mlx/state.zig").mlxCacheLimitFromEnv(env.span(.MLX_SERVE_CACHE_LIMIT), metrics.getTotalMemBytes());
+    const limit = poolLimitNow();
     return poolRoomFrom(getGpuWorkingSetLimit(), active_mem +| @as(u64, cache_mem), freeFor(.request), wiredCeilingFloorFor(config), cache_mem, limit);
 }
 

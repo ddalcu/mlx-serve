@@ -427,6 +427,9 @@ fn keepsSnapshot(config: *const ModelConfig) bool {
 /// The price of request `r` on a priced model.
 pub fn requestPrice(config: *const ModelConfig, r: Request) Price {
     const fwd: u64 = @min(r.chunk, @max(r.seq, 1));
+    // The widest forward the chunk loop runs at this width: a chunk that absorbs the prompt's tail. The prompt's
+    // working set and the rings' writes are priced at it.
+    const run: u64 = prefill_plan.widestForward(r.chunk, r.seq, @import("prefill_chunk.zig").adaptivePrefillChunkEnabled(config));
     const rows = reservedRows(r.seq, r.max_tokens, fwd, r.ctx);
     const t = ratesOf(config, r.kv_bits, r.stream_kind, rows);
     const cap = reservedCapacity(rows, r.ctx, fwd);
@@ -438,7 +441,7 @@ pub fn requestPrice(config: *const ModelConfig, r: Request) Price {
     var ring_cap: u64 = 0;
     if (t.ring_row > 0) {
         const keep: u64 = b.parsed.cache.sliding_ring;
-        const ring = ringRows(keep, r.seq, fwd, reply);
+        const ring = ringRows(keep, r.seq, run, reply);
         ring_cap = ring.cap;
         p.rings = t.ringAt(ring.cap);
         p.ring_old = t.oneLayerAt(true, ring.old);
@@ -447,7 +450,7 @@ pub fn requestPrice(config: *const ModelConfig, r: Request) Price {
     p.checkpoints = checkpointBytes(config, t, r.seq, r.matched, fwd);
     if (keepsSnapshot(config)) p.snapshot = snapshotBytes(t, r.seq);
     p.drafter = (r.seq +| @min(r.max_tokens, KVCache.RESERVE_GEN_HEADROOM)) *| config.drafter_ctx_bytes_per_token;
-    p.prompt_ws = t.promptSet(r.seq, fwd);
+    p.prompt_ws = t.promptSet(r.seq, run);
     if (r.checkout_capacity > 0 and r.checkout_capacity < cap) p.warm_grow = t.kvAt(r.checkout_capacity);
     // A plugin that keeps its own decode state copies nothing of the engine's cache at a verify: its copies are its
     // decode working set.
@@ -543,12 +546,15 @@ pub fn growPrice(config: *const ModelConfig, q: GrowQuery) ?Grow {
     return .{ .cap = next, .bytes = (t.kvAt(next) -| t.kvAt(q.cap)) *| copies +| groups +| old, .old = old };
 }
 
-/// What a plugin that keeps a slot's KV holds once the engine reserved it `cap` rows (`AuxHooks.reserve`, D3's mark):
-/// the KV and row groups at `cap` and one state copy there.
-pub fn moduleHeldBytes(config: *const ModelConfig, kv_bits: u64, cap: u64) u64 {
-    if (!config.pricesRequest()) return 0;
-    const t = ratesOf(config, servedKvBits(config, kv_bits), plugin_config.servedStreamKind(), cap);
-    return t.kvAt(cap) +| t.groupBytes(cap) +| t.stateAt(cap);
+/// The growth of a priced plugin's own row stores (`Bill.row_groups`) when the slot's full-attention capacity grows
+/// from `cap` to `next` rows, and the largest one store's old buffer, which stands beside its replacement while that
+/// store is copied. Zero for a plugin without row stores.
+pub fn groupGrowBytes(config: *const ModelConfig, kv_bits: u64, cap: u64, next: u64) struct { bytes: u64 = 0, old: u64 = 0 } {
+    if (!config.pricesRequest() or next <= cap) return .{};
+    const t = ratesOf(config, servedKvBits(config, kv_bits), plugin_config.servedStreamKind(), 0);
+    const g = t.groupBytes(next) -| t.groupBytes(cap);
+    if (g == 0) return .{};
+    return .{ .bytes = g, .old = t.largestStore(cap) };
 }
 
 /// An SSD restore's transient: its peak above the bytes it then holds. The read keeps every chunk array alive while it
@@ -807,7 +813,8 @@ test "price row: the KV, ring and grow terms are each layout layer's K and V buf
     try testing.expectEqual(full, p.kv);
     try testing.expect(full > 1280 * Probe.kv);
     // The ring's buffers at the ring's capacity, the same way, and one ring layer's old buffers beside its regrow.
-    const ring = ringRows(1024, 700, 512, p.rows -| 700 -| 512);
+    // 700 rows at width 512: the loop absorbs the 188-row tail, so the ring takes one 700-row write.
+    const ring = ringRows(1024, 700, prefill_plan.widestForward(512, 700, false), p.rows -| 700 -| 512);
     try testing.expectEqual(alloc.kvLayerBytes(2, 72, 72, ring.cap, .{}), p.rings);
     try testing.expectEqual(alloc.kvLayerBytes(2, 72, 72, ring.old, .{}), p.ring_old);
     // A verify's copy is every buffer once more, at the same sizes.

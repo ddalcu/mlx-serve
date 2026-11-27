@@ -64,7 +64,20 @@ pub fn forwardWorkingSet(seq: u64, chunk: u64, heads: u64, score_hdim: u64, hidd
     return scores + @max(3 * mlp, mlp + fwd * stream_per_tok);
 }
 
-pub fn prefillMemoryNeeded(seq: u64, heads: u64, kv_heads: u64, kv_per_tok: u64, hdim: u64, score_hdim: u64, hidden: u64, ffn: u64, kv_bits: u64, chunk: u64, attn_keys: u64, stream_per_tok: u64, dequant_weights: u64, req: PrefillRequestTerms) u64 {
+/// A prompt's unpriced estimate in the reserve's classes, bare (no margin inside): what the request keeps from its
+/// prompt on (its KV at the prompt's rows, the reservation, its state, checkpoints and fixed rings), and what one
+/// prompt forward holds beside it while the prompt runs (the score sheet and envelope, the dequantized operands, the
+/// warm grow's old buffers, the runtime floor). The warm turn's resident rows come off the kept part.
+pub const PrefillSplit = struct {
+    persistent: u64 = 0,
+    prompt: u64 = 0,
+
+    pub fn total(s: PrefillSplit) u64 {
+        return s.persistent +| s.prompt;
+    }
+};
+
+pub fn prefillMemorySplit(seq: u64, heads: u64, kv_heads: u64, kv_per_tok: u64, hdim: u64, score_hdim: u64, hidden: u64, ffn: u64, kv_bits: u64, chunk: u64, attn_keys: u64, stream_per_tok: u64, dequant_weights: u64, req: PrefillRequestTerms) PrefillSplit {
     const fwd: u64 = @min(chunk, @max(seq, 1));
     const kv_bytes: u64 = seq * kvBytesPerTokenAtBits(kv_per_tok, kv_bits);
     const dequant: u64 = if (kv_bits < 16) (if (req.dequant_width_per_token) |width| seq * width else 2 * seq * kv_heads * hdim * 2) else 0;
@@ -76,8 +89,14 @@ pub fn prefillMemoryNeeded(seq: u64, heads: u64, kv_heads: u64, kv_per_tok: u64,
     // 2048, +0.17-0.21 on the lfm2 2.6B, ~0 at chunk 8192 where the envelope
     // already dominates.
     const dq_weights: u64 = if (fwd >= req.dq_min_rows) dequant_weights else 0;
-    const gross: u64 = kv_bytes + req.reserved_kv_bytes + req.state_bytes + req.checkpoint_bytes +
-        req.grow_coexist_bytes + req.slot_fixed_kv_bytes + req.mtp_head_kv_bytes + scores_and_envelope + dequant + dq_weights + PREFILL_RUNTIME_FLOOR_BYTES;
-    // The one place a warm turn's resident rows leave the bill, inside the 5/4.
-    return (gross -| req.shared_resident_bytes) * 5 / 4;
+    const kept: u64 = kv_bytes + req.reserved_kv_bytes + req.state_bytes + req.checkpoint_bytes + req.slot_fixed_kv_bytes + req.mtp_head_kv_bytes;
+    const forward: u64 = req.grow_coexist_bytes + scores_and_envelope + dequant + dq_weights + PREFILL_RUNTIME_FLOOR_BYTES;
+    // The one place a warm turn's resident rows leave the bill.
+    const credited = @min(req.shared_resident_bytes, kept);
+    return .{ .persistent = kept - credited, .prompt = forward -| (req.shared_resident_bytes - credited) };
+}
+
+/// `prefillMemorySplit`'s total at the 5/4 margin: what the connection thread's guard compares.
+pub fn prefillMemoryNeeded(seq: u64, heads: u64, kv_heads: u64, kv_per_tok: u64, hdim: u64, score_hdim: u64, hidden: u64, ffn: u64, kv_bits: u64, chunk: u64, attn_keys: u64, stream_per_tok: u64, dequant_weights: u64, req: PrefillRequestTerms) u64 {
+    return prefillMemorySplit(seq, heads, kv_heads, kv_per_tok, hdim, score_hdim, hidden, ffn, kv_bits, chunk, attn_keys, stream_per_tok, dequant_weights, req).total() * 5 / 4;
 }

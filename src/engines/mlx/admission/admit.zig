@@ -157,17 +157,45 @@ fn logAdmissionDecision(bill: AdmissionBill) void {
 }
 
 /// The inference thread's one check prices a slot through this (`scheduler.prefill_admission_terms`): a priced model's
-/// cold price in the reserve's classes, at the chunk it runs; an unpriced model's estimate as one persistent term (D1 d),
-/// less the margin the reserve adds back.
+/// cold price in the reserve's classes, an unpriced model's estimate in its classes (`unpricedEstimate`: the kept part
+/// estimated, the prompt's working set ending at decode start, a verify copy in the decode class), at the width the
+/// engine runs for this prompt (the load-time pin is only its ceiling).
 pub fn prefillTermsNow(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, spec: Spec) scheduler_mod.AdmitTerms {
+    const price = @import("price.zig");
+    return prefillTermsAt(config, prompt_len, max_tokens, kv_cfg, spec, price.promptChunkAt(config, prompt_len));
+}
+
+/// `prefillTermsNow` at prompt width `chunk` (the width the forward runs, through `servedPrefillChunk`).
+pub fn prefillTermsAt(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, spec: Spec, chunk: u32) scheduler_mod.AdmitTerms {
+    const price = @import("price.zig");
+    const kv_bits = price.kvBitsOf(kv_cfg);
     if (config.pricesRequest()) {
-        const price = @import("price.zig");
-        var in = price.priceInputs(config, .{ .seq = prompt_len, .max_tokens = max_tokens, .kv_bits = price.kvBitsOf(kv_cfg), .warm = .{ .mtp_on = spec.mtp, .verify_snapshot = spec.verify_snapshot } });
+        var in = price.priceInputs(config, .{ .seq = prompt_len, .max_tokens = max_tokens, .kv_bits = kv_bits, .chunk = chunk, .warm = .{ .mtp_on = spec.mtp, .verify_snapshot = spec.verify_snapshot } });
         in.spec = spec;
-        return .{ .terms = @import("reserve_live.zig").termsOf(price.requestPrice(config, in)), .chunk = @intCast(in.chunk) };
+        return .{ .terms = @import("reserve_live.zig").termsOf(price.requestPrice(config, in)), .chunk = chunk };
     }
-    const bill = prefillAdmissionBill(config, prompt_len, max_tokens, kv_cfg, null, .{ .mtp_on = spec.mtp, .verify_snapshot = spec.verify_snapshot });
-    return .{ .terms = .{ .persistent = bill.needed / 5 * 4 }, .chunk = @intCast(bill.chunk) };
+    const est = @import("prefill_chunk.zig").unpricedEstimate(config, prompt_len, max_tokens, kv_bits, chunk, .{ .mtp_on = spec.mtp, .verify_snapshot = spec.verify_snapshot });
+    return .{ .terms = est.terms(), .chunk = chunk };
+}
+
+/// The one width function the inference thread's check walks (`scheduler.prefill_admission_ladder`): the terms at the
+/// width the engine runs for this prompt (the pin as ceiling), then at every narrower rung of the ladder the forward
+/// would run, widest first, down to the floor; the check starts the widest that fits (`steps.pickWidth`). An explicit
+/// `--prefill-chunk` is the one width. Returns how many it wrote to `out`.
+pub fn prefillTermsLadder(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, spec: Spec, out: []scheduler_mod.AdmitTerms) usize {
+    if (out.len == 0) return 0;
+    out[0] = prefillTermsNow(config, prompt_len, max_tokens, kv_cfg, spec);
+    var n: usize = 1;
+    if (explicitPrefillChunk() > 0) return n;
+    const served = @import("../generate/prefill_chunk.zig").servedPrefillChunk;
+    for (@import("prefill_chunk.zig").PREFILL_CHUNK_LADDER) |rung| {
+        if (n == out.len) break;
+        const w: u32 = @intCast(served(config, prompt_len, rung));
+        if (w == 0 or w >= out[n - 1].chunk) continue;
+        out[n] = prefillTermsAt(config, prompt_len, max_tokens, kv_cfg, spec, w);
+        n += 1;
+    }
+    return n;
 }
 
 /// The inference thread's refusal, quoting the numbers it compared; returns {needed, available} for the client.
@@ -201,6 +229,7 @@ pub fn logPrefillRefusal(config: *const model_mod.ModelConfig, prompt_len: usize
 /// The scheduler's admission and prefill-width hooks, live while the server runs (`on`); unit tests leave them null.
 pub fn installSchedulerHooks(on: bool) void {
     scheduler_mod.prefill_admission_terms = if (on) &prefillTermsNow else null;
+    scheduler_mod.prefill_admission_ladder = if (on) &prefillTermsLadder else null;
     scheduler_mod.prefill_request_chunk = if (on) &requestPrefillChunkNow else null;
     // The published budget is per model; retire it whenever the scheduler drops the cache.
     scheduler_mod.hot_cache_budget_invalidate = if (on) &clearResolvedPrefixCacheMem else null;

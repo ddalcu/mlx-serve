@@ -45,6 +45,8 @@ const kvBytesPerTokenAtBits = @import("bills.zig").kvBytesPerTokenAtBits;
 const WarmPrefix = @import("bills.zig").WarmPrefix;
 const prefillMemoryNeeded = @import("bills.zig").prefillMemoryNeeded;
 const dsv4PrefillMemoryNeeded = @import("../../../plugins/deepseek_v4/bill.zig").dsv4PrefillMemoryNeeded;
+const dsv4PrefillSplit = @import("../../../plugins/deepseek_v4/bill.zig").dsv4PrefillSplit;
+const sdk_prefill = @import("../../../sdk/bill/prefill.zig");
 const dsv41_mod = @import("../../../plugins/deepseek_v41/deepseek_v41.zig");
 const PREFILL_RUNTIME_FLOOR_BYTES = @import("bills.zig").PREFILL_RUNTIME_FLOOR_BYTES;
 const price_mod = @import("price.zig");
@@ -244,7 +246,8 @@ fn widthForRung(cfg: *const model_mod.ModelConfig, seq: u64, rung: u32) u32 {
 
 /// Everything the admission guard bills for one request at one prefill width, so the
 /// per-request chunk chooser prices a rung with the same function that admits it. `chunk` is
-/// the width the forward will run, already through `generate.effectivePrefillChunk`.
+/// the width the forward will run, already through `generate.effectivePrefillChunk`. A priced plugin's price total; an
+/// unpriced plugin's estimate (`unpricedEstimate`) at the 5/4 margin.
 pub fn prefillNeededAtChunk(
     config: *const model_mod.ModelConfig,
     seq: u64,
@@ -258,6 +261,69 @@ pub fn prefillNeededAtChunk(
         if (config.plugin.?.parsed.caps.streamed_weights) return 0;
         return price_mod.requestPrice(config, price_mod.priceInputs(config, .{ .seq = seq, .max_tokens = max_tokens, .kv_bits = kv_bits, .chunk = chunk, .warm = warm })).total();
     }
+    return unpricedEstimate(config, seq, max_tokens, kv_bits, chunk, warm).reserved();
+}
+
+/// An unpriced plugin's estimate of one request, bare (no margin inside), in the reserve's classes: what the slot keeps
+/// from its prompt on (`persistent`: its KV and state at the prompt's rows, its reservation, checkpoints, fixed rings,
+/// the drafter's context), what one prompt forward holds beside it while the prompt runs (`prompt`: the working set at
+/// the widest forward the chunk loop runs, the floor; it ends at decode start), and the copy a verify's KV snapshot
+/// makes on a spec path that takes one (`decode`). The one estimator of an unpriced request: the connection thread's
+/// guard, the context sizer and the inference thread's one check all read it.
+pub const Estimate = struct {
+    persistent: u64 = 0,
+    prompt: u64 = 0,
+    decode: u64 = 0,
+    /// Exact layout bytes of engine buffers the slot keeps (the drafter's context): no margin.
+    persistent_exact: u64 = 0,
+    /// Exact layout bytes of an engine buffer the prompt's forward builds (qwen4_exp's QSA mask): no margin; it ends
+    /// with the prompt class.
+    prompt_exact: u64 = 0,
+
+    /// The estimated bytes while the prompt runs: the kept part and the larger of the two working sets.
+    pub fn estimated(e: Estimate) u64 {
+        return e.persistent +| @max(e.prompt, e.decode);
+    }
+
+    /// Every byte while the prompt runs, bare.
+    pub fn bare(e: Estimate) u64 {
+        return e.estimated() +| e.persistent_exact +| e.prompt_exact;
+    }
+
+    /// What the estimate reserves: its estimated bytes at the 5/4 margin, its exact bytes bare.
+    pub fn reserved(e: Estimate) u64 {
+        return e.estimated() *| 5 / 4 +| e.persistent_exact +| e.prompt_exact;
+    }
+
+    /// The estimate as the reserve's terms. The reserve's prompt class is estimated only, so the prompt's exact bytes
+    /// enter it at 4/5 (rounded up), which the class's 5/4 brings back to their bare size.
+    pub fn terms(e: Estimate) @import("reserve.zig").Terms {
+        return .{ .persistent = e.persistent_exact, .estimate = e.persistent, .prompt = e.prompt +| (e.prompt_exact *| 4 + 4) / 5, .decode = e.decode };
+    }
+
+    /// Whether the estimate prices anything: an unpriced model whose shell names no attention heads has none.
+    pub fn empty(e: Estimate) bool {
+        return e.bare() == 0;
+    }
+};
+
+pub fn unpricedEstimate(
+    config: *const model_mod.ModelConfig,
+    seq: u64,
+    max_tokens: u32,
+    kv_bits: u64,
+    chunk: u64,
+    warm: WarmPrefix,
+) Estimate {
+    // A streamed bank's slot rows are filled at the load beside the prompt working set it reserves (DeepSeek-V4.1's
+    // `bill.streamBudget`); a longer prompt is the plugin's refusal by name.
+    if (config.plugin) |b| if (b.parsed.caps.streamed_weights) return .{};
+    // No attention heads named: no estimate (the load refuses such a model by name, `unpricedEstimateEmpty`).
+    if (config.num_attention_heads == 0) return .{};
+    const kv_per_tok = kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits);
+    // The working set is priced at the widest forward the chunk loop runs (a chunk that absorbs the tail).
+    const run: u64 = @import("../generate/prefill_chunk.zig").widestForward(chunk, seq, adaptivePrefillChunkEnabled(config));
+    const verify: u64 = if (warm.verify_snapshot) seq *| kv_per_tok +| seq *| statePerTokenBilled(config) else 0;
     // deepseek_v4 gets its own estimator: it sub-chunks prefill internally and its state is module-owned f32.
     const is_dsv4: bool = std.mem.eql(u8, config.model_type, "deepseek_v4") and config.dsv4_n_compress_ratios > 0;
     const heads: u64 = config.num_attention_heads;
@@ -266,16 +332,31 @@ pub fn prefillNeededAtChunk(
     const hdim: u64 = config.head_dim;
     const hidden: u64 = config.hidden_size;
     const ffn: u64 = prefillFfnWidth(config);
-    if (is_dsv4) return dsv4PrefillMemoryNeeded(seq, layers, kv_heads * hdim, hidden, ffn, dsv4_mod.prefillSub(), config.prefillAttnKeys(seq));
-    // A streamed bank's slot rows are filled at the load beside the prompt working set it reserves (DeepSeek-V4.1's
-    // `bill.streamBudget`); a longer prompt is the plugin's refusal by name.
-    if (config.plugin) |b| if (b.parsed.caps.streamed_weights) return 0;
-    if (config.isDsv41()) return dsv41PrefillMemoryNeeded(config, seq, chunk);
+    if (is_dsv4) {
+        const sp = dsv4PrefillSplit(seq, layers, kv_heads * hdim, hidden, ffn, dsv4_mod.prefillSub(), config.prefillAttnKeys(seq));
+        return .{ .persistent = sp.persistent, .prompt = sp.prompt };
+    }
+    if (config.isDsv41()) {
+        const sp = dsv41_mod.prefillSplit(config, config.kvBytesPerToken(), seq, run, PREFILL_RUNTIME_FLOOR_BYTES);
+        return .{ .persistent = sp.persistent, .prompt = sp.prompt };
+    }
     const drafter: u64 = (seq +| @min(@as(u64, max_tokens), transformer_mod.KVCache.RESERVE_GEN_HEADROOM)) *| config.drafter_ctx_bytes_per_token;
-    if (config.isGlm5()) return glm5PrefillMemoryNeeded(config, seq, max_tokens, kv_bits, chunk, warm) +| drafter;
-    return prefillMemoryNeeded(seq, heads, kv_heads, config.kvBytesPerToken(), hdim, config.prefillScoreHeadDim(), hidden, ffn, kv_bits, chunk, config.prefillAttnKeys(seq), prefillStreamBytesPerToken(config), prefillDequantWeightBytes(config), prefillRequestTerms(config, seq, max_tokens, kv_bits, chunk, warm)) +
-        qsaMaskBytes(config, @min(chunk, @max(seq, 1)), seq) +
-        drafter;
+    if (config.isGlm5()) {
+        // GLM-5's estimate carries its margin inside: bare, its KV at the prompt's rows is the kept part.
+        const total = glm5PrefillMemoryNeeded(config, seq, max_tokens, kv_bits, run, warm) / 5 * 4;
+        const kept = @min(total, seq *| kv_per_tok);
+        return .{ .persistent = kept, .persistent_exact = drafter, .prompt = total - kept, .decode = verify };
+    }
+    const sp = sdk_prefill.prefillMemorySplit(seq, heads, kv_heads, config.kvBytesPerToken(), hdim, config.prefillScoreHeadDim(), hidden, ffn, kv_bits, run, config.prefillAttnKeys(seq), prefillStreamBytesPerToken(config), prefillDequantWeightBytes(config), prefillRequestTerms(config, seq, max_tokens, kv_bits, chunk, warm));
+    return .{ .persistent = sp.persistent, .persistent_exact = drafter, .prompt = sp.prompt, .prompt_exact = qsaMaskBytes(config, run, seq), .decode = verify };
+}
+
+/// D18: an unpriced model whose estimate is empty (its shell names no attention heads) would reserve nothing for the
+/// bytes it allocates, so its load is refused by name. Priced and streamed models price through their own paths.
+pub fn unpricedEstimateEmpty(config: *const model_mod.ModelConfig) bool {
+    if (config.pricesRequest()) return false;
+    if (config.plugin) |b| if (b.parsed.caps.streamed_weights) return false;
+    return unpricedEstimate(config, 1024, 1, 16, 1024, .{}).empty();
 }
 
 /// Headroom a rung must clear beyond its own bill when the long-context gate is what widened

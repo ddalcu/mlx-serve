@@ -224,6 +224,9 @@ pub fn drainCleanup(sch: *Scheduler) usize {
         // them) and skip; errored slots decline via the error guard.
         // Runs on the inference thread — the sole mlx caller — which is
         // what makes the refcount-sharing snapshot legal here.
+        // A slot that ended between a forward and its sweep (a decode-phase cancel) is swept first, so what its last
+        // step allocated is in its keep account before a commit hands it on or its accounts close.
+        if (!s.finished) @import("../admission/steps.zig").sweep(sch, s);
         if (s.cancelled.load(.acquire) and !s.finished and s.error_code == null) {
             commitSlotIfApplicable(sch, s);
             if (s.prefix_cache) |hc| {

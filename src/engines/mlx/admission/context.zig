@@ -111,9 +111,14 @@ pub fn logPinnedContext(config: *const model_mod.ModelConfig, pinned: u32) void 
     }
 }
 
+/// While the context sizer prices a candidate context (`estimateContextFor`), that context: the estimate it reads
+/// clamps its reservation to it, and asking the sizer again from inside would not end.
+threadlocal var sizing_context: u32 = 0;
+
 pub fn getEffectiveContextLength(config: *const model_mod.ModelConfig) u32 {
     if (manualContext(config) > 0) return manualContext(config);
     if (config.pinned_context > 0) return config.pinned_context;
+    if (sizing_context > 0) return sizing_context;
     // Not pinned yet (a discovery stub that was never loaded): compute from
     // current GPU memory rather than a fixed 16K cap.
     return autoContextFor(config);
@@ -195,21 +200,42 @@ pub fn computeMemoryContext(config: *const model_mod.ModelConfig) u32 {
     // Read now, not the last decision's figure: after an on-demand load the new weights are in their account (A22).
     const ceiling = @import("models.zig").sizerCeiling(config, active_mem);
     if (price_mod.priced(config)) return pricedContext(config, kv_bits, ceiling, active_mem, chunk);
-    //   KV cache: the arch's own caching-layer count and K/V widths, billed at the active kv-quant width.
-    const per_tok: u64 = sessionBytesPerToken(config, kv_bits);
+    return unpricedContext(config, kv_bits, ceiling, active_mem, chunk);
+}
+
+/// An unpriced model's memory context: the longest prompt whose estimate (`unpricedEstimate`, the one estimator the
+/// connection thread and admission read too) fits what the weights and the hot cache's share leave under `ceiling`, at
+/// width `chunk`, at a reply of one token; never under 1024, as `safeContextForBudget`.
+pub fn unpricedContext(config: *const model_mod.ModelConfig, kv_bits: u64, ceiling: u64, active_mem: u64, chunk: u64) u32 {
     const transient = prefillTransientReserve(config, kv_bits, chunk);
-    return safeContextForBudget(
-        ceiling,
-        active_mem,
-        // The hot prefix cache fills to this cap over a session, and a prefill has to land on
-        // top of whatever context we report. `CTX_SIZING_CACHE_RESERVE`, not the resolved
-        // budget and not the ask: the ask starved the context, the resolved budget was a
-        // one-step loop. Gated: off the gate this is the raw ask, so `/v1/models` is unchanged.
-        ctxCacheShare(ctxSizingCacheReserve(config), ceiling, active_mem, transient) +| transient,
-        per_tok,
-        // 0 = do not clamp to the checkpoint's max here; the caller applies it after the margin.
-        0,
-    );
+    // The hot prefix cache fills to this cap over a session, and a prefill has to land on top of whatever context we
+    // report. `CTX_SIZING_CACHE_RESERVE`, not the resolved budget and not the ask: the ask starved the context, the
+    // resolved budget was a one-step loop. Gated: off the gate this is the raw ask.
+    const budget = ceiling -| active_mem -| ctxCacheShare(ctxSizingCacheReserve(config), ceiling, active_mem, transient);
+    const ctx = estimateContextFor(config, kv_bits, chunk, budget, config.contextCap());
+    return @intCast(@max(@min(ctx, std.math.maxInt(u32)), 1024));
+}
+
+/// PURE: the largest prompt whose unpriced estimate at a reply of one token, at the 5/4 margin, fits `budget`; 0 when
+/// none does. The estimate grows with the prompt, so a bisection finds it.
+pub fn estimateContextFor(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64, budget: u64, cap: u64) u64 {
+    const est = @import("prefill_chunk.zig").unpricedEstimate;
+    const fits = struct {
+        fn at(c: *const model_mod.ModelConfig, bits: u64, w: u64, seq: u64, room: u64) bool {
+            const saved = sizing_context;
+            defer sizing_context = saved;
+            sizing_context = @intCast(@min(seq +| 1, std.math.maxInt(u32)));
+            return est(c, seq, 1, bits, w, .{}).reserved() <= room;
+        }
+    }.at;
+    var lo: u64 = 0;
+    var hi: u64 = if (cap > 0) cap else 1 << 21;
+    if (fits(config, kv_bits, chunk, hi, budget)) return hi;
+    while (lo + 1 < hi) {
+        const m = lo + (hi - lo) / 2;
+        if (fits(config, kv_bits, chunk, m, budget)) lo = m else hi = m;
+    }
+    return lo;
 }
 
 /// A priced model's memory context: the longest prompt whose whole price fits what the weights and the hot cache's

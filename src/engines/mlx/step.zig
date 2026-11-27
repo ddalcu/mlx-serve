@@ -161,6 +161,8 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
     slot.first_token_ns = @intCast(slot.request_start_ts.untilNow(sch.io, .boot).nanoseconds);
     // The prompt class stops counting before the slot decodes.
     reserve_live.enterDecode(sch, slot);
+    // An unpriced slot whose spec path copies its KV at a verify claims that copy now, at the bytes it will copy.
+    @import("admission/steps.zig").claimVerifyCopy(sch, slot);
     sch.queue_mu.lockUncancelable(sch.io);
     sch.decoding.append(sch.allocator, slot) catch |err| {
         sch.queue_mu.unlock(sch.io);
@@ -193,8 +195,12 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
         }
         if (sch.shutdown.load(.acquire)) return .shutdown;
 
-        // If only vision/embed/cleanup/load work is pending, loop back to drain it.
-        if (sch.pending.items.len == 0 and sch.decoding.items.len == 0) return if (ran) .ran else .idle;
+        // If only vision/embed/cleanup/load work is pending, loop back to drain it. No request runs: idle is a
+        // synchronize point for every model's step account.
+        if (sch.pending.items.len == 0 and sch.decoding.items.len == 0) {
+            @import("admission/steps.zig").syncIdleLocked(sch);
+            return if (ran) .ran else .idle;
+        }
 
         // Single-flight admission (the dsv4 class): a model with
         // MODULE-OWNED decode state admits at most one live slot.

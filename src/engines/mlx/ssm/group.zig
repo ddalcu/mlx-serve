@@ -66,6 +66,9 @@ pub const PersistentSsmGroup = struct {
     layers: []SSMCacheEntry = &.{},
     kinds: []SsmMergeKind = &.{},
     live: bool = false,
+    /// The reserve's group account (`admission/steps.zig` `adoptGroups`) holding the merged layers, as its handle's
+    /// bits; 0 = none opened yet. Kept across `clear`: the account outlives one membership.
+    account: u64 = 0,
 
     pub fn matches(self: *const PersistentSsmGroup, ctxs: []const *ForwardCtx) bool {
         if (!self.live or self.n != ctxs.len) return false;

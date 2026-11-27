@@ -1557,10 +1557,25 @@ One custom kernel as mlx-c's `mlx_fast_{metal,cuda}_kernel_new` takes it. The ca
 | `quant_claimant` | `?*const fn (ctx: ?*anyopaque, block_json: Str, config_json: Str) callconv(.c) ?*const quant.QuantTable` | `null` | The outside quant table the host loaded that claims a pack's quantization block `block_json` of `config_json`: the highest claim; null when none claims or two tie (the host logs a tie by name). A model plugin's own dylib holds no quant table, so its loads ask here (`outside.Format.open`). Read it through `quantClaimantOf`, which also answers null for a host older than this field. Any thread. |
 | `bank_room` | `?*const fn (ctx: ?*anyopaque) callconv(.c) u64` | `null` | A streamed bank's fill at a load, asked before the bank allocates: `bank_room`, the bytes a claim on the loading model can take now beside every other owner's footprint (a bank sized from the machine alone would count bytes other work has claimed but not allocated yet as free); `bank_claim`, the claim of the bytes the bank will fill (true = claimed; the fill then lands in the model's account). Read them through `bankFillOf`, which answers null for a host older than these fields or one without a reserve; such a plugin sizes its bank as before. Inference thread, inside the model's load. |
 | `bank_claim` | `?*const fn (ctx: ?*anyopaque, bytes: u64) callconv(.c) bool` | `null` |  |
+| `pool` | `?*const fn (ctx: ?*anyopaque, op: PoolOp, bytes: u64, xs: [*]const Array, n: usize, prev: *u64) callconv(.c) void` | `null` | MLX's buffer pool, whose limit only the host sets (a plugin never calls `mlx_set_cache_limit`). `.raise`: the limit becomes at least `bytes` (inside the claim of the job or slot that asks) and `prev` receives the limit to put back; `.restore`: the limit becomes `bytes` (the `prev` a raise gave). `.keep`: frees the `n` arrays `xs` into the pool even past its limit, so the next forward of their sizes reuses their buffers; their bytes stay the caller's prompt class. Read it through `poolOf`, which answers null for a host older than this field. GPU thread. |
 
 ### `bankFillOf(h: *const Host) ?struct { room: *const fn (ctx: ?*anyopaque) callconv(.c) u64, claim: *const fn (ctx: ?*anyopaque, bytes: u64) callconv(.c) bool }`
 
 `h.bank_room` and `h.bank_claim`, or null where the host has none or predates them.
+
+### `PoolOp` (enum(u8))
+
+What a plugin asks of MLX's buffer pool (`Host.pool`).
+
+| Member | Value | |
+|---|---|---|
+| `raise` | |  |
+| `restore` | |  |
+| `keep` | |  |
+
+### `poolOf(h: *const Host) @FieldType(Host, "pool")`
+
+`h.pool`, or null where the host has none or predates it (its `size` ends before the field).
 
 ### `quantClaimantOf(h: *const Host) ?*const fn (ctx: ?*anyopaque, block_json: Str, config_json: Str) callconv(.c) ?*const quant.QuantTable`
 

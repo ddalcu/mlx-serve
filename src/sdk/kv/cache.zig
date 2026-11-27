@@ -453,6 +453,52 @@ pub const KVCache = struct {
         return total;
     }
 
+    /// What `growAhead(rows)` would allocate, from the buffers' own shapes at MLX's allocation size: the new buffers of
+    /// every layer that grows (full-attention layers and sliding rings alike), the old buffers they replace, and the
+    /// largest one old layer, which stands beside its new buffers until that layer evaluates. Allocation-free.
+    pub const GrowPlan = struct {
+        layers: usize = 0,
+        new_bytes: u64 = 0,
+        old_bytes: u64 = 0,
+        largest_old: u64 = 0,
+        /// The largest capacity a grown full-attention layer takes (0 when only rings grow).
+        cap: usize = 0,
+
+        /// The bytes the grown layers hold past the old ones once the grow is done.
+        pub fn delta(p: GrowPlan) u64 {
+            return p.new_bytes -| p.old_bytes;
+        }
+
+        pub fn plus(a: GrowPlan, b: GrowPlan) GrowPlan {
+            return .{ .layers = a.layers + b.layers, .new_bytes = a.new_bytes +| b.new_bytes, .old_bytes = a.old_bytes +| b.old_bytes, .largest_old = @max(a.largest_old, b.largest_old), .cap = @max(a.cap, b.cap) };
+        }
+    };
+
+    pub fn growPlan(self: *const KVCache, rows: usize) GrowPlan {
+        var p: GrowPlan = .{};
+        for (self.entries) |*e| {
+            if (!e.initialized) continue;
+            const g = self.planGrow(e, rows) orelse continue;
+            const old = entryBytes(e);
+            var new: u64 = 0;
+            inline for (.{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases }) |arr| {
+                if (arr.ctx != null) {
+                    const sh = mlx.getShape(arr);
+                    if (sh.len == 4) {
+                        const elems: u64 = @as(u64, @intCast(sh[0])) * @as(u64, @intCast(sh[1])) * @as(u64, @intCast(g.cap)) * @as(u64, @intCast(sh[3]));
+                        new +|= mlxAllocBytes(elems *| mlx.mlx_array_itemsize(arr));
+                    }
+                }
+            }
+            p.layers += 1;
+            p.new_bytes +|= new;
+            p.old_bytes +|= old;
+            p.largest_old = @max(p.largest_old, old);
+            if (e.keep == 0) p.cap = @max(p.cap, @as(usize, @intCast(g.cap)));
+        }
+        return p;
+    }
+
     /// Grows, one layer at a time, every buffer the next write of `rows` rows would grow, and evaluates each layer's
     /// new buffers before the next layer's: only one layer's old buffers then stand beside the new ones, where a grow
     /// inside a decode graph keeps every layer's old buffer until the graph evaluates. Returns the layers grown.

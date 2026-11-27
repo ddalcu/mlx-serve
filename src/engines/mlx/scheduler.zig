@@ -147,6 +147,8 @@ test {
     _ = @import("admission/reserve_rows_test.zig");
     _ = @import("admission/invariant_test.zig");
     _ = @import("admission/loads_test.zig");
+    _ = @import("admission/steps.zig");
+    _ = @import("admission/decode_paths_test.zig");
     _ = @import("batching/tick.zig");
     _ = @import("batching/verdict.zig");
     _ = @import("cache/budget.zig");
@@ -186,6 +188,10 @@ pub const AdmitTerms = struct { terms: @import("admission/reserve.zig").Terms, c
 /// Set by `admit.installSchedulerHooks`: a slot's cold terms for the reserve's one check (`admit.prefillTermsNow`).
 /// Null (unit tests, no HTTP server) checks nothing.
 pub var prefill_admission_terms: ?*const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, AdmitSpec) AdmitTerms = null;
+
+/// Set by `admit.installSchedulerHooks`: a slot's terms at the width the engine runs for its prompt and at every
+/// narrower ladder width, widest first (`admit.prefillTermsLadder`); returns how many it wrote. Null checks nothing.
+pub var prefill_admission_ladder: ?*const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, AdmitSpec, []AdmitTerms) usize = null;
 
 /// The prefill width this request should run at (`admit.requestPrefillChunkNow`), at most the width its terms priced.
 /// Null keeps the model's load-time pin.

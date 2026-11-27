@@ -224,6 +224,31 @@ pub fn tailMergeMaxFor(default_chunk: usize, adaptive_width: bool) usize {
     return if (adaptive_width) tailMergeMax(default_chunk) else TAIL_MERGE_MAX;
 }
 
+/// The widest forward the chunk loop runs for a prompt of `seq` rows at width `chunk` (`nextChunkEnd`, without
+/// checkpoint cuts, which only shorten a chunk): one forward of the whole prompt when it fits the width; else chunks of
+/// the width until the rows left past one more chunk are fewer than `tailMergeMaxFor`, and then one forward of the rows
+/// left, which absorbs that tail (up to the width plus the tail less one). A prompt's working set is priced at it.
+pub fn widestForward(chunk: u64, seq: u64, adaptive_width: bool) u64 {
+    const c: u64 = @max(chunk, 1);
+    if (seq <= c) return @max(seq, 1);
+    const tail: u64 = tailMergeMaxFor(@intCast(@min(c, std.math.maxInt(usize))), adaptive_width);
+    // The plain chunks before the last forward: the first j with `seq - (j + 1) * c < tail`.
+    const past = seq - c;
+    const j: u64 = if (past < tail) 0 else (past - tail) / c + 1;
+    const last = seq - j * c;
+    return if (j == 0) last else @max(c, last);
+}
+
+test "widestForward: the last forward absorbs a tail shorter than the merge bound; a longer one runs on its own" {
+    try std.testing.expectEqual(@as(u64, 1023), widestForward(512, 1023, false));
+    try std.testing.expectEqual(@as(u64, 588), widestForward(512, 1100, false));
+    try std.testing.expectEqual(@as(u64, 512), widestForward(512, 2048, false));
+    try std.testing.expectEqual(@as(u64, 300), widestForward(512, 300, false));
+    // Under the adaptive width the bound is an eighth of the width.
+    try std.testing.expectEqual(@as(u64, 512), widestForward(512, 600, true));
+    try std.testing.expectEqual(@as(u64, 560), widestForward(512, 560, true));
+}
+
 pub fn nextChunkEnd(
     pos: usize,
     prefix_len: usize,

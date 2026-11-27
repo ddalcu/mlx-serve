@@ -50,6 +50,7 @@ pub const Builtin = struct {
             .quant_claimant = quantClaimant,
             .bank_room = bankRoom,
             .bank_claim = bankClaim,
+            .pool = pool,
         } };
     }
 
@@ -248,6 +249,22 @@ fn bankRoom(_: ?*anyopaque) callconv(.c) u64 {
 fn bankClaim(_: ?*anyopaque, bytes: u64) callconv(.c) bool {
     const f = @import("../sdk/quant/bank_hooks.zig").claim.get().f orelse return true;
     return f(bytes);
+}
+
+/// `Host.pool`: the engine's one pool-limit setter (`mlx/state.zig`).
+fn pool(_: ?*anyopaque, op: abi.PoolOp, bytes: u64, xs: [*]const abi.Array, n: usize, prev: *u64) callconv(.c) void {
+    const state = @import("../mlx/state.zig");
+    switch (op) {
+        .raise => {
+            const r = state.raisePool(bytes);
+            prev.* = if (r.raised) r.prev else state.poolLimit();
+        },
+        .restore => _ = state.setPoolLimit(bytes),
+        .keep => {
+            const arrs: [*]const mlx.mlx_array = @ptrCast(xs);
+            state.keepInPool(arrs[0..n]);
+        },
+    }
 }
 
 fn memoryCeiling(ctx: ?*anyopaque) callconv(.c) u64 {
