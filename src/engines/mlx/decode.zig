@@ -74,8 +74,9 @@ pub fn runDecodeTick(sch: *Scheduler, active_in: []*Slot) !void {
 
     // Every slot's decode grow is priced before the step that needs it and asks the reserve; a slot it does not fit
     // waits in the grow queue. No slot-count limit: every active slot is gated.
-    const gated = try sch.allocator.alloc(*Slot, active_in.len);
-    defer sch.allocator.free(gated);
+    var gated_buf: [256]*Slot = undefined;
+    const gated = if (active_in.len <= gated_buf.len) gated_buf[0..active_in.len] else try sch.allocator.alloc(*Slot, active_in.len);
+    defer if (active_in.len > gated_buf.len) sch.allocator.free(gated);
     const active = gateDecodeGrows(sch, active_in, gated);
     if (active.len == 0) return;
 
