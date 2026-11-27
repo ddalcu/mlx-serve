@@ -1520,8 +1520,11 @@ test "deepseek_v41 served: a prefill that fails after admission gives its memory
             return .{ .terms = .{ .persistent = 1 << 30 }, .chunk = 0 };
         }
     };
-    const p = try Served.open(&Failing.table, try fixture.v41Files(arena.allocator(), 7), "");
+    const p = try Served.open(&@import("../deepseek_v41/plugin.zig").table, try fixture.v41Files(arena.allocator(), 7), "");
     defer p.close();
+    // Loaded as served; its forwards then go through the failing copy of the table.
+    p.xfm.plugin.?.table = &Failing.table;
+    defer p.xfm.plugin.?.table = &@import("../deepseek_v41/plugin.zig").table;
     const h = try Requests.open(p);
     defer h.close();
     var rs: TestReserve = .{ .live = .{ .ceiling = 1 << 50 } };
@@ -1572,6 +1575,8 @@ test "served reserve: each stage of a slot's life, ended each way, stops countin
                 rs.block(&h.sch);
                 try testing.expectError(error.HeldForMemory, prefill_request.runPrefill(&h.sch, s));
                 try testing.expectEqual(@as(u64, 0), reserve_live.slotHeld(&h.sch, s));
+                // The running job that held the room ends after it; the waiting prompt then ends as the case says.
+                if (end != .refused) rs.unblock(&h.sch);
             } else {
                 rs.live = .{ .ceiling = 1 << 50 };
                 try prefill_request.runPrefill(&h.sch, s);
