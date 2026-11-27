@@ -6,7 +6,9 @@
 //! which supply the matching --sysroot and copy the artifact out of
 //! zig-out/ios/<sdk>/lib. `-Dios-include=<dir>` points at the iOS dist's
 //! include dir for third-party headers (webp); defaults to Homebrew's,
-//! whose versions are pinned identical by verifyBrewDeps.
+//! whose versions are pinned identical by verifyBrewDeps. The lib links no MLX: the app links its own, built from
+//! MLX and mlx-c trees `scripts/apply-mlx-patches.sh --mlx <dir> --mlxc <dir>` patched with the same list as
+//! lib/mlx, or the link fails on the allocator patch's `mlx_core_account_*` exports.
 
 const std = @import("std");
 const libs = @import("libs.zig");
@@ -91,7 +93,8 @@ fn addLib(b: *std.Build, version: []const u8, ios_include: []const u8, slice: Sl
     mod.addImport("stb", libs.addCHeaderModule(b, b.path("lib/stb_image.h"), b.path("lib"), ios_target, .ReleaseFast, ios_sdk));
     mod.addImport("webp", libs.addCHeaderModule(b, .{ .cwd_relative = b.fmt("{s}/webp/decode.h", .{ios_include}) }, .{ .cwd_relative = ios_include }, ios_target, .ReleaseFast, ios_sdk));
     libs.addVendoredSources(b, mod);
-    // The accounts' C API, against the pinned MLX's headers; the app's link resolves it in its own patched MLX.
+    // The accounts' C API, against the pinned MLX's headers. It calls the allocator patch's exports, which the app's
+    // link resolves in its own MLX: that MLX is built from trees scripts/apply-mlx-patches.sh patched.
     mod.addIncludePath(b.path("lib/mlx/include"));
     libs.addAccountShim(b, mod, false);
 
