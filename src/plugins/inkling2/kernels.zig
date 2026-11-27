@@ -505,12 +505,17 @@ pub fn streamGroup(hidden: u32) ?c_int {
     return null;
 }
 
-/// `MLX_SERVE_INKLING2_STREAM_ROW` (default on): whether the norm kernel over `s` rows runs one threadgroup a row (a
-/// prompt's rows; a few rows keep the D / TG threadgroups a row, which spread their latency over more cores). `pre`
-/// and `mid` take one threadgroup a row by their own rule (`ONE_TG`).
-pub fn streamRow(s: c_int) bool {
-    return s > small_rows and lever(.MLX_SERVE_INKLING2_STREAM_ROW);
+/// `MLX_SERVE_INKLING2_STREAM_ROW` (default on): whether the norm kernel over `s` rows of `d` at threadgroup `tg` runs
+/// one threadgroup a row: a prompt's rows (`load`), each thread keeping at most `row_elems` of a row's elements in
+/// registers. A decode, a verify, batched slots and a few rows keep the D / TG threadgroups a row, which spread their
+/// latency over more cores, as does a threadgroup narrowed past `row_elems` (an M1 or M2's). `pre` and `mid` take one
+/// threadgroup a row by their own rule (`ONE_TG`), at the same bound.
+pub fn streamRow(load: Load, s: c_int, d: c_int, tg: c_int) bool {
+    return load == .prompt and s > small_rows and @divTrunc(d, tg) <= row_elems and lever(.MLX_SERVE_INKLING2_STREAM_ROW);
 }
+
+/// The most elements of a row a stream kernel's thread keeps at one threadgroup a row.
+pub const row_elems = 4;
 
 /// A stream kernel's grid width over a row of `d` at threadgroup `tg`: `d` (a thread an element) or `tg` (`streamRow`).
 fn streamWidth(d: c_int, tg: c_int, row: bool) c_int {
@@ -608,6 +613,11 @@ fn streams(g: *Graph, cfg: *const Config, consts: ?*const layers.Consts, h: Arra
 pub const gate_mm_rows: c_int = 64;
 
 pub fn gate(g: *Graph, gates: *const layers.Gates, a: Array, ms: Array, st: Array, from: c_int, n: c_int) !Array {
+    return gateAt(g, .prompt, gates, a, ms, st, from, n);
+}
+
+/// `gate` for a forward of `load`.
+pub fn gateAt(g: *Graph, load: Load, gates: *const layers.Gates, a: Array, ms: Array, st: Array, from: c_int, n: c_int) !Array {
     const sh = ops.shape(gates.forget);
     const s = ops.shape(st)[1];
     var forget = try g.sliceAxis(gates.forget, 0, from, from + n);
@@ -615,7 +625,8 @@ pub fn gate(g: *Graph, gates: *const layers.Gates, a: Array, ms: Array, st: Arra
     // `MLX_SERVE_INKLING2_GATE_MM` (default on): past `packed_rows`, a prompt's rows through one tiled kernel, F st and
     // G st on the matrix units in f32 and the mix in its epilogue: no [n, S, D] product written and read back, no TF32
     // (precision-up against the TF32 matmuls). 64-row tiles (eight SIMD groups), each projection slice staged once.
-    if (s > packed_rows and @rem(sh[1], 32) == 0 and @rem(sh[2], 32) == 0 and lever(.MLX_SERVE_INKLING2_GATE_MM)) {
+    if (load == .prompt and s > packed_rows and @rem(sh[1], 32) == 0 and @rem(sh[2], 32) == 0 and lever(.MLX_SERVE_INKLING2_GATE_MM)) {
+        engaged(.MLX_SERVE_INKLING2_GATE_MM);
         const bm: c_int = gate_mm_rows;
         const nt = @divExact(bm, 16) * 2 * 32;
         const o = try launchGrid(g, &gate_mm_kernel, &.{ a, ms, st, forget, message }, 1, .{.{ .shape = &.{ n, s, sh[1] }, .dtype = .float32 }}, .{ nt * @divExact(sh[1], 32), @divTrunc(s + bm - 1, bm), n }, .{ nt, 1, 1 }, &.{
@@ -643,24 +654,31 @@ fn routerThreads(cfg: *const Config, tg: c_int) c_int {
 /// The `n` streams `y` `[n, S, D]` f32 under their weighted RMS norms, `[n, S, D]` in `dt`; with a `router`, its
 /// scores `[S, E]` f32 over the first.
 pub fn norm(g: *Graph, cfg: *const Config, y: Array, nw: [3]Array, n: c_int, dt: Dtype, router: ?Array) ![2]Array {
-    return normWithConsts(g, cfg, null, y, nw, n, dt, router);
+    return normWithConsts(g, .prompt, cfg, null, y, nw, n, dt, router);
 }
 
-fn normWithConsts(g: *Graph, cfg: *const Config, consts: ?*const layers.Consts, y: Array, nw: [3]Array, n: c_int, dt: Dtype, router: ?Array) ![2]Array {
+/// `norm` for a forward of `load`.
+pub fn normAt(g: *Graph, load: Load, cfg: *const Config, y: Array, nw: [3]Array, n: c_int, dt: Dtype, router: ?Array) ![2]Array {
+    return normWithConsts(g, load, cfg, null, y, nw, n, dt, router);
+}
+
+fn normWithConsts(g: *Graph, load: Load, cfg: *const Config, consts: ?*const layers.Consts, y: Array, nw: [3]Array, n: c_int, dt: Dtype, router: ?Array) ![2]Array {
     const d: c_int = @intCast(cfg.hidden_size);
     const s = ops.shape(y)[1];
     const experts_n: c_int = if (router != null) @intCast(cfg.num_experts) else 0;
     const eps = if (consts != null and consts.?.eps.ctx != null) consts.?.eps else try g.fromSlice(f32, &.{cfg.rms_norm_eps}, &.{1});
     while (true) {
         const tg = streamGroup(cfg.hidden_size) orelse return error.ThreadLimit;
-        const row = streamRow(s);
-        return launchGrid(g, &norm_kernel, &.{ y, nw[0], nw[1], nw[2], router orelse y, eps }, 2, .{
+        const row = streamRow(load, s, d, tg);
+        const o = launchGrid(g, &norm_kernel, &.{ y, nw[0], nw[1], nw[2], router orelse y, eps }, 2, .{
             .{ .shape = &.{ n, s, d }, .dtype = dt },
             if (router != null) .{ .shape = &.{ s, experts_n }, .dtype = .float32 } else unused,
         }, .{ streamWidth(d, tg, row) + if (router != null) routerThreads(cfg, tg) else 0, s, 1 }, .{ tg, 1, 1 }, &.{
             .{ "T", .{ .dtype = dt } }, .{ "TG", .{ .int = tg } }, .{ "D", .{ .int = d } }, .{ "J", .{ .int = n } }, .{ "E", .{ .int = experts_n } },
             .{ "ROW", .{ .int = @intFromBool(row) } },
         }) catch |e| if (e == error.ThreadLimit and narrow(cfg.hidden_size)) continue else return e;
+        if (row) engaged(.MLX_SERVE_INKLING2_STREAM_ROW);
+        return o;
     }
 }
 
@@ -686,6 +704,11 @@ fn gateDowns(g: *Graph, x: Array, gates: *const layers.Gates, from: c_int, n: c_
 
 /// `layers.project`. `bank` is the last pass's bank and normed output on a later loop pass.
 pub fn pre(g: *Graph, L: *const Layer, w: *const Body, h: Array, blocks: ?Array, bank: ?[2]Array) !Fore {
+    return preAt(g, .prompt, L, w, h, blocks, bank);
+}
+
+/// `pre` for a forward of `load`.
+pub fn preAt(g: *Graph, load: Load, L: *const Layer, w: *const Body, h: Array, blocks: ?Array, bank: ?[2]Array) !Fore {
     const cfg = &w.cfg;
     const dt = ops.dtype(h);
     var x: Array = undefined;
@@ -695,7 +718,7 @@ pub fn pre(g: *Graph, L: *const Layer, w: *const Body, h: Array, blocks: ?Array,
         const gates = &(L.gates orelse return error.Inkling2NoMessageGate);
         const o = try streams(g, cfg, &w.consts, h, blocks, L.attn_query, L.in_norm, 3, .{ .bank = bk[0], .partial = bk[1], .query = L.message_query, .gt = ops.dtype(gates.down) });
         const st = try gateDowns(g, o[4], gates, 0, 3);
-        x = (try normWithConsts(g, cfg, &w.consts, try gate(g, gates, o[2], o[3], st, 0, 3), L.in_norm, 3, dt, null))[0];
+        x = (try normWithConsts(g, load, cfg, &w.consts, try gateAt(g, load, gates, o[2], o[3], st, 0, 3), L.in_norm, 3, dt, null))[0];
         normed = o[1];
         messages = o[3];
     } else {
@@ -741,10 +764,15 @@ pub fn prep(g: *Graph, L: *const Layer, cfg: *const Config, proj: *const [6]Arra
 }
 
 pub fn prepWith(g: *Graph, L: *const Layer, cfg: *const Config, proj: *const [6]Array, taps: ?[2]Array, st: Array, tau: f32, keys: c_int, parent: ?Array) !?Prep {
-    return prepWithConsts(g, L, cfg, null, proj, taps, st, tau, keys, parent);
+    return prepWithConsts(g, .prompt, L, cfg, null, proj, taps, st, tau, keys, parent);
 }
 
-fn prepWithConsts(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*const layers.Consts, proj: *const [6]Array, taps: ?[2]Array, st: Array, tau: f32, keys: c_int, parent: ?Array) !?Prep {
+/// `prepWith` for a forward of `load`.
+pub fn prepAt(g: *Graph, load: Load, L: *const Layer, cfg: *const Config, proj: *const [6]Array, taps: ?[2]Array, st: Array, tau: f32, keys: c_int, parent: ?Array) !?Prep {
+    return prepWithConsts(g, load, L, cfg, null, proj, taps, st, tau, keys, parent);
+}
+
+fn prepWithConsts(g: *Graph, load: Load, L: *const Layer, cfg: *const Config, consts: ?*const layers.Consts, proj: *const [6]Array, taps: ?[2]Array, st: Array, tau: f32, keys: c_int, parent: ?Array) !?Prep {
     const dt = ops.dtype(proj[0]);
     for (proj) |x| if (ops.dtype(x) != dt) return null;
     // A head is one threadgroup.
@@ -772,9 +800,10 @@ fn prepWithConsts(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*cons
     var ins = [_]Array{ proj[0], proj[1], proj[2], proj[4], proj[5], dyn[0], dyn[1], st, kw, vw, L.q_scale, L.rel_scale, L.rel_proj_rev, pr, par };
     // `MLX_SERVE_INKLING2_PREP_STRIDED` (default on; prompt chunks): the projections' parts as they are (views with a
     // unit last stride), the rest made contiguous here (a no-op where they are).
-    const strided = s > split_rows and lever(.MLX_SERVE_INKLING2_PREP_STRIDED) and for (proj) |x| {
+    const strided = load == .prompt and s > split_rows and lever(.MLX_SERVE_INKLING2_PREP_STRIDED) and for (proj) |x| {
         if (unitLast(x) == false) break false;
     } else true;
+    if (strided) engaged(.MLX_SERVE_INKLING2_PREP_STRIDED);
     // A static conv's KDY, VDY slots hold k and v, which it never reads.
     if (strided) for (ins[if (dynamic) 5 else 7..13]) |*x| {
         x.* = try g.contiguous(x.*);
@@ -861,15 +890,46 @@ pub fn relMask(g: *Graph, bias: Array, sinks: Array, keys: c_int, window: c_int,
     return mask[0];
 }
 
-/// Logs `[inkling2] <name> engaged` the first time an opt-in arm serves a launch, so an A/B arm shows in its own log.
+/// Logs `[inkling2] <name> engaged` the first time an arm serves a launch, so an A/B arm shows in its own log.
 pub fn engaged(comptime name: @EnumLiteral()) void {
-    const once = struct {
-        var told = false;
-    };
-    if (once.told) return;
-    once.told = true;
+    const told = engagedFlag(name);
+    if (told.*) return;
+    told.* = true;
     log.info("[inkling2] {s} engaged\n", .{@tagName(name)});
 }
+
+/// Whether `name` has served a launch since the process started or `resetEngaged(name)`.
+pub fn wasEngaged(comptime name: @EnumLiteral()) bool {
+    return engagedFlag(name).*;
+}
+
+/// Forgets that `name` served (a test that asks which path a load takes).
+pub fn resetEngaged(comptime name: @EnumLiteral()) void {
+    engagedFlag(name).* = false;
+}
+
+fn engagedFlag(comptime name: @EnumLiteral()) *bool {
+    // The struct names `name`, so each lever has its own flag (a type that captures nothing is one type for all).
+    const once = struct {
+        const which = name;
+        var told = false;
+    };
+    return &once.told;
+}
+
+/// The load a forward serves, as the speed levers named for a prompt's rows read it (`PREP_STRIDED`, `STREAM_ROW`,
+/// `GATE_MM`, `GATHER_ROWMAP`, `GU_ACT`, `PREFILL_ASYNC`): `.prompt` a prompt chunk, `.step` a decode, a verify, a
+/// grouped verify or batched slots, which take main's path at any width. One owner: `visit` and `sequence` read it
+/// from the forward's mode (`of`); every lever asks it, never the row count alone (a grouped verify of 11 DFlash2
+/// lanes is past 64 rows, batched decode past 8).
+pub const Load = enum {
+    prompt,
+    step,
+
+    pub fn of(mode: abi.Mode) Load {
+        return if (mode == .prefill) .prompt else .step;
+    }
+};
 
 /// The rows a read hands MLX's attention under a built mask: the flash kernel walks the keys 16 at a time on one
 /// threadgroup, which is a prompt's throughput and a draft verify's latency.
@@ -2035,6 +2095,11 @@ pub fn mid(g: *Graph, L: *const Layer, w: *const Body, attn: Array, out_gate: ?A
 }
 
 pub fn midWith(g: *Graph, L: *const Layer, w: *const Body, attn: Array, out_gate: ?Array, h: Array, normed: Array, blocks: ?Array, st: Array, messages: ?Array, parent: ?Array) !Middle {
+    return midAt(g, .prompt, L, w, attn, out_gate, h, normed, blocks, st, messages, parent);
+}
+
+/// `midWith` for a forward of `load`.
+pub fn midAt(g: *Graph, load: Load, L: *const Layer, w: *const Body, attn: Array, out_gate: ?Array, h: Array, normed: Array, blocks: ?Array, st: Array, messages: ?Array, parent: ?Array) !Middle {
     const cfg = &w.cfg;
     const d: c_int = @intCast(cfg.hidden_size);
     const s = ops.shape(h)[1];
@@ -2073,7 +2138,7 @@ pub fn midWith(g: *Graph, L: *const Layer, w: *const Body, attn: Array, out_gate
     if (gates) |gs| {
         const state = try gateDowns(g, o[4], gs, 3, 1);
         const wide_router = s > packed_rows;
-        const xs = try normWithConsts(g, cfg, &w.consts, try gate(g, gs, o[3], msg3, state, 3, 1), @splat(L.post_norm), 1, dt, if (wide_router) null else L.router);
+        const xs = try normWithConsts(g, load, cfg, &w.consts, try gateAt(g, load, gs, o[3], msg3, state, 3, 1), @splat(L.post_norm), 1, dt, if (wide_router) null else L.router);
         x = xs[0];
         scores = if (wide_router) try g.matmul(try g.astype(x, .float32), try g.transpose(L.router, &.{ 1, 0 })) else xs[1];
     } else scores = if (s > 1 and s <= packed_rows) try routerRows(g, o[2], L.router) else try g.matmul(o[2], try g.transpose(L.router, &.{ 1, 0 }));
@@ -2319,10 +2384,15 @@ pub fn topKGroup(g: *Graph, scores: Array, bias: Array, scale: Array, k: c_int, 
 /// window. Another bank, or more rows (their pairs sorted by expert), go through `topK` and MLX's gather, with the
 /// SwiGLU and the sum, conv and add as launches of their own.
 pub fn experts(g: *Graph, L: *const Layer, cfg: *const Config, m: *const Middle, kp: Array, vp: Array, st: Array, open: ?*Open) !Tail {
-    return expertsWithConsts(g, L, cfg, null, m, kp, vp, st, open);
+    return expertsWithConsts(g, .prompt, L, cfg, null, m, kp, vp, st, open);
 }
 
-fn expertsWithConsts(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*const layers.Consts, m: *const Middle, kp: Array, vp: Array, st: Array, open: ?*Open) !Tail {
+/// `experts` for a forward of `load`.
+pub fn expertsAt(g: *Graph, load: Load, L: *const Layer, cfg: *const Config, m: *const Middle, kp: Array, vp: Array, st: Array, open: ?*Open) !Tail {
+    return expertsWithConsts(g, load, L, cfg, null, m, kp, vp, st, open);
+}
+
+fn expertsWithConsts(g: *Graph, load: Load, L: *const Layer, cfg: *const Config, consts: ?*const layers.Consts, m: *const Middle, kp: Array, vp: Array, st: Array, open: ?*Open) !Tail {
     const dt = ops.dtype(m.x);
     const s = ops.shape(m.x)[1];
     const top_k: c_int = @intCast(cfg.top_k);
@@ -2424,12 +2494,19 @@ fn expertsWithConsts(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*c
     const sel = pairs.sel;
     const sorted = pairs.inverse != null;
     // `MLX_SERVE_INKLING2_GATHER_ROWMAP` (default on): a prompt chunk's gate_up reads each sorted pair's row through its
-    // row map (the NAX gather's mapped kernel, the same tile and bytes), so the pairs' rows are never written out.
-    const mapped: ?Array = if (s > 1 and L.gate_up.qp.mode.isFp4() and ops.dtype(m.x) == .bfloat16 and lever(.MLX_SERVE_INKLING2_GATHER_ROWMAP)) pairs.token else null;
+    // row map (the NAX gather's mapped kernel, the same tile and bytes), so the pairs' rows are never written out. A
+    // verify or batched slots keep MLX's gather and its bits.
+    const mapped: ?Array = if (load == .prompt and s > 1 and L.gate_up.qp.mode.isFp4() and ops.dtype(m.x) == .bfloat16 and lever(.MLX_SERVE_INKLING2_GATHER_ROWMAP)) pairs.token else null;
 
     const act: [1]Array = if (up) |u| .{u[0]} else blk: {
-        if (mapped) |t| if (try gatherMappedAct(g, m.x, t, &L.gate_up, sel, if (L.gate_up_scale.ctx != null) L.gate_up_scale else null, caps)) |act_rows| break :blk .{act_rows};
-        const gu = if (mapped) |t| (try gatherMapped(g, m.x, t, &L.gate_up, sel)) orelse try layers.gather(g, pairs.rows, &L.gate_up, sel, sorted) else try layers.gather(g, pairs.rows, &L.gate_up, sel, sorted);
+        if (mapped) |t| if (try gatherMappedAct(g, m.x, t, &L.gate_up, sel, if (L.gate_up_scale.ctx != null) L.gate_up_scale else null, caps)) |act_rows| {
+            engaged(.MLX_SERVE_INKLING2_GATHER_ROWMAP);
+            engaged(.MLX_SERVE_INKLING2_GU_ACT);
+            break :blk .{act_rows};
+        };
+        const by_map: ?Array = if (mapped) |t| try gatherMapped(g, m.x, t, &L.gate_up, sel) else null;
+        if (by_map != null) engaged(.MLX_SERVE_INKLING2_GATHER_ROWMAP);
+        const gu = by_map orelse try layers.gather(g, pairs.rows, &L.gate_up, sel, sorted);
         if (!floating(ops.dtype(gu))) return error.Inkling2StepDtype;
         break :blk .{try activation(g, gu, sel, if (L.gate_up_scale.ctx != null) L.gate_up_scale else caps, caps, L.gate_up_scale.ctx != null)};
     };
@@ -2484,15 +2561,16 @@ pub fn visit(c: *block.Ctx, L: *const Layer, w: *const Body, h: Array, blocks: ?
     const batch = c.slots > 1 and c.rows == 1;
     const held = if (c.slots > 1) try slot_state.get(c, .conv) else try kv.state(c, .conv);
     const st = held orelse try g.zeros(&.{ c.slots, @intCast(cfg.sconv_kernel - 1), @intCast(2 * cfg.kvDim() + 2 * cfg.hidden_size) }, .float32);
-    const f = try pre(g, L, w, h, blocks, bank);
+    const load = Load.of(c.mode);
+    const f = try preAt(g, load, L, w, h, blocks, bank);
     const total = @as(c_int, @intCast(c.offset())) + 1;
     const one = c.rows == 1 and !batch;
     const tree_parent: ?Array = if (open) |o| (if (o.tree) |t| t.parent else null) else null;
-    const p = (try prepWithConsts(g, L, cfg, &w.consts, &f.proj, f.dyn, st, if (one and L.global) layers.stepTau(cfg, total) else 1.0, if (one) keysSeen(L, cfg, total) else 0, tree_parent)) orelse return null;
+    const p = (try prepWithConsts(g, load, L, cfg, &w.consts, &f.proj, f.dyn, st, if (one and L.global) layers.stepTau(cfg, total) else 1.0, if (one) keysSeen(L, cfg, total) else 0, tree_parent)) orelse return null;
     const fuse = one and open == null and oFormat(&L.o, ops.dtype(h)) != null;
     const read = if (batch) try attendSlots(c, L, cfg, &w.consts, &p, f.proj[3]) else try attend(c, L, cfg, &w.consts, &p, f.proj[3], open, fuse);
-    const m = try midWith(g, L, w, read, if (fuse) p.gate else null, h, f.normed, blocks, st, f.messages, tree_parent);
-    const t = try expertsWithConsts(g, L, cfg, &w.consts, &m, f.proj[4], f.proj[5], st, open);
+    const m = try midAt(g, load, L, w, read, if (fuse) p.gate else null, h, f.normed, blocks, st, f.messages, tree_parent);
+    const t = try expertsWithConsts(g, load, L, cfg, &w.consts, &m, f.proj[4], f.proj[5], st, open);
     if (open == null) {
         if (batch) try slot_state.put(c, .conv, t.state) else try kv.setState(c, .conv, t.state);
     }
@@ -2654,4 +2732,25 @@ test "inkling2 pipeline record: a scalar input parses to no dimensions; a malfor
     try std.testing.expectEqual(@as(usize, 3), r.targs.len);
     try std.testing.expectError(error.PipelineRecordLine, parseRecordLine(a, "msv_inkling2_relsplit\t96,8"));
     try std.testing.expect((try parseRecordLine(a, "msv_not_a_kernel\t1,1,1")) == null);
+}
+
+test "inkling2 kernels: only a prompt chunk is a prompt's load; STREAM_ROW takes a prompt's rows at a threadgroup wide enough" {
+    try std.testing.expectEqual(Load.prompt, Load.of(.prefill));
+    for ([_]abi.Mode{ .decode, .verify, .batched_rows }) |m| try std.testing.expectEqual(Load.step, Load.of(m));
+    const ov = @import("../../env.zig").override(.MLX_SERVE_INKLING2_STREAM_ROW, "1");
+    defer ov.restore();
+    try std.testing.expect(streamRow(.prompt, 512, 2304, 768));
+    try std.testing.expect(!streamRow(.step, 512, 2304, 768));
+    try std.testing.expect(!streamRow(.prompt, small_rows, 2304, 768));
+    // Narrowed to 288 threads a thread would keep 8 elements of a row: the D / TG grid serves it.
+    try std.testing.expect(!streamRow(.prompt, 512, 2304, 288));
+}
+
+test "inkling2 kernels: an engagement flag is its own lever's" {
+    resetEngaged(.MLX_SERVE_INKLING2_GATE_MM);
+    resetEngaged(.MLX_SERVE_INKLING2_STREAM_ROW);
+    engaged(.MLX_SERVE_INKLING2_GATE_MM);
+    try std.testing.expect(wasEngaged(.MLX_SERVE_INKLING2_GATE_MM));
+    try std.testing.expect(!wasEngaged(.MLX_SERVE_INKLING2_STREAM_ROW));
+    resetEngaged(.MLX_SERVE_INKLING2_GATE_MM);
 }

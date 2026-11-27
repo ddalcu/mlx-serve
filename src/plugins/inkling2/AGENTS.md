@@ -143,6 +143,9 @@ load, the draft round and the fixture; `vision.zig` + `media.zig` the image towe
   the path it replaced, which its proof test or contract case compares against. An arm beside main's code for the same
   job is opt-in (`config.optIn`, default off) until the standard A/B picks one; an arm that loses is removed with the
   code only it reaches.
+- **A lever named for a prompt's rows asks the forward's load** (`kernels.Load`, from `abi.Mode`; `visit` and `sequence`
+  own it), never its row count: a grouped verify passes 64 rows at 11 DFlash2 lanes and batched decode 8 at 9 slots, and
+  those loads keep main's path (PREP_STRIDED, STREAM_ROW, GATE_MM, GATHER_ROWMAP, GU_ACT, PREFILL_ASYNC).
 - **The 8-bit trunk is made at load** (`TRUNK_Q8`: attention and conv projections, embedding, head; affine 8, group
   64), byte for byte as `convert_inkling2.py --bits 8` stores it (`INKLING2_Q8_REF`). The proofs pin the dense trunk.
 - **The first-launch pipelines are kept per build, machine and composition** (`fit_key.zig`, `~/.mlx-serve/inkling2`):

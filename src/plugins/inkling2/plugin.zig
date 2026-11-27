@@ -328,8 +328,9 @@ pub const Model = struct {
         var ref_bank: ops.Array = .{};
         var ref_blocks: ?ops.Array = null;
         // `MLX_SERVE_INKLING2_PREFILL_ASYNC` (default on): a prompt chunk's eval points hand the graph to the GPU and go
-        // on building.
-        const prompt_async = run.rows > 1 and run.eval_every > 0 and config.lever(.MLX_SERVE_INKLING2_PREFILL_ASYNC);
+        // on building (a verify and batched slots keep main's synchronous eval points).
+        const prompt_async = prefillAsync(kernels.Load.of(run.mode), run.rows, run.eval_every);
+        if (prompt_async) kernels.engaged(.MLX_SERVE_INKLING2_PREFILL_ASYNC);
         for (0..visits) |v| {
             const at = cfg.visit(@intCast(v));
             if (cfg.core() > 0 and at.layer == cfg.core_start) {
@@ -1580,6 +1581,12 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     }
     m.split.follow(f.rows == 1);
     return run_mod.tableForward(Model, &m.base, f, out);
+}
+
+/// Whether a forward's eval points run as async evals (`MLX_SERVE_INKLING2_PREFILL_ASYNC`): a prompt chunk's rows with
+/// eval points.
+pub fn prefillAsync(kind: kernels.Load, rows: c_int, eval_every: u32) bool {
+    return kind == .prompt and rows > 1 and eval_every > 0 and config.lever(.MLX_SERVE_INKLING2_PREFILL_ASYNC);
 }
 
 /// `Run.cadence`'s eval points as async evals of the same arrays (the stream and the conv states): the CPU builds the

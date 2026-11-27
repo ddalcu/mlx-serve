@@ -5203,3 +5203,233 @@ test "inkling2 draft: Q8 Markov kernels match op chain tokens and probabilities"
     try expectClose(got.tokens, want.tokens, 0, "q8 drafted tokens");
     try expectClose(got.confidence, want.confidence, 2e-2, "q8 draft probabilities");
 }
+
+/// The levers named for a prompt's rows, which a decode, a verify and batched slots must not take.
+const PromptLever = enum { prep, stream_row, gate_mm, rowmap, gu_act };
+
+fn resetPromptLevers() void {
+    kernels.resetEngaged(.MLX_SERVE_INKLING2_PREP_STRIDED);
+    kernels.resetEngaged(.MLX_SERVE_INKLING2_STREAM_ROW);
+    kernels.resetEngaged(.MLX_SERVE_INKLING2_GATE_MM);
+    kernels.resetEngaged(.MLX_SERVE_INKLING2_GATHER_ROWMAP);
+    kernels.resetEngaged(.MLX_SERVE_INKLING2_GU_ACT);
+}
+
+fn promptLeverEngaged(l: PromptLever) bool {
+    return switch (l) {
+        .prep => kernels.wasEngaged(.MLX_SERVE_INKLING2_PREP_STRIDED),
+        .stream_row => kernels.wasEngaged(.MLX_SERVE_INKLING2_STREAM_ROW),
+        .gate_mm => kernels.wasEngaged(.MLX_SERVE_INKLING2_GATE_MM),
+        .rowmap => kernels.wasEngaged(.MLX_SERVE_INKLING2_GATHER_ROWMAP),
+        .gu_act => kernels.wasEngaged(.MLX_SERVE_INKLING2_GU_ACT),
+    };
+}
+
+// Bar: at a grouped verify's 72 rows and batched decode's 12, GATE_MM, STREAM_ROW and PREP_STRIDED on serve a step's
+// load main's path (not engaged, the bytes of the lever off); the same rows as a prompt chunk engage each (control).
+test "inkling2 kernels: a verify's or batched slots' rows take main's gate, norm and prep with the prompt levers on" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const env = @import("../../env.zig");
+    var s = try Stage.init(a);
+    defer s.deinit();
+    defer resetPromptLevers();
+    var cfg: @import("config.zig").Config = undefined;
+    cfg.hidden_size = 2304;
+    cfg.rms_norm_eps = 1e-6;
+    const d: c_int = 2304;
+    const rank: c_int = 64;
+    for ([_]c_int{ 72, 36 }) |rows| {
+        var g = ops.Graph.init(a, mlx.gpuStream());
+        defer g.deinit();
+        const streams_in = try randomRow(&g, a, 7410, &.{ 3, rows, d }, 1.0, .float32);
+        const ms = try randomRow(&g, a, 7411, &.{ 3, rows, d }, 1.0, .float32);
+        const st = try randomRow(&g, a, 7412, &.{ 3, rows, rank }, 1.0, .bfloat16);
+        const gates: layers.Gates = .{ .down = st, .forget = try randomRow(&g, a, 7413, &.{ 3, d, rank }, 0.2, .bfloat16), .message = try randomRow(&g, a, 7414, &.{ 3, d, rank }, 0.2, .bfloat16) };
+        const nw = try randomRow(&g, a, 7415, &.{d}, 0.1, .bfloat16);
+        var main_gate: ops.Array = undefined;
+        var main_norm: ops.Array = undefined;
+        {
+            const o1 = env.override(.MLX_SERVE_INKLING2_GATE_MM, "0");
+            defer o1.restore();
+            const o2 = env.override(.MLX_SERVE_INKLING2_STREAM_ROW, "0");
+            defer o2.restore();
+            main_gate = try kernels.gateAt(&g, .step, &gates, streams_in, ms, st, 0, 3);
+            main_norm = (try kernels.normAt(&g, .step, &cfg, streams_in, @splat(nw), 3, .bfloat16, null))[0];
+        }
+        const o1 = env.override(.MLX_SERVE_INKLING2_GATE_MM, "1");
+        defer o1.restore();
+        const o2 = env.override(.MLX_SERVE_INKLING2_STREAM_ROW, "1");
+        defer o2.restore();
+        resetPromptLevers();
+        const step_gate = try kernels.gateAt(&g, .step, &gates, streams_in, ms, st, 0, 3);
+        const step_norm = (try kernels.normAt(&g, .step, &cfg, streams_in, @splat(nw), 3, .bfloat16, null))[0];
+        try ops.evalMany(&.{ step_gate, step_norm });
+        try testing.expect(!promptLeverEngaged(.gate_mm) and !promptLeverEngaged(.stream_row));
+        try expectClose(step_gate, main_gate, 0, "a step's gate");
+        try expectClose(step_norm, main_norm, 0, "a step's norm");
+        try ops.evalMany(&.{ try kernels.gateAt(&g, .prompt, &gates, streams_in, ms, st, 0, 3), (try kernels.normAt(&g, .prompt, &cfg, streams_in, @splat(nw), 3, .bfloat16, null))[0] });
+        // GATE_MM needs more than `packed_rows`; STREAM_ROW a threadgroup this GPU has not narrowed past `row_elems`.
+        try testing.expectEqual(kernels.streamRow(.prompt, rows, d, kernels.streamGroup(2304).?), promptLeverEngaged(.stream_row));
+        try testing.expectEqual(rows > kernels.packed_rows, promptLeverEngaged(.gate_mm));
+    }
+    const body = s.body;
+    const taps: c_int = @intCast(body.cfg.sconv_kernel);
+    const width: c_int = @intCast(2 * body.cfg.kvDim() + 2 * body.cfg.hidden_size);
+    for ([_]usize{ 0, 1 }) |li| for ([_]c_int{ 12, 72 }) |rows| {
+        const L = &body.layers[li];
+        var g = ops.Graph.init(a, fx_stream);
+        defer g.deinit();
+        const proj = try randomProjected(&g, a, 7500 + li * 10, L, &body.cfg, rows, .bfloat16);
+        const st = try randomRow(&g, a, 7560 + li, &.{ 1, taps - 1, width }, 1.0, .float32);
+        var outs: [2]kernels.Prep = undefined;
+        for ([_][*:0]const u8{ "0", "1" }, &outs) |on, *o| {
+            const ov = env.override(.MLX_SERVE_INKLING2_PREP_STRIDED, on);
+            defer ov.restore();
+            resetPromptLevers();
+            o.* = (try kernels.prepAt(&g, .step, L, &body.cfg, &proj.proj, proj.dyn, st, 1.0, 0, null)) orelse return error.TestUnexpectedResult;
+            try ops.evalMany(&.{o.q});
+            try testing.expect(!promptLeverEngaged(.prep));
+        }
+        for ([_][2]ops.Array{ .{ outs[0].q, outs[1].q }, .{ outs[0].k, outs[1].k }, .{ outs[0].v, outs[1].v }, .{ outs[0].gate, outs[1].gate }, .{ outs[0].rel, outs[1].rel } }) |pair| try expectClose(pair[1], pair[0], 0, "a step's prep");
+        const ov = env.override(.MLX_SERVE_INKLING2_PREP_STRIDED, "1");
+        defer ov.restore();
+        const as_prompt = (try kernels.prepAt(&g, .prompt, L, &body.cfg, &proj.proj, proj.dyn, st, 1.0, 0, null)) orelse return error.TestUnexpectedResult;
+        try ops.evalMany(&.{as_prompt.q});
+        try testing.expect(promptLeverEngaged(.prep));
+    };
+}
+
+// Bar: on NAX, a grouped verify's 72 rows over an NVFP4 bank with GATHER_ROWMAP and GU_ACT on read MLX's gather (neither
+// engaged, the bytes of both off); the same rows as a prompt chunk take the row-mapped epilogue (control).
+test "inkling2 kernels: a verify's rows past 64 keep MLX's gather with the row-map levers on" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const env = @import("../../env.zig");
+    var s = try Stage.init(a);
+    defer s.deinit();
+    defer resetPromptLevers();
+    var body = s.body.*;
+    const hidden: c_int = @intCast(body.cfg.hidden_size);
+    const experts: c_int = @intCast(body.cfg.num_experts);
+    const kv_dim: c_int = @intCast(body.cfg.kvDim());
+    const taps: c_int = @intCast(body.cfg.sconv_kernel);
+    const inter: c_int = 64;
+    const rows: c_int = 72;
+    var g = ops.Graph.init(a, fx_stream);
+    defer g.deinit();
+    var L = body.layers[3];
+    body.cfg.moe_intermediate_size = @intCast(inter);
+    L.gate_up = try packedBank(&g, a, 7600, &.{ experts, 2 * inter, hidden }, 4, 16, .nvfp4);
+    L.down = try packedBank(&g, a, 7601, &.{ experts, hidden, inter }, 4, 16, .nvfp4);
+    L.gate_up_scale = try g.addScalar(try randomRow(&g, a, 7602, &.{experts}, 0.3, .float32), 1.5);
+    const cfg = &body.cfg;
+    const x = try randomRow(&g, a, 7604, &.{ 1, rows, hidden }, 1.0, .bfloat16);
+    const residual = try randomRow(&g, a, 7605, &.{ 1, rows, hidden }, 1.0, .float32);
+    const st = try randomRow(&g, a, 7606, &.{ 1, taps - 1, 2 * kv_dim + 2 * hidden }, 1.0, .float32);
+    const kp = try randomRow(&g, a, 7607, &.{ 1, rows, kv_dim }, 1.0, .bfloat16);
+    const vp = try randomRow(&g, a, 7608, &.{ 1, rows, kv_dim }, 1.0, .bfloat16);
+    const op = try randomRow(&g, a, 7609, &.{ 1, rows, hidden }, 1.0, .bfloat16);
+    const scores = try g.matmul(try g.astype(x, .float32), try g.transpose(L.router, &.{ 1, 0 }));
+    const m: kernels.Middle = .{ .x = x, .scores = scores, .residual = residual, .blocks = null, .op = op };
+    var main_h: ops.Array = undefined;
+    {
+        const o1 = env.override(.MLX_SERVE_INKLING2_GATHER_ROWMAP, "0");
+        defer o1.restore();
+        const o2 = env.override(.MLX_SERVE_INKLING2_GU_ACT, "0");
+        defer o2.restore();
+        main_h = (try kernels.expertsAt(&g, .step, &L, cfg, &m, kp, vp, st, null)).h;
+    }
+    const o1 = env.override(.MLX_SERVE_INKLING2_GATHER_ROWMAP, "1");
+    defer o1.restore();
+    const o2 = env.override(.MLX_SERVE_INKLING2_GU_ACT, "1");
+    defer o2.restore();
+    resetPromptLevers();
+    const step_h = (try kernels.expertsAt(&g, .step, &L, cfg, &m, kp, vp, st, null)).h;
+    try ops.evalMany(&.{step_h});
+    try testing.expect(!promptLeverEngaged(.rowmap) and !promptLeverEngaged(.gu_act));
+    try expectClose(step_h, main_h, 0, "a verify's experts");
+    try ops.evalMany(&.{(try kernels.expertsAt(&g, .prompt, &L, cfg, &m, kp, vp, st, null)).h});
+    try testing.expect(promptLeverEngaged(.rowmap) and promptLeverEngaged(.gu_act));
+}
+
+/// One batched decode step of up to 16 slots: slot i's `tokens[i]` at `positions[i]` on `caches[i]`.
+fn batchedStepWide(a: std.mem.Allocator, pack: *conformance.Loaded, caches: []test_cache.TestCache, tokens: []const u32, positions: []const u32) ![]f32 {
+    var handles: [16]abi.Handle = undefined;
+    var slots: [16]u32 = undefined;
+    for (caches, 0..) |*c, i| {
+        handles[i] = c.handle();
+        slots[i] = @intCast(i);
+    }
+    var out: abi.ForwardOut = .{};
+    const v = pack.table.forward(pack.model, &.{ .mode = .batched_rows, .logits = .last_row, .rows = 1, .tokens = .of(tokens), .slots = .of(slots[0..caches.len]), .positions = .of(positions), .caches = .of(handles[0..caches.len]), .cache_ops = &test_cache.ops }, &out);
+    try testing.expect(v.isOk());
+    if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
+    return conformance.consumeF32(a, out.logits);
+}
+
+// Bar: through the plugin's forward with every prompt lever on, 12 batched slots and a grouped verify of 6 slots x 6
+// rows (36) engage none of PREP_STRIDED and STREAM_ROW; a 36-row prompt chunk engages both (control).
+test "inkling2 proof: batched slots and a grouped verify take main's path with the prompt levers on" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const env = @import("../../env.zig");
+    const o1 = env.override(.MLX_SERVE_INKLING2_PREP_STRIDED, "1");
+    defer o1.restore();
+    const o2 = env.override(.MLX_SERVE_INKLING2_STREAM_ROW, "1");
+    defer o2.restore();
+    defer resetPromptLevers();
+    var s = try Setup.init(a, true);
+    defer s.deinit(a);
+    const m: *plugin.Loaded = @ptrCast(@alignCast(s.pack.model));
+    const visits = s.pack.parsed.shell.num_hidden_layers;
+    var long: [36]u32 = undefined;
+    for (&long, 0..) |*t, i| t.* = @intCast((i * 7 + 3) % VOCAB);
+    var caches: [12]test_cache.TestCache = undefined;
+    var made: usize = 0;
+    defer for (caches[0..made]) |*c| c.deinit();
+    var tokens: [12]u32 = undefined;
+    var positions: [12]u32 = undefined;
+    for (&caches, 0..) |*c, i| {
+        c.* = try test_cache.TestCache.init(a, visits);
+        made = i + 1;
+        a.free(try step(a, &s.pack, c, prompt[0 .. 3 + i], 0, .last_row));
+        tokens[i] = prompt[3 + i];
+        positions[i] = @intCast(3 + i);
+    }
+    resetPromptLevers();
+    a.free(try batchedStepWide(a, &s.pack, &caches, &tokens, &positions));
+    try testing.expect(!promptLeverEngaged(.prep) and !promptLeverEngaged(.stream_row));
+
+    var g = ops.Graph.init(a, m.base.s);
+    defer g.deinit();
+    const opens = try a.alloc(kernels.Open, visits);
+    defer a.free(opens);
+    @memset(opens, .{ .g = &g });
+    var sp: plugin.Spec = .{ .visits = &.{}, .keep = 4 };
+    defer {
+        m.base.weights.spec = null;
+        for ([_]mlx.mlx_array{ sp.ring, sp.held }) |x| if (x.ctx != null) {
+            _ = mlx.mlx_array_free(x);
+        };
+    }
+    m.base.weights.spec = &sp;
+    sp.opens = opens;
+    var block: [36]u32 = undefined;
+    var at: [6]u32 = undefined;
+    for (0..6) |i| {
+        @memcpy(block[i * 6 ..][0..6], long[i .. i + 6]);
+        at[i] = positions[i] + 1;
+    }
+    resetPromptLevers();
+    a.free(try groupStep(a, &s.pack, caches[0..6], &block, &at, 6));
+    sp.opens = null;
+    try testing.expect(!promptLeverEngaged(.prep) and !promptLeverEngaged(.stream_row));
+
+    var fresh = try test_cache.TestCache.init(a, visits);
+    defer fresh.deinit();
+    resetPromptLevers();
+    a.free(try step(a, &s.pack, &fresh, &long, 0, .last_row));
+    try testing.expect(promptLeverEngaged(.prep) and promptLeverEngaged(.stream_row));
+}
