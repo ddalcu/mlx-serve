@@ -813,7 +813,8 @@ test "price row: the KV, ring and grow terms are each layout layer's K and V buf
     try testing.expectEqual(full, p.kv);
     try testing.expect(full > 1280 * Probe.kv);
     // The ring's buffers at the ring's capacity, the same way, and one ring layer's old buffers beside its regrow.
-    const ring = ringRows(1024, 700, 512, p.rows -| 700 -| 512);
+    // 700 rows at width 512: the loop absorbs the 188-row tail, so the ring takes one 700-row write.
+    const ring = ringRows(1024, 700, prefill_plan.widestForward(512, 700, false), p.rows -| 700 -| 512);
     try testing.expectEqual(alloc.kvLayerBytes(2, 72, 72, ring.cap, .{}), p.rings);
     try testing.expectEqual(alloc.kvLayerBytes(2, 72, 72, ring.old, .{}), p.ring_old);
     // A verify's copy is every buffer once more, at the same sizes.

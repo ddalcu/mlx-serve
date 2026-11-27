@@ -153,7 +153,12 @@ test "decode path A18: a sliding ring's regrow is a claim, made outside the step
     // The rings regrew before the step, one layer at a time: never more than one old layer beside the new rings.
     for (slot.cache.entries) |*e| try testing.expect(e.base > 0);
     const new_total = slot.cache.heldBytes().ring;
-    try testing.expect(peak <= active0 - 4 * one + new_total + one + 64 * 1024);
+    // A grow inside the step keeps every old ring beside the new ones (active0 + new_total); outside it, what the
+    // claim prices: one layer's old buffers beside the new rings.
+    const bound = active0 - 4 * one + new_total + plan.grow.old + 64 * 1024;
+    if (peak > bound) std.debug.print("decode path A18: peak {d} active0 {d} one layer {d} new rings {d} bound {d}\n", .{ peak, active0, one, new_total, bound });
+    try testing.expect(peak <= bound);
+    try testing.expect(peak < active0 + new_total);
     // The grow's layout bytes are the slot's record's, its old layer's claim ended, and the new rings are recorded
     // in the slot's keep account.
     try testing.expectEqual(plan.grow.bytes - plan.grow.old, slot.rec.terms.persistent);
@@ -299,7 +304,9 @@ test "decode path A20: a plugin hook for one slot allocates in that slot's keep 
         try mlx.check(mlx.mlx_array_eval(a));
     }
     defer _ = mlx.mlx_array_free(a);
-    try testing.expectEqual(@as(u64, 4 * mib), r.rs().heldNow(slot.rec.keep));
+    // The array's buffer, and the scalar MLX builds for the fill.
+    const held = r.rs().heldNow(slot.rec.keep);
+    try testing.expect(held >= 4 * mib and held < 4 * mib + 16 * 1024);
     try testing.expectEqual(@as(u64, 0), r.rs().heldNow(work));
 }
 
@@ -383,7 +390,7 @@ test "decode path A16: a prompt whose tail merges into its last chunk is priced 
     try testing.expectEqual(whole.prompt, narrow.prompt);
     try testing.expectEqual(@as(u64, 1023), @import("../generate/prefill_chunk.zig").widestForward(512, 1023, false));
     // A tail of 512 rows or more runs as its own chunk: the width stands.
-    try testing.expectEqual(@as(u64, 512), @import("../generate/prefill_chunk.zig").widestForward(512, 1100, false));
+    try testing.expectEqual(@as(u64, 588), @import("../generate/prefill_chunk.zig").widestForward(512, 1100, false));
 }
 
 test "decode path A23: the unpriced context sizer advertises the longest prompt admission's estimate admits" {

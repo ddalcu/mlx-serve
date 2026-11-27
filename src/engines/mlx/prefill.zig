@@ -205,9 +205,14 @@ fn checkSlotMemory(sch: *Scheduler, slot: *Slot, binding: ?prefix_cache_mod.Modu
     if (reserve_live.of(sch) == null) return;
     if (slot.rec.phase != .idle and !slot.rec.token.live()) return;
     const cfg = slot.model.config orelse return;
-    const ladder_fn = scheduler_mod.prefill_admission_ladder orelse return;
     var ladder: [8]scheduler_mod.AdmitTerms = undefined;
-    const n_widths = ladder_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, spec, &ladder);
+    // The ladder of widths; a scheduler with only the one-width hook (a test's) prices that width alone.
+    const n_widths: usize = if (scheduler_mod.prefill_admission_ladder) |ladder_fn|
+        ladder_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, spec, &ladder)
+    else if (scheduler_mod.prefill_admission_terms) |terms_fn| blk: {
+        ladder[0] = terms_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, spec);
+        break :blk 1;
+    } else return;
     if (n_widths == 0) return;
     // An unpriced model whose estimate is empty reserves nothing for the bytes it allocates: refused by name.
     if (!cfg.pricesRequest() and ladder[0].terms.at(.prompt) == 0 and !(if (cfg.plugin) |b| b.parsed.caps.streamed_weights else false)) {

@@ -111,9 +111,14 @@ pub fn logPinnedContext(config: *const model_mod.ModelConfig, pinned: u32) void 
     }
 }
 
+/// While the context sizer prices a candidate context (`estimateContextFor`), that context: the estimate it reads
+/// clamps its reservation to it, and asking the sizer again from inside would not end.
+threadlocal var sizing_context: u32 = 0;
+
 pub fn getEffectiveContextLength(config: *const model_mod.ModelConfig) u32 {
     if (manualContext(config) > 0) return manualContext(config);
     if (config.pinned_context > 0) return config.pinned_context;
+    if (sizing_context > 0) return sizing_context;
     // Not pinned yet (a discovery stub that was never loaded): compute from
     // current GPU memory rather than a fixed 16K cap.
     return autoContextFor(config);
@@ -216,6 +221,9 @@ pub fn estimateContextFor(config: *const model_mod.ModelConfig, kv_bits: u64, ch
     const est = @import("prefill_chunk.zig").unpricedEstimate;
     const fits = struct {
         fn at(c: *const model_mod.ModelConfig, bits: u64, w: u64, seq: u64, room: u64) bool {
+            const saved = sizing_context;
+            defer sizing_context = saved;
+            sizing_context = @intCast(@min(seq +| 1, std.math.maxInt(u32)));
             return est(c, seq, 1, bits, w, .{}).reserved() <= room;
         }
     }.at;

@@ -274,20 +274,31 @@ pub const Estimate = struct {
     persistent: u64 = 0,
     prompt: u64 = 0,
     decode: u64 = 0,
+    /// Exact layout bytes of engine buffers the slot keeps (the drafter's context): no margin.
+    persistent_exact: u64 = 0,
+    /// Exact layout bytes of an engine buffer the prompt's forward builds (qwen4_exp's QSA mask): no margin; it ends
+    /// with the prompt class.
+    prompt_exact: u64 = 0,
 
-    /// Bare bytes while the prompt runs: the kept part and the larger of the two working sets.
-    pub fn bare(e: Estimate) u64 {
+    /// The estimated bytes while the prompt runs: the kept part and the larger of the two working sets.
+    pub fn estimated(e: Estimate) u64 {
         return e.persistent +| @max(e.prompt, e.decode);
     }
 
-    /// `bare` at the 5/4 margin: every part of an estimate is estimated.
-    pub fn reserved(e: Estimate) u64 {
-        return e.bare() *| 5 / 4;
+    /// Every byte while the prompt runs, bare.
+    pub fn bare(e: Estimate) u64 {
+        return e.estimated() +| e.persistent_exact +| e.prompt_exact;
     }
 
-    /// The estimate as the reserve's terms (all estimated).
+    /// What the estimate reserves: its estimated bytes at the 5/4 margin, its exact bytes bare.
+    pub fn reserved(e: Estimate) u64 {
+        return e.estimated() *| 5 / 4 +| e.persistent_exact +| e.prompt_exact;
+    }
+
+    /// The estimate as the reserve's terms. The reserve's prompt class is estimated only, so the prompt's exact bytes
+    /// enter it at 4/5 (rounded up), which the class's 5/4 brings back to their bare size.
     pub fn terms(e: Estimate) @import("reserve.zig").Terms {
-        return .{ .estimate = e.persistent, .prompt = e.prompt, .decode = e.decode };
+        return .{ .persistent = e.persistent_exact, .estimate = e.persistent, .prompt = e.prompt +| (e.prompt_exact *| 4 + 4) / 5, .decode = e.decode };
     }
 
     /// Whether the estimate prices anything: an unpriced model whose shell names no attention heads has none.
@@ -334,10 +345,10 @@ pub fn unpricedEstimate(
         // GLM-5's estimate carries its margin inside: bare, its KV at the prompt's rows is the kept part.
         const total = glm5PrefillMemoryNeeded(config, seq, max_tokens, kv_bits, run, warm) / 5 * 4;
         const kept = @min(total, seq *| kv_per_tok);
-        return .{ .persistent = kept +| drafter, .prompt = total - kept, .decode = verify };
+        return .{ .persistent = kept, .persistent_exact = drafter, .prompt = total - kept, .decode = verify };
     }
     const sp = sdk_prefill.prefillMemorySplit(seq, heads, kv_heads, config.kvBytesPerToken(), hdim, config.prefillScoreHeadDim(), hidden, ffn, kv_bits, run, config.prefillAttnKeys(seq), prefillStreamBytesPerToken(config), prefillDequantWeightBytes(config), prefillRequestTerms(config, seq, max_tokens, kv_bits, chunk, warm));
-    return .{ .persistent = sp.persistent +| drafter, .prompt = sp.prompt +| qsaMaskBytes(config, run, seq), .decode = verify };
+    return .{ .persistent = sp.persistent, .persistent_exact = drafter, .prompt = sp.prompt, .prompt_exact = qsaMaskBytes(config, run, seq), .decode = verify };
 }
 
 /// D18: an unpriced model whose estimate is empty (its shell names no attention heads) would reserve nothing for the
