@@ -95,4 +95,12 @@ uint64_t mlx_account_misses(void) {
   return mlx_core_account_misses();
 }
 
+void mlx_account_counts(uint64_t *allocs, uint64_t *frees) {
+  mlx_core_account_counts(allocs, frees);
+}
+
+int mlx_account_off(void) {
+  return mlx_core_account_off();
+}
+
 }  // extern "C"

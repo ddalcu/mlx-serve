@@ -48,6 +48,10 @@ uint64_t mlx_account_sized_bytes(uint64_t bytes);
 mlx_account_stat mlx_account_stat_of(uint32_t id);
 /* Frees of buffers the table did not hold: zero unless an allocator path is not hooked. */
 uint64_t mlx_account_misses(void);
+/* Allocations and frees MLX's allocator has seen since the process started (a profile reads them per round). */
+void mlx_account_counts(uint64_t *allocs, uint64_t *frees);
+/* 1 when MLX_SERVE_ACCOUNTS_OFF=1 left the table off (a profile switch): every account then reads 0. */
+int mlx_account_off(void);
 
 #ifdef __cplusplus
 }

@@ -178,7 +178,11 @@ pub fn applyGpuCeilingEnv() void {
 /// it counts only what nobody holds. Off macOS the two readings are the same.
 const Holder = enum { request, idle_cache };
 
+/// Machine readings of free RAM taken (`freeFor`), for the test that a reserve decision reads the machine once.
+pub var free_reads: u64 = 0;
+
 fn freeFor(holder: Holder) u64 {
+    free_reads +%= 1;
     if (overrides().machine_free) |m| return switch (holder) {
         .request => m.request,
         .idle_cache => m.idle,
@@ -209,6 +213,33 @@ pub fn recordedGpuMemoryCeiling(config: ?*const model_mod.ModelConfig, recorded:
     var cache_mem: usize = 0;
     _ = mlx.mlx_get_cache_memory(&cache_mem);
     return gpuCeilingWithWiredFloor(getGpuWorkingSetLimit(), recorded +| @as(u64, cache_mem), freeFor(.request), wiredCeilingFloorFor(config));
+}
+
+/// The reserve's one reading of the machine: its ceiling (`recordedGpuMemoryCeiling`) and the pool's room
+/// (`poolRoomNow`) from a single reading of free RAM, the working-set limit and the pool's bytes.
+pub fn recordedMachine(config: ?*const model_mod.ModelConfig, recorded: u64) struct { ceiling: u64, pool_room: u64 } {
+    var cache_mem: usize = 0;
+    _ = mlx.mlx_get_cache_memory(&cache_mem);
+    const ws = getGpuWorkingSetLimit();
+    const free = freeFor(.request);
+    const floor = wiredCeilingFloorFor(config);
+    const footprint = recorded +| @as(u64, cache_mem);
+    return .{
+        .ceiling = gpuCeilingWithWiredFloor(ws, footprint, free, floor),
+        .pool_room = poolRoomFrom(ws, footprint, free, floor, cache_mem, poolLimitNow()),
+    };
+}
+
+test "recordedMachine: one reading of free RAM gives the ceiling and the pool room the two helpers give" {
+    const gb: u64 = 1 << 30;
+    const saved = overrides().*;
+    defer overrides().* = saved;
+    overrides().machine_free = .{ .request = 20 * gb, .idle = 20 * gb };
+    const before = free_reads;
+    const m = recordedMachine(null, 60 * gb);
+    try testing.expectEqual(before + 1, free_reads);
+    try testing.expectEqual(recordedGpuMemoryCeiling(null, 60 * gb), m.ceiling);
+    try testing.expectEqual(poolRoomNow(null, 60 * gb), m.pool_room);
 }
 
 /// The ceiling the hot-cache clamp reads: the same terms over the idle figure.

@@ -41,6 +41,8 @@ pub extern "c" fn mlx_account_totals(accounts: ?*u64, active: ?*u64) void;
 pub extern "c" fn mlx_account_sized_bytes(bytes: u64) u64;
 pub extern "c" fn mlx_account_stat_of(id: u32) Stat;
 pub extern "c" fn mlx_account_misses() u64;
+pub extern "c" fn mlx_account_counts(allocs: *u64, frees: *u64) void;
+pub extern "c" fn mlx_account_off() c_int;
 
 /// Sets the calling thread's account to `id` and returns the previous one, for `leave`.
 pub fn enter(id: u32) u32 {
@@ -98,6 +100,19 @@ pub fn totals() Totals {
 /// The backend's fresh-allocation size for a request of `bytes`.
 pub fn sizedBytes(bytes: u64) u64 {
     return mlx_account_sized_bytes(bytes);
+}
+
+/// Allocations and frees MLX's allocator has seen since the process started.
+pub fn counts() struct { allocs: u64, frees: u64 } {
+    var a: u64 = 0;
+    var f: u64 = 0;
+    mlx_account_counts(&a, &f);
+    return .{ .allocs = a, .frees = f };
+}
+
+/// Whether the profile switch MLX_SERVE_ACCOUNTS_OFF=1 left the table off.
+pub fn off() bool {
+    return mlx_account_off() != 0;
 }
 
 /// Frees of buffers the table did not hold: zero unless an allocator path is not recorded.

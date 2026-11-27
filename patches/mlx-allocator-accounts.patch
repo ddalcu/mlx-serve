@@ -1,24 +1,37 @@
 diff --git a/mlx/allocator.cpp b/mlx/allocator.cpp
-index b91d690..e5a1506 100644
+index b91d69099..618d0c9b6 100644
 --- a/mlx/allocator.cpp
 +++ b/mlx/allocator.cpp
-@@ -1,7 +1,9 @@
+@@ -1,7 +1,11 @@
  // Copyright © 2026 Apple Inc.
  
  #include <algorithm>
++#include <atomic>
++#include <cstdlib>
 +#include <cstring>
  #include <mutex>
 +#include <vector>
  
  #include "mlx/allocator.h"
  
-@@ -50,4 +52,230 @@ void Allocator::swap_allocation(void* data_ptr_a, void* data_ptr_b) {
+@@ -50,4 +54,258 @@ void Allocator::swap_allocation(void* data_ptr_a, void* data_ptr_b) {
  
  #endif // NDEBUG
  
 +namespace {
 +
 +thread_local uint32_t current_account = 0;
++
++// A profile switch: MLX_SERVE_ACCOUNTS_OFF=1 leaves the table untouched (every account reads 0), so a profile can
++// measure the table's cost. The engine logs it loudly; it is never a served setting.
++const bool accounts_off = [] {
++  const char* e = std::getenv("MLX_SERVE_ACCOUNTS_OFF");
++  return e != nullptr && e[0] == '1';
++}();
++
++// Allocations and frees seen, on or off (a profile reads them per decode round).
++std::atomic<uint64_t> n_allocs{0};
++std::atomic<uint64_t> n_frees{0};
 +
 +// One buffer's tag. A null key is an empty map slot.
 +struct Tag {
@@ -115,6 +128,10 @@ index b91d690..e5a1506 100644
 +namespace accounts {
 +
 +void on_alloc(const void* buffer, size_t sized, size_t length) {
++  n_allocs.fetch_add(1, std::memory_order_relaxed);
++  if (accounts_off) {
++    return;
++  }
 +  auto& t = table();
 +  std::lock_guard lk(t.mtx);
 +  if (Tag* old = t.find(buffer)) {
@@ -138,6 +155,10 @@ index b91d690..e5a1506 100644
 +}
 +
 +void on_free(const void* buffer) {
++  n_frees.fetch_add(1, std::memory_order_relaxed);
++  if (accounts_off) {
++    return;
++  }
 +  auto& t = table();
 +  std::lock_guard lk(t.mtx);
 +  if (Tag* tag = t.find(buffer)) {
@@ -236,6 +257,15 @@ index b91d690..e5a1506 100644
 +  return 0;
 +}
 +
++void mlx_core_account_counts(uint64_t* allocs, uint64_t* frees) {
++  *allocs = mlx::core::allocator::n_allocs.load(std::memory_order_relaxed);
++  *frees = mlx::core::allocator::n_frees.load(std::memory_order_relaxed);
++}
++
++int mlx_core_account_off(void) {
++  return mlx::core::allocator::accounts_off ? 1 : 0;
++}
++
 +uint64_t mlx_core_account_misses(void) {
 +  auto& t = table();
 +  std::lock_guard lk(t.mtx);
@@ -244,7 +274,7 @@ index b91d690..e5a1506 100644
 +
 +} // extern "C"
 diff --git a/mlx/allocator.h b/mlx/allocator.h
-index 82bc874..88c439b 100644
+index 82bc87401..4c178fe73 100644
 --- a/mlx/allocator.h
 +++ b/mlx/allocator.h
 @@ -2,6 +2,7 @@
@@ -255,7 +285,7 @@ index 82bc874..88c439b 100644
  #include <cstdlib>
  #include <functional>
  #include <utility>
-@@ -143,4 +144,80 @@ inline void release(Buffer buffer) {
+@@ -143,4 +144,82 @@ inline void release(Buffer buffer) {
  
  MLX_API bool can_reuse_alien_buffer(void* ptr);
  
@@ -319,6 +349,8 @@ index 82bc874..88c439b 100644
 +// The backend's fresh-allocation size for a request of `bytes`.
 +MLX_API uint64_t mlx_core_account_sized_bytes(uint64_t bytes);
 +// Frees of buffers the table did not hold (zero unless a path is missed).
++MLX_API void mlx_core_account_counts(uint64_t* allocs, uint64_t* frees);
++MLX_API int mlx_core_account_off(void);
 +MLX_API uint64_t mlx_core_account_misses(void);
 +}
 +
@@ -337,7 +369,7 @@ index 82bc874..88c439b 100644
 +};
  } // namespace mlx::core::allocator
 diff --git a/mlx/backend/cpu/encoder.h b/mlx/backend/cpu/encoder.h
-index eb45d64..c600797 100644
+index eb45d64ca..c6007977d 100644
 --- a/mlx/backend/cpu/encoder.h
 +++ b/mlx/backend/cpu/encoder.h
 @@ -43,7 +43,13 @@ struct MLX_API CommandEncoder {
@@ -356,7 +388,7 @@ index eb45d64..c600797 100644
        scheduler::notify_new_task(stream_);
        scheduler::enqueue(stream_, std::move(task));
 diff --git a/mlx/backend/cuda/allocator.cpp b/mlx/backend/cuda/allocator.cpp
-index 4c44ed3..554f991 100644
+index 4c44ed382..554f9910d 100644
 --- a/mlx/backend/cuda/allocator.cpp
 +++ b/mlx/backend/cuda/allocator.cpp
 @@ -241,6 +241,7 @@ CudaAllocator::malloc_async(size_t size, int device, cudaStream_t stream) {
@@ -413,7 +445,7 @@ index 4c44ed3..554f991 100644
 +  return page_size * ((bytes + page_size - 1) / page_size);
 +}
 diff --git a/mlx/backend/cuda/allocator.h b/mlx/backend/cuda/allocator.h
-index f0416c0..d8ddbb4 100644
+index f0416c083..d8ddbb43e 100644
 --- a/mlx/backend/cuda/allocator.h
 +++ b/mlx/backend/cuda/allocator.h
 @@ -59,6 +59,7 @@ class CudaAllocator : public allocator::Allocator {
@@ -425,7 +457,7 @@ index f0416c0..d8ddbb4 100644
    void reset_peak_memory();
    size_t get_memory_limit();
 diff --git a/mlx/backend/metal/allocator.cpp b/mlx/backend/metal/allocator.cpp
-index ff12293..03db9c8 100644
+index ff12293b7..03db9c8c7 100644
 --- a/mlx/backend/metal/allocator.cpp
 +++ b/mlx/backend/metal/allocator.cpp
 @@ -165,6 +165,7 @@ Buffer MetalAllocator::malloc(size_t size) {
@@ -490,7 +522,7 @@ index ff12293..03db9c8 100644
 +      : bytes;
 +}
 diff --git a/mlx/backend/metal/allocator.h b/mlx/backend/metal/allocator.h
-index 8859513..2493df9 100644
+index 885951364..2493df97e 100644
 --- a/mlx/backend/metal/allocator.h
 +++ b/mlx/backend/metal/allocator.h
 @@ -41,6 +41,7 @@ class MetalAllocator : public allocator::Allocator {
@@ -502,7 +534,7 @@ index 8859513..2493df9 100644
   private:
    MTL::Device* device_;
 diff --git a/mlx/backend/no_gpu/allocator.cpp b/mlx/backend/no_gpu/allocator.cpp
-index a800e38..5041dda 100644
+index a800e381a..5041dda47 100644
 --- a/mlx/backend/no_gpu/allocator.cpp
 +++ b/mlx/backend/no_gpu/allocator.cpp
 @@ -63,6 +63,11 @@ class CommonAllocator : public Allocator {
@@ -559,7 +591,7 @@ index a800e38..5041dda 100644
 +  return bytes;
 +}
 diff --git a/mlx/memory.cpp b/mlx/memory.cpp
-index 700cc27..aa5f784 100644
+index 700cc2729..aa5f7848f 100644
 --- a/mlx/memory.cpp
 +++ b/mlx/memory.cpp
 @@ -27,4 +27,48 @@ size_t get_array_buffer_size(const std::vector<array>& arrays) {
