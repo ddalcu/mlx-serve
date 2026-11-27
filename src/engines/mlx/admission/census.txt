@@ -174,3 +174,5 @@ src/sdk/bases/run.zig	cadence	mlx_async_eval	unbounded: a verify (Forward.pipeli
 src/sdk/vision/dinov3.zig	forward	scope_mod.queue	bound 1: one block in flight (queue waits for the previous)
 src/mlx/ops.zig	asyncMany	mlx_async_eval	engine-owned: the commit helper; each caller is listed with its bound
 src/plugins/deepseek_v41/decode/fixture.zig	asyncEval	mlx_async_eval	bound 1: the test fixture's pipelined decode, one step ahead as the engine's; the next step reads it
+src/plugins/qwen4_exp/qsa/indexer.zig	ensureQsaConsts	mlx_async_eval	bound 1: the two model-level QSA block constants committed in the model's account without waiting, read by the forward that built them
+src/plugins/qwen4_exp/trunk/gdn.zig	gatedDeltaNetProjected	mlx_async_eval	bound 1: the two model-level GDN scalars committed in the model's account once, read by the forward that built them

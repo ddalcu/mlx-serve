@@ -57,6 +57,29 @@ pub const Host = struct {
         }
     };
 
+    /// The model's own account through the host (`Host.model_scope`), or null on a host without it.
+    pub fn modelScope(self: Host) ?ModelScope {
+        const f = abi.modelScopeOf(self.t) orelse return null;
+        return .{ .ctx = self.t.ctx, .f = f };
+    }
+
+    pub const ModelScope = struct {
+        ctx: ?*anyopaque,
+        f: *const fn (ctx: ?*anyopaque, enter: bool, prev: *u32) callconv(.c) void,
+
+        /// What the thread allocates is the model's until `leave(token)`.
+        pub fn enter(m: ModelScope) u32 {
+            var prev: u32 = 0;
+            m.f(m.ctx, true, &prev);
+            return prev;
+        }
+
+        pub fn leave(m: ModelScope, token: u32) void {
+            var prev = token;
+            m.f(m.ctx, false, &prev);
+        }
+    };
+
     /// The Neural Engine, or null: none on this machine or build, or a host older than `Host.ane`.
     pub fn ane(self: Host) ?*const abi.HostAne {
         return abi.aneOf(self.t);

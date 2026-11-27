@@ -37,10 +37,43 @@ const Record = reserve_mod.Record;
 
 // ── scopes ──
 
-/// A model's batched decode, verify, drafter and MTP steps run in its step account until the scope leaves.
-pub fn enterStep(sch: *Scheduler, m: *LoadedModel) accounts.Scope {
-    return reserve_live.scopeStep(sch, m);
+/// A model's batched decode, verify, drafter and MTP steps run in its step account until the scope leaves, and the
+/// model is marked as the one whose forward runs (`markModel`).
+pub fn enterStep(sch: *Scheduler, m: *LoadedModel) StepScope {
+    const mark = markModel(sch, m);
+    return .{ .scope = reserve_live.scopeStep(sch, m), .mark = mark };
 }
+
+pub const StepScope = struct {
+    scope: accounts.Scope,
+    mark: ModelMark,
+
+    pub fn leave(s: StepScope) void {
+        s.scope.leave();
+        s.mark.leave();
+    }
+};
+
+/// Marks `m` as the model whose forward the thread runs, so a plugin's model-level build inside it (`Host.model_scope`)
+/// allocates in `m`'s account. A model without an account (no reserve) marks none.
+pub fn markModel(sch: *Scheduler, m: *LoadedModel) ModelMark {
+    const ms = @import("../../../mlx/model_scope.zig");
+    const id: u32 = blk: {
+        const rs = reserve_live.of(sch) orelse break :blk 0;
+        sch.queue_mu.lockUncancelable(sch.io);
+        defer sch.queue_mu.unlock(sch.io);
+        break :blk rs.resolve(@bitCast(m.account)) orelse 0;
+    };
+    return .{ .prev = ms.mark(id) };
+}
+
+pub const ModelMark = struct {
+    prev: u32,
+
+    pub fn leave(m: ModelMark) void {
+        _ = @import("../../../mlx/model_scope.zig").mark(m.prev);
+    }
+};
 
 /// A grow, or a plugin hook for one slot, runs in the slot's keep account until the scope leaves.
 pub fn enterKeep(sch: *Scheduler, slot: *Slot) accounts.Scope {

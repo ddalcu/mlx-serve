@@ -51,6 +51,7 @@ pub const Builtin = struct {
             .bank_room = bankRoom,
             .bank_claim = bankClaim,
             .pool = pool,
+            .model_scope = modelScope,
         } };
     }
 
@@ -265,6 +266,18 @@ fn pool(_: ?*anyopaque, op: abi.PoolOp, bytes: u64, xs: [*]const abi.Array, n: u
             state.keepInPool(arrs[0..n]);
         },
     }
+}
+
+/// `Host.model_scope`: the calling thread's recorder account becomes the model account the engine marked for the
+/// forward it runs (`mlx/model_scope.zig`); none marked changes nothing.
+fn modelScope(_: ?*anyopaque, enter: bool, prev: *u32) callconv(.c) void {
+    const accounts = @import("../mlx/accounts.zig");
+    if (!enter) {
+        _ = accounts.enter(prev.*);
+        return;
+    }
+    const id = @import("../mlx/model_scope.zig").get();
+    prev.* = if (id != 0) accounts.enter(id) else accounts.current();
 }
 
 fn memoryCeiling(ctx: ?*anyopaque) callconv(.c) u64 {

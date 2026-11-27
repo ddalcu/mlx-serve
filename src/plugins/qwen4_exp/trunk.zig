@@ -65,6 +65,9 @@ pub const Trunk = struct {
     /// Run the residual streams in f32 (the fixture oracle's tighter bar).
     qwen4_stream_f32: bool = false,
     qsa_consts: QsaBlockConsts = .{},
+    /// The host's `model_scope` (bound at the load; null outside a server): the trunk's model-level caches built
+    /// inside a forward (the QSA block constants, the GDN scalars) allocate in the model's own account.
+    model_scope: ?@import("../../sdk/host.zig").Host.ModelScope = null,
     qsa_pooled_rope: QsaPooledRope = .{},
     /// Bumped by every forward entry that can reach QSA; keys the per-forward QSA scratch.
     fwd_gen: u64 = 0,
@@ -204,6 +207,7 @@ pub const Trunk = struct {
     pub const qsaBatchedAttn = @import("qsa/decode_gather.zig").qsaBatchedAttn;
     // qsa/indexer.zig
     pub const qsaAppendKeys = @import("qsa/indexer.zig").qsaAppendKeys;
+    pub const ensureQsaConsts = @import("qsa/indexer.zig").ensureQsaConsts;
     pub const qsaAppendPooled = @import("qsa/indexer.zig").qsaAppendPooled;
     pub const qsaBlockVisibility = @import("qsa/indexer.zig").qsaBlockVisibility;
     pub const qsaChunkSelect = @import("qsa/indexer.zig").qsaChunkSelect;

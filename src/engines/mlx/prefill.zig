@@ -513,6 +513,9 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // to its keep account and the work account must then be empty (a synchronize point: the chunk loop ends its last
     // chunk evaluated).
     const work_scope = reserve_live.scopeWork(sch, slot);
+    // The model whose forwards run, for a plugin's model-level build inside them (`Host.model_scope`).
+    const model_mark = @import("admission/steps.zig").markModel(sch, slot.model);
+    defer model_mark.leave();
     defer {
         work_scope.leave();
         @import("admission/steps.zig").sweep(sch, slot);
