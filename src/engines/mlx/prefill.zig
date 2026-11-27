@@ -214,8 +214,8 @@ fn slotWidths(slot: *Slot, out: *[8]reserve_live.Terms) !usize {
         break :blk 1;
     } else return 0;
     if (n == 0) return 0;
-    if (!cfg.pricesRequest() and ladder[0].terms.at(.prompt) == 0 and !(if (cfg.plugin) |b| b.parsed.caps.streamed_weights else false)) {
-        log.err("[admission] {s}: the model's estimate is empty, so its requests reserve nothing; refused\n", .{cfg.model_type});
+    if (@import("admission/prefill_chunk.zig").unpricedEstimateEmpty(cfg)) {
+        log.err("[admission] {s}: the model's estimate is empty (no bytes a token, none a slot), so its requests reserve nothing; refused\n", .{cfg.model_type});
         return error.PrefillDoesNotFit;
     }
     const binding = prefix_cache_mod.ModuleBinding.forVariant(slot.model.transformer.?, slot.cache_variant);

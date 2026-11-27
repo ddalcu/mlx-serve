@@ -440,11 +440,15 @@ fn expectModel(io: std.Io, a: Allocator, s: Subject, t: *const model_abi.ModelTa
     if (b1.size != @sizeOf(model_abi.Bill)) return fail(name, "bill has another size", .{});
     inline for (@typeInfo(model_abi.Bill).@"struct".field_names) |f| if (!std.meta.eql(@field(b1, f), @field(b2, f))) return fail(name, "bill is not deterministic: " ++ f, .{});
     if (attention == 0 and b1.kv_per_token != 0) return fail(name, "bills KV with no attention layer", .{});
-    // An unpriced model whose shell names no attention heads has an empty estimate, and the engine refuses its
-    // requests by name. Listed here for every plugin the registry runs.
+    // An unpriced model whose estimate is empty (no bytes a token: no KV at its rate or its shell's geometry, no state;
+    // and no fixed bytes a slot) has its requests refused by name by the engine. Listed for every plugin the registry
+    // runs: none that serves today may be.
     const priced_bill = if (b1.billFlags()) |f| f.prices_request else false;
-    if (!priced_bill and pack.parsed.shell.num_attention_heads == 0 and !pack.parsed.caps.embed and !pack.parsed.caps.streamed_weights)
-        std.debug.print("conformance accounts: plugin {s}: unpriced with no attention heads: its requests have no estimate and are refused by name\n", .{name});
+    const sh = pack.parsed.shell;
+    const shell_kv = sh.num_hidden_layers > 0 and sh.num_key_value_heads > 0 and sh.head_dim > 0;
+    if (!priced_bill and !pack.parsed.caps.embed and !pack.parsed.caps.streamed_weights and b1.kv_per_token == 0 and !shell_kv and b1.state_per_token == 0 and b1.fixed_slot_bytes == 0)
+        std.debug.print("conformance accounts: plugin {s}: unpriced with an empty estimate (no bytes a token or a slot): its requests would be refused by name\n", .{name});
+    std.debug.print("conformance accounts: plugin {s}: estimate {s}: kv_per_token {d}, shell layers {d} kv heads {d} head dim {d}, state_per_token {d}, fixed_slot_bytes {d}\n", .{ name, if (priced_bill) "priced" else "unpriced", b1.kv_per_token, sh.num_hidden_layers, sh.num_key_value_heads, sh.head_dim, b1.state_per_token, b1.fixed_slot_bytes });
     try expectBillOnTwoThreads(name, t, &pack.parsed, pack.kind);
     try expectResidentBytes(t, &pack, if (b1.billFlags()) |f| f.prices_request else false);
 

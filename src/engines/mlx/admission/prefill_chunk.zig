@@ -317,8 +317,6 @@ pub fn unpricedEstimate(
     // A streamed bank's slot rows are filled at the load beside the prompt working set it reserves (DeepSeek-V4.1's
     // `bill.streamBudget`); a longer prompt is the plugin's refusal by name.
     if (config.plugin) |b| if (b.parsed.caps.streamed_weights) return .{};
-    // No attention heads named: no estimate (the load refuses such a model by name, `unpricedEstimateEmpty`).
-    if (config.num_attention_heads == 0) return .{};
     const kv_per_tok = kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits);
     // The working set is priced at the widest forward the chunk loop runs (a chunk that absorbs the tail).
     const run: u64 = @import("../generate/prefill_chunk.zig").widestForward(chunk, seq, adaptivePrefillChunkEnabled(config));
@@ -350,12 +348,15 @@ pub fn unpricedEstimate(
     return .{ .persistent = sp.persistent, .persistent_exact = drafter, .prompt = sp.prompt, .prompt_exact = qsaMaskBytes(config, run, seq), .decode = verify };
 }
 
-/// D18: an unpriced model whose estimate is empty (its shell names no attention heads) would reserve nothing for the
-/// bytes it allocates, so its load is refused by name. Priced and streamed models price through their own paths.
+/// D18: an unpriced model whose estimate is empty (no bytes a token: no KV, no state, no drafter context, and no
+/// fixed bytes a slot) would reserve nothing for what its requests keep, so its requests are refused by name. Having no
+/// attention heads is not enough: a recurrent or speech model keeps state. Priced and streamed models price through
+/// their own paths.
 pub fn unpricedEstimateEmpty(config: *const model_mod.ModelConfig) bool {
     if (config.pricesRequest()) return false;
     if (config.plugin) |b| if (b.parsed.caps.streamed_weights) return false;
-    return unpricedEstimate(config, 1024, 1, 16, 1024, .{}).empty();
+    const per_token = sessionBytesPerToken(config, 16) +| config.drafter_ctx_bytes_per_token;
+    return per_token == 0 and slotFixedKvBytes(config, 16, 1024) == 0;
 }
 
 /// Headroom a rung must clear beyond its own bill when the long-context gate is what widened
