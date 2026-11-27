@@ -120,6 +120,7 @@ test {
     _ = @import("plugins/deepseek_v41/streamed_test.zig");
     _ = @import("version.zig");
     _ = @import("mlx/ops.zig");
+    _ = @import("mlx/accounts_test.zig");
     _ = @import("mlx/kernels.zig");
     _ = @import("sdk/bases/bases.zig");
     _ = @import("engines/mlx/plugin/proof.zig");
