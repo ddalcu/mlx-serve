@@ -468,6 +468,10 @@ pub fn anePlan(cfg: *const model_mod.ModelConfig, layers: []const AneLayer, shar
 /// the load: every refusal is a NAMED `[ane]` line and the model serves
 /// GPU-only. v1 scope: qwen3_5-family DENSE MLP (data-dependent MoE
 /// routing is not expressible as a fixed-shape ANE graph).
+/// The claim of the offload's copies before its build, set by the load around the build (`admission/models.zig`):
+/// true = granted. Inference thread only, like the build.
+pub var build_claim: ?*const fn (bill: u64) bool = null;
+
 pub fn buildAnePrefill(
     self: *Transformer,
     io: std.Io,
@@ -537,7 +541,14 @@ pub fn buildAnePrefill(
         // prefill envelope + baseline (`server.aneGateHeadroom`). Without
         // a resolver (tests, other load paths) only the baseline stands.
         const headroom: u64 = if (headroom_resolver) |hr| hr(cfg, chunk_rows) else ane_offload.GATE_BASELINE_BYTES;
-        if (!ane_offload.gateAllows(total_mem, resident, bill, headroom)) {
+        // On a server the copies are a claim on the reserve, decided beside every record (LJ19): no gate against
+        // total RAM. Without a reserve (tests, offline) the per-model gate stands.
+        if (build_claim) |claim| {
+            if (!claim(bill)) {
+                log.warn("[ane] --ane-prefill: the offload's ~{d} MB (int8 copies + I/O planes + GPU rest slices) do not fit beside the other records — disabled\n", .{bill >> 20});
+                return;
+            }
+        } else if (!ane_offload.gateAllows(total_mem, resident, bill, headroom)) {
             const gib = 1024 * 1024 * 1024;
             log.warn("[ane] --ane-prefill: the offload bills ~{d:.1} GB (int8 copies + I/O planes{s}) on top of {d:.1} GB resident + {d:.1} GB headroom (KV for {d} tokens + the chunk-{d} prefill envelope + baseline), exceeding {d} GB total RAM — disabled\n", .{
                                 @as(f64, @floatFromInt(bill)) / gib,

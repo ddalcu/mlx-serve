@@ -63,6 +63,8 @@ pub fn handleGen(allocator: std.mem.Allocator, stream: *Conn, body: []const u8, 
     var job = GenJob{ .allocator = allocator, .conn = stream, .body = body, .lm = lm, .route = route };
     var req = scheduler_mod.GenRequest{ .ctx = &job, .run = genJobRun, .model = lm, .decision = route == .decisions };
     if (lm.media_plugin) |p| req.peak_bytes = p.requestPeak(body);
+    // LoRA adapters load inside the job, into the media model's account: their bytes are part of its claim (LJ12).
+    req.lora_bytes = media_mod.loraFileBytes(allocator, scheduler.io, body, http_server.peerIsLoopback(stream));
     if (route == .decisions) if (lm.media_plugin) |p| {
         req.merge = .{ .run_many = genJobRunMany, .weight = plugin_http.questionCount(body), .window_us = p.batch_window_us };
     };

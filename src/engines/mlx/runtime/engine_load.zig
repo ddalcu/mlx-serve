@@ -19,7 +19,8 @@ const makeRoomInRam = @import("load_requests.zig").makeRoomInRam;
 const drafterFor = @import("cold_load.zig").drafterFor;
 const availForLoad = @import("preflight.zig").availForLoad;
 const memInsufficientForLoad = @import("preflight.zig").memInsufficientForLoad;
-const loadRequirementBytes = @import("preflight.zig").loadRequirementBytes;
+const preflight = @import("preflight.zig");
+const models = @import("../admission/models.zig");
 const ds4_load = @import("../../ds4/load.zig");
 const AneSettings = @import("../../ane/engine.zig").Settings;
 const ModelConfig = @import("../../../sdk/config/model.zig").ModelConfig;
@@ -55,6 +56,9 @@ pub fn loadGguf(sch: *Scheduler, params: anytype, route: GgufRoute) !void {
         cc.chat_template = dup;
     }
     install(sch, params, s, "");
+    // Its buffers are outside MLX's allocator: a foreign account at the bytes the engine reports (LJ16, in part: a
+    // report, not a count per buffer).
+    models.foreignSet(sch, models.openForeignModel(sch, params.entry), s.residentBytes());
     // A GGUF load takes the scheduler's current model, as the inference thread once decoded it.
     sch.current_model = params.entry;
     sch.xfm = null;
@@ -88,11 +92,14 @@ pub fn loadOutside(sch: *Scheduler, params: anytype, p: *const outside.Plugin) !
         log.err("[plugin] {s} cannot bill {s}: {s}\n", .{ p.name(), params.model_dir, bill.why.slice() });
         return error.EngineProbeRefused;
     }
-    makeRoomInRam(sch, params.entry.id, need);
-    if (!scheduler_mod.skip_mem_preflight and memInsufficientForLoad(need, availForLoad(sch.io, need))) return error.NotEnoughMemory;
-    // An engine beside MLX takes GPU memory too: a claim on the reserve.
-    try @import("../admission/reserve_live.zig").loadClaim(sch, need, 0, null, .none);
-    // The claim ends with the load, either way.
+    // The engine's own figure is its claim, exact: what it reports it holds once loaded (`load_bytes`).
+    const claim = preflight.reportedClaim(need);
+    makeRoomInRam(sch, params.entry.id, claim.figure());
+    if (!scheduler_mod.skip_mem_preflight and memInsufficientForLoad(claim.figure(), availForLoad(sch.io, claim.figure()))) return error.NotEnoughMemory;
+    // An engine beside MLX takes memory MLX does not count: a foreign account, claimed before it opens (LJ17).
+    const account = models.openForeignModel(sch, params.entry);
+    try @import("../admission/reserve_live.zig").loadClaim(sch, claim.exact, claim.transient, null, account);
+    // The claim ends with the load, either way; the account keeps what the engine reports.
     defer @import("../admission/reserve_live.zig").endJob(sch, .load);
     const s = try Served.openTable(gpa, .plugin, t, .{
         .model_dir = params.model_dir,
@@ -102,6 +109,7 @@ pub fn loadOutside(sch: *Scheduler, params: anytype, p: *const outside.Plugin) !
     }, &params.entry.load_progress, &sch.engine_gauges, sch.metrics);
     errdefer s.close();
     log.info("[plugin] {s} serves {s}\n", .{ p.name(), params.entry.id });
+    models.foreignSet(sch, account, @max(s.residentBytes(), need));
     adoptEngineWindow(params.config, s.info.context_window);
     if (s.chatTemplate()) |tmpl| {
         const cc = params.chat_config;
@@ -121,27 +129,42 @@ fn adoptEngineWindow(config: *ModelConfig, window: u32) void {
 /// The Neural Engine's own preflight: its layout runs there, its RAM is made and its bill fits; false serves the
 /// model on the GPU (by name in the log). Inference thread: making room frees MLX models.
 pub fn aneAdmit(sch: *Scheduler, params: anytype) bool {
+    return aneAdmitOn(sch, params, false) == .started;
+}
+
+/// `aneAdmit` for a cold load that may park while its copies' claim waits.
+pub fn aneAdmitParked(sch: *Scheduler, params: anytype) @import("../admission/reserve_live.zig").Start {
+    return aneAdmitOn(sch, params, true);
+}
+
+fn aneAdmitOn(sch: *Scheduler, params: anytype, park: bool) @import("../admission/reserve_live.zig").Start {
     const t = served_mod.table(.ane).?;
     var v: abi.Verdict = .{};
     if (!t.probe(.of(params.model_dir), .{}, &v)) {
         log.warn("[ane] {s} ({s}) {s}; serving it on the GPU\n", .{ params.model_dir, params.config.model_type, v.why.slice() });
-        return false;
+        return .refused;
     }
     // Its own preflight: the int8 copies outweigh a 4-bit pack's shards, and the GPU arm checks those.
-    const need = aneBytes(sch.allocator, params.model_dir, params.ane_slots) orelse return false;
+    const need = aneBytes(sch.allocator, params.model_dir, params.ane_slots) orelse return .refused;
     makeRoomInRam(sch, params.entry.id, need);
     if (!scheduler_mod.skip_mem_preflight) {
         const avail = availForLoad(sch.io, need);
         if (memInsufficientForLoad(need, avail)) {
             log.warn("[ane] {s} needs ~{d:.1} GB on the Neural Engine, {d:.1} GB available; serving it on the GPU\n", .{
                 params.model_dir,
-                @as(f64, @floatFromInt(loadRequirementBytes(need))) / 1_073_741_824.0,
+                @as(f64, @floatFromInt(need)) / 1_073_741_824.0,
                 @as(f64, @floatFromInt(avail)) / 1_073_741_824.0,
             });
-            return false;
+            return .refused;
         }
+        // Its copies and KV are a foreign account of the model, claimed before the build (LJ18): slots admitted
+        // during a minutes-long build count them already.
+        const claimed = models.aneClaim(sch, params.entry, need, park);
+        if (claimed == .refused) log.warn("[ane] {s}: its {d} MB do not fit beside the other records; serving it on the GPU\n", .{ params.model_dir, need >> 20 });
+        if (claimed == .waiting and !park) log.warn("[ane] {s}: its {d} MB wait for memory; serving it on the GPU\n", .{ params.model_dir, need >> 20 });
+        return if (claimed == .waiting and !park) .refused else claimed;
     }
-    return true;
+    return .started;
 }
 
 /// What the Neural Engine holds for `slots` engines on the pack at `dir`: its weights and every slot's KV (the

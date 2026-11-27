@@ -249,12 +249,12 @@ fn effectiveAvailableBytes(host_avail: u64, proc_avail: u64, gpu_limit: u64) u64
     return if (gpu_limit > 0) @min(avail, gpu_limit) else avail;
 }
 
-pub fn memInsufficientForLoad(weights_bytes: u64, avail_bytes: u64) bool {
-    if (weights_bytes == 0 or avail_bytes == 0) return false;
-    // Headroom over the weights for warmup buffers + a baseline KV cache (see
-    // `loadRequirementBytes`). `avail_bytes` (status.getAvailableMemBytes) is
-    // what the OS grants a new wiring, never total − used. --skip-mem-preflight bypasses.
-    return avail_bytes < loadRequirementBytes(weights_bytes);
+/// Whether host RAM cannot hold a load needing `need` bytes: its one figure (`LoadClaim.figure`), the same the reserve
+/// claims and RAM eviction plans for. `avail_bytes` (status.getAvailableMemBytes) is what the OS grants a new wiring,
+/// never total − used. Unknown figures (0) never block. --skip-mem-preflight bypasses.
+pub fn memInsufficientForLoad(need: u64, avail_bytes: u64) bool {
+    if (need == 0 or avail_bytes == 0) return false;
+    return avail_bytes < need;
 }
 
 /// Bytes of the MTP head sidecar the loader will read beside `model_dir`'s shards
@@ -287,34 +287,106 @@ pub fn drafterResidentBytes(disk_bytes: u64, bits: u32) u64 {
 
 const PreflightVerdict = enum { fits, drop_drafter, refuse };
 
-/// The load preflight over the model AND its sidecar: a sidecar the checkpoint
-/// brought along (`drafter_optional`) is dropped before the model is refused.
-pub fn preflightVerdict(weights_bytes: u64, drafter_bytes: u64, avail_bytes: u64, drafter_optional: bool) PreflightVerdict {
-    if (!memInsufficientForLoad(weights_bytes + drafter_bytes, avail_bytes)) return .fits;
-    if (drafter_optional and drafter_bytes > 0 and !memInsufficientForLoad(weights_bytes, avail_bytes)) return .drop_drafter;
+/// The load preflight over the model AND its sidecar (`with`, the claim with the sidecar; `without`, without it): a
+/// sidecar the checkpoint brought along (`drafter_optional`) is dropped before the model is refused.
+pub fn preflightVerdict(with: LoadClaim, without: LoadClaim, avail_bytes: u64, drafter_optional: bool) PreflightVerdict {
+    if (!memInsufficientForLoad(with.figure(), avail_bytes)) return .fits;
+    if (drafter_optional and with.exact > without.exact and !memInsufficientForLoad(without.figure(), avail_bytes)) return .drop_drafter;
     return .refuse;
 }
 
-/// Total free memory a load demands: the model's own peak plus the headroom the
-/// guard wants for warmup buffers and a baseline KV cache.
-///
-/// It exists so a REFUSAL can quote the number it actually compared. The media
-/// preflight used to say "generation peaks at ~4.3 GB but only 5.4 GB is free"
-/// — two figures that, read together, say the load should have worked. It was
-/// refused for the headroom, which the sentence never mentioned, so the user
-/// went hunting for a problem that wasn't there. Same class as
-/// the context-overflow 400: a rejection has to state the bar it set.
-/// A load's own transient beside the weights it lands (bare, estimated; the reserve puts the margin on it): one
-/// shard's staging and one tensor's conversion at a time, which the loader frees before the next. Priced as the
-/// loader's largest read, an eighth of the weights up to 1 GiB, plus MLX's 256 MiB command-buffer floor.
-pub fn loadTransientBytes(weights_bytes: u64) u64 {
-    return @min(weights_bytes / 8, 1 << 30) + (256 << 20);
+/// A load's claim, bare: the bytes it keeps, exact from the tensor headers (the tensor visitor's bytes at MLX's
+/// allocation size, the drafter, the MTP sidecar, the coarse head, the n-gram table), and its own transient beside
+/// them, estimated. Its one figure is what RAM eviction, the registry gate, the host preflight and the reserve compare
+/// (C1, LJ06, LJ07): no margin on the exact bytes, 5/4 on the transient (D20). A refusal quotes this figure, the bar
+/// it set, never a peak beside a different comparison.
+pub const LoadClaim = struct {
+    exact: u64 = 0,
+    transient: u64 = 0,
+
+    pub fn figure(c: LoadClaim) u64 {
+        return c.exact +| c.transient +| c.transient / 4;
+    }
+};
+
+/// What the loader holds beside the weights it keeps, read off the pack's headers (`packTransient`).
+pub const PackTransient = struct {
+    /// Bytes of the quantized projections a plugin joins into one buffer at load (q/k/v, gate/up, the GDN
+    /// projections; `sdk/blocks/linear/fused_rows.zig` `fuseRowGroup`). The join evaluates its inputs and keeps the
+    /// joined copy; the originals stay alive in the driver's tensor map until the plugin's load returns
+    /// (`plugin/driver.zig` frees the map then), so every joined group's sources are held beside its copy at once.
+    fused: u64 = 0,
+    /// The largest single tensor: a dtype cast at first evaluation (f16 to bf16, the Hadamard tables) and the lane
+    /// tiling's contiguous copy hold one tensor's second copy at a time.
+    largest: u64 = 0,
+};
+
+/// A load's own transient (bare, estimated; the reserve puts the margin on it), priced from what the loader allocates
+/// beside the weights, phase by phase. Each tensor is read straight into its own MLX buffer (`mlx_load_safetensors`,
+/// a lazy `Load` per tensor, no staging buffer), so an unconverted tensor costs nothing beyond its kept bytes. The
+/// phases run one after another, so the transient is the largest of:
+///   - the joined projections' sources, held until the plugin load returns (`fused`);
+///   - one tensor's second copy: a cast or a lane tile (`largest`, plus the tile's packed scales, a sixteenth);
+///   - the coarse head's build: `coarse` kept bytes are built from 32,768-row bf16 chunks of the trunk head
+///     (`sdk/spec/mtp/mtp.zig` `requantizeRows`), one chunk alive at a time, and the final concatenation holds its
+///     parts and its output together (one more `coarse`);
+///   - a drafter's conversion: a DFlash sidecar quantized at load keeps its bf16 buffers in MLX's pool until the load
+///     clears it, a Gemma drafter dequantizes once; both up to its file bytes (`drafter_disk`).
+pub fn loadTransientBytes(pack: PackTransient, coarse: u64, hidden: u64, drafter_disk: u64) u64 {
+    const tile = pack.largest +| pack.largest / 16;
+    const head: u64 = if (coarse > 0) coarse +| 32_768 * hidden * 2 else 0;
+    return @max(@max(pack.fused, tile), @max(head, drafter_disk));
 }
 
-pub fn loadRequirementBytes(weights_bytes: u64) u64 {
-    const HEADROOM_CAP: u64 = 6 * 1024 * 1024 * 1024;
-    const headroom: u64 = @min(weights_bytes / 8, HEADROOM_CAP) + 1024 * 1024 * 1024;
-    return weights_bytes + headroom;
+/// Whether a kept tensor is a source of a joined projection: a quantized q/k/v, gate/up or GDN projection outside the
+/// routed experts (MoE expert stacks are not joined).
+pub fn joinedSource(name: []const u8, dtype: []const u8) bool {
+    if (std.mem.indexOf(u8, name, "expert") != null or std.mem.indexOf(u8, name, "switch_mlp") != null) return false;
+    const groups = [_][]const u8{ "q_proj.", "k_proj.", "v_proj.", "gate_proj.", "up_proj.", "in_proj_qkv.", "in_proj_z.", "in_proj_a.", "in_proj_b.", "in_proj_ba.", "in_proj_qkvz." };
+    var hit = false;
+    for (groups) |g| if (std.mem.indexOf(u8, name, g) != null) {
+        hit = true;
+        break;
+    };
+    if (!hit) return false;
+    // Only quantized triples join: the packed weight is integer, its scales and biases come with it.
+    if (std.mem.endsWith(u8, name, ".scales") or std.mem.endsWith(u8, name, ".biases")) return true;
+    return std.mem.endsWith(u8, name, ".weight") and std.mem.startsWith(u8, dtype, "U");
+}
+
+/// The pack's transient terms over the engine's tensor visitor: the tensors the plugin keeps, at MLX's allocation
+/// size. Zeros when the headers cannot be read (the load then fails by name on its own).
+pub fn packTransient(io: std.Io, gpa: std.mem.Allocator, model_dir: []const u8, config: *const model_mod.ModelConfig) PackTransient {
+    const bill_resident = @import("../../../sdk/bill/resident.zig");
+    var pack = bill_resident.readPackHeaders(io, gpa, model_dir, &.{}, null) catch return .{};
+    defer pack.deinit();
+    const keep: bill_resident.Keep = if (config.plugin) |b| .{ .p = &b.parsed, .key = b.table.weights.keep_key } else .{};
+    var out: PackTransient = .{};
+    const Walk = struct {
+        fn each(user: ?*anyopaque, t: *const abi.StoredTensor) callconv(.c) bool {
+            const o: *PackTransient = @ptrCast(@alignCast(user.?));
+            o.largest = @max(o.largest, t.bytes);
+            if (joinedSource(t.name.slice(), t.dtype.slice())) o.fused +|= t.bytes;
+            return true;
+        }
+    };
+    bill_resident.forEachTensor(gpa, &pack, keep, &out, &Walk.each) catch return .{};
+    return out;
+}
+
+/// A text load's claim from its parts: the resident tensor bytes, the drafter, the MTP sidecar, the coarse head and
+/// the n-gram table (LJ02), and the transient of loading them.
+pub fn textLoadClaim(io: std.Io, config: *const model_mod.ModelConfig, pack: PackTransient, model_bytes: u64, drafter_bytes: u64, drafter_disk: u64, mtp_bytes: u64, coarse_bytes: u64) LoadClaim {
+    return .{
+        .exact = model_bytes +| drafter_bytes +| mtp_bytes +| coarse_bytes +| pleTableBill(io, config),
+        .transient = loadTransientBytes(pack, coarse_bytes, config.hidden_size, drafter_disk),
+    };
+}
+
+/// A load whose transient is inside the figure it reports (a media peak, an engine's `load_bytes`, the Neural
+/// Engine's copies and KV): its claim is those bytes, exact.
+pub fn reportedClaim(bytes: u64) LoadClaim {
+    return .{ .exact = bytes };
 }
 
 // ── tests ──
@@ -598,16 +670,18 @@ test "a refusal quotes the number it actually compared" {
     // warmup buffers) but the message quoted the PEAK, so the user went looking
     // for a problem that wasn't there and then tried the same prompt in the
     // other pane. What a refusal must state is the TOTAL it demanded.
-    const peak: u64 = 4300 * MB;
+    // The load's figure is that total: its kept bytes plus 5/4 of its own transient.
+    const claim: LoadClaim = .{ .exact = 4300 * MB, .transient = 1024 * MB };
     const avail: u64 = 5400 * MB;
-    try std.testing.expect(memInsufficientForLoad(peak, avail));
-    try std.testing.expect(loadRequirementBytes(peak) > avail);
+    try std.testing.expect(memInsufficientForLoad(claim.figure(), avail));
+    try std.testing.expect(claim.figure() > avail);
 
-    // The requirement IS the comparison — not a second formula that can drift
-    // from it. At exactly the requirement a load is allowed; a byte under is not.
-    try std.testing.expect(!memInsufficientForLoad(peak, loadRequirementBytes(peak)));
-    try std.testing.expect(memInsufficientForLoad(peak, loadRequirementBytes(peak) - 1));
-    try std.testing.expect(!memInsufficientForLoad(42 * GB, loadRequirementBytes(42 * GB)));
+    // The figure IS the comparison — not a second formula that can drift
+    // from it. At exactly the figure a load is allowed; a byte under is not.
+    try std.testing.expect(!memInsufficientForLoad(claim.figure(), claim.figure()));
+    try std.testing.expect(memInsufficientForLoad(claim.figure(), claim.figure() - 1));
+    const big: LoadClaim = .{ .exact = 42 * GB, .transient = 2 * GB };
+    try std.testing.expect(!memInsufficientForLoad(big.figure(), big.figure()));
 }
 
 test "the eviction gate bills a media entry its BACKEND peak, never the dir's safetensors sum" {
@@ -665,12 +739,15 @@ test "a sidecar bills its loaded width, and only an in-dir one is dropped to fit
     try std.testing.expectEqual(@as(u64, 32 * 9), drafterResidentBytes(32 * 32, 4));
     try std.testing.expectEqual(@as(u64, 32 * 17), drafterResidentBytes(32 * 32, 8));
     try std.testing.expectEqual(@as(u64, 1000), drafterResidentBytes(1000, 0));
-    // 20 GB of weights want ~23.5 GB; a 3 GB drafter pushes that past 26 GB.
-    try std.testing.expectEqual(PreflightVerdict.fits, preflightVerdict(20 * GB, 3 * GB, 30 * GB, true));
-    try std.testing.expectEqual(PreflightVerdict.drop_drafter, preflightVerdict(20 * GB, 3 * GB, 25 * GB, true));
-    try std.testing.expectEqual(PreflightVerdict.refuse, preflightVerdict(20 * GB, 3 * GB, 25 * GB, false));
-    try std.testing.expectEqual(PreflightVerdict.refuse, preflightVerdict(20 * GB, 3 * GB, 20 * GB, true));
-    try std.testing.expectEqual(PreflightVerdict.fits, preflightVerdict(20 * GB, 0, 25 * GB, true));
+    // 20 GB of weights and a 2 GB transient want 22.5 GB; a 3 GB drafter (its conversion the larger transient,
+    // 3 GB) pushes that to 26.75 GB.
+    const without: LoadClaim = .{ .exact = 20 * GB, .transient = 2 * GB };
+    const with: LoadClaim = .{ .exact = 23 * GB, .transient = 3 * GB };
+    try std.testing.expectEqual(PreflightVerdict.fits, preflightVerdict(with, without, 30 * GB, true));
+    try std.testing.expectEqual(PreflightVerdict.drop_drafter, preflightVerdict(with, without, 25 * GB, true));
+    try std.testing.expectEqual(PreflightVerdict.refuse, preflightVerdict(with, without, 25 * GB, false));
+    try std.testing.expectEqual(PreflightVerdict.refuse, preflightVerdict(with, without, 22 * GB, true));
+    try std.testing.expectEqual(PreflightVerdict.fits, preflightVerdict(without, without, 25 * GB, true));
 }
 
 test "load preflight: a load macOS can make room for is admitted; one beside another resident model is refused" {
@@ -693,39 +770,49 @@ test "load preflight: a load macOS can make room for is admitted; one beside ano
     try testing.expect(memInsufficientForLoad(weights, system.computeLoadAvailableBytes(total, pages(77.6), pages(9.6), page, reserve)));
 }
 
-test "memInsufficientForLoad: headroom + unknown-query guards" {
+test "memInsufficientForLoad: the load's one figure against free RAM, and the unknown-query guards" {
     const GB: u64 = 1024 * 1024 * 1024;
     const MB: u64 = 1024 * 1024;
     // A 6.9 GB 4-bit model with ~10 GB available (free + speculative + the file
-    // cache the OS will grant) — what a 16 GB Mac reports pre-load. Needs ~8.8 GB
-    // (weights + weights/8 + 1 GB for warmup + baseline KV) → loads.
-    try std.testing.expect(!memInsufficientForLoad(6900 * MB, 10 * GB));
-    // Restart-into-pressure: 42 GB weights, only 44 GB free → needs ~46, refuse.
-    try std.testing.expect(memInsufficientForLoad(42 * GB, 44 * GB));
+    // cache the OS will grant) — what a 16 GB Mac reports pre-load → loads.
+    const small: LoadClaim = .{ .exact = 6900 * MB, .transient = 600 * MB };
+    try std.testing.expect(!memInsufficientForLoad(small.figure(), 10 * GB));
     // #45 end-to-end: a prior 7 GB model resident in the anon set leaves 3 GB of
     // reclaimable classes — the guard must refuse the second 7 GB load, or warmup
     // dies in an uncatchable Metal OOM instead of this 400.
-    try std.testing.expect(memInsufficientForLoad(7 * GB, 3 * GB));
-    // Plenty of headroom → allow.
-    try std.testing.expect(!memInsufficientForLoad(42 * GB, 86 * GB));
-    // Exactly weights, no headroom → refuse.
-    try std.testing.expect(memInsufficientForLoad(42 * GB, 42 * GB));
+    try std.testing.expect(memInsufficientForLoad((LoadClaim{ .exact = 7 * GB }).figure(), 3 * GB));
+    // Exactly the weights but not their transient → refuse.
+    const mid: LoadClaim = .{ .exact = 42 * GB, .transient = 1 * GB };
+    try std.testing.expect(memInsufficientForLoad(mid.figure(), 42 * GB));
+    try std.testing.expect(!memInsufficientForLoad(mid.figure(), 86 * GB));
     // Unknown figures (query failed / size unknown) → never block.
     try std.testing.expect(!memInsufficientForLoad(0, 44 * GB));
-    try std.testing.expect(!memInsufficientForLoad(42 * GB, 0));
+    try std.testing.expect(!memInsufficientForLoad(mid.figure(), 0));
 
-    // A PROPORTIONAL margin becomes impossible at the top of the range. Our own
-    // DeepSeek-V4-Flash mirror is 109.7 GB of weights and a 128 GB Mac reports
-    // ~118 GB available with nothing else loaded — but weights/8 demanded 14.7
-    // GB of headroom, i.e. 124.4 GB, which that machine cannot have. The guard
-    // refused to load the flagship checkpoint on exactly the hardware its model
-    // card names, while `--skip-mem-preflight` booted it repeatedly and served
-    // 6.7K-token prefills with ~8.6 GB to spare. Headroom covers warmup
-    // buffers + a baseline KV cache, and neither scales with a MoE's total
-    // weights (13B active here) — so the proportional term is CAPPED.
-    try std.testing.expect(!memInsufficientForLoad(109_730 * MB, 118_330 * MB));
+    // No margin grows with the weights. Our own DeepSeek-V4-Flash mirror is 109.7 GB of weights and a 128 GB Mac
+    // reports ~118 GB available with nothing else loaded: a MoE's joined projections are its attention's only, so its
+    // transient is small, and it loads where `--skip-mem-preflight` booted it and served with ~8.6 GB to spare.
+    const flash: LoadClaim = .{ .exact = 109_730 * MB, .transient = 2 * GB };
+    try std.testing.expect(!memInsufficientForLoad(flash.figure(), 118_330 * MB));
     // Still refuses when the box genuinely cannot fit it.
-    try std.testing.expect(memInsufficientForLoad(109_730 * MB, 112 * GB));
+    try std.testing.expect(memInsufficientForLoad(flash.figure(), 110 * GB));
+}
+
+test "load transient: the largest of the joined sources, one tensor's second copy, the coarse head's build and a drafter's conversion" {
+    const MB: u64 = 1024 * 1024;
+    // A dense pack whose joined projections hold 9 GB beside their copies: they dominate.
+    try std.testing.expectEqual(9000 * MB, loadTransientBytes(.{ .fused = 9000 * MB, .largest = 800 * MB }, 0, 4096, 0));
+    // A MoE pack: one 1.6 GB expert stack's tile copy, then the coarse head's build (its bytes plus one bf16 chunk).
+    try std.testing.expectEqual(1700 * MB, loadTransientBytes(.{ .fused = 300 * MB, .largest = 1600 * MB }, 0, 4096, 0));
+    try std.testing.expectEqual(2400 * MB + 32_768 * 4096 * 2, loadTransientBytes(.{ .fused = 300 * MB, .largest = 1600 * MB }, 2400 * MB, 4096, 0));
+    // A drafter quantized at load: its file bytes stay in MLX's pool until the load clears it.
+    try std.testing.expectEqual(3000 * MB, loadTransientBytes(.{ .fused = 300 * MB, .largest = 100 * MB }, 0, 4096, 3000 * MB));
+    // Only quantized, non-expert projections join.
+    try std.testing.expect(joinedSource("model.layers.3.self_attn.q_proj.weight", "U32"));
+    try std.testing.expect(joinedSource("model.layers.3.self_attn.k_proj.scales", "BF16"));
+    try std.testing.expect(!joinedSource("model.layers.3.self_attn.q_proj.weight", "BF16"));
+    try std.testing.expect(!joinedSource("model.layers.3.mlp.experts.gate_proj.weight", "U32"));
+    try std.testing.expect(!joinedSource("model.layers.3.self_attn.o_proj.weight", "U32"));
 }
 
 test "availForLoad: only a load that would be refused makes media residency let go" {

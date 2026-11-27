@@ -286,6 +286,13 @@ fn growthStart(dir: *const abi.PackDir, ceiling: u64, key: ?[]const u8) u64 {
     return growthStartOf(if (f) |x| x.text else null, ceiling, key);
 }
 
+/// The room a streamed load leaves for one prompt at the 16K + 1K cell (the prompt bill `streamRoomAt` subtracts), 0 for
+/// a model that streams no weights: after the load it stands as a claim of the model, which that prompt's slot takes
+/// over (A13), so no other owner is admitted into it.
+pub fn streamPromptRoom(config: *const ModelConfig) u64 {
+    return streamPromptNeed(config, abi.stream_room_cell, promptChunkAt(config, abi.stream_room_cell)) orelse 0;
+}
+
 fn streamRoomAt(config: *const ModelConfig, ceiling: u64, margin: u64) u64 {
     const need = streamPromptNeed(config, abi.stream_room_cell, promptChunkAt(config, abi.stream_room_cell)) orelse return 0;
     // The MTP bind's coarse head is built after the bank opens: the room leaves it.

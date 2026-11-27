@@ -17,7 +17,7 @@ const Scheduler = @import("../scheduler.zig").Scheduler;
 const LoadRequest = @import("../../../host/gpu_thread/requests.zig").LoadRequest;
 const UnloadRequest = @import("../../../host/gpu_thread/requests.zig").UnloadRequest;
 const loadRamRoom = @import("preflight.zig").loadRamRoom;
-const loadRequirementBytes = @import("preflight.zig").loadRequirementBytes;
+const models = @import("../admission/models.zig");
 const scheduler_mod = @import("../scheduler.zig");
 const warm_requests = @import("../warm_requests.zig");
 const reserve_live = @import("../admission/reserve_live.zig");
@@ -41,37 +41,85 @@ pub fn logWiredPolicy(r: mlx.WiredPolicyResult) void {
     }
 }
 
-/// Free `victims` (each marked `.evicting`, nobody holding it) on this thread.
+/// Free `victims` (each marked `.evicting`, nobody holding it) on this thread, each through the one teardown.
 fn evictResident(sch: *Scheduler, victims: []const *LoadedModel) void {
     for (victims) |victim| {
-        const victim_bytes = victim.bytes_resident; // unloadResident zeroes it
         log.info("[registry] evicting model id={s} ({d:.2} GB resident)\n", .{
             victim.id,
-            @as(f64, @floatFromInt(victim_bytes)) / 1_073_741_824.0,
+            @as(f64, @floatFromInt(victim.bytes_resident)) / 1_073_741_824.0,
         });
-        moveHotCacheViewOff(sch, victim);
-        warm_requests.forget(sch, victim);
-        victim.unloadResident();
-        sch.registry.mutex.lockUncancelable(sch.io);
-        sch.registry.accountEvictedLocked(victim_bytes);
-        sch.registry.finalizeEvictionLocked(victim);
-        sch.registry.mutex.unlock(sch.io);
+        teardown(sch, victim);
     }
-    // unloadResident freed the victims into MLX's allocator cache — clear it
-    // BEFORE the load: its preflight reads OS-level availability, and the
-    // parked pool would make it refuse a load that fits.
-    _ = mlx.mlx_clear_cache();
 }
 
-/// Unloads idle models, oldest first, when that lets a load of `weights` fit in RAM: as few as fit
-/// it, none when it already fits or when even all of them cannot (`planRamEvictionsLocked`). Runs
-/// past `--skip-mem-preflight` too: an idle model reloads, an overcommitted Mac kills the server.
-pub fn makeRoomInRam(sch: *Scheduler, keep_id: []const u8, weights: u64) void {
-    const room = loadRamRoom() orelse return;
-    const need = loadRequirementBytes(weights);
-    var victims: [16]*LoadedModel = undefined;
+/// The one teardown of a loaded model, for an unload, an eviction and the reserve's give-back alike (OL4). `entry` is
+/// `.evicting` and no request holds it. In order: its warm-up and the hot-cache view go; every lease drains (a slot
+/// leases its model for its life, so the cleanup drain runs the model's finished slots first, OL3); its MLX state is
+/// freed and MLX's pool cleared; the scheduler's borrowed views of it are cleared; its accounts close (what they
+/// still hold moves to unscoped, where it counts and raises the alarm); the registry marks it unloaded.
+pub fn teardown(sch: *Scheduler, entry: *LoadedModel) void {
+    const bytes = entry.bytes_resident; // unloadResident zeroes it
+    moveHotCacheViewOff(sch, entry);
+    warm_requests.forget(sch, entry);
+    var drains: u32 = 0;
+    while (models.leases(sch, entry) > 0 and drains < 64) : (drains += 1) {
+        if (@import("loop.zig").drainCleanup(sch) == 0) break;
+    }
+    const left = models.leases(sch, entry);
+    if (left > 0) log.err("[registry] model id={s} unloads with {d} lease(s) still running on it\n", .{ entry.id, left });
+    const encoder_cache: u64 = if (entry.vision_encoder) |ve| ve.cache_account else 0;
+    entry.unloadResident();
+    models.closeAccount(sch, encoder_cache);
+    models.closeAccount(sch, entry.foreign_account);
+    entry.foreign_account = 0;
+    // unloadResident freed the arrays into MLX's allocator cache: clear it so the memory goes back to the OS, and so
+    // a load's preflight (OS-level availability) does not refuse what fits.
+    _ = mlx.mlx_clear_cache();
+    // No borrowed view may outlive the entry (an LLM unload and an eviction alike).
+    if (sch.current_model == entry) {
+        sch.current_model = null;
+        sch.xfm = null;
+        sch.weights = null;
+        sch.vision_encoder = null;
+        sch.drafter = null;
+        sch.dflash = null;
+        if (scheduler_mod.hot_cache_budget_invalidate) |f| f();
+    }
+    models.dropStanding(sch, entry);
+    reserve_live.closeModel(sch, entry);
+    publishHotCacheResidency(sch);
     sch.registry.mutex.lockUncancelable(sch.io);
-    const n = sch.registry.planRamEvictionsLocked(keep_id, &victims, room, need);
+    sch.registry.accountEvictedLocked(bytes);
+    sch.registry.finalizeEvictionLocked(entry);
+    sch.registry.mutex.unlock(sch.io);
+    // Shrink `fit` capacity back to the surviving live set.
+    logWiredPolicy(mlx.applyWiredPolicy());
+}
+
+/// What unloading `victim` gives back for a load: the bytes its model account holds (from `held`, read before the
+/// registry's lock) and its hot cache's entries; its resident bill before the reserve has an account for it.
+fn victimBytes(held: *const models.HeldTable, victim: *const LoadedModel) u64 {
+    const h = held.of(victim);
+    const hc: u64 = if (victim.prefix_cache) |c| c.residentBytes() else 0;
+    return (if (h > 0) h else victim.bytes_resident) +| hc;
+}
+
+/// Unloads idle models, oldest first, when that lets a load needing `need` bytes (its one figure, `models.loadFigure`)
+/// fit in RAM: as few as fit it, none when it already fits or when even all of them cannot
+/// (`planRamEvictionsLocked`). A victim frees what its accounts hold (LJ06). Runs past `--skip-mem-preflight` too: an
+/// idle model reloads, an overcommitted Mac kills the server.
+pub fn makeRoomInRam(sch: *Scheduler, keep_id: []const u8, need: u64) void {
+    const room = loadRamRoom() orelse return;
+    var victims: [16]*LoadedModel = undefined;
+    const held = models.heldTable(sch);
+    const Credit = struct {
+        held: *const models.HeldTable,
+        pub fn of(c: @This(), v: *const LoadedModel) u64 {
+            return victimBytes(c.held, v);
+        }
+    };
+    sch.registry.mutex.lockUncancelable(sch.io);
+    const n = sch.registry.planRamEvictionsLocked(keep_id, &victims, room, need, Credit{ .held = &held });
     sch.registry.mutex.unlock(sch.io);
     if (n == 0) return;
     log.info("[registry] {s} needs ~{d:.1} GB beside {d:.1} GB of free RAM: unloading {d} idle model(s)\n", .{
@@ -93,11 +141,25 @@ pub fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) void {
     // A Neural Engine build runs on its own thread while the GPU keeps serving; an engine plugin's model is its own.
     if (req.gguf == null and !req.ane_declined and aneWanted(req.config, req.ane) and !@import("../../../host/plugins/loader.zig").engineServes(req.model_dir)) {
         req.entry.load_progress.start(io_util.nowMsMonotonic(sch.io));
-        if (engines_load.aneAdmit(sch, req)) {
-            _ = sch.ane_builds.fetchAdd(1, .acq_rel);
-            const t = std.Thread.spawn(.{}, aneBuildThread, .{ sch, req }) catch return aneBuildThread(sch, req);
-            t.detach();
-            return;
+        switch (engines_load.aneAdmitParked(sch, req)) {
+            .started => {
+                _ = sch.ane_builds.fetchAdd(1, .acq_rel);
+                const t = std.Thread.spawn(.{}, aneBuildThread, .{ sch, req }) catch return aneBuildThread(sch, req);
+                t.detach();
+                return;
+            },
+            // Its copies' claim waits: the request goes back to the head of the load queue, parked until the grant.
+            .waiting => {
+                sch.queue_mu.lockUncancelable(sch.io);
+                const queued = sch.load_queue.insert(sch.allocator, 0, req);
+                sch.queue_mu.unlock(sch.io);
+                queued catch |e| {
+                    models.aneBuilt(sch, req.entry, null);
+                    return failLoadRequest(sch, req, e);
+                };
+                return;
+            },
+            .refused => {},
         }
         req.ane_declined = true;
     }
@@ -135,7 +197,12 @@ pub fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) void {
 /// for the GPU when the build declines. Never calls MLX.
 fn aneBuildThread(sch: *Scheduler, req: *LoadRequest) void {
     defer _ = sch.ane_builds.fetchSub(1, .acq_rel);
-    const built = engines_load.aneOpen(sch, req) catch |err| return failLoadRequest(sch, req, err);
+    const built = engines_load.aneOpen(sch, req) catch |err| {
+        models.aneBuilt(sch, req.entry, null);
+        return failLoadRequest(sch, req, err);
+    };
+    // The build's copies are the model's foreign bytes now, or its claim goes back.
+    models.aneBuilt(sch, req.entry, if (built) engines_load.aneBytes(sch.allocator, req.model_dir, req.ane_slots) else null);
     if (built) return readyLoadRequest(sch, req);
     req.ane_declined = true;
     sch.queue_mu.lockUncancelable(sch.io);
@@ -204,40 +271,11 @@ fn finishLoadRequest(sch: *Scheduler, req: *LoadRequest, err_name: ?[]const u8) 
 /// drained its refcount in `unloadModel`.
 pub fn runUnloadRequest(sch: *Scheduler, req: *UnloadRequest) void {
     const entry = req.entry;
-    const bytes = entry.bytes_resident; // unloadResident zeroes it
     log.info("[registry] unloading model id={s} ({d:.2} GB resident)\n", .{
         entry.id,
-        @as(f64, @floatFromInt(bytes)) / 1_073_741_824.0,
+        @as(f64, @floatFromInt(entry.bytes_resident)) / 1_073_741_824.0,
     });
-    moveHotCacheViewOff(sch, entry);
-    warm_requests.forget(sch, entry);
-    entry.unloadResident();
-    // unloadResident freed the arrays into MLX's allocator cache — clear it
-    // so the unload actually returns the memory to the OS (the whole point
-    // of the load→generate→unload flow).
-    _ = mlx.mlx_clear_cache();
-    // Drop any borrowed views that pointed at this entry so post-unload reads
-    // don't dangle (gen entries leave xfm null already, but an LLM unload
-    // must clear them).
-    if (sch.current_model == entry) {
-        sch.current_model = null;
-        sch.xfm = null;
-        sch.weights = null;
-        sch.vision_encoder = null;
-        sch.drafter = null;
-        sch.dflash = null;
-        if (scheduler_mod.hot_cache_budget_invalidate) |f| f();
-    }
-    publishHotCacheResidency(sch);
-    sch.registry.mutex.lockUncancelable(sch.io);
-    sch.registry.accountEvictedLocked(bytes);
-    sch.registry.finalizeEvictionLocked(entry);
-    sch.registry.mutex.unlock(sch.io);
-
-    // Shrink `fit` capacity back to the surviving live set — leaving the
-    // freed model's headroom in place is exactly the per-transient-commit
-    // configuration the policy exists to avoid.
-    logWiredPolicy(mlx.applyWiredPolicy());
+    teardown(sch, entry);
 
     req.done_mu.lockUncancelable(sch.io);
     req.done = true;
