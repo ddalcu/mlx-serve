@@ -1627,7 +1627,7 @@ const split_soft = attn.Soft{ .base2 = true, .p_unit = 0x1p-11, .p_abs = 0x1p-25
 const HALF_SUB = 0x1p-25;
 const half_sub_row: [SD]f64 = @splat(HALF_SUB);
 
-const split_launch = metal.Launch{ .name = "msv_inkling2_relsplit", .inputs = &.{ "q", "k", "v", "kb", "vb", "rel", "sinks", "sizes", "scale" }, .outputs = &.{ "PART", "ML" }, .source = source("plugins/inkling2/kernels/relsplit.metal"), .contiguous = false, .tg_bytes = 2 * (SD * (SBK + 8) + SBK * (SD + 8)), .m1 = 1024, .m2 = 1024 };
+const split_launch = metal.Launch{ .name = "msv_inkling2_relsplit", .inputs = &.{ "q", "k", "v", "kb", "vb", "rel", "sinks", "sizes", "scale" }, .outputs = &.{ "PART", "ML" }, .source = source("plugins/inkling2/kernels/relsplit.metal"), .contiguous = false, .tg_bytes = 2 * (SD * (SBK + 8) + SBK * (SD + 8)), .m1 = 576, .m2 = 576 };
 
 /// The split read's splits of a few rows behind a cache: rows = KV heads, n = rows read, k = keys; `window` 0 on a
 /// global layer. `own`: the rows' keys and values are a second source behind the cache's (a verify's open read).
@@ -2841,8 +2841,8 @@ const slots_launch = metal.Launch{
     .contiguous = false,
     // sm, sl [NSG][G] and so [NSG][G][D] f32 at 8 groups of 3 heads.
     .tg_bytes = 4 * (2 * 8 * SG + 8 * SG * SD),
-    .m1 = 1024,
-    .m2 = 1024,
+    .m1 = 832,
+    .m2 = 832,
 };
 /// The KV heads, the kernel's keys a threadgroup and SIMD groups.
 const SHKV = 8;
