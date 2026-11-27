@@ -2280,7 +2280,6 @@ const RelNax = struct {
         g.int("WINDOW", @as(c_int, @intCast(self.window)));
         g.flag("ALIGN_Q", shape.n % NBQ == 0);
         g.flag("ALIGN_K", shape.k % NBK == 0);
-        g.flag("BIA", true);
         g.int("RP", @as(c_int, NRP));
         g.int("PADL", @as(c_int, kernels.relp_before));
         return g;
@@ -2434,6 +2433,8 @@ const RelNax = struct {
     fn wrapper(self: *Self) ![]const u8 {
         const ov = @import("../../env.zig").override(.MLX_SERVE_INKLING2_NAX_PREFILL, "1");
         defer ov.restore();
+        const ob = @import("../../env.zig").override(.MLX_SERVE_INKLING2_BIAS_IN_ATTN, "1");
+        defer ob.restore();
         var g = ops.Graph.init(self.rig.a, self.rig.stream());
         defer g.deinit();
         const x = self.args;

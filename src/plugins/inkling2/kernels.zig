@@ -1009,25 +1009,23 @@ pub fn relative(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: Array, r
 /// `[1, S, H * hd]` directly (fused into `relattn.metal` on non-NAX GPUs, or via `gated` on NAX / small-row paths).
 pub fn relativeWith(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: Array, rel_states: Array, sinks: Array, k: Array, v: Array, offset: c_int, flash: bool, out_gate: ?Array) !Array {
     const s = ops.shape(q_rows)[1];
-    // `MLX_SERVE_INKLING2_NAX_PREFILL` (default on): `relative_attention_nax.metal`'s read (=0: main's
-    // `relattn_nax.metal`). A prompt that read cannot take (not bf16 at head dim 128, or no tensor units) gets main's.
-    const tiles = lever(.MLX_SERVE_INKLING2_NAX_PREFILL) and nax.verifyQmmNaxAvailable() and
-        ops.dtype(q_rows) == .bfloat16 and ops.dtype(k) == .bfloat16 and ops.dtype(v) == .bfloat16 and cfg.head_dim == 128;
-    if (!tiles and s > small_rows) if (try relativeNax(g, L, cfg, q_rows, rel_states, sinks, k, v, offset)) |o| {
-        return if (out_gate) |gt| gated(g, o, gt, s) else o;
-    };
     const dt = ops.dtype(q_rows);
     const hd: c_int = @intCast(cfg.head_dim);
     if (ops.dtype(k) != dt or ops.dtype(v) != dt or @rem(hd, 8) != 0) return error.Inkling2StepDtype;
     const heads: c_int = @intCast(cfg.num_attention_heads);
     const keys = ops.shape(k)[2];
-    // `MLX_SERVE_INKLING2_BIAS_IN_ATTN` (default on; acts under NAX_PREFILL): that read makes its bias from the states.
-    if (tiles and (s > small_rows or flash) and lever(.MLX_SERVE_INKLING2_BIAS_IN_ATTN)) {
+    // `MLX_SERVE_INKLING2_NAX_PREFILL` with `MLX_SERVE_INKLING2_BIAS_IN_ATTN` (both default on):
+    // `relative_attention_nax.metal`'s read, its bias made in f32 inside it. Either at 0, or a prompt it does not take
+    // (`relnaxTakes`), reads main's `relattn_nax.metal` below: the one fallback.
+    if ((s > small_rows or flash) and relnaxTakes(dt, ops.dtype(k), ops.dtype(v), ops.dtype(rel_states), hd, @intCast(cfg.d_rel))) {
         const st = try readStates(g, L, cfg, q_rows, rel_states, sinks, offset);
         const win: c_int = if (L.global) 0 else @intCast(cfg.sliding_window);
         const sc = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
         if (try relativeNaxStates(g, heads, @intCast(cfg.num_key_value_heads), st.q, k, v, st.states, try relPad(g, L, dt), st.sinks, win, s, keys, ops.shape(L.rel_proj)[1], sc)) |o| return if (out_gate) |gt| gated(g, o, gt, s) else o;
     }
+    if (s > small_rows) if (try relativeNax(g, L, cfg, q_rows, rel_states, sinks, k, v, offset)) |o| {
+        return if (out_gate) |gt| gated(g, o, gt, s) else o;
+    };
     const in = try readInputs(g, L, cfg, q_rows, rel_states, sinks, offset);
     const q = in.q;
     const bias = in.bias;
@@ -1040,7 +1038,6 @@ pub fn relativeWith(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: Arra
         const out = try g.transpose(read, &.{ 0, 2, 1, 3 });
         return if (out_gate) |gt| gated(g, out, gt, s) else out;
     }
-    if (tiles) if (try relativeNaxTiles(g, heads, @intCast(cfg.num_key_value_heads), q, k, v, bias, sink_rows, window, s, keys, ops.shape(L.rel_proj)[1], scale)) |o| return if (out_gate) |gt| gated(g, o, gt, s) else o;
     const fused_gate = out_gate != null;
     const wide = s >= 4096;
     const bq: c_int = if (wide) 64 else 32;
@@ -1062,18 +1059,30 @@ pub fn relativeWith(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: Arra
 /// of 4 SIMD groups, keys 32 at a time.
 pub var relnax_kernel: Kernel = .{ .name = "msv_inkling2_relnax", .ins = &.{ "q", "k", "v", "rel", "sinks", "key_start", "sizes", "scale", "relp" }, .outs = &.{"out"}, .source = kernelSource("plugins/inkling2/kernels/relative_attention_nax.metal"), .header = kernelSource("kernels/attention/nax_tiles.metal") ++ kernelSource("kernels/attention/nax_attention.metal"), .contiguous = false };
 
-/// A prompt's flash read (`relative`'s arguments) on the tensor units (`MLX_SERVE_INKLING2_NAX_PREFILL`, default on),
-/// or null (switched off, no tensor units, not bf16 at head dim 128).
-pub fn relativeNaxTiles(g: *Graph, heads: c_int, kv_heads: c_int, q: Array, k: Array, v: Array, bias: Array, sinks: Array, window: c_int, s: c_int, keys: c_int, r: c_int, scale: f32) !?Array {
-    // The unread `relp` slot: 16 elements, so MLX binds it in `device` as the source declares.
-    return relnaxLaunch(g, heads, kv_heads, q, k, v, bias, try g.zeros(&.{16}, .bfloat16), false, sinks, window, s, keys, r, scale);
+/// Whether `relative_attention_nax.metal` reads a prompt of these dtypes and widths: `MLX_SERVE_INKLING2_NAX_PREFILL`
+/// and `MLX_SERVE_INKLING2_BIAS_IN_ATTN` on, tensor units, bf16 q, k, v and relative states at head dim 128 with 16
+/// relative dims. The read asks it too; every prompt it does not take reads main's `relattn_nax.metal`.
+pub fn relnaxTakes(q: Dtype, k: Dtype, v: Dtype, states: Dtype, hd: c_int, d_rel: c_int) bool {
+    return lever(.MLX_SERVE_INKLING2_NAX_PREFILL) and lever(.MLX_SERVE_INKLING2_BIAS_IN_ATTN) and nax.verifyQmmNaxAvailable() and
+        q == .bfloat16 and k == .bfloat16 and v == .bfloat16 and states == .bfloat16 and hd == 128 and d_rel == 16;
 }
 
-/// `relativeNaxTiles` with the bias made inside the read (`MLX_SERVE_INKLING2_BIAS_IN_ATTN`): `states` the rows' clipped
-/// relative states `[1, S, H, 16]`, `relp` the projection padded by `relPad`.
+/// A prompt's flash read (`relative`'s arguments) on the tensor units, its bias made inside the read in f32: `states`
+/// the rows' clipped relative states `[1, S, H, 16]`, `relp` the projection padded by `relPad`. Null where `relnaxTakes`
+/// does not take it.
 pub fn relativeNaxStates(g: *Graph, heads: c_int, kv_heads: c_int, q: Array, k: Array, v: Array, states: Array, relp: Array, sinks: Array, window: c_int, s: c_int, keys: c_int, r: c_int, scale: f32) !?Array {
-    if (ops.dtype(states) != .bfloat16 or ops.shape(states)[3] != 16 or ops.dtype(relp) != .bfloat16) return null;
-    return relnaxLaunch(g, heads, kv_heads, q, k, v, try g.contiguous(states), relp, true, sinks, window, s, keys, r, scale);
+    if (!relnaxTakes(ops.dtype(q), ops.dtype(k), ops.dtype(v), ops.dtype(states), ops.shape(q)[3], ops.shape(states)[3]) or ops.dtype(relp) != .bfloat16 or s < 2) return null;
+    engaged(.MLX_SERVE_INKLING2_NAX_PREFILL);
+    const o = try launchGrid(g, &relnax_kernel, &.{
+        q, k, v, try g.contiguous(states), try g.contiguous(sinks), try g.zeros(&.{1}, .int32), try g.fromSlice(i32, &.{ s, keys }, &.{2}), try g.scalar(scale, .float32), relp,
+    }, 1, .{.{ .shape = &.{ 1, s, heads, 128 }, .dtype = .bfloat16 }}, .{ @divTrunc(s + 63, 64) * 128, heads, 1 }, .{ 128, 1, 1 }, &.{
+        .{ "T", .{ .dtype = .bfloat16 } },             .{ "D", .{ .int = 128 } },
+        .{ "HQ", .{ .int = heads } },                  .{ "HKV", .{ .int = kv_heads } },
+        .{ "R", .{ .int = r } },                       .{ "WINDOW", .{ .int = window } },
+        .{ "ALIGN_Q", .{ .flag = @rem(s, 64) == 0 } }, .{ "ALIGN_K", .{ .flag = @rem(keys, 32) == 0 } },
+        .{ "RP", .{ .int = ops.shape(relp)[1] } },     .{ "PADL", .{ .int = relp_before } },
+    });
+    return o[0];
 }
 
 /// Zero columns `relPad` puts before a projection's distance 0 and after its last (the read's blocks reach 94 before
@@ -1085,23 +1094,6 @@ const relp_after = 64;
 pub fn relPad(g: *Graph, L: *const Layer, dt: Dtype) !Array {
     const sh = ops.shape(L.rel_proj);
     return g.contiguous(try g.concat(&.{ try g.zeros(&.{ sh[0], relp_before }, dt), try g.astype(L.rel_proj, dt), try g.zeros(&.{ sh[0], relp_after }, dt) }, 1));
-}
-
-fn relnaxLaunch(g: *Graph, heads: c_int, kv_heads: c_int, q: Array, k: Array, v: Array, rel_in: Array, relp: Array, bia: bool, sinks: Array, window: c_int, s: c_int, keys: c_int, r: c_int, scale: f32) !?Array {
-    if (!lever(.MLX_SERVE_INKLING2_NAX_PREFILL) or !nax.verifyQmmNaxAvailable()) return null;
-    if (ops.dtype(q) != .bfloat16 or ops.dtype(k) != .bfloat16 or ops.dtype(v) != .bfloat16 or ops.shape(q)[3] != 128 or s < 2) return null;
-    engaged(.MLX_SERVE_INKLING2_NAX_PREFILL);
-    const o = try launchGrid(g, &relnax_kernel, &.{
-        q, k, v, try g.contiguous(rel_in), try g.contiguous(sinks), try g.zeros(&.{1}, .int32), try g.fromSlice(i32, &.{ s, keys }, &.{2}), try g.scalar(scale, .float32), relp,
-    }, 1, .{.{ .shape = &.{ 1, s, heads, 128 }, .dtype = .bfloat16 }}, .{ @divTrunc(s + 63, 64) * 128, heads, 1 }, .{ 128, 1, 1 }, &.{
-        .{ "T", .{ .dtype = .bfloat16 } },             .{ "D", .{ .int = 128 } },
-        .{ "HQ", .{ .int = heads } },                  .{ "HKV", .{ .int = kv_heads } },
-        .{ "R", .{ .int = r } },                       .{ "WINDOW", .{ .int = window } },
-        .{ "ALIGN_Q", .{ .flag = @rem(s, 64) == 0 } }, .{ "ALIGN_K", .{ .flag = @rem(keys, 32) == 0 } },
-        .{ "BIA", .{ .flag = bia } },                  .{ "RP", .{ .int = if (bia) ops.shape(relp)[1] else 0 } },
-        .{ "PADL", .{ .int = relp_before } },
-    });
-    return o[0];
 }
 
 fn relProjT(g: *Graph, L: *const Layer, dt: Dtype) !Array {

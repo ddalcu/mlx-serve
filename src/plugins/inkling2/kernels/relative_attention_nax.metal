@@ -36,7 +36,6 @@ const short sn = coord.x;
 
 // This thread's two rows: each online softmax starts from its sink logit (rows past L from 0).
 int rows[kRowsPT];
-const device T* brow[kRowsPT];
 metal::vec<float, kRowsPT> max_score;
 metal::vec<float, kRowsPT> sum_score;
 OMLX_NAX_UNROLL
@@ -45,7 +44,6 @@ for (short i = 0; i < kRowsPT; ++i) {
   const bool ok = rows[i] < L;
   max_score[i] = ok ? sinks[rows[i] * HQ + head] * LOG2E : 0.0f;
   sum_score[i] = 1.0f;
-  brow[i] = rel + (int64_t(ok ? rows[i] : 0) * HQ + head) * R;
 }
 
 const int off = S - L;
@@ -65,16 +63,16 @@ const float scale2 = scale * LOG2E;
 K += int64_t(kb_lo) * BK * kld;
 V += int64_t(kb_lo) * BK * vld;
 
-// BIA (BIAS_IN_ATTN): `rel` is the rows' clipped relative states [S, HQ, 16] (T) and `relp` the bias projection
+// `rel` is the rows' clipped relative states [S, HQ, 16] (T) and `relp` the bias projection
 // [16, RP] (T) with PADL zero columns before distance 0 and zeros past R. For each 16-row, 32-key block the bias at
 // the block's 47 distances is one product on the tensor units, states [16 x 16] times relp's 64 columns from the
 // block's least distance, in f32 (no bf16 rounding of the bias), staged in threadgroup memory for the scores.
 constexpr int MLD = 49;
 constexpr short kFR = stile_t::kFragThrRows;
-threadgroup float Mtg[BIA ? 4 * kU * MLD : 1];
-threadgroup float* msg = Mtg + (BIA ? int(simdgroup_index_in_threadgroup) * kU * MLD : 0);
+threadgroup float Mtg[4 * kU * MLD];
+threadgroup float* msg = Mtg + int(simdgroup_index_in_threadgroup) * kU * MLD;
 omlx_nax::NAXTile<T, 1, 1> Rtile;
-if (BIA) {
+{
   const device T* rs = rel + (int64_t(q0 + tm) * HQ + head) * 16;
   if (!ALIGN_Q && lim_rows_q < kU) {
     Rtile.load_rows(rs, HQ * 16, short(max(lim_rows_q, 0)));
@@ -124,9 +122,9 @@ for (int kb = kb_lo; kb < kb_hi; kb++) {
       Stile.elems()[i] *= scale2;
     }
   } else {
-    // BIA: the block's least distance; past R every bias is zero (a last block's ragged keys or rows).
+    // The block's least distance; past R every bias is zero (a last block's ragged keys or rows).
     const int dbase = off + srow_lo - c_lo - (BK - 1);
-    const bool near = BIA && dbase < R;
+    const bool near = dbase < R;
     if (near) {
       omlx_nax::NAXTile<float, 1, 2> M0, M1;
       M0.clear();
@@ -160,27 +158,12 @@ for (int kb = kb_lo; kb < kb_hi; kb++) {
       for (short ii = 0; ii < stile_t::kFragThrRows; ii++) {
         const int r = rows[ii];
         const int c0 = c_lo + ik * kU + sn;
-        // The 4 columns' distances d0 - jj are 4 consecutive bias entries: one packed load of their bf16 bits when all
-        // are below R.
+        // The 4 columns' distances d0 - jj: their bias from the block's staged rows (zero past R).
         const int d0 = off + r - c0;
         float b[4];
-        if (BIA) {
-          OMLX_NAX_UNROLL
-          for (short jj = 0; jj < 4; jj++) {
-            b[jj] = near ? msg[(sm + ii * 8) * MLD + (sm + ii * 8) - (ik * kU + sn + jj) + (BK - 1)] : 0.0f;
-          }
-        } else if (d0 >= 3 && d0 < R) {
-          const packed_ushort4 u = *(const device packed_ushort4*)((const device ushort*)brow[ii] + d0 - 3);
-          OMLX_NAX_UNROLL
-          for (short jj = 0; jj < 4; jj++) {
-            b[jj] = as_type<float>(uint(u[3 - jj]) << 16);
-          }
-        } else {
-          OMLX_NAX_UNROLL
-          for (short jj = 0; jj < 4; jj++) {
-            const int d = d0 - jj;
-            b[jj] = d >= 0 && d < R ? float(brow[ii][d]) : 0.0f;
-          }
+        OMLX_NAX_UNROLL
+        for (short jj = 0; jj < 4; jj++) {
+          b[jj] = near ? msg[(sm + ii * 8) * MLD + (sm + ii * 8) - (ik * kU + sn + jj) + (BK - 1)] : 0.0f;
         }
         OMLX_NAX_UNROLL
         for (short jj = 0; jj < stile_t::kFragThrCols; jj++) {

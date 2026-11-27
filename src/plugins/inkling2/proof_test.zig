@@ -4926,8 +4926,8 @@ test "inkling2 release: a prompt's norm kernel at one threadgroup a row serves t
     try testing.expectEqual(@as(usize, 0), try releaseLeverDiffers(.MLX_SERVE_INKLING2_STREAM_ROW, .MLX_SERVE_INKLING2_GATE_MM));
 }
 
-// Bar: on the release, BIAS_IN_ATTN (precision-up: the bias in f32 inside the read) keeps a prompt's top token; its
-// logits may move by the bias's bf16 rounding (the count is printed; the float64 distance test is its precision bar).
+// Bar: on the release, NAX_PREFILL with BIAS_IN_ATTN (the bias in f32 inside the read) against BIAS_IN_ATTN=0 (main's
+// relattn_nax) runs; the logits that move are counted and printed (the float64 distance test is its precision bar).
 test "inkling2 release: a prompt's reads with the in-read bias keep the top token" {
     _ = try releaseLeverDiffers(.MLX_SERVE_INKLING2_BIAS_IN_ATTN, .MLX_SERVE_INKLING2_NAX_PREFILL);
 }
@@ -5078,9 +5078,10 @@ test "inkling2 kernels: a prompt's message gates on the matrix units are the f32
     }
 }
 
-// Bar: the tensor-unit flash read (`NAX_PREFILL`) against the mask kernel with MLX's attention on the same rows at the
-// release's head dim 128 and 8 heads over 2 KV heads, global and banded, from the start and behind earlier keys, for
-// row counts on and off its 64-row tiles: 5e-2 of unit-RMS bf16 values.
+// Bar: the tensor-unit flash read (`NAX_PREFILL`, its bias made from the states inside it) against the mask kernel with
+// MLX's attention over the projected bias on the same rows at the release's head dim 128 and 8 heads over 2 KV heads,
+// global and banded, from the start and behind earlier keys, for row counts on and off its 64-row tiles: 5e-2 of
+// unit-RMS bf16 values.
 test "inkling2 kernels: the tensor-unit flash read is the masked chain's" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
@@ -5088,6 +5089,8 @@ test "inkling2 kernels: the tensor-unit flash read is the masked chain's" {
     fx_stream = mlx.gpuStream();
     const ov = @import("../../env.zig").override(.MLX_SERVE_INKLING2_NAX_PREFILL, "1");
     defer ov.restore();
+    const ob = @import("../../env.zig").override(.MLX_SERVE_INKLING2_BIAS_IN_ATTN, "1");
+    defer ob.restore();
     const R = 16;
     const scale = 1.0 / @sqrt(128.0);
     var seed: u64 = 13000;
@@ -5098,76 +5101,18 @@ test "inkling2 kernels: the tensor-unit flash read is the masked chain's" {
         const total = offset + rows;
         const keys = if (window == 0) total else @min(total, window + rows - 1);
         const q = try g.transpose(try randomRow(&g, a, seed, &.{ 1, rows, 8, 128 }, 0.6, .bfloat16), &.{ 0, 2, 1, 3 });
-        const bias = try randomRow(&g, a, seed + 1, &.{ 1, rows, 8, R }, 0.5, .bfloat16);
+        const st = try randomRow(&g, a, seed + 1, &.{ 1, rows, 8, 16 }, 0.5, .bfloat16);
+        const proj = try randomRow(&g, a, seed + 5, &.{ 16, R }, 0.25, .bfloat16);
+        const bias = try g.matmul(st, proj);
+        const relp = try g.contiguous(try g.concat(&.{ try g.zeros(&.{ 16, kernels.relp_before }, .bfloat16), proj, try g.zeros(&.{ 16, 64 }, .bfloat16) }, 1));
         const sinks = try g.astype(try randomRow(&g, a, seed + 2, &.{ 1, rows, 8 }, 1.0, .float32), .float32);
         const k = try randomRow(&g, a, seed + 3, &.{ 1, 2, keys, 128 }, 0.6, .bfloat16);
         const v = try randomRow(&g, a, seed + 4, &.{ 1, 2, keys, 128 }, 1.0, .bfloat16);
         const zero = try g.zeros(&.{ 1, 2, 1, 128 }, .bfloat16);
         const read = try g.sdpa(q, try g.concat(&.{ k, zero }, 2), try g.concat(&.{ v, zero }, 2), scale, .{ .array = try kernels.relMask(&g, bias, sinks, keys, window, true) });
         const want = try g.contiguous(try g.transpose(read, &.{ 0, 2, 1, 3 }));
-        const got = (try kernels.relativeNaxTiles(&g, 8, 2, q, k, v, bias, sinks, window, rows, keys, R, scale)) orelse return error.TestUnexpectedResult;
+        const got = (try kernels.relativeNaxStates(&g, 8, 2, q, k, v, st, relp, sinks, window, rows, keys, R, scale)) orelse return error.TestUnexpectedResult;
         try expectClose(try g.contiguous(got), want, 5e-2, "tensor-unit flash read");
-    };
-}
-
-// Bar: BIAS_IN_ATTN (the bias made inside the tensor-unit read, in f32 from the bf16 states and projection) is no
-// farther from the float64 read than the served read (the bias projected by MLX's matmul and rounded to bf16), in l2
-// and in max, at the release's shapes (24 heads over 8, R 1,024, a sliding window of 1,024 and a global read, aligned
-// and ragged rows behind 1,100 keys); a planted control (the served read on states one part in 64 off) is farther.
-test "inkling2 kernels: the read's in-read bias is no farther from float64 than the projected bias" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
-    const a = testing.allocator;
-    fx_stream = mlx.gpuStream();
-    const ov = @import("../../env.zig").override(.MLX_SERVE_INKLING2_NAX_PREFILL, "1");
-    defer ov.restore();
-    const H = 24;
-    const HKV = 8;
-    const R = 1024;
-    const scale = 1.0 / @sqrt(128.0);
-    var seed: u64 = 17000;
-    for ([_]c_int{ 1024, 0 }) |window| for ([_]c_int{ 128, 100 }) |rows| {
-        var g = ops.Graph.init(a, fx_stream);
-        defer g.deinit();
-        seed += 10;
-        const offset: c_int = 1100;
-        const keys = if (window == 0) offset + rows else @min(offset + rows, window + rows - 1);
-        const q_rows = try randomRow(&g, a, seed, &.{ 1, rows, H, 128 }, 0.6, .bfloat16);
-        const q = try g.transpose(q_rows, &.{ 0, 2, 1, 3 });
-        const st = try randomRow(&g, a, seed + 1, &.{ 1, rows, H, 16 }, 2.0, .bfloat16);
-        const proj = try randomRow(&g, a, seed + 5, &.{ 16, R }, 1.0, .bfloat16);
-        const sinks = try randomRow(&g, a, seed + 2, &.{ 1, rows, H }, 1.0, .float32);
-        const k = try randomRow(&g, a, seed + 3, &.{ 1, HKV, keys, 128 }, 0.6, .bfloat16);
-        const v = try randomRow(&g, a, seed + 4, &.{ 1, HKV, keys, 128 }, 1.0, .bfloat16);
-        const served = (try kernels.relativeNaxTiles(&g, H, HKV, q, k, v, try g.matmul(st, proj), sinks, window, rows, keys, R, scale)) orelse return error.TestUnexpectedResult;
-        const off_st = try g.astype(try g.mul(try g.astype(st, .float32), try g.scalar(1.0 + 1.0 / 64.0, .float32)), .bfloat16);
-        const control = (try kernels.relativeNaxTiles(&g, H, HKV, q, k, v, try g.matmul(off_st, proj), sinks, window, rows, keys, R, scale)) orelse return error.TestUnexpectedResult;
-        const relp = try g.contiguous(try g.concat(&.{ try g.zeros(&.{ 16, kernels.relp_before }, .bfloat16), proj, try g.zeros(&.{ 16, 64 }, .bfloat16) }, 1));
-        const inread = (try kernels.relativeNaxStates(&g, H, HKV, q, k, v, st, relp, sinks, window, rows, keys, R, scale)) orelse return error.TestUnexpectedResult;
-        const hq = try hostValues(a, &g, q_rows);
-        defer a.free(hq);
-        const hk = try hostValues(a, &g, k);
-        defer a.free(hk);
-        const hv = try hostValues(a, &g, v);
-        defer a.free(hv);
-        const hs = try hostValues(a, &g, st);
-        defer a.free(hs);
-        const hp = try hostValues(a, &g, proj);
-        defer a.free(hp);
-        const hsk = try hostValues(a, &g, sinks);
-        defer a.free(hsk);
-        const want = try readF64(a, hq, hk, hv, hs, hp, hsk, @intCast(rows), H, HKV, @intCast(keys), R, @intCast(window), scale);
-        defer a.free(want);
-        var dist: [3][2]f64 = undefined;
-        for ([_]ops.Array{ served, inread, control }, 0..) |x, i| {
-            const hx = try hostValues(a, &g, x);
-            defer a.free(hx);
-            dist[i] = distances(hx, want);
-        }
-        std.debug.print("[inkling2 kernels] in-read bias, window {d}, {d} rows: l2 / max from float64: served {e:.4} / {e:.4}, in-read {e:.4} / {e:.4}, planted control {e:.4} / {e:.4}\n", .{ window, rows, dist[0][0], dist[0][1], dist[1][0], dist[1][1], dist[2][0], dist[2][1] });
-        try testing.expect(dist[1][0] <= dist[0][0] and dist[1][1] <= dist[0][1]);
-        // The planted control fails the same bar.
-        try testing.expect(!(dist[2][0] <= dist[0][0] and dist[2][1] <= dist[0][1]));
     };
 }
 
@@ -5659,8 +5604,7 @@ fn joinDistances(x: [2]f64, y: [2]f64) [2]f64 {
 // Bar: NAX_PREFILL's read as served (its in-read bias) is no farther from the float64 read than main's relattn_nax read,
 // in l2 and in max, at the release's shapes (24 heads over 8, R 1,024): sliding 1,024 and global, 100 and 128 rows
 // behind 1,100 keys, and a global read of 128 rows at 16,384 keys (its first and last 16 rows against float64); a
-// planted control (main's read on states one part in 64 off) is farther. The projected bias (BIAS_IN_ATTN=0, rounded to
-// bf16 before the read, where main's is f32) is printed beside them.
+// planted control (main's read on states one part in 64 off) is farther.
 test "inkling2 kernels: the tensor-unit prompt read is no farther from float64 than main's relattn_nax" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
@@ -5668,6 +5612,8 @@ test "inkling2 kernels: the tensor-unit prompt read is no farther from float64 t
     fx_stream = mlx.gpuStream();
     const ov = @import("../../env.zig").override(.MLX_SERVE_INKLING2_NAX_PREFILL, "1");
     defer ov.restore();
+    const ob = @import("../../env.zig").override(.MLX_SERVE_INKLING2_BIAS_IN_ATTN, "1");
+    defer ob.restore();
     const H = 24;
     const HKV = 8;
     const R = 1024;
@@ -5696,7 +5642,6 @@ test "inkling2 kernels: the tensor-unit prompt read is no farther from float64 t
         const old = try kernels.naxRead(&g, q, k, v, try g.contiguous(st), rproj, sinks, c.window);
         const off_st = try g.astype(try g.mul(try g.astype(st, .float32), try g.scalar(1.0 + 1.0 / 64.0, .float32)), .bfloat16);
         const control = try kernels.naxRead(&g, q, k, v, try g.contiguous(off_st), rproj, sinks, c.window);
-        const projected = (try kernels.relativeNaxTiles(&g, H, HKV, q, k, v, try g.matmul(st, proj), sinks, c.window, rows, keys, R, scale)) orelse return error.TestUnexpectedResult;
         const relp = try g.contiguous(try g.concat(&.{ try g.zeros(&.{ 16, kernels.relp_before }, .bfloat16), proj, try g.zeros(&.{ 16, 64 }, .bfloat16) }, 1));
         const inread = (try kernels.relativeNaxStates(&g, H, HKV, q, k, v, st, relp, sinks, c.window, rows, keys, R, scale)) orelse return error.TestUnexpectedResult;
         const hq = try hostValues(a, &g, q_rows);
@@ -5717,15 +5662,15 @@ test "inkling2 kernels: the tensor-unit prompt read is no farther from float64 t
         var want: [2][]f64 = undefined;
         for (&want, spans) |*w, sp| w.* = try readF64Rows(a, hq, hk, hv, hs, hp, hsk, n, H, HKV, @intCast(keys), R, @intCast(c.window), scale, sp[0], sp[1]);
         defer for (want) |w| a.free(w);
-        var dist: [4][2]f64 = undefined;
-        for ([_]ops.Array{ old, inread, projected, control }, 0..) |x, i| {
+        var dist: [3][2]f64 = undefined;
+        for ([_]ops.Array{ old, inread, control }, 0..) |x, i| {
             const hx = try hostValues(a, &g, x);
             defer a.free(hx);
             dist[i] = joinDistances(rowDistances(hx, want[0], spans[0][0], spans[0][1], H), rowDistances(hx, want[1], spans[1][0], spans[1][1], H));
         }
-        std.debug.print("[inkling2 kernels] prompt read, window {d}, {d} rows, {d} keys: l2 / max from float64: main {e:.4} / {e:.4}, in-read {e:.4} / {e:.4}, projected {e:.4} / {e:.4}, planted control {e:.4} / {e:.4}\n", .{ c.window, rows, keys, dist[0][0], dist[0][1], dist[1][0], dist[1][1], dist[2][0], dist[2][1], dist[3][0], dist[3][1] });
+        std.debug.print("[inkling2 kernels] prompt read, window {d}, {d} rows, {d} keys: l2 / max from float64: main {e:.4} / {e:.4}, in-read {e:.4} / {e:.4}, planted control {e:.4} / {e:.4}\n", .{ c.window, rows, keys, dist[0][0], dist[0][1], dist[1][0], dist[1][1], dist[2][0], dist[2][1] });
         try testing.expect(dist[1][0] <= dist[0][0] and dist[1][1] <= dist[0][1]);
-        try testing.expect(!(dist[3][0] <= dist[0][0] and dist[3][1] <= dist[0][1]));
+        try testing.expect(!(dist[2][0] <= dist[0][0] and dist[2][1] <= dist[0][1]));
     }
 }
 
@@ -5832,9 +5777,9 @@ const ChunkView = struct {
 
 // Bar: a prompt chunk's reads through the cache's views (`--kv-quant 8`'s dequantized view, and kv-off's strided view
 // of the cache's buffer) at the release's shapes, sliding 1,024 and global, 100 and 128 rows behind 1,100 keys: on the
-// kv-off view each read (main's relattn_nax, NAX_PREFILL's in-read and projected bias) writes the bytes it writes on
-// contiguous K and V; on the 8-bit view NAX_PREFILL's read as served (in-read bias) is no farther from the float64 read
-// of the view's values than main's read, in l2 and in max (the projected bias printed beside it).
+// kv-off view each read (main's relattn_nax, NAX_PREFILL's) writes the bytes it writes on contiguous K and V; on the
+// 8-bit view NAX_PREFILL's read is no farther from the float64 read of the view's values than main's read, in l2 and
+// in max.
 test "inkling2 kernels: a prompt's reads of an 8-bit cache's view are no farther from float64 than main's read" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
@@ -5842,6 +5787,8 @@ test "inkling2 kernels: a prompt's reads of an 8-bit cache's view are no farther
     fx_stream = mlx.gpuStream();
     const ov = @import("../../env.zig").override(.MLX_SERVE_INKLING2_NAX_PREFILL, "1");
     defer ov.restore();
+    const ob = @import("../../env.zig").override(.MLX_SERVE_INKLING2_BIAS_IN_ATTN, "1");
+    defer ob.restore();
     const H = 24;
     const HKV = 8;
     const R = 1024;
@@ -5861,14 +5808,12 @@ test "inkling2 kernels: a prompt's reads of an 8-bit cache's view are no farther
         const v_all = try randomRow(&g, a, seed + 4, &.{ 1, HKV, total, 128 }, 1.0, .bfloat16);
         const rproj = try g.contiguous(try g.transpose(proj, &.{ 1, 0 }));
         const relp = try g.contiguous(try g.concat(&.{ try g.zeros(&.{ 16, kernels.relp_before }, .bfloat16), proj, try g.zeros(&.{ 16, 64 }, .bfloat16) }, 1));
-        const bias = try g.matmul(st, proj);
         const Reads = struct {
-            fn of(gr: *ops.Graph, qq: ops.Array, kv: [2]ops.Array, s_: ops.Array, rp: ops.Array, rl: ops.Array, b_: ops.Array, sk: ops.Array, w: c_int, n: c_int) ![3]ops.Array {
+            fn of(gr: *ops.Graph, qq: ops.Array, kv: [2]ops.Array, s_: ops.Array, rp: ops.Array, rl: ops.Array, sk: ops.Array, w: c_int, n: c_int) ![2]ops.Array {
                 const keys = ops.shape(kv[0])[2];
                 return .{
                     try kernels.naxRead(gr, qq, kv[0], kv[1], try gr.contiguous(s_), rp, sk, w),
                     (try kernels.relativeNaxStates(gr, H, HKV, qq, kv[0], kv[1], s_, rl, sk, w, n, keys, R, scale)) orelse return error.TestUnexpectedResult,
-                    (try kernels.relativeNaxTiles(gr, H, HKV, qq, kv[0], kv[1], b_, sk, w, n, keys, R, scale)) orelse return error.TestUnexpectedResult,
                 };
             }
         };
@@ -5877,14 +5822,14 @@ test "inkling2 kernels: a prompt's reads of an 8-bit cache's view are no farther
         defer off.deinit();
         const off_kv = try off.read(&g, window, rows);
         const flat = [2]ops.Array{ try g.contiguous(off_kv[0]), try g.contiguous(off_kv[1]) };
-        const on_view = try Reads.of(&g, q, off_kv, st, rproj, relp, bias, sinks, window, rows);
-        const on_flat = try Reads.of(&g, q, flat, st, rproj, relp, bias, sinks, window, rows);
+        const on_view = try Reads.of(&g, q, off_kv, st, rproj, relp, sinks, window, rows);
+        const on_flat = try Reads.of(&g, q, flat, st, rproj, relp, sinks, window, rows);
         for (on_view, on_flat) |x, y| try expectClose(try g.contiguous(x), try g.contiguous(y), 0, "a read of kv-off's view");
         // kv8: the dequantized view.
         var q8 = try ChunkView.init(a, &g, KvQuant.affine(8), k_all, v_all, rows);
         defer q8.deinit();
         const q8_kv = try q8.read(&g, window, rows);
-        const reads = try Reads.of(&g, q, q8_kv, st, rproj, relp, bias, sinks, window, rows);
+        const reads = try Reads.of(&g, q, q8_kv, st, rproj, relp, sinks, window, rows);
         const hq = try hostValues(a, &g, q_rows);
         defer a.free(hq);
         const hk = try hostValues(a, &g, q8_kv[0]);
@@ -5900,13 +5845,71 @@ test "inkling2 kernels: a prompt's reads of an 8-bit cache's view are no farther
         const keys = ops.shape(q8_kv[0])[2];
         const want = try readF64(a, hq, hk, hv, hs, hp, hsk, @intCast(rows), H, HKV, @intCast(keys), R, @intCast(window), scale);
         defer a.free(want);
-        var dist: [3][2]f64 = undefined;
+        var dist: [2][2]f64 = undefined;
         for (reads, 0..) |x, i| {
             const hx = try hostValues(a, &g, x);
             defer a.free(hx);
             dist[i] = distances(hx, want);
         }
-        std.debug.print("[inkling2 kernels] 8-bit KV view, window {d}, {d} rows: l2 / max from float64: main {e:.4} / {e:.4}, in-read {e:.4} / {e:.4}, projected {e:.4} / {e:.4}\n", .{ window, rows, dist[0][0], dist[0][1], dist[1][0], dist[1][1], dist[2][0], dist[2][1] });
+        std.debug.print("[inkling2 kernels] 8-bit KV view, window {d}, {d} rows: l2 / max from float64: main {e:.4} / {e:.4}, in-read {e:.4} / {e:.4}\n", .{ window, rows, dist[0][0], dist[0][1], dist[1][0], dist[1][1] });
         try testing.expect(dist[1][0] <= dist[0][0] and dist[1][1] <= dist[0][1]);
     };
+}
+
+// Bar: on NAX, a prompt's read with NAX_PREFILL on and BIAS_IN_ATTN=0 is main's relattn_nax read (NAX_PREFILL=0), bit
+// for bit, and the tensor-unit read does not engage; with both on it engages (control). The release's shapes: 24 heads
+// over 8 at head dim 128, 16 relative dims, R 1,024, sliding 1,024 and global, 100 rows behind 1,100 keys.
+test "inkling2 kernels: a prompt read with BIAS_IN_ATTN=0 is main's relattn_nax, bit for bit" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const env = @import("../../env.zig");
+    fx_stream = mlx.gpuStream();
+    defer kernels.resetEngaged(.MLX_SERVE_INKLING2_NAX_PREFILL);
+    var cfg = std.mem.zeroes(@import("config.zig").Config);
+    cfg.num_attention_heads = 24;
+    cfg.num_key_value_heads = 8;
+    cfg.head_dim = 128;
+    cfg.d_rel = 16;
+    cfg.sliding_window = 1024;
+    cfg.log_n_floor = 1 << 20;
+    const rows: c_int = 100;
+    const offset: c_int = 1100;
+    var seed: u64 = 23000;
+    for ([_]bool{ false, true }) |global| {
+        var g = ops.Graph.init(a, fx_stream);
+        defer g.deinit();
+        seed += 10;
+        var L: layers.Layer = undefined;
+        L.global = global;
+        L.rel_proj = try randomRow(&g, a, seed, &.{ 16, 1024 }, 1.0, .bfloat16);
+        L.rel_proj_t = .{};
+        const keys = if (global) offset + rows else 1024 + rows - 1;
+        const q = try randomRow(&g, a, seed + 1, &.{ 1, rows, 24, 128 }, 0.6, .bfloat16);
+        const st = try randomRow(&g, a, seed + 2, &.{ 1, rows, 24, 16 }, 2.0, .bfloat16);
+        const sinks = try randomRow(&g, a, seed + 3, &.{ 1, rows, 24 }, 1.0, .float32);
+        const k = try randomRow(&g, a, seed + 4, &.{ 1, 8, keys, 128 }, 0.6, .bfloat16);
+        const v = try randomRow(&g, a, seed + 5, &.{ 1, 8, keys, 128 }, 1.0, .bfloat16);
+        var main_read: ops.Array = undefined;
+        {
+            const o = env.override(.MLX_SERVE_INKLING2_NAX_PREFILL, "0");
+            defer o.restore();
+            main_read = try g.contiguous(try kernels.relativeWith(&g, &L, &cfg, q, st, sinks, k, v, offset, false, null));
+        }
+        const o1 = env.override(.MLX_SERVE_INKLING2_NAX_PREFILL, "1");
+        defer o1.restore();
+        {
+            const o2 = env.override(.MLX_SERVE_INKLING2_BIAS_IN_ATTN, "0");
+            defer o2.restore();
+            kernels.resetEngaged(.MLX_SERVE_INKLING2_NAX_PREFILL);
+            const got = try g.contiguous(try kernels.relativeWith(&g, &L, &cfg, q, st, sinks, k, v, offset, false, null));
+            try expectClose(got, main_read, 0, "BIAS_IN_ATTN=0 against main's read");
+            try testing.expect(!kernels.wasEngaged(.MLX_SERVE_INKLING2_NAX_PREFILL));
+        }
+        const o2 = env.override(.MLX_SERVE_INKLING2_BIAS_IN_ATTN, "1");
+        defer o2.restore();
+        kernels.resetEngaged(.MLX_SERVE_INKLING2_NAX_PREFILL);
+        try ops.evalMany(&.{try kernels.relativeWith(&g, &L, &cfg, q, st, sinks, k, v, offset, false, null)});
+        try testing.expect(kernels.wasEngaged(.MLX_SERVE_INKLING2_NAX_PREFILL));
+    }
 }
