@@ -18,6 +18,7 @@ const row_exact = @import("../../sdk/bases/blocks/row_exact.zig");
 const naxAvailable = @import("../../mlx/device.zig").naxAvailable;
 const qmm_int8 = @import("../../sdk/blocks/qmm/qmm_int8.zig");
 const rht = @import("../../sdk/quant/hadamard/rht.zig");
+const text_lora = @import("../../sdk/weights/text_lora.zig");
 const rope_scaling = @import("../../sdk/config/rope_scaling.zig");
 const scaled = @import("../../sdk/blocks/rope/scaled.zig");
 const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
@@ -131,6 +132,9 @@ pub const Loaded = struct {
     experts: ?streamed.Streamed = null,
     /// The LOSSY `int8_prefill` setting.
     int8_prefill: bool = false,
+    /// The server's text adapter (`--text-lora`), one pair per adapted projection or joined group; the projections
+    /// point into it, so it is allocated once. Its arrays ride `owned`.
+    loras: []text_lora.Pair = &.{},
 
     fn release(m: *Loaded) void {
         lane_qmm.release(@intFromPtr(m));
@@ -145,6 +149,7 @@ pub const Loaded = struct {
         }
         for (m.routes) |*c| compiled.free(c);
         gpa.free(m.routes);
+        gpa.free(m.loras);
         m.angles.deinit();
         gdn.freeConsts(&m.geo);
         m.owned.deinit();
@@ -249,6 +254,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
         }
         d.base.weights = try trunk(Prism, m, &r, c, d.layers);
         try bindRotations(m.rht.?, &d.base.weights, d.layers, r.neg_scale, s);
+        if (text_lora.cli().path) |path| try attachTextLora(m, d.layers, path, s);
     } else {
         m.body = .{ .dense = .{ .base = .{ .weights = undefined, .shared = shared, .a = gpa, .s = s, .placeholders = ctx.parsed.placeholder_ids }, .layers = try gpa.alloc(Dense.Layer, c.num_hidden_layers) } };
         const d = &m.body.dense;
@@ -259,7 +265,116 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
         d.base.weights = try trunk(Dense, m, &r, c, d.layers);
         d.base.row_exact = rowLane(d.layers, &d.base.weights.head);
     }
+    if (text_lora.cli().path != null and !text_lora.cli().attached) {
+        log.err("[text-lora] {s}: only a Prism (prism_hadamard_qwen35) pack takes a text adapter so far\n", .{plugin.name});
+        return error.TextLoraUnsupported;
+    }
     return m;
+}
+
+/// One input dimension a stored projection reads: its sign vector's width, else the packed columns unpacked.
+fn inDim(l: *const Linear) !c_int {
+    if (l.signs.ctx != null) return @intCast(mlx.mlx_array_size(l.signs));
+    if (l.s.ctx == null or l.bits == 0) return error.TextLoraDenseBase;
+    const sh = mlx.getShape(l.w);
+    return @divExact(sh[sh.len - 1] * 32, @as(c_int, @intCast(l.bits)));
+}
+
+/// `--text-lora` over a Prism trunk: every projection the adapter names gets its pair (A rotated into the projection's
+/// basis), each joined group the block-diagonal join of its parts' pairs. A tensor no projection takes, a shape that
+/// does not match, or a module the pack has no projection for is a load failure, never a silently unadapted layer.
+fn attachTextLora(m: *Loaded, layers: []Prism.Layer, path: []const u8, s: mlx.mlx_stream) !void {
+    const tl = text_lora.cli();
+    var ad = try text_lora.Adapter.open(gpa, path);
+    defer ad.close();
+    const reg = m.rht.?;
+    // Up to 9 projections per layer, 2 joined groups.
+    m.loras = try gpa.alloc(text_lora.Pair, layers.len * 11);
+    var n: usize = 0;
+    var rotated_a: usize = 0;
+    var nb: [256]u8 = undefined;
+    for (layers, 0..) |*L, i| {
+        const Named = struct { name: []const u8, l: *Linear };
+        var list: [9]Named = undefined;
+        var k: usize = 0;
+        switch (L.mixer) {
+            .first => |*g| {
+                if (g.combined) return error.TextLoraUnsupported;
+                if (g.qkv.w.ctx == null) return error.TextLoraUnsupported; // q/k/v at separate widths
+                for ([_]Named{ .{ .name = "linear_attn.in_proj_qkv", .l = &g.qkv }, .{ .name = "linear_attn.in_proj_z", .l = &g.z }, .{ .name = "linear_attn.in_proj_a", .l = &g.a }, .{ .name = "linear_attn.in_proj_b", .l = &g.b }, .{ .name = "linear_attn.out_proj", .l = &g.out } }) |x| {
+                    list[k] = x;
+                    k += 1;
+                }
+            },
+            .second => |*a| for ([_]Named{ .{ .name = "self_attn.q_proj", .l = &a.q.lin }, .{ .name = "self_attn.k_proj", .l = &a.k.lin }, .{ .name = "self_attn.v_proj", .l = &a.v.lin }, .{ .name = "self_attn.o_proj", .l = &a.o.lin } }) |x| {
+                list[k] = x;
+                k += 1;
+            },
+        }
+        for ([_]Named{ .{ .name = "mlp.gate_proj", .l = &L.mlp.gate }, .{ .name = "mlp.up_proj", .l = &L.mlp.up }, .{ .name = "mlp.down_proj", .l = &L.mlp.down } }) |x| {
+            list[k] = x;
+            k += 1;
+        }
+        for (list[0..k]) |x| {
+            const module = try std.fmt.bufPrint(&nb, "language_model.model.layers.{d}.{s}", .{ i, x.name });
+            const pair = (try ad.take(module)) orelse continue;
+            defer for (pair) |t| {
+                _ = mlx.mlx_array_free(t);
+            };
+            const ash = mlx.getShape(pair[0]);
+            const bsh = mlx.getShape(pair[1]);
+            const in = try inDim(x.l);
+            const out = mlx.getShape(x.l.w)[0];
+            if (ash.len != 2 or bsh.len != 2 or ash[0] != in or bsh[0] != ash[1] or bsh[1] != out) {
+                log.err("[text-lora] {s}: A {any} / B {any} do not fit the projection [{d} -> {d}]\n", .{ module, ash, bsh, in, out });
+                return error.TextLoraShape;
+            }
+            const signs: ?Array = if (x.l.signs.ctx != null) x.l.signs else null;
+            m.loras[n] = try text_lora.build(pair[0], pair[1], signs, reg.block, ad.scale, tl.math, .float16, s);
+            try m.owned.own(m.loras[n].a);
+            try m.owned.own(m.loras[n].b);
+            x.l.lora = &m.loras[n];
+            n += 1;
+            if (signs != null) rotated_a += 1;
+        }
+        // Joined groups read one input: the join carries its parts' deltas, block-diagonal.
+        switch (L.mixer) {
+            .first => |*g| if (g.in.built()) {
+                if (try text_lora.join(&.{ g.qkv.lora, g.z.lora, g.a.lora, g.b.lora }, &g.in.widths, .float16, s)) |j| {
+                    m.loras[n] = j;
+                    try m.owned.own(j.a);
+                    try m.owned.own(j.b);
+                    g.in.lin.lora = &m.loras[n];
+                    n += 1;
+                }
+            },
+            .second => |*a| if (a.qkv.built()) {
+                if (try text_lora.join(&.{ a.q.lin.lora, a.k.lin.lora, a.v.lin.lora }, a.qkv.widths[0..3], .float16, s)) |j| {
+                    m.loras[n] = j;
+                    try m.owned.own(j.a);
+                    try m.owned.own(j.b);
+                    a.qkv.lin.lora = &m.loras[n];
+                    n += 1;
+                }
+            },
+        }
+        if (L.mlp.gu.built()) {
+            if (try text_lora.join(&.{ L.mlp.gate.lora, L.mlp.up.lora }, L.mlp.gu.widths[0..2], .float16, s)) |j| {
+                m.loras[n] = j;
+                try m.owned.own(j.a);
+                try m.owned.own(j.b);
+                L.mlp.gu.lin.lora = &m.loras[n];
+                n += 1;
+            }
+        }
+    }
+    if (ad.taken != ad.total) {
+        log.err("[text-lora] {s}: {d} of {d} tensors name no projection of this pack\n", .{ path, ad.total - ad.taken, ad.total });
+        return error.TextLoraUnmatched;
+    }
+    if (n == 0) return error.TextLoraEmpty;
+    tl.attached = true;
+    log.info("[text-lora] attached {d} projections/groups ({d} with A rotated into the Hadamard basis), scale {d}, math {s}\n", .{ n, rotated_a, ad.scale, @tagName(tl.math) });
 }
 
 fn denseMlp(m: *Loaded, r: *ld.Reader, c: *const config.Config, i: usize, s: mlx.mlx_stream) !b.mlp.GatedMlp.Weights {
@@ -615,6 +730,8 @@ pub fn layerWeight(mp: *anyopaque, layer: u32, which: abi.LayerWeight, out: *qua
         },
     };
     if (l.w.ctx == null) return none;
+    // An adapted projection is never lent: a reader of the bare weight would drop its delta.
+    if (l.lora != null) return none;
     return ld.trunkWeight(l, out);
 }
 

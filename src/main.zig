@@ -266,6 +266,13 @@ fn printUsage(io: std.Io) void {
         \\  --int8-qk           Run the hd-256 prefill attention of dense Qwen
         \\                        models with int8 Q/K (NAX GPUs, lossy, wins
         \\                        from ~32k tokens).
+        \\  --text-lora <path>  Serve one mlx-lm LoRA adapter (adapters.safetensors, or
+        \\                        its directory; adapter_config.json beside it) unfused
+        \\                        on every request. Prism (prism_hadamard_qwen35) packs
+        \\                        only; a model that cannot take it fails to load.
+        \\  --text-lora-math <act|f32>
+        \\                      The delta's arithmetic: act (default, activation dtype,
+        \\                        one GEMM + addmm) or f32 (mlx-lm's LoRALinear order).
         \\  --lm-head-mxfp8 / --no-lm-head-mxfp8
         \\                      Quantize a dense bf16 lm_head to MXFP8 at load, vLLM's
         \\                        VLLM_MXFP8_LM_HEAD bytes (lossy; half the head's bytes
@@ -989,6 +996,23 @@ pub fn main(init: std.process.Init) !void {
             @import("sdk/blocks/dit/w8a8.zig").w8a8State().enabled = false;
         } else if (std.mem.eql(u8, args[i], "--int8-qk")) {
             @import("sdk/blocks/attention/nax_attention.zig").naxCli().int8_qk_cli = true;
+        } else if (std.mem.eql(u8, args[i], "--text-lora") and i + 1 < args.len) {
+            i += 1;
+            const tl = @import("sdk/weights/text_lora.zig").cli();
+            const raw = std.mem.trimEnd(u8, args[i], "/");
+            const file = if (std.mem.endsWith(u8, raw, ".safetensors")) raw else std.fmt.allocPrint(allocator, "{s}/adapters.safetensors", .{raw}) catch std.process.exit(1);
+            if (!std.fs.path.isAbsolute(file)) {
+                log.err("--text-lora: expected an absolute path, got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            }
+            tl.path = file;
+        } else if (std.mem.eql(u8, args[i], "--text-lora-math") and i + 1 < args.len) {
+            i += 1;
+            const tl = @import("sdk/weights/text_lora.zig").cli();
+            tl.math = std.meta.stringToEnum(@import("sdk/weights/text_lora.zig").Math, args[i]) orelse {
+                log.err("--text-lora-math: expected act or f32, got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
         } else if (std.mem.eql(u8, args[i], "--lm-head-mxfp8")) {
             @import("engines/mlx/transformer.zig").cli().lm_head_mxfp8_cli = true;
         } else if (std.mem.eql(u8, args[i], "--no-lm-head-mxfp8")) {

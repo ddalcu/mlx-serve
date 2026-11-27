@@ -4397,6 +4397,16 @@ pub fn modelFingerprintWithLayout(
         h.update("\x00mlx-serve-kv-layout\x00");
         h.update(layout);
     }
+    // A text adapter changes every stored K/V and recurrent state: its file keys its own root (unset = historical).
+    if (@import("../../../../sdk/weights/text_lora.zig").cli().path) |lp| {
+        h.update("\x00mlx-serve-text-lora\x00");
+        h.update(lp);
+        if (statFile(io, lp)) |st| {
+            h.update(std.mem.asBytes(&st.size));
+            const mt: i128 = st.mtime.nanoseconds;
+            h.update(std.mem.asBytes(&mt));
+        }
+    }
     return std.fmt.allocPrint(allocator, "{x:0>16}", .{h.final()});
 }
 

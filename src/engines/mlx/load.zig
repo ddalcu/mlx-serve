@@ -197,11 +197,18 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // Transformer — owns the bulk of the GPU memory.
     const xfm_ptr = try sch.allocator.create(Transformer);
     errdefer sch.allocator.destroy(xfm_ptr);
+    const text_lora = @import("../../sdk/weights/text_lora.zig").cli();
+    text_lora.attached = false;
     xfm_ptr.* = if (served)
         try plugin_driver.loadWith(sch.io, sch.allocator, params.config, params.model_dir, mlx.gpuStream(), if (params.load_vision) weights_ptr else null)
     else
         try Transformer.init(sch.io, sch.allocator, params.config.*);
     errdefer xfm_ptr.deinit();
+    // `--text-lora` is one adapter for the process: a model that did not take it is refused, never served bare.
+    if (text_lora.path) |p| if (!text_lora.attached) {
+        log.err("[text-lora] {s}: this model's load did not attach the adapter {s}\n", .{ params.model_dir, p });
+        return error.TextLoraUnsupported;
+    };
 
     served_context.logDecided(params.entry.id, &params.entry.served);
 
