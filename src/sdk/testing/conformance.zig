@@ -23,6 +23,7 @@ const Resident = resident_weights.Resident;
 const loadWeightsOpt = @import("../weights/load.zig").loadWeightsOpt;
 const streamed = @import("../weights/streamed.zig");
 const KVCache = @import("../kv/cache.zig").KVCache;
+const accounts = @import("../../mlx/accounts.zig");
 
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
@@ -439,6 +440,11 @@ fn expectModel(io: std.Io, a: Allocator, s: Subject, t: *const model_abi.ModelTa
     if (b1.size != @sizeOf(model_abi.Bill)) return fail(name, "bill has another size", .{});
     inline for (@typeInfo(model_abi.Bill).@"struct".field_names) |f| if (!std.meta.eql(@field(b1, f), @field(b2, f))) return fail(name, "bill is not deterministic: " ++ f, .{});
     if (attention == 0 and b1.kv_per_token != 0) return fail(name, "bills KV with no attention layer", .{});
+    // An unpriced model whose shell names no attention heads has an empty estimate, and the engine refuses its
+    // requests by name. Listed here for every plugin the registry runs.
+    const priced_bill = if (b1.billFlags()) |f| f.prices_request else false;
+    if (!priced_bill and pack.parsed.shell.num_attention_heads == 0 and !pack.parsed.caps.embed and !pack.parsed.caps.streamed_weights)
+        std.debug.print("conformance accounts: plugin {s}: unpriced with no attention heads: its requests have no estimate and are refused by name\n", .{name});
     try expectBillOnTwoThreads(name, t, &pack.parsed, pack.kind);
     try expectResidentBytes(t, &pack, if (b1.billFlags()) |f| f.prices_request else false);
 
@@ -496,6 +502,112 @@ fn expectPrice(a: Allocator, pack: *Loaded, layout: ?[]const model_abi.LayerCach
 /// The times a priced plugin's price-check prompt runs on a real GPU.
 const price_passes: u32 = 3;
 
+// ── accounts ──
+//
+// On a real GPU every price-check forward runs in its own account, as the engine scopes it: a prompt chunk in a work
+// account, a decode step in a step account; after it the test cache's arrays move to the slot's keep account (the
+// sweep) and the stream is synchronized. Then the forward's account must be empty (a buffer the slot's arrays do not
+// reach is a missed buffer), the keep account must hold the priced persistent bytes, and the forward's own peak past
+// what it added to the cache must stay under its working-set price (`prefill_bytes`, `decode_bytes`). At a forced
+// ceiling (`MLX_SERVE_GPU_CEILING_MB`, the iPhone-sized proof) each forward's peak beside the keep account must fit it
+// too. A gap is reported per plugin (`AccountReport`), never patched here: a plugin's price is its lane's.
+
+/// The recorder slots the suite uses (above every reserve's table in a test process).
+const acct_work: u32 = accounts.max - 6;
+const acct_step: u32 = accounts.max - 5;
+const acct_keep: u32 = accounts.max - 4;
+
+/// One plugin's account results, printed once at the end of its price check.
+const AccountReport = struct {
+    forwards: u32 = 0,
+    /// The most bytes a forward's account still held at a synchronize point.
+    left_max: u64 = 0,
+    /// The largest gap between the keep account's sized bytes and the priced persistent bytes, and where.
+    keep_gap: i64 = 0,
+    keep_gap_at: u64 = 0,
+    /// The highest ratio (x1000) of a forward's own peak to its working-set price, per kind, and its figures.
+    prompt_peak: u64 = 0,
+    prompt_billed: u64 = 0,
+    decode_peak: u64 = 0,
+    decode_billed: u64 = 0,
+    /// A forward's peak beside the keep account past the forced ceiling (bytes), 0 = none or no ceiling.
+    over_ceiling: u64 = 0,
+
+    fn note(r: *AccountReport, prompt: bool, ws: u64, billed: u64) void {
+        const worse = struct {
+            fn f(peak: u64, bill: u64, old_peak: u64, old_bill: u64) bool {
+                // Compare peak/bill without dividing: a zero bill with any peak is the worst.
+                return @as(u128, peak) * @max(old_bill, 1) > @as(u128, old_peak) * @max(bill, 1);
+            }
+        }.f;
+        if (prompt) {
+            if (worse(ws, billed, r.prompt_peak, r.prompt_billed)) {
+                r.prompt_peak = ws;
+                r.prompt_billed = billed;
+            }
+        } else if (worse(ws, billed, r.decode_peak, r.decode_billed)) {
+            r.decode_peak = ws;
+            r.decode_billed = billed;
+        }
+    }
+
+    fn print(r: AccountReport, name: []const u8, priced: bool) void {
+        const verdict = r.left_max == 0 and r.keep_gap == 0 and r.prompt_peak <= r.prompt_billed and (!priced or r.decode_peak <= r.decode_billed) and r.over_ceiling == 0;
+        std.debug.print("conformance accounts: plugin {s} ({s}): {s}; {d} forwards; synchronize-point leftover max {d} B; keep vs priced persistent {d} B (at {d} rows); prompt peak {d} of {d} B; decode peak {d} of {d} B; past the forced ceiling {d} B\n", .{
+            name,
+            if (priced) "priced" else "unpriced",
+            if (verdict) "PASS" else "GAP",
+            r.forwards,
+            r.left_max,
+            r.keep_gap,
+            r.keep_gap_at,
+            r.prompt_peak,
+            r.prompt_billed,
+            r.decode_peak,
+            r.decode_billed,
+            r.over_ceiling,
+        });
+    }
+};
+
+/// The forced ceiling of an iPhone-sized proof run, in bytes (`MLX_SERVE_GPU_CEILING_MB`, MB); 0 = none forced.
+fn forcedCeiling() u64 {
+    const v = std.c.getenv("MLX_SERVE_GPU_CEILING_MB") orelse return 0;
+    const mb = std.fmt.parseInt(u64, std.mem.span(v), 10) catch return 0;
+    return mb << 20;
+}
+
+/// The sweep of the test cache: every buffer behind its arrays to the keep account.
+fn sweepTestCache(cache: *const test_cache.TestCache) void {
+    var buf: [64]mlx.mlx_array = undefined;
+    var n: usize = 0;
+    const Flush = struct {
+        fn f(b: []mlx.mlx_array) void {
+            _ = accounts.moveArrays(b, acct_keep) catch {};
+        }
+    };
+    for (cache.kv.entries) |*e| {
+        if (!e.initialized) continue;
+        inline for (.{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases }) |x| if (x.ctx != null) {
+            if (n == buf.len) {
+                Flush.f(buf[0..n]);
+                n = 0;
+            }
+            buf[n] = x;
+            n += 1;
+        };
+    }
+    for (cache.entries) |*e| inline for (.{ e.conv_state, e.ssm_state, e.spec_state_seq, e.spec_conv_input, e.spec_state_in }) |x| if (x.ctx != null) {
+        if (n == buf.len) {
+            Flush.f(buf[0..n]);
+            n = 0;
+        }
+        buf[n] = x;
+        n += 1;
+    };
+    if (n > 0) Flush.f(buf[0..n]);
+}
+
 /// One run of the price check's prompt through a fresh test cache, then (on the last pass) its verify round.
 fn pricePass(a: Allocator, pack: *Loaded, layout: ?[]const model_abi.LayerCache, priced: bool, total: u64, gpu: bool, last: bool) !void {
     const name = pack.name;
@@ -511,6 +623,12 @@ fn pricePass(a: Allocator, pack: *Loaded, layout: ?[]const model_abi.LayerCache,
     // The prompt and the decode steps reserved up front, as the engine reserves a request's rows: no append grows.
     cache.reserve(@intCast(total + 3 + price_verify_rows + model_abi.max_round_tokens + 1));
     const handles = [_]model_abi.Handle{cache.handle()};
+    var report: AccountReport = .{};
+    const ceiling = forcedCeiling();
+    if (gpu) for ([_]u32{ acct_work, acct_step, acct_keep }) |id| {
+        _ = accounts.close(id, accounts.unscoped);
+    };
+    defer if (gpu and last) report.print(name, priced);
     var pos: u64 = 0;
     while (pos < total + 3) {
         const rows: u32 = if (pos < total) @intCast(@min(price_chunk, total - pos)) else 1;
@@ -528,10 +646,39 @@ fn pricePass(a: Allocator, pack: *Loaded, layout: ?[]const model_abi.LayerCache,
         const mode: model_abi.Mode = if (rows > 1) .prefill else .decode;
         // The eval cadence the engine's driver hands this forward (`run.servedEvalEvery`).
         const every = run_mod.servedEvalEvery(p.cache.ssm_state.entries > 0, score_width, p.shell.head_dim, p.shell.num_attention_heads, p.shell.num_key_value_heads, rows, pos + rows, false);
-        try expectOk(name, "a prompt chunk of the price check", pack.table.forward(pack.model, &.{ .mode = mode, .rows = rows, .tokens = .of(tokens), .slots = .of(&[_]u32{0}), .positions = .of(&[_]u32{@intCast(pos)}), .caches = .of(&handles), .cache_ops = &test_cache.ops, .eval_every = every }, &fo));
+        // The forward runs in its own account, as the engine scopes it.
+        const fwd_acct: u32 = if (mode == .prefill) acct_work else acct_step;
+        const keep_before: u64 = if (gpu) accounts.stat(acct_keep).held() else 0;
+        if (gpu) accounts.resetPeak(fwd_acct);
+        const prev_scope = if (gpu) accounts.enter(fwd_acct) else 0;
+        const fwd_v = pack.table.forward(pack.model, &.{ .mode = mode, .rows = rows, .tokens = .of(tokens), .slots = .of(&[_]u32{0}), .positions = .of(&[_]u32{@intCast(pos)}), .caches = .of(&handles), .cache_ops = &test_cache.ops, .eval_every = every }, &fo);
+        if (gpu) accounts.leave(prev_scope);
+        try expectOk(name, "a prompt chunk of the price check", fwd_v);
         if (fo.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = fo.hidden.ctx });
         _ = try consumeF32(a, fo.logits);
         pos += rows;
+        if (gpu) {
+            // The sweep, then a synchronize point: the forward's account must be empty.
+            const fwd_peak = accounts.stat(fwd_acct).peak;
+            sweepTestCache(&cache);
+            _ = mlx.mlx_synchronize(pack.stream);
+            const left = accounts.stat(fwd_acct).held();
+            report.left_max = @max(report.left_max, left);
+            _ = accounts.close(fwd_acct, accounts.unscoped);
+            report.forwards += 1;
+            // The forward's own peak past what it added to the slot, against its working-set price.
+            const keep_now = accounts.stat(acct_keep).held();
+            const added_keep = keep_now -| keep_before;
+            const own = fwd_peak -| added_keep;
+            var fbill: model_abi.Bill = .{};
+            pack.table.bill(p, &.{ .context = pos, .stream_kind = pack.kind }, &fbill);
+            const billed = if (rows > 1)
+                (if (fbill.prefill_bytes) |f| f(p, pos, rows, 0, 0) else 0)
+            else
+                (if (fbill.decodeBytes()) |f| f(p, pos, 1, 0) else 0);
+            report.note(rows > 1, own, billed);
+            if (ceiling > 0 and fwd_peak +| keep_before > ceiling) report.over_ceiling = @max(report.over_ceiling, fwd_peak +| keep_before -| ceiling);
+        }
         var bill: model_abi.Bill = .{};
         pack.table.bill(p, &.{ .context = pos, .stream_kind = pack.kind }, &bill);
         const h = heldKv(&cache, layout, n_layers, ring);
@@ -540,6 +687,16 @@ fn pricePass(a: Allocator, pack: *Loaded, layout: ?[]const model_abi.LayerCache,
         // the reserved rows for the full layers, the ring's own for a ring.
         const full_price = layerBuffersAt(bill, p.shell.act_dtype, layout, ring > 0, false, h.full_cap);
         const ring_price = layerBuffersAt(bill, p.shell.act_dtype, layout, ring > 0, true, h.ring_cap);
+        if (gpu) {
+            // The keep account against the priced persistent bytes (one state copy).
+            const want: u64 = full_price + ring_price + bill.ssm_checkpoint;
+            const got: u64 = accounts.stat(acct_keep).sized;
+            const d: i64 = @as(i64, @intCast(got)) - @as(i64, @intCast(want));
+            if (@abs(d) > @abs(report.keep_gap)) {
+                report.keep_gap = d;
+                report.keep_gap_at = pos;
+            }
+        }
         if (h.full != full_price) {
             priceGap(name, "full-attention KV is not the layout's buffers at its rows (kv_per_token)", pos, h.full, full_price);
         } else if (h.ring != ring_price) {
@@ -579,7 +736,6 @@ fn pricePass(a: Allocator, pack: *Loaded, layout: ?[]const model_abi.LayerCache,
         }
     }
     // The verify window and the drafter round, every pass: the bar holds on the worst run (amendment A8).
-    _ = last;
     if (priced and gpu) {
         try expectVerifyRound(a, pack, &cache, pos);
         try expectDrafterRound(a, pack, &cache, pos);
