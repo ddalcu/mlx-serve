@@ -151,7 +151,8 @@ load, the draft round and the fixture; `vision.zig` + `media.zig` the image towe
 - **The 8-bit trunk is made at load** (`TRUNK_Q8`: attention and conv projections, embedding, head; affine 8, group
   64), byte for byte as `convert_inkling2.py --bits 8` stores it (`INKLING2_Q8_REF`). The proofs pin the dense trunk.
 - **The first-launch pipelines are kept per build, machine and composition** (`fit_key.zig`, `~/.mlx-serve/inkling2`):
-  the file name carries the key, so a new build or MLX setting records again.
+  the file name carries the key, so a new build or MLX setting records again. Only an open record costs a launch work
+  (`Pipes.watching`): it closes after `quiet_forwards` forwards with no first launch, and a closed record is never appended.
 - **Batched decode**: slots are rows with their own cache and conv state (`attendSlots`, `state.get`/`put`); their
   reads run as one `relslots` launch per 8 slots (each slot's K, V and K's strides a buffer: a kernel takes 31) into
   `relcomb`. A CPU stream or several rows a slot run a slot at a time.

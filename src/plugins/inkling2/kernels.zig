@@ -233,7 +233,7 @@ pub fn launchGrid(g: *Graph, k: *Kernel, inputs: []const Array, comptime n: usiz
         };
         try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kernel, iv, cfg, g.s));
     }
-    pipes.saw(k, inputs, &outs, grid, tg, targs);
+    if (pipes.watching or pipes.replaying) pipes.saw(k, inputs, &outs, grid, tg, targs);
     if (unproven(k, tg, targs)) |key| if (!mlx.errorPending()) {
         _ = mlx.mlx_eval(ov);
         if (mlx.takeErrorIf("maximum allowed threads per threadgroup")) return error.ThreadLimit;
@@ -256,11 +256,12 @@ pub fn launchGrid(g: *Graph, k: *Kernel, inputs: []const Array, comptime n: usiz
 const all_kernels = [_]*Kernel{ &pre_kernel, &prep_kernel, &prep_strided_kernel, &oproj_kernel, &gated_kernel, &mid_kernel, &gate_kernel, &gate_mm_kernel, &norm_kernel, &topk_kernel, &topk_group_kernel, &act_kernel, &ups_kernel, &downs_kernel, &group_kernel, &ups_grp_kernel, &downs_grp_kernel, &relattn_kernel, &tile_scan_kernel, &moe_wide_kernel, &router_kernel, &relattn_nax_kernel, &relsplit_nax_kernel, &relsplit_lanes_kernel, &relsplit_kernel, &relcomb_kernel, &markov_rnn_kernel, &markov_fold_kernel, &markov_fold_q8_kernel, &markov_step_rnn_kernel, &markov_fold_q8_row_kernel, &markov_pick_kernel, &markov_fold_batch_kernel, &markov_pick_batch_kernel, &markov_pick_sample_kernel, &markov_pick_rnn_kernel, &relslots_kernel, &relmask_kernel, &sum_kernel, &few_tail_kernel, &state_kernel, &sample_mass_kernel, &sample_search_kernel, &sample_draw_kernel, &accept_tree_kernel, &@import("dflash2.zig").dflash_attn_kernel };
 
 /// The plugin's kernel pipelines (`MLX_SERVE_INKLING2_PIPELINES_AT_LOAD`): MLX builds one for each kernel, template
-/// arguments and input and output dtypes at its first launch. Each first launch is counted (and, with the switch, its
-/// launch appended to the build's record); a first launch while a decode, verify or draft is built is a pipeline
-/// built inside a measured decode window, logged and counted (one while a prompt is built is logged and counted
-/// apart). At load, the record's launches are replayed on zero inputs of their shapes, so their pipelines are built
-/// before ready.
+/// arguments and input and output dtypes at its first launch. While the build's record is open each first launch is
+/// counted and appended to it; a first launch while a decode, verify or draft is built is a pipeline built inside a
+/// measured decode window, logged and counted (one while a prompt is built is logged and counted apart). At load, the
+/// record's launches are replayed on zero inputs of their shapes, so their pipelines are built before ready. The record
+/// closes after `quiet_forwards` forwards with no first launch (a `closed_mark` line): from then on, and in every
+/// process that replays a closed record or runs with the switch off, a launch does no work for it.
 pub const Pipes = struct {
     seen: [1024]u64 = undefined,
     n: usize = 0,
@@ -272,6 +273,29 @@ pub const Pipes = struct {
     record: [512]u8 = undefined,
     record_len: usize = 0,
     replaying: bool = false,
+    /// The record is open: each launch is looked up and a first one appended.
+    watching: bool = false,
+    /// Forwards built since the last first launch while `watching`.
+    quiet: u32 = 0,
+
+    /// Forwards with no first launch after which the record is complete.
+    pub const quiet_forwards: u32 = 4096;
+    /// The line that ends a complete record.
+    pub const closed_mark = "#closed";
+
+    /// One forward built: past `quiet_forwards` with no first launch the record closes.
+    pub fn forwardBuilt(p: *Pipes) void {
+        if (!p.watching) return;
+        p.quiet += 1;
+        if (p.quiet < quiet_forwards) return;
+        p.watching = false;
+        if (p.record_len == 0) return;
+        if (std.c.fopen(@ptrCast(&p.record), "ab")) |fh| {
+            _ = std.c.fwrite(closed_mark ++ "\n", 1, closed_mark.len + 1, fh);
+            _ = std.c.fclose(fh);
+        }
+        log.info("[inkling2] pipelines at load: record complete after {d} forwards with no new pipeline ({d} kept)\n", .{ quiet_forwards, p.n });
+    }
 
     fn keyOf(k: *const Kernel, inputs: []const Array, outs: []const Out, targs: TArgs) u64 {
         var h = std.hash.Wyhash.init(0x51ce);
@@ -317,6 +341,7 @@ pub const Pipes = struct {
             p.n += 1;
         }
         if (p.replaying) return;
+        p.quiet = 0;
         if (p.in_decode) {
             p.built_in_decode += 1;
             log.debug("[inkling2] pipeline built in decode: {s} ({d} so far)\n", .{ k.name, p.built_in_decode });
@@ -429,8 +454,8 @@ fn parseRecordLine(a: std.mem.Allocator, line: []const u8) !?RecordLine {
 
 /// `MLX_SERVE_INKLING2_PIPELINES_AT_LOAD`: the record at `path` (this build, machine and composition) replayed on `s`,
 /// each launch on zero inputs of its shapes, all evaluated: its pipelines built before ready. Returns (pipelines
-/// built, launches replayed, lines unreadable); keeps `path` as the record later first launches append to. An
-/// unreadable line is skipped, never the record.
+/// built, launches replayed, lines unreadable); keeps `path` as the record later first launches append to, unless it
+/// is closed. An unreadable line is skipped, never the record.
 pub fn pipelinesAtLoad(s: mlx.mlx_stream, path: []const u8) ![3]usize {
     if (path.len + 1 >= pipes.record.len) return error.PipelineRecordPath;
     @memcpy(pipes.record[0..path.len], path);
@@ -439,6 +464,8 @@ pub fn pipelinesAtLoad(s: mlx.mlx_stream, path: []const u8) ![3]usize {
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    pipes.quiet = 0;
+    pipes.watching = true;
     const fh = std.c.fopen(@ptrCast(&pipes.record), "rb") orelse return .{ 0, 0, 0 };
     var text_list: std.ArrayList(u8) = .empty;
     var chunk: [65536]u8 = undefined;
@@ -456,6 +483,10 @@ pub fn pipelinesAtLoad(s: mlx.mlx_stream, path: []const u8) ![3]usize {
     var lines = std.mem.splitScalar(u8, text_list.items, '\n');
     while (lines.next()) |line| {
         if (line.len == 0) continue;
+        if (std.mem.eql(u8, line, Pipes.closed_mark)) {
+            pipes.watching = false;
+            continue;
+        }
         const r = (parseRecordLine(a, line) catch {
             bad += 1;
             continue;

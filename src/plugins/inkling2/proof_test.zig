@@ -5498,3 +5498,61 @@ test "inkling2 kernels: the row map takes the expert layouts its kernel decodes 
     var buf: [96]u8 = undefined;
     try testing.expect(kernels.wasDeclined(.MLX_SERVE_INKLING2_GATHER_ROWMAP, kernels.rowMapLayout(&buf, &L.gate_up)));
 }
+
+fn recordText(buf: []u8, path: [*:0]const u8) ![]const u8 {
+    const fh = std.c.fopen(path, "rb") orelse return error.TestRecordOpen;
+    defer _ = std.c.fclose(fh);
+    return buf[0..std.c.fread(buf.ptr, 1, buf.len, fh)];
+}
+
+/// One norm launch on the GPU in `dt` (a pipeline key a dtype names).
+fn normLaunch(a: std.mem.Allocator, dt: ops.Dtype) !void {
+    var cfg: @import("config.zig").Config = undefined;
+    cfg.hidden_size = 2304;
+    cfg.rms_norm_eps = 1e-6;
+    var g = ops.Graph.init(a, mlx.gpuStream());
+    defer g.deinit();
+    const y = try randomRow(&g, a, 8200, &.{ 1, 4, 2304 }, 1.0, .float32);
+    const nw = try randomRow(&g, a, 8201, &.{2304}, 1.0, .bfloat16);
+    try ops.evalMany(&.{(try kernels.norm(&g, &cfg, y, @splat(nw), 1, dt, null))[0]});
+}
+
+// Bar: with PIPELINES_AT_LOAD off a launch looks nothing up; with a record open a first launch is kept, and after
+// `quiet_forwards` forwards with none the record closes: later first launches, in this process or one that replays the
+// closed record, are neither kept nor appended.
+test "inkling2 kernels: a launch does no pipeline-record work once the record is off or complete" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const path = "/tmp/inkling2-pipelines-closed-proof.txt";
+    _ = std.c.unlink(path);
+    defer _ = std.c.unlink(path);
+    const saved = kernels.pipes;
+    defer kernels.pipes = saved;
+    kernels.pipes = .{};
+    try normLaunch(a, .bfloat16);
+    try testing.expectEqual(@as(usize, 0), kernels.pipes.n);
+
+    _ = try kernels.pipelinesAtLoad(mlx.gpuStream(), path);
+    try testing.expect(kernels.pipes.watching);
+    try normLaunch(a, .bfloat16);
+    try testing.expectEqual(@as(usize, 1), kernels.pipes.n);
+    for (0..kernels.Pipes.quiet_forwards) |_| kernels.pipes.forwardBuilt();
+    try testing.expect(!kernels.pipes.watching);
+    var buf: [1 << 16]u8 = undefined;
+    const closed = try a.dupe(u8, try recordText(&buf, path));
+    defer a.free(closed);
+    try testing.expect(std.mem.endsWith(u8, closed, kernels.Pipes.closed_mark ++ "\n"));
+    try normLaunch(a, .float32);
+    try testing.expectEqual(@as(usize, 1), kernels.pipes.n);
+    try testing.expectEqualStrings(closed, try recordText(&buf, path));
+
+    // A fresh process: the closed record replays, and nothing after it is looked up or appended.
+    kernels.pipes = .{};
+    const got = try kernels.pipelinesAtLoad(mlx.gpuStream(), path);
+    try testing.expect(got[1] >= 1);
+    try testing.expect(!kernels.pipes.watching);
+    const kept = kernels.pipes.n;
+    try normLaunch(a, .float16);
+    try testing.expectEqual(kept, kernels.pipes.n);
+    try testing.expectEqualStrings(closed, try recordText(&buf, path));
+}

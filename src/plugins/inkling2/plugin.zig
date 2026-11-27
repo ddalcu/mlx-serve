@@ -1574,6 +1574,7 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     kernels.setHost(m.host);
     // A pipeline first built while this forward is built is one built inside the measured window when not a prompt's.
     kernels.pipes.in_decode = f.mode != .prefill;
+    kernels.pipes.forwardBuilt();
     if (f.slots.len == 1) {
         const slot = f.slots.slice()[0];
         const from: u32 = if (f.size >= @offsetOf(abi.Forward, "adopt_len") + @sizeOf(u64)) f.adopt_slot else 0;
