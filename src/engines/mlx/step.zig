@@ -121,7 +121,7 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
             if (err == error.BoundaryTailTooLarge) return .tail_too_large;
             if (err == error.HeldForMemory) return .held;
             if (err == error.QsaHistoryGap and !qsa_gap_retried) {
-                if (slot.prefix_cache) |hc| _ = prefix_cache_mod.HotPrefixCache.dropQsaGapEntry(hc);
+                if (slot.prefix_cache) |hc| _ = prefix_cache_mod.HotPrefixCache.dropQsaGapEntry(hc, slot.restored_entry, slot.restored_disk_id);
                 emptySlotCache(slot);
                 if (slot.legacy_gen) |*g| {
                     g.deinit(slot.allocator);

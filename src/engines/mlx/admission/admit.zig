@@ -84,15 +84,10 @@ pub fn prefillAdmissionBill(config: *const model_mod.ModelConfig, prompt_len: us
         sch.resident_hot_cache_bytes.load(.monotonic)
     else
         0;
-    // Prompt-aware when the caller has the ids: an entry this prompt could not restore from is
-    // genuinely evictable. Still a published snapshot, never the cache pointer.
-    const reclaimable: u64 = if (alone != null) 0 else if (http_server.launch().global_scheduler) |sch|
-        if (prompt_tokens) |toks|
-            scheduler_mod.reclaimableHotCacheBytesFor(sch, toks)
-        else
-            sch.reclaimable_hot_cache_bytes.load(.monotonic)
-    else
-        0;
+    // Before the reserve's first reading every entry can be given back (the reserve then withholds only the entries a
+    // slot borrows or has checked out): no figure with a withholding rule of its own (PC34).
+    _ = prompt_tokens;
+    const reclaimable: u64 = evictable;
     return .{ .needed = needed, .available = available, .evictable = evictable, .reclaimable = reclaimable, .chunk = chunk };
 }
 

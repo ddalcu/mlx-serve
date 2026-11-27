@@ -30,6 +30,9 @@ const restore_dump = @import("restore_dump.zig");
 const plugin_driver = @import("../plugin/driver.zig");
 const plugin_abi = @import("../../../abi/plugin.zig");
 const Array = @import("../../../mlx/ops.zig").Array;
+const entries_mod = @import("../admission/entries.zig");
+const accounts = @import("../admission/accounts.zig");
+const Handle = accounts.Handle;
 
 const KVCache = transformer_mod.KVCache;
 const KVCacheSnapshot = transformer_mod.KVCacheSnapshot;
@@ -169,9 +172,12 @@ pub const TrimDecline = enum {
     snapshot_copy_failed,
     checkpoint_list_copy_failed,
     qsa_history_slice_failed,
+    /// The reserve refused the trimmed copy's claim: nothing it does not hold fits beside the records.
+    copy_not_claimed,
 
     pub fn reason(self: TrimDecline) []const u8 {
         return switch (self) {
+            .copy_not_claimed => "the trimmed copy does not fit beside the records",
             .no_restorable_prefix => "no restorable prefix fits the budget",
             .snapshot_copy_failed => "every trimmed KV copy failed",
             .checkpoint_list_copy_failed => "the trimmed checkpoint list copy failed",
@@ -232,6 +238,32 @@ pub const LookupResult = struct {
     state_shared: bool = false,
     /// `Entry.id` of the RAM entry restored from; 0 = none.
     entry_id: u64 = 0,
+    /// That entry's account: a share is a loan on it until the slot holds none of its buffers.
+    entry_account: Handle = .none,
+    /// The SSD record restored from (its id, read before the restore); null = none. The slot keeps it, not the cache.
+    disk_id: ?u64 = null,
+    /// A checkout's bytes the move took from the entry's account into the slot's: their claim moves with them.
+    moved: u64 = 0,
+};
+
+/// How a prompt will restore, chosen once before it is priced (`HotPrefixCache.planRestore`): the lookup then follows
+/// it. `ram` shares the entry's buffers, or checks them out (`checkout`); `disk` reads the SSD record.
+pub const RestorePlan = struct {
+    source: enum { none, ram, disk } = .none,
+    /// Prompt rows the restore puts in place.
+    rows: usize = 0,
+    /// The RAM entry, its id and account (the prompt holds it, D8).
+    entry_id: u64 = 0,
+    entry: Handle = .none,
+    checkout: bool = false,
+    /// A checkout's KV, at the backend's allocation size: what the move takes from the entry into the slot.
+    checkout_bytes: u64 = 0,
+    /// One layer of the checked-out KV: the old buffer beside its replacement while that layer grows.
+    checkout_layer: u64 = 0,
+    /// The SSD record's id and its rows, and for a hybrid record the extra state its restore loads: the checkpoint
+    /// file and the QSA overlay or the newest checkpoint beside it.
+    disk_id: ?u64 = null,
+    hybrid_extra: u64 = 0,
 };
 
 /// Borrowed from a loaded transformer. Its plugin binding must stay unchanged until cache deinit.
@@ -484,6 +516,13 @@ const Entry = struct {
     checkout_donated: bool = false,
     /// A module state larger than the byte budget, resident only until the SSD tier has it (`dropWrittenOverBudget`).
     over_budget: bool = false,
+    /// The entry's account in the reserve (`admission/entries.zig`): its buffers' recorded bytes. none = no reserve.
+    account: Handle = .none,
+    /// The entry whose checkpoints this one inherited by share: they stay in that donor's account, and its eviction
+    /// hands the ones still alive to this entry.
+    donor: Handle = .none,
+    /// The keep account of the last slot loaned this entry's buffers: what an eviction leaves alive is that slot's.
+    borrower: Handle = .none,
 };
 
 /// What a spec-snap adoption may do, decided before any mlx call.
@@ -531,8 +570,7 @@ pub fn ssdFirstEnabled() bool {
 pub var restore_move_override: ?bool = null;
 
 /// Restore by move (the test seam's false keeps the refcount share whose first append copies the
-/// whole prefix). Armed where `HotPrefixCache.ssd_first` is, or on demand when a share
-/// does not fit (`checkoutRestored`).
+/// whole prefix). Armed where `HotPrefixCache.ssd_first` is.
 pub fn restoreMoveEnabled() bool {
     return restore_move_override orelse true;
 }
@@ -639,6 +677,10 @@ const PendingDiskFlush = struct {
     dflash: ?DflashSnap = null,
     mtp: ?DflashSnap = null,
     module: ?ModulePayload = null,
+    /// The holder's account in the reserve, a pending one: inside the cache's budget, given back at step 3 (D6).
+    account: Handle = .none,
+    /// The keep account of the slot whose live state it captured: what its release leaves alive is that slot's.
+    borrower: Handle = .none,
 
     fn deinit(self: *PendingDiskFlush, allocator: std.mem.Allocator) void {
         if (self.module) |m| plugin_driver.auxFree(m.binding.xfm, m.snapshot);
@@ -705,19 +747,6 @@ pub const DflashTarget = struct {
     tail_hidden: ?*mlx.mlx_array = null,
 };
 
-/// What `evictLruToAdmit` gave up, and whether it was enough.
-pub const EvictionReport = struct {
-    entries: usize = 0,
-    /// Bytes the allocator actually got back (live delta).
-    bytes: u64 = 0,
-    /// Bytes the cache had billed for those entries; larger whenever a snapshot is refcount-shared.
-    accounted_bytes: u64 = 0,
-    /// The pass stopped because an eviction returned nothing (shared with a live request).
-    shared_stop: bool = false,
-    /// False = the cache is empty (or down to this request's entry) and the request still does not fit.
-    admitted: bool = false,
-};
-
 pub const HotPrefixCache = struct {
     entries: std.ArrayList(Entry),
     max_entries: u32,
@@ -763,11 +792,14 @@ pub const HotPrefixCache = struct {
     disk: ?kv_disk_cache.DiskTier = null,
     /// A commit landed since the last `flushPendingDisk`.
     disk_dirty: bool = false,
-    /// `last_used` of the entry the current request restored from; `evictLruToAdmit` refuses to evict it.
-    last_restored_used: ?u64 = null,
-    /// The raw prefix that restore matched, before a hybrid clamp (`checkoutRestored`).
-    last_restored_shared: usize = 0,
-    last_restored_disk_id: ?u64 = null,
+    /// Where the cache finds the reserve that keeps its entries' accounts (`admission/entries.zig`), at each call.
+    /// Default: none, and the cache keeps its own figures.
+    ledger_source: entries_mod.Source = .{},
+    /// The committing caller's context for one commit (its loan and the claimer for the copies it allocates).
+    commit_ctx: ?*entries_mod.CommitCtx = null,
+    /// A commit is running: a give-back that a claim inside it starts takes nothing from this cache (its indices
+    /// and the entry it lands are in hand).
+    in_commit: bool = false,
     /// The arch keeps a QSA indexer history beside its SSM state (qwen4_exp).
     /// A restore that leaves the live entries without it cannot prefill —
     /// `qsaMaskFromQk` errors on every turn on that prefix — so it is a MISS.
@@ -835,8 +867,9 @@ pub const HotPrefixCache = struct {
     pub fn deinit(self: *HotPrefixCache) void {
         if (self.disk) |*d| d.pollModuleWrites();
         self.cancelModuleExports(.unload);
-        for (self.entries.items) |*e| {
-            freeEntryOwnedState(self.allocator, e);
+        while (self.entries.pop()) |e| {
+            var gone = e;
+            self.freeEntry(&gone);
         }
         self.entries.deinit(self.allocator);
         self.dropPendingSnapshots();
@@ -845,10 +878,199 @@ pub const HotPrefixCache = struct {
     }
 
     fn dropPendingSnapshots(self: *HotPrefixCache) void {
-        if (self.pending_disk) |*p| p.deinit(self.allocator);
-        self.pending_disk = null;
-        if (self.finishing_disk) |*p| p.deinit(self.allocator);
-        self.finishing_disk = null;
+        self.freeHolder(&self.pending_disk);
+        self.freeHolder(&self.finishing_disk);
+    }
+
+    // ── accounts (`admission/entries.zig`) ──
+
+    fn ledger(self: *const HotPrefixCache) ?entries_mod.Ledger {
+        return self.ledger_source.ledger();
+    }
+
+    const ArrayList = std.ArrayList(entries_mod.Array);
+
+    fn addArray(self: *const HotPrefixCache, out: *ArrayList, a: mlx.mlx_array) void {
+        if (a.ctx == null) return;
+        out.append(self.allocator, a.ctx) catch {};
+    }
+
+    fn addKvArrays(self: *const HotPrefixCache, out: *ArrayList, snap: *const KVCacheSnapshot) void {
+        for (snap.entries) |*e| {
+            if (!e.initialized) continue;
+            for ([_]mlx.mlx_array{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases }) |a| self.addArray(out, a);
+        }
+    }
+
+    fn addStateArrays(self: *const HotPrefixCache, out: *ArrayList, l: *const transformer_mod.SSMCacheEntrySnapshot) void {
+        for ([_]mlx.mlx_array{ l.conv_state, l.ssm_state, l.aux_state, l.qsa_pooled }) |a| self.addArray(out, a);
+    }
+
+    fn addCpArrays(self: *const HotPrefixCache, out: *ArrayList, cps: ?[]const SSMCheckpoint) void {
+        for (cps orelse return) |*cp| for (cp.layers) |*l| self.addStateArrays(out, l);
+    }
+
+    fn addSpecArrays(self: *const HotPrefixCache, out: *ArrayList, snap: ?*const DflashSnap) void {
+        const d = snap orelse return;
+        self.addKvArrays(out, &d.snapshot);
+        if (d.head_aux) |*a| self.addStateArrays(out, a);
+        if (d.tail_hidden) |h| self.addArray(out, h);
+    }
+
+    /// Moves the buffers behind `arrays` to `to` (a named move). Returns the moved bytes.
+    fn moveArrays(self: *const HotPrefixCache, m: accounts.Move, arrays: *ArrayList, to: Handle) u64 {
+        defer arrays.deinit(self.allocator);
+        const l = self.ledger() orelse return 0;
+        return l.move(m, arrays.items, to);
+    }
+
+    /// A module snapshot's buffers, through the plugin's own list of them (`AuxHooks.export_arrays`), move to `to`.
+    fn moveModule(self: *const HotPrefixCache, m: ModulePayload, to: Handle) void {
+        const l = self.ledger() orelse return;
+        if (to.isNone()) return;
+        const exported = ModuleExport.create(self.allocator, m) catch return;
+        defer exported.destroy(self.allocator);
+        var list: ArrayList = .empty;
+        for (exported.tensors[0..exported.out.tensor_len]) |t| if (t.array.ctx != null) self.addArray(&list, .{ .ctx = t.array.ctx });
+        defer list.deinit(self.allocator);
+        _ = l.move(.hand_over, list.items, to);
+    }
+
+    /// An open entry account, or none without a reserve.
+    fn openAccount(self: *const HotPrefixCache) Handle {
+        const l = self.ledger() orelse return .none;
+        return l.open();
+    }
+
+    /// Closes an entry or holder account once its owner freed its buffers. A buffer a command buffer still holds is
+    /// freed when the stream drains, so the close waits for the stream once before it reads what is left (PC06); what
+    /// is still alive then is another holder's and moves to `heir`.
+    fn closeAccount(self: *const HotPrefixCache, h: Handle, heir: Handle) void {
+        if (h.isNone()) return;
+        const l = self.ledger() orelse return;
+        if (l.held(h) > 0) _ = mlx.mlx_synchronize(mlx.gpuStream());
+        l.close(h, heir);
+    }
+
+    /// Who holds what an evicted entry leaves alive: the slot it was last loaned to while that slot's account is open,
+    /// an entry that inherited its checkpoints, or a pending holder that captured the same session.
+    fn heirOf(self: *const HotPrefixCache, e: *const Entry) Handle {
+        const l = self.ledger() orelse return .none;
+        if (!e.borrower.isNone() and l.live(e.borrower)) return e.borrower;
+        if (!e.account.isNone()) for (self.entries.items) |*o| {
+            if (o.donor.index == e.account.index and o.donor.gen == e.account.gen and !o.account.isNone()) return o.account;
+        };
+        for ([_]*const ?PendingDiskFlush{ &self.pending_disk, &self.finishing_disk }) |holder| {
+            if (holder.*) |*p| if (!p.account.isNone()) return p.account;
+        }
+        return .none;
+    }
+
+    /// A copy the commit allocates is claimed first, through the committer's claimer (none: nothing to ask).
+    fn claimCopy(self: *const HotPrefixCache, bytes: u64) bool {
+        const ctx = self.commit_ctx orelse return true;
+        const c = ctx.claimer orelse return true;
+        return c.claim(c.ctx, bytes);
+    }
+
+    /// The committing slot keeps the entry's buffers until its cleanup: the commit's caller records the loan.
+    fn lendTo(self: *const HotPrefixCache, e: *Entry, borrower: Handle) void {
+        if (borrower.isNone() or e.account.isNone()) return;
+        const ctx = self.commit_ctx orelse return;
+        e.borrower = borrower;
+        ctx.lend(e.account);
+    }
+
+    /// Frees an entry that has left `entries` and closes its account.
+    fn freeEntry(self: *HotPrefixCache, e: *Entry) void {
+        const h = e.account;
+        const heir = self.heirOf(e);
+        e.account = .none;
+        freeEntryOwnedState(self.allocator, e);
+        self.closeAccount(h, heir);
+    }
+
+    /// Frees a pending holder and closes its account.
+    fn freeHolder(self: *HotPrefixCache, slot: *?PendingDiskFlush) void {
+        const p = if (slot.*) |*pp| pp else return;
+        const h = p.account;
+        const heir: Handle = if (self.ledger()) |l| (if (!p.borrower.isNone() and l.live(p.borrower)) p.borrower else .none) else .none;
+        p.deinit(self.allocator);
+        slot.* = null;
+        self.closeAccount(h, heir);
+    }
+
+    /// The holder's buffers move to a pending account of their own (opened here): inside the cache's budget, given
+    /// back at step 3 (D6). A buffer the RAM entry also keeps moves on to the entry when the commit lands it.
+    fn adoptHolder(self: *HotPrefixCache, p: *PendingDiskFlush) void {
+        const l = self.ledger() orelse return;
+        if (p.account.isNone()) p.account = l.open();
+        if (p.account.isNone()) return;
+        l.setPending(p.account, true);
+        var list: ArrayList = .empty;
+        self.addKvArrays(&list, &p.snapshot);
+        self.addCpArrays(&list, p.ssm_cps);
+        self.addSpecArrays(&list, if (p.dflash) |*d| d else null);
+        self.addSpecArrays(&list, if (p.mtp) |*m| m else null);
+        _ = self.moveArrays(.hand_over, &list, p.account);
+        if (p.module) |m| self.moveModule(m, p.account);
+    }
+
+    /// An entry's bytes: its account's, as the recorder counts them (PC38), or its own figure without a reserve.
+    fn entryBytes(self: *const HotPrefixCache, e: *const Entry) u64 {
+        const l = self.ledger() orelse return e.kv_bytes;
+        if (e.account.isNone()) return e.kv_bytes;
+        return l.held(e.account);
+    }
+
+    /// Evicts the RAM entry whose account is `h` (give-back step 2). False when no entry of this cache has it.
+    pub fn evictAccount(self: *HotPrefixCache, h: Handle, reason: []const u8) bool {
+        if (h.isNone() or self.in_commit) return false;
+        for (self.entries.items, 0..) |*e, i| {
+            if (e.account.index != h.index or e.account.gen != h.gen) continue;
+            if (e.checked_out_by != null) return false;
+            self.evictAtWithCancellation(i, reason, .memory_pressure);
+            self.logResident();
+            return true;
+        }
+        return false;
+    }
+
+    /// Give-back step 3 (D6): cancels one pending SSD flush, the earlier session's first. The RAM entry of the session
+    /// stays when it exists; only its SSD copy is lost. A holder a live slot still shares frees nothing and stays.
+    /// Returns whether one was cancelled.
+    pub fn cancelOnePending(self: *HotPrefixCache) bool {
+        if (self.in_commit) return false;
+        const l = self.ledger();
+        for ([_]*?PendingDiskFlush{ &self.finishing_disk, &self.pending_disk }) |holder| {
+            const p = if (holder.*) |*pp| pp else continue;
+            if (l) |ll| if (!p.account.isNone() and ll.loans(p.account) > 0) continue;
+            if (p.module) |m| self.cancelModule(m, .memory_pressure);
+            log.info("  [disk-cache] cancelled the pending SSD flush of a {d}-token session to make room\n", .{p.tokens.len});
+            self.freeHolder(holder);
+            self.disk_dirty = self.diskOwed();
+            return true;
+        }
+        return false;
+    }
+
+    /// Test teardown: the reserve the accounts were opened in goes away, so no handle of it may resolve in the next.
+    pub fn forgetAccounts(self: *HotPrefixCache) void {
+        for (self.entries.items) |*e| {
+            e.account = .none;
+            e.donor = .none;
+            e.borrower = .none;
+        }
+        for ([_]*?PendingDiskFlush{ &self.finishing_disk, &self.pending_disk }) |holder| if (holder.*) |*p| {
+            p.account = .none;
+            p.borrower = .none;
+        };
+    }
+
+    /// The account of RAM entry `id`; none when it is gone or has none.
+    pub fn entryAccount(self: *const HotPrefixCache, id: u64) Handle {
+        for (self.entries.items) |*e| if (e.id == id) return e.account;
+        return .none;
     }
 
     /// Free everything an Entry owns: token buffer, KV snapshot, SSM
@@ -1511,9 +1733,6 @@ pub const HotPrefixCache = struct {
     /// restore loses the candidate. Zero means go cold.
     /// Caller updates slot counters and calls auxBeginPrompt at the returned n (zero establishes a cold slot).
     pub fn restoreModule(self: *HotPrefixCache, binding: ModuleBinding, entry_id: u64, slot: u32) usize {
-        self.last_restored_used = null;
-        self.last_restored_shared = 0;
-        self.last_restored_disk_id = null;
         for (self.entries.items, 0..) |*e, i| {
             if (e.id != entry_id) continue;
             const payload = e.module orelse return 0;
@@ -1526,8 +1745,8 @@ pub const HotPrefixCache = struct {
             }
             e.last_used = self.bumpCounter();
             e.touched_ms = crt.monotonicMs();
-            // Evicting the entry this request runs on frees nothing while the slot shares it.
-            self.last_restored_used = e.last_used;
+            // The slot shares the entry's buffers: its caller loans it (`entryAccount`), so it gives no credit.
+            if (self.ledger()) |l| if (!e.account.isNone()) l.touch(e.account);
             return payload.n;
         }
         return 0;
@@ -1550,9 +1769,6 @@ pub const HotPrefixCache = struct {
     /// tokens off the entry's, the slot is restored from that, and the entry stays as it was. Returns where the slot
     /// stands; zero when the plugin holds no such prefix, with nothing restored and no entry lost.
     pub fn restoreModuleCut(self: *HotPrefixCache, binding: ModuleBinding, entry_id: u64, slot: u32, cut: usize) usize {
-        self.last_restored_used = null;
-        self.last_restored_shared = 0;
-        self.last_restored_disk_id = null;
         for (self.entries.items) |*e| {
             if (e.id != entry_id) continue;
             const payload = e.module orelse return 0;
@@ -1565,7 +1781,7 @@ pub const HotPrefixCache = struct {
             }
             e.last_used = self.bumpCounter();
             e.touched_ms = crt.monotonicMs();
-            self.last_restored_used = e.last_used;
+            if (self.ledger()) |l| if (!e.account.isNone()) l.touch(e.account);
             return n;
         }
         return 0;
@@ -1703,8 +1919,27 @@ pub const HotPrefixCache = struct {
         slot_id: ?usize,
         skip: bool,
     ) !LookupResult {
-        self.last_restored_used = null;
-        self.last_restored_disk_id = null;
+        return self.lookupAndRestorePlanned(target_cache, target_moe_seq_offset, target_ssm_entries, s, prompt_ids, has_tools, media, dflash_target, mtp_target, slot_id, skip, null);
+    }
+
+    /// The lookup of a prompt priced on `plan` (`planRestore`, before the price): the source the plan chose is the
+    /// one restored, so the price and the restore read the same choice (PC22). A plan of `ram` never reads the SSD;
+    /// null decides here, as `planRestore` would. The result is the slot's own (OL7): the cache keeps no record of it.
+    pub fn lookupAndRestorePlanned(
+        self: *HotPrefixCache,
+        target_cache: *KVCache,
+        target_moe_seq_offset: *usize,
+        target_ssm_entries: ?[]SSMCacheEntry,
+        s: mlx.mlx_stream,
+        prompt_ids: []const u32,
+        has_tools: bool,
+        media: []const MediaSpan,
+        dflash_target: ?DflashTarget,
+        mtp_target: ?DflashTarget,
+        slot_id: ?usize,
+        skip: bool,
+        plan: ?RestorePlan,
+    ) !LookupResult {
         if (skip) {
             try target_cache.truncate(0, s);
             if (target_ssm_entries) |entries| resetSsmEntries(entries);
@@ -1725,7 +1960,9 @@ pub const HotPrefixCache = struct {
         // (fresh boot, post-eviction). Phase 3 handles hybrid targets too —
         // the tier persists per-position SSM checkpoints beside the KV chunks
         // and restores both.
+        const disk_allowed = if (plan) |p| p.source != .ram else true;
         if (self.disk) |*d| disk: {
+            if (!disk_allowed) break :disk;
             // v9: the tier's records are (tokens, spans). The clamp moved
             // per-entry — `bestMatch` bounds each candidate at
             // `mediaSharedBound(entry.media, media)`: a request whose spans
@@ -1767,11 +2004,13 @@ pub const HotPrefixCache = struct {
                 if (@as(usize, disk_cp) < ram_eff + kv_disk_cache.MIN_DISK_ADVANTAGE_TOKENS) break :disk;
                 const sw = io_util.Stopwatch.init(d.io);
                 const disk_floor: u32 = @intCast(ram_eff + kv_disk_cache.MIN_DISK_ADVANTAGE_TOKENS);
+                // The record's id, read before the restore (OL8): a restore may drop or reorder records.
+                const hm_id = d.entries.items[hm.idx].id;
                 const restored = d.restoreIntoHybridCovered(target_cache, ssm_entries, hm.idx, disk_cp, disk_floor, s) catch |err| {
                     log.warn("  [disk-cache] hybrid restore failed: {s} — falling back to RAM/cold path\n", .{@errorName(err)});
                     // An unreadable file fails the same way on every later lookup; a coverage miss
                     // (no checkpoint, QSA gap) can still serve a shorter prefix, so it stays.
-                    if (err == error.MlxError) _ = d.poisonId(d.entries.items[hm.idx].id, @errorName(err));
+                    if (err == error.MlxError) _ = d.poisonId(hm_id, @errorName(err));
                     // A failed restore can leave the cache AND ssm entries
                     // half-rebuilt; reset both before the fall-through.
                     target_cache.truncate(0, s) catch {};
@@ -1787,11 +2026,10 @@ pub const HotPrefixCache = struct {
                 // A checkpoint is always ≤ prompt_len−1, so a hybrid restore
                 // never takes the full-match branch (same as the RAM path).
                 target_moe_seq_offset.* = restored;
-                self.last_restored_disk_id = d.entries.items[hm.idx].id;
                 const ms = sw.read() / std.time.ns_per_ms;
                 // The donor identity and the raw match values ride along:
                 // without them a shallow restore is unattributable.
-                log.info("  [disk-cache] restored {d}/{d} tokens from SSD in {d}ms (entry e{d} ssm@{d}, prefix match {d}, media match {d})\n", .{ restored, prompt_ids.len, ms, d.entries.items[hm.idx].id, disk_cp, hm.usable, dm.usable });
+                log.info("  [disk-cache] restored {d}/{d} tokens from SSD in {d}ms (entry e{d} ssm@{d}, prefix match {d}, media match {d})\n", .{ restored, prompt_ids.len, ms, hm_id, disk_cp, hm.usable, dm.usable });
                 const disk_mtp = diskRestoreSpec(d, hm.idx, mtp_target, restored, s, .mtp);
                 return .{
                     .matched = restored,
@@ -1801,6 +2039,7 @@ pub const HotPrefixCache = struct {
                     .dflash_base = diskRestoreSpec(d, hm.idx, dflash_target, restored, s, .dflash),
                     .mtp_base = disk_mtp,
                     .slot_owned = true,
+                    .disk_id = hm_id,
                 };
             }
 
@@ -1818,16 +2057,18 @@ pub const HotPrefixCache = struct {
             const full_match = effective == prompt_ids.len;
             const final_len: usize = if (full_match and effective > 1) effective - 1 else effective;
             const sw = io_util.Stopwatch.init(d.io);
+            // Read before the restore (OL8).
+            const dm_id = d.entries.items[dm.idx].id;
             d.restorePrefixInto(target_cache, dm.idx, @intCast(final_len), s) catch |err| {
                 log.warn("  [disk-cache] restore failed: {s} — falling back to RAM/cold path\n", .{@errorName(err)});
-                if (err == error.MlxError) _ = d.poisonId(d.entries.items[dm.idx].id, @errorName(err));
+                if (err == error.MlxError) _ = d.poisonId(dm_id, @errorName(err));
                 // A failed restore can leave a half-rebuilt cache; reset it.
                 target_cache.truncate(0, s) catch {};
                 break :disk;
             };
             target_moe_seq_offset.* = final_len;
             const ms = sw.read() / std.time.ns_per_ms;
-            log.info("  [disk-cache] restored {d}/{d} tokens from SSD ({d} chunks) in {d}ms (entry e{d}, match {d})\n", .{ final_len, prompt_ids.len, d.chunks_loaded_last, ms, d.entries.items[dm.idx].id, dm.usable });
+            log.info("  [disk-cache] restored {d}/{d} tokens from SSD ({d} chunks) in {d}ms (entry e{d}, match {d})\n", .{ final_len, prompt_ids.len, d.chunks_loaded_last, ms, dm_id, dm.usable });
             const disk_mtp = diskRestoreSpec(d, dm.idx, mtp_target, final_len, s, .mtp);
             return .{
                 .matched = final_len,
@@ -1835,6 +2076,7 @@ pub const HotPrefixCache = struct {
                 .dflash_base = diskRestoreSpec(d, dm.idx, dflash_target, final_len, s, .dflash),
                 .mtp_base = disk_mtp,
                 .slot_owned = true,
+                .disk_id = dm_id,
             };
         }
 
@@ -1857,8 +2099,7 @@ pub const HotPrefixCache = struct {
         }
         const m = match.?;
         const e = &self.entries.items[m.idx];
-        // Decline a restore that is a lien (`restoreWouldPinEntry`), before the bump and before
-        // `last_restored_used`; weighed on the DELIVERABLE share (a hybrid is clamped to its
+        // Decline a restore that is a lien (`restoreWouldPinEntry`), before the bump; weighed on the DELIVERABLE share (a hybrid is clamped to its
         // highest checkpoint at or below the match). SSD-first only.
         const deliverable = deliverableShare(e.ssm_checkpoints, target_ssm_entries != null, m.shared);
         if (self.ssd_first and restoreWouldPinEntry(e.kv_bytes, self.restore_pin_min_bytes, e.tokens.len, deliverable)) {
@@ -1896,9 +2137,6 @@ pub const HotPrefixCache = struct {
         const used_before_restore = e.last_used;
         e.last_used = self.bumpCounter();
         e.touched_ms = crt.monotonicMs();
-        // Identity of the entry this request runs on: evicting it frees nothing (shared buffers).
-        self.last_restored_used = e.last_used;
-        self.last_restored_shared = m.shared;
 
         // The sole caller reads an error as "no match" and cold-prefills the whole prompt, so a
         // failed restore must hand back an EMPTY cache, never a half-bound one.
@@ -1906,7 +2144,6 @@ pub const HotPrefixCache = struct {
             target_cache.truncate(0, s) catch {};
             if (target_ssm_entries) |entries| resetSsmEntries(entries);
             target_moe_seq_offset.* = 0;
-            self.last_restored_used = null;
         }
         try target_cache.restore(&e.snapshot);
         target_cache.markShared();
@@ -1984,10 +2221,7 @@ pub const HotPrefixCache = struct {
         // sliding ring past the match): also reset KV.
         if (effective_matched == 0) {
             try target_cache.truncate(0, s);
-            // A 0-token outcome is not a restore: the marker was set above the restore (the hybrid
-            // clamp needs the entry live) and would otherwise shield a fully reclaimable entry from
-            // the admission pass. The LRU hand-back takes the same `ssd_first` gate as the lien decline.
-            self.last_restored_used = null;
+            // A 0-token outcome is not a restore: the LRU hand-back takes the same `ssd_first` gate as the lien decline.
             if (self.ssd_first) e.last_used = used_before_restore;
             log.info("  [hot-cache] hybrid miss (no checkpoint ≤ {d} of {d}); cold prefill\n", .{ m.shared, prompt_ids.len });
             return .{ .matched = 0, .full_match = false };
@@ -2025,10 +2259,15 @@ pub const HotPrefixCache = struct {
             .dflash_base = restoreDflash(e, dflash_target, matched, s),
             .mtp_base = restoreMtp(e, mtp_target, matched, s),
             .entry_id = e.id,
+            .entry_account = e.account,
             .state_shared = target_ssm_entries != null,
         };
+        if (self.ledger()) |l| if (!e.account.isNone()) l.touch(e.account);
         if (!full_reuse) {
-            res.checked_out = self.checkoutIfEligible(m.idx, m.shared, prompt_ids.len, slot_id);
+            if (self.checkoutIfEligible(m.idx, m.shared, prompt_ids.len, slot_id)) |moved| {
+                res.checked_out = true;
+                res.moved = moved;
+            }
         }
         dump.pos = res.matched;
         dump.mtp_base = res.mtp_base;
@@ -2056,40 +2295,106 @@ pub const HotPrefixCache = struct {
         return prompt_len > shared;
     }
 
-    /// Take the checkout: mark the entry as this slot's; `donateCheckout` releases the handles
-    /// at the last moment before the slot's first write. Returns whether it was taken (the
-    /// admission bill's input).
-    fn checkoutIfEligible(self: *HotPrefixCache, idx: usize, shared: usize, prompt_len: usize, slot_id: ?usize) bool {
+    /// How the lookup will restore `prompt_ids`, read without restoring anything: the same choice between the RAM
+    /// match and the SSD record the lookup makes, and for a RAM match whether it checks the entry out (PC22). The
+    /// slot's one check prices this plan, the lookup then follows it (`lookupAndRestorePlanned`).
+    pub fn planRestore(
+        self: *const HotPrefixCache,
+        prompt_ids: []const u32,
+        has_tools: bool,
+        media: []const MediaSpan,
+        quant_config: kv_quant.KVQuantConfig,
+        hybrid: bool,
+        has_slot: bool,
+    ) RestorePlan {
+        var plan: RestorePlan = .{};
+        if (prompt_ids.len <= 1) return plan;
+        const match = self.findBestRestorableMatch(prompt_ids, has_tools, media, quant_config, hybrid, null);
+        if (self.disk) |*d| disk: {
+            const dm = d.bestMatch(prompt_ids, has_tools, quant_config, media) orelse break :disk;
+            if (hybrid) {
+                const ram_eff: usize = if (match) |m| blk: {
+                    const cps = self.entries.items[m.idx].ssm_checkpoints orelse break :blk 0;
+                    const cp = highestCheckpointAtOrBelow(cps, m.shared) orelse break :blk 0;
+                    break :blk cp.pos;
+                } else 0;
+                const hm = d.bestHybridMatch(prompt_ids, has_tools, quant_config, @as(u32, @intCast(prompt_ids.len -| 1)), media) orelse break :disk;
+                if (@as(usize, hm.cp) < ram_eff + kv_disk_cache.MIN_DISK_ADVANTAGE_TOKENS) break :disk;
+                return .{ .source = .disk, .rows = hm.cp, .disk_id = d.entries.items[hm.idx].id, .hybrid_extra = d.hybridRestoreStateBytes(hm.idx, hm.cp) };
+            }
+            const ram_len: usize = if (match) |m| m.shared else 0;
+            if (dm.usable <= ram_len or dm.usable - ram_len < kv_disk_cache.MIN_DISK_ADVANTAGE_TOKENS) break :disk;
+            const full = dm.usable == prompt_ids.len;
+            return .{ .source = .disk, .rows = if (full and dm.usable > 1) dm.usable - 1 else dm.usable, .disk_id = d.entries.items[dm.idx].id };
+        }
+        const m = match orelse return plan;
+        const e = &self.entries.items[m.idx];
+        const deliverable = deliverableShare(e.ssm_checkpoints, hybrid, m.shared);
+        if (self.ssd_first and restoreWouldPinEntry(e.kv_bytes, self.restore_pin_min_bytes, e.tokens.len, deliverable)) return plan;
+        plan.source = .ram;
+        plan.rows = if (hybrid) deliverable else m.shared;
+        plan.entry_id = e.id;
+        plan.entry = e.account;
+        const full_reuse = m.shared == prompt_ids.len and m.shared > 1;
+        if (!full_reuse and self.wouldCheckOut(m.idx, m.shared, prompt_ids.len, has_slot)) {
+            plan.checkout = true;
+            const sizes = self.kvSizes(&e.snapshot);
+            plan.checkout_bytes = sizes.total;
+            plan.checkout_layer = sizes.layer;
+        }
+        return plan;
+    }
+
+    /// A snapshot's KV at the backend's allocation size (what the recorder will count for it), and its largest layer.
+    fn kvSizes(self: *const HotPrefixCache, snap: *const KVCacheSnapshot) struct { total: u64, layer: u64 } {
+        const l = self.ledger();
+        var total: u64 = 0;
+        var layer: u64 = 0;
+        for (snap.entries) |*ent| {
+            if (!ent.initialized) continue;
+            var one: u64 = 0;
+            for ([_]mlx.mlx_array{ ent.keys, ent.values, ent.keys_scales, ent.keys_biases, ent.values_scales, ent.values_biases }) |a| {
+                if (a.ctx == null) continue;
+                const raw: u64 = @as(u64, mlx.mlx_array_size(a)) * @as(u64, mlx.mlx_array_itemsize(a));
+                one +|= if (l) |ll| ll.sizedBytes(raw) else raw;
+            }
+            total +|= one;
+            layer = @max(layer, one);
+        }
+        return .{ .total = total, .layer = layer };
+    }
+
+    /// Whether a restore of entry `idx` at `shared` rows would check it out (the decision `checkoutIfEligible` takes).
+    fn wouldCheckOut(self: *const HotPrefixCache, idx: usize, shared: usize, prompt_len: usize, has_slot: bool) bool {
         const e = &self.entries.items[idx];
-        if (!checkoutEligible(
+        return checkoutEligible(
             self.ssd_first,
             restoreMoveEnabled(),
             self.pending_disk != null or self.finishing_disk != null,
             e.tokens.len,
             shared,
             prompt_len,
-            slot_id != null,
-        )) return false;
-        e.checked_out_by = slot_id;
-        log.info("  [hot-cache] checked out {d}-token entry to the slot (restore by move; the append donates in place)\n", .{e.tokens.len});
-        return true;
+            has_slot,
+        );
     }
 
-    /// Restore by move on demand: the admission pass found this slot's share does not fit (its first
-    /// append would copy the whole prefix). Takes the checkout `checkoutIfEligible` takes up front in
-    /// SSD-first mode, on the entry the slot just restored.
-    pub fn checkoutRestored(self: *HotPrefixCache, slot_id: usize, prompt_len: usize) bool {
-        const used = self.last_restored_used orelse return false;
-        for (self.entries.items) |*e| {
-            if (e.last_used != used) continue;
-            // A module snapshot has no KV handles to donate.
-            if (e.checked_out_by != null or e.module != null) return false;
-            if (!checkoutEligible(true, restoreMoveEnabled(), self.pending_disk != null or self.finishing_disk != null, e.tokens.len, self.last_restored_shared, prompt_len, true)) return false;
-            e.checked_out_by = slot_id;
-            log.info("  [hot-cache] checked out {d}-token entry to the slot (the share does not fit; the append donates in place)\n", .{e.tokens.len});
-            return true;
-        }
-        return false;
+    /// Take the checkout: mark the entry as this slot's; `donateCheckout` releases the handles
+    /// at the last moment before the slot's first write. The check-out move takes the entry's KV buffers into the
+    /// slot's account (keyed by it, OL6), and the entry gives no credit while it is out. Returns the moved bytes, or
+    /// null when it was not taken (the admission bill's input).
+    fn checkoutIfEligible(self: *HotPrefixCache, idx: usize, shared: usize, prompt_len: usize, slot_id: ?usize) ?u64 {
+        if (!self.wouldCheckOut(idx, shared, prompt_len, slot_id != null)) return null;
+        const e = &self.entries.items[idx];
+        e.checked_out_by = slot_id;
+        var moved: u64 = 0;
+        if (self.ledger()) |l| if (!e.account.isNone()) {
+            l.setCheckedOut(e.account, true);
+            var list: ArrayList = .empty;
+            self.addKvArrays(&list, &e.snapshot);
+            moved = self.moveArrays(.check_out, &list, @bitCast(@as(u64, slot_id.?)));
+        };
+        log.info("  [hot-cache] checked out {d}-token entry to the slot (restore by move; the append donates in place)\n", .{e.tokens.len});
+        return moved;
     }
 
     /// Restore by move, the transfer: give up the entry's own handles so the slot is the sole
@@ -2116,7 +2421,14 @@ pub const HotPrefixCache = struct {
             if (e.checked_out_by != slot_id) continue;
             const tokens_len = e.tokens.len;
             if (!e.checkout_donated) {
-                // Nothing was handed over; only the mark is undone (no LRU bump for a request that never ran).
+                // Nothing was handed over; only the mark is undone (no LRU bump for a request that never ran). The
+                // return move gives the entry its buffers back before the slot's account closes.
+                if (self.ledger()) |l| if (!e.account.isNone()) {
+                    var list: ArrayList = .empty;
+                    self.addKvArrays(&list, &e.snapshot);
+                    _ = self.moveArrays(.@"return", &list, e.account);
+                    l.setCheckedOut(e.account, false);
+                };
                 e.checked_out_by = null;
                 if (e.disk_dirty) self.disk_dirty = true;
                 log.info("  [hot-cache] checked-out entry returned intact: {s} ({d} tokens; the append never ran)\n", .{ reason, tokens_len });
@@ -2163,6 +2475,8 @@ pub const HotPrefixCache = struct {
     ) !CommitStatus {
         var retained = false;
         defer if (!retained) plugin_driver.auxFree(binding.xfm, snapshot);
+        self.in_commit = true;
+        defer self.in_commit = false;
         if (!self.ram_enabled or self.max_entries == 0) return .declined;
         if (snapshot == null) return .declined;
         if (ids.len == 0) return .declined;
@@ -2214,6 +2528,13 @@ pub const HotPrefixCache = struct {
         retained = true;
         self.current_kv_bytes += aux_bytes;
         const last = self.entries.items.len - 1;
+        // The hand-over: the snapshot's buffers, as the plugin lists them, move to the entry's own account.
+        {
+            const e = &self.entries.items[last];
+            e.account = self.openAccount();
+            self.moveModule(e.module.?, e.account);
+            if (self.commit_ctx) |c| self.lendTo(e, c.borrower);
+        }
         if (tail_from == 0) self.registerModuleEntry(&self.entries.items[last]);
         if (over) {
             // Held for the writer only: a state the tier did not take would overshoot for good.
@@ -2451,7 +2772,7 @@ pub const HotPrefixCache = struct {
 
     /// A removal moves its bill into a free holder; pressure and holder exhaustion cancel only it.
     fn releaseModuleEntry(self: *HotPrefixCache, e: *Entry, cancellation: ?kv_disk_cache.DiskTier.ModuleCancellation) void {
-        defer freeEntryOwnedState(self.allocator, e);
+        defer self.freeEntry(e);
         const m = e.module orelse return;
         if (!self.moduleExportOwed(m)) return;
         if (cancellation) |reason| {
@@ -2468,7 +2789,11 @@ pub const HotPrefixCache = struct {
             .has_tools = e.has_tools,
             .media = e.media,
             .module = m,
+            // The entry's account goes with its buffers: a pending one now, given back at step 3.
+            .account = e.account,
         };
+        if (self.ledger()) |l| if (!e.account.isNone()) l.setPending(e.account, true);
+        e.account = .none;
         e.module = null;
         e.tokens = &.{};
         e.media = &.{};
@@ -2491,8 +2816,7 @@ pub const HotPrefixCache = struct {
         const p = if (slot.*) |*pp| pp else return;
         const m = p.module orelse return;
         self.cancelModule(m, reason);
-        p.deinit(self.allocator);
-        slot.* = null;
+        self.freeHolder(slot);
     }
 
     fn cancelPendingModules(self: *HotPrefixCache, reason: kv_disk_cache.DiskTier.ModuleCancellation) void {
@@ -2579,6 +2903,8 @@ pub const HotPrefixCache = struct {
         prompt_len: usize,
         ring_tail: ?KVCacheSnapshot,
     ) !CommitStatus {
+        self.in_commit = true;
+        defer self.in_commit = false;
         const quant_config = source_cache.config;
         var new_tail = ring_tail;
         defer if (new_tail) |*t| t.deinit();
@@ -2596,15 +2922,14 @@ pub const HotPrefixCache = struct {
 
         // Record what the live cache holds now, before any byte-budget trim.
         if (self.ssd_first and self.disk != null and disk_tokens.len > 0) {
-            self.capturePendingDisk(source_cache, disk_tokens, has_tools, disk_media, ssm_cps, if (disk_spec) dflash else null, if (disk_spec) mtp else null);
+            // The holder shares the slot's live buffers until the slot is freed: the slot's loan.
+            if (self.capturePendingDisk(source_cache, disk_tokens, has_tools, disk_media, ssm_cps, if (disk_spec) dflash else null, if (disk_spec) mtp else null))
+                if (self.commit_ctx) |c| if (!c.borrower.isNone()) c.lend(self.pending_disk.?.account);
         }
         // The record shares the live KV; on an error return nothing consumes it and the slot's
         // KVCache deinit then frees nothing. Function scope on purpose.
         errdefer if (self.pending_disk) |*p| {
-            if (p.module == null) {
-                p.deinit(self.allocator);
-                self.pending_disk = null;
-            }
+            if (p.module == null) self.freeHolder(&self.pending_disk);
         };
 
         if (!self.ram_enabled) {
@@ -2685,6 +3010,8 @@ pub const HotPrefixCache = struct {
         // once mid-conversation and then cold-prefills every turn while the
         // cap "holds" zero bytes. Retain the longest restorable prefix that
         // fits instead; decline only when nothing above the floor does.
+        // A checked-out session whose trimmed copy was refused lands whole: no last-resort eviction of it.
+        var keep_whole = false;
         if (self.max_kv_bytes > 0 and new_bytes > self.max_kv_bytes) {
             var trimmed_ok = false;
             var decline: TrimDecline = .no_restorable_prefix;
@@ -2727,6 +3054,19 @@ pub const HotPrefixCache = struct {
                         });
                         return .{ .kept_resident = self.entries.items[idx].tokens.len };
                     }
+                }
+                // The copy allocates its rows' layout bytes beside the slot's buffers: claimed first. Refused, a
+                // checked-out session lands whole as a share (it allocates nothing, and the session stays); any other
+                // candidate is declined.
+                if (!self.claimCopy(@as(u64, tl) *| row_bytes)) {
+                    if (replace_idx) |idx| if (self.entries.items[idx].checked_out_by != null) {
+                        keep_whole = true;
+                        log.info("  [hot-cache] trimmed copy to {d} tokens does not fit beside the records: the checked-out session lands whole\n", .{tl});
+                        trimmed_ok = true;
+                        break :trim_blk;
+                    };
+                    decline = .copy_not_claimed;
+                    break :trim_blk;
                 }
                 // A capped bank: the copy is live beside the cache, and nothing evicts on live memory.
                 if (self.evict_before_copy) replace_idx = self.roomBeforeCopy(trimmedEntryBytes(tl, row_bytes, eff_cps), replace_idx, cache_key);
@@ -2826,6 +3166,26 @@ pub const HotPrefixCache = struct {
                 return .declined;
             }
         }
+        // The hand-over, a named move with no claim: the committed KV, ring tail, this turn's checkpoints and the spec
+        // payloads leave the slot's account for the entry's (a replacement keeps its entry's account). A buffer the
+        // pending holder captured moves on to the entry, which keeps it when the holder is cancelled. Checkpoints the
+        // entry inherits below stay in their donor's account.
+        const acct: Handle = if (replace_idx) |idx| blk: {
+            const e = &self.entries.items[idx];
+            if (e.account.isNone()) e.account = self.openAccount();
+            break :blk e.account;
+        } else self.openAccount();
+        const borrower: Handle = if (self.commit_ctx) |c| c.borrower else .none;
+        errdefer if (replace_idx == null) self.closeAccount(acct, borrower);
+        {
+            var list: ArrayList = .empty;
+            self.addKvArrays(&list, &new_snap);
+            if (new_tail) |*t| self.addKvArrays(&list, t);
+            self.addCpArrays(&list, eff_cps);
+            self.addSpecArrays(&list, if (new_dflash) |*d| d else null);
+            self.addSpecArrays(&list, if (new_mtp) |*m| m else null);
+            _ = self.moveArrays(.hand_over, &list, acct);
+        }
         // Ownership of the checkpoint slice transfers to the cache
         // UNCONDITIONALLY — success, decline, or error (#330 adjacent: the
         // scheduler's `catch` arm also freed them, so every failed commit was
@@ -2858,6 +3218,7 @@ pub const HotPrefixCache = struct {
         // Inherit by refcount-SHARE, never copy: the buffers are already
         // resident, so this costs GPU memory only in the accounting, and only
         // until the donor is evicted.
+        var inherited_from: Handle = .none;
         if (replace_idx == null) inherit: {
             const donor = self.bestCheckpointDonor(eff_tokens, has_tools, eff_media, quant_config) orelse
                 break :inherit;
@@ -2868,6 +3229,7 @@ pub const HotPrefixCache = struct {
             else
                 self.max_kv_bytes - new_bytes;
             const donor_cps = self.entries.items[donor.idx].ssm_checkpoints.?;
+            const donor_account = self.entries.items[donor.idx].account;
             const prompt_cap = @min(if (prompt_len == 0) eff_tokens.len else prompt_len, eff_tokens.len);
             const inherit_limit = @min(donor.shared, prompt_cap);
             const cloned = (cloneCheckpointsUpTo(self.allocator, donor_cps, inherit_limit, budget) catch |err| {
@@ -2922,6 +3284,7 @@ pub const HotPrefixCache = struct {
             for (eff_cps.?) |*cp| inherited_bytes += ssmCheckpointBytes(cp);
             new_bytes = new_bytes - new_ssm_bytes + inherited_bytes;
             new_ssm_bytes = inherited_bytes;
+            inherited_from = donor_account;
             log.info("  [hot-cache] inherited {d} checkpoints (<= {d} tokens) from a shared prefix\n", .{
                 eff_cps.?.len,
                 inherit_limit,
@@ -2991,8 +3354,10 @@ pub const HotPrefixCache = struct {
             e.mtp = new_mtp;
             e.mtp_bytes = new_mtp_bytes;
             // Restore by move: the replacement the checkout promised; the entry is whole again.
+            if (e.checked_out_by != null) if (self.ledger()) |l| l.setCheckedOut(e.account, false);
             e.checked_out_by = null;
             e.checkout_donated = false;
+            self.lendTo(e, borrower);
             e.last_used = self.bumpCounter();
             e.touched_ms = crt.monotonicMs();
             e.disk_dirty = self.disk != null;
@@ -3005,13 +3370,13 @@ pub const HotPrefixCache = struct {
             // this entry's checkpoints; eviction of the sole entry is the
             // last resort that keeps the load-time headroom clamp real.
             if (self.max_kv_bytes > 0) {
-                while (self.current_kv_bytes > self.max_kv_bytes and
+                while (self.residentBytes() > self.max_kv_bytes and
                     self.entries.items.len > 1)
                 {
                     if (!self.evictOneLruProgress("byte budget", null)) break;
                 }
                 self.shedCheckpointsToFit();
-                while (self.current_kv_bytes > self.max_kv_bytes and
+                while (!keep_whole and self.residentBytes() > self.max_kv_bytes and
                     self.entries.items.len > 0)
                 {
                     if (!self.evictOneLruProgress("byte budget", null)) break;
@@ -3026,7 +3391,7 @@ pub const HotPrefixCache = struct {
             if (!self.evictOneLruProgress("count cap", cache_key)) break;
         }
         if (self.max_kv_bytes > 0) {
-            while (self.current_kv_bytes + new_bytes > self.max_kv_bytes and self.entries.items.len > 0) {
+            while (self.residentBytes() + new_bytes > self.max_kv_bytes and self.entries.items.len > 0) {
                 if (!self.evictOneLruProgress("byte budget", cache_key)) break;
             }
         }
@@ -3059,6 +3424,8 @@ pub const HotPrefixCache = struct {
             .mtp = new_mtp,
             .mtp_bytes = new_mtp_bytes,
             .disk_dirty = self.disk != null,
+            .account = acct,
+            .donor = inherited_from,
         }) catch |err| {
             self.allocator.free(tokens_owned);
             self.allocator.free(media_owned);
@@ -3074,6 +3441,7 @@ pub const HotPrefixCache = struct {
         };
         new_tail = null;
         self.current_kv_bytes += new_bytes;
+        self.lendTo(&self.entries.items[self.entries.items.len - 1], borrower);
         // The trim prices a prefix against the checkpoints that survive a shed, so the shed runs here too.
         if (self.max_kv_bytes > 0) self.shedCheckpointsToFit();
         if (self.disk != null) self.disk_dirty = true;
@@ -3121,6 +3489,17 @@ pub const HotPrefixCache = struct {
         const saved_cap = d.max_flush_bytes;
         d.max_flush_bytes = @max(saved_cap, kv_disk_cache.DECLINE_SPILL_FLUSH_FLOOR);
         defer d.max_flush_bytes = saved_cap;
+        // The spill's GPU copies of the rows it writes are a staging job of its own, claimed first (PC12); its host
+        // blobs are the writer's foreign account. Refused, nothing is spilled.
+        var job: Handle = .none;
+        const spill = if (self.commit_ctx) |c| c.spill else null;
+        if (spill) |sp| job = sp.begin(sp.ctx, @min(snap.bytes(), d.max_flush_bytes)) orelse {
+            log.info("  [disk-cache] declined RAM candidate not spilled: its staging does not fit beside the records\n", .{});
+            return;
+        };
+        defer if (spill) |sp| sp.end(sp.ctx);
+        const job_scope: ?accounts.Scope = if (self.ledger()) |l| (if (!job.isNone()) l.scope(job) else null) else null;
+        defer if (job_scope) |js| js.leave();
         const outcome = d.appendCommitWithSpec(snap.entries, snap.step, snap.config, tokens, has_tools, rec_media, cps, specs.dflash, specs.mtp, mlx.gpuStream()) catch |err| {
             log.warn("  [disk-cache] declined-candidate spill failed: {s}\n", .{@errorName(err)});
             return;
@@ -3144,30 +3523,30 @@ pub const HotPrefixCache = struct {
         ssm_cps: ?[]SSMCheckpoint,
         dflash: ?DflashCommit,
         mtp: ?DflashCommit,
-    ) void {
+    ) bool {
         if (self.pending_disk) |p| if (p.module != null) {
-            if (self.finishing_disk != null) return;
+            if (self.finishing_disk != null) return false;
             self.finishing_disk = p;
             self.pending_disk = null;
         };
-        if (self.finishing_disk) |p| if (p.module != null and self.pending_disk != null) return;
+        if (self.finishing_disk) |p| if (p.module != null and self.pending_disk != null) return false;
         if (self.pending_disk) |*old| {
             // A commit that extends the pending prefix covers it; another session's is parked for
             // the flushes to finish. At most one waits: an older one still parked is dropped.
             if (old.has_tools != has_tools or !std.mem.startsWith(u32, tokens, old.tokens)) {
                 if (self.finishing_disk) |*f| {
                     log.info("  [disk-cache] dropped an unfinished {d}-token snapshot for a newer session's\n", .{f.tokens.len});
-                    f.deinit(self.allocator);
+                    self.freeHolder(&self.finishing_disk);
                 }
                 self.finishing_disk = old.*;
+                self.pending_disk = null;
             } else {
-                old.deinit(self.allocator);
+                self.freeHolder(&self.pending_disk);
             }
-            self.pending_disk = null;
         }
         var snap = source_cache.snapshot() catch |err| {
             log.warn("  [disk-cache] live snapshot failed: {s} — flushing the RAM entry instead\n", .{@errorName(err)});
-            return;
+            return false;
         };
         // Dupe the spans FIRST: a media record must never reach the tier with
         // an empty list (token-only matching would then read placeholders as
@@ -3175,17 +3554,18 @@ pub const HotPrefixCache = struct {
         // still the source of truth, same as any failed capture.
         const media_owned = self.allocator.dupe(MediaSpan, media) catch {
             snap.deinit();
-            return;
+            return false;
         };
         var rec: PendingDiskFlush = .{
             .snapshot = snap,
             .tokens = self.allocator.dupe(u32, tokens) catch {
                 self.allocator.free(media_owned);
                 snap.deinit();
-                return;
+                return false;
             },
             .has_tools = has_tools,
             .media = media_owned,
+            .borrower = if (self.commit_ctx) |c| c.borrower else .none,
         };
         if (ssm_cps) |cps| {
             rec.ssm_cps = cloneCheckpointsUpTo(self.allocator, cps, std.math.maxInt(usize), null) catch null;
@@ -3207,6 +3587,8 @@ pub const HotPrefixCache = struct {
             } else |_| {}
         }
         self.pending_disk = rec;
+        self.adoptHolder(&self.pending_disk.?);
+        return true;
     }
 
     const EntrySpecs = struct {
@@ -3261,7 +3643,7 @@ pub const HotPrefixCache = struct {
             // Checked out: the bytes are the slot's, the snapshot is empty. Skipped before the allowance count.
             if (e.checked_out_by != null) continue;
             // Counted against the allowance before the vision skip: it occupies RAM either way.
-            idle_bytes +|= e.kv_bytes;
+            idle_bytes +|= self.entryBytes(e);
             // v9: media entries spill too — the tier's record carries the spans,
             // so the media-keyed rows are no longer ambiguous on disk. The spec
             // payloads describe rows past the first item under NO media key
@@ -3309,7 +3691,7 @@ pub const HotPrefixCache = struct {
         var evicted: usize = 0;
         while (idle_bytes > self.ssd_idle_mem) {
             const idx = self.oldestIdleIndex(newest_used, true) orelse break;
-            idle_bytes -|= self.entries.items[idx].kv_bytes;
+            idle_bytes -|= self.entryBytes(&self.entries.items[idx]);
             self.evictAt(idx, "SSD-first idle spill");
             evicted += 1;
         }
@@ -3323,7 +3705,7 @@ pub const HotPrefixCache = struct {
                 e.tokens.len,
                 @as(f64, @floatFromInt(e.kv_bytes)) / (1024.0 * 1024.0),
             });
-            idle_bytes -|= e.kv_bytes;
+            idle_bytes -|= self.entryBytes(e);
             self.evictAt(idx, "SSD-first idle allowance");
             evicted += 1;
         }
@@ -3417,14 +3799,12 @@ pub const HotPrefixCache = struct {
         if (p.module) |m| {
             const r = self.sliceModule(d, m, s);
             if (r == .owed or r == .busy) return r;
-            p.deinit(self.allocator);
-            slot.* = null;
+            self.freeHolder(slot);
             return r;
         }
         const r = appendSlice(d, &p.snapshot, p.tokens, p.has_tools, p.media, p.ssm_cps, specCommits(&p.dflash, &p.mtp), s);
         if (r == .owed) return r;
-        p.deinit(self.allocator);
-        slot.* = null;
+        self.freeHolder(slot);
         return r;
     }
 
@@ -3866,7 +4246,7 @@ pub const HotPrefixCache = struct {
     }
 
     fn shedCheckpointsToFit(self: *HotPrefixCache) void {
-        if (self.max_kv_bytes == 0 or self.current_kv_bytes <= self.max_kv_bytes) return;
+        if (self.max_kv_bytes == 0 or self.residentBytes() <= self.max_kv_bytes) return;
         if (self.entries.items.len == 0) return;
         var newest: *Entry = &self.entries.items[0];
         for (self.entries.items[1..]) |*e| {
@@ -3875,7 +4255,7 @@ pub const HotPrefixCache = struct {
         const cps = newest.ssm_checkpoints orelse return;
         var n = cps.len;
         var shed: usize = 0;
-        while (n > 1 and self.current_kv_bytes > self.max_kv_bytes) {
+        while (n > 1 and self.residentBytes() > self.max_kv_bytes) {
             const drop = transformer_mod.ssmCheckpointDropIndexLowAnchored(
                 cps[0..n],
                 self.cp_thin,
@@ -3957,7 +4337,7 @@ pub const HotPrefixCache = struct {
     fn roomBeforeCopy(self: *HotPrefixCache, copy_bytes: u64, replace_idx: ?usize, incoming_key: u64) ?usize {
         const target: ?u64 = if (replace_idx) |i| self.entries.items[i].last_used else null;
         var protect = target;
-        while (self.current_kv_bytes +| copy_bytes > self.max_kv_bytes) {
+        while (self.residentBytes() +| copy_bytes > self.max_kv_bytes) {
             const idx = self.lruIndexExcluding(protect, incoming_key) orelse {
                 if (protect == null) break;
                 protect = null;
@@ -3985,27 +4365,26 @@ pub const HotPrefixCache = struct {
         return self.entries.items.len != before;
     }
 
-    pub fn dropLastRestored(self: *HotPrefixCache) bool {
+    /// Drops what a slot restored from, by the slot's own restore result (OL7): RAM entry `entry_id` (0 = none) and
+    /// SSD record `disk_id`. Another slot's restore cannot be dropped through it.
+    pub fn dropRestored(self: *HotPrefixCache, entry_id: u64, disk_id: ?u64) bool {
         var dropped = false;
-        if (self.last_restored_disk_id) |id| {
-            self.last_restored_disk_id = null;
+        if (disk_id) |id| {
             if (self.disk) |*d| {
                 if (d.poisonId(id, "QSA history check")) dropped = true;
             }
         }
-        const used = self.last_restored_used orelse return dropped;
+        if (entry_id == 0) return dropped;
         for (self.entries.items, 0..) |*e, i| {
-            if (e.last_used != used) continue;
-            self.last_restored_used = null;
+            if (e.id != entry_id) continue;
             self.evictAt(i, "QSA history check");
             return true;
         }
-        self.last_restored_used = null;
         return dropped;
     }
 
-    pub fn dropQsaGapEntry(slot_cache: ?*HotPrefixCache) bool {
-        if (slot_cache) |hc| return hc.dropLastRestored();
+    pub fn dropQsaGapEntry(slot_cache: ?*HotPrefixCache, entry_id: u64, disk_id: ?u64) bool {
+        if (slot_cache) |hc| return hc.dropRestored(entry_id, disk_id);
         return false;
     }
 
@@ -4020,8 +4399,9 @@ pub const HotPrefixCache = struct {
         const had_ssm = evicted.ssm_checkpoints != null;
         const ssm_mb = @as(f64, @floatFromInt(evicted.ssm_bytes)) / (1024.0 * 1024.0);
         const key = evicted.cache_key;
-        const billed = evicted.kv_bytes;
-        self.current_kv_bytes -|= billed;
+        // What it was billed: its account's bytes, as the recorder counts them.
+        const billed = self.entryBytes(&evicted);
+        self.current_kv_bytes -|= evicted.kv_bytes;
         var live_before: usize = 0;
         _ = mlx.mlx_get_active_memory(&live_before);
         const parked_before = self.parkedBytes();
@@ -4046,8 +4426,6 @@ pub const HotPrefixCache = struct {
         }
     }
 
-    /// Bytes the cache currently holds resident. A hint for the connection thread's admission
-    /// guard; the decision that matters is made on the inference thread by `evictLruToAdmit`.
     /// Host bytes this cache's SSD writer holds for files not yet written (up to the permit,
     /// ~1 GiB), peaking at a long prefill's chunk boundary. Inference thread only.
     pub fn stagedHostBytes(self: *HotPrefixCache) u64 {
@@ -4055,7 +4433,11 @@ pub const HotPrefixCache = struct {
         return d.stagedHostBytes();
     }
 
+    /// The bytes the cache holds: its entries' and its pending holders' accounts, as the recorder counts them, each
+    /// buffer once whoever else shares it (PC10, PC11, PC38). Without a reserve, the cache's own figures (a holder's
+    /// module state only).
     pub fn residentBytes(self: *const HotPrefixCache) u64 {
+        if (self.ledger()) |l| return self.residentFrom(l);
         var bytes = self.current_kv_bytes;
         if (self.finishing_disk) |p| if (p.module) |m| {
             bytes +|= m.aux_bytes;
@@ -4066,9 +4448,47 @@ pub const HotPrefixCache = struct {
         return bytes;
     }
 
-    /// KV, checkpoint and spec bytes the two disk holders keep until their SSD flush lands. `residentBytes` bills a
-    /// holder's module state only, so these are in no other figure (they may share buffers with a live slot).
+    fn residentFrom(self: *const HotPrefixCache, l: entries_mod.Ledger) u64 {
+        var batch: [128]Handle = undefined;
+        var n: usize = 0;
+        var bytes: u64 = 0;
+        for (self.entries.items) |*e| {
+            if (e.account.isNone()) {
+                bytes +|= e.kv_bytes;
+                continue;
+            }
+            if (n == batch.len) {
+                bytes +|= l.heldSum(batch[0..n]);
+                n = 0;
+            }
+            batch[n] = e.account;
+            n += 1;
+        }
+        for ([_]*const ?PendingDiskFlush{ &self.finishing_disk, &self.pending_disk }) |holder| {
+            const p = if (holder.*) |*h| h else continue;
+            if (p.account.isNone()) {
+                if (p.module) |m| bytes +|= m.aux_bytes;
+                continue;
+            }
+            if (n == batch.len) {
+                bytes +|= l.heldSum(batch[0..n]);
+                n = 0;
+            }
+            batch[n] = p.account;
+            n += 1;
+        }
+        return bytes +| l.heldSum(batch[0..n]);
+    }
+
+    /// The bytes the two disk holders keep until their SSD flush lands: their accounts' (what cancelling them frees),
+    /// or without a reserve their KV, checkpoint and spec figures.
     pub fn parkedBytes(self: *const HotPrefixCache) u64 {
+        if (self.ledger()) |l| {
+            var hs: [2]Handle = .{ .none, .none };
+            if (self.finishing_disk) |p| hs[0] = p.account;
+            if (self.pending_disk) |p| hs[1] = p.account;
+            return l.heldSum(&hs);
+        }
         var bytes: u64 = 0;
         for ([_]*const ?PendingDiskFlush{ &self.finishing_disk, &self.pending_disk }) |holder| {
             const p = if (holder.*) |*h| h else continue;
@@ -4119,102 +4539,6 @@ pub const HotPrefixCache = struct {
         return 0;
     }
 
-    /// Bytes an eviction pass can prove it will get back: the residency minus the largest
-    /// single entry (a restore pins at most one, and the guard cannot know which).
-    pub fn reclaimableBytes(self: *const HotPrefixCache) u64 {
-        var largest: u64 = 0;
-        // A checked-out entry is neither restorable nor evictable; it comes off the base.
-        var checked_out: u64 = 0;
-        for (self.entries.items) |*e| {
-            if (e.checked_out_by != null) {
-                checked_out += e.kv_bytes;
-                continue;
-            }
-            largest = @max(largest, e.kv_bytes);
-        }
-        return self.residentBytes() -| checked_out -| largest;
-    }
-
-    /// One resident entry, reduced to what a connection thread may know about it (it may never
-    /// dereference `hot_prefix_cache`). `fingerprint` hashes the first `DIGEST_PREFIX_TOKENS`
-    /// ids, the restore floor; a shorter entry can never be pinned and gets no digest.
-    pub const EntryDigest = @import("../../../host/gpu_thread/scheduler.zig").HotCacheDigest;
-
-    pub const DIGEST_PREFIX_TOKENS: usize = MIN_CANCELLED_COMMIT_TOKENS;
-
-    /// FNV-1a over the first `DIGEST_PREFIX_TOKENS` ids; null under the restore floor.
-    pub fn prefixFingerprint(tokens: []const u32) ?u64 {
-        if (tokens.len < DIGEST_PREFIX_TOKENS) return null;
-        var h: u64 = 0xcbf29ce484222325;
-        for (tokens[0..DIGEST_PREFIX_TOKENS]) |t| {
-            h ^= t;
-            h *%= 0x100000001b3;
-        }
-        return h;
-    }
-
-    /// Snapshot the resident entries for publication. Caller owns the slice.
-    pub fn digestsAlloc(self: *const HotPrefixCache, allocator: std.mem.Allocator) ![]EntryDigest {
-        var out = std.ArrayList(EntryDigest).empty;
-        errdefer out.deinit(allocator);
-        for (self.entries.items) |*e| {
-            if (e.checked_out_by != null) continue;
-            const fp = prefixFingerprint(e.tokens) orelse continue;
-            try out.append(allocator, .{
-                .fingerprint = fp,
-                .len = @intCast(@min(e.tokens.len, std.math.maxInt(u32))),
-                .kv_bytes = e.kv_bytes,
-            });
-        }
-        return out.toOwnedSlice(allocator);
-    }
-
-    /// The connection thread's half of the rule: residency minus the largest entry this prompt
-    /// could restore from. The pin condition is the fingerprint match alone (a longer record
-    /// still restores, clamped); over-crediting is the unsafe direction.
-    pub fn reclaimableFromDigests(
-        digests: []const EntryDigest,
-        residency: u64,
-        prompt_fingerprint: ?u64,
-    ) u64 {
-        const fp = prompt_fingerprint orelse return residency;
-        var pinned: u64 = 0;
-        for (digests) |d| {
-            if (d.fingerprint == fp) pinned = @max(pinned, d.kv_bytes);
-        }
-        return residency -| pinned;
-    }
-
-    /// `reclaimableBytes` with the prompt in hand: only an entry this prompt could restore from
-    /// is unevictable. Conservative on both counts (key filters not applied, the LARGEST match
-    /// withheld), so never larger than the truth and never smaller than `reclaimableBytes()`.
-    pub fn reclaimableBytesFor(self: *const HotPrefixCache, prompt_tokens: []const u32) u64 {
-        var pinned: u64 = 0;
-        var checked_out: u64 = 0;
-        for (self.entries.items) |*e| {
-            if (e.checked_out_by != null) {
-                checked_out += e.kv_bytes;
-                continue;
-            }
-            const max_shared = @min(e.tokens.len, prompt_tokens.len);
-            var shared: usize = 0;
-            while (shared < max_shared and e.tokens[shared] == prompt_tokens[shared]) shared += 1;
-            if (shared < MIN_CANCELLED_COMMIT_TOKENS) continue;
-            pinned = @max(pinned, e.kv_bytes);
-        }
-        return self.residentBytes() -| checked_out -| pinned;
-    }
-
-    /// Evict least-recently-used entries until `fits()` says the request fits (#353): a cached
-    /// prefix is an optimization, the request is the work. Never evicts the entry this request
-    /// restored from; `fits` is re-asked after every eviction.
-    /// Smallest eviction whose live/billed ratio is meaningful.
-    pub const SHARED_RATIO_MIN_BYTES: u64 = 1 << 20;
-
-    /// An eviction returning less than 1/Nth of what the entry was billed gave the allocator
-    /// nothing (refcount-shared with a live cache). A ratio, not a floor: a small exclusive
-    /// entry also returns little.
-    pub const SHARED_RETURN_DIVISOR: u64 = 4;
 
     /// A restore is a lien on the whole entry: `KVCache.restore` shares the entire allocation
     /// and `truncate` frees nothing, so a slot that matched 11 tokens of a 524k entry held all
@@ -4228,62 +4552,6 @@ pub const HotPrefixCache = struct {
         if (kv_bytes < min_bytes) return false;
         if (shared == 0) return true;
         return entry_tokens > shared *| RESTORE_PIN_RATIO;
-    }
-
-    pub fn evictLruToAdmit(
-        self: *HotPrefixCache,
-        seq_tokens: u64,
-        ctx: ?*anyopaque,
-        fits: *const fn (?*anyopaque) bool,
-        protect_restored: bool,
-    ) EvictionReport {
-        var report = EvictionReport{};
-        while (!fits(ctx)) {
-            // Accounting bytes are what the entry was billed; live bytes are what the allocator got back.
-            var live_before: usize = 0;
-            _ = mlx.mlx_get_active_memory(&live_before);
-            const acct_before = self.residentBytes();
-            if (!self.evictForAdmission(if (protect_restored) self.last_restored_used else null)) break;
-            var live_after: usize = 0;
-            _ = mlx.mlx_get_active_memory(&live_after);
-            const freed_live: u64 = @as(u64, live_before) -| @as(u64, live_after);
-            report.entries += 1;
-            report.bytes += freed_live;
-            const acct_delta = acct_before -| self.residentBytes();
-            report.accounted_bytes += acct_delta;
-            // Judge only entries big enough for the ratio to mean something.
-            if (acct_delta >= SHARED_RATIO_MIN_BYTES and
-                freed_live * SHARED_RETURN_DIVISOR < acct_delta)
-            {
-                report.shared_stop = true;
-                break;
-            }
-        }
-        report.admitted = fits(ctx);
-        if (report.entries > 0) {
-            log.info("  [hot-cache] evicted {d} entries ({d} MB live, {d} MB billed) to admit a {d}-token prefill{s}\n", .{
-                report.entries,
-                report.bytes / (1024 * 1024),
-                report.accounted_bytes / (1024 * 1024),
-                seq_tokens,
-                if (report.shared_stop) " — stopped: the next entry is shared with a live request" else "",
-            });
-        }
-        return report;
-    }
-
-    fn evictForAdmission(self: *HotPrefixCache, protect: ?u64) bool {
-        if (self.finishing_disk) |p| if (p.module != null) {
-            self.cancelPendingModule(&self.finishing_disk, .memory_pressure);
-            return true;
-        };
-        if (self.pending_disk) |p| if (p.module != null) {
-            self.cancelPendingModule(&self.pending_disk, .memory_pressure);
-            return true;
-        };
-        const idx = self.lruIndexExcluding(protect, null) orelse return false;
-        self.evictAtWithCancellation(idx, "admitting a long prefill", .memory_pressure);
-        return true;
     }
 
     /// Least-recently-used entry index, skipping the one whose `last_used` equals `protect`.
@@ -4363,10 +4631,10 @@ pub const HotPrefixCache = struct {
         self.dropPendingSnapshots();
         if (self.entries.items.len == 0) return;
         log.info("  [hot-cache] invalidating all {d} entries: {s}\n", .{ self.entries.items.len, reason });
-        for (self.entries.items) |*e| {
-            freeEntryOwnedState(self.allocator, e);
+        while (self.entries.pop()) |e| {
+            var gone = e;
+            self.freeEntry(&gone);
         }
-        self.entries.clearRetainingCapacity();
         self.current_kv_bytes = 0;
     }
 
@@ -5557,7 +5825,6 @@ test "HotPrefixCache: peekMatchedTokens reads the match without touching the cac
     cache.entries.items[0].checked_out_by = 7;
     try testing.expectEqual(@as(usize, 3), cache.peekMatchedTokens(&[_]u32{ 1, 2, 3, 4, 5, 6 }, false, dense, false));
     try testing.expectEqual(@as(?usize, 7), cache.entries.items[0].checked_out_by);
-    try testing.expect(cache.last_restored_used == null);
 }
 
 test "HotPrefixCache: peekMatchedTokens agrees with the hybrid lookup on the restorable checkpoint" {
@@ -7968,7 +8235,7 @@ test "HotPrefixCache: shed rescues an interior QSA bank" {
     try testing.expect(transformer_mod.checkpointListHasQsaPooled(kept));
 }
 
-test "HotPrefixCache: dropLastRestored removes the restored entry so the next lookup is cold" {
+test "HotPrefixCache: dropRestored removes the slot's restored entry so the next lookup is cold" {
     const s = mlx.gpuStream();
     const tokens = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
     var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
@@ -7991,7 +8258,7 @@ test "HotPrefixCache: dropLastRestored removes the restored entry so the next lo
     var moe_off: usize = 0;
     const first = try hc.lookupAndRestore(&target_cache, &moe_off, &target, s, &tokens, false, &.{}, null, null);
     try testing.expect(first.matched > 0);
-    try testing.expect(hc.dropLastRestored());
+    try testing.expect(hc.dropRestored(first.entry_id, first.disk_id));
     try testing.expectEqual(@as(usize, 0), hc.entryCount());
     var target2 = pcEmptySsm();
     defer pcFreeQsaHybrid(&target2);
@@ -8049,7 +8316,7 @@ test "HotPrefixCache: QSA self-heal drops the slot model cache and leaves a sibl
     const rb = try slot_hc.lookupAndRestore(&tgt_b, &moe_b, &ssm_b, s, &tokens_b, false, &.{}, null, null);
     try testing.expect(rb.matched > 0);
 
-    try testing.expect(HotPrefixCache.dropQsaGapEntry(&slot_hc));
+    try testing.expect(HotPrefixCache.dropQsaGapEntry(&slot_hc, rb.entry_id, rb.disk_id));
     try testing.expectEqual(@as(usize, 0), slot_hc.entryCount());
     try testing.expectEqual(@as(usize, 1), last_loaded.entryCount());
 }
@@ -8720,7 +8987,7 @@ test "HotPrefixCache: dropping a disk hybrid restore poisons that disk entry" {
     var moe_off: usize = 0;
     const res = try hc2.lookupAndRestore(&cache2, &moe_off, &ssm2, s, &tokens, false, &.{}, null, null);
     try testing.expect(res.matched > 0);
-    try testing.expect(hc2.dropLastRestored());
+    try testing.expect(hc2.dropRestored(res.entry_id, res.disk_id));
     try testing.expect(hc2.disk.?.entryPoisoned(disk_id));
 
     var cache3 = try KVCache.init(testing.allocator, 3);
@@ -8939,74 +9206,7 @@ test "prefix cache: an inherited checkpoint SHARES the donor's buffers and is bu
     try testing.expectEqual(@as(f32, 1000.0), pcSsmVal(dst[0].ssm_state, 0, s));
 }
 
-test "evictLruToAdmit: oldest first, never the entry THIS request restored, and shared bytes are not counted as freed" {
-    // "Most recently used" is not "the entry this request restored", and a restored entry's
-    // shared buffers return nothing to the allocator when evicted.
-    const s = mlx.gpuStream();
-    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
-    defer hc.deinit();
-
-    var toks_a: [4096]u32 = undefined;
-    for (&toks_a, 0..) |*t, i| t.* = @intCast(i + 1);
-    var toks_b: [4096]u32 = undefined;
-    for (&toks_b, 0..) |*t, i| t.* = @intCast(i + 1_000_001);
-    var toks_c: [4096]u32 = undefined;
-    for (&toks_c, 0..) |*t, i| t.* = @intCast(i + 2_000_001);
-
-    inline for (.{ &toks_a, &toks_b, &toks_c }) |toks| {
-        var cache = try KVCache.init(testing.allocator, 8);
-        defer cache.deinit();
-        try testFillCache(&cache, s, 8, 4096);
-        // Materialize before committing: an unevaluated cache owns no Metal buffer at all.
-        for (cache.entries) |*e| {
-            if (e.keys.ctx != null) _ = mlx.mlx_array_eval(e.keys);
-            if (e.values.ctx != null) _ = mlx.mlx_array_eval(e.values);
-        }
-        _ = try hc.commit(&cache, toks, false);
-    }
-    try testing.expectEqual(@as(usize, 3), hc.entryCount());
-    var live_resident: usize = 0;
-    _ = mlx.mlx_get_active_memory(&live_resident);
-    try testing.expect(live_resident > 4 * 1024 * 1024);
-
-    // This request restores B, the middle entry. The target cache stays alive: that is what makes B shared.
-    var live_b = try KVCache.init(testing.allocator, 8);
-    defer live_b.deinit();
-    var moe_off: usize = 0;
-    const hit = try hc.lookupAndRestore(&live_b, &moe_off, null, s, &toks_b, false, &.{}, null, null);
-    try testing.expect(hit.full_match);
-    try testing.expect(hc.last_restored_used != null);
-
-    const Never = struct {
-        fn call(ctx: ?*anyopaque) bool {
-            _ = ctx;
-            return false;
-        }
-    };
-    const rep = hc.evictLruToAdmit(458_832, null, Never.call, true);
-    try testing.expect(!rep.admitted);
-    try testing.expectEqual(@as(usize, 2), rep.entries); // A and C, oldest first
-    try testing.expectEqual(@as(usize, 1), hc.entryCount());
-    var probe_cache = try KVCache.init(testing.allocator, 8);
-    defer probe_cache.deinit();
-    var off2: usize = 0;
-    const still_b = try hc.lookupAndRestore(&probe_cache, &off2, null, s, &toks_b, false, &.{}, null, null);
-    try testing.expect(still_b.full_match);
-    // An exclusive eviction may return MORE than it was billed (capacity rounding).
-    try testing.expect(rep.bytes > 0);
-    try testing.expect(rep.bytes * HotPrefixCache.SHARED_RETURN_DIVISOR >= rep.accounted_bytes);
-    try testing.expect(!rep.shared_stop);
-
-    // Unprotected, B goes too, and the allocator gets ~nothing back, which the pass notices.
-    const rest = hc.evictLruToAdmit(458_832, null, Never.call, false);
-    try testing.expect(!rest.admitted);
-    try testing.expectEqual(@as(usize, 0), hc.entryCount());
-    try testing.expect(rest.accounted_bytes > 0);
-    try testing.expect(rest.bytes * HotPrefixCache.SHARED_RETURN_DIVISOR < rest.accounted_bytes);
-    try testing.expect(rest.shared_stop);
-}
-
-test "a trivial share of a whole session is a LIEN, and the admission pass gets the entry back" {
+test "a trivial share of a whole session is a LIEN: declined, nothing restored" {
     // Live shape: a cold 786k prompt shared eleven tokens with the one resident 524k entry, the
     // restore shared the whole 11.5 GB into the slot, and the admission pass could not touch it.
     const t = testing;
@@ -9049,24 +9249,10 @@ test "a trivial share of a whole session is a LIEN, and the admission pass gets 
     try t.expectEqual(@as(usize, 0), hit.matched);
     try t.expect(!hit.full_match);
     try t.expectEqual(@as(usize, 0), moe_off);
-    try t.expect(hc.last_restored_used == null);
     try t.expectEqual(@as(usize, 0), slot_cache.step);
-
-    // ...so the admission pass reclaims it, and reclaims real bytes.
-    const Fits = struct {
-        fn call(ctx: ?*anyopaque) bool {
-            const cache: *HotPrefixCache = @ptrCast(@alignCast(ctx.?));
-            return cache.entryCount() == 0;
-        }
-    };
-    const rep = hc.evictLruToAdmit(786_369, &hc, Fits.call, true);
-    try t.expect(rep.admitted);
-    try t.expectEqual(@as(usize, 1), rep.entries);
-    try t.expect(rep.bytes > 0);
-    try t.expect(!rep.shared_stop);
 }
 
-test "a PROPORTIONATE share still restores, and is still protected" {
+test "a PROPORTIONATE share still restores" {
     // The inverse: an entry a request genuinely continues hands back most of what it pins.
     const t = testing;
     const s = mlx.gpuStream();
@@ -9094,16 +9280,6 @@ test "a PROPORTIONATE share still restores, and is still protected" {
     var moe_off: usize = 0;
     const hit = try hc.lookupAndRestore(&slot_cache, &moe_off, null, s, &warm, false, &.{}, null, null);
     try t.expectEqual(@as(usize, 2048), hit.matched);
-    try t.expect(hc.last_restored_used != null);
-
-    const Never = struct {
-        fn call(ctx: ?*anyopaque) bool {
-            _ = ctx;
-            return false;
-        }
-    };
-    const rep = hc.evictLruToAdmit(786_369, null, Never.call, true);
-    try t.expectEqual(@as(usize, 0), rep.entries);
     try t.expectEqual(@as(usize, 1), hc.entryCount());
 
     // The rule is SSD-first's. Off it, even the lien restores.
@@ -9147,7 +9323,7 @@ test "probes: every eviction records its bill and what the allocator returned; a
     hc.evictOneLru("byte budget", null);
     const billed_a = hc.evicted_billed_bytes;
     try testing.expect(billed_a > 1 << 20);
-    try testing.expect(hc.evicted_live_bytes * HotPrefixCache.SHARED_RETURN_DIVISOR >= billed_a);
+    try testing.expect(hc.evicted_live_bytes * 4 >= billed_a);
 
     // B is restored into a live cache first: its eviction is billed in full and returns nothing.
     var live_b = try KVCache.init(testing.allocator, 8);
@@ -9158,7 +9334,7 @@ test "probes: every eviction records its bill and what the allocator returned; a
     hc.evictOneLru("byte budget", null);
     try testing.expectEqual(@as(usize, 0), hc.entryCount());
     try testing.expect(hc.evicted_billed_bytes - billed_a > 1 << 20);
-    try testing.expect((hc.evicted_live_bytes - live_a) * HotPrefixCache.SHARED_RETURN_DIVISOR < hc.evicted_billed_bytes - billed_a);
+    try testing.expect((hc.evicted_live_bytes - live_a) * 4 < hc.evicted_billed_bytes - billed_a);
 
     // A checkout is counted with its bytes, and an idle check remembers it.
     restore_move_override = true;
@@ -9207,7 +9383,7 @@ test "probes: a snapshot parked for the SSD tier is counted while it waits and g
 }
 
 test "a 0-token outcome is not a restore: no LRU bump, no protection, and the entry stays evictable" {
-    // A 0-token restore outcome used to leave `last_restored_used` set, shielding a fully
+    // A 0-token restore outcome used to leave the cache's restore marker set, shielding a fully
     // reclaimable entry from the admission pass trying to admit the request its miss condemned.
     const t = testing;
     const s = mlx.gpuStream();
@@ -9256,22 +9432,9 @@ test "a 0-token outcome is not a restore: no LRU bump, no protection, and the en
     try t.expectEqual(@as(usize, 0), moe_off);
     try t.expectEqual(@as(usize, 0), slot_cache.step);
 
-    // ...therefore nothing to protect, nothing to promote, and nothing
-    // checked out to another slot.
-    try t.expect(hc.last_restored_used == null);
+    // ...therefore nothing to promote, and nothing checked out to another slot.
     try t.expectEqual(used_before, hc.entries.items[hybrid_idx].last_used);
     try t.expectEqual(@as(?usize, null), hc.entries.items[hybrid_idx].checked_out_by);
-
-    // The admission pass takes the decoy first, then the entry that delivered nothing.
-    const Fits = struct {
-        fn call(ctx: ?*anyopaque) bool {
-            const cache: *HotPrefixCache = @ptrCast(@alignCast(ctx.?));
-            return cache.entryCount() == 0;
-        }
-    };
-    const rep = hc.evictLruToAdmit(600_000, &hc, Fits.call, true);
-    try t.expect(rep.admitted);
-    try t.expectEqual(@as(usize, 2), rep.entries);
 }
 
 test "the lien weighs the share a restore DELIVERS, not the one it matched" {
@@ -9345,21 +9508,7 @@ test "the lien weighs the share a restore DELIVERS, not the one it matched" {
     try t.expectEqual(@as(usize, 0), hit.matched);
     try t.expectEqual(@as(usize, 0), moe_off);
     try t.expectEqual(@as(usize, 0), slot_cache.step);
-    try t.expect(hc.last_restored_used == null);
     try t.expectEqual(used_before, hc.entries.items[0].last_used);
-
-    // ...and the admission pass gets real bytes back for it.
-    const Fits = struct {
-        fn call(ctx: ?*anyopaque) bool {
-            const cache: *HotPrefixCache = @ptrCast(@alignCast(ctx.?));
-            return cache.entryCount() == 0;
-        }
-    };
-    const rep = hc.evictLruToAdmit(600_000, &hc, Fits.call, true);
-    try t.expect(rep.admitted);
-    try t.expectEqual(@as(usize, 1), rep.entries);
-    // Billed bytes: the live allocator delta is not deterministic on the CI runner.
-    try t.expect(rep.accounted_bytes > 0);
 }
 test "spec adopt: a qwen4 head target declines a payload with no QSA half; KV-only targets are unaffected" {
     // The qwen4_exp head's KV is meaningless without its index-key history, so the two halves
@@ -10096,145 +10245,6 @@ test "DiskTier.holdsFullPrefix: the INDEX must agree before a RAM copy is discar
 
     tier.entries.items[0].kv_len = 400;
     try testing.expect(!tier.holdsFullPrefix(cache.entries, cache.step, &tokens, false, cache.config, &.{}));
-}
-
-test "SSD-first: one resident session makes reclaimableBytes truthfully ZERO" {
-    // Under SSD-first RAM holds exactly the active session at rest, so the largest entry is the
-    // only entry and the provable discount is 0 (its buffers are the live KV).
-    const io = std.testing.io;
-    const s = mlx.gpuStream();
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var buf: [512]u8 = undefined;
-    const root_len = try tmp.dir.realPath(io, &buf);
-
-    var tokens_a: [600]u32 = undefined;
-    for (&tokens_a, 0..) |*t, i| t.* = @intCast(i + 7);
-    var tokens_b: [600]u32 = undefined;
-    for (&tokens_b, 0..) |*t, i| t.* = @intCast(i + 90_000);
-
-    var cache = try KVCache.init(testing.allocator, 1);
-    defer cache.deinit();
-    try testFillCache(&cache, s, 1, 600);
-
-    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
-    hc.ssd_first = true;
-    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, buf[0..root_len], "fp-reclaim", 0, 128);
-    defer hc.deinit();
-
-    _ = try hc.commit(&cache, &tokens_a, false);
-    hc.flushPendingDisk(s);
-    try testing.expectEqual(@as(usize, 1), hc.entryCount());
-    try testing.expect(hc.residentBytes() > 0);
-    try testing.expectEqual(@as(u64, 0), hc.reclaimableBytes());
-
-    // Mid-switch, two sessions are briefly resident and the non-active one is reclaimable.
-    _ = try hc.commit(&cache, &tokens_b, false);
-    hc.flushPendingDisk(s);
-    try testing.expectEqual(@as(usize, 2), hc.entryCount());
-    try testing.expect(hc.reclaimableBytes() > 0);
-
-    // ...and the idle spill returns it to 0 without evicting the session being served.
-    hc.spillIdleEntries(s);
-    try testing.expectEqual(@as(usize, 1), hc.entryCount());
-    try testing.expectEqual(@as(u64, 0), hc.reclaimableBytes());
-}
-
-test "reclaimableBytesFor: only an entry the PROMPT could restore from is unevictable" {
-    // The guard's credit with the prompt in hand: the prompt-blind rule always subtracts the
-    // whole cache under one-session-resident.
-    const s = mlx.gpuStream();
-
-    var tokens_a: [600]u32 = undefined;
-    for (&tokens_a, 0..) |*t, i| t.* = @intCast(i + 7);
-    var tokens_b: [600]u32 = undefined;
-    for (&tokens_b, 0..) |*t, i| t.* = @intCast(i + 90_000);
-
-    var cache = try KVCache.init(testing.allocator, 1);
-    defer cache.deinit();
-    try testFillCache(&cache, s, 1, 600);
-
-    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
-    hc.ssd_first = true;
-    defer hc.deinit();
-    _ = try hc.commit(&cache, &tokens_a, false);
-    try testing.expectEqual(@as(usize, 1), hc.entryCount());
-    const resident = hc.residentBytes();
-    try testing.expect(resident > 0);
-
-    // (1) The prompt extends the resident session: nothing to reclaim.
-    try testing.expectEqual(@as(u64, 0), hc.reclaimableBytesFor(&tokens_a));
-    try testing.expectEqual(@as(u64, 0), hc.reclaimableBytes());
-
-    // (2) A different session's prompt: the bytes are reclaimable.
-    try testing.expectEqual(resident, hc.reclaimableBytesFor(&tokens_b));
-    try testing.expect(hc.reclaimableBytesFor(&tokens_b) > hc.reclaimableBytes());
-
-    // A prefix too short to restore from does not pin the entry either.
-    var barely: [600]u32 = undefined;
-    for (&barely, 0..) |*t, i| t.* = @intCast(i + 7);
-    for (barely[MIN_CANCELLED_COMMIT_TOKENS - 8 ..]) |*t| t.* = 424_242;
-    try testing.expectEqual(resident, hc.reclaimableBytesFor(&barely));
-
-    // (3) Two entries, prompt matches one: only that one is withheld.
-    _ = try hc.commit(&cache, &tokens_b, false);
-    try testing.expectEqual(@as(usize, 2), hc.entryCount());
-    const both = hc.residentBytes();
-    const credit_a = hc.reclaimableBytesFor(&tokens_a);
-    try testing.expect(credit_a > 0 and credit_a < both);
-    try testing.expect(credit_a >= hc.reclaimableBytes());
-}
-
-test "EntryDigest: the published snapshot answers the reclaimable question without the cache" {
-    // The guard reads a published snapshot of these digests instead of the cache.
-    const s = mlx.gpuStream();
-    const A = testing.allocator;
-
-    var tokens_a: [600]u32 = undefined;
-    for (&tokens_a, 0..) |*t, i| t.* = @intCast(i + 7);
-    var tokens_b: [600]u32 = undefined;
-    for (&tokens_b, 0..) |*t, i| t.* = @intCast(i + 90_000);
-    var short: [64]u32 = undefined;
-    for (&short, 0..) |*t, i| t.* = @intCast(i + 7);
-
-    var cache = try KVCache.init(A, 1);
-    defer cache.deinit();
-    try testFillCache(&cache, s, 1, 600);
-
-    var hc = HotPrefixCache.initWithMem(A, 4, 0);
-    hc.ssd_first = true;
-    defer hc.deinit();
-    _ = try hc.commit(&cache, &tokens_a, false);
-    const resident = hc.residentBytes();
-
-    // Publish, then replace: the superseded slice is the caller's to free.
-    var d1 = try hc.digestsAlloc(A);
-    try testing.expectEqual(@as(usize, 1), d1.len);
-    try testing.expectEqual(resident, d1[0].kv_bytes);
-    _ = try hc.commit(&cache, &tokens_b, false);
-    const d2 = try hc.digestsAlloc(A);
-    A.free(d1);
-    d1 = d2;
-    defer A.free(d1);
-    try testing.expectEqual(@as(usize, 2), d1.len);
-
-    const fp_a = HotPrefixCache.prefixFingerprint(&tokens_a).?;
-    const both = hc.residentBytes();
-    const credit_a = HotPrefixCache.reclaimableFromDigests(d1, both, fp_a);
-    try testing.expect(credit_a > 0 and credit_a < both);
-
-    // A prompt matching neither session credits the whole residency.
-    var tokens_c: [600]u32 = undefined;
-    for (&tokens_c, 0..) |*t, i| t.* = @intCast(i + 500_000);
-    const fp_c = HotPrefixCache.prefixFingerprint(&tokens_c);
-    try testing.expectEqual(both, HotPrefixCache.reclaimableFromDigests(d1, both, fp_c));
-
-    // A prompt under the restore floor pins nothing, and hashes to null.
-    try testing.expectEqual(@as(?u64, null), HotPrefixCache.prefixFingerprint(&short));
-    try testing.expectEqual(both, HotPrefixCache.reclaimableFromDigests(d1, both, null));
-
-    try testing.expectEqual(hc.reclaimableBytesFor(&tokens_a), credit_a);
-    try testing.expectEqual(hc.reclaimableBytesFor(&tokens_c), both);
 }
 
 test "prefix cache: the trim bill prices only the checkpoints a shed would keep" {
@@ -11030,43 +11040,6 @@ test "a one-token prompt that hits its own entry prefills cold: a restore leaves
     const res = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &tokens, false, &.{}, null, null, 7);
     try testing.expectEqual(@as(usize, 0), res.matched);
     try testing.expectEqual(@as(usize, 0), moe_off);
-    try testing.expect(hc.last_restored_used == null);
-}
-
-test "restore by move ON DEMAND: a share that does not fit is taken over, off SSD-first" {
-    // The admission pass converts a full-entry hit into a checkout; a partial hit and a second call decline.
-    const s = mlx.gpuStream();
-    restore_move_override = true;
-    defer restore_move_override = null;
-    var tokens: [600]u32 = undefined;
-    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
-    var prompt: [608]u32 = undefined;
-    for (&prompt, 0..) |*t, i| t.* = @intCast(i + 7);
-    var diverged = prompt;
-    diverged[500] = 999_999;
-
-    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
-    defer hc.deinit();
-    try testCheckoutCache(&hc, s, &tokens, 4096);
-
-    var slot = try KVCache.init(testing.allocator, 1);
-    defer slot.deinit();
-    var moe_off: usize = 0;
-    const partial = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &diverged, false, &.{}, null, null, 7);
-    try testing.expectEqual(@as(usize, 500), partial.matched);
-    try testing.expect(!hc.checkoutRestored(7, diverged.len));
-
-    const res = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &prompt, false, &.{}, null, null, 7);
-    try testing.expectEqual(@as(usize, 600), res.matched);
-    try testing.expect(!res.checked_out);
-    try testing.expect(hc.checkoutRestored(7, prompt.len));
-    try testing.expectEqual(@as(?usize, 7), hc.entries.items[0].checked_out_by);
-    try testing.expect(!hc.checkoutRestored(7, prompt.len));
-
-    hc.releaseCheckout(7, "prefill refused");
-    try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
-    try testing.expectEqual(@as(?usize, null), hc.entries.items[0].checked_out_by);
-    try testing.expect(hc.entries.items[0].snapshot.entries[0].keys.ctx != null);
 }
 
 test "restore by move: a partial-prefix hit keeps the refcount-share" {
@@ -11250,23 +11223,11 @@ test "restore by move: a checked-out entry is invisible to a second slot, to evi
     try testing.expectEqual(@as(usize, 0), slot2.step);
     try testing.expectEqual(@as(?usize, 42), hc.entries.items[0].checked_out_by);
 
-    // (d) nothing to reclaim, no digest to publish.
-    const digests = try hc.digestsAlloc(testing.allocator);
-    defer testing.allocator.free(digests);
-    try testing.expectEqual(@as(usize, 0), digests.len);
-    try testing.expectEqual(@as(u64, 0), hc.reclaimableBytes());
-    try testing.expectEqual(@as(u64, 0), hc.reclaimableBytesFor(&prompt));
-    // The bill still counts it: the bytes really are resident, in the slot.
+    // (d) the bill still counts it: the bytes really are resident, in the slot.
     try testing.expectEqual(billed, hc.residentBytes());
 
     // Eviction cannot take it.
-    const Never = struct {
-        fn fits(_: ?*anyopaque) bool {
-            return false;
-        }
-    };
-    const report = hc.evictLruToAdmit(608, null, Never.fits, false);
-    try testing.expectEqual(@as(usize, 0), report.entries);
+    try testing.expect(!hc.evictOneLruProgress("test", null));
     try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
     try testing.expectEqual(@as(?usize, 42), hc.entries.items[0].checked_out_by);
 
@@ -12905,7 +12866,6 @@ test "a count eviction preserves the evicted tip's export; a state its own conve
         try testing.expectEqual(@as(usize, if (replacement) 1 else 0), old.frees);
         try testing.expectEqual(@as(u64, if (replacement) 40 else 80), hc.residentBytes());
         try testing.expectEqual(@as(u64, 40), hc.current_kv_bytes);
-        try testing.expectEqual(@as(u64, if (replacement) 0 else 40), hc.reclaimableBytes());
         try ModuleDiskTest.finish(&hc, cpu);
         try testing.expectEqual(!replacement, hc.disk.?.entryWholeOnDisk(disk_id));
         try testing.expect(hc.disk.?.entryWholeOnDisk(hc.entries.items[0].module.?.disk_id.?));

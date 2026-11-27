@@ -25,9 +25,22 @@ pub const Walk = struct {
     sch: *Scheduler,
     slot: *Slot,
     moved: u64 = 0,
+    /// The slot's loans on hot-cache entries, and whether the walk still found one of each entry's buffers.
+    loans: []const accounts.Handle = &.{},
+    still: [4]bool = @splat(false),
+    /// A row or the state a RAM restore shares stayed the entry's (skipped): no loan ends this time.
+    saw_shared: bool = false,
 
     pub fn add(w: *Walk, a: mlx.mlx_array) void {
         if (a.ctx == null) return;
+        // A buffer still tagged with a loaned entry's account is still that entry's (a plugin's restored state the
+        // first write has not copied yet): it stays there, and the loan stands.
+        if (w.loans.len > 0) if (recorder_mlx.ownerOf(a)) |o| for (w.loans, 0..) |h, k| {
+            if (!h.isNone() and h.index == o) {
+                w.still[k] = true;
+                return;
+            }
+        };
         if (w.n == w.buf.len) w.flush();
         w.buf[w.n] = recorder_mlx.arr(a);
         w.n += 1;
@@ -44,7 +57,10 @@ fn addKv(w: *Walk, cache: *const KVCache, shared_too: bool) void {
     for (cache.entries) |*e| {
         if (!e.initialized) continue;
         // A RAM share's rows are the entry's until the first write copies them.
-        if (e.shared_view and !shared_too) continue;
+        if (e.shared_view and !shared_too) {
+            w.saw_shared = true;
+            continue;
+        }
         w.add(e.keys);
         w.add(e.values);
         w.add(e.keys_scales);
@@ -76,9 +92,16 @@ fn addCheckpoints(w: *Walk, cps: []const SSMCheckpoint) void {
 /// buffers move to its keep account. Returns nothing; the move's bytes are the recorder's.
 pub fn sweepSlot(sch: *Scheduler, slot: *Slot) void {
     if (sch.reserve == null) return;
-    var w: Walk = .{ .sch = sch, .slot = slot };
+    var loans: [4]accounts.Handle = slot.entry_loans;
+    var n_loans: usize = 0;
+    for (slot.entry_loans) |h| if (!h.isNone()) {
+        n_loans += 1;
+    };
+    var w: Walk = .{ .sch = sch, .slot = slot, .loans = if (n_loans > 0) &loans else &.{} };
     addKv(&w, &slot.cache, slot.checked_out_restore);
-    if (slot.ssm_entries) |ents| if (!slot.stateShared()) addState(&w, ents);
+    if (slot.ssm_entries) |ents| {
+        if (!slot.stateShared()) addState(&w, ents) else w.saw_shared = true;
+    }
     if (slot.prefill_checkpoints) |cps| addCheckpoints(&w, cps.items);
     if (slot.legacy_gen) |*g| {
         addCheckpoints(&w, g.ssm_checkpoints.items);
@@ -106,4 +129,9 @@ pub fn sweepSlot(sch: *Scheduler, slot: *Slot) void {
         }
     };
     w.flush();
+    // A loan ends once the slot holds none of its entry's buffers: no shared row or state left, and no buffer of the
+    // entry's account among the slot's arrays.
+    if (n_loans > 0 and !w.saw_shared) for (loans, 0..) |h, k| {
+        if (!h.isNone() and !w.still[k]) @import("entries.zig").unloanFromSlot(sch, slot, h);
+    };
 }

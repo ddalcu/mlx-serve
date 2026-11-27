@@ -17,6 +17,81 @@ const Scheduler = @import("scheduler.zig").Scheduler;
 const Slot = @import("slot.zig").Slot;
 const reserve_live = @import("admission/reserve_live.zig");
 const price_mod = @import("admission/price.zig");
+const entries_mod = @import("admission/entries.zig");
+const bufferBytes = @import("../../sdk/kv/cache.zig").bufferBytes;
+
+/// One commit's claims and loans. A commit that shares the slot's buffers with its entry (the hand-over) claims
+/// nothing; every buffer it allocates (the decode-end checkpoint's state copy, the DFlash settle, the MTP tail, a
+/// trimmed copy) is claimed at its layout bytes before it runs, and a refused claim skips that copy. What was granted
+/// ends with the commit. The slot keeps sharing what the commit handed over until its cleanup: a loan on the entry
+/// and on the pending holder that captured it.
+const Commit = struct {
+    sch: *Scheduler,
+    slot: *Slot,
+    granted: u64 = 0,
+    ctx: entries_mod.CommitCtx = .{},
+
+    fn claim(c: *Commit, bytes: u64) bool {
+        if (bytes == 0) return true;
+        if (reserve_live.claimExact(c.sch, &c.slot.rec, bytes, .running) != .started) return false;
+        c.granted +|= bytes;
+        return true;
+    }
+
+    fn claimFn(ctx: ?*anyopaque, bytes: u64) bool {
+        const c: *Commit = @ptrCast(@alignCast(ctx.?));
+        return c.claim(bytes);
+    }
+
+    /// A decline's spill: a staging job claimed first; its account is where the spill's copies land.
+    fn spillBegin(ctx: ?*anyopaque, bytes: u64) ?entries_mod.Handle {
+        const c: *Commit = @ptrCast(@alignCast(ctx.?));
+        switch (reserve_live.startJob(c.sch, .staging, bytes)) {
+            .started => return reserve_live.jobAccount(c.sch, .staging),
+            .waiting, .refused => {
+                reserve_live.endJob(c.sch, .staging);
+                return null;
+            },
+        }
+    }
+
+    fn spillEnd(ctx: ?*anyopaque) void {
+        const c: *Commit = @ptrCast(@alignCast(ctx.?));
+        reserve_live.endJob(c.sch, .staging);
+    }
+
+    /// The cache reads the context for the length of one commit call.
+    fn begin(c: *Commit, hc: *prefix_cache_mod.HotPrefixCache) void {
+        c.ctx = .{
+            .borrower = c.slot.rec.keep,
+            .claimer = .{ .ctx = c, .claim = claimFn },
+            .spill = .{ .ctx = c, .begin = spillBegin, .end = spillEnd },
+        };
+        hc.commit_ctx = &c.ctx;
+    }
+
+    fn endCall(c: *Commit, hc: *prefix_cache_mod.HotPrefixCache) void {
+        hc.commit_ctx = null;
+        for (c.ctx.loaned) |h| entries_mod.loanToSlot(c.sch, c.slot, h);
+        c.ctx.loaned = .{ .none, .none };
+    }
+
+    fn end(c: *Commit) void {
+        if (c.granted > 0) reserve_live.endExact(c.sch, &c.slot.rec, c.granted);
+        c.granted = 0;
+    }
+};
+
+/// The layout bytes of the decode-end checkpoint: one copy of the live state (conv, recurrent and the per-position
+/// auxiliary state; a QSA history rides by view).
+fn stateCopyBytes(ents: []const transformer_mod.SSMCacheEntry) u64 {
+    var bytes: u64 = 0;
+    for (ents) |*e| {
+        bytes +|= bufferBytes(e.conv_state) +| bufferBytes(e.ssm_state);
+        if (e.aux_state.ctx != null and !transformer_mod.ssmAuxIsQsaHistory(e)) bytes +|= bufferBytes(e.aux_state);
+    }
+    return bytes;
+}
 
 fn dflashContextCoversPrefix(context_len: usize, prefix_len: usize) bool {
     return context_len == prefix_len;
@@ -35,6 +110,7 @@ fn appendDecodeEndCheckpoint(
     gen: *Generator,
     cps: []transformer_mod.SSMCheckpoint,
     total_len: usize,
+    c: *Commit,
 ) []transformer_mod.SSMCheckpoint {
     const entries = slot.ssm_entries orelse return cps;
     const xfm = slot.model.transformer orelse return cps;
@@ -44,6 +120,11 @@ fn appendDecodeEndCheckpoint(
     if (slot.moe_seq_offset > total_len) _ = gen.rollbackSsmTo(total_len);
     if (!decodeEndCheckpointWanted(slot.full_prompt.len, total_len, slot.moe_seq_offset, newest)) {
         if (slot.moe_seq_offset != total_len) log.debug("[hot-cache] decode-end checkpoint skipped: live position {d}, committed {d}\n", .{ slot.moe_seq_offset, total_len });
+        return cps;
+    }
+    // The state copy is new memory beside the slot's: claimed at its layout bytes first.
+    if (!c.claim(stateCopyBytes(entries))) {
+        log.info("[hot-cache] decode-end checkpoint skipped: its state copy does not fit beside the records\n", .{});
         return cps;
     }
     var cp = transformer_mod.captureSsmCheckpoint(a, entries, total_len, xfm.s) catch |err| {
@@ -110,6 +191,9 @@ fn commitModuleDecodeEnd(sch: *Scheduler, slot: *Slot, gen: *Generator, binding:
             plugin_driver.auxFree(binding.xfm, snap);
             return;
         }
+        var c: Commit = .{ .sch = sch, .slot = slot };
+        c.begin(hc);
+        defer c.endCall(hc);
         const st = hc.commitModuleTail(binding, snap, info.ids.slice(), info.prefix_key, slot.media, slot.has_tools, slot.cache.config, slot.cache_key, slot.full_prompt.len) catch |err| {
             log.warn("[hot-cache] module decode-end commit failed: {s}\n", .{@errorName(err)});
             return;
@@ -129,6 +213,14 @@ fn commitCancelledModule(sch: *Scheduler, slot: *Slot, xfm: *transformer_mod.Tra
         if (commitDeclinesPadOnly(g.generated_ids.items.len, slot.was_pad_only)) return;
         break :blk g.ctx.plugin_slot;
     } else plugin_settle.slotId(xfm.plugin orelse return, &slot.ctx);
+    // The snapshot copies the slot's state as far as it got: claimed at the copy's layout bytes first, at most the
+    // whole prompt's; a refused claim skips the commit.
+    const copy: u64 = if (slot.model.config) |cfg| price_mod.moduleCopyBytes(cfg, price_mod.kvBitsOf(slot.cache.config), slot.full_prompt.len) else 0;
+    if (reserve_live.claimExact(sch, &slot.rec, copy, .running) != .started) {
+        log.info("[hot-cache] cancelled module commit skipped: its {d} MB copy does not fit beside the records\n", .{copy >> 20});
+        return;
+    }
+    defer reserve_live.endExact(sch, &slot.rec, copy);
     const snap = plugin_driver.auxSnapshot(xfm, id) orelse return;
     var info: plugin_abi.AuxSnapshotInfo = .{};
     if (!plugin_driver.auxDescribe(xfm, snap, &info).isOk() or
@@ -139,6 +231,9 @@ fn commitCancelledModule(sch: *Scheduler, slot: *Slot, xfm: *transformer_mod.Tra
         return;
     }
     const n: usize = @intCast(info.n);
+    var c: Commit = .{ .sch = sch, .slot = slot };
+    c.begin(hc);
+    defer c.endCall(hc);
     const st = hc.commitModule(binding, snap, info.ids.slice(), info.prefix_key, slot.media, slot.has_tools, slot.cache.config, slot.cache_key) catch |err| {
         log.warn("[hot-cache] cancelled module commit failed: {s}\n", .{@errorName(err)});
         return;
@@ -174,11 +269,17 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
             plugin_driver.auxFree(xfm, snap);
             return;
         }
-        // The snapshot describes its own forwarded prompt boundary, excluding the generated tail.
-        _ = hc.commitModule(binding, snap, info.ids.slice(), info.prefix_key, slot.media, slot.has_tools, slot.cache.config, slot.cache_key) catch |err| {
-            log.warn("[hot-cache] module commit failed: {s}\n", .{@errorName(err)});
-            return;
-        };
+        // The snapshot describes its own forwarded prompt boundary, excluding the generated tail. The hand-over
+        // claims nothing: the snapshot is the prompt-end state the slot's record already priced.
+        {
+            var c: Commit = .{ .sch = sch, .slot = slot };
+            c.begin(hc);
+            defer c.endCall(hc);
+            _ = hc.commitModule(binding, snap, info.ids.slice(), info.prefix_key, slot.media, slot.has_tools, slot.cache.config, slot.cache_key) catch |err| {
+                log.warn("[hot-cache] module commit failed: {s}\n", .{@errorName(err)});
+                return;
+            };
+        }
         commitModuleDecodeEnd(sch, slot, gen, binding, hc);
         publishHotCacheResidency(sch);
         return;
@@ -194,7 +295,7 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
         // pad-only guard: `was_pad_only` starts true and only flips on the
         // first pushed token, so a slot that never pushed one is not
         // pad-POISONED, it is merely empty.
-        commitCancelledPrefillSlot(slot, hc);
+        commitCancelledPrefillSlot(sch, slot, hc);
         publishHotCacheResidency(sch);
         return;
     };
@@ -211,21 +312,16 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
     const total_tokens = heldTokens(sch.allocator, slot.full_prompt, forwarded, stop_tail, 0) catch return;
     defer sch.allocator.free(total_tokens);
     const total_len = total_tokens.len;
-    // The commit's trimmed copy lives beside the slot's buffers until the slot is freed: at most the slot's own KV.
-    // Claimed before anything is taken from the slot; a refused claim skips the commit.
-    const copy = slot.cache.ownedBytes(true);
-    if (reserve_live.claim(sch, &slot.rec, copy, .running) != .started) {
-        log.info("[hot-cache] commit skipped: its {d} MB copy does not fit beside the records\n", .{copy >> 20});
-        return;
-    }
-    defer reserve_live.endClaim(sch, &slot.rec, copy);
+    // The hand-over of the slot's KV claims nothing (PC07); the copies below claim their own layout bytes.
+    var c: Commit = .{ .sch = sch, .slot = slot };
+    defer c.end();
 
     // Phase 1: drain any SSM checkpoints captured by the Generator's prefill
     // loop and hand them to the cache alongside the KV snapshot. For plain-
     // attn models this returns an empty slice (no allocator hit). Ownership
     // transfers to the cache via `commitWithSsm`; freeing happens on
     // eviction.
-    const ssm_cps_slice = appendDecodeEndCheckpoint(slot, gen_ptr, gen_ptr.takeSsmCheckpoints(), total_len);
+    const ssm_cps_slice = appendDecodeEndCheckpoint(slot, gen_ptr, gen_ptr.takeSsmCheckpoints(), total_len, &c);
     const ssm_cps_opt: ?[]transformer_mod.SSMCheckpoint = if (ssm_cps_slice.len > 0) ssm_cps_slice else null;
     if (ssm_cps_slice.len == 0 and gen_ptr.ssm_checkpoint_alloc != null) {
         // Empty list — free the (zero-length) slice we got back so the
@@ -246,8 +342,17 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
             }
         }
     }
-    // Plain DFlash rounds park their captures; they join the context before it is paired with the prefix.
-    gen_ptr.dflashSettle(slot.allocator, total_len) catch |err| log.warn("[hot-cache] dflash context settle failed: {s} — not committed\n", .{@errorName(err)});
+    // Plain DFlash rounds park their captures; they join the context before it is paired with the prefix: the rows
+    // they append are claimed at their layout bytes first, and a refused claim leaves the context uncommitted.
+    if (gen_ptr.dflash_ctx) |*dc| if (gen_ptr.dflash_pending_rows > 0) {
+        const step = @max(dc.cache.step, 1);
+        const rows_bytes = (dc.cache.ownedBytes(true) / step) *| gen_ptr.dflash_pending_rows;
+        if (c.claim(rows_bytes)) {
+            gen_ptr.dflashSettle(slot.allocator, total_len) catch |err| log.warn("[hot-cache] dflash context settle failed: {s} — not committed\n", .{@errorName(err)});
+        } else log.info("[hot-cache] dflash context not committed: its settle does not fit beside the records\n", .{});
+    } else {
+        gen_ptr.dflashSettle(slot.allocator, total_len) catch |err| log.warn("[hot-cache] dflash context settle failed: {s} — not committed\n", .{@errorName(err)});
+    };
     // A runtime fallback leaves the dormant assistant context at its last
     // speculative boundary while serial decode continues growing the trunk.
     // Only pair the assistant payload with this prefix when both end at the
@@ -278,7 +383,7 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
         if (gen_ptr.mtpModuleHeadReleased()) break :blk null;
         const committed = gen_ptr.mtpCommittedHistoryLen();
         if (committed == 0) break :blk null;
-        if (gen_ptr.has_last_hidden and gen_ptr.mtp_position_base + committed + 1 == total_len) {
+        if (gen_ptr.has_last_hidden and gen_ptr.mtp_position_base + committed + 1 == total_len and c.claim(bufferBytes(gen_ptr.last_hidden))) {
             mtp_tail = transformer_mod.materializedOwnedCopy(slot.model.transformer.?.s, gen_ptr.last_hidden) catch .{ .ctx = null };
         }
         mc.truncate(committed, slot.model.transformer.?.s) catch |err| {
@@ -306,6 +411,8 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
             .tail_hidden = if (mtp_tail.ctx != null) mtp_tail else null,
         };
     };
+    c.begin(hc);
+    defer c.endCall(hc);
     const finish_st = hc.commitWithMediaState(&slot.cache, total_tokens, slot.has_tools, slot.media, slot.cache_key, ssm_cps_opt, dflash_commit, mtp_commit, slot.full_prompt.len, gen_ptr.takeRingTail()) catch |err| {
         // Ownership of the checkpoints transferred to the cache regardless of
         // the outcome — its error paths free them (#330 adjacent: freeing
@@ -345,7 +452,7 @@ fn cancelledPrefillCommitLen(step: usize, prompt_len: usize) ?usize {
 /// the cancel landed before the first stride boundary. decode-phase cancels
 /// keep their checkpoints in the live Generator and commit through the
 /// normal arm above.
-fn commitCancelledPrefillSlot(slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache) void {
+fn commitCancelledPrefillSlot(sch: *Scheduler, slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache) void {
     const salvage = &slot.cancelled_prefill;
     // Hybrid restore requires SSM checkpoints; a checkpoint-less hybrid
     // entry restores as a cold miss ("hybrid miss") while occupying an LRU
@@ -366,6 +473,10 @@ fn commitCancelledPrefillSlot(slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache)
     // its error paths free them (#330 adjacent) — so detach from the slot
     // BEFORE the call or Slot.deinit frees them a second time.
     slot.cancelled_prefill = .{};
+    var c: Commit = .{ .sch = sch, .slot = slot };
+    defer c.end();
+    c.begin(hc);
+    defer c.endCall(hc);
     const st = hc.commitWithMediaState(&slot.cache, slot.full_prompt[0..len], slot.has_tools, slot.media, slot.cache_key, cps, null, null, len, null) catch |err| {
         log.warn("[hot-cache] cancelled-prefill commit failed: {s}\n", .{@errorName(err)});
         return;

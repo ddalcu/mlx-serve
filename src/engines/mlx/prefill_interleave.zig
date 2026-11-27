@@ -271,7 +271,7 @@ pub fn orderByTail(tails: []const usize, order: []usize) void {
 /// Undo a hot-cache restore the slot has not started on: hand the checkout back and empty the
 /// slot's cache, so the request can wait in `pending` and restore again when its turn comes.
 pub fn resetRestoredSlot(slot: *Slot) void {
-    if (slot.prefix_cache) |hc| hc.releaseCheckout(@intFromPtr(slot), "tail over the boundary limit");
+    if (slot.prefix_cache) |hc| hc.releaseCheckout(@import("admission/entries.zig").slotKey(slot), "tail over the boundary limit");
     emptySlotCache(slot);
     slot.restored_entry = 0;
 }

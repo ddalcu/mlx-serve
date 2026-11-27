@@ -97,7 +97,6 @@ pub const configBatchesDecode = @import("batching/verdict.zig").configBatchesDec
 pub const modelBatchable = @import("batching/verdict.zig").modelBatchable;
 pub const liveDecodingCount = @import("batching/verdict.zig").liveDecodingCount;
 pub const BudgetRevise = @import("cache/budget.zig").BudgetRevise;
-pub const reclaimableHotCacheBytesFor = @import("cache/budget.zig").reclaimableHotCacheBytesFor;
 pub const armShutdownDeadline = @import("cache/budget.zig").armShutdownDeadline;
 pub const reviseHotCacheBudgets = @import("cache/budget.zig").reviseHotCacheBudgets;
 pub const persistAtShutdown = @import("cache/budget.zig").persistAtShutdown;
@@ -324,6 +323,8 @@ pub fn init(
 
     self.reserve = try @import("admission/reserve_live.zig").create(self);
     errdefer @import("admission/reserve_live.zig").destroy(self);
+    // The hot cache's give-back steps (2: entries, 3: pending SSD flushes).
+    @import("admission/entries.zig").install(self);
     const ctx = ThreadCtx{ .scheduler = self, .params = params };
     self.inference_thread = try std.Thread.spawn(.{}, inferenceLoop, .{ctx});
 
@@ -388,12 +389,6 @@ pub fn deinit(self: *Scheduler) void {
     // A build in flight still writes its entry and request.
     while (self.ane_builds.load(.acquire) > 0) std.Io.sleep(self.io, .fromMilliseconds(10), .real) catch {};
 
-    // Freed below the join: the publisher is gone, so this is the last writer.
-    if (self.hot_cache_digests.len > 0) {
-        self.allocator.free(self.hot_cache_digests);
-        self.hot_cache_digests = &.{};
-    }
-
     // Drain any leftover slots — should be empty if all conn threads
     // called `complete` properly, but defensive. Inference thread has
     // already exited by now (joined above), so freeing here is safe.
@@ -403,6 +398,7 @@ pub fn deinit(self: *Scheduler) void {
     self.decoding.deinit(self.allocator);
     self.offloaded.deinit(self.allocator);
     while (popCleanup(&self.cleanup_queue)) |slot| slot.deinit();
+    @import("admission/entries.zig").detachAll(self);
     @import("admission/reserve_live.zig").destroy(self);
     // Vision/embed queues should be empty (encodeVision/computeEmbedding
     // block until done) but guard against shutdown-mid-encode by signaling
@@ -483,7 +479,6 @@ pub fn deinit(self: *Scheduler) void {
     self.hot_prefix_cache = null;
     self.resident_hot_cache_bytes.store(0, .monotonic);
     if (hot_cache_budget_invalidate) |f| f();
-    self.reclaimable_hot_cache_bytes.store(0, .monotonic);
     if (self.load_error_name) |n| self.allocator.free(n);
 
     self.allocator.destroy(self);

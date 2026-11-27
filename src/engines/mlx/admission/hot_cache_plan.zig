@@ -339,9 +339,17 @@ fn ramFirstContextForLoad(config: *const model_mod.ModelConfig, kv_bits: u64, ac
 pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, revise: scheduler_mod.BudgetRevise, idle_out: *u64) u64 {
     // RAM-first default: no idle allowance. Written first so every early return carries it.
     idle_out.* = 0;
+    // What the budget sizes beside: the weights and everything else no budget can count on, from the reserve's
+    // accounts (PC32): the cache's own entries and pending holders, and the live requests, are not in it. Before a
+    // reserve exists, the machine read less the cache's own bytes.
     var active_mem: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active_mem);
-    active_mem -|= @as(usize, @intCast(@min(revise.exclude_bytes, std.math.maxInt(usize))));
+    if (http_server.launch().global_scheduler) |sch| if (@import("entries.zig").baseBytes(sch)) |base| {
+        active_mem = @intCast(@min(base, std.math.maxInt(usize)));
+    };
+    if (active_mem == 0) {
+        _ = mlx.mlx_get_active_memory(&active_mem);
+        active_mem -|= @as(usize, @intCast(@min(revise.exclude_bytes, std.math.maxInt(usize))));
+    }
     const kv_bits: u64 = defaultKvBits(config);
     // Arch gate: the budget resolver changed three inputs at once (static ceiling, the
     // load-time context resolver, the floor-width reserve), all measured on qwen4_exp alone.

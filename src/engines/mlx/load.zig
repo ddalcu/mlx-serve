@@ -862,6 +862,8 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             clamped_prefix_mem,
         );
         entry.prefix_cache = new_hc;
+        // Its entries' and pending holders' bytes live in the reserve's accounts.
+        new_hc.ledger_source = @import("admission/entries.zig").sourceOf(sch);
         entry.prefix_cache.?.qsa_history_required = params.config.indexer_budget != 0;
         // Checkpoint-retention arch gate, mirrored once: `HotPrefixCache`/`DiskTier` never
         // see a ModelConfig. The ungated value names the previous behaviour at each site.
@@ -924,6 +926,8 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         // SSD-first: arch + env switch + a live disk tier. Below the attach because the tier
         // is part of the answer; without `--prefix-cache-disk` qwen4_exp takes the RAM arm.
         entry.prefix_cache.?.armDiskTier(params.config);
+        // The writer's staged host bytes are a foreign account, recorded at its own sites.
+        if (entry.prefix_cache.?.disk) |*d| if (d.writer) |w| @import("admission/entries.zig").attachWriter(sch, w);
         entry.ssm_checkpoint_stride = params.ssm_checkpoint_stride;
         entry.ssm_checkpoint_max = params.ssm_checkpoint_max;
         // The cache re-applies the cap after a replace-path merge; without this

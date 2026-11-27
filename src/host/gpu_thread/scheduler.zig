@@ -122,13 +122,6 @@ pub const PressureGauge = struct {
     }
 };
 
-/// One hot-cache entry as the connection-thread guard sees it (`Scheduler.hot_cache_digests`).
-pub const HotCacheDigest = struct {
-    fingerprint: u64,
-    len: u32,
-    kv_bytes: u64,
-};
-
 /// One per server. Created by the engine (`mlx.start`), which spawns the GPU thread that drains these queues.
 /// A FIFO of slots linked through `Slot.cleanup_next`; the engine pushes and pops it.
 pub const SlotList = struct { head: ?*Slot = null, tail: ?*Slot = null, len: usize = 0 };
@@ -244,8 +237,6 @@ pub const Scheduler = struct {
     hot_cache_evicted_billed_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     hot_cache_evicted_live_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 
-    /// The part of the above an eviction can prove it will return (residency minus the largest entry).
-    reclaimable_hot_cache_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     /// Set on unload: the OS hands freed pages back lazily, so the budget revise repeats
     /// before each prefill batch while this is armed and settles as the ceiling recovers.
     budget_revise_sw: ?io_util.Stopwatch = null,
@@ -265,11 +256,7 @@ pub const Scheduler = struct {
     /// Guarded by `queue_mu`.
     boundary_slot: ?*Slot = null,
 
-    /// Per-entry digest snapshot the connection-thread guard reads instead of the cache.
-    /// Replaced under `digest_mu` by the inference thread; readers copy under the lock.
-    hot_cache_digests: []HotCacheDigest = &.{},
-    /// The residency the digests describe, published in the same critical section.
-    digest_residency: u64 = 0,
+    /// Guards `cached_sessions`, replaced by the inference thread; readers copy under the lock.
     digest_mu: std.Io.Mutex = .init,
 
     max_concurrent: u32,
