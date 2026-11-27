@@ -42,7 +42,7 @@ src/plugins/minimax_h3/plugin.zig	memNow	mlx_get_active_memory	plugin: an unpric
 src/plugins/minimax_h3/plugin.zig	memNow	maxRecommendedWorkingSet	plugin: an unpriced load-time sizer; the plugin lane gives it a verdict when it prices
 src/plugins/deepseek_v41/bill.zig	reading	getAvailableMemBytes	plugin: an unpriced streamed-expert sizer (streamBudget); its lane gives it a verdict when it prices
 src/plugins/deepseek_v41/bill.zig	streamBudget	maxRecommendedWorkingSet	plugin: an unpriced streamed-expert sizer; its lane gives it a verdict when it prices
-src/plugins/deepseek_v41/deepseek_v41.zig	extendIds	getAvailableMemBytes	plugin: an unpriced plugin bound on its own history buffer; its lane gives it a verdict when it prices
+src/plugins/deepseek_v41/deepseek_v41.zig	extendChunk	getAvailableMemBytes	plugin: an unpriced plugin bound on its own history buffer; its lane gives it a verdict when it prices
 src/plugins/qwen4_exp/ple_gpu.zig	load	maxRecommendedWorkingSet	plugin: an unpriced load-time placement from the static working set
 src/plugins/qwen4_exp/trunk_load.zig	load	mlx_get_active_memory	report-only: a load log
 src/sdk/quant/outside_model.zig	roomBudget	getAvailableMemBytes	engine-owned: host RAM for an outside model bank, which no record reserves
@@ -69,8 +69,8 @@ src/sdk/media/job.zig	gpuHeadroom	mlx_get_active_memory	engine-owned: a media jo
 src/sdk/media/job.zig	gpuHeadroom	maxRecommendedWorkingSet	engine-owned: a media job tunes its own working set inside its job record
 src/engines/mlx/ane_prefill.zig	buildAnePrefill	mlx_get_active_memory	report-only: the Neural Engine build log
 src/engines/mlx/offline.zig	runOrErr	mlx_get_peak_memory	report-only: the offline run peak line
-src/engines/mlx/step.zig	prefillAdmitted	mlx_get_active_memory	report-only: the [held] line measures the prompt phase
-src/engines/mlx/step.zig	prefillAdmitted	mlx_get_peak_memory	report-only: the [held] line measures the prompt phase
+src/engines/mlx/step.zig	admitAndPrefill	mlx_get_active_memory	report-only: the [held] line measures the prompt phase
+src/engines/mlx/step.zig	admitAndPrefill	mlx_get_peak_memory	report-only: the [held] line measures the prompt phase
 src/engines/mlx/cluster/distributed.zig	here	getAvailableMemBytes	engine-owned: cluster placement from host RAM, before any record
 src/engines/mlx/cluster/distributed.zig	hostShare	getAvailableMemBytes	engine-owned: cluster placement from host RAM, before any record
 src/engines/mlx/cluster/distributed.zig	plan	getAvailableMemBytes	engine-owned: cluster placement from host RAM, before any record
@@ -135,7 +135,8 @@ src/engines/mlx/spec/dflash.zig	dflashFlushPending	mlx_async_eval	bound 1: the p
 src/engines/mlx/spec/dflash.zig	dflashPlainRound	mlx_async_eval	bound 1: one round's appends, read by the next round
 src/engines/mlx/spec/dflash.zig	dflashVerify	mlx_async_eval	bound 1: one verify's results commit; its argmax or sample is read at once
 src/engines/mlx/spec/drafter.zig	nextDrafter	mlx_async_eval	bound 1: one round's drafts and verify commit; the drafts are read at once
-src/engines/mlx/spec/dspark.zig	stochasticVerdict	mlx_async_eval	bound 0: the verdict's arrays commit and are read at once
+src/engines/mlx/spec/dspark.zig	nativeGroupRound	mlx_async_eval	bound 1: a group round's accept vectors and corrections start together; each slot's acceptRead reads them before the next round
+src/engines/mlx/spec/dspark.zig	acceptKick	mlx_async_eval	bound 1: one round's accept vector and corrections start on the GPU; acceptRead reads them next
 src/engines/mlx/spec/mtp/chain_build.zig	mtpChainDispatch	mlx_async_eval	bound 1: one round's draft chain, behind the round's verify; the host read settles both
 src/engines/mlx/spec/mtp/chain_build.zig	mtpChainDispatchBatched	mlx_async_eval	bound 1: one round's draft chains for the group, read by the round
 src/engines/mlx/spec/mtp/round_finish.zig	mtpRoundFinish	mlx_async_eval	bound 1: one verify round; round N+1's chain queues behind it and the host read settles it
@@ -146,15 +147,18 @@ src/plugins/deepseek_v41/deepseek_v41.zig	block	mlx_async_eval	bound 1: the shar
 src/plugins/deepseek_v41/deepseek_v41.zig	commitEarly	asyncEvalAll	bound 1: one layer's routes, next-layer routes and attention tail, each its own commit; the routing barrier waits on the first and the layer's end evaluates the rest
 src/plugins/deepseek_v41/deepseek_v41.zig	dsparkDraftLaunch	mlx_async_eval	bound 1: one draft ahead, collected by dsparkDraftCollect before the next launch
 src/plugins/deepseek_v41/deepseek_v41.zig	extendBatchedUnder	mlx_async_eval	unbounded: a batched decode step hands each layer to the GPU as it is built, no wait (all layers may be in flight; decode width); the step's outputs commit at its end, read by the next step
-src/plugins/deepseek_v41/deepseek_v41.zig	extendIds	asyncEvalAll	bound 1: an encoder-only prefill chunk commits its layer states at its end; the next call reads them
-src/plugins/deepseek_v41/deepseek_v41.zig	extendIds	mlx_async_eval	bound 1: the device ids, the engram prefix (read at once by hostToken) and the forward's outputs at its end, read by the next step
+src/plugins/deepseek_v41/deepseek_v41.zig	extendChunk	asyncEvalAll	bound 1: an encoder-only prefill chunk commits its layer states at its end; the next call reads them
+src/plugins/deepseek_v41/deepseek_v41.zig	extendChunk	mlx_async_eval	bound 1: the device ids, the engram prefix (read at once by hostToken) and the forward's outputs at its end, read by the next step
 src/plugins/deepseek_v41/deepseek_v41.zig	runLayers	mlx_async_eval	unbounded: a wide prompt layer with a wide one after it commits without waiting, and a decode layer is handed over as it is built: no depth bound (amendment A2)
 src/plugins/deepseek_v41/deepseek_v41.zig	wideLayer	asyncEvalAll	bound 1: the last span group's streams of one wide layer, found under way by the layer's last eval (runLayers)
 src/plugins/flux2/flux.zig	endStage	scope_mod.queue	bound 1: one encoder stage in flight (queue waits for the previous)
 src/plugins/idol/denoiser.zig	joint	scope_mod.queue	bound 1: one block in flight (queue waits for the previous)
 src/plugins/idol/denoiser.zig	stream	scope_mod.queue	bound 1: one block in flight (queue waits for the previous)
 src/plugins/inkling2/draft.zig	appendFull	mlx_async_eval	bound 1: the drafter context's rows of one forward, read by the next forward
-src/plugins/inkling2/plugin.zig	push	mlx_async_eval	bound 1: the tap ring of one forward, read by the next forward
+src/plugins/inkling2/plugin.zig	adoptDrafted	mlx_async_eval	bound 1: a sampled draft block starts while its verify graph is built behind it; settleDraft reads it in the same round
+src/plugins/inkling2/plugin.zig	pushOpt	asyncMany	bound 1: the drafter ring's update at a flush; the next push hangs off it, not a chain of lazy updates
+src/plugins/inkling2/plugin.zig	stepGroupBundled	asyncMany	bound 1: a group round's draft blocks, then its kept rings, each started while the host builds the rest of the round; the round reads them before it returns
+src/plugins/inkling2/plugin.zig	stepGroup	asyncMany	bound 1: a group round's draft tree runs while the host builds the verify behind it; the verify reads it
 src/plugins/mimo_v2/mtp_head.zig	record	mlx_async_eval	bound 1: the head ring's owned copy of one forward, read by the next forward
 src/plugins/ming_tts/model.zig	asyncEvalAll	mlx_async_eval	plugin: the commit helper; each caller is listed with its bound
 src/plugins/ming_tts/model.zig	sampleLatents	asyncEvalAll	bound 1: one latent step ahead, read by the next sampling step
@@ -166,3 +170,5 @@ src/plugins/qwen4_exp/forward.zig	forwardQwen4With	ladderStepMulti	unbounded: th
 src/sdk/ane/offload.zig	mediaMlp	mlx_async_eval	bound 1: the GPU partial beside the ANE units, waited for before its rows are read
 src/sdk/bases/run.zig	cadence	mlx_async_eval	unbounded: a verify (Forward.pipeline_every, the DFlash tree's) commits the residual every pipeline_every layers without waiting, up to layers/pipeline_every commits in flight; a prompt forward evaluates and waits at eval_every
 src/sdk/vision/dinov3.zig	forward	scope_mod.queue	bound 1: one block in flight (queue waits for the previous)
+src/mlx/ops.zig	asyncMany	mlx_async_eval	engine-owned: the commit helper; each caller is listed with its bound
+src/plugins/deepseek_v41/decode/fixture.zig	asyncEval	mlx_async_eval	bound 1: the test fixture's pipelined decode, one step ahead as the engine's; the next step reads it
