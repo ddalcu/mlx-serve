@@ -25,6 +25,17 @@ const Terms = reserve.Terms;
 const Handle = accounts.Handle;
 const mib: u64 = 1 << 20;
 
+/// The rule in another form, for the oracle: the exact bytes not covered by the keep side and the work side's surplus
+/// count bare, the rest of what is unheld at 5/4.
+fn oracleUnheld(x: u64, e: u64, hx: u64, he: u64) u64 {
+    const held = hx + he;
+    if (held >= x + e) return 0;
+    const surplus_e = if (he > e) he - e else 0;
+    const ux = if (x > hx + surplus_e) x - hx - surplus_e else 0;
+    const ue = (x + e - held) - ux;
+    return ux + ue + ue / 4;
+}
+
 const Owner = struct {
     rec: Record = .{},
     /// Buffers the owner holds, by the account it allocated them in.
@@ -55,7 +66,7 @@ const World = struct {
     /// On the heap: the reserve's env points at the fixture inside it.
     fn create(gpa: std.mem.Allocator, ceiling: u64, seed: u64) !*World {
         const w = try gpa.create(World);
-        w.* = .{ .gpa = gpa, .fx = reserve.Fixture.init(ceiling), .rs = undefined, .rng = .init(seed), .scale = ceiling / 64 };
+        w.* = .{ .gpa = gpa, .fx = reserve.Fixture.init(ceiling), .rs = undefined, .rng = .init(seed), .scale = ceiling / 4 };
         w.rs = w.fx.reserve();
         return w;
     }
@@ -292,8 +303,7 @@ const World = struct {
             if (rec.queue == .new_work) try testing.expectEqual(@as(u64, 0), rec.terms.at(rec.phase));
             const hx = w.rs.heldOf(rec.keep);
             const he = w.rs.heldOf(rec.work);
-            const fp = reserve.footprintOf(rec.terms.exactAt(rec.phase), rec.terms.estimatedAt(rec.phase), hx, he);
-            oracle += fp.bytes - (hx + he);
+            oracle += oracleUnheld(rec.terms.exactAt(rec.phase), rec.terms.estimatedAt(rec.phase), hx, he);
         }
         var q = w.rs.grows.head;
         while (q) |e| : (q = e.qnext) oracle += e.entry.reserved(.decode);

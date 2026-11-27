@@ -519,35 +519,37 @@ pub const Reserve = struct {
     /// step account's footprint (`stepExtra`).
     pub fn footprint(self: *const Reserve, r: *const Record) Footprint {
         var est = r.terms.estimatedAt(r.phase);
-        if (!r.step.isNone() and r.phase == .decode) est -|= r.terms.decode;
+        if (r.phase == .decode and self.table.resolve(r.step) != null) est -|= r.terms.decode;
         return footprintOf(r.terms.exactAt(r.phase), est, self.heldIdx(r.keep), self.heldIdx(r.work));
     }
 
     /// Each step account's priced bytes not held: the decode classes of its decoding slots, less the step's bytes, at
     /// 5/4 (the step's bytes are in `recorded`).
     fn stepExtra(self: *const Reserve) u64 {
-        var extra: u64 = 0;
+        // One sum per step account (one per loaded model), gathered in one walk of the records.
+        var idx: [64]u32 = undefined;
+        var priced: [64]u64 = undefined;
+        var n: usize = 0;
+        var overflow: u64 = 0;
         var it = self.records;
         while (it) |r| : (it = r.next) {
-            if (r.step.isNone() or r.phase != .decode) continue;
-            // Count each step account once: at its first record in the list.
-            var first = true;
-            var jt = self.records;
-            while (jt) |q| : (jt = q.next) {
-                if (q == r) break;
-                if (q.phase == .decode and q.step.index == r.step.index and q.step.gen == r.step.gen) {
-                    first = false;
-                    break;
+            if (r.phase != .decode) continue;
+            const i = self.table.resolve(r.step) orelse continue;
+            const k = std.mem.indexOfScalar(u32, idx[0..n], i) orelse blk: {
+                if (n == idx.len) {
+                    // More step accounts than slots here: count the decode class unheld, the safe side.
+                    overflow +|= withMargin(r.terms.decode);
+                    continue;
                 }
-            }
-            if (!first) continue;
-            var priced: u64 = 0;
-            var kt = self.records;
-            while (kt) |q| : (kt = q.next) {
-                if (q.phase == .decode and q.step.index == r.step.index and q.step.gen == r.step.gen) priced +|= q.terms.decode;
-            }
-            extra +|= withMargin(priced -| self.heldIdx(r.step));
+                idx[n] = i;
+                priced[n] = 0;
+                n += 1;
+                break :blk n - 1;
+            };
+            priced[k] +|= r.terms.decode;
         }
+        var extra = overflow;
+        for (idx[0..n], priced[0..n]) |i, p| extra +|= withMargin(p -| (self.snap[i].held() +| self.facts[i].foreign));
         return extra;
     }
 
@@ -877,8 +879,10 @@ test "reserve core: footprint: the margin applies once, to estimated bytes not h
     const over = footprintOf(8 * gib, 4 * gib, 10 * gib, 4 * gib);
     try testing.expectEqual(14 * gib, over.bytes);
     try testing.expectEqual(2 * gib, over.over);
-    // Spare bytes on the estimated side cover the exact side first, so the margin stays on what is estimated.
-    try testing.expectEqual(6 * gib + withMargin(2 * gib), footprintOf(4 * gib, 4 * gib, 0, 6 * gib).bytes);
+    // Spare bytes on the estimated side cover the exact side: 6 held, the 2 exact bytes still unheld bare.
+    try testing.expectEqual(6 * gib + 2 * gib, footprintOf(4 * gib, 4 * gib, 0, 6 * gib).bytes);
+    // Spare exact-side bytes then cover the estimated side: 5 held, 3 estimated bytes unheld at 5/4.
+    try testing.expectEqual(5 * gib + withMargin(3 * gib), footprintOf(2 * gib, 6 * gib, 4 * gib, 1 * gib).bytes);
 }
 
 test "reserve core: need: the accounts' bytes, every record's unheld priced bytes, and the queues by ask" {
@@ -980,7 +984,7 @@ test "reserve core: the grow queue is granted before new work, whatever the arri
     defer f.deinit();
     var rs = f.reserve();
     const pr = rs.open(.process).?;
-    const big = f.allocIn(pr, 18 * gib);
+    const big = f.allocIn(pr, 19 * gib + gib / 2);
     var p: Record = .{};
     var g: Record = .{};
     var other: Record = .{};
