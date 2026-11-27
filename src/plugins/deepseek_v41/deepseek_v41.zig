@@ -2221,6 +2221,12 @@ fn collectArrays(gpa: std.mem.Allocator, xs: *std.ArrayList(A), v: anytype) !voi
 /// compressed rows, attention scores and an indexer score block, one MoE call its transients.
 /// State is the compressed caches per token plus the windows per layer.
 pub fn prefillBytes(config: anytype, kv_per_token: u64, seq: u64, chunk: u64, floor: u64) u64 {
+    return prefillSplit(config, kv_per_token, seq, chunk, floor).total() * 5 / 4;
+}
+
+/// `prefillBytes` bare, in the reserve's classes: the state the slot keeps (its KV and the window rings,
+/// `persistent`) and what one chunk's forward holds beside it (`prompt`).
+pub fn prefillSplit(config: anytype, kv_per_token: u64, seq: u64, chunk: u64, floor: u64) @import("../../sdk/bill/prefill.zig").PrefillSplit {
     const c: u64 = @min(chunk, @max(seq, 1));
     const span: u64 = @min(SPAN, c);
     const d: u64 = config.hidden_size;
@@ -2240,7 +2246,7 @@ pub fn prefillBytes(config: anytype, kv_per_token: u64, seq: u64, chunk: u64, fl
     const idx_bytes = span * seq * 4 * 3;
     // A pair's gate/up rows, its activation and its down row, in the activation dtype (bf16).
     const moe_bytes = @min(c, MOE_ROWS) * config.num_experts_per_tok * (3 * config.moe_intermediate_size + d) * 2;
-    return (state + held + attn + idx_bytes + moe_bytes + wideEarlyBytes(config, c) + woaJoinBytes(config, c) + floor) * 5 / 4;
+    return .{ .persistent = state, .prompt = held + attn + idx_bytes + moe_bytes + wideEarlyBytes(config, c) + woaJoinBytes(config, c) + floor };
 }
 /// a streamed bank's wide call of `rows` rows holds its early shared expert's evaluation through the MoE
 /// stage (`wide_early.bytes`); 0 with no streamed bank or a call no wider than a span (the decode phase's bill: only wide

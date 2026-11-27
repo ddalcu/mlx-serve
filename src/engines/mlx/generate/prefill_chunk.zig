@@ -224,6 +224,16 @@ pub fn tailMergeMaxFor(default_chunk: usize, adaptive_width: bool) usize {
     return if (adaptive_width) tailMergeMax(default_chunk) else TAIL_MERGE_MAX;
 }
 
+/// The widest forward the chunk loop runs for a prompt of `seq` rows at width `chunk`: one forward of the whole prompt
+/// when it fits the width, else a chunk that absorbs a tail shorter than `tailMergeMaxFor` (`nextChunkEnd`), so up to
+/// that many rows minus one past the width. A prompt's working set is priced at this width.
+pub fn widestForward(chunk: u64, seq: u64, adaptive_width: bool) u64 {
+    const c: u64 = @max(chunk, 1);
+    if (seq <= c) return @max(seq, 1);
+    const tail: u64 = tailMergeMaxFor(@intCast(@min(c, std.math.maxInt(usize))), adaptive_width);
+    return @min(seq, c +| tail -| 1);
+}
+
 pub fn nextChunkEnd(
     pos: usize,
     prefix_len: usize,
