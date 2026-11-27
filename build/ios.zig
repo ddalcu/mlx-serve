@@ -91,6 +91,9 @@ fn addLib(b: *std.Build, version: []const u8, ios_include: []const u8, slice: Sl
     mod.addImport("stb", libs.addCHeaderModule(b, b.path("lib/stb_image.h"), b.path("lib"), ios_target, .ReleaseFast, ios_sdk));
     mod.addImport("webp", libs.addCHeaderModule(b, .{ .cwd_relative = b.fmt("{s}/webp/decode.h", .{ios_include}) }, .{ .cwd_relative = ios_include }, ios_target, .ReleaseFast, ios_sdk));
     libs.addVendoredSources(b, mod);
+    // The accounts' C API, against the pinned MLX's headers; the app's link resolves it in its own patched MLX.
+    mod.addIncludePath(b.path("lib/mlx/include"));
+    libs.addAccountShim(b, mod, false);
 
     const lib = b.addLibrary(.{
         .name = "mlxserve",

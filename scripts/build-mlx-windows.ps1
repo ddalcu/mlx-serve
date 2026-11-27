@@ -95,6 +95,8 @@ Remove-Item -Recurse -Force $Stage -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force "$Stage\lib", "$Stage\bin" | Out-Null
 Copy-Item -Recurse (Join-Path $prefix "include") "$Stage\include"
 Copy-Item (Join-Path $prefix "lib\mlxc.lib") "$Stage\lib\"
+# mlx.lib too: the accounts shim (src/sdk/mlx/csrc/mlx_account_shim.cpp) calls the allocator patch's C exports in mlx.dll.
+Copy-Item (Join-Path $prefix "lib\mlx.lib") "$Stage\lib\"
 Copy-Item (Get-ChildItem $prefix -Recurse -Include mlx.dll, mlxc.dll, libopenblas.dll).FullName "$Stage\bin\"
 Set-Content $stamp $want
 Write-Host "== done: $Stage ($want)"
