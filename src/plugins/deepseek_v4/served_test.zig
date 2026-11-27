@@ -1615,6 +1615,10 @@ test "served reserve: each stage of a slot's life, ended each way, stops countin
                     try testing.expectError(error.PrefillDoesNotFit, prefill_request.runPrefill(&h.sch, s));
                 },
             }
+            // What a record reserves is the reserve's figure at its last decision: the next one, after the end.
+            h.sch.queue_mu.lockUncancelable(h.sch.io);
+            _ = rs.bound.reserve.read();
+            h.sch.queue_mu.unlock(h.sch.io);
             try testing.expectEqual(@as(u64, 0), s.rec.unreserved());
             try testing.expect(rs.bound.reserve.grows.head == null and rs.bound.reserve.new_work.head == null);
             h.sch.queue_mu.lockUncancelable(h.sch.io);
