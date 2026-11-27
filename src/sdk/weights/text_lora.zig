@@ -17,6 +17,8 @@ const rht = @import("../quant/hadamard/rht.zig");
 /// The process's one adapter (`--text-lora`); null = none, and every projection keeps its exact base bytes.
 pub const Cli = struct {
     path: ?[]const u8 = null,
+    /// The one model the adapter is for (the server's `--model`, symlinks resolved); null = every model must take it.
+    target: ?[]const u8 = null,
     /// Set by the plugin that attached it; a load that leaves it false with a path set is refused.
     attached: bool = false,
     /// The delta's arithmetic: `.f32` as mlx-lm's `LoRALinear` (f32 adapter, the delta rounded to the activation
@@ -25,6 +27,33 @@ pub const Cli = struct {
 };
 pub const Math = enum { f32, act };
 
+/// Records the server's `--model` as the adapter's model; false when the path does not resolve.
+pub fn setTarget(a: std.mem.Allocator, dir: []const u8) bool {
+    var buf: [4096]u8 = undefined;
+    const c = canonical(dir, &buf) orelse return false;
+    cli().target = a.dupe(u8, c) catch return false;
+    return true;
+}
+
+/// Does the adapter apply to the model at `dir`? Every other model a server loads stays bare.
+pub fn appliesTo(dir: []const u8) bool {
+    const c = cli();
+    if (c.path == null) return false;
+    const t = c.target orelse return true;
+    var buf: [4096]u8 = undefined;
+    const d = canonical(dir, &buf) orelse return false;
+    return std.mem.eql(u8, d, t);
+}
+
+fn canonical(path: []const u8, out: *[4096]u8) ?[]const u8 {
+    var z: [4096]u8 = undefined;
+    if (path.len >= z.len) return null;
+    @memcpy(z[0..path.len], path);
+    z[path.len] = 0;
+    const r = std.c.realpath(@ptrCast(&z), out) orelse return null;
+    return std.mem.sliceTo(r, 0);
+}
+
 /// Process-wide under `-Dunits` (`sdk/util/shared.zig`): the host's `main` sets it, the plugin unit attaches it.
 pub const cli_shared = @import("../util/shared.zig").Shared(Cli, "text_lora_cli", .{});
 pub inline fn cli() *Cli {
@@ -32,9 +61,8 @@ pub inline fn cli() *Cli {
 }
 
 /// One projection's adapter, as its forward reads it. `a` is Aᵀ, `[r, in]` contiguous, in the projection's INPUT basis
-/// (rotated for a Hadamard projection): at one decode row `x·A` over A stored `[in, r]` takes MLX's column-reduction
-/// GEMV, ~10x slower than the row GEMV it takes over the transposed view of `[r, in]` (MEASURED 2026-11-27, 107-244 us
-/// vs 12-15 us per call at in 5120, r 16). `b` `[r, out]`, with the scale folded in under `.act`.
+/// (rotated for a Hadamard projection), read through a transposed view: at one decode row that takes MLX's row GEMV,
+/// where A stored `[in, r]` takes its far slower column-reduction GEMV. `b` `[r, out]`, the scale folded in under `.act`.
 pub const Pair = struct {
     a: mlx.mlx_array,
     b: mlx.mlx_array,
@@ -234,6 +262,13 @@ pub const Adapter = struct {
         return .{ .tensors = tensors, .scale = lp.scale, .rank = lp.rank, .total = total };
     }
 
+    /// Every tensor of the file found its projection; else the load fails, never a silently unadapted layer.
+    pub fn finish(self: *const Adapter, path: []const u8) !void {
+        if (self.taken == self.total) return;
+        log.err("[text-lora] {s}: {d} of {d} tensors name no projection of this pack\n", .{ path, self.total - self.taken, self.total });
+        return error.TextLoraUnmatched;
+    }
+
     pub fn close(self: *Adapter) void {
         _ = mlx.mlx_map_string_to_array_free(self.tensors);
     }
@@ -268,6 +303,13 @@ pub const Adapter = struct {
 fn keyZ(buf: []u8, module: []const u8, suffix: []const u8) ![:0]const u8 {
     const t = try std.fmt.bufPrint(buf, "{s}{s}\x00", .{ module, suffix });
     return t[0 .. t.len - 1 :0];
+}
+
+/// Does the file's pair (A `[in, r]`, B `[r, out]`) fit a projection reading `in` and writing `out`?
+pub fn fits(a: mlx.mlx_array, b: mlx.mlx_array, in: c_int, out: c_int) bool {
+    const ash = mlx.getShape(a);
+    const bsh = mlx.getShape(b);
+    return ash.len == 2 and bsh.len == 2 and ash[0] == in and bsh[0] == ash[1] and bsh[1] == out;
 }
 
 const LoraParams = struct { scale: f32, rank: u32 };
@@ -453,4 +495,35 @@ test "text_lora: a joined group's delta slices into each part's own delta, zeros
         for (0..6) |c| try testing.expectApproxEqAbs(own[1][row * 6 + c], g[14 + c], 1e-5);
     }
     try testing.expect((try join(&.{ null, null }, widths[0..2], .float32, s)) == null);
+}
+
+test "text_lora: a half pair, a stray tensor and a wrong shape are each refused, never served unadapted" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const zeros: [64 * 8]f32 = @splat(0);
+    const m = "language_model.model.layers.0.self_attn.q_proj";
+    var ad: Adapter = .{ .tensors = mlx.mlx_map_string_to_array_new(), .scale = 20, .rank = 4, .total = 0 };
+    defer ad.close();
+    const entries = [_]struct { key: [*:0]const u8, shape: [2]c_int }{
+        .{ .key = m ++ ".lora_a", .shape = .{ 64, 4 } },
+        .{ .key = m ++ ".lora_b", .shape = .{ 4, 32 } },
+        .{ .key = "language_model.model.layers.0.self_attn.k_proj.lora_a", .shape = .{ 64, 4 } }, // its B is missing
+        .{ .key = "language_model.model.layers.9.mlp.stray.lora_a", .shape = .{ 64, 4 } }, // no projection takes it
+    };
+    for (entries) |e| {
+        const t = arr(zeros[0..@intCast(e.shape[0] * e.shape[1])], &e.shape);
+        defer _ = mlx.mlx_array_free(t);
+        try mlx.check(mlx.mlx_map_string_to_array_insert(ad.tensors, e.key, t));
+        ad.total += 1;
+    }
+    const q = (try ad.take(m)).?;
+    defer for (q) |t| {
+        _ = mlx.mlx_array_free(t);
+    };
+    try testing.expect(fits(q[0], q[1], 64, 32));
+    try testing.expect(!fits(q[0], q[1], 64, 33)); // B too narrow for the projection
+    try testing.expect(!fits(q[0], q[1], 128, 32)); // A reads the wrong width
+    try testing.expect(!fits(q[1], q[0], 64, 32)); // A and B swapped
+    try testing.expectError(error.TextLoraHalfPair, ad.take("language_model.model.layers.0.self_attn.k_proj"));
+    try testing.expect((try ad.take("language_model.model.layers.0.self_attn.v_proj")) == null);
+    try testing.expectError(error.TextLoraUnmatched, ad.finish("test"));
 }

@@ -1527,6 +1527,13 @@ pub fn main(init: std.process.Init) !void {
     // from the log without having to scroll through the whole launch line in
     // the parent's process listing.
     log.info("[args] model: {s}\n", .{model_dir});
+    if (@import("sdk/weights/text_lora.zig").cli().path) |lp| {
+        if (!@import("sdk/weights/text_lora.zig").setTarget(allocator, model_dir)) {
+            log.err("--text-lora: the adapter's model {s} does not resolve to a directory\n", .{model_dir});
+            std.process.exit(1);
+        }
+        log.info("[text-lora] {s} applies to {s} only; other models load bare\n", .{ lp, model_dir });
+    }
     if (drafter_dir) |dir| {
         log.info("[args] drafter: {s} (block_size={d}{s})\n", .{
             dir,

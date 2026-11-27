@@ -101,10 +101,11 @@ pub const Linear = struct {
 
     /// `base(x) + scale·(x_in·A)·B`, `x_in` the input in the weight's basis (the rotation the base reads, through the
     /// registry's memo, so a seeded seam's rotation is read as-is). The int8 rotated route is skipped: it never
-    /// writes the rotated activation the delta reads (the int8 route over `x_in` still serves).
+    /// writes the rotated activation the delta reads (the int8 route over `x_in` still serves). An outside table reads
+    /// `x` unrotated, as `matmul` hands it, so its A is unrotated too (`rotatesInput`).
     fn adapted(l: *const Linear, p: *const text_lora.Pair, x: Array, s: ops.Stream) !Array {
         const reg = l.rht;
-        const rot = reg != null and l.signs.ctx != null;
+        const rot = l.rotatesInput();
         const xr = if (rot) try reg.?.applyIn(x, l.signs, s) else x;
         defer if (rot) {
             _ = mlx.mlx_array_free(xr);
@@ -112,6 +113,11 @@ pub const Linear = struct {
         const y = if (l.ext) |*e| try e.matmul(xr, s) else if (reg) |r| try l.onRotated(r, xr, s) else try l.matmulBare(xr, s);
         defer _ = mlx.mlx_array_free(y);
         return text_lora.apply(y, xr, p, s);
+    }
+
+    /// Does the projection read its input rotated (`H(signs·x)`)? An adapter's A must be built in that basis.
+    pub fn rotatesInput(l: *const Linear) bool {
+        return l.ext == null and l.rht != null and l.signs.ctx != null;
     }
 
     fn matmulBare(l: *const Linear, x: Array, s: ops.Stream) !Array {

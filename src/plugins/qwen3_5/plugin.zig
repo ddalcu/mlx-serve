@@ -254,7 +254,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
         }
         d.base.weights = try trunk(Prism, m, &r, c, d.layers);
         try bindRotations(m.rht.?, &d.base.weights, d.layers, r.neg_scale, s);
-        if (text_lora.cli().path) |path| try attachTextLora(m, d.layers, path, s);
+        if (text_lora.cli().path) |path| if (text_lora.appliesTo(ctx.model_dir.slice())) try attachTextLora(m, d.layers, path, s);
     } else {
         m.body = .{ .dense = .{ .base = .{ .weights = undefined, .shared = shared, .a = gpa, .s = s, .placeholders = ctx.parsed.placeholder_ids }, .layers = try gpa.alloc(Dense.Layer, c.num_hidden_layers) } };
         const d = &m.body.dense;
@@ -265,7 +265,8 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
         d.base.weights = try trunk(Dense, m, &r, c, d.layers);
         d.base.row_exact = rowLane(d.layers, &d.base.weights.head);
     }
-    if (text_lora.cli().path != null and !text_lora.cli().attached) {
+    // Decided for THIS load (the shared `attached` flag may be a previous model's).
+    if (!rotated and text_lora.appliesTo(ctx.model_dir.slice())) {
         log.err("[text-lora] {s}: only a Prism (prism_hadamard_qwen35) pack takes a text adapter so far\n", .{plugin.name});
         return error.TextLoraUnsupported;
     }
@@ -321,15 +322,13 @@ fn attachTextLora(m: *Loaded, layers: []Prism.Layer, path: []const u8, s: mlx.ml
             defer for (pair) |t| {
                 _ = mlx.mlx_array_free(t);
             };
-            const ash = mlx.getShape(pair[0]);
-            const bsh = mlx.getShape(pair[1]);
             const in = try inDim(x.l);
             const out = mlx.getShape(x.l.w)[0];
-            if (ash.len != 2 or bsh.len != 2 or ash[0] != in or bsh[0] != ash[1] or bsh[1] != out) {
-                log.err("[text-lora] {s}: A {any} / B {any} do not fit the projection [{d} -> {d}]\n", .{ module, ash, bsh, in, out });
+            if (!text_lora.fits(pair[0], pair[1], in, out)) {
+                log.err("[text-lora] {s}: A {any} / B {any} do not fit the projection [{d} -> {d}]\n", .{ module, mlx.getShape(pair[0]), mlx.getShape(pair[1]), in, out });
                 return error.TextLoraShape;
             }
-            const signs: ?Array = if (x.l.signs.ctx != null) x.l.signs else null;
+            const signs: ?Array = if (x.l.rotatesInput()) x.l.signs else null;
             m.loras[n] = try text_lora.build(pair[0], pair[1], signs, reg.block, ad.scale, tl.math, .float16, s);
             try m.owned.own(m.loras[n].a);
             try m.owned.own(m.loras[n].b);
@@ -368,10 +367,7 @@ fn attachTextLora(m: *Loaded, layers: []Prism.Layer, path: []const u8, s: mlx.ml
             }
         }
     }
-    if (ad.taken != ad.total) {
-        log.err("[text-lora] {s}: {d} of {d} tensors name no projection of this pack\n", .{ path, ad.total - ad.taken, ad.total });
-        return error.TextLoraUnmatched;
-    }
+    try ad.finish(path);
     if (n == 0) return error.TextLoraEmpty;
     tl.attached = true;
     log.info("[text-lora] attached {d} projections/groups ({d} with A rotated into the Hadamard basis), scale {d}, math {s}\n", .{ n, rotated_a, ad.scale, @tagName(tl.math) });
