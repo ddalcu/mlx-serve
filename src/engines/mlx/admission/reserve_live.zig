@@ -747,6 +747,7 @@ pub fn restored(sch: *Scheduler, slot: *Slot) void {
 
 /// The slot finished, errored or was cancelled. Caller holds `queue_mu` (`complete`) or not (`finishSlot`): `locked`.
 pub fn finish(sch: *Scheduler, slot: *Slot, locked: bool) void {
+    @import("prof.zig").report();
     const rs = of(sch) orelse return;
     if (!locked) sch.queue_mu.lockUncancelable(sch.io);
     defer if (!locked) sch.queue_mu.unlock(sch.io);

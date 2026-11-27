@@ -31,7 +31,9 @@ pub fn gateDecodeGrows(sch: *Scheduler, active: []*Slot, out: []*Slot) []*Slot {
     var n: usize = 0;
     for (active) |slot| {
         // The recorder is read only when a plugin that keeps its own unpriced state passes its claimed rows.
+        const t_obs = @import("prof.zig").start();
         const keep_held: u64 = if (steps.observedClaimDue(slot)) steps.keepHeldNow(sch, slot) else 0;
+        @import("prof.zig").stop(.observed, t_obs);
         const sg = steps.planSlotGrow(slot, keep_held) orelse {
             out[n] = slot;
             n += 1;

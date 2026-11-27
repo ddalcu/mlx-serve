@@ -448,6 +448,8 @@ pub const Reserve = struct {
 
     /// One reading: the recorder's figures for every account, then the machine. Publishes `aloneRoom`.
     pub fn read(self: *Reserve) Live {
+        const t0 = @import("prof.zig").start();
+        defer @import("prof.zig").stop(.read, t0);
         const n = self.table.high;
         self.env.recorder.snapshot(self.snap[0..n]);
         var mlx_bytes: u64 = 0;
