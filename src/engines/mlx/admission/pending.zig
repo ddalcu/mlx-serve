@@ -30,8 +30,8 @@ pub fn gateDecodeGrows(sch: *Scheduler, active: []*Slot, out: []*Slot) []*Slot {
     }
     var n: usize = 0;
     for (active) |slot| {
-        const owns_unpriced = if (slot.model.config) |cfg| !cfg.pricesRequest() and (if (cfg.plugin) |b| b.parsed.caps.owns_decode_state else false) else false;
-        const keep_held: u64 = if (owns_unpriced) steps.keepHeldNow(sch, slot) else 0;
+        // The recorder is read only when a plugin that keeps its own unpriced state passes its claimed rows.
+        const keep_held: u64 = if (steps.observedClaimDue(slot)) steps.keepHeldNow(sch, slot) else 0;
         const sg = steps.planSlotGrow(slot, keep_held) orelse {
             out[n] = slot;
             n += 1;

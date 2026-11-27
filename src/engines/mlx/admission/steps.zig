@@ -250,6 +250,17 @@ pub fn observedBytes(held: u64, used: u64, headroom: u64) u64 {
     return @intCast(@min(@as(u128, held) * headroom / used, std.math.maxInt(u64)));
 }
 
+/// Whether `slot`'s model is unpriced and keeps its own decode state, and its next step passes the rows its last
+/// observed claim covered.
+pub fn observedClaimDue(slot: *const Slot) bool {
+    const cfg = slot.model.config orelse return false;
+    if (cfg.pricesRequest()) return false;
+    const b = cfg.plugin orelse return false;
+    if (!b.parsed.caps.owns_decode_state) return false;
+    const used: u64 = @as(u64, slot.full_prompt.len) + slot.completion_tokens;
+    return used + price_mod.decodeRows(cfg) > slot.module_kv_cap;
+}
+
 /// What `slot`'s next step needs grown, or null. Priced and unpriced models alike; allocation-free. `keep_held` is the
 /// slot's keep account's bytes (read by `keepHeldNow` when the plugin keeps its own unpriced state).
 pub fn planSlotGrow(slot: *Slot, keep_held: u64) ?SlotGrow {
