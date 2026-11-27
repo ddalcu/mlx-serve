@@ -499,9 +499,10 @@ pub const KVCache = struct {
         return p;
     }
 
-    /// Grows, one layer at a time, every buffer the next write of `rows` rows would grow, and evaluates each layer's
-    /// new buffers before the next layer's: only one layer's old buffers then stand beside the new ones, where a grow
-    /// inside a decode graph keeps every layer's old buffer until the graph evaluates. Returns the layers grown.
+    /// Grows, one buffer at a time, every buffer the next write of `rows` rows would grow, and evaluates each new
+    /// buffer before the next is made: at most one layer's old bytes then stand beside the new buffers (the one being
+    /// copied, and the one before it whose release still trails its eval), where a grow inside a decode graph keeps
+    /// every layer's old buffer until the graph evaluates. Returns the layers grown.
     pub fn growAhead(self: *KVCache, rows: usize, s: mlx.mlx_stream) !usize {
         var grown: usize = 0;
         for (self.entries) |*e| {
@@ -514,14 +515,14 @@ pub const KVCache = struct {
             }
             const bufs = [_]*mlx.mlx_array{ &e.keys, &e.values, &e.keys_scales, &e.keys_biases, &e.values_scales, &e.values_biases };
             const n: usize = if (self.config.scheme == .off) 2 else 6;
+            // Each buffer evaluated before the next is made. An old buffer is freed when its copy's command buffer
+            // completes, which can trail the eval's return: a layer evaluated at once left its old pair held while the
+            // next layer's pair was made (measured: one buffer past one layer's old bytes).
             for (bufs[0..n]) |buf| {
                 const sh = mlx.getShape(buf.*);
                 try growQuantBuf(s, buf, g, sh[0], sh[1], sh[3], mlx.mlx_array_dtype(buf.*));
+                try mlx.check(mlx.mlx_array_eval(buf.*));
             }
-            const vec = mlx.mlx_vector_array_new();
-            defer _ = mlx.mlx_vector_array_free(vec);
-            for (bufs[0..n]) |buf| _ = mlx.mlx_vector_array_append_value(vec, buf.*);
-            try mlx.check(mlx.mlx_eval(vec));
             kv_cap_buf_grows += 1;
             e.base += g.drop;
             e.shared_view = false;
