@@ -328,8 +328,8 @@ pub const Model = struct {
         var ref_bank: ops.Array = .{};
         var ref_blocks: ?ops.Array = null;
         // `MLX_SERVE_INKLING2_PREFILL_ASYNC` (default on): a prompt chunk's eval points hand the graph to the GPU and go
-        // on building (a verify and batched slots keep main's synchronous eval points).
-        const prompt_async = prefillAsync(kernels.Load.of(run.mode), run.rows, run.eval_every);
+        // on building (a verify, batched slots and a backend other than Metal keep main's synchronous eval points).
+        const prompt_async = prefillAsync(kernels.Load.of(run.mode), run.rows, run.eval_every, mlx.metalKernelsAvailable());
         if (prompt_async) kernels.engaged(.MLX_SERVE_INKLING2_PREFILL_ASYNC);
         for (0..visits) |v| {
             const at = cfg.visit(@intCast(v));
@@ -1585,9 +1585,9 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
 }
 
 /// Whether a forward's eval points run as async evals (`MLX_SERVE_INKLING2_PREFILL_ASYNC`): a prompt chunk's rows with
-/// eval points.
-pub fn prefillAsync(kind: kernels.Load, rows: c_int, eval_every: u32) bool {
-    return kind == .prompt and rows > 1 and eval_every > 0 and config.lever(.MLX_SERVE_INKLING2_PREFILL_ASYNC);
+/// eval points, on `metal`.
+pub fn prefillAsync(kind: kernels.Load, rows: c_int, eval_every: u32, metal: bool) bool {
+    return metal and kind == .prompt and rows > 1 and eval_every > 0 and config.lever(.MLX_SERVE_INKLING2_PREFILL_ASYNC);
 }
 
 /// `Run.cadence`'s eval points as async evals of the same arrays (the stream and the conv states): the CPU builds the
@@ -2063,7 +2063,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     m.* = .{ .base = .{ .weights = undefined, .shared = bases.Shared.init(c.rms_norm_eps, c.rms_norm_eps), .a = gpa, .s = r.s, .placeholders = ctx.parsed.placeholder_ids } };
     errdefer m.release();
     m.layers = try gpa.alloc(layers.Layer, c.num_hidden_layers);
-    const q8 = config.lever(.MLX_SERVE_INKLING2_TRUNK_Q8);
+    const q8 = config.trunkQ8();
     var dir_buf: [512]u8 = undefined;
     q8_tensors = 0;
     for (m.layers, 0..) |*L, i| L.* = try loadLayer(.{ .r = &r, .o = &m.owned, .layer = @intCast(i), .release = release, .oq = oq, .q8 = q8 }, c, @intCast(i));
@@ -2155,8 +2155,8 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     }
 
     // `MLX_SERVE_INKLING2_PIPELINES_AT_LOAD`: this build, machine and composition's recorded launches replayed, their
-    // pipelines built before ready; later first launches append to the record.
-    if (leverDir(.MLX_SERVE_INKLING2_PIPELINES_AT_LOAD, &dir_buf)) |dir| {
+    // pipelines built before ready; later first launches append to the record. Only where the kernels run (Metal).
+    if (if (kernels.enabled()) leverDir(.MLX_SERVE_INKLING2_PIPELINES_AT_LOAD, &dir_buf) else null) |dir| {
         var own_buf: [512]u8 = undefined;
         const key = @import("fit_key.zig").own(&own_buf) catch "unkeyed";
         var h = std.crypto.hash.sha2.Sha256.init(.{});
@@ -2646,4 +2646,14 @@ test "inkling2 loopcd: fixed and adaptive logit guidance formulas" {
             try std.testing.expectApproxEqAbs(want, ad[r * 4 + j], 1e-5);
         }
     }
+}
+
+test "inkling2: a prompt's eval points run async on Metal only, and never for a step" {
+    const ov = @import("../../env.zig").override(.MLX_SERVE_INKLING2_PREFILL_ASYNC, "1");
+    defer ov.restore();
+    try std.testing.expect(prefillAsync(.prompt, 64, 2, true));
+    try std.testing.expect(!prefillAsync(.prompt, 64, 2, false));
+    try std.testing.expect(!prefillAsync(.step, 64, 2, true));
+    try std.testing.expect(!prefillAsync(.prompt, 1, 2, true));
+    try std.testing.expect(!prefillAsync(.prompt, 64, 0, true));
 }

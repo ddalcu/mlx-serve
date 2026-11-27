@@ -241,6 +241,12 @@ pub fn fusedOn() bool {
     return kernelsServe(@import("builtin").os.tag.isDarwin(), @import("../../env.zig").span(.MLX_SERVE_INKLING2_FUSED));
 }
 
+/// `MLX_SERVE_INKLING2_TRUNK_Q8` (default on): the dense trunk at 8 bits from load, on a Metal build only; another
+/// backend keeps the checkpoint's dense trunk (main's path).
+pub fn trunkQ8() bool {
+    return @import("builtin").os.tag.isDarwin() and lever(.MLX_SERVE_INKLING2_TRUNK_Q8);
+}
+
 /// A speed lever's kill switch (a `.kill` flag in `src/env.zig`): on unless set to `0`.
 pub fn lever(comptime name: @EnumLiteral()) bool {
     const env = @import("../../env.zig");
@@ -834,6 +840,19 @@ test "inkling2 config: a batched tick pads no KV" {
     try testing.expect(parseJson(fixture_config, &p).isOk());
     defer freeParsed(&p);
     try testing.expect(!p.caps.batch_pads_kv);
+}
+
+// Bar: TRUNK_Q8 quantizes on a Metal build only, and never at 0.
+test "inkling2 config: the 8-bit trunk is made on a Metal build only, and =0 keeps it dense" {
+    const env = @import("../../env.zig");
+    {
+        const ov = env.override(.MLX_SERVE_INKLING2_TRUNK_Q8, "1");
+        defer ov.restore();
+        try testing.expectEqual(@import("builtin").os.tag.isDarwin(), trunkQ8());
+    }
+    const ov = env.override(.MLX_SERVE_INKLING2_TRUNK_Q8, "0");
+    defer ov.restore();
+    try testing.expect(!trunkQ8());
 }
 
 // Bar: the step kernels serve only a Metal build, and there only while the kill switch is not 0.

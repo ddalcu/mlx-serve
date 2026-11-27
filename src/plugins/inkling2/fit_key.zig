@@ -54,6 +54,6 @@ test "inkling2 draft: the plugin's own fit key names this build and machine and 
     try std.testing.expectEqualStrings(k1, k2);
     try std.testing.expect(std.mem.indexOf(u8, k1, " mlx ") != null);
     try std.testing.expect(std.mem.endsWith(u8, k1, "GB"));
-    // The executable's digest, not a placeholder.
-    try std.testing.expect(!std.mem.startsWith(u8, k1, "0000000000000000"));
+    // The executable's digest on macOS; elsewhere the zero placeholder (`exePath` reads none).
+    try std.testing.expectEqual(builtin.os.tag.isDarwin(), !std.mem.startsWith(u8, k1, "0000000000000000"));
 }

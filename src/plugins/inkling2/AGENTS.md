@@ -148,8 +148,9 @@ load, the draft round and the fixture; `vision.zig` + `media.zig` the image towe
   those loads keep main's path (PREP_STRIDED, STREAM_ROW, GATE_MM, GATHER_ROWMAP, GU_ACT, PREFILL_ASYNC).
 - **GATHER_ROWMAP and GU_ACT take the expert banks the SDK kernel's own check decodes** (`gather_qmm_nax.bankLayoutOk`:
   NVFP4, MXFP4, affine 2/3/4/8 at g32-128, bf16 scales); MXFP8 and affine 5/6 bits keep MLX's gather, logged `declined`.
-- **The 8-bit trunk is made at load** (`TRUNK_Q8`: attention and conv projections, embedding, head; affine 8, group
+- **The 8-bit trunk is made at load on Metal** (`TRUNK_Q8`: attention and conv projections, embedding, head; affine 8, group
   64), byte for byte as `convert_inkling2.py --bits 8` stores it (`INKLING2_Q8_REF`). The proofs pin the dense trunk.
+  CUDA keeps the dense trunk, synchronous eval points (`PREFILL_ASYNC`) and no pipeline record: none is measured there.
 - **The first-launch pipelines are kept per build, machine and composition** (`fit_key.zig`, `~/.mlx-serve/inkling2`):
   the file name carries the key, so a new build or MLX setting records again. Only an open record costs a launch work
   (`Pipes.watching`): it closes after `quiet_forwards` forwards with no first launch, and a closed record is never appended.
