@@ -396,7 +396,7 @@ pub fn fakeArray(id: usize) Recorder.Array {
 
 // ── tests ──
 
-test "accounts: a handle stops resolving when its owner closes, and a reopened slot gets a new generation" {
+test "account table: a handle stops resolving when its owner closes, and a reopened slot gets a new generation" {
     var t = Table.init();
     const a = t.open(.keep).?;
     try testing.expectEqual(@as(?u32, a.index), t.resolve(a));
@@ -411,7 +411,7 @@ test "accounts: a handle stops resolving when its owner closes, and a reopened s
     try testing.expect(!t.close(.{ .index = process, .gen = 1 }));
 }
 
-test "accounts: the fake recorder keeps every account's sum equal to live bytes, through pool reuse, moves and closes" {
+test "account table: the fake recorder keeps every account's sum equal to live bytes, through pool reuse, moves and closes" {
     var f = Fake.init(testing.allocator);
     defer f.deinit();
     const rec = f.recorder();
