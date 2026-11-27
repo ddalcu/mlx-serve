@@ -161,7 +161,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     {
         const sidecar: []const u8 = chosen_drafter orelse in_dir_drafter orelse "";
         const drafter_bytes: u64 = if (sidecar.len == 0) 0 else drafterResidentBytes(modelDiskBytes(sch.io, sidecar), dflash_mod.sidecarQuantBits(sch.io, sch.allocator, sidecar));
-        try @import("admission/reserve_live.zig").loadClaim(sch, loadRequirementBytes(model_bytes + drafter_bytes), params.config);
+        try @import("admission/reserve_live.zig").loadClaim(sch, model_bytes + drafter_bytes, @import("runtime/preflight.zig").loadTransientBytes(model_bytes + drafter_bytes), params.config, @import("admission/reserve_live.zig").openModel(sch, params.entry));
     }
     // The weights are the process's once loaded (in active memory): the claim ends with the load, either way.
     defer @import("admission/reserve_live.zig").endJob(sch, .load);

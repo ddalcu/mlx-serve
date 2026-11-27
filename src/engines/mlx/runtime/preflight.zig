@@ -304,6 +304,13 @@ pub fn preflightVerdict(weights_bytes: u64, drafter_bytes: u64, avail_bytes: u64
 /// refused for the headroom, which the sentence never mentioned, so the user
 /// went hunting for a problem that wasn't there. Same class as
 /// the context-overflow 400: a rejection has to state the bar it set.
+/// A load's own transient beside the weights it lands (bare, estimated; the reserve puts the margin on it): one
+/// shard's staging and one tensor's conversion at a time, which the loader frees before the next. Priced as the
+/// loader's largest read, an eighth of the weights up to 1 GiB, plus MLX's 256 MiB command-buffer floor.
+pub fn loadTransientBytes(weights_bytes: u64) u64 {
+    return @min(weights_bytes / 8, 1 << 30) + (256 << 20);
+}
+
 pub fn loadRequirementBytes(weights_bytes: u64) u64 {
     const HEADROOM_CAP: u64 = 6 * 1024 * 1024 * 1024;
     const headroom: u64 = @min(weights_bytes / 8, HEADROOM_CAP) + 1024 * 1024 * 1024;

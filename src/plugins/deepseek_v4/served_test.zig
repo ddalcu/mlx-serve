@@ -508,9 +508,28 @@ const TestReserve = struct {
     bound: reserve_live.Bound = undefined,
     old_terms: @TypeOf(scheduler.prefill_admission_terms) = null,
 
-    fn read(ctx: ?*anyopaque) reserve.Live {
+    /// A running job that will end on its own and holds the room: work beside it waits, alone it fits.
+    blocker: reserve.Record = .{ .kind = .media, .phase = .prompt },
+
+    fn read(ctx: ?*anyopaque, _: u64) reserve.Live {
         const self: *TestReserve = @ptrCast(@alignCast(ctx.?));
         return self.live;
+    }
+
+    /// No room now, room alone: a running job claims everything.
+    fn block(self: *TestReserve, sch: *scheduler.Scheduler) void {
+        self.live = .{ .ceiling = 1 << 50 };
+        sch.queue_mu.lockUncancelable(sch.io);
+        defer sch.queue_mu.unlock(sch.io);
+        self.bound.reserve.admit(&self.blocker, .{ .claim = 1 << 50 }, .prompt);
+    }
+
+    /// The running job ends: its room comes back.
+    fn unblock(self: *TestReserve, sch: *scheduler.Scheduler) void {
+        sch.queue_mu.lockUncancelable(sch.io);
+        defer sch.queue_mu.unlock(sch.io);
+        self.bound.reserve.release(&self.blocker);
+        self.blocker.phase = .prompt;
     }
 
     fn noTerms(_: *const model.ModelConfig, _: usize, _: u32, _: KVQuantConfig, _: scheduler.AdmitSpec) scheduler.AdmitTerms {
@@ -523,7 +542,7 @@ const TestReserve = struct {
 
     /// With `terms` pricing each slot (`admit.prefillTermsNow` for the engine's own price).
     fn attachPriced(self: *TestReserve, sch: *scheduler.Scheduler, terms: @TypeOf(scheduler.prefill_admission_terms)) void {
-        self.bound = .{ .reserve = .init(.{ .ctx = self, .read = read, .held = reserve_live.heldByRule }) };
+        self.bound = .{ .reserve = .init(.{ .ctx = self, .read = read, .recorder = @import("../../engines/mlx/admission/recorder_mlx.zig").recorder() }) };
         sch.reserve = &self.bound;
         self.old_terms = scheduler.prefill_admission_terms;
         scheduler.prefill_admission_terms = terms;
@@ -582,9 +601,10 @@ test "deepseek_v41 served: a prompt that waits for its SSD import's room reads n
     const id = try h.seedDisk(&prompt);
     // No room now, but the request fits alone (the hot cache's shared entries come back when their records end): it
     // waits in the new-work queue.
-    var rs: TestReserve = .{ .live = .{ .ceiling = 0, .credit_live = 1 << 50 } };
+    var rs: TestReserve = .{};
     rs.attach(&h.sch);
     defer rs.detach(&h.sch);
+    rs.block(&h.sch);
     const s = try h.newSlot(&prompt);
     defer s.deinit();
     try testing.expectError(error.HeldForMemory, prefill_request.runPrefill(&h.sch, s));
@@ -594,12 +614,12 @@ test "deepseek_v41 served: a prompt that waits for its SSD import's room reads n
     // A retry before the grant reads nothing either.
     try testing.expectError(error.HeldForMemory, prefill_request.runPrefill(&h.sch, s));
     // Room comes back: the pass grants the oldest entry, and the granted prompt restores inside its grant.
-    rs.live = .{ .ceiling = 1 << 50 };
+    rs.unblock(&h.sch);
     reserve_live.grantPass(&h.sch);
-    try testing.expect(s.rec.granted);
+    try testing.expect(s.rec.token.live());
     try prefill_request.runPrefill(&h.sch, s);
     try testing.expectEqual(@as(u32, 512), s.cached_tokens);
-    try testing.expect(!s.rec.granted);
+    try testing.expect(!s.rec.token.live());
     finish_request.releasePluginSlot(s);
 }
 
@@ -623,13 +643,14 @@ test "deepseek_v41 served: idle staging pressure cancels its source before mater
     // evicts, which cancels the pending source before it materializes, and then fits.
     const Pressure = struct {
         var cache: *prefix_cache.HotPrefixCache = undefined;
-        fn read(_: ?*anyopaque) reserve.Live {
+        fn read(_: ?*anyopaque, recorded: u64) reserve.Live {
+            // Room for exactly what every account holds: the claim fits only with the hot cache's entries given back.
             if (cache.residentBytes() == 0) return .{ .ceiling = 1 << 50 };
-            return .{ .ceiling = 0, .credit = 1 << 50 };
+            return .{ .ceiling = recorded };
         }
     };
     Pressure.cache = hc;
-    var bound: reserve_live.Bound = .{ .reserve = .init(.{ .read = Pressure.read, .held = reserve_live.heldByRule }) };
+    var bound: reserve_live.Bound = .{ .reserve = .init(.{ .read = Pressure.read, .recorder = @import("../../engines/mlx/admission/recorder_mlx.zig").recorder() }) };
     h.sch.reserve = &bound;
     defer h.sch.reserve = null;
     reserve_live.beginPass(&h.sch);
@@ -1467,15 +1488,18 @@ test "served reserve: each stage of a slot's life, ended each way, stops countin
             defer s.deinit();
             if (stage == .waiting) {
                 // No room now, room alone: the prompt waits, holding nothing.
-                rs.live = .{ .ceiling = 0, .credit_live = 1 << 50 };
+                rs.block(&h.sch);
                 try testing.expectError(error.HeldForMemory, prefill_request.runPrefill(&h.sch, s));
-                try testing.expectEqual(@as(u64, 0), reserve_live.slotHeld(s));
+                try testing.expectEqual(@as(u64, 0), reserve_live.slotHeld(&h.sch, s));
             } else {
                 rs.live = .{ .ceiling = 1 << 50 };
                 try prefill_request.runPrefill(&h.sch, s);
                 if (stage == .decoding) reserve_live.enterDecode(&h.sch, s);
                 // The real buffers: never more than the record's priced persistent class.
-                const held = reserve_live.slotHeld(s);
+                h.sch.queue_mu.lockUncancelable(h.sch.io);
+                _ = rs.bound.reserve.read();
+                h.sch.queue_mu.unlock(h.sch.io);
+                const held = reserve_live.slotHeld(&h.sch, s);
                 try testing.expect(held > 0);
                 if (held > s.rec.terms.persistent) {
                     const kv = s.cache.ownedBytes(s.checked_out_restore);
@@ -1492,6 +1516,7 @@ test "served reserve: each stage of a slot's life, ended each way, stops countin
                 },
                 .refused => {
                     // Nothing runs that could make room: the reserve refuses the waiting prompt by name.
+                    rs.unblock(&h.sch);
                     h.sch.queue_mu.lockUncancelable(h.sch.io);
                     const refused = rs.bound.reserve.refuseOne();
                     h.sch.queue_mu.unlock(h.sch.io);
@@ -1527,13 +1552,16 @@ test "served reserve: a second prompt's check counts what the first, decoding, h
     defer b_slot.deinit();
     h.sch.queue_mu.lockUncancelable(h.sch.io);
     _ = rs.bound.reserve.read();
-    const a_held = reserve_live.slotHeld(a_slot);
+    const a_held = reserve_live.slotHeld(&h.sch, a_slot);
     const t = a_slot.rec.terms;
-    // 5/4 x (priced - measured) for A's persistent class, plus its whole decode class.
-    try testing.expectEqual(reserve.withMargin((t.persistent -| a_held) +| t.decode), a_slot.rec.unreserved());
+    // A's exact persistent class bare, less what its keep account holds; its decode class is priced against its
+    // model's step account, at 5/4.
+    try testing.expectEqual(t.persistent -| a_held, a_slot.rec.unreserved());
+    const base = rs.bound.reserve.need(null, .{}, .prompt, .running);
     const need = rs.bound.reserve.need(&b_slot.rec, .{ .persistent = 1 << 20 }, .prompt, .new_work);
     h.sch.queue_mu.unlock(h.sch.io);
-    try testing.expectEqual(a_slot.rec.unreserved() + reserve.withMargin(1 << 20) + reserve.sibling_margin_bytes, need);
+    // B's exact bytes count bare beside it: no margin on them and no sibling margin (D4, D20).
+    try testing.expectEqual(base + (1 << 20), need);
     for ([_]*RequestSlot{ a_slot }) |sl| {
         reserve_live.finish(&h.sch, sl, false);
         h.sch.queue_mu.lockUncancelable(h.sch.io);

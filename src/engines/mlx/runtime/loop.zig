@@ -204,13 +204,16 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
         if (s.prefix_cache) |hc| hc.releaseCheckout(@intFromPtr(s), "slot cleanup");
         releasePluginSlot(s);
         if (s.model.transformer) |xfm| if (xfm.qwen4Trunk()) |t| t.resetQsaPooledRope();
-        // The record goes with the slot: its bytes are freed just below.
+        // The record goes with the slot; its accounts close once its buffers are freed, so a buffer still alive (a
+        // command buffer's, or one the sweep missed) moves to unscoped, where it still counts.
+        const rec = s.rec;
         {
             sch.queue_mu.lockUncancelable(sch.io);
             defer sch.queue_mu.unlock(sch.io);
             reserve_live.releaseLocked(sch, &s.rec);
         }
         s.deinit();
+        reserve_live.closeAccounts(sch, rec);
     }
     if (cleanup_n > 0) {
         publishHotCacheResidency(sch);

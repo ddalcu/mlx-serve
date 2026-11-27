@@ -200,7 +200,7 @@ pub fn pricedWidth(reasked: u32, admitted: u32) u32 {
 /// even alone is refused by name. A slot already admitted (the QSA-gap retry) is not checked again.
 fn checkSlotMemory(sch: *Scheduler, slot: *Slot, binding: ?prefix_cache_mod.ModuleBinding, spec: scheduler_mod.AdmitSpec) !void {
     if (reserve_live.of(sch) == null) return;
-    if (slot.rec.phase != .idle and !slot.rec.granted) return;
+    if (slot.rec.phase != .idle and !slot.rec.token.live()) return;
     const cfg = slot.model.config orelse return;
     const terms_fn = scheduler_mod.prefill_admission_terms orelse return;
     const priced = terms_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, spec);
@@ -402,6 +402,14 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     const module_binding = prefix_cache_mod.ModuleBinding.forVariant(xfm_ptr, slot.cache_variant);
     // The one check, before any restore and before the plugin's prompt setup: nothing below allocates until it passes.
     try checkSlotMemory(sch, slot, module_binding, admit_spec);
+    // The restore and the prompt's forwards allocate in the slot's work account; on every exit the slot's arrays move
+    // to its keep account and the work account must then be empty (a synchronize point: the chunk loop ends its last
+    // chunk evaluated).
+    const work_scope = reserve_live.scopeWork(sch, slot);
+    defer {
+        work_scope.leave();
+        @import("admission/sweep.zig").sweepSlot(sch, slot);
+    }
     // A cancelled prefill keeps its state for `finishSlot`, which commits what was forwarded and then releases it.
     var cancelled_prefill = false;
     errdefer if (module_binding != null and !cancelled_prefill) {

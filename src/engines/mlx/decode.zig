@@ -62,6 +62,14 @@ pub fn runDecodeTick(sch: *Scheduler, active_in: []*Slot) !void {
     // slot's completion drives this to 0 (live == total at rest).
     defer sch.inflight_generated_tokens.store(sumInflightGeneratedTokens(active_in), .monotonic);
 
+    // The tick's steps (and its grows) run in the model's step account; after it each live slot's arrays move to its
+    // keep account. A finished slot is skipped: its commit handed its buffers to the hot cache's entry.
+    const step_scope = @import("admission/reserve_live.zig").scopeStep(sch, active_in[0].model);
+    defer {
+        step_scope.leave();
+        for (active_in) |s| if (!s.finished) @import("admission/sweep.zig").sweepSlot(sch, s);
+    }
+
     // A priced model's decode KV grow is priced before the step that needs it and asks the reserve; a slot it does not
     // fit waits in the grow queue.
     var gated: [256]*Slot = undefined;

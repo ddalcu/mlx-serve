@@ -218,6 +218,10 @@ pub const LoadedModel = struct {
     /// cache. `model_id`-keyed isolation falls out of "one cache per
     /// LoadedModel" by construction.
     prefix_cache: ?*HotPrefixCache,
+    /// The model's memory accounts (`engines/mlx/admission/accounts.zig` handles, as bits): its weights and model-level
+    /// caches, and its batched decode steps. Opened by the reserve at the load, closed at the one teardown.
+    account: u64 = 0,
+    step_account: u64 = 0,
     /// Phase 1 (perf-plan): SSM/conv state snapshot stride during prefill,
     /// in tokens. 0 = disabled (hybrid models bypass the hot prefix cache,
     /// preserving legacy behavior). Non-zero enables multi-turn warm reuse

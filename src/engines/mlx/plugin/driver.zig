@@ -1961,6 +1961,15 @@ pub fn auxReserve(xfm: *const Transformer, slot: u32, tokens: u64) abi.Verdict {
     return b.hooks.reserve(b.model, slot, tokens);
 }
 
+/// The model's per-slot arrays beside the engine's caches (`AuxHooks.slot_arrays`), from the `at`-th into `out`; 0 from a
+/// model without the hook.
+pub fn auxSlotArrays(xfm: *const Transformer, slot: u32, at: u32, out: []Array) u32 {
+    const b = auxBinding(xfm) orelse return 0;
+    const f = b.hooks.slotArrays() orelse return 0;
+    const n = f(b.model, slot, at, @ptrCast(out.ptr), @intCast(out.len));
+    return @min(n, @as(u32, @intCast(out.len)));
+}
+
 pub fn auxBeginPrompt(xfm: *const Transformer, slot: u32, prompt: []const u32, media: ?Array, restored_at: u64, capture: bool) abi.Verdict {
     const b = auxBinding(xfm) orelse return abi.Verdict.refuse(.unsupported, "model auxiliary hooks are unavailable or too short");
     return b.hooks.begin_prompt(b.model, slot, .of(prompt), .{ .ctx = if (media) |m| m.ctx else null }, restored_at, capture);

@@ -1147,6 +1147,17 @@ pub const AuxHooks = extern struct {
     /// together, before the old state is released. Null (or a table that predates it, read through `restorePeak`) = the
     /// engine claims `2 x bytes(snap)`.
     restore_peak: ?*const fn (m: *anyopaque, snap: Handle, len: u64) callconv(.c) u64 = null,
+    /// Allocation-free: the arrays the model keeps for `slot` beside the engine's caches (its own KV, state, drafter
+    /// state), from the `at`-th, at most `cap` into `out` (borrowed); returns how many it wrote. The engine moves their
+    /// buffers into the slot's account after each forward, so a model that keeps per-slot memory lists every such array
+    /// here or allocates it in `reserve` (a list shorter than `cap` ends it). Null (or an older table) = none.
+    slot_arrays: ?*const fn (m: *anyopaque, slot: u32, at: u32, out: [*]Array, cap: u32) callconv(.c) u32 = null,
+
+    /// `slot_arrays`, or null from a table that predates it.
+    pub fn slotArrays(h: *const AuxHooks) @FieldType(AuxHooks, "slot_arrays") {
+        if (h.size < @offsetOf(AuxHooks, "slot_arrays") + @sizeOf(usize)) return null;
+        return h.slot_arrays;
+    }
 
     /// `restore_peak`, or null from a table that predates it.
     pub fn restorePeak(h: *const AuxHooks) @FieldType(AuxHooks, "restore_peak") {

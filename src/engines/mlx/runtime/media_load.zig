@@ -58,7 +58,7 @@ pub fn doLoadGenOnInferenceThread(sch: *Scheduler, params: anytype, modality: ge
         // The media model's GPU working set is a claim on the reserve, beside every record.
         if (bill.gpu > 0) {
             log.info("[preflight] media working set ~{d:.2} GB on the GPU\n", .{@as(f64, @floatFromInt(bill.gpu)) / gb});
-            try @import("../admission/reserve_live.zig").loadClaim(sch, bill.gpu, null);
+            try @import("../admission/reserve_live.zig").loadClaim(sch, bill.gpu, 0, null, .none);
         }
     }
     // The claim ends with the load, either way.

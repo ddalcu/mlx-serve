@@ -72,7 +72,7 @@ pub fn logHeld(slot: *const Slot, phase: Phase, active_before: u64, peak_before:
         p.decode_ws / mb,
         p.verify_snapshot / mb,
         h.pool / mb,
-        @import("reserve_live.zig").slotHeld(slot) / mb,
+        @import("reserve_live.zig").slotHeldLast(slot) / mb,
         slot.rec.unreserved() / mb,
     });
 }
