@@ -204,6 +204,9 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, reason: []const u8) void {
         log.err("[scheduler] finish suppressed: the last forward failed ({s}) but produced a \"{s}\" — failing this request rather than answering 200 with what Metal never wrote\n", .{ name, reason });
     }
     if (slot.completion_tokens <= 2 and !slot.warm) logShortGen(slot, reason);
+    // A slot that ends between a forward and its sweep (inside a decode tick) is swept first: what its last step
+    // allocated moves from the step account to its keep account before the commit hands any of it on.
+    @import("admission/steps.zig").sweep(sch, slot);
     commitSlotIfApplicable(sch, slot);
     // The slot's classes stop counting and its queued grow goes; the cleanup drain releases the record.
     @import("admission/reserve_live.zig").finish(sch, slot, false);

@@ -21,6 +21,12 @@ const plannerShape = @import("../spec/mtp_groups.zig").plannerShape;
 const plannerOutputClock = @import("../spec/wiring.zig").plannerOutputClock;
 
 pub fn runBatchedDecodeTick(sch: *Scheduler, active: []*Slot) !void {
+    if (active.len == 0) return;
+    // One model's batched step, in that model's step account.
+    const step_scope = @import("../admission/steps.zig").enterStep(sch, active[0].model);
+    defer step_scope.leave();
+    // The merged state the step kept for its group is the model's group account's.
+    defer @import("../admission/steps.zig").adoptGroups(sch, active[0].model);
     var inner_err: ?anyerror = null;
     runBatchedDecodeTickInner(sch, active) catch |e| {
         inner_err = e;

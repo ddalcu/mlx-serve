@@ -194,21 +194,39 @@ pub fn computeMemoryContext(config: *const model_mod.ModelConfig) u32 {
     // depend on the requests running at the time.
     const ceiling = if (@import("reserve_live.zig").aloneRoomNow()) |alone| active_mem +| alone else currentGpuMemoryCeiling(config, active_mem);
     if (price_mod.priced(config)) return pricedContext(config, kv_bits, ceiling, active_mem, chunk);
-    //   KV cache: the arch's own caching-layer count and K/V widths, billed at the active kv-quant width.
-    const per_tok: u64 = sessionBytesPerToken(config, kv_bits);
+    return unpricedContext(config, kv_bits, ceiling, active_mem, chunk);
+}
+
+/// An unpriced model's memory context: the longest prompt whose estimate (`unpricedEstimate`, the one estimator the
+/// connection thread and admission read too) fits what the weights and the hot cache's share leave under `ceiling`, at
+/// width `chunk`, at a reply of one token; never under 1024, as `safeContextForBudget`.
+pub fn unpricedContext(config: *const model_mod.ModelConfig, kv_bits: u64, ceiling: u64, active_mem: u64, chunk: u64) u32 {
     const transient = prefillTransientReserve(config, kv_bits, chunk);
-    return safeContextForBudget(
-        ceiling,
-        active_mem,
-        // The hot prefix cache fills to this cap over a session, and a prefill has to land on
-        // top of whatever context we report. `CTX_SIZING_CACHE_RESERVE`, not the resolved
-        // budget and not the ask: the ask starved the context, the resolved budget was a
-        // one-step loop. Gated: off the gate this is the raw ask, so `/v1/models` is unchanged.
-        ctxCacheShare(ctxSizingCacheReserve(config), ceiling, active_mem, transient) +| transient,
-        per_tok,
-        // 0 = do not clamp to the checkpoint's max here; the caller applies it after the margin.
-        0,
-    );
+    // The hot prefix cache fills to this cap over a session, and a prefill has to land on top of whatever context we
+    // report. `CTX_SIZING_CACHE_RESERVE`, not the resolved budget and not the ask: the ask starved the context, the
+    // resolved budget was a one-step loop. Gated: off the gate this is the raw ask.
+    const budget = ceiling -| active_mem -| ctxCacheShare(ctxSizingCacheReserve(config), ceiling, active_mem, transient);
+    const ctx = estimateContextFor(config, kv_bits, chunk, budget, config.contextCap());
+    return @intCast(@max(@min(ctx, std.math.maxInt(u32)), 1024));
+}
+
+/// PURE: the largest prompt whose unpriced estimate at a reply of one token, at the 5/4 margin, fits `budget`; 0 when
+/// none does. The estimate grows with the prompt, so a bisection finds it.
+pub fn estimateContextFor(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64, budget: u64, cap: u64) u64 {
+    const est = @import("prefill_chunk.zig").unpricedEstimate;
+    const fits = struct {
+        fn at(c: *const model_mod.ModelConfig, bits: u64, w: u64, seq: u64, room: u64) bool {
+            return est(c, seq, 1, bits, w, .{}).reserved() <= room;
+        }
+    }.at;
+    var lo: u64 = 0;
+    var hi: u64 = if (cap > 0) cap else 1 << 21;
+    if (fits(config, kv_bits, chunk, hi, budget)) return hi;
+    while (lo + 1 < hi) {
+        const m = lo + (hi - lo) / 2;
+        if (fits(config, kv_bits, chunk, m, budget)) lo = m else hi = m;
+    }
+    return lo;
 }
 
 /// A priced model's memory context: the longest prompt whose whole price fits what the weights and the hot cache's

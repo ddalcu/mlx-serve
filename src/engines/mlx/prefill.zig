@@ -59,6 +59,9 @@ fn beginModulePrompt(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, n: us
     if (slot.model.config) |cfg| if (cfg.pricesRequest() and cfg.plugin.?.parsed.caps.owns_decode_state) {
         const price = @import("admission/price.zig");
         const cap = price.capacityOf(price.priceInputs(cfg, .{ .seq = slot.full_prompt.len, .max_tokens = slot.max_tokens }));
+        // What the plugin allocates for the slot is the slot's for good: its keep account records it.
+        const keep_scope = @import("admission/steps.zig").enterKeepOf(slot);
+        defer keep_scope.leave();
         const r = plugin_driver.auxReserve(binding.xfm, id, cap);
         if (!r.isOk()) {
             log.err("[admission] module KV reserve of {d} rows failed: {s}\n", .{ cap, r.why.slice() });
@@ -202,11 +205,28 @@ fn checkSlotMemory(sch: *Scheduler, slot: *Slot, binding: ?prefix_cache_mod.Modu
     if (reserve_live.of(sch) == null) return;
     if (slot.rec.phase != .idle and !slot.rec.token.live()) return;
     const cfg = slot.model.config orelse return;
-    const terms_fn = scheduler_mod.prefill_admission_terms orelse return;
-    const priced = terms_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, spec);
-    var add = priced.terms;
-    add.restore = restoreTransientFor(slot, binding);
-    slot.admitted_chunk = priced.chunk;
+    const ladder_fn = scheduler_mod.prefill_admission_ladder orelse return;
+    var ladder: [8]scheduler_mod.AdmitTerms = undefined;
+    const n_widths = ladder_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, spec, &ladder);
+    if (n_widths == 0) return;
+    // An unpriced model whose estimate is empty reserves nothing for the bytes it allocates: refused by name.
+    if (!cfg.pricesRequest() and ladder[0].terms.at(.prompt) == 0 and !(if (cfg.plugin) |b| b.parsed.caps.streamed_weights else false)) {
+        log.err("[admission] {s}: the model names no attention heads, so its requests have no estimate; refused\n", .{cfg.model_type});
+        return error.PrefillDoesNotFit;
+    }
+    // Every width's claim: its terms, the restore's transient, and the request's media rows (the splice's tensor
+    // beside the chunk), as the forward runs them.
+    const restore = restoreTransientFor(slot, binding);
+    const media: u64 = if (slot.vision_embeddings) |v| @import("../../sdk/kv/cache.zig").bufferBytes(v) else 0;
+    var widths: [8]reserve_live.Terms = undefined;
+    @import("admission/steps.zig").widthClaims(ladder[0..n_widths], restore, media, widths[0..n_widths]);
+    // A granted slot runs at the width it waited on; otherwise the widest width that fits now (the pin is a ceiling).
+    const pick: usize = if (slot.rec.token.live()) blk: {
+        for (ladder[0..n_widths], 0..) |l, i| if (l.chunk == slot.admitted_chunk) break :blk i;
+        break :blk n_widths - 1;
+    } else @import("admission/steps.zig").pickWidthNow(sch, &slot.rec, widths[0..n_widths]);
+    const add = widths[pick];
+    slot.admitted_chunk = ladder[pick].chunk;
     var give_back: GiveBack = .{ .slot = slot };
     const steps: reserve_live.GiveBack = if (slot.gave_back) .{} else .{ .ctx = &give_back, .run = GiveBack.run };
     switch (reserve_live.startOrWait(sch, &slot.rec, add, .prompt, slot.full_prompt.len, steps)) {
@@ -408,7 +428,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     const work_scope = reserve_live.scopeWork(sch, slot);
     defer {
         work_scope.leave();
-        @import("admission/sweep.zig").sweepSlot(sch, slot);
+        @import("admission/steps.zig").sweep(sch, slot);
     }
     // A cancelled prefill keeps its state for `finishSlot`, which commits what was forwarded and then releases it.
     var cancelled_prefill = false;
@@ -563,6 +583,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // Per-chunk prefill width context. Stack-scoped like `interleave_ctx`.
     var width_ctx = ChunkWidthCtx{
         .sch = sch,
+        .slot = slot,
         .cfg = slot.model.config,
         .kv_bits = if (slot.cache.config.scheme == .off) 16 else slot.cache.config.bits,
     };
@@ -652,6 +673,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             .prefill_progress = if (publish_progress) &sch.inflight_prefill_tokens else null,
             .prefill_expected = if (publish_progress) &sch.inflight_prefill_expected else null,
             .interleave_hook = .{ .ctx = &interleave_ctx, .call = interleaveDecodeTickCb, .idle = interleaveIdleCb },
+            .chunk_sync_hook = .{ .ctx = &interleave_ctx, .call = @import("prefill_interleave.zig").chunkSyncCb },
             .write_through_hook = if (writeThroughArmed(slot, prefill_tokens.len))
                 .{ .ctx = &write_through_ctx, .call = prefillWriteThroughCb }
             else

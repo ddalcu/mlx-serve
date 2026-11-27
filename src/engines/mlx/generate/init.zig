@@ -425,6 +425,8 @@ pub fn initWithOptions(
             if (pool.atExit()) _ = mlx.mlx_clear_cache();
         }
         while (pos < loop_end) {
+            // A chunk boundary is a synchronize point: the last chunk evaluated and its temporaries are freed.
+            if (pos > 0) if (options.chunk_sync_hook) |hk| hk.call(hk.ctx, if (mtp_cache) |*mc| mc else null, if (dflash_ctx) |*dc| dc else null);
             // Abandoned-request abort: the client disconnected and the
             // conn thread flagged the slot. Bail before the next chunk —
             // the KV built so far is freed with the slot.
@@ -666,6 +668,7 @@ pub fn initWithOptions(
         }
         if (pool.atExit()) _ = mlx.mlx_clear_cache();
         try mlx.checkError();
+        if (n_chunks > 0) if (options.chunk_sync_hook) |hk| hk.call(hk.ctx, if (mtp_cache) |*mc| mc else null, if (dflash_ctx) |*dc| dc else null);
         // One line per request when the width moved.
         if (adapt_state.transitions > 0) {
             log.info("[prefill] adaptive: {d} chunks, width {d}..{d}, {d} change(s)\n", .{

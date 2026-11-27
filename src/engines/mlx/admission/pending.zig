@@ -10,48 +10,29 @@ const Slot = @import("../slot.zig").Slot;
 const price_mod = @import("price.zig");
 const held_mod = @import("held.zig");
 const reserve_live = @import("reserve_live.zig");
-const plugin_driver = @import("../plugin/driver.zig");
-const plugin_settle = @import("../plugin/settle.zig");
 const finishSlot = @import("../finish.zig").finishSlot;
 
-/// A decode KV grow the next step of a priced slot needs: its price and where it grows to.
-const SlotGrow = struct { grow: price_mod.Grow, module_owned: bool, rows: u64 };
+const steps = @import("steps.zig");
 
-fn slotGrow(slot: *Slot) ?SlotGrow {
-    // A model the engine does not serve here (no transformer) has no engine cache to grow.
-    const xfm = slot.model.transformer orelse return null;
-    const cfg = slot.model.config orelse return null;
-    if (!cfg.pricesRequest()) return null;
-    const bits = price_mod.kvBitsOf(slot.cache.config);
-    const b = cfg.plugin orelse return null;
-    if (xfm.plugin == null) return null;
-    // A native drafter round writes its token and drafts in one forward: the grow covers all of them first.
-    const rows = price_mod.decodeRows(cfg);
-    if (b.parsed.caps.owns_decode_state) {
-        // The plugin keeps the slot's KV and grows it by the engine's rule (`KVCache.capacityFor`) when asked.
-        const cap = slot.module_kv_cap;
-        if (cap == 0) return null;
-        const used: u64 = @as(u64, slot.full_prompt.len) + slot.completion_tokens;
-        const g = price_mod.growPrice(cfg, .{ .kv_bits = bits, .cap = cap, .used = used, .grow_limit = slot.cache.grow_limit, .rows = rows }) orelse return null;
-        return .{ .grow = g, .module_owned = true, .rows = rows };
-    }
-    const f = slot.cache.fullFacts();
-    if (f.cap == 0) return null;
-    const snapshots = @import("../spec/wiring.zig").slotSpec(slot).verify_snapshot;
-    const g = price_mod.growPrice(cfg, .{ .kv_bits = bits, .cap = f.cap, .used = f.used, .reserve_tokens = slot.cache.reserve_tokens, .grow_limit = slot.cache.grow_limit, .snapshots = snapshots, .engine_layer_bytes = f.layer_bytes, .rows = rows }) orelse return null;
-    return .{ .grow = g, .module_owned = false, .rows = rows };
-}
-
-/// Before a decode tick, for each slot of a priced model whose next step passes its KV capacity: prices the grow
-/// (`price.growPrice`) and asks the reserve (`reserve_live.growOrWait`). A grow that fits joins the slot's record and is
-/// made one layer at a time (`KVCache.growAhead`). One that does not waits in the grow queue, ahead of all new work (D15),
-/// and the slot sits the tick out. A grow the reserve refused (no record will end on its own) ends its reply with
-/// `finish_reason` `length`. Returns the slots that decode this tick, in `out`.
+/// Before a decode tick, for every slot whose next step grows a buffer (priced and unpriced models alike): the grow's
+/// claim (`steps.planSlotGrow`, from the buffers' own shapes, or the plugin's price or recorded bytes per token for the
+/// memory it keeps itself) goes to the reserve (`reserve_live.growOrWait`). A grow that fits joins the slot's record
+/// and is made outside the step's graph, one layer at a time, in the slot's keep account (`steps.growSlot`). One that
+/// does not waits in the grow queue, ahead of all new work (D15), and the slot sits the tick out. A grow the reserve
+/// refused (no record will end on its own) ends its reply with `finish_reason` `length`. Returns the slots that decode
+/// this tick, in `out` (at least `active.len` long: no slot is left ungated).
 pub fn gateDecodeGrows(sch: *Scheduler, active: []*Slot, out: []*Slot) []*Slot {
-    if (active.len > out.len) return active;
+    std.debug.assert(out.len >= active.len);
+    // A scheduler without a reserve (a unit test's) checks nothing.
+    if (reserve_live.of(sch) == null) {
+        @memcpy(out[0..active.len], active);
+        return out[0..active.len];
+    }
     var n: usize = 0;
     for (active) |slot| {
-        const sg = slotGrow(slot) orelse {
+        const owns_unpriced = if (slot.model.config) |cfg| !cfg.pricesRequest() and (if (cfg.plugin) |b| b.parsed.caps.owns_decode_state else false) else false;
+        const keep_held: u64 = if (owns_unpriced) steps.keepHeldNow(sch, slot) else 0;
+        const sg = steps.planSlotGrow(slot, keep_held) orelse {
             out[n] = slot;
             n += 1;
             continue;
@@ -74,29 +55,17 @@ pub fn gateDecodeGrows(sch: *Scheduler, active: []*Slot, out: []*Slot) []*Slot {
         slot.memory_hold_logged = false;
         var active_now: usize = 0;
         _ = mlx.mlx_get_active_memory(&active_now);
-        const grown = growSlot(slot, sg);
+        const grown = steps.growSlot(sch, slot, sg);
         reserve_live.grew(sch, &slot.rec, sg.grow);
         grown catch |e| {
             slot.markError(@errorName(e));
             continue;
         };
-        held_mod.logHeld(slot, .grow, active_now, 0, reserve_live.aloneRoom(sch) orelse std.math.maxInt(u64));
+        if (slot.model.config) |cfg| if (cfg.pricesRequest()) held_mod.logHeld(slot, .grow, active_now, 0, reserve_live.aloneRoom(sch) orelse std.math.maxInt(u64));
         out[n] = slot;
         n += 1;
     }
     return out[0..n];
-}
-
-fn growSlot(slot: *Slot, sg: SlotGrow) !void {
-    const xfm = slot.model.transformer.?;
-    if (sg.module_owned) {
-        const id = plugin_settle.slotId(xfm.plugin.?, &slot.ctx);
-        const v = plugin_driver.auxReserve(xfm, id, sg.grow.cap);
-        if (!v.isOk()) return error.PluginReserveFailed;
-        slot.module_kv_cap = sg.grow.cap;
-        return;
-    }
-    _ = try slot.cache.growAhead(sg.rows, xfm.s);
 }
 
 /// One pending-drain candidate (or live decoding slot), reduced to what

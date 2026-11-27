@@ -503,6 +503,8 @@ pub fn writeThroughArmed(slot: *Slot, new_span: usize) bool {
 /// Context for `Generator.InitOptions.chunk_width_hook`. `cfg` is optional (embedded engines).
 pub const ChunkWidthCtx = struct {
     sch: *Scheduler,
+    /// The slot being prefilled: a widen is a claim on its record.
+    slot: ?*Slot = null,
     cfg: ?*const model_mod.ModelConfig,
     kv_bits: u64,
 };
@@ -512,11 +514,33 @@ fn chunkWidthStagedBytes(wc: *ChunkWidthCtx) u64 {
     return @import("cache/budget.zig").stagedHostBytes(wc.sch);
 }
 
+/// A widen of the next chunk to `want` rows is a claim, never a read of live headroom: the slot's prompt class grows to
+/// the wider forward's working set (its widest run, the tail merge included) when that fits beside every record
+/// (`steps.widenFits`); otherwise the admitted width stands.
 pub fn chunkWidenConfirmCb(opaque_ctx: *anyopaque, pos: usize, want: u32) bool {
     const wc: *ChunkWidthCtx = @ptrCast(@alignCast(opaque_ctx));
     const cfg = wc.cfg orelse return false;
-    const ok = scheduler_mod.prefill_chunk_widen_ok orelse return false;
-    return ok(cfg, wc.kv_bits, pos, want, chunkWidthStagedBytes(wc));
+    if (!adaptiveChunkWidthFor(cfg)) return false;
+    const slot = wc.slot orelse return false;
+    const rs = @import("admission/reserve_live.zig").of(wc.sch) orelse return false;
+    const bytes = widenedPromptBytes(cfg, wc.kv_bits, slot, pos, want);
+    wc.sch.queue_mu.lockUncancelable(wc.sch.io);
+    defer wc.sch.queue_mu.unlock(wc.sch.io);
+    const ok = @import("admission/steps.zig").widenFits(rs, &slot.rec, bytes);
+    if (!ok) log.info("[prefill] widen to {d} at pos {d} withdrawn: its {d} MB working set does not fit beside the other records\n", .{ want, pos, bytes >> 20 });
+    return ok;
+}
+
+/// The prompt class of `slot`'s prompt at width `want` over `pos` live keys: a priced model's price, an unpriced
+/// model's estimate (bare), with the request's media rows beside it as admission claimed them.
+fn widenedPromptBytes(cfg: *const model_mod.ModelConfig, kv_bits: u64, slot: *const Slot, pos: usize, want: u32) u64 {
+    const seq: u64 = @max(@as(u64, slot.full_prompt.len), pos);
+    const media: u64 = if (slot.vision_embeddings) |v| @import("../../sdk/kv/cache.zig").bufferBytes(v) else 0;
+    if (cfg.pricesRequest()) {
+        const price = @import("admission/price.zig");
+        return price.requestPrice(cfg, price.priceInputs(cfg, .{ .seq = seq, .max_tokens = slot.max_tokens, .kv_bits = kv_bits, .chunk = want })).promptClass() +| media;
+    }
+    return @import("admission/prefill_chunk.zig").unpricedEstimate(cfg, seq, slot.max_tokens, kv_bits, want, .{}).prompt +| media;
 }
 
 pub fn chunkWidthCb(
@@ -560,6 +584,17 @@ pub fn interleaveIdleCb(opaque_ctx: *anyopaque) bool {
     sch.queue_mu.lockUncancelable(sch.io);
     defer sch.queue_mu.unlock(sch.io);
     return sch.decoding.items.len == 0 and sch.pending.items.len == 0 and sch.boundary_depth == 0;
+}
+
+/// `ChunkSyncHook`: a chunk boundary of `ic`'s prefill is a synchronize point. The slot's arrays and the spec caches
+/// the chunk loop builds move to its keep account, and its work account must then be empty (a leftover is a buffer no
+/// sweep reaches: it moves to unscoped, where it still counts, and is logged).
+pub fn chunkSyncCb(opaque_ctx: *anyopaque, mtp: ?*const generate_mod.MtpCacheRef, dflash: ?*const @import("spec/dflash/dflash.zig").DflashCtx) void {
+    const ic: *InterleaveCtx = @ptrCast(@alignCast(opaque_ctx));
+    const steps = @import("admission/steps.zig");
+    steps.sweep(ic.sch, ic.slot);
+    steps.sweepPromptSpec(ic.sch, ic.slot, mtp, dflash);
+    steps.syncPoint(ic.sch, ic.slot.rec.work, "prompt chunk");
 }
 
 pub fn interleaveDecodeTickCb(opaque_ctx: *anyopaque) void {
