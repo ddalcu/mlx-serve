@@ -322,6 +322,8 @@ const Requests = struct {
         h.entry.state = .ready;
         h.entry.prefix_cache = try a.create(prefix_cache.HotPrefixCache);
         h.entry.prefix_cache.?.* = prefix_cache.HotPrefixCache.init(a, 4);
+        // Its entries' accounts live in whatever reserve the test attaches (none: the cache keeps its own figures).
+        h.entry.prefix_cache.?.ledger_source = @import("../../engines/mlx/admission/entries.zig").sourceOf(&h.sch);
         h.sch.allocator = a;
         h.sch.io = io;
         h.sch.metrics = null;
@@ -339,10 +341,7 @@ const Requests = struct {
         h.sch.decode_tick = null;
         h.sch.hot_prefix_cache = h.entry.prefix_cache;
         h.sch.digest_mu = .init;
-        h.sch.hot_cache_digests = &.{};
-        h.sch.digest_residency = 0;
         h.sch.resident_hot_cache_bytes = .init(0);
-        h.sch.reclaimable_hot_cache_bytes = .init(0);
         h.sch.resident_live_kv_bytes = .init(0);
         return h;
     }
@@ -352,7 +351,6 @@ const Requests = struct {
         h.entry.config = null;
         h.entry.tokenizer = null;
         h.sch.registry.deinit();
-        testing.allocator.free(h.sch.hot_cache_digests);
         h.tok.deinit();
         testing.allocator.destroy(h);
     }
@@ -549,6 +547,8 @@ const TestReserve = struct {
     }
 
     fn detach(self: *TestReserve, sch: *scheduler.Scheduler) void {
+        // The accounts go with the reserve: no handle of this one may resolve in the next test's.
+        if (sch.hot_prefix_cache) |hc| hc.forgetAccounts();
         sch.reserve = null;
         scheduler.prefill_admission_terms = self.old_terms;
     }
@@ -632,27 +632,39 @@ test "deepseek_v41 served: idle staging pressure cancels its source before mater
     const h = try Requests.open(p);
     defer h.close();
     try h.attachDisk(p);
+    const hc = h.entry.prefix_cache.?;
+    // No room while the hot cache holds anything: room for exactly what every account holds, so the staging claim fits
+    // only with the cache's entry accounts given back. Read under the reserve's lock: the cache's own fields only.
+    const Pressure = struct {
+        var cache: *prefix_cache.HotPrefixCache = undefined;
+        var armed = false;
+        fn read(_: ?*anyopaque, recorded: u64) reserve.Live {
+            if (!armed or (cache.entries.items.len == 0 and cache.pending_disk == null and cache.finishing_disk == null)) return .{ .ceiling = 1 << 50 };
+            return .{ .ceiling = recorded };
+        }
+    };
+    Pressure.cache = hc;
+    Pressure.armed = false;
+    var bound: reserve_live.Bound = .{ .reserve = .init(.{ .read = Pressure.read, .recorder = @import("../../engines/mlx/admission/recorder_mlx.zig").recorder() }) };
+    h.sch.reserve = &bound;
+    defer {
+        hc.forgetAccounts();
+        h.sch.reserve = null;
+    }
+    @import("../../engines/mlx/admission/entries.zig").install(&h.sch);
     const prompt = diskPrompt();
     const s = try h.prefill(&prompt);
     defer s.deinit();
     commit_request.commitSlotIfApplicable(&h.sch, s);
     finish_request.releasePluginSlot(s);
-    const hc = h.entry.prefix_cache.?;
+    // The slot's cleanup: its loans on the entry it committed end with its buffers.
+    @import("../../engines/mlx/admission/entries.zig").endLoans(&h.sch, s.entry_loans);
+    s.entry_loans = @splat(.none);
     try testing.expect(hc.nextModuleStagingBytes() > 0);
-    // No room while the hot cache holds anything, and its bytes are the eviction credit: the staging slice's claim
-    // evicts, which cancels the pending source before it materializes, and then fits.
-    const Pressure = struct {
-        var cache: *prefix_cache.HotPrefixCache = undefined;
-        fn read(_: ?*anyopaque, recorded: u64) reserve.Live {
-            // Room for exactly what every account holds: the claim fits only with the hot cache's entries given back.
-            if (cache.residentBytes() == 0) return .{ .ceiling = 1 << 50 };
-            return .{ .ceiling = recorded };
-        }
-    };
-    Pressure.cache = hc;
-    var bound: reserve_live.Bound = .{ .reserve = .init(.{ .read = Pressure.read, .recorder = @import("../../engines/mlx/admission/recorder_mlx.zig").recorder() }) };
-    h.sch.reserve = &bound;
-    defer h.sch.reserve = null;
+    try testing.expect(!hc.entries.items[0].account.isNone());
+    Pressure.armed = true;
+    // The claim evicts the entry (step 2), which parks its owed state in a pending holder; the holder's account is
+    // then the credit step 3 cancels before it materializes, and the claim fits.
     reserve_live.beginPass(&h.sch);
     try testing.expectEqual(.done, @import("../../engines/mlx/cache/budget.zig").flushOwedDiskSlices(&h.sch));
     try testing.expect(bound.reserve.records == null);
@@ -976,6 +988,75 @@ test "deepseek_v41 served: a prefill cancelled past the commit floor is committe
     defer s.deinit();
     try testing.expectEqual(@as(u32, @intCast(stop)), s.cached_tokens);
     finish_request.releasePluginSlot(s);
+}
+
+test "hot path PC17: a cancelled module commit claims its copy first: with no room it copies nothing and commits nothing" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const p = try Served.open(&@import("../deepseek_v41/plugin.zig").table, try fixture.v41Files(arena.allocator(), 7), "");
+    defer p.close();
+    const h = try Requests.open(p);
+    defer h.close();
+    var prompt: [900]u32 = undefined;
+    for (&prompt, 0..) |*id, i| id.* = @intCast((i * 7 + 3) % 90 + 2);
+    p.cfg.pinned_prefill_chunk = 128;
+    var rs: TestReserve = .{ .live = .{ .ceiling = 1 << 50 } };
+    rs.attach(&h.sch);
+    defer rs.detach(&h.sch);
+    // The client leaves after 256 rows; at that moment every byte is claimed by a job that runs.
+    const Leave = struct {
+        var original: *const fn (*anyopaque, *const abi.Forward, *abi.ForwardOut) callconv(.c) abi.Verdict = undefined;
+        var slot: ?*RequestSlot = null;
+        var rows: usize = 0;
+        var reserve_of: ?*TestReserve = null;
+        var sch: *scheduler.Scheduler = undefined;
+        fn forward(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            const v = original(m, f, out);
+            const s = slot orelse return v;
+            rows += f.rows;
+            if (rows >= prefix_cache.MIN_CANCELLED_COMMIT_TOKENS) {
+                s.cancelled.store(true, .release);
+                if (reserve_of) |r| {
+                    r.block(sch);
+                    reserve_of = null;
+                }
+            }
+            return v;
+        }
+    };
+    const bound = p.xfm.plugin.?;
+    const old = bound.table;
+    defer bound.table = old;
+    var table = old.*;
+    Leave.original = old.forward;
+    table.forward = &Leave.forward;
+    bound.table = &table;
+    Leave.sch = &h.sch;
+    const binding = prefix_cache.ModuleBinding.init(&p.xfm).?;
+    for ([_]bool{ true, false }) |no_room| {
+        const abandoned = try h.newSlot(&prompt);
+        Leave.rows = 0;
+        Leave.slot = abandoned;
+        Leave.reserve_of = if (no_room) &rs else null;
+        const outcome = @import("../../engines/mlx/step.zig").prefillAdmitted(&h.sch, abandoned);
+        Leave.slot = null;
+        try testing.expectEqual(.finished, outcome);
+        // Whatever the commit claimed ended with it.
+        try testing.expectEqual(@as(u64, 0), abandoned.rec.terms.exact);
+        reserve_live.unstart(&h.sch, abandoned);
+        abandoned.deinit();
+        const hit = h.entry.prefix_cache.?.findModuleMatch(binding, &prompt, false, &.{}, null, KVQuantConfig.dense);
+        if (no_room) {
+            // The claim was refused: no snapshot, no entry.
+            try testing.expect(hit == null);
+            try testing.expectEqual(@as(usize, 0), h.entry.prefix_cache.?.entryCount());
+            rs.unblock(&h.sch);
+        } else {
+            // Room: the copy's claim is granted and the commit lands.
+            try testing.expect(hit != null);
+        }
+    }
 }
 
 test "deepseek_v41 served: a request that ends inside a decode tick is charged that tick's decode time" {

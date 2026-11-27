@@ -83,7 +83,6 @@ src/engines/mlx/cluster/distributed.zig	serveDsv41	mlx_get_active_memory	report-
 src/engines/mlx/cluster/distributed.zig	answerModel	getAvailableMemBytes	report-only: a cluster facts answer
 src/engines/mlx/cluster/distributed.zig	send	mlx_get_active_memory	report-only: a cluster worker log
 src/engines/mlx/cache/prefix_cache.zig	evictAtWithCancellation	mlx_get_active_memory	report-only: what an eviction returned, beside what it was billed
-src/engines/mlx/cache/prefix_cache.zig	evictLruToAdmit	mlx_get_active_memory	report-only: what an eviction returned; the reserve decides when it stops
 src/engines/mlx/admission/admit.zig	prefillAdmissionBill	mlx_get_active_memory	engine-owned: the fallback before the reserve first reads memory; aloneRoom after
 src/engines/mlx/admission/admit.zig	prefillAdmissionBill	currentGpuMemoryCeiling	engine-owned: the fallback before the reserve first reads memory; aloneRoom after
 src/engines/mlx/admission/context.zig	computeMemoryContext	mlx_get_active_memory	engine-owned: the sizer reads the room alone, read now after a load; the live ceiling before the reserve

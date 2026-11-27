@@ -236,12 +236,15 @@ pub fn drainCleanup(sch: *Scheduler) usize {
         recordSlotCleanup(sch.metrics, s);
         // Second slot-end path (a decode-phase cancel never reaches finishSlot); the
         // record must not outlive the bytes `s.deinit()` frees.
-        if (s.prefix_cache) |hc| hc.releaseCheckout(@intFromPtr(s), "slot cleanup");
+        if (s.prefix_cache) |hc| hc.releaseCheckout(@import("../admission/entries.zig").slotKey(s), "slot cleanup");
+        @import("../admission/entries.zig").holdFor(sch, s, .none);
         releasePluginSlot(s);
         if (s.model.transformer) |xfm| if (xfm.qwen4Trunk()) |t| t.resetQsaPooledRope();
         // The record goes with the slot; its accounts close once its buffers are freed, so a buffer still alive (a
         // command buffer's, or one the sweep missed) moves to unscoped, where it still counts.
         const rec = s.rec;
+        // The slot's loans on the hot cache's entries end with its buffers.
+        const loans = s.entry_loans;
         {
             sch.queue_mu.lockUncancelable(sch.io);
             defer sch.queue_mu.unlock(sch.io);
@@ -249,6 +252,7 @@ pub fn drainCleanup(sch: *Scheduler) usize {
         }
         const lease: models.Handle = @bitCast(s.model_lease);
         s.deinit();
+        @import("../admission/entries.zig").endLoans(sch, loans);
         reserve_live.closeAccounts(sch, rec);
         // Its model's lease ends with the slot's buffers (OL3).
         models.unlease(sch, lease);

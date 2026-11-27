@@ -26,6 +26,14 @@ pub const FailAt = enum { write, submit };
 
 pub const SubmitResult = enum { accepted, busy };
 
+/// The foreign account the writer's host bytes are recorded in (the reserve's, `admission/entries.zig`): `add` at each
+/// allocation and free site, from the thread that makes it, under the writer's lock; `close` when it is detached.
+pub const Foreign = struct {
+    ctx: ?*anyopaque,
+    add: *const fn (ctx: ?*anyopaque, delta: i64) void,
+    close: *const fn (ctx: ?*anyopaque) void,
+};
+
 /// Failed paths kept for attribution; past this `unattributed_failure` is raised.
 pub const MAX_RECORDED_FAILURES: usize = 256;
 
@@ -59,6 +67,8 @@ pub const Writer = struct {
     bytes_written: u64 = 0,
     files_dropped: u64 = 0,
     write_errors: u64 = 0,
+    /// Where the staged host bytes are recorded; none = nowhere (no reserve).
+    foreign: ?Foreign = null,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io) Writer {
         return .{ .allocator = allocator, .io = io };
@@ -114,8 +124,36 @@ pub const Writer = struct {
     }
 
     fn freeBlob(self: *Writer, b: *Blob) void {
+        self.noteLocked(-@as(i64, @intCast(b.bytes.len)));
         self.allocator.free(b.path);
         self.allocator.free(b.bytes);
+    }
+
+    /// Caller holds the mutex.
+    fn noteLocked(self: *Writer, delta: i64) void {
+        if (delta == 0) return;
+        if (self.foreign) |f| f.add(f.ctx, delta);
+    }
+
+    /// The tier's own staged host bytes (a module file not accepted yet, a part's readback), recorded in the same
+    /// foreign account at their sites.
+    pub fn noteHost(self: *Writer, delta: i64) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.noteLocked(delta);
+    }
+
+    /// Attaches the foreign account (null detaches): what is staged now is recorded in it at once, and a detached one
+    /// gets it back and is closed.
+    pub fn setForeign(self: *Writer, f: ?Foreign) void {
+        self.mutex.lockUncancelable(self.io);
+        const old = self.foreign;
+        const staged: i64 = @intCast(self.pending_bytes + self.inflight_bytes);
+        if (old) |o| o.add(o.ctx, -staged);
+        self.foreign = f;
+        if (f) |n| n.add(n.ctx, staged);
+        self.mutex.unlock(self.io);
+        if (old) |o| o.close(o.ctx);
     }
 
     /// Stage one file. Takes ownership of both slices on every path, including errors.
@@ -140,6 +178,8 @@ pub const Writer = struct {
             self.files_dropped += 1;
             return;
         }
+        // The blob is staged host memory from here, while it waits for the permit too (PC30).
+        self.noteLocked(@intCast(bytes.len));
         while (self.pending_bytes + self.inflight_bytes + bytes.len > self.permit_bytes and
             (self.queue.items.len > 0 or self.inflight_bytes > 0))
         {
@@ -150,6 +190,7 @@ pub const Writer = struct {
             .bytes = bytes,
             .epoch = self.epoch,
         }) catch {
+            self.noteLocked(-@as(i64, @intCast(bytes.len)));
             self.allocator.free(path);
             self.allocator.free(bytes);
             self.files_dropped += 1;
@@ -174,6 +215,7 @@ pub const Writer = struct {
             .epoch = self.epoch,
         });
         self.pending_bytes += bytes.len;
+        self.noteLocked(@intCast(bytes.len));
         self.work.signal(self.io);
         return .accepted;
     }

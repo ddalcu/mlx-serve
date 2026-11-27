@@ -1578,7 +1578,6 @@ test "prefillAdmissionBill: every arch carries the evict-to-admit credits (#492)
     var sch: scheduler_mod.Scheduler = undefined;
     sch.reserve = null;
     sch.resident_hot_cache_bytes = .init(9000 * MB);
-    sch.reclaimable_hot_cache_bytes = .init(8000 * MB);
     http_server.launch().global_scheduler = &sch;
     defer http_server.launch().global_scheduler = null;
     for ([_][]const u8{ "qwen3_5", "qwen3_5_moe", "llama", "gemma4", "qwen4_exp" }) |mt| {
@@ -1587,7 +1586,8 @@ test "prefillAdmissionBill: every arch carries the evict-to-admit credits (#492)
         cfg.legacy.caps.long_ctx = std.mem.eql(u8, cfg.model_type, "qwen4_exp");
         const bill = prefillAdmissionBill(&cfg, 100_000, 2048, null, null, .{});
         try t.expectEqual(9000 * MB, bill.evictable);
-        try t.expectEqual(8000 * MB, bill.reclaimable);
+        // Before the reserve's first reading every entry is credit: no withholding rule of the guard's own.
+        try t.expectEqual(9000 * MB, bill.reclaimable);
     }
 }
 

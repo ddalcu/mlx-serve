@@ -214,7 +214,9 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, reason: []const u8) void {
     publishHotCacheResidency(sch);
     // Restore by move: a slot that ended without committing still holds its checkout, and
     // the record now describes bytes that die with `slot.cache`. Above every early return.
-    if (slot.prefix_cache) |hc| hc.releaseCheckout(@intFromPtr(slot), reason);
+    if (slot.prefix_cache) |hc| hc.releaseCheckout(@import("admission/entries.zig").slotKey(slot), reason);
+    // The prompt holds no entry for a restore any more (D8).
+    @import("admission/entries.zig").holdFor(sch, slot, .none);
     // SSD flush runs AFTER markFinished so the client never waits on the
     // chunk-append — but everything it needs must be captured BEFORE the
     // broadcast: the conn thread may complete()+free the slot immediately.

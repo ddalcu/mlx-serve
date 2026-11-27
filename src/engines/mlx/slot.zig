@@ -73,8 +73,22 @@ pub const Slot = struct {
     cache_key: u64 = 0,
     client: metrics_mod.Client = .other,
     request_id: u64 = 0,
-    /// Hot-cache entry this request restored from (`LookupResult.entry_id`).
+    /// Hot-cache entry this request restored from (`LookupResult.entry_id`), and the SSD record (`disk_id`): the
+    /// slot's own restore result, never the cache's.
     restored_entry: u64 = 0,
+    restored_disk_id: ?u64 = null,
+    /// Entry accounts this slot holds a loan on (a RAM restore by share, the commit it handed its buffers to); they
+    /// end when the sweep finds none of their buffers left in the slot, or at the slot's cleanup.
+    entry_loans: [4]@import("admission/accounts.zig").Handle = @splat(.none),
+    entry_loans_spilled: u16 = 0,
+    /// The entry this prompt holds for its restore (D8): while it is under check or heads the new-work queue.
+    restore_hold: @import("admission/accounts.zig").Handle = .none,
+    /// How the prompt restores, as its last price chose it (`HotPrefixCache.planRestore`).
+    restore_plan: @import("cache/prefix_cache.zig").RestorePlan = .{},
+    /// The scheduler a waiting prompt is priced again on at its grant (its pricer's context).
+    admission_sch: ?*anyopaque = null,
+    /// The chunk of each width of the prompt's ladder at its last price (`slotWidths`), widest first.
+    width_chunks: [8]u32 = @splat(0),
     skip_prefix_cache: bool = false,
     /// What the request changes about the model's state (`ModuleBinding.variant`; a directional ablation's key): a
     /// module-owned cache keys its entries by it, the KV prefix cache is neither read nor written.

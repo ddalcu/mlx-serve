@@ -117,10 +117,10 @@ pub fn moveHotCacheViewOff(sch: *Scheduler, leaving: *LoadedModel) void {
 }
 
 pub fn publishHotCacheResidency(sch: *Scheduler) void {
+    // Report-only gauges: what the connection thread decides from is the reserve's `aloneRoom`, computed from the
+    // accounts at each decision; no hint with a rule of its own is published (PC34).
     const bytes: u64 = if (sch.hot_prefix_cache) |hc| hc.residentBytes() else 0;
     sch.resident_hot_cache_bytes.store(bytes, .monotonic);
-    const reclaimable: u64 = if (sch.hot_prefix_cache) |hc| hc.reclaimableBytes() else 0;
-    sch.reclaimable_hot_cache_bytes.store(reclaimable, .monotonic);
     if (sch.hot_prefix_cache) |hc| {
         sch.hot_cache_parked_bytes.store(hc.parkedBytes(), .monotonic);
         sch.hot_cache_checked_out_bytes.store(hc.checkedOut().bytes, .monotonic);
@@ -129,7 +129,6 @@ pub fn publishHotCacheResidency(sch: *Scheduler) void {
     } else for ([_]*std.atomic.Value(u64){ &sch.hot_cache_parked_bytes, &sch.hot_cache_checked_out_bytes }) |gauge| gauge.store(0, .monotonic);
     // Live module state is published with the live KV (`publishLiveKvResidency`, per pass and per chunk), never here:
     // it is not evictable, and republishing live sessions here would drop the slot being prefilled.
-    publishHotCacheDigests(sch);
     if (sch.metrics != null) publishCachedSessions(sch);
 }
 
@@ -158,36 +157,6 @@ fn publishCachedSessions(sch: *Scheduler) void {
     defer sch.digest_mu.unlock(sch.io);
     @memcpy(sch.cached_sessions[0..n], rows[0..n]);
     sch.cached_session_count = n;
-}
-
-/// Swap in a fresh digest snapshot and free the one it supersedes (inference thread only).
-/// An allocation failure keeps the previous snapshot: a stale digest is a hint, an empty one
-/// credits bytes that exist.
-fn publishHotCacheDigests(sch: *Scheduler) void {
-    const fresh: []prefix_cache_mod.HotPrefixCache.EntryDigest = if (sch.hot_prefix_cache) |hc|
-        (hc.digestsAlloc(sch.allocator) catch return)
-    else
-        &.{};
-    const residency: u64 = if (sch.hot_prefix_cache) |hc| hc.residentBytes() else 0;
-    sch.digest_mu.lockUncancelable(sch.io);
-    const old = sch.hot_cache_digests;
-    sch.hot_cache_digests = fresh;
-    // Published under the same lock as the digests it describes.
-    sch.digest_residency = residency;
-    sch.digest_mu.unlock(sch.io);
-    if (old.len > 0) sch.allocator.free(old);
-}
-
-/// Connection-thread entry point: what an eviction pass can prove it will get back for this prompt.
-pub fn reclaimableHotCacheBytesFor(sch: *Scheduler, prompt_tokens: []const u32) u64 {
-    const fp = prefix_cache_mod.HotPrefixCache.prefixFingerprint(prompt_tokens);
-    sch.digest_mu.lockUncancelable(sch.io);
-    defer sch.digest_mu.unlock(sch.io);
-    return prefix_cache_mod.HotPrefixCache.reclaimableFromDigests(
-        sch.hot_cache_digests,
-        sch.digest_residency,
-        fp,
-    );
 }
 
 /// The loop is about to park with no request alive: refresh the probes and let the cache say what is still checked out.
@@ -470,10 +439,7 @@ test "hot-cache view: a revise that follows an unload raises a budget but never 
     sch.prefix_cache_mem_bytes = 0;
     sch.metrics = null;
     sch.digest_mu = .init;
-    sch.hot_cache_digests = &.{};
-    sch.digest_residency = 0;
     sch.resident_hot_cache_bytes = std.atomic.Value(u64).init(0);
-    sch.reclaimable_hot_cache_bytes = std.atomic.Value(u64).init(0);
     sch.resident_live_kv_bytes = .init(0);
     sch.queue_mu = .init;
     sch.decoding = .empty;
@@ -526,7 +492,6 @@ test "module live residency is counted once per model and cannot be credited as 
     sch.allocator = testing.allocator;
     sch.metrics = null;
     sch.hot_prefix_cache = null;
-    sch.hot_cache_digests = &.{};
     sch.digest_mu = .init;
     sch.queue_mu = .init;
     sch.decoding = .empty;
@@ -534,11 +499,9 @@ test "module live residency is counted once per model and cannot be credited as 
     sch.cleanup_queue = .{};
     sch.offloaded = .empty;
     sch.resident_hot_cache_bytes = .init(0);
-    sch.reclaimable_hot_cache_bytes = .init(0);
     sch.resident_live_kv_bytes = .init(0);
     publishHotCacheResidency(&sch);
     try testing.expectEqual(@as(u64, 0), sch.resident_hot_cache_bytes.load(.monotonic));
-    try testing.expectEqual(@as(u64, 0), sch.reclaimable_hot_cache_bytes.load(.monotonic));
     try testing.expectEqual(@as(u64, 0), sch.resident_live_kv_bytes.load(.monotonic));
     for (0..2) |_| {
         const module_bytes = moduleStateBytes(&sch);
@@ -576,10 +539,7 @@ fn initPressureTestScheduler(sch: *Scheduler, reg: *ModelRegistry) void {
     sch.memory_pressure = memoryPressureGauge();
     sch.metrics = null;
     sch.digest_mu = .init;
-    sch.hot_cache_digests = &.{};
-    sch.digest_residency = 0;
     sch.resident_hot_cache_bytes = std.atomic.Value(u64).init(0);
-    sch.reclaimable_hot_cache_bytes = std.atomic.Value(u64).init(0);
     sch.resident_live_kv_bytes = .init(0);
     sch.queue_mu = .init;
     sch.decoding = .empty;
