@@ -45,6 +45,8 @@ pub const Terms = struct {
     estimate: u64 = 0,
     /// Estimated: the prompt's working set, the runtime floor.
     prompt: u64 = 0,
+    /// Exact: prompt-phase buffers sized from their shapes (a prompt's attention mask); they end with the prompt class.
+    prompt_exact: u64 = 0,
     /// Estimated: the verify copy and the decode working set.
     decode: u64 = 0,
     /// Estimated: a restore's transient, its peak above the bytes it then holds. Ends at `restored`.
@@ -59,6 +61,7 @@ pub const Terms = struct {
             .persistent = a.persistent +| b.persistent,
             .estimate = a.estimate +| b.estimate,
             .prompt = a.prompt +| b.prompt,
+            .prompt_exact = a.prompt_exact +| b.prompt_exact,
             .decode = a.decode +| b.decode,
             .restore = a.restore +| b.restore,
             .exact = a.exact +| b.exact,
@@ -71,6 +74,7 @@ pub const Terms = struct {
             .persistent = a.persistent -| b.persistent,
             .estimate = a.estimate -| b.estimate,
             .prompt = a.prompt -| b.prompt,
+            .prompt_exact = a.prompt_exact -| b.prompt_exact,
             .decode = a.decode -| b.decode,
             .restore = a.restore -| b.restore,
             .exact = a.exact -| b.exact,
@@ -87,8 +91,12 @@ pub const Terms = struct {
         };
     }
 
-    pub fn exactAt(t: Terms, _: Phase) u64 {
-        return t.persistent +| t.exact;
+    pub fn exactAt(t: Terms, phase: Phase) u64 {
+        const prompt: u64 = switch (phase) {
+            .idle, .prompt => t.prompt_exact,
+            .decode, .finished => 0,
+        };
+        return t.persistent +| t.exact +| prompt;
     }
 
     pub fn estimatedAt(t: Terms, phase: Phase) u64 {
@@ -652,6 +660,7 @@ pub const Reserve = struct {
     pub fn enterDecode(_: *Reserve, r: *Record) void {
         r.phase = .decode;
         r.terms.prompt = 0;
+        r.terms.prompt_exact = 0;
         r.terms.restore = 0;
     }
 

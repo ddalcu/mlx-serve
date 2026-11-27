@@ -295,10 +295,9 @@ pub const Estimate = struct {
         return e.estimated() *| 5 / 4 +| e.persistent_exact +| e.prompt_exact;
     }
 
-    /// The estimate as the reserve's terms. The reserve's prompt class is estimated only, so the prompt's exact bytes
-    /// enter it at 4/5 (rounded up), which the class's 5/4 brings back to their bare size.
+    /// The estimate as the reserve's terms: the prompt's exact bytes in the exact prompt class, bare.
     pub fn terms(e: Estimate) @import("reserve.zig").Terms {
-        return .{ .persistent = e.persistent_exact, .estimate = e.persistent, .prompt = e.prompt +| (e.prompt_exact *| 4 + 4) / 5, .decode = e.decode };
+        return .{ .persistent = e.persistent_exact, .estimate = e.persistent, .prompt = e.prompt, .prompt_exact = e.prompt_exact, .decode = e.decode };
     }
 
     /// Whether the estimate prices anything: an unpriced model whose shell names no attention heads has none.
