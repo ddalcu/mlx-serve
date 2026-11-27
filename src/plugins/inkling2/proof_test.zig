@@ -5798,3 +5798,115 @@ test "inkling2 kernels: a prompt's message gates on the matrix units are no fart
         try testing.expect(!(dist[2][0] <= dist[0][0] and dist[2][1] <= dist[0][1]));
     }
 }
+
+const SdkKvCache = @import("../../sdk/kv/cache.zig").KVCache;
+const KvQuant = @import("../../sdk/blocks/attention/kv_quant.zig").KVQuantConfig;
+
+/// A prompt chunk's view of one layer's cache under `config`: the keys before the chunk appended, then the chunk's
+/// `rows`, the view the second append returns (a sliding layer's last `window + rows - 1` keys of it).
+const ChunkView = struct {
+    cache: SdkKvCache,
+    dv: @import("../../sdk/blocks/attention/kv_view.zig").DenseKVView,
+
+    fn init(a: std.mem.Allocator, g: *ops.Graph, config: KvQuant, k: ops.Array, v: ops.Array, rows: c_int) !ChunkView {
+        var cache = try SdkKvCache.initWithConfig(a, 1, config);
+        errdefer cache.deinit();
+        const keys = ops.shape(k)[2];
+        var first = try cache.update(0, try g.sliceAxis(k, 2, 0, keys - rows), try g.sliceAxis(v, 2, 0, keys - rows), g.s, 0);
+        first.deinit();
+        const dv = try cache.update(0, try g.sliceAxis(k, 2, keys - rows, keys), try g.sliceAxis(v, 2, keys - rows, keys), g.s, 0);
+        return .{ .cache = cache, .dv = dv };
+    }
+
+    fn read(c: *const ChunkView, g: *ops.Graph, window: c_int, rows: c_int) ![2]ops.Array {
+        const keys = ops.shape(c.dv.k)[2];
+        const from = if (window > 0) keys - (window + rows - 1) else 0;
+        return .{ try g.sliceAxis(c.dv.k, 2, from, keys), try g.sliceAxis(c.dv.v, 2, from, keys) };
+    }
+
+    fn deinit(c: *ChunkView) void {
+        c.dv.deinit();
+        c.cache.deinit();
+    }
+};
+
+// Bar: a prompt chunk's reads through the cache's views (`--kv-quant 8`'s dequantized view, and kv-off's strided view
+// of the cache's buffer) at the release's shapes, sliding 1,024 and global, 100 and 128 rows behind 1,100 keys: on the
+// kv-off view each read (main's relattn_nax, NAX_PREFILL's in-read and projected bias) writes the bytes it writes on
+// contiguous K and V; on the 8-bit view NAX_PREFILL's read as served (in-read bias) is no farther from the float64 read
+// of the view's values than main's read, in l2 and in max (the projected bias printed beside it).
+test "inkling2 kernels: a prompt's reads of an 8-bit cache's view are no farther from float64 than main's read" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    fx_stream = mlx.gpuStream();
+    const ov = @import("../../env.zig").override(.MLX_SERVE_INKLING2_NAX_PREFILL, "1");
+    defer ov.restore();
+    const H = 24;
+    const HKV = 8;
+    const R = 1024;
+    const scale = 1.0 / @sqrt(128.0);
+    var seed: u64 = 21000;
+    for ([_]c_int{ 1024, 0 }) |window| for ([_]c_int{ 128, 100 }) |rows| {
+        var g = ops.Graph.init(a, fx_stream);
+        defer g.deinit();
+        seed += 10;
+        const total: c_int = 1100 + rows;
+        const q_rows = try randomRow(&g, a, seed, &.{ 1, rows, H, 128 }, 0.6, .bfloat16);
+        const q = try g.transpose(q_rows, &.{ 0, 2, 1, 3 });
+        const st = try randomRow(&g, a, seed + 1, &.{ 1, rows, H, 16 }, 2.0, .bfloat16);
+        const proj = try randomRow(&g, a, seed + 5, &.{ 16, R }, 1.0, .bfloat16);
+        const sinks = try randomRow(&g, a, seed + 2, &.{ 1, rows, H }, 1.0, .float32);
+        const k_all = try randomRow(&g, a, seed + 3, &.{ 1, HKV, total, 128 }, 0.6, .bfloat16);
+        const v_all = try randomRow(&g, a, seed + 4, &.{ 1, HKV, total, 128 }, 1.0, .bfloat16);
+        const rproj = try g.contiguous(try g.transpose(proj, &.{ 1, 0 }));
+        const relp = try g.contiguous(try g.concat(&.{ try g.zeros(&.{ 16, kernels.relp_before }, .bfloat16), proj, try g.zeros(&.{ 16, 64 }, .bfloat16) }, 1));
+        const bias = try g.matmul(st, proj);
+        const Reads = struct {
+            fn of(gr: *ops.Graph, qq: ops.Array, kv: [2]ops.Array, s_: ops.Array, rp: ops.Array, rl: ops.Array, b_: ops.Array, sk: ops.Array, w: c_int, n: c_int) ![3]ops.Array {
+                const keys = ops.shape(kv[0])[2];
+                return .{
+                    try kernels.naxRead(gr, qq, kv[0], kv[1], try gr.contiguous(s_), rp, sk, w),
+                    (try kernels.relativeNaxStates(gr, H, HKV, qq, kv[0], kv[1], s_, rl, sk, w, n, keys, R, scale)) orelse return error.TestUnexpectedResult,
+                    (try kernels.relativeNaxTiles(gr, H, HKV, qq, kv[0], kv[1], b_, sk, w, n, keys, R, scale)) orelse return error.TestUnexpectedResult,
+                };
+            }
+        };
+        // kv-off: the cache's view of its buffer reads as contiguous K and V do, bit for bit.
+        var off = try ChunkView.init(a, &g, KvQuant.dense, k_all, v_all, rows);
+        defer off.deinit();
+        const off_kv = try off.read(&g, window, rows);
+        const flat = [2]ops.Array{ try g.contiguous(off_kv[0]), try g.contiguous(off_kv[1]) };
+        const on_view = try Reads.of(&g, q, off_kv, st, rproj, relp, bias, sinks, window, rows);
+        const on_flat = try Reads.of(&g, q, flat, st, rproj, relp, bias, sinks, window, rows);
+        for (on_view, on_flat) |x, y| try expectClose(try g.contiguous(x), try g.contiguous(y), 0, "a read of kv-off's view");
+        // kv8: the dequantized view.
+        var q8 = try ChunkView.init(a, &g, KvQuant.affine(8), k_all, v_all, rows);
+        defer q8.deinit();
+        const q8_kv = try q8.read(&g, window, rows);
+        const reads = try Reads.of(&g, q, q8_kv, st, rproj, relp, bias, sinks, window, rows);
+        const hq = try hostValues(a, &g, q_rows);
+        defer a.free(hq);
+        const hk = try hostValues(a, &g, q8_kv[0]);
+        defer a.free(hk);
+        const hv = try hostValues(a, &g, q8_kv[1]);
+        defer a.free(hv);
+        const hs = try hostValues(a, &g, st);
+        defer a.free(hs);
+        const hp = try hostValues(a, &g, proj);
+        defer a.free(hp);
+        const hsk = try hostValues(a, &g, sinks);
+        defer a.free(hsk);
+        const keys = ops.shape(q8_kv[0])[2];
+        const want = try readF64(a, hq, hk, hv, hs, hp, hsk, @intCast(rows), H, HKV, @intCast(keys), R, @intCast(window), scale);
+        defer a.free(want);
+        var dist: [3][2]f64 = undefined;
+        for (reads, 0..) |x, i| {
+            const hx = try hostValues(a, &g, x);
+            defer a.free(hx);
+            dist[i] = distances(hx, want);
+        }
+        std.debug.print("[inkling2 kernels] 8-bit KV view, window {d}, {d} rows: l2 / max from float64: main {e:.4} / {e:.4}, in-read {e:.4} / {e:.4}, projected {e:.4} / {e:.4}\n", .{ window, rows, dist[0][0], dist[0][1], dist[1][0], dist[1][1], dist[2][0], dist[2][1] });
+        try testing.expect(dist[1][0] <= dist[0][0] and dist[1][1] <= dist[0][1]);
+    };
+}
