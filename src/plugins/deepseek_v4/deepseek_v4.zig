@@ -4233,6 +4233,65 @@ pub fn initDecodeState(m: *const Dsv4Model, alloc: std.mem.Allocator) !Dsv4Decod
     return .{ .layers = layers, .n = 0, .alloc = alloc, .dspark = dspark };
 }
 
+/// The GPU arrays `st` holds (each layer's KV, compressor and indexer rows, the DSpark rings and last hidden, the rows
+/// awaiting their host push), from the `at`-th, at most `out.len`, in one fixed order; returns how many it wrote
+/// (`CacheHooks.slot_arrays`). Allocation-free. The host mirrors are host memory, outside MLX's allocator.
+pub fn stateArrays(st: *const Dsv4DecodeState, at: usize, out: []mlx.mlx_array) usize {
+    var i: usize = 0;
+    var n: usize = 0;
+    const Put = struct {
+        fn put(a: mlx.mlx_array, idx: *usize, wrote: *usize, from: usize, dst: []mlx.mlx_array) void {
+            if (a.ctx == null) return;
+            if (idx.* >= from and wrote.* < dst.len) {
+                dst[wrote.*] = a;
+                wrote.* += 1;
+            }
+            idx.* += 1;
+        }
+    };
+    for (st.layers) |*l| {
+        Put.put(l.kv_gpu.buf, &i, &n, at, out);
+        Put.put(l.comp_gpu.buf, &i, &n, at, out);
+        Put.put(l.idx_gpu.buf, &i, &n, at, out);
+    }
+    if (st.dspark) |*d| {
+        for (d.main_kv) |*r| Put.put(r.buf, &i, &n, at, out);
+        if (d.has_mh) Put.put(d.mh_last, &i, &n, at, out);
+    }
+    for (st.pending.items) |p| Put.put(p.arr, &i, &n, at, out);
+    return n;
+}
+
+// Bar: the engine records the module's decode state in its slot's account only if every GPU buffer it holds is
+// listed: each layer's KV, compressor and indexer rows (only those allocated), in pages.
+test "decode path slot_arrays (deepseek_v4): the decode state lists every GPU row buffer it holds, in pages" {
+    const a = std.testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var layers: [2]LayerDecState = undefined;
+    for (&layers) |*l| l.* = .{ .kv = .init(a), .kv_gpu = .init(8), .comp_gpu = .init(8), .idx_gpu = .init(8), .comp = null, .idx_comp = null };
+    defer for (&layers) |*l| {
+        l.kv.deinit();
+        l.kv_gpu.deinit();
+        l.comp_gpu.deinit();
+        l.idx_gpu.deinit();
+    };
+    // Layer 0 holds KV and compressor rows; layer 1 KV only; no indexer rows anywhere.
+    try layers[0].kv_gpu.ensure(10, s);
+    try layers[0].comp_gpu.ensure(3, s);
+    try layers[1].kv_gpu.ensure(10, s);
+    var st: Dsv4DecodeState = .{ .layers = &layers, .n = 0, .alloc = a };
+    var out: [8]mlx.mlx_array = undefined;
+    try std.testing.expectEqual(@as(usize, 3), stateArrays(&st, 0, &out));
+    try std.testing.expectEqual(layers[0].kv_gpu.buf.ctx, out[0].ctx);
+    try std.testing.expectEqual(layers[0].comp_gpu.buf.ctx, out[1].ctx);
+    try std.testing.expectEqual(layers[1].kv_gpu.buf.ctx, out[2].ctx);
+    // Pages: two, then the rest.
+    try std.testing.expectEqual(@as(usize, 2), stateArrays(&st, 0, out[0..2]));
+    try std.testing.expectEqual(@as(usize, 1), stateArrays(&st, 2, &out));
+    try std.testing.expectEqual(layers[1].kv_gpu.buf.ctx, out[0].ctx);
+}
+
 pub fn deinitDecodeState(st: *Dsv4DecodeState) void {
     for (st.pending.items) |p| _ = mlx.mlx_array_free(p.arr);
     st.pending.deinit(st.alloc);

@@ -1,7 +1,7 @@
 //! The adoption sweep (design section 3): after each forward, every buffer behind a slot's arrays moves to the slot's
 //! keep account. It walks what `slotHeld` summed before: the KV (keys, values and their affine scales and biases), the
 //! recurrent state and its spec captures, the prefill's checkpoints, the Generator's checkpoints and MTP head history,
-//! and the plugin's per-slot arrays (`AuxHooks.slot_arrays`, D10). A buffer the hot cache's RAM restore shared stays the
+//! and the plugin's per-slot arrays (`CacheHooks.slot_arrays`, D10). A buffer the hot cache's RAM restore shared stays the
 //! entry's (a loan) until the first write copies it; the sweep skips it. A buffer the sweep misses stays in the work or
 //! step account, where it still counts, until the next synchronize point raises the alarm.
 

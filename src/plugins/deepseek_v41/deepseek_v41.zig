@@ -2623,7 +2623,7 @@ pub fn stateBytes(st: *const State) u64 {
 }
 
 /// The arrays `st` holds (its window rings, compressed and indexer rows, open groups, DSpark rings and the last hidden),
-/// from the `at`-th, at most `out.len`, in one fixed order; returns how many it wrote (`AuxHooks.slot_arrays`).
+/// from the `at`-th, at most `out.len`, in one fixed order; returns how many it wrote (`CacheHooks.slot_arrays`).
 /// Allocation-free. The prompt-end snapshot waiting for its transfer is not the slot's state and is not listed.
 pub fn stateArrays(st: *const State, at: usize, out: []A) usize {
     var i: usize = 0;

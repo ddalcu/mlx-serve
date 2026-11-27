@@ -391,11 +391,52 @@ pub const table = abi.ModelTable{
     .load = &load,
     .unload = &unload,
     .forward = &forward,
-    .cache = &.{ .layout = config.layout },
+    .cache = &.{ .layout = config.layout, .slot_arrays = &slotArrays },
     .weights = &.{},
     .media = &.{ .tower = &media.tower, .prepare = &media.prepare },
     .spec = &.{ .native_drafter = &.{ .step = &draftStep, .verify = &draftVerify, .finish = &draftFinish, .active = &draftActive, .verify_group = &draftVerifyGroup, .finish_group = &draftFinishGroup, .group_width = &draftGroupWidth, .step_group = &draftStepGroup } },
 };
+
+/// `CacheHooks.slot_arrays`: the drafter's ring and context of `slot`, the current one or a parked one, so the engine
+/// records them in the slot's account after each forward. A finished slot's parked ring stays listed under its slot
+/// until a new request continues it (`Spec.adopt`), which lists it under its own.
+fn slotArrays(mp: *anyopaque, slot: u32, at: u32, out: [*]abi.Array, cap: u32) callconv(.c) u32 {
+    const m: *Loaded = @ptrCast(@alignCast(mp));
+    return specArrays(&m.spec, slot, at, out, cap);
+}
+
+/// The drafter arrays `sp` keeps of `slot`: its ring and context rows, current or parked, from the `at`-th.
+fn specArrays(sp: *const Spec, slot: u32, at: u32, out: [*]abi.Array, cap: u32) u32 {
+    var i: u32 = 0;
+    var n: u32 = 0;
+    const Put = struct {
+        fn put(a: Array, idx: *u32, wrote: *u32, from: u32, dst: [*]abi.Array, room: u32) void {
+            if (a.ctx == null) return;
+            if (idx.* >= from and wrote.* < room) {
+                dst[wrote.*] = .{ .ctx = a.ctx };
+                wrote.* += 1;
+            }
+            idx.* += 1;
+        }
+        fn ctx(c: *const draft.ContextKv, idx: *u32, wrote: *u32, from: u32, dst: [*]abi.Array, room: u32) void {
+            for (c.k, c.v, c.fk, c.fv) |k, v, fk, fv| {
+                put(k, idx, wrote, from, dst, room);
+                put(v, idx, wrote, from, dst, room);
+                put(fk, idx, wrote, from, dst, room);
+                put(fv, idx, wrote, from, dst, room);
+            }
+        }
+    };
+    if (sp.owner == slot) {
+        Put.put(sp.ring, &i, &n, at, out, cap);
+        Put.ctx(&sp.context, &i, &n, at, out, cap);
+    }
+    for (&sp.parked) |*p| if (p.owner == slot) {
+        Put.put(p.ring, &i, &n, at, out, cap);
+        Put.ctx(&p.context, &i, &n, at, out, cap);
+    };
+    return n;
+}
 
 fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const m: *Loaded = @ptrCast(@alignCast(mp));
@@ -2298,6 +2339,37 @@ test "inkling2 draft taps: an adopted ring continues from the positions its sequ
     // The adopted slot's ring moved: slot 8 holds none now.
     sp.select(8);
     try std.testing.expectEqual(@as(c_int, 0), sp.rows(7));
+}
+
+// Bar: the engine records a slot's drafter ring in that slot's account: the ring is listed under the slot it is of,
+// parked or current, and under the new slot once a request continues it.
+test "decode path continue (inkling2): a ring is listed under its slot, parked or current, and under the slot that continues it" {
+    const a = std.testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+    var sp: Spec = .{ .visits = &.{}, .keep = 4 };
+    defer sp.deinit();
+    const rows = try g.ones(&.{ 1, 3, 2 }, .float32);
+    var out: [8]abi.Array = undefined;
+    sp.select(7);
+    try sp.push(&g, 0, &.{rows});
+    try std.testing.expectEqual(@as(u32, 1), specArrays(&sp, 7, 0, &out, out.len));
+    try std.testing.expectEqual(sp.ring.ctx, out[0].ctx);
+    const ring7 = sp.ring.ctx;
+    // Slot 8 runs: 7's ring is parked, still 7's.
+    sp.select(8);
+    try std.testing.expectEqual(@as(u32, 1), specArrays(&sp, 7, 0, &out, out.len));
+    try std.testing.expectEqual(ring7, out[0].ctx);
+    try std.testing.expectEqual(@as(u32, 0), specArrays(&sp, 8, 0, &out, out.len));
+    // Slot 9 continues 7 (`Forward.adopt_slot`): the ring is 9's, no longer 7's.
+    sp.adopt(7, 9, 3);
+    try std.testing.expectEqual(@as(u32, 0), specArrays(&sp, 7, 0, &out, out.len));
+    try std.testing.expectEqual(@as(u32, 1), specArrays(&sp, 9, 0, &out, out.len));
+    try std.testing.expectEqual(ring7, out[0].ctx);
+    // Paged: from the first array past the last one, none.
+    try std.testing.expectEqual(@as(u32, 0), specArrays(&sp, 9, 1, &out, out.len));
 }
 
 // Bar: the slack ring buffer retains exact row values across in-place appends, periodic compaction, cut, park/select

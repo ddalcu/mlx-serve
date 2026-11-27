@@ -729,6 +729,18 @@ test "abi plugin: a hook table from before restore_peak and resident_bytes_on re
     try testing.expect(!b.kvWidths().f32 and b.decodeBytes() == null and b.mediaTowerBytes() == null);
 }
 
+test "abi plugin: a cache hook table from before slot_arrays reads it as null" {
+    const S = struct {
+        fn f(_: *anyopaque, _: u32, _: u32, _: [*]Array, _: u32) callconv(.c) u32 {
+            return 0;
+        }
+    };
+    var c: CacheHooks = .{ .slot_arrays = &S.f };
+    try testing.expect(c.slotArrays() != null);
+    c.size = @offsetOf(CacheHooks, "slot_arrays");
+    try testing.expect(c.slotArrays() == null);
+}
+
 test "abi plugin: a Bill's row groups lie past an older plugin's struct and read as none from it" {
     try testing.expectEqual(@as(usize, 96), @offsetOf(Bill, "row_group_count"));
     var b: Bill = .{ .row_group_count = 2, .row_groups = .{ .{ .ratio = 1, .row_bytes = 704 }, .{ .ratio = 128, .row_bytes = 288 }, .{}, .{} } };
@@ -1151,18 +1163,6 @@ pub const AuxHooks = extern struct {
     /// together, before the old state is released. Null (or a table that predates it, read through `restorePeak`) = the
     /// engine claims `2 x bytes(snap)`.
     restore_peak: ?*const fn (m: *anyopaque, snap: Handle, len: u64) callconv(.c) u64 = null,
-    /// Allocation-free: the arrays the model keeps for `slot` beside the engine's caches (its own KV, state, drafter
-    /// state), from the `at`-th, at most `cap` into `out` (borrowed); returns how many it wrote. The engine moves their
-    /// buffers into the slot's account after each forward, so a model that keeps per-slot memory lists every such array
-    /// here or allocates it in `reserve` (a list shorter than `cap` ends it). Null (or an older table) = none.
-    slot_arrays: ?*const fn (m: *anyopaque, slot: u32, at: u32, out: [*]Array, cap: u32) callconv(.c) u32 = null,
-
-    /// `slot_arrays`, or null from a table that predates it.
-    pub fn slotArrays(h: *const AuxHooks) @FieldType(AuxHooks, "slot_arrays") {
-        if (h.size < @offsetOf(AuxHooks, "slot_arrays") + @sizeOf(usize)) return null;
-        return h.slot_arrays;
-    }
-
     /// `restore_peak`, or null from a table that predates it.
     pub fn restorePeak(h: *const AuxHooks) @FieldType(AuxHooks, "restore_peak") {
         if (h.size < @offsetOf(AuxHooks, "restore_peak") + @sizeOf(usize)) return null;
@@ -1186,6 +1186,18 @@ pub const CacheHooks = extern struct {
     resume_prompt: ?*const fn (m: *anyopaque, slot: u32, prompt: Span(u32), media_rows: Array) callconv(.c) u64 = null,
     /// Bytes that module-owned state holds now (the cache budget's resident figures).
     state_bytes: ?*const fn (m: *anyopaque) callconv(.c) u64 = null,
+    /// Allocation-free: the arrays the model keeps for `slot` beside the engine's caches (its own KV, state, drafter
+    /// state, live or parked for a later request to continue), from the `at`-th, at most `cap` into `out` (borrowed);
+    /// returns how many it wrote (a list shorter than `cap` ends it). The engine moves their buffers into the slot's
+    /// account after each forward, so a model that keeps per-slot memory lists every such array here. Read it through
+    /// `slotArrays`, which answers null for a table that predates it. Null = none.
+    slot_arrays: ?*const fn (m: *anyopaque, slot: u32, at: u32, out: [*]Array, cap: u32) callconv(.c) u32 = null,
+
+    /// `slot_arrays`, or null from a table that predates it.
+    pub fn slotArrays(h: *const CacheHooks) @FieldType(CacheHooks, "slot_arrays") {
+        if (h.size < @offsetOf(CacheHooks, "slot_arrays") + @sizeOf(usize)) return null;
+        return h.slot_arrays;
+    }
 
     /// `layout` into `out`, whatever `LayerCache` size the plugin was built with: it writes entries at its own size,
     /// which its first entry names; an entry from before a field reads that field's default. Returns the count (at

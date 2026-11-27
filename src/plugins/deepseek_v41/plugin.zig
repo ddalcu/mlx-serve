@@ -41,7 +41,7 @@ pub const table = abi.ModelTable{
     .forward = &forward,
     .release_slot = &releaseSlot,
     .activate_slot = &activateSlot,
-    .cache = &.{ .layout = &layout, .resume_prompt = &resumePrompt, .state_bytes = &stateBytes, .aux = &aux_hooks },
+    .cache = &.{ .layout = &layout, .resume_prompt = &resumePrompt, .state_bytes = &stateBytes, .aux = &aux_hooks, .slot_arrays = &slotArrays },
     .media = &.{ .tower = &media.tower, .prepare = &media.prepare, .placeholder_rows = &media.placeholderRows },
     .spec = &.{ .trunk_weight = &trunkWeight },
     .weights = &.{ .resident_bytes = &residentBytes },
@@ -732,12 +732,11 @@ const aux_hooks = abi.AuxHooks{
     .handoff = &auxHandoff,
     .free = &auxFree,
     .bytes = &auxBytes,
-    .slot_arrays = &auxSlotArrays,
 };
 
-/// `AuxHooks.slot_arrays`: the arrays of `slot`'s state (live or parked), so the engine records them in the slot's
+/// `CacheHooks.slot_arrays`: the arrays of `slot`'s state (live or parked), so the engine records them in the slot's
 /// account after each forward.
-fn auxSlotArrays(mp: *anyopaque, slot: u32, at: u32, out: [*]abi.Array, cap: u32) callconv(.c) u32 {
+fn slotArrays(mp: *anyopaque, slot: u32, at: u32, out: [*]abi.Array, cap: u32) callconv(.c) u32 {
     const m: *Model = @ptrCast(@alignCast(mp));
     const st = liveState(m, slot) orelse return 0;
     const dst: [*]mlx.mlx_array = @ptrCast(out);
