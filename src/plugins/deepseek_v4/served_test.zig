@@ -884,7 +884,7 @@ test "deepseek_v41 served: a cancelled slot drained from the cleanup queue retur
         try ops.eval(try g.adopt(try p.xfm.forwardWith(&abandoned.ctx, try g.fromSlice(i32, &.{ 3, 17, 42, 9, 7, 25, 1 }, &.{ 1, 7 }))));
     }
     abandoned.cancelled.store(true, .release);
-    try h.sch.cleanup_queue.append(testing.allocator, abandoned);
+    @import("../../engines/mlx/scheduler.zig").pushCleanup(&h.sch.cleanup_queue, abandoned);
     _ = mlx.mlx_synchronize(mlx.gpuStream());
     _ = mlx.mlx_clear_cache();
     var held: usize = 0;
@@ -1400,35 +1400,39 @@ test "deepseek_v4 served: mlx-community's withdrawn preview pack is refused by t
 }
 
 
-test "deepseek_v41 served: a prefill that fails after admission gives its memory promise back" {
+test "deepseek_v41 served: a prefill that fails after admission gives its memory back" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const p = try Served.open(&@import("../deepseek_v41/plugin.zig").table, try fixture.v41Files(arena.allocator(), 7), "");
+    // The model's forward fails after the reserve admitted the prompt.
+    const Failing = struct {
+        fn forward(_: *anyopaque, _: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            return .refuse(.failed, "a planted forward failure");
+        }
+        const table: abi.ModelTable = blk: {
+            var t = @import("../deepseek_v41/plugin.zig").table;
+            t.forward = &forward;
+            break :blk t;
+        };
+        fn terms(_: *const model.ModelConfig, _: usize, _: u32, _: KVQuantConfig, _: scheduler.AdmitSpec) scheduler.AdmitTerms {
+            return .{ .terms = .{ .persistent = 1 << 30 }, .chunk = 0 };
+        }
+    };
+    const p = try Served.open(&Failing.table, try fixture.v41Files(arena.allocator(), 7), "");
     defer p.close();
     const h = try Requests.open(p);
     defer h.close();
-    h.sch.promise_ledger = .{};
-    h.sch.gen_reserve_bytes = 0;
-    const Bill = struct {
-        fn numbers(_: *const model.ModelConfig, _: usize, _: u32, _: KVQuantConfig, _: bool) [2]u64 {
-            return .{ 1 << 30, 1 << 40 };
-        }
-        fn refuse(_: *const model.ModelConfig, _: usize, _: u32, _: KVQuantConfig, _: u64, _: u64, _: bool, _: bool) bool {
-            return false;
-        }
-    };
-    const old_numbers = scheduler.prefill_admission_numbers;
-    defer scheduler.prefill_admission_numbers = old_numbers;
-    const old_fits = scheduler.prefill_admission_fits;
-    defer scheduler.prefill_admission_fits = old_fits;
-    scheduler.prefill_admission_numbers = &Bill.numbers;
-    scheduler.prefill_admission_fits = &Bill.refuse;
+    var rs: TestReserve = .{ .live = .{ .ceiling = 1 << 50 } };
+    rs.attachPriced(&h.sch, &Failing.terms);
+    defer rs.detach(&h.sch);
     const s = try h.newSlot(&.{ 3, 17, 42, 9, 7, 25, 1, 60 });
     defer s.deinit();
     try testing.expectEqual(.errored, @import("../../engines/mlx/step.zig").prefillAdmitted(&h.sch, s));
-    try testing.expectEqual(@as(u64, 0), h.sch.promise_ledger.promised);
-    try testing.expectEqual(@as(u64, 0), s.memory_promised);
+    // Nothing of the admitted gigabyte counts once the prompt has failed.
+    try testing.expectEqual(@as(u64, 0), s.rec.unreserved());
+    h.sch.queue_mu.lockUncancelable(h.sch.io);
+    reserve_live.releaseLocked(&h.sch, &s.rec);
+    h.sch.queue_mu.unlock(h.sch.io);
     finish_request.releasePluginSlot(s);
 }
 

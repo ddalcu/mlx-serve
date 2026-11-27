@@ -302,6 +302,8 @@ pub const KVCache = struct {
             dst.shared_view = true;
             dst.shared_rows = src.offset - src.base;
         }
+    }
+
     /// The hot cache's RAM restore, its one site: the restored buffers are its entry's until the first write copies
     /// them (`shared_view`), so they are not the slot's held bytes.
     pub fn markShared(self: *KVCache) void {

@@ -1513,7 +1513,7 @@ pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) 
     if (ctx.ablation != null) try roundServes(xfm, b, ctx);
     // Nothing grows inside the round's graph: its token and up to `cap` drafts grow the engine's KV first, rows the
     // decode tick's grow gate priced (`price.decodeRows`). `settleNativeRound` alone truncates after it.
-    try growAheadOf(xfm, ctx, 1 + @as(usize, @min(cap, abi.max_round_tokens)));
+    try growAheadOf(xfm, ctx, 1 + @as(usize, @min(ask.cap, abi.max_round_tokens)));
     const nd = nativeDrafter(xfm).?;
     const tokens = [_]u32{t1};
     const slot_ids = [_]u32{settle.slotId(b, ctx)};
@@ -1643,7 +1643,7 @@ pub fn nativeVerify(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk)
     if (ctx.ablation != null) try roundServes(xfm, b, ctx);
     // Nothing grows inside the round's graph: its token and up to `cap` drafts grow the engine's KV first, rows the
     // decode tick's grow gate priced (`price.decodeRows`). `settleNativeRound` alone truncates after it.
-    try growAheadOf(xfm, ctx, 1 + @as(usize, @min(cap, abi.max_round_tokens)));
+    try growAheadOf(xfm, ctx, 1 + @as(usize, @min(ask.cap, abi.max_round_tokens)));
     const nd = nativeDrafter(xfm).?;
     const tokens = [_]u32{t1};
     const slot_ids = [_]u32{settle.slotId(b, ctx)};
@@ -2938,7 +2938,7 @@ test "plugin driver: a priced native round grows the engine's KV for its rows be
     Fake.cache = &kv;
     var off: usize = full;
     var ctx: ForwardCtx = .{ .cache = &kv, .moe_seq_offset = &off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
-    _ = try nativeRound(&x, &ctx, 5, 4, &.{});
+    _ = try nativeRound(&x, &ctx, 5, .{ .cap = 4 });
     // The step saw room for the token and its 4 drafts already allocated.
     try t.expect(Fake.cap_at_step >= full + 5);
     try t.expectEqual(full + 1, kv.step);

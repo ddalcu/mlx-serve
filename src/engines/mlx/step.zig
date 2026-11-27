@@ -556,7 +556,7 @@ test "a pass that empties the decode list publishes zero in-flight generated tok
     sch.queue_mu = .init;
     sch.pending = .empty;
     sch.decoding = .empty;
-    sch.cleanup_queue = .empty;
+    sch.cleanup_queue = .{};
     sch.offloaded = .empty;
     sch.live_session_count = 0;
     sch.resident_live_kv_bytes = .init(0);
