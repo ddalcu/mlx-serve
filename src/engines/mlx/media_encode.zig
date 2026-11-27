@@ -81,6 +81,8 @@ fn encodeVisionClaimed(sch: *Scheduler, req: *VisionEncodeRequest, vision_enc: *
                 return;
             };
             vision_enc.emb_cache.put(vision_enc.allocator, key, emb, vision_mod.EmbeddingCache.CAP_BYTES, epoch);
+            // Kept: the rows leave the vision job's account for the encoder cache's (the store move).
+            if (vision_enc.emb_cache.has(key)) @import("admission/entries.zig").storeEmbedding(sch, vision_enc, emb);
         }
         req.item_tokens[i] = @intCast(mlx.getShape(emb)[1]);
         if (vision_enc.plugin_media) |*pm| keepRun(req, pm, key, i) catch |err| {

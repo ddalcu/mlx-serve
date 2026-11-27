@@ -990,6 +990,75 @@ test "deepseek_v41 served: a prefill cancelled past the commit floor is committe
     finish_request.releasePluginSlot(s);
 }
 
+test "hot path PC17: a cancelled module commit claims its copy first: with no room it copies nothing and commits nothing" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const p = try Served.open(&@import("../deepseek_v41/plugin.zig").table, try fixture.v41Files(arena.allocator(), 7), "");
+    defer p.close();
+    const h = try Requests.open(p);
+    defer h.close();
+    var prompt: [900]u32 = undefined;
+    for (&prompt, 0..) |*id, i| id.* = @intCast((i * 7 + 3) % 90 + 2);
+    p.cfg.pinned_prefill_chunk = 128;
+    var rs: TestReserve = .{ .live = .{ .ceiling = 1 << 50 } };
+    rs.attach(&h.sch);
+    defer rs.detach(&h.sch);
+    // The client leaves after 256 rows; at that moment every byte is claimed by a job that runs.
+    const Leave = struct {
+        var original: *const fn (*anyopaque, *const abi.Forward, *abi.ForwardOut) callconv(.c) abi.Verdict = undefined;
+        var slot: ?*RequestSlot = null;
+        var rows: usize = 0;
+        var reserve_of: ?*TestReserve = null;
+        var sch: *scheduler.Scheduler = undefined;
+        fn forward(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            const v = original(m, f, out);
+            const s = slot orelse return v;
+            rows += f.rows;
+            if (rows >= prefix_cache.MIN_CANCELLED_COMMIT_TOKENS) {
+                s.cancelled.store(true, .release);
+                if (reserve_of) |r| {
+                    r.block(sch);
+                    reserve_of = null;
+                }
+            }
+            return v;
+        }
+    };
+    const bound = p.xfm.plugin.?;
+    const old = bound.table;
+    defer bound.table = old;
+    var table = old.*;
+    Leave.original = old.forward;
+    table.forward = &Leave.forward;
+    bound.table = &table;
+    Leave.sch = &h.sch;
+    const binding = prefix_cache.ModuleBinding.init(&p.xfm).?;
+    for ([_]bool{ true, false }) |no_room| {
+        const abandoned = try h.newSlot(&prompt);
+        Leave.rows = 0;
+        Leave.slot = abandoned;
+        Leave.reserve_of = if (no_room) &rs else null;
+        const outcome = @import("../../engines/mlx/step.zig").prefillAdmitted(&h.sch, abandoned);
+        Leave.slot = null;
+        try testing.expectEqual(.finished, outcome);
+        // Whatever the commit claimed ended with it.
+        try testing.expectEqual(@as(u64, 0), abandoned.rec.terms.exact);
+        reserve_live.unstart(&h.sch, abandoned);
+        abandoned.deinit();
+        const hit = h.entry.prefix_cache.?.findModuleMatch(binding, &prompt, false, &.{}, null, KVQuantConfig.dense);
+        if (no_room) {
+            // The claim was refused: no snapshot, no entry.
+            try testing.expect(hit == null);
+            try testing.expectEqual(@as(usize, 0), h.entry.prefix_cache.?.entryCount());
+            rs.unblock(&h.sch);
+        } else {
+            // Room: the copy's claim is granted and the commit lands.
+            try testing.expect(hit != null);
+        }
+    }
+}
+
 test "deepseek_v41 served: a request that ends inside a decode tick is charged that tick's decode time" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
