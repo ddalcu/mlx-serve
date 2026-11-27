@@ -2622,6 +2622,34 @@ pub fn stateBytes(st: *const State) u64 {
     return bytes + arrayBytes(st.mh) + abl.retainedBytes(st.ablation);
 }
 
+/// The arrays `st` holds (its window rings, compressed and indexer rows, open groups, DSpark rings and the last hidden),
+/// from the `at`-th, at most `out.len`, in one fixed order; returns how many it wrote (`AuxHooks.slot_arrays`).
+/// Allocation-free. The prompt-end snapshot waiting for its transfer is not the slot's state and is not listed.
+pub fn stateArrays(st: *const State, at: usize, out: []A) usize {
+    var i: usize = 0;
+    var n: usize = 0;
+    const Put = struct {
+        fn put(a: A, idx: *usize, wrote: *usize, from: usize, dst: []A) void {
+            if (a.ctx == null) return;
+            if (idx.* >= from and wrote.* < dst.len) {
+                dst[wrote.*] = a;
+                wrote.* += 1;
+            }
+            idx.* += 1;
+        }
+    };
+    for (st.layers) |*l| {
+        Put.put(l.win.buf, &i, &n, at, out);
+        Put.put(l.pend_kv, &i, &n, at, out);
+        Put.put(l.pend_gate, &i, &n, at, out);
+        if (l.comp) |r| Put.put(r.buf, &i, &n, at, out);
+        if (l.idx_k) |r| Put.put(r.buf, &i, &n, at, out);
+    }
+    for (st.ds) |r| Put.put(r.buf, &i, &n, at, out);
+    Put.put(st.mh, &i, &n, at, out);
+    return n;
+}
+
 pub fn initState(m: *const Dsv41Model, gpa: std.mem.Allocator) !State {
     const layers = try gpa.alloc(LState, m.n_layers);
     var made: usize = 0;
