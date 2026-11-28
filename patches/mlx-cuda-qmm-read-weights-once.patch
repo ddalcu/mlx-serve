@@ -14,20 +14,11 @@ rows, and once per batch of x always:
 
 Upstream PR pending (the user submits it); drop this file and its step in
 build-mlx-linux.sh once lib/mlx-src includes it.
-
 diff --git a/mlx/backend/cuda/quantized/quantized.cpp b/mlx/backend/cuda/quantized/quantized.cpp
-index 5c3e255..68012cb 100644
+index 3d44d9026..be406622c 100644
 --- a/mlx/backend/cuda/quantized/quantized.cpp
 +++ b/mlx/backend/cuda/quantized/quantized.cpp
-@@ -4,6 +4,7 @@
- #include "mlx/backend/cuda/device.h"
- #include "mlx/backend/cuda/quantized/qmm/qmm.h"
- #include "mlx/backend/cuda/quantized/quantized_utils.h"
-+#include "mlx/backend/gpu/copy.h"
- #include "mlx/dtype_utils.h"
- #include "mlx/fast_primitives.h"
- #include "mlx/primitives.h"
-@@ -19,6 +20,15 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
+@@ -33,6 +33,15 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
  
    array x = ensure_row_contiguous(inputs[0], encoder, s);
    const array& w = inputs[1];
@@ -43,7 +34,7 @@ index 5c3e255..68012cb 100644
    const array& scales = inputs[2];
    std::optional<array> biases;
    if (inputs.size() > 3) {
-@@ -31,7 +41,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
+@@ -45,7 +54,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
          w,
          scales,
          biases,
@@ -52,7 +43,7 @@ index 5c3e255..68012cb 100644
          transpose_,
          bits_,
          group_size_,
-@@ -45,11 +55,9 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
+@@ -59,11 +68,9 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
    bool can_use_qmv = supports(supports_qmv) || can_use_fp_qmv;
  
    auto call_qmm_sm90 = [&]() {
@@ -65,7 +56,7 @@ index 5c3e255..68012cb 100644
      qmm_sm80(
          x,
          w,
-@@ -57,14 +65,13 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
+@@ -71,14 +78,13 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
          biases,
          std::nullopt,
          std::nullopt,
@@ -81,7 +72,7 @@ index 5c3e255..68012cb 100644
      qmm_naive(
          x,
          w,
-@@ -73,7 +80,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
+@@ -87,7 +93,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
          std::nullopt,
          std::nullopt,
          std::nullopt,
@@ -90,7 +81,7 @@ index 5c3e255..68012cb 100644
          transpose_,
          bits_,
          group_size_,
-@@ -81,16 +88,15 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
+@@ -95,16 +101,15 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
          encoder);
    };
    auto call_qmv = [&]() {
@@ -109,7 +100,7 @@ index 5c3e255..68012cb 100644
            bits_,
            group_size_,
            mode_,
-@@ -98,10 +104,10 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
+@@ -112,10 +117,10 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
      }
    };
  
@@ -123,7 +114,7 @@ index 5c3e255..68012cb 100644
  
    if (can_use_qmm_sm90) {
      if (can_use_qmv && (M == 1 && B == 1 && N <= 16384 && K <= 16384)) {
-@@ -113,7 +119,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
+@@ -127,7 +132,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
    }
  
    if (can_use_qmm_sm80) {
@@ -133,10 +124,10 @@ index 5c3e255..68012cb 100644
      } else {
        call_qmm_sm80();
 diff --git a/tests/cuda_tests.cpp b/tests/cuda_tests.cpp
-index b9a3905..fee796e 100644
+index 51744252d..c9134b518 100644
 --- a/tests/cuda_tests.cpp
 +++ b/tests/cuda_tests.cpp
-@@ -178,3 +178,20 @@ TEST_CASE("test fused sdpa at head dims 256 and 512") {
+@@ -172,3 +172,20 @@ TEST_CASE("test fused sdpa at head dims 256 and 512") {
      }
    }
  }

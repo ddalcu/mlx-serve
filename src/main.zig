@@ -586,6 +586,8 @@ pub fn main(init: std.process.Init) !void {
     server_mod.applyGpuCeilingEnv();
     mlx.exportCudaHome();
     mlx.exportPtxCacheDir(@import("mlx_stamp").bytes);
+    // v0.33 routes a large affine qmm to an int8 MMA path; pin to fp until the contract proves it.
+    server_mod.applyMlxInt8Pin();
 
     // mlx-c's default handler exits the process; latch MLX failures instead (#353).
     mlx.installErrorHandler();

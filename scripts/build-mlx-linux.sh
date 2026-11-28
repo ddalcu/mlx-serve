@@ -16,7 +16,7 @@
 # (mlx-omarchy: upstream MLX + the Honeykrisp Vulkan backend overlay + patches),
 # prepared ONCE with `cd <mlx-omarchy checkout> && scripts/prepare-mlx.sh`.
 #
-# mlx-c is the pinned submodule lib/mlxc-src (56b2d39), built against the
+# mlx-c is the pinned submodule lib/mlxc-src, built against the
 # installed MLX headers with MLX_C_USE_SYSTEM_MLX=ON — exactly the binding
 # target the macOS build stages from the same submodule.
 #
@@ -176,9 +176,18 @@ else
 fi
 
 # ── 2. Build mlx-c against the fork's installed MLX ─────────────────────
-echo "== patch mlx-c for the fork's gather_qmm signature"
+echo "== patch mlx-c for the fork's C++ signatures"
 # The files a patch touches are reset first, so an edited patch replaces the old one in a tree that built before.
-for patch in mlxc-gather-qmm-global-scale mlxc-x86-f16-data-alias; do
+# The window_size shim only fits a mlx whose fast.h has the parameter; an older fork's sdpa takes the mask directly.
+if grep -q 'int window_size' "$WORK/mlx-prefix/include/mlx/fast.h"; then
+  SDPA_PATCH=mlxc-sdpa-window-size
+else
+  echo "   mlx fast.h has no window_size — skipping the sdpa shim"
+  SDPA_PATCH=
+fi
+# mlxc-format-include: v0.8.0's io.h calls std::format without including <format>
+# (Apple clang pulls it in transitively; gcc/MSVC fail). Drops when ml-explore/mlx-c#146 lands in a bump.
+for patch in $SDPA_PATCH mlxc-format-include mlxc-x86-f16-data-alias; do
   git -C "$MLXC_SRC" checkout -- $(git -C "$MLXC_SRC" apply --numstat -p1 "$ROOT/patches/$patch.patch" | cut -f3)
   git -C "$MLXC_SRC" apply -p1 "$ROOT/patches/$patch.patch"
 done

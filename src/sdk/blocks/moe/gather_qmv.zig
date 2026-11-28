@@ -710,7 +710,7 @@ test "gatherQmv is no worse than stock gather_qmm vs fp32 dequant ground truth" 
                     break :blk mlx.mlx_array_new_data(&zeros, &idxsh, 1, .uint32);
                 };
                 defer _ = mlx.mlx_array_free(lhs_used);
-                try mlx.check(mlx.mlx_gather_qmm(&stock3, xg, wq, wsc, wbi, lhs_used, inds, true, mlx.mlx_optional_int.some(@intCast(cfg.gs)), mlx.mlx_optional_int.some(@intCast(cfg.bits)), "affine", false, s));
+                try mlx.check(mlx.mlx_gather_qmm(&stock3, xg, wq, wsc, wbi, lhs_used, inds, true, mlx.mlx_optional_int.some(@intCast(cfg.gs)), mlx.mlx_optional_int.some(@intCast(cfg.bits)), "affine", .{ .ctx = null }, false, s));
                 var stock2 = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(stock2);
                 try mlx.check(mlx.mlx_reshape(&stock2, stock3, &tflat, 2, s));
@@ -836,7 +836,7 @@ test "gatherQmv nvfp4 is no worse than stock gather_qmm vs fp32 dequant ground t
                 break :blk mlx.mlx_array_new_data(&zeros, &idxsh, 1, .uint32);
             };
             defer _ = mlx.mlx_array_free(lhs_used);
-            try mlx.check(mlx.mlx_gather_qmm(&stock3, xg, wq, wsc, null_bi, lhs_used, inds, true, mlx.mlx_optional_int.some(16), mlx.mlx_optional_int.some(4), "nvfp4", false, s));
+            try mlx.check(mlx.mlx_gather_qmm(&stock3, xg, wq, wsc, null_bi, lhs_used, inds, true, mlx.mlx_optional_int.some(16), mlx.mlx_optional_int.some(4), "nvfp4", .{ .ctx = null }, false, s));
             var stock2 = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(stock2);
             try mlx.check(mlx.mlx_reshape(&stock2, stock3, &tflat, 2, s));
@@ -946,7 +946,7 @@ test "MoE decode gather µbench (diag moe-gather-ubench)" {
                 xe = xa;
             }
             var out5 = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_gather_qmm(&out5, xe, bank[0], bank[1], bank[2], .{ .ctx = null }, ind, true, mlx.mlx_optional_int.some(GS), mlx.mlx_optional_int.some(BITS), "affine", false, str));
+            try mlx.check(mlx.mlx_gather_qmm(&out5, xe, bank[0], bank[1], bank[2], .{ .ctx = null }, ind, true, mlx.mlx_optional_int.some(GS), mlx.mlx_optional_int.some(BITS), "affine", .{ .ctx = null }, false, str));
             return out5;
         }
     }.go;
@@ -1279,7 +1279,7 @@ test "MoE decode gather µbench (diag moe-gather-ubench)" {
                     xe = xa;
                 }
                 var out5 = mlx.mlx_array_new();
-                try mlx.check(mlx.mlx_gather_qmm(&out5, xe, bank[0], bank[1], bank[2], lhs, ind, true, mlx.mlx_optional_int.some(GS), mlx.mlx_optional_int.some(BITS), "affine", false, str));
+                try mlx.check(mlx.mlx_gather_qmm(&out5, xe, bank[0], bank[1], bank[2], lhs, ind, true, mlx.mlx_optional_int.some(GS), mlx.mlx_optional_int.some(BITS), "affine", .{ .ctx = null }, false, str));
                 return out5;
             }
         }.go;
@@ -1380,7 +1380,7 @@ test "MoE decode gather µbench (diag moe-gather-ubench)" {
                         for (xlist) |xj| {
                             var out5 = mlx.mlx_array_new();
                             defer _ = mlx.mlx_array_free(out5);
-                            try mlx.check(mlx.mlx_gather_qmm(&out5, xj, bank[0], bank[1], bank[2], lhs, ind, true, mlx.mlx_optional_int.some(GS), mlx.mlx_optional_int.some(BITS), "affine", false, str));
+                            try mlx.check(mlx.mlx_gather_qmm(&out5, xj, bank[0], bank[1], bank[2], lhs, ind, true, mlx.mlx_optional_int.some(GS), mlx.mlx_optional_int.some(BITS), "affine", .{ .ctx = null }, false, str));
                             try mlx.check(mlx.mlx_vector_array_append_value(vec, out5));
                         }
                         try mlx.check(mlx.mlx_eval(vec));

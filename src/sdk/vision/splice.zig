@@ -76,7 +76,7 @@ pub fn spliceRows(h: mlx.mlx_array, token_ids: mlx.mlx_array, vision_emb: mlx.ml
     // the flat source, i.e. row_offset*hidden elements.
     var cumsum_arr = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(cumsum_arr);
-    try mlx.check(mlx.mlx_cumsum(&cumsum_arr, mask_int, 0, false, true, s));
+    try mlx.check(mlx.mlx_cumsum_axis(&cumsum_arr, mask_int, 0, false, true, mlx.mlx_optional_dtype.none(), s));
     const elem_offset: i64 = @as(i64, @intCast(row_offset)) * @as(i64, @intCast(h_shape[2]));
     const off_i = mlx.mlx_array_new_int(@intCast(elem_offset - 1));
     defer _ = mlx.mlx_array_free(off_i);
