@@ -27,6 +27,11 @@ enum ChatWorkspace: Equatable {
     /// Chats section. A window until 2026-09-02 — and closing that window
     /// killed every live session, which is the whole reason it moved.
     case terminal(UUID)
+    /// The web console's Monitoring view (`MonitoringPane`), hosted here rather
+    /// than rebuilt natively, so there is one monitor to maintain.
+    case monitoring
+
+    var isMonitoring: Bool { self == .monitoring }
 
     var isModels: Bool {
         if case .models = self { return true }
