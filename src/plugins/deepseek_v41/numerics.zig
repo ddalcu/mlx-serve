@@ -14,17 +14,12 @@ pub fn ced() bool {
     return if (env.get(.MLX_SERVE_DSV41_CED)) |v| v[0] != '0' else true;
 }
 
-/// Effective tensor-parallel collective sum dtype for a load (`none` on a single box). Matches `dsv41.tpSum`:
-/// `bf16` sums all parts in activation dtype; `f32` keeps wider parts in f32 (`auto` uses `f32` on a pair and `bf16` past a pair).
+/// Effective tensor-parallel collective sum dtype for a load (`none` on a single box), derived from `dsv41.tpSumAsIs`.
 pub const TpSum = enum(u8) { none, bf16, f32 };
 
 pub fn tpSumFor(tp_size: usize, mode: dsv41.TpSumMode) TpSum {
     if (tp_size <= 1) return .none;
-    return switch (mode) {
-        .bf16 => .bf16,
-        .f32 => .f32,
-        .auto => if (tp_size > 2) .bf16 else .f32,
-    };
+    return if (dsv41.tpSumAsIs(mode, tp_size)) .bf16 else .f32;
 }
 
 /// Flash attention and tensor-parallel sum mode depend on the load (pack / group size / rank 0's plan), so their
@@ -57,6 +52,7 @@ pub const KvEffect = enum {
 /// `FORCE_GPU_FAMILY_FALLBACK`); of the `public` ones only `MLX_SERVE_KERNEL_DIR` does, and it refuses transfers.
 pub const kill_levers = [_]struct { []const u8, KvEffect }{
     .{ "DSV41_TP_SUM", .key },
+    .{ "DSV41_COPY_SIZE", .same },
     .{ "MLX_SERVE_DSV41_ATTN_F16", .key },
     .{ "MLX_SERVE_DSV41_CED", .key },
     .{ "MLX_SERVE_DSV41_FLASH_ATTN", .key },
