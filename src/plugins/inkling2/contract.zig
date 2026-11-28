@@ -1378,7 +1378,7 @@ const prep_starts = [_]usize{ 0, PQD, 2 * PQD, 2 * PQD + PH * PDREL, 2 * PQD + P
 
 const prep_ins_c = &[_][*:0]const u8{ "QP", "GP", "RP", "KP", "VP", "KDY", "VDY", "ST", "KW", "VW", "QS", "RS", "RJ", "PR", "PARENT" };
 const prep_outs_c = &[_][*:0]const u8{ "Q", "GATE", "K", "V", "BIAS", "REL" };
-const prep_launch = metal.Launch{ .name = "msv_inkling2_prep", .inputs = prep_ins_c, .outputs = prep_outs_c, .source = source("plugins/inkling2/kernels/prep.metal"), .tg_bytes = 4 * SD, .m1 = 1024, .m2 = 1024 };
+const prep_launch = metal.Launch{ .name = "msv_inkling2_prep", .inputs = prep_ins_c, .outputs = prep_outs_c, .source = source("plugins/inkling2/kernels/prep_step.metal"), .tg_bytes = 4 * SD, .m1 = 1024, .m2 = 1024 };
 const prep_strided_launch = metal.Launch{ .name = "msv_inkling2_prep_strided", .inputs = prep_ins_c, .outputs = prep_outs_c, .source = source("plugins/inkling2/kernels/prep.metal"), .contiguous = false, .tg_bytes = 4 * SD, .m1 = 928, .m2 = 928 };
 
 /// PREP_STRIDED: `prep.metal` reading q, gate, relative, k and v as views of one joined projection (their row
@@ -4825,7 +4825,8 @@ fn routerDepth(shape: Shape) usize {
     return shape.k;
 }
 
-const norm_launch = metal.Launch{ .name = "msv_inkling2_norm", .inputs = &.{ "Y", "NW0", "NW1", "NW2", "RT", "PR" }, .outputs = &.{ "X", "SCORES" }, .source = source("plugins/inkling2/kernels/norm.metal"), .tg_bytes = 4 * (768 / 32) * 3, .m1 = 1024, .m2 = 1024, .adapts = true };
+const norm_launch = metal.Launch{ .name = "msv_inkling2_norm", .inputs = &.{ "Y", "NW0", "NW1", "NW2", "RT", "PR" }, .outputs = &.{ "X", "SCORES" }, .source = source("plugins/inkling2/kernels/norm_step.metal"), .tg_bytes = 4 * (768 / 32) * 3, .m1 = 1024, .m2 = 1024, .adapts = true };
+const norm_row_launch = metal.Launch{ .name = "msv_inkling2_norm_row", .inputs = &.{ "Y", "NW0", "NW1", "NW2", "RT", "PR" }, .outputs = &.{ "X", "SCORES" }, .source = source("plugins/inkling2/kernels/norm.metal"), .tg_bytes = 4 * (768 / 32) * 3, .m1 = 1024, .m2 = 1024, .adapts = true };
 
 /// The model's norm epsilon, as the kernel reads it.
 const NORM_EPS: f32 = 1e-6;
@@ -4845,7 +4846,7 @@ fn Norm(comptime dt: mlx.mlx_dtype, comptime routed: bool, comptime one_tg: bool
         const J: usize = if (routed) 1 else 3;
         const E: usize = if (routed) EXPERTS else 0;
         rig: metal.Rig,
-        launch: *const metal.Launch = &norm_launch,
+        launch: *const metal.Launch = if (one_tg) &norm_row_launch else &norm_launch,
         arena: std.heap.ArenaAllocator,
         shape: Shape = undefined,
         /// `y` `[J, S, D]`, `nw` `[D]` each, `rt` `[E, D]`.
@@ -4879,7 +4880,7 @@ fn Norm(comptime dt: mlx.mlx_dtype, comptime routed: bool, comptime one_tg: bool
             geo.int("D", d);
             geo.int("J", @as(c_int, J));
             geo.int("E", @as(c_int, E));
-            geo.int("ROW", @intFromBool(one_tg));
+            if (one_tg) geo.int("ROW", 1);
             return geo;
         }
 

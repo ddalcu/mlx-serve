@@ -1,4 +1,3 @@
-// Test-only: main's norm.metal before the one-threadgroup-a-row mode, the byte reference for norm.metal (proof_test).
 // Inkling 2: J streams of S rows, Y [J, S, D] f32, under their weighted RMS norms (weights NW0..NW2 [D], eps PR[0]).
 // grid (D, S), threadgroup (TG, 1): one thread per stream element of a row; sums as pre.metal's. X [J, S, D] T. With
 // E > 0 also SCORES [S, E] f32 = the router's rows RT [E, D] f32 over X's first stream: a row's last E * 32 threads,

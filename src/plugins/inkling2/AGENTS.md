@@ -150,6 +150,9 @@ load, the draft round and the fixture; `vision.zig` + `media.zig` the image towe
 - **A lever named for a prompt's rows asks the forward's load** (`kernels.Load`, from `abi.Mode`; `visit` and `sequence`
   own it), never its row count: a grouped verify passes 64 rows at 11 DFlash2 lanes and batched decode 8 at 9 slots, and
   those loads keep main's path (PREP_STRIDED, STREAM_ROW, GATE_MM, GATHER_ROWMAP, GU_ACT, PREFILL_ASYNC).
+- **Main's path is main's kernel text, not the same values**: a step's norm and prep launch `norm_step.metal` and
+  `prep_step.metal` (main's bytes); STREAM_ROW and PREP_STRIDED launch their own (`norm_row_kernel`, `prep_strided_kernel`).
+  One source serving both, its row mode and stride reads cost every one-row step CPU and GPU time.
 - **GATHER_ROWMAP and GU_ACT take the expert banks the SDK kernel's own check decodes** (`gather_qmm_nax.bankLayoutOk`:
   NVFP4, MXFP4, affine 2/3/4/8 at g32-128, bf16 scales); MXFP8 and affine 5/6 bits keep MLX's gather, logged `declined`.
 - **The 8-bit trunk is opt-in, inexact** (`TRUNK_Q8=1`; the release serves its dense trunk): made at load on Metal (attention,

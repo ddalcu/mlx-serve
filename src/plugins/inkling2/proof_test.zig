@@ -5525,10 +5525,37 @@ test "inkling2 kernels: a launch does no pipeline-record work once the record is
     try testing.expectEqualStrings(closed, try recordText(&buf, path));
 }
 
-const kernelSource = @import("../../mlx/kernels.zig").source;
-/// Main's norm.metal and prep.metal, held as test-only sources: the byte references of the kernels that replaced them.
-var norm_main_kernel: kernels.Kernel = .{ .name = "msv_inkling2_norm_main", .ins = &.{ "Y", "NW0", "NW1", "NW2", "RT", "PR" }, .outs = &.{ "X", "SCORES" }, .source = kernelSource("plugins/inkling2/kernels/norm_main.metal") };
-var prep_main_kernel: kernels.Kernel = .{ .name = "msv_inkling2_prep_main", .ins = kernels.prep_ins, .outs = kernels.prep_outs, .source = kernelSource("plugins/inkling2/kernels/prep_main.metal") };
+// Bar: a step's norm (one row, a verify's 8) launches main's kernel, `msv_inkling2_norm`, and only a prompt's rows under
+// STREAM_ROW launch the row kernel: what each launch adds to an open pipeline record names its kernel.
+test "inkling2 kernels: a step's norm launches main's kernel, a prompt's rows the row kernel" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    fx_stream = mlx.gpuStream();
+    const ov = @import("../../env.zig").override(.MLX_SERVE_INKLING2_STREAM_ROW, "1");
+    defer ov.restore();
+    const path = "/tmp/inkling2-pipelines-step-kernels.txt";
+    _ = std.c.unlink(path);
+    defer _ = std.c.unlink(path);
+    const saved = kernels.pipes;
+    defer kernels.pipes = saved;
+    kernels.pipes = .{};
+    _ = try kernels.pipelinesAtLoad(fx_stream, path);
+    var cfg: @import("config.zig").Config = undefined;
+    cfg.hidden_size = 2304;
+    cfg.rms_norm_eps = 1e-6;
+    var buf: [1 << 16]u8 = undefined;
+    for ([_]c_int{ 1, 8, 512 }) |rows| {
+        var g = ops.Graph.init(a, fx_stream);
+        defer g.deinit();
+        const y = try randomRow(&g, a, 8700 + @as(u64, @intCast(rows)), &.{ 1, rows, 2304 }, 1.0, .float32);
+        const nw = try randomRow(&g, a, 8701, &.{2304}, 1.0, .bfloat16);
+        const load: kernels.Load = if (rows == 512) .prompt else .step;
+        try ops.evalMany(&.{(try kernels.normAt(&g, load, &cfg, y, @splat(nw), 1, .bfloat16, null))[0]});
+        const text = try recordText(&buf, path);
+        try testing.expect(std.mem.indexOf(u8, text, "msv_inkling2_norm\t") != null);
+        try testing.expectEqual(rows == 512, std.mem.indexOf(u8, text, "msv_inkling2_norm_row\t") != null);
+    }
+}
 
 // Bar: the norm kernel writes main's norm.metal bytes at one row, a verify's 8, batched decode's 16 and a prompt's 512
 // (each load's grid, D / TG threadgroups a row, and at 512 a prompt's one threadgroup a row too), three streams and the
@@ -5558,7 +5585,7 @@ test "inkling2 kernels: the norm kernel writes main's norm bytes at every load" 
         const eps = try g.fromSlice(f32, &.{cfg.rms_norm_eps}, &.{1});
         const tg = kernels.streamGroup(@intCast(d)).?;
         const extra: c_int = if (routed) @divTrunc(experts * 32 + tg - 1, tg) * tg else 0;
-        const want = try kernels.launchGrid(&g, &norm_main_kernel, &.{ y, nw[0], nw[1], nw[2], if (routed) rt else y, eps }, 2, .{
+        const want = try kernels.launchGrid(&g, &kernels.norm_kernel, &.{ y, nw[0], nw[1], nw[2], if (routed) rt else y, eps }, 2, .{
             .{ .shape = &.{ n, rows, d }, .dtype = dt },
             if (routed) .{ .shape = &.{ rows, experts }, .dtype = .float32 } else kernels.unused,
         }, .{ d + extra, rows, 1 }, .{ tg, 1, 1 }, &.{
@@ -5603,7 +5630,7 @@ test "inkling2 kernels: the prep kernel writes main's prep bytes on contiguous p
         const pr = try g.fromSlice(f32, &.{ cfg.qk_clip, cfg.rel_clip, cfg.rms_norm_eps, tau, conv_scale, @floatFromInt(keys) }, &.{6});
         const ins = [_]ops.Array{ proj.proj[0], proj.proj[1], proj.proj[2], proj.proj[4], proj.proj[5], dyn[0], dyn[1], st, kw, vw, L.q_scale, L.rel_scale, L.rel_proj_rev, pr, try g.zeros(&.{1}, .int32) };
         const dims: kernels.PrepDims = .{ .heads = @intCast(cfg.num_attention_heads), .kv_heads = @intCast(cfg.num_key_value_heads), .hd = @intCast(cfg.head_dim), .d_rel = @intCast(cfg.d_rel), .kt = kt, .keys = keys, .dynamic = dynamic };
-        const want = try kernels.prepLaunchOn(&g, &prep_main_kernel, &ins, dims);
+        const want = try kernels.prepLaunchOn(&g, &kernels.prep_kernel, &ins, dims);
         const got = try kernels.prepLaunch(&g, &ins, dims, false);
         for ([_]usize{ 0, 1, 2, 3 }) |i| try expectClose(got[i], want[i], 0, "prep against main's");
         try expectClose(got[if (rows == 1) 4 else 5], want[if (rows == 1) 4 else 5], 0, if (rows == 1) "bias against main's" else "relative states against main's");

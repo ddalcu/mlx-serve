@@ -1,4 +1,3 @@
-// Test-only: main's prep.metal before the strided reads, the byte reference for prep.metal (proof_test).
 // Inkling 2: what the attention read needs from a visit's projections for S rows. grid (H * HD + 2 * HKV * HD + the
 // tail, S), threadgroup (HD, 1): one thread per output element of a row, a head of q, k or v one threadgroup whose
 // threads each square their own element into BUF for the group to sum, so no thread loops over a head's inputs.

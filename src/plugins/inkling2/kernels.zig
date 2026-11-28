@@ -103,7 +103,7 @@ const bank_groups: c_int = 8;
 pub var pre_kernel: Kernel = .{ .name = "msv_inkling2_pre", .ins = &.{ "HIN", "BLK", "QY", "NW0", "NW1", "NW2", "BANK", "BPART", "MQ", "PR" }, .outs = &.{ "X", "NORMED", "A", "MSGO", "BOTH" }, .source = kernelSource("plugins/inkling2/kernels/pre.metal") };
 pub const prep_ins = &[_][*:0]const u8{ "QP", "GP", "RP", "KP", "VP", "KDY", "VDY", "ST", "KW", "VW", "QS", "RS", "RJ", "PR", "PARENT" };
 pub const prep_outs = &[_][*:0]const u8{ "Q", "GATE", "K", "V", "BIAS", "REL" };
-pub var prep_kernel: Kernel = .{ .name = "msv_inkling2_prep", .ins = prep_ins, .outs = prep_outs, .source = kernelSource("plugins/inkling2/kernels/prep.metal") };
+pub var prep_kernel: Kernel = .{ .name = "msv_inkling2_prep", .ins = prep_ins, .outs = prep_outs, .source = kernelSource("plugins/inkling2/kernels/prep_step.metal") };
 /// `prep_kernel` taking its inputs as they are (`MLX_SERVE_INKLING2_PREP_STRIDED`): a joined projection's parts read
 /// by their strides, not copied first.
 pub var prep_strided_kernel: Kernel = .{ .name = "msv_inkling2_prep_strided", .ins = prep_ins, .outs = prep_outs, .source = kernelSource("plugins/inkling2/kernels/prep.metal"), .contiguous = false };
@@ -113,7 +113,11 @@ pub var mid_kernel: Kernel = .{ .name = "msv_inkling2_mid", .ins = &.{ "OP", "ST
 pub var gate_kernel: Kernel = .{ .name = "msv_inkling2_gate", .ins = &.{ "A", "MS", "ST", "F", "G" }, .outs = &.{"Y"}, .source = kernelSource("plugins/inkling2/kernels/gate.metal") };
 /// A prompt chunk's message gates on the matrix units (`MLX_SERVE_INKLING2_GATE_MM`).
 pub var gate_mm_kernel: Kernel = .{ .name = "msv_inkling2_gate_mm", .ins = &.{ "A", "MS", "ST", "F", "G" }, .outs = &.{"Y"}, .source = kernelSource("plugins/inkling2/kernels/gate_mm.metal"), .header = "#include <metal_simdgroup_matrix>\n" };
-pub var norm_kernel: Kernel = .{ .name = "msv_inkling2_norm", .ins = &.{ "Y", "NW0", "NW1", "NW2", "RT", "PR" }, .outs = &.{ "X", "SCORES" }, .source = kernelSource("plugins/inkling2/kernels/norm.metal") };
+pub var norm_kernel: Kernel = .{ .name = "msv_inkling2_norm", .ins = norm_ins, .outs = norm_outs, .source = kernelSource("plugins/inkling2/kernels/norm_step.metal") };
+/// `norm_kernel` over a prompt's rows one threadgroup a row (`MLX_SERVE_INKLING2_STREAM_ROW`).
+pub var norm_row_kernel: Kernel = .{ .name = "msv_inkling2_norm_row", .ins = norm_ins, .outs = norm_outs, .source = kernelSource("plugins/inkling2/kernels/norm.metal") };
+const norm_ins = &[_][*:0]const u8{ "Y", "NW0", "NW1", "NW2", "RT", "PR" };
+const norm_outs = &[_][*:0]const u8{ "X", "SCORES" };
 pub var topk_kernel: Kernel = .{ .name = "msv_inkling2_topk", .ins = &.{ "SC", "RB", "PR" }, .outs = &.{ "IDX", "WTS" }, .source = kernelSource("plugins/inkling2/kernels/topk.metal") };
 pub var topk_group_kernel: Kernel = .{ .name = "msv_inkling2_topk_group", .ins = &.{ "SC", "RB", "PR" }, .outs = &.{ "IDX", "WTS", "TEXP", "TCNT", "TPICK" }, .source = kernelSource("plugins/inkling2/kernels/topk_group.metal") };
 pub var act_kernel: Kernel = .{ .name = "msv_inkling2_act", .ins = &.{ "GU", "IDX", "SC", "PR" }, .outs = &.{"ACT"}, .source = kernelSource("plugins/inkling2/kernels/act.metal") };
@@ -257,7 +261,7 @@ pub fn launchGrid(g: *Graph, k: *Kernel, inputs: []const Array, comptime n: usiz
 }
 
 /// Every plugin kernel, by name, for a pipeline record's replay.
-const all_kernels = [_]*Kernel{ &pre_kernel, &prep_kernel, &prep_strided_kernel, &oproj_kernel, &gated_kernel, &mid_kernel, &gate_kernel, &gate_mm_kernel, &norm_kernel, &topk_kernel, &topk_group_kernel, &act_kernel, &ups_kernel, &downs_kernel, &group_kernel, &ups_grp_kernel, &downs_grp_kernel, &relattn_kernel, &tile_scan_kernel, &moe_wide_kernel, &router_kernel, &relattn_nax_kernel, &relsplit_nax_kernel, &relsplit_lanes_kernel, &relsplit_kernel, &relcomb_kernel, &markov_rnn_kernel, &markov_fold_kernel, &markov_fold_q8_kernel, &markov_step_rnn_kernel, &markov_fold_q8_row_kernel, &markov_pick_kernel, &markov_fold_batch_kernel, &markov_pick_batch_kernel, &markov_pick_sample_kernel, &markov_pick_rnn_kernel, &relslots_kernel, &relmask_kernel, &sum_kernel, &few_tail_kernel, &state_kernel, &sample_mass_kernel, &sample_search_kernel, &sample_draw_kernel, &accept_tree_kernel, &@import("dflash2.zig").dflash_attn_kernel };
+const all_kernels = [_]*Kernel{ &pre_kernel, &prep_kernel, &prep_strided_kernel, &oproj_kernel, &gated_kernel, &mid_kernel, &gate_kernel, &gate_mm_kernel, &norm_kernel, &norm_row_kernel, &topk_kernel, &topk_group_kernel, &act_kernel, &ups_kernel, &downs_kernel, &group_kernel, &ups_grp_kernel, &downs_grp_kernel, &relattn_kernel, &tile_scan_kernel, &moe_wide_kernel, &router_kernel, &relattn_nax_kernel, &relsplit_nax_kernel, &relsplit_lanes_kernel, &relsplit_kernel, &relcomb_kernel, &markov_rnn_kernel, &markov_fold_kernel, &markov_fold_q8_kernel, &markov_step_rnn_kernel, &markov_fold_q8_row_kernel, &markov_pick_kernel, &markov_fold_batch_kernel, &markov_pick_batch_kernel, &markov_pick_sample_kernel, &markov_pick_rnn_kernel, &relslots_kernel, &relmask_kernel, &sum_kernel, &few_tail_kernel, &state_kernel, &sample_mass_kernel, &sample_search_kernel, &sample_draw_kernel, &accept_tree_kernel, &@import("dflash2.zig").dflash_attn_kernel };
 
 /// The plugin's kernel pipelines (`MLX_SERVE_INKLING2_PIPELINES_AT_LOAD`): MLX builds one for each kernel, template
 /// arguments and input and output dtypes at its first launch. While the build's record is open each first launch is
@@ -592,11 +596,6 @@ pub fn streamRow(load: Load, s: c_int, d: c_int, tg: c_int) bool {
 /// The most elements of a row a stream kernel's thread keeps at one threadgroup a row.
 pub const row_elems = 4;
 
-/// A stream kernel's grid width over a row of `d` at threadgroup `tg`: `d` (a thread an element) or `tg` (`streamRow`).
-fn streamWidth(d: c_int, tg: c_int, row: bool) c_int {
-    return if (row) tg else d;
-}
-
 /// After a refused stream launch: whether a narrower threadgroup is left to try.
 fn narrow(hidden: u32) bool {
     const now = streamGroup(hidden) orelse return false;
@@ -745,16 +744,29 @@ fn normWithConsts(g: *Graph, load: Load, cfg: *const Config, consts: ?*const lay
     while (true) {
         const tg = streamGroup(cfg.hidden_size) orelse return error.ThreadLimit;
         const row = streamRow(load, s, d, tg);
-        const o = launchGrid(g, &norm_kernel, &.{ y, nw[0], nw[1], nw[2], router orelse y, eps }, 2, .{
+        const rt: c_int = if (router != null) routerThreads(cfg, tg) else 0;
+        const ins = [_]Array{ y, nw[0], nw[1], nw[2], router orelse y, eps };
+        // A prompt's rows a threadgroup a row on their own kernel; every other load main's, a thread an element.
+        const o = (if (row) normRows(g, &ins, n, s, d, dt, experts_n, tg, rt) else launchGrid(g, &norm_kernel, &ins, 2, .{
             .{ .shape = &.{ n, s, d }, .dtype = dt },
             if (router != null) .{ .shape = &.{ s, experts_n }, .dtype = .float32 } else unused,
-        }, .{ streamWidth(d, tg, row) + if (router != null) routerThreads(cfg, tg) else 0, s, 1 }, .{ tg, 1, 1 }, &.{
+        }, .{ d + rt, s, 1 }, .{ tg, 1, 1 }, &.{
             .{ "T", .{ .dtype = dt } }, .{ "TG", .{ .int = tg } }, .{ "D", .{ .int = d } }, .{ "J", .{ .int = n } }, .{ "E", .{ .int = experts_n } },
-            .{ "ROW", .{ .int = @intFromBool(row) } },
-        }) catch |e| if (e == error.ThreadLimit and narrow(cfg.hidden_size)) continue else return e;
+        })) catch |e| if (e == error.ThreadLimit and narrow(cfg.hidden_size)) continue else return e;
         if (row) engaged(.MLX_SERVE_INKLING2_STREAM_ROW);
         return o;
     }
+}
+
+/// `norm` over a prompt's rows (`norm_row_kernel`, `norm.metal`'s row mode): `tg` threads a row, then `rt` router threads.
+fn normRows(g: *Graph, ins: []const Array, n: c_int, s: c_int, d: c_int, dt: Dtype, experts_n: c_int, tg: c_int, rt: c_int) ![2]Array {
+    return launchGrid(g, &norm_row_kernel, ins, 2, .{
+        .{ .shape = &.{ n, s, d }, .dtype = dt },
+        if (experts_n > 0) .{ .shape = &.{ s, experts_n }, .dtype = .float32 } else unused,
+    }, .{ tg + rt, s, 1 }, .{ tg, 1, 1 }, &.{
+        .{ "T", .{ .dtype = dt } }, .{ "TG", .{ .int = tg } }, .{ "D", .{ .int = d } }, .{ "J", .{ .int = n } }, .{ "E", .{ .int = experts_n } },
+        .{ "ROW", .{ .int = 1 } },
+    });
 }
 
 /// A visit's projections with what its second half reads: the stream's unweighted norm `[1, S, D]`, and on a later
