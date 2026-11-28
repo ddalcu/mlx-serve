@@ -62,8 +62,8 @@ SMAT_UNROLL for (uint nb = 0u; nb < 4u; nb++) {
   const size_t oc = (size_t)(col0 + nb * 8u + uint(fm));
   SMAT_UNROLL for (uint mb = 0u; mb < MB; mb++) {
     const uint m = mb * 8u + uint(fn);
-    if (m < nlive) y[(size_t)(run0 + m) * (size_t)(ODIM) + oc] = half(acc[nb][mb].thread_elements()[0]);
-    if (m + 1u < nlive) y[(size_t)(run0 + m + 1u) * (size_t)(ODIM) + oc] = half(acc[nb][mb].thread_elements()[1]);
+    if (m < nlive) y[(size_t)(run0 + m) * (size_t)(ODIM) + oc] = half(exl3_out(acc[nb][mb].thread_elements()[0]));
+    if (m + 1u < nlive) y[(size_t)(run0 + m + 1u) * (size_t)(ODIM) + oc] = half(exl3_out(acc[nb][mb].thread_elements()[1]));
   }
 }
 row = run_end;
