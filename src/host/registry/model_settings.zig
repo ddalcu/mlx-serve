@@ -322,7 +322,7 @@ pub const Cache = struct {
     }
 
     /// The `ctx_size` pinned for `model`, 0 when none: the window a load
-    /// will enforce (`http/server.zig manualContext`), for a row that must
+    /// will enforce (`served_context.zig` decides with it), for a row that must
     /// advertise it before the model is resident.
     pub fn ctxSizeFor(self: *Cache, io: std.Io, model: ModelPath) u32 {
         self.mutex.lockUncancelable(io);

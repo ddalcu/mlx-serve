@@ -734,7 +734,7 @@ test "an auto boot advertises the session the SSD-first budget floor was billed 
     const qsa_fused_off = qsaScoreFusedOffGuard();
     defer qsa_fused_off.deinit();
     // The load-time bill and the pinned context must be one session: the SSD arm billed with
-    // `cache_reserve = 0` while `pinAutoContext` sized against `CTX_SIZING_CACHE_RESERVE`, so
+    // `cache_reserve = 0` while the context sizer used `CTX_SIZING_CACHE_RESERVE`, so
     // the floor held RAM for a larger session than the one advertised.
     const t = std.testing;
     var cfg = qwen4RequestTestConfig();
