@@ -452,6 +452,11 @@ class AppState: ObservableObject {
         pendingChatOpenTick += 1
     }
 
+    func showMonitoring() {
+        chatWorkspace = .monitoring
+        pendingChatOpenTick += 1
+    }
+
     /// The checkpoint dir the Laya Decisions window shows.
     @Published var decisionsModelPath: String?
 
