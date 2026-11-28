@@ -57,7 +57,9 @@ pub const Indexer = struct {
     /// position of history row 0, and `positions` the query rows' absolute positions.
     pub fn recallMask(ix: *const Indexer, g: *Graph, x: Array, q_resid: Array, token_keys_all: Array,
         kv_len: c_int, base_pos: c_int, positions: []const u32) !Array {
-        const rows: c_int = @intCast(positions.len);
+        // A plugin prefill hands one base position and `rows` rows; the recall mask is sized by the
+        // forward's rows, not by that span (a 7k-token prompt used to reshape to (16,128)).
+        const rows: c_int = @intCast(ops.shape(x)[1]);
         const ng: c_int = @divTrunc(kv_len, @as(c_int, @intCast(ix.ratio)));
         if (ng <= 0) return causalOnly(g, rows, kv_len);
         var t = g.scope();
@@ -79,12 +81,17 @@ pub const Indexer = struct {
         // Queries: the q_lora projection, roped at their own positions.
         const q_heads = try t.reshape(try ix.query.forward(&t, q_resid), &.{ rows * @as(c_int, @intCast(ix.heads)), @intCast(ix.dim) });
         // Each head rotates at its row's position: repeat every position `heads` times.
+        const nrows: usize = @intCast(rows);
         const qpos = blk: {
-            const buf = try t.a.alloc(f32, positions.len * ix.heads);
+            const buf = try t.a.alloc(f32, nrows * ix.heads);
             defer t.a.free(buf);
-            for (positions, 0..) |p_, i| for (0..ix.heads) |h| {
-                buf[i * ix.heads + h] = @floatFromInt(p_);
-            };
+            for (0..nrows) |i| {
+                const p_: u32 = if (positions.len >= nrows)
+                    positions[i]
+                else
+                    @intCast(base_pos + (kv_len - rows) + @as(c_int, @intCast(i)));
+                for (0..ix.heads) |h| buf[i * ix.heads + h] = @floatFromInt(p_);
+            }
             break :blk try t.fromSlice(f32, buf, &.{ rows * @as(c_int, @intCast(ix.heads)) });
         };
         const query = try t.reshape(try ropeTail(&t, q_heads, @intCast(ix.rope_dim), ix.theta, qpos),
@@ -105,10 +112,10 @@ pub const Indexer = struct {
         // The group a query sits in follows its SLOT (the reference's `query_slots // ratio`), not its
         // absolute position: a prefix-cache restore keeps slots contiguous while positions carry the prefix.
         var own: [4096]i32 = undefined;
-        if (positions.len > own.len) return error.TooManyRows;
-        for (0..positions.len) |i| own[i] = @intCast((kv_len - rows + @as(c_int, @intCast(i))));
-        for (own[0..positions.len]) |*o| o.* = @divTrunc(o.*, @as(i32, @intCast(ix.ratio)));
-        const own_arr = try t.fromSlice(i32, own[0..positions.len], &.{rows});
+        if (nrows > own.len) return error.TooManyRows;
+        for (0..nrows) |i| own[i] = @intCast((kv_len - rows + @as(c_int, @intCast(i))));
+        for (own[0..nrows]) |*o| o.* = @divTrunc(o.*, @as(i32, @intCast(ix.ratio)));
+        const own_arr = try t.fromSlice(i32, own[0..nrows], &.{rows});
         const group_ids = try t.arange(0, @floatFromInt(ng), 1, .int32);
         const past = try t.call(mlx.mlx_greater_equal, .{ try t.broadcast(group_ids, &.{ rows, ng }), try t.expandDims(own_arr, -1) });
         const neg_inf = try t.scalar(-std.math.inf(f32), .float32);

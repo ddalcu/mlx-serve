@@ -280,7 +280,8 @@ test "hy_v4 oracle: the compressed indexer's recall matches the reference dump" 
     const pos_i = try i32s(aa, "../fixtures/num/idx_positions.bin");
     var pos: [32]u32 = undefined;
     for (pos_i, 0..) |p, i| pos[i] = @intCast(p);
-    const mask = try ix.recallMask(&g, x, q_resid, tk, @intCast(kv_len), base_pos, pos[0..rows]);
+    // A plugin prefill hands ONE base position for `rows` rows: the mask is sized by the forward's rows.
+    const mask = try ix.recallMask(&g, x, q_resid, tk, @intCast(kv_len), base_pos, pos[0..1]);
     defer _ = mlx.mlx_array_free(mask);
     const got = try read(aa, mask);
     const recalled = try i32s(aa, "../fixtures/num/idx_recalled.bin");
