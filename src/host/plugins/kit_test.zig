@@ -216,7 +216,8 @@ test "mlx accounts: a kit-built plugin's own allocations and its forward's buffe
     const prefill = accounts.stat(step_id);
     try testing.expectEqual(@as(?u32, step_id), accounts.owner(logits));
     var kv_layers: usize = 0;
-    for (cache.kv.entries[0..pack.parsed.shell.num_hidden_layers]) |e| if (e.initialized) {
+    for (cache.kv.entries[0..pack.parsed.shell.num_hidden_layers]) |e| {
+        if (!e.initialized) continue;
         try testing.expectEqual(@as(?u32, step_id), accounts.owner(e.keys));
         try testing.expectEqual(@as(?u32, step_id), accounts.owner(e.values));
         kv_layers += 1;
