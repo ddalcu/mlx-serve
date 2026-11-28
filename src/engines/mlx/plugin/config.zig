@@ -184,6 +184,12 @@ pub fn resolve(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, raw_json
         a.destroy(b);
         return .{ .declined = v.why.slice() };
     }
+    // A streamed bank decides its context at load: one that cannot say what it serves would advertise the host's guess.
+    if (b.parsed.caps.streamed_weights and !b.parsed.caps.served_context) {
+        log.err("[plugin] {s}: it streams its weights but does not report the context it serves (`LoadCtx.reportGrant`); rebuild it with this release's kit\n", .{table.name.slice()});
+        b.destroy(a);
+        return error.PluginReportsNoContext;
+    }
     if (!ringCoversWindows(table, &b.parsed)) {
         b.destroy(a);
         return .{ .declined = "sliding ring narrower than a sliding window" };
@@ -442,8 +448,11 @@ test "plugin config: sampling defaults fill the knobs the pack left null; a wild
 const ToyOutside = struct {
     var freed: u32 = 0;
     var engine_config = false;
+    /// Its caps: `streamed_weights`, and `served_context` (a plugin built before it declares none).
+    var streams = false;
+    var reports = false;
     fn parse(_: *const abi.PackDir, _: abi.Str, _: abi.Str, _: ?*const abi.LayerSpan, _: bool, out: *abi.Parsed) callconv(.c) abi.Verdict {
-        out.* = .{ .shell = .{ .model_type = .of("toy"), .hidden_size = 7, .num_hidden_layers = 2 }, .caps = .{ .moe = true }, .engine_config = engine_config };
+        out.* = .{ .shell = .{ .model_type = .of("toy"), .hidden_size = 7, .num_hidden_layers = 2 }, .caps = .{ .moe = true, .streamed_weights = streams, .served_context = reports }, .engine_config = engine_config };
         return .ok;
     }
     fn freeParsed(_: *abi.Parsed) callconv(.c) void {
@@ -498,6 +507,17 @@ const ToyOutside = struct {
         try testing.expect(!c.expert_bank);
     }
 };
+
+test "plugin config: a plugin that streams its weights and cannot report its context is refused by name where its parse binds" {
+    ToyOutside.streams = true;
+    defer ToyOutside.streams = false;
+    defer ToyOutside.reports = false;
+    try testing.expectError(error.PluginReportsNoContext, ToyOutside.parseConfig("{\"model_type\":\"toy_outside_arch\"}", false));
+    ToyOutside.reports = true;
+    var c = try ToyOutside.parseConfig("{\"model_type\":\"toy_outside_arch\"}", false);
+    defer c.deinit(testing.allocator);
+    try testing.expect(c.plugin.?.parsed.caps.served_context);
+}
 
 /// The GLM streaming pack: the mlx-community release's config.json beside a turboexl3 `expert_streaming` bank.
 fn glmStreamingJson() ![]u8 {
