@@ -176,6 +176,9 @@ pub const Record = struct {
     granted_terms: Terms = .{},
     /// Arrival order of the record's queued entry; the newest grow is the one refused.
     seq: u64 = 0,
+    /// The arrival order at the record's admission: the entries queued before it (`seq` below this) are the claims
+    /// queued ahead of a claim it makes while it runs (`checkedMove`).
+    admitted_seq: u64 = 0,
     linked: bool = false,
     next: ?*Record = null,
     prev: ?*Record = null,
@@ -379,6 +382,92 @@ pub const Reserve = struct {
     pub fn move(self: *Reserve, _: accounts.Move, arrays: []const Recorder.Array, to: Handle) u64 {
         const i = self.table.resolve(to) orelse return 0;
         return self.env.recorder.moveArrays(arrays, i);
+    }
+
+    /// A named move of the buffers behind `arrays` that are in account `from` to `to`; a buffer in any other account
+    /// stays where it is. Returns the moved bytes.
+    pub fn moveFrom(self: *Reserve, _: accounts.Move, arrays: []const Recorder.Array, from: Handle, to: Handle) u64 {
+        const fi = self.table.resolve(from) orelse return 0;
+        const ti = self.table.resolve(to) orelse return 0;
+        if (fi == ti) return 0;
+        const rec = self.env.recorder;
+        var buf: [256]Recorder.Array = undefined;
+        var n: usize = 0;
+        var moved: u64 = 0;
+        for (arrays) |a| {
+            if (a == null or rec.owner(a) != fi) continue;
+            buf[n] = a;
+            n += 1;
+            if (n == buf.len) {
+                moved +|= rec.moveArrays(buf[0..n], ti);
+                n = 0;
+            }
+        }
+        if (n > 0) moved +|= rec.moveArrays(buf[0..n], ti);
+        return moved;
+    }
+
+    /// What a checked move decided.
+    pub const MoveCheck = struct {
+        /// `start`: the bytes and the claim moved. `refused`: nothing moved and the record's terms are as they were.
+        verdict: enum { start, refused },
+        need: u64,
+        moved: u64 = 0,
+    };
+
+    /// The checked move (the checkout's): the buffers behind `arrays` in account `from` move to `r`'s keep account, and `claim` (exact bytes: the persistent class the record's admission left off for them) joins
+    /// `r`'s record, in one decision checked like an admission:
+    ///
+    ///     Σ footprint + c + the claims queued ahead of `r`  ≤  ceiling − pool room
+    ///
+    /// where `c` is the claim beyond what the move brings held (the footprint is the record's after the move): `moving`
+    /// is the priced figure of the bytes the move takes (at most what `from` holds), 0 when nothing moves (a planned checkout that fell back to a share claims
+    /// the copy its first write makes). The claims queued ahead of a running record are the entries that arrived before
+    /// its admission. On refusal nothing moves. Caller holds `queue_mu`, once, for the whole decision.
+    pub fn checkedMove(self: *Reserve, m: accounts.Move, r: *Record, arrays: []const Recorder.Array, from: Handle, claim: u64, moving: u64) MoveCheck {
+        const live = self.read();
+        const brought = @min(moving, self.heldIdx(from));
+        // Σ footprint after the move: the record's unheld bytes with the claim in its terms and the brought bytes in its
+        // keep account, in place of its unheld bytes now; the brought bytes stay in the recorded sum (they change
+        // account only).
+        const now: u64 = if (r.linked) self.unheldWith(r, .{}, 0) else 0;
+        const after = self.unheldWith(r, .{ .persistent = claim }, brought);
+        const n = (self.footprints() -| now) +| after +| self.queuedBefore(r.admitted_seq);
+        if (n > live.room()) return .{ .verdict = .refused, .need = n };
+        const moved = if (arrays.len > 0) self.moveFrom(m, arrays, from, r.keep) else 0;
+        self.admit(r, .{ .persistent = claim }, r.phase);
+        return .{ .verdict = .start, .need = n, .moved = moved };
+    }
+
+    /// `r`'s priced bytes it does not hold, at the last reading, with `add` in its terms and `keep_plus` more bytes in
+    /// its keep account (the part of `footprint` beyond its held bytes).
+    fn unheldWith(self: *const Reserve, r: *const Record, add: Terms, keep_plus: u64) u64 {
+        const t = r.terms.plus(add);
+        var est = t.estimatedAt(r.phase);
+        if (r.phase == .decode and self.table.resolve(r.step) != null) est -|= t.decode;
+        const hx = self.heldIdx(r.keep) +| keep_plus;
+        const he = self.heldIdx(r.work);
+        return footprintOf(t.exactAt(r.phase), est, hx, he).bytes -| (hx +| he);
+    }
+
+    /// The record whose keep account is `keep`, if one is linked.
+    pub fn recordOfKeep(self: *const Reserve, keep: Handle) ?*Record {
+        const i = self.table.resolve(keep) orelse return null;
+        var it = self.records;
+        while (it) |r| : (it = r.next) if (r.keep.index == i and r.keep.gen == keep.gen) return r;
+        return null;
+    }
+
+    /// The reserved terms of every queued entry, both queues, that arrived before `seq`.
+    pub fn queuedBefore(self: *const Reserve, seq_: u64) u64 {
+        var sum: u64 = 0;
+        for ([_]*const Fifo{ &self.grows, &self.new_work }) |q| {
+            var it = q.head;
+            while (it) |cur| : (it = cur.qnext) if (cur.seq < seq_) {
+                sum +|= entryTerms(cur).reserved(entryPhase(cur));
+            };
+        }
+        return sum;
     }
 
     /// A foreign account's sites record their host bytes (`delta` > 0 allocated, < 0 freed).
@@ -624,6 +713,8 @@ pub const Reserve = struct {
 
     /// The check passed: the owner's new terms join its record.
     pub fn admit(self: *Reserve, r: *Record, add: Terms, phase: Phase) void {
+        // Admitted now: every entry queued so far arrived before it.
+        if (!r.linked) r.admitted_seq = self.seq +| 1;
         r.terms = r.terms.plus(add);
         if (@intFromEnum(phase) > @intFromEnum(r.phase)) r.phase = phase;
         r.refused = false;
@@ -719,6 +810,8 @@ pub const Reserve = struct {
     pub fn grant(self: *Reserve, r: *Record) void {
         const add = entryTerms(r);
         const phase = entryPhase(r);
+        // New work is admitted at its entry's arrival: the entries queued before it are ahead of it.
+        if (r.queue == .new_work) r.admitted_seq = r.seq;
         self.unqueue(r);
         self.admit(r, add, phase);
         self.seq += 1;
@@ -1131,6 +1224,59 @@ test "reserve core: credit: a restore hold keeps an entry from new work's evicti
     var r: Record = .{};
     try testing.expectEqual(Verdict.wait, rs.check(&r, .{ .persistent = 16 * gib }, .prompt, .new_work).verdict);
     try testing.expectEqual(Verdict.evict, rs.check(&r, .{ .persistent = 16 * gib }, .decode, .grow).verdict);
+}
+
+test "reserve core: a checked move carries the claim with the bytes, counts the claims queued ahead, and moves nothing when refused" {
+    var f = Fixture.init(100 * gib);
+    defer f.deinit();
+    var rs = f.reserve();
+    const e = rs.open(.entry).?;
+    const kv = f.allocIn(e, 8 * gib);
+    const keep = rs.open(.keep).?;
+    // An entry queued before the slot's admission, and one after.
+    var early: Record = .{};
+    rs.wait(&early, .{ .persistent = 6 * gib }, .new_work);
+    var r: Record = .{ .keep = keep };
+    // The admission left the entry's 8 GiB off the slot's 12 GiB cold KV.
+    rs.admit(&r, .{ .persistent = 4 * gib }, .prompt);
+    var late: Record = .{};
+    rs.wait(&late, .{ .persistent = 10 * gib }, .new_work);
+    _ = rs.read();
+    try testing.expectEqual(6 * gib, rs.queuedBefore(r.admitted_seq));
+
+    // A planned checkout that fell back to a share: nothing moves, and the copy's 8 GiB is the claim. 8 held + 4 + 8
+    // + the 6 queued ahead = 26 GiB; the entry queued after does not count.
+    f.ceiling = 26 * gib - 1;
+    const refused = rs.checkedMove(.check_out, &r, &.{}, .none, 8 * gib, 0);
+    try testing.expect(refused.verdict == .refused);
+    try testing.expectEqual(26 * gib, refused.need);
+    // Nothing moved, nothing claimed.
+    try testing.expectEqual(4 * gib, r.terms.persistent);
+    try testing.expectEqual(@as(?u32, e.index), f.fake.ownerOf(kv));
+    _ = rs.read();
+    try testing.expectEqual(@as(u64, 0), rs.heldOf(keep));
+
+    // The checkout itself: the KV and the claim move together, so the need does not change.
+    f.ceiling = 18 * gib;
+    _ = rs.read();
+    const before = rs.need(null, .{}, .prompt, .running);
+    const c = rs.checkedMove(.check_out, &r, &.{accounts.fakeArray(kv)}, e, 8 * gib, 8 * gib);
+    try testing.expect(c.verdict == .start);
+    try testing.expectEqual(8 * gib, c.moved);
+    try testing.expectEqual(@as(?u32, keep.index), f.fake.ownerOf(kv));
+    try testing.expectEqual(12 * gib, r.terms.persistent);
+    _ = rs.read();
+    try testing.expectEqual(before, rs.need(null, .{}, .prompt, .running));
+    try testing.expectEqual(@as(u64, 0), rs.heldOf(e));
+
+    // A move from an account that does not hold the buffer moves nothing; the claim beyond what it brings is checked.
+    const other = rs.open(.entry).?;
+    var r2: Record = .{ .keep = rs.open(.keep).? };
+    rs.admit(&r2, .{}, .prompt);
+    f.ceiling = 18 * gib + 8 * gib - 1;
+    const none = rs.checkedMove(.check_out, &r2, &.{accounts.fakeArray(kv)}, other, 8 * gib, 8 * gib);
+    try testing.expect(none.verdict == .refused);
+    try testing.expectEqual(@as(?u32, keep.index), f.fake.ownerOf(kv));
 }
 
 test "reserve core: Fifo.remove keeps the tail right" {

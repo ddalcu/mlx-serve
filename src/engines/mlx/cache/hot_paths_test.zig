@@ -456,50 +456,142 @@ fn hybridState(s: mlx.mlx_stream, base: f64) ![1]SSMCacheEntry {
     return .{.{ .conv_state = conv, .ssm_state = mlx.mlx_array_new(), .initialized = true }};
 }
 
-test "hot path PC10: inherited checkpoints stay in the donor's account; the donor's eviction hands them to the heir" {
+/// A donor entry of 600 tokens with one checkpoint at 256, committed by a slot whose cache `keep` still holds (when
+/// `borrower`, the slot is not cleaned up yet: it is the entry's borrower). The checkpoint is captured in an account
+/// of its own, so its bytes are measured: `cp_bytes`.
+const Donor = struct { account: Handle, keep: Handle, cache: KVCache, cp_bytes: u64 };
+
+fn donorEntry(b: *Box, borrower: bool) !Donor {
+    const s = mlx.gpuStream();
+    var toks: [600]u32 = undefined;
+    seq(&toks, 1);
+    const keep = b.open(.keep);
+    var cache = try slotCache(b, keep, 2, toks.len);
+    errdefer cache.deinit();
+    const cpa = b.open(.work);
+    const scope = b.ledger().scope(cpa);
+    var live = try hybridState(s, 1);
+    const cps = try testing.allocator.alloc(SSMCheckpoint, 1);
+    cps[0] = try transformer_mod.captureSsmCheckpoint(testing.allocator, &live, 256, s);
+    _ = mlx.mlx_synchronize(s);
+    scope.leave();
+    const with_cp = b.held(cpa);
+    var ctx: entries.CommitCtx = .{ .borrower = keep };
+    if (borrower) b.hc.commit_ctx = &ctx;
+    defer b.hc.commit_ctx = null;
+    _ = try b.hc.commitWithSsm(&cache, &toks, false, cps, null, null);
+    // The hand-over took the checkpoint's buffers into the donor's account.
+    const cp_bytes = with_cp - b.held(cpa);
+    _ = mlx.mlx_array_free(live[0].conv_state);
+    _ = b.rs.close(cpa, .none);
+    try testing.expect(cp_bytes > 0);
+    return .{ .account = b.hc.entries.items[b.hc.entries.items.len - 1].account, .keep = keep, .cache = cache, .cp_bytes = cp_bytes };
+}
+
+/// An entry that shares the donor's first `shared` tokens and so inherits its checkpoint at 256 by share; its slot is
+/// cleaned up. Returns its account.
+fn heirEntry(b: *Box, shared: usize, base: u32) !Handle {
+    var toks: [600]u32 = undefined;
+    seq(&toks, 1);
+    for (toks[shared..], 0..) |*t, i| t.* = base + @as(u32, @intCast(i));
+    const keep = b.open(.keep);
+    var cache = try slotCache(b, keep, 2, toks.len);
+    _ = try b.hc.commitWithSsm(&cache, &toks, false, null, null, null);
+    cache.deinit();
+    _ = b.rs.close(keep, .none);
+    const e = &b.hc.entries.items[b.hc.entries.items.len - 1];
+    try testing.expect(e.ssm_checkpoints != null and !e.donor.isNone());
+    return e.account;
+}
+
+test "hot path PC10: the donor's account holds the inherited checkpoints until its eviction moves them to the heir's, each byte once" {
     if (!gpu()) return error.SkipZigTest;
     const b = try Box.create(4);
     defer b.destroy();
-    const s = mlx.gpuStream();
-    var donor_toks: [600]u32 = undefined;
-    seq(&donor_toks, 1);
-    var heir_toks: [600]u32 = undefined;
-    seq(&heir_toks, 1);
-    for (heir_toks[400..], 0..) |*t, i| t.* = 700_000 + @as(u32, @intCast(i));
-    // The donor carries a checkpoint at 256.
-    const keep = b.open(.keep);
-    var cache = try slotCache(b, keep, 2, donor_toks.len);
-    defer cache.deinit();
-    {
-        const scope = b.ledger().scope(keep);
-        defer scope.leave();
-        var live = try hybridState(s, 1);
-        defer _ = mlx.mlx_array_free(live[0].conv_state);
-        const cps = try testing.allocator.alloc(SSMCheckpoint, 1);
-        cps[0] = try transformer_mod.captureSsmCheckpoint(testing.allocator, &live, 256, s);
-        _ = try b.hc.commitWithSsm(&cache, &donor_toks, false, cps, null, null);
-    }
-    const donor = b.hc.entries.items[0].account;
-    const donor_bytes = b.held(donor);
-    // The heir shares 400 tokens, so it inherits the checkpoint at 256 by share.
-    const keep2 = b.open(.keep);
-    var cache2 = try slotCache(b, keep2, 2, heir_toks.len);
-    defer cache2.deinit();
-    _ = try b.hc.commitWithSsm(&cache2, &heir_toks, false, null, null, null);
-    try testing.expectEqual(@as(usize, 2), b.hc.entryCount());
-    const heir = &b.hc.entries.items[1];
-    try testing.expect(heir.ssm_checkpoints != null);
-    try testing.expect(heir.donor.index == donor.index);
-    // Counted once: still all in the donor's account; the heir's holds its own KV only.
-    try testing.expectEqual(donor_bytes, b.held(donor));
-    const heir_acct = heir.account;
-    const heir_before = b.held(heir_acct);
-    // The donor goes (and its slot): what the heir still shares moves to the heir's account.
-    cache.deinit();
-    cache = try KVCache.init(testing.allocator, 2);
-    _ = b.rs.close(keep, .none);
-    try testing.expect(b.hc.evictAccount(donor, "test"));
-    try testing.expect(b.held(heir_acct) > heir_before);
+    const unscoped: Handle = .{ .index = accounts.unscoped, .gen = 1 };
+    // The donor's slot is not cleaned up yet: it shares the donor's KV, and is its borrower.
+    var d = try donorEntry(b, true);
+    defer d.cache.deinit();
+    const donor_bytes = b.held(d.account);
+    const heir = try heirEntry(b, 400, 700_000);
+    try testing.expect(b.hc.entries.items[1].donor.index == d.account.index);
+    // Before the move: the checkpoint is in the donor's account, not the heir's.
+    try testing.expectEqual(donor_bytes, b.held(d.account));
+    const heir_before = b.held(heir);
+    const keep_before = b.held(d.keep);
+    const unscoped_before = b.held(unscoped);
+    _ = b.rs.read();
+    const recorded = b.rs.recorded;
+    // The donor goes while its slot still shares its KV. Its eviction moves the checkpoint to the heir that uses it;
+    // what the slot shares goes to the slot.
+    try testing.expect(b.hc.evictAccount(d.account, "test"));
+    try testing.expect(!b.ledger().live(d.account));
+    try testing.expectEqual(heir_before + d.cp_bytes, b.held(heir));
+    try testing.expectEqual(keep_before + donor_bytes - d.cp_bytes, b.held(d.keep));
+    // No byte counted twice or dropped: every buffer survived, and the recorded sum is the same.
+    try testing.expectEqual(unscoped_before, b.held(unscoped));
+    _ = b.rs.read();
+    try testing.expectEqual(recorded, b.rs.recorded);
+}
+
+test "hot path PC10: the server is not refused over inherited checkpoints, while the donor holds them or after the heir took them" {
+    if (!gpu()) return error.SkipZigTest;
+    const b = try Box.create(4);
+    defer b.destroy();
+    var d = try donorEntry(b, true);
+    var cache_live = true;
+    defer if (cache_live) d.cache.deinit();
+    const heir = try heirEntry(b, 400, 700_000);
+    const heir_kv = b.held(heir);
+    // While the donor holds them: no loan for the inheritance, so the donor is credit; a prompt that needs it is
+    // given back to, not refused.
+    b.tight(MiB);
+    try testing.expectEqual(b.held(d.account) + heir_kv, b.rs.credit().entries);
+    const a: Terms = .{ .persistent = MiB + b.held(d.account) / 2 };
+    var r: reserve_mod.Record = .{};
+    try testing.expect(b.rs.fitsAlone(a, .prompt));
+    try testing.expectEqual(reserve_mod.Verdict.evict, b.rs.check(&r, a, .prompt, .new_work).verdict);
+    // The donor is evicted before its slot's cleanup, then the slot ends.
+    try testing.expect(b.hc.evictAccount(d.account, "test"));
+    d.cache.deinit();
+    cache_live = false;
+    _ = b.rs.close(d.keep, .none);
+    // After: the heir holds the checkpoint, so it is the heir's credit. A prompt that fits only with it is not refused,
+    // and the give-back makes it fit.
+    b.tight(MiB);
+    const add: Terms = .{ .persistent = MiB + heir_kv + d.cp_bytes / 2 };
+    try testing.expect(b.rs.fitsAlone(add, .prompt));
+    try testing.expectEqual(reserve_mod.Verdict.evict, b.rs.check(&r, add, .prompt, .new_work).verdict);
+    try testing.expectEqual(heir_kv + d.cp_bytes, b.held(heir));
+    var f: Fits = .{ .rs = &b.rs, .add = add };
+    try testing.expect(entries.giveBackEntries(b.ledger(), &.{&b.hc}, false, &f, Fits.fits));
+}
+
+test "hot path PC10: two heirs of one donor: each close moves the checkpoint to an heir still using it, never to unscoped" {
+    if (!gpu()) return error.SkipZigTest;
+    const b = try Box.create(4);
+    defer b.destroy();
+    const unscoped: Handle = .{ .index = accounts.unscoped, .gen = 1 };
+    var d = try donorEntry(b, false);
+    d.cache.deinit();
+    _ = b.rs.close(d.keep, .none);
+    // Both share more with the donor than with each other, so both inherit from the donor.
+    const h1 = try heirEntry(b, 300, 700_000);
+    const h2 = try heirEntry(b, 400, 800_000);
+    try testing.expect(b.hc.entries.items[2].donor.index == d.account.index);
+    const h1_kv = b.held(h1);
+    const h2_kv = b.held(h2);
+    const unscoped_before = b.held(unscoped);
+    try testing.expect(b.hc.evictAccount(d.account, "test"));
+    // One heir holds the checkpoint, once.
+    try testing.expectEqual(h1_kv + h2_kv + d.cp_bytes, b.held(h1) + b.held(h2));
+    // The heir that holds it goes: the other, still using it, takes it.
+    const holder = if (b.held(h1) > h1_kv) h1 else h2;
+    const other = if (holder.index == h1.index) h2 else h1;
+    const other_kv = if (holder.index == h1.index) h2_kv else h1_kv;
+    try testing.expect(b.hc.evictAccount(holder, "test"));
+    try testing.expectEqual(other_kv + d.cp_bytes, b.held(other));
+    try testing.expectEqual(unscoped_before, b.held(unscoped));
 }
 
 test "hot path PC38: an entry's bytes are the recorder's, at the backend's allocation size" {
@@ -611,13 +703,97 @@ test "hot path A09: after the checkout the moved bytes are held once and the cla
     var moe: usize = 0;
     const res = try b.hc.lookupAndRestoreForSlot(&slot_cache, &moe, null, mlx.gpuStream(), &prompt, false, &.{}, null, null, @bitCast(keep));
     try testing.expect(res.checked_out);
-    // The prefill's adjustment: the claim the check left off comes with the bytes.
-    b.rs.admit(&r, .{ .persistent = res.moved }, .prompt);
+    // The checked move took the claim the check left off together with the bytes: the slot's claim is its cold KV.
+    try testing.expectEqual(p_cold, r.terms.persistent);
     _ = b.rs.read();
-    // The moved bytes left the entry's account for the slot's: the need is unchanged, nothing counted twice.
-    try testing.expectEqual(need_before, b.rs.need(null, .{}, .prompt, .running));
-    try testing.expectEqual(p_cold - plan.checkout_bytes + res.moved, r.terms.persistent);
+    // The moved bytes left the entry's account for the slot's: nothing counted twice; the need changes only by a reused
+    // buffer's slack the move brought beyond the priced bytes.
+    try testing.expect(res.moved >= plan.checkout_bytes);
+    try testing.expectEqual(need_before - (res.moved - plan.checkout_bytes), b.rs.need(null, .{}, .prompt, .running));
     b.hc.releaseCheckout(@bitCast(keep), "test");
+}
+
+/// The PC20 fixture of a warm turn: an SSD-first entry its prompt would check out, and the slot's record admitted at
+/// the checkout's price (its cold KV less the moved bytes, plus one old layer) under a room that holds just that.
+const Warm = struct { e: Handle, keep: Handle, plan: pc.RestorePlan, p_cold: u64 };
+
+fn warmTurn(b: *Box, r: *reserve_mod.Record, prompt: []const u32) !Warm {
+    var toks: [600]u32 = undefined;
+    seq(&toks, 1);
+    const e = try entryOf(b, &toks);
+    b.hc.ssd_first = true;
+    const plan = b.hc.planRestore(prompt, false, &.{}, .dense, false, true);
+    try testing.expect(plan.source == .ram and plan.checkout);
+    const keep = b.open(.keep);
+    r.* = .{ .keep = keep };
+    const p_cold: u64 = plan.checkout_bytes + 4 * MiB;
+    const add: Terms = .{ .persistent = p_cold - plan.checkout_bytes, .prompt = plan.checkout_layer };
+    b.tight(4 * MiB + reserve_mod.withMargin(plan.checkout_layer));
+    try testing.expectEqual(reserve_mod.Verdict.start, b.rs.check(r, add, .prompt, .new_work).verdict);
+    b.rs.admit(r, add, .prompt);
+    return .{ .e = e, .keep = keep, .plan = plan, .p_cold = p_cold };
+}
+
+test "hot path PC20: a planned checkout that falls back to a share claims its copy by the checked move: refused past the ceiling, nothing moves" {
+    if (!gpu()) return error.SkipZigTest;
+    const b = try Box.create(4);
+    defer b.destroy();
+    var prompt: [640]u32 = undefined;
+    seq(&prompt, 1);
+    var r: reserve_mod.Record = .{};
+    const w = try warmTurn(b, &r, &prompt);
+    // The lookup falls back to a share (here: no slot to check out to). The slot's first write will copy the KV the
+    // admission left off; the share's loan keeps the entry from giving credit meanwhile.
+    var slot_cache = try KVCache.init(testing.allocator, 2);
+    defer slot_cache.deinit();
+    var moe: usize = 0;
+    const res = try b.hc.lookupAndRestore(&slot_cache, &moe, null, mlx.gpuStream(), &prompt, false, &.{}, null, null);
+    try testing.expect(!res.checked_out and res.matched > 0);
+    b.ledger().loan(w.e);
+    const e_before = b.held(w.e);
+    const keep_before = b.held(w.keep);
+    // The copy's claim does not fit beside the entry it copies: refused, and nothing moved or changed.
+    const c = b.rs.checkedMove(.check_out, &r, &.{}, .none, w.plan.checkout_bytes, 0);
+    try testing.expect(c.verdict == .refused);
+    try testing.expectEqual(w.p_cold - w.plan.checkout_bytes, r.terms.persistent);
+    try testing.expectEqual(e_before, b.held(w.e));
+    try testing.expectEqual(keep_before, b.held(w.keep));
+    // The reserve is not past its ceiling.
+    _ = b.rs.read();
+    try testing.expect(b.rs.need(null, .{}, .prompt, .running) <= b.ceiling);
+    // With room for the copy the same move starts, and the slot's claim is its cold KV.
+    b.ceiling += w.plan.checkout_bytes;
+    const ok = b.rs.checkedMove(.check_out, &r, &.{}, .none, w.plan.checkout_bytes, 0);
+    try testing.expect(ok.verdict == .start);
+    try testing.expectEqual(w.p_cold, r.terms.persistent);
+    _ = b.rs.read();
+    try testing.expect(b.rs.need(null, .{}, .prompt, .running) <= b.ceiling);
+}
+
+test "hot path PC20: a checkout the reserve refuses moves nothing and leaves the entry whole; the restore shares it" {
+    if (!gpu()) return error.SkipZigTest;
+    const b = try Box.create(4);
+    defer b.destroy();
+    var prompt: [640]u32 = undefined;
+    seq(&prompt, 1);
+    var r: reserve_mod.Record = .{};
+    const w = try warmTurn(b, &r, &prompt);
+    // Past the ceiling already (another owner's bytes landed): even a move that brings its whole claim held is refused.
+    const other = b.open(.keep);
+    var filler = try slotCache(b, other, 1, 64);
+    defer filler.deinit();
+    const e_before = b.held(w.e);
+    var slot_cache = try KVCache.init(testing.allocator, 2);
+    defer slot_cache.deinit();
+    var moe: usize = 0;
+    const res = try b.hc.lookupAndRestoreForSlot(&slot_cache, &moe, null, mlx.gpuStream(), &prompt, false, &.{}, null, null, @bitCast(w.keep));
+    try testing.expect(!res.checked_out and res.matched > 0);
+    try testing.expectEqual(w.p_cold - w.plan.checkout_bytes, r.terms.persistent);
+    try testing.expectEqual(e_before, b.held(w.e));
+    try testing.expectEqual(@as(u64, 0), b.held(w.keep));
+    try testing.expect(b.hc.entries.items[0].checked_out_by == null);
+    _ = b.rs.read();
+    try testing.expect(!b.rs.facts[w.e.index].checked_out);
 }
 
 test "hot path PC22: the restore is planned once: a RAM share that wins prices no SSD transient" {
