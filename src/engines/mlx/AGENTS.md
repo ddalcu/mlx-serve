@@ -121,6 +121,9 @@ Attention + KV:
 - **A fallible re-init BEHIND a `deinit` leaves a freed object** — build first, then swap (`KVCache.reinit`). A handle freed before a fallible op is reset AT the free (`updateDense`). Guard: `KVCache dense update` fault sweep.
 - **KV growth is PROPORTIONAL** (`nextCapacity` +25%, floor one chunk, cap 8192) and stops at the context plus the widest verify (`limitGrowth`, set per request). `active` flat while phys climbs = the POOL (`/props` `memory.cache_bytes`).
 - **Allocator cache**: `mlx_clear_cache()` per CHUNK and per emitted block, un-skippable (#110): `applyMlxCacheLimit` once in `main()`; cadence interval-based; `Generator.advanceStep` is the one step mover; `finishSlot` clears the tail.
+- **Every prompt logs one `[repro]` line** (`repro.zig`: `inputs=` the build, OS build, machine, pack and `MLX_` set; `plan=`
+  the pinned width, KV, sampling key, spec mode, solo rounds; `company=` where another request narrowed the width): equal
+  digests with different bytes are a kernel's defect (an unwritten read or a race), never a decision.
 - **Hybrid-SSM prefix cache retains ~3.4× what it reports** (lever = ENTRY COUNT, `ramCappedPrefixCacheEntries`). SSM-checkpoint stride never sub-divides the chunk; dense hd-256 chunk cap 8192, MoE 4096.
 - **Hybrid prefix candidates rank by RESTORABLE SSM position** (`findBestRestorableMatch`). The always-on SSM snapshot sits `SSM_SNAPSHOT_BACKOFF` (30) tokens BEFORE prompt end.
 - **A re-rendered answer re-tokenizes, and a sampled answer need not be canonical** (`" ----" "--------"` against

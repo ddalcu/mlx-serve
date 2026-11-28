@@ -99,6 +99,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     };
     // The pack's term in a `repeatable_prefill` model's chunk pin, set before anything pins it.
     params.config.resident_bytes = committedTextBytes(model_bytes, params.config) + pleTableBill(sch.io, params.config);
+    params.config.repro_inputs = @import("repro.zig").inputsDigest(sch.io, sch.allocator, params.model_dir);
 
     // GPU-memory pre-flight (MLX path). A Metal OOM during weight load / warmup
     // is thrown by MLX as a C++ exception that can't be caught across the C ABI,

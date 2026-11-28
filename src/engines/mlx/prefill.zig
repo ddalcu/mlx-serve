@@ -6,6 +6,7 @@ const transformer_mod = @import("transformer.zig");
 const generate_mod = @import("generate.zig");
 const gen_mod = @import("../../host/media_jobs/gen.zig");
 const pending_mod = @import("admission/pending.zig");
+const repro = @import("repro.zig");
 const model_mod = @import("../../sdk/config/model.zig");
 const prefix_cache_mod = @import("cache/prefix_cache.zig");
 const restore_dump = @import("cache/restore_dump.zig");
@@ -560,6 +561,16 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // out of prefill_ns below (the decoding slots got the time).
     var interleave_ctx = InterleaveCtx{ .sch = sch, .slot = slot, .chunk_sw = io_util.Stopwatch.init(sch.io) };
     var write_through_ctx = WriteThroughCtx{ .slot = slot };
+    // What this request's numerics read, and where another request moved them.
+    if (slot.model.config) |cfg| repro.logLine(cfg.repro_inputs, .{
+        .planned = req_prefill_chunk,
+        .width = companyPrefillChunk(req_prefill_chunk, scheduler_mod.decodingCount(sch)),
+        .kv_bits = if (slot.cache.config.scheme == .off) 16 else slot.cache.config.bits,
+        .repeats = slot.sampling.repeats(),
+        .seed = slot.sampling.seed,
+        .spec = if (use_dflash) .dflash else if (use_mtp) .mtp else if (use_drafter) .drafter else if (use_pld) .pld else .off,
+        .solo_rounds = @import("spec/native_group.zig").roundsAlone(slot.sampling),
+    });
     // Per-chunk prefill width context. Stack-scoped like `interleave_ctx`.
     var width_ctx = ChunkWidthCtx{
         .sch = sch,

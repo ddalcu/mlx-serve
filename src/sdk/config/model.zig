@@ -571,6 +571,8 @@ pub const ModelConfig = struct {
     /// The weights' committed bytes, set at load from the pack (`committedTextBytes`): the resident term a
     /// `repeatable_prefill` model's chunk pin reads in place of live memory.
     resident_bytes: u64 = 0,
+    /// R's boot terms (`engines/mlx/repro.inputsDigest`), hashed once a load for the per-request `[repro]` line.
+    repro_inputs: u64 = 0,
 
     // Stop tokens (populated from config.json)
     eos_token_ids: [8]u32 = @splat(0),

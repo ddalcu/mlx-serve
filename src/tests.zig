@@ -257,6 +257,7 @@ test {
     _ = @import("engines/mlx/spec/mtp_test.zig");
     _ = @import("engines/mlx/spec/round_cost.zig");
     _ = @import("engines/mlx/spec/ladder_store.zig");
+    _ = @import("engines/mlx/repro.zig");
     _ = @import("engines/mlx/spec/mtp_group_planner.zig");
     _ = @import("plugins/deepseek_v4/deepseek_v4.zig");
     _ = @import("plugins/deepseek_v4/model_config.zig");
