@@ -67,7 +67,14 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
             .token_bytes = tokenBytes,
             .chat_template = chatTemplate,
             .render = null,
+            .context_for = contextFor,
         };
+
+        /// The sequence `open` gives `o`, before any open.
+        fn contextFor(o: *const abi.Open, out: *u32) callconv(.c) abi.Verdict {
+            out.* = if (o.context > 0) o.context else default_context;
+            return .{};
+        }
 
         const State = struct {
             book: Book,

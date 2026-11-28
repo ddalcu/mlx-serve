@@ -22,11 +22,12 @@ const memInsufficientForLoad = @import("preflight.zig").memInsufficientForLoad;
 const loadRequirementBytes = @import("preflight.zig").loadRequirementBytes;
 const ds4_load = @import("../../ds4/load.zig");
 const AneSettings = @import("../../ane/engine.zig").Settings;
-const ModelConfig = @import("../../../sdk/config/model.zig").ModelConfig;
 const outside = @import("../../../host/plugins/loader.zig");
+const owner = @import("../../../host/registry/served_context.zig");
+const gguf_pick = @import("../../../sdk/quant/gguf/engine_pick.zig");
 
-/// A GGUF on ds4 or llama.cpp: open, install, ready. The stub config's context is the one asked for; the engine's
-/// answer replaces it.
+/// A GGUF on ds4 or llama.cpp: decide the served context (the GGUF's trained length, the engine's `context_for`),
+/// open at it, confirm, install, ready.
 pub fn loadGguf(sch: *Scheduler, params: anytype, route: GgufRoute) !void {
     const kind = served_mod.fromGguf(route.engine);
     const settings = switch (kind) {
@@ -39,14 +40,20 @@ pub fn loadGguf(sch: *Scheduler, params: anytype, route: GgufRoute) !void {
         else => try std.json.Stringify.valueAlloc(sch.allocator, params.llama, .{}),
     };
     defer sch.allocator.free(settings);
-    const s = try Served.open(sch.allocator, kind, .{
-        .model_dir = route.path,
-        .context = params.config.max_position_embeddings,
-        .max_concurrent = sch.queue_cap,
-        .settings_json = settings,
-    }, &params.entry.load_progress, &sch.engine_gauges, sch.metrics);
+    const trained: u32 = blk: {
+        var info = gguf_pick.readFromFile(sch.io, sch.allocator, route.path) catch break :blk 0;
+        defer info.deinit(sch.allocator);
+        break :blk info.context_length;
+    };
+    const spec: Served.Spec = .{ .model_dir = route.path, .max_concurrent = sch.queue_cap, .settings_json = settings };
+    const ctx = try decideEngineContext(params, served_mod.table(kind) orelse return error.EngineUnavailable, spec, trained, if (kind == .ds4) .ds4 else .llama);
+    var at = spec;
+    at.context = ctx;
+    const s = try Served.open(sch.allocator, kind, at, &params.entry.load_progress, &sch.engine_gauges, sch.metrics);
     errdefer s.close();
-    adoptEngineWindow(params.config, s.info.context_window);
+    try confirmEngineContext(params, s);
+    // The stub's geometry is a placeholder: the row's model maximum is the GGUF's own.
+    params.config.max_position_embeddings = if (trained > 0) trained else s.info.context_window;
     // The host renders a GGUF's embedded template through its own Jinja (tool synthesis included).
     if (s.chatTemplate()) |tmpl| {
         const cc = params.chat_config;
@@ -90,15 +97,14 @@ pub fn loadOutside(sch: *Scheduler, params: anytype, p: *const outside.Plugin) !
     }
     makeRoomInRam(sch, params.entry.id, need);
     if (!scheduler_mod.skip_mem_preflight and memInsufficientForLoad(need, availForLoad(sch.io, need))) return error.NotEnoughMemory;
-    const s = try Served.openTable(gpa, .plugin, t, .{
-        .model_dir = params.model_dir,
-        .model_type = params.config.model_type,
-        .max_concurrent = sch.queue_cap,
-        .config_json = cfg,
-    }, &params.entry.load_progress, &sch.engine_gauges, sch.metrics);
+    const spec: Served.Spec = .{ .model_dir = params.model_dir, .model_type = params.config.model_type, .max_concurrent = sch.queue_cap, .config_json = cfg };
+    var at = spec;
+    // The engine's own window is its to say: no model maximum of ours to check it against.
+    at.context = try decideEngineContext(params, t, spec, 0, .outside);
+    const s = try Served.openTable(gpa, .plugin, t, at, &params.entry.load_progress, &sch.engine_gauges, sch.metrics);
     errdefer s.close();
     log.info("[plugin] {s} serves {s}\n", .{ p.name(), params.entry.id });
-    adoptEngineWindow(params.config, s.info.context_window);
+    try confirmEngineContext(params, s);
     if (s.chatTemplate()) |tmpl| {
         const cc = params.chat_config;
         const dup = try cc.allocator.dupe(u8, tmpl);
@@ -108,10 +114,51 @@ pub fn loadOutside(sch: *Scheduler, params: anytype, p: *const outside.Plugin) !
     install(sch, params, s, "");
 }
 
-/// A GGUF's context is the session its engine opened: the stub's geometry is a placeholder (`mlxMemoryGuardApplies`).
-fn adoptEngineWindow(config: *ModelConfig, window: u32) void {
-    config.max_position_embeddings = window;
-    config.pinned_context = window;
+/// The served context of an engine beside MLX, decided before it opens: the model's maximum, an operator's context
+/// and what the engine says it would open (`Engine.context_for`; an engine without it decides at load). Returns the
+/// context to open at: 0 (the engine's own) when an auto record is exactly that, so its own fallbacks stay its.
+fn decideEngineContext(params: anytype, t: *const abi.Engine, spec: Served.Spec, model_max: u32, runtime: owner.Runtime) !u32 {
+    var in: owner.Inputs = .{
+        .model_max = model_max,
+        .model_ctx = params.config.ctx_override,
+        .launch_ctx = @import("../../../host/http/server.zig").serverState().server_config.max_context_size,
+        .runtime = runtime,
+        .key = owner.keyOf(params.entry.path, params.config.settings_key, owner.launchNow()),
+    };
+    const pre = owner.decide(in);
+    var host: abi.Host = .{ .ctx = undefined, .log = undefined, .wake = undefined };
+    const o: abi.Open = .{
+        .model_dir = .of(spec.model_dir),
+        .model_type = .of(spec.model_type),
+        .config_json = .of(spec.config_json),
+        .context = if (pre.manual()) pre.tokens else 0,
+        .max_concurrent = spec.max_concurrent,
+        .memory_budget = 0,
+        .settings_json = .of(spec.settings_json),
+        .options_json = .{},
+        .host = &host,
+    };
+    in.runtime_limit = if (t.contextFor()) |f| blk: {
+        var n: u32 = 0;
+        break :blk if (f(&o, &n).code == .ok) n else null;
+    } else null;
+    params.entry.served = owner.begin(&params.entry.served, in);
+    params.config.served = &params.entry.served;
+    const r = &params.entry.served;
+    if (r.state == .unservable) {
+        owner.logDecided(params.entry.id, r);
+        return error.ContextUnservable;
+    }
+    return if (!r.manual() and r.tokens == r.runtime_limit) 0 else r.tokens;
+}
+
+/// The window the engine opened, through the owner: more than the record is kept (the host enforces the record),
+/// less moves an auto record and refuses a per-model `ctx_size`.
+fn confirmEngineContext(params: anytype, s: *Served) !void {
+    const r = &params.entry.served;
+    r.* = owner.confirm(r.*, s.info.context_window, s.info.startup.slice());
+    owner.logDecided(params.entry.id, r);
+    if (r.state == .unservable) return error.ContextUnservable;
 }
 
 /// The Neural Engine's own preflight: its layout runs there, its RAM is made and its bill fits; false serves the
@@ -176,21 +223,16 @@ pub fn aneOpen(sch: *Scheduler, params: anytype) !bool {
             null,
     }, .{});
     defer gpa.free(settings);
-    const s = Served.open(gpa, .ane, .{
-        .model_dir = params.model_dir,
-        .model_type = params.config.model_type,
-        .max_concurrent = params.ane_slots,
-        .settings_json = settings,
-    }, &params.entry.load_progress, &sch.engine_gauges, sch.metrics) catch {
+    const spec: Served.Spec = .{ .model_dir = params.model_dir, .model_type = params.config.model_type, .max_concurrent = params.ane_slots, .settings_json = settings };
+    var at = spec;
+    at.context = try decideEngineContext(params, served_mod.table(.ane).?, spec, params.config.contextCap(), .ane);
+    const s = Served.open(gpa, .ane, at, &params.entry.load_progress, &sch.engine_gauges, sch.metrics) catch {
         log.err("[ane] {s} not loaded on the Neural Engine; serving it on the GPU\n", .{params.model_dir});
         return false;
     };
     errdefer s.close();
+    try confirmEngineContext(params, s);
     const drafter_path: []const u8 = if (drafter != null and s.caps().drafts) try gpa.dupe(u8, drafter.?) else "";
-    // What the engine holds is the context it advertises, whatever `--ctx-size` asks.
-    const window = s.info.context_window;
-    params.config.max_position_embeddings = window;
-    params.config.ctx_override = if (params.config.ctx_override > 0) @min(params.config.ctx_override, window) else window;
     install(sch, params, s, drafter_path);
     return true;
 }
@@ -219,24 +261,52 @@ fn install(sch: *Scheduler, params: anytype, s: *Served, drafter_path: []const u
     sch.registry.mutex.unlock(sch.io);
 }
 
-test "a GGUF's advertised context is the session its engine opened, not a memory estimate over the stub's placeholder geometry" {
+test "a GGUF stub decides what its engine will open: llama.cpp's own 8192 and ds4's trained window, from the header" {
     const testing = std.testing;
-    const context = @import("../admission/context.zig");
-    const server = @import("../../../host/http/server.zig");
-    const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
-    const cpu_state = @import("../../../host/registry/cpu_state.zig");
-    const max_ctx = server.serverState().server_config.max_context_size;
-    defer server.serverState().server_config.max_context_size = max_ctx;
-    server.serverState().server_config.max_context_size = 0;
-    const ceiling = memory_ceiling.overrides().static_ceiling;
-    defer memory_ceiling.overrides().static_ceiling = ceiling;
-    memory_ceiling.overrides().static_ceiling = 2 << 30; // the placeholder geometry bills far under the window here
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const header = try gguf_pick.buildHeader(a, &.{
+        .{ .key = "general.architecture", .value = .{ .str = "deepseek41" } },
+        .{ .key = "deepseek41.context_length", .value = .{ .u64_v = 1_048_576 } },
+    });
+    defer a.free(header);
+    try tmp.dir.writeFile(io, .{ .sub_path = "m.gguf", .data = header });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const path = try std.fs.path.join(a, &.{ dir, "m.gguf" });
+    defer a.free(path);
+    var host: abi.Host = .{ .ctx = undefined, .log = undefined, .wake = undefined };
+    var o: abi.Open = .{ .model_dir = .of(path), .model_type = .{}, .config_json = .{}, .context = 0, .max_concurrent = 1, .memory_budget = 0, .settings_json = .{}, .options_json = .{}, .host = &host };
+    var n: u32 = 0;
+    if (served_mod.table(.llama)) |t| {
+        try testing.expect(t.contextFor().?(&o, &n).isOk());
+        // Unloaded, the row showed the trained 1048576 while the load opened 8192.
+        const r = owner.decide(.{ .model_max = 1_048_576, .runtime_limit = n, .runtime = .llama });
+        try testing.expectEqual(@as(?u32, 8192), r.advertised());
+    }
+    if (served_mod.table(.ds4)) |t| {
+        try testing.expect(t.contextFor().?(&o, &n).isOk());
+        try testing.expectEqual(@as(u32, 1_048_576), n);
+        o.context = 32_768;
+        try testing.expect(t.contextFor().?(&o, &n).isOk());
+        try testing.expectEqual(@as(u32, 32_768), n);
+        // A manual context under ds4's prefill floor: the engine holds more, the record what was asked.
+        o.context = 1024;
+        try testing.expect(t.contextFor().?(&o, &n).isOk());
+        const r = owner.confirm(owner.decide(.{ .model_max = 1_048_576, .model_ctx = 1024, .runtime_limit = n, .runtime = .ds4 }), n, "ds4");
+        try testing.expectEqual(@as(?u32, 1024), r.advertised());
+    }
+}
 
-    var stub = try cpu_state.buildGgufStubCpuState(testing.allocator, .ds4, 0);
-    defer cpu_state.freeCpuState(testing.allocator, &stub);
-    stub.config.max_position_embeddings = 262144;
-    try testing.expect(context.getEffectiveContextLength(stub.config) < 262144);
-    adoptEngineWindow(stub.config, 262144);
-    try testing.expectEqual(@as(u32, 262144), context.pinAutoContext(stub.config));
-    try testing.expectEqual(@as(u32, 262144), context.getEffectiveContextLength(stub.config));
+test "an engine that opens less than a per-model ctx_size fails the load by name; one under --ctx-size clamps" {
+    const testing = std.testing;
+    // The outside engine's own window (4096, the kit's example), known only once it opens.
+    const asked = owner.decide(.{ .model_ctx = 8192, .runtime_limit = null, .runtime = .outside });
+    try testing.expectEqual(@as(u32, 8192), asked.tokens);
+    try testing.expectEqual(owner.State.unservable, owner.confirm(asked, 4096, "example engine").state);
+    const flag = owner.confirm(owner.decide(.{ .launch_ctx = 8192, .runtime_limit = null, .runtime = .outside }), 4096, "example engine");
+    try testing.expectEqual(@as(?u32, 4096), flag.advertised());
+    try testing.expectEqual(owner.Source.launch_flag_clamped, flag.source);
 }
