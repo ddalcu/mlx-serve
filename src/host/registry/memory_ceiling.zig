@@ -170,6 +170,13 @@ pub fn staticGpuMemoryCeiling() u64 {
     return getGpuWorkingSetLimit();
 }
 
+/// The ceiling a served context is decided under: the static ceiling (`deviceWorkingSet`, so a `--memory-preset`
+/// binds it) less the OS reserve. Never a live reading, so the number holds across reloads and beside other apps;
+/// the request-time memory guard handles pressure.
+pub fn contextCeiling() u64 {
+    return staticGpuMemoryCeiling() -| metrics.osReserveBytes(metrics.getTotalMemBytes(), mlx.weightsInDeviceMemory());
+}
+
 /// Diagnostic: `MLX_SERVE_GPU_CEILING_MB=N` stands in for the working-set limit in every bill
 /// (absent or 0 = the machine's). It bounds the guards' arithmetic, not what Metal will grant.
 pub fn applyGpuCeilingEnv() void {
@@ -418,4 +425,9 @@ test "a forced ceiling is the working set every bill reads" {
     overrides().static_ceiling = try parseMemoryPreset("m5-256");
     try t.expectEqual(@as(u64, 240) << 30, deviceWorkingSet());
     try t.expectEqual(@as(u64, 240) << 30, staticGpuMemoryCeiling());
+    // The served-context owner decides under the same forced ceiling, less the OS reserve.
+    const system = @import("../../sdk/util/system.zig");
+    system.osReserveOverride().* = 0;
+    defer system.osReserveOverride().* = null;
+    try t.expectEqual(@as(u64, 240) << 30, contextCeiling());
 }

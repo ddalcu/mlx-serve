@@ -9,7 +9,8 @@ const scheduler_mod = @import("../scheduler.zig");
 const testing = std.testing;
 const http_server = @import("../../../host/http/server.zig");
 
-const manualContext = @import("../../../host/http/server.zig").manualContext;
+const manualServed = @import("context.zig").manualServed;
+const recordedContext = @import("context.zig").recordedContext;
 const autoContextFrom = @import("context.zig").autoContextFrom;
 const getEffectiveContextLength = @import("context.zig").getEffectiveContextLength;
 const staticGpuMemoryCeiling = @import("../../../host/registry/memory_ceiling.zig").staticGpuMemoryCeiling;
@@ -182,7 +183,7 @@ pub fn ctxCacheShare(cache_reserve: u64, ceiling: u64, active_mem: u64, transien
     return @min(cache_reserve, (ceiling -| (active_mem +| transient_reserve)) / 2);
 }
 
-/// The context a load-time bill must use, before `pinAutoContext` has run: on an auto boot
+/// The context a load-time bill must use, before the served context is decided: on an auto boot
 /// `getEffectiveContextLength` re-derives through `computeMemoryContext`, which reserves the
 /// very ask being resolved and answered a 1024-token placeholder. `cache_reserve` is
 /// `CTX_SIZING_CACHE_RESERVE` on both arms so the billed session is the advertised one; it
@@ -214,8 +215,8 @@ pub fn resolvedContextForLoad(
 /// configured KV width (billing at bf16 on a `--kv-quant 8` boot was the 22,464-vs-13,824 MB defect).
 pub fn ssdFirstSessionTokensNow(config: *const model_mod.ModelConfig, kv_bits: u64, ceiling: u64, active_mem: u64, chunk: u32) u32 {
     return resolvedContextForLoad(
-        manualContext(config),
-        config.pinned_context,
+        recordedContext(config),
+        0,
         ceiling,
         active_mem,
         ctxSizingCacheReserve(config),
@@ -307,8 +308,8 @@ pub fn legacyPrefixCacheAsk() u64 {
 /// The context the RAM-first clamp bills, through the one shared pure resolver.
 fn ramFirstContextForLoad(config: *const model_mod.ModelConfig, kv_bits: u64, active_mem: u64, chunk: u32) u32 {
     return resolvedContextForLoad(
-        manualContext(config),
-        config.pinned_context,
+        recordedContext(config),
+        0,
         currentGpuMemoryCeiling(config, active_mem),
         active_mem,
         ctxSizingCacheReserve(config),
@@ -340,7 +341,7 @@ pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, rev
         const transient = prefillTransientReserve(config, kv_bits, chunk);
         // An auto context was sized beside a cache share (`computeMemoryContext`): the cache keeps that share of what
         // nobody holds, though the context's KV, not yet allocated, takes every byte past it.
-        const share: u64 = if (manualContext(config) > 0) 0 else ctxCacheShare(ctxSizingCacheReserve(config), idle_ceiling, active_mem, transient);
+        const share: u64 = if (manualServed(config) > 0) 0 else ctxCacheShare(ctxSizingCacheReserve(config), idle_ceiling, active_mem, transient);
         const clamped = @max(
             clampedPrefixCacheMem(ask, idle_ceiling, active_mem, ctx_kv, transient),
             if (ask == 0) share else @min(ask, share),
@@ -670,7 +671,12 @@ test "an auto context leaves its hot cache the share it was sized beside" {
     const orig_ctx = http_server.serverState().server_config.max_context_size;
     defer http_server.serverState().server_config.max_context_size = orig_ctx;
     defer clearResolvedPrefixCacheMem();
-    memory_ceiling.overrides().static_ceiling = 30 * GB;
+    // The context is sized under the static ceiling (no OS reserve here): the box the request ceiling describes.
+    const system = @import("../../../sdk/util/system.zig");
+    const orig_reserve = system.osReserveOverride().*;
+    defer system.osReserveOverride().* = orig_reserve;
+    system.osReserveOverride().* = 0;
+    memory_ceiling.overrides().static_ceiling = 16 * GB;
     memory_ceiling.overrides().wired_limit_mb = 0;
     memory_ceiling.overrides().machine_free = .{ .idle = 5 * GB, .request = 16 * GB };
 

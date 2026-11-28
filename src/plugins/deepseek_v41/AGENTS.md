@@ -142,9 +142,9 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
   grows the rows into what the prompt's working set held.
 - The bank bills its rows at the load (`streamBudget`: the host's GPU ceiling `LoadCtx.gpuCeiling`, never the device's,
   less the wired margin, `stream_host_bytes`, the memory in use settled from the load's start (`inUseAt`) and the
-  phase's working set at the context); the context
-  is `ctx_size`, else the largest `stream_context_rungs` rung keeping `stream_min_rows` (`bank_rows`). The engine's
-  prefill guard leaves the pack to it (`streamed_weights`); a prompt past the billed context is refused by name.
+  phase's working set at the context); the context is the host's ask (`bankAsk`), else the largest
+  `stream_context_rungs` rung under its bound keeping `stream_min_rows` (`bank_rows`), reported as the load's grant
+  (`reportGrant`). The engine's prefill guard leaves the pack to it; a longer prompt is a 400 before any prefill.
 - A plain MLX pack streams with the per-model `stream_experts` (`openPackBank`, the `trunk` arm): one fetch serves
   `Routed.decode_ids` experts, so a wider prompt call runs its experts in groups (`slotWide`). Decode is read-bound
   (nine scattered reads an expert vs one EXL3 record): the repack stays the fast way to stream.

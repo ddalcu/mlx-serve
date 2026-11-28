@@ -58,7 +58,7 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 | `--prompt TEXT` | `"Hello"` | Prompt for interactive mode |
 | `--max-tokens N` | `100` | Maximum tokens to generate |
 | `--temp F` | `0.0` | Sampling temperature (0 = greedy) |
-| `--ctx-size N` | auto | Context window size (auto = computed from GPU memory) |
+| `--ctx-size N` | auto | Context window size, prompt + reply (auto = the largest the model serves under the GPU ceiling, `--gpu-ceiling-gib` / `--memory-preset` included, less the OS reserve). Above a model's limit it is clamped with a warning naming both numbers; a per-model `ctx_size` above it refuses that load. `/v1/models` shows each model's served context, and a longer prompt is a 400 before any prefill |
 | `--embedding-max-length N` | auto | Per-input token ceiling for `/v1/embeddings` (auto = the model's declared window; over-limit inputs get a 400, never silent truncation) |
 | `--timeout N` | `300` | Stall timeout — seconds *without a new token* (a request that keeps producing never times out) |
 | `--reasoning-budget N` | `-1` | Thinking token budget (`-1` = unlimited, `0` = no thinking) |
@@ -119,3 +119,18 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 | `--no-tool-autocorrect` | off | Turn off schema-driven repair of model-emitted tool arguments |
 | `--log-level` | `info` | Log level (error, warn, info, debug) |
 | `--log-file PATH` | `~/.mlx-serve/logs/` | Where the server log goes |
+
+### DeepSeek-V4.1 EXL3 pack per memory preset
+
+Recommendations, not requirements: any pack runs under any preset. Each is the highest-bpw branch of
+`OpensourceWTF/DeepSeek-V4.1-Flash-1017-streaming-repack-exl3` that serves a 1,048,576-token context
+(`--ctx-size 1048576`) under the preset's ceiling at a usable decode speed. Without `--ctx-size` the streamed bank
+serves the context it was sized for (262,144 tokens when the ceiling holds it).
+
+| Preset | Recommended pack | Why |
+|---|---|---|
+| `m5-256` | 2.68bpw | Serves 1M (220 GB peak) and decodes 84 tok/s. 2.81bpw also fits (228 GB) at the same speed |
+| `m5-128` | 2.25bpw | Serves 1M on an M5 Max 128 GB (100 GB peak) at 44 tok/s. 1.68bpw is 4% faster at more than twice the KLD |
+| `m5-96` | 1.68bpw | Serves 1M (61 GB peak) at 53 tok/s. 2.25bpw also fits but decodes 31 tok/s |
+
+Decode is the standard 16K cell, greedy; `m5-96` and `m5-256` were measured on an M5 Ultra under the preset's ceiling.

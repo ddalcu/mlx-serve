@@ -225,6 +225,8 @@ pub const Launch = struct {
     prefix_cache_disk_bytes: u64 = 0,
     ssm_checkpoint_stride: u32 = 256,
     ssm_checkpoint_max: u32 = 16,
+    /// `--ane`: serve dense qwen3_5 and Qwen3 MLX packs on the Neural Engine.
+    ane: bool = false,
 };
 pub const launch_shared = @import("../../sdk/util/shared.zig").Shared(Launch, "launch", .{});
 pub inline fn launch() *Launch {
@@ -260,17 +262,6 @@ fn configuredKvQuant() kv_quant_mod.KVQuantConfig {
 /// The width THIS model stores at: its `model-settings.json` override, else the process default.
 pub fn configuredKvQuantFor(config: *const model_mod.ModelConfig) kv_quant_mod.KVQuantConfig {
     return config.kv_quant_override orelse configuredKvQuant();
-}
-
-/// The explicit context for THIS model: its `model-settings.json` `ctx_size`, else `--ctx-size`.
-/// 0 = auto. Every reader of the manual context goes through here, never `server_config.max_context_size`.
-pub fn manualContext(config: *const model_mod.ModelConfig) u32 {
-    return manualContextFor(config.ctx_override);
-}
-
-/// `manualContext` from the pin alone, for a model that has no loaded config yet (an unloaded `/v1/models` row).
-pub fn manualContextFor(pin: u32) u32 {
-    return if (pin > 0) pin else serverState().server_config.max_context_size;
 }
 
 /// Plan 05 — model registry. Always non-null in serve mode (set by
@@ -567,18 +558,8 @@ pub fn serve(
         p.shutdown();
     };
 
-    // Freeze the auto-context NOW, at startup, while the model is freshly
-    // loaded and nothing else has taken RAM. Clients read this number once
-    // (pi/opencode bake it into a config file) and budget against it for the
-    // whole session, so it must not drift with system load. `--ctx-size` wins.
-    _ = admission.pinAutoContext(@constCast(config), true);
-
     if (serverState().server_config.request_timeout_sec > 0) {
         log.info("Request timeout: {d}s\n", .{serverState().server_config.request_timeout_sec});
-    }
-    const model_ctx = config.contextCap();
-    if (model_ctx > 0) {
-        log.info("Model context length: {d} tokens\n", .{model_ctx});
     }
     if (serverState().server_config.default_reasoning_budget >= 0) {
         log.info("Reasoning budget: {d} tokens\n", .{serverState().server_config.default_reasoning_budget});

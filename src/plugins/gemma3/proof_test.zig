@@ -330,7 +330,7 @@ pub fn expectParseEqual(comptime Config: type, table: *const abi.ModelTable, jso
             const got = if (in_config) @field(c, name) else @field(served, name);
             const same = switch (@typeInfo(@FieldType(model.ModelConfig, name))) {
                 .pointer => std.mem.eql(u8, got, want),
-                .optional => |o| if (@typeInfo(o.child) == .pointer) (got == null) == (want == null) and (got == null or std.mem.eql(u8, got.?, want.?)) else std.meta.eql(got, want),
+                .optional => |o| if (@typeInfo(o.child) == .pointer and @typeInfo(o.child).pointer.size == .slice) (got == null) == (want == null) and (got == null or std.mem.eql(u8, got.?, want.?)) else std.meta.eql(got, want),
                 else => std.meta.eql(got, want),
             };
             if (!same) {

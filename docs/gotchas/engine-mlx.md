@@ -1727,3 +1727,13 @@ restorable. Fix: the prefill keeps the rings' window at the prompt's end (`KVCac
 checkpoint), the entry holds it while its own rings cannot restore there (`Entry.ring_tail`, billed) and the restore
 binds it (`restoreRingTail`). Guards: `HotPrefixCache: a prompt that leaves a long answer early restores the rings' rows
 kept at its prompt end`, `... a plain-attention ring restores at the prompt's end after a long answer moved it`.
+
+### The advertised context was not the context the load served (13 one-path fixes)
+Defect: a DeepSeek-V4.1 EXL3 streamed pack advertised 1,048,576 while its bank was billed for 262,144; a 300K prompt
+prefilled 32 chunks, then failed with a 500 that named neither number. Other rows: a llama.cpp stub at the trained
+length the load never opened, an outside engine under `--ctx-size`, a reload re-pinned from the memory of that moment.
+Cause: ten places picked a context from their own inputs; the host advertised its pick before the runtime made its own,
+and a plugin bank had no way to report back (#1131 deleted the one that existed). Fix: one owner
+(`host/registry/served_context.zig`) decides one record per entry from static inputs, asks engines (`context_for`) and
+plugins (`LoadCtx.reportGrant`), confirms before ready; every reader reads it. Rule: no code but the owner computes,
+clamps or writes a context. Guards: the `decide`/`confirm`/`begin` tests, `dsv41 bank: the host's ask reaches the bank`.

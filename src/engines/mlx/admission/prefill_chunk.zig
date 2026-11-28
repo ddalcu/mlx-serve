@@ -15,7 +15,8 @@ const scheduler_mod = @import("../scheduler.zig");
 const http_server = @import("../../../host/http/server.zig");
 const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
 
-const manualContext = @import("../../../host/http/server.zig").manualContext;
+const manualServed = @import("context.zig").manualServed;
+const contextCeiling = @import("../../../host/registry/memory_ceiling.zig").contextCeiling;
 const resolvedPrefixCacheMem = @import("hot_cache_plan.zig").resolvedPrefixCacheMem;
 const clearResolvedPrefixCacheMem = @import("hot_cache_plan.zig").clearResolvedPrefixCacheMem;
 const autoContextFrom = @import("context.zig").autoContextFrom;
@@ -176,49 +177,45 @@ pub fn autoPrefillChunkCap(cuda: bool) u32 {
     return if (cuda) 2048 else std.math.maxInt(u32);
 }
 
-/// The context KV the chunk sizer must leave standing: the pinned context's bill under an
-/// explicit `--ctx-size`, 0 while the context is auto (the auto sizer adapts to the rung).
+/// The context KV the chunk sizer must leave standing: the served context's bill when an operator set it, 0 while
+/// the context is auto (the auto sizer adapts to the rung).
 pub fn sizerCtxKvBytes(config: *const model_mod.ModelConfig, kv_bits: u64) u64 {
-    if (manualContext(config) == 0) return 0;
+    const manual = manualServed(config);
+    if (manual == 0) return 0;
     // Runs inside `pinPrefillChunk`: before the pin, bill the widest rung.
     const chunk: u64 = if (config.pinned_prefill_chunk > 0) config.pinned_prefill_chunk else generate_mod.WIDE_PREFILL_CHUNK;
-    return sessionBytesPerToken(config, kv_bits) *| manualContext(config) +| slotFixedKvBytes(config, kv_bits, chunk);
+    return sessionBytesPerToken(config, kv_bits) *| manual +| slotFixedKvBytes(config, kv_bits, chunk);
 }
 
-/// Freeze this model's prefill chunk at load, from live memory. Idempotent.
-/// Must run BEFORE the auto-context sizer: the sizer bills this chunk's
-/// transient reserve, and `checkAttentionMemory` and
-/// `generate.effectivePrefillChunk` then read the same frozen value, so the
-/// bill and the forward cannot drift.
+/// The chunk this model is billed at, from static inputs only: the context ceiling and the model's own resident
+/// bill (`ModelConfig.resident_bill`), so a reload under other memory pins the same width.
+pub fn staticPrefillChunk(config: *const model_mod.ModelConfig) u32 {
+    if (config.pinned_prefill_chunk != 0) return config.pinned_prefill_chunk;
+    const kv_bits: u64 = defaultKvBits(config);
+    // Which ask: the gated arch reads the resolved budget; every other arch reads the raw ask as before.
+    const hot_cache_ask = if (config.longCtxGated()) resolvedPrefixCacheMem() else legacyPrefixCacheAsk();
+    // The override's precedence is the second gated input: ungated, `--prefill-chunk` still outranks the pin only at
+    // forward time, as before.
+    const pin_override: u32 = if (config.longCtxGated()) explicitPrefillChunk() else 0;
+    return billedPrefillChunk(config, kv_bits, contextCeiling(), config.resident_bill, sizerCtxKvBytes(config, kv_bits), hot_cache_ask, pin_override);
+}
+
+/// Freeze this model's prefill chunk at load (`staticPrefillChunk`). Idempotent. Runs before the served context is
+/// decided: the memory limit bills this chunk's transient reserve, and `checkAttentionMemory` and
+/// `generate.effectivePrefillChunk` then read the same frozen value, so the bill and the forward cannot drift.
 pub fn pinPrefillChunk(config: *model_mod.ModelConfig) u32 {
     if (config.pinned_prefill_chunk == 0) {
-        var active_mem: usize = 0;
-        _ = mlx.mlx_get_active_memory(&active_mem);
-        const kv_bits: u64 = defaultKvBits(config);
-        // Which ask: the gated arch reads the resolved budget; every other arch reads the raw
-        // ask as before (the accessor would pin a second model against the first's budget).
-        const hot_cache_ask = if (config.longCtxGated()) resolvedPrefixCacheMem() else legacyPrefixCacheAsk();
-        // The override's precedence is the second gated input: ungated, `--prefill-chunk`
-        // still outranks the pin only at forward time, as before (a known inconsistency).
-        const pin_override: u32 = if (config.longCtxGated()) explicitPrefillChunk() else 0;
-        config.pinned_prefill_chunk = billedPrefillChunk(
-            config,
-            kv_bits,
-            currentGpuMemoryCeiling(config, active_mem),
-            active_mem,
-            sizerCtxKvBytes(config, kv_bits),
-            hot_cache_ask,
-            pin_override,
-        );
+        config.pinned_prefill_chunk = staticPrefillChunk(config);
         // Say when the ctx bar is the binding one.
         if (config.longCtxGated() and explicitPrefillChunk() == 0) {
-            const share_only = resolvePrefillChunk(config, kv_bits, currentGpuMemoryCeiling(config, active_mem), active_mem, 0, hot_cache_ask);
+            const kv_bits: u64 = defaultKvBits(config);
+            const hot_cache_ask = resolvedPrefixCacheMem();
+            const share_only = resolvePrefillChunk(config, kv_bits, contextCeiling(), config.resident_bill, 0, hot_cache_ask);
             if (share_only > config.pinned_prefill_chunk) {
                 log.info("[prefill] chunk {d} (ctx bar: the --ctx-size KV bill; share-only would allow {d})\n", .{ config.pinned_prefill_chunk, share_only });
             }
         }
-        // Say it once per model, wherever the model was pinned from (startup
-        // primary or on-demand load) — a narrowed prefill otherwise reads as an
+        // Say it once per model, wherever the model was pinned from: a narrowed prefill otherwise reads as an
         // unexplained slowdown.
         if (config.pinned_prefill_chunk < generate_mod.prefillCli().override and
             !generate_mod.prefillCli().explicit)
@@ -635,7 +632,6 @@ test "the SSD-first budget bills the FLOOR reserve, at the deployed pack's live 
     const orig_ctx = http_server.serverState().server_config.max_context_size;
     defer http_server.serverState().server_config.max_context_size = orig_ctx;
     http_server.serverState().server_config.max_context_size = 0;
-    cfg.pinned_context = 0;
     per_request_chunk_override = true;
     defer per_request_chunk_override = null;
     const orig_explicit = generate_mod.prefillCli().explicit;
@@ -717,7 +713,6 @@ test "SSD-first is gated on a DISK TIER: with --prefix-cache-disk off, qwen4_exp
     const orig_ctx = http_server.serverState().server_config.max_context_size;
     defer http_server.serverState().server_config.max_context_size = orig_ctx;
     http_server.serverState().server_config.max_context_size = 1_048_576; // explicit: no auto-sizing in the way
-    cfg.pinned_context = 0;
     const ask: u64 = 4 * 1024 * 1024 * 1024;
 
     http_server.launch().prefix_cache_disk_bytes = 0;
@@ -739,7 +734,7 @@ test "an auto boot advertises the session the SSD-first budget floor was billed 
     const qsa_fused_off = qsaScoreFusedOffGuard();
     defer qsa_fused_off.deinit();
     // The load-time bill and the pinned context must be one session: the SSD arm billed with
-    // `cache_reserve = 0` while `pinAutoContext` sized against `CTX_SIZING_CACHE_RESERVE`, so
+    // `cache_reserve = 0` while the context sizer used `CTX_SIZING_CACHE_RESERVE`, so
     // the floor held RAM for a larger session than the one advertised.
     const t = std.testing;
     var cfg = qwen4RequestTestConfig();
@@ -751,7 +746,6 @@ test "an auto boot advertises the session the SSD-first budget floor was billed 
     const original = http_server.serverState().server_config.max_context_size;
     defer http_server.serverState().server_config.max_context_size = original;
     http_server.serverState().server_config.max_context_size = 0;
-    cfg.pinned_context = 0;
 
     const chunk: u32 = @intCast(generate_mod.effectivePrefillChunk(
         cfg.prefillScoreHeadDim(),
@@ -852,7 +846,6 @@ test "an explicit --ctx-size boot never consults the session reserve" {
     defer http_server.serverState().server_config.max_context_size = original;
 
     http_server.serverState().server_config.max_context_size = 262_144;
-    cfg.pinned_context = 0;
     for ([_]u64{ 0, 40_000 * MiB, 109_395 * MiB, 900_000 * MiB }) |ceiling| {
         for ([_]u64{ 0, 69_827 * MiB }) |active| {
             for ([_]u32{ 512, 1024, 4096, 8192 }) |chunk| {
@@ -868,7 +861,8 @@ test "an explicit --ctx-size boot never consults the session reserve" {
     }
 
     http_server.serverState().server_config.max_context_size = 0;
-    cfg.pinned_context = 131_072;
+    var record: @import("../../../sdk/config/served_context.zig").ServedContext = .{ .tokens = 131_072, .state = .decided };
+    cfg.served = &record;
     try t.expectEqual(@as(u32, 131_072), ssdFirstSessionTokensNow(&cfg, kv_bits, 109_395 * MiB, 69_827 * MiB, 4096));
 }
 

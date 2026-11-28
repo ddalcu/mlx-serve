@@ -105,9 +105,7 @@ var ds4_dspark: bool = false;
 // lossy int8/fp16). File-level like ds4_dspark so the headless serve path
 // reads the same flag (the runHeadlessServe flag-eater class).
 var ane_prefill: bool = false;
-// `--ane`: serve dense qwen3_5 and Qwen3 MLX packs on the Neural Engine; `--ane-slots`: requests each such
-// model runs at once. File-level for the same reason.
-var ane_serve: bool = false;
+// `--ane-slots`: requests each model on the Neural Engine runs at once (`--ane` is `server_mod.launch().ane`).
 var ane_slots: u32 = 1;
 // Pre-fault weights and pre-compile kernels at load: on by default, `--no-warmup-eager` opts out (minimal-footprint
 // deployments). `--warmup-full`: a build's first load of a model serves its whole warm plan before it reports ready.
@@ -970,7 +968,7 @@ pub fn main(init: std.process.Init) !void {
             // are named [ane] log lines at load.
             ane_prefill = true;
         } else if (std.mem.eql(u8, args[i], "--ane")) {
-            ane_serve = true;
+            server_mod.launch().ane = true;
         } else if (std.mem.eql(u8, args[i], "--ane-slots") and i + 1 < args.len) {
             i += 1;
             ane_slots = ane_lm.parseSlots(args[i]) catch {
@@ -1919,7 +1917,7 @@ fn withLaunchFlags(base: LoadParams, spec: SpecLoadFlags, kv: KVQuantConfig) Loa
     p.launch_warmup_eager = warmup_eager;
     p.warmup_full = warmup_full;
     p.ane_prefill = ane_prefill;
-    p.ane = ane_serve;
+    p.ane = server_mod.launch().ane;
     p.ane_slots = ane_slots;
     p.ane_resolvers = true;
     p.ds4_mtp = ds4_mtp;

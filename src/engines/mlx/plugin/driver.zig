@@ -18,6 +18,7 @@ const lmHeadMxfp8On = @import("../../../sdk/quant/mxfp8.zig").lmHeadMxfp8On;
 const quantizeHeadMxfp8 = @import("../../../sdk/quant/mxfp8.zig").quantizeHeadMxfp8;
 const floatDtypeTable = @import("../load/weights.zig").floatDtypeTable;
 const plugin_config = @import("config.zig");
+const owner = @import("../../../host/registry/served_context.zig");
 const Resident = @import("../../../sdk/weights/resident.zig").Resident;
 const mtp_nax_profile = @import("../spec/mtp_nax_profile.zig");
 const firstRowExactMiss = @import("../../../sdk/quant/ternary.zig").firstRowExactMiss;
@@ -146,7 +147,7 @@ pub fn loadSettings(buf: []u8, config: *const ModelConfig) []const u8 {
             .rows => |n| w.print("\"stream_experts\":{d}", .{n}) catch unreachable,
         }
     }
-    const ctx = @import("../../../host/http/server.zig").manualContext(config);
+    const ctx = @import("../admission/context.zig").manualServed(config);
     if (ctx > 0) w.print("{s}\"ctx_size\":{d}", .{ if (w.end > 1) "," else "", ctx }) catch unreachable;
     if (config.caps().owns_decode_state and config.caps().streamed_weights) {
         const kv = @import("../../../host/http/server.zig").configuredKvQuantFor(config);
@@ -154,6 +155,13 @@ pub fn loadSettings(buf: []u8, config: *const ModelConfig) []const u8 {
     }
     w.writeByte('}') catch unreachable;
     return w.buffered();
+}
+
+/// What `LoadCtx` asks the plugin to serve: the record's number and how (`served_context.askOf`); auto with no bound
+/// for a config no owner decided.
+fn servedAsk(config: *const ModelConfig) struct { tokens: u64, ask: abi.ContextAsk } {
+    const r = config.served orelse return .{ .tokens = 0, .ask = .auto };
+    return .{ .tokens = r.tokens, .ask = @enumFromInt(@intFromEnum(owner.askOf(r))) };
 }
 
 /// The lossy `lm_head_mxfp8` setting: an untied bf16 head (`<prefix>.lm_head.weight`, else a root `lm_head.weight`)
@@ -1067,6 +1075,8 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     const fit_key: ?[]u8 = if (b.parsed.caps.streamed_weights) @import("fit_key.zig").hostKey(a, io, fs.root, config, &dir) catch null else null;
     defer if (fit_key) |k| a.free(k);
     const grow = streamGrowAt(config, @import("../admission/context.zig").getEffectiveContextLength(config), growthStart(&dir, ceiling, fit_key));
+    const ask = servedAsk(config);
+    var grant: abi.ContextGrant = .{};
     const m = b.table.load(&.{
         .model_dir = abi.Str.of(model_dir),
         .dir = &dir,
@@ -1085,6 +1095,9 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
         .pair_remote = if (config.dist_dsv41) |p| .{ .first = @intCast(p.lo), .count = @intCast(p.hi - p.lo) } else .{},
         .tp_rank = if (config.dist_shard) |sh| sh.rank else 0,
         .tp_size = if (config.dist_shard) |sh| sh.size else 0,
+        .served_context = ask.tokens,
+        .served_ask = ask.ask,
+        .grant = &grant,
     }, &why) orelse {
         if (why.code == .too_large) {
             log.warn("[plugin] {s}: load refused: {s}\n", .{ b.table.name.slice(), why.why.slice() });
@@ -1094,6 +1107,14 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
         return if (std.mem.eql(u8, why.why.slice(), "MissingWeight")) error.MissingWeight else error.PluginLoadFailed;
     };
     errdefer b.table.unload(m);
+    if (config.served) |r| {
+        // The context the load serves is the owner's to confirm, before anything is built on it.
+        r.* = owner.confirm(r.*, if (b.parsed.caps.served_context) std.math.cast(u32, grant.granted) orelse std.math.maxInt(u32) else 0, grant.why.slice());
+        if (r.state == .unservable) {
+            owner.logDecided(b.table.name.slice(), r);
+            return error.ContextUnservable;
+        }
+    }
     var xfm = try moduleShell(a, config.*, s);
     errdefer xfm.deinit();
     xfm.cache.deinit();
@@ -1399,7 +1420,8 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
     if (!v.isOk()) {
         freeOut(&out, captured[0..ids.len]);
         log.err("[plugin] {s}: forward failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
-        return error.PluginForwardFailed;
+        // A prompt past what the model serves is the request's to fix: the host answers it as the overflow 400.
+        return if (v.code == .too_large) error.PromptPastServedContext else error.PluginForwardFailed;
     }
     // A `.kv_step` slot advances it too, as the legacy layered forward did: MiMo's MTP rollback truncates from it.
     ctx.moe_seq_offset.* += rows;
