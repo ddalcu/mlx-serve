@@ -281,6 +281,8 @@ test {
     _ = @import("engines/mlx/cache/ssd/writer.zig");
     _ = @import("host/registry/discovery.zig");
     _ = @import("host/registry/stub_cache.zig");
+    _ = @import("host/registry/served_context.zig");
+    _ = @import("host/registry/served_stub.zig");
     _ = @import("host/registry/pack_dir.zig");
     _ = @import("sdk/quant/gguf/engine_pick.zig");
     _ = @import("host/registry/registry.zig");

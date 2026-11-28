@@ -56,6 +56,8 @@ const preflightVerdict = @import("runtime/preflight.zig").preflightVerdict;
 const mlxActiveBytes = @import("runtime/preflight.zig").mlxActiveBytes;
 const loadRequirementBytes = @import("runtime/preflight.zig").loadRequirementBytes;
 const scheduler_mod = @import("scheduler.zig");
+const served_context = @import("../../host/registry/served_context.zig");
+const context_mod = @import("admission/context.zig");
 
 /// Phase A1 → Plan 05: do the full model load on the inference thread.
 /// mlx ops here bind to this thread's GPU stream from t0; subsequent
@@ -96,6 +98,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         const scanned = try residentModelDiskBytes(sch.allocator, sch.io, params.model_dir, params.config);
         break :blk residentGateBytes(scanned, params.entry.bytes_on_disk, true).?;
     };
+    try decideServedContext(params, model_bytes, ane_declined or (params.gguf == null and engines_served.aneWanted(params.config, params.ane)));
 
     // GPU-memory pre-flight (MLX path). A Metal OOM during weight load / warmup
     // is thrown by MLX as a C++ exception that can't be caught across the C ABI,
@@ -198,6 +201,8 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     else
         try Transformer.init(sch.io, sch.allocator, params.config.*);
     errdefer xfm_ptr.deinit();
+
+    served_context.logDecided(params.entry.id, &params.entry.served);
 
     // Reserved-token suppression mask (never sample `<|fim_hole|>`-class
     // specials): derived per model from tokenizer + template + eos.
@@ -683,8 +688,8 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
 
     // ANE prefill-MLP offload (`--ane-prefill`, perf-plan-aug-17 P5): built
     // HERE because the mlx dequant must run on the inference thread (sole
-    // MLX caller), with the chunk width resolved through the server's own
-    // pin (idempotent — the later pinAutoContext keeps this value), so the
+    // MLX caller), with the chunk width resolved through the load's own
+    // pin (idempotent: frozen before the served context was decided), so the
     // compiled fixed-shape tile matches the width the forward will run.
     if (params.ane_prefill) {
         const ane_force: ?[]const u8 = env.span(.MLX_SERVE_ANE_FORCE);
@@ -969,6 +974,26 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     sch.registry.mutex.unlock(sch.io);
     warm_requests.owe(sch, entry, warm_marker, verify_rows, chat);
     publishHotCacheResidency(sch);
+}
+
+/// The served context of an MLX load, before the plugin opens: from static inputs (the model's own resident bill
+/// under the context ceiling), the remembered record when the key holds. A streamed bank's is its grant at load.
+/// `declined`: the Neural Engine was wanted and the GPU serves it instead.
+fn decideServedContext(params: anytype, model_bytes: u64, declined: bool) !void {
+    const config = params.config;
+    config.resident_bill = committedTextBytes(model_bytes, config);
+    const bank = config.caps().streamed_weights;
+    var in = context_mod.unrecordedInputs(config, context_mod.staticMemoryLimit(config));
+    in.runtime_limit = if (bank) null else 0;
+    in.runtime = if (bank) .mlx_bank else .mlx;
+    in.declined = declined;
+    in.key = served_context.keyOf(params.entry.path, config.settings_key, served_context.launchNow());
+    params.entry.served = served_context.begin(&params.entry.served, in);
+    config.served = &params.entry.served;
+    if (params.entry.served.state == .unservable) {
+        served_context.logDecided(params.entry.id, &params.entry.served);
+        return error.ContextUnservable;
+    }
 }
 
 /// A module tier borrows its loaded transformer and keeps its compatibility identity in its own root.

@@ -163,6 +163,12 @@ pub fn staticGpuMemoryCeiling() u64 {
     return getGpuWorkingSetLimit();
 }
 
+/// The ceiling a served context is decided under: the static ceiling less the OS reserve. Never a live reading, so
+/// the number holds across reloads and beside other apps; the request-time memory guard handles pressure.
+pub fn contextCeiling() u64 {
+    return staticGpuMemoryCeiling() -| metrics.osReserveBytes(metrics.getTotalMemBytes(), mlx.weightsInDeviceMemory());
+}
+
 /// Diagnostic: `MLX_SERVE_GPU_CEILING_MB=N` stands in for the working-set limit in every bill
 /// (absent or 0 = the machine's). It bounds the guards' arithmetic, not what Metal will grant.
 pub fn applyGpuCeilingEnv() void {

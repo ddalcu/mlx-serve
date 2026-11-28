@@ -83,12 +83,4 @@ pub fn unloadResident(self: *LoadedModel) void {
     if (self.bytes_resident > 0) registry.generations().last_unload.record(registry.monotonicMs(), self.bytes_resident);
     self.bytes_resident = 0;
     self.bytes_live = 0;
-    // The prefill-chunk pin was resolved from LIVE memory at load, so it
-    // can be stale-narrow (pinned while a since-evicted model was
-    // resident). Widening a RESIDENT model's pin would let a prefill run
-    // wider than a bill the guard already issued, so the re-resolve rides
-    // the reload: clear it here and the next load's `server.pinPrefillChunk`
-    // re-pins from then-current memory. `pinned_context` stays — clients
-    // budget against it for the whole session.
-    if (self.config) |c| c.pinned_prefill_chunk = 0;
 }
