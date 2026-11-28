@@ -331,6 +331,14 @@ pub const Cache = struct {
         return self.settings.ctxSize(self.settings.keyOf(model));
     }
 
+    /// `model_path`'s whole entry, as a load reads it (`lookupPack`), from the kept file; the caller owns it.
+    pub fn overrideFor(self: *Cache, io: std.Io, alloc: std.mem.Allocator, model_path: []const u8) Override {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.refresh(io);
+        return lookupPack(&self.settings, alloc, io, model_path);
+    }
+
     /// The generation rules of `model`'s entry; null reads the whole file as one
     /// profile (`generation-settings.json`). Read per request, so an edit applies to the next one.
     pub fn generationDefaults(self: *Cache, io: std.Io, model: ?ModelPath) generation.Profile {
