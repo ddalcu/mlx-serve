@@ -68,7 +68,7 @@ pub fn clearHost(raw: ?*const anyopaque) void {
 /// The SDK's fp4 and fp8 decodes under the packed expert kernels' chunk reader.
 pub const bank_header = moe_fp4.NV_SCALE ++ moe_fp4.DOT16 ++ mxfp8.HEADER ++ kernelSource("plugins/inkling2/kernels/bank_header.metal");
 /// `relsplit_lanes.metal`'s matrix element: half, and float where the stream is float32 (its read is then the chain's sums).
-const lanes_header = "template <typename T> struct msv_ink2_el { typedef half type; };\ntemplate <> struct msv_ink2_el<float> { typedef float type; };\n" ++
+pub const lanes_header = "template <typename T> struct msv_ink2_el { typedef half type; };\ntemplate <> struct msv_ink2_el<float> { typedef float type; };\n" ++
     \\template <int BITS, int GS, typename T, typename E, typename ST>
     \\inline void msv_ink2_dequant8(const device uint* q, const device ST* sc, const device ST* bi, int row, int col, int64_t qstep, int64_t sstep, thread vec<E, 4>& lo, thread vec<E, 4>& hi) {
     \\    const float s = float(sc[row * sstep + col / GS]);

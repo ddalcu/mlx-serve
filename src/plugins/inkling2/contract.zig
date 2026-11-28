@@ -1815,6 +1815,20 @@ const relsplit_nax_launch = metal.Launch{
     .min_gen = 17,
 };
 
+const relsplit_lanes_launch = metal.Launch{
+    .name = "msv_inkling2_relsplit_lanes",
+    .inputs = relsplit_nax_launch.inputs,
+    .outputs = relsplit_nax_launch.outputs,
+    .source = source("plugins/inkling2/kernels/relsplit_lanes.metal"),
+    .header = kernels.lanes_header,
+    .contiguous = false,
+    // Ks [D x 24] and Vs [16 x (D + 8)] at the float element.
+    .tg_bytes = (SD * 24 + 16 * (SD + 8)) * 4,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+/// `RelSplitNax`'s read on a GPU without NAX (`relsplit_lanes.metal`, 16-key tiles): same shapes, same reference.
 /// Single-split (`DIRECT=1`) NAX verify read over dense (`bits == 0`, up to 4 lanes) or affine-quantized (`bits == 4|8`,
 /// up to 2 lanes) cached KV and dense own keys: rows = verify rows L (2..16), n = lanes, k = cached keys per lane.
 const RelSplitNax = struct {
@@ -1824,6 +1838,7 @@ const RelSplitNax = struct {
     bits: u32,
     gs: usize,
     window: usize,
+    lanes: bool = false,
     shape: Shape = undefined,
     q: []f64 = &.{},
     kb: []f64 = &.{},
@@ -1848,9 +1863,20 @@ const RelSplitNax = struct {
         return .{ .rig = metal.Rig.init(a), .arena = .init(a), .bits = bits, .gs = gs, .window = window };
     }
 
+    fn initLanes(a: std.mem.Allocator, bits: u32, gs: usize, window: usize) Self {
+        var s = init(a, bits, gs, window);
+        s.lanes = true;
+        s.launch = &relsplit_lanes_launch;
+        return s;
+    }
+
     pub fn deinit(self: *Self) void {
         self.rig.deinit();
         self.arena.deinit();
+    }
+
+    fn tile(self: *const Self) usize {
+        return if (self.lanes) 16 else NAX_BK;
     }
 
     pub fn geometry(self: *const Self, shape: Shape) ?metal.Geometry {
@@ -1884,12 +1910,14 @@ const RelSplitNax = struct {
         g.int("TREE", @as(c_int, 0));
         g.int("BITS", @as(c_int, @intCast(self.bits)));
         g.int("GS", @as(c_int, @intCast(self.gs)));
+        if (self.lanes) g.int("NR", @as(c_int, if (shape.rows > 8) 2 else 1));
         return g;
     }
 
     pub fn prepare(self: *Self, shape: Shape, fill: spec.Fill, seed: u64) !bool {
         if (self.geometry(shape) == null) return false;
-        if (!@import("../../mlx/device.zig").naxAvailable()) return error.NaxOnly;
+        // The wrapper reads on the tensor unit where there is one, so the lanes kernel is proven only off it.
+        if (@import("../../mlx/device.zig").naxAvailable() == self.lanes) return error.NaxOnly;
         self.shape = shape;
         _ = self.arena.reset(.retain_capacity);
         const a = self.arena.allocator();
@@ -2011,9 +2039,10 @@ const RelSplitNax = struct {
         const cached = self.shape.k;
         const total = cached + l;
         const li = nl * l;
-        const keys = try a.alloc(attn.Key, total + NAX_BK);
+        const bk = self.tile();
+        const keys = try a.alloc(attn.Key, total + bk);
         defer a.free(keys);
-        const ends = try a.alloc(usize, total / NAX_BK + 4);
+        const ends = try a.alloc(usize, total / bk + 4);
         defer a.free(ends);
         const terms = try a.alloc(f64, SD);
         defer a.free(terms);
@@ -2040,8 +2069,8 @@ const RelSplitNax = struct {
             var n: usize = 0;
             var nb: usize = 0;
             var t0: usize = 0;
-            while (t0 < cached) : (t0 += NAX_BK) {
-                for (t0..@min(t0 + NAX_BK, cached)) |j| {
+            while (t0 < cached) : (t0 += bk) {
+                for (t0..@min(t0 + bk, cached)) |j| {
                     const kr = if (self.bits == 0) self.kd[z][(kv * cached + j) * SD ..][0..SD] else blk: {
                         const dst = kbuf[j * SD ..][0..SD];
                         for (dst, self.kq[z].w[(kv * cached + j) * SD ..][0..SD]) |*d_, s_| d_.* = spec.roundTo(.bf16, s_);
@@ -2068,8 +2097,8 @@ const RelSplitNax = struct {
                 nb += 1;
             }
             var o0: usize = 0;
-            while (o0 < l) : (o0 += NAX_BK) {
-                for (o0..@min(o0 + NAX_BK, l)) |j| {
+            while (o0 < l) : (o0 += bk) {
+                for (o0..@min(o0 + bk, l)) |j| {
                     const col = cached + j;
                     const vrow = self.vb[(kv * li + z * l + j) * SD ..][0..SD];
                     if (col > at or (self.window > 0 and at - col >= self.window)) {
@@ -2135,9 +2164,13 @@ const RelSplitNax = struct {
         L.rel_proj = try g.astype(try g.fromSlice(f32, eye, &.{ R, R }), .bfloat16);
         var offsets: [kernels.nax_lanes]c_int = undefined;
         for (0..nl) |z| offsets[z] = @intCast(self.shape.k);
-        const out = if (self.bits == 0)
-            (try kernels.splitReadNaxLanesTree(&g, &L, &cfg, x[0], x[15], x[16], x[1 .. 1 + nl], x[5 .. 5 + nl], .{ x[13], x[14] }, offsets[0..nl], x[17], @intCast(self.shape.rows), null)) orelse return error.TestUnexpectedResult
-        else blk: {
+        const out = if (self.bits == 0) blk: {
+            const rows: c_int = @intCast(self.shape.rows);
+            break :blk (if (self.lanes)
+                try kernels.splitReadLanesM4(&g, &L, &cfg, x[0], x[15], x[16], x[1 .. 1 + nl], x[5 .. 5 + nl], .{ x[13], x[14] }, offsets[0..nl], x[17], rows, null)
+            else
+                try kernels.splitReadNaxLanesTree(&g, &L, &cfg, x[0], x[15], x[16], x[1 .. 1 + nl], x[5 .. 5 + nl], .{ x[13], x[14] }, offsets[0..nl], x[17], rows, null)) orelse return error.TestUnexpectedResult;
+        } else blk: {
             var views: [kernels.nax_quant_lanes]abi.KvView = undefined;
             for (0..nl) |z| views[z] = .{
                 .bits = @intCast(self.bits),
@@ -4344,6 +4377,26 @@ pub fn register(set: *kc.Set) !void {
             .served = if (c[0] == 0) &dense_served else &qkv_served,
         }, null);
     }
+    // The same reads off NAX (`relsplit_lanes.metal`).
+    inline for (.{
+        .{ 0, 1, 1024, "dense, sliding 1024" },
+        .{ 0, 1, 0, "dense, global" },
+        .{ 4, 64, 1024, "4-bit g64, sliding 1024" },
+        .{ 4, 64, 0, "4-bit g64, global" },
+        .{ 8, 64, 0, "8-bit g64, global" },
+        .{ 4, 32, 0, "4-bit g32, global" },
+        .{ 8, 128, 0, "8-bit g128, global" },
+    }) |c| {
+        try set.add(RelSplitNax, .initLanes(set.a, c[0], c[1], c[2]), .{
+            .name = "inkling2 relsplit_lanes bf16 (" ++ c[3] ++ ")",
+            .accum = .none,
+            .depth = host.depthOne,
+            .out = .bf16,
+            .nan = .{ .stated = "a planted NaN or infinity reaches every row whose key tiles hold it, a masked key's value at weight 0 included" },
+            .tiles = .{ .{}, .{}, .{ .size = 16, .min = 8 } },
+            .served = if (c[0] == 0) &dense_served else &qkv_served,
+        }, null);
+    }
     try vision_contract.register(set);
 }
 
@@ -4407,7 +4460,11 @@ test "kernel contract inkling2: each declared launch is the shipped wrapper's, b
     }
     var qend = end;
     while (qend < set.kernels.items.len and std.mem.startsWith(u8, set.kernels.items[qend].spec.name, "inkling2 relsplit_nax")) qend += 1;
-    if (@import("../../mlx/device.zig").naxAvailable()) for (set.kernels.items[end..qend]) |k| {
+    var lend = qend;
+    while (lend < set.kernels.items.len and std.mem.startsWith(u8, set.kernels.items[lend].spec.name, "inkling2 relsplit_lanes")) lend += 1;
+    // Each family's wrapper dispatches only on its own GPU: the tensor-unit reads on NAX, the lanes reads off it.
+    const read_here = if (@import("../../mlx/device.zig").naxAvailable()) set.kernels.items[end..qend] else set.kernels.items[qend..lend];
+    for (read_here) |k| {
         const p: *RelSplitNax = @ptrCast(@alignCast(k.ctx));
         for (k.spec.served) |shape| {
             try std.testing.expect(try p.prepare(shape, .random, 7));
@@ -4416,8 +4473,8 @@ test "kernel contract inkling2: each declared launch is the shipped wrapper's, b
             defer a.free(ours);
             try std.testing.expectEqualSlices(u8, try p.wrapper(), ours);
         }
-    };
-    try vision_contract.checkWrappers(a, set.kernels.items[qend..]);
+    }
+    try vision_contract.checkWrappers(a, set.kernels.items[lend..]);
 }
 
 // Bar: gates 1-4 on this area alone (the registry's sharded test runs them with every other area).
