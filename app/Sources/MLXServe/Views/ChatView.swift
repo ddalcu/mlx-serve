@@ -4057,6 +4057,12 @@ struct ChatDetailView: View {
         let pdfText = consumePendingDocsAsText()
         guard !text.isEmpty || attachedImages != nil || attachedVideos != nil || attachedAudio != nil || !pdfText.isEmpty,
               composerState != .generatingHere, canAnswer else { return }
+        // What this message goes out with is what the next new chat starts
+        // with. An agent's chat sets its own switches, so it is not recorded.
+        if session?.agentId == nil {
+            NewChatToggles(tools: isAgentMode, thinking: enableThinking,
+                           reasoningEffort: reasoningEffort, mcp: mcpMode).record()
+        }
         inputText = ""
         if !pdfText.isEmpty {
             text = text.isEmpty ? pdfText : pdfText + "\n\n" + text
