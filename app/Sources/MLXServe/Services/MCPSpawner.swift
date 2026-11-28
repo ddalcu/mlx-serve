@@ -144,6 +144,25 @@ struct GuestMCPSpawner: MCPSpawner {
         self.prebakedOnly = prebakedOnly
     }
 
+    /// Host paths in server args (the Filesystem root) don't exist in the guest:
+    /// the shared workspace and folders inside it become `/workspace/...`.
+    static func guestArgs(_ args: [String], sharedRoot: String) -> [String] {
+        args.map { arg in
+            guard arg.hasPrefix("/") || arg.hasPrefix("~/") else { return arg }
+            let host = NSString(string: arg).expandingTildeInPath
+            let mapped = AgentSandbox.guestPath(hostPath: host, sharedRoot: sharedRoot)
+            return mapped.mapped ? mapped.path : arg
+        }
+    }
+
+    /// A command that names a file on the Mac (venv, node_modules bin, app
+    /// bundle) can never start in the Linux guest.
+    static func isHostPath(_ command: String) -> Bool {
+        let hostPrefixes = ["/Users/", "/Applications/", "/Volumes/", "/opt/homebrew/",
+                            "/Library/", "/System/", "/private/", "~/"]
+        return hostPrefixes.contains { command.hasPrefix($0) }
+    }
+
     func commandExists(_ command: String) async -> Bool {
         let safe = command.replacingOccurrences(of: "'", with: "'\"'\"'")
         return await AgentSandbox.shared.guestCommandSucceeds("command -v '\(safe)' >/dev/null 2>&1")
@@ -157,7 +176,8 @@ struct GuestMCPSpawner: MCPSpawner {
             // Stale DMG guest image without the baked bin — keep the old npx path.
             invocation = (command, args)
         }
-        let line = MCPCommandLine.shellEscape(command: invocation.command, args: invocation.args)
+        let guestArgs = Self.guestArgs(invocation.args, sharedRoot: AgentSandbox.fallbackSharedRoot())
+        let line = MCPCommandLine.shellEscape(command: invocation.command, args: guestArgs)
         let bridge = try await AgentSandbox.shared.openMCPBridge(command: line, hostCwd: cwd, env: env)
         return MCPStdio(input: bridge.transportDescriptor,
                         output: bridge.transportDescriptor,

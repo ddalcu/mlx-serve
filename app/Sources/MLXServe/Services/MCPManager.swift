@@ -384,6 +384,9 @@ final class MCPManager: ObservableObject, MCPToolRouting {
         // Pre-flight: confirm the command exists WHERE IT WILL RUN. Cheaper and clearer than letting
         // the shell fail with `command not found` and waiting 30s for the MCP handshake to time out.
         let exists = await spawner.commandExists(command)
+        if !exists, spawner is GuestMCPSpawner, GuestMCPSpawner.isHostPath(command) {
+            throw MCPSpawnError.hostPathInSandbox(command: command)
+        }
         if !exists {
             throw MCPSpawnError.commandNotFound(command: command, hint: Self.installHint(for: command))
         }
@@ -664,6 +667,8 @@ enum MCPManagerError: Error, LocalizedError {
 /// UI can render an actionable hint (install Node, start Docker, etc.) instead of a wall of text.
 enum MCPSpawnError: LocalizedError {
     case commandNotFound(command: String, hint: String)
+    /// Sandbox on, but the command is a path on the Mac.
+    case hostPathInSandbox(command: String)
     case serverExitedEarly(status: Int32, stderr: String)
     case serverFailedToList(detail: String)
     case httpConnectFailed(url: String, detail: String)
@@ -676,6 +681,8 @@ enum MCPSpawnError: LocalizedError {
         switch self {
         case .commandNotFound(let command, let hint):
             return "'\(command)' not found on PATH. \(hint)"
+        case .hostPathInSandbox(let command):
+            return "'\(command)' is a path on your Mac, but the Agent Sandbox is on, so MCP servers run inside the Linux sandbox where it doesn't exist. Turn off Settings → Agent Sandbox to run this server on your Mac, or use an HTTP MCP server (\"url\" entry in mcp.json)."
         case .notPrebaked(let command):
             return "This build runs MCP servers from the bundled sandbox image; '\(command)' isn't in it. Use a server from the marketplace (Filesystem, GitHub) or an HTTP MCP server (\"url\" entry in mcp.json)."
         case .serverExitedEarly(let status, let stderr):

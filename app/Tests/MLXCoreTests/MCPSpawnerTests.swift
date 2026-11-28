@@ -416,3 +416,22 @@ final class MCPGuestBridgeInteropTests: XCTestCase {
         XCTAssertEqual(String(decoding: tail, as: UTF8.self), "done\n")
     }
 }
+
+final class GuestMCPArgTranslationTests: XCTestCase {
+
+    func testWorkspacePathsMapIntoTheGuestAndOthersPassThrough() {
+        let root = "/Users/me/.mlx-serve/workspace"
+        let args = ["-y", "@modelcontextprotocol/server-filesystem", root, root + "/notes",
+                    "/Users/me/elsewhere", root + "2"]
+        XCTAssertEqual(GuestMCPSpawner.guestArgs(args, sharedRoot: root),
+                       ["-y", "@modelcontextprotocol/server-filesystem", "/workspace", "/workspace/notes",
+                        "/Users/me/elsewhere", root + "2"])
+    }
+
+    func testMacPathsAreRecognisedAsHostOnly() {
+        XCTAssertTrue(GuestMCPSpawner.isHostPath("/Users/me/mcp/.venv/bin/python"))
+        XCTAssertTrue(GuestMCPSpawner.isHostPath("/Applications/X.app/Contents/Resources/cli/x"))
+        XCTAssertFalse(GuestMCPSpawner.isHostPath("npx"))
+        XCTAssertFalse(GuestMCPSpawner.isHostPath("/usr/bin/python3"))
+    }
+}
