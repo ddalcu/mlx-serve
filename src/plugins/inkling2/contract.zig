@@ -5561,7 +5561,7 @@ test "kernel contract inkling2: gates 1-4 pass" {
     var t: kc.gates.Tally = .{};
     try kc.gates.runAll(a, set.kernels.items, 0xc0de, &t);
     try std.testing.expectEqual(@as(usize, 0), t.problems());
-    // Off NAX the tensor-unit reads skip; every planted control went red.
+    // Off NAX the tensor-unit reads skip; every planted control must be caught.
     try std.testing.expectEqual(set.kernels.items.len, t.passed + t.skipped + t.caught);
 }
 

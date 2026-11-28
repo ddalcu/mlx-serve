@@ -7,8 +7,7 @@
 //! against a mass, a heap of path scores) is given inputs whose every such choice clears the device's error by `TOL`:
 //! `prepare` picks the laws, seeds or lattice until it does, so the float64 reference's choice is the device's.
 //! Each kernel has one planted control (a wrong tie, an off-by-one, a dropped tap, shard or rank) that gate 3 must
-//! catch. No offline M1/M2 compile has been run for these launches yet (`kernel contract offline`): each records its
-//! own launch's width as `m1`/`m2`, the least its pipeline must take.
+//! catch. Each records its own launch's width as `m1`/`m2`, the least its pipeline must take.
 
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");

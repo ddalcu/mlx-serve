@@ -604,7 +604,6 @@ fn composition() [32]u8 {
     return acc;
 }
 
-/// `fmt` of `args` in `buf`, zero-terminated.
 fn printZ(buf: []u8, comptime fmt: []const u8, args: anytype) ![:0]u8 {
     const n = (try std.fmt.bufPrint(buf[0 .. buf.len - 1], fmt, args)).len;
     buf[n] = 0;

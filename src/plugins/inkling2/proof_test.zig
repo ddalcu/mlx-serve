@@ -46,7 +46,7 @@ fn expectRows(ours: []const f32, ref: []const f32) !void {
     try testing.expect(cmp.min_cos > 0.999 and misses == 0);
 }
 
-/// `MLX_SERVE_INKLING2_TRUNK_Q8` for a load: the proofs were written against the dense trunk, and on the random fixture
+/// `MLX_SERVE_INKLING2_TRUNK_Q8` for a load: the proofs hold the dense trunk: on the random fixture
 /// an 8-bit rounding flips expert picks, so only TRUNK_Q8's own tests load it at 8 bits.
 fn trunkQ8(on: bool) @import("../../env.zig").Override(.MLX_SERVE_INKLING2_TRUNK_Q8) {
     return @import("../../env.zig").override(.MLX_SERVE_INKLING2_TRUNK_Q8, if (on) "1" else "0");
@@ -392,7 +392,7 @@ const Release = struct {
     m: *plugin.Loaded,
     s: mlx.mlx_stream,
 
-    /// The release with its dense trunk, as the round tests were written against.
+    /// The release with its dense trunk.
     fn open(a: std.mem.Allocator, pack_dir: []const u8) !Release {
         return openWith(a, pack_dir, false);
     }
@@ -4907,7 +4907,7 @@ test "inkling2 release: a last-row prompt serves the all-rows forward's last row
     for ([_]u32{ 65, 300 }, 0..) |n, i| try expectSameLastRow(n, try releaseLastRows(a, &rel, n, @intCast(40 + 2 * i)));
 }
 
-// Bar: on the release, its 8-bit head (`TRUNK_Q8`, the default): a last-row prompt of 4100 rows serves the all-rows
+// Bar: on the release, its 8-bit head (`TRUNK_Q8=1`): a last-row prompt of 4100 rows serves the all-rows
 // forward's last row, bit for bit (the SDK runs a head that wide as a dequantized dense matmul).
 test "inkling2 release: a last-row prompt serves the all-rows forward's last row, bit for bit (8-bit head, 4100 rows)" {
     const env = @import("../../env.zig");
