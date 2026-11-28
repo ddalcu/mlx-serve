@@ -568,6 +568,9 @@ pub const ModelConfig = struct {
     /// `generate.effectivePrefillChunk` all read THIS field, so the bill and the
     /// forward can never disagree. Explicit `--prefill-chunk` still wins.
     pinned_prefill_chunk: u32 = 0,
+    /// The weights' committed bytes, set at load from the pack (`committedTextBytes`): the resident term a
+    /// `repeatable_prefill` model's chunk pin reads in place of live memory.
+    resident_bytes: u64 = 0,
 
     // Stop tokens (populated from config.json)
     eos_token_ids: [8]u32 = @splat(0),
@@ -1341,6 +1344,11 @@ pub const ModelConfig = struct {
     /// measured on qwen4_exp only, so they are opt-in by arch. Never hand-roll it at a site.
     pub fn longCtxGated(self: *const ModelConfig) bool {
         return self.caps().long_ctx;
+    }
+
+    /// `Caps.repeatable_prefill`: the chunk pin reads R, and a repeatable prompt waits, then is refused, at that width.
+    pub fn repeatablePrefill(self: *const ModelConfig) bool {
+        return self.caps().repeatable_prefill;
     }
 
     /// The keys a batched tick reads per slot: past the gather floor, QSA's indexer budget and its open block.

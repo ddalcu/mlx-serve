@@ -97,6 +97,8 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         const scanned = try residentModelDiskBytes(sch.allocator, sch.io, params.model_dir, params.config);
         break :blk residentGateBytes(scanned, params.entry.bytes_on_disk, true).?;
     };
+    // The pack's term in a `repeatable_prefill` model's chunk pin, set before anything pins it.
+    params.config.resident_bytes = committedTextBytes(model_bytes, params.config) + pleTableBill(sch.io, params.config);
 
     // GPU-memory pre-flight (MLX path). A Metal OOM during weight load / warmup
     // is thrown by MLX as a C++ exception that can't be caught across the C ABI,

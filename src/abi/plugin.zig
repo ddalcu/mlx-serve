@@ -145,7 +145,11 @@ pub const Caps = packed struct(u64) {
     /// The load streams an MLX pack's routed experts on the `stream_experts` setting (`sdk/weights/streamed.zig`):
     /// the preflight bills their slot rows, not the experts. Without it the setting is refused by name.
     experts_stream: bool = false,
-    _: u31 = 0,
+    /// A repeatable (greedy or seeded) request's bytes depend on nothing a boot measures: the prompt chunk is pinned
+    /// from the machine and the pack, never live memory, and a prompt that does not fit waits for room, then is
+    /// refused by name, instead of running at another width.
+    repeatable_prefill: bool = false,
+    _: u30 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };

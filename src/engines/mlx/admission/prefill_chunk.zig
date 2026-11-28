@@ -185,12 +185,17 @@ pub fn sizerCtxKvBytes(config: *const model_mod.ModelConfig, kv_bits: u64) u64 {
     return sessionBytesPerToken(config, kv_bits) *| manualContext(config) +| slotFixedKvBytes(config, kv_bits, chunk);
 }
 
-/// Freeze this model's prefill chunk at load, from live memory. Idempotent.
+/// Freeze this model's prefill chunk at load, from live memory (a `repeatable_prefill` model: from the machine's static
+/// ceiling and its own committed weights, `pinFromMachine`). Idempotent.
 /// Must run BEFORE the auto-context sizer: the sizer bills this chunk's
 /// transient reserve, and `checkAttentionMemory` and
 /// `generate.effectivePrefillChunk` then read the same frozen value, so the
 /// bill and the forward cannot drift.
 pub fn pinPrefillChunk(config: *model_mod.ModelConfig) u32 {
+    if (config.pinned_prefill_chunk == 0 and config.repeatablePrefill()) {
+        config.pinned_prefill_chunk = pinFromMachine(config, memory_ceiling.staticGpuMemoryCeiling());
+        return config.pinned_prefill_chunk;
+    }
     if (config.pinned_prefill_chunk == 0) {
         var active_mem: usize = 0;
         _ = mlx.mlx_get_active_memory(&active_mem);
@@ -227,6 +232,16 @@ pub fn pinPrefillChunk(config: *model_mod.ModelConfig) u32 {
         }
     }
     return config.pinned_prefill_chunk;
+}
+
+/// A `repeatable_prefill` model's pin: the ladder against `ceiling` (the machine's working-set limit) less the pack's
+/// committed weights, the configured hot-cache ask and an explicit `--ctx-size`'s KV. Nothing a boot measures enters
+/// it, so every boot of the same build, pack, flags and machine runs a prompt at the same width.
+pub fn pinFromMachine(config: *const model_mod.ModelConfig, ceiling: u64) u32 {
+    const kv_bits: u64 = defaultKvBits(config);
+    const ask = legacyPrefixCacheAsk();
+    const width = billedPrefillChunk(config, kv_bits, ceiling, config.resident_bytes, sizerCtxKvBytes(config, kv_bits), ask, explicitPrefillChunk());
+    return @intCast(config.cappedPrefillChunk(width));
 }
 
 /// The width a ladder rung actually forwards at for this prompt.
@@ -1787,4 +1802,38 @@ test "the live 364k session's admission numbers reproduce, to the megabyte" {
         @as(u64, 10_774),
         prefillNeededAtChunk(&cfg, 368_208, 418_224, kv_bits, 512, .{}) / mb,
     );
+}
+
+// Bar: a `repeatable_prefill` model pins one chunk whatever the machine's free memory reads at load; the same model
+// without the cap pins narrower when less is free (the test's power).
+test "pinPrefillChunk: a repeatable_prefill model pins from the machine and its weights, never live memory" {
+    const t = std.testing;
+    const GB: u64 = 1 << 30;
+    var cfg = model_mod.ModelConfig{};
+    cfg.num_hidden_layers = 28;
+    cfg.num_attention_heads = 24;
+    cfg.num_key_value_heads = 8;
+    cfg.head_dim = 128;
+    cfg.hidden_size = 3072;
+    cfg.intermediate_size = 8192;
+    cfg.max_position_embeddings = 131072;
+    cfg.resident_bytes = 4 * GB;
+    const saved = memory_ceiling.overrides().*;
+    defer memory_ceiling.overrides().* = saved;
+    const capacity = http_server.launch().prefix_cache_capacity;
+    defer http_server.launch().prefix_cache_capacity = capacity;
+    http_server.launch().prefix_cache_capacity = 0;
+    memory_ceiling.overrides().static_ceiling = 30 * GB;
+    memory_ceiling.overrides().wired_limit_mb = 0;
+
+    var pins: [2][2]u32 = undefined;
+    for ([_]bool{ false, true }, &pins) |repeatable, *row| for ([_]u64{ 2 * GB, 24 * GB }, row) |free, *pin| {
+        memory_ceiling.overrides().machine_free = .{ .idle = free, .request = free };
+        cfg.legacy.caps.repeatable_prefill = repeatable;
+        cfg.pinned_prefill_chunk = 0;
+        pin.* = pinPrefillChunk(&cfg);
+    };
+    try t.expect(pins[0][0] < pins[0][1]);
+    try t.expectEqual(pins[1][0], pins[1][1]);
+    try t.expectEqual(pinFromMachine(&cfg, 30 * GB), pins[1][0]);
 }
