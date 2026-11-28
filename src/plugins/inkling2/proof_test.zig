@@ -1839,6 +1839,15 @@ test "inkling2 kernels: the gate_up launch ranks the router's picks as the top-k
         try expectClose(got[2], want[1], 0, "routed weights");
         const fed = try kernels.ups(&g, &L, &cfg, x, .{ .picks = try g.reshape(want[0], &.{rows * 8}) });
         try expectClose(fed[0], got[0], 0, "rows from given picks");
+        // The load's constants (`layers.Consts`) stand in for the arrays the launch would make: the same bits.
+        const consts: layers.Consts = .{
+            .caps = try g.fromSlice(f32, &.{ 1.0 / cfg.gate_softcap, cfg.gate_softcap, 1.0 / cfg.up_softcap, cfg.up_softcap }, &.{4}),
+            .route_scale = try g.fromSlice(f32, &.{cfg.route_scale}, &.{1}),
+        };
+        const held = try kernels.upsWithConsts(&g, &L, &cfg, &consts, x, .{ .scores = scores });
+        try expectClose(held[0], got[0], 0, "rows under the load's constants");
+        try expectClose(try g.astype(held[1], .float32), try g.astype(got[1], .float32), 0, "picks under the load's constants");
+        try expectClose(held[2], got[2], 0, "weights under the load's constants");
     };
 }
 
