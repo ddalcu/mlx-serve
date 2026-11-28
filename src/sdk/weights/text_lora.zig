@@ -29,7 +29,7 @@ pub const Math = enum { f32, act };
 
 /// Records the server's `--model` as the adapter's model; false when the path does not resolve.
 pub fn setTarget(a: std.mem.Allocator, dir: []const u8) bool {
-    var buf: [4096]u8 = undefined;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
     const c = canonical(dir, &buf) orelse return false;
     cli().target = a.dupe(u8, c) catch return false;
     return true;
@@ -40,18 +40,15 @@ pub fn appliesTo(dir: []const u8) bool {
     const c = cli();
     if (c.path == null) return false;
     const t = c.target orelse return true;
-    var buf: [4096]u8 = undefined;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
     const d = canonical(dir, &buf) orelse return false;
     return std.mem.eql(u8, d, t);
 }
 
-fn canonical(path: []const u8, out: *[4096]u8) ?[]const u8 {
-    var z: [4096]u8 = undefined;
-    if (path.len >= z.len) return null;
-    @memcpy(z[0..path.len], path);
-    z[path.len] = 0;
-    const r = std.c.realpath(@ptrCast(&z), out) orelse return null;
-    return std.mem.sliceTo(r, 0);
+/// `path` with symlinks resolved (every platform: no libc `realpath` on Windows); null when it does not resolve.
+fn canonical(path: []const u8, out: *[std.fs.max_path_bytes]u8) ?[]const u8 {
+    const n = std.Io.Dir.cwd().realPathFile(std.Io.Threaded.global_single_threaded.io(), path, out) catch return null;
+    return out[0..n];
 }
 
 /// Process-wide under `-Dunits` (`sdk/util/shared.zig`): the host's `main` sets it, the plugin unit attaches it.
@@ -330,21 +327,14 @@ fn parseConfig(a: std.mem.Allocator, text: []const u8) !LoraParams {
 }
 
 fn readSmall(a: std.mem.Allocator, path: [:0]const u8) ![]u8 {
-    const f = std.c.fopen(path.ptr, "rb") orelse {
-        log.err("[text-lora] cannot open {s}\n", .{path});
-        return error.TextLoraNoConfig;
+    return std.Io.Dir.cwd().readFileAlloc(std.Io.Threaded.global_single_threaded.io(), path, a, .limited(1 << 20)) catch |e| switch (e) {
+        error.FileNotFound, error.AccessDenied => {
+            log.err("[text-lora] cannot open {s}\n", .{path});
+            return error.TextLoraNoConfig;
+        },
+        error.StreamTooLong => error.TextLoraBadConfig,
+        else => e,
     };
-    defer _ = std.c.fclose(f);
-    var list: std.ArrayList(u8) = .empty;
-    errdefer list.deinit(a);
-    var buf: [4096]u8 = undefined;
-    while (true) {
-        const n = std.c.fread(&buf, 1, buf.len, f);
-        if (n == 0) break;
-        try list.appendSlice(a, buf[0..n]);
-        if (list.items.len > 1 << 20) return error.TextLoraBadConfig;
-    }
-    return list.toOwnedSlice(a);
 }
 
 // ── tests ──

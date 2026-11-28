@@ -811,12 +811,9 @@ fn writeAdapter(dir: []const u8, targets: []const LoraTarget, zero_b: bool, seed
     const file = try std.fmt.allocPrintSentinel(a, "{s}/adapters.safetensors", .{dir}, 0);
     defer a.free(file);
     try mlx.check(mlx.mlx_save_safetensors(file.ptr, map, meta));
-    const cfg = try std.fmt.allocPrintSentinel(a, "{s}/adapter_config.json", .{dir}, 0);
+    const cfg = try std.fmt.allocPrint(a, "{s}/adapter_config.json", .{dir});
     defer a.free(cfg);
-    const json = "{\"fine_tune_type\":\"lora\",\"lora_parameters\":{\"rank\":4,\"scale\":2.0}}";
-    const f = std.c.fopen(cfg.ptr, "wb") orelse return error.AdapterConfigWrite;
-    defer _ = std.c.fclose(f);
-    if (std.c.fwrite(json, 1, json.len, f) != json.len) return error.AdapterConfigWrite;
+    try std.Io.Dir.cwd().writeFile(std.Io.Threaded.global_single_threaded.io(), .{ .sub_path = cfg, .data = "{\"fine_tune_type\":\"lora\",\"lora_parameters\":{\"rank\":4,\"scale\":2.0}}" });
 }
 
 /// Prompt chunk then three decode steps on `p`'s shell: every step's logits as f32 on the host, appended to `out`.
