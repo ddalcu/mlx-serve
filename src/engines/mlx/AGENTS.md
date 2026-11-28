@@ -42,6 +42,9 @@ Memory bills + admission:
 - **Siblings are billed against un-allocated promises and the plan leaves the OS an eighth of RAM** (`PromiseLedger`, 2 GB `SIBLING_MARGIN_BYTES`; `osReserveBytes` 2..8 GB, `--os-reserve-gib 0` / app toggle).
 - **A long prefill EVICTS the hot cache to be admitted, on the inference thread** (#353, `evictLruToAdmit`); refusals by NAME (`PrefillDoesNotFit` → 400); warm prompts bill via `WarmPrefix`; ONE `[admission]` line.
 - **A prompt that does not fit UNLOADS idle resident models before it is refused** (`fitAfterUnloadingIdle`, LRU, never its own model): an image model idle beside GLM-5.3 held the memory an agent turn needed, and the 400 ended the agent's session. A load refused for memory does the same and retries (`loadAfterUnloadingIdle`): a plugin sizes its own caches from what is free, past the gate.
+- **A hot cache a revise cut by over a quarter unloads ONE idle media model before its model's next prefill**
+  (`reclaimSqueezedCache`, `squeezed_from`); a media job that grew active memory re-checks the budgets, since a media
+  model's weights land at its first job, after its load's re-check. Idle ACE-Step held DeepSeek-V4.1's budget at 0.
 - **A multi-chunk prompt RESERVES its KV up front** (`reservedPrefillTokens`: a grow copies the cache); qwen4_exp past 32k pre-buys generation headroom (`KVCache.reservedTokens`); `max_tokens` clamped FIRST. A decode-billed bill that sets `reserves_request` (streamed Ling) reserves its whole request to the context, and its decode bill prices that KV once.
 - **Long-context mechanisms of #363 gate on ONE predicate** (`ModelConfig.longCtxGated()`, qwen4_exp).
 - **Gates, preflight and COMMIT read ONE estimator** (#126, `estimatePeakResidentBytes` → `gateEstimateBytes`); a refusal quotes the number it COMPARED (`loadRequirementBytes`); staged bills are per-STAGE and a residency bill is a PLAN (`stagedPeakBytes`, `ltxPeakBytes`).

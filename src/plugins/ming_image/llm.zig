@@ -46,8 +46,8 @@ fn systemContent() []const u8 {
     return env.span(.MLX_SERVE_MING_SYSTEM) orelse DEFAULT_SYSTEM;
 }
 
-fn promptPrefix(a: std.mem.Allocator) ![]u8 {
-    const sys = try systemTurn(a, systemContent());
+fn promptPrefix(a: std.mem.Allocator, content: []const u8) ![]u8 {
+    const sys = try systemTurn(a, content);
     defer a.free(sys);
     return std.mem.concat(a, u8, &.{ sys, "<role>HUMAN</role>" });
 }
@@ -492,7 +492,12 @@ pub const Encoder = struct {
     /// The chat-formatted prompt's ids (the release's processor); an edit's picture is `<image>`, `picture` patch
     /// tokens, `</image>` and a newline before the prompt. `error.PromptTooLong` past `MAX_PROMPT_TOKENS`.
     pub fn promptIds(self: *const Encoder, a: std.mem.Allocator, prompt: []const u8, picture: u32) ![]u32 {
-        const prefix = try promptPrefix(a);
+        return self.promptIdsWith(a, systemContent(), prompt, picture);
+    }
+
+    /// `promptIds` around system-turn `content`.
+    pub fn promptIdsWith(self: *const Encoder, a: std.mem.Allocator, content: []const u8, prompt: []const u8, picture: u32) ![]u32 {
+        const prefix = try promptPrefix(a, content);
         defer a.free(prefix);
         const ids = if (picture == 0) blk: {
             const text = try std.mem.concat(a, u8, &.{ prefix, prompt, PROMPT_SUFFIX });
@@ -731,7 +736,7 @@ test "ming_image llm: the system turn is the release's line; an empty one leaves
     const bare = try systemTurn(a, "");
     defer a.free(bare);
     try std.testing.expectEqualStrings("<role>SYSTEM</role>detailed thinking off<|role_end|>", bare);
-    const prefix = try promptPrefix(a);
+    const prefix = try promptPrefix(a, DEFAULT_SYSTEM);
     defer a.free(prefix);
     try std.testing.expectEqualStrings("<role>SYSTEM</role>你是一个友好的AI助手。\n\ndetailed thinking off<|role_end|><role>HUMAN</role>", prefix);
 }

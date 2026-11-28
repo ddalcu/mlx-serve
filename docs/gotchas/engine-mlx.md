@@ -1738,3 +1738,12 @@ and a plugin bank had no way to report back (#1131 deleted the one that existed)
 plugins (`LoadCtx.reportGrant`), confirms before ready; every reader reads it. A plugin built before the grant still
 loads: it serves the context it was asked for, and the host warns that it should report. Rule: no code but the owner computes,
 clamps or writes a context. Guards: the `decide`/`confirm`/`begin` tests, `dsv41 bank: the host's ask reaches the bank`.
+
+### A music model loaded beside DeepSeek-V4.1 made every agent turn re-read 277k tokens
+Defect: after an agent generated one ACE-Step clip, each DeepSeek-V4.1 turn prefilled its whole ~277k-token context
+cold (1:14 a turn, from ~1 s). Cause: the load re-clamped the hot cache against free memory (`budget revised 2048 -> 0
+MB`); a module-state model reuses a prefix only through a ~1 GB snapshot, so every commit was declined, and the idle
+media model held the room until something unloaded it. Fix: a prefill whose cache a revise cut by over a quarter
+first unloads the least recently used idle media model, one per cut, then re-clamps grow-only (`reclaimSqueezedCache`,
+`squeezed_from`); a media job that grew active memory re-checks the budgets, since the weights land at the first job.
+Guard: `a squeezed hot cache takes its room back from an idle media model, never a held one or a chat model`.

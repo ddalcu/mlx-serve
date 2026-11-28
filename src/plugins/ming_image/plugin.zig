@@ -388,7 +388,7 @@ test "ming_image: a prompt's ids are the release's chat text around its system t
     var pack = try MediaPack(@This()).open(arena.allocator());
     defer pack.close();
     const e: *Engine = @ptrCast(@alignCast(pack.engine));
-    const ids = try e.m.enc.promptIds(testing.allocator, "a red cat", 0);
+    const ids = try e.m.enc.promptIdsWith(testing.allocator, llm.DEFAULT_SYSTEM, "a red cat", 0);
     defer testing.allocator.free(ids);
     const text = "<role>SYSTEM</role>你是一个友好的AI助手。\n\ndetailed thinking off<|role_end|><role>HUMAN</role>a red cat<|role_end|><role>ASSISTANT</role>";
     const want = try e.m.enc.tok.encode(testing.allocator, text);
