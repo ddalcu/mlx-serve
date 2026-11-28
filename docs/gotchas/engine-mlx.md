@@ -1727,3 +1727,12 @@ restorable. Fix: the prefill keeps the rings' window at the prompt's end (`KVCac
 checkpoint), the entry holds it while its own rings cannot restore there (`Entry.ring_tail`, billed) and the restore
 binds it (`restoreRingTail`). Guards: `HotPrefixCache: a prompt that leaves a long answer early restores the rings' rows
 kept at its prompt end`, `... a plain-attention ring restores at the prompt's end after a long answer moved it`.
+
+### A music model loaded beside DeepSeek-V4.1 made every agent turn re-read 277k tokens
+Defect: after an agent generated one ACE-Step clip, each DeepSeek-V4.1 turn prefilled its whole ~277k-token context
+cold (1:14 a turn, from ~1 s). Cause: the load re-clamped the hot cache against free memory (`budget revised 2048 -> 0
+MB`); a module-state model reuses a prefix only through a ~1 GB snapshot, so every commit was declined, and the idle
+media model held the room until something unloaded it. Fix: a prefill whose cache a revise cut by over a quarter
+first unloads the least recently used idle media model, one per cut, then re-clamps grow-only (`reclaimSqueezedCache`,
+`squeezed_from`); a media job that grew active memory re-checks the budgets, since the weights land at the first job.
+Guard: `a squeezed hot cache takes its room back from an idle media model, never a held one or a chat model`.

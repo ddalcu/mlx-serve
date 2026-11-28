@@ -159,6 +159,21 @@ app/Sources/MLXServe/Services/MossLayout.swift ports its
 scripts/compile_prompt.py.
 
 --------------------------------------------------------------------------------
+Ming-Image
+https://github.com/inclusionAI/Ming-Image
+Copyright (c) 2026 inclusionAI
+Licensed under the MIT License (diffusion/transformer.py and qwen2_5_vit.py, Copyright 2025 The
+Qwen Team and The HuggingFace Inc. team: the Apache License, Version 2.0).
+
+src/plugins/ming_image/ ports the Ming-Image inference pipeline to MLX: the image-generation
+conditioning of modeling_bailingmm2.py (with the Bailing-MoE-v2 decoder and its video-RoPE
+positions from modeling_bailing_moe_v2.py), diffusion/transformer.py, diffusion/pipeline.py's
+sampling loop, the aspect buckets of bailingmm_utils.py, and for edits the Qwen2.5-VL vision
+tower of qwen2_5_vit.py with the picture prep of image_processing_bailingmm2.py and
+processing_bailingmm2.py. tests/dump_ming_image_fixtures.py runs the release's own classes as
+the parity oracle.
+
+--------------------------------------------------------------------------------
 laya-mlx
 https://github.com/mizorewww/laya-mlx
 Copyright laya-mlx contributors
@@ -761,6 +776,17 @@ SnakeBeta: Copyright (c) 2022 NVIDIA CORPORATION (BigVGAN), MIT.
 ahmadw's MLX port, including the decoder those packs fold in. The model WEIGHTS
 are not part of mlx-serve: they are CC BY-NC 4.0 (non-commercial); credit YuE2,
 its model name and https://huggingface.co/m-a-p/YuE2-3B when you publish output.
+
+--------------------------------------------------------------------------------
+HeartMuLa / heartlib
+https://github.com/HeartMuLa/heartlib
+https://huggingface.co/HeartMuLa/HeartMuLa-oss-3B-happy-new-year
+https://huggingface.co/HeartMuLa/HeartCodec-oss-20260123
+Licensed under the Apache License, Version 2.0.
+
+`src/plugins/heartmula/heartmula.zig` ports heartlib's HeartMuLa generation pipeline and the
+HeartCodec decode path (RVQ dequant, flow-matching DiT, Euler windows, scalar decoder); the
+weights (converted by `scripts/convert_heartmula_weights.py`) are Apache-2.0 as published.
 
 --------------------------------------------------------------------------------
 stb_image / stb_image_write

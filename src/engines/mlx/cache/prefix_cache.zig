@@ -731,6 +731,9 @@ pub const HotPrefixCache = struct {
     /// Enforced on `commit`: evict LRU entries (in addition to the count
     /// cap) until `current_kv_bytes + new_entry_bytes <= max_kv_bytes`.
     max_kv_bytes: u64,
+    /// The budget before a revise cut it by more than a quarter, while it stays below three quarters of that: an
+    /// idle media model may hold the room (`budget.reclaimSqueezedCache`). 0 = not squeezed. Smaller moves are noise.
+    squeezed_from: u64 = 0,
     /// Cap on SSM checkpoints kept per entry, mirroring `generate.zig`'s
     /// `ssm_checkpoint_max`. That one bounds a SINGLE prefill; this one bounds
     /// the replace path's merge, which concatenates the previous entry's
@@ -2155,7 +2158,7 @@ pub const HotPrefixCache = struct {
         // until the writer has it, so the next turn restores instead of prefilling the conversation cold.
         const over = self.max_kv_bytes > 0 and aux_bytes > self.max_kv_bytes;
         if (over and (tail_from > 0 or !self.moduleExportable(ids.len))) {
-            self.logModuleDecline(ids.len, aux_bytes, "larger than the budget, raise --prefix-cache-mem");
+            self.logModuleDecline(ids.len, aux_bytes, if (self.squeezed_from > 0) "larger than the budget free memory allows" else "larger than the budget, raise --prefix-cache-mem");
             return .declined;
         }
         const eff_media = spansBelow(media, ids.len);
@@ -3912,6 +3915,8 @@ pub const HotPrefixCache = struct {
         if (max_kv_bytes >> 20 != self.max_kv_bytes >> 20)
             log.info("  [hot-cache] budget revised {d} -> {d} MB\n", .{ self.max_kv_bytes >> 20, max_kv_bytes >> 20 });
         const shrank = budgetShrinks(self.max_kv_bytes, max_kv_bytes);
+        if (shrank and self.squeezed_from == 0) self.squeezed_from = self.max_kv_bytes;
+        if (max_kv_bytes == 0 or max_kv_bytes >= self.squeezed_from / 4 * 3) self.squeezed_from = 0;
         self.max_kv_bytes = max_kv_bytes;
         if (!shrank) return;
         if (self.residentBytes() > max_kv_bytes) self.cancelPendingModules(.memory_pressure);

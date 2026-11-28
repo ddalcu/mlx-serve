@@ -17,6 +17,7 @@ const admitPendingTick = @import("admission/pending.zig").admitPendingTick;
 const slotExclusiveDecode = @import("batching/verdict.zig").slotExclusiveDecode;
 const BUDGET_REVISE_WINDOW_NS = @import("cache/budget.zig").BUDGET_REVISE_WINDOW_NS;
 const reviseHotCacheBudgets = @import("cache/budget.zig").reviseHotCacheBudgets;
+const reclaimSqueezedCache = @import("cache/budget.zig").reclaimSqueezedCache;
 const flushOwedDiskSlices = @import("cache/budget.zig").flushOwedDiskSlices;
 const noteIdle = @import("cache/budget.zig").noteIdle;
 const followMemoryPressure = @import("cache/budget.zig").followMemoryPressure;
@@ -234,6 +235,7 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
         sch.n_prefilling = n_prefill;
     }
 
+    if (mode == .main) for (to_prefill[0..n_prefill]) |s| if (s.model.prefix_cache) |hc| reclaimSqueezedCache(sch, hc);
     if (sch.budget_revise_sw) |sw| {
         if (sw.read() > BUDGET_REVISE_WINDOW_NS) sch.budget_revise_sw = null;
         if (n_prefill > 0) reviseHotCacheBudgets(sch, true);
