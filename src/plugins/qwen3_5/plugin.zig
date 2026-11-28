@@ -254,7 +254,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
         }
         d.base.weights = try trunk(Prism, m, &r, c, d.layers);
         try bindRotations(m.rht.?, &d.base.weights, d.layers, r.neg_scale, s);
-        if (text_lora.cli().path) |path| if (text_lora.appliesTo(ctx.model_dir.slice())) try attachTextLora(m, d.layers, path, s);
+        if (text_lora.cli().path) |path| if (text_lora.appliesTo(ctx.model_dir.slice())) try attachTextLora(Prism, m, d.layers, path, s);
     } else {
         m.body = .{ .dense = .{ .base = .{ .weights = undefined, .shared = shared, .a = gpa, .s = s, .placeholders = ctx.parsed.placeholder_ids }, .layers = try gpa.alloc(Dense.Layer, c.num_hidden_layers) } };
         const d = &m.body.dense;
@@ -263,14 +263,24 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
             L.mlp = try denseMlp(m, &r, c, i, s);
         }
         d.base.weights = try trunk(Dense, m, &r, c, d.layers);
-        d.base.row_exact = rowLane(d.layers, &d.base.weights.head);
+        const adapted = if (text_lora.cli().path) |path| if (text_lora.appliesTo(ctx.model_dir.slice())) blk: {
+            try attachTextLora(Dense, m, d.layers, path, s);
+            break :blk true;
+        } else false else false;
+        // An adapted trunk takes no row lane: its deltas are not row-exact, and the lane tiles weights in place.
+        d.base.row_exact = if (adapted) .off else rowLane(d.layers, &d.base.weights.head);
     }
     // Decided for THIS load (the shared `attached` flag may be a previous model's).
-    if (!rotated and text_lora.appliesTo(ctx.model_dir.slice())) {
-        log.err("[text-lora] {s}: only a Prism (prism_hadamard_qwen35) pack takes a text adapter so far\n", .{plugin.name});
+    if (c.moe() and text_lora.appliesTo(ctx.model_dir.slice())) {
+        log.err("[text-lora] {s}: a routed-expert (MoE) pack takes no text adapter so far\n", .{plugin.name});
         return error.TextLoraUnsupported;
     }
     return m;
+}
+
+/// The dtype a quantized projection's activations run in: its scales' (f16 on a Prism pack, bf16 on most others).
+fn actDtype(l: *const Linear) mlx.mlx_dtype {
+    return if (l.s.ctx != null) mlx.mlx_array_dtype(l.s) else .float16;
 }
 
 /// One input dimension a stored projection reads: its sign vector's width, else the packed columns unpacked.
@@ -281,14 +291,15 @@ fn inDim(l: *const Linear) !c_int {
     return @divExact(sh[sh.len - 1] * 32, @as(c_int, @intCast(l.bits)));
 }
 
-/// `--text-lora` over a Prism trunk: every projection the adapter names gets its pair (A rotated into the projection's
-/// basis), each joined group the block-diagonal join of its parts' pairs. A tensor no projection takes, a shape that
-/// does not match, or a module the pack has no projection for is a load failure, never a silently unadapted layer.
-fn attachTextLora(m: *Loaded, layers: []Prism.Layer, path: []const u8, s: mlx.mlx_stream) !void {
+/// `--text-lora` over a dense trunk, plain (`Dense`) or Prism: every projection the adapter names gets its pair (on a
+/// Prism pack, A rotated into the projection's basis), each joined group the block-diagonal join of its parts' pairs,
+/// in the projection's activation dtype (its scales'). A tensor no projection takes, a shape that does not match, or a
+/// module the pack has no projection for is a load failure, never a silently unadapted layer.
+fn attachTextLora(comptime Base: type, m: *Loaded, layers: []Base.Layer, path: []const u8, s: mlx.mlx_stream) !void {
     const tl = text_lora.cli();
     var ad = try text_lora.Adapter.open(gpa, path);
     defer ad.close();
-    const reg = m.rht.?;
+    const block: c_int = if (m.rht) |reg| reg.block else 0;
     // Up to 9 projections per layer, 2 joined groups.
     m.loras = try gpa.alloc(text_lora.Pair, layers.len * 11);
     var n: usize = 0;
@@ -329,7 +340,7 @@ fn attachTextLora(m: *Loaded, layers: []Prism.Layer, path: []const u8, s: mlx.ml
                 return error.TextLoraShape;
             }
             const signs: ?Array = if (x.l.rotatesInput()) x.l.signs else null;
-            m.loras[n] = try text_lora.build(pair[0], pair[1], signs, reg.block, ad.scale, tl.math, .float16, s);
+            m.loras[n] = try text_lora.build(pair[0], pair[1], signs, block, ad.scale, tl.math, actDtype(x.l), s);
             try m.owned.own(m.loras[n].a);
             try m.owned.own(m.loras[n].b);
             x.l.lora = &m.loras[n];
@@ -339,7 +350,7 @@ fn attachTextLora(m: *Loaded, layers: []Prism.Layer, path: []const u8, s: mlx.ml
         // Joined groups read one input: the join carries its parts' deltas, block-diagonal.
         switch (L.mixer) {
             .first => |*g| if (g.in.built()) {
-                if (try text_lora.join(&.{ g.qkv.lora, g.z.lora, g.a.lora, g.b.lora }, &g.in.widths, .float16, s)) |j| {
+                if (try text_lora.join(&.{ g.qkv.lora, g.z.lora, g.a.lora, g.b.lora }, &g.in.widths, actDtype(&g.in.lin), s)) |j| {
                     m.loras[n] = j;
                     try m.owned.own(j.a);
                     try m.owned.own(j.b);
@@ -348,7 +359,7 @@ fn attachTextLora(m: *Loaded, layers: []Prism.Layer, path: []const u8, s: mlx.ml
                 }
             },
             .second => |*a| if (a.qkv.built()) {
-                if (try text_lora.join(&.{ a.q.lin.lora, a.k.lin.lora, a.v.lin.lora }, a.qkv.widths[0..3], .float16, s)) |j| {
+                if (try text_lora.join(&.{ a.q.lin.lora, a.k.lin.lora, a.v.lin.lora }, a.qkv.widths[0..3], actDtype(&a.qkv.lin), s)) |j| {
                     m.loras[n] = j;
                     try m.owned.own(j.a);
                     try m.owned.own(j.b);
@@ -358,7 +369,7 @@ fn attachTextLora(m: *Loaded, layers: []Prism.Layer, path: []const u8, s: mlx.ml
             },
         }
         if (L.mlp.gu.built()) {
-            if (try text_lora.join(&.{ L.mlp.gate.lora, L.mlp.up.lora }, L.mlp.gu.widths[0..2], .float16, s)) |j| {
+            if (try text_lora.join(&.{ L.mlp.gate.lora, L.mlp.up.lora }, L.mlp.gu.widths[0..2], actDtype(&L.mlp.gu.lin), s)) |j| {
                 m.loras[n] = j;
                 try m.owned.own(j.a);
                 try m.owned.own(j.b);

@@ -33,6 +33,11 @@ run by the engine). `qwen3_next` reuses this plugin's load and forward (`plugins
   projections in place when a drafter binds (`SpecHooks.tile_lanes`). Both proven against the legacy trunk (and
   serial decode along each row's ancestors) in `served_test.zig`. bf16 and MoE
   trunks take DFlash without `exact_drafted` (a bf16 matmul's bits follow its row count; legacy claimed them).
+- `--text-lora` (`sdk/weights/text_lora.zig`): `attachTextLora(Base, ...)` serves one mlx-lm adapter on a dense trunk,
+  plain or Prism, in each projection's scales' dtype; MoE refuses it at load. An adapted plain trunk takes no row
+  lane (`row_exact = .off`) and the driver drops `row_exact_covered`, so the `.mma` lane never tiles weights under
+  projections that read MLX's layout. `served_test.zig` proves zero-B bit-equal to bare and a bound drafter's adapted
+  bits equal to unbound; `tests/test_text_lora.sh` over HTTP.
 - Parse declines: an image tower without M-RoPE sections, rope scaling, no output gate,
   `mlp_only_layers`, pooling, `quantization_config.quant_method` / `expert_quant` / `modules` (ModelOpt, EXL3; Hadamard
   outside `prism_hadamard_qwen35`),

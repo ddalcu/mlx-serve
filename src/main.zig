@@ -268,8 +268,8 @@ fn printUsage(io: std.Io) void {
         \\                        from ~32k tokens).
         \\  --text-lora <path>  Serve one mlx-lm LoRA adapter (adapters.safetensors, or
         \\                        its directory; adapter_config.json beside it) unfused
-        \\                        on every request. Prism (prism_hadamard_qwen35) packs
-        \\                        only; a model that cannot take it fails to load.
+        \\                        on every request. Dense qwen3_5 packs, plain or Prism;
+        \\                        a model that cannot take it fails to load.
         \\  --text-lora-math <act|f32>
         \\                      The delta's arithmetic: act (default, activation dtype,
         \\                        one GEMM + addmm) or f32 (mlx-lm's LoRALinear order).
