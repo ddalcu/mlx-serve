@@ -1,8 +1,8 @@
 //! The invariant of memory admission, checked over random events (a property test). The reserve runs over the fake
 //! recorder (`accounts.Fake`, MLX's rules: tags at allocation, frees from the tagged account on any scope, a pool that
 //! hands back longer buffers) and a fixed machine. Owners submit, start, wait, get granted, fail before they run,
-//! allocate inside their claims, grow, finish, commit to entries, get evicted, load and unload models and run media
-//! jobs. After every event:
+//! allocate inside their claims, grow, finish, commit to entries, check entries out by the checked move (or claim a
+//! fallen-back checkout's copy through it), get evicted, load and unload models and run media jobs. After every event:
 //!
 //! 1. every live buffer is in exactly one open account (freed ones are in the pool, in none);
 //! 2. whenever work starts, the sum of footprints with it fits the room;
@@ -62,6 +62,7 @@ const World = struct {
     waits: u64 = 0,
     grants: u64 = 0,
     evictions: u64 = 0,
+    checkouts: u64 = 0,
 
     /// On the heap: the reserve's env points at the fixture inside it.
     fn create(gpa: std.mem.Allocator, ceiling: u64, seed: u64) !*World {
@@ -216,6 +217,59 @@ const World = struct {
         o.live = false;
     }
 
+    /// A running owner's checked move: it takes an entry by checkout (the entry's buffers and the claim its admission
+    /// left off for them move together), or claims a planned checkout's copy with nothing to move (one that fell back
+    /// to a share). Started: the sum of footprints after it, with the claims queued ahead, is the decision's left side
+    /// and fits the room. Refused: nothing moved and the record is as it was.
+    fn checkout(w: *World, o: *Owner) !void {
+        if (!o.live or o.rec.phase != .prompt) return;
+        _ = w.rs.read();
+        const share = w.entries.items.len == 0 or w.r().intRangeAtMost(u8, 0, 2) == 0;
+        const k: usize = if (share) 0 else w.r().uintLessThan(usize, w.entries.items.len);
+        const from: Handle = if (share) .none else w.entries.items[k].h;
+        if (!share) {
+            const f = w.rs.factsOf(from).?;
+            if (f.loans > 0 or f.hold or f.checked_out) return;
+        }
+        const moving: u64 = if (share) 0 else w.rs.heldOf(from);
+        const extra: u64 = if (share or w.r().boolean()) w.bytes(0, 2) else 0;
+        const claim = moving + extra;
+        var arrays: std.ArrayListUnmanaged(accounts.Recorder.Array) = .empty;
+        defer arrays.deinit(w.gpa);
+        if (!share) for (w.entries.items[k].bufs.items) |id| try arrays.append(w.gpa, accounts.fakeArray(id));
+        const terms_before = o.rec.terms;
+        const keep_before = w.rs.heldNow(o.rec.keep);
+        const from_before = w.rs.heldNow(from);
+        const c = w.rs.checkedMove(.check_out, &o.rec, arrays.items, from, claim, moving);
+        switch (c.verdict) {
+            .refused => {
+                try testing.expect(c.need > w.fx.ceiling -| w.fx.pool_room);
+                try testing.expectEqual(terms_before, o.rec.terms);
+                try testing.expectEqual(keep_before, w.rs.heldNow(o.rec.keep));
+                try testing.expectEqual(from_before, w.rs.heldNow(from));
+            },
+            .start => {
+                // 2: the decision's left side fits the room, and it is the sum after the move: no byte counted twice.
+                try testing.expect(c.need <= w.fx.ceiling -| w.fx.pool_room);
+                try testing.expectEqual(moving, c.moved);
+                _ = w.rs.read();
+                try testing.expectEqual(c.need, w.rs.need(null, .{}, .prompt, .running) +| w.rs.queuedBefore(o.rec.admitted_seq));
+                try testing.expectEqual(keep_before + moving, w.rs.heldNow(o.rec.keep));
+                try testing.expectEqual(terms_before.persistent + claim, o.rec.terms.persistent);
+                o.budget += claim;
+                if (!share) {
+                    var e = w.entries.orderedRemove(k);
+                    try o.bufs.appendSlice(w.gpa, e.bufs.items);
+                    o.spent += c.moved;
+                    e.bufs.deinit(w.gpa);
+                    // The entry's account holds nothing now.
+                    try testing.expectEqual(@as(u64, 0), w.rs.close(e.h, .none));
+                }
+                w.checkouts += 1;
+            },
+        }
+    }
+
     /// The grants of a pass: a granted owner runs, or fails before it ran and cancels its grant.
     fn grantPass(w: *World) !void {
         while (w.rs.nextGrant()) |g| {
@@ -329,7 +383,7 @@ const World = struct {
 
     fn step(w: *World) !void {
         const o = &w.owners[w.r().uintLessThan(usize, w.owners.len)];
-        switch (w.r().intRangeAtMost(u8, 0, 9)) {
+        switch (w.r().intRangeAtMost(u8, 0, 10)) {
             0, 1 => try w.submit(o),
             2, 3 => try w.allocate(o),
             4 => try w.finish(o, false),
@@ -337,6 +391,7 @@ const World = struct {
             6 => try w.grantPass(),
             7 => if (w.r().boolean()) try w.loadModel() else try w.unloadModel(),
             8 => try w.processAlloc(),
+            9 => try w.checkout(o),
             else => {
                 // A cancel while waiting: its queued entry goes.
                 if (o.rec.queue != .none) w.rs.release(&o.rec);
@@ -358,8 +413,8 @@ test "invariant: random events keep every buffer in one open account and every d
     for ([_]u64{ 1, 2, 3, 4, 5, 6, 7, 8 }) |seed| {
         const w = try run(96 << 30, seed, 3000);
         defer w.deinit();
-        // The run exercised starts, waits, grants and evictions.
-        try testing.expect(w.starts > 0 and w.waits > 0);
+        // The run exercised starts, waits, grants, evictions and checked moves.
+        try testing.expect(w.starts > 0 and w.waits > 0 and w.checkouts > 0);
     }
 }
 

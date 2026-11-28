@@ -597,9 +597,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 slot.restored_entry = lookup.entry_id;
                 slot.restored_disk_id = lookup.disk_id;
                 if (lookup.checked_out) {
-                    // The check-out move took the entry's KV into the slot's account: the claim the check left off
-                    // the slot's persistent class comes with it.
-                    entries_mod.tookCheckout(sch, slot, lookup.moved);
+                    // The checked check-out move took the entry's KV into the slot's account with the claim the
+                    // check left off the slot's persistent class (`Ledger.checkOut`).
                     slot.restore_plan.checkout = false;
                 } else if (!lookup.slot_owned and lookup.entry_id != 0) {
                     // A share: the slot's loan keeps the entry from giving credit until the slot holds none of it.
@@ -665,7 +664,15 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // Restored: the prompt holds no entry for its restore any more (D8). A checkout planned but not taken (the
     // lookup fell back to a share) prices the copy its first write makes.
     entries_mod.holdFor(sch, slot, .none);
-    if (slot.restore_plan.checkout) entries_mod.tookCheckout(sch, slot, slot.restore_plan.checkout_bytes);
+    if (slot.restore_plan.checkout and !entries_mod.claimCheckout(sch, slot, slot.restore_plan.checkout_bytes)) {
+        // Refused, nothing claimed: nothing has been forwarded, so hand the restore back and wait in `pending`; the
+        // next check prices the restore as the cache is then.
+        log.info("[admission] held: the planned checkout fell back to a share, and the {d} MB its first write copies do not fit; the prompt waits\n", .{slot.restore_plan.checkout_bytes >> 20});
+        slot.restore_plan = .{};
+        resetRestoredSlot(slot);
+        reserve_live.unstart(sch, slot);
+        return error.HeldForMemory;
+    }
     slot.restore_plan = .{};
 
     // The prefill width for this request, chosen after the restore. Falls back to the load-time pin without the hook

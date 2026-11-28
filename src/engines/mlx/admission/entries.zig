@@ -68,6 +68,23 @@ pub const Ledger = struct {
         return l.rs.moveFrom(m, arrays, from, to);
     }
 
+    /// The checkout, one decision of the reserve under its lock: entry `from`'s buffers behind `arrays` move to the
+    /// slot's keep account `to` with `claim`, the persistent bytes the slot's admission left off for them, checked like
+    /// an admission (`Reserve.checkedMove`); the entry is then checked out. `moving` is the priced figure of the bytes
+    /// the move takes. Returns the moved bytes, or null when refused: nothing moved and the entry is as it was. A keep
+    /// account no record owns has no claim to carry: its buffers move alone.
+    pub fn checkOut(l: Ledger, arrays: []const Array, from: Handle, to: Handle, claim: u64, moving: u64) ?u64 {
+        l.enter();
+        defer l.leave();
+        const moved = if (l.rs.recordOfKeep(to)) |r| blk: {
+            const c = l.rs.checkedMove(.check_out, r, arrays, from, claim, moving);
+            if (c.verdict == .refused) return null;
+            break :blk c.moved;
+        } else l.rs.moveFrom(.check_out, arrays, from, to);
+        l.rs.setCheckedOut(from, true);
+        return moved;
+    }
+
     pub fn loan(l: Ledger, h: Handle) void {
         l.enter();
         defer l.leave();
@@ -452,13 +469,15 @@ pub fn closeForeign(f: *Foreign) void {
     sch.allocator.destroy(f);
 }
 
-/// A checkout's move took `bytes` of the entry's KV into the slot's account: the part of the slot's persistent claim
-/// its check left off (the entry held them then) moves with them, so the slot's footprint counts them once, held.
-pub fn tookCheckout(sch: *Scheduler, slot: *Slot, bytes: u64) void {
-    const b = sch.reserve orelse return;
+/// A planned checkout that fell back to a share: the slot's first write copies the shared KV, so the `bytes` its
+/// admission left off its persistent class are claimed now, by the checked move with nothing to move (one decision
+/// under `queue_mu`). False = refused: the slot's record is as it was.
+pub fn claimCheckout(sch: *Scheduler, slot: *Slot, bytes: u64) bool {
+    const b = sch.reserve orelse return true;
     sch.queue_mu.lockUncancelable(sch.io);
     defer sch.queue_mu.unlock(sch.io);
-    b.reserve.admit(&slot.rec, .{ .persistent = bytes }, slot.rec.phase);
+    const c = b.reserve.checkedMove(.check_out, &slot.rec, &.{}, .none, bytes, 0);
+    return c.verdict == .start;
 }
 
 const Writer = @import("../cache/ssd/writer.zig").Writer;

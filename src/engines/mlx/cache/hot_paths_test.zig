@@ -703,13 +703,97 @@ test "hot path A09: after the checkout the moved bytes are held once and the cla
     var moe: usize = 0;
     const res = try b.hc.lookupAndRestoreForSlot(&slot_cache, &moe, null, mlx.gpuStream(), &prompt, false, &.{}, null, null, @bitCast(keep));
     try testing.expect(res.checked_out);
-    // The prefill's adjustment: the claim the check left off comes with the bytes.
-    b.rs.admit(&r, .{ .persistent = res.moved }, .prompt);
+    // The checked move took the claim the check left off together with the bytes: the slot's claim is its cold KV.
+    try testing.expectEqual(p_cold, r.terms.persistent);
     _ = b.rs.read();
-    // The moved bytes left the entry's account for the slot's: the need is unchanged, nothing counted twice.
-    try testing.expectEqual(need_before, b.rs.need(null, .{}, .prompt, .running));
-    try testing.expectEqual(p_cold - plan.checkout_bytes + res.moved, r.terms.persistent);
+    // The moved bytes left the entry's account for the slot's: nothing counted twice; the need changes only by a reused
+    // buffer's slack the move brought beyond the priced bytes.
+    try testing.expect(res.moved >= plan.checkout_bytes);
+    try testing.expectEqual(need_before - (res.moved - plan.checkout_bytes), b.rs.need(null, .{}, .prompt, .running));
     b.hc.releaseCheckout(@bitCast(keep), "test");
+}
+
+/// The PC20 fixture of a warm turn: an SSD-first entry its prompt would check out, and the slot's record admitted at
+/// the checkout's price (its cold KV less the moved bytes, plus one old layer) under a room that holds just that.
+const Warm = struct { e: Handle, keep: Handle, plan: pc.RestorePlan, p_cold: u64 };
+
+fn warmTurn(b: *Box, r: *reserve_mod.Record, prompt: []const u32) !Warm {
+    var toks: [600]u32 = undefined;
+    seq(&toks, 1);
+    const e = try entryOf(b, &toks);
+    b.hc.ssd_first = true;
+    const plan = b.hc.planRestore(prompt, false, &.{}, .dense, false, true);
+    try testing.expect(plan.source == .ram and plan.checkout);
+    const keep = b.open(.keep);
+    r.* = .{ .keep = keep };
+    const p_cold: u64 = plan.checkout_bytes + 4 * MiB;
+    const add: Terms = .{ .persistent = p_cold - plan.checkout_bytes, .prompt = plan.checkout_layer };
+    b.tight(4 * MiB + reserve_mod.withMargin(plan.checkout_layer));
+    try testing.expectEqual(reserve_mod.Verdict.start, b.rs.check(r, add, .prompt, .new_work).verdict);
+    b.rs.admit(r, add, .prompt);
+    return .{ .e = e, .keep = keep, .plan = plan, .p_cold = p_cold };
+}
+
+test "hot path PC20: a planned checkout that falls back to a share claims its copy by the checked move: refused past the ceiling, nothing moves" {
+    if (!gpu()) return error.SkipZigTest;
+    const b = try Box.create(4);
+    defer b.destroy();
+    var prompt: [640]u32 = undefined;
+    seq(&prompt, 1);
+    var r: reserve_mod.Record = .{};
+    const w = try warmTurn(b, &r, &prompt);
+    // The lookup falls back to a share (here: no slot to check out to). The slot's first write will copy the KV the
+    // admission left off; the share's loan keeps the entry from giving credit meanwhile.
+    var slot_cache = try KVCache.init(testing.allocator, 2);
+    defer slot_cache.deinit();
+    var moe: usize = 0;
+    const res = try b.hc.lookupAndRestore(&slot_cache, &moe, null, mlx.gpuStream(), &prompt, false, &.{}, null, null);
+    try testing.expect(!res.checked_out and res.matched > 0);
+    b.ledger().loan(w.e);
+    const e_before = b.held(w.e);
+    const keep_before = b.held(w.keep);
+    // The copy's claim does not fit beside the entry it copies: refused, and nothing moved or changed.
+    const c = b.rs.checkedMove(.check_out, &r, &.{}, .none, w.plan.checkout_bytes, 0);
+    try testing.expect(c.verdict == .refused);
+    try testing.expectEqual(w.p_cold - w.plan.checkout_bytes, r.terms.persistent);
+    try testing.expectEqual(e_before, b.held(w.e));
+    try testing.expectEqual(keep_before, b.held(w.keep));
+    // The reserve is not past its ceiling.
+    _ = b.rs.read();
+    try testing.expect(b.rs.need(null, .{}, .prompt, .running) <= b.ceiling);
+    // With room for the copy the same move starts, and the slot's claim is its cold KV.
+    b.ceiling += w.plan.checkout_bytes;
+    const ok = b.rs.checkedMove(.check_out, &r, &.{}, .none, w.plan.checkout_bytes, 0);
+    try testing.expect(ok.verdict == .start);
+    try testing.expectEqual(w.p_cold, r.terms.persistent);
+    _ = b.rs.read();
+    try testing.expect(b.rs.need(null, .{}, .prompt, .running) <= b.ceiling);
+}
+
+test "hot path PC20: a checkout the reserve refuses moves nothing and leaves the entry whole; the restore shares it" {
+    if (!gpu()) return error.SkipZigTest;
+    const b = try Box.create(4);
+    defer b.destroy();
+    var prompt: [640]u32 = undefined;
+    seq(&prompt, 1);
+    var r: reserve_mod.Record = .{};
+    const w = try warmTurn(b, &r, &prompt);
+    // Past the ceiling already (another owner's bytes landed): even a move that brings its whole claim held is refused.
+    const other = b.open(.keep);
+    var filler = try slotCache(b, other, 1, 64);
+    defer filler.deinit();
+    const e_before = b.held(w.e);
+    var slot_cache = try KVCache.init(testing.allocator, 2);
+    defer slot_cache.deinit();
+    var moe: usize = 0;
+    const res = try b.hc.lookupAndRestoreForSlot(&slot_cache, &moe, null, mlx.gpuStream(), &prompt, false, &.{}, null, null, @bitCast(w.keep));
+    try testing.expect(!res.checked_out and res.matched > 0);
+    try testing.expectEqual(w.p_cold - w.plan.checkout_bytes, r.terms.persistent);
+    try testing.expectEqual(e_before, b.held(w.e));
+    try testing.expectEqual(@as(u64, 0), b.held(w.keep));
+    try testing.expect(b.hc.entries.items[0].checked_out_by == null);
+    _ = b.rs.read();
+    try testing.expect(!b.rs.facts[w.e.index].checked_out);
 }
 
 test "hot path PC22: the restore is planned once: a RAM share that wins prices no SSD transient" {

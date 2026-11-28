@@ -2401,14 +2401,20 @@ pub const HotPrefixCache = struct {
     fn checkoutIfEligible(self: *HotPrefixCache, idx: usize, shared: usize, prompt_len: usize, slot_id: ?usize) ?u64 {
         if (!self.wouldCheckOut(idx, shared, prompt_len, slot_id != null)) return null;
         const e = &self.entries.items[idx];
-        e.checked_out_by = slot_id;
         var moved: u64 = 0;
         if (self.ledger()) |l| if (!e.account.isNone()) {
-            l.setCheckedOut(e.account, true);
+            // The checked move: the KV and the persistent claim the slot's admission left off for it move together,
+            // checked like an admission. Refused, nothing moved: the restore stays a share.
             var list: ArrayList = .empty;
+            defer list.deinit(self.allocator);
             self.addKvArrays(&list, &e.snapshot);
-            moved = self.moveArrays(.check_out, &list, @bitCast(@as(u64, slot_id.?)));
+            const kv = self.kvSizes(&e.snapshot).total;
+            moved = l.checkOut(list.items, e.account, @bitCast(@as(u64, slot_id.?)), kv, kv) orelse {
+                log.info("  [hot-cache] checkout of a {d}-token entry refused by the reserve; the restore shares it\n", .{e.tokens.len});
+                return null;
+            };
         };
+        e.checked_out_by = slot_id;
         log.info("  [hot-cache] checked out {d}-token entry to the slot (restore by move; the append donates in place)\n", .{e.tokens.len});
         return moved;
     }
