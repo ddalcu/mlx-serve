@@ -115,11 +115,11 @@ test "loads path LJ01: an 86 GiB pack under a 112 GiB ceiling loads on an idle s
     try w.init(112 * gib);
     defer w.deinit();
     // A MoE pack: its joined projections are its attention's only; the largest tensor is one expert stack.
-    const transient = preflight.loadTransientBytes(.{ .fused = 900 * mib, .largest = 1536 * mib }, 0, 4096, 0);
-    const claim: preflight.LoadClaim = .{ .exact = 86 * gib, .transient = transient };
+    const transient = preflight.loadTransientBytes(.{ .join = 900 * mib, .largest = 1536 * mib }, 0, 4096, 0);
+    const claim: preflight.LoadClaim = .{ .exact = 86 * gib, .join = 900 * mib, .transient = transient };
     try testing.expect(claim.figure() <= 112 * gib);
     const m = try w.model("pack", 0);
-    try reserve_live.loadClaim(&w.sch, claim.exact, claim.transient, null, handleOf(m.account));
+    try reserve_live.loadClaim(&w.sch, claim.reserved().exact, claim.reserved().transient, null, handleOf(m.account));
     // The weights land in the model's account: held, they cover the claim's exact part; nothing counts twice.
     _ = w.f.allocIn(handleOf(m.account), 86 * gib);
     try testing.expectEqual(86 * gib + withMargin(transient), w.need());
@@ -757,12 +757,12 @@ test "loads path D19: at a forced 5,500 MB ceiling a 4 GiB model loads and a req
     try w.init(ceiling);
     defer w.deinit();
     // A 4 GiB dense model: its joined projections are 300 MiB, its largest tensor (the embedding) 500 MiB.
-    const transient = preflight.loadTransientBytes(.{ .fused = 300 * mib, .largest = 500 * mib }, 0, 2560, 0);
-    const claim: preflight.LoadClaim = .{ .exact = 4 * gib, .transient = transient };
+    const transient = preflight.loadTransientBytes(.{ .join = 300 * mib, .largest = 500 * mib }, 0, 2560, 0);
+    const claim: preflight.LoadClaim = .{ .exact = 4 * gib, .join = 300 * mib, .transient = transient };
     // v3.1 claimed (W + min(W/8, 6 GiB) + 1 GiB) x 5/4: refused here.
     try testing.expect(withMargin(4 * gib + 512 * mib + 1 * gib) > ceiling);
     const m = try w.model("phone", 0);
-    try reserve_live.loadClaim(&w.sch, claim.exact, claim.transient, null, handleOf(m.account));
+    try reserve_live.loadClaim(&w.sch, claim.reserved().exact, claim.reserved().transient, null, handleOf(m.account));
     _ = w.f.allocIn(handleOf(m.account), 4 * gib);
     reserve_live.endJob(&w.sch, .load);
     // A request: 256 MiB of KV and a 400 MiB working set, within its claims.
@@ -776,4 +776,245 @@ test "loads path D19: at a forced 5,500 MB ceiling a 4 GiB model loads and a req
     w.sch.queue_mu.lockUncancelable(w.sch.io);
     w.rs().release(&slot);
     w.sch.queue_mu.unlock(w.sch.io);
+}
+
+// ── a join frees its sources (real MLX buffers and the recorder's accounts: Metal, under the GPU lock) ──
+
+const mlx = @import("../../../mlx/ffi.zig");
+const mlx_accounts = @import("../../../mlx/accounts.zig");
+const abi = @import("../../../abi/plugin.zig");
+const model_cfg = @import("../../../sdk/config/model.zig");
+const sdk = @import("../../../sdk/root.zig");
+const resident = @import("../../../sdk/weights/resident.zig");
+const reader = @import("../../../sdk/bases/reader.zig");
+const kda_fixture = @import("../../../sdk/bases/kda_hybrid/fixture.zig");
+const Tensors = @import("../../../sdk/testing/tensors.zig").Tensors;
+
+/// One layer, K = 4096, 4-bit affine group 64, every tensor whole 16 KiB pages (2,304 B a row).
+const join_parts = [_]struct { proj: []const u8, rows: u64 }{
+    .{ .proj = "self_attn.q_proj", .rows = 1024 },
+    .{ .proj = "self_attn.k_proj", .rows = 256 },
+    .{ .proj = "self_attn.v_proj", .rows = 256 },
+    .{ .proj = "mlp.gate_proj", .rows = 3072 },
+    .{ .proj = "mlp.up_proj", .rows = 3072 },
+};
+const join_kept: u64 = 17_694_720;
+/// The kept bytes and the gate|up join's 6,144 rows beside them.
+const join_peak: u64 = join_kept + 14_155_776;
+/// A recorder slot of the test's own, past the ones a reserve opens.
+const join_account: u32 = mlx_accounts.max - 2;
+
+const JoinLoad = struct { figure: u64, peak: u64, held: u64 };
+
+/// The buffer behind `x`, evaluated first (a row view evaluates onto its join's buffer, allocating nothing).
+fn dataOf(x: mlx.mlx_array) ![*]const u8 {
+    try mlx.check(mlx.mlx_array_eval(x));
+    return mlx.mlx_array_data_uint8(x) orelse error.NoData;
+}
+
+/// Writes the pack, prices it as a text load does, then loads it in its own account: the tensors, the q|k|v and
+/// gate|up joins through the shared reader, and the tensor map freed at the load's end (`plugin/driver.zig`).
+fn joinLoad() !JoinLoad {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var t = Tensors.init(arena.allocator(), 5);
+    for (join_parts) |p| try kda_fixture.q4(&t, "model.layers.0.{s}", .{p.proj}, &.{p.rows}, 4096);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = try t.bytes() });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var config: model_cfg.ModelConfig = .{ .hidden_size = 4096 };
+    const claim = preflight.textLoadClaim(io, &config, preflight.packTransient(io, a, dir, &config), join_kept, 0, 0, 0, 0);
+
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    _ = mlx.mlx_clear_cache();
+    _ = mlx_accounts.close(join_account, accounts.unscoped);
+    mlx_accounts.mlx_account_reset_peak(join_account);
+    const prev = mlx_accounts.enter(join_account);
+    defer mlx_accounts.leave(prev);
+    defer _ = mlx_accounts.close(join_account, accounts.unscoped);
+    var o: reader.Owned = .{};
+    defer o.deinit();
+    var res = resident.Resident.adopt(resident.Weights.init(a));
+    var res_live = true;
+    defer if (res_live) res.deinit();
+    // Tensors load on MLX's load stream, as the engine's loader reads them.
+    const ls = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(ls);
+    try @import("../../../sdk/weights/load.zig").loadSafetensorsFile(a, &res.weights, try std.fmt.allocPrintSentinel(arena.allocator(), "{s}/model.safetensors", .{dir}, 0), ls, .{});
+    var it = res.weights.map.valueIterator();
+    while (it.next()) |v| try mlx.check(mlx.mlx_array_eval(v.*));
+    const src = res.source();
+    const ctx: abi.LoadCtx = .{ .model_dir = .of(dir), .dir = undefined, .parsed = undefined, .stream = .{ .ctx = s.ctx }, .weights = &src };
+    var r = try reader.Reader.open(&ctx, "{\"group_size\":64,\"bits\":4}", "model.layers.0");
+    defer r.close();
+    var lins: [join_parts.len]@import("../../../sdk/bases/blocks/linear.zig").Linear = undefined;
+    for (join_parts, &lins) |p, *l| {
+        var nb: [96]u8 = undefined;
+        l.* = try r.proj(try std.fmt.bufPrint(&nb, "model.layers.0.{s}", .{p.proj}), 4096);
+    }
+    _ = try reader.join(&r, &o, &.{ &lins[0], &lins[1], &lins[2] });
+    _ = try reader.join(&r, &o, &.{ &lins[3], &lins[4] });
+    for (lins) |l| try o.linear(l);
+    res.deinit();
+    res_live = false;
+    const st = mlx_accounts.mlx_account_stat_of(join_account);
+    return .{ .figure = claim.figure(), .peak = st.peak, .held = st.sized + st.slack };
+}
+
+test "loads path join: a pack refused at the old price fits a 32 MiB ceiling, each join freeing its sources" {
+    const m = try joinLoad();
+    const ceiling: u64 = 33_554_432;
+    try testing.expect(m.figure <= ceiling);
+    try testing.expect(m.peak <= ceiling);
+    try testing.expectEqual(join_kept, m.held);
+}
+
+test "loads path join: the load account's peak is the priced figure, the kept bytes and the largest join exact" {
+    const m = try joinLoad();
+    try testing.expectEqual(join_peak, m.peak);
+    try testing.expectEqual(m.figure, m.peak);
+}
+
+test "loads path join D19: at a forced 32 MiB ceiling the pack loads within its figure, which is its peak" {
+    const o = memory_ceiling.overrides();
+    const saved = o.*;
+    defer o.* = saved;
+    // `MLX_SERVE_GPU_CEILING_MB` stands in for the working set; free RAM on the Mac is plentiful.
+    o.static_ceiling = 33_554_432;
+    o.machine_free = .{ .idle = 100 * gib, .request = 100 * gib };
+    const ceiling = memory_ceiling.gpuCeilingWithWiredFloor(o.static_ceiling.?, 0, memory_ceiling.freeWithProcLimit(100 * gib, 0), 0);
+    try testing.expectEqual(@as(u64, 33_554_432), ceiling);
+    const m = try joinLoad();
+    try testing.expect(m.figure <= ceiling);
+    try testing.expectEqual(m.figure, m.peak);
+}
+
+test "loads path join: a qwen3_5 load's joins leave the map row views, and the MTP NAX trunk fingerprint reads the same" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const qwen3_5 = @import("../../../plugins/qwen3_5/plugin.zig");
+    const nax = @import("../spec/mtp_nax_profile.zig");
+    const a = testing.allocator;
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const fx = try qwen3_5.conformanceFixture(arena.allocator());
+    // The pack's projections at 4-bit, group 64: every one the fingerprint reads, so it answers true.
+    const config_json = try std.fmt.allocPrint(arena.allocator(), "{{\"quantization\":{{\"group_size\":64,\"bits\":4}},{s}", .{fx.files[0].bytes[1..]});
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = config_json });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = fx.files[1].bytes });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var cfg = try model_cfg.parseConfigFromJson(a, config_json);
+    defer cfg.deinit(a);
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var w = try model_cfg.loadModelWeights(io, a, dir, &cfg, false);
+    {
+        var names: std.ArrayList([]const u8) = .empty;
+        var it = w.map.keyIterator();
+        while (it.next()) |k| if (std.mem.endsWith(u8, k.*, ".weight") and std.mem.indexOf(u8, k.*, "_proj") != null and std.mem.indexOf(u8, k.*, ".layers.") != null and mlx.mlx_array_ndim(w.get(k.*).?) == 2)
+            try names.append(arena.allocator(), try arena.allocator().dupe(u8, k.*));
+        for (names.items) |n| {
+            var bf = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(bf);
+            try mlx.check(mlx.mlx_astype(&bf, w.get(n).?, .bfloat16, s));
+            var q = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(q);
+            try mlx.check(mlx.mlx_quantize(&q, bf, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", .{}, s));
+            const base = n[0 .. n.len - "weight".len];
+            for ([_][]const u8{ "weight", "scales", "biases" }, 0..) |leaf, i| {
+                var x = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_vector_array_get(&x, q, i));
+                try mlx.check(mlx.mlx_array_eval(x));
+                try w.put(try std.fmt.allocPrint(arena.allocator(), "{s}{s}", .{ base, leaf }), x);
+            }
+        }
+    }
+    var res = resident.Resident.adopt(w);
+    defer res.deinit();
+    // The prefix the loader keyed the pack's tensors under.
+    const prefix = for ([_][]const u8{ "language_model.model", "model.language_model", "model" }) |p| {
+        var nb: [96]u8 = undefined;
+        if (res.weights.get(try std.fmt.bufPrint(&nb, "{s}.layers.0.mlp.up_proj.weight", .{p})) != null) break p;
+    } else return error.NoLayerPrefix;
+    const trunk: nax.TrunkSource = .{ .weights = .{ .w = &res.weights, .prefix = prefix } };
+    try testing.expect(nax.trunkMatches(&cfg, trunk, false));
+    var watched: [3][]const u8 = undefined;
+    for (&watched, [_][]const u8{ "linear_attn.in_proj_z.weight", "mlp.up_proj.scales", "mlp.down_proj.weight" }) |*n, leaf| n.* = try std.fmt.allocPrint(arena.allocator(), "{s}.layers.0.{s}", .{ prefix, leaf });
+    var before: [watched.len][*]const u8 = undefined;
+    for (watched, &before) |n, *p| p.* = try dataOf(res.weights.get(n) orelse return error.MissingWeight);
+
+    const files = [_]sdk.fixture.File{.{ .name = "config.json", .bytes = config_json }};
+    const mem: sdk.fixture.MemDir = .{ .files = &files };
+    const pd = mem.packDir();
+    var parsed: abi.Parsed = .{};
+    try testing.expect(qwen3_5.table.parse(&pd, .of(config_json), .{}, null, false, &parsed).isOk());
+    defer qwen3_5.table.free_parsed(&parsed);
+    const src = res.source();
+    var why: abi.Verdict = .{};
+    const m = qwen3_5.table.load(&.{ .model_dir = .of(dir), .dir = &pd, .parsed = &parsed, .stream = .{ .ctx = s.ctx }, .weights = &src }, &why) orelse return error.PluginLoad;
+    defer qwen3_5.table.unload(m);
+    // The joined tensors are row views of their joins now, the unjoined one is where it was.
+    try testing.expect(try dataOf(res.weights.get(watched[0]).?) != before[0]);
+    try testing.expect(try dataOf(res.weights.get(watched[1]).?) != before[1]);
+    try testing.expectEqual(before[2], try dataOf(res.weights.get(watched[2]).?));
+    try testing.expect(nax.trunkMatches(&cfg, trunk, false));
+}
+
+test "loads path join: a glm5_next load holds one copy of each KDA layer's q|k|v, the rows of its 4-way join" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const glm = @import("../../../plugins/glm5_next/plugin.zig");
+    const kda_trunk = @import("../../../sdk/bases/kda_hybrid/trunk.zig");
+    const a = testing.allocator;
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const files = try kda_fixture.glmFiles(arena.allocator(), 7);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (files) |f| try tmp.dir.writeFile(io, .{ .sub_path = f.name, .data = f.bytes });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    var cfg = try model_cfg.parseConfigLegacy(io, a, dir);
+    defer cfg.deinit(a);
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var res = resident.Resident.adopt(try model_cfg.loadModelWeights(io, a, dir, &cfg, false));
+    var res_live = true;
+    defer if (res_live) res.deinit();
+    const mem: sdk.fixture.MemDir = .{ .files = files };
+    const pd = mem.packDir();
+    var parsed: abi.Parsed = .{};
+    try testing.expect(glm.table.parse(&pd, .of(files[0].bytes), .{}, null, false, &parsed).isOk());
+    defer glm.table.free_parsed(&parsed);
+    const src = res.source();
+    var why: abi.Verdict = .{};
+    const m = glm.table.load(&.{ .model_dir = .of(dir), .dir = &pd, .parsed = &parsed, .stream = .{ .ctx = s.ctx }, .weights = &src }, &why) orelse return error.PluginLoad;
+    defer glm.table.unload(m);
+    res.deinit();
+    res_live = false;
+    // A KDA layer's q|k|v rows: 3 x (2 heads x 128) over a 256 hidden, packed 8 a word.
+    const C = 3 * kda_fixture.glm.HV * kda_fixture.glm.DK;
+    const cols = kda_fixture.glm.H / 8;
+    const tm: *kda_trunk.Model = @ptrCast(@alignCast(m));
+    var copies: usize = 0;
+    for (tm.owned.items) |x| {
+        if (mlx.mlx_array_dtype(x) != .uint32 or !std.mem.eql(c_int, mlx.getShape(x), &.{ C, cols })) continue;
+        const p = try dataOf(x);
+        // A view of a join: a wider array of the model's own starts at the same address.
+        const viewed = for (tm.owned.items) |y| {
+            const sh = mlx.getShape(y);
+            if (sh.len == 2 and sh[0] > C and sh[1] == cols and mlx.mlx_array_dtype(y) == .uint32 and try dataOf(y) == p) break true;
+        } else false;
+        if (!viewed) copies += 1;
+    }
+    try testing.expectEqual(@as(usize, 0), copies);
 }

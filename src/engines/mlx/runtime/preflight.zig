@@ -16,6 +16,7 @@ const mlx_gguf = @import("../../../sdk/quant/gguf/claim.zig");
 const status = @import("../../../host/status.zig");
 const streamed = @import("../../../sdk/weights/streamed.zig");
 const resident = @import("../../../sdk/weights/resident.zig");
+const load_price = @import("../../../sdk/bill/load.zig");
 const testing = std.testing;
 
 /// A load whose own bill exceeds the memory cap is refused whatever else is resident.
@@ -295,90 +296,26 @@ pub fn preflightVerdict(with: LoadClaim, without: LoadClaim, avail_bytes: u64, d
     return .refuse;
 }
 
-/// A load's claim, bare: the bytes it keeps, exact from the tensor headers (the tensor visitor's bytes at MLX's
-/// allocation size, the drafter, the MTP sidecar, the coarse head, the n-gram table), and its own transient beside
-/// them, estimated. Its one figure is what RAM eviction, the registry gate, the host preflight and the reserve compare
-/// (C1, LJ06, LJ07): no margin on the exact bytes, 5/4 on the transient (D20). A refusal quotes this figure, the bar
-/// it set, never a peak beside a different comparison.
-pub const LoadClaim = struct {
-    exact: u64 = 0,
-    transient: u64 = 0,
+pub const LoadClaim = load_price.LoadClaim;
+pub const PackTransient = load_price.PackTransient;
+pub const loadTransientBytes = load_price.loadTransientBytes;
+pub const JoinRole = load_price.JoinRole;
+pub const joinRole = load_price.joinRole;
+pub const Joins = load_price.Joins;
 
-    pub fn figure(c: LoadClaim) u64 {
-        return c.exact +| c.transient +| c.transient / 4;
-    }
-};
-
-/// What the loader holds beside the weights it keeps, read off the pack's headers (`packTransient`).
-pub const PackTransient = struct {
-    /// Bytes of the quantized projections a plugin joins into one buffer at load (q/k/v, gate/up, the GDN
-    /// projections; `sdk/blocks/linear/fused_rows.zig` `fuseRowGroup`). The join evaluates its inputs and keeps the
-    /// joined copy; the originals stay alive in the driver's tensor map until the plugin's load returns
-    /// (`plugin/driver.zig` frees the map then), so every joined group's sources are held beside its copy at once.
-    fused: u64 = 0,
-    /// The largest single tensor: a dtype cast at first evaluation (f16 to bf16, the Hadamard tables) and the lane
-    /// tiling's contiguous copy hold one tensor's second copy at a time.
-    largest: u64 = 0,
-};
-
-/// A load's own transient (bare, estimated; the reserve puts the margin on it), priced from what the loader allocates
-/// beside the weights, phase by phase. Each tensor is read straight into its own MLX buffer (`mlx_load_safetensors`,
-/// a lazy `Load` per tensor, no staging buffer), so an unconverted tensor costs nothing beyond its kept bytes. The
-/// phases run one after another, so the transient is the largest of:
-///   - the joined projections' sources, held until the plugin load returns (`fused`);
-///   - one tensor's second copy: a cast or a lane tile (`largest`, plus the tile's packed scales, a sixteenth);
-///   - the coarse head's build: `coarse` kept bytes are built from 32,768-row bf16 chunks of the trunk head
-///     (`sdk/spec/mtp/mtp.zig` `requantizeRows`), one chunk alive at a time, and the final concatenation holds its
-///     parts and its output together (one more `coarse`);
-///   - a drafter's conversion: a DFlash sidecar quantized at load keeps its bf16 buffers in MLX's pool until the load
-///     clears it, a Gemma drafter dequantizes once; both up to its file bytes (`drafter_disk`).
-pub fn loadTransientBytes(pack: PackTransient, coarse: u64, hidden: u64, drafter_disk: u64) u64 {
-    const tile = pack.largest +| pack.largest / 16;
-    const head: u64 = if (coarse > 0) coarse +| 32_768 * hidden * 2 else 0;
-    return @max(@max(pack.fused, tile), @max(head, drafter_disk));
-}
-
-/// Whether a kept tensor is a source of a joined projection: a quantized q/k/v, gate/up or GDN projection outside the
-/// routed experts (MoE expert stacks are not joined).
-pub fn joinedSource(name: []const u8, dtype: []const u8) bool {
-    if (std.mem.indexOf(u8, name, "expert") != null or std.mem.indexOf(u8, name, "switch_mlp") != null) return false;
-    const groups = [_][]const u8{ "q_proj.", "k_proj.", "v_proj.", "gate_proj.", "up_proj.", "in_proj_qkv.", "in_proj_z.", "in_proj_a.", "in_proj_b.", "in_proj_ba.", "in_proj_qkvz." };
-    var hit = false;
-    for (groups) |g| if (std.mem.indexOf(u8, name, g) != null) {
-        hit = true;
-        break;
-    };
-    if (!hit) return false;
-    // Only quantized triples join: the packed weight is integer, its scales and biases come with it.
-    if (std.mem.endsWith(u8, name, ".scales") or std.mem.endsWith(u8, name, ".biases")) return true;
-    return std.mem.endsWith(u8, name, ".weight") and std.mem.startsWith(u8, dtype, "U");
-}
-
-/// The pack's transient terms over the engine's tensor visitor: the tensors the plugin keeps, at MLX's allocation
-/// size. Zeros when the headers cannot be read (the load then fails by name on its own).
+/// The pack's transient terms over the engine's tensor visitor: the tensors the plugin keeps, at MLX's allocation size.
+/// Zeros when the headers cannot be read (the load then fails by name on its own).
 pub fn packTransient(io: std.Io, gpa: std.mem.Allocator, model_dir: []const u8, config: *const model_mod.ModelConfig) PackTransient {
-    const bill_resident = @import("../../../sdk/bill/resident.zig");
-    var pack = bill_resident.readPackHeaders(io, gpa, model_dir, &.{}, null) catch return .{};
-    defer pack.deinit();
-    const keep: bill_resident.Keep = if (config.plugin) |b| .{ .p = &b.parsed, .key = b.table.weights.keep_key } else .{};
-    var out: PackTransient = .{};
-    const Walk = struct {
-        fn each(user: ?*anyopaque, t: *const abi.StoredTensor) callconv(.c) bool {
-            const o: *PackTransient = @ptrCast(@alignCast(user.?));
-            o.largest = @max(o.largest, t.bytes);
-            if (joinedSource(t.name.slice(), t.dtype.slice())) o.fused +|= t.bytes;
-            return true;
-        }
-    };
-    bill_resident.forEachTensor(gpa, &pack, keep, &out, &Walk.each) catch return .{};
-    return out;
+    const keep: @import("../../../sdk/bill/resident.zig").Keep = if (config.plugin) |pl| .{ .p = &pl.parsed, .key = pl.table.weights.keep_key } else .{};
+    return load_price.packTransient(io, gpa, model_dir, keep);
 }
 
 /// A text load's claim from its parts: the resident tensor bytes, the drafter, the MTP sidecar, the coarse head and
-/// the n-gram table (LJ02), and the transient of loading them.
+/// the n-gram table (LJ02), the largest join, and the transient of loading them.
 pub fn textLoadClaim(io: std.Io, config: *const model_mod.ModelConfig, pack: PackTransient, model_bytes: u64, drafter_bytes: u64, drafter_disk: u64, mtp_bytes: u64, coarse_bytes: u64) LoadClaim {
     return .{
         .exact = model_bytes +| drafter_bytes +| mtp_bytes +| coarse_bytes +| pleTableBill(io, config),
+        .join = pack.join,
         .transient = loadTransientBytes(pack, coarse_bytes, config.hidden_size, drafter_disk),
     };
 }
@@ -796,23 +733,6 @@ test "memInsufficientForLoad: the load's one figure against free RAM, and the un
     try std.testing.expect(!memInsufficientForLoad(flash.figure(), 118_330 * MB));
     // Still refuses when the box genuinely cannot fit it.
     try std.testing.expect(memInsufficientForLoad(flash.figure(), 108 * GB));
-}
-
-test "load transient: the largest of the joined sources, one tensor's second copy, the coarse head's build and a drafter's conversion" {
-    const MB: u64 = 1024 * 1024;
-    // A dense pack whose joined projections hold 9 GB beside their copies: they dominate.
-    try std.testing.expectEqual(9000 * MB, loadTransientBytes(.{ .fused = 9000 * MB, .largest = 800 * MB }, 0, 4096, 0));
-    // A MoE pack: one 1.6 GB expert stack's tile copy, then the coarse head's build (its bytes plus one bf16 chunk).
-    try std.testing.expectEqual(1700 * MB, loadTransientBytes(.{ .fused = 300 * MB, .largest = 1600 * MB }, 0, 4096, 0));
-    try std.testing.expectEqual(2400 * MB + 32_768 * 4096 * 2, loadTransientBytes(.{ .fused = 300 * MB, .largest = 1600 * MB }, 2400 * MB, 4096, 0));
-    // A drafter quantized at load: its file bytes stay in MLX's pool until the load clears it.
-    try std.testing.expectEqual(3000 * MB, loadTransientBytes(.{ .fused = 300 * MB, .largest = 100 * MB }, 0, 4096, 3000 * MB));
-    // Only quantized, non-expert projections join.
-    try std.testing.expect(joinedSource("model.layers.3.self_attn.q_proj.weight", "U32"));
-    try std.testing.expect(joinedSource("model.layers.3.self_attn.k_proj.scales", "BF16"));
-    try std.testing.expect(!joinedSource("model.layers.3.self_attn.q_proj.weight", "BF16"));
-    try std.testing.expect(!joinedSource("model.layers.3.mlp.experts.gate_proj.weight", "U32"));
-    try std.testing.expect(!joinedSource("model.layers.3.self_attn.o_proj.weight", "U32"));
 }
 
 test "availForLoad: only a load that would be refused makes media residency let go" {

@@ -18,6 +18,7 @@ const mlx = @import("../../mlx/ffi.zig");
 const resident_weights = @import("../weights/resident.zig");
 const kit_alloc = @import("../bill/alloc.zig");
 const kit_resident = @import("../bill/resident.zig");
+const load_price = @import("../bill/load.zig");
 const run_mod = @import("../bases/run.zig");
 const Resident = resident_weights.Resident;
 const loadWeightsOpt = @import("../weights/load.zig").loadWeightsOpt;
@@ -220,6 +221,9 @@ pub const Loaded = struct {
     kind: model_abi.StreamKind = .cpu,
     /// MLX active memory before the fixture's weights loaded, on the GPU stream (0 elsewhere).
     active_before_load: usize = 0,
+    /// The load's peak in an account of its own, on the GPU stream (0 elsewhere): the tensors read, the plugin's load
+    /// and the map freed at its end, as the engine's load runs.
+    load_peak: u64 = 0,
 
     pub const Opts = struct {
         /// The load's settings (`LoadCtx.settings_json`, the parse's too).
@@ -256,8 +260,19 @@ pub const Loaded = struct {
         // The engine's loader reads the fixture's tensors, as it does for a served pack.
         // The towers its parse declares load too, as a served load keeps them.
         const caps = self.parsed.caps;
+        if (opts.gpu) {
+            _ = accounts.close(load_account, accounts.unscoped);
+            accounts.mlx_account_reset_peak(load_account);
+        }
+        const prev_account = if (opts.gpu) accounts.enter(load_account) else 0;
+        // Its bytes go back to the scope the load ran in.
+        defer if (opts.gpu) {
+            accounts.leave(prev_account);
+            _ = accounts.close(load_account, prev_account);
+        };
         var weights = Resident.adopt(try loadWeightsOpt(io, std.heap.c_allocator, self.staged.path, .{ .vision = caps.images or caps.video or caps.audio, .audio_tower = caps.audio }));
-        defer weights.deinit();
+        var weights_live = true;
+        defer if (weights_live) weights.deinit();
         if (opts.zero_experts) {
             var it = weights.weights.map.iterator();
             while (it.next()) |e| if (streamed.expertTensor(e.key_ptr.*)) {
@@ -277,6 +292,12 @@ pub const Loaded = struct {
             if (why.code == .unsupported) return error.UnsupportedOnThisDevice;
             return fail(name, "load of its fixture", why.why);
         };
+        weights.deinit();
+        weights_live = false;
+        if (opts.gpu) {
+            _ = mlx.mlx_synchronize(self.stream);
+            self.load_peak = accounts.mlx_account_stat_of(load_account).peak;
+        }
         return self;
     }
     pub fn close(self: *Loaded) void {
@@ -451,6 +472,7 @@ fn expectModel(io: std.Io, a: Allocator, s: Subject, t: *const model_abi.ModelTa
     std.debug.print("conformance accounts: plugin {s}: estimate {s}: kv_per_token {d}, shell layers {d} kv heads {d} head dim {d}, state_per_token {d}, fixed_slot_bytes {d}\n", .{ name, if (priced_bill) "priced" else "unpriced", b1.kv_per_token, sh.num_hidden_layers, sh.num_key_value_heads, sh.head_dim, b1.state_per_token, b1.fixed_slot_bytes });
     try expectBillOnTwoThreads(name, t, &pack.parsed, pack.kind);
     try expectResidentBytes(t, &pack, if (b1.billFlags()) |f| f.prices_request else false);
+    try listLoadPrice(t, &pack);
 
     inline for (@typeInfo(model_abi.Mode).@"enum".field_names) |f| try expectForward(a, &pack, @field(model_abi.Mode, f));
     try expectPrice(a, &pack, if (t.cache.layout != null) layers[0..n] else null);
@@ -1121,6 +1143,34 @@ fn expectResidentBytes(t: *const model_abi.ModelTable, pack: *const Loaded, pric
         priceGap(pack.name, "the load keeps other bytes than its resident_bytes_on", 0, kept, est);
         return error.Conformance;
     }
+}
+
+/// The recorder slot a fixture's load is measured in, past the ones a reserve opens.
+const load_account: u32 = accounts.max - 3;
+
+/// The load's price as the engine's preflight makes it over the staged pack (`sdk/bill/load.zig`: the kept bytes the
+/// plugin's resident bill names, else the shards', and the largest join and the transient beside them) against the
+/// load's measured peak, listed per plugin. GAP: the load held more than its price.
+fn listLoadPrice(t: *const model_abi.ModelTable, pack: *const Loaded) !void {
+    if (pack.kind != .gpu) return;
+    const io = pack.staged.io;
+    const gpa = std.heap.c_allocator;
+    const shards = resident_weights.shardBytes(io, pack.staged.path);
+    var exact = shards;
+    var pv: kit_resident.PackVisitor = .{ .io = io, .gpa = gpa, .model_dir = pack.staged.path, .keep = .{ .p = &pack.parsed, .key = t.weights.keep_key } };
+    const tensors = pv.visitor();
+    const v: Verdict = if (t.weights.residentBytesOf()) |f|
+        f(&pack.parsed, .of(""), pack.kind, &tensors, &exact)
+    else if (t.weights.residentBytesOn()) |f|
+        f(&pack.parsed, .of(pack.staged.path), .of(""), shards, pack.kind, &exact)
+    else if (t.weights.resident_bytes) |f|
+        f(&pack.parsed, .of(pack.staged.path), .of(""), shards, &exact)
+    else
+        .ok;
+    if (!v.isOk()) return fail(pack.name, "its resident bill refuses its own fixture", v.why);
+    const pt = load_price.packTransient(io, gpa, pack.staged.path, .{ .p = &pack.parsed, .key = t.weights.keep_key });
+    const claim: load_price.LoadClaim = .{ .exact = exact, .join = pt.join, .transient = load_price.loadTransientBytes(pt, 0, 0, 0) };
+    std.debug.print("conformance load: plugin {s}: {s}; peak {d} B of price {d} B (exact {d}, largest join {d}, transient {d})\n", .{ pack.name, if (pack.load_peak > claim.figure()) "GAP" else "OK", pack.load_peak, claim.figure(), claim.exact, claim.join, claim.transient });
 }
 
 /// Whether the engine serves this device's plugins on the GPU stream: it runs Metal kernels there.

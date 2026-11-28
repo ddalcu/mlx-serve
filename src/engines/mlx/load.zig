@@ -166,8 +166,9 @@ fn loadBody(sch: *Scheduler, params: anytype) !void {
     if (!scheduler_mod.skip_mem_preflight) {
         const gb = 1024.0 * 1024.0 * 1024.0;
         const avail_bytes = availForLoad(sch.io, claim.figure());
-        log.info("[preflight] weights ~{d:.2} GB, load transient ~{d:.2} GB, available {d:.2} GB\n", .{
+        log.info("[preflight] weights ~{d:.2} GB, largest join {d:.2} GB, load transient ~{d:.2} GB, available {d:.2} GB\n", .{
             @as(f64, @floatFromInt(model_bytes)) / gb,
+            @as(f64, @floatFromInt(claim.join)) / gb,
             @as(f64, @floatFromInt(claim.transient)) / gb,
             @as(f64, @floatFromInt(avail_bytes)) / gb,
         });
@@ -201,7 +202,8 @@ fn loadBody(sch: *Scheduler, params: anytype) !void {
     // registry gate read (C1). The model's account opens now; the load runs in it, so its held bytes cover the claim as
     // the weights land, and they stay the model's after the claim ends.
     const model_account = reserve_live.openModel(sch, params.entry);
-    try reserve_live.loadClaim(sch, claim.exact, claim.transient, params.config, model_account);
+    const held = claim.reserved();
+    try reserve_live.loadClaim(sch, held.exact, held.transient, params.config, model_account);
     var claim_open = true;
     defer if (claim_open) reserve_live.endJob(sch, .load);
     const load_scope = reserve_live.scope(sch, model_account);
