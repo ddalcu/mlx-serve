@@ -50,6 +50,9 @@ load, the draft round and the fixture; `vision.zig` + `media.zig` the image towe
   it; either `=0`, or a prompt it does not take, reads main's); `relattn.metal` (8x8 SIMD matrices, 4x the time a key)
   serves a GPU without NAX. A masked key's value still enters P V at weight 0 in its
   32-key tile: a NaN there reaches the row.
+- **A tile one SIMD group's lanes exchange through threadgroup memory is ordered by the threadgroup's barriers**
+  (`relative_attention_nax.metal`'s bias rows, every group passing them where group 0 stages): with SIMD-group barriers
+  alone, a sliding read behind an earlier chunk's keys moved 8 of a group's rows between repeats. Guard: `repeats bit for bit`.
 - **Reads of at most `small_rows` rows build a mask (`relmask.metal`) and use MLX's attention**, which beats the flash
   kernel (`relattn.metal`, mlx-lm's, MIT: 16 keys at a time on one threadgroup) at a few rows' latency.
 - **2 to `packed_rows` rows (64) read the packed expert banks in place, their picks GROUPED by expert** (`group`: tiles

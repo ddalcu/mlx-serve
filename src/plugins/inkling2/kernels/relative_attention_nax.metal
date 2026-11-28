@@ -116,17 +116,14 @@ for (int kb = kb_lo; kb < kb_hi; kb++) {
   const int c_hi = c_lo + BK - 1;
   const bool plain = off + srow_lo - c_hi >= R && (WINDOW == 0 || off + srow_hi - c_lo < WINDOW) && c_lo >= start
       && c_hi < S && srow_lo + kU - 1 < L;
-  if (plain) {
-    OMLX_NAX_UNROLL
-    for (short i = 0; i < stile_t::kElemsPerTile; i++) {
-      Stile.elems()[i] *= scale2;
-    }
-  } else {
-    // The block's least distance; past R every bias is zero (a last block's ragged keys or rows).
-    const int dbase = off + srow_lo - c_lo - (BK - 1);
-    const bool near = dbase < R;
+  // The block's least distance for this group's rows; past R every bias is zero (a last block's ragged keys or rows).
+  const int dbase = off + srow_lo - c_lo - (BK - 1);
+  const bool near = !plain && dbase < R;
+  // A group's bias tile crosses its lanes through threadgroup memory, so the threadgroup's barriers order its writes
+  // and reads: every group passes both wherever group 0 stages (its rows are the threadgroup's nearest to the block).
+  if (off + q0 - c_lo - (BK - 1) < R) {
+    omlx_nax::NAXTile<float, 1, 2> M0, M1;
     if (near) {
-      omlx_nax::NAXTile<float, 1, 2> M0, M1;
       M0.clear();
       M1.clear();
       omlx_nax::NAXTile<T, 1, 2> P0, P1;
@@ -136,7 +133,9 @@ for (int kb = kb_lo; kb < kb_hi; kb++) {
           P0.frag_at(0, 0), P0.frag_at(0, 1), metal::false_type{});
       stile_t::NAXFrag_t::mma(M1.frag_at(0, 0), M1.frag_at(0, 1), Rtile.frag_at(0, 0), metal::false_type{},
           P1.frag_at(0, 0), P1.frag_at(0, 1), metal::false_type{});
-      simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (near) {
       OMLX_NAX_UNROLL
       for (short f = 0; f < 4; f++) {
         thread auto& mf = f < 2 ? M0.frag_at(0, f) : M1.frag_at(0, f - 2);
@@ -149,8 +148,15 @@ for (int kb = kb_lo; kb < kb_hi; kb++) {
           }
         }
       }
-      simdgroup_barrier(mem_flags::mem_threadgroup);
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (plain) {
+    OMLX_NAX_UNROLL
+    for (short i = 0; i < stile_t::kElemsPerTile; i++) {
+      Stile.elems()[i] *= scale2;
+    }
+  } else {
     OMLX_NAX_UNROLL
     for (short ik = 0; ik < TK; ik++) {
       thread auto& fg = Stile.frag_at(0, ik);
