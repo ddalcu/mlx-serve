@@ -1,0 +1,51 @@
+A test seam in MLX's Metal allocator: `mlx_serve_metal_alloc_fill(byte)` makes every buffer `malloc` hands out,
+from the pool or new, start as that byte (a negative value turns it off; off unless a caller sets it). A kernel that
+reads bytes no producer wrote then reads the fill, the same in every run, instead of what an earlier buffer left in
+the pool, which depends on GPU timing. The fill runs on the CPU after the allocator's lock is released; a buffer the
+pool hands back has finished its last command buffer, so nothing on the GPU still reads it.
+
+--- a/mlx/backend/metal/allocator.cpp
++++ b/mlx/backend/metal/allocator.cpp
+@@ -7,8 +7,10 @@
+ 
+ #include <mach/vm_page_size.h>
+ #include <unistd.h>
++#include <atomic>
+ #include <cassert>
+ #include <cstdlib>
++#include <cstring>
+ #include <limits>
+ 
+ namespace mlx::core {
+@@ -43,6 +45,10 @@
+ 
+ namespace metal {
+ 
++// mlx-serve: while set (0-255), every buffer malloc hands out is filled with this byte first, so a kernel that reads
++// bytes no producer wrote reads the fill instead of what an earlier buffer left there. -1 = off. A test seam.
++static std::atomic<int> alloc_fill{-1};
++
+ MetalAllocator::MetalAllocator(Device& d)
+     : device_(d.mtl_device()),
+       residency_sets_(d.residency_sets()),
+@@ -178,6 +184,11 @@
+   if (buffer_cache_.cache_size() > max_pool_size_) {
+     num_resources_ -= buffer_cache_.release_cached_buffers(
+         buffer_cache_.cache_size() - max_pool_size_);
++  }
++
++  lk.unlock();
++  if (int fill = alloc_fill.load(std::memory_order_relaxed); fill >= 0) {
++    std::memset(buf->contents(), fill, buf->length());
+   }
+ 
+   Buffer buffer(static_cast<void*>(buf));
+@@ -308,3 +319,8 @@
+ }
+ 
+ } // namespace mlx::core
++
++// mlx-serve: `alloc_fill` above; a negative `fill` turns it off.
++extern "C" __attribute__((visibility("default"))) void mlx_serve_metal_alloc_fill(int fill) {
++  mlx::core::metal::alloc_fill.store(fill < 0 ? -1 : (fill & 0xff), std::memory_order_relaxed);
++}
