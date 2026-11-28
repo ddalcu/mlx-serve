@@ -1582,6 +1582,47 @@ test "inkling2 kernels: at its narrowest group the mid kernel folds every sum" {
     }
 }
 
+// Bar: a long cache's one-row read through `relread` + `relcomb` matches MLX's attention under the same bias and
+// sinks (bf16 and f16, 24 query heads over 8 KV heads of 128, the keys a view of a longer buffer), and declines a
+// sliding visit and a short cache.
+test "inkling2 kernels: the one-row split read matches MLX's attention over a long cache" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    var s = try Stage.init(a);
+    defer s.deinit();
+    var L = s.body.layers[1];
+    L.global = true;
+    const r: c_int = ops.shape(L.rel_proj)[1];
+    const heads: c_int = 24;
+    const kv_heads: c_int = 8;
+    const hd: c_int = 128;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, 128));
+    const sdpa = @import("../../sdk/bases/blocks/decoder_attention.zig").sdpaSinks;
+    var seed: u64 = 17000;
+    for ([_]ops.Dtype{ .bfloat16, .float16 }) |dt| for ([_]c_int{ kernels.relread_min_keys + 3, 20011 }) |keys| {
+        var g = ops.Graph.init(a, fx_stream);
+        defer g.deinit();
+        seed += 10;
+        const consts: layers.Consts = .{ .ones_gate = try g.ones(&.{heads * hd}, .float32), .attn_scale = try g.scalar(scale, .float32) };
+        const q = try randomRow(&g, a, seed, &.{ 1, heads, 1, hd }, 1.0, dt);
+        const k = try g.sliceAxis(try randomRow(&g, a, seed + 1, &.{ 1, kv_heads, keys + 64, hd }, 1.0, dt), 2, 0, keys);
+        const v = try g.sliceAxis(try randomRow(&g, a, seed + 2, &.{ 1, kv_heads, keys + 64, hd }, 1.0, dt), 2, 0, keys);
+        // prep's bias row: zero before the last R keys.
+        const near = try randomRow(&g, a, seed + 3, &.{ 1, heads, 1, r }, 1.0, dt);
+        const bias = try g.concat(&.{ try g.zeros(&.{ 1, heads, 1, keys - r }, dt), near }, 3);
+        const sinks = try randomRow(&g, a, seed + 4, &.{heads}, 1.0, dt);
+        const got = (try kernels.relRead(&g, &L, &consts, q, k, v, bias, sinks, scale)) orelse return error.TestRelReadDeclined;
+        const want = try sdpa(&g, q, k, v, scale, "array", bias, sinks, false);
+        var label: [64]u8 = undefined;
+        try expectClose(got, want, 1e-2, try std.fmt.bufPrint(&label, "one-row split read ({s}, {d} keys)", .{ @tagName(dt), keys }));
+        var sliding = L;
+        sliding.global = false;
+        try testing.expect((try kernels.relRead(&g, &sliding, &consts, q, k, v, bias, sinks, scale)) == null);
+        const short = kernels.relread_min_keys - 1;
+        try testing.expect((try kernels.relRead(&g, &L, &consts, q, try g.sliceAxis(k, 2, 0, short), try g.sliceAxis(v, 2, 0, short), try g.sliceAxis(bias, 3, 0, short), sinks, scale)) == null);
+    };
+}
+
 // Bar: as above; the picks are the chain's experts, each at its chain weight.
 test "inkling2 kernels: the mid kernels serve the values of the chain they replace" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;

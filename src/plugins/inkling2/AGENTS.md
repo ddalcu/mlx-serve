@@ -132,6 +132,9 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
 - **The draft head loads on Apple9+ only, with the kernels on** (`draftsOn`, told to the engine by `NativeDrafter.active`):
   on an M1 a few-row verify costs so much more than a step that drafted decode ran under serial, and only the kernels
   serve a verified or batched visit (`MLX_SERVE_INKLING2_FUSED=0` also batches no slots).
+- **A one-row global read of a bf16 or f16 cache from `relread_min_keys` keys runs `relread` + `relcomb`** (`relRead`):
+  a threadgroup takes a split of one KV head's keys for all its query heads, so a K/V row crosses the bus once (MLX's
+  2-pass read takes a key a SIMD step per query head). The crossover is provisional until each GPU family measures it.
 - **A one-row read of a quantized cache runs off the packed words** (`layers.packedRead`: the SDK's decode kernel under a bias a
   head and the sinks, from `KV_ATTN_FUSED_MIN_TK` keys; on NAX too, where only this read takes the simdgroup-matrix kernel):
   dense, every global visit dequantized its whole cache each token (-30% at 32K). `auto` engages it from an 8192-token prompt.
@@ -186,8 +189,8 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
   splice, a verified block's commit, batched slots against each slot alone (CPU) or reordered and re-neighboured
   (GPU), and each kernel against its chain.
 - `contract.zig`: `gated`, `state`, `relmask`, `act`, `sum`, `topk`, `gate` (its one-row arm), `relsplit`, `relattn_nax`,
-  `relsplit_nax`, `relsplit_lanes`, `relcomb`, `relslots`, `markov_rnn`, `markov_fold`, `markov_pick`, `markov_fold_batch`,
-  `markov_pick_batch`, `markov_pick_sample`, `oproj`, `router`, `norm`, `dflash_attn`.
+  `relsplit_nax`, `relsplit_lanes`, `relcomb`, `relread`, `relslots`, `markov_rnn`, `markov_fold`, `markov_pick`,
+  `markov_fold_batch`, `markov_pick_batch`, `markov_pick_sample`, `oproj`, `router`, `norm`, `dflash_attn`.
 - Contract entries owed (GPU proofs in `proof_test.zig` cover each): `pre`, `prep`, `mid`, `ups`, `downs`, `relattn`,
   `gate`'s prompt arm, `group`, `ups_grp`, `downs_grp`, `few_tail`, `topk_group`, `tile_scan`, `moe_wide`,
   `markov_fold_q8`, `markov_pick_rnn`,

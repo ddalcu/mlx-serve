@@ -114,6 +114,7 @@ pub var relsplit_nax_kernel: Kernel = .{ .name = "msv_inkling2_relsplit_nax", .i
 pub var relsplit_lanes_kernel: Kernel = .{ .name = "msv_inkling2_relsplit_lanes", .ins = &.{ "q", "k0", "k1", "k2", "k3", "v0", "v1", "v2", "v3", "q0", "q1", "q2", "q3", "kb", "vb", "rel", "sinks", "GATE", "TMETA", "sizes", "params" }, .outs = &.{ "PART", "ML", "OUT" }, .source = kernelSource("plugins/inkling2/kernels/relsplit_lanes.metal"), .header = lanes_header, .contiguous = false };
 pub var relsplit_kernel: Kernel = .{ .name = "msv_inkling2_relsplit", .ins = &.{ "q", "k", "v", "kb", "vb", "rel", "sinks", "sizes", "scale" }, .outs = &.{ "PART", "ML" }, .source = kernelSource("plugins/inkling2/kernels/relsplit.metal"), .contiguous = false };
 pub var relcomb_kernel: Kernel = .{ .name = "msv_inkling2_relcomb", .ins = &.{ "PART", "ML", "GATE" }, .outs = &.{"OUT"}, .source = kernelSource("plugins/inkling2/kernels/relcomb.metal") };
+pub var relread_kernel: Kernel = .{ .name = "msv_inkling2_relread", .ins = &.{ "q", "k", "v", "bias", "sinks", "sizes", "scale" }, .outs = &.{ "PART", "ML" }, .source = kernelSource("plugins/inkling2/kernels/relread.metal"), .contiguous = false };
 /// The Markov kernels' argmax order.
 const markov_header = kernelSource("plugins/inkling2/kernels/markov_header.metal");
 pub var markov_rnn_kernel: Kernel = .{ .name = "msv_inkling2_markov_rnn", .ins = &.{ "W", "B", "ST", "PREV", "ROWS", "NEW", "TOK", "AT" }, .outs = &.{"P"}, .source = kernelSource("plugins/inkling2/kernels/markov_rnn.metal") };
@@ -966,6 +967,54 @@ pub fn splitJoin(g: *Graph, parts: [2]Array, gate_sigmoid: Array, s: c_int, dt: 
     return o[0];
 }
 
+/// The fewest keys a one-row global read takes `relread` at, on every GPU family until a measured crossover replaces
+/// it: under it the read is short and MLX's vector kernel is no slower.
+pub const relread_min_keys = 4096;
+/// `relread.metal`'s SIMD groups a threadgroup.
+pub const relread_sgs = 4;
+
+/// `relread.metal`: one row's splits over `k`, `v` `[1, Hkv, keys, hd]` under `bias` `[1, H, 1, keys]` (read at the
+/// last `r` keys) and `sinks` `[H]`, q `[1, H, 1, hd]`: each split's unnormalised sums `[splits, H, hd]` and (max, sum)
+/// `[splits, H, 2]`, f32, `relcomb`'s layout. Keys a split as `splitKps` sizes them for one lane.
+pub fn relReadParts(g: *Graph, q: Array, k: Array, v: Array, bias: Array, sinks: Array, r: c_int, scale: Array) ![2]Array {
+    const heads = ops.shape(q)[1];
+    const hd = ops.shape(q)[3];
+    const kv_heads = ops.shape(k)[1];
+    const keys = ops.shape(k)[2];
+    const kps = splitKps(keys, 1);
+    const splits = @divTrunc(keys + kps - 1, kps);
+    return launchGrid(g, &relread_kernel, &.{ q, k, v, bias, sinks, try g.fromSlice(i32, &.{ keys, kps }, &.{2}), scale }, 2, .{
+        .{ .shape = &.{ splits, heads, hd }, .dtype = .float32 },
+        .{ .shape = &.{ splits, heads, 2 }, .dtype = .float32 },
+    }, .{ splits * 32 * relread_sgs, kv_heads, 1 }, .{ 32 * relread_sgs, 1, 1 }, &.{
+        .{ "T", .{ .dtype = ops.dtype(q) } }, .{ "D", .{ .int = hd } },
+        .{ "HQ", .{ .int = heads } },         .{ "HKV", .{ .int = kv_heads } },
+        .{ "R", .{ .int = r } },              .{ "NSG", .{ .int = relread_sgs } },
+    });
+}
+
+/// One row's read of a global visit's bf16 or f16 cache, `k`, `v` `[1, Hkv, keys, hd]` (the view after the append),
+/// under `bias` `[1, H, 1, keys]` and `sinks` `[H]`: `relread` + `relcomb`, `[1, 1, H * hd]` ungated. The query heads
+/// of a KV head share each K/V row. Null where it does not serve the read: a sliding visit, under `relread_min_keys`,
+/// another dtype or head width, no load constants.
+pub fn relRead(g: *Graph, L: *const Layer, load_consts: ?*const layers.Consts, q: Array, k: Array, v: Array, bias: Array, sinks: Array, scale: f32) !?Array {
+    if (!L.global or !mlx.streamIsGpu(g.s) or !enabled()) return null;
+    const consts = load_consts orelse return null;
+    const dt = ops.dtype(q);
+    if ((dt != .bfloat16 and dt != .float16) or ops.dtype(k) != dt or ops.dtype(v) != dt or ops.dtype(bias) != dt) return null;
+    const heads = ops.shape(q)[1];
+    const hd = ops.shape(q)[3];
+    const kv_heads = ops.shape(k)[1];
+    const keys = ops.shape(k)[2];
+    if (keys < relread_min_keys or ops.shape(bias)[3] != keys or ops.shape(q)[2] != 1) return null;
+    if (@rem(heads, kv_heads) != 0 or @divTrunc(heads, kv_heads) > 8 or (hd != 64 and hd != 128 and hd != 256)) return null;
+    const gate_n: usize = @intCast(heads * hd);
+    if (consts.ones_gate.ctx == null or mlx.mlx_array_size(consts.ones_gate) != gate_n) return null;
+    const sc = if (consts.attn_scale.ctx != null) consts.attn_scale else try g.scalar(scale, .float32);
+    const parts = try relReadParts(g, q, k, v, bias, sinks, ops.shape(L.rel_proj)[1], sc);
+    return try splitJoin(g, parts, consts.ones_gate, 1, dt);
+}
+
 /// Lanes one launch of `relsplit_nax.metal` reads: 4 dense (K, V per lane) or 2 quantized (6 packed KV buffers per lane,
 /// 30 buffers <= 31).
 pub const nax_lanes = 4;
@@ -1352,7 +1401,7 @@ fn attend(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*const la
     if (ops.shape(dv.k)[2] != ops.shape(p.bias)[3]) return error.Inkling2KvView;
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
     const row_sinks = try g.reshape(sinks, &.{heads});
-    const attn = (try layers.packedRead(g, view, p.q, p.bias, row_sinks, scale)) orelse try sdpaSinks(g, p.q, dv.k, dv.v, scale, "array", p.bias, row_sinks, false);
+    const attn = (try layers.packedRead(g, view, p.q, p.bias, row_sinks, scale)) orelse (try relRead(g, L, consts, p.q, dv.k, dv.v, p.bias, row_sinks, scale)) orelse try sdpaSinks(g, p.q, dv.k, dv.v, scale, "array", p.bias, row_sinks, false);
     return if (raw) attn else gated(g, attn, p.gate, 1);
 }
 

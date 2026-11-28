@@ -2001,6 +2001,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
         .rel_params = try at.keep(&consts_g, try consts_g.fromSlice(f32, &.{ attn_sc, c.log_alpha }, &.{2})),
         .zero_i32 = try at.keep(&consts_g, try consts_g.zeros(&.{1}, .int32)),
         .zero_tmeta = try at.keep(&consts_g, try consts_g.zeros(&.{ 1, 2 }, .int32)),
+        .ones_gate = try at.keep(&consts_g, try consts_g.ones(&.{@as(c_int, @intCast(c.num_attention_heads * c.head_dim))}, .float32)),
     };
     m.base.weights = .{
         .embed = .{ .table = embed, .hidden = hidden, .act = .bfloat16 },

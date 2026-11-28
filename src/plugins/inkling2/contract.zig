@@ -1409,6 +1409,222 @@ const RelSplit = struct {
     }
 };
 
+const RNSG = kernels.relread_sgs;
+/// Keys a SIMD load and the read's streams a split (`relread.metal`: a SIMD group's parts, then its groups).
+const RKPL = 32 / (SD / 8);
+const RU = 4;
+const read_launch = metal.Launch{ .name = "msv_inkling2_relread", .inputs = &.{ "q", "k", "v", "bias", "sinks", "sizes", "scale" }, .outputs = &.{ "PART", "ML" }, .source = source("plugins/inkling2/kernels/relread.metal"), .contiguous = false, .tg_bytes = 4 * (2 * RNSG * SG + RNSG * SG * SD), .m1 = 1024, .m2 = 1024 };
+
+/// One row's split read behind a global layer's long cache: rows = KV heads, n = 1, k = keys. Each split is RNSG x
+/// RKPL streams, each an online softmax over U-key blocks, joined max first.
+const RelRead = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch = &read_launch,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    /// `[HQ, SD]`, `[HKV, S, SD]` twice, `[HQ, S]`, `[HQ]`.
+    q: []f64 = &.{},
+    k: []f64 = &.{},
+    v: []f64 = &.{},
+    bias: []f64 = &.{},
+    sinks: []f64 = &.{},
+    scale: f64 = @as(f32, 1.0 / @sqrt(@as(f32, SD))),
+    args: [7]mlx.mlx_array = undefined,
+
+    const Self = @This();
+
+    fn init(a: std.mem.Allocator) Self {
+        return .{ .rig = metal.Rig.init(a), .arena = .init(a) };
+    }
+
+    pub fn deinit(self: *Self) void {
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    fn kps(shape: Shape) usize {
+        return @intCast(kernels.splitKps(@intCast(shape.k), 1));
+    }
+
+    fn splits(shape: Shape) usize {
+        return (shape.k + kps(shape) - 1) / kps(shape);
+    }
+
+    pub fn geometry(_: *const Self, shape: Shape) ?metal.Geometry {
+        if (shape.rows == 0 or shape.n != 1 or shape.k < 1) return null;
+        const ns: c_int = @intCast(splits(shape));
+        const hq: c_int = @intCast(shape.rows * SG);
+        var g = metal.Geometry{ .grid = .{ ns * 32 * RNSG, @intCast(shape.rows), 1 }, .tg = .{ 32 * RNSG, 1, 1 } };
+        g.out(&.{ ns, hq, SD }, .float32);
+        g.out(&.{ ns, hq, 2 }, .float32);
+        g.dtype("T", .bfloat16);
+        g.int("D", @as(c_int, SD));
+        g.int("HQ", hq);
+        g.int("HKV", @as(c_int, @intCast(shape.rows)));
+        g.int("R", @as(c_int, R));
+        g.int("NSG", @as(c_int, RNSG));
+        return g;
+    }
+
+    pub fn prepare(self: *Self, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const hq = shape.rows * SG;
+        self.q = try host.uniform(a, rng, hq * SD, -2, 2, .bfloat16);
+        self.k = try host.uniform(a, rng, shape.rows * shape.k * SD, -2, 2, .bfloat16);
+        self.v = try host.uniform(a, rng, shape.rows * shape.k * SD, -2, 2, .bfloat16);
+        // prep's bias row: zero before the last R keys.
+        self.bias = try host.uniform(a, rng, hq * shape.k, -2, 2, .bfloat16);
+        for (0..hq) |h| for (0..shape.k) |j| {
+            if (shape.k - 1 - j >= R) self.bias[h * shape.k + j] = 0;
+        };
+        self.sinks = try host.uniform(a, rng, hq, -3, 3, .bfloat16);
+        if (fill == .nonfinite) {
+            host.plant(self.q, hq, SD);
+            host.plant(self.v, shape.rows * shape.k, SD);
+        }
+        self.rig.reset();
+        const ci = struct {
+            fn f(x: usize) c_int {
+                return @intCast(x);
+            }
+        }.f;
+        self.args = .{
+            try self.rig.input(.bfloat16, &.{ 1, ci(hq), 1, SD }, self.q),
+            try self.rig.input(.bfloat16, &.{ 1, ci(shape.rows), ci(shape.k), SD }, self.k),
+            try self.rig.input(.bfloat16, &.{ 1, ci(shape.rows), ci(shape.k), SD }, self.v),
+            try self.rig.input(.bfloat16, &.{ 1, ci(hq), 1, ci(shape.k) }, self.bias),
+            try self.rig.input(.bfloat16, &.{ci(hq)}, self.sinks),
+            try self.rig.input(.int32, &.{2}, &.{ @floatFromInt(shape.k), @floatFromInt(kps(shape)) }),
+            try self.rig.scalar(@floatCast(self.scale)),
+        };
+        return true;
+    }
+
+    pub fn run(self: *Self) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const Self) usize {
+        return splits(self.shape) * self.shape.rows * SG * (SD + 2);
+    }
+
+    fn emit(self: *const Self, want: []f64, mag: ?[]f64, sim: attn.Sim) !void {
+        const a = self.rig.a;
+        const keys_n = self.shape.k;
+        const hq = self.shape.rows * SG;
+        const ns = splits(self.shape);
+        const kp = kps(self.shape);
+        const streams = RNSG * RKPL;
+        const step = RNSG * RKPL;
+        const cap = (kp / (step * RU) + 1) * RU;
+        const keys = try a.alloc(attn.Key, cap);
+        defer a.free(keys);
+        const ends = try a.alloc(usize, cap);
+        defer a.free(ends);
+        const terms = try a.alloc(f64, SD);
+        defer a.free(terms);
+        const so = try a.alloc(f64, streams * SD);
+        defer a.free(so);
+        const seo = try a.alloc(f64, streams * SD);
+        defer a.free(seo);
+        var rows: [RNSG * RKPL]attn.Row = undefined;
+        const qs: f64 = @as(f32, @floatCast(self.scale * LOG2E));
+        const parts = ns * hq;
+        for (0..ns) |s| for (0..hq) |h| {
+            const kv = h / SG;
+            const kbeg = s * kp;
+            const kend = @min(keys_n, kbeg + kp);
+            const q = self.q[h * SD ..][0..SD];
+            const first_v = self.v[(kv * keys_n + kbeg) * SD ..][0..SD];
+            for (0..streams) |st| {
+                const sg = st / RKPL;
+                const part = st % RKPL;
+                var n: usize = 0;
+                var nb: usize = 0;
+                var jb = kbeg + sg * RKPL;
+                while (jb < kend) : (jb += step * RU) {
+                    for (0..RU) |u| {
+                        const j = jb + part + u * step;
+                        if (j >= kend) {
+                            keys[n] = .{ .s = -std.math.inf(f64), .on = false, .v = first_v };
+                            n += 1;
+                            continue;
+                        }
+                        const krow = self.k[(kv * keys_n + j) * SD ..][0..SD];
+                        const vrow = self.v[(kv * keys_n + j) * SD ..][0..SD];
+                        // q times the scale is rounded to f32 a dimension before the dot.
+                        const d = attn.dot(q, krow, qs, SD, 2, sim, terms);
+                        const dist = keys_n - 1 - j;
+                        const b: f64 = if (dist < R) @as(f64, @as(f32, @floatCast(self.bias[h * keys_n + j] * LOG2E))) else 0;
+                        const sv = d.v + b;
+                        keys[n] = .{ .s = sv, .e = d.e + host.U * (@abs(b) + @abs(sv)), .v = vrow };
+                        n += 1;
+                    }
+                    ends[nb] = n;
+                    nb += 1;
+                }
+                const start: attn.Init = if (s == 0 and st == 0)
+                    .{ .m = @as(f32, @floatCast(self.sinks[h] * LOG2E)), .l = 1 }
+                else
+                    .{ .m = @as(f32, -1e30) };
+                rows[st] = attn.online(.{ .base2 = true }, start, keys[0..n], ends[0..nb], so[st * SD ..][0..SD], seo[st * SD ..][0..SD]);
+            }
+            // The join, max first: two exp2 weights a stream (its part, then its group), the f32 sums.
+            var mx = -std.math.inf(f64);
+            var em: f64 = 0;
+            for (rows) |r| {
+                mx = @max(mx, r.m);
+                em = @max(em, r.em);
+            }
+            const at = s * hq + h;
+            const o = want[at * SD ..][0..SD];
+            @memset(o, 0);
+            var l: f64 = 0;
+            var el: f64 = 0;
+            var eo: [SD]f64 = @splat(0);
+            const sums = spec.gamma(@floatFromInt(streams + 2), host.U);
+            for (rows, 0..) |r, st| {
+                const w = @exp2(r.m - mx);
+                const eps = std.math.expm1(std.math.ln2 * (r.em + em)) + 2 * host.fastExp(mx - r.m) + sums;
+                l += w * r.l;
+                el += w * (r.el + @abs(r.l) * eps);
+                for (o, &eo, so[st * SD ..][0..SD], seo[st * SD ..][0..SD]) |*x, *e, v, ev| {
+                    x.* += w * v;
+                    e.* += w * (ev + @abs(v) * eps);
+                }
+            }
+            want[parts * SD + 2 * at] = mx;
+            want[parts * SD + 2 * at + 1] = l;
+            if (mag) |m| {
+                for (m[at * SD ..][0..SD], eo) |*x, e| x.* = host.allowance(e);
+                m[parts * SD + 2 * at] = host.allowance(em);
+                m[parts * SD + 2 * at + 1] = host.allowance(el);
+            }
+        };
+    }
+
+    pub fn reference(self: *const Self, want: []f64, mag: []f64) !void {
+        try self.emit(want, mag, null);
+    }
+
+    pub fn simulate(self: *const Self, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+        try self.emit(out, null, .{ .acc = acc, .order = order });
+    }
+
+    fn wrapper(self: *Self) ![]const u8 {
+        var g = ops.Graph.init(self.rig.a, self.rig.stream());
+        defer g.deinit();
+        const x = self.args;
+        const parts = try kernels.relReadParts(&g, x[0], x[1], x[2], x[3], x[4], R, x[6]);
+        return self.rig.bytesOf(&parts);
+    }
+};
+
 const DHQ = 32;
 const DHKV = 8;
 const DB = 8;
@@ -4174,6 +4390,17 @@ pub fn register(set: *kc.Set) !void {
         .served = &.{ .{ .rows = 8, .n = kernels.split_rows, .k = 4104 }, .{ .rows = 8, .n = 2, .k = 300 } },
         .sums = split_sums,
     }, null);
+    // One row behind a global layer's long cache (spec off, a plain tick): 8 KV heads of 3 query heads.
+    try set.add(RelRead, .init(set.a), .{
+        .name = "inkling2 relread bf16 (one row, global)",
+        .accum = .f32,
+        .depth = host.depthOne,
+        .out = .f32,
+        // Keys: `splitKps`' least split.
+        .tiles = .{ .{}, .{}, .{ .size = 512 } },
+        .served = &.{ .{ .rows = 8, .n = 1, .k = kernels.relread_min_keys + 3 }, .{ .rows = 8, .n = 1, .k = 20011 } },
+        .sums = split_sums,
+    }, null);
     // The DFlash2 draft: one lane, four at the full window (its oldest keys past the later rows' reach, the rings
     // wrapped), and sixteen short rings, every lane input bound.
     try set.add(DflashAttn, .init(set.a), .{
@@ -4435,7 +4662,7 @@ test "kernel contract inkling2: each declared launch is the shipped wrapper's, b
             try std.testing.expectEqualSlices(u8, try p.wrapper(), ours);
         }
     };
-    inline for (.{ RelSplit, RelSplit, RelSplit, RelSplit, DflashAttn, RelNax, RelNax, RelNax, RelNax, RelComb, RelSlots, MarkovRnn, MarkovFold, MarkovPick, MarkovFoldBatch(2), MarkovFoldBatch(4), MarkovFoldBatch(9), MarkovPickBatch(4), MarkovPickSample(4), Gate, Router, Norm(.bfloat16, false), Norm(.bfloat16, true), Norm(.float32, false), Norm(.float32, true) }) |T| {
+    inline for (.{ RelSplit, RelSplit, RelSplit, RelSplit, RelRead, DflashAttn, RelNax, RelNax, RelNax, RelNax, RelComb, RelSlots, MarkovRnn, MarkovFold, MarkovPick, MarkovFoldBatch(2), MarkovFoldBatch(4), MarkovFoldBatch(9), MarkovPickBatch(4), MarkovPickSample(4), Gate, Router, Norm(.bfloat16, false), Norm(.bfloat16, true), Norm(.float32, false), Norm(.float32, true) }) |T| {
         const k = set.kernels.items[at];
         at += 1;
         // Off NAX the tensor-unit read is not dispatched.

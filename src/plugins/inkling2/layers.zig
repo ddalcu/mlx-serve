@@ -121,6 +121,8 @@ pub const Consts = struct {
     rel_params: Array = .{},
     zero_i32: Array = .{},
     zero_tmeta: Array = .{},
+    /// Ones `[H * hd]` f32: the gate `relcomb` multiplies a one-row read by when the output projection takes the real one.
+    ones_gate: Array = .{},
 };
 
 pub const Body = struct {
