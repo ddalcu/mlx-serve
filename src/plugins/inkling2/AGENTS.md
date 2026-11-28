@@ -157,7 +157,8 @@ load, the draft round and the fixture; `vision.zig` + `media.zig` the image towe
 - CUDA keeps the dense trunk, synchronous eval points (`PREFILL_ASYNC`) and no pipeline record: none is measured there.
 - **The first-launch pipelines are kept per build, machine and composition** (`fit_key.zig`, `~/.mlx-serve/inkling2`):
   the file name carries the key, so a new build or MLX setting records again. Only an open record costs a launch work
-  (`Pipes.watching`): it closes after `quiet_forwards` forwards with no first launch, and a closed record is never appended.
+  (`Pipes.watching`; a kernel's repeat one signature compare, `Kernel.seen_sigs`: a step's launches are repeats): it
+  closes after `quiet_forwards` forwards with no first launch, and a closed record is never appended.
 - **Batched decode**: slots are rows with their own cache and conv state (`attendSlots`, `state.get`/`put`); their
   reads run as one `relslots` launch per 8 slots (each slot's K, V and K's strides a buffer: a kernel takes 31) into
   `relcomb`. A CPU stream or several rows a slot run a slot at a time.

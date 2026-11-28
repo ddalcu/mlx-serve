@@ -5467,6 +5467,24 @@ fn normLaunch(a: std.mem.Allocator, dt: ops.Dtype) !void {
     try ops.evalMany(&.{(try kernels.norm(&g, &cfg, y, @splat(nw), 1, dt, null))[0]});
 }
 
+// Bar: with a record open, a kernel's launch repeated is kept once, and its launch at another dtype after the repeats is
+// still a first launch (a kernel's seen launches cut the lookup, never a new pipeline).
+test "inkling2 kernels: an open record keeps a kernel's new launch after repeats of an old one" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const path = "/tmp/inkling2-pipelines-repeat-proof.txt";
+    _ = std.c.unlink(path);
+    defer _ = std.c.unlink(path);
+    const saved = kernels.pipes;
+    defer kernels.pipes = saved;
+    kernels.pipes = .{};
+    _ = try kernels.pipelinesAtLoad(mlx.gpuStream(), path);
+    for (0..3) |_| try normLaunch(a, .bfloat16);
+    try testing.expectEqual(@as(usize, 1), kernels.pipes.n);
+    try normLaunch(a, .float32);
+    try testing.expectEqual(@as(usize, 2), kernels.pipes.n);
+}
+
 // Bar: with PIPELINES_AT_LOAD off a launch looks nothing up; with a record open a first launch is kept, and after
 // `quiet_forwards` forwards with none the record closes: later first launches, in this process or one that replays the
 // closed record, are neither kept nor appended.

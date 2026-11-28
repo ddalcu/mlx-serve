@@ -44,6 +44,10 @@ pub const Kernel = struct {
     built: ?mlx.mlx_fast_metal_kernel = null,
     host_built: ?*anyopaque = null,
     host_src: ?*const sdk_host.abi.Host = null,
+    /// Launches of this kernel an open pipeline record has seen since it opened (`Pipes.saw`), for `seen_epoch`.
+    seen_sigs: [8]u64 = @splat(0),
+    seen_at: u8 = 0,
+    seen_epoch: u32 = 0,
 };
 
 /// Active host table for cached Metal kernel launches (`Host.kernel` + `HostGpu.launch`), bound at load.
@@ -297,6 +301,31 @@ pub const Pipes = struct {
         log.info("[inkling2] pipelines at load: record complete after {d} forwards with no new pipeline ({d} kept)\n", .{ quiet_forwards, p.n });
     }
 
+    /// One launch of a kernel within this process: its template arguments' names (by address) and values, its inputs'
+    /// and outputs' dtypes. Never 0.
+    fn sigOf(inputs: []const Array, outs: []const Out, targs: TArgs) u64 {
+        const m: u64 = 0x100000001b3;
+        var h: u64 = 0x9e3779b97f4a7c15;
+        for (targs) |t| {
+            const v: u64 = switch (t[1]) {
+                .dtype => |d| @as(u64, @intCast(@intFromEnum(d))),
+                .int => |x| @as(u64, @as(u32, @bitCast(x))),
+                .flag => |f| @as(u64, @intFromBool(f)),
+            };
+            const at: u64 = @intCast(@intFromPtr(t[0]));
+            h = (h ^ at ^ (v << 32)) *% m;
+        }
+        for (inputs) |x| {
+            const d: u64 = @intCast(@intFromEnum(ops.dtype(x)));
+            h = (h ^ d) *% m;
+        }
+        for (outs) |o| {
+            const d: u64 = @intCast(@intFromEnum(o.dtype));
+            h = (h ^ (d << 8)) *% m;
+        }
+        return h | 1;
+    }
+
     fn keyOf(k: *const Kernel, inputs: []const Array, outs: []const Out, targs: TArgs) u64 {
         var h = std.hash.Wyhash.init(0x51ce);
         h.update(std.mem.span(k.name));
@@ -333,7 +362,18 @@ pub const Pipes = struct {
         return h.final();
     }
 
-    fn saw(p: *Pipes, k: *const Kernel, inputs: []const Array, outs: []const Out, grid: [3]c_int, tg: [3]c_int, targs: TArgs) void {
+    fn saw(p: *Pipes, k: *Kernel, inputs: []const Array, outs: []const Out, grid: [3]c_int, tg: [3]c_int, targs: TArgs) void {
+        // A launch this kernel already made since the record opened (every decode step repeats its launches): no key
+        // over the names, no scan of the seen keys.
+        if (k.seen_epoch != pipes_epoch) {
+            k.seen_sigs = @splat(0);
+            k.seen_at = 0;
+            k.seen_epoch = pipes_epoch;
+        }
+        const sig = sigOf(inputs, outs, targs);
+        if (std.mem.indexOfScalar(u64, &k.seen_sigs, sig) != null) return;
+        k.seen_sigs[k.seen_at] = sig;
+        k.seen_at = (k.seen_at + 1) & 7;
         const key = keyOf(k, inputs, outs, targs);
         if (std.mem.indexOfScalar(u64, p.seen[0..p.n], key) != null) return;
         if (p.n < p.seen.len) {
@@ -387,6 +427,8 @@ pub const Pipes = struct {
     }
 };
 pub var pipes: Pipes = .{};
+/// Moves at each `pipelinesAtLoad`: a kernel's seen launches (`Kernel.seen_sigs`) hold for one record.
+var pipes_epoch: u32 = 0;
 
 /// A shape as a record writes it, `2x3`; empty for a scalar.
 fn parseShape(a: std.mem.Allocator, txt: []const u8) ![]c_int {
@@ -466,6 +508,7 @@ pub fn pipelinesAtLoad(s: mlx.mlx_stream, path: []const u8) ![3]usize {
     const a = arena.allocator();
     pipes.quiet = 0;
     pipes.watching = true;
+    pipes_epoch +%= 1;
     const fh = std.c.fopen(@ptrCast(&pipes.record), "rb") orelse return .{ 0, 0, 0 };
     var text_list: std.ArrayList(u8) = .empty;
     var chunk: [65536]u8 = undefined;
