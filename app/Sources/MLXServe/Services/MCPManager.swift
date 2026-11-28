@@ -174,9 +174,18 @@ final class MCPManager: ObservableObject, MCPToolRouting {
     /// All tools across all connected servers, namespaced as `<serverID>__<toolName>` for the model.
     /// Returns nil when no MCP tools are available so callers can decide whether to splice or skip.
     func toolDefinitionsJSON() -> String? {
-        let entries = sessions.values.flatMap { session -> [String] in
-            session.tools.compactMap { tool in
-                Self.encodeTool(tool, namespacedAs: Self.namespacedName(server: session.id, tool: tool.name))
+        Self.toolDefinitionsJSON(servers: sessions.map { (id: $0.key, tools: $0.value.tools) })
+    }
+
+    /// The tool list is byte-identical from launch to launch: servers sorted by
+    /// id, tools in the server's own order, schema keys sorted. It sits near the
+    /// top of every prompt, so any reshuffle (a Dictionary's per-process order,
+    /// unsorted JSON object keys) made the server's prefix cache miss and
+    /// re-read tens of thousands of tokens at the start of every new chat.
+    nonisolated static func toolDefinitionsJSON(servers: [(id: String, tools: [Tool])]) -> String? {
+        let entries = servers.sorted { $0.id < $1.id }.flatMap { server -> [String] in
+            server.tools.compactMap { tool in
+                encodeTool(tool, namespacedAs: namespacedName(server: server.id, tool: tool.name))
             }
         }
         guard !entries.isEmpty else { return nil }
@@ -572,8 +581,10 @@ final class MCPManager: ObservableObject, MCPToolRouting {
     nonisolated private static func encodeTool(_ tool: Tool, namespacedAs name: String) -> String? {
         // Encode the inputSchema (a Value) and the description into a {type:function, function:{...}} envelope.
         let encoder = JSONEncoder()
-        // Stable key order is nice for debugging but not required by the API.
-        encoder.outputFormatting = []
+        // Sorted keys: the schema's object keys otherwise come out in a
+        // per-process order, which changes the prompt text and defeats the
+        // server's prefix cache (see `toolDefinitionsJSON(servers:)`).
+        encoder.outputFormatting = [.sortedKeys]
         guard let schemaData = try? encoder.encode(tool.inputSchema),
               let schemaStr = String(data: schemaData, encoding: .utf8) else {
             return nil
