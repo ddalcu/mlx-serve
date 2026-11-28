@@ -229,6 +229,35 @@ pub fn timeRounds(sch: *Scheduler, entry: *LoadedModel) void {
         log.warn("Timing the drafter's rounds failed ({s}); it stays off.\n", .{@errorName(err)});
 }
 
+/// The prompt a load serves when a stored ladder means nothing times its drafter's rounds (`ladder_store.restore`):
+/// `ROUNDS`' context, ragged against the prompt kernels' 64-row and 32-key tiles, and one token. Served before ready,
+/// so the first request finds the prompt path's pipelines and buffers made, and no request waits behind it.
+const PROMPT_WARM: Request = .{ .base = 3, .len = ROUNDS.len + 3, .gen = 1 };
+
+/// Whether the load serves `PROMPT_WARM`: a native drafter whose ladder was read (nothing times its rounds after
+/// ready), a model that chats, and no `--warmup-full` (which serves its own prompts first).
+pub fn promptWarmOwed(entry: *const LoadedModel, warmup_full: bool, chat: bool) bool {
+    const xfm = entry.transformer orelse return false;
+    return promptWarmFor(plugin_driver.nativeStages(xfm), if (xfm.plugin) |b| b.ladder_asked else false, warmup_full, chat);
+}
+
+fn promptWarmFor(native_stages: u32, ladder_read: bool, warmup_full: bool, chat: bool) bool {
+    return native_stages > 0 and ladder_read and !warmup_full and chat;
+}
+
+/// `PROMPT_WARM`, inside the load.
+pub fn warmPrompt(sch: *Scheduler, entry: *LoadedModel) void {
+    const cfg = entry.config orelse return;
+    if (!holds(sch, cfg, PROMPT_WARM)) return;
+    var twin = twinOf(entry);
+    defer if (twin) |*t| t.deinit();
+    var buf: [PROMPT_WARM.len]u32 = undefined;
+    const sw = io_util.Stopwatch.init(sch.io);
+    serve(sch, entry, if (twin) |*t| t else null, fill(&buf, cfg.vocab_size, PROMPT_WARM), PROMPT_WARM) catch |err|
+        return log.warn("[warm] the load's prompt failed ({s}); the first request makes its pipelines\n", .{@errorName(err)});
+    log.info("[warm] the load served one {d}-token prompt (a stored ladder: nothing times the rounds) in {d} ms\n", .{ PROMPT_WARM.len, sw.read() / std.time.ns_per_ms });
+}
+
 /// An empty cache with the retention rules of the model's own, for its warm requests.
 fn twinOf(entry: *const LoadedModel) ?prefix_cache_mod.HotPrefixCache {
     var twin = (entry.prefix_cache orelse return null).ramTwin();
@@ -721,4 +750,14 @@ test "stop: a warm-up still owed at shutdown is dropped unmarked" {
     stop(&f.sch);
     f.sch.warm_queue = .empty;
     try testing.expect(!served(f.marker));
+}
+
+// Bar: the load serves its prompt warm only where a read ladder leaves nothing to time the rounds after ready.
+test "warm requests: the load's prompt warm is owed only to a drafter whose ladder was read" {
+    try std.testing.expect(promptWarmFor(1, true, false, true));
+    try std.testing.expect(!promptWarmFor(1, false, false, true));
+    try std.testing.expect(!promptWarmFor(0, true, false, true));
+    try std.testing.expect(!promptWarmFor(1, true, true, true));
+    try std.testing.expect(!promptWarmFor(1, true, false, false));
+    try std.testing.expect(PROMPT_WARM.len % 64 != 0 and PROMPT_WARM.len % 32 != 0 and PROMPT_WARM.len > ROUNDS.len);
 }

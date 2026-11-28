@@ -967,6 +967,8 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         .model_dir = params.model_dir,
         .levers = ladder_store.levers(),
     });
+    // A stored ladder leaves no request to time the rounds, the prompt every other boot serves first: one, before ready.
+    if (warm_requests.promptWarmOwed(entry, params.warmup_full, chat)) warm_requests.warmPrompt(sch, entry);
     if (params.warmup_full) {
         if (warm_marker) |marker| {
             if (!chat or warm_requests.run(sch, entry)) warm_requests.remember(marker);

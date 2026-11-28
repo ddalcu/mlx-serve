@@ -10,6 +10,9 @@ Loading + residency:
   else it arrives as `EngineFailed`: DSV4.1's benign `MissingVisionWeights` opt-out failed whole loads under `-Dunits`.
 - **The first time a build loads a model on a Mac it serves its own warm requests** (`warm_requests.zig`, marker beside Metal's shader cache): a kernel compiles at first use, one variant per row count, prompt size class, cache state and spec mode. Ready first, then `MINIMAL` while idle, each request admitted alone;
   `--warmup-full` serves `FULL` (adds the prompt-size ladder) before ready: benchmark with it. A new variant axis needs a request that selects it. Guard: `tests/test_first_request_compiles.sh`.
+- **A load that read a stored round ladder serves one prompt before ready** (`warm_requests.warmPrompt`, `PROMPT_WARM`):
+  the rounds' timing request was every other boot's first prefill, so without it a user's first prompt made the prompt
+  path's pipelines and buffers. Guard: `tests/test_inkling2_first_prompt_warm.sh`.
 - **The load preflight's "available" is capped by Metal's working-set limit** (`effectiveAvailableBytes(…, mlx.maxRecommendedWorkingSet())`): a lowered `iogpu.wired_limit_mb` binds below free RAM and weights past it OOM in warmup, leaving a server that refuses every request.
 - **The load preflight counts the RAM outside wired + compressor, less the OS reserve** (`computeLoadAvailableBytes`): macOS moves any app's pages for a wiring, so only another wired model binds. The eviction planner (`loadRamRoom`) and the GPU ceiling (`currentGpuMemoryCeiling`: admission, auto-context) read the same room (`getLoadRoomBytes`); the hot-cache clamp, held while idle, keeps free + file-backed + purgeable (`idleCacheGpuMemoryCeiling`).
 - **`modelDiskBytes` bills the shards the INDEX names** (#274); an index naming NO shard on disk is STALE, not a filter (`indexShardSet` → null).
