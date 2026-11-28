@@ -96,10 +96,20 @@ enum ChatModelSelection {
         }
         if let name = resident(residentName) {
             let picked = models.first { $0.path == selectedPath }
-            return ChatModelPillState(name: isTheSameModel(picked, asResident: name) ? picked!.displayLabel : name,
-                                      isLoading: false)
+            if isTheSameModel(picked, asResident: name) {
+                return ChatModelPillState(name: picked!.displayLabel, isLoading: false)
+            }
+            // Another model is resident, but the request names the PICK
+            // (`ServerManager.chatRequestModelId`) and the server loads it on
+            // the next message. Name the pick and say it is not loaded, never
+            // the resident model under a green dot. Nothing picked: the
+            // resident model is what answers.
+            guard !selectedPath.isEmpty else { return ChatModelPillState(name: name, isLoading: false) }
+            return ChatModelPillState(name: label(forPath: selectedPath) ?? (selectedPath as NSString).lastPathComponent,
+                                      isLoading: false, isResident: false)
         }
-        return ChatModelPillState(name: label(forPath: selectedPath) ?? noModelPlaceholder, isLoading: false)
+        return ChatModelPillState(name: label(forPath: selectedPath) ?? noModelPlaceholder,
+                                  isLoading: false, isResident: false)
     }
 
     private static func resident(_ name: String?) -> String? {
@@ -124,6 +134,9 @@ enum ChatModelSelection {
 struct ChatModelPillState: Equatable {
     let name: String
     let isLoading: Bool
+    /// False when the named model is not in memory yet, so the next message
+    /// loads it first. LAN, provider and on-device picks load nothing here.
+    var isResident: Bool = true
 }
 
 /// The "Start" button that appears beside the chat model picker while the

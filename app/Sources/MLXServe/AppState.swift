@@ -760,6 +760,13 @@ class AppState: ObservableObject {
         case .headless:
             server.startHeadless(modelsDir: ServerManager.modelsRoot, options: serverOptions)
         case .load(let path):
+            // Before the start: the server is still stopped, so the pick's
+            // didSet only records it (`.leaveStopped`) and loads nothing.
+            if let pick = StartupModelChoice.chatPickAfterLaunch(plan: launchPlan,
+                                                                lanChatModelId: server.lanChatModelId,
+                                                                apple: useAppleModel) {
+                selectedModelPath = pick
+            }
             server.start(modelPath: path, options: serverOptions)
         }
         // LAN sharing/discovery lives in the server process — with either
