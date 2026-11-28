@@ -518,8 +518,8 @@ const Entry = struct {
     over_budget: bool = false,
     /// The entry's account in the reserve (`admission/entries.zig`): its buffers' recorded bytes. none = no reserve.
     account: Handle = .none,
-    /// The entry whose checkpoints this one inherited by share: they stay in that donor's account, and its eviction
-    /// hands the ones still alive to this entry.
+    /// The entry whose checkpoints this one inherited by share (none: it inherited none). They stay in the donor's
+    /// account, with no loan, until the close of the account that holds them hands them to this entry (`heirsTake`).
     donor: Handle = .none,
     /// The keep account of the last slot loaned this entry's buffers: what an eviction leaves alive is that slot's.
     borrower: Handle = .none,
@@ -952,14 +952,11 @@ pub const HotPrefixCache = struct {
         l.close(h, heir);
     }
 
-    /// Who holds what an evicted entry leaves alive: the slot it was last loaned to while that slot's account is open,
-    /// an entry that inherited its checkpoints, or a pending holder that captured the same session.
+    /// Who holds what an evicted entry leaves alive, after its heirs took their checkpoints (`heirsTake`): the slot it
+    /// was last loaned to while that slot's account is open, or a pending holder that captured the same session.
     fn heirOf(self: *const HotPrefixCache, e: *const Entry) Handle {
         const l = self.ledger() orelse return .none;
         if (!e.borrower.isNone() and l.live(e.borrower)) return e.borrower;
-        if (!e.account.isNone()) for (self.entries.items) |*o| {
-            if (o.donor.index == e.account.index and o.donor.gen == e.account.gen and !o.account.isNone()) return o.account;
-        };
         for ([_]*const ?PendingDiskFlush{ &self.pending_disk, &self.finishing_disk }) |holder| {
             if (holder.*) |*p| if (!p.account.isNone()) return p.account;
         }
@@ -981,9 +978,28 @@ pub const HotPrefixCache = struct {
         ctx.lend(e.account);
     }
 
+    /// The close of entry account `h`: every entry that inherited checkpoints by share takes, by the named move
+    /// `close_with_heir`, the buffers behind its checkpoints that are still in `h`. This is the one point where
+    /// inherited checkpoints change account: until it, the donor's account holds them (no loan), and after it each is
+    /// in one heir that still uses it. A buffer two heirs share goes to the first; the other takes it at that heir's
+    /// close, the same way. A buffer in any other account (the donor's own donor) stays there.
+    fn heirsTake(self: *const HotPrefixCache, h: Handle) void {
+        if (h.isNone()) return;
+        const l = self.ledger() orelse return;
+        for (self.entries.items) |*o| {
+            if (o.donor.isNone() or o.account.isNone()) continue;
+            if (o.account.index == h.index and o.account.gen == h.gen) continue;
+            var list: ArrayList = .empty;
+            defer list.deinit(self.allocator);
+            self.addCpArrays(&list, o.ssm_checkpoints);
+            _ = l.moveFrom(.close_with_heir, list.items, h, o.account);
+        }
+    }
+
     /// Frees an entry that has left `entries` and closes its account.
     fn freeEntry(self: *HotPrefixCache, e: *Entry) void {
         const h = e.account;
+        self.heirsTake(h);
         const heir = self.heirOf(e);
         e.account = .none;
         freeEntryOwnedState(self.allocator, e);

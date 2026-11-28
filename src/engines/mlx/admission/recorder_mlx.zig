@@ -24,6 +24,7 @@ const vt: accounts.Recorder.VTable = .{
     .snapshot = snapshot,
     .reset_peak = resetPeak,
     .sized_bytes = sizedBytes,
+    .owner = ownerArr,
 };
 
 fn scopeSet(_: ?*anyopaque, id: u32) u32 {
@@ -51,6 +52,10 @@ fn resetPeak(_: ?*anyopaque, id: u32) void {
 }
 fn sizedBytes(_: ?*anyopaque, bytes: u64) u64 {
     return rec.mlx_account_sized_bytes(bytes);
+}
+fn ownerArr(_: ?*anyopaque, a: accounts.Recorder.Array) ?u32 {
+    if (a == null) return null;
+    return rec.owner(.{ .ctx = a });
 }
 
 /// The account a buffer behind an evaluated array is tagged with; null if it is in none.

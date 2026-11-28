@@ -108,6 +108,8 @@ pub const Recorder = struct {
         reset_peak: *const fn (ctx: ?*anyopaque, id: u32) void,
         /// The backend's fresh-allocation size of `bytes` (what `mlxAllocBytes` prices).
         sized_bytes: *const fn (ctx: ?*anyopaque, bytes: u64) u64,
+        /// The account the buffer behind an evaluated array is tagged with; null when it is in none.
+        owner: *const fn (ctx: ?*anyopaque, a: Array) ?u32,
     };
 
     pub fn scopeSet(r: Recorder, id: u32) u32 {
@@ -130,6 +132,9 @@ pub const Recorder = struct {
     }
     pub fn sizedBytes(r: Recorder, bytes: u64) u64 {
         return r.vt.sized_bytes(r.ctx, bytes);
+    }
+    pub fn owner(r: Recorder, a: Array) ?u32 {
+        return r.vt.owner(r.ctx, a);
     }
 };
 
@@ -342,6 +347,7 @@ pub const Fake = struct {
         .snapshot = snapshotFn,
         .reset_peak = resetPeakFn,
         .sized_bytes = sizedFn,
+        .owner = ownerFn,
     };
 
     fn self(ctx: ?*anyopaque) *Fake {
@@ -386,6 +392,9 @@ pub const Fake = struct {
     }
     fn sizedFn(ctx: ?*anyopaque, bytes: u64) u64 {
         return self(ctx).sized(bytes);
+    }
+    fn ownerFn(ctx: ?*anyopaque, a: Recorder.Array) ?u32 {
+        return self(ctx).ownerOf(@intFromPtr(a orelse return null));
     }
 };
 

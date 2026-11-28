@@ -381,6 +381,29 @@ pub const Reserve = struct {
         return self.env.recorder.moveArrays(arrays, i);
     }
 
+    /// A named move of the buffers behind `arrays` that are in account `from` to `to`; a buffer in any other account
+    /// stays where it is. Returns the moved bytes.
+    pub fn moveFrom(self: *Reserve, _: accounts.Move, arrays: []const Recorder.Array, from: Handle, to: Handle) u64 {
+        const fi = self.table.resolve(from) orelse return 0;
+        const ti = self.table.resolve(to) orelse return 0;
+        if (fi == ti) return 0;
+        const rec = self.env.recorder;
+        var buf: [256]Recorder.Array = undefined;
+        var n: usize = 0;
+        var moved: u64 = 0;
+        for (arrays) |a| {
+            if (a == null or rec.owner(a) != fi) continue;
+            buf[n] = a;
+            n += 1;
+            if (n == buf.len) {
+                moved +|= rec.moveArrays(buf[0..n], ti);
+                n = 0;
+            }
+        }
+        if (n > 0) moved +|= rec.moveArrays(buf[0..n], ti);
+        return moved;
+    }
+
     /// A foreign account's sites record their host bytes (`delta` > 0 allocated, < 0 freed).
     pub fn foreignAdd(self: *Reserve, h: Handle, delta: i64) void {
         const i = self.table.resolve(h) orelse return;

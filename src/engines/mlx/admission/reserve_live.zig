@@ -315,6 +315,11 @@ const null_vt: accounts.Recorder.VTable = .{
             return x;
         }
     }.f,
+    .owner = struct {
+        fn f(_: ?*anyopaque, _: accounts.Recorder.Array) ?u32 {
+            return null;
+        }
+    }.f,
 };
 
 /// A slot's held bytes at its record's last decision (for logs, from any thread that holds the slot).

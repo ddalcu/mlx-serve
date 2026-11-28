@@ -59,6 +59,15 @@ pub const Ledger = struct {
         return l.rs.move(m, arrays, to);
     }
 
+    /// A named move of the buffers behind `arrays` that are in `from` to `to`; any other buffer stays. Returns the
+    /// moved bytes.
+    pub fn moveFrom(l: Ledger, m: accounts.Move, arrays: []const Array, from: Handle, to: Handle) u64 {
+        if (arrays.len == 0 or from.isNone() or to.isNone()) return 0;
+        l.enter();
+        defer l.leave();
+        return l.rs.moveFrom(m, arrays, from, to);
+    }
+
     pub fn loan(l: Ledger, h: Handle) void {
         l.enter();
         defer l.leave();
