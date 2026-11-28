@@ -48,7 +48,7 @@ src/engines/mlx/admission/*.zig	ctxCacheShare(ctxSizingCacheReserve(config), cei
 src/engines/mlx/prefill.zig	.pinned_prefill_chunk = companyPrefillChunk(req_prefill_chunk,	the prefill loop's width comes from the request's chosen chunk, never xfm.config
 src/engines/mlx/prefill.zig	const pin = cfg.pinned_prefill_chunk;	the prefill width falls back to the model config's pin the guard billed
 src/engines/mlx/generate.zig	!xfm.config.pinned_prefill_chunk	the Transformer's config copy predates the pin; never read it there
-src/engines/mlx/admission/context.zig	pinPrefillChunk(config)	the prefill width is frozen at the top of pinAutoContext, before anything reads it
+src/engines/mlx/admission/context.zig	pinPrefillChunk(config)	the prefill width is frozen before the static memory limit bills it
 # Batching, KV and prefix cache.
 src/engines/mlx/batching/verdict.zig	t.ownsModuleDecodeState()	exclusive decode asks the transformer, never one hardcoded arch
 src/engines/mlx/batching/verdict.zig	!return t.dsv4 != null;	exclusive decode asks the transformer, never one hardcoded arch

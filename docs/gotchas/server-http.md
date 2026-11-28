@@ -231,10 +231,10 @@ too. Tell: `OS_REASON_JETSAM` in `log show`. Guard: the `RAM:` tests in `host/re
 
 ### Auto-context is pinned at load, with headroom
 Defect: the advertised context drifted per request with system load (agent CLIs read it once); an omitted `max_tokens`
-silently capped at 4096 under auto-context. Fix: `pinAutoContext` at load; the 85% margin applies to the memory
+silently capped at 4096 under auto-context. Fix: the context is decided once at load (now `served_context.zig`); the 85% margin applies to the memory
 ceiling only, never the model's own max; `clampMaxTokens` and `omittedMaxTokensDefault` take the effective context.
 Never gate on the raw `--ctx-size`; ask `getEffectiveContextLength`. Client side the app writes the advertised window
-verbatim into agent configs, including Claude Code's `CLAUDE_CODE_MAX_CONTEXT_TOKENS`. Guard: `autoContextFor` tests,
+verbatim into agent configs, including Claude Code's `CLAUDE_CODE_MAX_CONTEXT_TOKENS`. Guard: `context.zig`'s unrecorded-context tests,
 `AgentBudgetTests`.
 
 ### The GPU ceiling must see external memory pressure (#64)
