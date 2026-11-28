@@ -4383,8 +4383,11 @@ pub fn register(set: *kc.Set) !void {
         .{ 0, 1, 0, "dense, global" },
         .{ 4, 64, 1024, "4-bit g64, sliding 1024" },
         .{ 4, 64, 0, "4-bit g64, global" },
+        .{ 8, 64, 1024, "8-bit g64, sliding 1024" },
         .{ 8, 64, 0, "8-bit g64, global" },
         .{ 4, 32, 0, "4-bit g32, global" },
+        .{ 4, 128, 0, "4-bit g128, global" },
+        .{ 8, 32, 0, "8-bit g32, global" },
         .{ 8, 128, 0, "8-bit g128, global" },
     }) |c| {
         try set.add(RelSplitNax, .initLanes(set.a, c[0], c[1], c[2]), .{
