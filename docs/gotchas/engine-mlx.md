@@ -1735,5 +1735,6 @@ length the load never opened, an outside engine under `--ctx-size`, a reload re-
 Cause: ten places picked a context from their own inputs; the host advertised its pick before the runtime made its own,
 and a plugin bank had no way to report back (#1131 deleted the one that existed). Fix: one owner
 (`host/registry/served_context.zig`) decides one record per entry from static inputs, asks engines (`context_for`) and
-plugins (`LoadCtx.reportGrant`), confirms before ready; every reader reads it. Rule: no code but the owner computes,
+plugins (`LoadCtx.reportGrant`), confirms before ready; every reader reads it. A plugin built before the grant still
+loads: it serves the context it was asked for, and the host warns that it should report. Rule: no code but the owner computes,
 clamps or writes a context. Guards: the `decide`/`confirm`/`begin` tests, `dsv41 bank: the host's ask reaches the bank`.

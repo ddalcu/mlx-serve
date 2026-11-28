@@ -143,8 +143,8 @@ pub const Caps = packed struct(u64) {
     /// The load streams an MLX pack's routed experts on the `stream_experts` setting (`sdk/weights/streamed.zig`):
     /// the preflight bills their slot rows, not the experts. Without it the setting is refused by name.
     experts_stream: bool = false,
-    /// The load reports the context it serves (`LoadCtx.reportGrant`). A model that streams its weights must: the host
-    /// refuses one that does not by name where it binds the parse.
+    /// The load reports the context it serves (`LoadCtx.reportGrant`), and the host holds it to that. A model that
+    /// streams its weights should: one that does not serves the context it was asked for, and the host warns.
     served_context: bool = false,
     _: u30 = 0,
 };

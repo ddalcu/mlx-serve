@@ -184,12 +184,6 @@ pub fn resolve(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, raw_json
         a.destroy(b);
         return .{ .declined = v.why.slice() };
     }
-    // A streamed bank decides its context at load: one that cannot say what it serves would advertise the host's guess.
-    if (b.parsed.caps.streamed_weights and !b.parsed.caps.served_context) {
-        log.err("[plugin] {s}: it streams its weights but does not report the context it serves (`LoadCtx.reportGrant`); rebuild it with this release's kit\n", .{table.name.slice()});
-        b.destroy(a);
-        return error.PluginReportsNoContext;
-    }
     if (!ringCoversWindows(table, &b.parsed)) {
         b.destroy(a);
         return .{ .declined = "sliding ring narrower than a sliding window" };
@@ -508,15 +502,17 @@ const ToyOutside = struct {
     }
 };
 
-test "plugin config: a plugin that streams its weights and cannot report its context is refused by name where its parse binds" {
+test "plugin config: a plugin that streams its weights binds whether or not it reports its context" {
     ToyOutside.streams = true;
     defer ToyOutside.streams = false;
     defer ToyOutside.reports = false;
-    try testing.expectError(error.PluginReportsNoContext, ToyOutside.parseConfig("{\"model_type\":\"toy_outside_arch\"}", false));
-    ToyOutside.reports = true;
-    var c = try ToyOutside.parseConfig("{\"model_type\":\"toy_outside_arch\"}", false);
-    defer c.deinit(testing.allocator);
-    try testing.expect(c.plugin.?.parsed.caps.served_context);
+    for ([_]bool{ false, true }) |reports| {
+        ToyOutside.reports = reports;
+        var c = try ToyOutside.parseConfig("{\"model_type\":\"toy_outside_arch\"}", false);
+        defer c.deinit(testing.allocator);
+        try testing.expect(c.plugin.?.parsed.caps.streamed_weights);
+        try testing.expectEqual(reports, c.plugin.?.parsed.caps.served_context);
+    }
 }
 
 /// The GLM streaming pack: the mlx-community release's config.json beside a turboexl3 `expert_streaming` bank.
