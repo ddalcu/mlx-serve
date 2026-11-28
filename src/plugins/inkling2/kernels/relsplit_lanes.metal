@@ -2,6 +2,9 @@
 // using simdgroup_half8x8 matrix ops. Loads each 16-key K/V tile once into threadgroup memory for all G query heads
 // and NR (1 or 2) 8-row fragments (up to 16 rows in one pass), up to 4 slots per launch, with DIRECT gated output
 // when splits == 1 and inline GLOBAL log-scaling. E is the matrices' element: half, or float for a float32 stream.
+// BITS == 0: dense KV caches, up to 4 lanes a launch (k0..k3, v0..v3; q0..q3 unread).
+// BITS == 4 or 8: affine-quantized KV caches (group GS, scales/biases ST), up to 2 lanes a launch laid out as in
+//   relsplit_nax.metal (k0..k1 kq, k2..k3 ks, v0..v1 vq, v2..v3 kb, q0..q1 vs, q2..q3 vb), dequantized into the K/V tiles.
 // grid (splits * 32 * G, HKV, here), threadgroup (32 * G, 1, 1).
 typedef typename msv_ink2_el<T>::type E;
 constexpr float LOG2E = 1.4426950408889634f;
@@ -21,8 +24,8 @@ const int row_out = sizes[zl * 8 + 6];
 const int kps = sizes[32];
 const int log_n_floor = sizes[33];
 const int LT = sizes[34];
-const device T* kp[4] = {k0, k1, k2, k3};
-const device T* vp[4] = {v0, v1, v2, v3};
+const device T* kp[4] = {(const device T*)k0, (const device T*)k1, (const device T*)k2, (const device T*)k3};
+const device T* vp[4] = {(const device T*)v0, (const device T*)v1, (const device T*)v2, (const device T*)v3};
 const int64_t k_head[4] = {k0_strides[1], k1_strides[1], k2_strides[1], k3_strides[1]};
 const int64_t k_row[4] = {k0_strides[2], k1_strides[2], k2_strides[2], k3_strides[2]};
 const int split = int(threadgroup_position_in_grid.x);
@@ -97,6 +100,31 @@ const int kbeg = first + split * kps;
 const int kend = min(S, kbeg + kps);
 const device T* k_head_p = kp[zl] + kvh * k_head[zl];
 const device T* v_head_p = vp[zl] + kvh * k_head[zl];
+const device uint* kqh = nullptr;
+const device uint* vqh = nullptr;
+const device ST* ksh = nullptr;
+const device ST* kbh = nullptr;
+const device ST* vsh = nullptr;
+const device ST* vbh = nullptr;
+int64_t qstep = 0, sstep = 0;
+if constexpr (BITS > 0) {
+    const device uint* kqp[2] = {(const device uint*)k0, (const device uint*)k1};
+    const device ST* ksp[2] = {(const device ST*)k2, (const device ST*)k3};
+    const device ST* kbp[2] = {(const device ST*)v2, (const device ST*)v3};
+    const device uint* vqp[2] = {(const device uint*)v0, (const device uint*)v1};
+    const device ST* vsp[2] = {(const device ST*)q0, (const device ST*)q1};
+    const device ST* vbp[2] = {(const device ST*)q2, (const device ST*)q3};
+    const int64_t kq_head[2] = {k0_strides[1], k1_strides[1]};
+    const int64_t ks_head[2] = {k2_strides[1], k3_strides[1]};
+    kqh = kqp[zl] + size_t(kvh) * kq_head[zl];
+    ksh = ksp[zl] + size_t(kvh) * ks_head[zl];
+    kbh = kbp[zl] + size_t(kvh) * ks_head[zl];
+    vqh = vqp[zl] + size_t(kvh) * kq_head[zl];
+    vsh = vsp[zl] + size_t(kvh) * ks_head[zl];
+    vbh = vbp[zl] + size_t(kvh) * ks_head[zl];
+    qstep = k_row[zl];
+    sstep = zl ? k3_strides[2] : k2_strides[2];
+}
 const device T* kb_head_p = kb + kvh * kb_strides[1] + size_t(row_in) * kb_strides[2];
 const device T* vb_head_p = vb + kvh * vb_strides[1] + size_t(row_in) * vb_strides[2];
 
@@ -110,12 +138,17 @@ for (int k0 = kbeg; k0 < kend; k0 += BK) {
         vec<E, 4> ve0 = vec<E, 4>(E(0)), ve1 = vec<E, 4>(E(0));
         if (key < kend) {
             const bool own = key >= SC;
-            auto kptr = (const device vec<T, 4>*)((own ? kb_head_p + (key - SC) * kb_strides[2] : k_head_p + key * k_row[zl]) + col);
-            auto vptr = (const device vec<T, 4>*)((own ? vb_head_p + (key - SC) * vb_strides[2] : v_head_p + key * k_row[zl]) + col);
-            ke0 = vec<E, 4>(float4(kptr[0]));
-            ke1 = vec<E, 4>(float4(kptr[1]));
-            ve0 = vec<E, 4>(float4(vptr[0]));
-            ve1 = vec<E, 4>(float4(vptr[1]));
+            if (BITS > 0 && !own) {
+                msv_ink2_dequant8<BITS, GS, T, E>(kqh, ksh, kbh, key, col, qstep, sstep, ke0, ke1);
+                msv_ink2_dequant8<BITS, GS, T, E>(vqh, vsh, vbh, key, col, qstep, sstep, ve0, ve1);
+            } else {
+                auto kptr = (const device vec<T, 4>*)((own ? kb_head_p + (key - SC) * kb_strides[2] : k_head_p + key * k_row[zl]) + col);
+                auto vptr = (const device vec<T, 4>*)((own ? vb_head_p + (key - SC) * vb_strides[2] : v_head_p + key * k_row[zl]) + col);
+                ke0 = vec<E, 4>(float4(kptr[0]));
+                ke1 = vec<E, 4>(float4(kptr[1]));
+                ve0 = vec<E, 4>(float4(vptr[0]));
+                ve1 = vec<E, 4>(float4(vptr[1]));
+            }
         }
         Ks[(col + 0) * LDK + r] = ke0.x; Ks[(col + 1) * LDK + r] = ke0.y;
         Ks[(col + 2) * LDK + r] = ke0.z; Ks[(col + 3) * LDK + r] = ke0.w;

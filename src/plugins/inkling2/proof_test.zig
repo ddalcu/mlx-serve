@@ -3990,13 +3990,13 @@ test "inkling2 kernels: fused LAW=1 sampled Markov chain returns valid law and c
     }
 }
 
-// Bar: quantized NAX attention (`relsplit_nax.metal`, `BITS = 4|8`) over real strided `KVCache` affine triples matches
-// dense `splitReadNax` (`BITS = 0`) on dequantized K/V across sliding and global layers, direct (1 split) and
+// Bar: quantized in-place attention (`relsplit_nax.metal` on NAX, `relsplit_lanes.metal` elsewhere, `BITS = 4|8`) over real
+// strided `KVCache` affine triples matches the dense read (`BITS = 0`) of the same kernel family on dequantized K/V across sliding and global layers, direct (1 split) and
 // multi-split, `own` verify and non-open (`own == null`), `TREE=1`, and multi-slot (1..3 lanes, exercising 2-lane
 // chunking); returns null when `packed_reads == false`.
-test "inkling2 kernels: relsplit_nax quant matches dense over strided 4-bit and 8-bit KVCache" {
+test "inkling2 kernels: quantized split read matches dense over strided 4-bit and 8-bit KVCache" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    if (!@import("../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
+    const nax = @import("../../mlx/device.zig").naxAvailable();
     const KVCache = @import("../../engines/mlx/kv/cache.zig").KVCache;
     const KVQuantConfig = @import("../../engines/mlx/cache/kv_quant.zig").KVQuantConfig;
     const cache_ops = @import("../../engines/mlx/kv/cache_ops.zig");
@@ -4067,7 +4067,10 @@ test "inkling2 kernels: relsplit_nax quant matches dense over strided 4-bit and 
 
             const dk: ops.Array = .{ .ctx = app_view.k.ctx };
             const dv: ops.Array = .{ .ctx = app_view.v.ctx };
-            const want = (try kernels.splitReadNaxLanesTree(&g, &L, &cfg, q, rel_st, sinks, &.{dk}, &.{dv}, .{ kb, vb }, &.{cached}, gate, rows, tmeta)) orelse return error.TestUnexpectedResult;
+            const want = (if (nax)
+                try kernels.splitReadNaxLanesTree(&g, &L, &cfg, q, rel_st, sinks, &.{dk}, &.{dv}, .{ kb, vb }, &.{cached}, gate, rows, tmeta)
+            else
+                try kernels.splitReadLanesM4(&g, &L, &cfg, q, rel_st, sinks, &.{dk}, &.{dv}, .{ kb, vb }, &.{cached}, gate, rows, tmeta)) orelse return error.TestUnexpectedResult;
             const before = kernels.split_nax_quant_calls;
             const got = (try kernels.splitReadNaxQuantLanesTree(&g, &L, &cfg, q, rel_st, sinks, &.{app_view}, .{ kb, vb }, &.{cached}, gate, rows, tmeta)) orelse return error.TestUnexpectedResult;
             try testing.expect(kernels.split_nax_quant_calls > before);
@@ -4120,11 +4123,18 @@ test "inkling2 kernels: relsplit_nax quant matches dense over strided 4-bit and 
             const vb = try randomRow(&g, a, seed + 24, &.{ 1, kv_heads, total, hd }, 1.0, dt);
             const gate = try g.sigmoid(try randomRow(&g, a, seed + 25, &.{total * heads * hd}, 2.0, .float32));
 
-            const want_m = (try kernels.splitReadNaxLanesTree(&g, &L, &cfg, q, rel_st, sinks, &dks, &dvs, .{ kb, vb }, &lens, gate, rows, null)) orelse return error.TestUnexpectedResult;
+            const want_m = (if (nax)
+                try kernels.splitReadNaxLanesTree(&g, &L, &cfg, q, rel_st, sinks, &dks, &dvs, .{ kb, vb }, &lens, gate, rows, null)
+            else
+                try kernels.splitReadLanesM4(&g, &L, &cfg, q, rel_st, sinks, &dks, &dvs, .{ kb, vb }, &lens, gate, rows, null)) orelse return error.TestUnexpectedResult;
             const got_m = (try kernels.splitReadNaxQuantLanesTree(&g, &L, &cfg, q, rel_st, sinks, &views, .{ kb, vb }, &lens, gate, rows, null)) orelse return error.TestUnexpectedResult;
             try expectClose(got_m, want_m, 2e-2, "relsplit_nax_q multi-slot");
 
-            // Non-open (`own == null`) on slot 1 (700 keys, last 8 rows).
+            // Non-open (`own == null`) on slot 1 (700 keys, last 8 rows): NAX only, elsewhere the read declines.
+            if (!nax) {
+                try testing.expect((try kernels.splitReadNaxQuantLanesTree(&g, &L, &cfg, q, rel_st, sinks, views[1..2], null, &.{lens[1] - rows}, gate, rows, null)) == null);
+                continue;
+            }
             const q1 = try g.sliceAxis(q, 1, 0, rows);
             const rel1 = try g.sliceAxis(rel_st, 1, 0, rows);
             const sk1 = try g.sliceAxis(sinks, 1, 0, rows);

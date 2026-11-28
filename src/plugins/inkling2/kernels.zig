@@ -68,7 +68,22 @@ pub fn clearHost(raw: ?*const anyopaque) void {
 /// The SDK's fp4 and fp8 decodes under the packed expert kernels' chunk reader.
 pub const bank_header = moe_fp4.NV_SCALE ++ moe_fp4.DOT16 ++ mxfp8.HEADER ++ kernelSource("plugins/inkling2/kernels/bank_header.metal");
 /// `relsplit_lanes.metal`'s matrix element: half, and float where the stream is float32 (its read is then the chain's sums).
-const lanes_header = "template <typename T> struct msv_ink2_el { typedef half type; };\ntemplate <> struct msv_ink2_el<float> { typedef float type; };\n";
+pub const lanes_header = "template <typename T> struct msv_ink2_el { typedef half type; };\ntemplate <> struct msv_ink2_el<float> { typedef float type; };\n" ++
+    \\template <int BITS, int GS, typename T, typename E, typename ST>
+    \\inline void msv_ink2_dequant8(const device uint* q, const device ST* sc, const device ST* bi, int row, int col, int64_t qstep, int64_t sstep, thread vec<E, 4>& lo, thread vec<E, 4>& hi) {
+    \\    const float s = float(sc[row * sstep + col / GS]);
+    \\    const float b = float(bi[row * sstep + col / GS]);
+    \\    const uint w0 = q[row * qstep + (BITS == 8 ? col / 4 : col / 8)];
+    \\    const uint w1 = BITS == 8 ? q[row * qstep + col / 4 + 1] : 0u;
+    \\    float v[8];
+    \\    for (int i = 0; i < 8; ++i) v[i] = BITS == 8 ? float(((i < 4 ? w0 : w1) >> (8 * (i & 3))) & 0xFFu) : float((w0 >> (4 * i)) & 0xFu);
+    \\    for (int i = 0; i < 4; ++i) {
+    \\        lo[i] = E(float(T(fma(v[i], s, b))));
+    \\        hi[i] = E(float(T(fma(v[i + 4], s, b))));
+    \\    }
+    \\}
+    \\
+;
 /// Output rows a SIMD group of a packed expert kernel owns (one: a lane's loop sets the launch's latency, and here
 /// that beats keeping x in registers across rows), and the up kernel's SIMD groups per threadgroup (each threadgroup
 /// ranks its row's picks: fewer, wider ones rank fewer times).
@@ -96,7 +111,7 @@ pub var moe_wide_kernel: Kernel = .{ .name = "msv_inkling2_moe_wide", .ins = &.{
 pub var router_kernel: Kernel = .{ .name = "msv_inkling2_router", .ins = &.{ "X", "RT" }, .outs = &.{"SC"}, .source = kernelSource("plugins/inkling2/kernels/router.metal") };
 pub var relattn_nax_kernel: Kernel = .{ .name = "msv_inkling2_relattn_nax", .ins = &.{ "q", "k", "v", "rel", "rproj", "sinks", "sizes", "scale" }, .outs = &.{"out"}, .source = kernelSource("plugins/inkling2/kernels/relattn_nax.metal"), .header = kernelSource("kernels/common/mpp_tensor_ops.metal"), .contiguous = false };
 pub var relsplit_nax_kernel: Kernel = .{ .name = "msv_inkling2_relsplit_nax", .ins = &.{ "q", "k0", "k1", "k2", "k3", "v0", "v1", "v2", "v3", "q0", "q1", "q2", "q3", "kb", "vb", "rel", "sinks", "GATE", "TMETA", "sizes", "params" }, .outs = &.{ "PART", "ML", "OUT" }, .source = kernelSource("plugins/inkling2/kernels/relsplit_nax.metal"), .header = kernelSource("kernels/common/mpp_tensor_ops.metal"), .contiguous = false };
-pub var relsplit_lanes_kernel: Kernel = .{ .name = "msv_inkling2_relsplit_lanes", .ins = &.{ "q", "k0", "k1", "k2", "k3", "v0", "v1", "v2", "v3", "kb", "vb", "rel", "sinks", "GATE", "TMETA", "sizes", "params" }, .outs = &.{ "PART", "ML", "OUT" }, .source = kernelSource("plugins/inkling2/kernels/relsplit_lanes.metal"), .header = lanes_header, .contiguous = false };
+pub var relsplit_lanes_kernel: Kernel = .{ .name = "msv_inkling2_relsplit_lanes", .ins = &.{ "q", "k0", "k1", "k2", "k3", "v0", "v1", "v2", "v3", "q0", "q1", "q2", "q3", "kb", "vb", "rel", "sinks", "GATE", "TMETA", "sizes", "params" }, .outs = &.{ "PART", "ML", "OUT" }, .source = kernelSource("plugins/inkling2/kernels/relsplit_lanes.metal"), .header = lanes_header, .contiguous = false };
 pub var relsplit_kernel: Kernel = .{ .name = "msv_inkling2_relsplit", .ins = &.{ "q", "k", "v", "kb", "vb", "rel", "sinks", "sizes", "scale" }, .outs = &.{ "PART", "ML" }, .source = kernelSource("plugins/inkling2/kernels/relsplit.metal"), .contiguous = false };
 pub var relcomb_kernel: Kernel = .{ .name = "msv_inkling2_relcomb", .ins = &.{ "PART", "ML", "GATE" }, .outs = &.{"OUT"}, .source = kernelSource("plugins/inkling2/kernels/relcomb.metal") };
 /// The Markov kernels' argmax order.
@@ -1004,7 +1019,8 @@ const NaxKvSource = union(enum) {
 };
 
 fn splitReadNaxImpl(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*const layers.Consts, q_rows: Array, rel_states: Array, sinks: Array, source: NaxKvSource, own: ?[2]Array, offsets: []const c_int, gate_sigmoid: Array, s: c_int, tree_meta: ?Array) !?Array {
-    if (!mlx.streamIsGpu(g.s) or !enabled() or !@import("../../mlx/device.zig").naxAvailable()) return null;
+    const nax = @import("../../mlx/device.zig").naxAvailable();
+    if (!mlx.streamIsGpu(g.s) or !enabled() or (!nax and (source == .dense or own == null))) return null;
     const n: usize = switch (source) {
         .dense => |d| d.ks.len,
         .quant => |vs| vs.len,
@@ -1095,6 +1111,15 @@ fn splitReadNaxImpl(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*co
     const params = if (consts != null and consts.?.rel_params.ctx != null) consts.?.rel_params else try g.fromSlice(f32, &.{ 1.0 / @sqrt(@as(f32, @floatFromInt(hd))), cfg.log_alpha }, &.{2});
     const tmeta = tree_meta orelse (if (consts != null and consts.?.zero_tmeta.ctx != null) consts.?.zero_tmeta else try g.zeros(&.{ 1, 2 }, .int32));
     const lanes: usize = if (source == .quant) nax_quant_lanes else nax_lanes;
+    var targs = [_]struct { [*:0]const u8, TArg }{
+        .{ "T", .{ .dtype = dt } },                               .{ "ST", .{ .dtype = s_dt } },
+        .{ "D", .{ .int = hd } },                                 .{ "HQ", .{ .int = heads } },
+        .{ "HKV", .{ .int = kv_heads } },                         .{ "R", .{ .int = ops.shape(bias)[3] } },
+        .{ "WINDOW", .{ .int = window } },                        .{ "GLOBAL", .{ .int = @intFromBool(L.global) } },
+        .{ "DIRECT", .{ .int = 0 } },                             .{ "TREE", .{ .int = @intFromBool(tree_meta != null) } },
+        .{ "BITS", .{ .int = bits } },                            .{ "GS", .{ .int = gs_c } },
+        .{ "NR", .{ .int = if (s > 8) 2 else 1 } },
+    };
     var outs: [max_slots / nax_quant_lanes]Array = undefined;
     var made: usize = 0;
     var from: usize = 0;
@@ -1103,6 +1128,7 @@ fn splitReadNaxImpl(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*co
         const kps = splitKps(most, here);
         const splits: c_int = @max(1, @divTrunc(most + kps - 1, kps));
         const direct = splits == 1;
+        targs[8][1] = .{ .int = @intFromBool(direct) };
         const rows: c_int = @as(c_int, @intCast(here)) * s;
         var sizes: [35]i32 = @splat(0);
         for (0..here) |z| {
@@ -1134,7 +1160,7 @@ fn splitReadNaxImpl(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*co
             },
         }
 
-        const o = try launchGrid(g, &relsplit_nax_kernel, &.{
+        const o = try launchGrid(g, if (nax) &relsplit_nax_kernel else &relsplit_lanes_kernel, &.{
             q_rows,
             in_k[0], in_k[1], in_k[2], in_k[3],
             in_v[0], in_v[1], in_v[2], in_v[3],
@@ -1145,19 +1171,12 @@ fn splitReadNaxImpl(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*co
             if (direct) unused else .{ .shape = &.{ splits, rows * heads, hd }, .dtype = .float32 },
             if (direct) unused else .{ .shape = &.{ splits, rows * heads, 2 }, .dtype = .float32 },
             if (direct) .{ .shape = &.{ 1, rows, heads * hd }, .dtype = dt } else unused,
-        }, .{ splits * 32 * group, kv_heads, @intCast(here) }, .{ 32 * group, 1, 1 }, &.{
-            .{ "T", .{ .dtype = dt } },                               .{ "ST", .{ .dtype = s_dt } },
-            .{ "D", .{ .int = hd } },                                 .{ "HQ", .{ .int = heads } },
-            .{ "HKV", .{ .int = kv_heads } },                         .{ "R", .{ .int = ops.shape(bias)[3] } },
-            .{ "WINDOW", .{ .int = window } },                        .{ "GLOBAL", .{ .int = @intFromBool(L.global) } },
-            .{ "DIRECT", .{ .int = @intFromBool(direct) } },          .{ "TREE", .{ .int = @intFromBool(tree_meta != null) } },
-            .{ "BITS", .{ .int = bits } },                            .{ "GS", .{ .int = gs_c } },
-        });
+        }, .{ splits * 32 * group, kv_heads, @intCast(here) }, .{ 32 * group, 1, 1 }, targs[0 .. if (nax) 12 else 13]);
         if (source == .quant) {
             split_nax_quant_calls += 1;
             if (!split_nax_quant_engaged) {
                 split_nax_quant_engaged = true;
-                log.info("[kv-attn] inkling2 relsplit_nax quant engaged: bits={d} gs={d} D={d} Hq={d} Hkv={d} lanes={d}\n", .{ bits, gs_c, hd, heads, kv_heads, n });
+                log.info("[kv-attn] inkling2 {s} quant engaged: bits={d} gs={d} D={d} Hq={d} Hkv={d} lanes={d}\n", .{ if (nax) "relsplit_nax" else "relsplit_lanes", bits, gs_c, hd, heads, kv_heads, n });
             }
         }
         outs[made] = if (direct) o[2] else blk: {
@@ -1226,7 +1245,7 @@ pub fn splitReadLanesM4(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: 
         sizes[32] = kps;
         sizes[33] = @intCast(cfg.log_n_floor);
         sizes[34] = rows;
-        const o = try launchGrid(g, &relsplit_lanes_kernel, &.{ q_rows, kin[0], kin[1], kin[2], kin[3], vin[0], vin[1], vin[2], vin[3], kb, vb, bias, sinks, gate_sigmoid, tmeta, try g.fromSlice(i32, &sizes, &.{35}), params }, 3, .{
+        const o = try launchGrid(g, &relsplit_lanes_kernel, &.{ q_rows, kin[0], kin[1], kin[2], kin[3], vin[0], vin[1], vin[2], vin[3], kin[0], kin[0], kin[0], kin[0], kb, vb, bias, sinks, gate_sigmoid, tmeta, try g.fromSlice(i32, &sizes, &.{35}), params }, 3, .{
             if (direct) unused else .{ .shape = &.{ splits, rows * heads, hd }, .dtype = .float32 },
             if (direct) unused else .{ .shape = &.{ splits, rows * heads, 2 }, .dtype = .float32 },
             if (direct) .{ .shape = &.{ 1, rows, heads * hd }, .dtype = dt } else unused,
@@ -1236,6 +1255,8 @@ pub fn splitReadLanesM4(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: 
             .{ "R", .{ .int = ops.shape(bias)[3] } },                 .{ "WINDOW", .{ .int = window } },
             .{ "GLOBAL", .{ .int = @intFromBool(L.global) } },        .{ "DIRECT", .{ .int = @intFromBool(direct) } },
             .{ "TREE", .{ .int = @intFromBool(tree_meta != null) } }, .{ "NR", .{ .int = nr } },
+            .{ "ST", .{ .dtype = dt } },                              .{ "BITS", .{ .int = 0 } },
+            .{ "GS", .{ .int = 1 } },
         });
         outs[made] = if (direct) o[2] else blk: {
             const lo: c_int = @as(c_int, @intCast(from)) * s * heads * hd;
