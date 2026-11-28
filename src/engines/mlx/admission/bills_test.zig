@@ -327,7 +327,12 @@ test "a warm append is billed the rows it ALLOCATES, not the rows it already hol
     try t.expectEqual(@as(u64, 465), g.grow_coexist_bytes / mb);
     // The bill at the narrowest and a wider width.
     try t.expectEqual(@as(u64, 4_989), prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, chunk, grows) / mb);
-    try t.expectEqual(@as(u64, 6_480), prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, 2048, grows) / mb);
+    // At 2048 the prompt is priced at the widest forward the chunk loop runs: 448,604 rows leave a 92-row tail under
+    // the adaptive bound (2048 / 8), which the last forward absorbs, so 2140 rows, not 2048. The tail merge adds
+    // 66,887,680 B of prompt working set (83,609,600 B at 5/4) and 188,416 B of the QSA mask (exact, bare):
+    // 83,798,016 B over the 2048-row bill of 6,795,651,136 B (6480 MB). At 512 the 92-row tail is over the bound
+    // (64) and runs on its own, so the 512 bill is unchanged.
+    try t.expectEqual(@as(u64, 6_560), prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, 2048, grows) / mb);
 
     // A buffer the previous turn sized above this prompt grows nothing, so no window at all.
     const fits = WarmPrefix{ .matched_tokens = matched, .capacity_tokens = 450_048, .will_donate = true };
