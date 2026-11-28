@@ -48,6 +48,7 @@ enum CustomMediaModels {
         }
         if arch == "moss_image" { return .mossImageSFT_8bit }
         if arch == "minimax_h3_image" { return .minimaxH3Image_4bit }
+        if arch == "bailingmm_moe_v2_lite" { return .mingImage_8bit }
         return nil
     }
 
@@ -76,6 +77,7 @@ enum CustomMediaModels {
         case "acestep": return .acestepXLTurbo8bit
         case "minimax_music3": return .miniMaxMusic3_8bit
         case "yue2": return .yue2_3B_8bit
+        case "heartmula": return .heartMuLa3B_8bit
         default: return nil
         }
     }
