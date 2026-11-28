@@ -2533,7 +2533,7 @@ const GqmmNax = struct {
         const bias: mlx.mlx_array = if (self.mx()) .{ .ctx = null } else self.args[3 + 3 * bi];
         var y = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(y);
-        try mlx.check(mlx.mlx_gather_qmm(&y, x, self.args[1 + 3 * bi], self.args[2 + 3 * bi], bias, .{ .ctx = null }, self.rig.ins.items[0].view, true, mlx.mlx_optional_int.some(@intCast(bank.aff.gs)), mlx.mlx_optional_int.some(@intCast(bank.aff.bits)), mode, true, self.rig.stream()));
+        try mlx.check(mlx.mlx_gather_qmm(&y, x, self.args[1 + 3 * bi], self.args[2 + 3 * bi], bias, .{ .ctx = null }, self.rig.ins.items[0].view, true, mlx.mlx_optional_int.some(@intCast(bank.aff.gs)), mlx.mlx_optional_int.some(@intCast(bank.aff.bits)), mode, .{ .ctx = null }, true, self.rig.stream()));
         return g.adopt(y);
     }
 

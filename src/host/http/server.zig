@@ -156,6 +156,7 @@ pub const handleConnectionThread = @import("request.zig").handleConnectionThread
 pub const WIRED_LIMIT_MARGIN_BYTES = @import("../registry/memory_ceiling.zig").WIRED_LIMIT_MARGIN_BYTES;
 pub const parseWiredMarginGib = @import("../registry/memory_ceiling.zig").parseWiredMarginGib;
 pub const applyMlxCacheLimit = @import("../../mlx/state.zig").applyMlxCacheLimit;
+pub const applyMlxInt8Pin = @import("../../mlx/state.zig").applyMlxInt8Pin;
 pub const staticGpuMemoryCeiling = @import("../registry/memory_ceiling.zig").staticGpuMemoryCeiling;
 pub const applyGpuCeilingEnv = @import("../registry/memory_ceiling.zig").applyGpuCeilingEnv;
 pub const peerIsLoopback = @import("auth.zig").peerIsLoopback;

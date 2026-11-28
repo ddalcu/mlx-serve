@@ -299,7 +299,7 @@ test "moe_prefill_cuda: the sorted expert GEMM is bit-identical to gather_qmm (n
         try testing.expectEqual(before + 1, served);
         var ref = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(ref);
-        try mlx.check(mlx.mlx_gather_qmm(&ref, x, w, sc, .{}, .{}, inds, true, mlx.mlx_optional_int.some(cs.group), mlx.mlx_optional_int.some(cs.bits), cs.mode, true, s));
+        try mlx.check(mlx.mlx_gather_qmm(&ref, x, w, sc, .{}, .{}, inds, true, mlx.mlx_optional_int.some(cs.group), mlx.mlx_optional_int.some(cs.bits), cs.mode, .{ .ctx = null }, true, s));
         var eq = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(eq);
         try mlx.check(mlx.mlx_array_equal(&eq, got, ref, false, s));
@@ -351,7 +351,7 @@ test "moe_prefill_cuda: below 4 rows per expert MLX's sorted mat-vec is bit-iden
             _ = mlx.mlx_array_free(o);
         };
         for (&outs, [_]bool{ true, false }) |*o, sorted|
-            try mlx.check(mlx.mlx_gather_qmm(o, x, w, sc, .{}, .{}, inds, true, mlx.mlx_optional_int.some(cs.group), mlx.mlx_optional_int.some(cs.bits), cs.mode, sorted, s));
+            try mlx.check(mlx.mlx_gather_qmm(o, x, w, sc, .{}, .{}, inds, true, mlx.mlx_optional_int.some(cs.group), mlx.mlx_optional_int.some(cs.bits), cs.mode, .{ .ctx = null }, sorted, s));
         var eq = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(eq);
         try mlx.check(mlx.mlx_array_equal(&eq, outs[0], outs[1], false, s));
@@ -511,7 +511,7 @@ test "moe_prefill_cuda: fused gate+up+SwiGLU is bit-identical to the chain (nvfp
         for (&proj, 0..) |*pj, bi| {
             var o3 = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(o3);
-            try mlx.check(mlx.mlx_gather_qmm(&o3, x3, banks[bi][0], banks[bi][1], .{}, .{}, inds, true, mlx.mlx_optional_int.some(cs.group), mlx.mlx_optional_int.some(cs.bits), cs.mode, true, s));
+            try mlx.check(mlx.mlx_gather_qmm(&o3, x3, banks[bi][0], banks[bi][1], .{}, .{}, inds, true, mlx.mlx_optional_int.some(cs.group), mlx.mlx_optional_int.some(cs.bits), cs.mode, .{ .ctx = null }, true, s));
             pj.* = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_reshape(pj, o3, &[_]c_int{ R, I }, 2, s));
         }

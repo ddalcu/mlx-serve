@@ -1,5 +1,6 @@
+
 diff --git a/mlx/backend/cuda/delayload.cpp b/mlx/backend/cuda/delayload.cpp
-index 44f6d16..349f8e2 100644
+index 163120da6..2d82353e3 100644
 --- a/mlx/backend/cuda/delayload.cpp
 +++ b/mlx/backend/cuda/delayload.cpp
 @@ -5,6 +5,8 @@
@@ -11,7 +12,7 @@ index 44f6d16..349f8e2 100644
  // clang-format on
  
  #include <cuda_runtime.h>
-@@ -57,6 +59,14 @@ fs::path load_cudnn() {
+@@ -81,6 +83,14 @@ fs::path load_cudnn() {
    // Internally cuDNN loads some libs dynamically, add to search dirs.
    load_nvrtc();
    ::AddDllDirectory(cudnn_dir.c_str());
@@ -27,7 +28,7 @@ index 44f6d16..349f8e2 100644
    return cudnn_dir;
  }
 diff --git a/mlx/backend/cuda/dirs.cpp b/mlx/backend/cuda/dirs.cpp
-index bd24853..7efb197 100644
+index bd24853dd..7efb1976f 100644
 --- a/mlx/backend/cuda/dirs.cpp
 +++ b/mlx/backend/cuda/dirs.cpp
 @@ -2,6 +2,7 @@
