@@ -11,6 +11,9 @@ const test_cache = @import("../../sdk/testing/cache_ops.zig");
 const sdk_dylib = @import("../../sdk/dylib.zig");
 const dylib_abi = @import("../../abi/dylib.zig");
 const model_abi = @import("../../abi/plugin.zig");
+const mlx = @import("../../mlx/ffi.zig");
+const accounts = @import("../../mlx/accounts.zig");
+const builtin = @import("builtin");
 /// In the loader's order (file names sorted).
 const examples = [_][]const u8{ "_example", "_example_engine", "_example_media", "_example_quant" };
 
@@ -150,6 +153,100 @@ test "kit examples: the model plugin's cache crosses the boundary (prefill then 
     defer testing.allocator.free(stepped);
     try testing.expectEqual(@as(usize, 260), whole.len);
     for (whole, stepped) |x, y| try testing.expectApproxEqAbs(x, y, 1e-4);
+}
+
+/// One forward of the model example on one slot, in the calling thread's account; its logits as returned (lazy).
+fn forwardIn(pack: *conformance.Loaded, cache: *test_cache.TestCache, tokens: []const u32, at: u32) !mlx.mlx_array {
+    const h = [_]model_abi.Handle{cache.handle()};
+    const pos = [_]u32{at};
+    var out: model_abi.ForwardOut = .{};
+    const v = pack.table.forward(pack.model, &.{ .mode = if (tokens.len > 1) .prefill else .decode, .rows = @intCast(tokens.len), .tokens = .of(tokens), .slots = .of(&[_]u32{0}), .positions = .of(&pos), .caches = .of(&h), .cache_ops = &test_cache.ops }, &out);
+    if (!v.isOk()) return error.ForwardRefused;
+    return .{ .ctx = out.logits.ctx };
+}
+
+test "mlx accounts: a kit-built plugin's own allocations and its forward's buffers land in the account the host opened" {
+    // A kit plugin links no MLX: its mlx-c calls bind at load to the server's libmlxc, so the one patched allocator
+    // tags what the plugin allocates with the calling thread's account. The plugin opens no account itself.
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    var inst = try Installed.init();
+    defer inst.deinit();
+    const p = inst.set.plugins.items[0];
+    const m = p.manifest;
+    var f: dylib_abi.Fixture = .{};
+    try testing.expect(m.fixture(&f).isOk());
+    defer m.fixture_free(&f);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const load_id: u32 = 150;
+    const step_id: u32 = 151;
+    const decode_id: u32 = 152;
+    for ([_]u32{ load_id, step_id, decode_id }) |id| _ = accounts.close(id, accounts.unscoped);
+
+    // The load runs in the load's account: the engine reads the fixture's weights there and the plugin keeps them.
+    var pack = load: {
+        const prev = accounts.enter(load_id);
+        defer accounts.leave(prev);
+        break :load try conformance.Loaded.openWith(testing.io, arena.allocator(), p.name(), @ptrCast(@alignCast(m.table)), try sdk_dylib.filesOf(arena.allocator(), &f), .{ .gpu = true });
+    };
+    defer pack.close();
+    defer {
+        for ([_]u32{ load_id, step_id, decode_id }) |id| _ = accounts.close(id, accounts.unscoped);
+    }
+    const loaded = accounts.stat(load_id);
+    try testing.expect(loaded.held() > 0);
+    const unscoped_before = accounts.stat(accounts.unscoped).buffers;
+
+    var cache = try test_cache.TestCache.init(testing.allocator, pack.parsed.shell.num_hidden_layers);
+    defer cache.deinit();
+    cache.reserve(16);
+    const tokens = [_]u32{ 1, 5, 9, 3, 30, 2 };
+
+    // A prefill in the step account, evaluated there: its output and the KV rows the plugin appended through the
+    // host's cache ops are the step account's.
+    var prev = accounts.enter(step_id);
+    const logits = forwardIn(&pack, &cache, &tokens, 0) catch |e| {
+        accounts.leave(prev);
+        return e;
+    };
+    defer _ = mlx.mlx_array_free(logits);
+    const ev = mlx.mlx_array_eval(logits);
+    accounts.leave(prev);
+    try mlx.check(ev);
+    const prefill = accounts.stat(step_id);
+    try testing.expectEqual(@as(?u32, step_id), accounts.owner(logits));
+    var kv_layers: usize = 0;
+    for (cache.kv.entries[0..pack.parsed.shell.num_hidden_layers]) |e| if (e.initialized) {
+        try testing.expectEqual(@as(?u32, step_id), accounts.owner(e.keys));
+        try testing.expectEqual(@as(?u32, step_id), accounts.owner(e.values));
+        kv_layers += 1;
+    }
+    try testing.expectEqual(pack.parsed.shell.num_hidden_layers, kv_layers);
+
+    // A decode step in another account, read before anything evaluates: what the account holds then, the plugin's own
+    // code allocated at its calls (its copy of the host's token id, a buffer at mlx_array_new_data; the append is
+    // within the reserved rows and allocates nothing).
+    prev = accounts.enter(decode_id);
+    const next = forwardIn(&pack, &cache, &.{7}, tokens.len) catch |e| {
+        accounts.leave(prev);
+        return e;
+    };
+    defer _ = mlx.mlx_array_free(next);
+    const at_return = accounts.stat(decode_id);
+    const ev2 = mlx.mlx_array_eval(next);
+    accounts.leave(prev);
+    try mlx.check(ev2);
+    const decoded = accounts.stat(decode_id);
+    std.debug.print("mlx accounts: kit plugin _example: load {d} B in {d} buffers; prefill {d} B in {d} buffers; decode at the forward's return {d} B in {d} buffers (sized of 4 B = {d}), after its eval {d} B in {d} buffers\n", .{ loaded.held(), loaded.buffers, prefill.held(), prefill.buffers, at_return.held(), at_return.buffers, accounts.sizedBytes(4), decoded.held(), decoded.buffers });
+    try testing.expect(at_return.buffers >= 1);
+    try testing.expect(at_return.held() >= accounts.sizedBytes(4));
+    try testing.expectEqual(@as(?u32, decode_id), accounts.owner(next));
+
+    // Neither the load's account nor unscoped gained a buffer from the forwards, and every byte is in an account.
+    try testing.expectEqual(loaded.buffers, accounts.stat(load_id).buffers);
+    try testing.expect(accounts.stat(accounts.unscoped).buffers <= unscoped_before);
+    const t = accounts.totals();
+    try testing.expectEqual(t.active, t.accounts);
 }
 
 test "kit examples: the model plugin's fixture written as a pack is one it claims and parses" {

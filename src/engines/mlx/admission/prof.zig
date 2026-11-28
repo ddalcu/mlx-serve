@@ -14,8 +14,6 @@ var skip_mask: u8 = 0;
 var ns: [6]u64 = @splat(0);
 var calls: [6]u64 = @splat(0);
 var ticks: u64 = 0;
-var allocs0: u64 = 0;
-var frees0: u64 = 0;
 
 pub fn enabled() bool {
     if (on_cached) |v| return v;
@@ -63,12 +61,6 @@ pub fn tick() void {
 /// At a request's finish: one line of the totals, then reset.
 pub fn report() void {
     if (!enabled()) return;
-    const c = @import("../../../mlx/accounts.zig").counts();
-    const da = c.allocs -| allocs0;
-    const df = c.frees -| frees0;
-    allocs0 = c.allocs;
-    frees0 = c.frees;
-    std.log.info("[accounts-prof] allocs={d} frees={d} per_tick={d} recorder_off={}", .{ da, df, if (ticks > 0) da / ticks else 0, @import("../../../mlx/accounts.zig").off() });
     std.log.info("[accounts-prof] ticks={d} step={d}us/{d} sweep={d}us/{d} settle={d}us/{d} grows={d}us/{d} read={d}us/{d} observed={d}us/{d} skip=0x{x}", .{
         ticks,
         ns[0] / 1000, calls[0], ns[1] / 1000, calls[1], ns[2] / 1000, calls[2],

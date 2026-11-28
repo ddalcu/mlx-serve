@@ -98,10 +98,6 @@ const GenRequest = @import("../../../host/gpu_thread/requests.zig").GenRequest;
 const MAX_MERGED_WEIGHT = @import("../../../host/gpu_thread/requests.zig").MAX_MERGED_WEIGHT;
 
 pub fn create(sch: *Scheduler) !*Bound {
-    // The profile switch leaves every account at 0: the reserve then decides on claims alone, which is not the
-    // invariant. Say so on every start, at error level.
-    if (@import("../../../mlx/accounts.zig").off())
-        log.err("[admission] MLX_SERVE_ACCOUNTS_OFF=1: the allocator records no account; memory decisions use claims only. A profile switch: never serve with it\n", .{});
     const b = try sch.allocator.create(Bound);
     b.* = .{ .reserve = .init(.{ .ctx = sch, .read = read, .recorder = recorder_mlx.recorder() }) };
     return b;
