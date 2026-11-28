@@ -14,7 +14,7 @@ pub const symbols = [_][]const u8{
     "getAvailableMemBytes",     "getGpuWorkingSetLimit",    "getLoadAvailableMemBytes",  "getProcAvailableMemBytes",
     "getLoadRoomBytes",         "poolRoomNow",              "mlx_async_eval",            "ladderStepMulti",
     "scope_mod.queue",          "asyncEvalAll",             "asyncKick",                 "asyncMany",
-    "recordedGpuMemoryCeiling",
+    "recordedGpuMemoryCeiling", "recordedMachine",
 };
 
 /// One call site: the file, the function it is in (`-` at container level) and the symbol it reads.

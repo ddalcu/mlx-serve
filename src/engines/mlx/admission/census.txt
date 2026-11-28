@@ -22,6 +22,8 @@ src/host/registry/memory_ceiling.zig	ceilingFor	mlx_get_cache_memory	engine-owne
 src/host/registry/memory_ceiling.zig	ceilingFor	getGpuWorkingSetLimit	engine-owned: the ceiling helper, read by the reserve
 src/host/registry/memory_ceiling.zig	poolRoomNow	mlx_get_cache_memory	engine-owned: the base pool room, read by the reserve
 src/host/registry/memory_ceiling.zig	poolRoomNow	getGpuWorkingSetLimit	engine-owned: the base pool room, read by the reserve
+src/host/registry/memory_ceiling.zig	recordedMachine	mlx_get_cache_memory	engine-owned: the reserve's one reading of its ceiling and the base pool room
+src/host/registry/memory_ceiling.zig	recordedMachine	getGpuWorkingSetLimit	engine-owned: the reserve's one reading of its ceiling and the base pool room
 src/host/api/models.zig	machineJson	getAvailableMemBytes	report-only: /v1/models machine facts
 src/host/api/props.zig	handleProps	mlx_get_cache_memory	report-only: /props
 src/host/api/props.zig	handleProps	mlx_get_active_memory	report-only: /props
@@ -101,8 +103,7 @@ src/engines/mlx/admission/prefill_chunk.zig	prefillHeadroomNow	currentGpuMemoryC
 src/engines/mlx/admission/prefill_chunk.zig	adaptivePrefillWidenStillFits	prefillHeadroomNow	engine-owned: the adaptive width narrows inside its record
 src/engines/mlx/admission/prefill_chunk.zig	adaptivePrefillWidthNow	prefillHeadroomNow	engine-owned: the adaptive width narrows inside its record
 src/engines/mlx/admission/reserve_live.zig	read	mlx_get_active_memory	reserve: the reserve reads live memory, the ceiling and the base pool here
-src/engines/mlx/admission/reserve_live.zig	read	recordedGpuMemoryCeiling	reserve: the reserve reads live memory, the ceiling and the base pool here
-src/engines/mlx/admission/reserve_live.zig	read	poolRoomNow	reserve: the reserve reads live memory, the ceiling and the base pool here
+src/engines/mlx/admission/reserve_live.zig	read	recordedMachine	reserve: the reserve reads live memory, the ceiling and the base pool here
 src/engines/mlx/runtime/media_runner.zig	runGenRequests	mlx_get_cache_memory	engine-owned: when to clear the MLX pool after a decision job
 src/engines/mlx/runtime/preflight.zig	mlxActiveBytes	mlx_get_active_memory	report-only: the load lines
 src/engines/mlx/runtime/preflight.zig	loadAvail	getLoadAvailableMemBytes	engine-owned: the host-RAM preflight of a load; its GPU bytes are the reserve claim
