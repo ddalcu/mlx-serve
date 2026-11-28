@@ -130,7 +130,8 @@ serves the context it was sized for (262,144 tokens when the ceiling holds it).
 | Preset | Recommended pack | Why |
 |---|---|---|
 | `m5-256` | 2.68bpw | Serves 1M (220 GB peak) and decodes 84 tok/s. 2.81bpw also fits (228 GB) at the same speed |
-| `m5-128` | 2.25bpw | Serves 1M on an M5 Max 128 GB (100 GB peak) at 44 tok/s. 1.68bpw is 4% faster at more than twice the KLD |
+| `m5-128` | 2.25bpw | Serves 1M (156 / 212 slot rows, prompt / decode; 99.6 GB peak) and decodes 43.88 tok/s. 1.68bpw decodes 45.70 at more than twice the KLD; no pack reaches 50 tok/s here |
 | `m5-96` | 1.68bpw | Serves 1M (61 GB peak) at 53 tok/s. 2.25bpw also fits but decodes 31 tok/s |
 
-Decode is the standard 16K cell, greedy; `m5-96` and `m5-256` were measured on an M5 Ultra under the preset's ceiling.
+Decode is the standard 16K cell, greedy, the mean of three prompts. The `m5-128` numbers are the M5 Max 128 GB's own;
+`m5-96` and `m5-256` were measured on an M5 Ultra under the preset's ceiling.
