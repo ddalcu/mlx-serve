@@ -467,6 +467,15 @@ pub fn exl3Spec(hooks: Hooks, expert_quant_json: []const u8, top_k: u32) !?Hooks
 /// (`Loader.transposed`).
 const Triple = struct { w: Array, s: Array = .{}, b: Array = .{}, ext: ?outside.Weight = null, stored: Array = .{} };
 
+/// Leaf `which` of `t`: 0 weight, 1 scales, 2 biases.
+fn leafOf(t: Triple, which: usize) Array {
+    return switch (which) {
+        0 => t.w,
+        1 => t.s,
+        else => t.b,
+    };
+}
+
 const Loader = struct {
     src: *const quant_abi.Source,
     c: *const Config,
@@ -591,6 +600,27 @@ const Loader = struct {
         l.f16_sources.clearRetainingCapacity();
     }
 
+    /// Hands the source a row view of `joined` (from row `start`) in place of each of `held`, each its own rows; a
+    /// copy this load made that the source does not hold goes too. Returns the source's new handles.
+    fn release(l: *Loader, held: []const Array, start: c_int, joined: Array) ![4]Array {
+        var widths: [4]c_int = @splat(0);
+        for (held, 0..) |h, i| if (h.ctx != null) {
+            widths[i] = mlx.getShape(h)[0];
+        };
+        const got = try fused_rows.releaseToRows(l.src, held, widths[0..held.len], start, joined, l.s);
+        for (held, got[0..held.len]) |h, g| if (g.ctx == null) l.dropOwned(h);
+        return got;
+    }
+
+    /// Frees `a` when this load owns it.
+    fn dropOwned(l: *Loader, a: Array) void {
+        if (a.ctx == null) return;
+        for (l.owned.items, 0..) |o, j| if (o.ctx == a.ctx) {
+            _ = mlx.mlx_array_free(l.owned.orderedRemove(j));
+            return;
+        };
+    }
+
     /// `<base>` as a projection over `in_dim` inputs (a dense one pre-transposed).
     fn proj(l: *Loader, base: []const u8, in_dim: ?u32) !Linear {
         var t = try l.triple(base);
@@ -689,11 +719,19 @@ const Loader = struct {
         };
         var qkv: Triple = fused_qkv orelse .{ .w = .{} };
         var qkv_parts: [3]Triple = @splat(.{ .w = .{} });
+        // The source's q, k and v leaves (weight, scales, biases) once they are row views of the concat.
+        var qkv_held: [3][3]Array = @splat(@splat(.{}));
         if (joinable) {
             qkv.w = try l.own(try array.concatRows(&.{ parts[0].w, parts[1].w, parts[2].w }, l.s));
             if (any_scales) {
                 qkv.s = try l.own(try array.concatRows(&.{ parts[0].s, parts[1].s, parts[2].s }, l.s));
                 if (parts[0].b.ctx != null) qkv.b = try l.own(try array.concatRows(&.{ parts[0].b, parts[1].b, parts[2].b }, l.s));
+            }
+            // q, k and v are freed now: the source keeps row views of the concat.
+            for ([_]Array{ qkv.w, qkv.s, qkv.b }, 0..) |j, which| {
+                if (j.ctx == null) continue;
+                const got = try l.release(&.{ leafOf(parts[0], which), leafOf(parts[1], which), leafOf(parts[2], which) }, 0, j);
+                for (0..3) |n| qkv_held[which][n] = got[n];
             }
         } else if (fused_qkv == null) qkv_parts = parts;
         var joined_conv = if (fused_conv.ctx != null) fused_conv else try l.own(try array.concatRows(&conv_w, l.s));
@@ -751,11 +789,21 @@ const Loader = struct {
         // Decode reads q|k|v and the first gate stages as one row-joined matmul; the parts become views of it.
         if (glm and qkv.s.ctx != null) {
             const group = [_][3]*Array{ .{ &qkv.w, &qkv.s, &qkv.b }, .{ &z.w, &z.s, &z.b }, .{ &a.w, &a.s, &a.b }, .{ &b.w, &b.s, &b.b } };
+            const concat = [_]Array{ qkv.w, qkv.s, qkv.b };
+            const zab = [_][3]Array{ .{ z.w, z.s, z.b }, .{ a.w, a.s, a.b }, .{ b.w, b.s, b.b } };
             if (try fused_rows.fuseRowGroup(&group, l.s)) |f| {
                 for ([_]Array{ f.w, f.s, f.b }) |x| _ = try l.own(x);
                 for (group) |g| for (g) |x| {
                     _ = try l.own(x.*);
                 };
+                // The source's q, k and v views move onto the joined buffer, z, a and b's buffers go, and so does the
+                // concat: the join holds every row of it.
+                for ([_]Array{ f.w, f.s, f.b }, 0..) |j, which| {
+                    if (j.ctx == null) continue;
+                    _ = try l.release(&qkv_held[which], 0, j);
+                    _ = try l.release(&.{ zab[0][which], zab[1][which], zab[2][which] }, f.widths[0], j);
+                    l.dropOwned(concat[which]);
+                }
                 w.in = .{ .lin = try l.lin(.{ .w = f.w, .s = f.s, .b = f.b }, c.hidden_size), .widths = f.widths };
             }
         }
@@ -799,11 +847,15 @@ const Loader = struct {
         var gu: linear.Joined = .{};
         if (g.s.ctx != null) {
             const group = [_][3]*Array{ .{ &g.w, &g.s, &g.b }, .{ &u.w, &u.s, &u.b } };
+            const orig = [_][3]Array{ .{ g.w, g.s, g.b }, .{ u.w, u.s, u.b } };
             if (try fused_rows.fuseRowGroup(&group, l.s)) |f| {
                 for ([_]Array{ f.w, f.s, f.b }) |x| _ = try l.own(x);
                 for (group) |p| for (p) |x| {
                     _ = try l.own(x.*);
                 };
+                for ([_]Array{ f.w, f.s, f.b }, 0..) |j, which| {
+                    if (j.ctx != null) _ = try l.release(&.{ orig[0][which], orig[1][which] }, 0, j);
+                }
                 gu = .{ .lin = try l.lin(.{ .w = f.w, .s = f.s, .b = f.b }, c.hidden_size), .widths = f.widths };
             }
         }

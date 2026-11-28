@@ -14,7 +14,7 @@ const gguf_format = @import("../quant/gguf/format.zig");
 const linear = @import("blocks/linear.zig");
 const moe = @import("blocks/moe.zig");
 const row_exact = @import("blocks/row_exact.zig");
-const fuseRowGroup = @import("../blocks/linear/fused_rows.zig").fuseRowGroup;
+const fused_rows = @import("../blocks/linear/fused_rows.zig");
 const model = @import("../weights/load.zig");
 
 const Array = mlx.mlx_array;
@@ -53,6 +53,8 @@ pub const Reader = struct {
     qctx: quant_abi.LoadCtx,
     prefix: []const u8,
     s: mlx.mlx_stream,
+    /// The source tensor each projection leaf shares, for `join` to free at the join.
+    links: fused_rows.Links = .{},
 
     /// Opens the pack's quant format over `ctx.weights`; `close` when the load is done.
     pub fn open(ctx: *const abi.LoadCtx, block_json: []const u8, prefix: []const u8) !Reader {
@@ -70,6 +72,7 @@ pub const Reader = struct {
     }
 
     pub fn close(r: *Reader) void {
+        r.links.deinit();
         r.fmt.close(&r.qctx);
     }
 
@@ -102,7 +105,7 @@ pub const Reader = struct {
     /// The projection (or bank) `base` through the pack's quant format (`in_dim` pins its quant params), unowned.
     pub fn proj(r: *Reader, base: []const u8, in_dim: u32) !Linear {
         // By name: under `-Dunits` another unit may hand over its own copy of the table.
-        if (std.mem.eql(u8, r.fmt.name.slice(), gguf_format.table.name.slice())) return r.ggufProj(base, in_dim);
+        if (std.mem.eql(u8, r.fmt.name.slice(), gguf_format.table.name.slice())) return r.noted(base, try r.ggufProj(base, in_dim));
         var w: quant_abi.Weight = .{};
         const v = r.fmt.load_tensor(&r.qctx, abi.Str.of(base), in_dim, &w);
         if (!v.isOk()) return if (std.mem.eql(u8, v.why.slice(), "MissingWeight")) error.MissingWeight else error.QuantFormatRefused;
@@ -110,7 +113,13 @@ pub const Reader = struct {
         // kernel may claim it.
         const fp8 = w.layout == @intFromEnum(native.Layout.fp8_rows) or w.layout == @intFromEnum(native.Layout.fp8_block128);
         const bits: u32 = if (fp8) 0 else w.bits;
-        return .{ .w = ctxArr(w.w), .s = ctxArr(w.scales), .b = ctxArr(w.biases), .bits = bits, .group_size = w.group_size, .mode = native.modeOf(&w) };
+        return r.noted(base, .{ .w = ctxArr(w.w), .s = ctxArr(w.scales), .b = ctxArr(w.biases), .bits = bits, .group_size = w.group_size, .mode = native.modeOf(&w) });
+    }
+
+    /// `l`, its leaves noted against the source tensors they share (`links`).
+    fn noted(r: *Reader, base: []const u8, l: Linear) Linear {
+        r.links.note(r.src, base, .{ l.w, l.s, l.b });
+        return l;
     }
 
     /// A GGUF's projection: block-quantized beside its sentinel (the gguf kernels read it, `QuantMode.gguf`), or what
@@ -181,15 +190,15 @@ pub fn bank(l: Linear, q: abi.Quant) moe.Bank {
 }
 
 /// Joins quantized projections reading one input into one buffer (rows) when they share a packed geometry, rewriting
-/// each to a row view of it and freeing its own copy; empty when they do not.
-pub fn join(o: *Owned, parts: []const *Linear, s: mlx.mlx_stream) !linear.Joined {
+/// each to a row view of it and freeing its own copy and the source's; empty when they do not.
+pub fn join(r: *Reader, o: *Owned, parts: []const *Linear) !linear.Joined {
     var triples: [4][3]*Array = undefined;
     var originals: [4][3]Array = undefined;
     for (parts, 0..) |p, i| {
         triples[i] = .{ &p.w, &p.s, &p.b };
         originals[i] = .{ p.w, p.s, p.b };
     }
-    const fused = (try fuseRowGroup(triples[0..parts.len], s)) orelse return .{};
+    const fused = (try fused_rows.joinAndRelease(r.src, &r.links, triples[0..parts.len], r.s)) orelse return .{};
     for (originals[0..parts.len]) |set| for (set) |a| if (a.ctx != null) {
         _ = mlx.mlx_array_free(a);
     };
