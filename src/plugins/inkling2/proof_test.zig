@@ -4667,14 +4667,9 @@ fn sha256Hex(a: mlx.mlx_array, out: *[64]u8) !void {
     out.* = std.fmt.bytesToHex(d, .lower);
 }
 
-/// On the release (`INKLING2_RELEASE`), a 3,300-token prompt's last-row logits with `which` off, then on (each on its
-/// own slot and cache), and the count of words that differ. `with` is switched on for both (a lever that rides it).
-fn releaseLeverDiffers(comptime which: @EnumLiteral(), comptime with: @EnumLiteral()) !usize {
-    return releaseLeverDiffersAt(which, with, "1");
-}
-
-/// `releaseLeverDiffers` with the lever's switch at `on` (a lever with values).
-fn releaseLeverDiffersAt(comptime which: @EnumLiteral(), comptime with: @EnumLiteral(), on_value: [*:0]const u8) !usize {
+/// On the release (`INKLING2_RELEASE`), a 3,300-token prompt's last-row logits with `path` (a `kernels.TestMain`
+/// field) on main's kernels, then as served (each on its own slot and cache), and the count of words that differ.
+fn releaseMainDiffers(comptime path: @EnumLiteral()) !usize {
     const env = @import("../../env.zig");
     const pack_dir = std.mem.span(env.get(.INKLING2_RELEASE) orelse return error.SkipZigTest);
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
@@ -4689,12 +4684,11 @@ fn releaseLeverDiffersAt(comptime which: @EnumLiteral(), comptime with: @EnumLit
     const n: u32 = 3300;
     const ids = try a.alloc(u32, n);
     for (ids, 0..) |*x, i| x.* = snippet[i % snippet.len];
-    const base = env.override(with, "1");
-    defer base.restore();
     var got: [2][]f32 = undefined;
-    for ([_][*:0]const u8{ "0", on_value }, 0..) |on, k| {
-        const ov = env.override(which, on);
-        defer ov.restore();
+    const saved = kernels.test_main;
+    defer kernels.test_main = saved;
+    for (0..2) |k| {
+        @field(kernels.test_main, @tagName(path)) = k == 0;
         const slot: u32 = @intCast(40 + k);
         var cache = try test_cache.TestCache.init(std.heap.c_allocator, n_layers);
         defer cache.deinit();
@@ -4707,7 +4701,7 @@ fn releaseLeverDiffersAt(comptime which: @EnumLiteral(), comptime with: @EnumLit
     for (got[0], got[1]) |x, y| {
         if (@as(u32, @bitCast(x)) != @as(u32, @bitCast(y))) differ += 1;
     }
-    std.debug.print("inkling2 release: a prompt's logits with {s} differ at {d} of {d} (top token {d} / {d})\n", .{ @tagName(which), differ, got[0].len, argmaxOf(got[0]), argmaxOf(got[1]) });
+    std.debug.print("inkling2 release: a prompt's logits with {s} as served differ at {d} of {d} (top token {d} / {d})\n", .{ @tagName(path), differ, got[0].len, argmaxOf(got[0]), argmaxOf(got[1]) });
     if (differ > 0 and argmaxOf(got[0]) != argmaxOf(got[1])) return error.TopTokenMoved;
     return differ;
 }
@@ -4983,9 +4977,10 @@ test "inkling2 release: greedy draft rounds commit the plain decode's tokens and
     }
 }
 
-// Bar: on the release, a 3,300-token prompt's last-row logits with GATHER_ROWMAP (gate_up through the sorted pairs'
-// row map) are the gathered rows' logits, bit for bit: the whole prompt path (the pairs' order, the down, the weighted
-// sum and its scatter back) serves the same values, each on its own slot and cache.
+// Bar: on the release, a 3,300-token prompt's last-row logits through the row map (gate_up through the sorted pairs'
+// row map, as served) are the gathered rows' logits (main's gather, `kernels.test_main.gather_rowmap`), bit for bit:
+// the whole prompt path (the pairs' order, the down, the weighted sum and its scatter back) serves the same values,
+// each on its own slot and cache.
 test "inkling2 release: a prompt through the experts' row map serves the gathered rows' logits" {
     const env = @import("../../env.zig");
     const pack_dir = std.mem.span(env.get(.INKLING2_RELEASE) orelse return error.SkipZigTest);
@@ -5002,9 +4997,10 @@ test "inkling2 release: a prompt through the experts' row map serves the gathere
     const ids = try a.alloc(u32, n);
     for (ids, 0..) |*x, i| x.* = snippet[i % snippet.len];
     var got: [2][]f32 = undefined;
-    for ([_][*:0]const u8{ "0", "1" }, 0..) |rm, k| {
-        const ov = env.override(.MLX_SERVE_INKLING2_GATHER_ROWMAP, rm);
-        defer ov.restore();
+    const saved = kernels.test_main;
+    defer kernels.test_main = saved;
+    for (0..2) |k| {
+        kernels.test_main.gather_rowmap = k == 0;
         const slot: u32 = @intCast(30 + k);
         var cache = try test_cache.TestCache.init(std.heap.c_allocator, n_layers);
         defer cache.deinit();
@@ -5076,33 +5072,36 @@ test "inkling2 release: a last-row prompt serves the all-rows forward's last row
     try expectSameLastRow(4100, try releaseLastRows(a, &rel, 4100, 50));
 }
 
-// Bar: on the release, STREAM_ROW (the norm kernel as one threadgroup a row) serves a prompt's logits bit for bit.
+// Bar: on the release, the norm kernel as one threadgroup a row serves a prompt's logits the D / TG grid serves, bit
+// for bit.
 test "inkling2 release: a prompt's norm kernel at one threadgroup a row serves the same logits" {
-    try testing.expectEqual(@as(usize, 0), try releaseLeverDiffers(.MLX_SERVE_INKLING2_STREAM_ROW, .MLX_SERVE_INKLING2_GATE_MM));
+    try testing.expectEqual(@as(usize, 0), try releaseMainDiffers(.stream_row));
 }
 
-// Bar: on the release, NAX_PREFILL with BIAS_IN_ATTN (the bias in f32 inside the read) against BIAS_IN_ATTN=0 (main's
-// relattn_nax) runs; the logits that move are counted and printed (the float64 distance test is its precision bar).
+// Bar: on the release, the tensor-unit read with its bias in f32 inside it against main's relattn_nax runs; the
+// logits that move are counted and printed (the float64 distance test is its precision bar).
 test "inkling2 release: a prompt's reads with the in-read bias keep the top token" {
-    _ = try releaseLeverDiffers(.MLX_SERVE_INKLING2_BIAS_IN_ATTN, .MLX_SERVE_INKLING2_NAX_PREFILL);
+    _ = try releaseMainDiffers(.relnax);
 }
 
-// Bar: on the release, GU_ACT (the SwiGLU in the row-mapped gate_up's epilogue) serves a prompt's logits bit for bit.
+// Bar: on the release, the SwiGLU in the row-mapped gate_up's epilogue serves a prompt's logits its own launch serves,
+// bit for bit.
 test "inkling2 release: a prompt's SwiGLU in the gate_up epilogue serves the same logits" {
-    try testing.expectEqual(@as(usize, 0), try releaseLeverDiffers(.MLX_SERVE_INKLING2_GU_ACT, .MLX_SERVE_INKLING2_GATHER_ROWMAP));
+    try testing.expectEqual(@as(usize, 0), try releaseMainDiffers(.gu_act));
 }
 
-// Bar: a prompt forwarded with the engine's eval points (every 2 visits) as async evals (PREFILL_ASYNC) serves the rows
-// the synchronous evals serve, bit for bit, on each stream.
+// Bar: a prompt forwarded with the engine's eval points (every 2 visits) as async evals (as served) serves the rows
+// main's synchronous evals serve, bit for bit, on each stream.
 test "inkling2 proof: a prompt's eval points as async evals serve the same rows" {
     const a = testing.allocator;
     for (streams()) |gpu| {
         var s = try Setup.init(a, gpu);
         defer s.deinit(a);
         var rows: [2][]f32 = undefined;
-        for ([_][*:0]const u8{ "0", "1" }, 0..) |on, i| {
-            const ov = @import("../../env.zig").override(.MLX_SERVE_INKLING2_PREFILL_ASYNC, on);
-            defer ov.restore();
+        const saved = kernels.test_main;
+        defer kernels.test_main = saved;
+        for (0..2) |i| {
+            kernels.test_main.prefill_async = i == 0;
             var cache = try test_cache.TestCache.init(a, s.pack.parsed.shell.num_hidden_layers);
             defer cache.deinit();
             var h = [_]abi.Handle{cache.handle()};
@@ -5118,8 +5117,8 @@ test "inkling2 proof: a prompt's eval points as async evals serve the same rows"
 
 // Bar: as above, on a sliding and a global layer. One row: with and without log-scaling, its bias row for a view
 // shorter than, as long as and longer than the relative extent. A prompt's rows: the clipped relative states.
-// Bar: with PREP_STRIDED the prep kernel reads a joined projection's parts as views and gives every output's bytes the
-// contiguous copies give, at one row and seven (where it stays off) and 16 (a prompt chunk), f32 and bf16.
+// Bar: a prompt chunk's prep kernel reads a joined projection's parts as views and gives every output's bytes the
+// contiguous copies give (a step's prep), at one row and seven (where the prompt copies too) and 16, f32 and bf16.
 test "inkling2 kernels: the prep kernel reads a joined projection's parts in place" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const a = testing.allocator;
@@ -5148,10 +5147,8 @@ test "inkling2 kernels: the prep kernel reads a joined projection's parts in pla
         }
         const st = try randomRow(&g, a, seed + 60, &.{ 1, taps - 1, width }, 1.0, .float32);
         var outs: [2]kernels.Prep = undefined;
-        for ([_][*:0]const u8{ "0", "1" }, &outs) |on, *o| {
-            const ov = @import("../../env.zig").override(.MLX_SERVE_INKLING2_PREP_STRIDED, on);
-            defer ov.restore();
-            o.* = (try kernels.prep(&g, L, cfg, &parts, proj.dyn, st, 1.0, if (rows == 1) 3 else 0)) orelse return error.TestUnexpectedResult;
+        for ([_]kernels.Load{ .step, .prompt }, &outs) |load, *o| {
+            o.* = (try kernels.prepAt(&g, load, L, cfg, &parts, proj.dyn, st, 1.0, if (rows == 1) 3 else 0, null)) orelse return error.TestUnexpectedResult;
         }
         for ([_][2]ops.Array{ .{ outs[0].q, outs[1].q }, .{ outs[0].k, outs[1].k }, .{ outs[0].v, outs[1].v }, .{ outs[0].gate, outs[1].gate } }) |pair| try expectClose(pair[1], pair[0], 0, "prep output");
         if (rows == 1) try expectClose(outs[1].bias, outs[0].bias, 0, "bias") else try expectClose(outs[1].rel, outs[0].rel, 0, "relative states");
@@ -5201,15 +5198,13 @@ test "inkling2 kernels: a recorded first launch is replayed at load" {
     try testing.expectEqual(@as(usize, 1), again[2]);
 }
 
-// Bar: with GATE_MM a prompt's message gates (the matrix units, f32 accumulate, the mix in the epilogue) are the f32
-// reference's within 1e-5 of its peak, at 96 rows and a ragged 100.
+// Bar: a prompt's message gates on the matrix units (f32 accumulate, the mix in the epilogue) are the f32 reference's
+// within 1e-5 of its peak, at 96 rows and a ragged 100.
 test "inkling2 kernels: a prompt's message gates on the matrix units are the f32 reference's" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const a = testing.allocator;
     const d: c_int = 2304;
     const rank: c_int = 64;
-    const ov = @import("../../env.zig").override(.MLX_SERVE_INKLING2_GATE_MM, "1");
-    defer ov.restore();
     for ([_]c_int{ 96, 100 }) |rows| {
         var g = ops.Graph.init(a, mlx.gpuStream());
         defer g.deinit();
@@ -5228,24 +5223,20 @@ test "inkling2 kernels: a prompt's message gates on the matrix units are the f32
         const peak = try parity.maxAbsDiffF32(want, try cpu.zeros(&.{ 3, rows, d }, .float32), cs);
         const got = try kernels.gate(&g, &gates, streams_in, ms, st, 0, 3);
         const err = try parity.maxAbsDiffF32(got, want, mlx.gpuStream());
-        std.debug.print("[inkling2 kernels] prompt gate GATE_MM at {d} rows: max |d| {d:.7} of peak {d:.3}\n", .{ rows, err, peak });
+        std.debug.print("[inkling2 kernels] prompt gate on the matrix units at {d} rows: max |d| {d:.7} of peak {d:.3}\n", .{ rows, err, peak });
         try testing.expect(err <= 1e-5 * peak);
     }
 }
 
-// Bar: the tensor-unit flash read (`NAX_PREFILL`, its bias made from the states inside it) against the mask kernel with
-// MLX's attention over the projected bias on the same rows at the release's head dim 128 and 8 heads over 2 KV heads,
-// global and banded, from the start and behind earlier keys, for row counts on and off its 64-row tiles: 5e-2 of
-// unit-RMS bf16 values.
+// Bar: the tensor-unit flash read (`relativeNaxStates`, its bias made from the states inside it) against the mask
+// kernel with MLX's attention over the projected bias on the same rows at the release's head dim 128 and 8 heads over
+// 2 KV heads, global and banded, from the start and behind earlier keys, for row counts on and off its 64-row tiles:
+// 5e-2 of unit-RMS bf16 values.
 test "inkling2 kernels: the tensor-unit flash read is the masked chain's" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
     const a = testing.allocator;
     fx_stream = mlx.gpuStream();
-    const ov = @import("../../env.zig").override(.MLX_SERVE_INKLING2_NAX_PREFILL, "1");
-    defer ov.restore();
-    const ob = @import("../../env.zig").override(.MLX_SERVE_INKLING2_BIAS_IN_ATTN, "1");
-    defer ob.restore();
     const R = 16;
     const scale = 1.0 / @sqrt(128.0);
     var seed: u64 = 13000;
@@ -5309,36 +5300,35 @@ test "inkling2 draft: Q8 Markov kernels match op chain tokens and probabilities"
     try expectClose(got.confidence, want.confidence, 2e-2, "q8 draft probabilities");
 }
 
-/// The levers named for a prompt's rows, which a decode, a verify and batched slots must not take.
-const PromptLever = enum { prep, stream_row, gate_mm, rowmap, gu_act };
+/// The paths built for a prompt's rows, which a decode, a verify and batched slots must not take.
+const PromptPath = enum { prep, stream_row, gate_mm, rowmap, gu_act };
 
-fn resetPromptLevers() void {
-    kernels.resetEngaged(.MLX_SERVE_INKLING2_PREP_STRIDED);
-    kernels.resetEngaged(.MLX_SERVE_INKLING2_STREAM_ROW);
-    kernels.resetEngaged(.MLX_SERVE_INKLING2_GATE_MM);
-    kernels.resetEngaged(.MLX_SERVE_INKLING2_GATHER_ROWMAP);
-    kernels.resetEngaged(.MLX_SERVE_INKLING2_GU_ACT);
+fn resetPromptPaths() void {
+    kernels.resetEngaged(.prep_strided);
+    kernels.resetEngaged(.stream_row);
+    kernels.resetEngaged(.gate_mm);
+    kernels.resetEngaged(.gather_rowmap);
+    kernels.resetEngaged(.gu_act);
 }
 
-fn promptLeverEngaged(l: PromptLever) bool {
+fn promptPathEngaged(l: PromptPath) bool {
     return switch (l) {
-        .prep => kernels.wasEngaged(.MLX_SERVE_INKLING2_PREP_STRIDED),
-        .stream_row => kernels.wasEngaged(.MLX_SERVE_INKLING2_STREAM_ROW),
-        .gate_mm => kernels.wasEngaged(.MLX_SERVE_INKLING2_GATE_MM),
-        .rowmap => kernels.wasEngaged(.MLX_SERVE_INKLING2_GATHER_ROWMAP),
-        .gu_act => kernels.wasEngaged(.MLX_SERVE_INKLING2_GU_ACT),
+        .prep => kernels.wasEngaged(.prep_strided),
+        .stream_row => kernels.wasEngaged(.stream_row),
+        .gate_mm => kernels.wasEngaged(.gate_mm),
+        .rowmap => kernels.wasEngaged(.gather_rowmap),
+        .gu_act => kernels.wasEngaged(.gu_act),
     };
 }
 
-// Bar: at a grouped verify's 72 rows and batched decode's 12, GATE_MM, STREAM_ROW and PREP_STRIDED on serve a step's
-// load main's path (not engaged, the bytes of the lever off); the same rows as a prompt chunk engage each (control).
-test "inkling2 kernels: a verify's or batched slots' rows take main's gate, norm and prep with the prompt levers on" {
+// Bar: at a grouped verify's 72 rows and batched decode's 12, a step's load takes main's gate, norm and prep (the tiled
+// gates, the row norm and the strided prep not engaged); the same rows as a prompt chunk engage each (control).
+test "inkling2 kernels: a verify's or batched slots' rows take main's gate, norm and prep" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const a = testing.allocator;
-    const env = @import("../../env.zig");
     var s = try Stage.init(a);
     defer s.deinit();
-    defer resetPromptLevers();
+    defer resetPromptPaths();
     var cfg: @import("config.zig").Config = undefined;
     cfg.hidden_size = 2304;
     cfg.rms_norm_eps = 1e-6;
@@ -5352,31 +5342,16 @@ test "inkling2 kernels: a verify's or batched slots' rows take main's gate, norm
         const st = try randomRow(&g, a, 7412, &.{ 3, rows, rank }, 1.0, .bfloat16);
         const gates: layers.Gates = .{ .down = st, .forget = try randomRow(&g, a, 7413, &.{ 3, d, rank }, 0.2, .bfloat16), .message = try randomRow(&g, a, 7414, &.{ 3, d, rank }, 0.2, .bfloat16) };
         const nw = try randomRow(&g, a, 7415, &.{d}, 0.1, .bfloat16);
-        var main_gate: ops.Array = undefined;
-        var main_norm: ops.Array = undefined;
-        {
-            const o1 = env.override(.MLX_SERVE_INKLING2_GATE_MM, "0");
-            defer o1.restore();
-            const o2 = env.override(.MLX_SERVE_INKLING2_STREAM_ROW, "0");
-            defer o2.restore();
-            main_gate = try kernels.gateAt(&g, .step, &gates, streams_in, ms, st, 0, 3);
-            main_norm = (try kernels.normAt(&g, .step, &cfg, streams_in, @splat(nw), 3, .bfloat16, null))[0];
-        }
-        const o1 = env.override(.MLX_SERVE_INKLING2_GATE_MM, "1");
-        defer o1.restore();
-        const o2 = env.override(.MLX_SERVE_INKLING2_STREAM_ROW, "1");
-        defer o2.restore();
-        resetPromptLevers();
+        resetPromptPaths();
         const step_gate = try kernels.gateAt(&g, .step, &gates, streams_in, ms, st, 0, 3);
         const step_norm = (try kernels.normAt(&g, .step, &cfg, streams_in, @splat(nw), 3, .bfloat16, null))[0];
         try ops.evalMany(&.{ step_gate, step_norm });
-        try testing.expect(!promptLeverEngaged(.gate_mm) and !promptLeverEngaged(.stream_row));
-        try expectClose(step_gate, main_gate, 0, "a step's gate");
-        try expectClose(step_norm, main_norm, 0, "a step's norm");
+        try testing.expect(!promptPathEngaged(.gate_mm) and !promptPathEngaged(.stream_row));
         try ops.evalMany(&.{ try kernels.gateAt(&g, .prompt, &gates, streams_in, ms, st, 0, 3), (try kernels.normAt(&g, .prompt, &cfg, streams_in, @splat(nw), 3, .bfloat16, null))[0] });
-        // GATE_MM needs more than `packed_rows`; STREAM_ROW a threadgroup this GPU has not narrowed past `row_elems`.
-        try testing.expectEqual(kernels.streamRow(.prompt, rows, d, kernels.streamGroup(2304).?), promptLeverEngaged(.stream_row));
-        try testing.expectEqual(rows > kernels.packed_rows, promptLeverEngaged(.gate_mm));
+        // The tiled gates need more than `packed_rows`; the row norm a threadgroup this GPU has not narrowed past
+        // `row_elems`.
+        try testing.expectEqual(kernels.streamRow(.prompt, rows, d, kernels.streamGroup(2304).?), promptPathEngaged(.stream_row));
+        try testing.expectEqual(rows > kernels.packed_rows, promptPathEngaged(.gate_mm));
     }
     const body = s.body;
     const taps: c_int = @intCast(body.cfg.sconv_kernel);
@@ -5387,34 +5362,25 @@ test "inkling2 kernels: a verify's or batched slots' rows take main's gate, norm
         defer g.deinit();
         const proj = try randomProjected(&g, a, 7500 + li * 10, L, &body.cfg, rows, .bfloat16);
         const st = try randomRow(&g, a, 7560 + li, &.{ 1, taps - 1, width }, 1.0, .float32);
-        var outs: [2]kernels.Prep = undefined;
-        for ([_][*:0]const u8{ "0", "1" }, &outs) |on, *o| {
-            const ov = env.override(.MLX_SERVE_INKLING2_PREP_STRIDED, on);
-            defer ov.restore();
-            resetPromptLevers();
-            o.* = (try kernels.prepAt(&g, .step, L, &body.cfg, &proj.proj, proj.dyn, st, 1.0, 0, null)) orelse return error.TestUnexpectedResult;
-            try ops.evalMany(&.{o.q});
-            try testing.expect(!promptLeverEngaged(.prep));
-        }
-        for ([_][2]ops.Array{ .{ outs[0].q, outs[1].q }, .{ outs[0].k, outs[1].k }, .{ outs[0].v, outs[1].v }, .{ outs[0].gate, outs[1].gate }, .{ outs[0].rel, outs[1].rel } }) |pair| try expectClose(pair[1], pair[0], 0, "a step's prep");
-        const ov = env.override(.MLX_SERVE_INKLING2_PREP_STRIDED, "1");
-        defer ov.restore();
+        resetPromptPaths();
+        const as_step = (try kernels.prepAt(&g, .step, L, &body.cfg, &proj.proj, proj.dyn, st, 1.0, 0, null)) orelse return error.TestUnexpectedResult;
+        try ops.evalMany(&.{as_step.q});
+        try testing.expect(!promptPathEngaged(.prep));
         const as_prompt = (try kernels.prepAt(&g, .prompt, L, &body.cfg, &proj.proj, proj.dyn, st, 1.0, 0, null)) orelse return error.TestUnexpectedResult;
         try ops.evalMany(&.{as_prompt.q});
-        try testing.expect(promptLeverEngaged(.prep));
+        try testing.expect(promptPathEngaged(.prep));
     };
 }
 
-// Bar: on NAX, a grouped verify's 72 rows over an NVFP4 bank with GATHER_ROWMAP and GU_ACT on read MLX's gather (neither
-// engaged, the bytes of both off); the same rows as a prompt chunk take the row-mapped epilogue (control).
-test "inkling2 kernels: a verify's rows past 64 keep MLX's gather with the row-map levers on" {
+// Bar: on NAX, a grouped verify's 72 rows over an NVFP4 bank read MLX's gather (neither the row map nor the gate_up
+// epilogue engaged); the same rows as a prompt chunk take the row-mapped epilogue (control).
+test "inkling2 kernels: a verify's rows past 64 keep MLX's gather" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
     const a = testing.allocator;
-    const env = @import("../../env.zig");
     var s = try Stage.init(a);
     defer s.deinit();
-    defer resetPromptLevers();
+    defer resetPromptPaths();
     var body = s.body.*;
     const hidden: c_int = @intCast(body.cfg.hidden_size);
     const experts: c_int = @intCast(body.cfg.num_experts);
@@ -5438,25 +5404,12 @@ test "inkling2 kernels: a verify's rows past 64 keep MLX's gather with the row-m
     const op = try randomRow(&g, a, 7609, &.{ 1, rows, hidden }, 1.0, .bfloat16);
     const scores = try g.matmul(try g.astype(x, .float32), try g.transpose(L.router, &.{ 1, 0 }));
     const m: kernels.Middle = .{ .x = x, .scores = scores, .residual = residual, .blocks = null, .op = op };
-    var main_h: ops.Array = undefined;
-    {
-        const o1 = env.override(.MLX_SERVE_INKLING2_GATHER_ROWMAP, "0");
-        defer o1.restore();
-        const o2 = env.override(.MLX_SERVE_INKLING2_GU_ACT, "0");
-        defer o2.restore();
-        main_h = (try kernels.expertsAt(&g, .step, &L, cfg, &m, kp, vp, st, null)).h;
-    }
-    const o1 = env.override(.MLX_SERVE_INKLING2_GATHER_ROWMAP, "1");
-    defer o1.restore();
-    const o2 = env.override(.MLX_SERVE_INKLING2_GU_ACT, "1");
-    defer o2.restore();
-    resetPromptLevers();
+    resetPromptPaths();
     const step_h = (try kernels.expertsAt(&g, .step, &L, cfg, &m, kp, vp, st, null)).h;
     try ops.evalMany(&.{step_h});
-    try testing.expect(!promptLeverEngaged(.rowmap) and !promptLeverEngaged(.gu_act));
-    try expectClose(step_h, main_h, 0, "a verify's experts");
+    try testing.expect(!promptPathEngaged(.rowmap) and !promptPathEngaged(.gu_act));
     try ops.evalMany(&.{(try kernels.expertsAt(&g, .prompt, &L, cfg, &m, kp, vp, st, null)).h});
-    try testing.expect(promptLeverEngaged(.rowmap) and promptLeverEngaged(.gu_act));
+    try testing.expect(promptPathEngaged(.rowmap) and promptPathEngaged(.gu_act));
 }
 
 /// One batched decode step of up to 16 slots: slot i's `tokens[i]` at `positions[i]` on `caches[i]`.
@@ -5474,17 +5427,12 @@ fn batchedStepWide(a: std.mem.Allocator, pack: *conformance.Loaded, caches: []te
     return conformance.consumeF32(a, out.logits);
 }
 
-// Bar: through the plugin's forward with every prompt lever on, 12 batched slots and a grouped verify of 6 slots x 6
-// rows (36) engage none of PREP_STRIDED and STREAM_ROW; a 36-row prompt chunk engages both (control).
-test "inkling2 proof: batched slots and a grouped verify take main's path with the prompt levers on" {
+// Bar: through the plugin's forward, 12 batched slots and a grouped verify of 6 slots x 6 rows (36) engage neither the
+// strided prep nor the row norm; a 36-row prompt chunk engages both (control).
+test "inkling2 proof: batched slots and a grouped verify take main's path" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const a = testing.allocator;
-    const env = @import("../../env.zig");
-    const o1 = env.override(.MLX_SERVE_INKLING2_PREP_STRIDED, "1");
-    defer o1.restore();
-    const o2 = env.override(.MLX_SERVE_INKLING2_STREAM_ROW, "1");
-    defer o2.restore();
-    defer resetPromptLevers();
+    defer resetPromptPaths();
     var s = try Setup.init(a, true);
     defer s.deinit(a);
     const m: *plugin.Loaded = @ptrCast(@alignCast(s.pack.model));
@@ -5503,9 +5451,9 @@ test "inkling2 proof: batched slots and a grouped verify take main's path with t
         tokens[i] = prompt[3 + i];
         positions[i] = @intCast(3 + i);
     }
-    resetPromptLevers();
+    resetPromptPaths();
     a.free(try batchedStepWide(a, &s.pack, &caches, &tokens, &positions));
-    try testing.expect(!promptLeverEngaged(.prep) and !promptLeverEngaged(.stream_row));
+    try testing.expect(!promptPathEngaged(.prep) and !promptPathEngaged(.stream_row));
 
     var g = ops.Graph.init(a, m.base.s);
     defer g.deinit();
@@ -5527,16 +5475,16 @@ test "inkling2 proof: batched slots and a grouped verify take main's path with t
         @memcpy(block[i * 6 ..][0..6], long[i .. i + 6]);
         at[i] = positions[i] + 1;
     }
-    resetPromptLevers();
+    resetPromptPaths();
     a.free(try groupStep(a, &s.pack, caches[0..6], &block, &at, 6));
     sp.opens = null;
-    try testing.expect(!promptLeverEngaged(.prep) and !promptLeverEngaged(.stream_row));
+    try testing.expect(!promptPathEngaged(.prep) and !promptPathEngaged(.stream_row));
 
     var fresh = try test_cache.TestCache.init(a, visits);
     defer fresh.deinit();
-    resetPromptLevers();
+    resetPromptPaths();
     a.free(try step(a, &s.pack, &fresh, &long, 0, .last_row));
-    try testing.expect(promptLeverEngaged(.prep) and promptLeverEngaged(.stream_row));
+    try testing.expect(promptPathEngaged(.prep) and promptPathEngaged(.stream_row));
 }
 
 // Bar: the row map's gate takes exactly the expert layouts its kernel's own check decodes (NVFP4, MXFP4, affine 2, 3, 4,
@@ -5547,7 +5495,7 @@ test "inkling2 kernels: the row map takes the expert layouts its kernel decodes 
     const a = testing.allocator;
     var s = try Stage.init(a);
     defer s.deinit();
-    defer resetPromptLevers();
+    defer resetPromptPaths();
     var body = s.body.*;
     const hidden: c_int = @intCast(body.cfg.hidden_size);
     const experts: c_int = @intCast(body.cfg.num_experts);
@@ -5581,9 +5529,6 @@ test "inkling2 kernels: the row map takes the expert layouts its kernel decodes 
         try testing.expectEqual(c.takes, kernels.rowMapTakes(&bank));
     }
     if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return;
-    const env = @import("../../env.zig");
-    const o1 = env.override(.MLX_SERVE_INKLING2_GATHER_ROWMAP, "1");
-    defer o1.restore();
     const kv_dim: c_int = @intCast(body.cfg.kvDim());
     const taps: c_int = @intCast(body.cfg.sconv_kernel);
     const rows: c_int = 72;
@@ -5597,11 +5542,11 @@ test "inkling2 kernels: the row map takes the expert layouts its kernel decodes 
     const st = try randomRow(&g, a, 7795, &.{ 1, taps - 1, 2 * kv_dim + 2 * hidden }, 1.0, .float32);
     const kp = try randomRow(&g, a, 7796, &.{ 1, rows, kv_dim }, 1.0, .bfloat16);
     const vp = try randomRow(&g, a, 7797, &.{ 1, rows, kv_dim }, 1.0, .bfloat16);
-    resetPromptLevers();
+    resetPromptPaths();
     try ops.evalMany(&.{(try kernels.expertsAt(&g, .prompt, &L, &body.cfg, &m, kp, vp, st, null)).h});
-    try testing.expect(!promptLeverEngaged(.rowmap) and !promptLeverEngaged(.gu_act));
+    try testing.expect(!promptPathEngaged(.rowmap) and !promptPathEngaged(.gu_act));
     var buf: [96]u8 = undefined;
-    try testing.expect(kernels.wasDeclined(.MLX_SERVE_INKLING2_GATHER_ROWMAP, kernels.rowMapLayout(&buf, &L.gate_up)));
+    try testing.expect(kernels.wasDeclined(.gather_rowmap, kernels.rowMapLayout(&buf, &L.gate_up)));
 }
 
 fn recordText(buf: []u8, path: [*:0]const u8) ![]const u8 {
@@ -5709,14 +5654,12 @@ test "inkling2 kernels: a launch does no pipeline-record work once the record is
     try testing.expectEqualStrings(closed, try recordText(&buf, path));
 }
 
-// Bar: a step's norm (one row, a verify's 8) launches main's kernel, `msv_inkling2_norm`, and only a prompt's rows under
-// STREAM_ROW launch the row kernel: what each launch adds to an open pipeline record names its kernel.
+// Bar: a step's norm (one row, a verify's 8) launches main's kernel, `msv_inkling2_norm`, and only a prompt's rows
+// launch the row kernel: what each launch adds to an open pipeline record names its kernel.
 test "inkling2 kernels: a step's norm launches main's kernel, a prompt's rows the row kernel" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const a = testing.allocator;
     fx_stream = mlx.gpuStream();
-    const ov = @import("../../env.zig").override(.MLX_SERVE_INKLING2_STREAM_ROW, "1");
-    defer ov.restore();
     const path = "/tmp/inkling2-pipelines-step-kernels.txt";
     _ = std.c.unlink(path);
     defer _ = std.c.unlink(path);
@@ -5748,8 +5691,6 @@ test "inkling2 kernels: the norm kernel writes main's norm bytes at every load" 
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const a = testing.allocator;
     fx_stream = mlx.gpuStream();
-    const ov = @import("../../env.zig").override(.MLX_SERVE_INKLING2_STREAM_ROW, "1");
-    defer ov.restore();
     const d: c_int = 2304;
     const experts: c_int = 128;
     var cfg: @import("config.zig").Config = undefined;
@@ -5830,19 +5771,15 @@ fn joinDistances(x: [2]f64, y: [2]f64) [2]f64 {
     return .{ @sqrt(x[0] * x[0] + y[0] * y[0]), @max(x[1], y[1]) };
 }
 
-// Bar: NAX_PREFILL's read as served (its in-read bias) is no farther from the float64 read than main's relattn_nax read,
-// in l2 and in max, at the release's shapes (24 heads over 8, R 1,024): sliding 1,024 and global, 100 and 128 rows
-// behind 1,100 keys, and a global read of 128 rows at 16,384 keys (its first and last 16 rows against float64); a
+// Bar: the tensor-unit read as served (its in-read bias) is no farther from the float64 read than main's relattn_nax
+// read, in l2 and in max, at the release's shapes (24 heads over 8, R 1,024): sliding 1,024 and global, 100 and 128
+// rows behind 1,100 keys, and a global read of 128 rows at 16,384 keys (its first and last 16 rows against float64); a
 // planted control (main's read on states one part in 64 off) is farther.
 test "inkling2 kernels: the tensor-unit prompt read is no farther from float64 than main's relattn_nax" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
     const a = testing.allocator;
     fx_stream = mlx.gpuStream();
-    const ov = @import("../../env.zig").override(.MLX_SERVE_INKLING2_NAX_PREFILL, "1");
-    defer ov.restore();
-    const ob = @import("../../env.zig").override(.MLX_SERVE_INKLING2_BIAS_IN_ATTN, "1");
-    defer ob.restore();
     const H = 24;
     const HKV = 8;
     const R = 1024;
@@ -5920,14 +5857,14 @@ fn gateF64(a: std.mem.Allocator, x: []const f32, ms: []const f32, st: []const f3
     return out;
 }
 
-// Bar: GATE_MM's prompt gates are within 1e-5 of the float64 gates' peak on any GPU, and on NAX (where the old arm's
-// matmuls are TF32) in the old arm's precision class (GATE_MM=0: two f32 matmuls and gate.metal): both arms within
-// 1e-6 of the peak in max and 1e-6 x sqrt(n) x peak in l2, GATE_MM within 2x of the old arm in each, at 96, 100 and 128
-// rows; a planted control (the new arm on a forget projection one part in 64 off) is outside the class.
-test "inkling2 kernels: a prompt's message gates on the matrix units are in the old arm's precision class" {
+// Bar: a prompt's gates on the matrix units are within 1e-5 of the float64 gates' peak on any GPU, and on NAX (where
+// the projected arm's matmuls are TF32) in the projected arm's precision class (a step's: two f32 matmuls and
+// gate.metal): both arms within 1e-6 of the peak in max and 1e-6 x sqrt(n) x peak in l2, the tiled arm within 2x of the
+// projected arm in each, at 96, 100 and 128 rows; a planted control (the tiled arm on a forget projection one part in
+// 64 off) is outside the class.
+test "inkling2 kernels: a prompt's message gates on the matrix units are in the projected arm's precision class" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const a = testing.allocator;
-    const env = @import("../../env.zig");
     fx_stream = mlx.gpuStream();
     const tf32 = @import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable();
     const d: c_int = 2304;
@@ -5943,13 +5880,7 @@ test "inkling2 kernels: a prompt's message gates on the matrix units are in the 
         var off = gates;
         off.forget = try g.astype(try g.mul(try g.astype(gates.forget, .float32), try g.scalar(1.0 + 1.0 / 64.0, .float32)), .bfloat16);
         var arms: [3]ops.Array = undefined;
-        {
-            const o = env.override(.MLX_SERVE_INKLING2_GATE_MM, "0");
-            defer o.restore();
-            arms[0] = try kernels.gateAt(&g, .prompt, &gates, x, ms, st, 0, 3);
-        }
-        const o = env.override(.MLX_SERVE_INKLING2_GATE_MM, "1");
-        defer o.restore();
+        arms[0] = try kernels.gateAt(&g, .step, &gates, x, ms, st, 0, 3);
         arms[1] = try kernels.gateAt(&g, .prompt, &gates, x, ms, st, 0, 3);
         arms[2] = try kernels.gateAt(&g, .prompt, &off, x, ms, st, 0, 3);
         var host: [5][]f32 = undefined;
@@ -5965,9 +5896,9 @@ test "inkling2 kernels: a prompt's message gates on the matrix units are in the 
             defer a.free(hx);
             dist[i] = distances(hx, want);
         }
-        std.debug.print("[inkling2 kernels] prompt gates at {d} rows: l2 / max from float64 (peak {d:.3}): old arm {e:.4} / {e:.4}, GATE_MM {e:.4} / {e:.4}, planted control {e:.4} / {e:.4}\n", .{ rows, peak, dist[0][0], dist[0][1], dist[1][0], dist[1][1], dist[2][0], dist[2][1] });
+        std.debug.print("[inkling2 kernels] prompt gates at {d} rows: l2 / max from float64 (peak {d:.3}): projected arm {e:.4} / {e:.4}, tiled arm {e:.4} / {e:.4}, planted control {e:.4} / {e:.4}\n", .{ rows, peak, dist[0][0], dist[0][1], dist[1][0], dist[1][1], dist[2][0], dist[2][1] });
         try testing.expect(dist[1][1] <= 1e-5 * peak);
-        // Off NAX the old arm is an exact f32 matmul in another order: neither is nearer by construction.
+        // Off NAX the projected arm is an exact f32 matmul in another order: neither is nearer by construction.
         if (!tf32) continue;
         // The arms round in a different order at the same precision: a relative bar between them flips on one element.
         const n: f64 = @floatFromInt(want.len);
@@ -6015,18 +5946,14 @@ const ChunkView = struct {
 
 // Bar: a prompt chunk's reads through the cache's views (`--kv-quant 8`'s dequantized view, and kv-off's strided view
 // of the cache's buffer) at the release's shapes, sliding 1,024 and global, 100 and 128 rows behind 1,100 keys: on the
-// kv-off view each read (main's relattn_nax, NAX_PREFILL's) writes the bytes it writes on contiguous K and V; on the
-// 8-bit view NAX_PREFILL's read is no farther from the float64 read of the view's values than main's read, in l2 and
-// in max.
+// kv-off view each read (main's relattn_nax, the tensor-unit read) writes the bytes it writes on contiguous K and V; on
+// the 8-bit view the tensor-unit read is no farther from the float64 read of the view's values than main's read, in l2
+// and in max.
 test "inkling2 kernels: a prompt's reads of an 8-bit cache's view are no farther from float64 than main's read" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
     const a = testing.allocator;
     fx_stream = mlx.gpuStream();
-    const ov = @import("../../env.zig").override(.MLX_SERVE_INKLING2_NAX_PREFILL, "1");
-    defer ov.restore();
-    const ob = @import("../../env.zig").override(.MLX_SERVE_INKLING2_BIAS_IN_ATTN, "1");
-    defer ob.restore();
     const H = 24;
     const HKV = 8;
     const R = 1024;
@@ -6094,16 +6021,18 @@ test "inkling2 kernels: a prompt's reads of an 8-bit cache's view are no farther
     };
 }
 
-// Bar: on NAX, a prompt's read with NAX_PREFILL on and BIAS_IN_ATTN=0 is main's relattn_nax read (NAX_PREFILL=0), bit
-// for bit, and the tensor-unit read does not engage; with both on it engages (control). The release's shapes: 24 heads
-// over 8 at head dim 128, 16 relative dims, R 1,024, sliding 1,024 and global, 100 rows behind 1,100 keys.
-test "inkling2 kernels: a prompt read with BIAS_IN_ATTN=0 is main's relattn_nax, bit for bit" {
+// Bar: on NAX, a prompt's read the tensor-unit read does not take (`kernels.test_main.relnax`) is main's relattn_nax
+// read (`relativeNax`), bit for bit, and the tensor-unit read does not engage; as served it engages (control). The
+// release's shapes: 24 heads over 8 at head dim 128, 16 relative dims, R 1,024, sliding 1,024 and global, 100 rows
+// behind 1,100 keys.
+test "inkling2 kernels: a prompt read the tensor-unit read does not take is main's relattn_nax, bit for bit" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
     const a = testing.allocator;
-    const env = @import("../../env.zig");
     fx_stream = mlx.gpuStream();
-    defer kernels.resetEngaged(.MLX_SERVE_INKLING2_NAX_PREFILL);
+    defer kernels.resetEngaged(.relnax);
+    const saved = kernels.test_main;
+    defer kernels.test_main = saved;
     var cfg = std.mem.zeroes(@import("config.zig").Config);
     cfg.num_attention_heads = 24;
     cfg.num_key_value_heads = 8;
@@ -6128,26 +6057,17 @@ test "inkling2 kernels: a prompt read with BIAS_IN_ATTN=0 is main's relattn_nax,
         const sinks = try randomRow(&g, a, seed + 3, &.{ 1, rows, 24 }, 1.0, .float32);
         const k = try randomRow(&g, a, seed + 4, &.{ 1, 8, keys, 128 }, 0.6, .bfloat16);
         const v = try randomRow(&g, a, seed + 5, &.{ 1, 8, keys, 128 }, 1.0, .bfloat16);
-        var main_read: ops.Array = undefined;
+        const main_read = try g.contiguous((try kernels.relativeNax(&g, &L, &cfg, q, st, sinks, k, v, offset)) orelse return error.TestUnexpectedResult);
         {
-            const o = env.override(.MLX_SERVE_INKLING2_NAX_PREFILL, "0");
-            defer o.restore();
-            main_read = try g.contiguous(try kernels.relativeWith(&g, &L, &cfg, q, st, sinks, k, v, offset, false, null));
-        }
-        const o1 = env.override(.MLX_SERVE_INKLING2_NAX_PREFILL, "1");
-        defer o1.restore();
-        {
-            const o2 = env.override(.MLX_SERVE_INKLING2_BIAS_IN_ATTN, "0");
-            defer o2.restore();
-            kernels.resetEngaged(.MLX_SERVE_INKLING2_NAX_PREFILL);
+            kernels.test_main.relnax = true;
+            defer kernels.test_main.relnax = false;
+            kernels.resetEngaged(.relnax);
             const got = try g.contiguous(try kernels.relativeWith(&g, &L, &cfg, q, st, sinks, k, v, offset, false, null));
-            try expectClose(got, main_read, 0, "BIAS_IN_ATTN=0 against main's read");
-            try testing.expect(!kernels.wasEngaged(.MLX_SERVE_INKLING2_NAX_PREFILL));
+            try expectClose(got, main_read, 0, "a declined read against main's relattn_nax");
+            try testing.expect(!kernels.wasEngaged(.relnax));
         }
-        const o2 = env.override(.MLX_SERVE_INKLING2_BIAS_IN_ATTN, "1");
-        defer o2.restore();
-        kernels.resetEngaged(.MLX_SERVE_INKLING2_NAX_PREFILL);
+        kernels.resetEngaged(.relnax);
         try ops.evalMany(&.{try kernels.relativeWith(&g, &L, &cfg, q, st, sinks, k, v, offset, false, null)});
-        try testing.expect(kernels.wasEngaged(.MLX_SERVE_INKLING2_NAX_PREFILL));
+        try testing.expect(kernels.wasEngaged(.relnax));
     }
 }

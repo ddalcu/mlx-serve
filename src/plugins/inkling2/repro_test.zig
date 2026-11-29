@@ -195,8 +195,8 @@ test "inkling2 pack: a prompt's logits and cache are the same bytes whatever the
     try testing.expect(!failed);
 }
 
-// Bar: the prompt's eval points as async evals give the bytes synchronous ones give (`PREFILL_ASYNC` on and off), with
-// the pool as it is and with every buffer starting as the finite pattern.
+// Bar: the prompt's eval points as async evals (as served) give the bytes main's synchronous ones give
+// (`kernels.test_main.prefill_async`), with the pool as it is and with every buffer starting as the finite pattern.
 test "inkling2 pack: a prompt's async eval points leave the bytes synchronous ones leave, whatever the buffer pool held (INKLING2_RELEASE)" {
     if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
@@ -211,17 +211,14 @@ test "inkling2 pack: a prompt's async eval points leave the bytes synchronous on
 
     var failed = false;
     for ([_]?u8{ null, fills[1][1] }) |fill| {
-        const on = blk: {
-            const ov = env.override(.MLX_SERVE_INKLING2_PREFILL_ASYNC, "1");
-            defer ov.restore();
-            break :blk try prefill(&xfm, prompt, fill);
-        };
+        const on = try prefill(&xfm, prompt, fill);
         const off = blk: {
-            const ov = env.override(.MLX_SERVE_INKLING2_PREFILL_ASYNC, "0");
-            defer ov.restore();
+            const saved = kernels.test_main;
+            defer kernels.test_main = saved;
+            kernels.test_main.prefill_async = true;
             break :blk try prefill(&xfm, prompt, fill);
         };
-        if (report(if (fill == null) "PREFILL_ASYNC=0 against =1, the pool as it is" else "PREFILL_ASYNC=0 against =1, fill finite", &on, &off)) failed = true;
+        if (report(if (fill == null) "synchronous eval points against async, the pool as it is" else "synchronous eval points against async, fill finite", &on, &off)) failed = true;
     }
     try testing.expect(!failed);
 }
@@ -284,10 +281,6 @@ test "inkling2 kernels: the tensor-unit prompt read behind an earlier chunk's ke
     if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
-    const ov = env.override(.MLX_SERVE_INKLING2_NAX_PREFILL, "1");
-    defer ov.restore();
-    const ob = env.override(.MLX_SERVE_INKLING2_BIAS_IN_ATTN, "1");
-    defer ob.restore();
     const a = testing.allocator;
     const reps = 24;
     // Rows behind 4096 keys (a sliding view has window + rows - 1 keys): ragged rows with whole key blocks (4065, 4033,

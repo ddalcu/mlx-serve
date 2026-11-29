@@ -1,4 +1,4 @@
-// Inkling 2: a prompt chunk's J loop message gates as one tiled kernel (`MLX_SERVE_INKLING2_GATE_MM`). A, MS [J, S, D]
+// Inkling 2: a prompt chunk's J loop message gates as one tiled kernel (`kernels.gateAt` past 64 rows). A, MS [J, S, D]
 // f32 the gated streams and their messages, ST [J, S, RANK] each gate's state, F and G [J, D, RANK] the forget and
 // message projections (their stored float dtype). A threadgroup of NT threads (BM / 16 x 2 SIMD groups) takes a BM-row
 // by 32-column tile of one gate: the states' and both projections' slices staged as exact f32 in threadgroup

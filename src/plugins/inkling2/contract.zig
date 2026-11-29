@@ -995,7 +995,8 @@ const Gate = struct {
 
 const gate_mm_launch = metal.Launch{ .name = "msv_inkling2_gate_mm", .inputs = &.{ "A", "MS", "ST", "F", "G" }, .outputs = &.{"Y"}, .source = source("plugins/inkling2/kernels/gate_mm.metal"), .header = "#include <metal_simdgroup_matrix>\n", .tg_bytes = 4 * (2 * 64 * 32 + 32 * 32), .m1 = 1024, .m2 = 1024 };
 
-/// GATE_MM: a prompt chunk's loop message gates on the matrix units: rows = gates, n = the chunk's rows, k = D.
+/// `kernels.gateAt`'s tiled gates: a prompt chunk's loop message gates on the matrix units: rows = gates, n = the
+/// chunk's rows, k = D.
 /// `bt`: the tile's rows (`kernels.gate_mm_rows`, 64).
 fn GateMmOf(comptime bt: c_int) type {
     return struct {
@@ -1145,8 +1146,6 @@ fn GateMmOf(comptime bt: c_int) type {
         }
 
         fn wrapper(self: *Self) ![]const u8 {
-            const ov = @import("../../env.zig").override(.MLX_SERVE_INKLING2_GATE_MM, "1");
-            defer ov.restore();
             var g = ops.Graph.init(self.rig.a, self.rig.stream());
             defer g.deinit();
             const x = self.args;
@@ -1381,8 +1380,9 @@ const prep_outs_c = &[_][*:0]const u8{ "Q", "GATE", "K", "V", "BIAS", "REL" };
 const prep_launch = metal.Launch{ .name = "msv_inkling2_prep", .inputs = prep_ins_c, .outputs = prep_outs_c, .source = source("plugins/inkling2/kernels/prep_step.metal"), .tg_bytes = 4 * SD, .m1 = 1024, .m2 = 1024 };
 const prep_strided_launch = metal.Launch{ .name = "msv_inkling2_prep_strided", .inputs = prep_ins_c, .outputs = prep_outs_c, .source = source("plugins/inkling2/kernels/prep.metal"), .contiguous = false, .tg_bytes = 4 * SD, .m1 = 928, .m2 = 928 };
 
-/// PREP_STRIDED: `prep.metal` reading q, gate, relative, k and v as views of one joined projection (their row
-/// strides), bit-equal to the kernel on contiguous copies. rows = S, n = a one-row read's keys (0 for more), k = R.
+/// The strided prep (a prompt chunk's): `prep.metal` reading q, gate, relative, k and v as views of one joined
+/// projection (their row strides), bit-equal to the kernel on contiguous copies. rows = S, n = a one-row read's keys
+/// (0 for more), k = R.
 const PrepStrided = PrepCase(true);
 
 fn prepHeads(shape: Shape) usize {
@@ -2237,8 +2237,8 @@ const relnax_launch = metal.Launch{
     .min_gen = 17,
 };
 
-/// NAX_PREFILL with BIAS_IN_ATTN: `relative_attention_nax.metal` over a prompt chunk's rows with the relative bias
-/// made inside the read, rows = KV heads, n = L query rows, k = S keys.
+/// The tensor-unit prompt read: `relative_attention_nax.metal` over a prompt chunk's rows with the relative bias made
+/// inside the read, rows = KV heads, n = L query rows, k = S keys.
 const RelNax = struct {
     rig: metal.Rig,
     launch: *const metal.Launch = &relnax_launch,
@@ -2431,10 +2431,6 @@ const RelNax = struct {
     }
 
     fn wrapper(self: *Self) ![]const u8 {
-        const ov = @import("../../env.zig").override(.MLX_SERVE_INKLING2_NAX_PREFILL, "1");
-        defer ov.restore();
-        const ob = @import("../../env.zig").override(.MLX_SERVE_INKLING2_BIAS_IN_ATTN, "1");
-        defer ob.restore();
         var g = ops.Graph.init(self.rig.a, self.rig.stream());
         defer g.deinit();
         const x = self.args;
@@ -4839,7 +4835,8 @@ fn sum64(x: []const f64) f64 {
 
 /// The visit's weighted RMS norms (`kernels.norm`): a later pass's three attention inputs, or the MLP input with the
 /// router's scores over it; rows x streams x hidden.
-/// `one_tg`: STREAM_ROW's grid, one threadgroup a row (`kernels.streamRow`, a prompt's rows).
+/// `one_tg`: the row norm's grid, one threadgroup a row (`kernels.streamRow`, a prompt's rows); else a step's grid,
+/// D / TG threadgroups a row, at any width.
 fn Norm(comptime dt: mlx.mlx_dtype, comptime routed: bool, comptime one_tg: bool) type {
     return struct {
         const Self = @This();
@@ -4995,10 +4992,8 @@ fn Norm(comptime dt: mlx.mlx_dtype, comptime routed: bool, comptime one_tg: bool
             cfg.hidden_size = @intCast(self.shape.k);
             cfg.num_experts = @intCast(EXPERTS);
             cfg.rms_norm_eps = NORM_EPS;
-            const ov = @import("../../env.zig").override(.MLX_SERVE_INKLING2_STREAM_ROW, if (one_tg) "1" else "0");
-            defer ov.restore();
             const x = self.args;
-            const o = try kernels.norm(&g, &cfg, x[0], .{ x[1], x[2], x[3] }, @intCast(J), dt, if (routed) x[4] else null);
+            const o = try kernels.normAt(&g, if (one_tg) .prompt else .step, &cfg, x[0], .{ x[1], x[2], x[3] }, @intCast(J), dt, if (routed) x[4] else null);
             return self.rig.bytesOf(if (routed) &.{ o[0], o[1] } else &.{o[0]});
         }
     };
@@ -5329,7 +5324,7 @@ pub fn register(set: *kc.Set) !void {
         // A draft verify's 8 rows, a sliding and a global one-row read, a short prompt chunk.
         .served = &.{ .{ .rows = 8, .n = 0, .k = R }, .{ .rows = 1, .n = 1024, .k = R }, .{ .rows = 1, .n = 4104, .k = R }, .{ .rows = 64, .n = 0, .k = R } },
     }, null);
-    // GATE_MM: a prompt chunk's three attention-input gates at 64-row tiles, 128 rows and a ragged 100.
+    // The tiled gates: a prompt chunk's three attention-input gates at 64-row tiles, 128 rows and a ragged 100.
     inline for (.{ .float32, .bfloat16 }) |wt| try set.add(GateMm, .init(set.a, wt), .{
         .name = if (wt == .float32) "inkling2 gate_mm (a prompt chunk, f32 projections)" else "inkling2 gate_mm (a prompt chunk, bf16 projections)",
         .accum = .f32,
@@ -5340,7 +5335,8 @@ pub fn register(set: *kc.Set) !void {
         .sums = .{ .f16 = 16, .exact = false, .why = "a half sum drops only the few small terms it meets beside the one" },
     }, null);
     // Every affine width a pack's attention may carry at g64, 4-bit at g32 and g128, and the release's dense bf16.
-    // STREAM_ROW: a prompt chunk's three attention-input norms and its MLP input with the router, one threadgroup a row.
+    // The row norm: a prompt chunk's three attention-input norms and its MLP input with the router, one threadgroup
+    // a row.
     try set.add(Norm(.bfloat16, false, true), .init(set.a), .{
         .name = "inkling2 norm bf16 (three streams, one threadgroup a row)",
         .accum = .f32,
@@ -5360,7 +5356,7 @@ pub fn register(set: *kc.Set) !void {
         .served = &.{ .{ .rows = 64, .n = 1, .k = 2304 }, .{ .rows = 512, .n = 1, .k = 2304 } },
         .sums = .{ .f16 = 32, .bf16 = 0, .why = "positive squares: a pairwise bf16 sum stays near the output's rounding" },
     }, null);
-    // NAX_PREFILL with BIAS_IN_ATTN, a sliding (1024) and a global layer: 9 ragged rows behind 1,291 keys (one simdgroup
+    // The tensor-unit prompt read, a sliding (1024) and a global layer: 9 ragged rows behind 1,291 keys (one simdgroup
     // of four holds rows), 100 rows (a remainder of 64) and 256 (whole threadgroups), ragged keys; a global layer's 9
     // rows at 16,384 keys (a long prompt's chunk, past the bias's 1,024 distances).
     inline for (.{ 1024, 0 }) |window| try set.add(RelNax, .init(set.a, window), .{
@@ -5566,7 +5562,7 @@ test "kernel contract inkling2: gates 1-4 pass" {
     try std.testing.expectEqual(set.kernels.items.len, t.passed + t.skipped + t.caught);
 }
 
-// Bar: the norm at one threadgroup a row (STREAM_ROW) writes the bytes the norm at D / TG threadgroups a row writes, on
+// Bar: the norm at one threadgroup a row (a prompt's) writes the bytes the norm at D / TG threadgroups a row writes, on
 // the same inputs: a prompt chunk's three streams and its MLP input with the router, 512 rows, random and stress fills.
 test "kernel contract inkling2: the norm at one threadgroup a row is the three-threadgroup norm's bytes" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;

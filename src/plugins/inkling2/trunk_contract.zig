@@ -1,13 +1,13 @@
-//! Inkling 2's trunk kernels in the kernel contract (`contract.zig` registers them): `gate`'s prompt arm (a prompt's
-//! message gates from the projections' products past `packed_rows`, the GATE_MM=0 arm). Shape: gates x rows x
-//! hidden. The kernel has one planted control (an element short) that gate 3 must catch.
+//! Inkling 2's trunk kernels in the kernel contract (`contract.zig` registers them): `gate`'s projected arm (the
+//! message gates from the projections' products past `packed_rows`: a step's rows, and a prompt's where the tiled
+//! gates do not divide the widths). Shape: gates x rows x hidden. The kernel has one planted control (an element
+//! short) that gate 3 must catch.
 
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const ops = @import("../../mlx/ops.zig");
 const kc = @import("../../sdk/testing/kernel_contract/root.zig");
 const source = @import("../../mlx/kernels.zig").source;
-const env = @import("../../env.zig");
 const kernels = @import("kernels.zig");
 const layers = @import("layers.zig");
 
@@ -53,13 +53,13 @@ const gate_spec: spec.Spec = .{
     .accum = .none,
     .depth = none,
     .out = .f32,
-    // The attention inputs' three gates and the MLP's one over a prompt chunk's rows, past `packed_rows` (the arm
-    // GATE_MM=0 serves; with it on, `gate_mm` takes these rows).
+    // The attention inputs' three gates and the MLP's one over rows past `packed_rows`: a grouped verify's, and a
+    // prompt's where `gate_mm` does not divide the widths.
     .served = &.{ .{ .rows = 3, .n = 65, .k = D }, .{ .rows = 1, .n = 100, .k = D }, .{ .rows = 3, .n = 128, .k = D }, .{ .rows = 1, .n = 512, .k = D } },
 };
 
-/// `gate.metal`'s PROJ arm: a prompt's loop message gates over the products F st and G st a matmul made (`kernels.gate`
-/// past `packed_rows` with GATE_MM off): gates x rows x hidden, f32 throughout; the states' only use is their shape.
+/// `gate.metal`'s PROJ arm: the loop message gates over the products F st and G st a matmul made (`kernels.gateAt`
+/// past `packed_rows` for a step's load): gates x rows x hidden, f32 throughout; the states' only use is their shape.
 /// Y = (1 - tanh F) A + tanh(G) MS, no sums: checked within its own allowance (the precise tanh, the products, the add).
 const GatePrompt = struct {
     rig: metal.Rig,
@@ -171,11 +171,9 @@ const GatePrompt = struct {
         return host.within(&self.msg, at, buf[2 * n ..], buf[0..n], buf[n .. 2 * n]);
     }
 
-    /// The shipped wrapper (`kernels.gate`, GATE_MM off) over states and projections; the declared launch over the
-    /// products made as the wrapper makes them: the same bytes.
+    /// The shipped wrapper (`kernels.gateAt` for a step's load) over states and projections; the declared launch over
+    /// the products made as the wrapper makes them: the same bytes.
     fn parity(self: *GatePrompt) !void {
-        const ov = env.override(.MLX_SERVE_INKLING2_GATE_MM, "0");
-        defer ov.restore();
         const j = self.shape.rows;
         const s = self.shape.n;
         const d = self.shape.k;
@@ -188,7 +186,7 @@ const GatePrompt = struct {
         var g = ops.Graph.init(self.rig.a, self.rig.stream());
         defer g.deinit();
         const gates: layers.Gates = .{ .down = st, .forget = fw, .message = gw };
-        const theirs = try self.rig.a.dupe(u8, try self.rig.bytesOf(&.{try kernels.gate(&g, &gates, self.args[0], self.args[1], st, 0, ci(j))}));
+        const theirs = try self.rig.a.dupe(u8, try self.rig.bytesOf(&.{try kernels.gateAt(&g, .step, &gates, self.args[0], self.args[1], st, 0, ci(j))}));
         defer self.rig.a.free(theirs);
         const st32 = try g.astype(st, .float32);
         var prods: [2]mlx.mlx_array = undefined;
@@ -225,7 +223,7 @@ fn drift(comptime T: type, k: kc.gates.Kernel) !void {
 }
 
 /// The drift guard of `register`'s kernels, from the first (`items` starts there): each declared launch's bytes equal
-/// the shipped wrapper's (`kernels.gate`).
+/// the shipped wrapper's (`kernels.gateAt`).
 pub fn checkWrappers(items: []const kc.gates.Kernel) !void {
     try drift(GatePrompt, items[0]);
 }

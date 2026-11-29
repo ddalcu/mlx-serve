@@ -1752,10 +1752,10 @@ first unloads the least recently used idle media model, one per cut, then re-cla
 `squeezed_from`); a media job that grew active memory re-checks the budgets, since the weights land at the first job.
 Guard: `a squeezed hot cache takes its room back from an idle media model, never a held one or a chat model`.
 
-### Inkling 2's prompt levers also ran in grouped verifies and batched decode
-Defect: levers documented for prompt chunks (PREP_STRIDED past 8 rows, STREAM_ROW past 32, GATE_MM, GATHER_ROWMAP and
-GU_ACT past 64) keyed on the forward's rows, so batched decode at 9-32 slots and grouped verifies of 2+ lanes (past 64
-rows at 11 DFlash2 lanes on NAX) took arms never tested or timed there; GATHER_ROWMAP's prompt call also dropped the
-condition that keeps MLX's verify bits. Fix: each asks `kernels.Load` (a prompt chunk or not, from the forward's mode).
-Rule: a load-named lever asks the load. Guards: `inkling2 proof: batched slots and a grouped verify take main's path with
-the prompt levers on`, `inkling2 kernels: a verify's rows past 64 keep MLX's gather with the row-map levers on`.
+### Inkling 2's prompt paths also ran in grouped verifies and batched decode
+Defect: paths built for prompt chunks (the strided prep past 8 rows, the row norm past 32, the tiled gates, the experts'
+row map and its gate_up epilogue past 64) keyed on the forward's rows, so batched decode at 9-32 slots and grouped
+verifies of 2+ lanes (past 64 rows at 11 DFlash2 lanes on NAX) took arms never tested or timed there; the row map's
+prompt call also dropped the condition that keeps MLX's verify bits. Fix: each asks `kernels.Load` (a prompt chunk or
+not, from the forward's mode). Rule: a path built for a load asks the load. Guards: `inkling2 proof: batched slots and a
+grouped verify take main's path`, `inkling2 kernels: a verify's rows past 64 keep MLX's gather`.

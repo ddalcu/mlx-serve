@@ -326,10 +326,10 @@ pub const Model = struct {
         var ref_h: ops.Array = .{};
         var ref_bank: ops.Array = .{};
         var ref_blocks: ?ops.Array = null;
-        // `MLX_SERVE_INKLING2_PREFILL_ASYNC` (default on): a prompt chunk's eval points hand the graph to the GPU and go
-        // on building (a verify, batched slots and a backend other than Metal keep main's synchronous eval points).
+        // A prompt chunk's eval points hand the graph to the GPU and go on building (a verify, batched slots and a
+        // backend other than Metal keep main's synchronous eval points).
         const prompt_async = prefillAsync(kernels.Load.of(run.mode), run.rows, run.eval_every, mlx.metalKernelsAvailable());
-        if (prompt_async) kernels.engaged(.MLX_SERVE_INKLING2_PREFILL_ASYNC);
+        if (prompt_async) kernels.engaged(.prefill_async);
         for (0..visits) |v| {
             const at = cfg.visit(@intCast(v));
             if (cfg.core() > 0 and at.layer == cfg.core_start) {
@@ -1585,10 +1585,9 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     return run_mod.tableForward(Model, &m.base, f, out);
 }
 
-/// Whether a forward's eval points run as async evals (`MLX_SERVE_INKLING2_PREFILL_ASYNC`): a prompt chunk's rows with
-/// eval points, on `metal`.
+/// Whether a forward's eval points run as async evals: a prompt chunk's rows with eval points, on `metal`.
 pub fn prefillAsync(kind: kernels.Load, rows: c_int, eval_every: u32, metal: bool) bool {
-    return metal and kind == .prompt and rows > 1 and eval_every > 0 and config.lever(.MLX_SERVE_INKLING2_PREFILL_ASYNC);
+    return metal and kind == .prompt and rows > 1 and eval_every > 0 and !kernels.mainFor(.prefill_async);
 }
 
 /// `Run.cadence`'s eval points as async evals of the same arrays (the stream and the conv states): the CPU builds the
@@ -2657,8 +2656,6 @@ test "inkling2 loopcd: fixed and adaptive logit guidance formulas" {
 }
 
 test "inkling2: a prompt's eval points run async on Metal only, and never for a step" {
-    const ov = @import("../../env.zig").override(.MLX_SERVE_INKLING2_PREFILL_ASYNC, "1");
-    defer ov.restore();
     try std.testing.expect(prefillAsync(.prompt, 64, 2, true));
     try std.testing.expect(!prefillAsync(.prompt, 64, 2, false));
     try std.testing.expect(!prefillAsync(.step, 64, 2, true));

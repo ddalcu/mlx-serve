@@ -51,10 +51,10 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
   projections are held `[4, rank, 2 D]` for the same reason.
 - **Every step kernel takes rows on grid y**, so `kernels.visit` serves one row, a prompt's rows and batched slots;
   the conv kernels read one state the rows chain behind (`SEQ` 1) or a state per row (`SEQ` 0, batched slots).
-- **A prompt's rows (past `small_rows`) read on the NAX tensor unit** (`relattn_nax.metal`: `matmul2d` for Q K^T and
-  P V, no mask built; `NAX_PREFILL` + `BIAS_IN_ATTN`, default on: `relative_attention_nax.metal`, the bias f32 inside
-  it; either `=0`, or a prompt it does not take, reads main's); `relattn.metal` (8x8 SIMD matrices, 4x the time a key)
-  serves a GPU without NAX. A masked key's value still enters P V at weight 0 in its
+- **A prompt's rows (past `small_rows`) read on the NAX tensor unit** (`relative_attention_nax.metal`, the bias made
+  in f32 inside the read, where `kernels.relnaxTakes` takes the dtypes and widths: bf16, head dim 128, 16 relative
+  dims; a prompt it does not take reads main's `relattn_nax.metal`: `matmul2d` for Q K^T and P V, no mask built);
+  `relattn.metal` (8x8 SIMD matrices, 4x the time a key) serves a GPU without NAX. A masked key's value still enters P V at weight 0 in its
   32-key tile: a NaN there reaches the row.
 - **A tile one SIMD group's lanes exchange through threadgroup memory is ordered by the threadgroup's barriers**
   (`relative_attention_nax.metal`'s bias rows, every group passing them where group 0 stages): with SIMD-group barriers
@@ -149,21 +149,26 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
 - **`MARKOV_Q8` (opt-in for an A/B; off: the group-64 fold above) folds the chain's head into int8 a vocab row**
   (`Drafter.quantizeFoldRows`, `markov_fold_q8_row`, `markov_step_rnn` over a block's precomputed context `kappa`);
   drafts are proposals, so the trunk's picks stand. It acts only on a pack without a DFlash2 `drafter/`.
-- **A speed lever is a kill switch** (`config.lever`, `.kill` in `src/env.zig`): on unless `=0`, and its `=0` arm is
-  the path it replaced, which its proof test or contract case compares against. An arm beside main's code for the same
-  job is opt-in (`config.optIn`, default off) until the standard A/B picks one; an arm that loses is removed with the
-  code only it reaches.
-- **A lever named for a prompt's rows asks the forward's load** (`kernels.Load`, from `abi.Mode`; `visit` and `sequence`
+- **A speed path has no env switch: its code gate decides** (the load, a device check such as `verifyQmmNaxAvailable`,
+  a shape, dtype or layout check). An env variable exists only for two arms worth comparing: an inexact or trade-off
+  arm is opt-in (`config.optIn`, default off; `TRUNK_Q8`, `MARKOV_Q8`) until the standard A/B picks one, and an arm
+  that loses is removed with the code only it reaches. A proof test compares a path against the code it replaced by
+  calling both: a load (`.step` takes main's gate, norm and prep at any width), an entry point (`relativeNax`), or,
+  for a whole forward, `kernels.test_main` (a test build only).
+- **A path built for a prompt's rows asks the forward's load** (`kernels.Load`, from `abi.Mode`; `visit` and `sequence`
   own it), never its row count: a grouped verify passes 64 rows at 11 DFlash2 lanes and batched decode 8 at 9 slots, and
-  those loads keep main's path (PREP_STRIDED, STREAM_ROW, GATE_MM, GATHER_ROWMAP, GU_ACT, PREFILL_ASYNC).
+  those loads keep main's path (the strided prep past 8 rows, the row norm past 32, the tiled gates, the experts' row
+  map and its gate_up epilogue past 64, the async eval points).
 - **Main's path is main's kernel text, not the same values**: a step's norm and prep launch `norm_step.metal` and
-  `prep_step.metal` (main's bytes); STREAM_ROW and PREP_STRIDED launch their own (`norm_row_kernel`, `prep_strided_kernel`).
-  One source serving both, its row mode and stride reads cost every one-row step CPU and GPU time.
-- **GATHER_ROWMAP and GU_ACT take the expert banks the SDK kernel's own check decodes** (`gather_qmm_nax.bankLayoutOk`:
-  NVFP4, MXFP4, affine 2/3/4/8 at g32-128, bf16 scales); MXFP8 and affine 5/6 bits keep MLX's gather, logged `declined`.
+  `prep_step.metal` (main's bytes); a prompt's row norm and strided prep launch their own (`norm_row_kernel`,
+  `prep_strided_kernel`). One source serving both, its row mode and stride reads cost every one-row step CPU and GPU time.
+- **The experts' row map and its gate_up epilogue take the banks the SDK kernel's own check decodes**
+  (`gather_qmm_nax.bankLayoutOk`: NVFP4, MXFP4, affine 2/3/4/8 at g32-128, bf16 scales) on NAX; MXFP8 and affine 5/6
+  bits keep MLX's gather, logged `gather_rowmap declined`.
 - **The 8-bit trunk is opt-in, inexact** (`TRUNK_Q8=1`; the release serves its dense trunk): made at load on Metal (attention,
   conv projections, embedding, head; affine 8, group 64) as `convert_inkling2.py --bits 8` stores it (`INKLING2_Q8_REF`).
-- CUDA keeps the dense trunk, synchronous eval points (`PREFILL_ASYNC`) and no pipeline record: none is measured there.
+- CUDA keeps the dense trunk, synchronous eval points (`plugin.prefillAsync` asks for Metal) and no pipeline record:
+  none is measured there.
 - **The first-launch pipelines are kept per build, machine and composition** (`fit_key.zig`, `~/.mlx-serve/inkling2`):
   the file name carries the key, so a new build or MLX setting records again. The record is written before ready only
   (the replay, warm-up and the load's own requests) and closes at the engine's `ModelTable.ready`: an open record cost

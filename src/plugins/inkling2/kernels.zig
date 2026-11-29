@@ -21,7 +21,6 @@ const rel = @import("../inkling/attention.zig");
 const layers = @import("layers.zig");
 const MoeBank = @import("../../sdk/bases/blocks/moe.zig").Bank;
 
-const lever = @import("config.zig").lever;
 const optIn = @import("config.zig").optIn;
 const verifyQmmNaxAvailable = @import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable;
 const gnax = @import("../../sdk/blocks/moe/gather_qmm_nax.zig");
@@ -104,17 +103,17 @@ pub var pre_kernel: Kernel = .{ .name = "msv_inkling2_pre", .ins = &.{ "HIN", "B
 pub const prep_ins = &[_][*:0]const u8{ "QP", "GP", "RP", "KP", "VP", "KDY", "VDY", "ST", "KW", "VW", "QS", "RS", "RJ", "PR", "PARENT" };
 pub const prep_outs = &[_][*:0]const u8{ "Q", "GATE", "K", "V", "BIAS", "REL" };
 pub var prep_kernel: Kernel = .{ .name = "msv_inkling2_prep", .ins = prep_ins, .outs = prep_outs, .source = kernelSource("plugins/inkling2/kernels/prep_step.metal") };
-/// `prep_kernel` taking its inputs as they are (`MLX_SERVE_INKLING2_PREP_STRIDED`): a joined projection's parts read
+/// `prep_kernel` taking its inputs as they are (a prompt chunk past `split_rows`): a joined projection's parts read
 /// by their strides, not copied first.
 pub var prep_strided_kernel: Kernel = .{ .name = "msv_inkling2_prep_strided", .ins = prep_ins, .outs = prep_outs, .source = kernelSource("plugins/inkling2/kernels/prep.metal"), .contiguous = false };
 pub var oproj_kernel: Kernel = .{ .name = "msv_inkling2_oproj", .ins = &.{ "ATT", "GATE", "WQ", "WS", "WB" }, .outs = &.{"Y"}, .source = kernelSource("plugins/inkling2/kernels/oproj.metal"), .header = bank_header };
 pub var gated_kernel: Kernel = .{ .name = "msv_inkling2_gated", .ins = &.{ "ATT", "GATE" }, .outs = &.{"OUT"}, .source = kernelSource("plugins/inkling2/kernels/gated.metal") };
 pub var mid_kernel: Kernel = .{ .name = "msv_inkling2_mid", .ins = &.{ "OP", "ST", "AW", "HIN", "NORMED", "BLK", "QY", "PN", "MSG3", "PR", "PARENT" }, .outs = &.{ "RES", "X", "X32", "M", "BOTH" }, .source = kernelSource("plugins/inkling2/kernels/mid.metal") };
 pub var gate_kernel: Kernel = .{ .name = "msv_inkling2_gate", .ins = &.{ "A", "MS", "ST", "F", "G" }, .outs = &.{"Y"}, .source = kernelSource("plugins/inkling2/kernels/gate.metal") };
-/// A prompt chunk's message gates on the matrix units (`MLX_SERVE_INKLING2_GATE_MM`).
+/// A prompt chunk's message gates on the matrix units (`gateAt` past `packed_rows`).
 pub var gate_mm_kernel: Kernel = .{ .name = "msv_inkling2_gate_mm", .ins = &.{ "A", "MS", "ST", "F", "G" }, .outs = &.{"Y"}, .source = kernelSource("plugins/inkling2/kernels/gate_mm.metal"), .header = "#include <metal_simdgroup_matrix>\n" };
 pub var norm_kernel: Kernel = .{ .name = "msv_inkling2_norm", .ins = norm_ins, .outs = norm_outs, .source = kernelSource("plugins/inkling2/kernels/norm_step.metal") };
-/// `norm_kernel` over a prompt's rows one threadgroup a row (`MLX_SERVE_INKLING2_STREAM_ROW`).
+/// `norm_kernel` over a prompt's rows one threadgroup a row (`streamRow`).
 pub var norm_row_kernel: Kernel = .{ .name = "msv_inkling2_norm_row", .ins = norm_ins, .outs = norm_outs, .source = kernelSource("plugins/inkling2/kernels/norm.metal") };
 const norm_ins = &[_][*:0]const u8{ "Y", "NW0", "NW1", "NW2", "RT", "PR" };
 const norm_outs = &[_][*:0]const u8{ "X", "SCORES" };
@@ -579,13 +578,13 @@ pub fn streamGroup(hidden: u32) ?c_int {
     return null;
 }
 
-/// `MLX_SERVE_INKLING2_STREAM_ROW` (default on): whether the norm kernel over `s` rows of `d` at threadgroup `tg` runs
-/// one threadgroup a row: a prompt's rows (`load`), each thread keeping at most `row_elems` of a row's elements in
-/// registers. A decode, a verify, batched slots and a few rows keep the D / TG threadgroups a row, which spread their
-/// latency over more cores, as does a threadgroup narrowed past `row_elems` (an M1 or M2's). `pre` and `mid` take one
-/// threadgroup a row by their own rule (`ONE_TG`), at the same bound.
+/// Whether the norm kernel over `s` rows of `d` at threadgroup `tg` runs one threadgroup a row: a prompt's rows
+/// (`load`), each thread keeping at most `row_elems` of a row's elements in registers. A decode, a verify, batched
+/// slots and a few rows keep the D / TG threadgroups a row, which spread their latency over more cores, as does a
+/// threadgroup narrowed past `row_elems` (an M1 or M2's). `pre` and `mid` take one threadgroup a row by their own rule
+/// (`ONE_TG`), at the same bound.
 pub fn streamRow(load: Load, s: c_int, d: c_int, tg: c_int) bool {
-    return load == .prompt and s > small_rows and @divTrunc(d, tg) <= row_elems and lever(.MLX_SERVE_INKLING2_STREAM_ROW);
+    return load == .prompt and s > small_rows and @divTrunc(d, tg) <= row_elems and !mainFor(.stream_row);
 }
 
 /// The most elements of a row a stream kernel's thread keeps at one threadgroup a row.
@@ -678,7 +677,7 @@ fn streams(g: *Graph, cfg: *const Config, consts: ?*const layers.Consts, h: Arra
 /// streams), from each gate's state `st` `[n, S, rank]`: `[n, S, D]` f32. A few rows' threads take the forget and
 /// message projections themselves (MLX's f32 matmul at two rows is several launches' latency); a prompt's rows take
 /// them from two matmuls.
-/// GATE_MM's rows a threadgroup.
+/// `gate_mm_kernel`'s rows a threadgroup.
 pub const gate_mm_rows: c_int = 64;
 
 pub fn gate(g: *Graph, gates: *const layers.Gates, a: Array, ms: Array, st: Array, from: c_int, n: c_int) !Array {
@@ -691,11 +690,12 @@ pub fn gateAt(g: *Graph, load: Load, gates: *const layers.Gates, a: Array, ms: A
     const s = ops.shape(st)[1];
     var forget = try g.sliceAxis(gates.forget, 0, from, from + n);
     var message = try g.sliceAxis(gates.message, 0, from, from + n);
-    // `MLX_SERVE_INKLING2_GATE_MM` (default on): past `packed_rows`, a prompt's rows through one tiled kernel, F st and
-    // G st on the matrix units in f32 and the mix in its epilogue: no [n, S, D] product written and read back, no TF32
-    // (precision-up against the TF32 matmuls). 64-row tiles (eight SIMD groups), each projection slice staged once.
-    if (load == .prompt and s > packed_rows and @rem(sh[1], 32) == 0 and @rem(sh[2], 32) == 0 and lever(.MLX_SERVE_INKLING2_GATE_MM)) {
-        engaged(.MLX_SERVE_INKLING2_GATE_MM);
+    // Past `packed_rows`, a prompt's rows through one tiled kernel, F st and G st on the matrix units in f32 and the
+    // mix in its epilogue: no [n, S, D] product written and read back, no TF32 (precision-up against the TF32
+    // matmuls). 64-row tiles (eight SIMD groups), each projection slice staged once. A step's rows, and widths the
+    // tiles do not divide, take the gate kernel below (past `packed_rows`, on two matmuls' products).
+    if (load == .prompt and s > packed_rows and @rem(sh[1], 32) == 0 and @rem(sh[2], 32) == 0) {
+        engaged(.gate_mm);
         const bm: c_int = gate_mm_rows;
         const nt = @divExact(bm, 16) * 2 * 32;
         const o = try launchGrid(g, &gate_mm_kernel, &.{ a, ms, st, forget, message }, 1, .{.{ .shape = &.{ n, s, sh[1] }, .dtype = .float32 }}, .{ nt * @divExact(sh[1], 32), @divTrunc(s + bm - 1, bm), n }, .{ nt, 1, 1 }, &.{
@@ -748,7 +748,7 @@ fn normWithConsts(g: *Graph, load: Load, cfg: *const Config, consts: ?*const lay
         }, .{ d + rt, s, 1 }, .{ tg, 1, 1 }, &.{
             .{ "T", .{ .dtype = dt } }, .{ "TG", .{ .int = tg } }, .{ "D", .{ .int = d } }, .{ "J", .{ .int = n } }, .{ "E", .{ .int = experts_n } },
         })) catch |e| if (e == error.ThreadLimit and narrow(cfg.hidden_size)) continue else return e;
-        if (row) engaged(.MLX_SERVE_INKLING2_STREAM_ROW);
+        if (row) engaged(.stream_row);
         return o;
     }
 }
@@ -880,12 +880,12 @@ fn prepWithConsts(g: *Graph, load: Load, L: *const Layer, cfg: *const Config, co
     const pr = if (cached_pr.ctx != null) cached_pr else try g.fromSlice(f32, &.{ cfg.qk_clip, cfg.rel_clip, cfg.rms_norm_eps, tau, conv_scale, @floatFromInt(keys) }, &.{6});
     const par = parent orelse (if (consts != null and consts.?.zero_i32.ctx != null) consts.?.zero_i32 else try g.zeros(&.{1}, .int32));
     var ins = [_]Array{ proj[0], proj[1], proj[2], proj[4], proj[5], dyn[0], dyn[1], st, kw, vw, L.q_scale, L.rel_scale, L.rel_proj_rev, pr, par };
-    // `MLX_SERVE_INKLING2_PREP_STRIDED` (default on; prompt chunks): the projections' parts as they are (views with a
-    // unit last stride), the rest made contiguous here (a no-op where they are).
-    const strided = load == .prompt and s > split_rows and lever(.MLX_SERVE_INKLING2_PREP_STRIDED) and for (proj) |x| {
+    // A prompt chunk past `split_rows`: the projections' parts as they are (views with a unit last stride), the rest
+    // made contiguous here (a no-op where they are). A step's rows, and parts with another last stride, are copied.
+    const strided = load == .prompt and s > split_rows and for (proj) |x| {
         if (unitLast(x) == false) break false;
     } else true;
-    if (strided) engaged(.MLX_SERVE_INKLING2_PREP_STRIDED);
+    if (strided) engaged(.prep_strided);
     // A static conv's KDY, VDY slots hold k and v, which it never reads.
     if (strided) for (ins[if (dynamic) 5 else 7..13]) |*x| {
         x.* = try g.contiguous(x.*);
@@ -977,7 +977,27 @@ pub fn relMask(g: *Graph, bias: Array, sinks: Array, keys: c_int, window: c_int,
     return mask[0];
 }
 
-/// Logs `[inkling2] <name> engaged` the first time an arm serves a launch, so an A/B arm shows in its own log.
+/// The prompt paths a test sends a whole forward down main's kernels for, so it compares the logits each serves. Set
+/// only in a test build: `mainFor` is false at compile time in any other, so a served forward takes every path its
+/// code gate allows.
+pub const TestMain = struct {
+    relnax: bool = false,
+    stream_row: bool = false,
+    gather_rowmap: bool = false,
+    gu_act: bool = false,
+    prefill_async: bool = false,
+};
+
+/// A test build's choice of paths that take main's kernels (`TestMain`); all false unless a test sets them.
+pub var test_main: TestMain = .{};
+
+/// Whether a test sent `path` (a `TestMain` field) down main's kernels; false outside a test build.
+pub fn mainFor(comptime path: @EnumLiteral()) bool {
+    return @import("builtin").is_test and @field(test_main, @tagName(path));
+}
+
+/// Logs `[inkling2] <name> engaged` the first time a path serves a launch: a log shows which way the path's gate
+/// went (a device, a layout, a load), and an opt-in arm shows in its own A/B's log.
 pub fn engaged(comptime name: @EnumLiteral()) void {
     const told = engagedFlag(name);
     if (told.*) return;
@@ -996,7 +1016,7 @@ pub fn resetEngaged(comptime name: @EnumLiteral()) void {
 }
 
 fn engagedFlag(comptime name: @EnumLiteral()) *bool {
-    // The struct names `name`, so each lever has its own flag (a type that captures nothing is one type for all).
+    // The struct names `name`, so each path has its own flag (a type that captures nothing is one type for all).
     const once = struct {
         const which = name;
         var told = false;
@@ -1012,7 +1032,7 @@ fn declineKey(comptime name: @EnumLiteral(), why: []const u8) u64 {
     return (std.hash.Wyhash.hash(0x1e7e, @tagName(name)) ^ std.hash.Wyhash.hash(0xdec1, why)) | 1;
 }
 
-/// Logs `[inkling2] <name> declined: <why>` once for each reason: a layout a lever leaves out is named in the log,
+/// Logs `[inkling2] <name> declined: <why>` once for each reason: a layout a path leaves out is named in the log,
 /// never silently slower.
 pub fn declined(comptime name: @EnumLiteral(), why: []const u8) void {
     const key = declineKey(name, why);
@@ -1029,11 +1049,11 @@ pub fn wasDeclined(comptime name: @EnumLiteral(), why: []const u8) bool {
     return std.mem.indexOfScalar(u64, declines[0..declines_n], declineKey(name, why)) != null;
 }
 
-/// The load a forward serves, as the speed levers named for a prompt's rows read it (`PREP_STRIDED`, `STREAM_ROW`,
-/// `GATE_MM`, `GATHER_ROWMAP`, `GU_ACT`, `PREFILL_ASYNC`): `.prompt` a prompt chunk, `.step` a decode, a verify, a
-/// grouped verify or batched slots, which take main's path at any width. One owner: `visit` and `sequence` read it
-/// from the forward's mode (`of`); every lever asks it, never the row count alone (a grouped verify of 11 DFlash2
-/// lanes is past 64 rows, batched decode past 8).
+/// The load a forward serves, as the paths built for a prompt's rows read it (`prepWithConsts`'s strided read,
+/// `streamRow`, `gateAt`'s tiled gates, `rowMapped`, `plugin.prefillAsync`): `.prompt` a prompt chunk, `.step` a
+/// decode, a verify, a grouped verify or batched slots, which take main's path at any width. One owner: `visit` and
+/// `sequence` read it from the forward's mode (`of`); every such path asks it, never the row count alone (a grouped
+/// verify of 11 DFlash2 lanes is past 64 rows, batched decode past 8).
 pub const Load = enum {
     prompt,
     step,
@@ -1064,9 +1084,8 @@ pub fn relativeWith(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: Arra
     if (ops.dtype(k) != dt or ops.dtype(v) != dt or @rem(hd, 8) != 0) return error.Inkling2StepDtype;
     const heads: c_int = @intCast(cfg.num_attention_heads);
     const keys = ops.shape(k)[2];
-    // `MLX_SERVE_INKLING2_NAX_PREFILL` with `MLX_SERVE_INKLING2_BIAS_IN_ATTN` (both default on):
-    // `relative_attention_nax.metal`'s read, its bias made in f32 inside it. Either at 0, or a prompt it does not take
-    // (`relnaxTakes`), reads main's `relattn_nax.metal` below: the one fallback.
+    // `relative_attention_nax.metal`'s read, its bias made in f32 inside it. A prompt it does not take (`relnaxTakes`:
+    // no tensor units, another dtype or width) reads main's `relattn_nax.metal` below: the one fallback.
     if ((s > small_rows or flash) and relnaxTakes(dt, ops.dtype(k), ops.dtype(v), ops.dtype(rel_states), hd, @intCast(cfg.d_rel))) {
         const st = try readStates(g, L, cfg, q_rows, rel_states, sinks, offset);
         const win: c_int = if (L.global) 0 else @intCast(cfg.sliding_window);
@@ -1109,11 +1128,11 @@ pub fn relativeWith(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: Arra
 /// of 4 SIMD groups, keys 32 at a time.
 pub var relnax_kernel: Kernel = .{ .name = "msv_inkling2_relnax", .ins = &.{ "q", "k", "v", "rel", "sinks", "key_start", "sizes", "scale", "relp" }, .outs = &.{"out"}, .source = kernelSource("plugins/inkling2/kernels/relative_attention_nax.metal"), .header = kernelSource("kernels/attention/nax_tiles.metal") ++ kernelSource("kernels/attention/nax_attention.metal"), .contiguous = false };
 
-/// Whether `relative_attention_nax.metal` reads a prompt of these dtypes and widths: `MLX_SERVE_INKLING2_NAX_PREFILL`
-/// and `MLX_SERVE_INKLING2_BIAS_IN_ATTN` on, tensor units, bf16 q, k, v and relative states at head dim 128 with 16
-/// relative dims. The read asks it too; every prompt it does not take reads main's `relattn_nax.metal`.
+/// Whether `relative_attention_nax.metal` reads a prompt of these dtypes and widths: tensor units, bf16 q, k, v and
+/// relative states at head dim 128 with 16 relative dims. The read asks it too; every prompt it does not take reads
+/// main's `relattn_nax.metal`.
 pub fn relnaxTakes(q: Dtype, k: Dtype, v: Dtype, states: Dtype, hd: c_int, d_rel: c_int) bool {
-    return lever(.MLX_SERVE_INKLING2_NAX_PREFILL) and lever(.MLX_SERVE_INKLING2_BIAS_IN_ATTN) and verifyQmmNaxAvailable() and
+    return !mainFor(.relnax) and verifyQmmNaxAvailable() and
         q == .bfloat16 and k == .bfloat16 and v == .bfloat16 and states == .bfloat16 and hd == 128 and d_rel == 16;
 }
 
@@ -1122,7 +1141,7 @@ pub fn relnaxTakes(q: Dtype, k: Dtype, v: Dtype, states: Dtype, hd: c_int, d_rel
 /// does not take it.
 pub fn relativeNaxStates(g: *Graph, heads: c_int, kv_heads: c_int, q: Array, k: Array, v: Array, states: Array, relp: Array, sinks: Array, window: c_int, s: c_int, keys: c_int, r: c_int, scale: f32) !?Array {
     if (!relnaxTakes(ops.dtype(q), ops.dtype(k), ops.dtype(v), ops.dtype(states), ops.shape(q)[3], ops.shape(states)[3]) or ops.dtype(relp) != .bfloat16 or s < 2) return null;
-    engaged(.MLX_SERVE_INKLING2_NAX_PREFILL);
+    engaged(.relnax);
     const o = try launchGrid(g, &relnax_kernel, &.{
         q, k, v, try g.contiguous(states), try g.contiguous(sinks), try g.zeros(&.{1}, .int32), try g.fromSlice(i32, &.{ s, keys }, &.{2}), try g.scalar(scale, .float32), relp,
     }, 1, .{.{ .shape = &.{ 1, s, heads, 128 }, .dtype = .bfloat16 }}, .{ @divTrunc(s + 63, 64) * 128, heads, 1 }, .{ 128, 1, 1 }, &.{
@@ -2319,13 +2338,13 @@ fn biasesOf(bank: anytype) Array {
     return if (bank.b.ctx != null) bank.b else bank.s;
 }
 
-/// GATHER_ROWMAP's gate, and so GU_ACT's: a prompt chunk's rows on NAX with the lever on, over a bank the mapped kernels'
+/// The row map's gate, and so the gate_up epilogue's: a prompt chunk's rows on NAX, over a bank the mapped kernels'
 /// own layout check takes (`rowMapTakes`). A bank it does not take is declined by name and keeps MLX's gather.
 fn rowMapped(load: Load, s: c_int, bank: *const MoeBank) bool {
-    if (load != .prompt or s <= 1 or !lever(.MLX_SERVE_INKLING2_GATHER_ROWMAP) or !verifyQmmNaxAvailable()) return false;
+    if (load != .prompt or s <= 1 or mainFor(.gather_rowmap) or !verifyQmmNaxAvailable()) return false;
     if (rowMapTakes(bank)) return true;
     var buf: [96]u8 = undefined;
-    declined(.MLX_SERVE_INKLING2_GATHER_ROWMAP, rowMapLayout(&buf, bank));
+    declined(.gather_rowmap, rowMapLayout(&buf, bank));
     return false;
 }
 
@@ -2352,11 +2371,12 @@ fn gatherMapped(g: *Graph, x: Array, token: Array, bank: *const MoeBank, sel: Ar
     return try g.adopt(y);
 }
 
-/// `gatherMapped` then `activation` as one launch (`MLX_SERVE_INKLING2_GU_ACT`, default on): the NAX gather's
-/// interleaved epilogue takes the rounded gate (even) and up (odd) products, times the expert's `scale` (null = none),
-/// through act.metal's soft-capped SwiGLU under `caps`: `[N, 1, I]`, the same values. Null where it does not serve.
+/// `gatherMapped` then `activation` as one launch: the NAX gather's interleaved epilogue takes the rounded gate (even)
+/// and up (odd) products, times the expert's `scale` (null = none), through act.metal's soft-capped SwiGLU under
+/// `caps`: `[N, 1, I]`, the same values. Null where it does not serve (a gate_up of rows not a multiple of 64), which
+/// keeps `gatherMapped` and its own activation launch.
 fn gatherMappedAct(g: *Graph, x: Array, token: Array, bank: *const MoeBank, sel: Array, scale: ?Array, caps: Array) !?Array {
-    if (!lever(.MLX_SERVE_INKLING2_GU_ACT)) return null;
+    if (mainFor(.gu_act)) return null;
     const sh = ops.shape(x);
     const banks = ops.shape(bank.w)[0];
     const per = if (scale) |sc| try g.reshape(try g.astype(sc, .float32), &.{banks}) else try g.ones(&.{banks}, .float32);
@@ -2617,19 +2637,19 @@ fn expertsWithConsts(g: *Graph, load: Load, L: *const Layer, cfg: *const Config,
     const pairs = try layers.pairs(g, cfg, m.x, picks[0]);
     const sel = pairs.sel;
     const sorted = pairs.inverse != null;
-    // `MLX_SERVE_INKLING2_GATHER_ROWMAP` (default on): a prompt chunk's gate_up reads each sorted pair's row through its
-    // row map (the NAX gather's mapped kernel, the same tile and bytes), so the pairs' rows are never written out. A
-    // verify or batched slots keep MLX's gather and its bits.
+    // A prompt chunk's gate_up reads each sorted pair's row through its row map (the NAX gather's mapped kernel, the
+    // same tile and bytes), so the pairs' rows are never written out. A verify or batched slots keep MLX's gather and
+    // its bits.
     const mapped: ?Array = if (rowMapped(load, s, &L.gate_up)) pairs.token else null;
 
     const act: [1]Array = if (up) |u| .{u[0]} else blk: {
         if (mapped) |t| if (try gatherMappedAct(g, m.x, t, &L.gate_up, sel, if (L.gate_up_scale.ctx != null) L.gate_up_scale else null, caps)) |act_rows| {
-            engaged(.MLX_SERVE_INKLING2_GATHER_ROWMAP);
-            engaged(.MLX_SERVE_INKLING2_GU_ACT);
+            engaged(.gather_rowmap);
+            engaged(.gu_act);
             break :blk .{act_rows};
         };
         const by_map: ?Array = if (mapped) |t| try gatherMapped(g, m.x, t, &L.gate_up, sel) else null;
-        if (by_map != null) engaged(.MLX_SERVE_INKLING2_GATHER_ROWMAP);
+        if (by_map != null) engaged(.gather_rowmap);
         const gu = by_map orelse try layers.gather(g, pairs.rows, &L.gate_up, sel, sorted);
         if (!floating(ops.dtype(gu))) return error.Inkling2StepDtype;
         break :blk .{try activation(g, gu, sel, if (L.gate_up_scale.ctx != null) L.gate_up_scale else caps, caps, L.gate_up_scale.ctx != null)};
@@ -2858,11 +2878,9 @@ test "inkling2 pipeline record: a scalar input parses to no dimensions; a malfor
     try std.testing.expect((try parseRecordLine(a, "msv_not_a_kernel\t1,1,1")) == null);
 }
 
-test "inkling2 kernels: only a prompt chunk is a prompt's load; STREAM_ROW takes a prompt's rows at a threadgroup wide enough" {
+test "inkling2 kernels: only a prompt chunk is a prompt's load; the row norm takes a prompt's rows at a threadgroup wide enough" {
     try std.testing.expectEqual(Load.prompt, Load.of(.prefill));
     for ([_]abi.Mode{ .decode, .verify, .batched_rows }) |m| try std.testing.expectEqual(Load.step, Load.of(m));
-    const ov = @import("../../env.zig").override(.MLX_SERVE_INKLING2_STREAM_ROW, "1");
-    defer ov.restore();
     try std.testing.expect(streamRow(.prompt, 512, 2304, 768));
     try std.testing.expect(!streamRow(.step, 512, 2304, 768));
     try std.testing.expect(!streamRow(.prompt, small_rows, 2304, 768));
@@ -2870,11 +2888,11 @@ test "inkling2 kernels: only a prompt chunk is a prompt's load; STREAM_ROW takes
     try std.testing.expect(!streamRow(.prompt, 512, 2304, 288));
 }
 
-test "inkling2 kernels: an engagement flag is its own lever's" {
-    resetEngaged(.MLX_SERVE_INKLING2_GATE_MM);
-    resetEngaged(.MLX_SERVE_INKLING2_STREAM_ROW);
-    engaged(.MLX_SERVE_INKLING2_GATE_MM);
-    try std.testing.expect(wasEngaged(.MLX_SERVE_INKLING2_GATE_MM));
-    try std.testing.expect(!wasEngaged(.MLX_SERVE_INKLING2_STREAM_ROW));
-    resetEngaged(.MLX_SERVE_INKLING2_GATE_MM);
+test "inkling2 kernels: an engagement flag is its own path's" {
+    resetEngaged(.gate_mm);
+    resetEngaged(.stream_row);
+    engaged(.gate_mm);
+    try std.testing.expect(wasEngaged(.gate_mm));
+    try std.testing.expect(!wasEngaged(.stream_row));
+    resetEngaged(.gate_mm);
 }
