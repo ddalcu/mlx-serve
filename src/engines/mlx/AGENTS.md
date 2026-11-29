@@ -59,6 +59,7 @@ Prefix cache (RAM + SSD):
 - **A streamed bank's hot cache stays in the term its decode room holds** (`GLM5_HOT_CACHE_BYTES`, `streamedHotCacheCapped`;
   a module-path plugin keeps its own): admission bills a streamed pack at 0, so nothing evicts beside the next request.
   Its oversized commit evicts before `trimmedCopy` (`evict_before_copy`): copying first held the old entry beside the copy.
+- **A change in the macOS memory-pressure level re-clamps every hot-cache budget** (`PressureGauge`, `followMemoryPressure` → `reviseHotCacheBudgets`): the clamp reads free memory at a load or unload only, so an app that takes the memory later moved nothing. Worse (warning held 5 s, critical on its second reading) clamps like a load, against the idle figure (`idleCacheGpuMemoryCeiling`); better (held 30 s) is grow-only. No second budget model: the resolver decides the size, the level only says when. Off: `MLX_SERVE_PREFIX_CACHE_PRESSURE=0`. Guard: `tests/test_prefix_cache_pressure.sh` (`MLX_SERVE_PRESSURE_OVERRIDE`; never drive real pressure).
 - **An oversized candidate is TRIMMED to the longest restorable prefix** (#330, `trimLenForBudget`, `trimmedCopy` a real copy; QSA bank priced via `trimmedCheckpointBytes`); the replace path sheds inherited checkpoints first; commit owns `ssm_cps` on EVERY outcome.
 - **A disk restore leaves the first grow's ROOM** (`DiskTier.restoreKvInto` + `KVCache.nextCapacity`): an exact-size restore made the re-forwarded token grow every layer (a grow COPIES), and the honest bill refused a restored 38k prompt on 16 GB.
 - **A restored cache shares its donor's buffer; a SHORT restore regrows from the prefix** (`KVCache.restoredOversized`, #492), never copies the donor's capacity.
@@ -116,6 +117,13 @@ Attention + KV:
 - **Allocator cache**: `mlx_clear_cache()` per CHUNK and per emitted block, un-skippable (#110): `applyMlxCacheLimit` once in `main()`; cadence interval-based; `Generator.advanceStep` is the one step mover; `finishSlot` clears the tail.
 - **Hybrid-SSM prefix cache retains ~3.4× what it reports** (lever = ENTRY COUNT, `ramCappedPrefixCacheEntries`). SSM-checkpoint stride never sub-divides the chunk; dense hd-256 chunk cap 8192, MoE 4096.
 - **Hybrid prefix candidates rank by RESTORABLE SSM position** (`findBestRestorableMatch`). The always-on SSM snapshot sits `SSM_SNAPSHOT_BACKOFF` (30) tokens BEFORE prompt end.
+- **A re-rendered answer re-tokenizes, and a sampled answer need not be canonical** (`" ----" "--------"` against
+  `" " "--------" "----"`): the prompt takes the cache's spelling where the bytes agree (`respell`), never across an
+  added token, never for a greedy or seeded request; its media items move with it. Without it a miss re-read it all.
+- **A sliding-ring entry keeps only checkpoints its ring can restore** (`mergeCheckpointLists` drops those below
+  `ringFloor` before the cap thins): spread over 440K, the cap thinned away the one turn-end checkpoint inside the ring.
+- **An entry keeps its rings' window at the prompt's end** (`Entry.ring_tail` from `KVCache.ringTail`; a hybrid's ends
+  at its last checkpoint): decode moves a ring past its prompt, and a turn that left the answer early re-read it all.
 - **A committed turn also snapshots where decode stopped** (`appendDecodeEndCheckpoint`, image turns too), so the next round resumes after the generated tail; a plain pipelined step forwarded its stop and a lookahead, so it rolls back to its lagged state first (`rollbackSsmTo`); an in-place arch keeps no lag and keys the two (`forwarded_stop`). Guards: `tests/test_cache_reuses_generated_tokens.sh`, `tests/test_decode_end_media_reuse.sh`.
 - **A restored tail inside the backoff window forwards as ONE span** (`ssmSnapshotBackoff(…, restored)`): same prompt warm == cold BYTES. Guard: `tests/test_hybrid_reuse_equivalence.sh`.
 - **INT4 long-greedy divergence is legit**; byte-stable greedy ⇒ no spec + `--kv-quant off/8`. A prefix-cache HIT is not bit-identical on a HYBRID (≤0.047 nats; GLM-5.3 low-margin tokens move >1 nat with chunk width, numerics not state) ⇒ `--prefix-cache-entries 0`.
@@ -132,6 +140,17 @@ Spec decode:
 - **A sparse target's DFlash is policy-driven** (`engines/mlx/spec/dflash/policy.zig`, GLM): rows follow the selector's calibrated confidence, plain ticks ride the serial pipeline with their taps parked (`dflash_pending`), and the plain cost is the REQUEST's own tick interval — the shared round-cost table's plain cell ran stale-high and the policy never stepped back.
 - **A native drafter's round is handed the request's stop ids and never verifies one** (`Forward.stop_ids`): the trunk's own
   token carries the stop, as in serial decode; a kept stop row left no decode-end entry, and an agent re-prefilled its context.
+- **A native drafter's copy is looked up where a round may not run** (`copyAhead` over the committed tail): checked only
+  in drafted rounds, a sampled request whose policy had stopped drafting never copied a repeated file. A repeated prompt
+  also copies from the earlier answer (`adoptFor`'s tail, indexed before the prompt).
+- **A greedy or seeded request takes nothing an earlier request left** (`SamplingParams.repeats`: no adopted drafter
+  state, no earlier answer to copy): with either its rounds line up otherwise, a verify row's logits part in the low
+  bits, and the same request answered differently twice. Alone it repeats; beside others its group follows arrivals.
+- **A native drafter's rounds are priced on a ladder its load times once, never on a clock inside a request**
+  (`sdk/spec/rounds.zig`: `Timing` through `warm_requests.timeRounds`, a `Controller` per request over its own
+  acceptance counts): wall-clock samples sent a seed to plain decode or wide rounds by boot. Untimed = plain steps.
+- **A pipelined step is timed as the mean of a run of ticks, a round as its least** (`rounds.Timing`): pipelined ticks
+  trade time with each other, and the least tick read the step a quarter short, which prices every round as a loss.
 - **A block decoder checks its ENTRY token first** (`generate.tokenStops`, all five); only an ALL-pad generation declines commit (`commitDeclinesPadOnly`); a cancel mid batched tick still RECORDS the row (`batchedTickAction`).
 - **The token budget is a PRE-COMMIT invariant in every block decoder**; blocks publish through ONE `+= 1` loop.
 - **A spec path that refuses a KV scheme must be gated at LOAD, or implemented**: `compactRows` refused quantized KV mid-decode, so a draft tree under `--kv-quant 8` 500'd the second request. Guard: smoke `drafter_kv8`.
@@ -178,8 +197,12 @@ Spec decode:
 Sampling:
 - **Penalties apply in `Generator.sampleLazy`** (#564); `SamplingParams.penalized()` keeps a request off `next`'s fast path, spec and batching. `frequency_penalty` is OpenAI's, subtracted per occurrence, never a `repeat_penalty` multiplier (#912). Guard: `tests/test_repeat_penalty.sh`.
 - **`top_p` 0 is GREEDY** (`applyTopP` floors at `floatMin`). Filters cut by RANK with lowest-id tie break (`ranksDescending`, `topRanksDescending`); cumsum in f32; top-k + top-p are ONE pass (`filterTopKTopP`). Block helpers use `_axis` ops.
+- **Every decoding row runs `loopGuardTick` before its step** (the loop cut, `thinkBoundTick`, `toolForceTick`): the serial step, the MTP and DSpark group rounds and the batched tick's split loop, where a row whose guard spent the tick sits the group out. A crowded MTP group's rows (`mtp_plain_tick`) run it before they join the plain tick; a guard failure fails that row alone (`guardSpentTick`). Guards: `test_batched_tick_guards.sh`, decode.zig's two per-tick guard tests.
 
 Kernels + numerics:
+- **A kernel change is checked beyond its speed** (root AGENTS.md lists the loads it is timed at): with speculation off and
+  each drafter the model serves (MTP head, DFlash, DSpark); a parity proof against the old path (greedy text drifts at near
+  ties, so a text diff is not one); the admission bill and peak (the 8 GB iPhone target); CUDA still builds (Metal-only falls back).
 - **A Metal tensor over a whole matrix indexes in `int`**: past 2^31 elements its stores wrap into other memory (w8a8's
   GEMM washed out frames of H3's long clips, differently every run). Base each tile's tensor at its own rows with a
   64-bit offset. Guard: `w8a8 GEMM stores an output past 2^31 elements where it belongs`.
@@ -237,3 +260,6 @@ Kernels + numerics:
 - **Tokenizer**: special-token splitting only in `Tokenizer.encode` (first-byte buckets); any per-position loop over a vocab-derived collection needs an index.
 - **Upgrades**: mlx-c → diff `lib/mlxc-src/mlx/c/*.h` vs `src/mlx/ffi.zig`; ds4 → re-sync `engines/ds4/ffi.zig` EngineOptions + CORE_OBJS; NAX presence asserted, never assumed.
 - **ANE prefill (opt-in, M4-and-below, LOSSY)**: rules in `docs/reference.md` "ANE prefill rules"; parity = per-program cos/rms + perceived-content equivalence; `ready: N/M` under-count = silent partial coverage. Guard: `tests/test_ane_prefill.sh`.
+- **Slots of a served drafter verify as ONE group round, sampled or greedy** (`spec/native_group.zig`, `dspark.nativeGroupRound`): the plugin opens every slot's block as one forward (`NativeDrafter.verify_group`), the accepts start together (sampled: `acceptStartProbs`, one filter block when the slots filter alike; greedy: `greedyPicks`, one argmax block), each slot accepts under its own sampling. A slot the controller sends plain rides it on its one row; `specYieldTick` keeps group-capable slots from yielding to plain decode up to `NativeDrafter.group_width`. `MLX_SERVE_NATIVE_GROUPS=0` = a slot's round after another.
+- **A drafter that serves `NativeDrafter.step_group` runs the whole round itself** (draft, verify, accept, commit; `nativeStepGroup`): the engine hands each slot its sampling filters and seed, takes the committed tokens back, and falls to verify_group/finish_group when the plugin answers `unsupported`; a keyed-serial sampler and the load's ladder timing never take it.
+- **A default-on kill switch is read with `env.notOff`**: `env.on` is false when the variable is unset (the group rounds ran in no server that did not set it).

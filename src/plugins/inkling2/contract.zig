@@ -13,6 +13,7 @@ const ops = @import("../../mlx/ops.zig");
 const kc = @import("../../sdk/testing/kernel_contract/root.zig");
 const source = @import("../../mlx/kernels.zig").source;
 const kernels = @import("kernels.zig");
+const vision_contract = @import("vision_contract.zig");
 const layers = @import("layers.zig");
 const config = @import("config.zig");
 const attn = @import("../../sdk/blocks/attention/contract.zig");
@@ -359,7 +360,6 @@ fn State(comptime dt: mlx.mlx_dtype) type {
             var g = metal.Geometry{ .grid = .{ @intCast((KT - 1) * width(shape)), 1, 1 }, .tg = .{ 64, 1, 1 } };
             g.out(&.{ 1, KT - 1, @intCast(width(shape)) }, .float32);
             g.int("KT", @as(c_int, KT));
-            g.int("SEQ", @as(c_int, 1));
             return g;
         }
 
@@ -558,10 +558,12 @@ const Act = struct {
 
     pub fn geometry(_: *const Act, shape: Shape) ?metal.Geometry {
         if (shape.rows == 0 or shape.k == 0 or shape.n == 0 or shape.n > 2 or shape.rows * shape.k % 64 != 0) return null;
-        var g = metal.Geometry{ .grid = .{ @intCast(shape.rows * shape.k), 1, 1 }, .tg = .{ 64, 1, 1 } };
+        const vec4 = shape.k % 256 == 0;
+        var g = metal.Geometry{ .grid = .{ @intCast(if (vec4) shape.rows * (shape.k / 4) else shape.rows * shape.k), 1, 1 }, .tg = .{ 64, 1, 1 } };
         g.out(&.{ @intCast(shape.rows), 1, @intCast(shape.k) }, .bfloat16);
         g.dtype("T", .bfloat16);
         g.int("SCALED", @as(c_int, @intFromBool(scaled(shape))));
+        g.int("VEC4", @as(c_int, @intFromBool(vec4)));
         return g;
     }
 
@@ -618,7 +620,7 @@ const Act = struct {
     }
 };
 
-const sum_launch = metal.Launch{ .name = "msv_inkling2_sum", .inputs = &.{ "DN", "IDX", "INV", "SC", "WTS", "RES", "ST", "MW", "PR" }, .outputs = &.{ "HOUT", "XM" }, .source = source("plugins/inkling2/kernels/sum.metal"), .tg_bytes = 0, .m1 = 928, .m2 = 928 };
+const sum_launch = metal.Launch{ .name = "msv_inkling2_sum", .inputs = &.{ "DN", "IDX", "INV", "SC", "WTS", "RES", "ST", "MW", "PR", "PARENT" }, .outputs = &.{ "HOUT", "XM" }, .source = source("plugins/inkling2/kernels/sum.metal"), .tg_bytes = 0, .m1 = 928, .m2 = 928 };
 
 /// The model's picks a row, and the kv width a conv state carries before its two stream-wide halves.
 const PICKS = 8;
@@ -641,7 +643,7 @@ const Sum = struct {
     st: []f64 = &.{},
     mw: []f64 = &.{},
     pr: f64 = 0,
-    args: [9]mlx.mlx_array = undefined,
+    args: [10]mlx.mlx_array = undefined,
 
     fn init(a: std.mem.Allocator) Sum {
         return .{ .rig = metal.Rig.init(a), .arena = .init(a) };
@@ -663,7 +665,8 @@ const Sum = struct {
     pub fn geometry(_: *const Sum, shape: Shape) ?metal.Geometry {
         if (shape.rows == 0 or shape.k == 0 or shape.n == 0 or shape.n > 2 or shape.rows * shape.k % 64 != 0) return null;
         const out: []const c_int = &.{ 1, @intCast(shape.rows), @intCast(shape.k) };
-        var g = metal.Geometry{ .grid = .{ @intCast(shape.rows * shape.k), 1, 1 }, .tg = .{ 64, 1, 1 } };
+        const vec4 = shape.k % 256 == 0;
+        var g = metal.Geometry{ .grid = .{ @intCast(if (vec4) shape.rows * (shape.k / 4) else shape.rows * shape.k), 1, 1 }, .tg = .{ 64, 1, 1 } };
         g.out(out, .bfloat16);
         g.out(out, .bfloat16);
         g.dtype("T", .bfloat16);
@@ -671,7 +674,8 @@ const Sum = struct {
         g.int("K", @as(c_int, PICKS));
         g.int("KT", @as(c_int, KT));
         g.int("SCALED", @as(c_int, @intFromBool(scaled(shape))));
-        g.int("SEQ", @as(c_int, 1));
+        g.int("TREE", @as(c_int, 0));
+        g.int("VEC4", @as(c_int, @intFromBool(vec4)));
         return g;
     }
 
@@ -737,6 +741,7 @@ const Sum = struct {
             try self.rig.input(.float32, &.{ 1, KT - 1, @intCast(width(shape)) }, self.st),
             try self.rig.input(.bfloat16, &.{ dd, KT, 1 }, self.mw),
             try self.rig.input(.float32, &.{1}, &.{self.pr}),
+            try self.rig.input(.int32, &.{1}, &.{0}),
         };
         return true;
     }
@@ -1204,15 +1209,16 @@ const split_soft = attn.Soft{ .base2 = true, .p_unit = 0x1p-11, .p_abs = 0x1p-25
 const HALF_SUB = 0x1p-25;
 const half_sub_row: [SD]f64 = @splat(HALF_SUB);
 
-const split_launch = metal.Launch{ .name = "msv_inkling2_relsplit", .inputs = &.{ "q", "k", "v", "rel", "sinks", "sizes", "scale" }, .outputs = &.{ "PART", "ML" }, .source = source("plugins/inkling2/kernels/relsplit.metal"), .contiguous = false, .tg_bytes = 2 * (SD * (SBK + 8) + SBK * (SD + 8)), .m1 = 1024, .m2 = 1024 };
+const split_launch = metal.Launch{ .name = "msv_inkling2_relsplit", .inputs = &.{ "q", "k", "v", "kb", "vb", "rel", "sinks", "sizes", "scale" }, .outputs = &.{ "PART", "ML" }, .source = source("plugins/inkling2/kernels/relsplit.metal"), .contiguous = false, .tg_bytes = 2 * (SD * (SBK + 8) + SBK * (SD + 8)), .m1 = 1024, .m2 = 1024 };
 
 /// The split read's splits of a few rows behind a cache: rows = KV heads, n = rows read, k = keys; `window` 0 on a
-/// global layer.
+/// global layer. `own`: the rows' keys and values are a second source behind the cache's (a verify's open read).
 const RelSplit = struct {
     rig: metal.Rig,
     launch: *const metal.Launch = &split_launch,
     arena: std.heap.ArenaAllocator,
     window: usize,
+    own: bool,
     shape: Shape = undefined,
     /// `[HQ, L, SD]`, `[HKV, S, SD]` twice, `[L, HQ, R]`, `[L, HQ]`.
     q: []f64 = &.{},
@@ -1221,12 +1227,12 @@ const RelSplit = struct {
     rel: []f64 = &.{},
     sinks: []f64 = &.{},
     scale: f64 = @as(f32, 1.0 / @sqrt(@as(f32, SD))),
-    args: [7]mlx.mlx_array = undefined,
+    args: [9]mlx.mlx_array = undefined,
 
     const Self = @This();
 
-    fn init(a: std.mem.Allocator, window: usize) Self {
-        return .{ .rig = metal.Rig.init(a), .arena = .init(a), .window = window };
+    fn init(a: std.mem.Allocator, window: usize, own: bool) Self {
+        return .{ .rig = metal.Rig.init(a), .arena = .init(a), .window = window, .own = own };
     }
 
     pub fn deinit(self: *Self) void {
@@ -1244,6 +1250,8 @@ const RelSplit = struct {
 
     pub fn geometry(self: *const Self, shape: Shape) ?metal.Geometry {
         if (shape.rows == 0 or shape.n < 1 or shape.n > kernels.split_rows or shape.k < shape.n) return null;
+        // A second source holds the rows' keys behind at least one of the cache's.
+        if (self.own and shape.k == shape.n) return null;
         const ns: c_int = @intCast(self.splits(shape));
         const lh: c_int = @intCast(shape.n * shape.rows * SG);
         var g = metal.Geometry{ .grid = .{ ns * 32 * SG, @intCast(shape.rows), 1 }, .tg = .{ 32 * SG, 1, 1 } };
@@ -1282,13 +1290,29 @@ const RelSplit = struct {
                 return @intCast(x);
             }
         }.f;
+        // The keys before the rows', and the rows' own: one source holds them all and reads the second never.
+        const cached = if (self.own) shape.k - shape.n else shape.k;
+        var kv: [4]mlx.mlx_array = undefined;
+        for ([_][]const f64{ self.k, self.v }, 0..) |all, i| {
+            const head = try a.alloc(f64, shape.rows * cached * SD);
+            const tail = try a.alloc(f64, shape.rows * (shape.k - cached) * SD);
+            for (0..shape.rows) |h| {
+                const row = all[h * shape.k * SD ..][0 .. shape.k * SD];
+                @memcpy(head[h * cached * SD ..][0 .. cached * SD], row[0 .. cached * SD]);
+                @memcpy(tail[h * (shape.k - cached) * SD ..][0 .. (shape.k - cached) * SD], row[cached * SD ..]);
+            }
+            kv[i] = try self.rig.input(.bfloat16, &.{ 1, ci(shape.rows), ci(cached), SD }, head);
+            kv[2 + i] = if (self.own) try self.rig.input(.bfloat16, &.{ 1, ci(shape.rows), ci(shape.k - cached), SD }, tail) else kv[i];
+        }
         self.args = .{
             try self.rig.input(.bfloat16, &.{ 1, ci(hq), ci(shape.n), SD }, self.q),
-            try self.rig.input(.bfloat16, &.{ 1, ci(shape.rows), ci(shape.k), SD }, self.k),
-            try self.rig.input(.bfloat16, &.{ 1, ci(shape.rows), ci(shape.k), SD }, self.v),
+            kv[0],
+            kv[1],
+            kv[2],
+            kv[3],
             try self.rig.input(.bfloat16, &.{ 1, ci(shape.n), ci(hq), R }, self.rel),
             try self.rig.input(.float32, &.{ 1, ci(shape.n), ci(hq) }, self.sinks),
-            try self.rig.input(.int32, &.{3}, &.{ @floatFromInt(shape.n), @floatFromInt(shape.k), @floatFromInt(self.first(shape)) }),
+            try self.rig.input(.int32, &.{4}, &.{ @floatFromInt(shape.n), @floatFromInt(shape.k), @floatFromInt(self.first(shape)), @floatFromInt(cached) }),
             try self.rig.scalar(@floatCast(self.scale)),
         };
         return true;
@@ -1378,8 +1402,208 @@ const RelSplit = struct {
         var g = ops.Graph.init(self.rig.a, self.rig.stream());
         defer g.deinit();
         const x = self.args;
-        const parts = try kernels.splitParts(&g, x[0], x[1], x[2], x[3], x[4], @intCast(self.window));
+        const parts = try kernels.splitParts(&g, x[0], x[1], x[2], if (self.own) .{ x[3], x[4] } else null, x[5], x[6], @intCast(self.window));
         return self.rig.bytesOf(&parts);
+    }
+};
+
+const NAX_DREL = 16;
+const nax_launch = metal.Launch{ .name = "msv_inkling2_relattn_nax", .inputs = &.{ "q", "k", "v", "rel", "rproj", "sinks", "sizes", "scale" }, .outputs = &.{"out"}, .source = source("plugins/inkling2/kernels/relattn_nax.metal"), .header = source("kernels/common/mpp_tensor_ops.metal"), .contiguous = false, .tg_bytes = 0, .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 17 };
+const NAX_ROWS = 16;
+const NAX_BK = 32;
+
+/// A prompt's rows on the tensor unit: rows = query rows, n = KV heads (3 query heads each), k = keys, the rows at the last
+/// `rows` of them; `window` 0 on a global layer. Each SIMD group's 16 rows walk 32-key tiles from their first row's window
+/// to their last row, the keys a row may not see entering P V at weight 0.
+const RelNax = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch = &nax_launch,
+    arena: std.heap.ArenaAllocator,
+    dt: mlx.mlx_dtype,
+    window: usize,
+    shape: Shape = undefined,
+    /// `[HQ, L, SD]`, `[HKV, S, SD]` twice, `[L, HQ, NAX_DREL]`, `[R, NAX_DREL]`, `[L, HQ]`.
+    q: []f64 = &.{},
+    k: []f64 = &.{},
+    v: []f64 = &.{},
+    rel: []f64 = &.{},
+    rproj: []f64 = &.{},
+    sinks: []f64 = &.{},
+    scale: f64 = @as(f32, 1.0 / @sqrt(@as(f32, SD))),
+    args: [8]mlx.mlx_array = undefined,
+    msg: [256]u8 = undefined,
+
+    const Self = @This();
+
+    fn init(a: std.mem.Allocator, dt: mlx.mlx_dtype, window: usize) Self {
+        return .{ .rig = metal.Rig.init(a), .arena = .init(a), .dt = dt, .window = window };
+    }
+
+    pub fn deinit(self: *Self) void {
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    pub fn geometry(self: *const Self, shape: Shape) ?metal.Geometry {
+        if (shape.rows == 0 or shape.n == 0 or shape.k < shape.rows) return null;
+        const hq: c_int = @intCast(shape.n * SG);
+        var g = metal.Geometry{ .grid = .{ @intCast((shape.rows + 63) / 64 * 128), hq, 1 }, .tg = .{ 128, 1, 1 } };
+        g.out(&.{ 1, @intCast(shape.rows), hq, @as(c_int, SD) }, self.dt);
+        g.dtype("T", self.dt);
+        g.int("D", @as(c_int, SD));
+        g.int("HQ", hq);
+        g.int("HKV", @as(c_int, @intCast(shape.n)));
+        g.int("R", @as(c_int, R));
+        g.int("DREL", @as(c_int, NAX_DREL));
+        g.int("WINDOW", @as(c_int, @intCast(self.window)));
+        return g;
+    }
+
+    pub fn prepare(self: *Self, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        if (!@import("../../mlx/device.zig").naxAvailable()) return error.NaxOnly;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const hq = shape.n * SG;
+        self.q = try host.uniform(a, rng, hq * shape.rows * SD, -2, 2, self.dt);
+        self.k = try host.uniform(a, rng, shape.n * shape.k * SD, -2, 2, self.dt);
+        self.v = try host.uniform(a, rng, shape.n * shape.k * SD, -2, 2, self.dt);
+        self.rel = try host.uniform(a, rng, shape.rows * hq * NAX_DREL, -1, 1, self.dt);
+        self.rproj = try host.uniform(a, rng, R * NAX_DREL, -0.5, 0.5, self.dt);
+        self.sinks = try host.uniform(a, rng, shape.rows * hq, -3, 3, .float32);
+        if (fill == .nonfinite) {
+            host.plant(self.q, hq * shape.rows, SD);
+            host.plant(self.v, shape.n * shape.k, SD);
+        }
+        self.rig.reset();
+        const ci = struct {
+            fn f(x: usize) c_int {
+                return @intCast(x);
+            }
+        }.f;
+        self.args = .{
+            try self.rig.input(self.dt, &.{ 1, ci(hq), ci(shape.rows), SD }, self.q),
+            try self.rig.input(self.dt, &.{ 1, ci(shape.n), ci(shape.k), SD }, self.k),
+            try self.rig.input(self.dt, &.{ 1, ci(shape.n), ci(shape.k), SD }, self.v),
+            try self.rig.input(self.dt, &.{ 1, ci(shape.rows), ci(hq), NAX_DREL }, self.rel),
+            try self.rig.input(self.dt, &.{ R, NAX_DREL }, self.rproj),
+            try self.rig.input(.float32, &.{ 1, ci(shape.rows), ci(hq) }, self.sinks),
+            try self.rig.input(.int32, &.{2}, &.{ @floatFromInt(shape.rows), @floatFromInt(shape.k) }),
+            try self.rig.scalar(@floatCast(self.scale)),
+        };
+        return true;
+    }
+
+    pub fn run(self: *Self) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const Self) usize {
+        return self.shape.rows * self.shape.n * SG * SD;
+    }
+
+    fn elem(self: *const Self) spec.Elem {
+        return if (self.dt == .bfloat16) .bf16 else .f16;
+    }
+
+    /// Float64's outputs and what the device may differ by: the shared online softmax over each row's tiles (P rounded to
+    /// the input type before P V, the 128-term f32 score sums, the fast exp), then the output's own rounding.
+    fn outputs(self: *const Self, want: []f64, allow: []f64) !void {
+        const a = self.rig.a;
+        const l = self.shape.rows;
+        const keys_n = self.shape.k;
+        const hq = self.shape.n * SG;
+        const keys = try a.alloc(attn.Key, keys_n + NAX_BK);
+        defer a.free(keys);
+        const ends = try a.alloc(usize, keys_n / NAX_BK + 2);
+        defer a.free(ends);
+        const terms = try a.alloc(f64, SD);
+        defer a.free(terms);
+        const o = try a.alloc(f64, SD);
+        defer a.free(o);
+        const eo = try a.alloc(f64, SD);
+        defer a.free(eo);
+        const qs: f64 = @as(f32, @floatCast(self.scale * LOG2E));
+        const wide = self.dt == .bfloat16;
+        const soft = attn.Soft{ .base2 = true, .p_unit = if (wide) 0x1p-8 else 0x1p-11, .p_abs = if (wide) 0 else 0x1p-25 };
+        const out_unit: f64 = if (wide) 0x1p-8 else 0x1p-11;
+        for (0..l) |r| for (0..hq) |h| {
+            const kv = h / SG;
+            const at = keys_n - l + r;
+            // The tile this row's SIMD group walks: its first row's window start to its last row's position.
+            const g0 = r / NAX_ROWS * NAX_ROWS;
+            const d0 = keys_n - l + g0;
+            const d_last = keys_n - l + @min(g0 + NAX_ROWS, l) - 1;
+            const k_begin: usize = if (self.window > 0 and d0 + 1 > self.window) (d0 + 1 - self.window) / NAX_BK * NAX_BK else 0;
+            const q = self.q[(h * l + r) * SD ..][0..SD];
+            var n: usize = 0;
+            var nb: usize = 0;
+            var t0 = k_begin;
+            while (t0 <= d_last) : (t0 += NAX_BK) {
+                for (t0..@min(t0 + NAX_BK, keys_n)) |j| {
+                    const vrow = self.v[(kv * keys_n + j) * SD ..][0..SD];
+                    if (j > at or (self.window > 0 and at - j >= self.window)) {
+                        keys[n] = .{ .s = -std.math.inf(f64), .on = false, .v = vrow };
+                        n += 1;
+                        continue;
+                    }
+                    const k = self.k[(kv * keys_n + j) * SD ..][0..SD];
+                    const d = attn.dot(q, k, qs, SD, 1, null, terms);
+                    var b: f64 = 0;
+                    var bmag: f64 = 0;
+                    if (at - j < R) {
+                        const rs = self.rel[(r * hq + h) * NAX_DREL ..][0..NAX_DREL];
+                        const rp = self.rproj[(at - j) * NAX_DREL ..][0..NAX_DREL];
+                        for (rs, rp) |rx, ry| {
+                            const t = rx * ry;
+                            b += t;
+                            bmag += @abs(t);
+                        }
+                        b *= LOG2E;
+                        bmag *= LOG2E;
+                    }
+                    const sv = d.v + b;
+                    keys[n] = .{ .s = sv, .e = d.e + host.U * (@as(f64, NAX_DREL + 2) * bmag + @abs(sv)), .v = vrow };
+                    n += 1;
+                }
+                ends[nb] = n;
+                nb += 1;
+            }
+            const row = attn.online(soft, .{ .m = @as(f32, @floatCast(self.sinks[r * hq + h] * LOG2E)), .l = 1 }, keys[0..n], ends[0..nb], o, eo);
+            attn.normalize(row, o, eo);
+            for (o, eo, 0..) |x, e, c| {
+                const i = (r * hq + h) * SD + c;
+                want[i] = x;
+                allow[i] = e + out_unit * @abs(x);
+            }
+        };
+    }
+
+    pub fn reference(self: *const Self, want: []f64, mag: []f64) !void {
+        try self.outputs(want, mag);
+    }
+
+    /// The rule: within the allowance of `outputs`, in the float64 output's class (a planted NaN or infinity reaches every
+    /// row whose tiles hold it, a masked key's value included).
+    pub fn check(self: *Self, at: spec.Gate) !?[]const u8 {
+        const a = self.rig.a;
+        const n = self.count();
+        const buf = try a.alloc(f64, 3 * n);
+        defer a.free(buf);
+        try self.outputs(buf[0..n], buf[n .. 2 * n]);
+        for (buf[2 * n ..], 0..) |*g, i| g.* = spec.read(self.elem(), self.rig.outputBytes(), i);
+        return host.within(&self.msg, at, buf[2 * n ..], buf[0..n], buf[n .. 2 * n]);
+    }
+
+    fn wrapper(self: *Self) ![]const u8 {
+        var g = ops.Graph.init(self.rig.a, self.rig.stream());
+        defer g.deinit();
+        const x = self.args;
+        const out = [_]mlx.mlx_array{try kernels.naxRead(&g, x[0], x[1], x[2], x[3], x[4], x[5], @intCast(self.window))};
+        return self.rig.bytesOf(&out);
     }
 };
 
@@ -1617,7 +1841,7 @@ const RelSlots = struct {
     }
 };
 
-const comb_launch = metal.Launch{ .name = "msv_inkling2_relcomb", .inputs = &.{ "PART", "ML", "GATE" }, .outputs = &.{"OUT"}, .source = source("plugins/inkling2/kernels/relcomb.metal"), .tg_bytes = 0, .m1 = 1024, .m2 = 1024 };
+const comb_launch = metal.Launch{ .name = "msv_inkling2_relcomb", .inputs = &.{ "PART", "ML", "GATE" }, .outputs = &.{"OUT"}, .source = source("plugins/inkling2/kernels/relcomb.metal"), .tg_bytes = 4 * 128, .m1 = 1024, .m2 = 1024 };
 
 /// The split read's join: rows = rows read (24 query heads each), n = splits, k = head width.
 const RelComb = struct {
@@ -1648,8 +1872,8 @@ const RelComb = struct {
     }
 
     pub fn geometry(_: *const Self, shape: Shape) ?metal.Geometry {
-        if (shape.rows == 0 or shape.n == 0 or shape.k == 0 or shape.k > 1024) return null;
-        var g = metal.Geometry{ .grid = .{ @intCast(shape.k), @intCast(lh(shape)), 1 }, .tg = .{ @intCast(shape.k), 1, 1 } };
+        if (shape.rows == 0 or shape.n == 0 or shape.k == 0 or shape.k % 4 != 0) return null;
+        var g = metal.Geometry{ .grid = .{ 32, @intCast(lh(shape)), 1 }, .tg = .{ 32, 1, 1 } };
         g.out(&.{ 1, @intCast(shape.rows), @intCast(HQ * shape.k) }, .bfloat16);
         g.dtype("T", .bfloat16);
         g.int("D", @as(c_int, @intCast(shape.k)));
@@ -1795,6 +2019,9 @@ fn markovLaunch(comptime file: [:0]const u8, comptime ins: []const [*:0]const u8
 const mk_rnn_launch = markovLaunch("markov_rnn", &.{ "W", "B", "ST", "PREV", "ROWS", "NEW", "TOK", "AT" }, &.{"P"}, false, 0);
 const mk_fold_launch = markovLaunch("markov_fold", &.{ "P", "FOLD", "FB", "BASE", "AT", "CAP" }, &.{ "PM", "PI", "PS" }, true, 4 * (256 + 3 * 8));
 const mk_pick_launch = markovLaunch("markov_pick", &.{ "PM", "PI", "PS", "P", "ST", "CAP" }, &.{ "TOKN", "CONF", "NST" }, true, 4 * 3 * 8);
+const mk_fold_batch_launch = markovLaunch("markov_fold_batch", &.{ "P", "FOLD", "FB", "BASE", "AT", "CAP" }, &.{ "PM", "PI", "PS" }, true, 4 * (8 * 256 + 3 * 8));
+const mk_pick_batch_launch = markovLaunch("markov_pick_batch", &.{ "PM", "PI", "PS", "P", "ST", "CAP" }, &.{ "TOKN", "CONF", "NST" }, true, 4 * 3 * 8);
+const mk_pick_sample_launch = markovLaunch("markov_pick_sample", &.{ "PM", "PI", "P", "ST", "CAP", "LPARAMS", "SEEDS", "AT" }, &.{ "TOKN", "CANDS", "PROBS", "DRAW", "NST" }, true, 4 * (2 * 8 + 2 * 16 + 2));
 
 fn cint(x: usize) c_int {
     return @intCast(x);
@@ -2278,6 +2505,661 @@ const MarkovPick = struct {
     }
 };
 
+fn foldBatchVpt(comptime B: usize) usize {
+    return if (B <= 4) 4 else 2;
+}
+
+fn foldBatchNb(comptime B: usize) usize {
+    return if (B <= 2) 2 else if (B <= 4) 4 else 8;
+}
+
+fn foldBatchCols(comptime B: usize) usize {
+    return 256 * foldBatchVpt(B);
+}
+
+fn foldBatchGroups(comptime B: usize, shape: Shape) usize {
+    const cols = foldBatchCols(B);
+    return (shape.k + cols - 1) / cols;
+}
+
+fn foldBatchCount(comptime B: usize) fn (Shape) usize {
+    return struct {
+        fn f(shape: Shape) usize {
+            return B * foldBatchGroups(B, shape);
+        }
+    }.f;
+}
+
+/// Batched Markov fold over `B` lanes: rows = rank, n = fold columns, k = real vocab. PM, PI, PS [B, groups].
+fn MarkovFoldBatch(comptime B: usize) type {
+    return struct {
+        const VPT_B = foldBatchVpt(B);
+        const NB_B = foldBatchNb(B);
+        const MCOLS_B = foldBatchCols(B);
+        rig: metal.Rig,
+        launch: *const metal.Launch = &mk_fold_batch_launch,
+        arena: std.heap.ArenaAllocator,
+        shape: Shape = undefined,
+        p: []f64 = &.{},
+        fold: []f64 = &.{},
+        fb: []f64 = &.{},
+        base: []f64 = &.{},
+        at: usize = 0,
+        logit: []host.Val = &.{},
+        note: [200]u8 = undefined,
+        args: [6]mlx.mlx_array = undefined,
+
+        const Self = @This();
+
+        fn init(a: std.mem.Allocator) Self {
+            return .{ .rig = metal.Rig.init(a), .arena = .init(a) };
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.rig.deinit();
+            self.arena.deinit();
+        }
+
+        pub fn geometry(_: *const Self, shape: Shape) ?metal.Geometry {
+            if (shape.rows == 0 or shape.k == 0 or shape.k > shape.n or shape.n % 8 != 0) return null;
+            const ng = cint(foldBatchGroups(B, shape));
+            const bg: c_int = @intCast((B + NB_B - 1) / NB_B);
+            var g = metal.Geometry{ .grid = .{ ng * 256, bg, 1 }, .tg = .{ 256, 1, 1 } };
+            g.out(&.{ cint(B), ng }, .float32);
+            g.out(&.{ cint(B), ng }, .uint32);
+            g.out(&.{ cint(B), ng }, .float32);
+            g.dtype("T", .bfloat16);
+            g.int("R", cint(shape.rows));
+            g.int("TG", @as(c_int, 256));
+            g.int("VPT", cint(VPT_B));
+            g.int("VOCAB", cint(shape.k));
+            g.int("NB", cint(NB_B));
+            g.int("SG_OUT", @as(c_int, 0));
+            return g;
+        }
+
+        pub fn prepare(self: *Self, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+            if (self.geometry(shape) == null) return false;
+            self.shape = shape;
+            _ = self.arena.reset(.retain_capacity);
+            const a = self.arena.allocator();
+            var prng = std.Random.DefaultPrng.init(seed);
+            const rng = prng.random();
+            const r = shape.rows;
+            const v = shape.n;
+            self.p = try host.uniform(a, rng, B * 3 * r, -2, 2, .float32);
+            self.fold = try host.uniform(a, rng, r * v, -0.3, 0.3, .bfloat16);
+            self.fb = try host.uniform(a, rng, v, -0.5, 0.5, .bfloat16);
+            self.base = try host.uniform(a, rng, B * MSTEPS * v, -8, 8, .float32);
+            self.at = rng.uintLessThan(usize, MSTEPS);
+            switch (fill) {
+                .random => {},
+                .nonfinite => for (0..B) |b| {
+                    const row = self.base[(b * MSTEPS + self.at) * v ..][0..v];
+                    for ([_]usize{ 5, MCOLS_B + 9, 2 * MCOLS_B + 1 }, [_]f64{ std.math.nan(f64), std.math.inf(f64), -std.math.inf(f64) }) |c, x| {
+                        if (c < shape.k) row[c] = x;
+                    }
+                },
+                .stress => for (0..B) |b| {
+                    const row = self.base[(b * MSTEPS + self.at) * v ..][0..v];
+                    for (0..foldBatchGroups(B, shape)) |g| {
+                        row[@min(shape.k - 1, g * MCOLS_B + rng.uintLessThan(usize, MCOLS_B))] = 48;
+                    }
+                },
+            }
+            self.logit = try a.alloc(host.Val, B * shape.k);
+            self.rig.reset();
+            self.args = .{
+                try self.rig.input(.float32, &.{ cint(B), cint(3 * r) }, self.p),
+                try self.rig.input(.bfloat16, &.{ cint(r), cint(v) }, self.fold),
+                try self.rig.input(.bfloat16, &.{ 1, 1, cint(v) }, self.fb),
+                try self.rig.input(.float32, &.{ cint(B), MSTEPS, cint(v) }, self.base),
+                try self.rig.input(.int32, &.{1}, &.{@floatFromInt(self.at)}),
+                try self.rig.input(.float32, &.{1}, &.{MCAP}),
+            };
+            return true;
+        }
+
+        pub fn run(self: *Self) !void {
+            try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+        }
+
+        pub fn count(self: *const Self) usize {
+            return 3 * B * foldBatchGroups(B, self.shape);
+        }
+
+        fn logits(self: *Self, sim: attn.Sim) !void {
+            const r = self.shape.rows;
+            const v = self.shape.n;
+            const k = self.shape.k;
+            const a = self.rig.a;
+            const lat = try a.alloc(host.Val, r);
+            defer a.free(lat);
+            const t = try a.alloc(f64, r);
+            defer a.free(t);
+            for (0..B) |b| {
+                for (lat, 0..) |*l, i| {
+                    const th = std.math.tanh(self.p[b * 3 * r + 2 * r + i]);
+                    l.* = bf(.{ .v = th, .e = PRECISE * @abs(th) });
+                }
+                for (self.logit[b * k ..][0..k], 0..) |*o, c| {
+                    var abs: f64 = 0;
+                    var flips: f64 = 0;
+                    for (t, lat, 0..) |*x, l, i| {
+                        x.* = l.v * self.fold[i * v + c];
+                        abs += @abs(x.*);
+                        flips += l.e * @abs(self.fold[i * v + c]);
+                    }
+                    const s = if (sim) |x| spec.sumIn(x.acc, x.order, t) else host.sum(t);
+                    const r1 = bf(.{ .v = s, .e = spec.gamma(@floatFromInt(r), host.U) * abs + flips });
+                    const r2 = bf(.{ .v = r1.v + self.fb[c], .e = r1.e });
+                    const x = self.base[(b * MSTEPS + self.at) * v + c] + r2.v;
+                    o.* = .{ .v = x, .e = r2.e + host.U * @abs(x) };
+                }
+            }
+        }
+
+        fn group(self: *const Self, b: usize, g: usize) struct { at: usize, e: f64, sum: f64 } {
+            const k = self.shape.k;
+            const lane_l = self.logit[b * k ..][0..k];
+            const lo = g * MCOLS_B;
+            const hi = @min(k, lo + MCOLS_B);
+            var best = lo;
+            var e: f64 = 0;
+            for (lo..hi) |c| {
+                if (better(lane_l[c].v, c, lane_l[best].v, best)) best = c;
+                if (std.math.isFinite(lane_l[c].e)) e = @max(e, lane_l[c].e);
+            }
+            var sum: f64 = 0;
+            for (lo..hi) |c| sum += @exp(capped(lane_l[c].v) - capped(lane_l[best].v));
+            return .{ .at = best, .e = e, .sum = sum };
+        }
+
+        fn emit(self: *Self, want: []f64, mag: ?[]f64, sim: attn.Sim) !void {
+            try self.logits(sim);
+            const ng = foldBatchGroups(B, self.shape);
+            const tot = B * ng;
+            const k = self.shape.k;
+            for (0..B) |b| for (0..ng) |g| {
+                const idx = b * ng + g;
+                const x = self.group(b, g);
+                want[idx] = self.logit[b * k + x.at].v;
+                want[tot + idx] = @floatFromInt(x.at);
+                want[2 * tot + idx] = x.sum;
+                if (mag) |m| {
+                    m[idx] = host.allowance(x.e);
+                    m[tot + idx] = 0;
+                    m[2 * tot + idx] = host.allowance(x.sum * (2 * x.e + PRECISE + spec.gamma(@floatFromInt(MCOLS_B), host.U)));
+                }
+            };
+        }
+
+        pub fn reference(self: *const Self, want: []f64, mag: []f64) !void {
+            try @constCast(self).emit(want, mag, null);
+        }
+
+        pub fn simulate(self: *const Self, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+            try @constCast(self).emit(out, null, .{ .acc = acc, .order = order });
+        }
+
+        fn fail(self: *Self, comptime fmt: []const u8, args: anytype) []const u8 {
+            return std.fmt.bufPrint(&self.note, fmt, args) catch "a group breaks the rule";
+        }
+
+        pub fn check(self: *Self, _: spec.Gate) !?[]const u8 {
+            try self.logits(null);
+            const bytes = self.rig.outputBytes();
+            const ng = foldBatchGroups(B, self.shape);
+            const tot = B * ng;
+            const k = self.shape.k;
+            for (0..B) |b| {
+                const lane_l = self.logit[b * k ..][0..k];
+                for (0..ng) |g| {
+                    const idx = b * ng + g;
+                    const x = self.group(b, g);
+                    const pm = spec.read(.f32, bytes, idx);
+                    const pi: usize = @intFromFloat(spec.read(.u32, bytes[4 * tot ..], idx));
+                    const ps = spec.read(.f32, bytes[8 * tot ..], idx);
+                    const top = lane_l[x.at];
+                    if (!std.math.isFinite(top.v)) {
+                        if (pi != x.at) return self.fail("lane {d} group {d}: column {d} where {d} leads", .{ b, g, pi, x.at });
+                        if (std.math.isNan(top.v) != std.math.isNan(pm) or (!std.math.isNan(top.v) and pm != top.v)) return self.fail("lane {d} group {d}: max {d} != {d}", .{ b, g, pm, top.v });
+                        if (std.math.isNan(x.sum) != std.math.isNan(ps)) return self.fail("lane {d} group {d}: sum {d} != {d}", .{ b, g, ps, x.sum });
+                        continue;
+                    }
+                    if (pi < g * MCOLS_B or pi >= @min(k, (g + 1) * MCOLS_B)) return self.fail("lane {d} group {d}: column {d} outside", .{ b, g, pi });
+                    const mine = lane_l[pi];
+                    if (!(mine.v + mine.e + x.e >= top.v)) return self.fail("lane {d} group {d}: column {d} behind {d}", .{ b, g, pi, x.at });
+                    if (!(@abs(pm - mine.v) <= mine.e + 0x1p-24 * @abs(mine.v))) return self.fail("lane {d} group {d}: max mismatch", .{ b, g });
+                    var sum: f64 = 0;
+                    for (g * MCOLS_B..@min(k, (g + 1) * MCOLS_B)) |c| sum += @exp(capped(lane_l[c].v) - capped(mine.v));
+                    if (!(@abs(ps - sum) <= sum * (2 * x.e + PRECISE + spec.gamma(@floatFromInt(MCOLS_B), host.U)))) return self.fail("lane {d} group {d}: sum mismatch", .{ b, g });
+                }
+            }
+            return null;
+        }
+
+        fn wrapper(self: *Self) ![]const u8 {
+            var g = ops.Graph.init(self.rig.a, self.rig.stream());
+            defer g.deinit();
+            const x = self.args;
+            return self.rig.bytesOf(&(try kernels.markovFoldBatch(&g, x[0], x[1], x[2], x[3], x[4], @intCast(self.shape.k), x[5])));
+        }
+    };
+}
+
+fn batchLanes(comptime B: usize) fn (Shape) usize {
+    return struct {
+        fn f(_: Shape) usize {
+            return B;
+        }
+    }.f;
+}
+
+fn batchState(comptime B: usize) fn (Shape) usize {
+    return struct {
+        fn f(shape: Shape) usize {
+            return B * shape.rows;
+        }
+    }.f;
+}
+
+/// Batched Markov pick over `B` lanes: rows = rank, n = fold threadgroups. TOKN [B], CONF [B], NST [B, 1, R].
+fn MarkovPickBatch(comptime B: usize) type {
+    return struct {
+        rig: metal.Rig,
+        launch: *const metal.Launch = &mk_pick_batch_launch,
+        arena: std.heap.ArenaAllocator,
+        shape: Shape = undefined,
+        pm: []f64 = &.{},
+        pi: []f64 = &.{},
+        ps: []f64 = &.{},
+        p: []f64 = &.{},
+        st: []f64 = &.{},
+        args: [6]mlx.mlx_array = undefined,
+
+        const Self = @This();
+
+        fn init(a: std.mem.Allocator) Self {
+            return .{ .rig = metal.Rig.init(a), .arena = .init(a) };
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.rig.deinit();
+            self.arena.deinit();
+        }
+
+        pub fn geometry(_: *const Self, shape: Shape) ?metal.Geometry {
+            if (shape.rows == 0 or shape.n == 0) return null;
+            var g = metal.Geometry{ .grid = .{ 256, cint(B), 1 }, .tg = .{ 256, 1, 1 } };
+            g.out(&.{cint(B)}, .int32);
+            g.out(&.{cint(B)}, .float32);
+            g.out(&.{ cint(B), 1, cint(shape.rows) }, .bfloat16);
+            g.dtype("T", .bfloat16);
+            g.int("R", cint(shape.rows));
+            return g;
+        }
+
+        pub fn prepare(self: *Self, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+            if (self.geometry(shape) == null) return false;
+            self.shape = shape;
+            _ = self.arena.reset(.retain_capacity);
+            const a = self.arena.allocator();
+            var prng = std.Random.DefaultPrng.init(seed);
+            const rng = prng.random();
+            const n = shape.n;
+            const r = shape.rows;
+            self.pm = try host.uniform(a, rng, B * n, -8, 8, .float32);
+            self.ps = try host.uniform(a, rng, B * n, 1, 300, .float32);
+            self.pi = try a.alloc(f64, B * n);
+            for (0..B) |b| {
+                for (0..n) |g| self.pi[b * n + g] = @floatFromInt(g * 512 + rng.uintLessThan(usize, 512));
+                if (n > 2) self.pi[b * n + n - 1] = NONE_IDX;
+            }
+            self.p = try host.uniform(a, rng, B * 3 * r, -3, 3, .float32);
+            self.st = try host.uniform(a, rng, B * r, -1, 1, .bfloat16);
+            switch (fill) {
+                .random => {},
+                .nonfinite => for (0..B) |b| {
+                    if (n > 3) self.pm[b * n + 3] = std.math.nan(f64);
+                    host.plant(self.p[b * 3 * r ..][0 .. 3 * r], 3, r);
+                },
+                .stress => {
+                    @memset(self.pm, 0);
+                    for (self.ps) |*x| x.* = @floatFromInt(rng.intRangeAtMost(i32, 20000, 40000));
+                },
+            }
+            self.rig.reset();
+            self.args = .{
+                try self.rig.input(.float32, &.{ cint(B), cint(n) }, self.pm),
+                try self.rig.input(.uint32, &.{ cint(B), cint(n) }, self.pi),
+                try self.rig.input(.float32, &.{ cint(B), cint(n) }, self.ps),
+                try self.rig.input(.float32, &.{ cint(B), cint(3 * r) }, self.p),
+                try self.rig.input(.bfloat16, &.{ cint(B), 1, cint(r) }, self.st),
+                try self.rig.input(.float32, &.{1}, &.{MCAP}),
+            };
+            return true;
+        }
+
+        pub fn run(self: *Self) !void {
+            try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+        }
+
+        pub fn count(self: *const Self) usize {
+            return B * (2 + self.shape.rows);
+        }
+
+        fn emit(self: *const Self, want: []f64, mag: ?[]f64, sim: attn.Sim) !void {
+            const n = self.shape.n;
+            const r = self.shape.rows;
+            const t = try self.rig.a.alloc(f64, n);
+            defer self.rig.a.free(t);
+            for (0..B) |b| {
+                const pm = self.pm[b * n ..][0..n];
+                const pi = self.pi[b * n ..][0..n];
+                const ps = self.ps[b * n ..][0..n];
+                var best: ?usize = null;
+                for (0..n) |g| if (pi[g] != NONE_IDX) {
+                    if (best == null or better(pm[g], @intFromFloat(pi[g]), pm[best.?], @intFromFloat(pi[best.?]))) best = g;
+                };
+                const top = pm[best.?];
+                var k: usize = 0;
+                for (0..n) |g| if (pi[g] != NONE_IDX) {
+                    t[k] = ps[g] * @exp(capped(pm[g]) - capped(top));
+                    k += 1;
+                };
+                const tot = if (sim) |x| spec.sumIn(x.acc, x.order, t[0..k]) else host.sum(t[0..k]);
+                want[b] = pi[best.?];
+                want[B + b] = 1 / tot;
+                if (mag) |m| {
+                    m[b] = 0;
+                    m[B + b] = host.allowance(@abs(want[B + b]) * (PRECISE + spec.gamma(@floatFromInt(k + 8), host.U)));
+                }
+                const pb = self.p[b * 3 * r ..][0 .. 3 * r];
+                const stb = self.st[b * r ..][0..r];
+                for (0..r) |i| {
+                    const keep = host.mlxSig(.bfloat16, .{ .v = pb[i] });
+                    const th = std.math.tanh(pb[r + i]);
+                    const cand = bf(.{ .v = th, .e = PRECISE * @abs(th) });
+                    const kept = bf(.{ .v = keep.v * stb[i], .e = keep.e * @abs(stb[i]) });
+                    const left = bf(.{ .v = 1 - keep.v, .e = keep.e });
+                    const blend = bf(.{ .v = left.v * cand.v, .e = left.e * @abs(cand.v) + cand.e * @abs(left.v) });
+                    const out = bf(.{ .v = kept.v + blend.v, .e = kept.e + blend.e });
+                    want[2 * B + b * r + i] = out.v;
+                    if (mag) |m| m[2 * B + b * r + i] = if (std.math.isFinite(out.e)) host.allowance(out.e) else 0;
+                }
+            }
+        }
+
+        pub fn reference(self: *const Self, want: []f64, mag: []f64) !void {
+            try self.emit(want, mag, null);
+        }
+
+        pub fn simulate(self: *const Self, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+            try self.emit(out, null, .{ .acc = acc, .order = order });
+        }
+
+        fn wrapper(self: *Self) ![]const u8 {
+            var g = ops.Graph.init(self.rig.a, self.rig.stream());
+            defer g.deinit();
+            const x = self.args;
+            return self.rig.bytesOf(&(try kernels.markovPickBatch(&g, .{ x[0], x[1], x[2] }, x[3], x[4], x[5])));
+        }
+    };
+}
+
+fn batchCand(comptime B: usize) fn (Shape) usize {
+    return struct {
+        fn f(_: Shape) usize {
+            return B * @as(usize, @intCast(kernels.markov_sample_k));
+        }
+    }.f;
+}
+
+/// Batched sampled Markov pick over `B` lanes: rows = rank, n = fold simdgroups.
+/// Outputs: TOKN [B] i32, CANDS [B, K] i32, PROBS [B, K] f32, DRAW [B] u8, NST [B, 1, R] bf16.
+fn MarkovPickSample(comptime B: usize) type {
+    return struct {
+        const K: usize = @intCast(kernels.markov_sample_k);
+        rig: metal.Rig,
+        launch: *const metal.Launch = &mk_pick_sample_launch,
+        arena: std.heap.ArenaAllocator,
+        shape: Shape = undefined,
+        pm: []f64 = &.{},
+        pi: []f64 = &.{},
+        p: []f64 = &.{},
+        st: []f64 = &.{},
+        lparams: [B * 4]f64 = undefined,
+        seeds: [B]u64 = undefined,
+        step: u32 = 0,
+        note: [200]u8 = undefined,
+        args: [8]mlx.mlx_array = undefined,
+
+        const Self = @This();
+
+        fn init(a: std.mem.Allocator) Self {
+            return .{ .rig = metal.Rig.init(a), .arena = .init(a) };
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.rig.deinit();
+            self.arena.deinit();
+        }
+
+        pub fn geometry(_: *const Self, shape: Shape) ?metal.Geometry {
+            if (shape.rows == 0 or shape.n == 0) return null;
+            var g = metal.Geometry{ .grid = .{ 256, cint(B), 1 }, .tg = .{ 256, 1, 1 } };
+            g.out(&.{cint(B)}, .int32);
+            g.out(&.{ cint(B), cint(K) }, .int32);
+            g.out(&.{ cint(B), cint(K) }, .float32);
+            g.out(&.{cint(B)}, .uint8);
+            g.out(&.{ cint(B), 1, cint(shape.rows) }, .bfloat16);
+            g.dtype("T", .bfloat16);
+            g.int("R", cint(shape.rows));
+            g.int("K", cint(K));
+            return g;
+        }
+
+        pub fn prepare(self: *Self, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+            if (self.geometry(shape) == null) return false;
+            self.shape = shape;
+            _ = self.arena.reset(.retain_capacity);
+            const a = self.arena.allocator();
+            var prng = std.Random.DefaultPrng.init(seed);
+            const rng = prng.random();
+            const n = shape.n;
+            const r = shape.rows;
+            self.pm = try host.uniform(a, rng, B * n, -8, 8, .float32);
+            self.pi = try a.alloc(f64, B * n);
+            for (0..B) |b| {
+                for (0..n) |g| self.pi[b * n + g] = @floatFromInt(g * 64 + rng.uintLessThan(usize, 64));
+                if (n > 2) self.pi[b * n + n - 1] = NONE_IDX;
+            }
+            self.p = try host.uniform(a, rng, B * 3 * r, -3, 3, .float32);
+            self.st = try host.uniform(a, rng, B * r, -1, 1, .bfloat16);
+            self.step = rng.uintLessThan(u32, MSTEPS);
+            var seed_u32: [B * 2]f64 = undefined;
+            for (0..B) |b| {
+                self.lparams[b * 4 + 0] = if (b == 0) 0.0 else 0.7 + 0.25 * @as(f64, @floatFromInt(b));
+                self.lparams[b * 4 + 1] = if (b == 2) 8.0 else 0.0;
+                self.lparams[b * 4 + 2] = if (b == 1) 0.95 else 1.0;
+                self.lparams[b * 4 + 3] = if (b == 3) 0.05 else 0.0;
+                self.seeds[b] = rng.int(u64);
+                seed_u32[b * 2 + 0] = @floatFromInt(@as(u32, @truncate(self.seeds[b])));
+                seed_u32[b * 2 + 1] = @floatFromInt(@as(u32, @truncate(self.seeds[b] >> 32)));
+            }
+            if (fill == .nonfinite) {
+                for (0..B) |b| {
+                    if (n > 3) self.pm[b * n + 3] = std.math.nan(f64);
+                    host.plant(self.p[b * 3 * r ..][0 .. 3 * r], 3, r);
+                }
+            }
+            self.rig.reset();
+            self.args = .{
+                try self.rig.input(.float32, &.{ cint(B), cint(n) }, self.pm),
+                try self.rig.input(.uint32, &.{ cint(B), cint(n) }, self.pi),
+                try self.rig.input(.float32, &.{ cint(B), cint(3 * r) }, self.p),
+                try self.rig.input(.bfloat16, &.{ cint(B), 1, cint(r) }, self.st),
+                try self.rig.input(.float32, &.{1}, &.{MCAP}),
+                try self.rig.input(.float32, &.{ cint(B), 4 }, &self.lparams),
+                try self.rig.input(.uint32, &.{ cint(B), 2 }, &seed_u32),
+                try self.rig.input(.int32, &.{1}, &.{@floatFromInt(self.step)}),
+            };
+            return true;
+        }
+
+        pub fn run(self: *Self) !void {
+            try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+        }
+
+        pub fn count(self: *const Self) usize {
+            return B * (2 + 2 * K + self.shape.rows);
+        }
+
+        fn fail(self: *Self, comptime fmt: []const u8, args: anytype) []const u8 {
+            return std.fmt.bufPrint(&self.note, fmt, args) catch "mismatch";
+        }
+
+        pub fn reference(_: *const Self, want: []f64, mag: []f64) !void {
+            @memset(want, 0);
+            @memset(mag, 0);
+        }
+
+        pub fn check(self: *Self, _: spec.Gate) !?[]const u8 {
+            const bytes = self.rig.outputBytes();
+            const n = self.shape.n;
+            const r = self.shape.rows;
+            const off_tok: usize = 0;
+            const off_cands: usize = off_tok + 4 * B;
+            const off_probs: usize = off_cands + 4 * B * K;
+            const off_draw: usize = off_probs + 4 * B * K;
+            const off_nst: usize = off_draw + B;
+            for (0..B) |b| {
+                const pm = self.pm[b * n ..][0..n];
+                const pi = self.pi[b * n ..][0..n];
+                var top_v: [K]f64 = @splat(-std.math.inf(f64));
+                var top_i: [K]usize = @splat(0xffffffff);
+                var nv: usize = 0;
+                for (0..K) |k| {
+                    var best: ?usize = null;
+                    for (0..n) |g| if (pi[g] != NONE_IDX) {
+                        const gid: usize = @intFromFloat(pi[g]);
+                        if (k > 0 and !better(top_v[k - 1], top_i[k - 1], pm[g], gid)) continue;
+                        if (best == null or better(pm[g], gid, pm[best.?], @intFromFloat(pi[best.?]))) best = g;
+                    };
+                    if (best == null) break;
+                    top_v[k] = pm[best.?];
+                    top_i[k] = @intFromFloat(pi[best.?]);
+                    nv = k + 1;
+                }
+                const got_tok = std.mem.readInt(i32, bytes[off_tok + 4 * b ..][0..4], .little);
+                const got_draw = bytes[off_draw + b];
+                var want_probs: [K]f64 = @splat(0);
+                var want_draw: usize = 0;
+                const temp = self.lparams[b * 4 + 0];
+                const top_k: usize = @intFromFloat(self.lparams[b * 4 + 1]);
+                const top_p = self.lparams[b * 4 + 2];
+                const min_p = self.lparams[b * 4 + 3];
+                if (nv > 0) {
+                    if (temp <= 0 or top_k == 1) {
+                        want_probs[0] = 1.0;
+                        want_draw = 0;
+                    } else {
+                        var c: [K]f64 = undefined;
+                        var max_s: f64 = -std.math.inf(f64);
+                        const inv_t = 1.0 / temp;
+                        for (0..nv) |k| {
+                            c[k] = capped(top_v[k]);
+                            max_s = @max(max_s, c[k] * inv_t);
+                        }
+                        var sum_w: f64 = 0;
+                        for (0..nv) |k| {
+                            want_probs[k] = @exp(c[k] * inv_t - max_s);
+                            sum_w += want_probs[k];
+                        }
+                        for (0..nv) |k| want_probs[k] /= sum_w;
+                        var keep: usize = nv;
+                        if (top_k > 0 and top_k < keep) keep = top_k;
+                        if (min_p > 0) {
+                            const cut = min_p * want_probs[0];
+                            var mkeep: usize = 1;
+                            while (mkeep < keep and want_probs[mkeep] >= cut) : (mkeep += 1) {}
+                            keep = mkeep;
+                        }
+                        if (top_p > 0 and top_p < 1.0) {
+                            var cum: f64 = 0;
+                            var pkeep: usize = 0;
+                            while (pkeep < keep) {
+                                cum += want_probs[pkeep];
+                                pkeep += 1;
+                                if (cum >= top_p) break;
+                            }
+                            keep = @max(@as(usize, 1), pkeep);
+                        }
+                        var kept_sum: f64 = 0;
+                        for (0..keep) |k| kept_sum += want_probs[k];
+                        for (0..nv) |k| want_probs[k] = if (k < keep) want_probs[k] / kept_sum else 0.0;
+                        var h = self.seeds[b] ^ (0x9e3779b97f4a7c15 *% (@as(u64, self.step) + 1));
+                        h = (h ^ (h >> 30)) *% 0xbf58476d1ce4e5b9;
+                        h = (h ^ (h >> 27)) *% 0x94d049bb133111eb;
+                        h = h ^ (h >> 31);
+                        const u: f64 = (@as(f64, @floatFromInt(h >> 41)) + 0.5) * 0x1p-23;
+                        var acc: f64 = 0;
+                        want_draw = keep - 1;
+                        for (0..keep) |k| {
+                            acc += want_probs[k];
+                            if (acc >= u) {
+                                want_draw = k;
+                                break;
+                            }
+                        }
+                    }
+                }
+                for (0..K) |k| {
+                    const gc = std.mem.readInt(i32, bytes[off_cands + 4 * (b * K + k) ..][0..4], .little);
+                    const wc: i32 = if (k < nv) @intCast(top_i[k]) else -1;
+                    if (gc != wc) return self.fail("lane {d} cand {d}: got {d} want {d}", .{ b, k, gc, wc });
+                    const gp = spec.read(.f32, bytes[off_probs..], b * K + k);
+                    if (std.math.isNan(want_probs[k])) {
+                        if (!std.math.isNan(gp)) return self.fail("lane {d} prob {d}: expected NaN", .{ b, k });
+                    } else if (!(@abs(gp - want_probs[k]) <= 2e-5)) {
+                        return self.fail("lane {d} prob {d}: got {d} want {d}", .{ b, k, gp, want_probs[k] });
+                    }
+                }
+                if (nv > 0 and !std.math.isNan(want_probs[0])) {
+                    if (got_draw != want_draw) return self.fail("lane {d}: draw {d} want {d}", .{ b, got_draw, want_draw });
+                    if (got_tok != @as(i32, @intCast(top_i[want_draw]))) return self.fail("lane {d}: tok {d} want {d}", .{ b, got_tok, top_i[want_draw] });
+                }
+                const p_row = self.p[b * 3 * r ..][0 .. 3 * r];
+                const st_row = self.st[b * r ..][0..r];
+                for (0..r) |i| {
+                    const keep = host.mlxSig(.bfloat16, .{ .v = p_row[i] });
+                    const th = std.math.tanh(p_row[r + i]);
+                    const cand = bf(.{ .v = th, .e = PRECISE * @abs(th) });
+                    const kept = bf(.{ .v = keep.v * st_row[i], .e = keep.e * @abs(st_row[i]) });
+                    const left = bf(.{ .v = 1 - keep.v, .e = keep.e });
+                    const blend = bf(.{ .v = left.v * cand.v, .e = left.e * @abs(cand.v) + cand.e * @abs(left.v) });
+                    const out = bf(.{ .v = kept.v + blend.v, .e = kept.e + blend.e });
+                    const gn = spec.read(.bf16, bytes[off_nst..], b * r + i);
+                    if (std.math.isNan(out.v) != std.math.isNan(gn)) return self.fail("lane {d} state {d}: NaN mismatch", .{ b, i });
+                    if (std.math.isFinite(out.v) and !(@abs(gn - out.v) <= host.allowance(out.e) + 1e-2 * @abs(out.v) + 1e-3)) {
+                        return self.fail("lane {d} state {d}: got {d} want {d}", .{ b, i, gn, out.v });
+                    }
+                }
+            }
+            return null;
+        }
+
+        fn wrapper(self: *Self) ![]const u8 {
+            var g = ops.Graph.init(self.rig.a, self.rig.stream());
+            defer g.deinit();
+            const x = self.args;
+            const o = try kernels.markovPickSample(&g, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], @intCast(K));
+            return self.rig.bytesOf(&.{ o.token, o.cands, o.probs, o.draw, o.state });
+        }
+    };
+}
+
 fn one(_: Shape) usize {
     return 1;
 }
@@ -2673,7 +3555,7 @@ pub fn register(set: *kc.Set) !void {
     }
     const split_sums: spec.Sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "the softmax's exp leaves no sum exact: the stress inputs check the fp32 sums within the float64 bound" };
     // 4 and 8 rows behind a sliding layer's window and a global layer's keys; 8 KV heads of 3 query heads.
-    try set.add(RelSplit, .init(set.a, 1024), .{
+    try set.add(RelSplit, .init(set.a, 1024, false), .{
         .name = "inkling2 relsplit bf16 (sliding 1024)",
         .accum = .f32,
         .depth = host.depthOne,
@@ -2682,7 +3564,7 @@ pub fn register(set: *kc.Set) !void {
         .served = &.{ .{ .rows = 8, .n = kernels.split_rows, .k = 1031 }, .{ .rows = 8, .n = kernels.split_from, .k = 1027 } },
         .sums = split_sums,
     }, null);
-    try set.add(RelSplit, .init(set.a, 0), .{
+    try set.add(RelSplit, .init(set.a, 0, false), .{
         .name = "inkling2 relsplit bf16 (global)",
         .accum = .f32,
         .depth = host.depthOne,
@@ -2691,6 +3573,39 @@ pub fn register(set: *kc.Set) !void {
         .served = &.{ .{ .rows = 8, .n = kernels.split_rows, .k = 4104 }, .{ .rows = 8, .n = kernels.split_from, .k = 300 } },
         .sums = split_sums,
     }, null);
+    // A verify's read: 2 and 8 rows of their own behind a sliding window's keys and a global layer's.
+    try set.add(RelSplit, .init(set.a, 1024, true), .{
+        .name = "inkling2 relsplit bf16 (sliding 1024, own rows)",
+        .accum = .f32,
+        .depth = host.depthOne,
+        .out = .f32,
+        .tiles = .{ .{}, .{}, .{ .size = SKPS, .min = kernels.split_rows + 1 } },
+        .served = &.{ .{ .rows = 8, .n = kernels.split_rows, .k = 1031 }, .{ .rows = 8, .n = 2, .k = 1025 } },
+        .sums = split_sums,
+    }, null);
+    try set.add(RelSplit, .init(set.a, 0, true), .{
+        .name = "inkling2 relsplit bf16 (global, own rows)",
+        .accum = .f32,
+        .depth = host.depthOne,
+        .out = .f32,
+        .tiles = .{ .{}, .{}, .{ .size = SKPS, .min = kernels.split_rows + 1 } },
+        .served = &.{ .{ .rows = 8, .n = kernels.split_rows, .k = 4104 }, .{ .rows = 8, .n = 2, .k = 300 } },
+        .sums = split_sums,
+    }, null);
+    // A prompt's rows on the tensor unit: a sliding window's tiles and a global layer's, both dtypes the kernel serves.
+    inline for (.{ .{ mlx.mlx_dtype.bfloat16, "bf16" }, .{ mlx.mlx_dtype.float16, "f16" } }) |d| inline for (.{ .{ 1024, "sliding 1024" }, .{ 0, "global" } }) |w| {
+        try set.add(RelNax, .init(set.a, d[0], w[0]), .{
+            .name = "inkling2 relattn_nax " ++ d[1] ++ " (" ++ w[1] ++ ")",
+            .accum = .none,
+            .depth = host.depthOne,
+            .out = if (d[0] == .bfloat16) .bf16 else .f16,
+            .nan = .{ .stated = "a planted NaN or infinity reaches every row whose key tiles hold it, a masked key's value at weight 0 included" },
+            .nax = true,
+            // 64 query rows a threadgroup in tiles of 16, keys in tiles of 32.
+            .tiles = .{ .{ .size = 64, .min = 1 }, .{}, .{ .size = NAX_BK, .min = 1 } },
+            .served = &.{ .{ .rows = 70, .n = 1, .k = 1200 }, .{ .rows = 40, .n = 2, .k = 64 } },
+        }, null);
+    };
     try set.add(RelComb, .init(set.a), .{
         .name = "inkling2 relcomb bf16",
         .accum = .f32,
@@ -2743,6 +3658,56 @@ pub fn register(set: *kc.Set) !void {
         .served = &.{ .{ .rows = 256, .n = 98, .k = 1 }, .{ .rows = 256, .n = 8, .k = 1 } },
         .sums = markov_sums,
     }, null);
+    try set.add(MarkovFoldBatch(2), .init(set.a), .{
+        .name = "inkling2 markov_fold_batch bf16 (2 lanes)",
+        .accum = .f32,
+        .depth = host.depthOne,
+        .out = .f32,
+        .outs = &.{ .{ .elem = .f32, .count = foldBatchCount(2) }, .{ .elem = .u32, .count = foldBatchCount(2) }, .{ .elem = .f32, .count = foldBatchCount(2) } },
+        .nan = .{ .stated = "MLX's argmax order: a NaN logit is a group's pick, its max and sum NaN" },
+        .served = &.{ .{ .rows = 256, .n = 4096, .k = 4000 }, .{ .rows = 256, .n = 2048, .k = 2048 } },
+        .sums = markov_sums,
+    }, null);
+    try set.add(MarkovFoldBatch(4), .init(set.a), .{
+        .name = "inkling2 markov_fold_batch bf16 (4 lanes)",
+        .accum = .f32,
+        .depth = host.depthOne,
+        .out = .f32,
+        .outs = &.{ .{ .elem = .f32, .count = foldBatchCount(4) }, .{ .elem = .u32, .count = foldBatchCount(4) }, .{ .elem = .f32, .count = foldBatchCount(4) } },
+        .nan = .{ .stated = "MLX's argmax order: a NaN logit is a group's pick, its max and sum NaN" },
+        .served = &.{ .{ .rows = 256, .n = 4096, .k = 4000 }, .{ .rows = 256, .n = 1024, .k = 1024 } },
+        .sums = markov_sums,
+    }, null);
+    try set.add(MarkovFoldBatch(9), .init(set.a), .{
+        .name = "inkling2 markov_fold_batch bf16 (9 lanes)",
+        .accum = .f32,
+        .depth = host.depthOne,
+        .out = .f32,
+        .outs = &.{ .{ .elem = .f32, .count = foldBatchCount(9) }, .{ .elem = .u32, .count = foldBatchCount(9) }, .{ .elem = .f32, .count = foldBatchCount(9) } },
+        .nan = .{ .stated = "MLX's argmax order: a NaN logit is a group's pick, its max and sum NaN" },
+        .served = &.{.{ .rows = 256, .n = 1024, .k = 1000 }},
+        .sums = markov_sums,
+    }, null);
+    try set.add(MarkovPickBatch(4), .init(set.a), .{
+        .name = "inkling2 markov_pick_batch bf16 (4 lanes)",
+        .accum = .f32,
+        .depth = host.depthOne,
+        .ops = 2,
+        .mids = 4,
+        .out = .bf16,
+        .outs = &.{ .{ .elem = .u32, .count = batchLanes(4) }, .{ .elem = .f32, .count = batchLanes(4) }, .{ .elem = .bf16, .count = batchState(4) } },
+        .served = &.{ .{ .rows = 256, .n = 98, .k = 1 }, .{ .rows = 256, .n = 8, .k = 1 } },
+        .sums = markov_sums,
+    }, null);
+    try set.add(MarkovPickSample(4), .init(set.a), .{
+        .name = "inkling2 markov_pick_sample bf16 (4 lanes)",
+        .accum = .none,
+        .depth = host.depthOne,
+        .out = .f32,
+        .outs = &.{ .{ .elem = .u32, .count = batchLanes(4) }, .{ .elem = .u32, .count = batchCand(4) }, .{ .elem = .f32, .count = batchCand(4) }, .{ .elem = .i8, .count = batchLanes(4) }, .{ .elem = .bf16, .count = batchState(4) } },
+        .nan = .{ .stated = "MLX's argmax order: a NaN logit leads top-K and turns sampled softmax probabilities NaN" },
+        .served = &.{ .{ .rows = 256, .n = 128, .k = 1 }, .{ .rows = 256, .n = 16, .k = 1 } },
+    }, null);
     try set.add(Gate, .init(set.a, .bfloat16), .{
         .name = "inkling2 gate (one row, bf16 projections)",
         .accum = .f32,
@@ -2793,6 +3758,7 @@ pub fn register(set: *kc.Set) !void {
     try set.add(OProj, .init(set.a, 4, 32), oprojSpec("inkling2 oproj bf16 (4-bit g32)", 32, .{ .f16 = 40, .why = "stress codes under 16 in groups of 32: an fp16 sum misses by ~45x, short of 100x but far past fp32's exact sums" }), null);
     try set.add(OProj, .init(set.a, 4, 128), oprojSpec("inkling2 oproj bf16 (4-bit g128)", 128, .{}), null);
     try set.add(OProj, .init(set.a, 0, 16), oprojSpec("inkling2 oproj bf16 (dense)", 16, .{}), null);
+    try vision_contract.register(set);
 }
 
 // ── tests ──
@@ -2827,19 +3793,23 @@ test "kernel contract inkling2: each declared launch is the shipped wrapper's, b
             try std.testing.expectEqualSlices(u8, try p.wrapper(), ours);
         }
     };
-    inline for (.{ RelSplit, RelSplit, RelComb, RelSlots, MarkovRnn, MarkovFold, MarkovPick, Gate, Router, Norm(.bfloat16, false), Norm(.bfloat16, true), Norm(.float32, false), Norm(.float32, true) }) |T| {
+    inline for (.{ RelSplit, RelSplit, RelSplit, RelSplit, RelNax, RelNax, RelNax, RelNax, RelComb, RelSlots, MarkovRnn, MarkovFold, MarkovPick, MarkovFoldBatch(2), MarkovFoldBatch(4), MarkovFoldBatch(9), MarkovPickBatch(4), MarkovPickSample(4), Gate, Router, Norm(.bfloat16, false), Norm(.bfloat16, true), Norm(.float32, false), Norm(.float32, true) }) |T| {
         const k = set.kernels.items[at];
         at += 1;
+        // Off NAX the tensor-unit read is not dispatched.
+        const served = T != RelNax or @import("../../mlx/device.zig").naxAvailable();
         const p: *T = @ptrCast(@alignCast(k.ctx));
-        for (k.spec.served) |shape| {
+        if (served) for (k.spec.served) |shape| {
             try std.testing.expect(try p.prepare(shape, .random, 7));
             try p.run();
             const ours = try a.dupe(u8, p.rig.outputBytes());
             defer a.free(ours);
             try std.testing.expectEqualSlices(u8, try p.wrapper(), ours);
-        }
+        };
     }
-    for (set.kernels.items[at..]) |k| {
+    var end = at;
+    while (end < set.kernels.items.len and std.mem.startsWith(u8, set.kernels.items[end].spec.name, "inkling2 oproj")) end += 1;
+    for (set.kernels.items[at..end]) |k| {
         const p: *OProj = @ptrCast(@alignCast(k.ctx));
         for (k.spec.served) |shape| {
             try std.testing.expect(try p.prepare(shape, .random, 7));
@@ -2849,6 +3819,7 @@ test "kernel contract inkling2: each declared launch is the shipped wrapper's, b
             try std.testing.expectEqualSlices(u8, try p.wrapper(), ours);
         }
     }
+    try vision_contract.checkWrappers(a, set.kernels.items[end..]);
 }
 
 // Bar: gates 1-4 on this area alone (the registry's sharded test runs them with every other area).
@@ -2861,5 +3832,6 @@ test "kernel contract inkling2: gates 1-4 pass" {
     var t: kc.gates.Tally = .{};
     try kc.gates.runAll(a, set.kernels.items, 0xc0de, &t);
     try std.testing.expectEqual(@as(usize, 0), t.problems());
-    try std.testing.expectEqual(set.kernels.items.len, t.passed);
+    // Off NAX the tensor-unit reads skip.
+    try std.testing.expectEqual(set.kernels.items.len, t.passed + t.skipped);
 }
