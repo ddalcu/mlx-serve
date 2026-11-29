@@ -62,6 +62,31 @@ final class ModelSettingsFileTests: XCTestCase {
         XCTAssertNil(ModelOverride(json: ["int8_prefill": "yes"]).int8Prefill)
     }
 
+    func testLoopCdRoundTripsAModeAndAnythingElseIsCustomUntilOffClearsIt() throws {
+        let path = tempPath()
+        var file = ModelSettingsFile()
+        file.set(ModelOverride(json: ["loopcd": "adaptive"]), for: "/m/a")
+        file.set(ModelOverride(json: ["loopcd": ["mode": "logits", "omega": 0.4]]), for: "/m/b")
+        file.set(ModelOverride(json: ["loopcd": "bogus"]), for: "/m/c")
+        try file.save(path: path)
+        let text = try String(contentsOfFile: path, encoding: .utf8)
+        XCTAssertTrue(text.contains("\"loopcd\" : \"adaptive\""), text)
+        var back = ModelSettingsFile.load(path: path)
+        XCTAssertEqual(back.override(for: "/m/a")?.loopCdSelection, "adaptive")
+        XCTAssertEqual(back.override(for: "/m/b")?.loopCdSelection, "custom")
+        XCTAssertEqual(back.override(for: "/m/c")?.loopCdSelection, "custom")
+        XCTAssertEqual(ModelOverride(json: ["loopcd": "off"]).loopCdSelection, "")
+        XCTAssertTrue(ModelOverride(json: ["loopcd": "hidden"]).changesLoad(from: ModelOverride()))
+
+        var b = try XCTUnwrap(back.override(for: "/m/b"))
+        b.loopCdSelection = "custom"
+        XCTAssertEqual(b, back.override(for: "/m/b"))
+        b.loopCdSelection = ""
+        XCTAssertTrue(b.changesLoad(from: try XCTUnwrap(back.override(for: "/m/b"))))
+        back.set(b, for: "/m/b")
+        XCTAssertNil(back.override(for: "/m/b"))
+    }
+
     func testAneRoundTripsAsABoolean() throws {
         let path = tempPath()
         var file = ModelSettingsFile()

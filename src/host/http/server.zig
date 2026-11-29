@@ -156,6 +156,7 @@ pub const handleConnectionThread = @import("request.zig").handleConnectionThread
 pub const WIRED_LIMIT_MARGIN_BYTES = @import("../registry/memory_ceiling.zig").WIRED_LIMIT_MARGIN_BYTES;
 pub const parseWiredMarginGib = @import("../registry/memory_ceiling.zig").parseWiredMarginGib;
 pub const applyMlxCacheLimit = @import("../../mlx/state.zig").applyMlxCacheLimit;
+pub const applyMlxInt8Pin = @import("../../mlx/state.zig").applyMlxInt8Pin;
 pub const staticGpuMemoryCeiling = @import("../registry/memory_ceiling.zig").staticGpuMemoryCeiling;
 pub const applyGpuCeilingEnv = @import("../registry/memory_ceiling.zig").applyGpuCeilingEnv;
 pub const peerIsLoopback = @import("auth.zig").peerIsLoopback;
@@ -374,6 +375,11 @@ pub var max_concurrent: u32 = 1;
 /// — they all funnel into `handleEmbeddings`).
 pub var embedding_max_length: u32 = 0;
 
+/// Start the HTTP server on the given host and port.
+///
+/// `cfg` carries all process-wide defaults (context size, timeouts, PLD
+/// defaults, reasoning budget). It's copied into the module-level
+/// `server_config` before the listen loop starts.
 pub fn serve(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -399,7 +405,7 @@ pub fn serve(
     //    to the inference thread's GPU stream.
     // Bound before the startup load, which can take minutes (a first Neural Engine compile):
     // until it ends, `StartupResponder` answers in place of the accept loop below.
-    const ip_addr: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = parseIp4(host), .port = port } };
+    const ip_addr: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = parseIp4(host) orelse return error.InvalidHost, .port = port } };
     var server = listenExclusive(io, ip_addr) catch |err| {
         if (err == error.AddressInUse) log.err("Port {d} is already in use — another mlx-serve instance may be running.\n", .{port});
         return err;
@@ -605,7 +611,11 @@ pub fn serve(
     }
     log.info("\nServer listening on http://{s}:{d}\n", .{ host, port });
     if (g_api_key != null) {
-        log.info("API key auth: ENABLED for non-loopback requests (localhost is trusted; /health stays open)\n", .{});
+        if (g_api_key_strict) {
+            log.info("API key auth: ENABLED for every request, localhost included (--api-key-strict; /health stays open)\n", .{});
+        } else {
+            log.info("API key auth: ENABLED for non-loopback requests (localhost is trusted; /health stays open)\n", .{});
+        }
     }
     log.info("  GET  /\n", .{});
     log.info("  GET  /health\n", .{});

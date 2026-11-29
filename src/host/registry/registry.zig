@@ -1088,6 +1088,15 @@ pub const ModelRegistry = struct {
     /// load — never evict ourselves). Returns null if no evictable entry
     /// exists. Caller holds `mutex`.
     pub fn pickLruEvictable(self: *ModelRegistry, exclude_id: []const u8, slot_only: bool) ?*LoadedModel {
+        return self.pickLru(exclude_id, if (slot_only) .slot else .any);
+    }
+
+    /// `pickLruEvictable` over media packs only (`media_plugin`). Caller holds `mutex`.
+    pub fn pickLruMedia(self: *ModelRegistry) ?*LoadedModel {
+        return self.pickLru("", .media);
+    }
+
+    fn pickLru(self: *ModelRegistry, exclude_id: []const u8, which: enum { any, slot, media }) ?*LoadedModel {
         var best: ?*LoadedModel = null;
         var best_used: i64 = std.math.maxInt(i64);
         var it = self.entries.valueIterator();
@@ -1096,7 +1105,11 @@ pub const ModelRegistry = struct {
             if (entry.state != .ready) continue;
             if (entry.refcount.load(.acquire) != 0) continue;
             if (std.mem.eql(u8, entry.id, exclude_id)) continue;
-            if (slot_only and !takesSlot(entry)) continue;
+            switch (which) {
+                .any => {},
+                .slot => if (!takesSlot(entry)) continue,
+                .media => if (entry.media_plugin == null) continue,
+            }
             if (mlx_engine.api().holds_pair(entry.path)) continue;
             if (entry.last_used_ns < best_used) {
                 best_used = entry.last_used_ns;

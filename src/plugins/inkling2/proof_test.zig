@@ -54,9 +54,14 @@ const Setup = struct {
 
     /// The pack, on the CPU's stream or the GPU's, and the whole prompt's rows from one forward.
     fn init(a: std.mem.Allocator, gpu: bool) !Setup {
+        return initWith(a, gpu, "");
+    }
+
+    /// `init` under the model settings `settings` (the parse's and the load's).
+    fn initWith(a: std.mem.Allocator, gpu: bool, settings: []const u8) !Setup {
         var arena = std.heap.ArenaAllocator.init(a);
         errdefer arena.deinit();
-        var pack = try conformance.Loaded.openWith(testing.io, arena.allocator(), plugin.plugin.name, &plugin.table, try plugin.conformanceFixture(arena.allocator()), .{ .gpu = gpu });
+        var pack = try conformance.Loaded.openWith(testing.io, arena.allocator(), plugin.plugin.name, &plugin.table, try plugin.conformanceFixture(arena.allocator()), .{ .gpu = gpu, .settings = settings });
         errdefer pack.close();
         var cache = try test_cache.TestCache.init(a, pack.parsed.shell.num_hidden_layers);
         defer cache.deinit();
@@ -1862,7 +1867,7 @@ test "inkling2 experts: the fp16 gather of a bf16 call reads its scales and bias
         const picks = try g.fromSlice(u32, &.{ 0, 3, 3, 5, 5, 7 }, &.{6});
         const served = try layers.gather(&g, x, &bank, picks, sorted);
         var y = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_gather_qmm(&y, try g.astype(x, .float16), bank.w, try g.astype(bank.s, .float16), try g.astype(bank.b, .float16), .{ .ctx = null }, picks, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(@intCast(bits)), "affine", sorted, g.s));
+        try mlx.check(mlx.mlx_gather_qmm(&y, try g.astype(x, .float16), bank.w, try g.astype(bank.s, .float16), try g.astype(bank.b, .float16), .{ .ctx = null }, picks, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(@intCast(bits)), "affine", .{ .ctx = null }, sorted, g.s));
         const want = try g.astype(try g.adopt(y), .bfloat16);
         var label: [48]u8 = undefined;
         try expectClose(try g.astype(served, .float32), try g.astype(want, .float32), 0.0, try std.fmt.bufPrint(&label, "affine {d} bits, sorted {}", .{ bits, sorted }));
@@ -3987,5 +3992,436 @@ test "inkling2 kernels: fused LAW=1 sampled Markov chain returns valid law and c
         try testing.expectApproxEqAbs(@as(f32, 1), sum, 1e-4);
         try testing.expect(row[@intFromFloat(ids[i])] > 0);
         try testing.expectApproxEqAbs(std.mem.max(f32, row), sure[i], 1e-4);
+    }
+}
+
+test "inkling2 kernels: sampled Q8 fold keeps Gumbel scores finite" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = ops.Graph.init(testing.allocator, s);
+    defer g.deinit();
+    const rank = 64;
+    const vocab = 16;
+    const p = try g.zeros(&.{3 * rank}, .float32);
+    const fq = try g.zeros(&.{ rank, vocab }, .uint8);
+    const fs = try g.ones(&.{ 1, vocab }, .float16);
+    const fqb = try g.zeros(&.{ 1, vocab }, .float16);
+    const fb = try g.zeros(&.{vocab}, .float16);
+    var logits: [vocab]f32 = @splat(0);
+    logits[0] = 32;
+    const base = try g.fromSlice(f32, &logits, &.{ 1, 1, vocab });
+    const at = try g.fromSlice(i32, &.{0}, &.{1});
+    const cap = try g.fromSlice(f32, &.{0}, &.{1});
+    const state = try g.zeros(&.{ 1, 1, rank }, .float16);
+    // These seeds hash to 0 and maxInt(u64) for step 0, token 1.
+    for ([_]u64{ 13787848793156543929, 8125131182100662393 }) |seed| {
+        const params = try g.fromSlice(u32, &.{ @bitCast(@as(f32, 1)), @truncate(seed), @truncate(seed >> 32), 0 }, &.{4});
+        const part = try kernels.markovFoldQ8Law(&g, p, fq, fs, fqb, fb, base, at, vocab, cap, params, .float16);
+        const scores = try hostValues(testing.allocator, &g, part[3]);
+        defer testing.allocator.free(scores);
+        for (scores) |score| try testing.expect(std.math.isFinite(score));
+        const picked = try kernels.markovPickRnnLaw(&g, .{ part[0], part[1], part[2], part[3] }, p, state, cap, state, state, state, state, state, at, false);
+        try mlx.check(mlx.mlx_array_eval(picked[0]));
+        try testing.expectEqual(@as(i32, 0), mlx.mlx_array_data_int32(picked[0]).?[0]);
+    }
+}
+
+/// The tiny looped fixture's whole-prompt logits under the model settings `settings`.
+fn runLoopCdWhole(a: std.mem.Allocator, settings: []const u8, gpu: bool) ![]f32 {
+    var s = try Setup.initWith(a, gpu, settings);
+    defer s.deinit(a);
+    return a.dupe(f32, s.whole);
+}
+
+/// The fixture's whole-prompt logits as a checkpoint of one pass, its weights unchanged: `z_1`.
+fn onePassWhole(a: std.mem.Allocator) ![]f32 {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const files = try ar.dupe(fixture.File, (try plugin.conformanceFixture(ar)).files);
+    files[0].bytes = try std.mem.replaceOwned(u8, ar, files[0].bytes, "\"num_passes\":3", "\"num_passes\":1");
+    var pack = try conformance.Loaded.openWith(testing.io, ar, plugin.plugin.name, &plugin.table, .{ .files = files }, .{});
+    defer pack.close();
+    try testing.expectEqual(@as(u32, 8), pack.parsed.shell.num_hidden_layers);
+    var cache = try test_cache.TestCache.init(a, pack.parsed.shell.num_hidden_layers);
+    defer cache.deinit();
+    return step(a, &pack, &cache, &prompt, 0, .all_rows);
+}
+
+// Bar: LoopCD-Logits (fixed Eq. 3 and adaptive Eq. 4) on the 3-pass fixture with ref_pass=1 matches the exact
+// closed-form combination of independent 3-pass (`z_R`) and 1-pass (`z_1`) forwards on every row, and whole ==
+// chunked == stepwise holds for every LoopCD mode (hidden, logits, adaptive).
+test "inkling2 loopcd: logits and adaptive match the exact reference-pass oracle; whole == chunked == stepwise" {
+    const a = testing.allocator;
+    const z_strong = try runLoopCdWhole(a, "", false);
+    defer a.free(z_strong);
+    const z_weak = try onePassWhole(a);
+    defer a.free(z_weak);
+
+    // Fixed LoopCD-Logits (Eq. 3): z' = z_R + omega * (z_R - z_1).
+    {
+        const omega: f32 = 0.5;
+        const got = try runLoopCdWhole(a, "{\"loopcd\":{\"mode\":\"logits\",\"omega\":0.5,\"ref_pass\":1}}", false);
+        defer a.free(got);
+        var max_diff: f32 = 0;
+        var changed: f32 = 0;
+        for (got, z_strong, z_weak) |g_val, zs, zw| {
+            const want = zs + omega * (zs - zw);
+            max_diff = @max(max_diff, @abs(g_val - want));
+            changed = @max(changed, @abs(g_val - zs));
+        }
+        try testing.expect(changed > 1e-2);
+        try testing.expect(max_diff < 1e-4);
+    }
+
+    // Adaptive LoopCD-Logits (Eq. 4): omega = omega_max * (1 - (p_(1) - p_(2))).
+    {
+        const omega_max: f64 = 0.6;
+        const got = try runLoopCdWhole(a, "{\"loopcd\":{\"mode\":\"adaptive\",\"omega\":0.6,\"ref_pass\":1}}", false);
+        defer a.free(got);
+        const rows = prompt.len;
+        var max_diff: f64 = 0;
+        for (0..rows) |r| {
+            const zs = z_strong[r * VOCAB ..][0..VOCAB];
+            const zw = z_weak[r * VOCAB ..][0..VOCAB];
+            const gr = got[r * VOCAB ..][0..VOCAB];
+            var mx: f64 = -std.math.inf(f64);
+            for (zs) |v| mx = @max(mx, @as(f64, v));
+            var sum_exp: f64 = 0;
+            for (zs) |v| sum_exp += @exp(@as(f64, v) - mx);
+            var p1: f64 = 0;
+            var p2: f64 = 0;
+            for (zs) |v| {
+                const p = @exp(@as(f64, v) - mx) / sum_exp;
+                if (p > p1) {
+                    p2 = p1;
+                    p1 = p;
+                } else if (p > p2) {
+                    p2 = p;
+                }
+            }
+            const w_eff = omega_max * @max(0.0, 1.0 - (p1 - p2));
+            for (0..VOCAB) |j| {
+                const want = @as(f64, zs[j]) + w_eff * (@as(f64, zs[j]) - @as(f64, zw[j]));
+                max_diff = @max(max_diff, @abs(@as(f64, gr[j]) - want));
+            }
+        }
+        try testing.expect(max_diff < 1e-4);
+    }
+
+    // LoopCD-Hidden: omega=0 reproduces baseline; omega=0.5 differs and stays finite.
+    {
+        const hid0 = try runLoopCdWhole(a, "{\"loopcd\":{\"mode\":\"hidden\",\"omega\":0,\"ref_pass\":1}}", false);
+        defer a.free(hid0);
+        try expectRows(hid0, z_strong);
+
+        const hid5 = try runLoopCdWhole(a, "{\"loopcd\":{\"mode\":\"hidden\",\"omega\":0.5,\"ref_pass\":1}}", false);
+        defer a.free(hid5);
+        var max_shift: f32 = 0;
+        for (hid5, z_strong) |h_val, s_val| {
+            try testing.expect(std.math.isFinite(h_val));
+            max_shift = @max(max_shift, @abs(h_val - s_val));
+        }
+        try testing.expect(max_shift > 1e-2);
+    }
+
+    // Whole == chunked == stepwise on CPU for hidden, logits and adaptive.
+    for ([_][]const u8{
+        "{\"loopcd\":{\"mode\":\"hidden\",\"omega\":0.4,\"ref_pass\":1}}",
+        "{\"loopcd\":{\"mode\":\"logits\",\"omega\":0.4,\"ref_pass\":1}}",
+        "{\"loopcd\":{\"mode\":\"adaptive\",\"omega\":0.6,\"ref_pass\":2}}",
+    }) |spec| {
+        var s = try Setup.initWith(a, false, spec);
+        defer s.deinit(a);
+        var cache = try test_cache.TestCache.init(a, s.pack.parsed.shell.num_hidden_layers);
+        defer cache.deinit();
+        var at: usize = 0;
+        for ([_]usize{ 5, 7 }) |n| {
+            const rows = try step(a, &s.pack, &cache, prompt[at .. at + n], at, .all_rows);
+            defer a.free(rows);
+            try expectRows(rows, s.whole[at * VOCAB .. (at + n) * VOCAB]);
+            at += n;
+        }
+        while (at < prompt.len) : (at += 1) {
+            const row = try step(a, &s.pack, &cache, prompt[at .. at + 1], at, .last_row);
+            defer a.free(row);
+            try expectRows(row, s.whole[at * VOCAB .. (at + 1) * VOCAB]);
+        }
+    }
+}
+
+// Bar: batched decode under LoopCD (hidden, logits, adaptive) matches each slot decoded alone.
+test "inkling2 loopcd: batched decode matches solo decode across every mode" {
+    const a = testing.allocator;
+    for ([_][]const u8{
+        "{\"loopcd\":{\"mode\":\"hidden\",\"omega\":0.4,\"ref_pass\":1}}",
+        "{\"loopcd\":{\"mode\":\"logits\",\"omega\":0.4,\"ref_pass\":1}}",
+        "{\"loopcd\":{\"mode\":\"adaptive\",\"omega\":0.6,\"ref_pass\":1}}",
+    }) |spec| {
+        for (streams()) |gpu| {
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            var pack = try conformance.Loaded.openWith(testing.io, arena.allocator(), plugin.plugin.name, &plugin.table, try plugin.conformanceFixture(arena.allocator()), .{ .gpu = gpu, .settings = spec });
+            defer pack.close();
+            const n_layers = pack.parsed.shell.num_hidden_layers;
+            const p0 = prompt[0..8];
+            const p1 = prompt[4..15];
+            var c0 = try test_cache.TestCache.init(a, n_layers);
+            defer c0.deinit();
+            var c1 = try test_cache.TestCache.init(a, n_layers);
+            defer c1.deinit();
+            a.free(try step(a, &pack, &c0, p0, 0, .last_row));
+            a.free(try step(a, &pack, &c1, p1, 0, .last_row));
+
+            // Solo decode references on fresh copies of the same prompts.
+            var s0 = try test_cache.TestCache.init(a, n_layers);
+            defer s0.deinit();
+            var s1 = try test_cache.TestCache.init(a, n_layers);
+            defer s1.deinit();
+            a.free(try step(a, &pack, &s0, p0, 0, .last_row));
+            a.free(try step(a, &pack, &s1, p1, 0, .last_row));
+            const next_toks = [_]u32{ prompt[8], prompt[15] };
+            const want0 = try step(a, &pack, &s0, next_toks[0..1], p0.len, .last_row);
+            defer a.free(want0);
+            const want1 = try step(a, &pack, &s1, next_toks[1..2], p1.len, .last_row);
+            defer a.free(want1);
+
+            // Batched 2-slot tick.
+            var handles = [_]abi.Handle{ c0.handle(), c1.handle() };
+            const slot_ids = [_]u32{ 0, 1 };
+            const positions = [_]u32{ @intCast(p0.len), @intCast(p1.len) };
+            var out: abi.ForwardOut = .{};
+            const v = pack.table.forward(pack.model, &.{
+                .mode = .batched_rows,
+                .logits = .last_row,
+                .rows = 1,
+                .tokens = .of(&next_toks),
+                .slots = .of(&slot_ids),
+                .positions = .of(&positions),
+                .caches = .of(&handles),
+                .cache_ops = &test_cache.ops,
+            }, &out);
+            try testing.expect(v.isOk());
+            if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
+            const got = try conformance.consumeF32(a, out.logits);
+            defer a.free(got);
+            try expectRows(got[0..VOCAB], want0);
+            try expectRows(got[VOCAB .. 2 * VOCAB], want1);
+        }
+    }
+}
+
+// Bar: a draft round's open verify + commit under LoopCD (hidden and logits, where logits adds reference coda cache
+// entries) leaves every cache entry (main + ref coda) identical to forwarding the kept rows directly.
+test "inkling2 loopcd: verified block commit preserves main and reference coda caches" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const run_mod = @import("../../sdk/bases/run.zig");
+    for ([_][]const u8{
+        "{\"loopcd\":{\"mode\":\"hidden\",\"omega\":0.4,\"ref_pass\":1}}",
+        "{\"loopcd\":{\"mode\":\"logits\",\"omega\":0.4,\"ref_pass\":1}}",
+    }) |spec| {
+        var s = try Setup.initWith(a, true, spec);
+        defer s.deinit(a);
+        const m: *plugin.Loaded = @ptrCast(@alignCast(s.pack.model));
+        const n_entries = s.pack.parsed.shell.num_hidden_layers;
+        const split = 9;
+        const width = 5;
+        const kept = 3;
+
+        var serial = try test_cache.TestCache.init(a, n_entries);
+        defer serial.deinit();
+        a.free(try step(a, &s.pack, &serial, prompt[0..split], 0, .last_row));
+        a.free(try step(a, &s.pack, &serial, prompt[split .. split + kept], split, .last_row));
+        const want = try step(a, &s.pack, &serial, prompt[split + kept .. split + kept + 1], split + kept, .last_row);
+        defer a.free(want);
+
+        var cache = try test_cache.TestCache.init(a, n_entries);
+        defer cache.deinit();
+        a.free(try step(a, &s.pack, &cache, prompt[0..split], 0, .last_row));
+        var g = ops.Graph.init(a, m.base.s);
+        defer g.deinit();
+        const opens = try a.alloc(kernels.Open, n_entries);
+        defer a.free(opens);
+        @memset(opens, .{ .g = &g });
+        var sp: plugin.Spec = .{ .visits = &.{}, .keep = 4 };
+        defer {
+            m.base.weights.spec = null;
+            for ([_]mlx.mlx_array{ sp.ring, sp.held }) |x| if (x.ctx != null) {
+                _ = mlx.mlx_array_free(x);
+            };
+        }
+        m.base.weights.spec = &sp;
+        sp.opens = opens;
+        a.free(try step(a, &s.pack, &cache, prompt[split .. split + width], split, .all_rows));
+        sp.opens = null;
+        try testing.expectEqual(@as(u64, split), test_cache.ops.len(cache.handle(), 0));
+        try testing.expectEqual(@as(u64, split), test_cache.ops.len(cache.handle(), n_entries - 1));
+        var h = [_]abi.Handle{cache.handle()};
+        const pos = [_]u32{split};
+        const r: run_mod.Run = .{ .mode = .verify, .rows = @intCast(kept), .positions = &pos, .caches = &h, .cache_ops = &test_cache.ops };
+        var c = r.ctx(&g, &m.base.shared);
+        try kernels.commitPaths(&c, &m.base.weights.body.cfg, opens, &.{&[_]u32{ 0, 1, 2 }});
+        try testing.expectEqual(@as(u64, split + kept), test_cache.ops.len(cache.handle(), n_entries - 1));
+        const got = try step(a, &s.pack, &cache, prompt[split + kept .. split + kept + 1], split + kept, .last_row);
+        defer a.free(got);
+        try testing.expect(parity.qwen4CompareRows(got, want, 1, VOCAB).min_cos > 0.999);
+    }
+}
+
+// Bar: quantized in-place attention (`relsplit_nax.metal` on NAX, `relsplit_lanes.metal` elsewhere, `BITS = 4|8`) over real
+// strided `KVCache` affine triples matches the dense read (`BITS = 0`) of the same kernel family on dequantized K/V across sliding and global layers, direct (1 split) and
+// multi-split, `own` verify and non-open (`own == null`), `TREE=1`, and multi-slot (1..3 lanes, exercising 2-lane
+// chunking); returns null when `packed_reads == false`.
+test "inkling2 kernels: quantized split read matches dense over strided 4-bit and 8-bit KVCache" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const nax = @import("../../mlx/device.zig").naxAvailable();
+    const KVCache = @import("../../engines/mlx/kv/cache.zig").KVCache;
+    const KVQuantConfig = @import("../../engines/mlx/cache/kv_quant.zig").KVQuantConfig;
+    const cache_ops = @import("../../engines/mlx/kv/cache_ops.zig");
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    const saved = fx_stream;
+    fx_stream = s;
+    defer fx_stream = saved;
+
+    const heads: c_int = 24;
+    const kv_heads: c_int = 8;
+    const hd: c_int = 128;
+    const d_rel: c_int = 16;
+    const r_ext: c_int = 1024;
+    var cfg = std.mem.zeroes(plugin.config.Config);
+    cfg.hidden_size = 2304;
+    cfg.num_attention_heads = @intCast(heads);
+    cfg.num_key_value_heads = @intCast(kv_heads);
+    cfg.head_dim = @intCast(hd);
+    cfg.d_rel = @intCast(d_rel);
+    cfg.sliding_window = 1024;
+    cfg.log_n_floor = 256;
+    cfg.log_alpha = 0.2;
+
+    const par16 = [16]i32{ -1, 0, 0, 1, 1, 2, 2, 3, 4, 4, 5, 6, 7, 8, 10, 12 };
+    var meta16: [32]i32 = undefined;
+    for (0..16) |r| {
+        if (r == 0) {
+            meta16[0] = 0;
+            meta16[1] = 1;
+        } else {
+            const p: usize = @intCast(par16[r]);
+            meta16[r * 2 + 0] = meta16[p * 2 + 0] + 1;
+            meta16[r * 2 + 1] = meta16[p * 2 + 1] | (@as(i32, 1) << @intCast(r));
+        }
+    }
+
+    var seed: u64 = 96000;
+    const dt: ops.Dtype = .bfloat16;
+    for ([_]u8{ 8, 4 }) |bits| {
+        // 1. Single-slot verify: sliding & global, DIRECT=1 (cached=24) & multi-split (cached=1200), TREE=0 & TREE=1, rows=2/8/16.
+        for ([_]bool{ false, true }) |global| for ([_]c_int{ 2, 8, 16 }) |rows| for ([_]c_int{ 24, 1200 }) |cached| for ([_]bool{ false, true }) |tree| {
+            if (tree and rows == 8) continue;
+            var g = ops.Graph.init(a, s);
+            defer g.deinit();
+            seed += 25;
+            var L: layers.Layer = undefined;
+            L.global = global;
+            L.rel_proj = try randomRow(&g, a, seed, &.{ d_rel, r_ext }, 0.3, dt);
+            L.rel_proj_t = .{};
+
+            var kvc = try KVCache.initWithConfig(a, 1, KVQuantConfig.affine(bits));
+            defer kvc.deinit();
+            var slot: cache_ops.Slot = .{ .kv = &kvc, .packed_reads = true };
+            const raw_k = try randomRow(&g, a, seed + 1, &.{ 1, kv_heads, cached, hd }, 0.6, dt);
+            const raw_v = try randomRow(&g, a, seed + 2, &.{ 1, kv_heads, cached, hd }, 1.0, dt);
+            var app_view: abi.KvView = .{};
+            try testing.expect(cache_ops.ops.append(slot.handle(), 0, .{ .ctx = raw_k.ctx }, .{ .ctx = raw_v.ctx }, 0, .{ .ctx = s.ctx }, &app_view).isOk());
+            defer cache_ops.ops.release(&app_view);
+
+            const q = try randomRow(&g, a, seed + 3, &.{ 1, rows, heads, hd }, 0.6, dt);
+            const rel_st = try randomRow(&g, a, seed + 4, &.{ 1, rows, heads, d_rel }, 0.5, dt);
+            const sinks = try randomRow(&g, a, seed + 5, &.{ 1, rows, heads }, 1.0, dt);
+            const kb = try randomRow(&g, a, seed + 6, &.{ 1, kv_heads, rows, hd }, 0.6, dt);
+            const vb = try randomRow(&g, a, seed + 7, &.{ 1, kv_heads, rows, hd }, 1.0, dt);
+            const gate = try g.sigmoid(try randomRow(&g, a, seed + 8, &.{rows * heads * hd}, 2.0, .float32));
+            const tmeta: ?ops.Array = if (tree) try g.fromSlice(i32, meta16[0 .. @as(usize, @intCast(rows)) * 2], &.{ rows, 2 }) else null;
+
+            const dk: ops.Array = .{ .ctx = app_view.k.ctx };
+            const dv: ops.Array = .{ .ctx = app_view.v.ctx };
+            const want = (if (nax)
+                try kernels.splitReadNaxLanesTree(&g, &L, &cfg, q, rel_st, sinks, &.{dk}, &.{dv}, .{ kb, vb }, &.{cached}, gate, rows, tmeta)
+            else
+                try kernels.splitReadLanesM4(&g, &L, &cfg, q, rel_st, sinks, &.{dk}, &.{dv}, .{ kb, vb }, &.{cached}, gate, rows, tmeta)) orelse return error.TestUnexpectedResult;
+            const before = kernels.split_nax_quant_calls;
+            const got = (try kernels.splitReadNaxQuantLanesTree(&g, &L, &cfg, q, rel_st, sinks, &.{app_view}, .{ kb, vb }, &.{cached}, gate, rows, tmeta)) orelse return error.TestUnexpectedResult;
+            try testing.expect(kernels.split_nax_quant_calls > before);
+            try expectClose(got, want, 2e-2, "relsplit_nax_q single");
+
+            // packed_reads == false must decline.
+            var dense_req = app_view;
+            dense_req.packed_reads = false;
+            try testing.expect((try kernels.splitReadNaxQuantLanesTree(&g, &L, &cfg, q, rel_st, sinks, &.{dense_req}, .{ kb, vb }, &.{cached}, gate, rows, tmeta)) == null);
+        };
+
+        // 2. Non-open (`own == null`, rows=8) and multi-slot (n=3, exercising 2-lane chunking with mixed lengths).
+        for ([_]bool{ false, true }) |global| {
+            var g = ops.Graph.init(a, s);
+            defer g.deinit();
+            seed += 50;
+            var L: layers.Layer = undefined;
+            L.global = global;
+            L.rel_proj = try randomRow(&g, a, seed, &.{ d_rel, r_ext }, 0.3, dt);
+            L.rel_proj_t = .{};
+
+            const lens = [_]c_int{ 40, 700, 1500 };
+            const rows: c_int = 8;
+            const total: c_int = rows * lens.len;
+            var kvcs: [lens.len]KVCache = undefined;
+            var slots: [lens.len]cache_ops.Slot = undefined;
+            var views: [lens.len]abi.KvView = undefined;
+            var dks: [lens.len]ops.Array = undefined;
+            var dvs: [lens.len]ops.Array = undefined;
+            var made: usize = 0;
+            defer for (0..made) |i| {
+                cache_ops.ops.release(&views[i]);
+                kvcs[i].deinit();
+            };
+            for (lens, 0..) |clen, i| {
+                kvcs[i] = try KVCache.initWithConfig(a, 1, KVQuantConfig.affine(bits));
+                slots[i] = .{ .kv = &kvcs[i], .packed_reads = true };
+                const rk = try randomRow(&g, a, seed + 10 + i * 2, &.{ 1, kv_heads, clen, hd }, 0.6, dt);
+                const rv = try randomRow(&g, a, seed + 11 + i * 2, &.{ 1, kv_heads, clen, hd }, 1.0, dt);
+                views[i] = .{};
+                try testing.expect(cache_ops.ops.append(slots[i].handle(), 0, .{ .ctx = rk.ctx }, .{ .ctx = rv.ctx }, 0, .{ .ctx = s.ctx }, &views[i]).isOk());
+                dks[i] = .{ .ctx = views[i].k.ctx };
+                dvs[i] = .{ .ctx = views[i].v.ctx };
+                made += 1;
+            }
+            const q = try randomRow(&g, a, seed + 20, &.{ 1, total, heads, hd }, 0.6, dt);
+            const rel_st = try randomRow(&g, a, seed + 21, &.{ 1, total, heads, d_rel }, 0.5, dt);
+            const sinks = try randomRow(&g, a, seed + 22, &.{ 1, total, heads }, 1.0, dt);
+            const kb = try randomRow(&g, a, seed + 23, &.{ 1, kv_heads, total, hd }, 0.6, dt);
+            const vb = try randomRow(&g, a, seed + 24, &.{ 1, kv_heads, total, hd }, 1.0, dt);
+            const gate = try g.sigmoid(try randomRow(&g, a, seed + 25, &.{total * heads * hd}, 2.0, .float32));
+
+            const want_m = (if (nax)
+                try kernels.splitReadNaxLanesTree(&g, &L, &cfg, q, rel_st, sinks, &dks, &dvs, .{ kb, vb }, &lens, gate, rows, null)
+            else
+                try kernels.splitReadLanesM4(&g, &L, &cfg, q, rel_st, sinks, &dks, &dvs, .{ kb, vb }, &lens, gate, rows, null)) orelse return error.TestUnexpectedResult;
+            const got_m = (try kernels.splitReadNaxQuantLanesTree(&g, &L, &cfg, q, rel_st, sinks, &views, .{ kb, vb }, &lens, gate, rows, null)) orelse return error.TestUnexpectedResult;
+            try expectClose(got_m, want_m, 2e-2, "relsplit_nax_q multi-slot");
+
+            // Non-open (`own == null`) on slot 1 (700 keys, last 8 rows): NAX only, elsewhere the read declines.
+            if (!nax) {
+                try testing.expect((try kernels.splitReadNaxQuantLanesTree(&g, &L, &cfg, q, rel_st, sinks, views[1..2], null, &.{lens[1] - rows}, gate, rows, null)) == null);
+                continue;
+            }
+            const q1 = try g.sliceAxis(q, 1, 0, rows);
+            const rel1 = try g.sliceAxis(rel_st, 1, 0, rows);
+            const sk1 = try g.sliceAxis(sinks, 1, 0, rows);
+            const gt1 = try g.sliceAxis(gate, 0, 0, rows * heads * hd);
+            const want_no = (try kernels.splitReadNax(&g, &L, &cfg, q1, rel1, sk1, dks[1], dvs[1], null, lens[1] - rows, gt1)) orelse return error.TestUnexpectedResult;
+            const got_no = (try kernels.splitReadNaxQuantLanesTree(&g, &L, &cfg, q1, rel1, sk1, &.{views[1]}, null, &.{lens[1] - rows}, gt1, rows, null)) orelse return error.TestUnexpectedResult;
+            try expectClose(got_no, want_no, 2e-2, "relsplit_nax_q own=null");
+        }
     }
 }
