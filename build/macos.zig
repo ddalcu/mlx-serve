@@ -84,6 +84,7 @@ pub const Graph = struct {
                 .optimize = optimize,
             }),
             .embedded = .init(b, target, optimize),
+            .c_modules = .init(b, target, optimize),
         };
         const strip = b.option(bool, "strip", "Omit debug info and Zig symbols from mlx-serve and its main test binary");
         const exe_mod = shared.engineModule(b, target, optimize, host, "src/main.zig");
@@ -123,6 +124,7 @@ const Shared = struct {
     mlx_stamp: *std.Build.Module,
     ds4_metal_sources: *std.Build.Module,
     embedded: libs.Embedded,
+    c_modules: libs.CModules,
 
     fn engineModule(s: Shared, b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, host: config.Host, root: []const u8) *std.Build.Module {
         const mod = b.createModule(.{
@@ -137,9 +139,9 @@ const Shared = struct {
                 .{ .name = "mlx_steel_sources", .module = s.embedded.mlx_steel_sources },
                 .{ .name = "opencode2_plugin", .module = s.embedded.opencode2_plugin },
                 .{ .name = "agent_skills", .module = s.embedded.agent_skills },
-                .{ .name = "jinja_c", .module = libs.addCHeaderModule(b, b.path("lib/jinja_cpp/jinja_wrapper.h"), b.path("lib/jinja_cpp"), target, optimize, "") },
-                .{ .name = "stb", .module = libs.addCHeaderModule(b, b.path("lib/stb_image.h"), b.path("lib"), target, optimize, "") },
-                .{ .name = "webp", .module = libs.addCHeaderModule(b, .{ .cwd_relative = b.fmt("{s}/include/webp/decode.h", .{host.brew_prefix}) }, .{ .cwd_relative = b.fmt("{s}/include", .{host.brew_prefix}) }, target, optimize, "") },
+                .{ .name = "jinja_c", .module = s.c_modules.jinja_c },
+                .{ .name = "stb", .module = s.c_modules.stb },
+                .{ .name = "webp", .module = s.c_modules.webp },
             },
         });
 

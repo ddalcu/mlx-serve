@@ -41,32 +41,21 @@ pub const Embedded = struct {
     }
 };
 
-/// Translates a single C header into an importable module (`@import("name")`
-/// at the call site) via `addTranslateC`, replacing an inline `@cImport` —
-/// removed as a language builtin in 0.17.0-dev.
-pub fn addCHeaderModule(
-    b: *std.Build,
-    header_path: std.Build.LazyPath,
-    include_dir: std.Build.LazyPath,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-    ios_sdk: []const u8,
-) *std.Build.Module {
-    const translate = b.addTranslateC(.{
-        .root_source_file = header_path,
-        .target = target,
-        .optimize = optimize,
-    });
-    translate.addIncludePath(include_dir);
-    // iOS cross-compile: addTranslateC (0.17's @cImport replacement) does NOT
-    // inherit the parent module's SDK include search the way inline @cImport
-    // used to, so a header that pulls in <stdio.h>/<inttypes.h> can't find the
-    // Apple libc and translation fails. Wire the SDK's system include here.
-    // Host builds pass "" (their toolchain resolves the system headers).
-    if (ios_sdk.len > 0)
-        translate.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{ios_sdk}) });
-    return translate.createModule();
-}
+/// Static C extern modules (`@import("jinja_c")`, `@import("stb")`, `@import("webp")`),
+/// avoiding `addTranslateC` invocations on every graph.
+pub const CModules = struct {
+    jinja_c: *std.Build.Module,
+    stb: *std.Build.Module,
+    webp: *std.Build.Module,
+
+    pub fn init(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) CModules {
+        return .{
+            .jinja_c = b.createModule(.{ .root_source_file = b.path("src/ffi/jinja_c.zig"), .target = target, .optimize = optimize }),
+            .stb = b.createModule(.{ .root_source_file = b.path("src/ffi/stb.zig"), .target = target, .optimize = optimize }),
+            .webp = b.createModule(.{ .root_source_file = b.path("src/ffi/webp.zig"), .target = target, .optimize = optimize }),
+        };
+    }
+};
 
 pub fn addDs4Sources(b: *std.Build, module: *std.Build.Module) void {
     // Match ds4's Makefile flags (lib/ds4/Makefile lines 10–11). We drop
