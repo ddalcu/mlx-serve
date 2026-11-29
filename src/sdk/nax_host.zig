@@ -14,6 +14,9 @@ pub const steel = @import("mlx_steel_sources");
 /// The lane GEMM's host state (its int8 prefill's owners).
 pub const lane_int8_owners = @import("blocks/qmm/lane_qmm_state.zig").int8_owners_shared;
 
+/// The row attention whose row cap and tree the lane attention shares.
+pub const row_attn = @import("blocks/attention/row_attn.zig");
+
 /// The randomized Hadamard transform (the int8 Prism prefill's rotation test reference).
 pub const rht = @import("quant/hadamard/rht.zig");
 

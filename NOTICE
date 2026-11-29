@@ -662,7 +662,7 @@ Ported into mlx-serve:
     matmul of `lane_qmm.py` and the 5/6/8-bit group widening of `lane_widen.py`.
   - `src/sdk/blocks/gdn/decode.zig`: the draft-tree GDN launch layout of `stream_gdn.py`.
   - `src/engines/mlx/generate.zig`: the backed context-copy rounds of the DFlash proposer.
-  - `src/sdk/blocks/attention/lane_attn.zig`: the lane/stream attention of `lane_attention.py` and
+  - TurboNAX's `src/attention/lane_attn.zig`: the lane/stream attention of `lane_attention.py` and
     `stream_attention.py`.
   - `src/engines/mlx/sampling/keyed_sample.zig`: the keyed Gumbel-max GPU sampler of
     `gpu_sampling.py` (Metal source reproduced unchanged).

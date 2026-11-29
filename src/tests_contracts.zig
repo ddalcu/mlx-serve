@@ -111,7 +111,7 @@ test {
     _ = @import("sdk/blocks/qmm/rowqmv.zig");
     _ = @import("sdk/blocks/qmm/simd_qmm.zig");
     _ = @import("sdk/blocks/qmm/lane_qmm_test.zig");
-    _ = @import("sdk/blocks/attention/lane_attn.zig");
+    _ = @import("sdk/blocks/attention/lane_attn_test.zig");
     _ = @import("sdk/blocks/norms/add_norm.zig");
     _ = @import("sdk/blocks/moe/moe_fp4.zig");
     _ = @import("sdk/quant/exl3/sushi_pack.zig");

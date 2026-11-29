@@ -3,7 +3,7 @@
 
 const mlx = @import("../../../mlx/ffi.zig");
 const rowqmv = @import("../../../sdk/blocks/qmm/rowqmv.zig");
-const lane_attn = @import("../../../sdk/blocks/attention/lane_attn.zig");
+const lane_attn = @import("turbonax").lane_attn;
 const row_attn = @import("../../../sdk/blocks/attention/row_attn.zig");
 const log = @import("../../../sdk/util/log.zig");
 const decode_fused = @import("../../../sdk/blocks/gdn/decode_fused.zig");

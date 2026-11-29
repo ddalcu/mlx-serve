@@ -13,7 +13,7 @@ const lane_qmm = @import("turbonax").lane_qmm;
 const simd_qmm = @import("../../blocks/qmm/simd_qmm.zig");
 const sdpa = @import("../../blocks/attention/sdpa.zig");
 const row_attn = @import("../../blocks/attention/row_attn.zig");
-const lane_attn = @import("../../blocks/attention/lane_attn.zig");
+const lane_attn = @import("turbonax").lane_attn;
 const FUSED_ROWS_MAX_M = @import("../../blocks/linear/fused_rows.zig").FUSED_ROWS_MAX_M;
 const naxAvailable = @import("../../../mlx/device.zig").naxAvailable;
 
