@@ -59,8 +59,9 @@ pub fn int8Header() ![:0]const u8 {
 }
 var int8_header: ?[:0]const u8 = null;
 
-/// Owners whose tiled weights take the int8 prefill.
-var int8_owners: std.AutoHashMapUnmanaged(usize, void) = .{};
+/// Owners whose tiled weights take the int8 prefill. Shared: the engine keys the SSD cache root on it
+/// (`int8Armed`), and under `-Dunits` the plugin that arms it is another unit.
+pub const int8_owners_shared = @import("../../util/shared.zig").Shared(std.AutoHashMapUnmanaged(usize, void), "lane_qmm_int8_owners", .{});
 
 /// Test seam: prompt-width calls the int8 prefill served.
 pub var int8_prefill_engaged: u64 = 0;
@@ -69,7 +70,13 @@ var int8_declined_logged = false;
 
 /// Turns the int8 prefill on or off for `owner`'s tiled weights.
 pub fn setInt8Prefill(owner: usize, on: bool) void {
-    if (on) int8_owners.put(std.heap.c_allocator, owner, {}) catch {} else _ = int8_owners.remove(owner);
+    const o = int8_owners_shared.get();
+    if (on) o.put(std.heap.c_allocator, owner, {}) catch {} else _ = o.remove(owner);
+}
+
+/// Whether `owner`'s tiled weights read prompts through the int8 prefill.
+pub fn int8Armed(owner: usize) bool {
+    return int8_owners_shared.get().contains(owner);
 }
 
 /// MLX's steel NAX headers in include order, their own includes and
@@ -162,7 +169,7 @@ fn shapeReleased(key: TiledKey) void {
 /// are, and another model rebuilds its own on the next read. That model's
 /// tiled weights stay registered.
 pub fn release(owner: usize) void {
-    _ = int8_owners.remove(owner);
+    _ = int8_owners_shared.get().remove(owner);
     var it = packed_scales.valueIterator();
     while (it.next()) |e| {
         _ = mlx.mlx_array_free(e.src_a);
@@ -519,7 +526,7 @@ fn int8Prefill(t: Tiled, rows: c_int, x: mlx.mlx_array, xs: []const c_int, n: c_
     int8_prefill_engaged += 1;
     if (!int8_logged) {
         int8_logged = true;
-        log.info("[lane] int8 prefill engaged: {d}-bit tiled weights, prompt rows quantized to int8 per 64-group (LOSSY)\n", .{t.bits});
+        log.info("[lane] int8 prefill engaged: {d}-bit weights tiled for the bound DFlash drafter, prompt rows quantized to int8 per 64-group (LOSSY; `int8_prefill: false` turns it off)\n", .{t.bits});
     }
     return y;
 }
@@ -538,7 +545,7 @@ pub fn tiledQmm(x: mlx.mlx_array, w: mlx.mlx_array, s: mlx.mlx_stream) !?mlx.mlx
     for (xs[0 .. xs.len - 1]) |d| rows *= d;
     const coop = t.nt == 64;
     const lane = rows <= MAX_ROWS and @rem(t.r0, t.nt) == 0 and (!coop or coopFor(n));
-    if (!lane and rows > MAX_ROWS and int8_owners.contains(t.owner)) {
+    if (!lane and rows > MAX_ROWS and int8Armed(t.owner)) {
         if (try int8Prefill(t, rows, x, xs, n, k, s)) |y| return y;
     }
     const key: KernelKey = if (lane)

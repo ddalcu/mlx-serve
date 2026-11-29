@@ -4400,6 +4400,13 @@ pub fn modelFingerprintWithLayout(
     return std.fmt.allocPrint(allocator, "{x:0>16}", .{h.final()});
 }
 
+/// The layout namespace of a load whose prompts went through the LOSSY int8 prefill (`lane_qmm.int8Armed`): its K/V
+/// and recurrent state are not the fp prefill's, so it gets a root of its own beside `base`.
+pub fn int8PrefillNamespace(buf: []u8, base: ?[]const u8, int8: bool) ?[]const u8 {
+    if (!int8) return base;
+    return std.fmt.bufPrint(buf, "{s}{s}int8-prefill-v1", .{ base orelse "", if (base != null) "+" else "" }) catch base;
+}
+
 /// Default persistence root: `~/.mlx-serve/kv-cache`.
 pub fn defaultBaseDir(allocator: std.mem.Allocator) ![]u8 {
     const home = std.mem.span(env.get(.HOME) orelse return error.NoHome);
@@ -6660,6 +6667,33 @@ test "modelFingerprint: the Nemotron-H NoPE layout gets its own SSD root" {
     defer testing.allocator.free(fp_qwen);
     try testing.expect(!std.mem.eql(u8, old, fp_nemo));
     try testing.expectEqualStrings(old, fp_qwen);
+}
+
+// Bar: a load whose prompts went through the int8 prefill never shares a root with the fp prefill's, with or
+// without another layout marker, and int8 off keeps the root it had.
+test "modelFingerprint: an int8 prefill gets its own SSD root" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+    try tmp.dir.createDirPath(io, "m");
+    try tmp.dir.writeFile(io, .{ .sub_path = "m/config.json", .data = "{}" });
+    const dir = try std.fmt.allocPrint(testing.allocator, "{s}/m", .{base});
+    defer testing.allocator.free(dir);
+
+    var fps: [4][]u8 = undefined;
+    var n: usize = 0;
+    defer for (fps[0..n]) |f| testing.allocator.free(f);
+    for ([_]?[]const u8{ null, "scaled-rope-v1" }) |layout| for ([_]bool{ false, true }) |int8| {
+        var nb: [64]u8 = undefined;
+        fps[n] = try modelFingerprintWithLayout(testing.allocator, io, dir, int8PrefillNamespace(&nb, layout, int8));
+        n += 1;
+    };
+    const old = try modelFingerprint(testing.allocator, io, dir);
+    defer testing.allocator.free(old);
+    try testing.expectEqualStrings(old, fps[0]);
+    for (fps, 0..) |a, i| for (fps[i + 1 ..]) |b| try testing.expect(!std.mem.eql(u8, a, b));
 }
 
 /// A qwen4_exp pack with three GatedDeltaNet layers (Hv 2 over Dk = Dv = 4, conv 3 x 16) and one attention layer.
