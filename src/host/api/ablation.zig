@@ -66,13 +66,10 @@ pub fn launch(gpa: std.mem.Allocator, io: std.Io, profiles_dir: ?[]const u8, key
     errdefer set.deinit();
     set.key_digest = readKey(set.arena.allocator(), key_file.?) catch |e| {
         log.err("[ablation] key file {s} refused: {s}\n", .{ key_file.?, switch (e) {
-            error.NotRegular => "not a regular file",
-            error.NotOwner => "not owned by the server's user",
-            error.GroupOrOtherAccess => "mode must be 0600 (no group or other access)",
             error.TooShort => "the key must be at least 32 bytes",
-            error.TooLong => "the file is larger than 4095 bytes",
-            error.Unreadable, error.OutOfMemory => "unreadable",
             error.Unsupported => "directional ablation needs a POSIX host",
+            // The remaining arms are the shared reader's, handled above except TooShort.
+            else => keyfile.reason(@errorCast(e)),
         } });
         return error.AblationKeyFileRefused;
     };

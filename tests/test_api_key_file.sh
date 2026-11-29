@@ -86,6 +86,7 @@ trap cleanup EXIT
 
 echo "-- refusals (no server boots)"
 refuses "missing file" --api-key-file "$WORK/nope"
+refuses "empty path" --api-key-file ""
 refuses "empty file" --api-key-file "$EMPTYFILE"
 refuses "group/world-readable file" --api-key-file "$PERMISSIVE"
 refuses "--api-key + --api-key-file conflict" --api-key other --api-key-file "$KEYFILE"

@@ -1317,15 +1317,12 @@ pub fn main(init: std.process.Init) !void {
     // stops the launch, it never falls back to an open server. The error
     // names the path and the reason, never the key itself.
     if (api_key_file) |path| {
+        if (path.len == 0) {
+            log.err("--api-key-file refused: the path is empty\n", .{});
+            std.process.exit(1);
+        }
         const key = keyfile.readTrimmedKey(allocator, path) catch |e| {
-            log.err("--api-key-file {s} refused: {s}\n", .{ path, switch (e) {
-                error.NotRegular => "not a regular file (a symlink is not followed)",
-                error.NotOwner => "not owned by the server's user",
-                error.GroupOrOtherAccess => "mode must be 0600 (no group or other access)",
-                error.TooLong => "the file is larger than 4095 bytes",
-                error.Unreadable, error.OutOfMemory => "unreadable",
-                error.Unsupported => "API key files need a POSIX host",
-            } });
+            log.err("--api-key-file {s} refused: {s}\n", .{ path, keyfile.reason(e) });
             std.process.exit(1);
         };
         if (key.len == 0) {

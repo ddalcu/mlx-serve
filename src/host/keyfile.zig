@@ -27,6 +27,18 @@ pub fn readTrimmedKey(a: std.mem.Allocator, path: []const u8) KeyError![]u8 {
     return if (builtin.os.tag == .windows) error.Unsupported else readTrimmedKeyPosix(a, path);
 }
 
+/// One human-readable line per error, shared by every caller of the reader so the wordings cannot drift apart.
+pub fn reason(e: KeyError) []const u8 {
+    return switch (e) {
+        error.NotRegular => "not a regular file (a symlink is not followed)",
+        error.NotOwner => "not owned by the server's user",
+        error.GroupOrOtherAccess => "mode must be 0600 (no group or other access)",
+        error.TooLong => "the file is larger than 4095 bytes",
+        error.Unreadable, error.OutOfMemory => "unreadable",
+        error.Unsupported => "key files need a POSIX host",
+    };
+}
+
 fn readTrimmedKeyPosix(a: std.mem.Allocator, path: []const u8) KeyError![]u8 {
     const path_z = a.dupeSentinel(u8, path, 0) catch return error.OutOfMemory;
     defer a.free(path_z);
