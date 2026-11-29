@@ -12,17 +12,26 @@ const std = @import("std");
 /// (`zig build test` is Debug and ran 6 crashed tests without it).
 pub const stb_write_flags: []const []const u8 = &.{ "-O2", "-fno-sanitize=undefined" };
 
-/// stb_image (JPEG/PNG decode) + stb_image_write (PNG encode), xatlas UV unwrapping + FQMS decimation (MIT, vendored)
-/// with C shims for the Hunyuan3D texture paint stage (lib/{xatlas,fqms}, src/sdk/mesh/uvwrap.zig): portable C/C++.
-pub fn addVendoredSources(b: *std.Build, mod: *std.Build.Module) void {
+/// stb_image (JPEG/PNG decode) + stb_image_write (PNG encode): portable C.
+pub fn addImageVendorSources(b: *std.Build, mod: *std.Build.Module) void {
     mod.addCSourceFile(.{ .file = b.path("lib/stb_image_impl.c"), .flags = &.{"-O2"} });
     mod.addCSourceFile(.{ .file = b.path("lib/stb_image_write_impl.c"), .flags = stb_write_flags });
     mod.addIncludePath(b.path("lib"));
+}
+
+/// xatlas UV unwrapping + FQMS decimation (MIT, vendored) with C shims for Hunyuan3D texture paint (`src/sdk/mesh/uvwrap.zig`).
+pub fn addMeshVendorSources(b: *std.Build, mod: *std.Build.Module) void {
     mod.addCSourceFile(.{ .file = b.path("lib/xatlas/xatlas.cpp"), .flags = &.{ "-std=c++17", "-O2", "-DNDEBUG" } });
     mod.addCSourceFile(.{ .file = b.path("lib/xatlas/xatlas_shim.cpp"), .flags = &.{ "-std=c++17", "-O2", "-DNDEBUG" } });
     mod.addIncludePath(b.path("lib/xatlas"));
     mod.addCSourceFile(.{ .file = b.path("lib/fqms/fqms_shim.cpp"), .flags = &.{ "-std=c++17", "-O2", "-DNDEBUG" } });
     mod.addIncludePath(b.path("lib/fqms"));
+}
+
+/// stb_image + stb_image_write + xatlas + FQMS.
+pub fn addVendoredSources(b: *std.Build, mod: *std.Build.Module) void {
+    addImageVendorSources(b, mod);
+    addMeshVendorSources(b, mod);
 }
 
 /// The embedded files the engine imports by name on every platform: MLX's steel NAX tile headers, the opencode2

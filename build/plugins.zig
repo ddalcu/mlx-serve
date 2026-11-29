@@ -9,6 +9,7 @@ const configs_dir = "src/fixtures/model-configs";
 const registry_path = "src/plugins/registry.zig";
 const registry_full_path = "src/plugins/registry_full.zig";
 const registry_test_core_path = "src/plugins/registry_test_core.zig";
+const registry_test_core_llama_path = "src/plugins/registry_test_core_llama.zig";
 const registry_test_media_path = "src/plugins/registry_test_media.zig";
 const registry_test_stubs_path = "src/plugins/registry_test_stubs.zig";
 
@@ -52,12 +53,14 @@ pub fn generate(b: *std.Build, units: bool) []const []const u8 {
     const full = renderFull(a, split.plugins, split.templates, jsons.items) catch @panic("OOM");
     const facade = renderFacade(a, units, split.plugins, in_config, jsons.items) catch @panic("OOM");
     const test_core = renderTestCore(a, split.plugins, is_media, split.templates) catch @panic("OOM");
+    const test_core_llama = renderTestCoreLlama(a, split.plugins, is_media) catch @panic("OOM");
     const test_media = renderTestMedia(a, split.plugins, is_media) catch @panic("OOM");
     const test_stubs = renderTestStubs(a, split.plugins, is_media) catch @panic("OOM");
     for ([_][2][]const u8{
         .{ registry_full_path, full },
         .{ registry_path, facade },
         .{ registry_test_core_path, test_core },
+        .{ registry_test_core_llama_path, test_core_llama },
         .{ registry_test_media_path, test_media },
         .{ registry_test_stubs_path, test_stubs },
     }) |w| {
@@ -451,6 +454,31 @@ fn renderTestMedia(a: std.mem.Allocator, plugins: []const []const u8, is_media: 
     return out.items;
 }
 
+/// `registry_test_core_llama.zig`: exports `llama` for host tests that load its tiny fixture (`dflash`, `lilicorr`,
+/// `lm_head`, `suppress_cjk`) and config-only stubs for every other plugin so `test-core` links `registry.entries`
+/// without compiling the remaining 57 plugins.
+fn renderTestCoreLlama(a: std.mem.Allocator, plugins: []const []const u8, is_media: []const bool) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, header);
+    try out.appendSlice(a, "const plugins = [_]type{\n");
+    for (plugins) |n| if (std.mem.eql(u8, n, "llama")) try out.print(a, "    @import(\"{s}/plugin.zig\"),\n", .{n});
+    try out.appendSlice(a, "};\nconst media_stubs = [_]type{\n");
+    for (plugins, is_media) |n, m| if (m and !std.mem.eql(u8, n, "llama")) try out.print(a, "    @import(\"{s}/config.zig\"),\n", .{n});
+    try out.appendSlice(a, "};\nconst model_stubs = [_]type{\n");
+    for (plugins, is_media) |n, m| if (!m and !std.mem.eql(u8, n, "llama")) try out.print(a, "    @import(\"{s}/config.zig\"),\n", .{n});
+    try out.appendSlice(a,
+        \\};
+        \\
+        \\comptime {
+        \\    sdk.exportAll(&plugins);
+        \\    sdk.exportMediaConfigStubs(&media_stubs);
+        \\    sdk.exportModelConfigStubs(&model_stubs);
+        \\}
+        \\
+    );
+    return out.items;
+}
+
 /// `registry_test_stubs.zig`: every plugin exported as a config-only table so `test-contracts` resolves
 /// `registry.entries` without compiling any plugin body.
 fn renderTestStubs(a: std.mem.Allocator, plugins: []const []const u8, is_media: []const bool) ![]u8 {
@@ -675,4 +703,13 @@ test "build plugins: split test registries partition every plugin without overla
     try testing.expect(std.mem.indexOf(u8, med, "@import(\"clef/plugin.zig\")") == null);
     try testing.expect(std.mem.indexOf(u8, med, "@import(\"qwen3/config.zig\")") != null);
     try testing.expect(std.mem.indexOf(u8, med, "@import(\"clef/config.zig\")") != null);
+    // Core-llama compiles llama alone and stubs every other plugin.
+    const cl_names = [_][]const u8{ "clef", "llama", "qwen3" };
+    const cl_media = [_]bool{ true, false, false };
+    const cl = try renderTestCoreLlama(a, &cl_names, &cl_media);
+    try testing.expect(std.mem.indexOf(u8, cl, "@import(\"llama/plugin.zig\")") != null);
+    try testing.expect(std.mem.indexOf(u8, cl, "@import(\"llama/config.zig\")") == null);
+    try testing.expect(std.mem.indexOf(u8, cl, "@import(\"qwen3/plugin.zig\")") == null);
+    try testing.expect(std.mem.indexOf(u8, cl, "@import(\"qwen3/config.zig\")") != null);
+    try testing.expect(std.mem.indexOf(u8, cl, "@import(\"clef/config.zig\")") != null);
 }
