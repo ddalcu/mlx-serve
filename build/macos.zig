@@ -49,31 +49,24 @@ pub const Graph = struct {
         const ds4_commit = b.option([]const u8, "ds4-commit", "Pinned ds4 submodule short commit") orelse config.readDs4Commit(b) orelse "unknown";
         const llama_tag = b.option([]const u8, "llama-tag", "llama.cpp release tag (bNNNN)") orelse config.readLlamaTag(b) orelse "unknown";
 
-        const build_options = b.addOptions();
-        build_options.addOption([]const u8, "version", version);
-        build_options.addOption(bool, "mas", mas);
-        build_options.addOption([]const u8, "mlx_c_version", mlx_c_version);
-        build_options.addOption([]const u8, "ds4_commit", ds4_commit);
-        build_options.addOption([]const u8, "llama_tag", llama_tag);
         const git_sha = b.option([]const u8, "git-sha", "Engine build id for the round-cost table: a release sha stands for the executable bytes, which are then not hashed; the MLX dylib and metallib fingerprints are always mixed in") orelse "";
-        build_options.addOption([]const u8, "git_sha", git_sha);
-        // false for the macOS exe/tests; the iOS static-lib step (`zig build ios-lib`)
-        // builds its own options with ios=true so the engine swaps the embedded
-        // ds4 + llama.cpp engines for no-op stubs (iOS serves MLX safetensors only).
-        build_options.addOption(bool, "ios", false);
-        build_options.addOption(bool, "units", units);
-        // True when the embedded engines (ds4, libllama) are actually linked:
-        // macOS (Metal) and Linux (CUDA) exe = yes; the iOS static lib = no, and the
-        // host leaves their tables out (`src/host/engines/served.zig`). Read this
-        // option, NOT `ios` — `ios` keeps its own meaning (low-mem policy, sandboxing).
-        build_options.addOption(bool, "ds4_engine", true);
-        build_options.addOption(bool, "llama_engine", true);
-        // The corpus replay and benchmark tests run tens of seconds in Debug (#639), so
-        // `zig build test` skips them and `zig build test -Dslow-tests` runs them.
-        build_options.addOption(bool, "slow_tests", b.option(bool, "slow-tests", "Also run the slow corpus-replay and benchmark tests") orelse false);
+        const slow_tests = b.option(bool, "slow-tests", "Also run the slow corpus-replay and benchmark tests") orelse false;
+        const opt_inputs: BuildOptionInputs = .{
+            .version = version,
+            .mas = mas,
+            .mlx_c_version = mlx_c_version,
+            .ds4_commit = ds4_commit,
+            .llama_tag = llama_tag,
+            .git_sha = git_sha,
+            .units = units,
+            .slow_tests = slow_tests,
+        };
+        const build_options = addBuildOptions(b, opt_inputs, true, true);
+        const build_options_mlx = addBuildOptions(b, opt_inputs, false, false);
 
         const shared: Shared = .{
             .build_options = build_options,
+            .build_options_mlx = build_options_mlx,
             .mlx_stamp = config.mlxStampModule(b, "lib/mlx/.version"),
             // ds4 Metal kernel sources embedded via @embedFile and exposed as a
             // named module so src/engines/ds4/bridge.zig can import them with `@import("ds4_metal_sources")`
@@ -84,14 +77,15 @@ pub const Graph = struct {
                 .optimize = optimize,
             }),
             .embedded = .init(b, target, optimize),
+            .c_modules = .init(b, target, optimize),
         };
         const strip = b.option(bool, "strip", "Omit debug info and Zig symbols from mlx-serve and its main test binary");
-        const exe_mod = shared.engineModule(b, target, optimize, host, "src/main.zig");
-        const test_mod = shared.engineModule(b, target, optimize, host, "src/tests.zig");
-        const test_core_mod = shared.engineModule(b, target, optimize, host, "src/tests_core.zig");
-        const test_llm_mod = shared.engineModule(b, target, optimize, host, "src/tests_llm.zig");
-        const test_media_mod = shared.engineModule(b, target, optimize, host, "src/tests_media.zig");
-        const test_contracts_mod = shared.engineModule(b, target, optimize, host, "src/tests_contracts.zig");
+        const exe_mod = shared.engineModule(b, target, optimize, host, "src/main.zig", .{});
+        const test_mod = shared.engineModule(b, target, optimize, host, "src/tests.zig", .{});
+        const test_core_mod = shared.engineModule(b, target, optimize, host, "src/tests_core.zig", .{ .mesh = false });
+        const test_llm_mod = shared.engineModule(b, target, optimize, host, "src/tests_llm.zig", .{ .ds4 = false, .llama = false, .mesh = false });
+        const test_media_mod = shared.engineModule(b, target, optimize, host, "src/tests_media.zig", .{ .ds4 = false, .llama = false, .ane = false });
+        const test_contracts_mod = shared.engineModule(b, target, optimize, host, "src/tests_contracts.zig", .{ .ds4 = false, .llama = false, .ane = false, .mesh = false });
         // CI and release strip mlx-serve because ReleaseFast debug info can exceed the macOS runner's 7 GB.
         // Tests keep Zig frames in failure traces unless the caller opts into stripping.
         exe_mod.strip = strip;
@@ -117,29 +111,68 @@ pub const Graph = struct {
     }
 };
 
+const BuildOptionInputs = struct {
+    version: []const u8,
+    mas: bool,
+    mlx_c_version: []const u8,
+    ds4_commit: []const u8,
+    llama_tag: []const u8,
+    git_sha: []const u8,
+    units: bool,
+    slow_tests: bool,
+};
+
+fn addBuildOptions(b: *std.Build, in: BuildOptionInputs, ds4_engine: bool, llama_engine: bool) *std.Build.Step.Options {
+    const opts = b.addOptions();
+    opts.addOption([]const u8, "version", in.version);
+    opts.addOption(bool, "mas", in.mas);
+    opts.addOption([]const u8, "mlx_c_version", in.mlx_c_version);
+    opts.addOption([]const u8, "ds4_commit", in.ds4_commit);
+    opts.addOption([]const u8, "llama_tag", in.llama_tag);
+    opts.addOption([]const u8, "git_sha", in.git_sha);
+    opts.addOption(bool, "ios", false);
+    opts.addOption(bool, "units", in.units);
+    // True when the embedded engines (ds4, libllama) are actually linked; host leaves their tables out when false.
+    opts.addOption(bool, "ds4_engine", ds4_engine);
+    opts.addOption(bool, "llama_engine", llama_engine);
+    opts.addOption(bool, "slow_tests", in.slow_tests);
+    return opts;
+}
+
+/// Optional native C/ObjC library groups linked into an engine/test module.
+const ModuleDeps = struct {
+    ds4: bool = true,
+    llama: bool = true,
+    ane: bool = true,
+    mesh: bool = true,
+};
+
 /// What the server's and the unit tests' modules import alike.
 const Shared = struct {
     build_options: *std.Build.Step.Options,
+    build_options_mlx: *std.Build.Step.Options,
     mlx_stamp: *std.Build.Module,
     ds4_metal_sources: *std.Build.Module,
     embedded: libs.Embedded,
+    c_modules: libs.CModules,
 
-    fn engineModule(s: Shared, b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, host: config.Host, root: []const u8) *std.Build.Module {
+    fn engineModule(s: Shared, b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, host: config.Host, root: []const u8, deps: ModuleDeps) *std.Build.Module {
+        const opts = if (deps.ds4 and deps.llama) s.build_options else s.build_options_mlx;
         const mod = b.createModule(.{
             .root_source_file = b.path(root),
             .target = target,
             .optimize = optimize,
             .link_libcpp = true,
             .imports = &.{
-                .{ .name = "build_options", .module = s.build_options.createModule() },
+                .{ .name = "build_options", .module = opts.createModule() },
                 .{ .name = "mlx_stamp", .module = s.mlx_stamp },
                 .{ .name = "ds4_metal_sources", .module = s.ds4_metal_sources },
                 .{ .name = "mlx_steel_sources", .module = s.embedded.mlx_steel_sources },
                 .{ .name = "opencode2_plugin", .module = s.embedded.opencode2_plugin },
                 .{ .name = "agent_skills", .module = s.embedded.agent_skills },
-                .{ .name = "jinja_c", .module = libs.addCHeaderModule(b, b.path("lib/jinja_cpp/jinja_wrapper.h"), b.path("lib/jinja_cpp"), target, optimize, "") },
-                .{ .name = "stb", .module = libs.addCHeaderModule(b, b.path("lib/stb_image.h"), b.path("lib"), target, optimize, "") },
-                .{ .name = "webp", .module = libs.addCHeaderModule(b, .{ .cwd_relative = b.fmt("{s}/include/webp/decode.h", .{host.brew_prefix}) }, .{ .cwd_relative = b.fmt("{s}/include", .{host.brew_prefix}) }, target, optimize, "") },
+                .{ .name = "jinja_c", .module = s.c_modules.jinja_c },
+                .{ .name = "stb", .module = s.c_modules.stb },
+                .{ .name = "webp", .module = s.c_modules.webp },
             },
         });
 
@@ -148,25 +181,28 @@ const Shared = struct {
         // Rebuild with: cd lib/jinja_cpp && for f in jinja_wrapper caps lexer parser runtime jinja_string value; do clang++ -std=c++17 -O2 -DNDEBUG -I . -c $f.cpp -o obj/$f.o; done && ar rcs libjinja.a obj/*.o
         mod.addObjectFile(b.path("lib/jinja_cpp/libjinja.a"));
         mod.addIncludePath(b.path("lib/jinja_cpp"));
-        libs.addVendoredSources(b, mod);
+        libs.addImageVendorSources(b, mod);
+        if (deps.mesh) libs.addMeshVendorSources(b, mod);
 
         // ds4 inference engine for DSV4-Flash (Metal backend, macOS only). See
         // `lib/ds4/` submodule pinned at 9139e2a and `src/engines/ds4/bridge.zig`. Kernel
         // sources are embedded via `lib/ds4_metal_sources.zig` and extracted at
         // runtime to ~/.mlx-serve/ds4-metal/<hash>/.
-        libs.addDs4Sources(b, mod);
-        mod.addIncludePath(b.path("lib/ds4"));
+        if (deps.ds4) {
+            libs.addDs4Sources(b, mod);
+            mod.addIncludePath(b.path("lib/ds4"));
+        }
 
         // ANE prefill-MLP offload (perf-plan-aug-17 P5): objc bridge to the
         // private AppleNeuralEngine framework (dlopen'd at runtime — the probe
         // returns unavailable on machines/OSes without it) + the per-layer MLP
         // MIL program builder. See lib/ane/ + src/sdk/ane/offload.zig; provenance in NOTICE.
-        libs.addAneSources(b, mod);
+        if (deps.ane) libs.addAneSources(b, mod) else mod.addCSourceFile(.{ .file = b.path("src/ane_stub.c"), .flags = &.{"-O2"} });
 
         // llama.cpp libllama for generic GGUF models (Metal backend, macOS only).
         // Staged by `scripts/fetch-llama.sh` into lib/llama/ (a single self-contained
         // dylib + headers extracted from the pinned XCFramework). See src/engines/llama/bridge.zig.
-        libs.addLlamaLib(b, mod);
+        if (deps.llama) libs.addLlamaLib(b, mod);
         _ = libs.addExl3Module(b, mod, target, optimize);
         libs.addStreamSources(b, mod, std.mem.startsWith(u8, root, "src/tests"));
 
@@ -293,7 +329,7 @@ pub fn addUnitTests(g: *const Graph, plugin_names: []const []const u8) Tests {
     // tests' own variables (MLX_SERVE_TAPE_RECORD, *_TEST_MODEL) would stay frozen at the last reconfigure.
     b.graph.poisonCache();
 
-    const host_step = if (g.units) b.step("test-core-media", "Run core, media, kit, build and lint tests") else test_step;
+    const host_step = if (g.units) b.step("test-core-llm", "Run core, LLM, kit, build and lint tests") else test_step;
     const test_runs: []*std.Build.Step.Run = if (!g.units) blk: {
         const unit_tests = b.addTest(.{
             .root_module = g.test_mod,
@@ -340,20 +376,20 @@ pub fn addUnitTests(g: *const Graph, plugin_names: []const []const u8) Tests {
         const llm_step = b.step("test-llm", "Run LLM model plugin proof, served and conformance tests");
         const media_step = b.step("test-media", "Run media/3D/audio/image plugin unit tests");
         const contracts_step = b.step("test-contracts", "Run kernel contract and SDK block/quant/weight unit tests");
-        const llm_contracts_step = b.step("test-llm-contracts", "Run LLM plugin and kernel contract unit tests");
-        const llm_shards: u32 = if (test_filter != null) 1 else @min(shards, if (shards <= 4) @as(u32, 2) else 3);
+        const media_contracts_step = b.step("test-media-contracts", "Run media and kernel contract unit tests");
+        const llm_shards: u32 = if (test_filter != null) 1 else @min(shards, 3);
         const media_shards: u32 = if (test_filter != null or shards <= 4) 1 else @min(shards, 2);
-        const contract_shards: u32 = if (test_filter != null or shards <= 4) 1 else @min(shards, 5);
+        const contract_shards: u32 = if (test_filter != null) 1 else @min(shards, if (shards <= 4) @as(u32, 2) else 5);
         const core_runs = addShardedRuns(b, core_bin, core_step, "core", media_csv, shards, test_filter != null, qwen_preprocess_fixture);
         _ = addShardedRuns(b, llm_bin, llm_step, "llm", media_csv, llm_shards, test_filter != null, null);
         _ = addShardedRuns(b, media_bin, media_step, "media", media_csv, media_shards, test_filter != null, null);
         _ = addShardedRuns(b, contracts_bin, contracts_step, "contracts", media_csv, contract_shards, test_filter != null, null);
         host_step.dependOn(core_step);
-        host_step.dependOn(media_step);
-        llm_contracts_step.dependOn(llm_step);
-        llm_contracts_step.dependOn(contracts_step);
+        host_step.dependOn(llm_step);
+        media_contracts_step.dependOn(media_step);
+        media_contracts_step.dependOn(contracts_step);
         test_step.dependOn(host_step);
-        test_step.dependOn(llm_contracts_step);
+        test_step.dependOn(media_contracts_step);
         break :blk core_runs;
     };
 
