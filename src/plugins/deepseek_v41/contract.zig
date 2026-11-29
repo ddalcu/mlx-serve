@@ -2224,7 +2224,7 @@ const GateGemm = struct {
     }
 };
 
-// ── MLX_SERVE_DSV41_PF_IDX_PASS: the indexer's head weights over a pass (kernels/idx_wproj.metal) ──
+// ── MLX_SERVE_DSV41_PF_IDX_PASS: the indexer's head weights over a pass (TurboNAX's gemm_n32.metal) ──
 
 /// x [rows, 5120] . W [32, 5120]^T in f32, bf16 out: the model's shape compiled in (any rows), 16 partial sums of
 /// 320 products added as a tree, so an f32 sum in another order than MLX's split GEMM.
@@ -2237,6 +2237,7 @@ const IdxWproj = struct {
         g.out(&.{ ci(s.rows), ci(s.n) }, act);
         g.dtype("T", act);
         g.dtype("OT", act);
+        g.int("KD", ci(s.k));
         return g;
     }
 
@@ -4869,7 +4870,7 @@ const expand_norm_into_l = launch("dsv41_hc_expand_norm_into", &.{ "y", "res", "
 const gate_gemm_l = metal.Launch{ .name = "tnx_mlx_gemm_nt", .inputs = &.{ "a", "b" }, .outputs = &.{"y"}, .source = ggemm.body, .header = ggemm.header, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 const markov_step_l = launch("dsv41_markov_step", &.{ "lg", "emb", "mh", "t1", "pin" }, &.{ "pout", "row" }, markov.step_source, markov.header, 4 * (2 * 8 + 1), 1024, false);
 const markov_final_l = launch("dsv41_markov_final", &.{ "parts", "t1", "hout", "emb", "cw" }, &.{ "toks", "conf" }, markov.final_source, markov.header, 4 * (3 * 16 + 1), 1024, false);
-const idx_wproj_l = metal.Launch{ .name = "dsv41_idx_wproj", .inputs = &.{ "x", "w" }, .outputs = &.{"y"}, .source = v41.IDX_WPROJ_SOURCE, .header = v41.IDX_WPROJ_HEADER, .tg_bytes = 4 * 8 * 16 * 32, .offline = false, .min_gen = 17 };
+const idx_wproj_l = metal.Launch{ .name = "tnx_gemm_n32", .inputs = &.{ "x", "w" }, .outputs = &.{"y"}, .source = v41.IDX_WPROJ_SOURCE, .header = v41.IDX_WPROJ_HEADER, .tg_bytes = 4 * 8 * 16 * 32, .offline = false, .min_gen = 17 };
 const flash_l = metal.Launch{ .name = "dsv41_attn_flash", .inputs = &v41.GatherAttn.FLASH_INS, .outputs = &.{"o"}, .source = fa.source, .header = @import("decode/attn.zig").HEADER, .tg_bytes = 4 * 2 * 128 + 4 * 2 * 4 * 4 * 16 + 2 * 4 * 8 * 256, .offline = false, .min_gen = 17 };
 const flash_trim_l = metal.Launch{ .name = "dsv41_attn_flash_trim", .inputs = flash_l.inputs, .outputs = flash_l.outputs, .source = fa.source, .header = fa.header_trim, .tg_bytes = flash_l.tg_bytes, .offline = false, .min_gen = 17 };
 const flash_psum_l = metal.Launch{ .name = "dsv41_attn_flash_psum", .inputs = flash_l.inputs, .outputs = flash_l.outputs, .source = fa.source, .header = fa.header_psum, .tg_bytes = flash_l.tg_bytes, .offline = false, .min_gen = 17 };

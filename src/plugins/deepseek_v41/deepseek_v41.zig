@@ -5195,37 +5195,23 @@ var comp_pass_logged = std.atomic.Value(bool).init(false);
 pub var comp_pass_count = std.atomic.Value(usize).init(0);
 pub var comp_pass_plant = false;
 
-/// MLX_SERVE_DSV41_PF_IDX_PASS: the indexer's head weights `x . l^T` over a whole pass on kernels/idx_wproj.metal
-/// (the model's 32 heads and 5,120 hidden compiled in), null where it does not serve (another shape or dtype, a
-/// quantized or outside linear, decode widths, no GPU or NAX).
+/// MLX_SERVE_DSV41_PF_IDX_PASS: the indexer's head weights `x . l^T` over a whole pass on TurboNAX's 32-column GEMM
+/// (`turbonax.narrow.gemmN32`, the model's 32 heads; 5,120 hidden), null where it does not serve (another shape or
+/// dtype, a quantized or outside linear, decode widths, no GPU or NAX).
 pub fn idxHeadWeights(sc: *Scope, l: *const Lin, x: A) !?A {
     if (l.ext != null or l.s.ctx != null or !mlx.streamIsGpu(sc.s) or !device.naxAvailable()) return null;
     if (mlx.mlx_array_dtype(l.w) != .bfloat16 or mlx.mlx_array_dtype(x) != .bfloat16) return null;
     const ws = mlx.getShape(l.w);
     const xs = mlx.getShape(x);
     if (ws.len != 2 or ws[0] != idx_wproj_n or ws[1] != idx_wproj_k or xs.len != 2 or xs[1] != idx_wproj_k or xs[0] <= region_rows) return null;
-    if (idx_wproj_kernel == null) idx_wproj_kernel = try buildKernel("dsv41_idx_wproj", &.{ "x", "w" }, &.{"y"}, IDX_WPROJ_SOURCE, IDX_WPROJ_HEADER);
-    const L: usize = @intCast(xs[0]);
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), idx_wproj_n }, 2, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 256, ci((L + 15) / 16), 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "OT", .bfloat16));
-    const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, l.w }, 2);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    var ov = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, idx_wproj_kernel.?, iv, cfg, sc.s));
-    var o = mlx.mlx_array_new();
-    return try sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
+    const y = (try tnx_narrow.gemmN32(x, l.w, .bfloat16, sc.s)) orelse return null;
+    return try sc.keep(y);
 }
-pub const IDX_WPROJ_SOURCE = kernelSource("plugins/deepseek_v41/kernels/idx_wproj.metal");
-pub const IDX_WPROJ_HEADER = @import("decode/attn.zig").HEADER;
+const tnx_narrow = @import("turbonax").narrow;
+pub const IDX_WPROJ_SOURCE = tnx_narrow.SOURCE;
+pub const IDX_WPROJ_HEADER = tnx_narrow.HEADER;
 pub const idx_wproj_n: c_int = 32;
 pub const idx_wproj_k: c_int = 5120;
-var idx_wproj_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var idx_pass_logged = std.atomic.Value(bool).init(false);
 /// `MLX_SERVE_DSV41_PF_IDX_PASS`'s layers served (its test's meter) and its planted bug (the queries' rope a row late).
 pub var idx_pass_count = std.atomic.Value(usize).init(0);

@@ -2884,7 +2884,7 @@ test "dsv41 wide tol: MLX_SERVE_DSV41_PF_IDX_PASS keeps a release-shape index la
     try testing.expect(n >= 1 and ok and same[0] and same[1] and !planted);
 }
 
-test "dsv41 wide tol: PF_IDX_PASS's head weights (kernels/idx_wproj.metal) are no farther from float64 than MLX's GEMM per 256-row span (the served call) in l2 and max over every output, 32 heads x 5,120, bf16 out, 257 to 17,639 rows; a weight row moved fails" {
+test "dsv41 wide tol: PF_IDX_PASS's head weights (TurboNAX gemm_n32) are no farther from float64 than MLX's GEMM per 256-row span (the served call) in l2 and max over every output, 32 heads x 5,120, bf16 out, 257 to 17,639 rows; a weight row moved fails" {
     if (skip()) return error.SkipZigTest;
     mlx.installErrorHandler();
     var ok = true;
