@@ -165,6 +165,7 @@ pub fn loadInklingDspark(allocator: std.mem.Allocator, f: *const gguf.File, hp: 
     const taps: usize = ds.tap_count;
     const fuse = try allocator.alloc(f32, (ds.layers + 1) * taps);
     defer allocator.free(fuse);
+    var rows_seen: u32 = 0;
     var nb: [160]u8 = undefined;
     var it = f.tensors.iterator();
     while (it.next()) |e| {
@@ -181,6 +182,7 @@ pub fn loadInklingDspark(allocator: std.mem.Allocator, f: *const gguf.File, hp: 
         if (ink.Dspark.ctxMixRow(key, ds.layers)) |row| {
             if (v.len != taps) return error.BadShape;
             for (v, fuse[row * taps ..][0..taps]) |p, *x| x.* = @log(p);
+            rows_seen |= @as(u32, 1) << @intCast(row);
             continue;
         }
         if (std.mem.eql(u8, key, "mask_embd.weight")) {
@@ -213,6 +215,8 @@ pub fn loadInklingDspark(allocator: std.mem.Allocator, f: *const gguf.File, hp: 
             try putBf16(allocator, out, name, padded[0 .. if (t.n_dims == 1) vocab else vocab * cols], shape, s);
         }
     }
+    // Every draft layer's context mix and the Markov head's, or the drafter would read unwritten rows.
+    if (rows_seen != (@as(u32, 1) << @intCast(ds.layers + 1)) - 1) return error.MissingTensor;
     const fw = mlx.mlx_array_new_data(fuse.ptr, &[_]c_int{ @intCast(ds.layers + 1), @intCast(taps) }, 2, .float32);
     try put(allocator, out, "mtp.fuse_weight", fw);
 }
@@ -1413,6 +1417,17 @@ test "Inkling 2's DSpark file loads as the bundled drafter's tensors: fuse logit
         }
         map.deinit();
     }
+    _ = f.tensors.fetchSwapRemove("markov_ctx_mix.weight");
+    try std.testing.expectError(error.MissingTensor, loadInklingDspark(a, &f, hp, &map, s));
+    {
+        var it = map.iterator();
+        while (it.next()) |e| {
+            _ = mlx.mlx_array_free(e.value_ptr.*);
+            a.free(e.key_ptr.*);
+        }
+        map.clearRetainingCapacity();
+    }
+    try f.tensors.put(fa, "markov_ctx_mix.weight", .{ .dims = .{ 2, 1, 1, 1 }, .n_dims = 1, .ty = .f32, .data = std.mem.sliceAsBytes(&[_]f32{ 0.5, 0.5 }) });
     try loadInklingDspark(a, &f, hp, &map, s);
     try std.testing.expect(map.get("mtp.token_embd_norm.weight") == null and map.count() == 6);
     const Want = struct { []const u8, []const c_int, []const f32 };
