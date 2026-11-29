@@ -129,7 +129,7 @@ test {
     _ = @import("sdk/blocks/gdn/decode.zig");
     _ = @import("sdk/blocks/attention/row_attn.zig");
     _ = @import("sdk/blocks/qmm/qmv_nax2_test.zig");
-    _ = @import("sdk/blocks/moe/gather_qmm_nax.zig");
+    _ = @import("sdk/blocks/moe/turbonax_test.zig");
     _ = @import("sdk/blocks/qmm/qmm_int8_test.zig");
     _ = @import("sdk/blocks/dit/w8a8.zig");
     _ = @import("sdk/blocks/dit/int8_attn_test.zig");
