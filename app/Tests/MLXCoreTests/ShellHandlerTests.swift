@@ -22,6 +22,14 @@ final class ShellHandlerTests: XCTestCase {
         XCTAssertFalse(out.contains("timed out"), out)
     }
 
+    func testShortOutputCommandsNeverDropStdoutOnCleanExit() async throws {
+        let handler = ShellHandler(hostShellAllowed: true, sandboxEnabled: { false })
+        for i in 0..<25 {
+            let out = try await handler.execute(parameters: ["command": "echo burst-\(i)"], workingDirectory: nil)
+            XCTAssertTrue(out.contains("burst-\(i)"), "dropped stdout on iteration \(i): \(out)")
+        }
+    }
+
     func testTimeoutKillsHangingCommandQuickly() async throws {
         let start = Date()
         let out = try await ShellHandler(timeoutSeconds: 0.25, hostShellAllowed: true, sandboxEnabled: { false }).execute(parameters: ["command": "sleep 20"], workingDirectory: nil)
