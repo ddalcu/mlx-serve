@@ -5467,6 +5467,29 @@ fn normLaunch(a: std.mem.Allocator, dt: ops.Dtype) !void {
     try ops.evalMany(&.{(try kernels.norm(&g, &cfg, y, @splat(nw), 1, dt, null))[0]});
 }
 
+// Bar: a drafter's round counts toward the record's close and as a decode: a first launch after `starting(true)` is
+// counted built in decode, after `starting(false)` built in a prompt, and every start is one forward toward the close.
+test "inkling2 kernels: a round's start counts as a decode's forward for the pipeline record" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const path = "/tmp/inkling2-pipelines-round-proof.txt";
+    _ = std.c.unlink(path);
+    defer _ = std.c.unlink(path);
+    const saved = kernels.pipes;
+    defer kernels.pipes = saved;
+    kernels.pipes = .{};
+    _ = try kernels.pipelinesAtLoad(mlx.gpuStream(), path);
+    kernels.pipes.starting(false);
+    try normLaunch(a, .bfloat16);
+    try testing.expectEqual(@as(u64, 1), kernels.pipes.built_in_prompt);
+    kernels.pipes.starting(true);
+    try testing.expectEqual(@as(u32, 1), kernels.pipes.quiet);
+    try normLaunch(a, .float32);
+    try testing.expectEqual(@as(u64, 1), kernels.pipes.built_in_decode);
+    for (0..kernels.Pipes.quiet_forwards) |_| kernels.pipes.starting(true);
+    try testing.expect(!kernels.pipes.watching);
+}
+
 // Bar: with a record open, a kernel's launch repeated is kept once, and its launch at another dtype after the repeats is
 // still a first launch (a kernel's seen launches cut the lookup, never a new pipeline).
 test "inkling2 kernels: an open record keeps a kernel's new launch after repeats of an old one" {

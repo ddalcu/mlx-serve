@@ -507,24 +507,29 @@ pub const table = abi.ModelTable{
 
 fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const m: *Loaded = @ptrCast(@alignCast(mp));
+    // A drafter's round is a decode's forward to the pipeline record (`forward` sees none of its launches).
+    kernels.pipes.starting(true);
     round(m, f, out) catch |e| return .{ .code = .failed, .why = abi.Str.of(@errorName(e)) };
     return .ok;
 }
 
 fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
     const m: *Loaded = @ptrCast(@alignCast(mp));
+    kernels.pipes.starting(true);
     if (n == 0 or n > max_open) return .{ .code = .failed, .why = abi.Str.of("Inkling2TooManyOpen") };
     return stepGroup(m, fs[0..n], outs[0..n]) catch |e| .{ .code = .failed, .why = abi.Str.of(@errorName(e)) };
 }
 
 fn draftVerify(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const m: *Loaded = @ptrCast(@alignCast(mp));
+    kernels.pipes.starting(true);
     verifyGroup(m, solo(f), @as([*]abi.ForwardOut, @ptrCast(out))[0..1]) catch |e| return .{ .code = .failed, .why = abi.Str.of(@errorName(e)) };
     return .ok;
 }
 
 fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
     const m: *Loaded = @ptrCast(@alignCast(mp));
+    kernels.pipes.starting(true);
     if (n == 0 or n > max_open) return .{ .code = .failed, .why = abi.Str.of("Inkling2TooManyOpen") };
     verifyGroup(m, fs[0..n], outs[0..n]) catch |e| return .{ .code = .failed, .why = abi.Str.of(@errorName(e)) };
     return .ok;
@@ -1572,8 +1577,7 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     const m: *Loaded = @ptrCast(@alignCast(mp));
     kernels.setHost(m.host);
     // A pipeline first built while this forward is built is one built inside the measured window when not a prompt's.
-    kernels.pipes.in_decode = f.mode != .prefill;
-    kernels.pipes.forwardBuilt();
+    kernels.pipes.starting(f.mode != .prefill);
     if (f.slots.len == 1) {
         const slot = f.slots.slice()[0];
         const from: u32 = if (f.size >= @offsetOf(abi.Forward, "adopt_len") + @sizeOf(u64)) f.adopt_slot else 0;

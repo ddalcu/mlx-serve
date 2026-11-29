@@ -291,6 +291,13 @@ pub const Pipes = struct {
     /// The line that ends a complete record.
     pub const closed_mark = "#closed";
 
+    /// A forward or a drafter's round starts being built: `decode` = not a prompt's (its first launches are counted as
+    /// built in decode), and one more forward toward the record's close.
+    pub fn starting(p: *Pipes, decode: bool) void {
+        p.in_decode = decode;
+        p.forwardBuilt();
+    }
+
     /// One forward built: past `quiet_forwards` with no first launch the record closes.
     pub fn forwardBuilt(p: *Pipes) void {
         if (!p.watching) return;
