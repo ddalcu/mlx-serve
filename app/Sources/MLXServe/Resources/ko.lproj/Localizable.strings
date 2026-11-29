@@ -2507,3 +2507,4 @@
 "Adaptive (slower)" = "적응형(더 느림)";
 "Off (Default)" = "끔(기본값)";
 "Custom (kept)" = "사용자 지정(유지됨)";
+"A decision model an outside plugin serves. It is not a chat model: it answers typed questions about the state with calibrated probabilities." = "외부 플러그인이 제공하는 의사결정 모델입니다. 채팅 모델이 아니며, 상태에 대한 유형이 지정된 질문에 보정된 확률과 함께 답합니다.";

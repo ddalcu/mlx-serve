@@ -3097,3 +3097,4 @@
 "1.2x slower" = "慢 1.2 倍";
 "1.8x slower" = "慢 1.8 倍";
 "2.9x slower" = "慢 2.9 倍";
+"A decision model an outside plugin serves. It is not a chat model: it answers typed questions about the state with calibrated probabilities." = "由外部插件提供的决策模型。它不是聊天模型：它针对状态回答带类型的问题，并给出校准后的概率。";

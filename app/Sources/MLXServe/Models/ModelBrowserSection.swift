@@ -245,7 +245,7 @@ enum ModelBrowserUse {
     static func decisionModel(atPath path: String?, in models: [LocalModel]) -> LocalModel? {
         guard let path, !path.isEmpty else { return nil }
         let wanted = normalize(path)
-        return models.first { normalize($0.path) == wanted && isDecisionModelType($0.modelType) }
+        return models.first { normalize($0.path) == wanted && $0.isDecisionPack }
     }
 
     private static func normalize(_ path: String) -> String {
