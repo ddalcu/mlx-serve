@@ -14,10 +14,10 @@ struct ModelBrowserPane: View {
 
     @State private var localFilter = ""
 
-    /// Downloading *or* failed — both belong in the queue and both earn a badge.
+    /// Downloading, paused or failed — all belong in the queue and all earn a badge.
     private var activeDownloads: [(repoId: String, state: DownloadManager.DownloadState)] {
         downloads.downloads
-            .filter { $0.value.status == .downloading || $0.value.status == .failed }
+            .filter { [.downloading, .paused, .failed].contains($0.value.status) }
             .sorted { $0.key < $1.key }
             .map { (repoId: $0.key, state: $0.value) }
     }
@@ -1671,17 +1671,15 @@ private struct ModelBrowserRow: View {
                     .font(.app(.caption2).monospacedDigit())
                     .foregroundStyle(.secondary)
             }
-            Button {
-                // A bundle download's task is keyed by the BUNDLE id — a
-                // per-repo cancel would only wipe state, not stop the loop.
-                if let b = mediaBundle { downloads.cancelBundle(b) } else { downloads.cancel(model.id) }
-                appState.refreshModels()
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-            .help("Cancel download")
+            // A bundle download's task is keyed by the BUNDLE id — a per-repo
+            // pause or cancel would only touch state, not stop the loop.
+            TransferControls(paused: false,
+                             onPause: { if let b = mediaBundle { downloads.pauseBundle(b) } else { downloads.pause(model.id) } },
+                             onResume: {},
+                             onCancel: {
+                                 if let b = mediaBundle { downloads.cancelBundle(b) } else { downloads.cancel(model.id) }
+                                 appState.refreshModels()
+                             })
         }
     }
 
@@ -2236,16 +2234,29 @@ private struct LocalModelRow: View {
                         Text(verbatim: live.state.percentFormatted)
                             .font(.app(.caption).monospacedDigit())
                             .foregroundStyle(.secondary)
-                        Button { downloads.cancel(live.repoId) } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .font(.app(.callout))
-                        .help("Cancel download")
+                        TransferControls(paused: false,
+                                         onPause: { downloads.pause(live.repoId) },
+                                         onResume: {},
+                                         onCancel: { downloads.cancel(live.repoId) })
+                            .font(.app(.callout))
                     } else {
                         ProgressView().controlSize(.small)
                     }
+                } else if ModelRowActions.showsResume(model) {
+                    Button { downloads.resume(model) { appState.refreshModels() } } label: {
+                        Image(systemName: "arrow.clockwise.circle")
+                            .foregroundStyle(.tint)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.app(.callout))
+                    .help("Resume this download")
+                    Button { confirmDelete = true } label: {
+                        Image(systemName: "trash")
+                            .foregroundStyle(.red.opacity(0.7))
+                    }
+                    .buttonStyle(.plain)
+                    .font(.app(.callout))
+                    .help("Delete this broken folder")
                 } else if ModelRowActions.showsLock(model, unlocked: unlocked) {
                     // Locked, not read-only. This slot used to hold an `Image`
                     // of an external-drive/cloud glyph nobody could read, which
@@ -2343,7 +2354,14 @@ private struct LocalModelRow: View {
                 .font(.app(.body)) }
             Divider()
             if let live = ModelRowActions.transfer(for: model, in: downloads.downloads) {
+                Button { downloads.pause(live.repoId) } label: { Text("Pause Download")
+                    .font(.app(.body)) }
                 Button { downloads.cancel(live.repoId) } label: { Text("Cancel Download")
+                    .font(.app(.body)) }
+            } else if ModelRowActions.showsResume(model) {
+                Button { downloads.resume(model) { appState.refreshModels() } } label: { Text("Resume Download")
+                    .font(.app(.body)) }
+                Button(role: .destructive) { confirmDelete = true } label: { Text("Delete\u{2026}")
                     .font(.app(.body)) }
             } else if ModelRowActions.showsTrash(model, unlocked: unlocked) {
                 Button(role: .destructive) { confirmDelete = true } label: { Text("Delete\u{2026}")
@@ -2387,7 +2405,7 @@ private struct ActiveDownloadRow: View {
                     .font(.app(.callout).weight(.medium))
                     .lineLimit(1)
 
-                if state.status == .downloading, !state.statusText.isEmpty {
+                if state.status == .downloading || state.status == .paused, !state.statusText.isEmpty {
                     Text("[\(state.fileIndex)/\(state.fileCount)] \(state.statusText)")
                         .font(.app(.caption))
                         .foregroundStyle(.secondary)
@@ -2402,7 +2420,7 @@ private struct ActiveDownloadRow: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            if state.status == .downloading {
+            if state.status == .downloading || state.status == .paused {
                 HStack(spacing: 4) {
                     VStack(alignment: .trailing, spacing: 1) {
                         ProgressView(value: state.progress)
@@ -2411,17 +2429,15 @@ private struct ActiveDownloadRow: View {
                             .font(.app(.caption2).monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
-                    Button {
-                        downloads.cancel(repoId)
-                        appState.refreshModels()
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Cancel download")
+                    TransferControls(paused: state.status == .paused,
+                                     onPause: { downloads.pause(repoId) },
+                                     onResume: { downloads.retry(repoId: repoId) { appState.refreshModels() } },
+                                     onCancel: {
+                                         downloads.cancel(repoId)
+                                         appState.refreshModels()
+                                     })
                 }
-                .frame(width: 116, alignment: .trailing)
+                .frame(width: 136, alignment: .trailing)
             } else if state.status == .failed {
                 Button {
                     downloads.retry(repoId: repoId) { appState.refreshModels() }

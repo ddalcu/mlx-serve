@@ -31,6 +31,7 @@ pub fn load(allocator: std.mem.Allocator, f: *const gguf.File, out: *WeightMap, 
         try joinIndexer(allocator, out, layer, s);
         try quantizeGdnGates(allocator, out, layer, s);
     };
+    if (arch == .inkling2) try stackMsgQueries(allocator, out, arch.inkling2, s);
     if (mlx_layouts) switch (arch) {
         .qwen4exp => try narrowALog(out, ".linear_attn.A_log", s),
         .nemotron_h => try narrowALog(out, ".mixer.A_log", s),
@@ -42,15 +43,102 @@ pub fn load(allocator: std.mem.Allocator, f: *const gguf.File, out: *WeightMap, 
 fn loadTensor(allocator: std.mem.Allocator, f: *const gguf.File, key: []const u8, tensor: gguf.Tensor, mapped: arch_mod.Mapped, arch: Arch, hp: qwen35.Hparams, mlx_layouts: bool, out: *WeightMap, s: mlx.mlx_stream) !void {
     if (mapped.name.len == 0) return;
     var t = tensor;
+    var m = mapped;
     const uncached = try f.readUncached(allocator, key);
     defer if (uncached) |r| allocator.free(r.buf);
     if (uncached) |r| t.data = r.data;
+    const interleaved = if (m.transform == .interleave_gate_up) try interleaveGateUp(allocator, t) else null;
+    defer if (interleaved) |b| allocator.free(b);
+    if (interleaved) |b| {
+        t.data = b;
+        m.transform = .none;
+    }
+    if (t.ty == .nvfp4) {
+        if (!try loadNvfp4(allocator, t, m, out)) return error.UnsupportedTensor;
+        return;
+    }
+    return loadMapped(allocator, t, m, arch, hp, mlx_layouts, out, s);
+}
+
+fn loadMapped(allocator: std.mem.Allocator, t: gguf.Tensor, mapped: arch_mod.Mapped, arch: Arch, hp: qwen35.Hparams, mlx_layouts: bool, out: *WeightMap, s: mlx.mlx_stream) !void {
     if (t.ty.isQuantized()) {
         if (mlx_layouts and arch.loadsMlx(mapped.name, t.ty) and try (if (t.ty == .mxfp4) loadMxfp4(allocator, t, mapped, out) else loadAffine(allocator, t, mapped, hp, out))) return;
         try loadQuantized(allocator, t, mapped, hp, out, s);
     } else {
         try put(allocator, out, mapped.name, try loadFloat(allocator, t, mapped.transform, hp, s));
     }
+}
+
+/// An expert bank `[experts, 2M, in]` (whole rows of any type) with its gate rows then up rows, interleaved back to
+/// gate 0, up 0, gate 1, up 1, ... as Inkling 2's `gate_up_proj` holds them. Caller frees.
+fn interleaveGateUp(allocator: std.mem.Allocator, t: gguf.Tensor) ![]align(4) u8 {
+    if (t.n_dims != 3) return error.BadShape;
+    const rows: usize = @intCast(t.dims[1]);
+    const experts: usize = @intCast(t.dims[2]);
+    if (rows % 2 != 0) return error.BadShape;
+    const rb = t.data.len / experts / rows;
+    const half = rows / 2;
+    const out = try allocator.alignedAlloc(u8, .@"4", t.data.len);
+    for (0..experts) |e| for (0..half) |j| for (0..2) |k| {
+        @memcpy(out[(e * rows + 2 * j + k) * rb ..][0..rb], t.data[(e * rows + k * half + j) * rb ..][0..rb]);
+    };
+    return out;
+}
+
+/// Inkling 2's per-core-layer message queries `[4, hidden]`, stacked into the one `[core, 4, hidden]` it reads.
+fn stackMsgQueries(allocator: std.mem.Allocator, out: *WeightMap, hp: arch_mod.inkling2.Hparams, s: mlx.mlx_stream) !void {
+    const parts = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(parts);
+    for (hp.core_start..hp.core_end) |li| {
+        var nb: [160]u8 = undefined;
+        const kv = out.fetchRemove(arch_mod.inkling2.layerMsgQuery(&nb, li)) orelse return error.UnsupportedTensor;
+        defer allocator.free(kv.key);
+        defer _ = mlx.mlx_array_free(kv.value);
+        _ = mlx.mlx_vector_array_append_value(parts, kv.value);
+    }
+    var stacked = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_stack_axis(&stacked, parts, 0, s));
+    try mlx.check(mlx.mlx_array_eval(stacked));
+    try put(allocator, out, arch_mod.inkling2.stacked_msg_query, stacked);
+}
+
+/// ggml NVFP4 (64 E2M1 codes in four sub-blocks of 16, each with a UE4M3 scale; byte j of a sub-block holds code j
+/// low and code j + 8 high) as MLX's nvfp4: codes in order, 8 to a u32, one E4M3 scale byte per 16. ggml decodes its
+/// codes doubled against half the scale, the same product; its scale 0x7F (NaN in E4M3) decodes 0. A scale byte
+/// past 0x7F (ggml's quantizer never writes one) has no E4M3 code at half its value and is refused.
+fn loadNvfp4(allocator: std.mem.Allocator, t: gguf.Tensor, mapped: arch_mod.Mapped, out: *WeightMap) !bool {
+    if (mapped.transform != .none or !arch_mod.nvfp4Loads(mapped, t.n_dims)) return false;
+    const in: usize = @intCast(t.dims[0]);
+    const n_blocks: usize = @intCast(t.elems() / 64);
+    const w = try allocator.alloc(u32, n_blocks * 8);
+    defer allocator.free(w);
+    const sc = try allocator.alloc(u8, n_blocks * 4);
+    defer allocator.free(sc);
+    const codes = std.mem.sliceAsBytes(w);
+    for (0..n_blocks) |b| {
+        const blk = t.data[b * 36 ..][0..36];
+        for (0..4) |sb| {
+            const d = blk[sb];
+            if (d > 0x7F) return error.UnsupportedTensor;
+            sc[b * 4 + sb] = if (d == 0x7F) 0 else d;
+            const q = blk[4 + sb * 8 ..][0..8];
+            const dst = codes[b * 32 + sb * 8 ..][0..8];
+            for (0..4) |k| {
+                dst[k] = (q[2 * k] & 0xF) | (q[2 * k + 1] & 0xF) << 4;
+                dst[4 + k] = q[2 * k] >> 4 | (q[2 * k + 1] >> 4) << 4;
+            }
+        }
+    }
+    var shape: [3]c_int = undefined;
+    const nd: usize = t.n_dims;
+    for (0..nd) |i| shape[i] = @intCast(t.dims[nd - 1 - i]);
+    shape[nd - 1] = @intCast(in / 8);
+    try put(allocator, out, mapped.name, mlx.mlx_array_new_data(w.ptr, &shape, @intCast(nd), .uint32));
+    shape[nd - 1] = @intCast(in / 16);
+    var nb: [160]u8 = undefined;
+    const base = mapped.name[0 .. mapped.name.len - "weight".len];
+    try put(allocator, out, std.fmt.bufPrint(&nb, "{s}scales", .{base}) catch return error.NameTooLong, mlx.mlx_array_new_data(sc.ptr, &shape, @intCast(nd), .uint8));
+    return true;
 }
 
 /// A DeepSeek-V4.1 set's DSpark stage bundle (`dspark-*.gguf`, arch/deepseek41.zig `mapDsparkTensor`) into `out`
@@ -65,6 +153,113 @@ pub fn loadDspark(allocator: std.mem.Allocator, f: *const gguf.File, hp: arch_mo
         const mapped = arch_mod.deepseek41.mapDsparkTensor(&name_buf, e.key_ptr.*, ds) orelse return error.UnsupportedTensor;
         try loadTensor(allocator, f, e.key_ptr.*, e.value_ptr.*, mapped, arch, arch.gdn(), mlx_layouts, out, s);
     }
+}
+
+/// An Inkling 2 set's DSpark drafter (`dspark-*.gguf`, arch/inkling2.zig `Dspark`) into `out` under `mtp.`, dense bf16
+/// as mlx-lm's `mtp.safetensors` holds it (the drafter quantizes its own): the context-mix rows back to the logits
+/// `fuse_weight` the drafter softmaxes, one mask row, and the Markov tables padded to the trunk's head rows (the fold
+/// kernels stride by them; a padded column is never sampled).
+pub fn loadInklingDspark(allocator: std.mem.Allocator, f: *const gguf.File, hp: arch_mod.inkling2.Hparams, out: *WeightMap, s: mlx.mlx_stream) !void {
+    const ink = arch_mod.inkling2;
+    const ds = try ink.Dspark.read(f, hp);
+    const taps: usize = ds.tap_count;
+    const fuse = try allocator.alloc(f32, (ds.layers + 1) * taps);
+    defer allocator.free(fuse);
+    var rows_seen: u32 = 0;
+    var nb: [160]u8 = undefined;
+    var it = f.tensors.iterator();
+    while (it.next()) |e| {
+        const key = e.key_ptr.*;
+        // The trunk's own embed_norm, copied for llama.cpp's standalone drafter.
+        if (std.mem.eql(u8, key, "token_embd_norm.weight")) continue;
+        var t = e.value_ptr.*;
+        const uncached = try f.readUncached(allocator, key);
+        defer if (uncached) |r| allocator.free(r.buf);
+        if (uncached) |r| t.data = r.data;
+        const v = try floatValues(allocator, t);
+        defer allocator.free(v);
+        const cols: usize = @intCast(t.dims[0]);
+        if (ink.Dspark.ctxMixRow(key, ds.layers)) |row| {
+            if (v.len != taps) return error.BadShape;
+            for (v, fuse[row * taps ..][0..taps]) |p, *x| x.* = @log(p);
+            rows_seen |= @as(u32, 1) << @intCast(row);
+            continue;
+        }
+        if (std.mem.eql(u8, key, "mask_embd.weight")) {
+            try putBf16(allocator, out, "mtp.mask_embed", v[0..cols], &.{@intCast(cols)}, s);
+            continue;
+        }
+        const name = ink.mapDsparkTensor(&nb, key, ds.layers) orelse return error.UnsupportedTensor;
+        const markov = std.mem.indexOf(u8, name, "markov_w1") != null or std.mem.indexOf(u8, name, ".fold.") != null;
+        if (!markov) {
+            var shape: [3]c_int = undefined;
+            for (0..t.n_dims) |i| shape[i] = @intCast(t.dims[t.n_dims - 1 - i]);
+            try putBf16(allocator, out, name, v, shape[0..t.n_dims], s);
+            continue;
+        }
+        const rows = v.len / cols;
+        if (rows > hp.vocab) return error.BadShape;
+        const vocab: usize = hp.vocab;
+        const padded = try allocator.alloc(f32, vocab * cols);
+        defer allocator.free(padded);
+        @memset(padded, 0);
+        if (std.mem.endsWith(u8, name, "fold.weight")) {
+            // `[vocab, rank]` as the drafter's `[rank, vocab]`.
+            for (0..rows) |r| for (0..cols) |c| {
+                padded[c * vocab + r] = v[r * cols + c];
+            };
+            try putBf16(allocator, out, name, padded, &.{ @intCast(cols), @intCast(vocab) }, s);
+        } else {
+            @memcpy(padded[0..v.len], v);
+            const shape: []const c_int = if (t.n_dims == 1) &.{@intCast(vocab)} else &.{ @intCast(vocab), @intCast(cols) };
+            try putBf16(allocator, out, name, padded[0 .. if (t.n_dims == 1) vocab else vocab * cols], shape, s);
+        }
+    }
+    // Every draft layer's context mix and the Markov head's, or the drafter would read unwritten rows.
+    if (rows_seen != (@as(u32, 1) << @intCast(ds.layers + 1)) - 1) return error.MissingTensor;
+    const fw = mlx.mlx_array_new_data(fuse.ptr, &[_]c_int{ @intCast(ds.layers + 1), @intCast(taps) }, 2, .float32);
+    try put(allocator, out, "mtp.fuse_weight", fw);
+}
+
+/// Resident bytes of `loadInklingDspark`: every tensor as bf16, the Markov tables padded to the head rows.
+pub fn inklingDsparkBytes(f: *const gguf.File, hp: arch_mod.inkling2.Hparams) !u64 {
+    _ = try arch_mod.inkling2.Dspark.read(f, hp);
+    var total: u64 = 0;
+    var it = f.tensors.iterator();
+    while (it.next()) |e| {
+        const t = e.value_ptr.*;
+        const markov = std.mem.startsWith(u8, e.key_ptr.*, "markov_w");
+        total += 2 * (if (markov) t.elems() / @max(1, if (t.n_dims == 1) t.dims[0] else t.dims[1]) * hp.vocab else t.elems());
+    }
+    return total;
+}
+
+/// A float or block-quantized tensor's values in its row-major order. Caller frees.
+fn floatValues(allocator: std.mem.Allocator, t: gguf.Tensor) ![]f32 {
+    const n: usize = @intCast(t.elems());
+    const v = try allocator.alloc(f32, n);
+    errdefer allocator.free(v);
+    switch (t.ty) {
+        .f32 => @memcpy(std.mem.sliceAsBytes(v), t.data[0 .. n * 4]),
+        .f16 => for (v, 0..) |*x, i| {
+            x.* = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, t.data[i * 2 ..][0..2], .little))));
+        },
+        .bf16 => for (v, 0..) |*x, i| {
+            x.* = @bitCast(@as(u32, std.mem.readInt(u16, t.data[i * 2 ..][0..2], .little)) << 16);
+        },
+        else => try @import("quants.zig").dequantize(t.ty, t.data, v),
+    }
+    return v;
+}
+
+fn putBf16(allocator: std.mem.Allocator, out: *WeightMap, name: []const u8, v: []const f32, shape: []const c_int, s: mlx.mlx_stream) !void {
+    const wide = mlx.mlx_array_new_data(v.ptr, shape.ptr, @intCast(shape.len), .float32);
+    defer _ = mlx.mlx_array_free(wide);
+    var x = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(x);
+    try mlx.check(mlx.mlx_astype(&x, wide, .bfloat16, s));
+    try mlx.check(mlx.mlx_array_eval(x));
+    try put(allocator, out, name, x);
 }
 
 /// `residentBytes` of a DSpark stage bundle (`loadDspark`).
@@ -772,7 +967,20 @@ fn loadFloat(allocator: std.mem.Allocator, t: gguf.Tensor, transform: arch_mod.T
             try unpermuteRope(tmp, t.data, t.data.len / @as(usize, @intCast(t.dims[1])), hd);
             break :blk mlx.mlx_array_new_data(tmp.ptr, shape.ptr, @intCast(shape.len), dtype);
         },
-        .split_ba, .split_gate_up => return error.UnsupportedTensor,
+        .split_ba, .split_gate_up, .interleave_gate_up => return error.UnsupportedTensor,
+        // [channels, kernel] holding `static.flip(0).T`: back to [kernel, channels], taps in order.
+        .static_conv, .transpose => blk: {
+            if (t.n_dims != 2) return error.BadShape;
+            const cols: usize = @intCast(t.dims[0]);
+            const rows: usize = @intCast(t.dims[1]);
+            const tmp = try allocator.alignedAlloc(u8, .@"4", t.data.len);
+            defer allocator.free(tmp);
+            for (0..rows) |r| for (0..cols) |c| {
+                const k = if (transform == .static_conv) cols - 1 - c else c;
+                @memcpy(tmp[(k * rows + r) * elem ..][0..elem], t.data[(r * cols + c) * elem ..][0..elem]);
+            };
+            break :blk mlx.mlx_array_new_data(tmp.ptr, &[_]c_int{ @intCast(cols), @intCast(rows) }, 2, dtype);
+        },
         // Un-tiling only moves bytes, so it works the same on any float type.
         .untile_rows, .untile_vec, .a_log, .conv1d, .tiled_input => blk: {
             const tmp = try allocator.alignedAlloc(u8, .@"4", t.data.len);
@@ -1127,6 +1335,152 @@ test "an MXFP4 tensor loads as MLX mxfp4: mlx's dequant equals ggml's, bit for b
     try std.testing.expectEqualSlices(f32, ref, mlx.mlx_array_data_float32(y).?[0 .. rows * in]);
 }
 
+test "an NVFP4 tensor loads as MLX nvfp4: mlx's dequant equals ggml's, bit for bit" {
+    const a = std.testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const quants = @import("quants.zig");
+    const in = 128;
+    const rows = 3;
+    var data: [rows * in / 64 * 36]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(0x4e5f);
+    prng.random().bytes(&data);
+    // Scales across the E4M3 range, with ggml's zero and NaN-as-zero bytes among them.
+    for (0..data.len / 36) |blk| for (0..4) |sb| {
+        data[blk * 36 + sb] = switch ((blk * 4 + sb) % 5) {
+            0 => 0,
+            1 => 0x7F,
+            else => prng.random().int(u8) & 0x7E,
+        };
+    };
+    const t = gguf.Tensor{ .dims = .{ in, rows, 1, 1 }, .n_dims = 2, .ty = .nvfp4, .data = &data };
+    const ref = try a.alloc(f32, rows * in);
+    defer a.free(ref);
+    try quants.dequantize(.nvfp4, t.data, ref);
+    var map = WeightMap.init(a);
+    defer {
+        var it = map.iterator();
+        while (it.next()) |e| {
+            _ = mlx.mlx_array_free(e.value_ptr.*);
+            a.free(e.key_ptr.*);
+        }
+        map.deinit();
+    }
+    try std.testing.expect(try loadNvfp4(a, t, .{ .name = "x.weight", .transform = .none }, &map));
+    var y = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(y);
+    try mlx.check(mlx.mlx_dequantize(&y, map.get("x.weight").?, map.get("x.scales").?, .{ .ctx = null }, mlx.mlx_optional_int.some(16), mlx.mlx_optional_int.some(4), "nvfp4", .{ .ctx = null }, .{ .value = .float32, .has_value = true }, s));
+    try mlx.check(mlx.mlx_array_eval(y));
+    try std.testing.expectEqualSlices(f32, ref, mlx.mlx_array_data_float32(y).?[0 .. rows * in]);
+    data[36 + 2] = 0xFF;
+    try std.testing.expectError(error.UnsupportedTensor, loadNvfp4(a, t, .{ .name = "y.weight", .transform = .none }, &map));
+}
+
+test "Inkling 2's DSpark file loads as the bundled drafter's tensors: fuse logits, one mask row, Markov tables at the head's rows" {
+    const a = std.testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var f: gguf.File = .{ .arena = .init(a), .version = 3 };
+    defer f.deinit();
+    const fa = f.arena.allocator();
+    try f.kv.put(fa, "general.architecture", .{ .string = "dflash" });
+    for ([_]struct { []const u8, u64 }{
+        .{ "embedding_length", 4 }, .{ "block_count", 1 },          .{ "attention.head_count", 1 }, .{ "attention.head_count_kv", 1 },
+        .{ "attention.key_length", 4 }, .{ "feed_forward_length", 4 }, .{ "attention.sliding_window", 7 }, .{ "block_size", 4 },
+    }) |kv| try f.kv.put(fa, try std.fmt.allocPrint(fa, "dflash.{s}", .{kv[0]}), .{ .uint = kv[1] });
+    try f.kv.put(fa, "dflash.rope.freq_base", .{ .float = 1e6 });
+    try f.kv.put(fa, "dflash.attention.layer_norm_rms_epsilon", .{ .float = 1e-6 });
+    try f.kv.put(fa, "dflash.has_markov_context", .{ .bool = true });
+    try f.kv.put(fa, "dflash.attention.sliding_window_pattern", .{ .array = .{ .elem_type = .bool, .len = 1, .bytes = &.{1} } });
+    try f.kv.put(fa, "dflash.target_layers", .{ .array = .{ .elem_type = .u32, .len = 2, .bytes = &.{ 0, 0, 0, 0, 1, 0, 0, 0 } } });
+    const T = struct { []const u8, [2]u64, []const f32 };
+    for ([_]T{
+        // [vocab 3, rank 2] and its bias: padded to the head's 5 rows; the fold transposed to [rank, vocab].
+        .{ "markov_w1.weight", .{ 2, 3 }, &.{ 1, 2, 3, 4, 5, 6 } },
+        .{ "markov_w2.weight", .{ 2, 3 }, &.{ 1, 2, 3, 4, 5, 6 } },
+        .{ "markov_w2.bias", .{ 3, 1 }, &.{ 7, 8, 9 } },
+        .{ "mask_embd.weight", .{ 4, 3 }, &.{ 1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4 } },
+        .{ "blk.0.ctx_mix.weight", .{ 2, 1 }, &.{ 0.25, 0.75 } },
+        .{ "markov_ctx_mix.weight", .{ 2, 1 }, &.{ 0.5, 0.5 } },
+        .{ "blk.0.attn_q.weight", .{ 4, 1 }, &.{ 1, 2, 3, 4 } },
+        .{ "token_embd_norm.weight", .{ 4, 1 }, &.{ 1, 1, 1, 1 } },
+    }) |t| try f.tensors.put(fa, t[0], .{ .dims = .{ t[1][0], t[1][1], 1, 1 }, .n_dims = if (t[1][1] > 1) 2 else 1, .ty = .f32, .data = std.mem.sliceAsBytes(t[2]) });
+    var hp = std.mem.zeroes(arch_mod.inkling2.Hparams);
+    hp.hidden = 4;
+    hp.vocab = 5;
+    var map = WeightMap.init(a);
+    defer {
+        var it = map.iterator();
+        while (it.next()) |e| {
+            _ = mlx.mlx_array_free(e.value_ptr.*);
+            a.free(e.key_ptr.*);
+        }
+        map.deinit();
+    }
+    _ = f.tensors.fetchSwapRemove("markov_ctx_mix.weight");
+    try std.testing.expectError(error.MissingTensor, loadInklingDspark(a, &f, hp, &map, s));
+    {
+        var it = map.iterator();
+        while (it.next()) |e| {
+            _ = mlx.mlx_array_free(e.value_ptr.*);
+            a.free(e.key_ptr.*);
+        }
+        map.clearRetainingCapacity();
+    }
+    try f.tensors.put(fa, "markov_ctx_mix.weight", .{ .dims = .{ 2, 1, 1, 1 }, .n_dims = 1, .ty = .f32, .data = std.mem.sliceAsBytes(&[_]f32{ 0.5, 0.5 }) });
+    try loadInklingDspark(a, &f, hp, &map, s);
+    try std.testing.expect(map.get("mtp.token_embd_norm.weight") == null and map.count() == 6);
+    const Want = struct { []const u8, []const c_int, []const f32 };
+    for ([_]Want{
+        .{ "mtp.markov_head.markov_w1.weight", &.{ 5, 2 }, &.{ 1, 2, 3, 4, 5, 6, 0, 0, 0, 0 } },
+        .{ "mtp.markov_head.fold.weight", &.{ 2, 5 }, &.{ 1, 3, 5, 0, 0, 2, 4, 6, 0, 0 } },
+        .{ "mtp.markov_head.fold.bias", &.{5}, &.{ 7, 8, 9, 0, 0 } },
+        .{ "mtp.mask_embed", &.{4}, &.{ 1, 2, 3, 4 } },
+        .{ "mtp.layers.0.self_attn.q_proj.weight", &.{4}, &.{ 1, 2, 3, 4 } },
+        .{ "mtp.fuse_weight", &.{ 2, 2 }, &.{ @log(@as(f32, 0.25)), @log(@as(f32, 0.75)), @log(@as(f32, 0.5)), @log(@as(f32, 0.5)) } },
+    }) |w| {
+        const x = map.get(w[0]) orelse return error.MissingWeight;
+        try std.testing.expectEqualSlices(c_int, w[1], mlx.mlx_array_shape(x)[0..mlx.mlx_array_ndim(x)]);
+        var y = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(y);
+        try mlx.check(mlx.mlx_astype(&y, x, .float32, s));
+        try mlx.check(mlx.mlx_array_eval(y));
+        try std.testing.expectEqualSlices(f32, w[2], mlx.mlx_array_data_float32(y).?[0..w[2].len]);
+    }
+}
+
+test "Inkling 2's expert bank interleaves gate and up rows back, and its conv and bias tables undo the converter" {
+    const a = std.testing.allocator;
+    // [experts 2, rows 4 (gate 0, gate 1, up 0, up 1), 3 bytes a row]
+    const bank = "g0_g1_u0_u1_G0_G1_U0_U1_";
+    const t = gguf.Tensor{ .dims = .{ 3, 4, 2, 1 }, .n_dims = 3, .ty = .q8_0, .data = bank };
+    const out = try interleaveGateUp(a, t);
+    defer a.free(out);
+    try std.testing.expectEqualStrings("g0_u0_g1_u1_G0_U0_G1_U1_", out);
+
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    // [channels 2, kernel 3] as llama.cpp stores `static.flip(0).T` of the static taps [[1, 2], [3, 4], [5, 6]].
+    const stored = [_]f32{ 5, 3, 1, 6, 4, 2 };
+    const conv = gguf.Tensor{ .dims = .{ 3, 2, 1, 1 }, .n_dims = 2, .ty = .f32, .data = std.mem.sliceAsBytes(&stored) };
+    const hp = std.mem.zeroes(qwen35.Hparams);
+    const sc = try loadFloat(a, conv, .static_conv, hp, s);
+    defer _ = mlx.mlx_array_free(sc);
+    try std.testing.expectEqualSlices(c_int, &.{ 3, 2 }, mlx.getShape(sc));
+    var f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(f);
+    try mlx.check(mlx.mlx_astype(&f, sc, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(f));
+    try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4, 5, 6 }, mlx.mlx_array_data_float32(f).?[0..6]);
+    const tr = try loadFloat(a, conv, .transpose, hp, s);
+    defer _ = mlx.mlx_array_free(tr);
+    var g = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(g);
+    try mlx.check(mlx.mlx_astype(&g, tr, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(g));
+    try std.testing.expectEqualSlices(f32, &.{ 5, 6, 3, 4, 1, 2 }, mlx.mlx_array_data_float32(g).?[0..6]);
+}
+
 test "a tiled-input weight of a split-layout type loads in the kernels' layout: its linear equals the un-tiled weights" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -1243,6 +1597,7 @@ test "real model loads into a weight map (a real GGUF, env-gated)" {
         .gemma3, .lfm2, .gpt_oss, .qwen3next, .qwen3, .flint, .muse_glimmer => "model.",
         .nemotron_h => "backbone.",
         .deepseek41 => "",
+        .inkling2 => "model.language_model.",
         else => p,
     };
     const norm_name = if (arch == .qwen4exp) try a.dupe(u8, p ++ "hyper_connection_mixer.hc_norm.weight") else try std.fmt.allocPrint(a, "{s}{s}norm{s}.weight", .{ prefix, if (arch == .lfm2) "embedding_" else "", if (arch == .nemotron_h) "_f" else "" });
@@ -1303,6 +1658,12 @@ test "real model loads into a weight map (a real GGUF, env-gated)" {
         .flint => |hp| {
             try std.testing.expectEqualSlices(c_int, &.{@intCast(hp.n_heads)}, mlx.getShape(map.get("model.layers.0.self_attn.softmax_offset").?));
             try std.testing.expect(map.get("model.layers.2.mlp.switch_mlp.up_proj.weight") != null);
+        },
+        .inkling2 => |hp| {
+            const q = arch_mod.inkling2.stacked_msg_query;
+            try std.testing.expectEqualSlices(c_int, &.{ @intCast(hp.core_end - hp.core_start), 4, @intCast(hp.hidden) }, mlx.getShape(map.get(q).?));
+            try std.testing.expectEqual(@as(c_int, @intCast(hp.n_experts)), mlx.getShape(map.get("model.language_model.layers.0.mlp.experts.gate_up_proj.weight").?)[0]);
+            try std.testing.expectEqualSlices(c_int, &.{@intCast(hp.n_experts)}, mlx.getShape(map.get("model.language_model.layers.0.mlp.experts.down_proj.expert_scale").?));
         },
     }
 }

@@ -456,6 +456,18 @@ only roll back within a small snapshot window, so nothing was trimmed while `pos
 shim clears memory and `sync` cold-prefills. Every hybrid GGUF arch was exposed; the PLD attribution was a
 coincidence. Guard: `llama: re-sync after a long generated tail is a cold decode` (needs a hybrid `LLAMA_TEST_MODEL`).
 
+### llama.cpp rendered a control token as nothing, so Inkling's reasoning landed in the answer
+Defect: an Inkling 2 GGUF on llama.cpp answered with its thinking and its reply run together in `content`. Cause: the
+shim decoded pieces with `special=false`, so `<|end_message|>` and the other channel markers came out empty and the
+host's channel split never saw them (the MLX path hands them over as text). Fix: `special=true`, end of generation
+left empty by the bridge. Guard: `llama bridge: a channel marker renders its text ...` (real GGUF, env-gated).
+
+### A llama.cpp bump moved the MTP head's input and aborted every MTP GGUF
+Defect: after `b12110` -> `b12774` a Qwen3.8 GGUF aborted on its first prompt (`GGML_ASSERT ... embd_state`). Cause:
+the MTP context now reads the target's hidden state as a state embedding (`llama_batch_ext_set_embd_state`); the shim
+still set it as a token embedding. Fix: both MTP writes use `set_embd_state`. Guard: the llama adapter contract on an
+MTP GGUF (`MLX_SERVE_TEST_LLAMA_GGUF`); run it with one whenever the pin moves.
+
 ## Admission, budgets and long context
 
 ### A chained video render finished and died at the socket (#283)

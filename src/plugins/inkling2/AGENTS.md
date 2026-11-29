@@ -6,6 +6,8 @@
 `mtp_config`; `layers.zig` is one layer visit as an op chain (the reference: a CPU stream, any dtype the kernels
 decline); `kernels.zig` the same visit as a few kernels around the matmuls; `plugin.zig` the loop over visits, the
 load, the draft round and the fixture; `vision.zig` + `media.zig` the image tower; `draft.zig` the bundled drafter.
+A GGUF (`--mlx-gguf`, llama.cpp's `inkling2_loop`) loads in mlx-lm's layout through `sdk/quant/gguf/arch/inkling2.zig`;
+a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own under `mtp.` (`mtp_config.weights_in_pack`).
 
 ## The model
 
@@ -33,6 +35,10 @@ load, the draft round and the fixture; `vision.zig` + `media.zig` the image towe
   geometry other than the global one.
 
 ## Rules
+
+- **A GGUF's projections never join** (`joinQuant`, `joinQuant6`): its block type is per tensor (Unsloth's k and v
+  differ), so equal bits/mode say nothing; the shared `loader.join` joins only equal row widths. Every GGUF bank
+  carries a per-expert multiplier on its output (`expert_scale`). Guard: `a --mlx-gguf pack serves the rows ...`.
 
 - **A one-row visit is bound by the dependent launches on its critical path (5-7 us each, any size) and its bytes,
   not by its node count.** Independent launches overlap. A kernel that recomputes to save a launch loses unless the
