@@ -802,6 +802,10 @@ pub const Forward = extern struct {
     /// Read it only when `size` reaches it: a host whose `Forward` ends before it does not settle, and a model that
     /// appends every verified row must not draft there.
     settles_round: bool = false,
+    /// A whole prompt from position 0 whose full-attention layers read every row, not causally (a decision readout's
+    /// bidirectional prompt); recurrent layers stay causal. Read it only when `size` reaches it. Aligned past the
+    /// older struct's end: in `settles_round`'s padding an older host's `size` would already reach it.
+    bidirectional: bool align(8) = false,
 };
 
 /// Directional ablation (Arditi et al. 2024): slot i's forward removes `strengths[i]` times the component along its
@@ -1409,6 +1413,12 @@ test "abi plugin: an older plugin's caps word ends before prompt_last_row, which
     try testing.expectEqual(@bitOffsetOf(Caps, "ablation") + 1, @bitOffsetOf(Caps, "prompt_last_row"));
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "prompt_last_row")) - 1);
     try testing.expect(older.ablation and !older.prompt_last_row);
+}
+
+test "abi plugin: a Forward of an older size ends before bidirectional, which it reads unset" {
+    // An older host's Forward ends at settles_round's padded end; the new field must lie past it.
+    const older = std.mem.alignForward(usize, @offsetOf(Forward, "settles_round") + 1, @alignOf(Forward));
+    try testing.expect(@offsetOf(Forward, "bidirectional") >= older);
 }
 
 test "abi plugin: a Parsed of an older size ends before engine_config, which it reads unset" {

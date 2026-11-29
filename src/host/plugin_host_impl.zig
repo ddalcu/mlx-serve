@@ -48,6 +48,7 @@ pub const Builtin = struct {
             .gpu = &gpu_table,
             .ane = @import("plugin_ane.zig").table(),
             .quant_claimant = quantClaimant,
+            .model_claimant = modelClaimant,
         } };
     }
 
@@ -86,6 +87,11 @@ pub fn processHost() *const abi.Host {
 /// The quant plugins the host loaded (`outside.register`, at startup): the one claiming `block_json`.
 fn quantClaimant(_: ?*anyopaque, block_json: abi.Str, config_json: abi.Str) callconv(.c) ?*const @import("../abi/quant.zig").QuantTable {
     return @import("../sdk/quant/outside.zig").claimant(block_json.slice(), config_json.slice());
+}
+
+/// The model table serving a pack: a loaded outside plugin's that wins it, else the built-in that claims it.
+fn modelClaimant(_: ?*anyopaque, model_type: abi.Str, config_json: abi.Str, dir: *const @import("../abi/common.zig").PackDir) callconv(.c) ?*const @import("../abi/plugin.zig").ModelTable {
+    return @import("plugins/loader.zig").modelClaimant(model_type.slice(), config_json.slice(), dir);
 }
 
 fn self_(ctx: ?*anyopaque) *Builtin {

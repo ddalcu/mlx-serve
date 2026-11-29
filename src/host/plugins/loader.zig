@@ -9,6 +9,7 @@ const env = @import("../../env.zig");
 const builtin = @import("builtin");
 const common = @import("../../abi/common.zig");
 const dylib_abi = @import("../../abi/dylib.zig");
+const model_abi = @import("../../abi/plugin.zig");
 const sdk_plugin = @import("../../sdk/plugin.zig");
 const log = @import("../../sdk/util/log.zig");
 const FsPackDir = @import("../registry/pack_dir.zig").FsPackDir;
@@ -364,6 +365,26 @@ pub fn winner(model_type: []const u8, config_json: []const u8, dir: *const commo
     return &st.set.plugins.items[i];
 }
 
+/// The model table that serves a pack: the outside plugin's that wins it over the built-ins, else the one built-in
+/// model table that claims it; null when none claims or two tie at one rank.
+pub fn modelClaimant(model_type: []const u8, config_json: []const u8, dir: *const common.PackDir) ?*const model_abi.ModelTable {
+    if (winner(model_type, config_json, dir)) |p| if (p.entry().model) |t| return t;
+    return builtinClaimant(process.get().builtins, model_type, config_json, dir);
+}
+
+/// Unlike the engine's claimant, a media table's claim does not count: a decision pack's media plugin claims the pack
+/// whose trunk it asks for.
+fn builtinClaimant(builtins: []const sdk_plugin.Entry, model_type: []const u8, config_json: []const u8, dir: *const common.PackDir) ?*const model_abi.ModelTable {
+    var ranks: [256]common.Claim = undefined;
+    if (builtins.len > ranks.len) return null;
+    const got = sdk_plugin.claimsOf(builtins, model_type, config_json, dir, &ranks);
+    for (builtins, got) |e, *c| if (e.model == null) {
+        c.* = .no;
+    };
+    const i = (common.pick(got) catch return null) orelse return null;
+    return builtins[i].model;
+}
+
 /// The engine plugin in `plugins` that names the model folder `folder` (its manifest's `models`, matched exactly), or
 /// null; two that name it are ambiguous: neither serves it.
 pub fn engineIn(plugins: []const Plugin, folder: []const u8) ?*const Plugin {
@@ -495,7 +516,6 @@ pub fn loadAtStartup(io: std.Io, a: Allocator, builtins: []const sdk_plugin.Entr
 
 const testing = std.testing;
 const fixture = @import("../../sdk/testing/fixture.zig");
-const model_abi = @import("../../abi/plugin.zig");
 
 test "outside plugins: open refuses unsupported builds before loading a library" {
     if (supported) return error.SkipZigTest;
@@ -549,6 +569,19 @@ test "outside plugins: a built-in wins a tie, a higher rank or a replaced name h
     // Two outside plugins tied at the top: neither.
     try testing.expectEqual(@as(?usize, null), outsideWinner(&.{}, &.{ e.of("toy", &toy), e.of("toy2", &toy) }, "base", cfg, &dir));
     try testing.expectEqual(@as(?usize, 1), outsideWinner(&.{}, &.{ e.of("toy", &toy), e.of("toy_m", &toy_marker) }, "base", "{\"toy_marker\":1}", &dir));
+}
+
+test "outside plugins: a pack's model claimant is the built-in model table that claims it, null for none or a tie" {
+    const base = comptime fakeModel("base", &.{"base"});
+    const other = comptime fakeModel("other", &.{"other"});
+    const media: sdk_plugin.Entry = .{ .plugin = .{ .name = "m", .kind = .media } };
+    const builtins = [_]sdk_plugin.Entry{ media, .{ .plugin = .{ .name = "other", .kind = .model }, .model = &other }, .{ .plugin = .{ .name = "base", .kind = .model }, .model = &base } };
+    const mem: fixture.MemDir = .{ .files = &.{} };
+    const dir = mem.packDir();
+    try testing.expectEqual(@as(?*const model_abi.ModelTable, &base), builtinClaimant(&builtins, "base", "{}", &dir));
+    try testing.expect(builtinClaimant(&builtins, "nope", "{}", &dir) == null);
+    const tie = [_]sdk_plugin.Entry{ builtins[2], builtins[2] };
+    try testing.expect(builtinClaimant(&tie, "base", "{}", &dir) == null);
 }
 
 test "outside plugins: settings default off; a broken file is off; disabled names are skipped" {
