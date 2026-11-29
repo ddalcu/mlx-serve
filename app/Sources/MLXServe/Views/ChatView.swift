@@ -2645,6 +2645,57 @@ struct ChatDetailView: View {
         .padding(.bottom, 22)
     }
 
+    private func messageBubbleRow(_ m: ChatMessage) -> some View {
+        let isLast = m.id == session?.messages.last?.id
+        let onDelete: (() -> Void)? = m.role == .user
+            ? { deleteKeepingPlace { appState.deleteMessage(in: sessionId, messageId: m.id) } }
+            : ChatTurn.footerDeletes(m, isLast: isLast)
+                ? { deleteTurn(endingAt: m.id) }
+                : nil
+        let onEdit: ((String) -> Void)? = session?.isExternalBridge == true ? nil : { newText in
+            if m.role == .user {
+                editAndResend(messageId: m.id, newText: newText)
+            } else {
+                appState.editAssistantMessage(in: sessionId, messageId: m.id, newText: newText)
+            }
+        }
+        let onRegenerate: (() -> Void)? = (m.role == .assistant && m.id == lastAssistantMessageId)
+            ? { regenerateLastResponse() }
+            : nil
+        let onContinue: (() -> Void)? = (isLast && canContinue)
+            ? { continueReply() }
+            : nil
+        let onFork: (() -> Void)? = ChatFork.isForkable(session?.messages ?? [], at: m.id)
+            ? { appState.forkSession(sessionId, from: m.id) }
+            : nil
+        return MessageBubble(
+            message: m,
+            sources: sourcesFor(m),
+            onIncreaseContext: {
+                let path = appState.selectedModelPath
+                let has = ModelSettingsFile.load().override(for: path)?.hasSettings ?? false
+                switch ContextIncreaseTarget.resolve(hasOverride: has) {
+                case .modelSettings:
+                    modelSettings = ModelSettingsRequest(path: path, title: ModelDisplayName.pretty((path as NSString).lastPathComponent))
+                case .appSettings:
+                    appState.showSettings()
+                }
+            },
+            onDelete: onDelete,
+            onEdit: onEdit,
+            onRegenerate: onRegenerate,
+            onContinue: onContinue,
+            onSelectRevision: { index in
+                appState.selectRevision(in: sessionId, messageId: m.id, index: index)
+            },
+            onFork: onFork,
+            onWillResize: { applyScroll(.rowWillResize) },
+            onDidResize: { applyScroll(.rowDidResize) },
+            foldStore: foldStore)
+        .equatable()
+        .id(m.id)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if isEmptyConversation {
@@ -2667,77 +2718,7 @@ struct ChatDetailView: View {
                         ForEach(rows[firstVisibleRow...]) { row in
                             switch row {
                             case .message(let m):
-                                MessageBubble(
-                                    message: m,
-                                    sources: sourcesFor(m),
-                                    onIncreaseContext: {
-                                        let path = appState.selectedModelPath
-                                        let has = ModelSettingsFile.load().override(for: path)?.hasSettings ?? false
-                                        switch ContextIncreaseTarget.resolve(hasOverride: has) {
-                                        case .modelSettings:
-                                            modelSettings = ModelSettingsRequest(path: path, title: ModelDisplayName.pretty((path as NSString).lastPathComponent))
-                                        case .appSettings:
-                                            appState.showSettings()
-                                        }
-                                    },
-                                    // Your message goes alone. A reply takes
-                                    // the model's turn above it with it, and
-                                    // only where the transcript can be cut.
-                                    onDelete: m.role == .user
-                                        ? { deleteKeepingPlace { appState.deleteMessage(in: sessionId, messageId: m.id) } }
-                                        : ChatTurn.footerDeletes(m, isLast: m.id == session?.messages.last?.id)
-                                            ? { deleteTurn(endingAt: m.id) }
-                                            : nil,
-                                    // Both roles are editable, and they mean
-                                    // different things. Editing YOUR message
-                                    // is a re-ask: the turns after it answered
-                                    // something you no longer said, so they go
-                                    // and it resubmits. Editing the MODEL's is
-                                    // putting words in its mouth — that turn
-                                    // already happened, and the point is to
-                                    // steer what comes next (Continue, or the
-                                    // following turn), so nothing is dropped
-                                    // and nothing re-runs.
-                                    onEdit: session?.isExternalBridge == true ? nil : { newText in
-                                        if m.role == .user {
-                                            editAndResend(messageId: m.id, newText: newText)
-                                        } else {
-                                            appState.editAssistantMessage(in: sessionId,
-                                                                          messageId: m.id,
-                                                                          newText: newText)
-                                        }
-                                    },
-                                    onRegenerate: (m.role == .assistant && m.id == lastAssistantMessageId)
-                                        ? { regenerateLastResponse() }
-                                        : nil,
-                                    // Only the last message: a continuation
-                                    // streams into the END of the transcript,
-                                    // so offering it on an earlier reply would
-                                    // append the text to a different bubble.
-                                    onContinue: (m.id == session?.messages.last?.id && canContinue)
-                                        ? { continueReply() }
-                                        : nil,
-                                    onSelectRevision: { index in
-                                        appState.selectRevision(in: sessionId,
-                                                                messageId: m.id,
-                                                                index: index)
-                                    },
-                                    // Branch here. Offered on both roles and at
-                                    // any depth — unlike Continue and
-                                    // Regenerate, which act on the END of the
-                                    // transcript, a fork is a statement about
-                                    // this message. A task run or a bridge
-                                    // mirror can be branched INTO an ordinary
-                                    // chat, so no read-only gate: nothing about
-                                    // the source is changed.
-                                    onFork: ChatFork.isForkable(session?.messages ?? [], at: m.id)
-                                        ? { appState.forkSession(sessionId, from: m.id) }
-                                        : nil,
-                                    onWillResize: { applyScroll(.rowWillResize) },
-                                    onDidResize: { applyScroll(.rowDidResize) },
-                                    foldStore: foldStore)
-                                .equatable()
-                                .id(m.id)
+                                messageBubbleRow(m)
                             case .toolCall(let call, let results, let calls, let owned):
                                 ToolCallRow(call: call, results: results, calls: calls,
                                             ownedHandles: owned,
