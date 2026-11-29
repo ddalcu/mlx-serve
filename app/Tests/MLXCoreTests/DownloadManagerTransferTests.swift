@@ -232,6 +232,106 @@ final class DownloadManagerTransferTests: XCTestCase {
                        "the quant subfolder — partials and all — goes with the cancel")
     }
 
+    // MARK: - Pause
+
+    func testPauseKeepsTheBytesAndResumeFinishesTheDownload() async throws {
+        let files = Self.fixtureFiles()
+        HuggingFaceStubProtocol.serve(repo: repoId, files: files, throttle: true)
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        let paused = expectation(description: "paused")
+        manager.start(repoId: repoId) { paused.fulfill() }
+        try await waitForPartial(under: DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId))
+        manager.pause(repoId)
+        await fulfillment(of: [paused], timeout: 30)
+
+        XCTAssertEqual(manager.downloads[repoId]?.status, .paused)
+        XCTAssertTrue(manager.hasPartialDownload(repoId), "a pause keeps what has arrived")
+
+        HuggingFaceStubProtocol.serve(repo: repoId, files: files)
+        let resumed = expectation(description: "resumed")
+        manager.retry(repoId: repoId) { resumed.fulfill() }
+        await fulfillment(of: [resumed], timeout: 60)
+
+        XCTAssertEqual(manager.downloads[repoId]?.status, .completed, manager.downloads[repoId]?.error ?? "")
+        let dir = DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId)
+        for (name, body) in files {
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: (dir as NSString).appendingPathComponent(name))), body)
+        }
+        XCTAssertTrue(Self.strays(in: dir).isEmpty, "left behind: \(Self.strays(in: dir))")
+    }
+
+    func testPausingAGgufQuantKeepsItsPartial() async throws {
+        let quant = GgufQuant(filename: "m-Q4_K_M.gguf", label: "Q4_K_M")
+        let files = [(quant.filename, Self.pseudoRandom(bytes: 40 << 20))]
+        HuggingFaceStubProtocol.serve(repo: repoId, files: files, throttle: true)
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        let paused = expectation(description: "paused")
+        manager.startGguf(repoId: repoId, quant: quant) { paused.fulfill() }
+        try await waitForPartial(under: DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId), of: quant.filename)
+        manager.pause(repoId)
+        await fulfillment(of: [paused], timeout: 30)
+
+        XCTAssertEqual(manager.downloads[repoId]?.status, .paused)
+        XCTAssertTrue(manager.hasPartialDownload(repoId))
+    }
+
+    /// After a relaunch nothing remembers the transfer: the folder's own marker names the repo and the
+    /// variant, so its My Models row resumes into the same folder.
+    func testAVariantPausedBeforeARelaunchResumesFromItsMyModelsRow() async throws {
+        let files = Self.fixtureFiles().map { ("4bit/" + $0.0, $0.1) }
+        HuggingFaceStubProtocol.serve(repo: repoId, files: files, throttle: true)
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        let paused = expectation(description: "paused")
+        manager.startMlxVariant(repoId: repoId, variant: MlxVariant(folder: "4bit", label: "4-bit", sizeBytes: 0)) { paused.fulfill() }
+        try await waitForPartial(under: DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId + "-4bit"))
+        manager.pause(repoId)
+        await fulfillment(of: [paused], timeout: 30)
+
+        let relaunched = DownloadManager(modelsRoot: tempRoot)
+        let dir = DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId + "-4bit")
+        let row = try XCTUnwrap(DownloadManager.makeLocalModels(atDir: dir, displayName: repoId + "-4bit",
+                                                                idKey: repoId + "-4bit", source: .mlxServe).first)
+        XCTAssertEqual(row.defect, .interruptedDownload)
+        XCTAssertTrue(ModelRowActions.showsResume(row))
+
+        HuggingFaceStubProtocol.serve(repo: repoId, files: files)
+        let resumed = expectation(description: "resumed")
+        relaunched.resume(row) { resumed.fulfill() }
+        await fulfillment(of: [resumed], timeout: 60)
+
+        XCTAssertEqual(relaunched.downloads[repoId]?.status, .completed, relaunched.downloads[repoId]?.error ?? "")
+        for (name, body) in files {
+            let local = (dir as NSString).appendingPathComponent(String(name.dropFirst("4bit/".count)))
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: local)), body)
+        }
+        XCTAssertTrue(Self.strays(in: dir).isEmpty, "left behind: \(Self.strays(in: dir))")
+    }
+
+    /// A quant that never committed is only a `.partial`: it is listed, so it can be resumed or deleted.
+    func testAnInterruptedGgufQuantIsListedBesideTheCompleteOnes() throws {
+        let dir = (tempRoot as NSString).appendingPathComponent("acme/m-GGUF")
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try Data(count: 2 << 20).write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent("m-Q8_0.gguf")))
+        try Data(count: 1 << 20).write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent("m-Q4_K_M.gguf.partial")))
+
+        let rows = DownloadManager.makeLocalModels(atDir: dir, displayName: "acme/m-GGUF", idKey: "acme/m-GGUF", source: .mlxServe)
+
+        XCTAssertEqual(Set(rows.map { $0.quantFile ?? "" }), ["m-Q8_0.gguf", "m-Q4_K_M.gguf"])
+        let orphan = try XCTUnwrap(rows.first { $0.quantFile == "m-Q4_K_M.gguf" })
+        XCTAssertEqual(orphan.defect, .interruptedDownload)
+        XCTAssertTrue(ModelRowActions.showsResume(orphan))
+        XCTAssertNil(rows.first { $0.quantFile == "m-Q8_0.gguf" }?.defect)
+    }
+
+    /// Until the big file's bytes are landing, so a pause has something to keep.
+    private func waitForPartial(under dir: String, of file: String = "model.safetensors") async throws {
+        for _ in 0..<200 {
+            if FileManager.default.fileExists(atPath: (dir as NSString).appendingPathComponent(file + ".partial")) { return }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTFail("no .partial appeared under \(dir)")
+    }
+
     // MARK: - Every entry point uses the same transport
 
     /// The app has SIX download entry points (`start`, both `startGguf`
@@ -375,8 +475,10 @@ final class HuggingFaceStubProtocol: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "huggingface.co" }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
-    private var stopped = false
-    override func stopLoading() { stopped = true }
+    private let stopLock = NSLock()
+    private var _stopped = false
+    private var stopped: Bool { stopLock.withLock { _stopped } }
+    override func stopLoading() { stopLock.withLock { _stopped = true } }
 
     override func startLoading() {
         guard let url = request.url else { return }
@@ -443,18 +545,23 @@ final class HuggingFaceStubProtocol: URLProtocol {
               let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
                                              headerFields: headers) else { return }
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        if !bodyless {
-            var i = 0
-            let step = 64 << 10
-            while i < body.count {
-                if stopped { return }
-                let j = min(i + step, body.count)
-                client?.urlProtocol(self, didLoad: body.subdata(in: i..<j))
-                i = j
-                if throttle { Thread.sleep(forTimeInterval: 0.02) }
+        // A throttled body is fed off the loading thread: `stopLoading` arrives on that thread, and a loop
+        // blocking it never saw the stop and stalled the next test's requests behind a cancelled transfer.
+        let feed = { [self] in
+            if !bodyless {
+                var i = 0
+                let step = 64 << 10
+                while i < body.count {
+                    if stopped { return }
+                    let j = min(i + step, body.count)
+                    client?.urlProtocol(self, didLoad: body.subdata(in: i..<j))
+                    i = j
+                    if throttle { Thread.sleep(forTimeInterval: 0.02) }
+                }
             }
+            client?.urlProtocolDidFinishLoading(self)
         }
-        client?.urlProtocolDidFinishLoading(self)
+        if throttle { DispatchQueue.global().async(execute: feed) } else { feed() }
     }
 
     private static func parseRange(_ header: String, size: Int) -> (Int, Int)? {
