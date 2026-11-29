@@ -4403,7 +4403,6 @@ pub fn modelFingerprintWithLayout(
     if (if (tl.appliesTo(model_dir)) tl.cli().path else null) |lp| {
         h.update("\x00mlx-serve-text-lora\x00");
         h.update(lp);
-        h.update(@tagName(tl.cli().math)); // act and f32 round the delta differently
         if (statFile(io, lp)) |st| {
             h.update(std.mem.asBytes(&st.size));
             const mt: i128 = st.mtime.nanoseconds;

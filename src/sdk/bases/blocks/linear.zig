@@ -13,6 +13,7 @@ const qmm_int8 = @import("../../blocks/qmm/qmm_int8.zig");
 const rht = @import("../../quant/hadamard/rht.zig");
 const outside = @import("../../quant/outside.zig");
 const text_lora = @import("../../weights/text_lora.zig");
+const lora = @import("../../weights/lora.zig");
 
 const Array = ops.Array;
 const Graph = ops.Graph;
@@ -38,7 +39,7 @@ pub const Linear = struct {
     ext: ?outside.Weight = null,
     /// The server's one text adapter on this projection (`--text-lora`), its A in this projection's input basis;
     /// null = none, and the projection keeps its exact base bytes.
-    lora: ?*const text_lora.Pair = null,
+    lora: ?*const lora.Ref = null,
 
     pub fn forward(l: *const Linear, g: *Graph, x: Array) !Array {
         if (l.bias.ctx == null) return g.adopt(try l.matmul(g, x));
@@ -103,7 +104,7 @@ pub const Linear = struct {
     /// registry's memo, so a seeded seam's rotation is read as-is). The int8 rotated route is skipped: it never
     /// writes the rotated activation the delta reads (the int8 route over `x_in` still serves). An outside table reads
     /// `x` unrotated, as `matmul` hands it, so its A is unrotated too (`rotatesInput`).
-    fn adapted(l: *const Linear, p: *const text_lora.Pair, x: Array, s: ops.Stream) !Array {
+    fn adapted(l: *const Linear, p: *const lora.Ref, x: Array, s: ops.Stream) !Array {
         const reg = l.rht;
         const rot = l.rotatesInput();
         const xr = if (rot) try reg.?.applyIn(x, l.signs, s) else x;
@@ -112,7 +113,7 @@ pub const Linear = struct {
         };
         const y = if (l.ext) |*e| try e.matmul(xr, s) else if (reg) |r| try l.onRotated(r, xr, s) else try l.matmulBare(xr, s);
         defer _ = mlx.mlx_array_free(y);
-        return text_lora.apply(y, xr, p, s);
+        return lora.addTo(y, xr, &.{p.*}, s);
     }
 
     /// Does the projection read its input rotated (`H(signs·x)`)? An adapter's A must be built in that basis.
@@ -286,11 +287,11 @@ test "linear: an adapted rotated projection adds scale*(x.A).B to its base, read
         };
     }
     const base = try bare.forward(&g, x);
-    inline for (.{ text_lora.Math.f32, text_lora.Math.act }) |math| {
-        const pair = try text_lora.build(a_raw, b_raw, bare.signs, 1024, scale, math, .float16, s);
+    {
+        const pair = try text_lora.build(a_raw, b_raw, bare.signs, 1024, scale, .float16, s);
         defer {
-            _ = mlx.mlx_array_free(pair.a);
-            _ = mlx.mlx_array_free(pair.b);
+            _ = mlx.mlx_array_free(pair.at);
+            _ = mlx.mlx_array_free(pair.bt);
         }
         var l = bare;
         l.lora = &pair;
@@ -309,10 +310,10 @@ test "linear: an adapted rotated projection adds scale*(x.A).B to its base, read
         for (got, want) |gv, wv| try testing.expectApproxEqAbs(wv, gv, 2e-2 + 2e-2 * @abs(wv));
     }
     // And forwardRows takes the delta per part, as forward does.
-    const pair = try text_lora.build(a_raw, b_raw, bare.signs, 1024, scale, .act, .float16, s);
+    const pair = try text_lora.build(a_raw, b_raw, bare.signs, 1024, scale, .float16, s);
     defer {
-        _ = mlx.mlx_array_free(pair.a);
-        _ = mlx.mlx_array_free(pair.b);
+        _ = mlx.mlx_array_free(pair.at);
+        _ = mlx.mlx_array_free(pair.bt);
     }
     var l = bare;
     l.lora = &pair;

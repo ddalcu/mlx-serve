@@ -19,6 +19,7 @@ const naxAvailable = @import("../../mlx/device.zig").naxAvailable;
 const qmm_int8 = @import("../../sdk/blocks/qmm/qmm_int8.zig");
 const rht = @import("../../sdk/quant/hadamard/rht.zig");
 const text_lora = @import("../../sdk/weights/text_lora.zig");
+const lora = @import("../../sdk/weights/lora.zig");
 const rope_scaling = @import("../../sdk/config/rope_scaling.zig");
 const scaled = @import("../../sdk/blocks/rope/scaled.zig");
 const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
@@ -132,9 +133,9 @@ pub const Loaded = struct {
     experts: ?streamed.Streamed = null,
     /// The LOSSY `int8_prefill` setting.
     int8_prefill: bool = false,
-    /// The server's text adapter (`--text-lora`), one pair per adapted projection or joined group; the projections
+    /// The server's text adapter (`--text-lora`), one ref per adapted projection or joined group; the projections
     /// point into it, so it is allocated once. Its arrays ride `owned`.
-    loras: []text_lora.Pair = &.{},
+    loras: []lora.Ref = &.{},
 
     fn release(m: *Loaded) void {
         lane_qmm.release(@intFromPtr(m));
@@ -254,7 +255,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
         }
         d.base.weights = try trunk(Prism, m, &r, c, d.layers);
         try bindRotations(m.rht.?, &d.base.weights, d.layers, r.neg_scale, s);
-        if (text_lora.cli().path) |path| if (text_lora.appliesTo(ctx.model_dir.slice())) try attachTextLora(Prism, m, d.layers, path, s);
+        if (text_lora.appliesTo(ctx.model_dir.slice())) try attachTextLora(Prism, m, d.layers, act, s);
     } else {
         m.body = .{ .dense = .{ .base = .{ .weights = undefined, .shared = shared, .a = gpa, .s = s, .placeholders = ctx.parsed.placeholder_ids }, .layers = try gpa.alloc(Dense.Layer, c.num_hidden_layers) } };
         const d = &m.body.dense;
@@ -263,45 +264,37 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
             L.mlp = try denseMlp(m, &r, c, i, s);
         }
         d.base.weights = try trunk(Dense, m, &r, c, d.layers);
-        const adapted = if (text_lora.cli().path) |path| if (text_lora.appliesTo(ctx.model_dir.slice())) blk: {
-            try attachTextLora(Dense, m, d.layers, path, s);
-            break :blk true;
-        } else false else false;
+        // `caps.text_lora` holds only for a dense pack (config.zig), so the host has refused the adapter on any other.
+        const adapted = text_lora.appliesTo(ctx.model_dir.slice());
+        if (adapted) try attachTextLora(Dense, m, d.layers, act, s);
         // An adapted trunk takes no row lane: its deltas are not row-exact, and the lane tiles weights in place.
         d.base.row_exact = if (adapted) .off else rowLane(d.layers, &d.base.weights.head);
-    }
-    // Decided for THIS load (the shared `attached` flag may be a previous model's).
-    if (c.moe() and text_lora.appliesTo(ctx.model_dir.slice())) {
-        log.err("[text-lora] {s}: a routed-expert (MoE) pack takes no text adapter so far\n", .{plugin.name});
-        return error.TextLoraUnsupported;
     }
     return m;
 }
 
-/// The dtype a quantized projection's activations run in: its scales' (f16 on a Prism pack, bf16 on most others).
-fn actDtype(l: *const Linear) mlx.mlx_dtype {
-    return if (l.s.ctx != null) mlx.mlx_array_dtype(l.s) else .float16;
-}
-
-/// One input dimension a stored projection reads: its sign vector's width, else the packed columns unpacked.
-fn inDim(l: *const Linear) !c_int {
-    if (l.signs.ctx != null) return @intCast(mlx.mlx_array_size(l.signs));
-    if (l.s.ctx == null or l.bits == 0) return error.TextLoraDenseBase;
+/// `[in, out]` of a stored projection: a dense (bf16/f16) weight is kept transposed for one plain matmul
+/// (`qmatmulBits`); a quantized one is `[out, packed in]`, its in-width its sign vector's or the columns unpacked.
+fn dims(l: *const Linear) [2]c_int {
     const sh = mlx.getShape(l.w);
-    return @divExact(sh[sh.len - 1] * 32, @as(c_int, @intCast(l.bits)));
+    if (l.s.ctx == null) return .{ sh[0], sh[1] };
+    if (l.signs.ctx != null) return .{ @intCast(mlx.mlx_array_size(l.signs)), sh[0] };
+    return .{ @divExact(sh[sh.len - 1] * 32, @as(c_int, @intCast(l.bits))), sh[0] };
 }
 
-/// `--text-lora` over a dense trunk, plain (`Dense`) or Prism: every projection the adapter names gets its pair (on a
-/// Prism pack, A rotated into the projection's basis), each joined group the block-diagonal join of its parts' pairs,
-/// in the projection's activation dtype (its scales'). A tensor no projection takes, a shape that does not match, or a
-/// module the pack has no projection for is a load failure, never a silently unadapted layer.
-fn attachTextLora(comptime Base: type, m: *Loaded, layers: []Base.Layer, path: []const u8, s: mlx.mlx_stream) !void {
-    const tl = text_lora.cli();
+/// `--text-lora` over a dense trunk, plain (`Dense`: affine, fp-quant or bf16) or Prism: every projection the adapter
+/// names gets its `lora.Ref` (on a Prism pack, A rotated into the projection's basis), each joined group the
+/// block-diagonal join of its parts' refs, all in the trunk's activation dtype `act` (never a weight's scales, which
+/// are `uint8` on an fp-quant pack). An attention projection's decode side copy (bf16 packs) takes the same adapter.
+/// A tensor no projection takes, a shape that does not match, or a module the pack has no projection for
+/// is a load failure, never a silently unadapted layer.
+fn attachTextLora(comptime Base: type, m: *Loaded, layers: []Base.Layer, act: mlx.mlx_dtype, s: mlx.mlx_stream) !void {
+    const path = text_lora.cli().path.?;
     var ad = try text_lora.Adapter.open(gpa, path);
     defer ad.close();
     const block: c_int = if (m.rht) |reg| reg.block else 0;
     // Up to 9 projections per layer, 2 joined groups.
-    m.loras = try gpa.alloc(text_lora.Pair, layers.len * 11);
+    m.loras = try gpa.alloc(lora.Ref, layers.len * 11);
     var n: usize = 0;
     var rotated_a: usize = 0;
     var nb: [256]u8 = undefined;
@@ -333,16 +326,15 @@ fn attachTextLora(comptime Base: type, m: *Loaded, layers: []Base.Layer, path: [
             defer for (pair) |t| {
                 _ = mlx.mlx_array_free(t);
             };
-            const in = try inDim(x.l);
-            const out = mlx.getShape(x.l.w)[0];
+            const in, const out = dims(x.l);
             if (!text_lora.fits(pair[0], pair[1], in, out)) {
                 log.err("[text-lora] {s}: A {any} / B {any} do not fit the projection [{d} -> {d}]\n", .{ module, mlx.getShape(pair[0]), mlx.getShape(pair[1]), in, out });
                 return error.TextLoraShape;
             }
             const signs: ?Array = if (x.l.rotatesInput()) x.l.signs else null;
-            m.loras[n] = try text_lora.build(pair[0], pair[1], signs, block, ad.scale, tl.math, actDtype(x.l), s);
-            try m.owned.own(m.loras[n].a);
-            try m.owned.own(m.loras[n].b);
+            m.loras[n] = try text_lora.build(pair[0], pair[1], signs, block, ad.scale, act, s);
+            try m.owned.own(m.loras[n].at);
+            try m.owned.own(m.loras[n].bt);
             x.l.lora = &m.loras[n];
             n += 1;
             if (signs != null) rotated_a += 1;
@@ -350,29 +342,33 @@ fn attachTextLora(comptime Base: type, m: *Loaded, layers: []Base.Layer, path: [
         // Joined groups read one input: the join carries its parts' deltas, block-diagonal.
         switch (L.mixer) {
             .first => |*g| if (g.in.built()) {
-                if (try text_lora.join(&.{ g.qkv.lora, g.z.lora, g.a.lora, g.b.lora }, &g.in.widths, actDtype(&g.in.lin), s)) |j| {
+                if (try lora.joinRefs(&.{ g.qkv.lora, g.z.lora, g.a.lora, g.b.lora }, &g.in.widths, s)) |j| {
                     m.loras[n] = j;
-                    try m.owned.own(j.a);
-                    try m.owned.own(j.b);
+                    try m.owned.own(j.at);
+                    try m.owned.own(j.bt);
                     g.in.lin.lora = &m.loras[n];
                     n += 1;
                 }
             },
-            .second => |*a| if (a.qkv.built()) {
-                if (try text_lora.join(&.{ a.q.lin.lora, a.k.lin.lora, a.v.lin.lora }, a.qkv.widths[0..3], actDtype(&a.qkv.lin), s)) |j| {
+            .second => |*a| {
+                if (a.qkv.built()) if (try lora.joinRefs(&.{ a.q.lin.lora, a.k.lin.lora, a.v.lin.lora }, a.qkv.widths[0..3], s)) |j| {
                     m.loras[n] = j;
-                    try m.owned.own(j.a);
-                    try m.owned.own(j.b);
+                    try m.owned.own(j.at);
+                    try m.owned.own(j.bt);
                     a.qkv.lin.lora = &m.loras[n];
                     n += 1;
-                }
+                };
+                // The decode side copy is the same projection requantized: it carries the same adapter.
+                for ([_]*@TypeOf(a.q){ &a.q, &a.k, &a.v, &a.o }) |p| if (p.dq.w.ctx != null) {
+                    p.dq.lora = p.lin.lora;
+                };
             },
         }
         if (L.mlp.gu.built()) {
-            if (try text_lora.join(&.{ L.mlp.gate.lora, L.mlp.up.lora }, L.mlp.gu.widths[0..2], actDtype(&L.mlp.gu.lin), s)) |j| {
+            if (try lora.joinRefs(&.{ L.mlp.gate.lora, L.mlp.up.lora }, L.mlp.gu.widths[0..2], s)) |j| {
                 m.loras[n] = j;
-                try m.owned.own(j.a);
-                try m.owned.own(j.b);
+                try m.owned.own(j.at);
+                try m.owned.own(j.bt);
                 L.mlp.gu.lin.lora = &m.loras[n];
                 n += 1;
             }
@@ -380,8 +376,7 @@ fn attachTextLora(comptime Base: type, m: *Loaded, layers: []Base.Layer, path: [
     }
     try ad.finish(path);
     if (n == 0) return error.TextLoraEmpty;
-    tl.attached = true;
-    log.info("[text-lora] attached {d} projections/groups ({d} with A rotated into the Hadamard basis), scale {d}, math {s}\n", .{ n, rotated_a, ad.scale, @tagName(tl.math) });
+    log.info("[text-lora] attached {d} projections/groups ({d} with A rotated into the Hadamard basis), scale {d}, {s}\n", .{ n, rotated_a, ad.scale, @tagName(act) });
 }
 
 fn denseMlp(m: *Loaded, r: *ld.Reader, c: *const config.Config, i: usize, s: mlx.mlx_stream) !b.mlp.GatedMlp.Weights {

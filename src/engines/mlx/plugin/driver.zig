@@ -1103,8 +1103,6 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     const grow = streamGrowAt(config, @import("../admission/context.zig").getEffectiveContextLength(config), growthStart(&dir, ceiling, fit_key));
     const ask = servedAsk(config);
     var grant: abi.ContextGrant = .{};
-    // Set by THIS load's plugin when it attaches `--text-lora` (a previous model's load may have set it).
-    text_lora.cli().attached = false;
     const m = b.table.load(&.{
         .model_dir = abi.Str.of(model_dir),
         .dir = &dir,
@@ -1179,7 +1177,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     // An adapted model's delta matmuls pick their kernel by row count, so a verify row no longer reproduces serial
     // decode bit for bit: no row-exact claim, and no lane tiling (`tileLaneWeights`) under projections that read the
     // MLX layout.
-    if (text_lora.cli().attached and text_lora.appliesTo(model_dir)) xfm.config.row_exact_covered = false;
+    if (b.parsed.caps.text_lora and text_lora.appliesTo(model_dir)) xfm.config.row_exact_covered = false;
     const bound = try a.create(Bound);
     bound.* = .{ .table = b.table, .model = m, .drafters = caps.dflash_capture and trunk, .trunk = trunk };
     bind(bound, &b.parsed);

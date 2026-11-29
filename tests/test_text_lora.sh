@@ -4,13 +4,14 @@
 #   - a ZERO-B adapter on every target attaches and changes no byte of greedy output (the delta adds exactly nothing);
 #   - a random adapter changes the output, and a second server over it gives the same bytes (fixed at start);
 #   - an adapter tensor naming no projection fails the load instead of serving the model bare;
-#   - a relative --text-lora path is refused at start.
+#   - a relative --text-lora path is refused at start;
+#   - a routed-expert (MoE) pack, when TEXT_LORA_MOE names one, is refused by name before its weights load.
 # Adapters are SYNTHETIC rank-4 mlx-lm pairs (`<module>.lora_a` [in, r], `.lora_b` [r, out]) sized from each pack's
 # safetensors header and its config's per-module bits; no model weights are written. Greedy parity against mlx-lm
 # itself needs mlx-lm installed and is a separate check, not this script's.
 #
-#   ./tests/test_text_lora.sh [port]   # TEXT_LORA_PLAIN (default qwen35-4b), TEXT_LORA_PRISM (a name in the models
-#                                        # dir or an absolute path); missing packs SKIP
+#   ./tests/test_text_lora.sh [port]   # TEXT_LORA_PLAIN (default qwen35-4b), TEXT_LORA_PRISM, TEXT_LORA_MOE (each a
+#                                        # name in the models dir or an absolute path); missing packs SKIP
 
 set -uo pipefail
 source "$(dirname "$0")/lib/server.sh"
@@ -127,6 +128,20 @@ one_pack() {
 
 one_pack "${TEXT_LORA_PLAIN:-qwen35-4b}"
 [ -n "${TEXT_LORA_PRISM:-}" ] && one_pack "$TEXT_LORA_PRISM" || echo "== Prism: SKIP (set TEXT_LORA_PRISM to a prism_hadamard_qwen35 pack in $MODELS)"
+
+echo "== MoE"
+if [ -n "${TEXT_LORA_MOE:-}" ]; then
+  moe="$TEXT_LORA_MOE"; case "$moe" in /*) ;; *) moe="$MODELS/$moe" ;; esac
+  emit_adapter "$MODELS/${TEXT_LORA_PLAIN:-qwen35-4b}" "$TMP/moe" random >/dev/null
+  boot "$moe" --text-lora "$TMP/moe"
+  if curl -sf -m 5 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
+    bad "a MoE pack came up with --text-lora"
+  else
+    grep -q 'takes no text adapter' "$LOG" && ! grep -qi 'loaded .* weights\|\[load\] trunk' "$LOG" \
+      && ok "a MoE pack is refused by name before its weights load" || bad "MoE refused without its reason"
+  fi
+  srv_stop "$SRV"; SRV=""
+else skip "set TEXT_LORA_MOE to a qwen3_5_moe pack"; fi
 
 echo "== CLI"
 "$BIN" --serve --port "$PORT" --model "$MODELS/${TEXT_LORA_PLAIN:-qwen35-4b}" --text-lora relative/dir >"$LOG" 2>&1

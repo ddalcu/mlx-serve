@@ -44,7 +44,9 @@ const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../util/log.zig");
 
 /// Non-owning adapter reference installed on a linear layer. `at`/`bt` are
-/// pre-transposed bf16 so the hot path is two plain matmuls.
+/// pre-transposed so the hot path is two plain matmuls: bf16 for the image
+/// backends; a text adapter (`text_lora.zig`) keeps them in its trunk's
+/// activation dtype, `at` as a transposed view of contiguous `[r, in]` rows.
 pub const Ref = struct {
     at: mlx.mlx_array, // [in, r]
     bt: mlx.mlx_array, // [r, out]
@@ -493,6 +495,88 @@ fn stackRanks(refs: []const Ref, s: mlx.mlx_stream) !Ref {
     errdefer _ = mlx.mlx_array_free(bt);
     try mlx.check(mlx.mlx_concatenate_axis(&bt, vb, 0, s));
     return .{ .at = at, .bt = bt, .scale = 1.0 };
+}
+
+/// One `Ref` over a row-joined projection (`[p0 | p1 | ...]` along out, part `i` `widths[i]` wide) from its parts'
+/// refs: ranks side by side, `bt` block-diagonal with zero bands where a part has no adapter, so each part's slice of
+/// the joined delta is exactly its own. Each `bt` is scaled in its own dtype, as `stackRanks` does. `at` is stacked in
+/// its ROW layout (`[R, in]` contiguous, read through a transposed view): at one decode row MLX's row GEMV is far
+/// faster than the column reduction an `[in, R]` contiguous `at` takes. Null = no part has an adapter. New handles,
+/// evaluated.
+pub fn joinRefs(parts: []const ?*const Ref, widths: []const c_int, s: mlx.mlx_stream) !?Ref {
+    std.debug.assert(parts.len == widths.len and parts.len <= MAX_LORAS);
+    var total: c_int = 0;
+    var in: c_int = -1;
+    for (parts, widths) |p, w| {
+        total += w;
+        const q = p orelse continue;
+        const sh = mlx.getShape(q.at);
+        if (in >= 0 and sh[0] != in) return error.LoraJoinShape;
+        in = sh[0];
+        if (mlx.getShape(q.bt)[1] != w) return error.LoraJoinShape;
+    }
+    if (in < 0) return null;
+    var rows: [MAX_LORAS]mlx.mlx_array = undefined;
+    var bands: [MAX_LORAS]mlx.mlx_array = undefined;
+    var n: usize = 0;
+    defer for (rows[0..n], bands[0..n]) |r, b| {
+        _ = mlx.mlx_array_free(r);
+        _ = mlx.mlx_array_free(b);
+    };
+    var at_col: c_int = 0;
+    for (parts, widths) |p, w| {
+        defer at_col += w;
+        const q = p orelse continue;
+        const dt = mlx.mlx_array_dtype(q.bt);
+        const r = mlx.getShape(q.bt)[0];
+        rows[n] = mlx.mlx_array_new();
+        bands[n] = mlx.mlx_array_new();
+        n += 1;
+        try mlx.check(mlx.mlx_transpose(&rows[n - 1], q.at, s));
+        const f = mlx.mlx_array_new_float(q.scale);
+        defer _ = mlx.mlx_array_free(f);
+        var sc = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sc);
+        try mlx.check(mlx.mlx_astype(&sc, f, dt, s));
+        var b = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(b);
+        try mlx.check(mlx.mlx_multiply(&b, q.bt, sc, s));
+        const row = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(row);
+        var lo = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(lo);
+        var hi = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(hi);
+        if (at_col > 0) {
+            try mlx.check(mlx.mlx_zeros(&lo, &[_]c_int{ r, at_col }, 2, dt, s));
+            try mlx.check(mlx.mlx_vector_array_append_value(row, lo));
+        }
+        try mlx.check(mlx.mlx_vector_array_append_value(row, b));
+        if (total - at_col - w > 0) {
+            try mlx.check(mlx.mlx_zeros(&hi, &[_]c_int{ r, total - at_col - w }, 2, dt, s));
+            try mlx.check(mlx.mlx_vector_array_append_value(row, hi));
+        }
+        try mlx.check(mlx.mlx_concatenate_axis(&bands[n - 1], row, 1, s));
+    }
+    const va = mlx.mlx_vector_array_new_data(&rows, n);
+    defer _ = mlx.mlx_vector_array_free(va);
+    var stacked = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(stacked);
+    try mlx.check(mlx.mlx_concatenate_axis(&stacked, va, 0, s));
+    const vb = mlx.mlx_vector_array_new_data(&bands, n);
+    defer _ = mlx.mlx_vector_array_free(vb);
+    var out: Ref = .{ .at = mlx.mlx_array_new(), .bt = mlx.mlx_array_new(), .scale = 1.0 };
+    errdefer {
+        _ = mlx.mlx_array_free(out.at);
+        _ = mlx.mlx_array_free(out.bt);
+    }
+    try mlx.check(mlx.mlx_transpose(&out.at, stacked, s));
+    try mlx.check(mlx.mlx_concatenate_axis(&out.bt, vb, 0, s));
+    const both = [_]mlx.mlx_array{ out.at, out.bt };
+    const v = mlx.mlx_vector_array_new_data(&both, both.len);
+    defer _ = mlx.mlx_vector_array_free(v);
+    try mlx.check(mlx.mlx_eval(v));
+    return out;
 }
 
 /// Sum of `scale_i · (x @ Aᵀᵢ) @ Bᵀᵢ` over every attached adapter — the
