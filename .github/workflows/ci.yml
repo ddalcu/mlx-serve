@@ -201,14 +201,14 @@ jobs:
 
       - name: Compute Xcode cache key
         id: xcode
-        run: echo "xcode=$(xcodebuild -version | tr ' \n' '--')" >> "$GITHUB_OUTPUT"
+        run: echo "xcode=$(xcodebuild -version | tr ' \n' '--')-$(xcrun --show-sdk-build-version)" >> "$GITHUB_OUTPUT"
 
       # Dependencies (NIO, MCP, SwiftTerm, SwaTex) are most of a cold Swift
-      # build and only change with Package.resolved. Our own sources get fresh
-      # mtimes from checkout, so MLXCore always recompiles.
+      # build and only change with Package.swift / Package.resolved. Our own
+      # sources get fresh mtimes from checkout, so MLXCore always recompiles.
       - name: SwiftPM cache key
         id: swiftkey
-        run: echo "key=swiftpm-ci-${{ hashFiles('app/Package.resolved', 'scripts/patch-swatex-font-lookup.sh') }}-${{ steps.xcode.outputs.xcode }}" >> "$GITHUB_OUTPUT"
+        run: echo "key=swiftpm-ci-${{ hashFiles('app/Package.swift', 'app/Package.resolved', 'scripts/patch-swatex-font-lookup.sh') }}-${{ steps.xcode.outputs.xcode }}" >> "$GITHUB_OUTPUT"
 
       - name: Restore SwiftPM build
         id: swiftpm
@@ -223,12 +223,28 @@ jobs:
       - name: Build Swift app and tests
         id: compile
         working-directory: app
+        env:
+          CACHE_HIT: ${{ steps.swiftpm.outputs.cache-hit }}
         run: |
           # Catch a drifted SwaTex font-lookup patch here rather than at release
           # time (issue #233). Mirrors app/build.sh.
-          swift package resolve
+          RESOLVED_OK=false
+          if [ "$CACHE_HIT" = "true" ] && [ -d .build/checkouts ] && [ -f .build/workspace-state.json ]; then
+            if python3 -c 'import json, os, sys; pr = json.load(open("Package.resolved")); ws = json.load(open(".build/workspace-state.json"))["object"]["dependencies"]; ws_map = {d["packageRef"]["identity"]: (d.get("subpath", ""), d.get("state", {}).get("checkoutState", {}).get("revision")) for d in ws}; ok = all((e := ws_map.get(p.get("identity"))) is not None and e[0] and e[1] == p.get("state", {}).get("revision") and os.path.isdir(os.path.join(".build/checkouts", e[0])) for p in pr.get("pins", [])); sys.exit(0 if ok else 1)'; then
+              RESOLVED_OK=true
+            fi
+          fi
+          if [ "$RESOLVED_OK" = "true" ]; then
+            echo "SwiftPM checkouts match Package.resolved; skipping swift package resolve"
+          else
+            swift package resolve
+          fi
           bash ../scripts/patch-swatex-font-lookup.sh .build/checkouts/SwaTex
-          swift build --build-tests
+          if [ "$RESOLVED_OK" = "true" ]; then
+            swift build --build-tests --skip-update
+          else
+            swift build --build-tests
+          fi
 
       - name: Test Swift app
         working-directory: app
