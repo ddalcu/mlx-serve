@@ -2073,6 +2073,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     var dir_buf: [512]u8 = undefined;
     q8_tensors = 0;
     for (m.layers, 0..) |*L, i| L.* = try loadLayer(.{ .r = &r, .o = &m.owned, .layer = @intCast(i), .release = release, .oq = oq, .q8 = q8 }, c, @intCast(i));
+    try @import("experts_i8.zig").loadCopies(&m.owned, r.s, c, m.layers);
 
     const at: At = .{ .r = &r, .o = &m.owned, .release = release, .oq = oq, .q8 = q8 };
     const hidden: c_int = @intCast(c.hidden_size);

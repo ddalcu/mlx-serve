@@ -4706,6 +4706,70 @@ fn releaseMainDiffers(comptime path: @EnumLiteral()) !usize {
     return differ;
 }
 
+/// On the release, a 3,300-token prompt's last-row logits from a load with `EXPERTS_I8` at `on`, on slot `slot`.
+fn releaseLogitsI8(a: std.mem.Allocator, pack_dir: []const u8, on: bool, slot: u32) ![]f32 {
+    const env = @import("../../env.zig");
+    const ov = env.override(.MLX_SERVE_INKLING2_EXPERTS_I8, if (on) "1" else "0");
+    defer ov.restore();
+    var rel = try Release.open(a, pack_dir);
+    defer rel.close();
+    const snippet = [_]u32{ 1719, 220, 46389, 7, 77, 8, 25, 198, 149862, 150003, 149934, 196982, 220, 17, 25, 198, 149860, 149862, 150583, 149934, 198, 149862, 150583, 220, 46389, 7, 77, 196973, 220, 16, 8, 196986, 220, 46389, 7, 77, 196973, 220, 17, 8, 68019, 1719, 150935, 888, 7, 77, 8, 25, 198 };
+    const n: u32 = 3300;
+    const ids = try a.alloc(u32, n);
+    for (ids, 0..) |*x, i| x.* = snippet[i % snippet.len];
+    var cache = try test_cache.TestCache.init(std.heap.c_allocator, rel.parsed.shell.num_hidden_layers);
+    defer cache.deinit();
+    var h = [_]abi.Handle{cache.handle()};
+    var out: abi.ForwardOut = .{};
+    try testing.expect(plugin.table.forward(rel.m, &.{ .mode = .prefill, .logits = .last_row, .rows = n, .tokens = .of(ids), .slots = .of(&[_]u32{slot}), .positions = .of(&[_]u32{0}), .caches = .of(&h), .cache_ops = &test_cache.ops }, &out).isOk());
+    return conformance.consumeF32(a, out.logits);
+}
+
+// Bar: on the release (`INKLING2_RELEASE`), EXPERTS_I8 off serves a prompt's logits bit for bit before and after a load
+// with it on (nothing the int8 arm loads or latches reaches the off path), and on an M5 the on arm engages; its
+// distance from the off arm prints.
+test "inkling2 release: EXPERTS_I8 off serves the same logits around an EXPERTS_I8 load" {
+    const env = @import("../../env.zig");
+    const pack_dir = std.mem.span(env.get(.INKLING2_RELEASE) orelse return error.SkipZigTest);
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    kernels.resetEngaged(.experts_i8);
+    const before = try releaseLogitsI8(a, pack_dir, false, 50);
+    try testing.expect(!kernels.wasEngaged(.experts_i8));
+    const nax = @import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable();
+    const with = try releaseLogitsI8(a, pack_dir, true, 51);
+    try testing.expectEqual(nax, kernels.wasEngaged(.experts_i8));
+    const after = try releaseLogitsI8(a, pack_dir, false, 52);
+    var differ: usize = 0;
+    for (before, after) |x, y| {
+        if (@as(u32, @bitCast(x)) != @as(u32, @bitCast(y))) differ += 1;
+    }
+    var most: f64 = 0;
+    var mx_b: f64 = before[0];
+    var mx_w: f64 = with[0];
+    for (before, with) |x, y| {
+        most = @max(most, @abs(@as(f64, x) - y));
+        mx_b = @max(mx_b, x);
+        mx_w = @max(mx_w, y);
+    }
+    var zb: f64 = 0;
+    var zw: f64 = 0;
+    for (before, with) |x, y| {
+        zb += @exp(@as(f64, x) - mx_b);
+        zw += @exp(@as(f64, y) - mx_w);
+    }
+    var kl: f64 = 0;
+    for (before, with) |x, y| {
+        const lp = @as(f64, x) - mx_b - @log(zb);
+        const lq = @as(f64, y) - mx_w - @log(zw);
+        kl += @exp(lp) * (lp - lq);
+    }
+    std.debug.print("inkling2 release: EXPERTS_I8 off logits differ at {d} of {d} around an on load; on vs off: max |dlogit| {d:.4}, KL {d:.6}, top token {d} / {d}\n", .{ differ, before.len, most, kl, argmaxOf(before), argmaxOf(with) });
+    try testing.expectEqual(@as(usize, 0), differ);
+}
+
 /// Distances of a read's outputs `got` from the float64 read `want`: l2 and max.
 fn distances(got: []const f32, want: []const f64) [2]f64 {
     var l2: f64 = 0;

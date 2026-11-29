@@ -249,6 +249,12 @@ pub fn trunkQ8() bool {
     return @import("builtin").os.tag.isDarwin() and optIn(.MLX_SERVE_INKLING2_TRUNK_Q8);
 }
 
+/// `MLX_SERVE_INKLING2_EXPERTS_I8` (opt-in, inexact): a prompt chunk's expert GEMMs on int8 (`experts_i8.zig`), on a
+/// Metal build only; unset, the packed banks serve every load (main's path).
+pub fn expertsI8() bool {
+    return @import("builtin").os.tag.isDarwin() and optIn(.MLX_SERVE_INKLING2_EXPERTS_I8);
+}
+
 /// An opt-in arm (`.kill`, default "off" in `src/env.zig`): off unless set on. Its off arm is main's path, which an A/B
 /// compares it against. Read once a process, as the forward asks it every visit; a test build reads it at every call,
 /// so a test can flip it.

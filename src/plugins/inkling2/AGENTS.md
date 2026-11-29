@@ -167,6 +167,9 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
   bits keep MLX's gather, logged `gather_rowmap declined`.
 - **The 8-bit trunk is opt-in, inexact** (`TRUNK_Q8=1`; the release serves its dense trunk): made at load on Metal (attention,
   conv projections, embedding, head; affine 8, group 64) as `convert_inkling2.py --bits 8` stores it (`INKLING2_Q8_REF`).
+- **`EXPERTS_I8=1` is opt-in, inexact** (`experts_i8.zig`, NAX only): a prompt chunk's expert GEMMs on int8 from an int8
+  copy of each bank made at load beside the packed one (+25.5 GB, unbilled: the engine reads no plugin load bytes); the
+  MLP input's copy comes from `mid`/`norm_row` twins (main's text plus a tail), the down input from the gate_up epilogue.
 - CUDA keeps the dense trunk, synchronous eval points (`plugin.prefillAsync` asks for Metal) and no pipeline record:
   none is measured there.
 - **The first-launch pipelines are kept per build, machine and composition** (`fit_key.zig`, `~/.mlx-serve/inkling2`):
@@ -225,5 +228,6 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
   `_edges`/`_tree`; its `trunk_contract.zig`: `gate` (its prompt arm); its `vision_contract.zig`: the tower's kernels.
 - Contract entries owed (GPU proofs in `proof_test.zig` cover each): `pre`, `prep`, `mid`, `ups`, `downs`, `relattn`,
   `group`, `ups_grp`, `downs_grp`, `few_tail`, `topk_group`, `tile_scan`, `moe_wide`, `markov_fold_q8`,
-  `markov_pick_rnn`, and `relsplit_nax`/`relsplit_lanes` at f16, f32 and the tree arm.
+  `markov_pick_rnn`, `i8_gate_up`, `i8_down`, `mid_i8`, `norm_row_i8` (their f64 tests in `experts_i8.zig`), and
+  `relsplit_nax`/`relsplit_lanes` at f16, f32 and the tree arm.
 - Not verified: an image against mlx-lm's tower, the drafter's tokens against oMLX's.

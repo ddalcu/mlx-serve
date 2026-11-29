@@ -87,10 +87,16 @@ pub const Layer = struct {
     /// NVFP4's per-expert global scale over 6 x 448, `[experts]` f32; null = none.
     gate_up_scale: Array = .{},
     down_scale: Array = .{},
+    /// `EXPERTS_I8`'s int8 copies of `gate_up` and `down` (`experts_i8.convert`); null with the switch off.
+    gate_up_i8: I8Bank = .{},
+    down_i8: I8Bank = .{},
     /// Set on a looped layer, with its q, k, v and mlp message queries `[hidden, 4]`, held as a depth query.
     gates: ?Gates = null,
     message_query: Array = .{},
 };
+
+/// An expert bank as int8: `q` `[E, N, K]` and `s` `[E, N, K / group]` f32, a group's amax over 127.
+pub const I8Bank = struct { q: Array = .{}, s: Array = .{} };
 
 /// Six projections reading one input joined along their output rows (k | v | q | gate | r | sink on a sliding layer).
 pub const Joined6 = struct {
