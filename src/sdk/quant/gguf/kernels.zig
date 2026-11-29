@@ -96,8 +96,11 @@ pub fn headerFor(comptime ty: GgmlType) [:0]const u8 {
     return h;
 }
 
+/// The NAX gathers' bodies are TurboNAX's (`turbonax.decoded_gather`), composed over this file's decoders.
+const tnx_gather = @import("turbonax").decoded_gather;
+
 /// The matrix units' tensor ops, for `gather_nax`.
-const nax_include = "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n";
+const nax_include = tnx_gather.NAX_INCLUDE;
 
 pub const Kind = enum { dequant, matvec, matvec_cols, gather, gather_swiglu, matmat, gather_tile, gather_nax, gather_nax_gu };
 
@@ -269,11 +272,9 @@ pub fn source(comptime kind: Kind, comptime ty: GgmlType) [:0]const u8 {
             @embedFile("metal/kernels/gather_tile_head.metal") ++ tile_dispatch ++
             @embedFile("metal/kernels/gather_tile_tail.metal"),
         // MoE prefill on the matrix units (`gatherNax`).
-        .gather_nax => "threadgroup float buf[128 * (2 * UNIT + 8) / 2];\n" ++ stagedGrid(ty) ++
-            @embedFile("metal/kernels/gather_nax.metal"),
+        .gather_nax => tnx_gather.BUF ++ stagedGrid(ty) ++ tnx_gather.BODY,
         // The same over a gate and an up bank, the clipped SwiGLU on the pair (`gatherNaxSwiGLU`).
-        .gather_nax_gu => "threadgroup float buf[128 * (2 * UNIT + 8) / 2];\n" ++ stagedGrid(ty) ++
-            @embedFile("metal/kernels/gather_nax_gu.metal"),
+        .gather_nax_gu => tnx_gather.BUF ++ stagedGrid(ty) ++ tnx_gather.BODY_GU,
     };
 }
 
@@ -283,8 +284,8 @@ pub fn inputNames(comptime kind: Kind) []const [*:0]const u8 {
         .dequant => &.{"w"},
         .matvec, .matvec_cols, .matmat => &.{ "x", "w" },
         .gather, .gather_tile => &.{ "x", "w", "ids" },
-        .gather_nax => &.{ "x", "w", "offs", "tiles" },
-        .gather_nax_gu => &.{ "x", "wg", "wu", "offs", "tiles", "wts", "lim" },
+        .gather_nax => &tnx_gather.INPUTS,
+        .gather_nax_gu => &tnx_gather.INPUTS_GU,
         .gather_swiglu => &.{ "x", "wg", "wu", "ids", "sigtab" },
     };
 }

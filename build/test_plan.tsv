@@ -1295,6 +1295,7 @@ gpu	93	sdk.quant.fp_encode.test.fp encode: e8m0 / e4m3 scales and e2m1 codes are
 gpu	369	sdk.quant.fp_encode.test.fp encode: mx_scale_round_up's bit form and clip's clamp are MLX's steps on every float32 bit pattern
 gpu	11007	sdk.quant.gguf.contract.test.kernel contract gguf gathers: each declared launch is the shipped wrapper's, byte for byte
 gpu	5645	sdk.quant.gguf.contract.test.kernel contract gguf: each declared launch is the shipped wrapper's, byte for byte
+gpu	2000	sdk.quant.gguf.decoded_gather_test.test.decoded_gather: the NAX gathered GEMM over a row decoder and its fused gate+up (with and without the clip) match float64 on ragged expert runs; shifted experts, late rows and a dropped clip fail
 gpu	4072	sdk.quant.gguf.format.test.quant gguf: every block type multiplies through the table bit-equal to the direct kernels
 gpu	951	sdk.quant.gguf.kernels.test.GPU dequant equals the CPU reference for every type
 gpu	45	sdk.quant.gguf.kernels.test.GPU dequant of MXFP4 on every e8m0 scale code and every e2m1 code is MLX's mxfp4 dequant bit for bit (0xff NaN, -0)
