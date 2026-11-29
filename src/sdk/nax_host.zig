@@ -8,6 +8,9 @@ pub const fp4_scale_header = @import("quant/fp4.zig").SCALE_HEADER;
 /// The bf16 sigmoid table the paired gather's SwiGLU epilogue reads (MLX's sigmoid at every bf16 bit pattern).
 pub const sigmoidTable = @import("blocks/hc/hc_prefill.zig").sigmoidTable;
 
+/// MLX's steel NAX headers (defines, type_traits, integral_constant, nax), which TurboNAX's MLX-order GEMM inlines.
+pub const steel = @import("mlx_steel_sources");
+
 /// The unfused SwiGLU references of the gathers' tests.
 pub const clampedSwiGLU = @import("blocks/mlp/activations.zig").clampedSwiGLU;
 pub const fusedSwiGLU = @import("blocks/mlp/fused_activations.zig").fusedSwiGLU;

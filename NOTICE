@@ -515,8 +515,8 @@ with the headers it includes, embedded from the pinned submodule (Copyright
 same way.
 
 `src/plugins/deepseek_v41/kernels/gemv_twin.metal` ports MLX's `GEMVKernel`
-(`gemv.h`), and `src/plugins/deepseek_v41/kernels/gate_gemm_nt.metal` and
-`gate_gemm_loop.metal` port MLX's fused NAX GEMM
+(`gemv.h`), and TurboNAX's `src/mlx_gemm/mlx_gemm_nt.metal` and
+`mlx_gemm_loop.metal` (deepseek_v41's router GEMM) port MLX's fused NAX GEMM
 (`steel/gemm/kernels/steel_gemm_fused_nax.h`) by way of turboexl3's copy
 (Copyright (c) 2023-2025 Apple Inc., MIT License).
 
