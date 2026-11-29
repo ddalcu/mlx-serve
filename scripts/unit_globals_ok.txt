@@ -66,7 +66,7 @@ sdk.ane.offload.chip_brand_buf
 sdk.ane.offload.chip_brand_len
 sdk.blocks.attention.attn256.fused256_last_dispatch_count
 sdk.blocks.attention.decode_attn_quant.attn_dq_requant_cached
-sdk.blocks.attention.lane_attn.chain_cache
+attention.lane_attn.chain_cache
 sdk.blocks.attention.sdpa.nax_sdpa_avail_cache
 sdk.blocks.dit.w8a8.signs_cache
 sdk.blocks.gdn.decode.k1_cache
@@ -89,7 +89,7 @@ plugins.qwen4_exp.trunk.moe.moeMLP2WithRouter.Once.logged.3
 plugins.qwen4_exp.trunk.moe.moeMLP2WithRouter.Once.logged.4
 sdk.blocks.moe.moe_cuda.env_enabled
 sdk.blocks.moe.moe_prefill_cuda.env_enabled
-sdk.blocks.qmm.qmm_int8.cfg_cache
+qmm.qmm_int8.cfg_cache
 sdk.blocks.qmm.qmv2.cfg_cache
 sdk.blocks.qmm.qmv2.rows_cfg_cache
 sdk.blocks.qmm.qmv_cuda.enabled_cache
@@ -107,7 +107,15 @@ sdk.blocks.linear.verify_projection.verify_wide_configs
 sdk.quant.foreign.registry
 
 # DeepSeek-V4.1's kernel caches and the Markov chain's weight check (each unit makes its own on first use)
-plugins.deepseek_v41.prompt.gate_gemm.kern
+mlx_gemm.mlx_gemm.kern
 plugins.deepseek_v41.deepseek_v41.hcf_k
 plugins.deepseek_v41.spec.markov.conf_seen
 plugins.deepseek_v41.spec.markov.conf_exact
+
+# TurboNAX's kernels (the `turbonax` package's paths): plan and config caches, placeholder arrays, a decline reason
+# the caller reads after its own call
+qmm.lane_qmm.mdims_cache
+attention.qkv_mpp.cfgs
+gather.gather.no_route
+gather.gather.no_wt
+gather.gather.routed_decline
