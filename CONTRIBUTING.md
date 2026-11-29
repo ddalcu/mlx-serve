@@ -27,6 +27,11 @@ Open an issue with:
 7. **Agents: use Claude** if you can. Any model is welcome, but the PR meets 1-6 regardless of who wrote it.
 8. **Dont break other hardware numbers** Try your best not to do harm for other M series chips, we maintain compatability with M1,2,3,4,5,6
 9. **Dont regress on other models** Sometimes when you tune a knob, it will detune somewhere else, make sure to cross check, download the other models and test them as well. (ex: Qwen 27b vs Qwen 9b) (within reason)
+10. **After you open PR, monitor it** We have a automated bot that reviews your code, setup a 5 minute monitor for code review, and fix issues it asks you, or comment if its incorrect, dont just close session and leave the PR hanging.
+11. **Follow all rules in AGENTS.md** especially the conventions section. Dont push un-tested AI slop. If you dont follow it, its declined.
+12. **New models** We dont aim to be a project that supports all models, just the good ones that score well. Do your research, look at benchmarks, old models that are outdated and perform worse than newer options are automatically declined. If you want to add support for a model that might not get approved, use our plugin system instead and add to https://github.com/CommunityServe/plugins
+13. **ALWAYS SELF REVIEW** spawn a subagent to review your own code, and apply those fixes before pushing.
+14. **Remember the Swift app** when adding new flags to the CLI, or new features, consider exposing it in the swift app as well if it makes sense...but not always.
 
 ## Showing the numbers
 
