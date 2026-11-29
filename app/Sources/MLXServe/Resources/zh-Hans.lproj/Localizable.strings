@@ -2571,4 +2571,5 @@
 "Logits (slower)" = "Logits（较慢）";
 "Adaptive (slower)" = "自适应（较慢）";
 "Off (Default)" = "关闭（默认）";
+"Default (pack)" = "默认（模型包）";
 "Custom (kept)" = "自定义（保留）";

@@ -2053,7 +2053,7 @@ private struct LocalModelRow: View {
             : SocketBadge(stone: nil, skull: false)
         settingBadges = ModelOverrideBadges.badges(override, modelType: model.modelType,
                                                    engines: ModelSettingsApply.row(for: model.path, in: appState.server.allModels)?.engines,
-                                                   socket: socket)
+                                                   socket: socket, modelPath: model.path)
     }
 
     private func revealInFinder() {

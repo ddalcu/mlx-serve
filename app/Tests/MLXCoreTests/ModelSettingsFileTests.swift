@@ -222,6 +222,24 @@ final class ModelSettingsFileTests: XCTestCase {
         XCTAssertEqual(ContextIncreaseTarget.resolve(hasOverride: true), .modelSettings)
         XCTAssertEqual(ContextIncreaseTarget.resolve(hasOverride: false), .appSettings)
     }
+
+    func testHiddenOnlyLoopCdRouteSupportsDefaultOffHiddenAndCustom() {
+        var o = ModelOverride()
+        XCTAssertEqual(o.loopCdSelection(for: .hiddenOnly), "")
+        o.setLoopCdSelection("off")
+        XCTAssertEqual(o.loopCd as? String, "off")
+        XCTAssertEqual(o.loopCdSelection(for: .hiddenOnly), "off")
+        o.setLoopCdSelection("hidden")
+        XCTAssertEqual(o.loopCd as? String, "hidden")
+        XCTAssertEqual(o.loopCdSelection(for: .hiddenOnly), "hidden")
+        o.loopCd = "logits"
+        XCTAssertEqual(o.loopCdSelection(for: .hiddenOnly), "custom", "unsupported mode on hiddenOnly stays custom")
+        o.setLoopCdSelection("")
+        XCTAssertNil(o.loopCd)
+        XCTAssertEqual(ModelSettingsApply.loopCdRoute(modelType: "inkling2_loop"), .inkling2)
+        XCTAssertEqual(ModelSettingsApply.loopCdRoute(modelType: "looped_qwen38"), .hiddenOnly)
+        XCTAssertNil(ModelSettingsApply.loopCdRoute(modelType: "qwen3_5"))
+    }
 }
 
 /// The gauge and the turn budget read the context the SERVER advertises for

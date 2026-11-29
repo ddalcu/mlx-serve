@@ -2503,4 +2503,5 @@
 "Logits (slower)" = "로짓(더 느림)";
 "Adaptive (slower)" = "적응형(더 느림)";
 "Off (Default)" = "끔(기본값)";
+"Default (pack)" = "기본값(팩)";
 "Custom (kept)" = "사용자 지정(유지됨)";

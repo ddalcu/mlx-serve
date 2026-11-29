@@ -31,8 +31,8 @@ enum MtpAcceptanceChoice: String, CaseIterable {
     }
 }
 
-/// LoopCD mode names of the server's `loopcd` field (Inkling 2 Mini). Hidden costs nothing; the other two run the
-/// final layers a second time.
+/// LoopCD mode names of the server's `loopcd` field. Hidden costs nothing; Logits and Adaptive run the final layers
+/// a second time (Inkling 2 Mini).
 enum LoopCdChoice: String, CaseIterable {
     case hidden
     case logits
@@ -43,6 +43,41 @@ enum LoopCdChoice: String, CaseIterable {
         case .hidden: "Hidden (no extra cost)"
         case .logits: "Logits (slower)"
         case .adaptive: "Adaptive (slower)"
+        }
+    }
+}
+
+/// Which LoopCD modes a looped model family supports in Model Settings.
+enum LoopCdRoute: Equatable {
+    /// Inkling 2 Mini: defaults to off; supports hidden, logits, adaptive.
+    case inkling2
+    /// Looped Qwen3.8: pack defaults to hidden (at T>=3); supports default, off, and hidden.
+    case hiddenOnly
+
+    var defaultLabel: String {
+        switch self {
+        case .inkling2: "Off (Default)"
+        case .hiddenOnly: "Default (pack)"
+        }
+    }
+
+    var choices: [LoopCdChoice] {
+        switch self {
+        case .inkling2: LoopCdChoice.allCases
+        case .hiddenOnly: [.hidden]
+        }
+    }
+
+    var allowsExplicitOff: Bool {
+        self == .hiddenOnly
+    }
+
+    var helpText: String {
+        switch self {
+        case .inkling2:
+            "Pushes the final loop pass away from an earlier one. Changes output; Logits and Adaptive run the final layers twice, so decode is slower."
+        case .hiddenOnly:
+            "Extrapolates the hidden state across recurrent core passes at zero extra cost. Pack default enables Hidden (ω=0.15) at 3+ passes."
         }
     }
 }
@@ -130,15 +165,23 @@ struct ModelOverride: Equatable {
 
     var isEmpty: Bool { !hasSettings && extra.isEmpty }
 
-    /// The picker's value: "" off, a mode name, or "custom" for a tuned object or a value no mode names (kept until a
-    /// mode or off replaces it).
+    /// The picker's value: "" off/default, a supported mode name, "off" (when the route has a non-off pack default),
+    /// or "custom" for a tuned object or a value no mode names (kept until a mode or default replaces it).
     var loopCdSelection: String {
-        get {
-            guard let l = loopCd else { return "" }
-            guard let s = l as? String else { return "custom" }
-            return s == "off" ? "" : LoopCdChoice(rawValue: s) == nil ? "custom" : s
-        }
-        set { if newValue != "custom" { loopCd = newValue.isEmpty ? nil : newValue } }
+        get { loopCdSelection(for: .inkling2) }
+        set { setLoopCdSelection(newValue) }
+    }
+
+    func loopCdSelection(for route: LoopCdRoute) -> String {
+        guard let l = loopCd else { return "" }
+        guard let s = l as? String else { return "custom" }
+        if s == "off" { return route.allowsExplicitOff ? "off" : "" }
+        guard let choice = LoopCdChoice(rawValue: s), route.choices.contains(choice) else { return "custom" }
+        return s
+    }
+
+    mutating func setLoopCdSelection(_ newValue: String) {
+        if newValue != "custom" { loopCd = newValue.isEmpty ? nil : newValue }
     }
     /// True when any field the sheet edits is set.
     var hasSettings: Bool {

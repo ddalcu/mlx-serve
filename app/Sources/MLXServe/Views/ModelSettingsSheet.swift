@@ -55,9 +55,30 @@ enum ModelSettingsApply {
         modelType == "prism_hadamard_qwen35"
     }
 
-    /// LoopCD contrasts the passes of a looped model (Inkling 2 Mini).
-    static func hasLoopCdRoute(modelType: String?) -> Bool {
-        modelType == "inkling2_loop"
+    /// LoopCD contrasts the passes of a looped model (Inkling 2 Mini or Looped Qwen3.8).
+    static func loopCdRoute(modelType: String?, path: String? = nil) -> LoopCdRoute? {
+        if modelType == "inkling2_loop" { return .inkling2 }
+        if modelType == "looped_qwen38" { return .hiddenOnly }
+        if let mt = modelType,
+           (mt == "qwen3_5" || mt == "qwen3_5_text" || mt == "prism_hadamard_qwen35"),
+           let path, isLoopedQwenPack(at: path) {
+            return .hiddenOnly
+        }
+        return nil
+    }
+
+    static func hasLoopCdRoute(modelType: String?, path: String? = nil) -> Bool {
+        loopCdRoute(modelType: modelType, path: path) != nil
+    }
+
+    private static func isLoopedQwenPack(at path: String) -> Bool {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: (path as NSString).appendingPathComponent("loop_adapter.safetensors")) {
+            return true
+        }
+        guard let data = fm.contents(atPath: (path as NSString).appendingPathComponent("config.json")),
+              let text = String(data: data, encoding: .utf8) else { return false }
+        return text.contains("\"looped_qwen\"")
     }
 }
 
@@ -128,9 +149,14 @@ struct ModelSettingsSheet: View {
         ModelSettingsApply.hasInt8PrefillRoute(modelType: appState.localModels.first { $0.path == request.path }?.modelType)
     }
 
-    private var hasLoopCdRoute: Bool {
-        ModelSettingsApply.hasLoopCdRoute(modelType: appState.localModels.first { $0.path == request.path }?.modelType)
+    private var loopCdRoute: LoopCdRoute? {
+        ModelSettingsApply.loopCdRoute(
+            modelType: appState.localModels.first { $0.path == request.path }?.modelType,
+            path: request.path
+        )
     }
+
+    private var hasLoopCdRoute: Bool { loopCdRoute != nil }
 
     private var rows: (mtp: Bool, acceptance: Bool) {
         if isGguf { return (false, false) }
@@ -283,15 +309,17 @@ struct ModelSettingsSheet: View {
                 }
                 .help("Faster prompt processing by quantizing activations to int8. Changes numerics; needs an M5-class GPU.")
                 }
-                if hasLoopCdRoute {
+                if let route = loopCdRoute {
+                let currentSelection = override.loopCdSelection(for: route)
                 Picker("LoopCD", selection: Binding(
-                    get: { override.loopCdSelection },
-                    set: { override.loopCdSelection = $0 })) {
-                    Text("Off (Default)").tag("").font(.app(.body))
-                    ForEach(LoopCdChoice.allCases, id: \.rawValue) { Text(L10n.text($0.label)).tag($0.rawValue) }
-                    if override.loopCdSelection == "custom" { Text("Custom (kept)").tag("custom").font(.app(.body)) }
+                    get: { override.loopCdSelection(for: route) },
+                    set: { override.setLoopCdSelection($0) })) {
+                    Text(L10n.text(route.defaultLabel)).tag("").font(.app(.body))
+                    if route.allowsExplicitOff { Text(L10n.text("Off")).tag("off").font(.app(.body)) }
+                    ForEach(route.choices, id: \.rawValue) { Text(L10n.text($0.label)).tag($0.rawValue) }
+                    if currentSelection == "custom" { Text("Custom (kept)").tag("custom").font(.app(.body)) }
                 }
-                .help("Pushes the final loop pass away from an earlier one. Changes output; Logits and Adaptive run the final layers twice, so decode is slower.")
+                .help(L10n.text(route.helpText))
                 }
                 if !engineChoices.isEmpty {
                 Picker("Engine", selection: Binding(

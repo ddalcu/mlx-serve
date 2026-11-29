@@ -831,16 +831,44 @@ class DownloadManager: ObservableObject {
                 throw URLError(.cannotParseResponse)
             }
 
-            // The shard index lists the checkpoint's own parts; `weightDefect`
-            // flags the folder "Missing shards" for any it names that is absent.
-            // Unreadable = the old allowlist alone.
-            var indexed: Set<String> = []
-            if files.contains(where: { ($0["path"] as? String) == "model.safetensors.index.json" }),
-               let indexURL = Self.hubURL("/\(repoId)/resolve/main/model.safetensors.index.json"),
-               let (indexData, _) = try? await DownloadSession.shared.data(for: Self.hfApiRequest(indexURL)) {
-                indexed = Self.indexedShardNames(fromIndexData: indexData) ?? []
+            // Overlay pack (`overlay.json`): download only the small adapter/sidecar
+            // files through this same transfer loop and materialize a zero-copy
+            // symlinked pack over an existing local base model (0 GB base re-download),
+            // or fetch the RAM-matched default base automatically when none is on disk.
+            var overlayContext: (manifest: OverlayPack.Manifest, baseDir: String, localNames: [String: String])? = nil
+            let neededFiles: [(String, Int64)]
+            if selection == .chatDefault, destDirOverride == nil,
+               files.contains(where: { ($0["path"] as? String) == OverlayPack.manifestName }),
+               let overlayURL = Self.hubURL("/\(repoId)/resolve/main/\(OverlayPack.manifestName)") {
+                let (overlayData, _) = try await DownloadSession.shared.data(for: Self.hfApiRequest(overlayURL))
+                let manifest = try OverlayPack.parseManifest(data: overlayData)
+                var sizeByPath: [String: Int64] = [:]
+                for entry in files {
+                    guard let p = entry["path"] as? String, (entry["type"] as? String) == "file" else { continue }
+                    sizeByPath[p] = entry["size"] as? Int64 ?? (entry["size"] as? Int).map { Int64($0) } ?? 0
+                }
+                var list: [(String, Int64)] = []
+                var localNames: [String: String] = [:]
+                for f in manifest.files {
+                    guard let size = sizeByPath[f.remote] else { throw OverlayPack.Error.missingOverlayFile(f.remote) }
+                    list.append((f.remote, size))
+                    localNames[f.remote] = f.local
+                }
+                let baseDir = try await resolveOverlayBase(repoId: repoId, manifest: manifest)
+                overlayContext = (manifest, baseDir, localNames)
+                neededFiles = list
+            } else {
+                // The shard index lists the checkpoint's own parts; `weightDefect`
+                // flags the folder "Missing shards" for any it names that is absent.
+                // Unreadable = the old allowlist alone.
+                var indexed: Set<String> = []
+                if files.contains(where: { ($0["path"] as? String) == "model.safetensors.index.json" }),
+                   let indexURL = Self.hubURL("/\(repoId)/resolve/main/model.safetensors.index.json"),
+                   let (indexData, _) = try? await DownloadSession.shared.data(for: Self.hfApiRequest(indexURL)) {
+                    indexed = Self.indexedShardNames(fromIndexData: indexData) ?? []
+                }
+                neededFiles = Self.selectNeededFiles(from: files, selection: selection, indexedShards: indexed)
             }
-            let neededFiles = Self.selectNeededFiles(from: files, selection: selection, indexedShards: indexed)
 
             // A download that matches NOTHING must say so. `LiquidAI/LFM2.5-2.6B-MLX`
             // keeps every model in a quant subfolder and has no loadable file at
@@ -867,7 +895,8 @@ class DownloadManager: ObservableObject {
             }
 
             for (idx, (filePath, fileSize)) in neededFiles.enumerated() {
-                let destPath = (destDir as NSString).appendingPathComponent(selection.localPath(forRemote: filePath))
+                let localRel = overlayContext?.localNames[filePath] ?? selection.localPath(forRemote: filePath)
+                let destPath = (destDir as NSString).appendingPathComponent(localRel)
                 let partialPath = destPath + ".partial"
 
                 // Create subdirectories if needed
@@ -947,6 +976,10 @@ class DownloadManager: ObservableObject {
                 downloads[repoId]?.progress = totalSize > 0 ? Double(downloadedSize) / Double(totalSize) : 0
             }
 
+            if let ov = overlayContext {
+                downloads[repoId]?.statusText = "Linking base weights..."
+                try OverlayPack.materialize(manifest: ov.manifest, baseDir: ov.baseDir, destDir: destDir)
+            }
             if destDirOverride == nil { PackSource(repo: repoId, subfolder: selection.subfolder).write(dir: destDir) }
             downloads[repoId] = DownloadState(progress: 1.0, status: .completed, statusText: "Complete",
                                                fileIndex: neededFiles.count, fileCount: neededFiles.count)
@@ -960,6 +993,30 @@ class DownloadManager: ObservableObject {
                 presentFailureAlert(repoId: repoId, message: message)
             }
         }
+    }
+
+    private func resolveOverlayBase(repoId: String, manifest: OverlayPack.Manifest) async throws -> String {
+        if let found = OverlayPack.findLocalBase(matching: manifest.baseMatch, inRoots: readRoots) {
+            downloads[repoId]?.statusText = "Reusing local \((found as NSString).lastPathComponent) (0 GB base download)..."
+            return found
+        }
+        guard let baseRepo = manifest.defaultBaseRepo(ramGB: OverlayPack.physicalRamGB) else {
+            throw OverlayPack.Error.missingBaseModel
+        }
+        downloads[repoId]?.statusText = "Downloading base model \(baseRepo)..."
+        await download(repoId: baseRepo, alertOnFailure: false)
+        try Task.checkCancellation()
+        if downloads[baseRepo]?.status != .completed {
+            let why = downloads[baseRepo]?.error ?? "Base model download failed"
+            throw NSError(domain: "MLXServe.Download", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "Base model \(baseRepo) failed: \(why)"
+            ])
+        }
+        guard let resolved = existingModelDir(for: baseRepo)
+            ?? OverlayPack.findLocalBase(matching: manifest.baseMatch, inRoots: readRoots) else {
+            throw OverlayPack.Error.missingBaseModel
+        }
+        return resolved
     }
 
     /// List the servable `.gguf` paths a HuggingFace repo publishes, RECURSIVELY

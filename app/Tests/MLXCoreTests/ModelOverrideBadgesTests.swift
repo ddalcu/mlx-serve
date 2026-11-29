@@ -39,6 +39,22 @@ final class ModelOverrideBadgesTests: XCTestCase {
         XCTAssertEqual(badges(o, type: "qwen3"), [])
     }
 
+    func testLoopCdBadgeShowsOnLoopedModelsOnly() {
+        var o = ModelOverride()
+        o.setLoopCdSelection("hidden")
+        let ink = badges(o, type: "inkling2_loop")
+        XCTAssertEqual(ink.map(\.text), ["LoopCD hidden"])
+        XCTAssertTrue(ink[0].lossy)
+
+        var off = ModelOverride()
+        off.setLoopCdSelection("off")
+        let lq = badges(off, type: "looped_qwen38")
+        XCTAssertEqual(lq.map(\.text), ["LoopCD off"])
+        XCTAssertFalse(lq[0].lossy)
+
+        XCTAssertEqual(badges(o, type: "qwen3"), [])
+    }
+
     func testKvCacheAndContextShareOneBadge() {
         var o = ModelOverride()
         o.kvQuant = .bits4

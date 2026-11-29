@@ -5,7 +5,7 @@ import Foundation
 struct OverrideBadge: Equatable, Identifiable {
     /// Declaration order is display order: what decides where and how the model
     /// runs comes first, so the overflow cuts the prompt-level knobs.
-    enum Kind: Int { case engine, speculation, kvCache, sampling, kwargs }
+    enum Kind: Int { case engine, loopCd, speculation, kvCache, sampling, kwargs }
 
     let kind: Kind
     var text: String
@@ -26,7 +26,8 @@ enum ModelOverrideBadges {
     /// which shows without any override: a pack's own MTP head is not a setting.
     /// `engines` is what the running server says can serve the model (nil or empty:
     /// unknown); a stored engine outside it is not in effect and shows no badge.
-    static func badges(_ o: ModelOverride, modelType: String, engines: [String]?, socket: SocketBadge) -> [OverrideBadge] {
+    static func badges(_ o: ModelOverride, modelType: String, engines: [String]?, socket: SocketBadge,
+                       modelPath: String? = nil) -> [OverrideBadge] {
         var out: [OverrideBadge] = []
 
         if let e = o.engineChoice, engines.map({ $0.isEmpty || $0.contains(e) }) ?? true {
@@ -34,6 +35,15 @@ enum ModelOverrideBadges {
                                      help: "Engine: " + ModelSettingsApply.engineLabel(e)))
         } else if ModelSettingsApply.hasInt8PrefillRoute(modelType: modelType), o.int8Prefill == true {
             out.append(OverrideBadge(kind: .engine, text: "Int8", help: "Engine: lossy int8 prefill", lossy: true))
+        }
+
+        if let route = ModelSettingsApply.loopCdRoute(modelType: modelType, path: modelPath) {
+            let sel = o.loopCdSelection(for: route)
+            if !sel.isEmpty {
+                let text = sel == "off" ? "LoopCD off" : "LoopCD \(sel)"
+                out.append(OverrideBadge(kind: .loopCd, text: text,
+                                         help: "LoopCD: \(sel)", lossy: sel != "off"))
+            }
         }
 
         let lossyAcceptance = o.mtpAcceptance == .typical || o.mtpAcceptance == .tokenv3
