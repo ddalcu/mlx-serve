@@ -42,12 +42,14 @@ pub const COOP = kernelSource("kernels/qmm/lane_qmm_coop_head.metal") ++ "\n" ++
 // the weight and scale addresses differ (and rows past N load zeros).
 pub const PREFILL = kernelSource("kernels/qmm/lane_qmm_prefill.metal");
 
-// The opt-in, LOSSY int8 prefill (a model's `int8_prefill` setting): MLX's
+// The LOSSY int8 prefill, armed per owner (`setInt8Prefill`): MLX's
 // int8 affine qmm (`affine_qmm_t_int_nax`) over a tiled 4-, 6- or 8-bit
 // weight, after `INT8_QUANT` quantizes each 64-group of the prompt rows to int8.
 pub const INT8 = kernelSource("kernels/qmm/lane_qmm_int8.metal");
 pub const INT8_HEAD = kernelSource("kernels/qmm/lane_qmm_int8_head.metal");
 pub const INT8_QUANT = kernelSource("kernels/qmm/lane_qmm_int8_quant.metal");
+/// The quantizer runs no tensor ops: the standard library alone.
+pub const QUANT_HEADER = "#include <metal_stdlib>\nusing namespace metal;\n";
 
 pub fn int8Header() ![:0]const u8 {
     if (int8_header) |h| return h;
@@ -344,7 +346,8 @@ fn kernelFor(key: KernelKey) !mlx.mlx_fast_metal_kernel {
     const out_vec = mlx.mlx_vector_string_new_data(out_names.ptr, out_names.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
     const header: [*:0]const u8 = switch (key.kind) {
-        .prefill, .quant => (try prefillHeader()).ptr,
+        .prefill => (try prefillHeader()).ptr,
+        .quant => QUANT_HEADER,
         .int8 => (try int8Header()).ptr,
         else => HEADER,
     };
@@ -476,15 +479,16 @@ pub fn int8QuantizeRows(x: mlx.mlx_array, k: c_int, bits: c_int, s: mlx.mlx_stre
 }
 
 /// The int8 prefill of a prompt-width call on a tiled weight, or null where it declines: 5-bit codes (MLX's int8
-/// loader reads 4, 6 and 8) or a view off the 64-column tile; the fp prefill serves those.
+/// loader reads 4, 6 and 8) or a width that is no multiple of 64 (its output tile); the fp prefill serves those.
 fn int8Prefill(t: Tiled, rows: c_int, x: mlx.mlx_array, xs: []const c_int, n: c_int, k: c_int, s: mlx.mlx_stream) !?mlx.mlx_array {
-    if (t.bits == 5 or @rem(n, 64) != 0) {
+    if (t.bits == 5) {
         if (!int8_declined_logged) {
             int8_declined_logged = true;
-            log.info("[lane] int8 prefill declined: {d}-bit, n {d} (MLX's int8 loader reads 4, 6 and 8 bits on 64-column tiles); the fp prefill serves it\n", .{ t.bits, n });
+            log.info("[lane] int8 prefill declined: 5-bit weights (MLX's int8 loader reads 4, 6 and 8 bits); the fp prefill serves them\n", .{});
         }
         return null;
     }
+    if (@rem(n, 64) != 0) return null;
     const rpad = @divTrunc(rows + 63, 64) * 64;
     var x2 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(x2);
@@ -870,21 +874,23 @@ fn int8Activation(x: mlx.mlx_array, k: c_int, s: mlx.mlx_stream) !mlx.mlx_array 
     return out;
 }
 
-test "lane_qmm: int8 prefill on a tiled weight is the int8 activation's fp32 product at 4, 6 and 8 bits, whole and for every row view; 5 bits keeps the fp prefill's bits" {
+test "lane_qmm: int8 prefill on a tiled weight is the int8 activation's fp32 product at 4, 6 and 8 bits and both column tiles, whole and for every row view; 5 bits keeps the fp prefill's bits" {
     if (!@import("../../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const owner: usize = 7;
     defer release(owner);
     setInt8Prefill(owner, true);
-    for ([_]u32{ 4, 5, 6, 8 }) |bits| {
-        const widths = [_]c_int{ 512, 512 };
-        const n: c_int = 1024;
+    // 1056 columns tile a 4-bit weight at 32 (a GDN joined projection's shape; its view starts at row 544), 1024 at 64.
+    for ([_][2]c_int{ .{ 4, 1024 }, .{ 4, 1056 }, .{ 5, 1024 }, .{ 6, 1024 }, .{ 8, 1024 } }) |c| {
+        const bits: u32 = @intCast(c[0]);
+        const n: c_int = c[1];
+        const widths = [_]c_int{ n - 512, 512 };
         const k: c_int = 1024;
-        const t = try quantizedBits(n, k, bits, 600 + bits, s);
+        const t = try quantizedBits(n, k, bits, 600 + bits + @as(u64, @intCast(n)), s);
         defer for (t) |a| {
             _ = mlx.mlx_array_free(a);
         };
-        const view = [3]mlx.mlx_array{ try rowsOf(t[0], 512, 512, s), try rowsOf(t[1], 512, 512, s), try rowsOf(t[2], 512, 512, s) };
+        const view = [3]mlx.mlx_array{ try rowsOf(t[0], n - 512, 512, s), try rowsOf(t[1], n - 512, 512, s), try rowsOf(t[2], n - 512, 512, s) };
         defer for (view) |a| {
             _ = mlx.mlx_array_free(a);
         };
@@ -903,7 +909,7 @@ test "lane_qmm: int8 prefill on a tiled weight is the int8 activation's fp32 pro
             const before = int8_prefill_engaged;
             const y = (try tiledQmm(x, w, s)).?;
             defer _ = mlx.mlx_array_free(y);
-            if (bits == 5) {
+            if (bits == 5 or @rem(mlx.getShape(w)[0], 64) != 0) {
                 try testing.expectEqual(before, int8_prefill_engaged);
                 setInt8Prefill(owner, false);
                 const fp = (try tiledQmm(x, w, s)).?;

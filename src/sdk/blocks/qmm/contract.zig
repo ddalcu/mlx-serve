@@ -1302,7 +1302,7 @@ fn laneInt8Launch(comptime bits: u32) metal.Launch {
 }
 
 fn laneQuantLaunch(comptime bits: u32) metal.Launch {
-    return .{ .name = std.fmt.comptimePrint("msv_lane_qmm_quant_b{d}", .{bits}), .inputs = &.{"X"}, .outputs = &.{ "XQ", "XS" }, .source = laneSource(lane_qmm.INT8_QUANT, bits, true), .header = lane_qmm.HEADER, .tg_bytes = 0, .m1 = 1024, .m2 = 1024, .min_gen = 17 };
+    return .{ .name = std.fmt.comptimePrint("msv_lane_qmm_quant_b{d}", .{bits}), .inputs = &.{"X"}, .outputs = &.{ "XQ", "XS" }, .source = laneSource(lane_qmm.INT8_QUANT, bits, true), .header = lane_qmm.QUANT_HEADER, .tg_bytes = 0, .m1 = 1024, .m2 = 1024, .min_gen = 17 };
 }
 
 var lane_int8_launches = [_]metal.Launch{ laneInt8Launch(4), laneInt8Launch(6), laneInt8Launch(8) };
@@ -1319,7 +1319,7 @@ fn l8Slot(bits: u32, p: usize) usize {
     return if (bits == 4) (p % 2) * 4 + p / 2 else p;
 }
 
-/// The int8 prefill's matmul (opt-in, LOSSY: the loss is the quantizer's): int8 activation codes against the tiled
+/// The int8 prefill's matmul (LOSSY: the loss is the quantizer's): int8 activation codes against the tiled
 /// codes as q - 2^(bits-1) on the tensor unit (exact int32 group products C), then per group, in f32,
 /// sx s C + sum(x) (b + 2^(bits-1) s). A shape's rows are the prompt's (the wrapper's prefill: past 128); the codes,
 /// their group scales `as` and sums `xsum` are inputs (the quantizer's outputs), the codes at the quantizer's K
@@ -2180,8 +2180,8 @@ fn iqSpec(comptime name: []const u8, block: usize) spec.Spec {
     };
 }
 
-/// The 27B's prompt widths in miniature: past 128 rows, 64-column tiles, K a whole number of group pairs.
-const lane_int8_served = [_]Shape{ shp(129, 128, 1024), shp(192, 64, 2048) };
+/// Prompt widths past 128 rows on 64-column tiles, K a whole number of group pairs (5120: the 27B's hidden size).
+const lane_int8_served = [_]Shape{ shp(129, 128, 1024), shp(192, 64, 2048), shp(129, 64, 5120) };
 const lane_quant_served = [_]Shape{ shp(300, 1, 1024), shp(129, 1, 5120) };
 
 const lane_quant_drops_nan = spec.Known{ .gate = .nonfinite, .finding = "MLX's affine_quantize_rows takes the group absmax through metal::max, which returns the other operand for a NaN: a group holding a NaN gets a finite scale and sum where float64 gives NaN" };
@@ -2246,12 +2246,11 @@ pub fn register(set: *kc.Set) !void {
     try set.add(Iq, .init(a, true), iqSpec("msv_int8_rotate_quant f16", 1024), null);
     inline for (.{ 4, 6, 8 }, &lane_int8_launches) |bits, *l| {
         l.header = try lane_qmm.int8Header();
-        var sp = affineSpec(std.fmt.comptimePrint("msv_lane_qmm_int8 ({d}-bit, tiled)", .{bits}), .bf16, &lane_int8_served, .{ .{}, .{}, .{} }, null);
+        var sp = affineSpec(std.fmt.comptimePrint("msv_lane_qmm_int8 ({d}-bit, tiled)", .{bits}), .bf16, &lane_int8_served, .{ .{ .size = 64, .step = 1, .min = 1 }, .{ .size = 64, .step = 64, .min = 64 }, .{} }, null);
         sp.nax = true;
         try set.add(LaneInt8, .init(a, l, bits), sp, null);
     }
     inline for (.{ 4, 8 }, &lane_quant_launches) |bits, *l| {
-        l.header = try lane_qmm.prefillHeader();
         try set.add(LaneQuant, .init(a, l, bits), laneQuantSpec(std.fmt.comptimePrint("msv_lane_qmm_quant ({s} K order)", .{if (bits == 4) "4-bit" else "6/8-bit"})), null);
     }
 }

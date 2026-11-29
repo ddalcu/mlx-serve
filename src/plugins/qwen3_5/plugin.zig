@@ -767,3 +767,10 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
 test {
     _ = config;
 }
+
+test "qwen3_5: int8_prefill is on by default for a tiled dense trunk, opt-in on Prism, and the setting wins" {
+    try std.testing.expect(int8Prefill("{}", true));
+    try std.testing.expect(!int8Prefill("{}", false));
+    try std.testing.expect(!int8Prefill("{\"int8_prefill\":false}", true));
+    try std.testing.expect(int8Prefill("{\"int8_prefill\":true}", false));
+}

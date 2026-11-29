@@ -41,7 +41,7 @@ run by the engine). `qwen3_next` reuses this plugin's load and forward (`plugins
   joined q|k|v / z to the engine's build; a prompt chunk's `Forward.offload` takes them at the legacy seams
   (`GatedMlp`, the GDN projections). `ane_test.zig` proves the build's inputs and the seam against the legacy shell.
 - Not carried by the blocks (so not declared): grouped-verify `projected` slices. The `int8_prefill` setting (LOSSY, default on here)
-  reaches a tiled dense trunk through `lane_qmm.setInt8Prefill` (4/6/8-bit; 5-bit and views off the 64-column tile decline).
+  reaches a tiled dense trunk through `lane_qmm.setInt8Prefill` (4/6/8-bit; 5-bit declines by name, widths off a multiple of 64 take the fp prefill).
 - Prism packs (`plugins/prism_hadamard_qwen35`) are this plugin's dense trunk with `Config.hadamard_block`: the `.prism`
   body (`Prism` base), one `rht.Registry` per model, f16 activations, an f32 GDN state.
 

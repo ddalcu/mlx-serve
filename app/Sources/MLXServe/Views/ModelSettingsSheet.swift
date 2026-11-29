@@ -58,7 +58,7 @@ enum ModelSettingsApply {
 
     /// Mirrors the qwen3_5 plugin: on by default for the tiled dense trunk, opt-in on Prism packs.
     static func int8PrefillByDefault(modelType: String?) -> Bool {
-        ["qwen3_5", "qwen3_5_text"].contains(modelType ?? "")
+        ["qwen3_5", "qwen3_5_text", "minicpmv4_7"].contains(modelType ?? "")
     }
 
     /// LoopCD contrasts the passes of a looped model (Inkling 2 Mini).
@@ -134,9 +134,7 @@ struct ModelSettingsSheet: View {
     private var hasInt8PrefillRoute: Bool { ModelSettingsApply.hasInt8PrefillRoute(modelType: modelType) }
     private var int8PrefillByDefault: Bool { ModelSettingsApply.int8PrefillByDefault(modelType: modelType) }
 
-    private var hasLoopCdRoute: Bool {
-        ModelSettingsApply.hasLoopCdRoute(modelType: appState.localModels.first { $0.path == request.path }?.modelType)
-    }
+    private var hasLoopCdRoute: Bool { ModelSettingsApply.hasLoopCdRoute(modelType: modelType) }
 
     private var rows: (mtp: Bool, acceptance: Bool) {
         if isGguf { return (false, false) }
