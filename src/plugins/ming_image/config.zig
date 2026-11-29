@@ -15,6 +15,8 @@ pub const plugin = @import("../../sdk/plugin.zig").Plugin{
     .gate_models = &.{"inclusionAI/Ming-Image-0.2-Design"},
 };
 
+pub const modality: abi.Modality = .image;
+
 pub const model_types = [_][]const u8{"bailingmm_moe_v2_lite"};
 
 /// The last component a pull lands; the pack is invisible until it does.

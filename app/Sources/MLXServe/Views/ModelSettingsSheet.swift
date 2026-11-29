@@ -54,6 +54,11 @@ enum ModelSettingsApply {
     static func hasInt8PrefillRoute(modelType: String?) -> Bool {
         modelType == "prism_hadamard_qwen35"
     }
+
+    /// LoopCD contrasts the passes of a looped model (Inkling 2 Mini).
+    static func hasLoopCdRoute(modelType: String?) -> Bool {
+        modelType == "inkling2_loop"
+    }
 }
 
 struct ModelSettingsSheet: View {
@@ -123,6 +128,10 @@ struct ModelSettingsSheet: View {
         ModelSettingsApply.hasInt8PrefillRoute(modelType: appState.localModels.first { $0.path == request.path }?.modelType)
     }
 
+    private var hasLoopCdRoute: Bool {
+        ModelSettingsApply.hasLoopCdRoute(modelType: appState.localModels.first { $0.path == request.path }?.modelType)
+    }
+
     private var rows: (mtp: Bool, acceptance: Bool) {
         if isGguf { return (false, false) }
         return ModelSettingsApply.mtpRows(available: mtpAvailable, mtp: override.mtp, dflash: bindsDflash)
@@ -149,6 +158,7 @@ struct ModelSettingsSheet: View {
     private var formHeight: CGFloat {
         var n = isGguf ? 2 : 3
         if hasInt8PrefillRoute { n += 1 }
+        if hasLoopCdRoute { n += 1 }
         if !engineChoices.isEmpty { n += 1 }
         if !isGguf { n += 2 + (specLine == nil ? 0 : 1) }
         if rows.acceptance { n += 2 }
@@ -272,6 +282,16 @@ struct ModelSettingsSheet: View {
                     Text("Off").font(.app(.body)).tag(0)
                 }
                 .help("Faster prompt processing by quantizing activations to int8. Changes numerics; needs an M5-class GPU.")
+                }
+                if hasLoopCdRoute {
+                Picker("LoopCD", selection: Binding(
+                    get: { override.loopCdSelection },
+                    set: { override.loopCdSelection = $0 })) {
+                    Text("Off (Default)").tag("").font(.app(.body))
+                    ForEach(LoopCdChoice.allCases, id: \.rawValue) { Text(L10n.text($0.label)).tag($0.rawValue) }
+                    if override.loopCdSelection == "custom" { Text("Custom (kept)").tag("custom").font(.app(.body)) }
+                }
+                .help("Pushes the final loop pass away from an earlier one. Changes output; Logits and Adaptive run the final layers twice, so decode is slower.")
                 }
                 if !engineChoices.isEmpty {
                 Picker("Engine", selection: Binding(

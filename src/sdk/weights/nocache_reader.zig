@@ -81,7 +81,7 @@ fn tell(ctx: ?*anyopaque) callconv(.c) usize {
     return @intCast(of(ctx).pos);
 }
 
-fn seek(ctx: ?*anyopaque, off: i64, whence: c_int) callconv(.c) void {
+fn seek(ctx: ?*anyopaque, off: i64, whence: c_int) callconv(.c) c_int {
     const d = of(ctx);
     const base: i64 = switch (whence) {
         0 => 0,
@@ -90,19 +90,22 @@ fn seek(ctx: ?*anyopaque, off: i64, whence: c_int) callconv(.c) void {
         else => std.debug.panic("nocache reader: {s}: seek whence {d}", .{ d.label, whence }),
     };
     d.pos = @intCast(base + off);
+    return 0;
 }
 
-fn read(ctx: ?*anyopaque, data: [*]u8, n: usize) callconv(.c) void {
+fn read(ctx: ?*anyopaque, data: [*]u8, n: usize) callconv(.c) usize {
     const d = of(ctx);
     d.readAt(data[0..n], d.pos);
     d.pos += n;
+    return n;
 }
 
-fn readAtOffset(ctx: ?*anyopaque, data: [*]u8, n: usize, off: usize) callconv(.c) void {
+fn readAtOffset(ctx: ?*anyopaque, data: [*]u8, n: usize, off: usize) callconv(.c) usize {
     of(ctx).readAt(data[0..n], off);
+    return n;
 }
 
-fn write(ctx: ?*anyopaque, _: [*]const u8, _: usize) callconv(.c) void {
+fn write(ctx: ?*anyopaque, _: [*]const u8, _: usize) callconv(.c) usize {
     std.debug.panic("nocache reader: {s}: write on a reader", .{of(ctx).label});
 }
 
