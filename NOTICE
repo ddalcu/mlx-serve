@@ -84,7 +84,7 @@ SageAttention
 https://github.com/thu-ml/SageAttention
 Licensed under the Apache License, Version 2.0.
 
-The int8 attention recipe in src/sdk/blocks/dit/int8_attn.zig (Q int8 per token, K smoothed and
+The int8 attention recipe in TurboNAX's src/dit/int8_attn.zig (Q int8 per token, K smoothed and
 int8 per key block, P int8 against each block's row max, V int8 per channel)
 follows the SageAttention papers; the Metal kernels are our own.
 

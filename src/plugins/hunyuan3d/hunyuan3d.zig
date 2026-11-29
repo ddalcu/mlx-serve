@@ -47,7 +47,7 @@ const w8a8 = @import("../../sdk/blocks/dit/w8a8.zig");
 const graph_call = @import("../../sdk/media/graph_call.zig").call;
 const gelu_blk = @import("../../sdk/blocks/mlp/gelu.zig");
 const timestep = @import("../../sdk/blocks/dit/timestep.zig");
-const int8_attn = @import("../../sdk/blocks/dit/int8_attn.zig");
+const int8_attn = @import("turbonax").int8_attn;
 const S = mlx.mlx_stream;
 
 const LN_EPS: f32 = 1e-6;

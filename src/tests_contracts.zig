@@ -130,7 +130,7 @@ test {
     _ = @import("sdk/blocks/moe/gather_qmm_nax.zig");
     _ = @import("sdk/blocks/qmm/qmm_int8_test.zig");
     _ = @import("sdk/blocks/dit/w8a8.zig");
-    _ = @import("sdk/blocks/dit/int8_attn.zig");
+    _ = @import("sdk/blocks/dit/int8_attn_test.zig");
     _ = @import("sdk/blocks/attention/kv_quant.zig");
     _ = @import("sdk/weights/nocache_reader.zig");
     _ = @import("sdk/quant/gguf/engine_pick.zig");

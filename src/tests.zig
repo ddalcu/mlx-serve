@@ -277,7 +277,7 @@ test {
     _ = @import("sdk/blocks/moe/turbonax_test.zig");
     _ = @import("sdk/blocks/qmm/qmm_int8_test.zig");
     _ = @import("sdk/blocks/dit/w8a8.zig");
-    _ = @import("sdk/blocks/dit/int8_attn.zig");
+    _ = @import("sdk/blocks/dit/int8_attn_test.zig");
     _ = @import("plugins/prism_hadamard_qwen35/mtp_graft.zig");
     _ = @import("sdk/tokenizer/regex.zig");
     _ = @import("sdk/grammar/json_schema.zig");

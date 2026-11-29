@@ -35,7 +35,7 @@ const mage_flow = @import("../mage_flow/mage_flow.zig");
 /// every adapter format we accept, Turbo included.
 const lora_mod = @import("../../sdk/weights/lora.zig");
 const w8a8 = @import("../../sdk/blocks/dit/w8a8.zig");
-const int8_attn = @import("../../sdk/blocks/dit/int8_attn.zig");
+const int8_attn = @import("turbonax").int8_attn;
 const h3_glue = @import("glue.zig");
 const h3_split = @import("cluster.zig");
 const h3_vsa = @import("vsa.zig");

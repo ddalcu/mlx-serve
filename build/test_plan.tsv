@@ -1116,10 +1116,10 @@ gpu	11131	sdk.blocks.attention.sparse_block.select.test.qsa select: 8-bit digits
 gpu	147	sdk.blocks.attention.sparse_block.select.test.qsa select: the digit scheme is a pure function of rows
 gpu	58	sdk.blocks.conv.gated_conv_step.test.fused gated conv step is bit-identical to multiply -> concat -> conv1d -> multiply
 gpu	4091	sdk.blocks.dit.contract.test.kernel contract dit: each declared launch is the shipped wrapper's, byte for byte
-gpu	633	sdk.blocks.dit.int8_attn.test.int8 attention equals sdpa within quantization error (GQA, ragged length)
-gpu	664	sdk.blocks.dit.int8_attn.test.int8 attention equals sdpa within quantization error (MHA, whole blocks)
-gpu	32	sdk.blocks.dit.int8_attn.test.int8 attention heads: a batch of f16 rows equals sdpa row for row, in sdpa's layout and dtype
-gpu	524	sdk.blocks.dit.int8_attn.test.int8 attention reads a v wider than q (a LoRA-adapted v_proj comes out f32) as the same values
+gpu	633	sdk.blocks.dit.int8_attn_test.test.int8 attention equals sdpa within quantization error (GQA, ragged length)
+gpu	664	sdk.blocks.dit.int8_attn_test.test.int8 attention equals sdpa within quantization error (MHA, whole blocks)
+gpu	32	sdk.blocks.dit.int8_attn_test.test.int8 attention heads: a batch of f16 rows equals sdpa row for row, in sdpa's layout and dtype
+gpu	524	sdk.blocks.dit.int8_attn_test.test.int8 attention reads a v wider than q (a LoRA-adapted v_proj comes out f32) as the same values
 gpu	443	sdk.blocks.dit.w8a8.test.w8a8 GEMM stores an output past 2^31 elements where it belongs
 gpu	710	sdk.blocks.dit.w8a8.test.w8a8 interleaved gate/up GEMM equals silu(gate) * up
 gpu	1166	sdk.blocks.dit.w8a8.test.w8a8 linear matches the dense matmul, edge tiles included

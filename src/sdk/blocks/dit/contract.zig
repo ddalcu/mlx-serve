@@ -11,7 +11,7 @@ const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const kc = @import("../../testing/kernel_contract/root.zig");
 const dk = @import("dit_kernels.zig");
-const ia = @import("int8_attn.zig");
+const ia = @import("turbonax").int8_attn;
 const w8 = @import("w8a8.zig");
 const tnx_w8a8 = @import("turbonax").w8a8;
 

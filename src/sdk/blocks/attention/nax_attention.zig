@@ -270,7 +270,7 @@ pub fn attention256Int8Impl(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_arra
 const Quantized = struct { vals: mlx.mlx_array, scales: mlx.mlx_array };
 
 fn quantRows(sc: *Scope, x: mlx.mlx_array, rows: c_int, mean: ?mlx.mlx_array) !Quantized {
-    const p = try @import("../dit/int8_attn.zig").quantRows(x, rows, mean, 1e-6, false, false, sc.s);
+    const p = try @import("turbonax").int8_attn.quantRows(x, rows, mean, 1e-6, false, false, sc.s);
     const vals = sc.keep(p[0]) catch |e| {
         _ = mlx.mlx_array_free(p[1]);
         return e;
@@ -549,7 +549,7 @@ fn quantHash(p: [2]mlx.mlx_array, s: mlx.mlx_stream) !u64 {
 
 test "int8 Q/K quantizers: codes and scales of both attention kernels are pinned bit for bit" {
     if (mlx.noGpuBackend() or !@import("../linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
-    const int8_attn = @import("../dit/int8_attn.zig");
+    const int8_attn = @import("turbonax").int8_attn;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(8128256);
     const rnd = prng.random();

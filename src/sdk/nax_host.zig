@@ -14,6 +14,9 @@ pub const steel = @import("mlx_steel_sources");
 /// The lane GEMM's host state (its int8 prefill's owners).
 pub const lane_int8_owners = @import("blocks/qmm/lane_qmm_state.zig").int8_owners_shared;
 
+/// The W8A8 linears' NAX gate (`nax()`, its test seam) and error measure, which the DiT int8 attention shares.
+pub const w8a8 = @import("blocks/dit/w8a8.zig");
+
 /// The row attention whose row cap and tree the lane attention shares.
 pub const row_attn = @import("blocks/attention/row_attn.zig");
 
