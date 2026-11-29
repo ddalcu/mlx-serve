@@ -23,7 +23,7 @@ const MoeBank = @import("../../sdk/bases/blocks/moe.zig").Bank;
 
 const lever = @import("config.zig").lever;
 const optIn = @import("config.zig").optIn;
-const nax = @import("../../sdk/blocks/linear/verify_qmm_nax.zig");
+const verifyQmmNaxAvailable = @import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable;
 const gnax = @import("../../sdk/blocks/moe/gather_qmm_nax.zig");
 const Config = @import("config.zig").Config;
 
@@ -1125,7 +1125,7 @@ pub var relnax_kernel: Kernel = .{ .name = "msv_inkling2_relnax", .ins = &.{ "q"
 /// and `MLX_SERVE_INKLING2_BIAS_IN_ATTN` on, tensor units, bf16 q, k, v and relative states at head dim 128 with 16
 /// relative dims. The read asks it too; every prompt it does not take reads main's `relattn_nax.metal`.
 pub fn relnaxTakes(q: Dtype, k: Dtype, v: Dtype, states: Dtype, hd: c_int, d_rel: c_int) bool {
-    return lever(.MLX_SERVE_INKLING2_NAX_PREFILL) and lever(.MLX_SERVE_INKLING2_BIAS_IN_ATTN) and nax.verifyQmmNaxAvailable() and
+    return lever(.MLX_SERVE_INKLING2_NAX_PREFILL) and lever(.MLX_SERVE_INKLING2_BIAS_IN_ATTN) and verifyQmmNaxAvailable() and
         q == .bfloat16 and k == .bfloat16 and v == .bfloat16 and states == .bfloat16 and hd == 128 and d_rel == 16;
 }
 
@@ -2334,7 +2334,7 @@ fn biasesOf(bank: anytype) Array {
 /// GATHER_ROWMAP's gate, and so GU_ACT's: a prompt chunk's rows on NAX with the lever on, over a bank the mapped kernels'
 /// own layout check takes (`rowMapTakes`). A bank it does not take is declined by name and keeps MLX's gather.
 fn rowMapped(load: Load, s: c_int, bank: *const MoeBank) bool {
-    if (load != .prompt or s <= 1 or !lever(.MLX_SERVE_INKLING2_GATHER_ROWMAP) or !nax.verifyQmmNaxAvailable()) return false;
+    if (load != .prompt or s <= 1 or !lever(.MLX_SERVE_INKLING2_GATHER_ROWMAP) or !verifyQmmNaxAvailable()) return false;
     if (rowMapTakes(bank)) return true;
     var buf: [96]u8 = undefined;
     declined(.MLX_SERVE_INKLING2_GATHER_ROWMAP, rowMapLayout(&buf, bank));
@@ -2360,7 +2360,7 @@ fn gatherMapped(g: *Graph, x: Array, token: Array, bank: *const MoeBank, sel: Ar
     const rows = try g.reshape(x, &.{ sh[1], 1, sh[2] });
     const map = try g.contiguous(try g.astype(token, .uint32));
     const ids = try g.contiguous(try g.astype(sel, .uint32));
-    const y = (try gnax.sortedGatherMappedPrompt(rows, map, bank.w, bank.s, bank.b, ids, bank.qp.bits, bank.qp.group_size, bank.qp.mode != .affine, nax.verifyQmmNaxAvailable(), g.s)) orelse return null;
+    const y = (try gnax.sortedGatherMappedPrompt(rows, map, bank.w, bank.s, bank.b, ids, bank.qp.bits, bank.qp.group_size, bank.qp.mode != .affine, verifyQmmNaxAvailable(), g.s)) orelse return null;
     return try g.adopt(y);
 }
 
@@ -2376,7 +2376,7 @@ fn gatherMappedAct(g: *Graph, x: Array, token: Array, bank: *const MoeBank, sel:
     const rows = try g.reshape(x, &.{ sh[1], 1, sh[2] });
     const map = try g.contiguous(try g.astype(token, .uint32));
     const ids = try g.contiguous(try g.astype(sel, .uint32));
-    const y = (try gnax.sortedGateUpInterleaved(rows, map, bank.w, bank.s, bank.b, ids, aux, bank.qp.bits, bank.qp.group_size, bank.qp.mode != .affine, nax.verifyQmmNaxAvailable(), g.s)) orelse return null;
+    const y = (try gnax.sortedGateUpInterleaved(rows, map, bank.w, bank.s, bank.b, ids, aux, bank.qp.bits, bank.qp.group_size, bank.qp.mode != .affine, verifyQmmNaxAvailable(), g.s)) orelse return null;
     return try g.adopt(y);
 }
 
