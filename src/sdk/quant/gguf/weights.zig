@@ -1226,8 +1226,6 @@ test "an MXFP4 tensor loads as MLX mxfp4: mlx's dequant equals ggml's, bit for b
     try mlx.check(mlx.mlx_dequantize(&y, map.get("x.weight").?, map.get("x.scales").?, .{ .ctx = null }, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(4), "mxfp4", .{ .ctx = null }, .{ .value = .float32, .has_value = true }, s));
     try mlx.check(mlx.mlx_array_eval(y));
     try std.testing.expectEqualSlices(f32, ref, mlx.mlx_array_data_float32(y).?[0 .. rows * in]);
-    data[36 + 2] = 0xFF;
-    try std.testing.expectError(error.UnsupportedTensor, loadNvfp4(a, t, .{ .name = "y.weight", .transform = .none }, &map));
 }
 
 test "an NVFP4 tensor loads as MLX nvfp4: mlx's dequant equals ggml's, bit for bit" {
@@ -1267,6 +1265,8 @@ test "an NVFP4 tensor loads as MLX nvfp4: mlx's dequant equals ggml's, bit for b
     try mlx.check(mlx.mlx_dequantize(&y, map.get("x.weight").?, map.get("x.scales").?, .{ .ctx = null }, mlx.mlx_optional_int.some(16), mlx.mlx_optional_int.some(4), "nvfp4", .{ .ctx = null }, .{ .value = .float32, .has_value = true }, s));
     try mlx.check(mlx.mlx_array_eval(y));
     try std.testing.expectEqualSlices(f32, ref, mlx.mlx_array_data_float32(y).?[0 .. rows * in]);
+    data[36 + 2] = 0xFF;
+    try std.testing.expectError(error.UnsupportedTensor, loadNvfp4(a, t, .{ .name = "y.weight", .transform = .none }, &map));
 }
 
 test "Inkling 2's expert bank interleaves gate and up rows back, and its conv and bias tables undo the converter" {
