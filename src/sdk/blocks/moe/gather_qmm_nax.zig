@@ -648,15 +648,16 @@ fn sortedGateUpFusedWithWt(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_
 
 /// `sortedGatherMappedPrompt` over a bank `[E, 2 n, K]` of interleaved gate (even) and up (odd) rows with the soft-capped
 /// SwiGLU in its epilogue (Inkling 2's act on the rounded products): `[M, 1, n]`. `aux` f32 `[4 + E]` holds
-/// { 1 / gate cap, gate cap, 1 / up cap, up cap } then each expert's scale (ones for none). The same tile, plan and K
-/// order as the plain mapped call, so the products are its products. Null where it does not serve.
+/// { 1 / gate cap, gate cap, 1 / up cap, up cap } then each expert's scale (ones for none). The plan is the paired
+/// one (`interleavedKey`); every plan keeps the plain mapped call's K order, so the products are its products. Null
+/// where it does not serve.
 pub fn sortedGateUpInterleaved(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, aux: mlx.mlx_array, bits: u32, group: u32, mx: bool, nax_available: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
     if (!nax_available or !mlx.streamIsGpu(s)) return null;
     if (!supported(x, w, sc, bi, idx, bits, group, mx, row_map, true)) return null;
     const ws = mlx.getShape(w);
     if (@rem(ws[1], 64) != 0) return null;
     if (aux.ctx == null or mlx.mlx_array_dtype(aux) != .float32 or mlx.mlx_array_ndim(aux) != 1 or mlx.getShape(aux)[0] != 4 + ws[0]) return null;
-    const key = mappedKey(x, w, idx, bits, group, mx, false);
+    const key = interleavedKey(x, w, idx, bits, group, mx);
     if (!armed(key, s) or !armedMapped(key, false, false, s)) return null;
     const out = try launchMapped(x, row_map, w, sc, bi, idx, .{ .w = w, .sc = sc, .bi = bi, .sigtab = aux, .il = true }, bits, group, mx, key.plan, s);
     if (!il_engaged_logged) {
@@ -664,6 +665,12 @@ pub fn sortedGateUpInterleaved(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.
         log.info("[gather-nax] interleaved soft-capped SwiGLU engaged: M={d} E={d} N={d} K={d}\n", .{ mlx.getShape(idx)[0], ws[0], @divExact(ws[1], 2), mlx.getShape(x)[2] });
     }
     return out;
+}
+
+/// The interleaved gate_up's key: the paired kernel's plan, as its tiles hold a gate and an up product side by side
+/// and read as many weight rows a tile as the paired kernel's.
+fn interleavedKey(x: mlx.mlx_array, w: mlx.mlx_array, idx: mlx.mlx_array, bits: u32, group: u32, mx: bool) CanaryKey {
+    return mappedKey(x, w, idx, bits, group, mx, true);
 }
 
 fn requireNax() !void {
@@ -1211,6 +1218,53 @@ fn interleavedCase(bits: u32, group: u32, mx: bool, bank_seed: u64) !void {
     try std.testing.expect(worst <= 1.0);
 }
 
+// Bar: at Inkling 2 Mini's 8192-token prompt chunk (128 experts, 2304 -> 2 x 1152, top 8: 512 rows an expert) the
+// interleaved gate_up takes the paired seg 128 plan, and its bytes are those of the unpaired plan it took before, bit
+// for bit, on the release's NVFP4 bank and on MXFP4 and affine 4-bit g64 ones.
+test "segmented NAX sorted gather: the interleaved gate_up at a prompt chunk takes the paired plan, bit for bit" {
+    try requireNax();
+    errdefer dropOwnLatch();
+    const s = mlx.gpuStream();
+    const alloc = std.testing.allocator;
+    const tokens: c_int = 8192;
+    const rows = tokens * 8;
+    const experts: c_int = 128;
+    const n2: c_int = 2304;
+    const k: c_int = 2304;
+    const unpaired = plan(rows, experts, k, n2, false);
+    const ids_data = try alloc.alloc(u32, @intCast(rows));
+    defer alloc.free(ids_data);
+    skewedRouting(ids_data, @intCast(experts));
+    const map_data = try alloc.alloc(u32, @intCast(rows));
+    defer alloc.free(map_data);
+    for (map_data, 0..) |*v, i| v.* = @intCast((i * 73 + 11) % @as(usize, @intCast(tokens)));
+    const ids = mlx.mlx_array_new_data(ids_data.ptr, &[_]c_int{rows}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(ids);
+    const row_map = mlx.mlx_array_new_data(map_data.ptr, &[_]c_int{rows}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(row_map);
+    var aux_host: [4 + 128]f32 = undefined;
+    aux_host[0..4].* = .{ 1.0 / 4.0, 4.0, 1.0 / 25.0, 25.0 };
+    for (aux_host[4..], 0..) |*v, e| v.* = 0.5 + @as(f32, @floatFromInt(e)) / 64.0;
+    const aux = mlx.mlx_array_new_data(&aux_host, &[_]c_int{aux_host.len}, 1, .float32);
+    defer _ = mlx.mlx_array_free(aux);
+    const Layout = struct { bits: u32, group: u32, mx: bool };
+    for ([_]Layout{ .{ .bits = 4, .group = 16, .mx = true }, .{ .bits = 4, .group = 32, .mx = true }, .{ .bits = 4, .group = 64, .mx = false } }, 0..) |c, i| {
+        const bank = try randomBank(experts, n2, k, c.bits, c.group, c.mx, 0x2290 + i, s);
+        defer bank.deinit();
+        var x = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x);
+        try mlx.check(mlx.mlx_random_normal(&x, &[_]c_int{ tokens, 1, k }, 3, .bfloat16, 0, 2.0, bank.key, s));
+        const key = interleavedKey(x, bank.w, ids, c.bits, c.group, c.mx);
+        try std.testing.expectEqualDeep(Plan{ .sched = .seg, .bm = 128, .bk = 128, .gx = 32, .pad = 8192 }, key.plan);
+        try std.testing.expect(!std.meta.eql(key.plan, unpaired));
+        const got = (try sortedGateUpInterleaved(x, row_map, bank.w, bank.sc, bank.bi, ids, aux, c.bits, c.group, c.mx, true, s)) orelse return error.KernelDeclinedTestShape;
+        defer _ = mlx.mlx_array_free(got);
+        const want = try launchMapped(x, row_map, bank.w, bank.sc, bank.bi, ids, .{ .w = bank.w, .sc = bank.sc, .bi = bank.bi, .sigtab = aux, .il = true }, c.bits, c.group, c.mx, unpaired, s);
+        defer _ = mlx.mlx_array_free(want);
+        try expectBitEqual(got, want, s);
+    }
+}
+
 /// `a` and `b` interleaved per rep after one warm run each: per-arm medians of the wall
 /// time of the build plus the eval of what it returns.
 fn abMedianMs(reps: comptime_int, ctx: BenchArm, a: BenchBuild, b: BenchBuild) ![2]f64 {
@@ -1313,6 +1367,9 @@ test "segmented NAX sorted gather µbench vs stock at 8192-token chunks (diag gq
         .{ .name = "dsv41 gate+up 5120->4608 3-bit", .experts = 384, .top_k = 6, .n = 4608, .k = 5120, .bits = 3, .group = 64, .mx = false },
         .{ .name = "dsv41 down 2304->5120 3-bit", .experts = 384, .top_k = 6, .n = 5120, .k = 2304, .bits = 3, .group = 64, .mx = false },
         .{ .name = "dsv41 gate+up+SwiGLU 2-bit", .experts = 384, .top_k = 6, .n = 2304, .k = 5120, .bits = 2, .group = 64, .mx = false, .paired = true },
+        // Inkling 2 Mini's NVFP4 experts: the interleaved gate_up's tile work (its epilogue aside) and the down.
+        .{ .name = "inkling2 nvfp4 gate_up 2304->2304", .experts = 128, .top_k = 8, .n = 2304, .k = 2304, .bits = 4, .group = 16, .mx = true },
+        .{ .name = "inkling2 nvfp4 down 1152->2304", .experts = 128, .top_k = 8, .n = 2304, .k = 1152, .bits = 4, .group = 16, .mx = true },
     };
     for (shapes) |shape| {
         const rows = tokens * shape.top_k;
