@@ -171,19 +171,11 @@ pub fn assignGroups(a: std.mem.Allocator, names: []const []const u8, max_groups:
     return out.items;
 }
 
-/// The `-Dunits` plugin groups for a build at `optimize`: packed for Debug, where the tables were measured; dealt
-/// round-robin otherwise, where the packed media group compiles longer at -O3 than the engine object.
+/// The `-Dunits` plugin groups for any optimize mode: SDK-affinity packed groups keep plugins that share SDK code in
+/// the same object, cutting duplicated LLVM `-O3` IR and keeping group membership stable across source edits.
 pub fn unitGroups(a: std.mem.Allocator, names: []const []const u8, max_groups: usize, optimize: std.builtin.OptimizeMode) ![]const []const []const u8 {
-    if (optimize == .debug) return assignGroups(a, names, max_groups);
-    const n = @min(names.len, @max(max_groups, 1));
-    const groups = try a.alloc([]const []const u8, n);
-    for (groups, 0..) |*g, gi| {
-        var list: std.ArrayList([]const u8) = .empty;
-        var i = gi;
-        while (i < names.len) : (i += n) try list.append(a, names[i]);
-        g.* = list.items;
-    }
-    return groups;
+    _ = optimize;
+    return assignGroups(a, names, max_groups);
 }
 
 fn contains(list: []const []const u8, name: []const u8) bool {
@@ -339,7 +331,7 @@ fn renderFull(a: std.mem.Allocator, plugins: []const []const u8, templates: []co
         \\    sdk.exportAll(&plugins);
         \\}
         \\
-        \\test "plugin registry: every template and plugin passes conformance; one plugin claims each fixture pack" {
+        \\test "sharded: plugin registry: every template and plugin passes conformance; one plugin claims each fixture pack" {
         \\    try @import("../sdk/testing/conformance.zig").expectRegistry(@This());
         \\}
         \\
@@ -418,7 +410,7 @@ fn renderTestCore(a: std.mem.Allocator, plugins: []const []const u8, is_media: [
         \\    sdk.exportMediaConfigStubs(&media_stubs);
         \\}
         \\
-        \\test "plugin registry: every template and model plugin passes conformance; one plugin claims each fixture pack" {
+        \\test "sharded: plugin registry: every template and model plugin passes conformance; one plugin claims each fixture pack" {
         \\    try @import("../sdk/testing/conformance.zig").expectRegistrySlice(@This());
         \\}
         \\
@@ -446,7 +438,7 @@ fn renderTestMedia(a: std.mem.Allocator, plugins: []const []const u8, is_media: 
         \\    sdk.exportModelConfigStubs(&model_stubs);
         \\}
         \\
-        \\test "plugin registry: every media plugin passes conformance" {
+        \\test "sharded: plugin registry: every media plugin passes conformance" {
         \\    try @import("../sdk/testing/conformance.zig").expectRegistrySlice(@This());
         \\}
         \\
@@ -667,19 +659,20 @@ test "build plugins: assignGroups takes the largest packed table that fits and d
     try testing.expectEqual(@as(usize, 0), (try assignGroups(a, &.{}, 4)).len);
 }
 
-test "build plugins: only Debug builds take the packed groups; release builds deal round-robin" {
+test "build plugins: unitGroups uses the SDK-affinity packed groups for both Debug and ReleaseFast" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const names = [_][]const u8{ "kokoro", "qwen3", "qwen3_5", "krea", "deepseek_v4" };
-    const debug = try unitGroups(a, &names, 4, .debug);
-    try testing.expect(contains(debug[0], "qwen3") and contains(debug[0], "qwen3_5"));
-    const fast = try unitGroups(a, &names, 2, .ReleaseFast);
-    try testing.expectEqual(@as(usize, 2), fast.len);
-    try testing.expectEqualStrings("kokoro", fast[0][0]);
-    try testing.expectEqualStrings("qwen3_5", fast[0][1]);
-    try testing.expectEqualStrings("qwen3", fast[1][0]);
-    try testing.expectEqual(@as(usize, 1), (try unitGroups(a, &names, 0, .ReleaseFast)).len);
+    const names = [_][]const u8{ "deepseek_v4", "kokoro", "krea", "qwen3", "qwen3_5", "yue2" };
+    for ([_]std.builtin.OptimizeMode{ .debug, .ReleaseFast }) |opt| {
+        const two = try unitGroups(a, &names, 2, opt);
+        try testing.expectEqual(@as(usize, 2), two.len);
+        // Shared-SDK model plugins stay together in group 0; media + deepseek_v4 stay together in group 1.
+        try testing.expect(contains(two[0], "qwen3") and contains(two[0], "qwen3_5"));
+        try testing.expect(contains(two[1], "deepseek_v4") and contains(two[1], "kokoro") and contains(two[1], "yue2"));
+        try testing.expectEqual(@as(usize, 1), (try unitGroups(a, &names, 0, opt)).len);
+        try testing.expectEqual(@as(usize, 0), (try unitGroups(a, &.{}, 3, opt)).len);
+    }
 }
 
 test "build plugins: split test registries partition every plugin without overlap" {

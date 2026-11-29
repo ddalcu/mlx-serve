@@ -258,8 +258,8 @@ pub fn addServer(g: *const Graph, plugin_names: []const []const u8) void {
             check_run.addFileArg(obj.getEmittedBin());
         }
         mod.root_source_file = b.path("src/exe.zig");
-        // Plugins in at most `unit-groups` objects (`plugins.unitGroups`): each compiles the shared code it reaches once,
-        // so fewer groups cost less CPU, more groups more parallelism. The default is one per core, 2 to 8.
+        // Plugins in at most `unit-groups` objects (`plugins.unitGroups`): added after host/engine because Zig's
+        // build runner starts dependencies LIFO, so the heavier plugin objects launch in wave 1.
         const cores = std.Thread.getCpuCount() catch 8;
         const default_groups = std.math.clamp(cores, 2, 8);
         const max_groups = b.option(usize, "unit-groups", "Most plugin objects under -Dunits (default: one per core, 2 to 8)") orelse default_groups;
@@ -323,13 +323,15 @@ pub fn addUnitTests(g: *const Graph, plugin_names: []const []const u8) Tests {
     const filters: []const []const u8 = if (test_filter) |f| &.{f} else &.{};
     const test_build = b.step("test-build", "Compile unit tests without running them");
     const test_step = b.step("test", "Run unit tests");
-    // The test binaries run in parallel shards (`MLX_SERVE_TEST_SHARD`, build/test_runner.zig); a filtered run is one process.
-    const shards: u32 = if (test_filter != null) 1 else b.option(u32, "test-shards", "Unit-test processes run in parallel (default: one per 16 GiB of RAM past the first 16, 1 to 8)") orelse defaultShards();
+    // The test binaries run in parallel shards (`MLX_SERVE_TEST_SHARD`, build/test_runner.zig); a filtered run defaults to one process unless `-Dtest-shards` is explicit.
+    const shards_opt = b.option(u32, "test-shards", "Unit-test processes run in parallel (default: one per 16 GiB of RAM past the first 16, 1 to 8)");
+    const shards: u32 = @max(shards_opt orelse if (test_filter != null) 1 else defaultShards(), 1);
     // A Run step given an env var copies the WHOLE configure-time environment into the cached configuration, so the
     // tests' own variables (MLX_SERVE_TAPE_RECORD, *_TEST_MODEL) would stay frozen at the last reconfigure.
     b.graph.poisonCache();
 
-    const host_step = if (g.units) b.step("test-core-llm", "Run core, LLM, kit, build and lint tests") else test_step;
+    const core_step = if (g.units) b.step("test-core", "Run core (host, engines, SDK, ABI), kit, build and lint tests") else test_step;
+    const host_step = core_step;
     const test_runs: []*std.Build.Step.Run = if (!g.units) blk: {
         const unit_tests = b.addTest(.{
             .root_module = g.test_mod,
@@ -372,23 +374,23 @@ pub fn addUnitTests(g: *const Graph, plugin_names: []const []const u8) Tests {
         for ([_]*std.Build.Step.Compile{ core_bin, llm_bin, media_bin, contracts_bin }) |bin| {
             test_build.dependOn(&b.addInstallArtifact(bin, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
         }
-        const core_step = b.step("test-core", "Run core (host, engines, SDK, ABI) unit tests");
         const llm_step = b.step("test-llm", "Run LLM model plugin proof, served and conformance tests");
         const media_step = b.step("test-media", "Run media/3D/audio/image plugin unit tests");
         const contracts_step = b.step("test-contracts", "Run kernel contract and SDK block/quant/weight unit tests");
+        const core_llm_step = b.step("test-core-llm", "Run core, LLM, kit, build and lint tests");
         const media_contracts_step = b.step("test-media-contracts", "Run media and kernel contract unit tests");
-        const llm_shards: u32 = if (test_filter != null) 1 else @min(shards, 3);
-        const media_shards: u32 = if (test_filter != null or shards <= 4) 1 else @min(shards, 2);
-        const contract_shards: u32 = if (test_filter != null) 1 else @min(shards, if (shards <= 4) @as(u32, 2) else 5);
+        const llm_shards: u32 = @min(shards, 3);
+        const media_shards: u32 = @min(shards, 2);
+        const contract_shards: u32 = @min(shards, if (shards <= 4) @as(u32, 2) else 5);
         const core_runs = addShardedRuns(b, core_bin, core_step, "core", media_csv, shards, test_filter != null, qwen_preprocess_fixture);
         _ = addShardedRuns(b, llm_bin, llm_step, "llm", media_csv, llm_shards, test_filter != null, null);
         _ = addShardedRuns(b, media_bin, media_step, "media", media_csv, media_shards, test_filter != null, null);
         _ = addShardedRuns(b, contracts_bin, contracts_step, "contracts", media_csv, contract_shards, test_filter != null, null);
-        host_step.dependOn(core_step);
-        host_step.dependOn(llm_step);
+        core_llm_step.dependOn(core_step);
+        core_llm_step.dependOn(llm_step);
         media_contracts_step.dependOn(media_step);
         media_contracts_step.dependOn(contracts_step);
-        test_step.dependOn(host_step);
+        test_step.dependOn(core_llm_step);
         test_step.dependOn(media_contracts_step);
         break :blk core_runs;
     };

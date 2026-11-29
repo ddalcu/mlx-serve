@@ -454,15 +454,18 @@ release_modes = re.findall(r"-Doptimize=(\w+)", code_of(".github/workflows/relea
 check(release_modes and set(release_modes) == {"ReleaseFast"}, "every release.yml build is ReleaseFast")
 
 linux = workflows["linux.yml"]
-# `-Dunits` and `-Dstrip` too: push and dispatch build the shipped binary as one unit, with debug info.
-ARGS_ON_PR = r"\$\{\{ github\.event_name == 'pull_request' && '[^']*' \|\| '' \}\}"
+# `-Dstrip` stays PR-only so push and dispatch keep debug info; `-Dunits` parallelizes both (matching macOS).
+ARGS_EXPR = re.compile(r"^\$\{\{ github\.event_name == 'pull_request' && '([^']*)' \|\| '([^']*)' \}\}$")
 for name in ("linux.yml", "windows.yml"):
     cwf, cuda = workflows[name], workflows[name]["jobs"]["cuda"]
     check(cuda["env"].get("ZIG_OPTIMIZE") == DEBUG_ON_PR,
           f"{name} builds Debug on pull requests and ReleaseFast otherwise")
     args = str(cuda["env"].get("ZIG_BUILD_ARGS", ""))
-    check(args == "" or re.fullmatch(ARGS_ON_PR, args),
-          f"{name} passes extra zig build arguments on pull requests only")
+    m = ARGS_EXPR.fullmatch(args)
+    non_pr_tokens = m.group(2).split() if m else []
+    check(args == "" or (m is not None and "-Dstrip" not in m.group(2)
+          and all(t.startswith(("-Dunits=", "-Dunit-groups=")) for t in non_pr_tokens)),
+          f"{name} only enables parallel units off-PR and keeps -Dstrip on pull requests only")
     elsewhere = str(cwf.get("env", {})) + str(cuda["steps"])
     for var in ("ZIG_OPTIMIZE", "ZIG_BUILD_ARGS"):
         check(var not in elsewhere, f"no other {name} scope or step overrides {var}")

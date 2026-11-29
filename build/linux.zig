@@ -182,6 +182,7 @@ fn addUnits(
         .{ "engine-modules", "src/modules_unit.zig" },
     }) |u| addUnit(b, mod, units_step, unitModule(b, mod, includes, target, optimize, strip, u[1]), u[0], u[0]);
     mod.root_source_file = b.path("src/exe.zig");
+    // Plugin groups are added after host/engine because Zig's build runner starts dependencies LIFO (heaviest first).
     const max_groups = b.option(usize, "unit-groups", "Most plugin objects under -Dunits (default 8)") orelse 8;
     const groups = plugins.unitGroups(b.allocator, plugin_names, max_groups, optimize) catch @panic("OOM");
     for (plugins.writeUnitRoots(b, groups), 0..) |root, gi| {
