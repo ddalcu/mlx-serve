@@ -1454,6 +1454,12 @@ pub fn nativeDrafter(xfm: *const Transformer) ?*const abi.NativeDrafter {
     return spec.native_drafter;
 }
 
+/// Tells the served model its load is ready (`ModelTable.ready`): after the load's own requests, before it serves.
+pub fn ready(xfm: *const Transformer) void {
+    const b = xfm.plugin orelse return;
+    if (b.table.readyOf()) |f| f(b.model);
+}
+
 /// The draft stages of the served model's native drafter (`SpecFacts.native_stages`); 0 without one.
 pub fn nativeStages(xfm: *const Transformer) u32 {
     const nd = nativeDrafter(xfm) orelse return 0;

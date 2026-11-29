@@ -503,33 +503,34 @@ pub const table = abi.ModelTable{
     .weights = &.{},
     .media = &.{ .tower = &media.tower, .prepare = &media.prepare },
     .spec = &.{ .native_drafter = &.{ .step = &draftStep, .verify = &draftVerify, .finish = &draftFinish, .active = &draftActive, .verify_group = &draftVerifyGroup, .finish_group = &draftFinishGroup, .group_width = &draftGroupWidth, .step_group = &draftStepGroup } },
+    .ready = &loadReady,
 };
+
+/// The load is ready: the pipeline record closes, so no launch from here on does work for it.
+fn loadReady(_: *anyopaque) callconv(.c) void {
+    kernels.pipes.ready();
+}
 
 fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const m: *Loaded = @ptrCast(@alignCast(mp));
-    // A drafter's round is a decode's forward to the pipeline record (`forward` sees none of its launches).
-    kernels.pipes.starting(true);
     round(m, f, out) catch |e| return .{ .code = .failed, .why = abi.Str.of(@errorName(e)) };
     return .ok;
 }
 
 fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
     const m: *Loaded = @ptrCast(@alignCast(mp));
-    kernels.pipes.starting(true);
     if (n == 0 or n > max_open) return .{ .code = .failed, .why = abi.Str.of("Inkling2TooManyOpen") };
     return stepGroup(m, fs[0..n], outs[0..n]) catch |e| .{ .code = .failed, .why = abi.Str.of(@errorName(e)) };
 }
 
 fn draftVerify(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const m: *Loaded = @ptrCast(@alignCast(mp));
-    kernels.pipes.starting(true);
     verifyGroup(m, solo(f), @as([*]abi.ForwardOut, @ptrCast(out))[0..1]) catch |e| return .{ .code = .failed, .why = abi.Str.of(@errorName(e)) };
     return .ok;
 }
 
 fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
     const m: *Loaded = @ptrCast(@alignCast(mp));
-    kernels.pipes.starting(true);
     if (n == 0 or n > max_open) return .{ .code = .failed, .why = abi.Str.of("Inkling2TooManyOpen") };
     verifyGroup(m, fs[0..n], outs[0..n]) catch |e| return .{ .code = .failed, .why = abi.Str.of(@errorName(e)) };
     return .ok;
@@ -1576,8 +1577,6 @@ fn unload(mp: *anyopaque) callconv(.c) void {
 fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const m: *Loaded = @ptrCast(@alignCast(mp));
     kernels.setHost(m.host);
-    // A pipeline first built while this forward is built is one built inside the measured window when not a prompt's.
-    kernels.pipes.starting(f.mode != .prefill);
     if (f.slots.len == 1) {
         const slot = f.slots.slice()[0];
         const from: u32 = if (f.size >= @offsetOf(abi.Forward, "adopt_len") + @sizeOf(u64)) f.adopt_slot else 0;
@@ -2158,7 +2157,8 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     }
 
     // `MLX_SERVE_INKLING2_PIPELINES_AT_LOAD`: this build, machine and composition's recorded launches replayed, their
-    // pipelines built before ready; later first launches append to the record. Only where the kernels run (Metal).
+    // pipelines built before ready; first launches until ready (`loadReady`) append to the record. Only where the
+    // kernels run (Metal).
     if (if (kernels.enabled()) leverDir(.MLX_SERVE_INKLING2_PIPELINES_AT_LOAD, &dir_buf) else null) |dir| {
         var own_buf: [512]u8 = undefined;
         const key = @import("fit_key.zig").own(&own_buf) catch "unkeyed";

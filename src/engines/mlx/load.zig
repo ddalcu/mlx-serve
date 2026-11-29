@@ -976,6 +976,8 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         }
         warm_requests.timeRounds(sch, entry);
     }
+    // Everything the load serves itself has run: what follows is served to whoever asks.
+    if (entry.transformer) |xfm| plugin_driver.ready(xfm);
 
     sch.registry.mutex.lockUncancelable(sch.io);
     entry.bytes_live = bytes_live;

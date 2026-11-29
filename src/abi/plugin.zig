@@ -1150,6 +1150,18 @@ pub const ModelTable = extern struct {
     /// the next call on `m`; the counters reset.
     meters: ?*const fn (m: *anyopaque, slot: u32, out: *Str) callconv(.c) void = null,
     speech: ?*const SpeechHooks = null,
+    /// The load's own warm-up has run and the model serves requests from now on: work the plugin does only while it
+    /// warms stops here. Once per load, on the inference thread. Read it through `readyOf`.
+    ready: ?*const fn (m: *anyopaque) callconv(.c) void = null,
+
+    /// `ready`, null on a table whose `size` ends before it.
+    pub fn readyOf(t: *const ModelTable) ?*const fn (m: *anyopaque) callconv(.c) void {
+        if (t.size < @offsetOf(ModelTable, "ready") + @sizeOf(@FieldType(ModelTable, "ready"))) return null;
+        return t.ready;
+    }
+
+    /// The smallest table the loader admits: one built before `ready`, which reads as absent.
+    pub const min_size: u32 = @offsetOf(ModelTable, "ready");
 };
 
 /// The modes a model serves: prefill, decode and verify always; the rest as its caps declare. An encoder (`embed`)
@@ -1214,6 +1226,16 @@ test "abi plugin: auxiliary callbacks are required function pointers" {
         try testing.expect(@typeInfo(T) == .pointer);
         try testing.expect(attrs.defaultValue(T) == null);
     }
+}
+
+test "abi plugin: a model table built before `ready` reads it as absent" {
+    // Bar: a table whose size ends at `min_size` has no ready hook; a full one has the hook it set.
+    var t: ModelTable = .{ .name = .of("toy"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = undefined, .weights = undefined, .ready = &struct {
+        fn f(_: *anyopaque) callconv(.c) void {}
+    }.f };
+    try testing.expect(t.readyOf() != null);
+    t.size = ModelTable.min_size;
+    try testing.expect(t.readyOf() == null);
 }
 
 test "abi plugin: unset generation defaults read as unset" {

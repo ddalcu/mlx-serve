@@ -241,7 +241,7 @@ pub fn launchGrid(g: *Graph, k: *Kernel, inputs: []const Array, comptime n: usiz
         };
         try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kernel, iv, cfg, g.s));
     }
-    if (pipes.watching or pipes.replaying) pipes.saw(k, inputs, &outs, grid, tg, targs);
+    if (pipes.watching) pipes.saw(k, inputs, &outs, grid, tg, targs);
     if (unproven(k, tg, targs)) |key| if (!mlx.errorPending()) {
         _ = mlx.mlx_eval(ov);
         if (mlx.takeErrorIf("maximum allowed threads per threadgroup")) return error.ThreadLimit;
@@ -264,52 +264,39 @@ pub fn launchGrid(g: *Graph, k: *Kernel, inputs: []const Array, comptime n: usiz
 const all_kernels = [_]*Kernel{ &pre_kernel, &prep_kernel, &prep_strided_kernel, &oproj_kernel, &gated_kernel, &mid_kernel, &gate_kernel, &gate_mm_kernel, &norm_kernel, &norm_row_kernel, &topk_kernel, &topk_group_kernel, &act_kernel, &ups_kernel, &downs_kernel, &group_kernel, &ups_grp_kernel, &downs_grp_kernel, &relattn_kernel, &tile_scan_kernel, &moe_wide_kernel, &router_kernel, &relattn_nax_kernel, &relsplit_nax_kernel, &relsplit_lanes_kernel, &relsplit_kernel, &relcomb_kernel, &markov_rnn_kernel, &markov_fold_kernel, &markov_fold_q8_kernel, &markov_step_rnn_kernel, &markov_fold_q8_row_kernel, &markov_pick_kernel, &markov_fold_batch_kernel, &markov_pick_batch_kernel, &markov_pick_sample_kernel, &markov_pick_rnn_kernel, &relslots_kernel, &relmask_kernel, &sum_kernel, &few_tail_kernel, &state_kernel, &sample_mass_kernel, &sample_search_kernel, &sample_draw_kernel, &accept_tree_kernel, &@import("dflash2.zig").dflash_attn_kernel };
 
 /// The plugin's kernel pipelines (`MLX_SERVE_INKLING2_PIPELINES_AT_LOAD`): MLX builds one for each kernel, template
-/// arguments and input and output dtypes at its first launch. While the build's record is open each first launch is
-/// counted and appended to it; a first launch while a decode, verify or draft is built is a pipeline built inside a
-/// measured decode window, logged and counted (one while a prompt is built is logged and counted apart). At load, the
-/// record's launches are replayed on zero inputs of their shapes, so their pipelines are built before ready. The record
-/// closes after `quiet_forwards` forwards with no first launch (a `closed_mark` line): from then on, and in every
-/// process that replays a closed record or runs with the switch off, a launch does no work for it.
+/// arguments and input and output dtypes at its first launch. At load the build's record is replayed on zero inputs of
+/// its launches' shapes, and until the load is ready (`ready`: its replay, warm-up and own requests) each first launch
+/// is appended to it. From ready on, and in a process that replays a closed record or runs with the switch off, a
+/// launch does no work for it: the one `watching` test in `launchGrid`.
 pub const Pipes = struct {
     seen: [1024]u64 = undefined,
     n: usize = 0,
-    /// A forward other than a prompt's is being built.
-    in_decode: bool = false,
-    built_in_decode: u64 = 0,
-    /// First launches while a prompt chunk is built (log only: a server's first prompts pay these in TTFT).
-    built_in_prompt: u64 = 0,
+    /// Launches the record held at this load, and first launches the load added to it before ready.
+    held: u64 = 0,
+    added: u64 = 0,
     record: [512]u8 = undefined,
     record_len: usize = 0,
     replaying: bool = false,
-    /// The record is open: each launch is looked up and a first one appended.
+    /// Each launch is looked up, and a first one appended unless `replaying`: from `pipelinesAtLoad` to `ready`.
     watching: bool = false,
-    /// Forwards built since the last first launch while `watching`.
-    quiet: u32 = 0,
 
-    /// Forwards with no first launch after which the record is complete.
-    pub const quiet_forwards: u32 = 4096;
-    /// The line that ends a complete record.
+    /// The line that ends a complete record: a load whose warm-up launched nothing it lacked.
     pub const closed_mark = "#closed";
 
-    /// A forward or a drafter's round starts being built: `decode` = not a prompt's (its first launches are counted as
-    /// built in decode), and one more forward toward the record's close.
-    pub fn starting(p: *Pipes, decode: bool) void {
-        p.in_decode = decode;
-        p.forwardBuilt();
-    }
-
-    /// One forward built: past `quiet_forwards` with no first launch the record closes.
-    pub fn forwardBuilt(p: *Pipes) void {
+    /// The load is ready: no later launch looks anything up. A record this load replayed and added nothing to is
+    /// complete for the load's warm-up and is closed, so the next load replays it and watches nothing; one that grew
+    /// (or is still empty) stays open for the next load's warm-up, which may take another path (a stored ladder's warm
+    /// prompt in place of the rounds' timing).
+    pub fn ready(p: *Pipes) void {
         if (!p.watching) return;
-        p.quiet += 1;
-        if (p.quiet < quiet_forwards) return;
         p.watching = false;
         if (p.record_len == 0) return;
-        if (std.c.fopen(@ptrCast(&p.record), "ab")) |fh| {
+        const complete = p.added == 0 and p.held > 0;
+        if (complete) if (std.c.fopen(@ptrCast(&p.record), "ab")) |fh| {
             _ = std.c.fwrite(closed_mark ++ "\n", 1, closed_mark.len + 1, fh);
             _ = std.c.fclose(fh);
-        }
-        log.info("[inkling2] pipelines at load: record complete after {d} forwards with no new pipeline ({d} kept)\n", .{ quiet_forwards, p.n });
+        };
+        log.info("[inkling2] pipelines at load: record closed at ready, {d} first launches added ({d} kept){s}\n", .{ p.added, p.n, if (complete) ", record complete" else "" });
     }
 
     /// One launch of a kernel within this process: its template arguments' names (by address) and values, its inputs'
@@ -392,14 +379,8 @@ pub const Pipes = struct {
             p.n += 1;
         }
         if (p.replaying) return;
-        p.quiet = 0;
-        if (p.in_decode) {
-            p.built_in_decode += 1;
-            log.debug("[inkling2] pipeline built in decode: {s} ({d} so far)\n", .{ k.name, p.built_in_decode });
-        } else {
-            p.built_in_prompt += 1;
-            log.debug("[inkling2] pipeline built in prompt: {s} ({d} so far)\n", .{ k.name, p.built_in_prompt });
-        }
+        p.added += 1;
+        log.debug("[inkling2] pipeline built before ready: {s} ({d} so far)\n", .{ k.name, p.added });
         if (p.record_len > 0) p.append(k, inputs, outs, grid, tg, targs) catch {};
     }
 
@@ -507,8 +488,8 @@ fn parseRecordLine(a: std.mem.Allocator, line: []const u8) !?RecordLine {
 
 /// `MLX_SERVE_INKLING2_PIPELINES_AT_LOAD`: the record at `path` (this build, machine and composition) replayed on `s`,
 /// each launch on zero inputs of its shapes, all evaluated: its pipelines built before ready. Returns (pipelines
-/// built, launches replayed, lines unreadable); keeps `path` as the record later first launches append to, unless it
-/// is closed. An unreadable line is skipped, never the record.
+/// built, launches replayed, lines unreadable); keeps `path` as the record first launches before ready append to,
+/// unless it is closed. An unreadable line is skipped, never the record.
 pub fn pipelinesAtLoad(s: mlx.mlx_stream, path: []const u8) ![3]usize {
     if (path.len + 1 >= pipes.record.len) return error.PipelineRecordPath;
     @memcpy(pipes.record[0..path.len], path);
@@ -517,7 +498,8 @@ pub fn pipelinesAtLoad(s: mlx.mlx_stream, path: []const u8) ![3]usize {
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    pipes.quiet = 0;
+    pipes.held = 0;
+    pipes.added = 0;
     pipes.watching = true;
     pipes_epoch +%= 1;
     const fh = std.c.fopen(@ptrCast(&pipes.record), "rb") orelse return .{ 0, 0, 0 };
@@ -529,8 +511,13 @@ pub fn pipelinesAtLoad(s: mlx.mlx_stream, path: []const u8) ![3]usize {
         try text_list.appendSlice(a, chunk[0..got]);
     }
     _ = std.c.fclose(fh);
+    // The replay looks every launch up (a closed record's too), so its keys are seen; it appends none.
+    var closed = false;
     pipes.replaying = true;
-    defer pipes.replaying = false;
+    defer {
+        pipes.replaying = false;
+        pipes.watching = !closed;
+    }
     const before = pipes.n;
     var done: usize = 0;
     var bad: usize = 0;
@@ -538,13 +525,14 @@ pub fn pipelinesAtLoad(s: mlx.mlx_stream, path: []const u8) ![3]usize {
     while (lines.next()) |line| {
         if (line.len == 0) continue;
         if (std.mem.eql(u8, line, Pipes.closed_mark)) {
-            pipes.watching = false;
+            closed = true;
             continue;
         }
         const r = (parseRecordLine(a, line) catch {
             bad += 1;
             continue;
         }) orelse continue;
+        pipes.held += 1;
         // One launch a pipeline, each evaluated and freed before the next: the record repeats keys at other shapes.
         if (std.mem.indexOfScalar(u64, pipes.seen[0..pipes.n], Pipes.keyOfLine(&r)) != null) continue;
         var g = Graph.init(std.heap.c_allocator, s);

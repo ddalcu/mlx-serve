@@ -158,7 +158,7 @@ pub fn negotiate(m: *const Manifest, host_mlx: []const u8) Verdict {
     switch (m.kind) {
         .model => {
             if (head.version == 0 or head.version > model_abi.version) return Verdict.refuse(.unsupported, "model table is newer than this host's: a newer mlx-serve serves it");
-            if (head.size < @sizeOf(model_abi.ModelTable)) return Verdict.refuse(.unsupported, "model table is older than this host's");
+            if (head.size < model_abi.ModelTable.min_size) return Verdict.refuse(.unsupported, "model table is older than this host's");
             const t: *const model_abi.ModelTable = @ptrCast(@alignCast(m.table));
             if (nullWord(t, "cache") or nullWord(t, "weights"))
                 return Verdict.refuse(.failed, "model table has no cache or weight hook table: both are required, even empty");
@@ -318,6 +318,13 @@ test "abi dylib: a model table with a hook table older than the host's is refuse
     // never writes a grown `Parsed` or `Bill` past this host's.
     t.version = model_abi.version - 1;
     try testing.expect(negotiate(&m, pin).isOk());
+    // A table built before `ready` loads, the hook read as absent; one shorter still is refused.
+    t.size = model_abi.ModelTable.min_size;
+    try testing.expect(negotiate(&m, pin).isOk());
+    try testing.expect(t.readyOf() == null);
+    t.size = model_abi.ModelTable.min_size - 8;
+    try testing.expectEqualStrings("model table is older than this host's", negotiate(&m, pin).why.slice());
+    t.size = @sizeOf(model_abi.ModelTable);
     t.version = model_abi.version + 1;
     try testing.expectEqualStrings("model table is newer than this host's: a newer mlx-serve serves it", negotiate(&m, pin).why.slice());
     t.version = model_abi.version;
