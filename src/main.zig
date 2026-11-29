@@ -43,6 +43,7 @@ const llama_load = @import("engines/llama/load.zig");
 const llama_policy = @import("engines/llama/policy.zig");
 const gen_mod = @import("host/media_jobs/gen.zig");
 const cli_mod = @import("host/cli/cli.zig");
+const keyfile = @import("host/keyfile.zig");
 
 // codesign names an executable after its embedded Info.plist; without one it makes up a new name for
 // every build, and the Neural Engine keeps compiled programs per signing name: each app update
@@ -540,10 +541,19 @@ fn printUsage(io: std.Io) void {
         \\  --api-key-strict    Require the key from loopback too (localhost is
         \\                        exempt by default). For embedders that want
         \\                        "only the key holder drives inference" on a
-        \\                        shared machine. No effect without --api-key.
+        \\                        shared machine. No effect without a key.
         \\  --api-key-env <VAR> Read the key from environment variable VAR
         \\                        instead of argv (the process table is
         \\                        world-readable). Unset/empty VAR = no auth.
+        \\  --api-key-file <path>
+        \\                      Read the key from a file: for root/system
+        \\                        daemons the secret then lives in neither
+        \\                        argv nor the environment. The file must be
+        \\                        a regular file the server's user owns, mode
+        \\                        0600, non-empty and at most 4095 bytes
+        \\                        after trimming whitespace; a bad file stops
+        \\                        the launch. Give one of --api-key,
+        \\                        --api-key-env, --api-key-file.
         \\  --lan-share <all|id,...>
         \\                      Share models with the local network: advertise
         \\                        this server over Bonjour and let LAN clients
@@ -757,6 +767,9 @@ pub fn main(init: std.process.Init) !void {
     var kv_attn_mode: server_mod.KvAttnMode = .auto;
     var ablation_profiles: ?[]const u8 = null;
     var ablation_key_file: ?[]const u8 = null;
+    var api_key_file: ?[]const u8 = null;
+    var api_key_given = false;
+    var api_key_env_given = false;
     // Plan 05 Phase D: multi-model caps. Defaults aim for "comfortable on
     // 32–64 GB systems running Gemma 4 E4B-class models". Override via the
     // CLI flags below; the Swift app exposes them under Advanced settings.
@@ -926,12 +939,14 @@ pub fn main(init: std.process.Init) !void {
             metrics_enabled = true;
         } else if (std.mem.eql(u8, args[i], "--api-key") and i + 1 < args.len) {
             i += 1;
+            api_key_given = true;
             // Borrowed from argv (lives for the process). Empty ⇒ leave open.
             if (args[i].len > 0) server_mod.g_api_key = args[i];
         } else if (std.mem.eql(u8, args[i], "--api-key-strict")) {
             server_mod.g_api_key_strict = true;
         } else if (std.mem.eql(u8, args[i], "--api-key-env") and i + 1 < args.len) {
             i += 1;
+            api_key_env_given = true;
             // The key read from a named environment variable instead of argv:
             // the process table is world-readable, argv with it. Same
             // borrow-for-the-process lifetime as --api-key; empty/unset
@@ -946,6 +961,9 @@ pub fn main(init: std.process.Init) !void {
                     if (key.len > 0) server_mod.g_api_key = key;
                 }
             }
+        } else if (std.mem.eql(u8, args[i], "--api-key-file") and i + 1 < args.len) {
+            i += 1;
+            api_key_file = args[i];
         } else if (std.mem.eql(u8, args[i], "--lan-share") and i + 1 < args.len) {
             i += 1;
             // Borrowed from argv, like --api-key. serve() starts the LAN
@@ -1282,6 +1300,41 @@ pub fn main(init: std.process.Init) !void {
         log.err("--gpu-ceiling-gib and --memory-preset both set the GPU ceiling: give one\n", .{});
         std.process.exit(1);
     }) |c| memory_ceiling.forceGpuCeiling(c.bytes, c.flag);
+
+    // The key has one source: a launch line naming two of the three silently
+    // picks whichever arm runs last, which is not what was asked for.
+    {
+        var sources: usize = 0;
+        if (api_key_given) sources += 1;
+        if (api_key_env_given) sources += 1;
+        if (api_key_file != null) sources += 1;
+        if (sources > 1) {
+            log.err("--api-key, --api-key-env and --api-key-file all set the API key: give one\n", .{});
+            std.process.exit(1);
+        }
+    }
+    // Fail closed: an explicitly requested key file that cannot be loaded
+    // stops the launch, it never falls back to an open server. The error
+    // names the path and the reason, never the key itself.
+    if (api_key_file) |path| {
+        const key = keyfile.readTrimmedKey(allocator, path) catch |e| {
+            log.err("--api-key-file {s} refused: {s}\n", .{ path, switch (e) {
+                error.NotRegular => "not a regular file (a symlink is not followed)",
+                error.NotOwner => "not owned by the server's user",
+                error.GroupOrOtherAccess => "mode must be 0600 (no group or other access)",
+                error.TooLong => "the file is larger than 4095 bytes",
+                error.Unreadable, error.OutOfMemory => "unreadable",
+                error.Unsupported => "API key files need a POSIX host",
+            } });
+            std.process.exit(1);
+        };
+        if (key.len == 0) {
+            log.err("--api-key-file {s} refused: the file is empty (or only whitespace)\n", .{path});
+            std.process.exit(1);
+        }
+        // Allocated for the process, like the argv borrow --api-key uses.
+        server_mod.g_api_key = key;
+    }
     if (!server_mod.mtpAllowedByDefault(mtp_forced, mlx.metalKernelsAvailable(), mlx.cudaAvailable())) enable_mtp = false;
 
     // One value for the three media seams (they run under gen.zig with no
