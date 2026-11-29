@@ -10,7 +10,15 @@ final class BrowserHostWindowTests: XCTestCase {
     func testPageSeesANonZeroOuterWindowSizeWithNoPaneOpen() async throws {
         let webView = BrowserManager.shared.webView
         webView.loadHTMLString("<html></html>", baseURL: nil)
-        for _ in 0..<50 where webView.isLoading { try await Task.sleep(nanoseconds: 100_000_000) }
+        if webView.isLoading {
+            let settled = expectation(description: "webView finished loading")
+            settled.assertForOverFulfill = false
+            let observation = webView.observe(\.isLoading, options: [.initial, .new]) { wv, _ in
+                if !wv.isLoading { settled.fulfill() }
+            }
+            defer { observation.invalidate() }
+            await fulfillment(of: [settled], timeout: 5)
+        }
         let size = try await webView.evaluateJavaScript("[window.outerWidth, window.outerHeight]") as? [Int]
         XCTAssertGreaterThan(size?[0] ?? 0, 0)
         XCTAssertGreaterThan(size?[1] ?? 0, 0)
