@@ -215,17 +215,22 @@ def media_engine(src, dest):
 
 DSV41 = "src/plugins/deepseek_v41"
 # DeepSeek-V4.1 is macOS only: the rest of the tree reaches it through its one boundary module. Beside it: the MLX-free
-# manifest another plugin reads (a plugin cannot import engine code), the generated roots that list every plugin, the
-# test root and the test files it includes only under `dsv41_link.on`, and deepseek_v4's served proofs, whose V4.1
-# tests skip unless the registry `has` it.
-DSV41_IMPORTERS = {"src/engines/mlx/plugin/dsv41_link.zig", "src/plugins/registry.zig", "src/tests.zig",
-                   "src/engines/mlx/plugin/deepseek_test.zig", "src/plugins/deepseek_v4/served_test.zig"}
+# manifest another plugin reads (a plugin cannot import engine code), the generated roots that list every plugin
+# (registry.zig and its split forms registry_full.zig, registry_test_*.zig), the test roots (tests.zig and its suite
+# roots tests_core/llm/media/contracts.zig) and the test files they include only under `dsv41_link.on`, and
+# deepseek_v4's served proofs, whose V4.1 tests skip unless the registry `has` it.
+DSV41_IMPORTERS = {"src/engines/mlx/plugin/dsv41_link.zig", "src/engines/mlx/plugin/deepseek_test.zig",
+                   "src/plugins/deepseek_v4/served_test.zig"}
 DSV41_MANIFEST = ("src/plugins/deepseek_v4/model_config.zig", DSV41 + "/config.zig")
 UNIT_ROOT = re.compile(r'^src/unit_\d+\.zig$')
+PLUGIN_ROOT = re.compile(r'^src/plugins/registry(?:_\w+)?\.zig$')
+TEST_ROOT = re.compile(r'^src/tests(?:_\w+)?\.zig$')
 
 
 def dsv41_import(src, dest):
-    if not under(dest, DSV41) or under(src, DSV41) or src in DSV41_IMPORTERS or UNIT_ROOT.match(src):
+    if not under(dest, DSV41) or under(src, DSV41) or src in DSV41_IMPORTERS:
+        return False
+    if UNIT_ROOT.match(src) or PLUGIN_ROOT.match(src) or TEST_ROOT.match(src):
         return False
     return (src, dest) != DSV41_MANIFEST
 

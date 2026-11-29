@@ -91,7 +91,7 @@ fn u32s(g: *ops.Graph, v: []const u32, shape: []const c_int) !Array {
 
 /// MLX's gather_qmm, transposed: x3 [B, 1, K] rows picked by `lhs`, experts by `rhs` (both [S]) -> [S, N].
 fn gatherRef(g: *ops.Graph, f: fp4.Format, x3: Array, b: Bank, lhs: Array, rhs: Array) !Array {
-    const y = try g.call(mlx.mlx_gather_qmm, .{ x3, b.w, b.sc, none, lhs, rhs, true, mlx.mlx_optional_int.some(@intCast(f.group())), mlx.mlx_optional_int.some(4), modeName(f), false });
+    const y = try g.call(mlx.mlx_gather_qmm, .{ x3, b.w, b.sc, none, lhs, rhs, true, mlx.mlx_optional_int.some(@intCast(f.group())), mlx.mlx_optional_int.some(4), modeName(f), none, false });
     const sh = mlx.getShape(y);
     return g.reshape(y, &.{ sh[0], sh[sh.len - 1] });
 }

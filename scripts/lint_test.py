@@ -50,8 +50,12 @@ class Boundaries(unittest.TestCase):
         ok = {"src/engines/mlx/plugin/dsv41_link.zig": HDR + 'const m = @import("../../../plugins/deepseek_v41/plugin.zig");\n',
               "src/plugins/deepseek_v41/plugin.zig": HDR + 'const m = @import("deepseek_v41.zig");\n',
               "src/plugins/deepseek_v4/model_config.zig": HDR + 'const c = @import("../deepseek_v41/config.zig");\n',
-              "src/engines/mlx/x.zig": HDR + 'const l = @import("plugin/dsv41_link.zig");\n'}
+              "src/engines/mlx/x.zig": HDR + 'const l = @import("plugin/dsv41_link.zig");\n',
+              "src/tests_llm.zig": HDR + 'const t = @import("plugins/deepseek_v41/proof_test.zig");\n',
+              "src/plugins/registry_test_core.zig": HDR + 'const p = @import("deepseek_v41/plugin.zig");\n'}
         self.assertEqual(count("dsv41-import", ok), 0)
+        # A file that only looks like a root is held to the rule.
+        self.assertEqual(count("dsv41-import", {"src/tests_llm/x.zig": HDR + 'const t = @import("../plugins/deepseek_v41/proof_test.zig");\n'}), 1)
 
 
 class ModelNames(unittest.TestCase):
