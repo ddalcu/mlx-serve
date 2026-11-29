@@ -93,13 +93,18 @@ jobs:
         id: zigkey
         run: echo "key=zig-cache-build-${{ hashFiles('scripts/fetch-zig.sh', 'build.zig', 'build.zig.zon') }}-${{ steps.stage.outputs.submodules }}-${{ steps.stage.outputs.xcode }}-$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
 
+      - name: Restore Zig global cache
+        id: zigglobal
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/zig
+          key: zig-global-macos-arm64-${{ hashFiles('scripts/fetch-zig.sh') }}-${{ steps.stage.outputs.xcode }}
+
       - name: Restore Zig build artifacts
         id: zigcache
         uses: actions/cache/restore@v4
         with:
-          path: |
-            .zig-cache
-            ~/.cache/zig
+          path: .zig-cache
           key: ${{ steps.zigkey.outputs.key }}
 
       # A PR's binary only runs the checks below, so it builds Debug; push and dispatch keep the shipped mode.
@@ -107,7 +112,7 @@ jobs:
         id: build
         env:
           OPTIMIZE: ${{ github.event_name == 'pull_request' && 'Debug' || 'ReleaseFast' }}
-        run: zig build -Doptimize="$OPTIMIZE" -Dstrip
+        run: zig build -Doptimize="$OPTIMIZE" -Dstrip --summary all
 
       - name: Build vz-agent guest binary
         run: zig build vz-agent
@@ -127,13 +132,18 @@ jobs:
       - name: Plugin kit end to end
         run: bash tests/test_plugin_kit.sh
 
+      - name: Save Zig global cache
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && github.ref == 'refs/heads/main' && steps.zigglobal.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/zig
+          key: zig-global-macos-arm64-${{ hashFiles('scripts/fetch-zig.sh') }}-${{ steps.stage.outputs.xcode }}
+
       - name: Save Zig build artifacts
         if: ${{ !cancelled() && steps.build.outcome == 'success' && github.ref == 'refs/heads/main' && steps.zigcache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
         with:
-          path: |
-            .zig-cache
-            ~/.cache/zig
+          path: .zig-cache
           key: ${{ steps.zigkey.outputs.key }}
 
   zig-test:
@@ -158,13 +168,18 @@ jobs:
         id: zigkey
         run: echo "key=zig-cache-test-${{ matrix.slice }}-${{ hashFiles('scripts/fetch-zig.sh', 'build.zig', 'build.zig.zon') }}-${{ steps.stage.outputs.submodules }}-${{ steps.stage.outputs.xcode }}-$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
 
+      - name: Restore Zig global cache
+        id: zigglobal
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/zig
+          key: zig-global-macos-arm64-${{ hashFiles('scripts/fetch-zig.sh') }}-${{ steps.stage.outputs.xcode }}
+
       - name: Restore Zig build artifacts
         id: zigcache
         uses: actions/cache/restore@v4
         with:
-          path: |
-            .zig-cache
-            ~/.cache/zig
+          path: .zig-cache
           key: ${{ steps.zigkey.outputs.key }}
 
       # PRs skip the slow corpus replay and benchmarks unless the diff touches
@@ -177,13 +192,18 @@ jobs:
         # -Dstrip on a PR keeps the test compile's memory down; a panic there prints no stack, so rerun it without.
         run: zig build test-${{ matrix.slice }} --summary all -Dtest-shards=4 ${{ (needs.changes.result != 'success' || needs.changes.outputs.slow == 'true') && '-Dslow-tests' || '' }} ${{ github.event_name == 'pull_request' && '-Dstrip' || '' }}
 
+      - name: Save Zig global cache
+        if: ${{ success() && github.ref == 'refs/heads/main' && steps.zigglobal.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/zig
+          key: zig-global-macos-arm64-${{ hashFiles('scripts/fetch-zig.sh') }}-${{ steps.stage.outputs.xcode }}
+
       - name: Save Zig build artifacts
         if: ${{ success() && github.ref == 'refs/heads/main' && steps.zigcache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
         with:
-          path: |
-            .zig-cache
-            ~/.cache/zig
+          path: .zig-cache
           key: ${{ steps.zigkey.outputs.key }}
 
   swift-app:
