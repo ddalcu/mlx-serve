@@ -694,9 +694,10 @@ test "SSD-first is gated on a DISK TIER: with --prefix-cache-disk off, qwen4_exp
     defer prefix_cache_mod.ssd_first_override = orig_over;
     prefix_cache_mod.ssd_first_override = true; // the env switch is not what is on trial
     // The budget is a property of the machine; the test's machine is a 128 GB one, not the runner.
-    const orig_ceiling = memory_ceiling.overrides().static_ceiling;
-    defer memory_ceiling.overrides().static_ceiling = orig_ceiling;
+    const orig_ceiling = memory_ceiling.overrides().*;
+    defer memory_ceiling.overrides().* = orig_ceiling;
     memory_ceiling.overrides().static_ceiling = 109_395 * (1 << 20);
+    memory_ceiling.overrides().device_working_set = 109_395 * (1 << 20);
 
     try t.expect(!prefix_cache_mod.ssdFirstActive(&cfg, false, true));
     try t.expect(prefix_cache_mod.ssdFirstActive(&cfg, true, true));

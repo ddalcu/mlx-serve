@@ -636,6 +636,7 @@ test "the hot cache is sized against memory nobody holds, while requests may cou
     http_server.serverState().server_config.max_context_size = 8192;
     defer clearResolvedPrefixCacheMem();
     memory_ceiling.overrides().static_ceiling = 400 * GB;
+    memory_ceiling.overrides().device_working_set = 400 * GB;
 
     var idle: u64 = 0;
     memory_ceiling.overrides().machine_free = .{ .idle = 80 * GB, .request = 80 * GB };
@@ -677,6 +678,7 @@ test "an auto context leaves its hot cache the share it was sized beside" {
     defer system.osReserveOverride().* = orig_reserve;
     system.osReserveOverride().* = 0;
     memory_ceiling.overrides().static_ceiling = 16 * GB;
+    memory_ceiling.overrides().device_working_set = 16 * GB;
     memory_ceiling.overrides().wired_limit_mb = 0;
     memory_ceiling.overrides().machine_free = .{ .idle = 5 * GB, .request = 16 * GB };
 
@@ -824,6 +826,7 @@ test "a streamed GLM's load-time hot-cache budget fits the bill's hot-cache term
     defer memory_ceiling.overrides().* = saved;
     defer clearResolvedPrefixCacheMem();
     memory_ceiling.overrides().static_ceiling = 400 * GB;
+    memory_ceiling.overrides().device_working_set = 400 * GB;
     memory_ceiling.overrides().machine_free = .{ .idle = 300 * GB, .request = 300 * GB };
 
     var table: StreamedProbe.abi.ModelTable = undefined;
@@ -893,6 +896,7 @@ test "hot-cache plan: outside plugin bill kv_per_token, fixed_slot_bytes, and pr
     defer memory_ceiling.overrides().* = saved;
     defer clearResolvedPrefixCacheMem();
     memory_ceiling.overrides().static_ceiling = 225 * GiB;
+    memory_ceiling.overrides().device_working_set = 225 * GiB;
     memory_ceiling.overrides().machine_free = .{ .idle = 78 * GiB, .request = 78 * GiB };
     cfg.ctx_override = 262_144;
     var idle: u64 = 0;

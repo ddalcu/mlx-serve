@@ -47,7 +47,12 @@ fn getGpuWorkingSetLimit() u64 {
 /// A forced ceiling plans a big Mac as a smaller one, never past what Metal grants. A bill that reads
 /// `mlx.maxRecommendedWorkingSet()` itself escapes the forced ceiling.
 pub fn deviceWorkingSet() u64 {
-    return workingSetFor(overrides().static_ceiling, mlx.maxRecommendedWorkingSet());
+    return workingSetFor(overrides().static_ceiling, metalWorkingSet());
+}
+
+/// Metal's recommended working set, or a test's stand-in for it (`Overrides.device_working_set`).
+fn metalWorkingSet() u64 {
+    return overrides().device_working_set orelse mlx.maxRecommendedWorkingSet();
 }
 
 /// PURE: the working set a forced ceiling leaves on a device reporting `device` (0 = unknown: CI, no GPU, where the
@@ -59,7 +64,7 @@ pub fn workingSetFor(forced: ?u64, device: u64) u64 {
 
 /// One line when a forced ceiling asks for more than this Mac's Metal working set: it plans with the device's.
 fn warnAboveDevice(asked: u64, why: []const u8) void {
-    const device: u64 = mlx.maxRecommendedWorkingSet();
+    const device = metalWorkingSet();
     if (device == 0 or asked <= device) return;
     log.warn("[mem] {s} asks {d} GiB, above this Mac's {d} GiB Metal working set: planning with {d} GiB\n", .{ why, asked >> 30, device >> 30, device >> 30 });
 }
@@ -122,7 +127,8 @@ pub fn gpuCeilingWithWiredFloor(
 
 /// Test seam: `iogpu.wired_limit_mb` in MB; `null` reads the machine.
 /// The operator's overrides of the machine's memory limits, one copy for every compile unit (`Shared`).
-pub const Overrides = struct { wired_limit_mb: ?u64 = null, static_ceiling: ?u64 = null, machine_free: ?MachineFree = null };
+/// `device_working_set` stands in for Metal's recommended working set (tests: a fixture's machine, not the runner's).
+pub const Overrides = struct { wired_limit_mb: ?u64 = null, static_ceiling: ?u64 = null, machine_free: ?MachineFree = null, device_working_set: ?u64 = null };
 /// Test seam for the two free-RAM readings `freeFor` takes from the machine.
 pub const MachineFree = struct { idle: u64, request: u64 };
 pub const overrides_shared = @import("../../sdk/util/shared.zig").Shared(Overrides, "memory_overrides", .{});
@@ -433,32 +439,30 @@ test "the ceiling flags: either one sets the ceiling, both is refused, neither k
 
 test "a forced ceiling is the working set every bill reads" {
     const t = std.testing;
-    const saved = overrides().static_ceiling;
-    defer overrides().static_ceiling = saved;
-    overrides().static_ceiling = null;
-    try t.expectEqual(@as(u64, mlx.maxRecommendedWorkingSet()), deviceWorkingSet());
+    const saved = overrides().*;
+    defer overrides().* = saved;
+    overrides().* = .{ .device_working_set = 500 << 30 }; // a 512 GB Mac, whatever runs the test
+    try t.expectEqual(@as(u64, 500) << 30, deviceWorkingSet());
     overrides().static_ceiling = try parseMemoryPreset("m5-256");
-    const want = workingSetFor(@as(u64, 240) << 30, mlx.maxRecommendedWorkingSet());
-    try t.expectEqual(want, deviceWorkingSet());
-    try t.expectEqual(want, staticGpuMemoryCeiling());
+    try t.expectEqual(@as(u64, 240) << 30, deviceWorkingSet());
+    try t.expectEqual(@as(u64, 240) << 30, staticGpuMemoryCeiling());
     // The served-context owner decides under the same forced ceiling, less the OS reserve.
     const system = @import("../../sdk/util/system.zig");
     system.osReserveOverride().* = 0;
     defer system.osReserveOverride().* = null;
-    try t.expectEqual(want, contextCeiling());
+    try t.expectEqual(@as(u64, 240) << 30, contextCeiling());
 }
 
 test "a forced ceiling above this Mac's Metal working set plans with the Mac's" {
     const t = std.testing;
-    const device: u64 = mlx.maxRecommendedWorkingSet();
-    if (device == 0) return error.SkipZigTest; // no Metal device: nothing to stay under
-    const saved = overrides().static_ceiling;
-    defer overrides().static_ceiling = saved;
-    overrides().static_ceiling = device + (16 << 30); // --memory-preset m5-256 on a 128 GB Mac
-    try t.expectEqual(device, deviceWorkingSet());
-    try t.expectEqual(device, staticGpuMemoryCeiling());
-    overrides().static_ceiling = device - (8 << 30); // below it, the forced value stands
-    try t.expectEqual(device - (8 << 30), deviceWorkingSet());
+    const GiB: u64 = 1 << 30;
+    const saved = overrides().*;
+    defer overrides().* = saved;
+    overrides().* = .{ .device_working_set = 112 * GiB, .static_ceiling = try parseMemoryPreset("m5-256") }; // m5-256 on a 128 GB Mac
+    try t.expectEqual(112 * GiB, deviceWorkingSet());
+    try t.expectEqual(112 * GiB, staticGpuMemoryCeiling());
+    overrides().static_ceiling = 80 * GiB; // below it, the forced value stands
+    try t.expectEqual(80 * GiB, deviceWorkingSet());
 }
 
 test "workingSetFor: the smaller of the forced ceiling and the device's; an unknown device keeps the forced value" {

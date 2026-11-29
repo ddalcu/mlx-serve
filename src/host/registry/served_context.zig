@@ -354,6 +354,7 @@ test "keyOf: every launch flag and every per-model setting field moves the key" 
         .engine = .mlx,
         .chat_template_kwargs = "{}",
         .drafter = "off",
+        .loopcd = "{}",
     };
     inline for (@typeInfo(Settings).@"struct".field_names) |name| {
         var s: Settings = .{};

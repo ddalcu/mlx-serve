@@ -514,13 +514,12 @@ test "effectiveAvailableBytes is capped by the GPU working-set limit" {
     try std.testing.expectEqual(36 * GB, effectiveAvailableBytes(98 * GB, 0, 36 * GB));
     try std.testing.expect(memInsufficientForLoad(70 * GB, effectiveAvailableBytes(98 * GB, 0, 36 * GB)));
     // A forced ceiling above the device (a preset for a bigger Mac) never lifts the cap past Metal's working set.
-    const device: u64 = mlx.maxRecommendedWorkingSet();
-    if (device == 0 or mlx.cudaAvailable()) return;
+    if (mlx.cudaAvailable()) return;
     const mc = @import("../../../host/registry/memory_ceiling.zig");
-    const saved = mc.overrides().static_ceiling;
-    defer mc.overrides().static_ceiling = saved;
-    mc.overrides().static_ceiling = device + (16 * GB);
-    try std.testing.expectEqual(device, loadGpuLimit());
+    const saved = mc.overrides().*;
+    defer mc.overrides().* = saved;
+    mc.overrides().* = .{ .device_working_set = 36 * GB, .static_ceiling = 240 * GB };
+    try std.testing.expectEqual(36 * GB, loadGpuLimit());
 }
 
 test "effectiveAvailableBytes prefers the per-process jetsam headroom when present" {
