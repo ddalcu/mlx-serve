@@ -120,6 +120,10 @@ fn stage(b: *std.Build, wf: *std.Build.Step.WriteFile, name: []const u8, version
     for ([_][]const u8{ "defines.h", "utils/type_traits.h", "utils/integral_constant.h", "gemm/nax.h" }) |h|
         _ = wf.addCopyFile(b.path(b.fmt("lib/mlx-src/mlx/backend/metal/kernels/steel/{s}", .{h})), b.fmt("{s}/lib/mlx-src/mlx/backend/metal/kernels/steel/{s}", .{ name, h }));
     _ = wf.addCopyFile(b.path("lib/mlx-src/mlx/backend/metal/kernels/gemv.h"), b.fmt("{s}/lib/mlx-src/mlx/backend/metal/kernels/gemv.h", .{name}));
+    // TurboNAX (build.zig.zon), `kit.blocks.moe.gather_qmm_nax`: its sources and licence as `lib/turbonax/`.
+    const tnx = b.dependency("turbonax", .{});
+    _ = wf.addCopyDirectory(tnx.path("src"), b.fmt("{s}/lib/turbonax/src", .{name}), .{});
+    for ([_][]const u8{ "LICENSE", "LICENSE-APACHE-2.0", "NOTICE" }) |f| _ = wf.addCopyFile(tnx.path(f), b.fmt("{s}/lib/turbonax/{s}", .{ name, f }));
     _ = wf.addCopyFile(b.path("lib/mlx-src/LICENSE"), b.fmt("{s}/lib/mlx-src/LICENSE", .{name}));
     _ = wf.addCopyDirectory(b.path("lib/mlx/include/mlx/c"), b.fmt("{s}/include/mlx/c", .{name}), .{ .include_extensions = &.{".h"} });
     _ = wf.addCopyFile(b.path("lib/mlxc-src/LICENSE"), b.fmt("{s}/include/mlx/LICENSE", .{name}));
@@ -230,11 +234,11 @@ fn stagedInstead(path: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Modules a staged source may import beyond `std`: `mlx_steel_sources` ships with the kit (`lib/`); `build_options` is
-/// named by test blocks and by code a plugin only reaches if it asks for it, and a plugin that does fails to compile
-/// there by name.
+/// Modules a staged source may import beyond `std`: `mlx_steel_sources` and `turbonax` ship with the kit (`lib/`);
+/// `build_options` is named by test blocks and by code a plugin only reaches if it asks for it, and a plugin that does
+/// fails to compile there by name.
 fn isKitModule(name: []const u8) bool {
-    for ([_][]const u8{ "mlx_steel_sources", "build_options" }) |m| if (std.mem.eql(u8, name, m)) return true;
+    for ([_][]const u8{ "mlx_steel_sources", "turbonax", "build_options" }) |m| if (std.mem.eql(u8, name, m)) return true;
     return false;
 }
 

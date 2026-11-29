@@ -1510,7 +1510,7 @@ test "NAX gather ubench: the DeepSeek-V4.1 Coder's expert banks at 2048- and 819
         defer _ = mlx.mlx_array_free(qb);
         try mlx.check(mlx.mlx_zeros(&qb, &[_]c_int{ experts, c.rows, @divExact(c.in, 128) }, 3, .bfloat16, s));
         try mlx.check(mlx.mlx_array_eval(qb));
-        const sdk_nax = @import("../../blocks/moe/gather_qmm_nax.zig");
+        const sdk_nax = @import("turbonax").gather;
         var ms: [4]f64 = undefined;
         for (0..4) |arm| {
             var times: [5]f64 = undefined;

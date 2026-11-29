@@ -1,5 +1,5 @@
 //! A prompt call's routed gate/up (with `moe_act`) and down over an fp4 bank on the SDK's staged NAX gather
-//! (`MLX_SERVE_DSV41_PF_FP4_GEMM`, `gather_qmm_nax.sortedGateUpRoutedStaged` / `sortedGatherPromptStaged`): each
+//! (`MLX_SERVE_DSV41_PF_FP4_GEMM`, `turbonax.gather.sortedGateUpRoutedStaged` / `sortedGatherPromptStaged`): each
 //! expert tile reads its next activations and weight words a 64-deep step ahead, with one barrier a step and K and N
 //! compiled in. The k16 blocks sum in the seg/db launches' order, so the outputs are their words.
 
@@ -8,7 +8,7 @@ const env = @import("../../../env.zig");
 const lev = @import("../levers.zig");
 const log = @import("../../../sdk/util/log.zig");
 const mlx = @import("../../../mlx/ffi.zig");
-const gather_nax = @import("../../../sdk/blocks/moe/gather_qmm_nax.zig");
+const gather_nax = @import("turbonax").gather;
 const verify_qmm_nax = @import("../../../sdk/blocks/linear/verify_qmm_nax.zig");
 const dsv41 = @import("../deepseek_v41.zig");
 

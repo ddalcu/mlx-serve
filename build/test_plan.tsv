@@ -1184,16 +1184,16 @@ gpu	246	sdk.blocks.moe.down_reduce.test.moe down+reduce fused: a second expert w
 gpu	1427	sdk.blocks.moe.down_reduce.test.moe down+reduce fused: no worse than gatherQmv + multiply + sum vs fp32 truth (nvfp4 + affine)
 gpu	34	sdk.blocks.moe.experts.test.gatherExpertMm dense bf16 matches per-expert ground truth (decode + prefill shapes)
 gpu	49	sdk.blocks.moe.experts.test.splitPackedGateUp halves feed gather_qmm correctly (lazy-slice zeros regression)
-gpu	1662	sdk.blocks.moe.gather_qmm_nax.test.segmented NAX gathers on every fp4 code: all 16 e2m1 codes, every e4m3 / e8m0 scale code (NaNs, subnormals, 2^-127..2^127), NaN rows, the clamp on NaN
-gpu	5227	sdk.blocks.moe.gather_qmm_nax.test.segmented NAX paired SwiGLU with per-expert scales matches the split path (NVFP4 GLM-5.3 Pro and Flash Next shapes, MXFP4)
-gpu	415	sdk.blocks.moe.gather_qmm_nax.test.segmented NAX sorted gather matches MLX on ragged expert runs
-gpu	7563	sdk.blocks.moe.gather_qmm_nax.test.segmented NAX sorted gather matches stock across Flash Next and quantization shapes
-gpu	3045	sdk.blocks.moe.gather_qmm_nax.test.segmented NAX sorted gather matches stock bit for bit on FP4 banks (MXFP4 MiMo shapes, NVFP4 Flash Next shapes)
-gpu	3910	sdk.blocks.moe.gather_qmm_nax.test.segmented NAX sorted gather row map and paired SwiGLU match composed projections
-gpu	2205	sdk.blocks.moe.gather_qmm_nax.test.segmented NAX sorted gather: a gate/up bank fused along its rows gives the paired kernel's bits
-gpu	4083	sdk.blocks.moe.gather_qmm_nax.test.segmented NAX sorted gather: weighted paired SwiGLU matches unweighted times row_wt bit for bit
-gpu	38214	sdk.blocks.moe.gather_qmm_nax.test.staged NAX sorted gather is the seg/db kernels' words at DeepSeek-V4.1's routed experts (NVFP4 and MXFP4, every staged tile, odd prompt rows)
-gpu	399	sdk.blocks.moe.gather_qmm_nax.test.staged NAX sorted gather: tiles cut taller than the kernel's tile (a planted plan mismatch) lose rows and differ
+gpu	1662	sdk.blocks.moe.turbonax_test.test.segmented NAX gathers on every fp4 code: all 16 e2m1 codes, every e4m3 / e8m0 scale code (NaNs, subnormals, 2^-127..2^127), NaN rows, the clamp on NaN
+gpu	5227	sdk.blocks.moe.turbonax_test.test.segmented NAX paired SwiGLU with per-expert scales matches the split path (NVFP4 GLM-5.3 Pro and Flash Next shapes, MXFP4)
+gpu	415	sdk.blocks.moe.turbonax_test.test.segmented NAX sorted gather matches MLX on ragged expert runs
+gpu	7563	sdk.blocks.moe.turbonax_test.test.segmented NAX sorted gather matches stock across Flash Next and quantization shapes
+gpu	3045	sdk.blocks.moe.turbonax_test.test.segmented NAX sorted gather matches stock bit for bit on FP4 banks (MXFP4 MiMo shapes, NVFP4 Flash Next shapes)
+gpu	3910	sdk.blocks.moe.turbonax_test.test.segmented NAX sorted gather row map and paired SwiGLU match composed projections
+gpu	2205	sdk.blocks.moe.turbonax_test.test.segmented NAX sorted gather: a gate/up bank fused along its rows gives the paired kernel's bits
+gpu	4083	sdk.blocks.moe.turbonax_test.test.segmented NAX sorted gather: weighted paired SwiGLU matches unweighted times row_wt bit for bit
+gpu	38214	sdk.blocks.moe.turbonax_test.test.staged NAX sorted gather is the seg/db kernels' words at DeepSeek-V4.1's routed experts (NVFP4 and MXFP4, every staged tile, odd prompt rows)
+gpu	399	sdk.blocks.moe.turbonax_test.test.staged NAX sorted gather: tiles cut taller than the kernel's tile (a planted plan mismatch) lose rows and differ
 gpu	442	sdk.blocks.moe.gather_qmv.test.fused gate+up+SwiGLU expert kernel is bit-identical to the split gatherQmv path
 gpu	732	sdk.blocks.moe.gather_qmv.test.gatherQmv is no worse than stock gather_qmm vs fp32 dequant ground truth
 gpu	234	sdk.blocks.moe.gather_qmv.test.gatherQmv nvfp4 is no worse than stock gather_qmm vs fp32 dequant ground truth

@@ -21,7 +21,6 @@ const row_attn = @import("../../sdk/blocks/attention/row_attn.zig");
 const mlx_gguf = @import("../../sdk/quant/gguf/claim.zig");
 const sushi_pack = @import("../../sdk/quant/exl3/sushi_pack.zig");
 const qmv_nax2 = @import("../../sdk/blocks/qmm/qmv_nax2.zig");
-const gather_qmm_nax = @import("../../sdk/blocks/moe/gather_qmm_nax.zig");
 const qmm_int8 = @import("../../sdk/blocks/qmm/qmm_int8.zig");
 const gdn_decode = @import("../../sdk/blocks/gdn/decode.zig");
 const mamba2_decode = @import("../../sdk/blocks/ssm/mamba2_decode.zig");

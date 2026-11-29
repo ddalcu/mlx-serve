@@ -124,6 +124,8 @@ pub fn writeUnitRoots(b: *std.Build, groups: []const []const []const u8) []const
             \\pub const mlx = @import("mlx/ffi.zig");
             \\pub const io_util = @import("sdk/util/io_util.zig");
             \\pub const log = @import("sdk/util/log.zig");
+            \\pub const mlx_device = @import("mlx/device.zig");
+            \\pub const nax_host = @import("sdk/nax_host.zig");
             \\
         ) catch @panic("OOM");
         path.* = b.fmt("src/unit_{d}.zig", .{g});

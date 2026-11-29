@@ -21,7 +21,7 @@ const device = @import("../../../mlx/device.zig");
 const log = @import("../../../sdk/util/log.zig");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const dsv41 = @import("../deepseek_v41.zig");
-const gather_nax = @import("../../../sdk/blocks/moe/gather_qmm_nax.zig");
+const gather_nax = @import("turbonax").gather;
 
 const A = mlx.mlx_array;
 const none: A = .{ .ctx = null };

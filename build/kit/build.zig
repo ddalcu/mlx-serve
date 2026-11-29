@@ -67,15 +67,25 @@ pub fn streamSources(b: *std.Build, m: *std.Build.Module, inject: bool) void {
     m.addIncludePath(kit.path(csrc));
 }
 
-/// The kit's one Zig module, `mlx_serve`, with the `mlx_steel_sources` module `kit.blocks.qmm` embeds.
+/// The kit's one Zig module, `mlx_serve`, with the `mlx_steel_sources` module `kit.blocks.qmm` embeds and TurboNAX
+/// (`lib/turbonax/`, the gathers of `kit.blocks.moe`), whose `sdk` is the kit module itself.
 fn kitModule(b: *std.Build, kit: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
     const steel = b.createModule(.{ .root_source_file = kit.path("lib/mlx_steel_sources.zig"), .target = target, .optimize = optimize });
-    return b.createModule(.{
+    const m = b.createModule(.{
         .root_source_file = kit.path("src/kit.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "mlx_steel_sources", .module = steel }},
     });
+    const nax = b.createModule(.{
+        .root_source_file = kit.path("lib/turbonax/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "sdk", .module = m }},
+    });
+    m.addImport("turbonax", nax);
+    return m;
 }
 
 /// Builds an object compiled from the build folder's `check.zig` over the kit (`checks/blocks`): the kit's own proof that

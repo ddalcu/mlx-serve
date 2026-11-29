@@ -169,10 +169,11 @@ fn unitModule(
 ) *std.Build.Module {
     const m = b.createModule(.{ .root_source_file = b.path(root), .target = target, .optimize = optimize, .strip = strip, .link_libcpp = true });
     var it = exe_mod.import_table.iterator();
-    while (it.next()) |e| if (!std.mem.eql(u8, e.key_ptr.*, "sushi_exl3")) m.addImport(e.key_ptr.*, e.value_ptr.*);
+    while (it.next()) |e| if (!std.mem.eql(u8, e.key_ptr.*, "sushi_exl3") and !std.mem.eql(u8, e.key_ptr.*, "turbonax")) m.addImport(e.key_ptr.*, e.value_ptr.*);
     m.include_dirs.appendSlice(b.allocator, includes) catch @panic("OOM");
     if (target.result.os.tag != .windows) libs.addMlxLib(b, m);
     _ = libs.addExl3Module(b, m, target, optimize);
+    _ = libs.addTurboNaxModule(b, m, target, optimize);
     return m;
 }
 
@@ -231,6 +232,7 @@ pub fn serverModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
         },
     });
     _ = libs.addExl3Module(b, mod, target, optimize);
+    _ = libs.addTurboNaxModule(b, mod, target, optimize);
     return mod;
 }
 

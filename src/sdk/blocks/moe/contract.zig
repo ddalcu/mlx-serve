@@ -2148,21 +2148,21 @@ fn registerVerify(set: *kc.Set) !void {
 // ── the NAX sorted gather (prefill) ──
 
 const ksrc = @import("../../../mlx/kernels.zig").source;
-const gqn = @import("gather_qmm_nax.zig");
+const gqn = @import("turbonax").gather;
 const hc_prefill = @import("../hc/hc_prefill.zig");
 const nax_header = gqn.NAX_HEADER;
-const nax_mapped_header = nax_header ++ ksrc("kernels/moe/gather_qmm_nax_mapped_header.metal");
+const nax_mapped_header = gqn.MAPPED_HEADER;
 const nax_mm_in = [_][*:0]const u8{ "x", "w", "scales", "biases", "tiles", "tile_count", "params" };
 const nax_map_in = [_][*:0]const u8{ "x", "w", "scales", "biases", "up_w", "up_scales", "up_biases", "tiles", "tile_count", "params", "sigtab", "rmap", "gsc", "usc", "rw", "row_wt" };
 
 /// `Ws` at the largest plan: seg 128 x 128, one 64 x (128 + 8) bf16 tile and its 8 KiB pad.
 const nax_tg: u32 = 64 * 136 * 2 + 8192;
-const scan_launch = metal.Launch{ .name = "msv_gqmm_tile_scan", .inputs = &.{ "idx", "params" }, .outputs = &.{ "tiles", "tile_count" }, .source = ksrc("kernels/moe/gather_qmm_nax_scan.metal"), .header = nax_header, .tg_bytes = 2 * 2048 * 4 + 32 * 4, .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 17 };
+const scan_launch = metal.Launch{ .name = "msv_gqmm_tile_scan", .inputs = &.{ "idx", "params" }, .outputs = &.{ "tiles", "tile_count" }, .source = gqn.SCAN_SOURCE, .header = nax_header, .tg_bytes = 2 * 2048 * 4 + 32 * 4, .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 17 };
 const NaxKind = enum { mm, mapped, paired };
 const nax_launches = [3]metal.Launch{
-    .{ .name = "msv_gqmm_affine", .inputs = &nax_mm_in, .outputs = &.{"y"}, .source = ksrc("kernels/moe/gather_qmm_nax.metal"), .header = nax_header, .tg_bytes = nax_tg, .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 17 },
-    .{ .name = "msv_gqmm_affine_map", .inputs = &nax_map_in, .outputs = &.{"y"}, .source = ksrc("kernels/moe/gather_qmm_nax_mapped.metal"), .header = nax_mapped_header, .tg_bytes = nax_tg, .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 17 },
-    .{ .name = "msv_gqmm_affine_pair", .inputs = &nax_map_in, .outputs = &.{"y"}, .source = ksrc("kernels/moe/gather_qmm_nax_mapped.metal"), .header = nax_mapped_header, .tg_bytes = nax_tg, .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 17 },
+    .{ .name = "msv_gqmm_affine", .inputs = &nax_mm_in, .outputs = &.{"y"}, .source = gqn.MM_SOURCE, .header = nax_header, .tg_bytes = nax_tg, .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 17 },
+    .{ .name = "msv_gqmm_affine_map", .inputs = &nax_map_in, .outputs = &.{"y"}, .source = gqn.MAPPED_SOURCE, .header = nax_mapped_header, .tg_bytes = nax_tg, .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 17 },
+    .{ .name = "msv_gqmm_affine_pair", .inputs = &nax_map_in, .outputs = &.{"y"}, .source = gqn.MAPPED_SOURCE, .header = nax_mapped_header, .tg_bytes = nax_tg, .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 17 },
 };
 /// The staged schedule's threadgroup arrays at its largest tile: one 64 x (64 + 8) bf16 weight buffer and 128 x (64 + 8)
 /// bf16 activations (the register-prefetch tiles hold two weight buffers, 18 KiB).

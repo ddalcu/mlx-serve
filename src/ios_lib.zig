@@ -49,6 +49,9 @@ const scheduler_mod = @import("engines/mlx/scheduler.zig");
 const server_mod = @import("host/http/server.zig");
 const gen_mod = @import("host/media_jobs/gen.zig");
 pub const log = @import("sdk/util/log.zig");
+// TurboNAX's `sdk` (build/libs.zig `addTurboNaxModule`) reads these too.
+pub const mlx_device = @import("mlx/device.zig");
+pub const nax_host = @import("sdk/nax_host.zig");
 
 comptime {
     // One compile unit: the MLX engine's table is exported from here.

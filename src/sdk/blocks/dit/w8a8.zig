@@ -13,6 +13,8 @@ const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../util/log.zig");
 const bill = @import("w8a8_bill.zig");
+/// The int8 tile GEMM (TurboNAX, build.zig.zon); this file keeps the weights, the rotation and the quantizer.
+const tile = @import("turbonax").w8a8;
 
 pub const converted = bill.converted;
 
@@ -419,33 +421,15 @@ fn splitmix64(i: usize) u64 {
 
 // ── kernels ──
 
-pub const HEADER = kernelSource("kernels/common/mpp_tensor_ops.metal");
-
 /// One threadgroup (8 simdgroups) per row; lane l of a simdgroup holds elements
 /// l*8 .. l*8+7 of each 256-block, so the 256-point transform is three
 /// in-register butterfly stages and five shuffle stages. The row's amax reduces
 /// across the threadgroup before anything is written.
 pub const RQ_SOURCE = kernelSource("kernels/dit/w8a8_rq.metal");
 
-/// A BM x BN output tile per threadgroup (four simdgroups share one tensor op),
-/// K stepped by 64, tiles row-major. The epilogue follows (`EPI_*`).
-pub const GEMM_BODY = kernelSource("kernels/dit/w8a8_gemm_body.metal");
-
-/// Full tiles store through the destination tensor; an edge tile stores
-/// element by element, since the tensor store does not clip.
-pub const EPI_PLAIN = kernelSource("kernels/dit/w8a8_epi_plain.metal");
-
-/// `silu(gate) * up` on a weight whose rows interleave (gate j, up j): a thread
-/// holds runs of four consecutive columns of one row, i.e. two whole pairs.
-pub const EPI_SWIGLU = kernelSource("kernels/dit/w8a8_epi_swiglu.metal");
-
 var rq_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var gemm_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var swiglu_kernel: ?mlx.mlx_fast_metal_kernel = null;
 const RqKey = struct { m: c_int, k: c_int, dt: mlx.mlx_dtype };
-const GemmKey = struct { m: c_int, n: c_int, dt: mlx.mlx_dtype, swiglu: bool };
 var rq_cfg: std.AutoHashMapUnmanaged(RqKey, mlx.mlx_fast_metal_kernel_config) = .{};
-var gemm_cfg: std.AutoHashMapUnmanaged(GemmKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var engaged_logged = false;
 
 fn newKernel(name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, src: [*:0]const u8, header: [*:0]const u8) !mlx.mlx_fast_metal_kernel {
@@ -469,24 +453,6 @@ fn rqConfig(key: RqKey) !mlx.mlx_fast_metal_kernel_config {
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", key.dt));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "CH", @divTrunc(@divExact(key.k, BLOCK) + 7, 8)));
     try rq_cfg.put(std.heap.c_allocator, key, cfg);
-    return cfg;
-}
-
-fn gemmConfig(key: GemmKey) !mlx.mlx_fast_metal_kernel_config {
-    if (gemm_cfg.get(key)) |c| return c;
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    const out_n = if (key.swiglu) @divExact(key.n, 2) else key.n;
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ key.m, out_n }, 2, key.dt));
-    // Measured on M5 Ultra: tall tiles win below ~8k rows, wide tiles above.
-    const bm: c_int = if (key.m < 8192) 128 else 64;
-    const bn: c_int = @divExact(8192, bm);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divTrunc(key.n + bn - 1, bn) * 128, @divTrunc(key.m + bm - 1, bm), 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", key.dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BM", bm));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BN", bn));
-    try gemm_cfg.put(std.heap.c_allocator, key, cfg);
     return cfg;
 }
 
@@ -526,19 +492,7 @@ pub fn quantize(x2: mlx.mlx_array, s: mlx.mlx_stream) !Act {
 /// (`w` from `Weight.interleave`).
 pub fn gemm(act: Act, w: *const Weight, dt: mlx.mlx_dtype, swiglu: bool, s: mlx.mlx_stream) !mlx.mlx_array {
     const m = mlx.getShape(act.xq)[0];
-    const kp = if (swiglu) &swiglu_kernel else &gemm_kernel;
-    if (kp.* == null) kp.* = if (swiglu)
-        try newKernel("msv_w8a8_swiglu", &.{ "xq", "wq", "xs", "ws" }, &.{"y"}, GEMM_BODY ++ EPI_SWIGLU, HEADER)
-    else
-        try newKernel("msv_w8a8_gemm", &.{ "xq", "wq", "xs", "ws" }, &.{"y"}, GEMM_BODY ++ EPI_PLAIN, HEADER);
-    const inputs = [_]mlx.mlx_array{ act.xq, w.wq, act.xs, w.ws };
-    const iv = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
-    defer _ = mlx.mlx_vector_array_free(iv);
-    var outs = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(outs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, kp.*.?, iv, try gemmConfig(.{ .m = m, .n = w.n, .dt = dt, .swiglu = swiglu }), s));
-    var y = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_vector_array_get(&y, outs, 0));
+    const y = try tile.gemm(act.xq, act.xs, w.wq, w.ws, dt, swiglu, s);
     if (!engaged_logged) {
         engaged_logged = true;
         log.info("[w8a8] engaged: NAX int8 x int8, block-256 rotation (first M={d} K={d} N={d})\n", .{ m, w.k, w.n });

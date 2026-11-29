@@ -17,3 +17,6 @@ pub const env = @import("env.zig");
 pub const mlx = @import("mlx/ffi.zig");
 pub const io_util = @import("sdk/util/io_util.zig");
 pub const log = @import("sdk/util/log.zig");
+// TurboNAX's `sdk` (build/libs.zig `addTurboNaxModule`) reads these too.
+pub const mlx_device = @import("mlx/device.zig");
+pub const nax_host = @import("sdk/nax_host.zig");

@@ -11,6 +11,8 @@ pub const env = main_mod.env;
 pub const mlx = main_mod.mlx;
 pub const io_util = main_mod.io_util;
 pub const log = main_mod.log;
+pub const mlx_device = main_mod.mlx_device;
+pub const nax_host = main_mod.nax_host;
 
 comptime {
     @export(if (builtin.os.tag == .windows) &hostMainWindows else &hostMain, .{ .name = "mlx_serve_host_main" });

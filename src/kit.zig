@@ -44,6 +44,8 @@ pub const system = @import("sdk/util/system.zig");
 /// What the GPU is (`mlx/device.zig`): its generation, whether the NAX matrix units serve (`naxAvailable`) and
 /// whether a matmul runs in TF32 (`tf32Matmul`), as the server's own kernels choose their paths.
 pub const mlx_device = @import("mlx/device.zig");
+/// What TurboNAX (the gathers of `blocks.moe.gather_qmm_nax`) takes from the kit beyond `mlx`, `mlx_device` and `log`.
+pub const nax_host = @import("sdk/nax_host.zig");
 /// The expert stream (`sdk/weights/streamed.zig`): routed experts read from SSD into slot rows, its residency policy and
 /// read pool, for a plugin's own bank format (`expert.stream.StreamOf` over the plugin's bank) or an MLX pack's experts
 /// as downloaded (`Streamed.openPack`). macOS only. The read pool is C a plugin compiles in (`build.zig`
@@ -168,7 +170,8 @@ pub const blocks = struct {
         pub const decode = @import("sdk/blocks/moe/decode.zig");
         pub const down_reduce = @import("sdk/blocks/moe/down_reduce.zig");
         pub const experts = @import("sdk/blocks/moe/experts.zig");
-        pub const gather_qmm_nax = @import("sdk/blocks/moe/gather_qmm_nax.zig");
+        /// TurboNAX's gathers (build.zig.zon pins it).
+        pub const gather_qmm_nax = @import("turbonax").gather;
         pub const gather_qmv = @import("sdk/blocks/moe/gather_qmv.zig");
         pub const gather_qmv_rows = @import("sdk/blocks/moe/gather_qmv_rows.zig");
         pub const moe_affine4 = @import("sdk/blocks/moe/moe_affine4.zig");

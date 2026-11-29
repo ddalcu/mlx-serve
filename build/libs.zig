@@ -233,6 +233,21 @@ pub fn addExl3Module(b: *std.Build, host: *std.Build.Module, target: std.Build.R
     return exl3;
 }
 
+/// TurboNAX (build.zig.zon: the NAX GEMMs, gathered and dense, every format), created over `root` as its `sdk`: the
+/// root exports `mlx`, `mlx_device`, `log` and `nax_host` (`src/sdk/nax_host.zig`).
+pub fn addTurboNaxModule(b: *std.Build, root: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+    const dep = b.dependency("turbonax", .{ .target = target, .optimize = optimize });
+    const nax = b.createModule(.{
+        .root_source_file = dep.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "sdk", .module = root }},
+    });
+    root.addImport("turbonax", nax);
+    return nax;
+}
+
 /// The expert stream's C side (`src/sdk/weights/streamed/csrc/`, absorbed from davidtai/mlx-stream): the read pool
 /// (pthreads, pread into slot rows), its MTLSharedEvent signal (non-ARC objc), and the MLX event / alloc shims the
 /// `HostGpu` table serves, which include the staged MLX's private headers. `inject`: the read pool's scripted faults

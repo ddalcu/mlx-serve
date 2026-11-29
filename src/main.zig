@@ -55,6 +55,9 @@ comptime {
 }
 const launch_mod = @import("host/launch/launch.zig");
 pub const log = @import("sdk/util/log.zig");
+// TurboNAX's `sdk` (build/libs.zig `addTurboNaxModule`) reads these too.
+pub const mlx_device = @import("mlx/device.zig");
+pub const nax_host = @import("sdk/nax_host.zig");
 const metrics_mod = @import("host/metrics/metrics.zig");
 const version_mod = @import("version.zig");
 const ane_mod = @import("sdk/ane/offload.zig");

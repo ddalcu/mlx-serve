@@ -169,6 +169,7 @@ const Shared = struct {
         // dylib + headers extracted from the pinned XCFramework). See src/engines/llama/bridge.zig.
         libs.addLlamaLib(b, mod);
         _ = libs.addExl3Module(b, mod, target, optimize);
+        _ = libs.addTurboNaxModule(b, mod, target, optimize);
         libs.addStreamSources(b, mod, std.mem.startsWith(u8, root, "src/tests"));
 
         // mlx + mlx-c: self-built from the pinned submodules (lib/mlx-src,
@@ -257,10 +258,11 @@ fn unitModule(g: *const Graph, includes: []const std.Build.Module.IncludeDir, ro
     const b = g.b;
     const m = b.createModule(.{ .root_source_file = b.path(root), .target = g.target, .optimize = g.optimize, .link_libcpp = true, .strip = g.exe_mod.strip });
     var it = g.exe_mod.import_table.iterator();
-    while (it.next()) |e| if (!std.mem.eql(u8, e.key_ptr.*, "sushi_exl3")) m.addImport(e.key_ptr.*, e.value_ptr.*);
+    while (it.next()) |e| if (!std.mem.eql(u8, e.key_ptr.*, "sushi_exl3") and !std.mem.eql(u8, e.key_ptr.*, "turbonax")) m.addImport(e.key_ptr.*, e.value_ptr.*);
     m.include_dirs.appendSlice(b.allocator, includes) catch @panic("OOM");
     libs.addMlxLib(b, m);
     _ = libs.addExl3Module(b, m, g.target, g.optimize);
+    _ = libs.addTurboNaxModule(b, m, g.target, g.optimize);
     return m;
 }
 

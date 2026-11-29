@@ -257,7 +257,8 @@ Used in mlx-serve (`src/engines/mlx/transformer.zig`):
     thank you Jonathan Spangler.
   * The segmented sorted NAX gather_qmm tile scan and affine matmul schedules,
     with row-mapped inputs and paired gate/up SwiGLU epilogue, ported from
-    `omlx/patches/m5_gather_qmm_nax.py` at d6b2b92.
+    `omlx/patches/m5_gather_qmm_nax.py` at d6b2b92. They now live in TurboNAX
+    (below), which mlx-serve pins in build.zig.zon.
   * The tensor-unit (NAX) prefill attention at q/k 192, v 128 with key-range
     passes and the head-dim split (`src/sdk/blocks/attention/nax_attention.zig`,
     `src/kernels/attention/nax_attention.metal`), and the NAX tile primitives
@@ -495,9 +496,14 @@ qwen4_exp/qsa_nax.py` at d6b2b92 (Apache-2.0).
 https://github.com/jundot/omlx/pull/4020
 Original mlx-serve QSA NAX implementation contributed by Nikolai V.
 
-`src/kernels/moe/gather_qmm_nax_header.metal` adapts the NAX matmul fragment and
-MMA helpers from MLX's `steel/gemm/nax.h` (Copyright (c) 2025 Apple Inc., MIT
+TurboNAX's `src/gather/gather_qmm_nax_header.metal` adapts the NAX matmul fragment
+and MMA helpers from MLX's `steel/gemm/nax.h` (Copyright (c) 2025 Apple Inc., MIT
 License).
+
+TurboNAX (https://github.com/davidtai/turbonax, Copyright (c) 2026 David Tai, MIT
+License; its oMLX parts Apache-2.0) holds the NAX GEMMs mlx-serve calls: the gathered
+MoE GEMMs (`kit.blocks.moe.gather_qmm_nax`) and the W8A8 int8 tile. mlx-serve pins it
+by URL and hash in build.zig.zon; the kit ships it as `lib/turbonax/`.
 
 `src/sdk/blocks/qmm/lane_qmm.zig`'s `PREFILL` kernel ports MLX's affine `qmm_t_nax`
 (`quantized_nax.h`) to a tiled weight layout and inlines `steel/gemm/nax.h`

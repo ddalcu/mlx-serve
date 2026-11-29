@@ -5,6 +5,9 @@
 pub const mlx = @import("mlx/ffi.zig");
 pub const io_util = @import("sdk/util/io_util.zig");
 pub const log = @import("sdk/util/log.zig");
+// TurboNAX's `sdk` (build/libs.zig `addTurboNaxModule`) reads these too.
+pub const mlx_device = @import("mlx/device.zig");
+pub const nax_host = @import("sdk/nax_host.zig");
 pub const env = @import("env.zig");
 comptime {
     // Every plugin compiled in, exporting the tables `plugins/registry.zig` takes by name under `-Dunits`.
@@ -271,7 +274,7 @@ test {
     _ = @import("sdk/blocks/attention/row_attn.zig");
     _ = @import("engines/mlx/sampling/keyed_sample.zig");
     _ = @import("sdk/blocks/qmm/qmv_nax2.zig");
-    _ = @import("sdk/blocks/moe/gather_qmm_nax.zig");
+    _ = @import("sdk/blocks/moe/turbonax_test.zig");
     _ = @import("sdk/blocks/qmm/qmm_int8.zig");
     _ = @import("sdk/blocks/dit/w8a8.zig");
     _ = @import("sdk/blocks/dit/int8_attn.zig");
