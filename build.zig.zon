@@ -11,8 +11,8 @@
     .dependencies = .{
         // TurboNAX (the NAX GEMMs: MoE gathers, the W8A8 tile, the router and indexer GEMMs), pinned by commit and hash.
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/5a82473ab66c689526187d22691132bc1ed14c78.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxCxtCwCkmYIy7WskRLOHjzwdp-hjNz7GpZl4Ja5e",
+            .url = "https://github.com/davidtai/turbonax/archive/0db4079e00db02e56c308790b380a5c97dbb474d.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxEzKCwDwlBk0OSX6jl6NWhQr1-3tXkNfqwKoZeVk",
         },
     },
 }

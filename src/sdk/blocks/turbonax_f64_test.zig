@@ -30,3 +30,15 @@ test "nax_attention_f64: the NAX prefill attention matches float64 at 192/128 an
 test "int8_attn_f64: the int8 attention matches float64 over its own Q/K codes and V's per-channel codes, within P's int8 rounding (GQA 4 with a ragged block, MHA over whole blocks); the next kv head and keys shifted by one against the values fail" {
     try tnx.int8_attn_f64.suite.testFloat64();
 }
+
+test "gather_fp4_f64: the routed gate+up (seg/db and staged) and the row-mapped gather match float64 at DeepSeek-V4.1's served shapes in NVFP4 (per-expert scales) and MXFP4; shifted experts, the next pair's weight and a late row map fail" {
+    try tnx.gather_fp4_f64.suite.testServedGateUp();
+}
+
+test "gather_fp4_f64: the down (seg/db, staged, PF_DOWN_BK32 tile) and the down scattered to token order match float64 at DeepSeek-V4.1's served shapes in NVFP4 and MXFP4; shifted experts and the sorted-order read of a scatter fail" {
+    try tnx.gather_fp4_f64.suite.testServedDown();
+}
+
+test "gather_fp4_f64: the weighted paired SwiGLU (two banks and a fused bank, limit 0 and 1) matches float64 in NVFP4 and MXFP4; shifted experts and the next row's weight fail" {
+    try tnx.gather_fp4_f64.suite.testWeightedPaired();
+}
