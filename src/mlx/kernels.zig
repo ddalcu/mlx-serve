@@ -95,15 +95,15 @@ fn resolveHere(text: [*:0]const u8) callconv(.c) [*:0]const u8 {
     return if (overrides) |*o| o.get(text) else text;
 }
 
-/// `name` with the digest of the texts MLX compiles under it (`source`, `header`): MLX keys a custom kernel's library on
+/// `name` with the digest of the texts MLX compiles under it (`src`, `hdr`): MLX keys a custom kernel's library on
 /// its name and template arguments, never its text, so two copies of one kernel in a process (the server's and a
 /// plugin's from another kit, two pins of one library) would otherwise share the first one's pipeline. The caller
 /// frees the result with `std.heap.c_allocator`; null when it cannot be made.
-pub fn textName(name: [*:0]const u8, source: [*:0]const u8, header: [*:0]const u8) ?[:0]u8 {
+pub fn textName(name: [*:0]const u8, src: [*:0]const u8, hdr: [*:0]const u8) ?[:0]u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
-    h.update(std.mem.span(header));
+    h.update(std.mem.span(hdr));
     h.update(&.{0});
-    h.update(std.mem.span(source));
+    h.update(std.mem.span(src));
     var d: [32]u8 = undefined;
     h.final(&d);
     const hex = std.fmt.bytesToHex(d[0..8].*, .lower);
