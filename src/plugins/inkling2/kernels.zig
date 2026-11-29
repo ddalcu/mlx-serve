@@ -114,7 +114,7 @@ pub var relsplit_nax_kernel: Kernel = .{ .name = "msv_inkling2_relsplit_nax", .i
 pub var relsplit_lanes_kernel: Kernel = .{ .name = "msv_inkling2_relsplit_lanes", .ins = &.{ "q", "k0", "k1", "k2", "k3", "v0", "v1", "v2", "v3", "q0", "q1", "q2", "q3", "kb", "vb", "rel", "sinks", "GATE", "TMETA", "sizes", "params" }, .outs = &.{ "PART", "ML", "OUT" }, .source = kernelSource("plugins/inkling2/kernels/relsplit_lanes.metal"), .header = lanes_header, .contiguous = false };
 pub var relsplit_kernel: Kernel = .{ .name = "msv_inkling2_relsplit", .ins = &.{ "q", "k", "v", "kb", "vb", "rel", "sinks", "sizes", "scale" }, .outs = &.{ "PART", "ML" }, .source = kernelSource("plugins/inkling2/kernels/relsplit.metal"), .contiguous = false };
 pub var relcomb_kernel: Kernel = .{ .name = "msv_inkling2_relcomb", .ins = &.{ "PART", "ML", "GATE" }, .outs = &.{"OUT"}, .source = kernelSource("plugins/inkling2/kernels/relcomb.metal") };
-pub var relread_kernel: Kernel = .{ .name = "msv_inkling2_relread", .ins = &.{ "q", "k", "v", "bias", "sinks", "sizes", "scale" }, .outs = &.{ "PART", "ML" }, .source = kernelSource("plugins/inkling2/kernels/relread.metal"), .contiguous = false };
+pub var relread_kernel: Kernel = .{ .name = "msv_inkling2_relread", .ins = &.{ "q", "k", "v", "bias", "sinks", "scale" }, .outs = &.{ "PART", "ML" }, .source = kernelSource("plugins/inkling2/kernels/relread.metal"), .contiguous = false };
 /// The Markov kernels' argmax order.
 const markov_header = kernelSource("plugins/inkling2/kernels/markov_header.metal");
 pub var markov_rnn_kernel: Kernel = .{ .name = "msv_inkling2_markov_rnn", .ins = &.{ "W", "B", "ST", "PREV", "ROWS", "NEW", "TOK", "AT" }, .outs = &.{"P"}, .source = kernelSource("plugins/inkling2/kernels/markov_rnn.metal") };
@@ -967,15 +967,16 @@ pub fn splitJoin(g: *Graph, parts: [2]Array, gate_sigmoid: Array, s: c_int, dt: 
     return o[0];
 }
 
-/// The fewest keys a one-row global read takes `relread` at, on every GPU family until a measured crossover replaces
-/// it: under it the read is short and MLX's vector kernel is no slower.
-pub const relread_min_keys = 4096;
+/// The fewest keys a one-row global read takes `relread` at: below this the one-row read through MLX is faster on M5
+/// Ultra (measured).
+pub const relread_min_keys = 131072;
 /// `relread.metal`'s SIMD groups a threadgroup.
 pub const relread_sgs = 4;
 
 /// `relread.metal`: one row's splits over `k`, `v` `[1, Hkv, keys, hd]` under `bias` `[1, H, 1, keys]` (read at the
 /// last `r` keys) and `sinks` `[H]`, q `[1, H, 1, hd]`: each split's unnormalised sums `[splits, H, hd]` and (max, sum)
-/// `[splits, H, 2]`, f32, `relcomb`'s layout. Keys a split as `splitKps` sizes them for one lane.
+/// `[splits, H, 2]`, f32, `relcomb`'s layout. Keys a split as `splitKps` sizes them for one lane: the kernel computes
+/// the same count from k's keys.
 pub fn relReadParts(g: *Graph, q: Array, k: Array, v: Array, bias: Array, sinks: Array, r: c_int, scale: Array) ![2]Array {
     const heads = ops.shape(q)[1];
     const hd = ops.shape(q)[3];
@@ -983,7 +984,7 @@ pub fn relReadParts(g: *Graph, q: Array, k: Array, v: Array, bias: Array, sinks:
     const keys = ops.shape(k)[2];
     const kps = splitKps(keys, 1);
     const splits = @divTrunc(keys + kps - 1, kps);
-    return launchGrid(g, &relread_kernel, &.{ q, k, v, bias, sinks, try g.fromSlice(i32, &.{ keys, kps }, &.{2}), scale }, 2, .{
+    return launchGrid(g, &relread_kernel, &.{ q, k, v, bias, sinks, scale }, 2, .{
         .{ .shape = &.{ splits, heads, hd }, .dtype = .float32 },
         .{ .shape = &.{ splits, heads, 2 }, .dtype = .float32 },
     }, .{ splits * 32 * relread_sgs, kv_heads, 1 }, .{ 32 * relread_sgs, 1, 1 }, &.{
@@ -996,9 +997,9 @@ pub fn relReadParts(g: *Graph, q: Array, k: Array, v: Array, bias: Array, sinks:
 /// One row's read of a global visit's bf16 or f16 cache, `k`, `v` `[1, Hkv, keys, hd]` (the view after the append),
 /// under `bias` `[1, H, 1, keys]` and `sinks` `[H]`: `relread` + `relcomb`, `[1, 1, H * hd]` ungated. The query heads
 /// of a KV head share each K/V row. Null where it does not serve the read: a sliding visit, under `relread_min_keys`,
-/// another dtype or head width, no load constants.
+/// another dtype or head width, no load constants. The caller has `runs()` for the visit (a GPU stream, the kernels on).
 pub fn relRead(g: *Graph, L: *const Layer, load_consts: ?*const layers.Consts, q: Array, k: Array, v: Array, bias: Array, sinks: Array, scale: f32) !?Array {
-    if (!L.global or !mlx.streamIsGpu(g.s) or !enabled()) return null;
+    if (!L.global) return null;
     const consts = load_consts orelse return null;
     const dt = ops.dtype(q);
     if ((dt != .bfloat16 and dt != .float16) or ops.dtype(k) != dt or ops.dtype(v) != dt or ops.dtype(bias) != dt) return null;
@@ -1021,7 +1022,8 @@ pub const nax_lanes = 4;
 pub const nax_quant_lanes = 2;
 
 /// Keys per split for long-context attention: saturates wide GPUs up to 128 splits solo (bounded per-launch partial
-/// memory across multi-lane batches so `splits * here <= 128`).
+/// memory across multi-lane batches so `splits * here <= 128`). `relread.metal` computes it for `here` = 1 in the
+/// kernel: change both together.
 pub fn splitKps(most: c_int, here: usize) c_int {
     const max_splits: c_int = @max(@as(c_int, 16), @divTrunc(@as(c_int, 128), @as(c_int, @intCast(here))));
     const base: c_int = if (most <= 1040) 64 else if (most <= 4096) 128 else if (most <= 16384) 256 else 512;

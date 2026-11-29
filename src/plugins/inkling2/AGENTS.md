@@ -134,7 +134,9 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
   serve a verified or batched visit (`MLX_SERVE_INKLING2_FUSED=0` also batches no slots).
 - **A one-row global read of a bf16 or f16 cache from `relread_min_keys` keys runs `relread` + `relcomb`** (`relRead`):
   a threadgroup takes a split of one KV head's keys for all its query heads, so a K/V row crosses the bus once (MLX's
-  2-pass read takes a key a SIMD step per query head). The crossover is provisional until each GPU family measures it.
+  2-pass read takes a key a SIMD step per query head). The threshold (131072) is M5 Ultra's measured crossover: below
+  it MLX's one-row read is faster, because each launch's CPU cost outweighs the bytes saved. The kernel computes its
+  keys a split from k's shape (`splitKps`), so a visit makes no array.
 - **A one-row read of a quantized cache runs off the packed words** (`layers.packedRead`: the SDK's decode kernel under a bias a
   head and the sinks, from `KV_ATTN_FUSED_MIN_TK` keys; on NAX too, where only this read takes the simdgroup-matrix kernel):
   dense, every global visit dequantized its whole cache each token (-30% at 32K). `auto` engages it from an 8192-token prompt.

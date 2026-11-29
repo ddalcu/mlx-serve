@@ -6,18 +6,21 @@
 // kbeg + sg * KPL + part + t * NSG * KPL, its online softmax a block of U keys at a time; the streams join in the
 // threadgroup, max first.
 // q [1, HQ, 1, D] (T, contiguous), k and v [1, HKV, ., D] (T, any strides over a unit last axis), bias [1, HQ, 1, S]
-// (T, contiguous) the row's additive bias, read at the last R keys only (prep leaves zero before them), sinks [HQ] (T),
-// sizes = { S, KPS }. PART [splits, HQ, D] f32 = the unnormalised sums, ML [splits, HQ, 2] f32 = each head's max (log2
-// units) and sum: relsplit's layout, which relcomb joins. The first split's first stream starts each head from its
-// sink. A key past the split's end reads the split's first row at weight 0.
+// (T, contiguous) the row's additive bias, read at the last R keys only (prep leaves zero before them), sinks [HQ] (T).
+// S = k's keys; a split takes KPS of them, `splitKps(S, 1)` in kernels.zig (the host sizes the grid with it). PART
+// [splits, HQ, D] f32 = the unnormalised sums, ML [splits, HQ, 2] f32 = each head's max (log2 units) and sum:
+// relsplit's layout, which relcomb joins. The first split's first stream starts each head from its sink. A key past
+// the split's end reads the split's first row at weight 0.
 constexpr float LOG2E = 1.4426950408889634f;
 constexpr int G = HQ / HKV;
 constexpr int DL = 8;
 constexpr int HL = D / DL;
 constexpr int KPL = 32 / HL;
 constexpr int U = 4;
-const int S = sizes[0];
-const int KPS = sizes[1];
+const int S = k_shape[2];
+// splitKps(S, 1): at most 128 splits, each a multiple of 32 keys and at least the base for S.
+const int KPS_BASE = S <= 1040 ? 64 : (S <= 4096 ? 128 : (S <= 16384 ? 256 : 512));
+const int KPS = max(KPS_BASE, (((S + 127) / 128 + 31) / 32) * 32);
 const int split = int(threadgroup_position_in_grid.x);
 const int kvh = int(threadgroup_position_in_grid.y);
 const uint sg = simdgroup_index_in_threadgroup;

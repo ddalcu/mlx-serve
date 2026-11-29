@@ -1583,8 +1583,9 @@ test "inkling2 kernels: at its narrowest group the mid kernel folds every sum" {
 }
 
 // Bar: a long cache's one-row read through `relread` + `relcomb` matches MLX's attention under the same bias and
-// sinks (bf16 and f16, 24 query heads over 8 KV heads of 128, the keys a view of a longer buffer), and declines a
-// sliding visit and a short cache.
+// sinks (bf16 and f16, 24 query heads over 8 KV heads of 128, the keys a view of a longer buffer, run on the kernels
+// directly at lengths under `relread_min_keys`), and `relRead` takes a cache from `relread_min_keys` keys and
+// declines a sliding visit and a shorter cache.
 test "inkling2 kernels: the one-row split read matches MLX's attention over a long cache" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const a = testing.allocator;
@@ -1599,7 +1600,7 @@ test "inkling2 kernels: the one-row split read matches MLX's attention over a lo
     const scale: f32 = 1.0 / @sqrt(@as(f32, 128));
     const sdpa = @import("../../sdk/bases/blocks/decoder_attention.zig").sdpaSinks;
     var seed: u64 = 17000;
-    for ([_]ops.Dtype{ .bfloat16, .float16 }) |dt| for ([_]c_int{ kernels.relread_min_keys + 3, 20011 }) |keys| {
+    for ([_]ops.Dtype{ .bfloat16, .float16 }) |dt| for ([_]c_int{ 4099, 20011 }) |keys| {
         var g = ops.Graph.init(a, fx_stream);
         defer g.deinit();
         seed += 10;
@@ -1611,15 +1612,22 @@ test "inkling2 kernels: the one-row split read matches MLX's attention over a lo
         const near = try randomRow(&g, a, seed + 3, &.{ 1, heads, 1, r }, 1.0, dt);
         const bias = try g.concat(&.{ try g.zeros(&.{ 1, heads, 1, keys - r }, dt), near }, 3);
         const sinks = try randomRow(&g, a, seed + 4, &.{heads}, 1.0, dt);
-        const got = (try kernels.relRead(&g, &L, &consts, q, k, v, bias, sinks, scale)) orelse return error.TestRelReadDeclined;
+        // relRead's own launches, under its threshold.
+        const parts = try kernels.relReadParts(&g, q, k, v, bias, sinks, r, consts.attn_scale);
+        const got = try kernels.splitJoin(&g, parts, consts.ones_gate, 1, dt);
         const want = try sdpa(&g, q, k, v, scale, "array", bias, sinks, false);
         var label: [64]u8 = undefined;
         try expectClose(got, want, 1e-2, try std.fmt.bufPrint(&label, "one-row split read ({s}, {d} keys)", .{ @tagName(dt), keys }));
         var sliding = L;
         sliding.global = false;
         try testing.expect((try kernels.relRead(&g, &sliding, &consts, q, k, v, bias, sinks, scale)) == null);
-        const short = kernels.relread_min_keys - 1;
-        try testing.expect((try kernels.relRead(&g, &L, &consts, q, try g.sliceAxis(k, 2, 0, short), try g.sliceAxis(v, 2, 0, short), try g.sliceAxis(bias, 3, 0, short), sinks, scale)) == null);
+        // The threshold's two sides, unevaluated: a lazy cache costs no memory.
+        for ([_]c_int{ kernels.relread_min_keys - 1, kernels.relread_min_keys }) |n| {
+            const lk = try g.zeros(&.{ 1, kv_heads, n, hd }, dt);
+            const lb = try g.zeros(&.{ 1, heads, 1, n }, dt);
+            const served = try kernels.relRead(&g, &L, &consts, q, lk, lk, lb, sinks, scale);
+            try testing.expectEqual(n >= kernels.relread_min_keys, served != null);
+        }
     };
 }
 

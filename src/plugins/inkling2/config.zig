@@ -238,8 +238,19 @@ pub const Config = struct {
 
 /// The one-row step kernels: Metal only (as `mlx.metalKernelsAvailable`), on unless `MLX_SERVE_INKLING2_FUSED=0`. Only
 /// they serve a verified or a batched visit, so without them (CUDA, the switch off) the pack loads no drafter and
-/// batches no slots.
+/// batches no slots. A served build reads the switch once a process (every visit asks); a test reads it each call, so
+/// `env.override` reaches it.
 pub fn fusedOn() bool {
+    if (comptime @import("builtin").is_test) return fusedRead();
+    if (fused_once) |on| return on;
+    const on = fusedRead();
+    fused_once = on;
+    return on;
+}
+
+var fused_once: ?bool = null;
+
+fn fusedRead() bool {
     return kernelsServe(@import("builtin").os.tag.isDarwin(), @import("../../env.zig").span(.MLX_SERVE_INKLING2_FUSED));
 }
 

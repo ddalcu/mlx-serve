@@ -1413,7 +1413,7 @@ const RNSG = kernels.relread_sgs;
 /// Keys a SIMD load and the read's streams a split (`relread.metal`: a SIMD group's parts, then its groups).
 const RKPL = 32 / (SD / 8);
 const RU = 4;
-const read_launch = metal.Launch{ .name = "msv_inkling2_relread", .inputs = &.{ "q", "k", "v", "bias", "sinks", "sizes", "scale" }, .outputs = &.{ "PART", "ML" }, .source = source("plugins/inkling2/kernels/relread.metal"), .contiguous = false, .tg_bytes = 4 * (2 * RNSG * SG + RNSG * SG * SD), .m1 = 1024, .m2 = 1024 };
+const read_launch = metal.Launch{ .name = "msv_inkling2_relread", .inputs = &.{ "q", "k", "v", "bias", "sinks", "scale" }, .outputs = &.{ "PART", "ML" }, .source = source("plugins/inkling2/kernels/relread.metal"), .contiguous = false, .tg_bytes = 4 * (2 * RNSG * SG + RNSG * SG * SD), .m1 = 1024, .m2 = 1024 };
 
 /// One row's split read behind a global layer's long cache: rows = KV heads, n = 1, k = keys. Each split is RNSG x
 /// RKPL streams, each an online softmax over U-key blocks, joined max first.
@@ -1429,7 +1429,7 @@ const RelRead = struct {
     bias: []f64 = &.{},
     sinks: []f64 = &.{},
     scale: f64 = @as(f32, 1.0 / @sqrt(@as(f32, SD))),
-    args: [7]mlx.mlx_array = undefined,
+    args: [6]mlx.mlx_array = undefined,
 
     const Self = @This();
 
@@ -1442,6 +1442,7 @@ const RelRead = struct {
         self.arena.deinit();
     }
 
+    /// The kernel computes the same count from k's keys: a drift splits the keys elsewhere and fails the shapes gate.
     fn kps(shape: Shape) usize {
         return @intCast(kernels.splitKps(@intCast(shape.k), 1));
     }
@@ -1499,7 +1500,6 @@ const RelRead = struct {
             try self.rig.input(.bfloat16, &.{ 1, ci(shape.rows), ci(shape.k), SD }, self.v),
             try self.rig.input(.bfloat16, &.{ 1, ci(hq), 1, ci(shape.k) }, self.bias),
             try self.rig.input(.bfloat16, &.{ci(hq)}, self.sinks),
-            try self.rig.input(.int32, &.{2}, &.{ @floatFromInt(shape.k), @floatFromInt(kps(shape)) }),
             try self.rig.scalar(@floatCast(self.scale)),
         };
         return true;
@@ -1620,7 +1620,7 @@ const RelRead = struct {
         var g = ops.Graph.init(self.rig.a, self.rig.stream());
         defer g.deinit();
         const x = self.args;
-        const parts = try kernels.relReadParts(&g, x[0], x[1], x[2], x[3], x[4], R, x[6]);
+        const parts = try kernels.relReadParts(&g, x[0], x[1], x[2], x[3], x[4], R, x[5]);
         return self.rig.bytesOf(&parts);
     }
 };
@@ -4398,7 +4398,7 @@ pub fn register(set: *kc.Set) !void {
         .out = .f32,
         // Keys: `splitKps`' least split.
         .tiles = .{ .{}, .{}, .{ .size = 512 } },
-        .served = &.{ .{ .rows = 8, .n = 1, .k = kernels.relread_min_keys + 3 }, .{ .rows = 8, .n = 1, .k = 20011 } },
+        .served = &.{.{ .rows = 8, .n = 1, .k = kernels.relread_min_keys + 3 }},
         .sums = split_sums,
     }, null);
     // The DFlash2 draft: one lane, four at the full window (its oldest keys past the later rows' reach, the rings
