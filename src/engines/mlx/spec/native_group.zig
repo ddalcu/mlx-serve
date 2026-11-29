@@ -27,8 +27,12 @@ pub const MAX_SLOTS: usize = plugin_driver.max_native_group;
 /// twice (`SamplingParams.repeats`). A group's forward carries every slot's rows, and its kernels, tiles, splits and
 /// tree widths follow the group, so a near-tie token would follow who else was served and in what order.
 pub fn roundsAlone(sampling: SamplingParams) bool {
-    return env.on(.MLX_SERVE_GREEDY_SOLO_ROUNDS) and sampling.repeats();
+    // Read once a process (every decode tick asks it a slot); a test build reads it at every call, so a test can flip it.
+    const solo = if (@import("builtin").is_test) env.on(.MLX_SERVE_GREEDY_SOLO_ROUNDS) else env.onCached(&solo_rounds_env_cached, .MLX_SERVE_GREEDY_SOLO_ROUNDS);
+    return solo and sampling.repeats();
 }
+
+var solo_rounds_env_cached: ?bool = null;
 
 /// Whether `slot` ticks rounds of a served drafter whose slots group (`MLX_SERVE_NATIVE_GROUPS`).
 fn groupedRounds(slot: *const Slot) bool {

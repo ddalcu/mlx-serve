@@ -247,16 +247,34 @@ pub fn trunkQ8() bool {
     return @import("builtin").os.tag.isDarwin() and optIn(.MLX_SERVE_INKLING2_TRUNK_Q8);
 }
 
-/// A speed lever's kill switch (a `.kill` flag in `src/env.zig`): on unless set to `0`.
+/// A speed lever's kill switch (a `.kill` flag in `src/env.zig`): on unless set to `0`. Read once a process, as the
+/// prompt path asks it every visit; a test build reads it at every call, so a test can flip it.
 pub fn lever(comptime name: @EnumLiteral()) bool {
     const env = @import("../../env.zig");
-    return !env.present(name) or env.on(name);
+    if (@import("builtin").is_test) return !env.present(name) or env.on(name);
+    const latch = struct {
+        const which = name;
+        var value_env_cached: ?bool = null;
+    };
+    if (latch.value_env_cached) |got| return got;
+    const v = !env.present(name) or env.on(name);
+    latch.value_env_cached = v;
+    return v;
 }
 
 /// An opt-in arm (`.kill`, default "off" in `src/env.zig`): off unless set on. Its off arm is main's path, which an A/B
-/// compares it against.
+/// compares it against. Read once a process, as `lever`.
 pub fn optIn(comptime name: @EnumLiteral()) bool {
-    return @import("../../env.zig").on(name);
+    const env = @import("../../env.zig");
+    if (@import("builtin").is_test) return env.on(name);
+    const latch = struct {
+        const which = name;
+        var value_env_cached: ?bool = null;
+    };
+    if (latch.value_env_cached) |got| return got;
+    const v = env.on(name);
+    latch.value_env_cached = v;
+    return v;
 }
 
 fn kernelsServe(metal: bool, raw: ?[]const u8) bool {

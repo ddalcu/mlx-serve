@@ -41,8 +41,7 @@ const BLOCK = 8;
 const CONV_KT = 2;
 const CONV_GS = 16;
 const SOFTCAP: f64 = 30;
-/// The trunk's short conv taps and the open window's width (keys, values, the output projection and the stream).
-const SCONV_KT = 4;
+/// The open window's width (keys, values, the output projection and the stream).
 const SW = 2 * 1024 + 2 * HIDDEN;
 /// A tree lane's copy chain, the stop ids a round carries, the children a node draws (`plugin.stepGroup`'s 4).
 const MAX_COPY = dflash2.Drafter.max_copy;
