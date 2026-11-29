@@ -150,6 +150,7 @@ pub const LlamaEngine = struct {
     /// Single token → bytes lookup. Caller owns the returned buffer.
     /// Bytes are NOT NUL-terminated; the slice length is authoritative.
     pub fn detokenizeOne(self: *LlamaEngine, allocator: std.mem.Allocator, token_id: i32) Error![]u8 {
+        if (self.isEog(token_id)) return allocator.dupe(u8, "") catch Error.OutOfMemory;
         var cap: i32 = 64;
         while (true) {
             const buf = allocator.alloc(u8, @intCast(cap)) catch return Error.OutOfMemory;

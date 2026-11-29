@@ -207,14 +207,15 @@ final class GgufQuantTests: XCTestCase {
     }
 
     /// An interrupted split download (some shards present) is not a loadable
-    /// model — it must not appear in the tray; it stays a resumable partial.
-    func testMakeLocalModelsSkipsIncompleteShardedQuant() throws {
+    /// model: it is listed only as an interrupted row, never pickable, so My Models can resume or delete it.
+    func testMakeLocalModelsListsAnIncompleteShardedQuantAsInterrupted() throws {
         let dir = try makeShardedGgufRepo("vcruz305/Hy3-GGUF", quants: [
             "Hy3-IQ1_M": ["Hy3-IQ1_M-00001-of-00002.gguf"],   // only 1 of 2
         ])
         let models = DownloadManager.makeLocalModels(
             atDir: dir, displayName: "vcruz305/Hy3-GGUF", idKey: "vcruz305/Hy3-GGUF", source: .mlxServe)
-        XCTAssertTrue(models.isEmpty, "an incomplete split isn't a loadable model")
+        XCTAssertEqual(models.map(\.defect), [.interruptedDownload])
+        XCTAssertFalse(models[0].isChatPickable, "an incomplete split isn't a loadable model")
     }
 
     func testDeletingTheLastShardedQuantRemovesTheRepoAndPrunesTheAuthorDir() throws {

@@ -482,8 +482,11 @@ test "plugin config: sampling defaults fill the knobs the pack left null; a wild
 const ToyOutside = struct {
     var freed: u32 = 0;
     var engine_config = false;
+    /// Its caps: `streamed_weights`, and `served_context` (a plugin built before it declares none).
+    var streams = false;
+    var reports = false;
     fn parse(_: *const abi.PackDir, _: abi.Str, _: abi.Str, _: ?*const abi.LayerSpan, _: bool, out: *abi.Parsed) callconv(.c) abi.Verdict {
-        out.* = .{ .shell = .{ .model_type = .of("toy"), .hidden_size = 7, .num_hidden_layers = 2 }, .caps = .{ .moe = true }, .engine_config = engine_config };
+        out.* = .{ .shell = .{ .model_type = .of("toy"), .hidden_size = 7, .num_hidden_layers = 2 }, .caps = .{ .moe = true, .streamed_weights = streams, .served_context = reports }, .engine_config = engine_config };
         return .ok;
     }
     fn freeParsed(_: *abi.Parsed) callconv(.c) void {
@@ -538,6 +541,19 @@ const ToyOutside = struct {
         try testing.expect(!c.expert_bank);
     }
 };
+
+test "plugin config: a plugin that streams its weights binds whether or not it reports its context" {
+    ToyOutside.streams = true;
+    defer ToyOutside.streams = false;
+    defer ToyOutside.reports = false;
+    for ([_]bool{ false, true }) |reports| {
+        ToyOutside.reports = reports;
+        var c = try ToyOutside.parseConfig("{\"model_type\":\"toy_outside_arch\"}", false);
+        defer c.deinit(testing.allocator);
+        try testing.expect(c.plugin.?.parsed.caps.streamed_weights);
+        try testing.expectEqual(reports, c.plugin.?.parsed.caps.served_context);
+    }
+}
 
 /// The GLM streaming pack: the mlx-community release's config.json beside a turboexl3 `expert_streaming` bank.
 fn glmStreamingJson() ![]u8 {

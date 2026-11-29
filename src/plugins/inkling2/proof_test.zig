@@ -338,10 +338,15 @@ fn quantizedPack(a: std.mem.Allocator, tensors: []const fixture.Tensor) ![]u8 {
 
 /// The whole prompt's rows from the fixture with `weights` (safetensors bytes) in place of its own.
 fn wholeRows(a: std.mem.Allocator, gpu: bool, weights: []const u8) ![]f32 {
+    return wholeRowsAs(a, gpu, plugin.config.fixture_config, weights);
+}
+
+fn wholeRowsAs(a: std.mem.Allocator, gpu: bool, cfg: []const u8, weights: []const u8) ![]f32 {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     var fx = try plugin.conformanceFixture(arena.allocator());
     const files = try arena.allocator().dupe(fixture.File, fx.files);
+    files[0].bytes = cfg;
     files[1].bytes = weights;
     fx.files = files;
     var pack = try conformance.Loaded.openWith(testing.io, arena.allocator(), plugin.plugin.name, &plugin.table, fx, .{ .gpu = gpu });
@@ -371,6 +376,124 @@ test "inkling2 proof: oMLX's oQ layout serves the mlx-lm layout's rows, bit for 
         defer a.free(got);
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got));
     };
+}
+
+/// The fixture as `--mlx-gguf` loads a GGUF (`sdk/quant/gguf/arch/inkling2.zig`), and the same weights dense: k as
+/// Q4_0 blocks and v as Q8_0 (row widths that cannot share a buffer), the other attention projections and both banks
+/// as Q8_0 (the expert width widened to `gguf_mi`, a whole block), a per-expert multiplier on each bank's output,
+/// folded into the dense pack's rows.
+fn ggufPacks(a: std.mem.Allocator, tensors: []const fixture.Tensor) !struct { gguf: []u8, dense: []u8 } {
+    const quants = @import("../../sdk/quant/gguf/quants.zig");
+    const gk = @import("../../sdk/quant/gguf/kernels.zig");
+    var g = Tensors.init(a, 0);
+    var d = Tensors.init(a, 0);
+    var prng = std.Random.DefaultPrng.init(0x1a2b);
+    const rng = prng.random();
+    for (tensors) |t0| {
+        var x = t0;
+        const n = x.name;
+        const bank = std.mem.indexOf(u8, n, "mlp.experts.") != null;
+        if (bank) {
+            const up = std.mem.endsWith(u8, n, "gate_up_proj.weight");
+            const sh = try a.dupe(u64, x.shape);
+            if (up) sh[1] = 2 * gguf_mi else sh[2] = gguf_mi;
+            const data = try a.alloc(f32, @intCast(sh[0] * sh[1] * sh[2]));
+            for (data) |*v| v.* = 0.1 * rng.floatNorm(f32);
+            x = .{ .name = n, .shape = sh, .data = data };
+        }
+        const ty: ?quants.GgmlType = if (std.mem.endsWith(u8, n, "self_attn.k_proj.weight"))
+            .q4_0
+        else if (std.mem.endsWith(u8, n, "_proj.weight") and std.mem.indexOf(u8, n, "self_attn.") != null and std.mem.indexOf(u8, n, "sconv") == null or bank)
+            .q8_0
+        else
+            null;
+        const experts: usize = if (bank) @intCast(x.shape[0]) else 1;
+        const mult = try a.alloc(f32, experts);
+        for (mult) |*m| m.* = 0.5 + rng.float(f32);
+        const per = x.data.len / experts;
+        const dense = try a.dupe(f32, x.data);
+        if (ty) |t| {
+            const in: usize = @intCast(x.shape[x.shape.len - 1]);
+            const rows = x.data.len / in;
+            const raw = try a.alloc(u8, rows * in / t.blockElems() * t.blockBytes());
+            rng.bytes(raw);
+            var b: usize = 0;
+            while (b < raw.len) : (b += t.blockBytes()) std.mem.writeInt(u16, raw[b..][0..2], @bitCast(@as(f16, @floatCast(0.002 + 0.01 * rng.float(f32)))), .little);
+            try quants.dequantize(t, raw, dense);
+            const rb = gk.rowBytes(t, in);
+            const rows_packed = try a.alloc(u8, rows * rb);
+            if (gk.isSplit(t, in)) gk.packRows(t, in, rows_packed, raw) else @memcpy(rows_packed, raw);
+            const base = n[0 .. n.len - ".weight".len];
+            var sh = try a.dupe(u64, x.shape);
+            sh[sh.len - 1] = rb;
+            try g.put("{s}.weight", .{base}, .U8, sh, rows_packed);
+            const sentinel = try a.alloc(u8, @backingInt(t) + 1);
+            @memset(sentinel, 0);
+            try g.put("{s}.scales", .{base}, .BOOL, &.{sentinel.len}, sentinel);
+        } else try g.values("{s}", .{n}, x.shape, .F32, x.data);
+        if (bank) {
+            const base = n[0 .. n.len - ".weight".len];
+            try g.values("{s}.expert_scale", .{base}, &.{experts}, .F32, mult);
+            for (0..experts) |e| for (dense[e * per ..][0..per]) |*v| {
+                v.* *= mult[e];
+            };
+        }
+        try d.values("{s}", .{n}, x.shape, .F32, dense);
+    }
+    return .{ .gguf = try g.bytes(), .dense = try d.bytes() };
+}
+
+const gguf_mi = 32;
+
+// Bar: a GGUF pack (mixed ggml block types, per-expert multipliers on its banks) serves its dequantized weights' rows:
+// the greedy token of each of its first 16 rows, and logits within 3% of the peak.
+test "inkling2 proof: a --mlx-gguf pack serves the rows of its dequantized weights" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const packs = try ggufPacks(ar, try plugin.fixtureTensors(ar));
+    const dense_cfg = try std.mem.replaceOwned(u8, ar, plugin.config.fixture_config, "\"intermediate_size\":24", std.fmt.comptimePrint("\"intermediate_size\":{d}", .{gguf_mi}));
+    const cfg = try std.mem.replaceOwned(u8, ar, dense_cfg, "\"eos_token_id\":2,", "\"eos_token_id\":2,\"quantization\":{\"group_size\":32,\"bits\":4,\"mode\":\"gguf\"},");
+    const want = try wholeRowsAs(a, true, dense_cfg, packs.dense);
+    defer a.free(want);
+    const got = try wholeRowsAs(a, true, cfg, packs.gguf);
+    defer a.free(got);
+    const V = want.len / prompt.len;
+    var peak: f32 = 0;
+    for (want) |x| peak = @max(peak, @abs(x));
+    // GGUF matmuls round the activations to 8 bits (as llama.cpp's do), so past the first 16 rows a near-tie of the
+    // random router flips an expert and the rows part.
+    for (0..16) |r| {
+        const w = want[r * V ..][0..V];
+        const o = got[r * V ..][0..V];
+        try testing.expectEqual(argmaxOf(w), argmaxOf(o));
+        for (w, o) |x, y| try testing.expect(@abs(x - y) <= 0.03 * peak);
+    }
+}
+
+// Bar: the `mtp_config` a GGUF set writes for its DSpark file (sdk/quant/gguf/arch/inkling2.zig) parses as this
+// plugin's bundled drafter, its stages declared with no `mtp.safetensors` beside it.
+test "inkling2 proof: a GGUF set's DSpark mtp_config parses as the bundled drafter, its weights in the pack" {
+    const ink = @import("../../sdk/quant/gguf/arch/inkling2.zig");
+    const a = testing.allocator;
+    const ds: ink.Dspark = .{ .hidden = 64, .layers = 3, .heads = 4, .kv_heads = 2, .head_dim = 16, .ffn = 128, .eps = 1e-6, .theta = 1e6, .window = 6, .sliding = 0b101, .block = 8, .rank = 8, .taps = .{ 2, 5, 10, 16, 0, 0, 0, 0 }, .tap_count = 4 };
+    var json: std.ArrayList(u8) = .empty;
+    defer json.deinit(a);
+    try json.appendSlice(a, "{\"model_type\":\"inkling2_loop\",\"eos_token_id\":2,");
+    try ds.mtpConfig(a, &json);
+    try json.appendSlice(a, plugin.config.fixture_text ++ "}");
+    const files = [_]fixture.File{.{ .name = "config.json", .bytes = json.items }};
+    const mem: fixture.MemDir = .{ .files = &files };
+    const dir = mem.packDir();
+    var p: abi.Parsed = .{};
+    try testing.expect(plugin.table.parse(&dir, abi.Str.of(json.items), .{}, null, false, &p).isOk());
+    defer plugin.table.free_parsed(&p);
+    try testing.expectEqual(@as(u32, 3), p.spec.native_stages);
+    try testing.expectEqual(@as(u32, 8), p.spec.native_block);
+    const d = plugin.config.of(&p).draft.?;
+    try testing.expect(d.in_pack and d.window == 6 and d.rank == 8 and d.local.? == 0b101 and d.tap_count == 4 and d.taps[3] == 16);
 }
 
 /// The release parsed and loaded through the plugin table (its defaults), for the tests that run it.

@@ -316,7 +316,7 @@ pub fn expectGenericFieldsEqual(served: *const model.ModelConfig, legacy: *const
             const y = @field(legacy, name);
             const same = switch (@typeInfo(@FieldType(model.ModelConfig, name))) {
                 .pointer => std.mem.eql(u8, x, y),
-                .optional => |o| if (@typeInfo(o.child) == .pointer) (x == null) == (y == null) and (x == null or std.mem.eql(u8, x.?, y.?)) else std.meta.eql(x, y),
+                .optional => |o| if (@typeInfo(o.child) == .pointer and @typeInfo(o.child).pointer.size == .slice) (x == null) == (y == null) and (x == null or std.mem.eql(u8, x.?, y.?)) else std.meta.eql(x, y),
                 else => std.meta.eql(x, y),
             };
             if (!same) {

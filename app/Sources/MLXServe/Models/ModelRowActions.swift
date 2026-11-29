@@ -27,6 +27,12 @@ enum ModelRowActions {
         !model.isDownloading && (model.isDeletable || unlocked)
     }
 
+    /// True when the row offers Resume: an unfinished download in a folder we write to.
+    static func showsResume(_ model: LocalModel) -> Bool {
+        !model.isDownloading && [.interruptedDownload, .missingShards].contains(model.defect)
+            && [.mlxServe, .custom].contains(model.source)
+    }
+
     /// The live transfer filling this row's folder, keyed the way the pill
     /// joins a download to a path (`ChatModelPill.isTransfer`).
     static func transfer(for model: LocalModel,

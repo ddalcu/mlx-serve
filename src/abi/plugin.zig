@@ -143,7 +143,10 @@ pub const Caps = packed struct(u64) {
     /// The load streams an MLX pack's routed experts on the `stream_experts` setting (`sdk/weights/streamed.zig`):
     /// the preflight bills their slot rows, not the experts. Without it the setting is refused by name.
     experts_stream: bool = false,
-    _: u31 = 0,
+    /// The load reports the context it serves (`LoadCtx.reportGrant`), and the host holds it to that. A model that
+    /// streams its weights should: one that does not serves the context it was asked for, and the host warns.
+    served_context: bool = false,
+    _: u30 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -462,7 +465,7 @@ pub const LoadCtx = extern struct {
     /// GPU bytes a streamed bank may fill in the decode phase: the GPU ceiling less the decode phase's bill at 16K + 1K
     /// and the wired margin; 0 = the host has none (`decodeRoom`).
     stream_room_decode: u64 = 0,
-    /// The GPU ceiling both rooms were taken from (a bank calibration's key); 0 = unknown.
+    /// The GPU ceiling both rooms were taken from (a bank calibration's key, a streamed bank's budget); 0 = unknown.
     gpu_ceiling_bytes: u64 = 0,
     /// Each phase's bill growth from the rooms' cell (`stream_room_cell`) to the server's context limit: what a bank
     /// calibrated at the cell gives up for a longer context; 0 = none or unknown.
@@ -471,6 +474,12 @@ pub const LoadCtx = extern struct {
     /// The key a bank calibration must carry to apply on this server (`bank-fit.json` v3): the canonical key text
     /// (`sdk/quant/bank_fit_key.zig`), empty when the host has none.
     bank_fit_key: Str = .{},
+    /// The context the host asks this load to serve, prompt + reply (`servedContext`); 0 with `.auto` = the largest
+    /// the model serves.
+    served_context: u64 = 0,
+    served_ask: ContextAsk = .auto,
+    /// Where the load reports what it serves (`reportGrant`); null = the host reads none.
+    grant: ?*ContextGrant = null,
 
     /// The decode phase's room: `stream_room_decode`, or `stream_room` from a host that sets none or predates it.
     pub fn decodeRoom(c: *const LoadCtx) u64 {
@@ -487,12 +496,38 @@ pub const LoadCtx = extern struct {
         if (c.size < @offsetOf(LoadCtx, "stream_grow_decode") + @sizeOf(u64)) return .{ .prompt = 0, .decode = 0 };
         return .{ .prompt = c.stream_grow_prompt, .decode = c.stream_grow_decode };
     }
+    /// The host's ask (`served_context`, `served_ask`), or null from a host that predates it: the load then reads the
+    /// `ctx_size` setting as before.
+    pub fn servedContext(c: *const LoadCtx) ?struct { tokens: u64, ask: ContextAsk } {
+        if (c.size < @offsetOf(LoadCtx, "grant") + @sizeOf(?*ContextGrant)) return null;
+        return .{ .tokens = c.served_context, .ask = c.served_ask };
+    }
+    /// Reports the context this load serves (0 = no limit of its own) and one static sentence why; nothing to an
+    /// older host.
+    pub fn reportGrant(c: *const LoadCtx, granted: u64, why: []const u8) void {
+        if (c.size < @offsetOf(LoadCtx, "grant") + @sizeOf(?*ContextGrant)) return;
+        const g = c.grant orelse return;
+        if (g.size < @offsetOf(ContextGrant, "why") + @sizeOf(Str)) return;
+        g.granted = granted;
+        g.why = .of(why);
+    }
     /// `bank_fit_key`, or null from a host that sets none or predates it.
     pub fn fitKey(c: *const LoadCtx) ?[]const u8 {
         if (c.size < @offsetOf(LoadCtx, "bank_fit_key") + @sizeOf(Str)) return null;
         const k = c.bank_fit_key.slice();
         return if (k.len == 0) null else k;
     }
+};
+
+/// How `LoadCtx.served_context` asks: `exact` serves it or refuses the load `.too_large`; `at_most` serves it, else
+/// the largest under it; `auto` the largest the model serves up to it (0 = no bound).
+pub const ContextAsk = enum(u8) { auto, at_most, exact };
+
+/// What a load serves: `granted` prompt + reply (0 = no limit of its own), `why` one sentence the host logs.
+pub const ContextGrant = extern struct {
+    size: u32 = @sizeOf(ContextGrant),
+    granted: u64 = 0,
+    why: Str = .{},
 };
 
 /// The request the stream rooms are billed at (16K prompt + 1K reply): a bank calibration's evidence cell.
@@ -515,6 +550,27 @@ test "abi plugin: LoadCtx's decode room and ceiling read past an older host's st
     c.size = @offsetOf(LoadCtx, "stream_room_decode");
     try std.testing.expectEqual(@as(u64, 50), c.decodeRoom());
     try std.testing.expectEqual(@as(u64, 0), c.gpuCeiling());
+}
+
+test "abi plugin: the served context reads absent past an older host's LoadCtx, and a grant reaches only a host that asks" {
+    const dir: PackDir = undefined;
+    const parsed: Parsed = .{};
+    var g: ContextGrant = .{};
+    var c: LoadCtx = .{ .model_dir = .{}, .dir = &dir, .parsed = &parsed, .served_context = 262_144, .served_ask = .exact, .grant = &g };
+    try std.testing.expectEqual(@as(u64, 262_144), c.servedContext().?.tokens);
+    try std.testing.expectEqual(ContextAsk.exact, c.servedContext().?.ask);
+    c.reportGrant(131_072, "bank at the 131072 rung");
+    try std.testing.expectEqual(@as(u64, 131_072), g.granted);
+    try std.testing.expectEqualStrings("bank at the 131072 rung", g.why.slice());
+    // A new plugin on an older host: its struct ends at the fit key; nothing is read or written past it.
+    g = .{};
+    c.size = @offsetOf(LoadCtx, "served_context");
+    try std.testing.expect(c.servedContext() == null);
+    c.reportGrant(65_536, "x");
+    try std.testing.expectEqual(@as(u64, 0), g.granted);
+    // An older plugin on this host leaves the grant as the host set it; the host reads it only under the cap.
+    try std.testing.expect(!(Caps{}).served_context);
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(ContextGrant));
 }
 
 test "abi plugin: a Bill's flag word is one u32 at its offset, read past an older plugin's struct as absent" {
@@ -1212,8 +1268,7 @@ test "abi plugin: a Parsed of an older size ends before scaling, which it reads 
 }
 
 test "abi plugin: every struct opens with its size, set by default" {
-    inline for (.{ Ablation, LayerSpan, Quant, GenDefaults, Shell, NoThink, SamplingDefaults, ChatFacts, MarkerAlias, TokenizerFacts, SsmState, CacheFacts, SpecPolicy, SpecFacts, PlaceholderIds, EmbedFacts, WeightFacts, MropeFacts, ScalingFacts, Parsed, Shape, Bill, ForwardOut, KvView, LayerCache, CacheHooks, SpecHooks, EmbedHooks, WeightHooks, MediaItem, MediaInput, SpeechFacts, SpeechSampling }) |T| {
-        try testing.expectEqual(@as(usize, 0), @offsetOf(T, "size"));
+    inline for (.{ Ablation, LayerSpan, Quant, GenDefaults, Shell, NoThink, SamplingDefaults, ChatFacts, MarkerAlias, TokenizerFacts, SsmState, CacheFacts, SpecPolicy, SpecFacts, PlaceholderIds, EmbedFacts, WeightFacts, MropeFacts, ScalingFacts, Parsed, Shape, Bill, ForwardOut, KvView, LayerCache, CacheHooks, SpecHooks, EmbedHooks, WeightHooks, MediaItem, MediaInput, SpeechFacts, SpeechSampling, ContextGrant }) |T| {        try testing.expectEqual(@as(usize, 0), @offsetOf(T, "size"));
         const v: T = .{};
         try testing.expectEqual(@as(u32, @sizeOf(T)), v.size);
     }
