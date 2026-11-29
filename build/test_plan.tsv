@@ -1238,12 +1238,12 @@ gpu	551	sdk.blocks.qmm.lane_qmm_test.test.lane_qmm: prompt-width calls on a tile
 gpu	439	sdk.blocks.qmm.lane_qmm_test.test.lane_qmm: releasing one model's tiled weights keeps another's
 gpu	1829	sdk.blocks.qmm.mxfp8_qmv.test.mxfp8 qmv: 1..8 rows no worse than MLX's matmul against the fp32 truth (K a whole step and not)
 gpu	364	sdk.blocks.qmm.mxfp8_qmv.test.mxfp8 qmv: every e4m3 weight byte under every e8m0 scale code reads as MLX's mxfp8 dequant (NaN codes, subnormals, 2^-127..2^127)
-gpu	29	sdk.blocks.qmm.qmm_int8.test.qmm_int8: a failing kernel test leaves no latch for the next test
-gpu	286	sdk.blocks.qmm.qmm_int8.test.qmm_int8: a fresh cache derives its own constants for a reused weight handle
-gpu	20	sdk.blocks.qmm.qmm_int8.test.qmm_int8: a row count that is not a whole tile keeps the bar
-gpu	316	sdk.blocks.qmm.qmm_int8.test.qmm_int8: a width that is not a whole tile keeps the bar (GDN b/a projections)
-gpu	425	sdk.blocks.qmm.qmm_int8.test.qmm_int8: error stays within a small multiple of stock at prompt width
-gpu	365	sdk.blocks.qmm.qmm_int8.test.qmm_int8: the fused rotation equals rotating first, bit for bit
+gpu	29	sdk.blocks.qmm.qmm_int8_test.test.qmm_int8: a failing kernel test leaves no latch for the next test
+gpu	286	sdk.blocks.qmm.qmm_int8_test.test.qmm_int8: a fresh cache derives its own constants for a reused weight handle
+gpu	20	sdk.blocks.qmm.qmm_int8_test.test.qmm_int8: a row count that is not a whole tile keeps the bar
+gpu	316	sdk.blocks.qmm.qmm_int8_test.test.qmm_int8: a width that is not a whole tile keeps the bar (GDN b/a projections)
+gpu	425	sdk.blocks.qmm.qmm_int8_test.test.qmm_int8: error stays within a small multiple of stock at prompt width
+gpu	365	sdk.blocks.qmm.qmm_int8_test.test.qmm_int8: the fused rotation equals rotating first, bit for bit
 gpu	284	sdk.blocks.qmm.qmv2.test.qmv2.qmm: routing per generation; legacy is the old dispatch byte for byte
 gpu	289	sdk.blocks.qmm.qmv2.test.qmv2: no worse than stock quantized_matmul against f32 truth (bf16 + f16, M 1..16, every geometry, both bias layouts)
 gpu	70	sdk.blocks.qmm.qmv_nax2_test.test.qmv_nax2 narrow: no worse than stock quantized_matmul against f32 truth (M 6..16)

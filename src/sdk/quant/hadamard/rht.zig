@@ -9,7 +9,7 @@
 const std = @import("std");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
-const qmm_int8 = @import("../../blocks/qmm/qmm_int8.zig");
+const qmm_int8 = @import("turbonax").qmm_int8;
 
 pub const SIGNS_SUFFIX = ".signs";
 

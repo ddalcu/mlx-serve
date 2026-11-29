@@ -14,6 +14,9 @@ pub const steel = @import("mlx_steel_sources");
 /// The lane GEMM's host state (its int8 prefill's owners).
 pub const lane_int8_owners = @import("blocks/qmm/lane_qmm_state.zig").int8_owners_shared;
 
+/// The randomized Hadamard transform (the int8 Prism prefill's rotation test reference).
+pub const rht = @import("quant/hadamard/rht.zig");
+
 /// The unfused SwiGLU references of the gathers' tests.
 pub const clampedSwiGLU = @import("blocks/mlp/activations.zig").clampedSwiGLU;
 pub const fusedSwiGLU = @import("blocks/mlp/fused_activations.zig").fusedSwiGLU;

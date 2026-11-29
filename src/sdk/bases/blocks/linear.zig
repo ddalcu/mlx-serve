@@ -9,7 +9,7 @@ const qmatmulBits = @import("../../blocks/linear/qmatmul.zig").qmatmulBits;
 const sliceQkvPart = @import("../../blocks/linear/fused_rows.zig").sliceQkvPart;
 const qmv2 = @import("../../blocks/qmm/qmv2.zig");
 const qmv_nax2 = @import("turbonax").qmv_nax2;
-const qmm_int8 = @import("../../blocks/qmm/qmm_int8.zig");
+const qmm_int8 = @import("turbonax").qmm_int8;
 const rht = @import("../../quant/hadamard/rht.zig");
 const outside = @import("../../quant/outside.zig");
 
