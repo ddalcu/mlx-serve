@@ -266,7 +266,7 @@ test {
     _ = @import("sdk/blocks/qmm/mxfp8_qmv.zig");
     _ = @import("sdk/blocks/attention/dec_attn.zig");
     _ = @import("sdk/blocks/conv/gated_conv_step.zig");
-    _ = @import("sdk/blocks/attention/nax_attention.zig");
+    _ = @import("sdk/blocks/attention/nax_attention_test.zig");
     _ = @import("plugins/glm5_next/glm5_next.zig");
     _ = @import("plugins/glm5_next/dsa_nax.zig");
     _ = @import("sdk/blocks/kda/recurrence.zig");

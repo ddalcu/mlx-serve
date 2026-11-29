@@ -458,7 +458,7 @@ pub const KERNEL_SOURCE = kernelSource("plugins/minimax_h3/kernels/vsa.metal");
 pub const KERNEL_HEADER = kernelSource("plugins/minimax_h3/kernels/vsa_header.metal");
 
 pub const NAX_SOURCE = kernelSource("plugins/minimax_h3/kernels/vsa_nax_entry.metal");
-pub const NAX_HEADER = kernelSource("kernels/attention/nax_tiles.metal") ++ kernelSource("kernels/attention/nax_attention.metal") ++ kernelSource("plugins/minimax_h3/kernels/vsa_nax.metal");
+pub const NAX_HEADER = @import("turbonax").nax_attention.HEADER ++ kernelSource("plugins/minimax_h3/kernels/vsa_nax.metal");
 
 /// One compiled kernel and its launch config, cached per shape.
 const Launch = struct {

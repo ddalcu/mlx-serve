@@ -182,7 +182,7 @@ pub fn fusedSdpa256Prefill(
         if (!fused256Enabled()) return null;
     } else {
         // Opt-in int8 Q/K causal arm on NAX (lossy); null when off or ineligible.
-        if (try @import("nax_attention.zig").attention256Int8(s, q, k, v, scale)) |q8| return q8;
+        if (try @import("turbonax").nax_attention.attention256Int8(s, q, k, v, scale)) |q8| return q8;
         if (fused256CausalMode() == .off) return null;
         // The band arm stays ours (mlx's NAX kernel takes no band); the
         // causal arm yields to the stock fused kernel on NAX.
@@ -199,7 +199,7 @@ pub fn fusedSdpa256Prefill(
 /// so a composed fallback here would be an unbilled one.
 pub fn fusedSinkAttnPrefill(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_array, scale: f32, window: c_int, sinks: ?mlx.mlx_array) !?mlx.mlx_array {
     // On NAX the tensor-unit kernel runs 192/128; ours takes everything else.
-    if (try @import("nax_attention.zig").attention(s, q, k, v, scale, window, sinks)) |out| return out;
+    if (try @import("turbonax").nax_attention.attention(s, q, k, v, scale, window, sinks)) |out| return out;
     return fusedSdpa256Impl(s, q, k, v, scale, window, null, sinks);
 }
 

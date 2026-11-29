@@ -165,7 +165,7 @@ pub const blocks = struct {
         pub const kv_view = @import("sdk/blocks/attention/kv_view.zig");
         pub const lane_attn = @import("turbonax").lane_attn;
         pub const masks = @import("sdk/blocks/attention/masks.zig");
-        pub const nax_attention = @import("sdk/blocks/attention/nax_attention.zig");
+        pub const nax_attention = @import("turbonax").nax_attention;
         pub const row_attn = @import("sdk/blocks/attention/row_attn.zig");
         pub const sdpa = @import("sdk/blocks/attention/sdpa.zig");
     };

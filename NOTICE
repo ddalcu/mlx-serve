@@ -260,9 +260,9 @@ Used in mlx-serve (`src/engines/mlx/transformer.zig`):
     `omlx/patches/m5_gather_qmm_nax.py` at d6b2b92. They now live in TurboNAX
     (below), which mlx-serve pins in build.zig.zon.
   * The tensor-unit (NAX) prefill attention at q/k 192, v 128 with key-range
-    passes and the head-dim split (`src/sdk/blocks/attention/nax_attention.zig`,
-    `src/kernels/attention/nax_attention.metal`), and the NAX tile primitives
-    (`src/kernels/attention/nax_tiles.metal`), ported from `omlx/utils/nax_attention.py`
+    passes and the head-dim split (TurboNAX's `src/attention/nax_attention.zig` and
+    `nax_attention.metal`), and the NAX tile primitives (TurboNAX's
+    `src/attention/nax_tiles.metal`), ported from `omlx/utils/nax_attention.py`
     and `omlx/custom_kernels/nax_tiles.py` at 5dcfe243. Both are MLX's own
     steel NAX attention and tile code (Copyright (c) 2024-25 Apple Inc., MIT);
     the sliding-window bound is ours.

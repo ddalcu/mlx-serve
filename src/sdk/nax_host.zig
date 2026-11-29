@@ -14,6 +14,12 @@ pub const steel = @import("mlx_steel_sources");
 /// The lane GEMM's host state (its int8 prefill's owners).
 pub const lane_int8_owners = @import("blocks/qmm/lane_qmm_state.zig").int8_owners_shared;
 
+/// The NAX attention's host state (the `--int8-qk` switch), the op scope it composes with, and the NAX probe it gates on.
+pub const NaxCliState = @import("blocks/attention/nax_attention_state.zig").NaxCliState;
+pub const nax_attention_cli = @import("blocks/attention/nax_attention_state.zig").naxCli_shared;
+pub const Scope = @import("../mlx/scope.zig").Scope;
+pub const verifyQmmNaxAvailable = @import("blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable;
+
 /// The W8A8 linears' NAX gate (`nax()`, its test seam) and error measure, which the DiT int8 attention shares.
 pub const w8a8 = @import("blocks/dit/w8a8.zig");
 

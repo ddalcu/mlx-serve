@@ -24,7 +24,7 @@ comptime {
     _ = @import("plugins/qwen4_exp/plugin.zig").EngineCtx;
     _ = @import("plugins/qwen4_exp/plugin.zig").EngineBatch;
     _ = @import("plugins/qwen4_exp/qwen4_exp.zig").warm_shared;
-    _ = @import("sdk/blocks/attention/nax_attention.zig").naxCli_shared;
+    _ = @import("sdk/blocks/attention/nax_attention_state.zig").naxCli_shared;
     _ = @import("sdk/blocks/attention/decode_attn_quant.zig").cli_shared;
     _ = @import("sdk/blocks/dit/w8a8.zig").w8a8State_shared;
     _ = @import("sdk/blocks/moe/gather_qmv_rows.zig").moeStats_shared;

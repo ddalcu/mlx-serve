@@ -990,7 +990,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--no-w8a8")) {
             @import("sdk/blocks/dit/w8a8.zig").w8a8State().enabled = false;
         } else if (std.mem.eql(u8, args[i], "--int8-qk")) {
-            @import("sdk/blocks/attention/nax_attention.zig").naxCli().int8_qk_cli = true;
+            @import("turbonax").nax_attention.naxCli().int8_qk_cli = true;
         } else if (std.mem.eql(u8, args[i], "--lm-head-mxfp8")) {
             @import("engines/mlx/transformer.zig").cli().lm_head_mxfp8_cli = true;
         } else if (std.mem.eql(u8, args[i], "--no-lm-head-mxfp8")) {
