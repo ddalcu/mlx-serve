@@ -2696,6 +2696,120 @@ struct ChatDetailView: View {
         .id(m.id)
     }
 
+    private var transcriptScrollView: some View {
+        ScrollView {
+            // Not lazy: a lazy stack ESTIMATES its height from the rows
+            // it has built, and every scroll decision below aims at
+            // that number (story: docs/gotchas/app.md).
+            VStack(spacing: ChatMetrics.transcriptSpacing) {
+                if firstVisibleRow > 0 {
+                    showEarlierButton
+                }
+                ForEach(rows[firstVisibleRow...]) { row in
+                    switch row {
+                    case .message(let m):
+                        messageBubbleRow(m)
+                    case .toolCall(let call, let results, let calls, let owned):
+                        ToolCallRow(call: call, results: results, calls: calls,
+                                    ownedHandles: owned,
+                                    sessionId: sessionId).id(call.id)
+                    }
+                }
+                // A property of the transcript's END, not of a row: the
+                // turn stopped on something that carries no footer.
+                if let last = session?.messages.last,
+                   ChatTurn.needsEndFooter(session?.messages ?? [],
+                                           turnInFlight: composerState == .generatingHere) {
+                    TurnEndFooter(
+                        endedAt: last.timestamp,
+                        onRegenerate: canRegenerate ? { regenerateLastResponse() } : nil,
+                        onDelete: { deleteTurn(endingAt: last.id) })
+                }
+                // Live media generation, under the tool-call row that
+                // started it. These block chat decode on the one GPU for
+                // anything from seconds to minutes, so the alternative is
+                // a window that looks frozen. Only in the chat whose turn
+                // ASKED for it — with concurrent turns, ownership rides
+                // `mediaProgressSessionId`, not just "is generating".
+                if composerState == .generatingHere,
+                   chatEngine.mediaProgressSessionId == sessionId,
+                   let progress = chatEngine.mediaProgress {
+                    MediaProgressCard(progress: progress)
+                        .id("mediaProgress")
+                }
+            }
+            // The reading measure. The window is free to be as wide as
+            // the user wants; the prose is not (`ChatMetrics`).
+            .frame(maxWidth: contentWidth)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, ChatMetrics.gutter)
+            .padding(.vertical, 20)
+        }
+        .sheet(item: $modelSettings) { ModelSettingsSheet(request: $0).environmentObject(appState).environmentObject(server).environmentObject(appState.downloads) }
+        // Transcript text used to run straight into the floating model
+        // picker. The toolbar band's own full-width background stays
+        // hidden (the cluster carries its own material — that's what
+        // keeps content from bleeding THROUGH the controls); this is
+        // the other half, frosting the content as it passes UNDER them,
+        // drawn by the scroll view itself so nothing new can intercept
+        // a click.
+        .scrollEdgeEffectStyle(.soft, for: .top)
+        // The empty toolbar band gives that effect nothing to frost, so
+        // unclipped rows would run under it to the window's top edge.
+        .clipped()
+        .contentShape(Rectangle())
+        // A chat opens at its newest line by LAYOUT, with the real
+        // heights in hand, not by a jump aimed at an estimate of them.
+        .defaultScrollAnchor(.bottom, for: .initialOffset)
+        // The transcript is moved from exactly one place — `applyScroll`
+        // — and only ever by a decision `ChatScrollState` made.
+        .scrollPosition($scrollPosition)
+        // While following, the scroll view keeps its own bottom edge
+        // glued as the content grows, so a streamed token costs NOTHING:
+        .defaultScrollAnchor(scrollModel.isPinnedToBottom ? .bottom : nil,
+                             for: .sizeChanges)
+        // The scroll view's OWN geometry says how far the end sits below
+        // the fold. This replaces a preference key published by a 1pt
+        // anchor view, which raced the layout it was measuring and could
+        // not see the viewport at all without a second preference key.
+        .onScrollGeometryChange(for: CGFloat.self) {
+            ChatScrollState.distanceFromBottom($0)
+        } action: { _, distance in
+            applyScroll(.geometryChanged(distanceFromBottom: distance))
+        }
+        // The two numbers a fold's correction is made of.
+        .onScrollGeometryChange(for: CGPoint.self) {
+            CGPoint(x: $0.contentOffset.y, y: $0.contentSize.height)
+        } action: { _, g in
+            applyScroll(.contentGeometry(offsetY: g.x, contentHeight: g.y))
+        }
+        // Who is moving it. The predecessor was an app-global NSEvent
+        // scroll-wheel monitor: it fired for every other window in the
+        // app, disengaged on a single upward notch (including the
+        // rubber-band settle after flinging TO the bottom, which is why
+        // auto-follow so often refused to come back), and was blind to
+        // scroller drags, keyboard scrolling and window resizes.
+        .onScrollPhaseChange { _, phase in
+            applyScroll(.driverChanged(ChatScrollDriver(phase)))
+        }
+        .overlay(alignment: .bottom) {
+            // The old affordance was a 4pt accent strip with hit-testing
+            // off: it reported the state and offered no way out of it.
+            Group {
+                if !scrollModel.isPinnedToBottom {
+                    jumpToLatestButton
+                        .transition(.opacity.combined(with: .scale(scale: 0.85)))
+                }
+            }
+            .animation(.easeInOut(duration: 0.18), value: scrollModel.isPinnedToBottom)
+        }
+        // A new conversation is a new scroll view, laid out from its
+        // initial anchor instead of inheriting an offset measured in
+        // the transcript it replaces. A metrics change rebuilds every
+        // row anyway (they read `ChatMetrics` at build time).
+        .id("transcript-\(sessionId)-\(interfaceTextSize)-\(interfaceCompact)-\(interfaceChatColumn)")
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if isEmptyConversation {
@@ -2706,121 +2820,11 @@ struct ChatDetailView: View {
                 Spacer(minLength: 0)
                 emptyState
             } else {
-            // Messages
-                ScrollView {
-                    // Not lazy: a lazy stack ESTIMATES its height from the rows
-                    // it has built, and every scroll decision below aims at
-                    // that number (story: docs/gotchas/app.md).
-                    VStack(spacing: ChatMetrics.transcriptSpacing) {
-                        if firstVisibleRow > 0 {
-                            showEarlierButton
-                        }
-                        ForEach(rows[firstVisibleRow...]) { row in
-                            switch row {
-                            case .message(let m):
-                                messageBubbleRow(m)
-                            case .toolCall(let call, let results, let calls, let owned):
-                                ToolCallRow(call: call, results: results, calls: calls,
-                                            ownedHandles: owned,
-                                            sessionId: sessionId).id(call.id)
-                            }
-                        }
-                        // A property of the transcript's END, not of a row: the
-                        // turn stopped on something that carries no footer.
-                        if let last = session?.messages.last,
-                           ChatTurn.needsEndFooter(session?.messages ?? [],
-                                                   turnInFlight: composerState == .generatingHere) {
-                            TurnEndFooter(
-                                endedAt: last.timestamp,
-                                onRegenerate: canRegenerate ? { regenerateLastResponse() } : nil,
-                                onDelete: { deleteTurn(endingAt: last.id) })
-                        }
-                        // Live media generation, under the tool-call row that
-                        // started it. These block chat decode on the one GPU for
-                        // anything from seconds to minutes, so the alternative is
-                        // a window that looks frozen. Only in the chat whose turn
-                        // ASKED for it — with concurrent turns, ownership rides
-                        // `mediaProgressSessionId`, not just "is generating".
-                        if composerState == .generatingHere,
-                           chatEngine.mediaProgressSessionId == sessionId,
-                           let progress = chatEngine.mediaProgress {
-                            MediaProgressCard(progress: progress)
-                                .id("mediaProgress")
-                        }
-                    }
-                    // The reading measure. The window is free to be as wide as
-                    // the user wants; the prose is not (`ChatMetrics`).
-                    .frame(maxWidth: contentWidth)
-                    .frame(maxWidth: .infinity)
-                    .padding(.horizontal, ChatMetrics.gutter)
-                    .padding(.vertical, 20)
-                }
-                .sheet(item: $modelSettings) { ModelSettingsSheet(request: $0).environmentObject(appState).environmentObject(server).environmentObject(appState.downloads) }
-                // Transcript text used to run straight into the floating model
-                // picker. The toolbar band's own full-width background stays
-                // hidden (the cluster carries its own material — that's what
-                // keeps content from bleeding THROUGH the controls); this is
-                // the other half, frosting the content as it passes UNDER them,
-                // drawn by the scroll view itself so nothing new can intercept
-                // a click.
-                .scrollEdgeEffectStyle(.soft, for: .top)
-                // The empty toolbar band gives that effect nothing to frost, so
-                // unclipped rows would run under it to the window's top edge.
-                .clipped()
-                .contentShape(Rectangle())
-                // A chat opens at its newest line by LAYOUT, with the real
-                // heights in hand, not by a jump aimed at an estimate of them.
-                .defaultScrollAnchor(.bottom, for: .initialOffset)
-                // The transcript is moved from exactly one place — `applyScroll`
-                // — and only ever by a decision `ChatScrollState` made.
-                .scrollPosition($scrollPosition)
-                // While following, the scroll view keeps its own bottom edge
-                // glued as the content grows, so a streamed token costs NOTHING:
-                .defaultScrollAnchor(scrollModel.isPinnedToBottom ? .bottom : nil,
-                                     for: .sizeChanges)
-                // The scroll view's OWN geometry says how far the end sits below
-                // the fold. This replaces a preference key published by a 1pt
-                // anchor view, which raced the layout it was measuring and could
-                // not see the viewport at all without a second preference key.
-                .onScrollGeometryChange(for: CGFloat.self) {
-                    ChatScrollState.distanceFromBottom($0)
-                } action: { _, distance in
-                    applyScroll(.geometryChanged(distanceFromBottom: distance))
-                }
-                // The two numbers a fold's correction is made of.
-                .onScrollGeometryChange(for: CGPoint.self) {
-                    CGPoint(x: $0.contentOffset.y, y: $0.contentSize.height)
-                } action: { _, g in
-                    applyScroll(.contentGeometry(offsetY: g.x, contentHeight: g.y))
-                }
-                // Who is moving it. The predecessor was an app-global NSEvent
-                // scroll-wheel monitor: it fired for every other window in the
-                // app, disengaged on a single upward notch (including the
-                // rubber-band settle after flinging TO the bottom, which is why
-                // auto-follow so often refused to come back), and was blind to
-                // scroller drags, keyboard scrolling and window resizes.
-                .onScrollPhaseChange { _, phase in
-                    applyScroll(.driverChanged(ChatScrollDriver(phase)))
-                }
-                .overlay(alignment: .bottom) {
-                    // The old affordance was a 4pt accent strip with hit-testing
-                    // off: it reported the state and offered no way out of it.
-                    Group {
-                        if !scrollModel.isPinnedToBottom {
-                            jumpToLatestButton
-                                .transition(.opacity.combined(with: .scale(scale: 0.85)))
-                        }
-                    }
-                    .animation(.easeInOut(duration: 0.18), value: scrollModel.isPinnedToBottom)
-                }
-                // A new conversation is a new scroll view, laid out from its
-                // initial anchor instead of inheriting an offset measured in
-                // the transcript it replaces. A metrics change rebuilds every
-                // row anyway (they read `ChatMetrics` at build time).
-                .id("transcript-\(sessionId)-\(interfaceTextSize)-\(interfaceCompact)-\(interfaceChatColumn)")
-            // The divider belongs to the transcript — against the empty
-            // state's greeting it would draw a line across mid-window.
-            Divider()
+                // Messages
+                transcriptScrollView
+                // The divider belongs to the transcript — against the empty
+                // state's greeting it would draw a line across mid-window.
+                Divider()
             }   // end else (non-empty conversation)
 
             // Input area — iMessage style
