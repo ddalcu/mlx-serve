@@ -9,10 +9,10 @@
         "src",
     },
     .dependencies = .{
-        // TurboNAX: the NAX GEMMs (the gathered MoE GEMMs, the W8A8 int8 tile), pinned by commit and hash.
+        // TurboNAX (the NAX GEMMs: MoE gathers, the W8A8 tile, the router and indexer GEMMs), pinned by commit and hash.
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/9c455e354e5b1af73dac4764747f11e6e85669e8.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxKjEBABr-52hsjwroURFVPphVuQ9LSS3DRjY8KpI",
+            .url = "https://github.com/davidtai/turbonax/archive/73bf18085f432789df3f3d86342a67d26a20cc8a.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxNwuBQAoaEAjevuxEG17kjnneR6jR7_B1PHs7TKA",
         },
     },
 }
