@@ -229,10 +229,8 @@ jobs:
           # Catch a drifted SwaTex font-lookup patch here rather than at release
           # time (issue #233). Mirrors app/build.sh.
           RESOLVED_OK=false
-          if [ "$CACHE_HIT" = "true" ] && [ -d .build/checkouts ] && [ -f .build/workspace-state.json ]; then
-            if python3 -c 'import json, os, sys; pr = json.load(open("Package.resolved")); ws = json.load(open(".build/workspace-state.json"))["object"]["dependencies"]; ws_map = {d["packageRef"]["identity"]: (d.get("subpath", ""), d.get("state", {}).get("checkoutState", {}).get("revision")) for d in ws}; ok = all((e := ws_map.get(p.get("identity"))) is not None and e[0] and e[1] == p.get("state", {}).get("revision") and os.path.isdir(os.path.join(".build/checkouts", e[0])) for p in pr.get("pins", [])); sys.exit(0 if ok else 1)'; then
-              RESOLVED_OK=true
-            fi
+          if [ "$CACHE_HIT" = "true" ] && python3 ../scripts/swiftpm_checkouts_match.py; then
+            RESOLVED_OK=true
           fi
           if [ "$RESOLVED_OK" = "true" ]; then
             echo "SwiftPM checkouts match Package.resolved; skipping swift package resolve"

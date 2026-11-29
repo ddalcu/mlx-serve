@@ -1,5 +1,5 @@
 #!/bin/bash
-# The Swift suite, ~30s on an M4 Max once built.
+# The Swift suite, ~18s on an M5 Ultra once built.
 #
 # One process, deliberately not `swift test --parallel`: SwiftPM's parallel
 # mode launches a fresh xctest process per TEST, ~3500 of them, and that
@@ -24,8 +24,6 @@ if [ "$skip_build" = true ] && [ "${#extra_args[@]}" -eq 0 ] && xcrun --find xct
   for candidate in \
     .build/debug/MLXCoreTests.xctest \
     .build/debug/MLXCorePackageTests.xctest \
-    .build/out/Products/Debug/MLXCoreTests.xctest \
-    .build/out/Products/Debug/MLXCorePackageTests.xctest \
     .build/*-apple-macosx/debug/MLXCoreTests.xctest \
     .build/*-apple-macosx/debug/MLXCorePackageTests.xctest; do
     if [ -d "$candidate" ]; then

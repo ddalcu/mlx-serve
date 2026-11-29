@@ -550,3 +550,5 @@ for name, cwf in workflows.items():
 
 sys.exit(FAIL)
 EOF
+
+python3 scripts/swiftpm_checkouts_match_test.py
