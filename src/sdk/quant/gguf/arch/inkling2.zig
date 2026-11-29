@@ -109,8 +109,9 @@ pub const Hparams = struct {
     }
 };
 
-/// The text_config mlx-lm's `Inkling-2-Mini` packs carry (no vision, no draft head: the GGUF holds neither).
-pub fn configJson(allocator: std.mem.Allocator, hp: Hparams) ![]u8 {
+/// The text_config mlx-lm's `Inkling-2-Mini` packs carry (no vision: the GGUF holds none), and the drafter's
+/// `mtp_config` when a DSpark bundle sits beside the set, its weights in the set's own (`weights_in_pack`).
+pub fn configJson(allocator: std.mem.Allocator, hp: Hparams, ds: ?Dspark) ![]u8 {
     var local: std.ArrayList(u8) = .empty;
     defer local.deinit(allocator);
     for (hp.sliding[0..hp.n_layers], 0..) |swa, i| if (swa) {
@@ -155,7 +156,6 @@ pub fn configJson(allocator: std.mem.Allocator, hp: Hparams) ![]u8 {
         \\"mlp_gate_softcap":{[gate_cap]d},"mlp_up_softcap":{[up_cap]d},"route_scale":{[route]d},"use_gate_bias":true,
         \\"loop_config":{{"core_start":{[core_start]d},"core_end":{[core_end]d},"num_passes":{[passes]d},
         \\"gate_rank":{[rank]d},"is_varloop":{[varying]}}}}},
-        \\"quantization":{{"group_size":32,"bits":4,"mode":"gguf"}}}}
     , .{
         .swa_hd = hp.swa_head_dim,
         .swa_heads = hp.swa_heads,
@@ -174,7 +174,122 @@ pub fn configJson(allocator: std.mem.Allocator, hp: Hparams) ![]u8 {
         .rank = hp.gate_rank,
         .varying = hp.varying,
     });
+    if (ds) |d| try d.mtpConfig(allocator, &out);
+    try out.appendSlice(allocator, "\"quantization\":{\"group_size\":32,\"bits\":4,\"mode\":\"gguf\"}}");
     return out.toOwnedSlice(allocator);
+}
+
+/// llama.cpp's `dflash` GGUF of Inkling 2's DSpark drafter (`dspark-*.gguf`, conversion/inkling2.py
+/// `Inkling2DSparkModel`): the bundled block drafter of mlx-lm's `mtp.safetensors`, its fuse weights softmaxed per
+/// row, its mask row repeated per mask slot, and its Markov head's output already folded through the trunk's head.
+pub const Dspark = struct {
+    pub const arch_id = "dflash";
+    hidden: u32,
+    layers: u32,
+    heads: u32,
+    kv_heads: u32,
+    head_dim: u32,
+    ffn: u32,
+    eps: f64,
+    theta: f64,
+    /// llama.cpp counts the anchor: the drafter's own window is one less.
+    window: u32,
+    sliding: u32,
+    block: u32,
+    rank: u32,
+    taps: [8]u32 = @splat(0),
+    tap_count: u32,
+
+    /// Error unless `f` is a DSpark bundle drafting for the trunk `hp`.
+    pub fn read(f: *const gguf.File, hp: Hparams) !Dspark {
+        if (!std.mem.eql(u8, f.getString("general.architecture") orelse "", Dspark.arch_id)) return error.UnsupportedArch;
+        if (try arch.u32Key(f, "dflash.embedding_length") != hp.hidden or !(f.getBool("dflash.has_markov_context") orelse false))
+            return error.BadMetadata;
+        const n = try arch.u32Key(f, "dflash.block_count");
+        const pattern = f.getArray("dflash.attention.sliding_window_pattern") orelse return error.MissingMetadata;
+        const targets = f.getArray("dflash.target_layers") orelse return error.MissingMetadata;
+        const w1 = f.tensors.get("markov_w1.weight") orelse return error.MissingMetadata;
+        if (n == 0 or n > 16 or pattern.len != n or targets.len < 2 or targets.len > 8) return error.BadMetadata;
+        var d: Dspark = .{
+            .hidden = hp.hidden,
+            .layers = n,
+            .heads = try arch.u32Key(f, "dflash.attention.head_count"),
+            .kv_heads = try arch.u32Key(f, "dflash.attention.head_count_kv"),
+            .head_dim = try arch.u32Key(f, "dflash.attention.key_length"),
+            .ffn = try arch.u32Key(f, "dflash.feed_forward_length"),
+            .eps = f.getFloat("dflash.attention.layer_norm_rms_epsilon") orelse return error.MissingMetadata,
+            .theta = f.getFloat("dflash.rope.freq_base") orelse return error.MissingMetadata,
+            .window = (try arch.u32Key(f, "dflash.attention.sliding_window")) -| 1,
+            .sliding = 0,
+            .block = try arch.u32Key(f, "dflash.block_size"),
+            .rank = std.math.cast(u32, w1.dims[0]) orelse return error.BadMetadata,
+            .tap_count = @intCast(targets.len),
+        };
+        for (0..n) |i| if (pattern.boolean(i)) {
+            d.sliding |= @as(u32, 1) << @intCast(i);
+        };
+        for (0..targets.len) |i| d.taps[i] = std.math.cast(u32, targets.int(i)) orelse return error.BadMetadata;
+        return d;
+    }
+
+    /// The `fuse_weight` row of a context-mix tensor: draft layer N's, the Markov head's last.
+    pub fn ctxMixRow(name: []const u8, layers: u32) ?usize {
+        if (std.mem.eql(u8, name, "markov_ctx_mix.weight")) return layers;
+        const blk = arch.splitLayer(name, layers) orelse return null;
+        return if (std.mem.eql(u8, blk.leaf, "ctx_mix.weight")) blk.layer else null;
+    }
+
+    pub fn mtpConfig(d: Dspark, allocator: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+        try out.print(allocator,
+            \\"mtp_config":{{"hidden_size":{[hidden]d},"num_hidden_layers":{[layers]d},"num_attention_heads":{[heads]d},
+            \\"num_key_value_heads":{[kv]d},"head_dim":{[hd]d},"intermediate_size":{[ffn]d},"rms_norm_eps":{[eps]e},
+            \\"rope_theta":{[theta]d},"sliding_window_size":{[window]d},"block_size":{[block]d},"markov_rank":{[rank]d},
+            \\"markov_head_type":"rnn_hidden","weights_in_pack":true,"local_layer_ids":[
+        , .{ .hidden = d.hidden, .layers = d.layers, .heads = d.heads, .kv = d.kv_heads, .hd = d.head_dim, .ffn = d.ffn, .eps = d.eps, .theta = d.theta, .window = d.window, .block = d.block, .rank = d.rank });
+        var first = true;
+        for (0..d.layers) |i| if ((d.sliding >> @intCast(i)) & 1 != 0) {
+            try out.print(allocator, "{s}{d}", .{ if (first) "" else ",", i });
+            first = false;
+        };
+        try out.appendSlice(allocator, "],\"target_layer_ids\":[");
+        for (d.taps[0..d.tap_count], 0..) |t, i| try out.print(allocator, "{s}{d}", .{ if (i == 0) "" else ",", t });
+        try out.appendSlice(allocator, "]},");
+    }
+};
+
+/// The drafter's name for a DSpark tensor, under `mtp.` (plugins/inkling2/draft.zig reads them there); null for one
+/// it does not map (the loader rebuilds the context mixes and the mask itself).
+pub fn mapDsparkTensor(buf: []u8, name: []const u8, n_layers: u32) ?[]const u8 {
+    const tops = [_]struct { []const u8, []const u8 }{
+        .{ "output_norm.weight", "norm.weight" },
+        .{ "markov_ctx_norm.weight", "markov_head.dflare_norm.weight" },
+        .{ "markov_w1.weight", "markov_head.markov_w1.weight" },
+        .{ "joint_proj.weight", "markov_head.rnn_proj.weight" },
+        .{ "joint_proj.bias", "markov_head.rnn_proj.bias" },
+        .{ "markov_w2.weight", "markov_head.fold.weight" },
+        .{ "markov_w2.bias", "markov_head.fold.bias" },
+    };
+    for (tops) |g| if (std.mem.eql(u8, name, g[0])) return std.fmt.bufPrint(buf, "mtp.{s}", .{g[1]}) catch null;
+    const blk = arch.splitLayer(name, n_layers) orelse return null;
+    const leaves = [_]struct { []const u8, []const u8 }{
+        .{ "attn_q.weight", "self_attn.q_proj.weight" },
+        .{ "attn_k.weight", "self_attn.k_proj.weight" },
+        .{ "attn_v.weight", "self_attn.v_proj.weight" },
+        .{ "attn_output.weight", "self_attn.o_proj.weight" },
+        .{ "attn_k_ctx.weight", "self_attn.k_proj_ctx.weight" },
+        .{ "attn_v_ctx.weight", "self_attn.v_proj_ctx.weight" },
+        .{ "attn_q_norm.weight", "self_attn.q_norm.weight" },
+        .{ "attn_k_norm.weight", "self_attn.k_norm.weight" },
+        .{ "attn_k_ctx_norm.weight", "self_attn.k_norm_ctx.weight" },
+        .{ "attn_norm.weight", "input_layernorm.weight" },
+        .{ "ffn_norm.weight", "post_attention_layernorm.weight" },
+        .{ "ctx_norm.weight", "dflare_norm.weight" },
+        .{ "ffn_gate.weight", "mlp.gate_proj.weight" },
+        .{ "ffn_up.weight", "mlp.up_proj.weight" },
+        .{ "ffn_down.weight", "mlp.down_proj.weight" },
+    };
+    for (leaves) |l| if (std.mem.eql(u8, blk.leaf, l[0])) return std.fmt.bufPrint(buf, "mtp.layers.{d}.{s}", .{ blk.layer, l[1] }) catch null;
+    return null;
 }
 
 const Row = struct { []const u8, []const u8, arch.Transform };
@@ -292,7 +407,7 @@ test "configJson: the plugin's text_config, sliding layers as local_layer_ids, t
     hp.rms_eps = 1e-6;
     hp.qk_clip = 22.627416610717773;
     const a = std.testing.allocator;
-    const json = try configJson(a, hp);
+    const json = try configJson(a, hp, null);
     defer a.free(json);
     const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
     defer parsed.deinit();

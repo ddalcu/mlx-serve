@@ -473,6 +473,29 @@ test "inkling2 proof: a --mlx-gguf pack serves the rows of its dequantized weigh
     }
 }
 
+// Bar: the `mtp_config` a GGUF set writes for its DSpark file (sdk/quant/gguf/arch/inkling2.zig) parses as this
+// plugin's bundled drafter, its stages declared with no `mtp.safetensors` beside it.
+test "inkling2 proof: a GGUF set's DSpark mtp_config parses as the bundled drafter, its weights in the pack" {
+    const ink = @import("../../sdk/quant/gguf/arch/inkling2.zig");
+    const a = testing.allocator;
+    const ds: ink.Dspark = .{ .hidden = 64, .layers = 3, .heads = 4, .kv_heads = 2, .head_dim = 16, .ffn = 128, .eps = 1e-6, .theta = 1e6, .window = 6, .sliding = 0b101, .block = 8, .rank = 8, .taps = .{ 2, 5, 10, 16, 0, 0, 0, 0 }, .tap_count = 4 };
+    var json: std.ArrayList(u8) = .empty;
+    defer json.deinit(a);
+    try json.appendSlice(a, "{\"model_type\":\"inkling2_loop\",\"eos_token_id\":2,");
+    try ds.mtpConfig(a, &json);
+    try json.appendSlice(a, plugin.config.fixture_text ++ "}");
+    const files = [_]fixture.File{.{ .name = "config.json", .bytes = json.items }};
+    const mem: fixture.MemDir = .{ .files = &files };
+    const dir = mem.packDir();
+    var p: abi.Parsed = .{};
+    try testing.expect(plugin.table.parse(&dir, abi.Str.of(json.items), .{}, null, false, &p).isOk());
+    defer plugin.table.free_parsed(&p);
+    try testing.expectEqual(@as(u32, 3), p.spec.native_stages);
+    try testing.expectEqual(@as(u32, 8), p.spec.native_block);
+    const d = plugin.config.of(&p).draft.?;
+    try testing.expect(d.in_pack and d.window == 6 and d.rank == 8 and d.local.? == 0b101 and d.tap_count == 4 and d.taps[3] == 16);
+}
+
 /// The release parsed and loaded through the plugin table (its defaults), for the tests that run it.
 const Release = struct {
     weights: @import("../../sdk/weights/resident.zig").Resident,

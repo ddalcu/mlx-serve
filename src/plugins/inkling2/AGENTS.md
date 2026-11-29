@@ -6,7 +6,8 @@
 `mtp_config`; `layers.zig` is one layer visit as an op chain (the reference: a CPU stream, any dtype the kernels
 decline); `kernels.zig` the same visit as a few kernels around the matmuls; `plugin.zig` the loop over visits, the
 load, the draft round and the fixture; `vision.zig` + `media.zig` the image tower; `draft.zig` the bundled drafter.
-A GGUF (`--mlx-gguf`, llama.cpp's `inkling2_loop`) loads in mlx-lm's layout through `sdk/quant/gguf/arch/inkling2.zig`.
+A GGUF (`--mlx-gguf`, llama.cpp's `inkling2_loop`) loads in mlx-lm's layout through `sdk/quant/gguf/arch/inkling2.zig`;
+a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own under `mtp.` (`mtp_config.weights_in_pack`).
 
 ## The model
 

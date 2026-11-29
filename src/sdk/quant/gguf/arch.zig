@@ -134,7 +134,7 @@ pub const Arch = union(enum) {
             .flint => |hp| flint.configJson(allocator, hp),
             .muse_glimmer => |hp| muse_glimmer.configJson(allocator, hp),
             .deepseek41 => |hp| deepseek41.configJson(allocator, hp, null),
-            .inkling2 => |hp| inkling2.configJson(allocator, hp),
+            .inkling2 => |hp| inkling2.configJson(allocator, hp, null),
         };
     }
 
