@@ -1086,6 +1086,7 @@ gpu	323	sdk.blocks.attention.nax_attention_test.test.int8 Q/K quantizers: codes 
 gpu	4135	sdk.blocks.attention.nax_attention_test.test.nax attention 192/128: key-range passes reproduce one dispatch bit for bit
 gpu	2048	sdk.blocks.attention.nax_attention_test.test.nax attention 256 int8 QK: causal prefill tracks fp32 attention, tails and offset keys included
 gpu	3944	sdk.blocks.attention.nax_attention_test.test.nax attention q/k 192 (MiMo) or 128 (Flint), v 128: causal, windowed and sunk prefill track fp32 attention
+gpu	3000	sdk.blocks.attention.qkv_mpp_test.test.qkv_mpp: the packed-KV matmul2d attention matches float64 at kv8 and kv4 (t_q 1, 4, 8; 2 to 11 splits; a short cache); the next head, a dropped page and no causal limit fail
 gpu	246	sdk.blocks.attention.row_attn.test.row_attn: a tree node equals the one-row step over its own path's keys
 gpu	146	sdk.blocks.attention.row_attn.test.row_attn: every window row equals the one-row step at its position, and matches MLX's sdpa
 gpu	1591	sdk.blocks.attention.sdpa_test.test.sdpa force_fused: hd-256 causal blocks the gate admits match the unforced call (plumbing + shape gate)

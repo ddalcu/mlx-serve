@@ -52,6 +52,7 @@ test {
     _ = @import("sdk/vision/qwen_vision_test.zig");
     _ = @import("sdk/blocks/attention/batched_test.zig");
     _ = @import("sdk/blocks/attention/kv_quant_attn_test.zig");
+    _ = @import("sdk/blocks/attention/qkv_mpp_test.zig");
     _ = @import("sdk/blocks/attention/sdpa_test.zig");
     _ = @import("sdk/blocks/gdn/decode_fused_test.zig");
     _ = @import("sdk/blocks/hc/hc_decode2_test.zig");

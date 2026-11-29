@@ -188,8 +188,8 @@ Inco Splash
 https://github.com/incoai/splash
 Licensed under the Apache License, Version 2.0.
 
-The matmul2d packed-KV attention kernel (msv_qkv_mpp in src/engines/mlx/transformer.zig)
-follows the structure of Splash's q8 attention tile
+The matmul2d packed-KV attention kernel (msv_qkv_mpp, now TurboNAX's qkv_mpp,
+launched from src/sdk/blocks/attention/kv_quant_attn.zig) follows the structure of Splash's q8 attention tile
 (runtime/metal/kernels/common/q8_attention_tile.h): per-page QK and PV through
 the MetalPerformancePrimitives tensor op with an online softmax and split-KV
 partials. Re-implemented over MLX's affine group-quantized cache.

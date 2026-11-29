@@ -791,19 +791,14 @@ pub fn qkvAttnVerifyKernel(
 // softmax per q row, dequantize V into the same tile, PV accumulated into a cooperative
 // running output that is rescaled when a row's max grows. Each split emits the same
 // (m, l, unnormalized O) partials as the other packed kernels. Structure after Inco
-// Splash's q8 attention tile (Apache-2.0, see NOTICE).
-const QKV_MPP_PAGE: c_int = 32;
-const QKV_MPP_MAX_SPLITS: c_int = 128;
-const QKV_MPP_PAGES_PER_SPLIT: c_int = 8;
+// Splash's q8 attention tile (Apache-2.0, see NOTICE). The kernel and its launch are TurboNAX's
+// (`turbonax.qkv_mpp`); the window, the declines, the query padding and the merge are here.
+const tnx_qkv = @import("turbonax").qkv_mpp;
 
 /// The QSA score sheet's matmul2d header, shared by the quantized-KV MPP kernel.
-pub const QSA_SCORE_KERNEL_HEADER = kernelSource("kernels/attention/qsa_score_header.metal");
-pub const QKV_MPP_KERNEL_SOURCE = kernelSource("kernels/attention/qkv_mpp.metal");
+pub const QSA_SCORE_KERNEL_HEADER = tnx_qkv.HEADER;
+pub const QKV_MPP_KERNEL_SOURCE = tnx_qkv.SOURCE;
 
-var qkv_mpp_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
-const QkvMppCfgKey = struct { hq: c_int, dk: c_int, bits: u8, gs: u32, gqa: c_int, tq: c_int, nsplit: c_int, dtype: mlx.mlx_dtype };
-var qkv_mpp_cfgs: [@intCast(QKV_VERIFY_MAX_TQ + 1)]?mlx.mlx_fast_metal_kernel_config = @splat(null);
-var qkv_mpp_cfg_keys: [@intCast(QKV_VERIFY_MAX_TQ + 1)]QkvMppCfgKey = @splat(std.mem.zeroes(QkvMppCfgKey));
 var qkv_mpp_engaged: bool = false;
 
 /// Measured window (M4 Max, 24/4 hd 256 kv8): the matmul2d kernel's per-page fixed cost
@@ -814,10 +809,7 @@ pub fn qkvMppWins(t_q: c_int, t_k: c_int) bool {
     return t_k >= 16384;
 }
 
-pub fn qkvMppSplits(t_k: c_int) c_int {
-    const pages = @divTrunc(t_k + QKV_MPP_PAGE - 1, QKV_MPP_PAGE);
-    return std.math.clamp(@divTrunc(pages, QKV_MPP_PAGES_PER_SPLIT), 1, QKV_MPP_MAX_SPLITS);
-}
+pub const qkvMppSplits = tnx_qkv.splits;
 
 /// Packed-KV attention through matmul2d, t_q 1..8, no mask or end-aligned causal. Null = declined.
 pub fn qkvAttnMppKernel(s: mlx.mlx_stream, q_in: mlx.mlx_array, view: *const DenseKVView, scale: f32, mask_mode: []const u8) !?mlx.mlx_array {
@@ -849,42 +841,9 @@ pub fn qkvAttnMppKernel(s: mlx.mlx_stream, q_in: mlx.mlx_array, view: *const Den
     const t_k: c_int = ks[2];
     if (t_k < t_q) return null;
 
-    if (qkv_mpp_kernel_cached == null) {
-        const input_names = [_][*:0]const u8{ "q", "kq", "ksc", "kbi", "vq", "vsc", "vbi", "scl", "tk" };
-        const output_names = [_][*:0]const u8{ "m_out", "l_out", "o_out" };
-        const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
-        defer _ = mlx.mlx_vector_string_free(in_vec);
-        const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
-        defer _ = mlx.mlx_vector_string_free(out_vec);
-        const kk = mlx.mlx_fast_metal_kernel_new("msv_qkv_mpp", in_vec, out_vec, QKV_MPP_KERNEL_SOURCE, QSA_SCORE_KERNEL_HEADER, false, false);
-        if (kk.ctx == null) return null;
-        qkv_mpp_kernel_cached = kk;
-    }
     const nsplit = qkvMppSplits(t_k);
     const real_rows: c_int = gqa * t_q;
-    const m_rows: c_int = @divTrunc(real_rows + 7, 8) * 8;
-    const slot: usize = @intCast(t_q);
-    const key = QkvMppCfgKey{ .hq = h_q, .dk = dk, .bits = view.bits, .gs = view.group_size, .gqa = gqa, .tq = t_q, .nsplit = nsplit, .dtype = qdt };
-    if (qkv_mpp_cfgs[slot] == null or !std.meta.eql(qkv_mpp_cfg_keys[slot], key)) {
-        if (qkv_mpp_cfgs[slot]) |c| _ = mlx.mlx_fast_metal_kernel_config_free(c);
-        const config = mlx.mlx_fast_metal_kernel_config_new();
-        const ml_shape = [_]c_int{ h_kv, nsplit, m_rows };
-        const o_shape = [_]c_int{ h_kv, nsplit, m_rows, dk };
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &ml_shape, 3, .float32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &ml_shape, 3, .float32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &o_shape, 4, .float32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 256, h_kv, nsplit));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 256, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", qdt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BITS", @intCast(view.bits)));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GS", gs));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DK", dk));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GQA", gqa));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "TQ", t_q));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "MPAD", m_rows));
-        qkv_mpp_cfgs[slot] = config;
-        qkv_mpp_cfg_keys[slot] = key;
-    }
+    const m_rows: c_int = tnx_qkv.paddedRows(gqa, t_q);
 
     // [1, Hq, TQ, D] is already (kv head, group head, row)-major: [Hkv, real_rows, D], zero-padded.
     var q3 = mlx.mlx_array_new();
@@ -904,19 +863,10 @@ pub fn qkvAttnMppKernel(s: mlx.mlx_stream, q_in: mlx.mlx_array, view: *const Den
     var q = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(q);
     try mlx.check(mlx.mlx_contiguous(&q, qp, false, s));
-    const one = [_]c_int{1};
-    const scl_data = [_]f32{scale};
-    const scl = mlx.mlx_array_new_data(&scl_data, &one, 1, .float32);
-    defer _ = mlx.mlx_array_free(scl);
-    const tk_data = [_]i32{t_k};
-    const tk = mlx.mlx_array_new_data(&tk_data, &one, 1, .int32);
-    defer _ = mlx.mlx_array_free(tk);
-    const inputs_arr = [_]mlx.mlx_array{ q, view.k_triple_q, view.k_triple_scales, view.k_triple_biases, view.v_triple_q, view.v_triple_scales, view.v_triple_biases, scl, tk };
-    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
-    defer _ = mlx.mlx_vector_array_free(inputs_vec);
-    var outputs_vec = mlx.mlx_vector_array_new();
+    const k_side: tnx_qkv.Packed = .{ .q = view.k_triple_q, .scales = view.k_triple_scales, .biases = view.k_triple_biases };
+    const v_side: tnx_qkv.Packed = .{ .q = view.v_triple_q, .scales = view.v_triple_scales, .biases = view.v_triple_biases };
+    const outputs_vec = (try tnx_qkv.launch(s, q, k_side, v_side, scale, t_k, view.bits, view.group_size, gqa, t_q, nsplit, qdt)) orelse return null;
     defer _ = mlx.mlx_vector_array_free(outputs_vec);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, qkv_mpp_kernel_cached.?, inputs_vec, qkv_mpp_cfgs[slot].?, s));
 
     // [Hkv, NS, M(, D)] -> [Hkv*M, NS(, D)] for the shared merge.
     var parts: [3]mlx.mlx_array = undefined;
