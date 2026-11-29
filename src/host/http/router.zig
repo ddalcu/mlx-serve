@@ -567,13 +567,21 @@ pub fn handleConnection(
     // tray polls every 3s). Nothing resident means nothing to report — the same
     // body the `NoDefaultModel` arm below already sends.
     if (std.mem.eql(u8, method, "GET") and isRoute(path, "/props")) {
-        const resident = if (registry.resolveEntry(requested_model_id)) |e| blk: {
-            registry.mutex.lockUncancelable(stream.io);
-            defer registry.mutex.unlock(stream.io);
-            break :blk e.state == .ready;
-        } else |_| false;
-        if (!resident) {
+        if (!isResident(registry, stream.io, requested_model_id)) {
             try handlePropsNoModel(allocator, stream);
+            return;
+        }
+    }
+    // A body its handler can only refuse must not load a model to earn that 400 (a client's probe
+    // reloaded the 70 GB default its user had just unloaded). Parsed only when a load would follow.
+    if (text_gen and !isResident(registry, stream.io, requested_model_id)) {
+        if (bodyRejectReason(allocator, path, request_body)) |reason| {
+            log.warn("{s} {s} -> 400 ({s}, no model loaded)\n", .{ method, path, reason });
+            if (isRoute(path, "/v1/messages")) {
+                try sendAnthropicError(allocator, stream, "invalid_request_error", reason, 400);
+            } else {
+                try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
+            }
             return;
         }
     }
@@ -777,6 +785,34 @@ fn isTextGenRoute(method: []const u8, path: []const u8) bool {
     return std.mem.eql(u8, method, "GET") and isRoute(path, "/v1/responses");
 }
 
+/// Is the model `id` names (the default for "") resident right now?
+fn isResident(registry: *ModelRegistry, io: std.Io, id: []const u8) bool {
+    const e = registry.resolveEntry(id) catch return false;
+    registry.mutex.lockUncancelable(io);
+    defer registry.mutex.unlock(io);
+    return e.state == .ready;
+}
+
+/// What the handler at `path` would refuse `body` for before reading the model, or null.
+/// The texts are the handlers' own (chat_completions, completions, anthropic).
+fn bodyRejectReason(allocator: std.mem.Allocator, path: []const u8, body: []const u8) ?[]const u8 {
+    const field: []const u8, const missing: []const u8, const not_array: ?[]const u8 =
+        if (std.mem.eql(u8, path, "/v1/chat/completions"))
+            .{ "messages", "'messages' is a required field", "'messages' must be an array" }
+        else if (std.mem.eql(u8, path, "/v1/messages"))
+            .{ "messages", "'messages' is required", "'messages' must be an array" }
+        else if (std.mem.eql(u8, path, "/v1/completions"))
+            .{ "prompt", "'prompt' is a required field", null }
+        else
+            return null;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch return "Invalid JSON in request body";
+    defer parsed.deinit();
+    if (parsed.value != .object) return "Request body must be a JSON object";
+    const v = parsed.value.object.get(field) orelse return missing;
+    if (not_array) |reason| if (v != .array) return reason;
+    return null;
+}
+
 /// Live requests, then every hot-cache entry no live request restored from, each row stamped
 /// with its model's context limit.
 fn liveSessions(registry: *ModelRegistry, buf: *[2 * instr.MAX_SESSIONS]instr.Session) []instr.Session {
@@ -885,6 +921,23 @@ test "isTextGenRoute covers exactly the guarded surfaces" {
     try std.testing.expect(!isTextGenRoute("POST", "/v1/embeddings"));
     try std.testing.expect(!isTextGenRoute("POST", "/api/embed"));
     try std.testing.expect(!isTextGenRoute("GET", "/v1/models"));
+}
+
+test "a body its handler can only refuse is refused without a model" {
+    const a = std.testing.allocator;
+    const R = bodyRejectReason;
+    try std.testing.expectEqualStrings("'messages' is a required field", R(a, "/v1/chat/completions", "{}").?);
+    try std.testing.expectEqualStrings("'messages' must be an array", R(a, "/v1/chat/completions", "{\"messages\":\"hi\"}").?);
+    try std.testing.expectEqualStrings("'prompt' is a required field", R(a, "/v1/completions", "{\"model\":\"m\"}").?);
+    try std.testing.expectEqualStrings("'messages' is required", R(a, "/v1/messages", "{\"max_tokens\":8}").?);
+    try std.testing.expectEqualStrings("Invalid JSON in request body", R(a, "/v1/chat/completions", "{nope").?);
+    try std.testing.expectEqualStrings("Request body must be a JSON object", R(a, "/v1/completions", "[1]").?);
+    // A well-formed body is the handler's to judge, and Ollama's promptless calls are its load handshake.
+    try std.testing.expect(R(a, "/v1/chat/completions", "{\"messages\":[]}") == null);
+    try std.testing.expect(R(a, "/v1/completions", "{\"prompt\":\"x\"}") == null);
+    try std.testing.expect(R(a, "/api/chat", "{}") == null);
+    try std.testing.expect(R(a, "/api/generate", "{}") == null);
+    try std.testing.expect(R(a, "/v1/responses", "{}") == null);
 }
 
 test "isStatusRoute: only /props reaches the shared release" {
