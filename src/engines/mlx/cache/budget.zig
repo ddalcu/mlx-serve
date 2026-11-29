@@ -58,6 +58,28 @@ pub fn reviseHotCacheBudgets(sch: *Scheduler, grow_only: bool) void {
     publishHotCacheResidency(sch);
 }
 
+/// A squeezed hot cache takes its room back from an idle media model: the media model reloads in seconds when next
+/// asked for, a module-state chat model with no room for its snapshot re-prefills the whole conversation every turn.
+/// Inference thread only, in the main pass before `hc`'s model prefills; the armed window revises the budgets.
+pub fn reclaimSqueezedCache(sch: *Scheduler, hc: *prefix_cache_mod.HotPrefixCache) void {
+    const victim = squeezedCacheVictim(sch, hc) orelse return;
+    log.info("[hot-cache] budget squeezed to {d} MB: unloading idle media model id={s}\n", .{ hc.max_kv_bytes >> 20, victim.id });
+    @import("../runtime/load_requests.zig").unloadEntry(sch, victim);
+    sch.budget_revise_sw = io_util.Stopwatch.init(sch.io);
+}
+
+/// The idle media model `reclaimSqueezedCache` unloads, marked `.evicting`; null while `hc` is not squeezed or no
+/// media model is idle. One unload per squeeze: a shortage from outside the server must not take every media model.
+fn squeezedCacheVictim(sch: *Scheduler, hc: *prefix_cache_mod.HotPrefixCache) ?*LoadedModel {
+    if (hc.squeezed_from == 0) return null;
+    sch.registry.mutex.lockUncancelable(sch.io);
+    defer sch.registry.mutex.unlock(sch.io);
+    const victim = sch.registry.pickLruMedia() orelse return null;
+    sch.registry.markEvictingLocked(victim);
+    hc.squeezed_from = 0;
+    return victim;
+}
+
 pub fn memoryPressureGauge() PressureGauge {
     return .{ .enabled = !env.present(.MLX_SERVE_PREFIX_CACHE_PRESSURE) or env.on(.MLX_SERVE_PREFIX_CACHE_PRESSURE) };
 }
@@ -498,6 +520,68 @@ test "hot-cache view: a revise that follows an unload raises a budget but never 
     hc.max_kv_bytes = 600 << 20;
     reviseHotCacheBudgets(&sch, false);
     try testing.expectEqual(@as(u64, 200 << 20), hc.max_kv_bytes);
+}
+
+test "a squeezed hot cache takes its room back from an idle media model, never a held one or a chat model" {
+    var reg = try ModelRegistry.init(testing.allocator, std.Io.Threaded.global_single_threaded.io(), null, 4, 0, null);
+    defer reg.deinit();
+    var cfg = model_mod.ModelConfig{};
+    cfg.model_type = "deepseek_v41";
+    const chat = try reg.registerStub("chat", "/m/chat", 64);
+    const other = try reg.registerStub("other", "/m/other", 64);
+    const music = try reg.registerStub("music", "/m/music", 64);
+    defer chat.config = null;
+    defer music.media_plugin = null;
+    chat.config = &cfg;
+    chat.prefix_cache = try testHotCache();
+    for ([_]*LoadedModel{ chat, other, music }) |e| e.state = .ready;
+    other.last_used_ns = 1; // the oldest: any-model LRU would take it
+    music.last_used_ns = 2;
+    music.media_plugin = @ptrFromInt(0x1000);
+    const hc = chat.prefix_cache.?;
+    var sch: Scheduler = undefined;
+    sch.registry = reg;
+    sch.io = reg.io;
+    sch.allocator = testing.allocator;
+    sch.current_model = null;
+    sch.hot_prefix_cache = hc;
+    sch.prefix_cache_mem_resolver = budget200Mb;
+    sch.prefix_cache_mem_bytes = 0;
+    sch.metrics = null;
+    sch.digest_mu = .init;
+    sch.hot_cache_digests = &.{};
+    sch.digest_residency = 0;
+    sch.resident_hot_cache_bytes = std.atomic.Value(u64).init(0);
+    sch.reclaimable_hot_cache_bytes = std.atomic.Value(u64).init(0);
+    sch.resident_live_kv_bytes = .init(0);
+    sch.queue_mu = .init;
+    sch.decoding = .empty;
+
+    try testing.expect(squeezedCacheVictim(&sch, hc) == null);
+    // A cut under a quarter is the free-memory reading's noise.
+    hc.max_kv_bytes = 210 << 20;
+    reviseHotCacheBudgets(&sch, false);
+    try testing.expect(squeezedCacheVictim(&sch, hc) == null);
+    hc.max_kv_bytes = 600 << 20;
+    reviseHotCacheBudgets(&sch, false);
+    music.refcount.store(1, .release);
+    try testing.expect(squeezedCacheVictim(&sch, hc) == null);
+    music.refcount.store(0, .release);
+    try testing.expectEqual(music, squeezedCacheVictim(&sch, hc).?);
+    try testing.expectEqual(@as(@TypeOf(music.state), .evicting), music.state);
+    // One unload per squeeze.
+    music.state = .ready;
+    try testing.expect(squeezedCacheVictim(&sch, hc) == null);
+    // A small rise does not end a squeeze; one back near the old budget does.
+    hc.max_kv_bytes = 600 << 20;
+    reviseHotCacheBudgets(&sch, false);
+    hc.max_kv_bytes = 190 << 20;
+    reviseHotCacheBudgets(&sch, true);
+    try testing.expectEqual(@as(u64, 600 << 20), hc.squeezed_from);
+    hc.squeezed_from = 240 << 20;
+    hc.max_kv_bytes = 100 << 20;
+    reviseHotCacheBudgets(&sch, true);
+    try testing.expect(squeezedCacheVictim(&sch, hc) == null);
 }
 
 test "module live residency is counted once per model and cannot be credited as evictable cache" {

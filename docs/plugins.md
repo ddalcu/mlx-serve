@@ -13,7 +13,8 @@ table and plug in at seams below it; their sections close this page. mlx-stream'
   and an `AGENTS.md` (what it owns, its rules, its known issues). The table's contract is `src/abi/plugin.zig`;
   `Caps` declares what the engine may assume (batching, MoE, the exactness contracts in `docs/known-issues.md`).
 - **Registration is a scan.** `build/plugins.zig` scans `src/plugins/*/plugin.zig` at configure time and writes the
-  git-ignored `src/plugins/registry.zig`. A folder starting with `_` is a template (`_template`, `_template_media`,
+  git-ignored `src/plugins/registry_full.zig` (every plugin) and `src/plugins/registry.zig` (under `-Dunits`, only
+  each `config.zig`, so a plugin edit never rebuilds the host). A folder starting with `_` is a template (`_template`, `_template_media`,
   `_template_quant`): compiled and tested, never registered. Copy one to start a family.
 - **Blocks come from the SDK.** `src/sdk/` holds the bases, blocks, quant formats, weight sources, spec heads and test
   harnesses a plugin builds on; a plugin never imports another plugin (shared code moves into the SDK).
@@ -115,7 +116,7 @@ The deeper the seam, the less of our stack the model gets for free. Use the shal
 | Media towers (`abi.MediaHooks`) | `prepare` (a decoded item, RGB8 frames or 16 kHz samples, as its processor lays it out), the tower, the item's placeholder run (text through the tokenizer callback) | decoding, the encoder cache, placeholder expansion, the splice, prefix-cache media keys | LFM3-VL (`src/plugins/lfm3/media.zig`) |
 | Speech output (`abi.SpeechHooks`, `Parsed.speech`) | a frame of codes from the trunk's last hidden row, a frame's input rows (`Forward.embeds`), a streaming codec | the text/speech/interleaved slot machine (`engines/mlx/generate/speech.zig`), sampling windows, `.audio` events, OpenAI `modalities`, `/v1/audio/speech` + transcriptions | LFM3-Audio, Omni (`src/plugins/lfm3/speech.zig`) |
 
-Deepest of all, an **engine plugin** (`--engine`, the kit's `_example_engine`) is a whole engine of its own behind
+Deepest of all, an **engine plugin** (`plugin new --engine`, the kit's `_example_engine`, [plugin-engine.md](plugin-engine.md)) is a whole engine of its own behind
 `abi/engine.zig`, the table ds4 (raw Metal), llama.cpp and the Neural Engine sit behind: it owns the weights, KV,
 batching, sampling and its GPU runtime, and never calls MLX (its MLX pin is not read). The host keeps HTTP and every API
 surface, the template, tool calls, reasoning and stops (unless the engine declares `owns_tokenizer` / `owns_template`),

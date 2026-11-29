@@ -13,21 +13,22 @@ allocated by every request's first layer (the engine clears MLX's cache at each 
 Not reported upstream.
 
 diff --git a/mlx/backend/metal/allocator.cpp b/mlx/backend/metal/allocator.cpp
-index ff12293..08d7484 100644
+index 80a3f72ba..0027c73c3 100644
 --- a/mlx/backend/metal/allocator.cpp
 +++ b/mlx/backend/metal/allocator.cpp
-@@ -8,7 +8,10 @@
+@@ -8,8 +8,11 @@
  #include <mach/vm_page_size.h>
  #include <unistd.h>
  #include <cassert>
 +#include <cstdio>
  #include <cstdlib>
 +#include <cstring>
+ #include <limits>
 +#include <unordered_set>
  
  namespace mlx::core {
  
-@@ -42,6 +45,44 @@ bool can_reuse_alien_buffer(void* ptr) {
+@@ -43,6 +46,44 @@ bool can_reuse_alien_buffer(void* ptr) {
  
  namespace metal {
  
@@ -72,7 +73,7 @@ index ff12293..08d7484 100644
  MetalAllocator::MetalAllocator(Device& d)
      : device_(d.mtl_device()),
        residency_sets_(d.residency_sets()),
-@@ -128,6 +169,30 @@ Buffer MetalAllocator::malloc(size_t size) {
+@@ -130,6 +171,30 @@ Buffer MetalAllocator::malloc(size_t size) {
    // Try the cache
    std::unique_lock lk(mutex_);
    MTL::Buffer* buf = buffer_cache_.reuse_from_cache(size);
@@ -101,21 +102,23 @@ index ff12293..08d7484 100644
 +    }
 +  }
    if (!buf) {
-     size_t mem_required = get_active_memory() + get_cache_memory() + size;
- 
-@@ -163,7 +228,10 @@ Buffer MetalAllocator::malloc(size_t size) {
+     auto cache_size = buffer_cache_.cache_size();
+     assert(active_memory_ <= std::numeric_limits<size_t>::max() - cache_size);
+@@ -170,8 +235,11 @@ Buffer MetalAllocator::malloc(size_t size) {
      }
    }
  
+-  assert(buf->length() <= std::numeric_limits<size_t>::max() - active_memory_);
 -  active_memory_ += buf->length();
 +  // A reserve buffer's bytes are active since the arming.
 +  if (!from_reserve) {
++    assert(buf->length() <= std::numeric_limits<size_t>::max() - active_memory_);
 +    active_memory_ += buf->length();
 +  }
    peak_memory_ = std::max(peak_memory_, active_memory_);
  
    // Maintain the cache below the requested limit
-@@ -195,6 +263,15 @@ void MetalAllocator::free(Buffer buffer) {
+@@ -203,6 +271,15 @@ void MetalAllocator::free(Buffer buffer) {
  #endif
  
    std::unique_lock lk(mutex_);
@@ -128,10 +131,10 @@ index ff12293..08d7484 100644
 +    }
 +    return;
 +  }
+   assert(buf->length() <= active_memory_);
    active_memory_ -= buf->length();
-   if (get_cache_memory() < max_pool_size_) {
-     buffer_cache_.recycle_to_cache(buf);
-@@ -209,6 +286,102 @@ void MetalAllocator::free(Buffer buffer) {
+   if (buffer_cache_.cache_size() < max_pool_size_) {
+@@ -218,6 +295,102 @@ void MetalAllocator::free(Buffer buffer) {
    }
  }
  
@@ -232,9 +235,9 @@ index ff12293..08d7484 100644
 +}
 +
  size_t MetalAllocator::size(Buffer buffer) const {
-   return static_cast<MTL::Buffer*>(buffer.ptr())->length();
- }
-@@ -286,3 +459,27 @@ void clear_cache() {
+   if (const auto* p = buffer.ptr(); p) {
+     return static_cast<const MTL::Buffer*>(p)->length();
+@@ -308,3 +481,27 @@ void clear_cache() {
  }
  
  } // namespace mlx::core
@@ -263,10 +266,10 @@ index ff12293..08d7484 100644
 +  mlx::core::metal::allocator().wide_plant(alias != 0);
 +}
 diff --git a/mlx/backend/metal/allocator.h b/mlx/backend/metal/allocator.h
-index 8859513..4bfb525 100644
+index 251d67a2e..e0e4d8572 100644
 --- a/mlx/backend/metal/allocator.h
 +++ b/mlx/backend/metal/allocator.h
-@@ -41,6 +41,10 @@ class MetalAllocator : public allocator::Allocator {
+@@ -48,6 +48,10 @@ class MetalAllocator : public allocator::Allocator {
    size_t get_memory_limit();
    size_t set_wired_limit(size_t limit);
    void clear_cache();

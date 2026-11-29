@@ -2666,13 +2666,13 @@ test "exl3 512-row prefill: decode-to-f16 gather_mm vs rows kernel" {
         const no_idx = mlx.mlx_array{ .ctx = null };
         var qmm = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(qmm);
-        try mlx.check(mlx.mlx_gather_qmm(&qmm, xrep, wq, wsc, wbi, no_idx, sorted, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", true, s));
+        try mlx.check(mlx.mlx_gather_qmm(&qmm, xrep, wq, wsc, wbi, no_idx, sorted, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", .{ .ctx = null }, true, s));
         try mlx.check(mlx.mlx_array_eval(qmm));
         var t_q = io_util.Stopwatch.init(t.io);
         it = 0;
         while (it < 8) : (it += 1) {
             var qmm2 = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_gather_qmm(&qmm2, xrep, wq, wsc, wbi, no_idx, sorted, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", true, s));
+            try mlx.check(mlx.mlx_gather_qmm(&qmm2, xrep, wq, wsc, wbi, no_idx, sorted, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", .{ .ctx = null }, true, s));
             try mlx.check(mlx.mlx_array_eval(qmm2));
             _ = mlx.mlx_array_free(qmm2);
         }
@@ -2791,13 +2791,13 @@ test "exl3 512-row production-shape sorted gemm vs affine gather_qmm" {
         const no_idx = mlx.mlx_array{ .ctx = null };
         var q0 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(q0);
-        try mlx.check(mlx.mlx_gather_qmm(&q0, xrep, wq, wsc, wbi, no_idx, sorted, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", true, s));
+        try mlx.check(mlx.mlx_gather_qmm(&q0, xrep, wq, wsc, wbi, no_idx, sorted, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", .{ .ctx = null }, true, s));
         try mlx.check(mlx.mlx_array_eval(q0));
         var t_q = io_util.Stopwatch.init(t.io);
         it = 0;
         while (it < 3) : (it += 1) {
             var q = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_gather_qmm(&q, xrep, wq, wsc, wbi, no_idx, sorted, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", true, s));
+            try mlx.check(mlx.mlx_gather_qmm(&q, xrep, wq, wsc, wbi, no_idx, sorted, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", .{ .ctx = null }, true, s));
             try mlx.check(mlx.mlx_array_eval(q));
             _ = mlx.mlx_array_free(q);
         }
@@ -4737,21 +4737,21 @@ test "exl3 512-row E=512 topk=10 layer within 2x affine" {
     const no_idx = mlx.mlx_array{ .ctx = null };
     var q0 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(q0);
-    try mlx.check(mlx.mlx_gather_qmm(&q0, xrep, wqg, wscg, wbig, no_idx, sorted, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", true, s));
+    try mlx.check(mlx.mlx_gather_qmm(&q0, xrep, wqg, wscg, wbig, no_idx, sorted, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", .{ .ctx = null }, true, s));
     try mlx.check(mlx.mlx_array_eval(q0));
     var t_q = io_util.Stopwatch.init(t.io);
     it = 0;
     while (it < 3) : (it += 1) {
         var qg = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_gather_qmm(&qg, xrep, wqg, wscg, wbig, no_idx, sorted, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", true, s));
+        try mlx.check(mlx.mlx_gather_qmm(&qg, xrep, wqg, wscg, wbig, no_idx, sorted, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", .{ .ctx = null }, true, s));
         try mlx.check(mlx.mlx_array_eval(qg));
         _ = mlx.mlx_array_free(qg);
         var qu = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_gather_qmm(&qu, xrep, wqg, wscg, wbig, no_idx, sorted, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", true, s));
+        try mlx.check(mlx.mlx_gather_qmm(&qu, xrep, wqg, wscg, wbig, no_idx, sorted, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", .{ .ctx = null }, true, s));
         try mlx.check(mlx.mlx_array_eval(qu));
         _ = mlx.mlx_array_free(qu);
         var qd = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_gather_qmm(&qd, xdi, wqd, wscd, wbid, no_idx, sorted, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", true, s));
+        try mlx.check(mlx.mlx_gather_qmm(&qd, xdi, wqd, wscd, wbid, no_idx, sorted, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", .{ .ctx = null }, true, s));
         try mlx.check(mlx.mlx_array_eval(qd));
         _ = mlx.mlx_array_free(qd);
     }

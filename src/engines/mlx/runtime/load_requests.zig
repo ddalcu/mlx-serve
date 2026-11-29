@@ -191,7 +191,15 @@ fn finishLoadRequest(sch: *Scheduler, req: *LoadRequest, err_name: ?[]const u8) 
 /// accounting. The conn thread already marked the entry `.evicting` and
 /// drained its refcount in `unloadModel`.
 pub fn runUnloadRequest(sch: *Scheduler, req: *UnloadRequest) void {
-    const entry = req.entry;
+    unloadEntry(sch, req.entry);
+    req.done_mu.lockUncancelable(sch.io);
+    req.done = true;
+    req.done_cond.broadcast(sch.io);
+    req.done_mu.unlock(sch.io);
+}
+
+/// `runUnloadRequest`'s work, for an entry already `.evicting` with no holder. Inference thread only.
+pub fn unloadEntry(sch: *Scheduler, entry: *LoadedModel) void {
     const bytes = entry.bytes_resident; // unloadResident zeroes it
     log.info("[registry] unloading model id={s} ({d:.2} GB resident)\n", .{
         entry.id,
@@ -226,11 +234,6 @@ pub fn runUnloadRequest(sch: *Scheduler, req: *UnloadRequest) void {
     // freed model's headroom in place is exactly the per-transient-commit
     // configuration the policy exists to avoid.
     logWiredPolicy(mlx.applyWiredPolicy());
-
-    req.done_mu.lockUncancelable(sch.io);
-    req.done = true;
-    req.done_cond.broadcast(sch.io);
-    req.done_mu.unlock(sch.io);
 }
 
 test "a load refused for memory or an absent worker Mac is retried by the next request; a broken pack stays failed" {

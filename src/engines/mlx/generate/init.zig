@@ -37,6 +37,7 @@ const decodeShareCapped = @import("prefill_chunk.zig").decodeShareCapped;
 const dsparkArmFor = @import("../spec/dspark.zig").dsparkArmFor;
 const dsparkEnabled = @import("../spec/dspark.zig").dsparkEnabled;
 const dsparkPinRows = @import("../spec/dspark.zig").dsparkPinRows;
+const dsparkPolicy = @import("../spec/dspark.zig").dsparkPolicy;
 const effectiveMtpHistoryWindow = @import("prefill_chunk.zig").effectiveMtpHistoryWindow;
 const effectivePrefillChunk = @import("prefill_chunk.zig").effectivePrefillChunk;
 const effectiveSsmCheckpointStride = @import("prefill_chunk.zig").effectiveSsmCheckpointStride;
@@ -1062,7 +1063,7 @@ pub fn initWithOptions(
             // A streamed EXL3 bank verifies the whole block on a greedy request: its verify costs about a plain tick.
             // `dspark.test_pin_rows` (a test hook) pins every round at N rows. A plugin's drafter runs the rounds its
             // load's ladder prices; a load not timed yet decodes plainly.
-            .dspark_pol = if (!dspark_active) null else if (intree.dsv41(xfm)) |dm| .{ .calib = .{ .head = true }, .pin_rows = dsparkPinRows(!dspark_stochastic and dm.cfg.dsv41_exl3_bank), .p2 = if (env.onUnlessZero(.MLX_SERVE_DSPARK_POLICY2)) .{ .modeled = env.onUnlessZero(.MLX_SERVE_DSPARK_POLICY2_MODELED) } else null } else if (plugin_driver.nativeDrafter(xfm) != null) .{
+            .dspark_pol = if (!dspark_active) null else if (intree.dsv41(xfm)) |dm| dsparkPolicy(xfm.dspark_plain, dsparkPinRows(!dspark_stochastic and dm.cfg.dsv41_exl3_bank), if (env.onUnlessZero(.MLX_SERVE_DSPARK_POLICY2)) .{ .modeled = env.onUnlessZero(.MLX_SERVE_DSPARK_POLICY2_MODELED) } else null) else if (plugin_driver.nativeDrafter(xfm) != null) .{
                 .rounds = if (xfm.plugin.?.ladder) |l| .{ .ladder = l, .acc = .{ .prior = if (dspark_stochastic) spec_rounds.Acceptance.SAMPLED else spec_rounds.Acceptance.GREEDY } } else null,
             } else null,
             .drafter = if (drafter_active) options.drafter else null,

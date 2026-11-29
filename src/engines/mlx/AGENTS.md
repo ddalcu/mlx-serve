@@ -42,6 +42,9 @@ Memory bills + admission:
 - **Siblings are billed against un-allocated promises and the plan leaves the OS an eighth of RAM** (`PromiseLedger`, 2 GB `SIBLING_MARGIN_BYTES`; `osReserveBytes` 2..8 GB, `--os-reserve-gib 0` / app toggle).
 - **A long prefill EVICTS the hot cache to be admitted, on the inference thread** (#353, `evictLruToAdmit`); refusals by NAME (`PrefillDoesNotFit` → 400); warm prompts bill via `WarmPrefix`; ONE `[admission]` line.
 - **A prompt that does not fit UNLOADS idle resident models before it is refused** (`fitAfterUnloadingIdle`, LRU, never its own model): an image model idle beside GLM-5.3 held the memory an agent turn needed, and the 400 ended the agent's session. A load refused for memory does the same and retries (`loadAfterUnloadingIdle`): a plugin sizes its own caches from what is free, past the gate.
+- **A hot cache a revise cut by over a quarter unloads ONE idle media model before its model's next prefill**
+  (`reclaimSqueezedCache`, `squeezed_from`); a media job that grew active memory re-checks the budgets, since a media
+  model's weights land at its first job, after its load's re-check. Idle ACE-Step held DeepSeek-V4.1's budget at 0.
 - **A multi-chunk prompt RESERVES its KV up front** (`reservedPrefillTokens`: a grow copies the cache); qwen4_exp past 32k pre-buys generation headroom (`KVCache.reservedTokens`); `max_tokens` clamped FIRST. A decode-billed bill that sets `reserves_request` (streamed Ling) reserves its whole request to the context, and its decode bill prices that KV once.
 - **Long-context mechanisms of #363 gate on ONE predicate** (`ModelConfig.longCtxGated()`, qwen4_exp).
 - **Gates, preflight and COMMIT read ONE estimator** (#126, `estimatePeakResidentBytes` → `gateEstimateBytes`); a refusal quotes the number it COMPARED (`loadRequirementBytes`); staged bills are per-STAGE and a residency bill is a PLAN (`stagedPeakBytes`, `ltxPeakBytes`).
@@ -200,10 +203,13 @@ Sampling:
 - **Every decoding row runs `loopGuardTick` before its step** (the loop cut, `thinkBoundTick`, `toolForceTick`): the serial step, the MTP and DSpark group rounds and the batched tick's split loop, where a row whose guard spent the tick sits the group out. A crowded MTP group's rows (`mtp_plain_tick`) run it before they join the plain tick; a guard failure fails that row alone (`guardSpentTick`). Guards: `test_batched_tick_guards.sh`, decode.zig's two per-tick guard tests.
 
 Kernels + numerics:
+- **A kernel change is checked beyond its speed** (root AGENTS.md lists the loads it is timed at): with speculation off and
+  each drafter the model serves (MTP head, DFlash, DSpark); a parity proof against the old path (greedy text drifts at near
+  ties, so a text diff is not one); the admission bill and peak (the 8 GB iPhone target); CUDA still builds (Metal-only falls back).
 - **A Metal tensor over a whole matrix indexes in `int`**: past 2^31 elements its stores wrap into other memory (w8a8's
   GEMM washed out frames of H3's long clips, differently every run). Base each tile's tensor at its own rows with a
   64-bit offset. Guard: `w8a8 GEMM stores an output past 2^31 elements where it belongs`.
-- **A weight tiled in place is read ONLY through `lane_qmm`** (`tileInPlace` at DFlash bind; `PREFILL` past 128 rows gives MLX's qmm bits): MLX would misread its buffer. The caller passes bits and group size, since 8-bit g32 has 4-bit g64's shapes.
+- **A weight tiled in place is read ONLY through `lane_qmm`** (`tileInPlace` at DFlash bind; `PREFILL` past 128 rows gives MLX's qmm bits, or int8's under `int8_prefill`): MLX would misread its buffer. The caller passes bits and group size, since 8-bit g32 has 4-bit g64's shapes.
 - **Slice-born weights into gather_qmm/quantized_matmul are `mlx_contiguous`-materialized at load**. mlx `Copy`/`contiguous` are VIEW ops: a slice outliving its parent goes through `materializedOwnedCopy` + eval; a raw data-pointer read PROVES row-major contiguity. A view-materializing helper owns the view (`sliceContig`).
 - **`mx.quantize` packs DENSELY** (element i at bit `i*bits`, straddling words at 3/5/6 bits, #305): every hand-rolled unpack is tested at EVERY shipped width. Fused MoE kernels take 3-bit as a BYTE TRIPLE (`mlxserve_qpack`).
 - **A fast path keyed on one pack's quant layout is SILENT on another's** (oMLX Flash Next oQ4e ran half speed, no error): tiny dense-only tensors dequantize at load (`dequantizeSmall`), kernels unpack every affine width, config caches key per width, gates are measured per shape. New pack layout ⇒ `tests/qwen4_engagement.sh` first.

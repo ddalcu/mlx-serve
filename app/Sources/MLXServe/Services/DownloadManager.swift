@@ -369,9 +369,10 @@ class DownloadManager: ObservableObject {
         case "minimax_h3", "minimax_h3_image": return "transformer.safetensors"
         case "minimax_music3": return "vocoder.safetensors"
         case "yue2": return "vae.safetensors"
+        case "heartmula": return "codec.safetensors"
         case "acestep": return "text_encoder/model.safetensors"
         case "stable_audio3": return "t5gemma-b-b-ul2/model.safetensors"
-        case "moss_image": return "vae/diffusion_pytorch_model.safetensors"
+        case "moss_image", "bailingmm_moe_v2_lite": return "vae/diffusion_pytorch_model.safetensors"
         case "trellis2": return "microsoft/TRELLIS-image-large/ckpts/ss_dec_conv3d_16l8_fp16.safetensors"
         case "pixal3d": return "ckpts/tex_dec_next_dc_f16c32_fp16.safetensors"
         case "idol": return "vae/model.safetensors"
@@ -2573,10 +2574,15 @@ class DownloadManager: ObservableObject {
     /// huggingface.co. The Zig CLI's rule (`sdk/util/hub.zig`): a value that is not an http(s) URL with a host is
     /// ignored, because the token rides every request to it.
     nonisolated static func hubBase(environment: [String: String] = LoginShellEnv.huggingFaceEnvironment()) -> String {
-        var raw = (environment["HF_ENDPOINT"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        validHub(environment["HF_ENDPOINT"] ?? "") ?? defaultHub
+    }
+
+    /// `raw` as a hub base (trimmed, no trailing slash) when it is an http(s) URL with a host, else nil.
+    nonisolated static func validHub(_ raw: String) -> String? {
+        var raw = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         while raw.hasSuffix("/") { raw.removeLast() }
         guard let url = URL(string: raw), let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
-              let host = url.host, !host.isEmpty else { return defaultHub }
+              let host = url.host, !host.isEmpty else { return nil }
         return raw
     }
 

@@ -5,9 +5,8 @@ on integrated GPUs and keeps them for decode.
 
 Retires when MLX's CUDA graphs run prefill at standalone kernel speed on GB10 (the measurements
 are in mlx-serve's docs/CUDA.md). Not reported upstream yet.
-
 diff --git a/mlx/backend/cuda/device.cpp b/mlx/backend/cuda/device.cpp
-index 6e40b3403..798dd83b1 100644
+index b8fbde9be..642f7dabe 100644
 --- a/mlx/backend/cuda/device.cpp
 +++ b/mlx/backend/cuda/device.cpp
 @@ -7,6 +7,7 @@
@@ -18,7 +17,7 @@ index 6e40b3403..798dd83b1 100644
  #include <future>
  #include <unordered_set>
  
-@@ -14,9 +15,13 @@ namespace mlx::core::cu {
+@@ -17,9 +18,13 @@ void* get_noop_kernel_ptr();
  
  namespace {
  
@@ -34,7 +33,7 @@ index 6e40b3403..798dd83b1 100644
  }
  
  const char* save_cuda_graphs_dot_file() {
-@@ -632,4 +637,21 @@ std::unordered_map<int, CommandEncoder>& get_global_command_encoders() {
+@@ -688,4 +693,21 @@ std::unordered_map<int, CommandEncoder>& get_global_command_encoders() {
    return *encoders;
  }
  

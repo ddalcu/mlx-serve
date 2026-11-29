@@ -173,7 +173,14 @@ pub const Link = struct {
             log.err("[dist] JACCL init failed: {s}\n", .{mlx.takeError(&eb) orelse "unknown"});
             return error.RdmaInitFailed;
         };
-        var link: Link = .{ .group = g, .rank = @intCast(mlx.mlx_distributed_group_rank(g)), .size = @intCast(mlx.mlx_distributed_group_size(g)) };
+        var rank: c_int = 0;
+        var size: c_int = 0;
+        if (mlx.mlx_distributed_group_get_rank(&rank, g) != 0 or mlx.mlx_distributed_group_get_size(&size, g) != 0) {
+            var eb: [512]u8 = undefined;
+            log.err("[dist] JACCL rank/size failed: {s}\n", .{mlx.takeError(&eb) orelse "unknown"});
+            return error.RdmaInitFailed;
+        }
+        var link: Link = .{ .group = g, .rank = @intCast(rank), .size = @intCast(size) };
         if (link.rank != cfg.rank or link.size != cfg.size) return error.RdmaGroupMismatch;
         if (link.rank != 0) {
             // A worker started while rank 0 was down failed its first dial, and JACCL's own retries then met rank 0:

@@ -1,6 +1,6 @@
 //! The qmm area's kernel contract: the row-exact affine matvecs (rowqmv: the plain and relu2 rows, the routed experts'
 //! two passes, the dense router), the 2-bit Prism GEMVs (qmv2's one-row, multi-row and MMA kernels, NAX2's narrow
-//! tile, the int8-activation prefill), the MXFP8 GEMV, simd_qmm's five kernels and lane_qmm's three. Shapes: rows are
+//! tile, the int8-activation prefill), the MXFP8 GEMV, simd_qmm's five kernels and lane_qmm's three plus its int8 prefill and quantizer. Shapes: rows are
 //! input rows (routed experts: token rows, TOPK pairs each), n output columns, k the reduction. The weights are
 //! host-built in MLX's packed layout (`host.quantize`); N is cut below the served models' widest projections where
 //! the float64 reference would not fit a Debug test, K is always a served width.
@@ -1294,6 +1294,331 @@ const Lane = struct {
     }
 };
 
+// ── lane_qmm's int8 prefill: MLX's int8 affine qmm over a tiled 4-, 6- or 8-bit weight ──
+
+/// `Ws` (2 x 64 x 80 int8) and the staged scales and biases (2 x 2 x 64 bf16).
+fn laneInt8Launch(comptime bits: u32) metal.Launch {
+    return .{ .name = std.fmt.comptimePrint("msv_lane_qmm_int8_b{d}", .{bits}), .inputs = &.{ "XQ", "XS", "W", "ST", "BT", "mdims" }, .outputs = &.{"Y"}, .source = laneSource(lane_qmm.INT8, bits, true), .header = lane_qmm.HEADER, .tg_bytes = 2 * 64 * 80 + 4 * 64 * 2, .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 17 };
+}
+
+fn laneQuantLaunch(comptime bits: u32) metal.Launch {
+    return .{ .name = std.fmt.comptimePrint("msv_lane_qmm_quant_b{d}", .{bits}), .inputs = &.{"X"}, .outputs = &.{ "XQ", "XS" }, .source = laneSource(lane_qmm.INT8_QUANT, bits, true), .header = lane_qmm.QUANT_HEADER, .tg_bytes = 0, .m1 = 1024, .m2 = 1024, .min_gen = 17 };
+}
+
+var lane_int8_launches = [_]metal.Launch{ laneInt8Launch(4), laneInt8Launch(6), laneInt8Launch(8) };
+var lane_quant_launches = [_]metal.Launch{ laneQuantLaunch(4), laneQuantLaunch(8) };
+
+/// The quantized rows: the prompt's, padded to the int8 prefill's 64-row tiles.
+fn l8Pad(rows: usize) usize {
+    return (rows + 63) / 64 * 64;
+}
+
+/// Where value p of an 8-block of x sits in the int8 codes (`lane_qmm_int8_quant`): 4-bit weights put the even
+/// values first, the rest keep their order.
+fn l8Slot(bits: u32, p: usize) usize {
+    return if (bits == 4) (p % 2) * 4 + p / 2 else p;
+}
+
+/// The int8 prefill's matmul (LOSSY: the loss is the quantizer's): int8 activation codes against the tiled
+/// codes as q - 2^(bits-1) on the tensor unit (exact int32 group products C), then per group, in f32,
+/// sx s C + sum(x) (b + 2^(bits-1) s). A shape's rows are the prompt's (the wrapper's prefill: past 128); the codes,
+/// their group scales `as` and sums `xsum` are inputs (the quantizer's outputs), the codes at the quantizer's K
+/// order, `xsum` the f32 product as x rs. Non-finite values go in `as`.
+const LaneInt8 = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch,
+    bits: u32,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    w: Affine = undefined,
+    xq: []f64 = &.{},
+    as: []f64 = &.{},
+    xsum: []f64 = &.{},
+    args: [6]mlx.mlx_array = undefined,
+
+    fn init(a: std.mem.Allocator, launch: *const metal.Launch, bits: u32) LaneInt8 {
+        return .{ .rig = metal.Rig.init(a), .launch = launch, .bits = bits, .arena = .init(a) };
+    }
+
+    pub fn deinit(self: *LaneInt8) void {
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    fn nt(self: *const LaneInt8, shape: Shape) usize {
+        return if (self.bits == 4 and shape.n % 64 == 0) 64 else 32;
+    }
+
+    /// The wrapper launches it past 128 rows only; it serves any count (gates 1, 2 and 4 take a few rows).
+    pub fn geometry(self: *const LaneInt8, shape: Shape) ?metal.Geometry {
+        if (shape.rows == 0 or shape.n % 64 != 0 or shape.k % 128 != 0) return null;
+        var g = metal.Geometry{ .grid = .{ cInt(shape.n / 64 * 128), cInt(l8Pad(shape.rows) / 64), 1 }, .tg = .{ 128, 1, 1 } };
+        g.out(&.{ cInt(shape.rows), cInt(shape.n) }, .bfloat16);
+        g.int("TMR", 64);
+        g.int("BM", 64);
+        g.int("K", shape.k);
+        g.int("N", shape.n);
+        g.int("GS", 64);
+        g.int("SK", 1);
+        g.int("NTOT", shape.n);
+        g.int("R0", 0);
+        g.int("NT", self.nt(shape));
+        g.flag("ALIGNED_N", true);
+        return g;
+    }
+
+    pub fn prepare(self: *LaneInt8, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const m = l8Pad(shape.rows);
+        const k = shape.k;
+        const kg = k / 64;
+        const n = shape.n;
+        self.w = try fillAffine(a, rng, if (fill == .nonfinite) .random else fill, 1, n, k, self.bits, 64, .bfloat16, false, false);
+        const f = self.w;
+        self.xq = try host.ints(a, rng, m * k, -127, 127);
+        self.as = try host.uniform(a, rng, m * kg, 1e-3, 1e-2, .float32);
+        if (fill == .stress) {
+            // The codes are q - 2^(bits-1): at most 2^(bits-1) in size; an activation code at most 127 (odd).
+            stressX(self.xq, m, k, @min(127, stressA(k, @as(u32, 1) << @intCast(self.bits - 1))));
+            @memset(self.as, 1);
+        }
+        if (fill == .nonfinite) host.plant(self.as, m, kg);
+        self.xsum = try a.alloc(f64, m * kg);
+        for (0..m) |r| for (0..kg) |g| {
+            self.xsum[r * kg + g] = spec.roundTo(.f32, self.as[r * kg + g] * host.sum(self.xq[r * k + g * 64 ..][0..64]));
+        };
+        const stored = try a.alloc(f64, m * k);
+        for (0..m * k / 8) |b| for (0..8) |p| {
+            stored[b * 8 + l8Slot(self.bits, p)] = self.xq[b * 8 + p];
+        };
+        const xs = try a.alloc(f64, m * 2 * kg);
+        for (0..m) |r| {
+            @memcpy(xs[r * 2 * kg ..][0..kg], self.as[r * kg ..][0..kg]);
+            @memcpy(xs[r * 2 * kg + kg ..][0..kg], self.xsum[r * kg ..][0..kg]);
+        }
+        // tileInPlace's order: column tiles of nt, each group one block; (s, b) pairs group-major, halved.
+        const kw = k * self.bits / 32;
+        const wpg = 2 * self.bits;
+        const t = self.nt(shape);
+        const tiled = try a.alloc(f64, n * kw);
+        for (0..n) |j| for (0..kg) |g| for (0..wpg) |i| {
+            tiled[(((j / t) * kg + g) * t + j % t) * wpg + i] = f.q.words[j * kw + g * wpg + i];
+        };
+        const sbt = try a.alloc(f64, kg * n * 2);
+        for (0..kg) |g| for (0..n) |j| {
+            sbt[(g * n + j) * 2] = f.q.scales[j * kg + g];
+            sbt[(g * n + j) * 2 + 1] = f.q.biases[j * kg + g];
+        };
+        const half = kg / 2 * n * 2;
+        self.rig.reset();
+        self.args = .{
+            try self.rig.input(.int8, &.{ cInt(m), cInt(k) }, stored),
+            try self.rig.input(.float32, &.{ cInt(m), cInt(2 * kg) }, xs),
+            try self.rig.input(.uint32, &.{ cInt(n), cInt(kw) }, tiled),
+            try self.rig.input(.bfloat16, &.{ cInt(n), cInt(kg) }, sbt[0..half]),
+            try self.rig.input(.bfloat16, &.{ cInt(n), cInt(kg) }, sbt[half..]),
+            try self.rig.input(.int32, &.{1}, &.{@floatFromInt(shape.rows)}),
+        };
+        return true;
+    }
+
+    pub fn run(self: *LaneInt8) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const LaneInt8) usize {
+        return self.shape.rows * self.shape.n;
+    }
+
+    /// Output (r, j): its two terms a group in the kernel's order, or float64 with the allowance.
+    fn outputs(self: *const LaneInt8, want: []f64, mag: ?[]f64, acc: ?spec.Accum, order: spec.Order) !void {
+        const sh = self.shape;
+        const k = sh.k;
+        const kg = k / 64;
+        const off: f64 = @floatFromInt(@as(u32, 1) << @intCast(self.bits - 1));
+        const terms = try self.rig.a.alloc(f64, 2 * kg);
+        defer self.rig.a.free(terms);
+        for (0..sh.rows) |r| for (0..sh.n) |j| {
+            var size: f64 = 0;
+            for (0..kg) |g| {
+                var c: f64 = 0;
+                for (g * 64..(g + 1) * 64) |i| c += self.xq[r * k + i] * (@as(f64, @floatFromInt(self.w.codes[j * k + i])) - off);
+                const s = self.w.q.scales[j * kg + g];
+                const b = self.w.q.biases[j * kg + g];
+                const as = self.as[r * kg + g];
+                const xsum = self.xsum[r * kg + g];
+                terms[2 * g] = c * as * s;
+                terms[2 * g + 1] = xsum * (b + off * s);
+                size += @abs(c * as * s) + @abs(xsum) * (@abs(b) + off * @abs(s));
+            }
+            const i = r * sh.n + j;
+            want[i] = if (acc) |ac| spec.sumIn(ac, order, terms) else host.sum(terms);
+            if (mag) |m| m[i] = host.allowance(sumErr(2 * kg, size));
+        };
+    }
+
+    pub fn reference(self: *const LaneInt8, want: []f64, mag: []f64) !void {
+        try self.outputs(want, mag, null, .sequential);
+    }
+
+    pub fn simulate(self: *const LaneInt8, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+        try self.outputs(out, null, acc, order);
+    }
+
+    /// The shipped route from a bf16 activation: its quantizer's outputs into the declared launch, against
+    /// `tiledQmm` on the same activation with the int8 prefill on.
+    fn chainedAndShipped(self: *LaneInt8) !struct { ours: []u8, theirs: []const u8 } {
+        const s = self.rig.stream();
+        const sh = self.shape;
+        const k = cInt(sh.k);
+        const kg = sh.k / 64;
+        var prng = std.Random.DefaultPrng.init(11);
+        const xv = try host.uniform(self.rig.a, prng.random(), sh.rows * sh.k, -2, 2, .bfloat16);
+        defer self.rig.a.free(xv);
+        const x = try self.rig.input(.bfloat16, &.{ cInt(sh.rows), k }, xv);
+        const q = try lane_qmm.int8QuantizeRows(x, k, cInt(self.bits), s);
+        defer for (q) |h| {
+            _ = mlx.mlx_array_free(h);
+        };
+        var args = self.args;
+        args[0] = q[0];
+        args[1] = q[1];
+        try self.rig.launch(self.launch, self.geometry(sh).?, &args);
+        const ours = try self.rig.a.dupe(u8, self.rig.outputBytes());
+        errdefer self.rig.a.free(ours);
+        const kw = sh.k * self.bits / 32;
+        const u = [3]mlx.mlx_array{
+            try self.rig.input(.uint32, &.{ cInt(sh.n), cInt(kw) }, self.w.q.words),
+            try self.rig.input(.bfloat16, &.{ cInt(sh.n), cInt(kg) }, self.w.q.scales),
+            try self.rig.input(.bfloat16, &.{ cInt(sh.n), cInt(kg) }, self.w.q.biases),
+        };
+        const owner: usize = 0x18e8;
+        defer lane_qmm.release(owner);
+        lane_qmm.setInt8Prefill(owner, true);
+        if (try lane_qmm.tileInPlace(owner, u[0], u[1], u[2], self.bits, 64, &.{}, s) == 0) return error.Declined;
+        const got = (try lane_qmm.tiledQmm(x, u[0], s)) orelse return error.Declined;
+        defer _ = mlx.mlx_array_free(got);
+        return .{ .ours = ours, .theirs = try self.rig.bytesOf(&.{got}) };
+    }
+};
+
+fn l8Codes(s: Shape) usize {
+    return l8Pad(s.rows) * s.k;
+}
+
+fn l8Scales(s: Shape) usize {
+    return l8Pad(s.rows) * 2 * (s.k / 64);
+}
+
+/// `lane_qmm_int8_quant` (MLX's `affine_quantize_rows`): bf16 rows in 64-groups to int8 codes at its K order, then per
+/// row the f32 group scales and the f32 sums of the dequantized values; rows past the input's, to the 64-row padding,
+/// as zeros. `bits` picks the K order (4-bit: even values of each 8 first).
+const LaneQuant = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch,
+    bits: u32,
+    shape: Shape = undefined,
+    x: []f64 = &.{},
+    args: [1]mlx.mlx_array = undefined,
+
+    fn init(a: std.mem.Allocator, launch: *const metal.Launch, bits: u32) LaneQuant {
+        return .{ .rig = metal.Rig.init(a), .launch = launch, .bits = bits };
+    }
+
+    pub fn deinit(self: *LaneQuant) void {
+        const a = self.rig.a;
+        self.rig.deinit();
+        a.free(self.x);
+    }
+
+    pub fn geometry(_: *const LaneQuant, shape: Shape) ?metal.Geometry {
+        if (shape.rows == 0 or shape.k == 0 or shape.k % 64 != 0) return null;
+        const m = cInt(l8Pad(shape.rows));
+        const tx = (shape.k / 8 + 31) / 32 * 32;
+        var g = metal.Geometry{ .grid = .{ cInt(tx), m, 1 }, .tg = .{ cInt(@min(tx, 256)), 1, 1 } };
+        g.out(&.{ m, cInt(shape.k) }, .int8);
+        g.out(&.{ m, cInt(2 * (shape.k / 64)) }, .float32);
+        g.int("TMR", 0);
+        g.int("BM", 0);
+        g.int("K", shape.k);
+        g.int("N", 0);
+        g.int("GS", 64);
+        g.int("SK", 1);
+        g.int("NTOT", 0);
+        g.int("R0", 0);
+        g.int("NT", 0);
+        g.flag("ALIGNED_N", true);
+        return g;
+    }
+
+    pub fn prepare(self: *LaneQuant, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        const a = self.rig.a;
+        self.shape = shape;
+        a.free(self.x);
+        var prng = std.Random.DefaultPrng.init(seed);
+        self.x = try host.uniform(a, prng.random(), shape.rows * shape.k, -4, 4, .bfloat16);
+        if (fill == .nonfinite) host.plant(self.x, shape.rows, shape.k);
+        self.rig.reset();
+        self.args[0] = try self.rig.input(.bfloat16, &.{ cInt(shape.rows), cInt(shape.k) }, self.x);
+        return true;
+    }
+
+    pub fn run(self: *LaneQuant) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const LaneQuant) usize {
+        return l8Codes(self.shape) + l8Scales(self.shape);
+    }
+
+    /// Per 64-group of a row, in f32 as the kernel computes them: amax, inv = 127 / amax (0 for an all-zero group),
+    /// each code rint(v inv) at the kernel's K order, the scale amax / 127 and the sum scale x (the codes' sum).
+    /// A NaN in a group makes its scale, codes and sum NaN.
+    pub fn reference(self: *const LaneQuant, want: []f64, mag: []f64) !void {
+        @memset(mag, 0);
+        const sh = self.shape;
+        const k = sh.k;
+        const kg = k / 64;
+        const codes = want[0..l8Codes(sh)];
+        const xs = want[codes.len..][0..l8Scales(sh)];
+        const nan = std.math.nan(f64);
+        for (0..l8Pad(sh.rows)) |r| for (0..kg) |g| {
+            var amax: f32 = 0;
+            var has_nan = false;
+            for (0..64) |p| {
+                const v: f64 = if (r < sh.rows) self.x[r * k + g * 64 + p] else 0;
+                if (std.math.isNan(v)) has_nan = true else amax = @max(amax, @abs(@as(f32, @floatCast(v))));
+            }
+            const inv: f32 = if (amax > 0) 127.0 / amax else 0;
+            var qsum: f64 = 0;
+            for (0..64) |p| {
+                const v: f64 = if (r < sh.rows) self.x[r * k + g * 64 + p] else 0;
+                const t = @as(f32, @floatCast(v)) * inv;
+                const q: f64 = if (has_nan or std.math.isNan(t)) nan else rintEven(t);
+                codes[r * k + g * 64 + (p / 8) * 8 + l8Slot(self.bits, p % 8)] = q;
+                qsum += q;
+            }
+            const scale: f32 = amax / 127.0;
+            xs[r * 2 * kg + g] = if (has_nan) nan else scale;
+            xs[r * 2 * kg + kg + g] = if (has_nan) nan else scale * @as(f32, @floatCast(qsum));
+        };
+    }
+
+    fn wrapper(self: *LaneQuant) ![]const u8 {
+        const q = try lane_qmm.int8QuantizeRows(self.args[0], cInt(self.shape.k), cInt(self.bits), self.rig.stream());
+        defer for (q) |h| {
+            _ = mlx.mlx_array_free(h);
+        };
+        return self.rig.bytesOf(&q);
+    }
+};
+
 // ── NAX2 and the int8-activation prefill: 2-bit Prism packs on the M5 tensor units ──
 
 /// `red_all[2 * 16 * 32]` floats.
@@ -1855,6 +2180,28 @@ fn iqSpec(comptime name: []const u8, block: usize) spec.Spec {
     };
 }
 
+/// Prompt widths past 128 rows on 64-column tiles, K a whole number of group pairs (5120: the 27B's hidden size).
+const lane_int8_served = [_]Shape{ shp(129, 128, 1024), shp(192, 64, 2048), shp(129, 64, 5120) };
+const lane_quant_served = [_]Shape{ shp(300, 1, 1024), shp(129, 1, 5120) };
+
+const lane_quant_drops_nan = spec.Known{ .gate = .nonfinite, .finding = "MLX's affine_quantize_rows takes the group absmax through metal::max, which returns the other operand for a NaN: a group holding a NaN gets a finite scale and sum where float64 gives NaN" };
+
+/// The quantizer's spec: exact codes (i8), then each row's f32 scales and sums.
+fn laneQuantSpec(comptime name: []const u8) spec.Spec {
+    return .{
+        .name = name,
+        .accum = .none,
+        .depth = host.depthOne,
+        .out = .f32,
+        .outs = &.{ .{ .elem = .i8, .count = l8Codes }, .{ .elem = .f32, .count = l8Scales } },
+        // Rows in the prefill's 64-row tiles (padding quantizes as zeros).
+        .tiles = .{ .{ .size = 64, .step = 1, .min = 1 }, .{}, .{ .size = 64, .step = 64, .min = 64 } },
+        .served = &lane_quant_served,
+        .nax = true,
+        .known = lane_quant_drops_nan,
+    };
+}
+
 /// The three-row kernel is the one simd_qmm build no probe meets: the wrapper probes a shape's one-row and mma builds
 /// (`prepare`) and halves mma's simdgroups on a refusal, but launches `rows` as planned.
 const sq_rows3_known = spec.Known{ .gate = .limits, .finding = "msv_simd_qmm rows (three rows, 4-bit) at N <= 2048 (8 simdgroups, 256 threads): M1/M2 build it for 224 threads at K 4096, and no probe covers it. At that shape the one-row probe fails first (its build takes 224 too) and declines the shape to rowqmv; a shape where the one-row build fits and the three-row one does not would fail a three-row call on M1/M2" };
@@ -1897,6 +2244,15 @@ pub fn register(set: *kc.Set) !void {
     try set.add(Router, .init(a), affineSpec("msv_rowqmv_router bf16", .bf16, comptime &.{ shp(1, 128, 2688), shp(16, 128, 2688) }, .{ .{ .size = 8, .step = 1, .min = 1 }, .{}, .{} }, null), null);
     try set.add(Iq, .init(a, false), iqSpec("msv_int8_quant f16", 128), null);
     try set.add(Iq, .init(a, true), iqSpec("msv_int8_rotate_quant f16", 1024), null);
+    inline for (.{ 4, 6, 8 }, &lane_int8_launches) |bits, *l| {
+        l.header = try lane_qmm.int8Header();
+        var sp = affineSpec(std.fmt.comptimePrint("msv_lane_qmm_int8 ({d}-bit, tiled)", .{bits}), .bf16, &lane_int8_served, .{ .{ .size = 64, .step = 1, .min = 1 }, .{ .size = 64, .step = 64, .min = 64 }, .{} }, null);
+        sp.nax = true;
+        try set.add(LaneInt8, .init(a, l, bits), sp, null);
+    }
+    inline for (.{ 4, 8 }, &lane_quant_launches) |bits, *l| {
+        try set.add(LaneQuant, .init(a, l, bits), laneQuantSpec(std.fmt.comptimePrint("msv_lane_qmm_quant ({s} K order)", .{if (bits == 4) "4-bit" else "6/8-bit"})), null);
+    }
 }
 
 // ── tests ──
@@ -1908,12 +2264,12 @@ test "kernel contract qmm: each declared launch is the shipped wrapper's, byte f
     defer set.deinit();
     try register(&set);
     var at: usize = 0;
-    inline for (.{ .{ Rq, rq_registrations.len + rq_expert_registrations.len }, .{ Q2, q2_registrations.len }, .{ Fp8, 2 }, .{ Sq, sq_registrations.len * 3 - 4 }, .{ Lane, lane_registrations.len }, .{ Nax2, 2 }, .{ Int8, 2 }, .{ Router, 1 }, .{ Iq, 2 } }) |fam| {
+    inline for (.{ .{ Rq, rq_registrations.len + rq_expert_registrations.len }, .{ Q2, q2_registrations.len }, .{ Fp8, 2 }, .{ Sq, sq_registrations.len * 3 - 4 }, .{ Lane, lane_registrations.len }, .{ Nax2, 2 }, .{ Int8, 2 }, .{ Router, 1 }, .{ Iq, 2 }, .{ LaneInt8, 3 }, .{ LaneQuant, 2 } }) |fam| {
         for (set.kernels.items[at..][0..fam[1]]) |k| {
             const t: *fam[0] = @ptrCast(@alignCast(k.ctx));
             // simd_qmm's prep rides the frag chain; the tensor-unit kernels need NAX.
             if (fam[0] == Sq and t.kind == .prep) continue;
-            if ((fam[0] == Lane or fam[0] == Nax2 or fam[0] == Int8) and !device.naxAvailable()) continue;
+            if ((fam[0] == Lane or fam[0] == Nax2 or fam[0] == Int8 or fam[0] == LaneInt8 or fam[0] == LaneQuant) and !device.naxAvailable()) continue;
             for (k.spec.served) |shape| {
                 try std.testing.expect(try t.prepare(shape, .random, 7));
                 var prep: Sq = if (fam[0] == Sq) switch (t.bits) {
@@ -1921,7 +2277,7 @@ test "kernel contract qmm: each declared launch is the shipped wrapper's, byte f
                     else => unreachable,
                 } else undefined;
                 defer if (fam[0] == Sq) prep.deinit();
-                if (fam[0] == Int8) {
+                if (fam[0] == Int8 or fam[0] == LaneInt8) {
                     const both = try t.chainedAndShipped();
                     defer a.free(both.ours);
                     if (!std.mem.eql(u8, both.ours, both.theirs)) std.debug.print("{s} at {d}x{d}x{d}: the declared launch differs from the wrapper's\n", .{ k.spec.name, shape.rows, shape.n, shape.k });

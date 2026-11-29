@@ -1825,7 +1825,7 @@ fn gatherQmmE(q: *const Q, xin: mlx.mlx_array, indices_: mlx.mlx_array, s: mlx.m
     const empty = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(empty);
     var out = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_gather_qmm(&out, xin, q.w, q.s, q.b, empty, indices_, true, mlx.mlx_optional_int.some(@intCast(q.qp.group_size)), mlx.mlx_optional_int.some(@intCast(q.qp.bits)), "affine", false, s));
+    try mlx.check(mlx.mlx_gather_qmm(&out, xin, q.w, q.s, q.b, empty, indices_, true, mlx.mlx_optional_int.some(@intCast(q.qp.group_size)), mlx.mlx_optional_int.some(@intCast(q.qp.bits)), "affine", .{ .ctx = null }, false, s));
     return out;
 }
 
@@ -1835,7 +1835,7 @@ fn gatherQmmESorted(q: *const Q, xin: mlx.mlx_array, indices_: mlx.mlx_array, s:
     const empty = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(empty);
     var out = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_gather_qmm(&out, xin, q.w, q.s, q.b, empty, indices_, true, mlx.mlx_optional_int.some(@intCast(q.qp.group_size)), mlx.mlx_optional_int.some(@intCast(q.qp.bits)), "affine", true, s));
+    try mlx.check(mlx.mlx_gather_qmm(&out, xin, q.w, q.s, q.b, empty, indices_, true, mlx.mlx_optional_int.some(@intCast(q.qp.group_size)), mlx.mlx_optional_int.some(@intCast(q.qp.bits)), "affine", .{ .ctx = null }, true, s));
     return out;
 }
 

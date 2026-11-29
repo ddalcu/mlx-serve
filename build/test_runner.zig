@@ -1,4 +1,6 @@
-//! Zig 0.17's test runner (lib/compiler/test_runner.zig) with these changes. `MLX_SERVE_TEST_SHARD=k/n` keeps one
+//! Zig 0.17's test runner (lib/compiler/test_runner.zig) with these changes. `MLX_SERVE_TEST_SUITE` keeps a split
+//! binary's own partition of the tests (`belongsToSuite`; build/macos.zig's `test-core`, `-llm`, `-media`,
+//! `-contracts`), before anything below. `MLX_SERVE_TEST_SHARD=k/n` keeps one
 //! shard of the tests, plus every test named `sharded: …` (it runs in every process), so `zig build test` runs n copies
 //! of one binary in parallel. With `--plan=<file>` (`build/test_plan.tsv`: each test's measured time and lane) the
 //! shards are balanced by time, longest first, and `--lane=cpu|gpu|serial` keeps one lane's tests; without a plan a
@@ -44,6 +46,75 @@ const need_simple = switch (builtin.zig_backend) {
 
 /// This process's tests: `builtin.test_functions` narrowed by the options below.
 var tests: []const std.builtin.TestFn = &.{};
+
+const Suite = enum { core, llm, media, contracts };
+
+fn belongsToSuite(name: []const u8, media_plugins: []const u8) Suite {
+    // Kernel contract files (every `*.contract.zig` registered in `kernel_contract/registry.zig`) live in `contracts`.
+    if (std.mem.indexOf(u8, name, ".contract.") != null or
+        std.mem.startsWith(u8, name, "sdk.testing.kernel_contract.") or
+        std.mem.startsWith(u8, name, "sdk.testing.shard.") or
+        std.mem.startsWith(u8, name, "plugins.deepseek_v41.streamed_test.") or
+        std.mem.startsWith(u8, name, "plugins.gemma4.gelu_ple_test.") or
+        std.mem.startsWith(u8, name, "plugins.qwen4_exp.trunk.warmup."))
+    {
+        return .contracts;
+    }
+    if (std.mem.startsWith(u8, name, "sdk.quant.mxfp8.")) {
+        return .core;
+    }
+    if (std.mem.startsWith(u8, name, "plugins.registry_test_media.") or
+        std.mem.startsWith(u8, name, "sdk.media.") or
+        std.mem.startsWith(u8, name, "sdk.mesh.") or
+        std.mem.startsWith(u8, name, "sdk.vision.dinov3.") or
+        std.mem.startsWith(u8, name, "sdk.bases.dit.") or
+        std.mem.startsWith(u8, name, "sdk.blocks.dit.linear.") or
+        std.mem.startsWith(u8, name, "sdk.blocks.dit.mixed_linear.") or
+        std.mem.startsWith(u8, name, "sdk.blocks.dit.modulate.") or
+        std.mem.startsWith(u8, name, "sdk.blocks.dit.timestep.") or
+        std.mem.startsWith(u8, name, "sdk.blocks.mlp.gelu.") or
+        std.mem.startsWith(u8, name, "sdk.blocks.norms.layer_norm_f32.") or
+        std.mem.startsWith(u8, name, "sdk.blocks.schedulers.") or
+        std.mem.startsWith(u8, name, "sdk.blocks.text_encoders.") or
+        std.mem.startsWith(u8, name, "sdk.blocks.vae.") or
+        std.mem.startsWith(u8, name, "host.media_jobs.plugin.flip_test.") or
+        std.mem.startsWith(u8, name, "host.media_jobs.plugin.flip_image_test."))
+    {
+        return .media;
+    }
+    if (std.mem.startsWith(u8, name, "plugins.") and media_plugins.len > 0) {
+        const rest = name["plugins.".len..];
+        if (std.mem.indexOfScalar(u8, rest, '.')) |dot| {
+            const plug = rest[0..dot];
+            var it = std.mem.splitScalar(u8, media_plugins, ',');
+            while (it.next()) |m| if (m.len > 0 and std.mem.eql(u8, plug, m)) return .media;
+        }
+    }
+    if (std.mem.startsWith(u8, name, "sdk.blocks.") or
+        std.mem.startsWith(u8, name, "sdk.quant.") or
+        std.mem.startsWith(u8, name, "sdk.weights."))
+    {
+        return .contracts;
+    }
+    if (std.mem.startsWith(u8, name, "plugins.") or
+        std.mem.startsWith(u8, name, "engines.mlx.plugin.proof") or
+        std.mem.startsWith(u8, name, "engines.mlx.plugin.mlx_lm_configs_test.") or
+        std.mem.startsWith(u8, name, "engines.mlx.plugin.deepseek_test.") or
+        std.mem.startsWith(u8, name, "host.media_jobs.plugin.clef_flip_test."))
+    {
+        return .llm;
+    }
+    return .core;
+}
+
+/// `MLX_SERVE_TEST_SUITE` (a split unit-test binary's partition, build/macos.zig) and `MLX_SERVE_TEST_MEDIA_PLUGINS`.
+fn suiteEnv() struct { want: ?Suite, media_plugins: []const u8 } {
+    if (builtin.os.tag == .windows) return .{ .want = null, .media_plugins = "" };
+    const media_plugins = if (std.c.getenv("MLX_SERVE_TEST_MEDIA_PLUGINS")) |p| std.mem.span(p) else "";
+    const raw = std.mem.span(std.c.getenv("MLX_SERVE_TEST_SUITE") orelse return .{ .want = null, .media_plugins = media_plugins });
+    const want = std.meta.stringToEnum(Suite, raw) orelse panic("MLX_SERVE_TEST_SUITE: want core|llm|media|contracts, got {s}", .{raw});
+    return .{ .want = want, .media_plugins = media_plugins };
+}
 
 const Lane = enum { cpu, gpu, serial };
 
@@ -121,12 +192,14 @@ const ByTime = struct {
     }
 };
 
-/// Filters, then the lane, then this shard (by time with a plan, else every n-th), then `--skip`.
+/// The suite, then the filters, then the lane, then this shard (by time with a plan, else every n-th), then `--skip`.
 fn selectTests() void {
     const gpa = std.heap.page_allocator;
     const all = builtin.test_functions;
+    const suite = suiteEnv();
     var kept: std.ArrayList(std.builtin.TestFn) = .empty;
     for (all) |t| {
+        if (suite.want) |want| if (belongsToSuite(t.name, suite.media_plugins) != want) continue;
         if (opt_filters.items.len > 0 and !isUnnamed(t)) {
             for (opt_filters.items) |f| {
                 if (std.mem.indexOf(u8, t.name, f) != null) break;
