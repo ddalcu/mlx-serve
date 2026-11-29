@@ -50,9 +50,15 @@ enum ModelSettingsApply {
         }
     }
 
-    /// The int8 prefill route exists only on Prism Hadamard packs (Bonsai 2).
+    /// The int8 prefill route: Prism Hadamard packs (Bonsai 2) and dense Qwen3.5/3.8 trunks, whose projections the
+    /// engine tiles for its row lanes on M5 when a DFlash drafter binds.
     static func hasInt8PrefillRoute(modelType: String?) -> Bool {
-        modelType == "prism_hadamard_qwen35"
+        modelType == "prism_hadamard_qwen35" || int8PrefillByDefault(modelType: modelType)
+    }
+
+    /// Mirrors the qwen3_5 plugin: on by default for the tiled dense trunk, opt-in on Prism packs.
+    static func int8PrefillByDefault(modelType: String?) -> Bool {
+        ["qwen3_5", "qwen3_5_text"].contains(modelType ?? "")
     }
 
     /// LoopCD contrasts the passes of a looped model (Inkling 2 Mini).
@@ -124,9 +130,9 @@ struct ModelSettingsSheet: View {
         ModelSettingsApply.engineChoices(engines: live?.engines ?? [], stored: override.engineChoice)
     }
 
-    private var hasInt8PrefillRoute: Bool {
-        ModelSettingsApply.hasInt8PrefillRoute(modelType: appState.localModels.first { $0.path == request.path }?.modelType)
-    }
+    private var modelType: String? { appState.localModels.first { $0.path == request.path }?.modelType }
+    private var hasInt8PrefillRoute: Bool { ModelSettingsApply.hasInt8PrefillRoute(modelType: modelType) }
+    private var int8PrefillByDefault: Bool { ModelSettingsApply.int8PrefillByDefault(modelType: modelType) }
 
     private var hasLoopCdRoute: Bool {
         ModelSettingsApply.hasLoopCdRoute(modelType: appState.localModels.first { $0.path == request.path }?.modelType)
@@ -277,11 +283,11 @@ struct ModelSettingsSheet: View {
                 Picker("Int8 prefill (lossy)", selection: Binding(
                     get: { override.int8Prefill.map { $0 ? 1 : 0 } ?? -1 },
                     set: { override.int8Prefill = $0 < 0 ? nil : $0 == 1 })) {
-                    Text("Default").font(.app(.body)).tag(-1)
+                    Text(int8PrefillByDefault ? "Default (On)" : "Default (Off)").font(.app(.body)).tag(-1)
                     Text("On").font(.app(.body)).tag(1)
                     Text("Off").font(.app(.body)).tag(0)
                 }
-                .help("Faster prompt processing by quantizing activations to int8. Changes numerics; needs an M5-class GPU.")
+                .help("Faster prompt processing by quantizing activations to int8. Changes numerics; needs an M5-class GPU (Qwen3.5/3.8: with a DFlash drafter).")
                 }
                 if hasLoopCdRoute {
                 Picker("LoopCD", selection: Binding(
