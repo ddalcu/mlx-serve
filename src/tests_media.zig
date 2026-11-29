@@ -7,8 +7,11 @@ pub const log = @import("sdk/util/log.zig");
 pub const env = @import("env.zig");
 comptime {
     _ = @import("plugins/registry_test_media.zig");
-    _ = @import("engines/mlx/api.zig");
     @import("plugin_host_check.zig").reexports(@This());
+}
+
+export fn mlx_serve_mlx_api() callconv(.c) *const anyopaque {
+    @panic("mlx_serve_mlx_api is not linked in test-media");
 }
 
 /// The test process caps MLX's buffer pool as the server's `main` does; `build/test_runner.zig` calls it first.

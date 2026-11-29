@@ -144,7 +144,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        slice: [core-media, llm-contracts]
+        slice: [core-llm, media-contracts]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -172,8 +172,8 @@ jobs:
       # is the only guard for the "hard invariants (replay-pinned)" in CLAUDE.md.
       # Pushes to main always run them.
       - name: Run Zig tests
-        # Two balanced slices (`core-media` and `llm-contracts`) keep peak concurrent macOS jobs at 4 (avoiding
-        # runner-pool queueing) while separating the two heavy virtual-GPU suites (`llm` and `media`).
+        # Two balanced slices (`core-llm` and `media-contracts`) keep peak concurrent macOS jobs at 4 (avoiding
+        # runner-pool queueing) while pairing core with LLM shards and media with contracts.
         # -Dstrip on a PR keeps the test compile's memory down; a panic there prints no stack, so rerun it without.
         run: zig build test-${{ matrix.slice }} --summary all -Dtest-shards=4 ${{ (needs.changes.result != 'success' || needs.changes.outputs.slow == 'true') && '-Dslow-tests' || '' }} ${{ github.event_name == 'pull_request' && '-Dstrip' || '' }}
 
