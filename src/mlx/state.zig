@@ -60,6 +60,13 @@ pub fn applyMlxCacheLimit() void {
     log.info("[mem] MLX buffer-pool cap {d} MB (was {d} MB)\n", .{ cap >> 20, prev >> 20 });
 }
 
+/// v0.33 routes a large affine qmm to an int8 MMA path; pin to fp until the contract proves it.
+/// Every production entry point (main, iOS) calls this so a new one cannot miss the pin.
+/// The test process sets the variable unconditionally (it must win over an operator value).
+pub fn applyMlxInt8Pin() void {
+    if (env.get(.MLX_ENABLE_INT8_QMM) == null) env.set(.MLX_ENABLE_INT8_QMM, "0");
+}
+
 // ── tests ──
 
 test "mlxCacheLimitBytes: RAM-proportional cap, 2 GB floor, 8 GB ceiling" {

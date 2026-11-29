@@ -125,6 +125,8 @@ pub fn runGenRequests(sch: *Scheduler, reqs: []*GenRequest) void {
     var prev_mem_limit: usize = 0;
     const gen_mem_limit = genMemoryLimit(mlx.cudaAvailable(), sch.gen_reserve_bytes);
     if (gen_mem_limit) |lim| _ = mlx.mlx_set_memory_limit(&prev_mem_limit, lim);
+    var active_before: usize = 0;
+    _ = mlx.mlx_get_active_memory(&active_before);
     runGenJobs(reqs);
     if (gen_mem_limit != null) {
         var tmp: usize = 0;
@@ -149,6 +151,10 @@ pub fn runGenRequests(sch: *Scheduler, reqs: []*GenRequest) void {
         r.done_cond.broadcast(sch.io);
         r.done_mu.unlock(sch.io);
     }
+    // A media model's weights become resident at its first job, after its load's re-check.
+    var active_after: usize = 0;
+    _ = mlx.mlx_get_active_memory(&active_after);
+    if (active_after > active_before) scheduler_mod.reviseHotCacheBudgets(sch, false);
 }
 
 /// A latch the job raised is its own failure, already answered by its handler; left set, it

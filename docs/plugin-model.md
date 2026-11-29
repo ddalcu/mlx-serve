@@ -137,5 +137,5 @@ The log line `[plugin] nanbeige serves llama (52 layers)` shows who served the p
 - A plugin built against another MLX pin is refused at load, with the reason in the log.
 - Outside plugins are macOS only.
 
-Other kinds: [media](plugin-media.md), [quant](plugin-quant.md). In-tree model plugins (a folder under
+Other kinds: [media](plugin-media.md), [quant](plugin-quant.md), [engine](plugin-engine.md). In-tree model plugins (a folder under
 `src/plugins/`, full SDK blocks, kernels, proofs): [recipes/add-a-model.md](recipes/add-a-model.md).
