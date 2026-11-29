@@ -73,6 +73,7 @@ test {
     _ = @import("plugins/deepseek_v4/proof_test.zig");
     _ = @import("plugins/deepseek_v4/served_test.zig");
     _ = @import("plugins/deepseek_v41/proof_test.zig");
+    _ = @import("plugins/deepseek_v41/draft_test.zig");
     _ = @import("plugins/muse_glimmer/proof_test.zig");
     _ = @import("plugins/qwen3_asr/proof_test.zig");
     _ = @import("plugins/qwen3_5/proof_test.zig");
@@ -238,6 +239,7 @@ test {
     _ = @import("host/api/responses/model.zig");
     _ = @import("host/http/ws.zig");
     _ = @import("sdk/spec/pld_index.zig");
+    _ = @import("sdk/spec/rounds.zig");
     _ = @import("sdk/blocks/attention/kv_quant.zig");
     _ = @import("host/registry/model_settings.zig");
     _ = @import("host/registry/load_progress.zig");

@@ -73,6 +73,7 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 **Tool calling, thinking, sampling, formats**
 - `test_tool_args.sh`, `test_tool_parsing.sh`, `test_tool_call_parse.sh` argument parsing · `test_tool_response.sh` Gemma 4 round trip
 - `test_tool_choice_required.sh` forced calls · `test_tools_concurrent.sh` per-stream calls under batching
+- `test_tool_call_ids.sh` tool-call ids random, ≥ 22 chars, distinct on every surface
 - `test_tools_long_context.sh` calls at 16-64k · `test_cancel_mid_tool_buffer.sh` disconnect while buffering
 - `test_no_tools_markup_passthrough.sh` no `tools` = raw text · `test_minicpm5_tool_call.sh` MiniCPM5 XML calls
 - `test_thinking_split.sh`, `test_thinking_streaming.sh`, `test_thinking_tools.sh` reasoning/content split
@@ -127,7 +128,7 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 **KV and prefix cache**
 - `test_kv_cache_poison.sh` pad-only gens · `test_kv_cache_sliding_window.sh` sliding reuse
 - `test_kv_quant_equivalence.sh`, `test_kv_quant_per_request.sh`, `test_kv_quant_fused_equivalence.sh` quantized KV · `measure_fused_kv.sh`
-- `test_prefix_cache_{hot,mem,disk,disabled,workloads,budget_revisit}.sh` RAM + SSD tiers · `test_prefix_inherit_qsa.sh`
+- `test_prefix_cache_{hot,mem,disk,disabled,workloads,budget_revisit,pressure}.sh` RAM + SSD tiers · `test_prefix_inherit_qsa.sh`
 - `test_cache_reuses_generated_tokens.sh`, `test_hybrid_reuse_equivalence.sh`, `test_mid_system_cache.sh` reuse across turns · `test_late_system_fold_warning.sh` one fold warning per template
 - `test_tokenize_cache.sh`, `test_tokenize_ms_present.sh` tokenize cache · `diff_restore_dump.py` diff restore dumps
 
@@ -170,6 +171,7 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 **Static and release guards** (all **H**)
 - `test_build_env_reaches_tests.sh` a shell variable reaches `zig build test` on a cached configuration
 - `test_release_workflow_gates.sh` release.yml + app/build.sh · `test_release.sh` release.sh · `test_resource_xattrs.sh`
+- `test_ci_changes.sh` which CI jobs a PR runs (`scripts/ci-changes.sh`), and that every repo file a Swift test reads keeps the Swift job on
 - `test_dev_version.sh` a source build stamps the newest release tag behind HEAD (`scripts/dev-version.sh`)
 - `test_model_card_frontmatter.sh` converter model cards · `test_website_pages.sh` · `website_benchmarks_logic.mjs`, `website_tier_list_logic.mjs`
 
@@ -189,7 +191,7 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 
 **Reference oracles** (write fixtures for env-gated Zig parity tests; each header names its test)
 - `dump_*_fixtures.py` / `dump_*_fixture.py`, one per port: acestep, csf32, d1, dflash, dflash2, dsv41 (+ token map, vision),
-  embeddinggemma (+ 2, 2 media), flint, glm5_next (+ vision), h3_vsa, hunyuan3d (+ paint), idol, inkling, kev, kokoro, krea,
+  embeddinggemma (+ 2, 2 media), flint, glm5_next (+ vision), h3_vsa, hunyuan3d (+ paint), idol, inkling, inkling2_dflash2, kev, kokoro, krea,
   laguna, latent_rgb_factors, laya (+ numeric), lfm2_vision, lilicorr, ltx (audio, audio encoder, diffvae, upsampler, vae
   encoder), mageflow (dit, e2e, edit e2e, te, te edit, vae, vae encoder, vit), mimo_v2, minicpmv4_7_vision, minimax_h3
   (+ layout, vision, vision tower, vae encoder, audio encoder, flash), moss_image, muse_vision, music3, nemotron_diarization,
