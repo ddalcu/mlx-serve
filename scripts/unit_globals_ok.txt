@@ -119,3 +119,19 @@ attention.qkv_mpp.cfgs
 gather.gather.no_route
 gather.gather.no_wt
 gather.gather.routed_decline
+
+# deepseek_v41 code main's engine-modules unit also compiles: tests' planted bugs and switches (never set in a server),
+# the tests' engagement meters, kernel caches, an ablation tap's file-name tie-break
+~^plugins\.deepseek_v41\..*_plant$
+~^plugins\.deepseek_v41\..*(_count|_passes)$
+~^plugins\.deepseek_v41\.deepseek_v41\.(rope_pairs_k|rms_rows_k|moe_combine_tok)$
+plugins.deepseek_v41.deepseek_v41.route_tap
+plugins.deepseek_v41.deepseek_v41.idx_pass_mlx_w
+plugins.deepseek_v41.decode.ffn_in.cols_test
+plugins.deepseek_v41.ablation.tap_tie
+plugins.deepseek_v41.prompt.pf_int8.live
+# the spec rounds' memoized build id and the typical-acceptance test's plant
+engines.mlx.spec.round_cost.build_id_buf
+engines.mlx.spec.round_cost.build_id_len
+engines.mlx.spec.round_cost.build_id_mu
+engines.mlx.spec.dspark.typical_plant
