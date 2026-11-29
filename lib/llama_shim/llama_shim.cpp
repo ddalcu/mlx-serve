@@ -22,22 +22,6 @@
 #include <string>
 #include <vector>
 
-// llama.cpp's staging API for MTP (src/llama-ext.h, not in the xcframework's
-// headers). Exported with C++ linkage, so the mangled names pin these signatures
-// at link time. The Windows release is built by MSVC, whose mangling this toolchain
-// does not produce, so there each one binds to its exported name.
-#ifdef _WIN32
-#define MSVC_NAME(n) __asm__(n)
-#else
-#define MSVC_NAME(n)
-#endif
-void    llama_set_embeddings_nextn(struct llama_context * ctx, bool value, bool masked)
-    MSVC_NAME("?llama_set_embeddings_nextn@@YAXPEAUllama_context@@_N1@Z");
-float * llama_get_embeddings_nextn(struct llama_context * ctx)
-    MSVC_NAME("?llama_get_embeddings_nextn@@YAPEAMPEAUllama_context@@@Z");
-float * llama_get_embeddings_nextn_ith(struct llama_context * ctx, int32_t i)
-    MSVC_NAME("?llama_get_embeddings_nextn_ith@@YAPEAMPEAUllama_context@@H@Z");
-
 struct mlx_llama_engine {
     struct llama_model *model;
     struct llama_model *mtp_model; // the sidecar head; NULL when the trunk carries its own
