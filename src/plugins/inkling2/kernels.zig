@@ -967,8 +967,8 @@ pub fn splitJoin(g: *Graph, parts: [2]Array, gate_sigmoid: Array, s: c_int, dt: 
     return o[0];
 }
 
-/// The fewest keys a one-row global read takes `relread` at: below this the one-row read through MLX is faster on M5
-/// Ultra (measured).
+/// The fewest keys a one-row global read takes `relread` at: below this the one-row read through MLX is as fast on an
+/// M5 Ultra.
 pub const relread_min_keys = 131072;
 /// `relread.metal`'s SIMD groups a threadgroup.
 pub const relread_sgs = 4;
@@ -1009,6 +1009,9 @@ pub fn relRead(g: *Graph, L: *const Layer, load_consts: ?*const layers.Consts, q
     const keys = ops.shape(k)[2];
     if (keys < relread_min_keys or ops.shape(bias)[3] != keys or ops.shape(q)[2] != 1) return null;
     if (@rem(heads, kv_heads) != 0 or @divTrunc(heads, kv_heads) > 8 or (hd != 64 and hd != 128 and hd != 256)) return null;
+    // The kernel's threadgroup arrays: `to` [NSG * G * D] f32 and `tm`, `tl` [NSG * G] f32, inside 32 KiB.
+    const tg_bytes: c_int = relread_sgs * @divTrunc(heads, kv_heads) * (hd + 2) * 4;
+    if (tg_bytes > 32 * 1024) return null;
     const gate_n: usize = @intCast(heads * hd);
     if (consts.ones_gate.ctx == null or mlx.mlx_array_size(consts.ones_gate) != gate_n) return null;
     const sc = if (consts.attn_scale.ctx != null) consts.attn_scale else try g.scalar(scale, .float32);
@@ -1803,7 +1806,7 @@ pub fn ups(g: *Graph, L: *const Layer, cfg: *const Config, x: Array, route: UpsR
 }
 
 /// `ups` reading the soft caps and the route scale from the load's `consts` (`layers.Consts`) where it holds them:
-/// the same values, two arrays a visit fewer to make (96 a one-row token).
+/// the same values, two arrays a visit fewer to make.
 pub fn upsWithConsts(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*const layers.Consts, x: Array, route: UpsRoute) ![3]Array {
     const dt = ops.dtype(x);
     const s = ops.shape(x)[1];
