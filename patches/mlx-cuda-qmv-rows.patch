@@ -10,12 +10,11 @@ MLX_CUDA_QMV_MAX_ROWS=<1..8> overrides either choice.
 
 Drop this file and its step in build-mlx-linux.sh once lib/mlx-src includes
 it.
-
 diff --git a/docs/src/usage/environment_variables.rst b/docs/src/usage/environment_variables.rst
-index 4641411..c2012d5 100644
+index 57d488dc0..d476c02f5 100644
 --- a/docs/src/usage/environment_variables.rst
 +++ b/docs/src/usage/environment_variables.rst
-@@ -175,6 +175,13 @@ The MLX-prefixed variables in this section are advanced CUDA backend controls.
+@@ -216,6 +216,13 @@ The MLX-prefixed variables in this section are advanced CUDA backend controls.
     Set the CUDA backward scaled dot-product attention cache capacity. The
     default is ``64``.
  
@@ -30,7 +29,7 @@ index 4641411..c2012d5 100644
  
     Detect consecutive CUDA cache misses (more than twice the capacity with no
 diff --git a/mlx/backend/cuda/quantized/qmm/qmm.h b/mlx/backend/cuda/quantized/qmm/qmm.h
-index 6991baa..37f6c8c 100644
+index 7c567ed24..d4adf84fb 100644
 --- a/mlx/backend/cuda/quantized/qmm/qmm.h
 +++ b/mlx/backend/cuda/quantized/qmm/qmm.h
 @@ -5,6 +5,8 @@
@@ -42,7 +41,7 @@ index 6991baa..37f6c8c 100644
  #include <optional>
  
  namespace mlx::core {
-@@ -118,6 +120,21 @@ bool supports_qmv(
+@@ -166,6 +168,21 @@ bool supports_qmv(
      QuantizationMode mode,
      cu::Device& device);
  
@@ -65,7 +64,7 @@ index 6991baa..37f6c8c 100644
      const array& x,
      const array& w,
 diff --git a/mlx/backend/cuda/quantized/qmm/qmv.cu b/mlx/backend/cuda/quantized/qmm/qmv.cu
-index 63c8478..728db42 100644
+index 63c847844..728db4225 100644
 --- a/mlx/backend/cuda/quantized/qmm/qmv.cu
 +++ b/mlx/backend/cuda/quantized/qmm/qmv.cu
 @@ -8,8 +8,19 @@
@@ -263,10 +262,10 @@ index 63c8478..728db42 100644
                  encoder.add_kernel_node_raw(
                      kernel, num_blocks, block_dims, {}, 0, args);
 diff --git a/mlx/backend/cuda/quantized/quantized.cpp b/mlx/backend/cuda/quantized/quantized.cpp
-index 68012cb..c374714 100644
+index be406622c..842cb2424 100644
 --- a/mlx/backend/cuda/quantized/quantized.cpp
 +++ b/mlx/backend/cuda/quantized/quantized.cpp
-@@ -119,7 +119,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
+@@ -132,7 +132,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
    }
  
    if (can_use_qmm_sm80) {
@@ -277,17 +276,18 @@ index 68012cb..c374714 100644
      } else {
        call_qmm_sm80();
 diff --git a/tests/cuda_tests.cpp b/tests/cuda_tests.cpp
-index fee796e..ef63fc1 100644
+index c9134b518..1ad058a76 100644
 --- a/tests/cuda_tests.cpp
 +++ b/tests/cuda_tests.cpp
-@@ -2,5 +2,6 @@
+@@ -1,6 +1,7 @@
+ // Copyright © 2026 Apple Inc.
  
  #include "doctest/doctest.h"
 +#include "mlx/backend/cuda/quantized/qmm/qmm.h"
  #include "mlx/mlx.h"
  
  #ifdef _WIN32
-@@ -195,3 +195,36 @@ TEST_CASE("test quantized matmul over a few rows") {
+@@ -189,3 +190,36 @@ TEST_CASE("test quantized matmul over a few rows") {
      }
    }
  }

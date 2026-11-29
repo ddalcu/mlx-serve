@@ -166,8 +166,9 @@ fn printUsage(io: std.Io) void {
         \\Options:
         \\  --model <dir>       Path to MLX model directory
         \\  --serve             Start HTTP server mode (the default unless --prompt)
-        \\  --host <ip>         Bind address (default: 0.0.0.0 — open to the local
-        \\                      network; a future version will default to 127.0.0.1)
+        \\  --host <ip>         IPv4 bind address or localhost (default: 0.0.0.0 —
+        \\                      open to the local network; a future version will
+        \\                      default to 127.0.0.1)
         \\  --port <n>          Bind port (default: 11234)
         \\  --ctx-size <n>      Maximum context length (default: model max)
         \\  --config-overrides <json>   JSON object deep-merged into EVERY
@@ -586,6 +587,8 @@ pub fn main(init: std.process.Init) !void {
     server_mod.applyGpuCeilingEnv();
     mlx.exportCudaHome();
     mlx.exportPtxCacheDir(@import("mlx_stamp").bytes);
+    // v0.33 routes a large affine qmm to an int8 MMA path; pin to fp until the contract proves it.
+    server_mod.applyMlxInt8Pin();
 
     // mlx-c's default handler exits the process; latch MLX failures instead (#353).
     mlx.installErrorHandler();
@@ -791,6 +794,10 @@ pub fn main(init: std.process.Init) !void {
             i += 1;
             host = args[i];
             host_explicit = true;
+            if (server_mod.parseIp4(host) == null) {
+                log.err("--host takes an IPv4 address or localhost, got '{s}'\n", .{host});
+                std.process.exit(1);
+            }
         } else if (std.mem.eql(u8, args[i], "--serve")) {
             serve_mode = true;
         } else if (std.mem.eql(u8, args[i], "--stream")) {
@@ -1616,6 +1623,7 @@ pub fn main(init: std.process.Init) !void {
     }
     config.applyTokenizer(tok, chat_config.eos_token);
     if (config.radio_vision) chat_config.video_placeholder = "<img>";
+    chat_config.media_ids = config.mediaPlaceholderIds();
 
     const load_vision = config.has_vision and !no_vision;
 

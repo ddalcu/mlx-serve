@@ -304,7 +304,7 @@ fn applyTopP(res: *mlx.mlx_array, logits: mlx.mlx_array, top_p: f32, nucleus_bou
     // the threshold floors above 0 so a literal top_p 0 is greedy, not empty.
     var above = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(above);
-    try mlx.check(mlx.mlx_cumsum(&above, probs, -1, false, false, s));
+    try mlx.check(mlx.mlx_cumsum_axis(&above, probs, -1, false, false, mlx.mlx_optional_dtype.none(), s));
     const threshold = mlx.mlx_array_new_float(@max(top_p, std.math.floatMin(f32)));
     defer _ = mlx.mlx_array_free(threshold);
     var in_nucleus = mlx.mlx_array_new();

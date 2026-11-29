@@ -11,12 +11,11 @@ tiled kernel (MLX_CUDA_QMV_MAX_ROWS still decides).
 
 Retires when upstream MLX's CUDA gemv and quantized mat-vecs read 16-byte vectors for these
 formats at decode widths. Not reported upstream yet.
-
 diff --git a/docs/src/usage/environment_variables.rst b/docs/src/usage/environment_variables.rst
-index c2012d530..abb05dd42 100644
+index d476c02f5..b83b4baa7 100644
 --- a/docs/src/usage/environment_variables.rst
 +++ b/docs/src/usage/environment_variables.rst
-@@ -180,7 +180,8 @@ The MLX-prefixed variables in this section are advanced CUDA backend controls.
+@@ -221,7 +221,8 @@ The MLX-prefixed variables in this section are advanced CUDA backend controls.
     Rows of one batch (``1`` to ``8``) that a CUDA quantized matmul runs through
     the mat-vec kernel, reading the weights once for all of them. A speculative
     verify and a batched decode both arrive as those rows. Unset, a GB10
@@ -28,7 +27,7 @@ index c2012d530..abb05dd42 100644
  
 diff --git a/mlx/backend/cuda/device/row_dot_ops.cuh b/mlx/backend/cuda/device/row_dot_ops.cuh
 new file mode 100644
-index 0000000..afd818a
+index 000000000..afd818ad1
 --- /dev/null
 +++ b/mlx/backend/cuda/device/row_dot_ops.cuh
 @@ -0,0 +1,205 @@
@@ -238,10 +237,10 @@ index 0000000..afd818a
 +
 +} // namespace mlx::core::cu
 diff --git a/mlx/backend/cuda/device_info.cpp b/mlx/backend/cuda/device_info.cpp
-index a4a15e2..e58d926 100644
+index 6829bf829..f7c4ec88b 100644
 --- a/mlx/backend/cuda/device_info.cpp
 +++ b/mlx/backend/cuda/device_info.cpp
-@@ -150,6 +150,7 @@ device_info_impl(int device_index) {
+@@ -151,6 +151,7 @@ device_info_impl(int device_index) {
        // Compute capability as size_t (to match Metal's variant type)
        dev.info["compute_capability_major"] = static_cast<size_t>(prop.major);
        dev.info["compute_capability_minor"] = static_cast<size_t>(prop.minor);
@@ -250,7 +249,7 @@ index a4a15e2..e58d926 100644
        devices.push_back(std::move(dev));
      }
 diff --git a/mlx/backend/cuda/gemms/gemv.cu b/mlx/backend/cuda/gemms/gemv.cu
-index e48317d..4573a04 100644
+index e48317daa..4573a04a3 100644
 --- a/mlx/backend/cuda/gemms/gemv.cu
 +++ b/mlx/backend/cuda/gemms/gemv.cu
 @@ -1,6 +1,7 @@
@@ -291,7 +290,7 @@ index e48317d..4573a04 100644
      if (K % 128 == 0 && is_aligned<4>(mat) && is_aligned<4>(vec)) {
 diff --git a/mlx/backend/cuda/gemms/row_dot.cuh b/mlx/backend/cuda/gemms/row_dot.cuh
 new file mode 100644
-index 0000000..d7dbfd6
+index 000000000..d7dbfd680
 --- /dev/null
 +++ b/mlx/backend/cuda/gemms/row_dot.cuh
 @@ -0,0 +1,237 @@
@@ -533,10 +532,10 @@ index 0000000..d7dbfd6
 +
 +} // namespace mlx::core::cu
 diff --git a/mlx/backend/cuda/jit_module.cpp b/mlx/backend/cuda/jit_module.cpp
-index 0d107a8..9c1d98a 100644
+index 56d074d3f..53d033901 100644
 --- a/mlx/backend/cuda/jit_module.cpp
 +++ b/mlx/backend/cuda/jit_module.cpp
-@@ -274,6 +274,7 @@ constexpr const char* g_include_names[] = {
+@@ -273,6 +273,7 @@ constexpr const char* g_include_names[] = {
      INCLUDE_PREFIX "qmm_naive.cuh",
      INCLUDE_PREFIX "qmm_sm80.cuh",
      INCLUDE_PREFIX "qmm_sm90.cuh",
@@ -544,7 +543,7 @@ index 0d107a8..9c1d98a 100644
      INCLUDE_PREFIX "scatter_ops.cuh",
      INCLUDE_PREFIX "unary_ops.cuh",
      INCLUDE_PREFIX "ternary_ops.cuh",
-@@ -296,6 +297,7 @@ constexpr const char* g_headers[] = {
+@@ -295,6 +296,7 @@ constexpr const char* g_headers[] = {
      jit_source_qmm_naive,
      jit_source_qmm_sm80,
      jit_source_qmm_sm90,
@@ -553,7 +552,7 @@ index 0d107a8..9c1d98a 100644
      jit_source_unary_ops,
      jit_source_ternary_ops,
 diff --git a/mlx/backend/cuda/quantized/qmm/fp_qmv.cu b/mlx/backend/cuda/quantized/qmm/fp_qmv.cu
-index 41de03e..f19c049 100644
+index 4e148744c..29d2071ba 100644
 --- a/mlx/backend/cuda/quantized/qmm/fp_qmv.cu
 +++ b/mlx/backend/cuda/quantized/qmm/fp_qmv.cu
 @@ -2,6 +2,7 @@
@@ -564,7 +563,7 @@ index 41de03e..f19c049 100644
  #include "mlx/backend/cuda/kernel_utils.cuh"
  #include "mlx/backend/cuda/quantized/qmm/qmm.h"
  #include "mlx/backend/cuda/quantized/quantized_utils.h"
-@@ -310,6 +311,33 @@ void fp_qmv(
+@@ -311,6 +312,33 @@ void fp_qmv(
        const uint32_t* mat_ptr = gpu_ptr<uint32_t>(mat);
        const T* vec_ptr = gpu_ptr<T>(vec);
        int n = fp_qmv_n_per_thread(mat_ptr, vec_ptr, K, bits);
@@ -599,7 +598,7 @@ index 41de03e..f19c049 100644
          if (B == 1) {
            auto kernel =
 diff --git a/mlx/backend/cuda/quantized/qmm/qmv.cu b/mlx/backend/cuda/quantized/qmm/qmv.cu
-index 728db42..fa2bdb0 100644
+index 728db4225..fa2bdb041 100644
 --- a/mlx/backend/cuda/quantized/qmm/qmv.cu
 +++ b/mlx/backend/cuda/quantized/qmm/qmv.cu
 @@ -1,6 +1,7 @@
@@ -659,7 +658,7 @@ index 728db42..fa2bdb0 100644
      dispatch_quant_types<T>(
          bits,
 diff --git a/mlx/backend/cuda/quantized/quantized.cpp b/mlx/backend/cuda/quantized/quantized.cpp
-index 8ed9b72bd..d998e9197 100644
+index 842cb2424..0bbd044c8 100644
 --- a/mlx/backend/cuda/quantized/quantized.cpp
 +++ b/mlx/backend/cuda/quantized/quantized.cpp
 @@ -13,6 +13,20 @@
@@ -683,7 +682,7 @@ index 8ed9b72bd..d998e9197 100644
  void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
    nvtx3::scoped_range r("QuantizedMatmul::eval_gpu");
    auto& s = stream();
-@@ -118,9 +132,11 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
+@@ -131,9 +145,11 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
      return;
    }
  
@@ -697,7 +696,7 @@ index 8ed9b72bd..d998e9197 100644
        call_qmv();
      } else {
        call_qmm_sm80();
-@@ -129,7 +145,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
+@@ -142,7 +158,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
    }
  
    if (can_use_qmm_naive) {
@@ -706,7 +705,8 @@ index 8ed9b72bd..d998e9197 100644
        call_qmv();
      } else {
        call_qmm_naive();
-@@ -201,6 +216,8 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
+@@ -233,7 +249,9 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
+   bool can_use_qmm_naive = supports(supports_qmm_naive);
    bool can_use_fp_gather_qmv = supports(supports_fp_gather_qmv);
    bool can_use_qmv = supports(supports_qmv) || can_use_fp_gather_qmv;
 -  bool prefer_qmv = can_use_fp_gather_qmv || (can_use_qmv && M * B < 8);

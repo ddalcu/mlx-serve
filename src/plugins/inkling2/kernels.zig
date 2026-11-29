@@ -16,6 +16,7 @@ const slot_state = @import("../../sdk/bases/blocks/state.zig");
 const sdpaSinks = @import("../../sdk/bases/blocks/decoder_attention.zig").sdpaSinks;
 const moe_fp4 = @import("../../sdk/blocks/moe/moe_fp4.zig");
 const mxfp8 = @import("../../sdk/blocks/qmm/mxfp8_qmv.zig");
+const log = @import("../../sdk/util/log.zig");
 const rel = @import("../inkling/attention.zig");
 const layers = @import("layers.zig");
 const Config = @import("config.zig").Config;
@@ -67,7 +68,22 @@ pub fn clearHost(raw: ?*const anyopaque) void {
 /// The SDK's fp4 and fp8 decodes under the packed expert kernels' chunk reader.
 pub const bank_header = moe_fp4.NV_SCALE ++ moe_fp4.DOT16 ++ mxfp8.HEADER ++ kernelSource("plugins/inkling2/kernels/bank_header.metal");
 /// `relsplit_lanes.metal`'s matrix element: half, and float where the stream is float32 (its read is then the chain's sums).
-const lanes_header = "template <typename T> struct msv_ink2_el { typedef half type; };\ntemplate <> struct msv_ink2_el<float> { typedef float type; };\n";
+pub const lanes_header = "template <typename T> struct msv_ink2_el { typedef half type; };\ntemplate <> struct msv_ink2_el<float> { typedef float type; };\n" ++
+    \\template <int BITS, int GS, typename T, typename E, typename ST>
+    \\inline void msv_ink2_dequant8(const device uint* q, const device ST* sc, const device ST* bi, int row, int col, int64_t qstep, int64_t sstep, thread vec<E, 4>& lo, thread vec<E, 4>& hi) {
+    \\    const float s = float(sc[row * sstep + col / GS]);
+    \\    const float b = float(bi[row * sstep + col / GS]);
+    \\    const uint w0 = q[row * qstep + (BITS == 8 ? col / 4 : col / 8)];
+    \\    const uint w1 = BITS == 8 ? q[row * qstep + col / 4 + 1] : 0u;
+    \\    float v[8];
+    \\    for (int i = 0; i < 8; ++i) v[i] = BITS == 8 ? float(((i < 4 ? w0 : w1) >> (8 * (i & 3))) & 0xFFu) : float((w0 >> (4 * i)) & 0xFu);
+    \\    for (int i = 0; i < 4; ++i) {
+    \\        lo[i] = E(float(T(fma(v[i], s, b))));
+    \\        hi[i] = E(float(T(fma(v[i + 4], s, b))));
+    \\    }
+    \\}
+    \\
+;
 /// Output rows a SIMD group of a packed expert kernel owns (one: a lane's loop sets the launch's latency, and here
 /// that beats keeping x in registers across rows), and the up kernel's SIMD groups per threadgroup (each threadgroup
 /// ranks its row's picks: fewer, wider ones rank fewer times).
@@ -94,8 +110,8 @@ pub var tile_scan_kernel: Kernel = .{ .name = "msv_inkling2_tile_scan", .ins = &
 pub var moe_wide_kernel: Kernel = .{ .name = "msv_inkling2_moe_wide", .ins = &.{ "X", "W", "WS", "WB", "tiles", "tile_count", "SC", "PR", "RMAP" }, .outs = &.{"Y"}, .source = kernelSource("plugins/inkling2/kernels/moe_wide.metal"), .header = bank_header };
 pub var router_kernel: Kernel = .{ .name = "msv_inkling2_router", .ins = &.{ "X", "RT" }, .outs = &.{"SC"}, .source = kernelSource("plugins/inkling2/kernels/router.metal") };
 pub var relattn_nax_kernel: Kernel = .{ .name = "msv_inkling2_relattn_nax", .ins = &.{ "q", "k", "v", "rel", "rproj", "sinks", "sizes", "scale" }, .outs = &.{"out"}, .source = kernelSource("plugins/inkling2/kernels/relattn_nax.metal"), .header = kernelSource("kernels/common/mpp_tensor_ops.metal"), .contiguous = false };
-pub var relsplit_nax_kernel: Kernel = .{ .name = "msv_inkling2_relsplit_nax", .ins = &.{ "q", "k0", "k1", "k2", "k3", "v0", "v1", "v2", "v3", "kb", "vb", "rel", "sinks", "GATE", "TMETA", "sizes", "params" }, .outs = &.{ "PART", "ML", "OUT" }, .source = kernelSource("plugins/inkling2/kernels/relsplit_nax.metal"), .header = kernelSource("kernels/common/mpp_tensor_ops.metal"), .contiguous = false };
-pub var relsplit_lanes_kernel: Kernel = .{ .name = "msv_inkling2_relsplit_lanes", .ins = &.{ "q", "k0", "k1", "k2", "k3", "v0", "v1", "v2", "v3", "kb", "vb", "rel", "sinks", "GATE", "TMETA", "sizes", "params" }, .outs = &.{ "PART", "ML", "OUT" }, .source = kernelSource("plugins/inkling2/kernels/relsplit_lanes.metal"), .header = lanes_header, .contiguous = false };
+pub var relsplit_nax_kernel: Kernel = .{ .name = "msv_inkling2_relsplit_nax", .ins = &.{ "q", "k0", "k1", "k2", "k3", "v0", "v1", "v2", "v3", "q0", "q1", "q2", "q3", "kb", "vb", "rel", "sinks", "GATE", "TMETA", "sizes", "params" }, .outs = &.{ "PART", "ML", "OUT" }, .source = kernelSource("plugins/inkling2/kernels/relsplit_nax.metal"), .header = kernelSource("kernels/common/mpp_tensor_ops.metal"), .contiguous = false };
+pub var relsplit_lanes_kernel: Kernel = .{ .name = "msv_inkling2_relsplit_lanes", .ins = &.{ "q", "k0", "k1", "k2", "k3", "v0", "v1", "v2", "v3", "q0", "q1", "q2", "q3", "kb", "vb", "rel", "sinks", "GATE", "TMETA", "sizes", "params" }, .outs = &.{ "PART", "ML", "OUT" }, .source = kernelSource("plugins/inkling2/kernels/relsplit_lanes.metal"), .header = lanes_header, .contiguous = false };
 pub var relsplit_kernel: Kernel = .{ .name = "msv_inkling2_relsplit", .ins = &.{ "q", "k", "v", "kb", "vb", "rel", "sinks", "sizes", "scale" }, .outs = &.{ "PART", "ML" }, .source = kernelSource("plugins/inkling2/kernels/relsplit.metal"), .contiguous = false };
 pub var relcomb_kernel: Kernel = .{ .name = "msv_inkling2_relcomb", .ins = &.{ "PART", "ML", "GATE" }, .outs = &.{"OUT"}, .source = kernelSource("plugins/inkling2/kernels/relcomb.metal") };
 /// The Markov kernels' argmax order.
@@ -113,7 +129,6 @@ pub var relmask_kernel: Kernel = .{ .name = "msv_inkling2_relmask", .ins = &.{ "
 pub var sum_kernel: Kernel = .{ .name = "msv_inkling2_sum", .ins = &.{ "DN", "IDX", "INV", "SC", "WTS", "RES", "ST", "MW", "PR", "PARENT" }, .outs = &.{ "HOUT", "XM" }, .source = kernelSource("plugins/inkling2/kernels/sum.metal") };
 pub var few_tail_kernel: Kernel = .{ .name = "msv_inkling2_few_tail", .ins = &.{ "DN", "IDX", "SC", "WTS", "RES", "ST", "MW", "PR", "KP", "VP", "OP", "PARENT" }, .outs = &.{ "HOUT", "XM", "WIN" }, .source = kernelSource("plugins/inkling2/kernels/few_tail.metal") };
 pub var state_kernel: Kernel = .{ .name = "msv_inkling2_state", .ins = &.{ "ST", "KP", "VP", "OP", "XM" }, .outs = &.{"NST"}, .source = kernelSource("plugins/inkling2/kernels/state.metal") };
-pub var commit_conv_kernel: Kernel = .{ .name = "msv_inkling2_commit_conv", .ins = &.{ "WIN", "IDX" }, .outs = &.{"NST"}, .source = kernelSource("plugins/inkling2/kernels/commit_conv.metal") };
 pub var sample_mass_kernel: Kernel = .{ .name = "msv_inkling2_sample_mass", .ins = &.{ "LOGITS", "SUPPRESS", "LPARAMS" }, .outs = &.{"PMASS"}, .source = kernelSource("plugins/inkling2/kernels/sample_tree_mass.metal") };
 pub var sample_search_kernel: Kernel = .{ .name = "msv_inkling2_sample_search", .ins = &.{ "LOGITS", "SUPPRESS", "LPARAMS", "PMASS" }, .outs = &.{"VROW"}, .source = kernelSource("plugins/inkling2/kernels/sample_tree_search.metal") };
 pub var sample_draw_kernel: Kernel = .{ .name = "msv_inkling2_sample_draw", .ins = &.{ "LOGITS", "SUPPRESS", "LPARAMS", "VROW", "SEEDS", "TMETA", "CANDS", "NEXT_Q", "DRAWS" }, .outs = &.{"SELECTED"}, .source = kernelSource("plugins/inkling2/kernels/sample_tree_draw.metal") };
@@ -951,12 +966,14 @@ pub fn splitJoin(g: *Graph, parts: [2]Array, gate_sigmoid: Array, s: c_int, dt: 
     return o[0];
 }
 
-/// Lanes one launch of `relsplit_nax.metal` reads: each lane's K and V take a buffer, and a kernel has 31.
+/// Lanes one launch of `relsplit_nax.metal` reads: 4 dense (K, V per lane) or 2 quantized (6 packed KV buffers per lane,
+/// 30 buffers <= 31).
 pub const nax_lanes = 4;
+pub const nax_quant_lanes = 2;
 
 /// Keys per split for long-context attention: saturates wide GPUs up to 128 splits solo (bounded per-launch partial
 /// memory across multi-lane batches so `splits * here <= 128`).
-fn splitKps(most: c_int, here: usize) c_int {
+pub fn splitKps(most: c_int, here: usize) c_int {
     const max_splits: c_int = @max(@as(c_int, 16), @divTrunc(@as(c_int, 128), @as(c_int, @intCast(here))));
     const base: c_int = if (most <= 1040) 64 else if (most <= 4096) 128 else if (most <= 16384) 256 else 512;
     const floor_kps: c_int = @divTrunc(@divTrunc(most + max_splits - 1, max_splits) + 31, 32) * 32;
@@ -982,8 +999,33 @@ pub fn splitReadNaxLanes(g: *Graph, L: *const Layer, cfg: *const Config, q_rows:
 }
 
 pub fn splitReadNaxLanesTree(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: Array, rel_states: Array, sinks: Array, ks: []const Array, vs: []const Array, own: ?[2]Array, offsets: []const c_int, gate_sigmoid: Array, s: c_int, tree_meta: ?Array) !?Array {
-    if (!mlx.streamIsGpu(g.s) or !enabled() or !@import("../../mlx/device.zig").naxAvailable()) return null;
-    const n = ks.len;
+    return splitReadNaxImpl(g, L, cfg, null, q_rows, rel_states, sinks, .{ .dense = .{ .ks = ks, .vs = vs } }, own, offsets, gate_sigmoid, s, tree_meta);
+}
+
+/// Quantized dispatch count of `relsplit_nax.metal` (test seam).
+pub var split_nax_quant_calls: usize = 0;
+var split_nax_quant_engaged: bool = false;
+
+/// `relsplit_nax.metal` (`BITS = 4|8`): 2..16-row NAX split-K relative attention reading affine-quantized cached KV
+/// triples in place (up to 2 lanes per launch), with dense `own` verify keys and optional tree masks. Null where
+/// ineligible (dense views, `packed_reads == false`, non-NAX GPU, unsupported width).
+pub fn splitReadNaxQuantLanesTree(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: Array, rel_states: Array, sinks: Array, views: []const abi.KvView, own: ?[2]Array, offsets: []const c_int, gate_sigmoid: Array, s: c_int, tree_meta: ?Array) !?Array {
+    return splitReadNaxImpl(g, L, cfg, null, q_rows, rel_states, sinks, .{ .quant = views }, own, offsets, gate_sigmoid, s, tree_meta);
+}
+
+const NaxKvSource = union(enum) {
+    dense: struct { ks: []const Array, vs: []const Array },
+    quant: []const abi.KvView,
+};
+
+fn splitReadNaxImpl(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*const layers.Consts, q_rows: Array, rel_states: Array, sinks: Array, source: NaxKvSource, own: ?[2]Array, offsets: []const c_int, gate_sigmoid: Array, s: c_int, tree_meta: ?Array) !?Array {
+    const nax = @import("../../mlx/device.zig").naxAvailable();
+    if (!mlx.streamIsGpu(g.s) or !enabled() or (!nax and (source == .dense or own == null))) return null;
+    const n: usize = switch (source) {
+        .dense => |d| d.ks.len,
+        .quant => |vs| vs.len,
+    };
+    if (n == 0 or n > max_slots) return null;
     const dt = ops.dtype(q_rows);
     const heads: c_int = @intCast(cfg.num_attention_heads);
     const kv_heads: c_int = @intCast(cfg.num_key_value_heads);
@@ -993,60 +1035,150 @@ pub fn splitReadNaxLanesTree(g: *Graph, L: *const Layer, cfg: *const Config, q_r
         if (s < 2 or s > open_rows or ops.dtype(o[0]) != dt or ops.dtype(o[1]) != dt) return null;
     } else if (n != 1 or s < split_from or s > open_rows) return null;
     if ((dt != .bfloat16 and dt != .float16) or ops.dtype(sinks) != dt) return null;
-    for (ks, vs) |k, v| if (ops.dtype(k) != dt or ops.dtype(v) != dt) return null;
     if (@rem(hd, 16) != 0 or @rem(heads, kv_heads) != 0 or 32 * group > sure_threads) return null;
 
-    const proj = if (ops.dtype(L.rel_proj) == dt) L.rel_proj else try g.astype(L.rel_proj, dt);
-    const bias = try g.matmul(rel_states, proj);
+    var bits: c_int = 0;
+    var gs_c: c_int = 1;
+    var s_dt: Dtype = dt;
     const window: c_int = if (L.global) 0 else @intCast(cfg.sliding_window);
     const own_rows: c_int = if (own != null) s else 0;
+    var cached_arr: [max_slots]c_int = undefined;
     var keys: [max_slots]c_int = undefined;
     var first: [max_slots]c_int = undefined;
     var most: c_int = 0;
-    for (ks, 0..) |k, i| {
-        const cached = ops.shape(k)[2];
-        // MLX binds small inputs (< 4 KB) in Metal `constant` address space, incompatible with `device` NAX tensors.
-        if (cached * kv_heads * hd * 2 < 4096 or s * kv_heads * hd * 2 < 4096) return null;
-        keys[i] = cached + own_rows;
-        first[i] = if (window > 0) @max(0, keys[i] - s - window + 1) else 0;
-        most = @max(most, keys[i] - first[i]);
+
+    switch (source) {
+        .dense => |d| {
+            for (d.ks, d.vs, 0..) |k, v, i| {
+                if (ops.dtype(k) != dt or ops.dtype(v) != dt) return null;
+                const cached = ops.shape(k)[2];
+                // MLX binds small inputs (< 4 KB) in Metal `constant` address space, incompatible with `device` NAX tensors.
+                if (cached * kv_heads * hd * 2 < 4096 or s * kv_heads * hd * 2 < 4096) return null;
+                cached_arr[i] = cached;
+                keys[i] = cached + own_rows;
+                first[i] = if (window > 0) @max(0, keys[i] - s - window + 1) else 0;
+                most = @max(most, keys[i] - first[i]);
+            }
+        },
+        .quant => |views| {
+            if (2 * 32 * hd * 2 > 32768) return null;
+            const b = views[0].bits;
+            const gs = views[0].group_size;
+            if ((b != 4 and b != 8) or (gs != 32 and gs != 64 and gs != 128)) return null;
+            gs_c = @intCast(gs);
+            if (@rem(hd, gs_c) != 0 or views[0].k_scales.ctx == null) return null;
+            s_dt = ops.dtype(.{ .ctx = views[0].k_scales.ctx });
+            if (!floating(s_dt)) return null;
+            bits = @intCast(b);
+            const li: c_int = @as(c_int, @intCast(n)) * s;
+            if (li * heads * hd * 2 < 4096 or (own != null and li * kv_heads * hd * 2 < 4096)) return null;
+            const q_w: c_int = @divExact(hd, @divExact(@as(c_int, 32), bits));
+            const sc_w: c_int = @divExact(hd, gs_c);
+            for (views, 0..) |v, i| {
+                if (!v.packed_reads or v.bits != b or v.group_size != gs) return null;
+                if (v.k_q.ctx == null or v.k_scales.ctx == null or v.k_biases.ctx == null or
+                    v.v_q.ctx == null or v.v_scales.ctx == null or v.v_biases.ctx == null) return null;
+                const kq: Array = .{ .ctx = v.k_q.ctx };
+                const ks: Array = .{ .ctx = v.k_scales.ctx };
+                const kb_: Array = .{ .ctx = v.k_biases.ctx };
+                const vq: Array = .{ .ctx = v.v_q.ctx };
+                const vs: Array = .{ .ctx = v.v_scales.ctx };
+                const vb_: Array = .{ .ctx = v.v_biases.ctx };
+                if (ops.dtype(kq) != .uint32 or ops.dtype(vq) != .uint32) return null;
+                if (ops.dtype(ks) != s_dt or ops.dtype(kb_) != s_dt or ops.dtype(vs) != s_dt or ops.dtype(vb_) != s_dt) return null;
+                const ksh = ops.shape(kq);
+                const vsh = ops.shape(vq);
+                const ssh = ops.shape(ks);
+                if (ksh.len != 4 or vsh.len != 4 or ssh.len != 4) return null;
+                if (ksh[1] != kv_heads or ksh[3] != q_w or vsh[1] != kv_heads or vsh[2] != ksh[2] or vsh[3] != q_w or ssh[2] != ksh[2] or ssh[3] != sc_w) return null;
+                const cached = ksh[2];
+                // MLX binds inputs with < 8 elements in `constant` address space; require `device` for all KV buffers.
+                if (cached <= 0 or cached * kv_heads * sc_w < 8) return null;
+                cached_arr[i] = cached;
+                keys[i] = cached + own_rows;
+                first[i] = if (window > 0) @max(0, keys[i] - s - window + 1) else 0;
+                most = @max(most, keys[i] - first[i]);
+            }
+        },
     }
-    const kb, const vb = own orelse .{ ks[0], vs[0] };
-    const params = try g.fromSlice(f32, &.{ 1.0 / @sqrt(@as(f32, @floatFromInt(hd))), cfg.log_alpha }, &.{2});
-    const tmeta = tree_meta orelse try g.zeros(&.{ 1, 2 }, .int32);
-    var outs: [max_slots / nax_lanes]Array = undefined;
+
+    const proj = if (ops.dtype(L.rel_proj) == dt) L.rel_proj else try g.astype(L.rel_proj, dt);
+    const bias = try g.matmul(rel_states, proj);
+    const kb, const vb = own orelse switch (source) {
+        .dense => |d| .{ d.ks[0], d.vs[0] },
+        .quant => .{ q_rows, q_rows },
+    };
+    const params = if (consts != null and consts.?.rel_params.ctx != null) consts.?.rel_params else try g.fromSlice(f32, &.{ 1.0 / @sqrt(@as(f32, @floatFromInt(hd))), cfg.log_alpha }, &.{2});
+    const tmeta = tree_meta orelse (if (consts != null and consts.?.zero_tmeta.ctx != null) consts.?.zero_tmeta else try g.zeros(&.{ 1, 2 }, .int32));
+    const lanes: usize = if (source == .quant) nax_quant_lanes else nax_lanes;
+    var targs = [_]struct { [*:0]const u8, TArg }{
+        .{ "T", .{ .dtype = dt } },                               .{ "ST", .{ .dtype = s_dt } },
+        .{ "D", .{ .int = hd } },                                 .{ "HQ", .{ .int = heads } },
+        .{ "HKV", .{ .int = kv_heads } },                         .{ "R", .{ .int = ops.shape(bias)[3] } },
+        .{ "WINDOW", .{ .int = window } },                        .{ "GLOBAL", .{ .int = @intFromBool(L.global) } },
+        .{ "DIRECT", .{ .int = 0 } },                             .{ "TREE", .{ .int = @intFromBool(tree_meta != null) } },
+        .{ "BITS", .{ .int = bits } },                            .{ "GS", .{ .int = gs_c } },
+        .{ "NR", .{ .int = if (s > 8) 2 else 1 } },
+    };
+    var outs: [max_slots / nax_quant_lanes]Array = undefined;
     var made: usize = 0;
     var from: usize = 0;
-    while (from < n) : (from += nax_lanes) {
-        const here = @min(n - from, nax_lanes);
+    while (from < n) : (from += lanes) {
+        const here = @min(n - from, lanes);
         const kps = splitKps(most, here);
         const splits: c_int = @max(1, @divTrunc(most + kps - 1, kps));
         const direct = splits == 1;
+        targs[8][1] = .{ .int = @intFromBool(direct) };
         const rows: c_int = @as(c_int, @intCast(here)) * s;
         var sizes: [35]i32 = @splat(0);
-        var kin: [nax_lanes]Array = undefined;
-        var vin: [nax_lanes]Array = undefined;
-        for (0..nax_lanes) |z| {
-            const i = from + (if (z < here) z else 0);
-            kin[z] = ks[i];
-            vin[z] = vs[i];
-            if (z >= here) continue;
-            sizes[z * 8 ..][0..7].* = .{ s, keys[i], first[i], ops.shape(ks[i])[2], offsets[i], @as(c_int, @intCast(i)) * s, @as(c_int, @intCast(z)) * s };
+        for (0..here) |z| {
+            const i = from + z;
+            sizes[z * 8 ..][0..7].* = .{ s, keys[i], first[i], cached_arr[i], offsets[i], @as(c_int, @intCast(i)) * s, @as(c_int, @intCast(z)) * s };
         }
         sizes[32] = kps;
         sizes[33] = @intCast(cfg.log_n_floor);
         sizes[34] = rows;
-        const o = try launchGrid(g, &relsplit_nax_kernel, &.{ q_rows, kin[0], kin[1], kin[2], kin[3], vin[0], vin[1], vin[2], vin[3], kb, vb, bias, sinks, gate_sigmoid, tmeta, try g.fromSlice(i32, &sizes, &.{35}), params }, 3, .{
+
+        var in_k: [4]Array = undefined;
+        var in_v: [4]Array = undefined;
+        var in_q: [4]Array = undefined;
+        switch (source) {
+            .dense => |d| {
+                for (0..nax_lanes) |z| {
+                    const i = from + (if (z < here) z else 0);
+                    in_k[z] = d.ks[i];
+                    in_v[z] = d.vs[i];
+                    in_q[z] = d.ks[from];
+                }
+            },
+            .quant => |views| {
+                const v0 = views[from];
+                const v1 = views[from + (if (here > 1) @as(usize, 1) else 0)];
+                in_k = .{ .{ .ctx = v0.k_q.ctx }, .{ .ctx = v1.k_q.ctx }, .{ .ctx = v0.k_scales.ctx }, .{ .ctx = v1.k_scales.ctx } };
+                in_v = .{ .{ .ctx = v0.v_q.ctx }, .{ .ctx = v1.v_q.ctx }, .{ .ctx = v0.k_biases.ctx }, .{ .ctx = v1.k_biases.ctx } };
+                in_q = .{ .{ .ctx = v0.v_scales.ctx }, .{ .ctx = v1.v_scales.ctx }, .{ .ctx = v0.v_biases.ctx }, .{ .ctx = v1.v_biases.ctx } };
+            },
+        }
+
+        const o = try launchGrid(g, if (nax) &relsplit_nax_kernel else &relsplit_lanes_kernel, &.{
+            q_rows,
+            in_k[0], in_k[1], in_k[2], in_k[3],
+            in_v[0], in_v[1], in_v[2], in_v[3],
+            in_q[0], in_q[1], in_q[2], in_q[3],
+            kb,      vb,      bias,    sinks,
+            gate_sigmoid, tmeta, try g.fromSlice(i32, &sizes, &.{35}), params,
+        }, 3, .{
             if (direct) unused else .{ .shape = &.{ splits, rows * heads, hd }, .dtype = .float32 },
             if (direct) unused else .{ .shape = &.{ splits, rows * heads, 2 }, .dtype = .float32 },
             if (direct) .{ .shape = &.{ 1, rows, heads * hd }, .dtype = dt } else unused,
-        }, .{ splits * 32 * group, kv_heads, @intCast(here) }, .{ 32 * group, 1, 1 }, &.{
-            .{ "T", .{ .dtype = dt } },                               .{ "D", .{ .int = hd } },
-            .{ "HQ", .{ .int = heads } },                             .{ "HKV", .{ .int = kv_heads } },
-            .{ "R", .{ .int = ops.shape(bias)[3] } },                 .{ "WINDOW", .{ .int = window } },
-            .{ "GLOBAL", .{ .int = @intFromBool(L.global) } },        .{ "DIRECT", .{ .int = @intFromBool(direct) } },
-            .{ "TREE", .{ .int = @intFromBool(tree_meta != null) } },
-        });
+        }, .{ splits * 32 * group, kv_heads, @intCast(here) }, .{ 32 * group, 1, 1 }, targs[0 .. if (nax) 12 else 13]);
+        if (source == .quant) {
+            split_nax_quant_calls += 1;
+            if (!split_nax_quant_engaged) {
+                split_nax_quant_engaged = true;
+                log.info("[kv-attn] inkling2 {s} quant engaged: bits={d} gs={d} D={d} Hq={d} Hkv={d} lanes={d}\n", .{ if (nax) "relsplit_nax" else "relsplit_lanes", bits, gs_c, hd, heads, kv_heads, n });
+            }
+        }
         outs[made] = if (direct) o[2] else blk: {
             const lo: c_int = @as(c_int, @intCast(from)) * s * heads * hd;
             const gate_rows = if (here == n) gate_sigmoid else try g.sliceAxis(gate_sigmoid, 0, lo, lo + rows * heads * hd);
@@ -1113,7 +1245,7 @@ pub fn splitReadLanesM4(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: 
         sizes[32] = kps;
         sizes[33] = @intCast(cfg.log_n_floor);
         sizes[34] = rows;
-        const o = try launchGrid(g, &relsplit_lanes_kernel, &.{ q_rows, kin[0], kin[1], kin[2], kin[3], vin[0], vin[1], vin[2], vin[3], kb, vb, bias, sinks, gate_sigmoid, tmeta, try g.fromSlice(i32, &sizes, &.{35}), params }, 3, .{
+        const o = try launchGrid(g, &relsplit_lanes_kernel, &.{ q_rows, kin[0], kin[1], kin[2], kin[3], vin[0], vin[1], vin[2], vin[3], kin[0], kin[0], kin[0], kin[0], kb, vb, bias, sinks, gate_sigmoid, tmeta, try g.fromSlice(i32, &sizes, &.{35}), params }, 3, .{
             if (direct) unused else .{ .shape = &.{ splits, rows * heads, hd }, .dtype = .float32 },
             if (direct) unused else .{ .shape = &.{ splits, rows * heads, 2 }, .dtype = .float32 },
             if (direct) .{ .shape = &.{ 1, rows, heads * hd }, .dtype = dt } else unused,
@@ -1123,6 +1255,8 @@ pub fn splitReadLanesM4(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: 
             .{ "R", .{ .int = ops.shape(bias)[3] } },                 .{ "WINDOW", .{ .int = window } },
             .{ "GLOBAL", .{ .int = @intFromBool(L.global) } },        .{ "DIRECT", .{ .int = @intFromBool(direct) } },
             .{ "TREE", .{ .int = @intFromBool(tree_meta != null) } }, .{ "NR", .{ .int = nr } },
+            .{ "ST", .{ .dtype = dt } },                              .{ "BITS", .{ .int = 0 } },
+            .{ "GS", .{ .int = 1 } },
         });
         outs[made] = if (direct) o[2] else blk: {
             const lo: c_int = @as(c_int, @intCast(from)) * s * heads * hd;
@@ -1146,69 +1280,55 @@ fn readRows(g: *Graph, L: *const Layer, cfg: *const Config, p: *const Prep, sink
 /// then every row's conv inputs). When `tree` is set, the verify rows form a per-slot tree.
 pub const Open = struct { g: *Graph, k: Array = .{}, v: Array = .{}, window: Array = .{}, tree: ?TreeCtx = null };
 
-/// Keeps the first `rows` rows of slot `lane` of a verify of `lanes` slots: each visit's keys and values appended, its
-/// conv state the window behind them.
-pub fn commit(c: *block.Ctx, cfg: *const Config, opens: []const Open, rows: c_int, lane: usize, lanes: usize) !void {
-    const kt: c_int = @intCast(cfg.sconv_kernel);
-    const slot: c_int = @intCast(lane);
-    for (opens, 0..) |*o, v| {
-        c.layer = @intCast(v);
-        const per = @divExact(ops.shape(o.k)[2], @as(c_int, @intCast(lanes)));
-        const at = slot * per;
-        var view = try layers.appendKv(c, c.cache(), cfg.global[cfg.visit(@intCast(v)).layer], cfg, try c.g.sliceAxis(o.k, 2, at, at + rows), try c.g.sliceAxis(o.v, 2, at, at + rows), 0);
-        kv.release(c, &view);
-        const window = if (lanes == 1) o.window else try c.g.sliceAxis(o.window, 0, slot, slot + 1);
-        try kv.setState(c, .conv, try c.g.sliceAxis(window, 1, rows, rows + kt - 1));
-    }
-}
-
-/// Keeps the accepted tree path `path` (row indices within slot `lane`, root 0 first) of a verify of `lanes` slots:
-/// gathers the path's K/V rows into each visit's cache and gathers the last `KT - 1` conv window rows along `path`.
-pub fn commitPath(c: *block.Ctx, cfg: *const Config, opens: []const Open, path: []const u32, lane: usize, lanes: usize) !void {
-    const kept: c_int = @intCast(path.len);
-    var linear = true;
-    for (path, 0..) |r, idx| {
-        if (r != idx) {
-            linear = false;
-            break;
-        }
-    }
-    if (linear) return commit(c, cfg, opens, kept, lane, lanes);
+/// Keeps each lane's accepted path of a verify of `paths.len` lanes, lane i on `c.caches[i]` (`paths[i]`: its row
+/// indices, root 0 first; a chain's are 0, 1, ...): each visit's K/V rows appended to the lane's cache and its conv
+/// state the window's last `KT - 1` rows along the path. A visit gathers every lane's rows in one take a source (a lone
+/// chain's are views).
+pub fn commitPaths(c: *block.Ctx, cfg: *const Config, opens: []const Open, paths: []const []const u32) !void {
+    const n = paths.len;
     const kt: usize = @intCast(cfg.sconv_kernel);
-    const slot: c_int = @intCast(lane);
-    const per = @divExact(ops.shape(opens[0].k)[2], @as(c_int, @intCast(lanes)));
-    const at: i32 = @intCast(slot * per);
-    var kv_idx_buf: [open_rows]i32 = undefined;
-    for (path, kv_idx_buf[0..path.len]) |r, *dst| dst.* = at + @as(i32, @intCast(r));
-    const kv_idx = try c.g.fromSlice(i32, kv_idx_buf[0..path.len], &.{kept});
-    var conv_idx_buf: [8]i32 = undefined;
-    for (0..kt - 1) |j| {
-        const seq_pos = path.len + j;
-        conv_idx_buf[j] = if (seq_pos < kt - 1) @intCast(seq_pos) else @intCast((kt - 1) + path[seq_pos - (kt - 1)]);
+    const per: usize = @intCast(@divExact(ops.shape(opens[0].k)[2], @as(c_int, @intCast(n))));
+    var kv_idx: [max_slots * open_rows]i32 = undefined;
+    var conv_idx: [max_slots * 8]i32 = undefined;
+    var from: [max_slots]c_int = undefined;
+    var rows: usize = 0;
+    var chains = true;
+    for (paths, 0..) |path, i| {
+        from[i] = @intCast(rows);
+        for (path, 0..) |r, k| {
+            kv_idx[rows + k] = @intCast(i * per + r);
+            chains = chains and r == k;
+        }
+        rows += path.len;
+        for (0..kt - 1) |j| {
+            const at = path.len + j;
+            conv_idx[i * (kt - 1) + j] = @intCast(if (at < kt - 1) at else kt - 1 + path[at - (kt - 1)]);
+        }
     }
-    const conv_idx = try c.g.fromSlice(i32, conv_idx_buf[0 .. kt - 1], &.{@intCast(kt - 1)});
-    const sw = ops.shape(opens[0].window)[2];
-    const use_gpu = mlx.streamIsGpu(c.g.s) and enabled();
+    if (chains) for (0..n) |i| {
+        from[i] = @intCast(i * per);
+    };
+    const kv_ids = if (chains) null else try c.g.fromSlice(i32, kv_idx[0..rows], &.{@intCast(rows)});
+    const conv_ids = try c.g.fromSlice(i32, conv_idx[0 .. n * (kt - 1)], &.{ @intCast(n), @intCast(kt - 1), 1 });
     for (opens, 0..) |*o, v| {
         c.layer = @intCast(v);
-        const ks = try c.g.take(o.k, kv_idx, 2);
-        const vs = try c.g.take(o.v, kv_idx, 2);
-        var view = try layers.appendKv(c, c.cache(), cfg.global[cfg.visit(@intCast(v)).layer], cfg, ks, vs, 0);
-        kv.release(c, &view);
-        if (use_gpu) {
-            const st = try launch(c.g, &commit_conv_kernel, &.{ o.window, conv_idx }, 1, .{.{ .shape = &.{ 1, @intCast(kt - 1), sw }, .dtype = .float32 }}, @as(c_int, @intCast(kt - 1)) * sw, 64, &.{.{ "SLOT", .{ .int = slot } }});
-            try kv.setState(c, .conv, st[0]);
-        } else {
-            const window = if (lanes == 1) o.window else try c.g.sliceAxis(o.window, 0, slot, slot + 1);
-            try kv.setState(c, .conv, try c.g.take(window, conv_idx, 1));
+        const global = cfg.global[cfg.visit(@intCast(v)).layer];
+        const ks = if (kv_ids) |ids| try c.g.take(o.k, ids, 2) else o.k;
+        const vs = if (kv_ids) |ids| try c.g.take(o.v, ids, 2) else o.v;
+        for (paths, c.caches, from[0..n]) |path, cache, at| {
+            const kept: c_int = @intCast(path.len);
+            var view = try layers.appendKv(c, cache, global, cfg, try c.g.sliceAxis(ks, 2, at, at + kept), try c.g.sliceAxis(vs, 2, at, at + kept), 0);
+            kv.release(c, &view);
         }
+        const lone: c_int = @intCast(paths[0].len);
+        try slot_state.put(c, .conv, if (chains and n == 1) try c.g.sliceAxis(o.window, 1, lone, lone + @as(c_int, @intCast(kt - 1))) else try c.g.takeAlong(o.window, conv_ids, 1));
     }
 }
 
 /// `layers.attend`: appends the visit's k and v, reads under the bias and the `sinks`, gates. An `open` verify reads
 /// the cache's rows with its own behind them and appends nothing.
 /// `raw`: one row's read is returned without its output gate, which `oGated` folds into the output projection.
-fn attend(c: *block.Ctx, L: *const Layer, cfg: *const Config, p: *const Prep, sinks: Array, open: ?*Open, raw: bool) !Array {
+fn attend(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*const layers.Consts, p: *const Prep, sinks: Array, open: ?*Open, raw: bool) !Array {
     const g = c.g;
     const heads: c_int = @intCast(cfg.num_attention_heads);
     const hd: c_int = @intCast(cfg.head_dim);
@@ -1219,12 +1339,16 @@ fn attend(c: *block.Ctx, L: *const Layer, cfg: *const Config, p: *const Prep, si
         if (s < 2) return error.Inkling2DraftVerify;
         o.k = try o.g.keep(p.k);
         o.v = try o.g.keep(p.v);
-        return attendOpen(c, L, cfg, p, sinks, if (o.tree) |t| t.meta else null);
+        return attendOpen(c, L, cfg, consts, p, sinks, if (o.tree) |t| t.meta else null);
     }
     var view = try layers.appendKv(c, c.cache(), L.global, cfg, p.k, p.v, if (span > 0) band.view(span, hd, offset + s, s).span else 0);
     defer kv.release(c, &view);
+    if (s > 1) {
+        if (try splitReadNaxImpl(g, L, cfg, consts, p.q, p.rel, sinks, .{ .quant = &.{view} }, null, &.{offset}, p.gate, s, null)) |o| return o;
+        const dv = kv.dense(view);
+        return readRows(g, L, cfg, p, sinks, dv.k, dv.v, offset, s);
+    }
     const dv = kv.dense(view);
-    if (s > 1) return readRows(g, L, cfg, p, sinks, dv.k, dv.v, offset, s);
     if (ops.shape(dv.k)[2] != ops.shape(p.bias)[3]) return error.Inkling2KvView;
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
     const row_sinks = try g.reshape(sinks, &.{heads});
@@ -1233,7 +1357,7 @@ fn attend(c: *block.Ctx, L: *const Layer, cfg: *const Config, p: *const Prep, si
 }
 
 /// An open verify's read: each slot's `c.rows` rows read its own cache where it lies, its own rows behind it.
-fn attendOpen(c: *block.Ctx, L: *const Layer, cfg: *const Config, p: *const Prep, sinks: Array, tree_meta: ?Array) !Array {
+fn attendOpen(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*const layers.Consts, p: *const Prep, sinks: Array, tree_meta: ?Array) !Array {
     const g = c.g;
     const n = c.caches.len;
     const s = c.rows;
@@ -1250,13 +1374,17 @@ fn attendOpen(c: *block.Ctx, L: *const Layer, cfg: *const Config, p: *const Prep
     for (c.caches, c.positions, 0..) |cache, position, i| {
         views[i] = try kv.view(c, cache, c.layer);
         made += 1;
+        whole_at[i] = @intCast(position);
+    }
+    // Quantized KV caches read packed triples in place on NAX without materializing dense K/V tensors.
+    if (try splitReadNaxImpl(g, L, cfg, consts, p.q, p.rel, sinks, .{ .quant = views[0..n] }, .{ p.k, p.v }, whole_at[0..n], p.gate, s, tree_meta)) |read| return read;
+    for (0..n) |i| {
         const dv = kv.dense(views[i]);
         whole_k[i] = dv.k;
         whole_v[i] = dv.v;
-        whole_at[i] = @intCast(position);
     }
     // The tensor unit reads every slot's block in a launch up to 4 slots wide; non-NAX GPUs use the 4-lane M4 kernel.
-    if (try splitReadNaxLanesTree(g, L, cfg, p.q, p.rel, sinks, whole_k[0..n], whole_v[0..n], .{ p.k, p.v }, whole_at[0..n], p.gate, s, tree_meta)) |read| return read;
+    if (try splitReadNaxImpl(g, L, cfg, consts, p.q, p.rel, sinks, .{ .dense = .{ .ks = whole_k[0..n], .vs = whole_v[0..n] } }, .{ p.k, p.v }, whole_at[0..n], p.gate, s, tree_meta)) |read| return read;
     if (try splitReadLanesM4(g, L, cfg, p.q, p.rel, sinks, whole_k[0..n], whole_v[0..n], .{ p.k, p.v }, whole_at[0..n], p.gate, s, tree_meta)) |read| return read;
     if (tree_meta != null) return error.Inkling2TreeAttend;
     for (c.positions, 0..) |position, i| {
@@ -1900,7 +2028,7 @@ pub fn visit(c: *block.Ctx, L: *const Layer, w: *const Body, h: Array, blocks: ?
     const tree_parent: ?Array = if (open) |o| (if (o.tree) |t| t.parent else null) else null;
     const p = (try prepWithConsts(g, L, cfg, &w.consts, &f.proj, f.dyn, st, if (one and L.global) layers.stepTau(cfg, total) else 1.0, if (one) keysSeen(L, cfg, total) else 0, tree_parent)) orelse return null;
     const fuse = one and open == null and oFormat(&L.o, ops.dtype(h)) != null;
-    const read = if (batch) try attendSlots(c, L, cfg, &w.consts, &p, f.proj[3]) else try attend(c, L, cfg, &p, f.proj[3], open, fuse);
+    const read = if (batch) try attendSlots(c, L, cfg, &w.consts, &p, f.proj[3]) else try attend(c, L, cfg, &w.consts, &p, f.proj[3], open, fuse);
     const m = try midWith(g, L, w, read, if (fuse) p.gate else null, h, f.normed, blocks, st, f.messages, tree_parent);
     const t = try expertsWithConsts(g, L, cfg, &w.consts, &m, f.proj[4], f.proj[5], st, open);
     if (open == null) {

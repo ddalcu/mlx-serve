@@ -1,5 +1,19 @@
 # Changelog
 
+## v26.11.5 — Ming-Image, HeartMuLa Songs, Faster Qwen Prompts
+
+- **Two new media models.** Ming-Image-0.2-Design makes pictures with a transparent background from text and edits a picture from an instruction, and HeartMuLa-oss-3B writes whole songs in 48 kHz stereo from tags and lyrics, in the server, the app and the web console.
+
+- **Qwen3.5 and 3.8 read prompts up to a third faster on M5.** With a DFlash drafter, dense Qwen3.5/3.8 packs read prompts with int8 activations: Qwen3.8-27B reads 27% faster at 4-bit and 34% faster at 8-bit and answers its first token 19-27% sooner, with decode speed level and no measurable change in its answers. Model Settings ▸ Int8 prefill turns it off.
+
+- **Inkling 2 Mini.** LoopCD contrastive decoding is a Model Settings choice (Off, Hidden, Logits or Adaptive; thanks @beamivalice), several users drafting at once run faster rounds and up to 32 of them stay batched, and a quantized KV cache is read in place while drafts are checked, on every Mac (thanks @CerebralCoding). A long agent session no longer breaks when the model writes an image placeholder into its reasoning.
+
+- **DeepSeek-V4.1 sizes its DSpark rounds for your Mac**, from the plain decode step it measures there, and copies ahead only as far as copies survive (thanks @STRML).
+
+- **A steadier server.** Settings can require the API key from this Mac too, and every agent the app launches carries it. An idle media model gives a squeezed prompt cache its room back: beside a music model, DeepSeek-V4.1 had re-read a 277k-token agent context on every turn. Long reasoning streams no longer slow down as they grow (thanks @STRML), a cancelled sandbox command stops everything it started (thanks @davidtai), Settings names the hub downloads come from (thanks @lborloz), and the server runs on MLX 0.33 (thanks @pumano). Engine plugins have their own guide.
+
+---
+
 ## v26.11.4 — Inkling 2 Mini
 
 - **Inkling 2 Mini.** Thinking Machines' looped 26B model runs straight from its released checkpoint, an mlx-lm pack or an oMLX oQ pack: it reads images, drafts ahead with the head it ships, and serves several chats at once, checking their drafts together on the GPU. With a DFlash2 drafter in the pack, each round checks a small tree of candidate continuations in one pass (thanks @CerebralCoding, @davidtai, @JaySNL).
