@@ -3,6 +3,7 @@ from the pool or new, start as that byte (a negative value turns it off; off unl
 reads bytes no producer wrote then reads the fill, the same in every run, instead of what an earlier buffer left in
 the pool, which depends on GPU timing. The fill runs on the CPU after the allocator's lock is released; a buffer the
 pool hands back has finished its last command buffer, so nothing on the GPU still reads it.
+Retires when upstream MLX has an allocator fill/poison hook (none upstream as of v0.33).
 
 --- a/mlx/backend/metal/allocator.cpp
 +++ b/mlx/backend/metal/allocator.cpp
