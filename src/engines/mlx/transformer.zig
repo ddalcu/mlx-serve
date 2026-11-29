@@ -712,6 +712,7 @@ pub const Transformer = struct {
     pub const sharesModuleReadonlyState = @import("dispatch.zig").sharesModuleReadonlyState;
     pub const moduleSpecWiring = @import("dispatch.zig").moduleSpecWiring;
     pub const prefillsWholePrompt = @import("dispatch.zig").prefillsWholePrompt;
+    pub const foldsPromptTail = @import("dispatch.zig").foldsPromptTail;
     pub const dsparkStages = @import("dispatch.zig").dsparkStages;
     pub const moduleStateSpecRollback = @import("dispatch.zig").moduleStateSpecRollback;
     pub const forward = @import("dispatch.zig").forward;

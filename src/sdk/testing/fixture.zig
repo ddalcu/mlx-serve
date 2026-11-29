@@ -92,8 +92,15 @@ pub const MemDir = struct {
     }
 };
 
-/// One f32 tensor of a fixture safetensors file.
-pub const Tensor = struct { name: []const u8, shape: []const u64, data: []const f32 };
+/// One tensor of a fixture safetensors file: f32 `data`, or `raw` bytes of another safetensors dtype.
+pub const Tensor = struct { name: []const u8, shape: []const u64, data: []const f32 = &.{}, raw: ?Raw = null };
+
+/// A tensor's stored bytes and their safetensors dtype (`"BF16"`, `"U32"`, ...).
+pub const Raw = struct { dtype: []const u8, bytes: []const u8 };
+
+fn storedBytes(t: Tensor) []const u8 {
+    return if (t.raw) |r| r.bytes else std.mem.sliceAsBytes(t.data);
+}
 
 /// The safetensors bytes of `tensors`, in order (8-byte header length, JSON header, data). Caller frees.
 pub fn safetensors(a: std.mem.Allocator, tensors: []const Tensor) ![]u8 {
@@ -102,8 +109,8 @@ pub fn safetensors(a: std.mem.Allocator, tensors: []const Tensor) ![]u8 {
     try hdr.append(a, '{');
     var off: u64 = 0;
     for (tensors, 0..) |t, i| {
-        const n = t.data.len * 4;
-        try hdr.print(a, "{s}\"{s}\":{{\"dtype\":\"F32\",\"shape\":[", .{ if (i == 0) "" else ",", t.name });
+        const n = storedBytes(t).len;
+        try hdr.print(a, "{s}\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[", .{ if (i == 0) "" else ",", t.name, if (t.raw) |r| r.dtype else "F32" });
         for (t.shape, 0..) |d, k| try hdr.print(a, "{s}{d}", .{ if (k == 0) "" else ",", d });
         try hdr.print(a, "],\"data_offsets\":[{d},{d}]}}", .{ off, off + n });
         off += n;
@@ -114,8 +121,9 @@ pub fn safetensors(a: std.mem.Allocator, tensors: []const Tensor) ![]u8 {
     @memcpy(out[8..][0..hdr.items.len], hdr.items);
     var at: usize = 8 + hdr.items.len;
     for (tensors) |t| {
-        @memcpy(out[at..][0 .. t.data.len * 4], std.mem.sliceAsBytes(t.data));
-        at += t.data.len * 4;
+        const bytes = storedBytes(t);
+        @memcpy(out[at..][0..bytes.len], bytes);
+        at += bytes.len;
     }
     return out;
 }
