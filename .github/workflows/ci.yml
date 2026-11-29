@@ -201,14 +201,16 @@ jobs:
 
       - name: Compute Xcode cache key
         id: xcode
-        run: echo "xcode=$(xcodebuild -version | tr ' \n' '--')-$(xcrun --show-sdk-build-version)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "ver=$(xcodebuild -version | tr ' \n' '--')" >> "$GITHUB_OUTPUT"
+          echo "sdk=$(xcrun --show-sdk-build-version)" >> "$GITHUB_OUTPUT"
 
       # Dependencies (NIO, MCP, SwiftTerm, SwaTex) are most of a cold Swift
-      # build and only change with Package.swift / Package.resolved. Our own
+      # build and only change with Package.resolved / Package.swift. Our own
       # sources get fresh mtimes from checkout, so MLXCore always recompiles.
       - name: SwiftPM cache key
         id: swiftkey
-        run: echo "key=swiftpm-ci-${{ hashFiles('app/Package.swift', 'app/Package.resolved', 'scripts/patch-swatex-font-lookup.sh') }}-${{ steps.xcode.outputs.xcode }}" >> "$GITHUB_OUTPUT"
+        run: echo "key=swiftpm-ci-${{ hashFiles('app/Package.resolved', 'scripts/patch-swatex-font-lookup.sh') }}-${{ steps.xcode.outputs.ver }}-${{ steps.xcode.outputs.sdk }}-${{ hashFiles('app/Package.swift') }}" >> "$GITHUB_OUTPUT"
 
       - name: Restore SwiftPM build
         id: swiftpm
@@ -216,6 +218,8 @@ jobs:
         with:
           path: app/.build
           key: ${{ steps.swiftkey.outputs.key }}
+          restore-keys: |
+            swiftpm-ci-${{ hashFiles('app/Package.resolved', 'scripts/patch-swatex-font-lookup.sh') }}-${{ steps.xcode.outputs.ver }}
 
       # Do not force one Swift language mode through the dependency graph.
       # Each package's manifest owns its mode (SwaTex requires Swift 6.1).
@@ -224,12 +228,12 @@ jobs:
         id: compile
         working-directory: app
         env:
-          CACHE_HIT: ${{ steps.swiftpm.outputs.cache-hit }}
+          CACHE_MATCHED: ${{ steps.swiftpm.outputs.cache-matched-key }}
         run: |
           # Catch a drifted SwaTex font-lookup patch here rather than at release
           # time (issue #233). Mirrors app/build.sh.
           RESOLVED_OK=false
-          if [ "$CACHE_HIT" = "true" ] && python3 ../scripts/swiftpm_checkouts_match.py; then
+          if [ -n "$CACHE_MATCHED" ] && python3 ../scripts/swiftpm_checkouts_match.py; then
             RESOLVED_OK=true
           fi
           if [ "$RESOLVED_OK" = "true" ]; then
