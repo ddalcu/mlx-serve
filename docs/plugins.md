@@ -116,7 +116,7 @@ The deeper the seam, the less of our stack the model gets for free. Use the shal
 | Media towers (`abi.MediaHooks`) | `prepare` (a decoded item, RGB8 frames or 16 kHz samples, as its processor lays it out), the tower, the item's placeholder run (text through the tokenizer callback) | decoding, the encoder cache, placeholder expansion, the splice, prefix-cache media keys | LFM3-VL (`src/plugins/lfm3/media.zig`) |
 | Speech output (`abi.SpeechHooks`, `Parsed.speech`) | a frame of codes from the trunk's last hidden row, a frame's input rows (`Forward.embeds`), a streaming codec | the text/speech/interleaved slot machine (`engines/mlx/generate/speech.zig`), sampling windows, `.audio` events, OpenAI `modalities`, `/v1/audio/speech` + transcriptions | LFM3-Audio, Omni (`src/plugins/lfm3/speech.zig`) |
 
-Deepest of all, an **engine plugin** (`--engine`, the kit's `_example_engine`) is a whole engine of its own behind
+Deepest of all, an **engine plugin** (`plugin new --engine`, the kit's `_example_engine`, [plugin-engine.md](plugin-engine.md)) is a whole engine of its own behind
 `abi/engine.zig`, the table ds4 (raw Metal), llama.cpp and the Neural Engine sit behind: it owns the weights, KV,
 batching, sampling and its GPU runtime, and never calls MLX (its MLX pin is not read). The host keeps HTTP and every API
 surface, the template, tool calls, reasoning and stops (unless the engine declares `owns_tokenizer` / `owns_template`),

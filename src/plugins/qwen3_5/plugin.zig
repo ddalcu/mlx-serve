@@ -129,6 +129,8 @@ pub const Loaded = struct {
     rope_mscale: Array = .{ .ctx = null },
     /// The routed experts streamed from the pack as downloaded (the `stream_experts` setting).
     experts: ?streamed.Streamed = null,
+    /// The LOSSY `int8_prefill` setting.
+    int8_prefill: bool = false,
 
     fn release(m: *Loaded) void {
         lane_qmm.release(@intFromPtr(m));
@@ -153,12 +155,13 @@ pub const Loaded = struct {
     }
 };
 
-/// The LOSSY `int8_prefill` load setting (a Prism pack's rotated projections only).
-fn int8Prefill(settings_json: []const u8) bool {
+/// The LOSSY `int8_prefill` load setting: opt-in on a Prism pack's rotated projections, default on for a dense trunk
+/// tiled for the lanes.
+fn int8Prefill(settings_json: []const u8, default: bool) bool {
     const S = struct { int8_prefill: ?bool = null };
-    const parsed = std.json.parseFromSlice(S, gpa, settings_json, .{ .ignore_unknown_fields = true }) catch return false;
+    const parsed = std.json.parseFromSlice(S, gpa, settings_json, .{ .ignore_unknown_fields = true }) catch return default;
     defer parsed.deinit();
-    return parsed.value.int8_prefill orelse false;
+    return parsed.value.int8_prefill orelse default;
 }
 
 pub fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
@@ -197,11 +200,12 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
         .ones = .{ .ctx = null },
     } };
     errdefer m.release();
+    m.int8_prefill = int8Prefill(ctx.settings_json.slice(), !rotated) and mlx.metalKernelsAvailable();
     if (rotated) {
         const reg = try gpa.create(rht.Registry);
         reg.* = .init(gpa, c.hadamard_block);
         m.rht = reg;
-        if (int8Prefill(ctx.settings_json.slice()) and mlx.metalKernelsAvailable()) {
+        if (m.int8_prefill) {
             reg.int8 = try gpa.create(qmm_int8.Cache);
             reg.int8.?.* = .{};
         }
@@ -367,6 +371,7 @@ fn tileLanes(mp: *anyopaque, lane: u32) callconv(.c) Verdict {
         bytes += t.layer(L) catch |e| return ld.failed(e);
     }
     if (bytes > 0) log.info("[lane] trunk projections tiled in place ({d:.1} GB, no copy)\n", .{@as(f64, @floatFromInt(bytes)) / (1 << 30)});
+    lane_qmm.setInt8Prefill(t.owner, m.int8_prefill);
     return .ok;
 }
 
@@ -761,4 +766,11 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
 
 test {
     _ = config;
+}
+
+test "qwen3_5: int8_prefill is on by default for a tiled dense trunk, opt-in on Prism, and the setting wins" {
+    try std.testing.expect(int8Prefill("{}", true));
+    try std.testing.expect(!int8Prefill("{}", false));
+    try std.testing.expect(!int8Prefill("{\"int8_prefill\":false}", true));
+    try std.testing.expect(int8Prefill("{\"int8_prefill\":true}", false));
 }
