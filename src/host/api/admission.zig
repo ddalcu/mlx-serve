@@ -26,11 +26,6 @@ pub fn computeMaxSafeContext(config: *const ModelConfig) u32 {
     return table().max_safe_context(config);
 }
 
-/// Freezes the model's auto-context; `announce` logs where it came from.
-pub fn pinAutoContext(config: *ModelConfig, announce: bool) u32 {
-    return table().pin_context(config, announce);
-}
-
 /// The hot prefix cache's resolved byte budget; 0 = none.
 pub fn resolvedPrefixCacheMem() u64 {
     return table().cache_budget();

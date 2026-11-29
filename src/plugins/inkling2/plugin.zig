@@ -1791,7 +1791,7 @@ const At = struct {
     /// the parts alone, so a reader never slices the pad.
     fn joinQuant(a: At, parts: []const *Linear) !b.linear.Joined {
         const q0 = parts[0].*;
-        for (parts) |p| if (p.s.ctx == null or p.bits != q0.bits or p.group_size != q0.group_size or p.mode != q0.mode or (p.b.ctx == null) != (q0.b.ctx == null) or ops.dtype(p.w) != ops.dtype(q0.w) or ops.dtype(p.s) != ops.dtype(q0.s)) {
+        for (parts) |p| if (p.s.ctx == null or p.mode == .gguf or p.bits != q0.bits or p.group_size != q0.group_size or p.mode != q0.mode or (p.b.ctx == null) != (q0.b.ctx == null) or ops.dtype(p.w) != ops.dtype(q0.w) or ops.dtype(p.s) != ops.dtype(q0.s)) {
             return loader.join(a.o, parts, a.r.s);
         };
         var g = ops.Graph.init(gpa, a.r.s);
@@ -1835,7 +1835,7 @@ const At = struct {
     /// `kv_rows` is already a multiple of 64.
     fn joinQuant6(a: At, parts: [6]*Linear) !?struct { qkv: layers.Joined6, kv: b.linear.Joined, q: b.linear.Joined } {
         const q0 = parts[0].*;
-        for (parts) |p| if (p.s.ctx == null or p.bits != q0.bits or p.group_size != q0.group_size or p.mode != q0.mode or (p.b.ctx == null) != (q0.b.ctx == null) or ops.dtype(p.w) != ops.dtype(q0.w) or ops.dtype(p.s) != ops.dtype(q0.s)) {
+        for (parts) |p| if (p.s.ctx == null or p.mode == .gguf or p.bits != q0.bits or p.group_size != q0.group_size or p.mode != q0.mode or (p.b.ctx == null) != (q0.b.ctx == null) or ops.dtype(p.w) != ops.dtype(q0.w) or ops.dtype(p.s) != ops.dtype(q0.s)) {
             return null;
         };
         const kv_rows = ops.shape(parts[0].w)[0] + ops.shape(parts[1].w)[0];
@@ -1928,6 +1928,12 @@ const At = struct {
                 scale.* = try a.keep(&g, try g.mulScalar(global, 1.0 / nvfp4_global_unit));
             }
         } else {
+            // A GGUF bank's per-expert multiplier on its output, whatever its layout (sdk/quant/gguf/arch/inkling2.zig).
+            const es = try a.r.share(try a.name(&buf, leaf ++ ".expert_scale", ""));
+            if (es.ctx != null) {
+                defer _ = mlx.mlx_array_free(es);
+                scale.* = try a.owned32(es, null, 1.0);
+            }
             scales = try a.r.share(try a.name(&buf, leaf ++ ".scales", ""));
             if (scales.ctx == null or mlx.mlx_array_dtype(scales) != .uint8) {
                 _ = mlx.mlx_array_free(scales);

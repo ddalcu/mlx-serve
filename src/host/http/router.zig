@@ -592,12 +592,6 @@ pub fn handleConnection(
     const status_read = isStatusRoute(method, path);
     defer if (status_read) scheduler.releaseStatus(lm) else scheduler.release(lm);
 
-    // A model loaded on demand freezes its own auto-context here, for the same
-    // reason the `--model` primary does at startup: the number we advertise is
-    // what clients budget against, and each model has its own dims. Idempotent,
-    // and a no-op under `--ctx-size`.
-    if (lm.config) |c| _ = admission.pinAutoContext(c, false);
-
     // ── Phase C: handlers take `lm` directly and extract their own
     //    locals. handleConnection only needs one decision for every
     //    text-generation route: encoder-only AND media (image/audio/video/

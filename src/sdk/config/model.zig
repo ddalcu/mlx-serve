@@ -511,16 +511,14 @@ pub const ModelConfig = struct {
     // Context length from config.json (0 = unknown)
     max_position_embeddings: u32 = 0,
 
-    /// Auto-context, FROZEN at model-load time (`server.pinAutoContext`).
-    /// 0 = not pinned yet.
-    ///
-    /// Without `--ctx-size` the effective context used to be recomputed from
-    /// LIVE memory on every request, so the number the server advertised drifted
-    /// as other processes took RAM (measured: 92,387–94,883 across one session).
-    /// Agent CLIs budget their own `max_tokens` against that advertised value,
-    /// so it has to hold still for the model's whole residency. Explicit
-    /// `--ctx-size` still wins over this.
-    pinned_context: u32 = 0,
+    /// The served context on this model's registry entry (`host/registry/served_context.zig` decides and writes it);
+    /// null for a config no load decided (tests, the offline run).
+    served: ?*@import("served_context.zig").ServedContext = null,
+    /// The bytes this model's load bills as resident (`committedTextBytes`): what the static sizers price beside the
+    /// ceiling, never a live reading. Stamped at load.
+    resident_bill: u64 = 0,
+    /// A hash of the model's whole `model-settings.json` entry (`applyModelSettings`): part of its load key.
+    settings_key: u64 = 0,
 
     /// Per-model settings from `model-settings.json`, set at the load
     /// construction site. `ctx_override` 0 = the process `--ctx-size`/auto;

@@ -17,6 +17,7 @@ const std = @import("std");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
 const steel = @import("mlx_steel_sources");
+const log = @import("../../util/log.zig");
 
 pub const MAX_ROWS = 128;
 
@@ -40,6 +41,43 @@ pub const COOP = kernelSource("kernels/qmm/lane_qmm_coop_head.metal") ++ "\n" ++
 // dequantization into threadgroup memory and the same NAX tile matmuls; only
 // the weight and scale addresses differ (and rows past N load zeros).
 pub const PREFILL = kernelSource("kernels/qmm/lane_qmm_prefill.metal");
+
+// The LOSSY int8 prefill, armed per owner (`setInt8Prefill`): MLX's
+// int8 affine qmm (`affine_qmm_t_int_nax`) over a tiled 4-, 6- or 8-bit
+// weight, after `INT8_QUANT` quantizes each 64-group of the prompt rows to int8.
+pub const INT8 = kernelSource("kernels/qmm/lane_qmm_int8.metal");
+pub const INT8_HEAD = kernelSource("kernels/qmm/lane_qmm_int8_head.metal");
+pub const INT8_QUANT = kernelSource("kernels/qmm/lane_qmm_int8_quant.metal");
+/// The quantizer runs no tensor ops: the standard library alone.
+pub const QUANT_HEADER = "#include <metal_stdlib>\nusing namespace metal;\n";
+
+pub fn int8Header() ![:0]const u8 {
+    if (int8_header) |h| return h;
+    const h = try std.mem.concatWithSentinel(std.heap.c_allocator, u8, &.{ try prefillHeader(), INT8_HEAD }, 0);
+    int8_header = h;
+    return h;
+}
+var int8_header: ?[:0]const u8 = null;
+
+/// Owners whose tiled weights take the int8 prefill. Shared: the engine keys the SSD cache root on it
+/// (`int8Armed`), and under `-Dunits` the plugin that arms it is another unit.
+pub const int8_owners_shared = @import("../../util/shared.zig").Shared(std.AutoHashMapUnmanaged(usize, void), "lane_qmm_int8_owners", .{});
+
+/// Test seam: prompt-width calls the int8 prefill served.
+pub var int8_prefill_engaged: u64 = 0;
+var int8_logged = false;
+var int8_declined_logged = false;
+
+/// Turns the int8 prefill on or off for `owner`'s tiled weights.
+pub fn setInt8Prefill(owner: usize, on: bool) void {
+    const o = int8_owners_shared.get();
+    if (on) o.put(std.heap.c_allocator, owner, {}) catch {} else _ = o.remove(owner);
+}
+
+/// Whether `owner`'s tiled weights read prompts through the int8 prefill.
+pub fn int8Armed(owner: usize) bool {
+    return int8_owners_shared.get().contains(owner);
+}
 
 /// MLX's steel NAX headers in include order, their own includes and
 /// include guards dropped: they sit inline in one `metal_kernel` header.
@@ -77,7 +115,7 @@ fn coopFor(n: c_int) bool {
     return @rem(n, 64) == 0;
 }
 
-const Kind = enum { narrow, coop, prefill };
+const Kind = enum { narrow, coop, prefill, int8, quant };
 /// `tmr` is the prefill block's BM there; `ntot`/`r0` place a tiled view in its buffer.
 const KernelKey = struct { kind: Kind, tiled: bool, tmr: c_int, k: c_int, n: c_int, gs: c_int, sk: c_int, ntot: c_int = 0, r0: c_int = 0, nt: c_int = 0, bits: c_int = 4 };
 
@@ -131,6 +169,7 @@ fn shapeReleased(key: TiledKey) void {
 /// are, and another model rebuilds its own on the next read. That model's
 /// tiled weights stay registered.
 pub fn release(owner: usize) void {
+    _ = int8_owners_shared.get().remove(owner);
     var it = packed_scales.valueIterator();
     while (it.next()) |e| {
         _ = mlx.mlx_array_free(e.src_a);
@@ -290,6 +329,8 @@ fn kernelFor(key: KernelKey) !mlx.mlx_fast_metal_kernel {
         .narrow => NARROW,
         .coop => COOP,
         .prefill => PREFILL,
+        .int8 => INT8,
+        .quant => INT8_QUANT,
     };
     const source = try std.mem.concatWithSentinel(a, u8, &.{ consts, body }, 0);
     defer a.free(source);
@@ -297,13 +338,26 @@ fn kernelFor(key: KernelKey) !mlx.mlx_fast_metal_kernel {
     defer a.free(name);
     const in_plain = [_][*:0]const u8{ "X", "W", "SBt", "mdims" };
     const in_tiled = [_][*:0]const u8{ "X", "W", "ST", "BT", "mdims" };
-    const in_names: []const [*:0]const u8 = if (key.tiled) &in_tiled else &in_plain;
-    const out_names = [_][*:0]const u8{"Y"};
+    const in_int8 = [_][*:0]const u8{ "XQ", "XS", "W", "ST", "BT", "mdims" };
+    const in_quant = [_][*:0]const u8{"X"};
+    const in_names: []const [*:0]const u8 = switch (key.kind) {
+        .int8 => &in_int8,
+        .quant => &in_quant,
+        else => if (key.tiled) &in_tiled else &in_plain,
+    };
+    const out_y = [_][*:0]const u8{"Y"};
+    const out_quant = [_][*:0]const u8{ "XQ", "XS" };
+    const out_names: []const [*:0]const u8 = if (key.kind == .quant) &out_quant else &out_y;
     const in_vec = mlx.mlx_vector_string_new_data(in_names.ptr, in_names.len);
     defer _ = mlx.mlx_vector_string_free(in_vec);
-    const out_vec = mlx.mlx_vector_string_new_data(&out_names, out_names.len);
+    const out_vec = mlx.mlx_vector_string_new_data(out_names.ptr, out_names.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
-    const header: [*:0]const u8 = if (key.kind == .prefill) (try prefillHeader()).ptr else HEADER;
+    const header: [*:0]const u8 = switch (key.kind) {
+        .prefill => (try prefillHeader()).ptr,
+        .quant => QUANT_HEADER,
+        .int8 => (try int8Header()).ptr,
+        else => HEADER,
+    };
     const k = mlx.mlx_fast_metal_kernel_new(name.ptr, in_vec, out_vec, source.ptr, header, true, false);
     if (k.ctx == null) return error.MetalKernelCompileFailed;
     try kernels.put(a, key, k);
@@ -402,6 +456,81 @@ fn run(key: KernelKey, rows: c_int, x: mlx.mlx_array, xs: []const c_int, weights
     return y;
 }
 
+fn applyKernel(mk: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_config, ins: []const mlx.mlx_array, outs: []mlx.mlx_array, s: mlx.mlx_stream) !void {
+    const in_vec = mlx.mlx_vector_array_new_data(ins.ptr, ins.len);
+    defer _ = mlx.mlx_vector_array_free(in_vec);
+    var out_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(out_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&out_vec, mk, in_vec, cfg, s));
+    for (outs, 0..) |*o, i| try mlx.check(mlx.mlx_vector_array_get(o, out_vec, i));
+}
+
+/// The int8 prefill's quantizer over `x` ([rows, K] bf16, contiguous): each 64-group's int8 codes in MLX's K order
+/// [rpad, K], and per row the f32 group scales then the f32 group sums [rpad, 2 * K / 64]; rows padded to 64 as zeros.
+pub fn int8QuantizeRows(x: mlx.mlx_array, k: c_int, bits: c_int, s: mlx.mlx_stream) ![2]mlx.mlx_array {
+    const rpad = @divTrunc(mlx.getShape(x)[0] + 63, 64) * 64;
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rpad, k }, 2, .int8));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rpad, 2 * @divExact(k, 64) }, 2, .float32));
+    const tx = @divTrunc(@divExact(k, 8) + 31, 32) * 32;
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, tx, rpad, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, @min(tx, 256), 1, 1));
+    const qk = try kernelFor(.{ .kind = .quant, .tiled = true, .tmr = 0, .k = k, .n = 0, .gs = 64, .sk = 1, .bits = bits });
+    var q: [2]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new() };
+    errdefer for (q) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    try applyKernel(qk, cfg, &.{x}, &q, s);
+    return q;
+}
+
+/// The int8 prefill of a prompt-width call on a tiled weight, or null where it declines: 5-bit codes (MLX's int8
+/// loader reads 4, 6 and 8) or a width that is no multiple of 64 (its output tile); the fp prefill serves those.
+fn int8Prefill(t: Tiled, rows: c_int, x: mlx.mlx_array, xs: []const c_int, n: c_int, k: c_int, s: mlx.mlx_stream) !?mlx.mlx_array {
+    if (t.bits == 5) {
+        if (!int8_declined_logged) {
+            int8_declined_logged = true;
+            log.info("[lane] int8 prefill declined: 5-bit weights (MLX's int8 loader reads 4, 6 and 8 bits); the fp prefill serves them\n", .{});
+        }
+        return null;
+    }
+    if (@rem(n, 64) != 0) return null;
+    const rpad = @divTrunc(rows + 63, 64) * 64;
+    var x2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x2);
+    try mlx.check(mlx.mlx_reshape(&x2, x, &[_]c_int{ rows, k }, 2, s));
+    var xc = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(xc);
+    try mlx.check(mlx.mlx_contiguous(&xc, x2, false, s));
+    const q = try int8QuantizeRows(xc, k, t.bits, s);
+    defer for (q) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const mdims = newMdims(rows);
+    defer _ = mlx.mlx_array_free(mdims);
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rows, n }, 2, .bfloat16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divExact(n, 64) * 128, @divExact(rpad, 64), 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+    const mk = try kernelFor(.{ .kind = .int8, .tiled = true, .tmr = 64, .k = k, .n = n, .gs = 64, .sk = 1, .ntot = t.ntot, .r0 = t.r0, .nt = t.nt, .bits = t.bits });
+    var y2: [1]mlx.mlx_array = .{mlx.mlx_array_new()};
+    defer _ = mlx.mlx_array_free(y2[0]);
+    try applyKernel(mk, cfg, &.{ q[0], q[1], t.w, t.st, t.bt, mdims }, &y2, s);
+    var shape: [8]c_int = undefined;
+    @memcpy(shape[0 .. xs.len - 1], xs[0 .. xs.len - 1]);
+    shape[xs.len - 1] = n;
+    var y = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_reshape(&y, y2[0], &shape, xs.len, s));
+    int8_prefill_engaged += 1;
+    if (!int8_logged) {
+        int8_logged = true;
+        log.info("[lane] int8 prefill engaged: {d}-bit weights tiled for the bound DFlash drafter, prompt rows quantized to int8 per 64-group (LOSSY; `int8_prefill: false` turns it off)\n", .{t.bits});
+    }
+    return y;
+}
+
 /// `x [..., K] @ w.T` for a weight `tileInPlace` re-ordered, at any row count;
 /// null for every other weight. Up to MAX_ROWS rows a tile-aligned view takes
 /// the lane kernel's bits, past it (or unaligned) MLX's prompt-width qmm.
@@ -416,6 +545,9 @@ pub fn tiledQmm(x: mlx.mlx_array, w: mlx.mlx_array, s: mlx.mlx_stream) !?mlx.mlx
     for (xs[0 .. xs.len - 1]) |d| rows *= d;
     const coop = t.nt == 64;
     const lane = rows <= MAX_ROWS and @rem(t.r0, t.nt) == 0 and (!coop or coopFor(n));
+    if (!lane and rows > MAX_ROWS and int8Armed(t.owner)) {
+        if (try int8Prefill(t, rows, x, xs, n, k, s)) |y| return y;
+    }
     const key: KernelKey = if (lane)
         .{ .kind = if (coop) .coop else .narrow, .tiled = true, .tmr = tmrFor(rows), .k = k, .n = n, .gs = 64, .sk = splitK(n, k), .ntot = t.ntot, .r0 = t.r0, .bits = t.bits }
     else
@@ -722,6 +854,82 @@ test "lane_qmm: past 128 rows a weight tiled in place gives MLX's qmm bits at 4,
             }
         };
     };
+}
+
+/// `x` with each 64-group quantized to int8 as the int8 prefill does (`rint(x * 127 / amax)` in f32), dequantized, in f32.
+fn int8Activation(x: mlx.mlx_array, k: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    const rows = @divExact(@as(c_int, @intCast(mlx.mlx_array_size(x))), k);
+    var t: [9]mlx.mlx_array = undefined;
+    for (&t) |*a| a.* = mlx.mlx_array_new();
+    defer for (t) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const c127 = mlx.mlx_array_new_float(127.0);
+    defer _ = mlx.mlx_array_free(c127);
+    try mlx.check(mlx.mlx_astype(&t[0], x, .float32, s));
+    try mlx.check(mlx.mlx_reshape(&t[1], t[0], &[_]c_int{ rows, @divExact(k, 64), 64 }, 3, s));
+    try mlx.check(mlx.mlx_abs(&t[2], t[1], s));
+    try mlx.check(mlx.mlx_max_axis(&t[3], t[2], 2, true, s));
+    try mlx.check(mlx.mlx_divide(&t[4], c127, t[3], s));
+    try mlx.check(mlx.mlx_multiply(&t[5], t[1], t[4], s));
+    try mlx.check(mlx.mlx_round(&t[6], t[5], 0, s));
+    try mlx.check(mlx.mlx_divide(&t[7], t[3], c127, s));
+    try mlx.check(mlx.mlx_multiply(&t[8], t[6], t[7], s));
+    var out = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_reshape(&out, t[8], &[_]c_int{ rows, k }, 2, s));
+    try mlx.check(mlx.mlx_array_eval(out));
+    return out;
+}
+
+test "lane_qmm: int8 prefill on a tiled weight is the int8 activation's fp32 product at 4, 6 and 8 bits and both column tiles, whole and for every row view; 5 bits keeps the fp prefill's bits" {
+    if (!@import("../../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const owner: usize = 7;
+    defer release(owner);
+    setInt8Prefill(owner, true);
+    // 1056 columns tile a 4-bit weight at 32 (a GDN joined projection's shape; its view starts at row 544), 1024 at 64.
+    for ([_][2]c_int{ .{ 4, 1024 }, .{ 4, 1056 }, .{ 5, 1024 }, .{ 6, 1024 }, .{ 8, 1024 } }) |c| {
+        const bits: u32 = @intCast(c[0]);
+        const n: c_int = c[1];
+        const widths = [_]c_int{ n - 512, 512 };
+        const k: c_int = 1024;
+        const t = try quantizedBits(n, k, bits, 600 + bits + @as(u64, @intCast(n)), s);
+        defer for (t) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        const view = [3]mlx.mlx_array{ try rowsOf(t[0], n - 512, 512, s), try rowsOf(t[1], n - 512, 512, s), try rowsOf(t[2], n - 512, 512, s) };
+        defer for (view) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        const rows: c_int = 300;
+        const x = try randBf16(&.{ rows, k }, 1.0, 50 + bits, s);
+        defer _ = mlx.mlx_array_free(x);
+        const xq = try int8Activation(x, k, s);
+        defer _ = mlx.mlx_array_free(xq);
+        var truths: [2]mlx.mlx_array = undefined;
+        for ([_][3]mlx.mlx_array{ t, view }, 0..) |w, i| truths[i] = try fp32Truth(xq, w, bits, s);
+        defer for (truths) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        try testing.expect(try tileInPlace(owner, t[0], t[1], t[2], bits, 64, &widths, s) > 0);
+        for ([_]mlx.mlx_array{ t[0], view[0] }, 0..) |w, i| {
+            const before = int8_prefill_engaged;
+            const y = (try tiledQmm(x, w, s)).?;
+            defer _ = mlx.mlx_array_free(y);
+            if (bits == 5 or @rem(mlx.getShape(w)[0], 64) != 0) {
+                try testing.expectEqual(before, int8_prefill_engaged);
+                setInt8Prefill(owner, false);
+                const fp = (try tiledQmm(x, w, s)).?;
+                defer _ = mlx.mlx_array_free(fp);
+                setInt8Prefill(owner, true);
+                try testing.expect(try bitEqual(y, fp, s));
+            } else {
+                try testing.expect(int8_prefill_engaged > before);
+                // Only the bf16 output and the f32 group sums' order separate it from the int8 activation's product.
+                try testing.expect(try relErr(y, truths[i], s) < 3e-3);
+            }
+        }
+    }
 }
 
 test "lane_qmm: releasing one model's tiled weights keeps another's" {

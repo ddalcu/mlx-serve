@@ -502,7 +502,11 @@ License).
 `src/sdk/blocks/qmm/lane_qmm.zig`'s `PREFILL` kernel ports MLX's affine `qmm_t_nax`
 (`quantized_nax.h`) to a tiled weight layout and inlines `steel/gemm/nax.h`
 with the headers it includes, embedded from the pinned submodule (Copyright
-(c) 2023-2025 Apple Inc., MIT License).
+(c) 2023-2025 Apple Inc., MIT License). Its int8 prefill
+(`src/kernels/qmm/lane_qmm_int8.metal`, `lane_qmm_int8_head.metal`,
+`lane_qmm_int8_quant.metal`) ports MLX's `affine_qmm_t_int_nax`,
+`QuantizedBlockLoaderInt` and `affine_quantize_rows` (`quantized_nax.h`) the
+same way.
 
 `src/plugins/deepseek_v41/kernels/gemv_twin.metal` ports MLX's `GEMVKernel`
 (`gemv.h`), and `src/plugins/deepseek_v41/kernels/gate_gemm_nt.metal` and

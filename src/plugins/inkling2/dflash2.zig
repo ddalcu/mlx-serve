@@ -171,7 +171,7 @@ pub const Drafter = struct {
         errdefer d.release();
         var g = Graph.init(gpa, s);
         defer g.deinit();
-        var at: bundled.At = .{ .owned = &d.owned, .w = &w, .g = &g };
+        var at: bundled.At = .{ .owned = &d.owned, .src = w.source(), .g = &g };
 
         d.layers = try gpa.alloc(Layer, cfg.layers);
         for (d.layers, 0..) |*L, i| {
