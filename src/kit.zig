@@ -134,6 +134,7 @@ pub const blocks = struct {
     };
     pub const qmm = struct {
         pub const lane_qmm = @import("turbonax").lane_qmm;
+        pub const lane_qmm_state = @import("sdk/blocks/qmm/lane_qmm_state.zig");
         pub const mxfp8_qmv = @import("sdk/blocks/qmm/mxfp8_qmv.zig");
         pub const qmm_int8 = @import("turbonax").qmm_int8;
         pub const qmv2 = @import("sdk/blocks/qmm/qmv2.zig");
@@ -166,6 +167,7 @@ pub const blocks = struct {
         pub const lane_attn = @import("turbonax").lane_attn;
         pub const masks = @import("sdk/blocks/attention/masks.zig");
         pub const nax_attention = @import("turbonax").nax_attention;
+        pub const nax_attention_state = @import("sdk/blocks/attention/nax_attention_state.zig");
         pub const row_attn = @import("sdk/blocks/attention/row_attn.zig");
         pub const sdpa = @import("sdk/blocks/attention/sdpa.zig");
     };

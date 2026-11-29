@@ -42,14 +42,6 @@ plugins.deepseek_v4.deepseek_v4.dec_chain_cfg_cache
 plugins.deepseek_v4.deepseek_v4.emit_cfg_cache
 plugins.glm5_next.glm5_next.hc_pre_probed
 plugins.glm5_next.glm5_next.hc_pre_tpg
-plugins.glm5_next.stream.fusion.gate_up_route
-plugins.glm5_next.stream.fusion.join
-plugins.glm5_next.stream.fusion.kda_in
-plugins.glm5_next.stream.fusion.kda_route
-plugins.glm5_next.stream.fusion.pair
-plugins.glm5_next.stream.fusion.pred
-plugins.glm5_next.stream.kda_percore.prompt
-plugins.glm5_next.stream.kda_prologue.prompt
 plugins.ltx.diffvae_forward.tile_budget_cached
 plugins.minimax_h3.glue.enabled_cache
 sdk.blocks.moe.moe_affine4.env_enabled
@@ -57,10 +49,6 @@ sdk.blocks.moe.moe_affine4.views_enabled
 plugins.qwen4_exp.ple_gpu.dispatches
 plugins.qwen4_exp.qsa.gather.qsa_nax_os_cached
 plugins.qwen4_exp.qsa.pooled.qsa_pool_rope_tpl_count
-plugins.qwen4_exp.qsa_decode.cfgs
-plugins.qwen4_exp.qsa_decode.env_enabled
-plugins.qwen4_exp.qsa_decode_cuda.env_enabled
-plugins.qwen4_exp.qsa_mask.env_enabled
 plugins.qwen_image.qwen_image.band_budget_bytes
 sdk.ane.offload.chip_brand_buf
 sdk.ane.offload.chip_brand_len

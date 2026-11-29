@@ -505,11 +505,12 @@ License; its oMLX parts Apache-2.0) holds the NAX GEMMs mlx-serve calls: the gat
 MoE GEMMs (`kit.blocks.moe.gather_qmm_nax`) and the W8A8 int8 tile. mlx-serve pins it
 by URL and hash in build.zig.zon; the kit ships it as `lib/turbonax/`.
 
-`src/sdk/blocks/qmm/lane_qmm.zig`'s `PREFILL` kernel ports MLX's affine `qmm_t_nax`
+TurboNAX's `src/qmm/lane_qmm.zig` (moved there from `src/sdk/blocks/qmm/lane_qmm.zig`)
+has a `PREFILL` kernel that ports MLX's affine `qmm_t_nax`
 (`quantized_nax.h`) to a tiled weight layout and inlines `steel/gemm/nax.h`
 with the headers it includes, embedded from the pinned submodule (Copyright
 (c) 2023-2025 Apple Inc., MIT License). Its int8 prefill
-(`src/kernels/qmm/lane_qmm_int8.metal`, `lane_qmm_int8_head.metal`,
+(TurboNAX's `src/qmm/lane_qmm_int8.metal`, `lane_qmm_int8_head.metal`,
 `lane_qmm_int8_quant.metal`) ports MLX's `affine_qmm_t_int_nax`,
 `QuantizedBlockLoaderInt` and `affine_quantize_rows` (`quantized_nax.h`) the
 same way.

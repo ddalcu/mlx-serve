@@ -1086,6 +1086,8 @@ gpu	323	sdk.blocks.attention.nax_attention_test.test.int8 Q/K quantizers: codes 
 gpu	4135	sdk.blocks.attention.nax_attention_test.test.nax attention 192/128: key-range passes reproduce one dispatch bit for bit
 gpu	2048	sdk.blocks.attention.nax_attention_test.test.nax attention 256 int8 QK: causal prefill tracks fp32 attention, tails and offset keys included
 gpu	3944	sdk.blocks.attention.nax_attention_test.test.nax attention q/k 192 (MiMo) or 128 (Flint), v 128: causal, windowed and sunk prefill track fp32 attention
+cpu	1	sdk.blocks.attention.nax_attention_test.test.nax attention: a long causal prefill splits into ~8k-key passes, a window never does
+cpu	7	sdk.blocks.attention.nax_attention_test.test.nax attention 256 int8 QK: verify widths decline
 gpu	3000	sdk.blocks.attention.qkv_mpp_test.test.qkv_mpp: the packed-KV matmul2d attention matches float64 at kv8 and kv4 (t_q 1, 4, 8; 2 to 11 splits; a short cache); the next head, a dropped page and no causal limit fail
 gpu	246	sdk.blocks.attention.row_attn.test.row_attn: a tree node equals the one-row step over its own path's keys
 gpu	146	sdk.blocks.attention.row_attn.test.row_attn: every window row equals the one-row step at its position, and matches MLX's sdpa
@@ -1121,6 +1123,8 @@ gpu	633	sdk.blocks.dit.int8_attn_test.test.int8 attention equals sdpa within qua
 gpu	664	sdk.blocks.dit.int8_attn_test.test.int8 attention equals sdpa within quantization error (MHA, whole blocks)
 gpu	32	sdk.blocks.dit.int8_attn_test.test.int8 attention heads: a batch of f16 rows equals sdpa row for row, in sdpa's layout and dtype
 gpu	524	sdk.blocks.dit.int8_attn_test.test.int8 attention reads a v wider than q (a LoRA-adapted v_proj comes out f32) as the same values
+gpu	1386	sdk.blocks.dit.int8_attn_test.test.int8 attention equals sdpa within quantization error (fewer queries than keys)
+cpu	1	sdk.blocks.dit.int8_attn_test.test.int8 attention declines where the matrix unit is absent, so a default-on machine without NAX keeps sdpa
 gpu	443	sdk.blocks.dit.w8a8.test.w8a8 GEMM stores an output past 2^31 elements where it belongs
 gpu	710	sdk.blocks.dit.w8a8.test.w8a8 interleaved gate/up GEMM equals silu(gate) * up
 gpu	1166	sdk.blocks.dit.w8a8.test.w8a8 linear matches the dense matmul, edge tiles included
@@ -1195,6 +1199,15 @@ gpu	2205	sdk.blocks.moe.turbonax_test.test.segmented NAX sorted gather: a gate/u
 gpu	4083	sdk.blocks.moe.turbonax_test.test.segmented NAX sorted gather: weighted paired SwiGLU matches unweighted times row_wt bit for bit
 gpu	38214	sdk.blocks.moe.turbonax_test.test.staged NAX sorted gather is the seg/db kernels' words at DeepSeek-V4.1's routed experts (NVFP4 and MXFP4, every staged tile, odd prompt rows)
 gpu	399	sdk.blocks.moe.turbonax_test.test.staged NAX sorted gather: tiles cut taller than the kernel's tile (a planted plan mismatch) lose rows and differ
+cpu	1	sdk.blocks.moe.turbonax_test.test.staged NAX gate/up: DeepSeek-V4.1's one-pass and 8192-row calls take the seg 128 schedule, narrower calls the staged one
+cpu	1	sdk.blocks.moe.turbonax_test.test.segmented NAX sorted gather: a failed canary keeps an earlier op's latch and drops its own
+cpu	1	sdk.blocks.moe.turbonax_test.test.segmented NAX sorted gather planner selects measured shape classes
+gpu	4	sdk.blocks.moe.turbonax_test.test.segmented NAX paired SwiGLU refuses scales it cannot bind
+gpu	4035	sdk.blocks.moe.turbonax_test.test.segmented NAX sorted and row-mapped gathers match float64 on every format; shifted experts and a late row map fail
+gpu	4900	sdk.blocks.moe.turbonax_test.test.segmented NAX paired SwiGLU matches float64 on every format and with NVFP4 per-expert scales; shifted experts and a dropped scale fail
+gpu	52025	sdk.blocks.moe.turbonax_test.test.TurboNAX gemm int8 correct
+gpu	186229	sdk.blocks.moe.turbonax_test.test.TurboNAX gemm bf16 correct
+gpu	11019	sdk.blocks.moe.turbonax_test.test.TurboNAX w8a8 tile is the bits of its int8 GEMM
 gpu	442	sdk.blocks.moe.gather_qmv.test.fused gate+up+SwiGLU expert kernel is bit-identical to the split gatherQmv path
 gpu	732	sdk.blocks.moe.gather_qmv.test.gatherQmv is no worse than stock gather_qmm vs fp32 dequant ground truth
 gpu	234	sdk.blocks.moe.gather_qmv.test.gatherQmv nvfp4 is no worse than stock gather_qmm vs fp32 dequant ground truth
@@ -1237,6 +1250,7 @@ gpu	13682	sdk.blocks.qmm.lane_qmm_test.test.lane_qmm: every row of an R-row call
 gpu	14703	sdk.blocks.qmm.lane_qmm_test.test.lane_qmm: past 128 rows a weight tiled in place gives MLX's qmm bits at 4, 5, 6 and 8 bits, whole and for every row view
 gpu	551	sdk.blocks.qmm.lane_qmm_test.test.lane_qmm: prompt-width calls on a tiled weight leave the plan caches at their lane-width size
 gpu	439	sdk.blocks.qmm.lane_qmm_test.test.lane_qmm: releasing one model's tiled weights keeps another's
+gpu	7456	sdk.blocks.qmm.lane_qmm_test.test.lane_qmm: int8 prefill on a tiled weight is the int8 activation's fp32 product at 4, 6 and 8 bits and both column tiles, whole and for every row view; 5 bits keeps the fp prefill's bits
 gpu	1829	sdk.blocks.qmm.mxfp8_qmv.test.mxfp8 qmv: 1..8 rows no worse than MLX's matmul against the fp32 truth (K a whole step and not)
 gpu	364	sdk.blocks.qmm.mxfp8_qmv.test.mxfp8 qmv: every e4m3 weight byte under every e8m0 scale code reads as MLX's mxfp8 dequant (NaN codes, subnormals, 2^-127..2^127)
 gpu	29	sdk.blocks.qmm.qmm_int8_test.test.qmm_int8: a failing kernel test leaves no latch for the next test
@@ -1245,11 +1259,17 @@ gpu	20	sdk.blocks.qmm.qmm_int8_test.test.qmm_int8: a row count that is not a who
 gpu	316	sdk.blocks.qmm.qmm_int8_test.test.qmm_int8: a width that is not a whole tile keeps the bar (GDN b/a projections)
 gpu	425	sdk.blocks.qmm.qmm_int8_test.test.qmm_int8: error stays within a small multiple of stock at prompt width
 gpu	365	sdk.blocks.qmm.qmm_int8_test.test.qmm_int8: the fused rotation equals rotating first, bit for bit
+gpu	2	sdk.blocks.qmm.qmm_int8_test.test.qmm_int8: sibling projections of one activation quantize it once
+cpu	1	sdk.blocks.qmm.qmm_int8_test.test.qmm_int8: a CPU-stream call declines
+cpu	1	sdk.blocks.qmm.qmm_int8_test.test.qmm_int8: declines below its row floor
 gpu	284	sdk.blocks.qmm.qmv2.test.qmv2.qmm: routing per generation; legacy is the old dispatch byte for byte
 gpu	289	sdk.blocks.qmm.qmv2.test.qmv2: no worse than stock quantized_matmul against f32 truth (bf16 + f16, M 1..16, every geometry, both bias layouts)
 gpu	70	sdk.blocks.qmm.qmv_nax2_test.test.qmv_nax2 narrow: no worse than stock quantized_matmul against f32 truth (M 6..16)
 gpu	84	sdk.blocks.qmm.qmv_nax2_test.test.qmv_nax2 narrow: row tiling holds across and past a 16-row block
 gpu	346	sdk.blocks.qmm.qmv_nax2_test.test.qmv_nax2 narrow: the half dequant is bit-identical to the f32 dequant
+cpu	1	sdk.blocks.qmm.qmv_nax2_test.test.qmv_nax2.formFor: routes 6..16 narrow and declines everything else
+cpu	1	sdk.blocks.qmm.qmv_nax2_test.test.qmv_nax2: a CPU-stream call declines
+cpu	1	sdk.blocks.qmm.qmv_nax2_test.test.qmv_nax2: every real Bonsai projection shape routes at verify width
 gpu	13062	sdk.blocks.qmm.rowqmv.test.rowqmv.experts: rows are width-invariant bit for bit and match the f32 SwitchMLP
 gpu	1939	sdk.blocks.qmm.rowqmv.test.rowqmv.qmv: a one-row call is bit-equal to stock quantized_matmul at 4, 6 and 8 bits
 gpu	3994	sdk.blocks.qmm.rowqmv.test.rowqmv.qmv: every row of an R-row call equals its one-row call bit for bit, and matches f32 truth
