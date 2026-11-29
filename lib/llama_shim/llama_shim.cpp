@@ -184,8 +184,9 @@ int32_t mlx_llama_tokenize(mlx_llama_engine *e, const char *text, int32_t text_l
 }
 
 int32_t mlx_llama_token_to_piece(mlx_llama_engine *e, int32_t token, char *buf, int32_t buf_cap) {
-    // lstrip=0, special=false: render the literal piece bytes.
-    return llama_token_to_piece(e->vocab, (llama_token)token, buf, buf_cap, 0, false);
+    // lstrip=0, special=true: a control token renders its text, as the MLX path does, so the host can split the
+    // channels it marks (Inkling's `<|end_message|>`); end of generation is left empty by the bridge.
+    return llama_token_to_piece(e->vocab, (llama_token)token, buf, buf_cap, 0, true);
 }
 
 const char *mlx_llama_chat_template(mlx_llama_engine *e) {
@@ -362,7 +363,7 @@ static int32_t mtp_catch_up(mlx_llama_ctx *c, const Row *rows, int32_t n) {
         const int32_t idx = llama_batch_ext_add_token(c->dbatch, rows[i].seq, rows[i].tok);
         if (idx < 0) return -1;
         llama_batch_ext_set_pos(c->dbatch, idx, &rows[i].pos);
-        if (!llama_batch_ext_set_embd_token(c->dbatch, idx, { hrow, 1, w })) return -1;
+        if (!llama_batch_ext_set_embd_state(c->dbatch, idx, { hrow, 1, w })) return -1;
     }
     const int32_t rc = llama_process(c->dft, LLAMA_PROCESS_TYPE_DECODE, c->dbatch);
     if (rc != 0) return rc;
@@ -524,7 +525,7 @@ static int32_t draft(mlx_llama_ctx *c, int32_t seq, llama_token id_last, llama_p
         if (idx < 0) break;
         const llama_pos p = pos0 + n;
         llama_batch_ext_set_pos(c->dbatch, idx, &p);
-        if (!llama_batch_ext_set_embd_token(c->dbatch, idx, { c->draft_h.data(), 1, w })) break;
+        if (!llama_batch_ext_set_embd_state(c->dbatch, idx, { c->draft_h.data(), 1, w })) break;
         llama_batch_ext_set_output_logits(c->dbatch, idx, true);
         if (llama_process(c->dft, LLAMA_PROCESS_TYPE_DECODE, c->dbatch) != 0) break;
         const float *logits = llama_get_logits_ith(c->dft, idx);
