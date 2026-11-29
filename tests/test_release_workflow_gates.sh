@@ -631,3 +631,5 @@ check("--summary all" in ps1,
 
 sys.exit(FAIL)
 EOF
+
+python3 scripts/swiftpm_checkouts_match_test.py
