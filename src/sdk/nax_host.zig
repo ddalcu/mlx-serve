@@ -11,6 +11,9 @@ pub const sigmoidTable = @import("blocks/hc/hc_prefill.zig").sigmoidTable;
 /// MLX's steel NAX headers (defines, type_traits, integral_constant, nax), which TurboNAX's MLX-order GEMM inlines.
 pub const steel = @import("mlx_steel_sources");
 
+/// The lane GEMM's host state (its int8 prefill's owners).
+pub const lane_int8_owners = @import("blocks/qmm/lane_qmm_state.zig").int8_owners_shared;
+
 /// The unfused SwiGLU references of the gathers' tests.
 pub const clampedSwiGLU = @import("blocks/mlp/activations.zig").clampedSwiGLU;
 pub const fusedSwiGLU = @import("blocks/mlp/fused_activations.zig").fusedSwiGLU;

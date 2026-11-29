@@ -22,7 +22,7 @@ const BitsCache = @import("../../sdk/quant/params.zig").BitsCache;
 const AttnDqCopy = @import("../../sdk/blocks/attention/decode_attn_quant.zig").AttnDqCopy;
 const QkAngleSlot = @import("../../sdk/blocks/rope/qk_norm_rope.zig").QkAngleSlot;
 const DtypeCastCache = @import("../../mlx/dtype.zig").DtypeCastCache;
-const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
+const lane_qmm = @import("turbonax").lane_qmm;
 const Outside = @import("outside.zig").Outside;
 const outside_quant = @import("../../sdk/quant/outside.zig");
 

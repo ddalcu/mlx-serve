@@ -25,7 +25,7 @@ const Transformer = @import("../../engines/mlx/transformer.zig").Transformer;
 const qwen3_5 = @import("plugin.zig");
 const tape_mod = @import("../../engines/mlx/plugin/tape.zig");
 const tree_mod = @import("../../engines/mlx/spec/tree.zig");
-const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
+const lane_qmm = @import("turbonax").lane_qmm;
 const naxAvailable = @import("../../mlx/device.zig").naxAvailable;
 const dflash_mod = @import("../../engines/mlx/spec/dflash/dflash.zig");
 

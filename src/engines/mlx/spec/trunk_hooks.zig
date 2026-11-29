@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
-const lane_qmm = @import("../../../sdk/blocks/qmm/lane_qmm.zig");
+const lane_qmm = @import("turbonax").lane_qmm;
 const naxAvailable = @import("../../../mlx/device.zig").naxAvailable;
 const gdnDecodeRecurEnabled = @import("../../../sdk/blocks/gdn/decode_fused.zig").gdnDecodeRecurEnabled;
 const FusedRows = @import("../../../sdk/blocks/linear/fused_rows.zig").FusedRows;

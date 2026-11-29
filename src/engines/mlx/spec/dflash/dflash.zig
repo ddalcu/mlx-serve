@@ -39,7 +39,7 @@ const plugin_driver = @import("../../plugin/driver.zig");
 // one requantizer with one chunking discipline is the point.
 const mtp_mod = @import("../../../../sdk/spec/mtp/mtp.zig");
 const simd_qmm = @import("../../../../sdk/blocks/qmm/simd_qmm.zig");
-const lane_qmm = @import("../../../../sdk/blocks/qmm/lane_qmm.zig");
+const lane_qmm = @import("turbonax").lane_qmm;
 const ane_mod = @import("../../../../sdk/ane/offload.zig");
 const lilicorr_mod = @import("lilicorr.zig");
 

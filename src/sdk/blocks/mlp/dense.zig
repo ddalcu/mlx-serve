@@ -2,7 +2,7 @@
 //! Owns DenseMlpWeights, and 1 more.
 
 const mlx = @import("../../../mlx/ffi.zig");
-const lane_qmm = @import("../qmm/lane_qmm.zig");
+const lane_qmm = @import("turbonax").lane_qmm;
 const simd_qmm = @import("../qmm/simd_qmm.zig");
 const naxAvailable = @import("../../../mlx/device.zig").naxAvailable;
 const FUSED_ROWS_MAX_M = @import("../linear/fused_rows.zig").FUSED_ROWS_MAX_M;

@@ -1,7 +1,7 @@
 //! The legacy `Transformer`'s methods over `sdk/blocks/mlp/dense.zig` (what reads the engine's model state).
 
 const mlx = @import("../../../mlx/ffi.zig");
-const lane_qmm = @import("../../../sdk/blocks/qmm/lane_qmm.zig");
+const lane_qmm = @import("turbonax").lane_qmm;
 const simd_qmm = @import("../../../sdk/blocks/qmm/simd_qmm.zig");
 const Transformer = @import("../transformer.zig").Transformer;
 const naxAvailable = @import("../../../mlx/device.zig").naxAvailable;

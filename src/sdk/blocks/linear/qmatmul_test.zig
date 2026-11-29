@@ -51,7 +51,7 @@ test "qmvRows: rows leave the per-row qmv kernels where MLX takes qmv_nax or its
     try testing.expect(qmvRows(false, 6, 640, 2560, 64, 8)); // k < 1024
     // Past the batch limit it is a qmm either way.
     try testing.expect(!qmvRows(false, 13, 2560, 10240, 64, 2));
-    try testing.expect(!@import("../qmm/lane_qmm.zig").qmmNaxSplitK(8, 2560, 100, 64)); // K not a multiple of 64
+    try testing.expect(!@import("turbonax").lane_qmm.qmmNaxSplitK(8, 2560, 100, 64)); // K not a multiple of 64
 }
 
 test "qmatmul: a ternary 2-bit pack routes through qmv2; without the flag it stays stock" {

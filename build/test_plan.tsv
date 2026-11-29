@@ -1232,10 +1232,10 @@ gpu	1924	sdk.blocks.norms.residual_norm.test.fused residual norm chain is bit-id
 gpu	61	sdk.blocks.norms.residual_norm.test.fused residual norm chain: two normed branches, combine norm and both post-norms
 gpu	220	sdk.blocks.norms.residual_norm.test.fused residual+RMSNorm is bit-identical to mlx_add + mlx_fast_rms_norm
 gpu	101142	sdk.blocks.qmm.contract.test.kernel contract qmm: each declared launch is the shipped wrapper's, byte for byte
-gpu	13682	sdk.blocks.qmm.lane_qmm.test.lane_qmm: every row of an R-row call equals its one-row call bit for bit up to 128 rows, at 4, 5, 6 and 8 bits, tiled in place or not, and the product is the fp32 one
-gpu	14703	sdk.blocks.qmm.lane_qmm.test.lane_qmm: past 128 rows a weight tiled in place gives MLX's qmm bits at 4, 5, 6 and 8 bits, whole and for every row view
-gpu	551	sdk.blocks.qmm.lane_qmm.test.lane_qmm: prompt-width calls on a tiled weight leave the plan caches at their lane-width size
-gpu	439	sdk.blocks.qmm.lane_qmm.test.lane_qmm: releasing one model's tiled weights keeps another's
+gpu	13682	sdk.blocks.qmm.lane_qmm_test.test.lane_qmm: every row of an R-row call equals its one-row call bit for bit up to 128 rows, at 4, 5, 6 and 8 bits, tiled in place or not, and the product is the fp32 one
+gpu	14703	sdk.blocks.qmm.lane_qmm_test.test.lane_qmm: past 128 rows a weight tiled in place gives MLX's qmm bits at 4, 5, 6 and 8 bits, whole and for every row view
+gpu	551	sdk.blocks.qmm.lane_qmm_test.test.lane_qmm: prompt-width calls on a tiled weight leave the plan caches at their lane-width size
+gpu	439	sdk.blocks.qmm.lane_qmm_test.test.lane_qmm: releasing one model's tiled weights keeps another's
 gpu	1829	sdk.blocks.qmm.mxfp8_qmv.test.mxfp8 qmv: 1..8 rows no worse than MLX's matmul against the fp32 truth (K a whole step and not)
 gpu	364	sdk.blocks.qmm.mxfp8_qmv.test.mxfp8 qmv: every e4m3 weight byte under every e8m0 scale code reads as MLX's mxfp8 dequant (NaN codes, subnormals, 2^-127..2^127)
 gpu	29	sdk.blocks.qmm.qmm_int8.test.qmm_int8: a failing kernel test leaves no latch for the next test
