@@ -253,7 +253,7 @@ fn settledAvail(need: u64, first: u64, ctx: anytype, comptime measure: fn (@Type
 /// memory that pages to host RAM, so there RAM is the bound (and an allocation failure is a
 /// catchable error, not Metal's process-killing OOM); 0 = none.
 fn loadGpuLimit() u64 {
-    return if (mlx.cudaAvailable()) 0 else mlx.maxRecommendedWorkingSet();
+    return if (mlx.cudaAvailable()) 0 else @import("../../../host/registry/memory_ceiling.zig").deviceWorkingSet();
 }
 
 fn effectiveAvailableBytes(host_avail: u64, proc_avail: u64, gpu_limit: u64) u64 {
@@ -513,6 +513,13 @@ test "effectiveAvailableBytes is capped by the GPU working-set limit" {
     const GB: u64 = 1024 * 1024 * 1024;
     try std.testing.expectEqual(36 * GB, effectiveAvailableBytes(98 * GB, 0, 36 * GB));
     try std.testing.expect(memInsufficientForLoad(70 * GB, effectiveAvailableBytes(98 * GB, 0, 36 * GB)));
+    // A forced ceiling above the device (a preset for a bigger Mac) never lifts the cap past Metal's working set.
+    if (mlx.cudaAvailable()) return;
+    const mc = @import("../../../host/registry/memory_ceiling.zig");
+    const saved = mc.overrides().*;
+    defer mc.overrides().* = saved;
+    mc.overrides().* = .{ .device_working_set = 36 * GB, .static_ceiling = 240 * GB };
+    try std.testing.expectEqual(36 * GB, loadGpuLimit());
 }
 
 test "effectiveAvailableBytes prefers the per-process jetsam headroom when present" {

@@ -194,7 +194,11 @@ its bank format streams through a plugin. The stream is macOS only; Linux and iO
 - **Refuse by name.** An unsupported config, layout or platform is a named error plus a `log.err` line. It never
   falls back to another arch.
 - **No new CLI flags or env levers for one plugin.** Use what the host already has: the GPU ceiling
-  (`MLX_SERVE_GPU_CEILING_MB` for diagnostics), the OS reserve, `--wired-margin-gib`, the per-model `ctx_size`. A diagnostic is a `MLX_SERVE_DIAG` token (absent or `0` = off).
+  (`--gpu-ceiling-gib`, `--memory-preset`, `MLX_SERVE_GPU_CEILING_MB`; a bill reads it as `LoadCtx.gpuCeiling()` or `memory_ceiling.deviceWorkingSet()`, never the device's own), the OS reserve, `--wired-margin-gib`, the per-model `ctx_size`. A diagnostic is a `MLX_SERVE_DIAG` token (absent or `0` = off).
+- **Serve the context the host asks, and report it.** A load reads `LoadCtx.servedContext()` (the number and how it
+  is asked), declares `Caps.served_context`, and reports what it serves with `LoadCtx.reportGrant`; the host
+  advertises that and refuses a longer prompt before prefill. A streamed plugin that does not report still loads
+  (it serves the asked context, and the host warns).
 - **Bill what you allocate.** Memory the plugin allocates is billed by the plugin (`loadBytes`, `promptBytes`), and
   each term is an upper bound it has measured.
 - **No duplicated host code.** If the plugin needs something the host has, the host exposes it through `mlx_host`.

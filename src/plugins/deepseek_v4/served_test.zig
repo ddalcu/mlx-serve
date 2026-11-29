@@ -521,7 +521,7 @@ test "deepseek_v41 served: peak refusal precedes tensor loading and preserves th
     const limits = @import("../../host/registry/memory_ceiling.zig").overrides();
     const old = limits.*;
     defer limits.* = old;
-    limits.* = .{ .static_ceiling = 1, .wired_limit_mb = 0 };
+    limits.* = .{ .static_ceiling = 1, .device_working_set = 1, .wired_limit_mb = 0 };
     const s = try h.prefill(&prompt);
     defer s.deinit();
     try testing.expectEqual(@as(u32, 0), s.cached_tokens);
@@ -554,7 +554,7 @@ test "deepseek_v41 served: idle staging pressure cancels its source before mater
     const limits = @import("../../host/registry/memory_ceiling.zig").overrides();
     const old = limits.*;
     defer limits.* = old;
-    limits.* = .{ .static_ceiling = 1, .wired_limit_mb = 0 };
+    limits.* = .{ .static_ceiling = 1, .device_working_set = 1, .wired_limit_mb = 0 };
     try testing.expectEqual(.done, @import("../../engines/mlx/cache/budget.zig").flushOwedDiskSlices(&h.sch));
     try testing.expectEqual(@as(u64, 0), hc.disk.?.bytes_persisted);
     try testing.expectEqual(@as(u64, 0), hc.residentBytes());

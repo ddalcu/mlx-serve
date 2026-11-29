@@ -24,11 +24,9 @@ fn contextOf(model: *const anyopaque) callconv(.c) u32 {
     return context.getEffectiveContextLength(config(model));
 }
 
-fn pinContext(model: *anyopaque, announce: bool) callconv(.c) u32 {
-    const c: *ModelConfig = @ptrCast(@alignCast(model));
-    const pinned = context.pinAutoContext(c);
-    if (announce) context.logPinnedContext(c, pinned);
-    return pinned;
+/// The v1 slot kept for the layout: the record decides before ready, so nothing is left to freeze.
+fn pinContext(model: *anyopaque, _: bool) callconv(.c) u32 {
+    return contextOf(model);
 }
 
 fn maxSafeContext(model: *const anyopaque) callconv(.c) u32 {
