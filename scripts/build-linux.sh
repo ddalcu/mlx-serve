@@ -130,7 +130,11 @@ else
   echo "== lib/mlx and libjinja-linux.a already staged — nothing to do"
 fi
 echo "$JINJA_WANT" > "$JINJA_STAMP"
-CUDA_ARCH="$CUDA_ARCH" bash scripts/build-ds4-linux.sh
+if [[ "$ds4_warm" != true ]]; then
+  CUDA_ARCH="$CUDA_ARCH" bash scripts/build-ds4-linux.sh
+else
+  echo "== lib/ds4-linux/libds4.so already staged — nothing to do"
+fi
 bash scripts/fetch-llama.sh
 
 # ── mlx-serve ───────────────────────────────────────────────────────────────
