@@ -648,8 +648,13 @@ bounds the inter-token gap, not 4-way aggregate throughput. Guard: `tests/test_p
 
 ### The load preflight never saw the GPU limit
 Defect: with `iogpu.wired_limit_mb` at 36 GB, a 70 GB pack passed the preflight, failed warmup and refused every
-request. Fix: available = min(free, `maxRecommendedWorkingSet()`) at both preflight sites. Embedded engines keep their
-own open-time failure. Guard: `effectiveAvailableBytes is capped by the GPU working-set limit`.
+request. It came back when the forced GPU ceiling (`--memory-preset`, `--gpu-ceiling-gib`) became the reading every bill
+takes: a preset for a 256 GB Mac on a 128 GB one lifted the cap, the slot rows and the served context past Metal's
+working set. Cause: the cap lived at the preflight's call site, not in the reader. Fix: available = min(free, the
+working set) at both preflight sites, and the one reader (`memory_ceiling.deviceWorkingSet`) is the smaller of the forced
+ceiling and Metal's working set, with one warning when a flag asks for more. Embedded engines keep their own open-time
+failure. Guards: `effectiveAvailableBytes is capped by the GPU working-set limit`, `a forced ceiling above this Mac's
+Metal working set plans with the Mac's`.
 
 ### Tokenizer-derived config is set in one place
 Defect: app-loaded models placed every image at the prompt's end. Cause: the user-turn marker and LFM2 image tokens

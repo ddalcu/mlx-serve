@@ -42,12 +42,26 @@ fn getGpuWorkingSetLimit() u64 {
     return if (ws > 0) ws else getMetalBufferLimit();
 }
 
-/// THE working-set limit every bill reads: the operator's forced ceiling (`--gpu-ceiling-gib`, `--memory-preset`,
-/// `MLX_SERVE_GPU_CEILING_MB`), else Metal's recommended working set; 0 when neither is known (CI, no GPU).
-/// A bill that reads `mlx.maxRecommendedWorkingSet()` itself escapes the forced ceiling.
+/// THE working-set limit every bill reads: Metal's recommended working set, lowered to the operator's forced ceiling
+/// (`--gpu-ceiling-gib`, `--memory-preset`, `MLX_SERVE_GPU_CEILING_MB`) when one is set; 0 when neither is known.
+/// A forced ceiling plans a big Mac as a smaller one, never past what Metal grants. A bill that reads
+/// `mlx.maxRecommendedWorkingSet()` itself escapes the forced ceiling.
 pub fn deviceWorkingSet() u64 {
-    if (overrides().static_ceiling) |v| return v;
-    return mlx.maxRecommendedWorkingSet();
+    return workingSetFor(overrides().static_ceiling, mlx.maxRecommendedWorkingSet());
+}
+
+/// PURE: the working set a forced ceiling leaves on a device reporting `device` (0 = unknown: CI, no GPU, where the
+/// forced value stands in).
+pub fn workingSetFor(forced: ?u64, device: u64) u64 {
+    const f = forced orelse return device;
+    return if (device > 0) @min(f, device) else f;
+}
+
+/// One line when a forced ceiling asks for more than this Mac's Metal working set: it plans with the device's.
+fn warnAboveDevice(asked: u64, why: []const u8) void {
+    const device: u64 = mlx.maxRecommendedWorkingSet();
+    if (device == 0 or asked <= device) return;
+    log.warn("[mem] {s} asks {d} GiB, above this Mac's {d} GiB Metal working set: planning with {d} GiB\n", .{ why, asked >> 30, device >> 30, device >> 30 });
 }
 
 /// PURE (unit-testable): the real ceiling a NEW MLX allocation must fit under.
@@ -177,22 +191,23 @@ pub fn contextCeiling() u64 {
     return staticGpuMemoryCeiling() -| metrics.osReserveBytes(metrics.getTotalMemBytes(), mlx.weightsInDeviceMemory());
 }
 
-/// Diagnostic: `MLX_SERVE_GPU_CEILING_MB=N` stands in for the working-set limit in every bill
-/// (absent or 0 = the machine's). It bounds the guards' arithmetic, not what Metal will grant.
+/// Diagnostic: `MLX_SERVE_GPU_CEILING_MB=N` lowers the working-set limit every bill reads (absent or 0 = the
+/// machine's); above the machine's own it plans with the machine's (`deviceWorkingSet`).
 pub fn applyGpuCeilingEnv() void {
     const raw = env.get(.MLX_SERVE_GPU_CEILING_MB) orelse return;
     const mb = std.fmt.parseInt(u64, std.mem.sliceTo(raw, 0), 10) catch return;
     if (mb == 0) return;
     overrides().static_ceiling = mb << 20;
     log.warn("[diag] GPU ceiling forced to {d} MB (MLX_SERVE_GPU_CEILING_MB)\n", .{mb});
+    warnAboveDevice(mb << 20, "MLX_SERVE_GPU_CEILING_MB");
 }
 
 /// `--gpu-ceiling-gib <n>` / `--memory-preset <name>`: the same override as `MLX_SERVE_GPU_CEILING_MB`, set after
-/// it, so a flag wins over the env. It bounds the guards' arithmetic (as if the Mac had this working set), not what
-/// Metal will grant.
+/// it, so a flag wins over the env. The plans run as if the Mac had this working set, never more than its own.
 pub fn forceGpuCeiling(bytes: u64, why: []const u8) void {
     overrides().static_ceiling = bytes;
     log.warn("[mem] GPU ceiling forced to {d} MiB ({s})\n", .{ bytes >> 20, why });
+    warnAboveDevice(bytes, why);
 }
 
 pub const min_ceiling_gib: u32 = 4;
@@ -423,11 +438,35 @@ test "a forced ceiling is the working set every bill reads" {
     overrides().static_ceiling = null;
     try t.expectEqual(@as(u64, mlx.maxRecommendedWorkingSet()), deviceWorkingSet());
     overrides().static_ceiling = try parseMemoryPreset("m5-256");
-    try t.expectEqual(@as(u64, 240) << 30, deviceWorkingSet());
-    try t.expectEqual(@as(u64, 240) << 30, staticGpuMemoryCeiling());
+    const want = workingSetFor(@as(u64, 240) << 30, mlx.maxRecommendedWorkingSet());
+    try t.expectEqual(want, deviceWorkingSet());
+    try t.expectEqual(want, staticGpuMemoryCeiling());
     // The served-context owner decides under the same forced ceiling, less the OS reserve.
     const system = @import("../../sdk/util/system.zig");
     system.osReserveOverride().* = 0;
     defer system.osReserveOverride().* = null;
-    try t.expectEqual(@as(u64, 240) << 30, contextCeiling());
+    try t.expectEqual(want, contextCeiling());
+}
+
+test "a forced ceiling above this Mac's Metal working set plans with the Mac's" {
+    const t = std.testing;
+    const device: u64 = mlx.maxRecommendedWorkingSet();
+    if (device == 0) return error.SkipZigTest; // no Metal device: nothing to stay under
+    const saved = overrides().static_ceiling;
+    defer overrides().static_ceiling = saved;
+    overrides().static_ceiling = device + (16 << 30); // --memory-preset m5-256 on a 128 GB Mac
+    try t.expectEqual(device, deviceWorkingSet());
+    try t.expectEqual(device, staticGpuMemoryCeiling());
+    overrides().static_ceiling = device - (8 << 30); // below it, the forced value stands
+    try t.expectEqual(device - (8 << 30), deviceWorkingSet());
+}
+
+test "workingSetFor: the smaller of the forced ceiling and the device's; an unknown device keeps the forced value" {
+    const t = std.testing;
+    const GiB: u64 = 1 << 30;
+    try t.expectEqual(112 * GiB, workingSetFor(240 * GiB, 112 * GiB));
+    try t.expectEqual(80 * GiB, workingSetFor(80 * GiB, 112 * GiB));
+    try t.expectEqual(240 * GiB, workingSetFor(240 * GiB, 0));
+    try t.expectEqual(112 * GiB, workingSetFor(null, 112 * GiB));
+    try t.expectEqual(@as(u64, 0), workingSetFor(null, 0));
 }

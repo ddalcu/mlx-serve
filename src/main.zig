@@ -439,9 +439,10 @@ fn printUsage(io: std.Io) void {
         \\                      Plan every memory bill (load, context, a
         \\                        streamed expert bank) as if the GPU's
         \\                        working set were <n> GiB (integers 4..4096;
-        \\                        default: the machine's). Bounds the plans,
-        \\                        not what Metal grants. Wins over
-        \\                        MLX_SERVE_GPU_CEILING_MB.
+        \\                        default: the machine's). Never above this
+        \\                        Mac's own Metal working set: above it, the
+        \\                        server warns and plans with the Mac's. Wins
+        \\                        over MLX_SERVE_GPU_CEILING_MB.
         \\  --memory-preset <name>
         \\                      --gpu-ceiling-gib for a named Mac: its RAM
         \\                        less 16 GiB:
