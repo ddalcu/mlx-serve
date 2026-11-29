@@ -66,6 +66,25 @@ pub const Transform = union(enum) {
 
 pub const Mapped = struct { name: []const u8, transform: Transform };
 
+/// Whether an NVFP4 tensor mapped as `m` loads (`weights.loadNvfp4`): a 2-3 dim `.weight` whose only transform is
+/// the gate/up interleave, done on whole rows before the transcode. The claim asks the same, so a set the loader
+/// would refuse goes to llama.cpp instead.
+pub fn nvfp4Loads(m: Mapped, n_dims: u32) bool {
+    return (m.transform == .none or m.transform == .interleave_gate_up) and std.mem.endsWith(u8, m.name, ".weight") and n_dims >= 2 and n_dims <= 3;
+}
+
+test "nvfp4Loads: the claim declines an NVFP4 tensor the loader would refuse" {
+    var buf: [160]u8 = undefined;
+    var hp = std.mem.zeroes(inkling2.Hparams);
+    hp.n_layers = 4;
+    try std.testing.expect(nvfp4Loads(inkling2.mapTensor(&buf, "blk.1.ffn_gate_up_exps.weight", hp).?, 3));
+    try std.testing.expect(nvfp4Loads(.{ .name = "a.weight", .transform = .none }, 2));
+    try std.testing.expect(!nvfp4Loads(.{ .name = "a.weight", .transform = .{ .untile_rows = .{ .start = 0, .unit = 1 } } }, 2));
+    try std.testing.expect(!nvfp4Loads(.{ .name = "a.weight", .transform = .tiled_input }, 2));
+    try std.testing.expect(!nvfp4Loads(.{ .name = "a.weight", .transform = .none }, 1));
+    try std.testing.expect(!nvfp4Loads(.{ .name = "a.bias", .transform = .none }, 2));
+}
+
 pub const Arch = union(enum) {
     qwen35: qwen35.Hparams,
     gemma4: gemma4.Hparams,

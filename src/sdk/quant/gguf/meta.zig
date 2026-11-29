@@ -22,7 +22,11 @@ pub fn unsupportedReason(f: *const gguf.File, buf: []u8) ?[]const u8 {
         const mapped = arch.mapTensor(&name_buf, e.key_ptr.*) orelse return std.fmt.bufPrint(buf, "tensor {s}", .{e.key_ptr.*}) catch "tensor";
         // A tensor the arch skips is never loaded, whatever its type (DeepSeek-V4.1's I32/I64 hash tables), unless
         // the model reads it in place.
-        const served = if (mapped.name.len > 0) arch.serves(mapped.name, e.value_ptr.ty) else arch.readsInPlace(e.key_ptr.*, e.value_ptr.ty);
+        const t = e.value_ptr;
+        const served = if (mapped.name.len > 0)
+            arch.serves(mapped.name, t.ty) and (t.ty != .nvfp4 or @import("arch.zig").nvfp4Loads(mapped, t.n_dims))
+        else
+            arch.readsInPlace(e.key_ptr.*, t.ty);
         if (!served) return std.fmt.bufPrint(buf, "tensor type of {s}", .{e.key_ptr.*}) catch "tensor type";
     }
     return null;

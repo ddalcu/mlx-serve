@@ -104,9 +104,10 @@ fn stackMsgQueries(allocator: std.mem.Allocator, out: *WeightMap, hp: arch_mod.i
 
 /// ggml NVFP4 (64 E2M1 codes in four sub-blocks of 16, each with a UE4M3 scale; byte j of a sub-block holds code j
 /// low and code j + 8 high) as MLX's nvfp4: codes in order, 8 to a u32, one E4M3 scale byte per 16. ggml decodes its
-/// codes doubled against half the scale, the same product; its scale 0x7F (NaN in E4M3) decodes 0.
+/// codes doubled against half the scale, the same product; its scale 0x7F (NaN in E4M3) decodes 0. A scale byte
+/// past 0x7F (ggml's quantizer never writes one) has no E4M3 code at half its value and is refused.
 fn loadNvfp4(allocator: std.mem.Allocator, t: gguf.Tensor, mapped: arch_mod.Mapped, out: *WeightMap) !bool {
-    if (mapped.transform != .none or !std.mem.endsWith(u8, mapped.name, ".weight") or t.n_dims < 2 or t.n_dims > 3) return false;
+    if (mapped.transform != .none or !arch_mod.nvfp4Loads(mapped, t.n_dims)) return false;
     const in: usize = @intCast(t.dims[0]);
     const n_blocks: usize = @intCast(t.elems() / 64);
     const w = try allocator.alloc(u32, n_blocks * 8);
@@ -117,7 +118,8 @@ fn loadNvfp4(allocator: std.mem.Allocator, t: gguf.Tensor, mapped: arch_mod.Mapp
     for (0..n_blocks) |b| {
         const blk = t.data[b * 36 ..][0..36];
         for (0..4) |sb| {
-            const d = blk[sb] & 0x7F;
+            const d = blk[sb];
+            if (d > 0x7F) return error.UnsupportedTensor;
             sc[b * 4 + sb] = if (d == 0x7F) 0 else d;
             const q = blk[4 + sb * 8 ..][0..8];
             const dst = codes[b * 32 + sb * 8 ..][0..8];
@@ -1224,6 +1226,8 @@ test "an MXFP4 tensor loads as MLX mxfp4: mlx's dequant equals ggml's, bit for b
     try mlx.check(mlx.mlx_dequantize(&y, map.get("x.weight").?, map.get("x.scales").?, .{ .ctx = null }, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(4), "mxfp4", .{ .ctx = null }, .{ .value = .float32, .has_value = true }, s));
     try mlx.check(mlx.mlx_array_eval(y));
     try std.testing.expectEqualSlices(f32, ref, mlx.mlx_array_data_float32(y).?[0 .. rows * in]);
+    data[36 + 2] = 0xFF;
+    try std.testing.expectError(error.UnsupportedTensor, loadNvfp4(a, t, .{ .name = "y.weight", .transform = .none }, &map));
 }
 
 test "an NVFP4 tensor loads as MLX nvfp4: mlx's dequant equals ggml's, bit for bit" {
