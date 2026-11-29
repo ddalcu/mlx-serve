@@ -46,6 +46,9 @@ pub const system = @import("sdk/util/system.zig");
 pub const mlx_device = @import("mlx/device.zig");
 /// What TurboNAX (the gathers of `blocks.moe.gather_qmm_nax`) takes from the kit beyond `mlx`, `mlx_device` and `log`.
 pub const nax_host = @import("sdk/nax_host.zig");
+/// TurboNAX, the NAX kernel library the kit ships (`lib/turbonax/`, pinned in mlx-serve's build.zig.zon): a plugin
+/// calls its GEMMs from here rather than pinning a second copy.
+pub const turbonax = @import("turbonax");
 /// The expert stream (`sdk/weights/streamed.zig`): routed experts read from SSD into slot rows, its residency policy and
 /// read pool, for a plugin's own bank format (`expert.stream.StreamOf` over the plugin's bank) or an MLX pack's experts
 /// as downloaded (`Streamed.openPack`). macOS only. The read pool is C a plugin compiles in (`build.zig`

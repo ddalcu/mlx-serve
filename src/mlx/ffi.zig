@@ -632,9 +632,14 @@ pub extern "c" fn mlx_fast_metal_kernel_config_add_template_arg_bool(cls: mlx_fa
 pub extern "c" fn mlx_fast_metal_kernel_config_set_verbose(cls: mlx_fast_metal_kernel_config, verbose: bool) c_int;
 
 pub const mlx_fast_metal_kernel = extern struct { ctx: ?*anyopaque = null };
-/// Every Metal kernel's source and header pass through `kernels.resolve` (the `MLX_SERVE_KERNEL_DIR` override).
+/// Every Metal kernel's source and header pass through `kernels.resolve` (the `MLX_SERVE_KERNEL_DIR` override), and its
+/// name takes the digest of those texts (`kernels.textName`: MLX caches a kernel's library by name).
 pub fn mlx_fast_metal_kernel_new(name: [*:0]const u8, input_names: mlx_vector_string, output_names: mlx_vector_string, source: [*:0]const u8, header: [*:0]const u8, ensure_row_contiguous: bool, atomic_outputs: bool) mlx_fast_metal_kernel {
-    return c_metal_kernel_new(name, input_names, output_names, kernels.resolve(source), kernels.resolve(header), ensure_row_contiguous, atomic_outputs);
+    const src = kernels.resolve(source);
+    const hdr = kernels.resolve(header);
+    const named = kernels.textName(name, src, hdr) orelse return .{ .ctx = null };
+    defer std.heap.c_allocator.free(named);
+    return c_metal_kernel_new(named.ptr, input_names, output_names, src, hdr, ensure_row_contiguous, atomic_outputs);
 }
 const c_metal_kernel_new = @extern(*const fn ([*:0]const u8, mlx_vector_string, mlx_vector_string, [*:0]const u8, [*:0]const u8, bool, bool) callconv(.c) mlx_fast_metal_kernel, .{ .name = "mlx_fast_metal_kernel_new" });
 pub extern "c" fn mlx_fast_metal_kernel_free(cls: mlx_fast_metal_kernel) c_int;
@@ -1065,6 +1070,42 @@ pub fn applyWiredPolicy() WiredPolicyResult {
 
 test "custom Metal kernels run on the Metal backend only" {
     try std.testing.expectEqual(builtin.os.tag.isDarwin(), metalKernelsAvailable());
+}
+
+test "two Metal kernels under one name with different texts each run their own text" {
+    if (noGpuBackend() or virtualGpu()) return error.SkipZigTest;
+    const s = gpuStream();
+    const ins = [_][*:0]const u8{"x"};
+    const outs = [_][*:0]const u8{"y"};
+    const iv = mlx_vector_string_new_data(&ins, ins.len);
+    defer _ = mlx_vector_string_free(iv);
+    const ov = mlx_vector_string_new_data(&outs, outs.len);
+    defer _ = mlx_vector_string_free(ov);
+    const x = mlx_array_new_data(&[_]f32{0}, &[_]c_int{1}, 1, .float32);
+    defer _ = mlx_array_free(x);
+    var got: [2]f32 = undefined;
+    for ([_][*:0]const u8{ "y[0] = x[0] + 1.0f;", "y[0] = x[0] + 2.0f;" }, &got) |src, *g| {
+        const k = mlx_fast_metal_kernel_new("msv_test_one_name_two_texts", iv, ov, src, "", true, false);
+        if (k.ctx == null) return error.MetalKernelCompileFailed;
+        defer _ = mlx_fast_metal_kernel_free(k);
+        const cfg = mlx_fast_metal_kernel_config_new();
+        defer _ = mlx_fast_metal_kernel_config_free(cfg);
+        try check(mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{1}, 1, .float32));
+        try check(mlx_fast_metal_kernel_config_set_grid(cfg, 1, 1, 1));
+        try check(mlx_fast_metal_kernel_config_set_thread_group(cfg, 1, 1, 1));
+        const in_vec = mlx_vector_array_new_data(&[_]mlx_array{x}, 1);
+        defer _ = mlx_vector_array_free(in_vec);
+        var out_vec = mlx_vector_array_new();
+        defer _ = mlx_vector_array_free(out_vec);
+        try check(mlx_fast_metal_kernel_apply(&out_vec, k, in_vec, cfg, s));
+        var y = mlx_array_new();
+        defer _ = mlx_array_free(y);
+        try check(mlx_vector_array_get(&y, out_vec, 0));
+        try check(mlx_array_eval(y));
+        try check(mlx_array_item_float32(g, y));
+    }
+    try std.testing.expectEqual(@as(f32, 1), got[0]);
+    try std.testing.expectEqual(@as(f32, 2), got[1]);
 }
 
 /// Evaluates every array reachable through `value`'s fields (structs, optionals, arrays, slices),
