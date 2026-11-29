@@ -1,4 +1,5 @@
-//! Static C extern bindings for webp/decode.h (and src/windows_stubs.c on Windows).
+//! Static C extern bindings matching `libwebp >= 1.6.0` `webp/decode.h` (and `src/windows_stubs.c` on Windows).
+//! Re-verify signatures against `webp/decode.h` on libwebp bumps.
 
 pub extern "c" fn WebPDecodeRGBA(
     data: [*]const u8,

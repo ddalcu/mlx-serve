@@ -129,8 +129,9 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .root_module = mods[0],
         .win32_manifest = if (windows) b.path("src/windows/mlx-serve.manifest") else null,
     });
-    // libds4.so and libmlx.so resolve their CUDA/BLAS DT_NEEDED libs at runtime on the GPU host,
-    // allowing warm CI and non-CUDA builds to link without the CUDA runtime packages installed.
+    // Warm-run trade-off: `linker_allow_shlib_undefined` skips transitive CUDA/BLAS shared-lib
+    // resolution in libds4.so/libmlx.so at link time; CI verifies direct DT_NEEDED/RUNPATH via `readelf -d`
+    // on every run and runs `ldd` on cold builds.
     if (!windows) exe.linker_allow_shlib_undefined = true;
     const units_step = b.step("units", "Compile every unit (-Dunits: host, engine, plugin groups) without linking");
     if (units) {

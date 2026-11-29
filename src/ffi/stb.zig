@@ -1,4 +1,5 @@
-//! Static C extern bindings for lib/stb_image.h.
+//! Static C extern bindings matching `lib/stb_image.h` (stb_image v2.30).
+//! Re-verify signatures against `lib/stb_image.h` on upstream bumps.
 
 pub extern "c" fn stbi_load_from_memory(
     buffer: [*]const u8,

@@ -204,6 +204,8 @@ jobs:
       - name: Build
         run: ./scripts/build-linux.sh
 
+      # Warm-run trade-off: linker_allow_shlib_undefined skips transitive CUDA shared-lib resolution at link time,
+      # so readelf -d verifies direct DT_NEEDED + RUNPATH on every run while ldd checks transitive deps on cold runs.
       - name: Check every library resolves (libcuda.so.1 comes with the driver)
         env:
           WARM: ${{ steps.warm.outputs.warm }}

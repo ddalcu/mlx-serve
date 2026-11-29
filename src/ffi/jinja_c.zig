@@ -1,4 +1,5 @@
-//! Static C extern bindings for lib/jinja_cpp/jinja_wrapper.h.
+//! Static C extern bindings matching `lib/jinja_cpp/jinja_wrapper.h` (vendored jinja.cpp wrapper).
+//! Re-verify signatures against `jinja_wrapper.h` whenever `lib/jinja_cpp/` changes.
 
 pub extern "c" fn jinja_render_chat(
     template_str: ?[*:0]const u8,
