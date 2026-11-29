@@ -7,7 +7,7 @@ const mlx = @import("../../../mlx/ffi.zig");
 const native = @import("../native.zig");
 const rht = @import("rht.zig");
 const qmv2 = @import("../../blocks/qmm/qmv2.zig");
-const qmv_nax2 = @import("../../blocks/qmm/qmv_nax2.zig");
+const qmv_nax2 = @import("turbonax").qmv_nax2;
 const qmatmulBits = @import("../../blocks/linear/qmatmul.zig").qmatmulBits;
 
 const Str = abi.Str;

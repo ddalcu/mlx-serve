@@ -137,7 +137,7 @@ pub const blocks = struct {
         pub const mxfp8_qmv = @import("sdk/blocks/qmm/mxfp8_qmv.zig");
         pub const qmm_int8 = @import("sdk/blocks/qmm/qmm_int8.zig");
         pub const qmv2 = @import("sdk/blocks/qmm/qmv2.zig");
-        pub const qmv_nax2 = @import("sdk/blocks/qmm/qmv_nax2.zig");
+        pub const qmv_nax2 = @import("turbonax").qmv_nax2;
         pub const rowqmv = @import("sdk/blocks/qmm/rowqmv.zig");
         pub const simd_qmm = @import("sdk/blocks/qmm/simd_qmm.zig");
     };

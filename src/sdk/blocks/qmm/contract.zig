@@ -24,7 +24,7 @@ const mxfp8_qmv = @import("mxfp8_qmv.zig");
 const simd_qmm = @import("simd_qmm.zig");
 const lane_qmm = @import("lane_qmm.zig");
 const device = @import("../../../mlx/device.zig");
-const qmv_nax2 = @import("qmv_nax2.zig");
+const qmv_nax2 = @import("turbonax").qmv_nax2;
 const qmm_int8 = @import("qmm_int8.zig");
 
 const spec = kc.spec;

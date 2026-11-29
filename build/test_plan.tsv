@@ -1246,9 +1246,9 @@ gpu	425	sdk.blocks.qmm.qmm_int8.test.qmm_int8: error stays within a small multip
 gpu	365	sdk.blocks.qmm.qmm_int8.test.qmm_int8: the fused rotation equals rotating first, bit for bit
 gpu	284	sdk.blocks.qmm.qmv2.test.qmv2.qmm: routing per generation; legacy is the old dispatch byte for byte
 gpu	289	sdk.blocks.qmm.qmv2.test.qmv2: no worse than stock quantized_matmul against f32 truth (bf16 + f16, M 1..16, every geometry, both bias layouts)
-gpu	70	sdk.blocks.qmm.qmv_nax2.test.qmv_nax2 narrow: no worse than stock quantized_matmul against f32 truth (M 6..16)
-gpu	84	sdk.blocks.qmm.qmv_nax2.test.qmv_nax2 narrow: row tiling holds across and past a 16-row block
-gpu	346	sdk.blocks.qmm.qmv_nax2.test.qmv_nax2 narrow: the half dequant is bit-identical to the f32 dequant
+gpu	70	sdk.blocks.qmm.qmv_nax2_test.test.qmv_nax2 narrow: no worse than stock quantized_matmul against f32 truth (M 6..16)
+gpu	84	sdk.blocks.qmm.qmv_nax2_test.test.qmv_nax2 narrow: row tiling holds across and past a 16-row block
+gpu	346	sdk.blocks.qmm.qmv_nax2_test.test.qmv_nax2 narrow: the half dequant is bit-identical to the f32 dequant
 gpu	13062	sdk.blocks.qmm.rowqmv.test.rowqmv.experts: rows are width-invariant bit for bit and match the f32 SwitchMLP
 gpu	1939	sdk.blocks.qmm.rowqmv.test.rowqmv.qmv: a one-row call is bit-equal to stock quantized_matmul at 4, 6 and 8 bits
 gpu	3994	sdk.blocks.qmm.rowqmv.test.rowqmv.qmv: every row of an R-row call equals its one-row call bit for bit, and matches f32 truth

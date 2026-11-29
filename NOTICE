@@ -120,8 +120,8 @@ Used in mlx-serve (`src/engines/mlx/transformer.zig`):
     `mtplx/verify_kernels.py`. Their design: one threadgroup per column tile,
     split-K reduction across simdgroups, sequential per-column dequant and FMA
     chains, named-scalar codegen with literal accumulator indices.
-  * The NAX m16 tensor-ops tile for M5-class GPUs, ported from
-    `mtplx/nax_verify.py`, together with its host contract: the M-padding
+  * The NAX m16 tensor-ops tile for M5-class GPUs (its kernel now in TurboNAX's
+    `src/linear/`), ported from `mtplx/nax_verify.py`, together with its host contract: the M-padding
     dispatch, the environment gating and the availability probes.
 
 Modifications by mlx-serve: the kernels were reimplemented in Zig against
@@ -909,7 +909,7 @@ and they are listed because they made that work possible.
     LoRA weights it loads (larryvrh/MiniMax-H3-Turbo-Lora, Apache-2.0) are
     downloaded at runtime and not redistributed here.
   * Layr-Labs/mlxfast-bonsai2-27b-engine (MIT), the reference for the few-row
-    2-bit tensor path in `src/sdk/blocks/qmm/qmv_nax2.zig`: its `qmm_m16_block` fragment
+    2-bit tensor path in TurboNAX's `src/qmm/qmv_nax2.zig`: its `qmm_m16_block` fragment
     coordinate mapping, the 256-k weight line loaded across a fragment quad and
     exchanged with `simd_shuffle`, the dequantize-into-the-right-operand
     arrangement, and the two-slice threadgroup reduction. Transcribed into a

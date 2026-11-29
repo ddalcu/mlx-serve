@@ -3,7 +3,6 @@
 
 const std = @import("std");
 const env = @import("../../../env.zig");
-const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../util/log.zig");
 const verify_qmm = @import("verify_qmm.zig");
@@ -83,47 +82,10 @@ pub fn verifyQmmNaxEnabledForM(m: c_int, K: c_int, N: c_int) bool {
     );
 }
 
-pub const VQMM_NAX_HEADER: [:0]const u8 = kernelSource("kernels/linear/vqmm_nax_header.metal");
-
-/// MTPLX's _build_kernel_m16_nax_ktmpl body VERBATIM (nax_verify.py,
-/// Apache-2.0; single-brace form of their f-string). The tensor
-/// extents/strides encode dflash's working matmul2d convention — treat
-/// them as opaque and correct, do not re-derive. Geometry: threadgroup =
-/// 256 threads = 8 simdgroups; each simdgroup owns a K/8 chunk and stages
-/// a dequantized 16x32 B tile in threadgroup memory (each of its 32 lanes
-/// dequants ONE output column's 16 K-values from MLX's packed byte stream per
-/// iteration); matmul2d (16x32x16 multiply_accumulate, execution_simdgroup)
-/// multiplies the row-padded activation tile against it into a cooperative
-/// fp32 accumulator; after the K loop the 8 partial C tiles reduce across
-/// the threadgroup. T/GS/KCONST arrive as template args (MLX name-mangles
-/// template values into the host_name, so one kernel object serves every
-/// specialization — the GDN Dk/Dv precedent).
-pub const VQMM_NAX_SOURCE: [:0]const u8 = kernelSource("kernels/linear/vqmm_nax.metal");
-
-var vqmm_nax_kernel: ?mlx.mlx_fast_metal_kernel = null;
-
-/// ONLY call where `verifyQmmTile()` is live — see the never-build rule.
-fn getVerifyQmmNaxKernel() !mlx.mlx_fast_metal_kernel {
-    if (vqmm_nax_kernel) |k| return k;
-    const input_names = [_][*:0]const u8{ "x", "w_q", "scales", "biases", "N_size" };
-    const output_names = [_][*:0]const u8{"y"};
-    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
-    defer _ = mlx.mlx_vector_string_free(in_vec);
-    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
-    defer _ = mlx.mlx_vector_string_free(out_vec);
-    const kernel = mlx.mlx_fast_metal_kernel_new(
-        "mlxserve_vqmm_nax_m16",
-        in_vec,
-        out_vec,
-        VQMM_NAX_SOURCE,
-        VQMM_NAX_HEADER,
-        true,
-        false,
-    );
-    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
-    vqmm_nax_kernel = kernel;
-    return kernel;
-}
+/// The m16 tile's texts and launch (TurboNAX, build.zig.zon).
+const vqmm = @import("turbonax").vqmm_nax;
+pub const VQMM_NAX_HEADER = vqmm.HEADER;
+pub const VQMM_NAX_SOURCE = vqmm.SOURCE;
 
 /// The M-padding half of the NAX host contract, split out so it can be
 /// exercised hermetically on non-M5 machines (the scaffolding test wraps
@@ -194,32 +156,8 @@ pub fn runVerifyQmmNax(
     const x16 = try naxPadRows(s, x, m, tile, K, xd);
     defer _ = mlx.mlx_array_free(x16);
 
-    const N_arr = cachedScalarInt(N);
-
-    const config = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(config);
-    const y_shape = [_]c_int{ tile, N };
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &y_shape, 2, xd));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 256, @divExact(N, 32), 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 256, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", xd));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BITS", @intCast(bits)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GS", @intCast(group_size)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "KCONST", K));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BMT", tile));
-
-    const inputs_arr = [_]mlx.mlx_array{ x16, w, sc, bi, N_arr };
-    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
-    defer _ = mlx.mlx_vector_array_free(inputs_vec);
-
-    const kernel = try getVerifyQmmNaxKernel();
-    var outputs_vec = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(outputs_vec);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, config, s));
-    if (mlx.mlx_vector_array_size(outputs_vec) != 1) return error.MetalKernelBadOutputCount;
-    var y16 = mlx.mlx_array_new();
+    const y16 = try vqmm.launch(s, x16, w, sc, bi, cachedScalarInt(N), bits, group_size, tile, K, N, xd);
     defer _ = mlx.mlx_array_free(y16);
-    try mlx.check(mlx.mlx_vector_array_get(&y16, outputs_vec, 0));
 
     // Drop the pad rows, restore the caller's leading shape with N last.
     const ym = try naxSliceRows(s, y16, m, tile, N);
