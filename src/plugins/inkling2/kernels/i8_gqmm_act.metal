@@ -1,7 +1,8 @@
-// The gate_up GEMM's epilogue: each pair's soft-capped SwiGLU of its gate (even) and up (odd) columns times its
-// expert's scale (AUX f32 { 1 / cap_g, cap_g, 1 / cap_u, cap_u, scale[E] }; act.metal's math, in f32), as the down
-// GEMM reads it: YQ [pairs, N / 2] int8 and YS [pairs, N / 128] f32, the amax over 127 of the 64 outputs of a row
-// this threadgroup makes. The 64 x 64 f32 tile goes through threadgroup memory over the drained weight buffers.
+// Inkling 2's gate_up epilogue after w8a8_gqmm.metal: each pair's soft-capped SwiGLU of its gate (even) and up (odd)
+// columns times its expert's scale (AUX f32 { 1 / cap_g, cap_g, 1 / cap_u, cap_u, scale[E] }; act.metal's math, in
+// f32), as the down GEMM reads it: YQ [pairs, N / 2] int8 and YS [pairs, N / 128] f32, the amax over 127 of the 64
+// outputs of a row this threadgroup makes. The 64 x 64 f32 tile goes through threadgroup memory over the drained weight
+// buffers.
 constexpr int ATP = 68;
 static_assert(BN == 128 && 64 * ATP * 4 <= 2 * BN * BKP, "one 64-wide output group a threadgroup");
 threadgroup float* at = (threadgroup float*)Ws;

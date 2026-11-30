@@ -1,8 +1,10 @@
-// EXPERTS_I8 (opt-in, inexact): one expert GEMM of a prompt chunk's sorted pairs on the int8 matrix units,
+// w8a8's grouped expert GEMM (`sdk/blocks/dit/w8a8_grouped.zig`, inexact): one expert GEMM of sorted (token, expert)
+// pairs on the int8 matrix units,
 //   y[r, n] = sum over g of XS[a(r), g] * WS[e, n, g] * sum over k in group g of XQ[a(r), k] * W[e, n, k],
-// K / FG groups in order, each an exact int32 sum. a(r) is pair r's row of XQ (MAP 1: RMAP[r], the gate_up reading
-// the tokens' MLP input; MAP 0: r, the down reading the gate_up's sorted output); e is its tile's expert (TILES:
-// tile_scan.metal's { row_start, expert, rows, 0 }, at most 64 rows). K, N, FG: the bank's shapes and its scales' group.
+// K / FG groups in order, each an exact int32 sum. a(r) is pair r's row of XQ (MAP 1: RMAP[r], a gate_up reading the
+// tokens' rows; MAP 0: r, a down reading the gate_up's sorted output); e is its tile's expert (TILES: the tile scan's
+// { row_start, expert, rows, 0 }, at most 64 rows). K, N, FG: the bank's shapes and its scales' group. An epilogue
+// follows (`w8a8_gqmm_store.metal`, or a caller's) over each lane's f32 sums `acc`.
 // Threadgroup (32, 8): 8 SIMD groups, 4 x 16 rows by 2 x 64 columns of a 64 x 128 tile. Each 64-deep K step stages the
 // tile's int8 weights (at a group's last step also its 128 scales) in threadgroup memory, double-buffered; a SIMD
 // group reads its rows from device memory into the MMA's left operand. The MMA is lane_qmm_int8.metal's (16 x 64 x 32,

@@ -1,4 +1,4 @@
-// The down GEMM's store: Y [pairs, 1, N] T in the sorted pairs' order, as the bf16 gather leaves it for `sum`.
+// w8a8_gqmm.metal's store: Y [pairs, 1, N] T in the sorted pairs' order, as MLX's sorted gather leaves it.
 if (live) {
 #pragma clang loop unroll(full)
   for (short n = 0; n < 4; n++) {

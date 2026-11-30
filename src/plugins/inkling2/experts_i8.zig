@@ -1,10 +1,9 @@
 //! `MLX_SERVE_INKLING2_EXPERTS_I8` (opt-in, inexact): a prompt chunk's expert GEMMs on the M5's int8 matrix units,
-//! about twice their bf16 rate. Each layer's banks get an int8 copy at load beside the packed ones (which one row,
-//! verifies and batched slots keep reading): `q` `[E, N, K]` int8 and `s` `[E, N, K / group]` f32, each group's amax
-//! over 127. The MLP input leaves its producer (`mid.metal`, `norm.metal`) with an int8 copy in 128-groups
-//! (`i8_rows.metal`); the gate_up GEMM reads it through the row map and writes the soft-capped SwiGLU as int8 in
-//! 64-groups, which the down GEMM reads. Each GEMM sums a group in int32 and adds it in f32 times the two scales.
-//! NVFP4's own per-16 scales would need a fold every 16 inputs, which the ALU cannot keep up with at the int8 rate.
+//! about twice their bf16 rate, on w8a8's grouped GEMM (`sdk/blocks/dit/w8a8_grouped.zig`). Each layer's banks get
+//! an int8 copy at load beside the packed ones (which one row, verifies and batched slots keep reading), in 128-groups
+//! along K for gate_up and 64-groups for down. The MLP input leaves its producer (`mid.metal`, `norm.metal`) with an
+//! int8 copy in 128-groups (`i8_rows.metal`); the gate_up GEMM reads it through the row map and its epilogue
+//! (`i8_gqmm_act.metal`) writes the soft-capped SwiGLU as int8 in 64-groups, which the down GEMM reads.
 
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
@@ -12,12 +11,12 @@ const ops = @import("../../mlx/ops.zig");
 const kernelSource = @import("../../mlx/kernels.zig").source;
 const log = @import("../../sdk/util/log.zig");
 const MoeBank = @import("../../sdk/bases/blocks/moe.zig").Bank;
-const QuantMode = @import("../../sdk/quant/params.zig").QuantMode;
 const Owned = @import("../llama/load.zig").Owned;
 const config = @import("config.zig");
 const layers = @import("layers.zig");
 const kernels = @import("kernels.zig");
 const verifyQmmNaxAvailable = @import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable;
+const grouped = @import("../../sdk/blocks/dit/w8a8_grouped.zig");
 
 const Graph = ops.Graph;
 const Array = ops.Array;
@@ -31,18 +30,15 @@ const gpa = std.heap.c_allocator;
 /// threadgroup).
 pub const gu_group: c_int = 128;
 pub const dn_group: c_int = 64;
-/// A GEMM threadgroup's tile: rows of one expert (`tile_scan.metal`'s BM) by output columns.
-const tile_m: c_int = 64;
-const tile_n: c_int = 128;
-/// Experts a load converts at a time: the transient is their f32 values.
-const slice_experts: c_int = 16;
+const tile_m = grouped.tile_m;
+const tile_n = grouped.tile_n;
 
-const gemm_ins = &[_][*:0]const u8{ "XQ", "XS", "W", "WS", "TILES", "TCOUNT", "RMAP", "AUX" };
-const gemm_body = kernelSource("plugins/inkling2/kernels/i8_gqmm.metal");
-const gemm_header = kernelSource("kernels/common/mpp_tensor_ops.metal");
+const gemm_ins = &grouped.INPUTS;
+const gemm_body = grouped.GEMM_BODY;
+const gemm_header = grouped.HEADER;
 const rows_tail = kernelSource("plugins/inkling2/kernels/i8_rows.metal");
 pub var gate_up_kernel: Kernel = .{ .name = "msv_inkling2_i8_gate_up", .ins = gemm_ins, .outs = &.{ "YQ", "YS" }, .source = gemm_body ++ kernelSource("plugins/inkling2/kernels/i8_gqmm_act.metal"), .header = gemm_header };
-pub var down_kernel: Kernel = .{ .name = "msv_inkling2_i8_down", .ins = gemm_ins, .outs = &.{"Y"}, .source = gemm_body ++ kernelSource("plugins/inkling2/kernels/i8_gqmm_store.metal"), .header = gemm_header };
+pub var down_kernel: Kernel = .{ .name = "msv_inkling2_i8_down", .ins = gemm_ins, .outs = &.{"Y"}, .source = gemm_body ++ grouped.EPI_STORE, .header = gemm_header };
 /// Main's `mid` and `norm_row` kernels with the int8 copy of the X they write: main's text, then a tail.
 pub var mid_kernel: Kernel = .{ .name = "msv_inkling2_mid_i8", .ins = kernels.mid_ins, .outs = &.{ "RES", "X", "X32", "M", "BOTH", "XQ", "XS" }, .source = kernelSource("plugins/inkling2/kernels/mid.metal") ++ kernelSource("plugins/inkling2/kernels/mid_i8.metal") ++ rows_tail };
 pub var norm_kernel: Kernel = .{ .name = "msv_inkling2_norm_row_i8", .ins = kernels.norm_ins, .outs = &.{ "X", "SCORES", "XQ", "XS" }, .source = kernelSource("plugins/inkling2/kernels/norm.metal") ++ kernelSource("plugins/inkling2/kernels/norm_i8.metal") ++ rows_tail };
@@ -58,68 +54,14 @@ pub fn active() bool {
 
 /// Whether the int8 tiles take the model's expert shapes (Inkling 2 Mini: hidden 2304, intermediate 1152).
 pub fn takesShapes(hidden: u32, inter: u32) bool {
-    return hidden % @as(u32, @intCast(gu_group)) == 0 and hidden % @as(u32, @intCast(tile_n)) == 0 and inter % @as(u32, @intCast(dn_group)) == 0;
+    return grouped.takes(hidden, 2 * inter, @intCast(gu_group)) and grouped.takes(inter, hidden, @intCast(dn_group));
 }
 
-/// Why `bank` gets no int8 copy, or null: MLX's dequantize reads a quantized bank (u32 words; NVFP4, MXFP4, MXFP8,
-/// affine), and a dense float bank converts as it is. A GGUF bank's raw blocks are refused by name.
-pub fn refusal(bank: *const MoeBank) ?[]const u8 {
-    return refusalOf(bank.qp.mode, bank.s.ctx != null, ops.dtype(bank.w));
-}
+pub const refusal = grouped.refusal;
 
-fn refusalOf(mode: QuantMode, scaled: bool, wt: Dtype) ?[]const u8 {
-    if (mode == .gguf) return "a GGUF expert bank";
-    if (!scaled) return if (wt == .bfloat16 or wt == .float16 or wt == .float32) null else "a dense bank of a non-float dtype";
-    return if (wt == .uint32) null else "a quantized bank not in u32 words";
-}
-
-/// `bank` (`[E, N, .]` over `k` inputs) as int8 in groups of `group` along K: q = round(w * 127 / amax) and s = amax /
-/// 127 (0 for a zero group), w the dequantized value, exact in f32 (NVFP4's and MXFP8's products have at most 6
-/// significant bits) and without the per-expert global scale, which the gate_up epilogue and `sum` apply. Built
-/// `slice_experts` at a time, each evaluated; `o` owns the result.
+/// `grouped.convert` of `bank`, which `o` owns.
 pub fn convert(o: *Owned, st: mlx.mlx_stream, bank: *const MoeBank, k: c_int, group: c_int) !layers.I8Bank {
-    const e = ops.shape(bank.w)[0];
-    const n = ops.shape(bank.w)[1];
-    const kg = @divExact(k, group);
-    var g = Graph.init(gpa, st);
-    defer g.deinit();
-    var qs: [64]Array = undefined;
-    var ss: [64]Array = undefined;
-    var parts: usize = 0;
-    var e0: c_int = 0;
-    while (e0 < e) : (e0 += slice_experts) {
-        if (parts == qs.len) return error.Inkling2TooManyExperts;
-        const e1 = @min(e, e0 + slice_experts);
-        var sg = Graph.init(gpa, st);
-        defer sg.deinit();
-        const w = try sg.sliceAxis(bank.w, 0, e0, e1);
-        const v = if (bank.s.ctx == null) try sg.astype(w, .float32) else try sg.call(mlx.mlx_dequantize, .{
-            w,
-            try sg.sliceAxis(bank.s, 0, e0, e1),
-            if (bank.b.ctx != null) try sg.sliceAxis(bank.b, 0, e0, e1) else Array{},
-            mlx.mlx_optional_int.some(@intCast(bank.qp.group_size)),
-            mlx.mlx_optional_int.some(@intCast(bank.qp.bits)),
-            bank.qp.mode.cstr(),
-            Array{},
-            mlx.mlx_optional_dtype{ .value = .float32, .has_value = true },
-        });
-        const r = try sg.reshape(v, &.{ e1 - e0, n, kg, group });
-        const amax = try sg.max(try sg.abs(r), 3, true);
-        const zero = try sg.scalar(0, .float32);
-        const inv = try sg.where(try sg.greater(amax, zero), try sg.div(try sg.scalar(127, .float32), amax), zero);
-        const rounded = try sg.call(mlx.mlx_round, .{ try sg.mul(r, inv), 0 });
-        const q = try sg.astype(try sg.call(mlx.mlx_clip, .{ rounded, try sg.scalar(-127, .float32), try sg.scalar(127, .float32) }), .int8);
-        const qk = try sg.reshape(q, &.{ e1 - e0, n, k });
-        const sk = try sg.reshape(try sg.div(amax, try sg.scalar(127, .float32)), &.{ e1 - e0, n, kg });
-        try ops.evalMany(&.{ qk, sk });
-        qs[parts] = try g.keep(qk);
-        ss[parts] = try g.keep(sk);
-        parts += 1;
-    }
-    const q_all = if (parts == 1) qs[0] else try g.concat(qs[0..parts], 0);
-    const s_all = if (parts == 1) ss[0] else try g.concat(ss[0..parts], 0);
-    try ops.evalMany(&.{ q_all, s_all });
-    const out: layers.I8Bank = .{ .q = g.escape(q_all), .s = g.escape(s_all) };
+    const out = try grouped.convert(st, bank, k, group);
     o.own(out.q) catch |err| {
         _ = mlx.mlx_array_free(out.q);
         _ = mlx.mlx_array_free(out.s);
@@ -229,36 +171,6 @@ fn skipUnlessNax() !void {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !verifyQmmNaxAvailable()) return error.SkipZigTest;
 }
 
-/// Sorted picks with a heavy expert (0), an empty one (5) and the rest even: tiles full, partial and absent.
-fn routing(ids: []u32) void {
-    const weights = struct {
-        fn of(e: usize) usize {
-            return if (e == 5) 0 else if (e == 0) 8 else 1;
-        }
-    };
-    var total: usize = 0;
-    for (0..@intCast(t_experts)) |e| total += weights.of(e);
-    var pos: usize = 0;
-    for (0..@intCast(t_experts)) |e| {
-        for (0..@min(ids.len * weights.of(e) / total, ids.len - pos)) |_| {
-            ids[pos] = @intCast(e);
-            pos += 1;
-        }
-    }
-    while (pos < ids.len) : (pos += 1) ids[pos] = @intCast(t_experts - 1);
-}
-
-/// Pairs the host references check: the first and last of each expert's run, and every 127th.
-fn samples(a: std.mem.Allocator, ids: []const u32) ![]usize {
-    var out: std.ArrayList(usize) = .empty;
-    for (ids, 0..) |e, i| {
-        const first = i == 0 or ids[i - 1] != e;
-        const last = i + 1 == ids.len or ids[i + 1] != e;
-        if (first or last or i % 127 == 0) try out.append(a, i);
-    }
-    return out.toOwnedSlice(a);
-}
-
 fn hostArray(data: anytype, shape: []const c_int, dt: mlx.mlx_dtype) mlx.mlx_array {
     return mlx.mlx_array_new_data(data.ptr, shape.ptr, @intCast(shape.len), dt);
 }
@@ -273,25 +185,6 @@ fn hostF32(g: *Graph, x: Array) ![]const f32 {
 fn softSwiglu(gate: f64, up: f64) f64 {
     const capped = (std.math.tanh(gate * caps_host[0]) * caps_host[1]) * (std.math.tanh(up * caps_host[2]) * caps_host[3]);
     return capped / (1.0 + @exp(-gate));
-}
-
-/// The f64 GEMM of int8 operands over groups of `group`: row `xr` (`k` codes, `k / group` scales) against expert
-/// rows `w` `[n, k]` with scales `ws` `[n, k / group]`, into `out` `[n]`; `mag` gets each output's sum of |terms|.
-fn refRow(xq: []const f32, xs: []const f32, wq: []const f32, ws: []const f32, k: usize, n: usize, group: usize, out: []f64, mag: []f64) void {
-    const kg = k / group;
-    for (0..n) |col| {
-        var y: f64 = 0;
-        var m: f64 = 0;
-        for (0..kg) |j| {
-            var c: i64 = 0;
-            for (j * group..(j + 1) * group) |kk| c += @as(i64, @intFromFloat(xq[kk])) * @as(i64, @intFromFloat(wq[col * k + kk]));
-            const t = @as(f64, xs[j]) * @as(f64, ws[col * kg + j]) * @as(f64, @floatFromInt(c));
-            y += t;
-            m += @abs(t);
-        }
-        out[col] = y;
-        mag[col] = m;
-    }
 }
 
 fn randomCodes(a: std.mem.Allocator, rng: std.Random, len: usize) ![]i8 {
@@ -337,7 +230,7 @@ const Route = struct {
     fn make(a: std.mem.Allocator, g: *Graph) !Route {
         const n: usize = @intCast(t_tokens * t_top);
         const ids = try a.alloc(u32, n);
-        routing(ids);
+        grouped.reference.routing(ids, @intCast(t_experts));
         const map = try a.alloc(u32, n);
         for (map, 0..) |*v, i| v.* = @intCast((i * 73 + 11) % @as(usize, @intCast(t_tokens)));
         return .{
@@ -425,11 +318,11 @@ test "inkling2 experts_i8: the int8 gate_up and down kernels serve the f64 sums 
     var bad_scales: usize = 0;
     var bad_down: usize = 0;
     var worst_down: f64 = 0;
-    const picked = try samples(a, route.ids);
+    const picked = try grouped.reference.samples(a, route.ids);
     for (picked) |r| {
         const e: usize = route.ids[r];
         const t: usize = route.map[r];
-        refRow(xqf[t * hid ..][0..hid], xs[t * hid / 128 ..][0 .. hid / 128], gqf[e * 2 * inter * hid ..][0 .. 2 * inter * hid], gs[e * 2 * inter * hid / 128 ..][0 .. 2 * inter * hid / 128], hid, 2 * inter, 128, prod, pmag);
+        grouped.reference.row(xqf[t * hid ..][0..hid], xs[t * hid / 128 ..][0 .. hid / 128], gqf[e * 2 * inter * hid ..][0 .. 2 * inter * hid], gs[e * 2 * inter * hid / 128 ..][0 .. 2 * inter * hid / 128], hid, 2 * inter, 128, prod, pmag);
         for (0..inter) |i| want[i] = softSwiglu(prod[2 * i] * aux_host[4 + e], prod[2 * i + 1] * aux_host[4 + e]);
         for (0..inter / 64) |j| {
             var am: f64 = 0;
@@ -441,7 +334,7 @@ test "inkling2 experts_i8: the int8 gate_up and down kernels serve the f64 sums 
                 if (@abs(@as(f64, yq[r * inter + c]) * got_s - want[c]) > 0.5 * got_s + 1e-4 * am) bad_codes += 1;
             }
         }
-        refRow(yq[r * inter ..][0..inter], ys[r * (inter / 64) ..][0 .. inter / 64], dqf[e * hid * inter ..][0 .. hid * inter], ds[e * hid * inter / 64 ..][0 .. hid * inter / 64], inter, hid, 64, dref, dmag);
+        grouped.reference.row(yq[r * inter ..][0..inter], ys[r * (inter / 64) ..][0 .. inter / 64], dqf[e * hid * inter ..][0 .. hid * inter], ds[e * hid * inter / 64 ..][0 .. hid * inter / 64], inter, hid, 64, dref, dmag);
         for (0..hid) |col| {
             const err = @abs(@as(f64, yd[r * hid + col]) - dref[col]);
             const bound = 0x1p-8 * @abs(dref[col]) + 0x1p-16 * dmag[col] + 1e-30;
@@ -544,7 +437,7 @@ test "inkling2 experts_i8: the int8 chain of NVFP4 banks stays within its error 
     };
     const wg = try deq.of(&g, gu[0], gu[1]);
     const wd = try deq.of(&g, dw[0], dw[1]);
-    const picked = try samples(a, route.ids);
+    const picked = try grouped.reference.samples(a, route.ids);
     const ref = try a.alloc(f64, picked.len * hid);
     const got8 = try a.alloc(f64, picked.len * hid);
     const got16 = try a.alloc(f64, picked.len * hid);
@@ -662,13 +555,4 @@ test "inkling2 experts_i8: the mid and norm twins write main's X and its 128-gro
     try testing.expectEqualSlices(f32, xn, try hostF32(&g, twin[0]));
     const norm_off = try expectRowsQuant(a, xn, try hostF32(&g, twin[1]), try hostF32(&g, twin[2]));
     std.debug.print("[inkling2 experts_i8] producers' int8 copies: mid {d}, norm {d} codes one step off the host's\n", .{ mid_off, norm_off });
-}
-
-test "inkling2 experts_i8: the tiles take Inkling 2 Mini's expert shapes and refuse a GGUF bank" {
-    try testing.expect(takesShapes(2304, 1152));
-    try testing.expect(!takesShapes(2304, 1000));
-    try testing.expect(!takesShapes(2000, 1152));
-    try testing.expect(refusalOf(.gguf, true, .uint8) != null);
-    try testing.expect(refusalOf(.nvfp4, true, .uint32) == null);
-    try testing.expect(refusalOf(.affine, false, .bfloat16) == null);
 }

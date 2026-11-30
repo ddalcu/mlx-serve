@@ -95,8 +95,7 @@ pub const Layer = struct {
     message_query: Array = .{},
 };
 
-/// An expert bank as int8: `q` `[E, N, K]` and `s` `[E, N, K / group]` f32, a group's amax over 127.
-pub const I8Bank = struct { q: Array = .{}, s: Array = .{} };
+pub const I8Bank = @import("../../sdk/blocks/dit/w8a8_grouped.zig").Bank;
 
 /// Six projections reading one input joined along their output rows (k | v | q | gate | r | sink on a sliding layer).
 pub const Joined6 = struct {
