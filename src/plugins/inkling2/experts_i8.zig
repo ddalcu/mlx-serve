@@ -47,6 +47,10 @@ pub var down_kernel: Kernel = .{ .name = "msv_inkling2_i8_down", .ins = gemm_ins
 pub var mid_kernel: Kernel = .{ .name = "msv_inkling2_mid_i8", .ins = kernels.mid_ins, .outs = &.{ "RES", "X", "X32", "M", "BOTH", "XQ", "XS" }, .source = kernelSource("plugins/inkling2/kernels/mid.metal") ++ kernelSource("plugins/inkling2/kernels/mid_i8.metal") ++ rows_tail };
 pub var norm_kernel: Kernel = .{ .name = "msv_inkling2_norm_row_i8", .ins = kernels.norm_ins, .outs = &.{ "X", "SCORES", "XQ", "XS" }, .source = kernelSource("plugins/inkling2/kernels/norm.metal") ++ kernelSource("plugins/inkling2/kernels/norm_i8.metal") ++ rows_tail };
 
+/// Set when a producer twin's threadgroup is refused (`unproven`): the process keeps main's producers, and main's
+/// `stream_threads` stays as it was.
+pub var twin_refused = false;
+
 /// Whether the switch is on and the GPU has the matrix units the int8 kernels are written for.
 pub fn active() bool {
     return config.expertsI8() and verifyQmmNaxAvailable();
@@ -107,19 +111,24 @@ pub fn convert(o: *Owned, st: mlx.mlx_stream, bank: *const MoeBank, k: c_int, gr
         const q = try sg.astype(try sg.call(mlx.mlx_clip, .{ rounded, try sg.scalar(-127, .float32), try sg.scalar(127, .float32) }), .int8);
         const qk = try sg.reshape(q, &.{ e1 - e0, n, k });
         const sk = try sg.reshape(try sg.div(amax, try sg.scalar(127, .float32)), &.{ e1 - e0, n, kg });
-        try ops.eval(qk);
-        try ops.eval(sk);
+        try ops.evalMany(&.{ qk, sk });
         qs[parts] = try g.keep(qk);
         ss[parts] = try g.keep(sk);
         parts += 1;
     }
     const q_all = if (parts == 1) qs[0] else try g.concat(qs[0..parts], 0);
     const s_all = if (parts == 1) ss[0] else try g.concat(ss[0..parts], 0);
-    try ops.eval(q_all);
-    try ops.eval(s_all);
+    try ops.evalMany(&.{ q_all, s_all });
     const out: layers.I8Bank = .{ .q = g.escape(q_all), .s = g.escape(s_all) };
-    try o.own(out.q);
-    try o.own(out.s);
+    o.own(out.q) catch |err| {
+        _ = mlx.mlx_array_free(out.q);
+        _ = mlx.mlx_array_free(out.s);
+        return err;
+    };
+    o.own(out.s) catch |err| {
+        _ = mlx.mlx_array_free(out.s);
+        return err;
+    };
     return out;
 }
 
@@ -159,7 +168,7 @@ pub fn normRows(g: *Graph, ld: kernels.Load, cfg: *const Config, eps: Array, y: 
     const d: c_int = @intCast(cfg.hidden_size);
     const rows = ops.shape(y)[1];
     const tg = kernels.streamGroup(cfg.hidden_size) orelse return null;
-    if (!kernels.streamRow(ld, rows, d, tg)) return null;
+    if (twin_refused or !kernels.streamRow(ld, rows, d, tg)) return null;
     const o = kernels.launchGrid(g, &norm_kernel, &.{ y, nw, nw, nw, y, eps }, 4, .{
         .{ .shape = &.{ 1, rows, d }, .dtype = dt },
         kernels.unused,
@@ -168,7 +177,10 @@ pub fn normRows(g: *Graph, ld: kernels.Load, cfg: *const Config, eps: Array, y: 
     }, .{ tg, rows, 1 }, .{ tg, 1, 1 }, &.{
         .{ "T", .{ .dtype = dt } }, .{ "TG", .{ .int = tg } }, .{ "D", .{ .int = d } }, .{ "J", .{ .int = 1 } }, .{ "E", .{ .int = 0 } },
         .{ "ROW", .{ .int = 1 } },
-    }) catch |e| if (e == error.ThreadLimit) return null else return e;
+    }) catch |e| if (e == error.ThreadLimit) {
+        twin_refused = true;
+        return null;
+    } else return e;
     return .{ o[0], o[2], o[3] };
 }
 
@@ -294,6 +306,12 @@ fn randomScales(a: std.mem.Allocator, rng: std.Random, len: usize, base: f32) ![
     return v;
 }
 
+/// `rint`'s rounding (ties to even), as the kernels and MLX's `round` round.
+fn roundEven(x: f32) f32 {
+    const r = @round(x);
+    return if (@abs(x - @trunc(x)) == 0.5) 2.0 * @round(x / 2.0) else r;
+}
+
 /// The host quantization of `x` rows `[rows, k]` the producers' tail runs, in groups of `group`: codes and scales.
 fn quantRows(a: std.mem.Allocator, x: []const f32, group: usize) ![2][]f32 {
     const q = try a.alloc(f32, x.len);
@@ -303,7 +321,7 @@ fn quantRows(a: std.mem.Allocator, x: []const f32, group: usize) ![2][]f32 {
         var am: f32 = 0;
         for (part) |v| am = @max(am, @abs(v));
         const inv: f32 = if (am > 0) 127.0 / am else 0;
-        for (part, 0..) |v, i| q[gi * group + i] = std.math.clamp(@round(v * inv), -127.0, 127.0);
+        for (part, 0..) |v, i| q[gi * group + i] = std.math.clamp(roundEven(v * inv), -127.0, 127.0);
         sc[gi] = am / 127.0;
     }
     return .{ q, sc };

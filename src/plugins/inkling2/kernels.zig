@@ -2256,7 +2256,7 @@ pub fn midAt(g: *Graph, load: Load, L: *const Layer, w: *const Body, attn: Array
             .{ "MSG", .{ .int = @intFromBool(on) } },                      .{ "TREE", .{ .int = @intFromBool(parent != null) } },
             .{ "ONE_TG", .{ .int = @intFromBool(one_tg) } },
         };
-        if (i8_in and !on and one_tg) {
+        if (i8_in and !on and one_tg and !experts_i8.twin_refused) twin: {
             const q = launchGrid(g, &experts_i8.mid_kernel, &ins, 7, .{
                 .{ .shape = &.{ 1, s, d }, .dtype = .float32 },
                 .{ .shape = &.{ 1, s, d }, .dtype = dt },
@@ -2265,7 +2265,10 @@ pub fn midAt(g: *Graph, load: Load, L: *const Layer, w: *const Body, attn: Array
                 unused,
                 .{ .shape = &.{ s, d }, .dtype = .int8 },
                 .{ .shape = &.{ s, @divExact(d, experts_i8.gu_group) }, .dtype = .float32 },
-            }, .{ tg, s, 1 }, .{ tg, 1, 1 }, targs) catch |e| if (e == error.ThreadLimit and narrow(cfg.hidden_size)) continue else return e;
+            }, .{ tg, s, 1 }, .{ tg, 1, 1 }, targs) catch |e| if (e == error.ThreadLimit) {
+                experts_i8.twin_refused = true;
+                break :twin;
+            } else return e;
             xq = q[5];
             xsc = q[6];
             break q[0..5].*;
