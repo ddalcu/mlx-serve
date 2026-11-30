@@ -499,9 +499,9 @@ fn headerHas(a: std.mem.Allocator, fd: c_int, name: []const u8) !bool {
 }
 
 fn fileSize(fd: c_int) u64 {
-    var st: std.c.Stat = std.mem.zeroes(std.c.Stat);
-    if (std.c.fstat(fd, &st) != 0) return 0;
-    return @intCast(st.size);
+    // `std.c.fstat` is void on Linux in Zig 0.17; seekEnd works on every OS.
+    const end = crt.seekEnd(fd);
+    return if (end > 0) @intCast(end) else 0;
 }
 
 // ── tests ──
