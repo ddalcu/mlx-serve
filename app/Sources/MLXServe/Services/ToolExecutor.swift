@@ -311,12 +311,36 @@ struct ShellHandler: ToolHandler {
                 let outPipe = process.standardOutput as! Pipe
                 let errPipe = process.standardError as! Pipe
 
-                // Read both pipes incrementally so a kill never blocks on
-                // `readDataToEndOfFile` waiting for orphaned grandchildren
-                // (e.g. node spawned by npx) to release the write end.
+                // Read both pipes incrementally and synchronize on EOF (`d.isEmpty`)
+                // via `pipeGroup` so a clean exit never snapshots `cap` before the
+                // final readability callback commits, while an orphaned grandchild
+                // holding a pipe open cannot hang past the bounded wait.
                 let cap = ShellCapture()
-                outPipe.fileHandleForReading.readabilityHandler = { h in cap.appendOut(h.availableData) }
-                errPipe.fileHandleForReading.readabilityHandler = { h in cap.appendErr(h.availableData) }
+                let pipeGroup = DispatchGroup()
+                pipeGroup.enter()
+                pipeGroup.enter()
+                let outDone = ManagedAtomicFlag()
+                let errDone = ManagedAtomicFlag()
+                let finishOut: @Sendable () -> Void = { if outDone.testAndSet() { pipeGroup.leave() } }
+                let finishErr: @Sendable () -> Void = { if errDone.testAndSet() { pipeGroup.leave() } }
+                outPipe.fileHandleForReading.readabilityHandler = { h in
+                    let d = h.availableData
+                    if d.isEmpty {
+                        h.readabilityHandler = nil
+                        finishOut()
+                    } else {
+                        cap.appendOut(d)
+                    }
+                }
+                errPipe.fileHandleForReading.readabilityHandler = { h in
+                    let d = h.availableData
+                    if d.isEmpty {
+                        h.readabilityHandler = nil
+                        finishErr()
+                    } else {
+                        cap.appendErr(d)
+                    }
+                }
 
                 // Signal exit via terminationHandler + a bounded semaphore wait
                 // (NOT waitUntilExit) so a never-exiting server releases this
@@ -327,6 +351,10 @@ struct ShellHandler: ToolHandler {
                 do {
                     try process.run()
                 } catch {
+                    outPipe.fileHandleForReading.readabilityHandler = nil
+                    errPipe.fileHandleForReading.readabilityHandler = nil
+                    finishOut()
+                    finishErr()
                     continuation.resume(throwing: error)
                     return
                 }
@@ -347,6 +375,8 @@ struct ShellHandler: ToolHandler {
                 if timedOut && process.isRunning {
                     outPipe.fileHandleForReading.readabilityHandler = nil
                     errPipe.fileHandleForReading.readabilityHandler = nil
+                    finishOut()
+                    finishErr()
                     if let registry {
                         let prior = cap.combined()
                         Task { @MainActor in
@@ -366,14 +396,14 @@ struct ShellHandler: ToolHandler {
                     return
                 }
 
-                // Clean exit (or raced exit at the deadline).
+                // Clean exit (or raced exit at the deadline): wait for both
+                // pipe readability handlers to observe EOF before reading `cap`.
                 process.terminationHandler = nil
+                _ = pipeGroup.wait(timeout: .now() + 2.0)
                 outPipe.fileHandleForReading.readabilityHandler = nil
                 errPipe.fileHandleForReading.readabilityHandler = nil
-                // On a clean exit the pipe EOFs promptly, so drain any final
-                // chunk the handler hadn't delivered yet.
-                cap.appendOut(try? outPipe.fileHandleForReading.readToEnd())
-                cap.appendErr(try? errPipe.fileHandleForReading.readToEnd())
+                finishOut()
+                finishErr()
 
                 finish(ShellMessages.completed(cwd: cwd, body: cap.foregroundBody(),
                                                exitCode: process.terminationStatus))

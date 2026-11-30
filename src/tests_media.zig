@@ -5,10 +5,15 @@ pub const mlx = @import("mlx/ffi.zig");
 pub const io_util = @import("sdk/util/io_util.zig");
 pub const log = @import("sdk/util/log.zig");
 pub const env = @import("env.zig");
+const stub_mlx_api = @import("testing/stub_mlx_api.zig");
+
 comptime {
     _ = @import("plugins/registry_test_media.zig");
-    _ = @import("engines/mlx/api.zig");
     @import("plugin_host_check.zig").reexports(@This());
+}
+
+export fn mlx_serve_mlx_api() callconv(.c) *const anyopaque {
+    return stub_mlx_api.ptr();
 }
 
 /// The test process caps MLX's buffer pool as the server's `main` does; `build/test_runner.zig` calls it first.
