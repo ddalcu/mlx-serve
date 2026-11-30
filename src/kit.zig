@@ -115,6 +115,7 @@ pub const blocks = struct {
         pub const dit_kernels = @import("sdk/blocks/dit/dit_kernels.zig");
         pub const int8_attn = @import("sdk/blocks/dit/int8_attn.zig");
         pub const w8a8 = @import("sdk/blocks/dit/w8a8.zig");
+        pub const w8a8_grouped = @import("sdk/blocks/dit/w8a8_grouped.zig");
         pub const w8a8_bill = @import("sdk/blocks/dit/w8a8_bill.zig");
     };
     pub const embedding = @import("sdk/blocks/embedding.zig");
