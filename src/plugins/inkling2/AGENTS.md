@@ -167,6 +167,9 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
   the parts alone): the tensor unit's quantized matmul takes no other output width, and a verify's rows fell to a slow lane.
 - **The q, k and v gates' down projections are a matmul a gate from 16 rows** (`gateDowns`): MLX's batched matmul leaves
   its few-row kernel there for one several times slower.
+- **One row's gate down projections ride `pre` and `mid`** (`foldsDown`, `MSV_INK2_DOWN`): extra threadgroups redo the row's
+  sums, stage the gate input and take 8 outputs each, so the matmul's launch leaves the chain. More rows keep the matmul:
+  each row would redo its sums in 24 more threadgroups and re-read the 1.8 MB.
 
 ## Packs and proof
 

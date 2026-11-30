@@ -11,6 +11,10 @@
 // the q, k, v and mlp messages (each query's softmax mix of BANK and BPART), BOTH [3, S, 2 D] GT each gate's input:
 // the input's and its message's unweighted norms, side by side.
 // NORMED [1, S, D] f32 = the stream's unweighted norm.
+// Under MSV_INK2_DOWN (one row, MSG 1) the q, k and v gates' down projections ride the launch: threadgroup b past
+// D / TG takes gate b / (RANK / RB) and its RB outputs from (b % (RANK / RB)) * RB, redoes the row's sums as every
+// threadgroup does, stages the gate's input (BOTH's values) in XS and reads DW [4, RANK, 2 D] GT. GST [3, S, RANK]
+// GT = the gates' states; BOTH is not written.
 const uint t = thread_position_in_threadgroup.x;
 const uint e = thread_position_in_grid.x;
 const uint row = thread_position_in_grid.y;
@@ -29,6 +33,16 @@ threadgroup float red1[NSG * R1];
 threadgroup float red2[NSG * R2];
 threadgroup float fold1[R1];
 threadgroup float fold2[R2];
+#ifdef MSV_INK2_DOWN
+constexpr uint EL = D / TG;
+const bool down_tg = e >= D;
+const uint dtg = down_tg ? (e - D) / TG : 0u;
+const uint dj = dtg / (RANK / RB);
+const uint dc = min(dj, QC - 1);
+threadgroup GT xs[2 * D];
+threadgroup float rd[NSG * RB];
+float dx[2 * EL];
+#endif
 float acc[R1];
 for (uint r = 0; r < R1; r++) acc[r] = 0.0f;
 for (uint i = t; i < D; i += TG) {
@@ -91,6 +105,9 @@ for (uint i = t, k = 0; i < D; i += TG, k++) {
         }
         ss[j] += a * a;
         if (ONE_TG || i == e) mine[dst + j] = a;
+#ifdef MSV_INK2_DOWN
+        if (down_tg && j == dc) dx[k] = a;
+#endif
     }
     if (MSG) for (uint j = 0; j < 4; j++) {
         float m = 0.0f;
@@ -98,6 +115,9 @@ for (uint i = t, k = 0; i < D; i += TG, k++) {
         m += wm[j * NM + NBK] * float(BPART[ro + i]);
         ss[QC + j] += m * m;
         if (ONE_TG || i == e) mine[dst + QC + j] = m;
+#ifdef MSV_INK2_DOWN
+        if (down_tg && j == dj) dx[EL + k] = m;
+#endif
     }
 }
 for (uint r = 0; r < R2; r++) {
@@ -112,6 +132,19 @@ for (uint r = t; r < R2; r += TG) {
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 for (uint r = 0; r < R2; r++) ss[r] = fold2[r] / float(D);
+#ifdef MSV_INK2_DOWN
+if (down_tg) {
+    for (uint k = 0; k < EL; k++) {
+        xs[k * TG + t] = GT(dx[k] * metal::precise::rsqrt(ss[dc] + 1e-6f));
+        xs[D + k * TG + t] = GT(dx[EL + k] * metal::precise::rsqrt(ss[QC + dj] + 1e-6f));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint r0 = (dtg % (RANK / RB)) * RB;
+    const float st = msv_ink2_down<GT, D, TG, RB>(DW + (dj * RANK + r0) * (2 * D), xs, rd, t, lane, sg);
+    if (t < RB) GST[(dj * S + row) * RANK + r0 + t] = GT(st);
+    return;
+}
+#endif
 if constexpr (ONE_TG) {
     for (uint i = t, k = 0; i < D; i += TG, k++) {
         const uint src = k * R2;
@@ -120,8 +153,10 @@ if constexpr (ONE_TG) {
             for (uint j = 0; j < 3; j++) {
                 const uint c = min(j, QC - 1);
                 A[(j * S + row) * D + i] = mine[src + c];
+#ifndef MSV_INK2_DOWN
                 BOTH[(j * S + row) * 2 * D + i] = GT(mine[src + c] * metal::precise::rsqrt(ss[c] + 1e-6f));
                 BOTH[(j * S + row) * 2 * D + D + i] = GT(mine[src + QC + j] * metal::precise::rsqrt(ss[QC + j] + 1e-6f));
+#endif
             }
             for (uint j = 0; j < 4; j++) MSGO[(j * S + row) * D + i] = mine[src + QC + j];
         } else {
@@ -138,8 +173,10 @@ if constexpr (ONE_TG) {
         for (uint j = 0; j < 3; j++) {
             const uint c = min(j, QC - 1);
             A[(j * S + row) * D + e] = mine[c];
+#ifndef MSV_INK2_DOWN
             BOTH[(j * S + row) * 2 * D + e] = GT(mine[c] * metal::precise::rsqrt(ss[c] + 1e-6f));
             BOTH[(j * S + row) * 2 * D + D + e] = GT(mine[QC + j] * metal::precise::rsqrt(ss[QC + j] + 1e-6f));
+#endif
         }
         for (uint j = 0; j < 4; j++) MSGO[(j * S + row) * D + e] = mine[QC + j];
     } else {

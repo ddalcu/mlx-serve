@@ -1683,6 +1683,160 @@ test "inkling2 kernels: the mid kernels serve the values of the chain they repla
     };
 }
 
+/// `got` holds `want`'s values bit for bit.
+fn expectBits(a: std.mem.Allocator, g: *ops.Graph, got: ops.Array, want: ops.Array, what: []const u8) !void {
+    const x = try hostValues(a, g, got);
+    defer a.free(x);
+    const y = try hostValues(a, g, want);
+    defer a.free(y);
+    testing.expectEqualSlices(f32, y, x) catch |e| {
+        std.debug.print("[inkling2 kernels] {s}: bits differ\n", .{what});
+        return e;
+    };
+}
+
+/// The l2 and max distance of `x` to `ref`.
+fn distance(x: []const f32, ref: []const f64) [2]f64 {
+    var l2: f64 = 0;
+    var most: f64 = 0;
+    for (x, ref) |v, r| {
+        const d = @abs(@as(f64, v) - r);
+        l2 += d * d;
+        most = @max(most, d);
+    }
+    return .{ @sqrt(l2), most };
+}
+
+/// Gates `from ..`'s states `[n, 1, rank]` in float64 from their inputs `in` `[n, 1, 2 D]` and the down projections
+/// `down` `[4, rank, 2 D]`, then each state's sum of absolute products.
+fn gateStates64(a: std.mem.Allocator, g: *ops.Graph, in: ops.Array, down: ops.Array, from: usize) ![]f64 {
+    const x = try hostValues(a, g, in);
+    defer a.free(x);
+    const w = try hostValues(a, g, down);
+    defer a.free(w);
+    const n: usize = @intCast(ops.shape(in)[0]);
+    const k: usize = @intCast(ops.shape(down)[2]);
+    const rank: usize = @intCast(ops.shape(down)[1]);
+    const out = try a.alloc(f64, 2 * n * rank);
+    for (0..n) |j| for (0..rank) |r| {
+        var sum: f64 = 0;
+        var mag: f64 = 0;
+        for (x[j * k ..][0..k], w[((from + j) * rank + r) * k ..][0..k]) |xv, wv| {
+            sum += @as(f64, xv) * @as(f64, wv);
+            mag += @abs(@as(f64, xv) * @as(f64, wv));
+        }
+        out[j * rank + r] = sum;
+        out[n * rank + j * rank + r] = mag;
+    };
+    return out;
+}
+
+/// Whether `ours` is no farther from `ref` than `served`, in l2 and max.
+fn noFarther(ours: []const f32, served: []const f32, ref: []const f64) bool {
+    const o = distance(ours, ref);
+    const s = distance(served, ref);
+    if (!(o[0] <= s[0] and o[1] <= s[1])) std.debug.print("[inkling2 kernels] folded states l2 {e} max {e}, matmul l2 {e} max {e}\n", .{ o[0], o[1], s[0], s[1] });
+    return o[0] <= s[0] and o[1] <= s[1];
+}
+
+/// The folded states `folded` against the served matmul's `served` over the gates' inputs `in`: bf16 states no farther
+/// from float64 than the matmul's; f32 states inside f32's summation bound (width x eps x the absolute products), as
+/// the matmul's are. A copy whose largest state moves a 64th away from float64 fails the same bar.
+fn expectStates(a: std.mem.Allocator, g: *ops.Graph, folded: ops.Array, served: ops.Array, in: ops.Array, down: ops.Array, from: usize) !void {
+    const both = try gateStates64(a, g, in, down, from);
+    defer a.free(both);
+    const ref = both[0 .. both.len / 2];
+    const mag = both[both.len / 2 ..];
+    const ours = try hostValues(a, g, folded);
+    defer a.free(ours);
+    const theirs = try hostValues(a, g, served);
+    defer a.free(theirs);
+    const planted = try a.dupe(f32, ours);
+    defer a.free(planted);
+    var at: usize = 0;
+    for (ours, 0..) |v, i| if (@abs(v) > @abs(ours[at])) {
+        at = i;
+    };
+    planted[at] += (if (ours[at] >= ref[at]) @as(f32, 1) else -1) * (@abs(ours[at]) / 64 + 1e-6);
+    if (ops.dtype(folded) == .float32) {
+        const k: f64 = @floatFromInt(ops.shape(in)[2]);
+        const bound = struct {
+            fn holds(x: []const f32, r: []const f64, m: []const f64, width: f64) bool {
+                for (x, r, m) |v, e, sum| if (@abs(@as(f64, v) - e) > width * 0x1p-24 * sum) return false;
+                return true;
+            }
+        }.holds;
+        try testing.expect(bound(theirs, ref, mag, k));
+        try testing.expect(bound(ours, ref, mag, k));
+        try testing.expect(!bound(planted, ref, mag, k));
+        return;
+    }
+    try testing.expect(noFarther(ours, theirs, ref));
+    try testing.expect(!noFarther(planted, theirs, ref));
+}
+
+// Bar: one row's message-gate down projections folded into `pre` and `mid` (f32 and bf16 gates, the widest and the
+// narrowest group, two looped layers): the launch's other outputs keep the unfolded launch's bits, the states repeat
+// bit for bit and sit no farther from float64 than the served matmul's (`expectStates`); seven rows keep the matmul.
+test "inkling2 kernels: one row's message-gate down projections ride the stream kernels" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    var s = try Stage.init(a);
+    defer s.deinit();
+    const body = s.body;
+    const cfg = &body.cfg;
+    const hidden: c_int = @intCast(cfg.hidden_size);
+    const taps: c_int = @intCast(cfg.sconv_kernel);
+    const q_dim: c_int = @intCast(cfg.num_attention_heads * cfg.head_dim);
+    const saved_tg = kernels.stream_threads;
+    defer kernels.stream_threads = saved_tg;
+    const saved_fold = kernels.fold_downs;
+    defer kernels.fold_downs = saved_fold;
+    var seed: u64 = 23000;
+    for ([_]u32{ 768, 32 }) |threads| for ([_]StageCase{ .{ .layer = 3, .blocks = 2, .messages = true }, .{ .layer = 5, .blocks = 3, .messages = true } }) |case| for ([_]ops.Dtype{ .float32, .bfloat16 }) |gdt| {
+        kernels.stream_threads = threads;
+        var g = ops.Graph.init(a, fx_stream);
+        defer g.deinit();
+        var L = body.layers[case.layer];
+        var gates = L.gates.?;
+        gates.down = try g.astype(gates.down, gdt);
+        L.gates = gates;
+        seed += 20;
+        const h = try randomRow(&g, a, seed, &.{ 1, 1, hidden }, 1.0, .bfloat16);
+        const blocks = try randomRow(&g, a, seed + 1, &.{ 1, 1, case.blocks, hidden }, 1.0, .float32);
+        const bank: [2]ops.Array = .{ try randomRow(&g, a, seed + 2, &.{ 1, 1, 2, hidden }, 1.0, .float32), try randomRow(&g, a, seed + 3, &.{ 1, 1, hidden }, 1.0, .float32) };
+        kernels.fold_downs = false;
+        const plain = try kernels.pre(&g, &L, body, h, blocks, bank);
+        kernels.fold_downs = true;
+        const folded = try kernels.pre(&g, &L, body, h, blocks, bank);
+        const again = try kernels.pre(&g, &L, body, h, blocks, bank);
+        try testing.expect(plain.gate_in != null and folded.gate_in == null);
+        try expectBits(a, &g, folded.normed, plain.normed, "pre: normed stream");
+        try expectBits(a, &g, folded.messages.?, plain.messages.?, "pre: messages");
+        try expectBits(a, &g, again.gate_states.?, folded.gate_states.?, "pre: states repeat");
+        try expectStates(a, &g, folded.gate_states.?, plain.gate_states.?, plain.gate_in.?, gates.down, 0);
+
+        const attn = try randomRow(&g, a, seed + 4, &.{ 1, 1, q_dim }, 1.0, .bfloat16);
+        const normed = try randomRow(&g, a, seed + 5, &.{ 1, 1, hidden }, 1.0, .float32);
+        const messages = try randomRow(&g, a, seed + 6, &.{ 4, 1, hidden }, 1.0, .float32);
+        const st = try randomRow(&g, a, seed + 7, &.{ 1, taps - 1, 2 * @as(c_int, @intCast(cfg.kvDim())) + 2 * hidden }, 1.0, .float32);
+        kernels.fold_downs = false;
+        const mplain = try kernels.mid(&g, &L, body, attn, null, h, normed, blocks, st, messages);
+        kernels.fold_downs = true;
+        const mfolded = try kernels.mid(&g, &L, body, attn, null, h, normed, blocks, st, messages);
+        const magain = try kernels.mid(&g, &L, body, attn, null, h, normed, blocks, st, messages);
+        try testing.expect(mplain.gate_in != null and mfolded.gate_in == null);
+        try expectBits(a, &g, mfolded.residual, mplain.residual, "mid: residual");
+        try expectBits(a, &g, magain.gate_states.?, mfolded.gate_states.?, "mid: states repeat");
+        try expectStates(a, &g, mfolded.gate_states.?, mplain.gate_states.?, mplain.gate_in.?, gates.down, 3);
+
+        const h7 = try randomRow(&g, a, seed + 8, &.{ 1, 7, hidden }, 1.0, .bfloat16);
+        const blocks7 = try randomRow(&g, a, seed + 9, &.{ 1, 7, case.blocks, hidden }, 1.0, .float32);
+        const bank7: [2]ops.Array = .{ try randomRow(&g, a, seed + 10, &.{ 1, 7, 2, hidden }, 1.0, .float32), try randomRow(&g, a, seed + 11, &.{ 1, 7, hidden }, 1.0, .float32) };
+        try testing.expect((try kernels.pre(&g, &L, body, h7, blocks7, bank7)).gate_in != null);
+    };
+}
+
 // Bar: wide forwards (`S >= 64`) use the 1-TG-per-row stream kernels (including multi-element-per-thread `D/TG > 1`)
 // and route looped visits via GEMM (`s > packed_rows`), matching the chain `layers.pre` and `layers.mid`.
 test "inkling2 kernels: wide prefill 1-TG stream kernels and looped router GEMM match the chain" {
