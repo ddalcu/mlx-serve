@@ -49,11 +49,13 @@ fn loadInto(ctx: *const abi.LoadCtx, base: []const u8, in_dim: u32, out: *abi.We
         out.* = .{ .w = wrap(try transposeBf16Weight(w, .{ .ctx = ctx.stream.ctx })), .layout = @intFromEnum(native.Layout.dense) };
         return;
     }
-    // MXFP4 the loader moved into MLX's layout (E8M0 scales): MLX's mxfp4 kernels read it.
+    // MXFP4 or NVFP4 the loader moved into MLX's layout (E8M0 scales per 32, E4M3 per 16): MLX's kernels read it.
     if (mlx.mlx_array_dtype(sc) == .uint8) {
         const ws = mlx.getShape(w);
         if (in_dim != @as(u32, @intCast(ws[ws.len - 1])) * 8) return error.BadShape;
-        out.* = .{ .bits = 4, .group_size = 32, .layout = @intFromEnum(native.Layout.mxfp4) };
+        const ss = mlx.getShape(sc);
+        const nv = in_dim == @as(u32, @intCast(ss[ss.len - 1])) * 16;
+        out.* = .{ .bits = 4, .group_size = if (nv) 16 else 32, .layout = @intFromEnum(if (nv) native.Layout.nvfp4 else native.Layout.mxfp4) };
         errdefer release(out);
         out.w = wrap(try share(w));
         out.scales = wrap(try share(sc));

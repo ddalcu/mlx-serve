@@ -18,6 +18,7 @@ const lmHeadMxfp8On = @import("../../../sdk/quant/mxfp8.zig").lmHeadMxfp8On;
 const quantizeHeadMxfp8 = @import("../../../sdk/quant/mxfp8.zig").quantizeHeadMxfp8;
 const floatDtypeTable = @import("../load/weights.zig").floatDtypeTable;
 const plugin_config = @import("config.zig");
+const owner = @import("../../../host/registry/served_context.zig");
 const Resident = @import("../../../sdk/weights/resident.zig").Resident;
 const mtp_nax_profile = @import("../spec/mtp_nax_profile.zig");
 const firstRowExactMiss = @import("../../../sdk/quant/ternary.zig").firstRowExactMiss;
@@ -146,7 +147,7 @@ pub fn loadSettings(buf: []u8, config: *const ModelConfig) []const u8 {
             .rows => |n| w.print("\"stream_experts\":{d}", .{n}) catch unreachable,
         }
     }
-    const ctx = @import("../../../host/http/server.zig").manualContext(config);
+    const ctx = @import("../admission/context.zig").manualServed(config);
     if (ctx > 0) w.print("{s}\"ctx_size\":{d}", .{ if (w.end > 1) "," else "", ctx }) catch unreachable;
     if (config.caps().owns_decode_state and config.caps().streamed_weights) {
         const kv = @import("../../../host/http/server.zig").configuredKvQuantFor(config);
@@ -154,6 +155,20 @@ pub fn loadSettings(buf: []u8, config: *const ModelConfig) []const u8 {
     }
     w.writeByte('}') catch unreachable;
     return w.buffered();
+}
+
+/// The record once a plugin's load returned: its grant when it declares `Caps.served_context`, else the context it
+/// was asked for, as before the grant existed. `unreported` = a streamed bank that said nothing: the host warns.
+fn confirmGrant(r: owner.ServedContext, caps: abi.Caps, grant: abi.ContextGrant) struct { record: owner.ServedContext, unreported: bool } {
+    if (!caps.served_context) return .{ .record = owner.confirm(r, 0, ""), .unreported = caps.streamed_weights };
+    return .{ .record = owner.confirm(r, std.math.cast(u32, grant.granted) orelse std.math.maxInt(u32), grant.why.slice()), .unreported = false };
+}
+
+/// What `LoadCtx` asks the plugin to serve: the record's number and how (`served_context.askOf`); auto with no bound
+/// for a config no owner decided.
+fn servedAsk(config: *const ModelConfig) struct { tokens: u64, ask: abi.ContextAsk } {
+    const r = config.served orelse return .{ .tokens = 0, .ask = .auto };
+    return .{ .tokens = r.tokens, .ask = @enumFromInt(@intFromEnum(owner.askOf(r))) };
 }
 
 /// The lossy `lm_head_mxfp8` setting: an untied bf16 head (`<prefix>.lm_head.weight`, else a root `lm_head.weight`)
@@ -298,6 +313,24 @@ fn streamRoomAt(config: *const ModelConfig, ceiling: u64, margin: u64) u64 {
     // The MTP bind's coarse head is built after the bank opens: the room leaves it.
     const coarse = @import("../runtime/preflight.zig").mtpCoarseBytes(config, false);
     return ceiling -| need -| coarse -| margin;
+}
+
+test "driver: a streamed plugin that reports no context serves the one it was asked for, and is warned; one that reports serves its grant" {
+    const testing = std.testing;
+    const asked = owner.decide(.{ .model_max = 1_048_576, .launch_ctx = 262_144, .runtime_limit = null, .runtime = .mlx_bank, .key = 1 });
+    try testing.expectEqual(owner.State.at_load, asked.state);
+    // A plugin built before the grant: no cap, and its shorter LoadCtx leaves the grant unwritten.
+    const old = confirmGrant(asked, .{ .streamed_weights = true }, .{});
+    try testing.expect(old.unreported);
+    try testing.expectEqual(owner.State.decided, old.record.state);
+    try testing.expectEqual(@as(u32, 262_144), old.record.tokens);
+    // A resident plugin has no context of its own to report: no warning.
+    try testing.expect(!confirmGrant(asked, .{}, .{}).unreported);
+    // A plugin that reports: its grant is the context.
+    const new = confirmGrant(asked, .{ .streamed_weights = true, .served_context = true }, .{ .granted = 131_072, .why = .of("bank rung") });
+    try testing.expect(!new.unreported);
+    try testing.expectEqual(@as(u32, 131_072), new.record.tokens);
+    try testing.expectEqual(owner.Source.launch_flag_clamped, new.record.source);
 }
 
 test "driver: streamed plugin room follows its own bill and preserves the margin" {
@@ -1067,6 +1100,8 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     const fit_key: ?[]u8 = if (b.parsed.caps.streamed_weights) @import("fit_key.zig").hostKey(a, io, fs.root, config, &dir) catch null else null;
     defer if (fit_key) |k| a.free(k);
     const grow = streamGrowAt(config, @import("../admission/context.zig").getEffectiveContextLength(config), growthStart(&dir, ceiling, fit_key));
+    const ask = servedAsk(config);
+    var grant: abi.ContextGrant = .{};
     const m = b.table.load(&.{
         .model_dir = abi.Str.of(model_dir),
         .dir = &dir,
@@ -1085,6 +1120,9 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
         .pair_remote = if (config.dist_dsv41) |p| .{ .first = @intCast(p.lo), .count = @intCast(p.hi - p.lo) } else .{},
         .tp_rank = if (config.dist_shard) |sh| sh.rank else 0,
         .tp_size = if (config.dist_shard) |sh| sh.size else 0,
+        .served_context = ask.tokens,
+        .served_ask = ask.ask,
+        .grant = &grant,
     }, &why) orelse {
         if (why.code == .too_large) {
             log.warn("[plugin] {s}: load refused: {s}\n", .{ b.table.name.slice(), why.why.slice() });
@@ -1094,6 +1132,16 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
         return if (std.mem.eql(u8, why.why.slice(), "MissingWeight")) error.MissingWeight else error.PluginLoadFailed;
     };
     errdefer b.table.unload(m);
+    if (config.served) |r| {
+        // The context the load serves is the owner's to confirm, before anything is built on it.
+        const c = confirmGrant(r.*, b.parsed.caps, grant);
+        r.* = c.record;
+        if (c.unreported) log.warn("[plugin] {s}: it streams its weights but does not report the context it serves: serving the {d} tokens it was asked for. Update the plugin to report its served context (`Caps.served_context`, `LoadCtx.reportGrant`)\n", .{ b.table.name.slice(), r.tokens });
+        if (r.state == .unservable) {
+            owner.logDecided(b.table.name.slice(), r);
+            return error.ContextUnservable;
+        }
+    }
     var xfm = try moduleShell(a, config.*, s);
     errdefer xfm.deinit();
     xfm.cache.deinit();
@@ -1399,7 +1447,8 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
     if (!v.isOk()) {
         freeOut(&out, captured[0..ids.len]);
         log.err("[plugin] {s}: forward failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
-        return error.PluginForwardFailed;
+        // A prompt past what the model serves is the request's to fix: the host answers it as the overflow 400.
+        return if (v.code == .too_large) error.PromptPastServedContext else error.PluginForwardFailed;
     }
     // A `.kv_step` slot advances it too, as the legacy layered forward did: MiMo's MTP rollback truncates from it.
     ctx.moe_seq_offset.* += rows;

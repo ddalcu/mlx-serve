@@ -412,6 +412,8 @@ fn facts(c: *const Config) abi.Parsed {
             // A streamed bank's prompt runs in the module's own wide calls (each layer's experts read once a call).
             .whole_prompt_prefill = c.dsv41_streamed,
             .streamed_weights = c.dsv41_streamed,
+            // V4.1's bank reports the context it was billed for (`deepseek_v41/plugin.zig` `openBank`).
+            .served_context = true,
             // A V4.1 MLX pack streams its experts on `stream_experts` (`deepseek_v41/plugin.zig` `openPackBank`).
             .experts_stream = v41 and c.num_experts > 0,
             // V4.1 keeps a state per slot, and plain decode tokens of several run as one batch.

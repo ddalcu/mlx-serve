@@ -521,7 +521,7 @@ test "deepseek_v41 served: peak refusal precedes tensor loading and preserves th
     const limits = @import("../../host/registry/memory_ceiling.zig").overrides();
     const old = limits.*;
     defer limits.* = old;
-    limits.* = .{ .static_ceiling = 1, .wired_limit_mb = 0 };
+    limits.* = .{ .static_ceiling = 1, .device_working_set = 1, .wired_limit_mb = 0 };
     const s = try h.prefill(&prompt);
     defer s.deinit();
     try testing.expectEqual(@as(u32, 0), s.cached_tokens);
@@ -554,7 +554,7 @@ test "deepseek_v41 served: idle staging pressure cancels its source before mater
     const limits = @import("../../host/registry/memory_ceiling.zig").overrides();
     const old = limits.*;
     defer limits.* = old;
-    limits.* = .{ .static_ceiling = 1, .wired_limit_mb = 0 };
+    limits.* = .{ .static_ceiling = 1, .device_working_set = 1, .wired_limit_mb = 0 };
     try testing.expectEqual(.done, @import("../../engines/mlx/cache/budget.zig").flushOwedDiskSlices(&h.sch));
     try testing.expectEqual(@as(u64, 0), hc.disk.?.bytes_persisted);
     try testing.expectEqual(@as(u64, 0), hc.residentBytes());
@@ -1100,9 +1100,16 @@ fn expectDspark(comptime P: type, files: []const sdk.fixture.File, sampling: Sam
     defer ds.restore();
     const p = try Served.open(&P.table, files, tape);
     defer p.close();
+    // The tapes' rounds ran the MoE through the generic gather; the fused mxfp4 kernels have proofs of their own.
+    if (intree.dsv41(&p.xfm)) |m| if (m.dec.moe_fp4) |k| {
+        k.deinit();
+        m.dec.moe_fp4 = null;
+    };
     var g = ops.Graph.init(testing.allocator, mlx.gpuStream());
     defer g.deinit();
     try testing.expectEqual(@as(usize, 2), p.xfm.dsparkStages());
+    // ... and were sized on the plain-step prior: a step this machine times would move the rows with its clock.
+    p.xfm.dspark_plain = .{};
     var tok: Tokenizer = undefined;
     const prompt = [_]u32{ 3, 17, 42, 9, 7, 25, 1, 60, 11, 2, 30, 31 };
     var gen = try Generator.initWithOptions(io, a, &p.xfm, &tok, &prompt, 48, sampling, &.{}, .{

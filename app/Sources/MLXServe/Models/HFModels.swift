@@ -520,10 +520,15 @@ struct HFModel: Identifiable, Codable {
         return String(s[r])
     }
 
-    /// Estimated on-disk / in-memory size in bytes.
-    /// Prefers safetensors parameter dtype math; falls back to tree API file sizes.
+    /// Estimated on-disk / in-memory size in bytes: the tree API's file sizes once fetched (exact), else
+    /// the safetensors dtype math.
     var estimatedSizeBytes: Int64 {
-        Self.estimateWeightBytes(parameters: safetensors?.parameters, id: id) ?? fallbackSizeBytes ?? 0
+        fallbackSizeBytes ?? Self.estimateWeightBytes(parameters: safetensors?.parameters, id: id) ?? 0
+    }
+
+    /// The dtype math priced packed weights from the width in the id: a guess until the tree arrives.
+    var sizeIsPricedFromName: Bool {
+        fallbackSizeBytes == nil && (safetensors?.parameters?.keys.contains { ["U32", "I32"].contains($0.uppercased()) } ?? false)
     }
 
     /// Weight bytes from HF's `safetensors.parameters` dtype histogram. HF
@@ -578,8 +583,8 @@ struct HFModel: Identifiable, Codable {
     /// and `LocalModel` so the Downloaded tab labels match the search rows.
     static func paramSizeLabel(forName name: String) -> String? {
         // Match patterns like "31b", "E2B", "82M", "1.2B", "0.6b" preceded by - or _
-        // Negative lookahead excludes "bit" (4bit, 8bit)
-        let pattern = #"(?:^|[-_])[Ee]?(\d+(?:\.\d+)?[BbMm])(?![Ii])"#
+        // Negative lookahead excludes "bit" (4bit, 8bit) and "bpw" (3.0bpw)
+        let pattern = #"(?:^|[-_])[Ee]?(\d+(?:\.\d+)?[BbMm])(?![IiPp])"#
         guard let regex = try? NSRegularExpression(pattern: pattern),
               let match = regex.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)),
               let range = Range(match.range(at: 1), in: name) else {

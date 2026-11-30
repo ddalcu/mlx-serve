@@ -7,7 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__APPLE__)
 #include <netdb.h>
 #include <sys/socket.h>
 #endif
@@ -173,7 +173,7 @@ uint64_t msv_volume_free_for_use(const char *path) {
     return 0;
 }
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__APPLE__)
 // Avahi's libdns_sd compat layer (Linux Bonjour) does not implement
 // DNSServiceGetAddrInfo, so resolve the peer's host with getaddrinfo (nss-mdns /
 // systemd-resolved answer .local) and deliver every IPv4 answer synchronously:

@@ -14,10 +14,10 @@ struct ModelBrowserPane: View {
 
     @State private var localFilter = ""
 
-    /// Downloading *or* failed — both belong in the queue and both earn a badge.
+    /// Downloading, paused or failed — all belong in the queue and all earn a badge.
     private var activeDownloads: [(repoId: String, state: DownloadManager.DownloadState)] {
         downloads.downloads
-            .filter { $0.value.status == .downloading || $0.value.status == .failed }
+            .filter { [.downloading, .paused, .failed].contains($0.value.status) }
             .sorted { $0.key < $1.key }
             .map { (repoId: $0.key, state: $0.value) }
     }
@@ -1671,17 +1671,15 @@ private struct ModelBrowserRow: View {
                     .font(.app(.caption2).monospacedDigit())
                     .foregroundStyle(.secondary)
             }
-            Button {
-                // A bundle download's task is keyed by the BUNDLE id — a
-                // per-repo cancel would only wipe state, not stop the loop.
-                if let b = mediaBundle { downloads.cancelBundle(b) } else { downloads.cancel(model.id) }
-                appState.refreshModels()
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-            .help("Cancel download")
+            // A bundle download's task is keyed by the BUNDLE id — a per-repo
+            // pause or cancel would only touch state, not stop the loop.
+            TransferControls(paused: false,
+                             onPause: { if let b = mediaBundle { downloads.pauseBundle(b) } else { downloads.pause(model.id) } },
+                             onResume: {},
+                             onCancel: {
+                                 if let b = mediaBundle { downloads.cancelBundle(b) } else { downloads.cancel(model.id) }
+                                 appState.refreshModels()
+                             })
         }
     }
 
@@ -2078,93 +2076,97 @@ private struct LocalModelRow: View {
         appState.refreshModels()
     }
 
+    private var rowInfo: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            HStack(spacing: 6) {
+                // The READABLE name. `displayLabel` (the repo id, plus a
+                // quant suffix so two quants of one GGUF repo are two
+                // distinguishable rows) survives as the subtext below —
+                Text(L10n.text(ModelDisplayName.pretty(model.displayLabel)))
+                    .font(.app(.callout).weight(.medium))
+                    .lineLimit(1)
+                // Drafter checkpoints are real, supported models — they
+                // just aren't loadable as a target on their own. Show a
+                // distinct badge instead of the red "unsupported" warning
+                // that the generic check would otherwise render.
+                // A folder that cannot load says so on the row itself. The
+                // alternative — hiding it — is how two junk folders sat in
+                // this library unnoticed while the server registered both.
+                if let defect = model.defect {
+                    Text(L10n.text(defect.label))
+                        .font(.app(.caption2).weight(.medium))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(Color.orange.opacity(0.15), in: Capsule())
+                        .help(L10n.text(defect.explanation))
+                }
+                if model.kind == .drafter {
+                    Text("Drafter")
+                        .font(.app(.caption2).weight(.medium))
+                        .foregroundStyle(.purple)
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(Color.purple.opacity(0.15), in: Capsule())
+                        .help("Speculative-decoding drafter — pairs with a Gemma 4 base model in Settings, not loadable on its own.")
+                }
+            }
+            // The id itself, under the readable name.
+            Text(L10n.text(model.displayLabel))
+                .font(.app(.caption2))
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+            // Metadata caption: params · quant · architecture · engine, so
+            // the row actually tells the user what the model is — previously
+            // it was just a name and a delete button.
+            HStack(spacing: 6) {
+                // For a broken folder the architecture summary is noise —
+                // what it IS matters less than why it cannot load.
+                Text(L10n.text(model.defect?.explanation ?? model.metadataSummary))
+                    .font(.app(.caption2))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                // Capability icons mirror the search rows.
+                if model.hasVision {
+                    Image(systemName: "eye")
+                        .font(.app(.caption2))
+                        .foregroundStyle(.secondary)
+                        .help("Vision (image input)")
+                }
+                if model.hasToolCalling {
+                    Image(systemName: "wrench")
+                        .font(.app(.caption2))
+                        .foregroundStyle(.secondary)
+                        .help("Tool calling")
+                }
+                // Only flag genuinely unsupported architectures. Drafters
+                // declare `gemma4_assistant` (not in supportedModelTypes)
+                // intentionally — the badge above already explains them.
+                if case .localCopy = downloads.updateChecks[model.id]?.result {
+                    Text("Local copy")
+                        .font(.app(.caption2).weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(Color.secondary.opacity(0.12), in: Capsule())
+                        .help("Not on Hugging Face under this name, so there is nothing to update from.")
+                }
+                if model.kind != .drafter, !model.isSupportedArchitecture {
+                    Text("Unsupported")
+                        .font(.app(.caption2).weight(.medium))
+                        .foregroundStyle(.red.opacity(0.8))
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(Color.red.opacity(0.12), in: Capsule())
+                }
+            }
+        }
+        .contentShape(Rectangle())
+    }
+
     var body: some View {
         HStack(spacing: 8) {
             Button { card = cardRequest } label: {
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 6) {
-                    // The READABLE name. `displayLabel` (the repo id, plus a
-                    // quant suffix so two quants of one GGUF repo are two
-                    // distinguishable rows) survives as the subtext below —
-                    Text(L10n.text(ModelDisplayName.pretty(model.displayLabel)))
-                        .font(.app(.callout).weight(.medium))
-                        .lineLimit(1)
-                    // Drafter checkpoints are real, supported models — they
-                    // just aren't loadable as a target on their own. Show a
-                    // distinct badge instead of the red "unsupported" warning
-                    // that the generic check would otherwise render.
-                    // A folder that cannot load says so on the row itself. The
-                    // alternative — hiding it — is how two junk folders sat in
-                    // this library unnoticed while the server registered both.
-                    if let defect = model.defect {
-                        Text(L10n.text(defect.label))
-                            .font(.app(.caption2).weight(.medium))
-                            .foregroundStyle(.orange)
-                            .padding(.horizontal, 5).padding(.vertical, 1)
-                            .background(Color.orange.opacity(0.15), in: Capsule())
-                            .help(L10n.text(defect.explanation))
-                    }
-                    if model.kind == .drafter {
-                        Text("Drafter")
-                            .font(.app(.caption2).weight(.medium))
-                            .foregroundStyle(.purple)
-                            .padding(.horizontal, 5).padding(.vertical, 1)
-                            .background(Color.purple.opacity(0.15), in: Capsule())
-                            .help("Speculative-decoding drafter — pairs with a Gemma 4 base model in Settings, not loadable on its own.")
-                    }
-                }
-                // The id itself, under the readable name.
-                Text(L10n.text(model.displayLabel))
-                    .font(.app(.caption2))
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .textSelection(.enabled)
-                // Metadata caption: params · quant · architecture · engine, so
-                // the row actually tells the user what the model is — previously
-                // it was just a name and a delete button.
-                HStack(spacing: 6) {
-                    // For a broken folder the architecture summary is noise —
-                    // what it IS matters less than why it cannot load.
-                    Text(L10n.text(model.defect?.explanation ?? model.metadataSummary))
-                        .font(.app(.caption2))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    // Capability icons mirror the search rows.
-                    if model.hasVision {
-                        Image(systemName: "eye")
-                            .font(.app(.caption2))
-                            .foregroundStyle(.secondary)
-                            .help("Vision (image input)")
-                    }
-                    if model.hasToolCalling {
-                        Image(systemName: "wrench")
-                            .font(.app(.caption2))
-                            .foregroundStyle(.secondary)
-                            .help("Tool calling")
-                    }
-                    // Only flag genuinely unsupported architectures. Drafters
-                    // declare `gemma4_assistant` (not in supportedModelTypes)
-                    // intentionally — the badge above already explains them.
-                    if case .localCopy = downloads.updateChecks[model.id]?.result {
-                        Text("Local copy")
-                            .font(.app(.caption2).weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 5).padding(.vertical, 1)
-                            .background(Color.secondary.opacity(0.12), in: Capsule())
-                            .help("Not on Hugging Face under this name, so there is nothing to update from.")
-                    }
-                    if model.kind != .drafter, !model.isSupportedArchitecture {
-                        Text("Unsupported")
-                            .font(.app(.caption2).weight(.medium))
-                            .foregroundStyle(.red.opacity(0.8))
-                            .padding(.horizontal, 5).padding(.vertical, 1)
-                            .background(Color.red.opacity(0.12), in: Capsule())
-                    }
-                }
-            }
-            .contentShape(Rectangle())
+                rowInfo
             }
             .buttonStyle(.plain)
             .disabled(cardRequest == nil)
@@ -2236,16 +2238,29 @@ private struct LocalModelRow: View {
                         Text(verbatim: live.state.percentFormatted)
                             .font(.app(.caption).monospacedDigit())
                             .foregroundStyle(.secondary)
-                        Button { downloads.cancel(live.repoId) } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .font(.app(.callout))
-                        .help("Cancel download")
+                        TransferControls(paused: false,
+                                         onPause: { downloads.pause(live.repoId) },
+                                         onResume: {},
+                                         onCancel: { downloads.cancel(live.repoId) })
+                            .font(.app(.callout))
                     } else {
                         ProgressView().controlSize(.small)
                     }
+                } else if ModelRowActions.showsResume(model) {
+                    Button { downloads.resume(model) { appState.refreshModels() } } label: {
+                        Image(systemName: "arrow.clockwise.circle")
+                            .foregroundStyle(.tint)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.app(.callout))
+                    .help("Resume this download")
+                    Button { confirmDelete = true } label: {
+                        Image(systemName: "trash")
+                            .foregroundStyle(.red.opacity(0.7))
+                    }
+                    .buttonStyle(.plain)
+                    .font(.app(.callout))
+                    .help("Delete this broken folder")
                 } else if ModelRowActions.showsLock(model, unlocked: unlocked) {
                     // Locked, not read-only. This slot used to hold an `Image`
                     // of an external-drive/cloud glyph nobody could read, which
@@ -2343,7 +2358,14 @@ private struct LocalModelRow: View {
                 .font(.app(.body)) }
             Divider()
             if let live = ModelRowActions.transfer(for: model, in: downloads.downloads) {
+                Button { downloads.pause(live.repoId) } label: { Text("Pause Download")
+                    .font(.app(.body)) }
                 Button { downloads.cancel(live.repoId) } label: { Text("Cancel Download")
+                    .font(.app(.body)) }
+            } else if ModelRowActions.showsResume(model) {
+                Button { downloads.resume(model) { appState.refreshModels() } } label: { Text("Resume Download")
+                    .font(.app(.body)) }
+                Button(role: .destructive) { confirmDelete = true } label: { Text("Delete\u{2026}")
                     .font(.app(.body)) }
             } else if ModelRowActions.showsTrash(model, unlocked: unlocked) {
                 Button(role: .destructive) { confirmDelete = true } label: { Text("Delete\u{2026}")
@@ -2387,7 +2409,7 @@ private struct ActiveDownloadRow: View {
                     .font(.app(.callout).weight(.medium))
                     .lineLimit(1)
 
-                if state.status == .downloading, !state.statusText.isEmpty {
+                if state.status == .downloading || state.status == .paused, !state.statusText.isEmpty {
                     Text("[\(state.fileIndex)/\(state.fileCount)] \(state.statusText)")
                         .font(.app(.caption))
                         .foregroundStyle(.secondary)
@@ -2402,7 +2424,7 @@ private struct ActiveDownloadRow: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            if state.status == .downloading {
+            if state.status == .downloading || state.status == .paused {
                 HStack(spacing: 4) {
                     VStack(alignment: .trailing, spacing: 1) {
                         ProgressView(value: state.progress)
@@ -2411,17 +2433,15 @@ private struct ActiveDownloadRow: View {
                             .font(.app(.caption2).monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
-                    Button {
-                        downloads.cancel(repoId)
-                        appState.refreshModels()
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Cancel download")
+                    TransferControls(paused: state.status == .paused,
+                                     onPause: { downloads.pause(repoId) },
+                                     onResume: { downloads.retry(repoId: repoId) { appState.refreshModels() } },
+                                     onCancel: {
+                                         downloads.cancel(repoId)
+                                         appState.refreshModels()
+                                     })
                 }
-                .frame(width: 116, alignment: .trailing)
+                .frame(width: 136, alignment: .trailing)
             } else if state.status == .failed {
                 Button {
                     downloads.retry(repoId: repoId) { appState.refreshModels() }

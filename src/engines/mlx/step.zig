@@ -134,6 +134,10 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
                 continue :prefill;
             }
             log.err("[scheduler] prefill failed for slot: {s}\n", .{@errorName(err)});
+            // The overflow 400 names both numbers: the prompt and the served context it ran past.
+            if (err == error.PromptPastServedContext) {
+                if (slot.model.config) |c| slot.refused_bill = .{ slot.full_prompt.len, @import("admission/context.zig").getEffectiveContextLength(c) };
+            }
             slot.markError(@errorName(err));
             return .errored;
         };
