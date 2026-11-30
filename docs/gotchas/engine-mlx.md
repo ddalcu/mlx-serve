@@ -1027,12 +1027,11 @@ padded 59k rows per tick. Fix: `KVCache.kvLenForBatching` reads the first attent
 ### PLE prefill measures table reads, never infers residency
 Defect: a cold 29.8 GiB n-gram table gave 1.6-3.0 s TTFT after startup though the KV was short; one slow sample later
 put a warm table on the slower pool (#821). Fix: `NgramTable.calibrateArm` measures both read arms on the inference
-thread before and after warming, median of 5 trials; explicit overrides win. Then 3 of 8 Flash Next boots still
-prefilled 9-23% slower (#1392): the serial arm sampled the table's first half and the pool its second, the serial
-rows read like SSD faults (11.34 ms, ~88 us a row) while the pool's read like cached rows (0.49 ms), and that one POOLED
-snapshot held the boot. Fix: the arms sample alternate stripes of the whole table, and a POOLED warm verdict is
-re-measured on fresh rows after 16, 64, 256... prefill gathers (6 at most) until one reads SERIAL. Guard: `ngram
-prefill calibration: both arms sample the whole table ...`, `... a POOLED warm verdict is re-measured ...`.
+thread before and after warming, median of 5 trials; explicit overrides win. A warm verdict could still hold a boot on
+the slower pool (#1392): the serial arm sampled the table's first half and the pool its second, which the page cache
+can hold unequally. Fix: the arms sample alternate stripes of the whole table, and a POOLED warm verdict is re-measured
+on fresh rows (6 times at most) until one reads SERIAL. Guard: `ngram prefill calibration: both arms sample the whole
+table ...`, `... a POOLED warm verdict is re-measured ...`.
 
 ### A contaminated round-cost cell that no trial could re-measure
 Defect: the 27B pack benched 51 tok/s on a day it did 66: a persisted w2 cell read 3x w1, so the plan never left width
