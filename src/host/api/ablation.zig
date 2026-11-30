@@ -68,8 +68,7 @@ pub fn launch(gpa: std.mem.Allocator, io: std.Io, profiles_dir: ?[]const u8, key
         log.err("[ablation] key file {s} refused: {s}\n", .{ key_file.?, switch (e) {
             error.TooShort => "the key must be at least 32 bytes",
             error.Unsupported => "directional ablation needs a POSIX host",
-            // The remaining arms are the shared reader's, handled above except TooShort.
-            else => keyfile.reason(@errorCast(e)),
+            else => |other| keyfile.reason(other),
         } });
         return error.AblationKeyFileRefused;
     };
