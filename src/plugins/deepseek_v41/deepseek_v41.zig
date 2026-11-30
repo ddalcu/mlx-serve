@@ -9476,7 +9476,7 @@ test "dsv41 index_nax: NAX multi-row scorer matches idx_tile scores and top-K pi
 }
 
 test "dsv41 decode attention: rows split across threadgroups give the one-threadgroup heads" {
-    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     var sc = Scope.init(gpa, mlx.gpuStream());
     defer sc.deinit();
@@ -9569,7 +9569,7 @@ test "dsv41 decode attention: the folded inverse rope is ropeTail of the heads, 
 
 test "dsv41 engram: the kernel writes the op chain's stream bit for bit, decode and prompt widths" {
     if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     var sc = Scope.init(gpa, mlx.gpuStream());
     defer sc.deinit();
@@ -9857,7 +9857,7 @@ test "dsv41 state bytes: snapshots bill window, compressed and index capacities 
 }
 
 test "dsv41 router: the wide f32 matmul gives the logits the decode kernel gives" {
-    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     var sc = Scope.init(gpa, mlx.gpuStream());
     defer sc.deinit();
@@ -9895,7 +9895,7 @@ test "dsv41 router: the wide f32 matmul gives the logits the decode kernel gives
 }
 
 test "dsv41 kv row: a head-width row launches and is normed by its own rms on this GPU" {
-    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     var sc = Scope.init(gpa, mlx.gpuStream());
     defer sc.deinit();

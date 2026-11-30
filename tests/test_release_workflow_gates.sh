@@ -548,5 +548,88 @@ for name, cwf in workflows.items():
         cond = str(s.get("if", ""))
         check(MAIN_ONLY in cond and "||" not in cond, f"{name}: '{s.get('name')}' saves from main only")
 
+# ── Cross-platform CI caches: global Zig caches, stage skips, warm Linux CUDA skip, Windows speedups, --summary all.
+def cache_steps(job_dict):
+    return {s.get("name", ""): s for s in job_dict.get("steps", [])}
+
+cwf = workflows["ci.yml"]
+for jname in ("zig", "zig-test"):
+    csteps = cache_steps(cwf["jobs"][jname])
+    r_art = csteps.get("Restore Zig build artifacts", {})
+    s_art = csteps.get("Save Zig build artifacts", {})
+    r_glb = csteps.get("Restore Zig global cache", {})
+    s_glb = csteps.get("Save Zig global cache", {})
+    check(r_art.get("with", {}).get("path", "").strip() == ".zig-cache"
+          and s_art.get("with", {}).get("path", "").strip() == ".zig-cache",
+          f"ci.yml {jname}: .zig-cache does not bundle ~/.cache/zig")
+    check(r_glb.get("with", {}).get("path", "").strip() == "~/.cache/zig"
+          and s_glb.get("with", {}).get("path", "").strip() == "~/.cache/zig",
+          f"ci.yml {jname}: Zig global cache targets ~/.cache/zig")
+    gk = r_glb.get("with", {}).get("key", "")
+    check(gk.startswith("zig-global-macos-arm64-")
+          and "hashFiles('scripts/fetch-zig.sh')" in gk
+          and "steps.stage.outputs.xcode" in gk
+          and s_glb.get("with", {}).get("key", "") == gk,
+          f"ci.yml {jname}: Zig global cache key hashes fetch-zig.sh + xcode")
+    check("steps.zigglobal.outputs.cache-hit != 'true'" in str(s_glb.get("if", "")),
+          f"ci.yml {jname}: Zig global cache skips save on cache hit")
+
+ci_build_run = str(cache_steps(cwf["jobs"]["zig"]).get("Build mlx-serve (Zig)", {}).get("run", ""))
+check("--summary all" in ci_build_run, "ci.yml zig build passes --summary all")
+
+zig_stage = yaml.safe_load(open(".github/actions/zig-stage/action.yml"))
+zsteps = {s.get("name", ""): s for s in zig_stage["runs"]["steps"]}
+check("steps.mlxcache.outputs.cache-hit != 'true'" in str(zsteps.get("Build mlx + mlx-c (NAX-enabled)", {}).get("if", "")),
+      "zig-stage skips redundant xcrun/build-mlx.sh on mlx-stage cache hit")
+
+lsteps = cache_steps(linux["jobs"]["cuda"])
+l_r_glb = lsteps.get("Restore Zig global cache", {})
+l_s_glb = lsteps.get("Save Zig global cache", {})
+l_gk = l_r_glb.get("with", {}).get("key", "")
+check(l_r_glb.get("with", {}).get("path", "").strip() == "~/.cache/zig"
+      and l_s_glb.get("with", {}).get("path", "").strip() == "~/.cache/zig",
+      "linux.yml: Zig global cache targets ~/.cache/zig")
+check(l_gk.startswith("zig-global-") and "runner.os" in l_gk and "runner.arch" in l_gk
+      and "hashFiles('scripts/fetch-zig.sh')" in l_gk and l_s_glb.get("with", {}).get("key", "") == l_gk,
+      "linux.yml: Zig global cache key hashes OS/arch + fetch-zig.sh")
+l_apt_run = str(lsteps.get("Install CUDA 13, cuDNN and build dependencies", {}).get("run", ""))
+check('if [ "$WARM" = true ]; then' in l_apt_run and "skipping CUDA 13" in l_apt_run,
+      "linux.yml: warm runs skip CUDA 13 + cuDNN apt install")
+l_dep_run = str(lsteps.get("Check every library resolves (libcuda.so.1 comes with the driver)", {}).get("run", ""))
+check("readelf -d" in l_dep_run and "(NEEDED)" in l_dep_run,
+      "linux.yml: verifies direct DT_NEEDED entries via readelf -d")
+
+wwf = workflows["windows.yml"]
+wsteps = cache_steps(wwf["jobs"]["cuda"])
+w_r_glb = wsteps.get("Restore Zig global cache", {})
+w_s_glb = wsteps.get("Save Zig global cache", {})
+w_gk = w_r_glb.get("with", {}).get("key", "")
+check(w_r_glb.get("with", {}).get("path", "").strip() == "~/AppData/Local/zig"
+      and w_s_glb.get("with", {}).get("path", "").strip() == "~/AppData/Local/zig",
+      "windows.yml: Zig global cache targets %LOCALAPPDATA%\\zig")
+check(w_gk.startswith("zig-global-") and "runner.os" in w_gk and "runner.arch" in w_gk
+      and "hashFiles('scripts/fetch-zig.sh')" in w_gk and w_s_glb.get("with", {}).get("key", "") == w_gk,
+      "windows.yml: Zig global cache key hashes OS/arch + fetch-zig.sh")
+w_r_j = wsteps.get("Restore libjinja", {})
+w_s_j = wsteps.get("Save libjinja", {})
+w_jk = w_r_j.get("with", {}).get("key", "")
+check(w_r_j.get("with", {}).get("path", "").strip() == "lib/jinja_cpp/libjinja-windows.a"
+      and w_s_j.get("with", {}).get("path", "").strip() == "lib/jinja_cpp/libjinja-windows.a",
+      "windows.yml: libjinja cache targets lib/jinja_cpp/libjinja-windows.a")
+check(w_jk.startswith("jinja-windows-") and "env.ZIG_CPU" in w_jk
+      and "scripts/fetch-zig.sh" in w_jk and "lib/jinja_cpp/" in w_jk
+      and w_s_j.get("with", {}).get("key", "") == w_jk,
+      "windows.yml: libjinja cache key hashes ZIG_CPU, fetch-zig.sh, and jinja_cpp sources")
+w_def = str(wsteps.get("Exclude workspace and Zig cache from Windows Defender", {}).get("run", ""))
+check("Add-MpPreference" in w_def and "GITHUB_WORKSPACE" in w_def and "LOCALAPPDATA" in w_def,
+      "windows.yml: best-effort Defender exclusions on workspace and LOCALAPPDATA\\zig")
+
+check("--summary all" in code_of("scripts/build-linux.sh"),
+      "scripts/build-linux.sh passes --summary all")
+check("--summary all" in ps1,
+      "scripts/build-windows.ps1 passes --summary all")
+
 sys.exit(FAIL)
 EOF
+
+python3 scripts/swiftpm_checkouts_match_test.py

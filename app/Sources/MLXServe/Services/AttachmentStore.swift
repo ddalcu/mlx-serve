@@ -234,9 +234,19 @@ enum AttachmentStore {
 
     /// Every file a message owns: its pictures, its audio clips and its video frame folders.
     private static func paths(in messages: [ChatMessage]) -> Set<String> {
-        Set(messages.flatMap {
-            ($0.images ?? []).compactMap(\.path) + ($0.audio ?? []).compactMap(\.path) + ($0.videos ?? []).compactMap(\.path)
-        })
+        var out = Set<String>()
+        for m in messages {
+            if let images = m.images {
+                for item in images { if let p = item.path { out.insert(p) } }
+            }
+            if let audio = m.audio {
+                for item in audio { if let p = item.path { out.insert(p) } }
+            }
+            if let videos = m.videos {
+                for item in videos { if let p = item.path { out.insert(p) } }
+            }
+        }
+        return out
     }
 
     private static func orphans(_ gone: Set<String>,

@@ -37,6 +37,7 @@ final class DownloadManagerTransferTests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
+        DownloadSession.shared.invalidateAndCancel()
         DownloadSession.shared = savedSession
         HuggingFaceStubProtocol.reset()
         try? FileManager.default.removeItem(atPath: tempRoot)
@@ -113,7 +114,7 @@ final class DownloadManagerTransferTests: XCTestCase {
         let files = Self.fixtureFiles()
         // Every chunk of the shard dies once, then the origin behaves.
         HuggingFaceStubProtocol.serve(repo: repoId, files: files, failFirstNShardChunks: 4)
-        let manager = DownloadManager(modelsRoot: tempRoot)
+        let manager = DownloadManager(modelsRoot: tempRoot, retryBaseDelay: 0.005)
 
         await manager.download(repoId: repoId)
 
@@ -141,12 +142,15 @@ final class DownloadManagerTransferTests: XCTestCase {
     // MARK: - Cancel
 
     func testCancelDuringATransferLeavesNoFootprint() async throws {
-        HuggingFaceStubProtocol.serve(repo: repoId, files: Self.fixtureFiles(), throttle: true)
+        let firstChunk = expectation(description: "first data chunk sent")
+        HuggingFaceStubProtocol.serve(repo: repoId, files: Self.fixtureFiles(), throttle: true) {
+            firstChunk.fulfill()
+        }
         let manager = DownloadManager(modelsRoot: tempRoot)
 
         let finished = expectation(description: "download settled")
         manager.start(repoId: repoId) { finished.fulfill() }
-        try await Task.sleep(nanoseconds: 150_000_000)
+        await fulfillment(of: [firstChunk], timeout: 10)
         manager.cancel(repoId)
         await fulfillment(of: [finished], timeout: 30)
 
@@ -165,15 +169,18 @@ final class DownloadManagerTransferTests: XCTestCase {
     /// submenu lists COMPLETE quants only).
     func testCancellingAGgufQuantLeavesNoPartialBehind() async throws {
         let gguf = "DeepSeek-V4-Flash-IQ2XXS-w2Q2K-chat-v2.gguf"
+        let firstChunk = expectation(description: "first data chunk sent")
         HuggingFaceStubProtocol.serve(repo: repoId,
-                                      files: [(gguf, Self.pseudoRandom(bytes: 40 << 20))],
-                                      throttle: true)
+                                      files: [(gguf, Self.pseudoRandom(bytes: 17 << 20))],
+                                      throttle: true) {
+            firstChunk.fulfill()
+        }
         let manager = DownloadManager(modelsRoot: tempRoot)
 
         let finished = expectation(description: "download settled")
         manager.startGguf(repoId: repoId,
                           quant: GgufQuant(filename: gguf, label: "IQ2XXS")) { finished.fulfill() }
-        try await Task.sleep(nanoseconds: 300_000_000)
+        await fulfillment(of: [firstChunk], timeout: 10)
         manager.cancel(repoId)
         await fulfillment(of: [finished], timeout: 30)
 
@@ -189,11 +196,14 @@ final class DownloadManagerTransferTests: XCTestCase {
     func testRetryFetchesTheGgufQuantTheTransferWasStartedFor() async throws {
         let quant = GgufQuant(filename: "m-Q4_K_M.gguf", label: "Q4_K_M")
         let files = [(quant.filename, Self.pseudoRandom(bytes: 1 << 20)), ("m-Q8_0.gguf", Self.pseudoRandom(bytes: 1 << 20))]
-        HuggingFaceStubProtocol.serve(repo: repoId, files: files, throttle: true)
-        let manager = DownloadManager(modelsRoot: tempRoot)
+        let firstChunk = expectation(description: "first data chunk sent")
+        HuggingFaceStubProtocol.serve(repo: repoId, files: files, throttle: true) {
+            firstChunk.fulfill()
+        }
+        let manager = DownloadManager(modelsRoot: tempRoot, retryBaseDelay: 0.005)
         let stopped = expectation(description: "first try settled")
         manager.startGguf(repoId: repoId, quant: quant) { stopped.fulfill() }
-        try await Task.sleep(nanoseconds: 300_000_000)
+        await fulfillment(of: [firstChunk], timeout: 10)
         manager.cancel(repoId)
         await fulfillment(of: [stopped], timeout: 30)
 
@@ -214,15 +224,18 @@ final class DownloadManagerTransferTests: XCTestCase {
     func testCancellingAShardedGgufQuantLeavesNoPartialBehind() async throws {
         let shards = ["Hy3-IQ1_M/Hy3-IQ1_M-00001-of-00002.gguf",
                       "Hy3-IQ1_M/Hy3-IQ1_M-00002-of-00002.gguf"]
+        let firstChunk = expectation(description: "first data chunk sent")
         HuggingFaceStubProtocol.serve(repo: repoId,
-                                      files: shards.map { ($0, Self.pseudoRandom(bytes: 20 << 20)) },
-                                      throttle: true)
+                                      files: shards.map { ($0, Self.pseudoRandom(bytes: 9 << 20)) },
+                                      throttle: true) {
+            firstChunk.fulfill()
+        }
         let manager = DownloadManager(modelsRoot: tempRoot)
 
         let finished = expectation(description: "download settled")
         manager.startGguf(repoId: repoId,
                           quant: GgufQuant(filename: shards[0], label: "IQ1_M", shards: shards)) { finished.fulfill() }
-        try await Task.sleep(nanoseconds: 300_000_000)
+        await fulfillment(of: [firstChunk], timeout: 10)
         manager.cancel(repoId)
         await fulfillment(of: [finished], timeout: 30)
 
@@ -262,7 +275,7 @@ final class DownloadManagerTransferTests: XCTestCase {
 
     func testPausingAGgufQuantKeepsItsPartial() async throws {
         let quant = GgufQuant(filename: "m-Q4_K_M.gguf", label: "Q4_K_M")
-        let files = [(quant.filename, Self.pseudoRandom(bytes: 40 << 20))]
+        let files = [(quant.filename, Self.pseudoRandom(bytes: 17 << 20))]
         HuggingFaceStubProtocol.serve(repo: repoId, files: files, throttle: true)
         let manager = DownloadManager(modelsRoot: tempRoot)
         let paused = expectation(description: "paused")
@@ -325,9 +338,9 @@ final class DownloadManagerTransferTests: XCTestCase {
 
     /// Until the big file's bytes are landing, so a pause has something to keep.
     private func waitForPartial(under dir: String, of file: String = "model.safetensors") async throws {
-        for _ in 0..<200 {
+        for _ in 0..<2000 {
             if FileManager.default.fileExists(atPath: (dir as NSString).appendingPathComponent(file + ".partial")) { return }
-            try await Task.sleep(nanoseconds: 50_000_000)
+            try await Task.sleep(nanoseconds: 5_000_000)
         }
         XCTFail("no .partial appeared under \(dir)")
     }
@@ -394,13 +407,13 @@ final class DownloadManagerTransferTests: XCTestCase {
         [
             ("config.json", Data(#"{"model_type":"llama"}"#.utf8)),
             ("tokenizer.json", Data(#"{"version":"1.0"}"#.utf8)),
-            ("model.safetensors", pseudoRandom(bytes: 40 << 20)),
+            ("model.safetensors", pseudoRandom(bytes: 17 << 20)),
         ]
     }
 
     /// Built once per process: the tests only need SOME incompressible bytes,
-    /// and regenerating 40 MB per test is most of this class's wall time.
-    private static let noise = makeNoise(bytes: 40 << 20)
+    /// and regenerating them per test is most of this class's wall time.
+    private static let noise = makeNoise(bytes: 17 << 20)
 
     /// Anything that isn't a committed file — a stranded `.partial`, an orphan
     /// chunk sidecar.
@@ -440,24 +453,32 @@ final class HuggingFaceStubProtocol: URLProtocol {
     private static var throttle = false
     private static var shardChunkFailuresLeft = 0
     private static var recorded: [Recorded] = []
+    private static var onFirstData: (@Sendable () -> Void)?
+    private static var generation: UInt64 = 0
+    private static let streamQueue = DispatchQueue(label: "hf.stub.stream", qos: .userInitiated)
 
     static func serve(repo: String, files: [(String, Data)], throttle: Bool = false,
-                      failFirstNShardChunks: Int = 0) {
+                      failFirstNShardChunks: Int = 0,
+                      onFirstData: (@Sendable () -> Void)? = nil) {
         lock.lock(); defer { lock.unlock() }
+        self.generation &+= 1
         self.repos = repo.isEmpty ? [:] : [repo: files]
         self.throttle = throttle
         self.shardChunkFailuresLeft = failFirstNShardChunks
         self.recorded = []
+        self.onFirstData = onFirstData
     }
 
     /// Several repos at once — for a download that pulls a companion (a Gemma 4
     /// model and its assistant drafter).
     static func serve(repos: [String: [(String, Data)]]) {
         lock.lock(); defer { lock.unlock() }
+        self.generation &+= 1
         self.repos = repos
         self.throttle = false
         self.shardChunkFailuresLeft = 0
         self.recorded = []
+        self.onFirstData = nil
     }
 
     static func reset() { serve(repo: "", files: []) }
@@ -476,9 +497,11 @@ final class HuggingFaceStubProtocol: URLProtocol {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     private let stopLock = NSLock()
-    private var _stopped = false
-    private var stopped: Bool { stopLock.withLock { _stopped } }
-    override func stopLoading() { stopLock.withLock { _stopped = true } }
+    private var stopped = false
+    private var isStopped: Bool { stopLock.withLock { stopped } }
+    override func stopLoading() {
+        stopLock.withLock { stopped = true }
+    }
 
     override func startLoading() {
         guard let url = request.url else { return }
@@ -488,6 +511,7 @@ final class HuggingFaceStubProtocol: URLProtocol {
         Self.recorded.append(Recorded(path: path, range: range))
         let repos = Self.repos
         let throttle = Self.throttle
+        let gen = Self.generation
         Self.lock.unlock()
 
         if path.hasPrefix("/api/models/") {
@@ -536,32 +560,59 @@ final class HuggingFaceStubProtocol: URLProtocol {
             headers["Content-Range"] = "bytes \(start)-\(end)/\(body.count)"
         }
         headers["Content-Length"] = "\(slice.count)"
-        send(status: status, body: slice, headers: headers, throttle: throttle)
+        send(status: status, body: slice, headers: headers, throttle: throttle, generation: gen)
     }
 
     private func send(status: Int, body: Data, headers: [String: String],
-                      bodyless: Bool = false, throttle: Bool = false) {
+                      bodyless: Bool = false, throttle: Bool = false, generation: UInt64 = 0) {
         guard let url = request.url,
               let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
                                              headerFields: headers) else { return }
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        // A throttled body is fed off the loading thread: `stopLoading` arrives on that thread, and a loop
-        // blocking it never saw the stop and stalled the next test's requests behind a cancelled transfer.
-        let feed = { [self] in
-            if !bodyless {
-                var i = 0
-                let step = 64 << 10
-                while i < body.count {
-                    if stopped { return }
-                    let j = min(i + step, body.count)
-                    client?.urlProtocol(self, didLoad: body.subdata(in: i..<j))
-                    i = j
-                    if throttle { Thread.sleep(forTimeInterval: 0.02) }
-                }
+        if bodyless || body.isEmpty {
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
+        let notifyOnData = url.path.contains("/resolve/")
+        if !throttle {
+            var i = 0
+            let step = 64 << 10
+            while i < body.count {
+                if isStopped { return }
+                let j = min(i + step, body.count)
+                client?.urlProtocol(self, didLoad: body.subdata(in: i..<j))
+                if notifyOnData { fireFirstDataIfMatching(generation: generation) }
+                i = j
             }
             client?.urlProtocolDidFinishLoading(self)
+            return
         }
-        if throttle { DispatchQueue.global().async(execute: feed) } else { feed() }
+        deliverThrottledChunk(body: body, offset: 0, notifyOnData: notifyOnData, generation: generation)
+    }
+
+    private func deliverThrottledChunk(body: Data, offset: Int, notifyOnData: Bool, generation: UInt64) {
+        if isStopped { return }
+        let step = 64 << 10
+        let next = min(offset + step, body.count)
+        client?.urlProtocol(self, didLoad: body.subdata(in: offset..<next))
+        if notifyOnData { fireFirstDataIfMatching(generation: generation) }
+        if next >= body.count {
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
+        Self.streamQueue.asyncAfter(deadline: .now() + 0.02) { [weak self] in
+            self?.deliverThrottledChunk(body: body, offset: next, notifyOnData: notifyOnData, generation: generation)
+        }
+    }
+
+    private func fireFirstDataIfMatching(generation: UInt64) {
+        let cb: (@Sendable () -> Void)? = Self.lock.withLock {
+            guard Self.generation == generation else { return nil }
+            let f = Self.onFirstData
+            Self.onFirstData = nil
+            return f
+        }
+        cb?()
     }
 
     private static func parseRange(_ header: String, size: Int) -> (Int, Int)? {
