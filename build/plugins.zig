@@ -9,6 +9,7 @@ const configs_dir = "src/fixtures/model-configs";
 const registry_path = "src/plugins/registry.zig";
 const registry_full_path = "src/plugins/registry_full.zig";
 const registry_test_core_path = "src/plugins/registry_test_core.zig";
+const registry_test_core_llama_path = "src/plugins/registry_test_core_llama.zig";
 const registry_test_media_path = "src/plugins/registry_test_media.zig";
 const registry_test_stubs_path = "src/plugins/registry_test_stubs.zig";
 
@@ -52,12 +53,14 @@ pub fn generate(b: *std.Build, units: bool) []const []const u8 {
     const full = renderFull(a, split.plugins, split.templates, jsons.items) catch @panic("OOM");
     const facade = renderFacade(a, units, split.plugins, in_config, jsons.items) catch @panic("OOM");
     const test_core = renderTestCore(a, split.plugins, is_media, split.templates) catch @panic("OOM");
+    const test_core_llama = renderTestCoreLlama(a, split.plugins, is_media) catch @panic("OOM");
     const test_media = renderTestMedia(a, split.plugins, is_media) catch @panic("OOM");
     const test_stubs = renderTestStubs(a, split.plugins, is_media) catch @panic("OOM");
     for ([_][2][]const u8{
         .{ registry_full_path, full },
         .{ registry_path, facade },
         .{ registry_test_core_path, test_core },
+        .{ registry_test_core_llama_path, test_core_llama },
         .{ registry_test_media_path, test_media },
         .{ registry_test_stubs_path, test_stubs },
     }) |w| {
@@ -168,19 +171,11 @@ pub fn assignGroups(a: std.mem.Allocator, names: []const []const u8, max_groups:
     return out.items;
 }
 
-/// The `-Dunits` plugin groups for a build at `optimize`: packed for Debug, where the tables were measured; dealt
-/// round-robin otherwise, where the packed media group compiles longer at -O3 than the engine object.
+/// The `-Dunits` plugin groups for any optimize mode: SDK-affinity packed groups keep plugins that share SDK code in
+/// the same object, cutting duplicated LLVM `-O3` IR and keeping group membership stable across source edits.
 pub fn unitGroups(a: std.mem.Allocator, names: []const []const u8, max_groups: usize, optimize: std.builtin.OptimizeMode) ![]const []const []const u8 {
-    if (optimize == .debug) return assignGroups(a, names, max_groups);
-    const n = @min(names.len, @max(max_groups, 1));
-    const groups = try a.alloc([]const []const u8, n);
-    for (groups, 0..) |*g, gi| {
-        var list: std.ArrayList([]const u8) = .empty;
-        var i = gi;
-        while (i < names.len) : (i += n) try list.append(a, names[i]);
-        g.* = list.items;
-    }
-    return groups;
+    _ = optimize;
+    return assignGroups(a, names, max_groups);
 }
 
 fn contains(list: []const []const u8, name: []const u8) bool {
@@ -336,7 +331,7 @@ fn renderFull(a: std.mem.Allocator, plugins: []const []const u8, templates: []co
         \\    sdk.exportAll(&plugins);
         \\}
         \\
-        \\test "plugin registry: every template and plugin passes conformance; one plugin claims each fixture pack" {
+        \\test "sharded: plugin registry: every template and plugin passes conformance; one plugin claims each fixture pack" {
         \\    try @import("../sdk/testing/conformance.zig").expectRegistry(@This());
         \\}
         \\
@@ -415,7 +410,7 @@ fn renderTestCore(a: std.mem.Allocator, plugins: []const []const u8, is_media: [
         \\    sdk.exportMediaConfigStubs(&media_stubs);
         \\}
         \\
-        \\test "plugin registry: every template and model plugin passes conformance; one plugin claims each fixture pack" {
+        \\test "sharded: plugin registry: every template and model plugin passes conformance; one plugin claims each fixture pack" {
         \\    try @import("../sdk/testing/conformance.zig").expectRegistrySlice(@This());
         \\}
         \\
@@ -443,8 +438,33 @@ fn renderTestMedia(a: std.mem.Allocator, plugins: []const []const u8, is_media: 
         \\    sdk.exportModelConfigStubs(&model_stubs);
         \\}
         \\
-        \\test "plugin registry: every media plugin passes conformance" {
+        \\test "sharded: plugin registry: every media plugin passes conformance" {
         \\    try @import("../sdk/testing/conformance.zig").expectRegistrySlice(@This());
+        \\}
+        \\
+    );
+    return out.items;
+}
+
+/// `registry_test_core_llama.zig`: exports `llama` for host tests that load its tiny fixture (`dflash`, `lilicorr`,
+/// `lm_head`, `suppress_cjk`) and config-only stubs for every other plugin so `test-core` links `registry.entries`
+/// without compiling the remaining 57 plugins.
+fn renderTestCoreLlama(a: std.mem.Allocator, plugins: []const []const u8, is_media: []const bool) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, header);
+    try out.appendSlice(a, "const plugins = [_]type{\n");
+    for (plugins) |n| if (std.mem.eql(u8, n, "llama")) try out.print(a, "    @import(\"{s}/plugin.zig\"),\n", .{n});
+    try out.appendSlice(a, "};\nconst media_stubs = [_]type{\n");
+    for (plugins, is_media) |n, m| if (m and !std.mem.eql(u8, n, "llama")) try out.print(a, "    @import(\"{s}/config.zig\"),\n", .{n});
+    try out.appendSlice(a, "};\nconst model_stubs = [_]type{\n");
+    for (plugins, is_media) |n, m| if (!m and !std.mem.eql(u8, n, "llama")) try out.print(a, "    @import(\"{s}/config.zig\"),\n", .{n});
+    try out.appendSlice(a,
+        \\};
+        \\
+        \\comptime {
+        \\    sdk.exportAll(&plugins);
+        \\    sdk.exportMediaConfigStubs(&media_stubs);
+        \\    sdk.exportModelConfigStubs(&model_stubs);
         \\}
         \\
     );
@@ -639,19 +659,20 @@ test "build plugins: assignGroups takes the largest packed table that fits and d
     try testing.expectEqual(@as(usize, 0), (try assignGroups(a, &.{}, 4)).len);
 }
 
-test "build plugins: only Debug builds take the packed groups; release builds deal round-robin" {
+test "build plugins: unitGroups uses the SDK-affinity packed groups for both Debug and ReleaseFast" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const names = [_][]const u8{ "kokoro", "qwen3", "qwen3_5", "krea", "deepseek_v4" };
-    const debug = try unitGroups(a, &names, 4, .debug);
-    try testing.expect(contains(debug[0], "qwen3") and contains(debug[0], "qwen3_5"));
-    const fast = try unitGroups(a, &names, 2, .ReleaseFast);
-    try testing.expectEqual(@as(usize, 2), fast.len);
-    try testing.expectEqualStrings("kokoro", fast[0][0]);
-    try testing.expectEqualStrings("qwen3_5", fast[0][1]);
-    try testing.expectEqualStrings("qwen3", fast[1][0]);
-    try testing.expectEqual(@as(usize, 1), (try unitGroups(a, &names, 0, .ReleaseFast)).len);
+    const names = [_][]const u8{ "deepseek_v4", "kokoro", "krea", "qwen3", "qwen3_5", "yue2" };
+    for ([_]std.builtin.OptimizeMode{ .debug, .ReleaseFast }) |opt| {
+        const two = try unitGroups(a, &names, 2, opt);
+        try testing.expectEqual(@as(usize, 2), two.len);
+        // Shared-SDK model plugins stay together in group 0; media + deepseek_v4 stay together in group 1.
+        try testing.expect(contains(two[0], "qwen3") and contains(two[0], "qwen3_5"));
+        try testing.expect(contains(two[1], "deepseek_v4") and contains(two[1], "kokoro") and contains(two[1], "yue2"));
+        try testing.expectEqual(@as(usize, 1), (try unitGroups(a, &names, 0, opt)).len);
+        try testing.expectEqual(@as(usize, 0), (try unitGroups(a, &.{}, 3, opt)).len);
+    }
 }
 
 test "build plugins: split test registries partition every plugin without overlap" {
@@ -675,4 +696,13 @@ test "build plugins: split test registries partition every plugin without overla
     try testing.expect(std.mem.indexOf(u8, med, "@import(\"clef/plugin.zig\")") == null);
     try testing.expect(std.mem.indexOf(u8, med, "@import(\"qwen3/config.zig\")") != null);
     try testing.expect(std.mem.indexOf(u8, med, "@import(\"clef/config.zig\")") != null);
+    // Core-llama compiles llama alone and stubs every other plugin.
+    const cl_names = [_][]const u8{ "clef", "llama", "qwen3" };
+    const cl_media = [_]bool{ true, false, false };
+    const cl = try renderTestCoreLlama(a, &cl_names, &cl_media);
+    try testing.expect(std.mem.indexOf(u8, cl, "@import(\"llama/plugin.zig\")") != null);
+    try testing.expect(std.mem.indexOf(u8, cl, "@import(\"llama/config.zig\")") == null);
+    try testing.expect(std.mem.indexOf(u8, cl, "@import(\"qwen3/plugin.zig\")") == null);
+    try testing.expect(std.mem.indexOf(u8, cl, "@import(\"qwen3/config.zig\")") != null);
+    try testing.expect(std.mem.indexOf(u8, cl, "@import(\"clef/config.zig\")") != null);
 }

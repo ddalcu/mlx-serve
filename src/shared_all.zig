@@ -41,6 +41,7 @@ comptime {
     _ = @import("sdk/ane/offload.zig").aneState_shared;
     _ = @import("sdk/media/progress.zig").GenYield;
     _ = @import("sdk/media/progress.zig").StreamKeepalive;
+    _ = @import("engines/mlx/admission/hot_cache_plan.zig").hotCacheMem_shared;
     _ = @import("engines/mlx/transformer.zig").cli_shared;
     _ = @import("engines/mlx/generate.zig").prefillCli_shared;
     _ = @import("engines/mlx/cluster/distributed.zig").cluster_shared;

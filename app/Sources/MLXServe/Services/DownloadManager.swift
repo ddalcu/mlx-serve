@@ -77,17 +77,19 @@ class DownloadManager: ObservableObject {
     /// a test driving the download loop against a temp dir must not be steered
     /// by whatever the developer happens to have configured.
     private let pinnedRoot: String?
+    private let retryBaseDelay: TimeInterval
 
     /// `modelsRoot` exists so the download loop can be driven against a temp
     /// dir in tests; the app takes the configured destination. Kept in sync
     /// with the Zig resolver via `ModelRoots`, which is the single source of
     /// truth for both this and what the server is told to scan.
-    init(modelsRoot: String? = nil) {
+    init(modelsRoot: String? = nil, retryBaseDelay: TimeInterval = 2.0) {
         if modelsRoot == nil { Self.reactivateDownloadFolderAccess() }
         let root = modelsRoot ?? ModelRoots().downloadRoot
         try? FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
         modelsDir = root
         pinnedRoot = modelsRoot
+        self.retryBaseDelay = retryBaseDelay
     }
 
     /// Security-scoped bookmark for the chosen download folder, re-armed at the
@@ -951,7 +953,7 @@ class DownloadManager: ObservableObject {
                         // Partial file stays on disk — next attempt resumes from it
                         if attempt < maxRetries - 1 {
                             let isStall = error is DownloadStallError
-                            let delay = isStall ? 2.0 : Double(attempt + 1) * 2.0
+                            let delay = isStall ? retryBaseDelay : Double(attempt + 1) * retryBaseDelay
                             let reason = isStall ? "Download stalled" : "Connection lost"
                             downloads[repoId]?.statusText = "\(reason), retrying in \(Int(delay))s... (\(attempt + 2)/\(maxRetries))"
                             try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
@@ -1840,7 +1842,7 @@ class DownloadManager: ObservableObject {
                         if Self.isCancellation(error) { throw CancellationError() }
                         if attempt < maxRetries - 1 {
                             let isStall = error is DownloadStallError
-                            let delay = isStall ? 2.0 : Double(attempt + 1) * 2.0
+                            let delay = isStall ? retryBaseDelay : Double(attempt + 1) * retryBaseDelay
                             let reason = isStall ? "Download stalled" : "Connection lost"
                             downloads[repoId]?.statusText = "\(reason), retrying in \(Int(delay))s... (\(attempt + 2)/\(maxRetries))"
                             try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))

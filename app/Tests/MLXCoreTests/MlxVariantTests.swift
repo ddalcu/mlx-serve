@@ -298,6 +298,7 @@ final class MlxVariantDownloadTests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
+        DownloadSession.shared.invalidateAndCancel()
         DownloadSession.shared = savedSession
         HuggingFaceStubProtocol.reset()
         try? FileManager.default.removeItem(atPath: tempRoot)
@@ -349,10 +350,13 @@ final class MlxVariantDownloadTests: XCTestCase {
         await manager.download(repoId: repoId, selection: .mlxVariant("4bit"), destRepoId: kept)
         XCTAssertTrue(manager.isReady(kept))
 
-        HuggingFaceStubProtocol.serve(repo: repoId, files: Self.shelfFiles(), throttle: true)
+        let firstChunk = expectation(description: "first data chunk sent")
+        HuggingFaceStubProtocol.serve(repo: repoId, files: Self.shelfFiles(), throttle: true) {
+            firstChunk.fulfill()
+        }
         let finished = expectation(description: "second variant settled")
         manager.startMlxVariant(repoId: repoId, variant: variant("8bit")) { finished.fulfill() }
-        try await Task.sleep(nanoseconds: 150_000_000)
+        await fulfillment(of: [firstChunk], timeout: 10)
         manager.cancel(repoId)
         await fulfillment(of: [finished], timeout: 30)
 

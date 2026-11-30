@@ -174,8 +174,17 @@ final class GLBMeshLoaderTests: XCTestCase {
         ]
         var body = try JSONSerialization.data(withJSONObject: json)
         while body.count % 4 != 0 { body.append(0x20) }
-        return le(0x46546C67) + le(2) + le(UInt32(12 + 8 + body.count + 8 + bin.count))
-            + le(UInt32(body.count)) + le(0x4E4F534A) + body + le(UInt32(bin.count)) + le(0x004E4942) + bin
+        var out = Data()
+        out.append(le(0x46546C67))
+        out.append(le(2))
+        out.append(le(UInt32(12 + 8 + body.count + 8 + bin.count)))
+        out.append(le(UInt32(body.count)))
+        out.append(le(0x4E4F534A))
+        out.append(body)
+        out.append(le(UInt32(bin.count)))
+        out.append(le(0x004E4942))
+        out.append(bin)
+        return out
     }
 
     func testASplatGlbExportsAsTheStandardPly() throws {

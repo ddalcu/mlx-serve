@@ -300,15 +300,22 @@ pub const Sampler = struct {
         }
 
         // Top-k by threshold: ties at the k-th score all survive, like the reference.
-        const k: u32 = @intCast(@min(s.top_k, phase.hi() - phase.lo() + 1));
+        const lo = phase.lo();
+        const hi = phase.hi();
+        const k: u32 = @intCast(@min(s.top_k, hi - lo + 1));
         self.top.clearRetainingCapacity();
         try self.top.ensureTotalCapacity(self.a, k + 1);
-        for (phase.lo()..phase.hi()) |i| try self.offer(.{ .id = @intCast(i), .v = scores[i] }, k);
-        try self.offer(.{ .id = end, .v = scores[end] }, k);
+        var worst: f32 = -std.math.inf(f32);
+        for (scores[lo..hi], lo..) |v, i| {
+            if (self.top.items.len == k and v < worst) continue;
+            self.offer(.{ .id = @intCast(i), .v = v }, k);
+            if (self.top.items.len == k) worst = self.top.items[k - 1].v;
+        }
+        self.offer(.{ .id = end, .v = scores[end] }, k);
         const threshold = self.top.items[self.top.items.len - 1].v;
 
         self.keep.clearRetainingCapacity();
-        for (phase.lo()..phase.hi()) |i| if (scores[i] >= threshold) try self.keep.append(self.a, .{ .id = @intCast(i), .v = scores[i] });
+        for (scores[lo..hi], lo..) |v, i| if (v >= threshold) try self.keep.append(self.a, .{ .id = @intCast(i), .v = v });
         if (scores[end] >= threshold) try self.keep.append(self.a, .{ .id = end, .v = scores[end] });
         const c = self.keep.items;
         std.mem.sort(Cand, c, {}, Cand.before);
@@ -340,7 +347,7 @@ pub const Sampler = struct {
     }
 
     /// Keep the k best candidates, sorted descending.
-    fn offer(self: *Sampler, x: Cand, k: u32) !void {
+    fn offer(self: *Sampler, x: Cand, k: u32) void {
         const t = &self.top;
         if (t.items.len == k and !Cand.before({}, x, t.items[k - 1])) return;
         var i = t.items.len;
@@ -1165,44 +1172,34 @@ test "yue2 sampler: the window penalty moves a repeated id by penalty^count" {
 test "yue2 sampler: top-k and the nucleus bound the draw, a seed repeats it" {
     const a = testing.allocator;
     const s = Sampling{ .temperature = 1, .top_p = 0.5, .top_k = 3, .repetition_penalty = 1, .min_tokens = 0 };
+    // `min_tokens == 0`, `repetition_penalty == 1`, `temperature == 1` leaves `scores` unmodified.
+    const scores = try flatScores(a, -20);
+    defer a.free(scores);
+    // Probabilities ~ 0.64 / 0.24 / 0.09 / ...: top_p 0.5 keeps only the first.
+    scores[100] = 2;
+    scores[101] = 1;
+    scores[102] = 0;
+    scores[103] = -1;
+    var smp = Sampler.init(a, 0);
+    defer smp.deinit();
+    var smp2 = Sampler.init(a, 0);
+    defer smp2.deinit();
     var seen = [_]u32{ 0, 0, 0, 0 };
     var prev: ?u32 = null;
     for (0..200) |seed| {
-        const scores = try flatScores(a, -20);
-        defer a.free(scores);
-        // Probabilities ~ 0.64 / 0.24 / 0.09 / ...: top_p 0.5 keeps only the first.
-        scores[100] = 2;
-        scores[101] = 1;
-        scores[102] = 0;
-        scores[103] = -1;
-        var smp = Sampler.init(a, seed);
-        defer smp.deinit();
+        smp.prng = .init(seed);
         const t = try smp.pick(scores, s, &.{}, 0, .abc, 1);
         seen[@min(t - 100, 3)] += 1;
         // The same seed draws the same id.
-        const again = try flatScores(a, -20);
-        defer a.free(again);
-        again[100] = 2;
-        again[101] = 1;
-        again[102] = 0;
-        again[103] = -1;
-        var smp2 = Sampler.init(a, seed);
-        defer smp2.deinit();
-        try testing.expectEqual(t, try smp2.pick(again, s, &.{}, 0, .abc, 1));
+        smp2.prng = .init(seed);
+        try testing.expectEqual(t, try smp2.pick(scores, s, &.{}, 0, .abc, 1));
         prev = t;
     }
     try testing.expectEqual(@as(u32, 200), seen[0]);
     // Without the nucleus the top-3 all show up, and the fourth never does.
     var wide = [_]u32{ 0, 0, 0, 0 };
     for (0..400) |seed| {
-        const scores = try flatScores(a, -20);
-        defer a.free(scores);
-        scores[100] = 2;
-        scores[101] = 1;
-        scores[102] = 0;
-        scores[103] = -1;
-        var smp = Sampler.init(a, seed);
-        defer smp.deinit();
+        smp.prng = .init(seed);
         const t = try smp.pick(scores, .{ .temperature = 1, .top_p = 1, .top_k = 3, .repetition_penalty = 1, .min_tokens = 0 }, &.{}, 0, .abc, 1);
         wide[@min(t - 100, 3)] += 1;
     }
