@@ -1560,6 +1560,16 @@ pub const Loaded = struct {
         return 0;
     }
 
+    /// The slots' drafter state as the load left it (no open verify; every ring, context and calibration dropped), the
+    /// weights and the load's settings kept: a test that takes a load another test used starts where a fresh load does.
+    pub fn freshSlots(m: *Loaded) void {
+        if (m.opened) |o| closeOpen(o);
+        m.opened = null;
+        const fresh: Spec = .{ .visits = m.spec.visits, .keep = m.spec.keep, .full = m.spec.full };
+        m.spec.deinit();
+        m.spec = fresh;
+    }
+
     fn release(m: *Loaded) void {
         if (m.tower) |*t| t.deinit();
         if (m.opened) |o| closeOpen(o);
