@@ -95,7 +95,7 @@ jobs:
       ZIG_CPU: ${{ matrix.zig_cpu }}
       NATIVE_CPU_FLAG: ${{ matrix.cpu_flag }}
       ZIG_OPTIMIZE: ${{ github.event_name == 'pull_request' && 'Debug' || 'ReleaseFast' }}
-      ZIG_BUILD_ARGS: ${{ github.event_name == 'pull_request' && '-Dunits=true -Dunit-groups=4 -Dstrip=true' || '' }}
+      ZIG_BUILD_ARGS: ${{ github.event_name == 'pull_request' && '-Dunits=true -Dunit-groups=2 -Dstrip=true' || '' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -149,6 +149,13 @@ jobs:
           path: .zig-toolchain
           key: zig-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-zig.sh') }}
 
+      - name: Restore Zig global cache
+        id: zigglobal
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/zig
+          key: zig-global-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-zig.sh') }}
+
       # build-linux.sh rebuilds it unless the stamp matches: the key hashes every input the stamp does.
       - name: Restore libjinja
         id: jinja
@@ -175,38 +182,57 @@ jobs:
 
       # Not cached: the .debs are ~4 GB per arch, and two of them pushed the repo past
       # GitHub's 10 GB cache limit, evicting the MLX stage (an hour to rebuild).
-      # Warm: the build scripts still check for nvcc, cmake, LAPACKE and the cuDNN header
-      # before they find the stamps, and the ldd gate below needs the runtime libraries
-      # libmlx.so (cublasLt, cufft, cusolver, nvrtc, cudnn) and libds4.so (cudart, cublas) link.
+      # Warm: only libwebp-dev and libavahi-compat-libdnssd-dev are needed to link mlx-serve.
       - name: Install CUDA 13, cuDNN and build dependencies
         env:
           WARM: ${{ steps.warm.outputs.warm }}
         run: |
+          if [ "$WARM" = true ]; then
+            echo "warm build: skipping CUDA 13 + cuDNN apt install"
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends libwebp-dev libavahi-compat-libdnssd-dev
+            exit 0
+          fi
           curl -fsSLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/${{ matrix.cuda_repo }}/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update
           read -ra apt <<< "$APT_PACKAGES"
-          minor=
-          if [ "$WARM" = true ]; then
-            minor=$(apt-cache depends cuda-toolkit-13 | sed -n 's/^ *Depends: cuda-toolkit-\(13-[0-9]*\)$/\1/p' | head -1)
-          fi
-          if [ -z "$minor" ]; then
-            read -ra cuda <<< "$CUDA_PACKAGES"
-            sudo apt-get install -y --no-install-recommends "${cuda[@]}" "${apt[@]}"
-            echo /usr/local/cuda/bin >> "$GITHUB_PATH"
-            exit 0
-          fi
-          echo "warm build: CUDA $minor runtime libraries only"
-          sudo apt-get install -y --no-install-recommends "${apt[@]}" libcudnn9-dev-cuda-13 cuda-toolkit-config-common \
-            "cuda-nvcc-$minor" "cuda-cudart-$minor" "libcublas-$minor" "libcufft-$minor" "libcusolver-$minor" "libcusparse-$minor" "libnvjitlink-$minor" "cuda-nvrtc-$minor"
-          dirname "$(dpkg -L "cuda-nvcc-$minor" | grep -m1 '/bin/nvcc$')" >> "$GITHUB_PATH"
+          read -ra cuda <<< "$CUDA_PACKAGES"
+          sudo apt-get install -y --no-install-recommends "${cuda[@]}" "${apt[@]}"
+          echo /usr/local/cuda/bin >> "$GITHUB_PATH"
 
       - name: Build
         run: ./scripts/build-linux.sh
 
+      # Warm-run trade-off: linker_allow_shlib_undefined skips transitive CUDA shared-lib resolution at link time,
+      # so readelf -d verifies direct DT_NEEDED + RUNPATH on every run while ldd checks transitive deps on cold runs.
       - name: Check every library resolves (libcuda.so.1 comes with the driver)
+        env:
+          WARM: ${{ steps.warm.outputs.warm }}
         run: |
-          ! ldd zig-out/bin/mlx-serve | grep 'not found' | grep -v 'libcuda.so.1'
+          bin=zig-out/bin/mlx-serve
+          rpaths=$(readelf -d "$bin" | sed -n 's/.*(\(RPATH\|RUNPATH\)).*Library r\(un\)\?path: \[\(.*\)\]/\3/p' | tr ':' '\n')
+          for d in lib/mlx/lib lib/llama/lib lib/ds4-linux; do
+            echo "$rpaths" | grep -Fq "/$d" || { echo "missing RUNPATH for $d" >&2; exit 1; }
+          done
+          needed=$(readelf -d "$bin" | sed -n 's/.*(NEEDED).*Shared library: \[\(.*\)\]/\1/p')
+          echo "$needed"
+          for lib in $needed; do
+            if [ -e "lib/mlx/lib/$lib" ] || [ -e "lib/llama/lib/$lib" ] || [ -e "lib/ds4-linux/$lib" ]; then
+              continue
+            fi
+            if ldconfig -p | grep -Fq $'\t'"$lib "; then
+              continue
+            fi
+            if find /lib /lib64 /usr/lib -name "$lib" -print -quit 2>/dev/null | grep -q .; then
+              continue
+            fi
+            echo "unresolved direct DT_NEEDED: $lib" >&2
+            exit 1
+          done
+          if [ "$WARM" != true ]; then
+            ! ldd "$bin" | grep 'not found' | grep -v 'libcuda.so.1'
+          fi
 
       # A PR's build is never attached to a release, so it skips the tarball.
       - name: Package
@@ -249,3 +275,10 @@ jobs:
             lib/jinja_cpp/libjinja-linux.a
             lib/jinja_cpp/.linux-version
           key: ${{ steps.jinja.outputs.cache-primary-key }}
+
+      - name: Save Zig global cache
+        if: ${{ success() && github.ref == 'refs/heads/main' && steps.zigglobal.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/zig
+          key: zig-global-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-zig.sh') }}

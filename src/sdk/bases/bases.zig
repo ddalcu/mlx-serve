@@ -41,5 +41,7 @@ pub const blocks = struct {
 
 test {
     _ = block;
+    _ = blocks.decoder_attention;
+    _ = @import("reader.zig");
     _ = @import("../testing/cache_ops.zig");
 }

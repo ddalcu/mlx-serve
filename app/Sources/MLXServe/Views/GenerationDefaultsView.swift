@@ -197,44 +197,62 @@ struct GenerationModeSwitch: View {
         allowsForce ? [.inherited, .enabled, .forced] : [.inherited, .enabled]
     }
 
+    private var ballOffsetX: CGFloat {
+        3 + CGFloat(value?.rawValue ?? 0) * 20
+    }
+
+    private var trackWidth: CGFloat {
+        CGFloat(modes.count * 20 + 6)
+    }
+
+    private var track: some View {
+        HStack(spacing: 0) {
+            ForEach(modes, id: \.rawValue) { mode in
+                modeButton(mode)
+            }
+        }
+        .background {
+            Capsule().fill(Color.secondary.opacity(0.2)).frame(height: 2).padding(.horizontal, 10)
+        }
+        .overlay(alignment: .leading) {
+            Circle().fill(ballColor).frame(width: 14, height: 14)
+                .offset(x: ballOffsetX)
+                .opacity(value == nil ? 0 : 1)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: value)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+        .padding(.horizontal, 3)
+        .background(Color.secondary.opacity(0.1), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.secondary.opacity(0.2), lineWidth: 1))
+    }
+
+    private func modeButton(_ mode: GenerationDefaults.Mode) -> some View {
+        let selected = value == mode
+        let helpText = help(mode)
+        return Button { onChange(mode) } label: {
+            Circle()
+                .fill(Color.secondary.opacity(selected ? 0 : 0.35))
+                .frame(width: 6, height: 6)
+                .frame(width: 20, height: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(helpText)
+        .accessibilityLabel("\(L10n.text(title)): \(helpText)")
+        .accessibilityValue(selected ? L10n.text("Selected") : "")
+    }
+
     var body: some View {
         VStack(spacing: 3) {
-            HStack(spacing: 0) {
-                ForEach(modes, id: \.rawValue) { mode in
-                    Button { onChange(mode) } label: {
-                        Circle()
-                            .fill(Color.secondary.opacity(value == mode ? 0 : 0.35))
-                            .frame(width: 6, height: 6)
-                            .frame(width: 20, height: 28)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help(help(mode))
-                    .accessibilityLabel(L10n.text(title) + ": " + help(mode))
-                    .accessibilityValue(value == mode ? L10n.text("Selected") : "")
-                }
-            }
-            .background {
-                Capsule().fill(Color.secondary.opacity(0.2)).frame(height: 2).padding(.horizontal, 10)
-            }
-            .overlay(alignment: .leading) {
-                Circle().fill(ballColor).frame(width: 14, height: 14)
-                    .offset(x: 3 + CGFloat(value?.rawValue ?? 0) * 20)
-                    .opacity(value == nil ? 0 : 1)
-                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: value)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
-            .padding(.horizontal, 3)
-            .background(Color.secondary.opacity(0.1), in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.secondary.opacity(0.2), lineWidth: 1))
+            track
             Text(L10n.text(stateLabel)).font(.app(.caption2))
                 .foregroundStyle(value == .forced ? Color.orange : Color.secondary)
                 .frame(height: 14)
                 .frame(maxWidth: .infinity)
                 .accessibilityHidden(true)
         }
-        .frame(width: CGFloat(modes.count * 20 + 6))
+        .frame(width: trackWidth)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(L10n.text(title))
         .accessibilityValue(L10n.text(stateLabel))

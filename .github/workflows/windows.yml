@@ -63,9 +63,13 @@ jobs:
       ZIG_OPTIMIZE: ${{ github.event_name == 'pull_request' && 'Debug' || 'ReleaseFast' }}
       MLX_CUDA_ARCHITECTURES: "75;86;120"
       ZIG_CPU: x86_64_v3
-      ZIG_BUILD_ARGS: ${{ github.event_name == 'pull_request' && '-Dunits=true -Dunit-groups=4 -Dstrip=true' || '' }}
+      ZIG_BUILD_ARGS: ${{ github.event_name == 'pull_request' && '-Dunits=true -Dunit-groups=2 -Dstrip=true' || '' }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Exclude workspace and Zig cache from Windows Defender
+        run: |
+          try { Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:LOCALAPPDATA\zig" } catch {}
 
       - name: Verify kernel checkout bytes
         run: python tests/test_kernel_checkout.py
@@ -112,6 +116,32 @@ jobs:
         with:
           path: .zig-toolchain
           key: zig-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-zig.sh') }}
+
+      - name: Restore Zig global cache
+        id: zigglobal
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/AppData/Local/zig
+          key: zig-global-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-zig.sh') }}
+
+      - name: Restore libjinja
+        id: jinja
+        uses: actions/cache/restore@v4
+        with:
+          path: lib/jinja_cpp/libjinja-windows.a
+          key: jinja-windows-${{ env.ZIG_CPU }}-${{ hashFiles('scripts/fetch-zig.sh', 'lib/jinja_cpp/*.cpp', 'lib/jinja_cpp/*.h', 'lib/jinja_cpp/nlohmann/**') }}
+
+      - name: Build libjinja (Windows)
+        if: steps.jinja.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          bash scripts/fetch-zig.sh
+          mkdir -p .work-jinja
+          for f in caps lexer parser runtime jinja_string value jinja_wrapper; do
+            .zig-toolchain/zig.exe c++ -target x86_64-windows-gnu -mcpu="$ZIG_CPU" -std=c++17 -O2 -DNDEBUG -I lib/jinja_cpp -c "lib/jinja_cpp/$f.cpp" -o ".work-jinja/$f.o"
+          done
+          .zig-toolchain/zig.exe ar rcsD lib/jinja_cpp/libjinja-windows.a .work-jinja/*.o
+          rm -rf .work-jinja
 
       # Building MLX needs CUDA 13.0 (13.3's nvcc cannot compile its CUTLASS kernels with MSVC).
       # Not cached: only an MLX stage rebuild needs it.
@@ -163,3 +193,17 @@ jobs:
         with:
           path: .zig-toolchain
           key: zig-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-zig.sh') }}
+
+      - name: Save Zig global cache
+        if: ${{ success() && github.ref == 'refs/heads/main' && steps.zigglobal.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/AppData/Local/zig
+          key: zig-global-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-zig.sh') }}
+
+      - name: Save libjinja
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.jinja.outputs.cache-hit != 'true' && hashFiles('lib/jinja_cpp/libjinja-windows.a') != '' }}
+        uses: actions/cache/save@v4
+        with:
+          path: lib/jinja_cpp/libjinja-windows.a
+          key: jinja-windows-${{ env.ZIG_CPU }}-${{ hashFiles('scripts/fetch-zig.sh', 'lib/jinja_cpp/*.cpp', 'lib/jinja_cpp/*.h', 'lib/jinja_cpp/nlohmann/**') }}

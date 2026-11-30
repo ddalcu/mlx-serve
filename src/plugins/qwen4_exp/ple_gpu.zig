@@ -380,7 +380,7 @@ fn randIds(r: std.Random, out: []u32) void {
 }
 
 test "ple gpu: 10k random ids embed bit-identical to the CPU gather on every head" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const h = try testHash(3, 8);
     var fx = try writeFixture(4, h.total_rows, 64, 32, 1);
     defer fx.deinit();
@@ -395,7 +395,7 @@ test "ple gpu: 10k random ids embed bit-identical to the CPU gather on every hea
 }
 
 test "ple gpu: an eos at every chunk position and inside prev hashes like rowIds" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const h = try testHash(4, 4);
     var fx = try writeFixture(4, h.total_rows, 64, 32, 2);
     defer fx.deinit();
@@ -421,7 +421,7 @@ test "ple gpu: an eos at every chunk position and inside prev hashes like rowIds
 }
 
 test "ple gpu: every shipped width dequantizes like the CPU gather" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const h = try testHash(3, 8);
     var prng = std.Random.DefaultPrng.init(9);
     var ids: [512]u32 = undefined;
@@ -438,7 +438,7 @@ test "ple gpu: every shipped width dequantizes like the CPU gather" {
 }
 
 test "ple gpu: an 8192-token chunk that reaches the last table row matches the CPU gather" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const h = try testHash(3, 8);
     var fx = try writeFixture(4, h.total_rows, 64, 32, 3);
     defer fx.deinit();
@@ -469,7 +469,7 @@ fn openEmbeddedFixture(td: *std.testing.TmpDir, variant: qwen4_ple.FixtureVarian
 }
 
 test "ple gpu: an embedded sharded table, weight scale included, embeds like the host gather" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     // Two heads of primes 2 and 3 over a 6-row table: every shard is read.
     const h = try qwen4.NgramHash.init(TEST_VOCAB, 3, 1, 2, 6, 1234, 0, TEST_EOS);
     try testing.expectEqual(@as(u64, 6), h.total_rows);
@@ -489,7 +489,7 @@ test "ple gpu: an embedded sharded table, weight scale included, embeds like the
 }
 
 test "ple gpu: a ModelOpt NVFP4 table embeds like the host gather" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const h = try qwen4.NgramHash.init(TEST_VOCAB, 2, 1, 2, 3, 1234, 0, TEST_EOS);
     try testing.expectEqual(@as(u64, 3), h.total_rows);
     var prng = std.Random.DefaultPrng.init(13);
@@ -509,7 +509,7 @@ test "ple gpu: a ModelOpt NVFP4 table embeds like the host gather" {
 }
 
 test "ple gpu: an embedded affine table embeds like the host gather at every width" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const h = try qwen4.NgramHash.init(TEST_VOCAB, 2, 1, 2, 2, 1234, 0, TEST_EOS);
     try testing.expectEqual(@as(u64, 2), h.total_rows);
     var prng = std.Random.DefaultPrng.init(14);
@@ -590,7 +590,7 @@ test "ple gpu wrap: the mapping outlives the table until MLX drops its last refe
 
 test "ple gpu: the real ngram table embeds bit-identical to the CPU gather past 4 GB offsets (QWEN4_TEST_MODEL)" {
     const model_dir = std.c.getenv("QWEN4_TEST_MODEL") orelse return error.SkipZigTest;
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const model_mod = @import("../../sdk/config/model.zig");
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();

@@ -136,8 +136,8 @@ final class SystemTypeTests: XCTestCase {
         ]
         let pattern = try NSRegularExpression(pattern: #"(?:\.system\(size:|ofSize:)\s*[0-9]"#)
         var offenders: [String] = []
-        for (file, code) in try swiftSources() {
-            let lines = SourceScan.strippingComments(code).components(separatedBy: "\n")
+        for (file, stripped) in try parsedSwiftSources().map({ ($0.file, $0.stripped) }) {
+            let lines = stripped.components(separatedBy: "\n")
             for (index, line) in lines.enumerated() {
                 let range = NSRange(line.startIndex..., in: line)
                 guard pattern.firstMatch(in: line, range: range) != nil else { continue }
@@ -168,12 +168,11 @@ final class SystemTypeTests: XCTestCase {
         let pattern = try NSRegularExpression(
             pattern: #"\.font\(\.(largeTitle|title2|title3|title|headline|body|callout|subheadline|footnote|caption1|caption2|caption)\b"#)
         var offenders: [String] = []
-        for (file, code) in try swiftSources() {
-            let lines = SourceScan.strippingComments(code).components(separatedBy: "\n")
-            for (index, line) in lines.enumerated() {
+        for parsed in try parsedSwiftSources() {
+            for (index, line) in parsed.lines.enumerated() {
                 let range = NSRange(line.startIndex..., in: line)
                 guard pattern.firstMatch(in: line, range: range) != nil else { continue }
-                offenders.append("\(file):\(index + 1): \(line.trimmingCharacters(in: .whitespaces))")
+                offenders.append("\(parsed.file):\(index + 1): \(line.trimmingCharacters(in: .whitespaces))")
             }
         }
         XCTAssertTrue(offenders.isEmpty, """
@@ -268,6 +267,18 @@ final class SystemTypeTests: XCTestCase {
 
     // MARK: - Helpers
 
+    private static let statedSkipRegex = try! NSRegularExpression(
+        pattern: "\\.tag\\(|prompt:\\s*Text\\(|accessibility(Text|Label|Value|Hint)|\\.help\\(\"")
+    private static let statedTextRegex = try! NSRegularExpression(pattern: "\\b(?:Text|Label)\\(\\s*\"")
+    private static let helperCallRegex = try! NSRegularExpression(pattern: #"\b([A-Z][A-Za-z0-9_]*)\s*[({]"#)
+    private static let insideCallRegex = try! NSRegularExpression(pattern: #"\b([A-Za-z_][A-Za-z0-9_]*)\s*[({]"#)
+    private static let insideDeclRegex = try! NSRegularExpression(
+        pattern: #"\b(?:struct|class|enum|extension)\s+([A-Za-z_][A-Za-z0-9_]*)"#)
+    private static let appKitCallRegex = try! NSRegularExpression(
+        pattern: #"\b([A-Z][A-Za-z0-9_]*|confirmationDialog)\s*[({]"#)
+    private static let declLineRegex = try! NSRegularExpression(
+        pattern: #"^\s*(?:@\w+\s+)*(?:(?:public|private|fileprivate|internal|final|indirect|@\w+)\s+)*(struct|class|enum|extension|actor|protocol|func|init|subscript|var|let|case)\b"#)
+
     /// Every `Text`/`Label` that names no size and has no ancestor block that
     /// does — reported as `file:line: text`, with the project-helper case
     /// skipped (see `testEveryStatedTextNamesASize` for why it must be).
@@ -275,13 +286,13 @@ final class SystemTypeTests: XCTestCase {
                               menuContentViews: Set<String>) throws -> [String] {
         // A statement whose text is visible on screen. `.tag(…)`, a TextField's
         // `prompt:` and `.help()` are drawn by the control or never drawn.
-        let skip = try NSRegularExpression(
-            pattern: "\\.tag\\(|prompt:\\s*Text\\(|accessibility(Text|Label|Value|Hint)|\\.help\\(\"")
-        let stated = try NSRegularExpression(pattern: "\\b(?:Text|Label)\\(\\s*\"")
+        let skip = Self.statedSkipRegex
+        let stated = Self.statedTextRegex
         var found: [String] = []
-        for (file, code) in try swiftSources() {
-            let lines = SourceScan.strippingComments(code).components(separatedBy: "\n")
-            let depths = Self.braceDepths(lines)
+        for parsed in try parsedSwiftSources() {
+            let file = parsed.file
+            let lines = parsed.lines
+            let depths = parsed.depths
             for i in 0..<lines.count {
                 let line = lines[i]
                 let trimmed = line.trimmingCharacters(in: .whitespaces)
@@ -324,12 +335,12 @@ final class SystemTypeTests: XCTestCase {
     /// that. Returns true (skip) for those, false for a plain container chain.
     private static func insideProjectHelper(lines: [String], depths: [Int],
                                             at index: Int, known: Set<String>) -> Bool {
-        let call = try? NSRegularExpression(pattern: #"\b([A-Z][A-Za-z0-9_]*)\s*[({]"#)
+        let call = helperCallRegex
         var level = depths[index]
         var j = index - 1
         while j >= 0 {
             while j >= 0 && depths[j] >= level { j -= 1 }
-            guard j >= 0, let call else { break }
+            guard j >= 0 else { break }
             let openers = (0...j).reversed().filter { depths[$0] == level - 1 }
             guard let open = openers.first(where: { lines[$0].contains("{") }) else { level -= 1; j -= 1; continue }
             // A declaration is not a call. `struct PaneTitle: View {` matches the
@@ -360,12 +371,12 @@ final class SystemTypeTests: XCTestCase {
     /// call-site check is what proves the surface; the declaration check is
     /// what lets the scan recognise the text as belonging to that type at all.
     private static func inside(lines: [String], depths: [Int], at index: Int, opening names: Set<String>) -> Bool {
-        let call = try? NSRegularExpression(pattern: #"\b([A-Za-z_][A-Za-z0-9_]*)\s*[({]"#)
-        let decl = try? NSRegularExpression(pattern: #"\b(?:struct|class|enum|extension)\s+([A-Za-z_][A-Za-z0-9_]*)"#)
+        let call = insideCallRegex
+        let decl = insideDeclRegex
         func lineNames(_ text: String) -> Bool {
-            if let m = call?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+            if let m = call.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
                let r = Range(m.range(at: 1), in: text), names.contains(String(text[r])) { return true }
-            if let m = decl?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+            if let m = decl.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
                let r = Range(m.range(at: 1), in: text), names.contains(String(text[r])) { return true }
             return false
         }
@@ -415,12 +426,12 @@ final class SystemTypeTests: XCTestCase {
     func testTheMenuContentViewStaysInAMenu() throws {
         let menus: Set<String> = ["Menu", "CommandMenu", "CommandGroup", "chipMenu"]
         var escaped: [String] = []
-        for (file, code) in try swiftSources() {
-            let lines = SourceScan.strippingComments(code).components(separatedBy: "\n")
-            let depths = Self.braceDepths(lines)
+        for parsed in try parsedSwiftSources() {
+            let lines = parsed.lines
+            let depths = parsed.depths
             for i in 0..<lines.count where lines[i].contains("CLILauncherMenuItems(") {
                 if !Self.inside(lines: lines, depths: depths, at: i, opening: menus) {
-                    escaped.append("\(file):\(i + 1): \(lines[i].trimmingCharacters(in: .whitespaces))")
+                    escaped.append("\(parsed.file):\(i + 1): \(lines[i].trimmingCharacters(in: .whitespaces))")
                 }
             }
         }
@@ -441,14 +452,14 @@ final class SystemTypeTests: XCTestCase {
     /// `L10n.text`) cannot turn an entry into a false offender.
     private static func onAppKitSurface(lines: [String], depths: [Int],
                                         at index: Int, surfaces: Set<String>) -> Bool {
-        let call = try? NSRegularExpression(pattern: #"\b([A-Z][A-Za-z0-9_]*|confirmationDialog)\s*[({]"#)
-        if let call, let m = call.firstMatch(in: lines[index], range: NSRange(lines[index].startIndex..., in: lines[index])),
+        let call = appKitCallRegex
+        if let m = call.firstMatch(in: lines[index], range: NSRange(lines[index].startIndex..., in: lines[index])),
            let r = Range(m.range(at: 1), in: lines[index]), surfaces.contains(String(lines[index][r])) {
             return true
         }
         func names(_ text: String) -> Bool {
             let range = NSRange(text.startIndex..., in: text)
-            guard let m = call?.firstMatch(in: text, range: range),
+            guard let m = call.firstMatch(in: text, range: range),
                   let r = Range(m.range(at: 1), in: text) else { return false }
             return surfaces.contains(String(text[r]))
         }
@@ -464,7 +475,7 @@ final class SystemTypeTests: XCTestCase {
             guard let open = (0..<index).reversed().first(where: { depths[$0] == level - 1 && lines[$0].contains("{") })
             else { return false }
             let range = NSRange(lines[open].startIndex..., in: lines[open])
-            if let m = call?.firstMatch(in: lines[open], range: range),
+            if let m = call.firstMatch(in: lines[open], range: range),
                let r = Range(m.range(at: 1), in: lines[open]), surfaces.contains(String(lines[open][r])) {
                 return true
             }
@@ -516,16 +527,15 @@ final class SystemTypeTests: XCTestCase {
     private static func isDeclaration(_ line: String) -> Bool {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         if trimmed.hasPrefix("//") || trimmed.hasPrefix("*") { return true }
-        return trimmed.range(of: #"^\s*(?:@\w+\s+)*(?:(?:public|private|fileprivate|internal|final|indirect|@\w+)\s+)*(struct|class|enum|extension|actor|protocol|func|init|subscript|var|let|case)\b"#,
-                            options: .regularExpression) != nil
+        return declLineRegex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)) != nil
     }
 
     /// Every step named at a call site, spelled as `Font.TextStyle` prints.
     private func usedStyles() throws -> Set<String> {
         let pattern = try NSRegularExpression(pattern: #"\.app\(\.([a-zA-Z0-9]+)"#)
         var used: Set<String> = []
-        for (_, code) in try swiftSources() {
-            let code = SourceScan.strippingComments(code)
+        for parsed in try parsedSwiftSources() {
+            let code = parsed.stripped
             for match in pattern.matches(in: code, range: NSRange(code.startIndex..., in: code)) {
                 guard let range = Range(match.range(at: 1), in: code) else { continue }
                 used.insert(String(code[range]))
@@ -534,20 +544,48 @@ final class SystemTypeTests: XCTestCase {
         return used
     }
 
-    /// Every Swift file under the app's source root, by relative path.
-    private func swiftSources() throws -> [(String, String)] {
+    private struct ParsedSource {
+        let file: String
+        let stripped: String
+        let lines: [String]
+        let depths: [Int]
+    }
+
+    private static let cachedSwiftSources: [(String, String)]? = {
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()  // MLXCoreTests
             .deletingLastPathComponent()  // Tests
             .deletingLastPathComponent()  // app
             .appendingPathComponent("Sources/MLXServe")
-        let walker = try XCTUnwrap(FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil),
-                                   "no source tree at \(root.path)")
+        guard let walker = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else {
+            return nil
+        }
         var files: [(String, String)] = []
         for case let url as URL in walker where url.pathExtension == "swift" {
+            guard let code = try? String(contentsOf: url, encoding: .utf8) else { continue }
             let path = url.path.replacingOccurrences(of: root.path + "/", with: "")
-            files.append((path, try String(contentsOf: url, encoding: .utf8)))
+            files.append((path, code))
         }
+        return files
+    }()
+
+    private static let cachedParsedSources: [ParsedSource]? = {
+        cachedSwiftSources?.map { file, code in
+            let stripped = SourceScan.strippingComments(code)
+            let lines = stripped.components(separatedBy: "\n")
+            return ParsedSource(file: file, stripped: stripped, lines: lines, depths: braceDepths(lines))
+        }
+    }()
+
+    private func parsedSwiftSources() throws -> [ParsedSource] {
+        let parsed = try XCTUnwrap(Self.cachedParsedSources, "no source tree")
+        XCTAssertGreaterThan(parsed.count, 100, "the walk read \(parsed.count) files — it is not walking the tree")
+        return parsed
+    }
+
+    /// Every Swift file under the app's source root, by relative path.
+    private func swiftSources() throws -> [(String, String)] {
+        let files = try XCTUnwrap(Self.cachedSwiftSources, "no source tree")
         // A scan that reads nothing passes every zero-count assertion, so the
         // walk itself is part of what is under test.
         XCTAssertGreaterThan(files.count, 100, "the walk read \(files.count) files — it is not walking the tree")

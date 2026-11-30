@@ -584,7 +584,7 @@ pub fn streamGroup(hidden: u32) ?c_int {
 /// threadgroup narrowed past `row_elems` (an M1 or M2's). `pre` and `mid` take one threadgroup a row by their own rule
 /// (`ONE_TG`), at the same bound.
 pub fn streamRow(load: Load, s: c_int, d: c_int, tg: c_int) bool {
-    return load == .prompt and s > small_rows and @divTrunc(d, tg) <= row_elems and !mainFor(.stream_row);
+    return load == .prompt and s > small_rows and @divTrunc(d, tg) <= row_elems;
 }
 
 /// The most elements of a row a stream kernel's thread keeps at one threadgroup a row.
@@ -984,7 +984,6 @@ pub const TestMain = struct {
     /// A prompt's head over every row, then its last (`Run.finish`).
     prompt_head: bool = false,
     relnax: bool = false,
-    stream_row: bool = false,
     gather_rowmap: bool = false,
     gu_act: bool = false,
     prefill_async: bool = false,

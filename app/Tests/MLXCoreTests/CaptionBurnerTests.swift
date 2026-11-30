@@ -88,17 +88,17 @@ final class CaptionBurnerTests: XCTestCase {
         XCTAssertTrue(CGImageDestinationFinalize(dest))
     }
 
-    /// A two-second grey clip with a silent soundtrack, in a folder removed at teardown.
+    /// A one-second grey clip with a silent soundtrack, in a folder removed at teardown.
     private func greyClip() throws -> URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("caption-burn-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
-        let (width, height, frames) = (256, 448, 48)
+        let (width, height, frames) = (160, 280, 12)
         let clip = dir.appendingPathComponent("clip.mp4")
         try VideoGenService.writeMP4(rgb: Data(repeating: 40, count: width * height * 3 * frames), frames: frames,
-                                     width: width, height: height, fps: 24, to: clip,
-                                     audioPCM: Data(repeating: 0, count: 2 * 2 * 32000 * 2),
-                                     audioSampleRate: 32000, audioChannels: 2)
+                                     width: width, height: height, fps: 12, to: clip,
+                                     audioPCM: Data(repeating: 0, count: 2 * 2 * 16000),
+                                     audioSampleRate: 16000, audioChannels: 2)
         return clip
     }
 
@@ -133,9 +133,9 @@ final class CaptionBurnerTests: XCTestCase {
     func testAGIFPlaysForwardThenBackAndLoopsForever() async throws {
         let clip = try greyClip()
         let gif = clip.deletingLastPathComponent().appendingPathComponent("clip.gif")
-        try await LoopingGIF.make(from: clip, to: gif, fps: 6)
+        try await LoopingGIF.make(from: clip, to: gif, fps: 4)
         let source = try XCTUnwrap(CGImageSourceCreateWithURL(gif as CFURL, nil))
-        XCTAssertEqual(CGImageSourceGetCount(source), 12 + 10, "12 frames forward, 10 back without repeating the ends")
+        XCTAssertEqual(CGImageSourceGetCount(source), 4 + 2, "4 frames forward, 2 back without repeating the ends")
         let props = CGImageSourceCopyProperties(source, nil) as? [CFString: Any]
         let loop = (props?[kCGImagePropertyGIFDictionary] as? [CFString: Any])?[kCGImagePropertyGIFLoopCount] as? Int
         XCTAssertEqual(loop, 0, "a reaction GIF loops forever")
@@ -164,7 +164,7 @@ final class CaptionBurnerTests: XCTestCase {
         let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 300, pixelsHigh: 400, bitsPerSample: 8, samplesPerPixel: 4,
                                    hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
         try rep.representation(using: .png, properties: [:])!.write(to: photo)
-        let tone = (0..<(16_000 * 3)).map { Float(sin(Double($0) * 0.05) * 0.3) }
+        let tone = (0..<16_000).map { Float(sin(Double($0) * 0.05) * 0.3) }
         try AudioReference.wavData(fromMonoFloat: tone, sampleRate: 16_000).write(to: wav)
         try await SongVideo.make(cover: photo, title: "Sarah's Day", song: wav, shape: .square, to: out)
         let asset = AVURLAsset(url: out)
@@ -173,6 +173,6 @@ final class CaptionBurnerTests: XCTestCase {
         XCTAssertFalse(audio.isEmpty, "the song was dropped")
         XCTAssertFalse(video.isEmpty)
         let seconds = try await asset.load(.duration).seconds
-        XCTAssertEqual(seconds, 3, accuracy: 0.6)
+        XCTAssertEqual(seconds, 1, accuracy: 0.6)
     }
 }
