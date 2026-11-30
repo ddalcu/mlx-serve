@@ -29,10 +29,11 @@ const Seen = struct {
     };
 };
 
-/// K plus V elements one row adds to an entry, read off the cache the forward filled.
-fn rowElems(l: anytype) u64 {
+/// K plus V elements one row adds to an entry, read off the cache the forward filled (the kit `KVCache` entry's
+/// `[1, heads, capacity, dim]` buffers).
+fn rowElems(e: anytype) u64 {
     var sum: u64 = 0;
-    for ([_]mlx.mlx_array{ l.k, l.v }) |x| {
+    for ([_]mlx.mlx_array{ e.keys, e.values }) |x| {
         const sh = mlx.getShape(x);
         sum += @as(u64, @intCast(sh[1])) * @as(u64, @intCast(sh[3]));
     }
@@ -71,10 +72,10 @@ test "inkling2 bill: the KV billed per token is the KV the forward holds, in eve
         const cfg = engine_plugin.adapted(&binding);
         var full: u64 = 0;
         var sliding: u64 = 0;
-        for (cache.layers, Seen.ring[0..n]) |l, ring| {
-            try testing.expectEqual(@as(u64, prompt.len), l.rows);
-            try testing.expect(l.conv.ctx != null);
-            if (ring) sliding += rowElems(l) else full += rowElems(l);
+        for (cache.kv.entries[0..n], 0..n, Seen.ring[0..n]) |e, i, ring| {
+            try testing.expectEqual(@as(usize, prompt.len), e.offset);
+            try testing.expect(cache.conv(i).ctx != null);
+            if (ring) sliding += rowElems(e) else full += rowElems(e);
         }
         try testing.expectEqual(full * 2, cfg.kvBytesPerToken());
         try testing.expectEqual(sliding * 2, cfg.slidingRowBytes());

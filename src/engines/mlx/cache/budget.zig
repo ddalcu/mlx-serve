@@ -505,10 +505,7 @@ test "a squeezed hot cache takes its room back from an idle media model, never a
     sch.prefix_cache_mem_bytes = 0;
     sch.metrics = null;
     sch.digest_mu = .init;
-    sch.hot_cache_digests = &.{};
-    sch.digest_residency = 0;
     sch.resident_hot_cache_bytes = std.atomic.Value(u64).init(0);
-    sch.reclaimable_hot_cache_bytes = std.atomic.Value(u64).init(0);
     sch.resident_live_kv_bytes = .init(0);
     sch.queue_mu = .init;
     sch.decoding = .empty;
