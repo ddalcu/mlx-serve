@@ -533,6 +533,8 @@ pub const ModelConfig = struct {
     mtp_greedy_tail_override: ?bool = null,
     /// null = off (the route changes numerics).
     int8_prefill_override: ?bool = null,
+    /// The load declined its plugin's accelerators, which did not fit (`"accel":false` in the load settings).
+    accel_declined: bool = false,
     /// LOSSY MXFP8 copy of a dense head; null = `--lm-head-mxfp8`, else the integrated-CUDA default.
     lm_head_mxfp8_override: ?bool = null,
     /// The model's `ane` setting: serve it on the Neural Engine; null follows `--ane`.

@@ -139,6 +139,7 @@ const mlxActiveBytes = @import("runtime/preflight.zig").mlxActiveBytes;
 const pleTableBill = @import("runtime/preflight.zig").pleTableBill;
 const residentModelDiskBytes = @import("runtime/preflight.zig").residentModelDiskBytes;
 const residentGateBytes = @import("runtime/preflight.zig").residentGateBytes;
+const declineAccel = @import("runtime/preflight.zig").declineAccel;
 const ggufGateBytes = @import("runtime/preflight.zig").ggufGateBytes;
 pub const loadRequirementBytes = @import("runtime/preflight.zig").loadRequirementBytes;
 
@@ -880,7 +881,11 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     else
         null;
     const discovered_bytes = if (owned.gguf) |g| ggufGateBytes(entry.bytes_on_disk, g.disk_only_bytes) else entry.bytes_on_disk;
-    const resident_model_bytes = residentGateBytes(validated_model_bytes, discovered_bytes, mlx_text);
+    var resident_model_bytes = residentGateBytes(validated_model_bytes, discovered_bytes, mlx_text);
+    // A plugin's accelerators that alone break the resident cap are declined, not the load (`declineAccel`).
+    if (validated_model_bytes) |billed| if (loadExceedsMemCap(gateEstimateBytes(0, billed, owned.config.num_hidden_layers, owned.config.hidden_size) + pleTableBill(self.io, owned.config), self.registry.max_resident_mem)) {
+        if (declineAccel(self.allocator, self.io, entry.path, owned.config, billed) catch null) |lean| resident_model_bytes = lean;
+    };
     // A Neural Engine load holds int8 copies of the pack's 4- to 8-bit weights, and its KV.
     const ane_bytes: ?u64 = if (mlx_text and engines_served.aneWanted(owned.config, self.ane))
         engines_load.aneBytes(self.allocator, entry.path, self.ane_slots)
