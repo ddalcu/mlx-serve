@@ -655,8 +655,8 @@ pub fn parse(
         .sections = c.mrope_section,
         .rope_dims = c.qk_rope_head_dim,
         .inv_freq = .of(c.mrope_inv[0..c.mrope_inv_len]),
-        .mrope_newline_rows = c.has_vision,
     };
+    p.caps.mrope_newline_rows = c.has_vision;
     p.cache.layout_namespace = abi.Str.of("hy4-mla-latent-v1");
     p.placeholder_ids.image = c.image_token_id;
     p.weights.prefix = abi.Str.of(c.weight_prefix);

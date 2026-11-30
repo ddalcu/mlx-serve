@@ -63,6 +63,7 @@ const cases = [_]Case{
     case("mlx-community_LFM2.5-VL-1.6B-4bit"),
     case("mlx-community_LFM2-VL-1.6B-4bit"),
     case("mlx-community_Hy3-oQ2e"),
+    pinned("hy_v4-flash"),
     case("mlx-community_DeepSeek-V4.1-Flash-1017-oQ4e-mtp"),
     // DeepSeek-V4-Flash-4bit is the withdrawn preview, refused by both parses (`deepseek_v4/config.zig`).
     deepseek("mlx-community_DeepSeek-V4-Flash-0731-2.4bit-mixed"),

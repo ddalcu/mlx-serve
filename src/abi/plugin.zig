@@ -150,7 +150,10 @@ pub const Caps = packed struct(u64) {
     /// `launchFor`) and fails when it cannot. Without it the host refuses a model the launch names adapters for, by
     /// name, before reading a weight: never served bare.
     lora: bool = false,
-    _: u29 = 0,
+    /// An image run carries one newline row per merged row; frames start a block of `max(h/merge, w/merge+1)`
+    /// positions. Any tower that appends a newline row per merged row reuses it.
+    mrope_newline_rows: bool = false,
+    _: u28 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -319,10 +322,6 @@ pub const MropeFacts = extern struct {
     inv_freq: Span(f64) = .{},
     /// YaRN's attention factor on the angles; 1 = none.
     mscale: f64 = 1,
-    /// A newline-row layout: an image run is `(h/merge) * (w/merge + 1)` rows (one newline row per merged
-    /// row) and every frame starts a block of `max(h/merge, w/merge+1)` positions. Any tower that appends
-    /// a newline row per merged row reuses it.
-    mrope_newline_rows: bool = false,
 };
 
 pub const Pooling = enum(u8) { unset, mean, cls, last_token };

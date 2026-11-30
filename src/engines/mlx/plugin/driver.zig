@@ -1395,7 +1395,7 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
         _ = mlx.mlx_array_free(mrope_pos);
     };
     if (xfm.config.plugin) |pb| {
-        if (pb.parsed.mrope.mrope_newline_rows and ctx.mrope_pos != null and rows > 1) {
+        if (pb.parsed.caps.mrope_newline_rows and ctx.mrope_pos != null and rows > 1) {
             const total = ctx.mrope_total;
             const rr: usize = rows;
             if (base + rr <= total) {
