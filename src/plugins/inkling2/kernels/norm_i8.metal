@@ -1,4 +1,4 @@
-// EXPERTS_I8, after norm.metal (a prompt's rows: ROW 1, one stream, no router threads): X's values as norm.metal
+// PF_INT8=2, after norm.metal (a prompt's rows: ROW 1, one stream, no router threads): X's values as norm.metal
 // stores them, for i8_rows.metal.
 static_assert(ROW && J == 1 && E == 0, "the int8 copy is of a prompt row's X");
 float q8v[D / TG];

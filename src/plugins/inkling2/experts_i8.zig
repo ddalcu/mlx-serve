@@ -1,4 +1,4 @@
-//! `MLX_SERVE_INKLING2_EXPERTS_I8` (opt-in, inexact): a prompt chunk's expert GEMMs on the M5's int8 matrix units,
+//! `MLX_SERVE_INKLING2_PF_INT8` level 2 (inexact): a prompt chunk's expert GEMMs on the M5's int8 matrix units,
 //! about twice their bf16 rate, on w8a8's grouped GEMM (`sdk/blocks/dit/w8a8_grouped.zig`). Each layer's banks get
 //! an int8 copy at load beside the packed ones (which one row, verifies and batched slots keep reading), in 128-groups
 //! along K for gate_up and 64-groups for down. The MLP input leaves its producer (`mid.metal`, `norm.metal`) with an
@@ -47,17 +47,21 @@ pub var norm_kernel: Kernel = .{ .name = "msv_inkling2_norm_row_i8", .ins = kern
 /// `stream_threads` stays as it was.
 pub var twin_refused = false;
 
-/// Whether the switch is on and the GPU has the matrix units the int8 kernels are written for.
-pub fn active() bool {
-    return config.expertsI8() and verifyQmmNaxAvailable();
-}
-
 /// Whether the int8 tiles take the model's expert shapes (Inkling 2 Mini: hidden 2304, intermediate 1152).
 pub fn takesShapes(hidden: u32, inter: u32) bool {
     return grouped.takes(hidden, 2 * inter, @intCast(gu_group)) and grouped.takes(inter, hidden, @intCast(dn_group));
 }
 
 pub const refusal = grouped.refusal;
+
+/// The copies' resident bytes at `c`'s shapes (`PF_INT8`'s level-2 bill); 0 where the tiles do not take them.
+pub fn copyBytes(c: *const Config) u64 {
+    if (!takesShapes(c.hidden_size, c.moe_intermediate_size)) return 0;
+    const h: u64 = c.hidden_size;
+    const i: u64 = c.moe_intermediate_size;
+    const per = grouped.bankBytes(c.num_experts, 2 * i, h, @intCast(gu_group)) + grouped.bankBytes(c.num_experts, h, i, @intCast(dn_group));
+    return @as(u64, c.num_hidden_layers) * per;
+}
 
 /// `grouped.convert` of `bank`, which `o` owns.
 pub fn convert(o: *Owned, st: mlx.mlx_stream, bank: *const MoeBank, k: c_int, group: c_int) !layers.I8Bank {
@@ -74,19 +78,19 @@ pub fn convert(o: *Owned, st: mlx.mlx_stream, bank: *const MoeBank, k: c_int, gr
     return out;
 }
 
-/// Every layer's int8 copies, when the switch is on: a NAX GPU, the expert shapes the tiles take, and banks
-/// `refusal` passes; anything else keeps the packed path and is named in the log.
-pub fn loadCopies(o: *Owned, st: mlx.mlx_stream, cfg: *const Config, all: []Layer) !void {
-    if (!config.expertsI8()) return;
-    if (!verifyQmmNaxAvailable()) return kernels.declined(.experts_i8, "no NAX matrix units");
-    if (!takesShapes(cfg.hidden_size, cfg.moe_intermediate_size)) return kernels.declined(.experts_i8, "expert shapes off the int8 tiles");
+/// Every layer's int8 copies (`PF_INT8` level 2, which `pf_int8.Plan` decided): banks `refusal` passes at the
+/// shapes the tiles take; anything else keeps the packed path and is named in the log. Fails where it built more
+/// than the bill holds (`copyBytes`).
+pub fn loadCopies(o: *Owned, st: mlx.mlx_stream, cfg: *const Config, all: []Layer, level: u32) !void {
+    if (!takesShapes(cfg.hidden_size, cfg.moe_intermediate_size)) return kernels.declined(.pf_int8, "expert shapes off the int8 tiles");
+    const t0 = nowUs();
     const hidden: c_int = @intCast(cfg.hidden_size);
     const inter: c_int = @intCast(cfg.moe_intermediate_size);
     var bytes: u64 = 0;
     var done: u32 = 0;
     for (all) |*L| {
         if (refusal(&L.gate_up) orelse refusal(&L.down)) |why| {
-            kernels.declined(.experts_i8, why);
+            kernels.declined(.pf_int8, why);
             continue;
         }
         L.gate_up_i8 = try convert(o, st, &L.gate_up, hidden, gu_group);
@@ -95,7 +99,15 @@ pub fn loadCopies(o: *Owned, st: mlx.mlx_stream, cfg: *const Config, all: []Laye
         for ([_]Array{ L.gate_up_i8.s, L.down_i8.s }) |x| bytes += 4 * mlx.mlx_array_size(x);
         done += 1;
     }
-    log.info("[inkling2] experts_i8: {d} of {d} layers hold int8 expert copies, {d} MB beside the packed banks (not in the admission bill)\n", .{ done, all.len, bytes >> 20 });
+    if (bytes > copyBytes(cfg)) {
+        log.err("[inkling2] MLX_SERVE_INKLING2_PF_INT8={d}: built {d} bytes of int8 expert copies, past the {d} the bill holds\n", .{ level, bytes, copyBytes(cfg) });
+        return error.Inkling2Int8OverBill;
+    }
+    log.info("[inkling2] MLX_SERVE_INKLING2_PF_INT8={d} built at load: routed experts, {d} int8 banks ({d} of {d} layers), {d:.2} GB, {d:.0} ms\n", .{ level, 2 * done, done, all.len, @as(f64, @floatFromInt(bytes)) / 1e9, @as(f64, @floatFromInt(nowUs() - t0)) / 1000 });
+}
+
+fn nowUs() i64 {
+    return @import("../../sdk/util/io_util.zig").nowUsMonotonic(std.Io.Threaded.global_single_threaded.io());
 }
 
 /// Whether a forward's MLP input takes the int8 path: a prompt chunk past the packed kernels' rows, a float16 or
@@ -150,7 +162,7 @@ pub fn run(g: *Graph, L: *const Layer, cfg: *const Config, xq: Array, xs: Array,
     }, .{ 32 * @divExact(hidden, tile_n), 8 * tiles.max_tiles, 1 }, .{ 32, 8, 1 }, &.{
         .{ "T", .{ .dtype = dt } }, .{ "K", .{ .int = inter } }, .{ "N", .{ .int = hidden } }, .{ "FG", .{ .int = dn_group } }, .{ "MAP", .{ .int = 0 } },
     });
-    kernels.engaged(.experts_i8);
+    kernels.engaged(.pf_int8_experts);
     return dn[0];
 }
 
@@ -555,4 +567,15 @@ test "inkling2 experts_i8: the mid and norm twins write main's X and its 128-gro
     try testing.expectEqualSlices(f32, xn, try hostF32(&g, twin[0]));
     const norm_off = try expectRowsQuant(a, xn, try hostF32(&g, twin[1]), try hostF32(&g, twin[2]));
     std.debug.print("[inkling2 experts_i8] producers' int8 copies: mid {d}, norm {d} codes one step off the host's\n", .{ mid_off, norm_off });
+}
+
+// Bar: level 2's expert bill is every layer's gate_up and down copies at Inkling 2 Mini's shapes (25.48 GB), and 0 at
+// shapes the tiles do not take.
+test "inkling2 experts_i8: the copies' bill is every layer's two banks at the release's shapes" {
+    var c = testConfig();
+    c.num_experts = 128;
+    c.num_hidden_layers = 24;
+    try testing.expectEqual(@as(u64, 25_480_396_800), copyBytes(&c));
+    c.moe_intermediate_size = 1000;
+    try testing.expectEqual(@as(u64, 0), copyBytes(&c));
 }

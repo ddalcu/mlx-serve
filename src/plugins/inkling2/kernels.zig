@@ -20,6 +20,7 @@ const log = @import("../../sdk/util/log.zig");
 const rel = @import("../inkling/attention.zig");
 const layers = @import("layers.zig");
 const experts_i8 = @import("experts_i8.zig");
+const pf_int8 = @import("pf_int8.zig");
 const MoeBank = @import("../../sdk/bases/blocks/moe.zig").Bank;
 
 const optIn = @import("config.zig").optIn;
@@ -814,7 +815,7 @@ pub fn preAt(g: *Graph, load: Load, L: *const Layer, w: *const Body, h: Array, b
     if (ops.shape(x)[0] == 3) for (&qkv, 0..) |*r, i| {
         r.* = try g.sliceAxis(x, 0, @intCast(i), @intCast(i + 1));
     };
-    const ps = try layers.projections(g, L, qkv);
+    const ps = (try pf_int8.projections(g, load, L, qkv)) orelse try layers.projections(g, L, qkv);
     return .{ .proj = ps.proj, .dyn = ps.dyn, .normed = normed, .messages = messages };
 }
 
@@ -2210,7 +2211,7 @@ fn slotPartsWithConsts(g: *Graph, consts: ?*const layers.Consts, q: Array, ks: [
 /// A visit between its attention and its experts: the MLP's input, the router's logits `[S, E]` f32, the f32 residual
 /// the MLP's output joins, the block stack when the layer opened a block, and the output projection (the attention
 /// conv's newest inputs).
-/// `xq`, `xs`: the MLP input's int8 copy in 128-groups (`EXPERTS_I8`, a prompt chunk); null otherwise.
+/// `xq`, `xs`: the MLP input's int8 copy in 128-groups (`PF_INT8` level 2, a prompt chunk); null otherwise.
 pub const Middle = struct { x: Array, scores: Array, residual: Array, blocks: ?Array, op: Array, xq: Array = .{}, xs: Array = .{} };
 
 /// `layers.mid`: `attn` are the gated attention rows, `h` the visit's input stream, `normed` its unweighted norm,
@@ -2230,7 +2231,7 @@ pub fn midAt(g: *Graph, load: Load, L: *const Layer, w: *const Body, attn: Array
     const d: c_int = @intCast(cfg.hidden_size);
     const s = ops.shape(h)[1];
     const kt: c_int = @intCast(cfg.sconv_kernel);
-    const op = if (out_gate) |gt| try oGated(g, &L.o, attn, gt) else try layers.projectRows(g, &L.o, attn);
+    const op = if (out_gate) |gt| try oGated(g, &L.o, attn, gt) else (try pf_int8.rows(g, load, L, .o, attn)) orelse try layers.projectRows(g, &L.o, attn);
     const dt = ops.dtype(attn);
     if (!floating(ops.dtype(op))) return error.Inkling2StepDtype;
     const gates: ?*const layers.Gates = if (messages != null) &(L.gates orelse return error.Inkling2NoMessageGate) else null;
@@ -2239,7 +2240,7 @@ pub fn midAt(g: *Graph, load: Load, L: *const Layer, w: *const Body, attn: Array
     const pr = if (w.consts.mid_pr.ctx != null) w.consts.mid_pr else try g.fromSlice(f32, &.{ 1.0 / @sqrt(@as(f32, @floatFromInt(kt + 1))), cfg.rms_norm_eps }, &.{2});
     const par = parent orelse (if (w.consts.zero_i32.ctx != null) w.consts.zero_i32 else try g.zeros(&.{1}, .int32));
     const on = gates != null;
-    // EXPERTS_I8: the MLP input's producer also writes its int8 copy (`experts_i8.mid_kernel`, `normRows`).
+    // PF_INT8 level 2: the MLP input's producer also writes its int8 copy (`experts_i8.mid_kernel`, `normRows`).
     const i8_in = experts_i8.takes(load, s, L, dt);
     var xq: Array = .{};
     var xsc: Array = .{};
@@ -2672,7 +2673,7 @@ fn expertsWithConsts(g: *Graph, load: Load, L: *const Layer, cfg: *const Config,
     const pairs = try layers.pairs(g, cfg, m.x, picks[0]);
     const sel = pairs.sel;
     const sorted = pairs.inverse != null;
-    // EXPERTS_I8 (opt-in): both GEMMs on the int8 copies, the gate_up reading `m.xq` through the row map.
+    // PF_INT8 level 2: both GEMMs on the int8 copies, the gate_up reading `m.xq` through the row map.
     const dn_i8: ?Array = if (m.xq.ctx != null) (if (pairs.token) |t| try experts_i8.run(g, L, cfg, m.xq, m.xs, t, sel, caps, dt) else null) else null;
 
     const act: [1]Array = if (dn_i8 != null) .{.{}} else if (up) |u| .{u[0]} else blk: {

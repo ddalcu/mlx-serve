@@ -1,4 +1,4 @@
-// EXPERTS_I8: the row's MLP input `q8v` (this thread's D / TG elements, element t + k * TG, as X holds them) as int8
+// PF_INT8=2: the row's MLP input `q8v` (this thread's D / TG elements, element t + k * TG, as X holds them) as int8
 // in groups of 128: XQ [S, D] int8 = rint(x * 127 / amax), XS [S, D / 128] f32 = amax / 127 (0 for a zero group).
 // Appended to a kernel that runs one threadgroup a row with every thread live (the barrier).
 static_assert(D % 128 == 0 && TG % 32 == 0 && D % TG == 0, "128-groups of whole SIMD groups");

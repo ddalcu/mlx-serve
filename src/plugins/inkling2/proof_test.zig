@@ -517,11 +517,11 @@ const Release = struct {
 
     /// The release with its dense trunk.
     fn open(a: std.mem.Allocator, pack_dir: []const u8) !Release {
-        return openWith(a, pack_dir, false);
+        return openWith(a, pack_dir, false, "");
     }
 
-    /// The release, its trunk at 8 bits when `q8`.
-    fn openWith(a: std.mem.Allocator, pack_dir: []const u8, q8: bool) !Release {
+    /// The release, its trunk at 8 bits when `q8`, loaded under the host's load settings `settings`.
+    fn openWith(a: std.mem.Allocator, pack_dir: []const u8, q8: bool, settings: []const u8) !Release {
         const ov = trunkQ8(q8);
         defer ov.restore();
         const FsPackDir = @import("../../sdk/util/pack_dir.zig").FsPackDir;
@@ -537,7 +537,7 @@ const Release = struct {
         if (!t.parse(&pd, .of(cfg_json), .{}, null, false, &r.parsed).isOk()) return error.ParseRefused;
         const src = r.weights.source();
         var why: abi.Verdict = .{};
-        const mp = t.load(&.{ .model_dir = .of(pack_dir), .dir = &pd, .parsed = &r.parsed, .stream = .{ .ctx = r.s.ctx }, .weights = &src }, &why) orelse return error.LoadRefused;
+        const mp = t.load(&.{ .model_dir = .of(pack_dir), .dir = &pd, .parsed = &r.parsed, .stream = .{ .ctx = r.s.ctx }, .weights = &src, .settings_json = .of(settings) }, &why) orelse return error.LoadRefused;
         r.m = @ptrCast(@alignCast(mp));
         return r;
     }
@@ -4706,12 +4706,13 @@ fn releaseMainDiffers(comptime path: @EnumLiteral()) !usize {
     return differ;
 }
 
-/// On the release, a 3,300-token prompt's last-row logits from a load with `EXPERTS_I8` at `on`, on slot `slot`.
-fn releaseLogitsI8(a: std.mem.Allocator, pack_dir: []const u8, on: bool, slot: u32) ![]f32 {
+/// On the release, a 3,300-token prompt's last-row logits from a load with `PF_INT8` at `level` under the host's load
+/// settings `settings`, on slot `slot`.
+fn releaseLogitsI8(a: std.mem.Allocator, pack_dir: []const u8, level: [*:0]const u8, settings: []const u8, slot: u32) ![]f32 {
     const env = @import("../../env.zig");
-    const ov = env.override(.MLX_SERVE_INKLING2_EXPERTS_I8, if (on) "1" else "0");
+    const ov = env.override(.MLX_SERVE_INKLING2_PF_INT8, level);
     defer ov.restore();
-    var rel = try Release.open(a, pack_dir);
+    var rel = try Release.openWith(a, pack_dir, false, settings);
     defer rel.close();
     const snippet = [_]u32{ 1719, 220, 46389, 7, 77, 8, 25, 198, 149862, 150003, 149934, 196982, 220, 17, 25, 198, 149860, 149862, 150583, 149934, 198, 149862, 150583, 220, 46389, 7, 77, 196973, 220, 16, 8, 196986, 220, 46389, 7, 77, 196973, 220, 17, 8, 68019, 1719, 150935, 888, 7, 77, 8, 25, 198 };
     const n: u32 = 3300;
@@ -4725,49 +4726,70 @@ fn releaseLogitsI8(a: std.mem.Allocator, pack_dir: []const u8, on: bool, slot: u
     return conformance.consumeF32(a, out.logits);
 }
 
-// Bar: on the release (`INKLING2_RELEASE`), EXPERTS_I8 off serves a prompt's logits bit for bit before and after a load
-// with it on (nothing the int8 arm loads or latches reaches the off path), and on an M5 the on arm engages; its
-// distance from the off arm prints.
-test "inkling2 release: EXPERTS_I8 off serves the same logits around an EXPERTS_I8 load" {
+/// Max |dlogit|, KL from `base` and both rows' top tokens.
+fn logitDistance(base: []const f32, got: []const f32) struct { most: f64, kl: f64, top: [2]u32 } {
+    var most: f64 = 0;
+    var mx_b: f64 = base[0];
+    var mx_g: f64 = got[0];
+    for (base, got) |x, y| {
+        most = @max(most, @abs(@as(f64, x) - y));
+        mx_b = @max(mx_b, x);
+        mx_g = @max(mx_g, y);
+    }
+    var zb: f64 = 0;
+    var zg: f64 = 0;
+    for (base, got) |x, y| {
+        zb += @exp(@as(f64, x) - mx_b);
+        zg += @exp(@as(f64, y) - mx_g);
+    }
+    var kl: f64 = 0;
+    for (base, got) |x, y| {
+        const lp = @as(f64, x) - mx_b - @log(zb);
+        const lq = @as(f64, y) - mx_g - @log(zg);
+        kl += @exp(lp) * (lp - lq);
+    }
+    return .{ .most = most, .kl = kl, .top = .{ argmaxOf(base), argmaxOf(got) } };
+}
+
+fn bitsDiffer(x: []const f32, y: []const f32) usize {
+    var differ: usize = 0;
+    for (x, y) |p, q| {
+        if (@as(u32, @bitCast(p)) != @as(u32, @bitCast(q))) differ += 1;
+    }
+    return differ;
+}
+
+// Bar: on the release (`INKLING2_RELEASE`), PF_INT8=0 serves a prompt's logits bit for bit before and after loads at
+// levels 1 and 2 (nothing an int8 level loads or latches reaches level 0); on an M5 level 1 engages the trunk only and
+// level 2 the trunk and the experts; a level-2 load the host declined (`"accel":false`) builds nothing and serves level
+// 0's bits. Each level's distance from level 0 prints.
+test "inkling2 release: PF_INT8=0 serves the same logits around level 1 and 2 loads, and a declined load serves level 0" {
     const env = @import("../../env.zig");
     const pack_dir = std.mem.span(env.get(.INKLING2_RELEASE) orelse return error.SkipZigTest);
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    kernels.resetEngaged(.experts_i8);
-    const before = try releaseLogitsI8(a, pack_dir, false, 50);
-    try testing.expect(!kernels.wasEngaged(.experts_i8));
-    const nax = @import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable();
-    const with = try releaseLogitsI8(a, pack_dir, true, 51);
-    try testing.expectEqual(nax, kernels.wasEngaged(.experts_i8));
-    const after = try releaseLogitsI8(a, pack_dir, false, 52);
-    var differ: usize = 0;
-    for (before, after) |x, y| {
-        if (@as(u32, @bitCast(x)) != @as(u32, @bitCast(y))) differ += 1;
-    }
-    var most: f64 = 0;
-    var mx_b: f64 = before[0];
-    var mx_w: f64 = with[0];
-    for (before, with) |x, y| {
-        most = @max(most, @abs(@as(f64, x) - y));
-        mx_b = @max(mx_b, x);
-        mx_w = @max(mx_w, y);
-    }
-    var zb: f64 = 0;
-    var zw: f64 = 0;
-    for (before, with) |x, y| {
-        zb += @exp(@as(f64, x) - mx_b);
-        zw += @exp(@as(f64, y) - mx_w);
-    }
-    var kl: f64 = 0;
-    for (before, with) |x, y| {
-        const lp = @as(f64, x) - mx_b - @log(zb);
-        const lq = @as(f64, y) - mx_w - @log(zw);
-        kl += @exp(lp) * (lp - lq);
-    }
-    std.debug.print("inkling2 release: EXPERTS_I8 off logits differ at {d} of {d} around an on load; on vs off: max |dlogit| {d:.4}, KL {d:.6}, top token {d} / {d}\n", .{ differ, before.len, most, kl, argmaxOf(before), argmaxOf(with) });
-    try testing.expectEqual(@as(usize, 0), differ);
+    const nax = @import("../../mlx/device.zig").naxAvailable();
+    kernels.resetEngaged(.pf_int8_trunk);
+    kernels.resetEngaged(.pf_int8_experts);
+    const before = try releaseLogitsI8(a, pack_dir, "0", "", 50);
+    try testing.expect(!kernels.wasEngaged(.pf_int8_trunk) and !kernels.wasEngaged(.pf_int8_experts));
+    const one = try releaseLogitsI8(a, pack_dir, "1", "", 51);
+    try testing.expectEqual(nax, kernels.wasEngaged(.pf_int8_trunk));
+    try testing.expect(!kernels.wasEngaged(.pf_int8_experts));
+    const two = try releaseLogitsI8(a, pack_dir, "2", "", 52);
+    try testing.expectEqual(nax, kernels.wasEngaged(.pf_int8_experts));
+    kernels.resetEngaged(.pf_int8_trunk);
+    kernels.resetEngaged(.pf_int8_experts);
+    const declined = try releaseLogitsI8(a, pack_dir, "2", "{\"accel\":false}", 53);
+    try testing.expect(!kernels.wasEngaged(.pf_int8_trunk) and !kernels.wasEngaged(.pf_int8_experts));
+    const after = try releaseLogitsI8(a, pack_dir, "0", "", 54);
+    const d1 = logitDistance(before, one);
+    const d2 = logitDistance(before, two);
+    std.debug.print("inkling2 release: PF_INT8=0 logits differ at {d} of {d} around level 1 and 2 loads, {d} under a declined level 2; vs level 0: level 1 max |dlogit| {d:.4}, KL {d:.6}, top {d} / {d}; level 2 max |dlogit| {d:.4}, KL {d:.6}, top {d} / {d}\n", .{ bitsDiffer(before, after), before.len, bitsDiffer(before, declined), d1.most, d1.kl, d1.top[0], d1.top[1], d2.most, d2.kl, d2.top[0], d2.top[1] });
+    try testing.expectEqual(@as(usize, 0), bitsDiffer(before, after));
+    try testing.expectEqual(@as(usize, 0), bitsDiffer(before, declined));
 }
 
 /// Distances of a read's outputs `got` from the float64 read `want`: l2 and max.
@@ -5117,7 +5139,7 @@ test "inkling2 release: a last-row prompt serves the all-rows forward's last row
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var rel = try Release.openWith(a, pack_dir, false);
+    var rel = try Release.openWith(a, pack_dir, false, "");
     defer rel.close();
     for ([_]u32{ 65, 300 }, 0..) |n, i| try expectSameLastRow(n, try releaseLastRows(a, &rel, n, @intCast(40 + 2 * i)));
 }
@@ -5131,7 +5153,7 @@ test "inkling2 release: a last-row prompt serves the all-rows forward's last row
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var rel = try Release.openWith(a, pack_dir, true);
+    var rel = try Release.openWith(a, pack_dir, true, "");
     defer rel.close();
     try expectSameLastRow(4100, try releaseLastRows(a, &rel, 4100, 50));
 }
