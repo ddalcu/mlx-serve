@@ -981,6 +981,8 @@ pub fn relMask(g: *Graph, bias: Array, sinks: Array, keys: c_int, window: c_int,
 /// only in a test build: `mainFor` is false at compile time in any other, so a served forward takes every path its
 /// code gate allows.
 pub const TestMain = struct {
+    /// A prompt's head over every row, then its last (`Run.finish`).
+    prompt_head: bool = false,
     relnax: bool = false,
     stream_row: bool = false,
     gather_rowmap: bool = false,
@@ -2273,8 +2275,9 @@ pub fn midAt(g: *Graph, load: Load, L: *const Layer, w: *const Body, attn: Array
     return .{ .x = x, .scores = scores, .residual = o[0], .blocks = opened, .op = op };
 }
 
-/// A visit's output stream and its new conv state.
-pub const Tail = struct { h: Array, state: Array };
+/// A visit's output stream, its new conv state and the MLP's output rows (the conv input the state's last columns
+/// hold; empty on a verify's rows).
+pub const Tail = struct { h: Array, state: Array, xm: Array = .{} };
 
 /// The picked experts' soft-capped SwiGLU `[N, 1, I]` in `gu`'s dtype: `gu` `[N, 1, 2 I]` holds each pick's gate
 /// (even) and up (odd) rows, times `scale[sel]` when `scaled`; `caps` = { 1 / gate cap, gate cap, 1 / up cap, up cap }.
@@ -2609,7 +2612,7 @@ fn expertsWithConsts(g: *Graph, load: Load, L: *const Layer, cfg: *const Config,
             v.window = try v.g.keep(ft[2]);
             return .{ .h = ft[0], .state = st };
         }
-        return .{ .h = ft[0], .state = ft[2] };
+        return .{ .h = ft[0], .state = ft[2], .xm = ft[1] };
     }
 
     if (moeWideRuns(g, dt, s, cfg, L)) {
@@ -2631,7 +2634,7 @@ fn expertsWithConsts(g: *Graph, load: Load, L: *const Layer, cfg: *const Config,
             v.window = try v.g.keep(try g.concat(&.{ st, try g.reshape(rows, &.{ nslot, @divExact(s, nslot), -1 }) }, 1));
             return .{ .h = o[0], .state = st };
         }
-        return .{ .h = o[0], .state = try convState(g, st, kp, vp, m.op, o[1]) };
+        return .{ .h = o[0], .state = try convState(g, st, kp, vp, m.op, o[1]), .xm = o[1] };
     }
 
     const pairs = try layers.pairs(g, cfg, m.x, picks[0]);
@@ -2667,7 +2670,7 @@ fn expertsWithConsts(g: *Graph, load: Load, L: *const Layer, cfg: *const Config,
             .{ "BITS", .{ .int = @intCast(L.down.qp.bits) } }, .{ "S", .{ .dtype = ops.dtype(L.down.s) } },           .{ "SCALED", dn_scaled },
             .{ "TAIL", .{ .int = 1 } },
         });
-        return .{ .h = o[0], .state = o[2] };
+        return .{ .h = o[0], .state = o[2], .xm = o[1] };
     }
     const o = blk: {
         const dn = try layers.gather(g, act[0], &L.down, sel, sorted);
@@ -2683,7 +2686,7 @@ fn expertsWithConsts(g: *Graph, load: Load, L: *const Layer, cfg: *const Config,
         v.window = try v.g.keep(try g.concat(&.{ st, try g.reshape(rows, &.{ nslot, @divExact(s, nslot), -1 }) }, 1));
         return .{ .h = o[0], .state = st };
     }
-    return .{ .h = o[0], .state = try convState(g, st, kp, vp, m.op, o[1]) };
+    return .{ .h = o[0], .state = try convState(g, st, kp, vp, m.op, o[1]), .xm = o[1] };
 }
 
 /// A visit's conv state `[1, KT - 1, .]` f32 after its rows: the last KT - 1 rows of the old state `st` followed
@@ -2697,8 +2700,9 @@ pub fn convState(g: *Graph, st: Array, kp: Array, vp: Array, op: Array, xm: Arra
 
 /// One visit of one sequence's rows `[1, S, D]`: `layers.layerForward`, or null where the kernels do not run (nothing
 /// is appended then). `bank` is the last pass's bank and normed output on a later loop pass; `open` a draft verify's
-/// visit. Batched slots (`c.slots` > 1) are the rows, each a sequence of its own with its own cache and conv state.
-pub fn visit(c: *block.Ctx, L: *const Layer, w: *const Body, h: Array, blocks: ?Array, bank: ?[2]Array, open: ?*Open) !?layers.Post {
+/// visit; `cut` > 0 asks for the conv state after that many rows. Batched slots (`c.slots` > 1) are the rows, each a
+/// sequence of its own with its own cache and conv state.
+pub fn visit(c: *block.Ctx, L: *const Layer, w: *const Body, h: Array, blocks: ?Array, bank: ?[2]Array, open: ?*Open, cut: c_int) !?layers.Post {
     const g = c.g;
     const cfg = &w.cfg;
     if (!runs(g, L, cfg, h)) return null;
@@ -2715,10 +2719,18 @@ pub fn visit(c: *block.Ctx, L: *const Layer, w: *const Body, h: Array, blocks: ?
     const read = if (batch) try attendSlots(c, L, cfg, &w.consts, &p, f.proj[3]) else try attend(c, L, cfg, &w.consts, &p, f.proj[3], open, fuse);
     const m = try midAt(g, load, L, w, read, if (fuse) p.gate else null, h, f.normed, blocks, st, f.messages, tree_parent);
     const t = try expertsWithConsts(g, load, L, cfg, &w.consts, &m, f.proj[4], f.proj[5], st, open);
+    // Built before the state moves on: `held` is the cache's, and replacing the state frees it.
+    const at_cut: Array = if (cut == 0 or open != null or batch) .{} else blk: {
+        // Only the K - 1 rows before the cut reach its state: a slice of them, never a copy of the chunk's rows.
+        const lo = @max(0, cut - @as(c_int, @intCast(cfg.sconv_kernel - 1)));
+        var rows: [4]Array = undefined;
+        for (&rows, [_]Array{ f.proj[4], f.proj[5], m.op, t.xm }) |*x, all| x.* = try g.sliceAxis(all, 1, lo, cut);
+        break :blk try convState(g, st, rows[0], rows[1], rows[2], rows[3]);
+    };
     if (open == null) {
         if (batch) try slot_state.put(c, .conv, t.state) else try kv.setState(c, .conv, t.state);
     }
-    return .{ .h = t.h, .blocks = m.blocks };
+    return .{ .h = t.h, .blocks = m.blocks, .cut = at_cut };
 }
 
 /// Per-lane sampling parameters for GPU-side tree selection + acceptance (`sampleAndAcceptTree`).
