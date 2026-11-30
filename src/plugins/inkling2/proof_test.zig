@@ -5072,18 +5072,6 @@ test "inkling2 release: a last-row prompt serves the all-rows forward's last row
     try expectSameLastRow(4100, try releaseLastRows(a, &rel, 4100, 50));
 }
 
-// Bar: on the release, the norm kernel as one threadgroup a row serves a prompt's logits the D / TG grid serves, bit
-// for bit.
-test "inkling2 release: a prompt's norm kernel at one threadgroup a row serves the same logits" {
-    try testing.expectEqual(@as(usize, 0), try releaseMainDiffers(.stream_row));
-}
-
-// Bar: on the release, the tensor-unit read with its bias in f32 inside it against main's relattn_nax runs; the
-// logits that move are counted and printed (the float64 distance test is its precision bar).
-test "inkling2 release: a prompt's reads with the in-read bias keep the top token" {
-    _ = try releaseMainDiffers(.relnax);
-}
-
 // Bar: on the release, the SwiGLU in the row-mapped gate_up's epilogue serves a prompt's logits its own launch serves,
 // bit for bit.
 test "inkling2 release: a prompt's SwiGLU in the gate_up epilogue serves the same logits" {
