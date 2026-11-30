@@ -107,13 +107,14 @@ jobs:
           path: .zig-cache
           key: ${{ steps.zigkey.outputs.key }}
 
-      # A PR's binary only runs the checks below, so it builds Debug; push and dispatch keep the shipped mode.
-      # Two SDK-affinity packed plugin groups (5 units total at -j4) cut duplicated SDK IR vs 3 groups on the 3-vCPU runner.
+      # A PR's binary only runs the checks below, so it builds Debug with two SDK-affinity packed plugin units
+      # (5 units total at -j4); push and dispatch keep the shipped one-unit ReleaseFast shape (matching release.yml).
       - name: Build mlx-serve (Zig)
         id: build
         env:
           OPTIMIZE: ${{ github.event_name == 'pull_request' && 'Debug' || 'ReleaseFast' }}
-        run: zig build -Doptimize="$OPTIMIZE" -Dstrip -Dunits=true -Dunit-groups=2 -j4 --summary all
+          UNITS_ARGS: ${{ github.event_name == 'pull_request' && '-Dunits=true -Dunit-groups=2' || '' }}
+        run: zig build -Doptimize="$OPTIMIZE" -Dstrip $UNITS_ARGS -j4 --summary all
 
       - name: Build vz-agent guest binary
         run: zig build vz-agent
