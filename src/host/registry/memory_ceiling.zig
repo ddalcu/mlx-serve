@@ -178,21 +178,68 @@ pub fn applyGpuCeilingEnv() void {
 /// it counts only what nobody holds. Off macOS the two readings are the same.
 const Holder = enum { request, idle_cache };
 
+/// Machine readings of free RAM taken (`freeFor`), for the test that a reserve decision reads the machine once.
+pub var free_reads: u64 = 0;
+
 fn freeFor(holder: Holder) u64 {
+    free_reads +%= 1;
     if (overrides().machine_free) |m| return switch (holder) {
         .request => m.request,
         .idle_cache => m.idle,
     };
-    return switch (holder) {
+    const machine = switch (holder) {
         .request => metrics.getLoadRoomBytes(),
         .idle_cache => metrics.getAvailableMemBytes() -| metrics.osReserveBytes(metrics.getTotalMemBytes(), mlx.weightsInDeviceMemory()),
     };
+    return freeWithProcLimit(machine, metrics.getProcAvailableMemBytes());
+}
+
+/// PURE: free RAM as the ceiling counts it. On iOS the process is killed at its own limit (jetsam), which
+/// `os_proc_available_memory` reports (`proc`, 0 elsewhere): free RAM is the lower of the two there.
+pub fn freeWithProcLimit(machine: u64, proc: u64) u64 {
+    return if (proc > 0) @min(machine, proc) else machine;
 }
 
 /// THE ceiling helper: `available`, `/props`, the auto-context pin and the admission bill all read
 /// it, so the wired-limit floor cannot reach some of them and not others.
 pub fn currentGpuMemoryCeiling(config: ?*const model_mod.ModelConfig, active_mem: u64) u64 {
     return ceilingFor(config, active_mem, .request);
+}
+
+/// The reserve's ceiling, given every account's bytes (`recorded`: MLX's buffers and every foreign account, the
+/// Neural Engine's int8 copies among them). Each foreign byte is added back to free RAM once, as part of `recorded`,
+/// and counts once against the working-set limit, in the sum of footprints; nothing is added back twice (A04).
+pub fn recordedGpuMemoryCeiling(config: ?*const model_mod.ModelConfig, recorded: u64) u64 {
+    var cache_mem: usize = 0;
+    _ = mlx.mlx_get_cache_memory(&cache_mem);
+    return gpuCeilingWithWiredFloor(getGpuWorkingSetLimit(), recorded +| @as(u64, cache_mem), freeFor(.request), wiredCeilingFloorFor(config));
+}
+
+/// The reserve's one reading of the machine: its ceiling (`recordedGpuMemoryCeiling`) and the pool's room
+/// (`poolRoomNow`) from a single reading of free RAM, the working-set limit and the pool's bytes.
+pub fn recordedMachine(config: ?*const model_mod.ModelConfig, recorded: u64) struct { ceiling: u64, pool_room: u64 } {
+    var cache_mem: usize = 0;
+    _ = mlx.mlx_get_cache_memory(&cache_mem);
+    const ws = getGpuWorkingSetLimit();
+    const free = freeFor(.request);
+    const floor = wiredCeilingFloorFor(config);
+    const footprint = recorded +| @as(u64, cache_mem);
+    return .{
+        .ceiling = gpuCeilingWithWiredFloor(ws, footprint, free, floor),
+        .pool_room = poolRoomFrom(ws, footprint, free, floor, cache_mem, poolLimitNow()),
+    };
+}
+
+test "recordedMachine: one reading of free RAM gives the ceiling and the pool room the two helpers give" {
+    const gb: u64 = 1 << 30;
+    const saved = overrides().*;
+    defer overrides().* = saved;
+    overrides().machine_free = .{ .request = 20 * gb, .idle = 20 * gb };
+    const before = free_reads;
+    const m = recordedMachine(null, 60 * gb);
+    try testing.expectEqual(before + 1, free_reads);
+    try testing.expectEqual(recordedGpuMemoryCeiling(null, 60 * gb), m.ceiling);
+    try testing.expectEqual(poolRoomNow(null, 60 * gb), m.pool_room);
 }
 
 /// The ceiling the hot-cache clamp reads: the same terms over the idle figure.
@@ -218,7 +265,47 @@ fn ceilingFor(config: ?*const model_mod.ModelConfig, active_mem: u64, holder: Ho
     ) -| ane_bytes;
 }
 
+/// PURE: the base pool's room to grow, `limit` less the `cache_mem` it holds, while free RAM binds the ceiling: MLX
+/// takes that growth from the free RAM the ceiling counts as available. 0 while the working-set limit or the wired floor
+/// binds (MLX frees its pool before it passes the working set) and under MLX's own pool limit (`limit` 0).
+pub fn poolRoomFrom(working_set_limit: u64, footprint: u64, free_system: u64, wired_floor: u64, cache_mem: u64, limit: u64) u64 {
+    if (limit == 0) return 0;
+    const physical = physicalMemoryCeiling(working_set_limit, footprint, free_system);
+    if (physical >= working_set_limit or wired_floor >= physical) return 0;
+    return limit -| cache_mem;
+}
+
+/// The pool limit the pool room is read at: the one the engine recorded (`mlx/state.zig` `poolLimit`), which a
+/// plugin's raise moves too; before the engine set any, the limit it will set.
+pub fn poolLimitNow() u64 {
+    const state = @import("../../mlx/state.zig");
+    const recorded = state.poolLimit();
+    return if (recorded != 0) recorded else state.mlxCacheLimitFromEnv(env.span(.MLX_SERVE_CACHE_LIMIT), metrics.getTotalMemBytes());
+}
+
+/// `poolRoomFrom` read off the machine, at the one pool limit the engine recorded (`mlx/state.zig` `poolLimit`, which a
+/// plugin's raise moves too); before the engine set any, the limit it will set.
+pub fn poolRoomNow(config: ?*const model_mod.ModelConfig, active_mem: u64) u64 {
+    var cache_mem: usize = 0;
+    _ = mlx.mlx_get_cache_memory(&cache_mem);
+    const limit = poolLimitNow();
+    return poolRoomFrom(getGpuWorkingSetLimit(), active_mem +| @as(u64, cache_mem), freeFor(.request), wiredCeilingFloorFor(config), cache_mem, limit);
+}
+
 // ── tests ──
+
+test "poolRoomFrom: the pool's room counts only while free RAM binds the ceiling" {
+    const gb: u64 = 1 << 30;
+    // Free RAM binds (60 + 2 + 20 < 100): the pool may still grow 6 GB out of that free RAM.
+    try testing.expectEqual(6 * gb, poolRoomFrom(100 * gb, 62 * gb, 20 * gb, 0, 2 * gb, 8 * gb));
+    // The working set binds: MLX frees its pool first.
+    try testing.expectEqual(@as(u64, 0), poolRoomFrom(100 * gb, 62 * gb, 60 * gb, 0, 2 * gb, 8 * gb));
+    // A wired floor above the physical ceiling binds.
+    try testing.expectEqual(@as(u64, 0), poolRoomFrom(100 * gb, 62 * gb, 20 * gb, 90 * gb, 2 * gb, 8 * gb));
+    // MLX's own limit (the off-switch) and a full pool add nothing.
+    try testing.expectEqual(@as(u64, 0), poolRoomFrom(100 * gb, 62 * gb, 20 * gb, 0, 2 * gb, 0));
+    try testing.expectEqual(@as(u64, 0), poolRoomFrom(100 * gb, 62 * gb, 20 * gb, 0, 9 * gb, 8 * gb));
+}
 
 test "an explicitly raised iogpu.wired_limit_mb is a FLOOR under the ceiling" {
     // Bar: a raised sysctl lifts the free-RAM term and nothing else; every other arch and the

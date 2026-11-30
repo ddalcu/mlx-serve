@@ -36,14 +36,17 @@ const chunkWidthCb = @import("prefill_interleave.zig").chunkWidthCb;
 const interleaveIdleCb = @import("prefill_interleave.zig").interleaveIdleCb;
 const interleaveDecodeTickCb = @import("prefill_interleave.zig").interleaveDecodeTickCb;
 const Scheduler = @import("scheduler.zig").Scheduler;
-const postEvictionPrefillChunk = @import("scheduler/params.zig").postEvictionPrefillChunk;
 const adaptiveChunkWidthFor = @import("scheduler/params.zig").adaptiveChunkWidthFor;
 const Slot = @import("slot.zig").Slot;
 const dflashGateMinimum = @import("spec/dflash_gate.zig").dflashGateMinimum;
 const specInitWiring = @import("spec/wiring.zig").specInitWiring;
+const slotSpec = @import("spec/wiring.zig").slotSpec;
 const publishLiveKvResidency = @import("step.zig").publishLiveKvResidency;
 const scheduler_mod = @import("scheduler.zig");
 const intree = @import("plugin/intree.zig");
+const reserve_live = @import("admission/reserve_live.zig");
+const price_mod = @import("admission/price.zig");
+const entries_mod = @import("admission/entries.zig");
 
 fn beginModulePrompt(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, n: usize) !void {
     const id = plugin_settle.slotId(slot.model.transformer.?.plugin.?, &slot.ctx);
@@ -53,6 +56,20 @@ fn beginModulePrompt(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, n: us
         log.err("[hot-cache] module prompt setup failed: {s}\n", .{v.why.slice()});
         return error.PluginForwardFailed;
     }
+    // A priced plugin that keeps its own KV holds the rows the engine priced for this request.
+    if (slot.model.config) |cfg| if (cfg.pricesRequest() and cfg.plugin.?.parsed.caps.owns_decode_state) {
+        const price = @import("admission/price.zig");
+        const cap = price.capacityOf(price.priceInputs(cfg, .{ .seq = slot.full_prompt.len, .max_tokens = slot.max_tokens }));
+        // What the plugin allocates for the slot is the slot's for good: its keep account records it.
+        const keep_scope = @import("admission/steps.zig").enterKeepOf(slot);
+        defer keep_scope.leave();
+        const r = plugin_driver.auxReserve(binding.xfm, id, cap);
+        if (!r.isOk()) {
+            log.err("[admission] module KV reserve of {d} rows failed: {s}\n", .{ cap, r.why.slice() });
+            return error.PluginForwardFailed;
+        }
+        slot.module_kv_cap = cap;
+    };
     slot.cache.step = n;
     slot.moe_seq_offset = n;
 }
@@ -60,11 +77,11 @@ fn beginModulePrompt(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, n: us
 fn restoreModulePrompt(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleBinding) !usize {
     const id = plugin_settle.slotId(slot.model.transformer.?.plugin.?, &slot.ctx);
     var selected = modulePromptMatch(slot, binding, true);
-    var n = if (selected) |match| restoreModuleMatch(sch, slot, binding, match, id) else 0;
+    var n = if (selected) |match| restoreModuleMatch(slot, binding, match, id) else 0;
     // The plugin holds no such cut: what an entry restores whole.
     if (n == 0) if (selected) |match| if (match.cut > 0) {
         selected = modulePromptMatch(slot, binding, false);
-        n = if (selected) |whole| restoreModuleMatch(sch, slot, binding, whole, id) else 0;
+        n = if (selected) |whole| restoreModuleMatch(slot, binding, whole, id) else 0;
     };
     slot.cached_tokens = 0;
     slot.restored_entry = 0;
@@ -77,6 +94,8 @@ fn restoreModulePrompt(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.M
         try beginModulePrompt(slot, binding, 0);
     };
     if (n > 0) if (selected) |match| {
+        // The slot's state shares the entry's buffers until its first write copies them: a loan (PC05).
+        if (match.source == .ram) entries_mod.loanToSlot(sch, slot, slot.prefix_cache.?.entryAccount(match.entry_id));
         log.info("[hot-cache] module restored source={s} id={d} position={d}{s}\n", .{ @tagName(match.source), if (match.source == .ram) match.entry_id else match.disk_id, n, if (match.cut > 0) " (cut from a longer entry)" else "" });
     };
     return n;
@@ -90,30 +109,19 @@ fn modulePromptMatch(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, cuts:
     return hc.findModuleMatch(binding, slot.full_prompt, slot.has_tools, slot.media, slot.vision_embeddings, slot.cache.config);
 }
 
-fn restoreModuleMatch(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleBinding, match: prefix_cache_mod.ModuleMatch, id: u32) usize {
+fn restoreModuleMatch(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, match: prefix_cache_mod.ModuleMatch, id: u32) usize {
     if (match.source == .ram and match.cut > 0) return slot.prefix_cache.?.restoreModuleCut(binding, match.entry_id, id, match.cut);
     if (match.source == .ram) return slot.prefix_cache.?.restoreModule(binding, match.entry_id, id);
-    const restored = restoreDiskModule(sch, slot, binding, match, id) catch |err| {
+    const restored = restoreDiskModule(slot, binding, match, id) catch |err| {
         log.warn("[disk-cache] module import id={d} failed: {s}; prefilling cold\n", .{ match.disk_id, @errorName(err) });
         return 0;
     };
     return if (restored) match.n else 0;
 }
 
-const ModuleImportProbe = struct {
-    sch: *Scheduler,
-    cfg: *const model_mod.ModelConfig,
-    peak: u64,
-
-    fn fits(ctx: ?*anyopaque) bool {
-        const self: *@This() = @ptrCast(@alignCast(ctx.?));
-        const staged = @import("cache/budget.zig").stagedHostBytes(self.sch);
-        return self.peak <= @import("admission/prefill_chunk.zig").prefillHeadroomNow(self.cfg, staged);
-    }
-};
-
-/// Plan and admit before loading any part. Keep all inputs private until exact restore and prompt setup succeed.
-fn restoreDiskModule(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleBinding, match: prefix_cache_mod.ModuleMatch, id: u32) !bool {
+/// Plan before loading any part; the import's peak was counted in the slot's one check (`diskModulePeak`), before any
+/// restore. Keep all inputs private until exact restore and prompt setup succeed.
+fn restoreDiskModule(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, match: prefix_cache_mod.ModuleMatch, id: u32) !bool {
     const hc = slot.prefix_cache orelse return false;
     const d = if (hc.disk) |*disk| disk else return false;
     const had_error = mlx.errorPending();
@@ -124,16 +132,210 @@ fn restoreDiskModule(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.Mod
     var peak: u64 = 0;
     if (!plugin_driver.auxImportPlan(binding.xfm, header, &peak).isOk()) return error.ModuleImportPlanFailed;
     const inventory = d.moduleInventory(match.disk_id) orelse return false;
-    peak = try moduleImportPeak(peak, inventory);
-    var probe: ModuleImportProbe = .{ .sch = sch, .cfg = slot.model.config orelse return false, .peak = peak };
-    const admitted = hc.evictLruToAdmit(slot.full_prompt.len, &probe, ModuleImportProbe.fits, false).admitted;
-    publishHotCacheResidency(sch);
-    if (!admitted) {
-        log.info("[disk-cache] module import id={d} skipped: peak {d} bytes does not fit\n", .{ match.disk_id, peak });
-        return false;
-    }
+    _ = try moduleImportPeak(peak, inventory);
     try importModuleSnapshot(slot, binding, match, id, d, header);
     return true;
+}
+
+/// The peak a disk import of `match` allocates, from the plugin's plan and the parts' inventory, read without loading
+/// any part. 0 when the plan or the inventory is missing: the import then fails before it allocates.
+fn diskModulePeak(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, match: prefix_cache_mod.ModuleMatch) u64 {
+    const hc = slot.prefix_cache orelse return 0;
+    const d = if (hc.disk) |*disk| disk else return 0;
+    const had_error = mlx.errorPending();
+    defer mlx.dropLatchedErrorUnless(had_error);
+    const header = d.readModuleHeader(match.disk_id) catch return 0;
+    defer d.allocator.free(header);
+    var peak: u64 = 0;
+    if (!plugin_driver.auxImportPlan(binding.xfm, header, &peak).isOk()) return 0;
+    const inventory = d.moduleInventory(match.disk_id) orelse return 0;
+    return moduleImportPeak(peak, inventory) catch 0;
+}
+
+/// What the slot's restore adds to its price, from its plan (`HotPrefixCache.planRestore`), chosen once before the
+/// price (PC22). A RAM share prices the slot cold: its first write copies each shared buffer, and the slot's loan keeps
+/// the entry from giving credit meanwhile. A checkout moves the entry's KV into the slot, so the slot claims only the
+/// capacity beyond those bytes (`moved`, taken off its persistent class; the move brings them back held) plus one old
+/// layer beside its replacement while that layer grows (`warm_grow`, A09, PC20). An SSD restore peaks at about twice
+/// the matched KV and, for a hybrid record, the checkpoint and the overlay it loads beside the live state (PC23). A
+/// plugin's RAM restore peaks at `AuxHooks.restore_peak`, its SSD import at its plan.
+const RestoreTerms = struct {
+    plan: prefix_cache_mod.RestorePlan = .{},
+    restore: u64 = 0,
+    warm_grow: u64 = 0,
+    moved: u64 = 0,
+};
+
+fn restoreTermsFor(slot: *Slot, binding: ?prefix_cache_mod.ModuleBinding) RestoreTerms {
+    if (slot.skip_prefix_cache) return .{};
+    const hc = slot.prefix_cache orelse return .{};
+    if (binding) |b| {
+        const match = modulePromptMatch(slot, b, true) orelse return .{};
+        return switch (match.source) {
+            .ram => .{
+                .plan = .{ .source = .ram, .rows = match.n, .entry_id = match.entry_id, .entry = hc.entryAccount(match.entry_id) },
+                .restore = hc.moduleRestorePeak(b, match),
+            },
+            .disk => .{ .plan = .{ .source = .disk, .rows = match.n, .disk_id = match.disk_id }, .restore = diskModulePeak(slot, b, match) },
+        };
+    }
+    if (slot.cache_variant != 0) return .{};
+    const plan = hc.planRestore(slot.full_prompt, slot.has_tools, slot.media, slot.cache.config, slot.ssm_entries != null, true);
+    var t: RestoreTerms = .{ .plan = plan };
+    switch (plan.source) {
+        .none => {},
+        .ram => if (plan.checkout) {
+            t.moved = plan.checkout_bytes;
+            t.warm_grow = plan.checkout_layer;
+        },
+        .disk => {
+            const cfg = slot.model.config orelse return t;
+            const per_token: u64 = if (cfg.pricesRequest()) 0 else cfg.kvBytesPerToken();
+            t.restore = price_mod.restoreTransient(cfg, price_mod.kvBitsOf(slot.cache.config), plan.rows, per_token) +| plan.hybrid_extra;
+        },
+    }
+    return t;
+}
+
+/// The slot's price now: its cold terms at the width it runs, with its restore's (`restoreTermsFor`). Sets the width
+/// the record prices (`admitted_chunk`) and the restore plan the lookup then follows.
+/// The claim of each width of the slot's prompt ladder, widest first, from the facts now: the price at that width, the
+/// restore's terms as the restore is planned (its transient, a checkout's new capacity, the moved bytes credited), and
+/// the request's media rows beside the chunk. Each width's chunk goes to `slot.width_chunks`. 0 = no hook (nothing
+/// checked). An unpriced model whose estimate is empty reserves nothing for real bytes: refused by name.
+fn slotWidths(slot: *Slot, out: *[8]reserve_live.Terms) !usize {
+    const cfg = slot.model.config orelse return 0;
+    var ladder: [8]scheduler_mod.AdmitTerms = undefined;
+    const spec = slotSpec(slot);
+    const n: usize = if (scheduler_mod.prefill_admission_ladder) |ladder_fn|
+        ladder_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, spec, &ladder)
+    else if (scheduler_mod.prefill_admission_terms) |terms_fn| blk: {
+        ladder[0] = terms_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, spec);
+        break :blk 1;
+    } else return 0;
+    if (n == 0) return 0;
+    if (@import("admission/prefill_chunk.zig").unpricedEstimateEmpty(cfg)) {
+        log.err("[admission] {s}: the model's estimate is empty (no bytes a token, none a slot), so its requests reserve nothing; refused\n", .{cfg.model_type});
+        return error.PrefillDoesNotFit;
+    }
+    const binding = prefix_cache_mod.ModuleBinding.forVariant(slot.model.transformer.?, slot.cache_variant);
+    const rt = restoreTermsFor(slot, binding);
+    const media: u64 = if (slot.vision_embeddings) |v| @import("../../sdk/kv/cache.zig").bufferBytes(v) else 0;
+    @import("admission/steps.zig").widthClaims(ladder[0..n], rt.restore, media, out[0..n]);
+    for (out[0..n], ladder[0..n], 0..) |*w, l, i| {
+        w.prompt +|= rt.warm_grow;
+        w.persistent -|= rt.moved;
+        slot.width_chunks[i] = l.chunk;
+    }
+    slot.restore_plan = rt.plan;
+    return n;
+}
+
+/// The slot's claim at its grant, under `queue_mu`: the widest width that fits from the facts then.
+fn slotTermsNow(slot: *Slot, rs: *@import("admission/reserve.zig").Reserve) ?reserve_live.Terms {
+    var widths: [8]reserve_live.Terms = undefined;
+    const n = slotWidths(slot, &widths) catch return null;
+    if (n == 0) return null;
+    const pick = @import("admission/steps.zig").pickWidth(rs, &slot.rec, widths[0..n]);
+    slot.admitted_chunk = slot.width_chunks[pick];
+    return widths[pick];
+}
+
+/// A waiting prompt is priced again at its grant, from the hot cache as it is then (A17, PC27); at that decision it
+/// holds the entry it will restore only while it heads the new-work queue (D8). Runs under `queue_mu`.
+const SlotPricer = struct {
+    fn price(ctx: ?*anyopaque) reserve_live.Terms {
+        const slot: *Slot = @ptrCast(@alignCast(ctx.?));
+        const p = slot.admission_sch orelse return .{};
+        const sch: *Scheduler = @ptrCast(@alignCast(p));
+        const rs = reserve_live.of(sch) orelse return .{};
+        const add = slotTermsNow(slot, rs) orelse return .{};
+        const head = rs.new_work.head == &slot.rec;
+        entries_mod.holdForLocked(rs, slot, if (head) slot.restore_plan.entry else .none);
+        return add;
+    }
+};
+
+/// The memory a slot gives back before it waits, once (D14): the vision encoder's cached embeddings (a miss costs one
+/// encode) and a resident media pack (its next request reloads it).
+const GiveBack = struct {
+    slot: *Slot,
+
+    fn run(ctx: ?*anyopaque) bool {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        self.slot.gave_back = true;
+        var freed = false;
+        if (self.slot.model.vision_encoder) |ve| if (ve.emb_cache.bytes > 0) {
+            log.info("[scheduler] prefill does not fit: dropping {d}MB of cached media embeddings\n", .{ve.emb_cache.bytes / (1024 * 1024)});
+            ve.emb_cache.clear();
+            freed = true;
+        };
+        if (gen_mod.releaseMediaResidency() > 0) {
+            log.info("[scheduler] prefill does not fit: released the resident media cache\n", .{});
+            freed = true;
+        }
+        return freed;
+    }
+};
+
+/// PURE: the width a prefill runs at after its re-ask: never wider than the width the slot's record priced
+/// (`admitted`, 0 = unchecked), whose working set is all that is reserved; a narrower re-ask stands.
+pub fn pricedWidth(reasked: u32, admitted: u32) u32 {
+    return if (admitted > 0 and reasked > admitted) admitted else reasked;
+}
+
+/// The one check, before any restore (`admission/reserve.zig`): the slot's cold price (no matched rows, no checkout)
+/// plus its restore's transient. A slot that waits restores and allocates nothing until its grant; one that cannot fit
+/// even alone is refused by name. A slot already admitted (the QSA-gap retry) is not checked again.
+fn checkSlotMemory(sch: *Scheduler, slot: *Slot, binding: ?prefix_cache_mod.ModuleBinding, spec: scheduler_mod.AdmitSpec) !void {
+    _ = binding;
+    if (reserve_live.of(sch) == null) return;
+    if (slot.rec.phase != .idle and !slot.rec.token.live()) return;
+    const cfg = slot.model.config orelse return;
+    // A granted prompt runs on the terms its grant priced, and restores as that price planned.
+    const add = if (slot.rec.token.live()) reserve_live.Terms{} else blk: {
+        var widths: [8]reserve_live.Terms = undefined;
+        const n = try slotWidths(slot, &widths);
+        if (n == 0) return;
+        // The widest width that fits now; the load-time pin is only a ceiling.
+        const pick = @import("admission/steps.zig").pickWidthNow(sch, &slot.rec, widths[0..n]);
+        slot.admitted_chunk = slot.width_chunks[pick];
+        break :blk widths[pick];
+    };
+    // The prompt under check holds the entry it will restore: the give-back of its own check cannot take it (D8).
+    if (!slot.rec.token.live()) entries_mod.holdFor(sch, slot, slot.restore_plan.entry);
+    slot.admission_sch = sch;
+    var give_back: GiveBack = .{ .slot = slot };
+    const steps: reserve_live.GiveBack = if (slot.gave_back) .{} else .{ .ctx = &give_back, .run = GiveBack.run };
+    const pricer: @import("admission/reserve.zig").Pricer = .{ .ctx = slot, .price = SlotPricer.price };
+    switch (reserve_live.startOrWaitPriced(sch, &slot.rec, add, pricer, .prompt, slot.full_prompt.len, steps)) {
+        .started => slot.memory_hold_logged = false,
+        .waiting => {
+            // Behind the head of the queue it holds nothing (D8); the pricer holds again when it heads it.
+            {
+                sch.queue_mu.lockUncancelable(sch.io);
+                defer sch.queue_mu.unlock(sch.io);
+                const rs = reserve_live.of(sch).?;
+                if (rs.new_work.head != &slot.rec) entries_mod.holdForLocked(rs, slot, .none);
+            }
+            slot.gave_back = true;
+            if (!slot.memory_hold_logged) {
+                slot.memory_hold_logged = true;
+                log.info("[admission] held: {d} tokens wait for {d} MB beside the other records; restoring nothing until the grant\n", .{ slot.full_prompt.len, (add.at(.prompt)) >> 20 });
+            }
+            return error.HeldForMemory;
+        },
+        .refused => {
+            entries_mod.holdFor(sch, slot, .none);
+            log.warn("[scheduler] prefill refused: {d} tokens do not fit even with an empty hot cache\n", .{slot.full_prompt.len});
+            if (scheduler_mod.prefill_admission_refused_log) |report_fn| {
+                slot.refused_bill = report_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, 0, 0, false, spec);
+            }
+            // Not `error.OutOfMemory` (the MLX latch's name, a 503): this is a request the machine cannot hold, a
+            // named 400.
+            return error.PrefillDoesNotFit;
+        },
+    }
 }
 
 /// A matching inventory uses the planner's full peak; a mismatching one must be rejected
@@ -260,6 +462,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         slot.dflash != null,
         slot.enable_pld,
     );
+    // The price reads the one spec path over the model's facts; the wiring above arms at most that.
+    const admit_spec = slotSpec(slot);
     const use_mtp = wiring.use_mtp;
     const use_drafter = wiring.use_drafter;
     const use_dflash = wiring.use_dflash;
@@ -303,6 +507,22 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // because the conn thread holds a refcount on slot.model.
     const xfm_ptr: *Transformer = slot.model.transformer.?;
     const module_binding = prefix_cache_mod.ModuleBinding.forVariant(xfm_ptr, slot.cache_variant);
+    // The one check, before any restore and before the plugin's prompt setup: nothing below allocates until it passes.
+    try checkSlotMemory(sch, slot, module_binding, admit_spec);
+    // The restore and the prompt's forwards allocate in the slot's work account; on every exit the slot's arrays move
+    // to its keep account and the work account must then be empty (a synchronize point: the chunk loop ends its last
+    // chunk evaluated).
+    const work_scope = reserve_live.scopeWork(sch, slot);
+    // The model whose forwards run, for a plugin's model-level build inside them (`Host.model_scope`).
+    const model_mark = @import("admission/steps.zig").markModel(sch, slot.model);
+    defer model_mark.leave();
+    defer {
+        const steps = @import("admission/steps.zig");
+        const evaluated = steps.endPrompt(sch, slot);
+        work_scope.leave();
+        steps.sweep(sch, slot);
+        if (evaluated) steps.syncPoint(sch, slot.rec.work, "prompt end");
+    }
     // A cancelled prefill keeps its state for `finishSlot`, which commits what was forwarded and then releases it.
     var cancelled_prefill = false;
     errdefer if (module_binding != null and !cancelled_prefill) {
@@ -352,7 +572,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             const mtp_head = if (mtp_target) |*mc| mc.head() else null;
             // Restore by move: the slot names itself, opting into the checkout; `finishSlot`
             // releases it on every path that ends the slot.
-            const lookup = hc.lookupAndRestoreWithMedia(
+            const lookup = hc.lookupAndRestorePlanned(
                 &slot.cache,
                 &slot.moe_seq_offset,
                 slot.ssm_entries,
@@ -362,8 +582,10 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 slot.media,
                 if (dfl_target) |*dc| .{ .cache = &dc.cache, .base_pos = &dfl_base } else null,
                 if (mtp_kv) |k| .{ .cache = k, .base_pos = &mtp_base, .head = mtp_head, .tail_hidden = &mtp_tail } else null,
-                @intFromPtr(slot),
+                entries_mod.slotKey(slot),
                 slot.skip_prefix_cache or slot.cache_variant != 0,
+                // The restore the slot's one check priced (PC22); none without a reserve, deciding here as before.
+                if (reserve_live.of(sch) != null) slot.restore_plan else null,
             ) catch |err| blk: {
                 log.warn("[hot-cache] lookup failed: {s} — proceeding with cold prefill\n", .{@errorName(err)});
                 break :blk prefix_cache_mod.LookupResult{ .matched = 0, .full_match = false };
@@ -373,6 +595,17 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 prefill_tokens = slot.full_prompt[hot_matched..];
                 hot_checked_out = lookup.checked_out or lookup.slot_owned;
                 slot.restored_entry = lookup.entry_id;
+                slot.restored_disk_id = lookup.disk_id;
+                if (lookup.checked_out) {
+                    // The checked check-out move took the entry's KV into the slot's account with the claim the
+                    // check left off the slot's persistent class (`Ledger.checkOut`).
+                    slot.restore_plan.checkout = false;
+                } else if (!lookup.slot_owned and lookup.entry_id != 0) {
+                    // A share: the slot's loan keeps the entry from giving credit until the slot holds none of it.
+                    entries_mod.loanToSlot(sch, slot, lookup.entry_account);
+                }
+                // The ownership rule: a RAM restore shares its checkpoint's state until the first forward writes it.
+                if (lookup.state_shared) slot.state_shared_step = hot_matched;
             }
             if (dfl_target) |*dc| {
                 // Adopt only a context that lines up EXACTLY with the trunk
@@ -410,6 +643,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // taken meanwhile). Nothing has been forwarded yet, so hand the entry back and let it wait.
     if (slot.boundary_max_tail) |max_tail| if (prefill_tokens.len > max_tail) {
         resetRestoredSlot(slot);
+        // Back in `pending`: its record goes, and its next admission is checked afresh.
+        reserve_live.unstart(sch, slot);
         return error.BoundaryTailTooLarge;
     };
 
@@ -422,115 +657,28 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     const cp_stride: u32 = if (slot.prefix_cache != null) slot.model.ssm_checkpoint_stride else 0;
     const cp_max: u32 = slot.model.ssm_checkpoint_max;
 
-    // Evict the hot cache to admit (#353). Here, not on the connection thread: the inference
-    // thread is the sole mlx caller and the restore has already happened, so the entry this
-    // request uses is the MRU one. The estimator is re-asked after every eviction.
-    // `admitted_prefill_chunk` is the pre-eviction width (0 = no pass ran); the width is
-    // re-asked after the pass against the live delta.
-    var admitted_prefill_chunk: u32 = 0;
-    var evicted_live_bytes: u64 = 0;
-    if (scheduler_mod.prefill_admission_fits) |fits_fn| {
-        if (slot.model.config) |cfg| {
-            // Bills the request's own kv-quant scheme and vision chunking, not the process defaults.
-            const Probe = struct {
-                cfg: *const model_mod.ModelConfig,
-                seq: usize,
-                max_tokens: u32,
-                kv_cfg: transformer_mod.KVQuantConfig,
-                /// The prefix the hot cache restored and the capacity its buffers hold: already
-                /// inside active memory, so billing them again invents a copy.
-                warm_matched: u64,
-                warm_capacity: u64,
-                /// Only a checked-out restore is credited: a refcount share is copied by the first append.
-                warm_will_donate: bool,
-                enable_mtp: bool,
-                fits: *const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, u64, u64, bool, bool) bool,
-                fn call(ctx: ?*anyopaque) bool {
-                    const self: *@This() = @ptrCast(@alignCast(ctx.?));
-                    return self.fits(self.cfg, self.seq, self.max_tokens, self.kv_cfg, self.warm_matched, self.warm_capacity, self.warm_will_donate, self.enable_mtp);
-                }
-            };
-            var probe = Probe{
-                .cfg = cfg,
-                .seq = slot.full_prompt.len,
-                .max_tokens = slot.max_tokens,
-                .kv_cfg = slot.cache.config,
-                .warm_matched = hot_matched,
-                .warm_capacity = slot.cache.residentCapacityTokens(),
-                .warm_will_donate = hot_checked_out,
-                .enable_mtp = slot.enable_mtp,
-                .fits = fits_fn,
-            };
-            var fits = Probe.call(&probe);
-            // The encoder cache is the cheapest memory to give back: a miss costs one encode.
-            if (!fits) if (slot.model.vision_encoder) |ve| if (ve.emb_cache.bytes > 0) {
-                log.info("[scheduler] prefill does not fit: dropping {d}MB of cached media embeddings\n", .{ve.emb_cache.bytes / (1024 * 1024)});
-                ve.emb_cache.clear();
-                fits = Probe.call(&probe);
-            };
-            // A resident video pack is memory its next request can reload: give it back before refusing.
-            if (!fits) if (gen_mod.releaseMediaResidency() > 0) {
-                log.info("[scheduler] prefill does not fit: released the resident media cache\n", .{});
-                fits = Probe.call(&probe);
-            };
-            // A shared restore is billed a whole second copy; taking the entry over moves it instead.
-            if (!fits and !hot_checked_out and hot_matched > 0) if (slot.prefix_cache) |hc| {
-                if (hc.checkoutRestored(@intFromPtr(slot), slot.full_prompt.len)) {
-                    hot_checked_out = true;
-                    probe.warm_will_donate = true;
-                    fits = Probe.call(&probe);
-                }
-            };
-            if (!fits) {
-                // The width admission was billed at, read before anything is evicted.
-                if (scheduler_mod.prefill_request_chunk) |pick_pre| {
-                    admitted_prefill_chunk = pick_pre(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate, probe.enable_mtp);
-                }
-                // Per-model, off the slot: `sch.hot_prefix_cache` is whichever model loaded last.
-                // Captured by pointer: a `|hc|` capture would evict from a stack copy.
-                const report = if (slot.prefix_cache) |hc|
-                    // Never evict the entry this request restored from: its buffers are shared.
-                    hc.evictLruToAdmit(slot.full_prompt.len, &probe, Probe.call, true)
-                else
-                    prefix_cache_mod.EvictionReport{ .admitted = false };
-                publishHotCacheResidency(sch);
-                // What the allocator returned, not what the cache was billed for.
-                evicted_live_bytes = report.bytes;
-                fits = report.admitted;
-                if (!fits and hot_matched > 0) if (module_binding) |binding| {
-                    // The live state pins the buffers it shares with its entry. Drop it once.
-                    try beginModulePrompt(slot, binding, 0);
-                    hot_matched = 0;
-                    prefill_tokens = slot.full_prompt;
-                    slot.restored_entry = 0;
-                    probe.warm_matched = 0;
-                    probe.warm_capacity = 0;
-                    probe.warm_will_donate = false;
-                    publishHotCacheResidency(sch);
-                    // Dropping the restore can also unpin buffers shared with remaining entries.
-                    const cold_report = slot.prefix_cache.?.evictLruToAdmit(slot.full_prompt.len, &probe, Probe.call, false);
-                    evicted_live_bytes += cold_report.bytes;
-                    fits = cold_report.admitted;
-                    publishHotCacheResidency(sch);
-                };
-                if (!fits) {
-                    log.warn("[scheduler] prefill refused: {d} tokens do not fit even with an empty hot cache\n", .{slot.full_prompt.len});
-                    if (scheduler_mod.prefill_admission_refused_log) |report_fn| {
-                        slot.refused_bill = report_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate, probe.enable_mtp);
-                    }
-                    // Not `error.OutOfMemory` (the MLX latch's name, a 503): this is a request the
-                    // machine cannot hold, a named 400.
-                    return error.PrefillDoesNotFit;
-                }
-            }
-        }
+    // The restore returned: its transient ends, and what it restored reads as held by the ownership rule (a checkout's
+    // KV is the slot's; a RAM share stays the hot cache's until the first forward copies it).
+    slot.checked_out_restore = hot_checked_out;
+    reserve_live.restored(sch, slot);
+    // Restored: the prompt holds no entry for its restore any more (D8). A checkout planned but not taken (the
+    // lookup fell back to a share) prices the copy its first write makes.
+    entries_mod.holdFor(sch, slot, .none);
+    if (slot.restore_plan.checkout and !entries_mod.claimCheckout(sch, slot, slot.restore_plan.checkout_bytes)) {
+        // Refused, nothing claimed: nothing has been forwarded, so hand the restore back and wait in `pending`; the
+        // next check prices the restore as the cache is then.
+        log.info("[admission] held: the planned checkout fell back to a share, and the {d} MB its first write copies do not fit; the prompt waits\n", .{slot.restore_plan.checkout_bytes >> 20});
+        slot.restore_plan = .{};
+        resetRestoredSlot(slot);
+        reserve_live.unstart(sch, slot);
+        return error.HeldForMemory;
     }
+    slot.restore_plan = .{};
 
-    // The prefill width for this request, chosen after the admission pass evicted. Falls
-    // back to the load-time pin without the hook or the arch opt-in.
+    // The prefill width for this request, chosen after the restore. Falls back to the load-time pin without the hook
+    // or the arch opt-in.
     const req_prefill_chunk: u32 = if (slot.model.config) |cfg| blk: {
-        const pin = cfg.pinned_prefill_chunk;
-        const pick = scheduler_mod.prefill_request_chunk orelse break :blk pin;
+        const pick = scheduler_mod.prefill_request_chunk orelse break :blk cfg.pinned_prefill_chunk;
         const reasked = pick(
             cfg,
             slot.full_prompt.len,
@@ -539,15 +687,9 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             hot_matched,
             slot.cache.residentCapacityTokens(),
             hot_checked_out,
-            slot.enable_mtp,
+            admit_spec,
         );
-        const decision = postEvictionPrefillChunk(admitted_prefill_chunk, reasked);
-        if (decision.widened) {
-            log.info("[prefill] re-ask: width {d} -> {d} after the eviction pass returned {d} MB\n", .{ admitted_prefill_chunk, decision.width, evicted_live_bytes >> 20 });
-        } else if (decision.moved) {
-            log.warn("[prefill] re-ask: width {d} is NARROWER than the admitted {d} after the eviction pass returned {d} MB — memory moved between the two reads; the re-ask is the live reading, so it runs\n", .{ decision.width, admitted_prefill_chunk, evicted_live_bytes >> 20 });
-        }
-        break :blk decision.width;
+        break :blk pricedWidth(reasked, slot.admitted_chunk);
     } else 0;
 
     // Chunk-boundary decode yields: the hook advances already-decoding
@@ -558,6 +700,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // Per-chunk prefill width context. Stack-scoped like `interleave_ctx`.
     var width_ctx = ChunkWidthCtx{
         .sch = sch,
+        .slot = slot,
         .cfg = slot.model.config,
         .kv_bits = if (slot.cache.config.scheme == .off) 16 else slot.cache.config.bits,
     };
@@ -575,7 +718,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // Restore by move, the transfer: the last point at which nothing has written to `slot.cache`.
     // Everything above can still refuse and `releaseCheckout` then hands the entry back whole;
     // nothing between here and `initWithOptions` may fail.
-    if (slot.prefix_cache) |hc| hc.donateCheckout(@intFromPtr(slot));
+    if (slot.prefix_cache) |hc| hc.donateCheckout(entries_mod.slotKey(slot));
     const graphs_were = mlx.setCudaGraphs(mlx.prefillKeepsCudaGraphs());
     defer _ = mlx.setCudaGraphs(graphs_were);
     var gen = Generator.initWithOptions(
@@ -643,9 +786,11 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             // construction otherwise) so the cancelled-prefill commit can
             // restore hybrids too.
             .cancelled_checkpoint_sink = &slot.cancelled_prefill,
+            .checkpoints_seen = &slot.prefill_checkpoints,
             .prefill_progress = if (publish_progress) &sch.inflight_prefill_tokens else null,
             .prefill_expected = if (publish_progress) &sch.inflight_prefill_expected else null,
             .interleave_hook = .{ .ctx = &interleave_ctx, .call = interleaveDecodeTickCb, .idle = interleaveIdleCb },
+            .chunk_sync_hook = .{ .ctx = &interleave_ctx, .call = @import("prefill_interleave.zig").chunkSyncCb },
             .write_through_hook = if (writeThroughArmed(slot, prefill_tokens.len))
                 .{ .ctx = &write_through_ctx, .call = prefillWriteThroughCb }
             else
@@ -758,4 +903,11 @@ test "sumInflightGeneratedTokens sums active slots, excludes finished/cancelled/
     a.finished = true;
     b.finished = true;
     try testing.expectEqual(@as(u64, 0), sumInflightGeneratedTokens(active[0..]));
+}
+
+test "pricedWidth: a re-ask after an eviction never widens past the record's priced width; a narrower one runs" {
+    try testing.expectEqual(@as(u32, 1024), pricedWidth(4096, 1024));
+    try testing.expectEqual(@as(u32, 512), pricedWidth(512, 1024));
+    // An unchecked slot (no reserve, a test scheduler) keeps the re-ask.
+    try testing.expectEqual(@as(u32, 4096), pricedWidth(4096, 0));
 }

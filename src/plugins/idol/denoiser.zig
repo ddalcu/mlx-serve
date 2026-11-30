@@ -187,8 +187,6 @@ fn tf32Split(sc: *Scope, a: A) ![2]A {
     return .{ hi, try sc.sub(a, hi) };
 }
 
-const queue = scope_mod.queue;
-
 /// `LayerNorm(x) * (1 + scale) + shift`, one pass on the GPU.
 fn normMod(sc: *Scope, x: A, scale: A, shift: A) !A {
     if (try glue.normMod(x, scale, shift, L.LN_EPS, sc.s)) |n| return sc.keep(n);
@@ -449,7 +447,7 @@ pub const Denoiser = struct {
             defer bs.deinit();
             const rope = try r.angles(&bs, hx, self.heads());
             const y = try self.block(&bs, b, hx, t_mod, rope, .{});
-            try queue(y, hx);
+            try scope_mod.queue(y, hx);
             hx = try sc.keep(bs.out(y));
         }
         const hc = try L.asDtype(sc, try self.cam1.forward(sc, try L.geluTanh(sc, try self.cam0.forward(sc, cam))), self.act);
@@ -468,7 +466,7 @@ pub const Denoiser = struct {
             defer bs.deinit();
             const rope = try r.angles(&bs, h, self.heads());
             const y = try self.block(&bs, b, h, st.t_mod, rope, ctx.bias);
-            try queue(y, h);
+            try scope_mod.queue(y, h);
             h = try sc.keep(bs.out(y));
         }
         const total = mlx.getShape(h)[1];

@@ -1,0 +1,179 @@
+# The census of live-memory and ceiling readers (design v3.1 section 4): one line per call site, tab separated:
+# file, function, symbol, verdict. `reserve` = the reserve reads it; `engine-owned` = it takes nothing a record
+# reserves; `report-only` = a log, a gauge or an answer; `plugin` = a plugin sizer its lane gives a verdict when it
+# prices. `census.zig` fails on any call site missing here and on any line here that no longer matches one.
+src/main.zig	autoResidentMemBytes	maxRecommendedWorkingSet	engine-owned: the launch default of --max-resident-mem, a static cap
+src/host/plugin_host_impl.zig	init	memoryCeiling	engine-owned: hands a plugin the host ceiling hook (Host.memoryCeiling); a media job reads it inside its record
+src/host/plugin_host_impl.zig	workingSetHeadroom	mlx_get_active_memory	engine-owned: a media plugin tunes its own working set inside its job record
+src/host/plugin_host_impl.zig	workingSetHeadroom	maxRecommendedWorkingSet	engine-owned: a media plugin tunes its own working set inside its job record
+src/host/http/server.zig	sampleGauges	mlx_get_active_memory	report-only: the metrics gauges
+src/host/http/server.zig	sampleGauges	mlx_get_cache_memory	report-only: the metrics gauges
+src/host/media_jobs/plugin/engine.zig	machine	maxRecommendedWorkingSet	engine-owned: the machine facts a media plugin sizes its load from (static working set, host RAM)
+src/host/media_jobs/plugin/engine.zig	machine	getAvailableMemBytes	engine-owned: the machine facts a media plugin sizes its load from (static working set, host RAM)
+src/host/registry/memory_ceiling.zig	getGpuWorkingSetLimit	maxRecommendedWorkingSet	engine-owned: the ceiling helper, read by the reserve
+src/host/registry/memory_ceiling.zig	wiredCeilingFloorForRam	getGpuWorkingSetLimit	engine-owned: the ceiling helper, read by the reserve
+src/host/registry/memory_ceiling.zig	staticGpuMemoryCeiling	getGpuWorkingSetLimit	engine-owned: the static ceiling the load-time bills price
+src/host/registry/memory_ceiling.zig	freeFor	getLoadRoomBytes	engine-owned: the ceiling helper, read by the reserve
+src/host/registry/memory_ceiling.zig	freeFor	getAvailableMemBytes	engine-owned: the ceiling helper, read by the reserve
+src/host/registry/memory_ceiling.zig	freeFor	getProcAvailableMemBytes	engine-owned: the ceiling helper, read by the reserve (iOS's per-process limit)
+src/host/registry/memory_ceiling.zig	recordedGpuMemoryCeiling	mlx_get_cache_memory	engine-owned: the reserve's ceiling over its recorded accounts
+src/host/registry/memory_ceiling.zig	recordedGpuMemoryCeiling	getGpuWorkingSetLimit	engine-owned: the reserve's ceiling over its recorded accounts
+src/host/registry/memory_ceiling.zig	ceilingFor	mlx_get_cache_memory	engine-owned: the ceiling helper, read by the reserve
+src/host/registry/memory_ceiling.zig	ceilingFor	getGpuWorkingSetLimit	engine-owned: the ceiling helper, read by the reserve
+src/host/registry/memory_ceiling.zig	poolRoomNow	mlx_get_cache_memory	engine-owned: the base pool room, read by the reserve
+src/host/registry/memory_ceiling.zig	poolRoomNow	getGpuWorkingSetLimit	engine-owned: the base pool room, read by the reserve
+src/host/registry/memory_ceiling.zig	recordedMachine	mlx_get_cache_memory	engine-owned: the reserve's one reading of its ceiling and the base pool room
+src/host/registry/memory_ceiling.zig	recordedMachine	getGpuWorkingSetLimit	engine-owned: the reserve's one reading of its ceiling and the base pool room
+src/host/api/models.zig	machineJson	getAvailableMemBytes	report-only: /v1/models machine facts
+src/host/api/props.zig	handleProps	mlx_get_cache_memory	report-only: /props
+src/host/api/props.zig	handleProps	mlx_get_active_memory	report-only: /props
+src/host/api/props.zig	handleProps	mlx_get_peak_memory	report-only: /props
+src/host/api/props.zig	handleProps	getAvailableMemBytes	report-only: /props
+src/host/api/props.zig	handlePropsNoModel	mlx_get_active_memory	report-only: /props
+src/host/api/props.zig	handlePropsNoModel	mlx_get_peak_memory	report-only: /props
+src/host/api/props.zig	handlePropsNoModel	getAvailableMemBytes	report-only: /props
+src/plugins/ltx/diffvae_forward.zig	tileTokenBudget	getAvailableMemBytes	engine-owned: a media plugin tunes its VAE tiles inside its job record
+src/plugins/acestep/acestep.zig	aceProbe	mlx_get_active_memory	report-only: a media plugin probe log
+src/plugins/music3/music3.zig	dit3Probe	mlx_get_active_memory	report-only: a media plugin probe log
+src/plugins/qwen_image/qwen_image.zig	logMemory	mlx_get_active_memory	report-only: a media plugin log
+src/plugins/qwen_image/qwen_image.zig	logMemory	mlx_get_peak_memory	report-only: a media plugin log
+src/plugins/krea/krea.zig	kreaProbe	mlx_get_active_memory	report-only: a media plugin probe log
+src/plugins/deepseek_v4/deepseek_v4.zig	initModel	maxRecommendedWorkingSet	plugin: an unpriced load-time sizer from the static working set; the plugin lane gives it a verdict when it prices
+src/plugins/hunyuan3d/hunyuan3d.zig	dit3dProbe	mlx_get_active_memory	report-only: a media plugin probe log
+src/plugins/hunyuan3d/hunyuan3d.zig	dit3dProbe	mlx_get_peak_memory	report-only: a media plugin probe log
+src/plugins/minimax_h3/cluster.zig	serveWorker	mlx_get_active_memory	report-only: a cluster worker log
+src/plugins/minimax_h3/h3.zig	f	mlx_get_active_memory	report-only: a load log
+src/plugins/minimax_h3/plugin.zig	memNow	mlx_get_active_memory	plugin: an unpriced load-time sizer; the plugin lane gives it a verdict when it prices
+src/plugins/minimax_h3/plugin.zig	memNow	maxRecommendedWorkingSet	plugin: an unpriced load-time sizer; the plugin lane gives it a verdict when it prices
+src/plugins/deepseek_v41/bill.zig	reading	getAvailableMemBytes	plugin: an unpriced streamed-expert sizer (streamBudget); its lane gives it a verdict when it prices
+src/plugins/deepseek_v41/bill.zig	streamBudget	maxRecommendedWorkingSet	plugin: an unpriced streamed-expert sizer; its lane gives it a verdict when it prices
+src/plugins/deepseek_v41/deepseek_v41.zig	extendChunk	getAvailableMemBytes	plugin: an unpriced plugin bound on its own history buffer; its lane gives it a verdict when it prices
+src/plugins/qwen4_exp/ple_gpu.zig	load	maxRecommendedWorkingSet	plugin: an unpriced load-time placement from the static working set
+src/plugins/qwen4_exp/trunk_load.zig	load	mlx_get_active_memory	report-only: a load log
+src/sdk/quant/outside_model.zig	roomBudget	getAvailableMemBytes	engine-owned: host RAM for an outside model bank, which no record reserves
+src/sdk/quant/outside_model.zig	openBankFilled	getAvailableMemBytes	engine-owned: host RAM for an outside model bank, which no record reserves
+src/sdk/util/system.zig	getTotalMemBytes	maxRecommendedWorkingSet	engine-owned: the machine total
+src/sdk/util/system.zig	returnedNotShown	mlx_get_active_memory	report-only: the status free-RAM line
+src/sdk/util/system.zig	returnedNotShown	mlx_get_cache_memory	report-only: the status free-RAM line
+src/sdk/util/system.zig	getLoadRoomBytes	getLoadAvailableMemBytes	engine-owned: the host RAM reading itself
+src/sdk/weights/streamed/expert/stream.zig	mlxActive	mlx_get_active_memory	report-only: the streamed expert bank log
+src/sdk/ane/offload.zig	mediaFits	mlx_get_active_memory	engine-owned: the Neural Engine offload fits host RAM beside a media job, outside the GPU room
+src/sdk/ane/offload.zig	mediaFits	getAvailableMemBytes	engine-owned: the Neural Engine offload fits host RAM beside a media job, outside the GPU room
+src/sdk/testing/conformance.zig	pricePass	mlx_get_active_memory	report-only: the conformance check measures the price
+src/sdk/testing/conformance.zig	pricePass	mlx_get_peak_memory	report-only: the conformance check measures the price
+src/sdk/testing/conformance.zig	expectVerifyRound	mlx_get_active_memory	report-only: the conformance check measures the price
+src/sdk/testing/conformance.zig	expectVerifyRound	mlx_get_peak_memory	report-only: the conformance check measures the price
+src/sdk/testing/conformance.zig	expectDrafterRound	mlx_get_active_memory	report-only: the conformance check measures the price
+src/sdk/testing/conformance.zig	expectDrafterRound	mlx_get_peak_memory	report-only: the conformance check measures the price
+src/sdk/testing/conformance.zig	openWith	mlx_get_active_memory	report-only: the conformance check measures the price
+src/sdk/testing/conformance.zig	expectResidentBytes	mlx_get_active_memory	report-only: the conformance check measures the price
+src/sdk/testing/conformance.zig	begin	mlx_get_active_memory	report-only: the conformance check measures the price
+src/sdk/testing/conformance.zig	peak	mlx_get_peak_memory	report-only: the conformance check measures the price
+src/sdk/testing/fake_host.zig	init	memoryCeiling	report-only: a test host
+src/engines/mlx/runtime/media_runner.zig	runGenRequests	mlx_get_active_memory	engine-owned: the CUDA media throttle's limit, active at the job's start plus its claim
+src/sdk/media/job.zig	gpuHeadroom	mlx_get_active_memory	engine-owned: a media job tunes its own working set inside its job record
+src/sdk/media/job.zig	gpuHeadroom	maxRecommendedWorkingSet	engine-owned: a media job tunes its own working set inside its job record
+src/engines/mlx/ane_prefill.zig	buildAnePrefill	mlx_get_active_memory	report-only: the Neural Engine build log
+src/engines/mlx/offline.zig	runOrErr	mlx_get_peak_memory	report-only: the offline run peak line
+src/engines/mlx/step.zig	admitAndPrefill	mlx_get_active_memory	report-only: the [held] line measures the prompt phase
+src/engines/mlx/step.zig	admitAndPrefill	mlx_get_peak_memory	report-only: the [held] line measures the prompt phase
+src/engines/mlx/cluster/distributed.zig	here	getAvailableMemBytes	engine-owned: cluster placement from host RAM, before any record
+src/engines/mlx/cluster/distributed.zig	hostShare	getAvailableMemBytes	engine-owned: cluster placement from host RAM, before any record
+src/engines/mlx/cluster/distributed.zig	plan	getAvailableMemBytes	engine-owned: cluster placement from host RAM, before any record
+src/engines/mlx/cluster/distributed.zig	planDsv41	getAvailableMemBytes	engine-owned: cluster placement from host RAM, before any record
+src/engines/mlx/cluster/distributed.zig	serveDsv41	mlx_get_active_memory	report-only: a cluster worker log
+src/engines/mlx/cluster/distributed.zig	answerModel	getAvailableMemBytes	report-only: a cluster facts answer
+src/engines/mlx/cluster/distributed.zig	send	mlx_get_active_memory	report-only: a cluster worker log
+src/engines/mlx/cache/prefix_cache.zig	evictAtWithCancellation	mlx_get_active_memory	report-only: what an eviction returned, beside what it was billed
+src/engines/mlx/admission/admit.zig	prefillAdmissionBill	mlx_get_active_memory	engine-owned: the fallback before the reserve first reads memory; aloneRoom after
+src/engines/mlx/admission/admit.zig	prefillAdmissionBill	currentGpuMemoryCeiling	engine-owned: the fallback before the reserve first reads memory; aloneRoom after
+src/engines/mlx/admission/context.zig	computeMemoryContext	mlx_get_active_memory	engine-owned: the sizer reads the room alone, read now after a load; the live ceiling before the reserve
+src/engines/mlx/admission/models.zig	sizerCeiling	currentGpuMemoryCeiling	engine-owned: the sizers' ceiling, the room alone read now; the live ceiling before the reserve exists
+src/engines/mlx/admission/held.zig	heldOf	mlx_get_peak_memory	report-only: the [held] line
+src/engines/mlx/admission/held.zig	heldOf	mlx_get_cache_memory	report-only: the [held] line
+src/engines/mlx/admission/hot_cache_plan.zig	prefixCacheMemForLoad	mlx_get_active_memory	engine-owned: the cache budget at load; its idle allowance counts only what nobody holds
+src/engines/mlx/admission/hot_cache_plan.zig	prefixCacheMemForLoad	idleCacheGpuMemoryCeiling	engine-owned: the cache budget at load; its idle allowance counts only what nobody holds
+src/engines/mlx/admission/pending.zig	gateDecodeGrows	mlx_get_active_memory	report-only: the [held] line of a grow
+src/engines/mlx/admission/prefill_chunk.zig	pinPrefillChunk	mlx_get_active_memory	engine-owned: the load-time width pin; a record prices the width it runs and the forward never runs wider
+src/engines/mlx/admission/prefill_chunk.zig	pinPrefillChunk	currentGpuMemoryCeiling	engine-owned: the load-time width pin; a record prices the width it runs and the forward never runs wider
+src/engines/mlx/admission/prefill_chunk.zig	requestPrefillChunkNow	mlx_get_active_memory	engine-owned: narrows a forward inside its record (the prefill clamps it to the priced width)
+src/engines/mlx/admission/prefill_chunk.zig	requestPrefillChunkNow	currentGpuMemoryCeiling	engine-owned: narrows a forward inside its record (the prefill clamps it to the priced width)
+src/engines/mlx/admission/prefill_chunk.zig	prefillHeadroomNow	mlx_get_active_memory	engine-owned: the adaptive width narrows inside its record
+src/engines/mlx/admission/prefill_chunk.zig	prefillHeadroomNow	currentGpuMemoryCeiling	engine-owned: the adaptive width narrows inside its record
+src/engines/mlx/admission/prefill_chunk.zig	adaptivePrefillWidenStillFits	prefillHeadroomNow	engine-owned: the adaptive width narrows inside its record
+src/engines/mlx/admission/prefill_chunk.zig	adaptivePrefillWidthNow	prefillHeadroomNow	engine-owned: the adaptive width narrows inside its record
+src/engines/mlx/admission/reserve_live.zig	read	mlx_get_active_memory	reserve: the reserve reads live memory, the ceiling and the base pool here
+src/engines/mlx/admission/reserve_live.zig	read	recordedMachine	reserve: the reserve reads live memory, the ceiling and the base pool here
+src/engines/mlx/runtime/media_runner.zig	runGenRequests	mlx_get_cache_memory	engine-owned: when to clear the MLX pool after a decision job
+src/engines/mlx/runtime/preflight.zig	mlxActiveBytes	mlx_get_active_memory	report-only: the load lines
+src/engines/mlx/runtime/preflight.zig	loadAvail	getLoadAvailableMemBytes	engine-owned: the host-RAM preflight of a load; its GPU bytes are the reserve claim
+src/engines/mlx/runtime/preflight.zig	loadAvail	getProcAvailableMemBytes	engine-owned: the host-RAM preflight of a load; its GPU bytes are the reserve claim
+src/engines/mlx/runtime/preflight.zig	loadRamRoom	getProcAvailableMemBytes	engine-owned: host RAM for mapped shards, which no record reserves
+src/engines/mlx/runtime/preflight.zig	loadRamRoom	getLoadAvailableMemBytes	engine-owned: host RAM for mapped shards, which no record reserves
+src/engines/mlx/runtime/preflight.zig	loadRamRoom	getLoadRoomBytes	engine-owned: host RAM for mapped shards, which no record reserves
+src/engines/mlx/runtime/preflight.zig	loadGpuLimit	maxRecommendedWorkingSet	engine-owned: the static working-set cap on loaded weights
+src/mlx/ffi.zig	applyWiredPolicy	maxRecommendedWorkingSet	engine-owned: the wired-memory policy at load
+src/mlx/ffi.zig	applyWiredPolicy	mlx_get_active_memory	engine-owned: the wired-memory policy at load
+# Work committed to the GPU without waiting (amendment A2): every mlx_async_eval and commit helper call site, with its
+# bound: how many commits may be in flight past it. "unbounded" names a site with no depth bound of its own.
+src/engines/mlx/ane_prefill.zig	denseMLPAneChannel	mlx_async_eval	bound 1: the GPU partial of one layer's MLP runs beside the ANE; the layer waits for both (waitAll) before the next
+src/engines/mlx/ane_prefill.zig	gdnProjAneChannel	mlx_async_eval	bound 1: the GPU partial of one layer's projections beside the ANE; the layer waits for both before the next
+src/engines/mlx/cluster/distributed.zig	sendOrdered	mlx_async_eval	bound 1: one step's ordered sends to the worker; the step's own eval reads past them
+src/engines/mlx/eval_cadence.zig	ladderStep	ladderStepMulti	unbounded: the decode async ladder (off by default); see ladderStepMulti
+src/engines/mlx/eval_cadence.zig	ladderStepMulti	mlx_async_eval	unbounded: a decode-width forward (one row) commits every `stride` layers without waiting, up to layers/stride commits in flight before the step's terminal eval; off by default, on for qwen4_exp batched decode
+src/engines/mlx/generate/init.zig	f	mlx_async_eval	bound 1: the first decode step committed, then its token read at once
+src/engines/mlx/generate/pipeline.zig	commitForcedTokens	mlx_async_eval	bound 1: one step ahead: the pending logits are read before the next step commits
+src/engines/mlx/generate/step.zig	lazyForward	mlx_async_eval	bound 1: the sampled token as its own batch, read by the step it feeds
+src/engines/mlx/generate/step.zig	next	mlx_async_eval	bound 1: one decode step ahead (build next, commit, resolve the pending token): two decode forwards in flight at most
+src/engines/mlx/generate/step.zig	nextChoiceStep	mlx_async_eval	bound 1: one decode step ahead, read before the next commits
+src/engines/mlx/generate/step.zig	nextConstrainedToken	mlx_async_eval	bound 1: one decode step ahead, read before the next commits
+src/engines/mlx/generate/step.zig	nextReasoningStep	mlx_async_eval	bound 1: one decode step ahead, read before the next commits
+src/engines/mlx/generate/step.zig	startAsyncForward	mlx_async_eval	bound 1: one decode step ahead, read before the next commits
+src/engines/mlx/grammar/constraint.zig	commitForcedConstraintToken	mlx_async_eval	bound 1: one decode step ahead, read before the next commits
+src/engines/mlx/load.zig	loadBody	mlx_async_eval	bound 0: the load's timing forward commits, then waits on the same array at once
+src/engines/mlx/sampling/spec_sampling.zig	readChainConfidence	mlx_async_eval	bound 0: the drafts and their confidences commit, then the confidences are read at once
+src/engines/mlx/spec/dflash_tree.zig	dflashTreeRound	mlx_async_eval	bound 1: one round's drafter-context append, read by the next round
+src/engines/mlx/spec/dflash.zig	dflashEvalPark	mlx_async_eval	bound 1: one forward's taps, parked and read by the next round
+src/engines/mlx/spec/dflash.zig	dflashFlushPending	mlx_async_eval	bound 1: the parked appends of one round, read by the next round
+src/engines/mlx/spec/dflash.zig	dflashPlainRound	mlx_async_eval	bound 1: one round's appends, read by the next round
+src/engines/mlx/spec/dflash.zig	dflashVerify	mlx_async_eval	bound 1: one verify's results commit; its argmax or sample is read at once
+src/engines/mlx/spec/drafter.zig	nextDrafter	mlx_async_eval	bound 1: one round's drafts and verify commit; the drafts are read at once
+src/engines/mlx/spec/dspark.zig	nativeGroupRound	mlx_async_eval	bound 1: a group round's accept vectors and corrections start together; each slot's acceptRead reads them before the next round
+src/engines/mlx/spec/dspark.zig	acceptKick	mlx_async_eval	bound 1: one round's accept vector and corrections start on the GPU; acceptRead reads them next
+src/engines/mlx/spec/mtp/chain_build.zig	mtpChainDispatch	mlx_async_eval	bound 1: one round's draft chain, behind the round's verify; the host read settles both
+src/engines/mlx/spec/mtp/chain_build.zig	mtpChainDispatchBatched	mlx_async_eval	bound 1: one round's draft chains for the group, read by the round
+src/engines/mlx/spec/mtp/round_finish.zig	mtpRoundFinish	mlx_async_eval	bound 1: one verify round; round N+1's chain queues behind it and the host read settles it
+src/engines/mlx/spec/mtp/round.zig	mtpGroupAccept	mlx_async_eval	bound 1: one group verify round, read before the next
+src/mlx/scope.zig	queue	mlx_async_eval	bound 1: commits y and waits for prev: one block in flight
+src/plugins/deepseek_v41/deepseek_v41.zig	asyncEvalAll	mlx_async_eval	plugin: the commit helper; each caller is listed with its bound
+src/plugins/deepseek_v41/deepseek_v41.zig	block	mlx_async_eval	bound 1: the shared expert committed inside one layer, read by the layer's own post step
+src/plugins/deepseek_v41/deepseek_v41.zig	commitEarly	asyncEvalAll	bound 1: one layer's routes, next-layer routes and attention tail, each its own commit; the routing barrier waits on the first and the layer's end evaluates the rest
+src/plugins/deepseek_v41/deepseek_v41.zig	dsparkDraftLaunch	mlx_async_eval	bound 1: one draft ahead, collected by dsparkDraftCollect before the next launch
+src/plugins/deepseek_v41/deepseek_v41.zig	extendBatchedUnder	mlx_async_eval	unbounded: a batched decode step hands each layer to the GPU as it is built, no wait (all layers may be in flight; decode width); the step's outputs commit at its end, read by the next step
+src/plugins/deepseek_v41/deepseek_v41.zig	extendChunk	asyncEvalAll	bound 1: an encoder-only prefill chunk commits its layer states at its end; the next call reads them
+src/plugins/deepseek_v41/deepseek_v41.zig	extendChunk	mlx_async_eval	bound 1: the device ids, the engram prefix (read at once by hostToken) and the forward's outputs at its end, read by the next step
+src/plugins/deepseek_v41/deepseek_v41.zig	runLayers	mlx_async_eval	unbounded: a wide prompt layer with a wide one after it commits without waiting, and a decode layer is handed over as it is built: no depth bound (amendment A2)
+src/plugins/deepseek_v41/deepseek_v41.zig	wideLayer	asyncEvalAll	bound 1: the last span group's streams of one wide layer, found under way by the layer's last eval (runLayers)
+src/plugins/flux2/flux.zig	endStage	scope_mod.queue	bound 1: one encoder stage in flight (queue waits for the previous)
+src/plugins/idol/denoiser.zig	joint	scope_mod.queue	bound 1: one block in flight (queue waits for the previous)
+src/plugins/idol/denoiser.zig	stream	scope_mod.queue	bound 1: one block in flight (queue waits for the previous)
+src/plugins/inkling2/draft.zig	appendFull	mlx_async_eval	bound 1: the drafter context's rows of one forward, read by the next forward
+src/plugins/inkling2/plugin.zig	adoptDrafted	mlx_async_eval	bound 1: a sampled draft block starts while its verify graph is built behind it; settleDraft reads it in the same round
+src/plugins/inkling2/plugin.zig	pushOpt	asyncMany	bound 1: the drafter ring's update at a flush; the next push hangs off it, not a chain of lazy updates
+src/plugins/inkling2/plugin.zig	stepGroupBundled	asyncMany	bound 1: a group round's draft blocks, then its kept rings, each started while the host builds the rest of the round; the round reads them before it returns
+src/plugins/inkling2/plugin.zig	stepGroup	asyncMany	bound 1: a group round's draft tree runs while the host builds the verify behind it; the verify reads it
+src/plugins/mimo_v2/mtp_head.zig	record	mlx_async_eval	bound 1: the head ring's owned copy of one forward, read by the next forward
+src/plugins/ming_tts/model.zig	asyncEvalAll	mlx_async_eval	plugin: the commit helper; each caller is listed with its bound
+src/plugins/ming_tts/model.zig	sampleLatents	asyncEvalAll	bound 1: one latent step ahead, read by the next sampling step
+src/plugins/qwen3_tts/tts.zig	asyncKick	mlx_async_eval	plugin: the commit helper; each caller is listed with its bound
+src/plugins/qwen3_tts/tts.zig	generateCodes	asyncKick	bound frame: the codebook kicks of one frame (one token each), evaluated at the frame's end
+src/plugins/qwen3_tts/tts.zig	predictCodesCachedLazy	asyncKick	bound frame: the codebook kicks of one frame (one token each), evaluated at the frame's end
+src/plugins/qwen3_tts/tts.zig	predictCodesLazy	asyncKick	bound frame: the codebook kicks of one frame (one token each), evaluated at the frame's end
+src/plugins/qwen4_exp/forward.zig	forwardQwen4With	ladderStepMulti	unbounded: the decode async ladder over its layers (batched decode default); see eval_cadence.zig ladderStepMulti
+src/sdk/ane/offload.zig	mediaMlp	mlx_async_eval	bound 1: the GPU partial beside the ANE units, waited for before its rows are read
+src/sdk/bases/run.zig	cadence	mlx_async_eval	unbounded: a verify (Forward.pipeline_every, the DFlash tree's) commits the residual every pipeline_every layers without waiting, up to layers/pipeline_every commits in flight; a prompt forward evaluates and waits at eval_every
+src/sdk/vision/dinov3.zig	forward	scope_mod.queue	bound 1: one block in flight (queue waits for the previous)
+src/mlx/ops.zig	asyncMany	mlx_async_eval	engine-owned: the commit helper; each caller is listed with its bound
+src/plugins/deepseek_v41/decode/fixture.zig	asyncEval	mlx_async_eval	bound 1: the test fixture's pipelined decode, one step ahead as the engine's; the next step reads it
+src/plugins/qwen4_exp/qsa/indexer.zig	ensureQsaConsts	mlx_async_eval	bound 1: the two model-level QSA block constants committed in the model's account without waiting, read by the forward that built them
+src/plugins/qwen4_exp/trunk/gdn.zig	gatedDeltaNetProjected	mlx_async_eval	bound 1: the two model-level GDN scalars committed in the model's account once, read by the forward that built them

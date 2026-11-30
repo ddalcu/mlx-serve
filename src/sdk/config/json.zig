@@ -154,6 +154,18 @@ pub fn blockJson(q: abi.Quant) ![]u8 {
     return std.fmt.allocPrint(gpa, "{{\"bits\":{d},\"group_size\":{d},\"mode\":\"{t}\"}}", .{ q.bits, q.group_size, q.mode });
 }
 
+/// The pack's activation dtype (amendment A4): `torch_dtype` (or `dtype`) of `cfg`, else of `root` (a nested text or
+/// LLM config names it either place); bf16 when neither names one it knows. The one fact the KV element size, the
+/// Bill's per-element rates and the price read (`Shell.act_dtype`).
+pub fn actDtype(root: Object, cfg: Object) abi.DType {
+    for ([_]Object{ cfg, root }) |o| for ([_][]const u8{ "torch_dtype", "dtype" }) |k| if (string(field(o, k))) |d| {
+        if (std.mem.eql(u8, d, "float32")) return .f32;
+        if (std.mem.eql(u8, d, "float16")) return .f16;
+        if (std.mem.eql(u8, d, "bfloat16")) return .bf16;
+    };
+    return .bf16;
+}
+
 /// Parses `config_json` into `arena`; the root object.
 pub fn parseRoot(arena: std.mem.Allocator, config_json: []const u8) error{ Malformed, NotObject }!Object {
     const doc = std.json.parseFromSliceLeaky(Value, arena, config_json, .{}) catch return error.Malformed;

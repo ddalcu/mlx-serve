@@ -1,48 +1,73 @@
-//! Admission of pending requests: the live-memory hold and the single-flight pending tick.
+//! Admission of pending requests: the decode grow gate (through the reserve) and the single-flight pending tick.
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
-const generate_mod = @import("../generate.zig");
 const log = @import("../../../sdk/util/log.zig");
 const testing = std.testing;
 
-const holdsForMemory = @import("../batching/verdict.zig").holdsForMemory;
-const admissionFits = @import("../batching/verdict.zig").admissionFits;
-const liveDecodingCount = @import("../batching/verdict.zig").liveDecodingCount;
 const Scheduler = @import("../scheduler.zig").Scheduler;
 const Slot = @import("../slot.zig").Slot;
-const scheduler_mod = @import("../scheduler.zig");
+const price_mod = @import("price.zig");
+const held_mod = @import("held.zig");
+const reserve_live = @import("reserve_live.zig");
+const finishSlot = @import("../finish.zig").finishSlot;
 
-/// Cold bill against live memory; the gated arch runs its own warm pass inside `runPrefill`.
-pub fn slotHoldsForMemory(sch: *Scheduler, slot: *Slot) bool {
-    const cfg = slot.model.config orelse return false;
-    if (cfg.longCtxGated()) return false;
-    if (slot.model.transformer == null) return false;
-    const numbers_fn = scheduler_mod.prefill_admission_numbers orelse return false;
-    // A prefill hosting a nested admission holds memory but is in no list: it is company too.
-    const live = liveDecodingCount(sch) + @intFromBool(sch.boundary_outer != null);
-    if (live == 0) sch.promise_ledger = .{};
-    const bill = numbers_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, slot.enable_mtp);
-    var active_now: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active_now);
-    const fits = admissionFits(bill[0], bill[1], sch.promise_ledger.outstanding(active_now), sch.gen_reserve_bytes, live);
-    if (!holdsForMemory(fits, live > 0 or sch.gen_reserve_bytes > 0)) {
-        if (slot.memory_promised == 0) {
-            slot.memory_promised = bill[0];
-            sch.promise_ledger.admit(bill[0], active_now);
+const steps = @import("steps.zig");
+
+/// Before a decode tick, for every slot whose next step grows a buffer (priced and unpriced models alike): the grow's
+/// claim (`steps.planSlotGrow`, from the buffers' own shapes, or the plugin's price or recorded bytes per token for the
+/// memory it keeps itself) goes to the reserve (`reserve_live.growOrWait`). A grow that fits joins the slot's record
+/// and is made outside the step's graph, one layer at a time, in the slot's keep account (`steps.growSlot`). One that
+/// does not waits in the grow queue, ahead of all new work (D15), and the slot sits the tick out. A grow the reserve
+/// refused (no record will end on its own) ends its reply with `finish_reason` `length`. Returns the slots that decode
+/// this tick, in `out` (at least `active.len` long: no slot is left ungated).
+pub fn gateDecodeGrows(sch: *Scheduler, active: []*Slot, out: []*Slot) []*Slot {
+    std.debug.assert(out.len >= active.len);
+    // A scheduler without a reserve (a unit test's) checks nothing.
+    if (reserve_live.of(sch) == null) {
+        @memcpy(out[0..active.len], active);
+        return out[0..active.len];
+    }
+    var n: usize = 0;
+    for (active) |slot| {
+        // The recorder is read only when a plugin that keeps its own unpriced state passes its claimed rows.
+        const t_obs = @import("prof.zig").start();
+        const keep_held: u64 = if (steps.observedClaimDue(slot)) steps.keepHeldNow(sch, slot) else 0;
+        @import("prof.zig").stop(.observed, t_obs);
+        const sg = steps.planSlotGrow(slot, keep_held) orelse {
+            out[n] = slot;
+            n += 1;
+            continue;
+        };
+        switch (reserve_live.growOrWait(sch, &slot.rec, sg.grow)) {
+            .grow => {},
+            .waiting => {
+                if (!slot.memory_hold_logged) {
+                    slot.memory_hold_logged = true;
+                    log.info("[admission] decode grow waits: {d} MB to grow to {d} rows does not fit beside the other records; waiting in the grow queue\n", .{ sg.grow.bytes >> 20, sg.grow.cap });
+                }
+                continue;
+            },
+            .refused => {
+                log.info("[admission] decode grow refused: no other request can free memory; ending the reply at {d} tokens (finish_reason length)\n", .{slot.completion_tokens});
+                finishSlot(sch, slot, "length");
+                continue;
+            },
         }
-        return false;
+        slot.memory_hold_logged = false;
+        var active_now: usize = 0;
+        _ = mlx.mlx_get_active_memory(&active_now);
+        const grown = steps.growSlot(sch, slot, sg);
+        reserve_live.grew(sch, &slot.rec, sg.grow);
+        grown catch |e| {
+            slot.markError(@errorName(e));
+            continue;
+        };
+        if (slot.model.config) |cfg| if (cfg.pricesRequest()) held_mod.logHeld(slot, .grow, active_now, 0, reserve_live.aloneRoom(sch) orelse std.math.maxInt(u64));
+        out[n] = slot;
+        n += 1;
     }
-    if (!slot.memory_hold_logged) {
-        slot.memory_hold_logged = true;
-        log.info("[admission] held: {d} tokens do not fit beside {d} live request(s) and {d} MB of media job; waiting for one to finish\n", .{ slot.full_prompt.len, live, sch.gen_reserve_bytes >> 20 });
-    }
-    return true;
-}
-
-pub fn releasePromise(sch: *Scheduler, slot: *Slot) void {
-    sch.promise_ledger.release(slot.memory_promised);
-    slot.memory_promised = 0;
+    return out[0..n];
 }
 
 /// One pending-drain candidate (or live decoding slot), reduced to what

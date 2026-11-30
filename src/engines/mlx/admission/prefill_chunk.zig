@@ -45,8 +45,11 @@ const kvBytesPerTokenAtBits = @import("bills.zig").kvBytesPerTokenAtBits;
 const WarmPrefix = @import("bills.zig").WarmPrefix;
 const prefillMemoryNeeded = @import("bills.zig").prefillMemoryNeeded;
 const dsv4PrefillMemoryNeeded = @import("../../../plugins/deepseek_v4/bill.zig").dsv4PrefillMemoryNeeded;
+const dsv4PrefillSplit = @import("../../../plugins/deepseek_v4/bill.zig").dsv4PrefillSplit;
+const sdk_prefill = @import("../../../sdk/bill/prefill.zig");
 const dsv41_mod = @import("../../../plugins/deepseek_v41/deepseek_v41.zig");
 const PREFILL_RUNTIME_FLOOR_BYTES = @import("bills.zig").PREFILL_RUNTIME_FLOOR_BYTES;
+const price_mod = @import("price.zig");
 
 /// DeepSeek-V4.1's prompt pass (`deepseek_v41.prefillBytes`) over the engine's config.
 pub fn dsv41PrefillMemoryNeeded(config: *const model_mod.ModelConfig, seq: u64, chunk: u64) u64 {
@@ -58,6 +61,7 @@ const prefillFfnWidth = @import("bills.zig").prefillFfnWidth;
 const statePerTokenBilled = @import("bills.zig").statePerTokenBilled;
 const reservedCacheTokens = @import("bills.zig").reservedCacheTokens;
 const sessionBytesPerToken = @import("bills.zig").sessionBytesPerToken;
+const contextBytes = @import("bills.zig").contextBytes;
 const glm5PrefillMemoryNeeded = @import("glm5_bill.zig").glm5PrefillMemoryNeeded;
 const prefillRequestTerms = @import("bills.zig").prefillRequestTerms;
 const AdmissionVerdict = @import("admit.zig").AdmissionVerdict;
@@ -134,7 +138,13 @@ pub fn resolvePrefillChunk(
     ctx_kv_bytes: u64,
     hot_cache_ask: u64,
 ) u32 {
-    const cap: u64 = prefillChunkCap(config, ceiling, active_mem, ctx_kv_bytes, hot_cache_ask);
+    // A priced plugin's widest rung under its ceiling (`prefillChunkMax`) whose price fits what the weights and the
+    // pinned context leave: no quarter-of-remaining cap (amendment A5 as corrected).
+    const cap: u64 = if (price_mod.priced(config)) (ceiling -| active_mem) -| ctx_kv_bytes else prefillChunkCap(config, ceiling, active_mem, ctx_kv_bytes, hot_cache_ask);
+    // The ceiling itself first, honoured exactly when its price fits (a ceiling between rungs, such as 3584, runs at
+    // 3584); the rungs below it after.
+    const top: u32 = if (price_mod.priced(config)) config.prefillChunkMax() else 0;
+    if (top > 0 and prefillTransientReserve(config, kv_bits, top) <= cap) return top;
     for (PREFILL_CHUNK_LADDER) |chunk| {
         if (chunk == generate_mod.WIDE_PREFILL_CHUNK and config.prefillScoreHeadDim() != 0) continue;
         if (config.prefillChunkMax() != 0 and chunk > config.prefillChunkMax()) continue;
@@ -182,7 +192,7 @@ pub fn sizerCtxKvBytes(config: *const model_mod.ModelConfig, kv_bits: u64) u64 {
     if (manualContext(config) == 0) return 0;
     // Runs inside `pinPrefillChunk`: before the pin, bill the widest rung.
     const chunk: u64 = if (config.pinned_prefill_chunk > 0) config.pinned_prefill_chunk else generate_mod.WIDE_PREFILL_CHUNK;
-    return sessionBytesPerToken(config, kv_bits) *| manualContext(config) +| slotFixedKvBytes(config, kv_bits, chunk);
+    return contextBytes(config, kv_bits, manualContext(config), chunk);
 }
 
 /// Freeze this model's prefill chunk at load, from live memory. Idempotent.
@@ -236,7 +246,8 @@ fn widthForRung(cfg: *const model_mod.ModelConfig, seq: u64, rung: u32) u32 {
 
 /// Everything the admission guard bills for one request at one prefill width, so the
 /// per-request chunk chooser prices a rung with the same function that admits it. `chunk` is
-/// the width the forward will run, already through `generate.effectivePrefillChunk`.
+/// the width the forward will run, already through `generate.effectivePrefillChunk`. A priced plugin's price total; an
+/// unpriced plugin's estimate (`unpricedEstimate`) at the 5/4 margin.
 pub fn prefillNeededAtChunk(
     config: *const model_mod.ModelConfig,
     seq: u64,
@@ -245,6 +256,71 @@ pub fn prefillNeededAtChunk(
     chunk: u64,
     warm: WarmPrefix,
 ) u64 {
+    // A priced plugin's request is its price. A streamed one's room was reserved at load (`plugin/driver.zig`).
+    if (price_mod.priced(config)) {
+        if (config.plugin.?.parsed.caps.streamed_weights) return 0;
+        return price_mod.requestPrice(config, price_mod.priceInputs(config, .{ .seq = seq, .max_tokens = max_tokens, .kv_bits = kv_bits, .chunk = chunk, .warm = warm })).total();
+    }
+    return unpricedEstimate(config, seq, max_tokens, kv_bits, chunk, warm).reserved();
+}
+
+/// An unpriced plugin's estimate of one request, bare (no margin inside), in the reserve's classes: what the slot keeps
+/// from its prompt on (`persistent`: its KV and state at the prompt's rows, its reservation, checkpoints, fixed rings,
+/// the drafter's context), what one prompt forward holds beside it while the prompt runs (`prompt`: the working set at
+/// the widest forward the chunk loop runs, the floor; it ends at decode start), and the copy a verify's KV snapshot
+/// makes on a spec path that takes one (`decode`). The one estimator of an unpriced request: the connection thread's
+/// guard, the context sizer and the inference thread's one check all read it.
+pub const Estimate = struct {
+    persistent: u64 = 0,
+    prompt: u64 = 0,
+    decode: u64 = 0,
+    /// Exact layout bytes of engine buffers the slot keeps (the drafter's context): no margin.
+    persistent_exact: u64 = 0,
+    /// Exact layout bytes of an engine buffer the prompt's forward builds (qwen4_exp's QSA mask): no margin; it ends
+    /// with the prompt class.
+    prompt_exact: u64 = 0,
+
+    /// The estimated bytes while the prompt runs: the kept part and the larger of the two working sets.
+    pub fn estimated(e: Estimate) u64 {
+        return e.persistent +| @max(e.prompt, e.decode);
+    }
+
+    /// Every byte while the prompt runs, bare.
+    pub fn bare(e: Estimate) u64 {
+        return e.estimated() +| e.persistent_exact +| e.prompt_exact;
+    }
+
+    /// What the estimate reserves: its estimated bytes at the 5/4 margin, its exact bytes bare.
+    pub fn reserved(e: Estimate) u64 {
+        return e.estimated() *| 5 / 4 +| e.persistent_exact +| e.prompt_exact;
+    }
+
+    /// The estimate as the reserve's terms: the prompt's exact bytes in the exact prompt class, bare.
+    pub fn terms(e: Estimate) @import("reserve.zig").Terms {
+        return .{ .persistent = e.persistent_exact, .estimate = e.persistent, .prompt = e.prompt, .prompt_exact = e.prompt_exact, .decode = e.decode };
+    }
+
+    /// Whether the estimate prices anything: an unpriced model whose shell names no attention heads has none.
+    pub fn empty(e: Estimate) bool {
+        return e.bare() == 0;
+    }
+};
+
+pub fn unpricedEstimate(
+    config: *const model_mod.ModelConfig,
+    seq: u64,
+    max_tokens: u32,
+    kv_bits: u64,
+    chunk: u64,
+    warm: WarmPrefix,
+) Estimate {
+    // A streamed bank's slot rows are filled at the load beside the prompt working set it reserves (DeepSeek-V4.1's
+    // `bill.streamBudget`); a longer prompt is the plugin's refusal by name.
+    if (config.plugin) |b| if (b.parsed.caps.streamed_weights) return .{};
+    const kv_per_tok = kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits);
+    // The working set is priced at the widest forward the chunk loop runs (a chunk that absorbs the tail).
+    const run: u64 = @import("../generate/prefill_chunk.zig").widestForward(chunk, seq, adaptivePrefillChunkEnabled(config));
+    const verify: u64 = if (warm.verify_snapshot) seq *| kv_per_tok +| seq *| statePerTokenBilled(config) else 0;
     // deepseek_v4 gets its own estimator: it sub-chunks prefill internally and its state is module-owned f32.
     const is_dsv4: bool = std.mem.eql(u8, config.model_type, "deepseek_v4") and config.dsv4_n_compress_ratios > 0;
     const heads: u64 = config.num_attention_heads;
@@ -253,16 +329,34 @@ pub fn prefillNeededAtChunk(
     const hdim: u64 = config.head_dim;
     const hidden: u64 = config.hidden_size;
     const ffn: u64 = prefillFfnWidth(config);
-    if (is_dsv4) return dsv4PrefillMemoryNeeded(seq, layers, kv_heads * hdim, hidden, ffn, dsv4_mod.prefillSub(), config.prefillAttnKeys(seq));
-    // A streamed bank's slot rows are filled at the load beside the prompt working set it reserves (DeepSeek-V4.1's
-    // `bill.streamBudget`); a longer prompt is the plugin's refusal by name.
-    if (config.plugin) |b| if (b.parsed.caps.streamed_weights) return 0;
-    if (config.isDsv41()) return dsv41PrefillMemoryNeeded(config, seq, chunk);
+    if (is_dsv4) {
+        const sp = dsv4PrefillSplit(seq, layers, kv_heads * hdim, hidden, ffn, dsv4_mod.prefillSub(), config.prefillAttnKeys(seq));
+        return .{ .persistent = sp.persistent, .prompt = sp.prompt };
+    }
+    if (config.isDsv41()) {
+        const sp = dsv41_mod.prefillSplit(config, config.kvBytesPerToken(), seq, run, PREFILL_RUNTIME_FLOOR_BYTES);
+        return .{ .persistent = sp.persistent, .prompt = sp.prompt };
+    }
     const drafter: u64 = (seq +| @min(@as(u64, max_tokens), transformer_mod.KVCache.RESERVE_GEN_HEADROOM)) *| config.drafter_ctx_bytes_per_token;
-    if (config.isGlm5()) return glm5PrefillMemoryNeeded(config, seq, max_tokens, kv_bits, chunk, warm) +| drafter;
-    return prefillMemoryNeeded(seq, heads, kv_heads, config.kvBytesPerToken(), hdim, config.prefillScoreHeadDim(), hidden, ffn, kv_bits, chunk, config.prefillAttnKeys(seq), prefillStreamBytesPerToken(config), prefillDequantWeightBytes(config), prefillRequestTerms(config, seq, max_tokens, kv_bits, chunk, warm)) +
-        qsaMaskBytes(config, @min(chunk, @max(seq, 1)), seq) +
-        drafter;
+    if (config.isGlm5()) {
+        // GLM-5's estimate carries its margin inside: bare, its KV at the prompt's rows is the kept part.
+        const total = glm5PrefillMemoryNeeded(config, seq, max_tokens, kv_bits, run, warm) / 5 * 4;
+        const kept = @min(total, seq *| kv_per_tok);
+        return .{ .persistent = kept, .persistent_exact = drafter, .prompt = total - kept, .decode = verify };
+    }
+    const sp = sdk_prefill.prefillMemorySplit(seq, heads, kv_heads, config.kvBytesPerToken(), hdim, config.prefillScoreHeadDim(), hidden, ffn, kv_bits, run, config.prefillAttnKeys(seq), prefillStreamBytesPerToken(config), prefillDequantWeightBytes(config), prefillRequestTerms(config, seq, max_tokens, kv_bits, chunk, warm));
+    return .{ .persistent = sp.persistent, .persistent_exact = drafter, .prompt = sp.prompt, .prompt_exact = qsaMaskBytes(config, run, seq), .decode = verify };
+}
+
+/// D18: an unpriced model whose estimate is empty (no bytes a token: no KV, no state, no drafter context, and no
+/// fixed bytes a slot) would reserve nothing for what its requests keep, so its requests are refused by name. Having no
+/// attention heads is not enough: a recurrent or speech model keeps state. Priced and streamed models price through
+/// their own paths.
+pub fn unpricedEstimateEmpty(config: *const model_mod.ModelConfig) bool {
+    if (config.pricesRequest()) return false;
+    if (config.plugin) |b| if (b.parsed.caps.streamed_weights) return false;
+    const per_token = sessionBytesPerToken(config, 16) +| config.drafter_ctx_bytes_per_token;
+    return per_token == 0 and slotFixedKvBytes(config, 16, 1024) == 0;
 }
 
 /// Headroom a rung must clear beyond its own bill when the long-context gate is what widened
@@ -296,17 +390,22 @@ pub fn chooseRequestPrefillChunk(
 ) u32 {
     // The arch gate first: an ungated arch's answer is the load-time pin, as before.
     if (!perRequestPrefillChunkEnabled(config)) return load_time_pin;
-    if (chunk_override > 0) return chunk_override;
+    // A priced plugin's widths stay under its ceiling (`prefillChunkMax`, amendment A5 as corrected).
+    const priced = price_mod.priced(config);
+    if (chunk_override > 0) return if (priced) @intCast(config.cappedPrefillChunk(chunk_override)) else chunk_override;
     for (PREFILL_CHUNK_LADDER) |rung| {
-        const width: u64 = rungWidth(config, seq, rung, config.longCtxGated());
+        const raw: u64 = rungWidth(config, seq, rung, config.longCtxGated());
+        const width: u64 = if (priced) config.cappedPrefillChunk(raw) else raw;
         const bill = prefillNeededAtChunk(config, seq, max_tokens, kv_bits, width, warm);
-        const needed = if (width > rungWidth(config, seq, rung, false))
+        // The margin corrects the generic estimate's under-bill of a wide rung; a price needs none.
+        const needed = if (!price_mod.priced(config) and width > rungWidth(config, seq, rung, false))
             bill *| (100 + PREFILL_WIDE_RUNG_MARGIN_PCT) / 100
         else
             bill;
         if (needed <= available) return @intCast(width);
     }
-    return @intCast(rungWidth(config, seq, PREFILL_CHUNK_LADDER[PREFILL_CHUNK_LADDER.len - 1], config.longCtxGated()));
+    const last: u64 = rungWidth(config, seq, PREFILL_CHUNK_LADDER[PREFILL_CHUNK_LADDER.len - 1], config.longCtxGated());
+    return @intCast(if (priced) config.cappedPrefillChunk(last) else last);
 }
 
 /// The width one ladder rung forwards at. `long_ctx_gated = false` asks what the rung would be
@@ -327,8 +426,8 @@ fn rungWidth(config: *const model_mod.ModelConfig, seq: u64, rung: u32, long_ctx
     );
 }
 
-/// Impure wrapper the scheduler reaches through `prefill_request_chunk`, mirroring
-/// `prefillFitsNow`'s inputs. Reads live memory, so it must run after the eviction pass.
+/// Impure wrapper the scheduler reaches through `prefill_request_chunk`, after the restore. Reads live memory to narrow
+/// the width; the prefill never runs it wider than the slot's record priced.
 pub fn requestPrefillChunkNow(
     config: *const model_mod.ModelConfig,
     prompt_len: usize,
@@ -337,7 +436,7 @@ pub fn requestPrefillChunkNow(
     warm_matched: u64,
     warm_capacity: u64,
     warm_will_donate: bool,
-    enable_mtp: bool,
+    spec: @import("bills.zig").Spec,
 ) u32 {
     const pin: u32 = config.pinned_prefill_chunk;
     const explicit: u32 = explicitPrefillChunk();
@@ -349,12 +448,14 @@ pub fn requestPrefillChunkNow(
     var active_mem: usize = 0;
     _ = mlx.mlx_get_active_memory(&active_mem);
     const available: u64 = currentGpuMemoryCeiling(config, active_mem) -| active_mem;
-    const warm = WarmPrefix{ .matched_tokens = warm_matched, .capacity_tokens = warm_capacity, .will_donate = warm_will_donate, .mtp_on = enable_mtp };
+    const warm = WarmPrefix{ .matched_tokens = warm_matched, .capacity_tokens = warm_capacity, .will_donate = warm_will_donate, .mtp_on = spec.mtp, .verify_snapshot = spec.verify_snapshot };
     const chosen = chooseRequestPrefillChunk(config, seq, max_tokens, kv_bits, available, pin, 0, warm);
     if (chosen != pin) {
         const width: u64 = chosen;
-        const terms = prefillRequestTerms(config, seq, max_tokens, kv_bits, width, warm);
-        const kv_bytes: u64 = seq *| kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) +| terms.reserved_kv_bytes;
+        const kv_bytes: u64 = if (price_mod.priced(config))
+            price_mod.requestPrice(config, price_mod.priceInputs(config, .{ .seq = seq, .max_tokens = max_tokens, .kv_bits = kv_bits, .chunk = width, .warm = warm })).kv
+        else
+            seq *| kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) +| prefillRequestTerms(config, seq, max_tokens, kv_bits, width, warm).reserved_kv_bytes;
         log.debug("[prefill] chunk {d} for this request (reserve {d} MB beside KV {d} MB)\n", .{ width, prefillTransientReserve(config, kv_bits, width) >> 20, kv_bytes >> 20 });
     }
     return chosen;
@@ -385,6 +486,7 @@ pub fn prefillChunkCost(
     width: u64,
     kv_len: u64,
 ) u64 {
+    if (price_mod.priced(config)) return price_mod.chunkCost(config, kv_bits, width, kv_len);
     const per_tok: u64 = kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) +|
         statePerTokenBilled(config);
     return prefillTransientReserveAtKv(config, kv_bits, width, kv_len) +| (width *| per_tok);
@@ -494,8 +596,11 @@ pub fn adaptivePrefillWidthNow(
 ) u32 {
     if (!adaptivePrefillChunkEnabled(config)) return current;
     const headroom = prefillHeadroomNow(config, staged_host);
+    // A priced plugin widens under its ceiling (`prefillChunkMax`, amendment A5 as corrected).
+    const ceiling: u32 = if (price_mod.priced(config)) config.prefillChunkMax() else 0;
+    const limit: u32 = if (ceiling > 0) @min(cap, ceiling) else cap;
     // `pos` is the live KV this chunk will attend to (see `prefillTransientReserveAtKv`).
-    const next = adaptivePrefillWidth(config, kv_bits, pos, headroom, current, cap, st);
+    const next = adaptivePrefillWidth(config, kv_bits, pos, headroom, current, limit, st);
     if (next != current) {
         // Quote the number it compared: `prefillChunkCost` at this KV.
         log.info("[prefill] width {d} -> {d} at pos {d} (headroom {d} MB, cost {d} MB)\n", .{
@@ -1192,11 +1297,10 @@ test "admission tries the ladder DOWN before refusing: a prompt that fits only a
     try t.expect(prefillNeededAtChunk(&cfg, seq, 2048, kv_bits, forced, .{}) > available);
 }
 
-test "the post-eviction re-ask never exceeds what live memory affords, and never runs on an arch that has no per-request width" {
+test "the width chooser never exceeds what memory affords, and never runs on an arch that has no per-request width" {
     const qsa_fused_off = qsaScoreFusedOffGuard();
     defer qsa_fused_off.deinit();
-    // The composition the scheduler runs: the chooser is asked before and after the eviction
-    // pass, and the second reading (live memory) runs.
+    // The chooser at two readings of memory: the wider rung only where the room affords it.
     const t = std.testing;
     const cfg = qwen4RequestTestConfig();
     const kv_bits: u64 = 8;
@@ -1208,16 +1312,10 @@ test "the post-eviction re-ask never exceeds what live memory affords, and never
     const admitted = chooseRequestPrefillChunk(&cfg, seq, 2048, kv_bits, 0, pin, 0, .{});
     try t.expectEqual(floor_width, admitted);
 
-    // Post-eviction, with the cache's bytes returned: a wider rung fits.
+    // With the cache's bytes returned: a wider rung fits.
     const roomy: u64 = prefillNeededAtChunk(&cfg, seq, 2048, kv_bits, widthForRung(&cfg, seq, 4096), .{});
     const reasked = chooseRequestPrefillChunk(&cfg, seq, 2048, kv_bits, roomy, pin, 0, .{});
     try t.expect(reasked > admitted);
-    try t.expectEqual(reasked, scheduler_mod.postEvictionPrefillChunk(admitted, reasked).width);
-
-    try t.expectEqual(admitted, scheduler_mod.postEvictionPrefillChunk(0, admitted).width);
-
-    // The reverse reading (memory moved between the asks) runs at the floor.
-    try t.expectEqual(admitted, scheduler_mod.postEvictionPrefillChunk(reasked, admitted).width);
 
     // A non-qwen4 arch is untouched end to end.
     var other = qwen4RequestTestConfig();
@@ -1227,13 +1325,13 @@ test "the post-eviction re-ask never exceeds what live memory affords, and never
     const other_post = chooseRequestPrefillChunk(&other, seq, 2048, kv_bits, roomy, pin, 0, .{});
     try t.expectEqual(pin, other_pre);
     try t.expectEqual(pin, other_post);
-    try t.expectEqual(pin, scheduler_mod.postEvictionPrefillChunk(other_pre, other_post).width);
 
     per_request_chunk_override = false;
     defer per_request_chunk_override = null;
     const off_pre = chooseRequestPrefillChunk(&cfg, seq, 2048, kv_bits, 0, pin, 0, .{});
     const off_post = chooseRequestPrefillChunk(&cfg, seq, 2048, kv_bits, roomy, pin, 0, .{});
-    try t.expectEqual(pin, scheduler_mod.postEvictionPrefillChunk(off_pre, off_post).width);
+    try t.expectEqual(pin, off_pre);
+    try t.expectEqual(pin, off_post);
 }
 
 test "admissionLogLevel: free on the first request after a load and at the edge, quiet in the middle" {

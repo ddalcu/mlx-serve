@@ -9,10 +9,16 @@ const KVQuantConfig = kv_quant.KVQuantConfig;
 const log = @import("../util/log.zig");
 const materializedOwnedCopy = @import("../../mlx/array.zig").materializedOwnedCopy;
 const DenseKVView = @import("../blocks/attention/kv_view.zig").DenseKVView;
+const mlxAllocBytes = @import("../bill/alloc.zig").mlxAllocBytes;
 
 pub fn arrayBytes(arr: mlx.mlx_array) u64 {
     if (arr.ctx == null) return 0;
     return @as(u64, mlx.mlx_array_size(arr)) * @as(u64, mlx.mlx_array_itemsize(arr));
+}
+
+/// What MLX counts for the buffer `arr` holds: its bytes at MLX's allocation size.
+pub fn bufferBytes(arr: mlx.mlx_array) u64 {
+    return mlxAllocBytes(arrayBytes(arr));
 }
 
 // ── KV Cache (standard attention) ──
@@ -152,7 +158,7 @@ pub const KVCache = struct {
         for (self.entries) |e| {
             if (!e.initialized or e.shared_view) continue;
             inline for (.{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases }) |arr| {
-                total += arrayBytes(arr);
+                total += bufferBytes(arr);
             }
         }
         return total;
@@ -195,6 +201,8 @@ pub const KVCache = struct {
     /// Replace cache state with `snap`. Frees current entries' arrays first;
     /// re-binds via refcount-share from snapshot. After restore, the next
     /// `update()` will recreate `*_view` fields from the restored buffers.
+    /// A rollback to the slot's own snapshot (PLD, the drafter, the MTP round) leaves the buffers the slot's; only the
+    /// hot cache's restore marks them shared with its entry (`markShared`).
     pub fn restore(self: *KVCache, snap: *const KVCacheSnapshot) !void {
         std.debug.assert(self.entries.len == snap.entries.len);
         for (self.entries, snap.entries) |*dst, src| {
@@ -214,8 +222,6 @@ pub const KVCache = struct {
                     try mlx.check(mlx.mlx_array_set(&dst.values_scales, src.values_scales));
                     try mlx.check(mlx.mlx_array_set(&dst.values_biases, src.values_biases));
                 }
-                dst.shared_view = true;
-                dst.shared_rows = src.offset - src.base;
             }
         }
         self.step = snap.step;
@@ -298,6 +304,26 @@ pub const KVCache = struct {
         }
     }
 
+    /// The hot cache's RAM restore, its one site: the restored buffers are its entry's until the first write copies
+    /// them (`shared_view`), so they are not the slot's held bytes.
+    pub fn markShared(self: *KVCache) void {
+        for (self.entries) |*e| if (e.initialized) {
+            e.shared_view = true;
+            e.shared_rows = e.offset - e.base;
+        };
+    }
+
+    /// The bytes this cache's buffers hold for the slot: its own buffers, and the shared ones too when the slot took
+    /// their entry by checkout (`shared_too`).
+    pub fn ownedBytes(self: *const KVCache, shared_too: bool) u64 {
+        var total: u64 = 0;
+        for (self.entries) |*e| {
+            if (!e.initialized or (e.shared_view and !shared_too)) continue;
+            total += entryBytes(e);
+        }
+        return total;
+    }
+
     const chunk_step = 256;
 
     /// Cap on the slack a single growth event adds, in tokens. Keeps the
@@ -332,6 +358,11 @@ pub const KVCache = struct {
     pub fn reservedTokens(seq: u64, max_tokens: u64, chunk: u64, ctx: u64) u64 {
         // Short prompts keep the proportional policy: reserving costs them `max_tokens` of KV they may never use.
         if (seq < RESERVE_MIN_TOKENS) return 0;
+        return reservedTokensAll(seq, max_tokens, chunk, ctx);
+    }
+
+    /// `reservedTokens` at every prompt length: what a priced model's request reserves (`admission/price.zig`).
+    pub fn reservedTokensAll(seq: u64, max_tokens: u64, chunk: u64, ctx: u64) u64 {
         // An omitted `max_tokens` is maxInt(u32)/4 (~26 TB of KV), so bound by the context AND
         // by the generation headroom: reserving `ctx - prompt` billed 13 GB at 383k on a
         // 1M-context qwen4_exp. `ctx == 0` = unknown, no clamp.
@@ -365,11 +396,139 @@ pub const KVCache = struct {
     /// The capacity a grow takes: the proportional policy, raised to the reservation when there is one, and held to
     /// `grow_limit` (`limitedCapacity`).
     pub fn nextCapacityReserved(self: *const KVCache, current_cap: usize, needed: usize) usize {
+        return capacityFor(self.reserve_tokens, self.grow_limit, current_cap, needed);
+    }
+
+    /// PURE: `nextCapacityReserved` for a cache that reserved `reserve_tokens` and holds every grow to `grow_limit`:
+    /// the one capacity rule, which a plugin that keeps its own KV buffers follows too (the kit exports it).
+    pub fn capacityFor(reserve_tokens: usize, grow_limit: usize, current_cap: usize, needed: usize) usize {
         const policy = nextCapacity(current_cap, needed);
-        if (self.reserve_tokens <= policy) return limitedCapacity(policy, needed, self.grow_limit);
+        if (reserve_tokens <= policy) return limitedCapacity(policy, needed, grow_limit);
         // Round the reservation the same way the policy rounds.
-        const n_chunks = (self.reserve_tokens + chunk_step - 1) / chunk_step;
-        return limitedCapacity(n_chunks * chunk_step, needed, self.grow_limit);
+        const n_chunks = (reserve_tokens + chunk_step - 1) / chunk_step;
+        return limitedCapacity(n_chunks * chunk_step, needed, grow_limit);
+    }
+
+    /// PURE: the rows of a store that grows in whole blocks (`store_block_rows`) with `store_block_slack` rows of headroom
+    /// past its `units` written rows: the count a plugin's block-grown store (indexed group keys) holds, which the
+    /// plugin's `Bill.ssm_checkpoint` prices by this same rule. Grown in its own step before the forward, never inside one.
+    pub fn blockStoreRows(units: u64) u64 {
+        return (units + store_block_slack + store_block_rows - 1) / store_block_rows * store_block_rows;
+    }
+
+    pub const store_block_rows: u64 = 1024;
+    pub const store_block_slack: u64 = 512;
+
+    /// The full-attention buffers' capacity in rows (the fewest across layers), the rows written into them, and the
+    /// largest one layer's buffers hold: what a decode grow is priced from (`admission/price.zig` `growPrice`).
+    pub const FullFacts = struct { cap: usize = 0, used: usize = 0, layer_bytes: u64 = 0 };
+
+    pub fn fullFacts(self: *const KVCache) FullFacts {
+        var f: FullFacts = .{};
+        var fold = CapacityFold{};
+        for (self.entries) |*e| {
+            if (!e.initialized or e.keep > 0) continue;
+            fold.add(bufferCapacity(e.keys));
+            f.used = @max(f.used, e.offset - e.base);
+            f.layer_bytes = @max(f.layer_bytes, entryBytes(e));
+        }
+        f.cap = fold.result();
+        return f;
+    }
+
+    /// The bytes this cache's own buffers hold, full-attention layers and sliding rings apart (`[held]`).
+    pub fn heldBytes(self: *const KVCache) struct { full: u64, ring: u64 } {
+        var full: u64 = 0;
+        var ring: u64 = 0;
+        for (self.entries) |*e| {
+            if (!e.initialized or e.shared_view) continue;
+            if (e.keep > 0) ring += entryBytes(e) else full += entryBytes(e);
+        }
+        return .{ .full = full, .ring = ring };
+    }
+
+    fn entryBytes(e: *const KVCacheEntry) u64 {
+        var total: u64 = 0;
+        inline for (.{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases }) |arr| total += bufferBytes(arr);
+        return total;
+    }
+
+    /// What `growAhead(rows)` would allocate, from the buffers' own shapes at MLX's allocation size: the new buffers of
+    /// every layer that grows (full-attention layers and sliding rings alike), the old buffers they replace, and the
+    /// largest one old layer, which stands beside its new buffers until that layer evaluates. Allocation-free.
+    pub const GrowPlan = struct {
+        layers: usize = 0,
+        new_bytes: u64 = 0,
+        old_bytes: u64 = 0,
+        largest_old: u64 = 0,
+        /// The largest capacity a grown full-attention layer takes (0 when only rings grow).
+        cap: usize = 0,
+
+        /// The bytes the grown layers hold past the old ones once the grow is done.
+        pub fn delta(p: GrowPlan) u64 {
+            return p.new_bytes -| p.old_bytes;
+        }
+
+        pub fn plus(a: GrowPlan, b: GrowPlan) GrowPlan {
+            return .{ .layers = a.layers + b.layers, .new_bytes = a.new_bytes +| b.new_bytes, .old_bytes = a.old_bytes +| b.old_bytes, .largest_old = @max(a.largest_old, b.largest_old), .cap = @max(a.cap, b.cap) };
+        }
+    };
+
+    pub fn growPlan(self: *const KVCache, rows: usize) GrowPlan {
+        var p: GrowPlan = .{};
+        for (self.entries) |*e| {
+            if (!e.initialized) continue;
+            const g = self.planGrow(e, rows) orelse continue;
+            const old = entryBytes(e);
+            var new: u64 = 0;
+            inline for (.{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases }) |arr| {
+                if (arr.ctx != null) {
+                    const sh = mlx.getShape(arr);
+                    if (sh.len == 4) {
+                        const elems: u64 = @as(u64, @intCast(sh[0])) * @as(u64, @intCast(sh[1])) * @as(u64, @intCast(g.cap)) * @as(u64, @intCast(sh[3]));
+                        new +|= mlxAllocBytes(elems *| mlx.mlx_array_itemsize(arr));
+                    }
+                }
+            }
+            p.layers += 1;
+            p.new_bytes +|= new;
+            p.old_bytes +|= old;
+            p.largest_old = @max(p.largest_old, old);
+            if (e.keep == 0) p.cap = @max(p.cap, @as(usize, @intCast(g.cap)));
+        }
+        return p;
+    }
+
+    /// Grows, one buffer at a time, every buffer the next write of `rows` rows would grow, and evaluates each new
+    /// buffer before the next is made: at most one layer's old bytes then stand beside the new buffers (the one being
+    /// copied, and the one before it whose release still trails its eval), where a grow inside a decode graph keeps
+    /// every layer's old buffer until the graph evaluates. Returns the layers grown.
+    pub fn growAhead(self: *KVCache, rows: usize, s: mlx.mlx_stream) !usize {
+        var grown: usize = 0;
+        for (self.entries) |*e| {
+            if (!e.initialized) continue;
+            const g = self.planGrow(e, rows) orelse continue;
+            // The views reference the old buffers; the next `update` rebuilds them.
+            inline for (.{ &e.key_view, &e.value_view, &e.key_scales_view, &e.key_biases_view, &e.value_scales_view, &e.value_biases_view }) |v| {
+                _ = mlx.mlx_array_free(v.*);
+                v.* = mlx.mlx_array_new();
+            }
+            const bufs = [_]*mlx.mlx_array{ &e.keys, &e.values, &e.keys_scales, &e.keys_biases, &e.values_scales, &e.values_biases };
+            const n: usize = if (self.config.scheme == .off) 2 else 6;
+            // Each buffer evaluated before the next is made. An old buffer is freed when its copy's command buffer
+            // completes, which can trail the eval's return: a layer evaluated at once left its old pair held while the
+            // next layer's pair was made (measured: one buffer past one layer's old bytes).
+            for (bufs[0..n]) |buf| {
+                const sh = mlx.getShape(buf.*);
+                try growQuantBuf(s, buf, g, sh[0], sh[1], sh[3], mlx.mlx_array_dtype(buf.*));
+                try mlx.check(mlx.mlx_array_eval(buf.*));
+            }
+            kv_cap_buf_grows += 1;
+            e.base += g.drop;
+            e.shared_view = false;
+            grown += 1;
+        }
+        return grown;
     }
 
     /// PURE: a grow's capacity `want` held to `limit` rounded up to a chunk (0: no limit); a write past the limit

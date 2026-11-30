@@ -204,12 +204,19 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, reason: []const u8) void {
         log.err("[scheduler] finish suppressed: the last forward failed ({s}) but produced a \"{s}\" — failing this request rather than answering 200 with what Metal never wrote\n", .{ name, reason });
     }
     if (slot.completion_tokens <= 2 and !slot.warm) logShortGen(slot, reason);
+    // A slot that ends between a forward and its sweep (inside a decode tick) is swept first: what its last step
+    // allocated moves from the step account to its keep account before the commit hands any of it on.
+    @import("admission/steps.zig").sweep(sch, slot);
     commitSlotIfApplicable(sch, slot);
+    // The slot's classes stop counting and its queued grow goes; the cleanup drain releases the record.
+    @import("admission/reserve_live.zig").finish(sch, slot, false);
     releasePluginSlot(slot);
     publishHotCacheResidency(sch);
     // Restore by move: a slot that ended without committing still holds its checkout, and
     // the record now describes bytes that die with `slot.cache`. Above every early return.
-    if (slot.prefix_cache) |hc| hc.releaseCheckout(@intFromPtr(slot), reason);
+    if (slot.prefix_cache) |hc| hc.releaseCheckout(@import("admission/entries.zig").slotKey(slot), reason);
+    // The prompt holds no entry for a restore any more (D8).
+    @import("admission/entries.zig").holdFor(sch, slot, .none);
     // SSD flush runs AFTER markFinished so the client never waits on the
     // chunk-append — but everything it needs must be captured BEFORE the
     // broadcast: the conn thread may complete()+free the slot immediately.

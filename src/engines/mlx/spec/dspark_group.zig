@@ -79,6 +79,9 @@ pub fn runDsparkGroups(sch: *Scheduler, slots: []*Slot) !void {
 }
 
 fn runGroupTick(sch: *Scheduler, group: []*Slot) !void {
+    // One model's group round, in that model's step account.
+    const step_scope = @import("../admission/steps.zig").enterStep(sch, group[0].model);
+    defer step_scope.leave();
     var inner_err: ?anyerror = null;
     runGroupTickInner(sch, group) catch |e| {
         inner_err = e;

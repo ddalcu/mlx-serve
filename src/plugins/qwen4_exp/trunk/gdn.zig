@@ -204,9 +204,20 @@ pub fn gatedDeltaNetProjected(
     // requires a non-empty weight) are cached on the Trunk — they
     // used to be rebuilt every layer every decode step.
     if (self.gdn_q_scale == null) {
+        // Model-level scalars built on the first forward: in the model's own account (`Host.model_scope`).
+        const ms = self.model_scope;
+        const token = if (ms) |m| m.enter() else 0;
+        defer if (ms) |m| m.leave(token);
         const inv_scale = 1.0 / @as(f32, @floatFromInt(cfg.linear_key_head_dim));
         self.gdn_q_scale = try scalarOf(inv_scale, mlx.mlx_array_dtype(qkv), self.s);
         self.gdn_k_scale = try scalarOf(@sqrt(inv_scale), mlx.mlx_array_dtype(qkv), self.s);
+        if (ms != null) {
+            const vec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(vec);
+            _ = mlx.mlx_vector_array_append_value(vec, self.gdn_q_scale.?);
+            _ = mlx.mlx_vector_array_append_value(vec, self.gdn_k_scale.?);
+            try mlx.check(mlx.mlx_async_eval(vec));
+        }
     }
     const inv_scale_sq = self.gdn_q_scale.?;
     const inv_sqrt_sc = self.gdn_k_scale.?;

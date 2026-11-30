@@ -13,12 +13,15 @@ comptime {
     @import("plugin_host_check.zig").reexports(@This());
 }
 
-/// The test process caps MLX's buffer pool as the server's `main` does; `build/test_runner.zig` calls it first.
+/// The test process caps MLX's buffer pool and latches MLX's errors as the server's `main` does;
+/// `build/test_runner.zig` calls it first. Without the latch, mlx-c's default handler prints a failed op to stdout (the
+/// runner's protocol channel, so the message is lost) and exits with 255, ending every test after it unnamed.
 export fn msv_test_process_init() void {
     // MLX v0.33 routes a large affine qmm to an int8 MMA path; the kernel contract's `replaced` baselines
     // are byte-equal to the fp NAX qmm, so pin MLX to the fp path for the whole test process.
     env.set(.MLX_ENABLE_INT8_QMM, "0");
     @import("mlx/state.zig").applyMlxCacheLimit();
+    mlx.installErrorHandler();
 }
 
 test {
@@ -30,6 +33,9 @@ test {
     _ = @import("host/media_jobs/plugin/flip_image_test.zig");
     _ = @import("plugins/gemma4/gelu_ple_test.zig");
     _ = @import("sdk/quant/gguf/claim_test.zig");
+    _ = @import("sdk/bill/alloc.zig");
+    _ = @import("sdk/bill/resident.zig");
+    _ = @import("sdk/bill/load.zig");
     _ = @import("sdk/vision/qwen_vision_test.zig");
     _ = @import("sdk/blocks/attention/batched_test.zig");
     _ = @import("sdk/blocks/attention/kv_quant_attn_test.zig");
@@ -127,6 +133,7 @@ test {
     _ = @import("plugins/deepseek_v41/streamed_test.zig");
     _ = @import("version.zig");
     _ = @import("mlx/ops.zig");
+    _ = @import("mlx/accounts_test.zig");
     _ = @import("mlx/kernels.zig");
     _ = @import("sdk/bases/bases.zig");
     _ = @import("engines/mlx/plugin/proof.zig");

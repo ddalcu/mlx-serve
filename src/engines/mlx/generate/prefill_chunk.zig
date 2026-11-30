@@ -181,6 +181,13 @@ pub fn effectivePrefillChunk(head_dim: u32, n_heads: u32, total_ctx: usize, slid
     return boundedPrefillChunk(base, head_dim, n_heads, total_ctx, sliding_band_arch, is_moe, long_ctx_gated);
 }
 
+/// The width a prompt of `total_ctx` keys forwards at for `cfg`, `pinned` the load pin or the request's chosen width
+/// (0 = none): the engine's rule (`effectivePrefillChunk`) under the model's ceiling (`cappedPrefillChunk`; a priced
+/// plugin's `Bill.prefill_chunk`, amendment A5 as corrected). The one decider the forward, admission and the price read.
+pub fn servedPrefillChunk(cfg: *const model_mod.ModelConfig, total_ctx: usize, pinned: usize) usize {
+    return cfg.cappedPrefillChunk(effectivePrefillChunk(cfg.prefillScoreHeadDim(), cfg.num_attention_heads, total_ctx, cfg.has_sliding_window, cfg.isMoe(), cfg.longCtxGated(), pinned));
+}
+
 /// A prefill width under the decode share's cap (0 = no cap).
 pub fn decodeShareCapped(width: usize, cap: usize) usize {
     return if (cap == 0) width else @min(width, cap);
@@ -215,6 +222,31 @@ pub fn tailMergeMax(default_chunk: usize) usize {
 /// flat constant everywhere else (chunk boundaries are not byte-stable).
 pub fn tailMergeMaxFor(default_chunk: usize, adaptive_width: bool) usize {
     return if (adaptive_width) tailMergeMax(default_chunk) else TAIL_MERGE_MAX;
+}
+
+/// The widest forward the chunk loop runs for a prompt of `seq` rows at width `chunk` (`nextChunkEnd`, without
+/// checkpoint cuts, which only shorten a chunk): one forward of the whole prompt when it fits the width; else chunks of
+/// the width until the rows left past one more chunk are fewer than `tailMergeMaxFor`, and then one forward of the rows
+/// left, which absorbs that tail (up to the width plus the tail less one). A prompt's working set is priced at it.
+pub fn widestForward(chunk: u64, seq: u64, adaptive_width: bool) u64 {
+    const c: u64 = @max(chunk, 1);
+    if (seq <= c) return @max(seq, 1);
+    const tail: u64 = tailMergeMaxFor(@intCast(@min(c, std.math.maxInt(usize))), adaptive_width);
+    // The plain chunks before the last forward: the first j with `seq - (j + 1) * c < tail`.
+    const past = seq - c;
+    const j: u64 = if (past < tail) 0 else (past - tail) / c + 1;
+    const last = seq - j * c;
+    return if (j == 0) last else @max(c, last);
+}
+
+test "widestForward: the last forward absorbs a tail shorter than the merge bound; a longer one runs on its own" {
+    try std.testing.expectEqual(@as(u64, 1023), widestForward(512, 1023, false));
+    try std.testing.expectEqual(@as(u64, 588), widestForward(512, 1100, false));
+    try std.testing.expectEqual(@as(u64, 512), widestForward(512, 2048, false));
+    try std.testing.expectEqual(@as(u64, 300), widestForward(512, 300, false));
+    // Under the adaptive width the bound is an eighth of the width.
+    try std.testing.expectEqual(@as(u64, 512), widestForward(512, 600, true));
+    try std.testing.expectEqual(@as(u64, 560), widestForward(512, 560, true));
 }
 
 pub fn nextChunkEnd(
@@ -421,7 +453,8 @@ pub const ChunkPool = struct {
 /// Tokens of KV capacity this prefill reserves up front (#353). A multi-chunk prompt reserves
 /// itself plus one chunk of slack on every arch, since each chunk-by-chunk grow copies the whole
 /// cache; generation headroom is pre-bought only under `longCtxGated`. A request whose bill reserves it
-/// (`glm5_bill.reservesRequest`) reserves it all, so its decode never grows.
+/// (`glm5_bill.reservesRequest`) reserves it all, so its decode never grows; a priced model's every request reserves
+/// its prompt, a bounded reply headroom and one chunk.
 pub fn reservedPrefillTokens(
     config: *const model_mod.ModelConfig,
     seq: u64,
@@ -429,6 +462,8 @@ pub fn reservedPrefillTokens(
     chunk: u64,
 ) u64 {
     if (glm5_bill.reservesRequest(config)) return wholeRequestTokens(seq, max_tokens, getEffectiveContextLength(config));
+    // A priced model's request reserves the rows its price counts (`admission/price.zig` `reservedRows`).
+    if (config.pricesRequest()) return @import("../admission/price.zig").reservedRows(seq, max_tokens, @min(chunk, @max(seq, 1)), getEffectiveContextLength(config));
     const prompt = if (seq > chunk) seq +| chunk else 0;
     if (!config.longCtxGated()) return prompt;
     return @max(prompt, transformer_mod.KVCache.reservedTokens(seq, max_tokens, chunk, config.max_position_embeddings));

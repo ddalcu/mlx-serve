@@ -9,9 +9,8 @@ const log = @import("../../sdk/util/log.zig");
 const io_util = @import("../../sdk/util/io_util.zig");
 const sleep_inhibit = @import("runtime/sleep_inhibit.zig");
 const testing = std.testing;
+const mlx_ffi = @import("../../mlx/ffi.zig");
 
-const slotHoldsForMemory = @import("admission/pending.zig").slotHoldsForMemory;
-const releasePromise = @import("admission/pending.zig").releasePromise;
 const AdmitCand = @import("admission/pending.zig").AdmitCand;
 const admitPendingTick = @import("admission/pending.zig").admitPendingTick;
 const slotExclusiveDecode = @import("batching/verdict.zig").slotExclusiveDecode;
@@ -33,12 +32,12 @@ const emptySlotCache = @import("prefill_interleave.zig").emptySlotCache;
 const slotUncachedTail = @import("prefill_interleave.zig").slotUncachedTail;
 const interleaveDecodeTick = @import("prefill_interleave.zig").interleaveDecodeTick;
 const Scheduler = @import("scheduler.zig").Scheduler;
-const promiseMaterialized = @import("scheduler/params.zig").promiseMaterialized;
 const Slot = @import("slot.zig").Slot;
 const publishFirstToken = @import("spec/wiring.zig").publishFirstToken;
 const hasWorkPendingLocked = @import("runtime/loop.zig").hasWorkPendingLocked;
 const warm_requests = @import("warm_requests.zig");
 const drainSideQueues = @import("runtime/loop.zig").drainSideQueues;
+const reserve_live = @import("admission/reserve_live.zig");
 
 /// Caller holds queue_mu. Recheck arrivals under the lock before the short, wakeable retry wait.
 fn waitForDiskRetryLocked(sch: *Scheduler, ms: u32) void {
@@ -63,7 +62,11 @@ fn waitForWorkLocked(sch: *Scheduler) void {
             // A tip inside its quiet period is written later: look again once a second, or at the next request.
             .quiet => waitForDiskRetryLocked(sch, 1000),
             .progress => {},
-            .done => parkLocked(sch, wake_ms),
+            .done => {
+                parkLocked(sch, wake_ms);
+                // A parked claim is asked again by the next pass's grants once the tick passed.
+                if (@import("runtime/loop.zig").parkedTickMsLocked(sch) != null) break;
+            },
         }
     }
 }
@@ -73,6 +76,8 @@ fn parkLocked(sch: *Scheduler, wake_ms: ?u32) void {
     // No later tick runs while parked, so release here.
     sleep_inhibit.setActive(holdsSleepWhileParked(sch));
     if (wake_ms) |ms| return waitForDiskRetryLocked(sch, ms);
+    // Work parked in the reserve's queues waits on free RAM too: look again on the idle tick (R2).
+    if (@import("runtime/loop.zig").parkedTickMsLocked(sch)) |ms| return waitForDiskRetryLocked(sch, ms);
     sch.queue_cond.waitUncancelable(sch.io, &sch.queue_mu);
 }
 
@@ -87,7 +92,7 @@ pub const AdmitOutcome = enum {
     finished,
     /// Failed; the slot carries the error.
     errored,
-    /// Does not fit beside live requests yet: the caller puts it back in `pending`.
+    /// Waits in the reserve's new-work queue (nothing restored or allocated): the caller puts it back in `pending`.
     held,
     /// After the hot-cache restore the uncached tail is over the slot's boundary limit.
     tail_too_large,
@@ -96,10 +101,7 @@ pub const AdmitOutcome = enum {
 /// One admitted slot's cancelled check, memory hold, prefill (with the one QSA-gap retry), first-token
 /// publish and move into `decoding`. The caller holds the slot's `in_pass`.
 pub fn prefillAdmitted(sch: *Scheduler, slot: *Slot) AdmitOutcome {
-    const outcome = admitAndPrefill(sch, slot);
-    // Only a slot in `decoding` reaches the cull that releases its promise; a requeued one is billed again.
-    if (outcome != .decoding) releasePromise(sch, slot);
-    return outcome;
+    return admitAndPrefill(sch, slot);
 }
 
 fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
@@ -110,7 +112,10 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
         finishSlot(sch, slot, "cancelled");
         return .finished;
     }
-    if (slotHoldsForMemory(sch, slot)) return .held;
+    var active_before: usize = 0;
+    _ = mlx_ffi.mlx_get_active_memory(&active_before);
+    var peak_before: usize = 0;
+    _ = mlx_ffi.mlx_get_peak_memory(&peak_before);
     var prefill_sw = io_util.Stopwatch.init(sch.io);
     var qsa_gap_retried = false;
     prefill: while (true) {
@@ -121,8 +126,9 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
                 return .finished;
             }
             if (err == error.BoundaryTailTooLarge) return .tail_too_large;
+            if (err == error.HeldForMemory) return .held;
             if (err == error.QsaHistoryGap and !qsa_gap_retried) {
-                if (slot.prefix_cache) |hc| _ = prefix_cache_mod.HotPrefixCache.dropQsaGapEntry(hc);
+                if (slot.prefix_cache) |hc| _ = prefix_cache_mod.HotPrefixCache.dropQsaGapEntry(hc, slot.restored_entry, slot.restored_disk_id);
                 emptySlotCache(slot);
                 if (slot.legacy_gen) |*g| {
                     g.deinit(slot.allocator);
@@ -141,6 +147,9 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
     }
     if (slot.state == .errored or slot.cancelled.load(.acquire)) return .errored;
     slot.prefill_ns = prefill_sw.read() -| slot.prefill_interleaved_ns;
+    if (slot.model.config) |cfg| if (cfg.pricesRequest()) {
+        @import("admission/held.zig").logHeld(slot, .prompt, active_before, peak_before, reserve_live.aloneRoom(sch) orelse std.math.maxInt(u64));
+    };
     slot.emitPrefilled();
     publishFirstToken(slot);
     if (slot.prefill_interleaved_ns > 0) log.debug("[interleave] prefill {d} ms, hosted decode {d} ms\n", .{
@@ -151,6 +160,10 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
     // here rather than derived by subtraction in finishSlot, so a
     // slot that finishes mid-tick can't skew it (metrics TTFT fix).
     slot.first_token_ns = @intCast(slot.request_start_ts.untilNow(sch.io, .boot).nanoseconds);
+    // The prompt class stops counting before the slot decodes.
+    reserve_live.enterDecode(sch, slot);
+    // An unpriced slot whose spec path copies its KV at a verify claims that copy now, at the bytes it will copy.
+    @import("admission/steps.zig").claimVerifyCopy(sch, slot);
     sch.queue_mu.lockUncancelable(sch.io);
     sch.decoding.append(sch.allocator, slot) catch |err| {
         sch.queue_mu.unlock(sch.io);
@@ -169,6 +182,8 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
     //    run prefills outside the lock.
     if (mode == .main) _ = followMemoryPressure(sch);
     var ran = mode == .yield and drainSideQueues(sch);
+    // The reserve's grants and refusals for this pass, before any admission reads its queues.
+    reserve_live.grantPass(sch);
     var to_prefill: [16]*Slot = undefined;
     var n_prefill: usize = 0;
     {
@@ -181,8 +196,12 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
         }
         if (sch.shutdown.load(.acquire)) return .shutdown;
 
-        // If only vision/embed/cleanup/load work is pending, loop back to drain it.
-        if (sch.pending.items.len == 0 and sch.decoding.items.len == 0) return if (ran) .ran else .idle;
+        // If only vision/embed/cleanup/load work is pending, loop back to drain it. No request runs: idle is a
+        // synchronize point for every model's step account.
+        if (sch.pending.items.len == 0 and sch.decoding.items.len == 0) {
+            @import("admission/steps.zig").syncIdleLocked(sch);
+            return if (ran) .ran else .idle;
+        }
 
         // Single-flight admission (the dsv4 class): a model with
         // MODULE-OWNED decode state admits at most one live slot.
@@ -202,10 +221,16 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
             live_buf[n_live] = .{ .model = @intFromPtr(s.model), .exclusive = true };
             n_live += 1;
         }
+        // A slot whose prompt waits in the reserve's new-work queue restores nothing until its grant: not a candidate.
         var cand_buf: [32]AdmitCand = undefined;
-        const n_cands = @min(sch.pending.items.len, cand_buf.len);
-        for (sch.pending.items[0..n_cands], 0..) |s, i| {
-            cand_buf[i] = .{ .model = @intFromPtr(s.model), .exclusive = slotExclusiveDecode(s) };
+        var cand_at: [32]usize = undefined;
+        var n_cands: usize = 0;
+        for (sch.pending.items, 0..) |s, i| {
+            if (n_cands == cand_buf.len) break;
+            if (s.rec.queue != .none) continue;
+            cand_buf[n_cands] = .{ .model = @intFromPtr(s.model), .exclusive = slotExclusiveDecode(s) };
+            cand_at[n_cands] = i;
+            n_cands += 1;
         }
         var admit_idx: [to_prefill.len]usize = undefined;
         var n_admit: usize = 0;
@@ -217,7 +242,10 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
                 n_admit = admitPendingTick(&alone, live_buf[0..n_live], &admit_idx);
                 admit_idx[0] = i;
             }
-        } else n_admit = admitPendingTick(cand_buf[0..n_cands], live_buf[0..n_live], &admit_idx);
+        } else {
+            n_admit = admitPendingTick(cand_buf[0..n_cands], live_buf[0..n_live], &admit_idx);
+            for (admit_idx[0..n_admit]) |*idx| idx.* = cand_at[idx.*];
+        }
         for (admit_idx[0..n_admit]) |idx| {
             to_prefill[n_prefill] = sch.pending.items[idx];
             _ = to_prefill[n_prefill].in_pass.fetchAdd(1, .acq_rel);
@@ -357,10 +385,6 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
         while (i < sch.decoding.items.len) {
             const s = sch.decoding.items[i];
             const drop = s.cancelled.load(.acquire) or s.finished or s.error_code != null;
-            const grown = if (s.legacy_gen) |*g| promiseMaterialized(g.completion_tokens) else false;
-            if (drop or grown) {
-                releasePromise(sch, s);
-            }
             if (drop) {
                 if (!s.finished and s.error_code == null) {
                     // Past the buffer, the slot stays for the next step's cull to tell.
@@ -410,7 +434,8 @@ pub fn publishLiveKvResidency(sch: *Scheduler, prefilling: ?*Slot, module_bytes:
             bytes += slotStateBytes(s);
         }
     }
-    for (sch.cleanup_queue.items) |s| {
+    var it = sch.cleanup_queue.head;
+    while (it) |s| : (it = s.cleanup_next) {
         if (s.finished) continue; // committed: its buffers ride the hot-cache bill
         bytes += slotStateBytes(s);
     }
@@ -461,12 +486,13 @@ test "live residency bills the slots held off the decode list" {
     // the decode walk. Listed once is billed once; a finished, committed
     // cleanup slot is billed hot, not live.
     var sch: Scheduler = undefined;
+    sch.reserve = null;
     sch.io = testing.io;
     sch.metrics = null;
     sch.queue_mu = .init;
     sch.pending = .empty;
     sch.decoding = .empty;
-    sch.cleanup_queue = .empty;
+    sch.cleanup_queue = .{};
     sch.offloaded = .empty;
     sch.live_session_count = 0;
     sch.resident_live_kv_bytes = .init(0);
@@ -480,9 +506,8 @@ test "live residency bills the slots held off the decode list" {
     donated.finished = true; // finishSlot committed its cache: the hot entry bills it
     try sch.pending.append(testing.allocator, &held);
     defer sch.pending.deinit(testing.allocator);
-    try sch.cleanup_queue.append(testing.allocator, &retiring);
-    try sch.cleanup_queue.append(testing.allocator, &donated);
-    defer sch.cleanup_queue.deinit(testing.allocator);
+    @import("scheduler.zig").pushCleanup(&sch.cleanup_queue, &retiring);
+    @import("scheduler.zig").pushCleanup(&sch.cleanup_queue, &donated);
 
     sch.queue_mu.lockUncancelable(sch.io);
     defer sch.queue_mu.unlock(sch.io);
@@ -515,6 +540,7 @@ test "a slot's state bytes carry the MTP head cache it owns" {
 
 test "a busy disk retry parks until its bounded timeout or pending work" {
     var sch: Scheduler = undefined;
+    sch.reserve = null;
     sch.io = testing.io;
     sch.queue_mu = .init;
     sch.queue_cond = .init;
@@ -523,7 +549,7 @@ test "a busy disk retry parks until its bounded timeout or pending work" {
     sch.decoding = .empty;
     sch.vision_queue = .empty;
     sch.embed_queue = .empty;
-    sch.cleanup_queue = .empty;
+    sch.cleanup_queue = .{};
     sch.load_queue = .empty;
     sch.gen_queue = .empty;
     sch.unload_queue = .empty;
@@ -544,7 +570,7 @@ test "a pass that empties the decode list publishes zero in-flight generated tok
     sch.queue_mu = .init;
     sch.pending = .empty;
     sch.decoding = .empty;
-    sch.cleanup_queue = .empty;
+    sch.cleanup_queue = .{};
     sch.offloaded = .empty;
     sch.live_session_count = 0;
     sch.resident_live_kv_bytes = .init(0);

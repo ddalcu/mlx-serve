@@ -219,6 +219,19 @@ pub fn addMlxLib(b: *std.Build, module: *std.Build.Module) void {
     module.addRPath(.{ .cwd_relative = "@loader_path/../../../lib/mlx/lib" });
 }
 
+/// The accounts' C API (`src/sdk/mlx/csrc/mlx_account_shim.cpp`) over the patched MLX allocator
+/// (patches/mlx-allocator-accounts.patch), in every artifact that links MLX, on every target. It includes no MLX C++
+/// header beyond mlx/allocator.h's C declarations and calls the patch's C exports, so it runs against an MLX built by
+/// another compiler or C++ library; it links libmlx for them. `link`: false for a static library whose app links MLX.
+pub fn addAccountShim(b: *std.Build, m: *std.Build.Module, link: bool) void {
+    m.addCSourceFile(.{
+        .file = b.path("src/sdk/mlx/csrc/mlx_account_shim.cpp"),
+        .flags = &.{ "-std=c++17", "-O2", "-fno-sanitize=all", "-Wall", "-Wextra", "-Wno-unused-parameter" },
+    });
+    m.addIncludePath(b.path("src/sdk/mlx/csrc"));
+    if (link) m.linkSystemLibrary("mlx", .{ .use_pkg_config = .no });
+}
+
 /// `src/sdk/quant/exl3/sushi/`: Sushi's EXL3 + STQ module (`sushi_exl3`), kept as upstream ships it. It reaches
 /// mlx, log and io_util through `mlx_host`, so the host root exposes them.
 pub fn addExl3Module(b: *std.Build, host: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {

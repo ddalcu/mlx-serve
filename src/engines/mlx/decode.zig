@@ -36,6 +36,8 @@ const specTickMode = @import("spec/wiring.zig").specTickMode;
 const plannerOutputClock = @import("spec/wiring.zig").plannerOutputClock;
 const publishSpeculativeBlock = @import("spec/wiring.zig").publishSpeculativeBlock;
 const loopGuardTick = @import("loop_stop.zig").loopGuardTick;
+const gateDecodeGrows = @import("admission/pending.zig").gateDecodeGrows;
+const steps = @import("admission/steps.zig");
 
 var kv_skew_split_logged: bool = false; // one-shot log guard
 
@@ -51,15 +53,49 @@ fn guardSpentTick(sch: *Scheduler, s: *Slot) !bool {
     };
 }
 
-pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
-    if (active.len == 0) return;
+pub fn runDecodeTick(sch: *Scheduler, active_in: []*Slot) !void {
+    if (active_in.len == 0) return;
 
     // Publish the in-flight generated-token aggregate for the gauge sampler.
     // Runs after the whole tick (all decode work + any finishSlot calls) on
     // every return path — race-free (inference thread owns these slots' fields)
     // and O(active), never per token. Finished slots are excluded, so the last
     // slot's completion drives this to 0 (live == total at rest).
-    defer sch.inflight_generated_tokens.store(sumInflightGeneratedTokens(active), .monotonic);
+    defer sch.inflight_generated_tokens.store(sumInflightGeneratedTokens(active_in), .monotonic);
+
+    // The tick's steps run in their model's step account: here the first slot's, and each forward below in its own
+    // model's (`steps.enterStep`, one ticket per model). After the tick each live slot's arrays move to its keep
+    // account; a slot that finished during the tick was swept before its commit (`finishSlot`).
+    const prof = @import("admission/prof.zig");
+    prof.tick();
+    const t_step = prof.start();
+    const step_scope: ?steps.StepScope = if (prof.skip(.step)) null else steps.enterStep(sch, active_in[0].model);
+    prof.stop(.step, t_step);
+    defer {
+        if (step_scope) |sc| sc.leave();
+        const t_sweep = prof.start();
+        if (!prof.skip(.sweep)) for (active_in) |s| if (!s.finished) steps.sweep(sch, s);
+        prof.stop(.sweep, t_sweep);
+        // A group that split during the tick (a member stepped alone, or finished) releases its claim.
+        const t_settle = prof.start();
+        if (!prof.skip(.settle)) for (active_in, 0..) |s, i| {
+            const first = for (active_in[0..i]) |o| {
+                if (o.model == s.model) break false;
+            } else true;
+            if (first) steps.settleGroup(sch, s.model);
+        };
+        prof.stop(.settle, t_settle);
+    }
+
+    // Every slot's decode grow is priced before the step that needs it and asks the reserve; a slot it does not fit
+    // waits in the grow queue. No slot-count limit: every active slot is gated.
+    var gated_buf: [256]*Slot = undefined;
+    const gated = if (active_in.len <= gated_buf.len) gated_buf[0..active_in.len] else try sch.allocator.alloc(*Slot, active_in.len);
+    defer if (active_in.len > gated_buf.len) sch.allocator.free(gated);
+    const t_grows = prof.start();
+    const active = gateDecodeGrows(sch, active_in, gated);
+    prof.stop(.grows, t_grows);
+    if (active.len == 0) return;
 
     // Contention discipline for the spec cost model's kv term: it learns
     // from realized round times, and contention only ever ADDS time. Rather
@@ -254,6 +290,12 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
 }
 
 pub fn runSingleDecodeTick(sch: *Scheduler, slot: *Slot) !void {
+    // The slot's step runs in its own model's step account.
+    const prof = @import("admission/prof.zig");
+    const t_step = prof.start();
+    const step_scope: ?steps.StepScope = if (prof.skip(.step)) null else steps.enterStep(sch, slot.model);
+    prof.stop(.step, t_step);
+    defer if (step_scope) |sc| sc.leave();
     var inner_err: ?anyerror = null;
     runSingleDecodeTickInner(sch, slot) catch |e| switch (e) {
         // A reasoning-protocol dead end is this request's failure; the tick
@@ -445,6 +487,8 @@ fn expectSoloMtpRoundFailure(latched: ?[:0]const u8, want: []const u8) !void {
     slot.cancelled = std.atomic.Value(bool).init(false);
     slot.completion_tokens = 0;
     var sch: Scheduler = undefined;
+    sch.reserve = null;
+    sch.allocator = testing.allocator;
     sch.force_batched = false;
     sch.inflight_generated_tokens = std.atomic.Value(u64).init(0);
     var active = [_]*Slot{&slot};
@@ -509,6 +553,8 @@ test "a batched row whose per-tick guard fails errors alone and the tick returns
     slot.out_cond = .init;
     slot.out_event = .unset;
     var sch: Scheduler = undefined;
+    sch.reserve = null;
+    sch.allocator = testing.allocator;
     sch.force_batched = true;
     sch.metrics = null;
     sch.inflight_generated_tokens = std.atomic.Value(u64).init(0);
@@ -596,6 +642,7 @@ test "a crowded MTP row runs the per-tick guards before it joins the batched tic
         a.* = slot;
     }
     var sch: Scheduler = undefined;
+    sch.reserve = null;
     sch.allocator = testing.allocator;
     sch.force_batched = false;
     sch.metrics = null;

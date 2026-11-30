@@ -682,10 +682,30 @@ fn sumSafetensorsIn(io: std.Io, dir: std.Io.Dir) u64 {
 
 const h3_bill = @import("../../plugins/minimax_h3/config.zig");
 
-/// Frees every H3 engine's resident cache; returns the bytes released. For a load that would
-/// otherwise be refused for memory.
+/// Frees every H3 engine's resident cache no running job leases; returns the bytes released. The reserve's give-back
+/// step 1, and a load that would otherwise be refused for memory. A media job leases its pack while it runs (its
+/// DiT and LoRA stack are in use between its steps, while chat yields), so then nothing is released (OL2).
 pub fn releaseMediaResidency() u64 {
+    if (media_leased.get().f) |leased| if (leased()) return 0;
     return minimax_h3.releaseAllResidents();
+}
+
+/// Whether a running media job leases its pack (set by the engine at scheduler start; null = never).
+pub const media_leased = @import("../../sdk/util/shared.zig").Shared(struct { f: ?*const fn () bool = null }, "media_leased", .{});
+
+/// The bytes of the LoRA adapter files a job body names (`lora_path` / `lora_paths`), 0 when it names none or they
+/// cannot be read (the job then refuses them by name).
+pub fn loraFileBytes(allocator: std.mem.Allocator, io: std.Io, body: []const u8, local: bool) u64 {
+    var path_bufs: [lora_mod.MAX_LORAS][]u8 = undefined;
+    var scales: [lora_mod.MAX_LORAS]f32 = undefined;
+    const n = parseLoraFields(allocator, body, &path_bufs, &scales, local) catch return 0;
+    defer for (path_bufs[0..n]) |p| allocator.free(p);
+    var total: u64 = 0;
+    for (path_bufs[0..n]) |p| {
+        const st = std.Io.Dir.cwd().statFile(io, p, .{}) catch continue;
+        total +|= @intCast(st.size);
+    }
+    return total;
 }
 
 /// The generation peak a media load preflight bills: the media plugin's load bill, else the pack's safetensors —

@@ -23,7 +23,7 @@ pub const table = abi.ModelTable{
     .load = &load,
     .unload = &unload,
     .forward = &forward,
-    .cache = &.{ .layout = &layout },
+    .cache = &.{ .layout = &layout, .slot_arrays = &slotArrays },
     .weights = &.{},
 };
 
@@ -57,7 +57,19 @@ pub const Model = struct {
     mdl: *dsv4.Dsv4Model,
     caps: abi.Caps,
     s: mlx.mlx_stream,
+    /// The slot the module's one decode state is of: the slot of the last forward (one request's state at a time).
+    owner: u32 = 0,
 };
+
+/// `CacheHooks.slot_arrays`: the GPU arrays of the module's decode state, for the slot it is of (none for any other),
+/// so the engine records them in that slot's account after each forward.
+fn slotArrays(mp: *anyopaque, slot: u32, at: u32, out: [*]abi.Array, cap: u32) callconv(.c) u32 {
+    const m: *Model = @ptrCast(@alignCast(mp));
+    if (slot != m.owner) return 0;
+    const st = if (m.mdl.dec_state) |*ds| ds else return 0;
+    const dst: [*]mlx.mlx_array = @ptrCast(out);
+    return @intCast(dsv4.stateArrays(st, at, dst[0..cap]));
+}
 
 fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
     return loadModel(ctx) catch |e| {
@@ -102,6 +114,8 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     // Before any forward: a position-0 run would reset the live state for rows nobody reads.
     if (f.want_hidden) return Verdict.refuse(.unsupported, "deepseek_v4: no hidden-state output (embeddings)");
     if (f.slots.len > 1 or f.rows == 0) return Verdict.refuse(.unsupported, "deepseek_v4: one slot's rows at a time");
+    // A forward that names no slot (a direct call) keeps the owner the last slot set.
+    if (f.slots.len > 0) m.owner = f.slots.slice()[0];
     const in = Ids.of(f) catch return Verdict.refuse(.failed, "deepseek_v4: the token ids do not read back");
     defer in.deinit();
     const pos: usize = if (f.positions.len > 0) f.positions.slice()[0] else 0;

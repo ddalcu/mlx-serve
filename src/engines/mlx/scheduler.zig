@@ -97,7 +97,6 @@ pub const configBatchesDecode = @import("batching/verdict.zig").configBatchesDec
 pub const modelBatchable = @import("batching/verdict.zig").modelBatchable;
 pub const liveDecodingCount = @import("batching/verdict.zig").liveDecodingCount;
 pub const BudgetRevise = @import("cache/budget.zig").BudgetRevise;
-pub const reclaimableHotCacheBytesFor = @import("cache/budget.zig").reclaimableHotCacheBytesFor;
 pub const armShutdownDeadline = @import("cache/budget.zig").armShutdownDeadline;
 pub const reviseHotCacheBudgets = @import("cache/budget.zig").reviseHotCacheBudgets;
 pub const persistAtShutdown = @import("cache/budget.zig").persistAtShutdown;
@@ -112,8 +111,6 @@ pub const resolveDecodeShare = @import("prefill_interleave.zig").resolveDecodeSh
 pub const LlamaSettings = @import("scheduler/params.zig").LlamaSettings;
 pub const LoadParams = @import("scheduler/params.zig").LoadParams;
 pub const SubmitParams = @import("scheduler/params.zig").SubmitParams;
-pub const PromiseLedger = @import("scheduler/params.zig").PromiseLedger;
-pub const postEvictionPrefillChunk = @import("scheduler/params.zig").postEvictionPrefillChunk;
 pub const adaptiveChunkWidthFor = @import("scheduler/params.zig").adaptiveChunkWidthFor;
 pub const Slot = @import("slot.zig").Slot;
 const Planner = @import("spec/mtp_groups.zig").Planner;
@@ -140,10 +137,18 @@ const pleTableBill = @import("runtime/preflight.zig").pleTableBill;
 const residentModelDiskBytes = @import("runtime/preflight.zig").residentModelDiskBytes;
 const residentGateBytes = @import("runtime/preflight.zig").residentGateBytes;
 const ggufGateBytes = @import("runtime/preflight.zig").ggufGateBytes;
-pub const loadRequirementBytes = @import("runtime/preflight.zig").loadRequirementBytes;
 
 test {
+    _ = @import("admission/census.zig");
     _ = @import("admission/pending.zig");
+    _ = @import("admission/reserve.zig");
+    _ = @import("admission/reserve_live.zig");
+    _ = @import("admission/reserve_rows_test.zig");
+    _ = @import("admission/invariant_test.zig");
+    _ = @import("cache/hot_paths_test.zig");
+    _ = @import("admission/loads_test.zig");
+    _ = @import("admission/steps.zig");
+    _ = @import("admission/decode_paths_test.zig");
     _ = @import("batching/tick.zig");
     _ = @import("batching/verdict.zig");
     _ = @import("cache/budget.zig");
@@ -174,18 +179,23 @@ test {
     _ = @import("runtime/preflight.zig");
 }
 
-/// Set by `server.installPrefillAdmission`: does a request of this shape fit in GPU memory
-/// right now? Null (unit tests, no HTTP server) disables evict-to-admit. The trailing warm
-/// arguments are the restored rows, their capacity, and whether the restore checked the
-/// entry out (the only restore whose rows the request will not allocate).
-/// {needed, available} of the same cold bill, for the sibling ledger.
-pub var prefill_admission_numbers: ?*const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, bool) [2]u64 = null;
+/// The request's spec path as admission prices it (`admission/bills.zig` `Spec`).
+pub const AdmitSpec = @import("admission/bills.zig").Spec;
 
-pub var prefill_admission_fits: ?*const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, u64, u64, bool, bool) bool = null;
+/// A slot's terms for the reserve's one check and the prefill width they price.
+pub const AdmitTerms = struct { terms: @import("admission/reserve.zig").Terms, chunk: u32 };
 
-/// The prefill width this request should run at, chosen against live post-eviction memory
-/// (`server.requestPrefillChunkNow`). Null keeps the model's load-time pin.
-pub var prefill_request_chunk: ?*const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, u64, u64, bool, bool) u32 = null;
+/// Set by `admit.installSchedulerHooks`: a slot's cold terms for the reserve's one check (`admit.prefillTermsNow`).
+/// Null (unit tests, no HTTP server) checks nothing.
+pub var prefill_admission_terms: ?*const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, AdmitSpec) AdmitTerms = null;
+
+/// Set by `admit.installSchedulerHooks`: a slot's terms at the width the engine runs for its prompt and at every
+/// narrower ladder width, widest first (`admit.prefillTermsLadder`); returns how many it wrote. Null checks nothing.
+pub var prefill_admission_ladder: ?*const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, AdmitSpec, []AdmitTerms) usize = null;
+
+/// The prefill width this request should run at (`admit.requestPrefillChunkNow`), at most the width its terms priced.
+/// Null keeps the model's load-time pin.
+pub var prefill_request_chunk: ?*const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, u64, u64, bool, AdmitSpec) u32 = null;
 
 /// Asked by the prefill loop: the width of the next chunk, re-priced at every chunk boundary
 /// (`server.adaptivePrefillWidthNow`). Null keeps the admitted width.
@@ -213,12 +223,13 @@ pub var prefill_chunk_widen_ok: ?*const fn (
 ) bool = null;
 
 /// Logs the numbers the estimator compared on a refusal and returns them, {needed, available} bytes.
-pub var prefill_admission_refused_log: ?*const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, u64, u64, bool, bool) [2]u64 = null;
+pub var prefill_admission_refused_log: ?*const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, u64, u64, bool, AdmitSpec) [2]u64 = null;
 
 /// Invalidate the published hot-cache budget on unload/switch (`server.clearResolvedPrefixCacheMem`).
 pub var hot_cache_budget_invalidate: ?*const fn () void = null;
 
 pub const Scheduler = @import("../../host/gpu_thread/scheduler.zig").Scheduler;
+pub const SlotList = @import("../../host/gpu_thread/scheduler.zig").SlotList;
 
 /// Construct a Scheduler whose inference thread loads the model. Returns
 /// only after load + (optional) warmup completes. On load failure, returns
@@ -299,7 +310,6 @@ pub fn init(
         .load_queue = std.ArrayList(*LoadRequest).empty,
         .gen_queue = std.ArrayList(*GenRequest).empty,
         .unload_queue = std.ArrayList(*UnloadRequest).empty,
-        .cleanup_queue = std.ArrayList(*Slot).empty,
         .metrics = params.metrics,
         .inflight_generated_tokens = std.atomic.Value(u64).init(0),
         .inflight_prefill_tokens = std.atomic.Value(u64).init(0),
@@ -318,6 +328,14 @@ pub fn init(
         .load_error_name = null,
     };
 
+    self.reserve = try @import("admission/reserve_live.zig").create(self);
+    errdefer @import("admission/reserve_live.zig").destroy(self);
+    // The hot cache's give-back steps (2: entries, 3: pending SSD flushes).
+    @import("admission/entries.zig").install(self);
+    // The give-back's media and idle-model steps (D7).
+    @import("admission/models.zig").install(self);
+    // Prices round as this backend's allocator does (CUDA's rule on a CUDA device).
+    @import("../../sdk/bill/alloc.zig").setBackend(if (mlx.cudaAvailable()) .cuda else .metal);
     const ctx = ThreadCtx{ .scheduler = self, .params = params };
     self.inference_thread = try std.Thread.spawn(.{}, inferenceLoop, .{ctx});
 
@@ -382,12 +400,6 @@ pub fn deinit(self: *Scheduler) void {
     // A build in flight still writes its entry and request.
     while (self.ane_builds.load(.acquire) > 0) std.Io.sleep(self.io, .fromMilliseconds(10), .real) catch {};
 
-    // Freed below the join: the publisher is gone, so this is the last writer.
-    if (self.hot_cache_digests.len > 0) {
-        self.allocator.free(self.hot_cache_digests);
-        self.hot_cache_digests = &.{};
-    }
-
     // Drain any leftover slots — should be empty if all conn threads
     // called `complete` properly, but defensive. Inference thread has
     // already exited by now (joined above), so freeing here is safe.
@@ -396,8 +408,9 @@ pub fn deinit(self: *Scheduler) void {
     for (self.decoding.items) |slot| slot.deinit();
     self.decoding.deinit(self.allocator);
     self.offloaded.deinit(self.allocator);
-    for (self.cleanup_queue.items) |slot| slot.deinit();
-    self.cleanup_queue.deinit(self.allocator);
+    while (popCleanup(&self.cleanup_queue)) |slot| slot.deinit();
+    @import("admission/entries.zig").detachAll(self);
+    @import("admission/reserve_live.zig").destroy(self);
     // Vision/embed queues should be empty (encodeVision/computeEmbedding
     // block until done) but guard against shutdown-mid-encode by signaling
     // done with an error.
@@ -477,7 +490,6 @@ pub fn deinit(self: *Scheduler) void {
     self.hot_prefix_cache = null;
     self.resident_hot_cache_bytes.store(0, .monotonic);
     if (hot_cache_budget_invalidate) |f| f();
-    self.reclaimable_hot_cache_bytes.store(0, .monotonic);
     if (self.load_error_name) |n| self.allocator.free(n);
 
     self.allocator.destroy(self);
@@ -535,7 +547,10 @@ fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {
     }
     // Every decode path reads the prompt's last token; `""` on a BOS-less vocab encodes to none.
     if (params.prompt_ids.len == 0) return error.EmptyPrompt;
-    const eff_kv_quant = params.kv_quant_config orelse slot_config.kv_quant_override orelse self.kv_quant_config;
+    const asked_kv = params.kv_quant_config orelse slot_config.kv_quant_override orelse self.kv_quant_config;
+    // A priced plugin's cache runs at the nearest width it stores (D7), which its price reads too.
+    const eff_kv_quant = @import("admission/price.zig").servedKvQuant(slot_config, asked_kv);
+    if (!std.meta.eql(eff_kv_quant, asked_kv)) log.debug("[admission] kv width {d} served as {d}: the plugin stores no other\n", .{ @import("admission/price.zig").kvBitsOf(asked_kv), @import("admission/price.zig").kvBitsOf(eff_kv_quant) });
     const slot = try Slot.init(self.allocator, self.io, slot_config, params, eff_kv_quant);
     errdefer slot.deinit();
 
@@ -587,6 +602,8 @@ fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {
         if (slot.holds_session) releaseSessionLocked(self, slot);
         return err;
     };
+    // The slot leases its model for its life: the model's teardown waits for the cleanup drain to release it (OL3).
+    slot.model_lease = @bitCast(@import("admission/models.zig").leaseLocked(self, params.model));
     self.in_flight += 1;
     self.queue_cond.broadcast(self.io);
     return slot;
@@ -627,6 +644,7 @@ test "a submit blocked for queue room and then for a session counts as one waiti
 
 test "submitNow: a full queue is refused at once, where submit would wait for the thread that is calling" {
     var sch: Scheduler = undefined;
+    sch.reserve = null;
     sch.io = testing.io;
     sch.queue_mu = .init;
     sch.queue_cap = 2;
@@ -693,18 +711,32 @@ pub fn complete(self: *Scheduler, slot: *Slot) void {
         unlistLocked(self, slot);
     }
 
-    self.cleanup_queue.append(self.allocator, slot) catch {
-        // OOM on the cleanup list — fall back to inline deinit. This
-        // races on mlx but is strictly better than the leak; the slot
-        // is no longer referenced from pending/decoding above.
-        self.queue_mu.unlock(self.io);
-        slot.deinit();
-        self.queue_mu.lockUncancelable(self.io);
-    };
+    // A client cancel during decode never reaches `finishSlot`: the slot's classes stop counting here, and its
+    // queued grow goes. Counts only; grants and evictions stay on the inference thread.
+    @import("admission/reserve_live.zig").finish(self, slot, true);
+    pushCleanup(&self.cleanup_queue, slot);
     if (self.in_flight > 0) self.in_flight -= 1;
     self.queue_cond.broadcast(self.io); // wake inference thread to drain
     self.submit_cond.broadcast(self.io); // wake any blocked submitter
     self.queue_mu.unlock(self.io);
+}
+
+/// Queues `slot` for the cleanup drain, through the slot: never allocates. Caller holds `queue_mu`.
+pub fn pushCleanup(list: *SlotList, slot: *Slot) void {
+    slot.cleanup_next = null;
+    if (list.tail) |t| t.cleanup_next = slot else list.head = slot;
+    list.tail = slot;
+    list.len += 1;
+}
+
+/// The oldest slot queued for cleanup, or null. Caller holds `queue_mu`.
+pub fn popCleanup(list: *SlotList) ?*Slot {
+    const slot = list.head orelse return null;
+    list.head = slot.cleanup_next;
+    if (list.head == null) list.tail = null;
+    slot.cleanup_next = null;
+    list.len -= 1;
+    return slot;
 }
 
 /// Shutdown helper: signal every in-flight slot (pending + decoding) to
@@ -886,6 +918,16 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     else
         null;
     const gate_model_bytes: ?u64 = if (ane_bytes) |b| @max(b, resident_model_bytes orelse 0) else resident_model_bytes;
+    // The text load's claim, as the load will make it: the same sidecar, MTP head and n-gram table (outside the mutex:
+    // it reads the pack's headers).
+    const text_claim: ?@import("runtime/preflight.zig").LoadClaim = if (mlx_text and resident_model_bytes != null and resident_model_bytes.? > 0) blk: {
+        const drafter_dir = coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path);
+        const chosen = @import("runtime/cold_load.zig").drafterFor(self.no_drafter, drafter_dir, owned.config.drafter_override);
+        const in_dir: ?[]u8 = if (chosen == null) @import("spec/dflash/dflash.zig").resolveInDirDrafter(self.io, self.allocator, entry.path) else null;
+        defer if (in_dir) |d| self.allocator.free(d);
+        const sidecar: []const u8 = chosen orelse in_dir orelse "";
+        break :blk @import("load.zig").textClaims(self.io, self.allocator, entry.path, owned.config, resident_model_bytes.?, sidecar, owned.config.mtp_override orelse self.mtp_enabled).with;
+    } else null;
 
     // ── Stage 1 (registry mutex): claim .loading, plan eviction.
     {
@@ -921,7 +963,9 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
 
         // Estimate post-load bytes (see `gateEstimateBytes` for why a media
         // entry cannot be billed by its directory's size).
-        const estimated: u64 = gateEstimateBytes(media_peak, gate_model_bytes, owned.config.num_hidden_layers, owned.config.hidden_size) +
+        // A text load's gate reads the claim the load itself makes and the reserve checks (LJ07): its kept bytes and
+        // 5/4 of its own transient, no other headroom.
+        const estimated: u64 = if (text_claim) |c| @max(c.figure(), ane_bytes orelse 0) else gateEstimateBytes(media_peak, gate_model_bytes, owned.config.num_hidden_layers, owned.config.hidden_size) +
             pleTableBill(self.io, owned.config);
 
         // Reserve this load's estimate BEFORE planning eviction, so a
@@ -1093,6 +1137,7 @@ pub fn runGeneration(self: *Scheduler, req: *GenRequest) !void {
     req.done_mu.lockUncancelable(self.io);
     while (!req.done) req.done_cond.waitUncancelable(self.io, &req.done_mu);
     req.done_mu.unlock(self.io);
+    if (req.refused) return error.MediaDoesNotFit;
 }
 
 /// Free a model's resident GPU state, returning its registry stub to
@@ -1394,6 +1439,7 @@ test "a live MTP slot never ticks regular, an unarmed one always does" {
 
 test "company: a slot on an engine beside MLX never batches, so it does not count" {
     var sch: Scheduler = undefined;
+    sch.reserve = null;
     sch.io = testing.io;
     sch.queue_mu = .init;
     sch.offloaded = .empty;
@@ -1414,6 +1460,7 @@ test "company: a slot on an engine beside MLX never batches, so it does not coun
 
 test "failInFlight: a decoding request ends with the error by name, its stuck pass released" {
     var sch: Scheduler = undefined;
+    sch.reserve = null;
     sch.io = testing.io;
     sch.queue_mu = .init;
     sch.pending = .empty;
@@ -1442,6 +1489,7 @@ test "failInFlight: a decoding request ends with the error by name, its stuck pa
 
 test "complete: a slot its pass puts back in pending while complete waits is unlisted before cleanup owns it" {
     var sch: Scheduler = undefined;
+    sch.reserve = null;
     sch.io = testing.io;
     sch.allocator = testing.allocator;
     sch.queue_mu = .init;
@@ -1450,10 +1498,10 @@ test "complete: a slot its pass puts back in pending while complete waits is unl
     sch.pending = .empty;
     sch.decoding = .empty;
     sch.offloaded = .empty;
-    sch.cleanup_queue = .empty;
+    sch.cleanup_queue = .{};
+    sch.reserve = null;
     sch.in_flight = 1;
     defer sch.pending.deinit(testing.allocator);
-    defer sch.cleanup_queue.deinit(testing.allocator);
     var slot: Slot = undefined;
     slot.cancelled = .init(false);
     slot.holds_session = false;
@@ -1473,11 +1521,14 @@ test "complete: a slot its pass puts back in pending while complete waits is unl
     complete(&sch, &slot);
     pass.join();
     try testing.expectEqual(@as(usize, 0), sch.pending.items.len);
-    try testing.expectEqual(@as(usize, 1), sch.cleanup_queue.items.len);
+    try testing.expectEqual(@as(usize, 1), sch.cleanup_queue.len);
+    try testing.expectEqual(&slot, popCleanup(&sch.cleanup_queue).?);
+    try testing.expect(popCleanup(&sch.cleanup_queue) == null);
 }
 
 test "cancelAllInFlight: a request being prefilled at a chunk boundary is cancelled too" {
     var sch: Scheduler = undefined;
+    sch.reserve = null;
     sch.io = testing.io;
     sch.queue_mu = .init;
     sch.pending = .empty;

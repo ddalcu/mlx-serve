@@ -95,12 +95,14 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             mod.addIncludePath(b.path("lib/mlx-win/include"));
             mod.addLibraryPath(b.path("lib/mlx-win/lib"));
             mod.linkSystemLibrary("mlxc", .{ .use_pkg_config = .no });
+            libs.addAccountShim(b, mod, true);
             mod.addCSourceFile(.{ .file = b.path("src/windows_stubs.c"), .flags = &.{"-O2"} });
             libs.addLlamaLib(b, mod);
             slot.* = mod;
             continue;
         }
         libs.addMlxLib(b, mod);
+        libs.addAccountShim(b, mod, true);
         libs.addDs4LinuxLib(b, mod);
         libs.addLlamaLib(b, mod);
         // ELF has no @loader_path: the Mach-O rpaths emitted above are inert here,

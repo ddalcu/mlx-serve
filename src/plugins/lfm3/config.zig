@@ -236,7 +236,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         .max_position_embeddings = c.max_position_embeddings,
         .context_cap = c.max_position_embeddings,
         .quant = c.quant,
-        .act_dtype = .bf16,
+        .act_dtype = json.actDtype(root, root),
         .model_type = abi.Str.of(if (omni) "lfm3_omni" else if (vl) "lfm3_vl" else if (speech) "lfm3_audio" else "lfm3"),
     };
     if (json.field(root, "bos_token_id")) |v| if (v == .integer and v.integer >= 0) {

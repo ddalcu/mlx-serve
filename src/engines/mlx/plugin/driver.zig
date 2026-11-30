@@ -11,7 +11,6 @@ const log = @import("../../../sdk/util/log.zig");
 const model = @import("../../../sdk/config/model.zig");
 const served = @import("served.zig");
 const cache_ops = @import("../kv/cache_ops.zig");
-const eval_cadence = @import("../eval_cadence.zig");
 const transformer_mod = @import("../transformer.zig");
 const qmm_int8 = @import("../../../sdk/blocks/qmm/qmm_int8.zig");
 const lmHeadMxfp8On = @import("../../../sdk/quant/mxfp8.zig").lmHeadMxfp8On;
@@ -89,7 +88,7 @@ pub const Positions = enum { kv_step, gdn, hybrid };
 
 fn bind(b: *Bound, p: *const abi.Parsed) void {
     var layers: [128]abi.LayerCache = undefined;
-    const n = if (b.table.cache.layout) |layout| layout(p, null, &layers, layers.len) else 0;
+    const n = b.table.cache.readLayout(p, null, &layers);
     for (layers[0..n], 0..) |l, i| b.kinds[i] = l.kind;
     b.positions = if (p.cache.ssm_state.entries == 0) .kv_step else if (n > 0 and layers[0].kind == .linear) .gdn else .hybrid;
 }
@@ -202,20 +201,7 @@ fn streamRoomDecodeAt(config: *const ModelConfig, ceiling: u64, margin: u64) u64
     return ceiling -| need -| coarse -| margin;
 }
 
-/// The chunk the engine runs for a `seq`-token prompt (generate/init.zig's, at the prompt's final KV length): an explicit
-/// `--prefill-chunk`, else the default, never past `prefillChunkMax`, narrowed so one layer's score sheet stays within
-/// `PREFILL_SCORES_BUDGET_BYTES` (`boundedPrefillChunk`). A model that forms no score sheet keeps the base chunk.
-fn promptChunkAt(config: *const ModelConfig, seq: u64) u32 {
-    return @intCast(config.cappedPrefillChunk(@import("../generate/prefill_chunk.zig").effectivePrefillChunk(
-        config.prefillScoreHeadDim(),
-        config.num_attention_heads,
-        @intCast(seq),
-        config.has_sliding_window,
-        config.isMoe(),
-        config.longCtxGated(),
-        config.pinned_prefill_chunk,
-    )));
-}
+const promptChunkAt = @import("../admission/price.zig").promptChunkAt;
 
 /// A streamed plugin's prompt bill for a `seq`-token request at `chunk`: its own term, plus the checkpoints a
 /// whole-prompt pass holds (`ssm_checkpoint` each, in the prompt bill's 5/4), or a built-in GLM's engine bill
@@ -223,6 +209,13 @@ fn promptChunkAt(config: *const ModelConfig, seq: u64) u32 {
 fn streamPromptNeed(config: *const ModelConfig, seq: u64, chunk: u32) ?u64 {
     const b = config.plugin orelse return null;
     if (!b.parsed.caps.streamed_weights) return null;
+    // A priced plugin's `prefill_bytes` is one forward's working set: the room is the engine's price of the request.
+    if (b.billTerms().prices()) {
+        const price = @import("../admission/price.zig");
+        var in = price.priceInputs(config, .{ .seq = seq, .max_tokens = 0, .chunk = chunk });
+        in.spec = price.defaultSpec(config);
+        return price.requestPrice(config, in).total();
+    }
     var bill: abi.Bill = .{};
     b.table.bill(&b.parsed, &.{ .context = seq }, &bill);
     if (bill.prefill_bytes) |prefill| {
@@ -291,6 +284,13 @@ fn growthStart(dir: *const abi.PackDir, ceiling: u64, key: ?[]const u8) u64 {
     var buf: [16384]u8 = undefined;
     const f = outside_model.readBankFit(dir, key, &buf);
     return growthStartOf(if (f) |x| x.text else null, ceiling, key);
+}
+
+/// The room a streamed load leaves for one prompt at the 16K + 1K cell (the prompt bill `streamRoomAt` subtracts), 0 for
+/// a model that streams no weights: after the load it stands as a claim of the model, which that prompt's slot takes
+/// over (A13), so no other owner is admitted into it.
+pub fn streamPromptRoom(config: *const ModelConfig) u64 {
+    return streamPromptNeed(config, abi.stream_room_cell, promptChunkAt(config, abi.stream_room_cell)) orelse 0;
 }
 
 fn streamRoomAt(config: *const ModelConfig, ceiling: u64, margin: u64) u64 {
@@ -1067,6 +1067,19 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     const fit_key: ?[]u8 = if (b.parsed.caps.streamed_weights) @import("fit_key.zig").hostKey(a, io, fs.root, config, &dir) catch null else null;
     defer if (fit_key) |k| a.free(k);
     const grow = streamGrowAt(config, @import("../admission/context.zig").getEffectiveContextLength(config), growthStart(&dir, ceiling, fit_key));
+    const asked_kv = @import("../../../host/http/server.zig").configuredKvQuantFor(config);
+    // A priced plugin is loaded, served and priced at the nearest KV width it declares (D7).
+    const price_m = @import("../admission/price.zig");
+    const kv = price_m.servedKvQuant(config, asked_kv);
+    if (!std.meta.eql(kv, asked_kv)) {
+        log.info("[plugin] {s}: kv width {d} served as {d}, the nearest it stores\n", .{ b.table.name.slice(), @import("../admission/price.zig").kvBitsOf(asked_kv), @import("../admission/price.zig").kvBitsOf(kv) });
+        config.kv_quant_override = kv;
+    }
+    // The kind the price and the resident preflight priced at; a load on a stream of another kind is the engine's
+    // error, never the plugin's choice.
+    const kind = plugin_config.servedStreamKind();
+    const on: abi.StreamKind = if (mlx.streamIsGpu(s)) .gpu else .cpu;
+    if (b.billTerms().prices() and on != kind) return error.StreamKindMismatch;
     const m = b.table.load(&.{
         .model_dir = abi.Str.of(model_dir),
         .dir = &dir,
@@ -1085,6 +1098,9 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
         .pair_remote = if (config.dist_dsv41) |p| .{ .first = @intCast(p.lo), .count = @intCast(p.hi - p.lo) } else .{},
         .tp_rank = if (config.dist_shard) |sh| sh.rank else 0,
         .tp_size = if (config.dist_shard) |sh| sh.size else 0,
+        .kv_bits = if (b.billTerms().prices()) price_m.shapeBits(price_m.servedKvBits(config, price_m.kvBitsOf(asked_kv))) else if (kv.scheme == .off) 0 else @intCast(kv.bits),
+        .kv_group_size = if (kv.scheme == .off) 0 else @intCast(kv.group_size),
+        .stream_kind = kind,
     }, &why) orelse {
         if (why.code == .too_large) {
             log.warn("[plugin] {s}: load refused: {s}\n", .{ b.table.name.slice(), why.why.slice() });
@@ -1094,6 +1110,11 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
         return if (std.mem.eql(u8, why.why.slice(), "MissingWeight")) error.MissingWeight else error.PluginLoadFailed;
     };
     errdefer b.table.unload(m);
+    // A streamed bank the plugin sized from the machine alone (it does not claim through `Host.bank_claim`) may hold
+    // bytes other work has claimed and not allocated yet: say so once per load; its buffers still count in the model's
+    // account.
+    if (streamRoom(config) > 0) if (@import("../admission/reserve_live.zig").bankClaimedNow()) |n| if (n == 0)
+        log.warn("[admission] {s}: its streamed bank was sized from the machine, not claimed on the reserve (Host.bank_claim unused)\n", .{b.table.name.slice()});
     var xfm = try moduleShell(a, config.*, s);
     errdefer xfm.deinit();
     xfm.cache.deinit();
@@ -1242,10 +1263,8 @@ fn mropeAngles(xfm: *const Transformer, ctx: *const ForwardCtx, base: usize, row
 
 /// The engine's eval cadence for a forward of `rows` over `total_kv` keys (the legacy dense forward's).
 fn evalEvery(cfg: *const ModelConfig, positions: Positions, rows: u32, total_kv: u64, kv_dequant: bool) u32 {
-    if (!eval_cadence.prefillEvalCadenceApplies(@intCast(rows))) return 0;
     // A recurrent model's linear layers each hold a chunk-wide stream until the next point, as the admission bill counts.
-    if (positions != .kv_step) return eval_cadence.prefillEvalCadenceFor(eval_cadence.PREFILL_EVAL_CADENCE_DEFAULT, cfg, rows, total_kv, kv_dequant);
-    return eval_cadence.prefillEvalCadence(eval_cadence.EVAL_EVERY_N_LAYERS, cfg.head_dim, cfg.head_dim, cfg.num_attention_heads, cfg.num_key_value_heads, rows, total_kv, kv_dequant);
+    return @import("../../../sdk/bases/run.zig").servedEvalEvery(positions != .kv_step, cfg.prefillScoreHeadDim(), cfg.head_dim, cfg.num_attention_heads, cfg.num_key_value_heads, rows, total_kv, kv_dequant);
 }
 
 fn slotFor(xfm: *const Transformer, ctx: *const ForwardCtx) cache_ops.Slot {
@@ -1392,6 +1411,7 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
         .adopt_len = if (ctx.prefill) ctx.adopt_len else 0,
     };
     if (ctx.prefill) ctx.adopt_slot = 0;
+    if (!module) try growAheadOf(xfm, ctx, rows);
     var out: abi.ForwardOut = .{ .captured = &captured };
     intree.enter(ctx);
     const v = b.table.forward(b.model, &f, &out);
@@ -1443,7 +1463,26 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
     return shaped;
 }
 
+/// A prompt chunk's end (amendment A7, revised): a priced model's stream is synchronized after each prompt chunk's eval
+/// point. A GPU op hands its input buffers (and its outputs' siblings) to its command buffer's completion handler, and
+/// they stay active until that handler is released, which an eval's return does not wait for; the synchronize does, so
+/// a chunk's working set is never held past it. Decode and verify steps keep their pipelining and are not synchronized:
+/// the previous step's working set is priced instead (`price.Price.decode_held`, amendment A8). The one site: the prompt
+/// chunk loop.
+pub fn forwardEnd(xfm: *const Transformer) void {
+    if (!xfm.config.pricesRequest()) return;
+    _ = mlx.mlx_synchronize(xfm.s);
+}
+
 /// The served model's own block drafter (`SpecHooks.native_drafter`), null without one.
+/// A priced model's KV buffers never grow inside a forward's graph: every buffer the next `rows` rows pass grows here
+/// first, one layer at a time, so only one layer's old buffer stands beside the new ones (`KVCache.growAhead`). A
+/// model without the bit keeps growing inside its forward.
+fn growAheadOf(xfm: *Transformer, ctx: *const ForwardCtx, rows: usize) !void {
+    if (!xfm.config.pricesRequest()) return;
+    _ = try ctx.cache.growAhead(rows, xfm.s);
+}
+
 pub fn nativeDrafter(xfm: *const Transformer) ?*const abi.NativeDrafter {
     const b = xfm.plugin orelse return null;
     const spec = b.table.spec orelse return null;
@@ -1485,6 +1524,9 @@ pub fn nativeEveryRound(xfm: *const Transformer) bool {
 pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) !abi.Round {
     const b = xfm.plugin.?;
     if (ctx.ablation != null) try roundServes(xfm, b, ctx);
+    // Nothing grows inside the round's graph: its token and up to `cap` drafts grow the engine's KV first, rows the
+    // decode tick's grow gate priced (`price.decodeRows`). `settleNativeRound` alone truncates after it.
+    try growAheadOf(xfm, ctx, 1 + @as(usize, @min(ask.cap, abi.max_round_tokens)));
     const nd = nativeDrafter(xfm).?;
     const tokens = [_]u32{t1};
     const slot_ids = [_]u32{settle.slotId(b, ctx)};
@@ -1613,6 +1655,9 @@ pub const DraftLaw = struct { temperature: f32, seed: u64 };
 pub fn nativeVerify(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) !Verified {
     const b = xfm.plugin.?;
     if (ctx.ablation != null) try roundServes(xfm, b, ctx);
+    // Nothing grows inside the round's graph: its token and up to `cap` drafts grow the engine's KV first, rows the
+    // decode tick's grow gate priced (`price.decodeRows`). `settleNativeRound` alone truncates after it.
+    try growAheadOf(xfm, ctx, 1 + @as(usize, @min(ask.cap, abi.max_round_tokens)));
     const nd = nativeDrafter(xfm).?;
     const tokens = [_]u32{t1};
     const slot_ids = [_]u32{settle.slotId(b, ctx)};
@@ -1896,7 +1941,7 @@ pub fn auxBinding(xfm: *const Transformer) ?AuxBinding {
     const cache = b.table.cache;
     if (cache.size < @sizeOf(abi.CacheHooks)) return null;
     const hooks = cache.aux orelse return null;
-    if (hooks.size < @sizeOf(abi.AuxHooks)) return null;
+    if (hooks.size < abi.AuxHooks.min_size) return null;
     return .{ .model = b.model, .hooks = hooks };
 }
 
@@ -1923,6 +1968,22 @@ pub fn auxDescribe(xfm: *const Transformer, snap: abi.Handle, out: *abi.AuxSnaps
 pub fn auxPrefixKey(xfm: *const Transformer, ids: []const u32, media: ?Array, out: *u64) abi.Verdict {
     const b = auxBinding(xfm) orelse return abi.Verdict.refuse(.unsupported, "model auxiliary hooks are unavailable or too short");
     return b.hooks.prefix_key(b.model, .of(ids), .{ .ctx = if (media) |m| m.ctx else null }, out);
+}
+
+/// Asks the plugin to hold `tokens` rows of KV for `slot` (`AuxHooks.reserve`): a priced plugin that keeps its own KV
+/// grows it to the rows the engine priced, by the engine's capacity rule (`KVCache.capacityFor`).
+pub fn auxReserve(xfm: *const Transformer, slot: u32, tokens: u64) abi.Verdict {
+    const b = auxBinding(xfm) orelse return abi.Verdict.refuse(.unsupported, "model auxiliary hooks are unavailable or too short");
+    return b.hooks.reserve(b.model, slot, tokens);
+}
+
+/// The model's per-slot arrays beside the engine's caches (`CacheHooks.slot_arrays`), from the `at`-th into `out`; 0
+/// from a model without the hook.
+pub fn auxSlotArrays(xfm: *const Transformer, slot: u32, at: u32, out: []Array) u32 {
+    const b = xfm.plugin orelse return 0;
+    const f = b.table.cache.slotArrays() orelse return 0;
+    const n = f(b.model, slot, at, @ptrCast(out.ptr), @intCast(out.len));
+    return @min(n, @as(u32, @intCast(out.len)));
 }
 
 pub fn auxBeginPrompt(xfm: *const Transformer, slot: u32, prompt: []const u32, media: ?Array, restored_at: u64, capture: bool) abi.Verdict {
@@ -1981,6 +2042,15 @@ pub fn auxBytes(xfm: *const Transformer, snap: abi.Handle) u64 {
     return b.hooks.bytes(b.model, snap);
 }
 
+/// The most bytes a restore of `snap` at `len` allocates at once, a cut's `slice` and `restore_at` together
+/// (`AuxHooks.restore_peak`); twice the snapshot's bytes from a plugin without the hook. The engine claims it first.
+pub fn auxRestorePeak(xfm: *const Transformer, snap: abi.Handle, len: u64) u64 {
+    const b = auxBinding(xfm) orelse return 0;
+    if (snap == null) return 0;
+    if (b.hooks.restorePeak()) |f| return f(b.model, snap, len);
+    return 2 *| b.hooks.bytes(b.model, snap);
+}
+
 pub fn auxFree(xfm: *const Transformer, snap: abi.Handle) void {
     const b = auxBinding(xfm) orelse return;
     if (snap == null) return;
@@ -2028,6 +2098,7 @@ pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ct
         .ablation = try ablated.init(ctxs),
     };
     var out: abi.ForwardOut = .{};
+    for (ctxs) |c| try growAheadOf(xfm, c, 1);
     intree.enterBatch(ctxs);
     const v = b.table.forward(b.model, &f, &out);
     intree.leaveBatch();
@@ -2099,6 +2170,7 @@ pub fn forwardBatchedVerify(xfm: *Transformer, b: *Bound, token_arr: Array, ctxs
         .ablation = try ablated.init(ctxs),
     };
     var out: abi.ForwardOut = .{};
+    for (ctxs) |c| try growAheadOf(xfm, c, @intCast(width));
     intree.enterBatch(ctxs);
     const v = b.table.forward(b.model, &f, &out);
     intree.leaveBatch();
@@ -2419,7 +2491,7 @@ test "absent and short auxiliary tables refuse without calling hooks" {
             7 => hooks.size = @offsetOf(abi.AuxHooks, "import_plan"),
             8 => hooks.size = @offsetOf(abi.AuxHooks, "export_arrays"),
             9 => hooks.size = @offsetOf(abi.AuxHooks, "import_arrays"),
-            10 => hooks.size = @sizeOf(abi.AuxHooks) - 1,
+            10 => hooks.size = abi.AuxHooks.min_size - 1,
             11 => {
                 hooks.size = @sizeOf(abi.AuxHooks);
                 cache.size = @offsetOf(abi.CacheHooks, "aux");
@@ -2675,6 +2747,8 @@ test "plugin driver: a native verify carries the slot's cache, its ops and the s
     var bound: Bound = .{ .table = &Fake.table, .model = &m, .positions = .hybrid };
     var x: Transformer = undefined;
     x.plugin = &bound;
+    // An unpriced model: its round grows nothing ahead.
+    x.config.plugin = null;
     x.batched_kv_append_override = null;
     const zero = [_]u8{0};
     const suppress = mlx.mlx_array_new_data(&zero, &[_]c_int{1}, 1, .bool_);
@@ -2718,6 +2792,8 @@ test "plugin driver: a native round and a finish move moe_seq_offset with cache.
     var bound: Bound = .{ .table = &Fake.table, .model = &m, .positions = .hybrid };
     var x: Transformer = undefined;
     x.plugin = &bound;
+    // An unpriced model: its round grows nothing ahead.
+    x.config.plugin = null;
     x.suppress_mask = null;
     // A model whose layers the engine's cache does not hold (no entries): the settle checks positions only.
     var kv: KVCache = undefined;
@@ -2802,6 +2878,8 @@ test "plugin driver: a native round that reports a position other than its start
     var bound: Bound = .{ .table = &Fake.table, .model = &m, .positions = .hybrid };
     var x: Transformer = undefined;
     x.plugin = &bound;
+    // An unpriced model: its round grows nothing ahead.
+    x.config.plugin = null;
     x.suppress_mask = null;
     var kv: KVCache = undefined;
     kv.entries = &.{};
@@ -2820,4 +2898,103 @@ test "plugin driver: a native round that reports a position other than its start
     Fake.extra = 0;
     _ = try nativeRound(&x, &ctx, 5, .{ .cap = 4 });
     try t.expectEqual(@as(usize, 14), kv.step);
+}
+
+// Bar: nothing grows inside a native round's graph. A priced model's engine KV covers the round's token and drafts
+// before the plugin's step runs; the step then writes inside the capacity it was handed.
+test "plugin driver: a priced native round grows the engine's KV for its rows before its graph" {
+    const t = std.testing;
+    if (mlx.virtualGpu() or mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const Fake = struct {
+        var cache: *KVCache = undefined;
+        var cap_at_step: u64 = 0;
+        fn rowsOf(n: usize) !mlx.mlx_array {
+            var flat = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(flat);
+            try mlx.check(mlx.mlx_arange(&flat, 0, @floatFromInt(n * 8), 1.0, .float32, mlx.gpuStream()));
+            var k = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_reshape(&k, flat, &[_]c_int{ 1, 1, @intCast(n), 8 }, 4, mlx.gpuStream()));
+            return k;
+        }
+        fn step(_: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            cap_at_step = cache.fullFacts().cap;
+            // The round keeps its token alone: one row written, inside the capacity.
+            const k = rowsOf(1) catch return abi.Verdict.refuse(.unsupported, "fixture rows");
+            defer _ = mlx.mlx_array_free(k);
+            var view = cache.update(0, k, k, mlx.gpuStream(), 0) catch return abi.Verdict.refuse(.unsupported, "fixture write");
+            view.deinit();
+            out.round = .{ .n = 1, .accepted = 0, .next_token = 9, .rows = 1, .position = f.positions.slice()[0] + 1 };
+            return .ok;
+        }
+        const drafter: abi.NativeDrafter = .{ .step = &step };
+        const spec: abi.SpecHooks = .{ .native_drafter = &drafter };
+        const cache_hooks: abi.CacheHooks = .{};
+        const weights: abi.WeightHooks = .{};
+        const table: abi.ModelTable = .{ .name = .of("native_fixture"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = &cache_hooks, .spec = &spec, .weights = &weights };
+    };
+    var m: u8 = 0;
+    var bound: Bound = .{ .table = &Fake.table, .model = &m, .positions = .hybrid };
+    // A priced binding: its bill terms say `prices_request`.
+    var binding: plugin_config.Binding = .{ .table = &Fake.table, .bill_terms = .{ .flags = .{ .prices_request = true }, .prices_prompt = false } };
+    var x: Transformer = undefined;
+    x.plugin = &bound;
+    x.suppress_mask = null;
+    x.config.plugin = &binding;
+    x.s = s;
+    x.batched_kv_append_override = null;
+    var kv = try KVCache.init(t.allocator, 1);
+    defer kv.deinit();
+    // Fill the layer's buffer to its capacity: the round's rows pass it.
+    {
+        const k = try Fake.rowsOf(600);
+        defer _ = mlx.mlx_array_free(k);
+        var view = try kv.update(0, k, k, s, 0);
+        view.deinit();
+    }
+    const full = kv.fullFacts().cap;
+    if (full > 600) {
+        const k = try Fake.rowsOf(full - 600);
+        defer _ = mlx.mlx_array_free(k);
+        var view = try kv.update(0, k, k, s, 0);
+        view.deinit();
+    }
+    kv.step = full;
+    Fake.cache = &kv;
+    var off: usize = full;
+    var ctx: ForwardCtx = .{ .cache = &kv, .moe_seq_offset = &off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    _ = try nativeRound(&x, &ctx, 5, .{ .cap = 4 });
+    // The step saw room for the token and its 4 drafts already allocated.
+    try t.expect(Fake.cap_at_step >= full + 5);
+    try t.expectEqual(full + 1, kv.step);
+}
+
+/// A streamed plugin whose Bill sets `BillFlags.prices_request`: `kv` bytes a KV row and a 1 GiB forward.
+const PricedStreamProbe = struct {
+    var kv: u64 = 0;
+    fn prefill(_: *const abi.Parsed, _: u64, _: u32, _: u8, _: u64) callconv(.c) u64 {
+        return 1 << 30;
+    }
+    fn bill(_: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
+        // `BillFlags.prices_request`, bit 5 of the flag word.
+        out.* = .{ .kv_per_token = kv, .prefill_bytes = &prefill, .flags = @bitCast(@as(u32, 1 << 5)) };
+    }
+};
+
+test "driver: a priced streamed plugin's room leaves the engine's price of the cell request, its KV rows included" {
+    var table: abi.ModelTable = undefined;
+    table.bill = &PricedStreamProbe.bill;
+    table.cache = &.{};
+    var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true } } };
+    var cfg = ModelConfig{ .plugin = &binding, .pinned_prefill_chunk = 4096, .pinned_context = 1 << 20 };
+    const l = @import("../../../host/http/server.zig").launch();
+    const saved = l.prefix_cache_capacity;
+    defer l.prefix_cache_capacity = saved;
+    l.prefix_cache_capacity = 0;
+    PricedStreamProbe.kv = 0;
+    const without = streamRoomAt(&cfg, 100 << 30, 8 << 30);
+    PricedStreamProbe.kv = 81_920;
+    const with = streamRoomAt(&cfg, 100 << 30, 8 << 30);
+    // The cell's 17,408 prompt rows at least, at the 5/4 margin: the room was its own forward term alone.
+    try std.testing.expect(without -| with >= abi.stream_room_cell * 81_920 * 5 / 4);
 }

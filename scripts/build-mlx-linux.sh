@@ -14,7 +14,8 @@
 #
 # MLX_BACKEND=omarchy builds the Linux fork tree for Apple Silicon under Linux
 # (mlx-omarchy: upstream MLX + the Honeykrisp Vulkan backend overlay + patches),
-# prepared ONCE with `cd <mlx-omarchy checkout> && scripts/prepare-mlx.sh`.
+# prepared ONCE with `cd <mlx-omarchy checkout> && scripts/prepare-mlx.sh`. Refused until
+# patches/mlx-allocator-accounts.patch is ported to that tree's allocator.
 #
 # mlx-c is the pinned submodule lib/mlxc-src, built against the
 # installed MLX headers with MLX_C_USE_SYSTEM_MLX=ON — exactly the binding
@@ -40,8 +41,10 @@ MLX_BACKEND="${MLX_BACKEND:-cuda}"
 MLX_COMMIT="${MLX_COMMIT:-unknown}"
 case "$MLX_BACKEND" in
   omarchy)
-    MLX_SOURCE="${MLX_SOURCE:?set MLX_SOURCE to the staged Linux mlx tree (mlx-omarchy scripts/prepare-mlx.sh)}"
-    BACKEND_FLAGS=(-DMLX_BUILD_CUDA=OFF -DMLX_BUILD_OMARCHY=ON) ;;
+    # mlx-serve's accounts read every buffer from MLX's allocator (patches/mlx-allocator-accounts.patch); the fork
+    # tree has its own allocator, which the patch does not reach.
+    echo "error: MLX_BACKEND=omarchy: the allocator accounts patch is not ported to the omarchy tree" >&2
+    exit 1 ;;
   cuda|cpu)
     MLX_SOURCE="${MLX_SOURCE:-$ROOT/lib/mlx-src}"
     WORK="$ROOT/.work-mlx-linux-$MLX_BACKEND"
@@ -100,6 +103,11 @@ if [[ "$MLX_COMMIT" != unknown && -f "$STAGE/lib/libmlx.so" && -f "$STAGE/lib/li
   exit 0
 fi
 
+echo "== patch mlx: per-owner accounts in the allocators and the CPU encoder"
+# The files the patch touches (no other patch here touches them) are reset first, so an edited patch replaces the old one.
+ACCOUNTS_PATCH="$ROOT/patches/mlx-allocator-accounts.patch"
+git -C "$MLX_SOURCE" checkout -- $(git -C "$MLX_SOURCE" apply --numstat -p1 "$ACCOUNTS_PATCH" | cut -f3)
+git -C "$MLX_SOURCE" apply -p1 "$ACCOUNTS_PATCH"
 if [[ "$MLX_BACKEND" == cuda ]]; then
   echo "== patch mlx: CUDA fused attention at head dims 256 and 512"
   if grep -q 'load_lane_row' "$MLX_SOURCE/mlx/backend/cuda/scaled_dot_product_attention.cu"; then

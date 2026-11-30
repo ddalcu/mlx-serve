@@ -15,9 +15,16 @@ const sdk_plugin = @import("../plugin.zig");
 const fixture = @import("fixture.zig");
 const test_cache = @import("cache_ops.zig");
 const mlx = @import("../../mlx/ffi.zig");
-const Resident = @import("../weights/resident.zig").Resident;
+const resident_weights = @import("../weights/resident.zig");
+const kit_alloc = @import("../bill/alloc.zig");
+const kit_resident = @import("../bill/resident.zig");
+const load_price = @import("../bill/load.zig");
+const run_mod = @import("../bases/run.zig");
+const Resident = resident_weights.Resident;
 const loadWeightsOpt = @import("../weights/load.zig").loadWeightsOpt;
 const streamed = @import("../weights/streamed.zig");
+const KVCache = @import("../kv/cache.zig").KVCache;
+const accounts = @import("../../mlx/accounts.zig");
 
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
@@ -147,6 +154,23 @@ const EngineRun = struct {
     }
 };
 
+/// A prompt token of the suite's runs: `1 + 7i mod (vocab - 1)`, never 0 and never past the last id. A vocabulary under
+/// 2 has no such token.
+pub fn tokenAt(i: u64, vocab: u32) u32 {
+    std.debug.assert(vocab >= 2);
+    return @intCast(i * 7 % (vocab - 1) + 1);
+}
+
+test "tokenAt: every token is an id of the vocabulary and none is 0" {
+    for ([_]u32{ 2, 7, 8, 64, 151_936 }) |v| {
+        var i: u64 = 0;
+        while (i < 3 * v) : (i += 1) {
+            const t = tokenAt(i, v);
+            try testing.expect(t >= 1 and t < v);
+        }
+    }
+}
+
 fn fail(name: []const u8, comptime what: []const u8, why: Str) error{Conformance} {
     std.debug.print("conformance: plugin {s}: " ++ what ++ " ({s})\n", .{ name, why.slice() });
     return error.Conformance;
@@ -201,6 +225,13 @@ pub const Loaded = struct {
     model: *anyopaque = undefined,
     /// The map's zeroed experts (`Opts.zero_experts`), held to ask whether anything evaluated them.
     zeroed: std.ArrayList(mlx.mlx_array) = .empty,
+    /// The kind of the stream the load runs on (`LoadCtx.stream_kind`); the price check bills at it.
+    kind: model_abi.StreamKind = .cpu,
+    /// MLX active memory before the fixture's weights loaded, on the GPU stream (0 elsewhere).
+    active_before_load: usize = 0,
+    /// The load's peak in an account of its own, on the GPU stream (0 elsewhere): the tensors read, the plugin's load
+    /// and the map freed at its end, as the engine's load runs.
+    load_peak: u64 = 0,
 
     pub const Opts = struct {
         /// The load's settings (`LoadCtx.settings_json`, the parse's too).
@@ -221,19 +252,35 @@ pub const Loaded = struct {
 
     pub fn openWith(io: std.Io, a: Allocator, name: []const u8, table: *const model_abi.ModelTable, fx: fixture.Fixture, opts: Opts) !Loaded {
         const cfg = fx.file("config.json") orelse return error.FixtureWithoutConfig;
-        var self: Loaded = .{ .name = name, .table = table, .staged = try Staged.init(io, a, fx), .stream = if (opts.gpu) mlx.mlx_default_gpu_stream_new() else mlx.mlx_default_cpu_stream_new() };
+        var self: Loaded = .{ .name = name, .table = table, .staged = try Staged.init(io, a, fx), .stream = if (opts.gpu) mlx.mlx_default_gpu_stream_new() else mlx.mlx_default_cpu_stream_new(), .kind = if (opts.gpu) .gpu else .cpu };
         errdefer {
             _ = mlx.mlx_stream_free(self.stream);
             self.staged.deinit();
         }
         if (opts.quantize_experts) try quantizeExperts(io, a, self.staged.path, fx);
+        if (opts.gpu) {
+            // An empty buffer cache: every buffer the load keeps is a fresh one, at MLX's allocation size.
+            _ = mlx.mlx_clear_cache();
+            _ = mlx.mlx_get_active_memory(&self.active_before_load);
+        }
         try expectOk(name, "parse of its fixture", table.parse(&self.staged.dir, .of(cfg), .of(opts.settings), null, false, &self.parsed));
         errdefer table.free_parsed(&self.parsed);
         // The engine's loader reads the fixture's tensors, as it does for a served pack.
         // The towers its parse declares load too, as a served load keeps them.
         const caps = self.parsed.caps;
+        if (opts.gpu) {
+            _ = accounts.close(load_account, accounts.unscoped);
+            accounts.mlx_account_reset_peak(load_account);
+        }
+        const prev_account = if (opts.gpu) accounts.enter(load_account) else 0;
+        // Its bytes go back to the scope the load ran in.
+        defer if (opts.gpu) {
+            accounts.leave(prev_account);
+            _ = accounts.close(load_account, prev_account);
+        };
         var weights = Resident.adopt(try loadWeightsOpt(io, std.heap.c_allocator, self.staged.path, .{ .vision = caps.images or caps.video or caps.audio, .audio_tower = caps.audio }));
-        defer weights.deinit();
+        var weights_live = true;
+        defer if (weights_live) weights.deinit();
         if (opts.zero_experts) {
             var it = weights.weights.map.iterator();
             while (it.next()) |e| if (streamed.expertTensor(e.key_ptr.*)) {
@@ -248,11 +295,17 @@ pub const Loaded = struct {
         }
         const src = weights.source();
         var why: Verdict = .{};
-        self.model = table.load(&.{ .model_dir = .of(self.staged.path), .dir = &self.staged.dir, .parsed = &self.parsed, .settings_json = .of(opts.settings), .stream = .{ .ctx = self.stream.ctx }, .weights = &src, .host = opts.host }, &why) orelse {
+        self.model = table.load(&.{ .model_dir = .of(self.staged.path), .dir = &self.staged.dir, .parsed = &self.parsed, .settings_json = .of(opts.settings), .stream = .{ .ctx = self.stream.ctx }, .weights = &src, .host = opts.host, .stream_kind = self.kind }, &why) orelse {
             // A plugin whose kernels this device cannot run says so by name; the suite has nothing to check here.
             if (why.code == .unsupported) return error.UnsupportedOnThisDevice;
             return fail(name, "load of its fixture", why.why);
         };
+        weights.deinit();
+        weights_live = false;
+        if (opts.gpu) {
+            _ = mlx.mlx_synchronize(self.stream);
+            self.load_peak = accounts.mlx_account_stat_of(load_account).peak;
+        }
         return self;
     }
     pub fn close(self: *Loaded) void {
@@ -388,18 +441,22 @@ fn expectModel(io: std.Io, a: Allocator, s: Subject, t: *const model_abi.ModelTa
     const v = t.parse(&dir, .of("{"), .{}, null, true, &bad);
     if (v.isOk() or v.why.len == 0 or bad.private != null) return fail(name, "a broken config.json is not refused by name", .{});
 
-    var pack = Loaded.open(io, a, name, t, fx) catch |e| if (e == error.UnsupportedOnThisDevice) return else return e;
+    // The load runs on the stream kind the engine serves: the GPU's where it runs Metal kernels.
+    var pack = Loaded.openWith(io, a, name, t, fx, .{ .gpu = servesGpu() }) catch |e| if (e == error.UnsupportedOnThisDevice) return else return e;
     defer pack.close();
     try expectParsed(name, &pack.parsed);
 
-    // Cache layout: one sized entry per layer; it decides whether the bill may price KV.
-    const n_layers = pack.parsed.shell.num_hidden_layers;
+    // Cache layout: one sized entry per layer, the trunk's and the spec-head layers the Bill declares
+    // (`Bill.spec_layers`); it decides whether the bill may price KV.
+    var b_spec: model_abi.Bill = .{};
+    t.bill(&pack.parsed, &.{ .context = 4096, .stream_kind = pack.kind }, &b_spec);
+    const n_layers = pack.parsed.shell.num_hidden_layers + b_spec.specLayers();
     const layers = try a.alloc(model_abi.LayerCache, n_layers + 1);
-    const n = if (t.cache.layout) |f| f(&pack.parsed, null, layers.ptr, @intCast(layers.len)) else n_layers;
-    if (n != n_layers) return fail(name, "cache layout length is not num_hidden_layers", .{});
+    const n = if (t.cache.layout != null) t.cache.readLayout(&pack.parsed, null, layers) else n_layers;
+    if (n != n_layers) return fail(name, "cache layout length is not num_hidden_layers plus Bill.spec_layers", .{});
     var attention: u32 = if (t.cache.layout == null) n else 0;
     if (t.cache.layout != null) for (layers[0..n]) |l| {
-        if (l.size != @sizeOf(model_abi.LayerCache)) return fail(name, "a cache layout entry has another size", .{});
+        if (l.size < model_abi.LayerCache.min_size or l.size > @sizeOf(model_abi.LayerCache)) return fail(name, "a cache layout entry has a size this host does not know", .{});
         if (l.kind == .full or l.kind == .sliding) attention += 1;
     };
 
@@ -410,11 +467,771 @@ fn expectModel(io: std.Io, a: Allocator, s: Subject, t: *const model_abi.ModelTa
     t.bill(&pack.parsed, &shape, &b1);
     t.bill(&pack.parsed, &shape, &b2);
     if (b1.size != @sizeOf(model_abi.Bill)) return fail(name, "bill has another size", .{});
-    inline for (@typeInfo(model_abi.Bill).@"struct".field_names) |f| if (@field(b1, f) != @field(b2, f)) return fail(name, "bill is not deterministic: " ++ f, .{});
+    inline for (@typeInfo(model_abi.Bill).@"struct".field_names) |f| if (!std.meta.eql(@field(b1, f), @field(b2, f))) return fail(name, "bill is not deterministic: " ++ f, .{});
     if (attention == 0 and b1.kv_per_token != 0) return fail(name, "bills KV with no attention layer", .{});
+    // An unpriced model whose estimate is empty (no bytes a token: no KV at its rate or its shell's geometry, no state;
+    // and no fixed bytes a slot) has its requests refused by name by the engine. Listed for every plugin the registry
+    // runs: none that serves today may be.
+    const priced_bill = if (b1.billFlags()) |f| f.prices_request else false;
+    const sh = pack.parsed.shell;
+    const shell_kv = sh.num_hidden_layers > 0 and sh.num_key_value_heads > 0 and sh.head_dim > 0;
+    if (!priced_bill and !pack.parsed.caps.embed and !pack.parsed.caps.streamed_weights and b1.kv_per_token == 0 and !shell_kv and b1.state_per_token == 0 and b1.fixed_slot_bytes == 0)
+        std.debug.print("conformance accounts: plugin {s}: unpriced with an empty estimate (no bytes a token or a slot): its requests would be refused by name\n", .{name});
+    std.debug.print("conformance accounts: plugin {s}: estimate {s}: kv_per_token {d}, shell layers {d} kv heads {d} head dim {d}, state_per_token {d}, fixed_slot_bytes {d}\n", .{ name, if (priced_bill) "priced" else "unpriced", b1.kv_per_token, sh.num_hidden_layers, sh.num_key_value_heads, sh.head_dim, b1.state_per_token, b1.fixed_slot_bytes });
+    try expectBillOnTwoThreads(name, t, &pack.parsed, pack.kind);
+    try expectResidentBytes(t, &pack, if (b1.billFlags()) |f| f.prices_request else false);
+    try listLoadPrice(t, &pack);
 
     inline for (@typeInfo(model_abi.Mode).@"enum".field_names) |f| try expectForward(a, &pack, @field(model_abi.Mode, f));
+    try expectPrice(a, &pack, if (t.cache.layout != null) layers[0..n] else null);
     if (pack.parsed.caps.experts_stream) try expectStreamedExperts(io, a, name, t, fx);
+}
+
+/// The rows the price check's prompt writes: past the sliding ring and the 2,048-key threshold some plugins switch at,
+/// across several chunk ends, and bounded for a fixture's run.
+fn pricePromptRows(ring: u32) u64 {
+    return @min(@max(@as(u64, ring) + 4 * price_chunk, 2048 + 2 * price_chunk), 16_384);
+}
+const price_chunk: u64 = 256;
+
+/// Says one gap the price check found. The check stops at the first: it fails a plugin that sets
+/// `BillFlags.prices_request`, and only prints for one that does not (it keeps the engine's estimate until it moves).
+fn priceGap(name: []const u8, comptime what: []const u8, at: u64, held: u64, billed: u64) void {
+    std.debug.print("conformance: plugin {s}: " ++ what ++ " at {d} rows: holds {d} B, its Bill says {d} B\n", .{ name, at, held, billed });
+}
+
+/// The price contract (`BillFlags.prices_request`, `docs/plugin-abi.md`): a prompt run through a plain cache in chunks
+/// past the sliding ring, then a few decode steps. At every step the full layers' KV is the rows times `kv_per_token`,
+/// the rings' rows times `fixed_slot_bytes` (this cache keeps every row), the recurrent state the `ssm_checkpoint` of
+/// that position (one state copy), and every ring append keeps `CacheFacts.sliding_ring` rows. On a real GPU a prompt
+/// forward's peak past what it adds is at most its `prefill_bytes`. Every plugin leaves the deprecated
+/// `CacheFacts.ssm_state.checkpoint_bytes` at 0.
+fn expectPrice(a: Allocator, pack: *Loaded, layout: ?[]const model_abi.LayerCache) !void {
+    const name = pack.name;
+    const p = &pack.parsed;
+    if (p.cache.ssm_state.checkpoint_bytes != 0) return fail(name, "sets the deprecated CacheFacts.ssm_state.checkpoint_bytes (a checkpoint's bytes are Bill.ssm_checkpoint)", .{});
+    var b0: model_abi.Bill = .{};
+    pack.table.bill(p, &.{ .context = 4096, .stream_kind = pack.kind }, &b0);
+    const priced = if (b0.billFlags()) |f| f.prices_request else false;
+    if (priced) {
+        const f = b0.flags;
+        if (b0.state_per_token != 0) return fail(name, "a priced Bill sets state_per_token (its bytes are ssm_checkpoint's)", .{});
+        if (f.reserves_request or f.decode_room != .by_name) return fail(name, "a priced Bill sets reserves_request or a decode room", .{});
+        try expectLayoutRates(pack, layout);
+    }
+    // A priced plugin with its own prefix-cache state (`CacheHooks.aux`): its reserve, snapshot, restore and decode-end
+    // copy against the price, on a real GPU.
+    if (priced and !mlx.noGpuBackend() and !mlx.virtualGpu()) try expectAuxPrice(a, pack, b0, layout);
+    if (p.caps.embed or p.caps.owns_decode_state) return;
+    // A plugin without the bit is only read for its first gap.
+    const total = if (priced) pricePromptRows(p.cache.sliding_ring) else 2 * price_chunk;
+    const gpu = !mlx.noGpuBackend() and !mlx.virtualGpu();
+    // Work the forward leaves in flight on the GPU is part of its working set and varies run to run (amendment A2):
+    // a priced plugin's prompt runs `price_passes` times, each chunk at the eval cadence the engine serves, and every
+    // peak seen must hold, so the bar holds on the largest.
+    const passes: u32 = if (priced and gpu) price_passes else 1;
+    for (0..passes) |pass| try pricePass(a, pack, layout, priced, total, gpu, pass + 1 == passes);
+}
+
+/// The times a priced plugin's price-check prompt runs on a real GPU.
+const price_passes: u32 = 3;
+
+// ── accounts ──
+//
+// On a real GPU every price-check forward runs in its own account, as the engine scopes it: a prompt chunk in a work
+// account, a decode step in a step account; after it the test cache's arrays move to the slot's keep account (the
+// sweep) and the stream is synchronized. Then the forward's account must be empty (a buffer the slot's arrays do not
+// reach is a missed buffer), the keep account must hold the priced persistent bytes, and the forward's own peak past
+// what it added to the cache must stay under its working-set price (`prefill_bytes`, `decode_bytes`). At a forced
+// ceiling (`MLX_SERVE_GPU_CEILING_MB`, the iPhone-sized proof) each forward's peak beside the keep account must fit it
+// too. A gap is reported per plugin (`AccountReport`), never patched here: a plugin's price is its lane's.
+
+/// The recorder slots the suite uses (above every reserve's table in a test process).
+const acct_work: u32 = accounts.max - 6;
+const acct_step: u32 = accounts.max - 5;
+const acct_keep: u32 = accounts.max - 4;
+
+/// One plugin's account results, printed once at the end of its price check.
+const AccountReport = struct {
+    forwards: u32 = 0,
+    /// The most bytes a forward's account still held at a synchronize point.
+    left_max: u64 = 0,
+    /// The largest gap between the keep account's sized bytes and the priced persistent bytes, and where.
+    keep_gap: i64 = 0,
+    keep_gap_at: u64 = 0,
+    /// The highest ratio (x1000) of a forward's own peak to its working-set price, per kind, and its figures.
+    prompt_peak: u64 = 0,
+    prompt_billed: u64 = 0,
+    decode_peak: u64 = 0,
+    decode_billed: u64 = 0,
+    /// A forward's peak beside the keep account past the forced ceiling (bytes), 0 = none or no ceiling.
+    over_ceiling: u64 = 0,
+
+    fn note(r: *AccountReport, prompt: bool, ws: u64, billed: u64) void {
+        const worse = struct {
+            fn f(peak: u64, bill: u64, old_peak: u64, old_bill: u64) bool {
+                // Compare peak/bill without dividing: a zero bill with any peak is the worst.
+                return @as(u128, peak) * @max(old_bill, 1) > @as(u128, old_peak) * @max(bill, 1);
+            }
+        }.f;
+        if (prompt) {
+            if (worse(ws, billed, r.prompt_peak, r.prompt_billed)) {
+                r.prompt_peak = ws;
+                r.prompt_billed = billed;
+            }
+        } else if (worse(ws, billed, r.decode_peak, r.decode_billed)) {
+            r.decode_peak = ws;
+            r.decode_billed = billed;
+        }
+    }
+
+    fn print(r: AccountReport, name: []const u8, priced: bool) void {
+        const verdict = r.left_max == 0 and r.keep_gap == 0 and r.prompt_peak <= r.prompt_billed and (!priced or r.decode_peak <= r.decode_billed) and r.over_ceiling == 0;
+        std.debug.print("conformance accounts: plugin {s} ({s}): {s}; {d} forwards; synchronize-point leftover max {d} B; keep vs priced persistent {d} B (at {d} rows); prompt peak {d} of {d} B; decode peak {d} of {d} B; past the forced ceiling {d} B\n", .{
+            name,
+            if (priced) "priced" else "unpriced",
+            if (verdict) "PASS" else "GAP",
+            r.forwards,
+            r.left_max,
+            r.keep_gap,
+            r.keep_gap_at,
+            r.prompt_peak,
+            r.prompt_billed,
+            r.decode_peak,
+            r.decode_billed,
+            r.over_ceiling,
+        });
+    }
+};
+
+/// The forced ceiling of an iPhone-sized proof run, in bytes (`MLX_SERVE_GPU_CEILING_MB`, MB); 0 = none forced.
+fn forcedCeiling() u64 {
+    const v = std.c.getenv("MLX_SERVE_GPU_CEILING_MB") orelse return 0;
+    const mb = std.fmt.parseInt(u64, std.mem.span(v), 10) catch return 0;
+    return mb << 20;
+}
+
+/// The sweep of the test cache: every buffer behind its arrays to the keep account.
+fn sweepTestCache(cache: *const test_cache.TestCache) void {
+    var buf: [64]mlx.mlx_array = undefined;
+    var n: usize = 0;
+    const Flush = struct {
+        fn f(b: []mlx.mlx_array) void {
+            _ = accounts.moveArrays(b, acct_keep) catch {};
+        }
+    };
+    for (cache.kv.entries) |*e| {
+        if (!e.initialized) continue;
+        inline for (.{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases }) |x| if (x.ctx != null) {
+            if (n == buf.len) {
+                Flush.f(buf[0..n]);
+                n = 0;
+            }
+            buf[n] = x;
+            n += 1;
+        };
+    }
+    for (cache.entries) |*e| inline for (.{ e.conv_state, e.ssm_state, e.spec_state_seq, e.spec_conv_input, e.spec_state_in }) |x| if (x.ctx != null) {
+        if (n == buf.len) {
+            Flush.f(buf[0..n]);
+            n = 0;
+        }
+        buf[n] = x;
+        n += 1;
+    };
+    if (n > 0) Flush.f(buf[0..n]);
+}
+
+/// One run of the price check's prompt through a fresh test cache, then (on the last pass) its verify round.
+fn pricePass(a: Allocator, pack: *Loaded, layout: ?[]const model_abi.LayerCache, priced: bool, total: u64, gpu: bool, last: bool) !void {
+    const name = pack.name;
+    const p = &pack.parsed;
+    const n_layers = p.shell.num_hidden_layers;
+    const vocab = p.shell.vocab_size;
+    const ring = p.cache.sliding_ring;
+    var b0: model_abi.Bill = .{};
+    pack.table.bill(p, &.{ .context = 4096, .stream_kind = pack.kind }, &b0);
+    const score_width: u32 = if (priced) b0.prefill_score_width else p.shell.head_dim;
+    var cache = try test_cache.TestCache.init(a, n_layers);
+    defer cache.deinit();
+    // The prompt and the decode steps reserved up front, as the engine reserves a request's rows: no append grows.
+    cache.reserve(@intCast(total + 3 + price_verify_rows + model_abi.max_round_tokens + 1));
+    const handles = [_]model_abi.Handle{cache.handle()};
+    var report: AccountReport = .{};
+    const ceiling = forcedCeiling();
+    if (gpu) for ([_]u32{ acct_work, acct_step, acct_keep }) |id| {
+        _ = accounts.close(id, accounts.unscoped);
+    };
+    defer if (gpu and last) report.print(name, priced);
+    var pos: u64 = 0;
+    while (pos < total + 3) {
+        const rows: u32 = if (pos < total) @intCast(@min(price_chunk, total - pos)) else 1;
+        const tokens = try a.alloc(u32, rows);
+        for (tokens, 0..) |*tok, i| tok.* = tokenAt(pos + i, vocab);
+        const held_before = heldKv(&cache, layout, n_layers, ring);
+        var active_before: usize = 0;
+        if (gpu) {
+            _ = mlx.mlx_synchronize(pack.stream);
+            _ = mlx.mlx_clear_cache();
+            _ = mlx.mlx_get_active_memory(&active_before);
+            _ = mlx.mlx_reset_peak_memory();
+        }
+        var fo: model_abi.ForwardOut = .{};
+        const mode: model_abi.Mode = if (rows > 1) .prefill else .decode;
+        // The eval cadence the engine's driver hands this forward (`run.servedEvalEvery`).
+        const every = run_mod.servedEvalEvery(p.cache.ssm_state.entries > 0, score_width, p.shell.head_dim, p.shell.num_attention_heads, p.shell.num_key_value_heads, rows, pos + rows, false);
+        // The forward runs in its own account, as the engine scopes it.
+        const fwd_acct: u32 = if (mode == .prefill) acct_work else acct_step;
+        const keep_before: u64 = if (gpu) accounts.stat(acct_keep).held() else 0;
+        if (gpu) accounts.resetPeak(fwd_acct);
+        const prev_scope = if (gpu) accounts.enter(fwd_acct) else 0;
+        const fwd_v = pack.table.forward(pack.model, &.{ .mode = mode, .rows = rows, .tokens = .of(tokens), .slots = .of(&[_]u32{0}), .positions = .of(&[_]u32{@intCast(pos)}), .caches = .of(&handles), .cache_ops = &test_cache.ops, .eval_every = every }, &fo);
+        if (gpu) accounts.leave(prev_scope);
+        try expectOk(name, "a prompt chunk of the price check", fwd_v);
+        if (fo.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = fo.hidden.ctx });
+        _ = try consumeF32(a, fo.logits);
+        pos += rows;
+        if (gpu) {
+            // The sweep, then a synchronize point: the forward's account must be empty.
+            const fwd_peak = accounts.stat(fwd_acct).peak;
+            sweepTestCache(&cache);
+            _ = mlx.mlx_synchronize(pack.stream);
+            const left = accounts.stat(fwd_acct).held();
+            report.left_max = @max(report.left_max, left);
+            _ = accounts.close(fwd_acct, accounts.unscoped);
+            report.forwards += 1;
+            // The forward's own peak past what it added to the slot, against its working-set price.
+            const keep_now = accounts.stat(acct_keep).held();
+            const added_keep = keep_now -| keep_before;
+            const own = fwd_peak -| added_keep;
+            var fbill: model_abi.Bill = .{};
+            pack.table.bill(p, &.{ .context = pos, .stream_kind = pack.kind }, &fbill);
+            const billed = if (rows > 1)
+                (if (fbill.prefill_bytes) |f| f(p, pos, rows, 0, 0) else 0)
+            else
+                (if (fbill.decodeBytes()) |f| f(p, pos, 1, 0) else 0);
+            report.note(rows > 1, own, billed);
+            if (ceiling > 0 and fwd_peak +| keep_before > ceiling) report.over_ceiling = @max(report.over_ceiling, fwd_peak +| keep_before -| ceiling);
+        }
+        var bill: model_abi.Bill = .{};
+        pack.table.bill(p, &.{ .context = pos, .stream_kind = pack.kind }, &bill);
+        const h = heldKv(&cache, layout, n_layers, ring);
+        var gap = true;
+        // Each K and V buffer at MLX's allocation size on both sides, at the capacity the engine's cache holds it at:
+        // the reserved rows for the full layers, the ring's own for a ring.
+        const full_price = layerBuffersAt(bill, p.shell.act_dtype, layout, ring > 0, false, h.full_cap);
+        const ring_price = layerBuffersAt(bill, p.shell.act_dtype, layout, ring > 0, true, h.ring_cap);
+        if (gpu) {
+            // The keep account against the priced persistent bytes (one state copy).
+            const want: u64 = full_price + ring_price + bill.ssm_checkpoint;
+            const got: u64 = accounts.stat(acct_keep).sized;
+            const d: i64 = @as(i64, @intCast(got)) - @as(i64, @intCast(want));
+            if (@abs(d) > @abs(report.keep_gap)) {
+                report.keep_gap = d;
+                report.keep_gap_at = pos;
+            }
+        }
+        if (h.full != full_price) {
+            priceGap(name, "full-attention KV is not the layout's buffers at its rows (kv_per_token)", pos, h.full, full_price);
+        } else if (h.ring != ring_price) {
+            priceGap(name, "ring KV is not the layout's ring buffers at its rows (fixed_slot_bytes)", pos, h.ring, ring_price);
+        } else if (h.state != bill.ssm_checkpoint) {
+            priceGap(name, "the recurrent state is not ssm_checkpoint at its position", pos, h.state, bill.ssm_checkpoint);
+        } else if (h.ring_ask != 0 and h.ring_ask != ring) {
+            priceGap(name, "a ring append keeps other rows than CacheFacts.sliding_ring", pos, h.ring_ask, ring);
+        } else gap = false;
+        if (!gap and gpu) {
+            // Every forward kind the engine serves is barred against its bill (amendment A8): a prompt chunk against
+            // `prefill_bytes`, a decode step against `decode_bytes`.
+            var peak: usize = 0;
+            _ = mlx.mlx_get_peak_memory(&peak);
+            const added = (h.full + h.ring + h.state) -| (held_before.full + held_before.ring + held_before.state);
+            const ws = peak -| active_before -| added;
+            if (rows > 1) {
+                const billed = if (bill.prefill_bytes) |f| f(p, pos, rows, 0, 0) else 0;
+                gap = ws > billed;
+                if (gap) priceGap(name, "a prompt forward's working set passes its prefill_bytes", pos, ws, billed);
+            } else if (priced) {
+                const billed = if (bill.decodeBytes()) |f| f(p, pos, 1, 0) else 0;
+                gap = ws > billed;
+                if (gap) priceGap(name, "a decode step's working set passes its decode_bytes", pos, ws, billed);
+            }
+        }
+        if (!gap and gpu and h.state > 0 and rows > 1) {
+            // A checkpoint at this position: the engine files one owned copy of every layer's state, which the price
+            // counts as one `ssm_checkpoint`.
+            const ws = try checkpointCopyPeak(pack, &cache);
+            gap = ws > bill.ssm_checkpoint;
+            if (gap) priceGap(name, "a checkpoint's copy of the state passes ssm_checkpoint", pos, ws, bill.ssm_checkpoint);
+        }
+        if (gap) {
+            if (priced) return error.Conformance;
+            return;
+        }
+    }
+    // The verify window and the drafter round, every pass: the bar holds on the worst run (amendment A8).
+    if (priced and gpu) {
+        try expectVerifyRound(a, pack, &cache, pos);
+        try expectDrafterRound(a, pack, &cache, pos);
+    }
+}
+
+/// A priced plugin with its own drafter (`SpecHooks.native_drafter`, active on this load): one greedy round from the
+/// price check's position, as the engine's `nativeRound` runs it, against `decode_bytes` at the round's widest rows (its
+/// token and every draft, `price.decodeRows`'s for a native drafter). Nothing without one.
+fn expectDrafterRound(a: Allocator, pack: *Loaded, cache: *test_cache.TestCache, pos: u64) !void {
+    const spec = pack.table.spec orelse return;
+    if (spec.size < @offsetOf(model_abi.SpecHooks, "native_drafter") + @sizeOf(?*const model_abi.NativeDrafter)) return;
+    const nd = spec.native_drafter orelse return;
+    if (nd.size >= @offsetOf(model_abi.NativeDrafter, "active") + @sizeOf(?*const fn (*anyopaque) callconv(.c) bool)) {
+        if (nd.active) |f| if (!f(pack.model)) return;
+    }
+    const p = &pack.parsed;
+    const tokens = [_]u32{tokenAt(pos, p.shell.vocab_size)};
+    const handles = [_]model_abi.Handle{cache.handle()};
+    const n_layers = p.shell.num_hidden_layers;
+    const ring = p.cache.sliding_ring;
+    const before = heldKv(cache, null, n_layers, ring);
+    var active_before: usize = 0;
+    _ = mlx.mlx_synchronize(pack.stream);
+    _ = mlx.mlx_clear_cache();
+    _ = mlx.mlx_get_active_memory(&active_before);
+    _ = mlx.mlx_reset_peak_memory();
+    const cap: u32 = model_abi.max_round_tokens;
+    var out: model_abi.ForwardOut = .{};
+    try expectOk(pack.name, "a drafter round of the price check", nd.step(pack.model, &.{ .mode = .decode, .rows = 1, .tokens = .of(&tokens), .slots = .of(&[_]u32{0}), .positions = .of(&[_]u32{@intCast(pos)}), .caches = .of(&handles), .cache_ops = &test_cache.ops, .accept_cap = cap, .settles_round = true }, &out));
+    _ = mlx.mlx_synchronize(pack.stream);
+    if (out.logits.ctx != null) _ = try consumeF32(a, out.logits);
+    var peak: usize = 0;
+    _ = mlx.mlx_get_peak_memory(&peak);
+    const after = heldKv(cache, null, n_layers, ring);
+    const added = (after.full + after.ring + after.state) -| (before.full + before.ring + before.state);
+    const ws = peak -| active_before -| added;
+    const rows: u32 = cap + 1;
+    var bill: model_abi.Bill = .{};
+    pack.table.bill(p, &.{ .context = pos + rows, .stream_kind = pack.kind }, &bill);
+    const billed = if (bill.decodeBytes()) |f| f(p, pos + rows, rows, 0) else 0;
+    if (ws > billed) {
+        priceGap(pack.name, "a drafter round's working set passes its decode_bytes", pos, ws, billed);
+        return error.Conformance;
+    }
+}
+
+/// A priced plugin's cache layout names each own-KV layer's geometry (`kv_heads`, `k_dim`, `v_dim`), and at each width
+/// it declares those layers' rows sum to `kv_per_token` (the ring layers' to `fixed_slot_bytes`): the facts the engine
+/// rounds each KV buffer from (`kit.bill.kvLayerBytes`), one fact with this cross-check.
+fn expectLayoutRates(pack: *Loaded, layout: ?[]const model_abi.LayerCache) !void {
+    const name = pack.name;
+    const ls = layout orelse return fail(name, "a priced plugin names no cache layout (CacheHooks.layout), the facts the engine rounds each KV buffer from", .{});
+    const rings = pack.parsed.cache.sliding_ring > 0;
+    var b0: model_abi.Bill = .{};
+    pack.table.bill(&pack.parsed, &.{ .context = 4096, .stream_kind = pack.kind }, &b0);
+    const w = b0.kvWidths();
+    const every = @as(u8, @bitCast(w)) == 0;
+    const widths = [_]struct { bits: u8, on: bool }{
+        .{ .bits = 0, .on = every or w.activation },
+        .{ .bits = 32, .on = w.f32 },
+        .{ .bits = 8, .on = every or w.q8 },
+        .{ .bits = 4, .on = every or w.q4 },
+    };
+    // The engine's affine scheme quantizes whole groups: a width no layer's dims divide into is not one it can store.
+    var groups_fit = true;
+    for (ls) |l| if (l.kv_source < 0 and (l.kind == .full or l.kind == .sliding) and l.kv_heads > 0 and !l.activation_width) {
+        groups_fit = groups_fit and l.k_dim % kit_alloc.affine_group == 0 and l.v_dim % kit_alloc.affine_group == 0;
+    };
+    for (widths) |x| if (x.on and (x.bits == 0 or x.bits == 32 or groups_fit)) {
+        var b: model_abi.Bill = .{};
+        pack.table.bill(&pack.parsed, &.{ .context = 4096, .kv_bits = x.bits, .stream_kind = pack.kind }, &b);
+        for (ls) |l| if (l.kv_source < 0 and (l.kind == .full or l.kind == .sliding) and l.kv_heads > 0 and l.k_dim == 0)
+            return fail(name, "an attention layer of a priced plugin's cache layout names kv_heads but no k_dim", .{});
+        const rows = layoutRowRates(ls, pack.parsed.shell.act_dtype, x.bits, rings);
+        const full = rows.full;
+        const ring = rows.ring;
+        if (full != b.kv_per_token) {
+            priceGap(name, "the cache layout's own-KV layers do not sum to kv_per_token (the 'rows' are the KV bits)", x.bits, full, b.kv_per_token);
+            return error.Conformance;
+        }
+        if (ring != b.fixed_slot_bytes) {
+            priceGap(name, "the cache layout's ring layers do not sum to fixed_slot_bytes (the 'rows' are the KV bits)", x.bits, ring, b.fixed_slot_bytes);
+            return error.Conformance;
+        }
+    };
+}
+
+/// The row bytes a priced layout's own-KV layers add at KV width `bits`, the full layers' and the ring layers' (with
+/// `rings` on): each layer at the store it declares, its affine scales at its `scale_dtype` (the activation dtype when
+/// unset), a layer at `activation_width` at the activation dtype at every width. A layer that names no heads keeps its
+/// rows in a row group and counts nothing here.
+pub fn layoutRowRates(ls: []const model_abi.LayerCache, act: model_abi.DType, bits: u8, rings: bool) struct { full: u64, ring: u64 } {
+    var full: u64 = 0;
+    var ring: u64 = 0;
+    for (ls) |l| {
+        if (l.kv_source >= 0 or (l.kind != .full and l.kind != .sliding) or l.kv_heads == 0 or l.k_dim == 0) continue;
+        const store = kit_alloc.KvStore.atShapeBits(if (l.activation_width) 0 else bits, act).withScales(l.scale_dtype);
+        const row = kit_alloc.kvLayerRowBytes(l.kv_heads, l.k_dim, l.v_dim, store);
+        if (l.kind == .sliding and rings) ring += row else full += row;
+    }
+    return .{ .full = full, .ring = ring };
+}
+
+test "conformance: a layout's affine scales count at the dtype the layer declares, not the activation dtype" {
+    // Two 64-wide layers of 2 heads at 8 bits: one declares f32 scales (a plugin's own KV), one leaves them at bf16.
+    const ls = [_]model_abi.LayerCache{
+        .{ .kv_heads = 2, .k_dim = 128, .v_dim = 128, .scale_dtype = .f32 },
+        .{ .kv_heads = 2, .k_dim = 128, .v_dim = 128 },
+    };
+    const f32_scales: kit_alloc.KvStore = .{ .bits = 8, .elem_bytes = 4 };
+    const bf16_scales: kit_alloc.KvStore = .{ .bits = 8, .elem_bytes = 2 };
+    const got = layoutRowRates(&ls, .bf16, 8, false);
+    try std.testing.expectEqual(kit_alloc.kvLayerRowBytes(2, 128, 128, f32_scales) + kit_alloc.kvLayerRowBytes(2, 128, 128, bf16_scales), got.full);
+    // Packed 2 x 128 bytes a side, plus 2 x 2 groups of scales and biases a side: 4 bytes each at f32, 2 at bf16.
+    try std.testing.expectEqual(@as(u64, 2 * (256 + 2 * 4 * 4)) + 2 * (256 + 2 * 4 * 2), got.full);
+    // Dense widths ignore the scales' dtype.
+    try std.testing.expectEqual(@as(u64, 2 * 2 * (2 * 128 * 2)), layoutRowRates(&ls, .bf16, 0, false).full);
+}
+
+/// The peak of one checkpoint of `cache`'s recurrent state: an owned copy of each layer's conv and scan state, as the
+/// engine's checkpoint capture makes.
+fn checkpointCopyPeak(pack: *Loaded, cache: *const test_cache.TestCache) !u64 {
+    const copy = @import("../../mlx/array.zig").materializedOwnedCopy;
+    var copies: [2 * 256]mlx.mlx_array = undefined;
+    var n: usize = 0;
+    defer for (copies[0..n]) |c| {
+        _ = mlx.mlx_array_free(c);
+    };
+    const r = Rise.begin(pack.stream);
+    for (cache.entries) |l| for ([_]mlx.mlx_array{ l.conv_state, l.ssm_state }) |st| {
+        if (st.ctx == null or n == copies.len) continue;
+        copies[n] = try copy(pack.stream, st);
+        n += 1;
+    };
+    return r.peak(pack.stream);
+}
+
+/// The test-only reply headroom past the prompt the aux phases reserve, so a short reply passes it.
+const aux_reply_rows: u64 = 256;
+
+/// The store the price check's Bill (`Shape.kv_bits` 0) prices: the pack's activation dtype `act`, or f32 for a
+/// plugin that declares f32 alone.
+fn checkStore(b: model_abi.Bill, act: model_abi.DType) kit_alloc.KvStore {
+    const w = b.kvWidths();
+    return .atShapeBits(if (w.f32 and !w.activation) 32 else 0, act);
+}
+
+/// The full layers' KV buffers (`ring` false) or the ring layers' (`ring` true, with `rings` on) at `rows` rows, as the
+/// price counts them: each own-KV layer of `layout` at MLX's allocation size (`kit.bill.kvLayerBytes`), and any part of
+/// the rate (`kv_per_token`, `fixed_slot_bytes`) the layout does not name at the rate.
+fn layerBuffersAt(b: model_abi.Bill, act: model_abi.DType, layout: ?[]const model_abi.LayerCache, rings: bool, ring: bool, rows: u64) u64 {
+    const store = checkStore(b, act);
+    var bytes: u64 = 0;
+    var rate: u64 = 0;
+    if (layout) |ls| for (ls) |l| {
+        if (l.kv_source >= 0 or (l.kind != .full and l.kind != .sliding)) continue;
+        if ((l.kind == .sliding and rings) != ring) continue;
+        const at: kit_alloc.KvStore = if (l.activation_width) .atShapeBits(0, act) else store.withScales(l.scale_dtype);
+        bytes +|= kit_alloc.kvLayerBytes(l.kv_heads, l.k_dim, l.v_dim, rows, at);
+        rate +|= kit_alloc.kvLayerRowBytes(l.kv_heads, l.k_dim, l.v_dim, at);
+    };
+    const named = if (ring) b.fixed_slot_bytes else b.kv_per_token;
+    return bytes +| rows *| (named -| rate);
+}
+
+fn kvBuffersAt(b: model_abi.Bill, act: model_abi.DType, layout: ?[]const model_abi.LayerCache, rings: bool, rows: u64) u64 {
+    return layerBuffersAt(b, act, layout, rings, false, rows);
+}
+
+/// Group `g`'s stores at `rows` rows each, one buffer a store at MLX's allocation size.
+fn storesAt(g: model_abi.RowGroup, rows: u64) u64 {
+    const stores: u64 = @max(g.stores, 1);
+    return stores *| kit_alloc.mlxAllocBytes(rows *| (g.row_bytes / stores));
+}
+
+/// Bytes a priced plugin keeps for `tokens` reserved rows: its KV buffers at `KVCache.capacityFor` rows and each row
+/// group's stores, each buffer at MLX's allocation size.
+fn reservedKvBytes(b: model_abi.Bill, act: model_abi.DType, layout: ?[]const model_abi.LayerCache, rings: bool, tokens: u64) u64 {
+    const rows: u64 = KVCache.capacityFor(@intCast(tokens), @intCast(tokens), 0, @intCast(tokens));
+    var bytes = kvBuffersAt(b, act, layout, rings, rows);
+    for (b.rowGroups()) |g| {
+        const want = (tokens + g.ratio - 1) / @max(g.ratio, 1);
+        bytes +|= storesAt(g, KVCache.capacityFor(@intCast(want), @intCast(want), 0, @intCast(want)));
+    }
+    return bytes;
+}
+
+/// A snapshot of a slot at `seq`: its KV there and one state copy (the price's snapshot and decode-end copy terms),
+/// each buffer at MLX's allocation size.
+fn snapshotPrice(pack: *Loaded, layout: ?[]const model_abi.LayerCache, seq: u64) u64 {
+    var b: model_abi.Bill = .{};
+    pack.table.bill(&pack.parsed, &.{ .context = seq, .stream_kind = pack.kind }, &b);
+    var bytes = kvBuffersAt(b, pack.parsed.shell.act_dtype, layout, pack.parsed.cache.sliding_ring > 0, seq) +| b.ssm_checkpoint;
+    for (b.rowGroups()) |g| bytes +|= storesAt(g, (seq + g.ratio - 1) / @max(g.ratio, 1));
+    return bytes;
+}
+
+/// MLX's peak above active memory since `begin`.
+const Rise = struct {
+    before: usize = 0,
+    fn begin(stream: mlx.mlx_stream) Rise {
+        var r: Rise = .{};
+        _ = mlx.mlx_synchronize(stream);
+        _ = mlx.mlx_clear_cache();
+        _ = mlx.mlx_get_active_memory(&r.before);
+        _ = mlx.mlx_reset_peak_memory();
+        return r;
+    }
+    fn peak(r: Rise, stream: mlx.mlx_stream) u64 {
+        _ = mlx.mlx_synchronize(stream);
+        var p: usize = 0;
+        _ = mlx.mlx_get_peak_memory(&p);
+        return p -| r.before;
+    }
+};
+
+/// The aux phases of a priced plugin with its own prefix-cache state, on slot 0 (and slot 1 for the restore):
+/// `AuxHooks.reserve` at the prompt plus a short reply allocates at most the KV and row-group bytes of those rows;
+/// the prompt-end snapshot holds at most the price's snapshot; a restore's peak is at most `restore_peak` (twice the
+/// snapshot's bytes without it); a reply past the reservation grows by the engine's rule; and the decode-end copy's peak
+/// is at most the price's copy at the committed rows.
+fn expectAuxPrice(a: Allocator, pack: *Loaded, b0: model_abi.Bill, layout: ?[]const model_abi.LayerCache) !void {
+    const rings = pack.parsed.cache.sliding_ring > 0;
+    const name = pack.name;
+    const p = &pack.parsed;
+    if (pack.table.cache.size < @offsetOf(model_abi.CacheHooks, "aux") + @sizeOf(?*const model_abi.AuxHooks)) return;
+    const hooks = pack.table.cache.aux orelse return;
+    if (hooks.size < model_abi.AuxHooks.min_size or !hooks.enabled(pack.model)) return;
+    const m = pack.model;
+    const n: u64 = 2 * price_chunk;
+    const prompt = try a.alloc(u32, n + 8);
+    for (prompt, 0..) |*tok, i| tok.* = tokenAt(i, p.shell.vocab_size);
+    var cache = try test_cache.TestCache.init(a, p.shell.num_hidden_layers);
+    defer cache.deinit();
+    const handles = [_]model_abi.Handle{cache.handle()};
+
+    // The reserve: the KV for the prompt and the test reply, allocated before any forward.
+    try expectOk(name, "an aux prompt setup", hooks.begin_prompt(m, 0, .of(prompt[0..n]), .{ .ctx = null }, 0, true));
+    const reserved = n + aux_reply_rows;
+    const r0 = Rise.begin(pack.stream);
+    try expectOk(name, "AuxHooks.reserve at the prompt and a short reply", hooks.reserve(m, 0, reserved));
+    const reserve_peak = r0.peak(pack.stream);
+    const reserve_price = reservedKvBytes(b0, p.shell.act_dtype, layout, rings, reserved);
+    if (reserve_peak > reserve_price) {
+        priceGap(name, "AuxHooks.reserve allocates more than the KV of its rows", reserved, reserve_peak, reserve_price);
+        return error.Conformance;
+    }
+    var pos: u64 = 0;
+    while (pos < n) : (pos += price_chunk) {
+        var fo: model_abi.ForwardOut = .{};
+        try expectOk(name, "an aux prompt chunk", pack.table.forward(m, &.{ .mode = .prefill, .rows = @intCast(price_chunk), .tokens = .of(prompt[pos..][0..price_chunk]), .slots = .of(&[_]u32{0}), .positions = .of(&[_]u32{@intCast(pos)}), .caches = .of(&handles), .cache_ops = &test_cache.ops }, &fo));
+        if (fo.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = fo.hidden.ctx });
+        _ = try consumeF32(a, fo.logits);
+    }
+
+    // The prompt-end snapshot: at most the price's snapshot of the slot at the prompt.
+    var snap: model_abi.Handle = null;
+    try expectOk(name, "the prompt-end snapshot", hooks.snapshot(m, 0, &snap));
+    defer if (snap != null) hooks.free(m, snap);
+    const snap_bytes = hooks.bytes(m, snap);
+    const snap_price = snapshotPrice(pack, layout, n);
+    if (snap_bytes > snap_price) {
+        priceGap(name, "the prompt-end snapshot holds more than the price's snapshot", n, snap_bytes, snap_price);
+        return error.Conformance;
+    }
+
+    // A restore of it on another slot: its peak is what the engine claims before it.
+    try expectOk(name, "an aux restore's prompt setup", hooks.begin_prompt(m, 1, .of(prompt[0..n]), .{ .ctx = null }, n, false));
+    const claim = if (hooks.restorePeak()) |f| f(m, snap, n) else 2 *| snap_bytes;
+    const r1 = Rise.begin(pack.stream);
+    try expectOk(name, "an aux restore", hooks.restore_at(m, 1, snap, n));
+    const restore_peak = r1.peak(pack.stream);
+    if (restore_peak > claim) {
+        priceGap(name, "a restore's peak passes its restore_peak (or twice the snapshot)", n, restore_peak, claim);
+        return error.Conformance;
+    }
+
+    // A reply past the reservation: each grow by the engine's rule, one store at a time.
+    var cap: u64 = reserved;
+    var at: u64 = n;
+    while (at < reserved + 8) : (at += 1) {
+        if (at + 1 > cap) {
+            const next: u64 = KVCache.capacityFor(@intCast(reserved), 0, @intCast(cap), @intCast(at + 1));
+            const rg = Rise.begin(pack.stream);
+            try expectOk(name, "AuxHooks.reserve of a grow past the reservation", hooks.reserve(m, 0, next));
+            const grow_peak = rg.peak(pack.stream);
+            // The new rows and one old store beside them.
+            const grow_price = reservedKvBytes(b0, p.shell.act_dtype, layout, rings, next) -| reservedKvBytes(b0, p.shell.act_dtype, layout, rings, cap) +| reservedKvBytes(b0, p.shell.act_dtype, layout, rings, cap) / @max(p.shell.num_hidden_layers, 1);
+            if (grow_peak > grow_price) {
+                priceGap(name, "a grow past the reservation allocates more than its new rows and one old store", next, grow_peak, grow_price);
+                return error.Conformance;
+            }
+            cap = next;
+        }
+        var fo: model_abi.ForwardOut = .{};
+        const tok = [_]u32{tokenAt(at, p.shell.vocab_size)};
+        try expectOk(name, "an aux decode step", pack.table.forward(m, &.{ .mode = .decode, .rows = 1, .tokens = .of(&tok), .slots = .of(&[_]u32{0}), .positions = .of(&[_]u32{@intCast(at)}), .caches = .of(&handles), .cache_ops = &test_cache.ops }, &fo));
+        if (fo.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = fo.hidden.ctx });
+        _ = try consumeF32(a, fo.logits);
+    }
+
+    // The decode-end copy: the slot's tokens as a prompt it stands at the end of, captured once more.
+    const held = try a.alloc(u32, at + 1);
+    for (held, 0..) |*tok, i| tok.* = tokenAt(i, p.shell.vocab_size);
+    const rc = Rise.begin(pack.stream);
+    try expectOk(name, "the decode-end capture", hooks.begin_prompt(m, 0, .of(held), .{ .ctx = null }, at, true));
+    var tail: model_abi.Handle = null;
+    try expectOk(name, "the decode-end snapshot", hooks.snapshot(m, 0, &tail));
+    defer if (tail != null) hooks.free(m, tail);
+    const copy_peak = rc.peak(pack.stream);
+    const copy_price = snapshotPrice(pack, layout, at);
+    if (copy_peak > copy_price) {
+        priceGap(name, "the decode-end copy's peak passes the price's copy at its rows", at, copy_peak, copy_price);
+        return error.Conformance;
+    }
+}
+
+/// The rows a verify round of the price check forwards: a draft of three and the token before it.
+const price_verify_rows: u32 = 4;
+
+/// One verify round at `pos`: its working set past what it adds is at most `Bill.decode_bytes` at its rows (the engine
+/// prices a decode or verify forward there; without the hook it prices none).
+fn expectVerifyRound(a: Allocator, pack: *Loaded, cache: *test_cache.TestCache, pos: u64) !void {
+    const p = &pack.parsed;
+    const tokens = try a.alloc(u32, price_verify_rows);
+    for (tokens, 0..) |*tok, i| tok.* = tokenAt(pos + i, p.shell.vocab_size);
+    const handles = [_]model_abi.Handle{cache.handle()};
+    const n_layers = p.shell.num_hidden_layers;
+    const ring = p.cache.sliding_ring;
+    const before = heldKv(cache, null, n_layers, ring);
+    var active_before: usize = 0;
+    _ = mlx.mlx_synchronize(pack.stream);
+    _ = mlx.mlx_clear_cache();
+    _ = mlx.mlx_get_active_memory(&active_before);
+    _ = mlx.mlx_reset_peak_memory();
+    var fo: model_abi.ForwardOut = .{};
+    try expectOk(pack.name, "a verify round of the price check", pack.table.forward(pack.model, &.{ .mode = .verify, .logits = .all_rows, .rows = price_verify_rows, .tokens = .of(tokens), .slots = .of(&[_]u32{0}), .positions = .of(&[_]u32{@intCast(pos)}), .caches = .of(&handles), .cache_ops = &test_cache.ops }, &fo));
+    if (fo.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = fo.hidden.ctx });
+    _ = try consumeF32(a, fo.logits);
+    var peak: usize = 0;
+    _ = mlx.mlx_get_peak_memory(&peak);
+    const after = heldKv(cache, null, n_layers, ring);
+    const added = (after.full + after.ring + after.state) -| (before.full + before.ring + before.state);
+    const ws = peak -| active_before -| added;
+    var bill: model_abi.Bill = .{};
+    pack.table.bill(p, &.{ .context = pos + price_verify_rows, .stream_kind = pack.kind }, &bill);
+    const billed = if (bill.decodeBytes()) |f| f(p, pos + price_verify_rows, price_verify_rows, 0) else 0;
+    if (ws > billed) {
+        priceGap(pack.name, "a verify round's working set passes its decode_bytes", pos, ws, billed);
+        return error.Conformance;
+    }
+}
+
+/// A priced plugin's `WeightHooks.resident_bytes_on` at the stream kind of its load is exactly what the load keeps in
+/// MLX active memory, read right after the load, before any forward: each resident buffer at MLX's allocation size
+/// (`kit.bill.mlxAllocBytes`), no tolerance.
+fn expectResidentBytes(t: *const model_abi.ModelTable, pack: *const Loaded, priced: bool) !void {
+    if (!priced or pack.kind != .gpu) return;
+    var est: u64 = 0;
+    if (t.weights.residentBytesOf()) |f| {
+        // The engine's tensor visitor over the staged pack, as its preflight hands it.
+        var pv: kit_resident.PackVisitor = .{ .io = pack.staged.io, .gpa = std.heap.c_allocator, .model_dir = pack.staged.path, .keep = .{ .p = &pack.parsed, .key = t.weights.keep_key } };
+        const tensors = pv.visitor();
+        const v = f(&pack.parsed, .of(""), pack.kind, &tensors, &est);
+        if (!v.isOk()) return fail(pack.name, "resident_bytes_of refuses its own fixture", v.why);
+    } else {
+        const f = t.weights.residentBytesOn() orelse return;
+        // `shards` is what the ABI names: the safetensors bytes the staged pack's index names, as the engine's
+        // preflight hands it (after any rewrite of the staged files, `Opts.quantize_experts`).
+        const shards = resident_weights.shardBytes(pack.staged.io, pack.staged.path);
+        if (!f(&pack.parsed, .of(pack.staged.path), .of(""), shards, pack.kind, &est).isOk()) return;
+    }
+    _ = mlx.mlx_synchronize(pack.stream);
+    var now: usize = 0;
+    _ = mlx.mlx_get_active_memory(&now);
+    const kept = now -| pack.active_before_load;
+    if (est != kept) {
+        priceGap(pack.name, "the load keeps other bytes than its resident_bytes_on", 0, kept, est);
+        return error.Conformance;
+    }
+}
+
+/// The recorder slot a fixture's load is measured in, past the ones a reserve opens.
+const load_account: u32 = accounts.max - 3;
+
+/// The load's price as the engine's preflight makes it over the staged pack (`sdk/bill/load.zig`: the kept bytes the
+/// plugin's resident bill names, else the shards', and the largest join and the transient beside them) against the
+/// load's measured peak, listed per plugin. GAP: the load held more than its price.
+fn listLoadPrice(t: *const model_abi.ModelTable, pack: *const Loaded) !void {
+    if (pack.kind != .gpu) return;
+    const io = pack.staged.io;
+    const gpa = std.heap.c_allocator;
+    const shards = resident_weights.shardBytes(io, pack.staged.path);
+    var exact = shards;
+    var pv: kit_resident.PackVisitor = .{ .io = io, .gpa = gpa, .model_dir = pack.staged.path, .keep = .{ .p = &pack.parsed, .key = t.weights.keep_key } };
+    const tensors = pv.visitor();
+    const v: Verdict = if (t.weights.residentBytesOf()) |f|
+        f(&pack.parsed, .of(""), pack.kind, &tensors, &exact)
+    else if (t.weights.residentBytesOn()) |f|
+        f(&pack.parsed, .of(pack.staged.path), .of(""), shards, pack.kind, &exact)
+    else if (t.weights.resident_bytes) |f|
+        f(&pack.parsed, .of(pack.staged.path), .of(""), shards, &exact)
+    else
+        .ok;
+    if (!v.isOk()) return fail(pack.name, "its resident bill refuses its own fixture", v.why);
+    const pt = load_price.packTransient(io, gpa, pack.staged.path, .{ .p = &pack.parsed, .key = t.weights.keep_key });
+    const claim: load_price.LoadClaim = .{ .exact = exact, .join = pt.join, .transient = load_price.loadTransientBytes(pt, 0, 0, 0) };
+    std.debug.print("conformance load: plugin {s}: {s}; peak {d} B of price {d} B (exact {d}, largest join {d}, transient {d})\n", .{ pack.name, if (pack.load_peak > claim.figure()) "GAP" else "OK", pack.load_peak, claim.figure(), claim.exact, claim.join, claim.transient });
+}
+
+/// Whether the engine serves this device's plugins on the GPU stream: it runs Metal kernels there.
+fn servesGpu() bool {
+    return !mlx.noGpuBackend() and !mlx.virtualGpu();
+}
+
+/// `bill` is pure and called from any thread: the same Bills on two threads at once as on one, at several contexts.
+fn expectBillOnTwoThreads(name: []const u8, t: *const model_abi.ModelTable, p: *const model_abi.Parsed, kind: model_abi.StreamKind) !void {
+    const contexts = [_]u64{ 1, 4096, 65_536, 1 << 20 };
+    const Run = struct {
+        fn bills(tt: *const model_abi.ModelTable, pp: *const model_abi.Parsed, k: model_abi.StreamKind, out: *[contexts.len]model_abi.Bill) void {
+            for (contexts, out) |c, *b| {
+                b.* = .{};
+                tt.bill(pp, &.{ .context = c, .stream_kind = k }, b);
+            }
+        }
+    };
+    var one: [contexts.len]model_abi.Bill = undefined;
+    Run.bills(t, p, kind, &one);
+    var left: [contexts.len]model_abi.Bill = undefined;
+    var right: [contexts.len]model_abi.Bill = undefined;
+    const th = try std.Thread.spawn(.{}, Run.bills, .{ t, p, kind, &left });
+    Run.bills(t, p, kind, &right);
+    th.join();
+    for (one, left, right) |o, l, r| inline for (@typeInfo(model_abi.Bill).@"struct".field_names) |f| {
+        if (!std.meta.eql(@field(o, f), @field(l, f)) or !std.meta.eql(@field(o, f), @field(r, f))) return fail(name, "bill differs on two threads at once: " ++ f, .{});
+    };
+}
+
+/// What `cache` holds by the price's terms, and the capacity the full layers' and the ring layers' buffers are at.
+const HeldKv = struct { full: u64 = 0, ring: u64 = 0, state: u64 = 0, ring_ask: u32 = 0, full_cap: u64 = 0, ring_cap: u64 = 0 };
+
+/// What `cache` holds by the price's terms; a sliding layer without a ring (`ring` 0) is held as a full layer is.
+fn heldKv(cache: *const test_cache.TestCache, layout: ?[]const model_abi.LayerCache, n_layers: u32, ring: u32) HeldKv {
+    var h: HeldKv = .{};
+    for (0..n_layers) |i| {
+        const got = cache.held(i);
+        h.state += got.state;
+        if (got.ring != 0) h.ring_ask = got.ring;
+        const l: model_abi.LayerCache = if (layout) |ls| ls[i] else .{};
+        if (l.kv_source >= 0) continue;
+        const as_ring = l.kind == .sliding and ring > 0;
+        if (l.kind != .full and l.kind != .sliding) continue;
+        if (as_ring) {
+            h.ring += got.kv;
+            h.ring_cap = @max(h.ring_cap, got.cap);
+        } else {
+            h.full += got.kv;
+            h.full_cap = @max(h.full_cap, got.cap);
+        }
+    }
+    return h;
 }
 
 /// A plugin that streams its experts (`Caps.experts_stream`) serves the same logits streamed as in memory, over its
@@ -497,7 +1314,7 @@ fn promptThenStep(a: Allocator, pack: *Loaded) ![]f32 {
     const out = try a.alloc(f32, 2 * vocab);
     for ([_]u32{ 4, 1 }, [_]u32{ 0, 4 }, 0..) |rows, pos, k| {
         const tokens = try a.alloc(u32, rows);
-        for (tokens, 0..) |*tok, i| tok.* = @intCast((pos + i) * 7 % vocab + 1);
+        for (tokens, 0..) |*tok, i| tok.* = tokenAt(pos + i, vocab);
         const handles = [_]model_abi.Handle{cache.handle()};
         var fo: model_abi.ForwardOut = .{};
         const mode: model_abi.Mode = if (rows > 1) .prefill else .decode;

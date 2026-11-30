@@ -11,6 +11,10 @@ const plugin_media = @import("plugin/media.zig");
 const abi = @import("../../abi/plugin.zig");
 const model_registry_mod = @import("../../host/registry/registry.zig");
 const log = @import("../../sdk/util/log.zig");
+const price_mod = @import("admission/price.zig");
+const reserve_live = @import("admission/reserve_live.zig");
+const models = @import("admission/models.zig");
+const transformer_mod = @import("transformer.zig");
 const VisionEncoder = vision_mod.VisionEncoder;
 
 const Scheduler = @import("scheduler.zig").Scheduler;
@@ -28,16 +32,39 @@ pub const EmbedRequest = @import("../../host/gpu_thread/requests.zig").EmbedRequ
 /// Plan 05 Phase D: routes the encode through `req.model.vision_encoder`,
 /// not the scheduler's borrowed-view singleton — each LoadedModel has its
 /// own vision encoder when applicable.
-pub fn runVisionEncode(sch: *Scheduler, req: *VisionEncodeRequest) void {
+/// Returns false when the job's claim waits in the reserve's new-work queue: the caller puts it back at the head of
+/// `vision_queue`, and the drain takes no vision job until the grant.
+pub fn runVisionEncode(sch: *Scheduler, req: *VisionEncodeRequest) bool {
     const vision_enc = req.model.vision_encoder orelse {
         finishVisionRequest(sch, req, "VisionEncoderNotLoaded");
-        return;
+        return true;
     };
     if (req.items.len == 0) {
         finishVisionRequest(sch, req, "EmptyImages");
-        return;
+        return true;
     }
+    // The rows the cache keeps are the job's own output rows, moved into the encoder cache's account when cached
+    // (LJ14): the claim prices them once, as rows, and no cache room beside them.
+    const claim = price_mod.visionJobBytes(req.model.config, &vision_enc.config, req.items.len, 0);
+    switch (reserve_live.startJob(sch, .vision, claim)) {
+        .started => {},
+        .waiting => return false,
+        .refused => {
+            log.warn("[admission] vision job refused: its {d} MB claim does not fit even alone\n", .{claim >> 20});
+            finishVisionRequest(sch, req, "InsufficientMemory");
+            return true;
+        },
+    }
+    // The rows handed back to the request outlive the job: they are the process's until the prompt that splices them
+    // frees them (the prompt's claim prices its media rows).
+    defer reserve_live.endJobInto(sch, .vision, .{ .index = @import("admission/accounts.zig").process, .gen = 1 });
+    const job_scope = reserve_live.scope(sch, reserve_live.jobAccount(sch, .vision));
+    defer job_scope.leave();
+    encodeVisionClaimed(sch, req, vision_enc);
+    return true;
+}
 
+fn encodeVisionClaimed(sch: *Scheduler, req: *VisionEncodeRequest, vision_enc: *vision_mod.VisionEncoder) void {
     var emb_parts = std.ArrayList(mlx.mlx_array).empty;
     defer emb_parts.deinit(req.allocator);
     var cached: usize = 0;
@@ -60,6 +87,8 @@ pub fn runVisionEncode(sch: *Scheduler, req: *VisionEncodeRequest) void {
                 return;
             };
             vision_enc.emb_cache.put(vision_enc.allocator, key, emb, vision_mod.EmbeddingCache.CAP_BYTES, epoch);
+            // A cached piece's rows move from the job to the encoder cache's entry account (the store move).
+            models.storeEncoderRows(sch, vision_enc, emb);
         }
         req.item_tokens[i] = @intCast(mlx.getShape(emb)[1]);
         if (vision_enc.plugin_media) |*pm| keepRun(req, pm, key, i) catch |err| {
@@ -277,8 +306,36 @@ fn finishVisionRequest(sch: *Scheduler, req: *VisionEncodeRequest, err_name: []c
 /// Service one embedding request on the inference thread. Runs the batched
 /// forward pass via `generate.computeEmbeddingsBatch(xfm, ...)`, which resets
 /// the global xfm.cache before every sub-batch, and wakes the conn thread.
-pub fn runEmbedRequest(sch: *Scheduler, req: *EmbedRequest) void {
+/// Returns false when the job's claim waits in the reserve's new-work queue (as `runVisionEncode`).
+pub fn runEmbedRequest(sch: *Scheduler, req: *EmbedRequest) bool {
     const xfm_ptr = req.model.transformer.?;
+    const claim = if (req.model.config) |cfg| price_mod.embedJobBytes(cfg, embedRows(req.token_seqs)) else 0;
+    switch (reserve_live.startJob(sch, .embed, claim)) {
+        .started => {},
+        .waiting => return false,
+        .refused => {
+            log.warn("[admission] embedding job refused: its {d} MB claim does not fit even alone\n", .{claim >> 20});
+            // The job owns its media rows until it ends, run or not.
+            if (req.vision_embeddings) |v| _ = mlx.mlx_array_free(v);
+            finishEmbedRequest(sch, req, "InsufficientMemory");
+            return true;
+        },
+    }
+    defer reserve_live.endJob(sch, .embed);
+    const job_scope = reserve_live.scope(sch, reserve_live.jobAccount(sch, .embed));
+    defer job_scope.leave();
+    embedClaimed(sch, req, xfm_ptr);
+    return true;
+}
+
+/// The rows of an embedding job's largest sub-batch: the token budget, or the longest input, which runs alone.
+fn embedRows(seqs: []const []const u32) u64 {
+    var longest: usize = 0;
+    for (seqs) |q| longest = @max(longest, q.len);
+    return @max(@import("embed/pooling.zig").EMBED_TOKEN_BUDGET, longest);
+}
+
+fn embedClaimed(sch: *Scheduler, req: *EmbedRequest, xfm_ptr: *transformer_mod.Transformer) void {
     // Held in a local: the request lives on the waiting thread's stack and is gone once `done` is observed.
     const vision = req.vision_embeddings;
     defer if (vision) |v| {

@@ -33,11 +33,81 @@ pub fn mlxCacheLimitBytes(total_ram: u64) u64 {
 /// same-boot A/B off-switch. Anything unparseable falls through to the default
 /// rather than silently disabling the cap.
 pub fn mlxCacheLimitFromEnv(raw: ?[]const u8, total_ram: u64) u64 {
+    return mlxCacheLimitOn(raw, total_ram, @import("build_options").ios);
+}
+
+/// The iOS value of the one pool limit: under iOS jetsam ceilings pool growth DURING a diffusion denoise loop is what
+/// kills the app, and 384 MB keeps step-to-step buffer reuse while returning everything else to the OS as it frees.
+pub const ios_pool_limit_bytes: u64 = 384 << 20;
+
+/// PURE: the one pool limit on a platform (`ios`), the env override first.
+pub fn mlxCacheLimitOn(raw: ?[]const u8, total_ram: u64, ios: bool) u64 {
     if (raw) |v| {
         const trimmed = std.mem.trim(u8, v, " \t\r\n");
         if (std.fmt.parseInt(u64, trimmed, 10) catch null) |n| return n;
     }
+    if (ios) return ios_pool_limit_bytes;
     return mlxCacheLimitBytes(total_ram);
+}
+
+// ── the one pool limit ──
+//
+// The engine is the only code that sets MLX's buffer-pool limit (`mlx_set_cache_limit`), here; it records the limit it
+// set, which the reserve's pool room reads (`memory_ceiling.poolRoomNow`). A plugin asks through the host's `pool`
+// hook: a raise inside its job's or slot's claim, or a keep that parks named buffers in the pool past the limit.
+
+/// The limit MLX's pool holds now as this file last set it; 0 = none set (MLX's own default).
+var pool_limit: std.atomic.Value(u64) = .init(0);
+
+/// The pool limit the engine set, 0 when it set none.
+pub fn poolLimit() u64 {
+    return pool_limit.load(.acquire);
+}
+
+/// The one setter: MLX's pool limit becomes `bytes`; returns the limit before (MLX's own when none was set).
+pub fn setPoolLimit(bytes: u64) u64 {
+    var prev: usize = 0;
+    _ = mlx.mlx_set_cache_limit(&prev, @intCast(@min(bytes, std.math.maxInt(usize))));
+    pool_limit.store(bytes, .release);
+    return prev;
+}
+
+/// A raise of the pool limit to at least `bytes` for one job or slot (inside its claim); `restore` puts the limit
+/// before it back. A raise never lowers a higher limit.
+pub const PoolRaise = struct {
+    prev: u64,
+    raised: bool,
+
+    pub fn restore(r: PoolRaise) void {
+        if (r.raised) _ = setPoolLimit(r.prev);
+    }
+};
+
+pub fn raisePool(bytes: u64) PoolRaise {
+    const now = poolLimit();
+    if (now != 0 and now >= bytes) return .{ .prev = now, .raised = false };
+    const prev = setPoolLimit(bytes);
+    return .{ .prev = if (now != 0) now else prev, .raised = true };
+}
+
+/// A keep: frees `xs` into MLX's pool even past its limit (the limit is lifted while they are freed, then put back), so
+/// the next forward of the same sizes reuses their buffers. Their bytes are the caller's prompt class: its claim, which
+/// its work account no longer holds once they are freed, keeps them reserved.
+pub fn keepInPool(xs: []const mlx.mlx_array) void {
+    if (xs.len == 0) return;
+    const limit = poolLimit();
+    var prev: usize = 0;
+    const lifted = mlx.mlx_set_cache_limit(&prev, std.math.maxInt(usize)) == 0;
+    // The last array freed is the newest in the pool, the last a trim would take.
+    var i = xs.len;
+    while (i > 0) {
+        i -= 1;
+        if (xs[i].ctx != null) _ = mlx.mlx_array_free(xs[i]);
+    }
+    if (lifted) {
+        var tmp: usize = 0;
+        _ = mlx.mlx_set_cache_limit(&tmp, if (limit != 0) @intCast(@min(limit, std.math.maxInt(usize))) else prev);
+    }
 }
 
 /// Impure wrapper: apply the cap to the live MLX allocator. Called ONCE from
@@ -50,11 +120,9 @@ pub fn mlxCacheLimitFromEnv(raw: ?[]const u8, total_ram: u64) u64 {
 pub fn applyMlxCacheLimit() void {
     const cap = mlxCacheLimitFromEnv(env.span(.MLX_SERVE_CACHE_LIMIT), metrics.getTotalMemBytes());
     if (cap == 0) return;
-    var prev: usize = 0;
-    _ = mlx.mlx_set_cache_limit(&prev, @intCast(cap));
+    const prev = setPoolLimit(cap);
     if (prev < cap) {
-        var tmp: usize = 0;
-        _ = mlx.mlx_set_cache_limit(&tmp, prev);
+        _ = setPoolLimit(prev);
         return;
     }
     log.info("[mem] MLX buffer-pool cap {d} MB (was {d} MB)\n", .{ cap >> 20, prev >> 20 });

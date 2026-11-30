@@ -636,9 +636,10 @@ and `constraint` point into the handler's frame, which was freed while a tick's 
 ### Concurrent long prompts were each admitted against the same free memory
 Defect: four 64K requests on a 27B were all admitted against the same 19.9 GB; on macOS 26.5 that was an IOGPU kernel
 panic. Then restored 32K prompts still overran: a restored prefix shares cached buffers until its first append, so
-active memory does not move at admit. Fix: the inference thread re-bills before each prefill (`slotHoldsForMemory`;
-with company it waits in `pending`, alone it proceeds); `PromiseLedger` counts what admitted requests were promised
-and have not allocated; `osReserveBytes` stays out of the plan; DFlash context K/V is billed per row. Guard:
+active memory does not move at admit. Fix: one reserve (`admission/reserve.zig`) keeps a record per owner, and each
+record counts what it was priced and does not hold yet (a shared restore is the hot cache's, so it counts); a prompt is
+checked once before any restore and waits in the new-work queue, restoring nothing, until its grant;
+`osReserveBytes` stays out of the plan; DFlash context K/V is billed per row. Guard:
 `tests/test_memory_pressure_4way.sh`.
 
 ### A chunk boundary is the only yield point, so the chunk is the stall
@@ -689,7 +690,7 @@ token decides it. Guard: `StopStream` test + stream == non-stream in `tests/test
 ### A media job held the inference thread for its whole life
 Defect: pi on GLM-5.3 showed "Operation aborted" for 10 minutes while its own textured 3D job ran. Fix: every
 backend's step poll is `Progress.boundary()`, which serves chat for as long as the step took; pure-CPU stages run on a
-worker (`gen_sse.offload`); the job's peak is billed to chat admission (`gen_reserve_bytes`); decode clocks reset at
+worker (`gen_sse.offload`); the job's peak is a claim on its reserve record, beside every chat record; decode clocks reset at
 each boundary so a media step never folds into the round-cost table. Guard: `tests/test_gen_chat_interleave.sh`.
 
 ### An image turn never reached the SSD tier (#494, #782)

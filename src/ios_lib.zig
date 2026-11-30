@@ -124,15 +124,13 @@ fn run(models_dir: []const u8, host: []const u8, port: u16, ctx_size: u32, max_r
     // SigLIP tower costs a few hundred MB but "what is this picture" is a
     // headline feature). Text-only checkpoints skip it automatically.
 
-    // Cap MLX's buffer cache. On macOS the allocator may park freed buffers
-    // without bound (the wired limit is huge); under iOS jetsam ceilings that
-    // cache growth DURING a diffusion denoise loop is what kills the app —
-    // the post-generation clear in the scheduler only helps between requests.
-    // 384 MB keeps step-to-step buffer reuse (the perf win) while returning
-    // everything else to the OS as it frees.
-    var old_cache_limit: usize = 0;
-    _ = mlx.mlx_set_cache_limit(&old_cache_limit, 384 * 1024 * 1024);
-    log.info("[ios] mlx cache limit: 384 MB (was {d} MB)\n", .{old_cache_limit / (1024 * 1024)});
+    // Cap MLX's buffer cache at the engine's one pool limit, whose iOS value is 384 MB (`mlx/state.zig`
+    // `ios_pool_limit_bytes`), through its one setter: the reserve's pool room reads the same limit, so what admission
+    // leaves for the pool is what MLX may park. Under iOS jetsam ceilings unbounded pool growth during a diffusion
+    // denoise loop is what kills the app.
+    const pool_limit = @import("mlx/state.zig").mlxCacheLimitFromEnv(@import("env.zig").span(.MLX_SERVE_CACHE_LIMIT), 0);
+    const old_cache_limit = @import("mlx/state.zig").setPoolLimit(pool_limit);
+    log.info("[ios] mlx cache limit: {d} MB (was {d} MB)\n", .{ pool_limit >> 20, old_cache_limit / (1024 * 1024) });
     mlx_state.applyMlxInt8Pin();
 
     // Discover models under the app's models root (empty/missing dir → none;

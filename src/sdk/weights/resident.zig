@@ -21,7 +21,7 @@ pub const Resident = struct {
 
     /// The formats' view; borrows `self`, which must not move while it is in use.
     pub fn source(self: *const Resident) abi.Source {
-        return .{ .ctx = @constCast(self), .get = get, .resident = true, .release = release };
+        return .{ .ctx = @constCast(self), .get = get, .resident = true, .release = release, .replace = replace };
     }
 
     /// The whole map behind `src` when it is a resident source, moved out (the source is left empty): an in-tree
@@ -43,6 +43,11 @@ pub const Resident = struct {
     fn release(ctx: ?*anyopaque, a: abi.Array) callconv(.c) bool {
         const self: *Resident = @ptrCast(@alignCast(ctx.?));
         return self.weights.removeArray(.{ .ctx = a.ctx });
+    }
+
+    fn replace(ctx: ?*anyopaque, a: abi.Array, with: abi.Array) callconv(.c) bool {
+        const self: *Resident = @ptrCast(@alignCast(ctx.?));
+        return self.weights.replaceArray(.{ .ctx = a.ctx }, .{ .ctx = with.ctx });
     }
 };
 
@@ -141,6 +146,18 @@ pub const Weights = struct {
         return false;
     }
 
+    /// `replace` by handle: the entry holding `arr` takes `with` and frees `arr`; false (`with` still the caller's)
+    /// when no entry holds it.
+    pub fn replaceArray(self: *Weights, arr: mlx.mlx_array, with: mlx.mlx_array) bool {
+        var it = self.map.valueIterator();
+        while (it.next()) |v| if (v.ctx == arr.ctx) {
+            _ = mlx.mlx_array_free(v.*);
+            v.* = with;
+            return true;
+        };
+        return false;
+    }
+
     pub fn count(self: *const Weights) u32 {
         return @intCast(self.map.count());
     }
@@ -189,6 +206,37 @@ pub fn freeShardSet(set: *std.StringHashMapUnmanaged(void)) void {
     var keys = set.keyIterator();
     while (keys.next()) |k| std.heap.page_allocator.free(k.*);
     set.deinit(std.heap.page_allocator);
+}
+
+/// The safetensors bytes `model_dir`'s index names (every `*.safetensors` when it has no usable index): the `shards` a
+/// plugin's `WeightHooks.resident_bytes` prices from. 0 when the directory can't be read. A stray shard beside the
+/// indexed ones (issue #274) is dead weight and not counted; symlinked weights count (an HF hub-cache snapshot is all
+/// symlinks).
+pub fn shardBytes(io: std.Io, model_dir: []const u8) u64 {
+    var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{ .iterate = true }) catch return 0;
+    defer dir.close(io);
+    var referenced = indexShardSet(io, dir);
+    defer if (referenced) |*r| freeShardSet(r);
+    var it = dir.iterate();
+    var total: u64 = 0;
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .file and entry.kind != .sym_link) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
+        if (referenced) |r| if (!r.contains(entry.name)) continue;
+        const st = dir.statFile(io, entry.name, .{}) catch continue;
+        if (st.kind != .file) continue;
+        total += @intCast(st.size);
+    }
+    // Shards the index names in a subdirectory.
+    if (referenced) |r| {
+        var kit = r.keyIterator();
+        while (kit.next()) |name| {
+            if (std.mem.indexOfScalar(u8, name.*, '/') == null or std.mem.indexOf(u8, name.*, "..") != null) continue;
+            const st = dir.statFile(io, name.*, .{}) catch continue;
+            if (st.kind == .file) total += @intCast(st.size);
+        }
+    }
+    return total;
 }
 
 /// Load ONE safetensors file into a Weights map, tensors as stored (lazy), on
@@ -279,5 +327,21 @@ test "resident: a release drops the source's own handle, and refuses one it does
     try testing.expect(src.releaseTensor(.{ .ctx = a.ctx }));
     try testing.expectEqual(@as(?*anyopaque, null), src.tensor("x.weight").ctx);
     try testing.expect(src.tensor("y.weight").ctx != null);
+    try testing.expectEqual(@as(u32, 1), r.weights.count());
+}
+
+test "resident: a replace swaps the source's own handle for the one it is given, and refuses one it does not hold" {
+    var w = Weights.init(testing.allocator);
+    const a = mlx.mlx_array_new_float(2.0);
+    try w.put("x.weight", a);
+    var r = Resident.adopt(w);
+    defer r.deinit();
+    const src = r.source();
+    const other = mlx.mlx_array_new_float(4.0);
+    defer _ = mlx.mlx_array_free(other);
+    const with = mlx.mlx_array_new_float(5.0);
+    try testing.expect(!src.replaceTensor(.{ .ctx = other.ctx }, .{ .ctx = with.ctx }));
+    try testing.expect(src.replaceTensor(.{ .ctx = a.ctx }, .{ .ctx = with.ctx }));
+    try testing.expectEqual(with.ctx, src.tensor("x.weight").ctx);
     try testing.expectEqual(@as(u32, 1), r.weights.count());
 }

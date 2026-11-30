@@ -66,6 +66,12 @@ pub const PersistentSsmGroup = struct {
     layers: []SSMCacheEntry = &.{},
     kinds: []SsmMergeKind = &.{},
     live: bool = false,
+    /// The reserve's group account (`admission/steps.zig` `adoptGroups`) holding the merged layers, as its handle's
+    /// bits; 0 = none opened yet. Kept across `clear`: the account outlives one membership.
+    account: u64 = 0,
+    /// The group's claim: the merged layers' exact bytes, claimed before a batched step merges (`steps.claimGroup`)
+    /// and released once the group splits (`steps.settleGroup`). Kept across `clear`.
+    rec: @import("../admission/reserve.zig").Record = .{ .phase = .decode },
 
     pub fn matches(self: *const PersistentSsmGroup, ctxs: []const *ForwardCtx) bool {
         if (!self.live or self.n != ctxs.len) return false;

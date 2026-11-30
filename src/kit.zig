@@ -20,6 +20,9 @@ pub const host = @import("sdk/host.zig");
 pub const dylib = @import("sdk/dylib.zig");
 /// `generation_config.json` into `Shell.gen`.
 pub const generation = @import("sdk/config/generation.zig");
+/// A config.json read the way the engine reads it: fields, the quant block, the eos ids and the pack's activation dtype
+/// (`actDtype`, amendment A4).
+pub const json = @import("sdk/config/json.zig");
 /// WAV encoding for audio backends.
 pub const wav = @import("sdk/media/wav.zig");
 /// The Neural Engine's MIL builder: its text and weight blob are what `Host.ane().program_create` compiles.
@@ -67,10 +70,26 @@ pub const bases = struct {
         pub const state = @import("sdk/bases/blocks/state.zig");
     };
 };
-/// The prompt pass's memory bill a model plugin reports in `Bill.prefill_bytes`.
+/// The prompt pass's memory bill a model plugin reports in `Bill.prefill_bytes`, and MLX's allocation size of one buffer.
 pub const bill = struct {
     pub const prefill = @import("sdk/bill/prefill.zig");
+    /// MLX's allocation size of one buffer (`mlxAllocBytes`): every per-buffer byte count a Bill gives goes through it.
+    pub const alloc = @import("sdk/bill/alloc.zig");
+    pub const mlxAllocBytes = alloc.mlxAllocBytes;
+    /// A layer's own K and V buffers at a capacity, and the rate a row adds to them, from the layout's geometry.
+    pub const kvLayerBytes = alloc.kvLayerBytes;
+    pub const kvLayerRowBytes = alloc.kvLayerRowBytes;
+    /// The KV store at a width for a pack's activation dtype, and that dtype's element bytes (amendment A4).
+    pub const KvStore = alloc.KvStore;
+    pub const actBytes = alloc.actBytes;
+    /// A load's resident bytes from its pack's safetensors headers, each kept tensor at MLX's allocation size: what a
+    /// plugin's `WeightHooks.resident_bytes_on` builds on (`readPackHeaders`, `residentTensorBytes`).
+    pub const resident = @import("sdk/bill/resident.zig");
+    pub const residentTensorBytes = resident.residentTensorBytes;
 };
+/// The engine's KV cache and its capacity rule (`KVCache.capacityFor`, `nextCapacity`): a priced plugin that keeps its
+/// own KV grows it by this rule to the rows the engine asks for (`AuxHooks.reserve`).
+pub const kv_cache = @import("sdk/kv/cache.zig");
 /// A model plugin's side of an outside quant plugin's pack: its stored projections, resident experts and the bank's fit.
 pub const outside_model = @import("sdk/quant/outside_model.zig");
 /// The kernel contract (`sdk/testing/kernel_contract/REGISTERING.md`): a plugin registers its own kernels' specs and runs

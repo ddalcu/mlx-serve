@@ -3617,9 +3617,9 @@ test "QwenImage e2e on a real pack (env-gated)" {
 
     // The server caps the MLX buffer pool in main(); uncapped, freed step
     // buffers pile up and the process footprint says nothing about the need.
-    var prev_cap: usize = 0;
-    _ = mlx.mlx_set_cache_limit(&prev_cap, 1 << 30);
-    defer _ = mlx.mlx_set_cache_limit(&prev_cap, prev_cap);
+    // The engine's one pool-limit setter, as the server sets it.
+    const prev_cap = @import("../../mlx/state.zig").setPoolLimit(1 << 30);
+    defer _ = @import("../../mlx/state.zig").setPoolLimit(prev_cap);
     const engine = try Engine.loadOn(io, a, dir, true, mlx.mlx_default_gpu_stream_new());
     defer engine.deinit();
     const gb = 1024.0 * 1024.0 * 1024.0;
@@ -3722,9 +3722,9 @@ test "QwenImage edit e2e (env-gated)" {
     const dir = std.mem.span(std.c.getenv("QWEN_IMAGE_TEST_MODEL") orelse return error.SkipZigTest);
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var prev_cap: usize = 0;
-    _ = mlx.mlx_set_cache_limit(&prev_cap, 1 << 30);
-    defer _ = mlx.mlx_set_cache_limit(&prev_cap, prev_cap);
+    // The engine's one pool-limit setter, as the server sets it.
+    const prev_cap = @import("../../mlx/state.zig").setPoolLimit(1 << 30);
+    defer _ = @import("../../mlx/state.zig").setPoolLimit(prev_cap);
     const engine = try Engine.loadOn(io, a, dir, true, mlx.mlx_default_gpu_stream_new());
     defer engine.deinit();
     try testing.expect(engine.supportsEdit());
@@ -3759,9 +3759,9 @@ test "QwenImage edit e2e CFG (env-gated)" {
     const dir = std.mem.span(std.c.getenv("QWEN_IMAGE_TEST_MODEL") orelse return error.SkipZigTest);
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var prev_cap: usize = 0;
-    _ = mlx.mlx_set_cache_limit(&prev_cap, 1 << 30);
-    defer _ = mlx.mlx_set_cache_limit(&prev_cap, prev_cap);
+    // The engine's one pool-limit setter, as the server sets it.
+    const prev_cap = @import("../../mlx/state.zig").setPoolLimit(1 << 30);
+    defer _ = @import("../../mlx/state.zig").setPoolLimit(prev_cap);
     const engine = try Engine.loadOn(io, a, dir, true, mlx.mlx_default_gpu_stream_new());
     defer engine.deinit();
 
@@ -3788,9 +3788,9 @@ test "QwenImage edit e2e transparent keeps alpha (env-gated)" {
     const dir = std.mem.span(std.c.getenv("QWEN_IMAGE_TEST_MODEL") orelse return error.SkipZigTest);
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var prev_cap: usize = 0;
-    _ = mlx.mlx_set_cache_limit(&prev_cap, 1 << 30);
-    defer _ = mlx.mlx_set_cache_limit(&prev_cap, prev_cap);
+    // The engine's one pool-limit setter, as the server sets it.
+    const prev_cap = @import("../../mlx/state.zig").setPoolLimit(1 << 30);
+    defer _ = @import("../../mlx/state.zig").setPoolLimit(prev_cap);
     const engine = try Engine.loadOn(io, a, dir, true, mlx.mlx_default_gpu_stream_new());
     defer engine.deinit();
 

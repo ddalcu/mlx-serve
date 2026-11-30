@@ -128,7 +128,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         .max_position_embeddings = c.max_position_embeddings,
         .context_cap = c.max_position_embeddings,
         .quant = c.quant,
-        .act_dtype = .bf16,
+        .act_dtype = json.actDtype(root, cfg),
         .model_type = abi.Str.of("nemotron_h"),
     };
     if (json.field(cfg, "bos_token_id")) |v| if (v == .integer and v.integer >= 0) {

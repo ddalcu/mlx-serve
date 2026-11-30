@@ -41,7 +41,7 @@ pub const table = abi.ModelTable{
     .forward = &forward,
     .release_slot = &releaseSlot,
     .activate_slot = &activateSlot,
-    .cache = &.{ .layout = &layout, .resume_prompt = &resumePrompt, .state_bytes = &stateBytes, .aux = &aux_hooks },
+    .cache = &.{ .layout = &layout, .resume_prompt = &resumePrompt, .state_bytes = &stateBytes, .aux = &aux_hooks, .slot_arrays = &slotArrays },
     .media = &.{ .tower = &media.tower, .prepare = &media.prepare, .placeholder_rows = &media.placeholderRows },
     .spec = &.{ .trunk_weight = &trunkWeight },
     .weights = &.{ .resident_bytes = &residentBytes },
@@ -301,6 +301,8 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     const pair: ?dsv41.Pair = if (ctx.pair_remote.count > 0) .{ .lo = ctx.pair_remote.first, .hi = ctx.pair_remote.first + ctx.pair_remote.count, .worker = false } else null;
     m.s = s;
     m.caps = ctx.parsed.caps;
+    // The prompt pass parks its wide layers' buffers in MLX's pool through the host, never by setting its limit.
+    @import("prompt/transient_keep.zig").bind(ctx.host);
     // The weights the pack stores in an outside quant plugin's format load and run through it.
     const quant = try outside.Format.open(gpa, ctx.dir, ctx.model_dir.slice(), m.weights.source(), s, ctx.host);
     defer if (quant) |q| q.close();
@@ -343,7 +345,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     }
     if (c.dsv41_streamed) {
         const dir = ctx.model_dir.slice();
-        if (c.dsv41_exl3_bank) try openBank(m, quant, ctxSetting(ctx.settings_json.slice()), ctx.wired_margin_bytes, start) else try openPackBank(m, dir, ctxSetting(ctx.settings_json.slice()), ctx.settings_json.slice());
+        if (c.dsv41_exl3_bank) try openBank(m, quant, ctxSetting(ctx.settings_json.slice()), ctx.wired_margin_bytes, start, ctx.host) else try openPackBank(m, dir, ctxSetting(ctx.settings_json.slice()), ctx.settings_json.slice());
     }
     errdefer closeBank(m);
     m.vision_dir = if (lazy_tower) try gpa.dupeSentinel(u8, ctx.model_dir.slice(), 0) else null;
@@ -371,7 +373,7 @@ fn freeTap(m: *Model) void {
 /// The pack's bank, streamed by the outside quant plugin that claims it, at the slot rows the box holds beside the
 /// residents and a request of the model's `ctx_size`, else of the largest `bill.stream_context_rungs` rung that keeps
 /// `bill.stream_min_rows` rows, else of `bill.stream_context`.
-fn openBank(m: *Model, quant: ?*const outside.Format, ctx_size: ?u64, wired_margin: u64, start: outside_model.Reading) !void {
+fn openBank(m: *Model, quant: ?*const outside.Format, ctx_size: ?u64, wired_margin: u64, start: outside_model.Reading, host: ?*const @import("../../abi/host.zig").Host) !void {
     if (comptime !streamed.built) return error.StreamedWeightsUnsupported;
     const q = quant orelse return error.StreamedBankUnclaimed;
     const mdl = m.mdl;
@@ -394,7 +396,8 @@ fn openBank(m: *Model, quant: ?*const outside.Format, ctx_size: ?u64, wired_marg
         }
     };
     const by: B = .{ .c = c, .margin = wired_margin, .start = start };
-    const o = try outside_model.openBank(q, geo, .{ .rungs = .{ .ctx = &by, .at = &B.at, .ctx_size = ctx_size, .rungs = &bill_mod.stream_context_rungs, .min_rows = bill_mod.stream_min_rows, .fallback = bill_mod.stream_context } }, m.s);
+    // The fill is a claim on the loading model through the host: the bank never takes bytes other work has claimed.
+    const o = try outside_model.openBankFilled(q, geo, .{ .rungs = .{ .ctx = &by, .at = &B.at, .ctx_size = ctx_size, .rungs = &bill_mod.stream_context_rungs, .min_rows = bill_mod.stream_min_rows, .fallback = bill_mod.stream_context } }, m.s, outside_model.Fill.ofHost(host));
     std.log.info("deepseek_v41: streamed experts, {s} for a {d}-token context", .{ o.bank.b.about.slice(), o.context });
     m.bank = .{ .outside = o.bank };
     m.bank_context = o.context;
@@ -730,6 +733,15 @@ const aux_hooks = abi.AuxHooks{
     .free = &auxFree,
     .bytes = &auxBytes,
 };
+
+/// `CacheHooks.slot_arrays`: the arrays of `slot`'s state (live or parked), so the engine records them in the slot's
+/// account after each forward.
+fn slotArrays(mp: *anyopaque, slot: u32, at: u32, out: [*]abi.Array, cap: u32) callconv(.c) u32 {
+    const m: *Model = @ptrCast(@alignCast(mp));
+    const st = liveState(m, slot) orelse return 0;
+    const dst: [*]mlx.mlx_array = @ptrCast(out);
+    return @intCast(dsv41.stateArrays(st, at, dst[0..cap]));
+}
 
 fn auxEnabled(mp: *anyopaque) callconv(.c) bool {
     const m: *Model = @ptrCast(@alignCast(mp));

@@ -199,6 +199,9 @@ pub const InitOptions = struct {
     /// cache commit from them. Null keeps the old drop-everything
     /// behaviour.
     cancelled_checkpoint_sink: ?*CancelledCheckpointSink = null,
+    /// The prefill's checkpoint list, published here from the first chunk and cleared before init returns (the
+    /// Generator then owns the list): the reserve reads a slot's checkpoints as held while it prefills.
+    checkpoints_seen: ?*?*const std.ArrayList(SSMCheckpoint) = null,
     /// Per-token logprobs count for this request (0 = disabled). Callers
     /// that set `Generator.logprobs_n` after init must ALSO pass it here:
     /// init's split-prefill final-token forward reads it for the first token.
@@ -227,6 +230,8 @@ pub const InitOptions = struct {
     /// chunk-forward instead of its whole duration. Null = the prefill
     /// runs atomically.
     interleave_hook: ?InterleaveHook = null,
+    /// The chunk loop's synchronize points (`ChunkSyncHook`); null = none.
+    chunk_sync_hook: ?ChunkSyncHook = null,
     /// SSD-first write-through (qwen4_exp only; see `WriteThroughHook`).
     write_through_hook: ?WriteThroughHook = null,
     /// The per-chunk prefill width, asked at every chunk boundary after that chunk's
@@ -236,6 +241,14 @@ pub const InitOptions = struct {
     /// Is the per-chunk adaptive width live for this request (`server.adaptivePrefillChunkEnabled`)?
     /// The only thing that may widen `tailMergeMaxFor`'s bound.
     adaptive_chunk_width: bool = false,
+};
+
+/// A synchronize point of the chunk loop: called at each chunk boundary once the chunk's forward evaluated and its
+/// temporaries were freed, and after the last chunk, with the spec caches the loop builds before its Generator holds
+/// them. The engine moves the slot's arrays to its keep account there; its prompt's work account must then be empty.
+pub const ChunkSyncHook = struct {
+    ctx: *anyopaque,
+    call: *const fn (ctx: *anyopaque, mtp: ?*const @import("../spec/mtp_head_ref.zig").MtpCacheRef, dflash: ?*const @import("../spec/dflash/dflash.zig").DflashCtx) void,
 };
 
 pub const InterleaveHook = struct {

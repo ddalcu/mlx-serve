@@ -29,7 +29,7 @@ const Ctx = block.Ctx;
 /// The unweighted norms' epsilon (mlx-lm's `unweighted_rms_norm` default), whatever the config's.
 const plain_eps: f32 = 1e-6;
 /// mlx-lm sorts a call's (token, expert) pairs by expert from this many on.
-const sort_from: c_int = 64;
+pub const sort_from: c_int = 64;
 
 /// A short conv on k or v: one depthwise kernel `[C, K, 1]`, or on a global layer a per-head kernel `[K, C]` plus
 /// one projected from the layer's input (`[heads * K, hidden]`).

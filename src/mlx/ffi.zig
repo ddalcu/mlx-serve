@@ -754,6 +754,13 @@ pub fn gpuStream() mlx_stream {
     return if (noGpuBackend()) mlx_default_cpu_stream_new() else mlx_default_gpu_stream_new();
 }
 
+/// Whether the stream the engine loads and serves a model on (`gpuStream()`) runs custom Metal kernels, as
+/// `streamIsGpu` of it answers: the engine's input to `abi.StreamKind`. A plugin reads the kind the engine hands it
+/// (`Shape.stream_kind`, `LoadCtx.stream_kind`), never this.
+pub fn servesMetalKernels() bool {
+    return !noGpuBackend() and metalKernelsAvailable();
+}
+
 /// Get array shape as a Zig slice
 pub fn getShape(arr: mlx_array) []const c_int {
     const ndim = mlx_array_ndim(arr);

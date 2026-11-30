@@ -73,8 +73,22 @@ pub const Slot = struct {
     cache_key: u64 = 0,
     client: metrics_mod.Client = .other,
     request_id: u64 = 0,
-    /// Hot-cache entry this request restored from (`LookupResult.entry_id`).
+    /// Hot-cache entry this request restored from (`LookupResult.entry_id`), and the SSD record (`disk_id`): the
+    /// slot's own restore result, never the cache's.
     restored_entry: u64 = 0,
+    restored_disk_id: ?u64 = null,
+    /// Entry accounts this slot holds a loan on (a RAM restore by share, the commit it handed its buffers to); they
+    /// end when the sweep finds none of their buffers left in the slot, or at the slot's cleanup.
+    entry_loans: [4]@import("admission/accounts.zig").Handle = @splat(.none),
+    entry_loans_spilled: u16 = 0,
+    /// The entry this prompt holds for its restore (D8): while it is under check or heads the new-work queue.
+    restore_hold: @import("admission/accounts.zig").Handle = .none,
+    /// How the prompt restores, as its last price chose it (`HotPrefixCache.planRestore`).
+    restore_plan: @import("cache/prefix_cache.zig").RestorePlan = .{},
+    /// The scheduler a waiting prompt is priced again on at its grant (its pricer's context).
+    admission_sch: ?*anyopaque = null,
+    /// The chunk of each width of the prompt's ladder at its last price (`slotWidths`), widest first.
+    width_chunks: [8]u32 = @splat(0),
     skip_prefix_cache: bool = false,
     /// What the request changes about the model's state (`ModuleBinding.variant`; a directional ablation's key): a
     /// module-owned cache keys its entries by it, the KV prefix cache is neither read nor written.
@@ -129,7 +143,26 @@ pub const Slot = struct {
     speech: ?@import("../../sdk/request/speech.zig").Request = null,
     serial_reason_logged: bool = false,
     memory_hold_logged: bool = false,
-    memory_promised: u64 = 0,
+    /// The reserve's record of this slot (`admission/reserve.zig`): from its first check to its cleanup drain.
+    rec: @import("admission/reserve.zig").Record = .{},
+    /// The prefill width the slot's record priced (`AdmitTerms.chunk`); the forward never runs wider. 0 = unchecked.
+    admitted_chunk: u32 = 0,
+    /// The give-back steps ran once before the slot first joined the new-work queue (D14).
+    gave_back: bool = false,
+    /// The model account this slot leases for its life (`admission/models.zig` handle bits; 0 = none).
+    model_lease: u64 = 0,
+    /// The restore took its hot-cache entry by checkout: the restored KV is the slot's (the ownership rule).
+    checked_out_restore: bool = false,
+    /// The cache step at which the hot cache's RAM restore shared its checkpoint's state with this slot; the state is
+    /// the slot's once a forward passes it. null = not shared.
+    state_shared_step: ?usize = null,
+    /// The prefill's checkpoint list, reachable from its first chunk (the Generator takes it at the end).
+    prefill_checkpoints: ?*const std.ArrayList(@import("ssm/checkpoint.zig").SSMCheckpoint) = null,
+    /// The cleanup list, through the slot: `complete` never allocates, so it never frees a slot inline.
+    cleanup_next: ?*Slot = null,
+    /// The KV rows a priced plugin that keeps its own KV holds for this slot, as the engine last asked it
+    /// (`AuxHooks.reserve`); 0 = none asked.
+    module_kv_cap: u64 = 0,
     /// This tick decodes plain (batched) although the slot's MTP head is armed: the
     /// batched forward captures its hidden so the next solo tick can resume speculating.
     mtp_plain_tick: bool = false,
@@ -413,6 +446,12 @@ pub const Slot = struct {
     /// observe the slot anymore (i.e. after the inference thread has
     /// finished/errored it AND the connection thread has consumed the final
     /// `done`/`err` from `waitNext`).
+    /// Whether the slot's state is still the one the hot cache's RAM restore shared.
+    pub fn stateShared(self: *const Slot) bool {
+        const at = self.state_shared_step orelse return false;
+        return self.cache.step <= at;
+    }
+
     pub fn deinit(self: *Slot) void {
         // A slot freed before its terminator (a cancel pulled into cleanup) still tells its stream it is done.
         if (self.sink != null) self.emitFinished(.cancelled, null);

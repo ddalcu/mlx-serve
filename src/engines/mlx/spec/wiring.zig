@@ -11,6 +11,8 @@ const testing = std.testing;
 const finishSlot = @import("../finish.zig").finishSlot;
 const Scheduler = @import("../scheduler.zig").Scheduler;
 const Slot = @import("../slot.zig").Slot;
+const intree = @import("../plugin/intree.zig");
+const plugin_driver = @import("../plugin/driver.zig");
 const Planner = @import("mtp_groups.zig").Planner;
 
 /// What `runPrefill` arms in a slot's Generator init options.
@@ -81,6 +83,56 @@ pub fn specInitWiring(
         .use_pld = !use_mtp and !use_dflash and !use_drafter and enable_pld,
         .native_intent = false,
     };
+}
+
+/// What a loaded model's spec paths are (`model.SpecFacts`), read once at load from what it carries. Module CLASS
+/// (owned or shared-readonly), not ownership alone: qwen4 batches its plain slots but its spec wiring stays the module
+/// one.
+pub fn factsOf(lm: anytype) model_mod.SpecFacts {
+    const xfm = lm.transformer;
+    const cfg = lm.config orelse return .{};
+    return .{
+        .known = true,
+        .owns_module_state = xfm != null and xfm.?.moduleSpecWiring(),
+        .module_spec_rollback = xfm != null and xfm.?.moduleStateSpecRollback(),
+        .has_native_draft = xfm != null and (intree.dsv4(xfm.?) != null or intree.dsv41(xfm.?) != null or plugin_driver.nativeDrafter(xfm.?) != null),
+        .has_mtp = lm.mtp != null,
+        .has_drafter = lm.drafter != null,
+        .has_dflash = lm.dflash != null,
+        .recurrent_entries = cfg.needsSsmEntries(),
+        .verify_truncates = cfg.caps().verify_truncates,
+    };
+}
+
+/// `specInitWiring` over a model's facts and a request's switches.
+pub fn wiringOf(f: model_mod.SpecFacts, s: Switches) SpecInitWiring {
+    return specInitWiring(f.owns_module_state, f.module_spec_rollback, f.has_native_draft, s.mtp, f.has_mtp, s.drafter, f.has_drafter, f.has_dflash, s.pld);
+}
+
+pub const Switches = @import("../admission/bills.zig").SpecSwitches;
+
+fn switchesOf(slot: *const Slot) Switches {
+    return .{ .mtp = slot.enable_mtp, .pld = slot.enable_pld, .drafter = slot.enable_drafter };
+}
+
+/// PURE: whether a verify on `w`'s spec path takes a KV snapshot: PLD and the drafter round always do, the engine's
+/// MTP round unless the slot keeps recurrent entries (its rollback is a capture and a truncate) or the model truncates
+/// (`Caps.verify_truncates`). A native round and DFlash truncate.
+pub fn verifySnapshots(w: SpecInitWiring, has_recurrent_entries: bool, truncates: bool) bool {
+    return w.use_pld or w.use_drafter or (w.use_mtp and !has_recurrent_entries and !truncates);
+}
+
+/// PURE, the one spec path the price reads: what a request with switches `s` holds beside its KV on a model with facts
+/// `f`. The connection thread, the inference thread, the sizer and the room all call it; the Generator may arm a path
+/// that snapshots less, never more. A model not yet loaded (`known` false) has no spec path.
+pub fn specPath(f: model_mod.SpecFacts, s: Switches) @import("../admission/bills.zig").Spec {
+    if (!f.known) return .{ .mtp = s.mtp };
+    return .{ .mtp = s.mtp, .verify_snapshot = verifySnapshots(wiringOf(f, s), f.recurrent_entries, f.verify_truncates) };
+}
+
+pub fn slotSpec(slot: *const Slot) @import("../admission/bills.zig").Spec {
+    const f = if (slot.model.config) |c| c.spec_facts else model_mod.SpecFacts{};
+    return specPath(f, switchesOf(slot));
 }
 
 /// Resolve the request-level switch shared by the classic external drafter
@@ -418,4 +470,28 @@ test "specTickMode: every spec arm requires the GENERATOR's armed state, not the
     try testing.expectEqual(SpecTickMode.mtp, specTickMode(true, true, false, false, true, false, false, false));
     try testing.expectEqual(SpecTickMode.dspark, specTickMode(true, true, true, false, true, false, false, true));
     try testing.expectEqual(SpecTickMode.regular, specTickMode(false, false, false, false, true, false, false, false));
+}
+
+test "verifySnapshots: PLD, the drafter round and the engine's MTP round snapshot the KV; a native round and DFlash do not" {
+    const t = std.testing;
+    const none: SpecInitWiring = .{ .use_mtp = false, .use_drafter = false, .use_dflash = false, .use_pld = false, .native_intent = false };
+    var w = none;
+    w.use_pld = true;
+    try t.expect(verifySnapshots(w, true, true));
+    w = none;
+    w.use_drafter = true;
+    try t.expect(verifySnapshots(w, true, true));
+    w = none;
+    w.use_mtp = true;
+    try t.expect(verifySnapshots(w, false, false));
+    // A recurrent trunk rolls back by its capture and a truncate; a model that declares it truncates does too.
+    try t.expect(!verifySnapshots(w, true, false));
+    try t.expect(!verifySnapshots(w, false, true));
+    // The plugin's own block drafter (hy4f) and DFlash truncate.
+    w = none;
+    w.native_intent = true;
+    try t.expect(!verifySnapshots(w, false, false));
+    w = none;
+    w.use_dflash = true;
+    try t.expect(!verifySnapshots(w, false, false));
 }

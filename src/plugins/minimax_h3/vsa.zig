@@ -710,9 +710,9 @@ test "h3 vsa kernel: a head width the kernels cannot read runs the gather arm en
 test "h3 vsa kernel: ubench against dense attention at a 720p clip's packed shape" {
     // Under the server's 8 GB buffer-pool cap: without it the multi-GB temporaries price low.
     if (!@import("../../env.zig").onValue(std.c.getenv("H3_VSA_UBENCH"))) return error.SkipZigTest;
-    var prev_limit: usize = 0;
-    try mlx.check(mlx.mlx_set_cache_limit(&prev_limit, 8 << 30));
-    defer _ = mlx.mlx_set_cache_limit(&prev_limit, prev_limit);
+    // The engine's one pool-limit setter, as the server sets it.
+    const prev_limit = @import("../../mlx/state.zig").setPoolLimit(8 << 30);
+    defer _ = @import("../../mlx/state.zig").setPoolLimit(prev_limit);
     log.enableStderr();
     const a = testing.allocator;
     const s = mlx.gpuStream();

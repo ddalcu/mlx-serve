@@ -892,7 +892,7 @@ fn readInputs(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: Array, rel
 pub const split_from = 4;
 pub const split_rows = 8;
 /// Keys a threadgroup of the split read takes.
-const split_keys = 128;
+pub const split_keys = 128;
 /// The most rows a verify's read splits, a fragment at a time.
 pub const open_rows = 16;
 

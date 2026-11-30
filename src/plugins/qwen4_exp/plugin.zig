@@ -210,6 +210,8 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         .ctx = ctx,
         .trunk_quant = config.of(ctx.parsed).trunk_quant,
     });
+    // The trunk's model-level caches built inside a forward allocate in the model's account.
+    m.trunk.model_scope = if (@import("../../sdk/host.zig").Host.of(ctx.host)) |h| h.modelScope() else |_| null;
     m.trunk.prepare();
     return m;
 }

@@ -51,11 +51,11 @@ pub fn mlxMemoryGuardApplies(engine_backed: bool) bool {
     return !engine_backed;
 }
 
-pub fn checkAttentionMemory(allocator: std.mem.Allocator, stream: *Conn, prompt_ids: []const u32, max_tokens: u32, config: *const ModelConfig, is_anthropic: bool, kv_override: ?KVQuantConfig, lm: *const LoadedModel, enable_mtp: bool, media_bytes: u64) !bool {
+pub fn checkAttentionMemory(allocator: std.mem.Allocator, stream: *Conn, prompt_ids: []const u32, max_tokens: u32, config: *const ModelConfig, is_anthropic: bool, kv_override: ?KVQuantConfig, lm: *const LoadedModel, spec: abi.AdmitSpec, media_bytes: u64) !bool {
     if (!mlxMemoryGuardApplies(lm.engineBacked())) return true;
     const kv_bits: u8 = if (kv_override) |kv| (if (kv.isQuant()) kv.bits else 0) else abi.kv_configured;
     var bill: abi.Bill = .{};
-    if (table().admit(config, .of(lm.id), .of(prompt_ids), max_tokens, kv_bits, enable_mtp, media_bytes, &bill)) return true;
+    if (table().admit(config, .of(lm.id), .of(prompt_ids), max_tokens, kv_bits, spec, media_bytes, &bill)) return true;
     // A refusal quotes the numbers it compared, hot cache included; everything the cache holds
     // is evictable here by construction (the withheld case took the deferral arm).
     const msg = try errors.memoryRefusalMessage(allocator, prompt_ids.len, bill.needed / (1024 * 1024), bill.available / (1024 * 1024), bill);

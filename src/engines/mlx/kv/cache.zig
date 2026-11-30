@@ -666,6 +666,7 @@ test "KVCache: an append after a short restore sizes its copy from the prefix, n
         var cache = try KVCache.initWithConfig(testing.allocator, 1, cfg);
         defer cache.deinit();
         try cache.restore(&snap);
+        cache.markShared();
         try cache.truncate(100, s);
         const k = try mk(s, 1);
         defer _ = mlx.mlx_array_free(k);
@@ -1447,4 +1448,305 @@ test "KVCache sliding ring: a sliding layer keeps its newest rows and serves the
     defer ysnap.deinit();
     var ytrim = try ysnap.trimmedCopy(2, s);
     ytrim.deinit();
+}
+
+/// `n` rows `[1, 1, n, 8]` f32 of 0, 1, 2, ... from `base`, for the grow and snapshot tests.
+fn rowsFrom(base: usize, n: usize, s: mlx.mlx_stream) !mlx.mlx_array {
+    var flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(flat);
+    const lo: f64 = @floatFromInt(base * 8);
+    try mlx.check(mlx.mlx_arange(&flat, lo, lo + @as(f64, @floatFromInt(n * 8)), 1.0, .float32, s));
+    var k = mlx.mlx_array_new();
+    const shape = [_]c_int{ 1, 1, @intCast(n), 8 };
+    try mlx.check(mlx.mlx_reshape(&k, flat, &shape, 4, s));
+    return k;
+}
+
+test "growAhead grows each layer the next rows pass, one at a time, and keeps its rows" {
+    const t = std.testing;
+    if (mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var cache = try KVCache.init(t.allocator, 2);
+    defer cache.deinit();
+    for (0..2) |l| {
+        const k = try rowsFrom(0, 250, s);
+        defer _ = mlx.mlx_array_free(k);
+        var view = try cache.update(@intCast(l), k, k, s, 0);
+        view.deinit();
+    }
+    try t.expectEqual(@as(usize, 256), KVCache.bufferCapacity(cache.entries[0].keys));
+    // A verify's 17 rows pass 256: both layers grow to the policy's 512, before the step.
+    try t.expectEqual(@as(usize, 2), try cache.growAhead(17, s));
+    for (cache.entries) |*e| try t.expectEqual(@as(usize, 512), KVCache.bufferCapacity(e.keys));
+    try t.expectEqual(KVCache.FullFacts{ .cap = 512, .used = 250, .layer_bytes = 2 * 512 * 8 * 4 }, cache.fullFacts());
+    // The step then writes in place, and the rows kept their values.
+    const grows = KVCache.kv_cap_buf_grows;
+    const k = try rowsFrom(250, 17, s);
+    defer _ = mlx.mlx_array_free(k);
+    var view = try cache.update(0, k, k, s, 0);
+    defer view.deinit();
+    try t.expectEqual(grows, KVCache.kv_cap_buf_grows);
+    const got = try @import("../../../sdk/testing/conformance.zig").consumeF32(t.allocator, .{ .ctx = (try copyOf(view.k, s)).ctx });
+    defer t.allocator.free(got);
+    for (got, 0..) |v, i| try t.expectEqual(@as(f32, @floatFromInt(i)), v);
+    // Nothing more to grow.
+    try t.expectEqual(@as(usize, 0), try cache.growAhead(17, s));
+}
+
+fn copyOf(x: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
+    return materializedOwnedCopy(s, x);
+}
+
+/// `n` rows of width `dim` from `base`, `[1, 1, n, dim]` f32.
+fn rowsWide(base: usize, n: usize, dim: usize, s: mlx.mlx_stream) !mlx.mlx_array {
+    var flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(flat);
+    const lo: f64 = @floatFromInt(base * dim);
+    try mlx.check(mlx.mlx_arange(&flat, lo, lo + @as(f64, @floatFromInt(n * dim)), 1.0, .float32, s));
+    var k = mlx.mlx_array_new();
+    const shape = [_]c_int{ 1, 1, @intCast(n), @intCast(dim) };
+    try mlx.check(mlx.mlx_reshape(&k, flat, &shape, 4, s));
+    return k;
+}
+
+/// Evaluates every buffer a layer holds.
+fn evalLayers(cache: *const KVCache) !void {
+    const vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(vec);
+    for (cache.entries) |*e| {
+        inline for (.{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases }) |arr| {
+            if (arr.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, arr);
+        }
+    }
+    try mlx.check(mlx.mlx_eval(vec));
+}
+
+/// A 3-row verify after 600 rows written into each layer's 1,024-row buffer, with or without the verify's KV snapshot
+/// standing: the cache's held bytes before it, and the bytes of the buffers the write left in new storage (the ones it
+/// copied rather than wrote in place), each at MLX's allocation size. Read per buffer: active memory at that point also
+/// gives back what the first write left alive, so it is not the copy.
+fn verifyCopy(cfg: KVQuantConfig, layers: u32, snapshot: bool, s: mlx.mlx_stream) !struct { held: u64, copied: u64, buffers: u32 } {
+    var cache = try KVCache.initWithConfig(testing.allocator, layers, cfg);
+    defer cache.deinit();
+    cache.reserve(1024);
+    const first = try rowsWide(0, 600, 64, s);
+    defer _ = mlx.mlx_array_free(first);
+    for (0..layers) |l| {
+        var view = try cache.update(@intCast(l), first, first, s, 0);
+        view.deinit();
+    }
+    try evalLayers(&cache);
+    const held = cache.heldBytes().full;
+    // Where each buffer's storage is before the verify writes.
+    var before: [8 * 6]usize = undefined;
+    var n: usize = 0;
+    for (cache.entries) |*e| inline for (.{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases }) |arr| {
+        if (arr.ctx != null) {
+            before[n] = @intFromPtr(mlx.mlx_array_data_uint32(arr));
+            n += 1;
+        }
+    };
+    var snap: ?KVCacheSnapshot = if (snapshot) try cache.snapshot() else null;
+    defer if (snap) |*sn| sn.deinit();
+    const k = try rowsWide(600, 3, 64, s);
+    defer _ = mlx.mlx_array_free(k);
+    for (0..layers) |l| {
+        var view = try cache.update(@intCast(l), k, k, s, 0);
+        view.deinit();
+    }
+    try evalLayers(&cache);
+    var copied: u64 = 0;
+    var buffers: u32 = 0;
+    var i: usize = 0;
+    for (cache.entries) |*e| inline for (.{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases }) |arr| {
+        if (arr.ctx != null) {
+            if (@intFromPtr(mlx.mlx_array_data_uint32(arr)) != before[i]) {
+                copied += sdk_cache.bufferBytes(arr);
+                buffers += 1;
+            }
+            i += 1;
+        }
+    };
+    return .{ .held = held, .copied = copied, .buffers = buffers };
+}
+
+test "a verify's KV snapshot makes its write copy each buffer it writes once, at its capacity: the price's verify_snapshot term" {
+    if (mlx.virtualGpu() or mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    // Dense, one layer: the snapshot keeps the old buffers, so the write copies both, exactly the held bytes.
+    const dense = try verifyCopy(.dense, 1, true, s);
+    try testing.expectEqual(@as(u64, 1024 * 64 * 4 * 2), dense.held);
+    try testing.expectEqual(dense.held, dense.copied);
+    try testing.expectEqual(@as(u32, 2), dense.buffers);
+    // Without a snapshot the write is donated in place: no copy.
+    const donated = try verifyCopy(.dense, 1, false, s);
+    try testing.expectEqual(@as(u64, 0), donated.copied);
+    // Affine 8-bit and 4-bit: all six buffers copy once, exactly the cache's own bytes at that width (147,456 B at
+    // 8 bits here; the active-memory rise read 40,728 B only because the first write's quantized rows went then).
+    inline for (.{ 8, 4 }) |bits| {
+        const q = try verifyCopy(.affine(bits), 1, true, s);
+        if (q.copied != q.held) std.debug.print("affine {d}-bit verify: copied {d} B in {d} buffers, held {d} B\n", .{ bits, q.copied, q.buffers, q.held });
+        try testing.expectEqual(q.held, q.copied);
+        try testing.expectEqual(@as(u32, 6), q.buffers);
+    }
+    // Two layers: each layer's buffers copy once, never more.
+    const two = try verifyCopy(.dense, 2, true, s);
+    try testing.expectEqual(2 * dense.held, two.held);
+    try testing.expectEqual(two.held, two.copied);
+}
+
+test "a layer's KV buffers hold what the kit's kvLayerBytes prices at their capacity: MLX's allocation size, exactly" {
+    if (mlx.virtualGpu() or mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const alloc = @import("../../../sdk/bill/alloc.zig");
+    // f32 rows (the store's activation dtype here); 1,280 rows of capacity. Dense 72 wide is 22.5 pages a buffer;
+    // affine 4-bit at 64 wide packs 2.5 pages, its scales and biases under a page.
+    const Case = struct { cfg: KVQuantConfig, dim: usize, store: alloc.KvStore };
+    const cases = [_]Case{
+        .{ .cfg = .dense, .dim = 72, .store = .{ .elem_bytes = 4 } },
+        .{ .cfg = .affine(8), .dim = 64, .store = .{ .bits = 8, .elem_bytes = 4 } },
+        .{ .cfg = .affine(4), .dim = 64, .store = .{ .bits = 4, .elem_bytes = 4 } },
+    };
+    for (cases) |c| {
+        const first = try rowsWide(0, 600, c.dim, s);
+        defer _ = mlx.mlx_array_free(first);
+        try mlx.check(mlx.mlx_array_eval(first));
+        _ = mlx.mlx_clear_cache();
+        var before: usize = 0;
+        _ = mlx.mlx_get_active_memory(&before);
+        var cache = try KVCache.initWithConfig(testing.allocator, 1, c.cfg);
+        var freed = false;
+        defer if (!freed) cache.deinit();
+        cache.reserve(1280);
+        var view = try cache.update(0, first, first, s, 0);
+        view.deinit();
+        try evalLayers(&cache);
+        // The forward end (amendment A7): the write's inputs go with its command buffer's handler.
+        _ = mlx.mlx_synchronize(s);
+        var after: usize = 0;
+        _ = mlx.mlx_get_active_memory(&after);
+        const want = alloc.kvLayerBytes(1, c.dim, c.dim, 1280, c.store);
+        try testing.expectEqual(@as(usize, 1280), KVCache.bufferCapacity(cache.entries[0].keys));
+        const held = cache.heldBytes().full;
+        // What MLX gives back when the cache's buffers go: exactly their allocated lengths.
+        cache.deinit();
+        freed = true;
+        var gone: usize = 0;
+        _ = mlx.mlx_get_active_memory(&gone);
+        if (held != want or after - gone != want) std.debug.print("kvLayerBytes {d}-bit: held {d} B, rise {d} B, freed {d} B, priced {d} B\n", .{ c.cfg.bits, held, after - before, after - gone, want });
+        try testing.expectEqual(want, held);
+        try testing.expectEqual(want, after - gone);
+    }
+}
+
+test "blockStoreRows: a block-grown store holds its rows plus the slack, in whole blocks" {
+    const t = std.testing;
+    try t.expectEqual(@as(u64, 1024), KVCache.blockStoreRows(0));
+    try t.expectEqual(@as(u64, 1024), KVCache.blockStoreRows(512));
+    try t.expectEqual(@as(u64, 2048), KVCache.blockStoreRows(513));
+    // 256K positions at ratio 4: 65,536 groups and the 512-row slack round up to 66,560 rows.
+    try t.expectEqual(@as(u64, 66_560), KVCache.blockStoreRows(65_536));
+}
+
+/// `n` rows of `heads` heads of width `dim` from `base`, in `dt`, evaluated.
+fn headRows(base: usize, n: usize, heads: usize, dim: usize, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
+    var flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(flat);
+    const lo: f64 = @floatFromInt(base * dim);
+    try mlx.check(mlx.mlx_arange(&flat, lo, lo + @as(f64, @floatFromInt(n * heads * dim)), 1.0, .float32, s));
+    const tiny = mlx.mlx_array_new_float(1e-4);
+    defer _ = mlx.mlx_array_free(tiny);
+    var scaled = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(scaled);
+    try mlx.check(mlx.mlx_multiply(&scaled, flat, tiny, s));
+    var shaped = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(shaped);
+    const shape = [_]c_int{ 1, @intCast(heads), @intCast(n), @intCast(dim) };
+    try mlx.check(mlx.mlx_reshape(&shaped, scaled, &shape, 4, s));
+    var out = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_astype(&out, shaped, dt, s));
+    try mlx.check(mlx.mlx_array_eval(out));
+    return out;
+}
+
+test "a decode or verify step leaves at most two steps' working sets held right after its eval, unsynchronized (amendment A8)" {
+    if (mlx.virtualGpu() or mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const alloc = @import("../../../sdk/bill/alloc.zig");
+    // 8 heads of 128 after a 512-row prompt: one-row steps and four-row verify steps, bf16 rows into a dense and an
+    // affine 8-bit cache, f32 rows into a dense cache.
+    const Case = struct { cfg: KVQuantConfig, dt: mlx.mlx_dtype, elem: u8 };
+    inline for (.{ Case{ .cfg = KVQuantConfig.dense, .dt = .bfloat16, .elem = 2 }, Case{ .cfg = KVQuantConfig.affine(8), .dt = .bfloat16, .elem = 2 }, Case{ .cfg = KVQuantConfig.dense, .dt = .float32, .elem = 4 } }) |c| {
+        for ([_]usize{ 1, 4 }) |rows| {
+            var cache = try KVCache.initWithConfig(testing.allocator, 1, c.cfg);
+            defer cache.deinit();
+            cache.reserve(4096);
+            const pk = try headRows(0, 512, 8, 128, c.dt, s);
+            var pv = try cache.update(0, pk, pk, s, 0);
+            pv.deinit();
+            try evalLayers(&cache);
+            _ = mlx.mlx_array_free(pk);
+            _ = mlx.mlx_synchronize(s);
+            _ = mlx.mlx_clear_cache();
+            var base: usize = 0;
+            _ = mlx.mlx_get_active_memory(&base);
+            const held0 = cache.heldBytes().full;
+            // This step's working set: the rows it writes at the store's element, an affine store's at the activation
+            // dtype beside the quantized rows. The price holds two (`Price.decode_held`): the step's and the previous
+            // step's its completion handler still holds.
+            var ws: u64 = alloc.kvLayerBytes(8, 128, 128, rows, .{ .elem_bytes = c.elem });
+            if (c.cfg.scheme != .off) ws += alloc.kvLayerBytes(8, 128, 128, rows, .{ .bits = c.cfg.bits });
+            for (0..8) |i| {
+                const k = try headRows(512 + i * rows, rows, 8, 128, c.dt, s);
+                const v = try headRows(512 + i * rows + 3, rows, 8, 128, c.dt, s);
+                var view = try cache.update(0, k, v, s, 0);
+                view.deinit();
+                try evalLayers(&cache);
+                _ = mlx.mlx_array_free(k);
+                _ = mlx.mlx_array_free(v);
+                _ = mlx.mlx_clear_cache();
+                var now: usize = 0;
+                _ = mlx.mlx_get_active_memory(&now);
+                const beyond = now -| base -| (cache.heldBytes().full - held0);
+                if (beyond > 2 * ws) std.debug.print("decode steps {d}-bit, {d}-row steps, step {d}: {d} B held beyond the buffers, two working sets {d} B\n", .{ c.cfg.bits, rows, i, beyond, 2 * ws });
+                try testing.expect(beyond <= 2 * ws);
+            }
+        }
+    }
+}
+
+test "after a prompt chunk's synchronize a cache holds nothing beyond its KV buffers, every chunk, dense, affine and f32 (amendment A7)" {
+    if (mlx.virtualGpu() or mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    // 8 heads of 128, 512-row chunks into a 4,096-row reservation: bf16 rows into a dense and an affine 8-bit cache,
+    // f32 rows into a dense cache; K and V apart and as one array.
+    const Case = struct { cfg: KVQuantConfig, dt: mlx.mlx_dtype };
+    inline for (.{ Case{ .cfg = KVQuantConfig.dense, .dt = .bfloat16 }, Case{ .cfg = KVQuantConfig.affine(8), .dt = .bfloat16 }, Case{ .cfg = KVQuantConfig.dense, .dt = .float32 } }) |c| {
+        for ([_]bool{ false, true }) |kv_same| {
+            var cache = try KVCache.initWithConfig(testing.allocator, 1, c.cfg);
+            defer cache.deinit();
+            cache.reserve(4096);
+            _ = mlx.mlx_synchronize(s);
+            _ = mlx.mlx_clear_cache();
+            var base: usize = 0;
+            _ = mlx.mlx_get_active_memory(&base);
+            var beyonds: [4]u64 = undefined;
+            for (0..4) |i| {
+                const k = try headRows(i * 512, 512, 8, 128, c.dt, s);
+                const v = if (kv_same) k else try headRows(i * 512 + 7, 512, 8, 128, c.dt, s);
+                var view = try cache.update(0, k, v, s, 0);
+                view.deinit();
+                try evalLayers(&cache);
+                _ = mlx.mlx_array_free(k);
+                if (!kv_same) _ = mlx.mlx_array_free(v);
+                _ = mlx.mlx_synchronize(s);
+                _ = mlx.mlx_clear_cache();
+                var now: usize = 0;
+                _ = mlx.mlx_get_active_memory(&now);
+                beyonds[i] = now - base - cache.heldBytes().full;
+                if (beyonds[i] != 0) std.debug.print("after the synchronize, {d}-bit, kv_same={}, chunk {d}: {d} B alive beyond the buffers\n", .{ c.cfg.bits, kv_same, i, beyonds[i] });
+            }
+            for (beyonds) |beyond| try testing.expectEqual(@as(u64, 0), beyond);
+        }
+    }
 }

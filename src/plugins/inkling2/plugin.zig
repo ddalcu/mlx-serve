@@ -15,6 +15,7 @@ const bases = @import("../../sdk/bases/bases.zig");
 const block = @import("../../sdk/bases/block.zig");
 const run_mod = @import("../../sdk/bases/run.zig");
 const loader = @import("../llama/load.zig");
+const fused_rows = @import("../../sdk/blocks/linear/fused_rows.zig");
 const layers = @import("layers.zig");
 const kernels = @import("kernels.zig");
 const vision = @import("vision.zig");
@@ -23,6 +24,9 @@ const draft = @import("draft.zig");
 const dflash2 = @import("dflash2.zig");
 const kv = @import("../../sdk/bases/kv.zig");
 const rounds = @import("../../sdk/spec/rounds.zig");
+const bill_mod = @import("bill.zig");
+const bill_alloc = @import("../../sdk/bill/alloc.zig");
+const mlxAllocBytes = bill_alloc.mlxAllocBytes;
 const sdk_host = @import("../../sdk/host.zig");
 pub const config = @import("config.zig");
 
@@ -308,10 +312,19 @@ pub const Model = struct {
                     loop_stack = blocks;
                     loop_blocks = n_blocks;
                 } else {
-                    bank = try g.sliceAxis(blocks.?, 2, loop_blocks + 1, n_blocks);
-                    bank_partial = try layers.passOutput(g, &w.body, h);
+                    // The pass before's bank and stack go once the next pass's are made: the graph that reads them
+                    // holds what it still needs, and a handle kept to the end of the forward holds a stack per pass.
+                    const next_bank = try g.sliceAxis(blocks.?, 2, loop_blocks + 1, n_blocks);
+                    const next_partial = try layers.passOutput(g, &w.body, h);
+                    if (bank.ctx != null) {
+                        g.drop(bank);
+                        g.drop(bank_partial);
+                    }
+                    bank = next_bank;
+                    bank_partial = next_partial;
                     if (h.ctx != loop_in.ctx) g.drop(h);
                     h = loop_in;
+                    dropStack(g, blocks, loop_stack);
                     blocks = loop_stack;
                     n_blocks = loop_blocks;
                 }
@@ -319,23 +332,16 @@ pub const Model = struct {
             if (spec) |sp| for (sp.visits, 0..) |tap, k| if (tap == v) {
                 taps[k] = try g.keep(h);
             };
-            var lg = g.scope();
-            defer lg.deinit();
-            c.g = &lg;
             c.layer = @intCast(v);
-            const L = &w.body.layers[at.layer];
-            const messaged = at.pass > 0;
             const open: ?*kernels.Open = if (spec) |sp| (if (sp.opens) |o| &o[v] else null) else null;
-            const stepped: ?layers.Post = try kernels.visit(&c, L, &w.body, h, blocks, if (messaged) .{ bank, bank_partial } else null, open);
-            // A verify's rows must not reach the caches, nor batched slots the one-sequence chain.
-            if (stepped == null and (open != null or batched)) return error.Inkling2KernelVisit;
-            const out = stepped orelse try layers.layerForward(L, &w.body, &c, h, blocks, if (messaged) try layers.messagesFor(&lg, L, bank, bank_partial) else null);
-            c.g = g;
+            const out = try visitScoped(g, &c, &w.body.layers[at.layer], &w.body, h, blocks, if (at.pass > 0) .{ bank, bank_partial } else null, open, batched);
             const old = h;
-            h = try g.keep(out.h);
+            h = out.h;
             if (out.blocks) |stack| {
-                blocks = try g.keep(stack);
+                const before = blocks;
+                blocks = stack;
                 n_blocks += 1;
+                dropStack(g, before, loop_stack);
             }
             if (old.ctx != loop_in.ctx) g.drop(old);
             try run.capture(g, @intCast(v), h);
@@ -459,6 +465,29 @@ pub fn loopcdLogits(g: *ops.Graph, z_strong: ops.Array, z_weak: ops.Array, mode:
     return g.add(zs, try g.mul(w_eff, diff));
 }
 
+/// One layer visit in a scope of its own: its arrays are released before the forward's eval point, so only its output
+/// stream and the stack it opened (both kept by `g`) stay held, never the visit's every intermediate at once.
+/// `bank` is the last pass's bank and normed output on a later loop pass.
+fn visitScoped(g: *ops.Graph, c: *block.Ctx, L: *const layers.Layer, body: *const layers.Body, h: ops.Array, blocks: ?ops.Array, bank: ?[2]ops.Array, open: ?*kernels.Open, batched: bool) !layers.Post {
+    var lg = g.scope();
+    defer lg.deinit();
+    c.g = &lg;
+    defer c.g = g;
+    const stepped: ?layers.Post = try kernels.visit(c, L, body, h, blocks, bank, open);
+    // A verify's rows must not reach the caches, nor batched slots the one-sequence chain.
+    if (stepped == null and (open != null or batched)) return error.Inkling2KernelVisit;
+    const out = stepped orelse try layers.layerForward(L, body, c, h, blocks, if (bank) |bk| try layers.messagesFor(&lg, L, bk[0], bk[1]) else null);
+    return .{ .h = try g.keep(out.h), .blocks = if (out.blocks) |stack| try g.keep(stack) else null };
+}
+
+/// Frees `old`, a block stack a newer one replaced, unless it is the loop's saved stack: only the newest stack, the
+/// loop's and the bank's stay held through the forward.
+fn dropStack(g: *ops.Graph, old: ?ops.Array, loop_stack: ?ops.Array) void {
+    const o = old orelse return;
+    if (loop_stack) |l| if (l.ctx == o.ctx) return;
+    g.drop(o);
+}
+
 pub const table = abi.ModelTable{
     .name = abi.Str.of(plugin.name),
     .claims = config.claims,
@@ -468,11 +497,52 @@ pub const table = abi.ModelTable{
     .load = &load,
     .unload = &unload,
     .forward = &forward,
-    .cache = &.{ .layout = config.layout },
+    .cache = &.{ .layout = config.layout, .slot_arrays = &slotArrays },
     .weights = &.{},
     .media = &.{ .tower = &media.tower, .prepare = &media.prepare },
     .spec = &.{ .native_drafter = &.{ .step = &draftStep, .verify = &draftVerify, .finish = &draftFinish, .active = &draftActive, .verify_group = &draftVerifyGroup, .finish_group = &draftFinishGroup, .group_width = &draftGroupWidth, .step_group = &draftStepGroup } },
 };
+
+/// `CacheHooks.slot_arrays`: the drafter's ring and context of `slot`, the current one or a parked one, so the engine
+/// records them in the slot's account after each forward. A finished slot's parked ring stays listed under its slot
+/// until a new request continues it (`Spec.adopt`), which lists it under its own.
+fn slotArrays(mp: *anyopaque, slot: u32, at: u32, out: [*]abi.Array, cap: u32) callconv(.c) u32 {
+    const m: *Loaded = @ptrCast(@alignCast(mp));
+    return specArrays(&m.spec, slot, at, out, cap);
+}
+
+/// The drafter arrays `sp` keeps of `slot`: its ring and context rows, current or parked, from the `at`-th.
+fn specArrays(sp: *const Spec, slot: u32, at: u32, out: [*]abi.Array, cap: u32) u32 {
+    var i: u32 = 0;
+    var n: u32 = 0;
+    const Put = struct {
+        fn put(a: Array, idx: *u32, wrote: *u32, from: u32, dst: [*]abi.Array, room: u32) void {
+            if (a.ctx == null) return;
+            if (idx.* >= from and wrote.* < room) {
+                dst[wrote.*] = .{ .ctx = a.ctx };
+                wrote.* += 1;
+            }
+            idx.* += 1;
+        }
+        fn ctx(c: *const draft.ContextKv, idx: *u32, wrote: *u32, from: u32, dst: [*]abi.Array, room: u32) void {
+            for (c.k, c.v, c.fk, c.fv) |k, v, fk, fv| {
+                put(k, idx, wrote, from, dst, room);
+                put(v, idx, wrote, from, dst, room);
+                put(fk, idx, wrote, from, dst, room);
+                put(fv, idx, wrote, from, dst, room);
+            }
+        }
+    };
+    if (sp.owner == slot) {
+        Put.put(sp.ring, &i, &n, at, out, cap);
+        Put.ctx(&sp.context, &i, &n, at, out, cap);
+    }
+    for (&sp.parked) |*p| if (p.owner == slot) {
+        Put.put(p.ring, &i, &n, at, out, cap);
+        Put.ctx(&p.context, &i, &n, at, out, cap);
+    };
+    return n;
+}
 
 fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const m: *Loaded = @ptrCast(@alignCast(mp));
@@ -1455,9 +1525,43 @@ fn stepGroup(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) !abi.V
     return .ok;
 }
 
-/// The engine's default arithmetic over the shell and the layout, plus the drafter's context (`draftStatePerToken`).
-fn bill(p: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
-    out.* = .{ .state_per_token = config.draftStatePerToken(p) };
+/// The request's rates (`BillFlags.prices_request`): a global visit keeps each row's K and V, the drafter's full
+/// layers their context row; a local visit keeps its ring (`Config.ring`; every row without one); every visit its
+/// conv window, `sconv_kernel - 1` f32 rows of the k, v, attention and MLP convs in one buffer (at MLX's allocation
+/// size); one forward's working set from the trunk and its routed experts.
+fn bill(p: *const abi.Parsed, shape: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
+    const c = config.of(p);
+    // A visit's K and V rows hold the pack's activation dtype (amendment A4), or its affine widths.
+    const row = bill_alloc.kvLayerRowBytes(c.num_key_value_heads, c.head_dim, c.head_dim, .atShapeBits(shape.kv_bits, p.shell.act_dtype));
+    var global: u64 = 0;
+    var local: u64 = 0;
+    for (0..c.visits()) |v| {
+        if (c.global[c.visit(@intCast(v)).layer] or c.ring == 0) global += 1 else local += 1;
+    }
+    const conv: u64 = @as(u64, c.sconv_kernel - 1) * (2 * @as(u64, c.kvDim()) + 2 * @as(u64, c.hidden_size)) * 4;
+    out.* = .{
+        .kv_per_token = global * row + config.draftStatePerToken(p),
+        .fixed_slot_bytes = local * row,
+        .ssm_checkpoint = @as(u64, c.visits()) * mlxAllocBytes(conv),
+        .prefill_score_width = c.head_dim,
+        .prefill_bytes = &prefillBytes,
+        .flags = .{ .prices_request = true },
+        .decode_bytes = &decodeBytes,
+        // The engine's cache stores these rows: the activation dtype or its affine widths.
+        .kv_widths = .{ .activation = true, .q8 = true, .q4 = true },
+    };
+}
+
+/// A decode or verify forward of `rows` rows over `seq` keys (`bill.zig`): one graph, a draft verify's visits joining
+/// the cache's rows with their own.
+fn decodeBytes(p: *const abi.Parsed, seq: u64, rows: u32, _: u8) callconv(.c) u64 {
+    return bill_mod.decodeBytes(p, seq, rows, rows > 1);
+}
+
+/// A prompt forward of `chunk` rows over `seq` keys (`bill.zig`): the visits between two eval points beside what the
+/// forward holds.
+fn prefillBytes(p: *const abi.Parsed, seq: u64, chunk: u32, kv_bits: u8, _: u64) callconv(.c) u64 {
+    return bill_mod.prefillBytes(p, seq, chunk, kv_bits);
 }
 
 pub const Loaded = struct {
@@ -1695,7 +1799,7 @@ const At = struct {
     fn joinQuant(a: At, parts: []const *Linear) !b.linear.Joined {
         const q0 = parts[0].*;
         for (parts) |p| if (p.s.ctx == null or p.bits != q0.bits or p.group_size != q0.group_size or p.mode != q0.mode or (p.b.ctx == null) != (q0.b.ctx == null) or ops.dtype(p.w) != ops.dtype(q0.w) or ops.dtype(p.s) != ops.dtype(q0.s)) {
-            return loader.join(a.o, parts, a.r.s);
+            return loader.join(a.r, a.o, parts);
         };
         var g = ops.Graph.init(gpa, a.r.s);
         defer g.deinit();
@@ -1721,6 +1825,9 @@ const At = struct {
         for (&fused, &triples, [_]Array{ q0.w, q0.s, q0.b }) |*f, *t, like| {
             if (like.ctx != null) f.* = try a.keep(&g, try g.contiguous(try g.concat(t[0..count], 0)));
         }
+        var orig: [4][3]Array = undefined;
+        for (parts, 0..) |p, i| orig[i] = .{ p.w, p.s, p.b };
+        try fused_rows.releaseJoined(a.r.src, &a.r.links, orig[0..parts.len], j.widths[0..parts.len], 0, fused, a.r.s);
         var start: c_int = 0;
         for (parts, j.widths[0..parts.len]) |p, n| {
             for ([_]*Array{ &p.w, &p.s, &p.b }, fused) |x, f| if (f.ctx != null) {
@@ -1768,6 +1875,10 @@ const At = struct {
             if (like.ctx != null) f.* = try a.keep(&g, try g.contiguous(try g.concat(t[0..count], 0)));
         }
         const total = sum + pad;
+        var orig: [6][3]Array = undefined;
+        for (parts, 0..) |p, i| orig[i] = .{ p.w, p.s, p.b };
+        try fused_rows.releaseJoined(a.r.src, &a.r.links, orig[0..3], j6.widths[0..3], 0, fused, a.r.s);
+        try fused_rows.releaseJoined(a.r.src, &a.r.links, orig[3..6], j6.widths[3..6], j6.widths[0] + j6.widths[1] + j6.widths[2], fused, a.r.s);
         var start: c_int = 0;
         for (parts, j6.widths) |p, n| {
             for ([_]*Array{ &p.w, &p.s, &p.b }, fused) |x, f| if (f.ctx != null) {
@@ -2191,7 +2302,7 @@ fn loadLayer(at: At, c: *const config.Config, i: u32) !layers.Layer {
 pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
     const fx = sdk.fixture;
     return .{ .files = try a.dupe(fx.File, &.{
-        .{ .name = "config.json", .bytes = config.fixture_config },
+        .{ .name = "config.json", .bytes = config.fixture_config_f32 },
         .{ .name = "model.safetensors", .bytes = try fx.safetensors(a, try fixtureTensors(a)) },
     }) };
 }
@@ -2289,6 +2400,7 @@ test {
     _ = media;
     _ = draft;
     _ = dflash2;
+    _ = bill_mod;
 }
 
 // Bar: two slots that take turns each keep the taps of their own sequence; with every place taken a new slot
@@ -2351,6 +2463,37 @@ test "inkling2 draft taps: an adopted ring continues from the positions its sequ
     // The adopted slot's ring moved: slot 8 holds none now.
     sp.select(8);
     try std.testing.expectEqual(@as(c_int, 0), sp.rows(7));
+}
+
+// Bar: the engine records a slot's drafter ring in that slot's account: the ring is listed under the slot it is of,
+// parked or current, and under the new slot once a request continues it.
+test "decode path continue (inkling2): a ring is listed under its slot, parked or current, and under the slot that continues it" {
+    const a = std.testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+    var sp: Spec = .{ .visits = &.{}, .keep = 4 };
+    defer sp.deinit();
+    const rows = try g.ones(&.{ 1, 3, 2 }, .float32);
+    var out: [8]abi.Array = undefined;
+    sp.select(7);
+    try sp.push(&g, 0, &.{rows});
+    try std.testing.expectEqual(@as(u32, 1), specArrays(&sp, 7, 0, &out, out.len));
+    try std.testing.expectEqual(sp.ring.ctx, out[0].ctx);
+    const ring7 = sp.ring.ctx;
+    // Slot 8 runs: 7's ring is parked, still 7's.
+    sp.select(8);
+    try std.testing.expectEqual(@as(u32, 1), specArrays(&sp, 7, 0, &out, out.len));
+    try std.testing.expectEqual(ring7, out[0].ctx);
+    try std.testing.expectEqual(@as(u32, 0), specArrays(&sp, 8, 0, &out, out.len));
+    // Slot 9 continues 7 (`Forward.adopt_slot`): the ring is 9's, no longer 7's.
+    sp.adopt(7, 9, 3);
+    try std.testing.expectEqual(@as(u32, 0), specArrays(&sp, 7, 0, &out, out.len));
+    try std.testing.expectEqual(@as(u32, 1), specArrays(&sp, 9, 0, &out, out.len));
+    try std.testing.expectEqual(ring7, out[0].ctx);
+    // Paged: from the first array past the last one, none.
+    try std.testing.expectEqual(@as(u32, 0), specArrays(&sp, 9, 1, &out, out.len));
 }
 
 // Bar: the slack ring buffer retains exact row values across in-place appends, periodic compaction, cut, park/select
@@ -2506,4 +2649,40 @@ test "inkling2 loopcd: fixed and adaptive logit guidance formulas" {
             try std.testing.expectApproxEqAbs(want, ad[r * 4 + j], 1e-5);
         }
     }
+}
+test "inkling2 bill: the pack's activation dtype sizes each row: the f32 fixture at 4 bytes an element, bf16 at 2" {
+    for ([_]struct { js: []const u8, elem: u64 }{ .{ .js = config.fixture_config_f32, .elem = 4 }, .{ .js = config.fixture_config, .elem = 2 } }) |case| {
+        const mem: sdk.fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = case.js }} };
+        const dir = mem.packDir();
+        var p: abi.Parsed = .{};
+        try std.testing.expect(config.parse(&dir, abi.Str.of(case.js), .{}, null, true, &p).isOk());
+        defer config.freeParsed(&p);
+        var got: abi.Bill = .{};
+        table.bill(&p, &.{ .context = 4096 }, &got);
+        // 5 global visits x 2 KV heads x 16 x (K, V); 256 rows of them are what conformance's cache holds.
+        try std.testing.expectEqual(5 * 2 * 16 * 2 * case.elem, got.kv_per_token);
+        try std.testing.expectEqual(11 * 2 * 16 * 2 * case.elem, got.fixed_slot_bytes);
+        try std.testing.expectEqual(@as(u64, if (case.elem == 4) 327_680 else 163_840), 256 * got.kv_per_token);
+    }
+}
+
+test "inkling2 bill: the fixture's 16 visits price their global rows, their local rings and an f32 conv window each" {
+    const js = config.fixture_config;
+    const mem: sdk.fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = js }} };
+    const dir = mem.packDir();
+    var p: abi.Parsed = .{};
+    try std.testing.expect(config.parse(&dir, abi.Str.of(js), .{}, null, true, &p).isOk());
+    defer config.freeParsed(&p);
+    var got: abi.Bill = .{};
+    table.bill(&p, &.{ .context = 4096 }, &got);
+    // `BillFlags.prices_request`, bit 5 of the flag word.
+    try std.testing.expect(@as(u32, @bitCast(got.flags)) & (1 << 5) != 0);
+    // 5 global visits (layer 1, layer 5 on each of 3 passes, layer 7) x 2 KV heads x 16 x (K, V) x bf16.
+    try std.testing.expectEqual(@as(u64, 5 * 128), got.kv_per_token);
+    // The 11 local visits keep a ring of those rows.
+    try std.testing.expectEqual(@as(u64, 11 * 128), got.fixed_slot_bytes);
+    // 16 visits x 3 rows x (k 32 + v 32 + attention 64 + MLP 64 columns) x f32, a buffer under a page each: the engine
+    // billed none.
+    try std.testing.expectEqual(@as(u64, 16 * 3 * 192 * 4), got.ssm_checkpoint);
+    try std.testing.expectEqual(@as(u64, 0), got.state_per_token);
 }

@@ -763,7 +763,6 @@ pub fn facts(c: *Config) abi.Parsed {
             .dtype = if (c.ssm_state_f32) .f32 else .bf16,
             // The aux buffers (PLE window, QSA keys) are written in place.
             .snapshot_policy = .in_place,
-            .checkpoint_bytes = ssmCheckpointBytes(c),
         },
     };
     p.spec = .{
@@ -798,17 +797,6 @@ pub fn facts(c: *Config) abi.Parsed {
         .quant_layout = if (c.modelopt) abi.Str.of("modelopt") else .{},
     };
     return p;
-}
-
-/// Bytes one SSM checkpoint holds: the recurrent state and conv window of every linear layer.
-pub fn ssmCheckpointBytes(c: *const Config) u64 {
-    if (c.linear_num_value_heads == 0) return 0;
-    const linear: u64 = @as(u64, c.num_hidden_layers) -| c.attnLayers();
-    if (linear == 0) return 0;
-    const elem: u64 = if (c.ssm_state_f32) 4 else 2;
-    const state: u64 = @as(u64, c.linear_num_value_heads) * c.linear_value_head_dim * c.linear_key_head_dim * elem;
-    const conv_dim: u64 = 2 * @as(u64, c.linear_num_key_heads) * c.linear_key_head_dim + @as(u64, c.linear_num_value_heads) * c.linear_value_head_dim;
-    return linear * (state + (@as(u64, c.linear_conv_kernel_dim) -| 1) * conv_dim * 2);
 }
 
 // ── tests ──

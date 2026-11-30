@@ -674,6 +674,7 @@ pub const DiskTier = struct {
             const path = try self.moduleFilePath(e, false);
             break :blk .{ .id = id, .path = path, .bytes = bytes, .meta = false };
         };
+        self.noteStaged(@intCast(self.pending_module.?.bytes.len));
         return self.trySubmitModuleFile(e);
     }
 
@@ -688,7 +689,11 @@ pub const DiskTier = struct {
         const part: u32 = @intCast(m.cursor - 2);
         try self.validateModuleTensors(m.manifest.tensors, part, tensors);
         self.module_materialization_bytes = self.modulePartStagingBytes(e.id);
-        defer self.module_materialization_bytes = 0;
+        self.noteStaged(@intCast(self.module_materialization_bytes));
+        defer {
+            self.noteStaged(-@as(i64, @intCast(self.module_materialization_bytes)));
+            self.module_materialization_bytes = 0;
+        }
         const bytes = try self.serializeSafetensors(tensors, no_meta, s);
         errdefer self.allocator.free(bytes);
         if (bytes.len != m.manifest.part_bytes[part]) return error.BadModulePart;
@@ -734,6 +739,8 @@ pub const DiskTier = struct {
         const m = &e.module.?;
         m.accepted_bytes += pending.bytes.len;
         self.bytes_persisted += pending.bytes.len;
+        // The writer records the blob from here.
+        self.noteStaged(-@as(i64, @intCast(pending.bytes.len)));
         self.pending_module = null;
         if (pending.meta) {
             m.state = .submitted;
@@ -763,6 +770,7 @@ pub const DiskTier = struct {
             return err;
         };
         self.pending_module = .{ .id = id, .path = path, .bytes = bytes, .meta = true };
+        self.noteStaged(@intCast(bytes.len));
         return self.trySubmitModuleFile(e);
     }
 
@@ -810,6 +818,7 @@ pub const DiskTier = struct {
         e.poisoned = true;
         if (self.pending_module) |pending| {
             if (pending.id == e.id) {
+                self.noteStaged(-@as(i64, @intCast(pending.bytes.len)));
                 self.allocator.free(pending.path);
                 self.allocator.free(pending.bytes);
                 self.pending_module = null;
@@ -1087,6 +1096,25 @@ pub const DiskTier = struct {
         return dropped;
     }
 
+    /// What a hybrid restore of record `idx` at checkpoint `cp_pos` loads beside the KV: that checkpoint's file and
+    /// the largest other one (the QSA overlay or the newest checkpoint the restore may read beside it), at their file
+    /// sizes. 0 for a record with no such checkpoint.
+    pub fn hybridRestoreStateBytes(self: *const DiskTier, idx: usize, cp_pos: u32) u64 {
+        if (idx >= self.entries.items.len) return 0;
+        const e = &self.entries.items[idx];
+        var own: u64 = 0;
+        var other: u64 = 0;
+        for (e.ssm_positions, e.ssm_bytes) |pos, b| {
+            if (pos == cp_pos) own = b else other = @max(other, b);
+        }
+        return own +| other;
+    }
+
+    /// The tier's own staged host bytes, recorded in the writer's foreign account at their sites.
+    fn noteStaged(self: *DiskTier, delta: i64) void {
+        if (self.writer) |w| w.noteHost(delta);
+    }
+
     /// Host bytes staged for the writer and not yet written. Zero when the writer is not armed.
     pub fn stagedHostBytes(self: *DiskTier) u64 {
         const queued = if (self.writer) |w| w.pendingBytes() else 0;
@@ -1278,6 +1306,7 @@ pub const DiskTier = struct {
             self.pollModuleWrites();
             self.cleanupModules();
             w.deinit();
+            w.setForeign(null);
             self.allocator.destroy(w);
             self.writer = null;
         }

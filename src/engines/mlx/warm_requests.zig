@@ -654,6 +654,7 @@ const IdleFixture = struct {
         f.sch.io = testing.io;
         f.sch.registry = f.reg;
         f.sch.queue_mu = .init;
+        f.sch.reserve = null;
         f.sch.warm_queue = .empty;
         f.sch.warm_in_flight = 0;
         f.sch.in_flight = 0;

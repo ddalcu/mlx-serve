@@ -139,10 +139,10 @@ pub fn moveHotCacheViewOff(sch: *Scheduler, leaving: *LoadedModel) void {
 }
 
 pub fn publishHotCacheResidency(sch: *Scheduler) void {
+    // Report-only gauges: what the connection thread decides from is the reserve's `aloneRoom`, computed from the
+    // accounts at each decision; no hint with a rule of its own is published (PC34).
     const bytes: u64 = if (sch.hot_prefix_cache) |hc| hc.residentBytes() else 0;
     sch.resident_hot_cache_bytes.store(bytes, .monotonic);
-    const reclaimable: u64 = if (sch.hot_prefix_cache) |hc| hc.reclaimableBytes() else 0;
-    sch.reclaimable_hot_cache_bytes.store(reclaimable, .monotonic);
     if (sch.hot_prefix_cache) |hc| {
         sch.hot_cache_parked_bytes.store(hc.parkedBytes(), .monotonic);
         sch.hot_cache_checked_out_bytes.store(hc.checkedOut().bytes, .monotonic);
@@ -151,7 +151,6 @@ pub fn publishHotCacheResidency(sch: *Scheduler) void {
     } else for ([_]*std.atomic.Value(u64){ &sch.hot_cache_parked_bytes, &sch.hot_cache_checked_out_bytes }) |gauge| gauge.store(0, .monotonic);
     // Live module state is published with the live KV (`publishLiveKvResidency`, per pass and per chunk), never here:
     // it is not evictable, and republishing live sessions here would drop the slot being prefilled.
-    publishHotCacheDigests(sch);
     if (sch.metrics != null) publishCachedSessions(sch);
 }
 
@@ -182,36 +181,6 @@ fn publishCachedSessions(sch: *Scheduler) void {
     sch.cached_session_count = n;
 }
 
-/// Swap in a fresh digest snapshot and free the one it supersedes (inference thread only).
-/// An allocation failure keeps the previous snapshot: a stale digest is a hint, an empty one
-/// credits bytes that exist.
-fn publishHotCacheDigests(sch: *Scheduler) void {
-    const fresh: []prefix_cache_mod.HotPrefixCache.EntryDigest = if (sch.hot_prefix_cache) |hc|
-        (hc.digestsAlloc(sch.allocator) catch return)
-    else
-        &.{};
-    const residency: u64 = if (sch.hot_prefix_cache) |hc| hc.residentBytes() else 0;
-    sch.digest_mu.lockUncancelable(sch.io);
-    const old = sch.hot_cache_digests;
-    sch.hot_cache_digests = fresh;
-    // Published under the same lock as the digests it describes.
-    sch.digest_residency = residency;
-    sch.digest_mu.unlock(sch.io);
-    if (old.len > 0) sch.allocator.free(old);
-}
-
-/// Connection-thread entry point: what an eviction pass can prove it will get back for this prompt.
-pub fn reclaimableHotCacheBytesFor(sch: *Scheduler, prompt_tokens: []const u32) u64 {
-    const fp = prefix_cache_mod.HotPrefixCache.prefixFingerprint(prompt_tokens);
-    sch.digest_mu.lockUncancelable(sch.io);
-    defer sch.digest_mu.unlock(sch.io);
-    return prefix_cache_mod.HotPrefixCache.reclaimableFromDigests(
-        sch.hot_cache_digests,
-        sch.digest_residency,
-        fp,
-    );
-}
-
 /// The loop is about to park with no request alive: refresh the probes and let the cache say what is still checked out.
 pub fn noteIdle(sch: *Scheduler) void {
     if (sch.hot_prefix_cache) |hc| hc.noteIdle();
@@ -225,7 +194,7 @@ pub fn flushOwedDiskSlices(sch: *Scheduler) prefix_cache_mod.FlushResult {
     var owed: [16]prefix_cache_mod.FlushTarget = undefined;
     var result: prefix_cache_mod.FlushResult = .done;
     for (owed[0..diskCaches(sch, &owed, true)]) |o| {
-        const slice = if (admitModuleStaging(sch, o.hc)) o.hc.flushOwedSlice(o.s) else .busy;
+        const slice = stagedSlice(sch, o);
         if (slice == .progress) result = .progress;
         if (slice == .busy and result != .progress) result = .busy;
         if (slice == .quiet and result == .done) result = .quiet;
@@ -247,37 +216,22 @@ pub fn stagedHostBytes(sch: *Scheduler) u64 {
     return bytes;
 }
 
-const ModuleStagingProbe = struct {
-    sch: *Scheduler,
-    hc: *prefix_cache_mod.HotPrefixCache,
-    cfg: *const model_mod.ModelConfig,
-
-    fn fits(ctx: ?*anyopaque) bool {
-        const self: *@This() = @ptrCast(@alignCast(ctx.?));
-        const need = self.hc.nextModuleStagingBytes();
-        if (need == 0) return true;
-        return need <= @import("../admission/prefill_chunk.zig").prefillHeadroomNow(self.cfg, stagedHostBytes(self.sch));
+/// One owed slice, its next staging bytes claimed on the reserve first (a record until the slice is staged; the staged
+/// bytes then count in the room as the writer's). A claim that waits or is refused leaves the slice owed: `.busy`.
+fn stagedSlice(sch: *Scheduler, o: prefix_cache_mod.FlushTarget) prefix_cache_mod.FlushResult {
+    const reserve_live = @import("../admission/reserve_live.zig");
+    const bytes = o.hc.nextModuleStagingBytes();
+    if (bytes == 0) return o.hc.flushOwedSlice(o.s);
+    switch (reserve_live.startJob(sch, .staging, bytes)) {
+        .started => {},
+        .waiting => return .busy,
+        .refused => {
+            log.info("[disk-cache] module slice staging of {d} MB does not fit even alone; the slice stays owed\n", .{bytes >> 20});
+            return .busy;
+        },
     }
-};
-
-fn admitModuleStaging(sch: *Scheduler, hc: *prefix_cache_mod.HotPrefixCache) bool {
-    if (hc.nextModuleStagingBytes() == 0) return true;
-    const cfg = cacheConfig(sch, hc) orelse return false;
-    var probe: ModuleStagingProbe = .{ .sch = sch, .hc = hc, .cfg = cfg };
-    const report = hc.evictLruToAdmit(0, &probe, ModuleStagingProbe.fits, false);
-    if (report.entries > 0) publishHotCacheResidency(sch);
-    return report.admitted;
-}
-
-fn cacheConfig(sch: *Scheduler, hc: *prefix_cache_mod.HotPrefixCache) ?*const model_mod.ModelConfig {
-    sch.registry.mutex.lockUncancelable(sch.io);
-    defer sch.registry.mutex.unlock(sch.io);
-    var it = sch.registry.entries.valueIterator();
-    while (it.next()) |entry_ptr| {
-        const entry = entry_ptr.*;
-        if (entry.state == .ready and entry.prefix_cache == hc) return entry.config;
-    }
-    return null;
+    defer reserve_live.endJob(sch, .staging);
+    return o.hc.flushOwedSlice(o.s);
 }
 
 /// Neural Engine requests run on their workers while this thread parks, and still keep the Mac awake.
@@ -358,6 +312,7 @@ test "staged host bytes include every ready model writer regardless of the curre
         try testing.expectEqual(.accepted, try w.trySubmit(path, bytes));
     }
     var sch: Scheduler = undefined;
+    sch.reserve = null;
     sch.registry = reg;
     sch.io = testing.io;
     sch.hot_prefix_cache = b.prefix_cache;
@@ -409,6 +364,7 @@ test "idle flush reports busy while submitted module files await their writer" {
     entry.transformer = &xfm;
     defer entry.transformer = null;
     var sch: Scheduler = undefined;
+    sch.reserve = null;
     sch.registry = reg;
     sch.io = testing.io;
     try testing.expectEqual(.busy, flushOwedDiskSlices(&sch));
@@ -422,6 +378,7 @@ test "idle flush reports busy while submitted module files await their writer" {
 
 test "a parked inference thread keeps the Mac awake only while Neural Engine requests run" {
     var sch: Scheduler = undefined;
+    sch.reserve = null;
     sch.offloaded = .empty;
     defer sch.offloaded.deinit(testing.allocator);
     try testing.expect(!holdsSleepWhileParked(&sch));
@@ -452,6 +409,7 @@ test "hot-cache view: a model's cache leaving takes the view with it, to the def
     tts.config = &tts_cfg;
     reg.default_id = "c";
     var sch: Scheduler = undefined;
+    sch.reserve = null;
     sch.registry = reg;
     sch.io = reg.io;
 
@@ -493,6 +451,7 @@ test "hot-cache view: a revise that follows an unload raises a budget but never 
     m.prefix_cache = try testHotCache();
     const hc = m.prefix_cache.?;
     var sch: Scheduler = undefined;
+    sch.reserve = null;
     sch.registry = reg;
     sch.io = reg.io;
     sch.allocator = testing.allocator;
@@ -502,10 +461,7 @@ test "hot-cache view: a revise that follows an unload raises a budget but never 
     sch.prefix_cache_mem_bytes = 0;
     sch.metrics = null;
     sch.digest_mu = .init;
-    sch.hot_cache_digests = &.{};
-    sch.digest_residency = 0;
     sch.resident_hot_cache_bytes = std.atomic.Value(u64).init(0);
-    sch.reclaimable_hot_cache_bytes = std.atomic.Value(u64).init(0);
     sch.resident_live_kv_bytes = .init(0);
     sch.queue_mu = .init;
     sch.decoding = .empty;
@@ -614,24 +570,22 @@ test "module live residency is counted once per model and cannot be credited as 
     m.transformer = &xfm;
     defer m.transformer = null;
     var sch: Scheduler = undefined;
+    sch.reserve = null;
     sch.registry = reg;
     sch.io = reg.io;
     sch.allocator = testing.allocator;
     sch.metrics = null;
     sch.hot_prefix_cache = null;
-    sch.hot_cache_digests = &.{};
     sch.digest_mu = .init;
     sch.queue_mu = .init;
     sch.decoding = .empty;
     sch.pending = .empty;
-    sch.cleanup_queue = .empty;
+    sch.cleanup_queue = .{};
     sch.offloaded = .empty;
     sch.resident_hot_cache_bytes = .init(0);
-    sch.reclaimable_hot_cache_bytes = .init(0);
     sch.resident_live_kv_bytes = .init(0);
     publishHotCacheResidency(&sch);
     try testing.expectEqual(@as(u64, 0), sch.resident_hot_cache_bytes.load(.monotonic));
-    try testing.expectEqual(@as(u64, 0), sch.reclaimable_hot_cache_bytes.load(.monotonic));
     try testing.expectEqual(@as(u64, 0), sch.resident_live_kv_bytes.load(.monotonic));
     for (0..2) |_| {
         const module_bytes = moduleStateBytes(&sch);
@@ -669,10 +623,7 @@ fn initPressureTestScheduler(sch: *Scheduler, reg: *ModelRegistry) void {
     sch.memory_pressure = memoryPressureGauge();
     sch.metrics = null;
     sch.digest_mu = .init;
-    sch.hot_cache_digests = &.{};
-    sch.digest_residency = 0;
     sch.resident_hot_cache_bytes = std.atomic.Value(u64).init(0);
-    sch.reclaimable_hot_cache_bytes = std.atomic.Value(u64).init(0);
     sch.resident_live_kv_bytes = .init(0);
     sch.queue_mu = .init;
     sch.decoding = .empty;

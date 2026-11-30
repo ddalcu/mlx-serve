@@ -218,15 +218,7 @@ pub fn initWithOptions(
     // start at ssm_checkpoint_pos_offset, so the final KV length is that
     // offset plus everything we're about to forward.
     const total_ctx_for_chunk = options.ssm_checkpoint_pos_offset + prompt_ids.len;
-    const PREFILL_CHUNK: usize = decodeShareCapped(xfm.config.cappedPrefillChunk(effectivePrefillChunk(
-        xfm.config.prefillScoreHeadDim(),
-        xfm.config.num_attention_heads,
-        total_ctx_for_chunk,
-        xfm.config.has_sliding_window,
-        xfm.config.isMoe(),
-        xfm.config.longCtxGated(),
-        options.pinned_prefill_chunk,
-    )), options.decode_share_width_cap);
+    const PREFILL_CHUNK: usize = decodeShareCapped(@import("prefill_chunk.zig").servedPrefillChunk(&xfm.config, total_ctx_for_chunk, options.pinned_prefill_chunk), options.decode_share_width_cap);
     // Phase-level prefill instrumentation. Enabled at debug level OR via
     // diag prefill-trace (which forces the trace line at info).
     // Phase 0 of plan 04 — gives us a decomposed view of where cold prefill
@@ -251,6 +243,10 @@ pub fn initWithOptions(
         for (ssm_checkpoints.items) |*cp| cp.deinit(allocator);
         ssm_checkpoints.deinit(allocator);
     }
+    if (options.checkpoints_seen) |seen| seen.* = &ssm_checkpoints;
+    defer if (options.checkpoints_seen) |seen| {
+        seen.* = null;
+    };
     const has_vision = ctx.vision_embeddings != null;
     const want_ssm_cp = shouldCheckpointSsmPrefill(
         options.ssm_checkpoint_stride,
@@ -430,6 +426,8 @@ pub fn initWithOptions(
             if (pool.atExit()) _ = mlx.mlx_clear_cache();
         }
         while (pos < loop_end) {
+            // A chunk boundary is a synchronize point: the last chunk evaluated and its temporaries are freed.
+            if (pos > 0) if (options.chunk_sync_hook) |hk| hk.call(hk.ctx, if (mtp_cache) |*mc| mc else null, if (dflash_ctx) |*dc| dc else null);
             // Abandoned-request abort: the client disconnected and the
             // conn thread flagged the slot. Bail before the next chunk —
             // the KV built so far is freed with the slot.
@@ -580,6 +578,8 @@ pub fn initWithOptions(
                     }
                 }
                 _ = mlx.mlx_eval(eval_vec);
+                // The chunk's forward ends synchronized (amendment A7).
+                plugin_driver.forwardEnd(xfm);
             }
             // The next chunk's width as the next iteration computes it (a width that can move is never kept).
             const next_len: usize = if (end < loop_end) nextChunkEnd(end, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid) - end else 0;
@@ -669,6 +669,7 @@ pub fn initWithOptions(
         }
         if (pool.atExit()) _ = mlx.mlx_clear_cache();
         try mlx.checkError();
+        if (n_chunks > 0) if (options.chunk_sync_hook) |hk| hk.call(hk.ctx, if (mtp_cache) |*mc| mc else null, if (dflash_ctx) |*dc| dc else null);
         // One line per request when the width moved.
         if (adapt_state.transitions > 0) {
             log.info("[prefill] adaptive: {d} chunks, width {d}..{d}, {d} change(s)\n", .{

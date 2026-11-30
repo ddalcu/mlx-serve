@@ -48,6 +48,10 @@ pub const Builtin = struct {
             .gpu = &gpu_table,
             .ane = @import("plugin_ane.zig").table(),
             .quant_claimant = quantClaimant,
+            .bank_room = bankRoom,
+            .bank_claim = bankClaim,
+            .pool = pool,
+            .model_scope = modelScope,
         } };
     }
 
@@ -234,6 +238,46 @@ fn counter(ctx: ?*anyopaque, name: abi.Str) callconv(.c) ?*u64 {
         if (T == metrics.Counter and std.mem.eql(u8, f, name.slice())) return &@field(m, f).value.raw;
     }
     return null;
+}
+
+/// The engine's room for a streamed bank's fill (`sdk/quant/bank_hooks.zig`); without a reserve, the plugin's own
+/// figure stands (the largest room).
+fn bankRoom(_: ?*anyopaque) callconv(.c) u64 {
+    const f = @import("../sdk/quant/bank_hooks.zig").room.get().f orelse return std.math.maxInt(u64);
+    return f();
+}
+
+fn bankClaim(_: ?*anyopaque, bytes: u64) callconv(.c) bool {
+    const f = @import("../sdk/quant/bank_hooks.zig").claim.get().f orelse return true;
+    return f(bytes);
+}
+
+/// `Host.pool`: the engine's one pool-limit setter (`mlx/state.zig`).
+fn pool(_: ?*anyopaque, op: abi.PoolOp, bytes: u64, xs: [*]const abi.Array, n: usize, prev: *u64) callconv(.c) void {
+    const state = @import("../mlx/state.zig");
+    switch (op) {
+        .raise => {
+            const r = state.raisePool(bytes);
+            prev.* = if (r.raised) r.prev else state.poolLimit();
+        },
+        .restore => _ = state.setPoolLimit(bytes),
+        .keep => {
+            const arrs: [*]const mlx.mlx_array = @ptrCast(xs);
+            state.keepInPool(arrs[0..n]);
+        },
+    }
+}
+
+/// `Host.model_scope`: the calling thread's recorder account becomes the model account the engine marked for the
+/// forward it runs (`mlx/model_scope.zig`); none marked changes nothing.
+fn modelScope(_: ?*anyopaque, enter: bool, prev: *u32) callconv(.c) void {
+    const accounts = @import("../mlx/accounts.zig");
+    if (!enter) {
+        _ = accounts.enter(prev.*);
+        return;
+    }
+    const id = @import("../mlx/model_scope.zig").get();
+    prev.* = if (id != 0) accounts.enter(id) else accounts.current();
 }
 
 fn memoryCeiling(ctx: ?*anyopaque) callconv(.c) u64 {

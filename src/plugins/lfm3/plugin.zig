@@ -11,6 +11,9 @@ const bases = @import("../../sdk/bases/bases.zig");
 const block = @import("../../sdk/bases/block.zig");
 const run_mod = @import("../../sdk/bases/run.zig");
 const reader = @import("../../sdk/bases/reader.zig");
+const bill_mod = @import("bill.zig");
+const bill_alloc = @import("../../sdk/bill/alloc.zig");
+const mlxAllocBytes = bill_alloc.mlxAllocBytes;
 pub const config = @import("config.zig");
 const vision = @import("vision.zig");
 const media = @import("media.zig");
@@ -60,9 +63,39 @@ pub const table = abi.ModelTable{
     .speech = &speech.hooks,
 };
 
-/// Every term is the engine's default arithmetic over the shell and the layout.
-fn bill(_: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
-    out.* = .{};
+/// The request's rates (`BillFlags.prices_request`): every full and sliding layer keeps each row's bf16 K and V (no
+/// ring), each conv layer its last `conv_kernel - 1` bf16 input rows in a buffer of its own (at MLX's allocation size);
+/// one forward's working set from the trunk.
+fn bill(p: *const abi.Parsed, shape: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
+    const c = config.of(p);
+    var attn: u64 = 0;
+    var convs: u64 = 0;
+    for (c.layers[0..c.num_hidden_layers]) |k| switch (k) {
+        .conv => convs += 1,
+        .full, .sliding => attn += 1,
+    };
+    // Every element is the pack's activation dtype (amendment A4), the KV's and the conv window's.
+    const act = p.shell.act_dtype;
+    out.* = .{
+        .kv_per_token = attn * bill_alloc.kvLayerRowBytes(c.num_key_value_heads, c.head_dim, c.head_dim, .atShapeBits(shape.kv_bits, act)),
+        .ssm_checkpoint = convs * mlxAllocBytes((c.conv_kernel - 1) * c.hidden_size * bill_alloc.actBytes(act)),
+        .prefill_score_width = c.head_dim,
+        .prefill_bytes = &prefillBytes,
+        .flags = .{ .prices_request = true },
+        .decode_bytes = &decodeBytes,
+        // The engine's cache stores these rows: the activation dtype or its affine widths.
+        .kv_widths = .{ .activation = true, .q8 = true, .q4 = true },
+    };
+}
+
+/// A prompt forward of `chunk` rows over `seq` keys (`bill.zig`): a cadence group's layers beside the stream.
+fn prefillBytes(p: *const abi.Parsed, seq: u64, chunk: u32, kv_bits: u8, _: u64) callconv(.c) u64 {
+    return bill_mod.prefillBytes(p, seq, chunk, kv_bits);
+}
+
+/// A decode or verify forward of `rows` rows over `seq` keys (`bill.zig`): one graph.
+fn decodeBytes(p: *const abi.Parsed, seq: u64, rows: u32, _: u8) callconv(.c) u64 {
+    return bill_mod.decodeBytes(p, seq, rows);
 }
 
 pub const Loaded = struct {
@@ -160,7 +193,7 @@ fn loadLayer(m: *Loaded, r: *reader.Reader, c: *const config.Config, i: u32, ful
             var v = try proj(r, "layers.{d}.self_attn.v_proj", i, hidden);
             var gate = try proj(r, "layers.{d}.self_attn.gate_proj", i, hidden);
             const o = try proj(r, "layers.{d}.self_attn.o_proj", i, c.num_attention_heads * c.head_dim);
-            const qkv = if (q.s.ctx != null) try reader.join(&m.owned, &.{ &q, &k, &v, &gate }, r.s) else b.linear.Joined{};
+            const qkv = if (q.s.ctx != null) try reader.join(r, &m.owned, &.{ &q, &k, &v, &gate }) else b.linear.Joined{};
             for ([_]Linear{ q, k, v, gate, o }) |l| try m.owned.linear(l);
             const rope = if (kind == .full) c.full_rope else c.sliding_rope;
             break :blk .{ .second = .{
@@ -198,7 +231,7 @@ fn mlpOf(m: *Loaded, r: *reader.Reader, c: *const config.Config, i: u32) !b.mlp.
     var gate = try proj(r, "layers.{d}.feed_forward.w1", i, c.hidden_size);
     var up = try proj(r, "layers.{d}.feed_forward.w3", i, c.hidden_size);
     const down = try proj(r, "layers.{d}.feed_forward.w2", i, c.intermediate_size);
-    const gu = if (gate.s.ctx != null) try reader.join(&m.owned, &.{ &gate, &up }, r.s) else b.linear.Joined{};
+    const gu = if (gate.s.ctx != null) try reader.join(r, &m.owned, &.{ &gate, &up }) else b.linear.Joined{};
     for ([_]Linear{ gate, up, down }) |l| try m.owned.linear(l);
     return .{ .gate = gate, .up = up, .down = down, .gu = gu };
 }
@@ -276,7 +309,7 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
     }
     return .{ .files = try a.dupe(sdk.fixture.File, &.{
         .{ .name = "config.json", .bytes =
-        \\{"model_type":"lfm3","vocab_size":64,"hidden_size":64,"intermediate_size":96,"num_hidden_layers":3,
+        \\{"model_type":"lfm3","torch_dtype":"float32","vocab_size":64,"hidden_size":64,"intermediate_size":96,"num_hidden_layers":3,
         \\ "num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"max_position_embeddings":4096,"norm_eps":1e-5,
         \\ "conv_L_cache":7,"sliding_window":4,"layer_types":["conv","full_attention","sliding_attention"],"eos_token_id":2}
         },
@@ -292,4 +325,53 @@ test {
     _ = audio;
     _ = depth;
     _ = codec;
+    _ = bill_mod;
+}
+
+test "lfm3 bill: the pack's activation dtype sizes each KV and conv element: the tiny f32 pack at 4 bytes, bf16 at 2" {
+    const f32_cfg = @embedFile("fixtures/tiny/config.json");
+    const bf16_cfg = try std.mem.replaceOwned(u8, std.testing.allocator, f32_cfg, "\"dtype\": \"float32\"", "\"dtype\": \"bfloat16\"");
+    defer std.testing.allocator.free(bf16_cfg);
+    // Three attention layers of one 16-wide head, K and V; two conv layers of a 6-row, 32-wide window.
+    for ([_]struct { js: []const u8, elem: u64 }{ .{ .js = f32_cfg, .elem = 4 }, .{ .js = bf16_cfg, .elem = 2 } }) |case| {
+        const mem: sdk.fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = case.js }} };
+        const dir = mem.packDir();
+        var p: abi.Parsed = .{};
+        try std.testing.expect(config.parse(&dir, abi.Str.of(case.js), .{}, null, true, &p).isOk());
+        defer config.freeParsed(&p);
+        var got: abi.Bill = .{};
+        table.bill(&p, &.{ .context = 256 }, &got);
+        try std.testing.expectEqual(3 * 16 * 2 * case.elem, got.kv_per_token);
+        try std.testing.expectEqual(2 * 6 * 32 * case.elem, got.ssm_checkpoint);
+    }
+    // At 256 rows: what the served f32 slot holds (98,304 B), and half of it at bf16.
+    const mem: sdk.fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = f32_cfg }} };
+    const dir = mem.packDir();
+    var p: abi.Parsed = .{};
+    try std.testing.expect(config.parse(&dir, abi.Str.of(f32_cfg), .{}, null, true, &p).isOk());
+    defer config.freeParsed(&p);
+    var got: abi.Bill = .{};
+    table.bill(&p, &.{ .context = 256 }, &got);
+    try std.testing.expectEqual(@as(u64, 98_304), 256 * got.kv_per_token);
+}
+
+test "lfm3 bill: LFM3-1.7B prices 22,528 B of KV a token over its 11 attention layers and a 6-row conv window a conv layer" {
+    const js = config.lfm3_1_7b;
+    const mem: sdk.fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = js }} };
+    const dir = mem.packDir();
+    var p: abi.Parsed = .{};
+    try std.testing.expect(config.parse(&dir, abi.Str.of(js), .{}, null, true, &p).isOk());
+    defer config.freeParsed(&p);
+    var got: abi.Bill = .{};
+    table.bill(&p, &.{ .context = 65_536 }, &got);
+    // `BillFlags.prices_request`, bit 5 of the flag word.
+    try std.testing.expect(@as(u32, @bitCast(got.flags)) & (1 << 5) != 0);
+    // 6 full + 5 sliding layers x 4 KV heads x 128 x (K, V) x bf16; the engine billed all 24 layers (49,152).
+    try std.testing.expectEqual(@as(u64, 22_528), got.kv_per_token);
+    // 13 conv layers x 6 rows x 2,048 x bf16 (24,576 B, two pages as MLX allocates it), the same at every position.
+    try std.testing.expectEqual(@as(u64, 13 * 32_768), got.ssm_checkpoint);
+    try std.testing.expectEqual(@as(u64, 0), got.fixed_slot_bytes + got.state_per_token);
+    var q: abi.Bill = .{};
+    table.bill(&p, &.{ .context = 65_536, .kv_bits = 8 }, &q);
+    try std.testing.expectEqual(@as(u64, 22_528 * 17 / 32), q.kv_per_token);
 }

@@ -95,7 +95,49 @@ pub const Host = extern struct {
     /// holds no quant table, so its loads ask here (`outside.Format.open`). Read it through `quantClaimantOf`, which
     /// also answers null for a host older than this field. Any thread.
     quant_claimant: ?*const fn (ctx: ?*anyopaque, block_json: Str, config_json: Str) callconv(.c) ?*const quant.QuantTable = null,
+    /// A streamed bank's fill at a load, asked before the bank allocates: `bank_room`, the bytes a claim on the loading
+    /// model can take now beside every other owner's footprint (a bank sized from the machine alone would count
+    /// bytes other work has claimed but not allocated yet as free); `bank_claim`, the claim of the bytes the bank will
+    /// fill (true = claimed; the fill then lands in the model's account). Read them through `bankFillOf`, which answers
+    /// null for a host older than these fields or one without a reserve; such a plugin sizes its bank as before.
+    /// Inference thread, inside the model's load.
+    bank_room: ?*const fn (ctx: ?*anyopaque) callconv(.c) u64 = null,
+    bank_claim: ?*const fn (ctx: ?*anyopaque, bytes: u64) callconv(.c) bool = null,
+    /// MLX's buffer pool, whose limit only the host sets (a plugin never calls `mlx_set_cache_limit`). `.raise`: the
+    /// limit becomes at least `bytes` (inside the claim of the job or slot that asks) and `prev` receives the limit to
+    /// put back; `.restore`: the limit becomes `bytes` (the `prev` a raise gave). `.keep`: frees the `n` arrays `xs` into
+    /// the pool even past its limit, so the next forward of their sizes reuses their buffers; their bytes stay the
+    /// caller's prompt class. Read it through `poolOf`, which answers null for a host older than this field. GPU thread.
+    pool: ?*const fn (ctx: ?*anyopaque, op: PoolOp, bytes: u64, xs: [*]const Array, n: usize, prev: *u64) callconv(.c) void = null,
+
+    /// Allocates in the model's own account: `enter` makes what the calling thread allocates from here on (and what
+    /// the arrays it evaluates from here on allocate) the account of the model whose forward runs, and writes the
+    /// account it left to `prev`; `enter` false with that `prev` goes back. For a model-level build inside a forward (a
+    /// cache the model keeps for every request); outside a forward `enter` changes nothing. Read it through
+    /// `modelScopeOf`, which answers null for a host older than this field. GPU thread.
+    model_scope: ?*const fn (ctx: ?*anyopaque, enter: bool, prev: *u32) callconv(.c) void = null,
 };
+
+/// `h.model_scope`, or null where the host has none or predates it (its `size` ends before the field).
+pub fn modelScopeOf(h: *const Host) @FieldType(Host, "model_scope") {
+    if (h.size < @offsetOf(Host, "model_scope") + @sizeOf(@FieldType(Host, "model_scope"))) return null;
+    return h.model_scope;
+}
+
+/// `h.bank_room` and `h.bank_claim`, or null where the host has none or predates them.
+pub fn bankFillOf(h: *const Host) ?struct { room: *const fn (ctx: ?*anyopaque) callconv(.c) u64, claim: *const fn (ctx: ?*anyopaque, bytes: u64) callconv(.c) bool } {
+    if (h.size < @offsetOf(Host, "bank_claim") + @sizeOf(@FieldType(Host, "bank_claim"))) return null;
+    return .{ .room = h.bank_room orelse return null, .claim = h.bank_claim orelse return null };
+}
+
+/// What a plugin asks of MLX's buffer pool (`Host.pool`).
+pub const PoolOp = enum(u8) { raise, restore, keep };
+
+/// `h.pool`, or null where the host has none or predates it (its `size` ends before the field).
+pub fn poolOf(h: *const Host) @FieldType(Host, "pool") {
+    if (h.size < @offsetOf(Host, "pool") + @sizeOf(@FieldType(Host, "pool"))) return null;
+    return h.pool;
+}
 
 /// `h.quant_claimant`, or null where the host has none or predates it (its `size` ends before the field).
 pub fn quantClaimantOf(h: *const Host) ?*const fn (ctx: ?*anyopaque, block_json: Str, config_json: Str) callconv(.c) ?*const quant.QuantTable {
@@ -337,10 +379,11 @@ test "abi host: the table layouts are pinned (size first, offsets fixed, growth 
         .{ "latch_pending", 64 },    .{ "latch_check", 72 },     .{ "latch_drop_unless", 80 },
         .{ "gpu_context_lost", 88 }, .{ "kernel", 96 },          .{ "lever", 104 },
         .{ "counter", 112 },         .{ "memory_ceiling", 120 }, .{ "gpu", 128 },
-        .{ "ane", 136 },             .{ "quant_claimant", 144 },
+        .{ "ane", 136 },             .{ "quant_claimant", 144 }, .{ "bank_room", 152 },
+        .{ "bank_claim", 160 },      .{ "pool", 168 },           .{ "model_scope", 176 },
     };
     inline for (host_fields) |f| try t.expectEqual(f[1], @offsetOf(Host, f[0]));
-    try t.expectEqual(@as(usize, 152), @sizeOf(Host));
+    try t.expectEqual(@as(usize, 184), @sizeOf(Host));
     try t.expectEqual(host_fields.len, @typeInfo(Host).@"struct".field_names.len);
 
     const gpu_fields = [_]struct { []const u8, usize }{

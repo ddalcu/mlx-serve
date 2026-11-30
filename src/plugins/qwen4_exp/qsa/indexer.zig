@@ -50,6 +50,24 @@ const attn256MaxDiff = @import("../../../sdk/blocks/attention/attn256.zig").attn
 const testing = std.testing;
 const qsaWantsBlocks = @import("sparse_attn.zig").qsaWantsBlocks;
 
+/// The QSA block constants for `nb` blocks of `ratio`, rebuilt when the key changes: a model-level cache built inside a
+/// forward, so it allocates in the model's own account (`Host.model_scope`), its arrays committed there without waiting
+/// (MLX allocates an array's buffer when it evaluates). Without the host's scope it builds as before; the forward's
+/// synchronize point then names its bytes.
+pub fn ensureQsaConsts(self: *Trunk, nb: c_int, ratio: c_int) !void {
+    const c = &self.qsa_consts;
+    if (c.blk_end2.ctx != null and c.nb == nb and c.ratio == ratio) return;
+    const ms = self.model_scope orelse return c.ensure(self.s, nb, ratio);
+    const token = ms.enter();
+    defer ms.leave(token);
+    try c.ensure(self.s, nb, ratio);
+    const vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(vec);
+    _ = mlx.mlx_vector_array_append_value(vec, c.blk_end2);
+    _ = mlx.mlx_vector_array_append_value(vec, c.tie_bias);
+    try mlx.check(mlx.mlx_async_eval(vec));
+}
+
 pub fn qsaInstallRing(_: *Trunk, entry: *SSMCacheEntry, src: mlx.mlx_array, s: mlx.mlx_stream) !void {
     const sh = mlx.getShape(src);
     const rows = sh[1];
@@ -608,7 +626,7 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
     };
     if (!all_vis or nb <= block_topk) vis3 = try self.qsaBlockVisibility(offset, seq_len, nb, ratio);
 
-    try self.qsa_consts.ensure(self.s, nb, ratio);
+    try self.ensureQsaConsts(nb, ratio);
     return qsaSelectMaskOps(self.allocator, self.s, scores, vis3, self.qsa_consts.tie_bias, offset, seq_len, kv, nb, ratio, block_topk, batch);
 }
 
@@ -698,7 +716,7 @@ pub fn qsaSelectMaskOps(
 /// cache position p iff blk*ratio + ratio - 1 <= p. The block-end column comes from `qsa_consts`.
 pub fn qsaBlockVisibility(self: *Trunk, offset: c_int, seq_len: c_int, nb: c_int, ratio: c_int) !mlx.mlx_array {
     const s = self.s;
-    try self.qsa_consts.ensure(s, nb, ratio);
+    try self.ensureQsaConsts(nb, ratio);
     var pos_col = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(pos_col);
     try mlx.check(mlx.mlx_arange(&pos_col, @floatFromInt(offset), @floatFromInt(offset + seq_len), 1.0, .int32, s));
@@ -732,7 +750,7 @@ pub fn qsaChunkSelect(self: *Trunk, scores: mlx.mlx_array, canonical: mlx.mlx_ar
     };
     if (!all_vis) vis3 = try self.qsaBlockVisibility(row0, rows, nb, ratio);
     if (canonical.ctx == null) {
-        try self.qsa_consts.ensure(self.s, nb, ratio);
+        try self.ensureQsaConsts(nb, ratio);
         return qsaSelectComposedOps(self.s, scores, vis3, self.qsa_consts.tie_bias, rows, nb, kb, block_topk, all_vis);
     }
     // `nb <= block_topk`: every block is a pick, only visibility can remove one.

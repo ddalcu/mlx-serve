@@ -27,6 +27,59 @@ pub const Host = struct {
         return if (abi.gpuHas(g, "command_buffer_limits")) g.command_buffer_limits else null;
     }
 
+    /// MLX's buffer pool through the host (`Host.pool`), or null on a host without it. A plugin never sets the pool's
+    /// limit itself.
+    pub fn pool(self: Host) ?Pool {
+        const f = abi.poolOf(self.t) orelse return null;
+        return .{ .ctx = self.t.ctx, .f = f };
+    }
+
+    pub const Pool = struct {
+        ctx: ?*anyopaque,
+        f: *const fn (ctx: ?*anyopaque, op: abi.PoolOp, bytes: u64, xs: [*]const abi.Array, n: usize, prev: *u64) callconv(.c) void,
+
+        /// The limit to at least `bytes` until `restore(prev)`; returns `prev`.
+        pub fn raise(p: Pool, bytes: u64) u64 {
+            var prev: u64 = 0;
+            p.f(p.ctx, .raise, bytes, undefined, 0, &prev);
+            return prev;
+        }
+
+        pub fn restore(p: Pool, prev: u64) void {
+            var tmp: u64 = 0;
+            p.f(p.ctx, .restore, prev, undefined, 0, &tmp);
+        }
+
+        /// Frees `xs` into the pool past its limit (each array once).
+        pub fn keep(p: Pool, xs: []const abi.Array) void {
+            var tmp: u64 = 0;
+            p.f(p.ctx, .keep, 0, xs.ptr, xs.len, &tmp);
+        }
+    };
+
+    /// The model's own account through the host (`Host.model_scope`), or null on a host without it.
+    pub fn modelScope(self: Host) ?ModelScope {
+        const f = abi.modelScopeOf(self.t) orelse return null;
+        return .{ .ctx = self.t.ctx, .f = f };
+    }
+
+    pub const ModelScope = struct {
+        ctx: ?*anyopaque,
+        f: *const fn (ctx: ?*anyopaque, enter: bool, prev: *u32) callconv(.c) void,
+
+        /// What the thread allocates is the model's until `leave(token)`.
+        pub fn enter(m: ModelScope) u32 {
+            var prev: u32 = 0;
+            m.f(m.ctx, true, &prev);
+            return prev;
+        }
+
+        pub fn leave(m: ModelScope, token: u32) void {
+            var prev = token;
+            m.f(m.ctx, false, &prev);
+        }
+    };
+
     /// The Neural Engine, or null: none on this machine or build, or a host older than `Host.ane`.
     pub fn ane(self: Host) ?*const abi.HostAne {
         return abi.aneOf(self.t);

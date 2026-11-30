@@ -175,6 +175,7 @@ const Shared = struct {
         // enabled (the Homebrew bottle ships without them). MUST come before the
         // /opt/homebrew lib path so a leftover brew mlx-c can never win the link.
         libs.addMlxLib(b, mod);
+        libs.addAccountShim(b, mod, true);
         // webp include/lib paths (homebrew)
         mod.addIncludePath(.{ .cwd_relative = b.fmt("{s}/include", .{host.brew_prefix}) });
         mod.addLibraryPath(.{ .cwd_relative = b.fmt("{s}/lib", .{host.brew_prefix}) });
@@ -511,6 +512,7 @@ pub fn addPluginTests(g: *const Graph, tests: Tests) void {
         const opt: std.builtin.OptimizeMode = if (g.optimize == .debug) .safe else g.optimize;
         const host = b.createModule(.{ .root_source_file = b.path("src/plugin_host.zig"), .target = g.target, .optimize = opt, .link_libc = true, .link_libcpp = true });
         libs.addMlxLib(b, host);
+        libs.addAccountShim(b, host, true);
         if (g.host.frameworks) |fw| host.addFrameworkPath(.{ .cwd_relative = fw });
         for ([_][]const u8{ "IOKit", "CoreFoundation", "Foundation", "Metal", "IOSurface" }) |f| host.linkFramework(f, .{});
         const t = b.addTest(.{ .name = "exl3-test", .root_module = libs.addExl3Module(b, host, g.target, opt), .filters = if (tests.filter) |f| &.{f} else &.{} });

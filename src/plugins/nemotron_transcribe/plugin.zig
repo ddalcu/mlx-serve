@@ -11,6 +11,10 @@ const reader = @import("../../sdk/bases/reader.zig");
 const quant_abi = @import("../../abi/quant.zig");
 const json = @import("../../sdk/config/json.zig");
 const nh = @import("../nemotron_h/plugin.zig");
+const nh_config = @import("../nemotron_h/config.zig");
+const bill_mod = @import("bill.zig");
+const bill_alloc = @import("../../sdk/bill/alloc.zig");
+const mlxAllocBytes = bill_alloc.mlxAllocBytes;
 pub const config = @import("config.zig");
 const perception = @import("perception.zig");
 
@@ -25,6 +29,7 @@ pub const table = blk: {
     t.claims = config.claims;
     t.parse = &config.parse;
     t.free_parsed = &config.freeParsed;
+    t.bill = &bill;
     t.load = &load;
     t.unload = &unload;
     t.forward = &forward;
@@ -32,6 +37,47 @@ pub const table = blk: {
     t.media = &.{ .tower = &tower, .prepare = &prepare, .word_times = &wordTimes, .diarize = &diarize };
     break :blk t;
 };
+
+/// The request's rates (`BillFlags.prices_request`): only the trunk's attention layers keep K and V rows (bf16); each
+/// Mamba2 layer holds its f32 scan state and its last `kernel - 1` bf16 conv input rows, each a buffer of its own (at
+/// MLX's allocation size); one forward's working set from the trunk.
+fn bill(p: *const abi.Parsed, shape: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
+    const c = nh_config.of(p);
+    var attn: u64 = 0;
+    var mamba: u64 = 0;
+    for (c.layers[0..c.num_hidden_layers]) |k| switch (k) {
+        .attention => attn += 1,
+        .mamba2 => mamba += 1,
+        .moe, .mlp => {},
+    };
+    const m = c.mamba;
+    const inner: u64 = @as(u64, m.heads) * m.head_dim;
+    const scan: u64 = inner * m.state * 4;
+    // The KV and the conv window hold the pack's activation dtype (amendment A4); the scan state is f32.
+    const act = p.shell.act_dtype;
+    const conv: u64 = @as(u64, m.kernel - 1) * (inner + 2 * @as(u64, m.groups) * m.state) * bill_alloc.actBytes(act);
+    out.* = .{
+        .kv_per_token = attn * bill_alloc.kvLayerRowBytes(c.num_key_value_heads, c.head_dim, c.head_dim, .atShapeBits(shape.kv_bits, act)),
+        .ssm_checkpoint = mamba * (mlxAllocBytes(scan) + mlxAllocBytes(conv)),
+        .prefill_score_width = c.head_dim,
+        .prefill_bytes = &prefillBytes,
+        .flags = .{ .prices_request = true },
+        .decode_bytes = &decodeBytes,
+        // The engine's cache stores these rows: the activation dtype or its affine widths.
+        .kv_widths = .{ .activation = true, .q8 = true, .q4 = true },
+    };
+}
+
+/// A decode or verify forward of `rows` rows over `seq` keys: the prompt forward's formula at that width.
+/// A decode or verify forward of `rows` rows over `seq` keys (`bill.zig`): one graph, every layer at once.
+fn decodeBytes(p: *const abi.Parsed, seq: u64, rows: u32, _: u8) callconv(.c) u64 {
+    return bill_mod.decodeBytes(p, seq, rows);
+}
+
+/// A prompt forward of `chunk` rows over `seq` keys (`bill.zig`): a cadence group's layers beside the stream.
+fn prefillBytes(p: *const abi.Parsed, seq: u64, chunk: u32, kv_bits: u8, _: u64) callconv(.c) u64 {
+    return bill_mod.prefillBytes(p, seq, chunk, kv_bits);
+}
 
 // The trunk's MTP head (`nemotron_h`'s, read from `llm.mtp.*` in this pack) and its table for drafters, on the trunk
 // the wrapper holds: each hook gets the wrapper's pointer, never nemotron_h's.
@@ -311,4 +357,23 @@ test {
     _ = config;
     _ = perception;
     _ = @import("ctc_align.zig");
+    _ = bill_mod;
+}
+
+test "nemotron_transcribe bill: KV on the attention layer only, a Mamba2 layer's f32 scan and bf16 conv window in the state" {
+    const js = config.sample_json;
+    const mem: sdk.fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = js }} };
+    const dir = mem.packDir();
+    var p: abi.Parsed = .{};
+    try std.testing.expect(config.parse(&dir, abi.Str.of(js), .{}, null, true, &p).isOk());
+    defer config.freeParsed(&p);
+    var got: abi.Bill = .{};
+    table.bill(&p, &.{ .context = 4096 }, &got);
+    // `BillFlags.prices_request`, bit 5 of the flag word.
+    try std.testing.expect(@as(u32, @bitCast(got.flags)) & (1 << 5) != 0);
+    // One attention layer of four x 2 KV heads x 128 x (K, V) x bf16; the engine counted every layer.
+    try std.testing.expectEqual(@as(u64, 1024), got.kv_per_token);
+    // One Mamba2 layer: 64 heads x 64 x 128 states x f32 (whole pages), and 3 rows x (4,096 + 2 x 8 x 128) x bf16 of
+    // conv window (36,864 B, three pages as MLX allocates it).
+    try std.testing.expectEqual(@as(u64, 64 * 64 * 128 * 4 + 3 * 16_384), got.ssm_checkpoint);
 }

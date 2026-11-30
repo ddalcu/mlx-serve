@@ -28,7 +28,8 @@ pub const Binding = struct {
     /// without it, which reads the bill at each use.
     bill_terms: ?BillTerms = null,
 
-    /// The bill terms admission reads at every request; none depends on the shape.
+    /// The bill terms admission reads at every request; none depends on the shape. The rates and layer counts are a
+    /// priced bill's (`BillFlags.prices_request`) at the activation dtype, read by `admission/price.zig` alone.
     pub const BillTerms = struct {
         /// null from a plugin whose Bill predates them.
         flags: ?abi.BillFlags,
@@ -37,13 +38,49 @@ pub const Binding = struct {
         fixed_slot_bytes: u64 = 0,
         state_per_token: u64 = 0,
         prefill_attn_keys: ?*const fn (p: *const abi.Parsed, seq: u64) callconv(.c) u64 = null,
+        ring_row_bytes: u64 = 0,
+        score_width: u32 = 0,
+        prefill_bytes: @FieldType(abi.Bill, "prefill_bytes") = null,
+        decode_bytes: @FieldType(abi.Bill, "decode_bytes") = null,
+        media_tower_bytes: @FieldType(abi.Bill, "media_tower_bytes") = null,
+        kv_widths: abi.KvWidths = .{},
+        /// Why the priced Bill breaks the contract (`validatePriced`); null = it keeps it.
+        refusal: ?[]const u8 = null,
+        /// The plugin's own row stores (`Bill.row_groups`), `row_group_count` of them.
+        row_groups: [abi.max_row_groups]abi.RowGroup = @splat(.{}),
+        row_group_count: u32 = 0,
+        /// Full-attention and sliding layers that keep their own KV (`CacheHooks.layout`).
+        full_layers: u32 = 0,
+        sliding_layers: u32 = 0,
+        /// The geometries of the layers that keep their own KV (`CacheHooks.layout`'s `kv_heads`, `k_dim`, `v_dim`),
+        /// `kv_shape_count` of them: the memory facts the price rounds each KV buffer from. Conformance checks they sum
+        /// to `kv_per_token` and `fixed_slot_bytes`.
+        kv_shapes: [max_kv_shapes]KvLayers = @splat(.{}),
+        kv_shape_count: u32 = 0,
+        /// The prompt chunk width the plugin serves at (`Bill.prefill_chunk`); 0 = the engine's rule.
+        prefill_chunk: u32 = 0,
+
+        pub fn kvLayers(t: *const BillTerms) []const KvLayers {
+            return t.kv_shapes[0..t.kv_shape_count];
+        }
+
+        pub fn prices(t: BillTerms) bool {
+            return if (t.flags) |f| f.prices_request else false;
+        }
     };
+
+    /// One geometry of layers that keep their own KV, how many layers have it, and whether they keep a ring
+    /// (`CacheFacts.sliding_ring`; a sliding layer without one keeps every row, as a full layer does).
+    /// One own-KV layer geometry of the layout: its heads and widths, whether it is a ring, whether it keeps the
+    /// activation dtype at every width, and its affine scales' dtype (`LayerCache.scale_dtype`, unset = activation).
+    pub const KvLayers = struct { heads: u32 = 0, k_dim: u32 = 0, v_dim: u32 = 0, ring: bool = false, activation: bool = false, scale: abi.DType = .unset, layers: u32 = 0 };
+    pub const max_kv_shapes = 8;
 
     pub fn billTerms(b: *const Binding) BillTerms {
         if (b.bill_terms) |t| return t;
         var bill: abi.Bill = .{};
-        b.table.bill(&b.parsed, &.{ .context = abi.stream_room_cell }, &bill);
-        return .{
+        b.table.bill(&b.parsed, &.{ .context = abi.stream_room_cell, .stream_kind = servedStreamKind() }, &bill);
+        var t: BillTerms = .{
             .flags = bill.billFlags(),
             .prices_prompt = bill.prefill_bytes != null,
             .kv_per_token = bill.kv_per_token,
@@ -51,6 +88,57 @@ pub const Binding = struct {
             .state_per_token = bill.state_per_token,
             .prefill_attn_keys = bill.prefill_attn_keys,
         };
+        if (!t.prices()) return t;
+        t.ring_row_bytes = bill.fixed_slot_bytes;
+        t.score_width = bill.prefill_score_width;
+        t.prefill_bytes = bill.prefill_bytes;
+        t.decode_bytes = bill.decodeBytes();
+        t.media_tower_bytes = bill.mediaTowerBytes();
+        t.kv_widths = bill.kvWidths();
+        t.prefill_chunk = bill.prefillChunk();
+        t.refusal = validatePriced(&bill, &b.parsed);
+        const groups = bill.rowGroups();
+        @memcpy(t.row_groups[0..groups.len], groups);
+        t.row_group_count = @intCast(groups.len);
+        if (b.table.cache.layout != null) {
+            var buf: [128]abi.LayerCache = undefined;
+            const n = b.table.cache.readLayout(&b.parsed, null, &buf);
+            for (buf[0..n]) |l| if (l.kv_source < 0) switch (l.kind) {
+                .full, .sliding => {
+                    if (l.kind == .full) t.full_layers += 1 else t.sliding_layers += 1;
+                    addKvLayer(&t, l, l.kind == .sliding and b.parsed.cache.sliding_ring > 0);
+                },
+                else => {},
+            };
+        } else t.full_layers = b.parsed.shell.num_hidden_layers;
+        return t;
+    }
+
+    /// Counts layer `l`'s KV geometry in `t`. A layer that names no heads keeps its rows in a row group (amendment
+    /// A3) and counts nothing here; a layout with more geometries than `max_kv_shapes` leaves the rest to the rate
+    /// (`kv_per_token`), which conformance then fails by name.
+    fn addKvLayer(t: *BillTerms, l: abi.LayerCache, ring: bool) void {
+        if (l.kv_heads == 0 or l.k_dim == 0) return;
+        const act = l.activation_width;
+        for (t.kv_shapes[0..t.kv_shape_count]) |*k| if (k.heads == l.kv_heads and k.k_dim == l.k_dim and k.v_dim == l.v_dim and k.ring == ring and k.activation == act and k.scale == l.scale_dtype) {
+            k.layers += 1;
+            return;
+        };
+        if (t.kv_shape_count == max_kv_shapes) return;
+        t.kv_shapes[t.kv_shape_count] = .{ .heads = l.kv_heads, .k_dim = l.k_dim, .v_dim = l.v_dim, .ring = ring, .activation = act, .scale = l.scale_dtype, .layers = 1 };
+        t.kv_shape_count += 1;
+    }
+
+    /// Why a priced bill cannot be served, or null: the bounded reply headroom replaces a whole-request reservation and a
+    /// decode room of its own, and its state's bytes are `ssm_checkpoint`'s.
+    pub fn pricedRefusal(b: *const Binding) ?[]const u8 {
+        const t = b.billTerms();
+        if (!t.prices()) return null;
+        const f = t.flags.?;
+        if (f.reserves_request) return "a Bill that sets prices_request cannot set reserves_request";
+        if (f.decode_room != .by_name) return "a Bill that sets prices_request cannot name a decode room";
+        if (t.state_per_token != 0) return "a Bill that sets prices_request bills its state in ssm_checkpoint, not state_per_token";
+        return t.refusal;
     }
 
     /// Called once, after the parse and before any other thread reads the binding.
@@ -63,6 +151,31 @@ pub const Binding = struct {
         a.destroy(b);
     }
 };
+
+/// Why a priced Bill breaks the contract the engine prices it by, or null. The unread fields must stay unset, so no
+/// unread number reads as a price; the row groups and the ring rate must be ones the engine can count.
+pub fn validatePriced(bill: *const abi.Bill, p: *const abi.Parsed) ?[]const u8 {
+    if (bill.prefill_streams != 0 or bill.load_bytes != 0 or bill.prefill_attn_keys != null or bill.batched_kv_len != null)
+        return "a Bill that sets prices_request leaves prefill_streams, load_bytes, prefill_attn_keys and batched_kv_len unset";
+    if (bill.decodeBytes() == null) return "a Bill that sets prices_request gives no decode_bytes (a decode or verify forward's working set)";
+    if (bill.fixed_slot_bytes != 0 and p.cache.sliding_ring == 0) return "a Bill prices ring rows (fixed_slot_bytes) without CacheFacts.sliding_ring";
+    if (bill.size >= @offsetOf(abi.Bill, "row_groups") + @sizeOf([abi.max_row_groups]abi.RowGroup)) {
+        if (bill.row_group_count > abi.max_row_groups) return "a Bill declares more row groups than max_row_groups";
+        const groups = bill.rowGroups();
+        if (groups.len > 0 and !p.caps.owns_decode_state) return "a Bill declares row groups without keeping its own decode state";
+        for (groups) |g| {
+            if (g.size != @sizeOf(abi.RowGroup)) return "a row group's size is not this host's";
+            if (g.ratio == 0) return "a row group's ratio is 0";
+        }
+    }
+    return null;
+}
+
+/// The stream kind the engine serves every model on (`abi.StreamKind`): the one decider, read by the price, the
+/// resident-bytes preflight and the load (`LoadCtx.stream_kind`).
+pub fn servedStreamKind() abi.StreamKind {
+    return if (@import("../../../mlx/ffi.zig").servesMetalKernels()) .gpu else .cpu;
+}
 
 /// The pack's claimant: a loaded outside plugin that wins it over the built-ins, else the registry's when its type is
 /// served; null otherwise (two claimants at one rank too).
@@ -89,6 +202,9 @@ pub fn parseServed(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, conf
 
 /// The generic `ModelConfig` of a binding's facts, owning it: for a type the legacy parse cannot read.
 pub fn adapted(b: *Binding) ModelConfig {
+    // Without the contract bit the engine's generic estimate over the shell prices the request, which a plugin's
+    // own geometry can drift from.
+    if (!b.billTerms().prices()) log.warn("[plugin] {s}: its Bill does not set prices_request; admission estimates its requests from the shell\n", .{b.table.name.slice()});
     var cfg = modelConfig(&b.parsed);
     applyLayout(&cfg, b.table, &b.parsed);
     // An outside plugin's images ride the host's patch-grid path (`host/media/plugin_media.zig`).
@@ -139,6 +255,11 @@ pub fn bindTableWith(io: std.Io, a: std.mem.Allocator, dir: []const u8, table: *
         return null;
     }
     b.readBillTerms();
+    if (b.pricedRefusal()) |reason| {
+        log.err("[plugin] {s}: {s}\n", .{ table.name.slice(), reason });
+        b.destroy(a);
+        return null;
+    }
     return b;
 }
 
@@ -207,6 +328,10 @@ pub fn resolve(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, raw_json
         return .{ .declined = "an embedding pack by its folder name" };
     }
     b.readBillTerms();
+    if (b.pricedRefusal()) |reason| {
+        b.destroy(a);
+        return .{ .declined = reason };
+    }
     return .{ .bound = b };
 }
 
@@ -321,9 +446,9 @@ pub fn applyMedia(c: *ModelConfig, table: *const abi.ModelTable, p: *const abi.P
 /// The per-layer facts the engine reads off the config (`isGlobalLayer`, the sliding window, KV sharing), from the
 /// plugin's cache layout: a model without the hook keeps every layer full attention.
 pub fn applyLayout(c: *ModelConfig, table: *const abi.ModelTable, p: *const abi.Parsed) void {
-    const layout = table.cache.layout orelse return;
+    if (table.cache.layout == null) return;
     var buf: [128]abi.LayerCache = undefined;
-    const n = layout(p, null, &buf, buf.len);
+    const n = table.cache.readLayout(p, null, &buf);
     var window: u32 = 0;
     for (buf[0..n], 0..) |l, i| {
         if (l.kind == .sliding and (window == 0 or l.window < window)) window = l.window;
@@ -340,9 +465,9 @@ pub fn applyLayout(c: *ModelConfig, table: *const abi.ModelTable, p: *const abi.
 /// layer still reads.
 fn ringCoversWindows(table: *const abi.ModelTable, p: *const abi.Parsed) bool {
     if (p.cache.sliding_ring == 0) return true;
-    const layout = table.cache.layout orelse return true;
+    if (table.cache.layout == null) return true;
     var buf: [128]abi.LayerCache = undefined;
-    const n = layout(p, null, &buf, buf.len);
+    const n = table.cache.readLayout(p, null, &buf);
     for (buf[0..n]) |l| if (l.kind == .sliding and l.window > p.cache.sliding_ring) return false;
     return true;
 }
@@ -588,4 +713,19 @@ test "outside model plugin keeps the engine's config: asked, a type the engine c
     var c = try ToyOutside.parseConfig("{\"model_type\":\"toy_outside_arch\",\"hidden_size\":4096,\"num_hidden_layers\":45}", true);
     defer c.deinit(testing.allocator);
     try ToyOutside.expectAdapted(&c);
+}
+
+test "validatePriced: a priced Bill must price its decode forward; a clean one passes" {
+    const Fx = struct {
+        fn decode(_: *const abi.Parsed, _: u64, _: u32, _: u8) callconv(.c) u64 {
+            return 0;
+        }
+    };
+    const p: abi.Parsed = .{};
+    var bill: abi.Bill = .{ .flags = .{ .prices_request = true } };
+    try std.testing.expect(std.mem.indexOf(u8, validatePriced(&bill, &p).?, "decode_bytes") != null);
+    bill.decode_bytes = &Fx.decode;
+    try std.testing.expect(validatePriced(&bill, &p) == null);
+    bill.load_bytes = 1;
+    try std.testing.expect(validatePriced(&bill, &p) != null);
 }

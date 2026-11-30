@@ -824,15 +824,13 @@ fn stateMutations(gpu: bool) !void {
         a.free(try step(a, &s.pack, &cache, prompt[0..split], 0, .last_row));
         switch (m) {
             .none => {},
-            .no_conv_state => for (cache.layers) |*l| {
-                _ = mlx.mlx_array_free(l.conv);
-                l.conv = .{};
+            .no_conv_state => for (0..cache.entries.len) |l| {
+                const c = cache.conv(l);
+                if (c.ctx != null) _ = mlx.mlx_array_free(c.*);
+                c.* = .{ .ctx = null };
             },
             // Visits 2..5 are the loop's first pass, 6..9 its second: the second pass given the first's keys.
-            .passes_share_kv => for (2..6) |v| {
-                try mlx.check(mlx.mlx_array_set(&cache.layers[v + 4].k, cache.layers[v].k));
-                try mlx.check(mlx.mlx_array_set(&cache.layers[v + 4].v, cache.layers[v].v));
-            },
+            .passes_share_kv => for (2..6) |v| try cache.shareKv(v + 4, v),
         }
         const row = try step(a, &s.pack, &cache, prompt[split .. split + 1], split, .last_row);
         defer a.free(row);

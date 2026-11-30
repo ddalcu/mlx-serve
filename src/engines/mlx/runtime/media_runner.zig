@@ -18,6 +18,8 @@ const chatPass = @import("../step.zig").chatPass;
 const GenRequest = @import("../../../host/gpu_thread/requests.zig").GenRequest;
 const MAX_MERGED_WEIGHT = @import("../../../host/gpu_thread/requests.zig").MAX_MERGED_WEIGHT;
 const scheduler_mod = @import("../scheduler.zig");
+const reserve_live = @import("../admission/reserve_live.zig");
+const models = @import("../admission/models.zig");
 
 /// Chat's share of wall time while a media job runs: equal, so neither side starves.
 const GEN_CHAT_SHARE: f32 = 0.5;
@@ -31,6 +33,10 @@ const GenYield = struct {
     engaged: bool = false,
 
     fn pass(gy: *GenYield) ChatPassResult {
+        // Chat runs inside the media job on this thread: it sets its own scopes, and anything it allocates outside them
+        // lands in unscoped, where it counts and raises the alarm, never in the media job's account.
+        const chat_scope = reserve_live.scope(gy.sch, .none);
+        defer chat_scope.leave();
         const r = chatPass(gy.sch, .yield);
         if (r == .ran and !gy.engaged) {
             gy.engaged = true;
@@ -86,19 +92,50 @@ pub fn genYieldEnabled(cuda: bool) bool {
 /// connection. We bracket it with the model's `gen_busy` flag for visibility
 /// and signal `done` so the conn thread in `runGeneration` wakes. Several
 /// merged jobs (`takeMergeable`) run as one `run_many` call.
-pub fn runGenRequests(sch: *Scheduler, reqs: []*GenRequest) void {
-    const req = reqs[0];
+pub fn runGenRequests(sch: *Scheduler, all: []*GenRequest) void {
+    const req = all[0];
+    // The job's own transient (C2, LJ10): the plugin's request bill, else the load peak less what the model's account
+    // already holds (the resident weights are the model's), plus the LoRA adapters it loads (LJ12). A merged batch
+    // takes each further job only while its claim fits beside the others' (LJ13); the rest go back to the head of the
+    // queue. A claim that waits parks the batch until its grant.
+    const held = models.modelHeld(sch, req.model);
+    var claims: [MAX_MERGED_WEIGHT]u64 = undefined;
+    for (all, claims[0..all.len]) |r, *c| c.* = models.mediaJobClaim(r.peak_bytes, if (r.peak_bytes > 0) 0 else scheduler_mod.mediaPeakFor(sch, r.model), held, r.lora_bytes);
+    const take = models.mergedTake(sch, claims[0..all.len]);
+    const n = take.n;
+    const claim = take.claim;
+    if (n < all.len) requeueGen(sch, all[n..]);
+    const reqs = all[0..n];
+    switch (reserve_live.startJob(sch, .media, claim)) {
+        .started => {},
+        .waiting => {
+            log.info("[admission] media job waits: its {d} MB claim does not fit beside the other records\n", .{claim >> 20});
+            reserve_live.parkGen(sch, reqs);
+            return;
+        },
+        .refused => {
+            log.warn("[admission] media job refused: its {d} MB claim does not fit even alone\n", .{claim >> 20});
+            for (reqs) |r| reserve_live.endGen(sch, r);
+            return;
+        },
+    }
+    // What the job keeps past its end (a resident pack, LoRA adapters) is its model's (LJ27): the job's account closes
+    // into the model's, which leases nothing then and gives the pack back through the give-back's first step.
+    defer reserve_live.endJobInto(sch, .media, @bitCast(req.model.account));
+    // The job leases its model's residency while it runs (OL2): a waiting prompt's give-back between its steps skips it.
+    models.leaseMedia(sch, req.model);
+    defer models.unleaseMedia(sch);
+    const job_scope = reserve_live.scope(sch, reserve_live.jobAccount(sch, .media));
+    defer job_scope.leave();
+    models.jobHeadroomOn(sch, .media);
+    defer models.jobHeadroomOff();
     req.model.gen_busy = true;
     var gy = GenYield{ .sch = sch, .step_sw = io_util.Stopwatch.init(sch.io) };
     const hook = gen_sse.Yield{ .ctx = &gy, .step = GenYield.step, .serve_until = GenYield.serveUntil, .wake = GenYield.wake };
     if (scheduler_mod.gen_yield_enabled) media_progress.genYield().* = &hook;
-    // The whole estimated peak, though live memory already holds part of it: the side that
-    // cannot OOM.
-    sch.gen_reserve_bytes = if (req.peak_bytes > 0) req.peak_bytes else scheduler_mod.mediaPeakFor(sch, req.model);
     defer {
         media_progress.genYield().* = null;
         media_progress.streamKeepalive().* = null;
-        sch.gen_reserve_bytes = 0;
         sch.queue_mu.lockUncancelable(sch.io);
         invalidateDecodeClocks(sch.decoding.items);
         sch.queue_mu.unlock(sch.io);
@@ -113,17 +150,19 @@ pub fn runGenRequests(sch: *Scheduler, reqs: []*GenRequest) void {
         const total = status.getTotalMemBytes();
         break :blk total > 0 and total <= 17 * 1024 * 1024 * 1024;
     };
-    var prev_cache_limit: usize = 0;
+    const pool_state = @import("../../../mlx/state.zig");
+    var prev_cache_limit: u64 = 0;
     if (small_ram) {
-        const cap: usize = 1024 * 1024 * 1024;
-        _ = mlx.mlx_set_cache_limit(&prev_cache_limit, cap);
-        if (prev_cache_limit < cap) {
-            var tmp: usize = 0;
-            _ = mlx.mlx_set_cache_limit(&tmp, prev_cache_limit);
-        }
+        const cap: u64 = 1024 * 1024 * 1024;
+        prev_cache_limit = pool_state.setPoolLimit(cap);
+        if (prev_cache_limit < cap) _ = pool_state.setPoolLimit(prev_cache_limit);
     }
     var prev_mem_limit: usize = 0;
-    const gen_mem_limit = genMemoryLimit(mlx.cudaAvailable(), sch.gen_reserve_bytes);
+    // The media record's claim bounds MLX on CUDA: active memory at the job's start plus its claim, so the resident
+    // weights stay under the limit.
+    var active_at_start: usize = 0;
+    _ = mlx.mlx_get_active_memory(&active_at_start);
+    const gen_mem_limit = genMemoryLimit(mlx.cudaAvailable(), active_at_start, claim);
     if (gen_mem_limit) |lim| _ = mlx.mlx_set_memory_limit(&prev_mem_limit, lim);
     var active_before: usize = 0;
     _ = mlx.mlx_get_active_memory(&active_before);
@@ -132,10 +171,7 @@ pub fn runGenRequests(sch: *Scheduler, reqs: []*GenRequest) void {
         var tmp: usize = 0;
         _ = mlx.mlx_set_memory_limit(&tmp, prev_mem_limit);
     }
-    if (small_ram) {
-        var tmp: usize = 0;
-        _ = mlx.mlx_set_cache_limit(&tmp, prev_cache_limit);
-    }
+    if (small_ram) _ = pool_state.setPoolLimit(prev_cache_limit);
     req.model.gen_busy = false;
     // Return the generation's transients to the OS. MLX parks freed buffers
     // in its allocator cache (RSS stays), and unlike chat decode (which
@@ -173,9 +209,18 @@ fn runGenJobs(reqs: []*GenRequest) void {
 
 /// MLX memory limit for a media job, null = keep MLX's own. MLX only waits on
 /// in-flight work (whose graphs pin their inputs) once active memory passes this
-/// limit; CUDA's default is 95% of VRAM, so a diffusion step fills the card.
-fn genMemoryLimit(cuda: bool, est_peak: u64) ?usize {
-    return if (cuda and est_peak > 0) @intCast(est_peak) else null;
+/// limit; CUDA's default is 95% of VRAM, so a diffusion step fills the card. The job claims only its transient, so the
+/// limit is what is active when it starts (the resident weights among it) plus that claim.
+fn genMemoryLimit(cuda: bool, active_at_start: u64, claim: u64) ?usize {
+    return if (cuda and claim > 0) @intCast(active_at_start +| claim) else null;
+}
+
+/// Jobs a merged batch did not take: back at the head of the queue, in order.
+fn requeueGen(sch: *Scheduler, rest: []const *GenRequest) void {
+    sch.queue_mu.lockUncancelable(sch.io);
+    defer sch.queue_mu.unlock(sch.io);
+    sch.gen_queue.insertSlice(sch.allocator, 0, rest) catch for (rest) |r| reserve_live.endGen(sch, r);
+    sch.queue_cond.broadcast(sch.io);
 }
 
 /// Clear MLX's allocator cache after a job holding `cached` bytes: always for
@@ -186,11 +231,12 @@ fn shouldClearCache(decision: bool, cached: usize) bool {
 
 // ── tests ──
 
-test "a media job on CUDA throttles MLX at its estimated peak; Metal keeps MLX's limit" {
-    try testing.expectEqual(@as(?usize, 4 << 30), genMemoryLimit(true, 4 << 30));
-    // No estimate (the forced aligner's pass) keeps MLX's limit: 0 would throttle every allocation.
-    try testing.expectEqual(@as(?usize, null), genMemoryLimit(true, 0));
-    try testing.expectEqual(@as(?usize, null), genMemoryLimit(false, 4 << 30));
+test "a media job on CUDA throttles MLX at active memory at its start plus its claim; Metal keeps MLX's limit" {
+    // 20 GiB of resident weights active, a 4 GiB transient claim: the limit sits above the weights.
+    try testing.expectEqual(@as(?usize, 24 << 30), genMemoryLimit(true, 20 << 30, 4 << 30));
+    // No claim (the forced aligner's pass) keeps MLX's limit: 0 would throttle every allocation.
+    try testing.expectEqual(@as(?usize, null), genMemoryLimit(true, 20 << 30, 0));
+    try testing.expectEqual(@as(?usize, null), genMemoryLimit(false, 20 << 30, 4 << 30));
 }
 
 test "a media job always clears the allocator cache, a decision job only from 256 MiB" {

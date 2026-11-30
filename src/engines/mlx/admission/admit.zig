@@ -1,4 +1,4 @@
-//! AdmissionBill, fitAfterUnloadingIdle; prefillAdmissionBill, verdict/log, the scheduler hooks, admitPrompt
+//! AdmissionBill; prefillAdmissionBill, verdict/log, the scheduler hooks, admitPrompt
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
@@ -15,6 +15,7 @@ const currentGpuMemoryCeiling = @import("../../../host/registry/memory_ceiling.z
 const explicitPrefillChunk = @import("prefill_chunk.zig").explicitPrefillChunk;
 const qsaScoreFusedOffGuard = @import("bills_test.zig").qsaScoreFusedOffGuard;
 const WarmPrefix = @import("bills.zig").WarmPrefix;
+const Spec = @import("bills.zig").Spec;
 const prefillNeededAtChunk = @import("prefill_chunk.zig").prefillNeededAtChunk;
 const perRequestPrefillChunkEnabled = @import("prefill_chunk.zig").perRequestPrefillChunkEnabled;
 const chooseRequestPrefillChunk = @import("prefill_chunk.zig").chooseRequestPrefillChunk;
@@ -29,26 +30,25 @@ const qwen4ExpOomConfig = @import("bills_test.zig").qwen4ExpOomConfig;
 /// guard and the inference thread's evict-or-refuse decision cannot compute them differently.
 pub const AdmissionBill = @import("../../../abi/engine.zig").Bill;
 
-/// Unloads idle resident models, least recently used first, until `fits` holds; false when
-/// nothing idle is left. An idle model is memory its next request reloads.
-pub fn fitAfterUnloadingIdle(ctx: anytype, fits: fn (@TypeOf(ctx)) bool, unloadOne: fn (@TypeOf(ctx)) bool) bool {
-    while (!fits(ctx)) if (!unloadOne(ctx)) return false;
-    return true;
-}
-
 pub fn prefillAdmissionBill(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_override: ?transformer_mod.KVQuantConfig, prompt_tokens: ?[]const u32, warm: WarmPrefix) AdmissionBill {
-    const heads = config.num_attention_heads;
-    if (heads == 0) return .{ .needed = 0, .available = std.math.maxInt(u64) };
+    // An unknown architecture skips the estimate; a priced one is priced whatever its shell says.
+    if (config.num_attention_heads == 0 and !config.pricesRequest()) return .{ .needed = 0, .available = std.math.maxInt(u64) };
     const seq: u64 = @intCast(prompt_len);
 
     const kv_cfg: transformer_mod.KVQuantConfig = kv_override orelse configuredKvQuantFor(config);
     const kv_bits: u64 = if (kv_cfg.scheme == .off) 16 else kv_cfg.bits;
     // Available = the lesser of Metal's static working-set max and what is physically reachable
     // now (#64). Read before the width is chosen: on a per-request arch the width is a function of it.
-    var active_mem: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active_mem);
-    const total_limit: u64 = currentGpuMemoryCeiling(config, active_mem);
-    const available = if (total_limit > active_mem) total_limit - active_mem else 0;
+    // The reserve's `aloneRoom` once it has read memory (D13): the room a request can have alone, the hot cache's
+    // credit and the entries live records share already in it, so no eviction credit is added below. Before its first
+    // reading (the first request after boot) the live ceiling stands in.
+    const alone = @import("reserve_live.zig").aloneRoomNow();
+    const available: u64 = alone orelse blk: {
+        var active_mem: usize = 0;
+        _ = mlx.mlx_get_active_memory(&active_mem);
+        const total_limit: u64 = currentGpuMemoryCeiling(config, active_mem);
+        break :blk if (total_limit > active_mem) total_limit - active_mem else 0;
+    };
 
     // A vision prefill chunks like text since issue #197 (the splice resumes its row index across
     // chunks). The width comes from `chooseRequestPrefillChunk`, the same rule the scheduler pins
@@ -63,7 +63,7 @@ pub fn prefillAdmissionBill(config: *const model_mod.ModelConfig, prompt_len: us
         explicitPrefillChunk(),
         warm,
     );
-    const chunk: u64 = @intCast(config.cappedPrefillChunk(generate_mod.effectivePrefillChunk(config.prefillScoreHeadDim(), config.num_attention_heads, prompt_len, config.has_sliding_window, config.isMoe(), config.longCtxGated(), chosen)));
+    const chunk: u64 = @intCast(@import("../generate/prefill_chunk.zig").servedPrefillChunk(config, prompt_len, chosen));
     // RAM hot-cache restores rebind MLX array handles by refcount; they do not
     // allocate another copy of the cached buffers. `active_mem` above already
     // includes the resident entry, while `prefillMemoryNeeded` bills the full
@@ -73,19 +73,14 @@ pub fn prefillAdmissionBill(config: *const model_mod.ModelConfig, prompt_len: us
     const needed: u64 = prefillNeededAtChunk(config, seq, max_tokens, kv_bits, chunk, warm);
     // Published number, never the pointer: `hot_prefix_cache` is inference-thread state, freed
     // on every model switch. Stale by at most one entry, which is all a hint has to be.
-    const evictable: u64 = if (http_server.launch().global_scheduler) |sch|
+    const evictable: u64 = if (alone != null) 0 else if (http_server.launch().global_scheduler) |sch|
         sch.resident_hot_cache_bytes.load(.monotonic)
     else
         0;
-    // Prompt-aware when the caller has the ids: an entry this prompt could not restore from is
-    // genuinely evictable. Still a published snapshot, never the cache pointer.
-    const reclaimable: u64 = if (http_server.launch().global_scheduler) |sch|
-        if (prompt_tokens) |toks|
-            scheduler_mod.reclaimableHotCacheBytesFor(sch, toks)
-        else
-            sch.reclaimable_hot_cache_bytes.load(.monotonic)
-    else
-        0;
+    // Before the reserve's first reading every entry can be given back (the reserve then withholds only the entries a
+    // slot borrows or has checked out): no figure with a withholding rule of its own (PC34).
+    _ = prompt_tokens;
+    const reclaimable: u64 = evictable;
     return .{ .needed = needed, .available = available, .evictable = evictable, .reclaimable = reclaimable, .chunk = chunk };
 }
 
@@ -156,32 +151,57 @@ fn logAdmissionDecision(bill: AdmissionBill) void {
     });
 }
 
-/// Inference-thread predicate behind the scheduler's admission hook: does this request fit
-/// right now, with live memory re-read? Every input is forwarded, none defaulted (a hardcoded
-/// `kv_override = null` priced a `kv_quant: 4` request at fp16 and evicted a cache for nothing).
-pub fn prefillFitsNow(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, warm_matched: u64, warm_capacity: u64, warm_will_donate: bool, enable_mtp: bool) bool {
-    return prefillAdmissionBill(config, prompt_len, max_tokens, kv_cfg, null, .{
-        .matched_tokens = warm_matched,
-        .capacity_tokens = warm_capacity,
-        .will_donate = warm_will_donate,
-        .mtp_on = enable_mtp,
-    }).fits();
+/// The inference thread's one check prices a slot through this (`scheduler.prefill_admission_terms`): a priced model's
+/// cold price in the reserve's classes, an unpriced model's estimate in its classes (`unpricedEstimate`: the kept part
+/// estimated, the prompt's working set ending at decode start, a verify copy in the decode class), at the width the
+/// engine runs for this prompt (the load-time pin is only its ceiling).
+pub fn prefillTermsNow(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, spec: Spec) scheduler_mod.AdmitTerms {
+    const price = @import("price.zig");
+    return prefillTermsAt(config, prompt_len, max_tokens, kv_cfg, spec, price.promptChunkAt(config, prompt_len));
 }
 
-/// {needed, available} of the cold bill, live memory re-read, for the scheduler's sibling ledger.
-pub fn prefillBillNumbersNow(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, enable_mtp: bool) [2]u64 {
-    const bill = prefillAdmissionBill(config, prompt_len, max_tokens, kv_cfg, null, .{ .mtp_on = enable_mtp });
-    return .{ bill.needed, bill.available };
+/// `prefillTermsNow` at prompt width `chunk` (the width the forward runs, through `servedPrefillChunk`).
+pub fn prefillTermsAt(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, spec: Spec, chunk: u32) scheduler_mod.AdmitTerms {
+    const price = @import("price.zig");
+    const kv_bits = price.kvBitsOf(kv_cfg);
+    if (config.pricesRequest()) {
+        var in = price.priceInputs(config, .{ .seq = prompt_len, .max_tokens = max_tokens, .kv_bits = kv_bits, .chunk = chunk, .warm = .{ .mtp_on = spec.mtp, .verify_snapshot = spec.verify_snapshot } });
+        in.spec = spec;
+        return .{ .terms = @import("reserve_live.zig").termsOf(price.requestPrice(config, in)), .chunk = chunk };
+    }
+    const est = @import("prefill_chunk.zig").unpricedEstimate(config, prompt_len, max_tokens, kv_bits, chunk, .{ .mtp_on = spec.mtp, .verify_snapshot = spec.verify_snapshot });
+    return .{ .terms = est.terms(), .chunk = chunk };
+}
+
+/// The one width function the inference thread's check walks (`scheduler.prefill_admission_ladder`): the terms at the
+/// width the engine runs for this prompt (the pin as ceiling), then at every narrower rung of the ladder the forward
+/// would run, widest first, down to the floor; the check starts the widest that fits (`steps.pickWidth`). An explicit
+/// `--prefill-chunk` is the one width. Returns how many it wrote to `out`.
+pub fn prefillTermsLadder(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, spec: Spec, out: []scheduler_mod.AdmitTerms) usize {
+    if (out.len == 0) return 0;
+    out[0] = prefillTermsNow(config, prompt_len, max_tokens, kv_cfg, spec);
+    var n: usize = 1;
+    if (explicitPrefillChunk() > 0) return n;
+    const served = @import("../generate/prefill_chunk.zig").servedPrefillChunk;
+    for (@import("prefill_chunk.zig").PREFILL_CHUNK_LADDER) |rung| {
+        if (n == out.len) break;
+        const w: u32 = @intCast(served(config, prompt_len, rung));
+        if (w == 0 or w >= out[n - 1].chunk) continue;
+        out[n] = prefillTermsAt(config, prompt_len, max_tokens, kv_cfg, spec, w);
+        n += 1;
+    }
+    return n;
 }
 
 /// The inference thread's refusal, quoting the numbers it compared; returns {needed, available} for the client.
-pub fn logPrefillRefusal(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, warm_matched: u64, warm_capacity: u64, warm_will_donate: bool, enable_mtp: bool) [2]u64 {
+pub fn logPrefillRefusal(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, warm_matched: u64, warm_capacity: u64, warm_will_donate: bool, spec: Spec) [2]u64 {
     // The same warm inputs the probe was refused on, the checkout decision included.
     const bill = prefillAdmissionBill(config, prompt_len, max_tokens, kv_cfg, null, .{
         .matched_tokens = warm_matched,
         .capacity_tokens = warm_capacity,
         .will_donate = warm_will_donate,
-        .mtp_on = enable_mtp,
+        .mtp_on = spec.mtp,
+        .verify_snapshot = spec.verify_snapshot,
     });
     const mb = 1024 * 1024;
     // "Narrowest width tried" is only true where the ladder was walked.
@@ -203,8 +223,8 @@ pub fn logPrefillRefusal(config: *const model_mod.ModelConfig, prompt_len: usize
 
 /// The scheduler's admission and prefill-width hooks, live while the server runs (`on`); unit tests leave them null.
 pub fn installSchedulerHooks(on: bool) void {
-    scheduler_mod.prefill_admission_fits = if (on) &prefillFitsNow else null;
-    scheduler_mod.prefill_admission_numbers = if (on) &prefillBillNumbersNow else null;
+    scheduler_mod.prefill_admission_terms = if (on) &prefillTermsNow else null;
+    scheduler_mod.prefill_admission_ladder = if (on) &prefillTermsLadder else null;
     scheduler_mod.prefill_request_chunk = if (on) &requestPrefillChunkNow else null;
     // The published budget is per model; retire it whenever the scheduler drops the cache.
     scheduler_mod.hot_cache_budget_invalidate = if (on) &clearResolvedPrefixCacheMem else null;
@@ -216,104 +236,47 @@ pub fn installSchedulerHooks(on: bool) void {
     scheduler_mod.prefill_chunk_adaptive_enabled = if (on) &adaptivePrefillChunkEnabled else null;
 }
 
-/// The connection thread's guard: true admits (outright, once the hot cache gives back what it
-/// can, or deferred to the warm bill); false refuses, `out` holding the bill it compared after
-/// unloading every idle model but `keep`.
-pub fn admitPrompt(config: *const model_mod.ModelConfig, keep: []const u8, prompt_ids: []const u32, max_tokens: u32, kv_override: ?transformer_mod.KVQuantConfig, enable_mtp: bool, media_bytes: u64, out: *AdmissionBill) bool {
+/// The connection thread's guard (D7): true admits, false refuses with `out` holding what it compared. It asks the
+/// reserve one question, by a reading taken now: does the prompt's claim fit even alone, with every record ended and
+/// every hot-cache entry, pending flush and idle model given back? It frees nothing itself: the give-back (idle models
+/// included) is the inference thread's, at the claim's check, least recently used first (A06, A30, LJ24). The claim is
+/// the cold price, as the inference thread prices a prompt before its restore; a warm turn's checked-out rows are
+/// part of what the alone room already gives back.
+pub fn admitPrompt(config: *const model_mod.ModelConfig, keep: []const u8, prompt_ids: []const u32, max_tokens: u32, kv_override: ?transformer_mod.KVQuantConfig, switches: @import("bills.zig").SpecSwitches, media_bytes: u64, out: *AdmissionBill) bool {
+    _ = keep;
+    // The same spec path the inference thread prices, from the model's facts and the request's switches.
+    const spec = @import("../spec/wiring.zig").specPath(config.spec_facts, switches);
     const prompt_len: usize = prompt_ids.len;
-    if (config.num_attention_heads == 0) return true; // unknown architecture, skip check
-    // The connection thread has no slot and no cache: it bills cold and defers a warm prompt.
-    var bill = prefillAdmissionBill(config, prompt_len, max_tokens, kv_override, prompt_ids, .{ .mtp_on = enable_mtp });
+    if (config.num_attention_heads == 0 and !config.pricesRequest()) return true; // unknown architecture, skip check
+    var bill = prefillAdmissionBill(config, prompt_len, max_tokens, kv_override, prompt_ids, .{ .mtp_on = spec.mtp, .verify_snapshot = spec.verify_snapshot });
     // The request's media rows are one more tensor the prefill allocates.
     bill.needed += media_bytes;
+    const sch = http_server.launch().global_scheduler orelse return verdictOnBill(bill, prompt_len, out);
+    const kv_cfg: transformer_mod.KVQuantConfig = kv_override orelse configuredKvQuantFor(config);
+    var terms = prefillTermsNow(config, prompt_len, max_tokens, kv_cfg, spec).terms;
+    terms.prompt +|= media_bytes;
+    const answer = @import("models.zig").fitsAloneFresh(sch, terms) orelse return verdictOnBill(bill, prompt_len, out);
+    bill.needed = answer.need;
+    bill.available = answer.alone;
+    bill.evictable = 0;
+    bill.reclaimable = 0;
     logAdmissionDecision(bill);
-    const needed = bill.needed;
-    const available = bill.available;
-    // Evict to admit (#353): when the bill only fails because the cache is holding memory, admit;
-    // the inference thread evicts LRU entries until it fits and refuses by name only if it still does not.
-    if (needed > available and bill.fitsAfterEviction()) {
-        log.info("  prompt {d} tokens needs ~{d}MB, ~{d}MB available + ~{d}MB reclaimable hot cache (of ~{d}MB resident) — admitting, the prefill will evict\n", .{
-            prompt_len, needed / (1024 * 1024), available / (1024 * 1024), bill.evictionCredit() / (1024 * 1024), bill.evictable / (1024 * 1024),
-        });
-        return true;
-    }
-    // Warm deferral. The bill above is cold; a non-zero `pinnedResidentBytes` means an entry
-    // this prompt would restore from is holding bytes that will neither be allocated nor
-    // reclaimed. How many is knowable only on the inference thread, which bills with `WarmPrefix`.
-    if (needed > available and pinnedResidentBytes(bill) > 0) {
-        log.info("  prompt {d} tokens needs ~{d}MB cold, ~{d}MB available, and ~{d}MB of hot cache is a prefix this prompt would SHARE — deferring to the prefill, which bills the warm request\n", .{
-            prompt_len, needed / (1024 * 1024), available / (1024 * 1024), pinnedResidentBytes(bill) / (1024 * 1024),
-        });
-        return true;
-    }
-    if (needed > available) if (http_server.launch().global_scheduler) |sch| {
-        const Rebill = struct {
-            sch: *scheduler_mod.Scheduler,
-            keep: []const u8,
-            bill: *AdmissionBill,
-            config: *const model_mod.ModelConfig,
-            prompt_ids: []const u32,
-            max_tokens: u32,
-            kv_override: ?transformer_mod.KVQuantConfig,
-            enable_mtp: bool,
-            media_bytes: u64,
-            fn fits(r: *@This()) bool {
-                return r.bill.fits();
-            }
-            fn unloadOne(r: *@This()) bool {
-                const id = scheduler_mod.idleModelToUnload(r.sch, r.keep) orelse return false;
-                log.info("  prompt {d} tokens does not fit — unloading idle model {s} first\n", .{ r.prompt_ids.len, id });
-                r.sch.unloadModelIfIdle(id, 0) catch return false;
-                r.bill.* = prefillAdmissionBill(r.config, r.prompt_ids.len, r.max_tokens, r.kv_override, r.prompt_ids, .{ .mtp_on = r.enable_mtp });
-                r.bill.needed += r.media_bytes;
-                return true;
-            }
-        };
-        var rebill = Rebill{ .sch = sch, .keep = keep, .bill = &bill, .config = config, .prompt_ids = prompt_ids, .max_tokens = max_tokens, .kv_override = kv_override, .enable_mtp = enable_mtp, .media_bytes = media_bytes };
-        if (fitAfterUnloadingIdle(&rebill, Rebill.fits, Rebill.unloadOne)) return true;
-    };
-    if (bill.needed > bill.available) {
-        const needed_mb = bill.needed / (1024 * 1024);
-        const avail_mb = bill.available / (1024 * 1024);
-        log.warn("  prompt {d} tokens needs ~{d}MB (KV+working+margin) at prefill chunk {d}, ~{d}MB available + ~{d}MB reclaimable of ~{d}MB resident hot cache — rejecting\n", .{ prompt_len, needed_mb, bill.chunk, avail_mb, bill.evictionCredit() / (1024 * 1024), bill.evictable / (1024 * 1024) });
-        out.* = bill;
-        return false;
-    }
-    return true;
+    if (answer.fits) return true;
+    log.warn("  prompt {d} tokens needs ~{d}MB at prefill chunk {d}, ~{d}MB even with every other request ended and every cache entry and idle model given back — rejecting\n", .{ prompt_len, bill.needed >> 20, bill.chunk, bill.available >> 20 });
+    out.* = bill;
+    return false;
+}
+
+/// Before the reserve exists (no scheduler yet): the bill against the live ceiling, as it stands.
+fn verdictOnBill(bill: AdmissionBill, prompt_len: usize, out: *AdmissionBill) bool {
+    logAdmissionDecision(bill);
+    if (bill.fitsAfterEviction()) return true;
+    log.warn("  prompt {d} tokens needs ~{d}MB at prefill chunk {d}, ~{d}MB available — rejecting\n", .{ prompt_len, bill.needed >> 20, bill.chunk, bill.available >> 20 });
+    out.* = bill;
+    return false;
 }
 
 // ── tests ──
-
-test "a prompt that does not fit unloads idle models, oldest first, until it fits" {
-    const t = std.testing;
-    const Fake = struct {
-        needed: u64,
-        available: u64,
-        idle: []const u64, // resident bytes, least recently used first
-        unloaded: usize = 0,
-        fn fits(f: *@This()) bool {
-            return f.needed <= f.available;
-        }
-        fn unloadOne(f: *@This()) bool {
-            if (f.unloaded == f.idle.len) return false;
-            f.available += f.idle[f.unloaded];
-            f.unloaded += 1;
-            return true;
-        }
-    };
-    // Already fits: nothing is unloaded.
-    var a = Fake{ .needed = 5, .available = 9, .idle = &.{ 15, 3 } };
-    try t.expect(fitAfterUnloadingIdle(&a, Fake.fits, Fake.unloadOne));
-    try t.expectEqual(@as(usize, 0), a.unloaded);
-    // The live shape: GLM's prompt needs 10.5 GB beside 9.4 GB free and an idle 14.7 GB image model.
-    var b = Fake{ .needed = 10_558, .available = 9_466, .idle = &.{ 14_730, 8_000 } };
-    try t.expect(fitAfterUnloadingIdle(&b, Fake.fits, Fake.unloadOne));
-    try t.expectEqual(@as(usize, 1), b.unloaded);
-    // Nothing idle left to give back: still refused.
-    var c = Fake{ .needed = 50, .available = 9, .idle = &.{ 15, 3 } };
-    try t.expect(!fitAfterUnloadingIdle(&c, Fake.fits, Fake.unloadOne));
-    try t.expectEqual(@as(usize, 2), c.unloaded);
-}
 
 test "a refusal names the credit it COMPARED, never the residency it cannot take" {
     const t = std.testing;
