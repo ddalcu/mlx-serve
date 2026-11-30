@@ -574,6 +574,10 @@ pub fn initWithOptions(
                         }
                     }
                 }
+                // The pool's free buffers are released while the GPU finishes the chunk; the clear after the wait
+                // releases only what the chunk's last kernels freed.
+                _ = mlx.mlx_async_eval(eval_vec);
+                _ = mlx.mlx_clear_cache();
                 _ = mlx.mlx_eval(eval_vec);
             }
             _ = mlx.mlx_clear_cache();
