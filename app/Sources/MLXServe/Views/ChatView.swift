@@ -2647,11 +2647,19 @@ struct ChatDetailView: View {
 
     private func messageBubbleRow(_ m: ChatMessage) -> some View {
         let isLast = m.id == session?.messages.last?.id
+        // Your message goes alone. A reply takes the model's turn above it
+        // with it, and only where the transcript can be cut.
         let onDelete: (() -> Void)? = m.role == .user
             ? { deleteKeepingPlace { appState.deleteMessage(in: sessionId, messageId: m.id) } }
             : ChatTurn.footerDeletes(m, isLast: isLast)
                 ? { deleteTurn(endingAt: m.id) }
                 : nil
+        // Both roles are editable, and they mean different things. Editing
+        // YOUR message is a re-ask: the turns after it answered something you
+        // no longer said, so they go and it resubmits. Editing the MODEL's is
+        // putting words in its mouth — that turn already happened, and the
+        // point is to steer what comes next (Continue, or the following turn),
+        // so nothing is dropped and nothing re-runs.
         let onEdit: ((String) -> Void)? = session?.isExternalBridge == true ? nil : { newText in
             if m.role == .user {
                 editAndResend(messageId: m.id, newText: newText)
@@ -2662,9 +2670,17 @@ struct ChatDetailView: View {
         let onRegenerate: (() -> Void)? = (m.role == .assistant && m.id == lastAssistantMessageId)
             ? { regenerateLastResponse() }
             : nil
+        // Only the last message: a continuation streams into the END of the
+        // transcript, so offering it on an earlier reply would append the text
+        // to a different bubble.
         let onContinue: (() -> Void)? = (isLast && canContinue)
             ? { continueReply() }
             : nil
+        // Branch here. Offered on both roles and at any depth — unlike
+        // Continue and Regenerate, which act on the END of the transcript, a
+        // fork is a statement about this message. A task run or a bridge
+        // mirror can be branched INTO an ordinary chat, so no read-only gate:
+        // nothing about the source is changed.
         let onFork: (() -> Void)? = ChatFork.isForkable(session?.messages ?? [], at: m.id)
             ? { appState.forkSession(sessionId, from: m.id) }
             : nil
