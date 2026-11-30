@@ -29,13 +29,13 @@ const Seen = struct {
     };
 };
 
-/// K plus V elements one row adds to an entry, read off the cache the forward filled (the kit `KVCache` entry's
-/// `[1, heads, capacity, dim]` buffers).
-fn rowElems(e: anytype) u64 {
+/// K plus V bytes one row adds to an entry, read off the cache the forward filled (the kit `KVCache` entry's
+/// `[1, heads, capacity, dim]` buffers, at their own element size: the conformance fixture holds f32 KV).
+fn rowBytes(e: anytype) u64 {
     var sum: u64 = 0;
     for ([_]mlx.mlx_array{ e.keys, e.values }) |x| {
         const sh = mlx.getShape(x);
-        sum += @as(u64, @intCast(sh[1])) * @as(u64, @intCast(sh[3]));
+        sum += @as(u64, @intCast(sh[1])) * @as(u64, @intCast(sh[3])) * mlx.mlx_array_itemsize(x);
     }
     return sum;
 }
@@ -69,16 +69,18 @@ test "inkling2 bill: the KV billed per token is the KV the forward holds, in eve
 
         var binding: engine_plugin.Binding = .{ .table = &plugin.table, .parsed = pack.parsed };
         binding.readBillTerms();
-        const cfg = engine_plugin.adapted(&binding);
+        // A priced plugin's per-token terms are its Bill's own (`BillTerms`): the generic ModelConfig accessors refuse
+        // a priced config (memv4).
+        const terms = binding.billTerms();
         var full: u64 = 0;
         var sliding: u64 = 0;
         for (cache.kv.entries[0..n], 0..n, Seen.ring[0..n]) |e, i, ring| {
             try testing.expectEqual(@as(usize, prompt.len), e.offset);
             try testing.expect(cache.conv(i).ctx != null);
-            if (ring) sliding += rowElems(e) else full += rowElems(e);
+            if (ring) sliding += rowBytes(e) else full += rowBytes(e);
         }
-        try testing.expectEqual(full * 2, cfg.kvBytesPerToken());
-        try testing.expectEqual(sliding * 2, cfg.slidingRowBytes());
+        try testing.expectEqual(full, terms.kv_per_token);
+        try testing.expectEqual(sliding, terms.fixed_slot_bytes);
     }
 }
 
@@ -95,7 +97,7 @@ test "inkling2 bill: the release config's KV bill is its layout's in every loopc
         try testing.expect(config.parse(&dir, .of(json), .of(settings), null, true, &binding.parsed).isOk());
         defer config.freeParsed(&binding.parsed);
         binding.readBillTerms();
-        const cfg = engine_plugin.adapted(&binding);
+        const terms = binding.billTerms();
         var lay: [config.max_visits]abi.LayerCache = undefined;
         const n = config.layout(&binding.parsed, null, &lay, config.max_visits);
         try testing.expectEqual(binding.parsed.shell.num_hidden_layers, n);
@@ -105,7 +107,7 @@ test "inkling2 bill: the release config's KV bill is its layout's in every loopc
             const row: u64 = @as(u64, l.kv_heads) * (l.k_dim + l.v_dim) * 2;
             if (l.kind == .full) full += row else sliding += row;
         }
-        try testing.expectEqual(full, cfg.kvBytesPerToken());
-        try testing.expectEqual(sliding, cfg.slidingRowBytes());
+        try testing.expectEqual(full, terms.kv_per_token);
+        try testing.expectEqual(sliding, terms.fixed_slot_bytes);
     }
 }

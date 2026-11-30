@@ -1535,14 +1535,16 @@ fn bill(p: *const abi.Parsed, shape: *const abi.Shape, out: *abi.Bill) callconv(
     const row = bill_alloc.kvLayerRowBytes(c.num_key_value_heads, c.head_dim, c.head_dim, .atShapeBits(shape.kv_bits, p.shell.act_dtype));
     var global: u64 = 0;
     var local: u64 = 0;
-    for (0..c.visits()) |v| {
+    // Every cache entry the layout declares (`Config.cacheEntries`): the main visits and, under LoopCD-Logits, the
+    // reference coda's own entries (`visit` maps those to their coda layers).
+    for (0..c.cacheEntries()) |v| {
         if (c.global[c.visit(@intCast(v)).layer] or c.ring == 0) global += 1 else local += 1;
     }
     const conv: u64 = @as(u64, c.sconv_kernel - 1) * (2 * @as(u64, c.kvDim()) + 2 * @as(u64, c.hidden_size)) * 4;
     out.* = .{
         .kv_per_token = global * row + config.draftStatePerToken(p),
         .fixed_slot_bytes = local * row,
-        .ssm_checkpoint = @as(u64, c.visits()) * mlxAllocBytes(conv),
+        .ssm_checkpoint = @as(u64, c.cacheEntries()) * mlxAllocBytes(conv),
         .prefill_score_width = c.head_dim,
         .prefill_bytes = &prefillBytes,
         .flags = .{ .prices_request = true },
