@@ -4728,6 +4728,7 @@ fn releaseLogitsI8(a: std.mem.Allocator, pack_dir: []const u8, level: [*:0]const
     const env = @import("../../env.zig");
     const ov = env.override(.MLX_SERVE_INKLING2_PF_INT8, level);
     defer ov.restore();
+    test_loads.drop();
     var rel = try Release.openWith(a, pack_dir, false, settings);
     defer rel.close();
     const snippet = [_]u32{ 1719, 220, 46389, 7, 77, 8, 25, 198, 149862, 150003, 149934, 196982, 220, 17, 25, 198, 149860, 149862, 150583, 149934, 198, 149862, 150583, 220, 46389, 7, 77, 196973, 220, 16, 8, 196986, 220, 46389, 7, 77, 196973, 220, 17, 8, 68019, 1719, 150935, 888, 7, 77, 8, 25, 198 };
@@ -4773,39 +4774,6 @@ fn bitsDiffer(x: []const f32, y: []const f32) usize {
         if (@as(u32, @bitCast(p)) != @as(u32, @bitCast(q))) differ += 1;
     }
     return differ;
-}
-
-// Bar: on the release (`INKLING2_RELEASE`), PF_INT8=0 serves a prompt's logits bit for bit before and after loads at
-// levels 1 and 2 (nothing an int8 level loads or latches reaches level 0); on an M5 level 1 engages the trunk only and
-// level 2 the trunk and the experts; a level-2 load the host declined (`"accel":false`) builds nothing and serves level
-// 0's bits. Each level's distance from level 0 prints.
-test "inkling2 release: PF_INT8=0 serves the same logits around level 1 and 2 loads, and a declined load serves level 0" {
-    const env = @import("../../env.zig");
-    const pack_dir = std.mem.span(env.get(.INKLING2_RELEASE) orelse return error.SkipZigTest);
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const nax = @import("../../mlx/device.zig").naxAvailable();
-    kernels.resetEngaged(.pf_int8_trunk);
-    kernels.resetEngaged(.pf_int8_experts);
-    const before = try releaseLogitsI8(a, pack_dir, "0", "", 50);
-    try testing.expect(!kernels.wasEngaged(.pf_int8_trunk) and !kernels.wasEngaged(.pf_int8_experts));
-    const one = try releaseLogitsI8(a, pack_dir, "1", "", 51);
-    try testing.expectEqual(nax, kernels.wasEngaged(.pf_int8_trunk));
-    try testing.expect(!kernels.wasEngaged(.pf_int8_experts));
-    const two = try releaseLogitsI8(a, pack_dir, "2", "", 52);
-    try testing.expectEqual(nax, kernels.wasEngaged(.pf_int8_experts));
-    kernels.resetEngaged(.pf_int8_trunk);
-    kernels.resetEngaged(.pf_int8_experts);
-    const declined = try releaseLogitsI8(a, pack_dir, "2", "{\"accel\":false}", 53);
-    try testing.expect(!kernels.wasEngaged(.pf_int8_trunk) and !kernels.wasEngaged(.pf_int8_experts));
-    const after = try releaseLogitsI8(a, pack_dir, "0", "", 54);
-    const d1 = logitDistance(before, one);
-    const d2 = logitDistance(before, two);
-    std.debug.print("inkling2 release: PF_INT8=0 logits differ at {d} of {d} around level 1 and 2 loads, {d} under a declined level 2; vs level 0: level 1 max |dlogit| {d:.4}, KL {d:.6}, top {d} / {d}; level 2 max |dlogit| {d:.4}, KL {d:.6}, top {d} / {d}\n", .{ bitsDiffer(before, after), before.len, bitsDiffer(before, declined), d1.most, d1.kl, d1.top[0], d1.top[1], d2.most, d2.kl, d2.top[0], d2.top[1] });
-    try testing.expectEqual(@as(usize, 0), bitsDiffer(before, after));
-    try testing.expectEqual(@as(usize, 0), bitsDiffer(before, declined));
 }
 
 /// Distances of a read's outputs `got` from the float64 read `want`: l2 and max.
@@ -5175,6 +5143,39 @@ test "inkling2 release: TRUNK_Q8 serves the bytes tests/convert_inkling2.py --bi
     }
     std.debug.print("inkling2 release: TRUNK_Q8, {d} of {d} tensors differ from tests/convert_inkling2.py --bits 8\n", .{ off, named.items.len * 3 });
     try testing.expectEqual(@as(usize, 0), off);
+}
+
+// Bar: on the release (`INKLING2_RELEASE`), PF_INT8=0 serves a prompt's logits bit for bit before and after loads at
+// levels 1 and 2 (nothing an int8 level loads or latches reaches level 0); on an M5 level 1 engages the trunk only and
+// level 2 the trunk and the experts; a level-2 load the host declined (`"accel":false`) builds nothing and serves level
+// 0's bits. Each level's distance from level 0 prints.
+test "inkling2 release: PF_INT8=0 serves the same logits around level 1 and 2 loads, and a declined load serves level 0" {
+    const env = @import("../../env.zig");
+    const pack_dir = std.mem.span(env.get(.INKLING2_RELEASE) orelse return error.SkipZigTest);
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const nax = @import("../../mlx/device.zig").naxAvailable();
+    kernels.resetEngaged(.pf_int8_trunk);
+    kernels.resetEngaged(.pf_int8_experts);
+    const before = try releaseLogitsI8(a, pack_dir, "0", "", 50);
+    try testing.expect(!kernels.wasEngaged(.pf_int8_trunk) and !kernels.wasEngaged(.pf_int8_experts));
+    const one = try releaseLogitsI8(a, pack_dir, "1", "", 51);
+    try testing.expectEqual(nax, kernels.wasEngaged(.pf_int8_trunk));
+    try testing.expect(!kernels.wasEngaged(.pf_int8_experts));
+    const two = try releaseLogitsI8(a, pack_dir, "2", "", 52);
+    try testing.expectEqual(nax, kernels.wasEngaged(.pf_int8_experts));
+    kernels.resetEngaged(.pf_int8_trunk);
+    kernels.resetEngaged(.pf_int8_experts);
+    const declined = try releaseLogitsI8(a, pack_dir, "2", "{\"accel\":false}", 53);
+    try testing.expect(!kernels.wasEngaged(.pf_int8_trunk) and !kernels.wasEngaged(.pf_int8_experts));
+    const after = try releaseLogitsI8(a, pack_dir, "0", "", 54);
+    const d1 = logitDistance(before, one);
+    const d2 = logitDistance(before, two);
+    std.debug.print("inkling2 release: PF_INT8=0 logits differ at {d} of {d} around level 1 and 2 loads, {d} under a declined level 2; vs level 0: level 1 max |dlogit| {d:.4}, KL {d:.6}, top {d} / {d}; level 2 max |dlogit| {d:.4}, KL {d:.6}, top {d} / {d}\n", .{ bitsDiffer(before, after), before.len, bitsDiffer(before, declined), d1.most, d1.kl, d1.top[0], d1.top[1], d2.most, d2.kl, d2.top[0], d2.top[1] });
+    try testing.expectEqual(@as(usize, 0), bitsDiffer(before, after));
+    try testing.expectEqual(@as(usize, 0), bitsDiffer(before, declined));
 }
 
 // Bar: a prompt forwarded with the engine's eval points (every 2 visits) as async evals (as served) serves the rows
