@@ -15,6 +15,7 @@ const Generator = @import("../../engines/mlx/generate/generator.zig").Generator;
 const Tokenizer = @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer;
 const ops = @import("../../mlx/ops.zig");
 const kernels = @import("kernels.zig");
+const test_loads = @import("test_loads.zig");
 const fixture = @import("../../sdk/testing/fixture.zig");
 const SdkKvCache = @import("../../sdk/kv/cache.zig").KVCache;
 const KvQuant = @import("../../sdk/blocks/attention/kv_quant.zig").KVQuantConfig;
@@ -157,14 +158,32 @@ fn report(what: []const u8, want: *const Bytes, got: *const Bytes) bool {
     return true;
 }
 
+/// The pack served through the engine, on the C allocator: held for every test that asks (`test_loads.hold`).
+const Pack = struct {
+    cfg: model.ModelConfig,
+    xfm: Transformer,
+
+    fn close(p: *Pack) void {
+        p.xfm.deinit();
+        p.cfg.deinit(std.heap.c_allocator);
+    }
+};
+
 /// The pack, loaded with no pipeline record (a test writes nothing under the home folder).
-fn loadPack(a: std.mem.Allocator, cfg: *model.ModelConfig) !Transformer {
+fn loadPack() !*Pack {
     const dir = std.mem.span(env.get(.INKLING2_RELEASE) orelse return error.SkipZigTest);
     const ov = env.override(.MLX_SERVE_INKLING2_PIPELINES_AT_LOAD, "0");
     defer ov.restore();
-    cfg.* = try model.parseConfig(testing.io, a, dir);
-    errdefer cfg.deinit(a);
-    return driver.load(testing.io, a, cfg, dir, mlx.gpuStream());
+    const Opener = struct {
+        dir: []const u8,
+        fn open(o: @This(), p: *Pack, _: std.mem.Allocator) !void {
+            const gpa = std.heap.c_allocator;
+            p.cfg = try model.parseConfig(testing.io, gpa, o.dir);
+            errdefer p.cfg.deinit(gpa);
+            p.xfm = try driver.load(testing.io, gpa, &p.cfg, o.dir, mlx.gpuStream());
+        }
+    };
+    return test_loads.hold(Pack, &.{dir}, Opener{ .dir = dir });
 }
 
 // Bar (rule B): a prompt across the floor in served-width chunks keeps every byte when each buffer starts as NaN and
@@ -173,19 +192,16 @@ test "inkling2 pack: a prompt's logits and cache are the same bytes whatever the
     if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = testing.allocator;
-    var cfg: model.ModelConfig = undefined;
-    var xfm = try loadPack(a, &cfg);
-    defer cfg.deinit(a);
-    defer xfm.deinit();
+    const xfm = &(try loadPack()).xfm;
     const prompt = try a.alloc(u32, prompt_len);
     defer a.free(prompt);
     promptIds(prompt);
 
-    const plain = try prefill(&xfm, prompt, null);
+    const plain = try prefill(xfm, prompt, null);
     var got: [fills.len]Bytes = undefined;
     var failed = false;
     for (fills, &got) |f, *b| {
-        b.* = try prefill(&xfm, prompt, f[1]);
+        b.* = try prefill(xfm, prompt, f[1]);
         var what_buf: [64]u8 = undefined;
         const what = try std.fmt.bufPrint(&what_buf, "fill {s} against the pool as it is", .{f[0]});
         if (report(what, &plain, b)) failed = true;
@@ -201,22 +217,19 @@ test "inkling2 pack: a prompt's async eval points leave the bytes synchronous on
     if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = testing.allocator;
-    var cfg: model.ModelConfig = undefined;
-    var xfm = try loadPack(a, &cfg);
-    defer cfg.deinit(a);
-    defer xfm.deinit();
+    const xfm = &(try loadPack()).xfm;
     const prompt = try a.alloc(u32, prompt_len);
     defer a.free(prompt);
     promptIds(prompt);
 
     var failed = false;
     for ([_]?u8{ null, fills[1][1] }) |fill| {
-        const on = try prefill(&xfm, prompt, fill);
+        const on = try prefill(xfm, prompt, fill);
         const off = blk: {
             const saved = kernels.test_main;
             defer kernels.test_main = saved;
             kernels.test_main.prefill_async = true;
-            break :blk try prefill(&xfm, prompt, fill);
+            break :blk try prefill(xfm, prompt, fill);
         };
         if (report(if (fill == null) "synchronous eval points against async, the pool as it is" else "synchronous eval points against async, fill finite", &on, &off)) failed = true;
     }

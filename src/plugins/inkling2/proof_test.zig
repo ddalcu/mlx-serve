@@ -17,6 +17,7 @@ const fixture = @import("../../sdk/testing/fixture.zig");
 const Tensors = @import("../../sdk/testing/tensors.zig").Tensors;
 const parity = @import("../../sdk/testing/parity.zig");
 const run = @import("../../sdk/bases/run.zig");
+const test_loads = @import("test_loads.zig");
 
 const testing = std.testing;
 const VOCAB = 60;
@@ -203,8 +204,7 @@ test "inkling2 pack: a quantized joined projection is whole tiles and serves eac
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var rel = try Release.open(a, dir);
-    defer rel.close();
+    const rel = try Release.shared(dir);
     fx_stream = rel.m.base.s;
     var g = ops.Graph.init(a, rel.m.base.s);
     defer g.deinit();
@@ -520,6 +520,27 @@ const Release = struct {
         return openWith(a, pack_dir, false);
     }
 
+    /// `open`'s load, held for every test that asks for it (`test_loads.hold`), its slots as a fresh load's.
+    fn shared(pack_dir: []const u8) !*Release {
+        return sharedWith(pack_dir, false);
+    }
+
+    /// `openWith`'s load, held for every test that asks for it (`test_loads.hold`), its slots as a fresh load's.
+    fn sharedWith(pack_dir: []const u8, q8: bool) !*Release {
+        const ov = trunkQ8(q8);
+        defer ov.restore();
+        const Opener = struct {
+            dir: []const u8,
+            q8: bool,
+            fn open(o: @This(), r: *Release, a: std.mem.Allocator) !void {
+                r.* = try openWith(a, o.dir, o.q8);
+            }
+        };
+        const r = try test_loads.hold(Release, &.{ pack_dir, if (q8) "q8" else "dense" }, Opener{ .dir = pack_dir, .q8 = q8 });
+        r.m.freshSlots();
+        return r;
+    }
+
     /// The release, its trunk at 8 bits when `q8`.
     fn openWith(a: std.mem.Allocator, pack_dir: []const u8, q8: bool) !Release {
         const ov = trunkQ8(q8);
@@ -576,6 +597,7 @@ test "inkling2 release: the drafter's full layer reads the prompt past its windo
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    test_loads.drop();
     var rel = try Release.open(a, pack_dir);
     defer rel.close();
     // Apple9+ only (`draftsOn`).
@@ -706,8 +728,7 @@ test "inkling2 release: a DFlash2 draft's greedy rounds commit the plain decode 
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var rel = try Release.open(a, pack_dir);
-    defer rel.close();
+    const rel = try Release.shared(pack_dir);
     // Apple9+ only (`draftsOn`).
     const d = rel.m.drafter2 orelse return error.SkipZigTest;
     const t = &plugin.table;
@@ -849,8 +870,7 @@ test "inkling2 release: DFlash2 group rounds commit each slot's plain decode to 
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var rel = try Release.open(a, pack_dir);
-    defer rel.close();
+    const rel = try Release.shared(pack_dir);
     if (rel.m.drafter2 == null) return error.SkipZigTest;
     const step_group = plugin.table.spec.?.native_drafter.?.step_group.?;
     const n_layers = rel.parsed.shell.num_hidden_layers;
@@ -995,8 +1015,7 @@ test "inkling2 release: a greedy lane's rounds beside a sampled group are its ro
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var rel = try Release.open(a, pack_dir);
-    defer rel.close();
+    const rel = try Release.shared(pack_dir);
     // Apple9+ only (`draftsOn`).
     _ = rel.m.drafter2 orelse return error.SkipZigTest;
     const n_layers = rel.parsed.shell.num_hidden_layers;
@@ -2806,8 +2825,7 @@ test "inkling2 dflash2: a batched draft drafts what each lane drafts alone" {
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var rel = try Release.open(a, pack_dir);
-    defer rel.close();
+    const rel = try Release.shared(pack_dir);
     const d = rel.m.drafter2 orelse return error.SkipZigTest;
     const w = &rel.m.base.weights;
     const taps: c_int = @intCast(d.cfg.tap_count);
@@ -3658,8 +3676,7 @@ test "inkling2 draft: stepGroupBundled matches plain decode on the release pack"
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var rel = try Release.open(a, pack_dir);
-    defer rel.close();
+    const rel = try Release.shared(pack_dir);
     if (rel.m.drafter == null or rel.m.drafter2 != null) return error.SkipZigTest;
     const nd = plugin.table.spec.?.native_drafter.?;
     const step_group = nd.step_group.?;
@@ -4676,8 +4693,7 @@ fn releaseMainDiffers(comptime path: @EnumLiteral()) !usize {
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var rel = try Release.open(a, pack_dir);
-    defer rel.close();
+    const rel = try Release.shared(pack_dir);
     const t = &plugin.table;
     const n_layers = rel.parsed.shell.num_hidden_layers;
     const snippet = [_]u32{ 1719, 220, 46389, 7, 77, 8, 25, 198, 149862, 150003, 149934, 196982, 220, 17, 25, 198, 149860, 149862, 150583, 149934, 198, 149862, 150583, 220, 46389, 7, 77, 196973, 220, 16, 8, 196986, 220, 46389, 7, 77, 196973, 220, 17, 8, 68019, 1719, 150935, 888, 7, 77, 8, 25, 198 };
@@ -4814,83 +4830,6 @@ test "inkling2 proof: TRUNK_Q8 loads the dense trunk at 8 bits within its roundi
     for (q8.whole) |x| try testing.expect(std.math.isFinite(x));
 }
 
-// Bar: on the release (`INKLING2_RELEASE`), every tensor TRUNK_Q8 quantizes at load is byte for byte (weight, scales,
-// biases) what tests/convert_inkling2.py --bits 8 writes for it (`INKLING2_Q8_REF`, from q8ref_conv.py: the
-// converter's own sanitize and quantize in memory), and the load quantizes exactly the converter's set.
-test "inkling2 release: TRUNK_Q8 serves the bytes tests/convert_inkling2.py --bits 8 writes" {
-    const env = @import("../../env.zig");
-    const pack_dir = std.mem.span(env.get(.INKLING2_RELEASE) orelse return error.SkipZigTest);
-    const ref_path = std.mem.span(env.get(.INKLING2_Q8_REF) orelse return error.SkipZigTest);
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    const Resident = @import("../../sdk/weights/resident.zig").Resident;
-    const loadWeightsOpt = @import("../../sdk/weights/load.zig").loadWeightsOpt;
-    const FsPackDir = @import("../../sdk/util/pack_dir.zig").FsPackDir;
-    const gpa = std.heap.c_allocator;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const ref_json = try std.Io.Dir.cwd().readFileAlloc(io, ref_path, a, .limited(1 << 22));
-    const ref = try std.json.parseFromSliceLeaky(std.json.Value, a, ref_json, .{});
-    var fs = try FsPackDir.open(io, pack_dir);
-    defer fs.close();
-    const pd = fs.packDir();
-    const cfg_json = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/config.json", .{pack_dir}), a, .limited(1 << 20));
-    const t = &plugin.table;
-    var parsed: abi.Parsed = .{};
-    try testing.expect(t.parse(&pd, .of(cfg_json), .{}, null, false, &parsed).isOk());
-    defer t.free_parsed(&parsed);
-    const s = mlx.mlx_default_gpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
-    var weights = Resident.adopt(try loadWeightsOpt(io, gpa, pack_dir, .{}));
-    defer weights.deinit();
-    const src = weights.source();
-    const ov = env.override(.MLX_SERVE_INKLING2_TRUNK_Q8, "1");
-    defer ov.restore();
-    var why: abi.Verdict = .{};
-    const mp = t.load(&.{ .model_dir = .of(pack_dir), .dir = &pd, .parsed = &parsed, .stream = .{ .ctx = s.ctx }, .weights = &src }, &why) orelse return error.LoadRefused;
-    defer {
-        _ = mlx.mlx_synchronize(s);
-        t.unload(mp);
-    }
-    const m: *plugin.Loaded = @ptrCast(@alignCast(mp));
-    const Lin = @import("../../sdk/bases/blocks/linear.zig").Linear;
-    const Named = struct { name: []const u8, lin: Lin };
-    var named: std.ArrayList(Named) = .empty;
-    try named.append(a, .{ .name = "model.language_model.embed_tokens", .lin = m.base.weights.embed.table });
-    try named.append(a, .{ .name = "lm_head", .lin = m.base.weights.head.lin });
-    for (m.layers, 0..) |*L, i| {
-        const p = try std.fmt.allocPrint(a, "model.language_model.layers.{d}.self_attn.", .{i});
-        for ([_][]const u8{ "q_proj", "gate_proj", "r_proj", "sink_proj", "k_proj", "v_proj", "o_proj" }, [_]Lin{ L.q, L.gate, L.r, L.sink, L.k, L.v, L.o }) |leaf, l|
-            try named.append(a, .{ .name = try std.mem.concat(a, u8, &.{ p, leaf }), .lin = l });
-        if (L.k_conv == .dynamic) {
-            try named.append(a, .{ .name = try std.mem.concat(a, u8, &.{ p, "k_sconv.weight_proj" }), .lin = L.k_conv.dynamic.proj });
-            try named.append(a, .{ .name = try std.mem.concat(a, u8, &.{ p, "v_sconv.weight_proj" }), .lin = L.v_conv.dynamic.proj });
-        }
-    }
-    try testing.expectEqual(ref.object.count(), named.items.len);
-    try testing.expectEqual(@as(u32, @intCast(named.items.len)), plugin.trunkQ8Tensors());
-    var off: usize = 0;
-    for (named.items) |nl| {
-        const want = ref.object.get(nl.name) orelse {
-            std.debug.print("inkling2 release: {s} is not in the converter's set\n", .{nl.name});
-            off += 3;
-            continue;
-        };
-        try testing.expectEqual(@as(u32, 8), nl.lin.bits);
-        for ([_][]const u8{ "weight", "scales", "biases" }, [_]mlx.mlx_array{ nl.lin.w, nl.lin.s, nl.lin.b }) |leaf, arr| {
-            var hex: [64]u8 = undefined;
-            try sha256Hex(arr, &hex);
-            const w = want.object.get(leaf).?.object.get("sha256").?.string;
-            const same = std.mem.eql(u8, w, &hex);
-            off += @intFromBool(!same);
-            if (!same) std.debug.print("inkling2 release: {s}.{s}: ours {s}, the converter's {s}\n", .{ nl.name, leaf, hex[0..12], w[0..12] });
-        }
-    }
-    std.debug.print("inkling2 release: TRUNK_Q8, {d} of {d} tensors differ from tests/convert_inkling2.py --bits 8\n", .{ off, named.items.len * 3 });
-    try testing.expectEqual(@as(usize, 0), off);
-}
-
 // Bar: on the release (`INKLING2_RELEASE`), greedy draft rounds (`NativeDrafter.step`) accept drafts and commit the
 // plain greedy decode's tokens: after one prompt of real code ids, 4 rounds against 16 single-row decode steps on
 // another cache give the same tokens up to the first difference, and there a near-tie of the plain step's logits
@@ -4903,8 +4842,7 @@ test "inkling2 release: greedy draft rounds commit the plain decode's tokens and
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var rel = try Release.open(a, pack_dir);
-    defer rel.close();
+    const rel = try Release.shared(pack_dir);
     try testing.expect(rel.m.drafter != null);
     const t = &plugin.table;
     const n_layers = rel.parsed.shell.num_hidden_layers;
@@ -4988,8 +4926,7 @@ test "inkling2 release: a prompt through the experts' row map serves the gathere
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var rel = try Release.open(a, pack_dir);
-    defer rel.close();
+    const rel = try Release.shared(pack_dir);
     const t = &plugin.table;
     const n_layers = rel.parsed.shell.num_hidden_layers;
     const snippet = [_]u32{ 1719, 220, 46389, 7, 77, 8, 25, 198, 149862, 150003, 149934, 196982, 220, 17, 25, 198, 149860, 149862, 150583, 149934, 198, 149862, 150583, 220, 46389, 7, 77, 196973, 220, 16, 8, 196986, 220, 46389, 7, 77, 196973, 220, 17, 8, 68019, 1719, 150935, 888, 7, 77, 8, 25, 198 };
@@ -5053,9 +4990,14 @@ test "inkling2 release: a last-row prompt serves the all-rows forward's last row
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var rel = try Release.openWith(a, pack_dir, false);
-    defer rel.close();
-    for ([_]u32{ 65, 300 }, 0..) |n, i| try expectSameLastRow(n, try releaseLastRows(a, &rel, n, @intCast(40 + 2 * i)));
+    const rel = try Release.sharedWith(pack_dir, false);
+    for ([_]u32{ 65, 300 }, 0..) |n, i| try expectSameLastRow(n, try releaseLastRows(a, rel, n, @intCast(40 + 2 * i)));
+}
+
+// Bar: on the release, the SwiGLU in the row-mapped gate_up's epilogue serves a prompt's logits its own launch serves,
+// bit for bit.
+test "inkling2 release: a prompt's SwiGLU in the gate_up epilogue serves the same logits" {
+    try testing.expectEqual(@as(usize, 0), try releaseMainDiffers(.gu_act));
 }
 
 // Bar: on the release, its 8-bit head (`TRUNK_Q8=1`): a last-row prompt of 4100 rows serves the all-rows
@@ -5067,15 +5009,86 @@ test "inkling2 release: a last-row prompt serves the all-rows forward's last row
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var rel = try Release.openWith(a, pack_dir, true);
-    defer rel.close();
-    try expectSameLastRow(4100, try releaseLastRows(a, &rel, 4100, 50));
+    const rel = try Release.sharedWith(pack_dir, true);
+    try expectSameLastRow(4100, try releaseLastRows(a, rel, 4100, 50));
 }
 
-// Bar: on the release, the SwiGLU in the row-mapped gate_up's epilogue serves a prompt's logits its own launch serves,
-// bit for bit.
-test "inkling2 release: a prompt's SwiGLU in the gate_up epilogue serves the same logits" {
-    try testing.expectEqual(@as(usize, 0), try releaseMainDiffers(.gu_act));
+// Bar: on the release (`INKLING2_RELEASE`), every tensor TRUNK_Q8 quantizes at load is byte for byte (weight, scales,
+// biases) what tests/convert_inkling2.py --bits 8 writes for it (`INKLING2_Q8_REF`, from q8ref_conv.py: the
+// converter's own sanitize and quantize in memory), and the load quantizes exactly the converter's set.
+test "inkling2 release: TRUNK_Q8 serves the bytes tests/convert_inkling2.py --bits 8 writes" {
+    const env = @import("../../env.zig");
+    const pack_dir = std.mem.span(env.get(.INKLING2_RELEASE) orelse return error.SkipZigTest);
+    const ref_path = std.mem.span(env.get(.INKLING2_Q8_REF) orelse return error.SkipZigTest);
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const Resident = @import("../../sdk/weights/resident.zig").Resident;
+    const loadWeightsOpt = @import("../../sdk/weights/load.zig").loadWeightsOpt;
+    const FsPackDir = @import("../../sdk/util/pack_dir.zig").FsPackDir;
+    const gpa = std.heap.c_allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ref_json = try std.Io.Dir.cwd().readFileAlloc(io, ref_path, a, .limited(1 << 22));
+    const ref = try std.json.parseFromSliceLeaky(std.json.Value, a, ref_json, .{});
+    var fs = try FsPackDir.open(io, pack_dir);
+    defer fs.close();
+    const pd = fs.packDir();
+    const cfg_json = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/config.json", .{pack_dir}), a, .limited(1 << 20));
+    const t = &plugin.table;
+    var parsed: abi.Parsed = .{};
+    try testing.expect(t.parse(&pd, .of(cfg_json), .{}, null, false, &parsed).isOk());
+    defer t.free_parsed(&parsed);
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    test_loads.drop();
+    var weights = Resident.adopt(try loadWeightsOpt(io, gpa, pack_dir, .{}));
+    defer weights.deinit();
+    const src = weights.source();
+    const ov = env.override(.MLX_SERVE_INKLING2_TRUNK_Q8, "1");
+    defer ov.restore();
+    var why: abi.Verdict = .{};
+    const mp = t.load(&.{ .model_dir = .of(pack_dir), .dir = &pd, .parsed = &parsed, .stream = .{ .ctx = s.ctx }, .weights = &src }, &why) orelse return error.LoadRefused;
+    defer {
+        _ = mlx.mlx_synchronize(s);
+        t.unload(mp);
+    }
+    const m: *plugin.Loaded = @ptrCast(@alignCast(mp));
+    const Lin = @import("../../sdk/bases/blocks/linear.zig").Linear;
+    const Named = struct { name: []const u8, lin: Lin };
+    var named: std.ArrayList(Named) = .empty;
+    try named.append(a, .{ .name = "model.language_model.embed_tokens", .lin = m.base.weights.embed.table });
+    try named.append(a, .{ .name = "lm_head", .lin = m.base.weights.head.lin });
+    for (m.layers, 0..) |*L, i| {
+        const p = try std.fmt.allocPrint(a, "model.language_model.layers.{d}.self_attn.", .{i});
+        for ([_][]const u8{ "q_proj", "gate_proj", "r_proj", "sink_proj", "k_proj", "v_proj", "o_proj" }, [_]Lin{ L.q, L.gate, L.r, L.sink, L.k, L.v, L.o }) |leaf, l|
+            try named.append(a, .{ .name = try std.mem.concat(a, u8, &.{ p, leaf }), .lin = l });
+        if (L.k_conv == .dynamic) {
+            try named.append(a, .{ .name = try std.mem.concat(a, u8, &.{ p, "k_sconv.weight_proj" }), .lin = L.k_conv.dynamic.proj });
+            try named.append(a, .{ .name = try std.mem.concat(a, u8, &.{ p, "v_sconv.weight_proj" }), .lin = L.v_conv.dynamic.proj });
+        }
+    }
+    try testing.expectEqual(ref.object.count(), named.items.len);
+    try testing.expectEqual(@as(u32, @intCast(named.items.len)), plugin.trunkQ8Tensors());
+    var off: usize = 0;
+    for (named.items) |nl| {
+        const want = ref.object.get(nl.name) orelse {
+            std.debug.print("inkling2 release: {s} is not in the converter's set\n", .{nl.name});
+            off += 3;
+            continue;
+        };
+        try testing.expectEqual(@as(u32, 8), nl.lin.bits);
+        for ([_][]const u8{ "weight", "scales", "biases" }, [_]mlx.mlx_array{ nl.lin.w, nl.lin.s, nl.lin.b }) |leaf, arr| {
+            var hex: [64]u8 = undefined;
+            try sha256Hex(arr, &hex);
+            const w = want.object.get(leaf).?.object.get("sha256").?.string;
+            const same = std.mem.eql(u8, w, &hex);
+            off += @intFromBool(!same);
+            if (!same) std.debug.print("inkling2 release: {s}.{s}: ours {s}, the converter's {s}\n", .{ nl.name, leaf, hex[0..12], w[0..12] });
+        }
+    }
+    std.debug.print("inkling2 release: TRUNK_Q8, {d} of {d} tensors differ from tests/convert_inkling2.py --bits 8\n", .{ off, named.items.len * 3 });
+    try testing.expectEqual(@as(usize, 0), off);
 }
 
 // Bar: a prompt forwarded with the engine's eval points (every 2 visits) as async evals (as served) serves the rows

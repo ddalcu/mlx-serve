@@ -245,6 +245,7 @@ test "inkling2 pack: a prompt restored from the prefix cache decodes from logits
     const a = testing.allocator;
     var cfg = try model.parseConfig(testing.io, a, std.mem.span(dir));
     defer cfg.deinit(a);
+    @import("test_loads.zig").drop();
     var xfm = try driver.load(testing.io, a, &cfg, std.mem.span(dir), mlx.gpuStream());
     defer xfm.deinit();
     var ids: [1430]u32 = undefined;
