@@ -337,8 +337,9 @@ test "w8a8 grouped: a bank's int8 copy holds its billed bytes and MLX's dequanti
     const sh = try hostF32(&g, s);
     var bad: usize = 0;
     for (deq, qh, 0..) |v, c, i| {
+        // Half a step, plus the f32 rounding of the scale and its reciprocal at |c| <= 127: NVFP4 values sit on ties.
         const step = sh[i / 128];
-        if (@abs(@as(f64, c) * step - v) > 0.5 * step * (1 + 1e-6) + 1e-30) bad += 1;
+        if (@abs(@as(f64, c) * step - v) > step * (0.5 + 128.0 * 0x1p-22) + 1e-30) bad += 1;
     }
     try testing.expectEqual(@as(usize, 0), bad);
 }
