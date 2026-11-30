@@ -147,13 +147,8 @@ fn parity(comptime experts: c_int, comptime bits: c_int, rows: ?u32, seed: u64) 
     const a = testing.allocator;
     var p = fixture.Pack.init(seed);
     defer p.deinit();
-    try pack.writePack(&p, true, true, experts);
-    // 8-bit experts at group 64: the pack's other tensors stay 4-bit (the geometry names each width).
-    if (bits != 4) for (0..LAYERS) |i| for ([_][]const u8{ "gate_proj", "up_proj", "down_proj" }, 0..) |proj, pi| {
-        var nb: [128]u8 = undefined;
-        const shape: [3]c_int = if (pi == 2) .{ experts, 256, 128 } else .{ experts, 128, 256 };
-        try p.affine(try std.fmt.bufPrint(&nb, "language_model.model.layers.{d}.mlp.switch_mlp.{s}", .{ i, proj }), &shape, bits, 64);
-    };
+    // Quantize routed experts directly at `bits` (group 64) while the pack's other tensors stay 4-bit.
+    try pack.writePackExpertBits(&p, true, true, experts, bits);
     const config = try std.mem.replaceOwned(u8, a, pack.config(true, true, experts), "\"num_experts_per_tok\":2", "\"num_experts_per_tok\":8");
     defer a.free(config);
     var tmp = testing.tmpDir(.{});

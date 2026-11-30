@@ -55,7 +55,7 @@ fn rotated(p: *fixture.Pack, base: []const u8, rows: c_int, cols: c_int, sg: Arr
     const host = try testing.allocator.alloc(f32, n);
     defer testing.allocator.free(host);
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(cols)));
-    for (host) |*v| v.* = scale * (p.rnd.random().float(f32) * 2 - 1);
+    fixture.fillUniform(&p.rnd, host, scale, 0);
     const f = mlx.mlx_array_new_data(host.ptr, &[_]c_int{ rows, cols }, 2, .float32);
     defer _ = mlx.mlx_array_free(f);
     var h = mlx.mlx_array_new();
@@ -73,9 +73,11 @@ fn rotated(p: *fixture.Pack, base: []const u8, rows: c_int, cols: c_int, sg: Arr
     try mlx.check(mlx.mlx_vector_array_get(&w, triple, 0));
     try mlx.check(mlx.mlx_vector_array_get(&sc, triple, 1));
     try mlx.check(mlx.mlx_negative(&neg, sc, p.s));
+    const batch = mlx.mlx_vector_array_new_data(&[_]Array{ w, sc, neg }, 3);
+    defer _ = mlx.mlx_vector_array_free(batch);
+    try mlx.check(mlx.mlx_eval(batch));
     var nb: [192]u8 = undefined;
     for ([_][]const u8{ "weight", "scales", "biases", "signs" }, [_]Array{ w, sc, neg, sg }) |leaf, a| {
-        try mlx.check(mlx.mlx_array_eval(a));
         try p.put(try std.fmt.bufPrint(&nb, "{s}.{s}", .{ base, leaf }), a);
     }
 }

@@ -107,12 +107,14 @@ jobs:
           path: .zig-cache
           key: ${{ steps.zigkey.outputs.key }}
 
-      # A PR's binary only runs the checks below, so it builds Debug; push and dispatch keep the shipped mode.
+      # A PR's binary only runs the checks below, so it builds Debug with two SDK-affinity packed plugin units
+      # (5 units total at -j4); push and dispatch keep the shipped one-unit ReleaseFast shape (matching release.yml).
       - name: Build mlx-serve (Zig)
         id: build
         env:
           OPTIMIZE: ${{ github.event_name == 'pull_request' && 'Debug' || 'ReleaseFast' }}
-        run: zig build -Doptimize="$OPTIMIZE" -Dstrip -j4 --summary all
+          UNITS_ARGS: ${{ github.event_name == 'pull_request' && '-Dunits=true -Dunit-groups=2' || '' }}
+        run: zig build -Doptimize="$OPTIMIZE" -Dstrip $UNITS_ARGS -j4 --summary all
 
       - name: Build vz-agent guest binary
         run: zig build vz-agent
@@ -154,7 +156,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        slice: [core-llm, media-contracts]
+        slice: [core, llm, media-contracts]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -187,8 +189,8 @@ jobs:
       # is the only guard for the "hard invariants (replay-pinned)" in CLAUDE.md.
       # Pushes to main always run them.
       - name: Run Zig tests
-        # Two balanced slices (`core-llm` and `media-contracts`) keep peak concurrent macOS jobs at 4 (avoiding
-        # runner-pool queueing) while pairing core with LLM shards and media with contracts.
+        # Three balanced slices (`core`, `llm`, `media-contracts`) keep peak concurrent macOS jobs at 5 (`zig` +
+        # `swift-app` + 3 test legs) while eliminating `core` vs `llm` compile/run contention.
         # -Dstrip on a PR keeps the test compile's memory down; a panic there prints no stack, so rerun it without.
         run: zig build test-${{ matrix.slice }} -j4 --summary all -Dtest-shards=4 ${{ (needs.changes.result != 'success' || needs.changes.outputs.slow == 'true') && '-Dslow-tests' || '' }} ${{ github.event_name == 'pull_request' && '-Dstrip' || '' }}
 

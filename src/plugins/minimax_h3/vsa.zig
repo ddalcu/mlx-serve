@@ -647,7 +647,7 @@ fn rmsDiff(sc: *Scope, x: A, y: A) !f32 {
 test "h3 vsa kernel: each Metal arm is no further from f32 truth than the bf16 gather arm" {
     // Truth = the gather arm on the same values in f32 (pooling is f32 either way, so the
     // selection is identical); ragged tiles in both a reference region and the target.
-    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = testing.allocator;
     const s = mlx.gpuStream();
     const segs = [_]Seg{ .{ .dense = 300 }, .{ .dense = 256 }, .{ .grid = .{ 6, 6, 12 } }, .{ .dense = 64 }, .{ .grid = .{ 9, 10, 20 } } };
@@ -681,7 +681,7 @@ test "h3 vsa kernel: each Metal arm is no further from f32 truth than the bf16 g
 
 test "h3 vsa kernel: a head width the kernels cannot read runs the gather arm end to end" {
     // Bar: a Metal plan on 64-wide heads equals the gather plan on the same values.
-    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = testing.allocator;
     const s = mlx.gpuStream();
     const segs = [_]Seg{ .{ .dense = 200 }, .{ .grid = .{ 6, 6, 12 } } };
