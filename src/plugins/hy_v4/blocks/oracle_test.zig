@@ -280,27 +280,94 @@ test "hy_v4 oracle: the compressed indexer's recall matches the reference dump" 
     const pos_i = try i32s(aa, "../fixtures/num/idx_positions.bin");
     var pos: [32]u32 = undefined;
     for (pos_i, 0..) |p, i| pos[i] = @intCast(p);
-    // A plugin prefill hands ONE base position for `rows` rows: the mask is sized by the forward's rows.
-    const mask = try ix.recallMask(&g, x, q_resid, tk, @intCast(kv_len), base_pos, pos[0..1]);
-    defer _ = mlx.mlx_array_free(mask);
-    const got = try read(aa, mask);
-    const recalled = try i32s(aa, "../fixtures/num/idx_recalled.bin");
 
-    for (0..rows) |r| {
-        var allowed: [256]bool = @splat(false);
-        for (0..group_topk) |k| {
-            const grp: usize = @intCast(recalled[r * group_topk + k]);
-            for (0..ratio) |i| allowed[grp * ratio + i] = true;
-        }
-        const qpos = kv_len - rows + r;
-        for (0..kv_len) |slot| {
-            const want = allowed[slot] and slot <= qpos;
-            const is_open = got[r * kv_len + slot] > -1e30;
-            if (want != is_open) std.debug.print("indexer mismatch row={d} slot={d} want={} got={} v={d:.3}\n", .{ r, slot, want, is_open, got[r * kv_len + slot] });
-            try testing.expectEqual(want, is_open);
+    // One base position for the whole chunk (a plugin prefill) and one position per row (decode/verify)
+    // both build the same mask.
+    for ([_]usize{ 1, rows }) |span| {
+        const mask = try ix.recallMask(&g, x, q_resid, tk, @intCast(kv_len), base_pos, pos[0..span]);
+        defer _ = mlx.mlx_array_free(mask);
+        const got = try read(aa, mask);
+        const recalled = try i32s(aa, "../fixtures/num/idx_recalled.bin");
+
+        for (0..rows) |r| {
+            var allowed: [256]bool = @splat(false);
+            for (0..group_topk) |k| {
+                const grp: usize = @intCast(recalled[r * group_topk + k]);
+                for (0..ratio) |i| allowed[grp * ratio + i] = true;
+            }
+            const qpos = kv_len - rows + r;
+            for (0..kv_len) |slot| {
+                const want = allowed[slot] and slot <= qpos;
+                const is_open = got[r * kv_len + slot] > -1e30;
+                if (want != is_open) std.debug.print("indexer mismatch row={d} slot={d} want={} got={} v={d:.3}\n", .{ r, slot, want, is_open, got[r * kv_len + slot] });
+                try testing.expectEqual(want, is_open);
+            }
         }
     }
-    std.debug.print("[hy_v4 oracle] indexer: {d} rows, {d} groups, recall mask pinned\n", .{ rows, kv_len / ratio });
+    // A span that is neither one base nor one position per row is refused, not silently ignored.
+    try testing.expectError(error.PositionsRowMismatch, ix.recallMask(&g, x, q_resid, tk, @intCast(kv_len), base_pos, pos[0 .. rows - 1]));
+    std.debug.print("[hy_v4 oracle] indexer: {d} rows, {d} groups, recall mask pinned (base + per-row arms)\n", .{ rows, kv_len / ratio });
+}
+
+test "hy_v4 indexer: a chunk wider than 4096 rows builds the recall mask" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var g = Graph.init(testing.allocator, mlx.mlx_default_cpu_stream_new());
+    defer g.deinit();
+    const d = try dims("../fixtures/num/indexer.json");
+    defer d.deinit();
+    const hidden: usize = @intCast(try intOf(d.value, "hidden"));
+    const q_lora: usize = @intCast(try intOf(d.value, "q_lora"));
+    const heads: usize = @intCast(try intOf(d.value, "heads"));
+    const dim: usize = @intCast(try intOf(d.value, "dim"));
+    const ratio: usize = @intCast(try intOf(d.value, "ratio"));
+    const group_topk: usize = @intCast(try intOf(d.value, "group_topk"));
+    const rope_dim: usize = @intCast(try intOf(d.value, "rope"));
+    const rows: usize = 4097; // just past the old 4096 stack cap; a real prefill chunk is wider
+    const kv_len: usize = rows + 1;
+
+    const ix = indexer.Indexer{
+        .query = try dense(&g, try f32s(aa, "../fixtures/num/idx_query.bin"), heads * dim, q_lora, aa),
+        .head_weight = try dense(&g, try f32s(aa, "../fixtures/num/idx_head_weight.bin"), heads, hidden, aa),
+        .token_key = try dense(&g, try f32s(aa, "../fixtures/num/idx_token_key.bin"), dim, hidden, aa),
+        .token_key_norm = try vec(&g, try f32s(aa, "../fixtures/num/idx_token_key_norm.bin"), aa),
+        .value_proj = try dense(&g, try f32s(aa, "../fixtures/num/idx_value.bin"), dim, dim, aa),
+        .gate_proj = try dense(&g, try f32s(aa, "../fixtures/num/idx_gate.bin"), dim, dim, aa),
+        .key_norm = try vec(&g, try f32s(aa, "../fixtures/num/idx_key_norm.bin"), aa),
+        .ape = try g.fromSlice(f32, try f32s(aa, "../fixtures/num/idx_ape.bin"), &.{ @intCast(ratio), @intCast(dim) }),
+        .heads = @intCast(heads),
+        .dim = @intCast(dim),
+        .ratio = @intCast(ratio),
+        .group_topk = @intCast(group_topk),
+        .budget = @intCast(group_topk * ratio),
+        .rope_dim = @intCast(rope_dim),
+        .theta = try f32Of(d.value, "theta"),
+        .rms_eps = try f32Of(d.value, "eps"),
+    };
+
+    const tkf = try aa.alloc(f32, kv_len * dim);
+    @memset(tkf, 0);
+    const tk = try g.fromSlice(f32, tkf, &.{ 1, 1, @intCast(kv_len), @intCast(dim) });
+    defer g.drop(tk);
+    const xf = try aa.alloc(f32, rows * hidden);
+    @memset(xf, 0);
+    const x = try g.fromSlice(f32, xf, &.{ 1, @intCast(rows), @intCast(hidden) });
+    defer g.drop(x);
+    const qf = try aa.alloc(f32, rows * q_lora);
+    @memset(qf, 0);
+    const q_resid = try g.fromSlice(f32, qf, &.{ 1, @intCast(rows), @intCast(q_lora) });
+    defer g.drop(q_resid);
+
+    const mask = try ix.recallMask(&g, x, q_resid, tk, @intCast(kv_len), 0, &[_]u32{0});
+    defer _ = mlx.mlx_array_free(mask);
+    const shape = ops.shape(mask);
+    try testing.expectEqualSlices(c_int, &.{ 1, 1, @intCast(rows), @intCast(kv_len) }, shape);
+
+    // The last row sits in the last complete group; its own group's final slot is recalled and causal.
+    const got = try read(aa, mask);
+    try testing.expect(got[(rows - 1) * kv_len + kv_len - 1] > -1e30);
+    std.debug.print("[hy_v4 oracle] indexer: {d} rows build a recall mask\n", .{rows});
 }
 
 test "hy_v4 oracle: the latent MoE, shared expert and combine norm match the reference dump" {
