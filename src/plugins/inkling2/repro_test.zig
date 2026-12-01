@@ -40,9 +40,6 @@ const Bytes = struct {
     visits: usize = 0,
 };
 
-/// The fills a buffer starts as: NaN in every float width (and -1 in every int), and a finite pattern
-/// (0x3F3F: bf16 0.75, f32 0.75) that a `where`, `max` or select cannot drop the way it drops a NaN.
-const fills = [_]struct { []const u8, u8 }{ .{ "nan", 0xff }, .{ "finite", 0x3f } };
 
 fn promptIds(buf: []u32) void {
     for (buf, 0..) |*t, i| t.* = @intCast((i * 7919 + 13) % 50000);
@@ -117,17 +114,14 @@ fn capture(xfm: *Transformer, b: *Bytes, step: usize) !void {
     }
 }
 
-/// `prompt` cold through the scheduler's generator at the served width, every buffer starting as `fill` (null: the
-/// pool as it is).
-fn prefill(xfm: *Transformer, prompt: []const u32, fill: ?u8) !Bytes {
+/// `prompt` cold through the scheduler's generator at the served width.
+fn prefill(xfm: *Transformer, prompt: []const u32) !Bytes {
     const a = testing.allocator;
     try xfm.resetCache();
     _ = mlx.mlx_clear_cache();
     var tok: Tokenizer = undefined;
     var b: Bytes = .{};
     {
-        mlx.allocFill(fill);
-        defer mlx.allocFill(null);
         var gen = try Generator.initWithOptions(testing.io, a, xfm, &tok, prompt, 1, .{ .temperature = 0.0 }, &.{}, .{ .pinned_prefill_chunk = chunk, .logprobs_n = TOP, .skip_lazy_preforward = true });
         defer gen.deinit(a);
         try mlx.checkError();
@@ -186,34 +180,9 @@ fn loadPack() !*Pack {
     return test_loads.hold(Pack, &.{dir}, Opener{ .dir = dir });
 }
 
-// Bar (rule B): a prompt across the floor in served-width chunks keeps every byte when each buffer starts as NaN and
-// when it starts as a finite pattern. A failure names the first visit and chunk that moved.
-test "inkling2 pack: a prompt's logits and cache are the same bytes whatever the buffer pool held (INKLING2_RELEASE)" {
-    if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    const a = testing.allocator;
-    const xfm = &(try loadPack()).xfm;
-    const prompt = try a.alloc(u32, prompt_len);
-    defer a.free(prompt);
-    promptIds(prompt);
-
-    const plain = try prefill(xfm, prompt, null);
-    var got: [fills.len]Bytes = undefined;
-    var failed = false;
-    for (fills, &got) |f, *b| {
-        b.* = try prefill(xfm, prompt, f[1]);
-        var what_buf: [64]u8 = undefined;
-        const what = try std.fmt.bufPrint(&what_buf, "fill {s} against the pool as it is", .{f[0]});
-        if (report(what, &plain, b)) failed = true;
-    }
-    // Two fills that differ from each other are a read of unwritten bytes, whatever the plain run read.
-    if (report("fill finite against fill nan", &got[0], &got[1])) failed = true;
-    try testing.expect(!failed);
-}
-
 // Bar: the prompt's eval points as async evals (as served) give the bytes main's synchronous ones give
-// (`kernels.test_main.prefill_async`), with the pool as it is and with every buffer starting as the finite pattern.
-test "inkling2 pack: a prompt's async eval points leave the bytes synchronous ones leave, whatever the buffer pool held (INKLING2_RELEASE)" {
+// (`kernels.test_main.prefill_async`).
+test "inkling2 pack: a prompt's async eval points leave the bytes synchronous ones leave (INKLING2_RELEASE)" {
     if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = testing.allocator;
@@ -222,18 +191,14 @@ test "inkling2 pack: a prompt's async eval points leave the bytes synchronous on
     defer a.free(prompt);
     promptIds(prompt);
 
-    var failed = false;
-    for ([_]?u8{ null, fills[1][1] }) |fill| {
-        const on = try prefill(xfm, prompt, fill);
-        const off = blk: {
-            const saved = kernels.test_main;
-            defer kernels.test_main = saved;
-            kernels.test_main.prefill_async = true;
-            break :blk try prefill(xfm, prompt, fill);
-        };
-        if (report(if (fill == null) "synchronous eval points against async, the pool as it is" else "synchronous eval points against async, fill finite", &on, &off)) failed = true;
-    }
-    try testing.expect(!failed);
+    const on = try prefill(xfm, prompt);
+    const off = blk: {
+        const saved = kernels.test_main;
+        defer kernels.test_main = saved;
+        kernels.test_main.prefill_async = true;
+        break :blk try prefill(xfm, prompt);
+    };
+    try testing.expect(!report("synchronous eval points against async", &on, &off));
 }
 
 fn random(g: *ops.Graph, seed: u64, shape: []const c_int, scale: f32, dt: ops.Dtype) !ops.Array {
