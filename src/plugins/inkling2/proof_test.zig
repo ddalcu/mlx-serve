@@ -5145,6 +5145,29 @@ test "inkling2 release: TRUNK_Q8 serves the bytes tests/convert_inkling2.py --bi
     try testing.expectEqual(@as(usize, 0), off);
 }
 
+// Bar: on the release (`INKLING2_RELEASE`) on an M5, PF_INT8=1's fused quantize (the producers' twins) serves the
+// unfused level-1 path's logits bit for bit on a prompt's rows, and engages only where it is on.
+test "inkling2 release: PF_INT8=1's fused quantize serves the unfused path's logits bit for bit" {
+    const env = @import("../../env.zig");
+    const pf_int8 = @import("pf_int8.zig");
+    const pack_dir = std.mem.span(env.get(.INKLING2_RELEASE) orelse return error.SkipZigTest);
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    kernels.resetEngaged(.pf_int8_fused_rq);
+    pf_int8.fused_off = true;
+    const plain = blk: {
+        defer pf_int8.fused_off = false;
+        break :blk try releaseLogitsI8(a, pack_dir, "1", "", 55);
+    };
+    try testing.expect(!kernels.wasEngaged(.pf_int8_fused_rq));
+    const fused = try releaseLogitsI8(a, pack_dir, "1", "", 56);
+    try testing.expect(kernels.wasEngaged(.pf_int8_fused_rq));
+    std.debug.print("inkling2 release: PF_INT8=1 fused vs unfused quantize: logits differ at {d} of {d}\n", .{ bitsDiffer(plain, fused), plain.len });
+    try testing.expectEqual(@as(usize, 0), bitsDiffer(plain, fused));
+}
+
 // Bar: on the release (`INKLING2_RELEASE`), PF_INT8=0 serves a prompt's logits bit for bit before and after loads at
 // levels 1 and 2 (nothing an int8 level loads or latches reaches level 0); on an M5 level 1 engages the trunk only and
 // level 2 the trunk and the experts; a level-2 load the host declined (`"accel":false`) builds nothing and serves level

@@ -170,6 +170,7 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
 - **`PF_INT8` is the int8 accelerator for prompt chunks, inexact, NAX only** (`pf_int8.zig`): 1 = the trunk on w8a8,
   2 = also the experts on w8a8's grouped GEMM (`experts_i8.zig`, +25.5 GB). Built at load beside the packed weights from
   one plan the bill reads too (`resident_bytes`); a load that cannot fit it declines it by name, serving the exact path.
+  A chunk's GEMM inputs leave their producers quantized (`pre`/`norm_row`/`gated` twins), w8a8's `quantize` bit for bit.
 - CUDA keeps the dense trunk, synchronous eval points (`plugin.prefillAsync` asks for Metal) and no pipeline record:
   none is measured there.
 - **The first-launch pipelines are kept per build, machine and composition** (`fit_key.zig`, `~/.mlx-serve/inkling2`):
@@ -228,6 +229,7 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
   `_edges`/`_tree`; its `trunk_contract.zig`: `gate` (its prompt arm); its `vision_contract.zig`: the tower's kernels.
 - Contract entries owed (GPU proofs in `proof_test.zig` cover each): `pre`, `prep`, `mid`, `ups`, `downs`, `relattn`,
   `group`, `ups_grp`, `downs_grp`, `few_tail`, `topk_group`, `tile_scan`, `moe_wide`, `markov_fold_q8`,
-  `markov_pick_rnn`, `i8_gate_up`, `i8_down`, `mid_i8`, `norm_row_i8` (their f64 tests in `experts_i8.zig`; the SDK's
-  `w8a8_gqmm` in `w8a8_grouped.zig`), and `relsplit_nax`/`relsplit_lanes` at f16, f32 and the tree arm.
+  `markov_pick_rnn`, `i8_gate_up`, `i8_down`, `mid_i8`, `norm_row_i8`, `pre_rq`, `norm_row_rq`, `gated_rq` (their tests
+  in `experts_i8.zig` and `pf_int8.zig`; the SDK's `w8a8_gqmm` in `w8a8_grouped.zig`), and `relsplit_nax`/`relsplit_lanes`
+  at f16, f32 and the tree arm.
 - Not verified: an image against mlx-lm's tower, the drafter's tokens against oMLX's.

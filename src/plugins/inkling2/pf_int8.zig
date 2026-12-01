@@ -4,6 +4,9 @@
 //!            its block-256 Hadamard transform, one f32 scale a row each (`sdk/blocks/dit/w8a8.zig`).
 //!   Level 2: level 1, and the routed experts on w8a8's grouped GEMM from an int8 copy of each bank
 //!            (`experts_i8.zig`).
+//! A prompt chunk's activations leave their producers rotated and quantized as the GEMM reads them: the inputs of q, k
+//! and v from `pre` and the later passes' `norm` (`pre_kernel`, `norm_kernel`), o's from its output gate
+//! (`gated_kernel`), each bit for bit w8a8's `quantize` of the bf16 rows the unfused path makes.
 //! One owner decides what a load builds: `Plan.of`, a pure function of the level and the facts. The bill
 //! (`billBytes`, the plugin's `resident_bytes`) and the builders (`trunkLoad`, `experts_i8.loadCopies`) both read
 //! it, so the bill can over-bill but never under-bill. The embedding (a gather), the head, the router and the
@@ -20,6 +23,7 @@ const config = @import("config.zig");
 const layers = @import("layers.zig");
 const kernels = @import("kernels.zig");
 const experts_i8 = @import("experts_i8.zig");
+const kernelSource = @import("../../mlx/kernels.zig").source;
 
 const Graph = ops.Graph;
 const Array = ops.Array;
@@ -229,6 +233,106 @@ fn nowUs() i64 {
 
 /// The GEMM test's planted bug: the input's rows a row late.
 pub var trunk_plant = false;
+/// A test's switch to the unfused quantize (`quantized` on the producers' bf16 rows), the fused path's reference.
+pub var fused_off = false;
+
+const rq_header = kernelSource("plugins/inkling2/kernels/rq_header.metal");
+const rq_tail = kernelSource("plugins/inkling2/kernels/rq_rows.metal");
+/// Main's `pre` and `norm_row` kernels with their X rotated and quantized: main's text, a head staging X, the tail.
+pub var pre_kernel: kernels.Kernel = .{ .name = "msv_inkling2_pre_rq", .ins = &(kernels.pre_ins.* ++ [_][*:0]const u8{"SIGNS"}), .outs = &(kernels.pre_outs.* ++ [_][*:0]const u8{ "XQ", "XS" }), .source = kernelSource("plugins/inkling2/kernels/pre.metal") ++ kernelSource("plugins/inkling2/kernels/pre_rq.metal") ++ rq_tail, .header = rq_header };
+pub var norm_kernel: kernels.Kernel = .{ .name = "msv_inkling2_norm_row_rq", .ins = &(kernels.norm_ins.* ++ [_][*:0]const u8{"SIGNS"}), .outs = &.{ "X", "SCORES", "XQ", "XS" }, .source = kernelSource("plugins/inkling2/kernels/norm.metal") ++ kernelSource("plugins/inkling2/kernels/norm_rq.metal") ++ rq_tail, .header = rq_header };
+/// `gated` and the quantize of its rows in one launch.
+pub var gated_kernel: kernels.Kernel = .{ .name = "msv_inkling2_gated_rq", .ins = &.{ "ATT", "GATE", "SIGNS" }, .outs = &.{ "XQ", "XS" }, .source = kernelSource("plugins/inkling2/kernels/gated_rq.metal"), .header = rq_header };
+
+/// Set when a twin's threadgroup is refused: the process keeps main's producers and the unfused quantize.
+pub var twin_refused = false;
+
+/// w8a8's ±1 vector over `k` in `dt`, which the rotation of both sides of a GEMM reads.
+pub fn signs(g: *const Graph, k: c_int, dt: ops.Dtype) !Array {
+    return w8a8.signsFor(k, dt, g.s);
+}
+
+/// The int8 copies q, k and v read, from one input (`one`) or their own: null where the layer lacks one.
+const Qkv = struct { q4: *const Trunk8, kv: ?*const Trunk8, k: ?*const Trunk8, v: ?*const Trunk8, kd: ?*const Trunk8, vd: ?*const Trunk8 };
+
+fn qkvSlots(L: *const Layer, one: bool) ?Qkv {
+    const q = Qkv{ .q4 = slot(L, .q4) orelse return null, .kv = if (one) slot(L, .kv) else null, .k = slot(L, .k), .v = slot(L, .v), .kd = slot(L, .k_dyn), .vd = slot(L, .v_dyn) };
+    if (q.kv == null and (q.k == null or q.v == null)) return null;
+    if (L.k_conv == .dynamic and (q.kd == null or q.vd == null)) return null;
+    return q;
+}
+
+/// Whether a prompt chunk's `rows` rows are the int8 path's: past `kernels.packed_rows`, bf16 or f16, on a GPU stream.
+fn takesRows(g: *const Graph, ld: kernels.Load, m: c_int, dt: ops.Dtype) bool {
+    return !fused_off and ld == .prompt and mlx.streamIsGpu(g.s) and m > kernels.packed_rows and (dt == .bfloat16 or dt == .float16);
+}
+
+/// Whether a visit's q, k and v, off `inputs` (1 or 3) producer rows, take the int8 path: their producer then writes
+/// the quantized rows (`kernels.preAt`).
+pub fn takesQkv(g: *const Graph, ld: kernels.Load, L: *const Layer, m: c_int, inputs: c_int, dt: ops.Dtype) bool {
+    return takesRows(g, ld, m, dt) and qkvSlots(L, inputs == 1) != null;
+}
+
+/// Whether a visit's output projection takes the int8 path: its read then comes ungated, for `gatedRows`.
+pub fn takesO(g: *const Graph, ld: kernels.Load, L: *const Layer, m: c_int, dt: ops.Dtype) bool {
+    return slot(L, .o) != null and takesRows(g, ld, m, dt);
+}
+
+/// `kernels.normRows` over a later pass's three streams `y` `[3, S, D]` f32, and their rows rotated and quantized:
+/// { X, XQ `[3, S, D]` int8, XS `[3, S]` f32 }. Null where the norm does not run a threadgroup a row.
+pub fn normRows(g: *Graph, ld: kernels.Load, cfg: *const Config, consts: *const layers.Consts, y: Array, nw: [3]Array, dt: ops.Dtype) !?[3]Array {
+    const d: c_int = @intCast(cfg.hidden_size);
+    const n = ops.shape(y)[0];
+    const m = ops.shape(y)[1];
+    const tg = kernels.streamGroup(cfg.hidden_size) orelse return null;
+    if (twin_refused or !kernels.streamRow(ld, m, d, tg)) return null;
+    const eps = if (consts.eps.ctx != null) consts.eps else try g.fromSlice(f32, &.{cfg.rms_norm_eps}, &.{1});
+    const o = kernels.launchGrid(g, &norm_kernel, &.{ y, nw[0], nw[1], nw[2], y, eps, try signs(g, d, dt) }, 4, .{
+        .{ .shape = &.{ n, m, d }, .dtype = dt },
+        kernels.unused,
+        .{ .shape = &.{ n, m, d }, .dtype = .int8 },
+        .{ .shape = &.{ n, m }, .dtype = .float32 },
+    }, .{ tg, m, 1 }, .{ tg, 1, 1 }, &.{
+        .{ "T", .{ .dtype = dt } }, .{ "TG", .{ .int = tg } }, .{ "D", .{ .int = d } }, .{ "J", .{ .int = n } }, .{ "E", .{ .int = 0 } },
+        .{ "ROW", .{ .int = 1 } },
+    }) catch |e| if (e == error.ThreadLimit) {
+        twin_refused = true;
+        return null;
+    } else return e;
+    kernels.engaged(.pf_int8_fused_rq);
+    return .{ o[0], o[2], o[3] };
+}
+
+/// The output projection of a prompt chunk's ungated attention rows `att` (`S * H * hd` values) under their output
+/// gate `gate` (f32, as many): `gated` and the quantize in one launch, then the GEMM, `[1, S, hidden]`. Null where
+/// the int8 path does not take them.
+pub fn gatedRows(g: *Graph, ld: kernels.Load, L: *const Layer, att: Array, gate: Array) !?Array {
+    const t = slot(L, .o) orelse return null;
+    const n = mlx.mlx_array_size(att);
+    const k: usize = @intCast(t.w.k);
+    if (twin_refused or n % k != 0 or mlx.mlx_array_size(gate) != n or ops.dtype(gate) != .float32) return null;
+    const m: c_int = @intCast(n / k);
+    const dt = ops.dtype(att);
+    if (!takesO(g, ld, L, m, dt)) return null;
+    const act = (try gatedAct(g, att, gate, t.w.k)) orelse return null;
+    return try applyAs(g, act, t, dt, &.{ 1, m });
+}
+
+/// `quantized(gated(att, gate))` in one launch (`gated_rq.metal`), rows of `k`; `g` owns it. Null where the
+/// threadgroup is refused.
+fn gatedAct(g: *Graph, att: Array, gate: Array, k: c_int) !?w8a8.Act {
+    const m: c_int = @intCast(mlx.mlx_array_size(att) / @as(usize, @intCast(k)));
+    const dt = ops.dtype(att);
+    const o = kernels.launchGrid(g, &gated_kernel, &.{ att, gate, try signs(g, k, dt) }, 2, .{
+        .{ .shape = &.{ m, k }, .dtype = .int8 },
+        .{ .shape = &.{m}, .dtype = .float32 },
+    }, .{ 256, m, 1 }, .{ 256, 1, 1 }, &.{ .{ "T", .{ .dtype = dt } }, .{ "D", .{ .int = k } } }) catch |e| if (e == error.ThreadLimit) {
+        twin_refused = true;
+        return null;
+    } else return e;
+    kernels.engaged(.pf_int8_fused_rq);
+    return .{ .xq = o[0], .xs = o[1] };
+}
 
 /// Whether `x` (`[..., K]`) is a prompt chunk's rows the int8 path takes: past `kernels.packed_rows`, bf16 or f16, on
 /// a GPU stream.
@@ -252,14 +356,19 @@ fn quantized(g: *Graph, x: Array) !w8a8.Act {
 
 /// `act` (of `x`) times `t`: `[..., n]` in x's dtype.
 fn apply(g: *Graph, act: w8a8.Act, t: *const Trunk8, x: Array) !Array {
-    const y = try g.adopt(try w8a8.gemm(act, &t.w, ops.dtype(x), false, g.s));
     const sh = ops.shape(x);
+    return applyAs(g, act, t, ops.dtype(x), sh[0 .. sh.len - 1]);
+}
+
+/// `act` times `t`: `[lead..., n]` in `dt`.
+fn applyAs(g: *Graph, act: w8a8.Act, t: *const Trunk8, dt: ops.Dtype, lead: []const c_int) !Array {
+    const y = try g.adopt(try w8a8.gemm(act, &t.w, dt, false, g.s));
     var osh: [8]c_int = undefined;
-    @memcpy(osh[0..sh.len], sh);
-    osh[sh.len - 1] = t.w.n;
-    const yr = try g.reshape(y, osh[0..sh.len]);
+    @memcpy(osh[0..lead.len], lead);
+    osh[lead.len] = t.w.n;
+    const yr = try g.reshape(y, osh[0 .. lead.len + 1]);
     kernels.engaged(.pf_int8_trunk);
-    return if (t.n == t.w.n) yr else g.sliceAxis(yr, sh.len - 1, 0, t.n);
+    return if (t.n == t.w.n) yr else g.sliceAxis(yr, lead.len, 0, t.n);
 }
 
 fn slot(L: *const Layer, s: Slot) ?*const Trunk8 {
@@ -278,44 +387,43 @@ pub fn rows(g: *Graph, ld: kernels.Load, L: *const Layer, s: Slot, x: Array) !?A
 }
 
 /// `layers.projections` of a prompt chunk on the int8 copies, each distinct input quantized once: q | gate | r |
-/// sink, then k | v off one input or k and v off their own, then a global layer's conv taps. Null (the exact path)
-/// where a slot the call needs has no copy or the rows are not the int8 path's.
-pub fn projections(g: *Graph, ld: kernels.Load, L: *const Layer, qkv: [3]Array) !?layers.Projections {
-    const q4 = slot(L, .q4) orelse return null;
+/// sink, then k | v off one input or k and v off their own, then a global layer's conv taps. `pre`: the inputs' rows
+/// as their producer quantized them (`[J, S, K]` int8, `[J, S]` f32, row j of input j). Null (the exact path) where a
+/// slot the call needs has no copy or the rows are not the int8 path's.
+pub fn projections(g: *Graph, ld: kernels.Load, L: *const Layer, qkv: [3]Array, pre: ?[2]Array) !?layers.Projections {
     for (qkv) |x| if (!takes(g, ld, x) or ops.dtype(x) != ops.dtype(qkv[0])) return null;
     const one = qkv[1].ctx == qkv[0].ctx and qkv[2].ctx == qkv[0].ctx;
-    const kv = if (one) slot(L, .kv) else null;
-    const k = slot(L, .k);
-    const v = slot(L, .v);
-    if (kv == null and (k == null or v == null)) return null;
-    const dynamic = L.k_conv == .dynamic;
-    const kd = slot(L, .k_dyn);
-    const vd = slot(L, .v_dyn);
-    if (dynamic and (kd == null or vd == null)) return null;
+    const sl = qkvSlots(L, one) orelse return null;
     // The quantized input each of q, k and v reads: one per distinct array.
     var acts: [3]?w8a8.Act = .{ null, null, null };
-    defer for (&acts) |*a| if (a.*) |*x| x.deinit();
+    defer if (pre == null) for (&acts) |*a| if (a.*) |*x| x.deinit();
     var at: [3]usize = .{ 0, 1, 2 };
-    acts[0] = try quantized(g, qkv[0]);
-    for (1..3) |i| {
+    for (0..3) |i| {
         for (0..i) |j| if (qkv[j].ctx == qkv[i].ctx) {
             at[i] = at[j];
             break;
         };
-        if (at[i] == i) acts[i] = try quantized(g, qkv[i]);
+        if (at[i] == i) acts[i] = if (pre) |p| try produced(g, p, i) else try quantized(g, qkv[i]);
     }
     var proj: [6]Array = undefined;
-    const yq = try apply(g, acts[0].?, q4, qkv[0]);
+    const yq = try apply(g, acts[0].?, sl.q4, qkv[0]);
     for (proj[0..4], 0..) |*x, i| x.* = try L.join_q.part(g, yq, i);
-    if (kv) |t| {
+    if (sl.kv) |t| {
         const y = try apply(g, acts[0].?, t, qkv[0]);
         for (proj[4..6], 0..) |*x, i| x.* = try L.join_kv.part(g, y, i);
     } else {
-        proj[4] = try apply(g, acts[at[1]].?, k.?, qkv[1]);
-        proj[5] = try apply(g, acts[at[2]].?, v.?, qkv[2]);
+        proj[4] = try apply(g, acts[at[1]].?, sl.k.?, qkv[1]);
+        proj[5] = try apply(g, acts[at[2]].?, sl.v.?, qkv[2]);
     }
-    const dyn: ?[2]Array = if (dynamic) .{ try apply(g, acts[at[1]].?, kd.?, qkv[1]), try apply(g, acts[at[2]].?, vd.?, qkv[2]) } else null;
+    const dyn: ?[2]Array = if (L.k_conv == .dynamic) .{ try apply(g, acts[at[1]].?, sl.kd.?, qkv[1]), try apply(g, acts[at[2]].?, sl.vd.?, qkv[2]) } else null;
     return .{ .proj = proj, .dyn = dyn };
+}
+
+/// Input `j`'s rows of a producer's quantized rows `p`, as w8a8's GEMM reads them; `g` owns them.
+fn produced(g: *Graph, p: [2]Array, j: usize) !w8a8.Act {
+    const sh = ops.shape(p[0]);
+    const at: c_int = @intCast(j);
+    return .{ .xq = try g.reshape(try g.sliceAxis(p[0], 0, at, at + 1), &.{ sh[1], sh[2] }), .xs = try g.reshape(try g.sliceAxis(p[1], 0, at, at + 1), &.{sh[1]}) };
 }
 
 // ---- tests ----
@@ -478,4 +586,103 @@ test "inkling2 pf_int8: a trunk projection on the int8 path stays within w8a8's 
     // A step's rows and a call at or under `packed_rows` keep the exact path.
     try testing.expect((try rows(&g, .step, &L, .q4, x)) == null);
     try testing.expect((try rows(&g, .prompt, &L, .q4, try g.sliceAxis(x, 1, 0, kernels.packed_rows))) == null);
+}
+
+/// `x` as f32 on the host, any dtype (int8 codes exactly).
+fn hostAny(g: *Graph, x: Array) ![]const f32 {
+    return hostF32(g, try g.contiguous(x));
+}
+
+/// Whether `got` is w8a8's `quantize` of `x` `[..., K]` to the bit: its codes and its scales.
+fn sameCodes(g: *Graph, got: w8a8.Act, x: Array) !bool {
+    var want = try quantized(g, x);
+    defer want.deinit();
+    const wq = try hostAny(g, want.xq);
+    const ws = try hostAny(g, want.xs);
+    const gq = try hostAny(g, got.xq);
+    const gs = try hostAny(g, got.xs);
+    if (wq.len != gq.len or ws.len != gs.len) return false;
+    return std.mem.eql(u8, std.mem.sliceAsBytes(wq), std.mem.sliceAsBytes(gq)) and std.mem.eql(u8, std.mem.sliceAsBytes(ws), std.mem.sliceAsBytes(gs));
+}
+
+fn rnd(g: *Graph, seed: u64, sh: []const c_int, dt: ops.Dtype, sd: f32) !Array {
+    const k = try g.call(mlx.mlx_random_key, .{0x7100 + seed});
+    return g.call(mlx.mlx_random_normal, .{ sh.ptr, sh.len, dt, 0, sd, k });
+}
+
+// Bar: on an M5, each producer's twin (`pre` on a first pass with 1 and 3 inputs, a later pass's `norm`, the output
+// gate) writes main's bf16 rows bit for bit and, to the bit, w8a8's `quantize` of them: the int8 codes and the
+// scales the unfused level-1 call (`quantized`) makes, with an outlier channel; the planted control (the unfused call
+// on rows a row late) is caught; the output projection off the fused rows is the unfused one's bytes.
+test "inkling2 pf_int8: the producers' twins write w8a8's codes and scales of main's rows" {
+    mlx.installErrorHandler();
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !w8a8.nax()) return error.SkipZigTest;
+    const st = mlx.gpuStream();
+    var g = Graph.init(gpa, st);
+    defer g.deinit();
+    var c = miniConfig();
+    c.rms_norm_eps = 1e-6;
+    const d: c_int = @intCast(c.hidden_size);
+    const m: c_int = 300;
+    var gain: [2304]f32 = undefined;
+    for (&gain, 0..) |*v, i| v.* = if (i % 197 == 3) 20.0 else 1.0;
+    const outlier = try g.fromSlice(f32, &gain, &.{d});
+    const h = try g.astype(try g.mul(try rnd(&g, 0, &.{ 1, m, d }, .float32, 1), outlier), .bfloat16);
+    const blk = try rnd(&g, 1, &.{ 1, m, 2, d }, .float32, 1);
+    var nw: [3]Array = undefined;
+    for (&nw, 0..) |*w, i| w.* = try g.astype(try g.addScalar(try rnd(&g, 2 + i, &.{d}, .float32, 0.1), 1.0), .bfloat16);
+    var checked: u32 = 0;
+    for ([_]c_int{ 1, 3 }) |inputs| {
+        const qy = try rnd(&g, 10 + @as(u64, @intCast(inputs)), &.{ d, inputs }, .float32, 0.02);
+        var rq: [2]Array = .{ .{}, .{} };
+        const twin = try kernels.streams(&g, &c, null, h, blk, qy, nw, inputs, null, &rq);
+        const base = try kernels.streams(&g, &c, null, h, blk, qy, nw, inputs, null, null);
+        try testing.expect(rq[0].ctx != null);
+        try testing.expectEqualSlices(f32, try hostAny(&g, base[0]), try hostAny(&g, twin[0]));
+        for (0..@intCast(inputs)) |j| {
+            const x = try g.sliceAxis(base[0], 0, @intCast(j), @intCast(j + 1));
+            try testing.expect(try sameCodes(&g, try produced(&g, rq, j), x));
+            trunk_plant = true;
+            defer trunk_plant = false;
+            try testing.expect(!try sameCodes(&g, try produced(&g, rq, j), x));
+            checked += 1;
+        }
+    }
+    const y = try rnd(&g, 20, &.{ 3, m, d }, .float32, 2);
+    var consts: layers.Consts = .{};
+    const twin = (try normRows(&g, .prompt, &c, &consts, y, nw, .bfloat16)) orelse return error.TestUnexpectedResult;
+    const base = (try kernels.normAt(&g, .prompt, &c, y, nw, 3, .bfloat16, null))[0];
+    try testing.expectEqualSlices(f32, try hostAny(&g, base), try hostAny(&g, twin[0]));
+    for (0..3) |j| {
+        const x = try g.sliceAxis(base, 0, @intCast(j), @intCast(j + 1));
+        try testing.expect(try sameCodes(&g, try produced(&g, .{ twin[1], twin[2] }, j), x));
+        checked += 1;
+    }
+    // The output gate over a read [1, S, H, hd]: its codes, then the output projection off them.
+    const heads: c_int = @intCast(c.num_attention_heads);
+    const hd: c_int = @intCast(c.head_dim);
+    const qw = heads * hd;
+    const att = try g.astype(try rnd(&g, 30, &.{ 1, m, heads, hd }, .float32, 1), .bfloat16);
+    const gate = try g.call(mlx.mlx_sigmoid, .{try rnd(&g, 31, &.{m * qw}, .float32, 2)});
+    const ga = try kernels.gated(&g, att, gate, m);
+    const act = (try gatedAct(&g, att, gate, qw)) orelse return error.TestUnexpectedResult;
+    try testing.expect(try sameCodes(&g, act, ga));
+    trunk_plant = true;
+    try testing.expect(!try sameCodes(&g, act, ga));
+    trunk_plant = false;
+    checked += 1;
+    const w = try g.astype(try rnd(&g, 32, &.{ d, qw }, .float32, 0.02), .bfloat16);
+    var t = (try weightOf(st, &.{ .w = w }, .{ @intCast(d), @intCast(qw) })) orelse return error.TestUnexpectedResult;
+    defer t.w.deinit();
+    var L: Layer = undefined;
+    L.trunk8 = @splat(null);
+    L.trunk8[@backingInt(Slot.o)] = t;
+    const fused = (try gatedRows(&g, .prompt, &L, att, gate)) orelse return error.TestUnexpectedResult;
+    const unfused = (try rows(&g, .prompt, &L, .o, ga)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualSlices(c_int, ops.shape(unfused), ops.shape(fused));
+    try testing.expectEqualSlices(f32, try hostAny(&g, unfused), try hostAny(&g, fused));
+    // A step's rows and rows at or under `packed_rows` keep the unfused path.
+    try testing.expect((try gatedRows(&g, .step, &L, att, gate)) == null);
+    try testing.expect(!takesO(&g, .prompt, &L, kernels.packed_rows, .bfloat16));
+    std.debug.print("[inkling2 pf_int8] fused producers: {d} inputs' codes and scales equal w8a8's quantize of main's rows; the output projection's bytes equal\n", .{checked});
 }
