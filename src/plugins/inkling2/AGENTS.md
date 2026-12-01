@@ -159,6 +159,12 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
   own it), never its row count: a grouped verify passes 64 rows at 11 DFlash2 lanes and batched decode 8 at 9 slots, and
   those loads keep main's path (the strided prep past 8 rows, the row norm past 32, the tiled gates, the experts' row
   map and its gate_up epilogue past 64, the async eval points).
+- **The prompt paths run only on NAX (M5)**: the strided prep, the row norm, the tiled gates (`gate_mm`) and the async
+  eval points (`prefill_async`) ask `verifyQmmNaxAvailable`, as the row map and the tensor-unit read do: no M1-M4 run
+  measures them. Every GPU without NAX (M1-M4) serves a prompt on main's path, byte for byte; the proof `off NAX a
+  prompt takes main's path, byte for byte` holds it under the forced GPU-family fallback (`vqmm_nax_probe_override =
+  false`), and a test that asserts one of these paths engages skips off NAX. A path opens to M1-M4 only after a
+  non-NAX Mac measures it.
 - **Main's path is main's kernel text, not the same values**: a step's norm and prep launch `norm_step.metal` and
   `prep_step.metal` (main's bytes); a prompt's row norm and strided prep launch their own (`norm_row_kernel`,
   `prep_strided_kernel`). One source serving both, its row mode and stride reads cost every one-row step CPU and GPU time.
