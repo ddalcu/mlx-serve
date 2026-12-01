@@ -163,7 +163,7 @@ const Pack = struct {
     cfg: model.ModelConfig,
     xfm: Transformer,
 
-    fn close(p: *Pack) void {
+    pub fn close(p: *Pack) void {
         p.xfm.deinit();
         p.cfg.deinit(std.heap.c_allocator);
     }
@@ -176,7 +176,7 @@ fn loadPack() !*Pack {
     defer ov.restore();
     const Opener = struct {
         dir: []const u8,
-        fn open(o: @This(), p: *Pack, _: std.mem.Allocator) !void {
+        pub fn open(o: @This(), p: *Pack, _: std.mem.Allocator) !void {
             const gpa = std.heap.c_allocator;
             p.cfg = try model.parseConfig(testing.io, gpa, o.dir);
             errdefer p.cfg.deinit(gpa);
