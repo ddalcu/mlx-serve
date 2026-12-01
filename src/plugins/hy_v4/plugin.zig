@@ -10,11 +10,7 @@ const trunk_mod = @import("trunk.zig");
 const log = @import("../../sdk/util/log.zig");
 const mlx = @import("../../mlx/ffi.zig");
 
-pub const plugin = sdk.Plugin{
-    .name = "hy_v4",
-    .kind = .model,
-    .claims = &config.model_types,
-};
+pub const plugin = config.plugin;
 
 pub const table = abi.ModelTable{
     .name = abi.Str.of("hy_v4"),

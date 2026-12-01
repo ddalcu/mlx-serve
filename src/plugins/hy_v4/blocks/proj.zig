@@ -62,6 +62,7 @@ pub const ExpertBank = struct {
             mlx.mlx_optional_int.some(@intCast(q.gs)),
             mlx.mlx_optional_int.some(@intCast(q.bits)),
             "affine",
+            .{ .ctx = null }, // global scale: the pack has none
             true, // sorted rhs indices
             g.s,
         ));

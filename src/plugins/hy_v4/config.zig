@@ -18,6 +18,12 @@ pub const model_types = [_][]const u8{"hy_v4_flash"};
 
 pub const claims = sdk.claimsByType(&model_types);
 
+pub const plugin = @import("../../sdk/plugin.zig").Plugin{
+    .name = "hy_v4",
+    .kind = .model,
+    .claims = &model_types,
+};
+
 pub const QuantMode = enum { affine, nvfp4, mxfp4, mxfp8, gguf };
 
 /// The trunk + tower facts the loader and forward read. Names follow what the engine's own names will be.
