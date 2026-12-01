@@ -6424,7 +6424,7 @@ fn restoredCache(a: std.mem.Allocator, stream: mlx.mlx_stream, from: *const test
     return c;
 }
 
-// Bar (David, 2026-11-29: the prompt's tail inside its last chunk may change low bits only if it is no farther from a
+// Bar (the prompt's tail inside its last chunk may change low bits only if it is no farther from a
 // high-precision forward than today's span of its own). At the release's per-row shapes, served in bf16 on the GPU,
 // prompts of 128, 256 and 512 rows: the last row's logits and the 31 tail rows' keys and values at every visit, summed
 // over the prompts, against the same model in f32 on the CPU's stream through its op chain (MLX's CPU conv and
