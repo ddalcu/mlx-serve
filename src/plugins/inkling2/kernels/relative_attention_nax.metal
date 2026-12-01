@@ -66,11 +66,8 @@ V += int64_t(kb_lo) * BK * vld;
 // `rel` is the rows' clipped relative states [S, HQ, 16] (T) and `relp` the bias projection
 // [16, RP] (T) with PADL zero columns before distance 0 and zeros past R. For each 16-row, 32-key block the bias at
 // the block's 47 distances is one product on the tensor units, states [16 x 16] times relp's 64 columns from the
-// block's least distance, in f32 (no bf16 rounding of the bias), staged in threadgroup memory for the scores.
-constexpr int MLD = 49;
+// block's least distance, in f32 (no bf16 rounding of the bias), moved to the scores' lanes by SIMD shuffle.
 constexpr short kFR = stile_t::kFragThrRows;
-threadgroup float Mtg[4 * kU * MLD];
-threadgroup float* msg = Mtg + int(simdgroup_index_in_threadgroup) * kU * MLD;
 omlx_nax::NAXTile<T, 1, 1> Rtile;
 {
   const device T* rs = rel + (int64_t(q0 + tm) * HQ + head) * 16;
@@ -116,13 +113,21 @@ for (int kb = kb_lo; kb < kb_hi; kb++) {
   const int c_hi = c_lo + BK - 1;
   const bool plain = off + srow_lo - c_hi >= R && (WINDOW == 0 || off + srow_hi - c_lo < WINDOW) && c_lo >= start
       && c_hi < S && srow_lo + kU - 1 < L;
-  // A group's bias tile crosses its lanes through threadgroup memory, so the threadgroup's barriers order it: the first
-  // the last staged block's reads before this block's writes, the second those writes before their reads. Every group
-  // passes both wherever group 0 stages (its rows are the threadgroup's nearest to the block); a far block passes none.
-  if (off + q0 - c_lo - (BK - 1) < R) {
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (plain) {
+    OMLX_NAX_UNROLL
+    for (short i = 0; i < stile_t::kElemsPerTile; i++) {
+      Stile.elems()[i] *= scale2;
+    }
+  } else {
+    // The block's least distance for this group's rows; past R every bias is zero (a last block's ragged keys or rows).
     const int dbase = off + srow_lo - c_lo - (BK - 1);
-    if (!plain && dbase < R) {
+    // The bias at each score element this lane holds, by (ik, ii, jj).
+    float bias[TK * kFR * 4];
+    OMLX_NAX_UNROLL
+    for (short i = 0; i < TK * kFR * 4; i++) {
+      bias[i] = 0.0f;
+    }
+    if (dbase < R) {
       omlx_nax::NAXTile<float, 1, 2> M0, M1;
       M0.clear();
       M1.clear();
@@ -133,30 +138,41 @@ for (int kb = kb_lo; kb < kb_hi; kb++) {
           P0.frag_at(0, 0), P0.frag_at(0, 1), metal::false_type{});
       stile_t::NAXFrag_t::mma(M1.frag_at(0, 0), M1.frag_at(0, 1), Rtile.frag_at(0, 0), metal::false_type{},
           P1.frag_at(0, 0), P1.frag_at(0, 1), metal::false_type{});
+      // Score (row a, key column kc) takes M's column a - kc + 31. A lane (sm, grp = sn / 4) holds M's rows sm and
+      // sm + 8 at columns 4 grp .. 4 grp + 3 of each 16-column fragment, so the value sits with one of the 4 lanes of
+      // its row. For element e every lane sends the value its partner `peer` reads and reads the one `peer` sends, in
+      // registers: no threadgroup memory, so no barrier. Key fragment ik reads M's fragments 1 - ik and 2 - ik.
+      const short grp = sn >> 2;
+      const ushort row_lanes = ushort(((sm >> 2) << 4) | ((sm & 3) << 1));
+      const short rot = (4 - (sm & 3)) & 3;
       OMLX_NAX_UNROLL
-      for (short f = 0; f < 4; f++) {
-        thread auto& mf = f < 2 ? M0.frag_at(0, f) : M1.frag_at(0, f - 2);
+      for (short ik = 0; ik < TK; ik++) {
+        thread auto& m_lo = ik == 0 ? M0.frag_at(0, 1) : M0.frag_at(0, 0);
+        thread auto& m_hi = ik == 0 ? M1.frag_at(0, 0) : M0.frag_at(0, 1);
         OMLX_NAX_UNROLL
         for (short ii = 0; ii < kFR; ii++) {
+          float4 got;
+          OMLX_NAX_UNROLL
+          for (short e = 0; e < 4; e++) {
+            // The score column whose bias is element e of this row's M columns, and its M column for `peer`.
+            const short jj = (sm + 3 - e) & 3;
+            const short qc = sm + ii * 8 + (BK - 1) - ik * kU - jj;
+            const short peer = ((qc >> 2) - grp) & 3;
+            const bool hi = qc - 4 * peer >= (2 - ik) * kU;
+            const float send = hi ? m_hi[ii * 4 + e] : m_lo[ii * 4 + e];
+            got[e] = simd_shuffle(send, ushort(row_lanes | ((peer >> 1) << 3) | (peer & 1)));
+          }
+          // bias jj = got[(sm + 3 - jj) & 3]: reversed, then rotated left by rot.
+          float4 b = float4(got[3], got[2], got[1], got[0]);
+          b = (rot & 1) != 0 ? b.yzwx : b;
+          b = (rot & 2) != 0 ? b.zwxy : b;
           OMLX_NAX_UNROLL
           for (short jj = 0; jj < 4; jj++) {
-            const int col = f * kU + sn + jj;
-            if (col < MLD - 1) msg[(sm + ii * 8) * MLD + col] = mf[ii * 4 + jj];
+            bias[(ik * kFR + ii) * 4 + jj] = b[jj];
           }
         }
       }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-  if (plain) {
-    OMLX_NAX_UNROLL
-    for (short i = 0; i < stile_t::kElemsPerTile; i++) {
-      Stile.elems()[i] *= scale2;
-    }
-  } else {
-    // The block's least distance for this group's rows; past R every bias is zero (a last block's ragged keys or rows).
-    const int dbase = off + srow_lo - c_lo - (BK - 1);
-    const bool near = dbase < R;
     OMLX_NAX_UNROLL
     for (short ik = 0; ik < TK; ik++) {
       thread auto& fg = Stile.frag_at(0, ik);
@@ -164,20 +180,14 @@ for (int kb = kb_lo; kb < kb_hi; kb++) {
       for (short ii = 0; ii < stile_t::kFragThrRows; ii++) {
         const int r = rows[ii];
         const int c0 = c_lo + ik * kU + sn;
-        // The 4 columns' distances d0 - jj: their bias from the block's staged rows (zero past R).
         const int d0 = off + r - c0;
-        float b[4];
-        OMLX_NAX_UNROLL
-        for (short jj = 0; jj < 4; jj++) {
-          b[jj] = near ? msg[(sm + ii * 8) * MLD + (sm + ii * 8) - (ik * kU + sn + jj) + (BK - 1)] : 0.0f;
-        }
         OMLX_NAX_UNROLL
         for (short jj = 0; jj < stile_t::kFragThrCols; jj++) {
           const int c = c0 + jj;
           const int d = d0 - jj;
           const bool visible = r < L && c < S && d >= 0 && c >= start && (WINDOW == 0 || d < WINDOW);
           const short at = ii * stile_t::kFragThrCols + jj;
-          fg[at] = visible ? fma(b[jj], LOG2E, fg[at] * scale2) : -INFINITY;
+          fg[at] = visible ? fma(bias[(ik * kFR + ii) * 4 + jj], LOG2E, fg[at] * scale2) : -INFINITY;
         }
       }
     }

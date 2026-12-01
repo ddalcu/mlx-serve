@@ -59,9 +59,10 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
   dims; a prompt it does not take reads main's `relattn_nax.metal`: `matmul2d` for Q K^T and P V, no mask built);
   `relattn.metal` (8x8 SIMD matrices, 4x the time a key) serves a GPU without NAX. A masked key's value still enters P V at weight 0 in its
   32-key tile: a NaN there reaches the row.
-- **A tile one SIMD group's lanes exchange through threadgroup memory is ordered by the threadgroup's barriers**
-  (`relative_attention_nax.metal`'s bias rows, every group passing them where group 0 stages): with SIMD-group barriers
-  alone, a sliding read behind an earlier chunk's keys moved 8 of a group's rows between repeats. Guard: `repeats bit for bit`.
+- **A bias tile crosses one SIMD group's lanes by SIMD shuffle, never through threadgroup memory**
+  (`relative_attention_nax.metal`: the 4 lanes of a row trade values pairwise, so no shared array and no barrier):
+  staged under SIMD-group barriers, a sliding read behind an earlier chunk's keys moved 8 of a group's rows between
+  repeats. Guards: `repeats bit for bit`, and `writes the staged kernel's bytes` against the staged kernel (test only).
 - **Reads of at most `small_rows` rows build a mask (`relmask.metal`) and use MLX's attention**, which beats the flash
   kernel (`relattn.metal`, mlx-lm's, MIT: 16 keys at a time on one threadgroup) at a few rows' latency.
 - **2 to `packed_rows` rows (64) read the packed expert banks in place, their picks GROUPED by expert** (`group`: tiles

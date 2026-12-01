@@ -5000,6 +5000,11 @@ test "inkling2 release: a prompt's SwiGLU in the gate_up epilogue serves the sam
     try testing.expectEqual(@as(usize, 0), try releaseMainDiffers(.gu_act));
 }
 
+// Bar: on the release, the tensor-unit read serves a prompt's logits the staged kernel it replaced serves, bit for bit.
+test "inkling2 release: a prompt's tensor-unit read serves the staged kernel's logits" {
+    try testing.expectEqual(@as(usize, 0), try releaseMainDiffers(.relnax_staged));
+}
+
 // Bar: on the release, its 8-bit head (`TRUNK_Q8=1`): a last-row prompt of 4100 rows serves the all-rows
 // forward's last row, bit for bit (the SDK runs a head that wide as a dequantized dense matmul).
 test "inkling2 release: a last-row prompt serves the all-rows forward's last row, bit for bit (8-bit head, 4100 rows)" {

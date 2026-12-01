@@ -986,6 +986,9 @@ pub const TestMain = struct {
     /// A prompt's head over every row, then its last (`Run.finish`).
     prompt_head: bool = false,
     relnax: bool = false,
+    /// The tensor-unit read on the kernel its shuffled bias replaced, which stages the bias through threadgroup memory
+    /// (`relnax_staged_kernel`): the reference a bit-for-bit proof compares the served read against.
+    relnax_staged: bool = false,
     gather_rowmap: bool = false,
     gu_act: bool = false,
     prefill_async: bool = false,
@@ -1137,7 +1140,13 @@ pub fn relativeWith(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: Arra
 
 /// `relative_attention_nax.metal` (Stéphane Busso's): the flash read's loop on the tensor units, 64 rows a threadgroup
 /// of 4 SIMD groups, keys 32 at a time.
-pub var relnax_kernel: Kernel = .{ .name = "msv_inkling2_relnax", .ins = &.{ "q", "k", "v", "rel", "sinks", "key_start", "sizes", "scale", "relp" }, .outs = &.{"out"}, .source = kernelSource("plugins/inkling2/kernels/relative_attention_nax.metal"), .header = kernelSource("kernels/attention/nax_tiles.metal") ++ kernelSource("kernels/attention/nax_attention.metal"), .contiguous = false };
+pub var relnax_kernel: Kernel = .{ .name = "msv_inkling2_relnax", .ins = relnax_ins, .outs = &.{"out"}, .source = kernelSource("plugins/inkling2/kernels/relative_attention_nax.metal"), .header = relnax_header, .contiguous = false };
+const relnax_ins = &[_][*:0]const u8{ "q", "k", "v", "rel", "sinks", "key_start", "sizes", "scale", "relp" };
+const relnax_header = kernelSource("kernels/attention/nax_tiles.metal") ++ kernelSource("kernels/attention/nax_attention.metal");
+
+/// `relnax_kernel` with its bias staged through threadgroup memory between threadgroup barriers: a test build's
+/// reference only (`TestMain.relnax_staged`).
+pub var relnax_staged_kernel: Kernel = .{ .name = "msv_inkling2_relnax_staged", .ins = relnax_ins, .outs = &.{"out"}, .source = kernelSource("plugins/inkling2/kernels/relative_attention_nax_staged.metal"), .header = relnax_header, .contiguous = false };
 
 /// Whether `relative_attention_nax.metal` reads a prompt of these dtypes and widths: tensor units, bf16 q, k, v and
 /// relative states at head dim 128 with 16 relative dims. The read asks it too; every prompt it does not take reads
@@ -1153,7 +1162,9 @@ pub fn relnaxTakes(q: Dtype, k: Dtype, v: Dtype, states: Dtype, hd: c_int, d_rel
 pub fn relativeNaxStates(g: *Graph, heads: c_int, kv_heads: c_int, q: Array, k: Array, v: Array, states: Array, relp: Array, sinks: Array, window: c_int, s: c_int, keys: c_int, r: c_int, scale: f32) !?Array {
     if (!relnaxTakes(ops.dtype(q), ops.dtype(k), ops.dtype(v), ops.dtype(states), ops.shape(q)[3], ops.shape(states)[3]) or ops.dtype(relp) != .bfloat16 or s < 2) return null;
     engaged(.relnax);
-    const o = try launchGrid(g, &relnax_kernel, &.{
+    // `is_test and`: a served build never analyzes the staged kernel.
+    const kernel = if (@import("builtin").is_test and mainFor(.relnax_staged)) &relnax_staged_kernel else &relnax_kernel;
+    const o = try launchGrid(g, kernel, &.{
         q, k, v, try g.contiguous(states), try g.contiguous(sinks), try g.zeros(&.{1}, .int32), try g.fromSlice(i32, &.{ s, keys }, &.{2}), try g.scalar(scale, .float32), relp,
     }, 1, .{.{ .shape = &.{ 1, s, heads, 128 }, .dtype = .bfloat16 }}, .{ @divTrunc(s + 63, 64) * 128, heads, 1 }, .{ 128, 1, 1 }, &.{
         .{ "T", .{ .dtype = .bfloat16 } },             .{ "D", .{ .int = 128 } },

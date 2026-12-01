@@ -3,7 +3,7 @@
 //! tail (two chunks past the packs' log-scaling floor, 8192) gives the same first-token logprobs, cache rows and conv
 //! states when every buffer the allocator hands out starts as NaN or as a finite pattern (rule B: no kernel reads a
 //! byte nobody wrote), and with its eval points async or synchronous. The tensor-unit read behind an earlier chunk's
-//! keys repeats bit for bit (no race inside a kernel, which a fill cannot show).
+//! keys repeats bit for bit (no race inside a kernel, which a fill cannot show) and writes the staged kernel's bytes.
 
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
@@ -209,9 +209,10 @@ fn random(g: *ops.Graph, seed: u64, shape: []const c_int, scale: f32, dt: ops.Dt
     return g.astype(try g.fromSlice(f32, data, shape), dt);
 }
 
-/// The tensor-unit read (`relativeNaxStates`) of a served second chunk: `n_rows` rows behind `earlier` keys an earlier
-/// chunk appended to a kv-off cache, read through the cache's view as `layers.appendKv` hands it. Evaluated, owned by `g`.
-fn secondChunkOutput(g: *ops.Graph, window: c_int, n_rows: c_int, earlier: c_int, seed: u64) !ops.Array {
+/// The tensor-unit read (`relativeNaxStates`) of a served chunk: `n_rows` rows behind `earlier` keys an earlier chunk
+/// appended to a kv-off cache (none at 0), read through the cache's view as `layers.appendKv` hands it, the projection
+/// `shift` distances late. Evaluated, owned by `g`.
+fn chunkRead(g: *ops.Graph, window: c_int, n_rows: c_int, earlier: c_int, seed: u64, shift: c_int) !ops.Array {
     const H = 24;
     const HKV = 8;
     const R = 1024;
@@ -222,15 +223,17 @@ fn secondChunkOutput(g: *ops.Graph, window: c_int, n_rows: c_int, earlier: c_int
     const k_all = try random(g, seed + 3, &.{ 1, HKV, keys, 128 }, 0.6, .bfloat16);
     const v_all = try random(g, seed + 4, &.{ 1, HKV, keys, 128 }, 1.0, .bfloat16);
     const proj = try random(g, seed + 5, &.{ 16, R }, 1.0, .bfloat16);
-    const relp = try g.contiguous(try g.concat(&.{ try g.zeros(&.{ 16, kernels.relp_before }, .bfloat16), proj, try g.zeros(&.{ 16, 64 }, .bfloat16) }, 1));
+    const relp = try g.contiguous(try g.concat(&.{ try g.zeros(&.{ 16, kernels.relp_before + shift }, .bfloat16), proj, try g.zeros(&.{ 16, 64 - shift }, .bfloat16) }, 1));
     var cache = try SdkKvCache.initWithConfig(testing.allocator, 1, KvQuant.dense);
     defer cache.deinit();
     cache.reserve(@intCast(keys + 4096));
-    var first = try cache.update(0, try g.sliceAxis(k_all, 2, 0, earlier), try g.sliceAxis(v_all, 2, 0, earlier), g.s, 0);
-    first.deinit();
+    if (earlier > 0) {
+        var first = try cache.update(0, try g.sliceAxis(k_all, 2, 0, earlier), try g.sliceAxis(v_all, 2, 0, earlier), g.s, 0);
+        first.deinit();
+    }
     var dv = try cache.update(0, try g.sliceAxis(k_all, 2, earlier, keys), try g.sliceAxis(v_all, 2, earlier, keys), g.s, 0);
     defer dv.deinit();
-    const from = if (window > 0) keys - (window + n_rows - 1) else 0;
+    const from = if (window > 0) @max(0, keys - (window + n_rows - 1)) else 0;
     const k = try g.sliceAxis(dv.k, 2, from, keys);
     const v = try g.sliceAxis(dv.v, 2, from, keys);
     const ins = [_]ops.Array{ q, st, sinks, relp, k, v };
@@ -268,20 +271,55 @@ test "inkling2 kernels: the tensor-unit prompt read behind an earlier chunk's ke
     for (cases, 0..) |c, ci| {
         const seed: u64 = 61000 + 10 * ci;
         var g0 = ops.Graph.init(a, mlx.gpuStream());
-        const want = try hostBytes(a, try secondChunkOutput(&g0, c[0], c[1], c[2], seed));
+        const want = try hostBytes(a, try chunkRead(&g0, c[0], c[1], c[2], seed, 0));
         g0.deinit();
         defer a.free(want);
         var moved: usize = 0;
         for (1..reps) |_| {
             var g = ops.Graph.init(a, mlx.gpuStream());
             defer g.deinit();
-            const got = try hostBytes(a, try secondChunkOutput(&g, c[0], c[1], c[2], seed));
+            const got = try hostBytes(a, try chunkRead(&g, c[0], c[1], c[2], seed, 0));
             defer a.free(got);
             if (!std.mem.eql(u8, want, got)) moved += 1;
         }
         if (moved > 0) {
             failed = true;
             std.debug.print("[inkling2 repro] relnax window {d}, {d} rows behind {d} keys: {d} of {d} repeats moved\n", .{ c[0], c[1], c[2], moved, reps - 1 });
+        }
+    }
+    try testing.expect(!failed);
+}
+
+// Bar: the tensor-unit read writes the bytes of the kernel its shuffled bias replaced (`TestMain.relnax_staged`, the
+// bias staged through threadgroup memory) at the release's shapes: a sliding first chunk, a sliding chunk behind an
+// earlier chunk's keys, a ragged last chunk (rows and keys) sliding and global, and a global chunk behind 16,384 keys
+// (near and far blocks). Control: the projection one distance late must change the bytes.
+test "inkling2 kernels: the tensor-unit prompt read writes the staged kernel's bytes" {
+    if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const saved = kernels.test_main;
+    defer kernels.test_main = saved;
+    const cases = [_][3]c_int{ .{ 1024, 8192, 0 }, .{ 1024, 8161, 8192 }, .{ 1024, 6693, 16384 }, .{ 0, 6693, 16384 }, .{ 0, 8192, 16384 } };
+    var failed = false;
+    for (cases, 0..) |c, ci| {
+        const seed: u64 = 62000 + 10 * ci;
+        kernels.test_main.relnax_staged = true;
+        var g0 = ops.Graph.init(a, mlx.gpuStream());
+        const want = try hostBytes(a, try chunkRead(&g0, c[0], c[1], c[2], seed, 0));
+        g0.deinit();
+        defer a.free(want);
+        kernels.test_main.relnax_staged = false;
+        for ([_]c_int{ 0, 1 }) |shift| {
+            var g = ops.Graph.init(a, mlx.gpuStream());
+            defer g.deinit();
+            const got = try hostBytes(a, try chunkRead(&g, c[0], c[1], c[2], seed, shift));
+            defer a.free(got);
+            if (std.mem.eql(u8, want, got) != (shift == 0)) {
+                failed = true;
+                std.debug.print("[inkling2 repro] relnax window {d}, {d} rows behind {d} keys, projection {d} late: {s} the staged kernel's bytes\n", .{ c[0], c[1], c[2], shift, if (shift == 0) "differs from" else "still matches" });
+            }
         }
     }
     try testing.expect(!failed);
