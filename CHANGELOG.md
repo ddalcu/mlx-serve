@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Qwen3.8-Flash-Next long replies get faster when your Mac can spare the room.** The n-gram table is now gathered on the GPU automatically when RAM comfortably covers its ~30 GB plus a full 256k-token context — about 9–10% more decoded tokens a second from 50k-token contexts; Macs without that room keep the memory-light host read, and `--no-ple-gpu` (an app toggle) keeps it everywhere.
+
+---
+
 ## v26.11.5 — Ming-Image, HeartMuLa Songs, Faster Qwen Prompts
 
 - **Two new media models.** Ming-Image-0.2-Design makes pictures with a transparent background from text and edits a picture from an instruction, and HeartMuLa-oss-3B writes whole songs in 48 kHz stereo from tags and lyrics, in the server, the app and the web console.
