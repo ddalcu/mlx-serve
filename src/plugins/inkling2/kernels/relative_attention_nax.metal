@@ -65,8 +65,10 @@ V += int64_t(kb_lo) * BK * vld;
 
 // `rel` is the rows' clipped relative states [S, HQ, 16] (T) and `relp` the bias projection
 // [16, RP] (T) with PADL zero columns before distance 0 and zeros past R. For each 16-row, 32-key block the bias at
-// the block's 47 distances is one product on the tensor units, states [16 x 16] times relp's 64 columns from the
-// block's least distance, in f32 (no bf16 rounding of the bias), moved to the scores' lanes by SIMD shuffle.
+// the block's 47 distances is states [16 x 16] times relp's 48 columns from the block's least distance on the tensor
+// units, in f32 (no bf16 rounding of the bias), moved to the scores' lanes by SIMD shuffle. The block's 32 lower
+// distances are one product; its 16 upper ones are the lower 16 of the block before (its least distance is 32 more),
+// carried in `Mup`.
 constexpr short kFR = stile_t::kFragThrRows;
 omlx_nax::NAXTile<T, 1, 1> Rtile;
 {
@@ -77,6 +79,9 @@ omlx_nax::NAXTile<T, 1, 1> Rtile;
     Rtile.load(rs, HQ * 16);
   }
 }
+// The next block's distances dbase + 32 .. dbase + 47: this block's first bias fragment, the same product's bits.
+omlx_nax::NAXTile<float, 1, 1> Mup;
+Mup.clear();
 
 for (int kb = kb_lo; kb < kb_hi; kb++) {
   const bool last_k = !ALIGN_K && kb == NK_aligned;
@@ -128,27 +133,36 @@ for (int kb = kb_lo; kb < kb_hi; kb++) {
       bias[i] = 0.0f;
     }
     if (dbase < R) {
-      omlx_nax::NAXTile<float, 1, 2> M0, M1;
+      omlx_nax::NAXTile<float, 1, 2> M0;
       M0.clear();
-      M1.clear();
-      omlx_nax::NAXTile<T, 1, 2> P0, P1;
+      omlx_nax::NAXTile<T, 1, 2> P0;
       P0.load(relp + PADL + dbase, RP);
-      P1.load(relp + PADL + dbase + 32, RP);
       stile_t::NAXFrag_t::mma(M0.frag_at(0, 0), M0.frag_at(0, 1), Rtile.frag_at(0, 0), metal::false_type{},
           P0.frag_at(0, 0), P0.frag_at(0, 1), metal::false_type{});
-      stile_t::NAXFrag_t::mma(M1.frag_at(0, 0), M1.frag_at(0, 1), Rtile.frag_at(0, 0), metal::false_type{},
-          P1.frag_at(0, 0), P1.frag_at(0, 1), metal::false_type{});
+      // The block before made this block's upper distances (as its M0 fragment 0) if it ran here with its least
+      // distance, dbase + 32, below R. Otherwise (this group's first block with a bias) the second product makes them:
+      // the same relp columns at the same place in the same 16 x 32 x 16 product, so the same bits either way.
+      if (kb == kb_lo || dbase + BK >= R) {
+        omlx_nax::NAXTile<float, 1, 2> M1;
+        M1.clear();
+        omlx_nax::NAXTile<T, 1, 2> P1;
+        P1.load(relp + PADL + dbase + 32, RP);
+        stile_t::NAXFrag_t::mma(M1.frag_at(0, 0), M1.frag_at(0, 1), Rtile.frag_at(0, 0), metal::false_type{},
+            P1.frag_at(0, 0), P1.frag_at(0, 1), metal::false_type{});
+        Mup.frag_at(0, 0) = M1.frag_at(0, 0);
+      }
       // Score (row a, key column kc) takes M's column a - kc + 31. A lane (sm, grp = sn / 4) holds M's rows sm and
       // sm + 8 at columns 4 grp .. 4 grp + 3 of each 16-column fragment, so the value sits with one of the 4 lanes of
       // its row. For element e every lane sends the value its partner `peer` reads and reads the one `peer` sends, in
-      // registers: no threadgroup memory, so no barrier. Key fragment ik reads M's fragments 1 - ik and 2 - ik.
+      // registers: no threadgroup memory, so no barrier. Key fragment ik reads M's fragments 1 - ik and 2 - ik
+      // (fragment 2 is `Mup`).
       const short grp = sn >> 2;
       const ushort row_lanes = ushort(((sm >> 2) << 4) | ((sm & 3) << 1));
       const short rot = (4 - (sm & 3)) & 3;
       OMLX_NAX_UNROLL
       for (short ik = 0; ik < TK; ik++) {
         thread auto& m_lo = ik == 0 ? M0.frag_at(0, 1) : M0.frag_at(0, 0);
-        thread auto& m_hi = ik == 0 ? M1.frag_at(0, 0) : M0.frag_at(0, 1);
+        thread auto& m_hi = ik == 0 ? Mup.frag_at(0, 0) : M0.frag_at(0, 1);
         OMLX_NAX_UNROLL
         for (short ii = 0; ii < kFR; ii++) {
           float4 got;
@@ -172,6 +186,7 @@ for (int kb = kb_lo; kb < kb_hi; kb++) {
           }
         }
       }
+      Mup.frag_at(0, 0) = M0.frag_at(0, 0);
     }
     OMLX_NAX_UNROLL
     for (short ik = 0; ik < TK; ik++) {

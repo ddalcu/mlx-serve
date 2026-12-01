@@ -292,8 +292,9 @@ test "inkling2 kernels: the tensor-unit prompt read behind an earlier chunk's ke
 
 // Bar: the tensor-unit read writes the bytes of the kernel its shuffled bias replaced (`TestMain.relnax_staged`, the
 // bias staged through threadgroup memory) at the release's shapes: a sliding first chunk, a sliding chunk behind an
-// earlier chunk's keys, a ragged last chunk (rows and keys) sliding and global, and a global chunk behind 16,384 keys
-// (near and far blocks). Control: the projection one distance late must change the bytes.
+// earlier chunk's keys, a ragged last chunk (rows and keys) sliding and global, a global chunk behind 16,384 keys
+// (near and far blocks), and ragged chunks whose carried bias half crosses the window edge and R and starts at the
+// first key or 517 keys in (mid-block). Control: the projection one distance late must change the bytes.
 test "inkling2 kernels: the tensor-unit prompt read writes the staged kernel's bytes" {
     if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
@@ -301,7 +302,7 @@ test "inkling2 kernels: the tensor-unit prompt read writes the staged kernel's b
     const a = testing.allocator;
     const saved = kernels.test_main;
     defer kernels.test_main = saved;
-    const cases = [_][3]c_int{ .{ 1024, 8192, 0 }, .{ 1024, 8161, 8192 }, .{ 1024, 6693, 16384 }, .{ 0, 6693, 16384 }, .{ 0, 8192, 16384 } };
+    const cases = [_][3]c_int{ .{ 1024, 8192, 0 }, .{ 1024, 8161, 8192 }, .{ 1024, 6693, 16384 }, .{ 0, 6693, 16384 }, .{ 0, 8192, 16384 }, .{ 1024, 2085, 0 }, .{ 1024, 2085, 517 }, .{ 0, 2085, 517 } };
     var failed = false;
     for (cases, 0..) |c, ci| {
         const seed: u64 = 62000 + 10 * ci;
