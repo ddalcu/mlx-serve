@@ -579,12 +579,12 @@ pub fn streamGroup(hidden: u32) ?c_int {
 }
 
 /// Whether the norm kernel over `s` rows of `d` at threadgroup `tg` runs one threadgroup a row: a prompt's rows
-/// (`load`), each thread keeping at most `row_elems` of a row's elements in registers. A decode, a verify, batched
-/// slots and a few rows keep the D / TG threadgroups a row, which spread their latency over more cores, as does a
-/// threadgroup narrowed past `row_elems` (an M1 or M2's). `pre` and `mid` take one threadgroup a row by their own rule
-/// (`ONE_TG`), at the same bound.
+/// (`load`) on NAX (`verifyQmmNaxAvailable`), each thread keeping at most `row_elems` of a row's elements in registers.
+/// A decode, a verify, batched slots, a few rows and every GPU without NAX (M1-M4) keep main's D / TG threadgroups a
+/// row, which spread their latency over more cores, as does a threadgroup narrowed past `row_elems`. `pre` and `mid`
+/// take one threadgroup a row by their own rule (`ONE_TG`), at the same bound.
 pub fn streamRow(load: Load, s: c_int, d: c_int, tg: c_int) bool {
-    return load == .prompt and s > small_rows and @divTrunc(d, tg) <= row_elems;
+    return load == .prompt and s > small_rows and @divTrunc(d, tg) <= row_elems and verifyQmmNaxAvailable() and !mainFor(.stream_row);
 }
 
 /// The most elements of a row a stream kernel's thread keeps at one threadgroup a row.
@@ -690,11 +690,12 @@ pub fn gateAt(g: *Graph, load: Load, gates: *const layers.Gates, a: Array, ms: A
     const s = ops.shape(st)[1];
     var forget = try g.sliceAxis(gates.forget, 0, from, from + n);
     var message = try g.sliceAxis(gates.message, 0, from, from + n);
-    // Past `packed_rows`, a prompt's rows through one tiled kernel, F st and G st on the matrix units in f32 and the
-    // mix in its epilogue: no [n, S, D] product written and read back, no TF32 (precision-up against the TF32
-    // matmuls). 64-row tiles (eight SIMD groups), each projection slice staged once. A step's rows, and widths the
-    // tiles do not divide, take the gate kernel below (past `packed_rows`, on two matmuls' products).
-    if (load == .prompt and s > packed_rows and @rem(sh[1], 32) == 0 and @rem(sh[2], 32) == 0) {
+    // Past `packed_rows`, a prompt's rows on NAX (`verifyQmmNaxAvailable`) through one tiled kernel, F st and G st on
+    // the matrix units in f32 and the mix in its epilogue: no [n, S, D] product written and read back, no TF32
+    // (precision-up against the TF32 matmuls). 64-row tiles (eight SIMD groups), each projection slice staged once. A
+    // step's rows, widths the tiles do not divide and every GPU without NAX (M1-M4) take main's gate kernel below (past
+    // `packed_rows`, on two matmuls' products).
+    if (load == .prompt and s > packed_rows and @rem(sh[1], 32) == 0 and @rem(sh[2], 32) == 0 and verifyQmmNaxAvailable() and !mainFor(.gate_mm)) {
         engaged(.gate_mm);
         const bm: c_int = gate_mm_rows;
         const nt = @divExact(bm, 16) * 2 * 32;
@@ -880,9 +881,10 @@ fn prepWithConsts(g: *Graph, load: Load, L: *const Layer, cfg: *const Config, co
     const pr = if (cached_pr.ctx != null) cached_pr else try g.fromSlice(f32, &.{ cfg.qk_clip, cfg.rel_clip, cfg.rms_norm_eps, tau, conv_scale, @floatFromInt(keys) }, &.{6});
     const par = parent orelse (if (consts != null and consts.?.zero_i32.ctx != null) consts.?.zero_i32 else try g.zeros(&.{1}, .int32));
     var ins = [_]Array{ proj[0], proj[1], proj[2], proj[4], proj[5], dyn[0], dyn[1], st, kw, vw, L.q_scale, L.rel_scale, L.rel_proj_rev, pr, par };
-    // A prompt chunk past `split_rows`: the projections' parts as they are (views with a unit last stride), the rest
-    // made contiguous here (a no-op where they are). A step's rows, and parts with another last stride, are copied.
-    const strided = load == .prompt and s > split_rows and for (proj) |x| {
+    // A prompt chunk past `split_rows` on NAX (`verifyQmmNaxAvailable`): the projections' parts as they are (views with
+    // a unit last stride), the rest made contiguous here (a no-op where they are). A step's rows, parts with another
+    // last stride and every GPU without NAX (M1-M4) are copied, main's prep.
+    const strided = load == .prompt and s > split_rows and verifyQmmNaxAvailable() and !mainFor(.prep_strided) and for (proj) |x| {
         if (unitLast(x) == false) break false;
     } else true;
     if (strided) engaged(.prep_strided);
@@ -985,6 +987,9 @@ pub const TestMain = struct {
     gather_rowmap: bool = false,
     gu_act: bool = false,
     prefill_async: bool = false,
+    gate_mm: bool = false,
+    prep_strided: bool = false,
+    stream_row: bool = false,
 };
 
 /// A test build's choice of paths that take main's kernels (`TestMain`); all false unless a test sets them.
@@ -1052,7 +1057,8 @@ pub fn wasDeclined(comptime name: @EnumLiteral(), why: []const u8) bool {
 /// `streamRow`, `gateAt`'s tiled gates, `rowMapped`, `plugin.prefillAsync`): `.prompt` a prompt chunk, `.step` a
 /// decode, a verify, a grouped verify or batched slots, which take main's path at any width. One owner: `visit` and
 /// `sequence` read it from the forward's mode (`of`); every such path asks it, never the row count alone (a grouped
-/// verify of 11 DFlash2 lanes is past 64 rows, batched decode past 8).
+/// verify of 11 DFlash2 lanes is past 64 rows, batched decode past 8). Each such path also asks
+/// `verifyQmmNaxAvailable`: a prompt on a GPU without NAX (M1-M4) takes main's path, as a step does.
 pub const Load = enum {
     prompt,
     step,
@@ -2880,11 +2886,13 @@ test "inkling2 pipeline record: a scalar input parses to no dimensions; a malfor
 test "inkling2 kernels: only a prompt chunk is a prompt's load; the row norm takes a prompt's rows at a threadgroup wide enough" {
     try std.testing.expectEqual(Load.prompt, Load.of(.prefill));
     for ([_]abi.Mode{ .decode, .verify, .batched_rows }) |m| try std.testing.expectEqual(Load.step, Load.of(m));
-    try std.testing.expect(streamRow(.prompt, 512, 2304, 768));
     try std.testing.expect(!streamRow(.step, 512, 2304, 768));
     try std.testing.expect(!streamRow(.prompt, small_rows, 2304, 768));
     // Narrowed to 288 threads a thread would keep 8 elements of a row: the D / TG grid serves it.
     try std.testing.expect(!streamRow(.prompt, 512, 2304, 288));
+    // The row norm runs on NAX only.
+    if (!verifyQmmNaxAvailable()) return error.SkipZigTest;
+    try std.testing.expect(streamRow(.prompt, 512, 2304, 768));
 }
 
 test "inkling2 kernels: an engagement flag is its own path's" {
