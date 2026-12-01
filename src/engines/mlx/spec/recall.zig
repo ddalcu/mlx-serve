@@ -1682,6 +1682,18 @@ fn tryNameFromIdentity(a: Allocator, io: std.Io, base: []const u8, name: []const
 // The flags ride `configure` (mlx_engine.Flags); these serve the endpoint
 // and the spec-gate helper through the engine ABI table.
 
+pub fn applyFlags(f: *const host.Flags) void {
+    const st = shared_state.get();
+    if (f.recall_io) |io| st.io = io;
+    st.enabled = f.recall;
+    st.shared = f.recall_shared;
+    st.read_only = f.recall_read_only;
+    st.cap_bytes = if (f.recall_gib > 0) @max(@as(u64, @intFromFloat(f.recall_gib * (1 << 30))), chunk_bytes) else st.cap_bytes;
+    if (f.recall_dir) |d| {
+        _ = setBaseDir(d);
+    }
+}
+
 pub fn recallRowsAbi(a: Allocator, out: *?[]host.RecallStats, enabled: *bool) host.Err {
     out.* = allStats(a);
     enabled.* = shared_state.get().enabled;
@@ -2009,11 +2021,16 @@ test "abi: host recallRows and recallEmpty roundtrip through mlx_serve_mlx_api (
     const st = shared_state.get();
     st.mutex.lock();
     const prev_enabled = st.enabled;
+    const prev_shared = st.shared;
+    const prev_read_only = st.read_only;
+    const prev_cap_bytes = st.cap_bytes;
     const prev_io = st.io;
     const prev_base = st.base_dir;
     const prev_stores = st.stores;
     const prev_failures = st.failures;
     st.enabled = false;
+    st.shared = false;
+    st.read_only = false;
     st.io = null;
     st.base_dir = "";
     st.stores = .empty;
@@ -2027,6 +2044,9 @@ test "abi: host recallRows and recallEmpty roundtrip through mlx_serve_mlx_api (
         st.failures.deinit(gpa);
         if (st.base_dir.len > 0) gpa.free(st.base_dir);
         st.enabled = prev_enabled;
+        st.shared = prev_shared;
+        st.read_only = prev_read_only;
+        st.cap_bytes = prev_cap_bytes;
         st.io = prev_io;
         st.base_dir = prev_base;
         st.stores = prev_stores;
@@ -2053,13 +2073,13 @@ test "abi: host recallRows and recallEmpty roundtrip through mlx_serve_mlx_api (
         try testing.expectEqual(@as(usize, 0), emptied.rows.len);
     }
 
-    // 2. Enabled through configure() (wires recall_io, base_dir, enabled), with one opened record.
+    // 2. Enabled through applyFlags() (wires recall_io, base_dir, enabled without touching engine globals), with one opened record.
     const flags: host.Flags = .{
         .recall = true,
         .recall_dir = d0,
         .recall_io = std.testing.io,
     };
-    host.api().configure(&flags);
+    applyFlags(&flags);
 
     const digest: [32]u8 = @splat(0x42);
     const s = storeForIdentity(digest, 100_000) orelse return error.TestStoreOpen;
