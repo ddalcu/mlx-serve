@@ -517,7 +517,7 @@ const Release = struct {
 
     /// The release with its dense trunk.
     fn open(a: std.mem.Allocator, pack_dir: []const u8) !Release {
-        return openWith(a, pack_dir, false, "");
+        return openWith(a, pack_dir, false);
     }
 
     /// `open`'s load, held for every test that asks for it (`test_loads.hold`), its slots as a fresh load's.
@@ -533,7 +533,7 @@ const Release = struct {
             dir: []const u8,
             q8: bool,
             pub fn open(o: @This(), r: *Release, a: std.mem.Allocator) !void {
-                r.* = try openWith(a, o.dir, o.q8, "");
+                r.* = try openWith(a, o.dir, o.q8);
             }
         };
         const r = try test_loads.hold(Release, &.{ pack_dir, if (q8) "q8" else "dense" }, Opener{ .dir = pack_dir, .q8 = q8 });
@@ -541,8 +541,8 @@ const Release = struct {
         return r;
     }
 
-    /// The release, its trunk at 8 bits when `q8`, loaded under the host's load settings `settings`.
-    fn openWith(a: std.mem.Allocator, pack_dir: []const u8, q8: bool, settings: []const u8) !Release {
+    /// The release, its trunk at 8 bits when `q8`.
+    fn openWith(a: std.mem.Allocator, pack_dir: []const u8, q8: bool) !Release {
         const ov = trunkQ8(q8);
         defer ov.restore();
         const FsPackDir = @import("../../sdk/util/pack_dir.zig").FsPackDir;
@@ -558,7 +558,7 @@ const Release = struct {
         if (!t.parse(&pd, .of(cfg_json), .{}, null, false, &r.parsed).isOk()) return error.ParseRefused;
         const src = r.weights.source();
         var why: abi.Verdict = .{};
-        const mp = t.load(&.{ .model_dir = .of(pack_dir), .dir = &pd, .parsed = &r.parsed, .stream = .{ .ctx = r.s.ctx }, .weights = &src, .settings_json = .of(settings) }, &why) orelse return error.LoadRefused;
+        const mp = t.load(&.{ .model_dir = .of(pack_dir), .dir = &pd, .parsed = &r.parsed, .stream = .{ .ctx = r.s.ctx }, .weights = &src }, &why) orelse return error.LoadRefused;
         r.m = @ptrCast(@alignCast(mp));
         return r;
     }
@@ -4722,60 +4722,6 @@ fn releaseMainDiffers(comptime path: @EnumLiteral()) !usize {
     return differ;
 }
 
-/// On the release, a 3,300-token prompt's last-row logits from a load with `PF_INT8` at `level` under the host's load
-/// settings `settings`, on slot `slot`.
-fn releaseLogitsI8(a: std.mem.Allocator, pack_dir: []const u8, level: [*:0]const u8, settings: []const u8, slot: u32) ![]f32 {
-    const env = @import("../../env.zig");
-    const ov = env.override(.MLX_SERVE_INKLING2_PF_INT8, level);
-    defer ov.restore();
-    test_loads.drop();
-    var rel = try Release.openWith(a, pack_dir, false, settings);
-    defer rel.close();
-    const snippet = [_]u32{ 1719, 220, 46389, 7, 77, 8, 25, 198, 149862, 150003, 149934, 196982, 220, 17, 25, 198, 149860, 149862, 150583, 149934, 198, 149862, 150583, 220, 46389, 7, 77, 196973, 220, 16, 8, 196986, 220, 46389, 7, 77, 196973, 220, 17, 8, 68019, 1719, 150935, 888, 7, 77, 8, 25, 198 };
-    const n: u32 = 3300;
-    const ids = try a.alloc(u32, n);
-    for (ids, 0..) |*x, i| x.* = snippet[i % snippet.len];
-    var cache = try test_cache.TestCache.init(std.heap.c_allocator, rel.parsed.shell.num_hidden_layers);
-    defer cache.deinit();
-    var h = [_]abi.Handle{cache.handle()};
-    var out: abi.ForwardOut = .{};
-    try testing.expect(plugin.table.forward(rel.m, &.{ .mode = .prefill, .logits = .last_row, .rows = n, .tokens = .of(ids), .slots = .of(&[_]u32{slot}), .positions = .of(&[_]u32{0}), .caches = .of(&h), .cache_ops = &test_cache.ops }, &out).isOk());
-    return conformance.consumeF32(a, out.logits);
-}
-
-/// Max |dlogit|, KL from `base` and both rows' top tokens.
-fn logitDistance(base: []const f32, got: []const f32) struct { most: f64, kl: f64, top: [2]u32 } {
-    var most: f64 = 0;
-    var mx_b: f64 = base[0];
-    var mx_g: f64 = got[0];
-    for (base, got) |x, y| {
-        most = @max(most, @abs(@as(f64, x) - y));
-        mx_b = @max(mx_b, x);
-        mx_g = @max(mx_g, y);
-    }
-    var zb: f64 = 0;
-    var zg: f64 = 0;
-    for (base, got) |x, y| {
-        zb += @exp(@as(f64, x) - mx_b);
-        zg += @exp(@as(f64, y) - mx_g);
-    }
-    var kl: f64 = 0;
-    for (base, got) |x, y| {
-        const lp = @as(f64, x) - mx_b - @log(zb);
-        const lq = @as(f64, y) - mx_g - @log(zg);
-        kl += @exp(lp) * (lp - lq);
-    }
-    return .{ .most = most, .kl = kl, .top = .{ argmaxOf(base), argmaxOf(got) } };
-}
-
-fn bitsDiffer(x: []const f32, y: []const f32) usize {
-    var differ: usize = 0;
-    for (x, y) |p, q| {
-        if (@as(u32, @bitCast(p)) != @as(u32, @bitCast(q))) differ += 1;
-    }
-    return differ;
-}
-
 /// Distances of a read's outputs `got` from the float64 read `want`: l2 and max.
 fn distances(got: []const f32, want: []const f64) [2]f64 {
     var l2: f64 = 0;
@@ -5143,62 +5089,6 @@ test "inkling2 release: TRUNK_Q8 serves the bytes tests/convert_inkling2.py --bi
     }
     std.debug.print("inkling2 release: TRUNK_Q8, {d} of {d} tensors differ from tests/convert_inkling2.py --bits 8\n", .{ off, named.items.len * 3 });
     try testing.expectEqual(@as(usize, 0), off);
-}
-
-// Bar: on the release (`INKLING2_RELEASE`) on an M5, PF_INT8=1's fused quantize (the producers' twins) serves the
-// unfused level-1 path's logits bit for bit on a prompt's rows, and engages only where it is on.
-test "inkling2 release: PF_INT8=1's fused quantize serves the unfused path's logits bit for bit" {
-    const env = @import("../../env.zig");
-    const pf_int8 = @import("pf_int8.zig");
-    const pack_dir = std.mem.span(env.get(.INKLING2_RELEASE) orelse return error.SkipZigTest);
-    if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
-    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    kernels.resetEngaged(.pf_int8_fused_rq);
-    pf_int8.fused_off = true;
-    const plain = blk: {
-        defer pf_int8.fused_off = false;
-        break :blk try releaseLogitsI8(a, pack_dir, "1", "", 55);
-    };
-    try testing.expect(!kernels.wasEngaged(.pf_int8_fused_rq));
-    const fused = try releaseLogitsI8(a, pack_dir, "1", "", 56);
-    try testing.expect(kernels.wasEngaged(.pf_int8_fused_rq));
-    std.debug.print("inkling2 release: PF_INT8=1 fused vs unfused quantize: logits differ at {d} of {d}\n", .{ bitsDiffer(plain, fused), plain.len });
-    try testing.expectEqual(@as(usize, 0), bitsDiffer(plain, fused));
-}
-
-// Bar: on the release (`INKLING2_RELEASE`), PF_INT8=0 serves a prompt's logits bit for bit before and after loads at
-// levels 1 and 2 (nothing an int8 level loads or latches reaches level 0); on an M5 level 1 engages the trunk only and
-// level 2 the trunk and the experts; a level-2 load the host declined (`"accel":false`) builds nothing and serves level
-// 0's bits. Each level's distance from level 0 prints.
-test "inkling2 release: PF_INT8=0 serves the same logits around level 1 and 2 loads, and a declined load serves level 0" {
-    const env = @import("../../env.zig");
-    const pack_dir = std.mem.span(env.get(.INKLING2_RELEASE) orelse return error.SkipZigTest);
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const nax = @import("../../mlx/device.zig").naxAvailable();
-    kernels.resetEngaged(.pf_int8_trunk);
-    kernels.resetEngaged(.pf_int8_experts);
-    const before = try releaseLogitsI8(a, pack_dir, "0", "", 50);
-    try testing.expect(!kernels.wasEngaged(.pf_int8_trunk) and !kernels.wasEngaged(.pf_int8_experts));
-    const one = try releaseLogitsI8(a, pack_dir, "1", "", 51);
-    try testing.expectEqual(nax, kernels.wasEngaged(.pf_int8_trunk));
-    try testing.expect(!kernels.wasEngaged(.pf_int8_experts));
-    const two = try releaseLogitsI8(a, pack_dir, "2", "", 52);
-    try testing.expectEqual(nax, kernels.wasEngaged(.pf_int8_experts));
-    kernels.resetEngaged(.pf_int8_trunk);
-    kernels.resetEngaged(.pf_int8_experts);
-    const declined = try releaseLogitsI8(a, pack_dir, "2", "{\"accel\":false}", 53);
-    try testing.expect(!kernels.wasEngaged(.pf_int8_trunk) and !kernels.wasEngaged(.pf_int8_experts));
-    const after = try releaseLogitsI8(a, pack_dir, "0", "", 54);
-    const d1 = logitDistance(before, one);
-    const d2 = logitDistance(before, two);
-    std.debug.print("inkling2 release: PF_INT8=0 logits differ at {d} of {d} around level 1 and 2 loads, {d} under a declined level 2; vs level 0: level 1 max |dlogit| {d:.4}, KL {d:.6}, top {d} / {d}; level 2 max |dlogit| {d:.4}, KL {d:.6}, top {d} / {d}\n", .{ bitsDiffer(before, after), before.len, bitsDiffer(before, declined), d1.most, d1.kl, d1.top[0], d1.top[1], d2.most, d2.kl, d2.top[0], d2.top[1] });
-    try testing.expectEqual(@as(usize, 0), bitsDiffer(before, after));
-    try testing.expectEqual(@as(usize, 0), bitsDiffer(before, declined));
 }
 
 // Bar: a prompt forwarded with the engine's eval points (every 2 visits) as async evals (as served) serves the rows

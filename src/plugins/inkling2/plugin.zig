@@ -17,7 +17,6 @@ const run_mod = @import("../../sdk/bases/run.zig");
 const loader = @import("../llama/load.zig");
 const layers = @import("layers.zig");
 const kernels = @import("kernels.zig");
-const pf_int8 = @import("pf_int8.zig");
 const vision = @import("vision.zig");
 const media = @import("media.zig");
 const draft = @import("draft.zig");
@@ -500,7 +499,7 @@ pub const table = abi.ModelTable{
     .unload = &unload,
     .forward = &forward,
     .cache = &.{ .layout = config.layout },
-    .weights = &.{ .resident_bytes = &residentBytes },
+    .weights = &.{},
     .media = &.{ .tower = &media.tower, .prepare = &media.prepare },
     .spec = &.{ .native_drafter = &.{ .step = &draftStep, .verify = &draftVerify, .finish = &draftFinish, .active = &draftActive, .verify_group = &draftVerifyGroup, .finish_group = &draftFinishGroup, .group_width = &draftGroupWidth, .step_group = &draftStepGroup } },
     .ready = &loadReady,
@@ -1523,12 +1522,6 @@ fn msSince(t0: i64) f32 {
     return @as(f32, @floatFromInt(nowUs() - t0)) / 1000;
 }
 
-/// The pack's shards, plus `PF_INT8`'s int8 weights unless the host declined them (`pf_int8.billBytes`).
-fn residentBytes(p: *const abi.Parsed, _: abi.Str, settings_json: abi.Str, shards: u64, out: *u64) callconv(.c) abi.Verdict {
-    out.* = shards + pf_int8.billBytes(config.of(p), settings_json.slice());
-    return .ok;
-}
-
 /// The engine's default arithmetic over the shell and the layout, plus the drafter's context (`draftStatePerToken`).
 fn bill(p: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
     out.* = .{ .state_per_token = config.draftStatePerToken(p) };
@@ -2090,9 +2083,6 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     var dir_buf: [512]u8 = undefined;
     q8_tensors = 0;
     for (m.layers, 0..) |*L, i| L.* = try loadLayer(.{ .r = &r, .o = &m.owned, .layer = @intCast(i), .release = release, .oq = oq, .q8 = q8 }, c, @intCast(i));
-    const pf = pf_int8.loadPlan(r.s, ctx.settings_json.slice());
-    try pf_int8.trunkLoad(&m.owned, r.s, c, m.layers, pf);
-    if (pf.experts) try @import("experts_i8.zig").loadCopies(&m.owned, r.s, c, m.layers, pf.level);
 
     const at: At = .{ .r = &r, .o = &m.owned, .release = release, .oq = oq, .q8 = q8 };
     const hidden: c_int = @intCast(c.hidden_size);

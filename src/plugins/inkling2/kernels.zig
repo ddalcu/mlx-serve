@@ -19,8 +19,6 @@ const mxfp8 = @import("../../sdk/blocks/qmm/mxfp8_qmv.zig");
 const log = @import("../../sdk/util/log.zig");
 const rel = @import("../inkling/attention.zig");
 const layers = @import("layers.zig");
-const experts_i8 = @import("experts_i8.zig");
-const pf_int8 = @import("pf_int8.zig");
 const MoeBank = @import("../../sdk/bases/blocks/moe.zig").Bank;
 
 const optIn = @import("config.zig").optIn;
@@ -101,9 +99,7 @@ pub const lanes_header = "template <typename T> struct msv_ink2_el { typedef hal
 const bank_rows: c_int = 1;
 const bank_groups: c_int = 8;
 
-pub const pre_ins = &[_][*:0]const u8{ "HIN", "BLK", "QY", "NW0", "NW1", "NW2", "BANK", "BPART", "MQ", "PR" };
-pub const pre_outs = &[_][*:0]const u8{ "X", "NORMED", "A", "MSGO", "BOTH" };
-pub var pre_kernel: Kernel = .{ .name = "msv_inkling2_pre", .ins = pre_ins, .outs = pre_outs, .source = kernelSource("plugins/inkling2/kernels/pre.metal") };
+pub var pre_kernel: Kernel = .{ .name = "msv_inkling2_pre", .ins = &.{ "HIN", "BLK", "QY", "NW0", "NW1", "NW2", "BANK", "BPART", "MQ", "PR" }, .outs = &.{ "X", "NORMED", "A", "MSGO", "BOTH" }, .source = kernelSource("plugins/inkling2/kernels/pre.metal") };
 pub const prep_ins = &[_][*:0]const u8{ "QP", "GP", "RP", "KP", "VP", "KDY", "VDY", "ST", "KW", "VW", "QS", "RS", "RJ", "PR", "PARENT" };
 pub const prep_outs = &[_][*:0]const u8{ "Q", "GATE", "K", "V", "BIAS", "REL" };
 pub var prep_kernel: Kernel = .{ .name = "msv_inkling2_prep", .ins = prep_ins, .outs = prep_outs, .source = kernelSource("plugins/inkling2/kernels/prep_step.metal") };
@@ -112,15 +108,14 @@ pub var prep_kernel: Kernel = .{ .name = "msv_inkling2_prep", .ins = prep_ins, .
 pub var prep_strided_kernel: Kernel = .{ .name = "msv_inkling2_prep_strided", .ins = prep_ins, .outs = prep_outs, .source = kernelSource("plugins/inkling2/kernels/prep.metal"), .contiguous = false };
 pub var oproj_kernel: Kernel = .{ .name = "msv_inkling2_oproj", .ins = &.{ "ATT", "GATE", "WQ", "WS", "WB" }, .outs = &.{"Y"}, .source = kernelSource("plugins/inkling2/kernels/oproj.metal"), .header = bank_header };
 pub var gated_kernel: Kernel = .{ .name = "msv_inkling2_gated", .ins = &.{ "ATT", "GATE" }, .outs = &.{"OUT"}, .source = kernelSource("plugins/inkling2/kernels/gated.metal") };
-pub const mid_ins = &[_][*:0]const u8{ "OP", "ST", "AW", "HIN", "NORMED", "BLK", "QY", "PN", "MSG3", "PR", "PARENT" };
-pub var mid_kernel: Kernel = .{ .name = "msv_inkling2_mid", .ins = mid_ins, .outs = &.{ "RES", "X", "X32", "M", "BOTH" }, .source = kernelSource("plugins/inkling2/kernels/mid.metal") };
+pub var mid_kernel: Kernel = .{ .name = "msv_inkling2_mid", .ins = &.{ "OP", "ST", "AW", "HIN", "NORMED", "BLK", "QY", "PN", "MSG3", "PR", "PARENT" }, .outs = &.{ "RES", "X", "X32", "M", "BOTH" }, .source = kernelSource("plugins/inkling2/kernels/mid.metal") };
 pub var gate_kernel: Kernel = .{ .name = "msv_inkling2_gate", .ins = &.{ "A", "MS", "ST", "F", "G" }, .outs = &.{"Y"}, .source = kernelSource("plugins/inkling2/kernels/gate.metal") };
 /// A prompt chunk's message gates on the matrix units (`gateAt` past `packed_rows`).
 pub var gate_mm_kernel: Kernel = .{ .name = "msv_inkling2_gate_mm", .ins = &.{ "A", "MS", "ST", "F", "G" }, .outs = &.{"Y"}, .source = kernelSource("plugins/inkling2/kernels/gate_mm.metal"), .header = "#include <metal_simdgroup_matrix>\n" };
 pub var norm_kernel: Kernel = .{ .name = "msv_inkling2_norm", .ins = norm_ins, .outs = norm_outs, .source = kernelSource("plugins/inkling2/kernels/norm_step.metal") };
 /// `norm_kernel` over a prompt's rows one threadgroup a row (`streamRow`).
 pub var norm_row_kernel: Kernel = .{ .name = "msv_inkling2_norm_row", .ins = norm_ins, .outs = norm_outs, .source = kernelSource("plugins/inkling2/kernels/norm.metal") };
-pub const norm_ins = &[_][*:0]const u8{ "Y", "NW0", "NW1", "NW2", "RT", "PR" };
+const norm_ins = &[_][*:0]const u8{ "Y", "NW0", "NW1", "NW2", "RT", "PR" };
 const norm_outs = &[_][*:0]const u8{ "X", "SCORES" };
 pub var topk_kernel: Kernel = .{ .name = "msv_inkling2_topk", .ins = &.{ "SC", "RB", "PR" }, .outs = &.{ "IDX", "WTS" }, .source = kernelSource("plugins/inkling2/kernels/topk.metal") };
 pub var topk_group_kernel: Kernel = .{ .name = "msv_inkling2_topk_group", .ins = &.{ "SC", "RB", "PR" }, .outs = &.{ "IDX", "WTS", "TEXP", "TCNT", "TPICK" }, .source = kernelSource("plugins/inkling2/kernels/topk_group.metal") };
@@ -265,7 +260,7 @@ pub fn launchGrid(g: *Graph, k: *Kernel, inputs: []const Array, comptime n: usiz
 }
 
 /// Every plugin kernel, by name, for a pipeline record's replay.
-const all_kernels = [_]*Kernel{ &pre_kernel, &prep_kernel, &prep_strided_kernel, &oproj_kernel, &gated_kernel, &mid_kernel, &gate_kernel, &gate_mm_kernel, &norm_kernel, &norm_row_kernel, &topk_kernel, &topk_group_kernel, &act_kernel, &ups_kernel, &downs_kernel, &group_kernel, &ups_grp_kernel, &downs_grp_kernel, &relattn_kernel, &tile_scan_kernel, &moe_wide_kernel, &router_kernel, &relattn_nax_kernel, &relsplit_nax_kernel, &relsplit_lanes_kernel, &relsplit_kernel, &relcomb_kernel, &markov_rnn_kernel, &markov_fold_kernel, &markov_fold_q8_kernel, &markov_step_rnn_kernel, &markov_fold_q8_row_kernel, &markov_pick_kernel, &markov_fold_batch_kernel, &markov_pick_batch_kernel, &markov_pick_sample_kernel, &markov_pick_rnn_kernel, &relslots_kernel, &relmask_kernel, &sum_kernel, &few_tail_kernel, &state_kernel, &sample_mass_kernel, &sample_search_kernel, &sample_draw_kernel, &accept_tree_kernel, &@import("dflash2.zig").dflash_attn_kernel, &experts_i8.gate_up_kernel, &experts_i8.down_kernel, &experts_i8.mid_kernel, &experts_i8.norm_kernel, &pf_int8.pre_kernel, &pf_int8.norm_kernel, &pf_int8.gated_kernel };
+const all_kernels = [_]*Kernel{ &pre_kernel, &prep_kernel, &prep_strided_kernel, &oproj_kernel, &gated_kernel, &mid_kernel, &gate_kernel, &gate_mm_kernel, &norm_kernel, &norm_row_kernel, &topk_kernel, &topk_group_kernel, &act_kernel, &ups_kernel, &downs_kernel, &group_kernel, &ups_grp_kernel, &downs_grp_kernel, &relattn_kernel, &tile_scan_kernel, &moe_wide_kernel, &router_kernel, &relattn_nax_kernel, &relsplit_nax_kernel, &relsplit_lanes_kernel, &relsplit_kernel, &relcomb_kernel, &markov_rnn_kernel, &markov_fold_kernel, &markov_fold_q8_kernel, &markov_step_rnn_kernel, &markov_fold_q8_row_kernel, &markov_pick_kernel, &markov_fold_batch_kernel, &markov_pick_batch_kernel, &markov_pick_sample_kernel, &markov_pick_rnn_kernel, &relslots_kernel, &relmask_kernel, &sum_kernel, &few_tail_kernel, &state_kernel, &sample_mass_kernel, &sample_search_kernel, &sample_draw_kernel, &accept_tree_kernel, &@import("dflash2.zig").dflash_attn_kernel };
 
 /// The plugin's kernel pipelines (`MLX_SERVE_INKLING2_PIPELINES_AT_LOAD`): MLX builds one for each kernel, template
 /// arguments and input and output dtypes at its first launch. At load the build's record is replayed on zero inputs of
@@ -647,12 +642,10 @@ pub fn runs(g: *const Graph, L: *const Layer, cfg: *const Config, h: Array) bool
 
 /// A later loop pass's inputs to `pre.metal`: the last pass's bank and normed output, the layer's message queries
 /// and its gates' dtype.
-pub const Messaged = struct { bank: Array, partial: Array, query: Array, gt: Dtype };
+const Messaged = struct { bank: Array, partial: Array, query: Array, gt: Dtype };
 
-/// `pre.metal` on the stream `h` `[1, S, D]`: its outputs in order. With `rq` (`PF_INT8`, a prompt's first pass), its
-/// twin `pf_int8.pre_kernel` also writes the inputs X rotated and quantized as w8a8's GEMM reads them, into `rq`:
-/// `[inputs, S, D]` int8 and `[inputs, S]` f32 (left as they are where the twin does not run).
-pub fn streams(g: *Graph, cfg: *const Config, consts: ?*const layers.Consts, h: Array, blocks: ?Array, query: Array, nw: [3]Array, inputs: c_int, msg: ?Messaged, rq: ?*[2]Array) ![5]Array {
+/// `pre.metal` on the stream `h` `[1, S, D]`: its outputs in order.
+fn streams(g: *Graph, cfg: *const Config, consts: ?*const layers.Consts, h: Array, blocks: ?Array, query: Array, nw: [3]Array, inputs: c_int, msg: ?Messaged) ![5]Array {
     const d: c_int = @intCast(cfg.hidden_size);
     const s = ops.shape(h)[1];
     const dt = ops.dtype(h);
@@ -664,34 +657,19 @@ pub fn streams(g: *Graph, cfg: *const Config, consts: ?*const layers.Consts, h: 
         const tg = streamGroup(cfg.hidden_size) orelse return error.ThreadLimit;
         // Wide forwards launch one TG per row so BLK/BANK/HIN/QY/MQ are read once per row instead of D/TG times.
         const one_tg = s >= 64 and @divExact(d, tg) <= 4;
-        const ins = [_]Array{ h, blocks orelse h, if (q > 0) query else h, nw[0], nw[1], nw[2], m.bank, m.partial, m.query, eps };
-        const outs = [5]Out{
+        return launchGrid(g, &pre_kernel, &.{ h, blocks orelse h, if (q > 0) query else h, nw[0], nw[1], nw[2], m.bank, m.partial, m.query, eps }, 5, .{
             if (on) unused else .{ .shape = &.{ inputs, s, d }, .dtype = dt },
             .{ .shape = &.{ 1, s, d }, .dtype = .float32 },
             if (on) .{ .shape = &.{ 3, s, d }, .dtype = .float32 } else unused,
             if (on) .{ .shape = &.{ 4, s, d }, .dtype = .float32 } else unused,
             if (on) .{ .shape = &.{ 3, s, 2 * d }, .dtype = m.gt } else unused,
-        };
-        const targs: TArgs = &.{
+        }, .{ if (one_tg) tg else d, s, 1 }, .{ tg, 1, 1 }, &.{
             .{ "T", .{ .dtype = dt } },                                    .{ "GT", .{ .dtype = m.gt } },
             .{ "TG", .{ .int = tg } },                                     .{ "D", .{ .int = d } },
             .{ "Q", .{ .int = q } },                                       .{ "J", .{ .int = inputs } },
             .{ "NB", .{ .int = if (blocks) |b| ops.shape(b)[2] else 0 } }, .{ "MSG", .{ .int = @intFromBool(on) } },
             .{ "NBK", .{ .int = if (on) ops.shape(m.bank)[2] else 0 } },   .{ "ONE_TG", .{ .int = @intFromBool(one_tg) } },
-        };
-        if (rq) |dst| if (!on and one_tg and !pf_int8.twin_refused) twin: {
-            const o = launchGrid(g, &pf_int8.pre_kernel, &(ins ++ [_]Array{try pf_int8.signs(g, d, dt)}), 7, outs ++ [2]Out{
-                .{ .shape = &.{ inputs, s, d }, .dtype = .int8 },
-                .{ .shape = &.{ inputs, s }, .dtype = .float32 },
-            }, .{ tg, s, 1 }, .{ tg, 1, 1 }, targs) catch |e| if (e == error.ThreadLimit) {
-                pf_int8.twin_refused = true;
-                break :twin;
-            } else return e;
-            dst.* = .{ o[5], o[6] };
-            engaged(.pf_int8_fused_rq);
-            return o[0..5].*;
-        };
-        return launchGrid(g, &pre_kernel, &ins, 5, outs, .{ if (one_tg) tg else d, s, 1 }, .{ tg, 1, 1 }, targs) catch |e| if (e == error.ThreadLimit and narrow(cfg.hidden_size)) continue else return e;
+        }) catch |e| if (e == error.ThreadLimit and narrow(cfg.hidden_size)) continue else return e;
     }
 }
 
@@ -815,26 +793,18 @@ pub fn pre(g: *Graph, L: *const Layer, w: *const Body, h: Array, blocks: ?Array,
 pub fn preAt(g: *Graph, load: Load, L: *const Layer, w: *const Body, h: Array, blocks: ?Array, bank: ?[2]Array) !Fore {
     const cfg = &w.cfg;
     const dt = ops.dtype(h);
-    const s = ops.shape(h)[1];
     var x: Array = undefined;
     var normed: Array = undefined;
     var messages: ?Array = null;
-    // PF_INT8: the inputs' producer also writes them rotated and quantized for the int8 projections.
-    var rq: [2]Array = .{ .{}, .{} };
     if (bank) |bk| {
         const gates = &(L.gates orelse return error.Inkling2NoMessageGate);
-        const o = try streams(g, cfg, &w.consts, h, blocks, L.attn_query, L.in_norm, 3, .{ .bank = bk[0], .partial = bk[1], .query = L.message_query, .gt = ops.dtype(gates.down) }, null);
+        const o = try streams(g, cfg, &w.consts, h, blocks, L.attn_query, L.in_norm, 3, .{ .bank = bk[0], .partial = bk[1], .query = L.message_query, .gt = ops.dtype(gates.down) });
         const st = try gateDowns(g, o[4], gates, 0, 3);
-        const mixed = try gateAt(g, load, gates, o[2], o[3], st, 0, 3);
-        if (if (pf_int8.takesQkv(g, load, L, s, 3, dt)) try pf_int8.normRows(g, load, cfg, &w.consts, mixed, L.in_norm, dt) else null) |twin| {
-            x = twin[0];
-            rq = .{ twin[1], twin[2] };
-        } else x = (try normWithConsts(g, load, cfg, &w.consts, mixed, L.in_norm, 3, dt, null))[0];
+        x = (try normWithConsts(g, load, cfg, &w.consts, try gateAt(g, load, gates, o[2], o[3], st, 0, 3), L.in_norm, 3, dt, null))[0];
         normed = o[1];
         messages = o[3];
     } else {
-        const inputs: c_int = if (L.global) 3 else 1;
-        const o = try streams(g, cfg, &w.consts, h, blocks, L.attn_query, L.in_norm, inputs, null, if (pf_int8.takesQkv(g, load, L, s, inputs, dt)) &rq else null);
+        const o = try streams(g, cfg, &w.consts, h, blocks, L.attn_query, L.in_norm, if (L.global) 3 else 1, null);
         x = o[0];
         normed = o[1];
     }
@@ -842,7 +812,7 @@ pub fn preAt(g: *Graph, load: Load, L: *const Layer, w: *const Body, h: Array, b
     if (ops.shape(x)[0] == 3) for (&qkv, 0..) |*r, i| {
         r.* = try g.sliceAxis(x, 0, @intCast(i), @intCast(i + 1));
     };
-    const ps = (try pf_int8.projections(g, load, L, qkv, if (rq[0].ctx != null) rq else null)) orelse try layers.projections(g, L, qkv);
+    const ps = try layers.projections(g, L, qkv);
     return .{ .proj = ps.proj, .dyn = ps.dyn, .normed = normed, .messages = messages };
 }
 
@@ -850,7 +820,7 @@ pub fn preAt(g: *Graph, load: Load, L: *const Layer, w: *const Body, h: Array, b
 pub fn finalStream(g: *Graph, w: *const Body, h: Array, blocks: ?Array, norm_weight: Array) !?Array {
     if (!mlx.streamIsGpu(g.s) or !enabled() or streamGroup(w.cfg.hidden_size) == null) return null;
     if (!floating(ops.dtype(h)) or !floating(ops.dtype(norm_weight))) return null;
-    return (try streams(g, &w.cfg, &w.consts, h, blocks, w.final_query, @splat(norm_weight), 1, null, null))[0];
+    return (try streams(g, &w.cfg, &w.consts, h, blocks, w.final_query, @splat(norm_weight), 1, null))[0];
 }
 
 /// What the attention read takes: q (clipped; `[1, H, 1, hd]` log-scaled at one row, `[1, S, H, hd]` for more), the
@@ -1968,8 +1938,7 @@ pub fn commitPaths(c: *block.Ctx, cfg: *const Config, opens: []const Open, paths
 
 /// `layers.attend`: appends the visit's k and v, reads under the bias and the `sinks`, gates. An `open` verify reads
 /// the cache's rows with its own behind them and appends nothing.
-/// `raw`: the read is returned without its output gate, which one row's `oGated` folds into the output projection and a
-/// prompt chunk's `pf_int8.gatedRows` into its int8 quantization.
+/// `raw`: one row's read is returned without its output gate, which `oGated` folds into the output projection.
 fn attend(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*const layers.Consts, p: *const Prep, sinks: Array, open: ?*Open, raw: bool) !Array {
     const g = c.g;
     const heads: c_int = @intCast(cfg.num_attention_heads);
@@ -1986,11 +1955,6 @@ fn attend(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*const la
     var view = try layers.appendKv(c, c.cache(), L.global, cfg, p.k, p.v, if (span > 0) band.view(span, hd, offset + s, s).span else 0);
     defer kv.release(c, &view);
     if (s > 1) {
-        // A prompt chunk's ungated read (`raw`, past every split read's rows) is gated in its int8 quantization.
-        if (raw) {
-            const dv = kv.dense(view);
-            return relativeWith(g, L, cfg, p.q, p.rel, sinks, dv.k, dv.v, offset, false, null);
-        }
         if (try splitReadNaxImpl(g, L, cfg, consts, p.q, p.rel, sinks, .{ .quant = &.{view} }, null, &.{offset}, p.gate, s, null)) |o| return o;
         const dv = kv.dense(view);
         return readRows(g, L, cfg, p, sinks, dv.k, dv.v, offset, s);
@@ -2243,13 +2207,11 @@ fn slotPartsWithConsts(g: *Graph, consts: ?*const layers.Consts, q: Array, ks: [
 /// A visit between its attention and its experts: the MLP's input, the router's logits `[S, E]` f32, the f32 residual
 /// the MLP's output joins, the block stack when the layer opened a block, and the output projection (the attention
 /// conv's newest inputs).
-/// `xq`, `xs`: the MLP input's int8 copy in 128-groups (`PF_INT8` level 2, a prompt chunk); null otherwise.
-pub const Middle = struct { x: Array, scores: Array, residual: Array, blocks: ?Array, op: Array, xq: Array = .{}, xs: Array = .{} };
+pub const Middle = struct { x: Array, scores: Array, residual: Array, blocks: ?Array, op: Array };
 
 /// `layers.mid`: `attn` are the gated attention rows, `h` the visit's input stream, `normed` its unweighted norm,
 /// `messages` `[4, S, D]` on a later loop pass.
-/// `out_gate`: the output gate of a read `attend` left ungated, applied inside the output projection (one row) or the
-/// int8 path's quantization (a prompt chunk).
+/// `out_gate`: the output gate of a read `attend` left ungated (one row), applied inside the output projection.
 pub fn mid(g: *Graph, L: *const Layer, w: *const Body, attn: Array, out_gate: ?Array, h: Array, normed: Array, blocks: ?Array, st: Array, messages: ?Array) !Middle {
     return midWith(g, L, w, attn, out_gate, h, normed, blocks, st, messages, null);
 }
@@ -2264,7 +2226,7 @@ pub fn midAt(g: *Graph, load: Load, L: *const Layer, w: *const Body, attn: Array
     const d: c_int = @intCast(cfg.hidden_size);
     const s = ops.shape(h)[1];
     const kt: c_int = @intCast(cfg.sconv_kernel);
-    const op = if (out_gate) |gt| (if (s == 1) try oGated(g, &L.o, attn, gt) else (try pf_int8.gatedRows(g, load, L, attn, gt)) orelse try oRows(g, load, L, try gated(g, attn, gt, s))) else try oRows(g, load, L, attn);
+    const op = if (out_gate) |gt| try oGated(g, &L.o, attn, gt) else try layers.projectRows(g, &L.o, attn);
     const dt = ops.dtype(attn);
     if (!floating(ops.dtype(op))) return error.Inkling2StepDtype;
     const gates: ?*const layers.Gates = if (messages != null) &(L.gates orelse return error.Inkling2NoMessageGate) else null;
@@ -2273,15 +2235,16 @@ pub fn midAt(g: *Graph, load: Load, L: *const Layer, w: *const Body, attn: Array
     const pr = if (w.consts.mid_pr.ctx != null) w.consts.mid_pr else try g.fromSlice(f32, &.{ 1.0 / @sqrt(@as(f32, @floatFromInt(kt + 1))), cfg.rms_norm_eps }, &.{2});
     const par = parent orelse (if (w.consts.zero_i32.ctx != null) w.consts.zero_i32 else try g.zeros(&.{1}, .int32));
     const on = gates != null;
-    // PF_INT8 level 2: the MLP input's producer also writes its int8 copy (`experts_i8.mid_kernel`, `normRows`).
-    const i8_in = experts_i8.takes(load, s, L, dt);
-    var xq: Array = .{};
-    var xsc: Array = .{};
     const o = while (true) {
         const tg = streamGroup(cfg.hidden_size) orelse return error.ThreadLimit;
         const one_tg = s >= 64 and @divExact(d, tg) <= 4;
-        const ins = [_]Array{ op, st, L.attn_conv, h, normed, blocks orelse h, L.mlp_query, L.post_norm, msg3, pr, par };
-        const targs: TArgs = &.{
+        break launchGrid(g, &mid_kernel, &.{ op, st, L.attn_conv, h, normed, blocks orelse h, L.mlp_query, L.post_norm, msg3, pr, par }, 5, .{
+            .{ .shape = &.{ 1, s, d }, .dtype = .float32 },
+            if (on) unused else .{ .shape = &.{ 1, s, d }, .dtype = dt },
+            if (on) unused else .{ .shape = &.{ 1, s, d }, .dtype = .float32 },
+            if (on) .{ .shape = &.{ 1, s, d }, .dtype = .float32 } else unused,
+            if (on) .{ .shape = &.{ 1, s, 2 * d }, .dtype = gt } else unused,
+        }, .{ if (one_tg) tg else d, s, 1 }, .{ tg, 1, 1 }, &.{
             .{ "T", .{ .dtype = ops.dtype(op) } },                         .{ "XT", .{ .dtype = dt } },
             .{ "WT", .{ .dtype = ops.dtype(L.attn_conv) } },               .{ "GT", .{ .dtype = gt } },
             .{ "TG", .{ .int = tg } },                                     .{ "D", .{ .int = d } },
@@ -2289,31 +2252,7 @@ pub fn midAt(g: *Graph, load: Load, L: *const Layer, w: *const Body, attn: Array
             .{ "NB", .{ .int = if (blocks) |b| ops.shape(b)[2] else 0 } }, .{ "BOUND", .{ .int = @intFromBool(L.boundary) } },
             .{ "MSG", .{ .int = @intFromBool(on) } },                      .{ "TREE", .{ .int = @intFromBool(parent != null) } },
             .{ "ONE_TG", .{ .int = @intFromBool(one_tg) } },
-        };
-        if (i8_in and !on and one_tg and !experts_i8.twin_refused) twin: {
-            const q = launchGrid(g, &experts_i8.mid_kernel, &ins, 7, .{
-                .{ .shape = &.{ 1, s, d }, .dtype = .float32 },
-                .{ .shape = &.{ 1, s, d }, .dtype = dt },
-                .{ .shape = &.{ 1, s, d }, .dtype = .float32 },
-                unused,
-                unused,
-                .{ .shape = &.{ s, d }, .dtype = .int8 },
-                .{ .shape = &.{ s, @divExact(d, experts_i8.gu_group) }, .dtype = .float32 },
-            }, .{ tg, s, 1 }, .{ tg, 1, 1 }, targs) catch |e| if (e == error.ThreadLimit) {
-                experts_i8.twin_refused = true;
-                break :twin;
-            } else return e;
-            xq = q[5];
-            xsc = q[6];
-            break q[0..5].*;
-        }
-        break launchGrid(g, &mid_kernel, &ins, 5, .{
-            .{ .shape = &.{ 1, s, d }, .dtype = .float32 },
-            if (on) unused else .{ .shape = &.{ 1, s, d }, .dtype = dt },
-            if (on) unused else .{ .shape = &.{ 1, s, d }, .dtype = .float32 },
-            if (on) .{ .shape = &.{ 1, s, d }, .dtype = .float32 } else unused,
-            if (on) .{ .shape = &.{ 1, s, 2 * d }, .dtype = gt } else unused,
-        }, .{ if (one_tg) tg else d, s, 1 }, .{ tg, 1, 1 }, targs) catch |e| if (e == error.ThreadLimit and narrow(cfg.hidden_size)) continue else return e;
+        }) catch |e| if (e == error.ThreadLimit and narrow(cfg.hidden_size)) continue else return e;
     };
     var x = o[1];
     // Wide forwards route through MLX's GEMM; few-row looped visits fuse the scalar router into `norm`.
@@ -2321,30 +2260,16 @@ pub fn midAt(g: *Graph, load: Load, L: *const Layer, w: *const Body, attn: Array
     if (gates) |gs| {
         const state = try gateDowns(g, o[4], gs, 3, 1);
         const wide_router = s > packed_rows;
-        const mixed = try gateAt(g, load, gs, o[3], msg3, state, 3, 1);
-        const eps = if (i8_in) (if (w.consts.eps.ctx != null) w.consts.eps else try g.fromSlice(f32, &.{cfg.rms_norm_eps}, &.{1})) else Array{};
-        if (if (i8_in) try experts_i8.normRows(g, load, cfg, eps, mixed, L.post_norm, dt) else null) |twin| {
-            x = twin[0];
-            xq = twin[1];
-            xsc = twin[2];
-            scores = try g.matmul(try g.astype(x, .float32), try g.transpose(L.router, &.{ 1, 0 }));
-        } else {
-            const xs = try normWithConsts(g, load, cfg, &w.consts, mixed, @splat(L.post_norm), 1, dt, if (wide_router) null else L.router);
-            x = xs[0];
-            scores = if (wide_router) try g.matmul(try g.astype(x, .float32), try g.transpose(L.router, &.{ 1, 0 })) else xs[1];
-        }
+        const xs = try normWithConsts(g, load, cfg, &w.consts, try gateAt(g, load, gs, o[3], msg3, state, 3, 1), @splat(L.post_norm), 1, dt, if (wide_router) null else L.router);
+        x = xs[0];
+        scores = if (wide_router) try g.matmul(try g.astype(x, .float32), try g.transpose(L.router, &.{ 1, 0 })) else xs[1];
     } else scores = if (s > 1 and s <= packed_rows) try routerRows(g, o[2], L.router) else try g.matmul(o[2], try g.transpose(L.router, &.{ 1, 0 }));
     var opened: ?Array = null;
     if (L.boundary) {
         const saved = try g.expandDims(normed, 2);
         opened = if (blocks) |stack| try g.concat(&.{ stack, saved }, 2) else saved;
     }
-    return .{ .x = x, .scores = scores, .residual = o[0], .blocks = opened, .op = op, .xq = xq, .xs = xsc };
-}
-
-/// The output projection of a read's gated rows: the int8 path's where it takes them.
-fn oRows(g: *Graph, load: Load, L: *const Layer, attn: Array) !Array {
-    return (try pf_int8.rows(g, load, L, .o, attn)) orelse try layers.projectRows(g, &L.o, attn);
+    return .{ .x = x, .scores = scores, .residual = o[0], .blocks = opened, .op = op };
 }
 
 /// A visit's output stream and its new conv state.
@@ -2711,14 +2636,12 @@ fn expertsWithConsts(g: *Graph, load: Load, L: *const Layer, cfg: *const Config,
     const pairs = try layers.pairs(g, cfg, m.x, picks[0]);
     const sel = pairs.sel;
     const sorted = pairs.inverse != null;
-    // PF_INT8 level 2: both GEMMs on the int8 copies, the gate_up reading `m.xq` through the row map.
-    const dn_i8: ?Array = if (m.xq.ctx != null) (if (pairs.token) |t| try experts_i8.run(g, L, cfg, m.xq, m.xs, t, sel, caps, dt) else null) else null;
+    // A prompt chunk's gate_up reads each sorted pair's row through its row map (the NAX gather's mapped kernel, the
+    // same tile and bytes), so the pairs' rows are never written out. A verify or batched slots keep MLX's gather and
+    // its bits.
+    const mapped: ?Array = if (rowMapped(load, s, &L.gate_up)) pairs.token else null;
 
-    const act: [1]Array = if (dn_i8 != null) .{.{}} else if (up) |u| .{u[0]} else blk: {
-        // A prompt chunk's gate_up reads each sorted pair's row through its row map (the NAX gather's mapped kernel,
-        // the same tile and bytes), so the pairs' rows are never written out. A verify or batched slots keep MLX's
-        // gather and its bits.
-        const mapped: ?Array = if (rowMapped(load, s, &L.gate_up)) pairs.token else null;
+    const act: [1]Array = if (up) |u| .{u[0]} else blk: {
         if (mapped) |t| if (try gatherMappedAct(g, m.x, t, &L.gate_up, sel, if (L.gate_up_scale.ctx != null) L.gate_up_scale else null, caps)) |act_rows| {
             engaged(.gather_rowmap);
             engaged(.gu_act);
@@ -2746,7 +2669,7 @@ fn expertsWithConsts(g: *Graph, load: Load, L: *const Layer, cfg: *const Config,
         return .{ .h = o[0], .state = o[2] };
     }
     const o = blk: {
-        const dn = dn_i8 orelse try layers.gather(g, act[0], &L.down, sel, sorted);
+        const dn = try layers.gather(g, act[0], &L.down, sel, sorted);
         if (!floating(ops.dtype(dn))) return error.Inkling2StepDtype;
         // Unsorted pairs sit in (row, pick) order already.
         const inverse = pairs.inverse orelse try g.arange(0, @floatFromInt(n), 1, .uint32);
@@ -2787,8 +2710,7 @@ pub fn visit(c: *block.Ctx, L: *const Layer, w: *const Body, h: Array, blocks: ?
     const one = c.rows == 1 and !batch;
     const tree_parent: ?Array = if (open) |o| (if (o.tree) |t| t.parent else null) else null;
     const p = (try prepWithConsts(g, load, L, cfg, &w.consts, &f.proj, f.dyn, st, if (one and L.global) layers.stepTau(cfg, total) else 1.0, if (one) keysSeen(L, cfg, total) else 0, tree_parent)) orelse return null;
-    // One row's output gate rides its output projection; a prompt chunk's rides its int8 quantization (PF_INT8).
-    const fuse = open == null and ((one and oFormat(&L.o, ops.dtype(h)) != null) or (!batch and pf_int8.takesO(g, load, L, c.rows, ops.dtype(h))));
+    const fuse = one and open == null and oFormat(&L.o, ops.dtype(h)) != null;
     const read = if (batch) try attendSlots(c, L, cfg, &w.consts, &p, f.proj[3]) else try attend(c, L, cfg, &w.consts, &p, f.proj[3], open, fuse);
     const m = try midAt(g, load, L, w, read, if (fuse) p.gate else null, h, f.normed, blocks, st, f.messages, tree_parent);
     const t = try expertsWithConsts(g, load, L, cfg, &w.consts, &m, f.proj[4], f.proj[5], st, open);

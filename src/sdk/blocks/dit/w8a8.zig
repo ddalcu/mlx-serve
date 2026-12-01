@@ -448,7 +448,7 @@ var rq_cfg: std.AutoHashMapUnmanaged(RqKey, mlx.mlx_fast_metal_kernel_config) = 
 var gemm_cfg: std.AutoHashMapUnmanaged(GemmKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var engaged_logged = false;
 
-pub fn newKernel(name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, src: [*:0]const u8, header: [*:0]const u8) !mlx.mlx_fast_metal_kernel {
+fn newKernel(name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, src: [*:0]const u8, header: [*:0]const u8) !mlx.mlx_fast_metal_kernel {
     const iv = mlx.mlx_vector_string_new_data(ins.ptr, ins.len);
     defer _ = mlx.mlx_vector_string_free(iv);
     const ov = mlx.mlx_vector_string_new_data(outs.ptr, outs.len);
