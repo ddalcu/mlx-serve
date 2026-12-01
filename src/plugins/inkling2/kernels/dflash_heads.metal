@@ -3,13 +3,14 @@
 // eps PR[0]), both rotated by their row's cos | sin ANG [R, 128] (f32: MLX's own rope over a ones | zeros probe), the
 // rest copied. Row r is lane r / S, place r % S, out [lanes, heads, S, 128] (T): with NQ > 0 the q, k and v heads in
 // OQ, OK and OV; with NQ == 0 every head in OQ. grid (32 NH, R), threadgroup (32, 1, 1): one SIMD group a head row.
+// SEQ is S, the rows a lane holds (a launch names it: MLX gives a kernel no output shapes).
 // The norm and the rotation are kernels/rope/qk_norm_rope.metal's (bit-equal to MLX's rms_single_row and rope).
 constexpr uint HD = 128;
 constexpr uint HALF = HD / 2;
 const uint head = threadgroup_position_in_grid.x;
 const uint row = threadgroup_position_in_grid.y;
 const uint lane = thread_position_in_threadgroup.x;
-const uint S = OQ_shape[2];
+const uint S = uint(SEQ);
 const uint nl = row / S;
 const uint at = row % S;
 const uint base = lane * 4;

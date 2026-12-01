@@ -403,6 +403,7 @@ pub const Drafter = struct {
             .{ "NQ", .{ .int = @intCast(nq) } },
             .{ "NK", .{ .int = @intCast(nk) } },
             .{ "NH", .{ .int = nh } },
+            .{ "SEQ", .{ .int = s } },
         });
         kernels.engaged(.dflash2_heads);
         return o;

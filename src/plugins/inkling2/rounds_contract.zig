@@ -1567,6 +1567,7 @@ const Heads = struct {
         g.int("NQ", self.nq());
         g.int("NK", nk);
         g.int("NH", self.nh());
+        g.int("SEQ", s);
         return g;
     }
 
