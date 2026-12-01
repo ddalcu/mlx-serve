@@ -5199,10 +5199,11 @@ test "inkling2 kernels: a recorded first launch is replayed at load" {
     try testing.expectEqual(@as(usize, 1), again[2]);
 }
 
-// Bar: a prompt's message gates on the matrix units (f32 accumulate, the mix in the epilogue) are the f32 reference's
-// within 1e-5 of its peak, at 96 rows and a ragged 100.
+// Bar: on NAX, a prompt's message gates on the matrix units (f32 accumulate, the mix in the epilogue) are the f32
+// reference's within 1e-5 of its peak, at 96 rows and a ragged 100.
 test "inkling2 kernels: a prompt's message gates on the matrix units are the f32 reference's" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
     const a = testing.allocator;
     const d: c_int = 2304;
     const rank: c_int = 64;
@@ -5323,9 +5324,10 @@ fn promptPathEngaged(l: PromptPath) bool {
 }
 
 // Bar: at a grouped verify's 72 rows and batched decode's 12, a step's load takes main's gate, norm and prep (the tiled
-// gates, the row norm and the strided prep not engaged); the same rows as a prompt chunk engage each (control).
+// gates, the row norm and the strided prep not engaged); on NAX the same rows as a prompt chunk engage each (control).
 test "inkling2 kernels: a verify's or batched slots' rows take main's gate, norm and prep" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
     const a = testing.allocator;
     var s = try Stage.init(a);
     defer s.deinit();
@@ -5429,9 +5431,10 @@ fn batchedStepWide(a: std.mem.Allocator, pack: *conformance.Loaded, caches: []te
 }
 
 // Bar: through the plugin's forward, 12 batched slots and a grouped verify of 6 slots x 6 rows (36) engage neither the
-// strided prep nor the row norm; a 36-row prompt chunk engages both (control).
+// strided prep nor the row norm; on NAX a 36-row prompt chunk engages both (control).
 test "inkling2 proof: batched slots and a grouped verify take main's path" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
     const a = testing.allocator;
     defer resetPromptPaths();
     var s = try Setup.init(a, true);
@@ -5486,6 +5489,49 @@ test "inkling2 proof: batched slots and a grouped verify take main's path" {
     resetPromptPaths();
     a.free(try step(a, &s.pack, &fresh, &long, 0, .last_row));
     try testing.expect(promptPathEngaged(.prep) and promptPathEngaged(.stream_row));
+}
+
+// Bar: with the GPU-family fallback forced (`vqmm_nax_probe_override = false`, the test seam of
+// `MLX_SERVE_DIAG=force-gpu-family-fallback=1`, an M1-M4's view), a 72-row prompt chunk with eval points engages none
+// of the prompt paths (the strided prep, the row norm, the tiled gates, the async eval points, the experts' row map and
+// its gate_up epilogue), and its logits are the bytes of the same chunk with every one of them sent down main's path
+// (`kernels.test_main`).
+test "inkling2 proof: off NAX a prompt takes main's path, byte for byte" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const nax = @import("../../sdk/blocks/linear/verify_qmm_nax.zig");
+    const saved_nax = nax.vqmm_nax_probe_override;
+    defer nax.vqmm_nax_probe_override = saved_nax;
+    nax.vqmm_nax_probe_override = false;
+    defer resetPromptPaths();
+    defer kernels.resetEngaged(.prefill_async);
+    var s = try Setup.init(a, true);
+    defer s.deinit(a);
+    const visits = s.pack.parsed.shell.num_hidden_layers;
+    var long: [72]u32 = undefined;
+    for (&long, 0..) |*t, i| t.* = @intCast((i * 7 + 3) % VOCAB);
+    var rows: [2][]f32 = undefined;
+    var made: usize = 0;
+    defer for (rows[0..made]) |r| a.free(r);
+    const saved = kernels.test_main;
+    defer kernels.test_main = saved;
+    for (0..2) |i| {
+        const main = i == 1;
+        kernels.test_main = .{ .relnax = main, .gather_rowmap = main, .gu_act = main, .prefill_async = main, .gate_mm = main, .prep_strided = main, .stream_row = main };
+        resetPromptPaths();
+        kernels.resetEngaged(.prefill_async);
+        var cache = try test_cache.TestCache.init(a, visits);
+        defer cache.deinit();
+        var h = [_]abi.Handle{cache.handle()};
+        var out: abi.ForwardOut = .{};
+        try testing.expect(s.pack.table.forward(s.pack.model, &.{ .mode = .prefill, .logits = .all_rows, .rows = @intCast(long.len), .tokens = .of(&long), .slots = .of(&[_]u32{0}), .positions = .of(&[_]u32{0}), .caches = .of(&h), .cache_ops = &test_cache.ops, .eval_every = 2 }, &out).isOk());
+        if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
+        rows[i] = try conformance.consumeF32(a, out.logits);
+        made = i + 1;
+        for ([_]PromptPath{ .prep, .stream_row, .gate_mm, .rowmap, .gu_act }) |p| try testing.expect(!promptPathEngaged(p));
+        try testing.expect(!kernels.wasEngaged(.prefill_async));
+    }
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(rows[1]), std.mem.sliceAsBytes(rows[0]));
 }
 
 // Bar: the row map's gate takes exactly the expert layouts its kernel's own check decodes (NVFP4, MXFP4, affine 2, 3, 4,
@@ -5655,10 +5701,11 @@ test "inkling2 kernels: a launch does no pipeline-record work once the record is
     try testing.expectEqualStrings(closed, try recordText(&buf, path));
 }
 
-// Bar: a step's norm (one row, a verify's 8) launches main's kernel, `msv_inkling2_norm`, and only a prompt's rows
-// launch the row kernel: what each launch adds to an open pipeline record names its kernel.
+// Bar: a step's norm (one row, a verify's 8) launches main's kernel, `msv_inkling2_norm`, and only a prompt's rows on
+// NAX launch the row kernel: what each launch adds to an open pipeline record names its kernel.
 test "inkling2 kernels: a step's norm launches main's kernel, a prompt's rows the row kernel" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
     const a = testing.allocator;
     fx_stream = mlx.gpuStream();
     const path = "/tmp/inkling2-pipelines-step-kernels.txt";
@@ -5858,16 +5905,16 @@ fn gateF64(a: std.mem.Allocator, x: []const f32, ms: []const f32, st: []const f3
     return out;
 }
 
-// Bar: a prompt's gates on the matrix units are within 1e-5 of the float64 gates' peak on any GPU, and on NAX (where
-// the projected arm's matmuls are TF32) in the projected arm's precision class (a step's: two f32 matmuls and
+// Bar: on NAX (where the tiled gates run and the projected arm's matmuls are TF32), a prompt's gates on the matrix
+// units are within 1e-5 of the float64 gates' peak and in the projected arm's precision class (a step's: two f32 matmuls and
 // gate.metal): both arms within 1e-6 of the peak in max and 1e-6 x sqrt(n) x peak in l2, the tiled arm within 2x of the
 // projected arm in each, at 96, 100 and 128 rows; a planted control (the tiled arm on a forget projection one part in
 // 64 off) is outside the class.
 test "inkling2 kernels: a prompt's message gates on the matrix units are in the projected arm's precision class" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const a = testing.allocator;
+    if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
     fx_stream = mlx.gpuStream();
-    const tf32 = @import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable();
     const d: c_int = 2304;
     const rank: c_int = 64;
     for ([_]c_int{ 96, 100, 128 }) |rows| {
@@ -5899,8 +5946,6 @@ test "inkling2 kernels: a prompt's message gates on the matrix units are in the 
         }
         std.debug.print("[inkling2 kernels] prompt gates at {d} rows: l2 / max from float64 (peak {d:.3}): projected arm {e:.4} / {e:.4}, tiled arm {e:.4} / {e:.4}, planted control {e:.4} / {e:.4}\n", .{ rows, peak, dist[0][0], dist[0][1], dist[1][0], dist[1][1], dist[2][0], dist[2][1] });
         try testing.expect(dist[1][1] <= 1e-5 * peak);
-        // Off NAX the projected arm is an exact f32 matmul in another order: neither is nearer by construction.
-        if (!tf32) continue;
         // The arms round in a different order at the same precision: a relative bar between them flips on one element.
         const n: f64 = @floatFromInt(want.len);
         const class = struct {

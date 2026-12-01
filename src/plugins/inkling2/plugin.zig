@@ -24,6 +24,7 @@ const dflash2 = @import("dflash2.zig");
 const kv = @import("../../sdk/bases/kv.zig");
 const rounds = @import("../../sdk/spec/rounds.zig");
 const sdk_host = @import("../../sdk/host.zig");
+const verifyQmmNaxAvailable = @import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable;
 pub const config = @import("config.zig");
 
 pub const plugin = config.plugin;
@@ -1662,9 +1663,10 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     return run_mod.tableForward(Model, &m.base, f, out);
 }
 
-/// Whether a forward's eval points run as async evals: a prompt chunk's rows with eval points, on `metal`.
+/// Whether a forward's eval points run as async evals: a prompt chunk's rows with eval points, on `metal` with NAX
+/// (`verifyQmmNaxAvailable`). Every GPU without NAX (M1-M4) keeps main's synchronous eval points.
 pub fn prefillAsync(kind: kernels.Load, rows: c_int, eval_every: u32, metal: bool) bool {
-    return metal and kind == .prompt and rows > 1 and eval_every > 0 and !kernels.mainFor(.prefill_async);
+    return metal and kind == .prompt and rows > 1 and eval_every > 0 and verifyQmmNaxAvailable() and !kernels.mainFor(.prefill_async);
 }
 
 /// `Run.cadence`'s eval points as async evals of the same arrays (the stream and the conv states): the CPU builds the
@@ -2733,9 +2735,11 @@ test "inkling2 loopcd: fixed and adaptive logit guidance formulas" {
 }
 
 test "inkling2: a prompt's eval points run async on Metal only, and never for a step" {
-    try std.testing.expect(prefillAsync(.prompt, 64, 2, true));
     try std.testing.expect(!prefillAsync(.prompt, 64, 2, false));
     try std.testing.expect(!prefillAsync(.step, 64, 2, true));
     try std.testing.expect(!prefillAsync(.prompt, 1, 2, true));
     try std.testing.expect(!prefillAsync(.prompt, 64, 0, true));
+    // Async eval points run on NAX only.
+    if (!verifyQmmNaxAvailable()) return error.SkipZigTest;
+    try std.testing.expect(prefillAsync(.prompt, 64, 2, true));
 }
