@@ -165,6 +165,9 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
 - **A launch adapter folds on the DENSE path only** (`loadLayer` fold): `W' = W + scale·(B@A)` before the joins are built,
   so decode costs nothing; a quantized target cannot fold (nothing adds into a packed weight) and refuses with
   `Inkling2LoraQuantizedTarget` — it must come through `--lora-module`.
+- **The fold lands in the weight's own frame**: inkling2 keeps a dense projection as released `[out, in]` (its
+  joined GEMM reads that) while `qmatmulBits`'s dense arm wants `[in, out]`, so `foldDense` takes a `WeightFrame`
+  and refuses a weight that does not match it — a guessed frame transposes, and only square projections survive it.
 - **A runtime adapter's delta applies AFTER the joined projection, on the part slice** (`VisitLora.apply`): the joins'
   columns are disjoint, so per-slot `y + scale·(x@A)@B` on `part()` equals a merged B — no padded arrays, kernel path included.
 - **No adapter launch drafts** (`drafts_on` conjunct): the head and the adapted trunk drift apart, and a half-agreeing
