@@ -39,6 +39,9 @@ const gemm_header = grouped.HEADER;
 const rows_tail = kernelSource("plugins/inkling2/kernels/i8_rows.metal");
 pub var gate_up_kernel: Kernel = .{ .name = "msv_inkling2_i8_gate_up", .ins = gemm_ins, .outs = &.{ "YQ", "YS" }, .source = gemm_body ++ kernelSource("plugins/inkling2/kernels/i8_gqmm_act.metal"), .header = gemm_header };
 pub var down_kernel: Kernel = .{ .name = "msv_inkling2_i8_down", .ins = gemm_ins, .outs = &.{"Y"}, .source = gemm_body ++ grouped.EPI_STORE, .header = gemm_header };
+/// The two GEMMs on one cooperative matrix op a tile (`grouped.GEMM_COOP`), their bits: what a prompt's experts run.
+pub var gate_up_coop_kernel: Kernel = .{ .name = "msv_inkling2_i8_gate_up_coop", .ins = gemm_ins, .outs = &.{ "YQ", "YS" }, .source = grouped.GEMM_COOP ++ kernelSource("plugins/inkling2/kernels/i8_gqmm_coop_act.metal"), .header = gemm_header };
+pub var down_coop_kernel: Kernel = .{ .name = "msv_inkling2_i8_down_coop", .ins = gemm_ins, .outs = &.{"Y"}, .source = grouped.GEMM_COOP ++ grouped.EPI_COOP_STORE, .header = gemm_header };
 /// Main's `mid` and `norm_row` kernels with the int8 copy of the X they write: main's text, then a tail.
 pub var mid_kernel: Kernel = .{ .name = "msv_inkling2_mid_i8", .ins = kernels.mid_ins, .outs = &.{ "RES", "X", "X32", "M", "BOTH", "XQ", "XS" }, .source = kernelSource("plugins/inkling2/kernels/mid.metal") ++ kernelSource("plugins/inkling2/kernels/mid_i8.metal") ++ rows_tail };
 pub var norm_kernel: Kernel = .{ .name = "msv_inkling2_norm_row_i8", .ins = kernels.norm_ins, .outs = &.{ "X", "SCORES", "XQ", "XS" }, .source = kernelSource("plugins/inkling2/kernels/norm.metal") ++ kernelSource("plugins/inkling2/kernels/norm_i8.metal") ++ rows_tail };
@@ -142,6 +145,12 @@ pub fn normRows(g: *Graph, ld: kernels.Load, cfg: *const Config, eps: Array, y: 
 /// `token` (each sorted pair's row), with its soft-capped SwiGLU under `caps` in its epilogue, then the down:
 /// `[N, 1, hidden]` in `dt`, in the order of the sorted pairs `sel` (what MLX's gather leaves for `pickSum`).
 pub fn run(g: *Graph, L: *const Layer, cfg: *const Config, xq: Array, xs: Array, token: Array, sel: Array, caps: Array, dt: Dtype) !Array {
+    const ks: [2]*Kernel = if (verifyQmmNaxAvailable()) .{ &gate_up_coop_kernel, &down_coop_kernel } else .{ &gate_up_kernel, &down_kernel };
+    return (try runOn(g, L, cfg, xq, xs, token, sel, caps, dt, ks))[2];
+}
+
+/// `run` on the GEMMs `ks` (gate_up, down): { the gate_up's int8 act, its scales, the down's rows }.
+fn runOn(g: *Graph, L: *const Layer, cfg: *const Config, xq: Array, xs: Array, token: Array, sel: Array, caps: Array, dt: Dtype, ks: [2]*Kernel) ![3]Array {
     const hidden: c_int = @intCast(cfg.hidden_size);
     const inter: c_int = @intCast(cfg.moe_intermediate_size);
     const n = ops.shape(sel)[0];
@@ -150,20 +159,21 @@ pub fn run(g: *Graph, L: *const Layer, cfg: *const Config, xq: Array, xs: Array,
     const map = try g.contiguous(try g.astype(token, .uint32));
     const per = if (L.gate_up_scale.ctx != null) try g.reshape(try g.astype(L.gate_up_scale, .float32), &.{banks}) else try g.ones(&.{banks}, .float32);
     const aux = try g.contiguous(try g.concat(&.{ try g.astype(caps, .float32), per }, 0));
-    const act = try kernels.launchGrid(g, &gate_up_kernel, &.{ xq, xs, L.gate_up_i8.q, L.gate_up_i8.s, tiles.tiles, tiles.count, map, aux }, 2, .{
+    const act = try kernels.launchGrid(g, ks[0], &.{ xq, xs, L.gate_up_i8.q, L.gate_up_i8.s, tiles.tiles, tiles.count, map, aux }, 2, .{
         .{ .shape = &.{ n, inter }, .dtype = .int8 },
         .{ .shape = &.{ n, @divExact(inter, dn_group) }, .dtype = .float32 },
     }, .{ 32 * @divExact(2 * inter, tile_n), 8 * tiles.max_tiles, 1 }, .{ 32, 8, 1 }, &.{
         .{ "K", .{ .int = hidden } }, .{ "N", .{ .int = 2 * inter } }, .{ "FG", .{ .int = gu_group } }, .{ "MAP", .{ .int = 1 } },
     });
     // The down reads its rows in place: RMAP and AUX are unread, any small array binds them.
-    const dn = try kernels.launchGrid(g, &down_kernel, &.{ act[0], act[1], L.down_i8.q, L.down_i8.s, tiles.tiles, tiles.count, tiles.count, caps }, 1, .{
+    const dn = try kernels.launchGrid(g, ks[1], &.{ act[0], act[1], L.down_i8.q, L.down_i8.s, tiles.tiles, tiles.count, tiles.count, caps }, 1, .{
         .{ .shape = &.{ n, 1, hidden }, .dtype = dt },
     }, .{ 32 * @divExact(hidden, tile_n), 8 * tiles.max_tiles, 1 }, .{ 32, 8, 1 }, &.{
         .{ "T", .{ .dtype = dt } }, .{ "K", .{ .int = inter } }, .{ "N", .{ .int = hidden } }, .{ "FG", .{ .int = dn_group } }, .{ "MAP", .{ .int = 0 } },
     });
     kernels.engaged(.pf_int8_experts);
-    return dn[0];
+    if (ks[0] == &gate_up_coop_kernel) kernels.engaged(.pf_int8_experts_coop);
+    return .{ act[0], act[1], dn[0] };
 }
 
 // ---- tests ----
@@ -358,6 +368,58 @@ test "inkling2 experts_i8: the int8 gate_up and down kernels serve the f64 sums 
     try testing.expectEqual(@as(usize, 0), bad_codes);
     try testing.expectEqual(@as(usize, 0), bad_scales);
     try testing.expectEqual(@as(usize, 0), bad_down);
+}
+
+/// Whether `x` and `y` hold the same bytes (int8 codes, f32 scales and bf16 rows read back as f32).
+fn sameBits(g: *Graph, x: Array, y: Array) !bool {
+    const a = try hostF32(g, x);
+    const b = try hostF32(g, y);
+    return a.len == b.len and std.mem.eql(u8, std.mem.sliceAsBytes(a), std.mem.sliceAsBytes(b));
+}
+
+// Bar: on an M5, a prompt's experts on the cooperative GEMMs (`run`) write the bits of the grouped GEMMs they replace,
+// the served level-2 call (`runOn` with `gate_up_kernel`, `down_kernel`): the gate_up's int8 act and its scales, then
+// the down's bf16 rows, at Inkling 2 Mini's shapes over full, partial and empty expert tiles; a bank with one gate_up
+// code changed differs (the planted control).
+test "inkling2 experts_i8: the cooperative GEMMs write the served grouped GEMMs' bits" {
+    try skipUnlessNax();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var g = Graph.init(gpa, mlx.gpuStream());
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(0x18eb);
+    const rng = prng.random();
+    const hid: usize = @intCast(t_hidden);
+    const inter: usize = @intCast(t_inter);
+    const ne: usize = @intCast(t_experts);
+    const nt: usize = @intCast(t_tokens);
+    const route = try Route.make(a, &g);
+    const gq = try randomCodes(a, rng, ne * 2 * inter * hid);
+    var aux_host: [4 + 16]f32 = undefined;
+    @memcpy(aux_host[0..4], &caps_host);
+    for (aux_host[4..], 0..) |*v, e| v.* = 0.5 + @as(f32, @floatFromInt(e)) / 32.0;
+    var L: Layer = undefined;
+    L.gate_up_scale = try g.adopt(hostArray(@as([]const f32, aux_host[4..]), &.{t_experts}, .float32));
+    const gs = try g.adopt(hostArray(try randomScales(a, rng, ne * 2 * inter * hid / 128, 1e-2), &.{ t_experts, 2 * t_inter, @divExact(t_hidden, 128) }, .float32));
+    L.gate_up_i8 = .{ .q = try g.adopt(hostArray(gq, &.{ t_experts, 2 * t_inter, t_hidden }, .int8)), .s = gs };
+    L.down_i8 = .{ .q = try g.adopt(hostArray(try randomCodes(a, rng, ne * hid * inter), &.{ t_experts, t_hidden, t_inter }, .int8)), .s = try g.adopt(hostArray(try randomScales(a, rng, ne * hid * inter / 64, 1e-2), &.{ t_experts, t_hidden, @divExact(t_inter, 64) }, .float32)) };
+    const cfg = testConfig();
+    const caps = try g.adopt(hostArray(@as([]const f32, &caps_host), &.{4}, .float32));
+    const xq = try g.adopt(hostArray(try randomCodes(a, rng, nt * hid), &.{ t_tokens, t_hidden }, .int8));
+    const xs = try g.adopt(hostArray(try randomScales(a, rng, nt * hid / 128, 1e-3), &.{ t_tokens, @divExact(t_hidden, 128) }, .float32));
+    const served = try runOn(&g, &L, &cfg, xq, xs, route.token, route.sel, caps, .bfloat16, .{ &gate_up_kernel, &down_kernel });
+    const coop = try runOn(&g, &L, &cfg, xq, xs, route.token, route.sel, caps, .bfloat16, .{ &gate_up_coop_kernel, &down_coop_kernel });
+    const same = [3]bool{ try sameBits(&g, served[0], coop[0]), try sameBits(&g, served[1], coop[1]), try sameBits(&g, served[2], coop[2]) };
+    const gp = try a.dupe(i8, gq);
+    gp[2 * inter * hid + 7 * hid + 3] = if (gp[2 * inter * hid + 7 * hid + 3] == 0) 1 else 0;
+    var P = L;
+    P.gate_up_i8.q = try g.adopt(hostArray(gp, &.{ t_experts, 2 * t_inter, t_hidden }, .int8));
+    const planted = try runOn(&g, &P, &cfg, xq, xs, route.token, route.sel, caps, .bfloat16, .{ &gate_up_kernel, &down_kernel });
+    const caught = !try sameBits(&g, planted[2], coop[2]);
+    std.debug.print("[inkling2 experts_i8] cooperative GEMMs vs the served ones: act codes {}, act scales {}, down rows {} bit for bit; planted bank caught {}\n", .{ same[0], same[1], same[2], caught });
+    try testing.expect(same[0] and same[1] and same[2]);
+    try testing.expect(caught);
 }
 
 /// A random NVFP4 bank `[E, n, k]` (MLX's quantize of normal values at `sd`): { words, scales }.

@@ -32,6 +32,10 @@ const slice_experts: c_int = 16;
 
 pub const GEMM_BODY = kernelSource("kernels/qmm/w8a8_gqmm.metal");
 pub const EPI_STORE = kernelSource("kernels/qmm/w8a8_gqmm_store.metal");
+/// `GEMM_BODY`'s sums, the same bits, on one cooperative matrix op a tile (`w8a8_gqmm_coop.metal`; NAX only, as the
+/// body). Its epilogues read the f32 sums by element (`EPI_COOP_STORE`, or a caller's).
+pub const GEMM_COOP = kernelSource("kernels/qmm/w8a8_gqmm_coop.metal");
+pub const EPI_COOP_STORE = kernelSource("kernels/qmm/w8a8_gqmm_coop_store.metal");
 pub const HEADER = w8a8.HEADER;
 pub const INPUTS = [_][*:0]const u8{ "XQ", "XS", "W", "WS", "TILES", "TCOUNT", "RMAP", "AUX" };
 /// A launch's threadgroup, and its grid over `n` output columns and the scan's `max_tiles`.
@@ -113,16 +117,31 @@ pub fn convert(st: mlx.mlx_stream, bank: *const MoeBank, k: c_int, group: c_int)
 }
 
 var store_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var coop_store_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 /// `GEMM_BODY` with `EPI_STORE`: `xq` `[rows, K]` int8 (`xs` `[rows, K / group]` f32) against bank `w` over `tiles`
 /// (`gather_qmm_nax.scanTiles` of the `pairs` sorted experts at `tile_m` rows), `[pairs, 1, N]` in `dt` in the pairs'
 /// order. Pair r reads row `rmap[r]` (u32) of `xq`, or row r with no `rmap`. The caller owns the result.
 pub fn gemm(xq: mlx.mlx_array, xs: mlx.mlx_array, w: Bank, tiles: gnax.Tiles, rmap: ?mlx.mlx_array, pairs: c_int, group: c_int, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
+    return gemmOn(false, xq, xs, w, tiles, rmap, pairs, group, dt, s);
+}
+
+/// `gemm` on `GEMM_COOP` with `EPI_COOP_STORE`: its bits. A gathered call (`rmap`) takes groups of 128 only.
+pub fn gemmCoop(xq: mlx.mlx_array, xs: mlx.mlx_array, w: Bank, tiles: gnax.Tiles, rmap: ?mlx.mlx_array, pairs: c_int, group: c_int, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
+    if (rmap != null and group != 128) return error.W8a8GroupedShape;
+    return gemmOn(true, xq, xs, w, tiles, rmap, pairs, group, dt, s);
+}
+
+fn gemmOn(coop: bool, xq: mlx.mlx_array, xs: mlx.mlx_array, w: Bank, tiles: gnax.Tiles, rmap: ?mlx.mlx_array, pairs: c_int, group: c_int, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
     const sh = mlx.getShape(w.q);
     const n = sh[1];
     const k = sh[2];
     if (!takes(@intCast(k), @intCast(n), @intCast(group))) return error.W8a8GroupedShape;
-    if (store_kernel == null) store_kernel = try w8a8.newKernel("msv_w8a8_gqmm_store", &INPUTS, &.{"Y"}, GEMM_BODY ++ EPI_STORE, HEADER);
+    const kp = if (coop) &coop_store_kernel else &store_kernel;
+    if (kp.* == null) kp.* = if (coop)
+        try w8a8.newKernel("msv_w8a8_gqmm_coop_store", &INPUTS, &.{"Y"}, GEMM_COOP ++ EPI_COOP_STORE, HEADER)
+    else
+        try w8a8.newKernel("msv_w8a8_gqmm_store", &INPUTS, &.{"Y"}, GEMM_BODY ++ EPI_STORE, HEADER);
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ pairs, 1, n }, 3, dt));
@@ -138,7 +157,7 @@ pub fn gemm(xq: mlx.mlx_array, xs: mlx.mlx_array, w: Bank, tiles: gnax.Tiles, rm
     defer _ = mlx.mlx_vector_array_free(iv);
     var outs = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, store_kernel.?, iv, cfg, s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, kp.*.?, iv, cfg, s));
     var y = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_vector_array_get(&y, outs, 0));
     return y;
@@ -308,6 +327,68 @@ test "w8a8 grouped: the int8 expert GEMM serves the f64 sums of its int8 operand
     std.debug.print("[w8a8 grouped] gate_up shape: {d} of {d} pairs' outputs past the bound (worst {d:.3}); down shape: {d} of {d} (worst {d:.3})\n", .{ up.bad, up.checked, up.worst, down.bad, down.checked, down.worst });
     try testing.expectEqual(@as(usize, 0), up.bad);
     try testing.expectEqual(@as(usize, 0), down.bad);
+}
+
+/// `gemm` and `gemmCoop` on one random operand set at `k`, `n`, `group` (the rows through a map or in place): the count
+/// of output bits that differ, and the count against `gemm` on a bank with one code changed (the planted control).
+fn coopDiffers(k: c_int, n: c_int, group: c_int, mapped: bool, seed: u64) ![2]usize {
+    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const st = mlx.gpuStream();
+    var g = Graph.init(std.heap.c_allocator, st);
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rng = prng.random();
+    const experts: c_int = 16;
+    const tokens: c_int = 1024;
+    const pairs: c_int = tokens * 8;
+    const ku: usize = @intCast(k);
+    const nu: usize = @intCast(n);
+    const gu: usize = @intCast(group);
+    const rows: c_int = if (mapped) tokens else pairs;
+    const ids = try a.alloc(u32, @intCast(pairs));
+    reference.routing(ids, @intCast(experts));
+    const map = try a.alloc(u32, @intCast(pairs));
+    for (map, 0..) |*v, i| v.* = @intCast((i * 73 + 11) % @as(usize, @intCast(tokens)));
+    const ru: usize = @intCast(rows);
+    const xq = try codes(a, rng, ru * ku);
+    const xs = try scales(a, rng, ru * ku / gu, 1e-3);
+    const wq = try codes(a, rng, @as(usize, @intCast(experts)) * nu * ku);
+    const ws = try scales(a, rng, @as(usize, @intCast(experts)) * nu * ku / gu, 1e-2);
+    const sel = try g.adopt(hostArray(ids, &.{pairs}, .uint32));
+    const wsa = try g.adopt(hostArray(ws, &.{ experts, n, @divExact(k, group) }, .float32));
+    const bank: Bank = .{ .q = try g.adopt(hostArray(wq, &.{ experts, n, k }, .int8)), .s = wsa };
+    const tiles = try gnax.scanTiles(sel, pairs, experts, tile_m, st);
+    defer tiles.deinit();
+    const rmap: ?Array = if (mapped) try g.adopt(hostArray(map, &.{pairs}, .uint32)) else null;
+    const xqa = try g.adopt(hostArray(xq, &.{ rows, k }, .int8));
+    const xsa = try g.adopt(hostArray(xs, &.{ rows, @divExact(k, group) }, .float32));
+    const base = try hostF32(&g, try g.adopt(try gemm(xqa, xsa, bank, tiles, rmap, pairs, group, .bfloat16, st)));
+    const coop = try hostF32(&g, try g.adopt(try gemmCoop(xqa, xsa, bank, tiles, rmap, pairs, group, .bfloat16, st)));
+    const wp = try a.dupe(i8, wq);
+    wp[nu * ku + 5 * ku + 3] = if (wp[nu * ku + 5 * ku + 3] == 0) 1 else 0;
+    const planted: Bank = .{ .q = try g.adopt(hostArray(wp, &.{ experts, n, k }, .int8)), .s = wsa };
+    const other = try hostF32(&g, try g.adopt(try gemm(xqa, xsa, planted, tiles, rmap, pairs, group, .bfloat16, st)));
+    var out: [2]usize = .{ 0, 0 };
+    for (base, coop, other) |b, c, o| {
+        out[0] += @intFromBool(@as(u32, @bitCast(b)) != @as(u32, @bitCast(c)));
+        out[1] += @intFromBool(@as(u32, @bitCast(o)) != @as(u32, @bitCast(c)));
+    }
+    return out;
+}
+
+// Bar: on an M5, the cooperative GEMM writes `gemm`'s output bit for bit at Inkling 2 Mini's expert shapes (a
+// row-mapped gate_up in 128-groups, a down in place in 64-groups; full, partial and empty expert tiles); against a
+// bank with one code changed it differs (the planted control).
+test "w8a8 grouped: the cooperative GEMM writes the grouped GEMM's bits, row-mapped and in place" {
+    try skipUnlessNax();
+    const up = try coopDiffers(2304, 2304, 128, true, 0x18e9);
+    const down = try coopDiffers(1152, 2304, 64, false, 0x18ea);
+    std.debug.print("[w8a8 grouped] cooperative vs grouped GEMM: gate_up shape {d} values differ ({d} vs the planted bank), down shape {d} ({d})\n", .{ up[0], up[1], down[0], down[1] });
+    try testing.expectEqual(@as(usize, 0), up[0]);
+    try testing.expectEqual(@as(usize, 0), down[0]);
+    try testing.expect(up[1] > 0 and down[1] > 0);
 }
 
 // Bar: a bank's copy holds `bankBytes`, and each code times its group's scale is the dequantized value within half a
