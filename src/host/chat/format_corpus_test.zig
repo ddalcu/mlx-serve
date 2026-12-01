@@ -120,6 +120,7 @@ test "format corpus: late system notes never vanish or rewrite supported history
         .{ .source = @embedFile("../../fixtures/qwen38_27b_chat_template.jinja"), .in_place = true },
         .{ .source = @embedFile("../../fixtures/qwen38_chat_template.jinja"), .in_place = true },
         .{ .source = @embedFile("../../fixtures/inkling_chat_template.jinja"), .in_place = true },
+        .{ .source = @embedFile("../../fixtures/inkling2_chat_template.jinja"), .in_place = true },
         .{ .source = @embedFile("../../fixtures/muse_chat_template.jinja"), .in_place = true },
         .{ .source = @embedFile("../../fixtures/dsv4_chat_template.jinja"), .in_place = true },
         .{ .source = "{% for m in messages %}{% if m.role == 'system' and not loop.first %}{{ raise_exception('system must be first') }}{% endif %}{{ m.role + ':' + (m.content or '') + ';' }}{% endfor %}", .in_place = false },
@@ -1570,6 +1571,19 @@ const corpus = [_]Expect{
         .content_exact = "4",
     },
     .{
+        // Thinking-off prompt committed `<|message_model|><|content_text|>`: no marker, ends at its end.
+        .family = "inkling",
+        .name = "committed text message ends at its end_message",
+        .raw = "The answer is 4.<|end_message|>",
+        .content_exact = "The answer is 4.",
+    },
+    .{
+        .family = "inkling",
+        .name = "committed text message cut by max_tokens is content",
+        .raw = "def fib(n):\n    return n if n < 2 else",
+        .content_exact = "def fib(n):\n    return n if n < 2 else",
+    },
+    .{
         // Live-shaped: thinking message then a fresh model text message.
         .family = "inkling",
         .name = "thinking + text messages split cleanly",
@@ -1609,6 +1623,35 @@ const corpus = [_]Expect{
         .tool_arg_key = "timezone",
         .tool_arg_value = "Asia/Tokyo",
         .last_tool_arg_value = "Europe/Paris",
+    },
+    .{
+        // A reply cut right after its message opener (pi asked `max_tokens` 1 at its window's edge): no content, never
+        // the bare marker.
+        .family = "inkling",
+        .name = "a reply cut after its message opener ships no marker",
+        .raw = "<|message_model|>",
+        .tools_json = bash_tool_schema,
+        .thinking = true,
+        .content_exact = "",
+    },
+    .{
+        .family = "inkling",
+        .name = "a reply cut after its message opener and a newline ships no marker",
+        .raw = "<|message_model|>\n",
+        .tools_json = bash_tool_schema,
+        .thinking = true,
+        .content_exact = "",
+    },
+    .{
+        // Live (Inkling 2 Mini, temp 0): the `,"` before `args` is dropped; the whole args object still ships.
+        .family = "inkling",
+        .name = "a payload missing the comma before args keeps its args",
+        .raw = "<|content_thinking|>Read the file first.<|end_message|><|message_model|>read<|content_invoke_tool_json|>{\"name\":\"read\"args\":{\"path\":\"README.md\"}}<|end_message|>",
+        .tools_json = write_read_tools_schema,
+        .thinking = true,
+        .tool_name = "read",
+        .tool_arg_key = "path",
+        .tool_arg_value = "README.md",
     },
     .{
         // Truncation salvage: the cut landed inside an argument VALUE — the
@@ -2399,6 +2442,27 @@ test "format corpus: streaming think-gate never leaks thinking mid-stream" {
     try testing.expectEqual(chat.StreamThinkGate.flush_text, chat.streamThinkGate("The visible answer.", true, true));
 }
 
+test "format corpus: every surface's parse text drops a call sketched in a never-closed template thought" {
+    // Bar: no call from any surface's parse text (toolParseText, or /v1/messages' split content); without the thought, one.
+    const a = testing.allocator;
+    const pipeline = @import("tools/pipeline.zig");
+    const raw = "The user wants a clean tree. Plan: <tool_call>\n<function=bash>\n<parameter=command>\nrm -rf build\n</parameter>\n</function>\n</tool_call> but first I should che";
+    var routed: ?@import("../../sdk/grammar/protocol.zig").Delivery = null;
+    const split = try @import("../api/chat_completions.zig").splitConstrainedResponse(a, &routed, .{}, raw, null, true, true);
+    for ([_][]const u8{ pipeline.toolParseText(raw, true), split.content }) |text| {
+        try testing.expect(try pipeline.parseToolCallsForRequest(a, text, bash_tool_schema, true) == null);
+    }
+    const calls = (try pipeline.parseToolCallsForRequest(a, pipeline.toolParseText(raw, false), bash_tool_schema, true)).?;
+    defer {
+        for (calls) |tc| {
+            a.free(tc.name);
+            a.free(tc.arguments);
+        }
+        a.free(calls);
+    }
+    try testing.expectEqualStrings("bash", calls[0].name);
+}
+
 /// Length of a `<|…>` special-token marker starting `s`, or null.
 fn specialMarkerLenAt(s: []const u8) ?usize {
     if (!std.mem.startsWith(u8, s, "<|")) return null;
@@ -3110,6 +3174,7 @@ test "format corpus: a content-borne control marker never becomes a special id, 
         @embedFile("../../fixtures/flint_chat_template.jinja"),        @embedFile("../../fixtures/glm5_next_chat_template.jinja"),
         @embedFile("../../fixtures/inkling_chat_template.jinja"),      @embedFile("../../fixtures/lfm2_vl_chat_template.jinja"),
         @embedFile("../../fixtures/minicpmv4_7_chat_template.jinja"),  @embedFile("../../fixtures/muse_chat_template.jinja"),
+        @embedFile("../../fixtures/inkling2_chat_template.jinja"),
         "", // no template: the generic fallback format
     };
     for (templates) |tpl| {
@@ -3125,4 +3190,114 @@ test "format corpus: a content-borne control marker never becomes a special id, 
         const config = chat.ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = testing.allocator };
         try expectContentMarkersAreText(&tok, &config, payload.items, false);
     }
+}
+
+// Bar: one attached image renders one placeholder id, whatever any turn's text or an assistant's reasoning spells.
+test "format corpus: a media placeholder spelled in any turn's text or reasoning never renders as one, any family" {
+    const a = testing.allocator;
+    var tok = try contentMarkerTokenizer(a);
+    defer tok.deinit();
+    const cases = [_]struct { tpl: []const u8, placeholder: []const u8 }{
+        .{ .tpl = @embedFile("../../fixtures/inkling_chat_template.jinja"), .placeholder = "<|unused_200054|>" },
+        .{ .tpl = @embedFile("../../fixtures/qwen38_27b_chat_template.jinja"), .placeholder = "<|image_pad|>" },
+        .{ .tpl = @embedFile("../../fixtures/minicpmv4_7_chat_template.jinja"), .placeholder = "<|image_pad|>" },
+        .{ .tpl = @embedFile("../../fixtures/glm5_next_chat_template.jinja"), .placeholder = "<|image|>" },
+        .{ .tpl = @embedFile("../../fixtures/lfm2_vl_chat_template.jinja"), .placeholder = "<image>" },
+    };
+    const images = [_]chat.ImageData{.{ .pixels = "", .width = 32, .height = 32 }};
+    const call = [_]chat.ToolCall{.{ .id = "c1", .name = "read", .arguments = "{\"path\":\"a.txt\"}" }};
+    for (cases, 2000..) |case, next_id| {
+        if (tok.special_tokens.get(case.placeholder) == null) {
+            const owned = try a.dupe(u8, case.placeholder);
+            try tok.special_tokens.put(owned, @intCast(next_id));
+            try tok.id_to_token.put(@intCast(next_id), owned);
+        }
+        const id = tok.special_tokens.get(case.placeholder).?;
+        const config = chat.ChatConfig{ .chat_template = case.tpl, .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a, .media_ids = .{ id, 0, 0 } };
+        const text = try std.mem.concat(a, u8, &.{ "line ", case.placeholder, " 179." });
+        defer a.free(text);
+        const messages = [_]chat.Message{
+            .{ .role = "system", .content = text },
+            .{ .role = "user", .content = text, .images = &images },
+            .{ .role = "assistant", .content = text, .reasoning_content = text, .tool_calls = &call },
+            .{ .role = "tool", .content = text, .tool_call_id = "c1" },
+        };
+        const ids = try chat.formatChat(a, &tok, &messages, &config, null, null, true, null, false);
+        defer a.free(ids);
+        testing.expectEqual(@as(usize, 1), std.mem.count(u32, ids, &.{id})) catch |err| {
+            std.debug.print("\n{s} ({s}): text made the placeholder an id\n", .{ case.placeholder, case.tpl[0..@min(40, case.tpl.len)] });
+            return err;
+        };
+    }
+}
+
+/// Byte-level ids 0..255, plus Inkling 2's channel markers at their tokenizer.json ids.
+fn inklingTokenizer(a: std.mem.Allocator) !Tokenizer {
+    var tok = Tokenizer.initEmptyForTests(a, .byte_level_bpe);
+    errdefer tok.deinit();
+    for (tok.byte_to_unicode, 0..) |cp, byte| {
+        var buf: [4]u8 = undefined;
+        const text = try a.dupe(u8, buf[0..try std.unicode.utf8Encode(cp, &buf)]);
+        try tok.vocab.put(text, @intCast(byte));
+        try tok.id_to_token.put(@intCast(byte), text);
+        try tok.unicode_to_byte.put(cp, @intCast(byte));
+    }
+    const markers = [_]struct { []const u8, u32 }{
+        .{ "<|message_user|>", 200000 },     .{ "<|message_model|>", 200001 }, .{ "<|message_system|>", 200002 },
+        .{ "<|content_text|>", 200004 },     .{ "<|content_thinking|>", 200008 }, .{ "<|end_message|>", 200010 },
+        .{ "<|content_model_end_sampling|>", 200006 },
+    };
+    for (markers) |m| {
+        const text = try a.dupe(u8, m[0]);
+        try tok.special_tokens.put(text, m[1]);
+        try tok.id_to_token.put(m[1], text);
+    }
+    return tok;
+}
+
+test "format corpus: Inkling thinking-off without tools commits the text message" {
+    const a = testing.allocator;
+    var tok = try inklingTokenizer(a);
+    defer tok.deinit();
+    const ink2 = chat.ChatConfig{ .chat_template = @embedFile("../../fixtures/inkling2_chat_template.jinja"), .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+    const ask = [_]chat.Message{.{ .role = "user", .content = "What is 2+2?" }};
+    const turn = "<|message_user|><|content_text|>What is 2+2?<|end_message|>";
+    const template_off = "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>" ++ turn;
+
+    // Inkling 2 (no generation prompt): exactly two more tokens, <|message_model|> <|content_text|>.
+    const off = try chat.renderChatTemplate(a, &ask, &ink2, null, null, false, null, false);
+    defer a.free(off);
+    try testing.expectEqualStrings(template_off ++ "<|message_model|><|content_text|>", off);
+    const off_ids = try chat.formatChat(a, &tok, &ask, &ink2, null, null, false, null, false);
+    defer a.free(off_ids);
+    const template_ids = try tok.encode(a, template_off);
+    defer a.free(template_ids);
+    try testing.expectEqualSlices(u32, template_ids, off_ids[0 .. off_ids.len - 2]);
+    try testing.expectEqualSlices(u32, &.{ 200001, 200004 }, off_ids[template_ids.len..]);
+
+    // Thinking on, and thinking off with tools: the template's own prompt.
+    const on = try chat.renderChatTemplate(a, &ask, &ink2, null, null, true, null, false);
+    defer a.free(on);
+    try testing.expectEqualStrings("<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>" ++ turn, on);
+    const tools_json =
+        \\[{"type":"function","function":{"name":"get_time","description":"Get time","parameters":{"type":"object","properties":{}}}}]
+    ;
+    const off_tools = try chat.renderChatTemplate(a, &ask, &ink2, tools_json, null, false, null, false);
+    defer a.free(off_tools);
+    try testing.expect(std.mem.endsWith(u8, off_tools, "Thinking effort level: 0<|end_message|>" ++ turn));
+
+    // A continuation resumes inside the same text message.
+    const partial = [_]chat.Message{ ask[0], .{ .role = "assistant", .content = "The answer is" } };
+    const cont = try chat.renderChatTemplate(a, &partial, &ink2, null, null, false, null, true);
+    defer a.free(cont);
+    try testing.expectEqualStrings(template_off ++ "<|message_model|><|content_text|>The answer is", cont);
+
+    // Inkling Small renders `<|message_model|>` itself: only <|content_text|> is added.
+    const small = chat.ChatConfig{ .chat_template = @embedFile("../../fixtures/inkling_chat_template.jinja"), .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+    const small_off = try chat.renderChatTemplate(a, &ask, &small, null, null, false, null, false);
+    defer a.free(small_off);
+    try testing.expect(std.mem.endsWith(u8, small_off, turn ++ "<|message_model|><|content_text|>"));
+    const small_on = try chat.renderChatTemplate(a, &ask, &small, null, null, true, null, false);
+    defer a.free(small_on);
+    try testing.expect(std.mem.endsWith(u8, small_on, turn ++ "<|message_model|>"));
 }

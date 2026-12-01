@@ -57,7 +57,23 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
             .token_bytes = null,
             .chat_template = null,
             .render = null,
+            .context_for = contextFor,
         };
+
+        /// The window `open` holds for `o`: the ladder's top rung, or less where the pack was trained to less or the
+        /// host asks less. Before any open: the config alone.
+        fn contextFor(o: *const abi.Open, out: *u32) callconv(.c) abi.Verdict {
+            var cfg = parse(abi.items(u8, o.model_dir)) catch return abi.Verdict.refuse(.unsupported, "no readable config.json in the pack");
+            defer cfg.deinit(gpa);
+            out.* = windowFor(cfg.max_position_embeddings, B.top_context, o.context);
+            return .{};
+        }
+
+        fn windowFor(trained: u32, top: u32, asked: u32) u32 {
+            var w = if (trained > 0) @min(trained, top) else top;
+            if (asked > 0) w = @min(w, asked);
+            return w;
+        }
 
         const State = struct {
             book: Book,
@@ -156,9 +172,7 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
                 return err;
             };
             // The engine's top rung, or less where the pack was trained to less, or the host asks less.
-            const top = pool.engines[0].model.maxPositions();
-            var window = if (cfg.max_position_embeddings > 0) @min(cfg.max_position_embeddings, top) else top;
-            if (o.context > 0) window = @min(window, o.context);
+            const window = windowFor(cfg.max_position_embeddings, pool.engines[0].model.maxPositions(), o.context);
             const startup = std.fmt.bufPrint(&st.startup_buf, "ane: {d} slots, {d}-token context, drafter {s}", .{ engines, window, if (st.caps.drafts) "on" else "off" }) catch "";
             info.* = .{
                 .name = abi.span(u8, "ane"),
@@ -332,10 +346,11 @@ const FakeLm = struct {
     pub fn loadBytes(_: Arch, slots: u32) u64 {
         return @as(u64, slots) << 20;
     }
+    pub const top_context: u32 = 4096;
     pub const Model = struct {
         weight_bytes: u64 = 1 << 20,
         pub fn maxPositions(_: *const Model) u32 {
-            return 4096;
+            return top_context;
         }
     };
     pub const Engine = struct {

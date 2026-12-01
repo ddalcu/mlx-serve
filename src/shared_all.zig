@@ -20,6 +20,8 @@ comptime {
     _ = @import("host/http/server.zig").launch_shared;
     _ = @import("host/registry/memory_ceiling.zig").overrides_shared;
     _ = @import("sdk/util/system.zig").return_lag_shared;
+    _ = @import("sdk/blocks/qmm/lane_qmm.zig").int8_owners_shared;
+    _ = @import("sdk/util/system.zig").os_reserve_shared;
     _ = @import("host/registry/registry.zig").generations_shared;
     _ = @import("host/engines/refusal.zig").refused_tls;
     _ = @import("plugins/minimax_h3/cluster.zig").hooks_shared;
@@ -39,6 +41,7 @@ comptime {
     _ = @import("sdk/ane/offload.zig").aneState_shared;
     _ = @import("sdk/media/progress.zig").GenYield;
     _ = @import("sdk/media/progress.zig").StreamKeepalive;
+    _ = @import("engines/mlx/admission/hot_cache_plan.zig").hotCacheMem_shared;
     _ = @import("engines/mlx/transformer.zig").cli_shared;
     _ = @import("engines/mlx/generate.zig").prefillCli_shared;
     _ = @import("engines/mlx/cluster/distributed.zig").cluster_shared;

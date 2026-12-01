@@ -52,6 +52,7 @@ const toolCallFinishReason = @import("../chat/tools/pipeline.zig").toolCallFinis
 const shouldParseToolCalls = @import("../chat/tools/pipeline.zig").shouldParseToolCalls;
 const finishDetailsField = @import("../chat/tools/pipeline.zig").finishDetailsField;
 const parseToolCallsForRequest = @import("../chat/tools/pipeline.zig").parseToolCallsForRequest;
+const toolParseText = @import("../chat/tools/pipeline.zig").toolParseText;
 const getEffectiveContextLength = @import("admission.zig").getEffectiveContextLength;
 const logStreamError = @import("../http/errors.zig").logStreamError;
 const sendGenerationError = @import("../http/errors.zig").sendGenerationError;
@@ -425,7 +426,7 @@ pub fn handleChatCompletions(
 
     // Extract tools JSON from request body for chat template injection
     var tools_json: ?[]const u8 = null;
-    var has_tools = root.get("tools") != null;
+    var has_tools = chat_mod.declaresTools(root.get("tools"));
     var forced_tool: ?chat_mod.ForcedTool = null;
 
     // OpenAI parallel_tool_calls: only an explicit false clamps to one call
@@ -798,7 +799,7 @@ pub fn handleChatCompletions(
     if (prompt_ids.len > effective_ctx) {
         log.warn("POST /v1/chat/completions -> 400 (prompt {d} tokens exceeds ctx_size {d})\n", .{ prompt_ids.len, effective_ctx });
         countRejected();
-        var ovf_buf: [160]u8 = undefined;
+        var ovf_buf: @import("../http/errors.zig").OverflowBuf = undefined;
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", contextOverflowMessage(&ovf_buf, prompt_ids.len, effective_ctx), 400);
         return;
     }
@@ -1160,7 +1161,7 @@ fn handleNonStreamingGeneration(
     // Check for tool calls in the output
     if (has_tools and shouldParseToolCalls(result.finish_details)) {
         log.debug("  checking {d} bytes of generated text for tool calls\n", .{final_text.len});
-        const found_calls = try parseToolCallsForRequest(allocator, final_text, tools_json, allow_parallel_tools);
+        const found_calls = try parseToolCallsForRequest(allocator, toolParseText(final_text, opens_think), tools_json, allow_parallel_tools);
         if (found_calls) |tool_calls| {
             defer {
                 for (tool_calls) |tc| {
@@ -1182,7 +1183,7 @@ fn handleNonStreamingGeneration(
             try tc_buf.appendSlice(allocator, "[");
             for (tool_calls, 0..) |tc, i| {
                 if (i > 0) try tc_buf.appendSlice(allocator, ",");
-                const tc_id = try std.fmt.allocPrint(allocator, "call_{d}_{d}", .{ nowMs(stream.io), i });
+                const tc_id = try responses_mod.makeId(stream.io, allocator, "call");
                 defer allocator.free(tc_id);
                 const escaped_name = try jsonEscape(allocator, tc.name);
                 defer allocator.free(escaped_name);
@@ -1361,6 +1362,26 @@ fn formatToolCallReply(
 }
 
 // ── tests ──
+
+test "extractJsonField and declaresTools see tools only in a non-empty top-level array" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_]struct { body: []const u8, tools: ?[]const u8 }{
+        .{ .body = "{\"messages\":[]}", .tools = null },
+        .{ .body = "{\"messages\":[],\"tools\":null}", .tools = null },
+        .{ .body = "{\"messages\":[],\"tools\":[]}", .tools = null },
+        .{ .body = "{\"messages\":[],\"tools\":{\"type\":\"function\"}}", .tools = null },
+        .{ .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"tools\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}]}", .tools = "[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}]" },
+    };
+    for (cases) |c| {
+        const root = (try std.json.parseFromSliceLeaky(std.json.Value, a, c.body, .{})).object;
+        const has_tools = chat_mod.declaresTools(root.get("tools"));
+        try testing.expectEqual(c.tools != null, has_tools);
+        if (c.tools) |want| try testing.expectEqualStrings(want, extractJsonField(c.body, "tools").?);
+    }
+}
 
 test "a tool-call reply's usage reports its reasoning tokens" {
     const testing = std.testing;

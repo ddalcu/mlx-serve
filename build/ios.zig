@@ -82,14 +82,12 @@ fn addLib(b: *std.Build, version: []const u8, ios_include: []const u8, slice: Sl
     mod.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{ios_sdk}) });
     mod.addFrameworkPath(.{ .cwd_relative = b.fmt("{s}/System/Library/Frameworks", .{ios_sdk}) });
 
-    // Headers for the @import("jinja_c")/@import("stb") sites (jinja_wrapper.h,
-    // stb_image.h, webp/decode.h). The matching static archives are linked by
-    // Xcode at final app-link time.
+    const c_modules: libs.CModules = .init(b, ios_target, .ReleaseFast);
     mod.addIncludePath(b.path("lib/jinja_cpp"));
     mod.addIncludePath(.{ .cwd_relative = ios_include });
-    mod.addImport("jinja_c", libs.addCHeaderModule(b, b.path("lib/jinja_cpp/jinja_wrapper.h"), b.path("lib/jinja_cpp"), ios_target, .ReleaseFast, ios_sdk));
-    mod.addImport("stb", libs.addCHeaderModule(b, b.path("lib/stb_image.h"), b.path("lib"), ios_target, .ReleaseFast, ios_sdk));
-    mod.addImport("webp", libs.addCHeaderModule(b, .{ .cwd_relative = b.fmt("{s}/webp/decode.h", .{ios_include}) }, .{ .cwd_relative = ios_include }, ios_target, .ReleaseFast, ios_sdk));
+    mod.addImport("jinja_c", c_modules.jinja_c);
+    mod.addImport("stb", c_modules.stb);
+    mod.addImport("webp", c_modules.webp);
     libs.addVendoredSources(b, mod);
 
     const lib = b.addLibrary(.{

@@ -28,6 +28,27 @@ pub fn stream() mlx.mlx_stream {
     return if (mlx.noGpuBackend()) mlx.mlx_default_cpu_stream_new() else mlx.gpuStream();
 }
 
+/// Uniform f32 draws in `offset ± scale`, bit-identical to `rnd.random().float(f32)` without the
+/// Debug-build `std.Random` vtable + byte-buffer round-trip per element.
+pub fn fillUniform(rnd: *std.Random.DefaultPrng, out: []f32, scale: f32, offset: f32) void {
+    for (out) |*v| {
+        const rand = rnd.next();
+        var rand_lz: u32 = @clz(rand);
+        if (rand_lz >= 41) {
+            @branchHint(.unlikely);
+            rand_lz = 41 + @clz(rnd.next());
+            if (rand_lz == 41 + 64) {
+                @branchHint(.unlikely);
+                rand_lz += @clz(@as(u32, @truncate(rnd.next())) | 0x7FF);
+            }
+        }
+        const mantissa: u23 = @truncate(rand);
+        const exponent = @as(u32, 126 - rand_lz) << 23;
+        const u: f32 = @bitCast(exponent | mantissa);
+        v.* = offset + scale * (u * 2 - 1);
+    }
+}
+
 /// A pack being written: random tensors into a safetensors map.
 pub const Pack = struct {
     map: mlx.mlx_map_string_to_array,
@@ -54,8 +75,7 @@ pub const Pack = struct {
         for (shape) |d| n *= @intCast(d);
         const host = try testing.allocator.alloc(f32, n);
         defer testing.allocator.free(host);
-        const r = p.rnd.random();
-        for (host) |*v| v.* = offset + scale * (r.float(f32) * 2 - 1);
+        fillUniform(&p.rnd, host, scale, offset);
         const f = mlx.mlx_array_new_data(host.ptr, shape.ptr, @intCast(shape.len), .float32);
         defer _ = mlx.mlx_array_free(f);
         var out = mlx.mlx_array_new();
@@ -254,4 +274,16 @@ fn expectStateEqual(got: Array, want: Array) !void {
 /// The base's test cache slot behind a block's `Ctx`.
 pub fn slotOf(c: *const block.Ctx) *cache_ops.Slot {
     return @ptrCast(@alignCast(c.cache().?));
+}
+
+test "fixture fillUniform: bit-identical to std.Random.float(f32)" {
+    var fast = std.Random.DefaultPrng.init(0xfeed_face);
+    var ref = std.Random.DefaultPrng.init(0xfeed_face);
+    var got: [1024]f32 = undefined;
+    fillUniform(&fast, &got, 0.25, 0.5);
+    const r = ref.random();
+    for (got) |v| {
+        const want: f32 = 0.5 + 0.25 * (r.float(f32) * 2 - 1);
+        try testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(v)));
+    }
 }

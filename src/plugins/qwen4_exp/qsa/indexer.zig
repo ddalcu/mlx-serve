@@ -826,9 +826,29 @@ test "qsa mask: the all-visible skip must not hand a NULL sheet to an mlx op (kv
     for ([_]c_int{ 2049, 2052, 2068, 2100, 4100 }) |kv| {
         // `nb` is the complete-block count, floor(kv/ratio).
         const nb = @divTrunc(kv, ratio);
+        const tie = try tieBias(s, nb);
+        defer _ = mlx.mlx_array_free(tie);
         for ([_]c_int{ 1, 31, 1024 }) |seq_len| {
             if (seq_len > kv) continue;
             const offset = kv - seq_len;
+            const all_vis = qsaAllBlocksVisible(offset, nb, ratio);
+            const scores = try qsaRandScoresF32(rnd, &[_]c_int{ batch, seq_len, nb });
+            defer _ = mlx.mlx_array_free(scores);
+            const sheet = try qsaVisSheetForTest(s, offset, seq_len, nb, ratio);
+            defer _ = mlx.mlx_array_free(sheet);
+
+            if (!all_vis) {
+                const ref = try qsaSelectMaskOps(std.testing.allocator, s, scores, sheet, tie, offset, seq_len, kv, nb, ratio, 512, batch);
+                defer _ = mlx.mlx_array_free(ref);
+                try mlx.check(mlx.mlx_array_eval(ref));
+                continue;
+            }
+
+            var ones = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ones);
+            try mlx.check(mlx.mlx_ones(&ones, &[_]c_int{ 1, seq_len, nb }, 3, .bool_, s));
+            try std.testing.expect(try qsaArraysAllEqual(sheet, ones, s));
+
             var topk_buf: [11]c_int = undefined;
             topk_buf[0] = nb;
             topk_buf[1] = nb + 4;
@@ -837,22 +857,10 @@ test "qsa mask: the all-visible skip must not hand a NULL sheet to an mlx op (kv
 
             for (topk_buf) |block_topk| {
                 if (block_topk <= 0) continue;
-                const scores = try qsaRandScoresF32(rnd, &[_]c_int{ batch, seq_len, nb });
-                defer _ = mlx.mlx_array_free(scores);
-                const tie = try tieBias(s, nb);
-                defer _ = mlx.mlx_array_free(tie);
-                const sheet = try qsaVisSheetForTest(s, offset, seq_len, nb, ratio);
-                defer _ = mlx.mlx_array_free(sheet);
-
                 const ref = try qsaSelectMaskOps(std.testing.allocator, s, scores, sheet, tie, offset, seq_len, kv, nb, ratio, block_topk, batch);
                 defer _ = mlx.mlx_array_free(ref);
                 try mlx.check(mlx.mlx_array_eval(ref));
 
-                if (!qsaAllBlocksVisible(offset, nb, ratio)) continue;
-                var ones = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(ones);
-                try mlx.check(mlx.mlx_ones(&ones, &[_]c_int{ 1, seq_len, nb }, 3, .bool_, s));
-                try std.testing.expect(try qsaArraysAllEqual(sheet, ones, s));
                 const null_vis = mlx.mlx_array{ .ctx = null };
                 const got = try qsaSelectMaskOps(std.testing.allocator, s, scores, null_vis, tie, offset, seq_len, kv, nb, ratio, block_topk, batch);
                 defer _ = mlx.mlx_array_free(got);

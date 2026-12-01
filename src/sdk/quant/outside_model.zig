@@ -289,10 +289,38 @@ pub fn readMemory() Reading {
 pub const Rungs = struct {
     ctx: *const anyopaque,
     at: *const fn (ctx: *const anyopaque, context: u64) quant_abi.BankBudget,
+    /// Exactly this context, or the load fails (`StreamedRowsDoNotFit`).
     ctx_size: ?u64,
     rungs: []const u64,
     min_rows: u32,
     fallback: u64,
+    /// This context if its rows fit at all, else the rungs under it.
+    at_most: ?u64 = null,
+    /// The most the host serves: rungs past it are skipped (0 = none).
+    bound: u64 = 0,
+
+    /// The context the bank opens for: `ctx_size`, else `at_most` when its rows fit, else the largest rung under the
+    /// bound that keeps `min_rows` prompt rows, else the fallback (under the bound).
+    pub fn pick(r: Rungs, f: *const outside.Format, geo: quant_abi.BankGeometry) !u64 {
+        if (r.ctx_size) |n| return n;
+        var bound = r.bound;
+        if (r.at_most) |n| {
+            if (f.bankRows(geo, r.at(r.ctx, n))) |fit| {
+                if ((fit orelse return error.StreamedBankUnclaimed).prompt >= 1) return n;
+            } else |e| if (e != error.StreamedRowsDoNotFit) return e;
+            bound = if (bound > 0) @min(bound, n) else n;
+        }
+        return r.search(bound, f, geo);
+    }
+
+    fn search(r: Rungs, bound: u64, f: *const outside.Format, geo: quant_abi.BankGeometry) !u64 {
+        for (r.rungs) |rung| {
+            if (bound > 0 and rung > bound) continue;
+            const fit = (f.bankRows(geo, r.at(r.ctx, rung)) catch |e| if (e == error.StreamedRowsDoNotFit) continue else return e) orelse return error.StreamedBankUnclaimed;
+            if (fit.prompt >= r.min_rows) return rung;
+        }
+        return if (bound > 0) @min(r.fallback, bound) else r.fallback;
+    }
 };
 
 /// The host's room for a bank (`LoadCtx.stream_room`) past the memory in use now, in either phase.
@@ -327,10 +355,7 @@ pub fn openBank(f: *const outside.Format, geo: quant_abi.BankGeometry, budget: B
     const at: quant_abi.BankBudget = switch (budget) {
         .fixed => |b| b,
         .rungs => |r| blk: {
-            context = r.ctx_size orelse for (r.rungs) |rung| {
-                const fit = (f.bankRows(geo, r.at(r.ctx, rung)) catch |e| if (e == error.StreamedRowsDoNotFit) continue else return e) orelse return error.StreamedBankUnclaimed;
-                if (fit.prompt >= r.min_rows) break rung;
-            } else r.fallback;
+            context = try r.pick(f, geo);
             break :blk r.at(r.ctx, context);
         },
         .fit => |fit| blk: {
@@ -527,6 +552,24 @@ test "outside model: a bank opens at a fixed budget, or at the largest rung keep
     try testing.expectEqual(@as(u64, 640), low.context);
     try testing.expectEqual(@as(u64, 990), Toy.last_budget.prompt);
     low.bank.close();
+    // The host's bound skips the rungs past it: the bank never bills more than the host advertises.
+    r.min_rows = 4;
+    r.bound = 30000;
+    const bounded = try openBank(l.format.?, geo, .{ .rungs = r }, s);
+    try testing.expectEqual(@as(u64, 6400), bounded.context);
+    bounded.bank.close();
+    // `--ctx-size` asks at most: served when its rows fit at all, else the rungs under it.
+    r.bound = 0;
+    r.at_most = 40000;
+    const asked = try openBank(l.format.?, geo, .{ .rungs = r }, s);
+    try testing.expectEqual(@as(u64, 40000), asked.context);
+    asked.bank.close();
+    r.at_most = 60000;
+    const under = try openBank(l.format.?, geo, .{ .rungs = r }, s);
+    try testing.expectEqual(@as(u64, 32000), under.context);
+    under.bank.close();
+    r.at_most = null;
+    r.min_rows = 10;
     // A model's own context wins.
     r.ctx_size = 64;
     const own = try openBank(l.format.?, geo, .{ .rungs = r }, s);

@@ -1,0 +1,9 @@
+--- a/mlx/c/private/io.h
++++ b/mlx/c/private/io.h
+@@ -1,5 +1,6 @@
+ #ifndef MLX_IO_PRIVATE_H
+ #define MLX_IO_PRIVATE_H
+ 
++#include <format>
+ #include <iostream>
+ #include <streambuf>

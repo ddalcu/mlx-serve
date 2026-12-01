@@ -15,6 +15,7 @@
 | **DeepSeek V4.1 Flash** | `deepseek_v41` | DeepSeek-V4.1-Flash: the MLX packs (pipenetwork's REAP50, Jundot's oQ) and the OpensourceWTF EXL3 streaming repack through the `turboexl3_ds41` plugin (experts stream from SSD; a 128 GB Mac serves it); an MLX pack too large for memory streams its experts with the per-model `stream_experts` setting. Engram tables stay on disk | V4.1 DSML tools, thinking default on, effort low/medium/high/max | -- |
 | **GLM-5.3 Flash** | `glm5_next`, `glm5_next_text` | Z.ai GLM-5.3-Flash (320B-A18B, KDA + DSA hybrid MoE, 1M ctx). MLX packs such as `TensorFold/GLM-5.3-Flash-MLX-oQ4-MTP` (oMLX 0.7.1 oQ), Sushi packs with their DFlash2 drafter, `nvidia/GLM-5.3-Flash-FP4-Local` as published (about 175 GiB: a 256 GB Mac); a streaming repack (`expert_streaming`) is refused by name. The pack's MTP head drafts | GLM tags, thinking default on, effort low/high/max | GLM-5.3-Flash ViT (images) |
 | **Inkling Small** | `inkling_mm_model` | Thinking Machines Inkling Small (276B-A12B MoE, 2-bit) | role-less channel messages | -- |
+| **Inkling 2 Mini** | `inkling2_loop` | Thinking Machines Inkling 2 Mini (26.4B-A3.4B looped MoE; the release as published or mlx-lm layout packs; drafts with its bundled head, batched decode) | role-less channel messages | Own ViT tower |
 | **Hunyuan 3** | `hy_v3` | `Hy3-295B-Instruct` (295B-A21B MoE, 2-bit) | Hunyuan tags | -- |
 | **Laguna** | `laguna` | poolside Laguna S 2.1 / XS (117.6B-A8.5B MoE coder, nvfp4) | GLM tags, pre-opened think | -- |
 | **Kolibri-1** | `kolibri1` | [`here-be-dragons-ai/Kolibri-1-MLX-3bit`](https://huggingface.co/here-be-dragons-ai/Kolibri-1-MLX-3bit) (78B-A3.5B MoE, 33 GiB) | ChatML, `reasoning_effort` | -- |
@@ -28,7 +29,7 @@
 | **Embeddings** | `bert`, `gemma3_text`, `embedding_gemma2`, `qwen3` | bge, mxbai, EmbeddingGemma 1 and 2 (2: 768 dims, `dimensions` down to 128, 8192 tokens, text, image and video), Qwen3-Embedding (pooling read from the checkpoint) | n/a | EmbeddingGemma 2: SigLIP (images, video) |
 | **Anything else as GGUF** | via embedded llama.cpp | any `.gguf` on HuggingFace | per-template | -- |
 
-Media models live in the same registry and are classified the same way: FLUX.2, Krea-2, Mage-Flow, Qwen-Image-2.1, MOSS-Image and MiniMax-H3-Image (image), Qwen3-TTS, Kokoro, Breeze-TTS-2, Ming-3.0-tts, ACE-Step and MiniMax Music 3 (speech + music), LTX-Video 2.3 / 2.5 and MiniMax-H3 (video), Hunyuan3D-2.1 (3D). A chat request naming one of them gets a 400 that names the endpoint to use instead.
+Media models live in the same registry and are classified the same way: FLUX.2, Krea-2, Mage-Flow, Qwen-Image-2.1, MOSS-Image, Ming-Image and MiniMax-H3-Image (image), Qwen3-TTS, Kokoro, Breeze-TTS-2, Ming-3.0-tts, ACE-Step and MiniMax Music 3 (speech + music), LTX-Video 2.3 / 2.5 and MiniMax-H3 (video), Hunyuan3D-2.1 (3D). A chat request naming one of them gets a 400 that names the endpoint to use instead.
 
 Any quantized MLX model using one of the above architectures works natively. Anything else can be served as GGUF through the embedded llama.cpp engine — just pick the `.gguf` file in the Model Browser and the server auto-routes by format. Models with unsupported architectures are flagged in the Model Browser but can still be downloaded.
 

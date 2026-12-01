@@ -27,6 +27,7 @@ const drafter_mod = @import("plugins/gemma4/assistant_drafter.zig");
 const mtp_mod = @import("sdk/spec/mtp/mtp.zig");
 const chat_mod = @import("host/chat/chat.zig");
 const server_mod = @import("host/http/server.zig");
+const memory_ceiling = @import("host/registry/memory_ceiling.zig");
 const ablation_api = @import("host/api/ablation.zig");
 const launchSsmCheckpointStride = @import("engines/mlx/admission/hot_cache_plan.zig").launchSsmCheckpointStride;
 const scheduler_mod = @import("engines/mlx/scheduler.zig");
@@ -42,6 +43,7 @@ const llama_load = @import("engines/llama/load.zig");
 const llama_policy = @import("engines/llama/policy.zig");
 const gen_mod = @import("host/media_jobs/gen.zig");
 const cli_mod = @import("host/cli/cli.zig");
+const keyfile = @import("host/keyfile.zig");
 
 // codesign names an executable after its embedded Info.plist; without one it makes up a new name for
 // every build, and the Neural Engine keeps compiled programs per signing name: each app update
@@ -104,9 +106,7 @@ var ds4_dspark: bool = false;
 // lossy int8/fp16). File-level like ds4_dspark so the headless serve path
 // reads the same flag (the runHeadlessServe flag-eater class).
 var ane_prefill: bool = false;
-// `--ane`: serve dense qwen3_5 and Qwen3 MLX packs on the Neural Engine; `--ane-slots`: requests each such
-// model runs at once. File-level for the same reason.
-var ane_serve: bool = false;
+// `--ane-slots`: requests each model on the Neural Engine runs at once (`--ane` is `server_mod.launch().ane`).
 var ane_slots: u32 = 1;
 // Pre-fault weights and pre-compile kernels at load: on by default, `--no-warmup-eager` opts out (minimal-footprint
 // deployments). `--warmup-full`: a build's first load of a model serves its whole warm plan before it reports ready.
@@ -149,6 +149,8 @@ fn printUsage(io: std.Io) void {
         \\                      (every pulled model loads on demand by name)
         \\  worker              Lend this Mac to another Mac's --dist host:
         \\                      --coordinator <ip:port> --device <rdma_enX>
+        \\                      [--rank k --size n] (default 1 of 2; past a pair
+        \\                      --device lists the port facing each rank, own `-`)
         \\                      [--model-dir <dir>]... (default ~/.mlx-serve/models)
         \\  dist-probe          Measure the RDMA link: --rank 0|1 --coordinator
         \\                      <ip:port> --device <rdma_enX> [--soak N]
@@ -164,8 +166,9 @@ fn printUsage(io: std.Io) void {
         \\Options:
         \\  --model <dir>       Path to MLX model directory
         \\  --serve             Start HTTP server mode (the default unless --prompt)
-        \\  --host <ip>         Bind address (default: 0.0.0.0 — open to the local
-        \\                      network; a future version will default to 127.0.0.1)
+        \\  --host <ip>         IPv4 bind address or localhost (default: 0.0.0.0 —
+        \\                      open to the local network; a future version will
+        \\                      default to 127.0.0.1)
         \\  --port <n>          Bind port (default: 11234)
         \\  --ctx-size <n>      Maximum context length (default: model max)
         \\  --config-overrides <json>   JSON object deep-merged into EVERY
@@ -434,6 +437,24 @@ fn printUsage(io: std.Io) void {
         \\  --wired-margin-gib <n>
         \\                      How far under iogpu.wired_limit_mb a plan may
         \\                        reach (default: 8, integers 2..32).
+        \\  --gpu-ceiling-gib <n>
+        \\                      Plan every memory bill (load, context, a
+        \\                        streamed expert bank) as if the GPU's
+        \\                        working set were <n> GiB (integers 4..4096;
+        \\                        default: the machine's). Never above this
+        \\                        Mac's own Metal working set: above it, the
+        \\                        server warns and plans with the Mac's. Wins
+        \\                        over MLX_SERVE_GPU_CEILING_MB.
+        \\  --memory-preset <name>
+        \\                      --gpu-ceiling-gib for a named Mac: its RAM
+        \\                        less 16 GiB:
+    ++ " " ++ memory_ceiling.memory_preset_list ++ ".\n" ++
+        \\                        Give it or --gpu-ceiling-gib, not both. A preset
+        \\                        sets the ceiling only: any model runs under
+        \\                        any preset (what does not fit streams from
+        \\                        the SSD or is refused at load, named).
+        \\
+    ++
         \\  --tokenize-cache-entries <n>
         \\                      Per-model LRU cache of chat-template render +
         \\                        tokenize results (default: 4). Skips re-
@@ -520,10 +541,19 @@ fn printUsage(io: std.Io) void {
         \\  --api-key-strict    Require the key from loopback too (localhost is
         \\                        exempt by default). For embedders that want
         \\                        "only the key holder drives inference" on a
-        \\                        shared machine. No effect without --api-key.
+        \\                        shared machine. No effect without a key.
         \\  --api-key-env <VAR> Read the key from environment variable VAR
         \\                        instead of argv (the process table is
         \\                        world-readable). Unset/empty VAR = no auth.
+        \\  --api-key-file <path>
+        \\                      Read the key from a file: for root/system
+        \\                        daemons the secret then lives in neither
+        \\                        argv nor the environment. The file must be
+        \\                        a regular file the server's user owns, mode
+        \\                        0600, non-empty and at most 4095 bytes
+        \\                        after trimming whitespace; a bad file stops
+        \\                        the launch. Give one of --api-key,
+        \\                        --api-key-env, --api-key-file.
         \\  --lan-share <all|id,...>
         \\                      Share models with the local network: advertise
         \\                        this server over Bonjour and let LAN clients
@@ -547,6 +577,15 @@ fn printUsage(io: std.Io) void {
         \\  --dist-coordinator <ip:port>  This Mac's address the worker dials
         \\  --dist-device <rdma_enX>  The RDMA port facing the worker (`ibv_devinfo`)
         \\  --dist-split <n>    Pipeline: layers kept here (default: by free memory)
+        \\  --dist-size <n>     Macs in the group, this one included (default 2).
+        \\                        Past 2: DeepSeek-V4.1 with --dist tensor only;
+        \\                        --dist-device lists the port facing each rank
+        \\                        in rank order, this Mac's own `-` (rank 0), and
+        \\                        each worker runs `worker --rank k --size n`
+        \\  --dist-join-timeout <s>  How long after startup a missing worker reads as
+        \\                        the group forming before the log names its rank
+        \\                        (default 0 for a pair, 600 past it; the load
+        \\                        fails with 503 at once either way)
         \\  --log-level <lvl>   Log level: error, warn, info, debug (default: info)
         \\  --log-file <path>   Persist the server log ("off" disables).
         \\                      Default: ~/.mlx-serve/logs/mlx-serve-<port>.log
@@ -575,6 +614,8 @@ pub fn main(init: std.process.Init) !void {
     server_mod.applyGpuCeilingEnv();
     mlx.exportCudaHome();
     mlx.exportPtxCacheDir(@import("mlx_stamp").bytes);
+    // v0.33 routes a large affine qmm to an int8 MMA path; pin to fp until the contract proves it.
+    server_mod.applyMlxInt8Pin();
 
     // mlx-c's default handler exits the process; latch MLX failures instead (#353).
     mlx.installErrorHandler();
@@ -702,6 +743,8 @@ pub fn main(init: std.process.Init) !void {
     var dist_device: ?[]const u8 = null;
     var dist_split: ?u32 = null;
     var dist_model: ?[]const u8 = null;
+    var dist_size: u32 = 2;
+    var dist_join_timeout: ?u32 = null;
     var timeout: u32 = 300; // seconds, 0 = no timeout
     var reasoning_budget: i32 = -1; // -1 = unlimited
     var no_vision = false;
@@ -724,6 +767,9 @@ pub fn main(init: std.process.Init) !void {
     var kv_attn_mode: server_mod.KvAttnMode = .auto;
     var ablation_profiles: ?[]const u8 = null;
     var ablation_key_file: ?[]const u8 = null;
+    var api_key_file: ?[]const u8 = null;
+    var api_key_given = false;
+    var api_key_env_given = false;
     // Plan 05 Phase D: multi-model caps. Defaults aim for "comfortable on
     // 32–64 GB systems running Gemma 4 E4B-class models". Override via the
     // CLI flags below; the Swift app exposes them under Advanced settings.
@@ -738,6 +784,8 @@ pub fn main(init: std.process.Init) !void {
     var engine_override: ?gguf_meta.Engine = null;
     var log_level_explicit = false;
     var decode_share_flag: ?[]const u8 = null;
+    var gpu_ceiling_gib: ?u64 = null;
+    var memory_preset: ?u64 = null;
     var i: usize = arg_start;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--version")) {
@@ -778,6 +826,10 @@ pub fn main(init: std.process.Init) !void {
             i += 1;
             host = args[i];
             host_explicit = true;
+            if (server_mod.parseIp4(host) == null) {
+                log.err("--host takes an IPv4 address or localhost, got '{s}'\n", .{host});
+                std.process.exit(1);
+            }
         } else if (std.mem.eql(u8, args[i], "--serve")) {
             serve_mode = true;
         } else if (std.mem.eql(u8, args[i], "--stream")) {
@@ -817,6 +869,12 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--dist-split") and i + 1 < args.len) {
             i += 1;
             dist_split = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--dist-size") and i + 1 < args.len) {
+            i += 1;
+            dist_size = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--dist-join-timeout") and i + 1 < args.len) {
+            i += 1;
+            dist_join_timeout = try std.fmt.parseInt(u32, args[i], 10);
         } else if (std.mem.eql(u8, args[i], "--ctx-size") and i + 1 < args.len) {
             i += 1;
             ctx_size = try std.fmt.parseInt(u32, args[i], 10);
@@ -881,12 +939,14 @@ pub fn main(init: std.process.Init) !void {
             metrics_enabled = true;
         } else if (std.mem.eql(u8, args[i], "--api-key") and i + 1 < args.len) {
             i += 1;
+            api_key_given = true;
             // Borrowed from argv (lives for the process). Empty ⇒ leave open.
             if (args[i].len > 0) server_mod.g_api_key = args[i];
         } else if (std.mem.eql(u8, args[i], "--api-key-strict")) {
             server_mod.g_api_key_strict = true;
         } else if (std.mem.eql(u8, args[i], "--api-key-env") and i + 1 < args.len) {
             i += 1;
+            api_key_env_given = true;
             // The key read from a named environment variable instead of argv:
             // the process table is world-readable, argv with it. Same
             // borrow-for-the-process lifetime as --api-key; empty/unset
@@ -901,6 +961,9 @@ pub fn main(init: std.process.Init) !void {
                     if (key.len > 0) server_mod.g_api_key = key;
                 }
             }
+        } else if (std.mem.eql(u8, args[i], "--api-key-file") and i + 1 < args.len) {
+            i += 1;
+            api_key_file = args[i];
         } else if (std.mem.eql(u8, args[i], "--lan-share") and i + 1 < args.len) {
             i += 1;
             // Borrowed from argv, like --api-key. serve() starts the LAN
@@ -931,7 +994,7 @@ pub fn main(init: std.process.Init) !void {
             // are named [ane] log lines at load.
             ane_prefill = true;
         } else if (std.mem.eql(u8, args[i], "--ane")) {
-            ane_serve = true;
+            server_mod.launch().ane = true;
         } else if (std.mem.eql(u8, args[i], "--ane-slots") and i + 1 < args.len) {
             i += 1;
             ane_slots = ane_lm.parseSlots(args[i]) catch {
@@ -1089,8 +1152,20 @@ pub fn main(init: std.process.Init) !void {
             server_mod.launch().ssm_checkpoint_max = std.fmt.parseInt(u32, args[i], 10) catch 16;
         } else if (std.mem.eql(u8, args[i], "--os-reserve-gib") and i + 1 < args.len) {
             i += 1;
-            @import("sdk/util/system.zig").os_reserve_override = status.parseOsReserveGib(args[i]) catch {
+            @import("sdk/util/system.zig").osReserveOverride().* = status.parseOsReserveGib(args[i]) catch {
                 log.err("--os-reserve-gib: expected an integer 0..64, got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+        } else if (std.mem.eql(u8, args[i], "--gpu-ceiling-gib") and i + 1 < args.len) {
+            i += 1;
+            gpu_ceiling_gib = memory_ceiling.parseGpuCeilingGib(args[i]) catch {
+                log.err("--gpu-ceiling-gib: expected an integer {d}..{d}, got '{s}'\n", .{ memory_ceiling.min_ceiling_gib, memory_ceiling.max_ceiling_gib, args[i] });
+                std.process.exit(1);
+            };
+        } else if (std.mem.eql(u8, args[i], "--memory-preset") and i + 1 < args.len) {
+            i += 1;
+            memory_preset = memory_ceiling.parseMemoryPreset(args[i]) catch {
+                log.err("--memory-preset: expected one of {s}, got '{s}'\n", .{ memory_ceiling.memory_preset_list, args[i] });
                 std.process.exit(1);
             };
         } else if (std.mem.eql(u8, args[i], "--wired-margin-gib") and i + 1 < args.len) {
@@ -1220,6 +1295,42 @@ pub fn main(init: std.process.Init) !void {
             log.err("unrecognized argument '{s}' — {s}\n", .{ args[i], reason.hint() });
             std.process.exit(1);
         }
+    }
+    if (memory_ceiling.ceilingFlag(gpu_ceiling_gib, memory_preset) catch {
+        log.err("--gpu-ceiling-gib and --memory-preset both set the GPU ceiling: give one\n", .{});
+        std.process.exit(1);
+    }) |c| memory_ceiling.forceGpuCeiling(c.bytes, c.flag);
+
+    // The key has one source: a launch line naming two of the three silently
+    // picks whichever arm runs last, which is not what was asked for.
+    {
+        var sources: usize = 0;
+        if (api_key_given) sources += 1;
+        if (api_key_env_given) sources += 1;
+        if (api_key_file != null) sources += 1;
+        if (sources > 1) {
+            log.err("--api-key, --api-key-env and --api-key-file all set the API key: give one\n", .{});
+            std.process.exit(1);
+        }
+    }
+    // Fail closed: an explicitly requested key file that cannot be loaded
+    // stops the launch, it never falls back to an open server. The error
+    // names the path and the reason, never the key itself.
+    if (api_key_file) |path| {
+        if (path.len == 0) {
+            log.err("--api-key-file refused: the path is empty\n", .{});
+            std.process.exit(1);
+        }
+        const key = keyfile.readTrimmedKey(allocator, path) catch |e| {
+            log.err("--api-key-file {s} refused: {s}\n", .{ path, keyfile.reason(e) });
+            std.process.exit(1);
+        };
+        if (key.len == 0) {
+            log.err("--api-key-file {s} refused: the file is empty (or only whitespace)\n", .{path});
+            std.process.exit(1);
+        }
+        // Allocated for the process, like the argv borrow --api-key uses.
+        server_mod.g_api_key = key;
     }
     if (!server_mod.mtpAllowedByDefault(mtp_forced, mlx.metalKernelsAvailable(), mlx.cudaAvailable())) enable_mtp = false;
 
@@ -1496,7 +1607,7 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(1);
         };
         log.info("[dist] cluster host at {s}: the worker can join any time\n", .{coordinator});
-        try err_name.check(mlx_engine.api().cluster_connect(io, allocator, coordinator, device, @intFromEnum(mode), group_model, dist_split));
+        try err_name.check(mlx_engine.api().cluster_connect(io, allocator, coordinator, device, @intFromEnum(mode), group_model, dist_split, dist_size, dist_join_timeout));
     }
 
     if (serve_mode) {
@@ -1597,6 +1708,7 @@ pub fn main(init: std.process.Init) !void {
     }
     config.applyTokenizer(tok, chat_config.eos_token);
     if (config.radio_vision) chat_config.video_placeholder = "<img>";
+    chat_config.media_ids = config.mediaPlaceholderIds();
 
     const load_vision = config.has_vision and !no_vision;
 
@@ -1728,7 +1840,7 @@ const logResolveGgufError = model_discovery.logResolveGgufError;
 /// Registry resident-memory cap: the user's explicit value, or Metal's working-set limit.
 /// 0 = query failed → unlimited (the count cap still applies).
 fn autoResidentMemBytes(explicit: bool, val: u64) u64 {
-    return model_registry_mod.ModelRegistry.residentMemCap(explicit, val, mlx.maxRecommendedWorkingSet());
+    return model_registry_mod.ModelRegistry.residentMemCap(explicit, val, memory_ceiling.deviceWorkingSet());
 }
 
 fn dirBasename(path: []const u8) []const u8 {
@@ -1863,7 +1975,7 @@ fn withLaunchFlags(base: LoadParams, spec: SpecLoadFlags, kv: KVQuantConfig) Loa
     p.launch_warmup_eager = warmup_eager;
     p.warmup_full = warmup_full;
     p.ane_prefill = ane_prefill;
-    p.ane = ane_serve;
+    p.ane = server_mod.launch().ane;
     p.ane_slots = ane_slots;
     p.ane_resolvers = true;
     p.ds4_mtp = ds4_mtp;

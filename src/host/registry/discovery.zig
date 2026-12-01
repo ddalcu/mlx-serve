@@ -170,6 +170,7 @@ const GgufScan = gguf_files.GgufScan;
 const scanLlmGguf = gguf_files.scanLlmGguf;
 
 pub const isGgufModelPath = gguf_files.isGgufModelPath;
+pub const hasShardFolder = gguf_files.hasShardFolder;
 
 pub const resolveGgufFile = gguf_files.resolveGgufFile;
 
@@ -584,7 +585,7 @@ fn tryAddModel(
     // all, and the ones that do (unsloth) ship the ORIGINAL model's — an
     // MLX classification would cold-load into a missing-safetensors failure.
     const model_type: []const u8 = blk: {
-        const scan = scanLlmGguf(io, allocator, &sub) catch GgufScan{};
+        const scan = scanLlmGguf(io, allocator, &sub, .{ .shard_folders = id_prefix.len > 0 }) catch GgufScan{};
         if (scan.pick) |p| {
             allocator.free(p);
             bytes = scan.pick_bytes;
@@ -749,7 +750,7 @@ pub fn probeModelDir(io: std.Io, allocator: std.mem.Allocator, abs_path: []const
     gguf: {
         var sub = dir.openDir(io, base, .{ .iterate = true }) catch break :gguf;
         defer sub.close(io);
-        const scan = scanLlmGguf(io, allocator, &sub) catch break :gguf;
+        const scan = scanLlmGguf(io, allocator, &sub, .{ .shard_folders = true }) catch break :gguf;
         if (scan.pick) |p| {
             allocator.free(p);
             return .{
@@ -811,6 +812,13 @@ pub const StubMeta = struct {
     hidden_size: u32 = 0,
     num_hidden_layers: u32 = 0,
     max_position_embeddings: u32 = 0,
+    /// A plugin's stub parse filled this (`applyServedStub`).
+    served_pack: bool = false,
+    /// A served pack's shell `context_cap`, the context it serves at most (`ModelConfig.contextCap`; 0 = uncapped).
+    context_cap: u32 = 0,
+    /// A served pack whose weights stream (`Caps.streamed_weights`), or that can on `stream_experts`.
+    streamed: bool = false,
+    experts_stream: bool = false,
     quant_bits: u32 = 0,
     is_moe: bool = false,
     /// The dir ships an MTP head (sidecar or in-checkpoint) the server can load.
@@ -963,6 +971,10 @@ fn applyServedStub(meta: *StubMeta, st: mlx_engine.PluginStub) void {
     meta.hidden_size = st.shell.hidden_size;
     meta.num_hidden_layers = st.shell.num_hidden_layers;
     meta.max_position_embeddings = std.math.cast(u32, st.shell.max_position_embeddings) orelse std.math.maxInt(u32);
+    meta.served_pack = true;
+    meta.context_cap = std.math.cast(u32, st.shell.context_cap) orelse std.math.maxInt(u32);
+    meta.streamed = st.caps.streamed_weights;
+    meta.experts_stream = st.caps.experts_stream;
     meta.quant_bits = st.shell.quant.bits;
     meta.is_moe = st.caps.moe;
     meta.has_vision = st.caps.images;
@@ -2396,4 +2408,28 @@ test "resolveGgufFile: an embedding GGUF is never the chat model, and says so by
     defer res.deinit();
     try testing.expectEqual(@as(usize, 1), res.models.len);
     try testing.expectEqualStrings("mixed", res.models[0].id);
+}
+
+test "discoverModels finds a split quant in its quant folder, and an org folder is never a model" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "huihui-ai/X-GGUF/Q6_K_XL");
+    try tmp.dir.writeFile(io, .{ .sub_path = "huihui-ai/X-GGUF/Q6_K_XL/X-00001-of-00002.gguf", .data = "0123" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "huihui-ai/X-GGUF/Q6_K_XL/X-00002-of-00002.gguf", .data = "012345" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "huihui-ai/X-GGUF/README.md", .data = "x" });
+    // org2/flat-GGUF is itself a folder of shards: org2 must stay an org.
+    try tmp.dir.createDirPath(io, "org2/flat-GGUF");
+    try tmp.dir.writeFile(io, .{ .sub_path = "org2/flat-GGUF/M-00001-of-00002.gguf", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "org2/flat-GGUF/M-00002-of-00002.gguf", .data = "x" });
+
+    var result = try discoverModelsInDir(io, allocator, tmp.dir, "/root");
+    defer result.deinit();
+    try testing.expectEqual(@as(usize, 2), result.models.len);
+    try testing.expectEqualStrings("huihui-ai/X-GGUF", result.models[0].id);
+    try testing.expectEqualStrings("/root/huihui-ai/X-GGUF", result.models[0].path);
+    try testing.expectEqualStrings("gguf", result.models[0].model_type);
+    try testing.expectEqual(@as(?u64, 10), result.models[0].bytes_on_disk);
+    try testing.expectEqualStrings("org2/flat-GGUF", result.models[1].id);
 }

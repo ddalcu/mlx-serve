@@ -210,9 +210,9 @@ struct SettingsView: View {
         // would never render.
         SettingsSection(
             category: .about,
-            subtitle: "mlx-serve is free and open source, made by one person, and questions and bug reports are welcome."
+            subtitle: "mlx-serve is free and open source, supported by community members, and questions and bug reports are welcome."
         ) {
-            ForEach(CommunityLinks.all) { item in
+            ForEach(CommunityLinks.visible(donations: BuildFeatures.current.donationLinks)) { item in
                 SettingsRow(title: item.title, explainer: item.explainer) {
                     Link(L10n.text(item.actionLabel), destination: item.url)
                 }
@@ -779,6 +779,33 @@ fileprivate struct ServerLaunchDirty {
 
 // MARK: - Model folders section
 
+/// Where downloads come from (`HubEndpointSetting`): the app reads it per request, the server at its next start.
+private struct HubEndpointRow: View {
+    @AppStorage(HubEndpointSetting.key) private var hub = ""
+
+    private static let explainer = "A Hugging Face mirror or company proxy, such as https://hf-mirror.com. Empty uses HF_ENDPOINT from your shell, else Hugging Face itself. The server uses it from its next start."
+
+    var body: some View {
+        let usable = HubEndpointSetting.isUsable(hub)
+        SearchableRow(searchText: ["Download models from", "Hugging Face", "mirror", "proxy", "HF_ENDPOINT", Self.explainer]) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(L10n.text("Download models from"))
+                        .font(.app(.rowTitle))
+                    Spacer(minLength: 12)
+                    TextField("", text: $hub, prompt: Text(verbatim: DownloadManager.defaultHub))
+                        .textFieldStyle(.roundedBorder).multilineTextAlignment(.trailing)
+                        .frame(width: 260).font(.app(.body))
+                }
+                Text(usable ? L10n.text(Self.explainer) : L10n.text(HubEndpointSetting.notUsed))
+                    .font(.app(.explainer))
+                    .foregroundStyle(usable ? Color.secondary : Color.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
 /// One row showing the user-configured extra discovery root. The path is
 /// rendered verbatim (raw, not standardized) so the user sees exactly what
 /// they picked; discovery silently skips it when it doesn't resolve to an
@@ -798,6 +825,7 @@ private struct ModelFoldersSectionContent: View {
     var body: some View {
         if BuildFeatures.current.customModelFolders { defaultFolderRow }
         customFolderRow
+        HubEndpointRow()
     }
 
     // MARK: - Default (download destination)
@@ -2142,6 +2170,18 @@ private struct ServerSectionContent: View {
                 .frame(width: 180).font(.app(.body))
             }
         }
+        if let m = meta["apiKeyStrict"] {
+            SettingsRow(
+                title: m.title,
+                explainer: m.explainer,
+                isDirty: dirty.dirty(\.apiKeyStrict)
+            ) {
+                Toggle("", isOn: $appState.serverOptions.apiKeyStrict)
+                    .labelsHidden()
+                    .toggleStyle(.switch).font(.app(.body))
+                    .disabled(appState.serverOptions.apiKey.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
         if let m = meta["toolAutocorrect"] {
             SettingsRow(
                 title: m.title,
@@ -2872,6 +2912,19 @@ private struct CommonPerformanceSectionContent: View {
                     Text("\(appState.serverOptions.tokenizeCacheEntries)")
                         .font(.app(.body).monospacedDigit())
                 }
+            }
+        }
+        if let m = meta["prefillChunk"] {
+            SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.prefillChunk)) {
+                Picker("", selection: opts.prefillChunk) {
+                    Text(L10n.text("Automatic")).font(.app(.body)).tag(0)
+                    ForEach([1024, 2048, 4096, 8192, 16384, 32768], id: \.self) { n in
+                        Text(verbatim: "\(n)").font(.app(.body)).tag(n)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(minWidth: 140).font(.app(.body))
             }
         }
     }

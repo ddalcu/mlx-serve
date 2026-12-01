@@ -67,7 +67,14 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
             .token_bytes = tokenBytes,
             .chat_template = chatTemplate,
             .render = null,
+            .context_for = contextFor,
         };
+
+        /// The sequence `open` gives `o`, before any open.
+        fn contextFor(o: *const abi.Open, out: *u32) callconv(.c) abi.Verdict {
+            out.* = if (o.context > 0) o.context else default_context;
+            return .{};
+        }
 
         const State = struct {
             book: Book,
@@ -645,6 +652,27 @@ test "llama adapter: the contract holds on a real GGUF" {
     const path = realGguf() orelse return error.SkipZigTest;
     const R = Adapter(bridge, testing.allocator);
     try contract.run(&R.table, .{ .model_dir = path, .model_type = "gguf", .config_json = "", .prompt = &.{ 1, 2, 3 }, .settings_json = "{\"seqs\":4}", .timeout_ms = 120_000, .gate_ms = 10_000 });
+}
+
+test "llama bridge: a channel marker renders its text and end of generation renders nothing on a real GGUF" {
+    if (!build_options.llama_engine) return error.SkipZigTest;
+    const path = realGguf() orelse return error.SkipZigTest;
+    const engine = try bridge.LlamaEngine.open(testing.allocator, path, .{});
+    defer engine.close();
+    const eos = try engine.detokenizeOne(testing.allocator, engine.eosToken());
+    defer testing.allocator.free(eos);
+    try testing.expectEqualStrings("", eos);
+    var checked: usize = 0;
+    for ([_][]const u8{ "<|end_message|>", "<|content_text|>", "<think>", "</think>", "<|channel>" }) |marker| {
+        const ids = try engine.tokenizeText(testing.allocator, marker, false);
+        defer testing.allocator.free(ids);
+        if (ids.len != 1 or engine.isEog(ids[0])) continue;
+        const piece = try engine.detokenizeOne(testing.allocator, ids[0]);
+        defer testing.allocator.free(piece);
+        try testing.expectEqualStrings(marker, piece);
+        checked += 1;
+    }
+    if (checked == 0) return error.SkipZigTest;
 }
 
 test "llama adapter: greedy tokens equal the plain bridge sequence on a real GGUF" {

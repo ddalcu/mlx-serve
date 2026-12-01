@@ -50,9 +50,14 @@ struct ServerOptions: Codable, Equatable {
     /// Optional API key (`--api-key`). When non-empty, remote (non-loopback)
     /// requests to the OpenAI/Anthropic/Ollama APIs AND the index page + metrics
     /// panel require it (Authorization: Bearer / x-api-key / HTTP Basic / query
-    /// param). Loopback is trusted, so this app (127.0.0.1) never needs to send
-    /// it — the key protects the server when bound to the network (0.0.0.0).
+    /// param). The app's own requests carry it (`APIClient.localKey`).
     var apiKey: String = ""
+    /// `--api-key-strict`: loopback must send the key too (off = this Mac is exempt).
+    var apiKeyStrict: Bool = false
+    /// Strict only means something with a key set.
+    var apiKeyStrictActive: Bool {
+        apiKeyStrict && !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
     /// Tool-call argument auto-correct (`--no-tool-autocorrect` disables). When
     /// true (default, mirrors the server's `g_tool_autocorrect`), parsed
     /// tool-call arguments are coerced to the types the tool schema declares
@@ -260,6 +265,9 @@ struct ServerOptions: Codable, Equatable {
     /// results. Applies to MLX, llama.cpp, and ds4 — same handler
     /// boundary on every path. 0 disables.
     var tokenizeCacheEntries: Int = 4
+    /// `--prefill-chunk` (MLX and ds4): the widest prefill chunk in tokens, a ceiling the
+    /// model's own cap still applies below. 0 = the server sizes it for this Mac (flag absent).
+    var prefillChunk: Int = 0
 
     // MARK: Per-request defaults (apply immediately, no restart)
     // 16384, not 4096: a thinking trace + agentic/code answer routinely blew
@@ -553,6 +561,7 @@ struct ServerOptions: Codable, Equatable {
         requestTimeout == other.requestTimeout &&
         enableMetrics == other.enableMetrics &&
         apiKey == other.apiKey &&
+        apiKeyStrictActive == other.apiKeyStrictActive &&
         toolAutocorrect == other.toolAutocorrect &&
         lanShareEnabled == other.lanShareEnabled &&
         lanShareAll == other.lanShareAll &&
@@ -591,7 +600,8 @@ struct ServerOptions: Codable, Equatable {
         llamaUbatch == other.llamaUbatch &&
         ssdStreaming == other.ssdStreaming &&
         mlxGguf == other.mlxGguf &&
-        tokenizeCacheEntries == other.tokenizeCacheEntries
+        tokenizeCacheEntries == other.tokenizeCacheEntries &&
+        prefillChunk == other.prefillChunk
     }
 
     // MARK: CLI args builder
@@ -692,9 +702,10 @@ struct ServerOptions: Codable, Equatable {
         if enableMetrics {
             args += ["--metrics"]
         }
-        let trimmedApiKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedApiKey.isEmpty {
-            args += ["--api-key", trimmedApiKey]
+        // The key rides the environment (`ServerManager.launch`): argv is in the world-readable process table.
+        if !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            args += ["--api-key-env", AgentConfigs.keyEnv]
+            if apiKeyStrict { args += ["--api-key-strict"] }
         }
         // Emit ONLY when disabled — the server default is on, so a default launch
         // stays flag-free (guarded by testDefaultLaunchOmitsAllMatchDefaultFlags).
@@ -820,6 +831,9 @@ struct ServerOptions: Codable, Equatable {
         if tokenizeCacheEntries != 4 {
             args += ["--tokenize-cache-entries", "\(tokenizeCacheEntries)"]
         }
+        if prefillChunk > 0 {
+            args += ["--prefill-chunk", "\(prefillChunk)"]
+        }
         // Generation defaults are read per request from generation-settings.json.
         // Opt-in escape hatch — omitted by default so the load pre-flight runs.
         if skipMemPreflight {
@@ -934,6 +948,7 @@ extension ServerOptions {
         if let v = try c.decodeIfPresent(Int.self, forKey: .requestTimeout) { requestTimeout = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .enableMetrics) { enableMetrics = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .apiKey) { apiKey = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .apiKeyStrict) { apiKeyStrict = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .toolAutocorrect) { toolAutocorrect = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .enablePLD) { enablePLD = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .pldDraftLen) { pldDraftLen = v }
@@ -1003,6 +1018,7 @@ extension ServerOptions {
         if let v = try c.decodeIfPresent(Bool.self, forKey: .ssdStreaming) { ssdStreaming = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .mlxGguf) { mlxGguf = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .tokenizeCacheEntries) { tokenizeCacheEntries = v }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .prefillChunk) { prefillChunk = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .defaultMaxTokens) { defaultMaxTokens = v }
         if let v = try c.decodeIfPresent(Double.self, forKey: .defaultTemperature) { defaultTemperature = v }
         if let v = try c.decodeIfPresent(Double.self, forKey: .defaultTopP) { defaultTopP = v }
@@ -1141,7 +1157,11 @@ extension ServerOptions {
             needsRestart: true),
         "apiKey": .init(
             title: "API key",
-            explainer: "A key other devices must send to use this server; this Mac never needs it.",
+            explainer: "A key other devices must send to use this server; this Mac is exempt unless the switch below is on.",
+            needsRestart: true),
+        "apiKeyStrict": .init(
+            title: "Require the key on this Mac too",
+            explainer: "Apps on this Mac must send the key as well; this app and the coding agents it launches send it for you.",
             needsRestart: true),
         "lanShareEnabled": .init(
             title: "Share my models on this network",
@@ -1315,6 +1335,10 @@ extension ServerOptions {
         "ssdStreaming": .init(
             title: "SSD weight streaming",
             explainer: "Read a DeepSeek-V4 GGUF from disk so it runs, a bit slower, on Macs with less memory. MLX packs always load fully into memory.",
+            needsRestart: true),
+        "prefillChunk": .init(
+            title: "Prefill chunk",
+            explainer: "How many prompt tokens MLX and ds4 read at a time. Larger can be faster on long prompts but leaves the prompt cache a little less memory; smaller can avoid a GPU timeout on very long prompts.",
             needsRestart: true),
         "tokenizeCacheEntries": .init(
             title: "Tokenize cache entries",

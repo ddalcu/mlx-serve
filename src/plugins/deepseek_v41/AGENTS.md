@@ -14,6 +14,9 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
 - `deepseek_v41.zig` (model), `engram.zig`, `vision.zig`. The legacy seam is deleted: a pack the plugin declines is
   refused by name (`load/init.zig`).
 - `streamed_test.zig`: the trunk with its experts streamed from the pack (`stream_experts`) bit-equal to the in-memory banks.
+- `ablation.zig`: per-slot directional ablation (`Caps.ablation`, `Forward.ablation`) armed on the slot's `State` so
+  every pass that writes the residual stream ablates, DSpark rounds and batched passes included; `MLX_SERVE_DIAG=dsv41-tap-dir=<dir>`
+  arms the calibration tap (f32 `[layers + 1, rows, dim]` npy plus a `.json` sidecar apiece, dir 0700, files 0600).
 - `fixtures/`: proof tapes recorded from the legacy forward (`fixtures/MANIFEST.md`).
 - `contract.zig`: kernel contract registrations of `kernels/*.metal`.
 - `decode/`: the fused decode kernels (`kernels/dec_*.metal`, one file a stage) a step or verify of up to `max_rows`
@@ -29,6 +32,10 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
 - `decode/moe_fp4.zig`: the MoE's two launches over mxfp4 routed experts (the Lossless pack), rows 1..6, built only
   without NAX (unmeasured on M5); `moe_up` / `moe_down` (NAX only) serve the affine 2/3-bit packs at group 64 or
   128 (the expert-pruned packs are 2-bit g128). Otherwise `routed` runs.
+- Under `tp` each `tpSum` is a CPU-stream JACCL all_sum, two a layer. With `MLX_METAL_FAST_SYNCH` (on in a group) MLX
+  hands off through its fences (`mlx/backend/metal/fence.cpp`): the GPU dispatches `input_coherent` and `fence_update`
+  before the sum and spins in the one-thread `fence_wait` kernel until the CPU finishes it, so the collective's wait
+  counts as GPU busy time. `DSV41_DEC_UBENCH` also times that hand-off without the network (decode.zig).
 - GGUF expert banks (`--mlx-gguf`, ISTA's GSQ-RCO sets) decode up to `region_rows` through `ffnDecodeGguf`
   (`moe_gu_gguf` + `moe_dn_gguf`, built per ggml type by `gguf.pluginKernel`) and prefill on the matrix units
   (`gguf.gatherNaxSwiGLU`), a K-quant bank a 32-weight slice at a time (`deq_<type>_s`); Q3_K decodes `routed`.
@@ -40,6 +47,9 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
 - `owns_decode_state`, `slot_state` + `batches_decode` (streamed: single-flight): active state in `dec_state`, other
   live slots in `parked`; decode and DSpark rounds batch through `extendBatched` (rows a state, projections shared,
   attention per state) and `dsparkDraftBatched`. Each State owns its pending capture.
+- `ablation`: a request's `Forward.ablation` is armed on the slot's state (`stateArm`) and freed with it; embedding,
+  attention, FFN/MoE, Engram value and rewind replays ablate, DSpark rounds included. Pair/tensor splits refuse it;
+  a snapshot keeps its ablation and key and resumes that variant; an unkeyed ablation never continues rows.
 - `prefix_cache` for unpaired instances whose bank holds every expert; a streaming bank (fewer prompt or decode slot
   rows than `num_experts`, `bankStreams`) and a Thunderbolt pair keep legacy resume.
   Snapshots retain every buffer and restore whole only at their own position; the engine owns finished history. Pairs
@@ -53,13 +63,18 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
   `spec.trunk_weight` lends the embedding and head; a pair's load re-reads `distributed.planFor` (idempotent).
 - A tensor pair (`InitOpts.tp`, `--dist tensor`) halves the experts and attention heads at load (the sliced `cfg` says so);
   both ranks run every layer and `tpSum` each attention and MoE output. Every rank must build the same sums in the same
-  order: `blockFused` and `batchedLayer` sum between their stages (`tpFfn`). DSpark drafts on rank 0 alone: its stages
-  load whole and sum nothing, and the worker follows each verify's rollback.
+  order: `blockFused` and `batchedLayer` sum between their stages (`tpFfn`).
+- DSpark under `tp` (rank 0's plan decides whether the stages load): every rank drafts on its slice of the stages and rows
+  of both heads, after rank 0's `tp_draft`; each Markov step gathers every rank's best `[value, id]`. A worker's verify
+  follow commits the kept main rows to its windows (`finishVerify`), or its next draft reads stale rows.
+- Under `tp` a plain decode step whose token is still on the GPU goes by bell alone: every rank gathers
+  rank 0's token in its graph (`tpToken`). Rank 0 pipes only the state the workers last stepped, where they left it
+  (distributed.zig `TpLive`, cleared by any other message), never a step a header carries (snapshot, verify, all rows).
 - Under `tp` the worker knows a state by the gen rank 0 gave it: every state rank 0 drops must reach `tpFree`, or the
   worker keeps it; a step on another state (`st != &dec_state`) is refused.
 - Under `tp` every aux snapshot rank 0 takes, restores, clones or frees reaches the worker by id (`tpSnap`); one taken
-  outside a step (`armPrompt` at a restored boundary) goes as `.capture`. The ranks' caches are equal (`tpStream`
-  asserts it), so the SSD tier writes rank 0's and a disk import sends the worker its tensors (`tpLoad`).
+  outside a step (`armPrompt`) goes as `.capture` with rank 0's position, closing the worker's open verify first. The
+  ranks' caches are equal (`tpStream`), so the SSD tier writes rank 0's and a disk import sends its tensors (`tpLoad`).
 - Under `tp` rank 0 alone holds the vision tower: a chunk's image rows ride with its step (`tp_step` `images`), the
   worker splices them at offset 0, so a rank's splice must depend only on the chunk's own rows (`chunkImageRows`).
 - Thinking default ON; effort vocabulary `dsv41`; DSML tools on OUR byte-pinned template.
@@ -125,10 +140,11 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
   (`wideLayer`), its routes predicted before the attention (`readAhead`) so the reads overlap it.
 - Slot rows per phase (`Routed.phase`): a call wider than `region_rows` is a prompt, else decode; the phase change
   grows the rows into what the prompt's working set held.
-- The bank bills its rows at the load (`streamBudget`: the GPU working set less the wired margin, `stream_host_bytes`,
-  the memory in use settled from the load's start (`inUseAt`) and the phase's working set at the context); the context
-  is `ctx_size`, else the largest `stream_context_rungs` rung keeping `stream_min_rows` (`bank_rows`). The engine's
-  prefill guard leaves the pack to it (`streamed_weights`); a prompt past the billed context is refused by name.
+- The bank bills its rows at the load (`streamBudget`: the host's GPU ceiling `LoadCtx.gpuCeiling`, never the device's,
+  less the wired margin, `stream_host_bytes`, the memory in use settled from the load's start (`inUseAt`) and the
+  phase's working set at the context); the context is the host's ask (`bankAsk`), else the largest
+  `stream_context_rungs` rung under its bound keeping `stream_min_rows` (`bank_rows`), reported as the load's grant
+  (`reportGrant`). The engine's prefill guard leaves the pack to it; a longer prompt is a 400 before any prefill.
 - A plain MLX pack streams with the per-model `stream_experts` (`openPackBank`, the `trunk` arm): one fetch serves
   `Routed.decode_ids` experts, so a wider prompt call runs its experts in groups (`slotWide`). Decode is read-bound
   (nine scattered reads an expert vs one EXL3 record): the repack stays the fast way to stream.

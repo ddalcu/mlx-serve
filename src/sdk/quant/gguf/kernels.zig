@@ -594,7 +594,7 @@ fn runStarts(ids: mlx.mlx_array, e: c_int, per: c_int, out: *[2]mlx.mlx_array, s
     try mlx.check(mlx.mlx_equal(hit, col.*, experts.*, s));
     try mlx.check(mlx.mlx_sum_axis(hits, hit.*, 0, false, s));
     try mlx.check(mlx.mlx_astype(counts, hits.*, .int32, s));
-    try mlx.check(mlx.mlx_cumsum(runs, counts.*, 0, false, true, s));
+    try mlx.check(mlx.mlx_cumsum_axis(runs, counts.*, 0, false, true, mlx.mlx_optional_dtype.none(), s));
     try mlx.check(mlx.mlx_zeros(zero, &[_]c_int{1}, 1, .int32, s));
     try concat(offs, &.{ zero.*, runs.* }, s);
     // Pieces per run: (count + per - 1) / per.
@@ -606,7 +606,7 @@ fn runStarts(ids: mlx.mlx_array, e: c_int, per: c_int, out: *[2]mlx.mlx_array, s
     defer _ = mlx.mlx_array_free(sum);
     try mlx.check(mlx.mlx_add(&sum, counts.*, round_up, s));
     try mlx.check(mlx.mlx_floor_divide(up, sum, per_a, s));
-    try mlx.check(mlx.mlx_cumsum(pieces, up.*, 0, false, true, s));
+    try mlx.check(mlx.mlx_cumsum_axis(pieces, up.*, 0, false, true, mlx.mlx_optional_dtype.none(), s));
     try concat(tiles, &.{ zero.*, pieces.* }, s);
     try mlx.check(mlx.mlx_array_set(&out[0], offs.*));
     try mlx.check(mlx.mlx_array_set(&out[1], tiles.*));
@@ -1467,7 +1467,7 @@ test "NAX gather ubench: the DeepSeek-V4.1 Coder's expert banks at 2048- and 819
                 switch (arm) {
                     0 => y = try gatherLinear(.{ .ty = c.ty }, x, bank, .{ .ctx = null }, idv, true, s),
                     1 => y = try gatherLinear(.{ .ty = c.ty }, x, bank, lhv, idv, false, s),
-                    2 => try mlx.check(mlx.mlx_gather_qmm(&y, x, qw, qs, qs, .{ .ctx = null }, idv, true, mlx.mlx_optional_int.some(128), mlx.mlx_optional_int.some(2), "affine", true, s)),
+                    2 => try mlx.check(mlx.mlx_gather_qmm(&y, x, qw, qs, qs, .{ .ctx = null }, idv, true, mlx.mlx_optional_int.some(128), mlx.mlx_optional_int.some(2), "affine", .{ .ctx = null }, true, s)),
                     else => y = (try sdk_nax.sortedGatherPrompt(x, qw, qs, qb, idv, 2, 128, false, true, s)).?,
                 }
                 defer _ = mlx.mlx_array_free(y);
@@ -1532,7 +1532,7 @@ test "decode gather ubench: one token through 6 of 192 experts, 40 layers in one
                 const t0 = iou.nowUsMonotonic(io);
                 for (idx) |iv| {
                     var y = mlx.mlx_array_new();
-                    if (arm == 0) y = try gatherLinear(.{ .ty = c.ty }, x, bank, .{ .ctx = null }, iv, false, s) else try mlx.check(mlx.mlx_gather_qmm(&y, x, qw, qs, qs, .{ .ctx = null }, iv, true, mlx.mlx_optional_int.some(128), mlx.mlx_optional_int.some(2), "affine", false, s));
+                    if (arm == 0) y = try gatherLinear(.{ .ty = c.ty }, x, bank, .{ .ctx = null }, iv, false, s) else try mlx.check(mlx.mlx_gather_qmm(&y, x, qw, qs, qs, .{ .ctx = null }, iv, true, mlx.mlx_optional_int.some(128), mlx.mlx_optional_int.some(2), "affine", .{ .ctx = null }, false, s));
                     defer _ = mlx.mlx_array_free(y);
                     try mlx.check(mlx.mlx_vector_array_append_value(outs, y));
                 }

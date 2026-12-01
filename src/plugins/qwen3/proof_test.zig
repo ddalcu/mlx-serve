@@ -301,7 +301,7 @@ fn expectGenericFieldsEqual(served: *const model.ModelConfig, legacy: *const mod
             const y = @field(legacy, name);
             const same = switch (@typeInfo(@FieldType(model.ModelConfig, name))) {
                 .pointer => std.mem.eql(u8, x, y),
-                .optional => |o| if (@typeInfo(o.child) == .pointer) (x == null) == (y == null) and (x == null or std.mem.eql(u8, x.?, y.?)) else std.meta.eql(x, y),
+                .optional => |o| if (@typeInfo(o.child) == .pointer and @typeInfo(o.child).pointer.size == .slice) (x == null) == (y == null) and (x == null or std.mem.eql(u8, x.?, y.?)) else std.meta.eql(x, y),
                 else => std.meta.eql(x, y),
             };
             if (!same) {
@@ -403,6 +403,22 @@ test "qwen3 plugin: a Qwen3-Embedding pack's pooled rows equal the legacy dense 
         for (embed_batches) |seqs| try expectEmbeddings(&b, seqs);
         try b.oracle.done();
     }
+}
+
+test "qwen3 plugin: an embedding request leaves no KV or pooled buffers behind" {
+    const a = testing.allocator;
+    var b: Both = undefined;
+    try b.open(.{ .quantized = true, .last_token_pooling = true }, 0x3e01);
+    defer b.close();
+    // Drain async completions from earlier tests so MLX's buffer pool starts settled.
+    _ = mlx.mlx_synchronize(b.xfm.s);
+    const rows = try pooling.computeEmbeddingsBatch(a, &b.xfm, &.{&.{ 5, 9, 33, 70, 2 }});
+    for (rows) |row| a.free(row);
+    a.free(rows);
+    try testing.expectEqual(@as(u64, 0), b.xfm.cache.residentBytes());
+    var pooled: usize = 0;
+    _ = mlx.mlx_get_cache_memory(&pooled);
+    try testing.expectEqual(@as(usize, 0), pooled);
 }
 
 test "qwen3 plugin: missing untied chat head fails without double cleanup" {

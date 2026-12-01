@@ -534,7 +534,7 @@ test "qsa select kernel: the fused radix-select IS the exact top-k, and so is th
     // query widths it runs at and three visibility regimes. Scores are exact binary fractions
     // k/16 in [0, 0.5] plus forced zeros: the regime where the chain's bias is also exact, so
     // both arms can be held to the same bar.
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const prev_split = qsa_select_split_override;
     defer qsa_select_split_override = prev_split;
     qsa_select_split_override = false;
@@ -638,7 +638,7 @@ test "qsa select kernel: past the bias's f32 resolution the chain's tie rule is 
     const big: f32 = 625.0;
     try testing.expectEqual(big - 1369 * eps, big - 1370 * eps);
 
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const ratio: c_int = 4;
@@ -707,7 +707,7 @@ test "qsa select kernel: past the bias's f32 resolution the chain's tie rule is 
 test "qsa select kernel: on a near-tie the exact rule and the bias trick DISAGREE, and the kernel takes the exact one" {
     // The bias is exact only on exact ties: at nb = 262144 it spans 0.026, so a genuinely higher
     // score loses to a lower-indexed rival. torch.topk and the kernel take the higher score.
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const nb: c_int = 262144;
@@ -758,7 +758,7 @@ test "qsa select kernel: on a near-tie the exact rule and the bias trick DISAGRE
 }
 
 test "qsa select kernel: the config is cached per FULL shape and rebuilt when rows or nb change" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const k: c_int = 8;
@@ -836,7 +836,7 @@ fn qsaSelectMakeSheet(kind: u8, buf: []f32, rnd: std.Random) void {
 }
 
 test "qsa select split: ids are identical to the single-threadgroup kernel" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const k: c_int = 512;
@@ -922,7 +922,7 @@ test "qsa select split: declines above the width floor and below the nb floor" {
     try testing.expect(qsaSelectSplitServes(15, 65536, k));
     try testing.expect(qsaSelectSplitServes(7, 215000, k));
 
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const prev = qsa_select_split_override;
@@ -957,7 +957,7 @@ test "qsa select split: declines above the width floor and below the nb floor" {
 }
 
 test "qsa select split: the fused radix-select IS the exact top-k" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const ratio: c_int = 4;
@@ -1016,7 +1016,7 @@ test "qsa select split: the fused radix-select IS the exact top-k" {
 }
 
 test "qsa select split: kill switch off uses the single-threadgroup kernel" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const prev = qsa_select_split_override;
@@ -1051,7 +1051,7 @@ test "qsa select split: kill switch off uses the single-threadgroup kernel" {
 }
 
 test "qsa select split: the config is cached per FULL shape and rebuilt when rows change" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const prev = qsa_select_split_override;
@@ -1149,7 +1149,7 @@ test "qsa select: the digit scheme is a pure function of rows" {
 }
 
 test "qsa select: 8-bit digits are the exact top-k" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const saved_digits = qsa_select_digits_override;

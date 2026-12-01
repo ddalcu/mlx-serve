@@ -29,6 +29,8 @@ pub const GgmlType = enum(u32) {
     iq1_m = 29,
     bf16 = 30,
     mxfp4 = 39,
+    /// 64 E2M1 codes in four sub-blocks of 16, each with a UE4M3 scale (`loadNvfp4` moves it into MLX's nvfp4).
+    nvfp4 = 40,
     /// GSQ's 2-bit type (ISTA-DASLab's GSQ-RCO packs): 64 codes and one fp16 scale, `(q - 1) * d`.
     q2_0 = 42,
     _,
@@ -42,7 +44,7 @@ pub const GgmlType = enum(u32) {
         return switch (self) {
             .f32, .f16, .bf16 => 1,
             .q4_0, .q4_1, .q5_0, .q5_1, .q8_0, .iq4_nl, .mxfp4 => 32,
-            .q2_0 => 64,
+            .q2_0, .nvfp4 => 64,
             .q2_k, .q3_k, .q4_k, .q5_k, .q6_k, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s, .iq2_s, .iq4_xs, .iq1_s, .iq1_m => 256,
             _ => 0,
         };
@@ -71,6 +73,7 @@ pub const GgmlType = enum(u32) {
             .iq2_xs => 74,
             .iq4_xs => 136,
             .mxfp4 => 17,
+            .nvfp4 => 36,
             .q2_0 => 18,
             .iq1_s => 50,
             .iq1_m => 56,
@@ -125,6 +128,7 @@ pub fn dequantize(ty: GgmlType, src: []const u8, dst: []f32) Error!void {
             .iq1_s => iq1S(blk, y),
             .iq1_m => iq1M(blk, y),
             .mxfp4 => mxfp4(blk, y),
+            .nvfp4 => nvfp4(blk, y),
             .q2_0 => q2_0(blk, y),
             else => unreachable,
         }
@@ -183,6 +187,22 @@ fn mxfp4(b: []const u8, y: []f32) void {
     for (b[1..17], 0..) |q, j| {
         y[j] = int(kvalues_fp4[q & 0xF]) * d;
         y[j + 16] = int(kvalues_fp4[q >> 4]) * d;
+    }
+}
+
+/// ggml's `dequantize_row_nvfp4`: per sub-block of 16, byte j holds codes j (low) and j + 8 (high), times the
+/// sub-block's UE4M3 scale halved against the doubled E2M1 table.
+fn nvfp4(b: []const u8, y: []f32) void {
+    for (0..4) |sb| {
+        const x = b[sb];
+        const e: i32 = (x >> 3) & 0xF;
+        const m: f32 = @floatFromInt(x & 7);
+        const raw: f32 = if (x == 0 or x == 0x7F) 0 else if (e == 0) std.math.ldexp(m, -9) else std.math.ldexp(1 + m / 8, e - 7);
+        const d = raw * 0.5;
+        for (b[4 + sb * 8 ..][0..8], 0..) |q, j| {
+            y[sb * 16 + j] = int(kvalues_fp4[q & 0xF]) * d;
+            y[sb * 16 + j + 8] = int(kvalues_fp4[q >> 4]) * d;
+        }
     }
 }
 

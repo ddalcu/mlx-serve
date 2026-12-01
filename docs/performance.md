@@ -52,6 +52,14 @@ Against the route off, a 23,311-token echo NLL (measured on an M5 Max, 128 GB) m
 
 When the route runs, the server logs `[attn] int8 QK hd-256 prefill attention engaged (--int8-qk; lossy)` once.
 
+## Int8 prefill projections (NAX GPUs, with a DFlash drafter)
+
+When a DFlash drafter binds to a dense Qwen 3.5/3.6/3.8 pack on an M5-class GPU, the trunk's projections are re-laid out for the drafter's exact verify kernels, and prompts past 128 rows read them with int8 activations. It is **on by default** and **lossy**. Set `"int8_prefill": false` in the model's settings (Model Settings ▸ Int8 prefill ▸ Off) to turn it off. 5-bit packs keep the fp prefill.
+
+Qwen3.8-27B on an M5 Ultra: prefill +27% at 4-bit (1,934 → 2,463 tok/s) and +34% at 8-bit (1,788 → 2,396 tok/s), decode level. Over 6,278 echoed positions perplexity is unchanged, KLD is about 0.0013, and top-1 agreement is 97.5–98%.
+
+The same pack with no drafter bound prefills in full precision. When you A/B a drafter, compare prompt numerics with `int8_prefill: false` on both arms; speculation itself is exact. A load with the int8 prefill keeps its SSD prompt cache under its own root. When the route runs, the server logs `[lane] int8 prefill engaged` once.
+
 ## Tuning
 
 The defaults are already the fast path. **If you have plenty of RAM, the fastest configuration is the one you get out of the box.** Every speed-relevant knob is a memory-for-speed trade in one direction or the other.

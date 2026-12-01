@@ -23,6 +23,7 @@ final class RecommendedModelsTests: XCTestCase {
         let union = RecommendedModelPick.gemmaCatalog
             + RecommendedModelPick.qwenCatalog
             + RecommendedModelPick.liquidCatalog
+            + RecommendedModelPick.inklingCatalog
             + RecommendedModelPick.largestCatalog
         XCTAssertEqual(RecommendedModelPick.allCatalogs, union)
     }
@@ -32,7 +33,7 @@ final class RecommendedModelsTests: XCTestCase {
     /// The pane draws one section per family (Gemma 4, Qwen, Liquid LFM3, Largest).
     func testEveryFamilyIsPresent() {
         let families = Set(allRecommended.map(\.family))
-        XCTAssertEqual(families, [.gemma, .qwen, .liquid, .largest])
+        XCTAssertEqual(families, [.gemma, .qwen, .liquid, .inkling, .largest])
     }
 
     /// A family catalog can't be empty — a section with zero rows would be a
@@ -40,6 +41,7 @@ final class RecommendedModelsTests: XCTestCase {
     func testNoFamilyCatalogIsEmpty() {
         XCTAssertFalse(RecommendedModelPick.gemmaCatalog.isEmpty)
         XCTAssertFalse(RecommendedModelPick.qwenCatalog.isEmpty)
+        XCTAssertFalse(RecommendedModelPick.inklingCatalog.isEmpty)
         XCTAssertFalse(RecommendedModelPick.largestCatalog.isEmpty)
     }
 
@@ -51,6 +53,9 @@ final class RecommendedModelsTests: XCTestCase {
         }
         for p in RecommendedModelPick.qwenCatalog {
             XCTAssertEqual(p.family, .qwen, p.id)
+        }
+        for p in RecommendedModelPick.inklingCatalog {
+            XCTAssertEqual(p.family, .inkling, p.id)
         }
         for p in RecommendedModelPick.largestCatalog {
             XCTAssertEqual(p.family, .largest, p.id)
@@ -136,7 +141,8 @@ final class RecommendedModelsTests: XCTestCase {
     func testMtpScoredPicksAreTheOnesShippingADraftHead() {
         let mtp = Set(allRecommended.filter(\.speedIsWithMtp).map(\.id))
         XCTAssertEqual(mtp, ["qwen38-27b", "bonsai2-27b", "qwen36-35b-a3b", "qwen38-flash-next",
-                             "sushi-2bpw", "deepseek-v41-flash", "deepseek-v41-flash-pruned192"])
+                             "sushi-2bpw", "deepseek-v41-flash",
+                             "inkling-2-mini-8bit"])
         XCTAssertEqual(RecommendedModelPick.qwen36_35bA3b.speed, allRecommended.map(\.speed).max())
         XCTAssertGreaterThan(RecommendedModelPick.qwen38FlashNext.speed, RecommendedModelPick.qwen38_27b.speed)
         XCTAssertLessThan(RecommendedModelPick.qwen38FlashNext.speed, RecommendedModelPick.qwen36_35bA3b.speed)
@@ -177,7 +183,7 @@ final class RecommendedModelsTests: XCTestCase {
         let estimated = Set(allRecommended.filter(\.intelligenceIsEstimated).map(\.id))
         XCTAssertEqual(estimated, ["qwen38-27b", "bonsai2-27b", "qwen38-flash-next", "mimo-9b",
                                    "sushi-2bpw", "lfm3-1.7b", "lfm3-omni-2b", "deepseek-v41-flash",
-                                   "deepseek-v41-flash-pruned192"])
+                                   "inkling-2-mini-8bit"])
     }
 
     /// The bar fractions the pane draws stay inside the track, and context —
@@ -204,7 +210,7 @@ final class RecommendedModelsTests: XCTestCase {
         XCTAssertEqual(RecommendedModelPick.mimo9b.contextTokens, 262_144)
         XCTAssertEqual(RecommendedModelPick.qwen38_27b.contextTokens, 262_144)
         XCTAssertEqual(RecommendedModelPick.qwen38FlashNext.contextTokens, 262_144)
-        XCTAssertEqual(RecommendedModelPick.deepseekV41Pruned.contextTokens, 1_048_576)
+        XCTAssertEqual(RecommendedModelPick.inkling2Mini8bit.contextTokens, 1_048_576)
     }
 
     /// `activeParamsB` is a fact per checkpoint, not a restatement of the
@@ -212,9 +218,17 @@ final class RecommendedModelsTests: XCTestCase {
     func testActiveParamsAreTheWokenParametersNotTheTotal() {
         XCTAssertEqual(RecommendedModelPick.qwen36_35bA3b.activeParamsB, 3.0)  // 35B total
         XCTAssertEqual(RecommendedModelPick.qwen38FlashNext.activeParamsB, 6.0) // 125B total
-        XCTAssertEqual(RecommendedModelPick.deepseekV41Pruned.activeParamsB, 16.0) // 6 of 192 kept experts + shared
         XCTAssertEqual(RecommendedModelPick.mimo9b.activeParamsB, 9.7) // dense
         XCTAssertEqual(RecommendedModelPick.gemma31B.activeParamsB, 31.0)      // dense
+        XCTAssertEqual(RecommendedModelPick.inkling2Mini8bit.activeParamsB, 3.4) // 26.4B total
+    }
+
+    /// Our Inkling 2 Mini 8-bit pack, with its DFlash2 draft, fits a 32 GB Mac and not a 24 GB one.
+    func testInkling8bitFitsA32GBMac() {
+        let p = RecommendedModelPick.inkling2Mini8bit
+        XCTAssertEqual(p.repoId, "ddalcu/Inkling-2-Mini-MLX-8bit")
+        XCTAssertTrue(p.meetsSystemRequirements(memory: mac(32)))
+        XCTAssertFalse(p.meetsSystemRequirements(memory: mac(24)))
     }
 
     // MARK: - Starter recommendation (RAM tiers)
@@ -351,16 +365,6 @@ final class RecommendedModelsTests: XCTestCase {
         XCTAssertEqual(mac96.fit(neededGB: fn.approxRAMNeededGB), .tight)
     }
 
-    /// The pruned DeepSeek serves in ~91 GB on a 128 GB Mac: the row must read TIGHT
-    /// against that Mac's default Metal working set (~107 GB), never
-    /// "exceeds", while a 96 GB Mac still fails the gate.
-    func testDeepseekReadsTightNotExceedsOn128GB() {
-        let ds = RecommendedModelPick.deepseekV41Pruned
-        let mac128 = SystemMemoryInfo(totalBytes: 128 * GiB, usableBytes: UInt64(107.5 * Double(GiB)))
-        XCTAssertEqual(mac128.fit(neededGB: ds.approxRAMNeededGB), .tight)
-        XCTAssertFalse(ds.meetsSystemRequirements(memory: mac(96, usable: 96 * 0.84)))
-    }
-
     // MARK: - Partitioning (inline vs "Requires more RAM" disclosure)
 
     /// On a big enough Mac, everything in a family fits — the disclosure
@@ -450,10 +454,10 @@ final class RecommendedModelsTests: XCTestCase {
 
     /// The "Largest models" section holds the biggest picks, ordered smallest-
     /// first like every other catalog: the ~100 GB Qwen 3.8 Flash-Next pack,
-    /// then DeepSeek-V4.1 pruned for 128 GB Macs, then its 256 GB pack.
+    /// then DeepSeek-V4.1's 256 GB pack.
     func testLargestSectionHoldsFlashNextThenDeepseek() {
         XCTAssertEqual(RecommendedModelPick.largestCatalog.map(\.id),
-                       ["sushi-2bpw", "qwen38-flash-next", "deepseek-v41-flash-pruned192", "deepseek-v41-flash"])
+                       ["sushi-2bpw", "qwen38-flash-next", "deepseek-v41-flash"])
         let fn = RecommendedModelPick.qwen38FlashNext
         XCTAssertEqual(fn.repoId, "ddalcu/Qwen3.8-Flash-Next-MLX-Serve-iQ-MLX-4.7bpw")
         XCTAssertEqual(fn.quantLabel, "iQ-MLX 4.7 bpw")
@@ -463,19 +467,6 @@ final class RecommendedModelsTests: XCTestCase {
     func testQwenThirtyFiveBPickIsTheMlxServePack() {
         XCTAssertEqual(RecommendedModelPick.qwen36_35bA3b.repoId, "ddalcu/Qwen3.6-35B-A3B-MLX-Serve-4bit")
         XCTAssertFalse(RecommendedModelPick.qwenCatalog.contains { $0.repoId == "mlx-community/Qwen3.6-35B-A3B-4bit" })
-    }
-
-    /// DeepSeek-V4.1 for a 128 GB Mac is our pruned pack (192 of 384 experts, 2-bit): the same model as the
-    /// 256 GB pick, so the same intelligence and context; its Engram table stays on disk.
-    func testDeepseekV41PrunedIsOurPackForA128GBMac() {
-        let ds = RecommendedModelPick.deepseekV41Pruned
-        XCTAssertEqual(ds.repoId, "ddalcu/DeepSeek-V4.1-Flash-1017-MLX-Serve-iQ-MLX-Pruned192-2.25bpw")
-        XCTAssertEqual(ds.quantLabel, "iQ-MLX Pruned192 2.25 bpw")
-        XCTAssertEqual(ds.intelligence, RecommendedModelPick.deepseekV41Flash.intelligence)
-        XCTAssertTrue(ds.meetsSystemRequirements(memory: mac(128, usable: 107.5)))
-        XCTAssertFalse(ds.meetsSystemRequirements(memory: mac(96, usable: 96 * 0.84)))
-        XCTAssertFalse(RecommendedModelPick.allCatalogs.contains { $0.repoId.hasPrefix("ddalcu/DeepSeek-V4-Flash") },
-                       "the V4.1 pruned pack replaces the V4-Flash pick")
     }
 
     /// DeepSeek-V4.1-Flash is our iQ-MLX 3.0 pack, gated on its ~213 GB wired
