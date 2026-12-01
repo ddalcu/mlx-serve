@@ -678,14 +678,6 @@ pub extern "c" fn mlx_get_active_memory(res: *usize) c_int;
 pub extern "c" fn mlx_get_cache_memory(res: *usize) c_int;
 pub extern "c" fn mlx_get_peak_memory(res: *usize) c_int;
 pub extern "c" fn mlx_reset_peak_memory() c_int;
-extern "c" fn mlx_serve_metal_alloc_fill(fill: c_int) void;
-
-/// Every buffer MLX's Metal allocator hands out starts as `byte` (null: off; `patches/mlx-metal-alloc-fill.patch`), so a
-/// kernel that reads bytes no producer wrote reads the same fill in every run. A test seam; a no-op off macOS.
-pub fn allocFill(byte: ?u8) void {
-    if (comptime builtin.os.tag != .macos) return;
-    mlx_serve_metal_alloc_fill(if (byte) |b| b else -1);
-}
 
 // ── Device info ──
 pub const mlx_device_info = extern struct { ctx: ?*anyopaque = null };
