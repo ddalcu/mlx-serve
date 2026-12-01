@@ -36,7 +36,9 @@ pub const EPI_STORE = kernelSource("kernels/qmm/w8a8_gqmm_store.metal");
 /// body). Its epilogues read the f32 sums by element (`EPI_COOP_STORE`, or a caller's).
 pub const GEMM_COOP = kernelSource("kernels/qmm/w8a8_gqmm_coop.metal");
 pub const EPI_COOP_STORE = kernelSource("kernels/qmm/w8a8_gqmm_coop_store.metal");
-pub const HEADER = w8a8.HEADER;
+/// The tensor ops' header with the held-element rule (TurboNAX's src/mpp.metal byte for byte: tnx_held_mask,
+/// TNX_FOR_HELD_IN): every read of a cooperative destination's elements goes through it.
+pub const HEADER = kernelSource("kernels/common/tnx_mpp.metal");
 pub const INPUTS = [_][*:0]const u8{ "XQ", "XS", "W", "WS", "TILES", "TCOUNT", "RMAP", "AUX" };
 /// A launch's threadgroup, and its grid over `n` output columns and the scan's `max_tiles`.
 pub const threads = [3]c_int{ 32, 8, 1 };
@@ -116,32 +118,36 @@ pub fn convert(st: mlx.mlx_stream, bank: *const MoeBank, k: c_int, group: c_int)
     return .{ .q = g.escape(q_all), .s = g.escape(s_all) };
 }
 
-var store_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var coop_store_kernel: ?mlx.mlx_fast_metal_kernel = null;
+/// The kernel a call runs: the grouped GEMM, the cooperative one, or (tests only) the cooperative one with a planted
+/// element MPP does not hold, skipped (`plant_unheld`) or read as an output (`plant_read`, the reader the rule forbids).
+const Form = enum { grouped, coop, plant_unheld, plant_read };
+var form_kernels: [4]?mlx.mlx_fast_metal_kernel = @splat(null);
 
 /// `GEMM_BODY` with `EPI_STORE`: `xq` `[rows, K]` int8 (`xs` `[rows, K / group]` f32) against bank `w` over `tiles`
 /// (`gather_qmm_nax.scanTiles` of the `pairs` sorted experts at `tile_m` rows), `[pairs, 1, N]` in `dt` in the pairs'
 /// order. Pair r reads row `rmap[r]` (u32) of `xq`, or row r with no `rmap`. The caller owns the result.
 pub fn gemm(xq: mlx.mlx_array, xs: mlx.mlx_array, w: Bank, tiles: gnax.Tiles, rmap: ?mlx.mlx_array, pairs: c_int, group: c_int, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
-    return gemmOn(false, xq, xs, w, tiles, rmap, pairs, group, dt, s);
+    return gemmOn(.grouped, xq, xs, w, tiles, rmap, pairs, group, dt, s);
 }
 
 /// `gemm` on `GEMM_COOP` with `EPI_COOP_STORE`: its bits. A gathered call (`rmap`) takes groups of 128 only.
 pub fn gemmCoop(xq: mlx.mlx_array, xs: mlx.mlx_array, w: Bank, tiles: gnax.Tiles, rmap: ?mlx.mlx_array, pairs: c_int, group: c_int, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
     if (rmap != null and group != 128) return error.W8a8GroupedShape;
-    return gemmOn(true, xq, xs, w, tiles, rmap, pairs, group, dt, s);
+    return gemmOn(.coop, xq, xs, w, tiles, rmap, pairs, group, dt, s);
 }
 
-fn gemmOn(coop: bool, xq: mlx.mlx_array, xs: mlx.mlx_array, w: Bank, tiles: gnax.Tiles, rmap: ?mlx.mlx_array, pairs: c_int, group: c_int, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
+fn gemmOn(form: Form, xq: mlx.mlx_array, xs: mlx.mlx_array, w: Bank, tiles: gnax.Tiles, rmap: ?mlx.mlx_array, pairs: c_int, group: c_int, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
     const sh = mlx.getShape(w.q);
     const n = sh[1];
     const k = sh[2];
     if (!takes(@intCast(k), @intCast(n), @intCast(group))) return error.W8a8GroupedShape;
-    const kp = if (coop) &coop_store_kernel else &store_kernel;
-    if (kp.* == null) kp.* = if (coop)
-        try w8a8.newKernel("msv_w8a8_gqmm_coop_store", &INPUTS, &.{"Y"}, GEMM_COOP ++ EPI_COOP_STORE, HEADER)
-    else
-        try w8a8.newKernel("msv_w8a8_gqmm_store", &INPUTS, &.{"Y"}, GEMM_BODY ++ EPI_STORE, HEADER);
+    const kp = &form_kernels[@intFromEnum(form)];
+    if (kp.* == null) kp.* = switch (form) {
+        .grouped => try w8a8.newKernel("msv_w8a8_gqmm_store", &INPUTS, &.{"Y"}, GEMM_BODY ++ EPI_STORE, HEADER),
+        .coop => try w8a8.newKernel("msv_w8a8_gqmm_coop_store", &INPUTS, &.{"Y"}, GEMM_COOP ++ EPI_COOP_STORE, HEADER),
+        .plant_unheld => try w8a8.newKernel("msv_w8a8_gqmm_coop_store_p1", &INPUTS, &.{"Y"}, "#define W8A8_COOP_PLANT 1\n" ++ GEMM_COOP ++ EPI_COOP_STORE, HEADER),
+        .plant_read => try w8a8.newKernel("msv_w8a8_gqmm_coop_store_p2", &INPUTS, &.{"Y"}, "#define W8A8_COOP_PLANT 2\n" ++ GEMM_COOP ++ EPI_COOP_STORE, HEADER),
+    };
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ pairs, 1, n }, 3, dt));
@@ -329,9 +335,11 @@ test "w8a8 grouped: the int8 expert GEMM serves the f64 sums of its int8 operand
     try testing.expectEqual(@as(usize, 0), down.bad);
 }
 
-/// `gemm` and `gemmCoop` on one random operand set at `k`, `n`, `group` (the rows through a map or in place): the count
-/// of output bits that differ, and the count against `gemm` on a bank with one code changed (the planted control).
-fn coopDiffers(k: c_int, n: c_int, group: c_int, mapped: bool, seed: u64) ![2]usize {
+/// `gemm` against the cooperative forms on one random operand set at `k`, `n`, `group` (the rows through a map or in
+/// place), the count of output bits that differ: [0] `gemmCoop`; [1] `gemmCoop` against `gemm` on a bank with one code
+/// changed (the planted control); [2] the planted element MPP does not hold, skipped; [3] the same element read as an
+/// output, as the sites before the held-element rule read every element (the rule's planted control).
+fn coopDiffers(k: c_int, n: c_int, group: c_int, mapped: bool, seed: u64) ![4]usize {
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -366,29 +374,37 @@ fn coopDiffers(k: c_int, n: c_int, group: c_int, mapped: bool, seed: u64) ![2]us
     const xsa = try g.adopt(hostArray(xs, &.{ rows, @divExact(k, group) }, .float32));
     const base = try hostF32(&g, try g.adopt(try gemm(xqa, xsa, bank, tiles, rmap, pairs, group, .bfloat16, st)));
     const coop = try hostF32(&g, try g.adopt(try gemmCoop(xqa, xsa, bank, tiles, rmap, pairs, group, .bfloat16, st)));
+    const unheld = try hostF32(&g, try g.adopt(try gemmOn(.plant_unheld, xqa, xsa, bank, tiles, rmap, pairs, group, .bfloat16, st)));
+    const read = try hostF32(&g, try g.adopt(try gemmOn(.plant_read, xqa, xsa, bank, tiles, rmap, pairs, group, .bfloat16, st)));
     const wp = try a.dupe(i8, wq);
     wp[nu * ku + 5 * ku + 3] = if (wp[nu * ku + 5 * ku + 3] == 0) 1 else 0;
     const planted: Bank = .{ .q = try g.adopt(hostArray(wp, &.{ experts, n, k }, .int8)), .s = wsa };
     const other = try hostF32(&g, try g.adopt(try gemm(xqa, xsa, planted, tiles, rmap, pairs, group, .bfloat16, st)));
-    var out: [2]usize = .{ 0, 0 };
-    for (base, coop, other) |b, c, o| {
+    var out: [4]usize = .{ 0, 0, 0, 0 };
+    for (base, coop, other, unheld, read) |b, c, o, u, r| {
         out[0] += @intFromBool(@as(u32, @bitCast(b)) != @as(u32, @bitCast(c)));
         out[1] += @intFromBool(@as(u32, @bitCast(o)) != @as(u32, @bitCast(c)));
+        out[2] += @intFromBool(@as(u32, @bitCast(b)) != @as(u32, @bitCast(u)));
+        out[3] += @intFromBool(@as(u32, @bitCast(b)) != @as(u32, @bitCast(r)));
     }
     return out;
 }
 
 // Bar: on an M5, the cooperative GEMM writes `gemm`'s output bit for bit at Inkling 2 Mini's expert shapes (a
-// row-mapped gate_up in 128-groups, a down in place in 64-groups; full, partial and empty expert tiles); against a
-// bank with one code changed it differs (the planted control).
-test "w8a8 grouped: the cooperative GEMM writes the grouped GEMM's bits, row-mapped and in place" {
+// row-mapped gate_up in 128-groups, a down in place in 64-groups; full, partial and empty expert tiles), and so does it
+// with an element MPP does not hold planted in every thread; a bank with one code changed, and the planted element read
+// as an output, both differ (the planted controls).
+test "w8a8 grouped: the cooperative GEMM writes the grouped GEMM's bits, row-mapped and in place, skipping unheld elements" {
     try skipUnlessNax();
     const up = try coopDiffers(2304, 2304, 128, true, 0x18e9);
     const down = try coopDiffers(1152, 2304, 64, false, 0x18ea);
-    std.debug.print("[w8a8 grouped] cooperative vs grouped GEMM: gate_up shape {d} values differ ({d} vs the planted bank), down shape {d} ({d})\n", .{ up[0], up[1], down[0], down[1] });
+    std.debug.print("[w8a8 grouped] cooperative vs grouped GEMM: gate_up shape {d} values differ ({d} vs the planted bank; unheld element skipped {d}, read {d}), down shape {d} ({d}; {d}, {d})\n", .{ up[0], up[1], up[2], up[3], down[0], down[1], down[2], down[3] });
     try testing.expectEqual(@as(usize, 0), up[0]);
     try testing.expectEqual(@as(usize, 0), down[0]);
+    try testing.expectEqual(@as(usize, 0), up[2]);
+    try testing.expectEqual(@as(usize, 0), down[2]);
     try testing.expect(up[1] > 0 and down[1] > 0);
+    try testing.expect(up[3] > 0 and down[3] > 0);
 }
 
 // Bar: a bank's copy holds `bankBytes`, and each code times its group's scale is the dequantized value within half a

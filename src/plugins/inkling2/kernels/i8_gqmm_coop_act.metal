@@ -8,7 +8,7 @@ const float esc = AUX[4 + ex];
 for (int h = 0; h < 2; h++) {
   threadgroup_barrier(mem_flags::mem_threadgroup);
 #pragma clang loop unroll(full)
-  for (short i = 0; i < CAP; i++) {
+  TNX_FOR_HELD_IN_V(hm, CAPE, i) {
     const int r = int(xo[i]) / KG - 32 * h;
     if (r >= 0 && r < 32) ot[r * OTP + int(wo[i]) / KG] = acc[i];
   }
