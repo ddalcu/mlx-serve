@@ -74,7 +74,8 @@ fn keyOf(key: *std.ArrayList(u8), kind: []const u8, parts: []const []const u8) !
         try key.append(gpa, 0);
         try key.appendSlice(gpa, p);
     }
-    inline for (comptime std.meta.declarations(env.vars)) |n| {
+    inline for (comptime @typeInfo(env.vars).@"struct".decls) |d| {
+        const n = d.name;
         if (comptime std.mem.indexOf(u8, n, "INKLING2") != null) {
             try key.append(gpa, 0);
             try key.appendSlice(gpa, n);
