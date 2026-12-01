@@ -329,6 +329,7 @@ fn exportWireModuleOnce(
     defer mlx.dropLatchedErrorUnless(had_error);
 
     const xfm = lm.transformer orelse return .not_found;
+    if (prefix_cache_mod.ModuleBinding.init(xfm) == null) return .unsupported_model;
     const cfg = lm.config orelse return .not_found;
     const hc = lm.prefix_cache orelse return .not_found;
     const pack_identity = switch (pack_identity_mod.status(lm.pack_identity)) {
@@ -517,6 +518,11 @@ pub fn importWireModule(
     return if (out == .ok or out.refused == .bad_envelope) out else base;
 }
 
+fn refuseUnsupportedModel() requests.CacheImportOutcome {
+    logRefusal(.unsupported_model, 0);
+    return .{ .refused = .unsupported_model };
+}
+
 fn importEnvelope(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -528,6 +534,11 @@ fn importEnvelope(
     const t0 = io_util.nowUsMonotonic(io);
     const had_error = mlx.errorPending();
     defer mlx.dropLatchedErrorUnless(had_error);
+
+    const xfm = lm.transformer orelse return refuseUnsupportedModel();
+    const cfg = lm.config orelse return refuseUnsupportedModel();
+    const hc = lm.prefix_cache orelse return refuseUnsupportedModel();
+    const model_binding = prefix_cache_mod.ModuleBinding.init(xfm) orelse return refuseUnsupportedModel();
 
     const local_pack_id = switch (pack_identity_mod.status(lm.pack_identity)) {
         .ready => |id| id,
@@ -564,22 +575,8 @@ fn importEnvelope(
         return .{ .refused = .bad_envelope };
     }
 
-    const xfm = lm.transformer orelse {
-        logRefusal(.unsupported_model, env.ids.len);
-        return .{ .refused = .unsupported_model };
-    };
-    const cfg = lm.config orelse {
-        logRefusal(.unsupported_model, env.ids.len);
-        return .{ .refused = .unsupported_model };
-    };
-    const hc = lm.prefix_cache orelse {
-        logRefusal(.unsupported_model, env.ids.len);
-        return .{ .refused = .unsupported_model };
-    };
-    const binding = prefix_cache_mod.ModuleBinding.forVariant(xfm, env.variant) orelse {
-        logRefusal(.unsupported_model, env.ids.len);
-        return .{ .refused = .unsupported_model };
-    };
+    var binding = model_binding;
+    binding.variant = env.variant;
 
     if (env.layout_key != modelLayoutKey(cfg, xfm)) {
         logRefusal(.layout_key, env.ids.len);

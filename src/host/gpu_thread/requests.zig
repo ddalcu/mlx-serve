@@ -361,6 +361,7 @@ pub const EmbedRequest = struct {
 
 pub const CacheExportOutcome = union(enum) {
     not_found,
+    unsupported_model,
     transfer_unsupported,
     identity_pending,
     deadline_passed,

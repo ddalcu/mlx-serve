@@ -1238,6 +1238,10 @@ fn handleOffer(mgr: *Manager, allocator: std.mem.Allocator, stream: *Conn, body:
             try sendErrorResponseWithReason(allocator, stream, "409 Conflict", "conflict", "pack identity pending", 409, "identity_pending");
             return;
         },
+        .unsupported_model => {
+            try sendErrorResponseWithReason(allocator, stream, "422 Unprocessable Entity", "invalid_request_error", "cache transfer refused: model has no module prefix cache", 422, "unsupported_model");
+            return;
+        },
         .too_large => {
             try sendErrorResponseWithReason(allocator, stream, "413 Payload Too Large", "invalid_request_error", "cache export exceeds max transfer size", 413, "cache_transfer_too_large");
             return;

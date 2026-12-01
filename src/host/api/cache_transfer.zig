@@ -112,6 +112,9 @@ fn runExport(allocator: std.mem.Allocator, stream: *Conn, scheduler: *Scheduler,
         .identity_pending => {
             try sendErrorResponseWithReason(allocator, stream, "409 Conflict", "conflict", identity_pending_message, 409, "identity_pending");
         },
+        .unsupported_model => {
+            try sendErrorResponseWithReason(allocator, stream, "422 Unprocessable Entity", "invalid_request_error", unsupported_model_message, 422, "unsupported_model");
+        },
         .too_large => |got| {
             var msg_buf: [128]u8 = undefined;
             const msg = router.payloadTooLargeMessage(&msg_buf, @intCast(@min(got, std.math.maxInt(usize))), effectiveMaxExportBytes());
@@ -142,7 +145,8 @@ const ImportHttpError = struct {
     reason: ?[]const u8 = null,
 };
 
-const transfer_unsupported_message = "cache transfer unsupported: the model path is neither a file nor a folder, or could not be read";
+const transfer_unsupported_message = "cache transfer unsupported: the model's weights could not be hashed (unreadable model path, or MLX_SERVE_KERNEL_DIR is set)";
+const unsupported_model_message = "cache transfer refused: model has no module prefix cache (its plugin implements no transfer hooks)";
 const identity_pending_message = "cache transfer refused: the model's pack identity is still being hashed, retry later";
 
 fn refusalHttp(r: requests.CacheImportRefusal) ImportHttpError {
@@ -156,7 +160,7 @@ fn refusalHttp(r: requests.CacheImportRefusal) ImportHttpError {
         .bad_offsets => .{ .status = "400 Bad Request", .code = 400, .kind = "invalid_request_error", .message = "cache import refused: invalid payload offsets" },
         .bad_checksum => .{ .status = "400 Bad Request", .code = 400, .kind = "invalid_request_error", .message = "cache import refused: payload checksum mismatch" },
         .bad_quant_config => .{ .status = "400 Bad Request", .code = 400, .kind = "invalid_request_error", .message = "cache import refused: invalid quant config" },
-        .unsupported_model => .{ .status = "422 Unprocessable Entity", .code = 422, .kind = "invalid_request_error", .message = "cache import refused: model has no module prefix cache" },
+        .unsupported_model => .{ .status = "422 Unprocessable Entity", .code = 422, .kind = "invalid_request_error", .message = unsupported_model_message, .reason = "unsupported_model" },
         .layout_key => .{ .status = "422 Unprocessable Entity", .code = 422, .kind = "invalid_request_error", .message = "cache import refused: layout_key mismatch" },
         .pack_identity => .{ .status = "422 Unprocessable Entity", .code = 422, .kind = "invalid_request_error", .message = "cache import refused: pack_identity mismatch" },
         .settings => .{ .status = "422 Unprocessable Entity", .code = 422, .kind = "invalid_request_error", .message = "cache import refused: settings mismatch" },

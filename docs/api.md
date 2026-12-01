@@ -141,6 +141,8 @@ edited image with its alpha channel.
 
 Opt-in peer transfer moves a committed prefix-cache snapshot between `mlx-serve` instances without re-prefilling. Disabled by default: `/v1/cache/import` and `/v1/cache/rdma/*` return `404` and `X-Cache-Export: 1` returns `403`. `GET /props` advertises live support under `"cache_transfer": {"enabled": bool, "http": bool, "rdma": bool}`.
 
+Only a model whose plugin implements the transfer hooks (`AuxHooks.export_arrays` / `import_arrays`) can transfer: today `deepseek_v41`. Any other model answers `422 unsupported_model` on export and import.
+
 - **Auth:** `--cache-transfer` admits loopback peers only (`403` from remote IPs; honors `--api-key-strict`). `--cache-transfer-key-file <path>` requires `Authorization: Bearer <key>` from any IP (including loopback), validated in constant time against a `0600` file (>= 32 bytes, owned by the server user, distinct from `--api-key`; `401` on mismatch).
 - **Session tagging:** passing `X-Session-Key: <id>` on chat requests tags the committed prefix-cache entry (and SSD session index) for bodyless session export; untrusted remote peers cannot tag sessions.
 
@@ -154,9 +156,10 @@ Opt-in peer transfer moves a committed prefix-cache snapshot between `mlx-serve`
 | `400` | `bad_envelope`, `unknown_version`, `truncated_body`, `bad_dtype`, `bad_shape`, `bad_offsets`, `bad_checksum`, `bad_quant_config`, `cache_import_peak_invalid` | Corrupt wire payload or malformed header |
 | `404` | `session_not_found` | No matching RAM or SSD entry to export |
 | `408` | — | `X-Cache-Deadline-Ms` expired before export/import completed |
-| `409` | `transfer_unsupported`, `identity_pending`, `stale`, `commit_declined` | Model lacks transfer hooks, pack weight hash is still running, or destination already holds a newer/identical entry |
+| `409` | `transfer_unsupported`, `identity_pending`, `stale`, `commit_declined` | Pack weight hash failed (unreadable model path, or `MLX_SERVE_KERNEL_DIR` set), the hash is still running, or the destination already holds a newer/identical entry |
 | `413` | `cache_transfer_too_large` | Snapshot exceeds the 4 GiB transfer limit |
-| `422` | `unsupported_model`, `layout_key`, `pack_identity`, `settings`, `quant_config`, `import_plan`, `import_arrays`, `describe_mismatch` | Incompatible model weights, layout, settings, or KV quantization |
+| `422` | `unsupported_model` | The model's plugin implements no transfer hooks |
+| `422` | `layout_key`, `pack_identity`, `settings`, `quant_config`, `import_plan`, `import_arrays`, `describe_mismatch` | Incompatible model weights, layout, settings, or KV quantization |
 | `503` | `cache_import_busy`, `cache_import_peak_no_memory`, `cache_export_no_memory`, `cache_import_no_memory` | Transfer byte budget full or insufficient GPU/RAM headroom |
 
 ### macOS Thunderbolt 5 RDMA transport
