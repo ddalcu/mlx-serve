@@ -532,7 +532,7 @@ const Release = struct {
         const Opener = struct {
             dir: []const u8,
             q8: bool,
-            fn open(o: @This(), r: *Release, a: std.mem.Allocator) !void {
+            pub fn open(o: @This(), r: *Release, a: std.mem.Allocator) !void {
                 r.* = try openWith(a, o.dir, o.q8);
             }
         };
@@ -563,7 +563,7 @@ const Release = struct {
         return r;
     }
 
-    fn close(r: *Release) void {
+    pub fn close(r: *Release) void {
         _ = mlx.mlx_synchronize(r.s);
         plugin.table.unload(r.m);
         plugin.table.free_parsed(&r.parsed);
