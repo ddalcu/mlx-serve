@@ -158,7 +158,8 @@ Model facts the host keeps once at load. Defaults are the generic model's.
 | `experts_stream` | `bool` | `false` | The load streams an MLX pack's routed experts on the `stream_experts` setting (`sdk/weights/streamed.zig`): the preflight bills their slot rows, not the experts. Without it the setting is refused by name. |
 | `served_context` | `bool` | `false` | The load reports the context it serves (`LoadCtx.reportGrant`), and the host holds it to that. A model that streams its weights should: one that does not serves the context it was asked for, and the host warns. |
 | `repeatable_prefill` | `bool` | `false` | A repeatable (greedy or seeded) request's bytes depend on nothing a boot measures: the prompt chunk is pinned from the machine and the pack, never live memory, and a prompt that does not fit waits for room, then is refused by name, instead of running at another width. |
-| `_` | `u29` | `0` |  |
+| `folds_prompt_tail` | `bool` | `false` | The prefill's last chunk and its final span (the last token, and the snapshot backoff's rows) are one forward, which files the backoff checkpoint inside its rows (`Forward.ssm_checkpoints`, `CacheOps.checkpoint`): a prompt costs one forward fewer, and its rows then agree with a restore of it in the order class, not bit for bit. |
+| `_` | `u28` | `0` |  |
 
 ### `ThinkingDefault` (enum(u8))
 

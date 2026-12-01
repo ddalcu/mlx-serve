@@ -152,7 +152,11 @@ pub const Caps = packed struct(u64) {
     /// from the machine and the pack, never live memory, and a prompt that does not fit waits for room, then is
     /// refused by name, instead of running at another width.
     repeatable_prefill: bool = false,
-    _: u29 = 0,
+    /// The prefill's last chunk and its final span (the last token, and the snapshot backoff's rows) are one forward,
+    /// which files the backoff checkpoint inside its rows (`Forward.ssm_checkpoints`, `CacheOps.checkpoint`): a prompt
+    /// costs one forward fewer, and its rows then agree with a restore of it in the order class, not bit for bit.
+    folds_prompt_tail: bool = false,
+    _: u28 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };

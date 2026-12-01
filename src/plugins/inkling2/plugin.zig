@@ -332,6 +332,11 @@ pub const Model = struct {
         // backend other than Metal keep main's synchronous eval points).
         const prompt_async = prefillAsync(kernels.Load.of(run.mode), run.rows, run.eval_every, mlx.metalKernelsAvailable());
         if (prompt_async) kernels.engaged(.prefill_async);
+        // The row of the prompt's checkpoint inside these rows, and each visit's conv state there, filed after the
+        // visits (`Run.prompt_checkpoints`).
+        const cut = try cutRow(&run);
+        var cuts: [config.max_visits]ops.Array = undefined;
+        var cuts_from: usize = 0;
         for (0..visits) |v| {
             const at = cfg.visit(@intCast(v));
             if (cfg.core() > 0 and at.layer == cfg.core_start) {
@@ -358,11 +363,12 @@ pub const Model = struct {
             const L = &w.body.layers[at.layer];
             const messaged = at.pass > 0;
             const open: ?*kernels.Open = if (spec) |sp| (if (sp.opens) |o| &o[v] else null) else null;
-            const stepped: ?layers.Post = try kernels.visit(&c, L, &w.body, h, blocks, if (messaged) .{ bank, bank_partial } else null, open);
+            const stepped: ?layers.Post = try kernels.visit(&c, L, &w.body, h, blocks, if (messaged) .{ bank, bank_partial } else null, open, cut);
             // A verify's rows must not reach the caches, nor batched slots the one-sequence chain.
             if (stepped == null and (open != null or batched)) return error.Inkling2KernelVisit;
-            const out = stepped orelse try layers.layerForward(L, &w.body, &c, h, blocks, if (messaged) try layers.messagesFor(&lg, L, bank, bank_partial) else null);
+            const out = stepped orelse try layers.layerForward(L, &w.body, &c, h, blocks, if (messaged) try layers.messagesFor(&lg, L, bank, bank_partial) else null, cut);
             c.g = g;
+            if (cut > 0) cuts[v] = try g.keep(out.cut);
             const old = h;
             h = try g.keep(out.h);
             if (out.blocks) |stack| {
@@ -393,6 +399,7 @@ pub const Model = struct {
                 }
             }
             if (prompt_async) try cadenceAsync(&run, v, cfg.cacheEntries(), h) else try run.cadence(v, cfg.cacheEntries(), h);
+            if (cut > 0 and try evalCuts(&run, v, cfg.cacheEntries(), cuts[cuts_from .. v + 1])) cuts_from = v + 1;
         }
         const stepped: ?ops.Array = try kernels.finalStream(g, &w.body, h, blocks, w.final_norm);
         var final = stepped orelse try g.astype(try g.rmsNorm(try layers.finalInput(g, &w.body, h, blocks), w.final_norm, cfg.rms_norm_eps), ops.dtype(h));
@@ -409,7 +416,7 @@ pub const Model = struct {
             } else try sp.push(g, run.positions[0] + @as(u64, @intCast(from)), parts[0 .. sp.visits.len + 1]);
         }
         if (batched) final = try g.reshape(final, &.{ run.slots, 1, -1 });
-        var res = try run.finish(g, &c, final, layers.Head, &w.head);
+        var res = if (promptHead(&run)) try finishPrompt(&run, g, &c, final, &w.head) else try run.finish(g, &c, final, layers.Head, &w.head);
         if (cfg.usesRefCoda()) {
             // LoopCD-Logits / Adaptive: advance the reference branch's own coda caches so prefill and decode stay exact.
             var rh = ref_h;
@@ -424,15 +431,17 @@ pub const Model = struct {
                 c.layer = @intCast(v_ref);
                 const L = &w.body.layers[layer_idx];
                 const open: ?*kernels.Open = if (spec) |sp| (if (sp.opens) |o| &o[v_ref] else null) else null;
-                const stepped_ref: ?layers.Post = try kernels.visit(&c, L, &w.body, rh, rblocks, null, open);
+                const stepped_ref: ?layers.Post = try kernels.visit(&c, L, &w.body, rh, rblocks, null, open, cut);
                 if (stepped_ref == null and (open != null or batched)) return error.Inkling2KernelVisit;
-                const post = stepped_ref orelse try layers.layerForward(L, &w.body, &c, rh, rblocks, null);
+                const post = stepped_ref orelse try layers.layerForward(L, &w.body, &c, rh, rblocks, null, cut);
                 c.g = g;
+                if (cut > 0) cuts[v_ref] = try g.keep(post.cut);
                 const old_r = rh;
                 rh = try g.keep(post.h);
                 if (post.blocks) |stack| rblocks = try g.keep(stack);
                 g.drop(old_r);
                 try run.cadence(v_ref, cfg.cacheEntries(), rh);
+                if (cut > 0 and try evalCuts(&run, v_ref, cfg.cacheEntries(), cuts[cuts_from .. v_ref + 1])) cuts_from = v_ref + 1;
             }
             if (run.logits != .none) {
                 const stepped_rf: ?ops.Array = try kernels.finalStream(g, &w.body, rh, rblocks, w.final_norm);
@@ -449,9 +458,69 @@ pub const Model = struct {
                 res.logits = try loopcdLogits(g, res.logits, z_ref, lc.mode, lc.omega);
             }
         }
+        if (cut > 0) try fileCut(&run, cuts[0..cfg.cacheEntries()]);
         return res;
     }
 };
+
+/// The row, counted from the forward's first, of the one checkpoint a prompt forward files inside its rows
+/// (`Run.prompt_checkpoints`); 0 = none asked.
+fn cutRow(r: *const run_mod.Run) !c_int {
+    if (r.prompt_checkpoints.len == 0) return 0;
+    const first: u64 = r.positions[0];
+    const at = r.prompt_checkpoints[0];
+    if (r.prompt_checkpoints.len > 1 or r.slots != 1 or at <= first or at >= first + @as(u64, @intCast(r.rows))) return error.Inkling2PromptCheckpoint;
+    return @intCast(at - first);
+}
+
+/// The cut states since the last eval point, as async evals at the forward's eval points: left lazy, each holds its
+/// visit's conv inputs over every row of the forward. True when it evaluated.
+fn evalCuts(r: *const run_mod.Run, layer: usize, n: usize, pending: []const ops.Array) !bool {
+    if (r.eval_every == 0 or ((layer + 1) % r.eval_every != 0 and layer + 1 != n)) return false;
+    const vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(vec);
+    for (pending) |x| _ = mlx.mlx_vector_array_append_value(vec, x);
+    try mlx.check(mlx.mlx_async_eval(vec));
+    return true;
+}
+
+/// Files the prompt's checkpoint: every cache entry's conv state at the cut (`CacheOps.checkpoint`). A host that serves
+/// none gets none.
+fn fileCut(r: *const run_mod.Run, states: []const ops.Array) !void {
+    const co = r.cache_ops orelse return;
+    const file = co.checkpointOp() orelse return;
+    var ls: [config.max_visits]abi.LayerState = undefined;
+    for (states, ls[0..states.len], 0..) |x, *l, i| l.* = .{ .layer = @intCast(i), .conv = .{ .ctx = x.ctx } };
+    const v = file(r.caches[0], r.prompt_checkpoints[0], .of(ls[0..states.len]));
+    if (!v.isOk()) return error.Inkling2CheckpointRefused;
+    kernels.engaged(.prompt_cut);
+}
+
+/// Whether a forward is one sequence's prompt rows, whose head `finishPrompt` runs: with PROMPT_TAIL on NAX
+/// (`verifyQmmNaxAvailable`); elsewhere (M1-M4, the switch off) main's `Run.finish`.
+fn promptHead(r: *const run_mod.Run) bool {
+    return kernels.Load.of(r.mode) == .prompt and r.slots == 1 and r.rows > 1 and config.promptTail() and verifyQmmNaxAvailable() and !kernels.mainFor(.prompt_head);
+}
+
+/// `Run.finish` for a prompt: the last row's logits from a head call over that row alone, and for `.all_rows` the rows
+/// before it from a call of their own, so a `.last_row` ask is the last row of an `.all_rows` one and a prompt's last
+/// chunk never runs the head over all its rows.
+fn finishPrompt(r: *const run_mod.Run, g: *ops.Graph, c: *block.Ctx, final: ops.Array, head: *const layers.Head.Weights) !run_mod.Out {
+    var out: run_mod.Out = .{};
+    if (r.want_hidden) out.hidden = final;
+    if (r.logits == .none) return out;
+    kernels.engaged(.prompt_head);
+    const s = ops.shape(final)[1];
+    const last_3d = try layers.Head.forward(head, c, try g.sliceAxis(final, 1, s - 1, s));
+    const vocab = ops.shape(last_3d)[2];
+    const last = try g.reshape(last_3d, &.{ 1, vocab });
+    out.logits = switch (r.logits) {
+        .last_row => last,
+        .all_rows => try g.concat(&.{ try g.reshape(try layers.Head.forward(head, c, try g.sliceAxis(final, 1, 0, s - 1)), &.{ s - 1, vocab }), last }, 0),
+        .none => unreachable,
+    };
+    return out;
+}
 
 /// `strong + omega * (strong - weak)` in f32.
 fn loopcdExtrapolateF32(g: *ops.Graph, strong: ops.Array, weak: ops.Array, omega: f32) !ops.Array {

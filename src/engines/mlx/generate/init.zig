@@ -356,6 +356,11 @@ pub fn initWithOptions(
     // ssmSnapshotBackoff), and the final forward covers the held-back
     // tail + the last token in the same weight sweep.
     var final_start: usize = if (xfm.prefillsWholePrompt()) 0 else prompt_ids.len - 1;
+    // A `Caps.folds_prompt_tail` model forwards the loop's last chunk with the final span, and files the backoff
+    // checkpoint from inside that forward.
+    const fold_tail = xfm.foldsPromptTail();
+    // Where the folded loop stopped (the loop's end); 0 = not folded.
+    var folded_at: usize = 0;
     // Chunked vision prefill (issue #197): placeholder rows consumed by
     // completed chunks, fed to ctx.vision_splice_offset per forward
     // (chunk loop AND final-span forward).
@@ -459,6 +464,10 @@ pub fn initWithOptions(
             // (pos + offset), so the saved snapshot list is correct for
             // the full prompt, not the truncated tail.
             const end = nextChunkEnd(pos, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid);
+            if (fold_tail and end == loop_end) {
+                folded_at = loop_end;
+                break;
+            }
             if (has_vision) ctx.vision_splice_offset = vision_rows_consumed;
             const chunk_len: c_int = @intCast(end - pos);
             const chunk_shape = [_]c_int{ 1, chunk_len };
@@ -565,6 +574,10 @@ pub fn initWithOptions(
                         }
                     }
                 }
+                // The pool's free buffers are released while the GPU finishes the chunk; the clear after the wait
+                // releases only what the chunk's last kernels freed.
+                _ = mlx.mlx_async_eval(eval_vec);
+                _ = mlx.mlx_clear_cache();
                 _ = mlx.mlx_eval(eval_vec);
             }
             _ = mlx.mlx_clear_cache();
@@ -651,6 +664,7 @@ pub fn initWithOptions(
             }
         }
         try mlx.checkError();
+        if (folded_at > 0) final_start = pos;
         // One line per request when the width moved.
         if (adapt_state.transitions > 0) {
             log.info("[prefill] adaptive: {d} chunks, width {d}..{d}, {d} change(s)\n", .{
@@ -672,7 +686,7 @@ pub fn initWithOptions(
         // With it, the cache restores to position 749 (~99% of the
         // prompt) and only the last token + new tail re-forwards.
         // Skipped on `prompt_ids.len == 1` (no prefill chunks ran).
-        if (want_ssm_cp and loop_end > 0) {
+        if (want_ssm_cp and loop_end > 0 and folded_at == 0) {
             // The snapshot sits at the chunk loop's end — snapshot_backoff
             // tokens BEFORE the prompt end, where the next turn's prefix
             // match can actually reach it (the template's generation
@@ -760,7 +774,7 @@ pub fn initWithOptions(
         for (dfl_out_buf) |a| _ = mlx.mlx_array_free(a);
     };
     // A whole-prompt prefill chunks inside this one forward, so the model reports its own progress.
-    if (final_start == 0 and tail_len > 1) {
+    if (final_start == 0 and tail_len > 1 and folded_at == 0) {
         if (options.prefill_expected) |e| e.store(@intCast(tail_len), .monotonic);
         ctx.prefill_progress = options.prefill_progress;
     }
@@ -771,7 +785,27 @@ pub fn initWithOptions(
     defer if (whole_plan) |*wp| wp.deinit(allocator);
     var prompt_cps: PromptCheckpoints = undefined;
     var prompt_cp_sink: CheckpointSink = undefined;
-    if (final_start == 0 and tail_len > 1) {
+    // A folded tail's forward ends a span at the loop's end and files the backoff checkpoint there.
+    var fold_spans: [2]u64 = undefined;
+    if (folded_at > 0) {
+        fold_spans = .{ folded_at + ssm_cp_offset, prompt_ids.len + ssm_cp_offset };
+        ctx.prompt_spans = &fold_spans;
+        if (want_ssm_cp) {
+            prompt_cps = .{
+                .allocator = allocator,
+                .list = &ssm_checkpoints,
+                .positions = fold_spans[0..1],
+                .layers = ctx.ssm_entries.?.len,
+                .s = xfm.s,
+                .max = options.ssm_checkpoint_max,
+                .thin = cp_thin,
+                .low_anchors = options.ssm_low_anchors,
+            };
+            prompt_cp_sink = prompt_cps.sink();
+            ctx.ssm_cp_positions = fold_spans[0..1];
+            ctx.cp_sink = &prompt_cp_sink;
+        }
+    } else if (final_start == 0 and tail_len > 1) {
         whole_plan = try wholePromptPlan(allocator, prompt_ids.len, PREFILL_CHUNK, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, options.adaptive_chunk_width, dense_low_grid, .{
             .max = options.ssm_checkpoint_max,
             .thin = cp_thin,
@@ -803,6 +837,10 @@ pub fn initWithOptions(
         has_captured_hidden = true;
         break :blk try xfm.forwardWithCapture(&ctx, last_input, &captured_hidden);
     } else try xfm.forwardWith(&ctx, last_input);
+    if (folded_at > 0 and want_ssm_cp and prompt_cps.next == 0)
+        log.warn("[prefill] {s} filed no checkpoint at {d}: the next turn re-forwards past it\n", .{ xfm.config.model_type, fold_spans[0] });
+    // The progress the chunk loop publishes at its end.
+    if (folded_at > 0) if (options.prefill_progress) |p| p.store(@intCast(folded_at), .monotonic);
     // The plan, the sink and the last-row read are the prompt's: the generator below keeps a copy of `ctx`.
     ctx.prompt_spans = &.{};
     ctx.ssm_cp_positions = &.{};
@@ -896,7 +934,7 @@ pub fn initWithOptions(
         const total_ns = prefill_sw.read();
         const ms = std.time.ns_per_ms;
         std.debug.print(
-            "  [prefill-trace] tokens={d} chunks={d} chunk_size={d} chunk_widths={d}..{d} chunked={d}ms eval={d}ms last_token={d}ms total={d}ms{s}{s}\n",
+            "  [prefill-trace] tokens={d} chunks={d} chunk_size={d} chunk_widths={d}..{d} chunked={d}ms eval={d}ms last_token={d}ms total={d}ms{s}{s}{s}\n",
             .{
                 prompt_ids.len,
                 n_chunks,
@@ -909,6 +947,7 @@ pub fn initWithOptions(
                 total_ns / ms,
                 if (need_capture) " [capture-hidden]" else "",
                 if (pld_active) " [pld]" else "",
+                if (folded_at > 0) " [tail-folded]" else "",
             },
         );
     }

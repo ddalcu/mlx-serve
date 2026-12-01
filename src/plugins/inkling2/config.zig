@@ -236,6 +236,12 @@ pub const Config = struct {
     }
 };
 
+/// `MLX_SERVE_INKLING2_PROMPT_TAIL` (opt-in, order class): the prompt's tail rides its last chunk
+/// (`Caps.folds_prompt_tail`), on a Metal build only; unset, the engine's chunks and tail span serve (main's path).
+pub fn promptTail() bool {
+    return @import("builtin").os.tag.isDarwin() and optIn(.MLX_SERVE_INKLING2_PROMPT_TAIL);
+}
+
 /// The one-row step kernels: Metal only (as `mlx.metalKernelsAvailable`), on unless `MLX_SERVE_INKLING2_FUSED=0`. Only
 /// they serve a verified or a batched visit, so without them (CUDA, the switch off) the pack loads no drafter and
 /// batches no slots.
@@ -592,7 +598,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     };
 
     // A batched tick reads each slot's own cache (`attendSlots`): no slot pads KV to its neighbours'.
-    var p: abi.Parsed = .{ .caps = .{ .moe = true, .images = c.vision != null, .batches_decode = fusedOn(), .batch_pads_kv = false, .prompt_last_row = true, .repeatable_prefill = true } };
+    var p: abi.Parsed = .{ .caps = .{ .moe = true, .images = c.vision != null, .batches_decode = fusedOn(), .batch_pads_kv = false, .prompt_last_row = true, .repeatable_prefill = true, .folds_prompt_tail = promptTail() } };
     // A DFlash2 draft in `drafter/` serves in place of the bundled head, when the port runs it.
     if (!stub and dir.exists(dir.ctx, abi.Str.of(dflash2_dir ++ "/model.safetensors"))) c.dflash2 = readDflash2File(dir, c.hidden_size, c.visits());
     if (c.dflash2) |d| {
@@ -874,6 +880,21 @@ test "inkling2 config: a repeatable prompt reads no live memory for its width" {
     try testing.expect(parseJson(fixture_config, &p).isOk());
     defer freeParsed(&p);
     try testing.expect(p.caps.repeatable_prefill);
+}
+
+// Bar: the prompt's last chunk and its final span are one forward only with PROMPT_TAIL=1 on a Metal build; unset or
+// 0, the engine's chunks and tail span (main's).
+test "inkling2 config: the prompt's tail rides its last chunk only with PROMPT_TAIL=1" {
+    const env = @import("../../env.zig");
+    for ([_]?[*:0]const u8{ null, "0", "1" }) |v| {
+        const ov = env.override(.MLX_SERVE_INKLING2_PROMPT_TAIL, v);
+        defer ov.restore();
+        var p: abi.Parsed = .{};
+        try testing.expect(parseJson(fixture_config, &p).isOk());
+        defer freeParsed(&p);
+        const on = v != null and v.?[0] == '1';
+        try testing.expectEqual(on and @import("builtin").os.tag.isDarwin(), p.caps.folds_prompt_tail);
+    }
 }
 
 // Bar: TRUNK_Q8 is opt-in: unset or 0 keeps the dense trunk, and =1 quantizes on a Metal build only.

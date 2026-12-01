@@ -2231,8 +2231,7 @@ const relnax_launch = metal.Launch{
     .source = source("plugins/inkling2/kernels/relative_attention_nax.metal"),
     .header = source("kernels/attention/nax_tiles.metal") ++ source("kernels/attention/nax_attention.metal"),
     .contiguous = false,
-    // Mtg: four simdgroups' 16 x 49 f32 bias rows.
-    .tg_bytes = 4 * 16 * 49 * 4,
+    .tg_bytes = 0,
     .offline = false,
     .min_gen = 17,
 };

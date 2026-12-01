@@ -90,6 +90,12 @@ pub fn prefillsWholePrompt(self: *const Transformer) bool {
     return false;
 }
 
+/// The plugin runs the prefill's last chunk and final span as one forward (`Caps.folds_prompt_tail`).
+pub fn foldsPromptTail(self: *const Transformer) bool {
+    if (servedCaps(self)) |c| return c.folds_prompt_tail;
+    return false;
+}
+
 /// DeepSeek's own DSpark draft stages (V4 or V4.1) loaded on this model.
 pub fn dsparkStages(self: *const Transformer) usize {
     if (intree.dsv4(self)) |m| return m.n_mtp;

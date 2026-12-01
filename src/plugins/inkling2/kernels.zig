@@ -265,7 +265,7 @@ pub fn launchGrid(g: *Graph, k: *Kernel, inputs: []const Array, comptime n: usiz
 }
 
 /// Every plugin kernel, by name, for a pipeline record's replay.
-const all_kernels = [_]*Kernel{ &pre_kernel, &prep_kernel, &prep_strided_kernel, &oproj_kernel, &gated_kernel, &mid_kernel, &gate_kernel, &gate_mm_kernel, &norm_kernel, &norm_row_kernel, &topk_kernel, &topk_group_kernel, &act_kernel, &ups_kernel, &downs_kernel, &group_kernel, &ups_grp_kernel, &downs_grp_kernel, &relattn_kernel, &tile_scan_kernel, &moe_wide_kernel, &router_kernel, &relattn_nax_kernel, &relsplit_nax_kernel, &relsplit_lanes_kernel, &relsplit_kernel, &relcomb_kernel, &markov_rnn_kernel, &markov_fold_kernel, &markov_fold_q8_kernel, &markov_step_rnn_kernel, &markov_fold_q8_row_kernel, &markov_pick_kernel, &markov_fold_batch_kernel, &markov_pick_batch_kernel, &markov_pick_sample_kernel, &markov_pick_rnn_kernel, &relslots_kernel, &relmask_kernel, &sum_kernel, &few_tail_kernel, &state_kernel, &sample_mass_kernel, &sample_search_kernel, &sample_draw_kernel, &accept_tree_kernel, &@import("dflash2.zig").dflash_attn_kernel, &experts_i8.gate_up_kernel, &experts_i8.down_kernel, &experts_i8.mid_kernel, &experts_i8.norm_kernel, &pf_int8.pre_kernel, &pf_int8.norm_kernel, &pf_int8.gated_kernel, &experts_i8.gate_up_coop_kernel, &experts_i8.down_coop_kernel };
+const all_kernels = [_]*Kernel{ &pre_kernel, &prep_kernel, &prep_strided_kernel, &oproj_kernel, &gated_kernel, &mid_kernel, &gate_kernel, &gate_mm_kernel, &norm_kernel, &norm_row_kernel, &topk_kernel, &topk_group_kernel, &act_kernel, &ups_kernel, &downs_kernel, &group_kernel, &ups_grp_kernel, &downs_grp_kernel, &relattn_kernel, &tile_scan_kernel, &moe_wide_kernel, &router_kernel, &relattn_nax_kernel, &relsplit_nax_kernel, &relsplit_lanes_kernel, &relsplit_kernel, &relcomb_kernel, &markov_rnn_kernel, &markov_fold_kernel, &markov_fold_q8_kernel, &markov_step_rnn_kernel, &markov_fold_q8_row_kernel, &markov_pick_kernel, &markov_fold_batch_kernel, &markov_pick_batch_kernel, &markov_pick_sample_kernel, &markov_pick_rnn_kernel, &relslots_kernel, &relmask_kernel, &sum_kernel, &few_tail_kernel, &state_kernel, &sample_mass_kernel, &sample_search_kernel, &sample_draw_kernel, &accept_tree_kernel, &@import("dflash2.zig").dflash_attn_kernel, &@import("dflash2.zig").dflash_heads_kernel, &@import("dflash2.zig").dflash_conv_norm_kernel, &experts_i8.gate_up_kernel, &experts_i8.down_kernel, &experts_i8.mid_kernel, &experts_i8.norm_kernel, &pf_int8.pre_kernel, &pf_int8.norm_kernel, &pf_int8.gated_kernel, &experts_i8.gate_up_coop_kernel, &experts_i8.down_coop_kernel };
 
 /// The plugin's kernel pipelines (`MLX_SERVE_INKLING2_PIPELINES_AT_LOAD`): MLX builds one for each kernel, template
 /// arguments and input and output dtypes at its first launch. At load the build's record is replayed on zero inputs of
@@ -1013,13 +1013,22 @@ pub fn relMask(g: *Graph, bias: Array, sinks: Array, keys: c_int, window: c_int,
 /// only in a test build: `mainFor` is false at compile time in any other, so a served forward takes every path its
 /// code gate allows.
 pub const TestMain = struct {
+    /// A prompt's head over every row, then its last (`Run.finish`).
+    prompt_head: bool = false,
     relnax: bool = false,
+    /// The tensor-unit read on the kernel its shuffled bias replaced, which stages the bias through threadgroup memory
+    /// (`relnax_staged_kernel`): the reference a bit-for-bit proof compares the served read against.
+    relnax_staged: bool = false,
     gather_rowmap: bool = false,
     gu_act: bool = false,
     prefill_async: bool = false,
     gate_mm: bool = false,
     prep_strided: bool = false,
     stream_row: bool = false,
+    /// A DFlash2 draft's layers on the op chain their fused launches replace (`dflash2.Drafter.blockRowsBatch`).
+    dflash2_draft: bool = false,
+    /// The draft's bit test's planted control: its SiLU x up with the chain's roundings left out.
+    dflash2_plant: bool = false,
 };
 
 /// A test build's choice of paths that take main's kernels (`TestMain`); all false unless a test sets them.
@@ -1161,7 +1170,13 @@ pub fn relativeWith(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: Arra
 
 /// `relative_attention_nax.metal` (Stéphane Busso's): the flash read's loop on the tensor units, 64 rows a threadgroup
 /// of 4 SIMD groups, keys 32 at a time.
-pub var relnax_kernel: Kernel = .{ .name = "msv_inkling2_relnax", .ins = &.{ "q", "k", "v", "rel", "sinks", "key_start", "sizes", "scale", "relp" }, .outs = &.{"out"}, .source = kernelSource("plugins/inkling2/kernels/relative_attention_nax.metal"), .header = kernelSource("kernels/attention/nax_tiles.metal") ++ kernelSource("kernels/attention/nax_attention.metal"), .contiguous = false };
+pub var relnax_kernel: Kernel = .{ .name = "msv_inkling2_relnax", .ins = relnax_ins, .outs = &.{"out"}, .source = kernelSource("plugins/inkling2/kernels/relative_attention_nax.metal"), .header = relnax_header, .contiguous = false };
+const relnax_ins = &[_][*:0]const u8{ "q", "k", "v", "rel", "sinks", "key_start", "sizes", "scale", "relp" };
+const relnax_header = kernelSource("kernels/attention/nax_tiles.metal") ++ kernelSource("kernels/attention/nax_attention.metal");
+
+/// `relnax_kernel` with its bias staged through threadgroup memory between threadgroup barriers: a test build's
+/// reference only (`TestMain.relnax_staged`).
+pub var relnax_staged_kernel: Kernel = .{ .name = "msv_inkling2_relnax_staged", .ins = relnax_ins, .outs = &.{"out"}, .source = kernelSource("plugins/inkling2/kernels/relative_attention_nax_staged.metal"), .header = relnax_header, .contiguous = false };
 
 /// Whether `relative_attention_nax.metal` reads a prompt of these dtypes and widths: tensor units, bf16 q, k, v and
 /// relative states at head dim 128 with 16 relative dims. The read asks it too; every prompt it does not take reads
@@ -1177,7 +1192,9 @@ pub fn relnaxTakes(q: Dtype, k: Dtype, v: Dtype, states: Dtype, hd: c_int, d_rel
 pub fn relativeNaxStates(g: *Graph, heads: c_int, kv_heads: c_int, q: Array, k: Array, v: Array, states: Array, relp: Array, sinks: Array, window: c_int, s: c_int, keys: c_int, r: c_int, scale: f32) !?Array {
     if (!relnaxTakes(ops.dtype(q), ops.dtype(k), ops.dtype(v), ops.dtype(states), ops.shape(q)[3], ops.shape(states)[3]) or ops.dtype(relp) != .bfloat16 or s < 2) return null;
     engaged(.relnax);
-    const o = try launchGrid(g, &relnax_kernel, &.{
+    // `is_test and`: a served build never analyzes the staged kernel.
+    const kernel = if (@import("builtin").is_test and mainFor(.relnax_staged)) &relnax_staged_kernel else &relnax_kernel;
+    const o = try launchGrid(g, kernel, &.{
         q, k, v, try g.contiguous(states), try g.contiguous(sinks), try g.zeros(&.{1}, .int32), try g.fromSlice(i32, &.{ s, keys }, &.{2}), try g.scalar(scale, .float32), relp,
     }, 1, .{.{ .shape = &.{ 1, s, heads, 128 }, .dtype = .bfloat16 }}, .{ @divTrunc(s + 63, 64) * 128, heads, 1 }, .{ 128, 1, 1 }, &.{
         .{ "T", .{ .dtype = .bfloat16 } },             .{ "D", .{ .int = 128 } },
@@ -2353,8 +2370,9 @@ fn oRows(g: *Graph, load: Load, L: *const Layer, attn: Array) !Array {
     return (try pf_int8.rows(g, load, L, .o, attn)) orelse try layers.projectRows(g, &L.o, attn);
 }
 
-/// A visit's output stream and its new conv state.
-pub const Tail = struct { h: Array, state: Array };
+/// A visit's output stream, its new conv state and the MLP's output rows (the conv input the state's last columns
+/// hold; empty on a verify's rows).
+pub const Tail = struct { h: Array, state: Array, xm: Array = .{} };
 
 /// The picked experts' soft-capped SwiGLU `[N, 1, I]` in `gu`'s dtype: `gu` `[N, 1, 2 I]` holds each pick's gate
 /// (even) and up (odd) rows, times `scale[sel]` when `scaled`; `caps` = { 1 / gate cap, gate cap, 1 / up cap, up cap }.
@@ -2689,7 +2707,7 @@ fn expertsWithConsts(g: *Graph, load: Load, L: *const Layer, cfg: *const Config,
             v.window = try v.g.keep(ft[2]);
             return .{ .h = ft[0], .state = st };
         }
-        return .{ .h = ft[0], .state = ft[2] };
+        return .{ .h = ft[0], .state = ft[2], .xm = ft[1] };
     }
 
     if (moeWideRuns(g, dt, s, cfg, L)) {
@@ -2711,7 +2729,7 @@ fn expertsWithConsts(g: *Graph, load: Load, L: *const Layer, cfg: *const Config,
             v.window = try v.g.keep(try g.concat(&.{ st, try g.reshape(rows, &.{ nslot, @divExact(s, nslot), -1 }) }, 1));
             return .{ .h = o[0], .state = st };
         }
-        return .{ .h = o[0], .state = try convState(g, st, kp, vp, m.op, o[1]) };
+        return .{ .h = o[0], .state = try convState(g, st, kp, vp, m.op, o[1]), .xm = o[1] };
     }
 
     const pairs = try layers.pairs(g, cfg, m.x, picks[0]);
@@ -2749,7 +2767,7 @@ fn expertsWithConsts(g: *Graph, load: Load, L: *const Layer, cfg: *const Config,
             .{ "BITS", .{ .int = @intCast(L.down.qp.bits) } }, .{ "S", .{ .dtype = ops.dtype(L.down.s) } },           .{ "SCALED", dn_scaled },
             .{ "TAIL", .{ .int = 1 } },
         });
-        return .{ .h = o[0], .state = o[2] };
+        return .{ .h = o[0], .state = o[2], .xm = o[1] };
     }
     const o = blk: {
         const dn = dn_i8 orelse try layers.gather(g, act[0], &L.down, sel, sorted);
@@ -2765,7 +2783,7 @@ fn expertsWithConsts(g: *Graph, load: Load, L: *const Layer, cfg: *const Config,
         v.window = try v.g.keep(try g.concat(&.{ st, try g.reshape(rows, &.{ nslot, @divExact(s, nslot), -1 }) }, 1));
         return .{ .h = o[0], .state = st };
     }
-    return .{ .h = o[0], .state = try convState(g, st, kp, vp, m.op, o[1]) };
+    return .{ .h = o[0], .state = try convState(g, st, kp, vp, m.op, o[1]), .xm = o[1] };
 }
 
 /// A visit's conv state `[1, KT - 1, .]` f32 after its rows: the last KT - 1 rows of the old state `st` followed
@@ -2779,8 +2797,9 @@ pub fn convState(g: *Graph, st: Array, kp: Array, vp: Array, op: Array, xm: Arra
 
 /// One visit of one sequence's rows `[1, S, D]`: `layers.layerForward`, or null where the kernels do not run (nothing
 /// is appended then). `bank` is the last pass's bank and normed output on a later loop pass; `open` a draft verify's
-/// visit. Batched slots (`c.slots` > 1) are the rows, each a sequence of its own with its own cache and conv state.
-pub fn visit(c: *block.Ctx, L: *const Layer, w: *const Body, h: Array, blocks: ?Array, bank: ?[2]Array, open: ?*Open) !?layers.Post {
+/// visit; `cut` > 0 asks for the conv state after that many rows. Batched slots (`c.slots` > 1) are the rows, each a
+/// sequence of its own with its own cache and conv state.
+pub fn visit(c: *block.Ctx, L: *const Layer, w: *const Body, h: Array, blocks: ?Array, bank: ?[2]Array, open: ?*Open, cut: c_int) !?layers.Post {
     const g = c.g;
     const cfg = &w.cfg;
     if (!runs(g, L, cfg, h)) return null;
@@ -2798,10 +2817,18 @@ pub fn visit(c: *block.Ctx, L: *const Layer, w: *const Body, h: Array, blocks: ?
     const read = if (batch) try attendSlots(c, L, cfg, &w.consts, &p, f.proj[3]) else try attend(c, L, cfg, &w.consts, &p, f.proj[3], open, fuse);
     const m = try midAt(g, load, L, w, read, if (fuse) p.gate else null, h, f.normed, blocks, st, f.messages, tree_parent);
     const t = try expertsWithConsts(g, load, L, cfg, &w.consts, &m, f.proj[4], f.proj[5], st, open);
+    // Built before the state moves on: `held` is the cache's, and replacing the state frees it.
+    const at_cut: Array = if (cut == 0 or open != null or batch) .{} else blk: {
+        // Only the K - 1 rows before the cut reach its state: a slice of them, never a copy of the chunk's rows.
+        const lo = @max(0, cut - @as(c_int, @intCast(cfg.sconv_kernel - 1)));
+        var rows: [4]Array = undefined;
+        for (&rows, [_]Array{ f.proj[4], f.proj[5], m.op, t.xm }) |*x, all| x.* = try g.sliceAxis(all, 1, lo, cut);
+        break :blk try convState(g, st, rows[0], rows[1], rows[2], rows[3]);
+    };
     if (open == null) {
         if (batch) try slot_state.put(c, .conv, t.state) else try kv.setState(c, .conv, t.state);
     }
-    return .{ .h = t.h, .blocks = m.blocks };
+    return .{ .h = t.h, .blocks = m.blocks, .cut = at_cut };
 }
 
 /// Per-lane sampling parameters for GPU-side tree selection + acceptance (`sampleAndAcceptTree`).

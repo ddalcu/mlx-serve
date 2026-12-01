@@ -207,11 +207,15 @@ fn convWindow(g: *Graph, x32: Array, prev: ?Array, kernel: c_int) !Array {
 
 /// The window's last K-1 rows as a copy, so the state does not hold the chunk.
 fn convState(g: *Graph, window: Array, kernel: c_int) !Array {
-    const n = ops.shape(window)[1];
-    return g.take(window, try g.arange(@floatFromInt(n - (kernel - 1)), @floatFromInt(n), 1, .int32), 1);
+    return convStateAt(g, window, kernel, ops.shape(window)[1] - (kernel - 1));
 }
 
-const Conved = struct { out: Array, state: Array };
+/// The state after the window's first `rows` input rows (its K-1 rows from `rows` on), as a copy.
+pub fn convStateAt(g: *Graph, window: Array, kernel: c_int, rows: c_int) !Array {
+    return g.take(window, try g.arange(@floatFromInt(rows), @floatFromInt(rows + kernel - 1), 1, .int32), 1);
+}
+
+const Conved = struct { out: Array, state: Array, window: Array };
 
 /// A causal depthwise conv plus the input, over sqrt(K + 1); the conv runs in the weight's dtype, as the reference.
 fn shortConv(g: *Graph, x: Array, w: Array, prev: ?Array) !Conved {
@@ -223,6 +227,7 @@ fn shortConv(g: *Graph, x: Array, w: Array, prev: ?Array) !Conved {
     return .{
         .out = try g.astype(try g.mulScalar(sum, 1.0 / @sqrt(@as(f32, @floatFromInt(kernel + 1)))), ops.dtype(x)),
         .state = try convState(g, win, kernel),
+        .window = win,
     };
 }
 
@@ -247,6 +252,7 @@ fn dynamicConv(g: *Graph, x: Array, taps_proj: Array, static: Array, prev: ?Arra
     return .{
         .out = try g.astype(try g.mulScalar(try g.add(y, x32), 1.0 / @sqrt(@as(f32, @floatFromInt(2 * kernel + 1)))), ops.dtype(x)),
         .state = try convState(g, window, kernel),
+        .window = window,
     };
 }
 
@@ -276,6 +282,9 @@ pub const Pre = struct {
     sinks: Array,
     k_state: Array,
     v_state: Array,
+    /// The k and v convs' windows `[1, K - 1 + S, .]` f32, for a state inside the rows (`convStateAt`).
+    k_window: Array = .{},
+    v_window: Array = .{},
     /// The visit's input stream in f32, and its unweighted norm.
     stream: Array,
     normed: Array,
@@ -369,6 +378,8 @@ pub fn prepare(g: *Graph, L: *const Layer, w: *const Body, p: *const Projected, 
         .sinks = p.proj[3],
         .k_state = ks.state,
         .v_state = vs.state,
+        .k_window = ks.window,
+        .v_window = vs.window,
         .stream = p.stream,
         .normed = p.normed,
     };
@@ -569,7 +580,7 @@ fn expertSum(g: *Graph, L: *const Layer, cfg: *const Config, x: Array, r: Route)
 
 /// A visit between its attention and its experts: the MLP's input `x` and the router's picks for it, the f32
 /// residual the MLP's output joins, the block stack when the layer opened a block, and the attention conv's window.
-pub const Mid = struct { x: Array, idx: Array, weights: Array, residual: Array, blocks: ?Array, attn_state: Array };
+pub const Mid = struct { x: Array, idx: Array, weights: Array, residual: Array, blocks: ?Array, attn_state: Array, attn_window: Array = .{} };
 
 /// The gated attention rows to the MLP's input: the output projection and its conv, the block boundary or the
 /// residual, depth attention, the loop's message gate, the norm and the router. Pure: no cache call.
@@ -593,11 +604,11 @@ pub fn mid(g: *Graph, L: *const Layer, w: *const Body, attn: Array, stream: Arra
     if (messages) |msg| m = try messageGate(g, w, &(L.gates orelse return error.Inkling2NoMessageGate), 3, m, try row(g, msg, 3));
     const x = try g.astype(try g.rmsNorm(m, L.post_norm, cfg.rms_norm_eps), dt);
     const r = try route(g, L, cfg, x);
-    return .{ .x = x, .idx = r.idx, .weights = r.weights, .residual = residual, .blocks = opened, .attn_state = ac.state };
+    return .{ .x = x, .idx = r.idx, .weights = r.weights, .residual = residual, .blocks = opened, .attn_state = ac.state, .attn_window = ac.window };
 }
 
 /// A visit's output stream and its MLP conv's window.
-pub const Tail = struct { h: Array, mlp_state: Array };
+pub const Tail = struct { h: Array, mlp_state: Array, mlp_window: Array = .{} };
 
 /// The experts, the MLP's conv and the final add. Pure: no cache call.
 pub fn tail(g: *Graph, L: *const Layer, w: *const Body, m: *const Mid, st: ?Array) !Tail {
@@ -606,22 +617,28 @@ pub fn tail(g: *Graph, L: *const Layer, w: *const Body, m: *const Mid, st: ?Arra
     const hidden: c_int = @intCast(cfg.hidden_size);
     const y = try expertSum(g, L, cfg, m.x, .{ .idx = m.idx, .weights = m.weights });
     const mc = try shortConv(g, y, L.mlp_conv, try stateColumns(g, st, 2 * kv_dim + hidden, hidden));
-    return .{ .h = try g.astype(try g.add(m.residual, try g.astype(mc.out, .float32)), ops.dtype(m.x)), .mlp_state = mc.state };
+    return .{ .h = try g.astype(try g.add(m.residual, try g.astype(mc.out, .float32)), ops.dtype(m.x)), .mlp_state = mc.state, .mlp_window = mc.window };
 }
 
-/// A visit's output stream, and the block stack after it when the layer opened a block.
-pub const Post = struct { h: Array, blocks: ?Array };
+/// A visit's output stream, the block stack after it when the layer opened a block, and its conv state after the
+/// first `cut` rows when asked (`cut` > 0; empty otherwise).
+pub const Post = struct { h: Array, blocks: ?Array, cut: Array = .{} };
 
 /// One layer visit. `blocks` `[1, S, N, D]` are the depth blocks open so far (null = none); `messages`
-/// `[1, S, 4, D]` on a later loop pass. Returns the new stream and, on a boundary layer, the stack it leaves.
-pub fn layerForward(L: *const Layer, w: *const Body, c: *Ctx, h: Array, blocks: ?Array, messages: ?Array) !Post {
+/// `[1, S, 4, D]` on a later loop pass; `cut` > 0 asks for the conv state after that many rows. Returns the new
+/// stream and, on a boundary layer, the stack it leaves.
+pub fn layerForward(L: *const Layer, w: *const Body, c: *Ctx, h: Array, blocks: ?Array, messages: ?Array, cut: c_int) !Post {
     const g = c.g;
     const st = try kv.state(c, .conv);
     const p = try prepare(g, L, w, &try project(g, L, w, h, blocks, messages), st);
     const m = try mid(g, L, w, try attend(c, L, w, &p), p.stream, p.normed, blocks, st, messages);
     const t = try tail(g, L, w, &m, st);
     try kv.setState(c, .conv, try g.concat(&.{ p.k_state, p.v_state, m.attn_state, t.mlp_state }, 2));
-    return .{ .h = t.h, .blocks = m.blocks };
+    if (cut == 0) return .{ .h = t.h, .blocks = m.blocks };
+    const kernel: c_int = @intCast(w.cfg.sconv_kernel);
+    var at: [4]Array = undefined;
+    for (&at, [_]Array{ p.k_window, p.v_window, m.attn_window, t.mlp_window }) |*x, win| x.* = try convStateAt(g, win, kernel, cut);
+    return .{ .h = t.h, .blocks = m.blocks, .cut = try g.concat(&at, 2) };
 }
 
 /// The LM head, soft-capped `cap tanh(logits / cap)` in f32, then the padded vocab's real rows.

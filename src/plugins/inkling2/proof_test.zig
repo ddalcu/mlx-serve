@@ -5054,6 +5054,11 @@ test "inkling2 release: a prompt's SwiGLU in the gate_up epilogue serves the sam
     try testing.expectEqual(@as(usize, 0), try releaseMainDiffers(.gu_act));
 }
 
+// Bar: on the release, the tensor-unit read serves a prompt's logits the staged kernel it replaced serves, bit for bit.
+test "inkling2 release: a prompt's tensor-unit read serves the staged kernel's logits" {
+    try testing.expectEqual(@as(usize, 0), try releaseMainDiffers(.relnax_staged));
+}
+
 // Bar: on the release, its 8-bit head (`TRUNK_Q8=1`): a last-row prompt of 4100 rows serves the all-rows
 // forward's last row, bit for bit (the SDK runs a head that wide as a dequantized dense matmul).
 test "inkling2 release: a last-row prompt serves the all-rows forward's last row, bit for bit (8-bit head, 4100 rows)" {
@@ -6416,4 +6421,451 @@ test "inkling2 kernels: a prompt read the tensor-unit read does not take is main
         try ops.evalMany(&.{try kernels.relativeWith(&g, &L, &cfg, q, st, sinks, k, v, offset, false, null)});
         try testing.expect(kernels.wasEngaged(.relnax));
     }
+}
+
+/// One forward of `tokens` from `pos` through `co`, asking a checkpoint after each of `cps` (absolute); its logits
+/// rows as f32, or null when `logits` asks none.
+fn forwardAsking(a: std.mem.Allocator, pack: *conformance.Loaded, cache: *test_cache.TestCache, co: *const abi.CacheOps, tokens: []const u32, pos: usize, logits: abi.Logits, cps: []const u64) !?[]f32 {
+    var h = [_]abi.Handle{cache.handle()};
+    const slot = [_]u32{0};
+    const positions = [_]u32{@intCast(pos)};
+    var out: abi.ForwardOut = .{};
+    const mode: abi.Mode = if (tokens.len == 1) .decode else .prefill;
+    const v = pack.table.forward(pack.model, &.{ .mode = mode, .logits = logits, .rows = @intCast(tokens.len), .tokens = .of(tokens), .slots = .of(&slot), .positions = .of(&positions), .caches = .of(&h), .cache_ops = co, .ssm_checkpoints = .of(cps) }, &out);
+    if (!v.isOk()) std.debug.print("[inkling2 proof] forward refused: {s}\n", .{v.why.slice()});
+    try testing.expect(v.isOk());
+    if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
+    if (out.logits.ctx == null) return null;
+    return try conformance.consumeF32(a, out.logits);
+}
+
+/// What a prompt forward files through `Filed.cache_ops` (`CacheOps.checkpoint`): the position and each entry's conv
+/// state, held until `reset`.
+const Filed = struct {
+    var pos: u64 = 0;
+    var n: usize = 0;
+    var in_order = true;
+    var conv: [plugin.config.max_visits]mlx.mlx_array = undefined;
+    const cache_ops: abi.CacheOps = blk: {
+        var t = test_cache.ops;
+        t.checkpoint = &fileStates;
+        break :blk t;
+    };
+
+    fn fileStates(_: abi.Handle, p: u64, states: abi.Span(abi.LayerState)) callconv(.c) abi.Verdict {
+        reset();
+        pos = p;
+        for (states.slice(), 0..) |st, i| {
+            if (st.layer != i) in_order = false;
+            conv[i] = mlx.mlx_array_new();
+            _ = mlx.mlx_array_set(&conv[i], .{ .ctx = st.conv.ctx });
+            n = i + 1;
+        }
+        return .ok;
+    }
+
+    fn reset() void {
+        for (conv[0..n]) |x| _ = mlx.mlx_array_free(x);
+        n = 0;
+        pos = 0;
+        in_order = true;
+    }
+};
+
+/// The squared l2 and the max of `got - want`.
+fn gapOf(got: []const f32, want: []const f32) [2]f64 {
+    var l2: f64 = 0;
+    var most: f64 = 0;
+    for (got, want) |x, y| {
+        const d = @abs(@as(f64, x) - @as(f64, y));
+        l2 += d * d;
+        most = @max(most, d);
+    }
+    return .{ l2, most };
+}
+
+fn addGap(sum: *[2]f64, x: [2]f64) void {
+    sum[0] += x[0];
+    sum[1] = @max(sum[1], x[1]);
+}
+
+// Bar: a prompt forward asked for a checkpoint inside its rows files, for every visit, the conv state a forward of the
+// rows before it leaves (exact to f32 rounding on the CPU's stream; on the GPU's, where the two widths read their own
+// tiles, ten times nearer it than to the state one row later), at 24 rows (few-row arms) and 100 (wide arms), from an
+// empty cache and behind 20 rows a forward before it left (the state the cache holds is the one the cut reads).
+test "inkling2 proof: a prompt forward files at its checkpoint row the conv state its first rows leave" {
+    const a = testing.allocator;
+    var tokens: [100]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast((i * 37 + 11) % VOCAB);
+    for (streams()) |gpu| {
+        var s = try Setup.init(a, gpu);
+        defer s.deinit(a);
+        const n_entries = s.pack.parsed.shell.num_hidden_layers;
+        for ([_][3]usize{ .{ 0, 24, 13 }, .{ 0, 100, 69 }, .{ 20, 100, 69 } }) |c| {
+            const before = c[0];
+            const n = c[1];
+            const r = c[2];
+            var asked = try test_cache.TestCache.init(a, n_entries);
+            defer asked.deinit();
+            if (before > 0) _ = try forwardAsking(a, &s.pack, &asked, &test_cache.ops, tokens[0..before], 0, .none, &.{});
+            const cps = [_]u64{r};
+            _ = try forwardAsking(a, &s.pack, &asked, &Filed.cache_ops, tokens[before..n], before, .none, &cps);
+            defer Filed.reset();
+            try testing.expect(Filed.in_order and Filed.pos == r and Filed.n == n_entries);
+            var sums: [2][2]f64 = .{ .{ 0, 0 }, .{ 0, 0 } };
+            var peak: f64 = 0;
+            for ([_]usize{ r, r + 1 }, &sums) |rows, *sum| {
+                var cache = try test_cache.TestCache.init(a, n_entries);
+                defer cache.deinit();
+                _ = try forwardAsking(a, &s.pack, &cache, &test_cache.ops, tokens[0..rows], 0, .none, &.{});
+                for (0..n_entries) |v| {
+                    var g = ops.Graph.init(a, s.pack.stream);
+                    defer g.deinit();
+                    const got = try hostValues(a, &g, Filed.conv[v]);
+                    defer a.free(got);
+                    const want = try hostValues(a, &g, cache.layers[v].conv);
+                    defer a.free(want);
+                    addGap(sum, gapOf(got, want));
+                    for (want) |x| peak = @max(peak, @abs(@as(f64, x)));
+                }
+            }
+            std.debug.print("[inkling2 proof] {s}, rows {d}..{d} cut at {d}: l2 / max from the state of its first rows {e:.3} / {e:.3}, from one row later {e:.3} / {e:.3}\n", .{ if (gpu) "gpu" else "cpu", before, n, r, @sqrt(sums[0][0]), sums[0][1], @sqrt(sums[1][0]), sums[1][1] });
+            if (!gpu) try testing.expect(sums[0][1] <= 1e-5 * (1 + peak));
+            try testing.expect(10 * @sqrt(sums[0][0]) < @sqrt(sums[1][0]));
+        }
+    }
+}
+
+fn bf16Bits(x: f32) u16 {
+    const b: u32 = @bitCast(x);
+    return @truncate((b + 0x7fff + ((b >> 16) & 1)) >> 16);
+}
+
+fn bf16Round(x: f32) f32 {
+    return @bitCast(@as(u32, bf16Bits(x)) << 16);
+}
+
+/// A pack at the release's per-row shapes (hidden 2304, 24 heads over 8 at head dim 128, 16 relative dims, extent and
+/// sliding window 1,024, conv kernel 4, top-8 routing) with few of the rest: 4 layers, the middle two looped twice
+/// (a depth block a layer, so the loop spans the two blocks the parse asks of it), 32 experts of 128 affine 4-bit at
+/// group 64, a 1,000-row vocab. Every float is a bf16 value, stored as bf16 (the
+/// served dtype) or as f32 (the reference's): one model either way.
+const RealShape = struct {
+    const H = 2304;
+    const HEADS = 24;
+    const KVH = 8;
+    const HD = 128;
+    const DR = 16;
+    const R = 1024;
+    const E = 32;
+    const MI = 128;
+    const V = 1024;
+    const K = 4;
+    const RANK = 8;
+    const real_vocab = 1000;
+    const global = [_]bool{ false, true, false, true };
+    const config_json =
+        \\{"model_type":"inkling2_loop","eos_token_id":2,"text_config":{"model_max_length":4096,"hidden_size":2304,
+        \\"num_hidden_layers":4,"vocab_size":1024,"num_attention_heads":24,"num_key_value_heads":8,"head_dim":128,
+        \\"d_rel":16,"rel_extent":1024,"q_bias":false,"o_bias":false,"log_scaling_n_floor":8192,"log_scaling_alpha":0.1,
+        \\"rms_norm_eps":1e-06,"use_value_norm_no_gamma":true,"qk_l2_clip_threshold":4.0,"rel_l2_clip_threshold":2.0,
+        \\"local_layer_ids":[0,2],"sconv_kernel_size":4,"unpadded_vocab_size":1000,"final_logit_softcapping":30.0,
+        \\"swa_head_dim":128,"swa_num_attention_heads":24,"swa_num_key_value_heads":8,"sliding_window_size":1024,
+        \\"n_layers_per_attn_res_block":1,"attn_res_normalize_values":true,"n_routed_experts":32,"num_experts_per_tok":8,
+        \\"n_shared_experts":0,"intermediate_size":128,"mlp_gate_softcap":4.0,"mlp_up_softcap":25.0,"route_scale":8.0,
+        \\"use_gate_bias":true,"loop_config":{"core_start":1,"core_end":3,"num_passes":2,"gate_rank":8,"is_varloop":false}}}
+    ;
+
+    arena: std.heap.ArenaAllocator,
+    pack: conformance.Loaded,
+
+    fn open(a: std.mem.Allocator, bf16: bool, gpu: bool) !RealShape {
+        const ov = trunkQ8(false);
+        defer ov.restore();
+        var arena = std.heap.ArenaAllocator.init(a);
+        errdefer arena.deinit();
+        const ar = arena.allocator();
+        const fx: fixture.Fixture = .{ .files = try ar.dupe(fixture.File, &.{
+            .{ .name = "config.json", .bytes = config_json },
+            .{ .name = "model.safetensors", .bytes = try fixture.safetensors(ar, try tensors(ar, bf16)) },
+        }) };
+        const pack = try conformance.Loaded.openWith(testing.io, ar, plugin.plugin.name, &plugin.table, fx, .{ .gpu = gpu });
+        return .{ .arena = arena, .pack = pack };
+    }
+
+    fn close(rs: *RealShape) void {
+        rs.pack.close();
+        rs.arena.deinit();
+    }
+
+    const Put = struct {
+        a: std.mem.Allocator,
+        list: *std.ArrayList(fixture.Tensor),
+        seed: u64 = 9100,
+        bf16: bool,
+        layer: ?usize = null,
+
+        fn name(p: *Put, comptime leaf: []const u8) ![]const u8 {
+            if (p.layer) |i| return std.fmt.allocPrint(p.a, "model.language_model.layers.{d}." ++ leaf, .{i});
+            if (comptime std.mem.startsWith(u8, leaf, "lm_head")) return p.a.dupe(u8, leaf);
+            return p.a.dupe(u8, "model.language_model." ++ leaf);
+        }
+
+        fn floats(p: *Put, full: []const u8, shape: []const u64, data: []f32) !void {
+            for (data) |*x| x.* = bf16Round(x.*);
+            if (!p.bf16) return p.list.append(p.a, .{ .name = full, .shape = try p.a.dupe(u64, shape), .data = data });
+            const bits = try p.a.alloc(u16, data.len);
+            for (bits, data) |*o, x| o.* = bf16Bits(x);
+            try p.list.append(p.a, .{ .name = full, .shape = try p.a.dupe(u64, shape), .raw = .{ .dtype = "BF16", .bytes = std.mem.sliceAsBytes(bits) } });
+        }
+
+        fn random(p: *Put, shape: []const u64, scale: f32, offset: f32) ![]f32 {
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            p.seed += 1;
+            const data = try fixture.randomF32(p.a, p.seed, n, scale);
+            for (data) |*x| x.* += offset;
+            return data;
+        }
+
+        fn rand(p: *Put, comptime leaf: []const u8, shape: []const u64, scale: f32, offset: f32) !void {
+            try p.floats(try p.name(leaf), shape, try p.random(shape, scale, offset));
+        }
+
+        /// A bank `[E, out, in]` as mlx-lm's affine 4-bit at group 64: eight codes a word, low nibble first, the
+        /// scales and biases bf16 values.
+        fn bank(p: *Put, comptime leaf: []const u8, out: u64, in: u64, scale: f32) !void {
+            const shape = [_]u64{ E, out, in };
+            const w = try p.random(&shape, scale, 0);
+            const groups = in / 64;
+            const codes = try p.a.alloc(u32, w.len / 8);
+            @memset(codes, 0);
+            const sc = try p.a.alloc(f32, E * out * groups);
+            const bi = try p.a.alloc(f32, E * out * groups);
+            for (0..E * out * groups) |gi| {
+                const vals = w[gi * 64 ..][0..64];
+                var lo: f32 = vals[0];
+                var hi: f32 = vals[0];
+                for (vals) |x| {
+                    lo = @min(lo, x);
+                    hi = @max(hi, x);
+                }
+                const step_ = bf16Round(@max((hi - lo) / 15.0, 1e-6));
+                const base = bf16Round(lo);
+                sc[gi] = step_;
+                bi[gi] = base;
+                for (vals, 0..) |x, j| {
+                    const q: u32 = @intFromFloat(std.math.clamp(@round((x - base) / step_), 0, 15));
+                    const idx = gi * 64 + j;
+                    codes[idx / 8] |= q << @intCast(4 * (idx % 8));
+                }
+            }
+            try p.list.append(p.a, .{ .name = try p.name(leaf ++ ".weight"), .shape = try p.a.dupe(u64, &.{ E, out, in / 8 }), .raw = .{ .dtype = "U32", .bytes = std.mem.sliceAsBytes(codes) } });
+            try p.floats(try p.name(leaf ++ ".scales"), &.{ E, out, groups }, sc);
+            try p.floats(try p.name(leaf ++ ".biases"), &.{ E, out, groups }, bi);
+        }
+    };
+
+    /// The tensors, in mlx-lm's layout (`plugin.fixtureTensors`' names at these shapes).
+    fn tensors(a: std.mem.Allocator, bf16: bool) ![]fixture.Tensor {
+        var list: std.ArrayList(fixture.Tensor) = .empty;
+        var p: Put = .{ .a = a, .list = &list, .bf16 = bf16 };
+        const inv_h = 1.0 / @sqrt(@as(f32, H));
+        try p.rand("embed_tokens.weight", &.{ V, H }, 1.0, 0);
+        try p.rand("lm_head.weight", &.{ V, H }, 2 * inv_h, 0);
+        try p.rand("embed_norm.weight", &.{H}, 0.1, 1);
+        try p.rand("norm.weight", &.{H}, 0.1, 1);
+        try p.rand("final_input.query", &.{H}, 0.5, 0);
+        try p.rand("message_input.query", &.{ 2, 4, H }, 0.5, 0);
+        for (global, 0..) |g, i| {
+            p.layer = i;
+            if (i > 0) try p.rand("attention_input.query", if (g) &.{ 3, H } else &.{H}, 0.5, 0);
+            try p.rand("mlp_input.query", &.{H}, 0.5, 0);
+            if (g) {
+                inline for (.{ "q", "k", "v" }) |x| try p.rand(x ++ "_input_layernorm.weight", &.{H}, 0.1, 1);
+                inline for (.{ "k", "v" }) |x| {
+                    try p.rand("self_attn." ++ x ++ "_sconv.static_weight", &.{ K, KVH * HD }, 0.2, 0);
+                    try p.rand("self_attn." ++ x ++ "_sconv.weight_proj.weight", &.{ KVH * K, H }, 0.8 * inv_h, 0);
+                }
+            } else {
+                try p.rand("input_layernorm.weight", &.{H}, 0.1, 1);
+                inline for (.{ "k", "v" }) |x| try p.rand("self_attn." ++ x ++ "_sconv.conv1d.weight", &.{ KVH * HD, K, 1 }, 0.2, 0);
+            }
+            try p.rand("self_attn.q_proj.weight", &.{ HEADS * HD, H }, inv_h, 0);
+            try p.rand("self_attn.k_proj.weight", &.{ KVH * HD, H }, inv_h, 0);
+            try p.rand("self_attn.v_proj.weight", &.{ KVH * HD, H }, inv_h, 0);
+            try p.rand("self_attn.r_proj.weight", &.{ HEADS * DR, H }, inv_h, 0);
+            try p.rand("self_attn.o_proj.weight", &.{ H, HEADS * HD }, 1.0 / @sqrt(@as(f32, HEADS * HD)), 0);
+            try p.rand("self_attn.gate_proj.weight", &.{ HEADS * HD, H }, inv_h, 0);
+            try p.rand("self_attn.sink_proj.weight", &.{ HEADS, H }, inv_h, 0);
+            try p.rand("self_attn.q_l2_clip.scale", &.{ HEADS, HD }, 0.1, 1);
+            try p.rand("self_attn.rel_l2_clip.scale", &.{ HEADS, DR }, 0.1, 1);
+            try p.rand("self_attn.rel_logits_proj.proj", &.{ DR, R }, 0.5, 0);
+            try p.rand("post_attention_convolution.conv1d.weight", &.{ H, K, 1 }, 0.2, 0);
+            try p.rand("post_mlp_convolution.conv1d.weight", &.{ H, K, 1 }, 0.2, 0);
+            try p.rand("post_attention_layernorm.weight", &.{H}, 0.1, 1);
+            try p.rand("mlp.gate.weight", &.{ E, H }, inv_h, 0);
+            try p.rand("mlp.gate.e_score_correction_bias", &.{E}, 0.1, 0);
+            try p.bank("mlp.experts.gate_up_proj", 2 * MI, H, inv_h);
+            try p.bank("mlp.experts.down_proj", H, MI, 1.0 / @sqrt(@as(f32, MI)));
+            if (i >= 1 and i < 3) inline for (.{ "q", "k", "v", "mlp" }) |x| {
+                try p.rand(x ++ "_message_gate.down_proj.weight", &.{ RANK, 2 * H }, 1.0 / @sqrt(@as(f32, 2 * H)), 0);
+                try p.rand(x ++ "_message_gate.forget_gate_proj.weight", &.{ H, RANK }, 0.3, 0);
+                try p.rand(x ++ "_message_gate.message_gate_proj.weight", &.{ H, RANK }, 0.3, 0);
+            };
+        }
+        return list.items;
+    }
+};
+
+/// One arm's distances from the reference, summed over the cases: the last row's logits and the tail rows' keys and
+/// values at every visit, each as squared l2 and max.
+const Dist = struct {
+    logits: [2]f64 = .{ 0, 0 },
+    kv: [2]f64 = .{ 0, 0 },
+
+    /// How much farther than today's an arm may be: in l2 and in max.
+    const tol_l2 = 1.05;
+    const tol_max = 1.25;
+
+    fn l2(d: [2]f64) f64 {
+        return @sqrt(d[0]);
+    }
+
+    /// Whether `d` is no farther from the reference than `base`, within the tolerances, in logits and in KV.
+    fn within(d: Dist, base: Dist) bool {
+        return l2(d.logits) <= tol_l2 * l2(base.logits) and d.logits[1] <= tol_max * base.logits[1] and
+            l2(d.kv) <= tol_l2 * l2(base.kv) and d.kv[1] <= tol_max * base.kv[1];
+    }
+};
+
+/// `ref + (got - ref) s` in place of `got`, `s` the least that puts its l2 and its max at 1.5 times the tolerance
+/// past `base`'s (`base` and `d` the l2 / max of today's and of `got` from `ref`).
+fn plantFar(got: []f32, ref: []const f32, d: [2]f64, base: [2]f64) void {
+    const s = @max(1.5 * Dist.tol_l2 * Dist.l2(base) / Dist.l2(d), 1.5 * Dist.tol_max * base[1] / d[1]);
+    for (got, ref) |*x, r| x.* = @floatCast(@as(f64, r) + (@as(f64, x.*) - r) * s);
+}
+
+/// The tail rows `[from, to)` of every visit's keys and values in `cache`, as f32, appended to `out`.
+fn tailKv(a: std.mem.Allocator, stream: mlx.mlx_stream, cache: *const test_cache.TestCache, from: c_int, to: c_int, out: *std.ArrayList(f32)) !void {
+    for (cache.layers) |l| for ([_]mlx.mlx_array{ l.k, l.v }) |x| {
+        var g = ops.Graph.init(a, stream);
+        defer g.deinit();
+        const rows = try hostValues(a, &g, try g.sliceAxis(x, 2, from, to));
+        defer a.free(rows);
+        try out.appendSlice(a, rows);
+    };
+}
+
+/// Every visit's keys and values for the first `rows` rows of `from`, with `states` as their conv states: the cache
+/// a restore at `rows` hands the next forward.
+fn restoredCache(a: std.mem.Allocator, stream: mlx.mlx_stream, from: *const test_cache.TestCache, rows: c_int, states: []const mlx.mlx_array) !test_cache.TestCache {
+    var c = try test_cache.TestCache.init(a, from.layers.len);
+    errdefer c.deinit();
+    var g = ops.Graph.init(a, stream);
+    defer g.deinit();
+    for (c.layers, from.layers, states) |*dst, src, st| {
+        const k = g.escape(try g.contiguous(try g.sliceAxis(src.k, 2, 0, rows)));
+        const v = g.escape(try g.contiguous(try g.sliceAxis(src.v, 2, 0, rows)));
+        var conv = mlx.mlx_array_new();
+        _ = mlx.mlx_array_set(&conv, st);
+        dst.* = .{ .k = k, .v = v, .conv = conv, .rows = @intCast(rows) };
+    }
+    return c;
+}
+
+// Bar (the prompt's tail inside its last chunk may change low bits only if it is no farther from a
+// high-precision forward than today's span of its own). At the release's per-row shapes, served in bf16 on the GPU,
+// prompts of 128, 256 and 512 rows: the last row's logits and the 31 tail rows' keys and values at every visit, summed
+// over the prompts, against the same model in f32 on the CPU's stream through its op chain (MLX's CPU conv and
+// expert gather have no float64, and the chain holds its depth attention and conv windows in f32). The tail inside
+// the last chunk, and its restore from the checkpoint that forward files (its 31 rows as one span), are each no
+// farther than today's (the chunk, then the tail as its own span with main's head) by 5% in l2 and 25% in max; a
+// planted control (the in-chunk rows' deviation from the reference scaled to 1.5 times the tolerance past today's, in
+// l2 and in max) fails that same bar; the reference's own spread (whole against chunked) is under a twentieth of
+// today's l2.
+test "inkling2 kernels: a prompt's tail rows in its last chunk are no farther from the f32 reference than in a span of their own" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const tail_on = @import("../../env.zig").override(.MLX_SERVE_INKLING2_PROMPT_TAIL, "1");
+    defer tail_on.restore();
+    const a = testing.allocator;
+    var served = try RealShape.open(a, true, true);
+    defer served.close();
+    var reference = try RealShape.open(a, false, false);
+    defer reference.close();
+    const n_entries = served.pack.parsed.shell.num_hidden_layers;
+    const tail_rows = 31;
+    var tokens: [512]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast((i * 7919 + 13) % RealShape.real_vocab);
+    // today, in-chunk, restored, control, the reference's spread
+    var dist: [5]Dist = @splat(.{});
+    // The in-chunk arm's rows and the reference's, every prompt's in turn: the control is planted from them.
+    var cold_rows: [2]std.ArrayList(f32) = @splat(.empty);
+    var ref_rows: [2]std.ArrayList(f32) = @splat(.empty);
+    defer for (&cold_rows, &ref_rows) |*x, *y| {
+        x.deinit(a);
+        y.deinit(a);
+    };
+    for ([_]usize{ 128, 256, 512 }) |n| {
+        const w = n - tail_rows;
+        const ids = tokens[0..n];
+        var kv_want: std.ArrayList(f32) = .empty;
+        defer kv_want.deinit(a);
+        var kv_got: [5]std.ArrayList(f32) = @splat(.empty);
+        defer for (&kv_got) |*x| x.deinit(a);
+        var logits: [5][]f32 = .{ &.{}, &.{}, &.{}, &.{}, &.{} };
+        defer for (logits) |x| a.free(x);
+
+        var ref_whole = try test_cache.TestCache.init(a, n_entries);
+        defer ref_whole.deinit();
+        const want = (try forwardAsking(a, &reference.pack, &ref_whole, &test_cache.ops, ids, 0, .last_row, &.{})).?;
+        defer a.free(want);
+        try tailKv(a, reference.pack.stream, &ref_whole, @intCast(w), @intCast(n), &kv_want);
+        {
+            var ref_chunked = try test_cache.TestCache.init(a, n_entries);
+            defer ref_chunked.deinit();
+            _ = try forwardAsking(a, &reference.pack, &ref_chunked, &test_cache.ops, ids[0..w], 0, .none, &.{});
+            logits[4] = (try forwardAsking(a, &reference.pack, &ref_chunked, &test_cache.ops, ids[w..], w, .last_row, &.{})).?;
+            try tailKv(a, reference.pack.stream, &ref_chunked, @intCast(w), @intCast(n), &kv_got[4]);
+        }
+        var today = try test_cache.TestCache.init(a, n_entries);
+        defer today.deinit();
+        {
+            const saved = kernels.test_main;
+            defer kernels.test_main = saved;
+            kernels.test_main.prompt_head = true;
+            _ = try forwardAsking(a, &served.pack, &today, &test_cache.ops, ids[0..w], 0, .none, &.{});
+            logits[0] = (try forwardAsking(a, &served.pack, &today, &test_cache.ops, ids[w..], w, .last_row, &.{})).?;
+        }
+        try tailKv(a, served.pack.stream, &today, @intCast(w), @intCast(n), &kv_got[0]);
+        var cold = try test_cache.TestCache.init(a, n_entries);
+        defer cold.deinit();
+        const cps = [_]u64{w};
+        logits[1] = (try forwardAsking(a, &served.pack, &cold, &Filed.cache_ops, ids, 0, .last_row, &cps)).?;
+        defer Filed.reset();
+        try testing.expect(Filed.pos == w and Filed.n == n_entries);
+        try tailKv(a, served.pack.stream, &cold, @intCast(w), @intCast(n), &kv_got[1]);
+        var restored = try restoredCache(a, served.pack.stream, &cold, @intCast(w), Filed.conv[0..n_entries]);
+        defer restored.deinit();
+        logits[2] = (try forwardAsking(a, &served.pack, &restored, &test_cache.ops, ids[w..], w, .last_row, &.{})).?;
+        try tailKv(a, served.pack.stream, &restored, @intCast(w), @intCast(n), &kv_got[2]);
+        try cold_rows[0].appendSlice(a, logits[1]);
+        try cold_rows[1].appendSlice(a, kv_got[1].items);
+        try ref_rows[0].appendSlice(a, want);
+        try ref_rows[1].appendSlice(a, kv_want.items);
+        for (&dist, logits, &kv_got, 0..) |*d, got, kv, i| {
+            if (i == 3) continue;
+            addGap(&d.logits, gapOf(got, want));
+            addGap(&d.kv, gapOf(kv.items, kv_want.items));
+        }
+    }
+    plantFar(cold_rows[0].items, ref_rows[0].items, dist[1].logits, dist[0].logits);
+    plantFar(cold_rows[1].items, ref_rows[1].items, dist[1].kv, dist[0].kv);
+    dist[3] = .{ .logits = gapOf(cold_rows[0].items, ref_rows[0].items), .kv = gapOf(cold_rows[1].items, ref_rows[1].items) };
+    const names = [_][]const u8{ "today (own span)", "in the last chunk", "restored", "planted control", "reference spread" };
+    for (dist, names) |d, nm| std.debug.print("[inkling2 kernels] tail rows, {s}: logits l2 / max {e:.4} / {e:.4}, tail KV l2 / max {e:.4} / {e:.4}\n", .{ nm, Dist.l2(d.logits), d.logits[1], Dist.l2(d.kv), d.kv[1] });
+    const base = dist[0];
+    for (dist[1..3]) |d| try testing.expect(d.within(base));
+    try testing.expect(!dist[3].within(base));
+    try testing.expect(20 * Dist.l2(dist[4].logits) < Dist.l2(base.logits) and 20 * Dist.l2(dist[4].kv) < Dist.l2(base.kv));
 }

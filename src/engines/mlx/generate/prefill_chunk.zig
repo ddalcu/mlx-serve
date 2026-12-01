@@ -288,7 +288,8 @@ pub const SSM_SNAPSHOT_BACKOFF: usize = 30;
 /// A restored tail that fits the window (`restored`: the prefill resumes
 /// from a checkpoint) IS the cold run's final span, so it forwards as one
 /// span of the same rows: a 30 + 1 split reads different kernel tilings and
-/// greedy flips at a bf16 near-tie. No new snapshot: the restored one is it.
+/// greedy flips at a bf16 near-tie. No new snapshot: the restored one is it. A `Caps.folds_prompt_tail` model's
+/// cold run reads these rows inside its last chunk, so its restore agrees with it in the order class only.
 pub fn ssmSnapshotBackoff(want_ssm_cp: bool, prefix_len: usize, restored: bool) usize {
     if (!want_ssm_cp) return 0;
     if (prefix_len <= SSM_SNAPSHOT_BACKOFF) return if (restored) prefix_len else 0;

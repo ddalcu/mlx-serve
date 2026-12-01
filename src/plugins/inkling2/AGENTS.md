@@ -40,6 +40,9 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
   differ), so equal bits/mode say nothing; the shared `loader.join` joins only equal row widths. Every GGUF bank
   carries a per-expert multiplier on its output (`expert_scale`). Guard: `a --mlx-gguf pack serves the rows ...`.
 
+- **A prompt's tail rides its last chunk** (`Caps.folds_prompt_tail`, opt-in `MLX_SERVE_INKLING2_PROMPT_TAIL=1`): one forward holds the last chunk, the backoff rows and the
+  last token and files the backoff checkpoint from inside it (`cutRow`: each visit's conv state from the K - 1 rows before the cut);
+  the prompt's head reads its last row alone on NAX (`finishPrompt`). Cold and restored agree in the order class. Bar: the real-shape f32 test.
 - **A one-row visit is bound by the dependent launches on its critical path (5-7 us each, any size) and its bytes,
   not by its node count.** Independent launches overlap. A kernel that recomputes to save a launch loses unless the
   recompute is a few hundred thread steps (the router rows inside `mid.metal`).
@@ -56,9 +59,12 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
   dims; a prompt it does not take reads main's `relattn_nax.metal`: `matmul2d` for Q K^T and P V, no mask built);
   `relattn.metal` (8x8 SIMD matrices, 4x the time a key) serves a GPU without NAX. A masked key's value still enters P V at weight 0 in its
   32-key tile: a NaN there reaches the row.
-- **A tile one SIMD group's lanes exchange through threadgroup memory is ordered by the threadgroup's barriers**
-  (`relative_attention_nax.metal`'s bias rows, every group passing them where group 0 stages): with SIMD-group barriers
-  alone, a sliding read behind an earlier chunk's keys moved 8 of a group's rows between repeats. Guard: `repeats bit for bit`.
+- **A bias tile crosses one SIMD group's lanes by SIMD shuffle, never through threadgroup memory**
+  (`relative_attention_nax.metal`: the 4 lanes of a row trade values pairwise, so no shared array and no barrier):
+  staged under SIMD-group barriers, a sliding read behind an earlier chunk's keys moved 8 of a group's rows between
+  repeats. A block's 16 upper distances are the block before's 16 lower ones, carried in registers (`Mup`): one bias
+  product a block, two on a group's first. Guards: `repeats bit for bit`, and `writes the staged kernel's bytes`
+  against the staged kernel (test only).
 - **Reads of at most `small_rows` rows build a mask (`relmask.metal`) and use MLX's attention**, which beats the flash
   kernel (`relattn.metal`, mlx-lm's, MIT: 16 keys at a time on one threadgroup) at a few rows' latency.
 - **2 to `packed_rows` rows (64) read the packed expert banks in place, their picks GROUPED by expert** (`group`: tiles
@@ -114,6 +120,9 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
 - **A DFlash2 slot's context keys and values are a ring written in place** (`ContextKv.k` `[1, 2 kv, slots, hd]` a layer,
   position p at slot p % slots, slots doubling to `window - 1`) that `dflash_attn` reads for every lane in one launch: a round
   writes its fresh rows only, the old handle freed first so MLX donates it (joined and cut back, a lane copied its window twice).
+- **A DFlash2 draft's layers run fused launches, each bit for bit the chain** (`Drafter.fusedLayers`): `headsOf` (q, k, v and the
+  context keys' norm, rope and copies), `finishNorm` (`finishAdd` + the next norm, the SDK's add-norm template), the SDK's
+  `swigluJoined`. Cos and sin come from MLX's own rope over a probe (`ropeAngles`), never the JIT's. Bar: `the fused draft layers`.
 - **A draft's head rows on NAX go 16 a call through a quantized head** (`headLogits`): past 16 rows MLX leaves its few-row
   kernel for a tiled one that, at the head's 200K width, costs more than several 16-row calls.
 - **The DFlash2 context is the newest `window - 1` (2047) committed positions** (`Spec.keep`): a row attends a ring key
@@ -231,8 +240,8 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
   strided reads), `relsplit`, `relnax`, `relattn_nax`, `relsplit_nax`, `relsplit_lanes` (bf16, dense and affine 4/8-bit),
   `relcomb`, `relslots`, `markov_rnn`, `markov_fold`, `markov_pick`, `markov_fold_batch`, `markov_pick_batch`,
   `markov_pick_sample`, `markov_step_rnn`, `markov_fold_q8_row`, `oproj`, `router`, `norm`, `dflash_attn`; its
-  `rounds_contract.zig`: `accept_tree`, `sample_tree_mass`/`_search`/`_draw`, `dflash_conv`/`_top16_shard`/`_top16_merge`/
-  `_edges`/`_tree`; its `trunk_contract.zig`: `gate` (its prompt arm); its `vision_contract.zig`: the tower's kernels.
+  `rounds_contract.zig`: `accept_tree`, `sample_tree_mass`/`_search`/`_draw`, `dflash_conv`/`_conv_norm`/`_heads`/`_top16_shard`/
+  `_top16_merge`/`_edges`/`_tree`; its `trunk_contract.zig`: `gate` (its prompt arm); its `vision_contract.zig`: the tower's kernels.
 - Contract entries owed (GPU proofs in `proof_test.zig` cover each): `pre`, `prep`, `mid`, `ups`, `downs`, `relattn`,
   `group`, `ups_grp`, `downs_grp`, `few_tail`, `topk_group`, `tile_scan`, `moe_wide`, `markov_fold_q8`,
   `markov_pick_rnn`, `i8_gate_up`, `i8_down`, `mid_i8`, `norm_row_i8`, `pre_rq`, `norm_row_rq`, `gated_rq` (their tests
