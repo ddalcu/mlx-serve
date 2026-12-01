@@ -495,9 +495,10 @@ fn fileCut(r: *const run_mod.Run, states: []const ops.Array) !void {
     kernels.engaged(.prompt_cut);
 }
 
-/// Whether a forward is one sequence's prompt rows, whose head `finishPrompt` runs.
+/// Whether a forward is one sequence's prompt rows, whose head `finishPrompt` runs: with PROMPT_TAIL on NAX
+/// (`verifyQmmNaxAvailable`); elsewhere (M1-M4, the switch off) main's `Run.finish`.
 fn promptHead(r: *const run_mod.Run) bool {
-    return kernels.Load.of(r.mode) == .prompt and r.slots == 1 and r.rows > 1 and !kernels.mainFor(.prompt_head);
+    return kernels.Load.of(r.mode) == .prompt and r.slots == 1 and r.rows > 1 and config.promptTail() and verifyQmmNaxAvailable() and !kernels.mainFor(.prompt_head);
 }
 
 /// `Run.finish` for a prompt: the last row's logits from a head call over that row alone, and for `.all_rows` the rows
@@ -507,6 +508,7 @@ fn finishPrompt(r: *const run_mod.Run, g: *ops.Graph, c: *block.Ctx, final: ops.
     var out: run_mod.Out = .{};
     if (r.want_hidden) out.hidden = final;
     if (r.logits == .none) return out;
+    kernels.engaged(.prompt_head);
     const s = ops.shape(final)[1];
     const last_3d = try layers.Head.forward(head, c, try g.sliceAxis(final, 1, s - 1, s));
     const vocab = ops.shape(last_3d)[2];

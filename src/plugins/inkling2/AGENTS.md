@@ -40,9 +40,9 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
   differ), so equal bits/mode say nothing; the shared `loader.join` joins only equal row widths. Every GGUF bank
   carries a per-expert multiplier on its output (`expert_scale`). Guard: `a --mlx-gguf pack serves the rows ...`.
 
-- **A prompt's tail rides its last chunk** (`Caps.folds_prompt_tail`): one forward holds the last chunk, the backoff rows and the
+- **A prompt's tail rides its last chunk** (`Caps.folds_prompt_tail`, opt-in `MLX_SERVE_INKLING2_PROMPT_TAIL=1`): one forward holds the last chunk, the backoff rows and the
   last token and files the backoff checkpoint from inside it (`cutRow`: each visit's conv state from the K - 1 rows before the cut);
-  the prompt's head reads its last row alone (`finishPrompt`). Cold and restored agree in the order class. Bar: the real-shape f32 test.
+  the prompt's head reads its last row alone on NAX (`finishPrompt`). Cold and restored agree in the order class. Bar: the real-shape f32 test.
 - **A one-row visit is bound by the dependent launches on its critical path (5-7 us each, any size) and its bytes,
   not by its node count.** Independent launches overlap. A kernel that recomputes to save a launch loses unless the
   recompute is a few hundred thread steps (the router rows inside `mid.metal`).

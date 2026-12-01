@@ -6481,6 +6481,8 @@ fn restoredCache(a: std.mem.Allocator, stream: mlx.mlx_stream, from: *const test
 // today's l2.
 test "inkling2 kernels: a prompt's tail rows in its last chunk are no farther from the f32 reference than in a span of their own" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const tail_on = @import("../../env.zig").override(.MLX_SERVE_INKLING2_PROMPT_TAIL, "1");
+    defer tail_on.restore();
     const a = testing.allocator;
     var served = try RealShape.open(a, true, true);
     defer served.close();
