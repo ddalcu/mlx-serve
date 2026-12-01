@@ -235,12 +235,12 @@ pub const api: host_mlx.Api = .{
         }
     }.call,
     .recall_rows = struct {
-        fn call(_: std.mem.Allocator, _: *?[]host_mlx.RecallStats) []const u8 {
+        fn call(_: std.mem.Allocator, _: *?[]host_mlx.RecallStats, _: *bool) host_mlx.Err {
             unreached();
         }
     }.call,
     .recall_empty = struct {
-        fn call(_: std.mem.Allocator, _: *?[]host_mlx.RecallEmptyRow, _: *bool) []const u8 {
+        fn call(_: std.mem.Allocator, _: *?[]host_mlx.RecallEmptyRow, _: *bool) host_mlx.Err {
             unreached();
         }
     }.call,

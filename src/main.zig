@@ -1355,6 +1355,7 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     };
     engine_flags.recall_gib = recall_gib;
+    engine_flags.recall_io = io;
     mlx_engine.api().configure(&engine_flags);
 
     // Subcommand plumbing: `run <model>` supplies the model dir + serve

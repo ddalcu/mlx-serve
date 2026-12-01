@@ -1682,16 +1682,17 @@ fn tryNameFromIdentity(a: Allocator, io: std.Io, base: []const u8, name: []const
 // The flags ride `configure` (mlx_engine.Flags); these serve the endpoint
 // and the spec-gate helper through the engine ABI table.
 
-pub fn recallRowsAbi(a: Allocator, out: *?[]host.RecallStats) []const u8 {
+pub fn recallRowsAbi(a: Allocator, out: *?[]host.RecallStats, enabled: *bool) host.Err {
     out.* = allStats(a);
-    return "";
+    enabled.* = shared_state.get().enabled;
+    return null;
 }
 
-pub fn recallEmptyAbi(a: Allocator, out: *?[]host.RecallEmptyRow, all_failed: *bool) []const u8 {
+pub fn recallEmptyAbi(a: Allocator, out: *?[]host.RecallEmptyRow, all_failed: *bool) host.Err {
     const r = emptyAll(a);
     out.* = r.rows;
     all_failed.* = r.all_failed;
-    return "";
+    return null;
 }
 
 pub fn recallExemptsAbi(tok: *const Tokenizer, prompt_ids: []const u32, peer_loopback: bool) bool {
@@ -1994,4 +1995,108 @@ test "rates: expected tokens, bands, probe backoff, quiet rounds" {
     defer rd.deinit();
     rd.observe(4, 0, 1);
     try testing.expectEqual(@as(u64, 1 + 1 + rd.params.quiet), rd.quiet_until);
+}
+
+test "abi: host recallRows and recallEmpty roundtrip through mlx_serve_mlx_api (empty then opened)" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(std.testing.io, &buf)];
+    const d0 = try std.fmt.allocPrint(testing.allocator, "{s}/abi", .{root});
+    defer testing.allocator.free(d0);
+
+    const st = shared_state.get();
+    st.mutex.lock();
+    const prev_enabled = st.enabled;
+    const prev_io = st.io;
+    const prev_base = st.base_dir;
+    const prev_stores = st.stores;
+    const prev_failures = st.failures;
+    st.enabled = false;
+    st.io = null;
+    st.base_dir = "";
+    st.stores = .empty;
+    st.failures = .empty;
+    st.mutex.unlock();
+    defer {
+        st.mutex.lock();
+        var it = st.stores.valueIterator();
+        while (it.next()) |s_ptr| s_ptr.*.close();
+        st.stores.deinit(gpa);
+        st.failures.deinit(gpa);
+        if (st.base_dir.len > 0) gpa.free(st.base_dir);
+        st.enabled = prev_enabled;
+        st.io = prev_io;
+        st.base_dir = prev_base;
+        st.stores = prev_stores;
+        st.failures = prev_failures;
+        st.mutex.unlock();
+    }
+
+    // 1. Disabled / empty: host wrappers succeed through the real ABI table (no panic).
+    {
+        const got = host.recallRows(testing.allocator);
+        defer testing.allocator.free(got.rows);
+        try testing.expect(!got.enabled);
+        try testing.expectEqual(@as(usize, 0), got.rows.len);
+
+        const emptied = host.recallEmpty(testing.allocator);
+        defer {
+            for (emptied.rows) |row| {
+                testing.allocator.free(row.model);
+                testing.allocator.free(row.dir);
+            }
+            testing.allocator.free(emptied.rows);
+        }
+        try testing.expect(!emptied.all_failed);
+        try testing.expectEqual(@as(usize, 0), emptied.rows.len);
+    }
+
+    // 2. Enabled through configure() (wires recall_io, base_dir, enabled), with one opened record.
+    const flags: host.Flags = .{
+        .recall = true,
+        .recall_dir = d0,
+        .recall_io = std.testing.io,
+    };
+    host.api().configure(&flags);
+
+    const digest: [32]u8 = @splat(0x42);
+    const s = storeForIdentity(digest, 100_000) orelse return error.TestStoreOpen;
+    var prompt: [160]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast(1000 + i);
+    var reply: [160]u32 = undefined;
+    for (&reply, 0..) |*t, i| t.* = @intCast(5000 + i);
+    s.readPrompt(&prompt, 0);
+    s.readReply(&prompt, &reply);
+
+    {
+        const got = host.recallRows(testing.allocator);
+        defer testing.allocator.free(got.rows);
+        try testing.expect(got.enabled);
+        try testing.expectEqual(@as(usize, 1), got.rows.len);
+        try testing.expect(got.rows[0].ids > 0);
+    }
+
+    {
+        const emptied = host.recallEmpty(testing.allocator);
+        defer {
+            for (emptied.rows) |row| {
+                testing.allocator.free(row.model);
+                testing.allocator.free(row.dir);
+            }
+            testing.allocator.free(emptied.rows);
+        }
+        try testing.expect(!emptied.all_failed);
+        try testing.expectEqual(@as(usize, 1), emptied.rows.len);
+        try testing.expect(emptied.rows[0].ok);
+    }
+
+    {
+        const after = host.recallRows(testing.allocator);
+        defer testing.allocator.free(after.rows);
+        try testing.expect(after.enabled);
+        try testing.expectEqual(@as(usize, 1), after.rows.len);
+        try testing.expectEqual(@as(u64, 0), after.rows[0].ids);
+    }
 }

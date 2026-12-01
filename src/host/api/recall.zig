@@ -26,16 +26,16 @@ pub fn handleGet(allocator: std.mem.Allocator, stream: *Conn) !void {
             "the record is loopback-only while an API key is active; start the server with --recall-shared to share it", 403);
         return;
     }
-    const rows = mlx_engine.recallRows(allocator);
-    defer allocator.free(rows);
+    const out = mlx_engine.recallRows(allocator);
+    defer allocator.free(out.rows);
 
     var body = std.ArrayList(u8).empty;
     defer body.deinit(allocator);
     const w = &body;
     try w.appendSlice(allocator, "{\"recall\":{\"enabled\":");
-    try w.appendSlice(allocator, if (mlx_engine.recallLane(auth.peerIsLoopback(stream))) "true" else "false");
+    try w.appendSlice(allocator, if (out.enabled) "true" else "false");
     try w.appendSlice(allocator, ",\"records\":[");
-    for (rows, 0..) |s, i| {
+    for (out.rows, 0..) |s, i| {
         if (i > 0) try w.append(allocator, ',');
         const model = try format.jsonEscape(allocator, s.model);
         defer allocator.free(model);

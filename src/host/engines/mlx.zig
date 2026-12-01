@@ -79,8 +79,8 @@ pub const Api = struct {
     configure: *const fn (*const Flags) void,
     // ── Recall: the record store lives in the engine; the host's flags,
     // endpoint and gate helper reach it through these.
-    recall_rows: *const fn (std.mem.Allocator, *?[]RecallStats) []const u8,
-    recall_empty: *const fn (std.mem.Allocator, *?[]RecallEmptyRow, *bool) []const u8,
+    recall_rows: *const fn (std.mem.Allocator, *?[]RecallStats, *bool) Err,
+    recall_empty: *const fn (std.mem.Allocator, *?[]RecallEmptyRow, *bool) Err,
     recall_exempts: *const fn (*const @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer, []const u32, bool) bool,
     recall_lane: *const fn (bool) bool,
     install_admission_hooks: *const fn (bool) void,
@@ -175,6 +175,7 @@ pub const Flags = struct {
     recall_read_only: bool = false,
     recall_gib: f64 = 0,
     recall_dir: ?[]const u8 = null,
+    recall_io: ?std.Io = null,
 };
 
 /// A record row `GET /v1/recall` reports (host-owned type; the engine fills it).
@@ -208,12 +209,13 @@ pub const RecallEmptyRow = struct {
 
 extern fn mlx_serve_mlx_api() callconv(.c) *const anyopaque;
 
-/// Recall: the records the endpoint reports; null rows when none opened yet.
+/// Recall: the records the endpoint reports and whether `--recall` is on.
 /// The returned slice is engine-allocated with `a`.
-pub fn recallRows(a: std.mem.Allocator) []RecallStats {
+pub fn recallRows(a: std.mem.Allocator) struct { rows: []RecallStats, enabled: bool } {
     var out: ?[]RecallStats = null;
-    err_name.check(api().recall_rows(a, &out)) catch |e| @panic(@errorName(e));
-    return out orelse &[_]RecallStats{};
+    var enabled = false;
+    err_name.check(api().recall_rows(a, &out, &enabled)) catch |e| @panic(@errorName(e));
+    return .{ .rows = out orelse &[_]RecallStats{}, .enabled = enabled };
 }
 
 /// Recall: empty every record; `all_failed` maps to the endpoint's 409.

@@ -95,6 +95,7 @@ pub fn apply(f: *const host.Flags) void {
     {
         const recall_mod = @import("spec/recall.zig");
         const st = recall_mod.shared_state.get();
+        if (f.recall_io) |io| st.io = io;
         st.enabled = f.recall;
         st.shared = f.recall_shared;
         st.read_only = f.recall_read_only;
