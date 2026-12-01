@@ -1316,6 +1316,15 @@ pub fn parseSpec(spec: []const u8) !struct { path: []const u8, scale: ?f32 } {
 /// the prefix-cache variant; `digest` is the adapter file's identity (`peekAdapterConfig`).
 pub const LaunchModule = struct { alias: []const u8, path: []const u8, scale: ?f32 = null, id: u64 = 0, digest: u64 = 0 };
 
+/// Whether a `--lora-module` alias would shadow a real model id (the primary `--model`'s id or a
+/// discovered id): the registry id wins at resolve time, so such an alias can never serve its
+/// adapter and the launch refuses instead of letting the flag lie.
+pub fn aliasShadows(alias: []const u8, primary: []const u8, discovered: []const []const u8) bool {
+    if (std.mem.eql(u8, alias, primary)) return true;
+    for (discovered) |id| if (std.mem.eql(u8, alias, id)) return true;
+    return false;
+}
+
 pub const LaunchView = struct {
     single: ?LaunchSingle = null,
     modules: []const LaunchModule = &.{},
@@ -2650,4 +2659,15 @@ test "launchNamespace keys a launch's adapters per model and propsFor matches th
     try testing.expectEqual(@as(usize, 1), propsFor("/models/base").len);
     try testing.expectEqual(@as(usize, 0), propsFor("/models/other").len);
     try testing.expectEqualStrings("pi", propsFor("/models/base")[0].name);
+}
+
+test "aliasShadows: the primary model's id and any discovered id refuse an equal alias" {
+    try testing.expect(aliasShadows("inkling-2-mini", "inkling-2-mini", &.{}));
+    try testing.expect(aliasShadows("qwen3", "", &.{ "org/Inkling-2-Mini", "qwen3" }));
+    try testing.expect(!aliasShadows("pi", "inkling-2-mini", &.{ "org/Inkling-2-Mini", "qwen3" }));
+    try testing.expect(!aliasShadows("pi", "", &.{}));
+    // Past a scan's first page: the 9th discovered id is checked like any other.
+    const nine = [_][]const u8{ "m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "qwen3" };
+    try testing.expect(aliasShadows("qwen3", "", &nine));
+    try testing.expect(!aliasShadows("pi", "", &nine));
 }

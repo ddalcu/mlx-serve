@@ -688,6 +688,11 @@ pub const Forward = extern struct {
     top_k: u32 = 0,
     top_p: f32 = 1.0,
     min_p: f32 = 0.0,
+    /// The request's LoRA adapter (`--lora-module` alias, hashed at launch): a plugin that loaded the launch's
+    /// adapters (`sdk/weights/lora.zig` `launchFor`) installs that adapter's refs for this forward and none of the
+    /// others'. 0 = the base model as loaded (`--lora` folded at load, or no adapter). Read it only when `size`
+    /// reaches it.
+    adapter_id: u64 = 0,
 };
 
 /// Directional ablation (Arditi et al. 2024): slot i's forward removes `strengths[i]` times the component along its

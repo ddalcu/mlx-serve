@@ -168,7 +168,7 @@ fn confirmGrant(r: owner.ServedContext, caps: abi.Caps, grant: abi.ContextGrant)
 /// for a config no owner decided.
 fn servedAsk(config: *const ModelConfig) struct { tokens: u64, ask: abi.ContextAsk } {
     const r = config.served orelse return .{ .tokens = 0, .ask = .auto };
-    return .{ .tokens = r.tokens, .ask = @enumFromInt(@intFromEnum(owner.askOf(r))) };
+    return .{ .tokens = r.tokens, .ask = @fromBackingInt(@intCast(@backingInt(owner.askOf(r)))) };
 }
 
 /// The lossy `lm_head_mxfp8` setting: an untied bf16 head (`<prefix>.lm_head.weight`, else a root `lm_head.weight`)
@@ -198,15 +198,13 @@ fn quantizeHead(w: *model.Weights, b: *const plugin_config.Binding, config: *con
 
 /// A streamed bank shares the ceiling with one prompt at 16K + 1K and the wired margin.
 fn streamRoom(config: *const ModelConfig) u64 {
-    return streamRoomAt(config, @import("../../../host/registry/memory_ceiling.zig").staticGpuMemoryCeiling(),
-        @import("../../../host/http/server.zig").serverState().wired_limit_margin_bytes);
+    return streamRoomAt(config, @import("../../../host/registry/memory_ceiling.zig").staticGpuMemoryCeiling(), @import("../../../host/http/server.zig").serverState().wired_limit_margin_bytes);
 }
 
 /// The decode phase's room (`LoadCtx.stream_room_decode`): a built-in GLM's or Ling's decode bill in place of its prompt
 /// bill; 0 for every other model, whose decode room stays its prompt room (`LoadCtx.decodeRoom`).
 fn streamRoomDecode(config: *const ModelConfig) u64 {
-    return streamRoomDecodeAt(config, @import("../../../host/registry/memory_ceiling.zig").staticGpuMemoryCeiling(),
-        @import("../../../host/http/server.zig").serverState().wired_limit_margin_bytes);
+    return streamRoomDecodeAt(config, @import("../../../host/registry/memory_ceiling.zig").staticGpuMemoryCeiling(), @import("../../../host/http/server.zig").serverState().wired_limit_margin_bytes);
 }
 
 fn streamRoomDecodeAt(config: *const ModelConfig, ceiling: u64, margin: u64) u64 {
@@ -918,11 +916,11 @@ const FlagProbe = struct {
     }
     /// The unnamed value 2.
     fn unnamed2(_: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
-        out.* = .{ .flags = .{ .decode_room = @enumFromInt(2) } };
+        out.* = .{ .flags = .{ .decode_room = @fromBackingInt(@intCast(2)) } };
     }
     /// The unnamed value 3.
     fn unnamed(_: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
-        out.* = .{ .flags = .{ .decode_room = @enumFromInt(3) } };
+        out.* = .{ .flags = .{ .decode_room = @fromBackingInt(@intCast(3)) } };
     }
     fn olderTerms(_: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
         out.* = .{ .size = @offsetOf(abi.Bill, "flags") };
@@ -1438,6 +1436,7 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
         .prefill = ctx.prefill,
         .adopt_slot = if (ctx.prefill) ctx.adopt_slot else 0,
         .adopt_len = if (ctx.prefill) ctx.adopt_len else 0,
+        .adapter_id = ctx.adapter_id,
     };
     if (ctx.prefill) ctx.adopt_slot = 0;
     var out: abi.ForwardOut = .{ .captured = &captured };
@@ -1548,6 +1547,7 @@ pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) 
         .accept_cap = ask.cap,
         .suppress_mask = .{ .ctx = if (xfm.suppress_mask) |m| m.ctx else null },
         .ablation = try ablated.init(&.{ctx}),
+        .adapter_id = ctx.adapter_id,
         .stop_ids = .of(ask.stops),
         .draft_ids = .of(ask.copy),
         .round_ms = .of(ask.round_ms),
@@ -1649,6 +1649,7 @@ pub fn nativeVerify(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk)
         .accept_cap = ask.cap,
         .suppress_mask = .{ .ctx = if (xfm.suppress_mask) |m| m.ctx else null },
         .ablation = try ablated.init(&.{ctx}),
+        .adapter_id = ctx.adapter_id,
         .stop_ids = .of(ask.stops),
         .draft_ids = .of(ask.copy),
         .draft_temperature = if (ask.law) |l| l.temperature else 0,
@@ -2004,6 +2005,14 @@ pub fn auxFree(xfm: *const Transformer, snap: abi.Handle) void {
 /// `forwardBatchedDecode` / `forwardMoeBatchedDecode` for a served model: one row per slot at its own position, each
 /// slot's logits `[1, 1, vocab]` and, when `hidden_rows` is asked, its final-normed hidden `[1, 1, hidden]` (caller
 /// owns the slices and every array). The tick advances the slots' positions.
+/// A batched group serves ONE adapter: `batchVerdict` serializes any slot carrying one, so every row
+/// agrees and the first stands for the group. The assert is what makes that a contract, not a hope.
+fn batchAdapter(ctxs: []const *const ForwardCtx) u64 {
+    const a = ctxs[0].adapter_id;
+    for (ctxs) |c| std.debug.assert(c.adapter_id == a);
+    return a;
+}
+
 pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ctxs: []const *ForwardCtx, rope_offsets: []const u32, hidden_rows: ?*?[]Array) ![]Array {
     const n = next_tokens.len;
     if (n > MAX_BATCH_ROWS) return error.PluginForwardUnsupported;
@@ -2040,6 +2049,7 @@ pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ct
         .caches = .of(handles[0..n]),
         .cache_ops = &cache_ops.ops,
         .ablation = try ablated.init(ctxs),
+        .adapter_id = batchAdapter(ctxs),
     };
     var out: abi.ForwardOut = .{};
     intree.enterBatch(ctxs);
@@ -2111,6 +2121,7 @@ pub fn forwardBatchedVerify(xfm: *Transformer, b: *Bound, token_arr: Array, ctxs
         .caches = .of(handles[0..n]),
         .cache_ops = &cache_ops.ops,
         .ablation = try ablated.init(ctxs),
+        .adapter_id = batchAdapter(ctxs),
     };
     var out: abi.ForwardOut = .{};
     intree.enterBatch(ctxs);

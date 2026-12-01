@@ -1364,6 +1364,27 @@ pub fn main(init: std.process.Init) !void {
         model_dir = d;
         serve_mode = true;
     }
+    // An adapter needs a model to adapt: the launch keys on the resolved `--model` dir (a `run <model>`
+    // subcommand's dir included), read by every load of that model.
+    if (lora_single != null or lora_module_n > 0) {
+        if (!model_explicit and run_model_dir == null) {
+            log.err("--lora / --lora-module need --model <dir> to adapt\n", .{});
+            std.process.exit(1);
+        }
+        // Paths are checked here, not while parsing: an adapter under no --model is the louder
+        // refusal, and a bad path is on our side of the load — an exit-1 launch refusal, never a
+        // load failure after the model is billed. A spec is absolute before it resolves (a PEFT
+        // dir to its weights file): validatePath alone refuses the directory layout.
+        if (lora_single) |*l| l.path = loraAbs(io, allocator, l.path);
+        for (lora_modules[0..lora_module_n]) |*m| m.path = loraAbs(io, allocator, m.path);
+        const primary_id = dirBasename(model_dir);
+        for (lora_modules[0..lora_module_n]) |m| {
+            if (lora_stack.aliasShadows(m.alias, primary_id, &.{})) loraRefuseShadow(m.alias);
+        }
+        if (lora_single) |l| loraAdmit(io, allocator, l.path) catch |e| loraRefuse(e, l.path);
+        for (lora_modules[0..lora_module_n]) |m| loraAdmit(io, allocator, m.path) catch |e| loraRefuse(e, m.path);
+        lora_stack.setLaunch(model_dir, lora_single, lora_modules[0..lora_module_n]);
+    }
     if (use_default_models_root) serve_mode = true;
     // Offline mode is one --prompt; without one, serving is the default (--serve stays accepted).
     if (prompt == null) serve_mode = true;
@@ -1451,6 +1472,16 @@ pub fn main(init: std.process.Init) !void {
             // discovered models are registered as stubs and load on demand via
             // `/v1/load-model` — chat OR media. The headless branch in the
             // serve block below handles this.
+        }
+    }
+    if (discovery_storage) |*d| {
+        var discovered: [8][]const u8 = undefined;
+        for (d.models, 0..) |dm, di| {
+            if (di == discovered.len) break;
+            discovered[di] = dm.id;
+        }
+        for (lora_modules[0..lora_module_n]) |m| {
+            if (lora_stack.aliasShadows(m.alias, "", discovered[0..@min(d.models.len, discovered.len)])) loraRefuseShadow(m.alias);
         }
     }
     // In serve mode, check if the port is already in use before loading the model
