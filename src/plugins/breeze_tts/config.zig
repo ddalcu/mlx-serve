@@ -16,6 +16,8 @@ pub const plugin = @import("../../sdk/plugin.zig").Plugin{
 
 pub const model_types = [_][]const u8{"breeze_tts"};
 
+pub const modality: abi.Modality = .audio;
+
 pub const claims = sdk.mediaClaimsByType(&model_types);
 
 /// The Mimi codec lives in `audio_tokenizer/`; a partial pull can miss the subdir.

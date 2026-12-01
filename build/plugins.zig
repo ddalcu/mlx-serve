@@ -127,18 +127,18 @@ pub fn writeUnitRoots(b: *std.Build, groups: []const []const []const u8) []const
 const packed_groups = [_][]const []const []const u8{
     &.{
         &.{ "clef", "d1", "gemma3", "gemma4", "hy_v3", "kev", "lfm2", "ltx", "moss_image", "prism_hadamard_qwen35", "qwen3", "qwen3_5", "qwen3_asr", "qwen3_next", "qwen4_exp" },
-        &.{ "bailing_hybrid", "bert", "deepseek_v41", "embedding_gemma", "embedding_gemma2", "flint", "glm5_next", "gpt_oss", "inkling", "inkling2", "k2_horizon", "kolibri1", "laguna", "lfm3", "llama", "mimo_v2", "muse_glimmer", "nemotron_h", "nemotron_transcribe", "spark2_5" },
-        &.{ "acestep", "flux2", "heartmula", "hunyuan3d", "idol", "kokoro", "krea", "laya", "mage_flow", "ming_image", "ming_tts", "minimax_h3", "minimax_h3_image", "music3", "nemotron_diarization", "pixal3d", "qwen3_tts", "qwen_image", "stable_audio3", "trellis2", "yue2" },
-        &.{"deepseek_v4"},
+        &.{ "bailing_hybrid", "bert", "deepseek_v41", "embedding_gemma", "embedding_gemma2", "flint", "glm5_next", "gpt_oss", "inkling", "inkling2", "k2_horizon", "kokoro", "kolibri1", "laguna", "lfm3", "llama", "mimo_v2", "muse_glimmer", "nemotron_h", "nemotron_transcribe", "spark2_5" },
+        &.{ "acestep", "breeze_tts", "flux2", "heartmula", "hunyuan3d", "idol", "krea", "laya", "mage_flow", "ming_image", "ming_tts", "minimax_h3", "minimax_h3_image", "music3", "pixal3d", "qwen3_tts", "qwen_image", "stable_audio3", "trellis2", "yue2" },
+        &.{ "deepseek_v4", "nemotron_diarization" },
     },
     &.{
-        &.{ "bailing_hybrid", "clef", "d1", "gemma3", "gemma4", "glm5_next", "hy_v3", "inkling2", "kev", "laguna", "lfm2", "ltx", "moss_image", "nemotron_h", "nemotron_transcribe", "prism_hadamard_qwen35", "qwen3", "qwen3_5", "qwen3_asr", "qwen3_next", "qwen4_exp" },
-        &.{ "acestep", "bert", "deepseek_v41", "embedding_gemma", "embedding_gemma2", "flint", "flux2", "gpt_oss", "inkling", "k2_horizon", "kolibri1", "krea", "lfm3", "llama", "mage_flow", "mimo_v2", "ming_image", "ming_tts", "minimax_h3", "minimax_h3_image", "muse_glimmer", "nemotron_diarization", "qwen_image", "spark2_5" },
-        &.{ "deepseek_v4", "heartmula", "hunyuan3d", "idol", "kokoro", "laya", "music3", "pixal3d", "qwen3_tts", "stable_audio3", "trellis2", "yue2" },
+        &.{ "bailing_hybrid", "clef", "d1", "flint", "gemma3", "gemma4", "glm5_next", "hy_v3", "inkling2", "k2_horizon", "kev", "kolibri1", "laguna", "lfm2", "llama", "ltx", "mimo_v2", "moss_image", "nemotron_h", "nemotron_transcribe", "prism_hadamard_qwen35", "qwen3", "qwen3_5", "qwen3_asr", "qwen3_next", "qwen4_exp", "spark2_5" },
+        &.{ "acestep", "bert", "breeze_tts", "deepseek_v41", "embedding_gemma", "embedding_gemma2", "flux2", "gpt_oss", "heartmula", "inkling", "krea", "lfm3", "mage_flow", "ming_image", "ming_tts", "minimax_h3", "minimax_h3_image", "muse_glimmer", "nemotron_diarization", "qwen3_tts", "qwen_image" },
+        &.{ "deepseek_v4", "hunyuan3d", "idol", "kokoro", "laya", "music3", "pixal3d", "stable_audio3", "trellis2", "yue2" },
     },
     &.{
         &.{ "acestep", "bailing_hybrid", "bert", "clef", "d1", "embedding_gemma", "embedding_gemma2", "flint", "gemma3", "gemma4", "glm5_next", "gpt_oss", "hy_v3", "inkling", "inkling2", "k2_horizon", "kev", "kolibri1", "krea", "laguna", "lfm2", "lfm3", "llama", "ltx", "mimo_v2", "ming_image", "moss_image", "muse_glimmer", "nemotron_h", "nemotron_transcribe", "prism_hadamard_qwen35", "qwen3", "qwen3_5", "qwen3_asr", "qwen3_next", "qwen4_exp", "spark2_5" },
-        &.{ "deepseek_v4", "deepseek_v41", "flux2", "heartmula", "hunyuan3d", "idol", "kokoro", "laya", "mage_flow", "ming_tts", "minimax_h3", "minimax_h3_image", "music3", "nemotron_diarization", "pixal3d", "qwen3_tts", "qwen_image", "stable_audio3", "trellis2", "yue2" },
+        &.{ "breeze_tts", "deepseek_v4", "deepseek_v41", "flux2", "heartmula", "hunyuan3d", "idol", "kokoro", "laya", "mage_flow", "ming_tts", "minimax_h3", "minimax_h3_image", "music3", "nemotron_diarization", "pixal3d", "qwen3_tts", "qwen_image", "stable_audio3", "trellis2", "yue2" },
     },
 };
 
@@ -649,7 +649,7 @@ test "build plugins: assignGroups takes the largest packed table that fits and d
     for (four) |g| total += g.len;
     try testing.expectEqual(names.len, total);
     try testing.expect(contains(four[0], "qwen3") and contains(four[0], "qwen3_5"));
-    try testing.expect(contains(four[2], "kokoro") and contains(four[2], "krea"));
+    try testing.expect(contains(four[2], "krea") and contains(four[1], "kokoro"));
     try testing.expect(contains(four[3], "deepseek_v4"));
     try testing.expectEqual(@as(usize, 2), (try assignGroups(a, &names, 2)).len);
     try testing.expectEqual(names.len, (try assignGroups(a, &names, names.len)).len);
