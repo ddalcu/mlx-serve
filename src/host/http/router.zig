@@ -511,6 +511,9 @@ pub fn handleConnection(
     defer if (text_gen) {
         _ = request_options.text_gen_live.fetchSub(1, .monotonic);
     };
+    // The request's adapter, off the RAW client string (the resolution below maps an alias to its base
+    // entry): every submit surface reads it off the conn.
+    stream.adapter_id = request_model.adapterIdFor(registry, requested_model_id, path);
     switch (resolveRequestModelId(registry, &request_model.g_model_aliases, requested_model_id, path)) {
         .id => |id| requested_model_id = id,
         .unknown_path => {

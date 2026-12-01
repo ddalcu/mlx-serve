@@ -143,6 +143,7 @@ pub fn handleAnthropicStreaming(
         .mrope_total = mrope.total,
         .mrope_delta = mrope.delta,
         .kv_quant_config = kv_quant_override,
+        .adapter_id = stream.adapter_id,
     });
     var ts = StreamingTokenStream.initFromStream(running.?.stream, stream_mode, eos_token_ids);
     defer ts.deinit(allocator);
