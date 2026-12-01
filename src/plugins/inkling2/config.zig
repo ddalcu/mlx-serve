@@ -249,6 +249,25 @@ pub fn trunkQ8() bool {
     return @import("builtin").os.tag.isDarwin() and optIn(.MLX_SERVE_INKLING2_TRUNK_Q8);
 }
 
+/// `MLX_SERVE_INKLING2_PF_INT8` (inexact): the int8 accelerator's level for prompt chunks (`pf_int8.zig`), 1 or 2 on
+/// a Metal build; 0, any other value and another backend serve main's path. Read once a process; a test build reads
+/// it at every call.
+pub fn pfInt8() u32 {
+    if (!@import("builtin").os.tag.isDarwin()) return 0;
+    if (@import("builtin").is_test) return pfInt8Of();
+    const latch = struct {
+        var level: ?u32 = null;
+    };
+    if (latch.level) |got| return got;
+    latch.level = pfInt8Of();
+    return latch.level.?;
+}
+
+fn pfInt8Of() u32 {
+    const v = @import("../../env.zig").int(.MLX_SERVE_INKLING2_PF_INT8, u32, 0);
+    return if (v == 1 or v == 2) v else 0;
+}
+
 /// An opt-in arm (`.kill`, default "off" in `src/env.zig`): off unless set on. Its off arm is main's path, which an A/B
 /// compares it against. Read once a process, as the forward asks it every visit; a test build reads it at every call,
 /// so a test can flip it.
@@ -869,6 +888,22 @@ test "inkling2 config: the 8-bit trunk is opt-in and made on a Metal build only"
         const ov = env.override(.MLX_SERVE_INKLING2_TRUNK_Q8, v);
         defer ov.restore();
         try testing.expect(!trunkQ8());
+    }
+}
+
+// Bar: PF_INT8 is 0 unless set to 1 or 2, on a Metal build only.
+test "inkling2 config: PF_INT8 is level 1 or 2 when set to it, else 0" {
+    const env = @import("../../env.zig");
+    const metal = @import("builtin").os.tag.isDarwin();
+    for ([_]?[*:0]const u8{ "1", "2" }, [_]u32{ 1, 2 }) |v, want| {
+        const ov = env.override(.MLX_SERVE_INKLING2_PF_INT8, v);
+        defer ov.restore();
+        try testing.expectEqual(@as(u32, if (metal) want else 0), pfInt8());
+    }
+    for ([_]?[*:0]const u8{ null, "0", "3", "x" }) |v| {
+        const ov = env.override(.MLX_SERVE_INKLING2_PF_INT8, v);
+        defer ov.restore();
+        try testing.expectEqual(@as(u32, 0), pfInt8());
     }
 }
 

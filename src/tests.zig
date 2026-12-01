@@ -239,6 +239,7 @@ test {
     _ = @import("sdk/blocks/moe/gather_qmm_nax.zig");
     _ = @import("sdk/blocks/qmm/qmm_int8.zig");
     _ = @import("sdk/blocks/dit/w8a8.zig");
+    _ = @import("sdk/blocks/dit/w8a8_grouped.zig");
     _ = @import("sdk/blocks/dit/int8_attn.zig");
     _ = @import("plugins/prism_hadamard_qwen35/mtp_graft.zig");
     _ = @import("sdk/tokenizer/regex.zig");

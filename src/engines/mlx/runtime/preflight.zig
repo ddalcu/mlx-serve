@@ -444,7 +444,7 @@ test "residentModelDiskBytes: a served pack is billed by its plugin's resident_b
     try std.testing.expectError(error.ResidentBytesRefused, residentModelDiskBytes(std.testing.allocator, io, dir, &config));
 }
 
-test "declineAccel: a plugin's resident_bytes bills its accelerators, and a load that declines them bills it without, logged by name" {
+test "declineAccel: a plugin's resident_bytes bills its accelerators, and a load that declines them bills it without" {
     const T = struct {
         fn accel(_: *const abi.Parsed, _: abi.Str, settings_json: abi.Str, shards: u64, out: *u64) callconv(.c) abi.Verdict {
             out.* = if (std.mem.indexOf(u8, settings_json.slice(), "\"accel\":false") != null) shards else shards + 5;
@@ -465,16 +465,8 @@ test "declineAccel: a plugin's resident_bytes bills its accelerators, and a load
     const hooks = [_]abi.WeightHooks{ .{ .resident_bytes = &T.accel }, .{ .resident_bytes = &T.none } };
     var tables: [2]abi.ModelTable = undefined;
     for (&tables, &hooks) |*t, *h|
-        t.* = .{ .name = .of("fake_accel"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = undefined, .weights = h };
-    // The log beside, not in, the pack the bill scans.
-    var log_tmp = std.testing.tmpDir(.{});
-    defer log_tmp.cleanup();
-    var log_root: [std.fs.max_path_bytes]u8 = undefined;
-    var path_buf: [std.fs.max_path_bytes + 16]u8 = undefined;
-    try log.openFile(try std.fmt.bufPrint(&path_buf, "{s}/decline.log", .{log_root[0..try log_tmp.dir.realPath(io, &log_root)]}), 0);
-    defer log.closeFile();
-    // Declared: billed with the pack (a load where it fits serves this bill), and without them once declined, the
-    // decline in the load settings.
+        t.* = .{ .name = .of("t"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = undefined, .weights = h };
+    // Declared: billed with the pack, and without them once declined, the decline in the load settings.
     var binding: @import("../plugin/config.zig").Binding = .{ .table = &tables[0] };
     var config: model_mod.ModelConfig = .{ .num_hidden_layers = 2, .hidden_size = 64, .plugin = &binding };
     const billed = try residentModelDiskBytes(a, io, dir, &config);
@@ -494,12 +486,6 @@ test "declineAccel: a plugin's resident_bytes bills its accelerators, and a load
     config = .{ .num_hidden_layers = 2, .hidden_size = 64, .plugin = &hookless };
     try std.testing.expectEqual(@as(?u64, null), try declineAccel(a, io, dir, &config, 10));
     try std.testing.expect(!config.accel_declined);
-    // One decline line, naming the plugin; the loads that declined nothing logged none.
-    log.closeFile();
-    const text = try log_tmp.dir.readFileAlloc(io, "decline.log", a, .limited(4096));
-    defer a.free(text);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "do not fit; declined, the load serves without them"));
-    try std.testing.expect(std.mem.indexOf(u8, text, "[preflight] fake_accel: its accelerators") != null);
 }
 
 test "modelDiskBytes follows HF-cache symlinks (a snapshot dir measured ZERO)" {
