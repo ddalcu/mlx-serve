@@ -428,11 +428,11 @@ pub fn parseJson(c: *Config, outer: std.json.ObjectMap) ParseError!void {
     planScaling(c);
 }
 
-/// What this arch is validated to serve once scaled: 4x over the pack's own window.
+/// The largest window this arch is validated to serve once scaled.
 const yarn_ceiling: u32 = 1_048_576;
 
 /// The one-click rope recipe for a pack that shipped an unscaled rope: 4× over its own window when that stays
-/// under this arch's ceiling, 2× when only that does. The block sits where THIS arch reads it.
+/// under this arch's ceiling. The block sits where THIS arch reads it.
 fn planScaling(c: *Config) void {
     if (c.rope_yarn) return;
     const orig = c.max_position_embeddings;
