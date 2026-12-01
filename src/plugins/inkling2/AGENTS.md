@@ -117,6 +117,9 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
 - **A DFlash2 slot's context keys and values are a ring written in place** (`ContextKv.k` `[1, 2 kv, slots, hd]` a layer,
   position p at slot p % slots, slots doubling to `window - 1`) that `dflash_attn` reads for every lane in one launch: a round
   writes its fresh rows only, the old handle freed first so MLX donates it (joined and cut back, a lane copied its window twice).
+- **A DFlash2 draft's layers run fused launches, each bit for bit the chain** (`Drafter.fusedLayers`): `headsOf` (q, k, v and the
+  context keys' norm, rope and copies), `finishNorm` (`finishAdd` + the next norm, the SDK's add-norm template), the SDK's
+  `swigluJoined`. Cos and sin come from MLX's own rope over a probe (`ropeAngles`), never the JIT's. Bar: `the fused draft layers`.
 - **A draft's head rows on NAX go 16 a call through a quantized head** (`headLogits`): past 16 rows MLX leaves its few-row
   kernel for a tiled one that, at the head's 200K width, costs more than several 16-row calls.
 - **The DFlash2 context is the newest `window - 1` (2047) committed positions** (`Spec.keep`): a row attends a ring key
@@ -230,8 +233,8 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
   strided reads), `relsplit`, `relnax`, `relattn_nax`, `relsplit_nax`, `relsplit_lanes` (bf16, dense and affine 4/8-bit),
   `relcomb`, `relslots`, `markov_rnn`, `markov_fold`, `markov_pick`, `markov_fold_batch`, `markov_pick_batch`,
   `markov_pick_sample`, `markov_step_rnn`, `markov_fold_q8_row`, `oproj`, `router`, `norm`, `dflash_attn`; its
-  `rounds_contract.zig`: `accept_tree`, `sample_tree_mass`/`_search`/`_draw`, `dflash_conv`/`_top16_shard`/`_top16_merge`/
-  `_edges`/`_tree`; its `trunk_contract.zig`: `gate` (its prompt arm); its `vision_contract.zig`: the tower's kernels.
+  `rounds_contract.zig`: `accept_tree`, `sample_tree_mass`/`_search`/`_draw`, `dflash_conv`/`_conv_norm`/`_heads`/`_top16_shard`/
+  `_top16_merge`/`_edges`/`_tree`; its `trunk_contract.zig`: `gate` (its prompt arm); its `vision_contract.zig`: the tower's kernels.
 - Contract entries owed (GPU proofs in `proof_test.zig` cover each): `pre`, `prep`, `mid`, `ups`, `downs`, `relattn`,
   `group`, `ups_grp`, `downs_grp`, `few_tail`, `topk_group`, `tile_scan`, `moe_wide`, `markov_fold_q8`,
   `markov_pick_rnn`, and `relsplit_nax`/`relsplit_lanes` at f16, f32 and the tree arm.

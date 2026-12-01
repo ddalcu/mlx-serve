@@ -1328,6 +1328,414 @@ fn testDrafter(s: mlx.mlx_stream, hidden: usize) dflash2.Drafter {
     };
 }
 
+// ── dflash_conv_norm, dflash_heads: the fused draft layers ──
+
+const conv_norm_launch = metal.Launch{ .name = "msv_inkling2_dflash_conv_norm", .inputs = &.{ "H", "X", "DYN", "BASE", "W", "eps" }, .outputs = &.{ "H_NEW", "HN" }, .source = dflash2.conv_norm_source, .tg_bytes = 4 * 32, .m1 = 1024, .m2 = 1024, .adapts = true };
+const heads_launch = metal.Launch{ .name = "msv_inkling2_dflash_heads", .inputs = &.{ "P", "QN", "KN", "ANG", "PR" }, .outputs = &.{ "OQ", "OK", "OV" }, .source = source("plugins/inkling2/kernels/dflash_heads.metal"), .tg_bytes = 0, .m1 = 32, .m2 = 32 };
+
+/// The draft's norm eps, its head dim and its heads (`config.zig`'s pinned release config).
+const DRAFT_EPS: f32 = 1e-6;
+const HD = 128;
+const HALF = HD / 2;
+const Q_HEADS = 32;
+const KV_HEADS = 8;
+
+fn convNormGeometry(b: usize, l: usize, kt: usize) metal.Geometry {
+    const tn = (HIDDEN + 3) / 4;
+    var g = metal.Geometry{ .grid = .{ cint(tn * b * l), 1, 1 }, .tg = .{ cint(tn), 1, 1 } };
+    for (0..2) |_| g.out(&.{ cint(b), cint(l), HIDDEN }, .bfloat16);
+    g.dtype("T", .bfloat16);
+    g.int("D", HIDDEN);
+    g.int("TN", tn);
+    g.dtype("BT", .bfloat16);
+    g.int("GS", CONV_GS);
+    g.int("KT", kt);
+    return g;
+}
+
+/// `finishAdd` and the RMS norm after it (`Drafter.finishNorm`): rows = lanes, n = the block, k = the stream width;
+/// outputs the sum, then the normed sum. Bit for bit the convolution's second stage, then MLX's `rms_norm`. The
+/// planted control drops a tap (KT 1).
+const ConvNorm = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch = &conv_norm_launch,
+    arena: std.heap.ArenaAllocator,
+    planted: bool = false,
+    shape: Shape = undefined,
+    x: []f64 = &.{},
+    dyn: []f64 = &.{},
+    base: []f64 = &.{},
+    res: []f64 = &.{},
+    w: []f64 = &.{},
+    args: [6]mlx.mlx_array = undefined,
+
+    const Self = @This();
+    const G = HIDDEN / CONV_GS;
+
+    fn init(a: std.mem.Allocator, planted: bool) Self {
+        return .{ .rig = metal.Rig.init(a), .arena = .init(a), .planted = planted };
+    }
+
+    pub fn deinit(self: *Self) void {
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    pub fn geometry(self: *const Self, shape: Shape) ?metal.Geometry {
+        if (shape.rows == 0 or shape.n == 0 or shape.k != HIDDEN) return null;
+        return convNormGeometry(shape.rows, shape.n, if (self.planted) CONV_KT - 1 else CONV_KT);
+    }
+
+    pub fn prepare(self: *Self, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const bl = shape.rows * shape.n;
+        self.x = try host.uniform(a, rng, bl * HIDDEN, -2, 2, .bfloat16);
+        self.dyn = try host.uniform(a, rng, bl * 2 * CONV_KT * G, -0.3, 0.3, .bfloat16);
+        self.base = try host.uniform(a, rng, 2 * CONV_KT * HIDDEN, -0.5, 0.5, .bfloat16);
+        self.res = try host.uniform(a, rng, bl * HIDDEN, -2, 2, .bfloat16);
+        self.w = try host.uniform(a, rng, HIDDEN, 0.5, 1.5, .bfloat16);
+        switch (fill) {
+            .random => {},
+            .nonfinite => host.plant(self.x, bl, HIDDEN),
+            .stress => {
+                // Gate 4: the second stage passes its input through (tap 0's base 1, the rest 0), so the sum is an
+                // integer of at most 64 and the norm's squares sum exactly in fp32; past fp16's range.
+                host.intsInto(rng, self.x, -32, 32);
+                host.intsInto(rng, self.res, -32, 32);
+                @memset(self.dyn, 0);
+                @memset(self.base, 0);
+                @memset(self.base[CONV_KT * HIDDEN ..][0..HIDDEN], 1);
+                @memset(self.w, 1);
+            },
+        }
+        self.rig.reset();
+        const b = cint(shape.rows);
+        const l = cint(shape.n);
+        self.args[0] = try self.rig.input(.bfloat16, &.{ b, l, HIDDEN }, self.res);
+        self.args[1] = try self.rig.input(.bfloat16, &.{ b, l, HIDDEN }, self.x);
+        self.args[2] = try self.rig.input(.bfloat16, &.{ b, l, 2, CONV_KT, G }, self.dyn);
+        self.args[3] = try self.rig.input(.bfloat16, &.{ 2, CONV_KT, HIDDEN }, self.base);
+        self.args[4] = try self.rig.input(.bfloat16, &.{HIDDEN}, self.w);
+        self.args[5] = try self.rig.scalar(DRAFT_EPS);
+        return true;
+    }
+
+    pub fn run(self: *Self) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const Self) usize {
+        return 2 * self.shape.rows * self.shape.n * HIDDEN;
+    }
+
+    /// The sums rounded as the chain rounds them (the convolution to bf16, then the sum), then the norm unrounded
+    /// in its middle (`mids`); the norm's squares summed in `sim`'s accumulator, or float64.
+    fn emit(self: *const Self, want: []f64, mag: ?[]f64, sim: Sim) !void {
+        const len = self.shape.n;
+        const n = self.shape.rows * len * HIDDEN;
+        const a = self.arena.child_allocator;
+        const sq = try a.alloc(f64, HIDDEN);
+        defer a.free(sq);
+        for (0..self.shape.rows * len) |r| {
+            const b = r / len;
+            const l = r % len;
+            const hn = want[r * HIDDEN ..][0..HIDDEN];
+            for (hn, sq, 0..) |*h, *q, c| {
+                var acc: f64 = 0;
+                for (0..CONV_KT) |tap| {
+                    if (l < tap) continue;
+                    const v = self.x[(b * len + l - tap) * HIDDEN + c];
+                    const bk = self.base[(CONV_KT + tap) * HIDDEN + c];
+                    const dk = self.dyn[(((b * len + l) * 2 + 1) * CONV_KT + tap) * G + c / CONV_GS];
+                    acc += bk * v + dk * v;
+                }
+                h.* = spec.roundTo(.bf16, spec.roundTo(.bf16, acc) + self.res[r * HIDDEN + c]);
+                q.* = h.* * h.*;
+            }
+            const inv = 1 / @sqrt(total(sim, sq) / @as(f64, HIDDEN) + DRAFT_EPS);
+            for (want[n + r * HIDDEN ..][0..HIDDEN], hn, self.w) |*o, h, wv| o.* = wv * h * inv;
+        }
+        if (mag) |m| for (m, want, 0..) |*o, w, i| {
+            o.* = if (i < n) 0 else @abs(w) / 2;
+        };
+    }
+
+    pub fn reference(self: *const Self, want: []f64, mag: []f64) !void {
+        try self.emit(want, mag, null);
+    }
+
+    pub fn simulate(self: *const Self, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+        try self.emit(out, null, .{ .acc = acc, .order = order });
+    }
+
+    /// The chain it replaces on the same inputs: `finishAdd`, then `rms_norm`.
+    pub fn replaced(self: *Self) ![]const u8 {
+        var g = ops.Graph.init(self.rig.a, self.rig.stream());
+        defer g.deinit();
+        const d = testDrafter(self.rig.stream(), HIDDEN);
+        const conv: dflash2.Conv = .{ .base = self.args[3], .proj = .{} };
+        const mid = try d.finishAdd(&g, &conv, self.args[1], self.args[2], self.args[0]);
+        return self.rig.bytesOf(&.{ mid, try g.rmsNorm(mid, self.args[4], DRAFT_EPS) });
+    }
+};
+
+/// Which projection a heads launch reads: a block's `q | k | v` rows or the context rows' `k | v`.
+const HeadsArm = enum { block, context };
+
+/// A drafter carrying the head geometry the heads launch and its chain read.
+fn headsDrafter(s: mlx.mlx_stream) dflash2.Drafter {
+    return .{
+        .cfg = .{ .layers = 1, .heads = Q_HEADS, .kv_heads = KV_HEADS, .head_dim = HD, .intermediate = 32, .window = 2048, .block = BLOCK, .mask_id = 0, .tap_count = 4, .conv_kernel = CONV_KT, .conv_group = CONV_GS, .rank = RANK, .top_k = KTOP, .softcap = @floatCast(SOFTCAP) },
+        .hidden = HIDDEN,
+        .s = s,
+    };
+}
+
+/// A joined projection's rows as heads (`Drafter.headsOf`): the block arm's rows = lanes, n = the block (q, k, v
+/// heads out); the context arm's rows = the context rows, n = 1 (every head in one output); k = the head dim. Bit for
+/// bit the chain: reshape, MLX's `rms_norm` per head, its rope at each row's position, the copies. The angles are
+/// MLX's own (`Drafter.ropeAngles`). The planted control leaves the last key head unnormed and unrotated.
+const Heads = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch = &heads_launch,
+    arena: std.heap.ArenaAllocator,
+    arm: HeadsArm,
+    planted: bool = false,
+    shape: Shape = undefined,
+    p: []f64 = &.{},
+    qn: []f64 = &.{},
+    kn: []f64 = &.{},
+    ang: []f64 = &.{},
+    /// Each lane's first position (block) or each row's (context).
+    pos: []i32 = &.{},
+    args: [5]mlx.mlx_array = undefined,
+
+    const Self = @This();
+
+    fn init(a: std.mem.Allocator, arm: HeadsArm, planted: bool) Self {
+        return .{ .rig = metal.Rig.init(a), .arena = .init(a), .arm = arm, .planted = planted };
+    }
+
+    pub fn deinit(self: *Self) void {
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    fn nq(self: *const Self) usize {
+        return if (self.arm == .block) Q_HEADS else 0;
+    }
+
+    fn nh(self: *const Self) usize {
+        return self.nq() + 2 * KV_HEADS;
+    }
+
+    fn served(self: *const Self) []const Shape {
+        return if (self.arm == .block) served_heads_block else served_heads_context;
+    }
+
+    fn lanesOf(self: *const Self, shape: Shape) usize {
+        return if (self.arm == .block) shape.rows else 1;
+    }
+
+    fn perLane(self: *const Self, shape: Shape) usize {
+        return if (self.arm == .block) shape.n else shape.rows;
+    }
+
+    pub fn geometry(self: *const Self, shape: Shape) ?metal.Geometry {
+        if (shape.rows == 0 or shape.n == 0 or shape.k != HD) return null;
+        if (self.arm == .context and shape.n != 1) return null;
+        const lanes = cint(self.lanesOf(shape));
+        const s = cint(self.perLane(shape));
+        const nk: usize = if (self.planted) KV_HEADS - 1 else KV_HEADS;
+        var g = metal.Geometry{ .grid = .{ cint(32 * self.nh()), lanes * s, 1 }, .tg = .{ 32, 1, 1 } };
+        if (self.nq() == 0) {
+            g.out(&.{ lanes, cint(self.nh()), s, HD }, .bfloat16);
+            g.out(&.{1}, .bfloat16);
+            g.out(&.{1}, .bfloat16);
+            g.unread = 0b110;
+        } else {
+            g.out(&.{ lanes, cint(self.nq()), s, HD }, .bfloat16);
+            g.out(&.{ lanes, cint(nk), s, HD }, .bfloat16);
+            g.out(&.{ lanes, cint(self.nh() - self.nq() - nk), s, HD }, .bfloat16);
+        }
+        g.dtype("T", .bfloat16);
+        g.int("NQ", self.nq());
+        g.int("NK", nk);
+        g.int("NH", self.nh());
+        return g;
+    }
+
+    /// The rope the chain applies to these rows, its positions an array on `g`.
+    fn rope(self: *const Self, g: *ops.Graph) !dflash2.Drafter.Rope {
+        const at = try g.fromSlice(i32, self.pos, &.{cint(self.pos.len)});
+        if (self.arm == .context or self.pos.len > 1) return .{ .each = at };
+        return .{ .at = self.pos[0] };
+    }
+
+    pub fn prepare(self: *Self, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const lanes = self.lanesOf(shape);
+        const s = self.perLane(shape);
+        const r = lanes * s;
+        const width = self.nh() * HD;
+        self.p = try host.uniform(a, rng, r * width, -2, 2, .bfloat16);
+        self.qn = try host.uniform(a, rng, HD, 0.5, 1.5, .bfloat16);
+        self.kn = try host.uniform(a, rng, HD, 0.5, 1.5, .bfloat16);
+        self.ang = try a.alloc(f64, r * HD);
+        self.pos = try a.alloc(i32, if (self.arm == .block) lanes else r);
+        for (self.pos, 0..) |*x, i| x.* = if (self.arm == .block) 1000 + 37 * @as(i32, @intCast(i)) else 5000 - @as(i32, @intCast(r)) + @as(i32, @intCast(i));
+        switch (fill) {
+            .random => {},
+            .nonfinite => host.plant(self.p, r, width),
+            .stress => {
+                // Gate 4: integer heads, unit weights and no rotation (cos 1, sin 0): only the norm's sum can miss.
+                host.intsInto(rng, self.p, -32, 32);
+                @memset(self.qn, 1);
+                @memset(self.kn, 1);
+            },
+        }
+        if (fill == .stress) {
+            for (self.ang, 0..) |*x, i| x.* = if (i % HD < HALF) 1 else 0;
+        } else {
+            var g = ops.Graph.init(self.rig.a, self.rig.stream());
+            defer g.deinit();
+            const d = headsDrafter(self.rig.stream());
+            const ang = try d.ropeAngles(&g, cint(if (self.arm == .block) lanes else r), cint(if (self.arm == .block) s else 1), try self.rope(&g));
+            try ops.eval(ang);
+            for (self.ang, mlx.mlx_array_data_float32(ang).?[0 .. r * HD]) |*o, v| o.* = v;
+        }
+        self.rig.reset();
+        self.args[0] = try self.rig.input(.bfloat16, &.{ cint(r), cint(width) }, self.p);
+        self.args[1] = try self.rig.input(.bfloat16, &.{HD}, self.qn);
+        self.args[2] = try self.rig.input(.bfloat16, &.{HD}, self.kn);
+        self.args[3] = try self.rig.input(.float32, &.{ cint(r), HD }, self.ang);
+        self.args[4] = try self.rig.input(.float32, &.{1}, &.{@as(f64, DRAFT_EPS)});
+        return true;
+    }
+
+    pub fn run(self: *Self) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const Self) usize {
+        return self.shape.rows * self.shape.n * self.nh() * HD;
+    }
+
+    /// The outputs in order (q, k, v heads; every head on the context arm): a normed head's norm and rotation
+    /// unrounded (`mids` covers the two roundings before the last), its squares summed in `sim`'s accumulator.
+    fn emit(self: *const Self, want: []f64, mag: ?[]f64, sim: Sim) void {
+        const lanes = self.lanesOf(self.shape);
+        const s = self.perLane(self.shape);
+        const n_h = self.nh();
+        const n_q = self.nq();
+        const normed = n_q + KV_HEADS;
+        const parts = if (n_q == 0) [3][2]usize{ .{ 0, n_h }, .{ n_h, n_h }, .{ n_h, n_h } } else [3][2]usize{ .{ 0, n_q }, .{ n_q, normed }, .{ normed, n_h } };
+        var at: usize = 0;
+        for (parts) |part| for (0..lanes) |l| for (part[0]..part[1]) |h| for (0..s) |t| {
+            const row = l * s + t;
+            const x = self.p[(row * n_h + h) * HD ..][0..HD];
+            const out = want[at..][0..HD];
+            if (h >= normed) {
+                @memcpy(out, x);
+            } else {
+                const w = if (h < n_q) self.qn else self.kn;
+                var sq: [HD]f64 = undefined;
+                for (&sq, x) |*q, v| q.* = v * v;
+                const inv = 1 / @sqrt(total(sim, &sq) / @as(f64, HD) + DRAFT_EPS);
+                var nrm: [HD]f64 = undefined;
+                for (&nrm, x, w) |*o, v, wv| o.* = wv * v * inv;
+                const ang = self.ang[row * HD ..][0..HD];
+                for (out, 0..) |*o, e| o.* = if (e < HALF) nrm[e] * ang[e] - nrm[e + HALF] * ang[HALF + e] else nrm[e - HALF] * ang[e] + nrm[e] * ang[e - HALF];
+            }
+            if (mag) |m| for (m[at..][0..HD], out) |*o, v| {
+                o.* = if (h >= normed) 0 else @abs(v) / 2;
+            };
+            at += HD;
+        };
+    }
+
+    pub fn reference(self: *const Self, want: []f64, mag: []f64) !void {
+        self.emit(want, mag, null);
+    }
+
+    pub fn simulate(self: *const Self, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+        self.emit(out, null, .{ .acc = acc, .order = order });
+    }
+
+    /// The chain it replaces on the same inputs: `Drafter.heads` for a block's q, k and v; `contextHeads` for the
+    /// context rows.
+    pub fn replaced(self: *Self) ![]const u8 {
+        var g = ops.Graph.init(self.rig.a, self.rig.stream());
+        defer g.deinit();
+        const d = headsDrafter(self.rig.stream());
+        const lanes = cint(self.lanesOf(self.shape));
+        const s = cint(self.perLane(self.shape));
+        const rp = try self.rope(&g);
+        const qd = cint(self.nq() * HD);
+        const kd = KV_HEADS * HD;
+        const x = try g.reshape(self.args[0], &.{ lanes, s, cint(self.nh() * HD) });
+        if (self.arm == .context) {
+            const pos = switch (rp) {
+                .each => |p| p,
+                else => unreachable,
+            };
+            return self.rig.bytesOf(&.{try d.contextHeads(&g, try g.sliceAxis(x, 2, 0, kd), try g.sliceAxis(x, 2, kd, 2 * kd), self.args[2], pos)});
+        }
+        return self.rig.bytesOf(&.{
+            try d.heads(&g, try g.sliceAxis(x, 2, 0, qd), Q_HEADS, self.args[1], rp),
+            try d.heads(&g, try g.sliceAxis(x, 2, qd, qd + kd), KV_HEADS, self.args[2], rp),
+            try d.heads(&g, try g.sliceAxis(x, 2, qd + kd, qd + 2 * kd), KV_HEADS, null, .none),
+        });
+    }
+};
+
+const served_heads_block: []const Shape = &.{ .{ .rows = 1, .n = BLOCK, .k = HD }, .{ .rows = 4, .n = BLOCK, .k = HD }, .{ .rows = 16, .n = BLOCK, .k = HD } };
+const served_heads_context: []const Shape = &.{ .{ .rows = BLOCK, .n = 1, .k = HD }, .{ .rows = 16 * BLOCK, .n = 1, .k = HD }, .{ .rows = 2047, .n = 1, .k = HD } };
+
+fn convNormSpec(comptime name: []const u8, served: []const Shape) spec.Spec {
+    return .{
+        .name = name,
+        .accum = .f32,
+        .depth = rowWidth,
+        // f32 roundings after the sum: the mean, + eps, rsqrt (2), the product with the row.
+        .ops = 5,
+        .mids = 1,
+        .out = .bf16,
+        .replaces = "dflash_conv (finish + residual) -> fast::rms_norm",
+        .served = served,
+        .sums = .{ .f16 = 32, .bf16 = 0, .why = "positive squares: a pairwise bf16 sum stays near the output's rounding" },
+    };
+}
+
+fn headsSpec(comptime name: []const u8, served: []const Shape) spec.Spec {
+    return .{
+        .name = name,
+        .accum = .f32,
+        .depth = rowWidth,
+        // The mean, + eps, rsqrt (2), the products with the row and the weight, the rotation's two and its sum.
+        .ops = 8,
+        .mids = 2,
+        .out = .bf16,
+        .replaces = "reshape -> fast::rms_norm -> transpose -> fast::rope (the values copied)",
+        .served = served,
+        .sums = .{ .f16 = 0, .bf16 = 0, .why = "a head's 128 squares: a half sum's miss stays near the bf16 output's rounding" },
+    };
+}
+
+fn rowWidth(shape: Shape) usize {
+    return shape.k;
+}
+
 // ── dflash_top16_shard, dflash_top16_merge ──
 
 fn shardOuts(shape: Shape) usize {
@@ -2302,6 +2710,13 @@ pub fn register(set: *kc.Set) !void {
     tree_c.name = "control inkling2 dflash_tree drawing a tie's higher index first";
     tree_c.served = served_tree[2..3];
     try set.add(Tree, .init(a, true), tree_c, .shapes);
+
+    // The fused draft layers (`Drafter.finishNorm`, `headsOf`), each bit for bit the chain it replaces, and their controls.
+    try set.add(ConvNorm, .init(a, false), convNormSpec("inkling2 dflash_conv_norm bf16 (finish + residual, the next norm)", served_conv), null);
+    try set.add(Heads, .init(a, .block, false), headsSpec("inkling2 dflash_heads bf16 (a block's q, k and v)", served_heads_block), null);
+    try set.add(Heads, .init(a, .context, false), headsSpec("inkling2 dflash_heads bf16 (the context rows' k and v)", served_heads_context), null);
+    try set.add(ConvNorm, .init(a, true), convNormSpec("control inkling2 dflash_conv_norm dropping its second tap", served_conv[1..2]), .shapes);
+    try set.add(Heads, .init(a, .block, true), headsSpec("control inkling2 dflash_heads leaving its last key head unnormed", served_heads_block[0..1]), .shapes);
 }
 
 // ── the drift guard: each declared launch is the shipped wrapper's ──
@@ -2316,11 +2731,44 @@ fn ptr(comptime T: type, k: kc.gates.Kernel) *T {
 /// against `buildTreeFromLogits`; mass, search, draw and accept chained against `sampleAndAcceptTree`.
 pub fn checkWrappers(a: std.mem.Allocator, items: []const kc.gates.Kernel) !void {
     try checkConv(a, ptr(Conv(0), items[7]), ptr(Conv(1), items[8]));
+    try checkConvNorm(a, ptr(ConvNorm, items[22]));
+    try checkHeads(a, ptr(Heads, items[23]));
+    try checkHeads(a, ptr(Heads, items[24]));
     try checkTop(a, ptr(Shard, items[9]), ptr(Merge, items[10]));
     try checkTree(a, ptr(Shard, items[9]), ptr(Merge, items[10]), ptr(Edges, items[11]), ptr(Tree, items[12]));
     inline for (.{ false, true }) |masked| {
         const m: usize = @intFromBool(masked);
         try checkSample(a, ptr(Sample, items[1 + m]), ptr(Sample, items[3 + m]), ptr(Sample, items[5 + m]), ptr(AcceptTree, items[0]));
+    }
+}
+
+fn checkConvNorm(a: std.mem.Allocator, t: *ConvNorm) !void {
+    for (served_conv) |shape| {
+        try std.testing.expect(try t.prepare(shape, .random, 7));
+        try t.run();
+        const ours = try a.dupe(u8, t.rig.outputBytes());
+        defer a.free(ours);
+        var g = ops.Graph.init(a, t.rig.stream());
+        defer g.deinit();
+        const d = testDrafter(t.rig.stream(), HIDDEN);
+        const conv: dflash2.Conv = .{ .base = t.args[3], .proj = .{} };
+        const got = (try d.finishNorm(&g, &conv, t.args[1], t.args[2], t.args[0], t.args[4])) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualSlices(u8, try t.rig.bytesOf(&got), ours);
+    }
+}
+
+fn checkHeads(a: std.mem.Allocator, t: *Heads) !void {
+    for (t.served()) |shape| {
+        try std.testing.expect(try t.prepare(shape, .random, 7));
+        try t.run();
+        const ours = try a.dupe(u8, t.rig.outputBytes());
+        defer a.free(ours);
+        var g = ops.Graph.init(a, t.rig.stream());
+        defer g.deinit();
+        const d = headsDrafter(t.rig.stream());
+        const nq: u32 = @intCast(t.nq());
+        const got = (try d.headsOf(&g, t.args[0], nq, KV_HEADS, t.args[1], t.args[2], t.args[3], cint(t.lanesOf(shape)))) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualSlices(u8, try t.rig.bytesOf(if (nq == 0) got[0..1] else &got), ours);
     }
 }
 

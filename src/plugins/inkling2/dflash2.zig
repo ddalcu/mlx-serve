@@ -20,6 +20,7 @@ const config = @import("config.zig");
 const bundled = @import("draft.zig");
 const kernels = @import("kernels.zig");
 const device = @import("../../mlx/device.zig");
+const fused_act = @import("../../sdk/blocks/mlp/fused_activations.zig");
 
 const Array = ops.Array;
 const Graph = ops.Graph;
@@ -31,6 +32,17 @@ var dflash_top16_shard_kernel: kernels.Kernel = .{ .name = "msv_inkling2_dflash_
 var dflash_top16_merge_kernel: kernels.Kernel = .{ .name = "msv_inkling2_dflash_top16_merge", .ins = &.{ "PIDS", "PVALS" }, .outs = &.{ "IDS", "VALS" }, .source = kernelSource("plugins/inkling2/kernels/dflash_top16_merge.metal") };
 var dflash_edges_kernel: kernels.Kernel = .{ .name = "msv_inkling2_dflash_edges", .ins = &.{ "T1", "CANDS", "UNARY", "PROJ", "PRED", "SUCC", "CAP" }, .outs = &.{"PROBS"}, .source = kernelSource("plugins/inkling2/kernels/dflash_edges.metal") };
 pub var dflash_attn_kernel: kernels.Kernel = .{ .name = "msv_inkling2_dflash_attn", .ins = &.{ "q", "kb", "vb", "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "LANES", "scale" }, .outs = &.{ "PART", "ML" }, .source = kernelSource("plugins/inkling2/kernels/dflash_attn.metal") };
+pub var dflash_heads_kernel: kernels.Kernel = .{ .name = "msv_inkling2_dflash_heads", .ins = &.{ "P", "QN", "KN", "ANG", "PR" }, .outs = &.{ "OQ", "OK", "OV" }, .source = kernelSource("plugins/inkling2/kernels/dflash_heads.metal") };
+/// `finishAdd` and the RMS norm after it: the SDK's add-norm template (MLX's `rms_norm`, bit for bit) over the
+/// convolution's second stage as `dflash_conv.metal` computes it.
+pub const conv_norm_source = std.fmt.comptimePrint(kernelSource("kernels/norms/add_norm.fmt.metal"), .{
+    kernelSource("plugins/inkling2/kernels/dflash_conv_norm_delta.metal"),
+    "H_NEW[at] = hn;",
+    "HN[size_t(r) * D + c] = T(float(W[c]) * float(T(hv[p * 4 + i] * inv)));",
+});
+pub var dflash_conv_norm_kernel: kernels.Kernel = .{ .name = "msv_inkling2_dflash_conv_norm", .ins = &.{ "H", "X", "DYN", "BASE", "W", "eps" }, .outs = &.{ "H_NEW", "HN" }, .source = conv_norm_source };
+/// A GPU whose pipeline refused the conv-norm launch's threadgroup: the draft keeps the two launches.
+var conv_norm_refused = false;
 var dflash_tree_kernel: kernels.Kernel = .{ .name = "msv_inkling2_dflash_tree", .ins = &.{ "T1", "CANDS", "PROBS", "CALIB", "TEMPS", "SEEDS", "COPY_IDS", "COPY_LEN", "COPY_RATE", "STOPS", "PARAMS" }, .outs = &.{ "TOKENS", "PARENT", "TMETA", "NEXT_Q", "DRAWS", "SCORES" }, .source = kernelSource("plugins/inkling2/kernels/dflash_tree.metal") };
 
 /// One sublayer's grouped dynamic convolution: `base` `[2, kernel, hidden]` (prepare, finish) and the projection of
@@ -258,10 +270,10 @@ pub const Drafter = struct {
     }
 
     /// Where a block's rotary starts: nowhere, at one position, or at each batch row's (`[B]` int32).
-    const Rope = union(enum) { none, at: c_int, each: Array };
+    pub const Rope = union(enum) { none, at: c_int, each: Array };
 
     /// `x` `[B, n, count * head_dim]` as heads `[B, count, n, head_dim]`, normed per head (null = not) and rotated.
-    fn heads(d: *const Drafter, g: *Graph, x: Array, count: u32, norm_weight: ?Array, rope: Rope) !Array {
+    pub fn heads(d: *const Drafter, g: *Graph, x: Array, count: u32, norm_weight: ?Array, rope: Rope) !Array {
         const lanes = ops.shape(x)[0];
         const n = ops.shape(x)[1];
         const hd: c_int = @intCast(d.cfg.head_dim);
@@ -273,6 +285,17 @@ pub const Drafter = struct {
             .at => |p| g.rope(h, hd, d.cfg.theta, p),
             .each => |p| g.ropeEach(h, hd, d.cfg.theta, p),
         };
+    }
+
+    /// The context rows' keys `k` `[1, rows, kv_heads * hd]`, normed by `norm_weight` and rotated each at its position
+    /// `pos` `[rows]`, then their values `v`, as heads `[1, 2 kv_heads, rows, hd]`: the op chain `headsOf` replaces.
+    pub fn contextHeads(d: *const Drafter, g: *Graph, k: Array, v: Array, norm_weight: Array, pos: Array) !Array {
+        const rows = ops.shape(k)[1];
+        const kvh: c_int = @intCast(d.cfg.kv_heads);
+        const hd: c_int = @intCast(d.cfg.head_dim);
+        const k_rows = try g.ropeEach(try g.rmsNorm(try g.reshape(k, &.{ rows, kvh, 1, hd }), norm_weight, d.cfg.eps), hd, d.cfg.theta, pos);
+        // A row-per-batch `[rows, heads, 1, hd]` as heads `[1, heads, rows, hd]`.
+        return g.transpose(try g.concat(&.{ k_rows, try g.reshape(v, &.{ rows, kvh, 1, hd }) }, 1), &.{ 2, 1, 0, 3 });
     }
 
     pub fn prepare(d: *const Drafter, g: *Graph, c: *const Conv, x: Array) !Prepared {
@@ -325,6 +348,110 @@ pub const Drafter = struct {
         const base = try g.reshape(try g.sliceAxis(c.base, 0, 1, 2), &.{ ks, @intCast(d.hidden) });
         const k1 = try g.reshape(try g.sliceAxis(dyn, 2, 1, 2), &.{ lanes, len, ks, groups });
         return g.add(res, try groupedConv(g, x, k1, base, d.cfg.conv_group));
+    }
+
+    /// Whether a draft's layers take the fused launches (`headsOf`, `finishNorm`, `siluMul`), each bit for bit the
+    /// op chain it replaces; a test build sends them down that chain (`kernels.test_main.dflash2_draft`).
+    fn fusedLayers(d: *const Drafter, g: *const Graph, dt: ops.Dtype) bool {
+        if (kernels.mainFor(.dflash2_draft)) return false;
+        if (!mlx.streamIsGpu(g.s) or !kernels.enabled() or !(dt == .bfloat16 or dt == .float16)) return false;
+        if (d.cfg.head_dim != 128) {
+            kernels.declined(.dflash2_fused, "a head dim other than 128");
+            return false;
+        }
+        return true;
+    }
+
+    /// MLX's own cos | sin of `lanes * s` rows, `[lanes * s, head_dim]` f32: its rope over ones | zeros `[lanes, 1, s,
+    /// head_dim]` at the rows' positions, as the layers rotate them (`heads`).
+    pub fn ropeAngles(d: *const Drafter, g: *Graph, lanes: c_int, s: c_int, rope: Rope) !Array {
+        const hd: usize = d.cfg.head_dim;
+        const buf = try gpa.alloc(f32, @as(usize, @intCast(lanes * s)) * hd);
+        defer gpa.free(buf);
+        for (buf, 0..) |*x, i| x.* = if (i % hd < hd / 2) 1 else 0;
+        const probe = try g.fromSlice(f32, buf, &.{ lanes, 1, s, @intCast(hd) });
+        const rot = switch (rope) {
+            .none => probe,
+            .at => |p| try g.rope(probe, @intCast(hd), d.cfg.theta, p),
+            .each => |p| try g.ropeEach(probe, @intCast(hd), d.cfg.theta, p),
+        };
+        return g.reshape(rot, &.{ lanes * s, @intCast(hd) });
+    }
+
+    /// The rows `p` `[.., R, heads * 128]` of a joined projection as heads `[lanes, heads, R / lanes, 128]`: the first
+    /// `nq` normed by `qn`, the next `nk` by `kn`, both rotated by `ang` (`ropeAngles`), the rest copied. `[q, k, v]`,
+    /// or with `nq` 0 every head in the first; bit for bit `heads` (the context rows' keys and values likewise).
+    /// Null: the caller keeps the chain.
+    pub fn headsOf(d: *const Drafter, g: *Graph, p: Array, nq: u32, nk: u32, qn: Array, kn: Array, ang: Array, lanes: c_int) !?[3]Array {
+        const dt = ops.dtype(p);
+        const sh = ops.shape(p);
+        const hd: c_int = @intCast(d.cfg.head_dim);
+        const width = sh[sh.len - 1];
+        const nh = @divTrunc(width, hd);
+        const rows: c_int = @intCast(mlx.mlx_array_size(p) / @as(usize, @intCast(width)));
+        if (nh * hd != width or nh <= @as(c_int, @intCast(nq + nk)) or ops.dtype(qn) != dt or ops.dtype(kn) != dt or @rem(rows, lanes) != 0) return null;
+        const s = @divExact(rows, lanes);
+        const all = [_]c_int{ lanes, nh, s, hd };
+        const qs = [_]c_int{ lanes, @intCast(nq), s, hd };
+        const ks = [_]c_int{ lanes, @intCast(nk), s, hd };
+        const vs = [_]c_int{ lanes, nh - @as(c_int, @intCast(nq + nk)), s, hd };
+        // Unwritten outputs are T, so the kernel's every branch types.
+        const one: kernels.Out = .{ .shape = &.{1}, .dtype = dt };
+        const outs: [3]kernels.Out = if (nq == 0) .{ .{ .shape = &all, .dtype = dt }, one, one } else .{ .{ .shape = &qs, .dtype = dt }, .{ .shape = &ks, .dtype = dt }, .{ .shape = &vs, .dtype = dt } };
+        const o = try kernels.launchGrid(g, &dflash_heads_kernel, &.{ p, qn, kn, ang, try g.fromSlice(f32, &.{d.cfg.eps}, &.{1}) }, 3, outs, .{ 32 * nh, rows, 1 }, .{ 32, 1, 1 }, &.{
+            .{ "T", .{ .dtype = dt } },
+            .{ "NQ", .{ .int = @intCast(nq) } },
+            .{ "NK", .{ .int = @intCast(nk) } },
+            .{ "NH", .{ .int = nh } },
+        });
+        kernels.engaged(.dflash2_heads);
+        return o;
+    }
+
+    /// `finishAdd` of `x` onto `res` and the RMS norm by `w` after it in one launch: `[sum, normed]`, bit for bit the
+    /// two (`conv_norm_source`). Null: the caller keeps them.
+    pub fn finishNorm(d: *const Drafter, g: *Graph, c: *const Conv, x: Array, dyn: Array, res: Array, w: Array) !?[2]Array {
+        const dt = ops.dtype(x);
+        if (conv_norm_refused or ops.dtype(dyn) != dt or ops.dtype(res) != dt or ops.dtype(w) != dt) return null;
+        const sh = ops.shape(x);
+        const hidden: c_int = @intCast(d.hidden);
+        // MLX's single-row norm: four elements a thread.
+        const tn = @divTrunc(hidden + 3, 4);
+        if (sh.len != 3 or tn > 1024) return null;
+        const out = kernels.launch(g, &dflash_conv_norm_kernel, &.{ res, x, dyn, c.base, w, try g.scalar(d.cfg.eps, .float32) }, 2, .{
+            .{ .shape = &.{ sh[0], sh[1], hidden }, .dtype = dt },
+            .{ .shape = &.{ sh[0], sh[1], hidden }, .dtype = dt },
+        }, tn * sh[0] * sh[1], tn, &.{
+            .{ "T", .{ .dtype = dt } },
+            .{ "D", .{ .int = hidden } },
+            .{ "TN", .{ .int = tn } },
+            .{ "BT", .{ .dtype = ops.dtype(c.base) } },
+            .{ "GS", .{ .int = @intCast(d.cfg.conv_group) } },
+            .{ "KT", .{ .int = @intCast(d.cfg.conv_kernel) } },
+        }) catch |e| switch (e) {
+            error.ThreadLimit => {
+                conv_norm_refused = true;
+                kernels.declined(.dflash2_conv_norm, "its threadgroup is past this GPU's pipeline limit");
+                return null;
+            },
+            else => return e,
+        };
+        kernels.engaged(.dflash2_conv_norm);
+        return out;
+    }
+
+    /// `silu(gate) * up` over a joined `gate | up` projection in one launch: the SDK's table kernel, bit for bit the
+    /// chain. Null: the caller keeps it.
+    fn siluMul(g: *Graph, gu: Array) !?Array {
+        if (kernels.mainFor(.dflash2_plant)) {
+            // The bit test's planted control: the same activation with its roundings left out.
+            const f = try g.astype(gu, .float32);
+            const half = @divExact(ops.shape(f)[2], 2);
+            return try g.astype(try g.mul(try g.silu(try g.sliceAxis(f, 2, 0, half)), try g.sliceAxis(f, 2, half, 2 * half)), ops.dtype(gu));
+        }
+        const y = (try fused_act.swigluJoined(g.s, gu)) orelse return null;
+        kernels.engaged(.dflash2_swiglu);
+        return try g.adopt(y);
     }
 
     /// One lane of a batched block pass: its trunk taps `[1, n, taps * hidden]` at the `n` committed positions before
@@ -406,13 +533,21 @@ pub const Drafter = struct {
         var ctx: [max_lanes + 1]Array = undefined;
         for (srcs[0..n_srcs], ctx[0..n_srcs]) |x, *c| c.* = try g.rmsNorm(try project(g, &d.fc, x), d.hidden_norm, cfg.eps);
         const rope: Rope = if (count == 1) .{ .at = lanes[0].position } else .{ .each = try g.fromSlice(i32, positions[0..count], &.{@intCast(count)}) };
-        // A row-per-batch `[rows, heads, 1, hd]` as heads `[1, heads, rows, hd]`.
-        const as_heads = [_]c_int{ 2, 1, 0, 3 };
         const q_dim: c_int = @intCast(cfg.heads * cfg.head_dim);
         const kv_dim = kvh * hd;
         const inter_dim: c_int = ops.shape(d.layers[0].gate.w)[0];
         const attn = try d.plan(g, dt, positions[0..count], held[0..count]);
+        const fused = d.fusedLayers(g, dt);
+        // MLX's cos | sin of every context row and block row, which every layer's fused heads read.
+        var ctx_ang: [max_lanes + 1]Array = undefined;
+        var blk_ang: Array = .{};
+        if (fused) {
+            for (src_pos[0..n_srcs], ctx_ang[0..n_srcs]) |pos, *a| a.* = try d.ropeAngles(g, ops.shape(pos)[0], 1, .{ .each = pos });
+            blk_ang = try d.ropeAngles(g, @intCast(count), block, rope);
+        }
         var h = try g.astype(noise, dt);
+        // The next layer's normed input, where the launch before it made it.
+        var normed: ?Array = null;
         for (d.layers, 0..) |*L, i| {
             var lg = g.scope();
             defer lg.deinit();
@@ -420,19 +555,21 @@ pub const Drafter = struct {
             // rows, hd]`, written into their lanes' rings: in place, the old handle freed before the write runs.
             var ckv: [max_lanes + 1]Array = undefined;
             for (ctx[0..n_srcs], src_pos[0..n_srcs], 0..) |c, pos, s| {
-                const rows = ops.shape(c)[1];
+                const kv_c: ?Array = if (L.kv.w.ctx != null) try project(&lg, &L.kv, c) else null;
+                if (fused) if (kv_c) |p| if (try d.headsOf(&lg, p, 0, cfg.kv_heads, L.k_norm, L.k_norm, ctx_ang[s], 1)) |o| {
+                    ckv[s] = o[0];
+                    continue;
+                };
                 var k_raw: Array = undefined;
                 var v_raw: Array = undefined;
-                if (L.kv.w.ctx != null) {
-                    const kv_c = try project(&lg, &L.kv, c);
-                    k_raw = try lg.sliceAxis(kv_c, 2, 0, kv_dim);
-                    v_raw = try lg.sliceAxis(kv_c, 2, kv_dim, 2 * kv_dim);
+                if (kv_c) |p| {
+                    k_raw = try lg.sliceAxis(p, 2, 0, kv_dim);
+                    v_raw = try lg.sliceAxis(p, 2, kv_dim, 2 * kv_dim);
                 } else {
                     k_raw = try project(&lg, &L.k, c);
                     v_raw = try project(&lg, &L.v, c);
                 }
-                const k_rows = try lg.ropeEach(try lg.rmsNorm(try lg.reshape(k_raw, &.{ rows, kvh, 1, hd }), L.k_norm, cfg.eps), hd, cfg.theta, pos);
-                ckv[s] = try lg.transpose(try lg.concat(&.{ k_rows, try lg.reshape(v_raw, &.{ rows, kvh, 1, hd }) }, 1), &as_heads);
+                ckv[s] = try d.contextHeads(&lg, k_raw, v_raw, L.k_norm, pos);
             }
             var rings: [max_lanes]Array = undefined;
             for (0..count) |j| {
@@ -447,34 +584,54 @@ pub const Drafter = struct {
                 }
                 rings[j] = cc.k[i];
             }
-            const x = try lg.rmsNorm(h, L.in_norm, cfg.eps);
+            const x = normed orelse try lg.rmsNorm(h, L.in_norm, cfg.eps);
             const prep = try d.prepare(&lg, &L.attn, x);
             var q: Array = undefined;
             var kb: Array = undefined;
             var vb: Array = undefined;
-            if (L.qkv.w.ctx != null) {
-                const qkv = try project(&lg, &L.qkv, prep.out);
-                q = try d.heads(&lg, try lg.sliceAxis(qkv, 2, 0, q_dim), cfg.heads, L.q_norm, rope);
-                kb = try d.heads(&lg, try lg.sliceAxis(qkv, 2, q_dim, q_dim + kv_dim), cfg.kv_heads, L.k_norm, rope);
-                vb = try d.heads(&lg, try lg.sliceAxis(qkv, 2, q_dim + kv_dim, q_dim + 2 * kv_dim), cfg.kv_heads, null, .none);
+            const qkv: ?Array = if (L.qkv.w.ctx != null) try project(&lg, &L.qkv, prep.out) else null;
+            const three: ?[3]Array = if (!fused) null else if (qkv) |p| try d.headsOf(&lg, p, cfg.heads, cfg.kv_heads, L.q_norm, L.k_norm, blk_ang, @intCast(count)) else null;
+            if (three) |o| {
+                q = o[0];
+                kb = o[1];
+                vb = o[2];
+            } else if (qkv) |p| {
+                q = try d.heads(&lg, try lg.sliceAxis(p, 2, 0, q_dim), cfg.heads, L.q_norm, rope);
+                kb = try d.heads(&lg, try lg.sliceAxis(p, 2, q_dim, q_dim + kv_dim), cfg.kv_heads, L.k_norm, rope);
+                vb = try d.heads(&lg, try lg.sliceAxis(p, 2, q_dim + kv_dim, q_dim + 2 * kv_dim), cfg.kv_heads, null, .none);
             } else {
                 q = try d.heads(&lg, try project(&lg, &L.q, prep.out), cfg.heads, L.q_norm, rope);
                 kb = try d.heads(&lg, try project(&lg, &L.k, prep.out), cfg.kv_heads, L.k_norm, rope);
                 vb = try d.heads(&lg, try project(&lg, &L.v, prep.out), cfg.kv_heads, null, .none);
             }
             const read = try d.attend(&lg, q, kb, vb, rings[0..count], &attn);
-            const mid = try d.finishAdd(&lg, &L.attn, try project(&lg, &L.o, read), prep.kernel, h);
-            const y = try lg.rmsNorm(mid, L.post_norm, cfg.eps);
+            const attn_out = try project(&lg, &L.o, read);
+            var mid: Array = undefined;
+            var y: Array = undefined;
+            if (if (fused) try d.finishNorm(&lg, &L.attn, attn_out, prep.kernel, h, L.post_norm) else null) |two| {
+                mid = two[0];
+                y = two[1];
+            } else {
+                mid = try d.finishAdd(&lg, &L.attn, attn_out, prep.kernel, h);
+                y = try lg.rmsNorm(mid, L.post_norm, cfg.eps);
+            }
             const prep2 = try d.prepare(&lg, &L.mlp, y);
             const act = if (L.gate_up.w.ctx != null) blk: {
                 const gu = try project(&lg, &L.gate_up, prep2.out);
+                if (fused) if (try siluMul(&lg, gu)) |a| break :blk a;
                 break :blk try lg.mul(try lg.silu(try lg.sliceAxis(gu, 2, 0, inter_dim)), try lg.sliceAxis(gu, 2, inter_dim, 2 * inter_dim));
             } else try lg.mul(try lg.silu(try project(&lg, &L.gate, prep2.out)), try project(&lg, &L.up, prep2.out));
             const mlp = try project(&lg, &L.down, act);
-            h = try g.keep(try d.finishAdd(&lg, &L.mlp, mlp, prep2.kernel, mid));
+            // The next layer's input norm, or the final one after the last layer.
+            const next_norm = if (i + 1 < d.layers.len) d.layers[i + 1].in_norm else d.norm;
+            normed = null;
+            if (if (fused) try d.finishNorm(&lg, &L.mlp, mlp, prep2.kernel, mid, next_norm) else null) |two| {
+                h = try g.keep(two[0]);
+                normed = try g.keep(two[1]);
+            } else h = try g.keep(try d.finishAdd(&lg, &L.mlp, mlp, prep2.kernel, mid));
         }
         for (ring[0..count], held[0..count]) |cc, n| cc.rows = n;
-        return g.rmsNorm(h, d.norm, cfg.eps);
+        return normed orelse g.rmsNorm(h, d.norm, cfg.eps);
     }
 
     /// The block rows `q` `[N, heads, block, hd]` of N lanes, each over its ring (`rings[j]` `[1, 2 kv_heads, slots, hd]`,
@@ -1540,5 +1697,236 @@ test "inkling2 dflash2: GPU draft tree builder builds valid greedy, copy-merged,
                 try testing.expect(found);
             }
         }
+    }
+}
+
+/// `x`'s bytes on the host (a float as f32, exact from bf16), owned by the caller.
+fn hostBytes(g: *Graph, x: Array) ![]u8 {
+    const int = ops.dtype(x) == .int32;
+    const c = try g.contiguous(if (int) x else try g.astype(x, .float32));
+    try ops.eval(c);
+    const n = mlx.mlx_array_size(c);
+    const raw: []const u8 = if (int) std.mem.sliceAsBytes(mlx.mlx_array_data_int32(c).?[0..n]) else std.mem.sliceAsBytes(mlx.mlx_array_data_float32(c).?[0..n]);
+    return testing.allocator.dupe(u8, raw);
+}
+
+/// Random bf16 `sh` at `scale` on `g`'s stream.
+fn randBf16(g: *Graph, sh: []const c_int, scale: f32, seed: u64) !Array {
+    const key = try g.call(mlx.mlx_random_key, .{seed});
+    return g.call(mlx.mlx_random_normal, .{ sh.ptr, sh.len, ops.Dtype.bfloat16, @as(f32, 0), scale, key });
+}
+
+/// A norm weight `[n]` near one, bf16.
+fn randNorm(g: *Graph, n: c_int, seed: u64) !Array {
+    const key = try g.call(mlx.mlx_random_key, .{seed});
+    const x = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{n}, @as(usize, 1), ops.Dtype.float32, @as(f32, 1), @as(f32, 0.1), key });
+    return g.astype(x, .bfloat16);
+}
+
+/// The projections `parts` `[out, in]` as the plugin serves them: each an affine 8-bit g64 copy (`quantized`), then
+/// joined along the rows (`joinLinears`); evaluated, so no dense copy outlives the call.
+fn served8(g: *Graph, parts: []const [2]c_int, seed: u64) !Linear {
+    var c = g.scope();
+    defer c.deinit();
+    var ws: [3]Array = undefined;
+    var ss: [3]Array = undefined;
+    var bs: [3]Array = undefined;
+    for (parts, 0..) |p, i| {
+        const dense: Linear = .{ .w = try randBf16(&c, &p, 1.0 / @sqrt(@as(f32, @floatFromInt(p[1]))), seed +% @as(u64, i)) };
+        const q = try quantized(&c, &dense, 8);
+        ws[i] = q.w;
+        ss[i] = q.s;
+        bs[i] = q.b;
+    }
+    const n = parts.len;
+    const out: Linear = .{
+        .w = try g.keep(if (n == 1) ws[0] else try c.concat(ws[0..n], 0)),
+        .s = try g.keep(if (n == 1) ss[0] else try c.concat(ss[0..n], 0)),
+        .b = try g.keep(if (n == 1) bs[0] else try c.concat(bs[0..n], 0)),
+        .bits = 8,
+        .group_size = 64,
+    };
+    try ops.evalMany(&.{ out.w, out.s, out.b });
+    return out;
+}
+
+/// The release's draft geometry (`config.zig`'s pinned config) on the GPU, random bf16 weights held as the plugin
+/// serves them (`Drafter.load` at `draft_bits` 8: joined 8-bit projections, bf16 convolutions and selector), and a
+/// head of `vocab` rows (the head and selector are not what the fused layers change).
+fn releaseShaped(g: *Graph, layers: []Layer, vocab: c_int, seed: u64) !struct { d: Drafter, head: Linear } {
+    const H = 2304;
+    const Q = 4096;
+    const KV = 1024;
+    const F = 6912;
+    const G = H / 16;
+    var d: Drafter = .{
+        .cfg = .{ .layers = @intCast(layers.len), .heads = 32, .kv_heads = 8, .head_dim = 128, .intermediate = F, .window = 2048, .block = 8, .mask_id = 0, .tap_count = 4, .conv_kernel = 2, .conv_group = 16, .rank = 256, .top_k = 16, .softcap = 30 },
+        .hidden = H,
+        .s = g.s,
+        .layers = layers,
+    };
+    var at = seed;
+    const next = struct {
+        fn of(x: *u64) u64 {
+            x.* +%= 0x9E3779B97F4A7C15;
+            return x.*;
+        }
+    }.of;
+    for (layers) |*L| {
+        const gate_up = try served8(g, &.{ .{ F, H }, .{ F, H } }, next(&at));
+        L.* = .{
+            .in_norm = try randNorm(g, H, next(&at)),
+            .post_norm = try randNorm(g, H, next(&at)),
+            .q_norm = try randNorm(g, 128, next(&at)),
+            .k_norm = try randNorm(g, 128, next(&at)),
+            .q = .{},
+            .k = .{},
+            .v = .{},
+            .kv = try served8(g, &.{ .{ KV, H }, .{ KV, H } }, next(&at)),
+            .qkv = try served8(g, &.{ .{ Q, H }, .{ KV, H }, .{ KV, H } }, next(&at)),
+            .o = try served8(g, &.{.{ H, Q }}, next(&at)),
+            .gate = .{ .w = try g.sliceAxis(gate_up.w, 0, 0, F) },
+            .up = .{},
+            .gate_up = gate_up,
+            .down = try served8(g, &.{.{ H, F }}, next(&at)),
+            .attn = .{ .base = try randBf16(g, &.{ 2, 2, H }, 0.3, next(&at)), .proj = .{ .w = try randBf16(g, &.{ 2 * 2 * G, H }, 0.02, next(&at)) } },
+            .mlp = .{ .base = try randBf16(g, &.{ 2, 2, H }, 0.3, next(&at)), .proj = .{ .w = try randBf16(g, &.{ 2 * 2 * G, H }, 0.02, next(&at)) } },
+        };
+    }
+    d.fc = try served8(g, &.{.{ H, 4 * H }}, next(&at));
+    d.hidden_norm = try randNorm(g, H, next(&at));
+    d.norm = try randNorm(g, H, next(&at));
+    d.pred = try randBf16(g, &.{ vocab, 256 }, 0.3, next(&at));
+    d.succ = try randBf16(g, &.{ vocab, 256 }, 0.3, next(&at));
+    d.sel = .{ .w = try randBf16(g, &.{ 256, H }, 0.02, next(&at)) };
+    d.mask = try randBf16(g, &.{ 1, 1, H }, 1, next(&at));
+    d.unit = try g.ones(&.{max_lanes * 8 * 32 * 128}, .float32);
+    return .{ .d = d, .head = try served8(g, &.{.{ vocab, H }}, next(&at)) };
+}
+
+// Bar: at the release's shapes on the GPU, the fused draft layers (`headsOf`, `finishNorm`, `siluMul`) give the op
+// chain's bytes: one lane and a group of three, fresh rings and carried ones (a rebuild, then five fresh rows), the
+// rings they write, a chain draft's tokens and confidences and a tree's nodes; a planted rounding slip is caught.
+test "inkling2 dflash2: the fused draft layers give the op chain's bytes at the release's shapes" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    var g0 = Graph.init(a, s);
+    defer g0.deinit();
+    defer kernels.test_main = .{};
+    var layers: [5]Layer = undefined;
+    const V: c_int = 16384;
+    const shaped = try releaseShaped(&g0, &layers, V, 0xa1a);
+    const d = &shaped.d;
+    const H: c_int = 2304;
+    const B: c_int = 8;
+    // Lanes past the window, in the middle of it and under one ring's 128 slots; a second round five positions on.
+    const pos = [_]c_int{ 2060, 300, 9 };
+    const T: c_int = 2100;
+    var taps: [pos.len]Array = undefined;
+    for (&taps, 0..) |*t, j| t.* = try randBf16(&g0, &.{ 1, T, 4 * H }, 1, 0x7a95 + @as(u64, j));
+    const noise = try randBf16(&g0, &.{ @intCast(pos.len), B, H }, 1, 0x4015e);
+    try ops.evalMany(&.{ taps[0], taps[1], taps[2], noise });
+    const keep: c_int = @intCast(d.cfg.window - 1);
+
+    const Path = enum { chain, fused, planted };
+    const set = struct {
+        fn path(p: Path) void {
+            kernels.test_main.dflash2_draft = p == .chain;
+            kernels.test_main.dflash2_plant = p == .planted;
+            if (p == .fused) {
+                kernels.resetEngaged(.dflash2_heads);
+                kernels.resetEngaged(.dflash2_conv_norm);
+                kernels.resetEngaged(.dflash2_swiglu);
+            }
+        }
+        fn engaged() !void {
+            try testing.expect(kernels.wasEngaged(.dflash2_heads) and kernels.wasEngaged(.dflash2_conv_norm) and kernels.wasEngaged(.dflash2_swiglu));
+        }
+    };
+    const lanesAt = struct {
+        fn of(gr: *Graph, t: []const Array, ps: []const c_int, shift: c_int, k: c_int, caches: ?[]bundled.ContextKv, out: []Drafter.BlockLane) !void {
+            for (t, ps, out, 0..) |x, p, *o, j| {
+                const at = p + shift;
+                o.* = .{ .taps = try gr.sliceAxis(x, 1, @max(0, at - k), at), .position = at, .cache = if (caches) |c| &c[j] else null };
+            }
+        }
+    }.of;
+
+    // One lane, a fresh ring: the rope at one position. The planted slip must change the bytes.
+    {
+        var got: [3][]u8 = undefined;
+        for ([_]Path{ .chain, .fused, .planted }, &got) |p, *out| {
+            var g = Graph.init(a, s);
+            defer g.deinit();
+            set.path(p);
+            var lane: [1]Drafter.BlockLane = undefined;
+            try lanesAt(&g, taps[0..1], pos[0..1], 0, keep, null, &lane);
+            out.* = try hostBytes(&g, try d.blockRowsBatch(&g, try g.sliceAxis(noise, 0, 0, 1), &lane));
+            if (p == .fused) try set.engaged();
+        }
+        defer for (got) |x| a.free(x);
+        try testing.expectEqualSlices(u8, got[0], got[1]);
+        try testing.expect(!std.mem.eql(u8, got[0], got[2]));
+    }
+
+    // A group of three over carried rings: round one rebuilds each ring, round two writes five fresh rows; the rows
+    // and every layer's ring agree.
+    {
+        var rings: [2][pos.len]bundled.ContextKv = @splat(@splat(.{}));
+        defer for (&rings) |*row| for (row) |*c| c.release();
+        for ([_]c_int{ 0, 5 }) |shift| {
+            var got: [2][]u8 = undefined;
+            for ([_]Path{ .chain, .fused }, &got, 0..) |p, *out, w| {
+                var g = Graph.init(a, s);
+                defer g.deinit();
+                set.path(p);
+                var lanes: [pos.len]Drafter.BlockLane = undefined;
+                try lanesAt(&g, &taps, &pos, shift, keep, @as([]bundled.ContextKv, &rings[w]), &lanes);
+                out.* = try hostBytes(&g, try d.blockRowsBatch(&g, noise, &lanes));
+                for (&rings[w], pos) |*c, p0| c.end = @intCast(p0 + shift);
+                if (p == .fused) try set.engaged();
+            }
+            defer for (got) |x| a.free(x);
+            try testing.expectEqualSlices(u8, got[0], got[1]);
+            var g = Graph.init(a, s);
+            defer g.deinit();
+            for (rings[0], rings[1]) |x, y| for (x.k[0..layers.len], y.k[0..layers.len]) |kx, ky| {
+                const bx = try hostBytes(&g, kx);
+                defer a.free(bx);
+                const by = try hostBytes(&g, ky);
+                defer a.free(by);
+                try testing.expectEqualSlices(u8, bx, by);
+            };
+        }
+    }
+
+    // A chain draft's tokens and confidences, and a tree round's nodes, for the group.
+    {
+        var got: [2][6][]u8 = undefined;
+        for ([_]Path{ .chain, .fused }, &got) |p, *out| {
+            var g = Graph.init(a, s);
+            defer g.deinit();
+            set.path(p);
+            var lanes: [pos.len]Drafter.BlockLane = undefined;
+            try lanesAt(&g, &taps, &pos, 0, keep, null, &lanes);
+            var draft: [pos.len]Drafter.DraftLane = undefined;
+            var tree: [pos.len]Drafter.TreeLane = undefined;
+            for (lanes, &draft, &tree, 0..) |l, *dl, *tl, j| {
+                const anchor = try g.sliceAxis(noise, 0, @intCast(j), @intCast(j + 1));
+                const anchor_row = try g.sliceAxis(anchor, 1, 0, 1);
+                dl.* = .{ .t1 = try g.fromSlice(i32, &.{@intCast(100 + j)}, &.{1}), .anchor = anchor_row, .taps = l.taps, .position = l.position, .cache = null, .steps = 7 };
+                tl.* = .{ .t1 = @intCast(100 + j), .anchor = anchor_row, .taps = l.taps, .position = l.position, .cache = null };
+            }
+            var blocks: [pos.len]bundled.Drafter.Block = undefined;
+            try d.draftBatch(&g, &draft, null, &shaped.head, V, &blocks);
+            const tb = try d.draftTreeBatch(&g, &tree, &shaped.head, V, B, 4, &.{});
+            const toks = try g.concat(&.{ blocks[0].tokens, blocks[1].tokens, blocks[2].tokens }, 0);
+            const sure = try g.concat(&.{ blocks[0].confidence, blocks[1].confidence, blocks[2].confidence }, 0);
+            for ([_]Array{ toks, sure, tb.tokens, tb.parent, tb.next_q, tb.scores }, out) |x, *o| o.* = try hostBytes(&g, x);
+            if (p == .fused) try set.engaged();
+        }
+        defer for (got) |row| for (row) |x| a.free(x);
+        for (got[0], got[1]) |x, y| try testing.expectEqualSlices(u8, x, y);
     }
 }
