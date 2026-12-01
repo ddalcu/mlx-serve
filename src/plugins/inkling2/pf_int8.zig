@@ -15,7 +15,7 @@
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const ops = @import("../../mlx/ops.zig");
-const device = @import("../../mlx/device.zig");
+const nax_gate = @import("../../sdk/blocks/linear/verify_qmm_nax.zig");
 const log = @import("../../sdk/util/log.zig");
 const w8a8 = @import("../../sdk/blocks/dit/w8a8.zig");
 const Owned = @import("../llama/load.zig").Owned;
@@ -128,12 +128,12 @@ pub fn declinedBy(settings_json: []const u8) bool {
 
 /// The bill of the plan a load under `settings_json` builds (beside the pack's shards, `plugin.residentBytes`).
 pub fn billBytes(c: *const Config, settings_json: []const u8) u64 {
-    return Plan.of(config.pfInt8(), .{ .nax = device.naxAvailable(), .declined = declinedBy(settings_json) }).residentBytes(c);
+    return Plan.of(config.pfInt8(), .{ .nax = nax_gate.verifyQmmNaxAvailable(), .declined = declinedBy(settings_json) }).residentBytes(c);
 }
 
 /// The plan of a load on stream `st` under `settings_json`, its inert reason logged.
 pub fn loadPlan(st: mlx.mlx_stream, settings_json: []const u8) Plan {
-    const p = Plan.of(config.pfInt8(), .{ .nax = device.naxAvailable(), .gpu = mlx.streamIsGpu(st), .declined = declinedBy(settings_json) });
+    const p = Plan.of(config.pfInt8(), .{ .nax = nax_gate.verifyQmmNaxAvailable(), .gpu = mlx.streamIsGpu(st), .declined = declinedBy(settings_json) });
     if (p.inert) |why| log.info("[inkling2] MLX_SERVE_INKLING2_PF_INT8={d} inert: {s}; the exact path serves\n", .{ p.level, why });
     return p;
 }
@@ -503,8 +503,27 @@ test "inkling2 pf_int8: the resident bill adds the level's bytes, nothing at lev
     for ([_][*:0]const u8{ "1", "2" }) |v| {
         const ov = env.override(.MLX_SERVE_INKLING2_PF_INT8, v);
         defer ov.restore();
-        try testing.expectEqual(Plan.of(config.pfInt8(), .{ .nax = device.naxAvailable() }).residentBytes(&c), billBytes(&c, "{\"mtp\":false}"));
+        try testing.expectEqual(Plan.of(config.pfInt8(), .{ .nax = nax_gate.verifyQmmNaxAvailable() }).residentBytes(&c), billBytes(&c, "{\"mtp\":false}"));
         try testing.expectEqual(@as(u64, 0), billBytes(&c, "{\"accel\":false}"));
+    }
+}
+
+// Bar: with the GPU-family fallback forced (`vqmm_nax_probe_override = false`, an M1-M4's view), levels 1 and 2
+// bill nothing and plan nothing: the base's bill exactly; with NAX the same levels bill their bytes (control).
+test "inkling2 pf_int8: off NAX every level bills and plans nothing" {
+    const env = @import("../../env.zig");
+    const c = miniConfig();
+    const saved = nax_gate.vqmm_nax_probe_override;
+    defer nax_gate.vqmm_nax_probe_override = saved;
+    for ([_][*:0]const u8{ "1", "2" }) |v| {
+        const ov = env.override(.MLX_SERVE_INKLING2_PF_INT8, v);
+        defer ov.restore();
+        nax_gate.vqmm_nax_probe_override = false;
+        try testing.expectEqual(@as(u64, 0), billBytes(&c, ""));
+        const p = Plan.of(config.pfInt8(), .{ .nax = nax_gate.verifyQmmNaxAvailable() });
+        try testing.expect(!p.trunk and !p.experts and p.inert != null);
+        nax_gate.vqmm_nax_probe_override = true;
+        try testing.expect(billBytes(&c, "") > 0);
     }
 }
 

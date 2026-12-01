@@ -5201,6 +5201,196 @@ test "inkling2 release: PF_INT8=0 serves the same logits around level 1 and 2 lo
     try testing.expectEqual(@as(usize, 0), bitsDiffer(before, declined));
 }
 
+fn resetPfInt8Engaged() void {
+    kernels.resetEngaged(.pf_int8_trunk);
+    kernels.resetEngaged(.pf_int8_experts);
+    kernels.resetEngaged(.pf_int8_experts_coop);
+    kernels.resetEngaged(.pf_int8_fused_rq);
+}
+
+fn pfInt8Engaged() bool {
+    return kernels.wasEngaged(.pf_int8_trunk) or kernels.wasEngaged(.pf_int8_experts) or kernels.wasEngaged(.pf_int8_experts_coop) or kernels.wasEngaged(.pf_int8_fused_rq);
+}
+
+/// `n` prompt tokens: `quokka_def` repeated.
+fn quokkaRows(a: std.mem.Allocator, n: usize) ![]u32 {
+    const ids = try a.alloc(u32, n);
+    for (ids, 0..) |*x, i| x.* = quokka_def[i % quokka_def.len];
+    return ids;
+}
+
+// Bar: on the release (`INKLING2_RELEASE`) with the GPU-family fallback forced (`vqmm_nax_probe_override = false`, an
+// M1-M4's view), a PF_INT8=2 load builds and engages no int8 path and serves a 3,300-token prompt's logits byte for
+// byte as a PF_INT8=0 load does; on an M5 without the fallback the same load engages (control).
+test "inkling2 release: off NAX PF_INT8=2 builds nothing and serves level 0's logits byte for byte" {
+    const env = @import("../../env.zig");
+    const pack_dir = std.mem.span(env.get(.INKLING2_RELEASE) orelse return error.SkipZigTest);
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const nax = @import("../../sdk/blocks/linear/verify_qmm_nax.zig");
+    const has_nax = nax.verifyQmmNaxAvailable();
+    const saved = nax.vqmm_nax_probe_override;
+    defer nax.vqmm_nax_probe_override = saved;
+    nax.vqmm_nax_probe_override = false;
+    resetPfInt8Engaged();
+    const zero = try releaseLogitsI8(a, pack_dir, "0", "", 57);
+    const two = try releaseLogitsI8(a, pack_dir, "2", "", 58);
+    const off_engaged = pfInt8Engaged();
+    nax.vqmm_nax_probe_override = saved;
+    resetPfInt8Engaged();
+    if (has_nax) _ = try releaseLogitsI8(a, pack_dir, "2", "", 59);
+    std.debug.print("inkling2 release: off NAX PF_INT8=2 vs 0: logits differ at {d} of {d}, int8 engaged {}; on NAX (control, NAX {}) engaged {}\n", .{ bitsDiffer(zero, two), zero.len, off_engaged, has_nax, pfInt8Engaged() });
+    try testing.expect(!off_engaged);
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(zero), std.mem.sliceAsBytes(two));
+    try testing.expectEqual(has_nax, kernels.wasEngaged(.pf_int8_trunk) and kernels.wasEngaged(.pf_int8_experts));
+}
+
+/// What a release load at `PF_INT8` = `level` serves on the engine's 8-bit KV cache (`--kv-quant 8`): a 300-token
+/// prompt's last-row logits and whether it engaged the int8 trunk and experts; a 40-token prompt's logits (under
+/// `packed_rows`: the exact path at every level) and its next 4 greedy decode steps'.
+fn releaseKv8(a: std.mem.Allocator, pack_dir: []const u8, level: [*:0]const u8, slot0: u32) !struct { long: []f32, engaged: bool, steps: [5][]f32 } {
+    const env = @import("../../env.zig");
+    const ov = env.override(.MLX_SERVE_INKLING2_PF_INT8, level);
+    defer ov.restore();
+    test_loads.drop();
+    var rel = try Release.openWith(a, pack_dir, false, "");
+    defer rel.close();
+    const n_layers = rel.parsed.shell.num_hidden_layers;
+    const kv8 = EngineCache.KVQuantConfig.affine(8);
+    resetPfInt8Engaged();
+    const long_cache = try EngineCache.create(n_layers, kv8);
+    defer long_cache.destroy();
+    const long = try long_cache.forward(rel.m, a, try quokkaRows(a, 300), 0, slot0);
+    const engaged = kernels.wasEngaged(.pf_int8_trunk) and kernels.wasEngaged(.pf_int8_experts);
+    const c = try EngineCache.create(n_layers, kv8);
+    defer c.destroy();
+    var steps: [5][]f32 = undefined;
+    steps[0] = try c.forward(rel.m, a, quokka_def[0..40], 0, slot0 + 1);
+    for (1..5) |t| {
+        const tok = [_]u32{argmaxOf(steps[t - 1])};
+        steps[t] = try c.forward(rel.m, a, &tok, @intCast(40 + t - 1), slot0 + 1);
+    }
+    return .{ .long = long, .engaged = engaged, .steps = steps };
+}
+
+// Bar: on the release on the engine's 8-bit KV cache (`--kv-quant 8`), a PF_INT8=2 load serves a 300-token prompt with
+// the int8 trunk and experts engaged on an M5 (none at level 0) and finite logits, and a short prompt and the decode
+// steps after it byte for byte as a PF_INT8=0 load does. The long prompt's distance from level 0 prints.
+test "inkling2 release: PF_INT8=2 serves an 8-bit KV cache, its decode steps level 0's bytes" {
+    const env = @import("../../env.zig");
+    const pack_dir = std.mem.span(env.get(.INKLING2_RELEASE) orelse return error.SkipZigTest);
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const has_nax = @import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable();
+    const zero = try releaseKv8(a, pack_dir, "0", 60);
+    const two = try releaseKv8(a, pack_dir, "2", 62);
+    var differ: usize = 0;
+    for (zero.steps, two.steps) |x, y| differ += bitsDiffer(x, y);
+    const d = logitDistance(zero.long, two.long);
+    std.debug.print("inkling2 release: kv8 PF_INT8=2 vs 0: short prompt + 4 decode steps differ at {d} words; 300-token prompt max |dlogit| {d:.4}, KL {d:.6}, top {d} / {d}; engaged level 0 {}, level 2 {}\n", .{ differ, d.most, d.kl, d.top[0], d.top[1], zero.engaged, two.engaged });
+    try testing.expect(!zero.engaged);
+    try testing.expectEqual(has_nax, two.engaged);
+    for (two.long) |x| try testing.expect(std.math.isFinite(x));
+    try testing.expectEqual(@as(usize, 0), differ);
+}
+
+/// What a release load at `PF_INT8` = `level` serves to 12 slots, each prefilled with `quokka_def`'s first 24 + i
+/// tokens (under `packed_rows`): a batched step of the 12, then a grouped verify of 6 rows a slot (72 rows, past
+/// `packed_rows`), each forward's logits; whether either engaged an int8 path; and whether a 300-token prompt after
+/// them engaged the int8 trunk and experts (the control).
+fn releaseSteps(a: std.mem.Allocator, pack_dir: []const u8, level: [*:0]const u8, slot0: u32) !struct { batched: []f32, verify: []f32, engaged: bool, prompt_engaged: bool } {
+    const env = @import("../../env.zig");
+    const ov = env.override(.MLX_SERVE_INKLING2_PF_INT8, level);
+    defer ov.restore();
+    test_loads.drop();
+    var rel = try Release.openWith(a, pack_dir, false, "");
+    defer rel.close();
+    const m = rel.m;
+    const visits = rel.parsed.shell.num_hidden_layers;
+    const B = 12;
+    var caches: [B]test_cache.TestCache = undefined;
+    var made: usize = 0;
+    defer for (caches[0..made]) |*c| c.deinit();
+    var handles: [B]abi.Handle = undefined;
+    var slots: [B]u32 = undefined;
+    var tokens: [B]u32 = undefined;
+    var positions: [B]u32 = undefined;
+    for (&caches, 0..) |*c, i| {
+        c.* = try test_cache.TestCache.init(std.heap.c_allocator, visits);
+        made = i + 1;
+        handles[i] = c.handle();
+        slots[i] = slot0 + @as(u32, @intCast(i));
+        const n = 24 + i;
+        var out: abi.ForwardOut = .{};
+        try testing.expect(plugin.table.forward(m, &.{ .mode = .prefill, .logits = .last_row, .rows = @intCast(n), .tokens = .of(quokka_def[0..n]), .slots = .of(slots[i .. i + 1]), .positions = .of(&[_]u32{0}), .caches = .of(handles[i .. i + 1]), .cache_ops = &test_cache.ops }, &out).isOk());
+        tokens[i] = argmaxOf(try conformance.consumeF32(a, out.logits));
+        positions[i] = @intCast(n);
+    }
+    resetPfInt8Engaged();
+    var bo: abi.ForwardOut = .{};
+    try testing.expect(plugin.table.forward(m, &.{ .mode = .batched_rows, .logits = .last_row, .rows = 1, .tokens = .of(&tokens), .slots = .of(&slots), .positions = .of(&positions), .caches = .of(&handles), .cache_ops = &test_cache.ops }, &bo).isOk());
+    if (bo.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = bo.hidden.ctx });
+    const batched = try conformance.consumeF32(a, bo.logits);
+
+    var g = ops.Graph.init(a, m.base.s);
+    defer g.deinit();
+    const opens = try a.alloc(kernels.Open, visits);
+    @memset(opens, .{ .g = &g });
+    var sp: plugin.Spec = .{ .visits = &.{}, .keep = 4 };
+    defer {
+        m.base.weights.spec = null;
+        for ([_]mlx.mlx_array{ sp.ring, sp.held }) |x| if (x.ctx != null) {
+            _ = mlx.mlx_array_free(x);
+        };
+    }
+    m.base.weights.spec = &sp;
+    sp.opens = opens;
+    var block: [B * 6]u32 = undefined;
+    var at: [B]u32 = undefined;
+    for (0..B) |i| {
+        @memcpy(block[i * 6 ..][0..6], quokka_def[i .. i + 6]);
+        at[i] = positions[i] + 1;
+    }
+    var vo: abi.ForwardOut = .{};
+    try testing.expect(plugin.table.forward(m, &.{ .mode = .batched_rows, .logits = .all_rows, .rows = 6, .tokens = .of(&block), .slots = .of(&slots), .positions = .of(&at), .caches = .of(&handles), .cache_ops = &test_cache.ops }, &vo).isOk());
+    sp.opens = null;
+    if (vo.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = vo.hidden.ctx });
+    const verify = try conformance.consumeF32(a, vo.logits);
+    const engaged = pfInt8Engaged();
+    var long = try test_cache.TestCache.init(std.heap.c_allocator, visits);
+    defer long.deinit();
+    var lh = [_]abi.Handle{long.handle()};
+    var lo: abi.ForwardOut = .{};
+    try testing.expect(plugin.table.forward(m, &.{ .mode = .prefill, .logits = .last_row, .rows = 300, .tokens = .of(try quokkaRows(a, 300)), .slots = .of(&[_]u32{slot0 + B}), .positions = .of(&[_]u32{0}), .caches = .of(&lh), .cache_ops = &test_cache.ops }, &lo).isOk());
+    _ = try conformance.consumeF32(a, lo.logits);
+    return .{ .batched = batched, .verify = verify, .engaged = engaged, .prompt_engaged = kernels.wasEngaged(.pf_int8_trunk) and kernels.wasEngaged(.pf_int8_experts) };
+}
+
+// Bar: on the release, a PF_INT8=2 load serves 12 batched slots and a grouped verify of 12 slots x 6 rows (72 rows,
+// past `packed_rows`) byte for byte as a PF_INT8=0 load does, and engages no int8 path in either (decode, verify and
+// batched slots keep the packed weights at every level); a prompt after them engages on an M5 at level 2 (control).
+test "inkling2 release: at PF_INT8=2 batched slots and a 72-row grouped verify serve level 0's bytes" {
+    const env = @import("../../env.zig");
+    const pack_dir = std.mem.span(env.get(.INKLING2_RELEASE) orelse return error.SkipZigTest);
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const zero = try releaseSteps(a, pack_dir, "0", 70);
+    const two = try releaseSteps(a, pack_dir, "2", 90);
+    const has_nax = @import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable();
+    std.debug.print("inkling2 release: PF_INT8=2 vs 0: batched step differs at {d} of {d}, grouped verify at {d} of {d}; int8 engaged level 0 {}, level 2 {}; a prompt after them engaged level 0 {}, level 2 {}\n", .{ bitsDiffer(zero.batched, two.batched), zero.batched.len, bitsDiffer(zero.verify, two.verify), zero.verify.len, zero.engaged, two.engaged, zero.prompt_engaged, two.prompt_engaged });
+    try testing.expect(!zero.engaged and !two.engaged);
+    try testing.expect(!zero.prompt_engaged);
+    try testing.expectEqual(has_nax, two.prompt_engaged);
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(zero.batched), std.mem.sliceAsBytes(two.batched));
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(zero.verify), std.mem.sliceAsBytes(two.verify));
+}
+
 // Bar: a prompt forwarded with the engine's eval points (every 2 visits) as async evals (as served) serves the rows
 // main's synchronous evals serve, bit for bit, on each stream.
 test "inkling2 proof: a prompt's eval points as async evals serve the same rows" {
