@@ -36,8 +36,9 @@ fn isNaxGpu() bool {
 pub fn plan(dt: mlx.mlx_dtype, rows: c_int, n: c_int, k: c_int) ?Plan {
     if (dt != .float16 and dt != .bfloat16) return null;
     if (rows < MIN_ROWS or rows > MAX_ROWS or n <= 0 or k <= 0 or @mod(k, 32) != 0) return null;
-    // Dequant TG staging trails MLX's register-dequant fp_qmv_nax on wide 8K x 5K+ shapes at <= 16 rows.
-    if (rows <= 16 and n >= 8192 and k >= 5120) return null;
+    // TG dequant staging ties or trails MLX's register-dequant fp_qmv_nax for k >= 5120 at <= 16 rows
+    // (protecting wide-K down-projections like 5120x17408 and 8192x5120).
+    if (rows <= 16 and k >= 5120) return null;
     // For huge-N shapes (> 8192) above 16 rows, MLX switches to single-pass 64x64 fp_qmm_nax.
     if (rows > 16 and n > 8192) return null;
     const bm: c_int = if (rows > 16) 32 else 16;
@@ -62,7 +63,7 @@ fn getKernel() !mlx.mlx_fast_metal_kernel {
     return k;
 }
 
-/// y [.., N] = x [.., K] . W^T for 9..32 rows on M5 (TG dequant + matmul2d(16, 32, 32)), or null to fall back.
+/// y [.., N] = x [.., K] . W^T for 9..32 rows on M5 Ultra (TG dequant + matmul2d(16, 32, 32)), or null to fall back.
 pub fn linear(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, s: mlx.mlx_stream) !?mlx.mlx_array {
     if (!mlx.streamIsGpu(s) or !isNaxGpu()) return null;
     const dt = mlx.mlx_array_dtype(x);
@@ -268,9 +269,12 @@ test "mxfp8 nax: row bounds, non-Ultra M5/non-M5/phone GPU, CPU stream, 8K+<=16,
     const routed = (try @import("mxfp8_qmv.zig").linear(x12, w, sc, s)) orelse return error.KernelDeclined;
     _ = mlx.mlx_array_free(routed);
 
-    // Wide N>=8192 K>=5120 shapes decline at <= 16 rows and accept at 17..32; huge-N (> 8192) declines at r > 16 and accepts <= 16.
+    // Wide-K (k >= 5120) shapes decline at <= 16 rows and accept at 17..32; huge-N (> 8192) declines at r > 16 and accepts <= 16.
     for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |dt| {
         try testing.expect(plan(dt, 4, 640, 2560) == null);
+        try testing.expect(plan(dt, 16, 5120, 5120) == null);
+        try testing.expect(plan(dt, 9, 5120, 17408) == null);
+        try testing.expect(plan(dt, 17, 5120, 5120) != null);
         try testing.expect(plan(dt, 16, 8192, 5120) == null);
         try testing.expect(plan(dt, 17, 8192, 5120) != null);
         try testing.expect(plan(dt, 16, 8192, 8192) == null);

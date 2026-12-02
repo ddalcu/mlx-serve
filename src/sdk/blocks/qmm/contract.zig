@@ -628,7 +628,7 @@ fn e4m3(b: u8) f64 {
     return sign * if (e == 0) m / 8 * 0x1p-6 else (1 + m / 8) * std.math.pow(f64, 2, @floatFromInt(e - 7));
 }
 
-/// MXFP8 matmul contract shared by mxfp8_qmv (1..8 rows) and mxfp8_nax (9..32 rows on M5+ NAX).
+/// MXFP8 matmul contract shared by mxfp8_qmv (1..8 rows) and mxfp8_nax (9..32 rows on M5 Ultra).
 fn Fp8Kernel(comptime is_nax: bool) type {
     return struct {
         const Self = @This();

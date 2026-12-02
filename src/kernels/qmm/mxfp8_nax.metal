@@ -1,4 +1,4 @@
-// MXFP8 cooperative TG-dequant matmul2d(16, 32, 32) NAX kernel for 9..32 rows on M5 (macOS 26.2+; BM in {16, 32}).
+// MXFP8 cooperative TG-dequant matmul2d(16, 32, 32) NAX kernel for 9..32 rows on M5 Ultra (macOS 26.2+; BM in {16, 32}).
 // Uses 16x32x32 tiles with TG staging (e4m3->T once per K-group, shared with K-split partials so 6 SGs stay under 21 KB).
 // Reads M, N, K from x_shape / w_q_shape so one pipeline serves all projection shapes.
 const int K = x_shape[x_ndim - 1];

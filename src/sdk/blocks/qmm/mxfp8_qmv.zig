@@ -1,4 +1,4 @@
-//! MXFP8 linears at 1..32 rows (1..8 via scalar GEMV; 9..32 forwarded to mxfp8_nax on M5).
+//! MXFP8 linears at 1..32 rows (1..8 via scalar GEMV; 9..32 forwarded to mxfp8_nax on M5 Ultra).
 //! MLX's fp kernel decodes e4m3 per element; here two bytes become a half2 by bit placement.
 const std = @import("std");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
