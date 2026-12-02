@@ -90,9 +90,10 @@ pub fn prefillsWholePrompt(self: *const Transformer) bool {
     return false;
 }
 
-/// The plugin runs the prefill's last chunk and final span as one forward (`Caps.folds_prompt_tail`).
+/// The plugin runs the prefill's last chunk and final span as one forward (`Caps.folds_prompt_tail`), and this device
+/// has the NAX verify kernels; anywhere else the engine runs its chunks and the tail span (main's path).
 pub fn foldsPromptTail(self: *const Transformer) bool {
-    if (servedCaps(self)) |c| return c.folds_prompt_tail;
+    if (servedCaps(self)) |c| return c.folds_prompt_tail and @import("transformer.zig").verifyQmmNaxAvailable();
     return false;
 }
 

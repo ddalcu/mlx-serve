@@ -768,7 +768,7 @@ test "plugin forward: a whole-prompt prefill's spans reach the plugin, and its g
 }
 
 // Bar: a model that folds its prompt tail (`Caps.folds_prompt_tail`) forwards the chunk loop's last chunk and the final
-// span as one forward; without the cap the final span is a forward of its own.
+// span as one forward on NAX; without the cap, or off NAX, the final span is a forward of its own.
 test "plugin forward: a model that folds its prompt tail forwards the last chunk and the final span as one forward" {
     const T = struct {
         var rows: [8]u32 = @splat(0);
@@ -792,12 +792,14 @@ test "plugin forward: a model that folds its prompt tail forwards the last chunk
     const prompt = [_]u32{ 3, 7, 1, 12, 30, 5 };
     for ([_]bool{ false, true }) |fold| {
         b.xfm.config.plugin.?.parsed.caps.folds_prompt_tail = fold;
-        try testing.expectEqual(fold, b.xfm.foldsPromptTail());
+        // The engine honours the cap only on NAX (`dispatch.foldsPromptTail`); elsewhere it runs main's span.
+        const folds = fold and @import("../transformer.zig").verifyQmmNaxAvailable();
+        try testing.expectEqual(folds, b.xfm.foldsPromptTail());
         try b.xfm.resetCache();
         T.n = 0;
         var gen = try Generator.initWithOptions(std.Io.Threaded.global_single_threaded.io(), testing.allocator, &b.xfm, &tok, &prompt, 2, .{ .temperature = 0.0 }, &.{}, .{ .skip_lazy_preforward = true });
         defer gen.deinit(testing.allocator);
-        const want: []const u32 = if (fold) &.{prompt.len} else &.{ prompt.len - 1, 1 };
+        const want: []const u32 = if (folds) &.{prompt.len} else &.{ prompt.len - 1, 1 };
         try testing.expectEqualSlices(u32, want, T.rows[0..T.n]);
     }
 }

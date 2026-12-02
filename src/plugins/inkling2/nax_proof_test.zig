@@ -365,3 +365,17 @@ test "inkling2 nax proof: the engine honours the early pool clear on NAX only" {
     try testing.expect(t.xfm.config.plugin.?.parsed.caps.clears_pool_early);
     try testing.expectEqual(verifyQmmNaxAvailable(), t.xfm.clearsPoolEarly());
 }
+
+// Bar: with PROMPT_TAIL=1 the engine folds the prompt's tail only on NAX; off NAX it runs its chunks and the tail
+// span (main's path), as the opt-in's NAX-only rule asks.
+test "inkling2 nax proof: the engine folds the prompt tail on NAX only" {
+    const ov = env.override(.MLX_SERVE_INKLING2_PIPELINES_AT_LOAD, "0");
+    defer ov.restore();
+    const tail = env.override(.MLX_SERVE_INKLING2_PROMPT_TAIL, "1");
+    defer tail.restore();
+    var t: Tiny = undefined;
+    try t.open();
+    defer t.close();
+    try testing.expect(t.xfm.config.plugin.?.parsed.caps.folds_prompt_tail);
+    try testing.expectEqual(verifyQmmNaxAvailable(), t.xfm.foldsPromptTail());
+}
