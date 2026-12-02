@@ -232,9 +232,9 @@ fn nowUs() i64 {
 }
 
 /// The GEMM test's planted bug: the input's rows a row late.
-pub var trunk_plant = false;
+pub const trunk_plant = @import("../../sdk/util/shared.zig").Shared(bool, "inkling2_pf_int8_trunk_plant", false);
 /// A test's switch to the unfused quantize (`quantized` on the producers' bf16 rows), the fused path's reference.
-pub var fused_off = false;
+pub const fused_off = @import("../../sdk/util/shared.zig").Shared(bool, "inkling2_pf_int8_fused_off", false);
 
 const rq_header = kernelSource("plugins/inkling2/kernels/rq_header.metal");
 const rq_tail = kernelSource("plugins/inkling2/kernels/rq_rows.metal");
@@ -245,7 +245,7 @@ pub var norm_kernel: kernels.Kernel = .{ .name = "msv_inkling2_norm_row_rq", .in
 pub var gated_kernel: kernels.Kernel = .{ .name = "msv_inkling2_gated_rq", .ins = &.{ "ATT", "GATE", "SIGNS" }, .outs = &.{ "XQ", "XS" }, .source = kernelSource("plugins/inkling2/kernels/gated_rq.metal"), .header = rq_header };
 
 /// Set when a twin's threadgroup is refused: the process keeps main's producers and the unfused quantize.
-pub var twin_refused = false;
+pub const twin_refused = @import("../../sdk/util/shared.zig").Shared(bool, "inkling2_pf_int8_twin_refused", false);
 
 /// w8a8's ±1 vector over `k` in `dt`, which the rotation of both sides of a GEMM reads.
 pub fn signs(g: *const Graph, k: c_int, dt: ops.Dtype) !Array {
@@ -264,7 +264,7 @@ fn qkvSlots(L: *const Layer, one: bool) ?Qkv {
 
 /// Whether a prompt chunk's `rows` rows are the int8 path's: past `kernels.packed_rows`, bf16 or f16, on a GPU stream.
 fn takesRows(g: *const Graph, ld: kernels.Load, m: c_int, dt: ops.Dtype) bool {
-    return !fused_off and ld == .prompt and mlx.streamIsGpu(g.s) and m > kernels.packed_rows and (dt == .bfloat16 or dt == .float16);
+    return !fused_off.get().* and ld == .prompt and mlx.streamIsGpu(g.s) and m > kernels.packed_rows and (dt == .bfloat16 or dt == .float16);
 }
 
 /// Whether a visit's q, k and v, off `inputs` (1 or 3) producer rows, take the int8 path: their producer then writes
@@ -285,7 +285,7 @@ pub fn normRows(g: *Graph, ld: kernels.Load, cfg: *const Config, consts: *const 
     const n = ops.shape(y)[0];
     const m = ops.shape(y)[1];
     const tg = kernels.streamGroup(cfg.hidden_size) orelse return null;
-    if (twin_refused or !kernels.streamRow(ld, m, d, tg)) return null;
+    if (twin_refused.get().* or !kernels.streamRow(ld, m, d, tg)) return null;
     const eps = if (consts.eps.ctx != null) consts.eps else try g.fromSlice(f32, &.{cfg.rms_norm_eps}, &.{1});
     const o = kernels.launchGrid(g, &norm_kernel, &.{ y, nw[0], nw[1], nw[2], y, eps, try signs(g, d, dt) }, 4, .{
         .{ .shape = &.{ n, m, d }, .dtype = dt },
@@ -296,7 +296,7 @@ pub fn normRows(g: *Graph, ld: kernels.Load, cfg: *const Config, consts: *const 
         .{ "T", .{ .dtype = dt } }, .{ "TG", .{ .int = tg } }, .{ "D", .{ .int = d } }, .{ "J", .{ .int = n } }, .{ "E", .{ .int = 0 } },
         .{ "ROW", .{ .int = 1 } },
     }) catch |e| if (e == error.ThreadLimit) {
-        twin_refused = true;
+        twin_refused.get().* = true;
         return null;
     } else return e;
     kernels.engaged(.pf_int8_fused_rq);
@@ -310,7 +310,7 @@ pub fn gatedRows(g: *Graph, ld: kernels.Load, L: *const Layer, att: Array, gate:
     const t = slot(L, .o) orelse return null;
     const n = mlx.mlx_array_size(att);
     const k: usize = @intCast(t.w.k);
-    if (twin_refused or n % k != 0 or mlx.mlx_array_size(gate) != n or ops.dtype(gate) != .float32) return null;
+    if (twin_refused.get().* or n % k != 0 or mlx.mlx_array_size(gate) != n or ops.dtype(gate) != .float32) return null;
     const m: c_int = @intCast(n / k);
     const dt = ops.dtype(att);
     if (!takesO(g, ld, L, m, dt)) return null;
@@ -327,7 +327,7 @@ fn gatedAct(g: *Graph, att: Array, gate: Array, k: c_int) !?w8a8.Act {
         .{ .shape = &.{ m, k }, .dtype = .int8 },
         .{ .shape = &.{m}, .dtype = .float32 },
     }, .{ 256, m, 1 }, .{ 256, 1, 1 }, &.{ .{ "T", .{ .dtype = dt } }, .{ "D", .{ .int = k } } }) catch |e| if (e == error.ThreadLimit) {
-        twin_refused = true;
+        twin_refused.get().* = true;
         return null;
     } else return e;
     kernels.engaged(.pf_int8_fused_rq);
@@ -350,7 +350,7 @@ fn quantized(g: *Graph, x: Array) !w8a8.Act {
     const k = sh[sh.len - 1];
     const m: c_int = @intCast(mlx.mlx_array_size(x) / @as(usize, @intCast(k)));
     var x2 = try g.reshape(x, &.{ m, k });
-    if (trunk_plant) x2 = try g.concat(&.{ try g.sliceAxis(x2, 0, 1, m), try g.sliceAxis(x2, 0, 0, 1) }, 0);
+    if (trunk_plant.get().*) x2 = try g.concat(&.{ try g.sliceAxis(x2, 0, 1, m), try g.sliceAxis(x2, 0, 0, 1) }, 0);
     return w8a8.quantize(x2, g.s);
 }
 
@@ -593,8 +593,8 @@ test "inkling2 pf_int8: a trunk projection on the int8 path stays within w8a8's 
         defer t.w.deinit();
         try testing.expectEqual(@as(c_int, 6592), t.w.n);
         L.trunk8[@backingInt(Slot.q4)] = t;
-        trunk_plant = plant;
-        defer trunk_plant = false;
+        trunk_plant.get().* = plant;
+        defer trunk_plant.get().* = false;
         const y = (try rows(&g, .prompt, &L, .q4, x)) orelse return error.TestUnexpectedResult;
         try testing.expectEqual(n, ops.shape(y)[2]);
         e.* = relError(try hostF32(&g, try g.contiguous(y)), xh, wh, @intCast(m), @intCast(k), @intCast(n), 7);
@@ -661,8 +661,8 @@ test "inkling2 pf_int8: the producers' twins write w8a8's codes and scales of ma
         for (0..@intCast(inputs)) |j| {
             const x = try g.sliceAxis(base[0], 0, @intCast(j), @intCast(j + 1));
             try testing.expect(try sameCodes(&g, try produced(&g, rq, j), x));
-            trunk_plant = true;
-            defer trunk_plant = false;
+            trunk_plant.get().* = true;
+            defer trunk_plant.get().* = false;
             try testing.expect(!try sameCodes(&g, try produced(&g, rq, j), x));
             checked += 1;
         }
@@ -686,9 +686,9 @@ test "inkling2 pf_int8: the producers' twins write w8a8's codes and scales of ma
     const ga = try kernels.gated(&g, att, gate, m);
     const act = (try gatedAct(&g, att, gate, qw)) orelse return error.TestUnexpectedResult;
     try testing.expect(try sameCodes(&g, act, ga));
-    trunk_plant = true;
+    trunk_plant.get().* = true;
     try testing.expect(!try sameCodes(&g, act, ga));
-    trunk_plant = false;
+    trunk_plant.get().* = false;
     checked += 1;
     const w = try g.astype(try rnd(&g, 32, &.{ d, qw }, .float32, 0.02), .bfloat16);
     var t = (try weightOf(st, &.{ .w = w }, .{ @intCast(d), @intCast(qw) })) orelse return error.TestUnexpectedResult;

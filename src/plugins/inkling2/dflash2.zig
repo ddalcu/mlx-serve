@@ -42,7 +42,7 @@ pub const conv_norm_source = std.fmt.comptimePrint(kernelSource("kernels/norms/a
 });
 pub var dflash_conv_norm_kernel: kernels.Kernel = .{ .name = "msv_inkling2_dflash_conv_norm", .ins = &.{ "H", "X", "DYN", "BASE", "W", "eps" }, .outs = &.{ "H_NEW", "HN" }, .source = conv_norm_source };
 /// A GPU whose pipeline refused the conv-norm launch's threadgroup: the draft keeps the two launches.
-var conv_norm_refused = false;
+pub const conv_norm_refused = @import("../../sdk/util/shared.zig").Shared(bool, "inkling2_dflash2_conv_norm_refused", false);
 var dflash_tree_kernel: kernels.Kernel = .{ .name = "msv_inkling2_dflash_tree", .ins = &.{ "T1", "CANDS", "PROBS", "CALIB", "TEMPS", "SEEDS", "COPY_IDS", "COPY_LEN", "COPY_RATE", "STOPS", "PARAMS" }, .outs = &.{ "TOKENS", "PARENT", "TMETA", "NEXT_Q", "DRAWS", "SCORES" }, .source = kernelSource("plugins/inkling2/kernels/dflash_tree.metal") };
 
 /// One sublayer's grouped dynamic convolution: `base` `[2, kernel, hidden]` (prepare, finish) and the projection of
@@ -413,7 +413,7 @@ pub const Drafter = struct {
     /// two (`conv_norm_source`). Null: the caller keeps them.
     pub fn finishNorm(d: *const Drafter, g: *Graph, c: *const Conv, x: Array, dyn: Array, res: Array, w: Array) !?[2]Array {
         const dt = ops.dtype(x);
-        if (conv_norm_refused or ops.dtype(dyn) != dt or ops.dtype(res) != dt or ops.dtype(w) != dt) return null;
+        if (conv_norm_refused.get().* or ops.dtype(dyn) != dt or ops.dtype(res) != dt or ops.dtype(w) != dt) return null;
         const sh = ops.shape(x);
         const hidden: c_int = @intCast(d.hidden);
         // MLX's single-row norm: four elements a thread.
@@ -431,7 +431,7 @@ pub const Drafter = struct {
             .{ "KT", .{ .int = @intCast(d.cfg.conv_kernel) } },
         }) catch |e| switch (e) {
             error.ThreadLimit => {
-                conv_norm_refused = true;
+                conv_norm_refused.get().* = true;
                 kernels.declined(.dflash2_conv_norm, "its threadgroup is past this GPU's pipeline limit");
                 return null;
             },

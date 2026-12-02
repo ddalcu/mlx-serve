@@ -5161,9 +5161,9 @@ test "inkling2 release: PF_INT8=1's fused quantize serves the unfused path's log
     defer arena.deinit();
     const a = arena.allocator();
     kernels.resetEngaged(.pf_int8_fused_rq);
-    pf_int8.fused_off = true;
+    pf_int8.fused_off.get().* = true;
     const plain = blk: {
-        defer pf_int8.fused_off = false;
+        defer pf_int8.fused_off.get().* = false;
         break :blk try releaseLogitsI8(a, pack_dir, "1", "", 55);
     };
     try testing.expect(!kernels.wasEngaged(.pf_int8_fused_rq));

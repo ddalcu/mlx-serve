@@ -679,12 +679,12 @@ pub fn streams(g: *Graph, cfg: *const Config, consts: ?*const layers.Consts, h: 
             .{ "NB", .{ .int = if (blocks) |b| ops.shape(b)[2] else 0 } }, .{ "MSG", .{ .int = @intFromBool(on) } },
             .{ "NBK", .{ .int = if (on) ops.shape(m.bank)[2] else 0 } },   .{ "ONE_TG", .{ .int = @intFromBool(one_tg) } },
         };
-        if (rq) |dst| if (!on and one_tg and !pf_int8.twin_refused) twin: {
+        if (rq) |dst| if (!on and one_tg and !pf_int8.twin_refused.get().*) twin: {
             const o = launchGrid(g, &pf_int8.pre_kernel, &(ins ++ [_]Array{try pf_int8.signs(g, d, dt)}), 7, outs ++ [2]Out{
                 .{ .shape = &.{ inputs, s, d }, .dtype = .int8 },
                 .{ .shape = &.{ inputs, s }, .dtype = .float32 },
             }, .{ tg, s, 1 }, .{ tg, 1, 1 }, targs) catch |e| if (e == error.ThreadLimit) {
-                pf_int8.twin_refused = true;
+                pf_int8.twin_refused.get().* = true;
                 break :twin;
             } else return e;
             dst.* = .{ o[5], o[6] };
@@ -2334,7 +2334,7 @@ pub fn midAt(g: *Graph, load: Load, L: *const Layer, w: *const Body, attn: Array
             .{ "MSG", .{ .int = @intFromBool(on) } },                      .{ "TREE", .{ .int = @intFromBool(parent != null) } },
             .{ "ONE_TG", .{ .int = @intFromBool(one_tg) } },
         };
-        if (i8_in and !on and one_tg and !experts_i8.twin_refused) twin: {
+        if (i8_in and !on and one_tg and !experts_i8.twin_refused.get().*) twin: {
             const q = launchGrid(g, &experts_i8.mid_kernel, &ins, 7, .{
                 .{ .shape = &.{ 1, s, d }, .dtype = .float32 },
                 .{ .shape = &.{ 1, s, d }, .dtype = dt },
@@ -2344,7 +2344,7 @@ pub fn midAt(g: *Graph, load: Load, L: *const Layer, w: *const Body, attn: Array
                 .{ .shape = &.{ s, d }, .dtype = .int8 },
                 .{ .shape = &.{ s, @divExact(d, experts_i8.gu_group) }, .dtype = .float32 },
             }, .{ tg, s, 1 }, .{ tg, 1, 1 }, targs) catch |e| if (e == error.ThreadLimit) {
-                experts_i8.twin_refused = true;
+                experts_i8.twin_refused.get().* = true;
                 break :twin;
             } else return e;
             xq = q[5];

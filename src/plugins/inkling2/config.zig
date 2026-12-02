@@ -262,11 +262,11 @@ pub fn pfInt8() u32 {
     if (!@import("builtin").os.tag.isDarwin()) return 0;
     if (@import("builtin").is_test) return pfInt8Of();
     const latch = struct {
-        var level: ?u32 = null;
+        var level_env_cached: ?u32 = null;
     };
-    if (latch.level) |got| return got;
-    latch.level = pfInt8Of();
-    return latch.level.?;
+    if (latch.level_env_cached) |got| return got;
+    latch.level_env_cached = pfInt8Of();
+    return latch.level_env_cached.?;
 }
 
 fn pfInt8Of() u32 {

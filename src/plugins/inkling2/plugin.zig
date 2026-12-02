@@ -41,11 +41,11 @@ const nvfp4_global_unit: f32 = 6.0 * 448.0;
 /// `At.affine8`'s group, `tests/convert_inkling2.py`'s GROUP_SIZE.
 const q8_group = 64;
 /// Tensors the load's `At.affine8` quantized, for its engagement line.
-var q8_tensors: u32 = 0;
+pub const q8_tensors = @import("../../sdk/util/shared.zig").Shared(u32, "inkling2_q8_tensors", 0);
 
 /// What the last load's `TRUNK_Q8` quantized.
 pub fn trunkQ8Tensors() u32 {
-    return q8_tensors;
+    return q8_tensors.get().*;
 }
 
 /// The dense `[out, in]` `l` (unowned) as MLX's 8-bit affine at `q8_group`, evaluated; its dense handle released.
@@ -1733,7 +1733,7 @@ const At = struct {
     /// `l` (unowned) as 8-bit affine when `q8` and it is dense, its dense handle released; else `l`.
     fn affine8(a: At, l: Linear) !Linear {
         if (!a.q8 or l.s.ctx != null or l.w.ctx == null) return l;
-        q8_tensors += 1;
+        q8_tensors.get().* += 1;
         return quant8(l, a.r.s);
     }
 
@@ -2235,7 +2235,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     m.layers = try gpa.alloc(layers.Layer, c.num_hidden_layers);
     const q8 = config.trunkQ8();
     var dir_buf: [512]u8 = undefined;
-    q8_tensors = 0;
+    q8_tensors.get().* = 0;
     for (m.layers, 0..) |*L, i| L.* = try loadLayer(.{ .r = &r, .o = &m.owned, .layer = @intCast(i), .release = release, .oq = oq, .q8 = q8, .fold = fold }, c, @intCast(i));
     for (m.layers, 0..) |*L, li| for (m.lora.runtime, 0..) |*rt, pos|
         layers.installRefs(&L.lora, &rt.adapter, @intCast(li), pos);
@@ -2250,7 +2250,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     try m.owned.linear(embed);
     const head = try at.affine8(try r.tableAt(if (release) try at.name(&nb, "", "unembed") else "lm_head", c.hidden_size));
     try m.owned.linear(head);
-    if (q8) log.info("[inkling2] trunk_q8 engaged: {d} dense tensors at 8-bit affine, group {d}\n", .{ q8_tensors, q8_group });
+    if (q8) log.info("[inkling2] trunk_q8 engaged: {d} dense tensors at 8-bit affine, group {d}\n", .{ q8_tensors.get().*, q8_group });
     var ones: [2]Array = undefined;
     for (&ones, [_]c_int{ hidden, @intCast(c.head_dim) }) |*x, n| {
         x.* = mlx.mlx_array_new();

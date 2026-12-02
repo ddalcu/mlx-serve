@@ -48,7 +48,7 @@ pub var norm_kernel: Kernel = .{ .name = "msv_inkling2_norm_row_i8", .ins = kern
 
 /// Set when a producer twin's threadgroup is refused (`unproven`): the process keeps main's producers, and main's
 /// `stream_threads` stays as it was.
-pub var twin_refused = false;
+pub const twin_refused = @import("../../sdk/util/shared.zig").Shared(bool, "inkling2_experts_i8_twin_refused", false);
 
 /// Whether the int8 tiles take the model's expert shapes (Inkling 2 Mini: hidden 2304, intermediate 1152).
 pub fn takesShapes(hidden: u32, inter: u32) bool {
@@ -125,7 +125,7 @@ pub fn normRows(g: *Graph, ld: kernels.Load, cfg: *const Config, eps: Array, y: 
     const d: c_int = @intCast(cfg.hidden_size);
     const rows = ops.shape(y)[1];
     const tg = kernels.streamGroup(cfg.hidden_size) orelse return null;
-    if (twin_refused or !kernels.streamRow(ld, rows, d, tg)) return null;
+    if (twin_refused.get().* or !kernels.streamRow(ld, rows, d, tg)) return null;
     const o = kernels.launchGrid(g, &norm_kernel, &.{ y, nw, nw, nw, y, eps }, 4, .{
         .{ .shape = &.{ 1, rows, d }, .dtype = dt },
         kernels.unused,
@@ -135,7 +135,7 @@ pub fn normRows(g: *Graph, ld: kernels.Load, cfg: *const Config, eps: Array, y: 
         .{ "T", .{ .dtype = dt } }, .{ "TG", .{ .int = tg } }, .{ "D", .{ .int = d } }, .{ "J", .{ .int = 1 } }, .{ "E", .{ .int = 0 } },
         .{ "ROW", .{ .int = 1 } },
     }) catch |e| if (e == error.ThreadLimit) {
-        twin_refused = true;
+        twin_refused.get().* = true;
         return null;
     } else return e;
     return .{ o[0], o[2], o[3] };
