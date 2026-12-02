@@ -159,7 +159,8 @@ Model facts the host keeps once at load. Defaults are the generic model's.
 | `served_context` | `bool` | `false` | The load reports the context it serves (`LoadCtx.reportGrant`), and the host holds it to that. A model that streams its weights should: one that does not serves the context it was asked for, and the host warns. |
 | `repeatable_prefill` | `bool` | `false` | A repeatable (greedy or seeded) request's bytes depend on nothing a boot measures: the prompt chunk is pinned from the machine and the pack, never live memory, and a prompt that does not fit waits for room, then is refused by name, instead of running at another width. |
 | `folds_prompt_tail` | `bool` | `false` | The prefill's last chunk and its final span (the last token, and the snapshot backoff's rows) are one forward, which files the backoff checkpoint inside its rows (`Forward.ssm_checkpoints`, `CacheOps.checkpoint`): a prompt costs one forward fewer, and its rows then agree with a restore of it in the order class, not bit for bit. |
-| `_` | `u28` | `0` |  |
+| `clears_pool_early` | `bool` | `false` | A prompt chunk's boundary schedules the chunk's arrays and releases the pool's free buffers while the GPU finishes the chunk, then clears once more after the wait. The same kernels run in the same order, so every value is unchanged. The host honors it only where the NAX verify kernels are available (M5 and later). |
+| `_` | `u27` | `0` |  |
 
 ### `ThinkingDefault` (enum(u8))
 

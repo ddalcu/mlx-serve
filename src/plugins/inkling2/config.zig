@@ -598,7 +598,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     };
 
     // A batched tick reads each slot's own cache (`attendSlots`): no slot pads KV to its neighbours'.
-    var p: abi.Parsed = .{ .caps = .{ .moe = true, .images = c.vision != null, .batches_decode = fusedOn(), .batch_pads_kv = false, .prompt_last_row = true, .repeatable_prefill = true, .folds_prompt_tail = promptTail() } };
+    var p: abi.Parsed = .{ .caps = .{ .moe = true, .images = c.vision != null, .batches_decode = fusedOn(), .batch_pads_kv = false, .prompt_last_row = true, .repeatable_prefill = true, .folds_prompt_tail = promptTail(), .clears_pool_early = true } };
     // A DFlash2 draft in `drafter/` serves in place of the bundled head, when the port runs it.
     if (!stub and dir.exists(dir.ctx, abi.Str.of(dflash2_dir ++ "/model.safetensors"))) c.dflash2 = readDflash2File(dir, c.hidden_size, c.visits());
     if (c.dflash2) |d| {
@@ -895,6 +895,15 @@ test "inkling2 config: the prompt's tail rides its last chunk only with PROMPT_T
         const on = v != null and v.?[0] == '1';
         try testing.expectEqual(on and @import("builtin").os.tag.isDarwin(), p.caps.folds_prompt_tail);
     }
+}
+
+// Bar: Inkling 2 asks for the pool clear while the GPU finishes a prompt chunk; the host honors it on NAX only
+// (dispatch.clearsPoolEarly).
+test "inkling2 config: the model asks for the early pool clear" {
+    var p: abi.Parsed = .{};
+    try testing.expect(parseJson(fixture_config, &p).isOk());
+    defer freeParsed(&p);
+    try testing.expect(p.caps.clears_pool_early);
 }
 
 // Bar: TRUNK_Q8 is opt-in: unset or 0 keeps the dense trunk, and =1 quantizes on a Metal build only.

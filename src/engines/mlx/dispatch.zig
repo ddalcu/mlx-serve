@@ -96,6 +96,13 @@ pub fn foldsPromptTail(self: *const Transformer) bool {
     return false;
 }
 
+/// The plugin asks for the pool clear while the GPU finishes a prompt chunk (`Caps.clears_pool_early`), and this
+/// device has the NAX verify kernels; anywhere else a chunk boundary waits, then clears (main's path).
+pub fn clearsPoolEarly(self: *const Transformer) bool {
+    if (servedCaps(self)) |c| return c.clears_pool_early and @import("transformer.zig").verifyQmmNaxAvailable();
+    return false;
+}
+
 /// DeepSeek's own DSpark draft stages (V4 or V4.1) loaded on this model.
 pub fn dsparkStages(self: *const Transformer) usize {
     if (intree.dsv4(self)) |m| return m.n_mtp;

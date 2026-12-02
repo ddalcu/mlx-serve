@@ -156,7 +156,11 @@ pub const Caps = packed struct(u64) {
     /// which files the backoff checkpoint inside its rows (`Forward.ssm_checkpoints`, `CacheOps.checkpoint`): a prompt
     /// costs one forward fewer, and its rows then agree with a restore of it in the order class, not bit for bit.
     folds_prompt_tail: bool = false,
-    _: u28 = 0,
+    /// A prompt chunk's boundary schedules the chunk's arrays and releases the pool's free buffers while the GPU
+    /// finishes the chunk, then clears once more after the wait. The same kernels run in the same order, so every value
+    /// is unchanged. The host honors it only where the NAX verify kernels are available (M5 and later).
+    clears_pool_early: bool = false,
+    _: u27 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
