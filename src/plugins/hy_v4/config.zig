@@ -157,13 +157,6 @@ pub const Config = struct {
         return self.failure_buf[0..self.failure_len];
     }
 
-    /// Composes `text` into the buffer; truncated to fit (a name past it falls back to the static verdict).
-    pub fn setFailure(self: *Config, text: []const u8) void {
-        const n = @min(text.len, self.failure_buf.len);
-        @memcpy(self.failure_buf[0..n], text[0..n]);
-        self.failure_len = n;
-    }
-
     fn addEos(self: *Config, id: u32) void {
         if (self.num_eos_tokens < self.eos_token_ids.len) {
             self.eos_token_ids[self.num_eos_tokens] = id;
@@ -729,7 +722,7 @@ pub fn freeParsed(p: *abi.Parsed) callconv(.c) void {
     p.private = null;
 }
 
-pub fn of(p: *const abi.Parsed) *const Config {
+pub fn of(p: *const abi.Parsed) *Config {
     return @ptrCast(@alignCast(p.private.?));
 }
 

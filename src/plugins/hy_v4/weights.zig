@@ -52,10 +52,8 @@ pub const Model = struct {
 
 pub fn load(ctx: *const abi.LoadCtx) !*Model {
     const c = config.of(ctx.parsed);
-    // The verdict borrows the Config's failure buffer: it lives as long as the plugin. The plugin
-    // owns the Config, so the narrowing cast is safe.
-    const mc: *C = @constCast(@alignCast(c));
-    mc.setFailure(""); // reset the last refusal's sentence before every load
+    // The verdict borrows the Config's failure buffer: it lives as long as the plugin.
+    c.failure_len = 0; // reset the last refusal's sentence before every load
     // The driver prefetched the map (`ctx.weights`); a plugin test may drive `load` without it. `adopt` moves
     // the map in; until the model is built, the scope frees it.
     var holder = Holder.init(if (ctx.weights) |src|
@@ -174,16 +172,15 @@ const Check = struct {
 /// The refusal for a config/pack disagreement, composed into the plugin's own state (the Config owns
 /// the buffer, so the verdict's text outlives the load). `last` is the tensor the census stopped on
 /// (empty for an Engram-open failure).
-pub fn failureSentence(c: *const C, e: anyerror, last: []const u8) []const u8 {
-    const mc: *C = @constCast(@alignCast(c));
+pub fn failureSentence(c: *C, e: anyerror, last: []const u8) []const u8 {
     const text = switch (e) {
-        error.MissingWeight, error.WrongShape => std.fmt.bufPrint(&mc.failure_buf, "hy_v4_flash: {s} — the pack's {s} disagrees with the config",
+        error.MissingWeight, error.WrongShape => std.fmt.bufPrint(&c.failure_buf, "hy_v4_flash: {s} — the pack's {s} disagrees with the config",
             .{ if (e == error.MissingWeight) "a tensor the config asks for is not in the pack" else "a tensor's shape disagrees with the config", last }) catch return @errorName(e),
-        else => std.fmt.bufPrint(&mc.failure_buf, "hy_v4_flash: the Engram table open failed: {s}", .{@errorName(e)}) catch return @errorName(e),
+        else => std.fmt.bufPrint(&c.failure_buf, "hy_v4_flash: the Engram table open failed: {s}", .{@errorName(e)}) catch return @errorName(e),
     };
     // The bufPrint text points into failure_buf — set the length, no copy.
-    mc.failure_len = text.len;
-    return mc.failureSentence();
+    c.failure_len = text.len;
+    return c.failureSentence();
 }
 
 /// Every tensor the config asks for exists, at the shape the config's math says; quantized leaves at their
