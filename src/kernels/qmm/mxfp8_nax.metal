@@ -14,7 +14,10 @@ const int rows = min(BM, M - m0);
 const int cols = min(32, N - n0);
 const uint sg_id = simdgroup_index_in_threadgroup;
 
-#if defined(MXFP8_NAX_NATIVE) && defined(__HAVE_METAL_FP8_E4M3_FORMAT_TYPE__)
+#ifdef MXFP8_NAX_NATIVE
+#ifndef __HAVE_METAL_FP8_E4M3_FORMAT_TYPE__
+#error "MXFP8_NAX_NATIVE requires Metal 4.1 __HAVE_METAL_FP8_E4M3_FORMAT_TYPE__"
+#endif
 // Native FP8 path (T = half on Metal 4.1): register e8m0 scale FMA avoids tensor_blockwise indirection.
 threadgroup float partial[(NSG > 1 ? NSG - 1 : 1)][16 * 32];
 

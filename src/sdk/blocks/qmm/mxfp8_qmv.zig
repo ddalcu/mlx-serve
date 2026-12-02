@@ -1,10 +1,10 @@
-//! MXFP8 linears at decode and verify widths (1..8 rows): one dispatch, the weight row read
-//! once and applied to every activation row. MLX's fp kernel decodes e4m3 per element; here two
-//! bytes become a half2 by bit placement.
+//! MXFP8 linears at 1..32 rows (1..8 via scalar GEMV; 9..32 forwarded to mxfp8_nax on M5).
+//! MLX's fp kernel decodes e4m3 per element; here two bytes become a half2 by bit placement.
 const std = @import("std");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../util/log.zig");
+const mxfp8_nax = @import("mxfp8_nax.zig");
 
 pub const MAX_ROWS: c_int = 8;
 const SGS: c_int = 4;
@@ -31,7 +31,7 @@ pub fn linear(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, s: mlx.mlx_
     if (xsh.len == 0 or xsh.len > 8 or xsh[xsh.len - 1] != K) return null;
     var rows: c_int = 1;
     for (xsh[0 .. xsh.len - 1]) |d| rows *= d;
-    if (rows > MAX_ROWS) return @import("mxfp8_nax.zig").linear(x, w, sc, s);
+    if (rows > MAX_ROWS) return mxfp8_nax.linear(x, w, sc, s);
     if (rows < 1) return null;
     // Measured on M4 (g16) and the M5 Ultra (g17); other generations keep MLX's kernel until someone measures them.
     const g = @import("../../../mlx/device.zig").deviceGeneration();
@@ -76,26 +76,15 @@ pub fn linear(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, s: mlx.mlx_
 
 const testing = std.testing;
 
-fn randBf16(rnd: std.Random, shape: []const c_int, s: mlx.mlx_stream) !mlx.mlx_array {
-    var n: usize = 1;
-    for (shape) |d| n *= @intCast(d);
-    const buf = try testing.allocator.alloc(f32, n);
-    defer testing.allocator.free(buf);
-    for (buf) |*val| val.* = (rnd.float(f32) - 0.5) * 2.0;
-    const f = mlx.mlx_array_new_data(buf.ptr, shape.ptr, @intCast(shape.len), .float32);
-    defer _ = mlx.mlx_array_free(f);
-    var out = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_astype(&out, f, .bfloat16, s));
-    return out;
-}
-
 test "mxfp8 qmv: 1..8 rows no worse than MLX's matmul against the fp32 truth (K a whole step and not)" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const xfm = @import("../../../mlx/device.zig");
     xfm.device_gen_override = .{ .gen = 16, .phone = false }; // the gate is a perf choice; the numerics are checked on every Mac
     defer xfm.device_gen_override = null;
     // 320: a tensor-parallel rank's half of a 640-wide expert.
-    for ([_][2]c_int{ .{ 640, 2560 }, .{ 2560, 640 }, .{ 320, 2560 }, .{ 2560, 320 } }) |nk| try mxfp8Case(nk[0], nk[1]);
+    for ([_][2]c_int{ .{ 640, 2560 }, .{ 2560, 640 }, .{ 320, 2560 }, .{ 2560, 320 } }) |nk| {
+        try mxfp8_nax.checkParityCase(testing.allocator, .bfloat16, nk[0], nk[1], &.{ 1, 3, 5, 8 }, false, 1.0, 0x8E4, linear);
+    }
 }
 
 test "mxfp8 qmv: only the measured GPU generations (M4, M5) take the kernel" {
@@ -121,63 +110,5 @@ test "mxfp8 qmv: only the measured GPU generations (M4, M5) take the kernel" {
         xfm.device_gen_override = .{ .gen = gen, .phone = false };
         const y = (try linear(x, w, sc, s)) orelse return error.KernelDeclined;
         _ = mlx.mlx_array_free(y);
-    }
-}
-
-fn mxfp8Case(N: c_int, K: c_int) !void {
-    const s = mlx.gpuStream();
-    var prng = std.Random.DefaultPrng.init(0x8E4);
-    const rnd = prng.random();
-    const w = try randBf16(rnd, &.{ N, K }, s);
-    defer _ = mlx.mlx_array_free(w);
-    var t = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(t);
-    try mlx.check(mlx.mlx_quantize(&t, w, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "mxfp8", .{}, s));
-    var q = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(q);
-    var sc = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(sc);
-    try mlx.check(mlx.mlx_vector_array_get(&q, t, 0));
-    try mlx.check(mlx.mlx_vector_array_get(&sc, t, 1));
-    var deq = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(deq);
-    try mlx.check(mlx.mlx_dequantize(&deq, q, sc, .{ .ctx = null }, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "mxfp8", .{ .ctx = null }, .{ .value = .float32, .has_value = true }, s));
-    var deq_t = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(deq_t);
-    try mlx.check(mlx.mlx_transpose(&deq_t, deq, s));
-    for ([_]c_int{ 1, 3, 5, 8 }) |rows| {
-        const x = try randBf16(rnd, &.{ 1, rows, K }, s);
-        defer _ = mlx.mlx_array_free(x);
-        var x32 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(x32);
-        try mlx.check(mlx.mlx_astype(&x32, x, .float32, s));
-        var truth = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(truth);
-        try mlx.check(mlx.mlx_matmul(&truth, x32, deq_t, s));
-        var stock = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(stock);
-        try mlx.check(mlx.mlx_quantized_matmul(&stock, x, q, sc, .{ .ctx = null }, true, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "mxfp8", s));
-        const ours = (try linear(x, q, sc, s)) orelse return error.KernelDeclined;
-        defer _ = mlx.mlx_array_free(ours);
-        try testing.expectEqualSlices(c_int, mlx.getShape(stock), mlx.getShape(ours));
-        var errs: [2]f64 = undefined;
-        for ([_]mlx.mlx_array{ stock, ours }, &errs) |got, *e| {
-            var g32 = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(g32);
-            try mlx.check(mlx.mlx_astype(&g32, got, .float32, s));
-            try mlx.check(mlx.mlx_array_eval(g32));
-            try mlx.check(mlx.mlx_array_eval(truth));
-            const pg = mlx.mlx_array_data_float32(g32).?;
-            const pt = mlx.mlx_array_data_float32(truth).?;
-            var se: f64 = 0;
-            var st: f64 = 0;
-            for (0..@intCast(rows * N)) |i| {
-                se += (pg[i] - pt[i]) * (pg[i] - pt[i]);
-                st += pt[i] * pt[i];
-            }
-            e.* = @sqrt(se / st);
-        }
-        std.debug.print("[mxfp8] rows={d}: rel rms vs fp32 truth stock {d:.6} ours {d:.6}\n", .{ rows, errs[0], errs[1] });
-        try testing.expect(errs[1] <= errs[0] * 1.05 + 1e-6);
     }
 }
