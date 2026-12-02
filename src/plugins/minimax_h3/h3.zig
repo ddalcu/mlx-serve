@@ -3739,8 +3739,16 @@ pub const InitClip = struct {
     pixels: mlx.mlx_array,
     /// 32 kHz stereo `[2, audio_t * HOP]`; null only on a pack without an audio VAE (`generate` refuses it otherwise).
     waveform: ?mlx.mlx_array = null,
+    /// The waveform is the silent stand-in for a request that sent no soundtrack, not one the client sent.
+    silent: bool = false,
     /// In [1, steps - 1].
     step: u32,
+
+    /// Where the clip's audio rows come from, as the encode and init_step log lines say it.
+    pub fn soundtrackSource(c: InitClip) enum { sent, silence, none } {
+        if (c.waveform == null) return .none;
+        return if (c.silent) .silence else .sent;
+    }
 };
 
 /// The rectified-flow point at noise level `sigma` between clean `x0` and `noise`: `(1 - sigma) * x0 + sigma * noise`,
@@ -4361,7 +4369,11 @@ fn generateOne(
         log.info("[minimax-h3] init_video split: video VAE load {d} ms, video encode {d} ms, audio load+encode {d} ms\n", .{ vload_ms, venc_ms, aenc_ms });
         log.info("[minimax-h3] init_video encoded: {d} video rows, {s} ({d} ms, encoders released)\n", .{
             mlx.getShape(init_video_rows.?)[0],
-            if (init_audio_rows != null) "with its soundtrack" else "no soundtrack",
+            switch (ic.soundtrackSource()) {
+                .sent => "with its soundtrack",
+                .silence => "with a silent soundtrack (none sent)",
+                .none => "no soundtrack",
+            },
             phase_timer.lapMs(),
         });
     }
@@ -4566,7 +4578,11 @@ fn generateOne(
         try mlx.check(mlx.mlx_array_eval(audio_x));
         log.info("[minimax-h3] init_video: init_step {d}, sigma_k video {d:.4} audio {d:.4}, running {d} of {d} steps; audio {s}\n", .{
             ic.step, sv, sa, req.steps - ic.step, req.steps,
-            if (init_audio_rows != null) "starts from the clip's soundtrack" else "starts from pure noise (the pack has no audio VAE)",
+            switch (ic.soundtrackSource()) {
+                .sent => "starts from the clip's soundtrack",
+                .silence => "starts from silence (no soundtrack sent)",
+                .none => "starts from pure noise (the pack has no audio VAE)",
+            },
         });
     }
 

@@ -337,6 +337,7 @@ const InitNeeds = struct {
 const InitMedia = struct {
     pixels: ?A = null,
     waveform: ?A = null,
+    silent: bool = false,
     step: u32 = 0,
 
     fn deinit(m: *InitMedia) void {
@@ -346,7 +347,7 @@ const InitMedia = struct {
 
     fn clip(m: *const InitMedia) ?h3.InitClip {
         const px = m.pixels orelse return null;
-        return .{ .pixels = px, .waveform = m.waveform, .step = m.step };
+        return .{ .pixels = px, .waveform = m.waveform, .silent = m.silent, .step = m.step };
     }
 };
 
@@ -407,6 +408,7 @@ fn initClip(req: *const abi.Request, b: *const job.Body, need: InitNeeds, s: mlx
         @memset(silence, 0);
         log.info("[video] minimax-h3 init_video: no soundtrack, treated as silence\n", .{});
         out.waveform = try planar(silence);
+        out.silent = true;
     }
 
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -1030,6 +1032,7 @@ test "minimax_h3 plugin: init_video and init_step are refused by name unless the
         try testing.expectEqual(@as(u32, 1), clip.step);
         try testing.expectEqualSlices(c_int, &.{ 1, 3, 5, 64, 64 }, mlx.getShape(clip.pixels));
         try testing.expectEqualSlices(c_int, &.{ 2, @intCast(want_samples) }, mlx.getShape(clip.waveform.?));
+        try testing.expect(clip.soundtrackSource() == .sent);
     }
     // No soundtrack: silence of the clip's length on a pack with an audio VAE, none on a pack without one.
     {
@@ -1043,8 +1046,10 @@ test "minimax_h3 plugin: init_video and init_step are refused by name unless the
             const clip = out.clip().?;
             if (!need.audio_vae) {
                 try testing.expect(clip.waveform == null);
+                try testing.expect(clip.soundtrackSource() == .none);
                 continue;
             }
+            try testing.expect(clip.soundtrackSource() == .silence);
             const track = clip.waveform orelse return error.NoSilence;
             try testing.expectEqualSlices(c_int, &.{ 2, @intCast(want_samples) }, mlx.getShape(track));
             try mlx.check(mlx.mlx_array_eval(track));
