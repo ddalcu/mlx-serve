@@ -34,7 +34,6 @@ comptime {
     _ = @import("sdk/blocks/attention/nax_attention.zig").naxCli_shared;
     _ = @import("sdk/blocks/attention/decode_attn_quant.zig").cli_shared;
     _ = @import("sdk/blocks/dit/w8a8.zig").w8a8State_shared;
-    _ = @import("sdk/weights/text_lora.zig").cli_shared;
     _ = @import("sdk/blocks/moe/gather_qmv_rows.zig").moeStats_shared;
     _ = @import("sdk/quant/gguf/claim.zig").claimState_shared;
     _ = @import("sdk/util/log.zig").sinks_shared;

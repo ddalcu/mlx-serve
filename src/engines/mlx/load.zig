@@ -188,16 +188,15 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     const served = params.config.plugin != null;
     // Only a plugin serves a pack: refuse the rest before reading any weights.
     if (!served) return error.PluginDeclinedNoLegacy;
-    // `--text-lora` names one model: a plugin that cannot take the adapter is refused here, before any weight is read,
-    // never served bare. A plugin that declares it fails its own load when the adapter does not fit.
-    const tl_mod = @import("../../sdk/weights/text_lora.zig");
-    if (tl_mod.appliesTo(params.model_dir)) {
+    // The launch's adapters name one model: a plugin that cannot serve them is refused here, before any weight is
+    // read, never served bare. A plugin that declares `caps.lora` fails its own load when an adapter does not fit.
+    if (lora_stack.launchFor(params.model_dir).any()) {
         const pb = params.config.plugin.?;
-        if (!pb.parsed.caps.text_lora) {
-            log.err("[text-lora] {s} ({s}): this pack takes no text adapter (dense qwen3_5 packs only)\n", .{ params.model_dir, pb.table.name.slice() });
-            return error.TextLoraUnsupported;
+        if (!pb.parsed.caps.lora) {
+            log.err("[lora] {s} ({s}): this pack takes no text adapter\n", .{ params.model_dir, pb.table.name.slice() });
+            return error.LoraUnsupported;
         }
-    } else if (tl_mod.cli().path != null) log.info("[text-lora] {s}: not the adapter's model, loads bare\n", .{params.model_dir});
+    }
     weights_ptr.* = if (served) Weights.init(sch.allocator) else try model_mod.loadModelWeights(sch.io, sch.allocator, params.model_dir, params.config, params.load_vision);
     errdefer weights_ptr.deinit();
     if (!served) {

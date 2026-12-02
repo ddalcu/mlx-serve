@@ -42,10 +42,11 @@
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../util/log.zig");
+const rht = @import("../quant/hadamard/rht.zig");
 
 /// Non-owning adapter reference installed on a linear layer. `at`/`bt` are
 /// pre-transposed so the hot path is two plain matmuls: bf16 for the image
-/// backends; a text adapter (`text_lora.zig`) keeps them in its trunk's
+/// backends; a text adapter (`textRef`) keeps them in its trunk's
 /// activation dtype, `at` as a transposed view of contiguous `[r, in]` rows.
 pub const Ref = struct {
     at: mlx.mlx_array, // [in, r]
@@ -54,7 +55,8 @@ pub const Ref = struct {
 };
 
 pub const Role = enum { a, b, alpha };
-pub const KeyInfo = struct { module: []const u8, role: Role, flat: bool = false };
+/// `mlx_lm`: the key is mlx-lm's own (`lora_a` `[in, r]`, `lora_b` `[r, out]`), already in `Ref`'s orientation.
+pub const KeyInfo = struct { module: []const u8, role: Role, flat: bool = false, mlx_lm: bool = false };
 
 /// The empty `Ref` a linear's runtime slot holds where no adapter is attached.
 pub const no_ref: Ref = .{ .at = .{ .ctx = null }, .bt = .{ .ctx = null }, .scale = 0 };
@@ -103,6 +105,9 @@ pub fn parseKey(key: []const u8) ?KeyInfo {
         .{ ".lora.up.weight", Role.b },
         .{ ".alpha", Role.alpha },
     };
+    if (!flat) inline for (.{ .{ ".lora_a", Role.a }, .{ ".lora_b", Role.b } }) |sf| {
+        if (std.mem.endsWith(u8, k, sf[0])) return .{ .module = k[0 .. k.len - sf[0].len], .role = sf[1], .mlx_lm = true };
+    };
     inline for (suffixes) |sf| {
         if (std.mem.endsWith(u8, k, sf[0])) {
             var m = k[0 .. k.len - sf[0].len];
@@ -127,7 +132,7 @@ pub fn parseKey(key: []const u8) ?KeyInfo {
 // comment above for the taxonomy of naming schemes this covers.
 // ════════════════════════════════════════════════════════════════════════
 
-pub const Arch = enum { flux2, krea2, minimax_h3, qwen_image21, inkling2, generic };
+pub const Arch = enum { flux2, krea2, minimax_h3, qwen_image21, inkling2, qwen3_5, generic };
 
 /// Which piece of a fused up-projection a canonical target draws from, when
 /// the source tensor packs several linears together (BFL's fused QKV in
@@ -340,6 +345,26 @@ const inkling2_table = blk: {
     break :blk rows;
 };
 
+// Qwen 3.5 (a dense text trunk, Prism packs included): the canonical names are the trunk's own module paths under
+// `layers.{}`. The aliases are mlx-lm's VLM layout (`language_model.model.layers.N`), Hugging Face's
+// (`model.language_model.layers.N`, PEFT's wrapper stripped by `parseKey`) and a text-only pack's (`model.layers.N`).
+// Routed experts are not targets.
+const qwen3_5_table = blk: {
+    const modules = .{
+        "linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.in_proj_a", "linear_attn.in_proj_b",
+        "linear_attn.out_proj",    "self_attn.q_proj",      "self_attn.k_proj",      "self_attn.v_proj",
+        "self_attn.o_proj",        "mlp.gate_proj",         "mlp.up_proj",           "mlp.down_proj",
+    };
+    const prefixes = .{ "layers.{}.", "language_model.model.layers.{}.", "model.language_model.layers.{}.", "model.layers.{}." };
+    var rows: [modules.len * prefixes.len]AliasRow = undefined;
+    var n = 0;
+    for (modules) |m| for (prefixes) |pfx| {
+        rows[n] = t("layers.{}." ++ m, pfx ++ m);
+        n += 1;
+    };
+    break :blk rows;
+};
+
 fn archTable(arch: Arch) []const AliasRow {
     return switch (arch) {
         .flux2 => &flux2_table,
@@ -347,6 +372,7 @@ fn archTable(arch: Arch) []const AliasRow {
         .minimax_h3 => &minimax_h3_table,
         .qwen_image21 => &qwen_image21_table,
         .inkling2 => &inkling2_table,
+        .qwen3_5 => &qwen3_5_table,
         .generic => &.{},
     };
 }
@@ -634,6 +660,55 @@ pub fn joinRefs(parts: []const ?*const Ref, widths: []const c_int, s: mlx.mlx_st
     return out;
 }
 
+/// The runtime `Ref` a text projection serves from a loaded entry's `at` `[in, r]` / `bt` `[r, out]` (borrowed), in the
+/// trunk's activation dtype `act`, the scale folded into B. A Hadamard (Prism) projection reads `xr = H(signs⊙x)`, and
+/// a fused seam hands it ONLY `xr`; since `H(signs⊙·)` is orthogonal, `x·a = xr·H(signs⊙a)`, so with `signs` set A is
+/// rotated once here and the delta reads the activation every path already has. A is kept as contiguous `[r, in]`
+/// rows read through a transposed view: at one decode row MLX's row GEMV beats the column reduction an `[in, r]`
+/// contiguous A takes. New handles, evaluated.
+pub fn textRef(at_in: mlx.mlx_array, bt_in: mlx.mlx_array, signs: ?mlx.mlx_array, block: c_int, scale: f32, act: mlx.mlx_dtype, s: mlx.mlx_stream) !Ref {
+    var a32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(a32);
+    try mlx.check(mlx.mlx_astype(&a32, at_in, .float32, s));
+    // Aᵀ `[r, in]`: its rows are A's columns, so a Hadamard projection's rotation runs along `in` as on its input.
+    var rows_in = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(rows_in);
+    try mlx.check(mlx.mlx_transpose(&rows_in, a32, s));
+    var atc = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(atc);
+    try mlx.check(mlx.mlx_contiguous(&atc, rows_in, false, s));
+    var a_in = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(a_in);
+    if (signs) |sg| {
+        const rot = try rht.transform(atc, sg, block, false, s);
+        defer _ = mlx.mlx_array_free(rot);
+        try mlx.check(mlx.mlx_array_set(&a_in, rot));
+    } else try mlx.check(mlx.mlx_array_set(&a_in, atc));
+    var rows = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(rows);
+    try mlx.check(mlx.mlx_astype(&rows, a_in, act, s));
+    var out: Ref = .{ .at = mlx.mlx_array_new(), .bt = mlx.mlx_array_new(), .scale = 1.0 };
+    errdefer {
+        _ = mlx.mlx_array_free(out.at);
+        _ = mlx.mlx_array_free(out.bt);
+    }
+    try mlx.check(mlx.mlx_transpose(&out.at, rows, s));
+    var b32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(b32);
+    try mlx.check(mlx.mlx_astype(&b32, bt_in, .float32, s));
+    const sc = mlx.mlx_array_new_float(scale);
+    defer _ = mlx.mlx_array_free(sc);
+    var bs = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bs);
+    try mlx.check(mlx.mlx_multiply(&bs, b32, sc, s));
+    try mlx.check(mlx.mlx_astype(&out.bt, bs, act, s));
+    const both = [_]mlx.mlx_array{ out.at, out.bt };
+    const v = mlx.mlx_vector_array_new_data(&both, both.len);
+    defer _ = mlx.mlx_vector_array_free(v);
+    try mlx.check(mlx.mlx_eval(v));
+    return out;
+}
+
 /// Sum of `scale_i · (x @ Aᵀᵢ) @ Bᵀᵢ` over every attached adapter — the
 /// runtime realization of stacking multiple LoRAs on one linear (mirrors
 /// mflux's `FusedLoRALinear`, which sums per-adapter deltas rather than
@@ -787,6 +862,7 @@ const Partial = struct {
     b: mlx.mlx_array = .{ .ctx = null },
     alpha: ?f32 = null,
     flat: bool = false,
+    mlx_lm: bool = false,
 };
 
 fn metaGet(meta: mlx.mlx_map_string_to_string, key: [*:0]const u8) ?[]const u8 {
@@ -961,7 +1037,7 @@ pub fn loadFile(allocator: std.mem.Allocator, path: []const u8, arch: Arch) !Fil
         const gop = try partials.getOrPut(info.module);
         if (!gop.found_existing) {
             gop.key_ptr.* = try allocator.dupe(u8, info.module);
-            gop.value_ptr.* = .{ .flat = info.flat };
+            gop.value_ptr.* = .{ .flat = info.flat, .mlx_lm = info.mlx_lm };
         }
         switch (info.role) {
             .a => {
@@ -996,7 +1072,7 @@ pub fn loadFile(allocator: std.mem.Allocator, path: []const u8, arch: Arch) !Fil
             incomplete += 1;
             continue; // incomplete pair
         }
-        const full_rank: c_int = mlx.getShape(p.a)[0]; // A [r,in]
+        const full_rank: c_int = mlx.getShape(p.a)[if (p.mlx_lm) 1 else 0]; // A [r,in] (mlx-lm: [in,r])
         // The down-projection (A) is ALWAYS shared across every target of a
         // fused source tensor: a LoRA trained over a fused QKV linear has
         // ONE A applied identically to q/k/v, with only B's *output* rows
@@ -1020,9 +1096,11 @@ pub fn loadFile(allocator: std.mem.Allocator, path: []const u8, arch: Arch) !Fil
         const matches = canonicalize(e.key_ptr.*, p.flat, arch, &canon_bufs, &canon_out);
         for (matches) |m| {
             const piece = splitPiece(m.split);
-            const at = try prepTransposed(p.a, s);
+            // A fused source splits B's PEFT rows; no table splits an mlx-lm key.
+            if (p.mlx_lm and piece != null) return error.BadLoraShape;
+            const at = try prep(p.a, !p.mlx_lm, s);
             errdefer _ = mlx.mlx_array_free(at);
-            const bt = if (piece) |pc| try prepTransposedPiece(p.b, pc, s) else try prepTransposed(p.b, s);
+            const bt = if (piece) |pc| try prepTransposedPiece(p.b, pc, s) else try prep(p.b, !p.mlx_lm, s);
             errdefer _ = mlx.mlx_array_free(bt);
             // A per-module `.alpha` tensor is MORE SPECIFIC than a file-wide
             // declaration, so it wins; the file's own metadata is the default
@@ -1086,10 +1164,15 @@ fn prepTransposedPiece(w: mlx.mlx_array, piece: SplitPiece, s: mlx.mlx_stream) !
 }
 
 fn prepTransposed(w: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
+    return prep(w, true, s);
+}
+
+/// `w` contiguous in bf16, transposed first when it is in PEFT's orientation.
+fn prep(w: mlx.mlx_array, transpose: bool, s: mlx.mlx_stream) !mlx.mlx_array {
     const axes = [_]c_int{ 1, 0 };
     var tensor = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(tensor);
-    try mlx.check(mlx.mlx_transpose_axes(&tensor, w, &axes, 2, s));
+    if (transpose) try mlx.check(mlx.mlx_transpose_axes(&tensor, w, &axes, 2, s)) else try mlx.check(mlx.mlx_array_set(&tensor, w));
     var c = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(c);
     try mlx.check(mlx.mlx_contiguous(&c, tensor, false, s));
@@ -1158,6 +1241,7 @@ pub fn parseAdapterConfig(a: std.mem.Allocator, json: []const u8) (AdapterConfig
     const doc = std.json.parseFromSliceLeaky(std.json.Value, aa, json, .{}) catch return error.BadAdapterConfig;
     if (doc != .object) return error.BadAdapterConfig;
     const o = doc.object;
+    if (o.get("peft_type") == null) if (o.get("lora_parameters")) |lp| return mlxLmConfig(o, lp, arena);
     const peft = cfgString(o, "peft_type") orelse return error.BadAdapterConfig;
     if (!std.ascii.eqlIgnoreCase(peft, "LORA")) return error.UnsupportedPeftType;
     const r = cfgInt(o, "r") orelse return error.BadAdapterConfig;
@@ -1191,7 +1275,17 @@ pub fn parseAdapterConfig(a: std.mem.Allocator, json: []const u8) (AdapterConfig
     };
 }
 
-/// An adapter argument names a directory (Hugging Face PEFT: `adapter_config.json` beside the weights)
+/// mlx-lm's `adapter_config.json`: `lora_parameters.scale` is the net scaling as trained (mlx-lm multiplies the
+/// delta by it, no `/ r`). A `fine_tune_type` other than `lora` (DoRA, full) refuses by name.
+fn mlxLmConfig(o: std.json.ObjectMap, lp: std.json.Value, arena: std.heap.ArenaAllocator) AdapterConfigError!AdapterConfig {
+    if (cfgString(o, "fine_tune_type")) |ft| if (!std.mem.eql(u8, ft, "lora")) return error.UnsupportedPeftType;
+    if (lp != .object) return error.BadAdapterConfig;
+    const scale = cfgFloat(lp.object, "scale") orelse return error.BadAdapterConfig;
+    if (!std.math.isFinite(scale)) return error.BadAdapterConfig;
+    return .{ .r = cfgInt(lp.object, "rank") orelse 0, .scale = scale, .arena = arena };
+}
+
+/// An adapter argument names a directory (Hugging Face PEFT, or mlx-lm's `adapters.safetensors`; `adapter_config.json` beside the weights)
 /// or a `.safetensors` file (its config in the parent directory). Returns the weights file path, in `a`.
 pub fn resolveAdapterWeights(io: std.Io, a: std.mem.Allocator, spec: []const u8) ![]u8 {
     if (std.mem.endsWith(u8, spec, ".safetensors")) {
@@ -1201,7 +1295,7 @@ pub fn resolveAdapterWeights(io: std.Io, a: std.mem.Allocator, spec: []const u8)
     if (spec.len == 0 or !std.fs.path.isAbsolute(spec)) return error.BadLoraPath;
     var dir = std.Io.Dir.openDirAbsolute(io, spec, .{}) catch return error.BadLoraPath;
     defer dir.close(io);
-    for ([_][]const u8{ "adapter_model.safetensors", "vllm/adapter_model.safetensors" }) |name| {
+    for ([_][]const u8{ "adapter_model.safetensors", "vllm/adapter_model.safetensors", "adapters.safetensors" }) |name| {
         const f = dir.openFile(io, name, .{}) catch continue;
         f.close(io);
         return std.fmt.allocPrint(a, "{s}/{s}", .{ spec, name });
@@ -2754,4 +2848,260 @@ test "aliasShadows: the primary model's id and any discovered id refuse an equal
     const nine = [_][]const u8{ "m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "qwen3" };
     try testing.expect(aliasShadows("qwen3", "", &nine));
     try testing.expect(!aliasShadows("pi", "", &nine));
+}
+
+// ── text adapters on a Qwen 3.5 trunk: mlx-lm's format, the qwen3_5 table, `textRef` ──
+
+fn testArr(buf: []const f32, shape: []const c_int) mlx.mlx_array {
+    return mlx.mlx_array_new_data(buf.ptr, shape.ptr, @intCast(shape.len), .float32);
+}
+
+fn testToF32(a: mlx.mlx_array, out: []f32, s: mlx.mlx_stream) !void {
+    var c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(c);
+    try mlx.check(mlx.mlx_astype(&c, a, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(c));
+    const p = mlx.mlx_array_data_float32(c).?;
+    @memcpy(out, p[0..out.len]);
+}
+
+fn testFreeRef(r: Ref) void {
+    _ = mlx.mlx_array_free(r.at);
+    _ = mlx.mlx_array_free(r.bt);
+}
+
+test "parseKey and parseAdapterConfig read mlx-lm's spelling beside PEFT's" {
+    const a = parseKey("language_model.model.layers.3.self_attn.q_proj.lora_a").?;
+    try testing.expectEqualStrings("language_model.model.layers.3.self_attn.q_proj", a.module);
+    try testing.expect(a.role == .a and a.mlx_lm);
+    const b = parseKey("model.layers.0.mlp.down_proj.lora_b").?;
+    try testing.expect(b.role == .b and b.mlx_lm);
+    try testing.expect(!parseKey("base_model.model.model.layers.0.mlp.down_proj.lora_A.weight").?.mlx_lm);
+
+    const al = testing.allocator;
+    var cfg = try parseAdapterConfig(al, "{\"fine_tune_type\":\"lora\",\"num_layers\":-1,\"lora_parameters\":{\"rank\":16,\"scale\":20.0,\"keys\":[\"q\"]}}");
+    defer cfg.deinit();
+    try testing.expectEqual(@as(f32, 20.0), cfg.scale);
+    try testing.expectEqual(@as(u32, 16), cfg.r);
+    try testing.expectError(error.UnsupportedPeftType, parseAdapterConfig(al, "{\"fine_tune_type\":\"dora\",\"lora_parameters\":{\"scale\":2}}"));
+    try testing.expectError(error.BadAdapterConfig, parseAdapterConfig(al, "{\"lora_parameters\":{\"rank\":8}}"));
+}
+
+test "qwen3_5 table maps mlx-lm's, Hugging Face's and a text pack's keys onto the trunk's names, and no others" {
+    const cases = [_]struct { key: []const u8, want: []const u8 }{
+        .{ .key = "language_model.model.layers.3.linear_attn.in_proj_qkv.lora_a", .want = "layers.3.linear_attn.in_proj_qkv" },
+        .{ .key = "base_model.model.model.language_model.layers.3.self_attn.o_proj.lora_A.weight", .want = "layers.3.self_attn.o_proj" },
+        .{ .key = "model.layers.11.mlp.up_proj.lora_b", .want = "layers.11.mlp.up_proj" },
+    };
+    for (cases) |c| {
+        const info = parseKey(c.key).?;
+        var bufs: [MAX_FANOUT]CanonBuf = undefined;
+        var outs: [MAX_FANOUT]CanonMatch = undefined;
+        const matches = canonicalize(info.module, info.flat, .qwen3_5, &bufs, &outs);
+        try testing.expectEqual(@as(usize, 1), matches.len);
+        try testing.expectEqualStrings(c.want, matches[0].canon);
+        try testing.expect(tableHasCanonical(matches[0].canon, .qwen3_5));
+    }
+    try testing.expect(!tableHasCanonical("layers.3.mlp.experts.0.gate_proj", .qwen3_5));
+    try testing.expect(!tableHasCanonical("layers.0.mlp.not_a_projection", .qwen3_5));
+}
+
+test "loadPeft: an mlx-lm adapter loads in Ref's orientation at its own scale; a stray or half pair refuses" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    try clearMlxError();
+    const al = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const r: usize = 2;
+    const in: usize = 3;
+    const out: usize = 4;
+    var body: [r * (in + out) * 2]u8 = undefined;
+    var av: [in * r]f32 = undefined;
+    var bv: [r * out]f32 = undefined;
+    for (&av, 0..) |*v, i| v.* = 0.01 * @as(f32, @floatFromInt(i + 1));
+    for (&bv, 0..) |*v, i| v.* = 0.02 * @as(f32, @floatFromInt(i + 1));
+    bf16Bytes(&av, body[0 .. in * r * 2]);
+    bf16Bytes(&bv, body[in * r * 2 ..]);
+    try tmp.dir.writeFile(io, .{ .sub_path = "adapter_config.json", .data = "{\"fine_tune_type\":\"lora\",\"lora_parameters\":{\"rank\":2,\"scale\":20.0}}" });
+    const pair = struct {
+        fn hdr(a: std.mem.Allocator, ka: []const u8, kb: []const u8) ![]u8 {
+            return std.fmt.allocPrint(a, "{{\"{s}\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}},\"{s}\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}}}", .{ ka, in, r, in * r * 2, kb, r, out, in * r * 2, (in + out) * r * 2 });
+        }
+    }.hdr;
+    const m = "language_model.model.layers.0.self_attn.q_proj";
+    const good = try pair(al, m ++ ".lora_a", m ++ ".lora_b");
+    defer al.free(good);
+    try writeSafetensors(tmp.dir, io, "adapters.safetensors", good, &body);
+
+    // The directory resolves to mlx-lm's file name.
+    var ad = try loadPeft(io, al, root, .qwen3_5, null, true);
+    defer {
+        al.free(ad.name);
+        ad.file.deinit();
+    }
+    try testing.expectEqual(@as(usize, 1), ad.file.entries.len);
+    const e = ad.file.entries[0];
+    try testing.expectEqualStrings("layers.0.self_attn.q_proj", e.module);
+    try testing.expectApproxEqAbs(@as(f32, 20.0), e.scale, 1e-6);
+    // Ref's orientation as stored: at [in, r] holds A as written, bt [r, out] holds B.
+    try testing.expectEqualSlices(c_int, &.{ in, r }, mlx.getShape(e.at));
+    try testing.expectEqualSlices(c_int, &.{ r, out }, mlx.getShape(e.bt));
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var got: [in * r]f32 = undefined;
+    try testToF32(e.at, &got, s);
+    for (got, av) |g, w| try testing.expectApproxEqAbs(w, g, 1e-3);
+
+    const stray = try pair(al, "language_model.model.layers.0.mlp.not_a_projection.lora_a", "language_model.model.layers.0.mlp.not_a_projection.lora_b");
+    defer al.free(stray);
+    try writeSafetensors(tmp.dir, io, "stray.safetensors", stray, &body);
+    const stray_spec = try std.fmt.allocPrint(al, "{s}/stray.safetensors", .{root});
+    defer al.free(stray_spec);
+    try testing.expectError(error.UnknownAdapterModule, loadPeft(io, al, stray_spec, .qwen3_5, null, true));
+
+    // A complete q pair beside a k_proj that ships only its B.
+    const half = try std.fmt.allocPrint(al, "{{\"{s}\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}},\"{s}\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}},\"{s}\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}}}", .{ m ++ ".lora_a", in, r, in * r * 2, m ++ ".lora_b", r, out, in * r * 2, (in + out) * r * 2, "language_model.model.layers.0.self_attn.k_proj.lora_b", r, out, (in + out) * r * 2, (in + 2 * out) * r * 2 });
+    defer al.free(half);
+    var body3: [r * (in + 2 * out) * 2]u8 = undefined;
+    @memcpy(body3[0..body.len], &body);
+    @memcpy(body3[body.len..], body[in * r * 2 ..]);
+    try writeSafetensors(tmp.dir, io, "half.safetensors", half, &body3);
+    const half_spec = try std.fmt.allocPrint(al, "{s}/half.safetensors", .{root});
+    defer al.free(half_spec);
+    try testing.expectError(error.IncompleteAdapter, loadPeft(io, al, half_spec, .qwen3_5, null, true));
+}
+
+test "textRef: a pre-rotated A reads the rotated activation as the plain A reads x" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const in: usize = 2048;
+    const r: usize = 4;
+    const out: usize = 24;
+    const rows: usize = 3;
+    var prng = std.Random.DefaultPrng.init(7);
+    const rnd = prng.random();
+    var xb: [rows * in]f32 = undefined;
+    for (&xb) |*v| v.* = rnd.floatNorm(f32);
+    var ab: [in * r]f32 = undefined;
+    for (&ab) |*v| v.* = rnd.floatNorm(f32) * 0.02;
+    var bb: [r * out]f32 = undefined;
+    for (&bb) |*v| v.* = rnd.floatNorm(f32) * 0.02;
+    var sb: [in]f32 = undefined;
+    for (&sb) |*v| v.* = if (rnd.boolean()) 1.0 else -1.0;
+    const x = testArr(&xb, &.{ 1, @intCast(rows), @intCast(in) });
+    defer _ = mlx.mlx_array_free(x);
+    const a_raw = testArr(&ab, &.{ @intCast(in), @intCast(r) });
+    defer _ = mlx.mlx_array_free(a_raw);
+    const b_raw = testArr(&bb, &.{ @intCast(r), @intCast(out) });
+    defer _ = mlx.mlx_array_free(b_raw);
+    const signs = testArr(&sb, &.{@intCast(in)});
+    defer _ = mlx.mlx_array_free(signs);
+    const scale: f32 = 20.0;
+    // Dense reference on the host: scale * (x·A)·B.
+    var want: [rows * out]f32 = @splat(0);
+    for (0..rows) |i| {
+        var h: [r]f32 = @splat(0);
+        for (0..r) |k| for (0..in) |j| {
+            h[k] += xb[i * in + j] * ab[j * r + k];
+        };
+        for (0..out) |o| for (0..r) |k| {
+            want[i * out + o] += scale * h[k] * bb[k * out + o];
+        };
+    }
+    const xr = try rht.transform(x, signs, 1024, false, s);
+    defer _ = mlx.mlx_array_free(xr);
+    const zero_buf: [rows * out]f32 = @splat(0);
+    const p = try textRef(a_raw, b_raw, signs, 1024, scale, .float32, s);
+    defer testFreeRef(p);
+    try testing.expectEqualSlices(c_int, &.{ @intCast(in), @intCast(r) }, mlx.getShape(p.at));
+    const y0 = testArr(&zero_buf, &.{ 1, @intCast(rows), @intCast(out) });
+    defer _ = mlx.mlx_array_free(y0);
+    const y = try addTo(y0, xr, &.{p}, s);
+    defer _ = mlx.mlx_array_free(y);
+    var got: [rows * out]f32 = undefined;
+    try testToF32(y, &got, s);
+    for (got, want) |g, w| try testing.expectApproxEqAbs(w, g, 2e-3 + 1e-3 * @abs(w));
+    // And the unrotated ref on x is the same delta: the rotation is the only difference.
+    const pu = try textRef(a_raw, b_raw, null, 1024, scale, .float32, s);
+    defer testFreeRef(pu);
+    const yu = try addTo(y0, x, &.{pu}, s);
+    defer _ = mlx.mlx_array_free(yu);
+    var gu: [rows * out]f32 = undefined;
+    try testToF32(yu, &gu, s);
+    for (gu, want) |g, w| try testing.expectApproxEqAbs(w, g, 2e-3 + 1e-3 * @abs(w));
+}
+
+test "textRef keeps A and scale*B in the activation dtype it is given, never another array's" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const ab: [32 * 2]f32 = @splat(0.01);
+    const bb: [2 * 8]f32 = @splat(0.02);
+    const a_raw = testArr(&ab, &.{ 32, 2 });
+    defer _ = mlx.mlx_array_free(a_raw);
+    const b_raw = testArr(&bb, &.{ 2, 8 });
+    defer _ = mlx.mlx_array_free(b_raw);
+    inline for (.{ mlx.mlx_dtype.bfloat16, mlx.mlx_dtype.float16, mlx.mlx_dtype.float32 }) |act| {
+        const p = try textRef(a_raw, b_raw, null, 0, 20.0, act, s);
+        defer testFreeRef(p);
+        try testing.expectEqual(act, mlx.mlx_array_dtype(p.at));
+        try testing.expectEqual(act, mlx.mlx_array_dtype(p.bt));
+        var got: [16]f32 = undefined;
+        try testToF32(p.bt, &got, s);
+        for (got) |g| try testing.expectApproxEqAbs(@as(f32, 0.4), g, 2e-3);
+    }
+}
+
+test "joinRefs: a joined group's delta slices into each part's own delta, zeros where a part has none" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const in: usize = 64;
+    const widths = [_]c_int{ 8, 4, 2, 6 };
+    var prng = std.Random.DefaultPrng.init(3);
+    const rnd = prng.random();
+    var xb: [2 * in]f32 = undefined;
+    for (&xb) |*v| v.* = rnd.floatNorm(f32);
+    const x = testArr(&xb, &.{ 1, 2, @intCast(in) });
+    defer _ = mlx.mlx_array_free(x);
+    var pairs: [2]Ref = undefined;
+    var bufs: [2][2][in * 8]f32 = undefined;
+    for (&pairs, 0..) |*p, k| {
+        const w: usize = @intCast(widths[k * 3]); // parts 0 and 3 carry adapters
+        for (&bufs[k][0]) |*v| v.* = rnd.floatNorm(f32) * 0.1;
+        for (&bufs[k][1]) |*v| v.* = rnd.floatNorm(f32) * 0.1;
+        const ar = testArr(bufs[k][0][0 .. in * 3], &.{ @intCast(in), 3 });
+        defer _ = mlx.mlx_array_free(ar);
+        const br = testArr(bufs[k][1][0 .. 3 * w], &.{ 3, @intCast(w) });
+        defer _ = mlx.mlx_array_free(br);
+        p.* = try textRef(ar, br, null, 0, 2.0, .float32, s);
+    }
+    defer for (pairs) |p| testFreeRef(p);
+    const j = (try joinRefs(&.{ &pairs[0], null, null, &pairs[1] }, &widths, s)).?;
+    defer testFreeRef(j);
+    const zeros20: [2 * 20]f32 = @splat(0);
+    const y0 = testArr(&zeros20, &.{ 1, 2, 20 });
+    defer _ = mlx.mlx_array_free(y0);
+    const yj = try addTo(y0, x, &.{j}, s);
+    defer _ = mlx.mlx_array_free(yj);
+    var got: [2 * 20]f32 = undefined;
+    try testToF32(yj, &got, s);
+    var own: [2][2 * 8]f32 = undefined;
+    for (&pairs, 0..) |*p, k| {
+        const w: usize = @intCast(widths[k * 3]);
+        const zb: [2 * 8]f32 = @splat(0);
+        const z = testArr(zb[0 .. 2 * w], &.{ 1, 2, @intCast(w) });
+        defer _ = mlx.mlx_array_free(z);
+        const y = try addTo(z, x, &.{p.*}, s);
+        defer _ = mlx.mlx_array_free(y);
+        try testToF32(y, own[k][0 .. 2 * w], s);
+    }
+    for (0..2) |row| {
+        const g = got[row * 20 ..][0..20];
+        for (0..8) |c| try testing.expectApproxEqAbs(own[0][row * 8 + c], g[c], 1e-5);
+        for (8..14) |c| try testing.expectEqual(@as(f32, 0), g[c]);
+        for (0..6) |c| try testing.expectApproxEqAbs(own[1][row * 6 + c], g[14 + c], 1e-5);
+    }
+    try testing.expect((try joinRefs(&.{ null, null }, widths[0..2], s)) == null);
 }

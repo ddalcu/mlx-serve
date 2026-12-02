@@ -19,7 +19,7 @@ Owns `prism_hadamard_qwen35` (prism-ml Bonsai 2 packs). Table = `plugins/qwen3_5
   batched verify, an image prompt, and the MTP head (steps, picks, rounds) bit-equal to the legacy shell.
 - The LOSSY `int8_prefill` setting arms the registry's int8 route (`Registry.int8`, `qmm_int8`) on prompt-width
   projections, as the legacy shell's.
-- `--text-lora` attaches after `bindRotations` (`attachTextLora`): each A is rotated into its projection's basis at
+- `--lora` attaches after `bindRotations` (`attachLora`): each A is rotated into its projection's basis at
   load and stored as Aᵀ `[r, in]` (`[in, r]` takes MLX's slow column GEMV at one row); an adapted projection reads the
   memo's rotation and skips `qmmRotated`, which never writes it.
 - A DFlash drafter reads the trunk's layers and its rotated table and head through the shell (`lmHeadForeign`).

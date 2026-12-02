@@ -43,20 +43,26 @@ pub const Pair = struct {
     sides: [1]*Transformer = undefined,
 
     pub fn open(p: *Pair, table: *const abi.ModelTable, pk: *fixture.Pack, json: []const u8, o: Oracle) !void {
-        return p.openAs(table, pk, json, null, null, o);
+        return p.openAs(table, pk, json, null, null, null, o);
+    }
+
+    /// `open` under the launch's `--lora` = `adapter` for this pack's dir (`sdk/weights/lora.zig` `setLaunch`); the
+    /// caller clears the launch.
+    pub fn openAdapted(p: *Pair, table: *const abi.ModelTable, pk: *fixture.Pack, json: []const u8, adapter: []const u8, o: Oracle) !void {
+        return p.openAs(table, pk, json, null, null, adapter, o);
     }
 
     /// `open`, with `edit` applied to the plugin's parse.
     pub fn openWith(p: *Pair, table: *const abi.ModelTable, pk: *fixture.Pack, json: []const u8, edit: ?*const fn (*abi.Parsed) void, o: Oracle) !void {
-        return p.openAs(table, pk, json, edit, null, o);
+        return p.openAs(table, pk, json, edit, null, null, o);
     }
 
     /// `open`, with `settings` applied to the config before it loads (a per-model load setting).
     pub fn openSettings(p: *Pair, table: *const abi.ModelTable, pk: *fixture.Pack, json: []const u8, settings: *const fn (*model.ModelConfig) void, o: Oracle) !void {
-        return p.openAs(table, pk, json, null, settings, o);
+        return p.openAs(table, pk, json, null, settings, null, o);
     }
 
-    fn openAs(p: *Pair, table: *const abi.ModelTable, pk: *fixture.Pack, json: []const u8, edit: ?*const fn (*abi.Parsed) void, settings: ?*const fn (*model.ModelConfig) void, o: Oracle) !void {
+    fn openAs(p: *Pair, table: *const abi.ModelTable, pk: *fixture.Pack, json: []const u8, edit: ?*const fn (*abi.Parsed) void, settings: ?*const fn (*model.ModelConfig) void, adapter: ?[]const u8, o: Oracle) !void {
         const a = testing.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
         p.* = .{ .dir = &.{}, .cfg = undefined, .xfm = undefined, .oracle = o, .tmp = testing.tmpDir(.{}) };
@@ -80,6 +86,7 @@ pub const Pair = struct {
         p.cfg.plugin = b;
         errdefer p.cfg.deinit(a);
         if (settings) |e| e(&p.cfg);
+        if (adapter) |ad| lora.setLaunch(p.dir, .{ .path = ad }, &.{});
         p.xfm = try driver.load(io, a, &p.cfg, p.dir, fixture.stream());
     }
 
@@ -741,7 +748,15 @@ test "qwen3_5 served: trunk projections tiled in place for the lane give the leg
     try expectTree(&p, true);
 }
 
-const text_lora = @import("../../sdk/weights/text_lora.zig");
+const lora = @import("../../sdk/weights/lora.zig");
+
+/// The plain 4-bit pack `openPack` writes for seed 0x5e08, under the launch's `--lora` = `adapter`.
+fn openAdapted4(p: *Pair, adapter: []const u8) !void {
+    var pk = fixture.Pack.init(0x5e08);
+    defer pk.deinit();
+    try pack.writePack(&pk, false, true, 8);
+    try p.openAdapted(&qwen3_5.table, &pk, pack.config(false, true, 8), adapter, try oracle("qwen3_5", "served-5e08"));
+}
 
 /// The adapted projections of a plain pack, by mlx-lm's module names, read off a bare load of it.
 const LoraTarget = struct { name: []const u8, in: c_int, out: c_int };
@@ -835,15 +850,14 @@ fn adaptedLogits(p: *Pair, out: *std.ArrayList(f32)) !void {
     }
 }
 
-test "qwen3_5 served: a plain 4-bit pack takes --text-lora: a zero B keeps every logit, a real one moves them, a bound drafter keeps the adapted bits and claims no row exactness" {
+test "qwen3_5 served: a plain 4-bit pack takes --lora: a zero B keeps every logit, a real one moves them, a bound drafter keeps the adapted bits and claims no row exactness" {
     const a = testing.allocator;
     var adir = testing.tmpDir(.{});
     defer adir.cleanup();
     var buf: [512]u8 = undefined;
     const io = std.Io.Threaded.global_single_threaded.io();
     const adapter_dir = buf[0..try adir.dir.realPath(io, &buf)];
-    const tl = text_lora.cli();
-    defer tl.* = .{};
+    defer lora.setLaunch("", null, &.{});
 
     var targets: std.ArrayList(LoraTarget) = .empty;
     defer targets.deinit(a);
@@ -859,9 +873,6 @@ test "qwen3_5 served: a plain 4-bit pack takes --text-lora: a zero B keeps every
         try loraTargets(@ptrCast(@alignCast(p.xfm.plugin.?.model)), &targets, &names);
         try adaptedLogits(&p, &bare);
     }
-    const adapter_file = try std.fmt.allocPrint(a, "{s}/adapters.safetensors", .{adapter_dir});
-    defer a.free(adapter_file);
-    tl.* = .{ .path = adapter_file };
 
     // B = 0: the adapter attaches to every target and adds exactly nothing.
     try writeAdapter(adapter_dir, targets.items, true, 7);
@@ -869,7 +880,7 @@ test "qwen3_5 served: a plain 4-bit pack takes --text-lora: a zero B keeps every
     defer zero.deinit(a);
     {
         var p: Pair = undefined;
-        try openPack(&p, false, true, 8, 0x5e08, pack.config(false, true, 8));
+        try openAdapted4(&p, adapter_dir);
         defer p.close();
         try adaptedLogits(&p, &zero);
     }
@@ -881,7 +892,7 @@ test "qwen3_5 served: a plain 4-bit pack takes --text-lora: a zero B keeps every
     defer real.deinit(a);
     {
         var p: Pair = undefined;
-        try openPack(&p, false, true, 8, 0x5e08, pack.config(false, true, 8));
+        try openAdapted4(&p, adapter_dir);
         defer p.close();
         try adaptedLogits(&p, &real);
     }
@@ -890,7 +901,7 @@ test "qwen3_5 served: a plain 4-bit pack takes --text-lora: a zero B keeps every
     defer bound.deinit(a);
     {
         var p: Pair = undefined;
-        try openPack(&p, false, true, 8, 0x5e08, pack.config(false, true, 8));
+        try openAdapted4(&p, adapter_dir);
         defer p.close();
         p.xfm.config.dflash_bound = true;
         try testing.expect(!p.xfm.config.rowExactDecode());
@@ -900,16 +911,19 @@ test "qwen3_5 served: a plain 4-bit pack takes --text-lora: a zero B keeps every
     try testing.expectEqualSlices(f32, real.items, bound.items);
 }
 
-/// The pack in `quant`'s mode (null = bf16), tape `served-5e08` (no oracle step reads it here).
-fn openQuant(p: *Pair, quant: ?fixture.Pack.Quant, json: []const u8) !void {
+/// The pack in `quant`'s mode (null = bf16), tape `served-5e08` (no oracle step reads it here), under the launch's
+/// `--lora` = `adapter` when one is given.
+fn openQuant(p: *Pair, quant: ?fixture.Pack.Quant, json: []const u8, adapter: ?[]const u8) !void {
     var pk = fixture.Pack.init(0x5e08);
     defer pk.deinit();
     pk.quant = quant;
     try pack.writePack(&pk, false, quant != null, 8);
-    try p.open(&qwen3_5.table, &pk, json, try oracle("qwen3_5", "served-5e08"));
+    const o = try oracle("qwen3_5", "served-5e08");
+    if (adapter) |ad| return p.openAdapted(&qwen3_5.table, &pk, json, ad, o);
+    try p.open(&qwen3_5.table, &pk, json, o);
 }
 
-/// Under `--text-lora` on a pack in `quant`'s mode: a zero-B adapter keeps every logit bit for bit, and with a real
+/// Under `--lora` on a pack in `quant`'s mode: a zero-B adapter keeps every logit bit for bit, and with a real
 /// one, layer 0's adapted down projection adds exactly `scale·(x·A)·B` to its bare output, A and B read back from the
 /// file. A delta cast to another array's dtype (an fp-quant pack's `uint8` scales) fails the second check.
 fn expectAdaptedMode(quant: ?fixture.Pack.Quant, json: []const u8) !void {
@@ -922,8 +936,7 @@ fn expectAdaptedMode(quant: ?fixture.Pack.Quant, json: []const u8) !void {
     const adapter_dir = buf[0..try adir.dir.realPath(io, &buf)];
     const adapter_file = try std.fmt.allocPrint(a, "{s}/adapters.safetensors", .{adapter_dir});
     defer a.free(adapter_file);
-    const tl = text_lora.cli();
-    defer tl.* = .{};
+    defer lora.setLaunch("", null, &.{});
 
     var targets: std.ArrayList(LoraTarget) = .empty;
     defer targets.deinit(a);
@@ -934,19 +947,18 @@ fn expectAdaptedMode(quant: ?fixture.Pack.Quant, json: []const u8) !void {
     defer bare.deinit(a);
     {
         var p: Pair = undefined;
-        try openQuant(&p, quant, json);
+        try openQuant(&p, quant, json, null);
         defer p.close();
-        try testing.expect(p.xfm.config.plugin.?.parsed.caps.text_lora);
+        try testing.expect(p.xfm.config.plugin.?.parsed.caps.lora);
         try loraTargets(@ptrCast(@alignCast(p.xfm.plugin.?.model)), &targets, &names);
         try adaptedLogits(&p, &bare);
     }
-    tl.* = .{ .path = adapter_file };
     try writeAdapter(adapter_dir, targets.items, true, 11);
     var zero: std.ArrayList(f32) = .empty;
     defer zero.deinit(a);
     {
         var p: Pair = undefined;
-        try openQuant(&p, quant, json);
+        try openQuant(&p, quant, json, adapter_dir);
         defer p.close();
         try adaptedLogits(&p, &zero);
     }
@@ -954,13 +966,13 @@ fn expectAdaptedMode(quant: ?fixture.Pack.Quant, json: []const u8) !void {
 
     try writeAdapter(adapter_dir, targets.items, false, 11);
     var p: Pair = undefined;
-    try openQuant(&p, quant, json);
+    try openQuant(&p, quant, json, adapter_dir);
     defer p.close();
     const m: *const qwen3_5.Loaded = @ptrCast(@alignCast(p.xfm.plugin.?.model));
     const down = &m.body.dense.layers[0].mlp.down;
-    try testing.expect(down.lora != null);
+    try testing.expect(down.lora_count == 1);
     var plain = down.*;
-    plain.lora = null;
+    plain.lora_count = 0;
     var g = ops.Graph.init(a, s);
     defer g.deinit();
     const down_t = for (targets.items) |t| {
@@ -1005,7 +1017,7 @@ fn copyArr(x: mlx.mlx_array) !mlx.mlx_array {
     return out;
 }
 
-test "qwen3_5 served: --text-lora per quant mode (affine, mxfp4, nvfp4, mxfp8, bf16): zero B keeps every logit, a real delta is scale*(x.A).B" {
+test "qwen3_5 served: --lora per quant mode (affine, mxfp4, nvfp4, mxfp8, bf16): zero B keeps every logit, a real delta is scale*(x.A).B" {
     try expectAdaptedMode(null, pack.config(false, false, 8));
     try expectAdaptedMode(.{ .mode = "affine", .bits = 4, .group = 64 }, pack.config(false, true, 8));
     try expectAdaptedMode(.{ .mode = "mxfp4", .bits = 4, .group = 32 }, pack.configQuant("mxfp4", 4, 32));
@@ -1013,9 +1025,9 @@ test "qwen3_5 served: --text-lora per quant mode (affine, mxfp4, nvfp4, mxfp8, b
     try expectAdaptedMode(.{ .mode = "mxfp8", .bits = 8, .group = 32 }, pack.configQuant("mxfp8", 8, 32));
 }
 
-test "qwen3_5 served: a routed-expert pack does not declare text_lora (the host refuses it before loading), a dense one does" {
+test "qwen3_5 served: a routed-expert pack does not declare lora (the host refuses it before loading)" {
     var p: Pair = undefined;
     try openPack(&p, true, true, 64, 0x5e02, pack.config(true, true, 64));
     defer p.close();
-    try testing.expect(!p.xfm.config.plugin.?.parsed.caps.text_lora);
+    try testing.expect(!p.xfm.config.plugin.?.parsed.caps.lora);
 }

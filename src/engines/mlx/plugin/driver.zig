@@ -44,7 +44,7 @@ const outside_model = @import("../../../sdk/quant/outside_model.zig");
 const group = @import("../ssm/group.zig");
 const entry_mod = @import("../ssm/entry.zig");
 const rounds = @import("../../../sdk/spec/rounds.zig");
-const text_lora = @import("../../../sdk/weights/text_lora.zig");
+const lora_stack = @import("../../../sdk/weights/lora.zig");
 
 const Transformer = transformer_mod.Transformer;
 const ModelConfig = model.ModelConfig;
@@ -1175,7 +1175,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     // An adapted model's delta matmuls pick their kernel by row count, so a verify row no longer reproduces serial
     // decode bit for bit: no row-exact claim, and no lane tiling (`tileLaneWeights`) under projections that read the
     // MLX layout.
-    if (b.parsed.caps.text_lora and text_lora.appliesTo(model_dir)) xfm.config.row_exact_covered = false;
+    if (b.parsed.caps.lora and lora_stack.launchFor(model_dir).any()) xfm.config.row_exact_covered = false;
     const bound = try a.create(Bound);
     bound.* = .{ .table = b.table, .model = m, .drafters = caps.dflash_capture and trunk, .trunk = trunk };
     bind(bound, &b.parsed);

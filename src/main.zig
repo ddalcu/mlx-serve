@@ -166,9 +166,9 @@ fn printUsage(io: std.Io) void {
         \\
         \\Options:
         \\  --model <dir>       Path to MLX model directory
-        \\  --lora <spec>       Apply a PEFT LoRA adapter to the model: a directory
-        \\                      with adapter_config.json, or a safetensors file;
-        \\                      optional trailing :<scale> overrides alpha/r
+        \\  --lora <spec>       Apply a LoRA adapter (PEFT or mlx-lm) to the model: a
+        \\                      directory with adapter_config.json, or a safetensors
+        \\                      file; optional trailing :<scale> overrides its scale
         \\  --lora-module <a>=<spec>[:<scale>]
         \\                      Serve an adapter as its own model named <alias>
         \\                      beside the base (one resident base, repeatable;
@@ -275,11 +275,6 @@ fn printUsage(io: std.Io) void {
         \\  --int8-qk           Run the hd-256 prefill attention of dense Qwen
         \\                        models with int8 Q/K (NAX GPUs, lossy, wins
         \\                        from ~32k tokens).
-        \\  --text-lora <path>  Serve one mlx-lm LoRA adapter (adapters.safetensors, or
-        \\                        its directory; adapter_config.json beside it) unfused
-        \\                        on every request to --model. Dense qwen3_5 packs:
-        \\                        affine, mxfp4/nvfp4/mxfp8, bf16 or Prism. Any other
-        \\                        pack (MoE included) is refused before it loads.
         \\  --lm-head-mxfp8 / --no-lm-head-mxfp8
         \\                      Quantize a dense bf16 lm_head to MXFP8 at load, vLLM's
         \\                        VLLM_MXFP8_LM_HEAD bytes (lossy; half the head's bytes
@@ -1078,14 +1073,6 @@ pub fn main(init: std.process.Init) !void {
             @import("sdk/blocks/dit/w8a8.zig").w8a8State().enabled = false;
         } else if (std.mem.eql(u8, args[i], "--int8-qk")) {
             @import("sdk/blocks/attention/nax_attention.zig").naxCli().int8_qk_cli = true;
-        } else if (std.mem.eql(u8, args[i], "--text-lora") and i + 1 < args.len) {
-            i += 1;
-            if (!std.fs.path.isAbsolute(args[i])) {
-                log.err("--text-lora: expected an absolute path, got '{s}'\n", .{args[i]});
-                std.process.exit(1);
-            }
-            const tl = @import("sdk/weights/text_lora.zig");
-            tl.cli().path = tl.resolveFile(allocator, args[i]) catch std.process.exit(1);
         } else if (std.mem.eql(u8, args[i], "--lm-head-mxfp8")) {
             @import("engines/mlx/transformer.zig").cli().lm_head_mxfp8_cli = true;
         } else if (std.mem.eql(u8, args[i], "--no-lm-head-mxfp8")) {
@@ -1658,13 +1645,6 @@ pub fn main(init: std.process.Init) !void {
     // from the log without having to scroll through the whole launch line in
     // the parent's process listing.
     log.info("[args] model: {s}\n", .{model_dir});
-    if (@import("sdk/weights/text_lora.zig").cli().path) |lp| {
-        if (!@import("sdk/weights/text_lora.zig").setTarget(allocator, model_dir)) {
-            log.err("--text-lora: the adapter's model {s} does not resolve to a directory\n", .{model_dir});
-            std.process.exit(1);
-        }
-        log.info("[text-lora] {s} applies to {s} only; other models load bare\n", .{ lp, model_dir });
-    }
     if (drafter_dir) |dir| {
         log.info("[args] drafter: {s} (block_size={d}{s})\n", .{
             dir,
