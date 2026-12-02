@@ -14,6 +14,7 @@ const BankProgram = abi.AneBankProgram;
 const Plane = abi.AnePlane;
 
 extern fn msv_ane_bridge_available() c_int;
+extern fn msv_ane_abi_check(cls: [*:0]const u8, is_meta: bool, selector: [*:0]const u8, expected: [*:0]const u8) c_int;
 extern fn msv_ane_resident() u32;
 extern fn msv_ane_bridge_surface(bytes: usize) ?*Surface;
 extern fn msv_ane_program_create(name: [*:0]const u8, mil: [*:0]const u8, weights: ?*anyopaque, weight_bytes: usize, instances: u32, hints: ?[*]const u32, err: [*]u8, err_len: usize) ?*Program;
@@ -388,4 +389,18 @@ test "plugin ane: a SwiGLU bank gives the int8 reference, clamped by its limit a
         // The limit binds on these inputs, so the clamped procedure is not the unclamped one.
         if (pl[1] > 0) try testing.expect(clamped_differs);
     }
+}
+
+test "plugin ane: ABI guard accepts live selectors and rejects mismatched or missing selectors cleanly" {
+    if (comptime !builtin.os.tag.isDarwin() or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    if (@import("../mlx/ffi.zig").virtualGpu()) return error.SkipZigTest;
+    try testing.expectEqual(@as(c_int, 1), msv_ane_bridge_available());
+    try testing.expectEqual(@as(c_int, 1), msv_ane_abi_check("_ANEInMemoryModelDescriptor", true, "modelWithMILText:weights:optionsPlist:", "@40@0:8@16@24@32"));
+    try testing.expectEqual(@as(c_int, 1), msv_ane_abi_check("_ANEInMemoryModel", false, "compileWithQoS:options:error:", "B36@0:8I16@20^@28"));
+    try testing.expectEqual(@as(c_int, 1), msv_ane_abi_check("_ANEInMemoryModel", false, "evaluateWithQoS:options:request:error:", "B44@0:8I16@20@28^@36"));
+
+    try testing.expectEqual(@as(c_int, 0), msv_ane_abi_check("_ANEInMemoryModel", false, "compileWithQoS:options:error:", "B36@0:8Q16@20^@28"));
+    try testing.expectEqual(@as(c_int, 0), msv_ane_abi_check("_ANEInMemoryModelDescriptor", true, "modelWithMILText:weights:optionsPlist:", "@16@0:8"));
+    try testing.expectEqual(@as(c_int, 0), msv_ane_abi_check("_ANEInMemoryModel", false, "nonexistentSelector:", "@16@0:8"));
+    try testing.expectEqual(@as(c_int, 0), msv_ane_abi_check("_ANENonexistentClass", true, "hasANE", "B16@0:8"));
 }
