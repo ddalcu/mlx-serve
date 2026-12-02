@@ -101,7 +101,7 @@ const Lever = struct {
         l.tmp = testing.tmpDir(.{});
         var buf: [512]u8 = undefined;
         const dir = buf[0..try l.tmp.dir.realPath(testing.io, &buf)];
-        l.ov = env.override(.MLX_SERVE_INKLING2_PIPELINES_AT_LOAD, (try a.dupeZ(u8, dir)).ptr);
+        l.ov = env.override(.MLX_SERVE_INKLING2_PIPELINES_AT_LOAD, (try a.dupeSentinel(u8, dir, 0)).ptr);
     }
 
     fn close(l: *Lever) void {
