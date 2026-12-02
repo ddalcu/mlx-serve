@@ -153,8 +153,9 @@ fn printUsage(io: std.Io) void {
         \\                      [--rank k --size n] (default 1 of 2; past a pair
         \\                      --device lists the port facing each rank, own `-`)
         \\                      [--model-dir <dir>]... (default ~/.mlx-serve/models)
-        \\  dist-probe          Measure the RDMA link: --rank 0|1 --coordinator
-        \\                      <ip:port> --device <rdma_enX> [--soak N]
+        \\  dist-probe          Measure the RDMA link: --rank R [--size N]
+        \\                      --coordinator <ip:port> --device <rdma_enX>
+        \\                      [--ring] [--soak N | --soak-secs S] [--chain]
         \\  launch <agent>      Configure + launch a coding agent CLI against the
         \\                      local server (claude, pi, omp, opencode, codex,
         \\                      hermes, aider, zcode); starts the MLX-Serve app if the
@@ -586,7 +587,7 @@ fn printUsage(io: std.Io) void {
         \\  --dist-device <rdma_enX>  The RDMA port facing the worker (`ibv_devinfo`)
         \\  --dist-split <n>    Pipeline: layers kept here (default: by free memory)
         \\  --dist-size <n>     Macs in the group, this one included (default 2).
-        \\                        Past 2: DeepSeek-V4.1 with --dist tensor only;
+        \\                        Past 2: --dist pipeline or DeepSeek-V4.1 --dist tensor;
         \\                        --dist-device lists the port facing each rank
         \\                        in rank order, this Mac's own `-` (rank 0), and
         \\                        each worker runs `worker --rank k --size n`

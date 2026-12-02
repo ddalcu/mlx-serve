@@ -130,7 +130,7 @@ pub const Link = struct {
         }
         var path_buf: [128]u8 = undefined;
         const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/mlx-serve-jaccl-{d}.json", .{std.c.getpid()}, 0);
-        var json_buf: [1024]u8 = undefined;
+        var json_buf: [2048]u8 = undefined;
         const json = deviceMatrixJson(cfg, &json_buf) catch |err| {
             log.err("[dist] the device needs one RDMA port per rank in rank order, this rank's own `-` ({d} ranks, rank {d}): got \"{s}\"\n", .{ cfg.size, cfg.rank, cfg.device });
             return err;
@@ -216,6 +216,16 @@ pub const Link = struct {
             b.* = .{};
         };
         _ = mlx.mlx_distributed_group_free(self.group);
+    }
+
+    /// Next rank clockwise around the N-rank ring (`1 - rank` for a pair).
+    pub fn nextRank(self: *const Link) u32 {
+        return ringNext(self.rank, self.size);
+    }
+
+    /// Previous rank counter-clockwise around the N-rank ring (`1 - rank` for a pair).
+    pub fn prevRank(self: *const Link) u32 {
+        return ringPrev(self.rank, self.size);
     }
 
     // The collectives have CPU kernels only, so every op runs on this thread's CPU stream
@@ -530,13 +540,38 @@ const WireOps = struct {
     }
 };
 
-/// A control message to the other rank of a two-Mac group (the rows and pipeline wires pair two Macs only).
-pub fn sendOp(link: *const Link, m: Msg) !void {
-    return sendMsg(link, m, 1 - link.rank);
+/// Next rank clockwise in an N-rank ring (`(rank + 1) % size`; equals `1 - rank` for a pair).
+pub fn ringNext(rank: u32, size: u32) u32 {
+    return (rank + 1) % size;
 }
 
+/// Previous rank counter-clockwise in an N-rank ring (`(rank + size - 1) % size`; equals `1 - rank` for a pair).
+pub fn ringPrev(rank: u32, size: u32) u32 {
+    return (rank + size - 1) % size;
+}
+
+/// Bell slot on `rank` to ring before sending a control message to `dst` (null: no TCP bell on that edge).
+/// Rank 0 holds one bell per worker `1..size-1`; workers hold only `bells[0]` to rank 0.
+pub fn sendBellSlot(rank: u32, dst: u32, size: u32) ?u32 {
+    if (size < 2 or size > max_ranks or rank >= size or dst >= size or rank == dst) return null;
+    return if (rank == 0) dst else null;
+}
+
+/// Bell slot on `rank` to wait on before receiving a control message from `src` (null: no TCP bell on that edge).
+/// Only messages from rank 0 ring a worker's bell; worker-to-worker ring hops carry no direct TCP bell.
+pub fn recvBellSlot(rank: u32, src: u32, size: u32) ?u32 {
+    if (size < 2 or size > max_ranks or rank >= size or src >= size or rank == src) return null;
+    return if (rank != 0 and src == 0) 0 else null;
+}
+
+/// A control message to the next rank in the ring (`1 - rank` in a pair).
+pub fn sendOp(link: *const Link, m: Msg) !void {
+    return sendMsg(link, m, link.nextRank());
+}
+
+/// A control message from the previous rank in the ring (`1 - rank` in a pair).
 pub fn recvOp(link: *const Link) !Msg {
-    return recvMsg(link, 1 - link.rank);
+    return recvMsg(link, link.prevRank());
 }
 
 /// `x` sent and complete before this returns.
@@ -551,9 +586,9 @@ pub fn recvNow(link: *const Link, shape: []const c_int, dtype: mlx.mlx_dtype, sr
 }
 
 fn sendMsg(link: *const Link, m: Msg, dst: u32) !void {
-    if (link.rank == 0) {
+    if (sendBellSlot(link.rank, dst, link.size)) |slot| {
         cluster().tp_live = null;
-        try link.bells[dst].ring();
+        try link.bells[slot].ring();
     }
     const shape = [_]c_int{8};
     const a = mlx.mlx_array_new_data(&m, &shape, 1, .int32);
@@ -564,7 +599,9 @@ fn sendMsg(link: *const Link, m: Msg, dst: u32) !void {
 }
 
 fn recvMsg(link: *const Link, src: u32) !Msg {
-    if (link.rank != 0 and try link.bells[0].wait() == Bell.pipe_byte) return .{ OP_DSV41_TP_PIPE, 0, 0, 0, 0, 0, 0, 0 };
+    if (recvBellSlot(link.rank, src, link.size)) |slot| {
+        if (try link.bells[slot].wait() == Bell.pipe_byte) return .{ OP_DSV41_TP_PIPE, 0, 0, 0, 0, 0, 0, 0 };
+    }
     const r = try link.recv(&.{8}, .int32, src);
     defer _ = mlx.mlx_array_free(r);
     try evalOne(r);
@@ -622,17 +659,31 @@ const Plan = struct {
     fn matches(p: Plan, cfg: *const model_mod.ModelConfig) bool {
         return cfg.num_hidden_layers == p.span.total and cfg.hidden_size == p.hidden and cfg.num_experts == p.experts;
     }
+    fn sendOne(p: Plan, link: *const Link, dst: u32, name: []const u8, id: u64) !void {
+        try sendMsg(link, p.msg(name.len), dst);
+        try sendBytes(link, name, dst);
+        try sendMsg(link, .{ MAGIC, @bitCast(@as(u32, @truncate(id))), @bitCast(@as(u32, @truncate(id >> 32))), @intFromBool(p.stages), p.sum, @intFromBool(p.head8), 0, 0 }, dst);
+    }
+
     /// Sends the plan for `model_dir` to every worker, each its whole plan before the next; returns that copy's
     /// `modelIdentity`. A worker takes its part from its own rank.
     fn send(p: Plan, link: *const Link, model_dir: []const u8) !u64 {
         const g = cluster().group.?;
         const id = try modelIdentity(g.io, g.allocator, model_dir);
         const name = std.fs.path.basename(model_dir);
+        for (1..link.size) |k| try p.sendOne(link, @intCast(k), name, id);
+        return id;
+    }
+
+    /// Sends each pipeline worker `1..size` its own contiguous `LayerSpan` from `spans`.
+    fn sendPipeline(p: Plan, link: *const Link, model_dir: []const u8, spans: []const LayerSpan) !u64 {
+        const g = cluster().group.?;
+        const id = try modelIdentity(g.io, g.allocator, model_dir);
+        const name = std.fs.path.basename(model_dir);
         for (1..link.size) |k| {
-            const dst: u32 = @intCast(k);
-            try sendMsg(link, p.msg(name.len), dst);
-            try sendBytes(link, name, dst);
-            try sendMsg(link, .{ MAGIC, @bitCast(@as(u32, @truncate(id))), @bitCast(@as(u32, @truncate(id >> 32))), @intFromBool(p.stages), p.sum, @intFromBool(p.head8), 0, 0 }, dst);
+            var kp = p;
+            kp.span = spans[k];
+            try kp.sendOne(link, @intCast(k), name, id);
         }
         return id;
     }
@@ -670,6 +721,86 @@ pub fn chooseSplit(layers: u32, interval: u32, avail0: u64, avail1: u64) u32 {
     return std.math.clamp(raw, 1, layers / g - 1) * g;
 }
 
+/// Whether `layers` can split into `size` non-empty contiguous spans with interior seams on `@max(interval, 1)`.
+pub fn pipelineCanSplit(layers: u32, interval: u32, size: u32) bool {
+    if (size < 2 or size > max_ranks or layers == 0) return false;
+    const g = @max(interval, 1);
+    const n_groups = (layers + g - 1) / g;
+    return n_groups >= size;
+}
+
+/// Distributes `total_units` (`>= avail.len`) proportionally to `avail`, giving every rank at least 1 unit.
+fn allocateUnits(total_units: u32, avail: []const u64, out: []u32) void {
+    const m = avail.len;
+    var sum_w: f64 = 0;
+    for (avail) |w| sum_w += @floatFromInt(w);
+    var ideal: [max_ranks]f64 = undefined;
+    var cur: u32 = 0;
+    for (avail, 0..) |w, r| {
+        ideal[r] = if (sum_w > 0)
+            @as(f64, @floatFromInt(total_units)) * (@as(f64, @floatFromInt(w)) / sum_w)
+        else
+            @as(f64, @floatFromInt(total_units)) / @as(f64, @floatFromInt(m));
+        const floored: u32 = @intFromFloat(@floor(ideal[r]));
+        out[r] = @max(@as(u32, 1), floored);
+        cur += out[r];
+    }
+    while (cur < total_units) : (cur += 1) {
+        var best: usize = 0;
+        var best_rem: f64 = -std.math.inf(f64);
+        for (0..m) |r| {
+            const rem = ideal[r] - @as(f64, @floatFromInt(out[r]));
+            if (rem > best_rem) {
+                best_rem = rem;
+                best = r;
+            }
+        }
+        out[best] += 1;
+    }
+    while (cur > total_units) : (cur -= 1) {
+        var best: usize = 0;
+        var best_over: f64 = -std.math.inf(f64);
+        for (0..m) |r| {
+            if (out[r] <= 1) continue;
+            const over = @as(f64, @floatFromInt(out[r])) - ideal[r];
+            if (over > best_over) {
+                best_over = over;
+                best = r;
+            }
+        }
+        out[best] -= 1;
+    }
+}
+
+/// Contiguous memory-proportional layer spans across `avail.len` ranks (`2..max_ranks`),
+/// covering `0..layers` with every span non-empty and interior cuts on `@max(interval, 1)`.
+/// When `first_cut` is set (`--dist-split`), rank 0 holds `[0, first_cut)` and ranks `1..` split the rest.
+pub fn chooseSplits(layers: u32, interval: u32, avail: []const u64, first_cut: ?u32, out: *[max_ranks]LayerSpan) ![]const LayerSpan {
+    if (avail.len < 2 or avail.len > max_ranks) return error.InvalidArgs;
+    const size: u32 = @intCast(avail.len);
+    if (!pipelineCanSplit(layers, interval, size)) return error.DistSplitOffInterval;
+    const g = @max(interval, 1);
+    const n_groups = (layers + g - 1) / g;
+    var units: [max_ranks]u32 = @splat(0);
+    if (first_cut) |k| {
+        if (k == 0 or k >= layers or (interval != 0 and k % interval != 0)) return error.DistSplitOffInterval;
+        const g0 = k / g;
+        if (g0 >= n_groups or n_groups - g0 < size - 1) return error.DistSplitOffInterval;
+        units[0] = g0;
+        allocateUnits(n_groups - g0, avail[1..], units[1..size]);
+    } else {
+        allocateUnits(n_groups, avail, units[0..size]);
+    }
+    var cur: u32 = 0;
+    for (0..size) |r| {
+        const next = if (r + 1 == size) layers else @min(cur +| units[r] *| g, layers);
+        if (next <= cur) return error.DistSplitOffInterval;
+        out[r] = .{ .start = cur, .end = next, .total = layers };
+        cur = next;
+    }
+    return out[0..size];
+}
+
 /// One worker as rank 0 knows it: its hello, its host name and what its load left resident (its READY message).
 const Remote = struct {
     hello: Hello = .{ .avail_mib = 0, .total_mib = 0 },
@@ -694,6 +825,8 @@ pub const Peer = struct {
     remotes: [max_ranks]Remote = @splat(.{}),
     /// Set by the first load of `model` (`planFor`), reused by every reload.
     span: LayerSpan = .{ .start = 0, .end = 0, .total = 0 },
+    /// Per-rank pipeline spans (`0..link.size`), set alongside `span` for N-rank pipeline groups.
+    spans: [max_ranks]LayerSpan = @splat(.{ .start = 0, .end = 0, .total = 0 }),
     shard: ?Shard = null,
     planned: bool = false,
     /// The `modelIdentity` of the copy the plan was made for.
@@ -723,8 +856,9 @@ pub const Peer = struct {
         return self.worker().name();
     }
 
-    /// Hands the stream to the worker and returns its output stream. Lazy: the sends are
-    /// queued (async) ahead of the receive so the comm stream runs them in that order.
+    /// Hands the stream around the pipeline ring (`0 -> 1 -> ... -> size-1 -> 0`) and returns the
+    /// final output stream. Every worker's TCP bell rings before its RDMA hop; rank 1's header + tensor
+    /// are chained async ahead of rank 0's receive from the last rank (`prevRank`).
     pub fn hop(self: *Peer, h: mlx.mlx_array, offset: usize) !mlx.mlx_array {
         if (!self.ready) try self.awaitReady();
         const sh = mlx.getShape(h);
@@ -733,39 +867,45 @@ pub const Peer = struct {
             log.err("[dist] forward at {d} but the worker holds {d} tokens: its caches cannot follow this reuse\n", .{ offset, self.peer_pos });
             return error.DistPeerDiverged;
         }
-        try self.sendOrdered(.{ OP_FORWARD, sh[0], sh[1], @intCast(offset & 0x7fffffff), @intCast(offset >> 31), sh[2], @backingInt(mlx.mlx_array_dtype(h)), 0 }, &.{h});
+        const hdr: Msg = .{ OP_FORWARD, sh[0], sh[1], @intCast(offset & 0x7fffffff), @intCast(offset >> 31), sh[2], @backingInt(mlx.mlx_array_dtype(h)), 0 };
+        // Wake ranks 2..size-1 first so each posts its RDMA recv from `rank - 1` before rank 1's hop arrives.
+        for (2..self.link.size) |k| try sendMsg(&self.link, hdr, @intCast(k));
+        try self.sendOrdered(self.link.nextRank(), hdr, &.{h});
         self.peer_pos = offset + @as(usize, @intCast(sh[1]));
         self.exchanges += 1;
-        return queuedRecv(&self.link, sh, mlx.mlx_array_dtype(h), 1);
+        return self.recvLike(h);
     }
 
-    /// Tensor mode: one MoE layer's input and router logits to the worker.
+    /// Tensor mode: one MoE layer's input and router logits to the next rank (`1` in a pair).
     pub fn sendMoe(self: *Peer, x: mlx.mlx_array, logits: mlx.mlx_array, layer: u32) !void {
         if (!self.ready) try self.awaitReady();
         const xs = mlx.getShape(x);
         const ls = mlx.getShape(logits);
         self.exchanges += 1;
-        try self.sendOrdered(.{ OP_MOE, xs[0], xs[1], xs[2], ls[ls.len - 1], @backingInt(mlx.mlx_array_dtype(x)), @intCast(layer), @backingInt(mlx.mlx_array_dtype(logits)) }, &.{ x, logits });
+        try self.sendOrdered(self.link.nextRank(), .{ OP_MOE, xs[0], xs[1], xs[2], ls[ls.len - 1], @backingInt(mlx.mlx_array_dtype(x)), @intCast(layer), @backingInt(mlx.mlx_array_dtype(logits)) }, &.{ x, logits });
     }
 
-    /// The worker's partial for the layer input `x`: its shape and dtype.
+    /// Receives a tensor shaped like `x` from the previous rank in the ring (`1` in a pair, `size - 1` on rank 0).
     pub fn recvLike(self: *Peer, x: mlx.mlx_array) !mlx.mlx_array {
-        return queuedRecv(&self.link, mlx.getShape(x), mlx.mlx_array_dtype(x), 1);
+        return queuedRecv(&self.link, mlx.getShape(x), mlx.mlx_array_dtype(x), self.link.prevRank());
     }
 
     /// Header, then each payload, chained so the comm stream runs them in order, and
     /// queued now (async) so a receive built after them cannot overtake them.
-    fn sendOrdered(self: *Peer, hdr_host: Msg, payload: []const mlx.mlx_array) !void {
+    fn sendOrdered(self: *Peer, dst: u32, hdr_host: Msg, payload: []const mlx.mlx_array) !void {
         const shape = [_]c_int{8};
         const hdr = mlx.mlx_array_new_data(&hdr_host, &shape, 1, .int32);
         defer _ = mlx.mlx_array_free(hdr);
-        try self.link.bells[1].ring();
-        var last = try self.link.send(hdr, 1);
+        if (sendBellSlot(self.link.rank, dst, self.link.size)) |slot| {
+            cluster().tp_live = null;
+            try self.link.bells[slot].ring();
+        }
+        var last = try self.link.send(hdr, dst);
         defer _ = mlx.mlx_array_free(last);
         for (payload) |p| {
             const ordered = try dependsOn(p, last);
             defer _ = mlx.mlx_array_free(ordered);
-            const sent = try self.link.send(ordered, 1);
+            const sent = try self.link.send(ordered, dst);
             _ = mlx.mlx_array_free(last);
             last = sent;
         }
@@ -800,9 +940,11 @@ pub const Peer = struct {
             self.remotes[k].resident_mib = @intCast(@max(m[2], 0));
             switch (self.mode) {
                 .pipeline => if (self.remote) |r|
-                    log.info("[dist] worker ready: layers {d}..{d} resident, {d} MiB\n", .{ r.start, r.end, m[2] })
+                    log.info("[dist] worker rank {d} ready: layers {d}..{d} resident, {d} MiB\n", .{ k, r.start, r.end, m[2] })
+                else if (self.spans[k].total > 0)
+                    log.info("[dist] worker rank {d} ready: layers {d}..{d} resident, {d} MiB\n", .{ k, self.spans[k].start, self.spans[k].end, m[2] })
                 else
-                    log.info("[dist] worker ready: layers {d}..{d} resident, {d} MiB\n", .{ self.span.end, self.span.total, m[2] }),
+                    log.info("[dist] worker rank {d} ready: layers {d}..{d} resident, {d} MiB\n", .{ k, self.span.end, self.span.total, m[2] }),
                 .tensor => log.info("[dist] worker rank {d} ready: its 1/{d} of every expert and head resident, {d} MiB\n", .{ k, self.link.size, m[2] }),
                 .rows => {
                     self.worker_calib_us = @intCast(m[3]);
@@ -1034,6 +1176,7 @@ pub fn release() void {
     p.ready = false;
     p.remote = null;
     p.shard = null;
+    p.spans = @splat(.{ .start = 0, .end = 0, .total = 0 });
     p.peer_pos = 0;
     const released = releaseEach(p.link.size, LinkRelease{ .link = &p.link });
     log.info("[dist] {s} unloaded: {d} of {d} workers released their part\n", .{ std.fs.path.basename(p.model), released, p.link.size - 1 });
@@ -1087,15 +1230,19 @@ pub fn planFor(model_dir: []const u8, config: *const model_mod.ModelConfig) !?Pa
     return if (p.shard) |sh| .{ .shard = sh } else .{ .span = p.span };
 }
 
-/// What this Mac holds of `whole` resident bytes of `model_dir` when its pair serves it: its run
-/// of layers, chosen as the plan chooses it (or the plan itself once made); `whole` otherwise.
+/// What this Mac holds of `whole` resident bytes of `model_dir` when its group serves it: its run
+/// of layers (or tensor share), chosen as the plan chooses it (or the plan itself once made); `whole` otherwise.
 pub fn hostShare(model_dir: []const u8, config: *const model_mod.ModelConfig, whole: u64) u64 {
     if (!holds(model_dir)) return whole;
     const g = cluster().group.?;
     const n: u64 = config.num_hidden_layers;
     if (n == 0) return whole;
     if (peer()) |p| if (p.planned) return if (p.mode == .tensor) tensorShare(whole, g.size) else whole * p.span.len() / n;
-    return shareFor(g, config, whole, status.getAvailableMemBytes() >> 20, cluster().free_mib[1].load(.acquire));
+    if (g.size < 2 or g.size > max_ranks) return whole;
+    var avail: [max_ranks]u64 = @splat(0);
+    avail[0] = status.getAvailableMemBytes() >> 20;
+    for (1..g.size) |r| avail[r] = cluster().free_mib[r].load(.acquire);
+    return shareForRanks(g, config, whole, avail[0..g.size]);
 }
 
 /// A tensor rank's bill: its 1/`size` of `whole`, plus a tenth of `whole` for the tensors every rank keeps unsplit.
@@ -1104,20 +1251,55 @@ fn tensorShare(whole: u64, size: u32) u64 {
     return whole / size + unsplit;
 }
 
-fn shareFor(g: Group, config: *const model_mod.ModelConfig, whole: u64, mine: u64, theirs: u64) u64 {
+/// Rank 0's byte share of `whole` across `avail` (`2..max_ranks`, free MiB per rank), or an error
+/// if the group cannot serve `config` in `mode` or any worker lacks free memory for its share.
+fn groupShare(mode: Mode, config: *const model_mod.ModelConfig, whole: u64, avail: []const u64, first_cut: ?u32) !u64 {
+    if (avail.len < 2 or avail.len > max_ranks) return error.InvalidArgs;
+    const size: u32 = @intCast(avail.len);
+    try groupFits(mode, config, size);
+    for (avail[1..]) |m| if (m == 0) return error.InsufficientMemory;
     const n: u64 = config.num_hidden_layers;
-    if (theirs == 0) return whole;
-    if (config.isDsv41()) {
-        if (g.mode == .tensor) return tensorShare(whole, g.size);
-        const r = dsv41_mod.pairRange(config, mine, theirs) orelse return whole;
-        return whole * (n - (r[1] - r[0])) / n;
+    switch (mode) {
+        .tensor => {
+            if (!config.isDsv41() and !config.isQwen4()) return error.DistArchUnsupported;
+            const share = tensorShare(whole, size);
+            for (avail[1..]) |m| if (m *| (1 << 20) < share) return error.InsufficientMemory;
+            return share;
+        },
+        .rows => {
+            for (avail[1..]) |m| if (m *| (1 << 20) < whole) return error.InsufficientMemory;
+            return whole;
+        },
+        .pipeline => {
+            if (n == 0) return error.DistSplitOffInterval;
+            if (config.isDsv41()) {
+                const r = dsv41_mod.pairRange(config, avail[0], avail[1]) orelse return error.DistSplitOffInterval;
+                const w_layers: u64 = r[1] - r[0];
+                const worker_need: u64 = @intCast(@as(u128, whole) * w_layers / n);
+                if (avail[1] *| (1 << 20) < worker_need) return error.InsufficientMemory;
+                return @intCast(@as(u128, whole) * (n - w_layers) / n);
+            }
+            var spans_buf: [max_ranks]LayerSpan = undefined;
+            const spans = try chooseSplits(@intCast(n), config.full_attention_interval, avail, first_cut, &spans_buf);
+            for (spans[1..], avail[1..]) |sp, m| {
+                const worker_need: u64 = @intCast(@as(u128, whole) * sp.len() / n);
+                if (m *| (1 << 20) < worker_need) return error.InsufficientMemory;
+            }
+            return @intCast(@as(u128, whole) * spans[0].len() / n);
+        },
     }
-    if (!config.isQwen4()) return whole;
-    return switch (g.mode) {
-        .tensor => tensorShare(whole, g.size),
-        .rows => whole,
-        .pipeline => whole * (g.split orelse chooseSplit(@intCast(n), config.full_attention_interval, mine, theirs)) / n,
-    };
+}
+
+fn shareForRanks(g: Group, config: *const model_mod.ModelConfig, whole: u64, avail: []const u64) u64 {
+    if (avail.len != g.size) return whole;
+    return groupShare(g.mode, config, whole, avail, g.split) catch whole;
+}
+
+fn shareFor(g: Group, config: *const model_mod.ModelConfig, whole: u64, mine: u64, theirs: u64) u64 {
+    if (g.size < 2 or g.size > max_ranks) return whole;
+    var avail: [max_ranks]u64 = @splat(theirs);
+    avail[0] = mine;
+    return shareForRanks(g, config, whole, avail[0..g.size]);
 }
 
 /// Whether a Thunderbolt pair holds `model_dir`: the worker joined, so no other load unloads it
@@ -1223,17 +1405,39 @@ fn checkJoined(g: Group) !void {
     return error.DistWorkerNotJoined;
 }
 
-/// Whether `size` Macs can serve `config` in `mode`: past a pair only DeepSeek-V4.1's tensor split (every other wire
-/// talks to rank 1 alone), and a tensor split only of the dimensions `size` divides. Checked before the plan goes out.
+/// Whether `size` Macs can serve `config` in `mode`: `size` in `2..max_ranks`, rows pair-only,
+/// tensor past a pair for DeepSeek-V4.1 only (dividing heads/groups/experts evenly), and pipeline
+/// for `2..max_ranks` (DeepSeek-V4.1 pipeline stays pair-only) with enough layers for every rank.
 fn groupFits(mode: Mode, config: *const model_mod.ModelConfig, size: u32) !void {
-    if (size > 2 and !(mode == .tensor and config.isDsv41())) {
-        log.err("[dist] {d} Macs serve only DeepSeek-V4.1 with --dist tensor; {s} with --dist {s} pairs two\n", .{ size, config.model_type, @tagName(mode) });
-        return error.DistNeedsPair;
+    if (size < 2 or size > max_ranks) {
+        log.err("[dist] --dist-size takes 2..{d} Macs, got {d}\n", .{ max_ranks, size });
+        return error.InvalidArgs;
     }
-    if (mode != .tensor) return;
-    if (config.shardUneven(size)) |dim| {
-        log.err("[dist] {d} Macs cannot split {s} of {s} evenly\n", .{ size, dim, config.model_type });
-        return error.DistShardUneven;
+    switch (mode) {
+        .rows => if (size > 2) {
+            log.err("[dist] {d} Macs cannot run --dist rows: it pairs two Macs\n", .{size});
+            return error.DistNeedsPair;
+        },
+        .tensor => {
+            if (size > 2 and !config.isDsv41()) {
+                log.err("[dist] {d} Macs with --dist tensor serve only DeepSeek-V4.1; {s} pairs two\n", .{ size, config.model_type });
+                return error.DistNeedsPair;
+            }
+            if (config.shardUneven(size)) |dim| {
+                log.err("[dist] {d} Macs cannot split {s} of {s} evenly\n", .{ size, dim, config.model_type });
+                return error.DistShardUneven;
+            }
+        },
+        .pipeline => {
+            if (size > 2 and config.isDsv41()) {
+                log.err("[dist] {d} Macs with --dist pipeline: DeepSeek-V4.1 pairs two (use --dist tensor for {d})\n", .{ size, size });
+                return error.DistNeedsPair;
+            }
+            if (!pipelineCanSplit(config.num_hidden_layers, config.full_attention_interval, size)) {
+                log.err("[dist] {d} Macs cannot split {d} layers of {s} (interval {d}) into non-empty spans\n", .{ size, config.num_hidden_layers, config.model_type, config.full_attention_interval });
+                return error.DistSplitOffInterval;
+            }
+        },
     }
 }
 
@@ -1245,7 +1449,7 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
         return error.DistArchUnsupported;
     }
     const n = config.num_hidden_layers;
-    var pl: Plan = .{ .mode = self.mode, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts) };
+    const pl: Plan = .{ .mode = self.mode, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts) };
     switch (self.mode) {
         .tensor => {
             if (config.num_experts == 0) return error.DistTensorNeedsMoe;
@@ -1254,12 +1458,27 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
         },
         .rows => return error.DistArchUnsupported,
         .pipeline => {
-            const mine: u64 = status.getAvailableMemBytes() >> 20;
-            const k = self.split orelse chooseSplit(n, config.full_attention_interval, mine, @intCast(self.worker().hello.avail_mib));
-            if (k == 0 or k >= n or (config.full_attention_interval != 0 and k % config.full_attention_interval != 0)) return error.DistSplitOffInterval;
-            self.span = .{ .start = 0, .end = k, .total = n };
-            pl.span = .{ .start = k, .end = n, .total = n };
-            log.info("[dist] pipeline: layers 0..{d} of {s} here ({d} MiB free), {d}..{d} on the worker ({d} MiB free of {d})\n", .{ k, std.fs.path.basename(self.model), mine, k, n, self.worker().hello.avail_mib, self.worker().hello.total_mib });
+            var avail: [max_ranks]u64 = @splat(0);
+            avail[0] = status.getAvailableMemBytes() >> 20;
+            for (1..self.link.size) |r| {
+                if (self.remotes[r].hello.avail_mib <= 0) {
+                    log.err("[dist] worker rank {d} reported {d} MiB free memory\n", .{ r, self.remotes[r].hello.avail_mib });
+                    return error.InsufficientMemory;
+                }
+                avail[r] = @intCast(self.remotes[r].hello.avail_mib);
+            }
+            const spans = try chooseSplits(n, config.full_attention_interval, avail[0..self.link.size], self.split, &self.spans);
+            self.span = spans[0];
+            for (0..self.link.size) |r| {
+                if (r == 0) {
+                    log.info("[dist] pipeline: rank 0 layers {d}..{d} of {s} here ({d} MiB free)\n", .{ spans[0].start, spans[0].end, std.fs.path.basename(self.model), avail[0] });
+                } else {
+                    log.info("[dist] pipeline: rank {d} layers {d}..{d} of {s} ({d} MiB free of {d})\n", .{ r, spans[r].start, spans[r].end, std.fs.path.basename(self.model), self.remotes[r].hello.avail_mib, self.remotes[r].hello.total_mib });
+                }
+            }
+            self.plan_id = try pl.sendPipeline(&self.link, model_dir, spans);
+            self.planned = true;
+            return;
         },
     }
     self.plan_id = try pl.send(&self.link, model_dir);
@@ -1547,11 +1766,11 @@ fn dsv41Exchange(x: mlx.mlx_array, pre: mlx.mlx_array, p0: usize, snap: bool, ve
     const xs = mlx.getShape(x);
     const t0 = io_util.nowUsMonotonic(cluster().group.?.io);
     defer noteRoundTrip(io_util.nowUsMonotonic(cluster().group.?.io) - t0);
-    try self.sendOrdered(.{ OP_DSV41, xs[0], @intCast(p0 & 0x7fffffff), @intCast(p0 >> 31), @as(i32, @intFromBool(snap)) | @as(i32, @intFromBool(verify)) << 1, xs[1], @backingInt(mlx.mlx_array_dtype(x)), @backingInt(mlx.mlx_array_dtype(pre)) }, &.{ x, pre });
+    try self.sendOrdered(self.link.nextRank(), .{ OP_DSV41, xs[0], @intCast(p0 & 0x7fffffff), @intCast(p0 >> 31), @as(i32, @intFromBool(snap)) | @as(i32, @intFromBool(verify)) << 1, xs[1], @backingInt(mlx.mlx_array_dtype(x)), @backingInt(mlx.mlx_array_dtype(pre)) }, &.{ x, pre });
     self.exchanges += 1;
-    const xo = try queuedRecv(&self.link, xs, mlx.mlx_array_dtype(x), 1);
+    const xo = try queuedRecv(&self.link, xs, mlx.mlx_array_dtype(x), self.link.prevRank());
     errdefer _ = mlx.mlx_array_free(xo);
-    return .{ xo, try queuedRecv(&self.link, mlx.getShape(pre), mlx.mlx_array_dtype(pre), 1) };
+    return .{ xo, try queuedRecv(&self.link, mlx.getShape(pre), mlx.mlx_array_dtype(pre), self.link.prevRank()) };
 }
 
 /// Every 64 round trips: what one took, and how much of it the worker computed (the rest is the
@@ -1774,17 +1993,17 @@ fn defaultJoinTimeout(size: u32) u32 {
     return if (size > 2) 600 else 0;
 }
 
-/// The host's flags, refused at startup rather than on the link's thread: the size, the mode past a pair, the device list.
+/// The host's flags, refused at startup rather than on the link's thread: size, rank, mode past a pair, device list.
 fn checkHost(cfg: Config, mode: Mode) !void {
-    if (cfg.size < 2 or cfg.size > max_ranks) {
-        log.err("[dist] --dist-size takes 2..{d} Macs, got {d}\n", .{ max_ranks, cfg.size });
+    if (cfg.size < 2 or cfg.size > max_ranks or cfg.rank >= cfg.size) {
+        log.err("[dist] --dist-size takes 2..{d} Macs and rank < size, got rank {d} of {d}\n", .{ max_ranks, cfg.rank, cfg.size });
         return error.InvalidArgs;
     }
-    if (cfg.size > 2 and mode != .tensor) {
-        log.err("[dist] --dist-size {d} needs --dist tensor (DeepSeek-V4.1): --dist {s} pairs two Macs\n", .{ cfg.size, @tagName(mode) });
+    if (cfg.size > 2 and mode == .rows) {
+        log.err("[dist] --dist-size {d} needs --dist pipeline or tensor: --dist rows pairs two Macs\n", .{cfg.size});
         return error.DistNeedsPair;
     }
-    var buf: [1024]u8 = undefined;
+    var buf: [2048]u8 = undefined;
     _ = deviceMatrixJson(cfg, &buf) catch |err| {
         log.err("[dist] --dist-device needs the port facing each of the {d} ranks in rank order, this Mac's own `-`: got \"{s}\"\n", .{ cfg.size, cfg.device });
         return err;
@@ -2111,11 +2330,11 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
                     return error.DistPeerDiverged;
                 }
                 const shape = [_]c_int{ m[1], m[2], m[5] };
-                const h = try queuedRecv(link, &shape, @fromBackingInt(@intCast(m[6])), 0);
+                const h = try queuedRecv(link, &shape, @fromBackingInt(@intCast(m[6])), link.prevRank());
                 defer _ = mlx.mlx_array_free(h);
                 const raw = try t.forwardQwen4Stream(&ctx, h);
                 defer _ = mlx.mlx_array_free(raw);
-                // Rank 0 receives exactly the bytes it sent: JACCL sizes its buffers from the byte count.
+                // The next rank receives the exact byte count sent: JACCL sizes its buffers from the byte count.
                 if (!std.mem.eql(c_int, mlx.getShape(raw), mlx.getShape(h))) return error.DistBadMessage;
                 var out = raw;
                 if (mlx.mlx_array_dtype(raw) != mlx.mlx_array_dtype(h)) {
@@ -2125,11 +2344,11 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
                 defer if (out.ctx != raw.ctx) {
                     _ = mlx.mlx_array_free(out);
                 };
-                const sent = try link.send(out, 0);
+                const sent = try link.send(out, link.nextRank());
                 defer _ = mlx.mlx_array_free(sent);
                 try evalOne(sent);
                 forwards += 1;
-                if (m[1] * m[2] > 1 or forwards % 256 == 0) log.info("[dist] worker: forward {d}: {d}x{d} rows, now at {d} tokens\n", .{ forwards, m[1], m[2], xfm.off });
+                if (m[1] * m[2] > 1 or forwards % 256 == 0) log.info("[dist] worker rank {d}: forward {d}: {d}x{d} rows, now at {d} tokens\n", .{ link.rank, forwards, m[1], m[2], xfm.off });
             },
             OP_MOE => {
                 const x = try queuedRecv(link, &.{ m[1], m[2], m[3] }, @fromBackingInt(@intCast(m[5])), 0);
@@ -2270,39 +2489,229 @@ fn chainProbe(io: std.Io, link: *const Link, s: mlx.mlx_stream) !void {
     }
 }
 
-/// `mlx-serve dist-probe --rank R --coordinator IP:PORT --device rdma_enX`:
-/// joins the group and measures round trips at the sizes inference moves
-/// (one decode row of a hyper-connection stream, a prefill chunk) and all_sum.
-pub fn cmdProbe(io: std.Io, args: []const []const u8) !void {
-    // `--soak N`: N header + one-row-stream round trips, the shape of a pipeline decode hop.
+/// Hidden dimension timed by `dist-probe --ring` (bf16 activation rows matching pipeline seams).
+pub const ring_hidden: c_int = 5120;
+
+/// One shape timed in `dist-probe --ring` (`[1, rows, hidden]` bfloat16 around `r -> (r + 1) % N`).
+pub const RingStep = struct {
+    rows: c_int,
+    hidden: c_int = ring_hidden,
+    iters: u32,
+
+    pub fn bytes(self: RingStep) u64 {
+        return @as(u64, @intCast(self.rows)) * @as(u64, @intCast(self.hidden)) * 2;
+    }
+};
+
+/// Decode through full prefill chunk hidden shapes timed by `dist-probe --ring` (10 KiB .. 40 MiB bf16).
+pub const ring_steps = [_]RingStep{
+    .{ .rows = 1, .iters = 200 },
+    .{ .rows = 8, .iters = 200 },
+    .{ .rows = 64, .iters = 200 },
+    .{ .rows = 512, .iters = 50 },
+    .{ .rows = 2048, .iters = 20 },
+    .{ .rows = 4096, .iters = 20 },
+};
+
+pub const ProbeMode = enum {
+    standard,
+    chain,
+    pair_soak,
+    ring,
+    ring_soak,
+};
+
+pub const ProbePlan = struct {
+    cfg: Config,
+    mode: ProbeMode,
+    soak_iters: u64 = 0,
+    soak_secs: u64 = 0,
+    next: u32,
+    prev: u32,
+    steps: []const RingStep = &.{},
+};
+
+/// Parses `dist-probe` CLI flags into an execution plan without opening RDMA.
+pub fn parseProbeArgs(args: []const []const u8) !ProbePlan {
     var soak: u64 = 0;
+    var soak_secs: u64 = 0;
     var chain = false;
+    var ring = false;
     var rest: [16][]const u8 = undefined;
     var n_rest: usize = 0;
     var ai: usize = 0;
     while (ai < args.len) : (ai += 1) {
-        if (std.mem.eql(u8, args[ai], "--soak") and ai + 1 < args.len) {
+        if (std.mem.eql(u8, args[ai], "--soak")) {
+            if (ai + 1 >= args.len) return error.InvalidArgs;
             soak = std.fmt.parseInt(u64, args[ai + 1], 10) catch return error.InvalidArgs;
+            if (soak == 0) return error.InvalidArgs;
+            ai += 1;
+        } else if (std.mem.eql(u8, args[ai], "--soak-secs")) {
+            if (ai + 1 >= args.len) return error.InvalidArgs;
+            soak_secs = std.fmt.parseInt(u64, args[ai + 1], 10) catch return error.InvalidArgs;
+            if (soak_secs == 0) return error.InvalidArgs;
             ai += 1;
         } else if (std.mem.eql(u8, args[ai], "--chain")) {
             chain = true;
-        } else if (n_rest < rest.len) {
+        } else if (std.mem.eql(u8, args[ai], "--ring")) {
+            ring = true;
+        } else {
+            if (n_rest >= rest.len) return error.InvalidArgs;
             rest[n_rest] = args[ai];
             n_rest += 1;
         }
     }
+    if (chain and (ring or soak > 0 or soak_secs > 0)) return error.InvalidArgs;
     const cfg = try parseArgs(rest[0..n_rest]);
-    if (soak > 0 and cfg.size > 2) {
-        log.err("[dist-probe] --soak times a pair's hop: it takes --size 2\n", .{});
-        return error.InvalidArgs;
+    const mode: ProbeMode = if (chain)
+        .chain
+    else if (ring)
+        (if (soak > 0 or soak_secs > 0) .ring_soak else .ring)
+    else if (soak > 0 or soak_secs > 0)
+        (if (cfg.size == 2 and soak_secs == 0) .pair_soak else .ring_soak)
+    else
+        .standard;
+    return .{
+        .cfg = cfg,
+        .mode = mode,
+        .soak_iters = soak,
+        .soak_secs = soak_secs,
+        .next = ringNext(cfg.rank, cfg.size),
+        .prev = ringPrev(cfg.rank, cfg.size),
+        .steps = if (mode == .ring) ring_steps[0..] else ring_steps[0..0],
+    };
+}
+
+/// `--ring`: times `r -> (r + 1) % N` ring hops at prefill hidden sizes (`bfloat16`) across `2..max_ranks`.
+fn ringProbe(io: std.Io, link: *const Link, steps: []const RingStep, s: mlx.mlx_stream) !void {
+    const next = link.nextRank();
+    const prev = link.prevRank();
+    for (steps) |st| {
+        const shape = [_]c_int{ 1, st.rows, st.hidden };
+        var x: ?mlx.mlx_array = null;
+        if (link.rank == 0) {
+            var a = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(a);
+            try mlx.check(mlx.mlx_ones(&a, &shape, 3, .bfloat16, s));
+            try evalOne(a);
+            x = a;
+        }
+        defer if (x) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        var best: u64 = std.math.maxInt(u64);
+        var total: u64 = 0;
+        for (0..st.iters + 5) |i| {
+            const sw = io_util.Stopwatch.init(io);
+            if (link.rank == 0) {
+                try sendNow(link, x.?, next);
+                const back = try link.recv(&shape, .bfloat16, prev);
+                defer _ = mlx.mlx_array_free(back);
+                try evalOne(back);
+            } else {
+                const got = try link.recv(&shape, .bfloat16, prev);
+                defer _ = mlx.mlx_array_free(got);
+                try evalOne(got);
+                try sendNow(link, got, next);
+            }
+            const ns = sw.read();
+            if (i >= 5) {
+                total += ns;
+                best = @min(best, ns);
+            }
+        }
+        if (link.rank == 0) {
+            const bytes: f64 = @floatFromInt(st.bytes());
+            const lap_mean_us = @as(f64, @floatFromInt(total)) / @as(f64, @floatFromInt(st.iters)) / 1000.0;
+            const hop_mean_us = lap_mean_us / @as(f64, @floatFromInt(link.size));
+            const hop_best_us = @as(f64, @floatFromInt(best)) / 1000.0 / @as(f64, @floatFromInt(link.size));
+            log.info("[dist-probe] ring {d} ranks [1,{d},{d}] bf16 ({d:>9} B): lap {d:>9.1} us, hop mean {d:>8.1} us, hop best {d:>8.1} us, {d:>6.2} GB/s/hop\n", .{
+                link.size, st.rows, st.hidden, st.bytes(), lap_mean_us, hop_mean_us, hop_best_us, bytes / (hop_mean_us * 1000.0),
+            });
+        }
     }
-    var link = try Link.open(io, cfg);
+    log.info("[dist-probe] ring done ({d} ranks)\n", .{link.size});
+}
+
+/// Multi-rank ring soak (`--ring --soak N` / `--soak-secs S`): rank 0 rings every worker's bell
+/// before each `r -> (r + 1) % N` RDMA hop and broadcasts `OP_STOP` so clock skew cannot deadlock.
+fn soakRing(io: std.Io, link: *const Link, max_iters: u64, max_secs: u64, s: mlx.mlx_stream) !void {
+    const next = link.nextRank();
+    const prev = link.prevRank();
+    if (link.rank == 0) {
+        var rng = std.Random.DefaultPrng.init(0x5eed);
+        const total_sw = io_util.Stopwatch.init(io);
+        var report_sw = io_util.Stopwatch.init(io);
+        const limit_ns: u64 = max_secs *| std.time.ns_per_s;
+        var laps: u64 = 0;
+        var report_laps: u64 = 0;
+        var report_bytes: u64 = 0;
+        while (true) {
+            if ((max_iters > 0 and laps >= max_iters) or (limit_ns > 0 and total_sw.read() >= limit_ns)) {
+                for (1..link.size) |k| try sendMsg(link, .{ OP_STOP, 0, 0, 0, 0, 0, 0, 0 }, @intCast(k));
+                break;
+            }
+            const rows: c_int = rng.random().intRangeAtMost(c_int, 1, 2400);
+            const shape = [_]c_int{ 1, rows, ring_hidden };
+            var x = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x);
+            try mlx.check(mlx.mlx_ones(&x, &shape, 3, .bfloat16, s));
+            try evalOne(x);
+            const hdr: Msg = .{ OP_FORWARD, rows, @intCast(laps & 0x7fffffff), 0, 0, 0, 0, 0 };
+            for (1..link.size) |k| try sendMsg(link, hdr, @intCast(k));
+            try sendNow(link, x, next);
+            const back = try link.recv(&shape, .bfloat16, prev);
+            defer _ = mlx.mlx_array_free(back);
+            try evalOne(back);
+            laps += 1;
+            report_laps += 1;
+            report_bytes += @as(u64, @intCast(rows)) * @as(u64, @intCast(ring_hidden)) * 2;
+            const report_ns = report_sw.read();
+            if (report_laps >= 1000 or report_ns >= 10 * std.time.ns_per_s) {
+                log.info("[dist-probe] ring soak ({d} ranks): {d} laps, {d} MB/hop in {d} ms\n", .{
+                    link.size, laps, report_bytes >> 20, report_ns / std.time.ns_per_ms,
+                });
+                report_sw = io_util.Stopwatch.init(io);
+                report_laps = 0;
+                report_bytes = 0;
+            }
+        }
+        log.info("[dist-probe] ring soak ({d} ranks): {d} laps clean in {d} ms\n", .{
+            link.size, laps, total_sw.read() / std.time.ns_per_ms,
+        });
+        return;
+    }
+    var laps: u64 = 0;
+    while (true) {
+        const m = try recvMsg(link, 0);
+        if (m[0] == OP_STOP) break;
+        if (m[0] != OP_FORWARD or m[1] <= 0) return error.DistBadMessage;
+        const shape = [_]c_int{ 1, m[1], ring_hidden };
+        const got = try link.recv(&shape, .bfloat16, prev);
+        defer _ = mlx.mlx_array_free(got);
+        try evalOne(got);
+        try sendNow(link, got, next);
+        laps += 1;
+    }
+    log.info("[dist-probe] ring soak rank {d}/{d}: {d} laps clean\n", .{ link.rank, link.size, laps });
+}
+
+/// `mlx-serve dist-probe --rank R [--size N] --coordinator IP:PORT --device rdma_enX [--ring] [--soak N | --soak-secs S] [--chain]`:
+/// joins the group and measures round trips, N-rank ring hops, ring soak, or all_sum.
+pub fn cmdProbe(io: std.Io, args: []const []const u8) !void {
+    const probe = try parseProbeArgs(args);
+    var link = try Link.open(io, probe.cfg);
     defer link.deinit();
     const s = mlx.mlx_default_gpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
-    const other: u32 = if (link.rank == 0) 1 else 0;
-    if (soak > 0) return soakLink(io, &link, other, soak, s);
-    if (chain) return chainProbe(io, &link, s);
+    switch (probe.mode) {
+        .pair_soak => return soakLink(io, &link, probe.next, probe.soak_iters, s),
+        .chain => return chainProbe(io, &link, s),
+        .ring => return ringProbe(io, &link, probe.steps, s),
+        .ring_soak => return soakRing(io, &link, probe.soak_iters, probe.soak_secs, s),
+        .standard => {},
+    }
+    const other: u32 = probe.next;
 
     // Round trips pair rank 0 with rank 1; the all_sum below is the part every rank of a larger group joins.
     const sizes = [_]c_int{ 1, 5120, 10240, 262144, 6553600 }; // f32 elements: 4 B .. 25 MB
@@ -3006,4 +3415,298 @@ test "after the stop message rank 0 sends the worker nothing more" {
     shutdown();
     try std.testing.expect(!peer().?.ready); // the model's unload at teardown must not message a stopped worker
     try std.testing.expect(cluster().stopping.load(.acquire));
+}
+
+test "dist N-rank: ring next and prev peer indexing forms a single cycle for N = 2, 3, 4, 8" {
+    for ([_]u32{ 2, 3, 4, 8 }) |size| {
+        var seen: [max_ranks]bool = @splat(false);
+        var cur: u32 = 0;
+        for (0..size) |step| {
+            try std.testing.expectEqual(@as(u32, @intCast(step)), cur);
+            try std.testing.expect(!seen[cur]);
+            seen[cur] = true;
+            const l: Link = .{ .group = undefined, .rank = cur, .size = size };
+            const nxt = l.nextRank();
+            const prv = l.prevRank();
+            try std.testing.expectEqual((cur + 1) % size, nxt);
+            try std.testing.expectEqual((cur + size - 1) % size, prv);
+            try std.testing.expectEqual(cur, ringPrev(nxt, size));
+            try std.testing.expectEqual(cur, ringNext(prv, size));
+            if (size == 2) {
+                try std.testing.expectEqual(1 - cur, nxt);
+                try std.testing.expectEqual(1 - cur, prv);
+            }
+            cur = nxt;
+        }
+        try std.testing.expectEqual(@as(u32, 0), cur);
+        for (0..size) |r| try std.testing.expect(seen[r]);
+    }
+}
+
+test "dist N-rank: TCP bell routing rings each worker from rank 0 and skips worker-to-worker edges for N = 2, 3, 4, 8" {
+    for ([_]u32{ 2, 3, 4, 8 }) |size| {
+        for (1..size) |k_us| {
+            const k: u32 = @intCast(k_us);
+            try std.testing.expectEqual(@as(?u32, k), sendBellSlot(0, k, size));
+            try std.testing.expectEqual(@as(?u32, 0), recvBellSlot(k, 0, size));
+            try std.testing.expectEqual(@as(?u32, null), sendBellSlot(k, 0, size));
+            try std.testing.expectEqual(@as(?u32, null), recvBellSlot(0, k, size));
+            const nxt = ringNext(k, size);
+            if (nxt != 0) {
+                try std.testing.expectEqual(@as(?u32, null), sendBellSlot(k, nxt, size));
+                try std.testing.expectEqual(@as(?u32, null), recvBellSlot(nxt, k, size));
+            }
+        }
+        try std.testing.expectEqual(@as(?u32, null), sendBellSlot(0, 0, size));
+        try std.testing.expectEqual(@as(?u32, null), sendBellSlot(0, size, size));
+        try std.testing.expectEqual(@as(?u32, null), recvBellSlot(size, 0, size));
+    }
+    try std.testing.expectEqual(@as(?u32, null), sendBellSlot(0, 1, 1));
+    try std.testing.expectEqual(@as(?u32, null), sendBellSlot(0, 1, max_ranks + 1));
+    try std.testing.expectEqual(@as(?u32, null), recvBellSlot(1, 0, max_ranks + 1));
+
+    if (comptime builtin.os.tag == .macos) {
+        var pairs: [4][2]std.c.fd_t = undefined;
+        var host: Link = .{ .group = undefined, .rank = 0, .size = 4 };
+        var workers: [4]Link = undefined;
+        for (1..4) |k| {
+            try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &pairs[k]));
+            host.bells[k] = .{ .fd = pairs[k][0] };
+            workers[k] = .{ .group = undefined, .rank = @intCast(k), .size = 4 };
+            workers[k].bells[0] = .{ .fd = pairs[k][1] };
+        }
+        defer for (1..4) |k| {
+            _ = std.c.close(pairs[k][0]);
+            _ = std.c.close(pairs[k][1]);
+        };
+        for (1..4) |k_us| {
+            const k: u32 = @intCast(k_us);
+            const send_slot = sendBellSlot(host.rank, k, host.size).?;
+            try host.bells[send_slot].ring();
+            const recv_slot = recvBellSlot(workers[k].rank, 0, workers[k].size).?;
+            try std.testing.expectEqual(Bell.msg_byte, try workers[k].bells[recv_slot].wait());
+        }
+    }
+}
+
+test "dist N-rank: checkHost validates 2, 4, 8 ranks for pipeline and tensor and refuses bad size, rank, mode, or devices" {
+    try checkHost(.{ .rank = 0, .size = 2, .coordinator = "10.0.0.1:5", .device = "rdma_en1" }, .pipeline);
+    try checkHost(.{ .rank = 0, .size = 2, .coordinator = "10.0.0.1:5", .device = "-,rdma_en1" }, .rows);
+    try checkHost(.{ .rank = 0, .size = 4, .coordinator = "10.0.0.1:5", .device = "-,rdma_en1,rdma_en2,rdma_en3" }, .pipeline);
+    try checkHost(.{ .rank = 0, .size = 4, .coordinator = "10.0.0.1:5", .device = "-,rdma_en1,rdma_en2,rdma_en3" }, .tensor);
+    try checkHost(.{ .rank = 0, .size = 8, .coordinator = "10.0.0.1:5", .device = "-,rdma_en1,rdma_en2,rdma_en3,rdma_en4,rdma_en5,rdma_en6,rdma_en7" }, .pipeline);
+    try checkHost(.{ .rank = 0, .size = 8, .coordinator = "10.0.0.1:5", .device = "-,rdma_en1,rdma_en2,rdma_en3,rdma_en4,rdma_en5,rdma_en6,rdma_en7" }, .tensor);
+    try std.testing.expectError(error.InvalidArgs, checkHost(.{ .rank = 0, .size = 1, .coordinator = "10.0.0.1:5", .device = "-" }, .pipeline));
+    try std.testing.expectError(error.InvalidArgs, checkHost(.{ .rank = 0, .size = max_ranks + 1, .coordinator = "10.0.0.1:5", .device = "-,a,b,c,d,e,f,g,h" }, .pipeline));
+    try std.testing.expectError(error.InvalidArgs, checkHost(.{ .rank = 4, .size = 4, .coordinator = "10.0.0.1:5", .device = "-,a,b,c" }, .pipeline));
+    try std.testing.expectError(error.InvalidArgs, checkHost(.{ .rank = 8, .size = 8, .coordinator = "10.0.0.1:5", .device = "-,a,b,c,d,e,f,g" }, .pipeline));
+    try std.testing.expectError(error.DistNeedsPair, checkHost(.{ .rank = 0, .size = 4, .coordinator = "10.0.0.1:5", .device = "-,a,b,c" }, .rows));
+    try std.testing.expectError(error.DistDeviceList, checkHost(.{ .rank = 0, .size = 4, .coordinator = "10.0.0.1:5", .device = "rdma_en1" }, .pipeline));
+    try std.testing.expectError(error.DistDeviceList, checkHost(.{ .rank = 0, .size = 8, .coordinator = "10.0.0.1:5", .device = "-,a,b,c,d,e,f" }, .pipeline));
+}
+
+test "dist N-rank: groupFits and hostShare scale across 2, 4, 8 pipeline ranks and refuse invalid size or tight worker memory" {
+    const q: model_mod.ModelConfig = .{ .model_type = "qwen4_exp", .legacy = .{ .caps = .{ .long_ctx = true } }, .num_hidden_layers = 48, .full_attention_interval = 4, .num_experts = 4, .moe_intermediate_size = 512 };
+    for ([_]u32{ 2, 4, 8 }) |size| try groupFits(.pipeline, &q, size);
+    try std.testing.expectError(error.InvalidArgs, groupFits(.pipeline, &q, 1));
+    try std.testing.expectError(error.InvalidArgs, groupFits(.pipeline, &q, max_ranks + 1));
+    var small = q;
+    small.num_hidden_layers = 8;
+    try groupFits(.pipeline, &small, 2);
+    try std.testing.expectError(error.DistSplitOffInterval, groupFits(.pipeline, &small, 4));
+    try std.testing.expectError(error.DistSplitOffInterval, groupFits(.pipeline, &small, 8));
+
+    const ds: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .num_hidden_layers = 8, .num_attention_heads = 64, .dsv4_o_groups = 8, .moe_intermediate_size = 4096 };
+    for ([_]u32{ 2, 4, 8 }) |size| try groupFits(.tensor, &ds, size);
+    try std.testing.expectError(error.InvalidArgs, groupFits(.tensor, &ds, max_ranks + 1));
+
+    const gib: u64 = 1 << 30;
+    const whole: u64 = 48 * gib;
+    try std.testing.expectEqual(@as(u64, 24 * gib), try groupShare(.pipeline, &q, whole, &.{ 64_000, 64_000 }, null));
+    try std.testing.expectEqual(@as(u64, 12 * gib), try groupShare(.pipeline, &q, whole, &.{ 64_000, 64_000, 64_000, 64_000 }, null));
+    // 48 layers with interval 4 = 12 groups across 8 equal ranks: ranks 0..3 hold 2 groups (8 layers), ranks 4..7 hold 1 (4 layers).
+    try std.testing.expectEqual(@as(u64, 8 * gib), try groupShare(.pipeline, &q, whole, &.{ 64_000, 64_000, 64_000, 64_000, 64_000, 64_000, 64_000, 64_000 }, null));
+    // Uniform interval splits 64 layers across 2, 4, 8 equal ranks as exact 1/2, 1/4, 1/8.
+    const u: model_mod.ModelConfig = .{ .model_type = "qwen4_exp", .legacy = .{ .caps = .{ .long_ctx = true } }, .num_hidden_layers = 64, .full_attention_interval = 0 };
+    try std.testing.expectEqual(@as(u64, 32 * gib), try groupShare(.pipeline, &u, 64 * gib, &.{ 64_000, 64_000 }, null));
+    try std.testing.expectEqual(@as(u64, 16 * gib), try groupShare(.pipeline, &u, 64 * gib, &.{ 64_000, 64_000, 64_000, 64_000 }, null));
+    try std.testing.expectEqual(@as(u64, 8 * gib), try groupShare(.pipeline, &u, 64 * gib, &.{ 64_000, 64_000, 64_000, 64_000, 64_000, 64_000, 64_000, 64_000 }, null));
+    try std.testing.expectEqual(@as(u64, 20 * gib), try groupShare(.pipeline, &q, whole, &.{ 256_000, 128_000, 128_000, 64_000 }, null));
+
+    // Refusal cases: zero or insufficient free memory on any worker, or out-of-range group size.
+    try std.testing.expectError(error.InsufficientMemory, groupShare(.pipeline, &q, whole, &.{ 64_000, 64_000, 64_000, 0 }, null));
+    try std.testing.expectError(error.InsufficientMemory, groupShare(.pipeline, &q, whole, &.{ 64_000, 64_000, 64_000, 64_000, 64_000, 64_000, 64_000, 0 }, null));
+    try std.testing.expectError(error.InsufficientMemory, groupShare(.pipeline, &q, whole, &.{ 64_000, 64_000, 64_000, 1024 }, null));
+    try std.testing.expectError(error.InvalidArgs, groupShare(.pipeline, &q, whole, &.{64_000}, null));
+    try std.testing.expectError(error.InvalidArgs, groupShare(.pipeline, &q, whole, &.{ 64_000, 64_000, 64_000, 64_000, 64_000, 64_000, 64_000, 64_000, 64_000 }, null));
+
+    const g4: Group = .{ .io = std.testing.io, .allocator = std.testing.allocator, .mode = .pipeline, .model = "/m/Q", .split = null, .size = 4 };
+    try std.testing.expectEqual(whole, shareForRanks(g4, &q, whole, &.{ 64_000, 64_000, 64_000, 1024 }));
+    try std.testing.expectEqual(@as(u64, 12 * gib), shareForRanks(g4, &q, whole, &.{ 64_000, 64_000, 64_000, 64_000 }));
+
+    if (comptime builtin.os.tag == .macos) {
+        const io = std.testing.io;
+        const allocator = std.testing.allocator;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "M4");
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const root = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+        const mdir = try std.fmt.allocPrint(allocator, "{s}/M4", .{root});
+        defer allocator.free(mdir);
+        cluster().group = .{ .io = io, .allocator = allocator, .mode = .pipeline, .model = mdir, .split = null, .size = 4 };
+        defer cluster().group = null;
+        cluster().joined.store(true, .release);
+        defer cluster().joined.store(false, .release);
+        const mine: u64 = status.getAvailableMemBytes() >> 20;
+        const wmem: u32 = @intCast(@min(@max(mine, 1024), std.math.maxInt(u32)));
+        for (1..4) |r| cluster().free_mib[r].store(wmem, .release);
+        defer for (1..4) |r| cluster().free_mib[r].store(0, .release);
+        const s4 = hostShare(mdir, &q, 4800);
+        try std.testing.expect(s4 > 0 and s4 < 2400);
+        // Zeroing rank 3 alone while ranks 1 and 2 remain populated falls back to billing whole.
+        cluster().free_mib[3].store(0, .release);
+        try std.testing.expectEqual(@as(u64, 4800), hostShare(mdir, &q, 4800));
+    }
+}
+
+test "dist N-rank: chooseSplits partitions layers contiguously with non-empty spans, headOnly on rank 0, and memory weighting" {
+    var buf: [max_ranks]LayerSpan = undefined;
+    for ([_][2]u64{ .{ 240_000, 120_000 }, .{ 100, 100 }, .{ 1000, 1 }, .{ 1, 1000 } }) |pair| {
+        const sp = try chooseSplits(48, 4, &pair, null, &buf);
+        try std.testing.expectEqual(@as(usize, 2), sp.len);
+        try std.testing.expectEqual(chooseSplit(48, 4, pair[0], pair[1]), sp[0].end);
+        try std.testing.expectEqual(sp[0].end, sp[1].start);
+        try std.testing.expectEqual(@as(u32, 48), sp[1].end);
+    }
+
+    const Case = struct { layers: u32, interval: u32, avail: []const u64 };
+    for ([_]Case{
+        .{ .layers = 48, .interval = 4, .avail = &.{ 200, 100 } },
+        .{ .layers = 48, .interval = 4, .avail = &.{ 300, 200, 100 } },
+        .{ .layers = 48, .interval = 4, .avail = &.{ 256_000, 128_000, 128_000, 64_000 } },
+        .{ .layers = 50, .interval = 4, .avail = &.{ 100, 100, 100, 100 } },
+        .{ .layers = 64, .interval = 0, .avail = &.{ 512, 512, 256, 256, 128, 128, 64, 64 } },
+        .{ .layers = 16, .interval = 2, .avail = &.{ 1000, 1, 1, 1, 1, 1, 1, 1 } },
+    }) |tc| {
+        const spans = try chooseSplits(tc.layers, tc.interval, tc.avail, null, &buf);
+        try std.testing.expectEqual(tc.avail.len, spans.len);
+        try std.testing.expectEqual(@as(u32, 0), spans[0].start);
+        try std.testing.expectEqual(tc.layers, spans[spans.len - 1].end);
+        var covered: u32 = 0;
+        var kbuf: [128]u8 = undefined;
+        for (spans, 0..) |sp, r| {
+            try std.testing.expectEqual(tc.layers, sp.total);
+            try std.testing.expect(sp.len() > 0);
+            try std.testing.expectEqual(covered, sp.start);
+            if (r > 0 and tc.interval > 0) try std.testing.expectEqual(@as(u32, 0), sp.start % tc.interval);
+            try std.testing.expectEqual(r == 0, sp.first());
+            for ([_][]const u8{ "mtp.layers.0.mlp.gate.weight", "model.visual.blocks.0.attn.qkv.weight", "audio.encoder.0.weight" }) |hk| {
+                try std.testing.expect(headOnly(hk));
+                try std.testing.expectEqual(r == 0, sp.remap(hk, &kbuf) != null);
+            }
+            covered = sp.end;
+        }
+        try std.testing.expectEqual(tc.layers, covered);
+        for (0..tc.layers) |li| {
+            var name_buf: [64]u8 = undefined;
+            const key = try std.fmt.bufPrint(&name_buf, "model.layers.{d}.mlp.gate.weight", .{li});
+            var owners: u32 = 0;
+            for (spans) |sp| {
+                if (sp.remap(key, &kbuf)) |mapped| {
+                    owners += 1;
+                    var want_buf: [64]u8 = undefined;
+                    const want = try std.fmt.bufPrint(&want_buf, "model.layers.{d}.mlp.gate.weight", .{@as(u32, @intCast(li)) - sp.start});
+                    try std.testing.expectEqualStrings(want, mapped);
+                }
+            }
+            try std.testing.expectEqual(@as(u32, 1), owners);
+        }
+    }
+
+    const w4 = try chooseSplits(48, 4, &.{ 256_000, 128_000, 128_000, 64_000 }, null, &buf);
+    try std.testing.expectEqual(@as(u32, 20), w4[0].len());
+    try std.testing.expectEqual(@as(u32, 12), w4[1].len());
+    try std.testing.expectEqual(@as(u32, 12), w4[2].len());
+    try std.testing.expectEqual(@as(u32, 4), w4[3].len());
+
+    const pinned = try chooseSplits(48, 4, &.{ 100, 200, 100, 100 }, 16, &buf);
+    try std.testing.expectEqual(@as(u32, 16), pinned[0].end);
+    try std.testing.expectEqual(@as(u32, 16), pinned[1].len());
+    try std.testing.expectEqual(@as(u32, 8), pinned[2].len());
+    try std.testing.expectEqual(@as(u32, 8), pinned[3].len());
+
+    try std.testing.expectError(error.InvalidArgs, chooseSplits(48, 4, &.{100}, null, &buf));
+    try std.testing.expectError(error.InvalidArgs, chooseSplits(48, 4, &.{ 1, 1, 1, 1, 1, 1, 1, 1, 1 }, null, &buf));
+    try std.testing.expectError(error.DistSplitOffInterval, chooseSplits(0, 0, &.{ 100, 100 }, null, &buf));
+    try std.testing.expectError(error.DistSplitOffInterval, chooseSplits(3, 0, &.{ 100, 100, 100, 100 }, null, &buf));
+    try std.testing.expectError(error.DistSplitOffInterval, chooseSplits(8, 4, &.{ 100, 100, 100, 100 }, null, &buf));
+    try std.testing.expectError(error.DistSplitOffInterval, chooseSplits(48, 4, &.{ 100, 100, 100, 100 }, 10, &buf));
+    try std.testing.expectError(error.DistSplitOffInterval, chooseSplits(48, 4, &.{ 100, 100, 100, 100 }, 40, &buf));
+}
+
+test "dist N-rank: dist-probe ring CLI parsing and plan generation for N = 2..8" {
+    const std_pair = try parseProbeArgs(&.{ "--rank", "0", "--coordinator", "10.0.0.1:5", "--device", "rdma_en1" });
+    try std.testing.expectEqual(ProbeMode.standard, std_pair.mode);
+    try std.testing.expectEqual(@as(u32, 2), std_pair.cfg.size);
+    try std.testing.expectEqual(@as(u32, 1), std_pair.next);
+    try std.testing.expectEqual(@as(u32, 1), std_pair.prev);
+    try std.testing.expectEqual(@as(usize, 0), std_pair.steps.len);
+
+    const pair_soak = try parseProbeArgs(&.{ "--rank", "1", "--coordinator", "10.0.0.1:5", "--device", "rdma_en1", "--soak", "500" });
+    try std.testing.expectEqual(ProbeMode.pair_soak, pair_soak.mode);
+    try std.testing.expectEqual(@as(u64, 500), pair_soak.soak_iters);
+    try std.testing.expectEqual(@as(u32, 0), pair_soak.next);
+
+    for ([_]u32{ 2, 3, 4, 8 }) |size| {
+        var sbuf: [8]u8 = undefined;
+        const size_s = try std.fmt.bufPrint(&sbuf, "{d}", .{size});
+        for (0..size) |r_us| {
+            const r: u32 = @intCast(r_us);
+            var rbuf: [8]u8 = undefined;
+            const rank_s = try std.fmt.bufPrint(&rbuf, "{d}", .{r});
+            const p = try parseProbeArgs(&.{ "--ring", "--rank", rank_s, "--size", size_s, "--coordinator", "10.0.0.1:5", "--device", "d" });
+            try std.testing.expectEqual(ProbeMode.ring, p.mode);
+            try std.testing.expectEqual(ringNext(r, size), p.next);
+            try std.testing.expectEqual(ringPrev(r, size), p.prev);
+            try std.testing.expect(p.steps.len >= 4);
+            try std.testing.expectEqual(@as(c_int, 1), p.steps[0].rows);
+            try std.testing.expect(p.steps[p.steps.len - 1].rows >= 2048);
+            var prev_bytes: u64 = 0;
+            for (p.steps) |st| {
+                const b = st.bytes();
+                try std.testing.expect(b > prev_bytes);
+                try std.testing.expect(st.iters > 0);
+                prev_bytes = b;
+            }
+        }
+    }
+
+    const rs_iters = try parseProbeArgs(&.{ "--ring", "--soak", "2000", "--rank", "2", "--size", "4", "--coordinator", "10.0.0.1:5", "--device", "d" });
+    try std.testing.expectEqual(ProbeMode.ring_soak, rs_iters.mode);
+    try std.testing.expectEqual(@as(u64, 2000), rs_iters.soak_iters);
+    try std.testing.expectEqual(@as(u64, 0), rs_iters.soak_secs);
+    try std.testing.expectEqual(@as(u32, 3), rs_iters.next);
+    try std.testing.expectEqual(@as(u32, 1), rs_iters.prev);
+
+    const rs_secs = try parseProbeArgs(&.{ "--ring", "--soak-secs", "300", "--rank", "7", "--size", "8", "--coordinator", "10.0.0.1:5", "--device", "d" });
+    try std.testing.expectEqual(ProbeMode.ring_soak, rs_secs.mode);
+    try std.testing.expectEqual(@as(u64, 0), rs_secs.soak_iters);
+    try std.testing.expectEqual(@as(u64, 300), rs_secs.soak_secs);
+    try std.testing.expectEqual(@as(u32, 0), rs_secs.next);
+    try std.testing.expectEqual(@as(u32, 6), rs_secs.prev);
+
+    const auto_ring = try parseProbeArgs(&.{ "--soak", "100", "--rank", "0", "--size", "4", "--coordinator", "10.0.0.1:5", "--device", "d" });
+    try std.testing.expectEqual(ProbeMode.ring_soak, auto_ring.mode);
+    const ch = try parseProbeArgs(&.{ "--chain", "--rank", "0", "--size", "4", "--coordinator", "10.0.0.1:5", "--device", "d" });
+    try std.testing.expectEqual(ProbeMode.chain, ch.mode);
+
+    try std.testing.expectError(error.InvalidArgs, parseProbeArgs(&.{ "--ring", "--chain", "--rank", "0", "--coordinator", "10.0.0.1:5", "--device", "d" }));
+    try std.testing.expectError(error.InvalidArgs, parseProbeArgs(&.{ "--chain", "--soak", "10", "--rank", "0", "--coordinator", "10.0.0.1:5", "--device", "d" }));
+    try std.testing.expectError(error.InvalidArgs, parseProbeArgs(&.{ "--chain", "--soak-secs", "60", "--rank", "0", "--coordinator", "10.0.0.1:5", "--device", "d" }));
+    try std.testing.expectError(error.InvalidArgs, parseProbeArgs(&.{ "--ring", "--soak", "0", "--rank", "0", "--coordinator", "10.0.0.1:5", "--device", "d" }));
+    try std.testing.expectError(error.InvalidArgs, parseProbeArgs(&.{ "--ring", "--soak-secs", "0", "--rank", "0", "--coordinator", "10.0.0.1:5", "--device", "d" }));
+    try std.testing.expectError(error.InvalidArgs, parseProbeArgs(&.{ "--ring", "--rank", "0", "--coordinator", "10.0.0.1:5", "--device", "d", "--soak-secs" }));
+    try std.testing.expectError(error.InvalidArgs, parseProbeArgs(&.{ "--ring", "--rank", "0", "--size", "9", "--coordinator", "10.0.0.1:5", "--device", "d" }));
+    try std.testing.expectError(error.InvalidArgs, parseProbeArgs(&.{ "--ring", "--rank", "4", "--size", "4", "--coordinator", "10.0.0.1:5", "--device", "d" }));
 }
