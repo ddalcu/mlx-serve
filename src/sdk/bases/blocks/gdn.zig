@@ -133,7 +133,7 @@ fn project(w: *const Gdn.Weights, c: *const Ctx, x: Array, batch: c_int, seq: c_
         const all = try row_exact.linear(lane, g, &w.in.lin, x);
         return .{ .qkv = try w.in.part(g, all, 0), .z = try w.in.part(g, all, 1), .a = try w.in.part(g, all, 2), .b = try w.in.part(g, all, 3), .all = all };
     }
-    if (try c.offloadGdn(x)) |qz| return .{ .qkv = qz[0], .z = qz[1], .a = try row_exact.linear(lane, g, &w.a, x), .b = try row_exact.linear(lane, g, &w.b, x) };
+    if (w.qkv.lora_count == 0 and w.z.lora_count == 0) if (try c.offloadGdn(x)) |qz| return .{ .qkv = qz[0], .z = qz[1], .a = try row_exact.linear(lane, g, &w.a, x), .b = try row_exact.linear(lane, g, &w.b, x) };
     const qkv = if (w.qkv.w.ctx != null) try row_exact.linear(lane, g, &w.qkv, x) else blk: {
         var parts: [3]Array = undefined;
         for (&parts, &w.qkv_parts) |*p, *l| p.* = try row_exact.linear(lane, g, l, x);

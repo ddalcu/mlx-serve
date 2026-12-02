@@ -146,7 +146,11 @@ pub const Caps = packed struct(u64) {
     /// The load reports the context it serves (`LoadCtx.reportGrant`), and the host holds it to that. A model that
     /// streams its weights should: one that does not serves the context it was asked for, and the host warns.
     served_context: bool = false,
-    _: u30 = 0,
+    /// The load serves the launch's adapters for its model dir (`--lora` / `--lora-module`, `sdk/weights/lora.zig`
+    /// `launchFor`) and fails when it cannot. Without it the host refuses a model the launch names adapters for, by
+    /// name, before reading a weight: never served bare.
+    lora: bool = false,
+    _: u29 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };

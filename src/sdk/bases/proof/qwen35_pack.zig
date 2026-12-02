@@ -28,6 +28,14 @@ pub fn config(comptime moe_pack: bool, comptime quantized: bool, comptime expert
         "\"tie_word_embeddings\":false" ++ (if (quantized) ",\"quantization\":{\"group_size\":64,\"bits\":4}}" else "}");
 }
 
+/// The dense pack's config quantized in an MLX `mode` at `bits` / `group` (write it with `Pack.quant` set to match).
+pub fn configQuant(comptime mode: []const u8, comptime bits: c_int, comptime group: c_int) []const u8 {
+    return comptime blk: {
+        const bf16 = config(false, false, 8);
+        break :blk bf16[0 .. bf16.len - 1] ++ std.fmt.comptimePrint(",\"quantization\":{{\"group_size\":{d},\"bits\":{d},\"mode\":\"{s}\"}}}}", .{ group, bits, mode });
+    };
+}
+
 fn at(buf: []u8, layer: usize, name: []const u8) ![]const u8 {
     return std.fmt.bufPrint(buf, "language_model.model.layers.{d}.{s}", .{ layer, name });
 }

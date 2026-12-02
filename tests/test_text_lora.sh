@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# test_text_lora.sh — PEFT LoRA adapters on a TEXT model over the API (first supported arch: Inkling 2).
+# test_text_lora.sh — LoRA adapters on a TEXT model over the API: Inkling 2 (PEFT, folded or per-alias) and
+# qwen3_5 (an mlx-lm adapter served unfused, arms [Q]).
 # Proven exactly: a synthetic rank-4 PEFT adapter (release key spelling, read off the checkpoint's own
 # safetensors header) (a) serves through `--lora-module <alias>=…` as its own /v1/models row whose
 # /props fragment names identity and never a path, (b) moves the base model's greedy answer and repeats
@@ -38,6 +39,114 @@ if [ $? -eq 1 ] && grep -q "need --model" "$LOG"; then ok "[0] --lora without --
 # ── [0b] hermetic: a relative spec resolves against the launch cwd, so a missing one still refuses ──
 HOME="$TMP" "$BIN" --serve --model "$MODEL" --lora ./no-such-adapter --port "$PORT" >"$LOG" 2>&1
 if [ $? -eq 1 ] && grep -q "adapter not found" "$LOG"; then ok "[0b] a relative --lora spec resolves (cwd) then refuses by name"; else bad "[0b] relative --lora" "$(tail -2 "$LOG")"; fi
+
+# ── [Q] qwen3_5: an mlx-lm adapter through `--lora`, served unfused ──
+# Per pack (a plain qwen3_5 one, and a Prism one when TEXT_LORA_PRISM names it): a ZERO-B adapter on every target
+# attaches and changes no byte of greedy output; a random one changes it, and a second server over it gives the same
+# bytes; a tensor naming no projection fails the load; `--lora-module` is refused by name. A routed-expert pack
+# (TEXT_LORA_MOE) is refused by name before its weights load. Adapters are SYNTHETIC rank-4 mlx-lm pairs sized from
+# each pack's safetensors header; greedy parity against mlx-lm itself needs mlx-lm and is not this script's.
+MODELS="${MLX_SERVE_MODELS:-$HOME/.mlx-serve/models}"
+q_stop() { [ -n "$SRV" ] && srv_stop "$SRV"; SRV=""; }
+q_emit() { # q_emit <pack dir> <out dir> <zero|random|stray>
+  python3 - "$1" "$2" "$3" <<'PY'
+import glob, json, os, random, struct, sys
+pack, out, mode = sys.argv[1:]
+os.makedirs(out, exist_ok=True)
+cfg = json.load(open(os.path.join(pack, "config.json")))
+quant = cfg.get("quantization") or cfg.get("quantization_config") or {}
+targets = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+           "linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.out_proj")
+shapes = {}
+for f in sorted(glob.glob(os.path.join(pack, "*.safetensors"))):
+    with open(f, "rb") as h:
+        n = struct.unpack("<Q", h.read(8))[0]
+        for k, v in json.loads(h.read(n)).items():
+            # The trunk only: an MTP head's layers (`*.mtp.layers.*`) take no adapter.
+            trunk = k.startswith(("language_model.model.layers.", "model.layers.", "model.language_model.layers."))
+            if trunk and k.endswith(".weight") and k[:-7].split(".layers.", 1)[1].split(".", 1)[1] in targets:
+                shapes[k[:-7]] = v["shape"]
+r, rng, header, blob = 4, random.Random(5), {}, bytearray()
+def put(name, shape, vals):
+    global blob
+    data = struct.pack(f"<{len(vals)}f", *vals)
+    header[name] = {"dtype": "F32", "shape": shape, "data_offsets": [len(blob), len(blob) + len(data)]}
+    blob += data
+for m, (rows, cols) in sorted(shapes.items()):
+    bits = (quant.get(m) or {}).get("bits", quant.get("bits"))
+    d_in = cols * 32 // bits if bits else cols
+    put(m + ".lora_a", [d_in, r], [rng.gauss(0, 0.02) for _ in range(d_in * r)])
+    put(m + ".lora_b", [r, rows], [0.0] * (r * rows) if mode == "zero" else [rng.gauss(0, 0.02) for _ in range(r * rows)])
+if mode == "stray":
+    put("language_model.model.layers.0.mlp.not_a_projection.lora_a", [8, r], [0.0] * (8 * r))
+    put("language_model.model.layers.0.mlp.not_a_projection.lora_b", [r, 8], [0.0] * (8 * r))
+hj = json.dumps(header).encode()
+open(os.path.join(out, "adapters.safetensors"), "wb").write(struct.pack("<Q", len(hj)) + hj + blob)
+json.dump({"fine_tune_type": "lora", "num_layers": -1, "lora_parameters": {"rank": r, "scale": 20.0}},
+          open(os.path.join(out, "adapter_config.json"), "w"))
+print(len(shapes))
+PY
+}
+q_boot() { # q_boot <model dir> [args...]: a server on that one model; 1 when it never became healthy
+  local dir="$1"; shift
+  srv_preclean "$PORT"
+  HOME="$TMP" "$BIN" --serve --port "$PORT" --model "$dir" --no-mtp --no-pld --no-drafter --prefix-cache-entries 0 "$@" >"$LOG" 2>&1 &
+  SRV=$!
+  srv_wait_health "http://127.0.0.1:$PORT" 600 0.5 "$SRV"
+}
+q_greedy() { # q_greedy <model id>: both prompts' greedy completions, concatenated
+  local p out=""
+  for p in "The capital of France is" "Write one sentence about the sea."; do
+    out+="$(curl -s -m 300 "http://127.0.0.1:$PORT/v1/completions" -H 'Content-Type: application/json' \
+      -d "$(python3 -c 'import json,sys;print(json.dumps({"model":sys.argv[1],"prompt":sys.argv[2],"max_tokens":32,"temperature":0}))' "$1" "$p")" \
+      | python3 -c 'import json,sys;print(json.load(sys.stdin)["choices"][0]["text"])')|"
+  done
+  printf '%s' "$out"
+}
+q_refused() { # q_refused <reason grep>: the server came up and served nothing, and the log names the reason
+  local up=0
+  curl -sf -m 5 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && \
+    curl -s -m 300 "http://127.0.0.1:$PORT/v1/completions" -H 'Content-Type: application/json' \
+      -d "{\"model\":\"$Q_ID\",\"prompt\":\"hi\",\"max_tokens\":2}" | grep -q '"choices"' && up=1
+  [ $up -eq 0 ] && grep -q "$1" "$LOG"
+}
+q_pack() {
+  local dir="$1" name; name="$(basename "$1")"
+  echo "== [Q] $name"
+  [ -f "$dir/config.json" ] || { skip "[Q] $name (not at $dir)"; return; }
+  Q_ID="$name"
+  local n; n="$(q_emit "$dir" "$TMP/qzero" zero)" && q_emit "$dir" "$TMP/qrand" random >/dev/null &&
+    q_emit "$dir" "$TMP/qstray" stray >/dev/null || { bad "[Q] $name: could not write the adapters"; return; }
+  q_boot "$dir" || { bad "[Q] $name: bare server did not start" "$(tail -3 "$LOG")"; return; }
+  local bare; bare="$(q_greedy "$Q_ID")"; q_stop
+  q_boot "$dir" --lora "$TMP/qzero" || { bad "[Q] $name: zero-B adapter did not load" "$(tail -3 "$LOG")"; return; }
+  grep -q '\[lora\] attached' "$LOG" && ok "[Q] $name: zero-B adapter attaches ($n projections in the file)" || bad "[Q] $name: no attach line"
+  [ "$(q_greedy "$Q_ID")" = "$bare" ] && ok "[Q] $name: zero-B output is byte-identical to bare" || bad "[Q] $name: zero-B output differs from bare"
+  q_stop
+  q_boot "$dir" --lora "$TMP/qrand" || { bad "[Q] $name: random adapter did not load" "$(tail -3 "$LOG")"; return; }
+  local r1; r1="$(q_greedy "$Q_ID")"; q_stop
+  [ "$r1" != "$bare" ] && ok "[Q] $name: a random adapter changes the output" || bad "[Q] $name: a random adapter left the output unchanged"
+  q_boot "$dir" --lora "$TMP/qrand" || { bad "[Q] $name: random adapter did not reload"; return; }
+  [ "$(q_greedy "$Q_ID")" = "$r1" ] && ok "[Q] $name: a second server over it gives the same bytes" || bad "[Q] $name: adapted output not repeatable"
+  q_stop
+  q_boot "$dir" --lora "$TMP/qstray"
+  q_refused 'UnknownAdapterModule' && ok "[Q] $name: a tensor naming no projection fails the load by name" || bad "[Q] $name: stray tensor" "$(grep -i lora "$LOG" | tail -2)"
+  q_stop
+  q_boot "$dir" --lora-module "qa=$TMP/qrand"
+  q_refused 'not served on qwen3_5' && ok "[Q] $name: --lora-module is refused by name" || bad "[Q] $name: --lora-module" "$(grep -i lora "$LOG" | tail -2)"
+  q_stop
+}
+Q_PLAIN="${TEXT_LORA_PLAIN:-$MODELS/mlx-community/Qwen3.5-4B-MLX-4bit}"
+q_pack "$Q_PLAIN"
+[ -n "${TEXT_LORA_PRISM:-}" ] && q_pack "$TEXT_LORA_PRISM" || skip "[Q] Prism (set TEXT_LORA_PRISM to a prism_hadamard_qwen35 pack)"
+if [ -n "${TEXT_LORA_MOE:-}" ] && [ -f "$Q_PLAIN/config.json" ]; then
+  Q_ID="$(basename "$TEXT_LORA_MOE")"
+  q_emit "$Q_PLAIN" "$TMP/qmoe" random >/dev/null
+  q_boot "$TEXT_LORA_MOE" --lora "$TMP/qmoe"
+  q_refused 'takes no text adapter' && ! grep -qi '\[load\] trunk' "$LOG" \
+    && ok "[Q] a routed-expert pack is refused by name before its weights load" || bad "[Q] MoE refusal" "$(tail -3 "$LOG")"
+  q_stop
+else skip "[Q] MoE (set TEXT_LORA_MOE to a qwen3_5_moe pack)"; fi
 
 if [ ! -d "$MODEL" ]; then skip "arms [1]-[5] (no model at $MODEL)"; exit $rc; fi
 

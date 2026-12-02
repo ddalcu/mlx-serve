@@ -18,6 +18,7 @@ const row_exact = @import("../../sdk/bases/blocks/row_exact.zig");
 const naxAvailable = @import("../../mlx/device.zig").naxAvailable;
 const qmm_int8 = @import("../../sdk/blocks/qmm/qmm_int8.zig");
 const rht = @import("../../sdk/quant/hadamard/rht.zig");
+const lora = @import("../../sdk/weights/lora.zig");
 const rope_scaling = @import("../../sdk/config/rope_scaling.zig");
 const scaled = @import("../../sdk/blocks/rope/scaled.zig");
 const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
@@ -249,6 +250,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
         }
         d.base.weights = try trunk(Prism, m, &r, c, d.layers);
         try bindRotations(m.rht.?, &d.base.weights, d.layers, r.neg_scale, s);
+        if (lora.launchFor(ctx.model_dir.slice()).any()) try attachLora(Prism, m, d.layers, ctx.model_dir.slice(), act, s);
     } else {
         m.body = .{ .dense = .{ .base = .{ .weights = undefined, .shared = shared, .a = gpa, .s = s, .placeholders = ctx.parsed.placeholder_ids }, .layers = try gpa.alloc(Dense.Layer, c.num_hidden_layers) } };
         const d = &m.body.dense;
@@ -257,9 +259,128 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
             L.mlp = try denseMlp(m, &r, c, i, s);
         }
         d.base.weights = try trunk(Dense, m, &r, c, d.layers);
-        d.base.row_exact = rowLane(d.layers, &d.base.weights.head);
+        // `caps.lora` holds only for a dense pack (config.zig), so the host has refused the adapter on any other.
+        const adapted = lora.launchFor(ctx.model_dir.slice()).any();
+        if (adapted) try attachLora(Dense, m, d.layers, ctx.model_dir.slice(), act, s);
+        // An adapted trunk takes no row lane: its deltas are not row-exact, and the lane tiles weights in place.
+        d.base.row_exact = if (adapted) .off else rowLane(d.layers, &d.base.weights.head);
     }
     return m;
+}
+
+/// `[in, out]` of a stored projection: a dense (bf16/f16) weight is kept transposed for one plain matmul
+/// (`qmatmulBits`); a quantized one is `[out, packed in]`, its in-width its sign vector's or the columns unpacked.
+fn dims(l: *const Linear) [2]c_int {
+    const sh = mlx.getShape(l.w);
+    if (l.s.ctx == null) return .{ sh[0], sh[1] };
+    if (l.signs.ctx != null) return .{ @intCast(mlx.mlx_array_size(l.signs)), sh[0] };
+    return .{ @divExact(sh[sh.len - 1] * 32, @as(c_int, @intCast(l.bits))), sh[0] };
+}
+
+/// The launch's `--lora` adapter (`sdk/weights/lora.zig`: PEFT or mlx-lm) over a dense trunk, plain (`Dense`:
+/// affine, fp-quant or bf16) or Prism, served unfused so a 2-bit pack keeps the delta a fold would round away. Every
+/// projection the adapter names gets its `lora.Ref` (on a Prism pack, A rotated into the projection's basis), each
+/// joined group the block-diagonal join of its parts' refs, all in the trunk's activation dtype `act` (never a
+/// weight's scales, which are `uint8` on an fp-quant pack). An attention projection's decode side copy (bf16 packs)
+/// takes the same adapter. A module no projection of this pack takes, or a shape that does not match, fails the load,
+/// never a silently unadapted layer. `--lora-module` aliases are refused: these refs are fixed at load, and a
+/// per-request adapter needs a forward that selects by `Forward.adapter_id`.
+fn attachLora(comptime Base: type, m: *Loaded, layers: []Base.Layer, model_dir: []const u8, act: mlx.mlx_dtype, s: mlx.mlx_stream) !void {
+    const lv = lora.launchFor(model_dir);
+    if (lv.modules.len > 0) {
+        log.err("[lora] {s}: --lora-module is not served on qwen3_5; pass the adapter as --lora\n", .{model_dir});
+        return error.Qwen35LoraModules;
+    }
+    const single = lv.single.?;
+    var ad = try lora.loadPeft(std.Io.Threaded.global_single_threaded.io(), gpa, single.path, .qwen3_5, single.scale, true);
+    defer {
+        gpa.free(ad.name);
+        ad.file.deinit();
+    }
+    const block: c_int = if (m.rht) |reg| reg.block else 0;
+    var n: usize = 0;
+    var taken: usize = 0;
+    var rotated_a: usize = 0;
+    var nb: [96]u8 = undefined;
+    for (layers, 0..) |*L, i| {
+        const Named = struct { name: []const u8, l: *Linear };
+        var list: [9]Named = undefined;
+        var k: usize = 0;
+        switch (L.mixer) {
+            .first => |*g| {
+                if (g.combined) return error.LoraUnsupportedLayout;
+                if (g.qkv.w.ctx == null) return error.LoraUnsupportedLayout; // q/k/v at separate widths
+                for ([_]Named{ .{ .name = "linear_attn.in_proj_qkv", .l = &g.qkv }, .{ .name = "linear_attn.in_proj_z", .l = &g.z }, .{ .name = "linear_attn.in_proj_a", .l = &g.a }, .{ .name = "linear_attn.in_proj_b", .l = &g.b }, .{ .name = "linear_attn.out_proj", .l = &g.out } }) |x| {
+                    list[k] = x;
+                    k += 1;
+                }
+            },
+            .second => |*a| for ([_]Named{ .{ .name = "self_attn.q_proj", .l = &a.q.lin }, .{ .name = "self_attn.k_proj", .l = &a.k.lin }, .{ .name = "self_attn.v_proj", .l = &a.v.lin }, .{ .name = "self_attn.o_proj", .l = &a.o.lin } }) |x| {
+                list[k] = x;
+                k += 1;
+            },
+        }
+        for ([_]Named{ .{ .name = "mlp.gate_proj", .l = &L.mlp.gate }, .{ .name = "mlp.up_proj", .l = &L.mlp.up }, .{ .name = "mlp.down_proj", .l = &L.mlp.down } }) |x| {
+            list[k] = x;
+            k += 1;
+        }
+        for (list[0..k]) |x| {
+            const module = try std.fmt.bufPrint(&nb, "layers.{d}.{s}", .{ i, x.name });
+            const e = ad.file.find(module) orelse continue;
+            taken += 1;
+            const in, const out = dims(x.l);
+            const ash = mlx.getShape(e.at);
+            const bsh = mlx.getShape(e.bt);
+            if (ash[0] != in or bsh[1] != out) {
+                log.err("[lora] {s}: A {any} / B {any} do not fit the projection [{d} -> {d}]\n", .{ module, ash, bsh, in, out });
+                return error.LoraShape;
+            }
+            const signs: ?Array = if (x.l.rotatesInput()) x.l.signs else null;
+            const ref = try lora.textRef(e.at, e.bt, signs, block, e.scale, act, s);
+            try m.owned.own(ref.at);
+            try m.owned.own(ref.bt);
+            x.l.lora_refs[0] = ref;
+            x.l.lora_count = 1;
+            n += 1;
+            if (signs != null) rotated_a += 1;
+        }
+        // Joined groups read one input: the join carries its parts' deltas, block-diagonal.
+        switch (L.mixer) {
+            .first => |*g| if (g.in.built()) {
+                if (try lora.joinRefs(&.{ refOf(&g.qkv), refOf(&g.z), refOf(&g.a), refOf(&g.b) }, &g.in.widths, s)) |j| try attachJoined(m, &g.in.lin, j);
+            },
+            .second => |*a| {
+                if (a.qkv.built()) if (try lora.joinRefs(&.{ refOf(&a.q.lin), refOf(&a.k.lin), refOf(&a.v.lin) }, a.qkv.widths[0..3], s)) |j| try attachJoined(m, &a.qkv.lin, j);
+                // The decode side copy is the same projection requantized: it carries the same adapter.
+                for ([_]*@TypeOf(a.q){ &a.q, &a.k, &a.v, &a.o }) |p| if (p.dq.w.ctx != null) {
+                    p.dq.lora_refs = p.lin.lora_refs;
+                    p.dq.lora_count = p.lin.lora_count;
+                };
+            },
+        }
+        if (L.mlp.gu.built()) {
+            if (try lora.joinRefs(&.{ refOf(&L.mlp.gate), refOf(&L.mlp.up) }, L.mlp.gu.widths[0..2], s)) |j| try attachJoined(m, &L.mlp.gu.lin, j);
+        }
+    }
+    if (taken != ad.file.entries.len) {
+        log.err("[lora] {s}: {d} of {d} adapter modules name no projection of this pack\n", .{ ad.name, ad.file.entries.len - taken, ad.file.entries.len });
+        return error.LoraUnmatched;
+    }
+    const meta = try gpa.alloc(lora.AdapterMeta, 1);
+    meta[0] = .{ .alias = "", .name = try gpa.dupe(u8, ad.name), .scale = ad.scale, .folded = false, .digest = ad.digest };
+    lora.publishProps(model_dir, meta);
+    log.info("[lora] attached {d} projections/groups ({d} with A rotated into the Hadamard basis), scale {d}, {s}\n", .{ n, rotated_a, ad.scale, @tagName(act) });
+}
+
+fn refOf(l: *const Linear) ?*const lora.Ref {
+    return if (l.lora_count > 0) &l.lora_refs[0] else null;
+}
+
+fn attachJoined(m: *Loaded, l: *Linear, j: lora.Ref) !void {
+    try m.owned.own(j.at);
+    try m.owned.own(j.bt);
+    l.lora_refs[0] = j;
+    l.lora_count = 1;
 }
 
 fn denseMlp(m: *Loaded, r: *ld.Reader, c: *const config.Config, i: usize, s: mlx.mlx_stream) !b.mlp.GatedMlp.Weights {
@@ -615,6 +736,8 @@ pub fn layerWeight(mp: *anyopaque, layer: u32, which: abi.LayerWeight, out: *qua
         },
     };
     if (l.w.ctx == null) return none;
+    // An adapted projection is never lent: a reader of the bare weight would drop its delta.
+    if (l.lora_count > 0) return none;
     return ld.trunkWeight(l, out);
 }
 

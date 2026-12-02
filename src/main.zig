@@ -166,9 +166,9 @@ fn printUsage(io: std.Io) void {
         \\
         \\Options:
         \\  --model <dir>       Path to MLX model directory
-        \\  --lora <spec>       Apply a PEFT LoRA adapter to the model: a directory
-        \\                      with adapter_config.json, or a safetensors file;
-        \\                      optional trailing :<scale> overrides alpha/r
+        \\  --lora <spec>       Apply a LoRA adapter (PEFT or mlx-lm) to the model: a
+        \\                      directory with adapter_config.json, or a safetensors
+        \\                      file; optional trailing :<scale> overrides its scale
         \\  --lora-module <a>=<spec>[:<scale>]
         \\                      Serve an adapter as its own model named <alias>
         \\                      beside the base (one resident base, repeatable;
