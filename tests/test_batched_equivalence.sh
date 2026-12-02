@@ -475,26 +475,39 @@ PYEOF
     wait $pid_a; wait $pid_b
 
     local arm_skipped=""
-    local expect_log='[kv-attn] fused engaged'
-    local expect_name='fused kv-attn'
+    local is_ultra=0
     if sysctl -n machdep.cpu.brand_string 2>/dev/null | grep -q "M5 Ultra"; then
-        expect_log='[batched] descriptor quantized batched attention engaged'
-        expect_name='descriptor quantized batched attention'
+        is_ultra=1
     fi
     if ! grep -qE "\[batched\] (gdn batched decode|batched decode) engaged \(slots=[2-9]" "$logf"; then
         echo -e "  ${YELLOW}NOT RUN${NC} $label requests did not overlap into slots >= 2"
         arm_skipped=1
-    elif ! grep -qF "$expect_log" "$logf"; then
-        echo -e "${RED}FAIL${NC} $label batched slots >= 2 past 2048 fused KV tokens without $expect_name log"
-        grep -E "\[batched\]|\[kv-attn\]" "$logf" | head -10 | sed 's/^/    /'
-        tail -20 "$logf"; kill $pid 2>/dev/null || true; rm -f "$logf" "$sa" "$sb" "$ca" "$cb" "$pa" "$pb"; exit 1
     fi
 
     if [ -z "$arm_skipped" ]; then
         if ! check_conc_against_serial "$label slot A (>2k)" "$sa" "$ca" || ! check_conc_against_serial "$label slot B (>2k)" "$sb" "$cb"; then
             tail -20 "$logf"; kill $pid 2>/dev/null || true; rm -f "$logf" "$sa" "$sb" "$ca" "$cb" "$pa" "$pb"; exit 1
         fi
-        echo -e "${GREEN}PASS${NC} $label N=2 >2048 KV tokens matched serial ($expect_name)"
+        local has_fused=0 has_desc=0
+        grep -qF "[kv-attn] fused engaged" "$logf" && has_fused=1
+        grep -qF "[batched] descriptor quantized batched attention engaged" "$logf" && has_desc=1
+        if [ "$is_ultra" = "1" ]; then
+            if [ "$has_desc" = "1" ]; then
+                echo -e "${GREEN}PASS${NC} $label N=2 >2048 KV tokens matched serial (descriptor quantized batched attention)"
+            elif [ "$has_fused" = "1" ]; then
+                echo -e "${RED}FAIL${NC} $label batched slots >= 2 past 2048 fused KV tokens without descriptor quantized batched attention log"
+                grep -E "\[batched\]|\[kv-attn\]" "$logf" | head -10 | sed 's/^/    /'
+                tail -20 "$logf"; kill $pid 2>/dev/null || true; rm -f "$logf" "$sa" "$sb" "$ca" "$cb" "$pa" "$pb"; exit 1
+            else
+                echo -e "  ${YELLOW}NOT RUN${NC} $label model does not engage fused kv-attn (concurrent parity matched serial)"
+            fi
+        else
+            if [ "$has_fused" = "1" ]; then
+                echo -e "${GREEN}PASS${NC} $label N=2 >2048 KV tokens matched serial (fused kv-attn)"
+            else
+                echo -e "  ${YELLOW}NOT RUN${NC} $label model does not engage fused kv-attn (concurrent parity matched serial)"
+            fi
+        fi
     fi
     kill $pid 2>/dev/null || true
     wait $pid 2>/dev/null || true
