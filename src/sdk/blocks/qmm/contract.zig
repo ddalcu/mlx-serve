@@ -21,6 +21,7 @@ const kc = @import("../../testing/kernel_contract/root.zig");
 const rowqmv = @import("rowqmv.zig");
 const qmv2 = @import("qmv2.zig");
 const mxfp8_qmv = @import("mxfp8_qmv.zig");
+const mxfp8_nax = @import("mxfp8_nax.zig");
 const simd_qmm = @import("simd_qmm.zig");
 const lane_qmm = @import("lane_qmm.zig");
 const device = @import("../../../mlx/device.zig");
@@ -616,6 +617,8 @@ const Q2 = struct {
 // ── mxfp8_qmv: e4m3 weights, an e8m0 exponent per 32 ──
 
 const fp8_launch = metal.Launch{ .name = "mlxserve_mxfp8_qmv", .inputs = &.{ "x", "w_q", "scales" }, .outputs = &.{"y"}, .source = kernelSource("kernels/qmm/mxfp8_qmv.metal"), .header = mxfp8_qmv.HEADER, .tg_bytes = 0, .m1 = 832, .m2 = 832, .min_gen = 16 };
+const fp8_nax_native_launch = metal.Launch{ .name = "mlxserve_mxfp8_nax_fp8", .inputs = &.{ "x", "w_q", "scales" }, .outputs = &.{"y"}, .source = mxfp8_nax.SOURCE, .header = mxfp8_nax.HEADER_NATIVE, .tg_bytes = 10240, .offline = false, .min_gen = 17 };
+const fp8_nax_dq_launch = metal.Launch{ .name = "mlxserve_mxfp8_nax_dq", .inputs = &.{ "x", "w_q", "scales" }, .outputs = &.{"y"}, .source = mxfp8_nax.SOURCE, .header = mxfp8_nax.HEADER_DQ, .tg_bytes = 20480, .offline = false, .min_gen = 17 };
 
 /// An e4m3 byte's value (the OCP fn variant: no infinities; the kernel reads S.1111.111, MLX's NaN, as 480, so the
 /// fills never draw it).
@@ -626,112 +629,138 @@ fn e4m3(b: u8) f64 {
     return sign * if (e == 0) m / 8 * 0x1p-6 else (1 + m / 8) * std.math.pow(f64, 2, @floatFromInt(e - 7));
 }
 
-/// The MXFP8 GEMV at 1..MAX_ROWS rows: rows are input rows.
-const Fp8 = struct {
-    rig: metal.Rig,
-    launch: *const metal.Launch,
-    dt: mlx.mlx_dtype,
-    arena: std.heap.ArenaAllocator,
-    shape: Shape = undefined,
-    x: []f64 = &.{},
-    /// Each weight's value times its block's scale, as float64.
-    w: []f64 = &.{},
-    args: [3]mlx.mlx_array = undefined,
+/// MXFP8 matmul contract shared by mxfp8_qmv (1..8 rows) and mxfp8_nax (9..32 rows on M5+ NAX).
+fn Fp8Kernel(comptime is_nax: bool) type {
+    return struct {
+        const Self = @This();
+        rig: metal.Rig,
+        launch: *const metal.Launch,
+        dt: mlx.mlx_dtype,
+        native: bool,
+        arena: std.heap.ArenaAllocator,
+        shape: Shape = undefined,
+        x: []f64 = &.{},
+        /// Each weight's value times its block's scale, as float64.
+        w: []f64 = &.{},
+        args: [3]mlx.mlx_array = undefined,
 
-    fn init(a: std.mem.Allocator, dt: mlx.mlx_dtype) Fp8 {
-        return .{ .rig = metal.Rig.init(a), .launch = &fp8_launch, .dt = dt, .arena = .init(a) };
-    }
-
-    pub fn deinit(self: *Fp8) void {
-        self.rig.deinit();
-        self.arena.deinit();
-    }
-
-    pub fn geometry(self: *const Fp8, shape: Shape) ?metal.Geometry {
-        if (shape.rows < 1 or shape.rows > mxfp8_qmv.MAX_ROWS or shape.k % 32 != 0 or shape.n == 0) return null;
-        var g = metal.Geometry{ .grid = .{ 32, cInt(shape.n), 1 }, .tg = .{ 32, 4, 1 } };
-        g.out(&.{ cInt(shape.rows), cInt(shape.n) }, self.dt);
-        g.dtype("T", self.dt);
-        g.int("K", shape.k);
-        g.int("N", shape.n);
-        g.int("M", shape.rows);
-        return g;
-    }
-
-    pub fn prepare(self: *Fp8, shape: Shape, fill: spec.Fill, seed: u64) !bool {
-        if (self.geometry(shape) == null) return false;
-        self.shape = shape;
-        _ = self.arena.reset(.retain_capacity);
-        const a = self.arena.allocator();
-        var prng = std.Random.DefaultPrng.init(seed);
-        const rng = prng.random();
-        const n = shape.n;
-        const k = shape.k;
-        self.x = try host.uniform(a, rng, shape.rows * k, -1, 1, self.dt);
-        const bytes = try a.alloc(u8, n * k);
-        const exps = try a.alloc(f64, n * k / 32);
-        if (fill == .stress) {
-            // Integer weights 0..15 (exact in e4m3) under unit scales.
-            const codes = try a.alloc(u32, n * k);
-            stressCodes(rng, codes, n, k, 0, 15, false);
-            for (bytes, codes) |*b, c| {
-                b.* = 0;
-                while (e4m3(b.*) != @as(f64, @floatFromInt(c))) b.* += 1;
-            }
-            @memset(exps, 127);
-            stressX(self.x, shape.rows, k, stressA(k, 15));
-        } else {
-            for (bytes) |*b| {
-                b.* = rng.int(u8);
-                if (b.* & 0x7f == 0x7f) b.* -= 1;
-            }
-            for (exps) |*e| e.* = @floatFromInt(rng.intRangeAtMost(u8, 120, 130));
-            if (fill == .nonfinite) host.plant(self.x, shape.rows, k);
+        fn init(a: std.mem.Allocator, dt: mlx.mlx_dtype) Self {
+            const native = is_nax and dt == .float16 and mxfp8_nax.nativeFp8Supported();
+            const l = if (!is_nax) &fp8_launch else if (native) &fp8_nax_native_launch else &fp8_nax_dq_launch;
+            return .{ .rig = metal.Rig.init(a), .launch = l, .dt = dt, .native = native, .arena = .init(a) };
         }
-        self.w = try a.alloc(f64, n * k);
-        for (self.w, bytes, 0..) |*w, b, i| w.* = e4m3(b) * std.math.pow(f64, 2, exps[i / 32] - 127);
-        const words = try a.alloc(f64, n * k / 4);
-        for (words, 0..) |*wd, i| wd.* = @floatFromInt(std.mem.readInt(u32, bytes[4 * i ..][0..4], .little));
-        self.rig.reset();
-        self.args = .{
-            try self.rig.input(self.dt, &.{ cInt(shape.rows), cInt(k) }, self.x),
-            try self.rig.input(.uint32, &.{ cInt(n), cInt(k / 4) }, words),
-            try self.rig.input(.uint8, &.{ cInt(n), cInt(k / 32) }, exps),
-        };
-        return true;
-    }
 
-    pub fn run(self: *Fp8) !void {
-        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
-    }
+        pub fn deinit(self: *Self) void {
+            self.rig.deinit();
+            self.arena.deinit();
+        }
 
-    pub fn count(self: *const Fp8) usize {
-        return self.shape.rows * self.shape.n;
-    }
+        pub fn geometry(self: *const Self, shape: Shape) ?metal.Geometry {
+            if (shape.k == 0 or shape.k % 32 != 0 or shape.n == 0) return null;
+            if (is_nax) {
+                if (shape.rows < 1 or shape.rows > mxfp8_nax.MAX_ROWS) return null;
+                if (self.dt == .bfloat16 and shape.rows <= 16 and shape.n >= 8192 and shape.k >= 8192) return null;
+                const bm: c_int = if (!self.native and shape.rows > 16) 32 else 16;
+                const gx = @divTrunc(cInt(shape.n) + 31, 32);
+                const gy = @divTrunc(cInt(shape.rows) + bm - 1, bm);
+                var g = metal.Geometry{ .grid = .{ gx * 32 * mxfp8_nax.NSG, gy, 1 }, .tg = .{ 32 * mxfp8_nax.NSG, 1, 1 } };
+                g.out(&.{ cInt(shape.rows), cInt(shape.n) }, self.dt);
+                g.dtype("T", self.dt);
+                g.int("BM", bm);
+                g.int("NSG", mxfp8_nax.NSG);
+                return g;
+            }
+            if (shape.rows < 1 or shape.rows > mxfp8_qmv.MAX_ROWS) return null;
+            var g = metal.Geometry{ .grid = .{ 32, cInt(shape.n), 1 }, .tg = .{ 32, 4, 1 } };
+            g.out(&.{ cInt(shape.rows), cInt(shape.n) }, self.dt);
+            g.dtype("T", self.dt);
+            g.int("K", shape.k);
+            g.int("N", shape.n);
+            g.int("M", shape.rows);
+            return g;
+        }
 
-    pub fn reference(self: *const Fp8, want: []f64, mag: []f64) !void {
-        const k = self.shape.k;
-        const n = self.shape.n;
-        for (0..self.shape.rows) |r| for (0..n) |j| {
-            const y = decoded(self.x[r * k ..][0..k], self.w[j * k ..][0..k], null);
-            want[r * n + j] = y.v;
-            mag[r * n + j] = host.allowance(y.e);
-        };
-    }
+        pub fn prepare(self: *Self, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+            if (self.geometry(shape) == null) return false;
+            self.shape = shape;
+            _ = self.arena.reset(.retain_capacity);
+            const a = self.arena.allocator();
+            var prng = std.Random.DefaultPrng.init(seed);
+            const rng = prng.random();
+            const n = shape.n;
+            const k = shape.k;
+            self.x = try host.uniform(a, rng, shape.rows * k, -1, 1, self.dt);
+            const bytes = try a.alloc(u8, n * k);
+            const exps = try a.alloc(f64, n * k / 32);
+            if (fill == .stress) {
+                // Integer weights 0..15 (exact in e4m3) under unit scales.
+                const codes = try a.alloc(u32, n * k);
+                stressCodes(rng, codes, n, k, 0, 15, false);
+                for (bytes, codes) |*b, c| {
+                    b.* = 0;
+                    while (e4m3(b.*) != @as(f64, @floatFromInt(c))) b.* += 1;
+                }
+                @memset(exps, 127);
+                stressX(self.x, shape.rows, k, stressA(k, 15));
+            } else {
+                for (bytes) |*b| {
+                    b.* = rng.int(u8);
+                    if (b.* & 0x7f == 0x7f) b.* -= 1;
+                }
+                for (exps) |*e| e.* = @floatFromInt(rng.intRangeAtMost(u8, 120, 130));
+                if (fill == .nonfinite) host.plant(self.x, shape.rows, k);
+            }
+            self.w = try a.alloc(f64, n * k);
+            for (self.w, bytes, 0..) |*w, b, i| w.* = e4m3(b) * std.math.pow(f64, 2, exps[i / 32] - 127);
+            const words = try a.alloc(f64, n * k / 4);
+            for (words, 0..) |*wd, i| wd.* = @floatFromInt(std.mem.readInt(u32, bytes[4 * i ..][0..4], .little));
+            self.rig.reset();
+            self.args = .{
+                try self.rig.input(self.dt, &.{ cInt(shape.rows), cInt(k) }, self.x),
+                try self.rig.input(.uint32, &.{ cInt(n), cInt(k / 4) }, words),
+                try self.rig.input(.uint8, &.{ cInt(n), cInt(k / 32) }, exps),
+            };
+            return true;
+        }
 
-    pub fn simulate(self: *const Fp8, acc: spec.Accum, order: spec.Order, out: []f64) !void {
-        try simDots(self.rig.a, self.x, self.w, self.shape.rows, self.shape.n, self.shape.k, acc, order, out);
-    }
+        pub fn run(self: *Self) !void {
+            try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+        }
 
-    fn wrapper(self: *Fp8) ![]const u8 {
-        const xfm = @import("../../../mlx/device.zig");
-        xfm.device_gen_override = .{ .gen = 17, .phone = false };
-        defer xfm.device_gen_override = null;
-        const got = (try mxfp8_qmv.linear(self.args[0], self.args[1], self.args[2], self.rig.stream())) orelse return error.Declined;
-        defer _ = mlx.mlx_array_free(got);
-        return self.rig.bytesOf(&.{got});
-    }
-};
+        pub fn count(self: *const Self) usize {
+            return self.shape.rows * self.shape.n;
+        }
+
+        pub fn reference(self: *const Self, want: []f64, mag: []f64) !void {
+            const k = self.shape.k;
+            const n = self.shape.n;
+            for (0..self.shape.rows) |r| for (0..n) |j| {
+                const y = decoded(self.x[r * k ..][0..k], self.w[j * k ..][0..k], null);
+                want[r * n + j] = y.v;
+                mag[r * n + j] = host.allowance(y.e);
+            };
+        }
+
+        pub fn simulate(self: *const Self, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+            try simDots(self.rig.a, self.x, self.w, self.shape.rows, self.shape.n, self.shape.k, acc, order, out);
+        }
+
+        fn wrapper(self: *Self) ![]const u8 {
+            const xfm = @import("../../../mlx/device.zig");
+            xfm.device_gen_override = .{ .gen = 17, .phone = false };
+            defer xfm.device_gen_override = null;
+            const got = if (is_nax)
+                (try mxfp8_nax.linear(self.args[0], self.args[1], self.args[2], self.rig.stream())) orelse return error.Declined
+            else
+                (try mxfp8_qmv.linear(self.args[0], self.args[1], self.args[2], self.rig.stream())) orelse return error.Declined;
+            defer _ = mlx.mlx_array_free(got);
+            return self.rig.bytesOf(&.{got});
+        }
+    };
+}
+
+const Fp8 = Fp8Kernel(false);
+const Fp8Nax = Fp8Kernel(true);
 
 // ── simd_qmm: row-exact 4/6/8-bit, group-64 GEMMs on simdgroup matrices (any Apple GPU) ──
 
@@ -2103,6 +2132,7 @@ fn q2Tiles(kind: Q2Kind) [3]spec.Tile {
 /// DeepSeek-V4.1's and MiMo's MXFP8 projections on M4 and M5 (hidden 4096, a tensor-parallel rank's 320-wide expert
 /// half, K not a whole 512 step), 1..8 rows.
 const fp8_served = [_]Shape{ shp(1, 640, 4096), shp(8, 640, 2560), shp(3, 512, 320) };
+const fp8_nax_served = [_]Shape{ shp(12, 640, 2560), shp(16, 640, 4096), shp(32, 512, 320) };
 
 /// The row-exact decode's projections on M1..M4 (and wherever lane_qmm declines): Nemotron-H (2688, 1856) and dense
 /// qwen3_5 widths (4096, 1024), both K-chunk counts (16 to N 2048, 8 past it). scalar: one row; rows: 2..3 at 4 bits;
@@ -2217,6 +2247,11 @@ pub fn register(set: *kc.Set) !void {
     inline for (rq_expert_registrations) |r| try set.add(Rq, .init(a, r[2], r[1]), affineSpec(r[0], .bf16, r[3], .{ .{}, .{}, .{} }, null), null);
     inline for (q2_registrations) |r| try set.add(Q2, .init(a, r[1]), affineSpec(r[0], host.elemOf(r[1].dt), r[2], q2Tiles(r[1].kind), null), null);
     inline for (.{ .{ "mlxserve_mxfp8_qmv bf16", .bfloat16 }, .{ "mlxserve_mxfp8_qmv f16", .float16 } }) |r| try set.add(Fp8, .init(a, r[1]), affineSpec(r[0], host.elemOf(r[1]), &fp8_served, .{ .{ .size = 4, .step = 1, .min = 1 }, .{}, .{ .size = 512, .step = 32, .min = 32 } }, null), null);
+    inline for (.{ .{ "mlxserve_mxfp8_nax bf16", .bfloat16 }, .{ "mlxserve_mxfp8_nax f16", .float16 } }) |r| {
+        var sp = affineSpec(r[0], host.elemOf(r[1]), &fp8_nax_served, .{ .{ .size = 16, .step = 1, .min = 9 }, .{}, .{ .size = 32, .step = 32, .min = 32 } }, null);
+        sp.nax = true;
+        try set.add(Fp8Nax, .init(a, r[1]), sp, null);
+    }
     inline for (sq_registrations) |r| inline for (.{ 4, 6, 8 }) |bits| {
         const rows = if (r[1] > 0) std.fmt.comptimePrint(", {d} row{s}", .{ r[1], if (r[1] > 1) "s" else "" }) else "";
         var sp = affineSpec(std.fmt.comptimePrint("msv_simd_qmm_{t} ({d}-bit{s})", .{ r[0], bits, rows }), if (r[0] == .prep) .f32 else .bf16, r[2], r[3], null);
@@ -2264,12 +2299,12 @@ test "kernel contract qmm: each declared launch is the shipped wrapper's, byte f
     defer set.deinit();
     try register(&set);
     var at: usize = 0;
-    inline for (.{ .{ Rq, rq_registrations.len + rq_expert_registrations.len }, .{ Q2, q2_registrations.len }, .{ Fp8, 2 }, .{ Sq, sq_registrations.len * 3 - 4 }, .{ Lane, lane_registrations.len }, .{ Nax2, 2 }, .{ Int8, 2 }, .{ Router, 1 }, .{ Iq, 2 }, .{ LaneInt8, 3 }, .{ LaneQuant, 2 } }) |fam| {
+    inline for (.{ .{ Rq, rq_registrations.len + rq_expert_registrations.len }, .{ Q2, q2_registrations.len }, .{ Fp8, 2 }, .{ Fp8Nax, 2 }, .{ Sq, sq_registrations.len * 3 - 4 }, .{ Lane, lane_registrations.len }, .{ Nax2, 2 }, .{ Int8, 2 }, .{ Router, 1 }, .{ Iq, 2 }, .{ LaneInt8, 3 }, .{ LaneQuant, 2 } }) |fam| {
         for (set.kernels.items[at..][0..fam[1]]) |k| {
             const t: *fam[0] = @ptrCast(@alignCast(k.ctx));
             // simd_qmm's prep rides the frag chain; the tensor-unit kernels need NAX.
             if (fam[0] == Sq and t.kind == .prep) continue;
-            if ((fam[0] == Lane or fam[0] == Nax2 or fam[0] == Int8 or fam[0] == LaneInt8 or fam[0] == LaneQuant) and !device.naxAvailable()) continue;
+            if ((fam[0] == Fp8Nax or fam[0] == Lane or fam[0] == Nax2 or fam[0] == Int8 or fam[0] == LaneInt8 or fam[0] == LaneQuant) and !device.naxAvailable()) continue;
             for (k.spec.served) |shape| {
                 try std.testing.expect(try t.prepare(shape, .random, 7));
                 var prep: Sq = if (fam[0] == Sq) switch (t.bits) {

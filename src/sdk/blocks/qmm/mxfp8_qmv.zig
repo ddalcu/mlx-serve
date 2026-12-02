@@ -19,9 +19,6 @@ var engaged = false;
 /// `w` [N, K/4] u32 e4m3 words, `sc` [N, K/32] e8m0.
 pub fn linear(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, s: mlx.mlx_stream) !?mlx.mlx_array {
     if (!mlx.streamIsGpu(s)) return null;
-    // Measured on M4 (g16) and the M5 Ultra (g17); other generations keep MLX's kernel until someone measures them.
-    const g = @import("../../../mlx/device.zig").deviceGeneration();
-    if ((g.gen != 16 and g.gen != 17) or g.phone) return null;
     const dt = mlx.mlx_array_dtype(x);
     if (dt != .bfloat16 and dt != .float16) return null;
     const wsh = mlx.getShape(w);
@@ -34,7 +31,11 @@ pub fn linear(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, s: mlx.mlx_
     if (xsh.len == 0 or xsh.len > 8 or xsh[xsh.len - 1] != K) return null;
     var rows: c_int = 1;
     for (xsh[0 .. xsh.len - 1]) |d| rows *= d;
-    if (rows < 1 or rows > MAX_ROWS) return null;
+    if (rows > MAX_ROWS) return @import("mxfp8_nax.zig").linear(x, w, sc, s);
+    if (rows < 1) return null;
+    // Measured on M4 (g16) and the M5 Ultra (g17); other generations keep MLX's kernel until someone measures them.
+    const g = @import("../../../mlx/device.zig").deviceGeneration();
+    if ((g.gen != 16 and g.gen != 17) or g.phone) return null;
 
     if (kernel == null) {
         const ins = [_][*:0]const u8{ "x", "w_q", "scales" };
