@@ -90,6 +90,7 @@ plugins.qwen4_exp.trunk.moe.moeMLP2WithRouter.Once.logged.4
 sdk.blocks.moe.moe_cuda.env_enabled
 sdk.blocks.moe.moe_prefill_cuda.env_enabled
 sdk.blocks.qmm.lane_qmm.mdims_cache
+sdk.blocks.qmm.mxfp8_nax.native_fp8_cache
 sdk.blocks.qmm.qmm_int8.cfg_cache
 sdk.blocks.qmm.qmv2.cfg_cache
 sdk.blocks.qmm.qmv2.rows_cfg_cache

@@ -657,7 +657,7 @@ fn Fp8Kernel(comptime is_nax: bool) type {
 
         pub fn geometry(self: *const Self, shape: Shape) ?metal.Geometry {
             if (is_nax) {
-                const p = mxfp8_nax.plan(self.dt, cInt(shape.rows), cInt(shape.n), cInt(shape.k), self.use_native, true) orelse return null;
+                const p = mxfp8_nax.plan(self.dt, cInt(shape.rows), cInt(shape.n), cInt(shape.k), self.use_native) orelse return null;
                 var g = metal.Geometry{ .grid = .{ p.gx, p.gy, 1 }, .tg = .{ 32 * mxfp8_nax.NSG, 1, 1 } };
                 g.out(&.{ cInt(shape.rows), cInt(shape.n) }, self.dt);
                 g.dtype("T", self.dt);

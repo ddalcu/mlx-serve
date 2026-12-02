@@ -270,7 +270,7 @@ pub fn sums(a: std.mem.Allocator, k: Kernel, seed: u64) !Verdict {
     for (s.served) |x| if (x.k > shape.k) {
         shape = x;
     };
-    shape.rows = @min(shape.rows, 4);
+    shape.rows = @max(@min(shape.rows, 4), s.tiles[0].min);
     if (!try k.vt.prepare(k.ctx, shape, .stress, seed)) return say(.fail, .sums, s.name, "refused a served shape", .{});
     const n = k.vt.count(k.ctx);
     const buf = try a.alloc(f64, 4 * n);

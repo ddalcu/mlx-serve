@@ -54,16 +54,14 @@ fn isNaxGpu() bool {
 }
 
 /// Shared dispatch geometry and gate used by both `linearWithNative` and `contract.zig`.
-/// `allow_gate4_rows` permits `rows == 4` solely for kernel_contract Gate 4 (`sums`).
-pub fn plan(dt: mlx.mlx_dtype, rows: c_int, n: c_int, k: c_int, use_native: bool, allow_gate4_rows: bool) ?Plan {
+pub fn plan(dt: mlx.mlx_dtype, rows: c_int, n: c_int, k: c_int, use_native: bool) ?Plan {
     const arm: Arm = switch (dt) {
         .float16 => if (use_native) .native_f16 else .dq_f16,
         .bfloat16 => .dq_bf16,
         else => return null,
     };
     if (arm.isNative() and !nativeFp8Supported()) return null;
-    const min_rows: c_int = if (allow_gate4_rows and rows == 4) 4 else MIN_ROWS;
-    if (rows < min_rows or rows > MAX_ROWS or n <= 0 or k <= 0 or @mod(k, 32) != 0) return null;
+    if (rows < MIN_ROWS or rows > MAX_ROWS or n <= 0 or k <= 0 or @mod(k, 32) != 0) return null;
     // Dequant TG staging trails MLX's register-dequant fp_qmv_nax on 8K+ shapes at <= 16 rows.
     if (!arm.isNative() and rows <= 16 and n >= 8192 and k >= 8192) return null;
     const bm: c_int = if (!arm.isNative() and rows > 16) 32 else 16;
@@ -107,7 +105,7 @@ pub fn linearWithNative(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, s
     var rows: c_int = 1;
     for (xsh[0 .. xsh.len - 1]) |d| rows *= d;
 
-    const p = plan(dt, rows, N, K, use_native, false) orelse return null;
+    const p = plan(dt, rows, N, K, use_native) orelse return null;
     const k = try getKernel(p.arm.isNative());
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
@@ -297,10 +295,13 @@ test "mxfp8 nax: row bounds, non-M5/phone GPU, CPU stream, and !use_native 8K+<=
     _ = mlx.mlx_array_free(routed);
 
     // Wide 8K+ shapes decline TG dequant at <= 16 rows (!use_native), while native f16 accepts.
-    try testing.expect(plan(.bfloat16, 16, 8192, 8192, false, false) == null);
-    try testing.expect(plan(.float16, 16, 8192, 8192, false, false) == null);
-    try testing.expect(plan(.bfloat16, 17, 8192, 8192, false, false) != null);
-    if (nativeFp8Supported()) try testing.expect(plan(.float16, 16, 8192, 8192, true, false) != null);
+    try testing.expect(plan(.bfloat16, 16, 8192, 8192, false) == null);
+    try testing.expect(plan(.float16, 16, 8192, 8192, false) == null);
+    try testing.expect(plan(.bfloat16, 17, 8192, 8192, false) != null);
+    if (nativeFp8Supported()) try testing.expect(plan(.float16, 16, 8192, 8192, true) != null);
+    // Rows == 4 is rejected uniformly across production and kernel_contract.
+    try testing.expect(plan(.bfloat16, 4, 640, 2560, false) == null);
+    try testing.expect(plan(.float16, 4, 640, 2560, false) == null);
     var w8k = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(w8k);
     try mlx.check(mlx.mlx_zeros(&w8k, &[_]c_int{ 8192, 2048 }, 2, .uint32, s));
