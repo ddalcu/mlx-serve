@@ -2732,9 +2732,12 @@ fn ptr(comptime T: type, k: kc.gates.Kernel) *T {
 /// against `buildTreeFromLogits`; mass, search, draw and accept chained against `sampleAndAcceptTree`.
 pub fn checkWrappers(a: std.mem.Allocator, items: []const kc.gates.Kernel) !void {
     try checkConv(a, ptr(Conv(0), items[7]), ptr(Conv(1), items[8]));
-    try checkConvNorm(a, ptr(ConvNorm, items[22]));
-    try checkHeads(a, ptr(Heads, items[23]));
-    try checkHeads(a, ptr(Heads, items[24]));
+    // The fused draft layers' wrappers serve where their gate takes them.
+    if (kernels.takes(.dflash2_fused)) {
+        try checkConvNorm(a, ptr(ConvNorm, items[22]));
+        try checkHeads(a, ptr(Heads, items[23]));
+        try checkHeads(a, ptr(Heads, items[24]));
+    }
     try checkTop(a, ptr(Shard, items[9]), ptr(Merge, items[10]));
     try checkTree(a, ptr(Shard, items[9]), ptr(Merge, items[10]), ptr(Edges, items[11]), ptr(Tree, items[12]));
     inline for (.{ false, true }) |masked| {

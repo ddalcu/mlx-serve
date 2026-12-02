@@ -145,7 +145,7 @@ pub fn normRows(g: *Graph, ld: kernels.Load, cfg: *const Config, eps: Array, y: 
 /// `token` (each sorted pair's row), with its soft-capped SwiGLU under `caps` in its epilogue, then the down:
 /// `[N, 1, hidden]` in `dt`, in the order of the sorted pairs `sel` (what MLX's gather leaves for `pickSum`).
 pub fn run(g: *Graph, L: *const Layer, cfg: *const Config, xq: Array, xs: Array, token: Array, sel: Array, caps: Array, dt: Dtype) !Array {
-    const ks: [2]*Kernel = if (verifyQmmNaxAvailable()) .{ &gate_up_coop_kernel, &down_coop_kernel } else .{ &gate_up_kernel, &down_kernel };
+    const ks: [2]*Kernel = if (kernels.takes(.pf_int8_experts_coop)) .{ &gate_up_coop_kernel, &down_coop_kernel } else .{ &gate_up_kernel, &down_kernel };
     return (try runOn(g, L, cfg, xq, xs, token, sel, caps, dt, ks))[2];
 }
 

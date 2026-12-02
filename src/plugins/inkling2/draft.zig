@@ -202,7 +202,7 @@ pub const Drafter = struct {
             d.fold_qb = try at.keep(qf[2]);
         }
         const rdt = ops.dtype(d.rnn.w);
-        if (config.optIn(.MLX_SERVE_INKLING2_MARKOV_Q8) and mlx.streamIsGpu(s) and (rdt == .bfloat16 or rdt == .float16) and @rem(rank, 4) == 0) {
+        if (kernels.takes(.markov_q8) and mlx.streamIsGpu(s) and (rdt == .bfloat16 or rdt == .float16) and @rem(rank, 4) == 0) {
             const h_int: c_int = @intCast(hidden);
             d.rnn_step = try at.keep(try g.contiguous(try g.sliceAxis(d.rnn.w, 1, 0, 2 * rank)));
             d.rnn_ctx = try at.keep(try g.contiguous(try g.sliceAxis(d.rnn.w, 1, 2 * rank, 2 * rank + 2 * h_int)));
@@ -726,7 +726,7 @@ pub const Drafter = struct {
         // `MLX_SERVE_INKLING2_MARKOV_Q8` (opt-in; off: the fold path below): the block rows' and newest mix's share of
         // each step's RNN input made once for the block, then one RNN step and one int8 fold a step.
         if (fused and law == null and d.fold_q8.ctx != null and kernels.markovQ8Runs(g, d.rnn_step, d.fold_q8, rank)) {
-            kernels.engaged(.MLX_SERVE_INKLING2_MARKOV_Q8);
+            kernels.engaged(.markov_q8);
             const st_c: c_int = @intCast(steps);
             const ctx_in = try g.concat(&.{ dense_rows, try g.broadcast(newest, &.{ 1, st_c, @intCast(d.hidden) }) }, 2);
             const k3 = try g.add(try g.matmul(ctx_in, try g.transpose(d.rnn_ctx, &.{ 1, 0 })), d.rnn_bias);

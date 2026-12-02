@@ -181,7 +181,7 @@ fn loadPack() !*Pack {
 }
 
 // Bar: the prompt's eval points as async evals (as served) give the bytes main's synchronous ones give
-// (`kernels.test_main.prefill_async`).
+// (`kernels.test_main` at `.prefill_async`).
 test "inkling2 pack: a prompt's async eval points leave the bytes synchronous ones leave (INKLING2_RELEASE)" {
     if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
@@ -195,7 +195,7 @@ test "inkling2 pack: a prompt's async eval points leave the bytes synchronous on
     const off = blk: {
         const saved = kernels.test_main;
         defer kernels.test_main = saved;
-        kernels.test_main.prefill_async = true;
+        kernels.test_main.set(.prefill_async, true);
         break :blk try prefill(xfm, prompt);
     };
     try testing.expect(!report("synchronous eval points against async", &on, &off));
@@ -290,7 +290,7 @@ test "inkling2 kernels: the tensor-unit prompt read behind an earlier chunk's ke
     try testing.expect(!failed);
 }
 
-// Bar: the tensor-unit read writes the bytes of the kernel its shuffled bias replaced (`TestMain.relnax_staged`, the
+// Bar: the tensor-unit read writes the bytes of the kernel its shuffled bias replaced (`TestControls.relnax_staged`, the
 // bias staged through threadgroup memory) at the release's shapes: a sliding first chunk, a sliding chunk behind an
 // earlier chunk's keys, a ragged last chunk (rows and keys) sliding and global, a global chunk behind 16,384 keys
 // (near and far blocks), and ragged chunks whose carried bias half crosses the window edge and R and starts at the
@@ -300,18 +300,18 @@ test "inkling2 kernels: the tensor-unit prompt read writes the staged kernel's b
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
     const a = testing.allocator;
-    const saved = kernels.test_main;
-    defer kernels.test_main = saved;
+    const saved = kernels.test_controls;
+    defer kernels.test_controls = saved;
     const cases = [_][3]c_int{ .{ 1024, 8192, 0 }, .{ 1024, 8161, 8192 }, .{ 1024, 6693, 16384 }, .{ 0, 6693, 16384 }, .{ 0, 8192, 16384 }, .{ 1024, 2085, 0 }, .{ 1024, 2085, 517 }, .{ 0, 2085, 517 } };
     var failed = false;
     for (cases, 0..) |c, ci| {
         const seed: u64 = 62000 + 10 * ci;
-        kernels.test_main.relnax_staged = true;
+        kernels.test_controls.relnax_staged = true;
         var g0 = ops.Graph.init(a, mlx.gpuStream());
         const want = try hostBytes(a, try chunkRead(&g0, c[0], c[1], c[2], seed, 0));
         g0.deinit();
         defer a.free(want);
-        kernels.test_main.relnax_staged = false;
+        kernels.test_controls.relnax_staged = false;
         for ([_]c_int{ 0, 1 }) |shift| {
             var g = ops.Graph.init(a, mlx.gpuStream());
             defer g.deinit();

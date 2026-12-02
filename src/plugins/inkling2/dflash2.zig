@@ -351,9 +351,9 @@ pub const Drafter = struct {
     }
 
     /// Whether a draft's layers take the fused launches (`headsOf`, `finishNorm`, `siluMul`), each bit for bit the
-    /// op chain it replaces; a test build sends them down that chain (`kernels.test_main.dflash2_draft`).
+    /// op chain it replaces: on NAX only (`takes(.dflash2_fused)`); M1-M4 keep the chain.
     fn fusedLayers(d: *const Drafter, g: *const Graph, dt: ops.Dtype) bool {
-        if (kernels.mainFor(.dflash2_draft)) return false;
+        if (!kernels.takes(.dflash2_fused)) return false;
         if (!mlx.streamIsGpu(g.s) or !kernels.enabled() or !(dt == .bfloat16 or dt == .float16)) return false;
         if (d.cfg.head_dim != 128) {
             kernels.declined(.dflash2_fused, "a head dim other than 128");
@@ -405,7 +405,7 @@ pub const Drafter = struct {
             .{ "NH", .{ .int = nh } },
             .{ "SEQ", .{ .int = s } },
         });
-        kernels.engaged(.dflash2_heads);
+        kernels.engaged(.dflash2_fused);
         return o;
     }
 
@@ -437,21 +437,21 @@ pub const Drafter = struct {
             },
             else => return e,
         };
-        kernels.engaged(.dflash2_conv_norm);
+        kernels.engaged(.dflash2_fused);
         return out;
     }
 
     /// `silu(gate) * up` over a joined `gate | up` projection in one launch: the SDK's table kernel, bit for bit the
     /// chain. Null: the caller keeps it.
     fn siluMul(g: *Graph, gu: Array) !?Array {
-        if (kernels.mainFor(.dflash2_plant)) {
+        if (@import("builtin").is_test and kernels.test_controls.dflash2_plant) {
             // The bit test's planted control: the same activation with its roundings left out.
             const f = try g.astype(gu, .float32);
             const half = @divExact(ops.shape(f)[2], 2);
             return try g.astype(try g.mul(try g.silu(try g.sliceAxis(f, 2, 0, half)), try g.sliceAxis(f, 2, half, 2 * half)), ops.dtype(gu));
         }
         const y = (try fused_act.swigluJoined(g.s, gu)) orelse return null;
-        kernels.engaged(.dflash2_swiglu);
+        kernels.engaged(.dflash2_fused);
         return try g.adopt(y);
     }
 
@@ -1810,11 +1810,14 @@ fn releaseShaped(g: *Graph, layers: []Layer, vocab: c_int, seed: u64) !struct { 
 // rings they write, a chain draft's tokens and confidences and a tree's nodes; a planted rounding slip is caught.
 test "inkling2 dflash2: the fused draft layers give the op chain's bytes at the release's shapes" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    // The fused layers run on NAX only.
+    if (!kernels.takes(.dflash2_fused)) return error.SkipZigTest;
     const a = testing.allocator;
     const s = mlx.gpuStream();
     var g0 = Graph.init(a, s);
     defer g0.deinit();
-    defer kernels.test_main = .{};
+    defer kernels.test_main = .initFill(false);
+    defer kernels.test_controls = .{};
     var layers: [5]Layer = undefined;
     const V: c_int = 16384;
     const shaped = try releaseShaped(&g0, &layers, V, 0xa1a);
@@ -1833,16 +1836,12 @@ test "inkling2 dflash2: the fused draft layers give the op chain's bytes at the 
     const Path = enum { chain, fused, planted };
     const set = struct {
         fn path(p: Path) void {
-            kernels.test_main.dflash2_draft = p == .chain;
-            kernels.test_main.dflash2_plant = p == .planted;
-            if (p == .fused) {
-                kernels.resetEngaged(.dflash2_heads);
-                kernels.resetEngaged(.dflash2_conv_norm);
-                kernels.resetEngaged(.dflash2_swiglu);
-            }
+            kernels.test_main.set(.dflash2_fused, p == .chain);
+            kernels.test_controls.dflash2_plant = p == .planted;
+            if (p == .fused) kernels.resetEngaged(.dflash2_fused);
         }
         fn engaged() !void {
-            try testing.expect(kernels.wasEngaged(.dflash2_heads) and kernels.wasEngaged(.dflash2_conv_norm) and kernels.wasEngaged(.dflash2_swiglu));
+            try testing.expect(kernels.wasEngaged(.dflash2_fused));
         }
     };
     const lanesAt = struct {

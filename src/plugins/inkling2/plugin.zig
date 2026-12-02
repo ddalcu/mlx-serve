@@ -494,13 +494,13 @@ fn fileCut(r: *const run_mod.Run, states: []const ops.Array) !void {
     for (states, ls[0..states.len], 0..) |x, *l, i| l.* = .{ .layer = @intCast(i), .conv = .{ .ctx = x.ctx } };
     const v = file(r.caches[0], r.prompt_checkpoints[0], .of(ls[0..states.len]));
     if (!v.isOk()) return error.Inkling2CheckpointRefused;
-    kernels.engaged(.prompt_cut);
+    kernels.engaged(.prompt_tail);
 }
 
 /// Whether a forward is one sequence's prompt rows, whose head `finishPrompt` runs: with PROMPT_TAIL on NAX
-/// (`verifyQmmNaxAvailable`); elsewhere (M1-M4, the switch off) main's `Run.finish`.
+/// (`takes(.prompt_head)`); elsewhere (M1-M4, the switch off) main's `Run.finish`.
 fn promptHead(r: *const run_mod.Run) bool {
-    return kernels.Load.of(r.mode) == .prompt and r.slots == 1 and r.rows > 1 and config.promptTail() and verifyQmmNaxAvailable() and !kernels.mainFor(.prompt_head);
+    return kernels.Load.of(r.mode) == .prompt and r.slots == 1 and r.rows > 1 and kernels.takes(.prompt_head);
 }
 
 /// `Run.finish` for a prompt: the last row's logits from a head call over that row alone, and for `.all_rows` the rows
@@ -1687,9 +1687,9 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
 }
 
 /// Whether a forward's eval points run as async evals: a prompt chunk's rows with eval points, on `metal` with NAX
-/// (`verifyQmmNaxAvailable`). Every GPU without NAX (M1-M4) keeps main's synchronous eval points.
+/// (`takes(.prefill_async)`). Every GPU without NAX (M1-M4) keeps main's synchronous eval points.
 pub fn prefillAsync(kind: kernels.Load, rows: c_int, eval_every: u32, metal: bool) bool {
-    return metal and kind == .prompt and rows > 1 and eval_every > 0 and verifyQmmNaxAvailable() and !kernels.mainFor(.prefill_async);
+    return metal and kind == .prompt and rows > 1 and eval_every > 0 and kernels.takes(.prefill_async);
 }
 
 /// `Run.cadence`'s eval points as async evals of the same arrays (the stream and the conv states): the CPU builds the
@@ -2233,7 +2233,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     var fold: ?*const lora_stack.LoadedAdapter = null;
     if (m.lora.folded) |*f| fold = f;
     m.layers = try gpa.alloc(layers.Layer, c.num_hidden_layers);
-    const q8 = config.trunkQ8();
+    const q8 = kernels.takes(.trunk_q8);
     var dir_buf: [512]u8 = undefined;
     q8_tensors.get().* = 0;
     for (m.layers, 0..) |*L, i| L.* = try loadLayer(.{ .r = &r, .o = &m.owned, .layer = @intCast(i), .release = release, .oq = oq, .q8 = q8, .fold = fold }, c, @intCast(i));
@@ -2250,7 +2250,10 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     try m.owned.linear(embed);
     const head = try at.affine8(try r.tableAt(if (release) try at.name(&nb, "", "unembed") else "lm_head", c.hidden_size));
     try m.owned.linear(head);
-    if (q8) log.info("[inkling2] trunk_q8 engaged: {d} dense tensors at 8-bit affine, group {d}\n", .{ q8_tensors.get().*, q8_group });
+    if (q8) {
+        kernels.engaged(.trunk_q8);
+        log.info("[inkling2] trunk_q8: {d} dense tensors at 8-bit affine, group {d}\n", .{ q8_tensors.get().*, q8_group });
+    }
     var ones: [2]Array = undefined;
     for (&ones, [_]c_int{ hidden, @intCast(c.head_dim) }) |*x, n| {
         x.* = mlx.mlx_array_new();
@@ -2334,8 +2337,9 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
 
     // `MLX_SERVE_INKLING2_PIPELINES_AT_LOAD`: this build, machine and composition's recorded launches replayed, their
     // pipelines built before ready; first launches until ready (`loadReady`) append to the record. Only where the
-    // kernels run (Metal).
-    if (if (kernels.enabled()) leverDir(.MLX_SERVE_INKLING2_PIPELINES_AT_LOAD, &dir_buf) else null) |dir| {
+    // kernels run (Metal) on NAX.
+    if (if (kernels.enabled() and kernels.takes(.pipelines_at_load)) leverDir(.MLX_SERVE_INKLING2_PIPELINES_AT_LOAD, &dir_buf) else null) |dir| {
+        kernels.engaged(.pipelines_at_load);
         var own_buf: [512]u8 = undefined;
         const key = @import("fit_key.zig").own(&own_buf) catch "unkeyed";
         var h = std.crypto.hash.sha2.Sha256.init(.{});

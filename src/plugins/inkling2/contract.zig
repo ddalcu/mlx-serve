@@ -5482,10 +5482,10 @@ test "kernel contract inkling2: each declared launch is the shipped wrapper's, b
     inline for (.{ RelSplit, RelSplit, RelSplit, RelSplit, DflashAttn, RelattnNax, RelattnNax, RelattnNax, RelattnNax, RelComb, RelSlots, MarkovRnn, MarkovFold, MarkovPick, MarkovFoldBatch(2), MarkovFoldBatch(4), MarkovFoldBatch(9), MarkovPickBatch(4), MarkovPickSample(4), Gate, Router, Norm(.bfloat16, false, false), Norm(.bfloat16, true, false), Norm(.float32, false, false), Norm(.float32, true, false), PrepStrided, GateMm, GateMm, Norm(.bfloat16, false, true), Norm(.bfloat16, true, true), RelNax, RelNax }) |T| {
         const k = set.kernels.items[at];
         at += 1;
-        // The tensor-unit read runs where the engine calls it; so do the prompt paths gated to NAX (the tiled gates and
-        // the row norm: off NAX their wrappers dispatch main's kernels).
-        const prompt_path = T == GateMm or T == Norm(.bfloat16, false, true) or T == Norm(.bfloat16, true, true);
-        if ((!k.spec.nax or @import("../../mlx/device.zig").naxAvailable()) and (!prompt_path or @import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable())) {
+        // The tensor-unit read runs where the engine calls it; so do the prompt paths, where their gate takes them (the
+        // tiled gates and the row norm: elsewhere their wrappers dispatch main's kernels).
+        const path_served = if (T == GateMm) kernels.takes(.gate_mm) else if (T == Norm(.bfloat16, false, true) or T == Norm(.bfloat16, true, true)) kernels.takes(.stream_row) else true;
+        if ((!k.spec.nax or @import("../../mlx/device.zig").naxAvailable()) and path_served) {
             const p: *T = @ptrCast(@alignCast(k.ctx));
             for (k.spec.served) |shape| {
                 try std.testing.expect(try p.prepare(shape, .random, 7));

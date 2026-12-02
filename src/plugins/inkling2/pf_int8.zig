@@ -128,12 +128,12 @@ pub fn declinedBy(settings_json: []const u8) bool {
 
 /// The bill of the plan a load under `settings_json` builds (beside the pack's shards, `plugin.residentBytes`).
 pub fn billBytes(c: *const Config, settings_json: []const u8) u64 {
-    return Plan.of(config.pfInt8(), .{ .nax = nax_gate.verifyQmmNaxAvailable(), .declined = declinedBy(settings_json) }).residentBytes(c);
+    return Plan.of(config.pfInt8(), .{ .nax = kernels.takes(.pf_int8_trunk), .declined = declinedBy(settings_json) }).residentBytes(c);
 }
 
 /// The plan of a load on stream `st` under `settings_json`, its inert reason logged.
 pub fn loadPlan(st: mlx.mlx_stream, settings_json: []const u8) Plan {
-    const p = Plan.of(config.pfInt8(), .{ .nax = nax_gate.verifyQmmNaxAvailable(), .gpu = mlx.streamIsGpu(st), .declined = declinedBy(settings_json) });
+    const p = Plan.of(config.pfInt8(), .{ .nax = kernels.takes(.pf_int8_trunk), .gpu = mlx.streamIsGpu(st), .declined = declinedBy(settings_json) });
     if (p.inert) |why| log.info("[inkling2] MLX_SERVE_INKLING2_PF_INT8={d} inert: {s}; the exact path serves\n", .{ p.level, why });
     return p;
 }

@@ -4684,8 +4684,9 @@ fn sha256Hex(a: mlx.mlx_array, out: *[64]u8) !void {
     out.* = std.fmt.bytesToHex(d, .lower);
 }
 
-/// On the release (`INKLING2_RELEASE`), a 3,300-token prompt's last-row logits with `path` (a `kernels.TestMain`
-/// field) on main's kernels, then as served (each on its own slot and cache), and the count of words that differ.
+/// On the release (`INKLING2_RELEASE`), a 3,300-token prompt's last-row logits with `path` (a `kernels.Path`, or the
+/// control `relnax_staged`) on main's kernels, then as served (each on its own slot and cache), and the count of words
+/// that differ.
 fn releaseMainDiffers(comptime path: @EnumLiteral()) !usize {
     const env = @import("../../env.zig");
     const pack_dir = std.mem.span(env.get(.INKLING2_RELEASE) orelse return error.SkipZigTest);
@@ -4703,8 +4704,10 @@ fn releaseMainDiffers(comptime path: @EnumLiteral()) !usize {
     var got: [2][]f32 = undefined;
     const saved = kernels.test_main;
     defer kernels.test_main = saved;
+    const saved_controls = kernels.test_controls;
+    defer kernels.test_controls = saved_controls;
     for (0..2) |k| {
-        @field(kernels.test_main, @tagName(path)) = k == 0;
+        if (comptime path == .relnax_staged) kernels.test_controls.relnax_staged = k == 0 else kernels.test_main.set(path, k == 0);
         const slot: u32 = @intCast(40 + k);
         var cache = try test_cache.TestCache.init(std.heap.c_allocator, n_layers);
         defer cache.deinit();
@@ -4837,6 +4840,8 @@ fn readF64Rows(a: std.mem.Allocator, q: []const f32, k: []const f32, v: []const 
 // values (MLX's dequantize of the loaded triple against the dense pack's tensor), and the pack still serves its prompt.
 // The logits are not compared: on this random pack one rounding flips an expert pick and the rows diverge.
 test "inkling2 proof: TRUNK_Q8 loads the dense trunk at 8 bits within its rounding" {
+    // TRUNK_Q8 serves on NAX only.
+    if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
     const a = testing.allocator;
     var dense = try Setup.init(a, false);
     defer dense.deinit(a);
@@ -4970,7 +4975,7 @@ test "inkling2 release: greedy draft rounds commit the plain decode's tokens and
 }
 
 // Bar: on the release, a 3,300-token prompt's last-row logits through the row map (gate_up through the sorted pairs'
-// row map, as served) are the gathered rows' logits (main's gather, `kernels.test_main.gather_rowmap`), bit for bit:
+// row map, as served) are the gathered rows' logits (main's gather, `kernels.test_main` at `.gather_rowmap`), bit for bit:
 // the whole prompt path (the pairs' order, the down, the weighted sum and its scatter back) serves the same values,
 // each on its own slot and cache.
 test "inkling2 release: a prompt through the experts' row map serves the gathered rows' logits" {
@@ -4991,7 +4996,7 @@ test "inkling2 release: a prompt through the experts' row map serves the gathere
     const saved = kernels.test_main;
     defer kernels.test_main = saved;
     for (0..2) |k| {
-        kernels.test_main.gather_rowmap = k == 0;
+        kernels.test_main.set(.gather_rowmap, k == 0);
         const slot: u32 = @intCast(30 + k);
         var cache = try test_cache.TestCache.init(std.heap.c_allocator, n_layers);
         defer cache.deinit();
@@ -5065,6 +5070,8 @@ test "inkling2 release: a last-row prompt serves the all-rows forward's last row
     const env = @import("../../env.zig");
     const pack_dir = std.mem.span(env.get(.INKLING2_RELEASE) orelse return error.SkipZigTest);
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    // TRUNK_Q8 serves on NAX only.
+    if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -5080,6 +5087,8 @@ test "inkling2 release: TRUNK_Q8 serves the bytes tests/convert_inkling2.py --bi
     const pack_dir = std.mem.span(env.get(.INKLING2_RELEASE) orelse return error.SkipZigTest);
     const ref_path = std.mem.span(env.get(.INKLING2_Q8_REF) orelse return error.SkipZigTest);
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    // TRUNK_Q8 serves on NAX only.
+    if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
     const Resident = @import("../../sdk/weights/resident.zig").Resident;
     const loadWeightsOpt = @import("../../sdk/weights/load.zig").loadWeightsOpt;
     const FsPackDir = @import("../../sdk/util/pack_dir.zig").FsPackDir;
@@ -5407,7 +5416,7 @@ test "inkling2 proof: a prompt's eval points as async evals serve the same rows"
         const saved = kernels.test_main;
         defer kernels.test_main = saved;
         for (0..2) |i| {
-            kernels.test_main.prefill_async = i == 0;
+            kernels.test_main.set(.prefill_async, i == 0);
             var cache = try test_cache.TestCache.init(a, s.pack.parsed.shell.num_hidden_layers);
             defer cache.deinit();
             var h = [_]abi.Handle{cache.handle()};
@@ -5572,6 +5581,8 @@ test "inkling2 kernels: the tensor-unit flash read is the masked chain's" {
 // Bar: MARKOV_Q8's precomputed-kappa + coalesced Q8 Markov kernels pick the exact same tokens and close probabilities as the op chain.
 test "inkling2 draft: Q8 Markov kernels match op chain tokens and probabilities" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    // MARKOV_Q8 serves on NAX only.
+    if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
     const a = testing.allocator;
     fx_stream = mlx.gpuStream();
     var g = ops.Graph.init(a, fx_stream);
@@ -5636,7 +5647,7 @@ test "inkling2 kernels: a verify's or batched slots' rows take main's gate, norm
     const a = testing.allocator;
     var s = try Stage.init(a);
     defer s.deinit();
-    defer resetPromptPaths();
+    defer kernels.resetEngagedAll();
     var cfg: @import("config.zig").Config = undefined;
     cfg.hidden_size = 2304;
     cfg.rms_norm_eps = 1e-6;
@@ -5650,16 +5661,16 @@ test "inkling2 kernels: a verify's or batched slots' rows take main's gate, norm
         const st = try randomRow(&g, a, 7412, &.{ 3, rows, rank }, 1.0, .bfloat16);
         const gates: layers.Gates = .{ .down = st, .forget = try randomRow(&g, a, 7413, &.{ 3, d, rank }, 0.2, .bfloat16), .message = try randomRow(&g, a, 7414, &.{ 3, d, rank }, 0.2, .bfloat16) };
         const nw = try randomRow(&g, a, 7415, &.{d}, 0.1, .bfloat16);
-        resetPromptPaths();
+        kernels.resetEngagedAll();
         const step_gate = try kernels.gateAt(&g, .step, &gates, streams_in, ms, st, 0, 3);
         const step_norm = (try kernels.normAt(&g, .step, &cfg, streams_in, @splat(nw), 3, .bfloat16, null))[0];
         try ops.evalMany(&.{ step_gate, step_norm });
-        try testing.expect(!promptPathEngaged(.gate_mm) and !promptPathEngaged(.stream_row));
+        try testing.expect(!kernels.wasEngaged(.gate_mm) and !kernels.wasEngaged(.stream_row));
         try ops.evalMany(&.{ try kernels.gateAt(&g, .prompt, &gates, streams_in, ms, st, 0, 3), (try kernels.normAt(&g, .prompt, &cfg, streams_in, @splat(nw), 3, .bfloat16, null))[0] });
         // The tiled gates need more than `packed_rows`; the row norm a threadgroup this GPU has not narrowed past
         // `row_elems`.
-        try testing.expectEqual(kernels.streamRow(.prompt, rows, d, kernels.streamGroup(2304).?), promptPathEngaged(.stream_row));
-        try testing.expectEqual(rows > kernels.packed_rows, promptPathEngaged(.gate_mm));
+        try testing.expectEqual(kernels.streamRow(.prompt, rows, d, kernels.streamGroup(2304).?), kernels.wasEngaged(.stream_row));
+        try testing.expectEqual(rows > kernels.packed_rows, kernels.wasEngaged(.gate_mm));
     }
     const body = s.body;
     const taps: c_int = @intCast(body.cfg.sconv_kernel);
@@ -5670,13 +5681,13 @@ test "inkling2 kernels: a verify's or batched slots' rows take main's gate, norm
         defer g.deinit();
         const proj = try randomProjected(&g, a, 7500 + li * 10, L, &body.cfg, rows, .bfloat16);
         const st = try randomRow(&g, a, 7560 + li, &.{ 1, taps - 1, width }, 1.0, .float32);
-        resetPromptPaths();
+        kernels.resetEngagedAll();
         const as_step = (try kernels.prepAt(&g, .step, L, &body.cfg, &proj.proj, proj.dyn, st, 1.0, 0, null)) orelse return error.TestUnexpectedResult;
         try ops.evalMany(&.{as_step.q});
-        try testing.expect(!promptPathEngaged(.prep));
+        try testing.expect(!kernels.wasEngaged(.prep_strided));
         const as_prompt = (try kernels.prepAt(&g, .prompt, L, &body.cfg, &proj.proj, proj.dyn, st, 1.0, 0, null)) orelse return error.TestUnexpectedResult;
         try ops.evalMany(&.{as_prompt.q});
-        try testing.expect(promptPathEngaged(.prep));
+        try testing.expect(kernels.wasEngaged(.prep_strided));
     };
 }
 
@@ -5688,7 +5699,7 @@ test "inkling2 kernels: a verify's rows past 64 keep MLX's gather" {
     const a = testing.allocator;
     var s = try Stage.init(a);
     defer s.deinit();
-    defer resetPromptPaths();
+    defer kernels.resetEngagedAll();
     var body = s.body.*;
     const hidden: c_int = @intCast(body.cfg.hidden_size);
     const experts: c_int = @intCast(body.cfg.num_experts);
@@ -5712,12 +5723,12 @@ test "inkling2 kernels: a verify's rows past 64 keep MLX's gather" {
     const op = try randomRow(&g, a, 7609, &.{ 1, rows, hidden }, 1.0, .bfloat16);
     const scores = try g.matmul(try g.astype(x, .float32), try g.transpose(L.router, &.{ 1, 0 }));
     const m: kernels.Middle = .{ .x = x, .scores = scores, .residual = residual, .blocks = null, .op = op };
-    resetPromptPaths();
+    kernels.resetEngagedAll();
     const step_h = (try kernels.expertsAt(&g, .step, &L, cfg, &m, kp, vp, st, null)).h;
     try ops.evalMany(&.{step_h});
-    try testing.expect(!promptPathEngaged(.rowmap) and !promptPathEngaged(.gu_act));
+    try testing.expect(!kernels.wasEngaged(.gather_rowmap) and !kernels.wasEngaged(.gu_act));
     try ops.evalMany(&.{(try kernels.expertsAt(&g, .prompt, &L, cfg, &m, kp, vp, st, null)).h});
-    try testing.expect(promptPathEngaged(.rowmap) and promptPathEngaged(.gu_act));
+    try testing.expect(kernels.wasEngaged(.gather_rowmap) and kernels.wasEngaged(.gu_act));
 }
 
 /// One batched decode step of up to 16 slots: slot i's `tokens[i]` at `positions[i]` on `caches[i]`.
@@ -5741,7 +5752,7 @@ test "inkling2 proof: batched slots and a grouped verify take main's path" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
     const a = testing.allocator;
-    defer resetPromptPaths();
+    defer kernels.resetEngagedAll();
     var s = try Setup.init(a, true);
     defer s.deinit(a);
     const m: *plugin.Loaded = @ptrCast(@alignCast(s.pack.model));
@@ -5760,9 +5771,9 @@ test "inkling2 proof: batched slots and a grouped verify take main's path" {
         tokens[i] = prompt[3 + i];
         positions[i] = @intCast(3 + i);
     }
-    resetPromptPaths();
+    kernels.resetEngagedAll();
     a.free(try batchedStepWide(a, &s.pack, &caches, &tokens, &positions));
-    try testing.expect(!promptPathEngaged(.prep) and !promptPathEngaged(.stream_row));
+    try testing.expect(!kernels.wasEngaged(.prep_strided) and !kernels.wasEngaged(.stream_row));
 
     var g = ops.Graph.init(a, m.base.s);
     defer g.deinit();
@@ -5784,16 +5795,16 @@ test "inkling2 proof: batched slots and a grouped verify take main's path" {
         @memcpy(block[i * 6 ..][0..6], long[i .. i + 6]);
         at[i] = positions[i] + 1;
     }
-    resetPromptPaths();
+    kernels.resetEngagedAll();
     a.free(try groupStep(a, &s.pack, caches[0..6], &block, &at, 6));
     sp.opens = null;
-    try testing.expect(!promptPathEngaged(.prep) and !promptPathEngaged(.stream_row));
+    try testing.expect(!kernels.wasEngaged(.prep_strided) and !kernels.wasEngaged(.stream_row));
 
     var fresh = try test_cache.TestCache.init(a, visits);
     defer fresh.deinit();
-    resetPromptPaths();
+    kernels.resetEngagedAll();
     a.free(try step(a, &s.pack, &fresh, &long, 0, .last_row));
-    try testing.expect(promptPathEngaged(.prep) and promptPathEngaged(.stream_row));
+    try testing.expect(kernels.wasEngaged(.prep_strided) and kernels.wasEngaged(.stream_row));
 }
 
 // Bar: with the GPU-family fallback forced (`vqmm_nax_probe_override = false`, the test seam of
@@ -5822,7 +5833,8 @@ test "inkling2 proof: off NAX a prompt takes main's path, byte for byte" {
     defer kernels.test_main = saved;
     for (0..2) |i| {
         const main = i == 1;
-        kernels.test_main = .{ .relnax = main, .gather_rowmap = main, .gu_act = main, .prefill_async = main, .gate_mm = main, .prep_strided = main, .stream_row = main };
+        kernels.test_main = .initFill(false);
+        inline for (.{ .relnax, .gather_rowmap, .gu_act, .prefill_async, .gate_mm, .prep_strided, .stream_row }) |p| kernels.test_main.set(p, main);
         resetPromptPaths();
         kernels.resetEngaged(.prefill_async);
         var cache = try test_cache.TestCache.init(a, visits);
@@ -5847,7 +5859,7 @@ test "inkling2 kernels: the row map takes the expert layouts its kernel decodes 
     const a = testing.allocator;
     var s = try Stage.init(a);
     defer s.deinit();
-    defer resetPromptPaths();
+    defer kernels.resetEngagedAll();
     var body = s.body.*;
     const hidden: c_int = @intCast(body.cfg.hidden_size);
     const experts: c_int = @intCast(body.cfg.num_experts);
@@ -5894,9 +5906,9 @@ test "inkling2 kernels: the row map takes the expert layouts its kernel decodes 
     const st = try randomRow(&g, a, 7795, &.{ 1, taps - 1, 2 * kv_dim + 2 * hidden }, 1.0, .float32);
     const kp = try randomRow(&g, a, 7796, &.{ 1, rows, kv_dim }, 1.0, .bfloat16);
     const vp = try randomRow(&g, a, 7797, &.{ 1, rows, kv_dim }, 1.0, .bfloat16);
-    resetPromptPaths();
+    kernels.resetEngagedAll();
     try ops.evalMany(&.{(try kernels.expertsAt(&g, .prompt, &L, &body.cfg, &m, kp, vp, st, null)).h});
-    try testing.expect(!promptPathEngaged(.rowmap) and !promptPathEngaged(.gu_act));
+    try testing.expect(!kernels.wasEngaged(.gather_rowmap) and !kernels.wasEngaged(.gu_act));
     var buf: [96]u8 = undefined;
     try testing.expect(kernels.wasDeclined(.gather_rowmap, kernels.rowMapLayout(&buf, &L.gate_up)));
 }
@@ -6372,7 +6384,7 @@ test "inkling2 kernels: a prompt's reads of an 8-bit cache's view are no farther
     };
 }
 
-// Bar: on NAX, a prompt's read the tensor-unit read does not take (`kernels.test_main.relnax`) is main's relattn_nax
+// Bar: on NAX, a prompt's read the tensor-unit read does not take (`kernels.test_main` at `.relnax`) is main's relattn_nax
 // read (`relativeNax`), bit for bit, and the tensor-unit read does not engage; as served it engages (control). The
 // release's shapes: 24 heads over 8 at head dim 128, 16 relative dims, R 1,024, sliding 1,024 and global, 100 rows
 // behind 1,100 keys.
@@ -6410,8 +6422,8 @@ test "inkling2 kernels: a prompt read the tensor-unit read does not take is main
         const v = try randomRow(&g, a, seed + 5, &.{ 1, 8, keys, 128 }, 1.0, .bfloat16);
         const main_read = try g.contiguous((try kernels.relativeNax(&g, &L, &cfg, q, st, sinks, k, v, offset)) orelse return error.TestUnexpectedResult);
         {
-            kernels.test_main.relnax = true;
-            defer kernels.test_main.relnax = false;
+            kernels.test_main.set(.relnax, true);
+            defer kernels.test_main.set(.relnax, false);
             kernels.resetEngaged(.relnax);
             const got = try g.contiguous(try kernels.relativeWith(&g, &L, &cfg, q, st, sinks, k, v, offset, false, null));
             try expectClose(got, main_read, 0, "a declined read against main's relattn_nax");
@@ -6494,6 +6506,8 @@ fn addGap(sum: *[2]f64, x: [2]f64) void {
 // tiles, ten times nearer it than to the state one row later), at 24 rows (few-row arms) and 100 (wide arms), from an
 // empty cache and behind 20 rows a forward before it left (the state the cache holds is the one the cut reads).
 test "inkling2 proof: a prompt forward files at its checkpoint row the conv state its first rows leave" {
+    // A prompt's tail in its last chunk serves on NAX only.
+    if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
     const a = testing.allocator;
     var tokens: [100]u32 = undefined;
     for (&tokens, 0..) |*t, i| t.* = @intCast((i * 37 + 11) % VOCAB);
@@ -6786,6 +6800,8 @@ fn restoredCache(a: std.mem.Allocator, stream: mlx.mlx_stream, from: *const test
 // today's l2.
 test "inkling2 kernels: a prompt's tail rows in its last chunk are no farther from the f32 reference than in a span of their own" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    // A prompt's tail in its last chunk serves on NAX only.
+    if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
     const tail_on = @import("../../env.zig").override(.MLX_SERVE_INKLING2_PROMPT_TAIL, "1");
     defer tail_on.restore();
     const a = testing.allocator;
@@ -6833,7 +6849,7 @@ test "inkling2 kernels: a prompt's tail rows in its last chunk are no farther fr
         {
             const saved = kernels.test_main;
             defer kernels.test_main = saved;
-            kernels.test_main.prompt_head = true;
+            kernels.test_main.set(.prompt_head, true);
             _ = try forwardAsking(a, &served.pack, &today, &test_cache.ops, ids[0..w], 0, .none, &.{});
             logits[0] = (try forwardAsking(a, &served.pack, &today, &test_cache.ops, ids[w..], w, .last_row, &.{})).?;
         }
