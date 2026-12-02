@@ -318,7 +318,7 @@ test "batched descriptor quantized attention: multi-chunk c=2,4,8,12,16 matches 
     try t.expectEqual(@as(f32, 0.0), try maxAbsDiff(eng_out, .{ .ctx = sdk_arr.ctx }, s));
 }
 
-test "batched descriptor quantized attention: gated to M5 Ultra (declines gen 15, 16, 18, phone, and applegpu_g17s)" {
+test "batched descriptor quantized attention: gated to M5 Max and Ultra (declines gen 15, 16, 18, phone, and applegpu_g17g)" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const t = std.testing;
     const s = mlx.gpuStream();
@@ -351,7 +351,6 @@ test "batched descriptor quantized attention: gated to M5 Ultra (declines gen 15
         .{ .g = .{ .gen = 16, .phone = false }, .arch = "applegpu_g17d" },
         .{ .g = .{ .gen = 18, .phone = false }, .arch = "applegpu_g17d" },
         .{ .g = .{ .gen = 17, .phone = true }, .arch = "applegpu_g17d" },
-        .{ .g = .{ .gen = 17, .phone = false }, .arch = "applegpu_g17s" },
         .{ .g = .{ .gen = 17, .phone = false }, .arch = "applegpu_g17g" },
     }) |case| {
         device.device_gen_override = case.g;
@@ -370,8 +369,11 @@ test "batched descriptor quantized attention: gated to M5 Ultra (declines gen 15
     defer _ = mlx.mlx_array_free(q64);
     try t.expect((try batched.descBatchedAttn(s, q64, &views64, &packed_reads, 1, 1.0 / @sqrt(@as(f32, 64.0)))) == null);
 
-    const got = (try batched.descBatchedAttn(s, q, &views, &packed_reads, 1, scale)) orelse return error.ExpectedDescQuantAttn;
-    _ = mlx.mlx_array_free(got);
+    for ([_][]const u8{ "applegpu_g17d", "applegpu_g17s" }) |arch| {
+        verify_projection.arch_override = arch;
+        const got = (try batched.descBatchedAttn(s, q, &views, &packed_reads, 1, scale)) orelse return error.ExpectedDescQuantAttn;
+        _ = mlx.mlx_array_free(got);
+    }
 }
 
 test "batched descriptor quantized attention: declines kv_len > 32768" {

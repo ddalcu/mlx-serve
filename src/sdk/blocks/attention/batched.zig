@@ -354,14 +354,15 @@ fn runQuantGroup(
     return mergeChunks(s, paccs[0..n_chunks], pmls[0..n_chunks], merge_slots[0..n], hq, d, dt);
 }
 
-fn isM5Ultra() bool {
+/// Measured on the Max (`g17s`) and the Ultra (`g17d`); the base M5 (`g17g`) is not.
+fn isM5MaxOrUltra() bool {
     const g = device.deviceGeneration();
     const arch = verifyArch() orelse "";
-    return g.gen == 17 and !g.phone and dualDieArch(arch);
+    return g.gen == 17 and !g.phone and (dualDieArch(arch) or std.mem.endsWith(u8, arch, "s"));
 }
 
 /// GPU-descriptor multi-stream quantized batched attention: attends 2..16 slots with `.affine` 4/8-bit
-/// KV caches and heterogeneous lengths on M5 Ultra decode (`seq_len == 1`, 2048..32768 tokens, fused
+/// KV caches and heterogeneous lengths on M5 Max/Ultra decode (`seq_len == 1`, 2048..32768 tokens, fused
 /// reads, head_dim 128/256) in chunked split-K dispatches (4 slots/split, up to 4 chunks). Returns
 /// null outside its envelope so callers fall back to `perSlotAttn`'s per-slot loop.
 pub fn descBatchedAttn(
@@ -372,7 +373,7 @@ pub fn descBatchedAttn(
     seq_len: c_int,
     scale: f32,
 ) !?mlx.mlx_array {
-    if (!mlx.streamIsGpu(s) or !isM5Ultra() or seq_len != 1) return null;
+    if (!mlx.streamIsGpu(s) or !isM5MaxOrUltra() or seq_len != 1) return null;
     const n = views.len;
     if (n < 2 or n > DESC_MAX_SLOTS or packed_reads.len != n) return null;
     if (mlx.mlx_array_ndim(q) != 4) return null;

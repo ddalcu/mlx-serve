@@ -475,9 +475,9 @@ PYEOF
     wait $pid_a; wait $pid_b
 
     local arm_skipped=""
-    local is_ultra=0
-    if sysctl -n machdep.cpu.brand_string 2>/dev/null | grep -q "M5 Ultra"; then
-        is_ultra=1
+    local desc_hw=0
+    if sysctl -n machdep.cpu.brand_string 2>/dev/null | grep -qE "M5 (Max|Ultra)"; then
+        desc_hw=1
     fi
     if ! grep -qE "\[batched\] (gdn batched decode|batched decode) engaged \(slots=[2-9]" "$logf"; then
         echo -e "  ${YELLOW}NOT RUN${NC} $label requests did not overlap into slots >= 2"
@@ -491,7 +491,7 @@ PYEOF
         local has_fused=0 has_desc=0
         grep -qF "[kv-attn] fused engaged" "$logf" && has_fused=1
         grep -qF "[batched] descriptor quantized batched attention engaged" "$logf" && has_desc=1
-        if [ "$is_ultra" = "1" ]; then
+        if [ "$desc_hw" = "1" ]; then
             if [ "$has_desc" = "1" ]; then
                 echo -e "${GREEN}PASS${NC} $label N=2 >2048 KV tokens matched serial (descriptor quantized batched attention)"
             elif [ "$has_fused" = "1" ]; then
