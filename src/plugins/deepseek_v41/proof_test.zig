@@ -484,6 +484,22 @@ test "deepseek_v41 CED encode interior: multi-chunk prefill skips decoder on int
     try testing.expectEqualSlices(f32, short_cold, short_enc);
 }
 
+/// The cold logits for token 64 of `p`, prefilled in 16-row chunks with the one holding `at` cut there.
+fn coldSplitAt(files: anytype, w: usize, p: *const [65]u32, at: usize) ![]f32 {
+    const t = try Twin.open(files, "");
+    defer t.close();
+    const m: *v41.Model = @ptrCast(@alignCast(t.m));
+    m.mdl.ced_min_skip = w;
+    var start: usize = 0;
+    while (start < 64) {
+        const next = (start / 16 + 1) * 16;
+        const end = if (start < at and at < next) at else next;
+        testing.allocator.free(try slotForward(t, .prefill, &.{1}, p[start..end], &.{@intCast(start)}));
+        start = end;
+    }
+    return slotForward(t, .prefill, &.{1}, p[64..65], &.{64});
+}
+
 test "deepseek_v41 CED encode interior: mid-prefill snap_at and cancelled prefill resume (long and short suffix)" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -529,7 +545,10 @@ test "deepseek_v41 CED encode interior: mid-prefill snap_at and cancelled prefil
         testing.allocator.free(try slotForward(t, .prefill, &.{1}, p[48..64], &.{48}));
         const got = try slotForward(t, .prefill, &.{1}, p[64..65], &.{64});
         defer testing.allocator.free(got);
-        try testing.expectEqualSlices(f32, cold, got);
+        // A snap point splits its chunk, and a narrower chunk may take other kernels: compare to a cold run cut there too.
+        const cold24 = try coldSplitAt(files, w, &p, 24);
+        defer testing.allocator.free(cold24);
+        try testing.expectEqualSlices(f32, cold24, got);
     }
     {
         const t = try Twin.open(files, "");
@@ -555,7 +574,9 @@ test "deepseek_v41 CED encode interior: mid-prefill snap_at and cancelled prefil
         testing.allocator.free(try slotForward(t, .prefill, &.{1}, p[48..64], &.{48}));
         const got = try slotForward(t, .prefill, &.{1}, p[64..65], &.{64});
         defer testing.allocator.free(got);
-        try testing.expectEqualSlices(f32, cold, got);
+        const cold40 = try coldSplitAt(files, w, &p, 40);
+        defer testing.allocator.free(cold40);
+        try testing.expectEqualSlices(f32, cold40, got);
     }
 
     // 2) Cancelled prefill after `.encode` chunk (`decoder_stale == true`): snapshot is skipped (`snap == null`),

@@ -56,6 +56,9 @@ pub const Ref = struct {
 pub const Role = enum { a, b, alpha };
 pub const KeyInfo = struct { module: []const u8, role: Role, flat: bool = false };
 
+/// The empty `Ref` a linear's runtime slot holds where no adapter is attached.
+pub const no_ref: Ref = .{ .at = .{ .ctx = null }, .bt = .{ .ctx = null }, .scale = 0 };
+
 /// Classify one safetensors key: strip a wrapper prefix and a matrix-role
 /// suffix, and report which flavor of prefix was stripped.
 ///
@@ -124,7 +127,7 @@ pub fn parseKey(key: []const u8) ?KeyInfo {
 // comment above for the taxonomy of naming schemes this covers.
 // ════════════════════════════════════════════════════════════════════════
 
-pub const Arch = enum { flux2, krea2, minimax_h3, qwen_image21, generic };
+pub const Arch = enum { flux2, krea2, minimax_h3, qwen_image21, inkling2, generic };
 
 /// Which piece of a fused up-projection a canonical target draws from, when
 /// the source tensor packs several linears together (BFL's fused QKV in
@@ -303,12 +306,47 @@ const qwen_image21_table = [_]AliasRow{
     t("transformer_blocks.{}.img_mlp.out", "transformer_blocks.{}.img_mlp.out"),
 };
 
+// Inkling 2 (text LLM): the canonical names are the PLUGIN-NEUTRAL projection
+// slots (`layers.{}.attn.{q,gate,r,sink,k,v,o}` — one per `layers.Layer` field,
+// whatever layout the base pack ships), so the plugin maps a canonical target
+// onto its runtime linear without knowing which naming the file spoke. The
+// aliases cover the release's own tensors (`base_model.model.model.llm.layers.N.attn.wq_du`
+// — `parseKey` strips the PEFT wrapper) and mlx-lm's layout
+// (`model.language_model.layers.N.self_attn.q_proj`, or the bare
+// `layers.N.self_attn.q_proj`). Expert banks are NOT targets: an adapter that
+// reaches them is refused by name (nothing else canonicalizes).
+const inkling2_table = blk: {
+    const slots = .{
+        .{ "q", "wq_du", "q_proj" },
+        .{ "gate", "gate_attn", "gate_proj" },
+        .{ "r", "wr_du", "r_proj" },
+        .{ "sink", "attn_sink_proj", "sink_proj" },
+        .{ "k", "wk_dv", "k_proj" },
+        .{ "v", "wv_dv", "v_proj" },
+        .{ "o", "wo_ud", "o_proj" },
+    };
+    var rows: [slots.len * 4]AliasRow = undefined;
+    var n = 0;
+    for (slots) |s| {
+        rows[n] = t("layers.{}.attn." ++ s[0], "layers.{}.attn." ++ s[0]); // self row
+        n += 1;
+        rows[n] = t("layers.{}.attn." ++ s[0], "model.llm.layers.{}.attn." ++ s[1]); // release
+        n += 1;
+        rows[n] = t("layers.{}.attn." ++ s[0], "model.language_model.layers.{}.self_attn." ++ s[2]); // mlx-lm
+        n += 1;
+        rows[n] = t("layers.{}.attn." ++ s[0], "layers.{}.self_attn." ++ s[2]); // mlx-lm, bare
+        n += 1;
+    }
+    break :blk rows;
+};
+
 fn archTable(arch: Arch) []const AliasRow {
     return switch (arch) {
         .flux2 => &flux2_table,
         .krea2 => &krea2_table,
         .minimax_h3 => &minimax_h3_table,
         .qwen_image21 => &qwen_image21_table,
+        .inkling2 => &inkling2_table,
         .generic => &.{},
     };
 }
@@ -396,8 +434,25 @@ pub fn canonicalize(
     }
 
     if (n == 0) {
-        out[0] = .{ .canon = formatCanonical(&bufs[0], module, ""), .split = .none };
-        n = 1;
+        // PEFT wraps a target in a module named `linear` (`...self_attn.q_proj.linear`); some archs
+        // also ship real `*.linear` modules (flux2's modulation), which matched above. The strip
+        // only rescues a name NOTHING recognized, so the real ones keep matching as themselves.
+        if (std.mem.endsWith(u8, module, ".linear")) {
+            const bare = module[0 .. module.len - ".linear".len];
+            for (archTable(arch)) |row| {
+                if (n >= MAX_FANOUT) break;
+                const block = if (flat) blk: {
+                    const fa = flattenInto(&fbuf_alias, row.alias);
+                    break :blk matchTemplate(bare, fa) orelse continue;
+                } else (matchTemplate(bare, row.alias) orelse continue);
+                out[n] = .{ .canon = formatCanonical(&bufs[n], row.canonical, block), .split = row.split };
+                n += 1;
+            }
+        }
+        if (n == 0) {
+            out[0] = .{ .canon = formatCanonical(&bufs[0], module, ""), .split = .none };
+            n = 1;
+        }
     }
 
     return out[0..n];
@@ -644,7 +699,7 @@ pub const Entry = struct {
     module: []u8, // owned
     at: mlx.mlx_array, // [in, r] bf16
     bt: mlx.mlx_array, // [r, out] bf16
-    scale: f32, // alpha/rank when the file carries alpha, else 1.0
+    scale: f32, // the file's own alpha ratio, or the net scaling `loadPeft` stamps on a text adapter
 };
 
 /// All adapters from one safetensors file. Owns the arrays the installed
@@ -652,6 +707,10 @@ pub const Entry = struct {
 pub const File = struct {
     allocator: std.mem.Allocator,
     entries: []Entry,
+    /// Modules the file names with only one of `lora_A`/`lora_B` (a media
+    /// load skips them; a strict text load refuses). An `.alpha` tensor with
+    /// no pair counts too: a module with no weights is malformed either way.
+    incomplete: u32 = 0,
 
     pub fn deinit(self: *File) void {
         for (self.entries) |*e| {
@@ -930,9 +989,13 @@ pub fn loadFile(allocator: std.mem.Allocator, path: []const u8, arch: Arch) !Fil
         entries.deinit(allocator);
     }
     var it = partials.iterator();
+    var incomplete: u32 = 0;
     while (it.next()) |e| {
         const p = e.value_ptr;
-        if (p.a.ctx == null or p.b.ctx == null) continue; // incomplete pair
+        if (p.a.ctx == null or p.b.ctx == null) {
+            incomplete += 1;
+            continue; // incomplete pair
+        }
         const full_rank: c_int = mlx.getShape(p.a)[0]; // A [r,in]
         // The down-projection (A) is ALWAYS shared across every target of a
         // fused source tensor: a LoRA trained over a fused QKV linear has
@@ -977,7 +1040,7 @@ pub fn loadFile(allocator: std.mem.Allocator, path: []const u8, arch: Arch) !Fil
             });
         }
     }
-    return .{ .allocator = allocator, .entries = try entries.toOwnedSlice(allocator) };
+    return .{ .allocator = allocator, .entries = try entries.toOwnedSlice(allocator), .incomplete = incomplete };
 }
 
 const SplitPiece = struct { idx: u2, parts: u2 };
@@ -1038,6 +1101,438 @@ fn prepTransposed(w: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
 }
 
 // ════════════════════════════════════════════════════════════════════════
+// Text-model PEFT adapters (`--lora` / `--lora-module`) and the load-time fold
+// ════════════════════════════════════════════════════════════════════════
+
+/// A parsed Hugging Face PEFT `adapter_config.json`. `scale` is the net
+/// scaling (`lora_alpha / r`, or `alpha / sqrt(r)` under `use_rslora`).
+/// Options this port does not run (DoRA, a rank/alpha pattern) refuse the
+/// load by name — never silently ignored.
+pub const AdapterConfig = struct {
+    r: u32 = 0,
+    alpha: f32 = 0,
+    scale: f32 = 1,
+    targets: [][]const u8 = &.{},
+    arena: std.heap.ArenaAllocator,
+
+    pub fn deinit(c: *AdapterConfig) void {
+        c.arena.deinit();
+    }
+};
+
+pub const AdapterConfigError = error{
+    BadAdapterConfig,
+    AdapterConfigMissing,
+    UnsupportedPeftType,
+    UnsupportedPeftOption,
+};
+
+fn cfgString(o: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const v = o.get(key) orelse return null;
+    return if (v == .string) v.string else null;
+}
+fn cfgInt(o: std.json.ObjectMap, key: []const u8) ?u32 {
+    const v = o.get(key) orelse return null;
+    if (v != .integer) return null;
+    return std.math.cast(u32, v.integer) orelse null;
+}
+fn cfgFloat(o: std.json.ObjectMap, key: []const u8) ?f32 {
+    const v = o.get(key) orelse return null;
+    return switch (v) {
+        .float => |f| @floatCast(f),
+        .integer => |i| @floatFromInt(i),
+        else => null,
+    };
+}
+fn cfgBool(o: std.json.ObjectMap, key: []const u8) ?bool {
+    const v = o.get(key) orelse return null;
+    return if (v == .bool) v.bool else null;
+}
+
+/// Parse one `adapter_config.json` body. `arena` is returned inside the
+/// config (the target names borrow it): the caller owns one `deinit`.
+pub fn parseAdapterConfig(a: std.mem.Allocator, json: []const u8) (AdapterConfigError || error{OutOfMemory})!AdapterConfig {
+    var arena = std.heap.ArenaAllocator.init(a);
+    errdefer arena.deinit();
+    const aa = arena.allocator();
+    const doc = std.json.parseFromSliceLeaky(std.json.Value, aa, json, .{}) catch return error.BadAdapterConfig;
+    if (doc != .object) return error.BadAdapterConfig;
+    const o = doc.object;
+    const peft = cfgString(o, "peft_type") orelse return error.BadAdapterConfig;
+    if (!std.ascii.eqlIgnoreCase(peft, "LORA")) return error.UnsupportedPeftType;
+    const r = cfgInt(o, "r") orelse return error.BadAdapterConfig;
+    const alpha = cfgFloat(o, "lora_alpha") orelse return error.BadAdapterConfig;
+    if (r == 0 or r > 4096 or !std.math.isFinite(alpha) or alpha <= 0) return error.BadAdapterConfig;
+    // A trainable-exponent scaling would change every delta's magnitude; refuse rather than serve it at alpha/r.
+    if (cfgBool(o, "use_dora") == true) return error.UnsupportedPeftOption;
+    inline for (.{ "rank_pattern", "alpha_pattern" }) |k| if (o.get(k)) |v| {
+        if (v == .object and v.object.count() > 0) return error.UnsupportedPeftOption;
+    };
+    const scale: f32 = if (cfgBool(o, "use_rslora") == true)
+        alpha / @sqrt(@as(f32, @floatFromInt(r)))
+    else
+        alpha / @as(f32, @floatFromInt(r));
+    var targets: std.ArrayList([]const u8) = .empty;
+    const tm = o.get("target_modules") orelse return error.BadAdapterConfig;
+    switch (tm) {
+        .string => |s| try targets.append(aa, s),
+        .array => |arr| for (arr.items) |item| {
+            if (item != .string) return error.BadAdapterConfig;
+            try targets.append(aa, item.string);
+        },
+        else => return error.BadAdapterConfig,
+    }
+    return .{
+        .r = r,
+        .alpha = alpha,
+        .scale = scale,
+        .targets = try targets.toOwnedSlice(aa),
+        .arena = arena,
+    };
+}
+
+/// An adapter argument names a directory (Hugging Face PEFT: `adapter_config.json` beside the weights)
+/// or a `.safetensors` file (its config in the parent directory). Returns the weights file path, in `a`.
+pub fn resolveAdapterWeights(io: std.Io, a: std.mem.Allocator, spec: []const u8) ![]u8 {
+    if (std.mem.endsWith(u8, spec, ".safetensors")) {
+        try validatePath(spec);
+        return a.dupe(u8, spec);
+    }
+    if (spec.len == 0 or !std.fs.path.isAbsolute(spec)) return error.BadLoraPath;
+    var dir = std.Io.Dir.openDirAbsolute(io, spec, .{}) catch return error.BadLoraPath;
+    defer dir.close(io);
+    for ([_][]const u8{ "adapter_model.safetensors", "vllm/adapter_model.safetensors" }) |name| {
+        const f = dir.openFile(io, name, .{}) catch continue;
+        f.close(io);
+        return std.fmt.allocPrint(a, "{s}/{s}", .{ spec, name });
+    }
+    return error.AdapterWeightsMissing;
+}
+
+/// Read + parse the `adapter_config.json` beside `weights_path`, and derive the adapter's identity:
+/// the config's net scale, and a digest over the config body and the weights file's size (stable for
+/// metadata and cache keys; secrets never enter it).
+pub fn peekAdapterConfig(io: std.Io, a: std.mem.Allocator, weights_path: []const u8) !struct { scale: f32, digest: u64 } {
+    const dir_path = std.fs.path.dirname(weights_path) orelse return error.AdapterConfigMissing;
+    var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{}) catch return error.AdapterConfigMissing;
+    defer dir.close(io);
+    const body = dir.readFileAlloc(io, "adapter_config.json", a, .limited(1 << 20)) catch return error.AdapterConfigMissing;
+    defer a.free(body);
+    var cfg = try parseAdapterConfig(a, body);
+    defer cfg.deinit();
+    const st = std.Io.Dir.cwd().statFile(io, weights_path, .{}) catch return error.BadLoraPath;
+    var h = std.hash.Wyhash.init(0x6c6f_7261_5f63_6667);
+    h.update(body);
+    h.update(&std.mem.toBytes(st.size));
+    return .{ .scale = cfg.scale, .digest = h.final() };
+}
+
+/// One loaded text-model adapter: the parsed file, its config's net scale and identity.
+pub const LoadedAdapter = struct {
+    file: File,
+    /// The weights file's basename (owned).
+    name: []u8,
+    scale: f32,
+    digest: u64,
+};
+
+/// Load one PEFT text adapter. `strict` turns every silent skip of the media
+/// loader into a named refusal: an unmapped module key (`tableHasCanonical`),
+/// a pair with a missing side, a rank mismatch, or an empty file fails the
+/// load — an adapter half-served is worse than one refused. `scale_override`
+/// (the CLI's `:scale`) replaces the config's net scaling.
+pub fn loadPeft(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    spec: []const u8,
+    arch: Arch,
+    scale_override: ?f32,
+    strict: bool,
+) !LoadedAdapter {
+    const weights = try resolveAdapterWeights(io, allocator, spec);
+    defer allocator.free(weights);
+    const peeked = try peekAdapterConfig(io, allocator, weights);
+    var file = try loadFile(allocator, weights, arch);
+    errdefer file.deinit();
+    if (strict) {
+        if (file.entries.len == 0) return error.EmptyAdapter;
+        if (file.incomplete > 0) return error.IncompleteAdapter;
+        for (file.entries) |*e| {
+            if (!tableHasCanonical(e.module, arch)) return error.UnknownAdapterModule;
+            if (mlx.getShape(e.at)[1] != mlx.getShape(e.bt)[0]) return error.BadLoraShape;
+        }
+    }
+    // Every entry's net scaling is the config's `alpha / r` (a PEFT file's
+    // entries carry no alpha of their own — the media file-scale default 1.0
+    // would quarter a common alpha-4 rank-8 adapter). The CLI's override
+    // replaces the config's scaling outright.
+    for (file.entries) |*e| e.scale = scale_override orelse peeked.scale;
+    return .{
+        .file = file,
+        .name = try allocator.dupe(u8, std.fs.path.basename(weights)),
+        .scale = scale_override orelse peeked.scale,
+        .digest = peeked.digest,
+    };
+}
+
+/// Whether `module` is one of `arch`'s canonical names (rendered, not an alias): the strict gate
+/// a text load runs, so a tensor no linear answers to refuses the adapter instead of passing through.
+fn tableHasCanonical(module: []const u8, arch: Arch) bool {
+    for (archTable(arch)) |row| {
+        if (matchTemplate(module, row.canonical) != null) return true;
+    }
+    return false;
+}
+
+/// How a caller stores a dense projection's weight. `out_in` is the released layout (inkling2's packs,
+/// read by its own joined GEMM); `in_out` is pre-transposed at load, which is what `qmatmulBits`'s dense
+/// arm contracts with one `matmul`. The fold must land in the caller's frame: MLX cannot infer it, and
+/// guessing leaves a transposed delta that only square projections survive.
+pub const WeightFrame = enum { out_in, in_out };
+
+/// `W' = W + scale·(Aᵀ@Bᵀ)` folded into a dense base weight held in `frame`. The refs are PEFT's own
+/// orientation (`at` `[in, r]`, `bt` `[r, out]`) and multiply into either frame. The delta is computed in
+/// float32, added, and rounded back to the weight's dtype once, so the base GEMM stays one fused kernel
+/// and the runtime pays nothing. Returns a new handle (`w` is borrowed; the caller frees its own).
+pub fn foldDense(w: mlx.mlx_array, ref: Ref, frame: WeightFrame, s: mlx.mlx_stream) !mlx.mlx_array {
+    const sh = mlx.getShape(w);
+    const ar = mlx.getShape(ref.at); // [in, r]
+    const bc = mlx.getShape(ref.bt); // [r, out]
+    // A weight in another frame, or an adapter from another model, refuses HERE: MLX would raise the
+    // shape error mid-load, where it reads as a broken loader — and silently pass a square projection.
+    const ok = switch (frame) {
+        .in_out => sh.len == 2 and sh[0] == ar[0] and sh[1] == bc[1],
+        .out_in => sh.len == 2 and sh[0] == bc[1] and sh[1] == ar[0],
+    };
+    if (!ok) return error.NotADenseProjection;
+    const axes = [_]c_int{ 1, 0 };
+    var af = mlx.mlx_array_new(); // f32, [in, r] (or [r, in] when flipped below)
+    var bf = mlx.mlx_array_new(); // f32, [r, out] (or [out, r])
+    var d = mlx.mlx_array_new(); // f32, the weight's own frame
+    const sc = mlx.mlx_array_new_float(ref.scale);
+    var scaled = mlx.mlx_array_new();
+    var wf = mlx.mlx_array_new();
+    var sum = mlx.mlx_array_new();
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    errdefer _ = mlx.mlx_array_free(sc);
+    errdefer _ = mlx.mlx_array_free(af);
+    errdefer _ = mlx.mlx_array_free(bf);
+    errdefer _ = mlx.mlx_array_free(d);
+    errdefer _ = mlx.mlx_array_free(scaled);
+    errdefer _ = mlx.mlx_array_free(wf);
+    errdefer _ = mlx.mlx_array_free(sum);
+    try mlx.check(mlx.mlx_astype(&af, ref.at, .float32, s));
+    try mlx.check(mlx.mlx_astype(&bf, ref.bt, .float32, s));
+    if (frame == .in_out) {
+        try mlx.check(mlx.mlx_matmul(&d, af, bf, s)); // [in, r] @ [r, out]
+    } else {
+        var at_t = mlx.mlx_array_new();
+        var bt_t = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(at_t);
+        errdefer _ = mlx.mlx_array_free(bt_t);
+        try mlx.check(mlx.mlx_transpose_axes(&at_t, af, &axes, 2, s)); // [r, in]
+        try mlx.check(mlx.mlx_transpose_axes(&bt_t, bf, &axes, 2, s)); // [out, r]
+        try mlx.check(mlx.mlx_matmul(&d, bt_t, at_t, s)); // [out, in]
+        _ = mlx.mlx_array_free(at_t);
+        _ = mlx.mlx_array_free(bt_t);
+    }
+    try mlx.check(mlx.mlx_multiply(&scaled, d, sc, s));
+    try mlx.check(mlx.mlx_astype(&wf, w, .float32, s));
+    try mlx.check(mlx.mlx_add(&sum, wf, scaled, s));
+    try mlx.check(mlx.mlx_astype(&out, sum, mlx.mlx_array_dtype(w), s));
+    _ = mlx.mlx_array_eval(out);
+    _ = mlx.mlx_array_free(af);
+    _ = mlx.mlx_array_free(bf);
+    _ = mlx.mlx_array_free(d);
+    _ = mlx.mlx_array_free(sc);
+    _ = mlx.mlx_array_free(scaled);
+    _ = mlx.mlx_array_free(wf);
+    _ = mlx.mlx_array_free(sum);
+    return out;
+}
+
+test "foldDense refuses the wrong frame and an adapter from another model, naming neither by shape luck" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    try clearMlxError();
+    var wv: [24]f32 = @splat(0.1);
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    // A [16, 64] weight (out, in) with an adapter whose in = 64, out = 16.
+    const w_out_in = mlx.mlx_array_new_data(&wv, &[_]c_int{ 16, 64 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(w_out_in);
+    const w_in_out = mlx.mlx_array_new_data(&wv, &[_]c_int{ 64, 16 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(w_in_out);
+    const a_ = mlx.mlx_array_new_data(&wv, &[_]c_int{ 64, 1 }, 2, .float32); // at [in, r]
+    defer _ = mlx.mlx_array_free(a_);
+    const b_ = mlx.mlx_array_new_data(&wv, &[_]c_int{ 1, 16 }, 2, .float32); // bt [r, out]
+    defer _ = mlx.mlx_array_free(b_);
+    const ref: Ref = .{ .at = a_, .bt = b_, .scale = 1 };
+    // Each frame takes its own weight; the other one is the transpose, and must refuse.
+    try testing.expectError(error.NotADenseProjection, foldDense(w_in_out, ref, .out_in, s));
+    try testing.expectError(error.NotADenseProjection, foldDense(w_out_in, ref, .in_out, s));
+    try testing.expectError(error.NotADenseProjection, foldDense(w_out_in, .{ .at = b_, .bt = a_, .scale = 1 }, .out_in, s));
+    const f1 = try foldDense(w_out_in, ref, .out_in, s);
+    defer _ = mlx.mlx_array_free(f1);
+    const f2 = try foldDense(w_in_out, ref, .in_out, s);
+    defer _ = mlx.mlx_array_free(f2);
+}
+
+// ── the launch's adapter request ──
+
+/// `--lora`: the adapter applied to every forward of `--model`. `scale` is the CLI's `:scale`
+/// override only — null reads the adapter config's own net scaling.
+pub const LaunchSingle = struct { path: []const u8, scale: ?f32 = null };
+
+/// `<path>[:<scale>]`: a CLI adapter spec. The suffix reads as a scale only when it parses as a
+/// float, so a path whose last segment carries a colon still names a file.
+pub fn parseSpec(spec: []const u8) !struct { path: []const u8, scale: ?f32 } {
+    if (spec.len == 0) return error.EmptyLoraSpec;
+    if (std.mem.lastIndexOfScalar(u8, spec, ':')) |c| {
+        const s = std.fmt.parseFloat(f32, spec[c + 1 ..]) catch return .{ .path = spec, .scale = null };
+        if (c == 0 or s <= 0 or !std.math.isFinite(s)) return error.BadLoraScale;
+        return .{ .path = spec[0..c], .scale = s };
+    }
+    return .{ .path = spec, .scale = null };
+}
+/// `--lora-module alias=path[:scale]`: one resident base model serves the vanilla id and each alias,
+/// routed by the request's `model` field. `id` (of `alias`) is the per-request adapter identity and
+/// the prefix-cache variant; `digest` is the adapter file's identity (`peekAdapterConfig`).
+pub const LaunchModule = struct { alias: []const u8, path: []const u8, scale: ?f32 = null, id: u64 = 0, digest: u64 = 0 };
+
+/// Whether a `--lora-module` alias would shadow a real model id (the primary `--model`'s id or a
+/// discovered id): the registry id wins at resolve time, so such an alias can never serve its
+/// adapter and the launch refuses instead of letting the flag lie.
+pub fn aliasShadows(alias: []const u8, primary: []const u8, discovered: []const []const u8) bool {
+    if (std.mem.eql(u8, alias, primary)) return true;
+    for (discovered) |id| if (std.mem.eql(u8, alias, id)) return true;
+    return false;
+}
+
+pub const LaunchView = struct {
+    single: ?LaunchSingle = null,
+    modules: []const LaunchModule = &.{},
+
+    pub fn any(v: LaunchView) bool {
+        return v.single != null or v.modules.len > 0;
+    }
+};
+
+const LaunchState = struct {
+    /// The base model dir the launch configures (`--model`); adapters apply to loads of this dir only.
+    model_dir: []const u8 = "",
+    single: ?LaunchSingle = null,
+    modules: [MAX_LORAS]LaunchModule = undefined,
+    module_count: usize = 0,
+};
+
+pub const launch_shared = @import("../util/shared.zig").Shared(LaunchState, "lora_launch", .{});
+
+/// Startup (main.zig): store the parsed launch. The paths and the module slice are argv-backed and
+/// process-lifetime; nothing here is freed.
+pub fn setLaunch(model_dir: []const u8, single: ?LaunchSingle, modules: []const LaunchModule) void {
+    const st = launch_shared.get();
+    st.* = .{ .model_dir = model_dir, .single = single, .module_count = @min(modules.len, MAX_LORAS) };
+    @memcpy(st.modules[0..st.module_count], modules[0..st.module_count]);
+}
+
+/// What the launch configured for a load of `model_dir` (a plugin's `load`, the engine's cache
+/// namespace, the host's metadata): empty when the launch named no adapters or a different model.
+/// A `--model` given as a relative path still matches the registry's absolute one, via realpath.
+pub fn launchFor(model_dir: []const u8) LaunchView {
+    const st = launch_shared.get();
+    if (st.model_dir.len == 0 or !dirMatches(st.model_dir, model_dir)) return .{};
+    return .{ .single = st.single, .modules = st.modules[0..st.module_count] };
+}
+
+/// `propsFor` matches the same way `launchFor` does.
+pub fn propsFor(model_dir: []const u8) []const AdapterMeta {
+    const st = props_shared.get();
+    if (st.model_dir.len == 0 or !dirMatches(st.model_dir, model_dir)) return &.{};
+    return st.adapters;
+}
+
+/// Same dir, by bytes or by resolved path (a load's `model_dir` is the registry's absolute path; the
+/// launch's `--model` is whatever the user typed). Runs at load/list frequency only.
+pub fn dirMatches(stored: []const u8, asked: []const u8) bool {
+    if (std.mem.eql(u8, stored, asked)) return true;
+    var sb: [std.fs.max_path_bytes]u8 = undefined;
+    var ab: [std.fs.max_path_bytes]u8 = undefined;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+    const s = cwd.realPathFile(io, stored, &sb) catch return false;
+    const a = cwd.realPathFile(io, asked, &ab) catch return false;
+    return std.mem.eql(u8, sb[0..s], ab[0..a]);
+}
+
+/// The adapter id a request's `model` field selects (`--lora-module` alias), 0 when it names none.
+pub fn serverAdapterId(model_name: []const u8) u64 {
+    const st = launch_shared.get();
+    for (st.modules[0..st.module_count]) |m| {
+        if (std.mem.eql(u8, m.alias, model_name)) return m.id;
+    }
+    return 0;
+}
+
+/// An alias's base model dir, for `resolveRequestModelId` to resolve through the registry.
+pub fn serverAliasBase(model_name: []const u8) ?[]const u8 {
+    const st = launch_shared.get();
+    if (st.model_dir.len == 0) return null;
+    for (st.modules[0..st.module_count]) |m| {
+        if (std.mem.eql(u8, m.alias, model_name)) return st.model_dir;
+    }
+    return null;
+}
+
+/// An alias's stable per-process adapter id (`LaunchModule.id`).
+pub fn aliasId(alias: []const u8) u64 {
+    return std.hash.Wyhash.hash(0x6c6f_7261_616c_6961, alias);
+}
+
+/// What a plugin that loaded the launch's adapters reports (`/props`, `/v1/models`): identity only —
+/// the weights file's basename, the net scale, the digest and whether it folded at load — never a
+/// path. The plugin publishes at load (names are process-lifetime allocations); the engine reads it
+/// for the model it is asked about.
+pub const AdapterMeta = struct { alias: []const u8, name: []const u8, scale: f32, folded: bool, digest: u64 };
+
+const PropsState = struct { model_dir: []const u8 = "", adapters: []const AdapterMeta = &.{} };
+
+pub const props_shared = @import("../util/shared.zig").Shared(PropsState, "lora_props", .{});
+
+/// Publish a load's adapter identity. The published slice and names are NOT freed (bounded by
+/// `MAX_LORAS` + 1 per load, process-lifetime): a `/props` read between an unload and the next
+/// publish must not see a dangling pointer.
+pub fn publishProps(model_dir: []const u8, adapters: []const AdapterMeta) void {
+    props_shared.get().* = .{ .model_dir = model_dir, .adapters = adapters };
+}
+
+/// The launch's `--lora-module` aliases (`/v1/models` extra rows); empty without a launch.
+pub fn launchModules() []const LaunchModule {
+    const st = launch_shared.get();
+    return st.modules[0..st.module_count];
+}
+
+/// The launch's base model dir (`--model`); empty = none.
+pub fn launchModelDir() []const u8 {
+    return launch_shared.get().model_dir;
+}
+
+/// A layout-namespace suffix for the launch's adapters on `model_dir` (hex ids, stable per alias set),
+/// null when the launch names none for it: the SSD KV tier gets each launch its own root.
+pub fn launchNamespace(buf: []u8, model_dir: []const u8) ?[]const u8 {
+    const st = launch_shared.get();
+    if (st.module_count == 0 and st.single == null) return null;
+    if (!dirMatches(st.model_dir, model_dir)) return null;
+    var h = std.hash.Wyhash.init(0x6c6f_7261_6e73);
+    if (st.single) |s| h.update(s.path);
+    for (st.modules[0..st.module_count]) |m| {
+        h.update(m.alias);
+        h.update(m.path);
+    }
+    return std.fmt.bufPrint(buf, "lora-launch-{x:0>16}", .{h.final()}) catch null;
+}
+
+// ════════════════════════════════════════════════════════════════════════
 // Tests
 // ════════════════════════════════════════════════════════════════════════
 
@@ -1068,7 +1563,16 @@ test "parseKey classifies diffusers + kohya LoRA keys and strips wrappers" {
     try testing.expect(parseKey("bn.running_mean") == null);
 }
 
+/// A shard neighbour's latched MLX error would otherwise fail this test's first op and read as our
+/// own crash: take it, then check the slate really is clean.
+fn clearMlxError() !void {
+    var stale: [512]u8 = undefined;
+    _ = mlx.takeError(&stale);
+    try testing.expect(!mlx.errorPending());
+}
+
 test "delta computes scale·(x@Aᵀ)@Bᵀ" {
+    try clearMlxError();
     const s = mlx.mlx_default_gpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     // x [1,2] = [1,2]; A [1,2] (r=1,in=2) → at [2,1] = [[3],[4]];
@@ -1111,6 +1615,7 @@ test "anyActive: a stack is active only through a nonzero scale" {
 }
 
 test "deltaSum adds every attached adapter's delta — the whole point of stacking" {
+    try clearMlxError();
     const s = mlx.mlx_default_gpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     // Same x/A/B as the single-delta test above, so the arithmetic is already
@@ -1159,6 +1664,7 @@ test "deltaSum adds every attached adapter's delta — the whole point of stacki
 }
 
 test "addTo equals y + deltaSum in y's dtype, for one adapter and a stack" {
+    try clearMlxError();
     const s = mlx.mlx_default_gpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     const M = 70;
@@ -1224,6 +1730,7 @@ test "addTo equals y + deltaSum in y's dtype, for one adapter and a stack" {
 }
 
 test "addTo rounds y once for a stack: two adapters at 1.0 equal one at 2.0" {
+    try clearMlxError();
     const s = mlx.mlx_default_gpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     const full = struct {
@@ -1261,7 +1768,6 @@ test "addTo rounds y once for a stack: two adapters at 1.0 equal one at 2.0" {
     }
 }
 
-
 fn testBf16Matrix(al: std.mem.Allocator, rows: usize, cols: usize, seed: f32, sm: mlx.mlx_stream) !mlx.mlx_array {
     const host = try al.alloc(f32, rows * cols);
     defer al.free(host);
@@ -1275,6 +1781,7 @@ fn testBf16Matrix(al: std.mem.Allocator, rows: usize, cols: usize, seed: f32, sm
 }
 
 test "addTo with a zero or tiny scale returns y, at DiT-sized shapes" {
+    try clearMlxError();
     const a = testing.allocator;
     const s = mlx.mlx_default_gpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
@@ -1314,6 +1821,7 @@ test "addTo with a zero or tiny scale returns y, at DiT-sized shapes" {
 }
 
 test "addTo applies a negative or large scale with its sign, at DiT-sized shapes" {
+    try clearMlxError();
     const a = testing.allocator;
     const s = mlx.mlx_default_gpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
@@ -1443,6 +1951,7 @@ test "Stack.matches is the no-op-reuse gate: order and scales are part of identi
 }
 
 test "prepTransposedPiece slices a fused up-projection into the right q/k/v third" {
+    try clearMlxError();
     const s = mlx.mlx_default_gpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     // Fused B [out_fused=6, r=1]: rows 0-1 = "q" third, 2-3 = "k" third,
@@ -1470,6 +1979,7 @@ test "prepTransposedPiece slices a fused up-projection into the right q/k/v thir
 }
 
 test "loadFile: rank-divisible-by-3 fused source shares full-rank A across every target (regression)" {
+    try clearMlxError();
     // A previous version guessed, from `rank % 3 == 0` alone, that a fused
     // source packs three INDEPENDENT rank-r/3 adapters block-diagonally,
     // and split A's rank axis into thirds to match. That guess has no real
@@ -1605,6 +2115,7 @@ fn testLoraScale(
 }
 
 test "loadFile: the file's declared alpha wins, wherever the exporter put it" {
+    try clearMlxError();
     // The whole reason this exists: four real community adapters, four
     // different homes for the alpha/rank pair. Reading only the kohya
     // per-module `.alpha` TENSOR ran every PEFT/diffusers export at 1.0 —
@@ -1626,13 +2137,13 @@ test "loadFile: the file's declared alpha wins, wherever the exporter put it" {
         .{ .name = "peft-nested", .want = 0.125, .meta = &.{
             .{ .key = "format", .value = "pt" },
             .{ .key = "lora_adapter_metadata", .value =
-                \\{
-                \\  "transformer.alpha_pattern": {},
-                \\  "transformer.lora_alpha": 4,
-                \\  "transformer.r": 32,
-                \\  "transformer.rank_pattern": {},
-                \\  "transformer.revision": null
-                \\}
+            \\{
+            \\  "transformer.alpha_pattern": {},
+            \\  "transformer.lora_alpha": 4,
+            \\  "transformer.r": 32,
+            \\  "transformer.rank_pattern": {},
+            \\  "transformer.revision": null
+            \\}
             },
         } },
         // gokaygokay Krea-2 Realism: flat pairs straight in __metadata__.
@@ -1697,6 +2208,7 @@ test "loadFile: the file's declared alpha wins, wherever the exporter put it" {
 }
 
 test "loadFile: a per-module .alpha tensor outranks the file-level metadata" {
+    try clearMlxError();
     // Per-module beats file-wide because it is more specific — a kohya export
     // that carries both means the tensor for THIS module, and the metadata as
     // the default for modules that ship none.
@@ -1787,6 +2299,19 @@ test "canonicalize resolves Kohya flat-scheme module names, not just dotted ones
     try testing.expectEqualStrings("transformer_blocks.3.attn.to_q", flat[0].canon);
 }
 
+test "canonicalize: PEFT's `.linear` wrapper resolves, a real `*.linear` module still matches itself" {
+    var bufs: [MAX_FANOUT]CanonBuf = undefined;
+    var out: [MAX_FANOUT]CanonMatch = undefined;
+    // harness-hub/Inkling-2-Mini-pi-adapted ships exactly this spelling.
+    const got = canonicalize("model.language_model.layers.7.self_attn.q_proj.linear", false, .inkling2, &bufs, &out);
+    try testing.expectEqual(@as(usize, 1), got.len);
+    try testing.expectEqualStrings("layers.7.attn.q", got[0].canon);
+    // A module genuinely named `*.linear` (flux2's modulation) keeps matching as itself.
+    const kept = canonicalize("double_stream_modulation_img.linear", false, .flux2, &bufs, &out);
+    try testing.expectEqual(@as(usize, 1), kept.len);
+    try testing.expectEqualStrings("double_stream_modulation_img.linear", kept[0].canon);
+}
+
 test "canonicalize: Qwen-Image 2.1's fused img_mlp.gate_up fans out to gate_layer (first half) and proj (second half)" {
     var bufs: [MAX_FANOUT]CanonBuf = undefined;
     var out: [MAX_FANOUT]CanonMatch = undefined;
@@ -1809,6 +2334,7 @@ test "canonicalize: Qwen-Image 2.1's fused img_mlp.gate_up fans out to gate_laye
 }
 
 test "loadFile: a Qwen-Image 2.1 gate_up adapter splits B into gate/proj halves and shares A" {
+    try clearMlxError();
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1871,7 +2397,48 @@ test "loadFile rejects relative/empty paths (openFileAbsolute UB class)" {
     try testing.expectError(error.BadLoraPath, loadFile(testing.allocator, "rel/lora.safetensors", .generic));
 }
 
+test "validatePath: only an absolute path to a readable file passes" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "adapter.safetensors", .data = "x" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    const joined = try std.fmt.allocPrint(testing.allocator, "{s}/adapter.safetensors", .{root});
+    defer testing.allocator.free(joined);
+    try validatePath(joined);
+    // A relative name never names an adapter: the request path serves remote clients whose cwd
+    // we cannot see. The launch resolves its own specs before the load ever runs.
+    try testing.expectError(error.BadLoraPath, validatePath("adapter.safetensors"));
+    try testing.expectError(error.BadLoraPath, validatePath("missing.safetensors"));
+}
+
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+test "resolveAdapterWeights: the PEFT directory layout resolves to its weights, an empty dir refuses" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "adapter_config.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "adapter_model.safetensors", .data = "x" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    // The directory layout (the common download) resolves to the weights beside the config.
+    const got = try resolveAdapterWeights(io, a, root);
+    defer a.free(got);
+    try testing.expect(std.mem.endsWith(u8, got, "adapter_model.safetensors"));
+    // A file spec passes through as itself.
+    const as_file = try resolveAdapterWeights(io, a, got);
+    defer a.free(as_file);
+    try testing.expectEqualStrings(got, as_file);
+    // A directory without weights, and a missing one, refuse by name.
+    tmp.dir.createDir(io, "empty", .default_dir) catch {};
+    const empty = try std.fmt.allocPrint(a, "{s}/empty", .{root});
+    defer a.free(empty);
+    try testing.expectError(error.AdapterWeightsMissing, resolveAdapterWeights(io, a, empty));
+    try testing.expectError(error.BadLoraPath, resolveAdapterWeights(io, a, "/nonexistent_dir_zz"));
+}
 
 test "validatePath refuses a FIFO without waiting for a writer" {
     var tmp = std.testing.tmpDir(.{});
@@ -1943,4 +2510,248 @@ test "loadFile: a file that is not safetensors fails without leaving an MLX erro
     defer a.free(path);
     try std.testing.expectError(error.MlxError, loadFile(a, path, .flux2));
     try std.testing.expect(!mlx.errorPending());
+}
+
+fn writeSafetensors(dir: anytype, io: std.Io, path: []const u8, header: []const u8, data: []const u8) !void {
+    var buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &buf, header.len, .little);
+    const full = try std.mem.concat(std.heap.page_allocator, u8, &.{ &buf, header, data });
+    defer std.heap.page_allocator.free(full);
+    try dir.writeFile(io, .{ .sub_path = path, .data = full });
+}
+
+fn bf16Bytes(vals: []const f32, out: []u8) void {
+    for (vals, 0..) |v, i| {
+        const bits: u32 = @bitCast(v);
+        std.mem.writeInt(u16, out[i * 2 ..][0..2], @intCast(bits >> 16), .little);
+    }
+}
+
+test "parseAdapterConfig: scale, rslora, targets, and refusals by name" {
+    const a = testing.allocator;
+    {
+        var cfg = try parseAdapterConfig(a,
+            \\{"peft_type":"LORA","r":32,"lora_alpha":64.0,"target_modules":["wq_du","wk_dv","wv_dv","wo_ud"],
+            \\ "use_dora":false,"task_type":"CAUSAL_LM"}
+        );
+        defer cfg.deinit();
+        try testing.expectEqual(@as(u32, 32), cfg.r);
+        try testing.expectApproxEqAbs(@as(f32, 2.0), cfg.scale, 1e-6);
+        try testing.expectEqual(@as(usize, 4), cfg.targets.len);
+    }
+    {
+        var cfg = try parseAdapterConfig(a, "{\"peft_type\":\"LORA\",\"r\":16,\"lora_alpha\":32.0,\"target_modules\":\"q_proj\",\"use_rslora\":true}");
+        defer cfg.deinit();
+        try testing.expectApproxEqAbs(@as(f32, 8.0), cfg.scale, 1e-6);
+    }
+    try testing.expectError(error.UnsupportedPeftType, parseAdapterConfig(a, "{\"peft_type\":\"LORAKRON\",\"r\":8,\"lora_alpha\":16,\"target_modules\":[]}"));
+    try testing.expectError(error.UnsupportedPeftOption, parseAdapterConfig(a, "{\"peft_type\":\"LORA\",\"r\":8,\"lora_alpha\":16,\"target_modules\":[],\"use_dora\":true}"));
+    try testing.expectError(error.UnsupportedPeftOption, parseAdapterConfig(a, "{\"peft_type\":\"LORA\",\"r\":8,\"lora_alpha\":16,\"target_modules\":[],\"rank_pattern\":{\"attn.wq_du\":16}}"));
+    try testing.expectError(error.BadAdapterConfig, parseAdapterConfig(a, "{\"peft_type\":\"LORA\",\"r\":8,\"target_modules\":[]}"));
+}
+
+test "inkling2 table maps the release's PEFT keys, mlx-lm's, and refuses no others" {
+    const a = testing.allocator;
+    const cases = [_]struct { key: []const u8, want: []const u8 }{
+        .{ .key = "base_model.model.model.llm.layers.3.attn.wq_du", .want = "layers.3.attn.q" },
+        .{ .key = "base_model.model.model.llm.layers.3.attn.wk_dv", .want = "layers.3.attn.k" },
+        .{ .key = "base_model.model.model.llm.layers.3.attn.wv_dv", .want = "layers.3.attn.v" },
+        .{ .key = "base_model.model.model.llm.layers.3.attn.wo_ud", .want = "layers.3.attn.o" },
+        .{ .key = "model.language_model.layers.3.self_attn.q_proj", .want = "layers.3.attn.q" },
+        .{ .key = "layers.3.self_attn.o_proj", .want = "layers.3.attn.o" },
+    };
+    for (cases) |c| {
+        const full = try std.mem.concat(a, u8, &.{ c.key, ".lora_A.weight" });
+        defer a.free(full);
+        const info = parseKey(full).?;
+        var bufs: [MAX_FANOUT]CanonBuf = undefined;
+        var outs: [MAX_FANOUT]CanonMatch = undefined;
+        const matches = canonicalize(info.module, info.flat, .inkling2, &bufs, &outs);
+        try testing.expectEqual(@as(usize, 1), matches.len);
+        try testing.expectEqualStrings(c.want, matches[0].canon);
+    }
+    // An MLP or unknown target is refused by name (strict), never attached.
+    const mlp = parseKey("base_model.model.model.llm.layers.3.mlp.experts.0.gate_up_proj.lora_A.weight").?;
+    try testing.expect(!tableHasCanonical(mlp.module, .inkling2));
+    try testing.expect(tableHasCanonical("layers.3.attn.q", .inkling2));
+}
+
+test "loadPeft: a PEFT inkling2 adapter loads strict; an unmapped target refuses by name" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    try clearMlxError();
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    // r=2, alpha=4 → scale 2. A [2,3] (in 3), B [2,4] (out 4, r 2).
+    const r: usize = 2;
+    const in: usize = 3;
+    const out: usize = 4;
+    const module = "base_model.model.model.llm.layers.0.attn.wq_du";
+    const hdr = try std.fmt.allocPrint(a, "{{\"{s}.lora_A.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}},\"{s}.lora_B.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}}}", .{ module, r, in, r * in * 2, module, out, r, r * in * 2, r * in * 2 + out * r * 2 });
+    defer a.free(hdr);
+    var body: [r * (in + out) * 2]u8 = undefined;
+    var av: [r * in]f32 = undefined;
+    var bv: [out * r]f32 = undefined;
+    for (&av, 0..) |*v, i| v.* = 0.01 * @as(f32, @floatFromInt(i + 1));
+    for (&bv, 0..) |*v, i| v.* = 0.02 * @as(f32, @floatFromInt(i + 1));
+    bf16Bytes(&av, body[0 .. r * in * 2]);
+    bf16Bytes(&bv, body[r * in * 2 ..]);
+    const cfg_body = "{\"peft_type\":\"LORA\",\"r\":2,\"lora_alpha\":4.0,\"target_modules\":[\"wq_du\"],\"use_dora\":false}";
+    try writeSafetensors(tmp.dir, io, "adapter_model.safetensors", hdr, &body);
+    try tmp.dir.writeFile(io, .{ .sub_path = "adapter_config.json", .data = cfg_body });
+    const spec = try std.fmt.allocPrint(a, "{s}/adapter_model.safetensors", .{root});
+    defer a.free(spec);
+
+    var ad = try loadPeft(io, a, spec, .inkling2, null, true);
+    defer {
+        a.free(ad.name);
+        ad.file.deinit();
+    }
+    try testing.expectEqual(@as(usize, 1), ad.file.entries.len);
+    try testing.expectEqualStrings("layers.0.attn.q", ad.file.entries[0].module);
+    try testing.expectApproxEqAbs(@as(f32, 2.0), ad.file.entries[0].scale, 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 2.0), ad.scale, 1e-6);
+    try testing.expect(ad.digest != 0);
+
+    // The CLI's :scale replaces the config's scaling.
+    var ad2 = try loadPeft(io, a, spec, .inkling2, 0.5, true);
+    defer {
+        a.free(ad2.name);
+        ad2.file.deinit();
+    }
+    try testing.expectApproxEqAbs(@as(f32, 0.5), ad2.file.entries[0].scale, 1e-6);
+
+    // An adapter targeting an unmodeled module refuses by name.
+    const bad_module = "base_model.model.model.llm.layers.0.mlp.down_proj";
+    const hdr2 = try std.fmt.allocPrint(a, "{{\"{s}.lora_A.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}},\"{s}.lora_B.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}}}", .{ bad_module, r, in, r * in * 2, bad_module, out, r, r * in * 2, r * in * 2 + out * r * 2 });
+    defer a.free(hdr2);
+    try writeSafetensors(tmp.dir, io, "bad.safetensors", hdr2, &body);
+    const bad_spec = try std.fmt.allocPrint(a, "{s}/bad.safetensors", .{root});
+    defer a.free(bad_spec);
+    try testing.expectError(error.UnknownAdapterModule, loadPeft(io, a, bad_spec, .inkling2, null, true));
+}
+
+test "foldDense equals W + scale·(B@A) within bf16 rounding" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    try clearMlxError();
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const r: usize = 2;
+    const in: usize = 3;
+    const out: usize = 4;
+    const module = "base_model.model.model.llm.layers.0.attn.wo_ud";
+    const hdr = try std.fmt.allocPrint(a, "{{\"{s}.lora_A.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}},\"{s}.lora_B.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}}}", .{ module, r, in, r * in * 2, module, out, r, r * in * 2, r * in * 2 + out * r * 2 });
+    defer a.free(hdr);
+    var body: [r * (in + out) * 2]u8 = undefined;
+    var av: [r * in]f32 = undefined; // lora_A stored row-major [r, in]: A[t, i] = av[t*in + i]
+    var bv: [out * r]f32 = undefined; // lora_B stored row-major [out, r]: B[j, t] = bv[j*r + t]
+    for (&av, 0..) |*v, i| v.* = 0.05 * @as(f32, @floatFromInt(@as(i64, @intCast(i)) - 3));
+    for (&bv, 0..) |*v, i| v.* = 0.1 * @as(f32, @floatFromInt(@as(i64, @intCast(i)) - 5));
+    bf16Bytes(&av, body[0 .. r * in * 2]);
+    bf16Bytes(&bv, body[r * in * 2 ..]);
+    try writeSafetensors(tmp.dir, io, "adapter_model.safetensors", hdr, &body);
+    try tmp.dir.writeFile(io, .{ .sub_path = "adapter_config.json", .data = "{\"peft_type\":\"LORA\",\"r\":2,\"lora_alpha\":4.0,\"target_modules\":[\"wo_ud\"]}" });
+    const spec = try std.fmt.allocPrint(a, "{s}/adapter_model.safetensors", .{root});
+    defer a.free(spec);
+    var ad = try loadPeft(io, a, spec, .inkling2, null, true);
+    defer {
+        a.free(ad.name);
+        ad.file.deinit();
+    }
+    const e = &ad.file.entries[0];
+
+    // The released layout, [out, in] — the frame inkling2 stores dense projections in.
+    var wv: [out * in]f32 = undefined;
+    for (&wv, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.31) * 0.5;
+    const w_shape = [_]c_int{ @intCast(out), @intCast(in) };
+    const w = mlx.mlx_array_new_data(&wv, &w_shape, 2, .float32);
+    defer _ = mlx.mlx_array_free(w);
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const folded = try foldDense(w, .{ .at = e.at, .bt = e.bt, .scale = e.scale }, .out_in, s);
+    defer _ = mlx.mlx_array_free(folded);
+    const fs = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(fs);
+    var f32v = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(f32v);
+    try mlx.check(mlx.mlx_astype(&f32v, folded, .float32, fs));
+    _ = mlx.mlx_array_eval(f32v);
+    const fd = mlx.mlx_array_data_float32(f32v) orelse return error.NoData;
+    // want[j*in + i] = W[j,i] + scale·Σ_t A[t,i]·B[j,t]
+    var max_abs: f32 = 0;
+    for (0..out) |j| for (0..in) |i| {
+        var dot: f32 = 0;
+        for (0..r) |k| dot += av[k * in + i] * bv[j * r + k];
+        const want = wv[j * in + i] + e.scale * dot;
+        max_abs = @max(max_abs, @abs(fd[j * in + i] - want));
+    };
+    try testing.expect(max_abs <= 1e-2);
+}
+
+test "setLaunch/launchFor/serverAdapterId route a launch's aliases" {
+    setLaunch("/models/base", .{ .path = "/adapters/pi", .scale = 1.5 }, &.{
+        .{ .alias = "inkling-2-mini-pi", .path = "/adapters/pi", .id = aliasId("inkling-2-mini-pi") },
+    });
+    defer setLaunch("", null, &.{});
+    const v = launchFor("/models/base");
+    try testing.expect(v.any());
+    try testing.expectEqual(@as(f32, 1.5), v.single.?.scale);
+    try testing.expectEqual(@as(u64, aliasId("inkling-2-mini-pi")), serverAdapterId("inkling-2-mini-pi"));
+    try testing.expectEqual(@as(u64, 0), serverAdapterId("inkling-2-mini"));
+    try testing.expectEqualStrings("/models/base", serverAliasBase("inkling-2-mini-pi").?);
+    try testing.expect(launchFor("/models/other").single == null);
+    // An unknown name is not an alias of the launch: null, whatever the base is.
+    try testing.expect(serverAliasBase("other-model") == null);
+}
+
+test "parseSpec splits a trailing numeric scale and keeps a path with a non-numeric colon tail" {
+    const s1 = try parseSpec("/adapters/pi:0.5");
+    try testing.expectEqualStrings("/adapters/pi", s1.path);
+    try testing.expectEqual(@as(f32, 0.5), s1.scale.?);
+    const s2 = try parseSpec("/adapters/pi");
+    try testing.expectEqualStrings("/adapters/pi", s2.path);
+    try testing.expect(s2.scale == null);
+    const s3 = try parseSpec("/a/b:c");
+    try testing.expectEqualStrings("/a/b:c", s3.path);
+    try testing.expect(s3.scale == null);
+    try testing.expectError(error.BadLoraScale, parseSpec(":2"));
+    try testing.expectError(error.BadLoraScale, parseSpec("/a:-1"));
+    try testing.expectError(error.EmptyLoraSpec, parseSpec(""));
+}
+
+test "launchNamespace keys a launch's adapters per model and propsFor matches the launch's dir" {
+    setLaunch("/models/base", .{ .path = "/adapters/pi" }, &.{});
+    defer setLaunch("", null, &.{});
+    var buf: [64]u8 = undefined;
+    try testing.expect(launchNamespace(&buf, "/models/base") != null);
+    try testing.expect(launchNamespace(&buf, "/models/other") == null);
+    const none = blk: {
+        setLaunch("/models/base", null, &.{});
+        break :blk launchNamespace(&buf, "/models/base");
+    };
+    try testing.expect(none == null);
+
+    publishProps("/models/base", &.{.{ .alias = "pi", .name = "pi", .scale = 2, .folded = false, .digest = 9 }});
+    try testing.expectEqual(@as(usize, 1), propsFor("/models/base").len);
+    try testing.expectEqual(@as(usize, 0), propsFor("/models/other").len);
+    try testing.expectEqualStrings("pi", propsFor("/models/base")[0].name);
+}
+
+test "aliasShadows: the primary model's id and any discovered id refuse an equal alias" {
+    try testing.expect(aliasShadows("inkling-2-mini", "inkling-2-mini", &.{}));
+    try testing.expect(aliasShadows("qwen3", "", &.{ "org/Inkling-2-Mini", "qwen3" }));
+    try testing.expect(!aliasShadows("pi", "inkling-2-mini", &.{ "org/Inkling-2-Mini", "qwen3" }));
+    try testing.expect(!aliasShadows("pi", "", &.{}));
+    // Past a scan's first page: the 9th discovered id is checked like any other.
+    const nine = [_][]const u8{ "m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "qwen3" };
+    try testing.expect(aliasShadows("qwen3", "", &nine));
+    try testing.expect(!aliasShadows("pi", "", &nine));
 }

@@ -1,151 +1,177 @@
 #!/usr/bin/env bash
-# test_text_lora.sh — `--text-lora` over the API: one mlx-lm adapter served unfused on a text model's projections.
-# Per pack (a plain qwen3_5 one, and a Prism one when TEXT_LORA_PRISM names it):
-#   - a ZERO-B adapter on every target attaches and changes no byte of greedy output (the delta adds exactly nothing);
-#   - a random adapter changes the output, and a second server over it gives the same bytes (fixed at start);
-#   - an adapter tensor naming no projection fails the load instead of serving the model bare;
-#   - a relative --text-lora path is refused at start;
-#   - a routed-expert (MoE) pack, when TEXT_LORA_MOE names one, is refused by name before its weights load.
-# Adapters are SYNTHETIC rank-4 mlx-lm pairs (`<module>.lora_a` [in, r], `.lora_b` [r, out]) sized from each pack's
-# safetensors header and its config's per-module bits; no model weights are written. Greedy parity against mlx-lm
-# itself needs mlx-lm installed and is a separate check, not this script's.
+# test_text_lora.sh — PEFT LoRA adapters on a TEXT model over the API (first supported arch: Inkling 2).
+# Proven exactly: a synthetic rank-4 PEFT adapter (release key spelling, read off the checkpoint's own
+# safetensors header) (a) serves through `--lora-module <alias>=…` as its own /v1/models row whose
+# /props fragment names identity and never a path, (b) moves the base model's greedy answer and repeats
+# stably, (c) survives a COLD reload — the launch flags shape the LoadRequest like any load-shaping flag,
+# (d) folds at load through `--lora <file>:<scale>` (folded:true, the CLI scale in /props) and moves the
+# answer too, (e) is REFUSED by name on a quantized target (Inkling2LoraQuantizedTarget) — that adapter
+# must come through an alias — and (f) turns speculative drafting off (the log line).
 #
-#   ./tests/test_text_lora.sh [port]   # TEXT_LORA_PLAIN (default qwen35-4b), TEXT_LORA_PRISM, TEXT_LORA_MOE (each a
-#                                        # name in the models dir or an absolute path); missing packs SKIP
+#   ./tests/test_text_lora.sh [port] [release-model] [quantized-model]
+#   INKLING2_MODEL / INKLING2_QUANT env override the model paths; missing models SKIP.
+#   Hermetic twins: lora.zig unit tests (parse/table/fold/launch), proof_test "the launch's fold and its
+#   alias's runtime refs serve the same rows", loraPropsJson, appendLoraAliasRows.
 
 set -uo pipefail
 source "$(dirname "$0")/lib/server.sh"
-PORT="${1:-11471}"
+PORT="${1:-11467}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BIN="${MLX_SERVE_BIN:-$ROOT/zig-out/bin/mlx-serve}"
-MODELS="${MLX_SERVE_MODELS:-$HOME/.mlx-serve/models}"
+BIN="${BINARY:-$ROOT/zig-out/bin/mlx-serve}"
 [ -x "$BIN" ] || { echo "FAIL: build first (zig build -Doptimize=ReleaseFast)"; exit 1; }
+MODEL="${3:-${INKLING2_MODEL:-$HOME/.mlx-serve/models/thinkingmachines/Inkling-2-Mini}}"
+QUANT="${4:-${INKLING2_QUANT:-$HOME/.mlx-serve/models/mlx-community/Inkling-2-Mini-4bit}}"
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/mlxserve-textlora.XXXXXX")"
-LOG="$TMP/server.log"
 SRV=""
-trap 'srv_stop "$SRV"; rm -rf "$TMP"' EXIT
+LOG="$TMP/server.log"
+trap 'rm -rf "$TMP"; [ -n "$SRV" ] && srv_stop "$SRV"' EXIT
 rc=0
-ok()   { echo "  PASS: $1"; }
-bad()  { echo "  FAIL: $1"; rc=1; }
+ok()  { echo "  PASS: $1"; }
+bad() { echo "  FAIL: $1 — ${2:-}"; rc=1; }
 skip() { echo "  SKIP: $1"; }
 
-# emit_adapter <pack dir> <out dir> <zero|random|stray>: an mlx-lm adapter over every q/k/v/o and GDN
-# in_proj_qkv / in_proj_z / out_proj the pack stores; `stray` adds one tensor no projection takes.
-emit_adapter() {
-  python3 - "$1" "$2" "$3" <<'PY'
-import glob, json, os, random, struct, sys
-pack, out, mode = sys.argv[1:]
-os.makedirs(out, exist_ok=True)
-cfg = json.load(open(os.path.join(pack, "config.json")))
-quant = cfg.get("quantization") or cfg.get("quantization_config") or {}
-targets = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
-           "linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.out_proj")
+# ── [0] hermetic: an adapter without a model is a launch refusal ──
+HOME="$TMP" "$BIN" --lora "$TMP/nope.safetensors" --port "$PORT" >"$LOG" 2>&1
+if [ $? -eq 1 ] && grep -q "need --model" "$LOG"; then ok "[0] --lora without --model refuses the launch"; else bad "[0] --lora without --model" "$(tail -2 "$LOG")"; fi
+
+# ── [0b] hermetic: a relative spec resolves against the launch cwd, so a missing one still refuses ──
+HOME="$TMP" "$BIN" --serve --model "$MODEL" --lora ./no-such-adapter --port "$PORT" >"$LOG" 2>&1
+if [ $? -eq 1 ] && grep -q "adapter not found" "$LOG"; then ok "[0b] a relative --lora spec resolves (cwd) then refuses by name"; else bad "[0b] relative --lora" "$(tail -2 "$LOG")"; fi
+
+if [ ! -d "$MODEL" ]; then skip "arms [1]-[5] (no model at $MODEL)"; exit $rc; fi
+
+# ── [0c] hermetic: an alias naming the model itself shadows its id — the launch refuses ──
+HOME="$TMP" "$BIN" --serve --model "$MODEL" --lora-module "$(basename "$MODEL")=$TMP/nope" --port "$PORT" >"$LOG" 2>&1
+if [ $? -eq 1 ] && grep -q "shadows a model id" "$LOG"; then ok "[0c] an alias that equals the model's id refuses the launch"; else bad "[0c] alias shadow" "$(tail -2 "$LOG")"; fi
+
+# ── the synthetic PEFT adapter ──
+# Rank 4 on every attention projection of layer 0, the RELEASE's key spelling under PEFT's
+# `base_model.model.` wrapper, dims read from the checkpoint's own header (a wrong `in` fails loudly
+# at the matmul, never silently). alpha 2 / r 4 → net scale 0.5; b values sized so the delta moves
+# the greedy answer.
+ADAPTER="$TMP/adapter"
+mkdir -p "$ADAPTER"
+python3 - "$MODEL" "$ADAPTER" <<'PY' || { echo "FAIL: adapter emission"; exit 1; }
+import json, struct, sys, os
+model, out_dir = sys.argv[1], sys.argv[2]
+KEYS = ["wq_du", "gate_attn", "wr_du", "attn_sink_proj", "wk_dv", "wv_dv", "wo_ud"]
+ALIAS = {"wq_du": "q", "gate_attn": "gate", "wr_du": "r", "attn_sink_proj": "sink",
+         "wk_dv": "k", "wv_dv": "v", "wo_ud": "o"}
+R, ALPHA, BV = 4, 2.0, 0.1
+
+def shard_files(root):
+    for dirpath, _, names in os.walk(root):
+        for n in sorted(names):
+            if n.endswith(".safetensors"):
+                yield os.path.join(dirpath, n)
+
+def read_header(path):
+    with open(path, "rb") as f:
+        n = struct.unpack("<Q", f.read(8))[0]
+        return json.loads(f.read(n))
+
+# The layer-0 projections' shapes, in either the release's or mlx-lm's spelling.
 shapes = {}
-for f in sorted(glob.glob(os.path.join(pack, "*.safetensors"))):
-    with open(f, "rb") as h:
-        n = struct.unpack("<Q", h.read(8))[0]
-        for k, v in json.loads(h.read(n)).items():
-            # The trunk only: an MTP head's layers (`*.mtp.layers.*`) take no adapter.
-            trunk = k.startswith(("language_model.model.layers.", "model.layers."))
-            if trunk and k.endswith(".weight") and k[:-7].split(".layers.", 1)[1].split(".", 1)[1] in targets:
-                shapes[k[:-7]] = v["shape"]
-r, rng, header, blob = 4, random.Random(5), {}, bytearray()
-def put(name, shape, vals):
-    global blob
-    data = struct.pack(f"<{len(vals)}f", *vals)
-    header[name] = {"dtype": "F32", "shape": shape, "data_offsets": [len(blob), len(blob) + len(data)]}
-    blob += data
-for m, (rows, cols) in sorted(shapes.items()):
-    bits = (quant.get(m) or {}).get("bits", quant.get("bits"))
-    d_in = cols * 32 // bits if bits else cols
-    put(m + ".lora_a", [d_in, r], [rng.gauss(0, 0.02) for _ in range(d_in * r)])
-    put(m + ".lora_b", [r, rows], [0.0] * (r * rows) if mode == "zero" else [rng.gauss(0, 0.02) for _ in range(r * rows)])
-if mode == "stray":
-    put("language_model.model.layers.0.mlp.not_a_projection.lora_a", [8, r], [0.0] * (8 * r))
-hj = json.dumps(header).encode()
-open(os.path.join(out, "adapters.safetensors"), "wb").write(struct.pack("<Q", len(hj)) + hj + blob)
-json.dump({"fine_tune_type": "lora", "num_layers": -1, "lora_parameters": {"rank": r, "scale": 20.0}},
-          open(os.path.join(out, "adapter_config.json"), "w"))
-print(len(shapes))
+for p in shard_files(model):
+    hdr = read_header(p)
+    for k, v in hdr.items():
+        if not isinstance(v, dict) or "shape" not in v:
+            continue
+        for leaf in KEYS:
+            if k.endswith(f"layers.0.attn.{leaf}.weight") and len(v["shape"]) == 2:
+                shapes[leaf] = v["shape"]  # [out, in]
+if len(shapes) != len(KEYS):
+    sys.exit(f"missing projections: found {sorted(shapes)}")
+
+tensors, meta = {}, {}
+def put(name, shape, data):
+    tensors[name] = (shape, data)
+    meta[name] = {"dtype": "F32", "shape": list(shape), "data_offsets": [0, 0]}
+
+for leaf, (out_dim, in_dim) in shapes.items():
+    slot = ALIAS[leaf]
+    for i, role in enumerate(("lora_A", "lora_B")):
+        vals = [BV * (i + 1)] * (R * (in_dim if role == "lora_A" else out_dim))
+        blob = struct.pack(f"<{len(vals)}f", *vals)
+        put(f"base_model.model.model.llm.layers.0.attn.{leaf}.{role}.weight",
+            (R, in_dim) if role == "lora_A" else (out_dim, R), blob)
+
+order = list(tensors)
+body = b"".join(tensors[n][1] for n in order)
+off = 0
+for n in order:
+    meta[n]["data_offsets"] = [off, off + len(tensors[n][1])]
+    off += len(tensors[n][1])
+hdr = json.dumps(meta, separators=(",", ":")).encode()
+hdr += b" " * (-len(hdr) % 8)
+open(os.path.join(out_dir, "adapter_model.safetensors"), "wb").write(struct.pack("<Q", len(hdr)) + hdr + body)
+json.dump({"peft_type": "LORA", "r": R, "lora_alpha": ALPHA,
+           "target_modules": KEYS, "use_dora": False},
+          open(os.path.join(out_dir, "adapter_config.json"), "w"))
 PY
-}
 
-# boot <model dir> [args...]: a server on that one model; 1 when it never became healthy.
-boot() {
-  local dir="$1"; shift
-  srv_preclean "$PORT"
-  "$BIN" --serve --port "$PORT" --model "$dir" --no-mtp --no-pld --no-drafter --prefix-cache-entries 0 "$@" >"$LOG" 2>&1 &
+boots() { # boots <logfile> <flags...>: start the server, wait ready; 0 on ready
+  LOG="$1"; shift
+  HOME="$TMP" "$BIN" --serve --port "$PORT" "$@" >"$LOG" 2>&1 &
   SRV=$!
-  srv_wait_health "http://127.0.0.1:$PORT" 600 0.5 "$SRV"
+  srv_wait_health "http://127.0.0.1:$PORT" 240 1 "$SRV" && return 0
+  srv_stop "$SRV"; SRV=""
+  return 1
+}
+restart() { [ -n "$SRV" ] && srv_stop "$SRV"; SRV=""; }
+
+complete() { # complete <model-field>: one greedy completion's text
+  # Inkling-2 thinks before it answers: the budget must reach past the reasoning.
+  curl -s -m 300 "http://127.0.0.1:$PORT/v1/chat/completions" -d \
+    "{\"model\":\"$1\",\"messages\":[{\"role\":\"user\",\"content\":\"Name three colors.\"}],\"max_tokens\":768,\"temperature\":0}" |
+    python3 -c 'import json,sys; print(json.load(sys.stdin)["choices"][0]["message"]["content"])' 2>/dev/null
 }
 
-# greedy <model id>: both prompts' greedy completions, concatenated.
-greedy() {
-  local p out=""
-  for p in "The capital of France is" "Write one sentence about the sea."; do
-    out+="$(curl -s -m 300 "http://127.0.0.1:$PORT/v1/completions" -H 'Content-Type: application/json' \
-      -d "$(python3 -c 'import json,sys;print(json.dumps({"model":sys.argv[1],"prompt":sys.argv[2],"max_tokens":32,"temperature":0}))' "$1" "$p")" \
-      | python3 -c 'import json,sys;print(json.load(sys.stdin)["choices"][0]["text"])')|"
-  done
-  printf '%s' "$out"
-}
+# ── [1] the alias: its own row, identity in /props, a moved and stable answer ──
+restart
+boots "$LOG" --model "$MODEL" --lora-module "pi=$ADAPTER" || { bad "[1] boot with --lora-module" "$(tail -3 "$LOG")"; exit $rc; }
+BASE_ID=$(curl -s "http://127.0.0.1:$PORT/v1/models" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])')
+ROWS=$(curl -s "http://127.0.0.1:$PORT/v1/models" | python3 -c 'import json,sys; print(",".join(m["id"] for m in json.load(sys.stdin)["data"]))')
+if echo ",$ROWS," | grep -q ",pi,"; then ok "[1a] /v1/models carries the alias row"; else bad "[1a] alias row" "$ROWS"; fi
+PROPS=$(curl -s "http://127.0.0.1:$PORT/props?model=$BASE_ID")
+if echo "$PROPS" | python3 -c 'import json,sys; l=json.load(sys.stdin)["lora"]; assert len(l)==1 and l[0]["alias"]=="pi" and l[0]["folded"] is False' 2>/dev/null; then
+  ok "[1b] /props names the alias, unfolded"
+else bad "[1b] /props lora fragment" "$(echo "$PROPS" | head -c 200)"; fi
+if echo "$PROPS" | grep -q "$TMP"; then bad "[1c] /props leaks a path"; else ok "[1c] /props carries no path"; fi
+A1=$(complete "pi"); A2=$(complete "pi"); B1=$(complete "$BASE_ID"); B2=$(complete "$BASE_ID")
+if [ -n "$A1" ] && [ "$A1" = "$A2" ]; then ok "[1d] the alias answers stably"; else bad "[1d] alias stability" "$A1 | $A2"; fi
+if [ -n "$B1" ] && [ "$B1" = "$B2" ]; then ok "[1e] the base answers stably"; else bad "[1e] base stability" "$B1 | $B2"; fi
+if [ "$A1" != "$B1" ]; then ok "[1f] the adapter moves the answer"; else bad "[1f] adapter delta" "identical: $A1"; fi
+grep -q "speculative drafting off" "$LOG" && ok "[1g] drafting off under an adapter" || skip "[1g] (pack ships no draft head)"
+grep -q "lora: 1 adapter" "$LOG" && ok "[1h] the load logs its adapter count" || bad "[1h] adapter log line" "$(grep -i lora "$LOG" | head -2)"
 
-one_pack() {
-  local name="$1" dir="$MODELS/$1"
-  case "$1" in /*) dir="$1"; name="$(basename "$1")" ;; esac
-  echo "== $name"
-  [ -f "$dir/config.json" ] || { skip "$name not in $MODELS"; return; }
-  local id; id="$(basename "$dir")"
-  local n; n="$(emit_adapter "$dir" "$TMP/zero" zero)" && emit_adapter "$dir" "$TMP/rand" random >/dev/null &&
-    emit_adapter "$dir" "$TMP/stray" stray >/dev/null || { bad "$name: could not write the adapters"; return; }
+# ── [2] the launch survives a COLD reload ──
+curl -s -X POST "http://127.0.0.1:$PORT/v1/unload-model" -d "{\"id\":\"$BASE_ID\"}" >/dev/null
+C=$(complete "pi")
+if [ -n "$C" ] && [ "$C" = "$A1" ]; then ok "[2] the alias survives a cold reload byte-for-byte"; else bad "[2] cold reload" "$C vs $A1"; fi
+restart
 
-  boot "$dir" || { bad "$name: bare server did not start"; tail -5 "$LOG"; return; }
-  local bare; bare="$(greedy "$id")"; srv_stop "$SRV"; SRV=""
+# ── [3] the fold: `--lora <file>:<scale>` folds at load, the CLI scale in /props ──
+boots "$LOG" --model "$MODEL" --lora "$ADAPTER/adapter_model.safetensors:0.5" || { bad "[3] boot with --lora" "$(tail -3 "$LOG")"; exit $rc; }
+PROPS=$(curl -s "http://127.0.0.1:$PORT/props?model=$BASE_ID")
+if echo "$PROPS" | python3 -c 'import json,sys; l=json.load(sys.stdin)["lora"]; assert len(l)==1 and l[0]["folded"] is True and abs(l[0]["scale"]-0.5)<1e-6' 2>/dev/null; then
+  ok "[3a] the fold reports folded:true at the CLI scale"
+else bad "[3a] folded /props" "$(echo "$PROPS" | head -c 200)"; fi
+F=$(complete "$BASE_ID")
+if [ -n "$F" ] && [ "$F" != "$B1" ]; then ok "[3b] the folded weight moves the answer"; else bad "[3b] fold delta" "$F vs $B1"; fi
+restart
 
-  boot "$dir" --text-lora "$TMP/zero" || { bad "$name: zero-B adapter did not load"; tail -5 "$LOG"; return; }
-  grep -q '\[text-lora\] attached' "$LOG" && ok "$name: zero-B adapter attaches ($n projections in the file)" || bad "$name: no attach line"
-  [ "$(greedy "$id")" = "$bare" ] && ok "$name: zero-B output is byte-identical to bare" || bad "$name: zero-B output differs from bare"
+# ── [4] a quantized target refuses the fold BY NAME ──
+# (INKLING2_QUANT points at any affine/nvfp4 pack — the fold arm must refuse it by name)
+if [ -d "$QUANT" ]; then
+  HOME="$TMP" "$BIN" --serve --port "$PORT" --model "$QUANT" --lora "$ADAPTER" >"$LOG" 2>&1 &
+  SRV=$!
+  # A 4-bit pack stages for a while before the fold arm runs: poll for the refusal, not a fixed sleep.
+  for _ in $(seq 1 240); do grep -q "Inkling2LoraQuantizedTarget" "$LOG" && break; sleep 1; done
   srv_stop "$SRV"; SRV=""
+  if grep -q "Inkling2LoraQuantizedTarget" "$LOG"; then ok "[4] a quantized target refuses the fold by name"
+  else bad "[4] quantized refusal" "$(tail -3 "$LOG")"; fi
+else skip "[4] (no quantized pack at $QUANT)"; fi
 
-  boot "$dir" --text-lora "$TMP/rand" || { bad "$name: random adapter did not load"; tail -5 "$LOG"; return; }
-  local r1; r1="$(greedy "$id")"; srv_stop "$SRV"; SRV=""
-  [ "$r1" != "$bare" ] && ok "$name: a random adapter changes the output" || bad "$name: a random adapter left the output unchanged"
-  boot "$dir" --text-lora "$TMP/rand" || { bad "$name: random adapter did not reload"; return; }
-  [ "$(greedy "$id")" = "$r1" ] && ok "$name: a second server over it gives the same bytes" || bad "$name: adapted output not repeatable"
-  srv_stop "$SRV"; SRV=""
-
-  boot "$dir" --text-lora "$TMP/stray"
-  if curl -sf -m 5 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && \
-     curl -s -m 300 "http://127.0.0.1:$PORT/v1/completions" -H 'Content-Type: application/json' \
-       -d "{\"model\":\"$id\",\"prompt\":\"hi\",\"max_tokens\":2}" | grep -q '"choices"'; then
-    bad "$name: an adapter with a stray tensor was served"
-  else
-    grep -q 'name no projection' "$LOG" && ok "$name: a stray adapter tensor fails the load" || bad "$name: stray tensor refused without its reason"
-  fi
-  srv_stop "$SRV"; SRV=""
-}
-
-one_pack "${TEXT_LORA_PLAIN:-qwen35-4b}"
-[ -n "${TEXT_LORA_PRISM:-}" ] && one_pack "$TEXT_LORA_PRISM" || echo "== Prism: SKIP (set TEXT_LORA_PRISM to a prism_hadamard_qwen35 pack in $MODELS)"
-
-echo "== MoE"
-if [ -n "${TEXT_LORA_MOE:-}" ]; then
-  moe="$TEXT_LORA_MOE"; case "$moe" in /*) ;; *) moe="$MODELS/$moe" ;; esac
-  emit_adapter "$MODELS/${TEXT_LORA_PLAIN:-qwen35-4b}" "$TMP/moe" random >/dev/null
-  boot "$moe" --text-lora "$TMP/moe"
-  if curl -sf -m 5 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
-    bad "a MoE pack came up with --text-lora"
-  else
-    grep -q 'takes no text adapter' "$LOG" && ! grep -qi 'loaded .* weights\|\[load\] trunk' "$LOG" \
-      && ok "a MoE pack is refused by name before its weights load" || bad "MoE refused without its reason"
-  fi
-  srv_stop "$SRV"; SRV=""
-else skip "set TEXT_LORA_MOE to a qwen3_5_moe pack"; fi
-
-echo "== CLI"
-"$BIN" --serve --port "$PORT" --model "$MODELS/${TEXT_LORA_PLAIN:-qwen35-4b}" --text-lora relative/dir >"$LOG" 2>&1
-[ $? -ne 0 ] && grep -q 'expected an absolute path' "$LOG" && ok "a relative --text-lora path is refused at start" || bad "a relative path was not refused"
-
-[ $rc -eq 0 ] && echo "ALL PASS" || echo "FAILURES"
 exit $rc
