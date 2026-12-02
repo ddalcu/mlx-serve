@@ -74,6 +74,7 @@ let supportedModelTypes: Set<String> = [
     // neither should be flagged "unsupported architecture" in the model browser.
     "gguf", "deepseek_v4",
     "deepseek_v41", // DeepSeek-V4.1-Flash: MLX packs (src/plugins/deepseek_v41/deepseek_v41.zig), the EXL3 repack through the turboexl3_ds41 plugin
+    "ergo", // Amazon Ergo (1.1T-A55B MXFP4 MoE, 3:1 SWA-512 + global NoPE)
     "gpt_oss",
 ]
 
