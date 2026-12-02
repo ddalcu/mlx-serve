@@ -54,6 +54,28 @@ typedef struct {
     const char *encoding;
 } bridge_abi_spec;
 
+/* An encoding's call shape: arm64 frame offsets follow from the types, and the
+ * tag of a struct behind a pointer never reaches the call, so both drop out. */
+static void bridge_call_shape(const char *enc, char *out, size_t cap) {
+    size_t n = 0;
+    int depth = 0;
+    for (; *enc && n + 1 < cap; enc++) {
+        char c = *enc;
+        if (c == '{' && depth++ == 0) out[n++] = c;
+        else if (c == '}' && --depth == 0) out[n++] = c;
+        else if (depth == 0 && (c < '0' || c > '9')) out[n++] = c;
+    }
+    out[n] = 0;
+}
+
+static bool bridge_same_call(const char *got, const char *expected) {
+    char a[256], b[256];
+    if (!got) return false;
+    bridge_call_shape(got, a, sizeof a);
+    bridge_call_shape(expected, b, sizeof b);
+    return strcmp(a, b) == 0;
+}
+
 static bool bridge_check_method(const char *cls_name, bool is_meta,
                                 const char *sel_name, const char *expected,
                                 bool log_mismatch) {
@@ -74,7 +96,7 @@ static bool bridge_check_method(const char *cls_name, bool is_meta,
         return false;
     }
     const char *got = method_getTypeEncoding(m);
-    if (!got || strcmp(got, expected) != 0) {
+    if (!bridge_same_call(got, expected)) {
         if (log_mismatch)
             fprintf(stderr,
                     "[ane] ObjC ABI mismatch: %s %s (expected %s, got %s)\n",
@@ -88,7 +110,7 @@ static bool bridge_instance_abi_ok(id obj, SEL sel, const char *expected) {
     if (!obj || ![obj respondsToSelector:sel]) return false;
     Method m = class_getInstanceMethod(object_getClass(obj), sel);
     const char *got = m ? method_getTypeEncoding(m) : NULL;
-    return got && strcmp(got, expected) == 0;
+    return bridge_same_call(got, expected);
 }
 
 int msv_ane_abi_check(const char *cls, bool is_meta, const char *selector,

@@ -179,7 +179,7 @@ pub fn table() ?*const abi.HostAne {
 const testing = std.testing;
 const mil = @import("../sdk/ane/mil.zig");
 
-/// The table where a Neural Engine runs programs: a VM (GitHub's macOS runners) loads the bridge but has no ANE.
+/// The table where a Neural Engine runs programs: a VM (GitHub's macOS runners) has none, whatever the bridge says.
 fn testTable() ?*const abi.HostAne {
     return if (@import("../mlx/ffi.zig").virtualGpu()) null else table();
 }
@@ -197,8 +197,8 @@ fn errText(err: []const u8) []const u8 {
     return std.mem.sliceTo(err, 0);
 }
 
-/// A Mac without a Neural Engine (CI's virtual one) loads the framework, so `table()` answers, then refuses every
-/// compile with this.
+/// Where `_ANEDeviceInfo.hasANE` is missing, `table()` answers on a Mac without a Neural Engine, then every compile
+/// refuses with this.
 fn noAneHardware(err: []const u8) bool {
     return std.mem.indexOf(u8, errText(err), "ANE hardware not available") != null;
 }
@@ -398,6 +398,7 @@ test "plugin ane: ABI guard accepts live selectors and rejects mismatched or mis
     try testing.expectEqual(@as(c_int, 1), msv_ane_abi_check("_ANEInMemoryModelDescriptor", true, "modelWithMILText:weights:optionsPlist:", "@40@0:8@16@24@32"));
     try testing.expectEqual(@as(c_int, 1), msv_ane_abi_check("_ANEInMemoryModel", false, "compileWithQoS:options:error:", "B36@0:8I16@20^@28"));
     try testing.expectEqual(@as(c_int, 1), msv_ane_abi_check("_ANEInMemoryModel", false, "evaluateWithQoS:options:request:error:", "B44@0:8I16@20@28^@36"));
+    try testing.expectEqual(@as(c_int, 1), msv_ane_abi_check("_ANEIOSurfaceObject", true, "objectWithIOSurface:", "@0@0:0^{IOSurface}0"));
 
     try testing.expectEqual(@as(c_int, 0), msv_ane_abi_check("_ANEInMemoryModel", false, "compileWithQoS:options:error:", "B36@0:8Q16@20^@28"));
     try testing.expectEqual(@as(c_int, 0), msv_ane_abi_check("_ANEInMemoryModelDescriptor", true, "modelWithMILText:weights:optionsPlist:", "@16@0:8"));
