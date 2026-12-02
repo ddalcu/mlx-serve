@@ -741,6 +741,8 @@ fn Fp8Kernel(comptime is_nax: bool) type {
             const xfm = @import("../../../mlx/device.zig");
             xfm.device_gen_override = .{ .gen = 17, .phone = false };
             defer xfm.device_gen_override = null;
+            mxfp8_nax.arch_override = "applegpu_g17d";
+            defer mxfp8_nax.arch_override = null;
             const got = if (is_nax)
                 (try mxfp8_nax.linear(self.args[0], self.args[1], self.args[2], self.rig.stream())) orelse return error.Declined
             else
@@ -2240,7 +2242,7 @@ pub fn register(set: *kc.Set) !void {
     inline for (q2_registrations) |r| try set.add(Q2, .init(a, r[1]), affineSpec(r[0], host.elemOf(r[1].dt), r[2], q2Tiles(r[1].kind), null), null);
     inline for (.{ .{ "mlxserve_mxfp8_qmv bf16", .bfloat16 }, .{ "mlxserve_mxfp8_qmv f16", .float16 } }) |r| try set.add(Fp8, .init(a, r[1]), affineSpec(r[0], host.elemOf(r[1]), &fp8_served, .{ .{ .size = 4, .step = 1, .min = 1 }, .{}, .{ .size = 512, .step = 32, .min = 32 } }, null), null);
     inline for (.{ .{ "mlxserve_mxfp8_nax bf16", mlx.mlx_dtype.bfloat16 }, .{ "mlxserve_mxfp8_nax f16", mlx.mlx_dtype.float16 } }) |r| {
-        var sp = affineSpec(r[0], host.elemOf(r[1]), &fp8_nax_served, .{ .{ .size = 16, .step = 1, .min = 9 }, .{}, .{ .size = 32, .step = 32, .min = 32 } }, null);
+        var sp = affineSpec(r[0], host.elemOf(r[1]), &fp8_nax_served, .{ .{ .size = 16, .step = 1, .min = 9 }, .{ .size = 32, .step = 1, .min = 1 }, .{ .size = 32, .step = 32, .min = 32 } }, null);
         sp.nax = true;
         try set.add(Fp8Nax, .init(a, r[1]), sp, null);
     }

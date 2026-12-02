@@ -16,9 +16,9 @@ const uint sg_id = simdgroup_index_in_threadgroup;
 
 const uint lane = thread_index_in_simdgroup;
 constexpr int MT = BM / 16;
-constexpr int TG_FLOATS = (NSG * 32 * 20) > ((NSG > 1 ? NSG - 1 : 1) * BM * 32)
+constexpr int TG_FLOATS = (NSG * 32 * 20) > ((NSG - 1) * BM * 32)
     ? (NSG * 32 * 20)
-    : ((NSG > 1 ? NSG - 1 : 1) * BM * 32);
+    : ((NSG - 1) * BM * 32);
 threadgroup float tg_buf[TG_FLOATS];
 threadgroup T* B_sg = (threadgroup T*)tg_buf + sg_id * (32 * 40);
 
@@ -96,12 +96,13 @@ for (int g = int(sg_id); g < KG; g += NSG) {
 }
 
 threadgroup_barrier(mem_flags::mem_threadgroup);
-if constexpr (NSG == 1) {
+if (sg_id > 0) {
+    threadgroup float* part = tg_buf + (sg_id - 1) * (BM * 32);
     _Pragma("unroll")
     for (uint16_t i = 0; i < ct0.get_capacity(); ++i) {
         if (ct0.is_valid_element(i)) {
             auto idx = ct0.get_multidimensional_index(i);
-            if (idx[1] < r0 && idx[0] < cols) y[(size_t)(m0 + idx[1]) * N + n0 + idx[0]] = T(ct0[i]);
+            part[idx[1] * 32 + idx[0]] = ct0[i];
         }
     }
     if constexpr (MT > 1) {
@@ -110,61 +111,39 @@ if constexpr (NSG == 1) {
             for (uint16_t i = 0; i < ct1.get_capacity(); ++i) {
                 if (ct1.is_valid_element(i)) {
                     auto idx = ct1.get_multidimensional_index(i);
-                    if (idx[1] < r1 && idx[0] < cols) y[(size_t)(m0 + 16 + idx[1]) * N + n0 + idx[0]] = T(ct1[i]);
+                    part[(16 + idx[1]) * 32 + idx[0]] = ct1[i];
                 }
             }
         }
     }
-} else {
-    if (sg_id > 0) {
-        threadgroup float* part = tg_buf + (sg_id - 1) * (BM * 32);
-        _Pragma("unroll")
-        for (uint16_t i = 0; i < ct0.get_capacity(); ++i) {
-            if (ct0.is_valid_element(i)) {
-                auto idx = ct0.get_multidimensional_index(i);
-                part[idx[1] * 32 + idx[0]] = ct0[i];
-            }
-        }
-        if constexpr (MT > 1) {
-            if (r1 > 0) {
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (sg_id == 0) {
+    _Pragma("unroll")
+    for (uint16_t i = 0; i < ct0.get_capacity(); ++i) {
+        if (ct0.is_valid_element(i)) {
+            auto idx = ct0.get_multidimensional_index(i);
+            if (idx[1] < r0 && idx[0] < cols) {
+                float sum = ct0[i];
+                const int off = int(idx[1]) * 32 + int(idx[0]);
                 _Pragma("unroll")
-                for (uint16_t i = 0; i < ct1.get_capacity(); ++i) {
-                    if (ct1.is_valid_element(i)) {
-                        auto idx = ct1.get_multidimensional_index(i);
-                        part[(16 + idx[1]) * 32 + idx[0]] = ct1[i];
-                    }
-                }
+                for (int s = 0; s < NSG - 1; ++s) sum += tg_buf[s * (BM * 32) + off];
+                y[(size_t)(m0 + idx[1]) * N + n0 + idx[0]] = T(sum);
             }
         }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg_id == 0) {
-        _Pragma("unroll")
-        for (uint16_t i = 0; i < ct0.get_capacity(); ++i) {
-            if (ct0.is_valid_element(i)) {
-                auto idx = ct0.get_multidimensional_index(i);
-                if (idx[1] < r0 && idx[0] < cols) {
-                    float sum = ct0[i];
-                    const int off = int(idx[1]) * 32 + int(idx[0]);
-                    _Pragma("unroll")
-                    for (int s = 0; s < NSG - 1; ++s) sum += tg_buf[s * (BM * 32) + off];
-                    y[(size_t)(m0 + idx[1]) * N + n0 + idx[0]] = T(sum);
-                }
-            }
-        }
-        if constexpr (MT > 1) {
-            if (r1 > 0) {
-                _Pragma("unroll")
-                for (uint16_t i = 0; i < ct1.get_capacity(); ++i) {
-                    if (ct1.is_valid_element(i)) {
-                        auto idx = ct1.get_multidimensional_index(i);
-                        if (idx[1] < r1 && idx[0] < cols) {
-                            float sum = ct1[i];
-                            const int off = (16 + int(idx[1])) * 32 + int(idx[0]);
-                            _Pragma("unroll")
-                            for (int s = 0; s < NSG - 1; ++s) sum += tg_buf[s * (BM * 32) + off];
-                            y[(size_t)(m0 + 16 + idx[1]) * N + n0 + idx[0]] = T(sum);
-                        }
+    if constexpr (MT > 1) {
+        if (r1 > 0) {
+            _Pragma("unroll")
+            for (uint16_t i = 0; i < ct1.get_capacity(); ++i) {
+                if (ct1.is_valid_element(i)) {
+                    auto idx = ct1.get_multidimensional_index(i);
+                    if (idx[1] < r1 && idx[0] < cols) {
+                        float sum = ct1[i];
+                        const int off = (16 + int(idx[1])) * 32 + int(idx[0]);
+                        _Pragma("unroll")
+                        for (int s = 0; s < NSG - 1; ++s) sum += tg_buf[s * (BM * 32) + off];
+                        y[(size_t)(m0 + 16 + idx[1]) * N + n0 + idx[0]] = T(sum);
                     }
                 }
             }

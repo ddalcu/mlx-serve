@@ -1,10 +1,12 @@
-//! MXFP8 matmul2d(16, 32, 32) NAX acceleration for 9..32 rows on M5 (gen 17, non-phone).
-//! M4 and 1..8 rows stay on mxfp8_qmv; >32 rows fall back to MLX's staged NAX matmul.
+//! MXFP8 matmul2d(16, 32, 32) NAX acceleration for 9..32 rows on M5 Ultra (dual-die gen 17).
+//! M4, non-Ultra M5, and 1..8 rows stay on mxfp8_qmv/MLX; >32 rows fall back to MLX's staged NAX matmul.
 const std = @import("std");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
 const device = @import("../../../mlx/device.zig");
 const log = @import("../../util/log.zig");
+const dualDieArch = @import("../linear/verify_projection.zig").dualDieArch;
+const verifyArch = @import("../linear/verify_projection.zig").verifyArch;
 
 pub const MIN_ROWS: c_int = 9;
 pub const MAX_ROWS: c_int = 32;
@@ -21,12 +23,13 @@ pub const Plan = struct {
 
 var kernel: ?mlx.mlx_fast_metal_kernel = null;
 var engaged = false;
+pub var arch_override: ?[]const u8 = null;
 
 fn isNaxGpu() bool {
     if (!device.naxAvailable()) return false;
-    // Measured on M5 (gen 17, non-phone); future families keep MLX until measured.
+    // Measured on M5 Ultra (dual-die gen 17); non-Ultra M5 and other families keep MLX until measured.
     const g = device.deviceGeneration();
-    return g.gen == 17 and !g.phone;
+    return g.gen == 17 and !g.phone and dualDieArch(arch_override orelse verifyArch() orelse "");
 }
 
 /// Shared dispatch geometry and gate used by both `linear` and `contract.zig`.
@@ -202,6 +205,10 @@ pub fn checkParityCase(
 
 test "mxfp8 nax: 9..32 rows parity vs fp32 truth across f16, bf16, unaligned N, small weights" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    device.device_gen_override = .{ .gen = 17, .phone = false };
+    defer device.device_gen_override = null;
+    arch_override = "applegpu_g17d";
+    defer arch_override = null;
     // Standard shapes, unaligned N, transposed non-contiguous x, both dtypes, and 1e-4 small weights.
     try checkParityCase(testing.allocator, .float16, 640, 2560, &.{ 9, 12, 16, 17, 25, 32 }, false, 1.0, 0x5A7F, linear);
     try checkParityCase(testing.allocator, .bfloat16, 640, 2560, &.{ 9, 12, 16, 17, 25, 32 }, false, 1.0, 0x5A7F, linear);
@@ -210,9 +217,10 @@ test "mxfp8 nax: 9..32 rows parity vs fp32 truth across f16, bf16, unaligned N, 
     try checkParityCase(testing.allocator, .bfloat16, 300, 320, &.{ 12, 19 }, true, 1.0, 0x5A7F, linear);
 }
 
-test "mxfp8 nax: row bounds, non-M5/phone GPU, CPU stream, 8K+<=16, and wide-N r>16 decline cleanly" {
+test "mxfp8 nax: row bounds, non-Ultra M5/non-M5/phone GPU, CPU stream, 8K+<=16, and wide-N r>16 decline cleanly" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     defer device.device_gen_override = null;
+    defer arch_override = null;
     const s = mlx.gpuStream();
     const cpu_s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(cpu_s);
@@ -223,6 +231,8 @@ test "mxfp8 nax: row bounds, non-M5/phone GPU, CPU stream, 8K+<=16, and wide-N r
     defer _ = mlx.mlx_array_free(sc);
     try mlx.check(mlx.mlx_zeros(&sc, &[_]c_int{ 640, 80 }, 2, .uint8, s));
 
+    arch_override = "applegpu_g17d";
+
     // Rows <= 8 and > 32 decline (handled by mxfp8_qmv and MLX staged qmm).
     for ([_]c_int{ 1, 8, 33 }) |rows| {
         var x = mlx.mlx_array_new();
@@ -231,7 +241,7 @@ test "mxfp8 nax: row bounds, non-M5/phone GPU, CPU stream, 8K+<=16, and wide-N r
         try testing.expect((try linear(x, w, sc, s)) == null);
     }
 
-    // Accepted inside 9..32 on desktop M5; declined on CPU, M4 (16), unmeasured gen 18, and phone.
+    // Accepted inside 9..32 on M5 Ultra; declined on CPU, non-Ultra M5, M4 (16), gen 18, and phone.
     var x12 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(x12);
     try mlx.check(mlx.mlx_zeros(&x12, &[_]c_int{ 12, 2560 }, 2, .float16, s));
@@ -247,6 +257,12 @@ test "mxfp8 nax: row bounds, non-M5/phone GPU, CPU stream, 8K+<=16, and wide-N r
         try testing.expect((try @import("mxfp8_qmv.zig").linear(x12, w, sc, s)) == null);
     }
     device.device_gen_override = .{ .gen = 17, .phone = false };
+    for ([_][]const u8{ "applegpu_g17s", "applegpu_g17", "" }) |non_ultra| {
+        arch_override = non_ultra;
+        try testing.expect((try linear(x12, w, sc, s)) == null);
+        try testing.expect((try @import("mxfp8_qmv.zig").linear(x12, w, sc, s)) == null);
+    }
+    arch_override = "applegpu_g17d";
     const accepted = (try linear(x12, w, sc, s)) orelse return error.KernelDeclined;
     _ = mlx.mlx_array_free(accepted);
     const routed = (try @import("mxfp8_qmv.zig").linear(x12, w, sc, s)) orelse return error.KernelDeclined;
