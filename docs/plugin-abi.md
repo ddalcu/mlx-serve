@@ -160,7 +160,8 @@ Model facts the host keeps once at load. Defaults are the generic model's.
 | `repeatable_prefill` | `bool` | `false` | A repeatable (greedy or seeded) request's bytes depend on nothing a boot measures: the prompt chunk is pinned from the machine and the pack, never live memory, and a prompt that does not fit waits for room, then is refused by name, instead of running at another width. |
 | `folds_prompt_tail` | `bool` | `false` | The prefill's last chunk and its final span (the last token, and the snapshot backoff's rows) are one forward, which files the backoff checkpoint inside its rows (`Forward.ssm_checkpoints`, `CacheOps.checkpoint`): a prompt costs one forward fewer, and its rows then agree with a restore of it in the order class, not bit for bit. |
 | `clears_pool_early` | `bool` | `false` | A prompt chunk's boundary schedules the chunk's arrays and releases the pool's free buffers while the GPU finishes the chunk, then clears once more after the wait. The same kernels run in the same order, so every value is unchanged. The host honors it only where the NAX verify kernels are available (M5 and later). |
-| `_` | `u27` | `0` |  |
+| `lora` | `bool` | `false` | The load serves the launch's adapters for its model dir (`--lora` / `--lora-module`, `sdk/weights/lora.zig` `launchFor`) and fails when it cannot. Without it the host refuses a model the launch names adapters for, by name, before reading a weight: never served bare. |
+| `_` | `u26` | `0` |  |
 
 ### `ThinkingDefault` (enum(u8))
 
@@ -604,6 +605,7 @@ One forward. `tokens` holds `rows` tokens per slot, slot after slot; `slots`, `p
 | `top_k` | `u32` | `0` | A native drafter's `step_group`: the request's sampling filter (`top_k` 0 = disabled, `top_p` 1 = off, `min_p` 0 = off). Read them only when `size` reaches them. |
 | `top_p` | `f32` | `1.0` |  |
 | `min_p` | `f32` | `0.0` |  |
+| `adapter_id` | `u64` | `0` | The request's LoRA adapter (`--lora-module` alias, hashed at launch): a plugin that loaded the launch's adapters (`sdk/weights/lora.zig` `launchFor`) installs that adapter's refs for this forward and none of the others'. 0 = the base model as loaded (`--lora` folded at load, or no adapter). Read it only when `size` reaches it. |
 
 ### `Ablation` (extern struct)
 

@@ -843,7 +843,9 @@ pub fn preAt(g: *Graph, load: Load, L: *const Layer, w: *const Body, h: Array, b
     if (ops.shape(x)[0] == 3) for (&qkv, 0..) |*r, i| {
         r.* = try g.sliceAxis(x, 0, @intCast(i), @intCast(i + 1));
     };
-    const ps = (try pf_int8.projections(g, load, L, qkv, if (rq[0].ctx != null) rq else null)) orelse try layers.projections(g, L, qkv);
+    // A runtime adapter's deltas ride the exact projections (`layers.projections`); the int8 copies carry none.
+    const int8_ps = if (w.lora_idx == 0) try pf_int8.projections(g, load, L, qkv, if (rq[0].ctx != null) rq else null) else null;
+    const ps = int8_ps orelse try layers.projections(g, L, w, qkv);
     return .{ .proj = ps.proj, .dyn = ps.dyn, .normed = normed, .messages = messages };
 }
 
@@ -1776,12 +1778,12 @@ fn splitReadNaxImpl(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*co
     const tmeta = tree_meta orelse (if (consts != null and consts.?.zero_tmeta.ctx != null) consts.?.zero_tmeta else try g.zeros(&.{ 1, 2 }, .int32));
     const lanes: usize = if (source == .quant) nax_quant_lanes else nax_lanes;
     var targs = [_]struct { [*:0]const u8, TArg }{
-        .{ "T", .{ .dtype = dt } },                               .{ "ST", .{ .dtype = s_dt } },
-        .{ "D", .{ .int = hd } },                                 .{ "HQ", .{ .int = heads } },
-        .{ "HKV", .{ .int = kv_heads } },                         .{ "R", .{ .int = ops.shape(bias)[3] } },
-        .{ "WINDOW", .{ .int = window } },                        .{ "GLOBAL", .{ .int = @intFromBool(L.global) } },
-        .{ "DIRECT", .{ .int = 0 } },                             .{ "TREE", .{ .int = @intFromBool(tree_meta != null) } },
-        .{ "BITS", .{ .int = bits } },                            .{ "GS", .{ .int = gs_c } },
+        .{ "T", .{ .dtype = dt } },                 .{ "ST", .{ .dtype = s_dt } },
+        .{ "D", .{ .int = hd } },                   .{ "HQ", .{ .int = heads } },
+        .{ "HKV", .{ .int = kv_heads } },           .{ "R", .{ .int = ops.shape(bias)[3] } },
+        .{ "WINDOW", .{ .int = window } },          .{ "GLOBAL", .{ .int = @intFromBool(L.global) } },
+        .{ "DIRECT", .{ .int = 0 } },               .{ "TREE", .{ .int = @intFromBool(tree_meta != null) } },
+        .{ "BITS", .{ .int = bits } },              .{ "GS", .{ .int = gs_c } },
         .{ "NR", .{ .int = if (s > 8) 2 else 1 } },
     };
     var outs: [max_slots / nax_quant_lanes]Array = undefined;
@@ -1826,16 +1828,31 @@ fn splitReadNaxImpl(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*co
 
         const o = try launchGrid(g, if (nax) &relsplit_nax_kernel else &relsplit_lanes_kernel, &.{
             q_rows,
-            in_k[0], in_k[1], in_k[2], in_k[3],
-            in_v[0], in_v[1], in_v[2], in_v[3],
-            in_q[0], in_q[1], in_q[2], in_q[3],
-            kb,      vb,      bias,    sinks,
-            gate_sigmoid, tmeta, try g.fromSlice(i32, &sizes, &.{35}), params,
+            in_k[0],
+            in_k[1],
+            in_k[2],
+            in_k[3],
+            in_v[0],
+            in_v[1],
+            in_v[2],
+            in_v[3],
+            in_q[0],
+            in_q[1],
+            in_q[2],
+            in_q[3],
+            kb,
+            vb,
+            bias,
+            sinks,
+            gate_sigmoid,
+            tmeta,
+            try g.fromSlice(i32, &sizes, &.{35}),
+            params,
         }, 3, .{
             if (direct) unused else .{ .shape = &.{ splits, rows * heads, hd }, .dtype = .float32 },
             if (direct) unused else .{ .shape = &.{ splits, rows * heads, 2 }, .dtype = .float32 },
             if (direct) .{ .shape = &.{ 1, rows, heads * hd }, .dtype = dt } else unused,
-        }, .{ splits * 32 * group, kv_heads, @intCast(here) }, .{ 32 * group, 1, 1 }, targs[0 .. if (nax) 12 else 13]);
+        }, .{ splits * 32 * group, kv_heads, @intCast(here) }, .{ 32 * group, 1, 1 }, targs[0..if (nax) 12 else 13]);
         if (source == .quant) {
             split_nax_quant_calls += 1;
             if (!split_nax_quant_engaged) {
@@ -2287,7 +2304,11 @@ pub fn midAt(g: *Graph, load: Load, L: *const Layer, w: *const Body, attn: Array
     const d: c_int = @intCast(cfg.hidden_size);
     const s = ops.shape(h)[1];
     const kt: c_int = @intCast(cfg.sconv_kernel);
-    const op = if (out_gate) |gt| (if (s == 1) try oGated(g, &L.o, attn, gt) else (try pf_int8.gatedRows(g, load, L, attn, gt)) orelse try oRows(g, load, L, try gated(g, attn, gt, s))) else try oRows(g, load, L, attn);
+    // An adapter on the output projection rides its own input, the gated rows: the fused gated read unjoins.
+    const op = if (L.lora.has(w.lora_idx, .o)) blk: {
+        const gatt = if (out_gate) |gt| try gated(g, attn, gt, s) else attn;
+        break :blk try layers.oProj(g, L, w, gatt);
+    } else if (out_gate) |gt| (if (s == 1) try oGated(g, &L.o, attn, gt) else (try pf_int8.gatedRows(g, load, L, attn, gt)) orelse try oRows(g, load, L, try gated(g, attn, gt, s))) else try oRows(g, load, L, attn);
     const dt = ops.dtype(attn);
     if (!floating(ops.dtype(op))) return error.Inkling2StepDtype;
     const gates: ?*const layers.Gates = if (messages != null) &(L.gates orelse return error.Inkling2NoMessageGate) else null;

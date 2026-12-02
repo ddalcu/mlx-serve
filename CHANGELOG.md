@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **PEFT LoRA adapters on Inkling 2.** `--lora <dir|file>[:scale]` folds an adapter into a dense pack at load (no decode cost), and repeatable `--lora-module <alias>=<adapter>` serves each adapter as its own model name beside one resident base; aliases appear in `/v1/models`, adapter identity (name, scale, digest) in `/props`, an adapter's replies never read the shared KV prefix cache, and a load carrying any adapter drafts nothing (an adapted trunk and the bundled draft head drift apart).
+
 ## v26.11.5 — Ming-Image, HeartMuLa Songs, Faster Qwen Prompts
 
 - **Two new media models.** Ming-Image-0.2-Design makes pictures with a transparent background from text and edits a picture from an instruction, and HeartMuLa-oss-3B writes whole songs in 48 kHz stereo from tags and lyrics, in the server, the app and the web console.

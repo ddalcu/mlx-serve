@@ -23,6 +23,7 @@ const media = @import("media.zig");
 const draft = @import("draft.zig");
 const dflash2 = @import("dflash2.zig");
 const kv = @import("../../sdk/bases/kv.zig");
+const lora_stack = @import("../../sdk/weights/lora.zig");
 const rounds = @import("../../sdk/spec/rounds.zig");
 const sdk_host = @import("../../sdk/host.zig");
 const verifyQmmNaxAvailable = @import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable;
@@ -1620,6 +1621,9 @@ pub const Loaded = struct {
     tap_visits: [config.max_taps]u32 = @splat(0),
     /// The host's command-buffer split, moved per forward (`BufferSplit`).
     split: BufferSplit = .{},
+    /// The launch's PEFT adapters (`--lora` folded into the dense attention weights at load,
+    /// `--lora-module` aliases applied per request through `Forward.adapter_id`).
+    lora: layers.LoraSet = .{},
     /// The host table captured at load, bound into `kernels` for cached GPU launches.
     host: ?*const anyopaque = null,
 
@@ -1646,6 +1650,7 @@ pub const Loaded = struct {
         if (m.drafter) |d| d.deinit();
         if (m.drafter2) |d| d.deinit();
         m.spec.deinit();
+        m.lora.deinit();
         m.owned.release();
         gpa.free(m.layers);
         m.base.shared.deinit();
@@ -1663,6 +1668,15 @@ fn unload(mp: *anyopaque) callconv(.c) void {
 fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const m: *Loaded = @ptrCast(@alignCast(mp));
     kernels.setHost(m.host);
+    // The request's adapter (`--lora-module` alias, the engine stamps `Forward.adapter_id`): its
+    // 1-based position on the layers' refs (0 = none), read once here. An unknown id refuses — it
+    // can only mean a launch that changed under a live request.
+    if (f.size >= @offsetOf(abi.Forward, "adapter_id") + @sizeOf(u64) and f.adapter_id != 0) {
+        const found: ?u8 = for (m.lora.runtime, 0..) |*rt, i| {
+            if (rt.id == f.adapter_id) break @intCast(i + 1);
+        } else null;
+        m.base.weights.body.lora_idx = found orelse return .{ .code = .failed, .why = abi.Str.of("Inkling2LoraUnknownAdapter") };
+    } else m.base.weights.body.lora_idx = 0;
     if (f.slots.len == 1) {
         const slot = f.slots.slice()[0];
         const from: u32 = if (f.size >= @offsetOf(abi.Forward, "adopt_len") + @sizeOf(u64)) f.adopt_slot else 0;
@@ -1713,6 +1727,8 @@ const At = struct {
     /// (`MLX_SERVE_INKLING2_TRUNK_Q8=1`, opt-in; unset keeps them dense): MLX's quantize at group 64, the values
     /// `tests/convert_inkling2.py --bits 8` stores.
     q8: bool = false,
+    /// The launch's single `--lora` adapter, folded into the dense attention weights before the joins.
+    fold: ?*const lora_stack.LoadedAdapter = null,
 
     /// `l` (unowned) as 8-bit affine when `q8` and it is dense, its dense handle released; else `l`.
     fn affine8(a: At, l: Linear) !Linear {
@@ -2133,6 +2149,63 @@ fn oqLeaf(comptime leaf: []const u8) []const u8 {
     return leaf;
 }
 
+/// The launch's PEFT adapters for this model dir (`sdk/weights/lora.zig` `launchFor`): the single
+/// `--lora` loads for the fold (`At.fold`, dense attention weights only), the `--lora-module` aliases
+/// load for per-request refs. Every load is strict: an unmapped or half-served adapter refuses the load.
+fn loadLaunchAdapters(m: *Loaded, model_dir: []const u8) !void {
+    const lv = lora_stack.launchFor(model_dir);
+    if (!lv.any()) return;
+    m.lora = .{ .allocator = gpa };
+    const io = std.Io.Threaded.global_single_threaded.io();
+    if (lv.single) |s| {
+        m.lora.folded = try loadAdapter(io, s.path, s.scale);
+    }
+    if (lv.modules.len > 0) {
+        var mods: []layers.LoraSet.Runtime = &.{};
+        errdefer {
+            for (mods) |*rt| {
+                gpa.free(rt.adapter.name);
+                rt.adapter.file.deinit();
+            }
+            if (mods.len > 0) gpa.free(mods);
+        }
+        mods = try gpa.alloc(layers.LoraSet.Runtime, lv.modules.len);
+        for (lv.modules, 0..) |mod, i| {
+            mods[i] = .{
+                .id = if (mod.id != 0) mod.id else lora_stack.serverAdapterId(mod.alias),
+                .adapter = try loadAdapter(io, mod.path, mod.scale),
+            };
+        }
+        m.lora.runtime = mods;
+    }
+    // Identity for `/props` and `/v1/models` (name + digest, never a path); the names stay for the
+    // process's life, bounded by `MAX_LORAS`.
+    var metas = try gpa.alloc(lora_stack.AdapterMeta, 1 + m.lora.runtime.len);
+    var n: usize = 0;
+    if (m.lora.folded) |*f| {
+        metas[n] = .{ .alias = "", .name = gpa.dupe(u8, f.name) catch f.name, .scale = f.scale, .folded = true, .digest = f.digest };
+        n += 1;
+    }
+    for (m.lora.runtime, lv.modules[0..m.lora.runtime.len]) |*rt, mod| {
+        metas[n] = .{ .alias = mod.alias, .name = gpa.dupe(u8, rt.adapter.name) catch rt.adapter.name, .scale = rt.adapter.scale, .folded = false, .digest = rt.adapter.digest };
+        n += 1;
+    }
+    lora_stack.publishProps(model_dir, metas[0..n]);
+}
+
+fn loadAdapter(io: std.Io, path: []const u8, scale: ?f32) !lora_stack.LoadedAdapter {
+    var ad = try lora_stack.loadPeft(io, gpa, path, .inkling2, scale, true);
+    errdefer {
+        gpa.free(ad.name);
+        ad.file.deinit();
+    }
+    for (ad.file.entries) |*e| {
+        try ops.eval(e.at);
+        try ops.eval(e.bt);
+    }
+    return ad;
+}
+
 fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     const c = config.of(ctx.parsed);
     // Each layout by its embedding's name: mlx-lm's, the release's, oMLX's oQ.
@@ -2156,11 +2229,16 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     errdefer gpa.destroy(m);
     m.* = .{ .base = .{ .weights = undefined, .shared = bases.Shared.init(c.rms_norm_eps, c.rms_norm_eps), .a = gpa, .s = r.s, .placeholders = ctx.parsed.placeholder_ids } };
     errdefer m.release();
+    try loadLaunchAdapters(m, ctx.model_dir.slice());
+    var fold: ?*const lora_stack.LoadedAdapter = null;
+    if (m.lora.folded) |*f| fold = f;
     m.layers = try gpa.alloc(layers.Layer, c.num_hidden_layers);
     const q8 = config.trunkQ8();
     var dir_buf: [512]u8 = undefined;
     q8_tensors = 0;
-    for (m.layers, 0..) |*L, i| L.* = try loadLayer(.{ .r = &r, .o = &m.owned, .layer = @intCast(i), .release = release, .oq = oq, .q8 = q8 }, c, @intCast(i));
+    for (m.layers, 0..) |*L, i| L.* = try loadLayer(.{ .r = &r, .o = &m.owned, .layer = @intCast(i), .release = release, .oq = oq, .q8 = q8, .fold = fold }, c, @intCast(i));
+    for (m.layers, 0..) |*L, li| for (m.lora.runtime, 0..) |*rt, pos|
+        layers.installRefs(&L.lora, &rt.adapter, @intCast(li), pos);
     const pf = pf_int8.loadPlan(r.s, ctx.settings_json.slice());
     try pf_int8.trunkLoad(&m.owned, r.s, c, m.layers, pf);
     if (pf.experts) try @import("experts_i8.zig").loadCopies(&m.owned, r.s, c, m.layers, pf.level);
@@ -2213,7 +2291,10 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
         },
     };
     if (c.vision) |v| m.tower = try vision.Tower.load(ctx, v, c.block_json);
-    const drafts_on = draftsOn(device.deviceGeneration().gen, config.fusedOn());
+    // An adapter's trunk and the drafter's head drift apart, and a half-agreeing block wastes more
+    // rounds than it saves: no adapter launch drafts.
+    const drafts_on = draftsOn(device.deviceGeneration().gen, config.fusedOn()) and !m.lora.any();
+    if (m.lora.any()) log.info("[inkling2] lora: {d} adapter(s) loaded, speculative drafting off\n", .{m.lora.runtime.len + @as(usize, if (m.lora.folded != null) 1 else 0)});
     if (drafts_on and c.dflash2 != null) {
         const dc = c.dflash2.?;
         var dir: [std.fs.max_path_bytes]u8 = undefined;
@@ -2358,6 +2439,15 @@ fn loadLayer(at: At, c: *const config.Config, i: u32) !layers.Layer {
         } else try at.cutRows("self_attn.in_proj", hidden, &.{ q, kvw, kvw, r, q, heads }, &.{ &lins[0], &lins[4], &lins[5], &lins[2], &lins[1], &lins[3] });
     } else inline for (&lins, .{ "q_proj", "gate_proj", "r_proj", "sink_proj", "k_proj", "v_proj" }, .{ "wq_du", "gate_attn", "wr_du", "attn_sink_proj", "wk_dv", "wv_dv" }) |*l, leaf, rel|
         l.* = try at.projRaw("self_attn." ++ leaf, "attn." ++ rel, hidden);
+    // The launch's single adapter folds into every dense attention projection it targets: the delta is
+    // in the weight before the joins are built, so the fused GEMM serves it at zero runtime cost. A
+    // quantized target cannot fold — that adapter must come through `--lora-module` (runtime refs).
+    if (at.fold) |ad| for (&lins, [_]layers.SlotId{ .q, .gate, .r, .sink, .k, .v }) |*l, slot| {
+        const ref = layers.slotRef(ad, i, slot) orelse continue;
+        if (l.s.ctx != null) return error.Inkling2LoraQuantizedTarget;
+        const folded = try lora_stack.foldDense(l.w, ref, .out_in, at.r.s);
+        at.o.replaceW(l, folded); // replaceW takes the handle: Owned holds it from here
+    };
     // Projections off one input join into one matmul; a sliding layer's k and v read the q input too.
     const quantized = lins[0].s.ctx != null;
     var join_q: b.linear.Joined = .{};
@@ -2416,6 +2506,13 @@ fn loadLayer(at: At, c: *const config.Config, i: u32) !layers.Layer {
     };
     L.gate_up = try at.bank("mlp.experts.gate_up_proj", "mlp.experts.w13", hidden, &L.gate_up_scale);
     L.down = try at.bank("mlp.experts.down_proj", "mlp.experts.w2", c.moe_intermediate_size, &L.down_scale);
+    if (at.fold) |ad| {
+        if (layers.slotRef(ad, i, .o)) |ref| {
+            if (L.o.s.ctx != null) return error.Inkling2LoraQuantizedTarget;
+            const folded = try lora_stack.foldDense(L.o.w, ref, .out_in, at.r.s);
+            at.o.replaceW(&L.o, folded); // replaceW takes the handle: Owned holds it from here
+        }
+    }
     if (i >= c.core_start and i < c.core_end) {
         L.gates = try at.gates();
         L.message_query = try at.messageQuery(@intCast(c.core()), @intCast(hidden), @intCast(i - c.core_start));
@@ -2692,13 +2789,13 @@ test "inkling2 loopcd: fixed and adaptive logit guidance formulas" {
     // Row 1: dominant token (margin ~ 1 -> w ~ 0).
     // Row 2: intermediate margin.
     const zs_data = [_]f32{
-        2.0, 2.0, -5.0, -5.0,
+        2.0,  2.0, -5.0, -5.0,
         20.0, 0.0, -1.0, -2.0,
-        1.5, 1.0, 0.0, -1.0,
+        1.5,  1.0, 0.0,  -1.0,
     };
     const zw_data = [_]f32{
-        0.5, 1.0, 0.0, -1.0,
-        1.0, 2.0, 0.0, 0.0,
+        0.5, 1.0, 0.0,  -1.0,
+        1.0, 2.0, 0.0,  0.0,
         0.2, 1.4, -0.5, 0.1,
     };
     const zs = try g.fromSlice(f32, &zs_data, &.{ 3, 4 });

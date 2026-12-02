@@ -160,7 +160,11 @@ pub const Caps = packed struct(u64) {
     /// finishes the chunk, then clears once more after the wait. The same kernels run in the same order, so every value
     /// is unchanged. The host honors it only where the NAX verify kernels are available (M5 and later).
     clears_pool_early: bool = false,
-    _: u27 = 0,
+    /// The load serves the launch's adapters for its model dir (`--lora` / `--lora-module`, `sdk/weights/lora.zig`
+    /// `launchFor`) and fails when it cannot. Without it the host refuses a model the launch names adapters for, by
+    /// name, before reading a weight: never served bare.
+    lora: bool = false,
+    _: u26 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -702,6 +706,11 @@ pub const Forward = extern struct {
     top_k: u32 = 0,
     top_p: f32 = 1.0,
     min_p: f32 = 0.0,
+    /// The request's LoRA adapter (`--lora-module` alias, hashed at launch): a plugin that loaded the launch's
+    /// adapters (`sdk/weights/lora.zig` `launchFor`) installs that adapter's refs for this forward and none of the
+    /// others'. 0 = the base model as loaded (`--lora` folded at load, or no adapter). Read it only when `size`
+    /// reaches it.
+    adapter_id: u64 = 0,
 };
 
 /// Directional ablation (Arditi et al. 2024): slot i's forward removes `strengths[i]` times the component along its
