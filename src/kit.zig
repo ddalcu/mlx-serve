@@ -129,6 +129,7 @@ pub const blocks = struct {
     };
     pub const qmm = struct {
         pub const lane_qmm = @import("sdk/blocks/qmm/lane_qmm.zig");
+        pub const mxfp8_nax = @import("sdk/blocks/qmm/mxfp8_nax.zig");
         pub const mxfp8_qmv = @import("sdk/blocks/qmm/mxfp8_qmv.zig");
         pub const qmm_int8 = @import("sdk/blocks/qmm/qmm_int8.zig");
         pub const qmv2 = @import("sdk/blocks/qmm/qmv2.zig");
