@@ -5233,34 +5233,6 @@ fn quokkaRows(a: std.mem.Allocator, n: usize) ![]u32 {
     return ids;
 }
 
-// Bar: on the release (`INKLING2_RELEASE`) with the GPU-family fallback forced (`vqmm_nax_probe_override = false`, an
-// M1-M4's view), a PF_INT8=2 load builds and engages no int8 path and serves a 3,300-token prompt's logits byte for
-// byte as a PF_INT8=0 load does; on an M5 without the fallback the same load engages (control).
-test "inkling2 release: off NAX PF_INT8=2 builds nothing and serves level 0's logits byte for byte" {
-    const env = @import("../../env.zig");
-    const pack_dir = std.mem.span(env.get(.INKLING2_RELEASE) orelse return error.SkipZigTest);
-    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const nax = @import("../../sdk/blocks/linear/verify_qmm_nax.zig");
-    const has_nax = nax.verifyQmmNaxAvailable();
-    const saved = nax.vqmm_nax_probe_override;
-    defer nax.vqmm_nax_probe_override = saved;
-    nax.vqmm_nax_probe_override = false;
-    resetPfInt8Engaged();
-    const zero = try releaseLogitsI8(a, pack_dir, "0", "", 57);
-    const two = try releaseLogitsI8(a, pack_dir, "2", "", 58);
-    const off_engaged = pfInt8Engaged();
-    nax.vqmm_nax_probe_override = saved;
-    resetPfInt8Engaged();
-    if (has_nax) _ = try releaseLogitsI8(a, pack_dir, "2", "", 59);
-    std.debug.print("inkling2 release: off NAX PF_INT8=2 vs 0: logits differ at {d} of {d}, int8 engaged {}; on NAX (control, NAX {}) engaged {}\n", .{ bitsDiffer(zero, two), zero.len, off_engaged, has_nax, pfInt8Engaged() });
-    try testing.expect(!off_engaged);
-    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(zero), std.mem.sliceAsBytes(two));
-    try testing.expectEqual(has_nax, kernels.wasEngaged(.pf_int8_trunk) and kernels.wasEngaged(.pf_int8_experts));
-}
-
 /// What a release load at `PF_INT8` = `level` serves on the engine's 8-bit KV cache (`--kv-quant 8`): a 300-token
 /// prompt's last-row logits and whether it engaged the int8 trunk and experts; a 40-token prompt's logits (under
 /// `packed_rows`: the exact path at every level) and its next 4 greedy decode steps'.
@@ -5618,27 +5590,6 @@ test "inkling2 draft: Q8 Markov kernels match op chain tokens and probabilities"
     try expectClose(got.confidence, want.confidence, 2e-2, "q8 draft probabilities");
 }
 
-/// The paths built for a prompt's rows, which a decode, a verify and batched slots must not take.
-const PromptPath = enum { prep, stream_row, gate_mm, rowmap, gu_act };
-
-fn resetPromptPaths() void {
-    kernels.resetEngaged(.prep_strided);
-    kernels.resetEngaged(.stream_row);
-    kernels.resetEngaged(.gate_mm);
-    kernels.resetEngaged(.gather_rowmap);
-    kernels.resetEngaged(.gu_act);
-}
-
-fn promptPathEngaged(l: PromptPath) bool {
-    return switch (l) {
-        .prep => kernels.wasEngaged(.prep_strided),
-        .stream_row => kernels.wasEngaged(.stream_row),
-        .gate_mm => kernels.wasEngaged(.gate_mm),
-        .rowmap => kernels.wasEngaged(.gather_rowmap),
-        .gu_act => kernels.wasEngaged(.gu_act),
-    };
-}
-
 // Bar: at a grouped verify's 72 rows and batched decode's 12, a step's load takes main's gate, norm and prep (the tiled
 // gates, the row norm and the strided prep not engaged); on NAX the same rows as a prompt chunk engage each (control).
 test "inkling2 kernels: a verify's or batched slots' rows take main's gate, norm and prep" {
@@ -5805,50 +5756,6 @@ test "inkling2 proof: batched slots and a grouped verify take main's path" {
     kernels.resetEngagedAll();
     a.free(try step(a, &s.pack, &fresh, &long, 0, .last_row));
     try testing.expect(kernels.wasEngaged(.prep_strided) and kernels.wasEngaged(.stream_row));
-}
-
-// Bar: with the GPU-family fallback forced (`vqmm_nax_probe_override = false`, the test seam of
-// `MLX_SERVE_DIAG=force-gpu-family-fallback=1`, an M1-M4's view), a 72-row prompt chunk with eval points engages none
-// of the prompt paths (the strided prep, the row norm, the tiled gates, the async eval points, the experts' row map and
-// its gate_up epilogue), and its logits are the bytes of the same chunk with every one of them sent down main's path
-// (`kernels.test_main`).
-test "inkling2 proof: off NAX a prompt takes main's path, byte for byte" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    const a = testing.allocator;
-    const nax = @import("../../sdk/blocks/linear/verify_qmm_nax.zig");
-    const saved_nax = nax.vqmm_nax_probe_override;
-    defer nax.vqmm_nax_probe_override = saved_nax;
-    nax.vqmm_nax_probe_override = false;
-    defer resetPromptPaths();
-    defer kernels.resetEngaged(.prefill_async);
-    var s = try Setup.init(a, true);
-    defer s.deinit(a);
-    const visits = s.pack.parsed.shell.num_hidden_layers;
-    var long: [72]u32 = undefined;
-    for (&long, 0..) |*t, i| t.* = @intCast((i * 7 + 3) % VOCAB);
-    var rows: [2][]f32 = undefined;
-    var made: usize = 0;
-    defer for (rows[0..made]) |r| a.free(r);
-    const saved = kernels.test_main;
-    defer kernels.test_main = saved;
-    for (0..2) |i| {
-        const main = i == 1;
-        kernels.test_main = .initFill(false);
-        inline for (.{ .relnax, .gather_rowmap, .gu_act, .prefill_async, .gate_mm, .prep_strided, .stream_row }) |p| kernels.test_main.set(p, main);
-        resetPromptPaths();
-        kernels.resetEngaged(.prefill_async);
-        var cache = try test_cache.TestCache.init(a, visits);
-        defer cache.deinit();
-        var h = [_]abi.Handle{cache.handle()};
-        var out: abi.ForwardOut = .{};
-        try testing.expect(s.pack.table.forward(s.pack.model, &.{ .mode = .prefill, .logits = .all_rows, .rows = @intCast(long.len), .tokens = .of(&long), .slots = .of(&[_]u32{0}), .positions = .of(&[_]u32{0}), .caches = .of(&h), .cache_ops = &test_cache.ops, .eval_every = 2 }, &out).isOk());
-        if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
-        rows[i] = try conformance.consumeF32(a, out.logits);
-        made = i + 1;
-        for ([_]PromptPath{ .prep, .stream_row, .gate_mm, .rowmap, .gu_act }) |p| try testing.expect(!promptPathEngaged(p));
-        try testing.expect(!kernels.wasEngaged(.prefill_async));
-    }
-    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(rows[1]), std.mem.sliceAsBytes(rows[0]));
 }
 
 // Bar: the row map's gate takes exactly the expert layouts its kernel's own check decodes (NVFP4, MXFP4, affine 2, 3, 4,

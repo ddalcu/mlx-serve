@@ -120,7 +120,7 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
 - **A DFlash2 slot's context keys and values are a ring written in place** (`ContextKv.k` `[1, 2 kv, slots, hd]` a layer,
   position p at slot p % slots, slots doubling to `window - 1`) that `dflash_attn` reads for every lane in one launch: a round
   writes its fresh rows only, the old handle freed first so MLX donates it (joined and cut back, a lane copied its window twice).
-- **A DFlash2 draft's layers run fused launches, each bit for bit the chain** (`Drafter.fusedLayers`): `headsOf` (q, k, v and the
+- **A DFlash2 draft's layers run fused launches on NAX, each bit for bit the chain** (`Drafter.fusedLayers`): `headsOf` (q, k, v and the
   context keys' norm, rope and copies), `finishNorm` (`finishAdd` + the next norm, the SDK's add-norm template), the SDK's
   `swigluJoined`. Cos and sin come from MLX's own rope over a probe (`ropeAngles`), never the JIT's. Bar: `the fused draft layers`.
 - **A draft's head rows on NAX go 16 a call through a quantized head** (`headLogits`): past 16 rows MLX leaves its few-row
@@ -155,10 +155,10 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
 - **The draft head's 3 layers and Markov chain**: `draft_bits = 8` joins `q|k|v`, `k_ctx|v_ctx`, `gate|up` and quantizes
   the layers to affine 8-bit g64; `fold` is group-64 uint8+f16 (`markov_fold_q8.metal`, `~55 MB < 96 MB` SLC) and
   `markov_pick_rnn.metal` fuses pick + next-step RNN (`LAW=0` greedy, `LAW=1` Gumbel-max + parallel law probs). `draft.markov`'s op chain is the proof reference.
-- **`MARKOV_Q8` (opt-in for an A/B; off: the group-64 fold above) folds the chain's head into int8 a vocab row**
+- **`MARKOV_Q8` (opt-in for an A/B, NAX only; off: the group-64 fold above) folds the chain's head into int8 a vocab row**
   (`Drafter.quantizeFoldRows`, `markov_fold_q8_row`, `markov_step_rnn` over a block's precomputed context `kappa`);
   drafts are proposals, so the trunk's picks stand. It acts only on a pack without a DFlash2 `drafter/`.
-- **A speed path has no env switch: its code gate decides** (the load, a device check such as `verifyQmmNaxAvailable`,
+- **A speed path has no env switch: its code gate decides** (the load, its `kernels.takes` gate,
   a shape, dtype or layout check). An env variable exists only for two arms worth comparing: an inexact or trade-off
   arm is opt-in (`config.optIn`, default off; `TRUNK_Q8`, `MARKOV_Q8`) until the standard A/B picks one, and an arm
   that loses is removed with the code only it reaches. A proof test compares a path against the code it replaced by
@@ -168,19 +168,16 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
   own it), never its row count: a grouped verify passes 64 rows at 11 DFlash2 lanes and batched decode 8 at 9 slots, and
   those loads keep main's path (the strided prep past 8 rows, the row norm past 32, the tiled gates, the experts' row
   map and its gate_up epilogue past 64, the async eval points).
-- **The prompt paths run only on NAX (M5)**: the strided prep, the row norm, the tiled gates (`gate_mm`) and the async
-  eval points (`prefill_async`) ask `verifyQmmNaxAvailable`, as the row map and the tensor-unit read do: no M1-M4 run
-  measures them. Every GPU without NAX (M1-M4) serves a prompt on main's path, byte for byte; the proof `off NAX a
-  prompt takes main's path, byte for byte` holds it under the forced GPU-family fallback (`vqmm_nax_probe_override =
-  false`), and a test that asserts one of these paths engages skips off NAX. A path opens to M1-M4 only after a
-  non-NAX Mac measures it.
+- **Every non-main path is a `kernels.Path` tag with a class** (`.nax`, `.opt_in_nax`: its switch AND NAX); `takes(.p)` is its
+  one gate, `engaged(.p)` is typed (a test build fails a launch off NAX), and `nax_proof_test.zig` sweeps the enum off NAX
+  (`MLX_SERVE_DIAG=force-gpu-family-fallback=1`) and on NAX. A path opens to M1-M4 only after a non-NAX Mac measures it.
 - **Main's path is main's kernel text, not the same values**: a step's norm and prep launch `norm_step.metal` and
   `prep_step.metal` (main's bytes); a prompt's row norm and strided prep launch their own (`norm_row_kernel`,
   `prep_strided_kernel`). One source serving both, its row mode and stride reads cost every one-row step CPU and GPU time.
 - **The experts' row map and its gate_up epilogue take the banks the SDK kernel's own check decodes**
   (`gather_qmm_nax.bankLayoutOk`: NVFP4, MXFP4, affine 2/3/4/8 at g32-128, bf16 scales) on NAX; MXFP8 and affine 5/6
   bits keep MLX's gather, logged `gather_rowmap declined`.
-- **The 8-bit trunk is opt-in, inexact** (`TRUNK_Q8=1`; the release serves its dense trunk): made at load on Metal (attention,
+- **The 8-bit trunk is opt-in, inexact, NAX only** (`TRUNK_Q8=1`; the release serves its dense trunk): made at load (attention,
   conv projections, embedding, head; affine 8, group 64) as `convert_inkling2.py --bits 8` stores it (`INKLING2_Q8_REF`).
 - **`PF_INT8` is the int8 accelerator for prompt chunks, inexact, NAX only** (`pf_int8.zig`): 1 = the trunk on w8a8,
   2 = also the experts on w8a8's grouped GEMM (`experts_i8.zig`, +25.5 GB). Built at load beside the packed weights from
@@ -188,7 +185,7 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
   A chunk's GEMM inputs leave their producers quantized (`pre`/`norm_row`/`gated` twins), w8a8's `quantize` bit for bit.
 - CUDA keeps the dense trunk, synchronous eval points (`plugin.prefillAsync` asks for Metal) and no pipeline record:
   none is measured there.
-- **The first-launch pipelines are kept per build, machine and composition** (`fit_key.zig`, `~/.mlx-serve/inkling2`):
+- **The first-launch pipelines are kept per build, machine and composition** (`fit_key.zig`, `~/.mlx-serve/inkling2`; on NAX):
   the file name carries the key, so a new build or MLX setting records again. The record is written before ready only
   (the replay, warm-up and the load's own requests) and closes at the engine's `ModelTable.ready`: an open record cost
   every decode launch a signature hash. A load that adds nothing marks it `#closed`, never appended again.
