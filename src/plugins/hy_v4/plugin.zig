@@ -99,13 +99,14 @@ fn layout(p: *const abi.Parsed, span: ?*const abi.LayerSpan, out: [*]abi.LayerCa
 }
 
 /// A shape/missing failure reads as a sentence naming the tensor: the static prefix plus the name
-/// `validate` stopped on, kept in a global that outlives the call (the host reads `why` after the return).
+/// `validate` stopped on, composed into the plugin's own state (the Config owns the buffer).
 fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
     return weights.load(ctx) catch |e| {
         log.err("hy_v4: load failed: {t}\n", .{e});
+        const c = config.of(ctx.parsed);
         out.* = switch (e) {
-            error.MissingWeight, error.WrongShape => weights.failureVerdict(e),
-            error.TableMissing, error.TableSplit, error.TableHeader, error.TableRows, error.TableGeometry, error.TableOpen, error.IndexMissing, error.EngramCount => weights.failureVerdict(e),
+            error.MissingWeight, error.WrongShape => Verdict.named(.failed, c.failureSentence()),
+            error.TableMissing, error.TableSplit, error.TableHeader, error.TableRows, error.TableGeometry, error.TableOpen, error.IndexMissing, error.EngramCount => Verdict.named(.failed, weights.failureSentence(c, e, "")),
             error.UnsupportedWeightSource => Verdict.refuse(.unsupported, "hy_v4_flash: a weight source other than the resident map"),
             else => Verdict.named(.failed, @errorName(e)),
         };
@@ -145,13 +146,12 @@ fn forward(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(
     if (f.cache_ops == null) return Verdict.refuse(.unsupported, "hy_v4_flash: a forward without cache_ops");
     out.* = model.trunk.forward(f) catch |e| {
         log.err("hy_v4: forward failed: {t}\n", .{e});
+        var error_buf: [512]u8 = undefined;
         if (mlx.takeError(&error_buf)) |text| log.err("hy_v4: latched MLX error: {s}\n", .{text});
         return Verdict.named(.failed, @errorName(e));
     };
     return .ok;
 }
-
-var error_buf: [512]u8 = undefined;
 
 // ── tests ──
 

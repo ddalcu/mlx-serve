@@ -95,4 +95,16 @@ test {
     _ = @import("plugins/qwen4_exp/ple_gpu.zig");
     _ = @import("plugins/clef/clef.zig");
     _ = @import("plugins/clef/http_test.zig");
+    _ = @import("plugins/hy_v4/mrope.zig");
+    _ = @import("plugins/hy_v4/loader_test.zig");
+    _ = @import("plugins/hy_v4/vision_test.zig");
+    _ = @import("plugins/hy_v4/blocks/ihc.zig");
+    _ = @import("plugins/hy_v4/blocks/router.zig");
+    _ = @import("plugins/hy_v4/blocks/proj.zig");
+    _ = @import("plugins/hy_v4/blocks/moe.zig");
+    _ = @import("plugins/hy_v4/blocks/mla.zig");
+    _ = @import("plugins/hy_v4/blocks/indexer.zig");
+    _ = @import("plugins/hy_v4/blocks/numpy_rng.zig");
+    _ = @import("plugins/hy_v4/blocks/engram.zig");
+    _ = @import("plugins/hy_v4/blocks/oracle_test.zig");
 }

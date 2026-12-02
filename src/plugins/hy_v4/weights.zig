@@ -52,6 +52,10 @@ pub const Model = struct {
 
 pub fn load(ctx: *const abi.LoadCtx) !*Model {
     const c = config.of(ctx.parsed);
+    // The verdict borrows the Config's failure buffer: it lives as long as the plugin. The plugin
+    // owns the Config, so the narrowing cast is safe.
+    const mc: *C = @constCast(@alignCast(c));
+    mc.setFailure(""); // reset the last refusal's sentence before every load
     // The driver prefetched the map (`ctx.weights`); a plugin test may drive `load` without it. `adopt` moves
     // the map in; until the model is built, the scope frees it.
     var holder = Holder.init(if (ctx.weights) |src|
@@ -59,7 +63,12 @@ pub fn load(ctx: *const abi.LoadCtx) !*Model {
     else
         try weights_load.loadWeightsOpt(io(), gpa, ctx.model_dir.slice(), .{ .vision = ctx.parsed.caps.images }));
     errdefer holder.release();
-    try validate(c, &holder.w);
+    var hold: [256]u8 = undefined;
+    var last_len: usize = 0;
+    validate(c, &holder.w, &hold, &last_len) catch |e| {
+        _ = failureSentence(c, e, hold[0..last_len]);
+        return e;
+    };
     const engrams = try openEngrams(c, ctx.model_dir.slice());
     errdefer {
         for (engrams) |*e| e.close();
@@ -104,12 +113,13 @@ fn io() std.Io {
 const Check = struct {
     w: *const weights_load.Weights,
     c: *const C,
-    hold: [256]u8 = undefined,
+    /// Caller-owned: the last composed name, so the failure sentence outlives the check.
+    hold: *[256]u8,
     last: []const u8 = "",
 
     /// Compose a tensor name into a PRIVATE slot: a failed check reports it after other checks ran.
     fn compose(self: *Check, comptime fmt: []const u8, args: anytype) []const u8 {
-        const n = std.fmt.bufPrint(&self.hold, fmt, args) catch @panic("tensor name past the buffer");
+        const n = std.fmt.bufPrint(self.hold, fmt, args) catch @panic("tensor name past the buffer");
         self.last = n;
         return n;
     }
@@ -161,31 +171,26 @@ const Check = struct {
     }
 };
 
-/// The name `validate` stopped on, so the refusal sentence can name it. The Verdict's text must outlive the
-/// call, so the composed sentence lives in a global the host reads after the return.
-var last_checked: [256]u8 = undefined;
-var last_checked_len: usize = 0;
-var sentence: [400]u8 = undefined;
-
-/// The refusal for a config/pack disagreement. A validate failure names the tensor it stopped on; an
-/// Engram-open failure names its error instead — the name `validate` left behind would mislead.
-pub fn failureVerdict(e: anyerror) abi.Verdict {
-    const why = switch (e) {
-        error.MissingWeight, error.WrongShape => std.fmt.bufPrint(&sentence, "hy_v4_flash: {s} — the pack's {s} disagrees with the config",
-            .{ if (e == error.MissingWeight) "a tensor the config asks for is not in the pack" else "a tensor's shape disagrees with the config", last_checked[0..last_checked_len] }),
-        else => std.fmt.bufPrint(&sentence, "hy_v4_flash: the Engram table open failed: {s}", .{@errorName(e)}),
-    } catch return abi.Verdict.named(.failed, @errorName(e));
-    return abi.Verdict.named(.failed, why);
+/// The refusal for a config/pack disagreement, composed into the plugin's own state (the Config owns
+/// the buffer, so the verdict's text outlives the load). `last` is the tensor the census stopped on
+/// (empty for an Engram-open failure).
+pub fn failureSentence(c: *const C, e: anyerror, last: []const u8) []const u8 {
+    const mc: *C = @constCast(@alignCast(c));
+    const text = switch (e) {
+        error.MissingWeight, error.WrongShape => std.fmt.bufPrint(&mc.failure_buf, "hy_v4_flash: {s} — the pack's {s} disagrees with the config",
+            .{ if (e == error.MissingWeight) "a tensor the config asks for is not in the pack" else "a tensor's shape disagrees with the config", last }) catch return @errorName(e),
+        else => std.fmt.bufPrint(&mc.failure_buf, "hy_v4_flash: the Engram table open failed: {s}", .{@errorName(e)}) catch return @errorName(e),
+    };
+    // The bufPrint text points into failure_buf — set the length, no copy.
+    mc.failure_len = text.len;
+    return mc.failureSentence();
 }
 
 /// Every tensor the config asks for exists, at the shape the config's math says; quantized leaves at their
-/// stored (packed) shape. `load` turns a failure into a log line that names the tensor.
-fn validate(c: *const C, w: *const weights_load.Weights) !void {
-    var V: Check = .{ .w = w, .c = c };
-    defer {
-        @memcpy(last_checked[0..V.last.len], V.last);
-        last_checked_len = V.last.len;
-    }
+/// stored (packed) shape. Writes the failing tensor's name into `hold` and its length into `last_len`.
+fn validate(c: *const C, w: *const weights_load.Weights, hold: *[256]u8, last_len: *usize) !void {
+    var V: Check = .{ .w = w, .c = c, .hold = hold };
+    defer last_len.* = V.last.len;
     const d: u64 = c.hidden_size;
     const V1: u64 = c.vocab_size;
     try V.q("model.embed_tokens", .{}, V1, d);

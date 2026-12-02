@@ -148,6 +148,22 @@ pub const Config = struct {
     /// Pack-owned sampling defaults (generation_config.json; read on the load parse, not discovery).
     gen: abi.GenDefaults = .{},
 
+    /// The last refusal's composed sentence; the verdict borrows it, so it lives as long as the plugin.
+    failure_buf: [420]u8 = undefined,
+    failure_len: usize = 0,
+
+    /// The refusal's text: the composed sentence, or empty when the load refused on a static error.
+    pub fn failureSentence(self: *const Config) []const u8 {
+        return self.failure_buf[0..self.failure_len];
+    }
+
+    /// Composes `text` into the buffer; truncated to fit (a name past it falls back to the static verdict).
+    pub fn setFailure(self: *Config, text: []const u8) void {
+        const n = @min(text.len, self.failure_buf.len);
+        @memcpy(self.failure_buf[0..n], text[0..n]);
+        self.failure_len = n;
+    }
+
     fn addEos(self: *Config, id: u32) void {
         if (self.num_eos_tokens < self.eos_token_ids.len) {
             self.eos_token_ids[self.num_eos_tokens] = id;
