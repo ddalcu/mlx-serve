@@ -251,10 +251,9 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
   `relcomb`, `relslots`, `markov_rnn`, `markov_fold`, `markov_pick`, `markov_fold_batch`, `markov_pick_batch`,
   `markov_pick_sample`, `markov_step_rnn`, `markov_fold_q8_row`, `oproj`, `router`, `norm`, `dflash_attn`; its
   `rounds_contract.zig`: `accept_tree`, `sample_tree_mass`/`_search`/`_draw`, `dflash_conv`/`_conv_norm`/`_heads`/`_top16_shard`/
-  `_top16_merge`/`_edges`/`_tree`; its `trunk_contract.zig`: `gate` (its prompt arm); its `vision_contract.zig`: the tower's kernels.
+  `_top16_merge`/`_edges`/`_tree`; its `trunk_contract.zig`: `gate` (its prompt arm); its `int8_contract.zig`: `i8_gate_up`/`_coop`, `pre_rq`,
+  `norm_row_rq`, `gated_rq`, `mid_i8`, `norm_row_i8` (`i8_down` is the SDK's grouped store); its `vision_contract.zig`: the tower's kernels.
 - Contract entries owed (GPU proofs in `proof_test.zig` cover each): `pre`, `prep`, `mid`, `ups`, `downs`, `relattn`,
   `group`, `ups_grp`, `downs_grp`, `few_tail`, `topk_group`, `tile_scan`, `moe_wide`, `markov_fold_q8`,
-  `markov_pick_rnn`, `i8_gate_up`, `i8_down`, `mid_i8`, `norm_row_i8`, `pre_rq`, `norm_row_rq`, `gated_rq` (their tests
-  in `experts_i8.zig` and `pf_int8.zig`; the SDK's `w8a8_gqmm` in `w8a8_grouped.zig`), and `relsplit_nax`/`relsplit_lanes`
-  at f16, f32 and the tree arm.
+  `markov_pick_rnn`, and `relsplit_nax`/`relsplit_lanes` at f16, f32 and the tree arm.
 - Not verified: an image against mlx-lm's tower, the drafter's tokens against oMLX's.

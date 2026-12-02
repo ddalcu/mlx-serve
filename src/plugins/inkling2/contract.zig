@@ -21,6 +21,7 @@ const abi = @import("../../abi/plugin.zig");
 const attn = @import("../../sdk/blocks/attention/contract.zig");
 const rounds_contract = @import("rounds_contract.zig");
 const trunk_contract = @import("trunk_contract.zig");
+const int8_contract = @import("int8_contract.zig");
 
 const spec = kc.spec;
 const metal = kc.metal;
@@ -4836,7 +4837,7 @@ fn sum64(x: []const f64) f64 {
 /// router's scores over it; rows x streams x hidden.
 /// `one_tg`: the row norm's grid, one threadgroup a row (`kernels.streamRow`, a prompt's rows); else a step's grid,
 /// D / TG threadgroups a row, at any width.
-fn Norm(comptime dt: mlx.mlx_dtype, comptime routed: bool, comptime one_tg: bool) type {
+pub fn Norm(comptime dt: mlx.mlx_dtype, comptime routed: bool, comptime one_tg: bool) type {
     return struct {
         const Self = @This();
         const J: usize = if (routed) 1 else 3;
@@ -5393,6 +5394,7 @@ pub fn register(set: *kc.Set) !void {
     }, null);
     try rounds_contract.register(set);
     try trunk_contract.register(set);
+    try int8_contract.register(set);
     // NAX verify reads: dense (BITS=0, up to 4 lanes) and affine 4/8-bit across g32/g64/g128 (up to 2 lanes), sliding and global.
     const dense_served = [_]Shape{ .{ .rows = 8, .n = 1, .k = 40 }, .{ .rows = 4, .n = 4, .k = 32 } };
     const qkv_served = [_]Shape{ .{ .rows = 8, .n = 1, .k = 40 }, .{ .rows = 4, .n = 2, .k = 32 } };
@@ -5530,6 +5532,11 @@ test "kernel contract inkling2: each declared launch is the shipped wrapper's, b
     try trunk_contract.register(&tset);
     try trunk_contract.checkWrappers(set.kernels.items[at..][0..tset.kernels.items.len]);
     at += tset.kernels.items.len;
+    var iset = kc.Set.init(a);
+    defer iset.deinit();
+    try int8_contract.register(&iset);
+    try int8_contract.checkWrappers(set.kernels.items[at..][0..iset.kernels.items.len]);
+    at += iset.kernels.items.len;
     var qend = at;
     while (qend < set.kernels.items.len and std.mem.startsWith(u8, set.kernels.items[qend].spec.name, "inkling2 relsplit_nax")) qend += 1;
     var lend = qend;

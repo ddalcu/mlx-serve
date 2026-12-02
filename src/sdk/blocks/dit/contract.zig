@@ -1,6 +1,7 @@
 //! The dit area's kernel contract: the fused q/k/v head split with RMS norm and RoPE, the int8 attention pieces (row
-//! and block quantizers, V prep, the NAX attention), and the w8a8 linear (rotate + quantize, the int8 GEMM with its
-//! plain and SwiGLU epilogues). Listed in `kernel_contract/registry.zig`. Int8 outputs are checked by their stated
+//! and block quantizers, V prep, the NAX attention), the w8a8 linear (rotate + quantize, the int8 GEMM with its
+//! plain and SwiGLU epilogues) and w8a8's grouped expert GEMM (its grouped and cooperative forms, row-mapped and in
+//! place). Listed in `kernel_contract/registry.zig`. Int8 outputs are checked by their stated
 //! rule (`check`): a code is its value over the scale rounded to nearest, within the fp32 error of the division.
 //! Heads and lengths are runtime arguments of these kernels (only the dtypes, the layout and the quantizer's block are
 //! template arguments), so the served shapes keep a few heads: the float64 references fit a Debug build.
@@ -1111,6 +1112,258 @@ fn gemmSpec(comptime name: []const u8, swiglu: bool, served: []const Shape) spec
     };
 }
 
+// ── w8a8 grouped: the int8 expert GEMM over sorted (token, expert) pairs ──
+
+const wg = @import("w8a8_grouped.zig");
+const gnax = @import("../moe/gather_qmm_nax.zig");
+const moe_kc = @import("../moe/contract.zig");
+
+/// The grouped GEMM, its cooperative form, and (the planted control) the cooperative form reading an element MPP does
+/// not hold. Threadgroup bytes: the grouped form's double-buffered weight tile and scales; the cooperative form's
+/// gathered rows and every group's scales at the largest served KG (18).
+const GqmmForm = enum { grouped, coop, coop_read };
+fn gqmmLaunch(comptime name: [:0]const u8, comptime src: [:0]const u8, comptime tg: u32) metal.Launch {
+    return .{ .name = name, .inputs = &wg.INPUTS, .outputs = &.{"Y"}, .source = src, .header = wg.HEADER, .tg_bytes = tg, .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 17 };
+}
+const gqmm_launches = [3]metal.Launch{
+    gqmmLaunch("msv_w8a8_gqmm_store", wg.GEMM_BODY ++ wg.EPI_STORE, 2 * 128 * 80 + 2 * 128 * 4),
+    gqmmLaunch("msv_w8a8_gqmm_coop_store", wg.GEMM_COOP ++ wg.EPI_COOP_STORE, 2 * 64 * 128 + (64 + 128) * 18 * 4),
+    gqmmLaunch("msv_w8a8_gqmm_coop_store_p2", "#define W8A8_COOP_PLANT 2\n" ++ wg.GEMM_COOP ++ wg.EPI_COOP_STORE, 2 * 64 * 128 + (64 + 128) * 18 * 4),
+};
+/// Picks a token: a row-mapped call's pairs are 8 a token (Inkling 2 Mini's top-k).
+const gqmm_topk = 8;
+
+/// `w8a8_grouped.gemm` / `gemmCoop`: int8 rows `XQ` (f32 scales `XS` a row and group of `fg`) against an int8 bank
+/// over the tile scan's tiles of the sorted pairs. Row-mapped (MAP 1, a gate_up): rows are tokens, `gqmm_topk` pairs
+/// each through `RMAP`; in place (MAP 0, a down): rows are the pairs. n = N, k = K; the bank holds `ne` experts.
+/// The group sums are exact int32; their f32 sum over the K / fg groups is the only accumulation.
+const Gqmm = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch,
+    form: GqmmForm,
+    mapped: bool,
+    fg: usize,
+    ne: usize = 8,
+    /// The control: the reference drops the last scale group.
+    planted: bool = false,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    ids: []f64 = &.{},
+    rmap: []f64 = &.{},
+    xq: []i8 = &.{},
+    wq: []i8 = &.{},
+    xs: []f64 = &.{},
+    ws: []f64 = &.{},
+    max_tiles: usize = 0,
+    args: [8]mlx.mlx_array = undefined,
+
+    fn init(a: std.mem.Allocator, form: GqmmForm, mapped: bool, fg: usize, planted: bool) Gqmm {
+        return .{ .rig = metal.Rig.init(a), .launch = &gqmm_launches[@backingInt(form)], .form = form, .mapped = mapped, .fg = fg, .planted = planted, .arena = .init(a) };
+    }
+
+    pub fn deinit(self: *Gqmm) void {
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    fn pairsOf(self: *const Gqmm, shape: Shape) usize {
+        return if (self.mapped) gqmm_topk * shape.rows else shape.rows;
+    }
+
+    /// The wrapper's checks: the bank's shapes (`takes`), and a gathered cooperative call in groups of 128 only.
+    pub fn geometry(self: *const Gqmm, shape: Shape) ?metal.Geometry {
+        if (shape.rows == 0 or !wg.takes(@intCast(shape.k), @intCast(shape.n), @intCast(self.fg))) return null;
+        if (self.form != .grouped and self.mapped and self.fg != 128) return null;
+        const mt = moe_kc.naxMaxTiles(self.pairsOf(shape), self.ne, @intCast(wg.tile_m));
+        var g = metal.Geometry{ .grid = wg.grid(@intCast(shape.n), @intCast(mt)), .tg = wg.threads };
+        g.out(&.{ @intCast(self.pairsOf(shape)), 1, @intCast(shape.n) }, .bfloat16);
+        g.dtype("T", .bfloat16);
+        g.int("K", shape.k);
+        g.int("N", shape.n);
+        g.int("FG", self.fg);
+        g.int("MAP", @intFromBool(self.mapped));
+        return g;
+    }
+
+    pub fn prepare(self: *Gqmm, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        if (!w8.nax()) return error.NaxOnly;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const k = shape.k;
+        const n = shape.n;
+        const kg = k / self.fg;
+        const xr = shape.rows;
+        const m = self.pairsOf(shape);
+        self.ids = try a.alloc(f64, m);
+        moe_kc.raggedIds(self.ids, self.ne);
+        self.rmap = try a.alloc(f64, m);
+        for (self.rmap, 0..) |*v, i| v.* = @floatFromInt(if (self.mapped) (i * 73 + 11) % xr else i);
+        self.xq = try a.alloc(i8, xr * k);
+        self.wq = try a.alloc(i8, self.ne * n * k);
+        self.xs = try a.alloc(f64, xr * kg);
+        self.ws = try a.alloc(f64, self.ne * n * kg);
+        if (fill == .stress) {
+            // Gate 4: row r is +A on the first half of K and -A on the second, times (-1)^r; each bank row's second
+            // half is its first (codes 1 to 127) rotated by one. Every output is exactly 0 while its group sums pass
+            // fp16's range and bf16's integers; A (odd, at most 2^22 / (127 (K / 2 + 1))) keeps every partial under 2^23.
+            const top = @as(f64, 0x1p22) / (127.0 * @as(f64, @floatFromInt(k / 2 + 1)));
+            const v = @max(1, @min(127, @floor(top)));
+            const amp: i8 = @intFromFloat(if (@mod(v, 2) == 0) v - 1 else v);
+            for (0..xr) |r| for (0..k) |c| {
+                const pos = (r % 2 == 0) == (c < k / 2);
+                self.xq[r * k + c] = if (pos) amp else -amp;
+            };
+            const half = k / 2;
+            for (0..self.ne * n) |row| {
+                const w = self.wq[row * k ..][0..k];
+                for (w[0..half]) |*c| c.* = @intCast(rng.intRangeAtMost(i32, 1, 127));
+                for (0..half) |i| w[half + i] = w[(i + 1) % half];
+            }
+            @memset(self.xs, 1);
+            @memset(self.ws, 1);
+        } else {
+            for (self.xq) |*c| c.* = @intCast(rng.intRangeAtMost(i32, -127, 127));
+            for (self.wq) |*c| c.* = @intCast(rng.intRangeAtMost(i32, -127, 127));
+            host.uniformInto(rng, self.xs, 0.5e-3, 1.5e-3, .float32);
+            host.uniformInto(rng, self.ws, 0.5e-2, 1.5e-2, .float32);
+            if (fill == .nonfinite) {
+                // A row's first group NaN and the next row's +Inf; two columns of expert 0 -Inf and NaN.
+                self.xs[0] = std.math.nan(f64);
+                if (xr > 1) self.xs[kg] = std.math.inf(f64);
+                self.ws[2 * kg] = -std.math.inf(f64);
+                self.ws[3 * kg + kg - 1] = std.math.nan(f64);
+            }
+        }
+        self.max_tiles = moe_kc.naxMaxTiles(m, self.ne, @intCast(wg.tile_m));
+        const tiles = try a.alloc(u32, 4 * self.max_tiles);
+        const tc = moe_kc.hostTiles(self.ids, self.ne, @intCast(wg.tile_m), self.max_tiles, tiles);
+        const tf = try a.alloc(f64, tiles.len);
+        for (tf, tiles) |*o, t| o.* = @floatFromInt(t);
+        const rig = &self.rig;
+        rig.reset();
+        // TCOUNT also binds RMAP in place and AUX, which the kernel never reads (the wrapper's binding).
+        const count_ = try rig.input(.uint32, &.{1}, &.{@floatFromInt(tc)});
+        self.args = .{
+            try rig.inputRaw(.int8, &.{ @intCast(xr), @intCast(k) }, std.mem.sliceAsBytes(self.xq)),
+            try rig.input(.float32, &.{ @intCast(xr), @intCast(kg) }, self.xs),
+            try rig.inputRaw(.int8, &.{ @intCast(self.ne), @intCast(n), @intCast(k) }, std.mem.sliceAsBytes(self.wq)),
+            try rig.input(.float32, &.{ @intCast(self.ne), @intCast(n), @intCast(kg) }, self.ws),
+            try rig.input(.uint32, &.{@intCast(tf.len)}, tf),
+            count_,
+            if (self.mapped) try rig.input(.uint32, &.{@intCast(m)}, self.rmap) else count_,
+            count_,
+        };
+        return true;
+    }
+
+    pub fn run(self: *Gqmm) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const Gqmm) usize {
+        return self.pairsOf(self.shape) * self.shape.n;
+    }
+
+    /// Output (pair r, column j): its terms a group, C_g x xs x ws, summed in float64 (with the allowance of a
+    /// rounded scale product and a K / fg deep fp32 chain) or in `acc` and `order` (gate 4).
+    fn outputs(self: *const Gqmm, want: []f64, mag: ?[]f64, acc: ?spec.Accum, order: spec.Order) !void {
+        const k = self.shape.k;
+        const n = self.shape.n;
+        const fg = self.fg;
+        const kg = k / fg;
+        const terms = try self.rig.a.alloc(f64, kg);
+        defer self.rig.a.free(terms);
+        for (0..self.pairsOf(self.shape)) |r| {
+            const e: usize = @intFromFloat(self.ids[r]);
+            const xr: usize = @intFromFloat(self.rmap[r]);
+            const x = self.xq[xr * k ..][0..k];
+            for (0..n) |j| {
+                const row = e * n + j;
+                const w = self.wq[row * k ..][0..k];
+                for (terms, 0..) |*t, g| {
+                    const c: f64 = @floatFromInt(groupDot(x[g * fg ..][0..fg], w[g * fg ..][0..fg]));
+                    const p = self.xs[xr * kg + g] * self.ws[row * kg + g];
+                    t.* = c * (if (acc != null) spec.roundTo(.f32, p) else p);
+                }
+                const i = r * n + j;
+                want[i] = if (acc) |ac| spec.sumIn(ac, order, terms) else host.sum(if (self.planted) terms[0 .. kg - 1] else terms);
+                if (mag) |mg| mg[i] = host.allowance(spec.gamma(@floatFromInt(kg + 1), host.U) * host.sumAbs(terms));
+            }
+        }
+    }
+
+    pub fn reference(self: *Gqmm, want: []f64, mag: []f64) !void {
+        try self.outputs(want, mag, null, .sequential);
+    }
+
+    pub fn simulate(self: *Gqmm, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+        try self.outputs(out, null, acc, order);
+    }
+
+    /// The shipped wrapper on the rig's inputs, its tiles the rig's: `gemm`, or `gemmCoop` (`coop`).
+    fn shipped(self: *Gqmm, coop: bool) ![]const u8 {
+        const tiles: gnax.Tiles = .{ .tiles = self.args[4], .count = self.args[5], .max_tiles = @intCast(self.max_tiles) };
+        const bank: wg.Bank = .{ .q = self.args[2], .s = self.args[3] };
+        const rmap: ?mlx.mlx_array = if (self.mapped) self.args[6] else null;
+        const pairs_c: c_int = @intCast(self.pairsOf(self.shape));
+        const fg_c: c_int = @intCast(self.fg);
+        const y = if (coop)
+            try wg.gemmCoop(self.args[0], self.args[1], bank, tiles, rmap, pairs_c, fg_c, .bfloat16, self.rig.stream())
+        else
+            try wg.gemm(self.args[0], self.args[1], bank, tiles, rmap, pairs_c, fg_c, .bfloat16, self.rig.stream());
+        defer _ = mlx.mlx_array_free(y);
+        return self.rig.bytesOf(&.{y});
+    }
+
+    /// The cooperative forms replace the grouped GEMM bit for bit: its wrapper's bytes on the same inputs.
+    pub fn replaced(self: *Gqmm) ![]const u8 {
+        return self.shipped(false);
+    }
+
+    fn wrapper(self: *Gqmm) ![]const u8 {
+        return self.shipped(self.form != .grouped);
+    }
+};
+
+/// The exact int32 sum of a group's code products (its length a multiple of 32).
+fn groupDot(x: []const i8, w: []const i8) i64 {
+    const V = @Vector(32, i32);
+    var s: V = @splat(0);
+    var i: usize = 0;
+    while (i < x.len) : (i += 32) {
+        const xv: V = @intCast(@as(@Vector(32, i8), x[i..][0..32].*));
+        const wv: V = @intCast(@as(@Vector(32, i8), w[i..][0..32].*));
+        s += xv * wv;
+    }
+    return @reduce(.Add, s);
+}
+
+fn gqmmSpec(comptime name: []const u8, fg: usize, served: []const Shape, replaces: ?[]const u8) spec.Spec {
+    return .{
+        .name = name,
+        // f32 sums over the K / fg groups (each an exact int32 sum times a rounded scale product); the reference
+        // carries that allowance in its mag (`host.allowance`), then the bf16 store.
+        .accum = .f32,
+        .depth = host.depthOne,
+        .out = .bf16,
+        .replaces = replaces,
+        // 64-row expert tiles; 128-column tiles; K in whole scale groups.
+        .tiles = .{ .{ .size = 64 }, .{ .size = 128, .step = 128, .min = 128 }, .{ .size = fg, .step = fg, .min = fg } },
+        .served = served,
+        .nax = true,
+    };
+}
+
+/// Inkling 2 Mini's expert GEMMs: gate_up (K 2304, N 2 x 1152, groups of 128) over 8 tokens' 64 picks through the row
+/// map, and down (K 1152, N 2304, groups of 64) over 64 sorted pairs in place, on 8 experts.
+const gqmm_up_served = [_]Shape{.{ .rows = 8, .n = 2304, .k = 2304 }};
+const gqmm_down_served = [_]Shape{.{ .rows = 64, .n = 2304, .k = 1152 }};
+const gqmm_coop_replaces = "w8a8_grouped.gemm (msv_w8a8_gqmm_store)";
+
 const scale_drops_nan: spec.Known = .{ .gate = .nonfinite, .finding = "the absmax runs through metal::max, which returns the other operand for a NaN: a block or row holding a NaN gets a finite scale (and an undefined code) where float64 gives NaN" };
 const attn_drops_nan: spec.Known = .{ .gate = .nonfinite, .finding = "the channel max enters through metal::max(vm, 1e-20), which returns 1e-20 for a NaN: a NaN channel max gives finite outputs where float64 gives NaN" };
 
@@ -1138,6 +1391,12 @@ pub fn register(set: *kc.Set) !void {
     try set.add(Gemm, .init(a, false), gemmSpec("w8a8 gemm bf16 (NAX; BM 128)", false, &.{ .{ .rows = 129, .n = 256, .k = 3072 }, .{ .rows = 300, .n = 320, .k = 512 } }), null);
     try set.add(Gemm, .init(a, false), gemmSpec("w8a8 gemm bf16 (NAX; BM 64 past 8192 rows)", false, &.{.{ .rows = 8200, .n = 128, .k = 256 }}), null);
     try set.add(Gemm, .init(a, true), gemmSpec("w8a8 gemm + swiglu bf16 (NAX; BM 128)", true, &.{ .{ .rows = 129, .n = 256, .k = 3072 }, .{ .rows = 300, .n = 320, .k = 512 } }), null);
+    try set.add(Gqmm, .init(a, .grouped, true, 128, false), gqmmSpec("w8a8_gqmm bf16 (NAX; gate_up: row-mapped, groups of 128)", 128, &gqmm_up_served, null), null);
+    try set.add(Gqmm, .init(a, .grouped, false, 64, false), gqmmSpec("w8a8_gqmm bf16 (NAX; down: in place, groups of 64)", 64, &gqmm_down_served, null), null);
+    try set.add(Gqmm, .init(a, .coop, true, 128, false), gqmmSpec("w8a8_gqmm_coop bf16 (NAX; gate_up: row-mapped, groups of 128)", 128, &gqmm_up_served, gqmm_coop_replaces), null);
+    try set.add(Gqmm, .init(a, .coop, false, 64, false), gqmmSpec("w8a8_gqmm_coop bf16 (NAX; down: in place, groups of 64)", 64, &gqmm_down_served, gqmm_coop_replaces), null);
+    try set.add(Gqmm, .init(a, .grouped, false, 64, true), gqmmSpec("control w8a8_gqmm bf16 against a reference dropping its last scale group (NAX)", 64, &gqmm_down_served, null), .shapes);
+    try set.add(Gqmm, .init(a, .coop_read, false, 64, false), gqmmSpec("control w8a8_gqmm_coop bf16 reading an element MPP does not hold (NAX)", 64, &gqmm_down_served, gqmm_coop_replaces), .shapes);
 }
 
 // ── tests ──
@@ -1149,6 +1408,7 @@ test "kernel contract dit: each declared launch is the shipped wrapper's, byte f
     defer set.deinit();
     try register(&set);
     for (set.kernels.items) |k| {
+        if (k.control != null) continue;
         const name = k.spec.name;
         if (std.mem.startsWith(u8, name, "int8_attn_vprep")) continue; // drifted through the attention's guard
         const nax_only = std.mem.indexOf(u8, name, "NAX") != null;
@@ -1162,6 +1422,8 @@ test "kernel contract dit: each declared launch is the shipped wrapper's, byte f
             try drift(Rq, a, k.ctx, shape)
         else if (std.mem.startsWith(u8, name, "w8a8 gemm"))
             try drift(Gemm, a, k.ctx, shape)
+        else if (std.mem.startsWith(u8, name, "w8a8_gqmm"))
+            try drift(Gqmm, a, k.ctx, shape)
         else blk: {
             const t: *Attn = @ptrCast(@alignCast(k.ctx));
             try std.testing.expect(try t.prepare(shape, .random, 7));

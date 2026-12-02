@@ -2161,7 +2161,7 @@ const nax_launches = [3]metal.Launch{
 
 /// Sorted ragged expert runs over `ne` experts: one in sixteen empty, one in eight four times the mean, the
 /// remainder on the last.
-fn raggedIds(ids: []f64, ne: usize) void {
+pub fn raggedIds(ids: []f64, ne: usize) void {
     const weight = struct {
         fn of(e: usize) usize {
             return if (e % 16 == 5) 0 else if (e % 8 == 0) 4 else 1;
@@ -2179,7 +2179,7 @@ fn raggedIds(ids: []f64, ne: usize) void {
 
 /// The tile scan on the host: per expert in order its run cut into tiles of at most `bm` rows
 /// (start, expert, rows, 0); the count capped at `max_tiles`.
-fn hostTiles(ids: []const f64, ne: usize, bm: usize, max_tiles: usize, tiles: []u32) u32 {
+pub fn hostTiles(ids: []const f64, ne: usize, bm: usize, max_tiles: usize, tiles: []u32) u32 {
     @memset(tiles, 0);
     var t: usize = 0;
     for (0..ne) |e| {
@@ -2201,7 +2201,7 @@ fn hostTiles(ids: []const f64, ne: usize, bm: usize, max_tiles: usize, tiles: []
     return @intCast(@min(t, max_tiles));
 }
 
-fn naxMaxTiles(rows: usize, ne: usize, bm: usize) usize {
+pub fn naxMaxTiles(rows: usize, ne: usize, bm: usize) usize {
     return (rows + bm - 1) / bm + @min(ne, rows);
 }
 

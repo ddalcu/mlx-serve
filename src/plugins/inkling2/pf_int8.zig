@@ -320,7 +320,7 @@ pub fn gatedRows(g: *Graph, ld: kernels.Load, L: *const Layer, att: Array, gate:
 
 /// `quantized(gated(att, gate))` in one launch (`gated_rq.metal`), rows of `k`; `g` owns it. Null where the
 /// threadgroup is refused.
-fn gatedAct(g: *Graph, att: Array, gate: Array, k: c_int) !?w8a8.Act {
+pub fn gatedAct(g: *Graph, att: Array, gate: Array, k: c_int) !?w8a8.Act {
     const m: c_int = @intCast(mlx.mlx_array_size(att) / @as(usize, @intCast(k)));
     const dt = ops.dtype(att);
     const o = kernels.launchGrid(g, &gated_kernel, &.{ att, gate, try signs(g, k, dt) }, 2, .{

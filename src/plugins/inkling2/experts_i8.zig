@@ -150,7 +150,7 @@ pub fn run(g: *Graph, L: *const Layer, cfg: *const Config, xq: Array, xs: Array,
 }
 
 /// `run` on the GEMMs `ks` (gate_up, down): { the gate_up's int8 act, its scales, the down's rows }.
-fn runOn(g: *Graph, L: *const Layer, cfg: *const Config, xq: Array, xs: Array, token: Array, sel: Array, caps: Array, dt: Dtype, ks: [2]*Kernel) ![3]Array {
+pub fn runOn(g: *Graph, L: *const Layer, cfg: *const Config, xq: Array, xs: Array, token: Array, sel: Array, caps: Array, dt: Dtype, ks: [2]*Kernel) ![3]Array {
     const hidden: c_int = @intCast(cfg.hidden_size);
     const inter: c_int = @intCast(cfg.moe_intermediate_size);
     const n = ops.shape(sel)[0];
