@@ -1,7 +1,8 @@
 //! Amazon Ergo FFNs: 2-matrix ReLU^2 dense MLP (`down(relu(up(x))^2)`, layer 0) and MoE (layers 1..63) with FP32
 //! `sigmoid_topk` routing (`scores + router_bias` selection, unbiased sum-normalized scaled weights), 2-matrix ReLU^2
-//! MXFP4/dense routed experts, per-expert FP32 output RMSNorm (`expert_output_norm.scale[e]`), and a ReLU^2 shared
-//! expert with FP32 output RMSNorm (`shared_expert_output_norm.scale`).
+//! MXFP4 routed experts, per-expert FP32 output RMSNorm (`expert_output_norm.scale[e]`), and a ReLU^2 shared expert
+//! with FP32 output RMSNorm (`shared_expert_output_norm.scale`).
+//! copied_from: sdk/bases/blocks/moe.zig (`sorted`, `route` sigmoid arm, `expertMm`).
 
 const mlx = @import("../../mlx/ffi.zig");
 const ops = @import("../../mlx/ops.zig");
@@ -55,14 +56,14 @@ pub const Moe = struct {
         router_bias: Array,
         up: Bank,
         down: Bank,
-        /// FP32 `[experts, hidden]` per-expert output RMSNorm scale; null when `moe_expert_output_rms_norm == false`.
-        expert_output_norm: Array = .{},
+        /// FP32 `[experts, hidden]` per-expert output RMSNorm scale.
+        expert_output_norm: Array,
         /// Shared FP32 `[hidden]` ones vector for unit RMSNorm before multiplying `expert_output_norm[e]`.
         ones_h: Array,
-        shared_up: Linear = .{},
-        shared_down: Linear = .{},
-        /// FP32 `[hidden]` shared expert output RMSNorm scale; null when disabled.
-        shared_norm: Array = .{},
+        shared_up: Linear,
+        shared_down: Linear,
+        /// FP32 `[hidden]` shared expert output RMSNorm scale.
+        shared_norm: Array,
         top_k: c_int,
         experts: c_int,
         inter: c_int,
@@ -96,9 +97,8 @@ pub const Moe = struct {
             const up3 = try expertMm(g, x1, &w.up, none, flat, false);
             const act = try relu2(g, try g.reshape(up3, &.{ K, w.inter }));
             const down3 = try expertMm(g, try g.expandDims(act, -2), &w.down, none, flat, false);
-            var down = try g.reshape(down3, &.{ K, H });
-            if (w.expert_output_norm.ctx != null)
-                down = try applyExpertNorm(g, down, w.ones_h, w.expert_output_norm, flat, c.shared.eps, dt);
+            const down_raw = try g.reshape(down3, &.{ K, H });
+            const down = try applyExpertNorm(g, down_raw, w.ones_h, w.expert_output_norm, flat, c.shared.eps, dt);
             break :blk try g.reshape(down, &.{ B, S, K, H });
         } else blk: {
             var inv: Array = undefined;
@@ -126,9 +126,8 @@ pub const Moe = struct {
             const up3 = try expertMm(g, x_rep, &w.up, none, sorted_inds, true);
             const act = try relu2(g, try g.reshape(up3, &.{ total, w.inter }));
             const down3 = try expertMm(g, try g.expandDims(act, -2), &w.down, none, sorted_inds, true);
-            var down = try g.reshape(down3, &.{ total, H });
-            if (w.expert_output_norm.ctx != null)
-                down = try applyExpertNorm(g, down, w.ones_h, w.expert_output_norm, sorted_inds, c.shared.eps, dt);
+            const down_raw = try g.reshape(down3, &.{ total, H });
+            const down = try applyExpertNorm(g, down_raw, w.ones_h, w.expert_output_norm, sorted_inds, c.shared.eps, dt);
             const unsorted = try g.take(down, inv, 0);
             break :blk try g.reshape(unsorted, &.{ B, S, K, H });
         };
@@ -137,13 +136,10 @@ pub const Moe = struct {
         const w_f32 = try g.expandDims(try g.astype(scores, .float32), -1);
         const routed_sum = try g.astype(try g.sum(try g.mul(try g.astype(experts_out, .float32), w_f32), -2, false), dt);
 
-        if (w.shared_up.w.ctx == null) return parent.keep(routed_sum);
-
         const sh_up = try w.shared_up.forward(g, x);
         const sh_act = try relu2(g, sh_up);
-        var sh_down = try w.shared_down.forward(g, sh_act);
-        if (w.shared_norm.ctx != null)
-            sh_down = try g.astype(try g.rmsNorm(try g.astype(sh_down, .float32), w.shared_norm, c.shared.eps), dt);
+        const sh_raw = try w.shared_down.forward(g, sh_act);
+        const sh_down = try g.astype(try g.rmsNorm(try g.astype(sh_raw, .float32), w.shared_norm, c.shared.eps), dt);
         return parent.keep(try g.add(routed_sum, sh_down));
     }
 };

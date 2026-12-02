@@ -8,6 +8,9 @@ const std = @import("std");
 const plugin = @import("plugin.zig");
 const abi = @import("../../abi/plugin.zig");
 const mlx = @import("../../mlx/ffi.zig");
+const ops = @import("../../mlx/ops.zig");
+const bases = @import("../../sdk/bases/bases.zig");
+const block = @import("../../sdk/bases/block.zig");
 const conformance = @import("../../sdk/testing/conformance.zig");
 const test_cache = @import("../../sdk/testing/cache_ops.zig");
 const fixture = @import("../../sdk/testing/fixture.zig");
@@ -520,6 +523,43 @@ fn runFourLayerParity(gpu: bool, global_scale: ?f32) !void {
 
 // ── tests ──
 
+test "ergo proof: ErgoHead accumulates in FP32 and rounds input to weight dtype" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = ops.Graph.init(testing.allocator, s);
+    defer g.deinit();
+    var shared = bases.Shared.init(EPS, EPS);
+    defer shared.deinit();
+    var ctx: block.Ctx = .{ .g = &g, .mode = .decode, .rows = 1, .positions = &.{0}, .shared = &shared };
+
+    // Exact BF16 inputs and weights whose true FP32 dot products are 128.125 and 128.25:
+    // near 128.0, 1 BF16 ULP is 1.0, so a BF16-accumulating or BF16-output head collapses both to 128.0.
+    const x_vals = [_]f32{ 1024.0, 1024.0, 128.0, 1.0 };
+    const w_vals = [_]f32{
+        1.0, -1.0, 1.0, 0.125,
+        1.0, -1.0, 1.0, 0.25,
+    };
+    const x_bf16 = try g.astype(try g.fromSlice(f32, &x_vals, &.{ 1, 1, 4 }), .bfloat16);
+    const w_bf16 = try g.astype(try g.fromSlice(f32, &w_vals, &.{ 2, 4 }), .bfloat16);
+    const head: plugin.ErgoHead.Weights = .{ .w = w_bf16 };
+
+    const logits = try plugin.ErgoHead.forward(&head, &ctx, x_bf16);
+    try testing.expectEqual(ops.Dtype.float32, ops.dtype(logits));
+    const got = try parity.evalToF32(testing.allocator, logits, 2, s);
+    defer testing.allocator.free(got);
+    try testing.expectApproxEqAbs(@as(f32, 128.125), got[0], 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 128.25), got[1], 1e-4);
+    try testing.expect(got[1] > got[0]);
+
+    // cast_input_to_weight_dtype=True: an FP32 input perturbation smaller than 0.5 BF16 ULP rounds away.
+    const x_f32_pert = [_]f32{ 1024.0, 1024.0, 128.0, 1.0 + 1e-4 };
+    const x_f32 = try g.fromSlice(f32, &x_f32_pert, &.{ 1, 1, 4 });
+    const logits_pert = try plugin.ErgoHead.forward(&head, &ctx, x_f32);
+    const got_pert = try parity.evalToF32(testing.allocator, logits_pert, 2, s);
+    defer testing.allocator.free(got_pert);
+    try testing.expectEqualSlices(f32, got, got_pert);
+}
+
 test "ergo proof: sphericalGates preserves b^2 + r^2 == 1 without cancellation across extreme scales" {
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
@@ -621,7 +661,7 @@ test "ergo proof: global NoPE ignores earlier token order and sees past the wind
         defer a.free(lb);
         try testing.expect(parity.maxAbsDiff(la, lb) > 1e-3);
 
-        // Prefill 6 tokens + decode token 6: token 0 is outside window=4 for positions >= 4.
+        // 7-token prefill: token 0 is outside window=4 for position 6 (attending {3, 4, 5, 6}).
         const long_a = [_]u32{ 5, 19, 31, 7, 13, 27, 41 };
         const long_b = [_]u32{ 44, 19, 31, 7, 13, 27, 41 };
         var c3 = try test_cache.TestCache.init(a, 1);

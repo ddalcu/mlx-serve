@@ -1,6 +1,6 @@
 //! Amazon Ergo (`ergo`, ErgoForCausalLM): FP32 residual stream with sandwich norms + spherical gated updates, 3:1
 //! sliding-window interleaved-RoPE / global-NoPE GQA with per-head FP32 Q/K RMSNorm, dense ReLU^2 layer 0, and
-//! MXFP4/dense ReLU^2 MoE layers 1..N-1 with FP32 `sigmoid_topk` routing, per-expert output RMSNorm and a shared
+//! MXFP4 ReLU^2 MoE layers 1..N-1 with FP32 `sigmoid_topk` routing, per-expert output RMSNorm and a shared
 //! ReLU^2 expert.
 
 const std = @import("std");
@@ -36,11 +36,15 @@ pub const ErgoHead = struct {
     pub const supports_batched_rows = false;
     pub const Weights = Linear;
 
+    /// `ErgoLinearWithFP32Output(cast_input_to_weight_dtype=True)`: round input to weight dtype (BF16),
+    /// then cast both input and `output.weight` to FP32 for true FP32 matmul accumulation.
     pub fn forward(w: *const Weights, c: *block.Ctx, x: Array) !Array {
         var t = c.g.scope();
         defer t.deinit();
-        const y = try b.head.project(&t, w, x);
-        return c.g.keep(try t.astype(y, .float32));
+        const x_w = try t.astype(x, ops.dtype(w.w));
+        const x32 = try t.astype(x_w, .float32);
+        const w32 = try t.astype(w.w, .float32);
+        return c.g.keep(try t.matmul(x32, try t.transpose(w32, &.{ 1, 0 })));
     }
 };
 
@@ -194,13 +198,6 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
     };
 }
 
-fn probeRootPrefix(ctx: *const abi.LoadCtx) ![]const u8 {
-    const src = ctx.weights orelse return error.NoWeightSource;
-    if (src.tensor("tok_embeddings.weight").ctx != null) return "";
-    if (src.tensor("model.tok_embeddings.weight").ctx != null) return "model";
-    return error.MissingWeight;
-}
-
 /// Loads a tensor as FP32, avoiding a copy when the checkpoint already stores F32.
 fn loadF32(r: *reader.Reader, o: *reader.Owned, full: []const u8) !Array {
     const raw = try r.need(full);
@@ -241,130 +238,83 @@ fn loadSpherical(r: *reader.Reader, o: *reader.Owned, full: []const u8) ![2]Arra
     return pair;
 }
 
-/// Loads `gate_kernel` (`BF16 [H, E]`, already `[in, out]`) as FP32 `[H, E]` for FP32 router matmul.
-/// Also accepts `gate_kernel.weight` (`[E, H]`), transposing to `[H, E]`.
-fn loadRouter(r: *reader.Reader, o: *reader.Owned, base: []const u8, hidden: u32, experts: u32) !Array {
-    var nb: [256]u8 = undefined;
-    const raw_direct = r.has(base);
-    const full = if (raw_direct) base else try std.fmt.bufPrint(&nb, "{s}.weight", .{base});
+/// Loads `gate_kernel` (`BF16 [H, E]`, stored `[in, out]`) as FP32 `[H, E]` for FP32 router matmul.
+fn loadRouter(r: *reader.Reader, o: *reader.Owned, full: []const u8, hidden: u32, experts: u32) !Array {
     const raw = try r.need(full);
     defer _ = mlx.mlx_array_free(raw);
     const sh = ops.shape(raw);
-    if (sh.len != 2) return error.InvalidRouterShape;
+    if (sh.len != 2 or sh[0] != @as(c_int, @intCast(hidden)) or sh[1] != @as(c_int, @intCast(experts)))
+        return error.InvalidRouterShape;
     var g = Graph.init(gpa, r.s);
     defer g.deinit();
-    const oriented = if (raw_direct) blk: {
-        if (sh[0] != @as(c_int, @intCast(hidden)) or sh[1] != @as(c_int, @intCast(experts))) return error.InvalidRouterShape;
-        break :blk try g.astype(raw, .float32);
-    } else blk: {
-        if (sh[0] != @as(c_int, @intCast(experts)) or sh[1] != @as(c_int, @intCast(hidden))) return error.InvalidRouterShape;
-        break :blk try g.contiguous(try g.transpose(try g.astype(raw, .float32), &.{ 1, 0 }));
-    };
-    try ops.eval(oriented);
-    const owned = g.escape(oriented);
+    const f32_w = try g.astype(raw, .float32);
+    try ops.eval(f32_w);
+    const owned = g.escape(f32_w);
     errdefer _ = mlx.mlx_array_free(owned);
     try o.own(owned);
     return owned;
 }
 
-/// Loads a raw `[in, out]` parameter (`shared_up_proj`, `shared_down_proj`) directly for `x @ w`,
-/// or a `.weight`-suffixed `[out, in]` projection through `r.proj`.
-fn loadRawInOut(r: *reader.Reader, o: *reader.Owned, base: []const u8, in_dim: u32, out_dim: u32) !Linear {
-    if (r.has(base)) {
-        const w = try r.need(base);
-        var owned = false;
-        errdefer if (!owned) {
-            _ = mlx.mlx_array_free(w);
-        };
-        const sh = ops.shape(w);
-        if (sh.len != 2 or sh[0] != @as(c_int, @intCast(in_dim)) or sh[1] != @as(c_int, @intCast(out_dim)))
-            return error.InvalidSharedExpertShape;
-        try o.own(w);
-        owned = true;
-        return .{ .w = w };
-    }
-    const l = try r.proj(base, in_dim);
-    try o.linear(l);
-    return l;
+/// Loads a raw `[in, out]` parameter (`shared_up_proj`, `shared_down_proj`) directly for `x @ w`.
+fn loadRawInOut(r: *reader.Reader, o: *reader.Owned, full: []const u8, in_dim: u32, out_dim: u32) !Linear {
+    const w = try r.need(full);
+    var owned = false;
+    errdefer if (!owned) {
+        _ = mlx.mlx_array_free(w);
+    };
+    const sh = ops.shape(w);
+    if (sh.len != 2 or sh[0] != @as(c_int, @intCast(in_dim)) or sh[1] != @as(c_int, @intCast(out_dim)))
+        return error.InvalidSharedExpertShape;
+    try o.own(w);
+    owned = true;
+    return .{ .w = w };
 }
 
-/// Loads an Ergo MoE expert bank: raw OCP MXFP4 (`U8 [E, out, in/2]` reinterpreted as `U32 [E, out, in/8]` beside
-/// `U8 [E, out, in/32]` UE8M0 scales), or a `.weight`-suffixed bank through `r.proj`.
+/// Loads an Ergo MoE OCP MXFP4 expert bank: `U8 [E, out, in/2]` reinterpreted as `U32 [E, out, in/8]` beside
+/// `U8 [E, out, in/32]` UE8M0 scales.
 fn loadExpertBank(r: *reader.Reader, o: *reader.Owned, base: []const u8, in_dim: u32, experts: u32, out_dim: u32) !Bank {
     var nb: [256]u8 = undefined;
-    if (r.has(base)) {
-        const raw_w = try r.need(base);
-        defer _ = mlx.mlx_array_free(raw_w);
-        const raw_s = try r.need(try std.fmt.bufPrint(&nb, "{s}_scale", .{base}));
-        var s_owned = false;
-        errdefer if (!s_owned) {
-            _ = mlx.mlx_array_free(raw_s);
-        };
+    const raw_w = try r.need(base);
+    defer _ = mlx.mlx_array_free(raw_w);
+    const raw_s = try r.need(try std.fmt.bufPrint(&nb, "{s}_scale", .{base}));
+    var s_owned = false;
+    errdefer if (!s_owned) {
+        _ = mlx.mlx_array_free(raw_s);
+    };
 
-        const wsh = ops.shape(raw_w);
-        const ssh = ops.shape(raw_s);
-        if (wsh.len != 3 or ssh.len != 3) return error.InvalidExpertShape;
-        if (ops.dtype(raw_w) != .uint8 or ops.dtype(raw_s) != .uint8) return error.InvalidExpertDtype;
-        if (in_dim % 32 != 0) return error.InvalidExpertShape;
-        if (wsh[0] != @as(c_int, @intCast(experts)) or wsh[1] != @as(c_int, @intCast(out_dim)) or wsh[2] != @as(c_int, @intCast(in_dim / 2)))
-            return error.InvalidExpertShape;
-        if (ssh[0] != wsh[0] or ssh[1] != wsh[1] or ssh[2] != @as(c_int, @intCast(in_dim / 32)))
-            return error.InvalidExpertShape;
+    const wsh = ops.shape(raw_w);
+    const ssh = ops.shape(raw_s);
+    if (wsh.len != 3 or ssh.len != 3) return error.InvalidExpertShape;
+    if (ops.dtype(raw_w) != .uint8 or ops.dtype(raw_s) != .uint8) return error.InvalidExpertDtype;
+    if (in_dim % 32 != 0) return error.InvalidExpertShape;
+    if (wsh[0] != @as(c_int, @intCast(experts)) or wsh[1] != @as(c_int, @intCast(out_dim)) or wsh[2] != @as(c_int, @intCast(in_dim / 2)))
+        return error.InvalidExpertShape;
+    if (ssh[0] != wsh[0] or ssh[1] != wsh[1] or ssh[2] != @as(c_int, @intCast(in_dim / 32)))
+        return error.InvalidExpertShape;
 
-        var g = Graph.init(gpa, r.s);
-        defer g.deinit();
-        const w_u32 = try g.call(mlx.mlx_view, .{ try g.contiguous(raw_w), mlx.mlx_dtype.uint32 });
-        try ops.eval(w_u32);
-        const owned_w = g.escape(w_u32);
-        var w_owned = false;
-        errdefer if (!w_owned) {
-            _ = mlx.mlx_array_free(owned_w);
-        };
-        try o.own(owned_w);
-        w_owned = true;
-        try o.own(raw_s);
-        s_owned = true;
-        return .{
-            .w = owned_w,
-            .s = raw_s,
-            .qp = .{ .bits = 4, .group_size = 32, .mode = .mxfp4 },
-        };
-    }
-    const l = try r.proj(base, in_dim);
-    try o.linear(l);
+    var g = Graph.init(gpa, r.s);
+    defer g.deinit();
+    const w_u32 = try g.call(mlx.mlx_view, .{ try g.contiguous(raw_w), mlx.mlx_dtype.uint32 });
+    try ops.eval(w_u32);
+    const owned_w = g.escape(w_u32);
+    var w_owned = false;
+    errdefer if (!w_owned) {
+        _ = mlx.mlx_array_free(owned_w);
+    };
+    try o.own(owned_w);
+    w_owned = true;
+    try o.own(raw_s);
+    s_owned = true;
     return .{
-        .w = l.w,
-        .s = l.s,
-        .b = l.b,
-        .qp = if (l.s.ctx != null)
-            .{ .bits = l.bits, .group_size = l.group_size, .mode = l.mode }
-        else
-            .{ .bits = 0, .group_size = 32 },
+        .w = owned_w,
+        .s = raw_s,
+        .qp = .{ .bits = 4, .group_size = 32, .mode = .mxfp4 },
     };
-}
-
-fn loadHead(r: *reader.Reader, o: *reader.Owned, embed: Linear, hidden: u32, tied: bool) !Linear {
-    var nb: [160]u8 = undefined;
-    var kb: [176]u8 = undefined;
-    const candidates = [_][]const u8{
-        try r.name(&nb, "output", .{}),
-        "output",
-        "lm_head",
-    };
-    for (candidates) |base| {
-        if (!r.has(try std.fmt.bufPrint(&kb, "{s}.weight", .{base}))) continue;
-        const head = try r.table(base, hidden);
-        try o.linear(head);
-        return head;
-    }
-    if (!tied) return error.MissingWeight;
-    return embed;
 }
 
 fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     const c = config.of(ctx.parsed);
-    const prefix = try probeRootPrefix(ctx);
-    var r = try reader.Reader.open(ctx, c.block_json, prefix);
+    var r = try reader.Reader.open(ctx, c.block_json, "");
     defer r.close();
 
     const m = try gpa.create(Loaded);
@@ -394,42 +344,31 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     var nb: [256]u8 = undefined;
     for (m.layers, 0..) |*L, i| {
         const global = c.isGlobalLayer(i);
-        const wqkv = try r.proj(try r.name(&nb, "layers.{d}.attention.wqkv", .{i}), c.hidden_size);
+        const wqkv = try r.proj(try std.fmt.bufPrint(&nb, "layers.{d}.attention.wqkv", .{i}), c.hidden_size);
         try o.linear(wqkv);
-        const wo = try r.proj(try r.name(&nb, "layers.{d}.attention.wo", .{i}), c.num_attention_heads * c.head_dim);
+        const wo = try r.proj(try std.fmt.bufPrint(&nb, "layers.{d}.attention.wo", .{i}), c.num_attention_heads * c.head_dim);
         try o.linear(wo);
-        const q_norm = try loadF32(&r, o, try r.name(&nb, "layers.{d}.attention.q_norm.weight", .{i}));
-        const k_norm = try loadF32(&r, o, try r.name(&nb, "layers.{d}.attention.k_norm.weight", .{i}));
+        const q_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.attention.q_norm.weight", .{i}));
+        const k_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.attention.k_norm.weight", .{i}));
 
-        const attn_gates = try loadSpherical(&r, o, try r.name(&nb, "layers.{d}.post_attention_residual.scale", .{i}));
-        const ffn_gates = try loadSpherical(&r, o, try r.name(&nb, "layers.{d}.post_ffn_residual.scale", .{i}));
+        const attn_gates = try loadSpherical(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.post_attention_residual.scale", .{i}));
+        const ffn_gates = try loadSpherical(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.post_ffn_residual.scale", .{i}));
 
         const layer_mlp: Mlp = if (c.isDenseLayer(i)) blk: {
-            const up = try r.proj(try r.name(&nb, "layers.{d}.feed_forward.up", .{i}), c.hidden_size);
+            const up = try r.proj(try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.up", .{i}), c.hidden_size);
             try o.linear(up);
-            const down = try r.proj(try r.name(&nb, "layers.{d}.feed_forward.down", .{i}), c.first_dense_intermediate_size);
+            const down = try r.proj(try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down", .{i}), c.first_dense_intermediate_size);
             try o.linear(down);
             break :blk .{ .dense = .{ .up = up, .down = down } };
         } else blk: {
-            const router_w = try loadRouter(&r, o, try r.name(&nb, "layers.{d}.feed_forward.gate_kernel", .{i}), c.hidden_size, c.num_experts);
-            const router_bias = try loadF32(&r, o, try r.name(&nb, "layers.{d}.feed_forward.router_bias", .{i}));
-            const up_bank = try loadExpertBank(&r, o, try r.name(&nb, "layers.{d}.feed_forward.up_proj", .{i}), c.hidden_size, c.num_experts, c.moe_intermediate_size);
-            const down_bank = try loadExpertBank(&r, o, try r.name(&nb, "layers.{d}.feed_forward.down_proj", .{i}), c.moe_intermediate_size, c.num_experts, c.hidden_size);
-            const exp_norm: Array = if (c.moe_expert_output_rms_norm)
-                try loadF32(&r, o, try r.name(&nb, "layers.{d}.feed_forward.expert_output_norm.scale", .{i}))
-            else
-                .{};
-            var sh_up: Linear = .{};
-            var sh_down: Linear = .{};
-            var sh_norm: Array = .{};
-            if (c.shared_intermediate_size > 0) {
-                sh_up = try loadRawInOut(&r, o, try r.name(&nb, "layers.{d}.feed_forward.shared_up_proj", .{i}), c.hidden_size, c.shared_intermediate_size);
-                sh_down = try loadRawInOut(&r, o, try r.name(&nb, "layers.{d}.feed_forward.shared_down_proj", .{i}), c.shared_intermediate_size, c.hidden_size);
-                const sh_norm_name = try r.name(&nb, "layers.{d}.feed_forward.shared_expert_output_norm.scale", .{i});
-                if (c.moe_expert_output_rms_norm or r.has(sh_norm_name)) {
-                    sh_norm = try loadF32(&r, o, sh_norm_name);
-                }
-            }
+            const router_w = try loadRouter(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.gate_kernel", .{i}), c.hidden_size, c.num_experts);
+            const router_bias = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.router_bias", .{i}));
+            const up_bank = try loadExpertBank(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.up_proj", .{i}), c.hidden_size, c.num_experts, c.moe_intermediate_size);
+            const down_bank = try loadExpertBank(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down_proj", .{i}), c.moe_intermediate_size, c.num_experts, c.hidden_size);
+            const exp_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.expert_output_norm.scale", .{i}));
+            const sh_up = try loadRawInOut(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_up_proj", .{i}), c.hidden_size, c.shared_intermediate_size);
+            const sh_down = try loadRawInOut(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_down_proj", .{i}), c.shared_intermediate_size, c.hidden_size);
+            const sh_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_expert_output_norm.scale", .{i}));
             break :blk .{ .moe = .{
                 .router = router_w,
                 .router_bias = router_bias,
@@ -448,7 +387,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
         };
 
         L.* = .{
-            .attention_norm = try loadF32(&r, o, try r.name(&nb, "layers.{d}.attention_norm.weight", .{i})),
+            .attention_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.attention_norm.weight", .{i})),
             .attention = .{
                 .wqkv = wqkv,
                 .wo = wo,
@@ -464,21 +403,22 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
                 .window = if (global) 0 else c.local_attention_window,
                 .ring = if (global) 0 else ctx.parsed.cache.sliding_ring,
             },
-            .post_attention_norm = try loadF32(&r, o, try r.name(&nb, "layers.{d}.post_attention_norm.weight", .{i})),
+            .post_attention_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.post_attention_norm.weight", .{i})),
             .post_attention_b = attn_gates[0],
             .post_attention_r = attn_gates[1],
-            .ffn_norm = try loadF32(&r, o, try r.name(&nb, "layers.{d}.ffn_norm.weight", .{i})),
+            .ffn_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.ffn_norm.weight", .{i})),
             .mlp = layer_mlp,
-            .post_ffn_norm = try loadF32(&r, o, try r.name(&nb, "layers.{d}.post_ffn_norm.weight", .{i})),
+            .post_ffn_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.post_ffn_norm.weight", .{i})),
             .post_ffn_b = ffn_gates[0],
             .post_ffn_r = ffn_gates[1],
         };
     }
 
-    const embed = try r.table(try r.name(&nb, "tok_embeddings", .{}), c.hidden_size);
+    const embed = try r.table("tok_embeddings", c.hidden_size);
     try o.gather(embed);
-    const final_norm = try loadF32(&r, o, try r.name(&nb, "norm.weight", .{}));
-    const head = try loadHead(&r, o, embed, c.hidden_size, c.tie_word_embeddings);
+    const final_norm = try loadF32(&r, o, "norm.weight");
+    const head = try r.table("output", c.hidden_size);
+    try o.gather(head);
 
     m.base.weights = .{
         .embed = .{ .table = embed, .hidden = @intCast(c.hidden_size) },

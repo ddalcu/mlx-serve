@@ -1,6 +1,7 @@
 //! Amazon Ergo attention: fused `wqkv` split `[Q | K | V]`, per-head FP32 `q_norm`/`k_norm` (`eps=1e-12`) cast back
 //! to branch dtype, 3:1 hybrid SWA with interleaved GPT-J (`traditional=true`) FP32 RoPE vs global NoPE (with optional
 //! `global_attention_scale`), and dense `wo`. Serial only in M1.
+//! copied_from: sdk/bases/blocks/decoder_attention.zig (sliding view, band/decode masks, kvq, sdpa).
 
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
