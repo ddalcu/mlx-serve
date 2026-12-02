@@ -101,8 +101,8 @@ private let mediaModelTypePrefixes: [String] = ["flux2", "krea", "mage_flow", "q
 // asserts this agrees; the server's own discovery and dispatch read those plugins.
 private let mediaModelTypeExactValues: Set<String> = [
     "qwen3_tts", "dense", "AudioVideo", "acestep", "minimax_h3", "minimax_h3_image", "minimax_music3", "kokoro",
-    "mageflow", "laya", "kev", "stable_audio3", "clef", "d1", "yue2", "nemotron_diarization", "trellis2", "pixal3d",
-    "idol",
+    "mageflow", "laya", "kev", "stable_audio3", "clef", "d1", "yue2", "heartmula", "nemotron_diarization", "trellis2", "pixal3d",
+    "idol", "bailingmm_moe_v2_lite",
 ]
 
 /// `dense` is a generic `model_type`: the server's ming_tts claims it only beside `ditar_config` and
@@ -178,11 +178,12 @@ enum MediaModality: CaseIterable {
     init?(modelType: String) {
         if modelType.hasPrefix("flux2") || modelType.hasPrefix("krea")
             || modelType.hasPrefix("mage_flow") || modelType == "mageflow"
-            || modelType.hasPrefix("qwen_image") || modelType == "moss_image" || modelType == "minimax_h3_image" { self = .image; return }
+            || modelType.hasPrefix("qwen_image") || modelType == "moss_image" || modelType == "minimax_h3_image"
+            || modelType == "bailingmm_moe_v2_lite" { self = .image; return }
         if modelType.hasPrefix("hunyuan3d") || modelType == "trellis2" || modelType == "pixal3d" || modelType == "idol" { self = .mesh; return }
         switch modelType {
         case "qwen3_tts", "kokoro", "dense": self = .voice
-        case "acestep", "minimax_music3", "yue2": self = .music
+        case "acestep", "minimax_music3", "yue2", "heartmula": self = .music
         case "stable_audio3": self = .sound
         case "AudioVideo", "minimax_h3": self = .video
         default: return nil
@@ -519,10 +520,15 @@ struct HFModel: Identifiable, Codable {
         return String(s[r])
     }
 
-    /// Estimated on-disk / in-memory size in bytes.
-    /// Prefers safetensors parameter dtype math; falls back to tree API file sizes.
+    /// Estimated on-disk / in-memory size in bytes: the tree API's file sizes once fetched (exact), else
+    /// the safetensors dtype math.
     var estimatedSizeBytes: Int64 {
-        Self.estimateWeightBytes(parameters: safetensors?.parameters, id: id) ?? fallbackSizeBytes ?? 0
+        fallbackSizeBytes ?? Self.estimateWeightBytes(parameters: safetensors?.parameters, id: id) ?? 0
+    }
+
+    /// The dtype math priced packed weights from the width in the id: a guess until the tree arrives.
+    var sizeIsPricedFromName: Bool {
+        fallbackSizeBytes == nil && (safetensors?.parameters?.keys.contains { ["U32", "I32"].contains($0.uppercased()) } ?? false)
     }
 
     /// Weight bytes from HF's `safetensors.parameters` dtype histogram. HF
@@ -577,8 +583,8 @@ struct HFModel: Identifiable, Codable {
     /// and `LocalModel` so the Downloaded tab labels match the search rows.
     static func paramSizeLabel(forName name: String) -> String? {
         // Match patterns like "31b", "E2B", "82M", "1.2B", "0.6b" preceded by - or _
-        // Negative lookahead excludes "bit" (4bit, 8bit)
-        let pattern = #"(?:^|[-_])[Ee]?(\d+(?:\.\d+)?[BbMm])(?![Ii])"#
+        // Negative lookahead excludes "bit" (4bit, 8bit) and "bpw" (3.0bpw)
+        let pattern = #"(?:^|[-_])[Ee]?(\d+(?:\.\d+)?[BbMm])(?![IiPp])"#
         guard let regex = try? NSRegularExpression(pattern: pattern),
               let match = regex.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)),
               let range = Range(match.range(at: 1), in: name) else {

@@ -27,6 +27,7 @@ pub const Error = error{
     InfoHeader,
     ThreadingMismatch,
     CapsEntryMismatch,
+    ContextForMismatch,
     SubmitRefused,
     UnknownId,
     EventSize,
@@ -313,7 +314,7 @@ fn gatePoller(s: *Session) void {
 // ── the checks
 
 fn checkTable(engine: *const abi.Engine, fx: Fixture) !void {
-    if (engine.size < @sizeOf(abi.Engine) or engine.version != abi.version) return error.TableHeader;
+    if (engine.size < abi.Engine.min_size or engine.version != abi.version) return error.TableHeader;
     var v: abi.Verdict = .{};
     if (!engine.probe(abi.span(u8, fx.model_dir), abi.span(u8, fx.config_json), &v)) return error.Probe;
     var s: Session = undefined;
@@ -322,6 +323,12 @@ fn checkTable(engine: *const abi.Engine, fx: Fixture) !void {
     const i = s.info;
     if (i.size < @sizeOf(abi.Info) or i.name.len == 0 or i.context_window == 0 or i.max_concurrent == 0) return error.InfoHeader;
     if ((i.threading == .host_gpu_thread) != (engine.step != null)) return error.ThreadingMismatch;
+    // What an engine says it would open, before the open, is what it opened: the host advertises it unloaded.
+    if (engine.contextFor()) |ctx_for| {
+        const o = s.openArgs();
+        var would: u32 = 0;
+        if (ctx_for(&o, &would).code != .ok or would != i.context_window) return error.ContextForMismatch;
+    }
     const c = i.caps;
     const media = c.images or c.video or c.audio;
     if (c.embed != (engine.embed != null) or c.decide != (engine.decide != null) or

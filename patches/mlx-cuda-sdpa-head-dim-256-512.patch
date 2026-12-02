@@ -15,12 +15,11 @@ unfused fallback, which materializes the score matrix. This patch:
 
 Upstream PR pending (the user submits it); drop this file and its step in
 build-mlx-linux.sh once lib/mlx-src includes it.
-
 diff --git a/mlx/backend/cuda/scaled_dot_product_attention.cpp b/mlx/backend/cuda/scaled_dot_product_attention.cpp
-index 286d500..9e9c7f0 100644
+index 5dd2f9189..3cd58949b 100644
 --- a/mlx/backend/cuda/scaled_dot_product_attention.cpp
 +++ b/mlx/backend/cuda/scaled_dot_product_attention.cpp
-@@ -334,14 +334,24 @@ bool supports_sdpa_cudnn(
+@@ -385,6 +385,13 @@ bool supports_sdpa_cudnn(
      return false;
    }
  
@@ -34,6 +33,8 @@ index 286d500..9e9c7f0 100644
    // cuDNN does not support bottom right mask when T_q > T_kv.
    if (do_causal && (q.shape(2) > k.shape(2))) {
      return false;
+@@ -406,9 +413,12 @@ bool supports_sdpa_cudnn(
+     }
    }
  
 -  // D_qk and D_v must be a multiple of 8 with maximum value 128.
@@ -49,7 +50,7 @@ index 286d500..9e9c7f0 100644
    }
  
 diff --git a/mlx/backend/cuda/scaled_dot_product_attention.cu b/mlx/backend/cuda/scaled_dot_product_attention.cu
-index 6fafb0b..c645fc6 100644
+index c6996c95e..c645fc62b 100644
 --- a/mlx/backend/cuda/scaled_dot_product_attention.cu
 +++ b/mlx/backend/cuda/scaled_dot_product_attention.cu
 @@ -21,6 +21,24 @@ namespace cg = cooperative_groups;
@@ -183,22 +184,20 @@ index 6fafb0b..c645fc6 100644
    }
  }
  
-@@ -677,8 +697,8 @@ bool supports_sdpa_vector(
-   const int key_sequence_length = k.shape(2);
+@@ -678,7 +695,7 @@ bool supports_sdpa_vector(
  
    const bool sdpa_supported_head_dim = query_head_dim == value_head_dim &&
--      (query_head_dim == 64 || query_head_dim == 96 || query_head_dim == 128 ||
+       (query_head_dim == 64 || query_head_dim == 96 || query_head_dim == 128 ||
 -       query_head_dim == 256);
-+      (query_head_dim == 64 || query_head_dim == 96 || query_head_dim == 128 ||
 +       query_head_dim == 256 || query_head_dim == 512);
  
    const bool supported_vector_config =
        sdpa_supported_head_dim && query_sequence_length < 4;
 diff --git a/tests/cuda_tests.cpp b/tests/cuda_tests.cpp
-index 0000000..0000000 100644
+index 518e754cb..51744252d 100644
 --- a/tests/cuda_tests.cpp
 +++ b/tests/cuda_tests.cpp
-@@ -119,3 +119,54 @@ TEST_CASE("test eval after cuda error") {
+@@ -121,3 +121,54 @@ TEST_CASE("test eval after cuda error") {
    CHECK_NOTHROW(eval(a));
    CHECK(array_equal(a, ones({4})).item<bool>());
  }

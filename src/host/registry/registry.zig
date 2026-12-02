@@ -250,8 +250,9 @@ pub const LoadedModel = struct {
     /// Whether src/sdk/quant/gguf would claim this (unloaded) entry; answered
     /// once, on the first `/v1/models` render.
     mlx_gguf_claim: ?bool = null,
-    /// Trained GGUF context, independent of MLX architecture support; 0 when unavailable.
-    gguf_ctx_cap: ?u32 = null,
+    /// The served context (`served_context.zig`, its one writer): decided at load, kept across eviction so a reload
+    /// under the same key serves the same number.
+    served: @import("../../sdk/config/served_context.zig").ServedContext = .{},
     /// The engines whose probe accepts this pack (`model_row_facts.Engines` bits); answered once, like the claim.
     engines: ?u8 = null,
 
@@ -1088,6 +1089,15 @@ pub const ModelRegistry = struct {
     /// load — never evict ourselves). Returns null if no evictable entry
     /// exists. Caller holds `mutex`.
     pub fn pickLruEvictable(self: *ModelRegistry, exclude_id: []const u8, slot_only: bool) ?*LoadedModel {
+        return self.pickLru(exclude_id, if (slot_only) .slot else .any);
+    }
+
+    /// `pickLruEvictable` over media packs only (`media_plugin`). Caller holds `mutex`.
+    pub fn pickLruMedia(self: *ModelRegistry) ?*LoadedModel {
+        return self.pickLru("", .media);
+    }
+
+    fn pickLru(self: *ModelRegistry, exclude_id: []const u8, which: enum { any, slot, media }) ?*LoadedModel {
         var best: ?*LoadedModel = null;
         var best_used: i64 = std.math.maxInt(i64);
         var it = self.entries.valueIterator();
@@ -1096,7 +1106,11 @@ pub const ModelRegistry = struct {
             if (entry.state != .ready) continue;
             if (entry.refcount.load(.acquire) != 0) continue;
             if (std.mem.eql(u8, entry.id, exclude_id)) continue;
-            if (slot_only and !takesSlot(entry)) continue;
+            switch (which) {
+                .any => {},
+                .slot => if (!takesSlot(entry)) continue,
+                .media => if (entry.media_plugin == null) continue,
+            }
             if (mlx_engine.api().holds_pair(entry.path)) continue;
             if (entry.last_used_ns < best_used) {
                 best_used = entry.last_used_ns;
@@ -1943,28 +1957,22 @@ test "ModelRegistry: ensureLoaded + release refcount math" {
     try testing.expectEqual(@as(u32, 0), lm.refcount.load(.acquire));
 }
 
-test "unloadResident resets the prefill-chunk pin but never the context pin" {
-    // The chunk is pinned from LIVE memory (server.pinPrefillChunk), so a
-    // model loaded while a bigger one was resident pins narrow — and the pin
-    // is idempotent, so without this reset it stays narrow for the rest of
-    // the session even after the pressure is gone. Widening a RESIDENT
-    // model's pin would let a prefill run wider than a bill the admission
-    // guard already issued, so the re-resolve rides the reload instead:
-    // eviction clears the pin and the next load re-pins from then-current
-    // memory. `pinned_context` is the number clients budget against for the
-    // whole session — that one stays frozen.
+test "unloadResident keeps the served context: a reload under the same key serves the same number" {
     var reg = try ModelRegistry.init(testing.allocator, std.Io.Threaded.global_single_threaded.io(), null, 3, 0, null);
     defer reg.deinit();
     const lm = try makeReadyStub(reg, "foo", 1024);
     const cfg = try testing.allocator.create(ModelConfig);
     cfg.* = .{};
-    cfg.pinned_prefill_chunk = 512;
-    cfg.pinned_context = 8192;
     lm.config = cfg;
-
+    const served_context = @import("served_context.zig");
+    const in: served_context.Inputs = .{ .model_max = 262_144, .memory_limit = 100_000, .key = 42 };
+    lm.served = served_context.begin(&lm.served, in);
+    cfg.served = &lm.served;
     lm.unloadResident();
-    try testing.expectEqual(@as(u32, 0), cfg.pinned_prefill_chunk);
-    try testing.expectEqual(@as(u32, 8192), cfg.pinned_context);
+    // Another model holds memory now; the reload's own reading is not an input the record takes.
+    var busy = in;
+    busy.memory_limit = 20_000;
+    try testing.expectEqual(@as(u32, 100_000), served_context.begin(&lm.served, busy).tokens);
 }
 
 test "ModelRegistry: an unloading model stays evicting until finalizeEvictionLocked, so no load claims it early" {

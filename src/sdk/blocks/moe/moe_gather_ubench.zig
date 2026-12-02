@@ -120,10 +120,10 @@ fn stockGateUp(in: *const Inputs, inds: mlx.mlx_array) !mlx.mlx_array {
     try mlx.check(mlx.mlx_broadcast_to(&xg, x3, &.{ TOPK, 1, H }, 3, s));
     var g = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(g);
-    try mlx.check(mlx.mlx_gather_qmm(&g, xg, in.gate.w, in.gate.sc, in.gate.bi, in.lhs_zero, inds, true, mlx.mlx_optional_int.some(@intCast(GS)), mlx.mlx_optional_int.some(@intCast(BITS)), "affine", false, s));
+    try mlx.check(mlx.mlx_gather_qmm(&g, xg, in.gate.w, in.gate.sc, in.gate.bi, in.lhs_zero, inds, true, mlx.mlx_optional_int.some(@intCast(GS)), mlx.mlx_optional_int.some(@intCast(BITS)), "affine", .{ .ctx = null }, false, s));
     var u = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(u);
-    try mlx.check(mlx.mlx_gather_qmm(&u, xg, in.up.w, in.up.sc, in.up.bi, in.lhs_zero, inds, true, mlx.mlx_optional_int.some(@intCast(GS)), mlx.mlx_optional_int.some(@intCast(BITS)), "affine", false, s));
+    try mlx.check(mlx.mlx_gather_qmm(&u, xg, in.up.w, in.up.sc, in.up.bi, in.lhs_zero, inds, true, mlx.mlx_optional_int.some(@intCast(GS)), mlx.mlx_optional_int.some(@intCast(BITS)), "affine", .{ .ctx = null }, false, s));
     var sg = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(sg);
     try mlx.check(mlx.mlx_sigmoid(&sg, g, s));
@@ -143,7 +143,7 @@ fn stockDownReduce(in: *const Inputs, inds: mlx.mlx_array) !mlx.mlx_array {
     try mlx.check(mlx.mlx_reshape(&x3, in.x_down, &.{ TOPK, 1, I }, 3, s));
     var d = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(d);
-    try mlx.check(mlx.mlx_gather_qmm(&d, x3, in.down.w, in.down.sc, in.down.bi, in.lhs_iota, inds, true, mlx.mlx_optional_int.some(@intCast(GS)), mlx.mlx_optional_int.some(@intCast(BITS)), "affine", false, s));
+    try mlx.check(mlx.mlx_gather_qmm(&d, x3, in.down.w, in.down.sc, in.down.bi, in.lhs_iota, inds, true, mlx.mlx_optional_int.some(@intCast(GS)), mlx.mlx_optional_int.some(@intCast(BITS)), "affine", .{ .ctx = null }, false, s));
     var sc3 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(sc3);
     try mlx.check(mlx.mlx_reshape(&sc3, in.scores, &.{ TOPK, 1, 1 }, 3, s));

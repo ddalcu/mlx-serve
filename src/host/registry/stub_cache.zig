@@ -20,6 +20,14 @@ pub const Cache = struct {
         self.rows.deinit(self.gpa);
     }
 
+    /// The kept answer for `abs_path`, read from nothing else (the `/v1/models` render under the registry lock);
+    /// not found until `get` has read it.
+    pub fn peek(self: *Cache, io: std.Io, abs_path: []const u8) StubMeta {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return if (self.rows.get(abs_path)) |row| row.meta else .{};
+    }
+
     /// `scratch` serves one read's parses.
     pub fn get(self: *Cache, io: std.Io, scratch: std.mem.Allocator, abs_path: []const u8) StubMeta {
         const stamp = stampOf(io, abs_path) orelse return discovery.readStubMeta(io, scratch, abs_path);
@@ -45,7 +53,7 @@ pub const Cache = struct {
 
 /// Every top-level entry's name, size and mtime, in any order: a file edited, added or removed moves it, and so
 /// does one added to or removed from a subfolder (the subfolder's own mtime). Null when the dir cannot be listed.
-fn stampOf(io: std.Io, abs_path: []const u8) ?u64 {
+pub fn stampOf(io: std.Io, abs_path: []const u8) ?u64 {
     if (!std.fs.path.isAbsolute(abs_path)) return null;
     var dir = std.Io.Dir.openDirAbsolute(io, abs_path, .{ .iterate = true }) catch return null;
     defer dir.close(io);
@@ -66,6 +74,17 @@ var shared: Cache = .{};
 
 pub fn stubMeta(io: std.Io, scratch: std.mem.Allocator, abs_path: []const u8) StubMeta {
     return shared.get(io, scratch, abs_path);
+}
+
+pub fn peek(io: std.Io, abs_path: []const u8) StubMeta {
+    return shared.peek(io, abs_path);
+}
+
+/// Answers that went to the files (a test reads it to prove a render read none).
+pub fn readCount(io: std.Io) u64 {
+    shared.mutex.lockUncancelable(io);
+    defer shared.mutex.unlock(io);
+    return shared.reads;
 }
 
 // ── tests ──

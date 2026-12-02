@@ -298,81 +298,47 @@ struct StatusMenuView: View {
     /// media/drafter downloads has a non-empty `localModels` but nothing the
     /// picker can actually offer, which used to render a broken empty dropdown
     /// instead of the "No models yet" message.
+    @ViewBuilder
+    private func localModelSection(_ title: String, models: [LocalModel], dupNames: Set<String>) -> some View {
+        if !models.isEmpty {
+            Section(L10n.text(title)) {
+                ForEach(models) { model in
+                    Text(L10n.text(modelPickerLabel(model, dupNames: dupNames))).font(.app(.body)).tag(model.path)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func lanModelSection(_ title: String, models: [ModelInfo]) -> some View {
+        if !models.isEmpty {
+            Section(L10n.text(title)) {
+                ForEach(models, id: \.name) { m in
+                    Text(L10n.text(m.lanDisplayName)).font(.app(.body)).tag("lan:\(m.name)")
+                }
+            }
+        }
+    }
+
     private var modelPicker: some View {
         let pickable = appState.localModels.filter { $0.isChatPickable }
+        // macOS .menu Pickers key the checkmark by item TITLE — two
+        // same-named rows (one GGUF, one MLX) both rendered selected.
+        // Suffix duplicated names with the engine tag so titles stay unique.
+        let dupNames = LocalModel.duplicateNames(in: pickable)
+        let lanChat = server.lanModels(capability: "chat")
         return Picker("Model", selection: trayModelSelection) {
-            // macOS .menu Pickers key the checkmark by item TITLE — two
-            // same-named rows (one GGUF, one MLX) both rendered selected.
-            // Suffix duplicated names with the engine tag so titles stay unique.
-            let dupNames = LocalModel.duplicateNames(in: pickable)
-            let mlxServe = pickable.filter { $0.source == .mlxServe }
-            let lmStudio = pickable.filter { $0.source == .lmStudio }
-            let huggingFace = pickable.filter { $0.source == .huggingFace }
-            let mtplx = pickable.filter { $0.source == .mtplx }
-            let osaurus = pickable.filter { $0.source == .osaurus }
-            let custom = pickable.filter { $0.source == .custom }
-            if !mlxServe.isEmpty {
-                Section("MLX-Serve Models") {
-                    ForEach(mlxServe) { model in
-                        Text(L10n.text(modelPickerLabel(model, dupNames: dupNames))).font(.app(.body)).tag(model.path)
-                    }
-                }
-            }
-            if !lmStudio.isEmpty {
-                Section(L10n.text(LocalModelSource.lmStudio.sectionTitle)) {
-                    ForEach(lmStudio) { model in
-                        Text(L10n.text(modelPickerLabel(model, dupNames: dupNames))).font(.app(.body)).tag(model.path)
-                    }
-                }
-            }
-            if !mtplx.isEmpty {
-                Section(L10n.text(LocalModelSource.mtplx.sectionTitle)) {
-                    ForEach(mtplx) { model in
-                        Text(L10n.text(modelPickerLabel(model, dupNames: dupNames))).font(.app(.body)).tag(model.path)
-                    }
-                }
-            }
-            if !osaurus.isEmpty {
-                Section(L10n.text(LocalModelSource.osaurus.sectionTitle)) {
-                    ForEach(osaurus) { model in
-                        Text(L10n.text(modelPickerLabel(model, dupNames: dupNames))).font(.app(.body)).tag(model.path)
-                    }
-                }
-            }
-            if !huggingFace.isEmpty {
-                Section("Hugging Face Cache") {
-                    ForEach(huggingFace) { model in
-                        Text(L10n.text(modelPickerLabel(model, dupNames: dupNames))).font(.app(.body)).tag(model.path)
-                    }
-                }
-            }
-            if !custom.isEmpty {
-                Section("Custom Folder") {
-                    ForEach(custom) { model in
-                        Text(L10n.text(modelPickerLabel(model, dupNames: dupNames))).font(.app(.body)).tag(model.path)
-                    }
-                }
-            }
+            localModelSection("MLX-Serve Models", models: pickable.filter { $0.source == .mlxServe }, dupNames: dupNames)
+            localModelSection(LocalModelSource.lmStudio.sectionTitle, models: pickable.filter { $0.source == .lmStudio }, dupNames: dupNames)
+            localModelSection(LocalModelSource.mtplx.sectionTitle, models: pickable.filter { $0.source == .mtplx }, dupNames: dupNames)
+            localModelSection(LocalModelSource.osaurus.sectionTitle, models: pickable.filter { $0.source == .osaurus }, dupNames: dupNames)
+            localModelSection("Hugging Face Cache", models: pickable.filter { $0.source == .huggingFace }, dupNames: dupNames)
+            localModelSection("Custom Folder", models: pickable.filter { $0.source == .custom }, dupNames: dupNames)
             // Chat models other Macs share on this network (server running with
             // LAN discovery on). Tags are "lan:"-prefixed so they can't collide
             // with paths.
-            let lanChat = server.lanModels(capability: "chat")
-            let network = lanChat.filter { $0.provider == nil }
-            let providers = lanChat.filter { $0.provider != nil }
-            if !network.isEmpty {
-                Section(L10n.text(ModelPalette.networkSection)) {
-                    ForEach(network, id: \.name) { m in
-                        Text(L10n.text(m.lanDisplayName)).font(.app(.body)).tag("lan:" + m.name)
-                    }
-                }
-            }
-            if !providers.isEmpty {
-                Section(L10n.text(ModelPalette.providersSection)) {
-                    ForEach(providers, id: \.name) { m in
-                        Text(L10n.text(m.lanDisplayName)).font(.app(.body)).tag("lan:" + m.name)
-                    }
-                }
-            }
+            lanModelSection(ModelPalette.networkSection, models: lanChat.filter { $0.provider == nil })
+            lanModelSection(ModelPalette.providersSection, models: lanChat.filter { $0.provider != nil })
             if case .available = AppleFoundationChat.availability {
                 Section(L10n.text(ModelPalette.onDeviceSection)) {
                     Text(L10n.text(AppleFoundationChat.displayName)).font(.app(.body)).tag(ChatModelSelection.appleTag)
@@ -1131,21 +1097,26 @@ func launchClaudeCodeWithPicker(baseURL: String, serverBudget: AgentBudget.Budge
 /// env block must not drift between the two entry points.
 func launchClaudeCode(baseURL: String, workingDirectory: String? = nil,
                       serverBudget: AgentBudget.Budget? = nil) {
-    let model = "mlx-serve"
-    let cdLine = workingDirectory.map { "cd '\($0)'" } ?? ""
     let budget = serverBudget ?? AgentBudget.fallback
     warnIfSmallContext(agentId: "claude", budget: budget)
-    let scriptContent = """
+    let scriptContent = claudeCodeScript(baseURL: baseURL, workingDirectory: workingDirectory,
+                                         budget: budget, apiKey: APIClient.agentKey)
+    let path = NSTemporaryDirectory() + "mlx-claude-code.command"
+    try? scriptContent.write(toFile: path, atomically: true, encoding: .utf8)
+    try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path)
+    NSWorkspace.shared.open(URL(fileURLWithPath: path))
+}
+
+func claudeCodeScript(baseURL: String, workingDirectory: String?, budget: AgentBudget.Budget,
+                      apiKey: String) -> String {
+    let model = "mlx-serve"
+    let cdLine = workingDirectory.map { "cd '\($0)'" } ?? ""
+    return """
     #!/bin/zsh -l
-    \(AgentConfigs.claudeCodeExports(baseURL: baseURL, model: model, budget: budget))
+    \(AgentConfigs.claudeCodeExports(baseURL: baseURL, model: model, budget: budget, apiKey: apiKey))
     \(cdLine)
     claude --dangerously-skip-permissions --model \(model)
     """
-
-    let path = NSTemporaryDirectory() + "mlx-claude-code.command"
-    try? scriptContent.write(toFile: path, atomically: true, encoding: .utf8)
-    try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
-    NSWorkspace.shared.open(URL(fileURLWithPath: path))
 }
 
 /// Full-window terminal-style view of the live server stderr buffer.

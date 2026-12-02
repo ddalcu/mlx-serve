@@ -2114,6 +2114,7 @@
 "Median per context length. Samples is the number of sessions behind each result." = "每个上下文长度取中位数。样本数为各项结果所依据的会话数。";
 "MTP draft tokens" = "MTP 草稿 Token 数";
 "Prefill batch size" = "预填充批大小";
+"Prefill chunk" = "预填充分块";
 "Default (512)" = "默认（512）";
 "Fixed at %lld steps — this model runs its own %lld-step schedule." = "固定为 %lld 步 —— 此模型按自带的 %lld 步调度运行。";
 "Qwen-Image 2.1 distilled to 8 steps — the same strong prompt understanding and in-image text, in English and Chinese, in 8 steps instead of 40. Qwen Research License (non-commercial)." = "蒸馏为 8 步的 Qwen-Image 2.1 —— 同样出色的提示词理解与图内文字（英文和中文），只需 8 步而非 40 步。Qwen Research License（非商业用途）。";
@@ -2194,7 +2195,7 @@
 "Save the server log to ~/.mlx-serve/logs so you can check it after a crash." = "把服务器日志保存到 ~/.mlx-serve/logs，便于崩溃后查看。";
 "How long one request may run, in seconds; 0 means no limit." = "单个请求可运行的时间（秒），0 表示不限制。";
 "Show live speed and memory charts on the server's web page." = "在服务器网页上显示实时速度和内存图表。";
-"A key other devices must send to use this server; this Mac never needs it." = "其他设备使用此服务器时必须提供的密钥，这台 Mac 不需要。";
+"A key other devices must send to use this server; this Mac is exempt unless the switch below is on." = "其他设备使用此服务器时必须提供的密钥；除非打开下方开关，这台 Mac 不需要。";
 "Let other Macs on your network use the models you share." = "允许网络上的其他 Mac 使用你共享的模型。";
 "Share every model, or turn off to choose which ones." = "共享所有模型；关闭后可选择要共享的模型。";
 "The name other Macs see; leave blank to use this Mac's name." = "其他 Mac 看到的名称，留空则使用这台 Mac 的名称。";
@@ -2229,6 +2230,7 @@
 "How many requests llama.cpp answers at once, each with its own memory." = "llama.cpp 同时回答的请求数，每个请求单独占用内存。";
 "How many tokens to guess ahead for GGUF models with an MTP head; 0 turns it off." = "对带 MTP 头的 GGUF 模型提前预测的 token 数，0 表示关闭。";
 "How much of a prompt llama.cpp reads at a time; larger is faster but uses more memory." = "llama.cpp 每次读取的提示词量，越大越快，但占用更多内存。";
+"How many prompt tokens MLX and ds4 read at a time. Larger can be faster on long prompts but leaves the prompt cache a little less memory; smaller can avoid a GPU timeout on very long prompts." = "MLX 和 ds4 每次读取的提示词 token 数。越大在长提示词上可能越快，但提示词缓存可用的内存会少一些；越小可以避免超长提示词时的 GPU 超时。";
 "Read a DeepSeek-V4 GGUF from disk so it runs, a bit slower, on Macs with less memory. MLX packs always load fully into memory." = "从磁盘读取 DeepSeek-V4 GGUF，让内存较少的 Mac 也能运行，速度稍慢。MLX 包始终完整载入内存。";
 "Remember recent prompts so repeats start faster; 0 turns it off." = "记住最近的提示词，重复时更快开始，0 表示关闭。";
 "What's new in each version." = "每个版本的新内容。";
@@ -2379,6 +2381,9 @@
 "1088 × 1936 (portrait 9:16, 2 MP)" = "1088 × 1936（竖版 9:16，200 万像素）";
 "OpenMOSS's 5B image model — long prompts, tag lists or a JSON layout that places each object and line of text, with in-image text in English and Chinese. Undistilled: 50 steps with guidance, so it is slow. Open (Apache-2.0)." = "OpenMOSS 的 5B 图像模型——支持长提示词、标签序列，或用 JSON 布局摆放每个物体和每行文字，图中文字支持中英文。未蒸馏：默认 50 步并使用引导，速度较慢。开源（Apache-2.0）。";
 "MOSS-Image quantized to 8-bit for smaller Macs: the same 50-step model at about half the memory, with renders matching bf16. Open (Apache-2.0)." = "为小内存 Mac 量化为 8-bit 的 MOSS-Image：同样是 50 步模型，内存占用约为一半，出图与 bf16 一致。开源（Apache-2.0）。";
+"2560 × 1440 (landscape 16:9, 4 MP)" = "2560 × 1440（横版 16:9，400 万像素）";
+"1440 × 2560 (portrait 9:16, 4 MP)" = "1440 × 2560（竖版 9:16，400 万像素）";
+"inclusionAI's design model — photographs, posters, product shots and text-heavy layouts as PNGs with real transparency, and instruction edits of a picture you give it, in 12 steps. Open (MIT)." = "inclusionAI 的设计模型——照片、海报、产品图和文字密集的版面，生成带真实透明通道的 PNG，也能按指令编辑你给的图片，12 步。开源（MIT）。";
 "Handwritten note (Chinese text)" = "手写便签（中文）";
 "Whiteboard (Chinese text)" = "玻璃白板（中文）";
 "Layout poster (1024 × 1024)" = "布局海报（1024 × 1024）";
@@ -2557,3 +2562,15 @@
 "Buy Me a Coffee" = "请我喝杯咖啡";
 "A one-off thank-you helps too." = "一次性的感谢也很有帮助。";
 "Open Buy Me a Coffee ↗" = "打开 Buy Me a Coffee ↗";
+"Guidance (CFG)" = "引导强度 (CFG)";
+"How closely the song follows the style tags. Higher is stricter, lower sounds more natural. Default 3." = "歌曲遵循风格标签的程度。越高越严格，越低听起来越自然。默认 3。";
+"Lower plays it safe, higher takes more chances. Default 1." = "越低越稳妥，越高越大胆。默认 1。";
+"Require the key on this Mac too" = "这台 Mac 也需要密钥";
+"Apps on this Mac must send the key as well; this app and the coding agents it launches send it for you." = "这台 Mac 上的应用也必须提供密钥；本应用及其启动的编程智能体会自动提供。";
+"%@ can't send this server's API key; turn off \"Require the key on this Mac too\" and restart the server" = "%@ 无法提供此服务器的 API 密钥；请关闭“这台 Mac 也需要密钥”并重启服务器";
+"The edit keeps the picture's shape at about 1 megapixel." = "编辑结果保持原图的宽高比，约 100 万像素。";
+"Hidden (no extra cost)" = "隐藏层（无额外开销）";
+"Logits (slower)" = "Logits（较慢）";
+"Adaptive (slower)" = "自适应（较慢）";
+"Off (Default)" = "关闭（默认）";
+"Custom (kept)" = "自定义（保留）";

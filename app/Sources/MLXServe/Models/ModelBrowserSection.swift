@@ -125,6 +125,7 @@ enum ModelRowAction: Equatable {
         case .downloading: return .downloading(progress: progress)
         case .failed:      return .failed(resumable: hasPartial)
         case .idle:        return .notDownloaded(resumable: hasPartial)
+        case .paused:      return .notDownloaded(resumable: true)
         }
     }
 }

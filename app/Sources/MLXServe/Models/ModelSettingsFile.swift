@@ -31,6 +31,22 @@ enum MtpAcceptanceChoice: String, CaseIterable {
     }
 }
 
+/// LoopCD mode names of the server's `loopcd` field (Inkling 2 Mini). Hidden costs nothing; the other two run the
+/// final layers a second time.
+enum LoopCdChoice: String, CaseIterable {
+    case hidden
+    case logits
+    case adaptive
+
+    var label: String {
+        switch self {
+        case .hidden: "Hidden (no extra cost)"
+        case .logits: "Logits (slower)"
+        case .adaptive: "Adaptive (slower)"
+        }
+    }
+}
+
 /// One model's entry in `~/.mlx-serve/model-settings.json` — the file the
 /// SERVER reads (`src/host/registry/model_settings.zig`) at every load of that model, so the
 /// keys are its keys. nil = the process default. Unknown keys are kept in
@@ -47,7 +63,7 @@ struct ModelOverride: Equatable {
     var mtpGreedyTail: Bool?
     /// `drafter`: "off", "auto" or a drafter dir (the speculation socket, `DrafterSocket`).
     var drafter: String?
-    /// `int8_prefill`: LOSSY int8-activation prefill (2-bit Prism packs only).
+    /// `int8_prefill`: LOSSY int8-activation prefill (opt-in on Prism packs, default on for dense Qwen3.5/3.8).
     var int8Prefill: Bool?
     /// `ane`: serve the model on the Neural Engine instead of the GPU. Read for
     /// files written before `engine`; the engine picker clears it.
@@ -55,6 +71,8 @@ struct ModelOverride: Equatable {
     /// `engine`: what serves the model ("mlx", "ane", "ds4", "llama"; the row's
     /// `engines` lists the choices). nil leaves it to the server.
     var engine: String?
+    /// `loopcd` as stored: a mode name (`LoopCdChoice`) or a tuned `{mode, omega, ref_pass}` object, kept as written.
+    var loopCd: Any?
     /// `chat_template_kwargs`: variables handed to the model's Jinja template
     /// verbatim (`TemplateKwargs` types and names them).
     var templateKwargs: [String: Any] = [:]
@@ -99,6 +117,7 @@ struct ModelOverride: Equatable {
             if let b = a as? Bool { ane = b }
         }
         if let e = rest.removeValue(forKey: "engine") { engine = e as? String }
+        loopCd = rest.removeValue(forKey: "loopcd")
         if let kw = rest.removeValue(forKey: "chat_template_kwargs") as? [String: Any] { templateKwargs = kw }
         if let profile = rest["generation_defaults"] as? [String: Any],
            let data = try? JSONSerialization.data(withJSONObject: profile),
@@ -110,9 +129,20 @@ struct ModelOverride: Equatable {
     }
 
     var isEmpty: Bool { !hasSettings && extra.isEmpty }
+
+    /// The picker's value: "" off, a mode name, or "custom" for a tuned object or a value no mode names (kept until a
+    /// mode or off replaces it).
+    var loopCdSelection: String {
+        get {
+            guard let l = loopCd else { return "" }
+            guard let s = l as? String else { return "custom" }
+            return s == "off" ? "" : LoopCdChoice(rawValue: s) == nil ? "custom" : s
+        }
+        set { if newValue != "custom" { loopCd = newValue.isEmpty ? nil : newValue } }
+    }
     /// True when any field the sheet edits is set.
     var hasSettings: Bool {
-        alias != nil || ctxSize != nil || kvQuant != nil || mtp != nil || mtpAcceptance != nil || mtpGreedyTail != nil || drafter != nil || int8Prefill != nil || ane != nil || engine != nil
+        alias != nil || ctxSize != nil || kvQuant != nil || mtp != nil || mtpAcceptance != nil || mtpGreedyTail != nil || drafter != nil || int8Prefill != nil || ane != nil || engine != nil || loopCd != nil
             || !templateKwargs.isEmpty || !generationDefaults.rules.isEmpty
     }
     var sortedKwargKeys: [String] { templateKwargs.keys.sorted() }
@@ -129,6 +159,7 @@ struct ModelOverride: Equatable {
         if let int8Prefill { out["int8_prefill"] = int8Prefill }
         if let ane { out["ane"] = ane }
         if let engine { out["engine"] = engine }
+        if let loopCd { out["loopcd"] = loopCd }
         if !templateKwargs.isEmpty { out["chat_template_kwargs"] = templateKwargs }
         if !generationDefaults.rules.isEmpty { out["generation_defaults"] = generationDefaults.json }
         return out
@@ -162,7 +193,7 @@ struct ModelOverride: Equatable {
 
     static func == (a: ModelOverride, b: ModelOverride) -> Bool {
         a.alias == b.alias && a.ctxSize == b.ctxSize && a.kvQuant == b.kvQuant && a.mtp == b.mtp && a.mtpAcceptance == b.mtpAcceptance && a.mtpGreedyTail == b.mtpGreedyTail && a.drafter == b.drafter
-            && a.int8Prefill == b.int8Prefill && a.ane == b.ane && a.engine == b.engine && a.generationDefaults == b.generationDefaults
+            && a.int8Prefill == b.int8Prefill && a.ane == b.ane && a.engine == b.engine && (a.loopCd as? NSObject) == (b.loopCd as? NSObject) && a.generationDefaults == b.generationDefaults
             && NSDictionary(dictionary: a.templateKwargs).isEqual(to: b.templateKwargs)
             && NSDictionary(dictionary: a.extra).isEqual(to: b.extra)
     }

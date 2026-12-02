@@ -5,6 +5,7 @@ const model_registry_mod = @import("../registry/registry.zig");
 const ModelRegistry = model_registry_mod.ModelRegistry;
 const multipart = @import("../http/multipart.zig");
 const model_settings_mod = @import("../registry/model_settings.zig");
+const lora_stack = @import("../../sdk/weights/lora.zig");
 const testing = std.testing;
 
 const ollamaResolveRegistryId = @import("ollama_routes.zig").ollamaResolveRegistryId;
@@ -83,12 +84,35 @@ pub fn resolveRequestModelId(registry: *ModelRegistry, aliases: *model_settings_
     }
     const ollama = std.mem.startsWith(u8, path, "/api/");
     const untagged = if (ollama) id[0 .. std.mem.lastIndexOfScalar(u8, id, ':') orelse id.len] else id;
+    // A `--lora-module` alias serves through its base model's entry (one resident base); the request's
+    // adapter rides the client string (`serverAdapterId`) to the slot, not this resolution. An Ollama
+    // client tags the alias (`pi:latest`), so both spellings name it.
+    for ([_][]const u8{ id, untagged }) |n| {
+        if (lora_stack.serverAliasBase(n)) |base| {
+            if (registry.peekByPath(base)) |e| return .{ .id = e.id };
+            if (registry.peek(base)) |e| return .{ .id = e.id };
+            return .unknown_path;
+        }
+    }
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     for ([_][]const u8{ id, untagged }) |n| {
         if (aliases.pathForAlias(registry.io, n, &buf)) |p| if (registry.peekByPath(p)) |e| return .{ .id = e.id };
     }
     if (ollama) if (ollamaResolveRegistryId(registry.io, registry, id)) |r| return .{ .id = r };
     return .unknown_name;
+}
+
+/// The adapter a client string selects (`--lora-module` alias → its id, else 0).
+///
+/// An Ollama client tags the name it sends, so the tag-stripped form names the alias too; on an
+/// OpenAI-style path a colon belongs to the id itself, so only the exact spelling can select one.
+pub fn adapterIdFor(registry: *ModelRegistry, id: []const u8, path: []const u8) u64 {
+    const ollama = std.mem.startsWith(u8, path, "/api/");
+    const untagged = if (ollama) id[0 .. std.mem.lastIndexOfScalar(u8, id, ':') orelse id.len] else id;
+    // A real model id wins, matching the resolve order: a request for an id the registry knows
+    // serves that entry, so an equal alias never claims it off the raw string.
+    for ([_][]const u8{ id, untagged }) |n| if (registry.peek(n) != null) return 0;
+    return lora_stack.serverAdapterId(untagged);
 }
 
 /// The requested model id from a request body of EITHER shape.
@@ -165,6 +189,41 @@ test "resolveRequestModelId: an alias names its model; an id beats it; /api/ str
     // An alias for a path nothing registered falls back like any unknown name.
     try std.testing.expect(resolveRequestModelId(reg, &aliases, "ghost", chat) == .unknown_name);
     try std.testing.expect(resolveRequestModelId(reg, &aliases, "gpt-4", chat) == .unknown_name);
+}
+
+test "resolveRequestModelId: a --lora-module alias resolves through its base, the tag keeps working" {
+    const a = std.testing.allocator;
+    const reg = try ModelRegistry.init(a, std.Io.Threaded.global_single_threaded.io(), null, 8, 0, null);
+    defer reg.deinit();
+    _ = try reg.registerStub("org/Inkling-2-Mini", "/m/inkling", 1);
+    var aliases: model_settings_mod.Cache = .{ .path = "" };
+    defer aliases.deinit();
+
+    lora_stack.setLaunch("/m/inkling", null, &.{.{ .alias = "pi", .path = "/adapters/pi", .id = 42 }});
+    defer lora_stack.setLaunch("", null, &.{});
+    const chat = "/v1/chat/completions";
+    try std.testing.expectEqualStrings("org/Inkling-2-Mini", resolveRequestModelId(reg, &aliases, "pi", chat).id);
+    try std.testing.expectEqualStrings("org/Inkling-2-Mini", resolveRequestModelId(reg, &aliases, "pi:latest", "/api/chat").id);
+    // The adapter rides the same rule: a tagged Ollama name still selects it, a tagged OpenAI
+    // name does not (there a colon belongs to the id).
+    try std.testing.expectEqual(@as(u64, 42), adapterIdFor(reg, "pi", chat));
+    try std.testing.expectEqual(@as(u64, 42), adapterIdFor(reg, "pi:latest", "/api/chat"));
+    try std.testing.expectEqual(@as(u64, 0), adapterIdFor(reg, "pi:latest", chat));
+    try std.testing.expectEqual(@as(u64, 0), adapterIdFor(reg, "org/Inkling-2-Mini", chat));
+    // A real model id wins over an equal alias: the resolution serves that id, so a request for it
+    // rides vanilla — the adapter id never claims it off the raw string.
+    lora_stack.setLaunch("/m/inkling", null, &.{.{ .alias = "qwen3", .path = "/adapters/q", .id = 42 }});
+    defer lora_stack.setLaunch("", null, &.{});
+    _ = try reg.registerStub("qwen3", "/m/qwen3", 1);
+    try std.testing.expectEqual(@as(u64, 0), adapterIdFor(reg, "qwen3", chat));
+    try std.testing.expectEqualStrings("qwen3", resolveRequestModelId(reg, &aliases, "qwen3", chat).id);
+
+    // The base's own id and an unknown name are untouched by the launch.
+    try std.testing.expectEqualStrings("org/Inkling-2-Mini", resolveRequestModelId(reg, &aliases, "org/Inkling-2-Mini", chat).id);
+    try std.testing.expect(resolveRequestModelId(reg, &aliases, "other", chat) == .unknown_name);
+    // An alias whose base left the registry: unknown path, not the default model.
+    lora_stack.setLaunch("/m/gone", null, &.{.{ .alias = "pi", .path = "/adapters/pi" }});
+    try std.testing.expect(resolveRequestModelId(reg, &aliases, "pi", chat) == .unknown_path);
 }
 
 test "resolveRequestModelId: a path names its own entry, never the default model" {

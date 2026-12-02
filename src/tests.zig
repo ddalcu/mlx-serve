@@ -7,12 +7,17 @@ pub const io_util = @import("sdk/util/io_util.zig");
 pub const log = @import("sdk/util/log.zig");
 pub const env = @import("env.zig");
 comptime {
+    // Every plugin compiled in, exporting the tables `plugins/registry.zig` takes by name under `-Dunits`.
+    _ = @import("plugins/registry_full.zig");
     // The plugins' host surface: plugin_host.zig's list, every name re-exported here.
     @import("plugin_host_check.zig").reexports(@This());
 }
 
 /// The test process caps MLX's buffer pool as the server's `main` does; `build/test_runner.zig` calls it first.
 export fn msv_test_process_init() void {
+    // MLX v0.33 routes a large affine qmm to an int8 MMA path; the kernel contract's `replaced` baselines
+    // are byte-equal to the fp NAX qmm, so pin MLX to the fp path for the whole test process.
+    env.set(.MLX_ENABLE_INT8_QMM, "0");
     @import("mlx/state.zig").applyMlxCacheLimit();
 }
 
@@ -21,6 +26,7 @@ test {
     _ = @import("plugins/stable_audio3/plugin.zig");
     _ = @import("host/media_jobs/plugin/served.zig");
     _ = @import("host/media_jobs/plugin/flip_test.zig");
+    _ = @import("host/media_jobs/plugin/clef_flip_test.zig");
     _ = @import("host/media_jobs/plugin/flip_image_test.zig");
     _ = @import("plugins/gemma4/gelu_ple_test.zig");
     _ = @import("sdk/quant/gguf/claim_test.zig");
@@ -54,6 +60,7 @@ test {
     _ = @import("plugins/gemma3/proof_test.zig");
     _ = @import("plugins/inkling/proof_test.zig");
     _ = @import("plugins/inkling2/proof_test.zig");
+    _ = @import("plugins/inkling2/bill_test.zig");
     _ = @import("plugins/inkling2/served_test.zig");
     _ = @import("plugins/nemotron_h/proof_test.zig");
     _ = @import("plugins/nemotron_h/mtp_head_test.zig");
@@ -121,6 +128,7 @@ test {
     _ = @import("version.zig");
     _ = @import("mlx/ops.zig");
     _ = @import("mlx/kernels.zig");
+    _ = @import("mlx/pool.zig");
     _ = @import("sdk/bases/bases.zig");
     _ = @import("engines/mlx/plugin/proof.zig");
     _ = @import("engines/mlx/plugin/audit.zig");
@@ -282,6 +290,8 @@ test {
     _ = @import("engines/mlx/cache/ssd/writer.zig");
     _ = @import("host/registry/discovery.zig");
     _ = @import("host/registry/stub_cache.zig");
+    _ = @import("host/registry/served_context.zig");
+    _ = @import("host/registry/served_stub.zig");
     _ = @import("host/registry/pack_dir.zig");
     _ = @import("sdk/quant/gguf/engine_pick.zig");
     _ = @import("host/registry/registry.zig");
@@ -296,6 +306,7 @@ test {
     }
     _ = @import("sdk/media/wav.zig");
     _ = @import("sdk/media/bill.zig");
+    _ = @import("sdk/media/pool.zig");
     _ = @import("sdk/media/video_out.zig");
     _ = @import("sdk/media/image_pixels.zig");
     _ = @import("sdk/media/config_fields.zig");

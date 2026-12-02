@@ -192,7 +192,7 @@ pub fn run(sch: *Scheduler, entry: *LoadedModel) bool {
     var buf: [LONGEST]u32 = undefined;
     var done: usize = 0;
     var ladder_sw: ?io_util.Stopwatch = null;
-    const cap = promptLimit(cfg.contextCap(), cfg.ctx_override, sch.gguf_ctx_size);
+    const cap = getEffectiveContextLength(cfg);
     for (FULL, 0..) |r, i| {
         // A fork runs if its rung did; the budget is asked before a rung.
         if (i >= MINIMAL.len and r.own == 0) {
@@ -221,7 +221,7 @@ pub fn owesRounds(entry: *const LoadedModel) bool {
 pub fn timeRounds(sch: *Scheduler, entry: *LoadedModel) void {
     if (!owesRounds(entry)) return;
     const cfg = entry.config orelse return;
-    if (!holds(sch, cfg, ROUNDS)) return;
+    if (!holds(cfg, ROUNDS)) return;
     var twin = twinOf(entry);
     defer if (twin) |*t| t.deinit();
     var buf: [ROUNDS.len]u32 = undefined;
@@ -237,17 +237,9 @@ fn twinOf(entry: *const LoadedModel) ?prefix_cache_mod.HotPrefixCache {
     return twin;
 }
 
-/// The longest prompt this load serves: what the model resolves, under the context the operator set for the model or
-/// the process. 0 = no limit.
-fn promptLimit(model_cap: u32, model_ctx: u32, launch_ctx: u32) u32 {
-    const set = if (model_ctx != 0) model_ctx else launch_ctx;
-    if (set == 0) return model_cap;
-    return if (model_cap == 0) set else @min(model_cap, set);
-}
-
 /// Whether the context this load serves holds `r`. A drafter whose timing request it cannot hold stays off.
-fn holds(sch: *const Scheduler, cfg: anytype, r: Request) bool {
-    const cap = promptLimit(cfg.contextCap(), cfg.ctx_override, sch.gguf_ctx_size);
+fn holds(cfg: *const @import("../../sdk/config/model.zig").ModelConfig, r: Request) bool {
+    const cap = getEffectiveContextLength(cfg);
     if (cap == 0 or r.len + r.gen <= cap) return true;
     if (r.rounds) log.warn("[rounds] the context holds under {d} tokens: the drafter's rounds are not timed and it stays off\n", .{r.len + r.gen});
     return false;
@@ -434,7 +426,7 @@ fn start(sch: *Scheduler, w: *Idle) void {
         .request => |i| {
             const cfg = w.entry.config.?;
             const r = if (i < w.requests) MINIMAL[i] else ROUNDS;
-            if (!holds(sch, cfg, r)) return end(sch, w, true);
+            if (!holds(cfg, r)) return end(sch, w, true);
             var buf: [@max(LONG + FORK_GROWTH[0], ROUNDS.len)]u32 = undefined;
             sch.queue_mu.lockUncancelable(sch.io);
             sch.warm_in_flight = 1;
@@ -488,6 +480,7 @@ pub fn stop(sch: *Scheduler) void {
 // ── tests ──
 
 const testing = std.testing;
+const getEffectiveContextLength = @import("admission/context.zig").getEffectiveContextLength;
 
 test "promptIds: ordinary ids inside the vocabulary, the same sequence for the same salt" {
     var a: [LONG]u32 = undefined;
@@ -554,13 +547,12 @@ test "the ladder's prompts share nothing with each other, so each prefills whole
     for (FORKED) |len| try testing.expect(std.mem.indexOfScalar(u32, &LADDER, len) != null);
 }
 
-test "promptLimit: the ladder stops at the context the operator set, the model's own setting first" {
-    try testing.expectEqual(@as(u32, 0), promptLimit(0, 0, 0));
-    try testing.expectEqual(@as(u32, 131_072), promptLimit(131_072, 0, 0));
-    try testing.expectEqual(@as(u32, 4096), promptLimit(131_072, 0, 4096));
-    try testing.expectEqual(@as(u32, 8192), promptLimit(131_072, 8192, 4096));
-    try testing.expectEqual(@as(u32, 2048), promptLimit(2048, 8192, 0));
-    try testing.expectEqual(@as(u32, 4096), promptLimit(0, 0, 4096));
+test "the warm ladder stops at the served context the record holds, not a third spelling of it" {
+    var record: @import("../../sdk/config/served_context.zig").ServedContext = .{ .tokens = 4096, .state = .decided };
+    var cfg: @import("../../sdk/config/model.zig").ModelConfig = .{ .max_position_embeddings = 131_072 };
+    cfg.served = &record;
+    try testing.expect(!holds(&cfg, .{ .base = 0, .len = 4096, .gen = 1 }));
+    try testing.expect(holds(&cfg, .{ .base = 0, .len = 4000, .gen = 96 }));
 }
 
 test "markerPath: one marker a build, an OS build and a subject" {

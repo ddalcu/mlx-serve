@@ -182,7 +182,7 @@ pub fn negotiate(m: *const Manifest, host_mlx: []const u8) Verdict {
         },
         .engine => {
             if (head.version != engine_abi.version) return Verdict.refuse(.unsupported, "engine table version is not this host's");
-            if (head.size < @sizeOf(engine_abi.Engine)) return Verdict.refuse(.unsupported, "engine table is older than this host's");
+            if (head.size < engine_abi.Engine.min_size) return Verdict.refuse(.unsupported, "engine table is older than this host's");
             if (m.declaredModels().len == 0) return Verdict.refuse(.failed, "an engine plugin names the models it serves (`models`)");
             // An engine's table carries no name: the manifest's is its name.
             return .ok;
@@ -426,6 +426,17 @@ test "abi dylib: an engine plugin needs no MLX pin and names the models it serve
     m.table = &e;
     m.kind = @enumFromInt(9);
     try testing.expectEqualStrings("plugin kind is not one this host serves: a newer mlx-serve may", negotiate(&m, "mlx=any").why.slice());
+}
+
+test "abi dylib: an engine built before context_for still loads; one older than that is refused" {
+    const models = [_]Str{.of("Qwen3-0.6B-4bit")};
+    var e = engineTable();
+    var m: Manifest = .{ .name = .of("raw_metal"), .kind = .engine, .mlx = .{}, .table = &e, .fixture = noFixture, .fixture_free = noFree, .models = .of(&models) };
+    e.size = engine_abi.Engine.min_size;
+    try testing.expect(negotiate(&m, "mlx=any").isOk());
+    try testing.expect(e.contextFor() == null);
+    e.size = engine_abi.Engine.min_size - 8;
+    try testing.expectEqualStrings("engine table is older than this host's", negotiate(&m, "mlx=any").why.slice());
 }
 
 test "abi dylib: an option is named after its plugin and its default is a value of its kind" {

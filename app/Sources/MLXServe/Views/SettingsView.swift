@@ -2170,6 +2170,18 @@ private struct ServerSectionContent: View {
                 .frame(width: 180).font(.app(.body))
             }
         }
+        if let m = meta["apiKeyStrict"] {
+            SettingsRow(
+                title: m.title,
+                explainer: m.explainer,
+                isDirty: dirty.dirty(\.apiKeyStrict)
+            ) {
+                Toggle("", isOn: $appState.serverOptions.apiKeyStrict)
+                    .labelsHidden()
+                    .toggleStyle(.switch).font(.app(.body))
+                    .disabled(appState.serverOptions.apiKey.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
         if let m = meta["toolAutocorrect"] {
             SettingsRow(
                 title: m.title,
@@ -2900,6 +2912,19 @@ private struct CommonPerformanceSectionContent: View {
                     Text("\(appState.serverOptions.tokenizeCacheEntries)")
                         .font(.app(.body).monospacedDigit())
                 }
+            }
+        }
+        if let m = meta["prefillChunk"] {
+            SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.prefillChunk)) {
+                Picker("", selection: opts.prefillChunk) {
+                    Text(L10n.text("Automatic")).font(.app(.body)).tag(0)
+                    ForEach([1024, 2048, 4096, 8192, 16384, 32768], id: \.self) { n in
+                        Text(verbatim: "\(n)").font(.app(.body)).tag(n)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(minWidth: 140).font(.app(.body))
             }
         }
     }

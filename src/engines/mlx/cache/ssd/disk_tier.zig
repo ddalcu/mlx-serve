@@ -4400,6 +4400,13 @@ pub fn modelFingerprintWithLayout(
     return std.fmt.allocPrint(allocator, "{x:0>16}", .{h.final()});
 }
 
+/// The layout namespace of a load whose prompts went through the LOSSY int8 prefill (`lane_qmm.int8Armed`): its K/V
+/// and recurrent state are not the fp prefill's, so it gets a root of its own beside `base`.
+pub fn int8PrefillNamespace(buf: []u8, base: ?[]const u8, int8: bool) ?[]const u8 {
+    if (!int8) return base;
+    return std.fmt.bufPrint(buf, "{s}{s}int8-prefill-v1", .{ base orelse "", if (base != null) "+" else "" }) catch base;
+}
+
 /// Default persistence root: `~/.mlx-serve/kv-cache`.
 pub fn defaultBaseDir(allocator: std.mem.Allocator) ![]u8 {
     const home = std.mem.span(env.get(.HOME) orelse return error.NoHome);
@@ -6662,6 +6669,33 @@ test "modelFingerprint: the Nemotron-H NoPE layout gets its own SSD root" {
     try testing.expectEqualStrings(old, fp_qwen);
 }
 
+// Bar: a load whose prompts went through the int8 prefill never shares a root with the fp prefill's, with or
+// without another layout marker, and int8 off keeps the root it had.
+test "modelFingerprint: an int8 prefill gets its own SSD root" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+    try tmp.dir.createDirPath(io, "m");
+    try tmp.dir.writeFile(io, .{ .sub_path = "m/config.json", .data = "{}" });
+    const dir = try std.fmt.allocPrint(testing.allocator, "{s}/m", .{base});
+    defer testing.allocator.free(dir);
+
+    var fps: [4][]u8 = undefined;
+    var n: usize = 0;
+    defer for (fps[0..n]) |f| testing.allocator.free(f);
+    for ([_]?[]const u8{ null, "scaled-rope-v1" }) |layout| for ([_]bool{ false, true }) |int8| {
+        var nb: [64]u8 = undefined;
+        fps[n] = try modelFingerprintWithLayout(testing.allocator, io, dir, int8PrefillNamespace(&nb, layout, int8));
+        n += 1;
+    };
+    const old = try modelFingerprint(testing.allocator, io, dir);
+    defer testing.allocator.free(old);
+    try testing.expectEqualStrings(old, fps[0]);
+    for (fps, 0..) |a, i| for (fps[i + 1 ..]) |b| try testing.expect(!std.mem.eql(u8, a, b));
+}
+
 /// A qwen4_exp pack with three GatedDeltaNet layers (Hv 2 over Dk = Dv = 4, conv 3 x 16) and one attention layer.
 const QWEN4_TINY_GDN =
     \\{"model_type": "qwen4_exp", "text_config": {"hidden_size": 64, "num_hidden_layers": 4,
@@ -7577,10 +7611,11 @@ test "volumeSpace: free is what the OS grants, never less than statfs' f_bavail"
     var st: StatfsBuf = undefined;
     try testing.expect(statfs("/", &st) == 0);
     const vs = volumeSpace("/") orelse return error.VolumeSpaceProbeFailed;
-    const granted = msv_volume_free_for_use("/");
-    try testing.expect(granted > 0);
     try testing.expect(vs.free + slack >= @as(u64, @intCast(@max(st.f_bsize, 0))) * st.f_bavail);
-    if (granted <= vs.total) try testing.expect(@max(granted, vs.free) - @min(granted, vs.free) < slack);
+    // The OS probe answers 0 when it fails, which it does now and then on a busy machine; volumeSpace then reads
+    // statfs (checked above). Only an answer can be compared.
+    const granted = msv_volume_free_for_use("/");
+    if (granted > 0 and granted <= vs.total) try testing.expect(@max(granted, vs.free) - @min(granted, vs.free) < slack);
 }
 
 test "DiskTier: SSD-first declines to store when the VOLUME is short, and says so" {

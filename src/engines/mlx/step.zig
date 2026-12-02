@@ -17,6 +17,7 @@ const admitPendingTick = @import("admission/pending.zig").admitPendingTick;
 const slotExclusiveDecode = @import("batching/verdict.zig").slotExclusiveDecode;
 const BUDGET_REVISE_WINDOW_NS = @import("cache/budget.zig").BUDGET_REVISE_WINDOW_NS;
 const reviseHotCacheBudgets = @import("cache/budget.zig").reviseHotCacheBudgets;
+const reclaimSqueezedCache = @import("cache/budget.zig").reclaimSqueezedCache;
 const flushOwedDiskSlices = @import("cache/budget.zig").flushOwedDiskSlices;
 const noteIdle = @import("cache/budget.zig").noteIdle;
 const followMemoryPressure = @import("cache/budget.zig").followMemoryPressure;
@@ -133,6 +134,10 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
                 continue :prefill;
             }
             log.err("[scheduler] prefill failed for slot: {s}\n", .{@errorName(err)});
+            // The overflow 400 names both numbers: the prompt and the served context it ran past.
+            if (err == error.PromptPastServedContext) {
+                if (slot.model.config) |c| slot.refused_bill = .{ slot.full_prompt.len, @import("admission/context.zig").getEffectiveContextLength(c) };
+            }
             slot.markError(@errorName(err));
             return .errored;
         };
@@ -234,6 +239,7 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
         sch.n_prefilling = n_prefill;
     }
 
+    if (mode == .main) for (to_prefill[0..n_prefill]) |s| if (s.model.prefix_cache) |hc| reclaimSqueezedCache(sch, hc);
     if (sch.budget_revise_sw) |sw| {
         if (sw.read() > BUDGET_REVISE_WINDOW_NS) sch.budget_revise_sw = null;
         if (n_prefill > 0) reviseHotCacheBudgets(sch, true);

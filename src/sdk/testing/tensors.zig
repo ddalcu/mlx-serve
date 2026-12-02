@@ -11,9 +11,15 @@ pub const Dtype = enum {
     U32,
     I32,
     U16,
+    U8,
+    BOOL,
 
     fn width(d: Dtype) usize {
-        return if (d == .BF16 or d == .F16 or d == .U16) 2 else 4;
+        return switch (d) {
+            .U8, .BOOL => 1,
+            .BF16, .F16, .U16 => 2,
+            else => 4,
+        };
     }
 };
 
@@ -167,7 +173,7 @@ fn writeFloat(out: []u8, dtype: Dtype, i: usize, v: f32) void {
             std.mem.writeInt(u16, out[i * 2 ..][0..2], @truncate((b + 0x7fff + ((b >> 16) & 1)) >> 16), .little);
         },
         .F16 => std.mem.writeInt(u16, out[i * 2 ..][0..2], @bitCast(@as(f16, @floatCast(v))), .little),
-        .U32, .I32, .U16 => unreachable,
+        .U32, .I32, .U16, .U8, .BOOL => unreachable,
     }
 }
 
