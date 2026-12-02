@@ -1747,3 +1747,12 @@ media model held the room until something unloaded it. Fix: a prefill whose cach
 first unloads the least recently used idle media model, one per cut, then re-clamps grow-only (`reclaimSqueezedCache`,
 `squeezed_from`); a media job that grew active memory re-checks the budgets, since the weights land at the first job.
 Guard: `a squeezed hot cache takes its room back from an idle media model, never a held one or a chat model`.
+
+### Concurrent greedy requests answered differently from a solo run
+Defect: two identical temperature=0 requests gave different answers from each other and from one request alone.
+Cause: concurrent requests batch-decode, and a batched group is not row-exact across batch widths — the batched
+attention arm reduces in a different order than the solo arm (~1e-4), so a near-tie argmax flips; a slot that joins
+mid-generation also sits at a different decode position than a solo run ever visits. Fix: `--no-batched-decode` holds
+every slot single-flight, one request decoding at a time per model on the serial path. Rule: `--max-concurrent` sizes
+the queue and boundary admission, never the decode path; determinism is the flag's job. Guards: the `slotSingleFlight`
+test + the `--no-batched-decode` arm of `tests/test_batched_equivalence.sh`.

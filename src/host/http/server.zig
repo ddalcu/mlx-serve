@@ -500,9 +500,12 @@ pub fn serve(
     // `runSingleDecodeTick` — sequential through the inference thread,
     // safe).
     // `--max-concurrent` sizes the submit queue; requests decode together at
-    // any value. Whether they share ONE forward is the model's answer, printed
-    // at every value so a default-1 boot does not read as "one at a time".
-    if (mlx_engine.api().batches_decode(config)) {
+    // any value unless `--no-batched-decode` holds each model to one. Whether
+    // concurrent requests share ONE forward is the model's answer, printed at
+    // every value so a default-1 boot does not read as "one at a time".
+    if (load_params.no_batched_decode) {
+        log.info("Concurrency: --max-concurrent={d}, --no-batched-decode: one request decodes at a time\n", .{max_concurrent});
+    } else if (mlx_engine.api().batches_decode(config)) {
         log.info("Concurrency: --max-concurrent={d}, batched decode on\n", .{max_concurrent});
         if (launch().prefix_cache_capacity > 0 and launch().prefix_cache_capacity < max_concurrent) launch().prefix_cache_capacity = max_concurrent;
     } else {

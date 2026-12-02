@@ -113,6 +113,9 @@ var ane_slots: u32 = 1;
 // File-level for the same reason.
 var warmup_eager: bool = true;
 var warmup_full: bool = false;
+// `--no-batched-decode`: one request decodes at a time per model. File-level
+// for the same reason (`withLaunchFlags` hands it to every load).
+var no_batched_decode: bool = false;
 // `--ane-image/--ane-video/--ane-audio` + `--ane-split`: the media DiTs' MLP
 // offload, published as ONE value (`ane.media_offload`) after the parse.
 var ane_media: ane_mod.MediaOffload = .{};
@@ -230,6 +233,10 @@ fn printUsage(io: std.Io) void {
         \\                        auto-disables it on novel content. Pass
         \\                        --no-pld to force-disable.
         \\  --no-pld            Force-disable Prompt Lookup Decoding.
+        \\  --no-batched-decode Decode one request at a time per model, each on
+        \\                        the serial single-slot path: greedy output is
+        \\                        deterministic however many clients arrive
+        \\                        together (throughput trades away).
         \\  --max-concurrent <n>  Sizes the request queue (n + 32 wait before a new
         \\                        one blocks) and caps how many decoders a long
         \\                        prefill admits a newcomer beside (default: 1).
@@ -922,6 +929,8 @@ pub fn main(init: std.process.Init) !void {
             server_mod.g_tool_autocorrect = false;
         } else if (std.mem.eql(u8, args[i], "--no-pld")) {
             enable_pld = false;
+        } else if (std.mem.eql(u8, args[i], "--no-batched-decode")) {
+            no_batched_decode = true;
         } else if (std.mem.eql(u8, args[i], "--pld-draft-len") and i + 1 < args.len) {
             i += 1;
             pld_draft_len = try std.fmt.parseInt(u32, args[i], 10);
@@ -1974,6 +1983,7 @@ fn withLaunchFlags(base: LoadParams, spec: SpecLoadFlags, kv: KVQuantConfig) Loa
     p.tokenize_cache_entries = server_mod.tokenize_cache_entries;
     p.launch_warmup_eager = warmup_eager;
     p.warmup_full = warmup_full;
+    p.no_batched_decode = no_batched_decode;
     p.ane_prefill = ane_prefill;
     p.ane = server_mod.launch().ane;
     p.ane_slots = ane_slots;

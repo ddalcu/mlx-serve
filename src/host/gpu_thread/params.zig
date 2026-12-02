@@ -62,6 +62,10 @@ pub const LoadParams = struct {
     /// checkpoint. `drafter_dir == ""` stopped meaning "off" the moment a
     /// checkpoint could carry its own, so the opt-out needs its own bit.
     no_drafter: bool = false,
+    /// `--no-batched-decode`: one request decodes at a time per model, each on
+    /// the serial single-slot path — greedy output is deterministic however
+    /// many clients arrive together.
+    no_batched_decode: bool = false,
     /// Auto-load the Qwen native MTP sidecar when the model dir ships one.
     mtp_enabled: bool = true,
     mtp_head_kv_quant: bool = false,

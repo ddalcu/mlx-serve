@@ -271,6 +271,8 @@ pub const Scheduler = struct {
     digest_mu: std.Io.Mutex = .init,
 
     max_concurrent: u32,
+    /// The launch's `--no-batched-decode` (`LoadParams`), read by admission.
+    no_batched_decode: bool,
     /// Phase A7 test hook: when true, `runDecodeTick` forces the batched
     /// kernel even at `active.len == 1`. Set via the `MLX_SERVE_FORCE_BATCHED`
     /// environment variable (`=1` to enable). Test-only — production uses
