@@ -617,8 +617,7 @@ const Q2 = struct {
 // ── mxfp8_qmv: e4m3 weights, an e8m0 exponent per 32 ──
 
 const fp8_launch = metal.Launch{ .name = "mlxserve_mxfp8_qmv", .inputs = &.{ "x", "w_q", "scales" }, .outputs = &.{"y"}, .source = kernelSource("kernels/qmm/mxfp8_qmv.metal"), .header = mxfp8_qmv.HEADER, .tg_bytes = 0, .m1 = 832, .m2 = 832, .min_gen = 16 };
-const fp8_nax_native_launch = metal.Launch{ .name = "mlxserve_mxfp8_nax_fp8", .inputs = &.{ "x", "w_q", "scales" }, .outputs = &.{"y"}, .source = mxfp8_nax.SOURCE, .header = mxfp8_nax.HEADER_NATIVE, .tg_bytes = 10240, .offline = false, .min_gen = 17 };
-const fp8_nax_dq_launch = metal.Launch{ .name = "mlxserve_mxfp8_nax_dq", .inputs = &.{ "x", "w_q", "scales" }, .outputs = &.{"y"}, .source = mxfp8_nax.SOURCE, .header = mxfp8_nax.HEADER_DQ, .tg_bytes = 20480, .offline = false, .min_gen = 17 };
+const fp8_nax_launch = metal.Launch{ .name = "mlxserve_mxfp8_nax", .inputs = &.{ "x", "w_q", "scales" }, .outputs = &.{"y"}, .source = mxfp8_nax.SOURCE, .header = mxfp8_nax.HEADER, .tg_bytes = 20480, .offline = false, .min_gen = 17 };
 
 /// An e4m3 byte's value (the OCP fn variant: no infinities; the kernel reads S.1111.111, MLX's NaN, as 480, so the
 /// fills never draw it).
@@ -636,7 +635,6 @@ fn Fp8Kernel(comptime is_nax: bool) type {
         rig: metal.Rig,
         launch: *const metal.Launch,
         dt: mlx.mlx_dtype,
-        use_native: bool,
         arena: std.heap.ArenaAllocator,
         shape: Shape = undefined,
         x: []f64 = &.{},
@@ -644,10 +642,9 @@ fn Fp8Kernel(comptime is_nax: bool) type {
         w: []f64 = &.{},
         args: [3]mlx.mlx_array = undefined,
 
-        fn init(a: std.mem.Allocator, dt: mlx.mlx_dtype, use_native: bool) Self {
-            const native = is_nax and dt == .float16 and use_native and mxfp8_nax.nativeFp8Supported();
-            const l = if (!is_nax) &fp8_launch else if (native) &fp8_nax_native_launch else &fp8_nax_dq_launch;
-            return .{ .rig = metal.Rig.init(a), .launch = l, .dt = dt, .use_native = native, .arena = .init(a) };
+        fn init(a: std.mem.Allocator, dt: mlx.mlx_dtype) Self {
+            const l = if (is_nax) &fp8_nax_launch else &fp8_launch;
+            return .{ .rig = metal.Rig.init(a), .launch = l, .dt = dt, .arena = .init(a) };
         }
 
         pub fn deinit(self: *Self) void {
@@ -657,7 +654,7 @@ fn Fp8Kernel(comptime is_nax: bool) type {
 
         pub fn geometry(self: *const Self, shape: Shape) ?metal.Geometry {
             if (is_nax) {
-                const p = mxfp8_nax.plan(self.dt, cInt(shape.rows), cInt(shape.n), cInt(shape.k), self.use_native) orelse return null;
+                const p = mxfp8_nax.plan(self.dt, cInt(shape.rows), cInt(shape.n), cInt(shape.k)) orelse return null;
                 var g = metal.Geometry{ .grid = .{ p.gx, p.gy, 1 }, .tg = .{ 32 * mxfp8_nax.NSG, 1, 1 } };
                 g.out(&.{ cInt(shape.rows), cInt(shape.n) }, self.dt);
                 g.dtype("T", self.dt);
@@ -745,7 +742,7 @@ fn Fp8Kernel(comptime is_nax: bool) type {
             xfm.device_gen_override = .{ .gen = 17, .phone = false };
             defer xfm.device_gen_override = null;
             const got = if (is_nax)
-                (try mxfp8_nax.linearWithNative(self.args[0], self.args[1], self.args[2], self.rig.stream(), self.use_native)) orelse return error.Declined
+                (try mxfp8_nax.linear(self.args[0], self.args[1], self.args[2], self.rig.stream())) orelse return error.Declined
             else
                 (try mxfp8_qmv.linear(self.args[0], self.args[1], self.args[2], self.rig.stream())) orelse return error.Declined;
             defer _ = mlx.mlx_array_free(got);
@@ -2241,17 +2238,11 @@ pub fn register(set: *kc.Set) !void {
     }
     inline for (rq_expert_registrations) |r| try set.add(Rq, .init(a, r[2], r[1]), affineSpec(r[0], .bf16, r[3], .{ .{}, .{}, .{} }, null), null);
     inline for (q2_registrations) |r| try set.add(Q2, .init(a, r[1]), affineSpec(r[0], host.elemOf(r[1].dt), r[2], q2Tiles(r[1].kind), null), null);
-    inline for (.{ .{ "mlxserve_mxfp8_qmv bf16", .bfloat16 }, .{ "mlxserve_mxfp8_qmv f16", .float16 } }) |r| try set.add(Fp8, .init(a, r[1], false), affineSpec(r[0], host.elemOf(r[1]), &fp8_served, .{ .{ .size = 4, .step = 1, .min = 1 }, .{}, .{ .size = 512, .step = 32, .min = 32 } }, null), null);
-    inline for (.{
-        .{ "mlxserve_mxfp8_nax bf16", mlx.mlx_dtype.bfloat16, false },
-        .{ "mlxserve_mxfp8_nax f16 dq", mlx.mlx_dtype.float16, false },
-        .{ "mlxserve_mxfp8_nax f16", mlx.mlx_dtype.float16, true },
-    }) |r| {
-        if (!r[2] or mxfp8_nax.nativeFp8Supported()) {
-            var sp = affineSpec(r[0], host.elemOf(r[1]), &fp8_nax_served, .{ .{ .size = 16, .step = 1, .min = 9 }, .{}, .{ .size = 32, .step = 32, .min = 32 } }, null);
-            sp.nax = true;
-            try set.add(Fp8Nax, .init(a, r[1], r[2]), sp, null);
-        }
+    inline for (.{ .{ "mlxserve_mxfp8_qmv bf16", .bfloat16 }, .{ "mlxserve_mxfp8_qmv f16", .float16 } }) |r| try set.add(Fp8, .init(a, r[1]), affineSpec(r[0], host.elemOf(r[1]), &fp8_served, .{ .{ .size = 4, .step = 1, .min = 1 }, .{}, .{ .size = 512, .step = 32, .min = 32 } }, null), null);
+    inline for (.{ .{ "mlxserve_mxfp8_nax bf16", mlx.mlx_dtype.bfloat16 }, .{ "mlxserve_mxfp8_nax f16", mlx.mlx_dtype.float16 } }) |r| {
+        var sp = affineSpec(r[0], host.elemOf(r[1]), &fp8_nax_served, .{ .{ .size = 16, .step = 1, .min = 9 }, .{}, .{ .size = 32, .step = 32, .min = 32 } }, null);
+        sp.nax = true;
+        try set.add(Fp8Nax, .init(a, r[1]), sp, null);
     }
     inline for (sq_registrations) |r| inline for (.{ 4, 6, 8 }) |bits| {
         const rows = if (r[1] > 0) std.fmt.comptimePrint(", {d} row{s}", .{ r[1], if (r[1] > 1) "s" else "" }) else "";
@@ -2300,8 +2291,7 @@ test "kernel contract qmm: each declared launch is the shipped wrapper's, byte f
     defer set.deinit();
     try register(&set);
     var at: usize = 0;
-    const fp8_nax_count: usize = if (mxfp8_nax.nativeFp8Supported()) 3 else 2;
-    inline for (.{ .{ Rq, rq_registrations.len + rq_expert_registrations.len }, .{ Q2, q2_registrations.len }, .{ Fp8, 2 }, .{ Fp8Nax, fp8_nax_count }, .{ Sq, sq_registrations.len * 3 - 4 }, .{ Lane, lane_registrations.len }, .{ Nax2, 2 }, .{ Int8, 2 }, .{ Router, 1 }, .{ Iq, 2 }, .{ LaneInt8, 3 }, .{ LaneQuant, 2 } }) |fam| {
+    inline for (.{ .{ Rq, rq_registrations.len + rq_expert_registrations.len }, .{ Q2, q2_registrations.len }, .{ Fp8, 2 }, .{ Fp8Nax, 2 }, .{ Sq, sq_registrations.len * 3 - 4 }, .{ Lane, lane_registrations.len }, .{ Nax2, 2 }, .{ Int8, 2 }, .{ Router, 1 }, .{ Iq, 2 }, .{ LaneInt8, 3 }, .{ LaneQuant, 2 } }) |fam| {
         for (set.kernels.items[at..][0..fam[1]]) |k| {
             const t: *fam[0] = @ptrCast(@alignCast(k.ctx));
             // simd_qmm's prep rides the frag chain; the tensor-unit kernels need NAX.

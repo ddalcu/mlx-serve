@@ -1,5 +1,5 @@
-// MXFP8 matmul2d(16, 32, 32) NAX kernel for 9..32 rows on M5+ GPUs (Metal 4.1+).
-// Uses 16x32x32 tiles (Metal 4.1 matmul2d(8, 32, 32) on FP8 returns zeros on M5).
+// MXFP8 cooperative TG-dequant matmul2d(16, 32, 32) NAX kernel for 9..32 rows on M5 (macOS 26.2+; BM in {16, 32}).
+// Uses 16x32x32 tiles with TG staging (e4m3->T once per K-group, shared with K-split partials so 6 SGs stay under 21 KB).
 // Reads M, N, K from x_shape / w_q_shape so one pipeline serves all projection shapes.
 const int K = x_shape[x_ndim - 1];
 int M = 1;
@@ -14,99 +14,6 @@ const int rows = min(BM, M - m0);
 const int cols = min(32, N - n0);
 const uint sg_id = simdgroup_index_in_threadgroup;
 
-#ifdef MXFP8_NAX_NATIVE
-#ifndef __HAVE_METAL_FP8_E4M3_FORMAT_TYPE__
-#error "MXFP8_NAX_NATIVE requires Metal 4.1 __HAVE_METAL_FP8_E4M3_FORMAT_TYPE__"
-#endif
-// Native FP8 path (T = half on Metal 4.1): register e8m0 scale FMA avoids tensor_blockwise indirection.
-threadgroup float partial[(NSG > 1 ? NSG - 1 : 1)][16 * 32];
-
-tensor<device half, dextents<int, 2>, tensor_inline> A(
-    (device half*)x + (size_t)m0 * K,
-    dextents<int, 2>(K, rows),
-    array<int, 2>{1, K});
-tensor<device metal_fp8_e4m3_format, dextents<int, 2>, tensor_inline> B(
-    (device uchar*)w_q + (size_t)n0 * K,
-    dextents<int, 2>(K, cols),
-    array<int, 2>{1, K});
-
-constexpr auto desc = matmul2d_descriptor(
-    16, 32, 32, false, true, false,
-    matmul2d_descriptor::mode::multiply);
-matmul2d<desc, execution_simdgroup> op;
-
-auto a0 = A.template slice<32, 16>(0, 0);
-auto b0 = B.template slice<32, 32>(0, 0);
-auto ct_tmp = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
-auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
-_Pragma("unroll")
-for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
-
-const device uchar* sc_base = scales + (size_t)n0 * KG;
-for (int g = int(sg_id); g < KG; g += NSG) {
-    if (rows == 16 && cols == 32) {
-        auto tA = A.template slice<32, 16>(g * 32, 0);
-        auto tB = B.template slice<32, 32>(g * 32, 0);
-        op.run(tA, tB, ct_tmp);
-    } else {
-        auto tA = A.slice(g * 32, 0);
-        auto tB = B.slice(g * 32, 0);
-        op.run(tA, tB, ct_tmp);
-    }
-    _Pragma("unroll")
-    for (uint16_t i = 0; i < ct_tmp.get_capacity(); ++i) {
-        if (ct_tmp.is_valid_element(i)) {
-            auto idx = ct_tmp.get_multidimensional_index(i);
-            const int col = min(int(idx[0]), cols - 1);
-            const uint e = uint(sc_base[col * KG + g]);
-            // e8m0 as 2^(e - 127); hardware decodes e4m3 directly with no 2^-8 offset.
-            const float sc = as_type<float>(e == 0u ? 0x400000u : (e == 255u ? 0x7FC00000u : (e << 23)));
-            acc[i] = fma(ct_tmp[i], sc, acc[i]);
-        }
-    }
-}
-
-if constexpr (NSG == 1) {
-    _Pragma("unroll")
-    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
-        if (acc.is_valid_element(i)) {
-            auto idx = acc.get_multidimensional_index(i);
-            if (idx[1] < rows && idx[0] < cols) {
-                y[(size_t)(m0 + idx[1]) * N + n0 + idx[0]] = T(acc[i]);
-            }
-        }
-    }
-} else {
-    if (sg_id > 0) {
-        _Pragma("unroll")
-        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
-            if (acc.is_valid_element(i)) {
-                auto idx = acc.get_multidimensional_index(i);
-                partial[sg_id - 1][idx[1] * 32 + idx[0]] = acc[i];
-            }
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg_id == 0) {
-        _Pragma("unroll")
-        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
-            if (acc.is_valid_element(i)) {
-                auto idx = acc.get_multidimensional_index(i);
-                if (idx[1] < rows && idx[0] < cols) {
-                    float sum = acc[i];
-                    const int off = int(idx[1]) * 32 + int(idx[0]);
-                    _Pragma("unroll")
-                    for (int s = 0; s < NSG - 1; ++s) sum += partial[s][off];
-                    y[(size_t)(m0 + idx[1]) * N + n0 + idx[0]] = T(sum);
-                }
-            }
-        }
-    }
-}
-
-#else
-// Cooperative dequant-in-TG path (supports bfloat16 and Metal 4.0 fallback; BM in {16, 32}).
-// Shares TG storage between per-SG dequant tiles and K-split partial sums so 6 SGs stay under 21 KB.
 const uint lane = thread_index_in_simdgroup;
 constexpr int MT = BM / 16;
 constexpr int TG_FLOATS = (NSG * 32 * 20) > ((NSG > 1 ? NSG - 1 : 1) * BM * 32)
@@ -264,4 +171,3 @@ if constexpr (NSG == 1) {
         }
     }
 }
-#endif
