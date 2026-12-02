@@ -112,6 +112,9 @@ fn towerKey(config: *const ModelConfig, key: []const u8) bool {
 fn loadSplit(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, config: *ModelConfig, tower: ?*model.Weights) !model.Weights {
     var w = try model.loadModelWeights(io, a, model_dir, config, tower != null);
     errdefer w.deinit();
+    // Materialize lazy CPU-stream safetensors loads before any GPU op commits a
+    // Metal command buffer that could time out waiting on slow disk I/O.
+    try w.evalAll();
     try model.narrowHadamardPackTables(config, &w, mlx.gpuStream());
     const t = tower orelse return w;
     // A plugin running its own towers reads their tensors through its load, beside the trunk's.

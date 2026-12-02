@@ -29,7 +29,7 @@ pub fn warmup(self: *Transformer, verify_rows: u32) !void {
             _ = mlx.mlx_vector_array_append_value(eval_vec, entry.keys);
             _ = mlx.mlx_vector_array_append_value(eval_vec, entry.values);
         }
-        _ = mlx.mlx_eval(eval_vec);
+        try mlx.check(mlx.mlx_eval(eval_vec));
     }
     _ = mlx.mlx_clear_cache();
 
@@ -53,7 +53,7 @@ pub fn warmup(self: *Transformer, verify_rows: u32) !void {
                 _ = mlx.mlx_vector_array_append_value(eval_vec, entry.keys);
                 _ = mlx.mlx_vector_array_append_value(eval_vec, entry.values);
             }
-            _ = mlx.mlx_eval(eval_vec);
+            try mlx.check(mlx.mlx_eval(eval_vec));
         }
         _ = mlx.mlx_clear_cache();
         try self.resetCache();
@@ -80,7 +80,7 @@ pub fn sweepWidth(self: *Transformer, width: u32) !void {
             _ = mlx.mlx_vector_array_append_value(eval_vec, entry.keys);
             _ = mlx.mlx_vector_array_append_value(eval_vec, entry.values);
         }
-        _ = mlx.mlx_eval(eval_vec);
+        try mlx.check(mlx.mlx_eval(eval_vec));
     }
     _ = mlx.mlx_clear_cache();
     try self.resetCache();

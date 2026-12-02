@@ -1585,6 +1585,11 @@ fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: 
         return err;
     };
     defer w.deinit();
+    w.evalAll() catch |err| {
+        log.err("[dist] worker load failed: {s}\n", .{@errorName(err)});
+        sendMsg(link, .{ MAGIC, LOAD_FAILED, 0, 0, 0, 0, 0, 0 }, 0) catch {};
+        return err;
+    };
     const binding = config.plugin orelse return error.NotPluginServed;
     const m = dsv41_mod.init(allocator, @import("../../../plugins/deepseek_v41/config.zig").of(&binding.parsed), &w, mlx.gpuStream(), .{ .pair = config.dist_dsv41, .tp = config.dist_shard, .dspark = pl.stages, .draft_shard = pl.stages, .tp_sum = @enumFromInt(pl.sum), .head_8bit = pl.head8, .pack_dir = if (pl.mode == .tensor) dir else null }) catch |err| {
         log.err("[dist] worker load failed: {s}\n", .{@errorName(err)});
@@ -2202,6 +2207,7 @@ fn load(io: std.Io, allocator: std.mem.Allocator, dir: []const u8, config: *mode
     }
     var w = try model_mod.loadModelWeights(io, allocator, dir, config, false);
     errdefer w.deinit();
+    try w.evalAll();
     var t = try Qwen4Trunk.init(io, allocator, config.*, &w);
     errdefer t.deinit();
     _ = mlx.applyWiredPolicy();

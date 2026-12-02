@@ -144,6 +144,36 @@ pub const Weights = struct {
     pub fn count(self: *const Weights) u32 {
         return @intCast(self.map.count());
     }
+
+    pub const EVAL_BATCH_SIZE: usize = 64;
+
+    /// Materialize lazy CPU-stream weight loads in bounded batches so slow
+    /// disk I/O completes before any Metal command buffer depends on them.
+    pub fn evalAll(self: *const Weights) !void {
+        return self.evalBatched(EVAL_BATCH_SIZE);
+    }
+
+    pub fn evalBatched(self: *const Weights, batch_size: usize) !void {
+        const limit = @max(batch_size, 1);
+        var vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(vec);
+        var pending: usize = 0;
+        var it = self.map.valueIterator();
+        while (it.next()) |arr| {
+            if (arr.ctx == null) continue;
+            _ = mlx.mlx_vector_array_append_value(vec, arr.*);
+            pending += 1;
+            if (pending >= limit) {
+                try mlx.check(mlx.mlx_eval(vec));
+                _ = mlx.mlx_vector_array_free(vec);
+                vec = mlx.mlx_vector_array_new();
+                pending = 0;
+            }
+        }
+        if (pending > 0) {
+            try mlx.check(mlx.mlx_eval(vec));
+        }
+    }
 };
 
 /// The set of shard basenames in `model.safetensors.index.json`'s `weight_map`,
@@ -280,4 +310,64 @@ test "resident: a release drops the source's own handle, and refuses one it does
     try testing.expectEqual(@as(?*anyopaque, null), src.tensor("x.weight").ctx);
     try testing.expect(src.tensor("y.weight").ctx != null);
     try testing.expectEqual(@as(u32, 1), r.weights.count());
+}
+
+test "resident: evalAll and evalBatched handle an empty map cleanly" {
+    var w = Weights.init(testing.allocator);
+    defer w.deinit();
+    try w.evalAll();
+    try w.evalBatched(0);
+    try w.evalBatched(2);
+}
+
+test "resident: evalBatched materializes all lazy safetensors arrays across multiple batches" {
+    const allocator = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const dir_path = path_buf[0..try tmp_dir.dir.realPath(io, &path_buf)];
+    const st_path = try std.fmt.allocPrintSentinel(allocator, "{s}/tiny.safetensors", .{dir_path}, 0);
+    defer allocator.free(st_path);
+
+    const names = [_][:0]const u8{ "t0.weight", "t1.weight", "t2.weight", "t3.weight", "t4.weight" };
+    {
+        const map = mlx.mlx_map_string_to_array_new();
+        defer _ = mlx.mlx_map_string_to_array_free(map);
+        const meta = mlx.mlx_map_string_to_string_new();
+        defer _ = mlx.mlx_map_string_to_string_free(meta);
+        const shape = [_]c_int{4};
+        for (names, 0..) |name, idx| {
+            const base: f32 = @floatFromInt(idx + 1);
+            const vals = [_]f32{ base, base + 0.25, base + 0.5, base + 0.75 };
+            const arr = mlx.mlx_array_new_data(&vals, &shape, 1, .float32);
+            defer _ = mlx.mlx_array_free(arr);
+            _ = mlx.mlx_map_string_to_array_insert(map, name.ptr, arr);
+        }
+        try mlx.check(mlx.mlx_save_safetensors(st_path.ptr, map, meta));
+    }
+
+    var w = try loadWeightsFile(allocator, dir_path, "tiny.safetensors");
+    defer w.deinit();
+    try testing.expectEqual(@as(u32, names.len), w.count());
+    try w.evalBatched(2);
+
+    // Poison the file in place so any still-lazy Load reads garbage.
+    const fd = std.c.open(st_path.ptr, .{ .ACCMODE = .WRONLY }, @as(std.c.mode_t, 0));
+    try testing.expect(fd >= 0);
+    defer _ = std.c.close(fd);
+    const size = std.c.lseek(fd, 0, std.c.SEEK.END);
+    try testing.expect(size > 0);
+    const poison = try allocator.alloc(u8, @intCast(size));
+    defer allocator.free(poison);
+    @memset(poison, 0xff);
+    _ = std.c.pwrite(fd, poison.ptr, poison.len, 0);
+
+    for (names, 0..) |name, idx| {
+        const arr = w.get(name) orelse return error.MissingWeight;
+        const base: f32 = @floatFromInt(idx + 1);
+        const expected = [_]f32{ base, base + 0.25, base + 0.5, base + 0.75 };
+        const ptr = mlx.mlx_array_data_float32(arr) orelse return error.NotMaterialized;
+        try testing.expectEqualSlices(f32, &expected, ptr[0..4]);
+    }
 }
