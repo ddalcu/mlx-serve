@@ -136,7 +136,8 @@ fn say(v: Verdict, at: Gate, name: []const u8, comptime fmt: []const u8, args: a
 /// A shape for the single-shape gates: the first served one with `lo` to `hi` rows.
 fn small(s: c.Spec, lo: usize, hi: usize) c.Shape {
     var x = s.served[0];
-    x.rows = std.math.clamp(x.rows, lo, hi);
+    const min_r = @max(lo, s.tiles[0].min);
+    x.rows = std.math.clamp(x.rows, min_r, @max(hi, min_r));
     return x;
 }
 
