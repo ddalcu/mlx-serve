@@ -4658,7 +4658,6 @@ fn maxAbsDiff(x: []const f32, y: []const f32) f32 {
 // `Forward.adapter_id`) serves the fold's rows — within 2^-12 of the logit scale at f32, the fold's
 // argmax off the base's, the alias's argmax equal to the fold's row by row; an unknown adapter id refuses.
 test "inkling2 lora: the launch's fold and its alias's runtime refs serve the same rows" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
