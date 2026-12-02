@@ -4593,8 +4593,10 @@ fn writeAdapter(a: std.mem.Allocator, io: std.Io, tmp: *std.testing.TmpDir) !voi
 
 /// The fixture staged in `tmp` (files written by the caller), loaded through the plugin table with the
 /// tmp dir as its `model_dir` — where a launch's adapters key. `closeStaged` unloads it. Mirrors
-/// `conformance.Loaded.openWith`, but over a caller-staged dir instead of a fresh fixture copy.
-fn openStaged(a: std.mem.Allocator, dir_path: []const u8, gpu: bool) !conformance.Loaded {
+/// `conformance.Loaded.openWith`, but over a caller-staged dir instead of a fresh fixture copy. On the CPU
+/// stream: on NAX, MLX's f32 matmul past one row is TF32, and on the random fixture that flips expert picks,
+/// so two GPU forwards of different arithmetic (a folded weight against a delta added after) are not comparable.
+fn openStaged(a: std.mem.Allocator, dir_path: []const u8) !conformance.Loaded {
     const io = testing.io;
     var stale: [512]u8 = undefined;
     if (mlx.takeError(&stale)) |why| std.debug.print("[inkling2 lora] dropped an earlier test's MLX error ({s})\n", .{why});
@@ -4602,7 +4604,7 @@ fn openStaged(a: std.mem.Allocator, dir_path: []const u8, gpu: bool) !conformanc
         .name = plugin.plugin.name,
         .table = &plugin.table,
         .staged = undefined,
-        .stream = if (gpu) mlx.mlx_default_gpu_stream_new() else mlx.mlx_default_cpu_stream_new(),
+        .stream = mlx.mlx_default_cpu_stream_new(),
     };
     errdefer _ = mlx.mlx_stream_free(pack.stream);
     const cfg_json = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/config.json", .{dir_path}), a, .limited(1 << 20));
@@ -4653,9 +4655,8 @@ fn maxAbsDiff(x: []const f32, y: []const f32) f32 {
 
 // Bar: the launch's single `--lora` folds into the dense attention weights before the joins and changes
 // the served rows; the same adapter through a `--lora-module` alias's runtime refs (a per-request
-// `Forward.adapter_id`) serves the fold's rows — each arm's delta against an f32 CPU forward of the
-// same launch held within k·2^-8 of the reference delta, the fold's argmax off the base's, the
-// alias's argmax equal to the fold's row by row; an unknown adapter id refuses.
+// `Forward.adapter_id`) serves the fold's rows — within 2^-12 of the logit scale at f32, the fold's
+// argmax off the base's, the alias's argmax equal to the fold's row by row; an unknown adapter id refuses.
 test "inkling2 lora: the launch's fold and its alias's runtime refs serve the same rows" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = testing.allocator;
@@ -4674,7 +4675,6 @@ test "inkling2 lora: the launch's fold and its alias's runtime refs serve the sa
     var pbuf: [1024]u8 = undefined;
     const path = try ar.dupe(u8, pbuf[0..try tmp.dir.realPath(io, &pbuf)]);
     const adapter_dir = try std.fmt.allocPrint(ar, "{s}/adapter", .{path});
-    const gpu = true;
     defer lora_stack.setLaunch("", null, &.{});
 
     const logitRows = struct {
@@ -4685,9 +4685,9 @@ test "inkling2 lora: the launch's fold and its alias's runtime refs serve the sa
         }
     }.one;
 
-    // The reference pack's attention weights' dtype, read off the loaded model: the fixture ships
-    // F32 safetensors with no quantization, so the CPU stage's matmuls run f32 end to end.
-    const refWeightsF32 = struct {
+    // The attention weights' dtype, read off the loaded model: the fixture ships F32 safetensors with
+    // no quantization, so every arm's matmuls run f32 end to end.
+    const weightsF32 = struct {
         fn check(pack: *conformance.Loaded) !void {
             const m: *plugin.Loaded = @ptrCast(@alignCast(pack.model));
             for (m.layers) |*lay| {
@@ -4697,61 +4697,34 @@ test "inkling2 lora: the launch's fold and its alias's runtime refs serve the sa
     }.check;
 
     lora_stack.setLaunch(path, null, &.{});
-    var base = try openStaged(ar, path, gpu);
+    var base = try openStaged(ar, path);
     defer closeStaged(&base);
     const logits0 = try logitRows(a, &base, 0);
     defer a.free(logits0);
 
     // The fold: `--lora` with the CLI's `:0.5` override.
     lora_stack.setLaunch(path, .{ .path = adapter_dir, .scale = 0.5 }, &.{});
-    var folded = try openStaged(ar, path, gpu);
+    var folded = try openStaged(ar, path);
     defer closeStaged(&folded);
     const logits1 = try logitRows(a, &folded, 0);
     defer a.free(logits1);
 
     // The alias: the same adapter at runtime, selected per request by `Forward.adapter_id`.
     lora_stack.setLaunch(path, null, &.{.{ .alias = "pi", .path = adapter_dir, .scale = 0.5, .id = 42 }});
-    var rt = try openStaged(ar, path, gpu);
+    var rt = try openStaged(ar, path);
     defer closeStaged(&rt);
     const logits2 = try logitRows(a, &rt, 42);
     defer a.free(logits2);
 
-    // The f32 REFERENCE forwards: base and folded launches staged on the CPU stream — the plugin's
-    // whole forward at f32 (the fixture is tiny: hidden 64, rank 1, 8 layers; the fixture ships F32
-    // tensors with no quantization, asserted below). Each GPU arm is compared by its DELTA — its
-    // logits minus the same device's base — against the reference's fold-minus-base: the adapter's
-    // own contribution, independent of how a family's base forward rounds. The base GPU-vs-CPU
-    // spread is printed, not asserted: it is the family's number, not the adapter's.
-    lora_stack.setLaunch(path, .{ .path = adapter_dir, .scale = 0.5 }, &.{});
-    var ref_pack = try openStaged(ar, path, false);
-    defer closeStaged(&ref_pack);
-    const logits_ref = try logitRows(a, &ref_pack, 0);
-    defer a.free(logits_ref);
-    try refWeightsF32(&ref_pack);
-    lora_stack.setLaunch(path, null, &.{});
-    var base_ref_pack = try openStaged(ar, path, false);
-    defer closeStaged(&base_ref_pack);
-    const logits_base_ref = try logitRows(a, &base_ref_pack, 0);
-    defer a.free(logits_base_ref);
-    // k·2^-8 of the delta's scale: bf16's roundoff times the chain's rounding steps, orders below
-    // the fold's own move, so a dropped, doubled or mis-split delta cannot meet it.
-    const k: f32 = 8;
-    const ulp_bf16: f32 = 1.0 / 256.0;
-    var delta_scale: f32 = 0;
-    var d_base_ref: f32 = 0;
-    var d_fold_delta: f32 = 0;
-    var d_rt_delta: f32 = 0;
-    for (logits_ref, logits_base_ref, logits0, logits1, logits2) |lr, lbr, l0, l1, l2| {
-        const rd = lr - lbr;
-        delta_scale = @max(delta_scale, @abs(rd));
-        d_base_ref = @max(d_base_ref, @abs(l0 - lbr));
-        d_fold_delta = @max(d_fold_delta, @abs((l1 - l0) - rd));
-        d_rt_delta = @max(d_rt_delta, @abs((l2 - l0) - rd));
-    }
-    const bound = k * ulp_bf16 * delta_scale;
-    std.debug.print("[inkling2 lora] base-vs-cpubase {d:.6}, fold-delta-vs-ref {d:.6}, rt-delta-vs-ref {d:.6}, bound {d:.6} (k={d:.0}, |delta|max {d:.6})\n", .{ d_base_ref, d_fold_delta, d_rt_delta, bound, k, delta_scale });
-    try testing.expect(d_fold_delta <= bound);
-    try testing.expect(d_rt_delta <= bound);
+    try weightsF32(&folded);
+    try weightsF32(&rt);
+    // W + s·(B@A) against y + s·(x@A)@B: the same sum in another order, so f32 rounding apart
+    // (measured ~1e-5 of the scale); a dropped, doubled or misplaced delta moves the logits by the
+    // fold's whole size, far past 2^-12 of the scale.
+    var logit_scale: f32 = 0;
+    for (logits1) |x| logit_scale = @max(logit_scale, @abs(x));
+    const d_rt_fold = maxAbsDiff(logits2, logits1);
+    try testing.expect(d_rt_fold <= logit_scale / 4096.0);
     // The fold moves the answer off the base's, and the alias serves the fold's rows (per row:
     // the argmax matches, and where the fold moved it off the base's, so does the alias's).
     const d_fold = maxAbsDiff(logits1, logits0);
@@ -4774,7 +4747,7 @@ test "inkling2 lora: the launch's fold and its alias's runtime refs serve the sa
 
     // An adapter id no launch module answers to refuses the forward.
     lora_stack.setLaunch(path, null, &.{.{ .alias = "pi", .path = adapter_dir, .scale = 0.5, .id = 42 }});
-    var rt2 = try openStaged(ar, path, gpu);
+    var rt2 = try openStaged(ar, path);
     defer closeStaged(&rt2);
     var cache3 = try test_cache.TestCache.init(a, rt2.parsed.shell.num_hidden_layers);
     defer cache3.deinit();
