@@ -1,7 +1,10 @@
-//! Static C extern bindings matching `lib/stb_image.h` (stb_image v2.30).
-//! Re-verify signatures against `lib/stb_image.h` on upstream bumps.
+//! Static C extern bindings to the private stb_image decoder in `lib/stb_image_impl.c`.
 
-pub extern "c" fn stbi_load_from_memory(
+pub const stbi_load_from_memory = mlxserve_stbi_load_from_memory;
+pub const stbi_info_from_memory = mlxserve_stbi_info_from_memory;
+pub const stbi_image_free = mlxserve_stbi_image_free;
+
+extern "c" fn mlxserve_stbi_load_from_memory(
     buffer: [*]const u8,
     len: c_int,
     x: ?*c_int,
@@ -10,7 +13,7 @@ pub extern "c" fn stbi_load_from_memory(
     desired_channels: c_int,
 ) ?[*]u8;
 
-pub extern "c" fn stbi_info_from_memory(
+extern "c" fn mlxserve_stbi_info_from_memory(
     buffer: [*]const u8,
     len: c_int,
     x: ?*c_int,
@@ -18,4 +21,4 @@ pub extern "c" fn stbi_info_from_memory(
     comp: ?*c_int,
 ) c_int;
 
-pub extern "c" fn stbi_image_free(retval_from_stbi_load: ?*anyopaque) void;
+extern "c" fn mlxserve_stbi_image_free(retval_from_stbi_load: ?*anyopaque) void;
