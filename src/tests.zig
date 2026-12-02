@@ -89,6 +89,7 @@ test {
     _ = @import("plugins/qwen3_5/ane_test.zig");
     _ = @import("plugins/qwen3_5/streamed_test.zig");
     _ = @import("plugins/flint/proof_test.zig");
+    _ = @import("plugins/ergo/proof_test.zig");
     _ = @import("plugins/llama/proof_test.zig");
     _ = @import("engines/mlx/kv/cache_ops.zig");
     _ = @import("engines/ds4/engine.zig");
