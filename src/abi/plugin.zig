@@ -159,7 +159,16 @@ pub const Caps = packed struct(u64) {
     /// `launchFor`) and fails when it cannot. Without it the host refuses a model the launch names adapters for, by
     /// name, before reading a weight: never served bare.
     lora: bool = false,
-    _: u29 = 0,
+    /// The prefill's last chunk and its final span (the last token, and the snapshot backoff's rows) are one forward,
+    /// which files the backoff checkpoint inside its rows (`Forward.ssm_checkpoints`, `CacheOps.checkpoint`): a prompt
+    /// costs one forward fewer, and its rows then agree with a restore of it in the order class, not bit for bit. The
+    /// host honors it only where the NAX verify kernels are available (M5 and later): a parse cannot ask the device.
+    folds_prompt_tail: bool = false,
+    /// A prompt chunk's boundary schedules the chunk's arrays and releases the pool's free buffers while the GPU
+    /// finishes the chunk, then clears once more after the wait. The same kernels run in the same order, so every value
+    /// is unchanged. The host honors it only where the NAX verify kernels are available (M5 and later).
+    clears_pool_early: bool = false,
+    _: u27 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -1265,6 +1274,15 @@ test "abi plugin: caps fit one word with the generic defaults" {
     try testing.expectEqual(@as(usize, 8), @sizeOf(Caps));
     const c: Caps = .{};
     try testing.expect(c.prefix_cache and c.batch_per_slot_attn and c.batch_pads_kv and !c.batches_decode);
+}
+
+// Bar: the two prompt-chunk caps follow `lora`, so a caps word from a plugin built before them reads both unset (the
+// engine then runs its chunks, the tail span and the plain pool clear).
+test "abi plugin: an older plugin's caps word ends at lora, and reads folds_prompt_tail and clears_pool_early unset" {
+    try testing.expectEqual(@bitOffsetOf(Caps, "lora") + 1, @bitOffsetOf(Caps, "folds_prompt_tail"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "folds_prompt_tail") + 1, @bitOffsetOf(Caps, "clears_pool_early"));
+    const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "folds_prompt_tail")) - 1);
+    try testing.expect(older.lora and !older.folds_prompt_tail and !older.clears_pool_early);
 }
 
 test "abi plugin: an older plugin's caps word ends before prompt_last_row, which it reads unset" {

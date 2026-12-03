@@ -38,6 +38,12 @@ Memory bills + admission:
 - **macOS shows memory MLX returned about a second late** (`system.ReturnLag`, added in both figures and always fed the free one): the re-check right after an eviction or an unload read the old figure and refused a prompt that fit (#987); a new allocation takes that memory at once, so it is credited until the OS shows it.
 - **macOS also shows MLX's NEW buffers late** (`outside_model.settled`): a streamed bank's open read non-file memory below the server's own footprint and took the trunk's size as room. The open takes in use as at least what was outside the server at the load's start plus its footprint now; a reading still below the footprint is refused by name.
 - **A streamed bank's rooms are billed at the 16K + 1K cell, so every budget gives up the bills' growth to the context limit** (`Fit.grow_*`, `billsBudget`): the bills-only arm ignored it and billed no KV past the cell.
+- **Two prompt-chunk caps a model asks for, honored on NAX only** (`dispatch.foldsPromptTail`, `clearsPoolEarly`):
+  `Caps.folds_prompt_tail` stops the chunk loop before its last chunk and forwards it with the tail span, the backoff
+  checkpoint filed from inside (`Forward.ssm_checkpoints`, `Run.prompt_checkpoints`): order class against a restore;
+  `Caps.clears_pool_early` releases the pool while the GPU finishes a chunk, the same kernels in the same order. A
+  parse cannot ask the device, so the engine adds the NAX check (M5, where both were measured); elsewhere it runs its
+  own chunks and clear. Guards: the two `plugin forward` proofs.
 - **Every request is re-billed against LIVE memory before prefill** (`slotHoldsForMemory`): no fit + company = back to `pending`; alone it proceeds. Guard: `tests/test_memory_pressure_4way.sh`.
 - **A held slot never holds back its batch, until it has waited `HELD_DRAIN_AFTER_NS`** (`prefillBatch`): only it returns to `pending` and the rest prefill; past the bound the rest go back with it so the live set drains (#1399). Guard: `tests/test_admission_held_batch.sh`.
 - **A generation's growth is billed to the KV reserve's HEADROOM, never the auto budget** (`glm5PrefillMemoryNeeded`): an omitted `max_tokens` is the rest of a 1M window, and pricing that answer refused a 431-token prompt at 43 GB beside 36 GB free.
