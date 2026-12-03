@@ -21,7 +21,7 @@ final class NewChatTogglesTests: XCTestCase {
     func testANewChatStartsWithTheLastSentSwitches() {
         var s = ChatSession()
         NewChatToggles.seed(&s, last: NewChatToggles(tools: true, thinking: true, reasoningEffort: .medium, mcp: true),
-                            globalMCP: false)
+                            globalMCP: false, toolsOnlyWhenAsked: false)
         XCTAssertEqual(s.mode, .agent)
         XCTAssertTrue(s.enableThinking)
         XCTAssertEqual(s.reasoningEffort, .medium)
@@ -31,7 +31,7 @@ final class NewChatTogglesTests: XCTestCase {
     func testSwitchesTurnedOffLastTimeStayOff() {
         var s = ChatSession()
         NewChatToggles.seed(&s, last: NewChatToggles(tools: false, thinking: false, reasoningEffort: .low, mcp: false),
-                            globalMCP: true)
+                            globalMCP: true, toolsOnlyWhenAsked: false)
         XCTAssertEqual(s.mode, .chat)
         XCTAssertFalse(s.enableThinking)
         XCTAssertFalse(s.useMCP)
@@ -39,7 +39,7 @@ final class NewChatTogglesTests: XCTestCase {
 
     func testWithNothingRecordedTheOldDefaultsApply() {
         var s = ChatSession()
-        NewChatToggles.seed(&s, last: nil, globalMCP: true)
+        NewChatToggles.seed(&s, last: nil, globalMCP: true, toolsOnlyWhenAsked: false)
         XCTAssertEqual(s.mode, .chat)
         XCTAssertFalse(s.enableThinking)
         XCTAssertTrue(s.useMCP)
@@ -49,7 +49,7 @@ final class NewChatTogglesTests: XCTestCase {
         var s = ChatSession()
         s.agentId = UUID()
         NewChatToggles.seed(&s, last: NewChatToggles(tools: true, thinking: true, reasoningEffort: .high, mcp: true),
-                            globalMCP: true)
+                            globalMCP: true, toolsOnlyWhenAsked: false)
         XCTAssertEqual(s.mode, .chat)
         XCTAssertFalse(s.enableThinking)
         XCTAssertFalse(s.useMCP)

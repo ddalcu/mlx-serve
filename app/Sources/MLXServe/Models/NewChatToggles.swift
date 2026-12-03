@@ -28,7 +28,7 @@ struct NewChatToggles: Codable, Equatable {
     /// With "Only use tools when I ask" on, Tools and MCP are never inherited:
     /// they reach the model only where the user turns them on in that chat.
     static func seed(_ session: inout ChatSession, last: NewChatToggles?, globalMCP: Bool,
-                     toolsOnlyWhenAsked: Bool = false) {
+                     toolsOnlyWhenAsked: Bool) {
         guard session.agentId == nil else { return }
         session.useMCP = globalMCP
         guard let last else { return }
