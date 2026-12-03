@@ -12,6 +12,9 @@ const trimLeakedToolMarkup = @import("../tools/markup_trim.zig").trimLeakedToolM
 const trimTrailingThinkClosers = @import("think_tags.zig").trimTrailingThinkClosers;
 const stripTrailingThinkOpen = @import("think_tags.zig").stripTrailingThinkOpen;
 const ThinkSplit = @import("think_tags.zig").ThinkSplit;
+const CTRL_THINK_OPEN = @import("think_tags.zig").CTRL_THINK_OPEN;
+const CTRL_THINK_CLOSE = @import("think_tags.zig").CTRL_THINK_CLOSE;
+const CTRL_TURN_END = @import("think_tags.zig").CTRL_TURN_END;
 const splitInklingChannels = @import("inkling.zig").splitInklingChannels;
 const splitHarmonyChannels = @import("harmony.zig").splitHarmonyChannels;
 const splitMuseChannels = @import("muse.zig").splitMuseChannels;
@@ -139,23 +142,30 @@ pub fn splitThinkBlockKeepingMarkup(text: []const u8, thinking: bool, opened_by_
         } else if (std.mem.startsWith(u8, content, "<|channel>")) {
             content = content[10..];
         }
-        return .{ .reasoning_content = null, .content = std.mem.trimStart(u8, content, "\n ") };
+        var out_content = std.mem.trimStart(u8, content, "\n ");
+        if (std.mem.endsWith(u8, std.mem.trimEnd(u8, out_content, "\n \t\r"), CTRL_TURN_END)) {
+            out_content = trimTrailingThinkClosers(out_content);
+        }
+        return .{ .reasoning_content = null, .content = out_content };
     }
-    return .{ .reasoning_content = null, .content = text };
+    return .{ .reasoning_content = null, .content = if (std.mem.endsWith(u8, text, CTRL_TURN_END)) text[0 .. text.len - CTRL_TURN_END.len] else text };
 }
 
-const ThinkOpen = struct { pos: usize, after: usize, is_think_style: bool };
+pub const ThinkStyle = enum { think, channel, ctrl };
+const ThinkOpen = struct { pos: usize, after: usize, style: ThinkStyle };
 
 /// Earliest think/thought opener at or after `from` (either tag family;
-/// the think style covers both `<think>` and the Hy3-suffixed form).
+/// the think style covers both `<think>` and the Hy3-suffixed form, and
+/// `ctrl` covers `<ctrl1>`).
 pub fn nextThinkOpen(text: []const u8, from: usize) ?ThinkOpen {
     const chan = std.mem.indexOfPos(u8, text, from, "<|channel>thought");
     const think = indexOfThinkOpenTag(text, from);
     if (chan == null and think == null) return null;
     if (think == null or (chan != null and chan.? < think.?.pos)) {
-        return .{ .pos = chan.?, .after = chan.? + "<|channel>thought".len, .is_think_style = false };
+        return .{ .pos = chan.?, .after = chan.? + "<|channel>thought".len, .style = .channel };
     }
-    return .{ .pos = think.?.pos, .after = think.?.pos + think.?.len, .is_think_style = true };
+    const style: ThinkStyle = if (std.mem.startsWith(u8, text[think.?.pos..], CTRL_THINK_OPEN)) .ctrl else .think;
+    return .{ .pos = think.?.pos, .after = think.?.pos + think.?.len, .style = style };
 }
 
 /// Earliest close tag at or after `from` (either tag family).
@@ -164,9 +174,10 @@ fn nextThinkClose(text: []const u8, from: usize) ?ThinkOpen {
     const think = indexOfThinkCloseTag(text, from);
     if (chan == null and think == null) return null;
     if (think == null or (chan != null and chan.? < think.?.pos)) {
-        return .{ .pos = chan.?, .after = chan.? + "<channel|>".len, .is_think_style = false };
+        return .{ .pos = chan.?, .after = chan.? + "<channel|>".len, .style = .channel };
     }
-    return .{ .pos = think.?.pos, .after = think.?.pos + think.?.len, .is_think_style = true };
+    const style: ThinkStyle = if (std.mem.startsWith(u8, text[think.?.pos..], CTRL_THINK_CLOSE)) .ctrl else .think;
+    return .{ .pos = think.?.pos, .after = think.?.pos + think.?.len, .style = style };
 }
 
 /// Skip an optional Gemma 4 CONTENT channel opener (`<|channel>` not followed
@@ -205,7 +216,7 @@ pub fn normalizeEmbeddedThinkBlocks(allocator: std.mem.Allocator, text: []const 
     var content_parts = std.ArrayList([]const u8).empty;
     defer content_parts.deinit(allocator);
 
-    var style_think = false;
+    var style: ThinkStyle = .channel;
     var style_set = false;
     var closed_blocks: usize = 0;
     var first_block_leading = false;
@@ -218,7 +229,7 @@ pub fn normalizeEmbeddedThinkBlocks(allocator: std.mem.Allocator, text: []const 
         const open_pos = if (nextThinkOpen(text, 0)) |o| o.pos else text.len;
         if (lc.pos < open_pos) {
             try reasoning_parts.append(allocator, std.mem.trim(u8, text[0..lc.pos], "\n "));
-            style_think = lc.is_think_style;
+            style = lc.style;
             style_set = true;
             closed_blocks += 1;
             first_block_leading = true;
@@ -231,7 +242,11 @@ pub fn normalizeEmbeddedThinkBlocks(allocator: std.mem.Allocator, text: []const 
             try content_parts.append(allocator, text[pos..]);
             break;
         };
-        const close_tag: []const u8 = if (o.is_think_style) "</think>" else "<channel|>";
+        const close_tag: []const u8 = switch (o.style) {
+            .think => "</think>",
+            .channel => "<channel|>",
+            .ctrl => CTRL_THINK_CLOSE,
+        };
         const close_pos = std.mem.indexOfPos(u8, text, o.after, close_tag) orelse {
             // Unclosed trailing opener — leave verbatim for the trailing-strip
             // logic in splitThinkBlock.
@@ -241,7 +256,7 @@ pub fn normalizeEmbeddedThinkBlocks(allocator: std.mem.Allocator, text: []const 
         try content_parts.append(allocator, text[pos..o.pos]);
         try reasoning_parts.append(allocator, std.mem.trim(u8, text[o.after..close_pos], "\n "));
         if (!style_set) {
-            style_think = o.is_think_style;
+            style = o.style;
             style_set = true;
         }
         closed_blocks += 1;
@@ -255,7 +270,11 @@ pub fn normalizeEmbeddedThinkBlocks(allocator: std.mem.Allocator, text: []const 
 
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, if (style_think) "<think>\n" else "<|channel>thought\n");
+    try out.appendSlice(allocator, switch (style) {
+        .think => "<think>\n",
+        .channel => "<|channel>thought\n",
+        .ctrl => CTRL_THINK_OPEN,
+    });
     var first = true;
     for (reasoning_parts.items) |r| {
         if (r.len == 0) continue;
@@ -263,7 +282,11 @@ pub fn normalizeEmbeddedThinkBlocks(allocator: std.mem.Allocator, text: []const 
         try out.appendSlice(allocator, r);
         first = false;
     }
-    try out.appendSlice(allocator, if (style_think) "</think>\n" else "<channel|>\n");
+    try out.appendSlice(allocator, switch (style) {
+        .think => "</think>\n",
+        .channel => "<channel|>\n",
+        .ctrl => CTRL_THINK_CLOSE,
+    });
     first = true;
     for (content_parts.items) |c| {
         const trimmed = std.mem.trim(u8, c, "\n ");

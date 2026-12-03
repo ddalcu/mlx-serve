@@ -161,12 +161,12 @@ pub const Caps = packed struct(u64) {
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
-pub const ReasoningDialect = enum(u8) { unset, think_tags, gemma_channel, harmony, muse, inkling, content_thinking };
+pub const ReasoningDialect = enum(u8) { unset, think_tags, gemma_channel, harmony, muse, inkling, content_thinking, ctrl_tags };
 /// The effort words a template understands; the tables stay in the host.
 pub const EffortVocab = enum(u8) { none, generic, qwen38, kolibri, dsv4, dsv41, glm5, k2, inkling };
 pub const RoundTrip = enum(u8) { keep, drop_prior_turns, required_field };
 /// The dialect `tool_choice` enforcement commits an opener in; parsing stays dialect-agnostic in the host.
-pub const ToolDialect = enum(u8) { unset, qwen_xml };
+pub const ToolDialect = enum(u8) { unset, qwen_xml, ctrl_json };
 
 pub const NoThink = extern struct {
     size: u32 = @sizeOf(NoThink),

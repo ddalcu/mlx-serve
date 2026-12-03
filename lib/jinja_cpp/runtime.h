@@ -542,6 +542,14 @@ struct spread_expression : public expression {
     std::string type() const override { return "SpreadExpression"; }
 };
 
+struct kwspread_expression : public expression {
+    statement_ptr argument;
+    explicit kwspread_expression(statement_ptr && argument) : argument(std::move(argument)) {
+        chk_type<expression>(this->argument);
+    }
+    std::string type() const override { return "KwSpreadExpression"; }
+};
+
 struct call_statement : public statement {
     statement_ptr call;
     statements caller_args;

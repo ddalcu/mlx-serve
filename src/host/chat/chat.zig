@@ -28,6 +28,11 @@ pub const modelThinkOpener = @import("reasoning/think_tags.zig").modelThinkOpene
 pub const isChannelMarkerToken = @import("reasoning/inkling.zig").isChannelMarkerToken;
 pub const BARE_THINK_OPENER = @import("reasoning/muse.zig").BARE_THINK_OPENER;
 pub const BARE_THINK_CLOSER = @import("reasoning/muse.zig").BARE_THINK_CLOSER;
+pub const CTRL_THINK_OPEN = @import("reasoning/think_tags.zig").CTRL_THINK_OPEN;
+pub const CTRL_THINK_CLOSE = @import("reasoning/think_tags.zig").CTRL_THINK_CLOSE;
+pub const CTRL_TOOL_OPEN = @import("reasoning/think_tags.zig").CTRL_TOOL_OPEN;
+pub const CTRL_TOOL_CLOSE = @import("reasoning/think_tags.zig").CTRL_TOOL_CLOSE;
+pub const CTRL_TURN_END = @import("reasoning/think_tags.zig").CTRL_TURN_END;
 pub const harmonyThinkOpenerAt = @import("reasoning/harmony.zig").harmonyThinkOpenerAt;
 pub const stripHarmonySegmentHeader = @import("reasoning/harmony.zig").stripHarmonySegmentHeader;
 pub const museThinkOpenerAt = @import("reasoning/muse.zig").museThinkOpenerAt;
@@ -74,6 +79,7 @@ pub const forcedToolOpener = @import("tools/tool_choice.zig").forcedToolOpener;
 
 test {
     _ = @import("continuation.zig");
+    _ = @import("ctrl_chat_test.zig");
     _ = @import("effort.zig");
     _ = @import("fallback.zig");
     _ = @import("../../sdk/util/json_text.zig");
@@ -86,6 +92,7 @@ test {
     _ = @import("render.zig");
     _ = @import("serialize.zig");
     _ = @import("template_load.zig");
+    _ = @import("tools/ctrl_tags.zig");
     _ = @import("tools/dsml.zig");
     _ = @import("tools/gemma4.zig");
     _ = @import("tools/hermes.zig");
