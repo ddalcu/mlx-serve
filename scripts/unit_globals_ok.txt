@@ -32,6 +32,7 @@ sdk.blocks.conv.depthwise.compact_conv_state_copy_count
 sdk.util.system.gpu_cores
 mlx.device.device_gen_cache
 mlx.device.nax_avail_cache
+mlx.device.device_cache
 mlx.ffi.cuda_cache
 mlx.ffi.cuda_integrated_cache
 mlx.ffi.limited_unified_memory

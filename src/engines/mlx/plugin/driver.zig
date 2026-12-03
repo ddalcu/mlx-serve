@@ -44,6 +44,7 @@ const outside_model = @import("../../../sdk/quant/outside_model.zig");
 const group = @import("../ssm/group.zig");
 const entry_mod = @import("../ssm/entry.zig");
 const rounds = @import("../../../sdk/spec/rounds.zig");
+const lora_stack = @import("../../../sdk/weights/lora.zig");
 
 const Transformer = transformer_mod.Transformer;
 const ModelConfig = model.ModelConfig;
@@ -168,7 +169,7 @@ fn confirmGrant(r: owner.ServedContext, caps: abi.Caps, grant: abi.ContextGrant)
 /// for a config no owner decided.
 fn servedAsk(config: *const ModelConfig) struct { tokens: u64, ask: abi.ContextAsk } {
     const r = config.served orelse return .{ .tokens = 0, .ask = .auto };
-    return .{ .tokens = r.tokens, .ask = @enumFromInt(@intFromEnum(owner.askOf(r))) };
+    return .{ .tokens = r.tokens, .ask = @fromBackingInt(@intCast(@backingInt(owner.askOf(r)))) };
 }
 
 /// The lossy `lm_head_mxfp8` setting: an untied bf16 head (`<prefix>.lm_head.weight`, else a root `lm_head.weight`)
@@ -198,15 +199,13 @@ fn quantizeHead(w: *model.Weights, b: *const plugin_config.Binding, config: *con
 
 /// A streamed bank shares the ceiling with one prompt at 16K + 1K and the wired margin.
 fn streamRoom(config: *const ModelConfig) u64 {
-    return streamRoomAt(config, @import("../../../host/registry/memory_ceiling.zig").staticGpuMemoryCeiling(),
-        @import("../../../host/http/server.zig").serverState().wired_limit_margin_bytes);
+    return streamRoomAt(config, @import("../../../host/registry/memory_ceiling.zig").staticGpuMemoryCeiling(), @import("../../../host/http/server.zig").serverState().wired_limit_margin_bytes);
 }
 
 /// The decode phase's room (`LoadCtx.stream_room_decode`): a built-in GLM's or Ling's decode bill in place of its prompt
 /// bill; 0 for every other model, whose decode room stays its prompt room (`LoadCtx.decodeRoom`).
 fn streamRoomDecode(config: *const ModelConfig) u64 {
-    return streamRoomDecodeAt(config, @import("../../../host/registry/memory_ceiling.zig").staticGpuMemoryCeiling(),
-        @import("../../../host/http/server.zig").serverState().wired_limit_margin_bytes);
+    return streamRoomDecodeAt(config, @import("../../../host/registry/memory_ceiling.zig").staticGpuMemoryCeiling(), @import("../../../host/http/server.zig").serverState().wired_limit_margin_bytes);
 }
 
 fn streamRoomDecodeAt(config: *const ModelConfig, ceiling: u64, margin: u64) u64 {
@@ -918,11 +917,11 @@ const FlagProbe = struct {
     }
     /// The unnamed value 2.
     fn unnamed2(_: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
-        out.* = .{ .flags = .{ .decode_room = @enumFromInt(2) } };
+        out.* = .{ .flags = .{ .decode_room = @fromBackingInt(@intCast(2)) } };
     }
     /// The unnamed value 3.
     fn unnamed(_: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
-        out.* = .{ .flags = .{ .decode_room = @enumFromInt(3) } };
+        out.* = .{ .flags = .{ .decode_room = @fromBackingInt(@intCast(3)) } };
     }
     fn olderTerms(_: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
         out.* = .{ .size = @offsetOf(abi.Bill, "flags") };
@@ -1173,6 +1172,10 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
         const gather_only: Array = if (xfm.lm_head_w.ctx == xfm.emb_w.ctx) .{ .ctx = null } else xfm.emb_w;
         xfm.config.row_exact_covered = firstRowExactMiss(.of(&xfm.config), &res.weights, gather_only) == null;
     }
+    // An adapted model's delta matmuls pick their kernel by row count, so a verify row no longer reproduces serial
+    // decode bit for bit: no row-exact claim, and no lane tiling (`tileLaneWeights`) under projections that read the
+    // MLX layout.
+    if (b.parsed.caps.lora and lora_stack.launchFor(model_dir).any()) xfm.config.row_exact_covered = false;
     const bound = try a.create(Bound);
     bound.* = .{ .table = b.table, .model = m, .drafters = caps.dflash_capture and trunk, .trunk = trunk };
     bind(bound, &b.parsed);
@@ -1438,6 +1441,7 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
         .prefill = ctx.prefill,
         .adopt_slot = if (ctx.prefill) ctx.adopt_slot else 0,
         .adopt_len = if (ctx.prefill) ctx.adopt_len else 0,
+        .adapter_id = ctx.adapter_id,
     };
     if (ctx.prefill) ctx.adopt_slot = 0;
     var out: abi.ForwardOut = .{ .captured = &captured };
@@ -1548,6 +1552,7 @@ pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) 
         .accept_cap = ask.cap,
         .suppress_mask = .{ .ctx = if (xfm.suppress_mask) |m| m.ctx else null },
         .ablation = try ablated.init(&.{ctx}),
+        .adapter_id = ctx.adapter_id,
         .stop_ids = .of(ask.stops),
         .draft_ids = .of(ask.copy),
         .round_ms = .of(ask.round_ms),
@@ -1649,6 +1654,7 @@ pub fn nativeVerify(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk)
         .accept_cap = ask.cap,
         .suppress_mask = .{ .ctx = if (xfm.suppress_mask) |m| m.ctx else null },
         .ablation = try ablated.init(&.{ctx}),
+        .adapter_id = ctx.adapter_id,
         .stop_ids = .of(ask.stops),
         .draft_ids = .of(ask.copy),
         .draft_temperature = if (ask.law) |l| l.temperature else 0,
@@ -1910,7 +1916,7 @@ pub fn auxBinding(xfm: *const Transformer) ?AuxBinding {
     const cache = b.table.cache;
     if (cache.size < @sizeOf(abi.CacheHooks)) return null;
     const hooks = cache.aux orelse return null;
-    if (hooks.size < @sizeOf(abi.AuxHooks)) return null;
+    if (hooks.size < abi.AuxHooks.min_size) return null;
     return .{ .model = b.model, .hooks = hooks };
 }
 
@@ -1948,6 +1954,25 @@ pub fn auxImportPlan(xfm: *const Transformer, header: []const u8, out_peak_bytes
     out_peak_bytes.* = 0;
     const b = auxBinding(xfm) orelse return abi.Verdict.refuse(.unsupported, "model auxiliary hooks are unavailable or too short");
     return b.hooks.import_plan(b.model, .of(header), out_peak_bytes);
+}
+
+pub fn auxImportPlanDetails(xfm: *const Transformer, header: []const u8, out: *abi.AuxImportPlan) abi.Verdict {
+    out.* = .{};
+    const b = auxBinding(xfm) orelse return abi.Verdict.refuse(.unsupported, "model auxiliary hooks are unavailable or too short");
+    const details_end = @offsetOf(abi.AuxHooks, "import_plan_details") + @sizeOf(@FieldType(abi.AuxHooks, "import_plan_details"));
+    if (b.hooks.size >= details_end) {
+        if (b.hooks.import_plan_details) |f| return f(b.model, .of(header), out);
+    }
+    return b.hooks.import_plan(b.model, .of(header), &out.peak);
+}
+
+/// The plugin's contribution to the peer settings key (`AuxHooks.settings_key`); null when it makes none.
+pub fn auxSettingsKey(xfm: *const Transformer) ?u64 {
+    const b = auxBinding(xfm) orelse return null;
+    const end = @offsetOf(abi.AuxHooks, "settings_key") + @sizeOf(@FieldType(abi.AuxHooks, "settings_key"));
+    if (b.hooks.size < end) return null;
+    const f = b.hooks.settings_key orelse return null;
+    return f(b.model);
 }
 
 pub fn auxExportArrays(xfm: *const Transformer, snap: abi.Handle, out: *abi.AuxExport) abi.Verdict {
@@ -2004,6 +2029,14 @@ pub fn auxFree(xfm: *const Transformer, snap: abi.Handle) void {
 /// `forwardBatchedDecode` / `forwardMoeBatchedDecode` for a served model: one row per slot at its own position, each
 /// slot's logits `[1, 1, vocab]` and, when `hidden_rows` is asked, its final-normed hidden `[1, 1, hidden]` (caller
 /// owns the slices and every array). The tick advances the slots' positions.
+/// A batched group serves ONE adapter: `batchVerdict` serializes any slot carrying one, so every row
+/// agrees and the first stands for the group. The assert is what makes that a contract, not a hope.
+fn batchAdapter(ctxs: []const *const ForwardCtx) u64 {
+    const a = ctxs[0].adapter_id;
+    for (ctxs) |c| std.debug.assert(c.adapter_id == a);
+    return a;
+}
+
 pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ctxs: []const *ForwardCtx, rope_offsets: []const u32, hidden_rows: ?*?[]Array) ![]Array {
     const n = next_tokens.len;
     if (n > MAX_BATCH_ROWS) return error.PluginForwardUnsupported;
@@ -2040,6 +2073,7 @@ pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ct
         .caches = .of(handles[0..n]),
         .cache_ops = &cache_ops.ops,
         .ablation = try ablated.init(ctxs),
+        .adapter_id = batchAdapter(ctxs),
     };
     var out: abi.ForwardOut = .{};
     intree.enterBatch(ctxs);
@@ -2111,6 +2145,7 @@ pub fn forwardBatchedVerify(xfm: *Transformer, b: *Bound, token_arr: Array, ctxs
         .caches = .of(handles[0..n]),
         .cache_ops = &cache_ops.ops,
         .ablation = try ablated.init(ctxs),
+        .adapter_id = batchAdapter(ctxs),
     };
     var out: abi.ForwardOut = .{};
     intree.enterBatch(ctxs);
@@ -2377,6 +2412,10 @@ const AuxFake = struct {
         out.* = m;
         return .ok;
     }
+    fn importPlanDetails(_: *anyopaque, _: abi.Str, out: *abi.AuxImportPlan) callconv(.c) abi.Verdict {
+        out.* = .{ .peak = 7, .loaded = 11, .destination = 22 };
+        return .ok;
+    }
     const hooks: abi.AuxHooks = .{
         .reserve = undefined,
         .commit = undefined,
@@ -2433,7 +2472,7 @@ test "absent and short auxiliary tables refuse without calling hooks" {
             7 => hooks.size = @offsetOf(abi.AuxHooks, "import_plan"),
             8 => hooks.size = @offsetOf(abi.AuxHooks, "export_arrays"),
             9 => hooks.size = @offsetOf(abi.AuxHooks, "import_arrays"),
-            10 => hooks.size = @sizeOf(abi.AuxHooks) - 1,
+            10 => hooks.size = abi.AuxHooks.min_size - 1,
             11 => {
                 hooks.size = @sizeOf(abi.AuxHooks);
                 cache.size = @offsetOf(abi.CacheHooks, "aux");
@@ -2455,6 +2494,57 @@ test "absent and short auxiliary tables refuse without calling hooks" {
         auxFree(&x, &fake);
         try t.expectEqual(@as(usize, 0), fake.calls);
     }
+}
+
+test "a table that ends before the optional import_plan_details plans through import_plan" {
+    const t = std.testing;
+    var fake: AuxFake = .{ .disk = true };
+    var hooks = AuxFake.hooks;
+    hooks.import_plan_details = &AuxFake.importPlanDetails;
+    const cache: abi.CacheHooks = .{ .aux = &hooks };
+    const table = AuxFake.table(&cache);
+    var bound: Bound = .{ .table = &table, .model = &fake };
+    var x: Transformer = undefined;
+    x.plugin = &bound;
+    const tail = @offsetOf(abi.AuxHooks, "import_plan_details");
+    // The field's own end, not the table's: later optional hooks (settings_key) follow it.
+    const details_end = tail + @sizeOf(@FieldType(abi.AuxHooks, "import_plan_details"));
+    const sizes = [_]u32{ tail, details_end - 1, details_end, @sizeOf(abi.AuxHooks) };
+    const peaks = [_]u64{ 6144, 6144, 7, 7 };
+    for (sizes, peaks) |size, peak| {
+        hooks.size = size;
+        try t.expect(auxEnabled(&x));
+        var plan: abi.AuxImportPlan = .{};
+        try t.expect(auxImportPlanDetails(&x, "codec", &plan).isOk());
+        try t.expectEqual(peak, plan.peak);
+        try t.expectEqual(if (peak == 7) @as(u64, 11) else 0, plan.loaded);
+        try t.expectEqual(if (peak == 7) @as(u64, 22) else 0, plan.destination);
+    }
+}
+
+test "plugin aux: a table that ends at import_plan_details binds and contributes no settings key" {
+    const t = std.testing;
+    const Key = struct {
+        fn settingsKey(_: *anyopaque) callconv(.c) u64 {
+            return 99;
+        }
+    };
+    var fake: AuxFake = .{ .on = true };
+    var hooks = AuxFake.hooks;
+    hooks.settings_key = &Key.settingsKey;
+    const cache: abi.CacheHooks = .{ .aux = &hooks };
+    const table = AuxFake.table(&cache);
+    var bound: Bound = .{ .table = &table, .model = &fake };
+    var x: Transformer = undefined;
+    x.plugin = &bound;
+    try t.expectEqual(@as(?u64, 99), auxSettingsKey(&x));
+    hooks.size = @offsetOf(abi.AuxHooks, "settings_key");
+    try t.expect(auxBinding(&x) != null);
+    try t.expect(auxEnabled(&x));
+    try t.expectEqual(@as(?u64, null), auxSettingsKey(&x));
+    hooks.size = abi.AuxHooks.min_size;
+    try t.expect(auxBinding(&x) != null);
+    try t.expectEqual(@as(?u64, null), auxSettingsKey(&x));
 }
 
 test "plugin aux: eligibility is per instance" {

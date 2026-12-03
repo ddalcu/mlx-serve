@@ -367,6 +367,15 @@ final class MCPManager: ObservableObject, MCPToolRouting {
         return Session(id: id, client: client, tools: listed)
     }
 
+    /// A command not found where it runs. In the guest, a path names a file on the Mac (a venv, a
+    /// node_modules bin, an app bundle) the guest can't see; anything else is a missing install.
+    nonisolated static func missingCommandError(_ command: String, inGuest: Bool) -> MCPSpawnError {
+        if inGuest, command.hasPrefix("/") || command.hasPrefix("~/") {
+            return .hostPathInSandbox(command: command)
+        }
+        return .commandNotFound(command: command, hint: installHint(for: command))
+    }
+
     /// Spawn one server, connect over stdio, perform handshake, list tools.
     ///
     /// WHERE it spawns is decided by `MCPSpawnerRouter`: on the host when the
@@ -379,13 +388,14 @@ final class MCPManager: ObservableObject, MCPToolRouting {
             throw MCPSpawnError.malformedEntry
         }
         let args = entry.args ?? []
-        let spawner = MCPSpawnerRouter.spawner(sandboxEnabled: AgentSandbox.shared.isEnabled)
+        let sandboxed = AgentSandbox.shared.isEnabled
+        let spawner = MCPSpawnerRouter.spawner(sandboxEnabled: sandboxed)
 
         // Pre-flight: confirm the command exists WHERE IT WILL RUN. Cheaper and clearer than letting
         // the shell fail with `command not found` and waiting 30s for the MCP handshake to time out.
-        let exists = await spawner.commandExists(command)
-        if !exists {
-            throw MCPSpawnError.commandNotFound(command: command, hint: Self.installHint(for: command))
+        if !(await spawner.commandExists(command)) {
+            throw Self.missingCommandError(command,
+                                           inGuest: MCPSpawnerRouter.destination(sandboxEnabled: sandboxed) == .guest)
         }
 
         // cwd resolution order: per-entry `cwd` in mcp.json > the active chat session's working dir
@@ -664,6 +674,8 @@ enum MCPManagerError: Error, LocalizedError {
 /// UI can render an actionable hint (install Node, start Docker, etc.) instead of a wall of text.
 enum MCPSpawnError: LocalizedError {
     case commandNotFound(command: String, hint: String)
+    /// Sandbox on, but the command is a path on the Mac.
+    case hostPathInSandbox(command: String)
     case serverExitedEarly(status: Int32, stderr: String)
     case serverFailedToList(detail: String)
     case httpConnectFailed(url: String, detail: String)
@@ -676,6 +688,8 @@ enum MCPSpawnError: LocalizedError {
         switch self {
         case .commandNotFound(let command, let hint):
             return "'\(command)' not found on PATH. \(hint)"
+        case .hostPathInSandbox(let command):
+            return "'\(command)' is a path on your Mac, but the Agent Sandbox is on, so MCP servers run inside the Linux sandbox where it doesn't exist. Turn off Settings → Agent Sandbox to run this server on your Mac, or use an HTTP MCP server (\"url\" entry in mcp.json)."
         case .notPrebaked(let command):
             return "This build runs MCP servers from the bundled sandbox image; '\(command)' isn't in it. Use a server from the marketplace (Filesystem, GitHub) or an HTTP MCP server (\"url\" entry in mcp.json)."
         case .serverExitedEarly(let status, let stderr):

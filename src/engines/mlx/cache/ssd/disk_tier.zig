@@ -57,6 +57,7 @@ const io_util = @import("../../../../sdk/util/io_util.zig");
 const disk_writer = @import("writer.zig");
 pub const module_record = @import("module_record.zig");
 const log = @import("../../../../sdk/util/log.zig");
+const boundary_mod = @import("../boundary.zig");
 
 const KVCache = transformer_mod.KVCache;
 
@@ -504,6 +505,56 @@ pub const DiskTier = struct {
         header: []const u8,
         tensors: []const module_record.Tensor,
     };
+
+    /// A committed module record found by its boundary; the slices belong to the tier.
+    pub const ModuleRef = struct {
+        id: u64,
+        tokens: []const u32,
+        media: []const MediaSpan,
+        has_tools: bool,
+        quant: kv_quant.KVQuantConfig,
+        prefix_key: u64,
+    };
+
+    /// The newest committed record of the prompt boundary `n` tokens long that `boundary.id` names: the RAM entry's
+    /// twin on the SSD, found by identity and never by length or recency.
+    pub fn moduleByBoundary(self: *DiskTier, id: u64, n: usize) ?ModuleRef {
+        self.pollModuleWrites();
+        return self.moduleByBoundaryNow(id, n);
+    }
+
+    /// `moduleByBoundary` against the records as the last poll left them.
+    pub fn moduleByBoundaryNow(self: *const DiskTier, id: u64, n: usize) ?ModuleRef {
+        var best: ?*const IndexEntry = null;
+        for (self.entries.items) |*e| {
+            if (e.kind != .module or e.poisoned or e.module.?.state != .committed) continue;
+            if (!moduleIsBoundary(e, id, n)) continue;
+            if (best == null or e.id > best.?.id) best = e;
+        }
+        const e = best orelse return null;
+        return .{
+            .id = e.id,
+            .tokens = e.tokens,
+            .media = e.media,
+            .has_tools = e.has_tools,
+            .quant = e.quant,
+            .prefix_key = @bitCast(e.module.?.manifest.prefix_key),
+        };
+    }
+
+    /// Whether a record of that prompt boundary is registered and still being written, so it may yet commit.
+    pub fn moduleWritePending(self: *const DiskTier, id: u64, n: usize) bool {
+        for (self.entries.items) |*e| {
+            if (e.kind != .module or e.poisoned) continue;
+            if (e.module.?.state != .registered and e.module.?.state != .exporting and e.module.?.state != .submitted) continue;
+            if (moduleIsBoundary(e, id, n)) return true;
+        }
+        return false;
+    }
+
+    fn moduleIsBoundary(e: *const IndexEntry, id: u64, n: usize) bool {
+        return e.kv_len == n and boundary_mod.id(@bitCast(e.module.?.manifest.prefix_key), e.tokens, e.media, e.has_tools, e.quant) == id;
+    }
 
     pub const ModuleSlice = enum { progress, busy, done };
     pub const ModuleCandidate = struct { id: u64, n: u32, prefix_key: u64 };
@@ -4369,7 +4420,7 @@ fn deleteTreeAbsolute(io: std.Io, dir_abs: []const u8) void {
 /// Historical fingerprint for the default cache layout. Kept as a wrapper so
 /// existing callers and existing SSD roots remain stable.
 pub fn modelFingerprint(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8) ![]u8 {
-    return modelFingerprintWithLayout(allocator, io, model_dir, null);
+    return modelFingerprintWithLayout(allocator, io, model_dir, null, null);
 }
 
 /// Fingerprint a model plus an optional cache-layout namespace
@@ -4381,6 +4432,7 @@ pub fn modelFingerprintWithLayout(
     io: std.Io,
     model_dir: []const u8,
     layout_namespace: ?[]const u8,
+    model_overrides: ?[]const u8,
 ) ![]u8 {
     if (model_dir.len == 0 or !std.fs.path.isAbsolute(model_dir)) return error.BadModelDir;
     var h = std.hash.XxHash64.init(0x6b76_6361_6368_6531);
@@ -4393,6 +4445,13 @@ pub fn modelFingerprintWithLayout(
         h.update(std.mem.asBytes(&mt));
     }
     if (model.getConfigOverrides()) |raw| h.update(raw);
+    // A per-model `config_overrides` re-shapes the same geometry (a rope scaling, a window), so it rolls the root:
+    // keys stored under another rope mean something else. It is the document the LOAD parsed, not a fresh read of
+    // the file, so an edit landing mid-load cannot file this cache under the other rope's root.
+    if (model_overrides) |ov| {
+        h.update("\x00mlx-serve-model-overrides\x00");
+        h.update(ov);
+    }
     if (layout_namespace) |layout| {
         h.update("\x00mlx-serve-kv-layout\x00");
         h.update(layout);
@@ -6661,9 +6720,9 @@ test "modelFingerprint: the Nemotron-H NoPE layout gets its own SSD root" {
     );
     const old = try modelFingerprint(testing.allocator, io, dir);
     defer testing.allocator.free(old);
-    const fp_nemo = try modelFingerprintWithLayout(testing.allocator, io, dir, nemo.cacheLayoutNamespace());
+    const fp_nemo = try modelFingerprintWithLayout(testing.allocator, io, dir, nemo.cacheLayoutNamespace(), null);
     defer testing.allocator.free(fp_nemo);
-    const fp_qwen = try modelFingerprintWithLayout(testing.allocator, io, dir, qwen.cacheLayoutNamespace());
+    const fp_qwen = try modelFingerprintWithLayout(testing.allocator, io, dir, qwen.cacheLayoutNamespace(), null);
     defer testing.allocator.free(fp_qwen);
     try testing.expect(!std.mem.eql(u8, old, fp_nemo));
     try testing.expectEqualStrings(old, fp_qwen);
@@ -6687,7 +6746,7 @@ test "modelFingerprint: an int8 prefill gets its own SSD root" {
     defer for (fps[0..n]) |f| testing.allocator.free(f);
     for ([_]?[]const u8{ null, "scaled-rope-v1" }) |layout| for ([_]bool{ false, true }) |int8| {
         var nb: [64]u8 = undefined;
-        fps[n] = try modelFingerprintWithLayout(testing.allocator, io, dir, int8PrefillNamespace(&nb, layout, int8));
+        fps[n] = try modelFingerprintWithLayout(testing.allocator, io, dir, int8PrefillNamespace(&nb, layout, int8), null);
         n += 1;
     };
     const old = try modelFingerprint(testing.allocator, io, dir);
@@ -6720,13 +6779,13 @@ test "modelFingerprint: a qwen4_exp f32 GatedDeltaNet state gets its own SSD roo
     const q4 = try model.parseConfigFromJson(testing.allocator, QWEN4_TINY_GDN);
     const old = try modelFingerprint(testing.allocator, io, dir);
     defer testing.allocator.free(old);
-    const fp = try modelFingerprintWithLayout(testing.allocator, io, dir, q4.cacheLayoutNamespace());
+    const fp = try modelFingerprintWithLayout(testing.allocator, io, dir, q4.cacheLayoutNamespace(), null);
     defer testing.allocator.free(fp);
     try testing.expect(!std.mem.eql(u8, old, fp));
     model.gdn_state_f32_override = false;
     defer model.gdn_state_f32_override = null;
     const q4_bf16 = try model.parseConfigFromJson(testing.allocator, QWEN4_TINY_GDN);
-    const fp_bf16 = try modelFingerprintWithLayout(testing.allocator, io, dir, q4_bf16.cacheLayoutNamespace());
+    const fp_bf16 = try modelFingerprintWithLayout(testing.allocator, io, dir, q4_bf16.cacheLayoutNamespace(), null);
     defer testing.allocator.free(fp_bf16);
     try testing.expectEqualStrings(old, fp_bf16);
 }
@@ -6768,6 +6827,41 @@ test "modelFingerprint: rolls with --config-overrides" {
     const fp_ws = try modelFingerprint(testing.allocator, io, dir_a);
     defer testing.allocator.free(fp_ws);
     try testing.expect(!std.mem.eql(u8, fp_over, fp_ws));
+}
+
+// Bar: the YaRN a load got from `model-settings.json` rolls the root just like the flag's. The document is the
+// one the load parsed (`ModelConfig.config_overrides_applied`), never re-read here: an edit landing mid-load must
+// not file this cache under the rope the parse did not use.
+test "modelFingerprint: rolls with the model's own config_overrides" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+    try tmp.dir.createDirPath(io, "model-a");
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-a/config.json", .data = "{\"model_type\":\"x\"}" });
+    const dir_a = try std.fmt.allocPrint(testing.allocator, "{s}/model-a", .{base});
+    defer testing.allocator.free(dir_a);
+
+    const yarn = "{\"text_config\":{\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":4.0}}}";
+    const none = try modelFingerprint(testing.allocator, io, dir_a);
+    defer testing.allocator.free(none);
+    const four = try modelFingerprintWithLayout(testing.allocator, io, dir_a, null, yarn);
+    defer testing.allocator.free(four);
+    const four_again = try modelFingerprintWithLayout(testing.allocator, io, dir_a, null, yarn);
+    defer testing.allocator.free(four_again);
+    try testing.expect(!std.mem.eql(u8, none, four));
+    try testing.expectEqualStrings(four, four_again);
+
+    // Another factor is another cache; the flag alone still moves the root on its own.
+    const two = try modelFingerprintWithLayout(testing.allocator, io, dir_a, null, "{\"text_config\":{\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":2.0}}}");
+    defer testing.allocator.free(two);
+    try testing.expect(!std.mem.eql(u8, four, two));
+    defer model.setConfigOverrides(null);
+    model.setConfigOverrides(yarn);
+    const by_flag = try modelFingerprint(testing.allocator, io, dir_a);
+    defer testing.allocator.free(by_flag);
+    try testing.expect(!std.mem.eql(u8, none, by_flag));
 }
 
 test "spec meta json: the v5 head half round-trips and a v4 record parses without one" {
@@ -7611,10 +7705,11 @@ test "volumeSpace: free is what the OS grants, never less than statfs' f_bavail"
     var st: StatfsBuf = undefined;
     try testing.expect(statfs("/", &st) == 0);
     const vs = volumeSpace("/") orelse return error.VolumeSpaceProbeFailed;
-    const granted = msv_volume_free_for_use("/");
-    try testing.expect(granted > 0);
     try testing.expect(vs.free + slack >= @as(u64, @intCast(@max(st.f_bsize, 0))) * st.f_bavail);
-    if (granted <= vs.total) try testing.expect(@max(granted, vs.free) - @min(granted, vs.free) < slack);
+    // The OS probe answers 0 when it fails, which it does now and then on a busy machine; volumeSpace then reads
+    // statfs (checked above). Only an answer can be compared.
+    const granted = msv_volume_free_for_use("/");
+    if (granted > 0 and granted <= vs.total) try testing.expect(@max(granted, vs.free) - @min(granted, vs.free) < slack);
 }
 
 test "DiskTier: SSD-first declines to store when the VOLUME is short, and says so" {

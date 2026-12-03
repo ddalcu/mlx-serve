@@ -47,15 +47,121 @@ static double bridge_seconds(void) {
     return (double)now.tv_sec + (double)now.tv_nsec * 1e-9;
 }
 
+typedef struct {
+    const char *cls;
+    bool is_meta;
+    const char *selector;
+    const char *encoding;
+} bridge_abi_spec;
+
+/* An encoding's call shape: arm64 frame offsets follow from the types, and the
+ * tag of a struct behind a pointer never reaches the call, so both drop out. */
+static void bridge_call_shape(const char *enc, char *out, size_t cap) {
+    size_t n = 0;
+    int depth = 0;
+    for (; *enc && n + 1 < cap; enc++) {
+        char c = *enc;
+        if (c == '{' && depth++ == 0) out[n++] = c;
+        else if (c == '}' && --depth == 0) out[n++] = c;
+        else if (depth == 0 && (c < '0' || c > '9')) out[n++] = c;
+    }
+    out[n] = 0;
+}
+
+static bool bridge_same_call(const char *got, const char *expected) {
+    char a[256], b[256];
+    if (!got) return false;
+    bridge_call_shape(got, a, sizeof a);
+    bridge_call_shape(expected, b, sizeof b);
+    return strcmp(a, b) == 0;
+}
+
+static bool bridge_check_method(const char *cls_name, bool is_meta,
+                                const char *sel_name, const char *expected,
+                                bool log_mismatch) {
+    if (!cls_name || !sel_name || !expected) return false;
+    Class cls = objc_lookUpClass(cls_name);
+    if (!cls) {
+        if (log_mismatch)
+            fprintf(stderr, "[ane] ObjC ABI missing class: %s\n", cls_name);
+        return false;
+    }
+    SEL sel = sel_registerName(sel_name);
+    Method m = is_meta ? class_getClassMethod(cls, sel)
+                       : class_getInstanceMethod(cls, sel);
+    if (!m) {
+        if (log_mismatch)
+            fprintf(stderr, "[ane] ObjC ABI missing method: %s %s\n",
+                    cls_name, sel_name);
+        return false;
+    }
+    const char *got = method_getTypeEncoding(m);
+    if (!bridge_same_call(got, expected)) {
+        if (log_mismatch)
+            fprintf(stderr,
+                    "[ane] ObjC ABI mismatch: %s %s (expected %s, got %s)\n",
+                    cls_name, sel_name, expected, got ? got : "<null>");
+        return false;
+    }
+    return true;
+}
+
+static bool bridge_instance_abi_ok(id obj, SEL sel, const char *expected) {
+    if (!obj || ![obj respondsToSelector:sel]) return false;
+    Method m = class_getInstanceMethod(object_getClass(obj), sel);
+    const char *got = m ? method_getTypeEncoding(m) : NULL;
+    return bridge_same_call(got, expected);
+}
+
+int msv_ane_abi_check(const char *cls, bool is_meta, const char *selector,
+                      const char *expected_encoding) {
+    return bridge_check_method(cls, is_meta, selector, expected_encoding,
+                               false) ? 1 : 0;
+}
+
 int msv_ane_bridge_available(void) {
-    static int state = -1;
-    if (state >= 0) return state;
-    dlopen("/System/Library/PrivateFrameworks/AppleNeuralEngine.framework/"
-           "AppleNeuralEngine", RTLD_NOW);
-    state = NSClassFromString(@"_ANEInMemoryModelDescriptor") != nil &&
-            NSClassFromString(@"_ANEInMemoryModel") != nil &&
-            NSClassFromString(@"_ANERequest") != nil &&
-            NSClassFromString(@"_ANEIOSurfaceObject") != nil;
+    static int state = 0;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *handle = dlopen(
+            "/System/Library/PrivateFrameworks/AppleNeuralEngine.framework/"
+            "AppleNeuralEngine", RTLD_NOW);
+        if (!handle) return;
+        static const bridge_abi_spec specs[] = {
+            {"_ANEInMemoryModelDescriptor", true,
+             "modelWithMILText:weights:optionsPlist:", "@40@0:8@16@24@32"},
+            {"_ANEInMemoryModel", true,
+             "inMemoryModelWithDescriptor:", "@24@0:8@16"},
+            {"_ANEInMemoryModel", false,
+             "hexStringIdentifier", "@16@0:8"},
+            {"_ANEInMemoryModel", false,
+             "compileWithQoS:options:error:", "B36@0:8I16@20^@28"},
+            {"_ANEInMemoryModel", false,
+             "loadWithQoS:options:error:", "B36@0:8I16@20^@28"},
+            {"_ANEInMemoryModel", false,
+             "unloadWithQoS:error:", "B28@0:8I16^@20"},
+            {"_ANEInMemoryModel", false,
+             "evaluateWithQoS:options:request:error:", "B44@0:8I16@20@28^@36"},
+            {"_ANEIOSurfaceObject", true,
+             "objectWithIOSurface:", "@24@0:8^{__IOSurface=}16"},
+            {"_ANERequest", true,
+             "requestWithInputs:inputIndices:outputs:outputIndices:"
+             "weightsBuffer:perfStats:procedureIndex:",
+             "@72@0:8@16@24@32@40@48@56@64"},
+        };
+        for (size_t i = 0; i < sizeof(specs) / sizeof(specs[0]); i++) {
+            if (!bridge_check_method(specs[i].cls, specs[i].is_meta,
+                                     specs[i].selector, specs[i].encoding,
+                                     true))
+                return;
+        }
+        if (msv_ane_abi_check("_ANEDeviceInfo", true, "hasANE", "B16@0:8")) {
+            Class dev = NSClassFromString(@"_ANEDeviceInfo");
+            if (!((BOOL(*)(Class, SEL))objc_msgSend)(dev, @selector(hasANE)))
+                return;
+        }
+        state = 1;
+    });
     return state;
 }
 
@@ -310,7 +416,8 @@ static void bridge_cache_store(NSString *identifier, NSString *directory) {
  * one, reachable through its `-model` accessor once the net is loaded. So
  * the lookup unwraps first and only then falls back to identity. */
 static id bridge_inner_model(id in_memory_model) {
-    if (![in_memory_model respondsToSelector:@selector(model)]) return nil;
+    if (!bridge_instance_abi_ok(in_memory_model, @selector(model), "@16@0:8"))
+        return nil;
     return ((id(*)(id, SEL))objc_msgSend)(in_memory_model, @selector(model));
 }
 
@@ -319,7 +426,8 @@ static NSArray *bridge_symbol_indices(id in_memory_model, bool want_input,
     id model = bridge_inner_model(in_memory_model) ?: in_memory_model;
     NSString *key = want_input ? @"ANEFModelInputSymbolIndexArray"
                                : @"ANEFModelOutputSymbolIndexArray";
-    if ([model respondsToSelector:@selector(procedureInfoForProcedureIndex:)]) {
+    if (bridge_instance_abi_ok(model, @selector(procedureInfoForProcedureIndex:),
+                               "@20@0:8I16")) {
         id info = ((id(*)(id, SEL, unsigned int))objc_msgSend)(
             model, @selector(procedureInfoForProcedureIndex:), proc);
         if ([info isKindOfClass:[NSDictionary class]]) {
@@ -341,8 +449,8 @@ static NSArray *bridge_symbol_indices(id in_memory_model, bool want_input,
  * the caller's split ladder walks down to banks of one. */
 static bool bridge_has_symbol_api(id in_memory_model) {
     id model = bridge_inner_model(in_memory_model) ?: in_memory_model;
-    return model &&
-        [model respondsToSelector:@selector(procedureInfoForProcedureIndex:)];
+    return bridge_instance_abi_ok(
+        model, @selector(procedureInfoForProcedureIndex:), "@20@0:8I16");
 }
 
 /* Whether a failed compile is one of the compiler's nondeterministic internal errors ("Couldn't do
@@ -855,7 +963,8 @@ msv_ane_program *msv_ane_program_create(const char *name, const char *mil,
         p->options = (__bridge_retained void *)options_list;
         {
             id inner = bridge_inner_model(models[0]);
-            NSDictionary *attrs = [inner respondsToSelector:@selector(modelAttributes)] ?
+            NSDictionary *attrs = bridge_instance_abi_ok(
+                inner, @selector(modelAttributes), "@16@0:8") ?
                 ((id(*)(id, SEL))objc_msgSend)(inner, @selector(modelAttributes)) : nil;
             if (![attrs isKindOfClass:[NSDictionary class]] || !attrs[@"NetworkStatusList"]) {
                 bridge_fail(error, error_size, "ANE %s: no model attributes to bind by", name);

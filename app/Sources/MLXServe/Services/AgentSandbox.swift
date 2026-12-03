@@ -292,6 +292,16 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
         return ("/workspace", false)
     }
 
+    /// Host paths in server args (the Filesystem root) don't exist in the guest: the mounted share and
+    /// folders inside it become `/workspace/...`; any other path passes through unchanged.
+    static func guestArgs(_ args: [String], sharedRoot: String) -> [String] {
+        args.map { arg in
+            guard arg.hasPrefix("/") || arg.hasPrefix("~/") else { return arg }
+            let mapped = guestPath(hostPath: NSString(string: arg).expandingTildeInPath, sharedRoot: sharedRoot)
+            return mapped.mapped ? mapped.path : arg
+        }
+    }
+
     /// A filesystem-safe `/projects` subdirectory name for a host folder: the
     /// sanitized basename plus a short DETERMINISTIC suffix derived from the full
     /// path, so two different `.../src` folders never collide on one slug while
@@ -968,7 +978,7 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
     /// This is the fix for the confinement hole: previously the server ran on
     /// the host with the user's full permissions even while the Agent Sandbox
     /// was on. `cwd` was set, but a cwd is not a permission boundary.
-    func openMCPBridge(command: String, hostCwd: String, env: [String: String]) async throws -> GuestMCPBridge {
+    func openMCPBridge(command: String, args: [String], hostCwd: String, env: [String: String]) async throws -> GuestMCPBridge {
         let image = { lock.lock(); defer { lock.unlock() }; return baseImage }()
         return try await withCheckedThrowingContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -983,10 +993,13 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
                     // Only the shared folder exists in the guest; anything else
                     // maps to /workspace rather than silently landing elsewhere.
                     let guestCwd = Self.guestPath(hostPath: hostCwd, sharedRoot: root).path
+                    // Args map against the same mounted root as the cwd: the share follows the chat's folder.
+                    let line = MCPCommandLine.shellEscape(command: command,
+                                                          args: Self.guestArgs(args, sharedRoot: root))
 
                     let stream = try g.openStream()
                     let request = GuestProtocol.Request(
-                        command: command,
+                        command: line,
                         cwd: guestCwd,
                         env: env.sorted { $0.key < $1.key }.map { (key: $0.key, value: $0.value) })
                     try stream.write(GuestProtocol.frame(.request, request.encode()))

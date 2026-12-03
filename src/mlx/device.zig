@@ -132,12 +132,13 @@ pub fn gpuArchitecture(buf: []u8) ?[]const u8 {
     return buf[0..arch.len];
 }
 
+pub fn forceGpuFamilyFallback() bool {
+    const v = env.span(.FORCE_GPU_FAMILY_FALLBACK) orelse return false;
+    return v.len > 0 and v[0] == '1';
+}
+
 pub fn computeNaxAvailable() bool {
-    var force = false;
-    if (env.get(.FORCE_GPU_FAMILY_FALLBACK)) |p| {
-        const v = std.mem.span(p);
-        force = v.len > 0 and v[0] == '1';
-    }
+    const force = forceGpuFamilyFallback();
     var arch_buf: [128]u8 = undefined;
     const arch = gpuArchitecture(&arch_buf) orelse "";
     var ver_buf: [64]u8 = undefined;
@@ -191,6 +192,72 @@ pub fn totalMemBytes() u64 {
 
 /// Test seam: pin the GPU generation every generation-keyed plan reads (null = the device's).
 pub var device_gen_override: ?DeviceGen = null;
+
+/// What this machine is, probed once. A new hardware gate reads `device()`: never the arch string, never its own override.
+pub const Device = struct {
+    gen: u32 = 0, // Apple GPU generation (17 = M5); 0 off Apple or unknown
+    phone: bool = false,
+    dies: u8 = 1, // 2 on a dual-die GPU (the Ultra: the arch ends in `d`)
+    nax: bool = false, // `naxAvailable()`
+    os: [2]u16 = .{ 0, 0 }, // Darwin product version, major.minor (iOS's on a phone); 0.0 off Darwin
+    ram_bytes: u64 = 0, // 0 = unknown, never "tiny"
+    gpu_cores: u32 = 0, // 0 = unknown
+    cuda_cc: [2]u8 = .{ 0, 0 }, // compute capability; 0.0 off CUDA
+
+    pub fn osAtLeast(self: Device, major: u16, minor: u16) bool {
+        return self.os[0] > major or (self.os[0] == major and self.os[1] >= minor);
+    }
+};
+
+pub const Probes = struct {
+    arch: []const u8,
+    os_ver: []const u8,
+    nax: bool = false,
+    ram_bytes: u64 = 0,
+    gpu_cores: u32 = 0,
+    cuda_cc: [2]u8 = .{ 0, 0 },
+};
+
+/// `Device` from raw probe readings (pure).
+pub fn deviceFrom(p: Probes) Device {
+    const g = naxArchGeneration(p.arch);
+    var it = std.mem.splitScalar(u8, p.os_ver, '.');
+    const major = std.fmt.parseInt(u16, it.first(), 10) catch 0;
+    const minor = if (it.next()) |s| std.fmt.parseInt(u16, s, 10) catch 0 else 0;
+    const last = if (p.arch.len > 0) std.ascii.toLower(p.arch[p.arch.len - 1]) else 0;
+    return .{
+        .gen = g.gen,
+        .phone = g.phone,
+        .dies = if (g.gen > 0 and last == 'd') 2 else 1,
+        .nax = p.nax,
+        .os = .{ major, if (major == 0) 0 else minor },
+        .ram_bytes = p.ram_bytes,
+        .gpu_cores = p.gpu_cores,
+        .cuda_cc = p.cuda_cc,
+    };
+}
+
+var device_cache: ?Device = null;
+/// Test seam: pretend to be another machine (null = this one).
+pub var device_override: ?Device = null;
+
+/// The first call reads MLX device info: make it from the inference thread (the sole MLX caller).
+pub fn device() Device {
+    if (device_override) |d| return d;
+    if (device_cache) |d| return d;
+    var arch_buf: [128]u8 = undefined;
+    var ver_buf: [64]u8 = undefined;
+    const cuda = comptime !builtin.os.tag.isDarwin();
+    device_cache = deviceFrom(.{
+        .arch = gpuArchitecture(&arch_buf) orelse "",
+        .os_ver = macosProductVersion(&ver_buf) orelse "",
+        .nax = naxAvailable(),
+        .ram_bytes = totalMemBytes(),
+        .gpu_cores = @import("../sdk/util/system.zig").gpuCoreCount(),
+        .cuda_cc = if (cuda) .{ @truncate(mlx.cudaComputeCapability(.major)), @truncate(mlx.cudaComputeCapability(.minor)) } else .{ 0, 0 },
+    });
+    return device_cache.?;
+}
 
 // ── tests ──
 
@@ -275,4 +342,38 @@ test "MLX_ENABLE_TF32 reads as MLX's stoi does" {
     try std.testing.expect(!tf32ValueOn("false"));
     try std.testing.expect(!tf32ValueOn(" 0"));
     try std.testing.expect(!tf32ValueOn("0x0"));
+}
+
+test "deviceFrom: generation, dies, phone and the OS version from the probes" {
+    const ultra = deviceFrom(.{ .arch = "applegpu_g17d", .os_ver = "26.2", .nax = true, .ram_bytes = 256 << 30, .gpu_cores = 80 });
+    try testing.expectEqual(@as(u32, 17), ultra.gen);
+    try testing.expectEqual(@as(u8, 2), ultra.dies);
+    try testing.expect(ultra.nax and !ultra.phone);
+    try testing.expectEqual(@as(u64, 256 << 30), ultra.ram_bytes);
+    try testing.expectEqual(@as(u32, 80), ultra.gpu_cores);
+    try testing.expect(ultra.osAtLeast(26, 2) and !ultra.osAtLeast(26, 3) and !ultra.osAtLeast(27, 0));
+
+    try testing.expectEqual(@as(u8, 2), deviceFrom(.{ .arch = "APPLEGPU_G17D", .os_ver = "" }).dies);
+    try testing.expectEqual(@as(u8, 1), deviceFrom(.{ .arch = "applegpu_g17s", .os_ver = "" }).dies);
+    try testing.expectEqual(@as(u8, 1), deviceFrom(.{ .arch = "metal_d", .os_ver = "" }).dies); // no GPU generation, no Ultra
+    try testing.expect(deviceFrom(.{ .arch = "applegpu_g18p", .os_ver = "" }).phone);
+    const vm = deviceFrom(.{ .arch = "air64_v27", .os_ver = "26.2" });
+    try testing.expect(vm.gen == 0 and vm.dies == 1);
+
+    try testing.expectEqual([2]u16{ 26, 0 }, deviceFrom(.{ .arch = "", .os_ver = "26" }).os);
+    try testing.expectEqual([2]u16{ 26, 2 }, deviceFrom(.{ .arch = "", .os_ver = "26.2.1" }).os);
+    try testing.expectEqual([2]u16{ 0, 0 }, deviceFrom(.{ .arch = "", .os_ver = "x.5" }).os);
+    const cuda = deviceFrom(.{ .arch = "", .os_ver = "", .cuda_cc = .{ 12, 0 } });
+    try testing.expect(cuda.gen == 0 and cuda.cuda_cc[0] == 12 and !cuda.osAtLeast(1, 0));
+}
+
+test "device(): the real probe agrees with the existing readers, and the override wins" {
+    const real = device();
+    var arch_buf: [128]u8 = undefined;
+    try testing.expectEqual(naxArchGeneration(gpuArchitecture(&arch_buf) orelse "").gen, real.gen);
+    try testing.expectEqual(totalMemBytes(), real.ram_bytes);
+    const saved = device_override;
+    defer device_override = saved;
+    device_override = deviceFrom(.{ .arch = "applegpu_g17d", .os_ver = "26.2" });
+    try testing.expectEqual(@as(u8, 2), device().dies);
 }

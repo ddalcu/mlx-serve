@@ -54,6 +54,10 @@ pub const Pack = struct {
     map: mlx.mlx_map_string_to_array,
     rnd: std.Random.DefaultPrng,
     s: mlx.mlx_stream,
+    /// The mode a quantized `tensor` takes; null = 4-bit affine at group 64.
+    quant: ?Quant = null,
+
+    pub const Quant = struct { mode: [*:0]const u8, bits: c_int, group: c_int };
 
     pub fn init(seed: u64) Pack {
         return .{ .map = mlx.mlx_map_string_to_array_new(), .rnd = .init(seed), .s = stream() };
@@ -110,6 +114,7 @@ pub const Pack = struct {
         var buf: [192]u8 = undefined;
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(shape[shape.len - 1])));
         if (!quantized) return p.dense(try std.fmt.bufPrint(&buf, "{s}.weight", .{base}), shape, scale, 0);
+        if (p.quant) |q| return p.quantize(base, shape, q.mode, q.bits, q.group);
         return p.affine(base, shape, 4, 64);
     }
 

@@ -302,10 +302,10 @@ TIE_NATS=0.15
 # inkling2's batched rows round apart from a solo row upstream of its experts (its verify rows' class): its parity bar.
 [ "$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]+'/config.json')).get('model_type',''))" "$MODEL")" = "inkling2_loop" ] && TIE_NATS=0.75
 
-if [ -z "${CONC_SKIPPED:-}" ]; then
-    CONC_FAIL=0
-    for f in "$CONC_A" "$CONC_B"; do
-        verdict=$(python3 - "$RAW_SERIAL" "$f" "$FIRST_N_TOKENS" "$TIE_NATS" "$BASE" <<'PYEOF'
+check_conc_against_serial() {
+    local label="$1" serial_file="$2" conc_file="$3"
+    local verdict
+    verdict=$(python3 - "$serial_file" "$conc_file" "$FIRST_N_TOKENS" "$TIE_NATS" "$BASE" <<'PYEOF'
 import json, sys, urllib.request
 serial = json.load(open(sys.argv[1]))["choices"][0]
 conc = json.load(open(sys.argv[2]))["choices"][0]["text"]
@@ -326,11 +326,17 @@ else:
     print("OK")
 PYEOF
 )
-        case "$verdict" in
-            OK) ;;
-            TIE*) echo -e "  ${YELLOW}near-tie${NC} acquitted: $verdict" ;;
-            *) echo -e "${RED}FAIL${NC} N=2 concurrent stream diverged from serial: $verdict"; CONC_FAIL=1; break ;;
-        esac
+    case "$verdict" in
+        OK) return 0 ;;
+        TIE*) echo -e "  ${YELLOW}near-tie${NC} acquitted ($label): $verdict"; return 0 ;;
+        *) echo -e "${RED}FAIL${NC} $label diverged from serial: $verdict"; return 1 ;;
+    esac
+}
+
+if [ -z "${CONC_SKIPPED:-}" ]; then
+    CONC_FAIL=0
+    for f in "$CONC_A" "$CONC_B"; do
+        check_conc_against_serial "N=2 concurrent stream" "$RAW_SERIAL" "$f" || { CONC_FAIL=1; break; }
     done
     if [ "$CONC_FAIL" != "0" ]; then
         tail -20 "$CONC_LOG"
@@ -424,6 +430,91 @@ kill $KVQ_PID 2>/dev/null || true
 wait $KVQ_PID 2>/dev/null || true
 rm -f "$KVQ_LOG"
 echo -e "${GREEN}PASS${NC} batched decode survives --kv-quant 8 (server alive, completion returned)"
+
+run_long_n2_arm() {
+    local label="$1"; shift
+    echo
+    echo "== real N=2 >2048 KV tokens ($label) =="
+    sleep 2
+    local logf sa sb ca cb pa pb
+    logf=$(mktemp); sa=$(mktemp); sb=$(mktemp); ca=$(mktemp); cb=$(mktemp); pa=$(mktemp); pb=$(mktemp)
+    "$BINARY" --model "$MODEL" --serve --port "$PORT" --no-pld --no-mtp --no-drafter --max-concurrent 4 "$@" > "$logf" 2>&1 &
+    local pid=$!
+    local up=0
+    srv_wait_health "$BASE" 60 1 && up=1
+    if [ "$up" != "1" ]; then
+        echo -e "${RED}FAIL${NC} $label server did not become healthy in 60s"
+        tail -20 "$logf"; kill $pid 2>/dev/null || true; rm -f "$logf" "$sa" "$sb" "$ca" "$cb" "$pa" "$pb"; exit 1
+    fi
+
+    python3 - "$BASE" "$((FIRST_N_TOKENS + 10))" "$pa" "$pb" <<'PYEOF'
+import json, pathlib, sys, urllib.request
+base, max_toks, out_a, out_b = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+def tok_count(text):
+    req = urllib.request.Request(base + "/tokenize", json.dumps({"content": text}).encode(), {"Content-Type": "application/json"})
+    return len(json.load(urllib.request.urlopen(req))["tokens"])
+def make_prompt(target_tokens, tail):
+    chunk = "The river Po rises in the Cottian Alps and flows east across northern Italy through Turin past Piacenza and Cremona toward the Adriatic coast. "
+    text = chunk * 70
+    while tok_count(text + tail) <= target_tokens:
+        text += chunk * 10
+    return text + tail
+pathlib.Path(out_a).write_text(json.dumps({"prompt": make_prompt(2100, "Along its northern banks"), "max_tokens": max_toks, "temperature": 0, "stream": False}))
+pathlib.Path(out_b).write_text(json.dumps({"prompt": make_prompt(2350, "Past its quiet reeds"), "max_tokens": max_toks, "temperature": 0, "stream": False}))
+PYEOF
+
+    python3 -c "import json,sys; d=json.load(open(sys.argv[1])); d['logprobs']=2; print(json.dumps(d))" "$pa" |
+        curl -s -m 240 -X POST -H "Content-Type: application/json" -d @- "$BASE/v1/completions" > "$sa"
+    python3 -c "import json,sys; d=json.load(open(sys.argv[1])); d['logprobs']=2; print(json.dumps(d))" "$pb" |
+        curl -s -m 240 -X POST -H "Content-Type: application/json" -d @- "$BASE/v1/completions" > "$sb"
+
+    curl -s -m 240 -X POST -H "Content-Type: application/json" -d @"$pa" "$BASE/v1/completions" > "$ca" &
+    local pid_a=$!
+    curl -s -m 240 -X POST -H "Content-Type: application/json" -d @"$pb" "$BASE/v1/completions" > "$cb" &
+    local pid_b=$!
+    wait $pid_a; wait $pid_b
+
+    local arm_skipped=""
+    local desc_hw=0
+    if sysctl -n machdep.cpu.brand_string 2>/dev/null | grep -qE "M5 (Max|Ultra)"; then
+        desc_hw=1
+    fi
+    if ! grep -qE "\[batched\] (gdn batched decode|batched decode) engaged \(slots=[2-9]" "$logf"; then
+        echo -e "  ${YELLOW}NOT RUN${NC} $label requests did not overlap into slots >= 2"
+        arm_skipped=1
+    fi
+
+    if [ -z "$arm_skipped" ]; then
+        if ! check_conc_against_serial "$label slot A (>2k)" "$sa" "$ca" || ! check_conc_against_serial "$label slot B (>2k)" "$sb" "$cb"; then
+            tail -20 "$logf"; kill $pid 2>/dev/null || true; rm -f "$logf" "$sa" "$sb" "$ca" "$cb" "$pa" "$pb"; exit 1
+        fi
+        local has_fused=0 has_desc=0
+        grep -qF "[kv-attn] fused engaged" "$logf" && has_fused=1
+        grep -qF "[batched] descriptor quantized batched attention engaged" "$logf" && has_desc=1
+        if [ "$desc_hw" = "1" ]; then
+            if [ "$has_desc" = "1" ]; then
+                echo -e "${GREEN}PASS${NC} $label N=2 >2048 KV tokens matched serial (descriptor quantized batched attention)"
+            elif [ "$has_fused" = "1" ]; then
+                echo -e "${RED}FAIL${NC} $label batched slots >= 2 past 2048 fused KV tokens without descriptor quantized batched attention log"
+                grep -E "\[batched\]|\[kv-attn\]" "$logf" | head -10 | sed 's/^/    /'
+                tail -20 "$logf"; kill $pid 2>/dev/null || true; rm -f "$logf" "$sa" "$sb" "$ca" "$cb" "$pa" "$pb"; exit 1
+            else
+                echo -e "  ${YELLOW}NOT RUN${NC} $label model does not engage fused kv-attn (concurrent parity matched serial)"
+            fi
+        else
+            if [ "$has_fused" = "1" ]; then
+                echo -e "${GREEN}PASS${NC} $label N=2 >2048 KV tokens matched serial (fused kv-attn)"
+            else
+                echo -e "  ${YELLOW}NOT RUN${NC} $label model does not engage fused kv-attn (concurrent parity matched serial)"
+            fi
+        fi
+    fi
+    kill $pid 2>/dev/null || true
+    wait $pid 2>/dev/null || true
+    rm -f "$logf" "$sa" "$sb" "$ca" "$cb" "$pa" "$pb"
+}
+
+run_long_n2_arm "kv-quant 8 fused" --kv-quant 8 --kv-attn-mode fused
 
 # Pad-waste cap arm (opt-in: MLX_SERVE_PADWASTE_ARM=1): one ~1k-token stream beside one ~64k
 # one. A group past 1024 tokens attends PER SLOT (nothing padded), so the pair batches; only
@@ -543,5 +634,63 @@ PW_PYEOF
     echo -e "${GREEN}PASS${NC} pad-waste cap split the 1k+64k pair (no batch of 2; long slot serial)"
     cleanup_padwaste
 fi
+
+# --no-batched-decode is single-flight decode: the second request waits for the
+# first to finish instead of batching beside it, so a concurrent pair answers
+# exactly what each answers alone (the deterministic option).
+echo
+echo "== no-batched-decode is single-flight decode =="
+SF_LOG=$(mktemp)
+"$BINARY" --model "$MODEL" --serve --port "$PORT" --no-pld --no-mtp --no-drafter --no-batched-decode > "$SF_LOG" 2>&1 &
+SF_PID=$!
+up=0
+srv_wait_health "$BASE" 60 1 && up=1
+if [ "$up" != "1" ]; then
+    echo -e "${RED}FAIL${NC} no-batched-decode server did not become healthy in 60s"
+    tail -20 "$SF_LOG"; kill $SF_PID 2>/dev/null || true; rm -f "$SF_LOG"; exit 1
+fi
+SF_A=$(mktemp); SF_B=$(mktemp); SF_SERIAL=$(mktemp)
+# A serial reference of the same prompt on THIS server, then the pair at once.
+echo "$RAW_PAYLOAD" | curl -s -m 180 -X POST -H "Content-Type: application/json" -d @- "$BASE/v1/completions" > "$SF_SERIAL"
+echo "$RAW_PAYLOAD" | curl -s -m 180 -X POST -H "Content-Type: application/json" -d @- "$BASE/v1/completions" > "$SF_A" &
+SA=$!
+echo "$RAW_PAYLOAD" | curl -s -m 180 -X POST -H "Content-Type: application/json" -d @- "$BASE/v1/completions" > "$SF_B" &
+SB=$!
+wait $SA; wait $SB
+SF_FAIL=0
+if grep -qE "\[batched\] (gdn batched decode|batched decode) engaged \(slots=[2-9]" "$SF_LOG"; then
+    echo -e "${RED}FAIL${NC} a batched group formed under --no-batched-decode"
+    SF_FAIL=1
+fi
+for f in "$SF_A" "$SF_B"; do
+    verdict=$(python3 - "$SF_SERIAL" "$f" <<'PYEOF'
+import json, sys
+serial = json.load(open(sys.argv[1]))["choices"][0]["text"]
+conc = json.load(open(sys.argv[2]))["choices"][0]["text"]
+if serial == conc:
+    print("OK")
+else:
+    for i in range(min(len(serial), len(conc))):
+        if serial[i] != conc[i]:
+            print(f"DIFF at char {i}: serial={serial[i:i+20]!r} concurrent={conc[i:i+20]!r}")
+            break
+    else:
+        print(f"LENGTH DIFF: serial {len(serial)} chars, concurrent {len(conc)} chars")
+PYEOF
+)
+    case "$verdict" in
+        OK) ;;
+        *) echo -e "${RED}FAIL${NC} no-batched-decode stream differs from serial: $verdict"; SF_FAIL=1 ;;
+    esac
+done
+if [ "$SF_FAIL" != "0" ]; then
+    tail -20 "$SF_LOG"
+    kill $SF_PID 2>/dev/null || true; wait $SF_PID 2>/dev/null || true
+    rm -f "$SF_LOG" "$SF_A" "$SF_B" "$SF_SERIAL"; exit 1
+fi
+echo -e "${GREEN}PASS${NC} both concurrent streams equal serial byte for byte under --no-batched-decode (no batched group)"
+kill $SF_PID 2>/dev/null || true
+wait $SF_PID 2>/dev/null || true
+rm -f "$SF_LOG" "$SF_A" "$SF_B" "$SF_SERIAL"
 
 exit 0

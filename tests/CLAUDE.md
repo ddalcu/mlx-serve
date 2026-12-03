@@ -104,10 +104,11 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 - `build_mtp_sidecar.py` MTP sidecar from Qwen weights · `record_mtp_accept_traces.py` **R** the MTP replay fixture
 
 **Scheduler, batching, streams, cancellation**
-- `test_batched_equivalence.sh` batched == serial (incl. kv8) · `test_batched_transition.sh` solo -> batched join
+- `test_batched_equivalence.sh` batched == serial (incl. kv8, and `--no-batched-decode` single-flight) · `test_batched_transition.sh` solo -> batched join
 - `test_batched_features.sh` mixed features in one group · `test_batched_past_block_width.sh` 20 streams beside a drafter
 - `test_concurrent_throughput.sh`, `test_concurrent_cancellation.sh` --max-concurrent
 - `test_prefill_interleave.sh` decode during a cold prefill · `test_boundary_admission.sh` small requests at chunk boundaries
+- `test_admission_held_batch.sh` a request held for memory leaves the rest of its batch admitted
 - `test_first_token_early.sh` prefill token streams first · `test_stream_keepalive.sh` (+ `stream_keepalive_probe.py`) socket liveness
 - `test_disconnect_cancel.sh`, `test_stop_latency.sh`, `test_cancel_commit.sh`, `test_cancel_mid_tick.sh` cancellation
 - `test_shutdown_midstream.sh` SIGTERM mid-stream · `test_connection_thread_reaping.sh` thread stacks reclaimed
@@ -143,6 +144,7 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 - `test_qwen4_exp.sh` **E** Flash Next (external PLE or embedded `shards.N` / `shard_N`) · `test_qwen4_mtp_{padded_head,head_persist}.sh` **E** its MTP head
 - `test_qsa_nax_prefill.py` **R** QSA NAX prefill · `qsa_nax_precision.py` float64 QSA kernel oracle
 - `test_dsv4.sh` **E**, `test_dsv41.sh` **E** DeepSeek V4/V4.1 · `test_inkling.sh` **E** · `test_bailing_hybrid.sh` **E** Ling 3.0
+- `test_text_lora.sh` **E** LoRA on a text model (Inkling 2: `--lora` fold, `--lora-module` alias, cold reload, quantized refusal; qwen3_5: an mlx-lm adapter unfused, zero-B bit-equal, stray and MoE refusals)
 - `test_muse_glimmer.sh` **E**, `test_muse_repetition.sh` **E** Muse · `test_mimo_v2.sh` **E** · `test_glm5_next.sh` **E**
 - `test_flint.sh` **E** · `test_kolibri1.py` **E** · `test_minicpmv4_7.sh` **E** · `test_nemotron_bolt.py` Nemotron 3.5
 - `test_ud_moe.sh` · `test_nvfp4.sh` · `test_dense_bf16.sh` · `test_hadamard_fidelity.sh` (+ `hadamard_fidelity.py`)
@@ -173,6 +175,7 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 - `test_release_workflow_gates.sh` release.yml + app/build.sh · `test_release.sh` release.sh · `test_resource_xattrs.sh`
 - `test_ci_changes.sh` which CI jobs a PR runs (`scripts/ci-changes.sh`), and that every repo file a Swift test reads keeps the Swift job on
 - `test_dev_version.sh` a source build stamps the newest release tag behind HEAD (`scripts/dev-version.sh`)
+- `test_api_key_file.sh` **H** `--api-key-file` boots authenticated, refuses bad files and conflicts, key never logged
 - `test_model_card_frontmatter.sh` converter model cards · `test_website_pages.sh` · `website_benchmarks_logic.mjs`, `website_tier_list_logic.mjs`
 
 **Benchmarks and diagnostics** (measurements, not pass/fail; method in the `/bench` skill)
@@ -198,6 +201,7 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
   pixal3d, qwen3_aligner, qwen3_asr, qwen3_embedding, qwen3_tts (voice), qwen4_exp, qwen4_yarn, qwen_image21, radio (full, vision),
   stable_audio, tokenizer_parity, trellis2, yue2, heartmula
 - `build_qwen_preprocess_fixture.py`, `build_qwen_vision_fixture.py` Qwen3-VL fixtures · `dsv4_mlx_ref.py` MLX reference
+- `jinja_conformance_ref.py` (+ `jinja_conformance_constructs.jsonl`) Python Jinja2 references for the `jinja conformance` test: every fixture template and the construct corpus
 - `dsv4_template_ab.py`, `dsv41_template_ab.py` byte-exact template A/B · `dsv4_task_compare.py` **R** native vs GGUF tasks
 - `dsv41_api_kld.py` **R** teacher-forced top-20 vs the hosted V4.1 API's continuations (ds4 fixtures): top-1 + KLD, paired runs
 

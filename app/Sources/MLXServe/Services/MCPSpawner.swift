@@ -157,8 +157,8 @@ struct GuestMCPSpawner: MCPSpawner {
             // Stale DMG guest image without the baked bin — keep the old npx path.
             invocation = (command, args)
         }
-        let line = MCPCommandLine.shellEscape(command: invocation.command, args: invocation.args)
-        let bridge = try await AgentSandbox.shared.openMCPBridge(command: line, hostCwd: cwd, env: env)
+        let bridge = try await AgentSandbox.shared.openMCPBridge(command: invocation.command, args: invocation.args,
+                                                                 hostCwd: cwd, env: env)
         return MCPStdio(input: bridge.transportDescriptor,
                         output: bridge.transportDescriptor,
                         child: bridge,

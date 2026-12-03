@@ -95,6 +95,13 @@ const CompletionPrompt = union(enum) {
     missing,
 };
 
+/// What this surface refuses in a body before it reads the model; the router answers it with no model loaded.
+/// A null prompt is a missing one, as `parseCompletionPrompt` reads it.
+pub fn promptRejectReason(root: std.json.ObjectMap) ?[]const u8 {
+    const v = root.get("prompt") orelse return "'prompt' is a required field";
+    return if (v == .null) "'prompt' is a required field" else null;
+}
+
 /// `/v1/completions` `prompt`: a string or token ids (OpenAI's `int[]`, what lm-eval
 /// sends), either also as a one-item list. A real batch is a named 400, like `n`.
 fn parseCompletionPrompt(allocator: std.mem.Allocator, v: ?std.json.Value, vocab_size: u32) !CompletionPrompt {
@@ -219,11 +226,16 @@ pub fn handleCompletions(
         return;
     };
 
+    if (promptRejectReason(root)) |reason| {
+        log.warn("POST /v1/completions -> 400 ({s})\n", .{reason});
+        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
+        return;
+    }
     const prompt = try parseCompletionPrompt(allocator, root.get("prompt"), tokenVocabSize(lm));
     defer if (prompt == .ids) allocator.free(prompt.ids);
     switch (prompt) {
-        .missing, .invalid => {
-            const reason = if (prompt == .invalid) prompt.invalid else "'prompt' is a required field";
+        .missing => unreachable, // promptRejectReason refused it above
+        .invalid => |reason| {
             log.warn("POST /v1/completions -> 400 ({s})\n", .{reason});
             try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
             return;
@@ -562,6 +574,7 @@ fn handleStreamingCompletion(
         .client = stream.client,
         .priority = stream.priority,
         .ablation = stream.ablation,
+        .adapter_id = stream.adapter_id,
     });
     var ts = StreamingTokenStream.initFromStream(running.?.stream, stream_mode, eos_token_ids);
 

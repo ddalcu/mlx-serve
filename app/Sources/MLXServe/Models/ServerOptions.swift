@@ -265,6 +265,9 @@ struct ServerOptions: Codable, Equatable {
     /// results. Applies to MLX, llama.cpp, and ds4 — same handler
     /// boundary on every path. 0 disables.
     var tokenizeCacheEntries: Int = 4
+    /// `--prefill-chunk` (MLX and ds4): the widest prefill chunk in tokens, a ceiling the
+    /// model's own cap still applies below. 0 = the server sizes it for this Mac (flag absent).
+    var prefillChunk: Int = 0
 
     // MARK: Per-request defaults (apply immediately, no restart)
     // 16384, not 4096: a thinking trace + agentic/code answer routinely blew
@@ -597,7 +600,8 @@ struct ServerOptions: Codable, Equatable {
         llamaUbatch == other.llamaUbatch &&
         ssdStreaming == other.ssdStreaming &&
         mlxGguf == other.mlxGguf &&
-        tokenizeCacheEntries == other.tokenizeCacheEntries
+        tokenizeCacheEntries == other.tokenizeCacheEntries &&
+        prefillChunk == other.prefillChunk
     }
 
     // MARK: CLI args builder
@@ -827,6 +831,9 @@ struct ServerOptions: Codable, Equatable {
         if tokenizeCacheEntries != 4 {
             args += ["--tokenize-cache-entries", "\(tokenizeCacheEntries)"]
         }
+        if prefillChunk > 0 {
+            args += ["--prefill-chunk", "\(prefillChunk)"]
+        }
         // Generation defaults are read per request from generation-settings.json.
         // Opt-in escape hatch — omitted by default so the load pre-flight runs.
         if skipMemPreflight {
@@ -1011,6 +1018,7 @@ extension ServerOptions {
         if let v = try c.decodeIfPresent(Bool.self, forKey: .ssdStreaming) { ssdStreaming = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .mlxGguf) { mlxGguf = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .tokenizeCacheEntries) { tokenizeCacheEntries = v }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .prefillChunk) { prefillChunk = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .defaultMaxTokens) { defaultMaxTokens = v }
         if let v = try c.decodeIfPresent(Double.self, forKey: .defaultTemperature) { defaultTemperature = v }
         if let v = try c.decodeIfPresent(Double.self, forKey: .defaultTopP) { defaultTopP = v }
@@ -1327,6 +1335,10 @@ extension ServerOptions {
         "ssdStreaming": .init(
             title: "SSD weight streaming",
             explainer: "Read a DeepSeek-V4 GGUF from disk so it runs, a bit slower, on Macs with less memory. MLX packs always load fully into memory.",
+            needsRestart: true),
+        "prefillChunk": .init(
+            title: "Prefill chunk",
+            explainer: "How many prompt tokens MLX and ds4 read at a time. Larger can be faster on long prompts but leaves the prompt cache a little less memory; smaller can avoid a GPU timeout on very long prompts.",
             needsRestart: true),
         "tokenizeCacheEntries": .init(
             title: "Tokenize cache entries",

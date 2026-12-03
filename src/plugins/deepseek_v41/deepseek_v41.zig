@@ -4740,6 +4740,17 @@ fn tpSumFrom(v: ?[*:0]const u8) !TpSumMode {
     };
 }
 
+/// Whether `tpSum` always sums in the activation dtype for `mode` and group `size`, rather than keeping wider parts
+/// in f32 (two-rank already-activation-dtype inputs still sum as-is under the pair rule). Single source of truth for
+/// both `tpSum` and the peer cache settings key (`numerics.tpSumFor`).
+pub fn tpSumAsIs(mode: TpSumMode, size: usize) bool {
+    return switch (mode) {
+        .bf16 => true,
+        .auto => size > 2,
+        .f32 => false,
+    };
+}
+
 /// `x` summed over the tensor-parallel ranks (itself unsplit), in `m.act`: f32 at decode width, so the sum rounds once,
 /// unless `m.tp_sum` sums it as it is.
 pub fn tpSum(sc: *Scope, m: *const Dsv41Model, x: A) !A {
@@ -4748,11 +4759,7 @@ pub fn tpSum(sc: *Scope, m: *const Dsv41Model, x: A) !A {
     // Two ranks' bf16 parts sum as they are: one rounding of their f32 sum, as the cast back makes (JACCL rounds on the
     // CPU, so a tie can land apart). A wider part sums wider at decode width.
     const pair_rule = mlx.mlx_array_dtype(x) == m.act and m.tp.?.size == 2;
-    const as_is = switch (m.tp_sum) {
-        .bf16 => true,
-        .auto => pair_rule or m.tp.?.size > 2,
-        .f32 => pair_rule,
-    };
+    const as_is = tpSumAsIs(m.tp_sum, m.tp.?.size) or pair_rule;
     const part = if (as_is or dim(x, 0) > region_rows) try sc.astype(x, m.act) else try sc.astype(x, .float32);
     return sc.astype(try sc.keep(try sum(part)), m.act);
 }
@@ -6794,9 +6801,8 @@ fn cacheLayout(m: *const Dsv41Model) !cache_codec.Layout {
     return l;
 }
 
-pub fn snapshotImportPlan(m: *const Dsv41Model, header: []const u8) !u64 {
-    const p = try cache_codec.Plan.decode(try cacheLayout(m), header);
-    return p.peak;
+pub fn snapshotImportPlan(m: *const Dsv41Model, header: []const u8) !cache_codec.Plan {
+    return cache_codec.Plan.decode(try cacheLayout(m), header);
 }
 
 fn checkSnapshotRows(r: ?Rows, expected: bool, used: usize, width: usize, dt: mlx.mlx_dtype) !void {

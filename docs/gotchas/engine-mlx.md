@@ -1027,7 +1027,11 @@ padded 59k rows per tick. Fix: `KVCache.kvLenForBatching` reads the first attent
 ### PLE prefill measures table reads, never infers residency
 Defect: a cold 29.8 GiB n-gram table gave 1.6-3.0 s TTFT after startup though the KV was short; one slow sample later
 put a warm table on the slower pool (#821). Fix: `NgramTable.calibrateArm` measures both read arms on the inference
-thread before and after warming, median of 5 trials; explicit overrides win.
+thread before and after warming, median of 5 trials; explicit overrides win. A warm verdict could still hold a boot on
+the slower pool (#1392): the serial arm sampled the table's first half and the pool its second, which the page cache
+can hold unequally. Fix: the arms sample alternate stripes of the whole table, and a POOLED warm verdict is re-measured
+on fresh rows (6 times at most) until one reads SERIAL. Guard: `ngram prefill calibration: both arms sample the whole
+table ...`, `... a POOLED warm verdict is re-measured ...`.
 
 ### A contaminated round-cost cell that no trial could re-measure
 Defect: the 27B pack benched 51 tok/s on a day it did 66: a persisted w2 cell read 3x w1, so the plan never left width
@@ -1747,3 +1751,22 @@ media model held the room until something unloaded it. Fix: a prefill whose cach
 first unloads the least recently used idle media model, one per cut, then re-clamps grow-only (`reclaimSqueezedCache`,
 `squeezed_from`); a media job that grew active memory re-checks the budgets, since the weights land at the first job.
 Guard: `a squeezed hot cache takes its room back from an idle media model, never a held one or a chat model`.
+
+### Concurrent greedy requests answered differently from a solo run
+Defect: two identical temperature=0 requests gave different answers from each other and from one request alone.
+Cause: concurrent requests batch-decode, and a batched group is not row-exact across batch widths — the batched
+attention arm reduces in a different order than the solo arm (~1e-4), so a near-tie argmax flips; a slot that joins
+mid-generation also sits at a different decode position than a solo run ever visits. Fix: `--no-batched-decode` holds
+every slot single-flight, one request decoding at a time per model on the serial path. Rule: `--max-concurrent` sizes
+the queue and boundary admission, never the decode path; determinism is the flag's job. Guards: the `slotSingleFlight`
+test + the `--no-batched-decode` arm of `tests/test_batched_equivalence.sh`.
+
+### One request held for memory stalled every request admitted beside it (#1399)
+Defect: with many live agent requests, a small request waited minutes behind a large one while memory sat free and
+nothing prefilled. Cause: an admitted batch prefills smallest uncached tail first, but the live-memory hold bills the
+cold prompt; a warm long conversation (tiny tail, large bill) led the batch, was held, and the prefill loop put it and
+every slot behind it back in `pending` unevaluated, every tick, until a live request ended. Fix: a held slot alone goes
+back to `pending` (ahead of what was queued, in batch order, its index clamped since a held slot can leave mid-batch)
+and the loop tries the rest (`prefillBatch`). Skipping it unbounded starves it under steady traffic (newcomers keep the
+live set busy), so after `HELD_DRAIN_AFTER_NS` (10 s) held, the rest go back with it and the live set drains.
+Guards: the three `prefillBatch` tests in `step.zig`, `tests/test_admission_held_batch.sh`.

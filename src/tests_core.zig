@@ -36,6 +36,7 @@ test {
     _ = @import("version.zig");
     _ = @import("mlx/ops.zig");
     _ = @import("mlx/kernels.zig");
+    _ = @import("mlx/pool.zig");
     _ = @import("sdk/bases/bases.zig");
     _ = @import("engines/mlx/plugin/audit.zig");
     _ = @import("host/chat/chat.zig");
@@ -61,6 +62,7 @@ test {
     _ = @import("host/engines/prompt.zig");
     _ = @import("engines/mlx/runtime/engine_load.zig");
     _ = @import("host/chat/format_corpus_test.zig");
+    _ = @import("host/chat/jinja_conformance_test.zig");
     _ = @import("host/chat/tool_traffic_replay_test.zig");
     _ = @import("engines/mlx/spec/mtp_replay_test.zig");
     _ = @import("engines/mlx/spec/mtp_lookup.zig");
@@ -100,6 +102,7 @@ test {
     _ = @import("engines/mlx/spec/dflash/dflash.zig");
     _ = @import("engines/mlx/spec/dflash/lilicorr.zig");
     _ = @import("engines/mlx/spec/dflash/policy.zig");
+    _ = @import("engines/mlx/spec/recall.zig");
     _ = @import("sdk/spec/mtp/mtp.zig");
     _ = @import("engines/mlx/spec/mtp_test.zig");
     _ = @import("engines/mlx/spec/round_cost.zig");
@@ -107,6 +110,13 @@ test {
     _ = @import("sdk/bases/kda_hybrid/cuts_test.zig");
     _ = @import("sdk/tokenizer/tokenizer.zig");
     _ = @import("engines/mlx/cache/prefix_cache.zig");
+    _ = @import("engines/mlx/cache/peer_wire.zig");
+    _ = @import("engines/mlx/cache/peer_transfer.zig");
+    _ = @import("engines/mlx/cache/peer_kv.zig");
+    _ = @import("engines/mlx/cache/pack_identity.zig");
+    _ = @import("engines/mlx/cache/boundary.zig");
+    _ = @import("engines/mlx/cache/ssd/session_index.zig");
+    _ = @import("host/api/cache_rdma.zig");
     _ = @import("engines/mlx/cache/restore_dump.zig");
     _ = @import("host/metrics/metrics.zig");
     _ = @import("sdk/util/system.zig");
