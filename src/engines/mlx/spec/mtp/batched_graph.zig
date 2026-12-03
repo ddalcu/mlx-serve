@@ -41,6 +41,62 @@ pub const MtpBatchedGraph = struct {
     }
 };
 
+/// Compute `max(target_rows - proposal, 0)`, falling back per-row to
+/// `target_rows` when residual mass underflows (`<= 1e-12`) or `proposal`
+/// has a non-finite entry (otherwise `log(0)` makes 2D categorical emit token 0).
+fn guardedResidualRows(target_rows: mlx.mlx_array, proposal: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
+    const zero = mlx.mlx_array_new_float(0.0);
+    defer _ = mlx.mlx_array_free(zero);
+    const eps = mlx.mlx_array_new_float(1e-12);
+    defer _ = mlx.mlx_array_free(eps);
+
+    // Reject any proposal row with a non-finite entry so a corrupted proposal
+    // falls back to `target_rows` as a whole.
+    var q_fin = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_fin);
+    try mlx.check(mlx.mlx_isfinite(&q_fin, proposal, s));
+    var q_bad = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_bad);
+    try mlx.check(mlx.mlx_logical_not(&q_bad, q_fin, s));
+    const last_axis = [_]c_int{-1};
+    var row_q_bad = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(row_q_bad);
+    try mlx.check(mlx.mlx_any_axes(&row_q_bad, q_bad, &last_axis, 1, true, s));
+    var row_q_ok = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(row_q_ok);
+    try mlx.check(mlx.mlx_logical_not(&row_q_ok, row_q_bad, s));
+
+    var diff = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(diff);
+    try mlx.check(mlx.mlx_subtract(&diff, target_rows, proposal, s));
+    var raw_res = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(raw_res);
+    try mlx.check(mlx.mlx_maximum(&raw_res, diff, zero, s));
+
+    var res_fin = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(res_fin);
+    try mlx.check(mlx.mlx_isfinite(&res_fin, raw_res, s));
+    var clean_res = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(clean_res);
+    try mlx.check(mlx.mlx_where(&clean_res, res_fin, raw_res, zero, s));
+
+    var res_sum = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(res_sum);
+    try mlx.check(mlx.mlx_sum_axis(&res_sum, clean_res, -1, true, s));
+
+    var sum_pos = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sum_pos);
+    try mlx.check(mlx.mlx_greater(&sum_pos, res_sum, eps, s));
+    var row_valid = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(row_valid);
+    try mlx.check(mlx.mlx_logical_and(&row_valid, sum_pos, row_q_ok, s));
+
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_where(&out, row_valid, clean_res, target_rows, s));
+    return out;
+}
+
 pub fn mtpBatchedExactGraph(
     probs_all: mlx.mlx_array,
     draft_arrs: []const mlx.mlx_array,
@@ -121,14 +177,8 @@ pub fn mtpBatchedAcceptGraph(
     var corr_samples = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(corr_samples);
     {
-        var diff = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(diff);
-        try mlx.check(mlx.mlx_subtract(&diff, p_rows, proposal, s));
-        const zero = mlx.mlx_array_new_float(0.0);
-        defer _ = mlx.mlx_array_free(zero);
-        var residual = mlx.mlx_array_new();
+        const residual = try guardedResidualRows(p_rows, proposal, s);
         defer _ = mlx.mlx_array_free(residual);
-        try mlx.check(mlx.mlx_maximum(&residual, diff, zero, s));
         var stack = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(stack);
         {
@@ -326,13 +376,7 @@ pub fn mtpBatchedLossyGraph(
             corr_rows = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_array_set(&corr_rows, p_rows));
         } else {
-            var diff = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(diff);
-            try mlx.check(mlx.mlx_subtract(&diff, pi, proposal, s));
-            const zero = mlx.mlx_array_new_float(0.0);
-            defer _ = mlx.mlx_array_free(zero);
-            corr_rows = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_maximum(&corr_rows, diff, zero, s));
+            corr_rows = try guardedResidualRows(pi, proposal, s);
         }
         var stack = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(stack);
@@ -662,3 +706,86 @@ test "MTP TokenV3 full Qwen3.8 vocabulary graph stays finite at depth three" {
     }
     try testing.expectEqual(@as(i32, 3), corr[3]);
 }
+
+test "batched corrections: zero-sum residual (q >= p on 1-hot p) falls back to p and never emits token 0" {
+    const s = mlx.gpuStream();
+    // 1-hot target p on non-zero tokens while proposal q >= p on p's support.
+    const p_data = [_]f32{
+        0, 0, 1.0, 0, // row 0: 1-hot at token 2
+        0, 0, 0, 1.0, // row 1: 1-hot at token 3
+        0, 1.0, 0, 0, // bonus: 1-hot at token 1
+    };
+    const p_shape = [_]c_int{ 1, 3, 4 };
+    const probs_all = mlx.mlx_array_new_data(&p_data, &p_shape, 3, .float32);
+    defer _ = mlx.mlx_array_free(probs_all);
+
+    const id_shape = [_]c_int{1};
+    const d0_data: i32 = 2;
+    const d1_data: i32 = 3;
+    const d0 = mlx.mlx_array_new_data(&d0_data, &id_shape, 1, .int32);
+    defer _ = mlx.mlx_array_free(d0);
+    const d1 = mlx.mlx_array_new_data(&d1_data, &id_shape, 1, .int32);
+    defer _ = mlx.mlx_array_free(d1);
+    const drafts = [_]mlx.mlx_array{ d0, d1 };
+
+    // Improper/overshooting drafter law q where q >= p across p's support.
+    const q_data0 = [_]f32{ 0.05, 0.05, 1.01, 0.0 };
+    const q_data1 = [_]f32{ 0.0, 0.1, 0.0, 1.0 };
+    const q_shape = [_]c_int{ 1, 4 };
+    const q0 = mlx.mlx_array_new_data(&q_data0, &q_shape, 2, .float32);
+    defer _ = mlx.mlx_array_free(q0);
+    const q1 = mlx.mlx_array_new_data(&q_data1, &q_shape, 2, .float32);
+    defer _ = mlx.mlx_array_free(q1);
+    const qs = [_]mlx.mlx_array{ q0, q1 };
+
+    for (0..8) |seed_i| {
+        var g = try Generator.mtpBatchedAcceptGraph(probs_all, &drafts, &qs, 2, .{ .seed = @intCast(seed_i + 1) }, s);
+        defer g.deinit();
+        try mlx.check(mlx.mlx_array_eval(g.corr_samples));
+        const corr = mlx.mlx_array_data_int32(g.corr_samples) orelse return error.InvalidDtype;
+        try testing.expectEqual(@as(i32, 2), corr[0]);
+        try testing.expectEqual(@as(i32, 3), corr[1]);
+        try testing.expectEqual(@as(i32, 1), corr[2]);
+    }
+}
+
+test "batched corrections: NaN in proposal does not emit token 0 and falls back to p" {
+    const s = mlx.gpuStream();
+    const nan = std.math.nan(f32);
+    const p_data = [_]f32{
+        0, 0, 1.0, 0, // row 0: 1-hot at token 2
+        0, 0, 0, 1.0, // row 1: 1-hot at token 3
+        0, 1.0, 0, 0, // bonus: 1-hot at token 1
+    };
+    const p_shape = [_]c_int{ 1, 3, 4 };
+    const probs_all = mlx.mlx_array_new_data(&p_data, &p_shape, 3, .float32);
+    defer _ = mlx.mlx_array_free(probs_all);
+
+    const id_shape = [_]c_int{1};
+    const d0_data: i32 = 1;
+    const d1_data: i32 = 1;
+    const d0 = mlx.mlx_array_new_data(&d0_data, &id_shape, 1, .int32);
+    defer _ = mlx.mlx_array_free(d0);
+    const d1 = mlx.mlx_array_new_data(&d1_data, &id_shape, 1, .int32);
+    defer _ = mlx.mlx_array_free(d1);
+    const drafts = [_]mlx.mlx_array{ d0, d1 };
+
+    // Row 0 has a single NaN in proposal; row 1 is all-NaN proposal.
+    const q_data0 = [_]f32{ 0.1, 0.2, nan, 0.0 };
+    const q_data1 = [_]f32{ nan, nan, nan, nan };
+    const q_shape = [_]c_int{ 1, 4 };
+    const q0 = mlx.mlx_array_new_data(&q_data0, &q_shape, 2, .float32);
+    defer _ = mlx.mlx_array_free(q0);
+    const q1 = mlx.mlx_array_new_data(&q_data1, &q_shape, 2, .float32);
+    defer _ = mlx.mlx_array_free(q1);
+    const qs = [_]mlx.mlx_array{ q0, q1 };
+
+    var g = try Generator.mtpBatchedAcceptGraph(probs_all, &drafts, &qs, 2, .{ .seed = 42 }, s);
+    defer g.deinit();
+    try mlx.check(mlx.mlx_array_eval(g.corr_samples));
+    const corr = mlx.mlx_array_data_int32(g.corr_samples) orelse return error.InvalidDtype;
+    try testing.expectEqual(@as(i32, 2), corr[0]);
+    try testing.expectEqual(@as(i32, 3), corr[1]);
+    try testing.expectEqual(@as(i32, 1), corr[2]);
+}
+
