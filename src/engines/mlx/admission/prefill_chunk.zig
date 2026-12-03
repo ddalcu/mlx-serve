@@ -1844,3 +1844,42 @@ test "pinPrefillChunk: a repeatable_prefill model pins from the machine and its 
     try t.expect(pins[0][0] < pins[1][0]);
     try t.expectEqual(pinFromMachine(&cfg, 30 * GB), pins[1][0]);
 }
+
+// Bar: a `repeatable_prefill` model without `long_ctx` (Inkling 2) pins main's width: with the pack's committed bytes as
+// its bill and no explicit chunk, the pin from the machine equals the static pin a model without the cap computes, at
+// a small and a large forced ceiling, whatever free memory reads.
+test "pinFromMachine: a repeatable_prefill model without long_ctx pins the width main's static pin gives" {
+    const t = std.testing;
+    const GB: u64 = 1 << 30;
+    var cfg = model_mod.ModelConfig{};
+    cfg.num_hidden_layers = 28;
+    cfg.num_attention_heads = 24;
+    cfg.num_key_value_heads = 8;
+    cfg.head_dim = 128;
+    cfg.hidden_size = 3072;
+    cfg.intermediate_size = 8192;
+    cfg.max_position_embeddings = 131072;
+    cfg.resident_bytes = 4 * GB;
+    cfg.resident_bill = 4 * GB;
+    try t.expect(!cfg.longCtxGated());
+    const saved = memory_ceiling.overrides().*;
+    defer memory_ceiling.overrides().* = saved;
+    const capacity = http_server.launch().prefix_cache_capacity;
+    defer http_server.launch().prefix_cache_capacity = capacity;
+    http_server.launch().prefix_cache_capacity = 0;
+    const os_reserve = @import("../../../sdk/util/system.zig").osReserveOverride();
+    const saved_reserve = os_reserve.*;
+    defer os_reserve.* = saved_reserve;
+    os_reserve.* = 0;
+    memory_ceiling.overrides().device_working_set = 128 * GB;
+    memory_ceiling.overrides().wired_limit_mb = 0;
+    for ([_]u64{ 5 * GB, 30 * GB, 90 * GB }) |forced| for ([_]u64{ 2 * GB, 24 * GB }) |free| {
+        memory_ceiling.overrides().static_ceiling = forced;
+        memory_ceiling.overrides().machine_free = .{ .idle = free, .request = free };
+        cfg.pinned_prefill_chunk = 0;
+        cfg.legacy.caps.repeatable_prefill = false;
+        const main_width = staticPrefillChunk(&cfg);
+        cfg.legacy.caps.repeatable_prefill = true;
+        try t.expectEqual(main_width, pinFromMachine(&cfg, memory_ceiling.contextCeiling()));
+    };
+}
