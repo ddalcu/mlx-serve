@@ -205,6 +205,7 @@ const Shared = struct {
         if (deps.llama) libs.addLlamaLib(b, mod);
         _ = libs.addExl3Module(b, mod, target, optimize);
         libs.addStreamSources(b, mod, std.mem.startsWith(u8, root, "src/tests"));
+        if (std.mem.eql(u8, root, "src/tests.zig") or std.mem.eql(u8, root, "src/tests_core.zig")) mod.addImport("jinja_conformance", config.jinjaConformanceModule(b));
 
         // mlx + mlx-c: self-built from the pinned submodules (lib/mlx-src,
         // lib/mlxc-src) into lib/mlx by scripts/build-mlx.sh, with NAX kernels

@@ -10,6 +10,9 @@ pub extern "c" fn jinja_render_chat(
     out_len: ?*usize,
 ) ?[*]u8;
 
+/// Pins the clock `strftime_now` reads (UTC) for every later render; a negative value restores the real clock.
+pub extern "c" fn jinja_set_clock(unix_seconds: c_longlong) void;
+
 pub extern "c" fn jinja_str_free(s: ?[*]u8) void;
 
 pub extern "c" fn jinja_last_error() ?[*:0]const u8;
