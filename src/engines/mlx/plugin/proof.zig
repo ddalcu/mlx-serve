@@ -912,5 +912,6 @@ test {
     _ = @import("media.zig");
     _ = @import("intree.zig");
     _ = plugin_config;
+    _ = driver;
 }
 

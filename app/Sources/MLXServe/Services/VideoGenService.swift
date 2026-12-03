@@ -243,7 +243,7 @@ final class VideoGenService: ObservableObject {
                 if let eta = clock.eta(totalSteps: max(total, 1),
                                        floorPerStep: pricing.perStep, tail: pricing.tail),
                    eta > 0 {
-                    message += " \(H3TimeEstimate.duration(eta)) left"
+                    message += " \(L10n.format("%@ left", H3TimeEstimate.duration(eta)))"
                 }
                 if let data = MediaSSE.previewJPEG(ev), let img = NSImage(data: data) {
                     setLivePreview(img, for: gen)

@@ -5,6 +5,10 @@ const std = @import("std");
 const testing = std.testing;
 
 const TagAt = @import("think_tags.zig").TagAt;
+const CTRL_THINK_OPEN = @import("think_tags.zig").CTRL_THINK_OPEN;
+const CTRL_THINK_CLOSE = @import("think_tags.zig").CTRL_THINK_CLOSE;
+const CTRL_TOOL_OPEN = @import("think_tags.zig").CTRL_TOOL_OPEN;
+const CTRL_TOOL_CLOSE = @import("think_tags.zig").CTRL_TOOL_CLOSE;
 const isPartialSuffixedTag = @import("think_tags.zig").isPartialSuffixedTag;
 const indexOfThinkOpenTag = @import("think_tags.zig").indexOfThinkOpenTag;
 const indexOfThinkCloseTag = @import("think_tags.zig").indexOfThinkCloseTag;
@@ -52,7 +56,7 @@ pub fn endsWithPartialThinkOpen(buf: []const u8) bool {
 
 /// `last_lt` is the index of the last `<` in `buf`.
 fn endsWithPartialThinkOpenAt(buf: []const u8, last_lt: ?usize) bool {
-    const tags = [_][]const u8{ "<|channel>thought", "<think>" };
+    const tags = [_][]const u8{ "<|channel>thought", "<think>", CTRL_THINK_OPEN };
     for (tags) |tag| {
         // Strictly-partial prefixes only — a COMPLETE opener in the buffer is
         // the caller's contains-check's job; ours is the growing tail.
@@ -115,6 +119,10 @@ pub fn streamShouldBufferForTools(buf: []const u8) bool {
     if (std.mem.indexOf(u8, buf, "<｜DSML｜") != null) return true;
     if (std.mem.indexOf(u8, buf, "</｜DSML｜") != null) return true;
 
+    // Control-tag tool calls (`<ctrl3>{...}<ctrl4>`).
+    if (std.mem.indexOf(u8, buf, CTRL_TOOL_OPEN) != null) return true;
+    if (std.mem.indexOf(u8, buf, CTRL_TOOL_CLOSE) != null) return true;
+
     // Muse-Glimmer ATEM: everything from the wrapper on is call payload.
     if (std.mem.indexOf(u8, buf, "<atem:") != null) return true;
     // Muse segment-header hold: between <|start|> and <|message|> only the
@@ -162,6 +170,8 @@ pub fn streamShouldBufferForTools(buf: []const u8) bool {
         "<f",
         "<fu",      "<fun",      "<func",     "<funct",     "<functi",
         "<functio", "<function",
+        // Control-tag tool calls (`<ctrl3>`, `<ctrl4>`): complete prefix ladder
+        "<c",       "<ct",       "<ctr",      "<ctrl",     "<ctrl3",    "<ctrl4",
         // Muse ATEM (a fused multi-char BPE fragment can end mid-marker)
         "<a",        "<at",        "<ate",
         "<atem",    "<atem:",
@@ -385,6 +395,7 @@ pub const ThinkScan = struct {
     comptime {
         for (.{
             "<|channel>thought", "<channel|>",        "tool_call",
+            CTRL_THINK_OPEN,     CTRL_THINK_CLOSE,    CTRL_TOOL_OPEN,
             HARMONY_START_TAG,   HARMONY_CHANNEL_TAG, HARMONY_MSG_TAG,
             HARMONY_END_TAG,     HARMONY_RETURN_TAG,  MUSE_EOM_TAG,
             MUSE_EOT_TAG,        INKLING_END_TAG,
@@ -408,7 +419,9 @@ pub const ThinkScan = struct {
         const growing = isPartialSuffixedTag(tail, "<think") or
             isPartialSuffixedTag(tail, "</think") or
             (tail.len < "<|channel>thought".len and std.mem.startsWith(u8, "<|channel>thought", tail)) or
-            (tail.len < "<channel|>".len and std.mem.startsWith(u8, "<channel|>", tail));
+            (tail.len < "<channel|>".len and std.mem.startsWith(u8, "<channel|>", tail)) or
+            (tail.len < CTRL_THINK_OPEN.len and std.mem.startsWith(u8, CTRL_THINK_OPEN, tail)) or
+            (tail.len < CTRL_THINK_CLOSE.len and std.mem.startsWith(u8, CTRL_THINK_CLOSE, tail));
         return if (growing) @min(lt, substr_from) else substr_from;
     }
 
@@ -425,7 +438,7 @@ pub const ThinkScan = struct {
                 self.saw_channel_thought = true;
             if (!self.saw_channel_close and std.mem.indexOf(u8, win, "<channel|>") != null)
                 self.saw_channel_close = true;
-            if (!self.saw_tool_marker and std.mem.indexOf(u8, win, "tool_call") != null)
+            if (!self.saw_tool_marker and (std.mem.indexOf(u8, win, "tool_call") != null or std.mem.indexOf(u8, win, CTRL_TOOL_OPEN) != null))
                 self.saw_tool_marker = true;
             // The open scan takes the FULL buffer with a start offset: it
             // consults nothing before the match, but a windowed slice would
