@@ -43,7 +43,6 @@ const engines_load = @import("runtime/engine_load.zig");
 const publishHotCacheResidency = @import("cache/budget.zig").publishHotCacheResidency;
 const Scheduler = @import("scheduler.zig").Scheduler;
 const logWiredPolicy = @import("runtime/load_requests.zig").logWiredPolicy;
-const applySafeWiredPolicy = @import("runtime/load_requests.zig").applySafeWiredPolicy;
 const makeRoomInRam = @import("runtime/load_requests.zig").makeRoomInRam;
 const doLoadGenOnInferenceThread = @import("runtime/media_load.zig").doLoadGenOnInferenceThread;
 const drafterFor = @import("runtime/cold_load.zig").drafterFor;
@@ -244,7 +243,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // Policy in mlx.applyWiredPolicy; re-applied in runLoadRequest /
     // runUnloadRequest so `fit` capacity tracks the live set across
     // load/unload churn (this early call covers warmup's forwards).
-    logWiredPolicy(applySafeWiredPolicy());
+    logWiredPolicy(mlx.applyWiredPolicy());
 
     // JIT-compile activation kernels. These are bound to THIS thread's mlx
     // stream — that's exactly the point of doing them here. Skipped entirely

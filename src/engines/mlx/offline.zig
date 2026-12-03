@@ -10,7 +10,6 @@ const mtp_mod = @import("../../sdk/spec/mtp/mtp.zig");
 const transformer_mod = @import("transformer.zig");
 const generate_mod = @import("generate.zig");
 const round_cost_mod = @import("spec/round_cost.zig");
-const applySafeWiredPolicy = @import("runtime/load_requests.zig").applySafeWiredPolicy;
 const plugin_driver = @import("plugin/driver.zig");
 const depth_bounds = @import("spec/mtp_depth_bounds.zig");
 const mtp_graft = @import("../../plugins/prism_hadamard_qwen35/mtp_graft.zig");
@@ -65,9 +64,9 @@ fn runOrErr(o: *const host.Offline) !void {
     }
     if (xfm.qwen4Trunk()) |t| try t.qwen4MtpApplyKvQuant(transformer_mod.Transformer.qwen4MtpHeadKvConfig(kv_quant_config));
 
-    // JIT-compile + wire memory limits (policy: applySafeWiredPolicy).
+    // JIT-compile + wire memory limits (policy: mlx.applyWiredPolicy).
     {
-        const wired = applySafeWiredPolicy();
+        const wired = mlx.applyWiredPolicy();
         if (wired.target) |t| log.debug("[wired] mode={s} limit={d} MB\n", .{ @tagName(wired.mode), t / (1024 * 1024) });
     }
     if (config.hidden_act == .gelu_approx) {
