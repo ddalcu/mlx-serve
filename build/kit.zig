@@ -198,11 +198,8 @@ fn kitDenied(path: []const u8) bool {
 }
 
 /// Every string literal in `src` that names a kernel file (`.metal` / `.cu`, optionally `.fmt.`), as a path from `src/`,
-/// mapped to the first source (`by`) that names it. A literal is read both as a path from `src/` (`kernelSource`) and
-/// as a path from `by`'s own folder (`@embedFile`, e.g. `sdk/quant/gguf/kernels.zig`'s `metal/kernels/...`); the
-/// digest list decides which of the two is a kernel file.
+/// mapped to the first source (`by`) that names it.
 fn namedKernels(a: std.mem.Allocator, src: []const u8, by: []const u8, out: *std.StringHashMapUnmanaged([]const u8)) !void {
-    const dir = std.fs.path.dirnamePosix(if (std.mem.startsWith(u8, by, "src/")) by["src/".len..] else by) orelse ".";
     var at: usize = 0;
     while (std.mem.indexOfScalarPos(u8, src, at, '"')) |open| {
         const close = std.mem.indexOfScalarPos(u8, src, open + 1, '"') orelse return;
@@ -210,12 +207,10 @@ fn namedKernels(a: std.mem.Allocator, src: []const u8, by: []const u8, out: *std
         const lit = src[open + 1 .. close];
         if (std.mem.indexOfScalar(u8, lit, '\n') != null) continue;
         if (!std.mem.endsWith(u8, lit, ".metal") and !std.mem.endsWith(u8, lit, ".cu")) continue;
-        for ([_][]const u8{ lit, try std.fs.path.resolveAllocPosix(a, &.{ dir, lit }) }) |name| {
-            const gop = try out.getOrPut(a, name);
-            if (gop.found_existing) continue;
-            gop.key_ptr.* = try a.dupe(u8, name);
-            gop.value_ptr.* = by;
-        }
+        const gop = try out.getOrPut(a, lit);
+        if (gop.found_existing) continue;
+        gop.key_ptr.* = try a.dupe(u8, lit);
+        gop.value_ptr.* = by;
     }
 }
 
@@ -359,20 +354,4 @@ test "build kit: a kernel file under the plugins is refused, with the source tha
     try testing.expectEqual(@as(usize, 3), staged.files.len);
     try testing.expectEqualStrings("src/kernels/kda/kda_decode.metal", staged.files[0]);
     try testing.expectEqualStrings(decode_line, staged.digests);
-}
-
-test "build kit: a kernel file a source embeds by a path from its own folder is staged, with its digest line" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const deq_line = "ef778ac8d03f91f2f33d4abf103871373acefe22d7d42598a4034270e7533ca3  sdk/quant/gguf/metal/kernels/deq_at.fmt.metal\n";
-    const embedded: plugins.MapReader = .{ .files = &.{
-        .{ "src/kit.zig", "pub const k = @import(\"sdk/quant/gguf/kernels.zig\");" },
-        .{ "src/sdk/quant/gguf/kernels.zig", "const d = @embedFile(\"metal/kernels/deq_at.fmt.metal\");" },
-        .{ "src/kernels/digests.txt", deq_line },
-    } };
-    const staged = try stagedOf(try kitClosure(a, embedded, "src/kit.zig"));
-    try testing.expectEqual(@as(usize, 3), staged.files.len);
-    try testing.expectEqualStrings("src/sdk/quant/gguf/metal/kernels/deq_at.fmt.metal", staged.files[2]);
-    try testing.expectEqualStrings(deq_line, staged.digests);
 }
