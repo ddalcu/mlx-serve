@@ -11,6 +11,8 @@ const served = @import("served.zig");
 const model = @import("../../../sdk/config/model.zig");
 const log = @import("../../../sdk/util/log.zig");
 const env = @import("../../../env.zig");
+const json_text = @import("../../../sdk/util/json_text.zig");
+const shard_mod = @import("../../../sdk/weights/shard.zig");
 const FsPackDir = @import("../../../host/registry/pack_dir.zig").FsPackDir;
 const intree = @import("intree.zig");
 const outside = @import("../../../host/plugins/loader.zig");
@@ -329,6 +331,122 @@ pub fn applyMedia(c: *ModelConfig, table: *const abi.ModelTable, p: *const abi.P
     if (table.media == null) return;
     c.plugin_media = true;
     c.has_vision = p.caps.images or p.caps.video or p.caps.audio;
+}
+
+/// The plugin's distributed hooks (`ModelTable.dist`), checking struct sizes safely; null when absent.
+pub fn tableDist(table: *const abi.ModelTable) ?*const abi.DistHooks {
+    if (table.size < @offsetOf(abi.ModelTable, "dist") + @sizeOf(?*const abi.DistHooks)) return null;
+    const d = table.dist orelse return null;
+    if (d.size < @sizeOf(abi.DistHooks)) return null;
+    return d;
+}
+
+/// The plugin's weight key filter (`WeightHooks.keep_key`), checking struct sizes safely; null when absent.
+pub fn tableKeepKey(table: *const abi.ModelTable) @FieldType(abi.WeightHooks, "keep_key") {
+    if (table.size < @offsetOf(abi.ModelTable, "weights") + @sizeOf(*const abi.WeightHooks)) return null;
+    if (table.weights.size < @offsetOf(abi.WeightHooks, "keep_key") + @sizeOf(@FieldType(abi.WeightHooks, "keep_key"))) return null;
+    return table.weights.keep_key;
+}
+
+/// Whether `config` is served by a plugin that declares `ModelTable.dist`.
+pub fn hasDist(config: *const ModelConfig) bool {
+    const b = config.plugin orelse return false;
+    return tableDist(b.table) != null;
+}
+
+/// Re-parses `config.plugin` under `span` (`abi.LayerSpan`), updating `config` to the rank's local layers
+/// (`num_hidden_layers`, `dist_span`, `layer_is_global`, `sliding_window`, `num_kv_shared_layers`) and refreshing
+/// the binding's `Parsed` and bill terms. Leaves `config` unchanged on error.
+pub fn reparseWithSpan(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, config: *ModelConfig, span: shard_mod.LayerSpan) !void {
+    const b = config.plugin orelse return error.NotPluginServed;
+    if (span.total != config.num_hidden_layers or span.end > span.total or span.start >= span.end) return error.DistLayerSpanMismatch;
+    if (config.full_attention_interval != 0 and span.start % config.full_attention_interval != 0) return error.DistSplitOffInterval;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var fs = FsPackDir.open(io, model_dir) catch return error.ConfigUnreadable;
+    defer fs.close();
+    const dir = fs.packDir();
+    const raw_buf = try arena.allocator().alloc(u8, 1 << 20);
+    var why: abi.Verdict = .{};
+    const raw = dir.readFile("config.json", raw_buf, &why) orelse return error.ConfigUnreadable;
+    const quoted = try json_text.quoteInfinity(arena.allocator(), raw);
+    var pack = model_settings.settingsForPack(a, io, model_dir);
+    defer pack.deinit(a);
+    const config_json = try mergeOverrides(arena.allocator(), quoted, pack.config_overrides, model.getConfigOverrides());
+    const settings = try parseSettingsOf(arena.allocator(), pack);
+    const abi_span: abi.LayerSpan = .{ .first = span.start, .count = span.len() };
+    var next: abi.Parsed = .{};
+    const v = b.table.parse(&dir, abi.Str.of(config_json), .of(settings), &abi_span, false, &next);
+    if (!v.isOk()) {
+        log.err("[plugin] {s}: span {d}..{d} refused: {s}\n", .{ b.table.name.slice(), span.start, span.end, v.why.slice() });
+        return error.DistLayerSpanMismatch;
+    }
+    errdefer b.table.free_parsed(&next);
+    if (next.shell.num_hidden_layers != span.len()) {
+        log.err("[plugin] {s}: span {d}..{d} parsed {d} layers, expected {d}\n", .{ b.table.name.slice(), span.start, span.end, next.shell.num_hidden_layers, span.len() });
+        return error.DistLayerSpanMismatch;
+    }
+    if (!ringCoversWindows(b.table, &next)) {
+        log.err("[plugin] {s}: sliding ring narrower than a sliding window on span {d}..{d}\n", .{ b.table.name.slice(), span.start, span.end });
+        return error.DistLayerSpanMismatch;
+    }
+    try config.applyLayerSpan(span);
+    b.table.free_parsed(&b.parsed);
+    b.parsed = next;
+    b.bill_terms = null;
+    b.readBillTerms();
+    if (b.parsed.shell.model_type.len > 0) config.model_type = b.parsed.shell.model_type.slice();
+    if (b.parsed.weights.prefix.len > 0) config.weight_prefix = b.parsed.weights.prefix.slice();
+    config.has_hybrid_layers = b.parsed.cache.ssm_state.entries > 0;
+    config.ssm_state_f32 = b.parsed.cache.ssm_state.dtype == .f32;
+    if (b.table.cache.layout != null) {
+        config.layer_is_global = @splat(false);
+        config.num_kv_shared_layers = 0;
+        config.has_sliding_window = false;
+        config.has_explicit_layer_types = false;
+        config.sliding_window = 0;
+        applyLayout(config, b.table, &b.parsed);
+    }
+}
+
+/// Queries a plugin's `WeightHooks.resident_bytes` under a temporary dry-run parse for `span` so preflight
+/// bills rank 0's unsharded tensors (embedding + FP32 LM head) accurately without scaling them by `span / total`.
+/// Returns null if the plugin declares no `resident_bytes` hook.
+pub fn spannedResidentBytes(
+    io: std.Io,
+    a: std.mem.Allocator,
+    model_dir: []const u8,
+    b: *const Binding,
+    span: shard_mod.LayerSpan,
+    settings_json: []const u8,
+    shards: u64,
+) !?u64 {
+    const f = b.table.weights.resident_bytes orelse return null;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var fs = FsPackDir.open(io, model_dir) catch return error.ConfigUnreadable;
+    defer fs.close();
+    const dir = fs.packDir();
+    const raw_buf = try arena.allocator().alloc(u8, 1 << 20);
+    var why: abi.Verdict = .{};
+    const raw = dir.readFile("config.json", raw_buf, &why) orelse return error.ConfigUnreadable;
+    const quoted = try json_text.quoteInfinity(arena.allocator(), raw);
+    var pack = model_settings.settingsForPack(a, io, model_dir);
+    defer pack.deinit(a);
+    const config_json = try mergeOverrides(arena.allocator(), quoted, pack.config_overrides, model.getConfigOverrides());
+    const parse_settings = try parseSettingsOf(arena.allocator(), pack);
+    const abi_span: abi.LayerSpan = .{ .first = span.start, .count = span.len() };
+    var spanned: abi.Parsed = .{};
+    const pv = b.table.parse(&dir, abi.Str.of(config_json), .of(parse_settings), &abi_span, true, &spanned);
+    if (!pv.isOk()) return error.DistLayerSpanMismatch;
+    defer b.table.free_parsed(&spanned);
+    var out = shards;
+    const rv = f(&spanned, .of(model_dir), .of(settings_json), shards, &out);
+    if (!rv.isOk()) {
+        log.err("[preflight] {s}: {s}\n", .{ b.table.name.slice(), rv.why.slice() });
+        return error.ResidentBytesRefused;
+    }
+    return out;
 }
 
 /// The per-layer facts the engine reads off the config (`isGlobalLayer`, the sliding window, KV sharing), from the
@@ -723,4 +841,207 @@ test "plugin config: a pack's config_overrides reach the config its parse reads"
     defer bare.deinit(t);
     try testing.expectEqual(@as(u32, 131072), bare.max_position_embeddings);
     try testing.expectEqual(@as(?[]const u8, null), bare.config_overrides_applied);
+}
+
+test "plugin config: tableDist and hasDist check table.size and dist.size safely" {
+    const Fake = struct {
+        fn plan(_: *const abi.Parsed, _: u32, _: [*]abi.LayerSpan, _: u32) callconv(.c) u32 {
+            return 0;
+        }
+        fn serve(_: *anyopaque, _: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            return .ok;
+        }
+    };
+    var hooks: abi.DistHooks = .{ .plan = &Fake.plan, .serve = &Fake.serve };
+    var table: abi.ModelTable = .{
+        .name = .of("toy_dist"),
+        .claims = undefined,
+        .parse = undefined,
+        .free_parsed = undefined,
+        .bill = undefined,
+        .load = undefined,
+        .unload = undefined,
+        .forward = undefined,
+        .cache = &.{},
+        .weights = &.{},
+        .dist = &hooks,
+    };
+    var binding: Binding = .{ .table = &table };
+    var cfg: ModelConfig = .{ .plugin = &binding };
+    try testing.expect(tableDist(&table) == &hooks);
+    try testing.expect(hasDist(&cfg));
+
+    // Short DistHooks struct is rejected safely.
+    hooks.size = @sizeOf(u32);
+    try testing.expect(tableDist(&table) == null);
+    try testing.expect(!hasDist(&cfg));
+    hooks.size = @sizeOf(abi.DistHooks);
+
+    // Short ModelTable predating `dist` is rejected without reading past its end.
+    table.size = @offsetOf(abi.ModelTable, "dist");
+    try testing.expect(tableDist(&table) == null);
+    try testing.expect(!hasDist(&cfg));
+
+    // Null dist or unbound config returns false.
+    table.size = @sizeOf(abi.ModelTable);
+    table.dist = null;
+    try testing.expect(!hasDist(&cfg));
+    cfg.plugin = null;
+    try testing.expect(!hasDist(&cfg));
+}
+
+test "plugin config: reparseWithSpan updates local layer count and global-indexed sliding/full layout" {
+    const io = testing.io;
+    const a = testing.allocator;
+    const SpanFake = struct {
+        const Priv = struct { first: u32, count: u32 };
+        var frees: u32 = 0;
+        fn parse(_: *const abi.PackDir, _: abi.Str, _: abi.Str, span: ?*const abi.LayerSpan, _: bool, out: *abi.Parsed) callconv(.c) abi.Verdict {
+            const first: u32 = if (span) |s| s.first else 0;
+            const count: u32 = if (span) |s| s.count else 16;
+            if (count == 0 or first + count > 16) return abi.Verdict.refuse(.failed, "bad span");
+            const priv = std.heap.c_allocator.create(Priv) catch return abi.Verdict.refuse(.failed, "oom");
+            priv.* = .{ .first = first, .count = count };
+            out.* = .{
+                .shell = .{ .model_type = .of("toy_dist"), .hidden_size = 64, .num_hidden_layers = count },
+                .cache = .{ .sliding_ring = 512 },
+                .private = priv,
+            };
+            return .ok;
+        }
+        fn freeParsed(p: *abi.Parsed) callconv(.c) void {
+            if (p.private) |ptr| {
+                std.heap.c_allocator.destroy(@as(*Priv, @ptrCast(@alignCast(ptr))));
+                p.private = null;
+                frees += 1;
+            }
+        }
+        fn bill(_: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
+            out.* = .{};
+        }
+        fn layout(p: *const abi.Parsed, _: ?*const abi.LayerSpan, out: [*]abi.LayerCache, cap: u32) callconv(.c) u32 {
+            const priv: *const Priv = @ptrCast(@alignCast(p.private.?));
+            const n = @min(priv.count, cap);
+            // Global layers 3, 7, 11, 15 are full; all others sliding-512.
+            for (0..n) |i| {
+                const g = priv.first + @as(u32, @intCast(i));
+                out[i] = if ((g + 1) % 4 == 0) .{ .kind = .full } else .{ .kind = .sliding, .window = 512 };
+            }
+            return n;
+        }
+        const cache: abi.CacheHooks = .{ .layout = &layout };
+        const weights: abi.WeightHooks = .{};
+        const table: abi.ModelTable = .{
+            .name = .of("toy_span"),
+            .claims = undefined,
+            .parse = &parse,
+            .free_parsed = &freeParsed,
+            .bill = &bill,
+            .load = undefined,
+            .unload = undefined,
+            .forward = undefined,
+            .cache = &cache,
+            .weights = &weights,
+        };
+    };
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"toy_dist\"}" });
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    const freed_before = SpanFake.frees;
+    const b = try a.create(Binding);
+    b.* = .{ .table = &SpanFake.table };
+    var fs = try FsPackDir.open(io, dir);
+    defer fs.close();
+    const pd = fs.packDir();
+    try testing.expect(SpanFake.table.parse(&pd, .of("{}"), .{}, null, false, &b.parsed).isOk());
+    b.readBillTerms();
+    var cfg = adapted(b);
+    defer cfg.deinit(a);
+    try testing.expectEqual(@as(u32, 16), cfg.num_hidden_layers);
+
+    // Invalid span leaves original config intact.
+    try testing.expectError(error.DistLayerSpanMismatch, reparseWithSpan(io, a, dir, &cfg, .{ .start = 0, .end = 17, .total = 17 }));
+    try testing.expectEqual(@as(u32, 16), cfg.num_hidden_layers);
+    try testing.expect(cfg.dist_span == null);
+
+    // Unaligned span [5..11) maps global layers 5..10 -> local 0..5, with global layer 7 landing at local index 2.
+    try reparseWithSpan(io, a, dir, &cfg, .{ .start = 5, .end = 11, .total = 16 });
+    try testing.expectEqual(freed_before + 1, SpanFake.frees);
+    try testing.expectEqual(@as(u32, 6), cfg.num_hidden_layers);
+    try testing.expectEqual(@as(u32, 6), cfg.plugin.?.parsed.shell.num_hidden_layers);
+    try testing.expectEqual(@as(u32, 5), cfg.dist_span.?.start);
+    try testing.expectEqual(@as(u32, 11), cfg.dist_span.?.end);
+    try testing.expect(cfg.has_sliding_window and cfg.sliding_window == 512);
+    for ([_]bool{ false, false, true, false, false, false }, 0..) |want, i| {
+        try testing.expectEqual(want, cfg.isGlobalLayer(@intCast(i)));
+    }
+}
+
+test "spannedResidentBytes bills rank-0 unsharded embed and FP32 head accurately instead of scaling by layer share" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const GiB: u64 = 1 << 30;
+    const embed_head_disk: u64 = 12 * GiB;
+    const head_extra: u64 = 4 * GiB;
+
+    const BillFake = struct {
+        const SpanInfo = struct { first: u32, count: u32, total: u32 };
+        fn parse(_: *const abi.PackDir, _: abi.Str, _: abi.Str, span: ?*const abi.LayerSpan, _: bool, out: *abi.Parsed) callconv(.c) abi.Verdict {
+            const total: u32 = 64;
+            const first: u32 = if (span) |sp| sp.first else 0;
+            const count: u32 = if (span) |sp| sp.count else total;
+            if (count == 0 or first + count > total) return abi.Verdict.refuse(.unsupported, "bad span");
+            const st = std.heap.c_allocator.create(SpanInfo) catch return abi.Verdict.refuse(.failed, "oom");
+            st.* = .{ .first = first, .count = count, .total = total };
+            out.* = .{ .private = st, .shell = .{ .model_type = .of("bill_dist"), .num_hidden_layers = count } };
+            return .ok;
+        }
+        fn freeParsed(p: *abi.Parsed) callconv(.c) void {
+            if (p.private) |ptr| {
+                std.heap.c_allocator.destroy(@as(*SpanInfo, @ptrCast(@alignCast(ptr))));
+                p.private = null;
+            }
+        }
+        fn residentBytes(p: *const abi.Parsed, _: abi.Str, _: abi.Str, shards: u64, out: *u64) callconv(.c) abi.Verdict {
+            const st: *const SpanInfo = @ptrCast(@alignCast(p.private.?));
+            const layers_disk = shards - embed_head_disk;
+            const local_layers = layers_disk * st.count / st.total;
+            out.* = if (st.first == 0) local_layers + embed_head_disk + head_extra else local_layers;
+            return .ok;
+        }
+        const cache: abi.CacheHooks = .{};
+        const weights: abi.WeightHooks = .{ .resident_bytes = &residentBytes };
+        const table: abi.ModelTable = .{
+            .name = .of("bill_dist"),
+            .claims = undefined,
+            .parse = &parse,
+            .free_parsed = &freeParsed,
+            .bill = undefined,
+            .load = undefined,
+            .unload = undefined,
+            .forward = undefined,
+            .cache = &cache,
+            .weights = &weights,
+        };
+    };
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"bill_dist\"}" });
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    const b: Binding = .{ .table = &BillFake.table };
+    const shards: u64 = 584 * GiB;
+    const rank0_bill = (try spannedResidentBytes(io, a, dir, &b, .{ .start = 0, .end = 20, .total = 64 }, "{}", shards)).?;
+    const worker_bill = (try spannedResidentBytes(io, a, dir, &b, .{ .start = 20, .end = 42, .total = 64 }, "{}", shards)).?;
+    const naive_rank0 = (shards + head_extra) * 20 / 64;
+    // Rank 0 must bill full unsharded embed+head (+11 GiB above naive layer-share scaling).
+    try testing.expect(rank0_bill > naive_rank0 + 10 * GiB);
+    try testing.expectEqual((shards - embed_head_disk) * 20 / 64 + embed_head_disk + head_extra, rank0_bill);
+    try testing.expectEqual((shards - embed_head_disk) * 22 / 64, worker_bill);
 }

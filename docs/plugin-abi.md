@@ -1004,7 +1004,7 @@ Speech output (`Parsed.speech`); every hook runs on the inference thread.
 | Field | Type | Default | |
 |---|---|---|---|
 | `size` | `u32` | `@sizeOf(DistHooks)` |  |
-| `plan` | `*const fn (p: *const Parsed, hosts: u32, out: [*]LayerSpan, cap: u32) callconv(.c) u32` |  | Splits the model across `hosts` machines: one span per host into `out`; returns the count. |
+| `plan` | `*const fn (p: *const Parsed, hosts: u32, out: [*]LayerSpan, cap: u32) callconv(.c) u32` |  | Optional plugin-side split advisory into `out`; the host currently partitions by free memory (`chooseSplits`). |
 | `serve` | `*const fn (m: *anyopaque, f: *const Forward, out: *ForwardOut) callconv(.c) Verdict` |  | This machine's part of a forward. |
 
 ### `LayerWeight` (enum(u8))

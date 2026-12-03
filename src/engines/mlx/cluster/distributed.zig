@@ -20,6 +20,10 @@ const h3_split = @import("../../../plugins/minimax_h3/cluster.zig");
 const wire = @import("../../../sdk/util/wire.zig");
 const lan = @import("../../../host/lan/lan.zig");
 const dsv41_mod = @import("../../../plugins/deepseek_v41/deepseek_v41.zig");
+const abi = @import("../../../abi/plugin.zig");
+const cache_ops = @import("../kv/cache_ops.zig");
+const plugin_config = @import("../plugin/config.zig");
+const plugin_driver = @import("../plugin/driver.zig");
 
 pub const Mode = enum {
     /// Each rank owns a contiguous range of layers; the hidden stream hops at the seams.
@@ -1001,7 +1005,7 @@ inline fn cluster() *ClusterState {
 
 /// The group this server leads (`--dist`): set at startup, while a thread waits
 /// for the worker to join; the handshake runs when the group's model loads.
-const Group = struct {
+pub const Group = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
     mode: Mode,
@@ -1211,6 +1215,37 @@ pub fn planFor(model_dir: []const u8, config: *const model_mod.ModelConfig) !?Pa
     return if (p.shard) |sh| .{ .shard = sh } else .{ .span = p.span };
 }
 
+/// Pure, side-effect-free estimate of rank 0's planned pipeline `LayerSpan` across `avail` (free MiB per rank).
+pub fn pipelineHostSpanForRanks(g: Group, config: *const model_mod.ModelConfig, avail: []const u64) ?LayerSpan {
+    if (g.mode != .pipeline or !supportsPipeline(config)) return null;
+    const n: u32 = config.num_hidden_layers;
+    if (n == 0 or avail.len < 2 or avail.len > max_ranks or avail.len != g.size) return null;
+    for (avail[1..]) |m| if (m == 0) return null;
+    var spans_buf: [max_ranks]LayerSpan = undefined;
+    const spans = chooseSplits(n, config.full_attention_interval, avail, g.split, &spans_buf) catch return null;
+    return spans[0];
+}
+
+/// Rank 0's planned or estimated pipeline `LayerSpan` for `model_dir`, or null when `model_dir` is not
+/// served on a pipeline group. Used by preflight to bill unsharded rank-0 tensors (embed + head) accurately
+/// through a plugin's spanned `WeightHooks.resident_bytes` hook instead of naively scaling by `span / total`.
+pub fn pipelineHostSpan(model_dir: []const u8, config: *const model_mod.ModelConfig) ?LayerSpan {
+    if (!holds(model_dir)) return null;
+    const g = cluster().group.?;
+    if (g.mode != .pipeline or !supportsPipeline(config)) return null;
+    const n: u32 = config.num_hidden_layers;
+    if (n == 0) return null;
+    if (peer()) |p| if (p.planned) return p.span;
+    if (g.size < 2 or g.size > max_ranks) return null;
+    var avail: [max_ranks]u64 = @splat(0);
+    avail[0] = status.getAvailableMemBytes() >> 20;
+    for (1..g.size) |r| {
+        avail[r] = cluster().free_mib[r].load(.acquire);
+        if (avail[r] == 0) return null;
+    }
+    return pipelineHostSpanForRanks(g, config, avail[0..g.size]);
+}
+
 /// What this Mac holds of `whole` resident bytes of `model_dir` when its group serves it: its run
 /// of layers (or tensor share), chosen as the plan chooses it (or the plan itself once made); `whole` otherwise.
 pub fn hostShare(model_dir: []const u8, config: *const model_mod.ModelConfig, whole: u64) u64 {
@@ -1232,9 +1267,19 @@ fn tensorShare(whole: u64, size: u32) u64 {
     return whole / size + unsplit;
 }
 
+/// Whether `config` is served by a plugin that declares `ModelTable.dist`.
+pub fn pluginHasDist(config: *const model_mod.ModelConfig) bool {
+    return plugin_config.hasDist(config);
+}
+
+/// Whether `config` supports N-rank pipeline parallelism (legacy Qwen4 or a `ModelTable.dist` plugin).
+pub fn supportsPipeline(config: *const model_mod.ModelConfig) bool {
+    return config.isQwen4() or pluginHasDist(config);
+}
+
 /// Pure, side-effect-free estimate of rank 0's share of `whole` across `avail` (`2..max_ranks`, free MiB per rank).
 /// Derives pipeline cuts through `chooseSplits` so the preflight bill matches `plan()`.
-fn shareForRanks(g: Group, config: *const model_mod.ModelConfig, whole: u64, avail: []const u64) u64 {
+pub fn shareForRanks(g: Group, config: *const model_mod.ModelConfig, whole: u64, avail: []const u64) u64 {
     const n: u64 = config.num_hidden_layers;
     if (n == 0 or avail.len < 2 or avail.len > max_ranks or avail.len != g.size) return whole;
     for (avail[1..]) |m| if (m == 0) return whole;
@@ -1244,11 +1289,11 @@ fn shareForRanks(g: Group, config: *const model_mod.ModelConfig, whole: u64, ava
         const r = dsv41_mod.pairRange(config, avail[0], avail[1]) orelse return whole;
         return whole * (n - (r[1] - r[0])) / n;
     }
-    if (!config.isQwen4()) return whole;
     return switch (g.mode) {
-        .tensor => if (g.size == 2) tensorShare(whole, g.size) else whole,
+        .tensor => if (config.isQwen4() and g.size == 2) tensorShare(whole, g.size) else whole,
         .rows => whole,
         .pipeline => blk: {
+            if (!supportsPipeline(config)) return whole;
             var spans_buf: [max_ranks]LayerSpan = undefined;
             const spans = chooseSplits(@intCast(n), config.full_attention_interval, avail, g.split, &spans_buf) catch return whole;
             break :blk @intCast(@as(u128, whole) * spans[0].len() / n);
@@ -1393,6 +1438,10 @@ fn groupFits(mode: Mode, config: *const model_mod.ModelConfig, size: u32) !void 
                 log.err("[dist] {d} Macs with --dist pipeline: DeepSeek-V4.1 pairs two (use --dist tensor for {d})\n", .{ size, size });
                 return error.DistNeedsPair;
             }
+            if (!config.isDsv41() and !supportsPipeline(config)) {
+                log.err("[dist] {s} has no pipeline-parallel path\n", .{config.model_type});
+                return error.DistArchUnsupported;
+            }
             if (!pipelineCanSplit(config.num_hidden_layers, config.full_attention_interval, size)) {
                 log.err("[dist] {d} Macs cannot split {d} layers of {s} (interval {d}) into non-empty spans\n", .{ size, config.num_hidden_layers, config.model_type, config.full_attention_interval });
                 return error.DistSplitOffInterval;
@@ -1404,8 +1453,10 @@ fn groupFits(mode: Mode, config: *const model_mod.ModelConfig, size: u32) !void 
 fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8) !void {
     try groupFits(self.mode, config, cluster().group.?.size);
     if (config.isDsv41()) return planDsv41(self, config, model_dir);
-    if (!config.isQwen4()) {
-        log.err("[dist] {s}: this architecture ({s}) has no multi-Mac path yet\n", .{ self.model, config.model_type });
+    const can_pipe = self.mode == .pipeline and supportsPipeline(config);
+    const can_tensor = self.mode == .tensor and config.isQwen4();
+    if (!can_pipe and !can_tensor) {
+        log.err("[dist] {s}: this architecture ({s}) has no multi-Mac {s} path yet\n", .{ self.model, config.model_type, @tagName(self.mode) });
         return error.DistArchUnsupported;
     }
     const n = config.num_hidden_layers;
@@ -2262,6 +2313,10 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
         log.err("[dist] worker: {s}\n", .{@errorName(err)});
         return err;
     };
+    if (pl.mode == .pipeline and pluginHasDist(&config)) return servePluginPipeline(io, allocator, link, dir, &config, pl) catch |err| {
+        log.err("[dist] worker: {s}\n", .{@errorName(err)});
+        return err;
+    };
     var xfm = load(io, allocator, dir, &config, pl.mode, pl.span) catch |err| {
         log.err("[dist] worker load failed: {s}\n", .{@errorName(err)});
         fail.send(link, LOAD_FAILED);
@@ -2335,6 +2390,147 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
         }
     }
     log.info("[dist] worker: stopped by rank 0 after {d} forwards\n", .{forwards});
+    return false;
+}
+
+/// Worker, generic `ModelTable.dist` pipeline: re-parses and loads this rank's layer span via the
+/// plugin driver, then runs `dist.serve` (Stage 2) around the ring until rank 0 stops (`false`) or
+/// releases (`true`) it.
+fn servePluginPipeline(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: []const u8, config: *model_mod.ModelConfig, pl: Plan) !bool {
+    const fail = struct {
+        fn send(l: *const Link, code: i32) void {
+            sendMsg(l, .{ MAGIC, code, 0, 0, 0, 0, 0, 0 }, 0) catch {};
+        }
+    };
+    plugin_config.reparseWithSpan(io, allocator, dir, config, pl.span) catch |err| {
+        log.err("[dist] worker span parse failed: {s}\n", .{@errorName(err)});
+        fail.send(link, LOAD_FAILED);
+        return err;
+    };
+    const b_cfg = config.plugin orelse {
+        fail.send(link, LOAD_FAILED);
+        return error.NotPluginServed;
+    };
+    const dist = plugin_config.tableDist(b_cfg.table) orelse {
+        fail.send(link, LOAD_FAILED);
+        return error.DistArchUnsupported;
+    };
+    const s = mlx.gpuStream();
+    var xfm = plugin_driver.load(io, allocator, config, dir, s) catch |err| {
+        log.err("[dist] worker load failed: {s}\n", .{@errorName(err)});
+        fail.send(link, LOAD_FAILED);
+        return err;
+    };
+    defer xfm.deinit();
+    _ = mlx.applyWiredPolicy();
+
+    const bound = xfm.plugin orelse {
+        fail.send(link, LOAD_FAILED);
+        return error.NotPluginServed;
+    };
+    var cache_layers: u32 = pl.span.len();
+    if (b_cfg.table.cache.layout) |layout_fn| {
+        var layout_buf: [128]abi.LayerCache = undefined;
+        const n_lay = layout_fn(&b_cfg.parsed, null, &layout_buf, layout_buf.len);
+        if (n_lay > 0) cache_layers = n_lay;
+    }
+    if (xfm.cache.entries.len != cache_layers) {
+        xfm.cache.reinit(cache_layers, xfm.cache.config) catch |err| {
+            fail.send(link, LOAD_FAILED);
+            return err;
+        };
+    }
+
+    var active: usize = 0;
+    _ = mlx.mlx_get_active_memory(&active);
+    try sendMsg(link, .{ MAGIC, 0, mib(active), 0, 0, 0, 0, 0 }, 0);
+    log.info("[dist] worker rank {d} ready ({d} MiB resident, layers {d}..{d})\n", .{ link.rank, active >> 20, pl.span.start, pl.span.end });
+
+    var off: usize = 0;
+    var forwards: u64 = 0;
+    while (true) {
+        const m = try recvMsg(link, 0);
+        switch (m[0]) {
+            OP_STOP => break,
+            OP_RELEASE => return true,
+            OP_FORWARD => {
+                if (m[1] != 1 or m[2] <= 0 or m[3] < 0 or m[4] < 0 or m[5] <= 0) return error.DistBadMessage;
+                const offset: usize = @as(usize, @intCast(m[3])) | (@as(usize, @intCast(m[4])) << 31);
+                const pos_u32 = std.math.cast(u32, offset) orelse return error.DistBadMessage;
+                const dtype = std.enums.fromInt(mlx.mlx_dtype, m[6]) orelse return error.DistBadMessage;
+                if (offset == 0) {
+                    try xfm.cache.reinit(cache_layers, xfm.cache.config);
+                    if (xfm.ssm_entries) |entries| for (entries) |*e| {
+                        Loaded.freeEntry(e);
+                        e.* = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false };
+                    };
+                    off = 0;
+                } else if (offset != off) {
+                    log.err("[dist] forward at {d} but this worker holds {d} tokens\n", .{ offset, off });
+                    return error.DistPeerDiverged;
+                }
+                const rows: u32 = @intCast(m[2]);
+                const shape = [_]c_int{ m[1], m[2], m[5] };
+                const h = try queuedRecv(link, &shape, dtype, link.prevRank());
+                defer _ = mlx.mlx_array_free(h);
+
+                var slot: cache_ops.Slot = .{ .kv = &xfm.cache, .ssm = xfm.ssm_entries orelse &.{} };
+                const handles = [_]abi.Handle{slot.handle()};
+                const slot_ids = [_]u32{0};
+                const pos = [_]u32{pos_u32};
+                const f: abi.Forward = .{
+                    .mode = if (rows == 1) .decode else .prefill,
+                    .logits = .none,
+                    .want_hidden = true,
+                    .rows = rows,
+                    .tokens = .{},
+                    .slots = .of(&slot_ids),
+                    .positions = .of(&pos),
+                    .caches = .of(&handles),
+                    .cache_ops = &cache_ops.ops,
+                    .embeds = .{ .ctx = h.ctx },
+                    .eval_every = plugin_driver.evalEvery(config, bound.positions, rows, offset + rows, xfm.cache.config.scheme != .off),
+                };
+                var out: abi.ForwardOut = .{};
+                const v = dist.serve(bound.model, &f, &out);
+                if (!v.isOk()) {
+                    if (out.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
+                    if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
+                    if (out.draft_probs.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.draft_probs.ctx });
+                    log.err("[dist] worker rank {d}: dist.serve failed: {s}\n", .{ link.rank, v.why.slice() });
+                    return error.PluginForwardFailed;
+                }
+                if (out.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
+                if (out.draft_probs.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.draft_probs.ctx });
+                if (out.hidden.ctx == null) {
+                    log.err("[dist] worker rank {d}: dist.serve returned no hidden rows\n", .{link.rank});
+                    return error.PluginForwardFailed;
+                }
+                const raw: mlx.mlx_array = .{ .ctx = out.hidden.ctx };
+                defer _ = mlx.mlx_array_free(raw);
+                // The next rank receives the exact byte count sent: JACCL sizes its buffers from the byte count.
+                if (!std.mem.eql(c_int, mlx.getShape(raw), mlx.getShape(h))) return error.DistBadMessage;
+                var wire_out = raw;
+                defer if (wire_out.ctx != raw.ctx) {
+                    _ = mlx.mlx_array_free(wire_out);
+                };
+                if (mlx.mlx_array_dtype(raw) != dtype) {
+                    var cast = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(cast);
+                    try mlx.check(mlx.mlx_astype(&cast, raw, dtype, s));
+                    wire_out = cast;
+                }
+                const sent = try link.send(wire_out, link.nextRank());
+                defer _ = mlx.mlx_array_free(sent);
+                try evalOne(sent);
+                off += rows;
+                forwards += 1;
+                if (m[1] * m[2] > 1 or forwards % 256 == 0) log.info("[dist] worker rank {d}: forward {d}: {d}x{d} rows, now at {d} tokens\n", .{ link.rank, forwards, m[1], m[2], off });
+            },
+            else => return error.DistBadMessage,
+        }
+    }
+    log.info("[dist] worker rank {d}: stopped by rank 0 after {d} forwards\n", .{ link.rank, forwards });
     return false;
 }
 
@@ -3641,4 +3837,89 @@ test "dist N-rank: dist-probe ring CLI parsing and plan generation for N = 2..8"
     try std.testing.expectError(error.InvalidArgs, parseProbeArgs(&.{ "--ring", "--rank", "0", "--coordinator", "10.0.0.1:5", "--device", "d", "--soak-secs" }));
     try std.testing.expectError(error.InvalidArgs, parseProbeArgs(&.{ "--ring", "--rank", "0", "--size", "9", "--coordinator", "10.0.0.1:5", "--device", "d" }));
     try std.testing.expectError(error.InvalidArgs, parseProbeArgs(&.{ "--ring", "--rank", "4", "--size", "4", "--coordinator", "10.0.0.1:5", "--device", "d" }));
+}
+
+test "dist N-rank: ModelTable.dist plugin supports pipeline across 2, 4, 8 Macs with memory-proportional splits" {
+    const Fake = struct {
+        fn planFn(_: *const abi.Parsed, _: u32, _: [*]abi.LayerSpan, _: u32) callconv(.c) u32 {
+            return 0;
+        }
+        fn serveFn(_: *anyopaque, _: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            return .ok;
+        }
+    };
+    var hooks: abi.DistHooks = .{ .plan = &Fake.planFn, .serve = &Fake.serveFn };
+    const cache: abi.CacheHooks = .{};
+    const weights: abi.WeightHooks = .{};
+    var table: abi.ModelTable = .{
+        .name = .of("toy_dist_pipe"),
+        .claims = undefined,
+        .parse = undefined,
+        .free_parsed = undefined,
+        .bill = undefined,
+        .load = undefined,
+        .unload = undefined,
+        .forward = undefined,
+        .cache = &cache,
+        .dist = &hooks,
+        .weights = &weights,
+    };
+    var binding: plugin_config.Binding = .{ .table = &table };
+    var cfg: model_mod.ModelConfig = .{
+        .model_type = "toy_dist",
+        .num_hidden_layers = 64,
+        .full_attention_interval = 0,
+        .hidden_size = 8192,
+        .plugin = &binding,
+    };
+
+    try std.testing.expect(pluginHasDist(&cfg));
+    try std.testing.expect(supportsPipeline(&cfg));
+
+    // Fits N = 2, 4, 8 Macs; refuses out-of-range N and layers < N.
+    for ([_]u32{ 2, 4, 8 }) |size| try groupFits(.pipeline, &cfg, size);
+    try std.testing.expectError(error.InvalidArgs, groupFits(.pipeline, &cfg, 1));
+    try std.testing.expectError(error.InvalidArgs, groupFits(.pipeline, &cfg, max_ranks + 1));
+    var tiny = cfg;
+    tiny.num_hidden_layers = 3;
+    try groupFits(.pipeline, &tiny, 2);
+    try std.testing.expectError(error.DistSplitOffInterval, groupFits(.pipeline, &tiny, 4));
+    tiny.num_hidden_layers = 7;
+    try std.testing.expectError(error.DistSplitOffInterval, groupFits(.pipeline, &tiny, 8));
+
+    // Equal and heterogeneous memory-proportional splits across N = 2, 4, 8 Macs.
+    const gib: u64 = 1 << 30;
+    const whole: u64 = 584 * gib;
+    const g2: Group = .{ .io = std.testing.io, .allocator = std.testing.allocator, .mode = .pipeline, .model = "/m/Dist64", .split = null, .size = 2 };
+    const g4: Group = .{ .io = std.testing.io, .allocator = std.testing.allocator, .mode = .pipeline, .model = "/m/Dist64", .split = null, .size = 4 };
+    const g8: Group = .{ .io = std.testing.io, .allocator = std.testing.allocator, .mode = .pipeline, .model = "/m/Dist64", .split = null, .size = 8 };
+    try std.testing.expectEqual(@as(u64, 292 * gib), shareForRanks(g2, &cfg, whole, &.{ 256_000, 256_000 }));
+    try std.testing.expectEqual(@as(u64, 146 * gib), shareForRanks(g4, &cfg, whole, &.{ 256_000, 256_000, 256_000, 256_000 }));
+    try std.testing.expectEqual(@as(u64, 73 * gib), shareForRanks(g8, &cfg, whole, &.{ 256_000, 256_000, 256_000, 256_000, 256_000, 256_000, 256_000, 256_000 }));
+
+    var buf: [max_ranks]LayerSpan = undefined;
+    const het_avail = [_]u64{ 512_000, 256_000, 256_000, 128_000 };
+    const het_spans = try chooseSplits(64, 0, &het_avail, null, &buf);
+    try std.testing.expectEqual(@as(usize, 4), het_spans.len);
+    try std.testing.expectEqual(@as(u32, 0), het_spans[0].start);
+    try std.testing.expectEqual(@as(u32, 64), het_spans[3].end);
+    try std.testing.expect(het_spans[0].len() > het_spans[1].len() and het_spans[1].len() > het_spans[3].len());
+    try std.testing.expectEqual(@as(u64, @intCast(@as(u128, whole) * het_spans[0].len() / 64)), shareForRanks(g4, &cfg, whole, &het_avail));
+
+    // Tensor mode is not enabled by DistHooks alone; zero free MiB falls back to billing whole.
+    const gt: Group = .{ .io = std.testing.io, .allocator = std.testing.allocator, .mode = .tensor, .model = "/m/Dist64", .split = null, .size = 2 };
+    try std.testing.expectEqual(whole, shareForRanks(gt, &cfg, whole, &.{ 256_000, 256_000 }));
+    try std.testing.expectEqual(whole, shareForRanks(g4, &cfg, whole, &.{ 256_000, 256_000, 0, 256_000 }));
+
+    // Removing dist or truncating table/hook sizes disables pipeline cleanly.
+    hooks.size = @sizeOf(u32);
+    try std.testing.expect(!pluginHasDist(&cfg) and !supportsPipeline(&cfg));
+    try std.testing.expectError(error.DistArchUnsupported, groupFits(.pipeline, &cfg, 4));
+    hooks.size = @sizeOf(abi.DistHooks);
+    table.size = @offsetOf(abi.ModelTable, "dist");
+    try std.testing.expect(!pluginHasDist(&cfg) and !supportsPipeline(&cfg));
+    table.size = @sizeOf(abi.ModelTable);
+    table.dist = null;
+    try std.testing.expect(!pluginHasDist(&cfg) and !supportsPipeline(&cfg));
+    try std.testing.expectEqual(whole, shareForRanks(g4, &cfg, whole, &.{ 256_000, 256_000, 256_000, 256_000 }));
 }

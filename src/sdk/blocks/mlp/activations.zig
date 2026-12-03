@@ -4,7 +4,6 @@
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const fused_activations = @import("fused_activations.zig");
-const bf16Scalar = @import("../../../mlx/array.zig").bf16Scalar;
 const scalarOf = @import("../../../mlx/array.zig").scalarOf;
 const all16BitPatterns = @import("fused_activations.zig").all16BitPatterns;
 const fusedClampedSwiGLU = @import("fused_activations.zig").fusedClampedSwiGLU;
@@ -17,12 +16,13 @@ const tableGateMul = @import("fused_activations.zig").tableGateMul;
 // ── Activation functions ──
 
 pub fn reluSquaredOp(x: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
-    const zero = bf16Scalar(0.0, s);
+    const zero = try scalarOf(0.0, mlx.mlx_array_dtype(x), s);
     defer _ = mlx.mlx_array_free(zero);
     var relu = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(relu);
     try mlx.check(mlx.mlx_maximum(&relu, x, zero, s));
     var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_square(&out, relu, s));
     return out;
 }

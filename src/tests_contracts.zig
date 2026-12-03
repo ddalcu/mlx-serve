@@ -116,4 +116,5 @@ test {
     _ = @import("sdk/quant/gguf/engine_pick.zig");
     _ = @import("sdk/blocks/dit/w8a8_bill.zig");
     _ = @import("sdk/weights/lora.zig");
+    _ = @import("sdk/weights/load.zig");
 }
