@@ -165,10 +165,14 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
     return .decoding;
 }
 
+/// A slot held this long stops what would start beside it: the live set drains and it runs.
+const HELD_DRAIN_AFTER_NS: u64 = 10 * std.time.ns_per_s;
+
 /// Prefills an admitted batch in order; each slot holds `in_pass` and is listed in `sch.prefilling`.
 /// A slot held for memory goes back to `pending` and the rest are still tried: each is billed on its
-/// own, and the batch is sorted by uncached tail while the bill is cold. Returns whether any slot advanced.
-fn prefillBatch(sch: *Scheduler, batch: []*Slot, comptime prefill: fn (*Scheduler, *Slot) AdmitOutcome) bool {
+/// own, and the batch is sorted by uncached tail while the bill is cold. A slot held `drain_after_ns`
+/// takes the rest back with it, so it cannot be starved. Returns whether any slot advanced.
+fn prefillBatch(sch: *Scheduler, batch: []*Slot, comptime prefill: fn (*Scheduler, *Slot) AdmitOutcome, drain_after_ns: u64) bool {
     var ran = false;
     var n_held: usize = 0;
     defer {
@@ -194,14 +198,21 @@ fn prefillBatch(sch: *Scheduler, batch: []*Slot, comptime prefill: fn (*Schedule
         if (pi > 0) _ = interleaveDecodeTick(sch);
         switch (prefill(sch, slot)) {
             .held => {
+                if (slot.held_sw == null) slot.held_sw = io_util.Stopwatch.init(sch.io);
+                const drain = slot.held_sw.?.read() >= drain_after_ns;
                 // Back to `pending` ahead of what was queued, in batch order. An earlier held slot may have
                 // left `pending` since (its client went, or a boundary admitted it), so the index is clamped.
                 sch.queue_mu.lockUncancelable(sch.io);
                 defer sch.queue_mu.unlock(sch.io);
-                sch.prefilling_from = pi + 1; // back in `pending`, which `cancelAllInFlight` walks
+                const back = if (drain) batch[pi..] else batch[pi .. pi + 1];
+                sch.prefilling_from = pi + back.len; // back in `pending`, which `cancelAllInFlight` walks
                 const at = @min(n_held, sch.pending.items.len);
-                sch.pending.insert(sch.allocator, at, slot) catch slot.markError("OutOfMemory");
-                n_held += 1;
+                sch.pending.insertSlice(sch.allocator, at, back) catch for (back) |s| s.markError("OutOfMemory");
+                n_held += back.len;
+                if (drain) {
+                    for (back[1..]) |s| _ = s.in_pass.fetchSub(1, .acq_rel);
+                    break;
+                }
             },
             .decoding, .finished, .errored, .tail_too_large => ran = true,
         }
@@ -310,7 +321,7 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
     // 2. Prefill each pending slot (heavy; mlx ops on this thread).
     //    The inference thread is the sole mlx caller post-cleanup, so
     //    no per-tick stream rebind / mutex coexistence is needed.
-    if (n_prefill > 0 and prefillBatch(sch, to_prefill[0..n_prefill], prefillAdmitted)) ran = true;
+    if (n_prefill > 0 and prefillBatch(sch, to_prefill[0..n_prefill], prefillAdmitted, HELD_DRAIN_AFTER_NS)) ran = true;
 
     // 3. Build active-list snapshot (skip cancelled / finished / errored).
     var active: std.ArrayList(*Slot) = .empty;
@@ -585,7 +596,10 @@ test "a slot held for memory does not hold back the rest of its batch" {
     defer sch.pending.deinit(testing.allocator);
     sch.decoding = .empty;
     var slots: [4]Slot = undefined;
-    for (&slots) |*s| s.in_pass = .init(0);
+    for (&slots) |*s| {
+        s.in_pass = .init(0);
+        s.held_sw = null;
+    }
     const warm_a, const small, const warm_c, const queued = .{ &slots[0], &slots[1], &slots[2], &slots[3] };
     try sch.pending.append(testing.allocator, queued);
     var batch = [_]*Slot{ warm_a, small, warm_c };
@@ -598,7 +612,7 @@ test "a slot held for memory does not hold back the rest of its batch" {
     Stub.held = .{ warm_a, warm_c };
     Stub.n = 0;
 
-    try testing.expect(prefillBatch(&sch, &batch, Stub.prefill));
+    try testing.expect(prefillBatch(&sch, &batch, Stub.prefill, HELD_DRAIN_AFTER_NS));
     try testing.expectEqualSlices(*Slot, &.{small}, Stub.prefilled[0..Stub.n]);
     try testing.expectEqualSlices(*Slot, &.{ warm_a, warm_c, queued }, sch.pending.items);
     for (batch) |s| try testing.expectEqual(@as(u32, 0), s.in_pass.load(.acquire));
@@ -626,7 +640,10 @@ test "a held slot that leaves `pending` mid-batch does not misplace the next one
     defer sch.pending.deinit(testing.allocator);
     sch.decoding = .empty;
     var slots: [3]Slot = undefined;
-    for (&slots) |*s| s.in_pass = .init(1);
+    for (&slots) |*s| {
+        s.in_pass = .init(1);
+        s.held_sw = null;
+    }
     var batch = [_]*Slot{ &slots[0], &slots[1], &slots[2] };
     @memcpy(sch.prefilling[0..batch.len], &batch);
     sch.prefilling_from = 0;
@@ -634,6 +651,55 @@ test "a held slot that leaves `pending` mid-batch does not misplace the next one
     Stub.gone = &slots[0];
     Stub.held = .{ &slots[0], &slots[2] };
 
-    _ = prefillBatch(&sch, &batch, Stub.prefill);
+    _ = prefillBatch(&sch, &batch, Stub.prefill, HELD_DRAIN_AFTER_NS);
     try testing.expectEqualSlices(*Slot, &.{&slots[2]}, sch.pending.items);
+}
+
+test "a slot held past the bound runs although small requests keep arriving" {
+    // Bar: a held request is not starved by newcomers that fit; past the bound they wait while the live set drains.
+    const Stub = struct {
+        var w: *Slot = undefined;
+        var live: usize = 3;
+        var w_ran = false;
+        fn prefill(_: *Scheduler, s: *Slot) AdmitOutcome {
+            if (s == w) {
+                if (live > 0) return .held;
+                w_ran = true;
+                return .decoding;
+            }
+            live += 1;
+            return .decoding;
+        }
+    };
+    var sch: Scheduler = undefined;
+    sch.allocator = testing.allocator;
+    sch.io = testing.io;
+    sch.queue_mu = .init;
+    sch.pending = .empty;
+    defer sch.pending.deinit(testing.allocator);
+    sch.decoding = .empty;
+    var slots: [17]Slot = undefined;
+    for (&slots) |*s| {
+        s.in_pass = .init(0);
+        s.held_sw = null;
+    }
+    Stub.w = &slots[0];
+    Stub.live = 3;
+    Stub.w_ran = false;
+    // Each pass the held W leads (smallest tail) beside a newcomer; one live stream ends per pass.
+    var pass: usize = 1;
+    while (pass < slots.len and !Stub.w_ran) : (pass += 1) {
+        var batch = [_]*Slot{ Stub.w, &slots[pass] };
+        for (batch, 0..) |s, i| {
+            _ = s.in_pass.fetchAdd(1, .acq_rel);
+            sch.prefilling[i] = s;
+        }
+        sch.prefilling_from = 0;
+        sch.n_prefilling = batch.len;
+        _ = prefillBatch(&sch, &batch, Stub.prefill, 0);
+        sch.pending.clearRetainingCapacity(); // the next admission takes them again
+        Stub.live -|= 1;
+    }
+    try testing.expect(Stub.w_ran);
+    for (&slots) |*s| try testing.expectEqual(@as(u32, 0), s.in_pass.load(.acquire));
 }
