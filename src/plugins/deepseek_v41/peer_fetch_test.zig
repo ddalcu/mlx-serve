@@ -1349,6 +1349,23 @@ test "peer fetch: a model without transfer hooks answers unsupported_model, not 
     try testing.expectEqual(@as(@TypeOf(imp), .{ .refused = .unsupported_model }), imp);
 }
 
+test "peer fetch: a model another engine serves (no MLX transformer) answers unsupported_model on export and import" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const h = try PeerHarness.open(try fixture.v4Files(arena.allocator(), 7));
+    defer h.close();
+    const xfm = h.entry.transformer;
+    h.entry.transformer = null;
+    defer h.entry.transformer = xfm;
+
+    const prompt = buildPrompt(25);
+    const exp = try peer_transfer.exportWireModule(testing.allocator, h.sch.io, &h.sch, h.entry, &prompt, false, null, 0, 0, router.max_cache_export_bytes);
+    try testing.expectEqual(@as(@TypeOf(exp), .unsupported_model), exp);
+    const imp = try peer_transfer.importWireModule(testing.allocator, h.sch.io, &h.sch, h.entry, "abc");
+    try testing.expectEqual(@as(@TypeOf(imp), .{ .refused = .unsupported_model }), imp);
+}
+
 test "dsv41 peer fetch: a read error during the hash answers transfer_unsupported" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

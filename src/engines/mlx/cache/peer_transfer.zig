@@ -328,10 +328,10 @@ fn exportWireModuleOnce(
     const had_error = mlx.errorPending();
     defer mlx.dropLatchedErrorUnless(had_error);
 
-    const xfm = lm.transformer orelse return .not_found;
+    const xfm = lm.transformer orelse return .unsupported_model;
     if (prefix_cache_mod.ModuleBinding.init(xfm) == null) return .unsupported_model;
-    const cfg = lm.config orelse return .not_found;
-    const hc = lm.prefix_cache orelse return .not_found;
+    const cfg = lm.config orelse return .unsupported_model;
+    const hc = lm.prefix_cache orelse return .unsupported_model;
     const pack_identity = switch (pack_identity_mod.status(lm.pack_identity)) {
         .ready => |id| id,
         .pending => return .identity_pending,
