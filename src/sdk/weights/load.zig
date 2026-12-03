@@ -337,6 +337,7 @@ pub fn viewByteAffineWeights(weights: *Weights, s: mlx.mlx_stream) !void {
 /// below any quant noise floor.
 pub fn narrowsLoadedF16(key: []const u8, ndim: usize, dtype: mlx.mlx_dtype) bool {
     if (dtype != .float16) return false;
+    if (std.mem.endsWith(u8, key, ".suh") or std.mem.endsWith(u8, key, ".svh")) return false;
     if (std.mem.endsWith(u8, key, ".scales") or std.mem.endsWith(u8, key, ".biases")) return true;
     return ndim == 1;
 }
