@@ -1185,7 +1185,7 @@ pub const EmbedHooks = extern struct {
 
 pub const DistHooks = extern struct {
     size: u32 = @sizeOf(DistHooks),
-    /// Splits the model across `hosts` machines: one span per host into `out`; returns the count.
+    /// Optional plugin-side split advisory into `out`; the host currently partitions by free memory (`chooseSplits`).
     plan: *const fn (p: *const Parsed, hosts: u32, out: [*]LayerSpan, cap: u32) callconv(.c) u32,
     /// This machine's part of a forward.
     serve: *const fn (m: *anyopaque, f: *const Forward, out: *ForwardOut) callconv(.c) Verdict,
