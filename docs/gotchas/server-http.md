@@ -899,6 +899,7 @@ has neither, so the client's parser died instead of reading a value. Fix: every 
 Defect: a client's capability probe (`POST /v1/chat/completions {}`, llmprobe sends four) reloaded a 70 GB default the
 user had just unloaded, and evicted the model the client then asked for. Cause: the router resolves and `ensureLoaded`s
 the model before the handler reads the body, so a missing `messages`/`prompt` was refused only after the load. Fix:
-`bodyRejectReason` answers those 400s (the handlers' own texts) before the load, parsed only when the model is not
+`bodyRejectReason` answers those 400s before the load by calling each handler's own check (`messagesRejectReason`,
+`promptRejectReason`), so the two can never disagree, parsed only when the model is not
 resident; Ollama's promptless calls stay its load handshake. Guards: `a body its handler can only refuse is refused
 without a model`, `tests/test_route_404_no_load.sh`.

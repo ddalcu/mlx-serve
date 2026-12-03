@@ -118,6 +118,13 @@ const emitResponsesReasoningDelta = @import("responses/envelope.zig").emitRespon
 const emitResponsesMessageStart = @import("responses/envelope.zig").emitResponsesMessageStart;
 const emitResponsesMessageDelta = @import("responses/envelope.zig").emitResponsesMessageDelta;
 
+/// What this surface refuses in a body before it reads the model; the router answers it with no model loaded.
+pub fn messagesRejectReason(root: std.json.ObjectMap) ?[]const u8 {
+    const v = root.get("messages") orelse return "'messages' is a required field";
+    // A non-array `messages` (e.g. a string) would panic on the `.array` access in the handler.
+    return if (v != .array) "'messages' must be an array" else null;
+}
+
 pub fn handleChatCompletions(
     allocator: std.mem.Allocator,
     stream: *Conn,
@@ -166,20 +173,12 @@ pub fn handleChatCompletions(
         return;
     }
 
-    // Extract messages
-    const messages_val = root.get("messages") orelse {
-        log.warn("POST /v1/chat/completions -> 400 (missing messages)\n", .{});
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "'messages' is a required field", 400);
-        return;
-    };
-
-    // `messages` present but not an array (e.g. a string) would panic on the
-    // `.array` access below. Reject rather than crash.
-    if (messages_val != .array) {
-        log.warn("POST /v1/chat/completions -> 400 (messages is not an array)\n", .{});
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "'messages' must be an array", 400);
+    if (messagesRejectReason(root)) |reason| {
+        log.warn("POST /v1/chat/completions -> 400 ({s})\n", .{reason});
+        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
         return;
     }
+    const messages_val = root.get("messages").?;
 
     var messages = std.ArrayList(chat_mod.Message).empty;
     var image_decode_failed = false;

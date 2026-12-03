@@ -49,6 +49,9 @@ const handleEmbeddings = @import("../api/embeddings.zig").handleEmbeddings;
 const handleTokenize = @import("../api/tokenize.zig").handleTokenize;
 const handleDetokenize = @import("../api/tokenize.zig").handleDetokenize;
 const handleChatCompletions = @import("../api/chat_completions.zig").handleChatCompletions;
+const chat_completions_api = @import("../api/chat_completions.zig");
+const completions_api = @import("../api/completions.zig");
+const anthropic_api = @import("../api/anthropic.zig");
 const handleCompletions = @import("../api/completions.zig").handleCompletions;
 const sendResponse = @import("respond.zig").sendResponse;
 const sendResponseQuiet = @import("respond.zig").sendResponseQuiet;
@@ -793,24 +796,17 @@ fn isResident(registry: *ModelRegistry, io: std.Io, id: []const u8) bool {
     return e.state == .ready;
 }
 
-/// What the handler at `path` would refuse `body` for before reading the model, or null.
-/// The texts are the handlers' own (chat_completions, completions, anthropic).
+/// What the handler at `path` would refuse `body` for before reading the model, or null: the handler's own check.
 fn bodyRejectReason(allocator: std.mem.Allocator, path: []const u8, body: []const u8) ?[]const u8 {
-    const field: []const u8, const missing: []const u8, const not_array: ?[]const u8 =
-        if (std.mem.eql(u8, path, "/v1/chat/completions"))
-            .{ "messages", "'messages' is a required field", "'messages' must be an array" }
-        else if (std.mem.eql(u8, path, "/v1/messages"))
-            .{ "messages", "'messages' is required", "'messages' must be an array" }
-        else if (std.mem.eql(u8, path, "/v1/completions"))
-            .{ "prompt", "'prompt' is a required field", null }
-        else
-            return null;
+    const check: *const fn (std.json.ObjectMap) ?[]const u8 =
+        if (std.mem.eql(u8, path, "/v1/chat/completions")) chat_completions_api.messagesRejectReason
+        else if (std.mem.eql(u8, path, "/v1/messages")) anthropic_api.messagesRejectReason
+        else if (std.mem.eql(u8, path, "/v1/completions")) completions_api.promptRejectReason
+        else return null;
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch return "Invalid JSON in request body";
     defer parsed.deinit();
     if (parsed.value != .object) return "Request body must be a JSON object";
-    const v = parsed.value.object.get(field) orelse return missing;
-    if (not_array) |reason| if (v != .array) return reason;
-    return null;
+    return check(parsed.value.object);
 }
 
 /// Live requests, then every hot-cache entry no live request restored from, each row stamped
@@ -929,6 +925,8 @@ test "a body its handler can only refuse is refused without a model" {
     try std.testing.expectEqualStrings("'messages' is a required field", R(a, "/v1/chat/completions", "{}").?);
     try std.testing.expectEqualStrings("'messages' must be an array", R(a, "/v1/chat/completions", "{\"messages\":\"hi\"}").?);
     try std.testing.expectEqualStrings("'prompt' is a required field", R(a, "/v1/completions", "{\"model\":\"m\"}").?);
+    // A null prompt is missing to the handler, so it must not load a model to say so.
+    try std.testing.expectEqualStrings("'prompt' is a required field", R(a, "/v1/completions", "{\"prompt\":null}").?);
     try std.testing.expectEqualStrings("'messages' is required", R(a, "/v1/messages", "{\"max_tokens\":8}").?);
     try std.testing.expectEqualStrings("Invalid JSON in request body", R(a, "/v1/chat/completions", "{nope").?);
     try std.testing.expectEqualStrings("Request body must be a JSON object", R(a, "/v1/completions", "[1]").?);
