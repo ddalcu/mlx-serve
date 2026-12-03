@@ -20,6 +20,7 @@ const h3_split = @import("../../../plugins/minimax_h3/cluster.zig");
 const wire = @import("../../../sdk/util/wire.zig");
 const lan = @import("../../../host/lan/lan.zig");
 const dsv41_mod = @import("../../../plugins/deepseek_v41/deepseek_v41.zig");
+const applySafeWiredPolicy = @import("../runtime/load_requests.zig").applySafeWiredPolicy;
 
 pub const Mode = enum {
     /// Each rank owns a contiguous range of layers; the hidden stream hops at the seams.
@@ -2383,7 +2384,7 @@ fn load(io: std.Io, allocator: std.mem.Allocator, dir: []const u8, config: *mode
     errdefer w.deinit();
     var t = try Qwen4Trunk.init(io, allocator, config.*, &w);
     errdefer t.deinit();
-    _ = mlx.applyWiredPolicy();
+    _ = applySafeWiredPolicy();
     t.compileMoeRouting();
     if (config.linear_num_key_heads > 0) t.compileGdnGate();
     var cache = try KVCache.init(allocator, config.num_hidden_layers);

@@ -40,6 +40,22 @@ pub fn logWiredPolicy(r: mlx.WiredPolicyResult) void {
     }
 }
 
+/// Applies the wired-residency policy clamped to both the configured GPU ceiling and live OS headroom.
+pub fn applySafeWiredPolicy() mlx.WiredPolicyResult {
+    const status = @import("../../../host/status.zig");
+    const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
+    var active: usize = 0;
+    _ = mlx.mlx_get_active_memory(&active);
+    const cap_u64 = mlx.safeWiredCap(
+        memory_ceiling.deviceWorkingSet(),
+        @as(u64, active),
+        status.getAvailableMemBytes(),
+        status.getTotalMemBytes(),
+    );
+    const cap: ?usize = if (cap_u64 > 0 and cap_u64 <= std.math.maxInt(usize)) @intCast(cap_u64) else null;
+    return mlx.applyWiredPolicyCapped(cap);
+}
+
 /// Free `victims` (each marked `.evicting`, nobody holding it) on this thread.
 fn evictResident(sch: *Scheduler, victims: []const *LoadedModel) void {
     for (victims) |victim| {
@@ -115,7 +131,7 @@ pub fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) void {
     };
     // Re-apply so `fit` capacity covers everything this load brought in
     // (MTP head / drafter / vision land after the mid-load apply).
-    logWiredPolicy(mlx.applyWiredPolicy());
+    logWiredPolicy(applySafeWiredPolicy());
     readyLoadRequest(sch, req);
 }
 
@@ -233,7 +249,7 @@ pub fn unloadEntry(sch: *Scheduler, entry: *LoadedModel) void {
     // Shrink `fit` capacity back to the surviving live set — leaving the
     // freed model's headroom in place is exactly the per-transient-commit
     // configuration the policy exists to avoid.
-    logWiredPolicy(mlx.applyWiredPolicy());
+    logWiredPolicy(applySafeWiredPolicy());
 }
 
 test "a load refused for memory or an absent worker Mac is retried by the next request; a broken pack stays failed" {

@@ -990,6 +990,24 @@ pub fn wiredFitTarget(active_bytes: usize, slack_bytes: usize, max_rec: usize) ?
     return @min(target, cap);
 }
 
+/// Safe wired-memory cap combining Metal's working-set ceiling (`device_working_set`, honoring
+/// `--gpu-ceiling-gib` / `MLX_SERVE_GPU_CEILING_MB`) with live OS free+inactive headroom (`os_avail_bytes`),
+/// leaving `min(total_ram / 16, 16 GiB)` un-wired so macOS `watchdogd` cannot starve.
+pub fn safeWiredCap(device_working_set: u64, active_bytes: u64, os_avail_bytes: u64, total_ram: u64) u64 {
+    const reserve: u64 = if (total_ram > 0) @min(total_ram / 16, 16 * (1 << 30)) else 0;
+    const os_cap: u64 = if (os_avail_bytes > 0) active_bytes +| (os_avail_bytes -| reserve) else 0;
+    if (device_working_set == 0) return os_cap;
+    if (os_cap == 0) return device_working_set;
+    return @min(device_working_set, os_cap);
+}
+
+/// Capacity for `max` mode, clamped to `cap_bytes` when non-zero.
+pub fn wiredMaxTarget(max_rec: usize, cap_bytes: ?usize) ?usize {
+    if (max_rec == 0) return null;
+    if (cap_bytes) |c| if (c > 0) return @min(max_rec, c);
+    return max_rec;
+}
+
 pub const WiredPolicyResult = struct { mode: WiredMode, target: ?usize };
 
 pub fn maxRecommendedWorkingSet() usize {
@@ -1032,6 +1050,12 @@ const WIRED_SLACK_BYTES: usize = 64 << 20;
 /// model load or unload completes (and from the offline run path after load)
 /// so `fit` capacity tracks the live set. The caller logs the result.
 pub fn applyWiredPolicy() WiredPolicyResult {
+    return applyWiredPolicyCapped(null);
+}
+
+/// Like `applyWiredPolicy`, additionally clamping `.max` and `.fit` targets to `cap_bytes` when non-zero
+/// so live OS headroom and explicit GPU ceilings (`MLX_SERVE_GPU_CEILING_MB`) bound wired residency.
+pub fn applyWiredPolicyCapped(cap_bytes: ?usize) WiredPolicyResult {
     const mode = WiredMode.fromEnv(env.span(.MLX_SERVE_WIRED));
     if (noGpuBackend()) return .{ .mode = mode, .target = null };
     var prev: usize = 0;
@@ -1041,16 +1065,17 @@ pub fn applyWiredPolicy() WiredPolicyResult {
             return .{ .mode = mode, .target = 0 };
         },
         .max => {
-            const max_rec = maxRecommendedWorkingSet();
-            if (max_rec == 0) return .{ .mode = mode, .target = null };
-            _ = mlx_set_wired_limit(&prev, max_rec);
-            return .{ .mode = mode, .target = max_rec };
+            const target = wiredMaxTarget(maxRecommendedWorkingSet(), cap_bytes) orelse
+                return .{ .mode = mode, .target = null };
+            _ = mlx_set_wired_limit(&prev, target);
+            return .{ .mode = mode, .target = target };
         },
         .fit => {
             // Drop cached (free) buffers first so the resize walk wires only
             // live weights and the capacity leaves no headroom for scratch.
             _ = mlx_clear_cache();
-            const max_rec = maxRecommendedWorkingSet();
+            const max_rec = wiredMaxTarget(maxRecommendedWorkingSet(), cap_bytes) orelse
+                return .{ .mode = mode, .target = null };
             var active: usize = 0;
             _ = mlx_get_active_memory(&active);
             const target = wiredFitTarget(active, WIRED_SLACK_BYTES, max_rec) orelse
@@ -1062,6 +1087,27 @@ pub fn applyWiredPolicy() WiredPolicyResult {
             return .{ .mode = mode, .target = target };
         },
     }
+}
+
+test "safeWiredCap and wiredMaxTarget clamp Metal wired limit to live OS headroom and GPU ceiling" {
+    const GiB: u64 = 1 << 30;
+    // Studio3 921 reproduction: 256 GiB box, 240 GiB Metal working set, 196 GiB active, only 18 GiB OS free.
+    // Must clamp to 198 GiB (leaving 16 GiB OS reserve), never 240 GiB.
+    try std.testing.expectEqual(198 * GiB, safeWiredCap(240 * GiB, 196 * GiB, 18 * GiB, 256 * GiB));
+    // Idle 256 GiB box serving a 100 GiB model (140 GiB free): leaves 16 GiB reserve -> 224 GiB.
+    try std.testing.expectEqual(224 * GiB, safeWiredCap(240 * GiB, 100 * GiB, 140 * GiB, 256 * GiB));
+    // Explicit MLX_SERVE_GPU_CEILING_MB=190000 wins when below OS cap.
+    const ceil_190: u64 = 190_000 << 20;
+    try std.testing.expectEqual(ceil_190, safeWiredCap(ceil_190, 100 * GiB, 140 * GiB, 256 * GiB));
+    // Small 16 GiB Mac leaves 1 GiB reserve.
+    try std.testing.expectEqual(9 * GiB, safeWiredCap(11 * GiB, 6 * GiB, 4 * GiB, 16 * GiB));
+    // Tight box with free <= reserve caps at active bytes (no extra transient wiring).
+    try std.testing.expectEqual(196 * GiB, safeWiredCap(240 * GiB, 196 * GiB, 12 * GiB, 256 * GiB));
+    // Unknown OS free falls back to device working set; unknown both returns 0 (uncapped).
+    try std.testing.expectEqual(240 * GiB, safeWiredCap(240 * GiB, 100 * GiB, 0, 256 * GiB));
+    try std.testing.expectEqual(@as(?usize, @intCast(198 * GiB)), wiredMaxTarget(@intCast(240 * GiB), @intCast(198 * GiB)));
+    try std.testing.expectEqual(@as(?usize, @intCast(240 * GiB)), wiredMaxTarget(@intCast(240 * GiB), null));
+    try std.testing.expectEqual(@as(?usize, null), wiredMaxTarget(0, @intCast(198 * GiB)));
 }
 
 test "custom Metal kernels run on the Metal backend only" {
