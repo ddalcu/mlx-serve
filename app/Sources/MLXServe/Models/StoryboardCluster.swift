@@ -46,7 +46,7 @@ enum StoryboardCluster {
         }
         return L10n.format("%@ on %lld machines, %@ sooner than this Mac alone",
                            H3TimeEstimate.duration(cluster), Int64(machines),
-                           H3TimeEstimate.duration(saved).replacingOccurrences(of: "about ", with: ""))
+                           H3TimeEstimate.span(saved))
     }
 
     /// Whether a LAN peer name and a host name are one Mac: LAN sharing names a Mac by its

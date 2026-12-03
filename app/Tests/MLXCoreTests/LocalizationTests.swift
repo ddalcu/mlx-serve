@@ -713,6 +713,19 @@ final class LocalizationTests: XCTestCase {
         }
     }
 
+    /// The exact spans exist so a line that already hedges can state the time it
+    /// saves precisely. Hedge them too and the cluster summary says 约 twice; drop
+    /// it from the hedged keys and the estimate stops reading as an estimate.
+    func testExactSpansTranslateWithoutTheHedge() throws {
+        let zh = Dictionary(try catalog(), uniquingKeysWith: { first, _ in first })
+        for span in ["%lld sec", "%lld min", "%lld h", "%lld h %lld min"] {
+            let exact = try XCTUnwrap(zh[span], "missing: \(span)")
+            let hedged = try XCTUnwrap(zh["about \(span)"], "missing: about \(span)")
+            XCTAssertFalse(exact.contains("约"), span)
+            XCTAssertTrue(hedged.contains("约"), "about \(span)")
+        }
+    }
+
     private static func specs(_ text: String) -> [String] {
         let range = NSRange(text.startIndex..., in: text)
         return specifier.matches(in: text, range: range).compactMap {

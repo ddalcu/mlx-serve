@@ -183,10 +183,49 @@ static value tojson(const func_args & args) {
     return mk_val<value_string>(json_str);
 }
 
+static value resolve_attr(const value & item, const value & attribute, value & val_default) {
+    if (!is_val<value_object>(item)) {
+        throw raised_exception("selectattr: item is not an object");
+    }
+    if (item->has_key(attribute)) {
+        return item->at(attribute, val_default);
+    }
+    const std::string attr_str = attribute->as_string().str();
+    if (attr_str.find('.') == std::string::npos) {
+        return val_default;
+    }
+    value cur = item;
+    size_t start = 0;
+    while (start <= attr_str.size()) {
+        size_t dot = attr_str.find('.', start);
+        std::string part = (dot == std::string::npos) ? attr_str.substr(start) : attr_str.substr(start, dot - start);
+        if (!is_val<value_object>(cur)) {
+            return val_default;
+        }
+        value key = mk_val<value_string>(part);
+        cur = cur->at(key, val_default);
+        if (cur->is_undefined()) {
+            return val_default;
+        }
+        if (dot == std::string::npos) {
+            break;
+        }
+        start = dot + 1;
+    }
+    return cur;
+}
+
 template<bool is_reject>
 static value selectattr(const func_args & args) {
-    args.ensure_count(2, 4);
-    args.ensure_vals<value_array, value_string, value_string, value_string>(true, true, false, false);
+    if (args.count() < 2) {
+        throw raised_exception("selectattr: expected at least 2 arguments");
+    }
+    if (!is_val<value_array>(args.get_pos(0))) {
+        throw raised_exception("selectattr: first argument must be an array");
+    }
+    if (!is_val<value_string>(args.get_pos(1))) {
+        throw raised_exception("selectattr: attribute name must be a string");
+    }
 
     auto arr = args.get_pos(0)->as_array();
     auto attribute = args.get_pos(1);
@@ -196,67 +235,88 @@ static value selectattr(const func_args & args) {
     if (args.count() == 2) {
         // example: array | selectattr("active")
         for (const auto & item : arr) {
-            if (!is_val<value_object>(item)) {
-                throw raised_exception("selectattr: item is not an object");
-            }
-            value attr_val = item->at(attribute, val_default);
+            value attr_val = resolve_attr(item, attribute, val_default);
             bool is_selected = attr_val->as_bool();
             if constexpr (is_reject) is_selected = !is_selected;
             if (is_selected) out->push_back(item);
         }
         return out;
-
-    } else if (args.count() == 3) {
-        // example: array | selectattr("equalto", "text")
-        // translated to: test_is_equalto(item, "text")
-        std::string test_name = args.get_pos(1)->as_string().str();
-        value test_val = args.get_pos(2);
-        auto & builtins = global_builtins();
-        auto it = builtins.find("test_is_" + test_name);
-        if (it == builtins.end()) {
-            throw raised_exception("selectattr: unknown test '" + test_name + "'");
-        }
-        auto test_fn = it->second;
-        for (const auto & item : arr) {
-            func_args test_args(args.ctx);
-            test_args.push_back(item); // current object
-            test_args.push_back(test_val); // extra argument
-            value test_result = test_fn(test_args);
-            bool is_selected = test_result->as_bool();
-            if constexpr (is_reject) is_selected = !is_selected;
-            if (is_selected) out->push_back(item);
-        }
-        return out;
-
-    } else if (args.count() == 4) {
-        // example: array | selectattr("status", "equalto", "active")
-        // translated to: test_is_equalto(item.status, "active")
-        std::string test_name = args.get_pos(2)->as_string().str();
-        auto extra_arg = args.get_pos(3);
-        auto & builtins = global_builtins();
-        auto it = builtins.find("test_is_" + test_name);
-        if (it == builtins.end()) {
-            throw raised_exception("selectattr: unknown test '" + test_name + "'");
-        }
-        auto test_fn = it->second;
-        for (const auto & item : arr) {
-            if (!is_val<value_object>(item)) {
-                throw raised_exception("selectattr: item is not an object");
-            }
-            value attr_val = item->at(attribute, val_default);
-            func_args test_args(args.ctx);
-            test_args.push_back(attr_val); // attribute value
-            test_args.push_back(extra_arg); // extra argument
-            value test_result = test_fn(test_args);
-            bool is_selected = test_result->as_bool();
-            if constexpr (is_reject) is_selected = !is_selected;
-            if (is_selected) out->push_back(item);
-        }
-        return out;
-    } else {
-        throw raised_exception("selectattr: invalid number of arguments");
     }
 
+    // args.count() >= 3:
+    //   3 args: array | selectattr("id", "defined") -> test_is_defined(item.id)
+    //   4+ args: array | selectattr("role", "in", ["system", "developer"]) -> test_is_in(item.role, [...])
+    if (!is_val<value_string>(args.get_pos(2))) {
+        throw raised_exception("selectattr: test name must be a string");
+    }
+    std::string test_name = args.get_pos(2)->as_string().str();
+    auto & builtins = global_builtins();
+    auto it = builtins.find("test_is_" + test_name);
+    if (it == builtins.end()) {
+        throw raised_exception("selectattr: unknown test '" + test_name + "'");
+    }
+    auto test_fn = it->second;
+    for (const auto & item : arr) {
+        value attr_val = resolve_attr(item, attribute, val_default);
+        func_args test_args(args.ctx);
+        test_args.push_back(attr_val);
+        for (size_t i = 3; i < args.count(); ++i) {
+            test_args.push_back(args.get_pos(i));
+        }
+        value test_result = test_fn(test_args);
+        bool is_selected = test_result->as_bool();
+        if constexpr (is_reject) is_selected = !is_selected;
+        if (is_selected) out->push_back(item);
+    }
+    return out;
+}
+
+template<bool is_reject>
+static value select_filter(const func_args & args) {
+    if (args.count() < 1) {
+        throw raised_exception("select: expected at least 1 argument");
+    }
+    if (!is_val<value_array>(args.get_pos(0))) {
+        throw raised_exception("select: first argument must be an array");
+    }
+
+    auto arr = args.get_pos(0)->as_array();
+    auto out = mk_val<value_array>();
+
+    if (args.count() == 1) {
+        // example: array | select
+        for (const auto & item : arr) {
+            bool is_selected = item->as_bool();
+            if constexpr (is_reject) is_selected = !is_selected;
+            if (is_selected) out->push_back(item);
+        }
+        return out;
+    }
+
+    // args.count() >= 2:
+    //   2 args: array | select("even") -> test_is_even(item)
+    //   3+ args: array | select("equalto", "text") -> test_is_equalto(item, "text")
+    if (!is_val<value_string>(args.get_pos(1))) {
+        throw raised_exception("select: test name must be a string");
+    }
+    std::string test_name = args.get_pos(1)->as_string().str();
+    auto & builtins = global_builtins();
+    auto it = builtins.find("test_is_" + test_name);
+    if (it == builtins.end()) {
+        throw raised_exception("select: unknown test '" + test_name + "'");
+    }
+    auto test_fn = it->second;
+    for (const auto & item : arr) {
+        func_args test_args(args.ctx);
+        test_args.push_back(item);
+        for (size_t i = 2; i < args.count(); ++i) {
+            test_args.push_back(args.get_pos(i));
+        }
+        value test_result = test_fn(test_args);
+        bool is_selected = test_result->as_bool();
+        if constexpr (is_reject) is_selected = !is_selected;
+        if (is_selected) out->push_back(item);
+    }
     return out;
 }
 
@@ -418,6 +478,38 @@ const func_builtins & global_builtins() {
                 auto kwarg = cast_val<value_kwarg>(arg);
                 JJ_DEBUG("namespace: adding key '%s'", kwarg->key.c_str());
                 out->insert(kwarg->key, kwarg->val);
+            }
+            return out;
+        }},
+        {"dict", [](const func_args & args) -> value {
+            auto out = mk_val<value_object>();
+            out->has_builtins = true;
+            bool saw_pos = false;
+            for (const auto & arg : args.get_args()) {
+                if (is_val<value_kwarg>(arg)) {
+                    auto kwarg = cast_val<value_kwarg>(arg);
+                    out->insert(kwarg->key, kwarg->val);
+                } else {
+                    if (saw_pos) {
+                        throw raised_exception("dict() expected at most 1 positional argument");
+                    }
+                    saw_pos = true;
+                    if (is_val<value_object>(arg)) {
+                        for (const auto & pair : arg->as_ordered_object()) {
+                            out->insert(pair.first, pair.second);
+                        }
+                    } else if (is_val<value_array>(arg)) {
+                        for (const auto & item : arg->as_array()) {
+                            if (!is_val<value_array>(item) || item->as_array().size() != 2) {
+                                throw raised_exception("dict() iterable items must be 2-element pairs");
+                            }
+                            const auto & pair = item->as_array();
+                            out->insert(pair[0], pair[1]);
+                        }
+                    } else {
+                        throw raised_exception("dict() positional argument must be a mapping or iterable of pairs");
+                    }
+                }
             }
             return out;
         }},
@@ -1051,9 +1143,9 @@ const func_builtins & value_array_t::get_builtins() const {
             return is_val<value_tuple>(val) ? mk_val<value_tuple>(std::move(arr)) : mk_val<value_array>(std::move(arr));
         }},
         {"selectattr", selectattr<false>},
-        {"select", selectattr<false>},
+        {"select", select_filter<false>},
         {"rejectattr", selectattr<true>},
-        {"reject", selectattr<true>},
+        {"reject", select_filter<true>},
         {"join", [](const func_args & args) -> value {
             args.ensure_count(1, 3);
             if (!is_val<value_array>(args.get_pos(0))) {

@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 const mlx = @import("../../mlx/ffi.zig");
 const model_mod = @import("../../sdk/config/model.zig");
 const log = @import("../../sdk/util/log.zig");
+const system = @import("../../sdk/util/system.zig");
 const metrics = @import("../status.zig");
 const ane_mod = @import("../../sdk/ane/offload.zig");
 const testing = std.testing;
@@ -42,29 +43,12 @@ fn getGpuWorkingSetLimit() u64 {
     return if (ws > 0) ws else getMetalBufferLimit();
 }
 
-/// THE working-set limit every bill reads: Metal's recommended working set, lowered to the operator's forced ceiling
-/// (`--gpu-ceiling-gib`, `--memory-preset`, `MLX_SERVE_GPU_CEILING_MB`) when one is set; 0 when neither is known.
-/// A forced ceiling plans a big Mac as a smaller one, never past what Metal grants. A bill that reads
-/// `mlx.maxRecommendedWorkingSet()` itself escapes the forced ceiling.
-pub fn deviceWorkingSet() u64 {
-    return workingSetFor(overrides().static_ceiling, metalWorkingSet());
-}
-
-/// Metal's recommended working set, or a test's stand-in for it (`Overrides.device_working_set`).
-fn metalWorkingSet() u64 {
-    return overrides().device_working_set orelse mlx.maxRecommendedWorkingSet();
-}
-
-/// PURE: the working set a forced ceiling leaves on a device reporting `device` (0 = unknown: CI, no GPU, where the
-/// forced value stands in).
-pub fn workingSetFor(forced: ?u64, device: u64) u64 {
-    const f = forced orelse return device;
-    return if (device > 0) @min(f, device) else f;
-}
+pub const deviceWorkingSet = system.deviceWorkingSet;
+pub const workingSetFor = system.workingSetFor;
 
 /// One line when a forced ceiling asks for more than this Mac's Metal working set: it plans with the device's.
 fn warnAboveDevice(asked: u64, why: []const u8) void {
-    const device = metalWorkingSet();
+    const device = system.metalWorkingSet();
     if (device == 0 or asked <= device) return;
     log.warn("[mem] {s} asks {d} GiB, above this Mac's {d} GiB Metal working set: planning with {d} GiB\n", .{ why, asked >> 30, device >> 30, device >> 30 });
 }
@@ -125,16 +109,10 @@ pub fn gpuCeilingWithWiredFloor(
     return @max(physical, wired_floor);
 }
 
-/// Test seam: `iogpu.wired_limit_mb` in MB; `null` reads the machine.
-/// The operator's overrides of the machine's memory limits, one copy for every compile unit (`Shared`).
-/// `device_working_set` stands in for Metal's recommended working set (tests: a fixture's machine, not the runner's).
-pub const Overrides = struct { wired_limit_mb: ?u64 = null, static_ceiling: ?u64 = null, machine_free: ?MachineFree = null, device_working_set: ?u64 = null };
-/// Test seam for the two free-RAM readings `freeFor` takes from the machine.
-pub const MachineFree = struct { idle: u64, request: u64 };
-pub const overrides_shared = @import("../../sdk/util/shared.zig").Shared(Overrides, "memory_overrides", .{});
-pub inline fn overrides() *Overrides {
-    return overrides_shared.get();
-}
+pub const Overrides = system.MemoryOverrides;
+pub const MachineFree = system.MachineFree;
+pub const overrides_shared = system.memory_overrides_shared;
+pub const overrides = system.memoryOverrides;
 
 var wired_limit_bytes_cached: u64 = 0;
 
@@ -447,7 +425,6 @@ test "a forced ceiling is the working set every bill reads" {
     try t.expectEqual(@as(u64, 240) << 30, deviceWorkingSet());
     try t.expectEqual(@as(u64, 240) << 30, staticGpuMemoryCeiling());
     // The served-context owner decides under the same forced ceiling, less the OS reserve.
-    const system = @import("../../sdk/util/system.zig");
     system.osReserveOverride().* = 0;
     defer system.osReserveOverride().* = null;
     try t.expectEqual(@as(u64, 240) << 30, contextCeiling());

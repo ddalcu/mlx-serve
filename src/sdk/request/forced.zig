@@ -15,18 +15,29 @@ pub const ThinkBound = struct {
     closer_id: u32,
     forced: []const u32,
     in_think: bool,
+    /// A channel opener that also starts the answer (Gemma 4's `<|channel>`) opens the thought only when this
+    /// token follows it (`thought`); null = the opener alone opens it.
+    opener_next: ?u32 = null,
     count: u32 = 0,
     cursor: usize = 0,
     fired: bool = false,
+    opener_seen: bool = false,
 
     pub fn observe(self: *ThinkBound, ids: []const u32) void {
         while (self.cursor < ids.len) : (self.cursor += 1) {
             const id = ids[self.cursor];
+            const after_opener = self.opener_seen;
+            self.opener_seen = false;
             if (id == self.closer_id) {
                 self.in_think = false;
-            } else if (self.opener_id != null and id == self.opener_id.?) {
+            } else if (after_opener and id == self.opener_next.?) {
                 self.in_think = true;
                 self.count = 0;
+            } else if (self.opener_id != null and id == self.opener_id.?) {
+                if (self.opener_next == null) {
+                    self.in_think = true;
+                    self.count = 0;
+                } else self.opener_seen = true;
             } else if (self.in_think) {
                 self.count += 1;
             }
@@ -87,6 +98,26 @@ test "ToolForce: the opener after the thought closes, the closer too at the dead
 
     var open = ToolForce{ .closer_id = null, .forced = forced[2..], .opener_at = 0, .in_think = false };
     try testing.expectEqualSlices(u32, &[_]u32{ 40, 41 }, open.due(&[_]u32{}, 0, 100).?.tokens);
+}
+
+test "ThinkBound: a channel opener opens the thought only with its confirming token" {
+    const CH: u32 = 100;
+    const CLOSE: u32 = 101;
+    const THOUGHT: u32 = 45518;
+    const forced = [_]u32{ 30, CLOSE, 32 };
+    var tb = ThinkBound{ .budget = 3, .opener_id = CH, .opener_next = THOUGHT, .closer_id = CLOSE, .forced = &forced, .in_think = false };
+
+    // `<|channel>thought` opens it, and the budget counts from there.
+    tb.observe(&[_]u32{ CH, THOUGHT, 1, 2 });
+    try testing.expect(!tb.due());
+    tb.observe(&[_]u32{ CH, THOUGHT, 1, 2, 3 });
+    try testing.expect(tb.due());
+
+    // After the thought closed, the answer's own `<|channel>` header never reopens it.
+    var answer = ThinkBound{ .budget = 3, .opener_id = CH, .opener_next = THOUGHT, .closer_id = CLOSE, .forced = &forced, .in_think = false };
+    answer.observe(&[_]u32{ CH, THOUGHT, 1, CLOSE, CH, 10, 1, 2, 3, 4, 5, 6 });
+    try testing.expect(!answer.in_think);
+    try testing.expect(!answer.due());
 }
 
 test "ThinkBound: counts only tokens inside the think block and fires at the budget" {

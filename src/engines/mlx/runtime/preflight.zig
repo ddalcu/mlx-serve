@@ -132,12 +132,53 @@ fn streamRefused() error{StreamExpertsUnsupported} {
 
 /// A ModelOpt pack also bills the banks' decoded scales, which are smaller on disk.
 pub fn residentModelDiskBytes(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8, config: *const model_mod.ModelConfig) !u64 {
-    const shards = try shardResidentBytes(allocator, io, model_dir, config);
-    const whole = if (config.modelopt) shards +| modelopt_pack.bankExpansionBytes(model_dir) else shards;
-    return @import("../cluster/distributed.zig").hostShare(model_dir, config, whole);
+    const dist = @import("../cluster/distributed.zig");
+    return residentModelDiskBytesCore(allocator, io, model_dir, config, dist.pipelineHostSpan(model_dir, config), null);
 }
 
-fn shardResidentBytes(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8, config: *const model_mod.ModelConfig) !u64 {
+const GroupShare = struct {
+    group: @import("../cluster/distributed.zig").Group,
+    avail: []const u64,
+};
+
+fn residentModelDiskBytesCore(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    model_dir: []const u8,
+    config: *const model_mod.ModelConfig,
+    pipeline_span: ?@import("../cluster/distributed.zig").LayerSpan,
+    group_share: ?GroupShare,
+) !u64 {
+    const dist = @import("../cluster/distributed.zig");
+    if (config.dist_span == null) {
+        if (config.plugin) |b| if (b.table.weights.resident_bytes != null and dist.pluginHasDist(config)) {
+            if (pipeline_span) |span| {
+                const raw_shards = try baseShardBytes(allocator, io, model_dir, config);
+                var settings: [128]u8 = undefined;
+                if (try @import("../plugin/config.zig").spannedResidentBytes(
+                    io,
+                    allocator,
+                    model_dir,
+                    b,
+                    span,
+                    plugin_driver.loadSettings(&settings, config),
+                    raw_shards,
+                )) |rank0_bytes| {
+                    const bank_extra: u64 = if (config.modelopt and span.total > 0)
+                        @intCast(@as(u128, modelopt_pack.bankExpansionBytes(model_dir)) * span.len() / span.total)
+                    else
+                        0;
+                    return rank0_bytes +| bank_extra;
+                }
+            }
+        };
+    }
+    const shards = try shardResidentBytes(allocator, io, model_dir, config);
+    const whole = if (config.modelopt) shards +| modelopt_pack.bankExpansionBytes(model_dir) else shards;
+    return if (group_share) |gs| dist.shareForRanks(gs.group, config, whole, gs.avail) else dist.hostShare(model_dir, config, whole);
+}
+
+fn baseShardBytes(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8, config: *const model_mod.ModelConfig) !u64 {
     var shards = modelDiskBytes(io, model_dir);
     if (config.stream_experts_override) |st| {
         const b = config.plugin orelse return streamRefused();
@@ -146,6 +187,11 @@ fn shardResidentBytes(allocator: std.mem.Allocator, io: std.Io, model_dir: []con
         const s = try streamed.Streamed.packBytes(allocator, model_dir, st);
         shards = shards -| s.experts +| s.slots;
     }
+    return shards;
+}
+
+fn shardResidentBytes(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8, config: *const model_mod.ModelConfig) !u64 {
+    const shards = try baseShardBytes(allocator, io, model_dir, config);
     const b = config.plugin orelse return shards;
     const f = b.table.weights.resident_bytes orelse return shards;
     var settings: [128]u8 = undefined;
@@ -775,4 +821,121 @@ test "the preflight bills the MTP bind's coarse head where the load carries a he
     try std.testing.expectEqual(@as(u64, 281_673_728), mtpCoarseBytes(&c, false));
     binding.parsed.spec.mtp_layout = .none;
     try std.testing.expectEqual(@as(u64, 0), mtpCoarseBytes(&c, true));
+}
+
+test "residentModelDiskBytes: spanned billing runs only for plugins with ModelTable.dist, leaving legacy Qwen4 on hostShare" {
+    const dist = @import("../cluster/distributed.zig");
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    try td.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{}" });
+    var dummy_weights: [1000]u8 = @splat(0);
+    try td.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = &dummy_weights });
+    var path_buf: [512]u8 = undefined;
+    const dir = path_buf[0..try td.dir.realPath(io, &path_buf)];
+
+    const Hooks = struct {
+        fn refuseSpan(_: *const abi.PackDir, _: abi.Str, _: abi.Str, span: ?*const abi.LayerSpan, _: bool, out: *abi.Parsed) callconv(.c) abi.Verdict {
+            if (span != null) return abi.Verdict.refuse(.unsupported, "legacy pipeline path");
+            out.* = .{};
+            return abi.Verdict.ok;
+        }
+        fn acceptSpan(_: *const abi.PackDir, _: abi.Str, _: abi.Str, span: ?*const abi.LayerSpan, _: bool, out: *abi.Parsed) callconv(.c) abi.Verdict {
+            out.* = .{};
+            if (span) |sp| out.shell.num_hidden_layers = sp.count;
+            return abi.Verdict.ok;
+        }
+        fn noopFree(_: *abi.Parsed) callconv(.c) void {}
+        fn addOverhead(p: *const abi.Parsed, _: abi.Str, _: abi.Str, shards: u64, out: *u64) callconv(.c) abi.Verdict {
+            // Spanned parse encodes `span.count` in `num_hidden_layers` (4 of 8 -> 500 + 200 = 700);
+            // full parse leaves it 0 -> full shards + 200 = 1200.
+            out.* = if (p.shell.num_hidden_layers == 4) shards / 2 + 200 else shards + 200;
+            return abi.Verdict.ok;
+        }
+        fn noopServe(_: *anyopaque, _: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            return abi.Verdict.ok;
+        }
+        fn noopPlan(_: *const abi.Parsed, _: u32, _: [*]abi.LayerSpan, _: u32) callconv(.c) u32 {
+            return 0;
+        }
+    };
+
+    const g: dist.Group = .{
+        .io = io,
+        .allocator = std.testing.allocator,
+        .mode = .pipeline,
+        .model = dir,
+        .split = null,
+        .size = 2,
+    };
+    const avail = [_]u64{ 200_000, 200_000 };
+
+    // 1. Qwen4-like plugin: declares `resident_bytes`, has NO `ModelTable.dist`, and refuses a spanned parse.
+    // Must stay on `hostShare` (1200 * 2 / 4 = 600) instead of failing with `error.DistLayerSpanMismatch`.
+    const legacy_table: abi.ModelTable = .{
+        .name = .of("qwen4_like"),
+        .claims = undefined,
+        .parse = &Hooks.refuseSpan,
+        .free_parsed = &Hooks.noopFree,
+        .bill = undefined,
+        .load = undefined,
+        .unload = undefined,
+        .forward = undefined,
+        .cache = undefined,
+        .weights = &.{ .resident_bytes = &Hooks.addOverhead },
+        .dist = null,
+    };
+    var legacy_binding: @import("../plugin/config.zig").Binding = .{ .table = &legacy_table };
+    var legacy_cfg: model_mod.ModelConfig = .{
+        .model_type = "qwen4_exp",
+        .num_hidden_layers = 8,
+        .full_attention_interval = 4,
+        .plugin = &legacy_binding,
+    };
+    const legacy_span = dist.pipelineHostSpanForRanks(g, &legacy_cfg, &avail) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 4), legacy_span.len());
+    const legacy_bytes = try residentModelDiskBytesCore(
+        std.testing.allocator,
+        io,
+        dir,
+        &legacy_cfg,
+        legacy_span,
+        .{ .group = g, .avail = &avail },
+    );
+    try std.testing.expectEqual(@as(u64, 600), legacy_bytes);
+
+    // 2. Dist-capable plugin: declares BOTH `resident_bytes` and `ModelTable.dist`.
+    // Must call `spannedResidentBytes` so unsharded rank-0 overhead (200) is NOT divided by rank count (700 != 600).
+    const dist_hooks: abi.DistHooks = .{ .serve = &Hooks.noopServe, .plan = &Hooks.noopPlan };
+    const dist_table: abi.ModelTable = .{
+        .name = .of("ergo_like"),
+        .claims = undefined,
+        .parse = &Hooks.acceptSpan,
+        .free_parsed = &Hooks.noopFree,
+        .bill = undefined,
+        .load = undefined,
+        .unload = undefined,
+        .forward = undefined,
+        .cache = undefined,
+        .weights = &.{ .resident_bytes = &Hooks.addOverhead },
+        .dist = &dist_hooks,
+    };
+    var dist_binding: @import("../plugin/config.zig").Binding = .{ .table = &dist_table };
+    var dist_cfg: model_mod.ModelConfig = .{
+        .model_type = "ergo",
+        .num_hidden_layers = 8,
+        .full_attention_interval = 4,
+        .plugin = &dist_binding,
+    };
+    const dist_span = dist.pipelineHostSpanForRanks(g, &dist_cfg, &avail) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 4), dist_span.len());
+    const dist_bytes = try residentModelDiskBytesCore(
+        std.testing.allocator,
+        io,
+        dir,
+        &dist_cfg,
+        dist_span,
+        .{ .group = g, .avail = &avail },
+    );
+    try std.testing.expectEqual(@as(u64, 700), dist_bytes);
 }

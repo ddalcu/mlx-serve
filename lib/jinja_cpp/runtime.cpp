@@ -159,6 +159,14 @@ value binary_expression::execute_impl(context & ctx) {
             // Special case: `anything in undefined` is `false` and `anything not in undefined` is `true`
             return mk_val<value_bool>(op.value == "not in");
         }
+        if (is_val<value_undefined>(left_val) && (op.value == "in" || op.value == "not in") &&
+            (is_val<value_array>(right_val) || is_val<value_object>(right_val))) {
+            bool found = false;
+            if (is_val<value_array>(right_val)) {
+                for (const auto & item : right_val->as_array()) found = found || is_val<value_undefined>(item);
+            }
+            return mk_val<value_bool>(found == (op.value == "in"));
+        }
         if (op.value == "+" || op.value == "~") {
             value res = mk_val<value_undefined>();
             if (workaround_concat_null_with_str(res)) {
@@ -287,6 +295,43 @@ value binary_expression::execute_impl(context & ctx) {
     throw std::runtime_error("Unknown operator \"" + op.value + "\" between " + left_val->type() + " and " + right_val->type());
 }
 
+static void push_call_arg(func_args & args, const statement_ptr & arg_stmt, context & ctx) {
+    if (is_stmt<kwspread_expression>(arg_stmt)) {
+        auto * ks = cast_stmt<kwspread_expression>(arg_stmt);
+        value mapping = ks->argument->execute(ctx);
+        if (!is_val<value_object>(mapping)) {
+            throw std::runtime_error("Cannot unpack non-mapping with **: got " + mapping->type());
+        }
+        for (const auto & pair : mapping->as_ordered_object()) {
+            if (!is_val<value_string>(pair.first)) {
+                throw std::runtime_error("Keyword argument names must be strings: got " + pair.first->type());
+            }
+            args.push_back(mk_val<value_kwarg>(pair.first->as_string().str(), pair.second));
+        }
+        return;
+    }
+    if (is_stmt<spread_expression>(arg_stmt)) {
+        auto * sp = cast_stmt<spread_expression>(arg_stmt);
+        value seq = sp->argument->execute(ctx);
+        if (is_val<value_array>(seq)) {
+            for (const auto & item : seq->as_array()) {
+                args.push_back(item);
+            }
+            return;
+        }
+        if (is_val<value_object>(seq)) {
+            for (const auto & pair : seq->as_ordered_object()) {
+                args.push_back(pair.first);
+            }
+            return;
+        }
+        throw std::runtime_error("Cannot unpack non-iterable with *: got " + seq->type());
+    }
+    auto arg_val = arg_stmt->execute(ctx);
+    JJ_DEBUG("  Argument type: %s", arg_val->type().c_str());
+    args.push_back(arg_val);
+}
+
 static value try_builtin_func(context & ctx, const std::string & name, value & input, bool undef_on_missing = false) {
     JJ_DEBUG("Trying built-in function '%s' for type %s", name.c_str(), input->type().c_str());
     if (ctx.is_get_stats) {
@@ -345,7 +390,7 @@ value filter_expression::execute_impl(context & ctx) {
         JJ_DEBUG("Applying filter '%s' with arguments to %s", filter_id.c_str(), input->type().c_str());
         func_args args(ctx);
         for (const auto & arg_expr : call->args) {
-            args.push_back(arg_expr->execute(ctx));
+            push_call_arg(args, arg_expr, ctx);
         }
 
         return try_builtin_func(ctx, filter_id, input)->invoke(args);
@@ -391,7 +436,7 @@ value test_expression::execute_impl(context & ctx) {
 
         JJ_DEBUG("Applying test '%s' with arguments to %s", test_id.c_str(), input->type().c_str());
         for (const auto & arg_expr : call->args) {
-            args.push_back(arg_expr->execute(ctx));
+            push_call_arg(args, arg_expr, ctx);
         }
 
     } else {
@@ -871,9 +916,7 @@ value call_expression::execute_impl(context & ctx) {
     // gather arguments
     func_args args(ctx);
     for (auto & arg_stmt : this->args) {
-        auto arg_val = arg_stmt->execute(ctx);
-        JJ_DEBUG("  Argument type: %s", arg_val->type().c_str());
-        args.push_back(arg_val);
+        push_call_arg(args, arg_stmt, ctx);
     }
     // execute callee
     value callee_val = callee->execute(ctx);

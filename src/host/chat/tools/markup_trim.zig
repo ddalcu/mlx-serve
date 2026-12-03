@@ -4,6 +4,9 @@ const std = @import("std");
 const testing = std.testing;
 
 const INKLING_INVOKE_TAG = @import("../reasoning/inkling.zig").INKLING_INVOKE_TAG;
+const CTRL_TOOL_OPEN = @import("../reasoning/think_tags.zig").CTRL_TOOL_OPEN;
+const CTRL_TOOL_CLOSE = @import("../reasoning/think_tags.zig").CTRL_TOOL_CLOSE;
+const CTRL_TURN_END = @import("../reasoning/think_tags.zig").CTRL_TURN_END;
 const parseToolCalls = @import("parse.zig").parseToolCalls;
 const inklingIsNameChar = @import("inkling.zig").inklingIsNameChar;
 const BARE_INVOKE = @import("invoke.zig").BARE_INVOKE;
@@ -26,6 +29,9 @@ const tool_markup_openers = [_][]const u8{
     "<tool_calls:", // Hy3 suffixed wrapper
     "<atem:", // Muse-Glimmer ATEM (covers function_calls/invoke/parameter)
     INKLING_INVOKE_TAG,
+    CTRL_TOOL_OPEN,
+    CTRL_TOOL_CLOSE,
+    CTRL_TURN_END,
 };
 
 /// Earliest index of Anthropic-style `<function_calls>` / `<invoke …>` markup, or null. Like MiniCPM5's,
