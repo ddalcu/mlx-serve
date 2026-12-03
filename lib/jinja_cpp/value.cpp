@@ -427,7 +427,8 @@ const func_builtins & global_builtins() {
             // get current time
             // TODO: make sure this is the same behavior as Python's strftime
             char buf[100];
-            if (std::strftime(buf, sizeof(buf), format.c_str(), std::localtime(&args.ctx.current_time))) {
+            const std::tm * tm = args.ctx.current_time_utc ? std::gmtime(&args.ctx.current_time) : std::localtime(&args.ctx.current_time);
+            if (std::strftime(buf, sizeof(buf), format.c_str(), tm)) {
                 return mk_val<value_string>(std::string(buf));
             } else {
                 throw raised_exception("strftime_now: failed to format time");

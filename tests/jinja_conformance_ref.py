@@ -8,6 +8,8 @@ Reference environment, pinned exactly (refuses to run on anything else):
   sandbox, trim_blocks, lstrip_blocks, loopcontrols, tojson, raise_exception, strftime_now), with ONE deviation:
   `finalize` prints None as "". jinja.cpp prints `{{ none }}` as nothing on purpose: the server sends `content: null`
   for a text-less tool-call turn, and Jinja2's "None" there is a prompt the model never saw.
+  `strftime_now` reads the fixed clock CLOCK in UTC, as the Zig test pins jinja.cpp's (`jinja_set_clock`), so a
+  template that prints the date (Muse's "Current date") has the same reference on every day.
 
   1. MLX_SERVE_JINJA_CONFORMANCE_DUMP=<abs dir> zig build test -Dtest-filter="jinja conformance"
      The host builds every template case the way a request is built and writes <dir>/<template>.inputs.json.
@@ -21,6 +23,7 @@ generic fallback.
 import hashlib
 import json
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import jinja2
@@ -67,6 +70,9 @@ typing-inspection==0.4.5
 
 """
 
+# "Now" for every render: 2026-01-15T12:00:00Z, `clock_unix_seconds` in src/host/chat/jinja_conformance_test.zig.
+CLOCK = 1768478400
+
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "src" / "fixtures" / "jinja_conformance"
 CONSTRUCTS = ROOT / "tests" / "jinja_conformance_constructs.jsonl"
@@ -86,6 +92,7 @@ def check_pins():
 def compile_template(src):
     env = _cached_compile_jinja_template(src).environment
     env.finalize = lambda v: "" if v is None else v
+    env.globals["strftime_now"] = lambda fmt: datetime.fromtimestamp(CLOCK, timezone.utc).strftime(fmt)
     return env.from_string(src)
 
 

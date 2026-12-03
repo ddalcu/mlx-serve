@@ -31,6 +31,12 @@ char* jinja_render_chat(
     size_t* out_len
 );
 
+/*
+ * Pin the clock `strftime_now` reads: every later render takes unix_seconds as "now" and formats it in UTC.
+ * A negative value restores the real clock (local time). Process-wide; for tests whose references hold a date.
+ */
+void jinja_set_clock(long long unix_seconds);
+
 /* Free a string returned by jinja_render_chat. */
 void jinja_str_free(char* s);
 

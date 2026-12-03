@@ -97,6 +97,10 @@ const axes = [_]Axis{
     .{ .name = "effort_max", .thinking = true, .effort = "max", .sets = &.{ "simple", "tool_round" } },
 };
 
+/// "Now" for every render here, 2026-01-15T12:00:00Z (`CLOCK` in tests/jinja_conformance_ref.py): templates that print
+/// `strftime_now` (Muse's "Current date") render the same bytes on every day and in every time zone.
+const clock_unix_seconds: c_longlong = 1768478400;
+
 const bos = "<bos>";
 const eos = "<eos>";
 const defaults_extra = "{\"bos_token\":\"" ++ bos ++ "\",\"eos_token\":\"" ++ eos ++ "\"}";
@@ -241,8 +245,8 @@ fn checkConstructs(a: std.mem.Allocator, tally: *Tally) !void {
         const ctx = try a.dupeSentinel(u8, so.get("context").?.string, 0);
         var len: usize = 0;
         const ptr = jinja_c.jinja_render_chat(tpl.ptr, "[]", null, ctx.ptr, 0, &len);
-        defer if (ptr != null) jinja_c.jinja_str_free(ptr);
-        const got: ?[]const u8 = if (ptr == null) null else try a.dupe(u8, ptr[0..len]);
+        defer if (ptr) |p| jinja_c.jinja_str_free(p);
+        const got: ?[]const u8 = if (ptr) |p| try a.dupe(u8, p[0..len]) else null;
         tally.check(id, if (so.get("expected")) |e| e.string else null, got);
     }
 }
@@ -251,6 +255,8 @@ test "jinja conformance: every fixture template and the construct corpus render 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    jinja_c.jinja_set_clock(clock_unix_seconds);
+    defer jinja_c.jinja_set_clock(-1);
     var tally: Tally = .{};
     for (data.templates) |t| try checkTemplate(a, &tally, t.name, t.bytes);
     if (env.span(.MLX_SERVE_JINJA_CONFORMANCE_DUMP) != null) return;
