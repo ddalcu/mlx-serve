@@ -1845,7 +1845,7 @@
 "Weights not found" = "未找到权重";
 "What this is" = "这是什么";
 "Where this agent's file and shell tools run. Several agents may share a folder." = "这个 Agent 的文件和 shell 工具运行的位置。多个 Agent 可以共享一个文件夹。";
-"Whether MLX dispatches to the M5 GPU's neural accelerators (NAX). The bundled MLX always ships the NAX kernels; \"on\" needs an M5-class GPU on macOS 26.2+." = "MLX 是否把计算分派给 M5 GPU 的神经加速器（NAX）。随应用附带的 MLX 始终包含 NAX kernel；要设为“开启”需要 macOS 26.2+ 上的 M5 级 GPU。";
+"Whether MLX dispatches to the M5 GPU's neural accelerators (NAX). The bundled MLX always ships the NAX kernels; \"on\" needs an M5-class GPU on macOS 26.2+." = "MLX 是否把计算分派给 M5 GPU 的神经加速器（NAX）。随应用附带的 MLX 始终包含 NAX kernel；要设为“开启”需要 macOS 26.2+ 上的 M5 系列 GPU。";
 "Which model" = "哪个模型";
 "Who you're talking to. An agent brings its own prompt, voice, tools, workspace and model; “None” uses the app's own settings, exactly as before. Say another agent's wake phrase to hand the conversation over mid-session." = "你在和谁对话。一个 Agent 会带上自己的提示词、音色、工具、工作区和模型；“无”则使用应用自身的设置，和以前完全一样。说出另一个 Agent 的唤醒词，即可在会话中途把对话交接过去。";
 "Wide" = "宽";
@@ -2078,7 +2078,6 @@
 "Model %@" = "模型 %@";
 "KV cache %@" = "KV 缓存 %@";
 "Working %@" = "运行中 %@";
-"Memory" = "内存";
 "Continuous batching, decode attention requant, and the SSD prefix cache. Server-launch flags — restart to apply." = "连续批处理、解码注意力重量化，以及 SSD 前缀缓存。属服务器启动参数 —— 需重启生效。";
 "Keep n-gram table in memory (Qwen3.8-Flash-Next)" = "将 n-gram 表保留在内存中（Qwen3.8-Flash-Next）";
 "Memory: about 30 GB more while Qwen3.8-Flash-Next is loaded." = "内存：加载 Qwen3.8-Flash-Next 时多占约 30 GB。";
@@ -2114,7 +2113,6 @@
 "Median per context length. Samples is the number of sessions behind each result." = "每个上下文长度取中位数。样本数为各项结果所依据的会话数。";
 "MTP draft tokens" = "MTP 草稿 Token 数";
 "Prefill batch size" = "预填充批大小";
-"Prefill chunk" = "预填充分块";
 "Default (512)" = "默认（512）";
 "Fixed at %lld steps — this model runs its own %lld-step schedule." = "固定为 %lld 步 —— 此模型按自带的 %lld 步调度运行。";
 "Qwen-Image 2.1 distilled to 8 steps — the same strong prompt understanding and in-image text, in English and Chinese, in 8 steps instead of 40. Qwen Research License (non-commercial)." = "蒸馏为 8 步的 Qwen-Image 2.1 —— 同样出色的提示词理解与图内文字（英文和中文），只需 8 步而非 40 步。Qwen Research License（非商业用途）。";
@@ -2574,3 +2572,229 @@
 "Adaptive (slower)" = "自适应（较慢）";
 "Off (Default)" = "关闭（默认）";
 "Custom (kept)" = "自定义（保留）";
+
+/* Audio dictation & clone menu */
+"Speak it" = "语音输入";
+"Dictate the text instead of typing it" = "用语音口述替代键盘输入";
+"Choose audio file…" = "选择音频文件…";
+"Record audio…" = "录制音频…";
+
+/* Chat & composer */
+"Finished" = "已完成";
+"Running a tool" = "正在运行工具";
+"Stopped with an error" = "因出错而停止";
+
+/* Downloads & model browser */
+"Paused: " = "已暂停：";
+"Cancel Download" = "取消下载";
+"Pause Download" = "暂停下载";
+"Resume this download" = "继续此下载";
+"Update All" = "全部更新";
+
+/* Model settings */
+"Alias" = "别名";
+"Speculation" = "推测解码";
+"MTP greedy tail" = "MTP 贪心尾部";
+"Sampled requests draft only the first MTP token from the sampler and take the head's argmax after it. Pays with Typical acceptance." = "采样请求仅从采样器起草第一个 MTP 词元，其余取预测头 argmax；与 Typical 接受策略配合使用效果最佳。";
+"Int8 prefill (lossy)" = "Int8 预填充（有损）";
+"Faster prompt processing by quantizing activations to int8. Changes numerics; needs an M5-class GPU (Qwen3.5/3.8: with a DFlash drafter)." = "通过将激活量化为 int8 加快提示词处理速度。会改变数值精度；需要 M5 系列 GPU（Qwen3.5/3.8 需配合 DFlash 草稿模型）。";
+"Pushes the final loop pass away from an earlier one. Changes output; Logits and Adaptive run the final layers twice, so decode is slower." = "使最终循环轮次远离较早轮次。会改变输出；Logits 和自适应模式会运行两次最后几层，因此解码较慢。";
+"What serves this model; Automatic leaves it to the server. The Neural Engine leaves the GPU free (text only; the first load on this Mac compiles it for minutes)." = "运行此模型的后端；“自动”由服务器决定。神经网络引擎可释放 GPU（仅限文本；首次在这台 Mac 上加载需编译数分钟）。";
+"Config overrides" = "配置覆盖";
+"A JSON object the server deep-merges into this model's config.json at load — the per-model form of --config-overrides. A rope the model was not trained with reads as one-token answers: state it here as rope_parameters (rope_type yarn, its factor and original_max_position_embeddings) and raise max_position_embeddings with it. A launch --config-overrides wins a key both name." = "加载时由服务器深度合并到模型 config.json 中的 JSON 对象 —— 即 --config-overrides 的单模型形式。若使用了模型未训练过的 RoPE 导致只输出单个词元，请在此通过 rope_parameters 指定（rope_type 为 yarn、factor 及 original_max_position_embeddings）并同步提高 max_position_embeddings。若启动参数 --config-overrides 指定了相同键，则以启动参数为准。";
+"Fills the box with the rope document this model's plugin advertises, and sets the context size to what it resolves to." = "用此模型插件声明的 RoPE 配置填充输入框，并将上下文长度设为解析后的值。";
+"Chat template kwargs" = "对话模板参数";
+"Forwarded to the model's chat template. Values the request decides (thinking, effort) win." = "传递给模型的对话模板。请求中指定的参数（如思考、推理强度）优先。";
+"Empty" = "空";
+"Keep Files" = "保留文件";
+"Delete Files" = "删除文件";
+
+/* Settings & Cluster / Thunderbolt */
+"Download models from" = "模型下载源";
+"Downloads MLX-Serve.dmg from the release, replaces the app, and relaunches." = "从发布页面下载 MLX-Serve.dmg，替换当前应用并重新启动。";
+"Drafters are chosen per model: Model Settings, Speculation." = "草稿模型按模型单独选择：模型设置 → 推测解码。";
+"Open Plugins" = "打开插件";
+"Thunderbolt" = "雷雳";
+"Link" = "连接";
+"A Thunderbolt 5 cable straight between the two Macs, with RDMA turned on." = "使用雷雳 5 线缆直连两台 Mac，并开启 RDMA。";
+"No cable on a Thunderbolt 5 port" = "雷雳 5 端口未连接线缆";
+"RDMA is off: run `rdma_ctl enable` in Recovery" = "RDMA 已关闭：请在恢复模式中运行 `rdma_ctl enable`";
+"%@ connected · %@" = "%@ 已连接 · %@";
+"Set up %@…" = "设置 %@…";
+"How it splits" = "拆分方式";
+"Video steps" = "视频步数";
+"By layers" = "按层拆分";
+"By experts" = "按专家拆分";
+"Both Macs keep the whole video pack loaded, so the worker needs the same pack and the room for it. Every step's frames are split between the two over the cable, by each Mac's measured speed." = "两台 Mac 都会加载完整的视频模型包，因此工作节点需要相同的模型包及足够内存。每一步的帧数会按两台 Mac 的实测速度通过线缆分摊。";
+"Every layer on both Macs, each with half of every expert" = "两台 Mac 均保留全部层，各自承担一半专家";
+"Layers 1–%lld here, %lld–%lld on the worker" = "本机负责第 1–%lld 层，工作节点负责第 %lld–%lld 层";
+"The worker joins at %@." = "工作节点在 %@ 加入。";
+"Choose a model" = "选择模型";
+"Starts with the server" = "随服务器启动";
+"Waiting for the worker" = "等待工作节点";
+"Waiting for the host" = "等待主机";
+"Worker" = "工作节点";
+"The worker" = "工作节点";
+"The worker is loading its part" = "工作节点正在加载其负责的部分";
+"This Mac runs its part of the host's model; it needs the same model in its library." = "这台 Mac 运行主机模型的一部分；其模型库中需要有相同模型。";
+"%@ joined; it loads %@ with the first video" = "%@ 已加入；将在首个视频时加载 %@";
+"%@ holds %@ for video steps" = "%@ 持有 %@ 用于视频步进";
+"%@ is loading %@" = "%@ 正在加载 %@";
+"Worker joined; it loads its part with %@" = "工作节点已加入；正在与 %@ 一起加载其部分";
+"Serving %@ on both Macs" = "正在两台 Mac 上共同运行 %@";
+"Loading %@" = "正在加载 %@";
+"Serving %@" = "正在运行 %@";
+"Link: %@ GB/s each way · %@ free on the worker" = "链路：双向 %@ GB/s · 工作节点可用 %@";
+"Last video: %lld%% of every step here, %lld%% on the worker" = "上个视频：每步 %lld%% 在本机，%lld%% 在工作节点";
+"Last video ran here alone: %@" = "上个视频仅在本机运行：%@";
+"The first video measures both Macs and the link, then each video uses the other Mac when that is faster." = "首个视频会测量两台 Mac 与链路速度，之后在另一台 Mac 更快时自动分担。";
+"%@ runs at %@ this Mac's speed: every step of a large video is shared, up to %@ faster." = "%@ 的速度约为本机的 %@：大型视频的每一步都会分担，最高可快 %@。";
+"%@ runs at %@ this Mac's speed: only the largest videos gain; the rest run here." = "%@ 的速度约为本机的 %@：仅超大型视频有收益，其余在本机运行。";
+"No Thunderbolt RDMA port is up. Connect the cable and turn RDMA on." = "没有可用的雷雳 RDMA 端口。请连接线缆并开启 RDMA。";
+
+/* Decisions */
+"D1 is not a chat model. It is LiquidAI's decision model on LFM2.5-VL-3B: it reads the state once and scores each question's options from the next-token distribution at the answer, writing no output tokens. This build takes text only; pictures are refused." = "D1 不是对话模型。它是 LiquidAI 基于 LFM2.5-VL-3B 的决策模型：只读取一次状态，并根据回答处的下一个词元分布为每个问题的选项评分，不生成输出词元。当前版本仅支持纯文本，不接受图片。";
+
+/* Music & AI Radio */
+"AI Radio stopped: %@" = "AI 电台已停止：%@";
+"Composing…" = "正在作曲…";
+"Next track ready" = "下一首已就绪";
+"Retrying: %@" = "正在重试：%@";
+"Waiting for the next track…" = "正在等待下一首…";
+"Writing the next track…" = "正在构思下一首…";
+"Writing the score…" = "正在写乐谱…";
+"Composing (%d s so far)…" = "正在作曲（已 %d 秒）…";
+"AI Radio is on" = "AI 电台已开启";
+"Stop Radio" = "停止电台";
+"Keep Playing" = "继续播放";
+"The music stops and the track being composed is discarded." = "音乐将停止，正在创作的曲目会被丢弃。";
+"Instrumental" = "纯音乐";
+"Score" = "乐谱";
+"Use last score" = "使用上次乐谱";
+"Leave empty and the model writes the score. Paste ABC notation to render your own." = "留空则由模型写谱。粘贴 ABC 记谱可按你的乐谱渲染。";
+"Fills the box with the score the last song was rendered from, so you can change it and render again." = "填入上一首歌所用的乐谱，修改后可再次渲染。";
+"Length: Auto" = "时长：自动";
+"The model ends the song after the last lyric." = "模型在最后一句歌词后结束歌曲。";
+"A limit with a few seconds of grace — the model ends the song earlier when it can." = "上限另留几秒余量 —— 模型能提前结束时会提前结束。";
+"How many candidate sounds the model picks from at each step. Default 50." = "模型每一步从多少个候选声音中挑选。默认 50。";
+"Example templates" = "示例模板";
+"Reset to defaults" = "恢复默认";
+"This model sings your lyrics. Section tags go on their own lines: %@" = "此模型会演唱你的歌词。段落标签需单独占一行：%@";
+"Leave empty, or tick Instrumental, for a track with no vocals. Section tags: %@" = "留空或勾选“纯音乐”可生成无人声曲目。段落标签：%@";
+
+/* Sound effects */
+"No sounds yet" = "暂无声音";
+"Describe a sound and press Generate." = "描述声音，然后点击生成。";
+"Describe the sound" = "描述声音";
+"What makes it, the material, the space — e.g. \"heavy wooden door creaking open in a stone hall\"." = "发出声音的物体、材质与空间环境 —— 例如“沉重的木门在石厅中吱呀推开”。";
+"Same seed + prompt + length reproduces the sound." = "相同的种子 + 提示词 + 时长可重现该声音。";
+"On: the model stays resident so the next sound is instant. Off (default): it's unloaded to free GPU memory." = "开启：模型保持常驻，下次生成即时响应。关闭（默认）：生成后卸载以释放 GPU 内存。";
+"This model needs about %d GB of RAM, but your Mac has %d GB total. It may run very slowly or fail. Continue?" = "此模型需要约 %d GB 内存，但你的 Mac 总计只有 %d GB。可能会运行很慢或失败。是否继续？";
+
+/* Image, LoRA, 3D, Prompt Rewrite */
+"Negative" = "负向";
+"Let the strength go below 0 for slider-style LoRAs; a negative value reverses the effect." = "允许滑块型 LoRA 的强度低于 0；负值会反转效果。";
+"Save as .ply, the format splat viewers open" = "保存为 .ply，即高斯泼溅查看器常用的格式";
+"Sizes this model ships with, and sizes that match the source image." = "此模型内置的尺寸，以及与原图比例匹配的尺寸。";
+"Some previously added references were not found on disk. Double-check the media identifiers in the prompt and adjust them if necessary." = "部分之前添加的参考文件在磁盘上未找到。请检查提示词中的媒体标识符并按需调整。";
+"Check the prompt and clip length, then Write." = "确认提示词和片段长度，然后点击“编写”。";
+"Write" = "编写";
+"Your chat model can't see images, so this was written without your picture and may get what's in it wrong. A vision chat model fixes that." = "当前对话模型无法查看图片，因此这段内容是在看不到你图片的情况下生成的，可能与画面不符。换用视觉对话模型即可解决。";
+"Your chat model can't see images, so this was written without your reference pictures and may describe them differently. A vision chat model fixes that." = "当前对话模型无法查看图片，因此这段内容是在看不到你参考图的情况下生成的，描述可能有所偏差。换用视觉对话模型即可解决。";
+
+/* Video, Storyboard & Time Estimates */
+"%@ (audio-to-video)" = "%@（音频生视频）";
+"%@ (%lld/%lld)" = "%@（%lld/%lld）";
+"%lld of %lld" = "第 %lld / %lld";
+"%@ shot %lld (%lld/%lld)" = "%@ 镜头 %lld（%lld/%lld）";
+"%lld of %lld shots · " = "%lld / %lld 个镜头 · ";
+"%@ left the run: %@" = "%@ 退出了本次运行：%@";
+"Some shots did not render." = "部分镜头未能渲染。";
+"Couldn't read one of the reference files." = "无法读取其中一个参考文件。";
+"Draw last frames" = "绘制尾帧";
+"Drawing last frames…" = "正在绘制尾帧…";
+"%@ isn't downloaded. Open the Image window to get it, or add the pictures yourself." = "尚未下载 %@。请打开图像窗口下载，或自行添加图片。";
+"Give every shot a last frame and the shots render on all these machines at once; without them each shot waits for the one before." = "为每个镜头提供尾帧后，所有机器可同时并行渲染；若不提供，每个镜头需等待前一个完成。";
+"The Image model draws a picture for every shot that has none, each from the one before so the characters carry over. Replace any you don't like." = "图像模型会为尚未设置首帧的镜头生成图片，每张基于上一张延续角色特征。不满意的可以随时替换。";
+"Other machines sharing %@ on your network render shots here too." = "局域网中共享 %@ 的其他机器也会一起参与渲染这里的镜头。";
+"Renders shots for this storyboard. Click to leave it out." = "参与渲染此分镜的镜头。点击可将其排除。";
+"Renders shots for this storyboard; its speed is learned from its first shot. Click to leave it out." = "参与渲染此分镜的镜头；其速度会从首个镜头中学习。点击可将其排除。";
+"Will be rounded to %lld × %lld. With current settings, %@." = "将四舍五入为 %lld × %lld。按当前设置，%@。";
+"model samples in %lldpx steps" = "模型以 %lldpx 步进采样";
+"model will run in %@ mode and sample in %lldpx steps" = "模型将以 %@ 模式运行并以 %lldpx 步进采样";
+"%@ on this Mac; your cluster would not finish it sooner" = "在这台 Mac 上%@；集群不会更快完成";
+"%@ on %lld machines, %@ sooner than this Mac alone" = "预计%@（共 %lld 台机器，比单台 Mac 快 %@）";
+"about %lld sec" = "约 %lld 秒";
+"%lld sec" = "%lld 秒";
+"about %lld min" = "约 %lld 分钟";
+"%lld min" = "%lld 分钟";
+"about %lld h" = "约 %lld 小时";
+"%lld h" = "%lld 小时";
+"about %lld h %lld min" = "约 %lld 小时 %lld 分钟";
+"%lld h %lld min" = "%lld 小时 %lld 分钟";
+"estimated for %@" = "按 %@ 估算";
+"estimated" = "估算";
+"based on your last run" = "基于上次运行";
+"based on your last %lld runs" = "基于最近 %lld 次运行";
+"%@ left" = "还剩 %@";
+
+/* Quick Create / Templates */
+"Quick Create" = "快速创作";
+"Pick one, add a photo, and get a video, a picture or a song." = "选一个模板，添加照片，即可生成视频、图片或歌曲。";
+"Made by you" = "你的作品";
+"What you make shows up here." = "你创作的内容会显示在这里。";
+"Share…" = "分享…";
+"Share GIF…" = "分享 GIF…";
+"GIF…" = "GIF 动图…";
+"Open as template" = "作为模板打开";
+"Keep" = "保留";
+"This month" = "本月";
+"Make one" = "开始创作";
+"One at a time: the current one is still being made." = "每次只能制作一个：当前项目仍在生成中。";
+"Wait for the one being made now, or cancel it." = "请等待当前项目完成，或将其取消。";
+"Your cast" = "你的角色库";
+"The people and pets your videos, pictures and songs star. Their photos stay on this Mac." = "出演你视频、图片和歌曲的人物与宠物。他们的照片仅保存在这台 Mac 上。";
+"Change photo…" = "更换照片…";
+"They are a" = "角色类型";
+"What they look like (optional)" = "外貌描述（可选）";
+"This is me, or I have their permission" = "这是我本人，或已获得对方授权";
+"Where will you share it?" = "打算分享到哪里？";
+"Nobody" = "无";
+"Change the details" = "修改细节";
+"Write again" = "重新生成";
+"Advanced Editor" = "高级编辑器";
+"Open this in the full editor with every option" = "在包含全部选项的完整编辑器中打开";
+"Downloading…" = "正在下载…";
+"Captions need Nemotron Transcribe, which isn't on this Mac." = "生成字幕需要 Nemotron Transcribe 模型，当前 Mac 尚未安装。";
+"You can leave this page; it keeps going." = "你可以离开此页面，生成会在后台继续。";
+"Another take" = "再来一条";
+"Photos" = "照片";
+"Make the video" = "生成视频";
+"Make the picture" = "生成图片";
+"Make the song" = "生成歌曲";
+"Making %@…" = "正在生成%@…";
+"%@ · step %lld of %lld" = "%@ · 第 %lld / %lld 步";
+"%lld of %lld words · fits" = "%lld / %lld 词 · 长度合适";
+"%lld of %lld words · too long for %lld seconds" = "%lld / %lld 词 · 对 %lld 秒来说过长";
+"%lld s · %@ on this Mac" = "%lld 秒 · 在这台 Mac 上%@";
+"%@ on this Mac" = "在这台 Mac 上%@";
+"A few seconds on this Mac" = "在这台 Mac 上只需几秒";
+"%lld s song · a few seconds on this Mac" = "%lld 秒歌曲 · 在这台 Mac 上只需几秒";
+"%lld s · made on %@" = "%lld 秒 · 由 %@ 生成";
+"Made on %@" = "由 %@ 生成";
+"Made on %@, over your network" = "经由局域网在 %@ 上生成";
+"Needs a one-time %@ download" = "需要一次性下载 %@";
+"Needs a Mac with about %lld GB for its model" = "需要约 %lld GB 内存的 Mac 来运行模型";
+"Still needed: %@" = "还需：%@";
+"This Mac doesn't have the memory for this model (about %lld GB)." = "这台 Mac 内存不足以运行此模型（约需 %lld GB）。";
+"Couldn't add the captions." = "无法添加字幕。";
+"Couldn't add the meme text." = "无法添加配文。";
+"Couldn't read the video's soundtrack." = "无法读取视频音轨。";
+"The video has no soundtrack." = "该视频没有音轨。";
+"Couldn't make the GIF." = "无法生成 GIF。";
+"Couldn't read %@ as a photo." = "无法将 %@ 作为照片读取。";
+"Couldn't read the cover photo." = "无法读取封面照片。";
+"The song has no sound." = "该歌曲没有声音。";
+"Couldn't read the song." = "无法读取歌曲。";
+"No chat model answered, so these are starter lines. Edit them, or pick a chat model and write again." = "没有对话模型响应，因此提供了示例台词。你可以直接编辑，或选择一个对话模型后重新生成。";
+"No captions: no speech was heard in this video." = "无字幕：此视频中未检测到语音。";
