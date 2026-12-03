@@ -14,9 +14,10 @@ const slotHoldsForMemory = @import("admission/pending.zig").slotHoldsForMemory;
 const releasePromise = @import("admission/pending.zig").releasePromise;
 const AdmitCand = @import("admission/pending.zig").AdmitCand;
 const admitPendingTick = @import("admission/pending.zig").admitPendingTick;
-const slotExclusiveDecode = @import("batching/verdict.zig").slotExclusiveDecode;
+const slotSingleFlight = @import("batching/verdict.zig").slotSingleFlight;
 const BUDGET_REVISE_WINDOW_NS = @import("cache/budget.zig").BUDGET_REVISE_WINDOW_NS;
 const reviseHotCacheBudgets = @import("cache/budget.zig").reviseHotCacheBudgets;
+const reclaimSqueezedCache = @import("cache/budget.zig").reclaimSqueezedCache;
 const flushOwedDiskSlices = @import("cache/budget.zig").flushOwedDiskSlices;
 const noteIdle = @import("cache/budget.zig").noteIdle;
 const followMemoryPressure = @import("cache/budget.zig").followMemoryPressure;
@@ -133,6 +134,10 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
                 continue :prefill;
             }
             log.err("[scheduler] prefill failed for slot: {s}\n", .{@errorName(err)});
+            // The overflow 400 names both numbers: the prompt and the served context it ran past.
+            if (err == error.PromptPastServedContext) {
+                if (slot.model.config) |c| slot.refused_bill = .{ slot.full_prompt.len, @import("admission/context.zig").getEffectiveContextLength(c) };
+            }
             slot.markError(@errorName(err));
             return .errored;
         };
@@ -184,7 +189,8 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
         if (sch.pending.items.len == 0 and sch.decoding.items.len == 0) return if (ran) .ran else .idle;
 
         // Single-flight admission (the dsv4 class): a model with
-        // MODULE-OWNED decode state admits at most one live slot.
+        // MODULE-OWNED decode state admits at most one live slot; so does
+        // `--no-batched-decode`, for every slot.
         // Snapshot live exclusive-model slots (same liveness predicate
         // as the step-3 active list), let `admitPendingTick` decide,
         // and leave held slots in `pending` — their conn threads keep
@@ -196,7 +202,7 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
         var n_live: usize = 0;
         for (sch.decoding.items) |s| {
             if (s.cancelled.load(.acquire) or s.finished or s.error_code != null) continue;
-            if (!slotExclusiveDecode(s)) continue;
+            if (!slotSingleFlight(sch.no_batched_decode, s)) continue;
             if (n_live >= live_buf.len) break;
             live_buf[n_live] = .{ .model = @intFromPtr(s.model), .exclusive = true };
             n_live += 1;
@@ -204,7 +210,7 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
         var cand_buf: [32]AdmitCand = undefined;
         const n_cands = @min(sch.pending.items.len, cand_buf.len);
         for (sch.pending.items[0..n_cands], 0..) |s, i| {
-            cand_buf[i] = .{ .model = @intFromPtr(s.model), .exclusive = slotExclusiveDecode(s) };
+            cand_buf[i] = .{ .model = @intFromPtr(s.model), .exclusive = slotSingleFlight(sch.no_batched_decode, s) };
         }
         var admit_idx: [to_prefill.len]usize = undefined;
         var n_admit: usize = 0;
@@ -212,7 +218,7 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
             // A warm request is the only candidate while it lives: admitted alone, and nothing joins it, so the
             // others wait the moment it takes to end.
             if (std.mem.indexOfScalar(*Slot, sch.pending.items, warm)) |i| {
-                const alone = [_]AdmitCand{.{ .model = @intFromPtr(warm.model), .exclusive = slotExclusiveDecode(warm) }};
+                const alone = [_]AdmitCand{.{ .model = @intFromPtr(warm.model), .exclusive = slotSingleFlight(sch.no_batched_decode, warm) }};
                 n_admit = admitPendingTick(&alone, live_buf[0..n_live], &admit_idx);
                 admit_idx[0] = i;
             }
@@ -234,6 +240,7 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
         sch.n_prefilling = n_prefill;
     }
 
+    if (mode == .main) for (to_prefill[0..n_prefill]) |s| if (s.model.prefix_cache) |hc| reclaimSqueezedCache(sch, hc);
     if (sch.budget_revise_sw) |sw| {
         if (sw.read() > BUDGET_REVISE_WINDOW_NS) sch.budget_revise_sw = null;
         if (n_prefill > 0) reviseHotCacheBudgets(sch, true);

@@ -35,7 +35,12 @@ const build_options = @import("build_options");
 pub const panic = std.debug.simple_panic;
 // pub: Sushi's EXL3 module (src/sdk/quant/exl3/sushi) reaches mlx, log, io_util and env through its host root (`mlx_host`).
 pub const mlx = @import("mlx/ffi.zig");
+pub const mlx_state = @import("mlx/state.zig");
 pub const io_util = @import("sdk/util/io_util.zig");
+comptime {
+    // iOS has no units: every plugin compiled in, exporting the tables `plugins/registry.zig` takes by name under -Dunits.
+    _ = @import("plugins/registry_full.zig");
+}
 const model_mod = @import("sdk/config/model.zig");
 const transformer_mod = @import("engines/mlx/transformer.zig");
 const model_discovery = @import("host/registry/discovery.zig");
@@ -128,6 +133,7 @@ fn run(models_dir: []const u8, host: []const u8, port: u16, ctx_size: u32, max_r
     var old_cache_limit: usize = 0;
     _ = mlx.mlx_set_cache_limit(&old_cache_limit, 384 * 1024 * 1024);
     log.info("[ios] mlx cache limit: 384 MB (was {d} MB)\n", .{old_cache_limit / (1024 * 1024)});
+    mlx_state.applyMlxInt8Pin();
 
     // Discover models under the app's models root (empty/missing dir → none;
     // the app can still load by absolute path).

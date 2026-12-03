@@ -4,6 +4,7 @@
 //! saved blocks, not a plain residual, so the forward is the plugin's own loop (`layers.zig`), not a base's.
 
 const std = @import("std");
+const log = @import("../../sdk/util/log.zig");
 const abi = @import("../../abi/plugin.zig");
 const env = @import("../../env.zig");
 const sdk = @import("../../sdk/root.zig");
@@ -21,6 +22,7 @@ const media = @import("media.zig");
 const draft = @import("draft.zig");
 const dflash2 = @import("dflash2.zig");
 const kv = @import("../../sdk/bases/kv.zig");
+const lora_stack = @import("../../sdk/weights/lora.zig");
 const rounds = @import("../../sdk/spec/rounds.zig");
 const sdk_host = @import("../../sdk/host.zig");
 pub const config = @import("config.zig");
@@ -292,8 +294,13 @@ pub const Model = struct {
         var bank_partial: ops.Array = .{};
 
         const visits = cfg.visits();
+        const lc = cfg.loopcd;
         const spec: ?*Spec = if (batched) null else w.spec;
         var taps: [config.max_taps]ops.Array = undefined;
+        // LoopCD reference state captured at the end of pass `lc.ref_pass - 1`.
+        var ref_h: ops.Array = .{};
+        var ref_bank: ops.Array = .{};
+        var ref_blocks: ?ops.Array = null;
         for (0..visits) |v| {
             const at = cfg.visit(@intCast(v));
             if (cfg.core() > 0 and at.layer == cfg.core_start) {
@@ -333,7 +340,28 @@ pub const Model = struct {
             }
             if (old.ctx != loop_in.ctx) g.drop(old);
             try run.capture(g, @intCast(v), h);
-            try run.cadence(v, visits, h);
+            if (cfg.core() > 0 and lc.mode != .off and at.layer == cfg.core_end - 1) {
+                if (at.pass == lc.ref_pass - 1) {
+                    ref_h = try g.keep(h);
+                    if (lc.mode == .hidden) {
+                        if (n_blocks > loop_blocks + 1) ref_bank = try g.keep(try g.sliceAxis(blocks.?, 2, loop_blocks + 1, n_blocks));
+                    } else if (blocks) |bk| {
+                        ref_blocks = try g.keep(bk);
+                    }
+                }
+                if (lc.mode == .hidden and lc.omega > 0 and at.pass == cfg.passes - 1) {
+                    const old_h = h;
+                    h = try loopcdHidden(g, h, ref_h, lc.omega);
+                    if (old_h.ctx != loop_in.ctx) g.drop(old_h);
+                    if (ref_bank.ctx != null and n_blocks > loop_blocks + 1) {
+                        const prefix = try g.sliceAxis(blocks.?, 2, 0, loop_blocks + 1);
+                        const cur_bank = try g.sliceAxis(blocks.?, 2, loop_blocks + 1, n_blocks);
+                        const guided_bank = try layers.passOutput(g, &w.body, try loopcdExtrapolateF32(g, cur_bank, ref_bank, lc.omega));
+                        blocks = try g.concat(&.{ prefix, guided_bank }, 2);
+                    }
+                }
+            }
+            try run.cadence(v, cfg.cacheEntries(), h);
         }
         const stepped: ?ops.Array = try kernels.finalStream(g, &w.body, h, blocks, w.final_norm);
         var final = stepped orelse try g.astype(try g.rmsNorm(try layers.finalInput(g, &w.body, h, blocks), w.final_norm, cfg.rms_norm_eps), ops.dtype(h));
@@ -350,9 +378,87 @@ pub const Model = struct {
             } else try sp.push(g, run.positions[0] + @as(u64, @intCast(from)), parts[0 .. sp.visits.len + 1]);
         }
         if (batched) final = try g.reshape(final, &.{ run.slots, 1, -1 });
-        return run.finish(g, &c, final, layers.Head, &w.head);
+        var res = try run.finish(g, &c, final, layers.Head, &w.head);
+        if (cfg.usesRefCoda()) {
+            // LoopCD-Logits / Adaptive: advance the reference branch's own coda caches so prefill and decode stay exact.
+            var rh = ref_h;
+            var rblocks = ref_blocks;
+            const coda_n = cfg.coda();
+            for (0..coda_n) |ci| {
+                const v_ref: usize = visits + ci;
+                const layer_idx = cfg.core_end + @as(u32, @intCast(ci));
+                var lg = g.scope();
+                defer lg.deinit();
+                c.g = &lg;
+                c.layer = @intCast(v_ref);
+                const L = &w.body.layers[layer_idx];
+                const open: ?*kernels.Open = if (spec) |sp| (if (sp.opens) |o| &o[v_ref] else null) else null;
+                const stepped_ref: ?layers.Post = try kernels.visit(&c, L, &w.body, rh, rblocks, null, open);
+                if (stepped_ref == null and (open != null or batched)) return error.Inkling2KernelVisit;
+                const post = stepped_ref orelse try layers.layerForward(L, &w.body, &c, rh, rblocks, null);
+                c.g = g;
+                const old_r = rh;
+                rh = try g.keep(post.h);
+                if (post.blocks) |stack| rblocks = try g.keep(stack);
+                g.drop(old_r);
+                try run.cadence(v_ref, cfg.cacheEntries(), rh);
+            }
+            if (run.logits != .none) {
+                const stepped_rf: ?ops.Array = try kernels.finalStream(g, &w.body, rh, rblocks, w.final_norm);
+                var ref_final = stepped_rf orelse try g.astype(try g.rmsNorm(try layers.finalInput(g, &w.body, rh, rblocks), w.final_norm, cfg.rms_norm_eps), ops.dtype(rh));
+                if (batched) ref_final = try g.reshape(ref_final, &.{ run.slots, 1, -1 });
+                const rsh = ops.shape(ref_final);
+                const ref_in = if (run.logits == .last_row and rsh[1] > 1)
+                    try g.sliceAxis(ref_final, 1, rsh[1] - 1, rsh[1])
+                else
+                    ref_final;
+                const z_ref_3d = try layers.Head.forward(&w.head, &c, ref_in);
+                const zsh = ops.shape(z_ref_3d);
+                const z_ref = try g.reshape(z_ref_3d, &.{ zsh[0] * zsh[1], zsh[2] });
+                res.logits = try loopcdLogits(g, res.logits, z_ref, lc.mode, lc.omega);
+            }
+        }
+        return res;
     }
 };
+
+/// `strong + omega * (strong - weak)` in f32.
+fn loopcdExtrapolateF32(g: *ops.Graph, strong: ops.Array, weak: ops.Array, omega: f32) !ops.Array {
+    const s = try g.astype(strong, .float32);
+    const wk = try g.astype(weak, .float32);
+    return g.add(s, try g.mulScalar(try g.sub(s, wk), omega));
+}
+
+/// LoopCD-Hidden (Eq. 2): extrapolates in f32 and casts back to `strong`'s dtype.
+fn loopcdHidden(g: *ops.Graph, strong: ops.Array, weak: ops.Array, omega: f32) !ops.Array {
+    return g.astype(try loopcdExtrapolateF32(g, strong, weak, omega), ops.dtype(strong));
+}
+
+/// LoopCD-Logits (Eq. 3) with fixed strength or adaptive top-2 probability margin gating (Eq. 4):
+///   fixed:    z' = z_R + omega * (z_R - z_b)
+///   adaptive: p_R = softmax(z_R), omega = omega_max * (1 - (p_(1) - p_(2))), z' = z_R + omega * (z_R - z_b)
+pub fn loopcdLogits(g: *ops.Graph, z_strong: ops.Array, z_weak: ops.Array, mode: config.LoopCd.Mode, omega: f32) !ops.Array {
+    const zs = try g.astype(z_strong, .float32);
+    if (omega == 0) return zs;
+    const zw = try g.astype(z_weak, .float32);
+    const diff = try g.sub(zs, zw);
+    const w_eff = switch (mode) {
+        .logits => try g.scalar(omega, .float32),
+        .adaptive => blk: {
+            if (ops.shape(zs)[1] < 2) return zs;
+            const probs = try g.softmax(zs, -1, true);
+            const top2 = try g.call(mlx.mlx_topk_axis, .{ probs, @as(c_int, 2), @as(c_int, -1) });
+            const t0 = try g.sliceAxis(top2, 1, 0, 1);
+            const t1 = try g.sliceAxis(top2, 1, 1, 2);
+            // topk returns the 2 largest probabilities in unspecified order; |t0 - t1| = p_(1) - p_(2).
+            const margin = try g.abs(try g.sub(t0, t1));
+            const unc = try g.maximum(try g.sub(try g.scalar(1.0, .float32), margin), try g.scalar(0.0, .float32));
+            break :blk try g.mulScalar(unc, omega);
+        },
+        else => return zs,
+    };
+    return g.add(zs, try g.mul(w_eff, diff));
+}
 
 pub const table = abi.ModelTable{
     .name = abi.Str.of(plugin.name),
@@ -703,7 +809,7 @@ fn openGroup(m: *Loaded, fs: []const abi.Forward) !*Opened {
         }
     }
     const sp = w.spec.?;
-    o.opens = try gpa.alloc(kernels.Open, cfg.visits());
+    o.opens = try gpa.alloc(kernels.Open, cfg.cacheEntries());
     @memset(o.opens, .{ .g = g });
     sp.opens = o.opens;
     defer sp.opens = null;
@@ -1050,7 +1156,7 @@ fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut)
         sp.context = contexts[i];
     }
 
-    const opens = try gpa.alloc(kernels.Open, cfg.visits());
+    const opens = try gpa.alloc(kernels.Open, cfg.cacheEntries());
     defer gpa.free(opens);
     @memset(opens, .{ .g = &g });
     sp.opens = opens;
@@ -1257,7 +1363,7 @@ fn stepGroup(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) !abi.V
         sp.context = contexts[i];
     }
 
-    const opens = try gpa.alloc(kernels.Open, cfg.visits());
+    const opens = try gpa.alloc(kernels.Open, cfg.cacheEntries());
     defer gpa.free(opens);
     const tctx: kernels.TreeCtx = .{ .parent = tree.parent, .meta = tree.tmeta };
     for (opens) |*o| o.* = .{ .g = &g, .tree = tctx };
@@ -1371,6 +1477,9 @@ pub const Loaded = struct {
     tap_visits: [config.max_taps]u32 = @splat(0),
     /// The host's command-buffer split, moved per forward (`BufferSplit`).
     split: BufferSplit = .{},
+    /// The launch's PEFT adapters (`--lora` folded into the dense attention weights at load,
+    /// `--lora-module` aliases applied per request through `Forward.adapter_id`).
+    lora: layers.LoraSet = .{},
     /// The host table captured at load, bound into `kernels` for cached GPU launches.
     host: ?*const anyopaque = null,
 
@@ -1387,6 +1496,7 @@ pub const Loaded = struct {
         if (m.drafter) |d| d.deinit();
         if (m.drafter2) |d| d.deinit();
         m.spec.deinit();
+        m.lora.deinit();
         m.owned.release();
         gpa.free(m.layers);
         m.base.shared.deinit();
@@ -1404,6 +1514,15 @@ fn unload(mp: *anyopaque) callconv(.c) void {
 fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const m: *Loaded = @ptrCast(@alignCast(mp));
     kernels.setHost(m.host);
+    // The request's adapter (`--lora-module` alias, the engine stamps `Forward.adapter_id`): its
+    // 1-based position on the layers' refs (0 = none), read once here. An unknown id refuses — it
+    // can only mean a launch that changed under a live request.
+    if (f.size >= @offsetOf(abi.Forward, "adapter_id") + @sizeOf(u64) and f.adapter_id != 0) {
+        const found: ?u8 = for (m.lora.runtime, 0..) |*rt, i| {
+            if (rt.id == f.adapter_id) break @intCast(i + 1);
+        } else null;
+        m.base.weights.body.lora_idx = found orelse return .{ .code = .failed, .why = abi.Str.of("Inkling2LoraUnknownAdapter") };
+    } else m.base.weights.body.lora_idx = 0;
     if (f.slots.len == 1) {
         const slot = f.slots.slice()[0];
         const from: u32 = if (f.size >= @offsetOf(abi.Forward, "adopt_len") + @sizeOf(u64)) f.adopt_slot else 0;
@@ -1431,6 +1550,8 @@ const At = struct {
     /// oMLX's oQ layout: mlx-lm's tensors under `oqLeaf`'s names, the projections off one input stored joined along
     /// their rows, a looped layer's gates and message queries stacked under the layer.
     oq: bool = false,
+    /// The launch's single `--lora` adapter, folded into the dense attention weights before the joins.
+    fold: ?*const lora_stack.LoadedAdapter = null,
 
     fn name(a: At, buf: []u8, comptime leaf: []const u8, comptime rel: []const u8) ![]const u8 {
         if (a.release) return if (a.layer) |i| a.r.name(buf, "layers.{d}." ++ rel, .{i}) else a.r.name(buf, rel, .{});
@@ -1589,7 +1710,7 @@ const At = struct {
     /// the parts alone, so a reader never slices the pad.
     fn joinQuant(a: At, parts: []const *Linear) !b.linear.Joined {
         const q0 = parts[0].*;
-        for (parts) |p| if (p.s.ctx == null or p.bits != q0.bits or p.group_size != q0.group_size or p.mode != q0.mode or (p.b.ctx == null) != (q0.b.ctx == null) or ops.dtype(p.w) != ops.dtype(q0.w) or ops.dtype(p.s) != ops.dtype(q0.s)) {
+        for (parts) |p| if (p.s.ctx == null or p.mode == .gguf or p.bits != q0.bits or p.group_size != q0.group_size or p.mode != q0.mode or (p.b.ctx == null) != (q0.b.ctx == null) or ops.dtype(p.w) != ops.dtype(q0.w) or ops.dtype(p.s) != ops.dtype(q0.s)) {
             return loader.join(a.o, parts, a.r.s);
         };
         var g = ops.Graph.init(gpa, a.r.s);
@@ -1633,7 +1754,7 @@ const At = struct {
     /// `kv_rows` is already a multiple of 64.
     fn joinQuant6(a: At, parts: [6]*Linear) !?struct { qkv: layers.Joined6, kv: b.linear.Joined, q: b.linear.Joined } {
         const q0 = parts[0].*;
-        for (parts) |p| if (p.s.ctx == null or p.bits != q0.bits or p.group_size != q0.group_size or p.mode != q0.mode or (p.b.ctx == null) != (q0.b.ctx == null) or ops.dtype(p.w) != ops.dtype(q0.w) or ops.dtype(p.s) != ops.dtype(q0.s)) {
+        for (parts) |p| if (p.s.ctx == null or p.mode == .gguf or p.bits != q0.bits or p.group_size != q0.group_size or p.mode != q0.mode or (p.b.ctx == null) != (q0.b.ctx == null) or ops.dtype(p.w) != ops.dtype(q0.w) or ops.dtype(p.s) != ops.dtype(q0.s)) {
             return null;
         };
         const kv_rows = ops.shape(parts[0].w)[0] + ops.shape(parts[1].w)[0];
@@ -1721,6 +1842,12 @@ const At = struct {
                 scale.* = try a.keep(&g, try g.mulScalar(global, 1.0 / nvfp4_global_unit));
             }
         } else {
+            // A GGUF bank's per-expert multiplier on its output, whatever its layout (sdk/quant/gguf/arch/inkling2.zig).
+            const es = try a.r.share(try a.name(&buf, leaf ++ ".expert_scale", ""));
+            if (es.ctx != null) {
+                defer _ = mlx.mlx_array_free(es);
+                scale.* = try a.owned32(es, null, 1.0);
+            }
             scales = try a.r.share(try a.name(&buf, leaf ++ ".scales", ""));
             if (scales.ctx == null or mlx.mlx_array_dtype(scales) != .uint8) {
                 _ = mlx.mlx_array_free(scales);
@@ -1833,6 +1960,63 @@ fn oqLeaf(comptime leaf: []const u8) []const u8 {
     return leaf;
 }
 
+/// The launch's PEFT adapters for this model dir (`sdk/weights/lora.zig` `launchFor`): the single
+/// `--lora` loads for the fold (`At.fold`, dense attention weights only), the `--lora-module` aliases
+/// load for per-request refs. Every load is strict: an unmapped or half-served adapter refuses the load.
+fn loadLaunchAdapters(m: *Loaded, model_dir: []const u8) !void {
+    const lv = lora_stack.launchFor(model_dir);
+    if (!lv.any()) return;
+    m.lora = .{ .allocator = gpa };
+    const io = std.Io.Threaded.global_single_threaded.io();
+    if (lv.single) |s| {
+        m.lora.folded = try loadAdapter(io, s.path, s.scale);
+    }
+    if (lv.modules.len > 0) {
+        var mods: []layers.LoraSet.Runtime = &.{};
+        errdefer {
+            for (mods) |*rt| {
+                gpa.free(rt.adapter.name);
+                rt.adapter.file.deinit();
+            }
+            if (mods.len > 0) gpa.free(mods);
+        }
+        mods = try gpa.alloc(layers.LoraSet.Runtime, lv.modules.len);
+        for (lv.modules, 0..) |mod, i| {
+            mods[i] = .{
+                .id = if (mod.id != 0) mod.id else lora_stack.serverAdapterId(mod.alias),
+                .adapter = try loadAdapter(io, mod.path, mod.scale),
+            };
+        }
+        m.lora.runtime = mods;
+    }
+    // Identity for `/props` and `/v1/models` (name + digest, never a path); the names stay for the
+    // process's life, bounded by `MAX_LORAS`.
+    var metas = try gpa.alloc(lora_stack.AdapterMeta, 1 + m.lora.runtime.len);
+    var n: usize = 0;
+    if (m.lora.folded) |*f| {
+        metas[n] = .{ .alias = "", .name = gpa.dupe(u8, f.name) catch f.name, .scale = f.scale, .folded = true, .digest = f.digest };
+        n += 1;
+    }
+    for (m.lora.runtime, lv.modules[0..m.lora.runtime.len]) |*rt, mod| {
+        metas[n] = .{ .alias = mod.alias, .name = gpa.dupe(u8, rt.adapter.name) catch rt.adapter.name, .scale = rt.adapter.scale, .folded = false, .digest = rt.adapter.digest };
+        n += 1;
+    }
+    lora_stack.publishProps(model_dir, metas[0..n]);
+}
+
+fn loadAdapter(io: std.Io, path: []const u8, scale: ?f32) !lora_stack.LoadedAdapter {
+    var ad = try lora_stack.loadPeft(io, gpa, path, .inkling2, scale, true);
+    errdefer {
+        gpa.free(ad.name);
+        ad.file.deinit();
+    }
+    for (ad.file.entries) |*e| {
+        try ops.eval(e.at);
+        try ops.eval(e.bt);
+    }
+    return ad;
+}
+
 fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     const c = config.of(ctx.parsed);
     // Each layout by its embedding's name: mlx-lm's, the release's, oMLX's oQ.
@@ -1856,8 +2040,13 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     errdefer gpa.destroy(m);
     m.* = .{ .base = .{ .weights = undefined, .shared = bases.Shared.init(c.rms_norm_eps, c.rms_norm_eps), .a = gpa, .s = r.s, .placeholders = ctx.parsed.placeholder_ids } };
     errdefer m.release();
+    try loadLaunchAdapters(m, ctx.model_dir.slice());
+    var fold: ?*const lora_stack.LoadedAdapter = null;
+    if (m.lora.folded) |*f| fold = f;
     m.layers = try gpa.alloc(layers.Layer, c.num_hidden_layers);
-    for (m.layers, 0..) |*L, i| L.* = try loadLayer(.{ .r = &r, .o = &m.owned, .layer = @intCast(i), .release = release, .oq = oq }, c, @intCast(i));
+    for (m.layers, 0..) |*L, i| L.* = try loadLayer(.{ .r = &r, .o = &m.owned, .layer = @intCast(i), .release = release, .oq = oq, .fold = fold }, c, @intCast(i));
+    for (m.layers, 0..) |*L, li| for (m.lora.runtime, 0..) |*rt, pos|
+        layers.installRefs(&L.lora, &rt.adapter, @intCast(li), pos);
 
     const at: At = .{ .r = &r, .o = &m.owned, .release = release, .oq = oq };
     const hidden: c_int = @intCast(c.hidden_size);
@@ -1906,7 +2095,10 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
         },
     };
     if (c.vision) |v| m.tower = try vision.Tower.load(ctx, v, c.block_json);
-    const drafts_on = draftsOn(device.deviceGeneration().gen, config.fusedOn());
+    // An adapter's trunk and the drafter's head drift apart, and a half-agreeing block wastes more
+    // rounds than it saves: no adapter launch drafts.
+    const drafts_on = draftsOn(device.deviceGeneration().gen, config.fusedOn()) and !m.lora.any();
+    if (m.lora.any()) log.info("[inkling2] lora: {d} adapter(s) loaded, speculative drafting off\n", .{m.lora.runtime.len + @as(usize, if (m.lora.folded != null) 1 else 0)});
     if (drafts_on and c.dflash2 != null) {
         const dc = c.dflash2.?;
         var dir: [std.fs.max_path_bytes]u8 = undefined;
@@ -1930,11 +2122,17 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
         if (dc.fullBytesPerToken() > 0) m.spec.full = d;
         m.base.weights.spec = &m.spec;
     };
-    // The parse's quant block is freed with it; the forward reads none of it.
+    // The parse's quant block and cache namespace are freed with it; the forward reads none of them.
     m.base.weights.body.cfg.block_json = "{}";
+    m.base.weights.body.cfg.cache_ns = "";
     m.split = BufferSplit.of(ctx.host);
     m.host = ctx.host;
     kernels.setHost(ctx.host);
+    if (c.loopcd.mode != .off) {
+        log.info("[inkling2] loopcd: mode={s} omega={d:.3} ref_pass={d} passes={d} (visits={d} caches={d})\n", .{
+            @tagName(c.loopcd.mode), c.loopcd.omega, c.loopcd.ref_pass, c.passes, c.visits(), c.cacheEntries(),
+        });
+    }
 
     return m;
 }
@@ -2010,6 +2208,15 @@ fn loadLayer(at: At, c: *const config.Config, i: u32) !layers.Layer {
         } else try at.cutRows("self_attn.in_proj", hidden, &.{ q, kvw, kvw, r, q, heads }, &.{ &lins[0], &lins[4], &lins[5], &lins[2], &lins[1], &lins[3] });
     } else inline for (&lins, .{ "q_proj", "gate_proj", "r_proj", "sink_proj", "k_proj", "v_proj" }, .{ "wq_du", "gate_attn", "wr_du", "attn_sink_proj", "wk_dv", "wv_dv" }) |*l, leaf, rel|
         l.* = try at.projRaw("self_attn." ++ leaf, "attn." ++ rel, hidden);
+    // The launch's single adapter folds into every dense attention projection it targets: the delta is
+    // in the weight before the joins are built, so the fused GEMM serves it at zero runtime cost. A
+    // quantized target cannot fold — that adapter must come through `--lora-module` (runtime refs).
+    if (at.fold) |ad| for (&lins, [_]layers.SlotId{ .q, .gate, .r, .sink, .k, .v }) |*l, slot| {
+        const ref = layers.slotRef(ad, i, slot) orelse continue;
+        if (l.s.ctx != null) return error.Inkling2LoraQuantizedTarget;
+        const folded = try lora_stack.foldDense(l.w, ref, .out_in, at.r.s);
+        at.o.replaceW(l, folded); // replaceW takes the handle: Owned holds it from here
+    };
     // Projections off one input join into one matmul; a sliding layer's k and v read the q input too.
     const quantized = lins[0].s.ctx != null;
     var join_q: b.linear.Joined = .{};
@@ -2068,6 +2275,13 @@ fn loadLayer(at: At, c: *const config.Config, i: u32) !layers.Layer {
     };
     L.gate_up = try at.bank("mlp.experts.gate_up_proj", "mlp.experts.w13", hidden, &L.gate_up_scale);
     L.down = try at.bank("mlp.experts.down_proj", "mlp.experts.w2", c.moe_intermediate_size, &L.down_scale);
+    if (at.fold) |ad| {
+        if (layers.slotRef(ad, i, .o)) |ref| {
+            if (L.o.s.ctx != null) return error.Inkling2LoraQuantizedTarget;
+            const folded = try lora_stack.foldDense(L.o.w, ref, .out_in, at.r.s);
+            at.o.replaceW(&L.o, folded); // replaceW takes the handle: Owned holds it from here
+        }
+    }
     if (i >= c.core_start and i < c.core_end) {
         L.gates = try at.gates();
         L.message_query = try at.messageQuery(@intCast(c.core()), @intCast(hidden), @intCast(i - c.core_start));
@@ -2329,4 +2543,70 @@ test "inkling2 draft: bundledGroupRows stays within packed_rows and adapts to ac
         try std.testing.expect(n * @as(usize, high) <= @as(usize, @intCast(kernels.packed_rows)));
     }
     try std.testing.expect(bundledGroupRows(2, 8, 0.65) >= 5);
+}
+
+// Bar: LoopCD-Logits fixed (Eq. 3) and adaptive margin gating (Eq. 4) match their closed-form f64 formulas
+// across tied, dominant, and intermediate probability rows, and omega = 0 leaves z_R unchanged.
+test "inkling2 loopcd: fixed and adaptive logit guidance formulas" {
+    const a = std.testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+    // Row 0: exact top-2 tie (margin = 0 -> w = omega_max).
+    // Row 1: dominant token (margin ~ 1 -> w ~ 0).
+    // Row 2: intermediate margin.
+    const zs_data = [_]f32{
+        2.0,  2.0, -5.0, -5.0,
+        20.0, 0.0, -1.0, -2.0,
+        1.5,  1.0, 0.0,  -1.0,
+    };
+    const zw_data = [_]f32{
+        0.5, 1.0, 0.0,  -1.0,
+        1.0, 2.0, 0.0,  0.0,
+        0.2, 1.4, -0.5, 0.1,
+    };
+    const zs = try g.fromSlice(f32, &zs_data, &.{ 3, 4 });
+    const zw = try g.fromSlice(f32, &zw_data, &.{ 3, 4 });
+
+    // Fixed omega = 0.5
+    const fixed = try loopcdLogits(&g, zs, zw, .logits, 0.5);
+    try ops.eval(fixed);
+    const fd = mlx.mlx_array_data_float32(fixed).?;
+    for (0..12) |i| try std.testing.expectApproxEqAbs(zs_data[i] + 0.5 * (zs_data[i] - zw_data[i]), fd[i], 1e-5);
+
+    // Zero omega -> exact identity
+    const zero = try loopcdLogits(&g, zs, zw, .adaptive, 0.0);
+    try ops.eval(zero);
+    const zd = mlx.mlx_array_data_float32(zero).?;
+    for (0..12) |i| try std.testing.expectEqual(zs_data[i], zd[i]);
+
+    // Adaptive omega_max = 0.8
+    const adapt = try loopcdLogits(&g, zs, zw, .adaptive, 0.8);
+    try ops.eval(adapt);
+    const ad = mlx.mlx_array_data_float32(adapt).?;
+    for (0..3) |r| {
+        const row_s = zs_data[r * 4 ..][0..4];
+        const row_w = zw_data[r * 4 ..][0..4];
+        var mx: f64 = -std.math.inf(f64);
+        for (row_s) |v| mx = @max(mx, @as(f64, v));
+        var se: f64 = 0;
+        for (row_s) |v| se += @exp(@as(f64, v) - mx);
+        var p1: f64 = 0;
+        var p2: f64 = 0;
+        for (row_s) |v| {
+            const p = @exp(@as(f64, v) - mx) / se;
+            if (p > p1) {
+                p2 = p1;
+                p1 = p;
+            } else if (p > p2) {
+                p2 = p;
+            }
+        }
+        const we = 0.8 * @max(0.0, 1.0 - (p1 - p2));
+        for (0..4) |j| {
+            const want: f32 = @floatCast(@as(f64, row_s[j]) + we * (@as(f64, row_s[j]) - @as(f64, row_w[j])));
+            try std.testing.expectApproxEqAbs(want, ad[r * 4 + j], 1e-5);
+        }
+    }
 }

@@ -18,6 +18,7 @@ const lmHeadMxfp8On = @import("../../../sdk/quant/mxfp8.zig").lmHeadMxfp8On;
 const quantizeHeadMxfp8 = @import("../../../sdk/quant/mxfp8.zig").quantizeHeadMxfp8;
 const floatDtypeTable = @import("../load/weights.zig").floatDtypeTable;
 const plugin_config = @import("config.zig");
+const owner = @import("../../../host/registry/served_context.zig");
 const Resident = @import("../../../sdk/weights/resident.zig").Resident;
 const mtp_nax_profile = @import("../spec/mtp_nax_profile.zig");
 const firstRowExactMiss = @import("../../../sdk/quant/ternary.zig").firstRowExactMiss;
@@ -43,6 +44,7 @@ const outside_model = @import("../../../sdk/quant/outside_model.zig");
 const group = @import("../ssm/group.zig");
 const entry_mod = @import("../ssm/entry.zig");
 const rounds = @import("../../../sdk/spec/rounds.zig");
+const lora_stack = @import("../../../sdk/weights/lora.zig");
 
 const Transformer = transformer_mod.Transformer;
 const ModelConfig = model.ModelConfig;
@@ -146,7 +148,7 @@ pub fn loadSettings(buf: []u8, config: *const ModelConfig) []const u8 {
             .rows => |n| w.print("\"stream_experts\":{d}", .{n}) catch unreachable,
         }
     }
-    const ctx = @import("../../../host/http/server.zig").manualContext(config);
+    const ctx = @import("../admission/context.zig").manualServed(config);
     if (ctx > 0) w.print("{s}\"ctx_size\":{d}", .{ if (w.end > 1) "," else "", ctx }) catch unreachable;
     if (config.caps().owns_decode_state and config.caps().streamed_weights) {
         const kv = @import("../../../host/http/server.zig").configuredKvQuantFor(config);
@@ -154,6 +156,20 @@ pub fn loadSettings(buf: []u8, config: *const ModelConfig) []const u8 {
     }
     w.writeByte('}') catch unreachable;
     return w.buffered();
+}
+
+/// The record once a plugin's load returned: its grant when it declares `Caps.served_context`, else the context it
+/// was asked for, as before the grant existed. `unreported` = a streamed bank that said nothing: the host warns.
+fn confirmGrant(r: owner.ServedContext, caps: abi.Caps, grant: abi.ContextGrant) struct { record: owner.ServedContext, unreported: bool } {
+    if (!caps.served_context) return .{ .record = owner.confirm(r, 0, ""), .unreported = caps.streamed_weights };
+    return .{ .record = owner.confirm(r, std.math.cast(u32, grant.granted) orelse std.math.maxInt(u32), grant.why.slice()), .unreported = false };
+}
+
+/// What `LoadCtx` asks the plugin to serve: the record's number and how (`served_context.askOf`); auto with no bound
+/// for a config no owner decided.
+fn servedAsk(config: *const ModelConfig) struct { tokens: u64, ask: abi.ContextAsk } {
+    const r = config.served orelse return .{ .tokens = 0, .ask = .auto };
+    return .{ .tokens = r.tokens, .ask = @fromBackingInt(@intCast(@backingInt(owner.askOf(r)))) };
 }
 
 /// The lossy `lm_head_mxfp8` setting: an untied bf16 head (`<prefix>.lm_head.weight`, else a root `lm_head.weight`)
@@ -183,15 +199,13 @@ fn quantizeHead(w: *model.Weights, b: *const plugin_config.Binding, config: *con
 
 /// A streamed bank shares the ceiling with one prompt at 16K + 1K and the wired margin.
 fn streamRoom(config: *const ModelConfig) u64 {
-    return streamRoomAt(config, @import("../../../host/registry/memory_ceiling.zig").staticGpuMemoryCeiling(),
-        @import("../../../host/http/server.zig").serverState().wired_limit_margin_bytes);
+    return streamRoomAt(config, @import("../../../host/registry/memory_ceiling.zig").staticGpuMemoryCeiling(), @import("../../../host/http/server.zig").serverState().wired_limit_margin_bytes);
 }
 
 /// The decode phase's room (`LoadCtx.stream_room_decode`): a built-in GLM's or Ling's decode bill in place of its prompt
 /// bill; 0 for every other model, whose decode room stays its prompt room (`LoadCtx.decodeRoom`).
 fn streamRoomDecode(config: *const ModelConfig) u64 {
-    return streamRoomDecodeAt(config, @import("../../../host/registry/memory_ceiling.zig").staticGpuMemoryCeiling(),
-        @import("../../../host/http/server.zig").serverState().wired_limit_margin_bytes);
+    return streamRoomDecodeAt(config, @import("../../../host/registry/memory_ceiling.zig").staticGpuMemoryCeiling(), @import("../../../host/http/server.zig").serverState().wired_limit_margin_bytes);
 }
 
 fn streamRoomDecodeAt(config: *const ModelConfig, ceiling: u64, margin: u64) u64 {
@@ -298,6 +312,24 @@ fn streamRoomAt(config: *const ModelConfig, ceiling: u64, margin: u64) u64 {
     // The MTP bind's coarse head is built after the bank opens: the room leaves it.
     const coarse = @import("../runtime/preflight.zig").mtpCoarseBytes(config, false);
     return ceiling -| need -| coarse -| margin;
+}
+
+test "driver: a streamed plugin that reports no context serves the one it was asked for, and is warned; one that reports serves its grant" {
+    const testing = std.testing;
+    const asked = owner.decide(.{ .model_max = 1_048_576, .launch_ctx = 262_144, .runtime_limit = null, .runtime = .mlx_bank, .key = 1 });
+    try testing.expectEqual(owner.State.at_load, asked.state);
+    // A plugin built before the grant: no cap, and its shorter LoadCtx leaves the grant unwritten.
+    const old = confirmGrant(asked, .{ .streamed_weights = true }, .{});
+    try testing.expect(old.unreported);
+    try testing.expectEqual(owner.State.decided, old.record.state);
+    try testing.expectEqual(@as(u32, 262_144), old.record.tokens);
+    // A resident plugin has no context of its own to report: no warning.
+    try testing.expect(!confirmGrant(asked, .{}, .{}).unreported);
+    // A plugin that reports: its grant is the context.
+    const new = confirmGrant(asked, .{ .streamed_weights = true, .served_context = true }, .{ .granted = 131_072, .why = .of("bank rung") });
+    try testing.expect(!new.unreported);
+    try testing.expectEqual(@as(u32, 131_072), new.record.tokens);
+    try testing.expectEqual(owner.Source.launch_flag_clamped, new.record.source);
 }
 
 test "driver: streamed plugin room follows its own bill and preserves the margin" {
@@ -885,11 +917,11 @@ const FlagProbe = struct {
     }
     /// The unnamed value 2.
     fn unnamed2(_: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
-        out.* = .{ .flags = .{ .decode_room = @enumFromInt(2) } };
+        out.* = .{ .flags = .{ .decode_room = @fromBackingInt(@intCast(2)) } };
     }
     /// The unnamed value 3.
     fn unnamed(_: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
-        out.* = .{ .flags = .{ .decode_room = @enumFromInt(3) } };
+        out.* = .{ .flags = .{ .decode_room = @fromBackingInt(@intCast(3)) } };
     }
     fn olderTerms(_: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
         out.* = .{ .size = @offsetOf(abi.Bill, "flags") };
@@ -1067,6 +1099,8 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     const fit_key: ?[]u8 = if (b.parsed.caps.streamed_weights) @import("fit_key.zig").hostKey(a, io, fs.root, config, &dir) catch null else null;
     defer if (fit_key) |k| a.free(k);
     const grow = streamGrowAt(config, @import("../admission/context.zig").getEffectiveContextLength(config), growthStart(&dir, ceiling, fit_key));
+    const ask = servedAsk(config);
+    var grant: abi.ContextGrant = .{};
     const m = b.table.load(&.{
         .model_dir = abi.Str.of(model_dir),
         .dir = &dir,
@@ -1085,6 +1119,9 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
         .pair_remote = if (config.dist_dsv41) |p| .{ .first = @intCast(p.lo), .count = @intCast(p.hi - p.lo) } else .{},
         .tp_rank = if (config.dist_shard) |sh| sh.rank else 0,
         .tp_size = if (config.dist_shard) |sh| sh.size else 0,
+        .served_context = ask.tokens,
+        .served_ask = ask.ask,
+        .grant = &grant,
     }, &why) orelse {
         if (why.code == .too_large) {
             log.warn("[plugin] {s}: load refused: {s}\n", .{ b.table.name.slice(), why.why.slice() });
@@ -1094,6 +1131,16 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
         return if (std.mem.eql(u8, why.why.slice(), "MissingWeight")) error.MissingWeight else error.PluginLoadFailed;
     };
     errdefer b.table.unload(m);
+    if (config.served) |r| {
+        // The context the load serves is the owner's to confirm, before anything is built on it.
+        const c = confirmGrant(r.*, b.parsed.caps, grant);
+        r.* = c.record;
+        if (c.unreported) log.warn("[plugin] {s}: it streams its weights but does not report the context it serves: serving the {d} tokens it was asked for. Update the plugin to report its served context (`Caps.served_context`, `LoadCtx.reportGrant`)\n", .{ b.table.name.slice(), r.tokens });
+        if (r.state == .unservable) {
+            owner.logDecided(b.table.name.slice(), r);
+            return error.ContextUnservable;
+        }
+    }
     var xfm = try moduleShell(a, config.*, s);
     errdefer xfm.deinit();
     xfm.cache.deinit();
@@ -1125,6 +1172,10 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
         const gather_only: Array = if (xfm.lm_head_w.ctx == xfm.emb_w.ctx) .{ .ctx = null } else xfm.emb_w;
         xfm.config.row_exact_covered = firstRowExactMiss(.of(&xfm.config), &res.weights, gather_only) == null;
     }
+    // An adapted model's delta matmuls pick their kernel by row count, so a verify row no longer reproduces serial
+    // decode bit for bit: no row-exact claim, and no lane tiling (`tileLaneWeights`) under projections that read the
+    // MLX layout.
+    if (b.parsed.caps.lora and lora_stack.launchFor(model_dir).any()) xfm.config.row_exact_covered = false;
     const bound = try a.create(Bound);
     bound.* = .{ .table = b.table, .model = m, .drafters = caps.dflash_capture and trunk, .trunk = trunk };
     bind(bound, &b.parsed);
@@ -1390,6 +1441,7 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
         .prefill = ctx.prefill,
         .adopt_slot = if (ctx.prefill) ctx.adopt_slot else 0,
         .adopt_len = if (ctx.prefill) ctx.adopt_len else 0,
+        .adapter_id = ctx.adapter_id,
     };
     if (ctx.prefill) ctx.adopt_slot = 0;
     var out: abi.ForwardOut = .{ .captured = &captured };
@@ -1399,7 +1451,8 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
     if (!v.isOk()) {
         freeOut(&out, captured[0..ids.len]);
         log.err("[plugin] {s}: forward failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
-        return error.PluginForwardFailed;
+        // A prompt past what the model serves is the request's to fix: the host answers it as the overflow 400.
+        return if (v.code == .too_large) error.PromptPastServedContext else error.PluginForwardFailed;
     }
     // A `.kv_step` slot advances it too, as the legacy layered forward did: MiMo's MTP rollback truncates from it.
     ctx.moe_seq_offset.* += rows;
@@ -1499,6 +1552,7 @@ pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) 
         .accept_cap = ask.cap,
         .suppress_mask = .{ .ctx = if (xfm.suppress_mask) |m| m.ctx else null },
         .ablation = try ablated.init(&.{ctx}),
+        .adapter_id = ctx.adapter_id,
         .stop_ids = .of(ask.stops),
         .draft_ids = .of(ask.copy),
         .round_ms = .of(ask.round_ms),
@@ -1600,6 +1654,7 @@ pub fn nativeVerify(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk)
         .accept_cap = ask.cap,
         .suppress_mask = .{ .ctx = if (xfm.suppress_mask) |m| m.ctx else null },
         .ablation = try ablated.init(&.{ctx}),
+        .adapter_id = ctx.adapter_id,
         .stop_ids = .of(ask.stops),
         .draft_ids = .of(ask.copy),
         .draft_temperature = if (ask.law) |l| l.temperature else 0,
@@ -1955,6 +2010,14 @@ pub fn auxFree(xfm: *const Transformer, snap: abi.Handle) void {
 /// `forwardBatchedDecode` / `forwardMoeBatchedDecode` for a served model: one row per slot at its own position, each
 /// slot's logits `[1, 1, vocab]` and, when `hidden_rows` is asked, its final-normed hidden `[1, 1, hidden]` (caller
 /// owns the slices and every array). The tick advances the slots' positions.
+/// A batched group serves ONE adapter: `batchVerdict` serializes any slot carrying one, so every row
+/// agrees and the first stands for the group. The assert is what makes that a contract, not a hope.
+fn batchAdapter(ctxs: []const *const ForwardCtx) u64 {
+    const a = ctxs[0].adapter_id;
+    for (ctxs) |c| std.debug.assert(c.adapter_id == a);
+    return a;
+}
+
 pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ctxs: []const *ForwardCtx, rope_offsets: []const u32, hidden_rows: ?*?[]Array) ![]Array {
     const n = next_tokens.len;
     if (n > MAX_BATCH_ROWS) return error.PluginForwardUnsupported;
@@ -1991,6 +2054,7 @@ pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ct
         .caches = .of(handles[0..n]),
         .cache_ops = &cache_ops.ops,
         .ablation = try ablated.init(ctxs),
+        .adapter_id = batchAdapter(ctxs),
     };
     var out: abi.ForwardOut = .{};
     intree.enterBatch(ctxs);
@@ -2062,6 +2126,7 @@ pub fn forwardBatchedVerify(xfm: *Transformer, b: *Bound, token_arr: Array, ctxs
         .caches = .of(handles[0..n]),
         .cache_ops = &cache_ops.ops,
         .ablation = try ablated.init(ctxs),
+        .adapter_id = batchAdapter(ctxs),
     };
     var out: abi.ForwardOut = .{};
     intree.enterBatch(ctxs);

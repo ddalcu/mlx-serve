@@ -366,8 +366,8 @@ pub extern "c" fn mlx_distributed_group_new() mlx_distributed_group;
 pub extern "c" fn mlx_distributed_is_available(bk: ?[*:0]const u8) bool;
 pub extern "c" fn mlx_distributed_init(res: *mlx_distributed_group, strict: bool, bk: ?[*:0]const u8) c_int;
 pub extern "c" fn mlx_distributed_group_free(group: mlx_distributed_group) c_int;
-pub extern "c" fn mlx_distributed_group_rank(group: mlx_distributed_group) c_int;
-pub extern "c" fn mlx_distributed_group_size(group: mlx_distributed_group) c_int;
+pub extern "c" fn mlx_distributed_group_get_rank(res: *c_int, group: mlx_distributed_group) c_int;
+pub extern "c" fn mlx_distributed_group_get_size(res: *c_int, group: mlx_distributed_group) c_int;
 pub extern "c" fn mlx_distributed_all_sum(res: *mlx_array, x: mlx_array, group: mlx_distributed_group, s: mlx_stream) c_int;
 pub extern "c" fn mlx_distributed_all_gather(res: *mlx_array, x: mlx_array, group: mlx_distributed_group, s: mlx_stream) c_int;
 pub extern "c" fn mlx_distributed_send(res: *mlx_array, x: mlx_array, dst: c_int, group: mlx_distributed_group, s: mlx_stream) c_int;
@@ -397,7 +397,8 @@ pub extern "c" fn mlx_closure_new_func_payload(
 pub extern "c" fn mlx_closure_free(cls: mlx_closure) c_int;
 pub extern "c" fn mlx_closure_apply(res: *mlx_vector_array, cls: mlx_closure, input: mlx_vector_array) c_int;
 pub extern "c" fn mlx_compile(res: *mlx_closure, fun: mlx_closure, shapeless: bool) c_int;
-pub extern "c" fn mlx_detail_compile_clear_cache() c_int;
+pub const mlx_compile_cache = extern struct { ctx: ?*anyopaque = null };
+pub extern "c" fn mlx_detail_compile_clear_cache(cache: mlx_compile_cache) c_int;
 
 // Map string -> array
 pub extern "c" fn mlx_map_string_to_array_new() mlx_map_string_to_array;
@@ -424,10 +425,10 @@ pub const mlx_io_vtable = extern struct {
     is_open: *const fn (?*anyopaque) callconv(.c) bool,
     good: *const fn (?*anyopaque) callconv(.c) bool,
     tell: *const fn (?*anyopaque) callconv(.c) usize,
-    seek: *const fn (?*anyopaque, i64, c_int) callconv(.c) void,
-    read: *const fn (?*anyopaque, [*]u8, usize) callconv(.c) void,
-    read_at_offset: *const fn (?*anyopaque, [*]u8, usize, usize) callconv(.c) void,
-    write: *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void,
+    seek: *const fn (?*anyopaque, i64, c_int) callconv(.c) c_int,
+    read: *const fn (?*anyopaque, [*]u8, usize) callconv(.c) usize,
+    read_at_offset: *const fn (?*anyopaque, [*]u8, usize, usize) callconv(.c) usize,
+    write: *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) usize,
     label: *const fn (?*anyopaque) callconv(.c) [*:0]const u8,
     free: *const fn (?*anyopaque) callconv(.c) void,
 };
@@ -498,7 +499,7 @@ pub extern "c" fn mlx_sort_axis(res: *mlx_array, a: mlx_array, axis: c_int, s: m
 pub extern "c" fn mlx_argsort_axis(res: *mlx_array, a: mlx_array, axis: c_int, s: mlx_stream) c_int;
 pub extern "c" fn mlx_topk(res: *mlx_array, a: mlx_array, k: c_int, s: mlx_stream) c_int;
 pub extern "c" fn mlx_topk_axis(res: *mlx_array, a: mlx_array, k: c_int, axis: c_int, s: mlx_stream) c_int;
-pub extern "c" fn mlx_cumsum(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, s: mlx_stream) c_int;
+pub extern "c" fn mlx_cumsum_axis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, dtype: mlx_optional_dtype, s: mlx_stream) c_int;
 
 pub extern "c" fn mlx_mean_axis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, s: mlx_stream) c_int;
 // Variance along one axis — the InstanceNorm1d half of Kokoro's AdaIN1d
@@ -541,7 +542,7 @@ pub extern "c" fn mlx_less_equal(res: *mlx_array, a: mlx_array, b: mlx_array, s:
 pub extern "c" fn mlx_quantized_matmul(res: *mlx_array, x: mlx_array, w: mlx_array, scales: mlx_array, biases: mlx_array, transpose_w: bool, group_size: mlx_optional_int, bits: mlx_optional_int, mode: [*:0]const u8, s: mlx_stream) c_int;
 
 // Gathered quantized matmul (for MoE expert dispatch)
-pub extern "c" fn mlx_gather_qmm(res: *mlx_array, x: mlx_array, w: mlx_array, scales: mlx_array, biases: mlx_array, lhs_indices: mlx_array, rhs_indices: mlx_array, transpose_w: bool, group_size: mlx_optional_int, bits: mlx_optional_int, mode: [*:0]const u8, sorted_indices: bool, s: mlx_stream) c_int;
+pub extern "c" fn mlx_gather_qmm(res: *mlx_array, x: mlx_array, w: mlx_array, scales: mlx_array, biases: mlx_array, lhs_indices: mlx_array, rhs_indices: mlx_array, transpose_w: bool, group_size: mlx_optional_int, bits: mlx_optional_int, mode: [*:0]const u8, global_scale: mlx_array, sorted_indices: bool, s: mlx_stream) c_int;
 // Dense gathered matmul — the unquantized analog of gather_qmm, used for bf16
 // MoE expert dispatch. No transpose flag: `b` must already be [..., in, out].
 pub extern "c" fn mlx_gather_mm(res: *mlx_array, a: mlx_array, b: mlx_array, lhs_indices: mlx_array, rhs_indices: mlx_array, sorted_indices: bool, s: mlx_stream) c_int;
@@ -594,6 +595,10 @@ pub extern "c" fn mlx_split(res: *mlx_vector_array, a: mlx_array, num_splits: c_
 pub const mlx_optional_dtype = extern struct {
     value: mlx_dtype = .float32,
     has_value: bool = false,
+
+    pub fn none() mlx_optional_dtype {
+        return .{ .has_value = false };
+    }
 };
 
 // ── Fast ops ──
@@ -647,7 +652,7 @@ pub extern "c" fn mlx_random_bits(res: *mlx_array, shape: [*]const c_int, shape_
 pub extern "c" fn mlx_random_randint(res: *mlx_array, low: mlx_array, high: mlx_array, shape: [*]const c_int, shape_num: usize, dtype: mlx_dtype, key: mlx_array, s: mlx_stream) c_int;
 
 // ── Sampler ops ──
-pub extern "c" fn mlx_cummax(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, s: mlx_stream) c_int;
+pub extern "c" fn mlx_cummax_axis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, s: mlx_stream) c_int;
 pub extern "c" fn mlx_logsumexp_axis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, s: mlx_stream) c_int;
 pub extern "c" fn mlx_all(res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) c_int;
 pub extern "c" fn mlx_isfinite(res: *mlx_array, a: mlx_array, s: mlx_stream) c_int;

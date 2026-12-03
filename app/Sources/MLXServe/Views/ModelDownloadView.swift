@@ -42,24 +42,20 @@ struct ModelDownloadRow: View {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(.green)
                         .font(.app(.caption))
-                } else if let state, state.status == .downloading {
+                } else if let state, state.status == .downloading || state.status == .paused {
                     HStack(spacing: 6) {
                         VStack(alignment: .trailing, spacing: 1) {
                             ProgressView(value: state.progress)
                                 .frame(width: 60)
-                            Text("\(state.percentFormatted) \(state.speedFormatted)")
+                            Text("\(state.percentFormatted) \(state.status == .paused ? L10n.text("Paused") : state.speedFormatted)")
                                 .font(.app(.caption2).monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
-                        Button {
-                            downloads.cancel(option.repoId)
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                                .font(.app(.caption))
-                        }
-                        .buttonStyle(.plain)
-                        .help("Cancel download")
+                        TransferControls(paused: state.status == .paused,
+                                         onPause: { downloads.pause(option.repoId) },
+                                         onResume: startDownload,
+                                         onCancel: { downloads.cancel(option.repoId) })
+                            .font(.app(.caption))
                     }
                 } else if let state, state.status == .completed {
                     Image(systemName: "checkmark.circle.fill")

@@ -6,6 +6,8 @@
 `mtp_config`; `layers.zig` is one layer visit as an op chain (the reference: a CPU stream, any dtype the kernels
 decline); `kernels.zig` the same visit as a few kernels around the matmuls; `plugin.zig` the loop over visits, the
 load, the draft round and the fixture; `vision.zig` + `media.zig` the image tower; `draft.zig` the bundled drafter.
+A GGUF (`--mlx-gguf`, llama.cpp's `inkling2_loop`) loads in mlx-lm's layout through `sdk/quant/gguf/arch/inkling2.zig`;
+a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own under `mtp.` (`mtp_config.weights_in_pack`).
 
 ## The model
 
@@ -34,6 +36,10 @@ load, the draft round and the fixture; `vision.zig` + `media.zig` the image towe
 
 ## Rules
 
+- **A GGUF's projections never join** (`joinQuant`, `joinQuant6`): its block type is per tensor (Unsloth's k and v
+  differ), so equal bits/mode say nothing; the shared `loader.join` joins only equal row widths. Every GGUF bank
+  carries a per-expert multiplier on its output (`expert_scale`). Guard: `a --mlx-gguf pack serves the rows ...`.
+
 - **A one-row visit is bound by the dependent launches on its critical path (5-7 us each, any size) and its bytes,
   not by its node count.** Independent launches overlap. A kernel that recomputes to save a launch loses unless the
   recompute is a few hundred thread steps (the router rows inside `mid.metal`).
@@ -56,9 +62,12 @@ load, the draft round and the fixture; `vision.zig` + `media.zig` the image towe
 - **Non-NAX wide-tile sorted MoE prefill (`moeWide`, `tile_scan.metal` + `moe_wide.metal`)**: serves non-NAX Apple9+
   from `moe_wide_min_rows` (1536, covering 2048/4096 chunks) with fused soft-capped SwiGLU and direct `rmap` reads;
   below 1536 per-expert tiles underfill and stock sorted `gather_qmm` is faster.
-- **2 to 16 rows read the keys on the NAX tensor unit in one pass** (`relsplit_nax.metal`, `splitReadNax`; up to four
-  slots' blocks a launch, `splitReadNaxLanes`: a kernel takes 31 buffers). `relsplit.metal` serves a GPU without NAX, its
-  splits joined in `relcomb` (normalised after the sum: contract gate 4). Under 4 KB of keys MLX binds them `constant`: old path.
+- **2 to 16 rows read the keys on the NAX tensor unit in one pass** (`relsplit_nax.metal`, `splitReadNax`; up to 4
+  dense lanes a launch, or 2 affine-quantized 4/8-bit g32/64/128 lanes in place via `BITS > 0`, 30 buffers <= 31).
+  Without NAX an open verify reads the same quantized triples in place through `relsplit_lanes.metal` (`BITS > 0`, 2
+  lanes); every other read there dequantizes the cache first and `relsplit.metal` serves it, its splits joined in
+  `relcomb` (normalised after the sum: contract gate 4).
+  Under 4 KB of keys MLX binds them `constant`: old path.
 - **A threadgroup past 256 threads is proven per instantiation** (`unproven`): an M1/M2 compiles `pre` and `mid` for
   384 to 576 threads, under the 768 an M3+ runs. The first dispatch is evaluated and a refusal narrows
   `stream_threads` for the process; every other kernel's group is at most 256.
@@ -135,6 +144,11 @@ load, the draft round and the fixture; `vision.zig` + `media.zig` the image towe
 - **Batched decode**: slots are rows with their own cache and conv state (`attendSlots`, `state.get`/`put`); their
   reads run as one `relslots` launch per 8 slots (each slot's K, V and K's strides a buffer: a kernel takes 31) into
   `relcomb`. A CPU stream or several rows a slot run a slot at a time.
+- **LoopCD** (arXiv:2610.02185) is the model setting `loopcd`, read at parse: `off|hidden|logits|adaptive`, or
+  `{mode, omega, ref_pass}`, at the checkpoint's passes. `hidden` extrapolates before the coda (no extra caches);
+  `logits`/`adaptive` add `coda()` reference entries (`visits()..cacheEntries()`), billed as any visit (`bill_test.zig`).
+  A bad value refuses the load by name: a typo must not serve another mode. The app's Model Settings sheet sets the mode
+  name (`LoopCdChoice`); a tuned object in the file is kept.
 
 - **A verify of several slots is ONE forward** (`openGroup`, `Spec.opens`, `NativeDrafter.verify_group`/`finish_group`): blocks stack
   `rows` a slot (shorter ones padded), the conv kernels read `RPS` rows behind each slot's own state, `attendOpen` reads each
@@ -148,6 +162,16 @@ load, the draft round and the fixture; `vision.zig` + `media.zig` the image towe
   the parts alone): the tensor unit's quantized matmul takes no other output width, and a verify's rows fell to a slow lane.
 - **The q, k and v gates' down projections are a matmul a gate from 16 rows** (`gateDowns`): MLX's batched matmul leaves
   its few-row kernel there for one several times slower.
+- **A launch adapter folds on the DENSE path only** (`loadLayer` fold): `W' = W + scale·(B@A)` before the joins are built,
+  so decode costs nothing; a quantized target cannot fold (nothing adds into a packed weight) and refuses with
+  `Inkling2LoraQuantizedTarget` — it must come through `--lora-module`.
+- **The fold lands in the weight's own frame**: inkling2 keeps a dense projection as released `[out, in]` (its
+  joined GEMM reads that) while `qmatmulBits`'s dense arm wants `[in, out]`, so `foldDense` takes a `WeightFrame`
+  and refuses a weight that does not match it — a guessed frame transposes, and only square projections survive it.
+- **A runtime adapter's delta applies AFTER the joined projection, on the part slice** (`VisitLora.apply`): the joins'
+  columns are disjoint, so per-slot `y + scale·(x@A)@B` on `part()` equals a merged B — no padded arrays, kernel path included.
+- **No adapter launch drafts** (`drafts_on` conjunct): the head and the adapted trunk drift apart, and a half-agreeing
+  block wastes more rounds than it saves.
 
 ## Packs and proof
 
@@ -172,10 +196,10 @@ load, the draft round and the fixture; `vision.zig` + `media.zig` the image towe
   splice, a verified block's commit, batched slots against each slot alone (CPU) or reordered and re-neighboured
   (GPU), and each kernel against its chain.
 - `contract.zig`: `gated`, `state`, `relmask`, `act`, `sum`, `topk`, `gate` (its one-row arm), `relsplit`, `relattn_nax`,
-  `relcomb`, `relslots`, `markov_rnn`, `markov_fold`, `markov_pick`, `markov_fold_batch`, `markov_pick_batch`,
-  `markov_pick_sample`, `oproj`, `router`, `norm`, `dflash_attn`.
+  `relsplit_nax`, `relsplit_lanes`, `relcomb`, `relslots`, `markov_rnn`, `markov_fold`, `markov_pick`, `markov_fold_batch`,
+  `markov_pick_batch`, `markov_pick_sample`, `oproj`, `router`, `norm`, `dflash_attn`.
 - Contract entries owed (GPU proofs in `proof_test.zig` cover each): `pre`, `prep`, `mid`, `ups`, `downs`, `relattn`,
   `gate`'s prompt arm, `group`, `ups_grp`, `downs_grp`, `few_tail`, `topk_group`, `tile_scan`, `moe_wide`,
-  `markov_fold_q8`, `markov_pick_rnn`, `relsplit_nax`, `relsplit_lanes`,
+  `markov_fold_q8`, `markov_pick_rnn`,
   `accept_tree`, `sample_tree_draw`/`_mass`/`_search`, `dflash_conv`/`_edges`/`_top16_shard`/`_top16_merge`/`_tree`.
 - Not verified: an image against mlx-lm's tower, the drafter's tokens against oMLX's.

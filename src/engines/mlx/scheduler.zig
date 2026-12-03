@@ -289,6 +289,7 @@ pub fn init(
         .drafter_path = params.drafter_dir,
         .hot_prefix_cache = null,
         .max_concurrent = cap,
+        .no_batched_decode = params.no_batched_decode,
         .force_batched = force_batched,
         .queue_mu = .init,
         .queue_cond = .init,
@@ -1277,6 +1278,8 @@ pub fn batchVerdict(self: *const Scheduler, slot: *const Slot) BatchVerdict {
     if (slot.sampling.constraint != null) return .grammar;
     if (slot.logprobs_n > 0) return .logprobs;
     if (slot.sampling.penalized()) return .penalty;
+    // A runtime adapter is one per forward (`Forward.adapter_id`): it never joins a group.
+    if (slot.ctx.adapter_id != 0) return .adapter;
     const cfg = slot.model.config orelse return .arch;
     // A DeepSeek-V4.1 model under MLX_SERVE_DSV41_EXACT=solo decodes every request alone: a batched row's bits depend
     // on its company, and the mode promises each request its solo plain decode's tokens.

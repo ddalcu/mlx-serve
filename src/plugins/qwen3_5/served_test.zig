@@ -43,20 +43,26 @@ pub const Pair = struct {
     sides: [1]*Transformer = undefined,
 
     pub fn open(p: *Pair, table: *const abi.ModelTable, pk: *fixture.Pack, json: []const u8, o: Oracle) !void {
-        return p.openAs(table, pk, json, null, null, o);
+        return p.openAs(table, pk, json, null, null, null, o);
+    }
+
+    /// `open` under the launch's `--lora` = `adapter` for this pack's dir (`sdk/weights/lora.zig` `setLaunch`); the
+    /// caller clears the launch.
+    pub fn openAdapted(p: *Pair, table: *const abi.ModelTable, pk: *fixture.Pack, json: []const u8, adapter: []const u8, o: Oracle) !void {
+        return p.openAs(table, pk, json, null, null, adapter, o);
     }
 
     /// `open`, with `edit` applied to the plugin's parse.
     pub fn openWith(p: *Pair, table: *const abi.ModelTable, pk: *fixture.Pack, json: []const u8, edit: ?*const fn (*abi.Parsed) void, o: Oracle) !void {
-        return p.openAs(table, pk, json, edit, null, o);
+        return p.openAs(table, pk, json, edit, null, null, o);
     }
 
     /// `open`, with `settings` applied to the config before it loads (a per-model load setting).
     pub fn openSettings(p: *Pair, table: *const abi.ModelTable, pk: *fixture.Pack, json: []const u8, settings: *const fn (*model.ModelConfig) void, o: Oracle) !void {
-        return p.openAs(table, pk, json, null, settings, o);
+        return p.openAs(table, pk, json, null, settings, null, o);
     }
 
-    fn openAs(p: *Pair, table: *const abi.ModelTable, pk: *fixture.Pack, json: []const u8, edit: ?*const fn (*abi.Parsed) void, settings: ?*const fn (*model.ModelConfig) void, o: Oracle) !void {
+    fn openAs(p: *Pair, table: *const abi.ModelTable, pk: *fixture.Pack, json: []const u8, edit: ?*const fn (*abi.Parsed) void, settings: ?*const fn (*model.ModelConfig) void, adapter: ?[]const u8, o: Oracle) !void {
         const a = testing.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
         p.* = .{ .dir = &.{}, .cfg = undefined, .xfm = undefined, .oracle = o, .tmp = testing.tmpDir(.{}) };
@@ -80,6 +86,7 @@ pub const Pair = struct {
         p.cfg.plugin = b;
         errdefer p.cfg.deinit(a);
         if (settings) |e| e(&p.cfg);
+        if (adapter) |ad| lora.setLaunch(p.dir, .{ .path = ad }, &.{});
         p.xfm = try driver.load(io, a, &p.cfg, p.dir, fixture.stream());
     }
 
@@ -739,4 +746,288 @@ test "qwen3_5 served: trunk projections tiled in place for the lane give the leg
     try soloSteps(&p);
     for (p.shells()) |sh| try expectVerifyEqualsSerial(sh);
     try expectTree(&p, true);
+}
+
+const lora = @import("../../sdk/weights/lora.zig");
+
+/// The plain 4-bit pack `openPack` writes for seed 0x5e08, under the launch's `--lora` = `adapter`.
+fn openAdapted4(p: *Pair, adapter: []const u8) !void {
+    var pk = fixture.Pack.init(0x5e08);
+    defer pk.deinit();
+    try pack.writePack(&pk, false, true, 8);
+    try p.openAdapted(&qwen3_5.table, &pk, pack.config(false, true, 8), adapter, try oracle("qwen3_5", "served-5e08"));
+}
+
+/// The adapted projections of a plain pack, by mlx-lm's module names, read off a bare load of it.
+const LoraTarget = struct { name: []const u8, in: c_int, out: c_int };
+
+fn loraTargets(m: *const qwen3_5.Loaded, out: *std.ArrayList(LoraTarget), names: *std.ArrayList(u8)) !void {
+    const a = testing.allocator;
+    const Lin = @TypeOf(m.body.dense.layers[0].mlp.down);
+    const dims = struct {
+        fn of(l: *const Lin) [2]c_int {
+            const sh = ops.shape(l.w);
+            // A dense weight is stored transposed, `[in, out]`, for one plain matmul.
+            if (l.s.ctx == null) return .{ sh[0], sh[1] };
+            return .{ @divExact(sh[sh.len - 1] * 32, @as(c_int, @intCast(l.bits))), sh[0] };
+        }
+    };
+    for (m.body.dense.layers, 0..) |*L, i| {
+        var list: [7]struct { n: []const u8, l: *const Lin } = undefined;
+        var k: usize = 0;
+        switch (L.mixer) {
+            .first => |*g| for ([_][]const u8{ "linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.out_proj" }, [_]*const Lin{ &g.qkv, &g.z, &g.out }) |n, l| {
+                list[k] = .{ .n = n, .l = l };
+                k += 1;
+            },
+            .second => |*t| for ([_][]const u8{ "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj" }, [_]*const Lin{ &t.q.lin, &t.k.lin, &t.v.lin, &t.o.lin }) |n, l| {
+                list[k] = .{ .n = n, .l = l };
+                k += 1;
+            },
+        }
+        for ([_][]const u8{ "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj" }, [_]*const Lin{ &L.mlp.gate, &L.mlp.up, &L.mlp.down }) |n, l| {
+            list[k] = .{ .n = n, .l = l };
+            k += 1;
+        }
+        for (list[0..k]) |x| {
+            const at = names.items.len;
+            try names.print(a, "language_model.model.layers.{d}.{s}", .{ i, x.n });
+            const d = dims.of(x.l);
+            try out.append(a, .{ .name = names.items[at..], .in = d[0], .out = d[1] });
+        }
+    }
+}
+
+/// An mlx-lm adapter for `targets` in `dir`, rank 4, scale 2: A random, B zero or random (`seed`).
+fn writeAdapter(dir: []const u8, targets: []const LoraTarget, zero_b: bool, seed: u64) !void {
+    const a = testing.allocator;
+    const r = 4;
+    var prng = std.Random.DefaultPrng.init(seed);
+    const map = mlx.mlx_map_string_to_array_new();
+    defer _ = mlx.mlx_map_string_to_array_free(map);
+    var keys: std.ArrayList([:0]u8) = .empty;
+    defer {
+        for (keys.items) |key| a.free(key);
+        keys.deinit(a);
+    }
+    for (targets) |t| {
+        for ([_][2]c_int{ .{ t.in, r }, .{ r, t.out } }, [_][]const u8{ "lora_a", "lora_b" }) |sh, suffix| {
+            const buf = try a.alloc(f32, @intCast(sh[0] * sh[1]));
+            defer a.free(buf);
+            const zero = zero_b and std.mem.eql(u8, suffix, "lora_b");
+            for (buf) |*v| v.* = if (zero) 0 else prng.random().floatNorm(f32) * 0.05;
+            const arr = mlx.mlx_array_new_data(buf.ptr, &sh, 2, .float32);
+            defer _ = mlx.mlx_array_free(arr);
+            const key = try std.fmt.allocPrintSentinel(a, "{s}.{s}", .{ t.name, suffix }, 0);
+            try keys.append(a, key);
+            try mlx.check(mlx.mlx_map_string_to_array_insert(map, key.ptr, arr));
+        }
+    }
+    const meta = mlx.mlx_map_string_to_string_new();
+    defer _ = mlx.mlx_map_string_to_string_free(meta);
+    const file = try std.fmt.allocPrintSentinel(a, "{s}/adapters.safetensors", .{dir}, 0);
+    defer a.free(file);
+    try mlx.check(mlx.mlx_save_safetensors(file.ptr, map, meta));
+    const cfg = try std.fmt.allocPrint(a, "{s}/adapter_config.json", .{dir});
+    defer a.free(cfg);
+    try std.Io.Dir.cwd().writeFile(std.Io.Threaded.global_single_threaded.io(), .{ .sub_path = cfg, .data = "{\"fine_tune_type\":\"lora\",\"lora_parameters\":{\"rank\":4,\"scale\":2.0}}" });
+}
+
+/// Prompt chunk then three decode steps on `p`'s shell: every step's logits as f32 on the host, appended to `out`.
+fn adaptedLogits(p: *Pair, out: *std.ArrayList(f32)) !void {
+    const a = testing.allocator;
+    const s = fixture.stream();
+    var l: Lane = undefined;
+    try l.init(&p.xfm);
+    defer l.deinit();
+    for ([_][]const i32{ &ids(20, 3), &.{88}, &.{12}, &.{64} }) |step| {
+        var g = ops.Graph.init(a, s);
+        defer g.deinit();
+        const y = try g.astype(try g.adopt(try p.xfm.forwardWith(&l.ctx, try fixture.tokens(&g, step))), .float32);
+        try mlx.check(mlx.mlx_array_eval(y));
+        const n: usize = @intCast(mlx.mlx_array_size(y));
+        try out.appendSlice(a, mlx.mlx_array_data_float32(y).?[0..n]);
+    }
+}
+
+test "qwen3_5 served: a plain 4-bit pack takes --lora: a zero B keeps every logit, a real one moves them, a bound drafter keeps the adapted bits and claims no row exactness" {
+    const a = testing.allocator;
+    var adir = testing.tmpDir(.{});
+    defer adir.cleanup();
+    var buf: [512]u8 = undefined;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const adapter_dir = buf[0..try adir.dir.realPath(io, &buf)];
+    defer lora.setLaunch("", null, &.{});
+
+    var targets: std.ArrayList(LoraTarget) = .empty;
+    defer targets.deinit(a);
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(a);
+    try names.ensureTotalCapacity(a, 4096); // targets slice into it
+    var bare: std.ArrayList(f32) = .empty;
+    defer bare.deinit(a);
+    {
+        var p: Pair = undefined;
+        try openPack(&p, false, true, 8, 0x5e08, pack.config(false, true, 8));
+        defer p.close();
+        try loraTargets(@ptrCast(@alignCast(p.xfm.plugin.?.model)), &targets, &names);
+        try adaptedLogits(&p, &bare);
+    }
+
+    // B = 0: the adapter attaches to every target and adds exactly nothing.
+    try writeAdapter(adapter_dir, targets.items, true, 7);
+    var zero: std.ArrayList(f32) = .empty;
+    defer zero.deinit(a);
+    {
+        var p: Pair = undefined;
+        try openAdapted4(&p, adapter_dir);
+        defer p.close();
+        try adaptedLogits(&p, &zero);
+    }
+    try testing.expectEqualSlices(f32, bare.items, zero.items);
+
+    // A real adapter moves the logits; with a drafter bound and the lanes asked to tile, its bits do not change.
+    try writeAdapter(adapter_dir, targets.items, false, 7);
+    var real: std.ArrayList(f32) = .empty;
+    defer real.deinit(a);
+    {
+        var p: Pair = undefined;
+        try openAdapted4(&p, adapter_dir);
+        defer p.close();
+        try adaptedLogits(&p, &real);
+    }
+    try testing.expect(!std.mem.eql(f32, bare.items, real.items));
+    var bound: std.ArrayList(f32) = .empty;
+    defer bound.deinit(a);
+    {
+        var p: Pair = undefined;
+        try openAdapted4(&p, adapter_dir);
+        defer p.close();
+        p.xfm.config.dflash_bound = true;
+        try testing.expect(!p.xfm.config.rowExactDecode());
+        _ = try p.xfm.tileLaneWeights();
+        try adaptedLogits(&p, &bound);
+    }
+    try testing.expectEqualSlices(f32, real.items, bound.items);
+}
+
+/// The pack in `quant`'s mode (null = bf16), tape `served-5e08` (no oracle step reads it here), under the launch's
+/// `--lora` = `adapter` when one is given.
+fn openQuant(p: *Pair, quant: ?fixture.Pack.Quant, json: []const u8, adapter: ?[]const u8) !void {
+    var pk = fixture.Pack.init(0x5e08);
+    defer pk.deinit();
+    pk.quant = quant;
+    try pack.writePack(&pk, false, quant != null, 8);
+    const o = try oracle("qwen3_5", "served-5e08");
+    if (adapter) |ad| return p.openAdapted(&qwen3_5.table, &pk, json, ad, o);
+    try p.open(&qwen3_5.table, &pk, json, o);
+}
+
+/// Under `--lora` on a pack in `quant`'s mode: a zero-B adapter keeps every logit bit for bit, and with a real
+/// one, layer 0's adapted down projection adds exactly `scale·(x·A)·B` to its bare output, A and B read back from the
+/// file. A delta cast to another array's dtype (an fp-quant pack's `uint8` scales) fails the second check.
+fn expectAdaptedMode(quant: ?fixture.Pack.Quant, json: []const u8) !void {
+    const a = testing.allocator;
+    const s = fixture.stream();
+    var adir = testing.tmpDir(.{});
+    defer adir.cleanup();
+    var buf: [512]u8 = undefined;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const adapter_dir = buf[0..try adir.dir.realPath(io, &buf)];
+    const adapter_file = try std.fmt.allocPrint(a, "{s}/adapters.safetensors", .{adapter_dir});
+    defer a.free(adapter_file);
+    defer lora.setLaunch("", null, &.{});
+
+    var targets: std.ArrayList(LoraTarget) = .empty;
+    defer targets.deinit(a);
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(a);
+    try names.ensureTotalCapacity(a, 4096);
+    var bare: std.ArrayList(f32) = .empty;
+    defer bare.deinit(a);
+    {
+        var p: Pair = undefined;
+        try openQuant(&p, quant, json, null);
+        defer p.close();
+        try testing.expect(p.xfm.config.plugin.?.parsed.caps.lora);
+        try loraTargets(@ptrCast(@alignCast(p.xfm.plugin.?.model)), &targets, &names);
+        try adaptedLogits(&p, &bare);
+    }
+    try writeAdapter(adapter_dir, targets.items, true, 11);
+    var zero: std.ArrayList(f32) = .empty;
+    defer zero.deinit(a);
+    {
+        var p: Pair = undefined;
+        try openQuant(&p, quant, json, adapter_dir);
+        defer p.close();
+        try adaptedLogits(&p, &zero);
+    }
+    try testing.expectEqualSlices(f32, bare.items, zero.items);
+
+    try writeAdapter(adapter_dir, targets.items, false, 11);
+    var p: Pair = undefined;
+    try openQuant(&p, quant, json, adapter_dir);
+    defer p.close();
+    const m: *const qwen3_5.Loaded = @ptrCast(@alignCast(p.xfm.plugin.?.model));
+    const down = &m.body.dense.layers[0].mlp.down;
+    try testing.expect(down.lora_count == 1);
+    var plain = down.*;
+    plain.lora_count = 0;
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+    const down_t = for (targets.items) |t| {
+        if (std.mem.eql(u8, t.name, "language_model.model.layers.0.mlp.down_proj")) break t;
+    } else return error.TestUnexpectedResult;
+    const x32 = try g.adopt(try fixtureRows(3, down_t.in, 0x77));
+    const x = try g.astype(x32, .bfloat16);
+    const delta = try g.astype(try g.sub(try down.forward(&g, x), try plain.forward(&g, x)), .float32);
+    // The reference from the file: scale (2) · (x·A)·B in f32 over the bf16 x the projection reads.
+    var tensors = mlx.mlx_map_string_to_array_new();
+    defer _ = mlx.mlx_map_string_to_array_free(tensors);
+    var meta = mlx.mlx_map_string_to_string_new();
+    defer _ = mlx.mlx_map_string_to_string_free(meta);
+    const fz = try a.dupeSentinel(u8, adapter_file, 0);
+    defer a.free(fz);
+    const ls = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(ls);
+    try mlx.check(mlx.mlx_load_safetensors(&tensors, &meta, fz.ptr, ls));
+    var ab = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ab);
+    try mlx.check(mlx.mlx_map_string_to_array_get(&ab, tensors, "language_model.model.layers.0.mlp.down_proj.lora_a"));
+    var bb = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bb);
+    try mlx.check(mlx.mlx_map_string_to_array_get(&bb, tensors, "language_model.model.layers.0.mlp.down_proj.lora_b"));
+    const xa = try g.matmul(try g.astype(x, .float32), try g.adopt(try copyArr(ab)));
+    const want = try g.mul(try g.matmul(xa, try g.adopt(try copyArr(bb))), try g.adopt(mlx.mlx_array_new_float(2.0)));
+    try mlx.check(mlx.mlx_array_eval(delta));
+    try mlx.check(mlx.mlx_array_eval(want));
+    const n: usize = @intCast(mlx.mlx_array_size(want));
+    const got_v = mlx.mlx_array_data_float32(delta).?[0..n];
+    const want_v = mlx.mlx_array_data_float32(want).?[0..n];
+    var peak: f32 = 0;
+    for (want_v) |w| peak = @max(peak, @abs(w));
+    try testing.expect(peak > 0.05); // the delta is far above the rounding the check allows
+    // bf16 rounding of the base output and of the sum bound the error.
+    for (got_v, want_v) |gv, wv| try testing.expectApproxEqAbs(wv, gv, 0.02 + 0.03 * @abs(wv));
+}
+
+fn copyArr(x: mlx.mlx_array) !mlx.mlx_array {
+    var out = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_array_set(&out, x));
+    return out;
+}
+
+test "qwen3_5 served: --lora per quant mode (affine, mxfp4, nvfp4, mxfp8, bf16): zero B keeps every logit, a real delta is scale*(x.A).B" {
+    try expectAdaptedMode(null, pack.config(false, false, 8));
+    try expectAdaptedMode(.{ .mode = "affine", .bits = 4, .group = 64 }, pack.config(false, true, 8));
+    try expectAdaptedMode(.{ .mode = "mxfp4", .bits = 4, .group = 32 }, pack.configQuant("mxfp4", 4, 32));
+    try expectAdaptedMode(.{ .mode = "nvfp4", .bits = 4, .group = 16 }, pack.configQuant("nvfp4", 4, 16));
+    try expectAdaptedMode(.{ .mode = "mxfp8", .bits = 8, .group = 32 }, pack.configQuant("mxfp8", 8, 32));
+}
+
+test "qwen3_5 served: a routed-expert pack does not declare lora (the host refuses it before loading)" {
+    var p: Pair = undefined;
+    try openPack(&p, true, true, 64, 0x5e02, pack.config(true, true, 64));
+    defer p.close();
+    try testing.expect(!p.xfm.config.plugin.?.parsed.caps.lora);
 }

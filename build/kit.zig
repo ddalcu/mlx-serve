@@ -45,9 +45,10 @@ pub fn add(b: *std.Build, version: []const u8, test_runs: []const *std.Build.Ste
     for (built) |x| {
         const build = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "--build-file" });
         build.addFileArg(dir.path(b, x.file));
-        build.addArgs(&.{ "--prefix", b.fmt("{s}/{s}", .{ out, x.name }), "--cache-dir", b.fmt("{s}/.zig-cache/kit-nested", .{root}) });
+        build.addArgs(&.{ "--prefix", b.fmt("{s}/{s}", .{ out, x.name }), "--cache-dir", b.fmt("{s}/.zig-cache/kit-nested-{s}", .{ root, x.name }) });
         // The nested build is incremental itself; the tests rerun only when a dylib's bytes change.
         build.has_side_effects = true;
+        build.expectExitCode(0);
         for (test_runs) |r| {
             r.step.dependOn(&build.step);
             r.addFileInput(.{ .cwd_relative = b.fmt("{s}/{s}/lib/lib{s}.dylib", .{ out, x.name, x.name }) });
@@ -56,8 +57,9 @@ pub fn add(b: *std.Build, version: []const u8, test_runs: []const *std.Build.Ste
     // Every public function of `kit.blocks` builds from the staged kit.
     const blocks = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "--build-file" });
     blocks.addFileArg(dir.path(b, b.fmt("{s}/checks/blocks/build.zig", .{name})));
-    blocks.addArgs(&.{ "--prefix", b.fmt("{s}/.zig-cache/kit-blocks-check", .{root}), "--cache-dir", b.fmt("{s}/.zig-cache/kit-nested", .{root}) });
+    blocks.addArgs(&.{ "--prefix", b.fmt("{s}/.zig-cache/kit-blocks-check", .{root}), "--cache-dir", b.fmt("{s}/.zig-cache/kit-nested-blocks", .{root}) });
     blocks.has_side_effects = true;
+    blocks.expectExitCode(0);
     for (test_runs) |r| r.step.dependOn(&blocks.step);
     for (test_runs) |r| r.setEnvironmentVariable("MLX_SERVE_KIT_PLUGINS", out);
     // The header's static asserts are the layout check: a C or C++ compiler that lays a table out otherwise fails.

@@ -66,6 +66,16 @@ pub fn sidecar(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, 
 /// vision GGUF beside it.
 fn configJson(io: std.Io, allocator: std.mem.Allocator, f: *const gguf.gguf.File, path: []const u8) ![]u8 {
     const arch = try gguf.gguf_arch.Arch.read(f);
+    if (arch == .inkling2) {
+        var ds: ?gguf.gguf_arch.inkling2.Dspark = null;
+        if (mtpHead(io, allocator, f, path)) |head| {
+            defer allocator.free(head);
+            var h = try gguf.gguf.File.open(allocator, head);
+            defer h.deinit();
+            ds = try gguf.gguf_arch.inkling2.Dspark.read(&h, arch.inkling2);
+        }
+        return gguf.gguf_arch.inkling2.configJson(allocator, arch.inkling2, ds);
+    }
     if (arch != .deepseek41) return gguf.meta.configJson(allocator, f);
     const ds41 = gguf.gguf_arch.deepseek41;
     var ds: ?ds41.Dspark = null;
@@ -101,6 +111,7 @@ pub fn weightBytes(io: std.Io, model_dir: []const u8) ?u64 {
         defer h.deinit();
         bytes += switch (gguf.gguf_arch.Arch.read(&f) catch return bytes) {
             .deepseek41 => |hp| gguf.weights.dsparkResidentBytes(&h, hp) catch 0,
+            .inkling2 => |hp| gguf.weights.inklingDsparkBytes(&h, hp) catch 0,
             else => gguf.weights.mtpResidentBytes(&h) catch 0,
         };
     }
@@ -132,10 +143,11 @@ fn visionTower(io: std.Io, allocator: std.mem.Allocator, f: *const gguf.gguf.Fil
 }
 
 /// The draft GGUF beside the model at `path` (`gguf_files.findMtpSidecar`) when its trunk drafts with one and the
-/// file is that kind: a qwen4exp MTP head, or a DeepSeek-V4.1 DSpark stage bundle. Caller frees.
+/// file is that kind: a qwen4exp MTP head, a DeepSeek-V4.1 DSpark stage bundle, or Inkling 2's DSpark drafter.
+/// Caller frees.
 fn mtpHead(io: std.Io, allocator: std.mem.Allocator, f: *const gguf.gguf.File, path: []const u8) ?[]u8 {
     const trunk = gguf.gguf_arch.Arch.read(f) catch return null;
-    if (trunk != .qwen4exp and trunk != .deepseek41) return null;
+    if (trunk != .qwen4exp and trunk != .deepseek41 and trunk != .inkling2) return null;
     const head = gguf_files.findMtpSidecar(io, allocator, path) orelse return null;
     var h = gguf.gguf.File.open(allocator, head) catch {
         allocator.free(head);
@@ -156,6 +168,7 @@ fn draftsWith(trunk: gguf.gguf_arch.Arch, h: *const gguf.gguf.File) bool {
         .qwen4exp => std.mem.eql(u8, name, gguf.gguf_arch.qwen4exp.arch_name),
         .deepseek41 => |hp| gguf.gguf_arch.deepseek41.isDsparkArch(name) and
             if (gguf.gguf_arch.deepseek41.Dspark.read(h, hp)) |_| true else |_| false,
+        .inkling2 => |hp| if (gguf.gguf_arch.inkling2.Dspark.read(h, hp)) |_| true else |_| false,
         else => false,
     };
 }
@@ -174,6 +187,7 @@ pub fn loadWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
         defer h.deinit();
         switch (try gguf.gguf_arch.Arch.read(&f)) {
             .deepseek41 => |hp| try gguf.weights.loadDspark(allocator, &h, hp, out, mlx.gpuStream()),
+            .inkling2 => |hp| try gguf.weights.loadInklingDspark(allocator, &h, hp, out, mlx.gpuStream()),
             else => try gguf.weights.loadMtp(allocator, &h, out, mlx.gpuStream()),
         }
         log.info("[gguf] mlx engine: draft {s}\n", .{std.fs.path.basename(head)});

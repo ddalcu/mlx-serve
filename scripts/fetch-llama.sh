@@ -24,8 +24,8 @@
 # Bump LLAMA_TAG to upgrade; CI and local builds re-fetch automatically.
 set -euo pipefail
 
-# Release v0.9.0 is commit b12110; its tag ships no binaries, the build tag does.
-LLAMA_TAG="${LLAMA_TAG:-b12110}"
+# Release v1.1.0 is commit b12774; its tag ships no binaries, the build tag does.
+LLAMA_TAG="${LLAMA_TAG:-b12774}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -54,7 +54,7 @@ trap 'rm -rf "$TMP"' EXIT
 
 if [ "$OS" = Windows ]; then
   ZIG="${ZIG:-$REPO_ROOT/.zig-toolchain/zig}"
-  f="llama-${LLAMA_TAG}-bin-win-cuda-13.4-x64.zip"
+  f="llama-${LLAMA_TAG}-bin-win-cuda-13.5-x64.zip"
   echo "[fetch-llama] downloading $RELEASE/$f"
   curl -fSL --retry 3 -o "$TMP/$f" "$RELEASE/$f"
   curl -fSL --retry 3 -o "$TMP/src.tgz" "https://github.com/ggml-org/llama.cpp/archive/refs/tags/${LLAMA_TAG}.tar.gz"
@@ -79,7 +79,7 @@ fi
 
 if [ "$OS" = Linux ]; then
   case "$(uname -m)" in x86_64) ARCH=x64 ;; aarch64) ARCH=arm64 ;; *) echo "[fetch-llama] ERROR: unsupported arch $(uname -m)" >&2; exit 1 ;; esac
-  URL="$RELEASE/llama-${LLAMA_TAG}-bin-ubuntu-cuda-13.4-${ARCH}.tar.gz"
+  URL="$RELEASE/llama-${LLAMA_TAG}-bin-ubuntu-cuda-13.5-${ARCH}.tar.gz"
   echo "[fetch-llama] downloading $URL"
   curl -fSL --retry 3 -o "$TMP/bin.tgz" "$URL"
   curl -fSL --retry 3 -o "$TMP/src.tgz" "https://github.com/ggml-org/llama.cpp/archive/refs/tags/${LLAMA_TAG}.tar.gz"

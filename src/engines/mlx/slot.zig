@@ -385,7 +385,7 @@ pub const Slot = struct {
             .prompt_logprobs = params.prompt_logprobs,
             .prompt_logprobs_buf = .empty,
             .skip_prefix_cache = params.prompt_logprobs,
-            .cache_variant = if (params.ablation) |a| a.key else 0,
+            .cache_variant = if (params.ablation) |a| a.key else params.adapter_id,
             .priority = params.priority,
         };
 
@@ -404,6 +404,7 @@ pub const Slot = struct {
             .capture_hidden = null,
             .kv_attn_fused = params.kv_attn_fused,
             .ablation = params.ablation,
+            .adapter_id = params.adapter_id,
         };
 
         return slot;

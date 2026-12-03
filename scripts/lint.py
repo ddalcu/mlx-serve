@@ -21,6 +21,8 @@ SRC = "src"
 SOFT_CAP = census.SOFT_CAP
 DETAIL_CAP = 20
 PINS = "scripts/lint_pins.txt"
+FULL_TEST_ROOT = "src/tests.zig"
+SPLIT_TEST_ROOTS = ("src/tests_core.zig", "src/tests_llm.zig", "src/tests_media.zig", "src/tests_contracts.zig")
 ENFORCED = "scripts/lint_enforced.txt"
 
 # Spellings of a plugin's model in code besides its folder name (compared as lowercase word runs).
@@ -50,6 +52,7 @@ RULES = [
     ("source-scan-test", "a test that @embedFile's a .zig file, directly or through a const"),
     ("graph-scope", "a fn taking *Graph and returning an Array without a scope()"),
     ("pin-unmatched", "a scripts/lint_pins.txt line no file matches (a `!` line: one some file holds)"),
+    ("test-root-split", "a test file src/tests.zig imports that no -Dunits root (src/tests_<suite>.zig) imports"),
     ("file-over-cap", f"a file over {SOFT_CAP} production lines"),
 ]
 RULE_IDS = [r for r, _ in RULES]
@@ -430,6 +433,18 @@ def check_pins(pins, files):
             yield n, f"{pat}: {needle!r} not found ({rule or 'no rule'})"
 
 
+def split_root_gaps(files):
+    """(line index, message) per file src/tests.zig imports inside a test block that no split test root imports: macOS
+    builds with -Dunits by default, which compiles only the split roots."""
+    if FULL_TEST_ROOT not in files:
+        return
+    covered = {p for r in SPLIT_TEST_ROOTS if r in files for _, _, p in Src(r, files[r]).imports}
+    full = Src(FULL_TEST_ROOT, files[FULL_TEST_ROOT])
+    for i, _, p in full.imports:
+        if full.is_test[i] and p not in covered:
+            yield i, f"{p} runs only under -Dunits=false: import it from a src/tests_<suite>.zig root too"
+
+
 def read_text(p):
     with open(p, errors="replace") as f:
         return f.read()
@@ -493,6 +508,8 @@ def run(files, pins_text, enforced):
             fork_list.append((path, i, src))
     for n, msg in check_pins(read_pins(pins_text), {**files, **pin_files(pins_text, files)}):
         viol["pin-unmatched"].append((PINS, n - 1, msg, False))
+    for i, msg in split_root_gaps(files):
+        viol["test-root-split"].append((FULL_TEST_ROOT, i, msg, True))
     return {"viol": viol, "prod_by_folder": prod_by_folder, "forks": fork_list, "enforced": enforced,
             "files": len(files)}
 

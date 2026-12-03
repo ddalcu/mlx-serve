@@ -129,17 +129,22 @@ pub const Drafter = struct {
     /// The drafter beside the pack, its Markov head folded over the trunk's `head`; null when the pack ships none.
     /// `bits` quantizes the layer projections (affine g64) and `fold` (group-64 uint8); 0 keeps BF16 as shipped.
     pub fn load(ctx: *const abi.LoadCtx, cfg: config.Draft, hidden: u32, head: *const Linear, s: mlx.mlx_stream, bits: u32) !?*Drafter {
-        if (!ctx.dir.exists(ctx.dir.ctx, abi.Str.of(config.draft_file))) return null;
-        var w = try reader.headWeights(ctx, &.{config.draft_file}, "fuse_weight", "\x00");
-        defer w.deinit();
-        if (w.get("fuse_weight") == null) return null;
+        // A GGUF set loads the drafter's weights into its own, under `mtp.` (sdk/quant/gguf/arch/inkling2.zig), and
+        // lets each go once the drafter holds its copy.
+        var file: ?Weights = null;
+        defer if (file) |*w| w.deinit();
+        if (!cfg.in_pack) {
+            if (!ctx.dir.exists(ctx.dir.ctx, abi.Str.of(config.draft_file))) return null;
+            file = try reader.headWeights(ctx, &.{config.draft_file}, "fuse_weight", "\x00");
+            if (file.?.get("fuse_weight") == null) return null;
+        }
         const d = try gpa.create(Drafter);
         errdefer gpa.destroy(d);
         d.* = .{ .cfg = cfg, .hidden = hidden, .s = s };
         errdefer d.release();
         var g = Graph.init(gpa, s);
         defer g.deinit();
-        var at: At = .{ .owned = &d.owned, .w = &w, .g = &g };
+        var at: At = if (file) |*w| .{ .owned = &d.owned, .src = w.source(), .g = &g } else .{ .owned = &d.owned, .src = (ctx.weights orelse return null).*, .g = &g, .prefix = "mtp.", .release = true };
 
         if (cfg.layers > max_layers) return error.Inkling2DraftGeometry;
         d.layers = try gpa.alloc(Layer, cfg.layers);
@@ -173,11 +178,17 @@ pub const Drafter = struct {
         d.rnn_norm = try at.float("markov_head.dflare_norm.weight");
         const rank: c_int = @intCast(cfg.rank);
         if (ops.shape(d.prev_rows)[1] != rank or ops.shape(d.rnn.w)[0] != 3 * rank) return error.Inkling2DraftGeometry;
-        // `head(hidden_out(latent))` = latent over `head(hidden_out's columns)` plus `head(hidden_out's bias)`.
-        const out_w = try at.raw("markov_head.hidden_out.weight");
-        const out_b = try at.raw("markov_head.hidden_out.bias");
-        d.fold = try at.keep(try g.reshape(try project(&g, head, try g.reshape(try g.transpose(out_w, &.{ 1, 0 }), &.{ 1, rank, @intCast(hidden) })), &.{ rank, -1 }));
-        d.fold_bias = try at.keep(try project(&g, head, try g.reshape(out_b, &.{ 1, 1, @intCast(hidden) })));
+        if (try at.opt("markov_head.fold.weight")) |fw| {
+            // Folded by the converter (`[rank, vocab]`, padded to the head's rows), its bias `[vocab]`.
+            d.fold = try at.keep(fw);
+            d.fold_bias = try at.keep(try g.reshape(try at.raw("markov_head.fold.bias"), &.{ 1, 1, -1 }));
+        } else {
+            // `head(hidden_out(latent))` = latent over `head(hidden_out's columns)` plus `head(hidden_out's bias)`.
+            const out_w = try at.raw("markov_head.hidden_out.weight");
+            const out_b = try at.raw("markov_head.hidden_out.bias");
+            d.fold = try at.keep(try g.reshape(try project(&g, head, try g.reshape(try g.transpose(out_w, &.{ 1, 0 }), &.{ 1, rank, @intCast(hidden) })), &.{ rank, -1 }));
+            d.fold_bias = try at.keep(try project(&g, head, try g.reshape(out_b, &.{ 1, 1, @intCast(hidden) })));
+        }
         if (bits > 0 and @rem(rank, 64) == 0 and @rem(ops.shape(d.fold)[1], 8) == 0 and (ops.dtype(d.fold) == .bfloat16 or ops.dtype(d.fold) == .float16)) {
             const qf = try quantizeFold(&g, d.fold, 64);
             d.fold_q = try at.keep(qf[0]);
@@ -842,19 +853,29 @@ fn quantizeDense(g: *Graph, w: Array, bits: u32) !Linear {
     return own;
 }
 
-/// Reads the sidecar's tensors (a layer's under `layers.N.`), owned by the drafter.
+/// Reads the sidecar's tensors (a layer's under `layers.N.`, all under `prefix`), owned by the drafter.
 pub const At = struct {
     owned: *std.ArrayList(Array),
-    w: *const Weights,
+    src: @import("../../abi/quant.zig").Source,
     g: *Graph,
+    prefix: []const u8 = "",
+    /// Let the source's handle go once the graph holds one.
+    release: bool = false,
     layer: ?u32 = null,
 
     /// A new handle the graph owns.
     pub fn raw(a: At, leaf: []const u8) !Array {
-        var buf: [160]u8 = undefined;
-        const name = if (a.layer) |i| try std.fmt.bufPrint(&buf, "layers.{d}.{s}", .{ i, leaf }) else leaf;
-        const x = a.w.get(name) orelse return error.MissingWeight;
-        return a.g.keep(x);
+        return (try a.opt(leaf)) orelse error.MissingWeight;
+    }
+
+    pub fn opt(a: At, leaf: []const u8) !?Array {
+        var buf: [192]u8 = undefined;
+        const name = if (a.layer) |i| try std.fmt.bufPrint(&buf, "{s}layers.{d}.{s}", .{ a.prefix, i, leaf }) else try std.fmt.bufPrint(&buf, "{s}{s}", .{ a.prefix, leaf });
+        const x = a.src.tensor(name);
+        if (x.ctx == null) return null;
+        const out = try a.g.keep(.{ .ctx = x.ctx });
+        if (a.release) _ = a.src.releaseTensor(x);
+        return out;
     }
 
     pub fn keep(a: At, x: Array) !Array {

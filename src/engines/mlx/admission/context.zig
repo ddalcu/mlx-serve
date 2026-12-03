@@ -11,12 +11,14 @@ const system_vars = @import("../../../sdk/util/system.zig");
 const testing = std.testing;
 const http_server = @import("../../../host/http/server.zig");
 
-const manualContext = @import("../../../host/http/server.zig").manualContext;
+const owner = @import("../../../host/registry/served_context.zig");
+const contextCeiling = @import("../../../host/registry/memory_ceiling.zig").contextCeiling;
 const physicalMemoryCeiling = @import("../../../host/registry/memory_ceiling.zig").physicalMemoryCeiling;
 const currentGpuMemoryCeiling = @import("../../../host/registry/memory_ceiling.zig").currentGpuMemoryCeiling;
 const defaultKvBits = @import("bills.zig").defaultKvBits;
 const prefillTransientReserve = @import("bills.zig").prefillTransientReserve;
 const pinPrefillChunk = @import("prefill_chunk.zig").pinPrefillChunk;
+const staticChunk = @import("prefill_chunk.zig").staticPrefillChunk;
 const ctxCacheShare = @import("hot_cache_plan.zig").ctxCacheShare;
 const resolvedContextForLoad = @import("hot_cache_plan.zig").resolvedContextForLoad;
 const CTX_SIZING_CACHE_RESERVE = @import("hot_cache_plan.zig").CTX_SIZING_CACHE_RESERVE;
@@ -54,12 +56,6 @@ pub fn safeAutoContext(raw: u32) u32 {
     return @intCast(rounded);
 }
 
-/// This model's auto-context: memory ceiling with headroom, then capped by what
-/// the checkpoint actually supports. `contextCap` is the rope-derived window:
-/// `max_position_embeddings`, or `original_max_position_embeddings × factor` for
-/// a YaRN-scaled checkpoint — the same derivation vLLM applies to
-/// `max_model_len`, because a position past the scaled window aliases back
-/// inside the ramp rather than reading as a longer distance.
 /// The context the server advertises, from the largest context memory alone allows (85%
 /// margin on the memory number, checkpoint cap afterwards). Shared by the load-time session
 /// bill and the boot-time sizer so the two cannot spell the relation two ways.
@@ -68,54 +64,65 @@ pub fn autoContextFrom(memory_ctx: u32, ctx_cap: u32) u32 {
     return if (ctx_cap > 0) @min(with_headroom, ctx_cap) else with_headroom;
 }
 
-fn autoContextFor(config: *const model_mod.ModelConfig) u32 {
-    return autoContextFrom(computeMemoryContext(config), config.contextCap());
-}
-
-/// Freeze this model's auto-context at load time. Idempotent; a no-op (and
-/// never a write) when `--ctx-size` pinned it explicitly. Returns the value
-/// `getEffectiveContextLength` will report from now on.
-///
-/// Called once per model, at startup for the `--model` primary and right after
-/// an on-demand load. The advertised context must not drift: agent CLIs read it
-/// once (pi/opencode never re-read `/v1/models`) and budget their own
-/// `max_tokens` against it for the rest of the session.
-pub fn pinAutoContext(config: *model_mod.ModelConfig) u32 {
-    // Order is load-bearing: the sizer bills THIS chunk's transient reserve and
-    // the admission guard bills the same frozen value, so the width has to be
-    // resolved before any context is computed from it. Pinned even under an
-    // explicit `--ctx-size`, because the guard reads it on every request.
-    _ = pinPrefillChunk(config);
-    if (manualContext(config) > 0) return manualContext(config);
-    if (config.pinned_context == 0) {
-        config.pinned_context = autoContextFor(config);
-    }
-    return config.pinned_context;
-}
-
-/// The startup line for a context `pinAutoContext` just froze: where the number came from.
-pub fn logPinnedContext(config: *const model_mod.ModelConfig, pinned: u32) void {
-    if (manualContext(config) > 0) {
-        log.info("Context size: {d} tokens (manual)\n", .{manualContext(config)});
-    } else {
-        const memory_ctx = computeMemoryContext(config);
-        const memory_allows = safeAutoContext(memory_ctx);
-        const rope_ctx = config.contextCap();
-        if (rope_ctx > 0 and pinned >= rope_ctx) {
-            // The checkpoint's own maximum binds; memory had room to spare.
-            log.info("Context size: {d} tokens (auto: the model's maximum; memory would allow {d}) [pinned]\n", .{ pinned, memory_allows });
-        } else {
-            log.info("Context size: {d} tokens (auto: {d}% of the {d}-token memory ceiling, reserving headroom) [pinned]\n", .{ pinned, auto_ctx_safety_pct, memory_ctx });
-        }
-    }
-}
-
+/// The served context every reader uses: the record the owner decided (`host/registry/served_context.zig`), or for
+/// a config no load decided (tests, the offline run) the same decision over the same static inputs, not stored.
 pub fn getEffectiveContextLength(config: *const model_mod.ModelConfig) u32 {
-    if (manualContext(config) > 0) return manualContext(config);
-    if (config.pinned_context > 0) return config.pinned_context;
-    // Not pinned yet (a discovery stub that was never loaded): compute from
-    // current GPU memory rather than a fixed 16K cap.
-    return autoContextFor(config);
+    if (config.served) |r| return r.tokens;
+    return owner.decide(unrecordedInputs(config, memoryLimitAt(config, staticChunk(config)))).tokens;
+}
+
+/// The owner's inputs this engine knows for `config`, `memory_limit` given.
+pub fn unrecordedInputs(config: *const model_mod.ModelConfig, memory_limit: u32) owner.Inputs {
+    return .{
+        .model_max = config.contextCap(),
+        .model_ctx = config.ctx_override,
+        .launch_ctx = http_server.serverState().server_config.max_context_size,
+        .memory_limit = memory_limit,
+    };
+}
+
+/// The context an operator set for this model, as the owner serves it (0 = auto): what the sizers bill as standing KV.
+pub fn manualServed(config: *const model_mod.ModelConfig) u32 {
+    if (config.served) |r| return if (r.manual()) r.tokens else 0;
+    const d = owner.decide(unrecordedInputs(config, 0));
+    return if (d.manual()) d.tokens else 0;
+}
+
+/// What a load-time bill takes as the context: the record's number (decided, or a load's bound), else the manual
+/// context (0 = auto: the bill sizes its own).
+pub fn recordedContext(config: *const model_mod.ModelConfig) u32 {
+    if (config.served) |r| return r.tokens;
+    return manualServed(config);
+}
+
+/// The memory limit the owner decides with: the largest context this model's own resident bill leaves room for
+/// under the static ceiling, with the 85% headroom. Freezes the prefill chunk it bills first (`pinPrefillChunk`).
+pub fn staticMemoryLimit(config: *model_mod.ModelConfig) u32 {
+    return memoryLimitAt(config, pinPrefillChunk(config));
+}
+
+fn memoryLimitAt(config: *const model_mod.ModelConfig, pinned_chunk: u32) u32 {
+    if (config.num_attention_heads == 0) return 0;
+    const kv_bits: u64 = defaultKvBits(config);
+    const chunk: u64 = @intCast(config.cappedPrefillChunk(generate_mod.effectivePrefillChunk(
+        config.prefillScoreHeadDim(),
+        config.num_attention_heads,
+        0,
+        config.has_sliding_window,
+        config.isMoe(),
+        config.longCtxGated(),
+        pinned_chunk,
+    )));
+    const ceiling = contextCeiling();
+    const resident = config.resident_bill;
+    const transient = prefillTransientReserve(config, kv_bits, chunk);
+    return safeAutoContext(safeContextForBudget(
+        ceiling,
+        resident,
+        ctxCacheShare(ctxSizingCacheReserve(config), ceiling, resident, transient) +| transient,
+        sessionBytesPerToken(config, kv_bits),
+        0,
+    ));
 }
 
 /// PURE budget math (no MLX/Metal calls — unit-testable): the largest context
@@ -168,7 +175,7 @@ pub fn safeContextForBudget(
 /// `safeContextForBudget` for the steady-state reservation rationale.
 /// `computeMemoryContext` capped by the checkpoint's `max_position_embeddings`.
 /// This is the raw "largest context that fits" figure — reported in logs and
-/// `/props` for diagnostics. The context we actually SERVE is `autoContextFor`,
+/// `/props` for diagnostics. The context we actually SERVE is the owner's record,
 /// which reserves headroom below it.
 pub fn computeMaxSafeContext(config: *const model_mod.ModelConfig) u32 {
     const memory_ctx = computeMemoryContext(config);
@@ -244,7 +251,7 @@ test "safeAutoContext leaves headroom below the memory ceiling and rounds to 102
     }
 }
 
-test "autoContextFor: the safety margin applies to MEMORY, never to the model's own max" {
+test "the unrecorded context: the safety margin applies to MEMORY, never to the model's own max" {
     const original = http_server.serverState().server_config.max_context_size;
     defer http_server.serverState().server_config.max_context_size = original;
     http_server.serverState().server_config.max_context_size = 0;
@@ -253,10 +260,8 @@ test "autoContextFor: the safety margin applies to MEMORY, never to the model's 
     defer system_vars.osReserveOverride().* = orig_reserve;
     system_vars.osReserveOverride().* = 0;
 
-    // A tiny model whose `max_position_embeddings` is far below anything memory
-    // could constrain: it must get its FULL declared context, un-margined.
-    // (Regression: applying 85% AFTER the model-max clamp shaved 15% off a
-    // 131,072-token checkpoint that fits in RAM with room to spare.)
+    // A tiny model whose `max_position_embeddings` is far below anything memory could constrain: it gets its FULL
+    // declared context, un-margined.
     var small = model_mod.ModelConfig{};
     small.max_position_embeddings = 4096;
     small.num_attention_heads = 8;
@@ -265,65 +270,50 @@ test "autoContextFor: the safety margin applies to MEMORY, never to the model's 
     small.head_dim = 64;
     small.hidden_size = 512;
     small.intermediate_size = 1024;
-    // Free RAM is shared with the other test shards: a box too short for the margined 4096 proves nothing here.
-    if (safeAutoContext(computeMemoryContext(&small)) < 4096) return error.SkipZigTest;
-    try testing.expectEqual(@as(u32, 4096), autoContextFor(&small));
+    if (memoryLimitAt(&small, staticChunk(&small)) < 4096) return error.SkipZigTest;
+    try testing.expectEqual(@as(u32, 4096), getEffectiveContextLength(&small));
 
-    // No declared max: fall back to the margined memory ceiling.
+    // No declared max: the margined memory limit.
     var unbounded = small;
     unbounded.max_position_embeddings = 0;
-    const got = autoContextFor(&unbounded);
-    try testing.expect(got > 0);
-    try testing.expectEqual(safeAutoContext(computeMemoryContext(&unbounded)), got);
+    try testing.expectEqual(memoryLimitAt(&unbounded, staticChunk(&unbounded)), getEffectiveContextLength(&unbounded));
 }
 
-test "getEffectiveContextLength returns the PINNED value, not a fresh memory reading" {
+test "getEffectiveContextLength reads the record, and nothing moves it but the owner" {
     const original = http_server.serverState().server_config.max_context_size;
     defer http_server.serverState().server_config.max_context_size = original;
-    http_server.serverState().server_config.max_context_size = 0; // auto
-
-    var config = model_mod.ModelConfig{};
-    config.max_position_embeddings = 131072;
-    config.num_attention_heads = 8;
-    config.num_hidden_layers = 42;
-    config.num_key_value_heads = 2;
-    config.head_dim = 256;
-
-    // Once pinned, the advertised context must NOT move — clients budget
-    // against it, and a fresh memory reading drifts with system load.
-    config.pinned_context = 12345;
-    try testing.expectEqual(@as(u32, 12345), getEffectiveContextLength(&config));
-    try testing.expectEqual(@as(u32, 12345), getEffectiveContextLength(&config));
-
-    // ...but an explicit --ctx-size still wins.
-    http_server.serverState().server_config.max_context_size = 4096;
-    try testing.expectEqual(@as(u32, 4096), getEffectiveContextLength(&config));
-}
-
-test "pinAutoContext is idempotent and a no-op under --ctx-size" {
-    const original = http_server.serverState().server_config.max_context_size;
-    defer http_server.serverState().server_config.max_context_size = original;
-
-    var config = model_mod.ModelConfig{};
-    config.max_position_embeddings = 131072;
-    config.num_attention_heads = 8;
-    config.num_hidden_layers = 42;
-    config.num_key_value_heads = 2;
-    config.head_dim = 256;
-
     http_server.serverState().server_config.max_context_size = 0;
-    const first = pinAutoContext(&config);
-    try testing.expect(first > 0);
-    try testing.expectEqual(first, config.pinned_context);
-    // Second call must not re-read memory and shift the value.
-    try testing.expectEqual(first, pinAutoContext(&config));
 
-    // Explicit --ctx-size: never overwrite, always report the override.
-    var manual = model_mod.ModelConfig{};
-    manual.max_position_embeddings = 131072;
-    http_server.serverState().server_config.max_context_size = 8192;
-    try testing.expectEqual(@as(u32, 8192), pinAutoContext(&manual));
-    try testing.expectEqual(@as(u32, 0), manual.pinned_context);
+    var config = model_mod.ModelConfig{};
+    config.max_position_embeddings = 131072;
+    config.num_attention_heads = 8;
+    config.num_hidden_layers = 42;
+    config.num_key_value_heads = 2;
+    config.head_dim = 256;
+    var record: owner.ServedContext = .{ .tokens = 12345, .state = .decided };
+    config.served = &record;
+    try testing.expectEqual(@as(u32, 12345), getEffectiveContextLength(&config));
+    // A flag read after the load does not reach a decided record.
+    http_server.serverState().server_config.max_context_size = 4096;
+    try testing.expectEqual(@as(u32, 12345), getEffectiveContextLength(&config));
+}
+
+test "the static memory limit prices the model's own resident bill under the static ceiling, never memory in use" {
+    const orig_reserve = system_vars.osReserveOverride().*;
+    defer system_vars.osReserveOverride().* = orig_reserve;
+    system_vars.osReserveOverride().* = 0;
+    var cfg = model_mod.ModelConfig{};
+    cfg.max_position_embeddings = 131072;
+    cfg.num_attention_heads = 8;
+    cfg.num_hidden_layers = 42;
+    cfg.num_key_value_heads = 2;
+    cfg.head_dim = 256;
+    const light = memoryLimitAt(&cfg, 2048);
+    cfg.resident_bill = contextCeiling() / 2;
+    const heavy = memoryLimitAt(&cfg, 2048);
+    try testing.expect(heavy < light);
+    // The same inputs give the same number, whatever else the box holds.
+    try testing.expectEqual(heavy, memoryLimitAt(&cfg, 2048));
 }
 
 test "getEffectiveContextLength uses ctx_size override" {

@@ -2281,8 +2281,8 @@ test "RGBA tensor PNG roundtrip preserves transparent and half-transparent pixel
     var width: c_int = 0;
     var height: c_int = 0;
     var channels: c_int = 0;
-    const decoded = stb.stbi_load_from_memory(bytes.ptr, @intCast(bytes.len), &width, &height, &channels, 4);
-    try testing.expect(decoded != null);
+    const decoded = stb.stbi_load_from_memory(bytes.ptr, @intCast(bytes.len), &width, &height, &channels, 4) orelse
+        return error.TestUnexpectedResult;
     defer stb.stbi_image_free(decoded);
     try testing.expectEqual(@as(c_int, 4), channels);
     try testing.expectEqual(@as(c_int, 3), width);

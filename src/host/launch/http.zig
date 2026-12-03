@@ -39,7 +39,11 @@ pub fn handleLaunchScript(allocator: std.mem.Allocator, stream: *Conn, raw_path:
     var model_buf: [1024]u8 = undefined;
     const entry = launch_mod.pickEntry(models.entries, queryModel(&model_buf, raw_path)) orelse
         return sendErrorResponse(allocator, stream, "404 Not Found", "invalid_request_error", "no such chat model on this server", 404);
-    const script = try launch_mod.remoteScript(allocator, kind.?, base_url, entry.id, entry.budget, models.entries);
+    var refusal_buf: [320]u8 = undefined;
+    if (launch_mod.noNumberRefusal(&refusal_buf, entry)) |why| return sendErrorResponse(allocator, stream, "409 Conflict", "invalid_request_error", why, 409);
+    const baked = try launch_mod.bakeable(allocator, models.entries);
+    defer allocator.free(baked);
+    const script = try launch_mod.remoteScript(allocator, kind.?, base_url, entry.id, entry.budget, baked);
     defer allocator.free(script);
     try sendResponse(stream, "200 OK", "text/plain; charset=utf-8", script);
 }

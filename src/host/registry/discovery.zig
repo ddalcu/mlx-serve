@@ -812,6 +812,13 @@ pub const StubMeta = struct {
     hidden_size: u32 = 0,
     num_hidden_layers: u32 = 0,
     max_position_embeddings: u32 = 0,
+    /// A plugin's stub parse filled this (`applyServedStub`).
+    served_pack: bool = false,
+    /// A served pack's shell `context_cap`, the context it serves at most (`ModelConfig.contextCap`; 0 = uncapped).
+    context_cap: u32 = 0,
+    /// A served pack whose weights stream (`Caps.streamed_weights`), or that can on `stream_experts`.
+    streamed: bool = false,
+    experts_stream: bool = false,
     quant_bits: u32 = 0,
     is_moe: bool = false,
     /// The dir ships an MTP head (sidecar or in-checkpoint) the server can load.
@@ -964,6 +971,10 @@ fn applyServedStub(meta: *StubMeta, st: mlx_engine.PluginStub) void {
     meta.hidden_size = st.shell.hidden_size;
     meta.num_hidden_layers = st.shell.num_hidden_layers;
     meta.max_position_embeddings = std.math.cast(u32, st.shell.max_position_embeddings) orelse std.math.maxInt(u32);
+    meta.served_pack = true;
+    meta.context_cap = std.math.cast(u32, st.shell.context_cap) orelse std.math.maxInt(u32);
+    meta.streamed = st.caps.streamed_weights;
+    meta.experts_stream = st.caps.experts_stream;
     meta.quant_bits = st.shell.quant.bits;
     meta.is_moe = st.caps.moe;
     meta.has_vision = st.caps.images;

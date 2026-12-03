@@ -638,7 +638,7 @@ test "qsa select kernel: past the bias's f32 resolution the chain's tie rule is 
     const big: f32 = 625.0;
     try testing.expectEqual(big - 1369 * eps, big - 1370 * eps);
 
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const ratio: c_int = 4;
@@ -707,7 +707,7 @@ test "qsa select kernel: past the bias's f32 resolution the chain's tie rule is 
 test "qsa select kernel: on a near-tie the exact rule and the bias trick DISAGREE, and the kernel takes the exact one" {
     // The bias is exact only on exact ties: at nb = 262144 it spans 0.026, so a genuinely higher
     // score loses to a lower-indexed rival. torch.topk and the kernel take the higher score.
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const nb: c_int = 262144;
@@ -758,7 +758,7 @@ test "qsa select kernel: on a near-tie the exact rule and the bias trick DISAGRE
 }
 
 test "qsa select kernel: the config is cached per FULL shape and rebuilt when rows or nb change" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const k: c_int = 8;
@@ -922,7 +922,7 @@ test "qsa select split: declines above the width floor and below the nb floor" {
     try testing.expect(qsaSelectSplitServes(15, 65536, k));
     try testing.expect(qsaSelectSplitServes(7, 215000, k));
 
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const prev = qsa_select_split_override;
@@ -1016,7 +1016,7 @@ test "qsa select split: the fused radix-select IS the exact top-k" {
 }
 
 test "qsa select split: kill switch off uses the single-threadgroup kernel" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const prev = qsa_select_split_override;
@@ -1051,7 +1051,7 @@ test "qsa select split: kill switch off uses the single-threadgroup kernel" {
 }
 
 test "qsa select split: the config is cached per FULL shape and rebuilt when rows change" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const prev = qsa_select_split_override;

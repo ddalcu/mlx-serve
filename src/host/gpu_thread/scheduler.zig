@@ -47,6 +47,8 @@ pub const BatchVerdict = enum {
     pad_waste,
     /// A spoken reply: one row a slot, its frames drawn between forwards.
     speech,
+    /// The request names a `--lora-module` adapter: one forward serves one adapter, so it decodes alone.
+    adapter,
 };
 
 /// Options for re-clamping the hot-cache budgets after residency changed.
@@ -271,6 +273,8 @@ pub const Scheduler = struct {
     digest_mu: std.Io.Mutex = .init,
 
     max_concurrent: u32,
+    /// The launch's `--no-batched-decode` (`LoadParams`), read by admission.
+    no_batched_decode: bool,
     /// Phase A7 test hook: when true, `runDecodeTick` forces the batched
     /// kernel even at `active.len == 1`. Set via the `MLX_SERVE_FORCE_BATCHED`
     /// environment variable (`=1` to enable). Test-only — production uses

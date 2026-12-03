@@ -1027,7 +1027,11 @@ padded 59k rows per tick. Fix: `KVCache.kvLenForBatching` reads the first attent
 ### PLE prefill measures table reads, never infers residency
 Defect: a cold 29.8 GiB n-gram table gave 1.6-3.0 s TTFT after startup though the KV was short; one slow sample later
 put a warm table on the slower pool (#821). Fix: `NgramTable.calibrateArm` measures both read arms on the inference
-thread before and after warming, median of 5 trials; explicit overrides win.
+thread before and after warming, median of 5 trials; explicit overrides win. A warm verdict could still hold a boot on
+the slower pool (#1392): the serial arm sampled the table's first half and the pool its second, which the page cache
+can hold unequally. Fix: the arms sample alternate stripes of the whole table, and a POOLED warm verdict is re-measured
+on fresh rows (6 times at most) until one reads SERIAL. Guard: `ngram prefill calibration: both arms sample the whole
+table ...`, `... a POOLED warm verdict is re-measured ...`.
 
 ### A contaminated round-cost cell that no trial could re-measure
 Defect: the 27B pack benched 51 tok/s on a day it did 66: a persisted w2 cell read 3x w1, so the plan never left width
@@ -1727,3 +1731,32 @@ restorable. Fix: the prefill keeps the rings' window at the prompt's end (`KVCac
 checkpoint), the entry holds it while its own rings cannot restore there (`Entry.ring_tail`, billed) and the restore
 binds it (`restoreRingTail`). Guards: `HotPrefixCache: a prompt that leaves a long answer early restores the rings' rows
 kept at its prompt end`, `... a plain-attention ring restores at the prompt's end after a long answer moved it`.
+
+### The advertised context was not the context the load served (13 one-path fixes)
+Defect: a DeepSeek-V4.1 EXL3 streamed pack advertised 1,048,576 while its bank was billed for 262,144; a 300K prompt
+prefilled 32 chunks, then failed with a 500 that named neither number. Other rows: a llama.cpp stub at the trained
+length the load never opened, an outside engine under `--ctx-size`, a reload re-pinned from the memory of that moment.
+Cause: ten places picked a context from their own inputs; the host advertised its pick before the runtime made its own,
+and a plugin bank had no way to report back (#1131 deleted the one that existed). Fix: one owner
+(`host/registry/served_context.zig`) decides one record per entry from static inputs, asks engines (`context_for`) and
+plugins (`LoadCtx.reportGrant`), confirms before ready; every reader reads it. A plugin built before the grant still
+loads: it serves the context it was asked for, and the host warns that it should report. Rule: no code but the owner computes,
+clamps or writes a context. Guards: the `decide`/`confirm`/`begin` tests, `dsv41 bank: the host's ask reaches the bank`.
+
+### A music model loaded beside DeepSeek-V4.1 made every agent turn re-read 277k tokens
+Defect: after an agent generated one ACE-Step clip, each DeepSeek-V4.1 turn prefilled its whole ~277k-token context
+cold (1:14 a turn, from ~1 s). Cause: the load re-clamped the hot cache against free memory (`budget revised 2048 -> 0
+MB`); a module-state model reuses a prefix only through a ~1 GB snapshot, so every commit was declined, and the idle
+media model held the room until something unloaded it. Fix: a prefill whose cache a revise cut by over a quarter
+first unloads the least recently used idle media model, one per cut, then re-clamps grow-only (`reclaimSqueezedCache`,
+`squeezed_from`); a media job that grew active memory re-checks the budgets, since the weights land at the first job.
+Guard: `a squeezed hot cache takes its room back from an idle media model, never a held one or a chat model`.
+
+### Concurrent greedy requests answered differently from a solo run
+Defect: two identical temperature=0 requests gave different answers from each other and from one request alone.
+Cause: concurrent requests batch-decode, and a batched group is not row-exact across batch widths — the batched
+attention arm reduces in a different order than the solo arm (~1e-4), so a near-tie argmax flips; a slot that joins
+mid-generation also sits at a different decode position than a solo run ever visits. Fix: `--no-batched-decode` holds
+every slot single-flight, one request decoding at a time per model on the serial path. Rule: `--max-concurrent` sizes
+the queue and boundary admission, never the decode path; determinism is the flag's job. Guards: the `slotSingleFlight`
+test + the `--no-batched-decode` arm of `tests/test_batched_equivalence.sh`.

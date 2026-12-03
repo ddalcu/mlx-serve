@@ -119,6 +119,24 @@ class APIClient {
     private let pollSession = URLSession(configuration: .ephemeral)
     private let decoder = JSONDecoder()
 
+    /// Tokenizes text with the active local tokenizer. This excludes the chat
+    /// template, so callers also reserve envelope/tool overhead and headroom.
+    func contextTokenCount(port: UInt16, text: String) async throws -> Int {
+        var request = URLRequest(url: serverURL(port: port, path: "/tokenize"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 60
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("close", forHTTPHeaderField: "Connection")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["content": text])
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            throw APIError.badStatus(code: (response as? HTTPURLResponse)?.statusCode ?? 0,
+                                     detail: APIError.errorDetail(fromBody: data))
+        }
+        struct Tokens: Decodable { let tokens: [Int] }
+        return try JSONDecoder().decode(Tokens.self, from: data).tokens.count
+    }
+
     /// Build a URL pointing at the server, honouring `host`. The settings
     /// field is free text, so anything that does not form a valid URL falls
     /// back to loopback instead of trapping — a 1 s health poll must be able
@@ -219,6 +237,12 @@ class APIClient {
         // Encoder-only entries advertise "embeddings" even as unloaded stubs
         // (the server peeks model_type at discovery); architecture is the
         // belt-and-suspenders signal for loaded entries.
+        let yarn = meta["yarn"] as? [String: Any]
+        var yarnJSON: String?
+        if let ov = yarn?["overrides"] as? [String: Any],
+           let data = try? JSONSerialization.data(withJSONObject: ov, options: [.sortedKeys]) {
+            yarnJSON = String(data: data, encoding: .utf8)
+        }
         let supportsEmbeddings = caps.contains("embeddings")
             || (meta["architecture"] as? String) == "bert"
         return ModelInfo(
@@ -229,6 +253,8 @@ class APIClient {
             vocabSize: meta["vocab_size"] as? Int ?? 0,
             contextLength: meta["context_length"] as? Int ?? 0,
             modelMaxTokens: meta["model_max_tokens"] as? Int ?? 0,
+            yarnOverrides: yarnJSON,
+            yarnWindow: yarn?["window"] as? Int ?? 0,
             architecture: meta["architecture"] as? String ?? "",
             engineName: meta["engine"] as? String ?? "",
             isMoE: meta["is_moe"] as? Bool ?? false,

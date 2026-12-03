@@ -506,7 +506,7 @@ final class MCPManager: ObservableObject, MCPToolRouting {
                         }
                         return
                     }
-                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    try? await Task.sleep(nanoseconds: 25_000_000)
                 }
             }
             // Belt-and-suspenders: hard cap in case neither path fires (process is alive but
