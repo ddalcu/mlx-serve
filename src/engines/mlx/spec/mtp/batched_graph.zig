@@ -44,7 +44,7 @@ pub const MtpBatchedGraph = struct {
 /// Compute `max(target_rows - proposal, 0)`, falling back per-row to
 /// `target_rows` when residual mass underflows (`<= 1e-12`) or `proposal`
 /// has a non-finite entry (otherwise `log(0)` makes 2D categorical emit token 0).
-fn guardedResidualRows(target_rows: mlx.mlx_array, proposal: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
+pub fn guardedResidualRows(target_rows: mlx.mlx_array, proposal: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
     const zero = mlx.mlx_array_new_float(0.0);
     defer _ = mlx.mlx_array_free(zero);
     const eps = mlx.mlx_array_new_float(1e-12);
@@ -709,7 +709,7 @@ test "MTP TokenV3 full Qwen3.8 vocabulary graph stays finite at depth three" {
 
 test "batched corrections: zero-sum residual (q >= p on 1-hot p) falls back to p and never emits token 0" {
     const s = mlx.gpuStream();
-    // 1-hot target p on non-zero tokens while proposal q >= p on p's support.
+    // f32 rounding: q(t) rounds to 1.0 while drafted q(d) stays positive (1e-8), so max(p - q, 0) == 0.
     const p_data = [_]f32{
         0, 0, 1.0, 0, // row 0: 1-hot at token 2
         0, 0, 0, 1.0, // row 1: 1-hot at token 3
@@ -720,17 +720,16 @@ test "batched corrections: zero-sum residual (q >= p on 1-hot p) falls back to p
     defer _ = mlx.mlx_array_free(probs_all);
 
     const id_shape = [_]c_int{1};
-    const d0_data: i32 = 2;
-    const d1_data: i32 = 3;
+    const d0_data: i32 = 1;
+    const d1_data: i32 = 1;
     const d0 = mlx.mlx_array_new_data(&d0_data, &id_shape, 1, .int32);
     defer _ = mlx.mlx_array_free(d0);
     const d1 = mlx.mlx_array_new_data(&d1_data, &id_shape, 1, .int32);
     defer _ = mlx.mlx_array_free(d1);
     const drafts = [_]mlx.mlx_array{ d0, d1 };
 
-    // Improper/overshooting drafter law q where q >= p across p's support.
-    const q_data0 = [_]f32{ 0.05, 0.05, 1.01, 0.0 };
-    const q_data1 = [_]f32{ 0.0, 0.1, 0.0, 1.0 };
+    const q_data0 = [_]f32{ 0.0, 1e-8, 1.0, 0.0 };
+    const q_data1 = [_]f32{ 0.0, 1e-8, 0.0, 1.0 };
     const q_shape = [_]c_int{ 1, 4 };
     const q0 = mlx.mlx_array_new_data(&q_data0, &q_shape, 2, .float32);
     defer _ = mlx.mlx_array_free(q0);

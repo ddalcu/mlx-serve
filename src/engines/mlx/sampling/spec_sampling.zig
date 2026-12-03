@@ -44,13 +44,6 @@ pub fn probsAllPositions(logits_3d: mlx.mlx_array, sampling: SamplingParams, s: 
         current = masked;
     }
 
-    {
-        var sanitized = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(sanitized);
-        try sanitizeNanLogits(&sanitized, current, s);
-        _ = mlx.mlx_array_free(current);
-        current = sanitized;
-    }
 
     if (sampling.temperature != 1.0) {
         const t = mlx.mlx_array_new_float(sampling.temperature);
@@ -212,30 +205,9 @@ pub fn probsAtLastPos(logits_3d: mlx.mlx_array, sampling: SamplingParams, s: mlx
 /// `q` handed to `specAcceptProb` breaks exactness silently, so both sides
 /// come through here. Row-independent, so it serves a single `[1, V]` row and
 /// a whole `[m, V]` block identically.
-/// Replace NaN logits with `-inf` so partial-NaN rows do not poison downstream
-/// max/argsort/softmax, while keeping intentional `-inf` suppress masks.
-fn sanitizeNanLogits(res: *mlx.mlx_array, logits: mlx.mlx_array, s: mlx.mlx_stream) !void {
-    var not_nan = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(not_nan);
-    try mlx.check(mlx.mlx_equal(&not_nan, logits, logits, s));
-    const neg_inf_f32 = mlx.mlx_array_new_float(-std.math.inf(f32));
-    defer _ = mlx.mlx_array_free(neg_inf_f32);
-    var neg_inf = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(neg_inf);
-    try mlx.check(mlx.mlx_astype(&neg_inf, neg_inf_f32, mlx.mlx_array_dtype(logits), s));
-    try mlx.check(mlx.mlx_where(res, not_nan, logits, neg_inf, s));
-}
-
 fn filteredProbsRows(owned_rows: mlx.mlx_array, sampling: SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
     var current = owned_rows;
     errdefer _ = mlx.mlx_array_free(current);
-    {
-        var sanitized = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(sanitized);
-        try sanitizeNanLogits(&sanitized, current, s);
-        _ = mlx.mlx_array_free(current);
-        current = sanitized;
-    }
     // Apply temperature → top-k → top-p → min-p (same order as `sampleTokenLazy`).
 
     if (sampling.temperature != 1.0) {
@@ -980,39 +952,3 @@ test "spec sampling exactness: a SHORTLIST proposal (q zero off the top-k) still
     for (off_shortlist) |i| try testing.expect(counts[i] > 0);
 }
 
-test "probsAllPositions sanitizes NaN logits under min_p and top_p" {
-    const s = mlx.gpuStream();
-    const nan = std.math.nan(f32);
-    const logits_data = [_]f32{
-        nan, -1.0, 4.0, 3.0,
-        0.0, nan,  5.0, -2.0,
-    };
-    const shape = [_]c_int{ 1, 2, 4 };
-    const logits = mlx.mlx_array_new_data(&logits_data, &shape, 3, .float32);
-    defer _ = mlx.mlx_array_free(logits);
-
-    const configs = [_]SamplingParams{
-        .{ .temperature = 1.0, .min_p = 0.05, .top_p = 1.0 },
-        .{ .temperature = 1.0, .min_p = null, .top_p = 0.95 },
-        .{ .temperature = 1.0, .min_p = 0.05, .top_p = 0.95 },
-    };
-    for (configs) |sp| {
-        const probs = try probsAllPositions(logits, sp, s);
-        defer _ = mlx.mlx_array_free(probs);
-        try mlx.check(mlx.mlx_array_eval(probs));
-        const data = mlx.mlx_array_data_float32(probs) orelse return error.InvalidDtype;
-        for (0..2) |row| {
-            var sum: f32 = 0;
-            for (0..4) |col| {
-                const v = data[row * 4 + col];
-                try testing.expect(std.math.isFinite(v));
-                try testing.expect(v >= 0.0);
-                sum += v;
-            }
-            try testing.expectApproxEqAbs(@as(f32, 1.0), sum, 1e-5);
-        }
-        // NaN slots (row 0 col 0, row 1 col 1) must have probability 0.
-        try testing.expectEqual(@as(f32, 0.0), data[0]);
-        try testing.expectEqual(@as(f32, 0.0), data[5]);
-    }
-}
