@@ -41,6 +41,7 @@ pub const LoadOpts = struct {
     keep_key: ?KeepKey = null,
     defer_qwen4_norms: bool = false,
     dsv41: bool = false,
+    nocache: bool = false,
     shard: []const u8 = "",
     owners: ?*const Owners = null,
     carriers: ?*const Carriers = null,
@@ -384,7 +385,7 @@ pub fn loadSafetensorsFile(
     var meta_map = mlx.mlx_map_string_to_string_new();
     defer _ = mlx.mlx_map_string_to_string_free(meta_map);
 
-    if (opts.dsv41 and comptime builtin.os.tag.isDarwin())
+    if ((opts.dsv41 or opts.nocache) and comptime builtin.os.tag.isDarwin())
         try @import("nocache_reader.zig").loadSafetensors(&tensor_map, &meta_map, path, s)
     else
         try mlx.check(mlx.mlx_load_safetensors(&tensor_map, &meta_map, path, s));

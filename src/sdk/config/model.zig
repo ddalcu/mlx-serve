@@ -5133,7 +5133,9 @@ pub fn loadModelWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []c
             try plugin_config.reparseWithSpan(io, allocator, model_dir, config, sp)
         else
             try config.applyLayerSpan(sp),
-        .shard => |sh| try config.applyShard(sh),
+        .shard => |sh| if (plugin_config.hasDist(config)) {
+            config.dist_shard = sh;
+        } else try config.applyShard(sh),
         .remote => |r| config.pairDsv41(.{ .lo = r.start, .hi = r.end, .worker = false }),
     };
     const PluginKeep = struct {
@@ -5155,15 +5157,17 @@ pub fn loadModelWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []c
     } else null;
     // A pack an outside quant plugin reads keeps its tensors as stored: the plugin reads its own dtypes.
     const keep_f16 = config.actDtype() == .float16 or @import("../quant/outside.zig").claimsPack(io, allocator, model_dir);
-    var weights = try loadWeightsOpt(io, allocator, model_dir, .{ .vision = load_vision, .audio_tower = config.qwen_audio != null or config.pluginHears(), .keep_f16 = keep_f16, .skip = if (config.isQwen4() and config.embedded_ple_payload_bytes != null) qwen4_exp.embeddedTensorName else null, .keep_key = plugin_keep, .defer_qwen4_norms = config.isQwen4(), .dsv41 = config.isDsv41(), .modelopt = config.modelopt });
+    var weights = try loadWeightsOpt(io, allocator, model_dir, .{ .vision = load_vision, .audio_tower = config.qwen_audio != null or config.pluginHears(), .keep_f16 = keep_f16, .skip = if (config.isQwen4() and config.embedded_ple_payload_bytes != null) qwen4_exp.embeddedTensorName else null, .keep_key = plugin_keep, .defer_qwen4_norms = config.isQwen4(), .dsv41 = config.isDsv41(), .nocache = config.dist_shard != null, .modelopt = config.modelopt });
     errdefer weights.deinit();
     // Still lazy here, so the other ranks' tensors are dropped before any byte is read.
-    // A `ModelTable.dist` plugin keeps global checkpoint layer names filtered by `keep_key`, without renumbering.
-    if (config.dist_span) |sp| if (!plugin_config.hasDist(config)) try retainPart(&weights, sp);
+    // A `ModelTable.dist` plugin keeps global checkpoint layer names filtered by `keep_key`, without renumbering,
+    // and slices its own tensor-parallel shards at `ModelTable.load`.
+    const plugin_dist = plugin_config.hasDist(config);
+    if (config.dist_span) |sp| if (!plugin_dist) try retainPart(&weights, sp);
     if (config.dist_dsv41) |p| try retainPart(&weights, Dsv41Keep{ .pair = p });
-    if (config.dist_shard) |sh| if (sh.rank != 0) try retainPart(&weights, TensorWorker{ .stages = sh.stages });
+    if (config.dist_shard) |sh| if (!plugin_dist and sh.rank != 0) try retainPart(&weights, TensorWorker{ .stages = sh.stages });
     if (config.modelopt) try modelopt_pack.adapt(&weights, model_dir, if (config.dist_span) |sp| sp.total else config.num_hidden_layers, config.swiglu_limit > 0.0, config.dist_span, config.dist_shard);
-    if (config.dist_shard) |sh| try shardExperts(&weights, sh, config.modelopt);
+    if (config.dist_shard) |sh| if (!plugin_dist) try shardExperts(&weights, sh, config.modelopt);
     if (config.isDsv41() and !(if (config.dist_dsv41) |p| p.worker else false)) try loadDsv41Residents(io, allocator, &weights, model_dir);
     if (config.isQwen4()) {
         defer reportF16Narrowing();

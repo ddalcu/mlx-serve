@@ -73,6 +73,12 @@ pub fn sharesModuleReadonlyState(self: *const Transformer) bool {
 /// Covers both the owned and the shared-readonly lists so a shared arch
 /// does not fall onto the generic wiring and pick up PLD by default.
 pub fn moduleSpecWiring(self: *const Transformer) bool {
+    // A tensor-parallel KV-cache plugin (`dist_peer.mode == .tensor`, `Caps.verify_truncates`) stays single-flight
+    // through `ownsModuleDecodeState` while rewinding rejected drafts via lockstep `cache.truncate`, so sidecar
+    // DFlash/DSpark speculation engages normally.
+    if (self.plugin) |b| if (b.dist_peer) |p| if (p.mode == .tensor) {
+        if (servedCaps(self)) |c| if (c.verify_truncates and !c.owns_decode_state) return false;
+    };
     return self.ownsModuleDecodeState() or self.sharesModuleReadonlyState();
 }
 
