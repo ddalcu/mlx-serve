@@ -383,9 +383,13 @@ enum H3TimeEstimate {
         let provenance: String
         switch source {
         case .hardwareModel(let hw):
-            provenance = hw.label.isEmpty ? "estimated" : "estimated for \(hw.label)"
+            provenance = hw.label.isEmpty
+                ? L10n.text("estimated")
+                : L10n.format("estimated for %@", hw.label)
         case .ownHistory(let runs):
-            provenance = runs == 1 ? "based on your last run" : "based on your last \(runs) runs"
+            provenance = runs == 1
+                ? L10n.text("based on your last run")
+                : L10n.format("based on your last %lld runs", Int64(runs))
         }
         return "\(duration(seconds)) — \(provenance)"
     }
@@ -395,13 +399,30 @@ enum H3TimeEstimate {
     /// one second — there is work left to do or we would not be printing a
     /// number, and "about 0 sec" beside a moving bar reads as a stuck job.
     static func duration(_ seconds: Double) -> String {
-        guard seconds.isFinite, seconds > 0 else { return "unknown" }
-        if seconds < 90 { return "about \(max(1, Int(seconds.rounded()))) sec" }
+        formatDuration(seconds, approximate: true)
+    }
+
+    static func span(_ seconds: Double) -> String {
+        formatDuration(seconds, approximate: false)
+    }
+
+    private static func formatDuration(_ seconds: Double, approximate: Bool) -> String {
+        guard seconds.isFinite, seconds > 0 else { return L10n.text("unknown") }
+        if seconds < 90 {
+            let s = Int64(max(1, Int(seconds.rounded())))
+            return approximate ? L10n.format("about %lld sec", s) : L10n.format("%lld sec", s)
+        }
         let minutes = Int((seconds / 60).rounded())
-        if minutes < 60 { return "about \(minutes) min" }
-        let h = minutes / 60
-        let m = minutes % 60
-        return m == 0 ? "about \(h) h" : "about \(h) h \(m) min"
+        if minutes < 60 {
+            let m = Int64(minutes)
+            return approximate ? L10n.format("about %lld min", m) : L10n.format("%lld min", m)
+        }
+        let h = Int64(minutes / 60)
+        let m = Int64(minutes % 60)
+        if m == 0 {
+            return approximate ? L10n.format("about %lld h", h) : L10n.format("%lld h", h)
+        }
+        return approximate ? L10n.format("about %lld h %lld min", h, m) : L10n.format("%lld h %lld min", h, m)
     }
 }
 
