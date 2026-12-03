@@ -74,6 +74,15 @@ for s in integration_test test_late_system_fold_warning test_lfm3 test_mid_syste
     ok "$s exits 0 with a SKIP" "$rc $(grep -qi skip <<< "$out" && echo SKIP)" "0 SKIP"
 done
 
+echo "── a matrix whose only model never boots FAILs ──"
+# RAN counts the models that came up, so a boot failure on the only model read as "nothing on this box": exit 0.
+mkdir -p "$TMP/boot/mlx-community/gemma-4-e4b-it-4bit"
+for s in test_format_matrix test_tool_matrix_small; do
+    MLX_SERVE_MODEL_ROOTS="$TMP/boot" BINARY=/usr/bin/false PORT=11391 MAX_MODEL_GB=1 \
+        bash "$(dirname "$0")/$s.sh" >/dev/null 2>&1 </dev/null
+    ok "$s: a model that never boots fails the run" "$?" "1"
+done
+
 unset MLX_SERVE_MODEL_ROOTS
 echo "── default roots ──"
 ok "~/.mlx-serve/models listed first when present" \
