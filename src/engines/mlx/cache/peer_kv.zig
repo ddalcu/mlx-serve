@@ -1,6 +1,6 @@
 //! Peer transfer of a prefix-cache entry whose state the engine owns (`KVCache` + hybrid SSM checkpoints) as the
 //! named tensors of a `peer_wire` envelope: every layer's K/V cut to the length the entry restores, and on a hybrid
-//! the checkpoint there. A plugin that owns its state (`ModuleBinding`) transfers through its own hooks instead.
+//! the checkpoints the match carries, the newest there. A plugin that owns its state (`ModuleBinding`) transfers through its own hooks instead.
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
@@ -14,12 +14,15 @@ const KVCache = transformer_mod.KVCache;
 const SSMCheckpoint = transformer_mod.SSMCheckpoint;
 const SSMCacheEntrySnapshot = transformer_mod.SSMCacheEntrySnapshot;
 
-/// The plugin header of a KV envelope. `kv`: per layer `initialized, offset, base, keep, window`; `ssm`: per layer of
-/// the checkpoint at the entry's length, whether it holds a conv and a recurrent state (empty without SSM layers).
+/// The plugin header of a KV envelope. `kv`: per layer `initialized, offset, base, keep, window`; `cps`: the hybrid's
+/// checkpoints, ascending, the last at the entry's length, each with per layer whether it holds a conv and a
+/// recurrent state (none without SSM layers).
 const Header = struct {
     step: usize,
     kv: []const [5]u64,
-    ssm: []const [2]bool,
+    cps: []const Checkpoint,
+
+    const Checkpoint = struct { pos: usize, ssm: []const [2]bool };
 };
 
 const kv_fields = [_][]const u8{ "k", "v", "ks", "kb", "vs", "vb" };
@@ -84,16 +87,18 @@ pub fn encode(allocator: std.mem.Allocator, m: prefix_cache_mod.HotPrefixCache.K
         }
     }
 
-    var ssm_meta: [][2]bool = &.{};
-    if (m.checkpoint) |cp| {
-        ssm_meta = try a.alloc([2]bool, cp.layers.len);
+    var cps_meta: std.ArrayList(Header.Checkpoint) = .empty;
+    for (m.checkpoints) |*cp| {
+        if (cp.layers.len == 0) continue; // a shed stub restores nothing
+        const ssm_meta = try a.alloc([2]bool, cp.layers.len);
         for (cp.layers, ssm_meta, 0..) |l, *meta, i| {
             if (l.aux_state.ctx != null or l.qsa_pooled.ctx != null or l.ple_prev_valid) return error.UnsupportedState;
             meta.* = .{ l.initialized and l.conv_state.ctx != null, l.initialized and l.ssm_state.ctx != null };
             for ([_]mlx.mlx_array{ l.conv_state, l.ssm_state }, ssm_fields, meta.*) |arr, field, present| {
-                if (present) try add(a, &names, &arrays, try std.fmt.allocPrint(a, "ssm.{d}.{s}", .{ i, field }), arr, s);
+                if (present) try add(a, &names, &arrays, try std.fmt.allocPrint(a, "ssm.{d}.{d}.{s}", .{ cps_meta.items.len, i, field }), arr, s);
             }
         }
+        try cps_meta.append(a, .{ .pos = cp.pos, .ssm = ssm_meta });
     }
 
     const vec = mlx.mlx_vector_array_new();
@@ -109,7 +114,7 @@ pub fn encode(allocator: std.mem.Allocator, m: prefix_cache_mod.HotPrefixCache.K
         for (dims, shape) |d, *o| o.* = @intCast(d);
         t.* = .{ .name = name, .dtype = try wireDtype(mlx.mlx_array_dtype(arr)), .shape = shape, .bytes = @as(u64, mlx.mlx_array_size(arr)) * mlx.mlx_array_itemsize(arr) };
     }
-    out.header = try std.json.Stringify.valueAlloc(a, Header{ .step = snap.step, .kv = kv_meta, .ssm = ssm_meta }, .{});
+    out.header = try std.json.Stringify.valueAlloc(a, Header{ .step = snap.step, .kv = kv_meta, .cps = cps_meta.items }, .{});
     out.tensors = tensors;
     out.arrays = try a.dupe(mlx.mlx_array, arrays.items);
     return out;
@@ -117,11 +122,11 @@ pub fn encode(allocator: std.mem.Allocator, m: prefix_cache_mod.HotPrefixCache.K
 
 pub const Decoded = struct {
     cache: KVCache,
-    /// The checkpoint at the entry's length on a hybrid; ownership passes to the commit.
+    /// A hybrid's checkpoints, ascending, the last at the entry's length; ownership passes to the commit.
     checkpoints: ?[]SSMCheckpoint,
 };
 
-/// `env` as a cache of `layers` layers (`hybrid`: with the checkpoint every SSM layer needs). Arrays copy the
+/// `env` as a cache of `layers` layers (`hybrid`: with the checkpoints every SSM layer needs). Arrays copy the
 /// payload; `allocator` must outlive the entry the commit makes of them. `error.BadEnvelope`: the header, names or
 /// shapes do not describe such a cache.
 pub fn decode(allocator: std.mem.Allocator, env: *const peer_wire.DecodedEnvelope, layers: usize, hybrid: bool) !Decoded {
@@ -129,7 +134,11 @@ pub fn decode(allocator: std.mem.Allocator, env: *const peer_wire.DecodedEnvelop
     defer scratch.deinit();
     const h = std.json.parseFromSliceLeaky(Header, scratch.allocator(), env.plugin_header, .{}) catch return error.BadEnvelope;
     const n = env.ids.len;
-    if (h.step != n or h.kv.len != layers or h.ssm.len != (if (hybrid) layers else 0)) return error.BadEnvelope;
+    if (h.step > n or h.kv.len != layers or (h.cps.len > 0) != hybrid) return error.BadEnvelope;
+    for (h.cps, 0..) |cp, c| {
+        const last = c + 1 == h.cps.len;
+        if (cp.ssm.len != layers or cp.pos == 0 or (last and cp.pos != n) or (!last and cp.pos >= h.cps[c + 1].pos)) return error.BadEnvelope;
+    }
 
     const used = try scratch.allocator().alloc(bool, env.tensors.len);
     @memset(used, false);
@@ -168,7 +177,7 @@ pub fn decode(allocator: std.mem.Allocator, env: *const peer_wire.DecodedEnvelop
             slot.* = try Take(env, used, try std.fmt.bufPrint(&name_buf, "kv.{d}.{s}", .{ i, field }), offset - base);
         }
     }
-    cache.step = n;
+    cache.step = h.step;
 
     var checkpoints: ?[]SSMCheckpoint = null;
     errdefer if (checkpoints) |cps| {
@@ -176,17 +185,64 @@ pub fn decode(allocator: std.mem.Allocator, env: *const peer_wire.DecodedEnvelop
         allocator.free(cps);
     };
     if (hybrid) {
-        const cps = try allocator.alloc(SSMCheckpoint, 1);
-        cps[0] = .{ .pos = n, .layers = &.{} };
+        const cps = try allocator.alloc(SSMCheckpoint, h.cps.len);
+        for (cps, h.cps) |*cp, meta| cp.* = .{ .pos = meta.pos, .layers = &.{} };
         checkpoints = cps;
-        cps[0].layers = try allocator.alloc(SSMCacheEntrySnapshot, layers);
-        for (cps[0].layers) |*l| l.* = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false };
-        for (cps[0].layers, h.ssm, 0..) |*l, present, i| {
-            if (present[0]) l.conv_state = try Take(env, used, try std.fmt.bufPrint(&name_buf, "ssm.{d}.conv", .{i}), null);
-            if (present[1]) l.ssm_state = try Take(env, used, try std.fmt.bufPrint(&name_buf, "ssm.{d}.state", .{i}), null);
-            l.initialized = present[0] or present[1];
+        for (cps, h.cps, 0..) |*cp, meta, c| {
+            cp.layers = try allocator.alloc(SSMCacheEntrySnapshot, layers);
+            for (cp.layers) |*l| l.* = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false };
+            for (cp.layers, meta.ssm, 0..) |*l, present, i| {
+                if (present[0]) l.conv_state = try Take(env, used, try std.fmt.bufPrint(&name_buf, "ssm.{d}.{d}.conv", .{ c, i }), null);
+                if (present[1]) l.ssm_state = try Take(env, used, try std.fmt.bufPrint(&name_buf, "ssm.{d}.{d}.state", .{ c, i }), null);
+                l.initialized = present[0] or present[1];
+            }
         }
     }
     for (used) |u| if (!u) return error.BadEnvelope;
     return .{ .cache = cache, .checkpoints = checkpoints };
+}
+
+test "peer kv decode: a header that does not describe this model or these tokens is a bad envelope" {
+    const cases = [_][]const u8{
+        "not json",
+        \\{"step":0,"kv":[[0,0,0,0,0]],"cps":[]}
+        , // one layer, the model has two
+        \\{"step":5,"kv":[[0,0,0,0,0],[0,0,0,0,0]],"cps":[]}
+        , // a step past the four tokens
+        \\{"step":4,"kv":[[1,5,0,0,0],[0,0,0,0,0]],"cps":[]}
+        , // a layer holding more rows than tokens
+        \\{"step":4,"kv":[[1,4,4,0,0],[0,0,0,0,0]],"cps":[]}
+        , // a ring with nothing left in view
+        \\{"step":4,"kv":[[0,0,0,0,0],[0,0,0,0,0]],"cps":[{"pos":4,"ssm":[[false,false],[false,false]]}]}
+        , // a checkpoint on a model with no SSM layers
+    };
+    const hybrid_cases = [_][]const u8{
+        \\{"step":4,"kv":[[0,0,0,0,0],[0,0,0,0,0]],"cps":[]}
+        , // a hybrid with no checkpoint
+        \\{"step":4,"kv":[[0,0,0,0,0],[0,0,0,0,0]],"cps":[{"pos":3,"ssm":[[false,false],[false,false]]}]}
+        , // the newest checkpoint short of the tokens
+        \\{"step":4,"kv":[[0,0,0,0,0],[0,0,0,0,0]],"cps":[{"pos":4,"ssm":[[false,false],[false,false]]},{"pos":4,"ssm":[[false,false],[false,false]]}]}
+        , // checkpoints out of order
+    };
+    for (cases ++ hybrid_cases, 0..) |header, i| {
+        const env: peer_wire.DecodedEnvelope = .{
+            .arena = std.heap.ArenaAllocator.init(std.testing.allocator),
+            .layout_key = 0,
+            .pack_identity = 0,
+            .settings = 0,
+            .prefix_key = 0,
+            .cache_key = 0,
+            .variant = 0,
+            .has_tools = false,
+            .quant_config = .dense,
+            .ids = &.{ 1, 2, 3, 4 },
+            .plugin_header = header,
+            .tensors = &.{},
+            .descriptors = &.{},
+            .payload = &.{},
+            .media = &.{},
+            .session = 0,
+        };
+        try std.testing.expectError(error.BadEnvelope, decode(std.testing.allocator, &env, 2, i >= cases.len));
+    }
 }

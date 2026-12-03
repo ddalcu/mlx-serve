@@ -429,6 +429,8 @@ const Entry = struct {
     cache_key: u64 = 0,
     /// `boundary.id` of a module entry's prefix key and tokens: how a session's tip names it.
     boundary: u64 = 0,
+    /// A text entry's X-Session-Key (`tagSession`), 0 when untagged: a session export sends its newest (`kvSessionMatch`).
+    session: u64 = 0,
     /// Stable identity for observers; `last_used` moves on every touch.
     id: u64 = 0,
     /// Snapshot of the live KVCache at end of generation. Owns refcount-shared
@@ -1987,18 +1989,45 @@ pub const HotPrefixCache = struct {
         return cp.pos;
     }
 
-    pub const KvExportMatch = struct { entry: *const Entry, n: usize, checkpoint: ?*const SSMCheckpoint };
+    pub const KvExportMatch = struct { entry: *const Entry, n: usize, checkpoints: []const SSMCheckpoint };
 
     /// The text entry restoring the most of `prompt_ids`, cut to that length: what a peer export of a model whose
-    /// engine owns its KV sends (`peer_kv`). A hybrid's length is its checkpoint's, the state that restores there.
-    pub fn kvExportMatch(self: *const HotPrefixCache, prompt_ids: []const u32, has_tools: bool, quant_config: kv_quant.KVQuantConfig, hybrid: bool) ?KvExportMatch {
+    /// engine owns its KV sends (`peer_kv`). A hybrid's length is its checkpoint's, the state that restores there,
+    /// sent with up to `keep - 1` checkpoints before it.
+    pub fn kvExportMatch(self: *const HotPrefixCache, prompt_ids: []const u32, has_tools: bool, quant_config: kv_quant.KVQuantConfig, hybrid: bool, keep: usize) ?KvExportMatch {
         const m = self.findBestRestorableMatch(prompt_ids, has_tools, &.{}, quant_config, hybrid, null) orelse return null;
         const e = &self.entries.items[m.idx];
-        const cp = if (hybrid) highestCheckpointAtOrBelow(e.ssm_checkpoints orelse return null, m.shared) orelse return null else null;
-        const n = if (cp) |c| c.pos else m.shared;
+        var n = m.shared;
+        var cps: []const SSMCheckpoint = &.{};
+        if (hybrid) {
+            const all = e.ssm_checkpoints orelse return null;
+            const cp = highestCheckpointAtOrBelow(all, m.shared) orelse return null;
+            const top = (@intFromPtr(cp) - @intFromPtr(all.ptr)) / @sizeOf(SSMCheckpoint) + 1;
+            cps = all[top -| keep..top];
+            n = cp.pos;
+        }
         // A restore only a ring tail serves stays here: the tail does not transfer.
         if (n == 0 or !ringRestores(&e.snapshot, n, prompt_ids.len)) return null;
-        return .{ .entry = e, .n = n, .checkpoint = cp };
+        return .{ .entry = e, .n = n, .checkpoints = cps };
+    }
+
+    /// What a session export of an engine-owned cache sends: the session's newest text entry (RAM only), whole, with
+    /// its two newest checkpoints: the next turn restores at the decode end, or where it re-renders the reply.
+    pub fn kvSessionMatch(self: *const HotPrefixCache, session: u64, quant_config: kv_quant.KVQuantConfig, hybrid: bool) ?KvExportMatch {
+        var newest: ?*const Entry = null;
+        for (self.entries.items) |*e| {
+            if (e.session == session and (newest == null or e.id > newest.?.id)) newest = e;
+        }
+        const e = newest orelse return null;
+        return self.kvExportMatch(e.tokens, e.has_tools, quant_config, hybrid, 2);
+    }
+
+    /// Tags the text entry holding exactly `tokens` with `session`, after its commit.
+    pub fn tagSession(self: *HotPrefixCache, tokens: []const u32, session: u64) void {
+        if (session == 0) return;
+        for (self.entries.items) |*e| {
+            if (e.module == null and std.mem.eql(u32, e.tokens, tokens)) e.session = session;
+        }
     }
 
     /// A sliding ring restores only where it still holds the window behind the match; a full

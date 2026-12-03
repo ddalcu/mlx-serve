@@ -350,9 +350,10 @@ fn exportWireModuleOnce(
     };
     const quant_config = kv_quant_override orelse cfg.kv_quant_override orelse sch.kv_quant_config;
     if (kv_owned) {
-        // The KV cache keys no variant and tags no session: neither names an entry there.
-        if (variant != 0 or session != 0) return .not_found;
-        const m = hc.kvExportMatch(prompt_ids, has_tools, quant_config, cfg.needsSsmEntries()) orelse return .not_found;
+        // The KV cache keys no variant, and a session names its newest entry, sent alone (no decode-end tail).
+        if (variant != 0 or pick == .tail) return .not_found;
+        const hybrid = cfg.needsSsmEntries();
+        const m = (if (session != 0) hc.kvSessionMatch(session, quant_config, hybrid) else hc.kvExportMatch(prompt_ids, has_tools, quant_config, hybrid, 1)) orelse return .not_found;
         var enc = peer_kv.encode(allocator, m, xfm.s) catch |err| return if (err == error.UnsupportedState) .unsupported_model else err;
         defer enc.deinit();
         const in: peer_wire.EnvelopeInput = .{
@@ -362,9 +363,10 @@ fn exportWireModuleOnce(
             .prefix_key = 0,
             .cache_key = if (cache_key != 0) cache_key else m.entry.cache_key,
             .variant = 0,
-            .has_tools = has_tools,
+            .has_tools = m.entry.has_tools,
             .quant_config = quant_config,
             .ids = m.entry.tokens[0..m.n],
+            .session = session,
             .plugin_header = enc.header,
             .tensors = enc.tensors,
         };
@@ -529,7 +531,7 @@ fn importKv(
     t_decode: i64,
 ) !requests.CacheImportOutcome {
     const n = env.ids.len;
-    if (hc.kvExportMatch(env.ids, env.has_tools, env.quant_config, cfg.needsSsmEntries())) |m| if (m.n >= n) {
+    if (hc.kvExportMatch(env.ids, env.has_tools, env.quant_config, cfg.needsSsmEntries(), 1)) |m| if (m.n >= n) {
         logRefusal(.stale, n);
         return .{ .refused = .stale };
     };
@@ -558,6 +560,7 @@ fn importKv(
     const t_import = io_util.nowUsMonotonic(sch.io);
 
     const committed = hc.commitWithMediaState(&dec.cache, env.ids, env.has_tools, &.{}, env.cache_key, dec.checkpoints, null, null, n, null);
+    hc.tagSession(env.ids, env.session);
     publishHotCacheResidency(sch);
     const t_commit = io_util.nowUsMonotonic(sch.io);
     switch (try committed) {
@@ -689,9 +692,9 @@ fn importEnvelope(
         .import_ms = 0,
         .commit_ms = 0,
     };
-    // A KV entry is text only, keys no variant or session, and never rides a bundle.
+    // A KV entry is text only, keys no variant, and never rides a bundle.
     if ((member == .boundary and env.session == 0) or (member == .tail and !member.tail.matches(env)) or
-        (kv_owned and (member != .single or env.variant != 0 or env.session != 0 or env.media.len != 0)))
+        (kv_owned and (member != .single or env.variant != 0 or env.media.len != 0)))
     {
         logRefusal(.bad_envelope, env.ids.len);
         return .{ .refused = .bad_envelope };

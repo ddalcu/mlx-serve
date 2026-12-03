@@ -141,7 +141,7 @@ edited image with its alpha channel.
 
 Opt-in peer transfer moves a committed prefix-cache snapshot between `mlx-serve` instances without re-prefilling. Disabled by default: `/v1/cache/export`, `/v1/cache/import` and `/v1/cache/rdma/*` return `404`. `GET /props` advertises live support under `"cache_transfer": {"enabled": bool, "http": bool, "rdma": bool}`.
 
-A model transfers when its plugin implements the transfer hooks (`AuxHooks.export_arrays` / `import_arrays`: `deepseek_v41`), or when the engine owns its prefix-cache entries as plain per-layer K/V (Qwen, Llama and Inkling 2 text models, with the hybrid's SSM checkpoint). Any other model answers `422 unsupported_model` on export and import.
+MLX text models with a prefix cache transfer (Llama, Qwen 3, Qwen 3.5 dense and MoE...): a text entry goes as per-layer K/V plus, on a hybrid, its SSM state at that length; a session export sends the session's newest RAM entry. `deepseek_v41` sends its module state (`AuxHooks.export_arrays` / `import_arrays`), with session tips on the SSD too. A model served by ds4 or llama.cpp, one whose pack turns prefix reuse off (`deepseek_v4`), or one whose state holds more than K/V and SSM (`qwen4_exp`) answers `422 unsupported_model`.
 
 - **Auth:** `--cache-transfer` admits loopback peers only (`403` from remote IPs; honors `--api-key-strict`). `--cache-transfer-key-file <path>` requires `Authorization: Bearer <key>` from any IP (including loopback), validated in constant time against a `0600` file (>= 32 bytes, owned by the server user, distinct from `--api-key`; `401` on mismatch).
 - **Session tagging:** passing `X-Session-Key: <id>` on chat requests tags the committed prefix-cache entry (and SSD session index) for bodyless session export; untrusted remote peers cannot tag sessions.
@@ -162,7 +162,7 @@ A model transfers when its plugin implements the transfer hooks (`AuxHooks.expor
 | `408` | — | `deadline_ms` or `X-Cache-Deadline-Ms` expired before export/import completed |
 | `409` | `transfer_unsupported`, `identity_pending`, `stale`, `commit_declined` | Pack weight hash failed (unreadable model path, or `MLX_SERVE_KERNEL_DIR` set), the hash is still running, or the destination already holds a newer/identical entry |
 | `413` | `cache_transfer_too_large` | Snapshot exceeds the 4 GiB transfer limit |
-| `422` | `unsupported_model` | Neither plugin transfer hooks nor a transferable engine-owned prefix-cache entry |
+| `422` | `unsupported_model` | The model cannot transfer (another engine serves it, or its pack turns prefix reuse off) |
 | `422` | `layout_key`, `pack_identity`, `settings`, `quant_config`, `import_plan`, `import_arrays`, `describe_mismatch` | Incompatible model weights, layout, settings, or KV quantization |
 | `503` | `cache_import_busy`, `cache_import_peak_no_memory`, `cache_export_no_memory`, `cache_import_no_memory` | Transfer byte budget full or insufficient GPU/RAM headroom |
 

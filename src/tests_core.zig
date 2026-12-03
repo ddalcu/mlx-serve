@@ -110,6 +110,7 @@ test {
     _ = @import("engines/mlx/cache/prefix_cache.zig");
     _ = @import("engines/mlx/cache/peer_wire.zig");
     _ = @import("engines/mlx/cache/peer_transfer.zig");
+    _ = @import("engines/mlx/cache/peer_kv.zig");
     _ = @import("engines/mlx/cache/pack_identity.zig");
     _ = @import("engines/mlx/cache/boundary.zig");
     _ = @import("engines/mlx/cache/ssd/session_index.zig");

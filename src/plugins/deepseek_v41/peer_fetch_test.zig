@@ -982,18 +982,23 @@ test "peer transfer session: an allocation failure in the tail leaves a successf
     defer f.close();
 
     const h = f.receiver;
-    var counting = testing.FailingAllocator.init(testing.allocator, .{});
-    const base = try peer_transfer.importWireModule(counting.allocator(), h.sch.io, &h.sch, h.entry, f.members[0].body);
-    try testing.expect(base == .ok);
-    try testing.expect(counting.alloc_index > 0);
-    h.entry.prefix_cache.?.invalidateAll("replay with a failing allocator");
-
-    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = counting.alloc_index });
-    const out = try peer_transfer.importWireModule(failing.allocator(), h.sch.io, &h.sch, h.entry, f.wire);
-    try testing.expect(failing.has_induced_failure);
-    try testing.expect(out == .ok);
-    try testing.expectEqual(SessionBundleFixture.boundary.len, out.ok.n);
-    try f.expectBoundaryOnly();
+    // A decode arena grows in place or not by heap layout, so the tail's first allocation has no fixed index: walk
+    // the failing index past the boundary's allocations (those fail the whole import) to the first one in the tail.
+    var i: usize = 0;
+    while (i < 64) : (i += 1) {
+        h.entry.prefix_cache.?.invalidateAll("replay with a failing allocator");
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = i });
+        const out = peer_transfer.importWireModule(failing.allocator(), h.sch.io, &h.sch, h.entry, f.wire) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        try testing.expect(failing.has_induced_failure);
+        try testing.expect(out == .ok);
+        try testing.expectEqual(SessionBundleFixture.boundary.len, out.ok.n);
+        try f.expectBoundaryOnly();
+        return;
+    }
+    return error.TestUnexpectedResult;
 }
 
 test "peer transfer session: tail admission under memory pressure preserves other sessions' boundaries" {
@@ -2594,4 +2599,108 @@ test "dsv41 peer fetch: RDMA offer -> accept -> pull -> delete transfers live KV
     try expectStatus("rdma_quiesce_b_200", 200, qb);
     try testing.expectEqual(@as(usize, 0), src_mgr.activeQpCount(io));
     try testing.expectEqual(@as(usize, 0), dst_mgr.activeQpCount(io));
+}
+
+/// A tiny qwen3_5: one GatedDeltaNet layer, then gated attention.
+fn qwen35Files(a: std.mem.Allocator) ![]const sdk.fixture.File {
+    var t = sdk.tensors.Tensors.init(a, 71);
+    try sdk.tiny_qwen35.weights(&t);
+    return a.dupe(sdk.fixture.File, &.{
+        .{ .name = "config.json", .bytes = sdk.tiny_qwen35.config },
+        .{ .name = "model.safetensors", .bytes = try t.bytes() },
+    });
+}
+
+/// Model A serves a turn of session 77 and exports what the next turn reuses; model B imports it. B then restores as
+/// much of the next turn as A does and answers it with the same tokens; a second import, by prompt or by session, is
+/// stale; and B exports the session on.
+fn expectKvRoundTrip(files: []const sdk.fixture.File) !void {
+    const model_a = try PeerHarness.open(files);
+    defer model_a.close();
+    const model_b = try PeerHarness.open(files);
+    defer model_b.close();
+    // A hybrid then also checkpoints the prompt end, where a re-rendered reply restores, as the server does.
+    model_a.entry.ssm_checkpoint_stride = 128;
+    model_b.entry.ssm_checkpoint_stride = 128;
+
+    const prompt = buildPrompt(40);
+    const turn1 = try model_a.runGreedyTagged(&prompt, 6, true, 77);
+    testing.allocator.free(turn1.tokens);
+    const held = model_a.entry.prefix_cache.?.entries.items;
+    try testing.expectEqual(@as(usize, 1), held.len);
+    const next = try std.mem.concat(testing.allocator, u32, &.{ held[0].tokens, &.{ 5, 9, 13, 17, 21, 25, 29, 33 } });
+    defer testing.allocator.free(next);
+
+    const exported = try peer_transfer.exportWireModule(testing.allocator, model_a.sch.io, &model_a.sch, model_a.entry, next, false, null, 0, 0, router.max_cache_export_bytes);
+    try testing.expect(exported == .ok);
+    defer testing.allocator.free(exported.ok.bytes);
+    const by_session = exportBySession(model_a, 77);
+    try testing.expect(by_session == .ok);
+    defer testing.allocator.free(by_session.ok.bytes);
+    try testing.expectEqual(exported.ok.n, by_session.ok.n);
+
+    const imported = importWire(model_b, by_session.ok.bytes);
+    try testing.expect(imported == .ok);
+    try testing.expectEqual(exported.ok.n, imported.ok.n);
+    try testing.expectEqual(@as(@TypeOf(imported), .{ .refused = .stale }), importWire(model_b, exported.ok.bytes));
+    try testing.expect(exportBySession(model_b, 78) == .not_found);
+    const onward = exportBySession(model_b, 77);
+    try testing.expect(onward == .ok);
+    testing.allocator.free(onward.ok.bytes);
+
+    const warm_a = try model_a.runGreedy(next, 8, false);
+    defer testing.allocator.free(warm_a.tokens);
+    const warm_b = try model_b.runGreedy(next, 8, false);
+    defer testing.allocator.free(warm_b.tokens);
+    try testing.expect(warm_b.cached > 0);
+    try testing.expectEqual(warm_a.cached, warm_b.cached);
+    try testing.expectEqualSlices(u32, warm_a.tokens, warm_b.tokens);
+
+    // A next turn that leaves the reply where its template re-renders it.
+    const rerendered = try std.mem.concat(testing.allocator, u32, &.{ &prompt, &.{ 7, 11, 19, 23 } });
+    defer testing.allocator.free(rerendered);
+    const fork_a = try model_a.runGreedy(rerendered, 4, false);
+    defer testing.allocator.free(fork_a.tokens);
+    const fork_b = try model_b.runGreedy(rerendered, 4, false);
+    defer testing.allocator.free(fork_b.tokens);
+    if (model_a.entry.config.?.needsSsmEntries()) try testing.expect(fork_b.cached > 0);
+    try testing.expectEqual(fork_a.cached, fork_b.cached);
+    try testing.expectEqualSlices(u32, fork_a.tokens, fork_b.tokens);
+}
+
+test "peer kv: a dense llama entry exported from A restores on B to the same length and the same greedy tokens" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try expectKvRoundTrip((try @import("../llama/plugin.zig").conformanceFixture(arena.allocator())).files);
+}
+
+test "peer kv: a qwen3_5 hybrid entry (KV + its SSM checkpoint) exported from A restores on B alike" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try expectKvRoundTrip(try qwen35Files(arena.allocator()));
+}
+
+test "peer kv: the settings key moves with int8 prefill and the launch's adapters, both of which change the K/V" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
+    const lora_stack = @import("../../sdk/weights/lora.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const h = try PeerHarness.open((try @import("../llama/plugin.zig").conformanceFixture(arena.allocator())).files);
+    defer h.close();
+    const cfg = h.entry.config.?;
+    const xfm = h.entry.transformer.?;
+    const base = peer_transfer.modelSettingsKey(h.entry, cfg, xfm);
+
+    const owner = @intFromPtr(xfm.plugin.?.model);
+    lane_qmm.setInt8Prefill(owner, true);
+    const int8 = peer_transfer.modelSettingsKey(h.entry, cfg, xfm);
+    lane_qmm.setInt8Prefill(owner, false);
+    try testing.expect(int8 != base);
+
+    lora_stack.setLaunch(h.entry.path, null, &.{.{ .alias = "pi", .path = "/adapters/pi", .id = 42 }});
+    defer lora_stack.setLaunch("", null, &.{});
+    try testing.expect(peer_transfer.modelSettingsKey(h.entry, cfg, xfm) != base);
 }

@@ -293,6 +293,7 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
         log.warn("[hot-cache] commit failed: {s}\n", .{@errorName(err)});
         return;
     };
+    hc.tagSession(total_tokens, slot.session);
     publishHotCacheResidency(sch);
     // The decline paths already log their reason inside the cache; a silent
     // `_ =` here is fine — this caller has no commit-shaped log to lie about.
