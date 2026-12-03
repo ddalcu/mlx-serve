@@ -289,6 +289,7 @@ pub fn init(
         .drafter_path = params.drafter_dir,
         .hot_prefix_cache = null,
         .max_concurrent = cap,
+        .no_batched_decode = params.no_batched_decode,
         .force_batched = force_batched,
         .queue_mu = .init,
         .queue_cond = .init,

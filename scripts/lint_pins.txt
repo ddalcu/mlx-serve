@@ -117,7 +117,7 @@ src/engines/mlx/spec/mtp/ev_plan.zig	row.label	the MTP depth-cap resolver names 
 src/engines/mlx/spec/mtp/ev_plan.zig	mtp_depth_cap_logged	the MTP depth-cap resolver names its row once
 src/engines/mlx/finish.zig	logQsaArms();	every request-finalize seam that logs [spec-stats] also logs [qsa-arms]
 src/engines/mlx/step.zig	admitPendingTick(cand_buf[0..n_cands], live_buf[0..n_live], &admit_idx)	the pending drain admits through admitPendingTick
-src/engines/mlx/step.zig	.exclusive = slotExclusiveDecode(s)	a candidate's exclusive bit comes from the per-slot predicate
+src/engines/mlx/step.zig	.exclusive = slotSingleFlight(sch.no_batched_decode, s)	a candidate's exclusive bit comes from the per-slot predicate under the single-flight flag
 src/engines/mlx/step.zig	!to_prefill[n_prefill] = sch.pending.orderedRemove(0)	no path admits without the gate
 # Plugins.
 src/plugins/ltx/video.zig	!some(4)	LTX quant reads solve (bits, gs) from geometry, never a hardcoded width

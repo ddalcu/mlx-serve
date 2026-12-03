@@ -635,4 +635,62 @@ PW_PYEOF
     cleanup_padwaste
 fi
 
+# --no-batched-decode is single-flight decode: the second request waits for the
+# first to finish instead of batching beside it, so a concurrent pair answers
+# exactly what each answers alone (the deterministic option).
+echo
+echo "== no-batched-decode is single-flight decode =="
+SF_LOG=$(mktemp)
+"$BINARY" --model "$MODEL" --serve --port "$PORT" --no-pld --no-mtp --no-drafter --no-batched-decode > "$SF_LOG" 2>&1 &
+SF_PID=$!
+up=0
+srv_wait_health "$BASE" 60 1 && up=1
+if [ "$up" != "1" ]; then
+    echo -e "${RED}FAIL${NC} no-batched-decode server did not become healthy in 60s"
+    tail -20 "$SF_LOG"; kill $SF_PID 2>/dev/null || true; rm -f "$SF_LOG"; exit 1
+fi
+SF_A=$(mktemp); SF_B=$(mktemp); SF_SERIAL=$(mktemp)
+# A serial reference of the same prompt on THIS server, then the pair at once.
+echo "$RAW_PAYLOAD" | curl -s -m 180 -X POST -H "Content-Type: application/json" -d @- "$BASE/v1/completions" > "$SF_SERIAL"
+echo "$RAW_PAYLOAD" | curl -s -m 180 -X POST -H "Content-Type: application/json" -d @- "$BASE/v1/completions" > "$SF_A" &
+SA=$!
+echo "$RAW_PAYLOAD" | curl -s -m 180 -X POST -H "Content-Type: application/json" -d @- "$BASE/v1/completions" > "$SF_B" &
+SB=$!
+wait $SA; wait $SB
+SF_FAIL=0
+if grep -qE "\[batched\] (gdn batched decode|batched decode) engaged \(slots=[2-9]" "$SF_LOG"; then
+    echo -e "${RED}FAIL${NC} a batched group formed under --no-batched-decode"
+    SF_FAIL=1
+fi
+for f in "$SF_A" "$SF_B"; do
+    verdict=$(python3 - "$SF_SERIAL" "$f" <<'PYEOF'
+import json, sys
+serial = json.load(open(sys.argv[1]))["choices"][0]["text"]
+conc = json.load(open(sys.argv[2]))["choices"][0]["text"]
+if serial == conc:
+    print("OK")
+else:
+    for i in range(min(len(serial), len(conc))):
+        if serial[i] != conc[i]:
+            print(f"DIFF at char {i}: serial={serial[i:i+20]!r} concurrent={conc[i:i+20]!r}")
+            break
+    else:
+        print(f"LENGTH DIFF: serial {len(serial)} chars, concurrent {len(conc)} chars")
+PYEOF
+)
+    case "$verdict" in
+        OK) ;;
+        *) echo -e "${RED}FAIL${NC} no-batched-decode stream differs from serial: $verdict"; SF_FAIL=1 ;;
+    esac
+done
+if [ "$SF_FAIL" != "0" ]; then
+    tail -20 "$SF_LOG"
+    kill $SF_PID 2>/dev/null || true; wait $SF_PID 2>/dev/null || true
+    rm -f "$SF_LOG" "$SF_A" "$SF_B" "$SF_SERIAL"; exit 1
+fi
+echo -e "${GREEN}PASS${NC} both concurrent streams equal serial byte for byte under --no-batched-decode (no batched group)"
+kill $SF_PID 2>/dev/null || true
+wait $SF_PID 2>/dev/null || true
+rm -f "$SF_LOG" "$SF_A" "$SF_B" "$SF_SERIAL"
+
 exit 0
