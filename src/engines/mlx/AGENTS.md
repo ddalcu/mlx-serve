@@ -38,6 +38,10 @@ Memory bills + admission:
 - **macOS shows memory MLX returned about a second late** (`system.ReturnLag`, added in both figures and always fed the free one): the re-check right after an eviction or an unload read the old figure and refused a prompt that fit (#987); a new allocation takes that memory at once, so it is credited until the OS shows it.
 - **macOS also shows MLX's NEW buffers late** (`outside_model.settled`): a streamed bank's open read non-file memory below the server's own footprint and took the trunk's size as room. The open takes in use as at least what was outside the server at the load's start plus its footprint now; a reading still below the footprint is refused by name.
 - **A streamed bank's rooms are billed at the 16K + 1K cell, so every budget gives up the bills' growth to the context limit** (`Fit.grow_*`, `billsBudget`): the bills-only arm ignored it and billed no KV past the cell.
+- **A model hears once that its load is ready** (`ModelTable.ready`, `driver.ready`): after the load's own requests
+  (`--warmup-full`), before it is marked ready; work it does only while warming (a record of first launches) stops
+  there. A table built before the hook loads (`ModelTable.min_size`) and is never called. Guard: `plugin load: the
+  ready hook reaches the model once`.
 - **Two prompt-chunk caps a model asks for, honored on NAX only** (`dispatch.foldsPromptTail`, `clearsPoolEarly`):
   `Caps.folds_prompt_tail` stops the chunk loop before its last chunk and forwards it with the tail span, the backoff
   checkpoint filed from inside (`Forward.ssm_checkpoints`, `Run.prompt_checkpoints`): order class against a restore;

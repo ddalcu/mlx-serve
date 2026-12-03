@@ -824,6 +824,41 @@ test "plugin forward: a model that clears the pool early at a prompt chunk decod
     try testing.expectEqualSlices(u32, &got[0], &got[1]);
 }
 
+// Bar: the load tells a model with a ready hook once (`driver.ready`), with its own model pointer; a table built before
+// the hook, or without one, is never called.
+test "plugin load: the ready hook reaches the model once, and a table without it is skipped" {
+    const T = struct {
+        var calls: u32 = 0;
+        var seen: ?*anyopaque = null;
+        fn ready(m: *anyopaque) callconv(.c) void {
+            calls += 1;
+            seen = m;
+        }
+        const table: abi.ModelTable = blk: {
+            var t = llama.table;
+            t.ready = &ready;
+            break :blk t;
+        };
+        const older: abi.ModelTable = blk: {
+            var t = table;
+            t.size = abi.ModelTable.min_size;
+            break :blk t;
+        };
+    };
+    var b: Served = undefined;
+    try b.open(.{}, 0x5a1b);
+    defer b.close();
+    driver.ready(&b.xfm);
+    try testing.expectEqual(@as(u32, 0), T.calls);
+    b.xfm.plugin.?.table = &T.table;
+    driver.ready(&b.xfm);
+    try testing.expectEqual(@as(u32, 1), T.calls);
+    try testing.expect(T.seen.? == b.xfm.plugin.?.model);
+    b.xfm.plugin.?.table = &T.older;
+    driver.ready(&b.xfm);
+    try testing.expectEqual(@as(u32, 1), T.calls);
+}
+
 test "plugin forward: an ablated request hands every forward and draft round its direction, a plain one none, a plugin without the cap refuses" {
     const T = struct {
         var seen: ?struct { rows: c_int, cols: c_int, strength: f32, key: u64, first: f32 } = null;
