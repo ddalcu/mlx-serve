@@ -54,8 +54,10 @@ pub fn parseGemma4ToolCall(allocator: std.mem.Allocator, content: []const u8, in
     if (parseLooseJsonObject(allocator, args_str, "recovered mangled Gemma 4 tool-call JSON")) |reparsed| {
         defer reparsed.deinit();
         const arguments = std.json.Stringify.valueAlloc(allocator, reparsed.value, .{}) catch return null;
-        errdefer allocator.free(arguments);
-        const name_owned = allocator.dupe(u8, name) catch return null;
+        const name_owned = allocator.dupe(u8, name) catch {
+            allocator.free(arguments);
+            return null;
+        };
         return .{ .name = name_owned, .arguments = arguments };
     }
 
