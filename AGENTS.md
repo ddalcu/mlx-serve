@@ -107,7 +107,7 @@ Hermetic suites: `zig build test -Dtest-filter="format corpus"`, `-Dslow-tests -
 - **A kernel or model port covers every quant layout its arch ships in, when it is written**: affine 2-8 bits at g32/64/128,
   nvfp4/mxfp8, bf16, GGUF (transcoded and raw ggml); one contract case per width; a gate asks the kernel's own width
   check (`affineQmvUnitOk`), never a hand list; a layout left out is refused by name, never silently slower.
-- **A kernel serves every GPU family, KV layout and load**: portable M1-M4 path, NAX tile behind the device check, crossovers
+- **A kernel serves every GPU family, KV layout and load**: portable M1-M4 path, NAX tile behind `device()`, crossovers
   per family; covers bf16 and 8-bit KV; measured at 1 row, few-row verify and prefill chunks, one user and a batch, greedy and
   sampled, short and long context, none slower; NAX-only tests skip off NAX; a non-NAX Mac measures it before merge.
 - **Code two plugins need belongs in the SDK** (recommendation): when a second plugin wants a block, kernel or helper, promote it to `sdk/blocks/` or `sdk/bases/blocks/` with both plugins' tests rather than copying it, and land a speed-up in `sdk/` first. A deliberate one-model change copies the block into the plugin, marked `//! copied_from: <sdk path>`: a debt to fold back.
