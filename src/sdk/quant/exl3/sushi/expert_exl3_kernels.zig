@@ -409,6 +409,7 @@ fn decodeHelpers(comptime cb: exl3.Codebook, comptime win: exl3.Window, comptime
 fn helpersWithBody(comptime body: [:0]const u8, comptime win: exl3.Window) [:0]const u8 {
     const mask: [:0]const u8 = comptime if (win == .w16) "" else std.fmt.comptimePrint("  cw &= uint2(0x{X}u);\n", .{win.mask()});
     return comptime "static inline half2 exl3_pairh(uint2 cw) {\n" ++ mask ++ body ++ "\n}\n" ++
+        \\static inline half2 exl3_mma_pairh(uint2 cw) { return exl3_pairh(cw); }
         \\static inline float2 exl3_decode2(uint2 cw) { return float2(exl3_pairh(cw)); }
         \\static inline float exl3_out(float v) { return v; }
         \\static inline float exl3_decode1(uint cw) { return exl3_decode2(uint2(cw, 0u)).x; }
@@ -423,16 +424,19 @@ fn helpersWithBody(comptime body: [:0]const u8, comptime win: exl3.Window) [:0]c
 /// `N` to them, so each row constant is a compile-time immediate of its own kernel instance.
 fn rowedHelpers(comptime fold: u32, comptime scale: u32, comptime slot: [:0]const u8) [:0]const u8 {
     const out: [:0]const u8 = comptime if (fold == 1)
-        "template<uint N> static inline float2 exl3_decode2_n(uint2 cw) { return float2(exl3_pairh_n<N>(cw)); }\n" ++
+        "template<uint N> static inline half2 exl3_mma_pairh_n(uint2 cw) { return exl3_pairh_n<N>(cw); }\n" ++
+            "template<uint N> static inline float2 exl3_decode2_n(uint2 cw) { return float2(exl3_pairh_n<N>(cw)); }\n" ++
             "static inline float exl3_out(float v) { return v; }\n"
     else if (fold == scale)
-        "template<uint N> static inline float2 exl3_decode2_n(uint2 cw) { return float2(exl3_unscaled_n<N>(cw)); }\n" ++
+        "template<uint N> static inline half2 exl3_mma_pairh_n(uint2 cw) { return exl3_unscaled_n<N>(cw); }\n" ++
+            "template<uint N> static inline float2 exl3_decode2_n(uint2 cw) { return float2(exl3_unscaled_n<N>(cw)); }\n" ++
             std.fmt.comptimePrint("static inline float exl3_out(float v) {{ return v * {d}.0f; }}\n", .{fold})
     else
         @compileError("a fold is the codebook's scale or none");
     return comptime std.fmt.comptimePrint("template<uint N> static inline half2 exl3_pairh_n(uint2 cw) {{ return exl3_unscaled_n<N>(cw) * half2({d}.0h); }}\n", .{scale}) ++
         out ++ slot ++
         "#define exl3_pairh(cw) exl3_pairh_n<N>((cw))\n" ++
+        "#define exl3_mma_pairh(cw) exl3_mma_pairh_n<N>((cw))\n" ++
         "#define exl3_decode2(cw) exl3_decode2_n<N>((cw))\n" ++
         "#define exl3_slot(cw, slot) exl3_slot_n<N>((cw), (slot))\n";
 }
@@ -472,7 +476,7 @@ fn pair1Helpers(comptime win: exl3.Window, comptime fold: u32) [:0]const u8 {
 /// SPEC1's hash-mask decode with the (multiplier, mask) of the bank's rate: `exl3_hash_row_at(N)` is the table's row
 /// lookup, which `withTableRows` puts ahead of this text because the rows are the pack's data, not the kernel's.
 fn tabledHelpers(comptime win: exl3.Window, comptime fold: u32) [:0]const u8 {
-    return comptime "template<uint N> static inline half2 exl3_unscaled_n(uint2 cw) {\n" ++
+    return comptime "#undef EXL3_LANE_FIRST\ntemplate<uint N> static inline half2 exl3_unscaled_n(uint2 cw) {\n" ++
         "  constexpr exl3_hash_row r = exl3_hash_row_at(N);\n" ++
         "  static_assert(r.mult != 0u, \"the codebook table has no row at this rate\");\n" ++ windowMask(win) ++
         "  const half4 h = as_type<half4>((cw * uint2(r.mult)) & uint2(r.mask));\n" ++
@@ -7525,7 +7529,7 @@ test "exl3 every K1.5 to K2 rate takes the fast arms at every window, bit-identi
 test "exl3 PAIR1 weight readers decode every K1.5 to K4 rate exactly" {
     inline for (12..33) |half| {
         const n: u32 = 2 * half;
-        if (n != 64) try weightReaderExact(n, .pair1, .w16, false, .lane);
+        try weightReaderExact(n, .pair1, .w16, false, .lane);
         inline for (.{ .nax, .simdmat }) |reader| try weightReaderExact(n, .pair1, .w16, false, reader);
     }
 }
@@ -8297,7 +8301,7 @@ test "exl3 decode chain timing at every rate, funnel lane reader vs the 64-bit m
     const dec: exl3.Decode = .{ .codebook = .mcg, .window = .w15 };
     setDecodeParams(dec);
     defer setDecodeParams(.mul1);
-    const header = comptime metalReplaceAll(codebookHelpers(.mcg, .w15), "!wide && full>", "false>");
+    const header = comptime metalReplaceFound(codebookHelpers(.mcg, .w15), "exl3_lane_type<wide, full, pk>", "exl3_lane_type<wide, false, pk>");
     var base: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
     const pair = try getNamedKernel(&base[0], "sushi_exl3_pair_gemv_merge64", &.{ "x", "suhg", "suhu", "tg", "tu", "slots" }, &.{ "yg", "yu" }, PAIR_GEMV_SOURCE, header);
     const down = try getNamedKernel(&base[1], "sushi_exl3_down_fused_merge64", &.{ "ig", "iu", "trellis", "svhg", "svhu", "suhd", "slots" }, &.{"y"}, DOWN_FUSED_SOURCE, header);
