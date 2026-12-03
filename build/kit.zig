@@ -101,8 +101,6 @@ fn stage(b: *std.Build, wf: *std.Build.Step.WriteFile, name: []const u8, version
     // `kit.streamed`'s read pool, which a streaming plugin compiles in (`build.zig` `streamSources`).
     for ([_][]const u8{ "q3_lookahead4_exl3.c", "q3_lookahead4.h" }) |f|
         _ = wf.addCopyFile(b.path(b.fmt("src/sdk/weights/streamed/csrc/{s}", .{f})), b.fmt("{s}/src/sdk/weights/streamed/csrc/{s}", .{ name, f }));
-    // `kit.quant.gguf.kernels` builds its Metal texts from the block, table and kernel files it embeds by relative path.
-    _ = wf.addCopyDirectory(b.path("src/sdk/quant/gguf/metal"), b.fmt("{s}/src/sdk/quant/gguf/metal", .{name}), .{});
     _ = wf.add(b.fmt("{s}/build.zig.zon", .{name}), b.fmt(
         \\.{{
         \\    .name = .mlx_serve_kit,
