@@ -90,6 +90,9 @@ pub const Conn = struct {
     ablation: ?AblationRequest = null,
     ablation_header: [192]u8 = undefined,
     ablation_header_len: usize = 0,
+    /// The current request's LoRA adapter (`--lora-module` alias named as the `model`, hashed at launch):
+    /// stamped by the router off the raw client string, read by every submit surface. 0 = the base model.
+    adapter_id: u64 = 0,
     /// The current request's `X-MLX-Priority: high`, from loopback only, like a LoRA path: it may be prefilled at a
     /// running prefill's chunk boundaries with a longer uncached tail (`engines/mlx/prefill_interleave.zig`
     /// `PRIORITY_MAX_TAIL`). From another machine the header is ignored, not refused: it changes no output.

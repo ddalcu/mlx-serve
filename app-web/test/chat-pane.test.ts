@@ -1,10 +1,13 @@
 import { flushSync } from "svelte";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mockApi } from "./support/mock-api";
+import { chatModel, mockApi, speechModel } from "./support/mock-api";
 import { mountApp } from "./support/mount";
 
 let ui: Awaited<ReturnType<typeof mountApp>> | undefined;
-afterEach(() => ui?.unmount());
+afterEach(() => {
+  ui?.unmount();
+  vi.unstubAllGlobals();
+});
 
 const text = (el: Element | null | undefined) => el?.textContent?.replace(/\s+/g, " ").trim() ?? "";
 
@@ -175,5 +178,71 @@ describe("Chat pane", () => {
     ui.unmount();
     ui = await mountApp({ api: mockApi(), library });
     expect(ui.qa(".message").map((m) => text(m.querySelector(".message-text")))).toEqual(["remember me", "remembered"]);
+  });
+
+  it("voice chat unlocks one Audio element during the start tap and reuses it for reply chunks", async () => {
+    let inGesture = false;
+    const audios: FakeAudio[] = [];
+    const played: { src: string; muted: boolean }[] = [];
+    class FakeAudio {
+      src = "";
+      muted = false;
+      unlocked = false;
+      onended: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(src = "") {
+        this.src = src;
+        audios.push(this);
+      }
+      play() {
+        if (!this.unlocked && !inGesture) return Promise.reject(new DOMException("blocked", "NotAllowedError"));
+        if (inGesture) this.unlocked = true;
+        if (this.src.startsWith("blob:")) {
+          played.push({ src: this.src, muted: this.muted });
+          queueMicrotask(() => this.onended?.());
+        }
+        return Promise.resolve();
+      }
+      pause() {}
+      load() {}
+      removeAttribute(name: string) {
+        if (name === "src") this.src = "";
+      }
+    }
+    const recognitions: { onresult: ((e: any) => void) | null; onend: (() => void) | null; abort(): void; start(): void }[] = [];
+    class FakeRecognition {
+      continuous = false;
+      interimResults = false;
+      lang = "";
+      onresult: ((e: any) => void) | null = null;
+      onerror: ((e: any) => void) | null = null;
+      onend: (() => void) | null = null;
+      start() {
+        recognitions.push(this);
+      }
+      abort() {}
+    }
+    vi.stubGlobal("isSecureContext", true);
+    vi.stubGlobal("SpeechRecognition", FakeRecognition);
+    vi.stubGlobal("Audio", FakeAudio);
+
+    const api = mockApi([chatModel, speechModel]);
+    api.replies.push({ content: "First sentence. Second sentence." });
+    ui = await mountApp({ api });
+    await ui.click("#chat-voice");
+    inGesture = true;
+    await ui.click("#voice-start");
+    inGesture = false;
+
+    await vi.waitFor(() => expect(recognitions.length).toBe(1));
+    recognitions[0]!.onresult!({ results: [{ isFinal: true, 0: { transcript: "hello" } }] });
+    recognitions[0]!.onend!();
+
+    await vi.waitFor(() => expect(played.length).toBe(2));
+    ui.app.chat.voice?.stop();
+
+    expect(audios.length).toBe(1);
+    expect(played.every((p) => !p.muted)).toBe(true);
+    expect(ui.app.chat.voice?.error).toBe("");
   });
 });

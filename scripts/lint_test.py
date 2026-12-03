@@ -120,6 +120,13 @@ class Hygiene(unittest.TestCase):
 
 
 class PinsForksRatchets(unittest.TestCase):
+    def test_split_root_test_import(self):
+        # A test file src/tests.zig imports must reach a -Dunits root too, or the default build never runs it.
+        full = HDR + 'comptime {\n    _ = @import("plugins/registry_full.zig");\n}\ntest {\n    _ = @import("plugins/krea/x_test.zig");\n}\n'
+        split = HDR + 'test {\n    _ = @import("plugins/krea/x_test.zig");\n}\n'
+        self.assertEqual(count("test-root-split", {"src/tests.zig": full, "src/tests_llm.zig": HDR}), 1)
+        self.assertEqual(count("test-root-split", {"src/tests.zig": full, "src/tests_llm.zig": split}), 0)
+
     def test_pins(self):
         pins = "# glob<TAB>needle<TAB>rule\nsrc/host/*.zig\tneedle_here\tL4 guard\n"
         self.assertEqual(count("pin-unmatched", {"src/host/x.zig": HDR}, pins), 1)

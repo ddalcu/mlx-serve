@@ -146,7 +146,11 @@ pub const Caps = packed struct(u64) {
     /// The load reports the context it serves (`LoadCtx.reportGrant`), and the host holds it to that. A model that
     /// streams its weights should: one that does not serves the context it was asked for, and the host warns.
     served_context: bool = false,
-    _: u30 = 0,
+    /// The load serves the launch's adapters for its model dir (`--lora` / `--lora-module`, `sdk/weights/lora.zig`
+    /// `launchFor`) and fails when it cannot. Without it the host refuses a model the launch names adapters for, by
+    /// name, before reading a weight: never served bare.
+    lora: bool = false,
+    _: u29 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -688,6 +692,11 @@ pub const Forward = extern struct {
     top_k: u32 = 0,
     top_p: f32 = 1.0,
     min_p: f32 = 0.0,
+    /// The request's LoRA adapter (`--lora-module` alias, hashed at launch): a plugin that loaded the launch's
+    /// adapters (`sdk/weights/lora.zig` `launchFor`) installs that adapter's refs for this forward and none of the
+    /// others'. 0 = the base model as loaded (`--lora` folded at load, or no adapter). Read it only when `size`
+    /// reaches it.
+    adapter_id: u64 = 0,
 };
 
 /// Directional ablation (Arditi et al. 2024): slot i's forward removes `strengths[i]` times the component along its

@@ -139,7 +139,10 @@ pub fn dualDieArch(arch: []const u8) bool {
     return std.mem.endsWith(u8, arch, "d");
 }
 
+pub var arch_override: ?[]const u8 = null;
+
 pub fn verifyArch() ?[]const u8 {
+    if (arch_override) |arch| return arch;
     if (!verify_arch_read) {
         verify_arch_read = true;
         verify_arch = gpuArchitecture(&verify_arch_buf);
