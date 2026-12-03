@@ -1738,6 +1738,13 @@ fn tpBatchState(body: []const i32, states: usize, k: usize) struct { gen: u64, p
     return .{ .gen = joined(e[0], e[1]), .p0 = @intCast(joined(e[2], e[3])), .ids = ids[0..@intCast(e[4])] };
 }
 
+test "dist: a lost worker ends a tensor pair at once, a pipeline pair at its next receive" {
+    try std.testing.expect(exitWaitsForRecv(2, .pipeline));
+    try std.testing.expect(exitWaitsForRecv(2, .rows));
+    try std.testing.expect(!exitWaitsForRecv(2, .tensor));
+    try std.testing.expect(!exitWaitsForRecv(3, .pipeline));
+}
+
 test "tensor step header: one id and the state's gen ride in it" {
     const m = tpHeader(&.{129279}, (1 << 33) + 5, 4, (1 << 40) + 3);
     try std.testing.expectEqual(@as(i32, 129279), m[5]);
@@ -2069,6 +2076,14 @@ fn watchBells(link: *const Link, last_us: *u32) u32 {
 }
 
 /// Waits on the bells for a worker to leave: a read returns only at its end.
+/// Whether rank 0, having lost a worker, waits for a receive from it before exiting. Only a pipeline or rows pair
+/// blocks there. A tensor step, or any step past a pair, waits in a sum over the group (a send inside it, live: a
+/// `--dist tensor` pair hung for hours in `MeshGroup::send` with no receive ever counted), which never returns
+/// either, so it exits at once.
+fn exitWaitsForRecv(size: u32, mode: Mode) bool {
+    return size == 2 and mode != .tensor;
+}
+
 fn watchWorker(link: *const Link) void {
     const lost = watchBells(link, &cluster().worker_us.raw);
     if (lost == 0 or cluster().stopping.load(.acquire)) return;
@@ -2077,9 +2092,8 @@ fn watchWorker(link: *const Link) void {
     cluster().joined.store(false, .release);
     log.warn("[dist] worker rank {d} left; this server restarts to form the group again\n", .{lost});
     // A receive from the worker, in progress or started later, never returns, and the inference thread with it: its
-    // requests end by name and the process exits for the app (or a supervisor) to pair again. Past a pair the
-    // inference thread may wait in a sum over the group instead, which never returns either: it does not wait for one.
-    if (link.size == 2) while (cluster().recvs.load(.acquire) == 0) crt.sleepMs(100);
+    // requests end by name and the process exits for the app (or a supervisor) to pair again.
+    if (exitWaitsForRecv(link.size, if (cluster().group) |g| g.mode else .pipeline)) while (cluster().recvs.load(.acquire) == 0) crt.sleepMs(100);
     log.err("[dist] a step waits on worker rank {d}, which left; its requests end and this server exits\n", .{lost});
     if (@import("../../../host/http/server.zig").launch().global_scheduler) |sch| @import("../scheduler.zig").failInFlight(sch, "DistWorkerLeft");
     crt.sleepMs(2000);
