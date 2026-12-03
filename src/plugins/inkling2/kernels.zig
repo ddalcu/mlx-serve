@@ -827,9 +827,10 @@ fn accelProjections(g: *Graph, L: *const Layer, qkv: [3]Array) !?layers.Projecti
         if (!try accel.project(g, L, qkv[0], &.{.q4}, &yq)) return null;
         for (proj[0..4], 0..) |*x, i| x.* = try L.join_q.part(g, yq[0], i);
         const n: usize = if (dynamic) 2 else 1;
-        for ([_]usize{ 1, 2 }, [_][2]layers.TrunkSlot{ .{ .k, .k_dyn }, .{ .v, .v_dyn } }) |j, pair| {
+        const pairs = [2][2]layers.TrunkSlot{ .{ .k, .k_dyn }, .{ .v, .v_dyn } };
+        for ([_]usize{ 1, 2 }) |j| {
             var y: [2]Array = undefined;
-            if (!try accel.project(g, L, qkv[j], pair[0..n], y[0..n])) return null;
+            if (!try accel.project(g, L, qkv[j], pairs[j - 1][0..n], y[0..n])) return null;
             proj[3 + j] = y[0];
             if (dynamic) dyn[j - 1] = y[1];
         }

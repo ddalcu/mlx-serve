@@ -1491,7 +1491,7 @@ The model's order-class schedules the accelerator asks for (the same kernels, ru
 
 ### `AttnRead` (extern struct)
 
-A prompt's attention read (inkling2: `kernels.relative`, bf16, head dim 128): `q` `[1, S, H, hd]`, `k` and `v` `[1, Hkv, keys, hd]`, `states` the rows' clipped relative states `[1, S, H, 16]`, `relp` the bias projection `[16, RP]` with `pad_before` zero columns before distance 0, `sinks` `[1, S, H]` f32. `out`: `[1, S, H, hd]`.
+A prompt's attention read (inkling2: `kernels.relative`, bf16, head dim 128): `q` the rows' queries (inkling2's `readStates` view, read through its strides as `[1, H, S, hd]`), `k` and `v` `[1, Hkv, keys, hd]`, `states` the rows' clipped relative states `[1, S, H, 16]`, `relp` the bias projection `[16, RP]` with `pad_before` zero columns before distance 0, `sinks` `[1, S, H]` f32. `out`: `[1, S, H, hd]`.
 
 | Field | Type | Default | |
 |---|---|---|---|
