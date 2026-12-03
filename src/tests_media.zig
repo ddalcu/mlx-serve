@@ -36,6 +36,7 @@ test {
     _ = @import("plugins/kokoro/g2p.zig");
     _ = @import("sdk/media/wav.zig");
     _ = @import("sdk/media/bill.zig");
+    _ = @import("sdk/media/pool.zig");
     _ = @import("sdk/media/video_out.zig");
     _ = @import("sdk/media/image_pixels.zig");
     _ = @import("sdk/media/config_fields.zig");
