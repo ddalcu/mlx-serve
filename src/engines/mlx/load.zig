@@ -998,7 +998,8 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     sch.registry.mutex.unlock(sch.io);
     warm_requests.owe(sch, entry, warm_marker, verify_rows, chat);
     publishHotCacheResidency(sch);
-    if (entry.prefix_cache != null and module_binding != null) {
+    // A full read of the pack: only a launch that transfers its cache pays it.
+    if (sch.cache_transfer and entry.prefix_cache != null) {
         pack_identity.start(sch.io, entry.allocator, &entry.pack_identity, entry.path) catch |err| {
             log.warn("[hot-cache] pack identity not started: {s}\n", .{@errorName(err)});
         };

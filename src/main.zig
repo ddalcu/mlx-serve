@@ -2111,6 +2111,7 @@ fn withLaunchFlags(base: LoadParams, spec: SpecLoadFlags, kv: KVQuantConfig) Loa
     p.launch_warmup_eager = warmup_eager;
     p.warmup_full = warmup_full;
     p.no_batched_decode = no_batched_decode;
+    p.cache_transfer = server_mod.g_cache_transfer.enabled();
     p.ane_prefill = ane_prefill;
     p.ane = server_mod.launch().ane;
     p.ane_slots = ane_slots;

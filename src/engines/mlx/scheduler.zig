@@ -292,6 +292,7 @@ pub fn init(
         .hot_prefix_cache = null,
         .max_concurrent = cap,
         .no_batched_decode = params.no_batched_decode,
+        .cache_transfer = params.cache_transfer,
         .force_batched = force_batched,
         .queue_mu = .init,
         .queue_cond = .init,

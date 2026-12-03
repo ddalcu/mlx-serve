@@ -66,6 +66,8 @@ pub const LoadParams = struct {
     /// the serial single-slot path — greedy output is deterministic however
     /// many clients arrive together.
     no_batched_decode: bool = false,
+    /// `--cache-transfer` / `--cache-transfer-key-file`: each load hashes its pack (`pack_identity`) for peers.
+    cache_transfer: bool = false,
     /// Auto-load the Qwen native MTP sidecar when the model dir ships one.
     mtp_enabled: bool = true,
     mtp_head_kv_quant: bool = false,

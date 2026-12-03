@@ -1987,6 +1987,20 @@ pub const HotPrefixCache = struct {
         return cp.pos;
     }
 
+    pub const KvExportMatch = struct { entry: *const Entry, n: usize, checkpoint: ?*const SSMCheckpoint };
+
+    /// The text entry restoring the most of `prompt_ids`, cut to that length: what a peer export of a model whose
+    /// engine owns its KV sends (`peer_kv`). A hybrid's length is its checkpoint's, the state that restores there.
+    pub fn kvExportMatch(self: *const HotPrefixCache, prompt_ids: []const u32, has_tools: bool, quant_config: kv_quant.KVQuantConfig, hybrid: bool) ?KvExportMatch {
+        const m = self.findBestRestorableMatch(prompt_ids, has_tools, &.{}, quant_config, hybrid, null) orelse return null;
+        const e = &self.entries.items[m.idx];
+        const cp = if (hybrid) highestCheckpointAtOrBelow(e.ssm_checkpoints orelse return null, m.shared) orelse return null else null;
+        const n = if (cp) |c| c.pos else m.shared;
+        // A restore only a ring tail serves stays here: the tail does not transfer.
+        if (n == 0 or !ringRestores(&e.snapshot, n, prompt_ids.len)) return null;
+        return .{ .entry = e, .n = n, .checkpoint = cp };
+    }
+
     /// A sliding ring restores only where it still holds the window behind the match; a full
     /// match restores one token short.
     fn ringRestores(snap: *const KVCacheSnapshot, matched: usize, prompt_len: usize) bool {

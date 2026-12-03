@@ -12,6 +12,9 @@ const log = @import("../../../sdk/util/log.zig");
 const transformer_mod = @import("../transformer.zig");
 const prefix_cache_mod = @import("prefix_cache.zig");
 const peer_wire = @import("peer_wire.zig");
+const peer_kv = @import("peer_kv.zig");
+const lane_qmm = @import("../../../sdk/blocks/qmm/lane_qmm.zig");
+const lora_stack = @import("../../../sdk/weights/lora.zig");
 const prefill_mod = @import("../prefill.zig");
 const pack_identity_mod = @import("pack_identity.zig");
 const env_vars = @import("../../../env.zig");
@@ -93,6 +96,13 @@ pub fn modelSettingsKey(lm: *const LoadedModel, cfg: *const ModelConfig, xfm: *c
         std.hash.autoHash(&h, @as(u8, 0));
     }
     std.hash.autoHash(&h, plugin_driver.auxSettingsKey(xfm));
+    // What the SSD tier namespaces its entries by: int8 prefill writes other K/V, a launch adapter other weights.
+    std.hash.autoHash(&h, if (xfm.plugin) |b| lane_qmm.int8Armed(@intFromPtr(b.model)) else false);
+    var ids_buf: [64]u8 = undefined;
+    if (lora_stack.launchNamespace(&ids_buf, lm.path)) |ns| {
+        h.update("\x01");
+        h.update(ns);
+    }
     std.hash.autoHash(&h, .{ env_vars.int(.LAYER_CAP, usize, 0), env_vars.on(.DSV4_SKIP_MOE), forceGpuFamilyFallback() });
     if (model_mod.getConfigOverrides()) |raw| {
         h.update("\x00");
@@ -329,15 +339,37 @@ fn exportWireModuleOnce(
     defer mlx.dropLatchedErrorUnless(had_error);
 
     const xfm = lm.transformer orelse return .unsupported_model;
-    if (prefix_cache_mod.ModuleBinding.init(xfm) == null) return .unsupported_model;
     const cfg = lm.config orelse return .unsupported_model;
     const hc = lm.prefix_cache orelse return .unsupported_model;
+    const kv_owned = engineOwnsCache(cfg, xfm);
+    if (!kv_owned and prefix_cache_mod.ModuleBinding.init(xfm) == null) return .unsupported_model;
     const pack_identity = switch (pack_identity_mod.status(lm.pack_identity)) {
         .ready => |id| id,
         .pending => return .identity_pending,
         .unsupported => return .transfer_unsupported,
     };
     const quant_config = kv_quant_override orelse cfg.kv_quant_override orelse sch.kv_quant_config;
+    if (kv_owned) {
+        // The KV cache keys no variant and tags no session: neither names an entry there.
+        if (variant != 0 or session != 0) return .not_found;
+        const m = hc.kvExportMatch(prompt_ids, has_tools, quant_config, cfg.needsSsmEntries()) orelse return .not_found;
+        var enc = peer_kv.encode(allocator, m, xfm.s) catch |err| return if (err == error.UnsupportedState) .unsupported_model else err;
+        defer enc.deinit();
+        const in: peer_wire.EnvelopeInput = .{
+            .layout_key = modelLayoutKey(cfg, xfm),
+            .pack_identity = pack_identity,
+            .settings = modelSettingsKey(lm, cfg, xfm),
+            .prefix_key = 0,
+            .cache_key = if (cache_key != 0) cache_key else m.entry.cache_key,
+            .variant = 0,
+            .has_tools = has_tools,
+            .quant_config = quant_config,
+            .ids = m.entry.tokens[0..m.n],
+            .plugin_header = enc.header,
+            .tensors = enc.tensors,
+        };
+        return writeExport(allocator, io, sch, cfg, hc, in, enc.arrays, 0, max_bytes, admit_transfer_budget, t0);
+    }
 
     var from_disk: DiskSession = .{};
     defer from_disk.release();
@@ -370,41 +402,19 @@ fn exportWireModuleOnce(
     defer inv_arena.deinit();
     const inv = try exp.inventory(inv_arena.allocator());
 
-    const total_len = try peer_wire.encodedSize(hit.tokens.len, hit.media.len, hit.session, exp.out.header_len, inv);
-    if (total_len > max_bytes) {
-        return .{ .too_large = @intCast(total_len) };
-    }
-    var planned_peak: u64 = 0;
-    if (admit_transfer_budget) {
-        var plugin_import_peak: u64 = 0;
-        if (!plugin_driver.auxImportPlan(binding.xfm, exp.header[0..exp.out.header_len], &plugin_import_peak).isOk()) return .no_memory;
-        planned_peak = try std.math.add(u64, try prefill_mod.moduleImportPeak(plugin_import_peak, inv), @intCast(total_len));
-    }
-
-    if (admit_transfer_budget and planned_peak > prefillHeadroomNow(cfg, stagedHostBytes(@constCast(sch))) +| hc.residentBytes()) return .no_memory;
-    var transfer_reserved = false;
-    if (admit_transfer_budget) {
-        const amount: u64 = @intCast(total_len);
-        if (!http_server.reserveCacheExportBytes(amount)) return .no_memory;
-        transfer_reserved = true;
-    }
-    defer if (transfer_reserved) http_server.releaseCacheExportBytes(@intCast(total_len));
-
-    const layout_key = modelLayoutKey(cfg, xfm);
-    const settings_key = modelSettingsKey(lm, cfg, xfm);
-
+    var plugin_import_peak: u64 = 0;
+    if (admit_transfer_budget and !plugin_driver.auxImportPlan(binding.xfm, exp.header[0..exp.out.header_len], &plugin_import_peak).isOk()) return .no_memory;
     try materializeExportTensors(exp.tensors[0..exp.out.tensor_len], xfm.s);
+    const arrays = try allocator.alloc(mlx.mlx_array, exp.out.tensor_len);
+    defer allocator.free(arrays);
+    for (exp.tensors[0..exp.out.tensor_len], arrays) |t, *arr| arr.* = .{ .ctx = t.array.ctx };
 
-    const out = try allocator.alloc(u8, total_len);
-    errdefer allocator.free(out);
-
-    const eff_cache_key = if (cache_key != 0) cache_key else hit.cache_key;
-    const payload_off = try peer_wire.writeEnvelopePrefix(out, .{
-        .layout_key = layout_key,
+    return writeExport(allocator, io, sch, cfg, hc, .{
+        .layout_key = modelLayoutKey(cfg, xfm),
         .pack_identity = pack_identity,
-        .settings = settings_key,
+        .settings = modelSettingsKey(lm, cfg, xfm),
         .prefix_key = info.prefix_key,
-        .cache_key = eff_cache_key,
+        .cache_key = if (cache_key != 0) cache_key else hit.cache_key,
         .variant = binding.variant,
         .has_tools = hit.has_tools,
         .quant_config = hit.quant_config,
@@ -413,21 +423,56 @@ fn exportWireModuleOnce(
         .tensors = inv,
         .media = hit.media,
         .session = hit.session,
-    });
+    }, arrays, plugin_import_peak, max_bytes, admit_transfer_budget, t0);
+}
 
-    var cursor = payload_off;
-    for (exp.tensors[0..exp.out.tensor_len], inv) |t, item| {
-        const nb: usize = @intCast(item.bytes);
-        const src = rawArrayBytes(.{ .ctx = t.array.ctx }) orelse return error.UnreadableExportTensor;
+/// A model whose state lives in the engine's `KVCache` (no auxiliary table) and whose pack allows prefix reuse
+/// (`HotPrefixCache.shouldUse`): `peer_kv` carries its entries.
+fn engineOwnsCache(cfg: *const ModelConfig, xfm: *const Transformer) bool {
+    return plugin_driver.auxBinding(xfm) == null and cfg.caps().prefix_cache;
+}
+
+/// Prices and reserves the transfer, then writes `in` with `arrays` (contiguous, evaluated, one per tensor) as its
+/// payload. The reservation stays with a returned body: the sender releases it once the bytes are gone.
+fn writeExport(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    sch: *const Scheduler,
+    cfg: *const ModelConfig,
+    hc: *const prefix_cache_mod.HotPrefixCache,
+    in: peer_wire.EnvelopeInput,
+    arrays: []const mlx.mlx_array,
+    plugin_import_peak: u64,
+    max_bytes: usize,
+    admit_transfer_budget: bool,
+    t0: i64,
+) !requests.CacheExportOutcome {
+    const total_len = try peer_wire.encodedSize(in.ids.len, in.media.len, in.session, in.plugin_header.len, in.tensors);
+    if (total_len > max_bytes) return .{ .too_large = @intCast(total_len) };
+    const planned_peak: u64 = if (admit_transfer_budget)
+        try std.math.add(u64, try prefill_mod.moduleImportPeak(plugin_import_peak, in.tensors), @intCast(total_len))
+    else
+        0;
+    if (admit_transfer_budget and planned_peak > prefillHeadroomNow(cfg, stagedHostBytes(@constCast(sch))) +| hc.residentBytes()) return .no_memory;
+    if (admit_transfer_budget and !http_server.reserveCacheExportBytes(@intCast(total_len))) return .no_memory;
+    var transfer_reserved = admit_transfer_budget;
+    defer if (transfer_reserved) http_server.releaseCacheExportBytes(@intCast(total_len));
+
+    const out = try allocator.alloc(u8, total_len);
+    errdefer allocator.free(out);
+    var cursor = try peer_wire.writeEnvelopePrefix(out, in);
+    for (arrays, in.tensors) |arr, t| {
+        const nb: usize = @intCast(t.bytes);
+        const src = rawArrayBytes(arr) orelse return error.UnreadableExportTensor;
         @memcpy(out[cursor..][0..nb], src[0..nb]);
         cursor += nb;
     }
     peer_wire.stampChecksum(out);
 
     const elapsed_ms: u64 = @intCast(@max(@divTrunc(io_util.nowUsMonotonic(io) - t0, 1000), 0));
-    log.info("[hot-cache] peer module export: n={d} bytes={d} ({d} ms)\n", .{ hit.tokens.len, out.len, elapsed_ms });
+    log.info("[hot-cache] peer export: n={d} bytes={d} ({d} ms)\n", .{ in.ids.len, out.len, elapsed_ms });
     transfer_reserved = false;
-    return .{ .ok = .{ .bytes = out, .n = hit.tokens.len, .export_ms = elapsed_ms, .planned_peak = planned_peak } };
+    return .{ .ok = .{ .bytes = out, .n = in.ids.len, .export_ms = elapsed_ms, .planned_peak = planned_peak } };
 }
 
 fn mapDecodeError(err: peer_wire.DecodeError) error{OutOfMemory}!requests.CacheImportRefusal {
@@ -459,6 +504,78 @@ fn budgetRefusal(hc: *const prefix_cache_mod.HotPrefixCache, destination_bytes: 
 /// A failed import on an out-of-memory latch is the receiver's memory, not a bad pair of boxes.
 fn importArraysRefusal() requests.CacheImportRefusal {
     return if (mlx.latchedErrorIs(mlx.mlxErrorIsMemory)) .no_memory else .import_arrays;
+}
+
+/// Whether the import of `env` fits, evicting toward it first (a bundle's tail only asks: its boundary was admitted).
+fn admitImport(sch: *Scheduler, cfg: *const ModelConfig, hc: *prefix_cache_mod.HotPrefixCache, env: *const peer_wire.DecodedEnvelope, plan_peak: u64, body_len: usize, tail: bool) !bool {
+    const body_bytes: u64 = @intCast(body_len);
+    const peak = try std.math.add(u64, try prefill_mod.moduleImportPeak(plan_peak, env.tensors), body_bytes);
+    var probe: prefill_mod.ModuleImportProbe = .{ .sch = sch, .cfg = cfg, .peak = peak, .body_bytes = body_bytes };
+    if (tail) return prefill_mod.ModuleImportProbe.fits(&probe);
+    if (peak > prefillHeadroomNow(cfg, stagedHostBytes(sch) -| body_bytes) +| hc.residentBytes()) return false;
+    const report = hc.evictLruToAdmit(@intCast(env.ids.len), &probe, prefill_mod.ModuleImportProbe.fits, false);
+    publishHotCacheResidency(sch);
+    return report.admitted;
+}
+
+/// Commits a `peer_kv` envelope, already checked against this model's layout, pack, settings and quant config.
+fn importKv(
+    sch: *Scheduler,
+    cfg: *const ModelConfig,
+    hc: *prefix_cache_mod.HotPrefixCache,
+    env: *const peer_wire.DecodedEnvelope,
+    body_len: usize,
+    stats: *requests.CacheImportStats,
+    t_decode: i64,
+) !requests.CacheImportOutcome {
+    const n = env.ids.len;
+    if (hc.kvExportMatch(env.ids, env.has_tools, env.quant_config, cfg.needsSsmEntries())) |m| if (m.n >= n) {
+        logRefusal(.stale, n);
+        return .{ .refused = .stale };
+    };
+    var destination: u64 = 0;
+    for (env.tensors) |t| destination = try std.math.add(u64, destination, t.bytes);
+    if (budgetRefusal(hc, destination)) |r| {
+        logRefusal(r, n);
+        return .{ .refused = r };
+    }
+    if (!try admitImport(sch, cfg, hc, env, 0, body_len, false)) {
+        logRefusal(.no_memory, n);
+        return .{ .refused = .no_memory };
+    }
+    const t_admit = io_util.nowUsMonotonic(sch.io);
+
+    var dec = peer_kv.decode(hc.allocator, env, cfg.num_hidden_layers, cfg.needsSsmEntries()) catch |err| {
+        const r: requests.CacheImportRefusal = switch (err) {
+            error.BadEnvelope => .bad_envelope,
+            error.MlxError => importArraysRefusal(),
+            else => return err,
+        };
+        logRefusal(r, n);
+        return .{ .refused = r };
+    };
+    defer dec.cache.deinit();
+    const t_import = io_util.nowUsMonotonic(sch.io);
+
+    const committed = hc.commitWithMediaState(&dec.cache, env.ids, env.has_tools, &.{}, env.cache_key, dec.checkpoints, null, null, n, null);
+    publishHotCacheResidency(sch);
+    const t_commit = io_util.nowUsMonotonic(sch.io);
+    switch (try committed) {
+        .ok => |kept| {
+            stats.n = kept;
+            stats.admit_ms = @intCast(@max(@divTrunc(t_admit - t_decode, 1000), 0));
+            stats.import_ms = @intCast(@max(@divTrunc(t_import - t_admit, 1000), 0));
+            stats.commit_ms = @intCast(@max(@divTrunc(t_commit - t_import, 1000), 0));
+            log.info("[hot-cache] peer kv import: n={d} bytes={d} (decode={d}ms admit={d}ms import={d}ms commit={d}ms)\n", .{
+                stats.n, stats.bytes, stats.decode_ms, stats.admit_ms, stats.import_ms, stats.commit_ms,
+            });
+            return .{ .ok = stats.* };
+        },
+        else => {
+            logRefusal(.commit_declined, n);
+            return .{ .refused = .commit_declined };
+        },
+    }
 }
 
 const ImportedBoundary = struct {
@@ -538,7 +655,9 @@ fn importEnvelope(
     const xfm = lm.transformer orelse return refuseUnsupportedModel();
     const cfg = lm.config orelse return refuseUnsupportedModel();
     const hc = lm.prefix_cache orelse return refuseUnsupportedModel();
-    const model_binding = prefix_cache_mod.ModuleBinding.init(xfm) orelse return refuseUnsupportedModel();
+    const kv_owned = engineOwnsCache(cfg, xfm);
+    const model_binding = prefix_cache_mod.ModuleBinding.init(xfm);
+    if (!kv_owned and model_binding == null) return refuseUnsupportedModel();
 
     const local_pack_id = switch (pack_identity_mod.status(lm.pack_identity)) {
         .ready => |id| id,
@@ -570,13 +689,13 @@ fn importEnvelope(
         .import_ms = 0,
         .commit_ms = 0,
     };
-    if ((member == .boundary and env.session == 0) or (member == .tail and !member.tail.matches(env))) {
+    // A KV entry is text only, keys no variant or session, and never rides a bundle.
+    if ((member == .boundary and env.session == 0) or (member == .tail and !member.tail.matches(env)) or
+        (kv_owned and (member != .single or env.variant != 0 or env.session != 0 or env.media.len != 0)))
+    {
         logRefusal(.bad_envelope, env.ids.len);
         return .{ .refused = .bad_envelope };
     }
-
-    var binding = model_binding;
-    binding.variant = env.variant;
 
     if (env.layout_key != modelLayoutKey(cfg, xfm)) {
         logRefusal(.layout_key, env.ids.len);
@@ -595,6 +714,10 @@ fn importEnvelope(
         logRefusal(.quant_config, env.ids.len);
         return .{ .refused = .quant_config };
     }
+    if (kv_owned) return importKv(sch, cfg, hc, &env, body.len, &stats, t_decode);
+
+    var binding = model_binding.?;
+    binding.variant = env.variant;
 
     if (member == .tail) {
         if (hc.exactModuleBoundary(binding, env.ids, env.media, env.has_tools, env.quant_config) != null) {
@@ -625,18 +748,7 @@ fn importEnvelope(
         logRefusal(r, env.ids.len);
         return .{ .refused = r };
     }
-    var peak = try prefill_mod.moduleImportPeak(plan.peak, env.tensors);
-    const body_bytes: u64 = @intCast(body.len);
-    peak = try std.math.add(u64, peak, body_bytes);
-    var probe: prefill_mod.ModuleImportProbe = .{ .sch = sch, .cfg = cfg, .peak = peak, .body_bytes = body_bytes };
-    const admitted = if (member == .tail) prefill_mod.ModuleImportProbe.fits(&probe) else blk: {
-        const staged = stagedHostBytes(sch) -| body_bytes;
-        if (peak > prefillHeadroomNow(cfg, staged) +| hc.residentBytes()) break :blk false;
-        const report = hc.evictLruToAdmit(@intCast(env.ids.len), &probe, prefill_mod.ModuleImportProbe.fits, false);
-        publishHotCacheResidency(sch);
-        break :blk report.admitted;
-    };
-    if (!admitted) {
+    if (!try admitImport(sch, cfg, hc, &env, plan.peak, body.len, member == .tail)) {
         logRefusal(.no_memory, env.ids.len);
         return .{ .refused = .no_memory };
     }
