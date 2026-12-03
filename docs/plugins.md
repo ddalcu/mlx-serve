@@ -26,8 +26,9 @@ table and plug in at seams below it; their sections close this page. mlx-stream'
 
 ## Outside plugins (dylibs)
 
-Step-by-step guides: [model](plugin-model.md), [media](plugin-media.md), [quant](plugin-quant.md). Every table, struct
-and field: [plugin-abi.md](plugin-abi.md) (generated from `src/abi/`).
+Step-by-step guides: [model](plugin-model.md), [media](plugin-media.md), [quant](plugin-quant.md), and a model's
+inexact paths beside it: [accelerator](plugin-accel.md). Every table, struct and field: [plugin-abi.md](plugin-abi.md)
+(generated from `src/abi/`).
 
 - **The kit.** `zig build kit` stages `zig-out/kit/mlx-serve-plugin-kit-<version>/` and its tarball: `build/kit/`,
   `src/kit.zig`'s import closure, mlx-c's headers, the MLX pin and the example plugins (`src/plugins/_example*`).
