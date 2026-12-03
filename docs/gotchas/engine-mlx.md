@@ -1760,3 +1760,13 @@ mid-generation also sits at a different decode position than a solo run ever vis
 every slot single-flight, one request decoding at a time per model on the serial path. Rule: `--max-concurrent` sizes
 the queue and boundary admission, never the decode path; determinism is the flag's job. Guards: the `slotSingleFlight`
 test + the `--no-batched-decode` arm of `tests/test_batched_equivalence.sh`.
+
+### One request held for memory stalled every request admitted beside it (#1399)
+Defect: with many live agent requests, a small request waited minutes behind a large one while memory sat free and
+nothing prefilled. Cause: an admitted batch prefills smallest uncached tail first, but the live-memory hold bills the
+cold prompt; a warm long conversation (tiny tail, large bill) led the batch, was held, and the prefill loop put it and
+every slot behind it back in `pending` unevaluated, every tick, until a live request ended. Fix: a held slot alone goes
+back to `pending` (ahead of what was queued, in batch order, its index clamped since a held slot can leave mid-batch)
+and the loop tries the rest (`prefillBatch`). Skipping it unbounded starves it under steady traffic (newcomers keep the
+live set busy), so after `HELD_DRAIN_AFTER_NS` (10 s) held, the rest go back with it and the live set drains.
+Guards: the three `prefillBatch` tests in `step.zig`, `tests/test_admission_held_batch.sh`.
