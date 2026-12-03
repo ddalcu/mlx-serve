@@ -16,7 +16,9 @@ code wherever a site is null, the call is declined (`unsupported`), or no accele
 
 ## Inkling 2 (`src/plugins/inkling2/accel.zig`)
 
-Every site runs only on NAX (`kernels.takes(.accel_*)`), for a prompt chunk's rows past 64 where it reads rows.
+Every site runs only on NAX (`kernels.takes(.accel_*)`) and only on a prompt's rows: past 32 rows for `attn_read`, past 64
+for the sites that read rows (`gates`, `project`, `experts`). Decode, verify and batched
+slots reach no row site; `dense` changes the weights every forward reads, and `markov` the drafts.
 
 | Site | Where | What the accelerator returns |
 |---|---|---|

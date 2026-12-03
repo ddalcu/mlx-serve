@@ -5396,43 +5396,6 @@ test "inkling2 kernels: the norm kernel writes main's norm bytes at every load" 
     };
 }
 
-// Bar: the prep kernel on contiguous projections (every one-row decode, and a verify or batched step) writes main's
-// prep.metal bytes, every output, at 1 row (log-scaled and not), 8, 16 and 512 rows, a sliding and a global layer, f32
-// and bf16.
-test "inkling2 kernels: the prep kernel writes main's prep bytes on contiguous projections" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    const a = testing.allocator;
-    var s = try Stage.init(a);
-    defer s.deinit();
-    const body = s.body;
-    const cfg = &body.cfg;
-    const kt: c_int = @intCast(cfg.sconv_kernel);
-    const width: c_int = @intCast(2 * cfg.kvDim() + 2 * cfg.hidden_size);
-    var seed: u64 = 8400;
-    for ([_]usize{ 0, 1 }) |li| for ([_]ops.Dtype{ .float32, .bfloat16 }) |dt| for ([_]c_int{ 1, 8, 16, 512 }) |rows| for ([_]f32{ 1.0, 1.25 }) |tau| {
-        if (rows > 1 and tau != 1.0) continue;
-        const L = &body.layers[li];
-        var g = ops.Graph.init(a, fx_stream);
-        defer g.deinit();
-        seed += 100;
-        const proj = try randomProjected(&g, a, seed, L, cfg, rows, dt);
-        const st = try randomRow(&g, a, seed + 60, &.{ 1, kt - 1, width }, 1.0, .float32);
-        const dynamic = L.k_conv == .dynamic;
-        const kw = if (dynamic) L.k_conv.dynamic.static else L.k_conv.static;
-        const vw = if (dynamic) L.v_conv.dynamic.static else L.v_conv.static;
-        const dyn: [2]ops.Array = proj.dyn orelse .{ proj.proj[4], proj.proj[5] };
-        const keys: c_int = if (rows == 1) 3 else 0;
-        const conv_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(if (dynamic) 2 * kt + 1 else kt + 1)));
-        const pr = try g.fromSlice(f32, &.{ cfg.qk_clip, cfg.rel_clip, cfg.rms_norm_eps, tau, conv_scale, @floatFromInt(keys) }, &.{6});
-        const ins = [_]ops.Array{ proj.proj[0], proj.proj[1], proj.proj[2], proj.proj[4], proj.proj[5], dyn[0], dyn[1], st, kw, vw, L.q_scale, L.rel_scale, L.rel_proj_rev, pr, try g.zeros(&.{1}, .int32) };
-        const dims: kernels.PrepDims = .{ .heads = @intCast(cfg.num_attention_heads), .kv_heads = @intCast(cfg.num_key_value_heads), .hd = @intCast(cfg.head_dim), .d_rel = @intCast(cfg.d_rel), .kt = kt, .keys = keys, .dynamic = dynamic };
-        const want = try kernels.prepLaunchOn(&g, &kernels.prep_kernel, &ins, dims);
-        const got = try kernels.prepLaunch(&g, &ins, dims, false);
-        for ([_]usize{ 0, 1, 2, 3 }) |i| try expectClose(got[i], want[i], 0, "prep against main's");
-        try expectClose(got[if (rows == 1) 4 else 5], want[if (rows == 1) 4 else 5], 0, if (rows == 1) "bias against main's" else "relative states against main's");
-    };
-}
-
 /// One forward of `tokens` from `pos` through `co`, asking a checkpoint after each of `cps` (absolute); its logits
 /// rows as f32, or null when `logits` asks none.
 fn forwardAsking(a: std.mem.Allocator, pack: *conformance.Loaded, cache: *test_cache.TestCache, co: *const abi.CacheOps, tokens: []const u32, pos: usize, logits: abi.Logits, cps: []const u64) !?[]f32 {

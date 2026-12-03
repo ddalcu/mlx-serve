@@ -1187,10 +1187,15 @@ pub fn relative(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: Array, r
 /// `relative` with an optional fused output gate `out_gate` `[S * H * hd]` f32: when given, returns the gated output
 /// `[1, S, H * hd]` directly (fused into `relattn.metal` on non-NAX GPUs, or via `gated` on NAX / small-row paths).
 pub fn relativeWith(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: Array, rel_states: Array, sinks: Array, k: Array, v: Array, offset: c_int, flash: bool, out_gate: ?Array) !Array {
+    return relativeAt(g, .prompt, L, cfg, q_rows, rel_states, sinks, k, v, offset, flash, out_gate);
+}
+
+/// `relativeWith` for a forward of `load`: only a prompt's rows reach the accelerator.
+fn relativeAt(g: *Graph, load: Load, L: *const Layer, cfg: *const Config, q_rows: Array, rel_states: Array, sinks: Array, k: Array, v: Array, offset: c_int, flash: bool, out_gate: ?Array) !Array {
     const s = ops.shape(q_rows)[1];
     // A prompt's read the accelerator answers (`takes(.accel_attn_read)`), its bias made from the states; anywhere else
     // main's reads below.
-    if ((s > small_rows or flash) and mlx.streamIsGpu(g.s) and takes(.accel_attn_read)) if (try accelRead(g, L, cfg, q_rows, rel_states, sinks, k, v, offset)) |o| {
+    if (load == .prompt and (s > small_rows or flash) and mlx.streamIsGpu(g.s) and takes(.accel_attn_read)) if (try accelRead(g, L, cfg, q_rows, rel_states, sinks, k, v, offset)) |o| {
         return if (out_gate) |gt| gated(g, o, gt, s) else o;
     };
     if (s > small_rows) if (try relativeNax(g, L, cfg, q_rows, rel_states, sinks, k, v, offset)) |o| {
@@ -1951,10 +1956,10 @@ pub fn splitReadLanesM4(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: 
 }
 
 /// A few or a prompt's rows read behind the keys `k`, `v` (the rows at their last S), gated.
-fn readRows(g: *Graph, L: *const Layer, cfg: *const Config, p: *const Prep, sinks: Array, k: Array, v: Array, offset: c_int, _: c_int) !Array {
+fn readRows(g: *Graph, load: Load, L: *const Layer, cfg: *const Config, p: *const Prep, sinks: Array, k: Array, v: Array, offset: c_int) !Array {
     if (try splitReadNax(g, L, cfg, p.q, p.rel, sinks, k, v, null, offset, p.gate)) |o| return o;
     if (try splitRead(g, L, cfg, p.q, p.rel, sinks, k, v, null, offset, p.gate)) |o| return o;
-    return relativeWith(g, L, cfg, p.q, p.rel, sinks, k, v, offset, false, p.gate);
+    return relativeAt(g, load, L, cfg, p.q, p.rel, sinks, k, v, offset, false, p.gate);
 }
 
 /// A draft verify's visit: its rows read the cache without appending and leave here, kept by `g`, what a commit
@@ -2028,7 +2033,7 @@ fn attend(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*const la
     if (s > 1) {
         if (try splitReadNaxImpl(g, L, cfg, consts, p.q, p.rel, sinks, .{ .quant = &.{view} }, null, &.{offset}, p.gate, s, null)) |o| return o;
         const dv = kv.dense(view);
-        return readRows(g, L, cfg, p, sinks, dv.k, dv.v, offset, s);
+        return readRows(g, Load.of(c.mode), L, cfg, p, sinks, dv.k, dv.v, offset);
     }
     const dv = kv.dense(view);
     if (ops.shape(dv.k)[2] != ops.shape(p.bias)[3]) return error.Inkling2KvView;
@@ -2087,7 +2092,7 @@ fn attendOpen(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*cons
         // The cache is read where it lies; a read the split kernel does not serve joins the rows to a copy of it.
         outs[i] = if (try splitReadNax(g, L, cfg, q, rel_states, sink_rows, cached[0], cached[1], own, offset, gate_rows)) |read| read else if (try splitRead(g, L, cfg, q, rel_states, sink_rows, cached[0], cached[1], own, offset, gate_rows)) |read| read else blk: {
             const slot_p: Prep = .{ .q = q, .k = own[0], .v = own[1], .gate = gate_rows, .bias = p.bias, .rel = rel_states };
-            break :blk try readRows(g, L, cfg, &slot_p, sink_rows, try g.concat(&.{ cached[0], own[0] }, 2), try g.concat(&.{ cached[1], own[1] }, 2), offset, s);
+            break :blk try readRows(g, Load.of(c.mode), L, cfg, &slot_p, sink_rows, try g.concat(&.{ cached[0], own[0] }, 2), try g.concat(&.{ cached[1], own[1] }, 2), offset);
         };
     }
     return if (n == 1) outs[0] else g.concat(outs[0..n], 1);
