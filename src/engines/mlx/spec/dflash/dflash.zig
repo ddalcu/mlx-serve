@@ -59,6 +59,19 @@ pub const LayerType = enum {
     }
 };
 
+/// UBTree parallel tree-drafting selector config (`ubtree_config` in `config.json`).
+pub const UbtreeConfig = struct {
+    rank: u32,
+    candidate_k: u32,
+    factorizer_hidden_width: u32,
+    target_embedding_dim: u32,
+    depth_condition_count: u32,
+    adds_unary_logits: bool = true,
+    tree_budget: u32 = 64,
+    tree_supertree_width: u32 = 12,
+    tree_depth_bonus: f32 = 0.0,
+};
+
 pub const DflashConfig = struct {
     hidden_size: u32,
     num_hidden_layers: u32,
@@ -118,6 +131,8 @@ pub const DflashConfig = struct {
     draft_vocab_size: u32 = 0,
     /// Owned when `lilicorr` (same length as `target_layer_ids`). Empty otherwise.
     capture_ids: []u32 = &.{},
+    /// UBTree deep-codebook bigram selector + pruned supertree config (null unless `ubtree_config` is present).
+    ubtree: ?UbtreeConfig = null,
 
     pub fn isDflash2(self: *const DflashConfig) bool {
         return self.selector_rank > 0 or self.conv_kernel_size > 0;
@@ -164,6 +179,17 @@ pub fn sidecarQuantBits(io: std.Io, allocator: std.mem.Allocator, dir: []const u
     defer parsed.deinit();
     if (parsed.value != .object or !isDflashConfigJson(parsed.value.object)) return 0;
     return if (parsed.value.object.get("quantization") != null) 0 else defaultQuantBits(transformer_mod.verifyQmmNaxAvailable());
+}
+
+/// Extra resident bytes materialized at bind time that do not exist on disk
+/// (UBTree's predecessor and successor bf16 codebooks: `2 * target_vocab * rank * 2`).
+pub fn sidecarExtraResidentBytes(io: std.Io, allocator: std.mem.Allocator, dir: []const u8, target_vocab: u32) u64 {
+    const content = readConfigFile(io, allocator, dir) catch return 0;
+    defer allocator.free(content);
+    var cfg = parseConfigFromJson(allocator, content) catch return 0;
+    defer cfg.deinit(allocator);
+    const ub = cfg.ubtree orelse return 0;
+    return @as(u64, target_vocab) *| ub.rank *| 4;
 }
 
 /// Read `<dir>/config.json` and answer whether it declares DFlash. Any
@@ -299,10 +325,11 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !D
         if (!std.math.isFinite(vector_eps) or vector_eps <= 0 or vector_eps >= 0.5 or !std.math.isFinite(logit_scale) or logit_scale <= 0) return error.InvalidDflashConfigValue;
     }
 
-    // DSpark export markers. `markov_rank` is the load-bearing one (the head
-    // IS DSpark); the architecture string and `projector_type` cover exports
-    // that ship the row convention without one.
-    var anchor_row_drafts = root.get("markov_rank") != null;
+    // DSpark export markers. A positive `markov_rank` is the load-bearing one
+    // (the head IS DSpark; a zero value is a disabled default, not DSpark); the
+    // architecture string and `projector_type` cover exports without one.
+    const markov_rank: u32 = if (root.get("markov_rank")) |v| try jsonU32(v) else 0;
+    var anchor_row_drafts = markov_rank > 0;
     if (contract.get("projector_type")) |pt| if (pt == .string and std.mem.eql(u8, pt.string, "dspark")) {
         anchor_row_drafts = true;
     };
@@ -367,6 +394,10 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !D
 
     const hidden_size: u32 = try jsonU32(root.get("hidden_size") orelse return error.IncompleteDflashConfig);
     if (conv_group_size > 0 and hidden_size % conv_group_size != 0) return error.InvalidDflashConfigValue;
+    const ubtree = try parseUbtreeConfig(root, block_size, hidden_size);
+    if (ubtree != null and (selector_rank > 0 or markov_rank > 0 or lilicorr)) return error.InvalidDflashConfigValue;
+    const eff_selector_rank: u32 = if (ubtree) |u| u.rank else selector_rank;
+    const eff_selector_top_k: u32 = if (ubtree) |u| u.candidate_k else selector_top_k;
     const num_layers: u32 = try jsonU32(root.get("num_hidden_layers") orelse return error.IncompleteDflashConfig);
     const n_heads: u32 = try jsonU32(root.get("num_attention_heads") orelse return error.IncompleteDflashConfig);
     const kv_heads: u32 = if (root.get("num_key_value_heads")) |v| try jsonU32(v) else n_heads;
@@ -392,7 +423,6 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !D
     // carry extra trained modules (gate_proj / joint_proj) our block forward
     // has no arm for — refuse by name rather than draft from the base logits
     // and read as a bad drafter.
-    const markov_rank: u32 = if (root.get("markov_rank")) |v| try jsonU32(v) else 0;
     if (markov_rank > 0) {
         const kind = if (root.get("markov_head_type")) |v| (if (v == .string) v.string else "vanilla") else "vanilla";
         if (!std.mem.eql(u8, kind, "vanilla")) return error.UnsupportedMarkovHeadType;
@@ -436,8 +466,8 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !D
         .block_size = block_size,
         .mask_token_id = mask_token_id,
         .target_layer_ids = target_layer_ids,
-        .selector_rank = selector_rank,
-        .selector_top_k = selector_top_k,
+        .selector_rank = eff_selector_rank,
+        .selector_top_k = eff_selector_top_k,
         .conv_kernel_size = conv_kernel_size,
         .conv_group_size = conv_group_size,
         .logit_softcap = logit_softcap,
@@ -457,6 +487,61 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !D
         .has_own_lm_head = has_own_lm_head,
         .draft_vocab_size = draft_vocab_size,
         .capture_ids = capture_ids,
+        .ubtree = ubtree,
+    };
+}
+
+fn jsonExpectStr(obj: std.json.ObjectMap, key: []const u8, want: []const u8) !void {
+    const v = obj.get(key) orelse return error.UnsupportedUbtreeConfig;
+    if (v != .string or !std.mem.eql(u8, v.string, want)) return error.UnsupportedUbtreeConfig;
+}
+
+fn parseUbtreeConfig(root: std.json.ObjectMap, block_size: u32, hidden_size: u32) !?UbtreeConfig {
+    const val = root.get("ubtree_config") orelse return null;
+    if (val == .null) return null;
+    if (val != .object) return error.UnsupportedUbtreeConfig;
+    const obj = val.object;
+    if (obj.get("trained")) |tr| {
+        if (tr != .bool or !tr.bool) return error.UnsupportedUbtreeConfig;
+    }
+    try jsonExpectStr(obj, "type", "residual_bigram");
+    try jsonExpectStr(obj, "architecture", "cp");
+    try jsonExpectStr(obj, "token_factorizer", "target_embedding_mlp");
+    try jsonExpectStr(obj, "hidden_projection_type", "shared");
+    try jsonExpectStr(obj, "depth_conditioning", "unary_correction_two_scale");
+    try jsonExpectStr(obj, "depth_scale_parameterization", "exp_log_scale");
+    if (obj.get("tree_builder")) |tb| {
+        if (tb != .string or !std.mem.eql(u8, tb.string, "pruned")) return error.UnsupportedUbtreeConfig;
+    }
+    const rank = try jsonU32(obj.get("rank") orelse return error.IncompleteDflashConfig);
+    const candidate_k = try jsonU32(obj.get("candidate_k") orelse return error.IncompleteDflashConfig);
+    const factorizer_hidden_width = try jsonU32(obj.get("factorizer_hidden_width") orelse return error.IncompleteDflashConfig);
+    const target_embedding_dim = try jsonU32(obj.get("target_embedding_dim") orelse return error.IncompleteDflashConfig);
+    const depth_condition_count = try jsonU32(obj.get("depth_condition_count") orelse return error.IncompleteDflashConfig);
+    if (rank == 0 or candidate_k < 2 or candidate_k > 64 or factorizer_hidden_width == 0) return error.InvalidDflashConfigValue;
+    if (target_embedding_dim != hidden_size) return error.InvalidDflashConfigValue;
+    if (depth_condition_count == 0 or depth_condition_count > MAX_UBTREE_DEPTHS or depth_condition_count != block_size - 1) return error.InvalidDflashConfigValue;
+    const adds_unary = if (obj.get("adds_unary_logits")) |v| switch (v) {
+        .bool => v.bool,
+        else => return error.InvalidDflashConfigValue,
+    } else true;
+    const tree_budget = if (obj.get("tree_budget")) |v| try jsonU32(v) else 64;
+    const tree_supertree_width = if (obj.get("tree_supertree_width")) |v| try jsonU32(v) else 12;
+    const tree_depth_bonus: f32 = if (obj.get("tree_depth_bonus")) |v| switch (v) {
+        .float, .integer => jsonFloat(v),
+        else => return error.InvalidDflashConfigValue,
+    } else 0.0;
+    if (tree_budget == 0 or tree_supertree_width == 0 or !std.math.isFinite(tree_depth_bonus)) return error.InvalidDflashConfigValue;
+    return .{
+        .rank = rank,
+        .candidate_k = candidate_k,
+        .factorizer_hidden_width = factorizer_hidden_width,
+        .target_embedding_dim = target_embedding_dim,
+        .depth_condition_count = depth_condition_count,
+        .adds_unary_logits = adds_unary,
+        .tree_budget = tree_budget,
+        .tree_supertree_width = tree_supertree_width,
+        .tree_depth_bonus = tree_depth_bonus,
     };
 }
 
@@ -691,23 +776,162 @@ pub const DynConv = struct {
 /// DFlash2 path selector: per-position top-k candidates scored pairwise
 /// through two per-token codebooks + a hidden→rank projection. Codebooks are
 /// GATHER-read tables — bf16, never quantized (the NEVER_QUANTIZE class).
+pub const MAX_UBTREE_DEPTHS = 64;
+
+/// UBTree deep codebook MLPs (`phi(v) = W_2 SiLU(W_1 e_v)`), held between `load` and `bind`,
+/// then materialized once over the target's embedding table into `Selector.{pred,succ}_codebook`.
+pub const UbtreeMlp = struct {
+    pred_in_t: mlx.mlx_array, // [emb_dim, factorizer_width] bf16
+    pred_out_t: mlx.mlx_array, // [factorizer_width, rank] bf16
+    succ_in_t: mlx.mlx_array, // [emb_dim, factorizer_width] bf16
+    succ_out_t: mlx.mlx_array, // [factorizer_width, rank] bf16
+
+    fn deinit(self: *UbtreeMlp) void {
+        _ = mlx.mlx_array_free(self.pred_in_t);
+        _ = mlx.mlx_array_free(self.pred_out_t);
+        _ = mlx.mlx_array_free(self.succ_in_t);
+        _ = mlx.mlx_array_free(self.succ_out_t);
+    }
+
+    fn appendEval(self: *const UbtreeMlp, vec: mlx.mlx_vector_array) void {
+        _ = mlx.mlx_vector_array_append_value(vec, self.pred_in_t);
+        _ = mlx.mlx_vector_array_append_value(vec, self.pred_out_t);
+        _ = mlx.mlx_vector_array_append_value(vec, self.succ_in_t);
+        _ = mlx.mlx_vector_array_append_value(vec, self.succ_out_t);
+    }
+};
+
 pub const Selector = struct {
-    pred_codebook: mlx.mlx_array, // [vocab, rank] bf16
+    pred_codebook: mlx.mlx_array, // [vocab, rank] bf16 (empty until `bind()` for UBTree)
     succ_codebook: mlx.mlx_array, // [vocab, rank] bf16
     hidden_projection: DflashLinear, // [rank ← hidden]
+    /// UBTree deep-codebook MLPs; freed once materialized in `bind()`.
+    ubtree_mlp: ?UbtreeMlp = null,
+    /// UBTree learned depth scales `exp(unary_log_scale)` and `exp(correction_log_scale)`.
+    unary_scale: [MAX_UBTREE_DEPTHS]f32 = @splat(1.0),
+    correction_scale: [MAX_UBTREE_DEPTHS]f32 = @splat(1.0),
+    depth_count: u32 = 0,
+    adds_unary: bool = true,
+
+    pub fn isUbtree(self: *const Selector) bool {
+        return self.depth_count > 0;
+    }
 
     fn deinit(self: *Selector) void {
-        _ = mlx.mlx_array_free(self.pred_codebook);
-        _ = mlx.mlx_array_free(self.succ_codebook);
+        if (self.pred_codebook.ctx != null) _ = mlx.mlx_array_free(self.pred_codebook);
+        if (self.succ_codebook.ctx != null) _ = mlx.mlx_array_free(self.succ_codebook);
         self.hidden_projection.deinit();
+        if (self.ubtree_mlp) |*mlp| mlp.deinit();
     }
 
     fn appendEval(self: *const Selector, vec: mlx.mlx_vector_array) void {
-        _ = mlx.mlx_vector_array_append_value(vec, self.pred_codebook);
-        _ = mlx.mlx_vector_array_append_value(vec, self.succ_codebook);
+        if (self.pred_codebook.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, self.pred_codebook);
+        if (self.succ_codebook.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, self.succ_codebook);
         self.hidden_projection.appendEval(vec);
+        if (self.ubtree_mlp) |*mlp| mlp.appendEval(vec);
+    }
+
+    /// Materialize `[vocab, rank]` predecessor and successor codebooks from the target's frozen
+    /// embedding table via the two bias-free SiLU MLPs, then drop the MLP weights.
+    pub fn materializeCodebooks(self: *Selector, allocator: std.mem.Allocator, target: *const Transformer, s: mlx.mlx_stream) !void {
+        const mlp = self.ubtree_mlp orelse return;
+        const vocab: usize = target.config.vocab_size;
+        const hidden: c_int = @intCast(target.config.hidden_size);
+        const chunk_max: usize = 16384;
+        const n_chunks = (vocab + chunk_max - 1) / chunk_max;
+        const pred_parts = try allocator.alloc(mlx.mlx_array, n_chunks);
+        defer {
+            for (pred_parts) |a| if (a.ctx != null) {
+                _ = mlx.mlx_array_free(a);
+            };
+            allocator.free(pred_parts);
+        }
+        const succ_parts = try allocator.alloc(mlx.mlx_array, n_chunks);
+        defer {
+            for (succ_parts) |a| if (a.ctx != null) {
+                _ = mlx.mlx_array_free(a);
+            };
+            allocator.free(succ_parts);
+        }
+        @memset(pred_parts, mlx.mlx_array_new());
+        @memset(succ_parts, mlx.mlx_array_new());
+
+        const ids_buf = try allocator.alloc(i32, chunk_max);
+        defer allocator.free(ids_buf);
+
+        var ci: usize = 0;
+        var lo: usize = 0;
+        while (lo < vocab) : ({
+            lo += chunk_max;
+            ci += 1;
+        }) {
+            const n = @min(chunk_max, vocab - lo);
+            for (0..n) |i| ids_buf[i] = @intCast(lo + i);
+            const id_shape = [_]c_int{ 1, @intCast(n) };
+            const ids_arr = mlx.mlx_array_new_data(ids_buf.ptr, &id_shape, 2, .int32);
+            defer _ = mlx.mlx_array_free(ids_arr);
+
+            const emb3 = try target.rawEmbedding(ids_arr);
+            defer _ = mlx.mlx_array_free(emb3);
+            var emb = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(emb);
+            const e2_shape = [_]c_int{ @intCast(n), hidden };
+            try mlx.check(mlx.mlx_reshape(&emb, emb3, &e2_shape, 2, s));
+            const emb_bf = try toDrafterDtype(emb, mlp.pred_in_t, s);
+            defer _ = mlx.mlx_array_free(emb_bf);
+
+            pred_parts[ci] = try runFactorizerMlp(emb_bf, mlp.pred_in_t, mlp.pred_out_t, s);
+            succ_parts[ci] = try runFactorizerMlp(emb_bf, mlp.succ_in_t, mlp.succ_out_t, s);
+
+            const ev = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(ev);
+            _ = mlx.mlx_vector_array_append_value(ev, pred_parts[ci]);
+            _ = mlx.mlx_vector_array_append_value(ev, succ_parts[ci]);
+            try mlx.check(mlx.mlx_eval(ev));
+        }
+
+        const pred_vec = mlx.mlx_vector_array_new_data(pred_parts.ptr, pred_parts.len);
+        defer _ = mlx.mlx_vector_array_free(pred_vec);
+        const succ_vec = mlx.mlx_vector_array_new_data(succ_parts.ptr, succ_parts.len);
+        defer _ = mlx.mlx_vector_array_free(succ_vec);
+
+        var pred_full = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(pred_full);
+        var succ_full = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(succ_full);
+        try mlx.check(mlx.mlx_concatenate_axis(&pred_full, pred_vec, 0, s));
+        try mlx.check(mlx.mlx_concatenate_axis(&succ_full, succ_vec, 0, s));
+        const ev_full = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(ev_full);
+        _ = mlx.mlx_vector_array_append_value(ev_full, pred_full);
+        _ = mlx.mlx_vector_array_append_value(ev_full, succ_full);
+        try mlx.check(mlx.mlx_eval(ev_full));
+
+        if (self.pred_codebook.ctx != null) _ = mlx.mlx_array_free(self.pred_codebook);
+        if (self.succ_codebook.ctx != null) _ = mlx.mlx_array_free(self.succ_codebook);
+        self.pred_codebook = pred_full;
+        self.succ_codebook = succ_full;
+        self.ubtree_mlp.?.deinit();
+        self.ubtree_mlp = null;
+        _ = mlx.mlx_clear_cache();
     }
 };
+
+fn runFactorizerMlp(emb: mlx.mlx_array, in_t: mlx.mlx_array, out_t: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
+    var h = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(h);
+    try mlx.check(mlx.mlx_matmul(&h, emb, in_t, s));
+    var sig = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sig);
+    try mlx.check(mlx.mlx_sigmoid(&sig, h, s));
+    var act = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(act);
+    try mlx.check(mlx.mlx_multiply(&act, h, sig, s));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_matmul(&out, act, out_t, s));
+    return out;
+}
 
 /// Per-layer assistant weights.
 /// DSpark's vanilla Markov head: a rank-`markov_rank` bigram bias added to
@@ -929,7 +1153,20 @@ pub const DflashModel = struct {
                 return err;
             };
         }
+        if (!target.supportsLayerCapture()) {
+            log.err("[dflash] target arch '{s}' does not run a capture-capable forward path\n", .{
+                target.config.model_type,
+            });
+            return error.DflashTargetMismatch;
+        }
         if (self.selector) |*sel| {
+            if (sel.ubtree_mlp != null) {
+                try sel.materializeCodebooks(self.allocator, target, self.s);
+                const sh = mlx.getShape(sel.pred_codebook);
+                log.info("[dflash] ubtree: materialized deep codebooks [{d} x {d}] (depths={d}, top_k={d}, supertree_width={d})\n", .{
+                    sh[0], sh[1], sel.depth_count, self.config.selector_top_k, self.config.ubtree.?.tree_supertree_width,
+                });
+            }
             // Candidate ids come from the TRUNK head's logits and gather
             // codebook rows — a trunk vocab wider than the tables reads OOB.
             const rows: u32 = @intCast(mlx.getShape(sel.pred_codebook)[0]);
@@ -939,12 +1176,6 @@ pub const DflashModel = struct {
                 });
                 return error.DflashTargetMismatch;
             }
-        }
-        if (!target.supportsLayerCapture()) {
-            log.err("[dflash] target arch '{s}' does not run a capture-capable forward path\n", .{
-                target.config.model_type,
-            });
-            return error.DflashTargetMismatch;
         }
         target.config.dflash_bound = true;
         self.buildDraftHead(target, DEFAULT_DRAFT_HEAD_BITS) catch |err| {
@@ -1130,6 +1361,76 @@ fn checkCodebook(arr: mlx.mlx_array, which: []const u8, rank: u32) !void {
     log.err("[dflash] candidate_selector.{s}_codebook is {any} {s}, expected [vocab, {d}]: " ++
         "re-export the drafter with its codebooks left unquantized (bf16)\n", .{ which, sh, @tagName(mlx.mlx_array_dtype(arr)), rank });
     return error.InvalidDflashCodebook;
+}
+
+fn loadTransposed2d(w: *Weights, key: []const u8, rows: u32, cols: u32, s: mlx.mlx_stream) !mlx.mlx_array {
+    const raw = try ownWeight(w, key);
+    defer _ = mlx.mlx_array_free(raw);
+    const sh = mlx.getShape(raw);
+    if (sh.len != 2 or sh[0] != @as(c_int, @intCast(rows)) or sh[1] != @as(c_int, @intCast(cols))) {
+        log.err("[dflash] ubtree {s} is {any}, expected [{d}, {d}]\n", .{ key, sh, rows, cols });
+        return error.InvalidDflashCodebook;
+    }
+    var bf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bf);
+    try mlx.check(mlx.mlx_astype(&bf, raw, .bfloat16, s));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    const perm = [_]c_int{ 1, 0 };
+    try mlx.check(mlx.mlx_transpose_axes(&out, bf, &perm, 2, s));
+    return out;
+}
+
+fn loadExpScales(w: *Weights, key: []const u8, count: u32, dst: *[MAX_UBTREE_DEPTHS]f32, s: mlx.mlx_stream) !void {
+    const raw = try ownWeight(w, key);
+    defer _ = mlx.mlx_array_free(raw);
+    const sh = mlx.getShape(raw);
+    if (sh.len != 1 or sh[0] != @as(c_int, @intCast(count))) {
+        log.err("[dflash] ubtree {s} is {any}, expected [{d}]\n", .{ key, sh, count });
+        return error.InvalidDflashConfigValue;
+    }
+    var f32_arr = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(f32_arr);
+    try mlx.check(mlx.mlx_astype(&f32_arr, raw, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(f32_arr));
+    const ptr = mlx.mlx_array_data_float32(f32_arr) orelse return error.MlxArrayDataNull;
+    for (0..count) |i| {
+        const v = @exp(ptr[i]);
+        if (!std.math.isFinite(v)) return error.InvalidDflashConfigValue;
+        dst[i] = v;
+    }
+}
+
+fn loadUbtreeSelector(w: *Weights, ub: UbtreeConfig, hidden: u32, bits: u32, s: mlx.mlx_stream) !Selector {
+    var mlp = UbtreeMlp{
+        .pred_in_t = try loadTransposed2d(w, "ubtree_selector.tied_token_factorizer.predecessor_mlp.input_projection.weight", ub.factorizer_hidden_width, ub.target_embedding_dim, s),
+        .pred_out_t = mlx.mlx_array_new(),
+        .succ_in_t = mlx.mlx_array_new(),
+        .succ_out_t = mlx.mlx_array_new(),
+    };
+    errdefer mlp.deinit();
+    mlp.pred_out_t = try loadTransposed2d(w, "ubtree_selector.tied_token_factorizer.predecessor_mlp.output_projection.weight", ub.rank, ub.factorizer_hidden_width, s);
+    mlp.succ_in_t = try loadTransposed2d(w, "ubtree_selector.tied_token_factorizer.successor_mlp.input_projection.weight", ub.factorizer_hidden_width, ub.target_embedding_dim, s);
+    mlp.succ_out_t = try loadTransposed2d(w, "ubtree_selector.tied_token_factorizer.successor_mlp.output_projection.weight", ub.rank, ub.factorizer_hidden_width, s);
+    var hp = try loadLinear(w, "ubtree_selector.hidden_projection", hidden, bits, s);
+    errdefer hp.deinit();
+    const hp_sh = mlx.getShape(hp.w);
+    const hp_out = if (hp.isQuantized()) hp_sh[0] else hp_sh[1];
+    if (hp_sh.len != 2 or hp_out != @as(c_int, @intCast(ub.rank))) {
+        log.err("[dflash] ubtree hidden_projection out={d}, expected rank {d}\n", .{ hp_out, ub.rank });
+        return error.InvalidDflashCodebook;
+    }
+    var sel = Selector{
+        .pred_codebook = mlx.mlx_array_new(),
+        .succ_codebook = mlx.mlx_array_new(),
+        .hidden_projection = hp,
+        .ubtree_mlp = mlp,
+        .depth_count = ub.depth_condition_count,
+        .adds_unary = ub.adds_unary_logits,
+    };
+    try loadExpScales(w, "ubtree_selector.depth_conditioner.unary_log_scale", ub.depth_condition_count, &sel.unary_scale, s);
+    try loadExpScales(w, "ubtree_selector.depth_conditioner.correction_log_scale", ub.depth_condition_count, &sel.correction_scale, s);
+    return sel;
 }
 
 /// Load `<prefix>.weight` as an assistant linear. A checkpoint that already
@@ -1331,7 +1632,9 @@ pub fn loadDflashQuant(
 
     var selector: ?Selector = null;
     errdefer if (selector) |*sel| sel.deinit();
-    if (cfg.selector_rank > 0) {
+    if (cfg.ubtree) |ub| {
+        selector = try loadUbtreeSelector(&weights, ub, hidden, bits, s);
+    } else if (cfg.selector_rank > 0) {
         const pred = try ownWeightEither(&weights, "candidate_selector.predecessor_codebook", "candidate_selector.predecessor_codebook.weight");
         errdefer _ = mlx.mlx_array_free(pred);
         const succ = try ownWeightEither(&weights, "candidate_selector.successor_codebook", "candidate_selector.successor_codebook.weight");
@@ -1406,7 +1709,11 @@ pub fn loadDflashQuant(
 
     if (own_lm_head != null) log.info("[dflash] trained own lm_head loaded: vocab={d}\n", .{cfg.draft_vocab_size});
 
-    if (cfg.isDflash2()) {
+    if (cfg.ubtree) |ub| {
+        log.info("[dflash] ubtree: rank={d} top_k={d} factorizer={d} depths={d} budget={d} supertree_width={d}\n", .{
+            ub.rank, ub.candidate_k, ub.factorizer_hidden_width, ub.depth_condition_count, ub.tree_budget, ub.tree_supertree_width,
+        });
+    } else if (cfg.isDflash2()) {
         log.info("[dflash] dflash2: selector rank={d} top_k={d}, dyn-convs ksize={d} group={d}\n", .{
             cfg.selector_rank, cfg.selector_top_k, cfg.conv_kernel_size, cfg.conv_group_size,
         });
@@ -2194,6 +2501,25 @@ pub fn lattice(
         const e_data = mlx.mlx_array_data_float32(e_f32) orelse return error.MlxArrayDataNull;
         lat.e = try allocator.dupe(f32, e_data[0 .. (m - 1) * k * k]);
     }
+    if (sel.isUbtree()) {
+        for (0..m) |d| {
+            const di = @min(d, @as(usize, sel.depth_count - 1));
+            const lambda = sel.correction_scale[di];
+            if (sel.adds_unary) {
+                const alpha = sel.unary_scale[di];
+                for (0..k) |j| lat.unary[d * k + j] *= alpha;
+            } else {
+                // Zero explicitly instead of multiplying by 0.0 so -inf unary logits never turn into NaN.
+                @memset(lat.unary[d * k .. (d + 1) * k], 0.0);
+            }
+            if (d == 0) {
+                for (0..k) |j| lat.e0[j] *= lambda;
+            } else {
+                const base_e = (d - 1) * k * k;
+                for (0..k * k) |idx| lat.e[base_e + idx] *= lambda;
+            }
+        }
+    }
     return lat;
 }
 
@@ -2285,6 +2611,146 @@ pub fn bestFirstTree(allocator: std.mem.Allocator, lat: *const Lattice, p: TreeP
         tree.tokens = try allocator.realloc(tree.tokens, n);
         tree.parents = try allocator.realloc(tree.parents, n);
         tree.depth = try allocator.realloc(tree.depth, n);
+    }
+    try preorder(allocator, &tree);
+    return tree;
+}
+
+/// Parameters for UBTree's pruned supertree builder (`tree_builder = "pruned"`).
+pub const PrunedTreeParams = struct {
+    max_nodes: usize,
+    supertree_width: usize = 12,
+    depth_bonus: f32 = 0.0,
+    temperature: f32 = 1.0,
+    noise: ?[]const f32 = null,
+    noise_w: f32 = 0.7,
+};
+
+/// UBTree pruned supertree construction: expands a depth-wise beam of width `supertree_width`
+/// using sibling log-softmax over the depth-calibrated `unary + edge` scores, then prunes to
+/// the `max_nodes` highest-scoring prefix-closed nodes and preorders best-path first.
+pub fn prunedTree(allocator: std.mem.Allocator, lat: *const Lattice, p: PrunedTreeParams) !DraftTree {
+    const k = lat.k;
+    if (lat.m == 0 or k == 0 or p.max_nodes == 0) {
+        return .{ .tokens = &.{}, .parents = &.{}, .depth = &.{} };
+    }
+    const width = @max(@as(usize, 1), p.supertree_width);
+    const t = @max(p.temperature, 1e-6);
+    var scores: [64]f32 = undefined;
+    std.debug.assert(k <= scores.len);
+
+    const Node = struct { score: f32, parent: i32, depth: u32, cand: u32 };
+    var super: std.ArrayList(Node) = .empty;
+    defer super.deinit(allocator);
+    try super.ensureTotalCapacity(allocator, lat.m * width);
+
+    const logSoftmax = struct {
+        fn run(l: *const Lattice, sc: []f32, pp: PrunedTreeParams, temp: f32, parent_cand: ?u32, depth: u32) void {
+            const kk = l.k;
+            var mx: f32 = -std.math.inf(f32);
+            for (sc, 0..) |*v, j| {
+                const edge = if (parent_cand) |a| l.e[(@as(usize, depth) - 1) * kk * kk + a * kk + j] else l.e0[j];
+                var raw = (l.unary[@as(usize, depth) * kk + j] + edge) / temp;
+                if (pp.noise) |nz| raw += pp.noise_w * nz[@as(usize, depth) * kk + j];
+                v.* = raw;
+                mx = @max(mx, raw);
+            }
+            if (!std.math.isFinite(mx)) {
+                @memset(sc, -@log(@as(f32, @floatFromInt(kk))));
+                return;
+            }
+            var total: f32 = 0;
+            for (sc) |v| total += @exp(v - mx);
+            const lse = mx + @log(total);
+            for (sc) |*v| v.* -= lse;
+        }
+    }.run;
+
+    // Depth 0 frontier under the anchor.
+    logSoftmax(lat, scores[0..k], p, t, null, 0);
+    const w0 = @min(width, k);
+    var taken0: [64]bool = @splat(false);
+    for (0..w0) |_| {
+        var best: usize = 0;
+        var best_v: f32 = -std.math.inf(f32);
+        var found = false;
+        for (scores[0..k], 0..) |v, j| if (!taken0[j] and (!found or v > best_v)) {
+            best_v = v;
+            best = j;
+            found = true;
+        };
+        taken0[best] = true;
+        try super.append(allocator, .{ .score = best_v + p.depth_bonus, .parent = -1, .depth = 0, .cand = @intCast(best) });
+    }
+
+    // Depths 1..m-1: expand previous frontier and keep top `width` nodes per depth.
+    var cand_buf: std.ArrayList(Node) = .empty;
+    defer cand_buf.deinit(allocator);
+    var prev_start: usize = 0;
+    var prev_end: usize = super.items.len;
+    for (1..lat.m) |d| {
+        cand_buf.clearRetainingCapacity();
+        for (prev_start..prev_end) |pi| {
+            const par = super.items[pi];
+            logSoftmax(lat, scores[0..k], p, t, par.cand, @intCast(d));
+            for (scores[0..k], 0..) |v, j| {
+                try cand_buf.append(allocator, .{
+                    .score = par.score + v + p.depth_bonus,
+                    .parent = @intCast(pi),
+                    .depth = @intCast(d),
+                    .cand = @intCast(j),
+                });
+            }
+        }
+        const take_n = @min(width, cand_buf.items.len);
+        for (0..take_n) |s_i| {
+            var bi = s_i;
+            for (s_i + 1..cand_buf.items.len) |j| {
+                if (cand_buf.items[j].score > cand_buf.items[bi].score) bi = j;
+            }
+            std.mem.swap(Node, &cand_buf.items[s_i], &cand_buf.items[bi]);
+            try super.append(allocator, cand_buf.items[s_i]);
+        }
+        prev_start = prev_end;
+        prev_end = super.items.len;
+    }
+
+    // Prune to `max_nodes` highest-scoring prefix-closed nodes (identical to global top-B when
+    // depth_bonus <= 0, and guaranteed parent-closed for any depth_bonus).
+    const n_keep = @min(p.max_nodes, super.items.len);
+    const out_tokens = try allocator.alloc(u32, n_keep);
+    errdefer allocator.free(out_tokens);
+    const out_parents = try allocator.alloc(i32, n_keep);
+    errdefer allocator.free(out_parents);
+    const out_depth = try allocator.alloc(u32, n_keep);
+    errdefer allocator.free(out_depth);
+    var tree = DraftTree{
+        .tokens = out_tokens,
+        .parents = out_parents,
+        .depth = out_depth,
+    };
+
+    const remap = try allocator.alloc(i32, super.items.len);
+    defer allocator.free(remap);
+    @memset(remap, -1);
+
+    for (0..n_keep) |out_i| {
+        var best_i: usize = 0;
+        var found = false;
+        for (super.items, 0..) |nd, i| {
+            if (remap[i] >= 0) continue;
+            if (nd.parent >= 0 and remap[@intCast(nd.parent)] < 0) continue;
+            if (!found or nd.score > super.items[best_i].score or (nd.score == super.items[best_i].score and nd.depth < super.items[best_i].depth)) {
+                best_i = i;
+                found = true;
+            }
+        }
+        std.debug.assert(found);
+        const nd = super.items[best_i];
+        remap[best_i] = @intCast(out_i);
+        tree.tokens[out_i] = @intCast(lat.cands[@as(usize, nd.depth) * k + nd.cand]);
+        tree.parents[out_i] = if (nd.parent < 0) -1 else remap[@intCast(nd.parent)];
+        tree.depth[out_i] = nd.depth;
     }
     try preorder(allocator, &tree);
     return tree;
@@ -4882,4 +5348,362 @@ test "dflash: native LiLiCorr configs preserve borrowed and own output heads" {
         if (case.own_head) try testing.expectEqual(@as(u32, 131072), config.draft_vocab_size);
         try testing.expectEqualSlices(u32, case.captures, config.captureIds());
     }
+}
+
+test "ubtree: config parser accepts valid ubtree_config and refuses unsupported variants" {
+    const valid =
+        \\{
+        \\  "architectures": ["Qwen3UBTreeModel"],
+        \\  "model_type": "qwen3",
+        \\  "markov_rank": 0,
+        \\  "hidden_size": 5120,
+        \\  "intermediate_size": 17408,
+        \\  "num_hidden_layers": 5,
+        \\  "num_attention_heads": 24,
+        \\  "num_key_value_heads": 4,
+        \\  "head_dim": 256,
+        \\  "rms_norm_eps": 1e-6,
+        \\  "rope_theta": 10000000.0,
+        \\  "vocab_size": 248320,
+        \\  "layer_types": ["full_attention", "full_attention", "full_attention", "full_attention", "full_attention"],
+        \\  "dflash_config": {
+        \\    "block_size": 16,
+        \\    "mask_token_id": 248319,
+        \\    "target_layer_ids": [5, 19, 33, 47, 61]
+        \\  },
+        \\  "ubtree_config": {
+        \\    "version": 1,
+        \\    "trained": true,
+        \\    "type": "residual_bigram",
+        \\    "architecture": "cp",
+        \\    "rank": 256,
+        \\    "candidate_k": 64,
+        \\    "factorizer_hidden_width": 512,
+        \\    "target_embedding_dim": 5120,
+        \\    "depth_condition_count": 15,
+        \\    "depth_conditioning": "unary_correction_two_scale",
+        \\    "depth_scale_parameterization": "exp_log_scale",
+        \\    "adds_unary_logits": true,
+        \\    "hidden_projection_type": "shared",
+        \\    "token_factorizer": "target_embedding_mlp",
+        \\    "tree_budget": 64,
+        \\    "tree_builder": "pruned",
+        \\    "tree_supertree_width": 12,
+        \\    "tree_depth_bonus": 0.0
+        \\  }
+        \\}
+    ;
+    var cfg = try parseConfigFromJson(testing.allocator, valid);
+    defer cfg.deinit(testing.allocator);
+    try testing.expect(cfg.ubtree != null);
+    try testing.expect(!cfg.anchor_row_drafts);
+    try testing.expect(!cfg.isDspark());
+    try testing.expectEqual(@as(u32, 16), cfg.block_size);
+    try testing.expectEqual(@as(u32, 256), cfg.selector_rank);
+    try testing.expectEqual(@as(u32, 64), cfg.selector_top_k);
+    const ub = cfg.ubtree.?;
+    try testing.expectEqual(@as(u32, 512), ub.factorizer_hidden_width);
+    try testing.expectEqual(@as(u32, 15), ub.depth_condition_count);
+    try testing.expectEqual(@as(u32, 64), ub.tree_budget);
+    try testing.expectEqual(@as(u32, 12), ub.tree_supertree_width);
+    try testing.expect(ub.adds_unary_logits);
+
+    // Preflight bills the two materialized bf16 codebooks (2 * vocab * rank * 2).
+    {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buf: [512]u8 = undefined;
+        const dir_path = buf[0..try tmp.dir.realPath(io, &buf)];
+        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = valid });
+        try testing.expectEqual(@as(u64, 248320) * 256 * 4, sidecarExtraResidentBytes(io, testing.allocator, dir_path, 248320));
+    }
+
+    const unsupported_cases = [_][2][]const u8{
+        .{ "\"trained\": true", "\"trained\": false" },
+        .{ "\"type\": \"residual_bigram\"", "\"type\": \"trigram\"" },
+        .{ "\"architecture\": \"cp\"", "\"architecture\": \"tucker\"" },
+        .{ "\"token_factorizer\": \"target_embedding_mlp\"", "\"token_factorizer\": \"raw_table\"" },
+        .{ "\"hidden_projection_type\": \"shared\"", "\"hidden_projection_type\": \"per_depth\"" },
+        .{ "\"depth_conditioning\": \"unary_correction_two_scale\"", "\"depth_conditioning\": \"film\"" },
+        .{ "\"depth_scale_parameterization\": \"exp_log_scale\"", "\"depth_scale_parameterization\": \"softplus\"" },
+        .{ "\"tree_builder\": \"pruned\"", "\"tree_builder\": \"greedy\"" },
+    };
+    for (unsupported_cases) |bc| {
+        const mutated = try std.mem.replaceOwned(u8, testing.allocator, valid, bc[0], bc[1]);
+        defer testing.allocator.free(mutated);
+        try testing.expectError(error.UnsupportedUbtreeConfig, parseConfigFromJson(testing.allocator, mutated));
+    }
+
+    const invalid_cases = [_][2][]const u8{
+        .{ "\"target_embedding_dim\": 5120", "\"target_embedding_dim\": 4096" },
+        .{ "\"depth_condition_count\": 15", "\"depth_condition_count\": 14" },
+        .{ "\"candidate_k\": 64", "\"candidate_k\": 65" },
+        .{ "\"candidate_k\": 64", "\"candidate_k\": 1" },
+        .{ "\"tree_depth_bonus\": 0.0", "\"tree_depth_bonus\": \"bad\"" },
+        .{ "\"markov_rank\": 0", "\"markov_rank\": 32" },
+        .{ "\"markov_rank\": 0", "\"selector_rank\": 64, \"selector_top_k\": 16" },
+    };
+    for (invalid_cases) |bc| {
+        const mutated = try std.mem.replaceOwned(u8, testing.allocator, valid, bc[0], bc[1]);
+        defer testing.allocator.free(mutated);
+        try testing.expectError(error.InvalidDflashConfigValue, parseConfigFromJson(testing.allocator, mutated));
+    }
+}
+
+test "ubtree: prunedTree respects supertree width, prefix-closure, depth bonus, noise, and degenerate inputs" {
+    const allocator = testing.allocator;
+    // m = 3, k = 3: at depth 0, tokens 10 and 11 are close; edge from 11 -> 22 is huge.
+    var cands = [_]i32{ 10, 11, 12, 20, 21, 22, 30, 31, 32 };
+    var unary = [_]f32{ 5.0, 4.5, -5.0, 4.0, 0.0, 0.0, 6.0, 0.0, 0.0 };
+    var e0 = [_]f32{ 0, 0, 0 };
+    var e = [_]f32{
+        // depth 0 -> 1: pred 0 favors 20; pred 1 strongly favors 22
+        2.0, 0.0, 0.0,
+        0.0, 0.0, 8.0,
+        0.0, 0.0, 0.0,
+        // depth 1 -> 2: pred 0 (20) favors 30; pred 2 (22) favors 31
+        3.0, 0.0, 0.0,
+        0.0, 0.0, 0.0,
+        0.0, 9.0, 0.0,
+    };
+    const lat = Lattice{ .m = 3, .k = 3, .cands = &cands, .unary = &unary, .e0 = &e0, .e = &e };
+
+    // Width 2 supertree, budget 5: both roots 10 and 11 survive and expand into their best chains.
+    var t = try prunedTree(allocator, &lat, .{ .max_nodes = 5, .supertree_width = 2, .depth_bonus = 0.0 });
+    defer t.deinit(allocator);
+    try testing.expectEqual(@as(usize, 5), t.tokens.len);
+    for (0..t.tokens.len) |i| {
+        if (t.parents[i] < 0) {
+            try testing.expectEqual(@as(u32, 0), t.depth[i]);
+        } else {
+            const p: usize = @intCast(t.parents[i]);
+            try testing.expect(p < i);
+            try testing.expectEqual(t.depth[p] + 1, t.depth[i]);
+        }
+    }
+    try testing.expectEqualSlices(u32, &.{ 10, 20, 30, 11, 22 }, t.tokens);
+    try testing.expectEqualSlices(i32, &.{ -1, 0, 1, -1, 3 }, t.parents);
+
+    // Positive depth bonus shifts a 3-node budget from taking both roots to a deeper single chain.
+    var t_flat = try prunedTree(allocator, &lat, .{ .max_nodes = 3, .supertree_width = 2, .depth_bonus = -5.0 });
+    defer t_flat.deinit(allocator);
+    var t_deep = try prunedTree(allocator, &lat, .{ .max_nodes = 3, .supertree_width = 2, .depth_bonus = 5.0 });
+    defer t_deep.deinit(allocator);
+    var max_d_flat: u32 = 0;
+    var max_d_deep: u32 = 0;
+    for (t_flat.depth) |d| max_d_flat = @max(max_d_flat, d);
+    for (t_deep.depth) |d| max_d_deep = @max(max_d_deep, d);
+    try testing.expect(max_d_deep > max_d_flat);
+    try testing.expectEqualSlices(u32, &.{ 10, 20, 30 }, t_deep.tokens);
+
+    // Noise tilts root preference from 10 to 11; temperature 0 clamps safely without NaN.
+    const noise = [_]f32{ -10.0, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+    var t_noisy = try prunedTree(allocator, &lat, .{ .max_nodes = 3, .supertree_width = 2, .temperature = 1.0, .noise = &noise });
+    defer t_noisy.deinit(allocator);
+    try testing.expectEqual(@as(u32, 11), t_noisy.tokens[0]);
+
+    var t_cold = try prunedTree(allocator, &lat, .{ .max_nodes = 3, .supertree_width = 2, .temperature = 0.0 });
+    defer t_cold.deinit(allocator);
+    try testing.expectEqual(@as(usize, 3), t_cold.tokens.len);
+    try testing.expectEqual(@as(u32, 10), t_cold.tokens[0]);
+
+    // Degenerate inputs (m == 0, max_nodes == 0, all -inf scores) never panic or duplicate roots.
+    const empty_lat = Lattice{ .m = 0, .k = 3, .cands = &.{}, .unary = &.{}, .e0 = &.{}, .e = &.{} };
+    var t_empty = try prunedTree(allocator, &empty_lat, .{ .max_nodes = 4, .supertree_width = 2 });
+    defer t_empty.deinit(allocator);
+    try testing.expectEqual(@as(usize, 0), t_empty.tokens.len);
+
+    var t_zero = try prunedTree(allocator, &lat, .{ .max_nodes = 0, .supertree_width = 2 });
+    defer t_zero.deinit(allocator);
+    try testing.expectEqual(@as(usize, 0), t_zero.tokens.len);
+
+    var neg_inf_unary = [_]f32{ -std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32) };
+    const neg_inf_lat = Lattice{ .m = 1, .k = 3, .cands = cands[0..3], .unary = &neg_inf_unary, .e0 = &e0, .e = &.{} };
+    var t_inf = try prunedTree(allocator, &neg_inf_lat, .{ .max_nodes = 2, .supertree_width = 2 });
+    defer t_inf.deinit(allocator);
+    try testing.expectEqual(@as(usize, 2), t_inf.tokens.len);
+    try testing.expect(t_inf.tokens[0] != t_inf.tokens[1]);
+}
+
+test "ubtree: bind materializes deep codebooks and lattice applies depth-calibrated scales" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const s = mlx.gpuStream();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var trunk_dir = std.testing.tmpDir(.{});
+    defer trunk_dir.cleanup();
+    var trunk_buf: [512]u8 = undefined;
+    const trunk_path = trunk_buf[0..try trunk_dir.dir.realPath(io, &trunk_buf)];
+    try TinyFix.writeTrunk(io, trunk_dir.dir, trunk_path, s);
+
+    var asst_dir = std.testing.tmpDir(.{});
+    defer asst_dir.cleanup();
+    var asst_buf: [512]u8 = undefined;
+    const asst_path = asst_buf[0..try asst_dir.dir.realPath(io, &asst_buf)];
+
+    const ubtree_cfg =
+        \\{
+        \\  "architectures": ["Qwen3UBTreeModel"],
+        \\  "model_type": "qwen3",
+        \\  "markov_rank": 0,
+        \\  "dflash_config": {
+        \\    "block_size": 4,
+        \\    "mask_token_id": 127,
+        \\    "target_layer_ids": [0, 2]
+        \\  },
+        \\  "ubtree_config": {
+        \\    "version": 1,
+        \\    "trained": true,
+        \\    "type": "residual_bigram",
+        \\    "architecture": "cp",
+        \\    "rank": 16,
+        \\    "candidate_k": 4,
+        \\    "factorizer_hidden_width": 32,
+        \\    "target_embedding_dim": 64,
+        \\    "depth_condition_count": 3,
+        \\    "depth_conditioning": "unary_correction_two_scale",
+        \\    "depth_scale_parameterization": "exp_log_scale",
+        \\    "adds_unary_logits": true,
+        \\    "hidden_projection_type": "shared",
+        \\    "token_factorizer": "target_embedding_mlp",
+        \\    "tree_budget": 12,
+        \\    "tree_builder": "pruned",
+        \\    "tree_supertree_width": 4,
+        \\    "tree_depth_bonus": 0.0
+        \\  },
+        \\  "hidden_size": 64,
+        \\  "intermediate_size": 128,
+        \\  "num_hidden_layers": 2,
+        \\  "num_attention_heads": 4,
+        \\  "num_key_value_heads": 2,
+        \\  "head_dim": 16,
+        \\  "rms_norm_eps": 1e-5,
+        \\  "rope_theta": 10000.0,
+        \\  "vocab_size": 128,
+        \\  "layer_types": ["full_attention", "full_attention"]
+        \\}
+    ;
+    try asst_dir.dir.writeFile(io, .{ .sub_path = "config.json", .data = ubtree_cfg });
+    const st_path = try std.fmt.allocPrintSentinel(allocator, "{s}/model.safetensors", .{asst_path}, 0);
+    defer allocator.free(st_path);
+
+    const mlp_hidden: usize = 32;
+    const rank: usize = TinyFix.SEL_RANK;
+    const unary_log = [_]f32{ -0.2, -0.4, -0.6 };
+    const corr_log = [_]f32{ -1.0, 0.25, 0.5 };
+    {
+        const map = mlx.mlx_map_string_to_array_new();
+        defer _ = mlx.mlx_map_string_to_array_free(map);
+        const meta = mlx.mlx_map_string_to_string_new();
+        defer _ = mlx.mlx_map_string_to_string_free(meta);
+        try TinyFix.putV1AssistantWeights(map, s, false, TinyFix.HIDDEN);
+        try TinyFix.putW(map, "ubtree_selector.hidden_projection.weight", rank, TinyFix.HIDDEN, 401, s);
+        try TinyFix.putW(map, "ubtree_selector.tied_token_factorizer.predecessor_mlp.input_projection.weight", mlp_hidden, TinyFix.HIDDEN, 402, s);
+        try TinyFix.putW(map, "ubtree_selector.tied_token_factorizer.predecessor_mlp.output_projection.weight", rank, mlp_hidden, 403, s);
+        try TinyFix.putW(map, "ubtree_selector.tied_token_factorizer.successor_mlp.input_projection.weight", mlp_hidden, TinyFix.HIDDEN, 404, s);
+        try TinyFix.putW(map, "ubtree_selector.tied_token_factorizer.successor_mlp.output_projection.weight", rank, mlp_hidden, 405, s);
+
+        const shape1 = [_]c_int{3};
+        const u_f32 = mlx.mlx_array_new_data(&unary_log, &shape1, 1, .float32);
+        defer _ = mlx.mlx_array_free(u_f32);
+        var u_bf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(u_bf);
+        try mlx.check(mlx.mlx_astype(&u_bf, u_f32, .bfloat16, s));
+        try TinyFix.put(map, "ubtree_selector.depth_conditioner.unary_log_scale", u_bf);
+
+        const c_f32 = mlx.mlx_array_new_data(&corr_log, &shape1, 1, .float32);
+        defer _ = mlx.mlx_array_free(c_f32);
+        var c_bf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(c_bf);
+        try mlx.check(mlx.mlx_astype(&c_bf, c_f32, .bfloat16, s));
+        try TinyFix.put(map, "ubtree_selector.depth_conditioner.correction_log_scale", c_bf);
+
+        try mlx.check(mlx.mlx_save_safetensors(st_path.ptr, map, meta));
+    }
+
+    var trunk_cfg = try model_mod.parseConfig(io, allocator, trunk_path);
+    defer trunk_cfg.deinit(allocator);
+    var trunk = try plugin_driver.load(io, allocator, &trunk_cfg, trunk_path, s);
+    defer trunk.deinit();
+
+    var m = try loadDflashQuant(io, allocator, s, asst_path, 0);
+    defer m.deinit();
+    try testing.expect(m.config.ubtree != null);
+    try testing.expect(m.selector != null);
+    try testing.expect(m.selector.?.ubtree_mlp != null);
+    try testing.expect(m.selector.?.pred_codebook.ctx == null);
+
+    try m.bind(&trunk);
+    const sel = &m.selector.?;
+    try testing.expect(sel.ubtree_mlp == null);
+    try testing.expect(sel.pred_codebook.ctx != null);
+    try testing.expect(sel.succ_codebook.ctx != null);
+    try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(sel.pred_codebook));
+    try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(sel.succ_codebook));
+    try testing.expectEqualSlices(c_int, &[_]c_int{ TinyFix.VOCAB, rank }, mlx.getShape(sel.pred_codebook));
+
+    // Verify materialized predecessor codebook row 5 against manual W2 @ SiLU(W1 @ e_5).
+    const pred_got = try TinyFix.readF32(sel.pred_codebook, allocator, s);
+    defer allocator.free(pred_got);
+    const tok: usize = 5;
+    var h_mid: [mlp_hidden]f32 = undefined;
+    for (0..mlp_hidden) |r| {
+        var acc: f32 = 0;
+        for (0..TinyFix.HIDDEN) |c| {
+            const e_val = TinyFix.val(tok * TinyFix.HIDDEN + c, 1);
+            const w1_val = TinyFix.val(r * TinyFix.HIDDEN + c, 402);
+            acc += e_val * w1_val;
+        }
+        h_mid[r] = acc / (1.0 + @exp(-acc));
+    }
+    for (0..rank) |r| {
+        var acc: f32 = 0;
+        for (0..mlp_hidden) |c| acc += h_mid[c] * TinyFix.val(r * mlp_hidden + c, 403);
+        try testing.expect(@abs(pred_got[tok * rank + r] - acc) < 0.02);
+    }
+
+    // Verify depth-calibrated lattice scaling: unary[d] scaled by exp(unary_log[d]),
+    // edge[d] scaled by exp(corr_log[d]).
+    const blk_hidden = try TinyFix.capArr(4, 510, s);
+    defer _ = mlx.mlx_array_free(blk_hidden);
+    const raw_logits = try TinyFix.bf16ArrShaped(&[_]c_int{ 1, 3, TinyFix.VOCAB }, 511, s);
+    defer _ = mlx.mlx_array_free(raw_logits);
+    var lat = try lattice(allocator, sel, 4, blk_hidden, raw_logits, 5, s);
+    defer lat.deinit(allocator);
+
+    // Compare against an unscaled copy of the same selector (non-UBTree path).
+    var raw_sel = sel.*;
+    raw_sel.depth_count = 0;
+    var lat_raw = try lattice(allocator, &raw_sel, 4, blk_hidden, raw_logits, 5, s);
+    defer lat_raw.deinit(allocator);
+
+    try testing.expectEqualSlices(i32, lat_raw.cands, lat.cands);
+    for (0..3) |d| {
+        const alpha = @exp(unary_log[d]);
+        const lambda = @exp(corr_log[d]);
+        for (0..4) |j| {
+            try testing.expect(@abs(lat.unary[d * 4 + j] - lat_raw.unary[d * 4 + j] * alpha) < 1e-3);
+        }
+        if (d == 0) {
+            for (0..4) |j| try testing.expect(@abs(lat.e0[j] - lat_raw.e0[j] * lambda) < 1e-3);
+        } else {
+            const base = (d - 1) * 16;
+            for (0..16) |idx| try testing.expect(@abs(lat.e[base + idx] - lat_raw.e[base + idx] * lambda) < 1e-3);
+        }
+    }
+
+    // `adds_unary = false` zeroes unary logits explicitly even when logits contain -inf.
+    var no_unary_sel = sel.*;
+    no_unary_sel.adds_unary = false;
+    var inf_buf: [3 * TinyFix.VOCAB]f32 = @splat(-std.math.inf(f32));
+    const inf_f32 = mlx.mlx_array_new_data(&inf_buf, &[_]c_int{ 1, 3, TinyFix.VOCAB }, 3, .float32);
+    defer _ = mlx.mlx_array_free(inf_f32);
+    var inf_logits = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(inf_logits);
+    try mlx.check(mlx.mlx_astype(&inf_logits, inf_f32, .bfloat16, s));
+    var lat_no_unary = try lattice(allocator, &no_unary_sel, 4, blk_hidden, inf_logits, 5, s);
+    defer lat_no_unary.deinit(allocator);
+    for (lat_no_unary.unary) |u| try testing.expectEqual(@as(f32, 0.0), u);
 }

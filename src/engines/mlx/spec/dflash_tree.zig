@@ -85,16 +85,26 @@ pub fn dflashTreeRound(
     depth[0] = 0;
     toks[0] = @intCast(t1);
     if (copy.len == 0) {
-        var lat = try dflash_mod.lattice(allocator, &model.selector.?, model.config.selector_top_k, blk_hidden.?, draft_logits.?, t1, s);
+        const sel = &model.selector.?;
+        var lat = try dflash_mod.lattice(allocator, sel, model.config.selector_top_k, blk_hidden.?, draft_logits.?, t1, s);
         defer lat.deinit(allocator);
         // A sampled target's scores carry its own noise at each position's candidates.
         const noise: ?[]f32 = if (serial) try self.treeNoise(allocator, &lat) else null;
         defer if (noise) |nz| allocator.free(nz);
-        var tree = try dflash_mod.bestFirstTree(allocator, &lat, .{
-            .max_nodes = max_nodes,
-            .temperature = if (serial) self.sampling.temperature else 1.0,
-            .noise = noise,
-        });
+        var tree = if (model.config.ubtree) |ub|
+            try dflash_mod.prunedTree(allocator, &lat, .{
+                .max_nodes = @min(max_nodes, ub.tree_budget),
+                .supertree_width = ub.tree_supertree_width,
+                .depth_bonus = ub.tree_depth_bonus,
+                .temperature = if (serial) self.sampling.temperature else 1.0,
+                .noise = noise,
+            })
+        else
+            try dflash_mod.bestFirstTree(allocator, &lat, .{
+                .max_nodes = max_nodes,
+                .temperature = if (serial) self.sampling.temperature else 1.0,
+                .noise = noise,
+            });
         defer tree.deinit(allocator);
         for (tree.tokens, tree.parents, tree.depth) |tok, par, d| {
             parents[w] = if (par < 0) 0 else par + 1;

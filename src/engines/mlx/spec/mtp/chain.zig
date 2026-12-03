@@ -25,6 +25,8 @@ const MtpGraphFn = @import("../tree.zig").MtpGraphFn;
 const MtpRoundPlan = @import("ev_plan.zig").MtpRoundPlan;
 const MtpRoundState = @import("round.zig").MtpRoundState;
 const SamplingParams = @import("../../sampling/params.zig").SamplingParams;
+const scalarLike = @import("../../sampling/params.zig").scalarLike;
+const keyed_sample = @import("../../sampling/keyed_sample.zig");
 const deinit = @import("../../generate/generator.zig").Generator.deinit;
 const isEosId = @import("../../../../sdk/request/stops.zig").isEosId;
 const mtpBatchedExactGraph = @import("batched_graph.zig").mtpBatchedExactGraph;
@@ -121,17 +123,69 @@ pub fn verifySerialSamples(self: *const Generator, logits: mlx.mlx_array, rows: 
 /// `verifySerialSamples` for a tree's rows: row i is the token at generated
 /// index G + 1 + depth[i].
 pub fn verifySerialSamplesAt(self: *const Generator, logits: mlx.mlx_array, rows: usize, depth: ?[]const i32) !CommittedArgmax {
-    const s = self.xfm.s;
+    return verifySerialSamplesImpl(self.sampling, self.generated_ids.items.len + 1, logits, rows, depth, self.xfm.s);
+}
+
+fn verifySerialSamplesImpl(
+    sampling: SamplingParams,
+    base: usize,
+    logits: mlx.mlx_array,
+    rows: usize,
+    depth: ?[]const i32,
+    s: mlx.mlx_stream,
+) !CommittedArgmax {
     const vocab = mlx.getShape(logits)[2];
+    // Keyed Gumbel-max runs all verify rows in one Metal launch instead of `rows` per-row slices and dispatches.
+    if (sampling.keyed and sampling.seed != null and sampling.temperature >= 0.01 and rows > 0 and rows <= 64 and mlx.streamIsGpu(s)) {
+        var sliced: mlx.mlx_array = .{ .ctx = null };
+        defer if (sliced.ctx != null) {
+            _ = mlx.mlx_array_free(sliced);
+        };
+        const rows_in = if (mlx.getShape(logits)[1] == @as(c_int, @intCast(rows))) logits else blk: {
+            sliced = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&sliced, logits, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, @intCast(rows), vocab }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+            break :blk sliced;
+        };
+        var suppressed: mlx.mlx_array = .{ .ctx = null };
+        defer if (suppressed.ctx != null) {
+            _ = mlx.mlx_array_free(suppressed);
+        };
+        const masked = if (sampling.suppress_mask) |m| blk: {
+            const neg_inf = try scalarLike(-std.math.inf(f32), rows_in, s);
+            defer _ = mlx.mlx_array_free(neg_inf);
+            suppressed = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_where(&suppressed, m, neg_inf, rows_in, s));
+            break :blk suppressed;
+        } else rows_in;
+        var pos_buf: [64]u32 = undefined;
+        for (0..rows) |i| {
+            pos_buf[i] = @intCast(sampling.position_base + base + (if (depth) |d| @as(usize, @intCast(d[i])) else i));
+        }
+        const p: keyed_sample.Params = .{
+            .seed = sampling.seed.?,
+            .temperature = sampling.temperature,
+            .top_p = sampling.top_p,
+            .top_k = sampling.top_k,
+            .min_p = sampling.min_p orelse 0,
+        };
+        const tok_u32 = try keyed_sample.sample(masked, p, pos_buf[0..rows], s);
+        defer _ = mlx.mlx_array_free(tok_u32);
+        var tok_i32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(tok_i32);
+        try mlx.check(mlx.mlx_astype(&tok_i32, tok_u32, .int32, s));
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_reshape(&out, tok_i32, &[_]c_int{ 1, @intCast(rows) }, 2, s));
+        return .{ .arr = out };
+    }
     const vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(vec);
-    const base = self.generated_ids.items.len + 1;
     for (0..rows) |i| {
         const ri: c_int = @intCast(i);
         var row = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(row);
         try mlx.check(mlx.mlx_slice(&row, logits, &[_]c_int{ 0, ri, 0 }, 3, &[_]c_int{ 1, ri + 1, vocab }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-        var sp = self.sampling;
+        var sp = sampling;
         sp.draw = base + (if (depth) |d| @as(usize, @intCast(d[i])) else i);
         const tok = sampleTokenLazy(row, sp, s);
         defer _ = mlx.mlx_array_free(tok);
@@ -144,6 +198,7 @@ pub fn verifySerialSamplesAt(self: *const Generator, logits: mlx.mlx_array, rows
     defer _ = mlx.mlx_array_free(cat);
     try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 0, s));
     var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_reshape(&out, cat, &[_]c_int{ 1, @intCast(rows) }, 2, s));
     return .{ .arr = out };
 }
@@ -931,4 +986,93 @@ test "lazy predraft: a failure after the lazy dispatch leaves the head committed
     try testing.expect(g.mtp_pre_draft == null and g.mtp_hist_stash == null);
     try testing.expectEqual(committed, g.mtp_cache.?.step());
     try testing.expectEqual(committed, g.mtpCommittedHistoryLen());
+}
+
+test "verifySerialSamplesImpl: batched keyed Gumbel-max matches per-row sampleTokenLazy" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const total_rows: usize = 36;
+    const rows: usize = 32;
+    const vocab: usize = 4096;
+    var prng = std.Random.DefaultPrng.init(0x5EED32);
+    const rnd = prng.random();
+    const raw = try testing.allocator.alloc(f32, total_rows * vocab);
+    defer testing.allocator.free(raw);
+    for (raw) |*v| v.* = (rnd.float(f32) - 0.5) * 12.0;
+    const f32_arr = mlx.mlx_array_new_data(raw.ptr, &[_]c_int{ 1, @intCast(total_rows), @intCast(vocab) }, 3, .float32);
+    defer _ = mlx.mlx_array_free(f32_arr);
+    var logits = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(logits);
+    try mlx.check(mlx.mlx_astype(&logits, f32_arr, .bfloat16, s));
+
+    var mask_buf: [vocab]bool = @splat(false);
+    for (0..64) |i| mask_buf[i * 17] = true;
+    const mask = mlx.mlx_array_new_data(&mask_buf, &[_]c_int{ 1, 1, @intCast(vocab) }, 3, .bool_);
+    defer _ = mlx.mlx_array_free(mask);
+
+    var depth: [rows]i32 = undefined;
+    for (0..rows) |i| depth[i] = @intCast(i % 15);
+
+    // Tree rows with shape[1] > rows, suppress_mask, depth map, and min_p.
+    {
+        const sp = SamplingParams{
+            .temperature = 0.7,
+            .top_p = 0.95,
+            .top_k = 20,
+            .min_p = 0.05,
+            .seed = 42,
+            .keyed = true,
+            .position_base = 100,
+            .suppress_mask = mask,
+        };
+        var batched = try verifySerialSamplesImpl(sp, 1, logits, rows, &depth, s);
+        defer batched.deinit();
+        try mlx.check(mlx.mlx_array_eval(batched.lazy()));
+        const got = try batched.ids(rows);
+        for (0..rows) |i| {
+            const ri: c_int = @intCast(i);
+            var row = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(row);
+            try mlx.check(mlx.mlx_slice(&row, logits, &[_]c_int{ 0, ri, 0 }, 3, &[_]c_int{ 1, ri + 1, @intCast(vocab) }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+            var one_sp = sp;
+            one_sp.draw = 1 + @as(usize, @intCast(depth[i]));
+            const tok = sampleTokenLazy(row, one_sp, s);
+            defer _ = mlx.mlx_array_free(tok);
+            try mlx.check(mlx.mlx_array_eval(tok));
+            const want: i32 = @intCast(mlx.mlx_array_data_uint32(tok).?[0]);
+            try testing.expectEqual(want, got[i]);
+        }
+    }
+
+    // Linear rows (depth == null, suppress_mask == null, min_p == null, exact row count).
+    {
+        var exact = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(exact);
+        try mlx.check(mlx.mlx_slice(&exact, logits, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, 16, @intCast(vocab) }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+        const sp = SamplingParams{
+            .temperature = 0.8,
+            .top_p = 0.9,
+            .top_k = 0,
+            .seed = 99,
+            .keyed = true,
+            .position_base = 12,
+        };
+        var batched = try verifySerialSamplesImpl(sp, 5, exact, 16, null, s);
+        defer batched.deinit();
+        try mlx.check(mlx.mlx_array_eval(batched.lazy()));
+        const got = try batched.ids(16);
+        for (0..16) |i| {
+            const ri: c_int = @intCast(i);
+            var row = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(row);
+            try mlx.check(mlx.mlx_slice(&row, exact, &[_]c_int{ 0, ri, 0 }, 3, &[_]c_int{ 1, ri + 1, @intCast(vocab) }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+            var one_sp = sp;
+            one_sp.draw = 5 + i;
+            const tok = sampleTokenLazy(row, one_sp, s);
+            defer _ = mlx.mlx_array_free(tok);
+            try mlx.check(mlx.mlx_array_eval(tok));
+            const want: i32 = @intCast(mlx.mlx_array_data_uint32(tok).?[0]);
+            try testing.expectEqual(want, got[i]);
+        }
+    }
 }
