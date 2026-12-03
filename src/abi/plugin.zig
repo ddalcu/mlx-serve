@@ -491,6 +491,9 @@ pub const LoadCtx = extern struct {
     served_ask: ContextAsk = .auto,
     /// Where the load reports what it serves (`reportGrant`); null = the host reads none.
     grant: ?*ContextGrant = null,
+    /// The kind of `stream` (`StreamKind`): the host states it from the stream it hands this load, so a load never
+    /// guesses its device from the process. Read through `streamKind`.
+    stream_kind: StreamKind = .gpu,
 
     /// The decode phase's room: `stream_room_decode`, or `stream_room` from a host that sets none or predates it.
     pub fn decodeRoom(c: *const LoadCtx) u64 {
@@ -527,6 +530,24 @@ pub const LoadCtx = extern struct {
         if (c.size < @offsetOf(LoadCtx, "bank_fit_key") + @sizeOf(Str)) return null;
         const k = c.bank_fit_key.slice();
         return if (k.len == 0) null else k;
+    }
+    /// `stream_kind`, or null from a host that predates it: such a host does not say which device the load runs on.
+    pub fn streamKind(c: *const LoadCtx) ?StreamKind {
+        if (c.size < @offsetOf(LoadCtx, "stream_kind") + @sizeOf(StreamKind)) return null;
+        return c.stream_kind;
+    }
+};
+
+/// The device a load's stream runs on (`LoadCtx.stream_kind`). `gpu`: a GPU stream that runs Metal kernels
+/// (`streamIsGpu`); `cpu`: any other stream, where a plugin takes the paths that launch no Metal kernel.
+pub const StreamKind = enum(u8) {
+    gpu,
+    cpu,
+
+    /// The kind of a stream, from whether it runs Metal kernels (`streamIsGpu`): the one rule every host that fills
+    /// `LoadCtx.stream_kind` applies.
+    pub fn of(runs_metal: bool) StreamKind {
+        return if (runs_metal) .gpu else .cpu;
     }
 };
 
@@ -597,6 +618,24 @@ test "abi plugin: a Bill's flag word is one u32 at its offset, read past an olde
 
 test "abi plugin: a decode room is named by_name or billed; every other value is the host's rule" {
     try testing.expectEqual(@as(usize, 2), @typeInfo(DecodeRoom).@"enum".field_names.len);
+}
+
+test "abi plugin: LoadCtx's stream kind is one byte at the end, read past an older host's struct as absent" {
+    const dir: PackDir = undefined;
+    const parsed: Parsed = .{};
+    try testing.expectEqual(@as(usize, 1), @sizeOf(StreamKind));
+    try testing.expectEqual(StreamKind.gpu, StreamKind.of(true));
+    try testing.expectEqual(StreamKind.cpu, StreamKind.of(false));
+    var c: LoadCtx = .{ .model_dir = .{}, .dir = &dir, .parsed = &parsed, .stream_kind = .cpu };
+    try testing.expectEqual(@as(?StreamKind, .cpu), c.streamKind());
+    // Appended: every field before it keeps its offset, so an older plugin reads the same struct.
+    try testing.expect(@offsetOf(LoadCtx, "stream_kind") >= @offsetOf(LoadCtx, "grant") + @sizeOf(?*ContextGrant));
+    // A new plugin on an older host: its struct ends at the grant; the kind is not read.
+    c.size = @offsetOf(LoadCtx, "stream_kind");
+    try testing.expect(c.streamKind() == null);
+    // A host that sets nothing says GPU, the kind the engine serves on wherever it has one.
+    const d: LoadCtx = .{ .model_dir = .{}, .dir = &dir, .parsed = &parsed };
+    try testing.expectEqual(@as(?StreamKind, .gpu), d.streamKind());
 }
 
 test "abi plugin: LoadCtx's bank fit key reads null past an older host's struct and when empty" {

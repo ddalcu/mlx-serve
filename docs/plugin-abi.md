@@ -535,6 +535,16 @@ Valid during `load` only: the model keeps none of its pointers.
 | `served_context` | `u64` | `0` | The context the host asks this load to serve, prompt + reply (`servedContext`); 0 with `.auto` = the largest the model serves. |
 | `served_ask` | `ContextAsk` | `.auto` |  |
 | `grant` | `?*ContextGrant` | `null` | Where the load reports what it serves (`reportGrant`); null = the host reads none. |
+| `stream_kind` | `StreamKind` | `.gpu` | The kind of `stream` (`StreamKind`): the host states it from the stream it hands this load, so a load never guesses its device from the process. Read through `streamKind`. |
+
+### `StreamKind` (enum(u8))
+
+The device a load's stream runs on (`LoadCtx.stream_kind`). `gpu`: a GPU stream that runs Metal kernels (`streamIsGpu`); `cpu`: any other stream, where a plugin takes the paths that launch no Metal kernel.
+
+| Member | Value | |
+|---|---|---|
+| `gpu` | |  |
+| `cpu` | |  |
 
 ### `ContextAsk` (enum(u8))
 

@@ -396,6 +396,47 @@ test "plugin load: a table that keeps none of the pack's tensors reads its own, 
     try testing.expectEqual(@as(?bool, false), T.lent);
 }
 
+test "plugin driver: a load is handed the kind of the stream it loads on (LoadCtx.stream_kind), GPU and CPU" {
+    const T = struct {
+        var kind: ?abi.StreamKind = null;
+        fn keepNone(_: *const abi.Parsed, _: abi.Str) callconv(.c) bool {
+            return false;
+        }
+        fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque {
+            kind = ctx.streamKind();
+            out.* = abi.Verdict.refuse(.failed, "the fixture reads only its load context");
+            return null;
+        }
+        const hooks: abi.WeightHooks = .{ .keep_key = &keepNone };
+        const table: abi.ModelTable = blk: {
+            var t = llama.table;
+            t.weights = &hooks;
+            t.load = &load;
+            break :blk t;
+        };
+    };
+    var b: Served = undefined;
+    try b.open(.{}, 0x5c1d);
+    defer b.close();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try b.tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"model.norm.weight\":\"model.safetensors\"}}" });
+    const llama_table = b.cfg.plugin.?.table;
+    b.cfg.plugin.?.table = &T.table;
+    defer b.cfg.plugin.?.table = llama_table;
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    try testing.expectError(error.PluginLoadFailed, driver.load(io, testing.allocator, &b.cfg, b.dir, cpu));
+    try testing.expectEqual(@as(?abi.StreamKind, .cpu), T.kind);
+    // The GPU half needs a GPU stream that runs Metal kernels.
+    if (mlx.noGpuBackend()) return;
+    const gpu = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(gpu);
+    if (!mlx.streamIsGpu(gpu)) return;
+    T.kind = null;
+    try testing.expectError(error.PluginLoadFailed, driver.load(io, testing.allocator, &b.cfg, b.dir, gpu));
+    try testing.expectEqual(@as(?abi.StreamKind, .gpu), T.kind);
+}
+
 test "plugin cache: a module-owned state's resume point and resident bytes come from the table" {
     const T = struct {
         var media_seen = false;
