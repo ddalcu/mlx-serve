@@ -5055,14 +5055,15 @@ fn routedOutside(sc: *Scope, m: *const Dsv41Model, e: *const [3]outside.Weight, 
 /// The gated write of the n-gram rows into the stream `[L, hc, dim]`: `wkv`
 /// turns the rows into one key per copy plus a shared value, and the gate is
 /// sigmoid of the signed sqrt of a per-copy normalized stream-key dot.
-/// Under an ablation the value loses the pass's direction first (`abl.ablateValue`).
+/// Under an ablation the value loses the pass's direction first (`abl.ablateValue`); one unit row that reads and
+/// writes it runs fused into the gate (`engramGateAbl`).
 pub fn engramApply(sc: *Scope, m: *const Dsv41Model, e: *const EngramLayer, x: A, rows: A) !A {
     const kv = try engramWkv(sc, e, try sc.astype(rows, m.act));
     if (mlx.streamIsGpu(sc.s)) {
-        if (m.ablation) |ab| return engramGateAbl(sc, m, e.qk, x, kv, ab);
-        return engramGate(sc, m, e.qk, x, kv);
+        if (m.ablation) |ab| if (abl.oneRowAt(ab, .engram(e.layer))) return engramGateAbl(sc, m, e.qk, x, kv, ab);
+        return engramGate(sc, m, e.qk, x, try abl.ablateValue(sc, m, e.layer, kv));
     }
-    return engramGateOps(sc, m, e.qk, x, try abl.ablateValue(sc, m, kv));
+    return engramGateOps(sc, m, e.qk, x, try abl.ablateValue(sc, m, e.layer, kv));
 }
 
 /// `engramApply` over each row on its own, as the plain step at the row's position projects it (`Exact.engram`).
@@ -5211,7 +5212,7 @@ pub fn block(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p
     if (sh.floor == null and sh.img.ctx == null and li < m.regions.len and compiledAt(m, dim(x, 0)) and fetchServes(m, dim(x, 0))) {
         var a: [4]A = undefined; // the attention's pre, post, comb; its input
         try runRegion(sc, m, li, .attn_in, &.{ x, pre.* }, &a);
-        const ao = try abl.ablate(sc, m, try attention(sc, m, st, li, a[3], p0, sh, null));
+        const ao = try abl.ablate(sc, m, .attn(li), try attention(sc, m, st, li, a[3], p0, sh, null));
         if (m.streamed) |src| {
             var p: [7]A = undefined; // the new stream, the FFN's pre, post, comb, normed input, routes, weights
             try runRegion(sc, m, li, .ffn_pre, &.{ x, ao, a[0], a[1], a[2] }, &p);
@@ -5226,7 +5227,7 @@ pub fn block(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p
                 const pc = try sc.concat(&.{ p[2], try sc.reshape(p[3], &.{ ci(dim(p[3], 0)), -1 }) }, 1);
                 const yf = try sc.keep(try fx(src.ctx, @intCast(li), p[4], p[5], p[6], s[0], p[0], pc).get());
                 pre.* = p[1];
-                return abl.ablateExpanded(sc, m, p[0], yf, p[3]);
+                return abl.ablateExpanded(sc, m, .ffn(li), p[0], yf, p[3]);
             };
             const ro = switch (src.math) {
                 .source => |f| try sc.keep(try f(src.ctx, @intCast(li), p[4], p[5], p[6]).get()),
@@ -5246,14 +5247,14 @@ pub fn block(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p
                 try runRegion(sc, m, li, .ffn_post_shared, &.{ p[0], p[2], p[3], ro, s[0] }, &y);
             } else try runRegion(sc, m, li, .ffn_post, &.{ p[0], p[2], p[3], p[4], ro }, &y);
             pre.* = p[1];
-            return abl.ablateExpanded(sc, m, p[0], y[0], p[3]);
+            return abl.ablateExpanded(sc, m, .ffn(li), p[0], y[0], p[3]);
         }
         if (m.tp != null) return tpFfn(sc, m, li, x, ao, &.{ .pre = a[0], .post = a[1], .comb = a[2] }, pre);
         return ffnStretch(sc, m, li, x, ao, &.{ .pre = a[0], .post = a[1], .comb = a[2] }, pre);
     }
     const mid = try blockAttn(sc, m, st, li, x, pre.*, p0, sh);
     // the replaying chunk's last decoder layer routes its last row only.
-    const y = try abl.ablate(sc, m, if (sh.last_row and li < m.n_layers) try moeLast(sc, m, li, mid.h, sh.img) else try moe(sc, m, li, mid.h, sh.img));
+    const y = try abl.ablate(sc, m, .ffn(li), if (sh.last_row and li < m.n_layers) try moeLast(sc, m, li, mid.h, sh.img) else try moe(sc, m, li, mid.h, sh.img));
     if (m.trace) |t| try t.put("ffn_{d}", .{li}, y);
     pre.* = mid.sf.pre;
     const out = try hcExpand(sc, mid.x1, y, &mid.sf);
@@ -5302,8 +5303,8 @@ fn blockTail(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p
     };
     var ao: [1]A = undefined;
     if (oa) |v| ao[0] = try ly.wo_b.apply(sc, v) else try runRegion(sc, m, li, .attn_out, &.{try attnDecode(sc, m, ly, q, ls.win, comp_rows, topk, p0, scale, inv)}, &ao);
-    if (m.tp != null) return try tpFfn(sc, m, li, x, try abl.ablate(sc, m, try tpSum(sc, m, ao[0])), &sa, pre);
-    return try ffnStretch(sc, m, li, x, try abl.ablate(sc, m, ao[0]), &sa, pre);
+    if (m.tp != null) return try tpFfn(sc, m, li, x, try abl.ablate(sc, m, .attn(li), try tpSum(sc, m, ao[0])), &sa, pre);
+    return try ffnStretch(sc, m, li, x, try abl.ablate(sc, m, .attn(li), ao[0]), &sa, pre);
 }
 
 /// Row `l`'s compressed rows and picks as the plain step at `p0 + l` reads them (`blockFusedRows`): none, none where it
@@ -5443,7 +5444,7 @@ fn tpFfn(sc: *Scope, m: *Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, p
     try runRegion(sc, m, li, .ffn_pre, &.{ x, ao, sa.pre, sa.post, sa.comb }, &p);
     pre.* = p[1];
     const part = try moeFused(sc, m, ly, p[4], p[5], p[6]) orelse try moePartial(sc, m, ly, p[4], p[5], p[6]);
-    return hcExpand(sc, p[0], try abl.ablate(sc, m, try tpSum(sc, m, part)), &.{ .pre = p[1], .post = p[2], .comb = p[3] });
+    return hcExpand(sc, p[0], try abl.ablate(sc, m, .ffn(li), try tpSum(sc, m, part)), &.{ .pre = p[1], .post = p[2], .comb = p[3] });
 }
 
 /// A block's FFN stretch at decode width from the attention's output `ao` and mix `sa`: the new stream, `pre` set to the
@@ -5461,7 +5462,7 @@ fn ffnStretch(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, ao: A, sa: *con
     try runRegion(sc, m, li, .ffn_pre, &.{ x, ao, sa.pre, sa.post, sa.comb }, &p);
     pre.* = p[1];
     const ro = if (ly.experts.ext) |*e| try routedOutside(sc, m, e, p[4], p[5], p[6]) else try routed(sc, m, ly, p[4], p[5], p[6]);
-    const y = try abl.ablate(sc, m, try withShared(sc, m, ly, p[4], ro));
+    const y = try abl.ablate(sc, m, .ffn(li), try withShared(sc, m, ly, p[4], ro));
     return hcExpand(sc, p[0], y, &.{ .pre = p[1], .post = p[2], .comb = p[3] });
 }
 
@@ -5502,7 +5503,7 @@ pub fn blockAttn(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: A
         try t.put("hc_comb_{d}", .{li}, sa.comb);
         try t.put("attn_in_{d}", .{li}, h);
     }
-    h = try abl.ablate(sc, m, try attention(sc, m, st, li, h, p0, sh, null));
+    h = try abl.ablate(sc, m, .attn(li), try attention(sc, m, st, li, h, p0, sh, null));
     if (m.trace) |t| try t.put("attn_{d}", .{li}, h);
     const pf = try hcExpandPreNorm(sc, m, x, h, &sa, sa.pre, &ly.hc_ffn, ly.ffn_norm);
     return .{ .x1 = pf.x1, .sf = pf.sp, .h = pf.h };
@@ -5838,7 +5839,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
             sp.img = img_mask;
         }
         // The embedding is the stream's first write.
-        emb = try abl.ablate(&sc, m, emb);
+        emb = try abl.ablate(&sc, m, .embed, emb);
         for (0..n_spans) |k| {
             const lo, const hi = sp.bounds(k);
             hold(&sp.xs[k], try sc.broadcast(try sc.expand(try sc.slice(emb, 0, lo, hi), 1), &.{ ci(hi - lo), ci(hc), ci(d) }));
@@ -6123,9 +6124,11 @@ fn tpArm(m: *Dsv41Model, st: *const State, gen: u64) !void {
         return;
     };
     const w = try abl.toWire(ab, m.s);
-    defer _ = mlx.mlx_array_free(w.r);
+    defer for ([_]A{ w.r, w.q }) |x| {
+        _ = mlx.mlx_array_free(x);
+    };
     // The link sends on the CPU stream: a payload is evaluated before it goes, as every tensor rank 0 sends is.
-    try evalAll(&.{w.r});
+    try evalAll(&.{ w.r, w.q });
     try arm(gen, &w);
     try m.tp_sent.put(m.gpa, gen, ab.key);
 }
@@ -6134,7 +6137,7 @@ fn tpArm(m: *Dsv41Model, st: *const State, gen: u64) !void {
 pub fn tpWorkerArm(m: *Dsv41Model, gen: u64, wire: ?*const abl.Wire) !void {
     if (m.tp_arms.fetchRemove(gen)) |kv| kv.value.deinit();
     const w = wire orelse return;
-    const ab = try abl.fromWire(w.*, m.cfg.hidden_size, m.s);
+    const ab = try abl.fromWire(w.*, m.s);
     errdefer ab.deinit();
     try m.tp_arms.put(m.gpa, gen, ab);
 }
@@ -6476,7 +6479,7 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
             }
         }
     }
-    const y = try abl.ablate(&sc, m, if (m.tp != null) try sc.concat(heads[0..n_heads], 0) else try ly.wo_b.apply(&sc, try sc.concat(heads[0..n_heads], 0)));
+    const y = try abl.ablate(&sc, m, .attn(li), if (m.tp != null) try sc.concat(heads[0..n_heads], 0) else try ly.wo_b.apply(&sc, try sc.concat(heads[0..n_heads], 0)));
     // scratch_x1.zig: the streams after the attention into the prompt's x1 region (a streamed bank runs one MoE
     // group, so that group's output is the region's last reader's). Not under an ablation: the FFN's output is then
     // ablated against x1 after the call that would end the region's reads.
@@ -6509,7 +6512,7 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
         // the region. The call's last wide layer keeps the fresh buffer: its
         // streams are read after the call's last eval (the CED replay, the head, the next chunk).
         const into = pf.in_region and k0 == 0 and k1 == n_spans and next_wide and (m.n_mtp == 0 or m.dsparkTarget(li + 1) == null);
-        const xg = if (try moeExpand(&gsc, m, li, hg, img, if (into) pf.x1 else x1g, &sf, .{ .next = next_ids, .ls = &st.layers[li] }, into)) |v| try abl.ablateExpanded(&gsc, m, x1g, v, sf.comb) else try hcExpand(&gsc, x1g, try abl.ablate(&gsc, m, try moe(&gsc, m, li, hg, img)), &sf);
+        const xg = if (try moeExpand(&gsc, m, li, hg, img, if (into) pf.x1 else x1g, &sf, .{ .next = next_ids, .ls = &st.layers[li] }, into)) |v| try abl.ablateExpanded(&gsc, m, .ffn(li), x1g, v, sf.comb) else try hcExpand(&gsc, x1g, try abl.ablate(&gsc, m, .ffn(li), try moe(&gsc, m, li, hg, img)), &sf);
         // scratch_x1.zig: the region's next writer waits for this, its last reader.
         if (x1_scratch and k1 == n_spans) try sx1.ps().x1.released(xg);
         for (k0..k1) |k| {
@@ -7738,7 +7741,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
         const all = try gpa.alloc(u32, R);
         defer gpa.free(all);
         for (chunks, 0..) |ch, k| @memcpy(all[offs[k]..offs[k + 1]], ch);
-        const emb = try abl.ablate(&sc, m, try embedIds(m, &sc, all, m.act));
+        const emb = try abl.ablate(&sc, m, .embed, try embedIds(m, &sc, all, m.act));
         for (0..N) |k| {
             const lo, const hi = sp.bounds(k);
             hold(&sp.xs[k], try sc.broadcast(try sc.expand(try sc.slice(emb, 0, lo, hi), 1), &.{ ci(hi - lo), ci(c.dsv4_hc_mult), ci(c.hidden_size) }));
@@ -7828,8 +7831,8 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
     try runRegion(&sc, m, li, .attn_out, &.{try sc.concat(heads, 0)}, &ao);
     var o: [2]A = undefined; // the new stream, the FFN's mix
     if (m.tp != null) {
-        o[0] = try tpFfn(&sc, m, li, x, try abl.ablate(&sc, m, try tpSum(&sc, m, ao[0])), &.{ .pre = a[0], .post = a[1], .comb = a[2] }, &o[1]);
-    } else o[0] = try ffnStretch(&sc, m, li, x, try abl.ablate(&sc, m, ao[0]), &.{ .pre = a[0], .post = a[1], .comb = a[2] }, &o[1]);
+        o[0] = try tpFfn(&sc, m, li, x, try abl.ablate(&sc, m, .attn(li), try tpSum(&sc, m, ao[0])), &.{ .pre = a[0], .post = a[1], .comb = a[2] }, &o[1]);
+    } else o[0] = try ffnStretch(&sc, m, li, x, try abl.ablate(&sc, m, .attn(li), ao[0]), &.{ .pre = a[0], .post = a[1], .comb = a[2] }, &o[1]);
     for (0..N) |k| {
         const lo, const hi = sp.bounds(k);
         hold(&sp.xs[k], try sc.slice(o[0], 0, lo, hi));
@@ -7879,7 +7882,7 @@ fn batchedFused(sc: *Scope, m: *Dsv41Model, states: []const *State, sp: *const S
     var ao: [1]A = undefined;
     try runRegion(sc, m, li, .attn_out, &.{try sc.concat(heads[0..states.len], 0)}, &ao);
     var pre = none;
-    const y = try tpFfn(sc, m, li, x, try abl.ablate(sc, m, try tpSum(sc, m, ao[0])), &w.sa, &pre);
+    const y = try tpFfn(sc, m, li, x, try abl.ablate(sc, m, .attn(li), try tpSum(sc, m, ao[0])), &w.sa, &pre);
     for (0..states.len) |k| {
         const lo, const hi = sp.bounds(k);
         hold(&sp.xs[k], try sc.slice(y, 0, lo, hi));
@@ -8025,7 +8028,7 @@ fn draftGraph(sc: *Scope, m: *Dsv41Model, st: *State, t1: u32, keep_logits: bool
     for (0..B) |k| ids[k] = @intCast(if (k == 0) t1 else c.dsv4_dspark_noise_token_id);
     var uids: [16]u32 = undefined;
     for (uids[0..B], ids[0..B]) |*u, v| u.* = @intCast(v);
-    const emb = try abl.ablate(sc, m, try embedIds(m, sc, uids[0..B], m.act));
+    const emb = try abl.ablate(sc, m, .embed, try embedIds(m, sc, uids[0..B], m.act));
     var x = try sc.broadcast(try sc.expand(emb, 1), &.{ ci(B), ci(hc), ci(d) });
     var pre = try onehotPre(sc, m, B);
     for (0..m.n_mtp) |si| x = try stageBlock(sc, m, &.{st}, m.n_layers + si, x, &pre, B);
@@ -8179,7 +8182,7 @@ pub fn batchGraph(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, states: []
     const uids = try gpa.alloc(u32, N * B);
     defer gpa.free(uids);
     for (uids, ids) |*u, v| u.* = @intCast(v);
-    const emb = try abl.ablate(sc, m, try embedIds(m, sc, uids, m.act));
+    const emb = try abl.ablate(sc, m, .embed, try embedIds(m, sc, uids, m.act));
     var x = try sc.broadcast(try sc.expand(emb, 1), &.{ ci(N * B), ci(c.dsv4_hc_mult), ci(c.hidden_size) });
     var pre = try onehotPre(sc, m, N * B);
     for (0..m.n_mtp) |si| x = try stageBlock(sc, m, states, m.n_layers + si, x, &pre, B);
@@ -8303,9 +8306,9 @@ fn stageBlock(sc: *Scope, m: *Dsv41Model, states: []const *State, li: usize, x: 
         o.* = try dsparkHeads(sc, m, ly, mine, keys, st.n);
     }
     const ao = try attnOutRoped(sc, m, ly, if (states.len == 1) heads[0] else try sc.concat(heads, 0));
-    const h = try abl.ablate(sc, m, if (m.draft_shard) try tpSum(sc, m, ao) else ao);
+    const h = try abl.ablate(sc, m, .attn(li), if (m.draft_shard) try tpSum(sc, m, ao) else ao);
     const pf = try hcExpandPreNorm(sc, m, x, h, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm);
-    const y = try abl.ablate(sc, m, try moe(sc, m, li, pf.h, none));
+    const y = try abl.ablate(sc, m, .ffn(li), try moe(sc, m, li, pf.h, none));
     pre.* = pf.sp.pre;
     return hcExpand(sc, pf.x1, y, &pf.sp);
 }
@@ -10560,7 +10563,7 @@ test "dsv41 engram: 928-thread group covers D=5120 in registers for both engram 
     const dir = try sc.div(t[3], dir_norm);
     const ab: abl.Ablation = .{ .r = dir, .col = try sc.reshape(dir, &.{ ci(d), 1 }), .s = try sc.f(0.75) };
     m.ablation = ab;
-    const want_abl = try hostF32(try engramGateOps(&sc, &m, t[2], t[0], try abl.ablateValue(&sc, &m, t[1])));
+    const want_abl = try hostF32(try engramGateOps(&sc, &m, t[2], t[0], try abl.ablateValue(&sc, &m, 0, t[1])));
     defer gpa.free(want_abl);
     const got_abl = try hostF32(try engramGateLaunchTg(&sc, &m, m.engram_abl_kernel, &.{ t[0], t[1], t[2], cst, ab.r, ab.s }, t[0], 928));
     defer gpa.free(got_abl);
@@ -11946,75 +11949,6 @@ test "dsv41 pair cuts: valid only where no layer past the cut reads what a layer
     try testing.expectEqual([2]usize{ 5, 8 }, pairRange(&c, 60, 40).?);
 }
 
-test "dsv41 tensor parallel: rank 0 arms a state's workers once per ablation and disarms a plain one; a worker wears it" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    const gpa = testing.allocator;
-    var host: Dsv41Model = undefined;
-    host.tp = .{ .rank = 0, .size = 2 };
-    host.tp_sent = .empty;
-    host.gpa = gpa;
-    host.s = mlx.gpuStream();
-    defer host.tp_sent.deinit(gpa);
-    var worker: Dsv41Model = undefined;
-    worker.tp = .{ .rank = 1, .size = 2 };
-    worker.tp_arms = .empty;
-    worker.cfg.hidden_size = 4;
-    worker.gpa = gpa;
-    worker.s = mlx.gpuStream();
-    defer {
-        var it = worker.tp_arms.valueIterator();
-        while (it.next()) |ab| ab.deinit();
-        worker.tp_arms.deinit(gpa);
-    }
-    const Link = struct {
-        var w: *Dsv41Model = undefined;
-        var sent: u32 = 0;
-        fn arm(gen: u64, x: ?*const abl.Wire) anyerror!void {
-            sent += 1;
-            try tpWorkerArm(w, gen, x);
-        }
-    };
-    Link.w = &worker;
-    Link.sent = 0;
-    clusterHooks().tp_arm = &Link.arm;
-    defer clusterHooks().tp_arm = null;
-    var sc = Scope.init(gpa, host.s);
-    defer sc.deinit();
-    const keep = struct {
-        fn f32s(scope: *Scope, data: []const f32, shape: []const c_int) !A {
-            return scope.keep(mlx.mlx_array_new_data(data.ptr, shape.ptr, @intCast(shape.len), .float32));
-        }
-    }.f32s;
-    var st: State = undefined;
-    st.ablation = .{ .r = try keep(&sc, &.{ 1, 0, 0, 0 }, &.{4}), .col = try keep(&sc, &.{ 1, 0, 0, 0 }, &.{ 4, 1 }), .s = try sc.keep(mlx.mlx_array_new_float(0.5)), .key = 0x5eed };
-    try tpArm(&host, &st, 7);
-    try tpArm(&host, &st, 7);
-    try testing.expectEqual(@as(u32, 1), Link.sent);
-    var wst: State = undefined;
-    wst.ablation = null;
-    tpWorkerWear(&worker, &wst, 7);
-    defer abl.stateDisarm(&wst);
-    const y = try keep(&sc, &.{ 1, 2, 3, 4 }, &.{ 1, 4 });
-    const got = try hostF32(try abl.ablateWith(&sc, wst.ablation orelse return error.TestExpectedAblation, y));
-    defer gpa.free(got);
-    try testing.expectEqualSlices(f32, &.{ 0.5, 2, 3, 4 }, got);
-    // A plain step disarms once; a freed gen is armed afresh.
-    st.ablation = null;
-    try tpArm(&host, &st, 7);
-    try tpArm(&host, &st, 7);
-    try testing.expectEqual(@as(u32, 2), Link.sent);
-    try testing.expect(worker.tp_arms.get(7) == null);
-    st.ablation = .{ .r = try keep(&sc, &.{ 0, 1, 0, 0 }, &.{4}), .col = try keep(&sc, &.{ 0, 1, 0, 0 }, &.{ 4, 1 }), .s = try sc.keep(mlx.mlx_array_new_float(1)), .key = 0xab1e };
-    try tpArm(&host, &st, 7);
-    tpFree(&host, 7);
-    try tpArm(&host, &st, 7);
-    try testing.expectEqual(@as(u32, 4), Link.sent);
-    tpWorkerWear(&worker, &wst, 7);
-    const one = try hostF32(try abl.ablateWith(&sc, wst.ablation.?, y));
-    defer gpa.free(one);
-    try testing.expectEqualSlices(f32, &.{ 1, 0, 3, 4 }, one);
-}
-
 test "dsv41 pair: a host and a worker split at a valid cut give the unsplit model's logits, resume included (DSV41_TINY)" {
     const root = std.mem.span(std.c.getenv("DSV41_TINY") orelse return error.SkipZigTest);
     const gpa = testing.allocator;
@@ -12064,6 +11998,78 @@ test "dsv41 pair: a host and a worker split at a valid cut give the unsplit mode
     }
     defer for (got) |g| gpa.free(g);
     try expectRowsClose("pair vs whole", got[1], got[0], t.cfg.vocab_size);
+}
+
+test "dsv41 tensor parallel: rank 0 arms a state's workers once per ablation and disarms a plain one; a worker wears it" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var host: Dsv41Model = undefined;
+    host.tp = .{ .rank = 0, .size = 2 };
+    host.tp_sent = .empty;
+    host.gpa = gpa;
+    host.s = mlx.gpuStream();
+    defer host.tp_sent.deinit(gpa);
+    var worker: Dsv41Model = undefined;
+    worker.tp = .{ .rank = 1, .size = 2 };
+    worker.tp_arms = .empty;
+    worker.gpa = gpa;
+    worker.s = mlx.gpuStream();
+    defer {
+        var it = worker.tp_arms.valueIterator();
+        while (it.next()) |ab| ab.deinit();
+        worker.tp_arms.deinit(gpa);
+    }
+    const Link = struct {
+        var w: *Dsv41Model = undefined;
+        var sent: u32 = 0;
+        fn arm(gen: u64, x: ?*const abl.Wire) anyerror!void {
+            sent += 1;
+            try tpWorkerArm(w, gen, x);
+        }
+    };
+    Link.w = &worker;
+    Link.sent = 0;
+    clusterHooks().tp_arm = &Link.arm;
+    defer clusterHooks().tp_arm = null;
+    var sc = Scope.init(gpa, host.s);
+    defer sc.deinit();
+    const keep = struct {
+        fn f32s(scope: *Scope, data: []const f32, shape: []const c_int) !A {
+            return scope.keep(mlx.mlx_array_new_data(data.ptr, shape.ptr, @intCast(shape.len), .float32));
+        }
+    }.f32s;
+    // Layer 0 writes along (2, 0, 0, 0), read along (0, 1, 0, 0).
+    var st: State = undefined;
+    st.ablation = .{ .r = try keep(&sc, &.{ 0, 0, 0, 0, 2, 0, 0, 0 }, &.{ 2, 4 }), .col = try keep(&sc, &.{ 0, 0, 0, 0, 0, 1, 0, 0 }, &.{ 2, 4 }), .s = try sc.f(1), .key = 0xab1e, .rows = 2, .strength = 1 };
+    try tpArm(&host, &st, 7);
+    try tpArm(&host, &st, 7);
+    try testing.expectEqual(@as(u32, 1), Link.sent);
+    var wst: State = undefined;
+    wst.ablation = null;
+    tpWorkerWear(&worker, &wst, 7);
+    defer abl.stateDisarm(&wst);
+    const y = try keep(&sc, &.{ 1, 2, 3, 4 }, &.{ 1, 4 });
+    const want = try hostF32(try abl.ablateWith(&sc, st.ablation.?, .attn(0), y));
+    defer gpa.free(want);
+    const got = try hostF32(try abl.ablateWith(&sc, wst.ablation orelse return error.TestExpectedAblation, .attn(0), y));
+    defer gpa.free(got);
+    try testing.expectEqualSlices(f32, &.{ -3, 2, 3, 4 }, want);
+    try testing.expectEqualSlices(f32, want, got);
+    // A plain step disarms once; a freed gen is armed afresh.
+    st.ablation = null;
+    try tpArm(&host, &st, 7);
+    try tpArm(&host, &st, 7);
+    try testing.expectEqual(@as(u32, 2), Link.sent);
+    try testing.expect(worker.tp_arms.get(7) == null);
+    st.ablation = .{ .r = try keep(&sc, &.{ 1, 0, 0, 0 }, &.{4}), .col = try keep(&sc, &.{ 1, 0, 0, 0 }, &.{ 4, 1 }), .s = try sc.f(0.5), .key = 0x5eed, .strength = 0.5 };
+    try tpArm(&host, &st, 7);
+    tpFree(&host, 7);
+    try tpArm(&host, &st, 7);
+    try testing.expectEqual(@as(u32, 4), Link.sent);
+    tpWorkerWear(&worker, &wst, 7);
+    const one = try hostF32(try abl.ablateWith(&sc, wst.ablation.?, .embed, y));
+    defer gpa.free(one);
+    try testing.expectEqualSlices(f32, &.{ 0.5, 2, 3, 4 }, one);
 }
 
 test "dsv41 tensor parallel: two ranks sum a bf16 part as it is, a wider part at decode width wider" {

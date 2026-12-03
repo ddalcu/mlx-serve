@@ -1381,12 +1381,14 @@ fn roundServes(xfm: *const Transformer, b: *Bound, ctx: *const ForwardCtx) !void
     }
 }
 
-/// What an ablated forward hands the plugin (`abi.Forward.ablation`): a direction row, strength and key per slot; a
-/// slot without one gets a zero row at strength 0.
+/// What an ablated forward hands the plugin (`abi.Forward.ablation`): a direction row, strength, key and sites per slot,
+/// a layered slot's rows and read rows in a `[slots, R, hidden]` table; a slot without one gets zeros at strength 0.
 const Ablated = struct {
     abl: abi.Ablation = .{},
     strengths: [MAX_BATCH_ROWS]f32 = undefined,
     keys: [MAX_BATCH_ROWS]u64 = undefined,
+    rows: [MAX_BATCH_ROWS]u32 = undefined,
+    sites: [MAX_BATCH_ROWS]u8 = undefined,
 
     /// Null when no slot of the forward is ablated; else the table, valid until `deinit`.
     fn init(self: *Ablated, ctxs: []const *const ForwardCtx) !?*const abi.Ablation {
@@ -1394,35 +1396,59 @@ const Ablated = struct {
             if (c.ablation) |a| break a;
         } else return null;
         const n = ctxs.len;
-        const hidden = first.direction.len;
+        const hidden = first.hidden();
         if (n > MAX_BATCH_ROWS or hidden == 0) return error.PluginForwardUnsupported;
-        const rows = try std.heap.c_allocator.alloc(f32, n * hidden);
-        defer std.heap.c_allocator.free(rows);
+        // The deepest layered slot sets the table's rows; 0 = the plain `[slots, hidden]` table.
+        var depth: usize = 0;
+        for (ctxs) |c| if (c.ablation) |a| {
+            depth = @max(depth, a.rows);
+        };
+        const per = @max(depth, 1) * hidden;
+        const a_ = std.heap.c_allocator;
+        const w = try a_.alloc(f32, n * per);
+        defer a_.free(w);
+        const q = try a_.alloc(f32, if (depth > 0) n * per else 0);
+        defer a_.free(q);
+        @memset(w, 0);
+        @memset(q, 0);
         for (ctxs, 0..) |c, i| {
-            const dst = rows[i * hidden ..][0..hidden];
             const a = c.ablation orelse {
-                @memset(dst, 0);
                 self.strengths[i] = 0;
                 self.keys[i] = 0;
+                self.rows[i] = 0;
+                self.sites[i] = 0;
                 continue;
             };
-            if (a.direction.len != hidden) return error.PluginForwardUnsupported;
-            @memcpy(dst, a.direction);
+            if (a.hidden() != hidden or (a.rows > 0 and a.read.len != a.direction.len)) return error.PluginForwardUnsupported;
+            @memcpy(w[i * per ..][0..a.direction.len], a.direction);
+            if (depth > 0) @memcpy(q[i * per ..][0..a.direction.len], if (a.rows > 0) a.read else a.direction);
             self.strengths[i] = a.strength;
             self.keys[i] = a.key;
+            self.rows[i] = a.rows;
+            self.sites[i] = a.sites;
         }
-        const dirs = mlx.mlx_array_new_data(rows.ptr, &[_]c_int{ @intCast(n), @intCast(hidden) }, 2, .float32);
+        const shape3 = [_]c_int{ @intCast(n), @intCast(@max(depth, 1)), @intCast(hidden) };
+        const shape = if (depth > 0) shape3[0..] else &[_]c_int{ @intCast(n), @intCast(hidden) };
+        const dirs = mlx.mlx_array_new_data(w.ptr, shape.ptr, @intCast(shape.len), .float32);
         if (dirs.ctx == null) return error.OutOfMemory;
         self.abl = .{
             .directions = .{ .ctx = dirs.ctx },
             .strengths = .of(self.strengths[0..n]),
             .keys = .of(self.keys[0..n]),
+            .sites = .of(self.sites[0..n]),
         };
+        if (depth > 0) {
+            const reads = mlx.mlx_array_new_data(q.ptr, shape.ptr, @intCast(shape.len), .float32);
+            if (reads.ctx == null) return error.OutOfMemory;
+            self.abl.reads = .{ .ctx = reads.ctx };
+            self.abl.rows = .of(self.rows[0..n]);
+        }
         return &self.abl;
     }
 
     fn deinit(self: *Ablated) void {
         if (self.abl.directions.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = self.abl.directions.ctx });
+        if (self.abl.reads.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = self.abl.reads.ctx });
     }
 };
 

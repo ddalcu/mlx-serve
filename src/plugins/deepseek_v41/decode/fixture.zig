@@ -1133,16 +1133,20 @@ const Ops = struct {
         return true;
     }
 
-    /// Its own handle on the wire's row (`tpArm` frees its own); any message but a step clears the pipe, as `sendMsg` does.
+    /// Its own handles on the wire's tables (`tpArm` frees its own); any message but a step clears the pipe, as `sendMsg` does.
     fn arm(gen: u64, w: ?*const abl.Wire) anyerror!void {
         var own: ?abl.Wire = null;
         if (w) |x| {
             var r = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_array_set(&r, x.r));
-            own = .{ .r = r, .strength = x.strength, .key = x.key };
+            var q = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&q, x.q));
+            own = x.*;
+            own.?.r = r;
+            own.?.q = q;
         }
         errdefer if (own) |o| {
-            _ = mlx.mlx_array_free(o.r);
+            for ([_]mlx.mlx_array{ o.r, o.q }) |a| _ = mlx.mlx_array_free(a);
         };
         try list.append(std.testing.allocator, .{ .arm = .{ .gen = gen, .wire = own } });
         live = null;
@@ -1158,7 +1162,7 @@ const Ops = struct {
         for (list.items) |op| switch (op) {
             .step => |st| std.testing.allocator.free(st.ids),
             .arm => |a| if (a.wire) |w| {
-                _ = mlx.mlx_array_free(w.r);
+                for ([_]mlx.mlx_array{ w.r, w.q }) |x| _ = mlx.mlx_array_free(x);
             },
             .pipe => {},
         };
