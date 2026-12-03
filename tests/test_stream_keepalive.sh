@@ -18,7 +18,7 @@ YELLOW='\033[0;33m'
 NC='\033[0m'
 
 source "$(dirname "$0")/_lib_models.sh"
-MODEL="${KEEPALIVE_TEST_MODEL:-$(find_model mlx-community/gemma-4-e4b-it-4bit)}"
+MODEL="${KEEPALIVE_TEST_MODEL:-$(find_model mlx-community/gemma-4-e4b-it-4bit || true)}"
 if [ ! -d "$MODEL" ]; then
     echo -e "${YELLOW}SKIP${NC} test_stream_keepalive: model directory not found ($MODEL)."
     exit 0

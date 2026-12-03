@@ -8,7 +8,8 @@
 set -euo pipefail
 
 source "$(dirname "$0")/_lib_models.sh"
-MODEL_DIR="${1:-${MLX_SERVE_TEST_MODEL:-$(find_model mlx-community/gemma-4-e4b-it-8bit)}}"
+MODEL_DIR="${1:-${MLX_SERVE_TEST_MODEL:-$(find_model mlx-community/gemma-4-e4b-it-8bit || true)}}"
+[ -n "$MODEL_DIR" ] || { echo "SKIP: no gemma-4-e4b-it-8bit on this box (pass <model_dir> or set MLX_SERVE_TEST_MODEL)"; exit 0; }
 PORT="${2:-8095}"
 BASE="http://localhost:$PORT"
 BINARY="./zig-out/bin/mlx-serve"
