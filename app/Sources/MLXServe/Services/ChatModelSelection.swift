@@ -60,9 +60,9 @@ enum ChatModelSelection {
     /// register-by-path entry by its DIRECTORY BASENAME — so the server calls it
     /// `9f0ea3c1d2` and the pill rendered a hex string while the tray, which
     /// reads our own scan, showed the repo id. Where the resident model IS the
-    /// one we picked, our label for it wins; where it isn't, the server's id
-    /// stays, because borrowing the picked model's label would name the wrong
-    /// model.
+    /// one we picked, our label for it wins. Where another model is resident,
+    /// the pill names the PICK, because that is what the next message goes to,
+    /// and says it is not loaded yet (`isResident: false`).
     ///
     /// **A hot switch keeps answering on the OLD model** until the new one is
     /// resident (the process never restarts, so `status` stays `.running` and
