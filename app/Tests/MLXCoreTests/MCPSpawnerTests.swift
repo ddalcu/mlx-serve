@@ -423,15 +423,30 @@ final class GuestMCPArgTranslationTests: XCTestCase {
         let root = "/Users/me/.mlx-serve/workspace"
         let args = ["-y", "@modelcontextprotocol/server-filesystem", root, root + "/notes",
                     "/Users/me/elsewhere", root + "2"]
-        XCTAssertEqual(GuestMCPSpawner.guestArgs(args, sharedRoot: root),
+        XCTAssertEqual(AgentSandbox.guestArgs(args, sharedRoot: root),
                        ["-y", "@modelcontextprotocol/server-filesystem", "/workspace", "/workspace/notes",
                         "/Users/me/elsewhere", root + "2"])
     }
 
-    func testMacPathsAreRecognisedAsHostOnly() {
-        XCTAssertTrue(GuestMCPSpawner.isHostPath("/Users/me/mcp/.venv/bin/python"))
-        XCTAssertTrue(GuestMCPSpawner.isHostPath("/Applications/X.app/Contents/Resources/cli/x"))
-        XCTAssertFalse(GuestMCPSpawner.isHostPath("npx"))
-        XCTAssertFalse(GuestMCPSpawner.isHostPath("/usr/bin/python3"))
+    func testArgsFollowTheMountedFolderNotTheDefaultWorkspace() {
+        // The chat switched to ~/code/proj, so the guest remounted /workspace there.
+        let mounted = "/Users/me/code/proj"
+        let args = ["/Users/me/.mlx-serve/workspace", mounted + "/src"]
+        XCTAssertEqual(AgentSandbox.guestArgs(args, sharedRoot: mounted),
+                       ["/Users/me/.mlx-serve/workspace", "/workspace/src"])
+    }
+
+    func testAPathTheGuestLacksIsAMacPathWhereverItLives() {
+        for path in ["/Users/me/mcp/.venv/bin/python", "/usr/local/bin/mcp-x", "/opt/tools/mcp", "~/bin/mcp"] {
+            guard case .hostPathInSandbox = MCPManager.missingCommandError(path, inGuest: true) else {
+                return XCTFail("\(path) in the guest should read as a Mac path")
+            }
+        }
+        guard case .commandNotFound = MCPManager.missingCommandError("npx", inGuest: true) else {
+            return XCTFail("a bare name missing from the guest is a missing install")
+        }
+        guard case .commandNotFound = MCPManager.missingCommandError("/Users/me/x", inGuest: false) else {
+            return XCTFail("on the host there is no guest to blame")
+        }
     }
 }
