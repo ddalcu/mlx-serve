@@ -1693,6 +1693,20 @@ pub fn nativeFinish(xfm: *Transformer, ctx: *ForwardCtx, accepted: u32) !u64 {
     return out.round.position;
 }
 
+/// The typical pair the served drafter's sampled rounds take when nothing else set the request's acceptance
+/// (`NativeDrafter.default_typical`, a lossy setting of the plugin's own); null = the exact rule.
+pub fn nativeDefaultTypical(xfm: *const Transformer) ?@import("../../../sdk/spec/mtp_acceptance.zig").Typical {
+    const nd = nativeDrafter(xfm) orelse return null;
+    if (nd.size < @offsetOf(abi.NativeDrafter, "default_typical") + @sizeOf(@FieldType(abi.NativeDrafter, "default_typical"))) return null;
+    const f = nd.default_typical orelse return null;
+    var delta: f32 = 0;
+    var eps: f32 = 1;
+    if (!f(xfm.plugin.?.model, &delta, &eps)) return null;
+    // A pair the rule cannot read is the exact rule's, as `--mtp-typical` refuses it at launch.
+    if (!std.math.isFinite(delta) or !(delta > 0) or !(eps > 0 and eps <= 1)) return null;
+    return .{ .delta = delta, .eps = eps };
+}
+
 /// Whether the served drafter supports fused single-call draft+verify+accept+commit (`NativeDrafter.step_group`).
 pub fn nativeStepGroupAvail(xfm: *const Transformer) bool {
     const nd = nativeDrafter(xfm) orelse return false;
@@ -2867,6 +2881,47 @@ test "plugin driver: a native drafter whose group carries one slot runs solo rou
     try t.expectEqual(@as(u32, max_native_group), nativeGroupWidth(&x));
     Fake.drafter.finish_group = null;
     try t.expect(!nativeGroups(&x));
+}
+
+// Bar: a served drafter's default typical pair reaches the engine only from a drafter that offers one and answers true
+// with a pair the rule reads; none, false, a bad pair, or a table that ends before the field is the exact rule.
+test "plugin driver: a native drafter's default typical pair, and the exact rule otherwise" {
+    const t = std.testing;
+    const Fake = struct {
+        var answer = true;
+        var pair: [2]f32 = .{ 0.3, 0.09 };
+        fn step(_: *anyopaque, _: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            return .ok;
+        }
+        fn typical(_: *anyopaque, delta: *f32, eps: *f32) callconv(.c) bool {
+            delta.* = pair[0];
+            eps.* = pair[1];
+            return answer;
+        }
+        var drafter: abi.NativeDrafter = .{ .step = &step, .default_typical = &typical };
+        const spec: abi.SpecHooks = .{ .native_drafter = &drafter };
+        const cache: abi.CacheHooks = .{};
+        const weights: abi.WeightHooks = .{};
+        const table: abi.ModelTable = .{ .name = .of("native_fixture"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = &cache, .spec = &spec, .weights = &weights };
+    };
+    var m: u8 = 0;
+    var bound: Bound = .{ .table = &Fake.table, .model = &m, .positions = .hybrid };
+    var x: Transformer = undefined;
+    x.plugin = &bound;
+    const got = nativeDefaultTypical(&x).?;
+    try t.expectEqual(@as(f32, 0.3), got.delta);
+    try t.expectEqual(@as(f32, 0.09), got.eps);
+    Fake.answer = false;
+    try t.expect(nativeDefaultTypical(&x) == null);
+    Fake.answer = true;
+    Fake.pair = .{ 0.3, 1.5 };
+    try t.expect(nativeDefaultTypical(&x) == null);
+    Fake.pair = .{ 0.3, 0.09 };
+    Fake.drafter.size = @offsetOf(abi.NativeDrafter, "default_typical");
+    try t.expect(nativeDefaultTypical(&x) == null);
+    Fake.drafter.size = @sizeOf(abi.NativeDrafter);
+    Fake.drafter.default_typical = null;
+    try t.expect(nativeDefaultTypical(&x) == null);
 }
 
 // Bar: a finished slot's sequence is kept for a native drafter; a later prompt names the slot it repeats furthest, how

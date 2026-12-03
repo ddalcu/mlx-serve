@@ -123,3 +123,6 @@ plugins.ming_tts.model.act_stream
 # Constant zero-weight placeholder array (same class as `no_bias`) and deterministic engine build-id cache
 sdk.blocks.moe.gather_qmm_nax.no_wt
 ~^engines\.mlx\.spec\.round_cost\.build_id_(buf|len|mu)$
+
+# the sampled DSpark typical-acceptance test's plant (never set in a server)
+engines.mlx.spec.dspark.typical_plant

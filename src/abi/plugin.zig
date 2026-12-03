@@ -1061,6 +1061,10 @@ pub const NativeDrafter = extern struct {
     /// reads its own sampling params and seed from `fs[k]`), writing each lane's committed block into `outs[k].round`.
     /// Null = use `step` / `verify_group` + `finish_group`. Read only when `size` reaches it.
     step_group: ?*const fn (m: *anyopaque, fs: [*]const Forward, outs: [*]ForwardOut, n: u32) callconv(.c) Verdict = null,
+    /// The typical acceptance (`--mtp-typical`'s rule, LOSSY) a sampled round takes when the request, its model's settings
+    /// and the launch set none: writes the pair (`delta`, `eps`) and answers true; false = the exact rule. A plugin answers
+    /// true only under a lossy setting of its own. Null = exact. Read it only when `size` reaches it.
+    default_typical: ?*const fn (m: *anyopaque, delta: *f32, eps: *f32) callconv(.c) bool = null,
 };
 
 /// A trunk tensor a drafter reads beside the trunk's forward.
