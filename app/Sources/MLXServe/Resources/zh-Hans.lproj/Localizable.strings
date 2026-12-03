@@ -2747,7 +2747,24 @@
 "Example templates for %@" = "%@ 示例模板";
 "Auto (%@ GB)" = "自动（%@ GB）";
 "%lld frames at %lld × %lld is more than one response can carry. Shorten the clip, drop a window, or use a smaller canvas." = "%lld 帧（%lld × %lld）超出了单次响应的承载上限。请缩短片段、减少窗口数或使用更小的画布。";
-"%lld source%@" = "%lld 个来源";
+
+/* Settings & ServerOptions */
+"Use your other machines. Over your network, each one takes whole jobs; a Mac joined to this one by a Thunderbolt cable works on the same job with it." = "使用你的其他机器。通过局域网，每台机器各自承接完整任务；通过雷雳线缆连接的 Mac 则会与本机协同处理同一任务。";
+"A Hugging Face mirror or company proxy, such as https://hf-mirror.com. Empty uses HF_ENDPOINT from your shell, else Hugging Face itself. The server uses it from its next start." = "Hugging Face 镜像站或企业代理地址，例如 https://hf-mirror.com。留空则使用 shell 中的 HF_ENDPOINT，否则直连 Hugging Face 官方。服务器将在下次启动时生效。";
+"Install, update, remove and switch on community plugins in Models > Plugins. The server reads the switches once at startup." = "在“模型 ▸ 插件”中安装、更新、移除和启用社区插件。服务器仅在启动时读取开关状态。";
+"Locked off while Drafter is on (Drafter takes priority)." = "草稿模型开启时已锁定关闭（草稿模型优先）。";
+"Transcription model" = "转写模型";
+"What turns speech into words for dictation, voice mode, Telegram voice notes and tray transcripts. Nemotron 3.5 Transcribe is one model that also times words, tells speakers apart and writes the notes; it has to be on this Mac (convert NVIDIA's checkpoint with scripts/convert_nemotron_transcribe.py)." = "用于听写、语音模式、Telegram 语音消息和菜单栏转写的语音转文字模型。Nemotron 3.5 Transcribe 是一个集成了词级时间戳、说话人分离和会议纪要生成的一体化模型；需先保存在这台 Mac 上（可使用 scripts/convert_nemotron_transcribe.py 转换 NVIDIA 权重）。";
+"Nemotron 3.5 Transcribe writes the notes itself." = "Nemotron 3.5 Transcribe 会自行生成会议纪要。";
+"This Mac in a Thunderbolt cluster" = "此 Mac 在雷雳集群中的角色";
+"Host runs one model across this Mac and another over Thunderbolt; worker lends this Mac to another Mac's host." = "主机通过雷雳连接在本机与另一台 Mac 之间共同运行同一模型；工作节点则将本机算力借给另一台主机使用。";
+"By layers: each Mac runs its own layers in turn, fast with little traffic. By experts: both Macs work on every layer at once." = "按层拆分：每台 Mac 依次运行各自负责的层，通信量小、速度快。按专家拆分：两台 Mac 同时处理每一层。";
+"The model both Macs serve together; the other Mac needs the same model in its library." = "两台 Mac 共同运行的模型；另一台 Mac 的模型库中也需要有相同模型。";
+"Thunderbolt port" = "雷雳端口";
+"The port the cable to the other Mac is in." = "连接另一台 Mac 线缆所插入的端口。";
+"Host address" = "主机地址";
+"Where the worker finds the host; leave blank to use the Thunderbolt link." = "工作节点连接主机的地址；留空则直接使用雷雳链路。";
+"Hot prefix cache" = "热前缀缓存";
 
 /* Quick Create / Templates */
 "Quick Create" = "快速创作";
