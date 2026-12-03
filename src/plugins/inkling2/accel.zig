@@ -78,11 +78,11 @@ pub fn declinedBy(settings_json: []const u8) bool {
 /// Whether a layer holds trunk slot `s`: every layer its joined q | gate | r | sink and its output projection; a
 /// sliding layer its joined k | v; a global layer, and a looped one (whose later passes give k and v their own inputs),
 /// its k and v; a global layer its dynamic convs' kernel projections.
-pub fn holds(global: bool, looped: bool, s: Slot) bool {
+pub fn holds(global: bool, in_loop: bool, s: Slot) bool {
     return switch (s) {
         .q4, .o => true,
         .kv => !global,
-        .k, .v => global or looped,
+        .k, .v => global or in_loop,
         .k_dyn, .v_dyn => global,
     };
 }

@@ -1704,11 +1704,11 @@ const At = struct {
     /// The launch's single `--lora` adapter, folded into the dense attention weights before the joins.
     fold: ?*const lora_stack.LoadedAdapter = null,
 
-    /// `l` (unowned), read as `name`, in the accelerator's layout where `dense` and it answers, its dense handle
+    /// `l` (unowned), read as `tensor`, in the accelerator's layout where `dense` and it answers, its dense handle
     /// released; else `l`.
-    fn denseOf(a: At, name: []const u8, l: Linear) !Linear {
+    fn denseOf(a: At, tensor: []const u8, l: Linear) !Linear {
         if (!a.dense or l.s.ctx != null or l.w.ctx == null) return l;
-        return (try accel.dense(name, l, a.r.s)) orelse l;
+        return (try accel.dense(tensor, l, a.r.s)) orelse l;
     }
 
     fn name(a: At, buf: []u8, comptime leaf: []const u8, comptime rel: []const u8) ![]const u8 {
