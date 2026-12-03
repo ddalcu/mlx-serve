@@ -115,6 +115,7 @@ const PeerHarness = struct {
             .drafter_path = "",
             .hot_prefix_cache = h.entry.prefix_cache,
             .max_concurrent = 4,
+            .no_batched_decode = false,
             .force_batched = false,
             .queue_mu = .init,
             .queue_cond = .init,
