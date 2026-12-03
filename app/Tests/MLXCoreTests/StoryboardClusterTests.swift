@@ -113,4 +113,15 @@ final class StoryboardClusterTests: XCTestCase {
         d.failed(1, shot: 0)
         XCTAssertNotNil(d.next(for: 0, now: 1))
     }
+
+    /// The summary hedges once, up front, so the time it saves is the exact span:
+    /// `span()` and not `duration()`, or the line says 约 twice.
+    func testDescribeStatesTheExactTimeSaved() {
+        XCTAssertEqual(
+            StoryboardCluster.describe(alone: 5_400, cluster: 3_000, machines: 2),
+            "about 50 min on 2 machines, 40 min sooner than this Mac alone")
+        XCTAssertEqual(
+            StoryboardCluster.describe(alone: 30, cluster: 20, machines: 2),
+            "about 30 sec on this Mac; your cluster would not finish it sooner")
+    }
 }
