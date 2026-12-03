@@ -109,6 +109,13 @@ test {
     _ = @import("sdk/bases/kda_hybrid/cuts_test.zig");
     _ = @import("sdk/tokenizer/tokenizer.zig");
     _ = @import("engines/mlx/cache/prefix_cache.zig");
+    _ = @import("engines/mlx/cache/peer_wire.zig");
+    _ = @import("engines/mlx/cache/peer_transfer.zig");
+    _ = @import("engines/mlx/cache/peer_kv.zig");
+    _ = @import("engines/mlx/cache/pack_identity.zig");
+    _ = @import("engines/mlx/cache/boundary.zig");
+    _ = @import("engines/mlx/cache/ssd/session_index.zig");
+    _ = @import("host/api/cache_rdma.zig");
     _ = @import("engines/mlx/cache/restore_dump.zig");
     _ = @import("host/metrics/metrics.zig");
     _ = @import("sdk/util/system.zig");

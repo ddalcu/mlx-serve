@@ -405,7 +405,7 @@ pub fn handleOllamaChat(allocator: std.mem.Allocator, stream: *Conn, body: []con
     defer sink.deinit();
     stream.ollama_sink = &sink;
     defer stream.ollama_sink = null;
-    try handleChatCompletions(allocator, stream, tr.body, lm);
+    try handleChatCompletions(allocator, stream, tr.body, lm, false);
     stream.ollama_sink = null;
     try sink.finish();
     stream.length_framed = sink.length_framed;
@@ -453,7 +453,7 @@ pub fn handleOllamaGenerate(allocator: std.mem.Allocator, stream: *Conn, body: [
     if (tr.raw) {
         try handleCompletions(allocator, stream, tr.body, lm);
     } else {
-        try handleChatCompletions(allocator, stream, tr.body, lm);
+        try handleChatCompletions(allocator, stream, tr.body, lm, false);
     }
     stream.ollama_sink = null;
     try sink.finish();

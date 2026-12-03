@@ -14,6 +14,7 @@ const ane_mod = @import("../../sdk/ane/offload.zig");
 const model_mod = @import("../../sdk/config/model.zig");
 const vision_mod = @import("vision_encoder.zig");
 const prefix_cache_mod = @import("cache/prefix_cache.zig");
+const pack_identity = @import("cache/pack_identity.zig");
 const warm_requests = @import("warm_requests.zig");
 const kv_disk_cache = @import("cache/ssd/disk_tier.zig");
 const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
@@ -997,6 +998,12 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     sch.registry.mutex.unlock(sch.io);
     warm_requests.owe(sch, entry, warm_marker, verify_rows, chat);
     publishHotCacheResidency(sch);
+    // A full read of the pack: only a launch that transfers its cache pays it.
+    if (sch.cache_transfer and entry.prefix_cache != null) {
+        pack_identity.start(sch.io, entry.allocator, &entry.pack_identity, entry.path) catch |err| {
+            log.warn("[hot-cache] pack identity not started: {s}\n", .{@errorName(err)});
+        };
+    }
 }
 
 /// The served context of an MLX load, before the plugin opens: from static inputs (the model's own resident bill

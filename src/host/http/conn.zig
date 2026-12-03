@@ -93,6 +93,10 @@ pub const Conn = struct {
     /// The current request's LoRA adapter (`--lora-module` alias named as the `model`, hashed at launch):
     /// stamped by the router off the raw client string, read by every submit surface. 0 = the base model.
     adapter_id: u64 = 0,
+    /// The current request's `X-Session-Key`, hashed by `sessionTag` (0 = none).
+    session_key: u64 = 0,
+    cache_deadline_ms: ?u64 = null,
+    cache_deadline_invalid: bool = false,
     /// The current request's `X-MLX-Priority: high`, from loopback only, like a LoRA path: it may be prefilled at a
     /// running prefill's chunk boundaries with a longer uncached tail (`engines/mlx/prefill_interleave.zig`
     /// `PRIORITY_MAX_TAIL`). From another machine the header is ignored, not refused: it changes no output.
@@ -110,15 +114,52 @@ pub const Conn = struct {
         c.ollama_sink = null;
         c.sse_headers_sent = false;
         c.length_framed = false;
+        c.session_key = 0;
+        c.cache_deadline_ms = null;
+        c.cache_deadline_invalid = false;
         c.heartbeat = .{ .last_write_ms = nowMsMonotonic(io) };
     }
 
     /// Replaces the previous request's client, so a request without a User-Agent never inherits it.
     pub fn noteRequestHeaders(c: *Conn, headers: []const u8) void {
+        c.noteRequestHeadersAt(headers, nowMsMonotonic(c.io));
+    }
+
+    pub fn noteRequestHeadersAt(c: *Conn, headers: []const u8, head_read_ms: i64) void {
         c.client = instr.Client.fromUserAgent(findHeaderValue(headers, "user-agent"));
         c.priority = if (findHeaderValue(headers, "x-mlx-priority")) |v| std.ascii.eqlIgnoreCase(v, "high") and peerIsLoopback(c) else false;
         c.clearAblation();
         c.ablation_key = findHeaderValue(headers, "x-ablation-key");
+        c.session_key = if (findHeaderValue(headers, "x-session-key")) |v| sessionTag(v) else 0;
+        c.cache_deadline_ms = null;
+        c.cache_deadline_invalid = false;
+        if (findHeaderValue(headers, "x-cache-deadline-ms")) |v| {
+            const duration = parsePositiveDecimal(v) orelse {
+                c.cache_deadline_invalid = true;
+                return;
+            };
+            c.cache_deadline_ms = absoluteDeadline(head_read_ms, duration);
+        }
+    }
+
+    /// The monotonic millisecond a `duration_ms` budget ends at, counted from when the request head was read.
+    pub fn absoluteDeadline(head_read_ms: i64, duration_ms: u64) u64 {
+        const now: u64 = @intCast(@max(head_read_ms, 0));
+        return std.math.add(u64, now, duration_ms) catch std.math.maxInt(u64);
+    }
+
+    /// The tag a session's entries carry: a hash of `X-Session-Key`, never 0 (0 means untagged).
+    pub fn sessionTag(key: []const u8) u64 {
+        if (key.len == 0) return 0;
+        const h = std.hash.Wyhash.hash(0x7365_7373_696f_6e31, key);
+        return if (h == 0) 1 else h;
+    }
+
+    pub fn parsePositiveDecimal(value: []const u8) ?u64 {
+        if (value.len == 0) return null;
+        for (value) |byte| if (byte < '0' or byte > '9') return null;
+        const parsed = std.fmt.parseInt(u64, value, 10) catch return null;
+        return if (parsed > 0) parsed else null;
     }
 
     pub fn clearAblation(c: *Conn) void {
@@ -430,6 +471,52 @@ test "Conn names the client from each request's User-Agent and keeps no header t
     try std.testing.expectEqual(instr.Client.opencode, conn.client);
     conn.noteRequestHeaders("POST /v1/messages HTTP/1.1\r\nHost: x\r\n\r\n");
     try std.testing.expectEqual(instr.Client.other, conn.client);
+}
+
+test "Conn clears X-Cache-Deadline-Ms when the next request omits it" {
+    const peer: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 10, 0, 0, 9 }, .port = 4242 } };
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = -1, .address = peer } }, std.Io.Threaded.global_single_threaded.io());
+
+    conn.noteRequestHeadersAt("POST /v1/cache/import HTTP/1.1\r\nX-Cache-Deadline-Ms: 5000\r\n\r\n", 1000);
+    try testing.expectEqual(@as(?u64, 6000), conn.cache_deadline_ms);
+    try testing.expect(!conn.cache_deadline_invalid);
+
+    conn.noteRequestHeadersAt("POST /v1/cache/import HTTP/1.1\r\nHost: x\r\n\r\n", 1001);
+    try testing.expectEqual(@as(?u64, null), conn.cache_deadline_ms);
+    try testing.expect(!conn.cache_deadline_invalid);
+}
+
+test "Conn accepts only positive decimal X-Cache-Deadline-Ms values" {
+    const peer: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 10, 0, 0, 9 }, .port = 4242 } };
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = -1, .address = peer } }, std.Io.Threaded.global_single_threaded.io());
+
+    for ([_][]const u8{ "abc", "0", "-5", "18446744073709551616" }) |value| {
+        var headers: [128]u8 = undefined;
+        conn.noteRequestHeaders(try std.fmt.bufPrint(&headers, "X-Cache-Deadline-Ms: {s}\r\n\r\n", .{value}));
+        try testing.expect(conn.cache_deadline_invalid);
+        try testing.expectEqual(@as(?u64, null), conn.cache_deadline_ms);
+    }
+}
+
+test "Conn tags a request with its X-Session-Key and clears it when the next request has none" {
+    const peer: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 10, 0, 0, 9 }, .port = 4242 } };
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = -1, .address = peer } }, std.Io.Threaded.global_single_threaded.io());
+    try testing.expectEqual(@as(u64, 0), conn.session_key);
+
+    conn.noteRequestHeaders("POST /v1/chat/completions HTTP/1.1\r\nX-Session-Key: abc123\r\n\r\n");
+    try testing.expectEqual(Conn.sessionTag("abc123"), conn.session_key);
+    try testing.expect(conn.session_key != 0);
+    try testing.expect(Conn.sessionTag("abc123") != Conn.sessionTag("abc124"));
+
+    conn.noteRequestHeaders("POST /v1/chat/completions HTTP/1.1\r\nX-Session-Key: abc123\r\nX-Cache-Deadline-Ms: nope\r\n\r\n");
+    try testing.expectEqual(Conn.sessionTag("abc123"), conn.session_key);
+
+    conn.noteRequestHeaders("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n\r\n");
+    try testing.expectEqual(@as(u64, 0), conn.session_key);
+    try testing.expectEqual(@as(u64, 0), Conn.sessionTag(""));
 }
 
 test "Conn: X-MLX-Priority: high from this machine marks its own request only" {
