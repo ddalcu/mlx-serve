@@ -3051,6 +3051,7 @@ test "plugin driver: a native round that reports a position other than its start
     Fake.extra = 0;
     _ = try nativeRound(&x, &ctx, 5, .{ .cap = 4 });
     try t.expectEqual(@as(usize, 14), kv.step);
+}
 
 test "plugin driver: dist pipeline runs Stage 1 -> hop -> Stage 3 with clean ownership and error paths" {
     const t = std.testing;
