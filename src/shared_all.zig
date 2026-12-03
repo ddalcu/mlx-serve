@@ -49,6 +49,7 @@ comptime {
     _ = @import("engines/mlx/cluster/distributed.zig").cluster_shared;
     _ = @import("engines/mlx/diag/profile.zig").profileState_shared;
     _ = @import("engines/mlx/ssm/group.zig").ssmGroup_shared;
+    _ = @import("mlx/ffi.zig").wired_limit_shared;
     _ = @import("mlx/ffi.zig").latch_shared;
     _ = @import("mlx/ffi.zig").fault_chunk;
     _ = @import("mlx/ffi.zig").fault_step;

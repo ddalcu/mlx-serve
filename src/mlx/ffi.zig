@@ -991,14 +991,15 @@ pub fn wiredFitTarget(active_bytes: usize, slack_bytes: usize, max_rec: usize) ?
     return @min(target, cap);
 }
 
-/// Upper bound on Metal wired residency: the smaller of the effective device working set
-/// (`device_working_set`, honoring `--gpu-ceiling-gib`, `--memory-preset`, and
-/// `MLX_SERVE_GPU_CEILING_MB`) and `active_bytes + load_room_bytes` (`system.tryGetLoadRoomBytes`,
-/// which already withholds `system.osReserveBytes`). `null` load room (failed OS query) falls
-/// back to `device_working_set`; `0` working set returns `null`.
-pub fn wiredCap(device_working_set: u64, active_bytes: u64, load_room_bytes: ?u64) ?usize {
+/// Upper bound on Metal wired residency: the smaller of `device_working_set` and
+/// `@min(prev_wired_limit, active_bytes) + load_room_bytes`. Unwired MLX buffers sit in
+/// anonymous pages already counted in `load_room_bytes`, so only bytes that could already be
+/// wired under `prev_wired_limit` are added back. `null` load room falls back to
+/// `device_working_set`; `0` working set returns `null`.
+pub fn wiredCap(device_working_set: u64, active_bytes: u64, prev_wired_limit: u64, load_room_bytes: ?u64) ?usize {
     if (device_working_set == 0) return null;
-    const cap = if (load_room_bytes) |room| @min(device_working_set, active_bytes +| room) else device_working_set;
+    const already_wired = @min(prev_wired_limit, active_bytes);
+    const cap = if (load_room_bytes) |room| @min(device_working_set, already_wired +| room) else device_working_set;
     return @intCast(@min(cap, std.math.maxInt(usize)));
 }
 
@@ -1040,33 +1041,47 @@ fn defaultDeviceInfoSize(key: [*:0]const u8) usize {
 /// Headroom the wired fit leaves above active memory for scratch.
 const WIRED_SLACK_BYTES: usize = 64 << 20;
 
+/// Last wired limit accepted by `mlx_set_wired_limit` (MLX starts at 0 and has no getter).
+pub const wired_limit_shared = @import("../sdk/util/shared.zig").Shared(
+    std.atomic.Value(usize),
+    "mlx_wired_limit",
+    std.atomic.Value(usize).init(0),
+);
+
+fn setWiredLimit(limit: usize) usize {
+    var prev: usize = 0;
+    if (mlx_set_wired_limit(&prev, limit) == 0) {
+        wired_limit_shared.get().store(limit, .release);
+    }
+    return prev;
+}
+
 fn wiredLimitCap(active: usize) ?usize {
     const max_rec = maxRecommendedWorkingSet();
     if (max_rec == 0) return null;
     // Clamp against the hardware's `max_rec` (never a test's `device_working_set`) so
     // `mlx_set_wired_limit` cannot exceed the device's recommended working set.
     const device_ws = system.workingSetFor(system.memoryOverrides().static_ceiling, max_rec);
-    return wiredCap(device_ws, @as(u64, active), system.tryGetLoadRoomBytes());
+    const prev_wired = wired_limit_shared.get().load(.acquire);
+    return wiredCap(device_ws, @as(u64, active), @as(u64, prev_wired), system.tryGetLoadRoomBytes());
 }
 
-/// Apply the wired-residency policy, clamping `.max` and `.fit` targets to the smaller of the
-/// effective GPU working set and `active + system.tryGetLoadRoomBytes()`. Call on the inference
-/// thread AFTER a model load or unload completes (and mid-load from `wireLoaded` / offline) so
-/// residency tracks the live set without starving the OS reserve. The caller logs the result.
+/// Apply the wired-residency policy, clamping `.max` and `.fit` targets to `wiredCap`.
+/// Call on the inference thread after a model load or unload completes (and mid-load from
+/// `wireLoaded` / offline) so residency tracks the live set without starving the OS reserve.
 pub fn applyWiredPolicy() WiredPolicyResult {
     const mode = WiredMode.fromEnv(env.span(.MLX_SERVE_WIRED));
     if (noGpuBackend()) return .{ .mode = mode, .target = null };
-    var prev: usize = 0;
     switch (mode) {
         .off => {
-            _ = mlx_set_wired_limit(&prev, 0);
+            _ = setWiredLimit(0);
             return .{ .mode = mode, .target = 0 };
         },
         .max => {
             var active: usize = 0;
             _ = mlx_get_active_memory(&active);
             const target = wiredLimitCap(active) orelse return .{ .mode = mode, .target = null };
-            _ = mlx_set_wired_limit(&prev, target);
+            _ = setWiredLimit(target);
             return .{ .mode = mode, .target = target };
         },
         .fit => {
@@ -1080,36 +1095,36 @@ pub fn applyWiredPolicy() WiredPolicyResult {
                 return .{ .mode = mode, .target = null };
             // Shrink-then-grow forces ResidencySet::resize to re-walk, pulling
             // buffers allocated since the last apply out of the unwired set.
-            _ = mlx_set_wired_limit(&prev, 0);
-            _ = mlx_set_wired_limit(&prev, target);
+            _ = setWiredLimit(0);
+            _ = setWiredLimit(target);
             return .{ .mode = mode, .target = target };
         },
     }
 }
 
-test "wiredCap clamps wired residency to active plus load room and the effective GPU ceiling" {
-    // Bar: Metal's working set never overrides live load room or an explicit GPU ceiling; 0 load room pins at active bytes, and only a failed OS query (null) falls back.
+test "wiredCap clamps wired residency to already-wired bytes plus load room and the effective GPU ceiling" {
+    // Bar: unwired active bytes are never double-counted with load room, already-wired bytes are credited up to the prior limit, and only a failed OS query (null) falls back.
     const GiB: u64 = 1 << 30;
-    try std.testing.expectEqual(@as(?usize, @intCast(206 * GiB)), wiredCap(240 * GiB, 196 * GiB, 10 * GiB));
-    try std.testing.expectEqual(@as(?usize, @intCast(232 * GiB)), wiredCap(240 * GiB, 100 * GiB, 132 * GiB));
+    try std.testing.expectEqual(@as(?usize, @intCast(200 * GiB)), wiredCap(240 * GiB, 180 * GiB, 0, 200 * GiB));
+    try std.testing.expectEqual(@as(?usize, 0), wiredCap(240 * GiB, 196 * GiB, 0, 0));
+    try std.testing.expectEqual(@as(?usize, @intCast(206 * GiB)), wiredCap(240 * GiB, 196 * GiB, 206 * GiB, 10 * GiB));
+    try std.testing.expectEqual(@as(?usize, @intCast(160 * GiB)), wiredCap(240 * GiB, 196 * GiB, 150 * GiB, 10 * GiB));
+    try std.testing.expectEqual(@as(?usize, @intCast(232 * GiB)), wiredCap(240 * GiB, 100 * GiB, 200 * GiB, 132 * GiB));
     const ceil_190: u64 = 190_000 << 20;
-    try std.testing.expectEqual(@as(?usize, @intCast(ceil_190)), wiredCap(ceil_190, 100 * GiB, 132 * GiB));
-    try std.testing.expectEqual(@as(?usize, @intCast(8 * GiB)), wiredCap(11 * GiB, 6 * GiB, 2 * GiB));
-    try std.testing.expectEqual(@as(?usize, @intCast(196 * GiB)), wiredCap(240 * GiB, 196 * GiB, 0));
-    try std.testing.expectEqual(@as(?usize, @intCast(240 * GiB)), wiredCap(240 * GiB, 100 * GiB, null));
-    try std.testing.expectEqual(@as(?usize, null), wiredCap(0, 100 * GiB, 10 * GiB));
+    try std.testing.expectEqual(@as(?usize, @intCast(ceil_190)), wiredCap(ceil_190, 100 * GiB, 200 * GiB, 132 * GiB));
+    try std.testing.expectEqual(@as(?usize, @intCast(8 * GiB)), wiredCap(11 * GiB, 6 * GiB, 8 * GiB, 2 * GiB));
+    try std.testing.expectEqual(@as(?usize, @intCast(196 * GiB)), wiredCap(240 * GiB, 196 * GiB, 206 * GiB, 0));
+    try std.testing.expectEqual(@as(?usize, @intCast(240 * GiB)), wiredCap(240 * GiB, 100 * GiB, 0, null));
+    try std.testing.expectEqual(@as(?usize, null), wiredCap(0, 100 * GiB, 0, 10 * GiB));
 }
 
 test "applyWiredPolicy reads load room, honors os-reserve and gpu-ceiling overrides, and ignores file cache" {
-    // Bar: applyWiredPolicy stays invariant across file-cache swings and honors both --os-reserve-gib and static GPU ceilings.
+    // Bar: applyWiredPolicy excludes unwired allocations on first apply, credits already-wired bytes on re-apply, stays invariant across file-cache swings, and honors overrides.
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
     if (noGpuBackend() or virtualGpu()) return error.SkipZigTest;
     const GiB: u64 = 1 << 30;
     const page: u64 = 16384;
     const max_rec = maxRecommendedWorkingSet();
-    var active: usize = 0;
-    _ = mlx_get_active_memory(&active);
-    if (max_rec <= @as(usize, @intCast(@min(@as(u64, active) +| 2 * GiB, std.math.maxInt(usize))))) return error.SkipZigTest;
 
     const saved_env = env.override(.MLX_SERVE_WIRED, "max");
     defer saved_env.restore();
@@ -1123,12 +1138,17 @@ test "applyWiredPolicy reads load room, honors os-reserve and gpu-ceiling overri
         system.reading_override = null;
         lag_st.lag = saved_lag;
     }
-    var saved_limit: usize = 0;
-    _ = mlx_set_wired_limit(&saved_limit, 0);
-    defer {
-        var tmp: usize = 0;
-        _ = mlx_set_wired_limit(&tmp, saved_limit);
-    }
+    const saved_limit = setWiredLimit(0);
+    defer _ = setWiredLimit(saved_limit);
+
+    var probe = mlx_array_new();
+    defer _ = mlx_array_free(probe);
+    try check(mlx_arange(&probe, 0, 4 << 20, 1, .float32, gpuStream()));
+    try check(mlx_array_eval(probe));
+    var active: usize = 0;
+    _ = mlx_get_active_memory(&active);
+    try std.testing.expect(active >= (16 << 20));
+    if (max_rec <= @as(usize, @intCast(@min(@as(u64, active) +| 2 * GiB, std.math.maxInt(usize))))) return error.SkipZigTest;
 
     system.memoryOverrides().static_ceiling = null;
     system.osReserveOverride().* = null;
@@ -1136,21 +1156,31 @@ test "applyWiredPolicy reads load room, honors os-reserve and gpu-ceiling overri
 
     system.reading_override = system.plantVm(128 * GiB, page, .{ .wired = 117 * GiB, .anonymous = 2 * GiB, .compressor = 1 * GiB, .purgeable = 0, .file = 1 * GiB });
     const low_file = applyWiredPolicy();
+    try std.testing.expectEqual(@as(?usize, @intCast(2 * GiB)), low_file.target);
+    try std.testing.expect(low_file.target.? < max_rec);
+
+    const reapplied = applyWiredPolicy();
+    const expected_reapplied: usize = @intCast(@min(@as(u64, low_file.target.?), @as(u64, active)) + 2 * GiB);
+    try std.testing.expectEqual(@as(?usize, expected_reapplied), reapplied.target);
+    try std.testing.expect(reapplied.target.? > low_file.target.?);
+
+    _ = setWiredLimit(0);
     system.reading_override = system.plantVm(128 * GiB, page, .{ .wired = 117 * GiB, .anonymous = 2 * GiB, .compressor = 1 * GiB, .purgeable = 0, .file = 7 * GiB });
     const high_file = applyWiredPolicy();
     try std.testing.expectEqual(low_file.target, high_file.target);
-    try std.testing.expect(low_file.target.? < max_rec);
 
+    _ = setWiredLimit(0);
     system.reading_override = system.plantVm(128 * GiB, page, .{ .wired = 121 * GiB, .anonymous = 1 * GiB, .compressor = 1 * GiB, .purgeable = 0, .file = 1 * GiB });
     const tight = applyWiredPolicy();
     try std.testing.expect(tight.target.? < low_file.target.?);
 
+    _ = setWiredLimit(0);
     system.reading_override = system.plantVm(128 * GiB, page, .{ .wired = 117 * GiB, .anonymous = 2 * GiB, .compressor = 1 * GiB, .purgeable = 0, .file = 1 * GiB });
     system.osReserveOverride().* = 1 * GiB;
     const smaller_reserve = applyWiredPolicy();
     try std.testing.expect(smaller_reserve.target.? > low_file.target.?);
 
-    const ceil: u64 = @as(u64, active) + (512 << 20);
+    const ceil: u64 = 512 << 20;
     system.memoryOverrides().static_ceiling = ceil;
     const capped = applyWiredPolicy();
     try std.testing.expectEqual(@as(?usize, @intCast(ceil)), capped.target);
