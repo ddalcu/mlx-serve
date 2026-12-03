@@ -2556,7 +2556,7 @@ const RelSplitNax = struct {
     pub fn prepare(self: *Self, shape: Shape, fill: spec.Fill, seed: u64) !bool {
         if (self.geometry(shape) == null) return false;
         // The wrapper reads on the tensor unit where there is one, so the lanes kernel is proven only off it.
-        if (@import("../../mlx/device.zig").naxAvailable() == self.lanes) return error.NaxOnly;
+        if (@import("../../mlx/device.zig").naxAvailable() == self.lanes) return if (self.lanes) error.OffNaxKernel else error.NaxOnly;
         self.shape = shape;
         _ = self.arena.reset(.retain_capacity);
         const a = self.arena.allocator();

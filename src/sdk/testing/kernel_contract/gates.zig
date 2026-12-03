@@ -7,10 +7,18 @@ const metal = @import("metal.zig");
 const device = @import("../../../mlx/device.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 
-/// The kernel cannot run on this GPU as declared: it needs NAX, or the GPU caps its compiled pipeline below the
-/// launch's threadgroup (M1/M2), where the engine's wrapper declines it too.
+/// The kernel cannot run on this GPU as declared: it needs NAX, it is the off-NAX twin of a tensor-unit kernel (the
+/// wrapper takes the twin on NAX), or the GPU caps its compiled pipeline below the launch's threadgroup (M1/M2), where
+/// the engine's wrapper declines it too.
 fn notOnThisGpu(err: anyerror) bool {
-    return err == error.NaxOnly or err == error.ThreadgroupCap or mlx.takeErrorIf("maximum allowed threads per threadgroup");
+    return err == error.NaxOnly or err == error.OffNaxKernel or err == error.ThreadgroupCap or mlx.takeErrorIf("maximum allowed threads per threadgroup");
+}
+
+/// A skip's reason, by the error `notOnThisGpu` took.
+fn skipReason(err: anyerror) []const u8 {
+    if (err == error.NaxOnly) return "needs NAX (the M5 tensor units)";
+    if (err == error.OffNaxKernel) return "an off-NAX kernel (M1-M4), proven there; NAX serves its tensor-unit twin";
+    return "the GPU caps its threadgroup below the launch's";
 }
 
 pub const Gate = c.Gate;
@@ -369,9 +377,9 @@ pub fn runAll(a: std.mem.Allocator, kernels: []const Kernel, seed: u64, t: *Tall
             continue;
         }
         var bad = false;
-        const skip = for ([_]Gate{ .nonfinite, .repeat, .shapes, .sums }) |g| {
+        const skip: ?anyerror = for ([_]Gate{ .nonfinite, .repeat, .shapes, .sums }) |g| {
             const v = one(a, g, k, s) catch |err| blk: {
-                if (notOnThisGpu(err)) break true;
+                if (notOnThisGpu(err)) break err;
                 if (!quiet) std.debug.print("FAIL {t} {s}: {t}\n", .{ g, k.spec.name, err });
                 break :blk .fail;
             };
@@ -388,10 +396,10 @@ pub fn runAll(a: std.mem.Allocator, kernels: []const Kernel, seed: u64, t: *Tall
                 bad = true;
                 if (!quiet) std.debug.print("FAIL {t} {s}: passes now; drop its known finding\n", .{ g, k.spec.name });
             } else if (v == .fail) bad = true;
-        } else false;
-        if (skip) {
+        } else null;
+        if (skip) |err| {
             t.skipped += 1;
-            if (!quiet) std.debug.print("SKIP {s}: not runnable on this GPU (NAX or threadgroup cap)\n", .{k.spec.name});
+            if (!quiet) std.debug.print("SKIP {s}: {s}\n", .{ k.spec.name, skipReason(err) });
             continue;
         }
         t.kernels += 1;
