@@ -612,8 +612,6 @@ pub const Forward = extern struct {
     /// A prompt chunk's M-RoPE angles, cos and sin stacked `[2, 1, 1, rows, rope_dims]` (built from `Parsed.mrope`);
     /// null = 1-D positions, which then carry the slot's M-RoPE delta.
     mrope: Array = .{},
-    /// A prompt chunk's RAW 3-D positions `[3, rows]` int32 (Hy4 ropes per layer kind from these); null = none.
-    mrope_positions: Array = .{},
     /// How the forward reads and writes `caches`; null = a forward that keeps no state (an encoder).
     cache_ops: ?*const CacheOps = null,
     /// The token ids as a device array `[slots, rows]` (a still-lazy sampled token); when set, `tokens` is empty.
@@ -702,6 +700,9 @@ pub const Forward = extern struct {
     /// others'. 0 = the base model as loaded (`--lora` folded at load, or no adapter). Read it only when `size`
     /// reaches it.
     adapter_id: u64 = 0,
+    /// A prompt chunk's RAW 3-D positions `[3, rows]` int32 (Hy4 ropes per layer kind from these); null = none.
+    /// Read it only when `size` reaches it.
+    mrope_positions: Array = .{},
 };
 
 /// Directional ablation (Arditi et al. 2024): slot i's forward removes `strengths[i]` times the component along its
