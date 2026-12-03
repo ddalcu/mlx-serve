@@ -7,6 +7,7 @@ comptime {
     _ = @import("sdk/weights/streamed/expert.zig").expertState_shared;
     _ = @import("host/plugins/loader.zig").process;
     _ = @import("sdk/quant/outside.zig").tables;
+    _ = @import("sdk/accel/outside.zig").tables;
     _ = @import("plugins/deepseek_v41/decode/engram_decode.zig").shared_state;
     _ = @import("plugins/deepseek_v41/prompt/engram_direct.zig").shared_state;
     _ = @import("plugins/deepseek_v41/prompt/flash_attn.zig").shared_state;

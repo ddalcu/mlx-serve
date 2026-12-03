@@ -26,6 +26,7 @@ pub fn Manifest(comptime M: type, comptime mlx_pin: []const u8) type {
                 .media => .media,
                 .quant => .quant,
                 .engine => .engine,
+                .accel => .accel,
             },
             .mlx = Str.of(if (M.plugin.kind == .engine) dylib_abi.engine_pin else mlx_pin),
             .table = &M.table,

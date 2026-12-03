@@ -10,6 +10,7 @@ pub const abi = struct {
     pub const host = @import("abi/host.zig");
     pub const dylib = @import("abi/dylib.zig");
     pub const engine = @import("abi/engine.zig");
+    pub const accel = @import("abi/accel.zig");
 };
 
 /// `sdk.Plugin`, `claimsByType`, `fixture`, `tensors`, `byte_tokenizer`, as built-in plugins see them.

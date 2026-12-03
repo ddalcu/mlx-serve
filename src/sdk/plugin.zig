@@ -7,14 +7,15 @@ const model_abi = @import("../abi/plugin.zig");
 const media_abi = @import("../abi/media.zig");
 const quant_abi = @import("../abi/quant.zig");
 const engine_abi = @import("../abi/engine.zig");
+const accel_abi = @import("../abi/accel.zig");
 const dylib_abi = @import("../abi/dylib.zig");
 
 const Str = common.Str;
 const Claim = common.Claim;
 const PackDir = common.PackDir;
 
-/// `engine`: an outside plugin only (the kit's `_example_engine`), never in the registry.
-pub const Kind = enum { model, media, quant, engine };
+/// `engine` and `accel`: outside plugins only, never in the registry.
+pub const Kind = enum { model, media, quant, engine, accel };
 
 /// The declaration in a plugin's `plugin.zig` (`pub const plugin = sdk.Plugin{ ... }`). Beside it the root declares
 /// `table` (the kind's table), `config` (its MLX-free `config.zig`, whose `claims` and, for a model, `parse` the
@@ -42,6 +43,7 @@ pub fn Table(comptime kind: Kind) type {
         .media => media_abi.MediaTable,
         .quant => quant_abi.QuantTable,
         .engine => engine_abi.Engine,
+        .accel => accel_abi.AccelTable,
     };
 }
 
@@ -51,6 +53,7 @@ fn tableVersion(comptime kind: Kind) u32 {
         .media => media_abi.version,
         .quant => quant_abi.version,
         .engine => engine_abi.version,
+        .accel => accel_abi.version,
     };
 }
 
@@ -131,6 +134,7 @@ pub const Entry = struct {
     model: ?*const model_abi.ModelTable = null,
     media: ?*const media_abi.MediaTable = null,
     quant: ?*const quant_abi.QuantTable = null,
+    accel: ?*const accel_abi.AccelTable = null,
 };
 
 /// The registry's entries for `mods` (plugin roots), checked against their folder `names`.
@@ -143,7 +147,7 @@ pub fn entries(comptime mods: []const type, comptime names: []const []const u8) 
             .model => out[i].model = &M.table,
             .media => out[i].media = &M.table,
             .quant => out[i].quant = &M.table,
-            .engine => @compileError("plugin " ++ name ++ ": an engine is an outside plugin, never registered"),
+            .engine, .accel => @compileError("plugin " ++ name ++ ": an engine or accelerator is an outside plugin, never registered"),
         }
     }
     return out;
@@ -160,7 +164,7 @@ pub fn externEntries(comptime metas: []const Plugin) [metas.len]Entry {
             .model => out[i].model = @extern(*const model_abi.ModelTable, .{ .name = sym }),
             .media => out[i].media = @extern(*const media_abi.MediaTable, .{ .name = sym }),
             .quant => out[i].quant = @extern(*const quant_abi.QuantTable, .{ .name = sym }),
-            .engine => @compileError("plugin " ++ p.name ++ ": an engine is an outside plugin, never registered"),
+            .engine, .accel => @compileError("plugin " ++ p.name ++ ": an engine or accelerator is an outside plugin, never registered"),
         }
     }
     return out;

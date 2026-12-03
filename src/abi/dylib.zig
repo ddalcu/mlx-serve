@@ -7,6 +7,7 @@ const model_abi = @import("plugin.zig");
 const media_abi = @import("media.zig");
 const quant_abi = @import("quant.zig");
 const engine_abi = @import("engine.zig");
+const accel_abi = @import("accel.zig");
 
 pub const Span = common.Span;
 pub const Str = common.Str;
@@ -19,8 +20,9 @@ pub const version: u32 = 2;
 pub const symbol = "mlx_serve_plugin";
 
 /// `engine`: a whole engine of its own (`abi/engine.zig`), its own runtime on its own thread, for the models it names.
+/// `accel`: a model's inexact paths at the sites the model names (`abi/accel.zig`), beside the model that serves it.
 /// Open: a kind a later kit adds is refused by name (`negotiate`), never switched on.
-pub const Kind = enum(u8) { model, media, quant, engine, _ };
+pub const Kind = enum(u8) { model, media, quant, engine, accel, _ };
 
 /// An engine manifest's `mlx`: equal to no MLX build, so a host older than engine plugins (which checks every pin)
 /// refuses one by name instead of switching on a kind it has no arm for.
@@ -46,7 +48,7 @@ pub const Manifest = extern struct {
     /// The MLX build the plugin was compiled against (the kit's `mlx.version`): one MLX per process. An engine never
     /// calls MLX: its pin is not read.
     mlx: Str,
-    /// The kind's table (`ModelTable`, `MediaTable`, `QuantTable` or `Engine`), `size` and `version` first.
+    /// The kind's table (`ModelTable`, `MediaTable`, `QuantTable`, `Engine` or `AccelTable`), `size` and `version` first.
     table: *const anyopaque,
     /// The `model_type`s it declares (`sdk.Plugin.claims`), for the conformance suite.
     claims: Span(Str) = .{},
@@ -179,6 +181,10 @@ pub fn negotiate(m: *const Manifest, host_mlx: []const u8) Verdict {
         .quant => {
             if (head.version != quant_abi.version) return Verdict.refuse(.unsupported, "quant table version is not this host's");
             if (head.size < quant_abi.QuantTable.min_size) return Verdict.refuse(.unsupported, "quant table is older than this host's");
+        },
+        .accel => {
+            if (head.version != accel_abi.version) return Verdict.refuse(.unsupported, "accelerator table version is not this host's");
+            if (head.size < accel_abi.AccelTable.min_size) return Verdict.refuse(.unsupported, "accelerator table is older than this host's");
         },
         .engine => {
             if (head.version != engine_abi.version) return Verdict.refuse(.unsupported, "engine table version is not this host's");

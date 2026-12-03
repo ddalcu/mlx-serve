@@ -158,12 +158,14 @@ pub const Plugin = struct {
             .media => .media,
             .quant => .quant,
             .engine => .engine,
+            .accel => .accel,
             _ => unreachable, // `negotiate` refused it
         } } };
         switch (m.kind) {
             .model => e.model = @ptrCast(@alignCast(m.table)),
             .media => e.media = @ptrCast(@alignCast(m.table)),
             .quant => e.quant = @ptrCast(@alignCast(m.table)),
+            .accel => e.accel = @ptrCast(@alignCast(m.table)),
             // It claims nothing by type: it serves the models it names (`engineFor`).
             .engine => {},
             _ => unreachable,
@@ -483,6 +485,7 @@ pub fn loadAtStartup(io: std.Io, a: Allocator, builtins: []const sdk_plugin.Entr
     };
     for (st.set.refused.items) |r| log.warn("[plugins] refused {s}: {s}\n", .{ r.path, r.why });
     for (st.set.entries.items) |e| if (e.quant) |q| @import("../../sdk/quant/outside.zig").register(q);
+    for (st.set.entries.items) |e| if (e.accel) |t| @import("../../sdk/accel/outside.zig").register(t);
     for (st.set.plugins.items) |p| {
         log.info("[plugins] loaded {s} ({t}, sha256 {s}) from {s}\n", .{ p.name(), p.manifest.kind, p.sha256[0..12], p.path });
         if (p.manifest.kind == .engine) for (p.manifest.declaredModels()) |m| if (engineFor(m.slice()) == null)

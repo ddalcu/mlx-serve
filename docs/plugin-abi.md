@@ -1404,6 +1404,228 @@ A streamed bank of routed experts, as the trunk's MoE reads one whose math it do
 | `verify_rows` | `bool` | `false` | Spec-verify rows: the decode chain at any width. |
 | `limit_out` | `f32` | `0` | > 0: the SwiGLU clamped AFTER the SiLU, min(silu(g), L) * clamp(u, -L, L) (Ling-3.1's; `limit` is then 0). Appended: read only by a table that declares it (`QuantTable.clampsOut`). |
 
+## `accel.zig`
+
+The accelerator plugin table (`AccelTable`): an outside plugin that serves a model's inexact paths (lossy, or the same math in another order) at the sites the model names, beside the model a built-in plugin serves. The model stays exact: it calls the accelerator only at its sites, and a site the table leaves null, or a call the table declines (`unsupported`), runs the model's own exact code. A model has at most one accelerator: the table claims by `model_type`, and two equal claims serve neither (the host logs both names).  A load runs `open` (before the model's weights: `dense` may answer while they load), then `attach` (the weights loaded: `LoadCtx.lend` lends them), then any number of site calls on the GPU thread, then `close`. The numbering of layers, slots and sites is the model's own (`docs/plugin-accel.md` lists inkling2's).
+
+| Name | Value | |
+|---|---|---|
+| `Span` | `common.Span` |  |
+| `Str` | `common.Str` |  |
+| `Verdict` | `common.Verdict` |  |
+| `Array` | `common.Array` |  |
+| `Stream` | `common.Stream` |  |
+| `Claim` | `common.Claim` |  |
+| `version` | `u32 = 1` |  |
+
+### `Shape` (extern struct)
+
+A weight the model can lend (`LoadCtx.lend`), in the model's numbering: `[n, k]`, or a routed bank of `experts` such (`experts` > 0).
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `layer` | `u32` | `0` |  |
+| `slot` | `u32` | `0` |  |
+| `n` | `u32` | `0` |  |
+| `k` | `u32` | `0` |  |
+| `experts` | `u32` | `0` |  |
+
+### `Geometry` (extern struct)
+
+Every weight the model can lend: the bill and the load read the same list.
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `size` | `u32` | `@sizeOf(Geometry)` |  |
+| `shapes` | `Span(Shape)` | `.{}` |  |
+
+### `Mode` (enum(u8))
+
+How a lent (or returned) weight is stored: dense `w` `[n, k]`, or MLX's quantized layout of `mode` (`w`, `scales`, `biases`, `bits`, `group_size`, as `mlx_quantize` writes it).
+
+| Member | Value | |
+|---|---|---|
+| `dense` | |  |
+| `affine` | |  |
+| `mxfp4` | |  |
+| `nvfp4` | |  |
+| `mxfp8` | |  |
+| `_` | |  |
+
+### `Weight` (extern struct)
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `size` | `u32` | `@sizeOf(Weight)` |  |
+| `w` | `Array` | `.{}` |  |
+| `scales` | `Array` | `.{}` |  |
+| `biases` | `Array` | `.{}` |  |
+| `mode` | `Mode` | `.dense` |  |
+| `bits` | `u8` | `0` |  |
+| `group_size` | `u32` | `0` |  |
+
+### `LoadCtx` (extern struct)
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `size` | `u32` | `@sizeOf(LoadCtx)` |  |
+| `host` | `?*const Host` | `null` |  |
+| `stream` | `Stream` | `.{}` |  |
+| `model_dir` | `Str` | `.{}` |  |
+| `config_json` | `Str` | `.{}` |  |
+| `settings_json` | `Str` | `.{}` | The model's load settings (`"accel":false` when the host declined the accelerator's bill). |
+| `geometry` | `*const Geometry` |  |  |
+| `declined` | `bool` | `false` | The host's preflight declined the accelerator's bill (`bill`): the load builds nothing it bills, and serves only the sites that hold no memory. |
+| `lend` | `?*const fn (ctx: ?*anyopaque, layer: u32, slot: u32, out: *Weight) callconv(.c) Verdict` | `null` | From `attach` to the end of `attach`: the weight `(layer, slot)` of `geometry` as the model holds it, borrowed (the model owns it for the load's life). Null at `open`. |
+| `lend_ctx` | `?*anyopaque` | `null` |  |
+| `state` | `?*anyopaque` | `null` | The accelerator's per-load state: set by `open`, passed to every site, freed by `close`. |
+
+### `Schedules` (packed struct(u32))
+
+The model's order-class schedules the accelerator asks for (the same kernels, run in another grouping).
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `prompt_tail` | `bool` | `false` | inkling2: the prompt's last chunk and its final span as one forward (`Caps.folds_prompt_tail`), and the head over that forward's last row alone. |
+| `_` | `u31` | `0` |  |
+
+### `AttnRead` (extern struct)
+
+A prompt's attention read (inkling2: `kernels.relative`, bf16, head dim 128): `q` `[1, S, H, hd]`, `k` and `v` `[1, Hkv, keys, hd]`, `states` the rows' clipped relative states `[1, S, H, 16]`, `relp` the bias projection `[16, RP]` with `pad_before` zero columns before distance 0, `sinks` `[1, S, H]` f32. `out`: `[1, S, H, hd]`.
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `size` | `u32` | `@sizeOf(AttnRead)` |  |
+| `q` | `Array` | `.{}` |  |
+| `k` | `Array` | `.{}` |  |
+| `v` | `Array` | `.{}` |  |
+| `states` | `Array` | `.{}` |  |
+| `relp` | `Array` | `.{}` |  |
+| `sinks` | `Array` | `.{}` |  |
+| `heads` | `i32` | `0` |  |
+| `kv_heads` | `i32` | `0` |  |
+| `window` | `i32` | `0` | 0 on a global layer. |
+| `rows` | `i32` | `0` |  |
+| `keys` | `i32` | `0` |  |
+| `r` | `i32` | `0` | The relative bias's width (the projection's unpadded columns). |
+| `pad_before` | `i32` | `0` |  |
+| `scale` | `f32` | `0` |  |
+
+### `Gates` (extern struct)
+
+A looped layer's message gates over a prompt's rows (inkling2: `kernels.gateAt`): the streams `a` `[n, S, D]`, their messages `ms`, the gates' state `st` `[n, S, rank]`, the forget and message projections `[n, D, rank]`. `out`: `[n, S, D]` f32.
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `size` | `u32` | `@sizeOf(Gates)` |  |
+| `a` | `Array` | `.{}` |  |
+| `ms` | `Array` | `.{}` |  |
+| `st` | `Array` | `.{}` |  |
+| `forget` | `Array` | `.{}` |  |
+| `message` | `Array` | `.{}` |  |
+| `n` | `i32` | `0` |  |
+| `rows` | `i32` | `0` |  |
+
+### `Project` (extern struct)
+
+One input's projections of a prompt chunk: `x` `[..., K]` through slots `slots[0..n]` of `layer`; the call writes `outs[i]` `[..., N_i]` in x's dtype (new arrays). All or none: a declined call writes nothing.
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `size` | `u32` | `@sizeOf(Project)` |  |
+| `layer` | `u32` | `0` |  |
+| `n` | `u32` | `0` |  |
+| `slots` | `[4]u32` | `@splat(0)` |  |
+| `x` | `Array` | `.{}` |  |
+| `outs` | `[4]Array` | `@splat(.{})` |  |
+
+### `Experts` (extern struct)
+
+A prompt chunk's routed experts of `layer` (inkling2: `kernels.expertsWithConsts`): `x` `[S, D]` the MLP's input rows, `token` `[n]` the row of each sorted (row, pick) pair, `sel` `[n]` its expert, `caps` `[4]` f32 the SwiGLU's caps, `expert_scale` the gate_up bank's per-expert scale `[experts]` (an NVFP4 pack's; empty: none). `out`: the down projection of each pair `[n, 1, D]` in x's dtype, in the order of `sel`, before the pick sum.
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `size` | `u32` | `@sizeOf(Experts)` |  |
+| `layer` | `u32` | `0` |  |
+| `x` | `Array` | `.{}` |  |
+| `token` | `Array` | `.{}` |  |
+| `sel` | `Array` | `.{}` |  |
+| `caps` | `Array` | `.{}` |  |
+| `expert_scale` | `Array` | `.{}` |  |
+
+### `Dense` (extern struct)
+
+A dense tensor `w` `[n, k]` the model is loading as `name`; the accelerator may hand it back in another layout (`out`, owned by the model from then on).
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `size` | `u32` | `@sizeOf(Dense)` |  |
+| `name` | `Str` | `.{}` |  |
+| `w` | `Array` | `.{}` |  |
+
+### `Markov` (extern struct)
+
+One draft block of a bundled drafter's Markov chain (inkling2: `draft.Drafter`): `rnn` `[3R, 2R + 2H]` and `rnn_bias`, the fold `[R, V]` and `fold_bias` `[V]`, the chain's `state`, the previous token's row source `prev_rows`, its token `prev` `[1]`, the block rows `rows` `[1, steps, H]`, the newest mix `newest` `[1, 1, H]` and the rows' head logits `base` `[1, steps, V]` f32. `tokens` and `confidence` `[steps]`, new arrays.
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `size` | `u32` | `@sizeOf(Markov)` |  |
+| `rnn` | `Array` | `.{}` |  |
+| `rnn_bias` | `Array` | `.{}` |  |
+| `fold` | `Array` | `.{}` |  |
+| `fold_bias` | `Array` | `.{}` |  |
+| `state` | `Array` | `.{}` |  |
+| `prev_rows` | `Array` | `.{}` |  |
+| `prev` | `Array` | `.{}` |  |
+| `rows` | `Array` | `.{}` |  |
+| `newest` | `Array` | `.{}` |  |
+| `base` | `Array` | `.{}` |  |
+| `steps` | `i32` | `0` |  |
+| `vocab` | `i32` | `0` |  |
+| `rank` | `i32` | `0` |  |
+| `softcap` | `f32` | `0` |  |
+| `tokens` | `Array` | `.{}` |  |
+| `confidence` | `Array` | `.{}` |  |
+
+### `AccelTable` (extern struct)
+
+An accelerator plugin's table, exported as `exportName(name, version)`. `claims`, `schedules` and `bill` never reach MLX. Every site takes the load's `state` and the caller's stream; `unsupported` declines the call.
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `size` | `u32` | `@sizeOf(AccelTable)` |  |
+| `version` | `u32` | `version` |  |
+| `name` | `Str` |  |  |
+| `claims` | `*const fn (model_type: Str, config_json: Str) callconv(.c) Claim` |  | Claims the model of `model_type` (its whole config.json beside). |
+| `schedules` | `*const fn (config_json: Str) callconv(.c) Schedules` |  | The schedules it asks the model for, read at parse. |
+| `bill` | `*const fn (geo: *const Geometry, config_json: Str, settings_json: Str) callconv(.c) u64` |  | Resident bytes it builds beside the model at `geo`'s shapes under `settings_json`, each term an upper bound. |
+| `open` | `*const fn (ctx: *LoadCtx) callconv(.c) Verdict` |  |  |
+| `attach` | `*const fn (ctx: *LoadCtx) callconv(.c) Verdict` |  | The model's weights are loaded; `ctx.lend` lends them until it returns. |
+| `close` | `*const fn (ctx: *LoadCtx) callconv(.c) void` |  |  |
+| `attn_read` | `?*const fn (state: ?*anyopaque, a: *const AttnRead, s: Stream, out: *Array) callconv(.c) Verdict` | `null` |  |
+| `gates` | `?*const fn (state: ?*anyopaque, a: *const Gates, s: Stream, out: *Array) callconv(.c) Verdict` | `null` |  |
+| `project` | `?*const fn (state: ?*anyopaque, a: *Project, s: Stream) callconv(.c) Verdict` | `null` |  |
+| `experts` | `?*const fn (state: ?*anyopaque, a: *const Experts, s: Stream, out: *Array) callconv(.c) Verdict` | `null` |  |
+| `dense` | `?*const fn (state: ?*anyopaque, a: *const Dense, s: Stream, out: *Weight) callconv(.c) Verdict` | `null` |  |
+| `markov` | `?*const fn (state: ?*anyopaque, a: *Markov, s: Stream) callconv(.c) Verdict` | `null` |  |
+
+### `Site` (enum)
+
+The sites, as a model names them (`Site.of` reads whether a table serves one).
+
+| Member | Value | |
+|---|---|---|
+| `attn_read` | |  |
+| `gates` | |  |
+| `project` | |  |
+| `experts` | |  |
+| `dense` | |  |
+| `markov` | |  |
+
+### `serves(t: *const AccelTable, site: Site) bool`
+
+Whether `t` serves `site` (its pointer set).
+
 ## `host.zig`
 
 The `Host` table: everything process-wide a plugin reaches (the allocator, the log, the MLX error latch, the kernel cache, levers, metrics, the memory ceiling), `HostGpu`, the C API below MLX's kernel API, and `HostAne`, the Neural Engine. A plugin receives it at load (`LoadCtx.host`) and keeps the pointer in its own per-load state: sdk holds no copy. Extern layouts, the C calling convention, `size` first, grows at its end. Called only from the GPU thread, unless a member says otherwise.
@@ -2131,7 +2353,7 @@ An outside plugin's dylib: the one symbol it exports (`Manifest`, under `symbol`
 
 ### `Kind` (enum(u8))
 
-`engine`: a whole engine of its own (`abi/engine.zig`), its own runtime on its own thread, for the models it names. Open: a kind a later kit adds is refused by name (`negotiate`), never switched on.
+`engine`: a whole engine of its own (`abi/engine.zig`), its own runtime on its own thread, for the models it names. `accel`: a model's inexact paths at the sites the model names (`abi/accel.zig`), beside the model that serves it. Open: a kind a later kit adds is refused by name (`negotiate`), never switched on.
 
 | Member | Value | |
 |---|---|---|
@@ -2139,6 +2361,7 @@ An outside plugin's dylib: the one symbol it exports (`Manifest`, under `symbol`
 | `media` | |  |
 | `quant` | |  |
 | `engine` | |  |
+| `accel` | |  |
 | `_` | |  |
 
 ### `File` (extern struct)
@@ -2169,7 +2392,7 @@ The plugin's conformance fixture (`sdk.fixture.Fixture` across the boundary), in
 | `name` | `Str` |  |  |
 | `kind` | `Kind` |  |  |
 | `mlx` | `Str` |  | The MLX build the plugin was compiled against (the kit's `mlx.version`): one MLX per process. An engine never calls MLX: its pin is not read. |
-| `table` | `*const anyopaque` |  | The kind's table (`ModelTable`, `MediaTable`, `QuantTable` or `Engine`), `size` and `version` first. |
+| `table` | `*const anyopaque` |  | The kind's table (`ModelTable`, `MediaTable`, `QuantTable`, `Engine` or `AccelTable`), `size` and `version` first. |
 | `claims` | `Span(Str)` | `.{}` | The `model_type`s it declares (`sdk.Plugin.claims`), for the conformance suite. |
 | `fixture` | `*const fn (out: *Fixture) callconv(.c) Verdict` |  |  |
 | `fixture_free` | `*const fn (f: *Fixture) callconv(.c) void` |  |  |

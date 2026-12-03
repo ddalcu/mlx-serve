@@ -10,6 +10,7 @@ const model_abi = @import("../../abi/plugin.zig");
 const media_abi = @import("../../abi/media.zig");
 const quant_abi = @import("../../abi/quant.zig");
 const engine_abi = @import("../../abi/engine.zig");
+const accel_abi = @import("../../abi/accel.zig");
 const exactness = @import("../../abi/exactness_test.zig");
 const sdk_plugin = @import("../plugin.zig");
 const fixture = @import("fixture.zig");
@@ -72,6 +73,7 @@ pub const Subject = struct {
         media: *const media_abi.MediaTable,
         quant: *const quant_abi.QuantTable,
         engine: *const engine_abi.Engine,
+        accel: *const accel_abi.AccelTable,
     };
 };
 
@@ -102,6 +104,7 @@ pub fn expectSubject(io: std.Io, a: Allocator, s: Subject) !void {
         .media => |t| try expectMedia(io, a, s, t),
         .quant => |t| try expectQuant(s, t),
         .engine => |t| try expectEngine(io, a, s, t),
+        .accel => |t| try expectAccel(s, t),
     }
 }
 
@@ -697,6 +700,20 @@ fn expectQuant(s: Subject, t: *const quant_abi.QuantTable) !void {
     if (t.claims(.of(fx.block), .of(config)) == .no) return fail(name, "does not claim its own block", .of(fx.block));
     if (t.claims(.of("{}"), .of("{}")) != .no) return fail(name, "claims an empty block", .{});
     try expectOk(name, "validate of its own block", t.validate(.of(fx.block), .of(config), &dir));
+}
+
+// ── accel ──
+
+/// An accelerator claims its fixture's model and refuses an empty config, with MLX-free claims, schedules and bill.
+fn expectAccel(s: Subject, t: *const accel_abi.AccelTable) !void {
+    try expectHead(s, accel_abi.AccelTable, accel_abi.version, t);
+    const config = s.fixture.file("config.json") orelse "{}";
+    const model_type = if (s.claims.len > 0) s.claims[0] else "";
+    if (t.claims(.of(model_type), .of(config)) == .no) return fail(s.name, "does not claim its own fixture's model", .{});
+    if (t.claims(.of(""), .of("{}")) != .no) return fail(s.name, "claims an empty config", .{});
+    _ = t.schedules(.of(config));
+    const geo: accel_abi.Geometry = .{};
+    _ = t.bill(&geo, .of(config), .of("{}"));
 }
 
 // ── claims across plugins ──

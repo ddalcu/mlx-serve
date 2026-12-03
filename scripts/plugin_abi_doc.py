@@ -11,7 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "docs" / "plugin-abi.md"
 # Reading order: the tables a plugin exports first, the shared vocabulary they use last.
-FILES = ["plugin.zig", "media.zig", "quant.zig", "host.zig", "engine.zig", "common.zig", "dylib.zig"]
+FILES = ["plugin.zig", "media.zig", "quant.zig", "accel.zig", "host.zig", "engine.zig", "common.zig", "dylib.zig"]
 TYPE = re.compile(r"^pub const (\w+) = (extern struct|extern union|packed struct(?:\(\w+\))?|enum(?:\(\w+\))?|struct) \{")
 ALIAS = re.compile(r"^pub const (\w+)(?::\s*([^=]+))?\s*=\s*(.+);$")
 FIELD = re.compile(r"^(\w+):\s*(.+?)(?:\s*=\s*(.+?))?,\s*(?://\s*(.*))?$")
