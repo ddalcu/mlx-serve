@@ -51,6 +51,7 @@ const handleDetokenize = @import("../api/tokenize.zig").handleDetokenize;
 const handleChatCompletions = @import("../api/chat_completions.zig").handleChatCompletions;
 const handleCompletions = @import("../api/completions.zig").handleCompletions;
 const handleCacheImport = @import("../api/cache_transfer.zig").handleCacheImport;
+const handleCacheExportRoute = @import("../api/cache_transfer.zig").handleExportRoute;
 const cache_rdma = @import("../api/cache_rdma.zig");
 const sendResponse = @import("respond.zig").sendResponse;
 const sendResponseQuiet = @import("respond.zig").sendResponseQuiet;
@@ -120,6 +121,7 @@ const ROUTE_PATHS = [_][]const u8{
     "/v1/audio/sound-generations",
     "/v1/audio/speech",
     "/v1/audio/transcriptions",
+    "/v1/cache/export",
     "/v1/cache/import",
     "/v1/chat/completions",
     "/v1/completions",
@@ -209,10 +211,12 @@ fn sendKeyRefusal(stream: *Conn, method: []const u8, path: []const u8, raw_heade
 /// The login form's POST carries a key of at most 512 encoded bytes.
 const LOGIN_FORM_MAX_BYTES = 4096;
 
-fn isCacheTransferHead(path: []const u8, raw_headers: []const u8) bool {
-    if (isRoute(path, "/v1/cache/import") or cache_rdma.isRdmaPath(path)) return true;
-    const v = findHeaderValue(raw_headers, "x-cache-export") orelse return false;
-    return std.mem.eql(u8, v, "1");
+fn isCacheRoute(path: []const u8) bool {
+    return isRoute(path, "/v1/cache/export") or isRoute(path, "/v1/cache/import");
+}
+
+fn isCacheTransferPath(path: []const u8) bool {
+    return isCacheRoute(path) or cache_rdma.isRdmaPath(path);
 }
 
 /// The key gate on the head alone, so a client without the key gets no `100 Continue` and no
@@ -224,7 +228,7 @@ fn refusedBeforeBody(stream: *Conn, head: *const RequestHead) !bool {
     const method = it.next() orelse return false;
     const raw_path = it.next() orelse return false;
     const path = raw_path[0 .. std.mem.indexOfScalar(u8, raw_path, '?') orelse raw_path.len];
-    if (isCacheTransferHead(path, raw_headers)) return false;
+    if (isCacheTransferPath(path)) return false;
     if (!keyGateCovers(stream, method, path) or apiKeyAuthorized(raw_headers, raw_path)) return false;
     const content_type = findHeaderValue(raw_headers, "content-type") orelse "";
     if (std.mem.eql(u8, method, "POST") and isRoute(path, "/") and
@@ -280,19 +284,14 @@ pub fn handleConnection(
         try cache_rdma.handleRequest(allocator, stream, method, raw_path, path, request[0..header_end_pos], request_body);
         return;
     }
-    const cache_import = isRoute(path, "/v1/cache/import");
-    const cache_internal = stream.cache_export or cache_import;
+    const cache_internal = isCacheRoute(path);
     if (cache_internal) {
         const verdict = checkCacheTransferAuth(http_server.g_cache_transfer, stream.stream.socket.address, request[0..header_end_pos], raw_path);
         if (verdict != .allowed) {
-            try sendCacheTransferDenial(allocator, stream, verdict, cache_import);
+            try sendCacheTransferDenial(allocator, stream, verdict);
             return;
         }
-        if (stream.cache_export and !(std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/chat/completions"))) {
-            try sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "Cache export requires POST /v1/chat/completions", 404);
-            return;
-        }
-        if (cache_import and !std.mem.eql(u8, method, "POST")) {
+        if (!std.mem.eql(u8, method, "POST")) {
             try sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "Unknown endpoint", 404);
             return;
         }
@@ -551,7 +550,7 @@ pub fn handleConnection(
     }
     // Counted from here to the response's end: a burst's requests decide their spec mode before any reaches the
     // engine, so the engine's own count misses them (`request_options.requestHasCompany`).
-    const text_gen = isTextGenRoute(method, path) and !stream.cache_export;
+    const text_gen = isTextGenRoute(method, path);
     if (text_gen) _ = request_options.text_gen_live.fetchAdd(1, .monotonic);
     defer if (text_gen) {
         _ = request_options.text_gen_live.fetchSub(1, .monotonic);
@@ -574,7 +573,7 @@ pub fn handleConnection(
     // to earn its 400. The post-load `text_gen_reject` below stays the
     // authoritative crash barrier (this peek can't see `--model` primaries
     // with no arch hint until they're resident).
-    if (requested_model_id.len > 0 and (isTextGenRoute(method, path) or cache_import)) {
+    if (requested_model_id.len > 0 and (isTextGenRoute(method, path) or cache_internal)) {
         // Entry and snapshot under ONE hold — plain `peek` unlocks before it
         // returns. `arch_hint` outlives the unlock: entry-owned, freed in
         // `deinit`.
@@ -671,7 +670,13 @@ pub fn handleConnection(
         }
         const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
         const body = request[header_end + 4 .. total_read];
-        try handleChatCompletions(allocator, stream, body, lm);
+        try handleChatCompletions(allocator, stream, body, lm, false);
+    } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/cache/export")) {
+        if (text_gen_reject) |reason| {
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
+            return;
+        }
+        try handleCacheExportRoute(allocator, stream, request_body, lm, raw.header_read_ms);
     } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/cache/import")) {
         if (text_gen_reject) |reason| {
             try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
@@ -895,7 +900,7 @@ test "the index page documents every endpoint the server serves (drift guard)" {
     for (ROUTE_PATHS) |p| {
         // "/" is the page itself — trivially present and not worth documenting
         // as an endpoint row.
-        if (std.mem.eql(u8, p, "/") or std.mem.eql(u8, p, "/v1/cache/import")) continue;
+        if (std.mem.eql(u8, p, "/") or isCacheRoute(p)) continue;
         if (std.mem.indexOf(u8, page, p) == null) {
             std.debug.print("endpoint missing from the index page: {s}\n", .{p});
             return error.EndpointNotDocumented;
@@ -906,7 +911,7 @@ test "the index page documents every endpoint the server serves (drift guard)" {
 test "the mlx-serve agent skill documents every /v1 endpoint it does not deliberately leave out" {
     // The skill is what an agent reads before writing client code; an endpoint
     // missing there does not exist for it.
-    const left_out = [_][]const u8{ "/v1/cache/import", "/v1/completions", "/v1/models/rescan", "/v1/providers", "/v1/providers/reload", "/v1/responses/compact" };
+    const left_out = [_][]const u8{ "/v1/cache/export", "/v1/cache/import", "/v1/completions", "/v1/models/rescan", "/v1/providers", "/v1/providers/reload", "/v1/responses/compact" };
     const skills = @import("agent_skills");
     outer: for (ROUTE_PATHS) |p| {
         if (!std.mem.startsWith(u8, p, "/v1/")) continue;
@@ -1056,6 +1061,15 @@ test "cache transfer routes accept bodies above 512 MiB under the 4 GiB ceiling"
     try std.testing.expect(body_size <= maxRequestBytesFor("/v1/cache/import"));
     try std.testing.expectEqual(@as(usize, 512 * 1024 * 1024), maxRequestBytesFor("/v1/chat/completions"));
     try std.testing.expectEqual(@as(usize, 512 * 1024 * 1024), maxRequestBytesFor("/v1/images/generations"));
+}
+
+test "cache export takes a JSON request under the normal body cap, and every /v1/cache route skips the key gate" {
+    try std.testing.expectEqual(max_request_bytes, maxRequestBytesFor("/v1/cache/export"));
+    try std.testing.expectEqual(max_request_bytes, maxRequestBytesFor("/v1/cache/export?model=m"));
+    try std.testing.expect(isCacheTransferPath("/v1/cache/export"));
+    try std.testing.expect(isCacheTransferPath("/v1/cache/import"));
+    try std.testing.expect(isCacheTransferPath("/v1/cache/rdma/offer"));
+    try std.testing.expect(!isCacheTransferPath("/v1/chat/completions"));
 }
 
 test "cache import route allows bounded headers around a 4 GiB body" {

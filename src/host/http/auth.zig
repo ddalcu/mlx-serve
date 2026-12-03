@@ -54,7 +54,7 @@ pub fn sessionTagAllowed(conn: *const Conn) bool {
     };
 }
 
-/// Access policy for KV-cache transfer endpoints (`POST /v1/cache/import`, `X-Cache-Export: 1`).
+/// Access policy for KV-cache transfer endpoints (`POST /v1/cache/export`, `POST /v1/cache/import`, `/v1/cache/rdma/*`).
 pub const CacheTransferConfig = union(enum) {
     /// Default: cache transfer endpoints are disabled.
     disabled,
@@ -139,24 +139,17 @@ pub fn checkCacheTransferAuth(
     }
 }
 
-/// Sends the HTTP refusal for a non-`.allowed` `CacheTransferVerdict`.
-/// `is_dedicated_route` distinguishes dedicated cache-transfer routes (`/v1/cache/import`, which 404
-/// when disabled) from overloaded inference routes (`X-Cache-Export: 1` on `/v1/chat/completions`,
-/// which 403 when disabled).
+/// Sends the HTTP refusal for a non-`.allowed` `CacheTransferVerdict`. Every `/v1/cache/*` route is dedicated
+/// to transfer, so a disabled server answers `404` as for an endpoint it does not serve.
 pub fn sendCacheTransferDenial(
     allocator: std.mem.Allocator,
     stream: *Conn,
     verdict: CacheTransferVerdict,
-    is_dedicated_route: bool,
 ) !void {
     switch (verdict) {
         .allowed => {},
         .disabled => {
-            if (is_dedicated_route) {
-                try sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "Cache transfer is disabled; pass --cache-transfer or --cache-transfer-key-file", 404);
-            } else {
-                try sendErrorResponse(allocator, stream, "403 Forbidden", "forbidden", "Cache transfer is disabled; pass --cache-transfer or --cache-transfer-key-file", 403);
-            }
+            try sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "Cache transfer is disabled; pass --cache-transfer or --cache-transfer-key-file", 404);
         },
         .forbidden_peer => {
             try sendErrorResponse(allocator, stream, "403 Forbidden", "forbidden", "Cache transfer requires loopback peer or --cache-transfer-key-file", 403);

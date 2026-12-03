@@ -1864,6 +1864,7 @@ const LiveNode = struct {
             .prefix_cache_capacity = 8,
             .prefix_cache_ram_enabled = true,
             .prefix_cache_mem_bytes = 64 * 1024 * 1024,
+            .cache_transfer = true,
         }, 4);
         return n;
     }
@@ -2014,7 +2015,7 @@ test "dsv41 peer fetch: HTTP export and import answer 409 identity_pending while
 
     const loopback: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 50000 } };
     const body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":0,\"max_tokens\":4}";
-    var exp = try sendHttp(io, node, loopback, "POST /v1/chat/completions HTTP/1.1\r\nContent-Type: application/json\r\nAuthorization: Bearer peer-secret-60-0123456789abcdef0123\r\nX-Cache-Export: 1\r\n", body);
+    var exp = try sendHttp(io, node, loopback, "POST /v1/cache/export HTTP/1.1\r\nContent-Type: application/json\r\nAuthorization: Bearer peer-secret-60-0123456789abcdef0123\r\n", body);
     defer exp.deinit(testing.allocator);
     try expectStatus("export_identity_pending_409", 409, exp);
     try testing.expect(std.mem.indexOf(u8, exp.body, "\"reason\":\"identity_pending\"") != null);
@@ -2023,6 +2024,108 @@ test "dsv41 peer fetch: HTTP export and import answer 409 identity_pending while
     defer imp.deinit(testing.allocator);
     try expectStatus("import_identity_pending_409", 409, imp);
     try testing.expect(std.mem.indexOf(u8, imp.body, "\"reason\":\"identity_pending\"") != null);
+}
+
+fn replyHeader(reply: HttpReply, name: []const u8) ?[]const u8 {
+    const head_end = std.mem.indexOf(u8, reply.raw, "\r\n\r\n") orelse reply.raw.len;
+    var lines = std.mem.splitSequence(u8, reply.raw[0..head_end], "\r\n");
+    while (lines.next()) |line| {
+        if (line.len > name.len + 1 and std.ascii.eqlIgnoreCase(line[0..name.len], name) and line[name.len] == ':')
+            return std.mem.trim(u8, line[name.len + 1 ..], " \t");
+    }
+    return null;
+}
+
+fn exportTokens(reply: HttpReply) !usize {
+    const tokens = replyHeader(reply, "X-Cache-Tokens") orelse return error.MissingTokensHeader;
+    try testing.expect(replyHeader(reply, "X-Cache-Import-Peak") != null);
+    return std.fmt.parseInt(usize, tokens, 10);
+}
+
+fn expectTokensHeaderMatchesWire(reply: HttpReply) !void {
+    var decoded = try peer_wire.decode(testing.allocator, reply.body);
+    defer decoded.deinit();
+    try testing.expectEqual(decoded.ids.len, try exportTokens(reply));
+}
+
+test "dsv41 peer fetch: POST /v1/cache/export takes a session from the body or X-Session-Key, and chat completions ignores X-Cache-Export" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const prev_ct = http_server.g_cache_transfer;
+    defer http_server.g_cache_transfer = prev_ct;
+    var ct_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("peer-secret-60-0123456789abcdef0123", &ct_digest, .{});
+    http_server.g_cache_transfer = .{ .key = ct_digest };
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const node = try LiveNode.open(io, try fixture.v41ServableFiles(arena.allocator(), 7));
+    defer node.close();
+    const loopback: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 50000 } };
+    const export_head = "POST /v1/cache/export HTTP/1.1\r\nContent-Type: application/json\r\nAuthorization: Bearer peer-secret-60-0123456789abcdef0123\r\n";
+    const turn1_body = "{\"messages\":[{\"role\":\"user\",\"content\":\"Explain cache locality in systems programming.\"}],\"temperature\":0,\"max_tokens\":4,\"stream\":false}";
+
+    {
+        var t1 = try sendHttp(io, node, loopback, "POST /v1/chat/completions HTTP/1.1\r\nContent-Type: application/json\r\nX-Session-Key: export-sess\r\n", turn1_body);
+        defer t1.deinit(testing.allocator);
+        try expectStatus("seed_turn1_200", 200, t1);
+    }
+    {
+        var by_body = try sendHttp(io, node, loopback, export_head, "{\"model\":\"dsv41-tiny\",\"session_key\":\"export-sess\",\"deadline_ms\":60000}");
+        defer by_body.deinit(testing.allocator);
+        try expectStatus("export_session_by_body_200", 200, by_body);
+        try testing.expect(std.mem.indexOf(u8, by_body.raw, "application/octet-stream") != null);
+        try testing.expect(try exportTokens(by_body) > 0);
+    }
+    {
+        var by_header = try sendHttp(io, node, loopback, export_head ++ "X-Session-Key: export-sess\r\nX-Cache-Deadline-Ms: 60000\r\n", "");
+        defer by_header.deinit(testing.allocator);
+        try expectStatus("export_session_by_header_200", 200, by_header);
+        try testing.expect(try exportTokens(by_header) > 0);
+    }
+    {
+        var body_wins = try sendHttp(io, node, loopback, export_head ++ "X-Session-Key: no-such-session\r\n", "{\"session_key\":\"export-sess\"}");
+        defer body_wins.deinit(testing.allocator);
+        try expectStatus("export_body_session_beats_header_200", 200, body_wins);
+        var header_loses = try sendHttp(io, node, loopback, export_head ++ "X-Session-Key: export-sess\r\n", "{\"session_key\":\"no-such-session\"}");
+        defer header_loses.deinit(testing.allocator);
+        try expectStatus("export_unknown_body_session_404", 404, header_loses);
+        try testing.expect(std.mem.indexOf(u8, header_loses.body, "\"reason\":\"session_not_found\"") != null);
+    }
+    {
+        var prompt = try sendHttp(io, node, loopback, export_head, turn1_body);
+        defer prompt.deinit(testing.allocator);
+        try expectStatus("export_by_prompt_200", 200, prompt);
+        try expectTokensHeaderMatchesWire(prompt);
+    }
+    {
+        var nothing = try sendHttp(io, node, loopback, export_head, "{}");
+        defer nothing.deinit(testing.allocator);
+        try expectStatus("export_names_nothing_400", 400, nothing);
+        var bad_deadline = try sendHttp(io, node, loopback, export_head, "{\"session_key\":\"export-sess\",\"deadline_ms\":0}");
+        defer bad_deadline.deinit(testing.allocator);
+        try expectStatus("export_bad_deadline_400", 400, bad_deadline);
+        var not_json = try sendHttp(io, node, loopback, export_head, "{nope");
+        defer not_json.deinit(testing.allocator);
+        try expectStatus("export_not_json_400", 400, not_json);
+    }
+    {
+        var chat = try sendHttp(io, node, loopback, "POST /v1/chat/completions HTTP/1.1\r\nContent-Type: application/json\r\nX-Cache-Export: 1\r\nX-Session-Key: export-sess\r\n", turn1_body);
+        defer chat.deinit(testing.allocator);
+        try expectStatus("chat_ignores_cache_export_200", 200, chat);
+        try testing.expect(std.mem.indexOf(u8, chat.raw, "application/octet-stream") == null);
+        try testing.expect(replyHeader(chat, "X-Cache-Tokens") == null);
+    }
+    {
+        http_server.g_cache_transfer = .disabled;
+        defer http_server.g_cache_transfer = .{ .key = ct_digest };
+        var disabled = try sendHttp(io, node, loopback, export_head, "{\"session_key\":\"export-sess\"}");
+        defer disabled.deinit(testing.allocator);
+        try expectStatus("export_disabled_404", 404, disabled);
+    }
 }
 
 test "dsv41 peer fetch: unloading while the load's hash runs joins it" {
@@ -2088,7 +2191,7 @@ test "dsv41 peer fetch: HTTP export and import enforce peer/auth gates, 422 medi
         for ([_][]const u8{ "abc", "0", "-5" }) |deadline| {
             const export_head = try std.fmt.allocPrint(
                 testing.allocator,
-                "POST /v1/chat/completions HTTP/1.1\r\nContent-Type: application/json\r\nAuthorization: Bearer peer-secret-60-0123456789abcdef0123\r\nX-Cache-Export: 1\r\nX-Cache-Deadline-Ms: {s}\r\n",
+                "POST /v1/cache/export HTTP/1.1\r\nContent-Type: application/json\r\nAuthorization: Bearer peer-secret-60-0123456789abcdef0123\r\nX-Cache-Deadline-Ms: {s}\r\n",
                 .{deadline},
             );
             defer testing.allocator.free(export_head);
@@ -2101,33 +2204,33 @@ test "dsv41 peer fetch: HTTP export and import enforce peer/auth gates, 422 medi
             // Loopback-only mode refuses remote peers (403); key mode refuses missing/serving keys (401).
             http_server.g_cache_transfer = .loopback;
             defer http_server.g_cache_transfer = .{ .key = ct_digest };
-            var r1 = try sendHttp(io, node_a, remote_peer, "POST /v1/chat/completions HTTP/1.1\r\nContent-Type: application/json\r\nX-Cache-Export: 1\r\n", turn1_body);
+            var r1 = try sendHttp(io, node_a, remote_peer, "POST /v1/cache/export HTTP/1.1\r\nContent-Type: application/json\r\n", turn1_body);
             defer r1.deinit(testing.allocator);
             try expectStatus("export_remote_loopback_mode_403", 403, r1);
         }
         {
-            var r1 = try sendHttp(io, node_a, loopback, "POST /v1/chat/completions HTTP/1.1\r\nContent-Type: application/json\r\nX-Cache-Export: 1\r\n", turn1_body);
+            var r1 = try sendHttp(io, node_a, loopback, "POST /v1/cache/export HTTP/1.1\r\nContent-Type: application/json\r\n", turn1_body);
             defer r1.deinit(testing.allocator);
             try expectStatus("export_no_auth_401", 401, r1);
         }
         {
-            var r_serving = try sendHttp(io, node_a, remote_peer, "POST /v1/chat/completions HTTP/1.1\r\nContent-Type: application/json\r\nAuthorization: Bearer serving-secret-60\r\nX-Cache-Export: 1\r\n", turn1_body);
+            var r_serving = try sendHttp(io, node_a, remote_peer, "POST /v1/cache/export HTTP/1.1\r\nContent-Type: application/json\r\nAuthorization: Bearer serving-secret-60\r\n", turn1_body);
             defer r_serving.deinit(testing.allocator);
             try expectStatus("export_serving_key_rejected_401", 401, r_serving);
         }
         {
             const media_body = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"not-a-valid-image\"}},{\"type\":\"text\",\"text\":\"hi\"}]}]}";
-            var r1 = try sendHttp(io, node_a, loopback, "POST /v1/chat/completions HTTP/1.1\r\nContent-Type: application/json\r\nAuthorization: Bearer peer-secret-60-0123456789abcdef0123\r\nX-Cache-Export: 1\r\n", media_body);
+            var r1 = try sendHttp(io, node_a, loopback, "POST /v1/cache/export HTTP/1.1\r\nContent-Type: application/json\r\nAuthorization: Bearer peer-secret-60-0123456789abcdef0123\r\n", media_body);
             defer r1.deinit(testing.allocator);
             try expectStatus("export_media_422", 422, r1);
 
             const speech_body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"modalities\":[\"text\",\"audio\"]}";
-            var r2 = try sendHttp(io, node_a, loopback, "POST /v1/chat/completions HTTP/1.1\r\nContent-Type: application/json\r\nAuthorization: Bearer peer-secret-60-0123456789abcdef0123\r\nX-Cache-Export: 1\r\n", speech_body);
+            var r2 = try sendHttp(io, node_a, loopback, "POST /v1/cache/export HTTP/1.1\r\nContent-Type: application/json\r\nAuthorization: Bearer peer-secret-60-0123456789abcdef0123\r\n", speech_body);
             defer r2.deinit(testing.allocator);
             try expectStatus("export_speech_422", 422, r2);
         }
         {
-            var miss = try sendHttp(io, node_a, loopback, "POST /v1/chat/completions HTTP/1.1\r\nContent-Type: application/json\r\nAuthorization: Bearer peer-secret-60-0123456789abcdef0123\r\nX-Cache-Export: 1\r\n", turn2_stream_body);
+            var miss = try sendHttp(io, node_a, loopback, "POST /v1/cache/export HTTP/1.1\r\nContent-Type: application/json\r\nAuthorization: Bearer peer-secret-60-0123456789abcdef0123\r\n", turn2_stream_body);
             defer miss.deinit(testing.allocator);
             try expectStatus("export_cold_miss_404", 404, miss);
         }
@@ -2145,7 +2248,7 @@ test "dsv41 peer fetch: HTTP export and import enforce peer/auth gates, 422 medi
             try testing.expect(saw_done);
         }
 
-        const export_head = "POST /v1/chat/completions HTTP/1.1\r\nContent-Type: application/json\r\nAuthorization: Bearer peer-secret-60-0123456789abcdef0123\r\nX-Cache-Export: 1\r\nX-Cache-Deadline-Ms: 60000\r\n";
+        const export_head = "POST /v1/cache/export HTTP/1.1\r\nContent-Type: application/json\r\nAuthorization: Bearer peer-secret-60-0123456789abcdef0123\r\nX-Cache-Deadline-Ms: 60000\r\n";
         const inbound_before = http_server.serverState().cache_transfer_inbound_reserved.load(.acquire);
         const old_outbound = http_server.serverState().cache_transfer_outbound_reserved.load(.acquire);
         http_server.serverState().cache_transfer_outbound_reserved.store(http_server.CACHE_TRANSFER_BUDGET_BYTES - 1, .release);
@@ -2171,7 +2274,7 @@ test "dsv41 peer fetch: HTTP export and import enforce peer/auth gates, 422 medi
         {
             cache_transfer.max_export_bytes_override = exp_reply.body.len - 1;
             defer cache_transfer.max_export_bytes_override = null;
-            var over_cap = try sendHttp(io, node_a, loopback, "POST /v1/chat/completions HTTP/1.1\r\nContent-Type: application/json\r\nAuthorization: Bearer peer-secret-60-0123456789abcdef0123\r\nX-Cache-Export: 1\r\n", turn2_stream_body);
+            var over_cap = try sendHttp(io, node_a, loopback, "POST /v1/cache/export HTTP/1.1\r\nContent-Type: application/json\r\nAuthorization: Bearer peer-secret-60-0123456789abcdef0123\r\n", turn2_stream_body);
             defer over_cap.deinit(testing.allocator);
             try expectStatus("export_over_cap_413", 413, over_cap);
         }
@@ -2184,6 +2287,7 @@ test "dsv41 peer fetch: HTTP export and import enforce peer/auth gates, 422 medi
     var decoded_exp = try peer_wire.decode(testing.allocator, exp_reply.body);
     defer decoded_exp.deinit();
     const exported_n = decoded_exp.ids.len;
+    try expectTokensHeaderMatchesWire(exp_reply);
     if (exported_n == 0) {
         std.debug.print("check decoded_exported_n: got {d} want > 0\n", .{exported_n});
     }

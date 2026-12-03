@@ -326,7 +326,7 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     const ct_enabled = http_server.g_cache_transfer.enabled();
     const cache_transfer_json = try cacheTransferPropsJson(allocator, ct_enabled, ct_enabled and cache_rdma.isAvailable());
     defer allocator.free(cache_transfer_json);
-    const extra_json = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s},\"plugins\":{s},\"registry_generation\":{d}", .{ engine_json, batching_json, settings_json, cluster_json, cache_transfer_json, plugins_json, registryGeneration() });
+    const extra_json = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s},\"server_version\":\"{s}\",\"plugins\":{s},\"registry_generation\":{d}", .{ engine_json, batching_json, settings_json, cluster_json, cache_transfer_json, build_options.version, plugins_json, registryGeneration() });
     defer allocator.free(extra_json);
 
     const kv_cache_mem: u64 = if (http_server.launch().global_scheduler) |sch|
@@ -373,8 +373,8 @@ pub fn handlePropsNoModel(allocator: std.mem.Allocator, stream: *Conn) !void {
     const cache_transfer_json = try cacheTransferPropsJson(allocator, ct_enabled, ct_enabled and cache_rdma.isAvailable());
     defer allocator.free(cache_transfer_json);
     const body = try std.fmt.allocPrint(allocator,
-        \\{{"total_slots":1,"memory":{{"active_bytes":{d},"peak_bytes":{d},"available_bytes":{d},"max_safe_context":0,"weights_bytes":{d}}},"batching":{{"supported":false,"reason":"no_model","max_group":{d}}}{s}{s},"plugins":{s},"registry_generation":{d}}}
-    , .{ active_mem, peak_mem, available_mem, residentWeightsBytes(stream.io), scheduler_mod.MAX_BATCH_GROUP, cluster_json, cache_transfer_json, plugins_json, registryGeneration() });
+        \\{{"total_slots":1,"memory":{{"active_bytes":{d},"peak_bytes":{d},"available_bytes":{d},"max_safe_context":0,"weights_bytes":{d}}},"batching":{{"supported":false,"reason":"no_model","max_group":{d}}}{s}{s},"server_version":"{s}","plugins":{s},"registry_generation":{d}}}
+    , .{ active_mem, peak_mem, available_mem, residentWeightsBytes(stream.io), scheduler_mod.MAX_BATCH_GROUP, cluster_json, cache_transfer_json, build_options.version, plugins_json, registryGeneration() });
     defer allocator.free(body);
     try sendResponse(stream, "200 OK", "application/json", body);
 }

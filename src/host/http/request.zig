@@ -186,17 +186,17 @@ pub fn readBody(allocator: std.mem.Allocator, stream: *Conn, head: *RequestHead,
     const req_method = req_line.method;
     const req_path = req_line.path;
     const max_request_size = maxRequestBytesFor(req_path);
-    const cache_import = isCacheImportPath(req_path);
+    const cache_import = isCachePath(req_path, "/v1/cache/import");
+    const cache_export = isCachePath(req_path, "/v1/cache/export");
     const cache_rdma_req = @import("../api/cache_rdma.zig").isRdmaPath(req_path);
     const headers = head.buf[0 .. header_end_pos - 4];
-    const cache_export = if (findHeaderValue(headers, "x-cache-export")) |value| std.mem.eql(u8, value, "1") else false;
     if (cache_import or cache_export or cache_rdma_req) {
         const verdict = auth.checkCacheTransferAuth(http_server.g_cache_transfer, stream.stream.socket.address, headers, req_path);
         if (verdict != .allowed) {
-            try auth.sendCacheTransferDenial(allocator, stream, verdict, cache_import or cache_rdma_req);
+            try auth.sendCacheTransferDenial(allocator, stream, verdict);
             return null;
         }
-        if (cache_import and !std.mem.eql(u8, req_method, "POST")) {
+        if ((cache_import or cache_export) and !std.mem.eql(u8, req_method, "POST")) {
             try sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "Unknown endpoint", 404);
             return null;
         }
@@ -273,9 +273,9 @@ pub fn readBody(allocator: std.mem.Allocator, stream: *Conn, head: *RequestHead,
     return .{ .buf = buf, .len = total_read, .header_end = header_end_pos, .header_read_ms = head.header_read_ms };
 }
 
-fn isCacheImportPath(target: []const u8) bool {
+fn isCachePath(target: []const u8, comptime route: []const u8) bool {
     const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
-    return std.mem.eql(u8, path, "/v1/cache/import");
+    return std.mem.eql(u8, path, route);
 }
 
 pub fn cacheImportPeakFits(io: std.Io, peak: u64, already_reserved: u64, requested_model: ?[]const u8) bool {
@@ -549,7 +549,7 @@ test "cache import trust: key mode refuses wrong key before reservation and acce
     try testing.expectEqual(@as(u64, 0), http_server.serverState().cache_transfer_inbound_reserved.load(.acquire));
 }
 
-test "cache export trust: an untrusted peer is refused before chat body allocation" {
+test "cache export trust: an untrusted peer is refused before body allocation" {
     const prev_ct = http_server.g_cache_transfer;
     defer http_server.g_cache_transfer = prev_ct;
     http_server.g_cache_transfer = .loopback;
@@ -559,7 +559,7 @@ test "cache export trust: an untrusted peer is refused before chat body allocati
     var fba = std.heap.FixedBufferAllocator.init(&allocation_buf);
     const peer: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 192, 168, 1, 9 }, .port = 0 } };
     const result = try readRequestOverFromWithAllocator(
-        "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 1048576\r\nX-Cache-Export: 1\r\nExpect: 100-continue\r\n\r\n",
+        "POST /v1/cache/export HTTP/1.1\r\nContent-Length: 1048576\r\nExpect: 100-continue\r\n\r\n",
         &body_buf,
         &reply_buf,
         peer,
@@ -568,6 +568,59 @@ test "cache export trust: an untrusted peer is refused before chat body allocati
     try testing.expect(result.body == null);
     try testing.expect(std.mem.startsWith(u8, result.reply, "HTTP/1.1 403 Forbidden"));
     try testing.expect(std.mem.indexOf(u8, result.reply, "100 Continue") == null);
+}
+
+test "cache export disabled returns 404 before body allocation" {
+    const prev_ct = http_server.g_cache_transfer;
+    defer http_server.g_cache_transfer = prev_ct;
+    http_server.g_cache_transfer = .disabled;
+    var body_buf: [1]u8 = undefined;
+    var reply_buf: [1024]u8 = undefined;
+    var allocation_buf: [64 * 1024]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&allocation_buf);
+    const lo: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+    const result = try readRequestOverFromWithAllocator(
+        "POST /v1/cache/export HTTP/1.1\r\nContent-Length: 1048576\r\nExpect: 100-continue\r\n\r\n",
+        &body_buf,
+        &reply_buf,
+        lo,
+        fba.allocator(),
+    );
+    try testing.expect(result.body == null);
+    try testing.expect(std.mem.startsWith(u8, result.reply, "HTTP/1.1 404 Not Found"));
+    try testing.expect(std.mem.indexOf(u8, result.reply, "100 Continue") == null);
+}
+
+test "cache export wants POST and a key-mode bearer" {
+    const prev_ct = http_server.g_cache_transfer;
+    defer http_server.g_cache_transfer = prev_ct;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("correct-transfer-key-01234567890123", &digest, .{});
+    http_server.g_cache_transfer = .{ .key = digest };
+    var body_buf: [1]u8 = undefined;
+    var reply_buf: [1024]u8 = undefined;
+    const peer: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 192, 168, 1, 9 }, .port = 0 } };
+    const no_key = try readRequestOverFrom("POST /v1/cache/export HTTP/1.1\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\n", &body_buf, &reply_buf, peer);
+    try testing.expect(no_key.body == null);
+    try testing.expect(std.mem.startsWith(u8, no_key.reply, "HTTP/1.1 401 Unauthorized"));
+
+    const get = try readRequestOverFrom("GET /v1/cache/export HTTP/1.1\r\nAuthorization: Bearer correct-transfer-key-01234567890123\r\n\r\n", &body_buf, &reply_buf, peer);
+    try testing.expect(get.body == null);
+    try testing.expect(std.mem.startsWith(u8, get.reply, "HTTP/1.1 404 Not Found"));
+
+    const ok = try readRequestOverFrom("POST /v1/cache/export HTTP/1.1\r\nContent-Length: 1\r\nAuthorization: Bearer correct-transfer-key-01234567890123\r\nExpect: 100-continue\r\n\r\n", &body_buf, &reply_buf, peer);
+    try testing.expect(std.mem.startsWith(u8, ok.reply, "HTTP/1.1 100 Continue"));
+}
+
+test "chat completions ignores X-Cache-Export: no transfer gate, no refusal" {
+    const prev_ct = http_server.g_cache_transfer;
+    defer http_server.g_cache_transfer = prev_ct;
+    http_server.g_cache_transfer = .disabled;
+    var body_buf: [1]u8 = undefined;
+    var reply_buf: [1024]u8 = undefined;
+    const peer: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 192, 168, 1, 9 }, .port = 0 } };
+    const result = try readRequestOverFrom("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 1\r\nX-Cache-Export: 1\r\nExpect: 100-continue\r\n\r\n", &body_buf, &reply_buf, peer);
+    try testing.expect(std.mem.startsWith(u8, result.reply, "HTTP/1.1 100 Continue"));
 }
 
 test "cache import byte reservations reject an aggregate overflow before allocating the next body" {

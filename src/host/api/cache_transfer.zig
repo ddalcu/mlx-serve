@@ -1,5 +1,4 @@
-//! HTTP handlers for `X-Cache-Export: 1` on `/v1/chat/completions` (by prompt body, or by `X-Session-Key` alone)
-//! and `POST /v1/cache/import`.
+//! HTTP handlers for `POST /v1/cache/export` (by prompt body, or by session key alone) and `POST /v1/cache/import`.
 
 const std = @import("std");
 const kv_quant = @import("../../sdk/blocks/attention/kv_quant.zig");
@@ -10,6 +9,7 @@ const router = @import("../http/router.zig");
 const sendResponse = @import("../http/respond.zig").sendResponse;
 const sendErrorResponse = @import("../http/errors.zig").sendErrorResponse;
 const sendErrorResponseWithReason = @import("../http/errors.zig").sendErrorResponseWithReason;
+const chat_completions = @import("chat_completions.zig");
 const requests = @import("../gpu_thread/requests.zig");
 const LoadedModel = @import("../registry/registry.zig").LoadedModel;
 const Scheduler = @import("../gpu_thread/scheduler.zig").Scheduler;
@@ -63,7 +63,7 @@ pub fn handleCacheExport(
     try runExport(allocator, stream, scheduler, &req, .{ .message = "No matching RAM prefix-cache entry" });
 }
 
-/// Exports the session's newest committed entry, named by the request's `X-Session-Key` and no body.
+/// Exports the session's newest committed entry, named by `session_key` (body) or `X-Session-Key` (header).
 pub fn handleSessionExport(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel) !void {
     const scheduler = http_server.launch().global_scheduler orelse {
         try sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", "Scheduler not ready", 503);
@@ -82,22 +82,66 @@ pub fn handleSessionExport(allocator: std.mem.Allocator, stream: *Conn, lm: *Loa
     try runExport(allocator, stream, scheduler, &req, .{ .message = "No committed entry for this session", .reason = "session_not_found" });
 }
 
-/// A session export names no prompt (e.g. an empty body or `{}`). A body that carries `messages` is a prompt export,
-/// which an `X-Session-Key` beside it must not override.
-pub fn isBodylessExport(allocator: std.mem.Allocator, body: []const u8) bool {
+/// What `POST /v1/cache/export`'s JSON body says beyond the chat fields: a body that carries `messages` names a
+/// prompt, any other names a session (`session_key` here or `X-Session-Key`). `session_tag` is `Conn.sessionTag`
+/// of the key; `deadline_ms` is a duration, counted from the request head.
+pub const ExportBody = struct {
+    has_messages: bool = false,
+    session_tag: ?u64 = null,
+    deadline_ms: ?u64 = null,
+};
+
+pub const ExportBodyError = error{ InvalidJson, NotObject, BadSessionKey, BadDeadline };
+
+pub fn parseExportBody(allocator: std.mem.Allocator, body: []const u8) ExportBodyError!ExportBody {
     const trimmed = std.mem.trim(u8, body, " \t\r\n");
-    if (trimmed.len == 0) return true;
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return false;
+    if (trimmed.len == 0) return .{};
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return error.InvalidJson;
     defer parsed.deinit();
-    if (parsed.value != .object) return false;
-    return !parsed.value.object.contains("messages");
+    if (parsed.value != .object) return error.NotObject;
+    const root = parsed.value.object;
+    var out: ExportBody = .{ .has_messages = root.contains("messages") };
+    if (root.get("session_key")) |v| if (v != .null) {
+        if (v != .string or v.string.len == 0) return error.BadSessionKey;
+        out.session_tag = Conn.sessionTag(v.string);
+    };
+    if (root.get("deadline_ms")) |v| if (v != .null) {
+        if (v != .integer or v.integer <= 0) return error.BadDeadline;
+        out.deadline_ms = @intCast(v.integer);
+    };
+    return out;
+}
+
+fn exportBodyMessage(err: ExportBodyError) []const u8 {
+    return switch (err) {
+        error.InvalidJson => "Invalid JSON in request body",
+        error.NotObject => "Request body must be a JSON object",
+        error.BadSessionKey => "session_key must be a non-empty string",
+        error.BadDeadline => "deadline_ms must be a positive integer",
+    };
+}
+
+/// `POST /v1/cache/export`. A body field beats its header (`X-Session-Key`, `X-Cache-Deadline-Ms`).
+pub fn handleExportRoute(allocator: std.mem.Allocator, stream: *Conn, body: []const u8, lm: *LoadedModel, head_read_ms: i64) !void {
+    const parsed = parseExportBody(allocator, body) catch |err| {
+        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", exportBodyMessage(err), 400);
+        return;
+    };
+    if (parsed.session_tag) |tag| stream.session_key = tag;
+    if (parsed.deadline_ms) |duration| stream.cache_deadline_ms = Conn.absoluteDeadline(head_read_ms, duration);
+    if (parsed.has_messages) return chat_completions.handleChatCompletions(allocator, stream, body, lm, true);
+    if (stream.session_key == 0) {
+        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Cache export needs `messages` or a `session_key`", 400);
+        return;
+    }
+    return handleSessionExport(allocator, stream, lm);
 }
 
 const NotFound = struct { message: []const u8, reason: ?[]const u8 = null };
 
 fn runExport(allocator: std.mem.Allocator, stream: *Conn, scheduler: *Scheduler, req: *requests.CacheExportRequest, not_found: NotFound) !void {
     const outcome = scheduler.exportCache(req) catch |err| {
-        log.warn("POST /v1/chat/completions (cache export) -> 500 ({s})\n", .{@errorName(err)});
+        log.warn("POST /v1/cache/export -> 500 ({s})\n", .{@errorName(err)});
         try sendErrorResponse(allocator, stream, "500 Internal Server Error", "internal_error", "Cache export failed", 500);
         return;
     };
@@ -124,15 +168,18 @@ fn runExport(allocator: std.mem.Allocator, stream: *Conn, scheduler: *Scheduler,
         .ok => |res| {
             defer http_server.releaseCacheExportBytes(@intCast(res.bytes.len));
             defer allocator.free(res.bytes);
-            try sendExportResponse(stream, res.bytes, res.planned_peak);
+            try sendExportResponse(stream, res.bytes, res.planned_peak, res.n);
         },
     }
 }
 
-fn sendExportResponse(stream: *Conn, body: []const u8, planned_peak: u64) !void {
-    var header_buf: [256]u8 = undefined;
-    const header = try std.fmt.bufPrint(&header_buf, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {d}\r\nX-Cache-Import-Peak: {d}\r\nConnection: close\r\n\r\n", .{ body.len, planned_peak });
-    try stream.writeAll(header);
+fn exportHead(buf: []u8, body_len: usize, planned_peak: u64, tokens: usize) ![]const u8 {
+    return std.fmt.bufPrint(buf, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {d}\r\nX-Cache-Import-Peak: {d}\r\nX-Cache-Tokens: {d}\r\nConnection: close\r\n\r\n", .{ body_len, planned_peak, tokens });
+}
+
+fn sendExportResponse(stream: *Conn, body: []const u8, planned_peak: u64, tokens: usize) !void {
+    var header_buf: [320]u8 = undefined;
+    try stream.writeAll(try exportHead(&header_buf, body.len, planned_peak, tokens));
     stream.length_framed = true;
     try stream.writeAll(body);
 }
@@ -214,14 +261,51 @@ pub fn handleCacheImport(
     }
 }
 
-test "isBodylessExport: only a body with no prompt is a session export" {
+test "parseExportBody: messages name a prompt, anything else a session" {
     const a = std.testing.allocator;
-    try std.testing.expect(isBodylessExport(a, "{}"));
-    try std.testing.expect(isBodylessExport(a, ""));
-    try std.testing.expect(isBodylessExport(a, " \n{ }\n"));
-    try std.testing.expect(isBodylessExport(a, "{\"model\":\"m\"}"));
-    try std.testing.expect(!isBodylessExport(a, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"));
-    try std.testing.expect(!isBodylessExport(a, "{\"model\":\"m\",\"messages\":[]}"));
-    try std.testing.expect(!isBodylessExport(a, "[]"));
-    try std.testing.expect(!isBodylessExport(a, "{not json"));
+    for ([_][]const u8{ "", "  \n", "{}", " \n{ }\n" }) |body| {
+        const e = try parseExportBody(a, body);
+        try std.testing.expect(!e.has_messages and e.session_tag == null and e.deadline_ms == null);
+    }
+    try std.testing.expect(!(try parseExportBody(a, "{\"model\":\"m\"}")).has_messages);
+    try std.testing.expect((try parseExportBody(a, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")).has_messages);
+    try std.testing.expect((try parseExportBody(a, "{\"model\":\"m\",\"messages\":[]}")).has_messages);
+}
+
+test "parseExportBody reads session_key and deadline_ms" {
+    const a = std.testing.allocator;
+    const e = try parseExportBody(a, "{\"model\":\"m\",\"session_key\":\"sess-1\",\"deadline_ms\":2500}");
+    try std.testing.expectEqual(@as(?u64, Conn.sessionTag("sess-1")), e.session_tag);
+    try std.testing.expectEqual(@as(?u64, 2500), e.deadline_ms);
+    try std.testing.expect(!e.has_messages);
+    const nulls = try parseExportBody(a, "{\"session_key\":null,\"deadline_ms\":null}");
+    try std.testing.expect(nulls.session_tag == null and nulls.deadline_ms == null);
+    const both = try parseExportBody(a, "{\"session_key\":\"s\",\"messages\":[]}");
+    try std.testing.expect(both.has_messages and both.session_tag != null);
+}
+
+test "parseExportBody refuses a body it cannot read" {
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.InvalidJson, parseExportBody(a, "{not json"));
+    try std.testing.expectError(error.NotObject, parseExportBody(a, "[]"));
+    try std.testing.expectError(error.NotObject, parseExportBody(a, "42"));
+    try std.testing.expectError(error.BadSessionKey, parseExportBody(a, "{\"session_key\":\"\"}"));
+    try std.testing.expectError(error.BadSessionKey, parseExportBody(a, "{\"session_key\":7}"));
+    for ([_][]const u8{ "0", "-5", "1.5", "\"100\"" }) |bad| {
+        var buf: [64]u8 = undefined;
+        const body = try std.fmt.bufPrint(&buf, "{{\"deadline_ms\":{s}}}", .{bad});
+        try std.testing.expectError(error.BadDeadline, parseExportBody(a, body));
+    }
+}
+
+test "exportHead carries the token count and the planned peak" {
+    var buf: [320]u8 = undefined;
+    const head = try exportHead(&buf, 1024, 4096, 42);
+    try std.testing.expect(std.mem.startsWith(u8, head, "HTTP/1.1 200 OK\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, head, "Content-Length: 1024\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, head, "X-Cache-Import-Peak: 4096\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, head, "X-Cache-Tokens: 42\r\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, head, "\r\n\r\n"));
+    const max = try exportHead(&buf, std.math.maxInt(usize), std.math.maxInt(u64), std.math.maxInt(usize));
+    try std.testing.expect(max.len < buf.len);
 }

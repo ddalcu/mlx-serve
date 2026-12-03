@@ -93,7 +93,6 @@ pub const Conn = struct {
     /// The current request's LoRA adapter (`--lora-module` alias named as the `model`, hashed at launch):
     /// stamped by the router off the raw client string, read by every submit surface. 0 = the base model.
     adapter_id: u64 = 0,
-    cache_export: bool = false,
     /// The current request's `X-Session-Key`, hashed by `sessionTag` (0 = none).
     session_key: u64 = 0,
     cache_deadline_ms: ?u64 = null,
@@ -115,7 +114,6 @@ pub const Conn = struct {
         c.ollama_sink = null;
         c.sse_headers_sent = false;
         c.length_framed = false;
-        c.cache_export = false;
         c.session_key = 0;
         c.cache_deadline_ms = null;
         c.cache_deadline_invalid = false;
@@ -132,7 +130,6 @@ pub const Conn = struct {
         c.priority = if (findHeaderValue(headers, "x-mlx-priority")) |v| std.ascii.eqlIgnoreCase(v, "high") and peerIsLoopback(c) else false;
         c.clearAblation();
         c.ablation_key = findHeaderValue(headers, "x-ablation-key");
-        c.cache_export = if (findHeaderValue(headers, "x-cache-export")) |v| std.mem.eql(u8, v, "1") else false;
         c.session_key = if (findHeaderValue(headers, "x-session-key")) |v| sessionTag(v) else 0;
         c.cache_deadline_ms = null;
         c.cache_deadline_invalid = false;
@@ -141,9 +138,14 @@ pub const Conn = struct {
                 c.cache_deadline_invalid = true;
                 return;
             };
-            const now: u64 = @intCast(@max(head_read_ms, 0));
-            c.cache_deadline_ms = std.math.add(u64, now, duration) catch std.math.maxInt(u64);
+            c.cache_deadline_ms = absoluteDeadline(head_read_ms, duration);
         }
+    }
+
+    /// The monotonic millisecond a `duration_ms` budget ends at, counted from when the request head was read.
+    pub fn absoluteDeadline(head_read_ms: i64, duration_ms: u64) u64 {
+        const now: u64 = @intCast(@max(head_read_ms, 0));
+        return std.math.add(u64, now, duration_ms) catch std.math.maxInt(u64);
     }
 
     /// The tag a session's entries carry: a hash of `X-Session-Key`, never 0 (0 means untagged).

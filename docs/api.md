@@ -100,7 +100,7 @@ Stateful chains via `previous_response_id`, full streaming SSE with per-event `s
 - `POST /tokenize`, `POST /detokenize`, `GET /props` — tokenizer round-trip and llama.cpp-style server props
 - `GET /metrics`, `GET /metrics.json` — Prometheus + JSON (needs `--metrics`)
 - `GET /v1/responses/{id}`, `DELETE /v1/responses/{id}` — fetch / delete stored responses
-- `POST /v1/cache/import`, `GET /v1/cache/rdma/info`, `POST /v1/cache/rdma/{offer,accept,pull,quiesce}`, `DELETE /v1/cache/rdma/offer/{id}` — opt-in peer KV-cache transfer ([below](#kv-cache-transfer))
+- `POST /v1/cache/export`, `POST /v1/cache/import`, `GET /v1/cache/rdma/info`, `POST /v1/cache/rdma/{offer,accept,pull,quiesce}`, `DELETE /v1/cache/rdma/offer/{id}` — opt-in peer KV-cache transfer ([below](#kv-cache-transfer))
 
 Every media endpoint takes `"stream": true` for SSE progress ending in a base64 `complete` payload. Video streams also accept `"preview": true` for a cheap JPEG on each denoise step (off by default; cached-velocity H3 steps stay preview-less). Media LoRAs use one grammar everywhere: `lora_paths` + `lora_scales`, up to 8, stacked. The paths are files on the server's disk, so only a client on the server's own machine may send them; from anyone else (LAN sharing, `--api-key`) a request carrying them is a 403.
 
@@ -139,26 +139,30 @@ edited image with its alpha channel.
 
 ## KV-cache transfer
 
-Opt-in peer transfer moves a committed prefix-cache snapshot between `mlx-serve` instances without re-prefilling. Disabled by default: `/v1/cache/import` and `/v1/cache/rdma/*` return `404` and `X-Cache-Export: 1` returns `403`. `GET /props` advertises live support under `"cache_transfer": {"enabled": bool, "http": bool, "rdma": bool}`.
+Opt-in peer transfer moves a committed prefix-cache snapshot between `mlx-serve` instances without re-prefilling. Disabled by default: `/v1/cache/export`, `/v1/cache/import` and `/v1/cache/rdma/*` return `404`. `GET /props` advertises live support under `"cache_transfer": {"enabled": bool, "http": bool, "rdma": bool}`.
 
-Only a model whose plugin implements the transfer hooks (`AuxHooks.export_arrays` / `import_arrays`) can transfer: today `deepseek_v41`. Any other model answers `422 unsupported_model` on export and import.
+A model transfers when its plugin implements the transfer hooks (`AuxHooks.export_arrays` / `import_arrays`: `deepseek_v41`), or when the engine owns its prefix-cache entries as plain per-layer K/V (Qwen, Llama and Inkling 2 text models, with the hybrid's SSM checkpoint). Any other model answers `422 unsupported_model` on export and import.
 
 - **Auth:** `--cache-transfer` admits loopback peers only (`403` from remote IPs; honors `--api-key-strict`). `--cache-transfer-key-file <path>` requires `Authorization: Bearer <key>` from any IP (including loopback), validated in constant time against a `0600` file (>= 32 bytes, owned by the server user, distinct from `--api-key`; `401` on mismatch).
 - **Session tagging:** passing `X-Session-Key: <id>` on chat requests tags the committed prefix-cache entry (and SSD session index) for bodyless session export; untrusted remote peers cannot tag sessions.
 
 ### HTTP transport
 
-1. **Export (`POST /v1/chat/completions` with `X-Cache-Export: 1`):** returns `application/octet-stream` carrying a length-checked binary wire envelope (64-bit Wyhash checksum, background weight `pack_identity`, model layout, settings, and quant config) plus response headers `X-Cache-Tokens` and `X-Cache-Import-Peak` (planned destination peak bytes). Send a normal chat JSON body to export the longest matching RAM prefix, or an empty/`{}` body with `X-Session-Key` to export that session's latest tip (including a 2-member boundary + decode-tail bundle when present, or restored from `--prefix-cache-disk`). Optional `X-Cache-Deadline-Ms` bounds export time (`408` if exceeded).
+1. **Export (`POST /v1/cache/export`):** returns `200 application/octet-stream` carrying a length-checked binary wire envelope (64-bit Wyhash checksum, background weight `pack_identity`, model layout, settings, and quant config) plus response headers `X-Cache-Tokens` (tokens in the exported entry) and `X-Cache-Import-Peak` (planned destination peak bytes). The request body is an optional JSON object, or empty:
+   - `{"messages": [...], "tools"?: [...], ...}` (the chat fields) exports the longest matching RAM prefix of that prompt.
+   - `{"session_key": "<id>"}`, or no `messages` and an `X-Session-Key` header, exports that session's latest tip (including a 2-member boundary + decode-tail bundle when present, or restored from `--prefix-cache-disk`). A request that names neither `messages` nor a session is `400`.
+   - `"model"` (or `?model=<id>`) picks the model; `"deadline_ms"` bounds export time (`408` if exceeded). `session_key` falls back to `X-Session-Key` and `deadline_ms` to `X-Cache-Deadline-Ms` when the body omits it; the body wins when both are present.
+   - `POST /v1/chat/completions` ignores `X-Cache-Export`: it always generates.
 2. **Import (`POST /v1/cache/import`):** accepts the `application/octet-stream` body (optional `?model=<id>` query parameter, optional `X-Cache-Deadline-Ms`, optional `X-Cache-Import-Peak` checked before allocating the request body). Transfer bodies are capped at 4 GiB (`413 cache_transfer_too_large`) and bounded by a 4 GiB in-flight byte budget (`503 cache_import_busy` / `cache_import_peak_no_memory`).
 
 | Status | `error.reason` | Meaning |
 |---|---|---|
 | `400` | `bad_envelope`, `unknown_version`, `truncated_body`, `bad_dtype`, `bad_shape`, `bad_offsets`, `bad_checksum`, `bad_quant_config`, `cache_import_peak_invalid` | Corrupt wire payload or malformed header |
 | `404` | `session_not_found` | No matching RAM or SSD entry to export |
-| `408` | — | `X-Cache-Deadline-Ms` expired before export/import completed |
+| `408` | — | `deadline_ms` or `X-Cache-Deadline-Ms` expired before export/import completed |
 | `409` | `transfer_unsupported`, `identity_pending`, `stale`, `commit_declined` | Pack weight hash failed (unreadable model path, or `MLX_SERVE_KERNEL_DIR` set), the hash is still running, or the destination already holds a newer/identical entry |
 | `413` | `cache_transfer_too_large` | Snapshot exceeds the 4 GiB transfer limit |
-| `422` | `unsupported_model` | The model's plugin implements no transfer hooks |
+| `422` | `unsupported_model` | Neither plugin transfer hooks nor a transferable engine-owned prefix-cache entry |
 | `422` | `layout_key`, `pack_identity`, `settings`, `quant_config`, `import_plan`, `import_arrays`, `describe_mismatch` | Incompatible model weights, layout, settings, or KV quantization |
 | `503` | `cache_import_busy`, `cache_import_peak_no_memory`, `cache_export_no_memory`, `cache_import_no_memory` | Transfer byte budget full or insufficient GPU/RAM headroom |
 

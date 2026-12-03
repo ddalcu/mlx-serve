@@ -388,7 +388,7 @@ fn printUsage(io: std.Io) void {
         \\  --ablation-profiles <dir> --ablation-key-file <path>
         \\                      Per-request directional ablation (docs/api.md);
         \\                        the key file is 0600, at least 32 bytes.
-        \\  --cache-transfer    Enable HTTP KV-cache transfer (`X-Cache-Export: 1`
+        \\  --cache-transfer    Enable HTTP KV-cache transfer (`POST /v1/cache/export`
         \\                        and `POST /v1/cache/import`) for loopback peers.
         \\  --cache-transfer-key-file <path>
         \\                      Enable HTTP KV-cache transfer from any peer with

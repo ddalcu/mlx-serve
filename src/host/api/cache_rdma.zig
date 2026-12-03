@@ -1020,7 +1020,7 @@ pub fn handleRequestOn(
         raw_path,
     );
     if (verdict != .allowed) {
-        try auth.sendCacheTransferDenial(allocator, stream, verdict, true);
+        try auth.sendCacheTransferDenial(allocator, stream, verdict);
         return;
     }
 
