@@ -28,6 +28,15 @@ The model plugin table (`ModelTable`) and every struct that crosses it. Extern l
 | `stream_room_cell` | `u64 = 16_384 + 1_024` | The request the stream rooms are billed at (16K prompt + 1K reply): a bank calibration's evidence cell. |
 | `max_round_tokens` | `32` | The most tokens a native drafter's round commits (`Round.tokens`). |
 
+### `AuxImportPlan` (extern struct)
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `size` | `u32` | `@sizeOf(AuxImportPlan)` |  |
+| `peak` | `u64` | `0` |  |
+| `loaded` | `u64` | `0` |  |
+| `destination` | `u64` | `0` |  |
+
 ### `LayerSpan` (extern struct)
 
 The layers this process serves when a model is split across machines; null = all of them.
@@ -438,6 +447,17 @@ Every `Str` here points at static text or at memory the plugin owns until `Model
 | `speech` | `SpeechFacts` | `.{}` |  |
 | `_pre_engine_config` | `u32` | `0` | Ends the struct at the size a plugin built before `engine_config` writes (728 bytes: `speech` ends at 724, the rest was padding it may have left unset), so `engine_config` lies past it and the size gate reads it unset. |
 | `engine_config` | `bool` | `false` | This plugin serves a `model_type` the engine parses and wants the engine's own config (family fields, weight renames, bills) with its binding attached, instead of the generic config of its facts alone. The engine then sizes and bills the pack as it does that type, so the plugin must match the engine's layout for that type. A pack the engine cannot parse keeps the generic config. Read through `wantsEngineConfig`. |
+| `scaling` | `ScalingFacts` | `.{}` | The rope scaling this pack can be booted into, for a client that offers it. Read through `scalingOf`. |
+
+### `ScalingFacts` (extern struct)
+
+A plugin's answer to "how is this pack's rope extended": the JSON object a client deep-merges as the model's `config_overrides`, and the context that document resolves to. Which arch scales, how far, and where the block sits in its config.json is the plugin's knowledge, so a client renders this and invents nothing. Both are empty when the pack ships the rope it wants or the plugin offers no scaling. `overrides` is owned by the parse.
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `size` | `u32` | `@sizeOf(ScalingFacts)` |  |
+| `overrides` | `Str` | `.{}` |  |
+| `window` | `u32` | `0` | The longest context `overrides` resolves to; 0 with no scaling. |
 
 ### `Shape` (extern struct)
 
@@ -832,6 +852,8 @@ A plugin's opaque per-slot state beside the KV cache, under the RAM prefix cache
 | `import_plan` | `*const fn (m: *anyopaque, header: Str, out_peak_bytes: *u64) callconv(.c) Verdict` |  | Allocation-free validation of the complete header/inventory against the loaded instance. Reports the additional simultaneous load/construction/restore peak, including MLX copy scratch. Disk hooks may return named `.unsupported` while the instance retains its RAM snapshot capability. |
 | `export_arrays` | `*const fn (m: *anyopaque, snap: Handle, out: *AuxExport) callconv(.c) Verdict` |  | Exports used rows, not spare capacity, into caller-owned storage; insufficient capacity is named. |
 | `import_arrays` | `*const fn (m: *anyopaque, ids: Span(u32), header: Str, arrays: Span(AuxTensor), out: *Handle) callconv(.c) Verdict` |  | Borrows all inputs; validates every name/shape/dtype before allocating destination state. Success returns an evaluated, independent snapshot with growth headroom; failure frees partial state and leaves out null. |
+| `import_plan_details` | `?*const fn (m: *anyopaque, header: Str, out: *AuxImportPlan) callconv(.c) Verdict` | `null` |  |
+| `settings_key` | `?*const fn (m: *anyopaque) callconv(.c) u64` | `null` | A hash of this loaded instance's settings that change the bytes it caches, beyond the engine's own (a numerics lever, the arm the load chose). Hosts refuse a peer's entry when it differs; null contributes nothing. |
 
 ### `CacheHooks` (extern struct)
 
@@ -880,6 +902,16 @@ A drafter the model carries in its own forward (DSpark); stages and block are `S
 | `group_width` | `?*const fn (m: *anyopaque) callconv(.c) u32` | `null` | The most slots whose rounds verify as one forward to the benefit of each on this GPU (where more slots decode, they decode plain in the batched group). Null = no limit past the plugin's own. |
 | `step_group` | `?*const fn (m: *anyopaque, fs: [*]const Forward, outs: [*]ForwardOut, n: u32) callconv(.c) Verdict` | `null` | One complete round (draft, verify, accept and commit) for `n` requests at once, greedy or sampled (each lane reads its own sampling params and seed from `fs[k]`), writing each lane's committed block into `outs[k].round`. Null = use `step` / `verify_group` + `finish_group`. Read only when `size` reaches it. |
 | `default_typical` | `?*const fn (m: *anyopaque, delta: *f32, eps: *f32) callconv(.c) bool` | `null` | The typical acceptance (`--mtp-typical`'s rule, LOSSY) a sampled round takes when the request, its model's settings and the launch set none: writes the pair (`delta`, `eps`) and answers true; false = the exact rule. A plugin answers true only under a lossy setting of its own. Null = exact. Read it only when `size` reaches it. |
+
+### `PassHooks` (extern struct)
+
+A model that sizes and cuts its own prompt passes (`ModelTable.passes`) in place of the engine's chunk ladder and its cap. The engine then bills every pass with the model's `Bill.prefill_bytes`, which such a model must set.
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `size` | `u32` | `@sizeOf(PassHooks)` |  |
+| `widest` | `*const fn (p: *const Parsed, budget: u64, context: u64, explicit: u32, ladder: u32) callconv(.c) u32` |  | At load: the widest prompt pass whose working set (`Bill.prefill_bytes` at that width) fits `budget` bytes, the share the engine sizes a chunk against, for a context of `context` tokens. `explicit` is the launch's `--prefill-chunk` (0 = none), `ladder` the chunk the engine's ladder pinned. 0 = no passes of its own on this load: the ladder's chunk stands. |
+| `chunk` | `*const fn (p: *const Parsed, rows: u64, widest: u32) callconv(.c) u32` |  | The chunk a prompt of `rows` rows runs at under the pinned pass `widest`; 0 = the engine's chunk. |
 
 ### `TrunkWeight` (enum(u8))
 
@@ -1057,6 +1089,7 @@ A model plugin's table, exported as `exportName(name, version)`. `claims` and `p
 | `weights` | `*const WeightHooks` |  |  |
 | `meters` | `?*const fn (m: *anyopaque, slot: u32, out: *Str) callconv(.c) void` | `null` | `slot`'s arm counters for its request's summary lines (each a full log line), in memory the plugin owns until the next call on `m`; the counters reset. |
 | `speech` | `?*const SpeechHooks` | `null` |  |
+| `passes` | `?*const PassHooks` | `null` | The model sizes and cuts its own prompt passes; null = the engine's chunk ladder. Read it only when `size` reaches it (`passHooks`). |
 
 ### `declaresMode(caps: Caps, mode: Mode) bool`
 

@@ -345,6 +345,7 @@ test "driver: streamed plugin room follows its own bill and preserves the margin
         }
     };
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &Probe.bill;
     var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true } } };
     var cfg = ModelConfig{ .plugin = &binding };
@@ -366,6 +367,7 @@ test "driver: a streamed built-in GLM's room is the ceiling less the engine's GL
         }
     };
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &Probe.empty;
     var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true } } };
     var cfg = @import("../admission/bills_test.zig").glm5TestConfig();
@@ -407,6 +409,7 @@ test "driver: a streamed plugin's room bills the widest chunk the engine runs: a
     const saved = gen.prefillCli().*;
     defer gen.prefillCli().* = saved;
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &Probe.bill;
     var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true } } };
     // A model with a score sheet (Ling's MLA): the default 8192, an explicit 4096, an explicit 16384.
@@ -445,6 +448,7 @@ test "driver: a streamed built-in GLM's decode room is the ceiling less the engi
         }
     };
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &Probe.empty;
     var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true } } };
     var cfg = @import("../admission/bills_test.zig").glm5TestConfig();
@@ -470,6 +474,7 @@ test "driver: a streamed built-in GLM's bills grow from the rooms' cell to its c
         }
     };
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &Probe.empty;
     var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true } } };
     var cfg = @import("../admission/bills_test.zig").glm5TestConfig();
@@ -535,6 +540,7 @@ test "driver: a streamed Ling's prompt is billed at the chunk the engine runs fo
     defer gen.prefillCli().* = saved;
     gen.prefillCli().* = .{ .override = 4096, .explicit = true };
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &Probe.scoresBill;
     var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true } } };
     var cfg = try model.parseConfigFromJson(t.allocator, @embedFile("../../../fixtures/model-configs/bailing_hybrid-ling-3.1-flash-exl3-2.60bpw.json"));
@@ -630,6 +636,7 @@ test "driver: a whole-prompt pass is billed the checkpoints the engine's plan fi
         server.launch().* = saved_launch;
     }
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &CheckpointProbe.bill;
     var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true, .whole_prompt_prefill = true } } };
     var cfg = try model.parseConfigFromJson(t.allocator, @embedFile("../../../fixtures/model-configs/bailing_hybrid-ling-3.1-flash-exl3-2.60bpw.json"));
@@ -737,6 +744,7 @@ test "driver: a whole-prompt pass's checkpoints are billed at the plugin's check
     gen.prefillCli().* = .{};
     defaultCheckpointLaunch();
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &CheckpointProbe.bill;
     var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true, .whole_prompt_prefill = true } } };
     var cfg = try model.parseConfigFromJson(t.allocator, @embedFile("../../../fixtures/model-configs/bailing_hybrid-ling-3.1-flash-exl3-2.60bpw.json"));
@@ -764,6 +772,7 @@ test "driver: a whole-prompt pass's checkpoints are billed at the plugin's check
     p.caps.streamed_weights = true;
     p.caps.whole_prompt_prefill = true;
     var v41_table: abi.ModelTable = undefined;
+    v41_table.passes = null;
     v41_table.bill = &v41_bill.bill;
     var v41_binding: plugin_config.Binding = .{ .table = &v41_table, .parsed = p };
     var ds = try model.parseConfigFromJson(t.allocator, json);
@@ -790,6 +799,7 @@ test "driver: a streamed GLM, which forms no score sheet, keeps the base chunk a
         }
     };
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &Probe.empty;
     var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true } } };
     var cfg = @import("../admission/bills_test.zig").glm5TestConfig();
@@ -823,6 +833,7 @@ test "driver: a streamed Ling's decode room is the ceiling less the engine's dec
         }
     };
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &Probe.bill;
     var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true }, .spec = .{ .mtp_layout = .in_checkpoint } } };
     var cfg = try model.parseConfigFromJson(t.allocator, @embedFile("../../../fixtures/model-configs/bailing_hybrid-ling-3.0-tiny-4bit.json"));
@@ -879,6 +890,7 @@ test "driver: Ling's decode room leaves GLM's rooms as they were: the built-in's
         }
     };
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &Probe.empty;
     var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true }, .spec = .{ .mtp_layout = .in_checkpoint } } };
     var cfg = @import("../admission/bills_test.zig").glm5TestConfig();
@@ -964,6 +976,7 @@ fn streamedBinding(table: *abi.ModelTable, bill: @FieldType(abi.ModelTable, "bil
 
 test "driver: a streamed model outside GLM's and Ling's names whose bill sets decode_room billed gets its own decode room" {
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     var binding = streamedBinding(&table, &FlagProbe.pricedBilled);
     var toy = try FlagCfg.init(&binding, "toy_hybrid");
     defer toy.deinit();
@@ -976,6 +989,7 @@ test "driver: a streamed model outside GLM's and Ling's names whose bill sets de
 
 test "driver: a streamed GLM that prices its own prompt and sets decode_room billed gets its own decode room" {
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     var binding = streamedBinding(&table, &FlagProbe.pricedBilled);
     var cfg = @import("../admission/bills_test.zig").glm5TestConfig();
     cfg.plugin = &binding;
@@ -985,6 +999,7 @@ test "driver: a streamed GLM that prices its own prompt and sets decode_room bil
 
 test "driver: a streamed GLM whose decode_room holds the unnamed value 2 keeps the by-name decode rule" {
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     var binding = streamedBinding(&table, &FlagProbe.unnamed2);
     var cfg = @import("../admission/bills_test.zig").glm5TestConfig();
     cfg.plugin = &binding;
@@ -994,6 +1009,7 @@ test "driver: a streamed GLM whose decode_room holds the unnamed value 2 keeps t
 
 test "driver: a plugin's bill at the current size that leaves its flags alone keeps the by-name decode rule" {
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     var binding = streamedBinding(&table, &FlagProbe.termsOnly);
     // GLM's shape (no prompt bill of its own): decode-billed by name.
     var glm = @import("../admission/bills_test.zig").glm5TestConfig();
@@ -1015,6 +1031,7 @@ test "driver: a plugin's bill at the current size that leaves its flags alone ke
 
 test "driver: an older plugin's bill, sized before its flags, keeps the by-name decode rule" {
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     var binding = streamedBinding(&table, &FlagProbe.olderTerms);
     var glm = @import("../admission/bills_test.zig").glm5TestConfig();
     glm.plugin = &binding;

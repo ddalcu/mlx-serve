@@ -717,6 +717,7 @@ test "ungatedHotCacheAsk: a streamed bank's GLM or Ling asks no more than the ho
     const t = std.testing;
     const term = @import("glm5_bill.zig").GLM5_HOT_CACHE_BYTES;
     var table: StreamedProbe.abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &StreamedProbe.empty;
     table.cache = &.{};
     var binding: @import("../plugin/config.zig").Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true } } };
@@ -755,6 +756,7 @@ test "ungatedHotCacheAsk: a streamed plugin that prices its own prompt is held t
     const t = std.testing;
     const term = @import("glm5_bill.zig").GLM5_HOT_CACHE_BYTES;
     var table: StreamedProbe.abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &StreamedProbe.priced;
     table.cache = &.{};
     var binding: @import("../plugin/config.zig").Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true } } };
@@ -798,6 +800,7 @@ test "ungatedHotCacheAsk: a streamed plugin that prices its own prompt is held t
 test "ungatedHotCacheAsk: an unstreamed GLM or Ling keeps one session" {
     const t = std.testing;
     var table: StreamedProbe.abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &StreamedProbe.empty;
     table.cache = &.{};
     var binding: @import("../plugin/config.zig").Binding = .{ .table = &table };
@@ -831,6 +834,8 @@ test "a streamed GLM's load-time hot-cache budget fits the bill's hot-cache term
     memory_ceiling.overrides().machine_free = .{ .idle = 300 * GB, .request = 300 * GB };
 
     var table: StreamedProbe.abi.ModelTable = undefined;
+
+    table.passes = null;
     table.bill = &StreamedProbe.empty;
     table.cache = &.{};
     var binding: @import("../plugin/config.zig").Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true } } };
@@ -866,6 +871,7 @@ test "hot-cache plan: outside plugin bill kv_per_token, fixed_slot_bytes, and pr
         }
     };
     var table: StreamedProbe.abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &Outside.bill;
     table.cache = @import("../../../plugins/deepseek_v41/plugin.zig").table.cache;
     var binding: @import("../plugin/config.zig").Binding = .{

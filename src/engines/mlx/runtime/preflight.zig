@@ -790,6 +790,7 @@ test "the preflight bills the MTP bind's coarse head where the load carries a he
     try std.testing.expectEqual(@as(u64, 281_673_728), mtpCoarseBytes(&c, true));
     try std.testing.expectEqual(@as(u64, 0), mtpCoarseBytes(&c, false));
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     var binding: @import("../plugin/config.zig").Binding = .{ .table = &table, .parsed = .{ .spec = .{ .mtp_layout = .in_checkpoint } } };
     c.plugin = &binding;
     try std.testing.expectEqual(@as(u64, 281_673_728), mtpCoarseBytes(&c, false));
