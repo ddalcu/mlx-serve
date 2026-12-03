@@ -1765,10 +1765,11 @@ pub fn nativeStepGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []cons
 /// The most slots one group round carries (the plugin's `max_open`).
 pub const max_native_group = 16;
 
-/// Whether the served drafter opens the verifies of several slots as one forward (`NativeDrafter.verify_group`).
+/// Whether the served drafter opens the verifies of several slots as one forward (`NativeDrafter.verify_group`), on this
+/// load: a drafter whose group carries one slot (`group_width` 1: a load whose module batches no verify) runs solo rounds.
 pub fn nativeGroups(xfm: *const Transformer) bool {
     const nd = nativeDrafter(xfm) orelse return false;
-    return nd.verify_group != null and nd.finish_group != null;
+    return nd.verify_group != null and nd.finish_group != null and nativeGroupWidth(xfm) > 1;
 }
 
 /// The most slots a group round carries to the benefit of each (`NativeDrafter.group_width`).
@@ -2827,6 +2828,45 @@ test "plugin driver: a native round and a finish move moe_seq_offset with cache.
     try t.expectEqual(@as(u64, 21), try nativeFinish(&x, &ctx, 1));
     try t.expectEqual(@as(usize, 21), kv.step);
     try t.expectEqual(kv.step, off);
+}
+
+// Bar: a served drafter groups slots only where its load batches them: verify_group and finish_group set and a
+// group_width past 1 (none = the engine's most); width 1 (a load whose module batches no verify) runs solo rounds.
+test "plugin driver: a native drafter whose group carries one slot runs solo rounds" {
+    const t = std.testing;
+    const Fake = struct {
+        var width: u32 = 1;
+        fn step(_: *anyopaque, _: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            return .ok;
+        }
+        fn verifyGroup(_: *anyopaque, _: [*]const abi.Forward, _: [*]abi.ForwardOut, _: u32) callconv(.c) abi.Verdict {
+            return .ok;
+        }
+        fn finishGroup(_: *anyopaque, _: [*]const u32, _: [*]const u32, _: [*]abi.ForwardOut, _: u32) callconv(.c) abi.Verdict {
+            return .ok;
+        }
+        fn groupWidth(_: *anyopaque) callconv(.c) u32 {
+            return width;
+        }
+        var drafter: abi.NativeDrafter = .{ .step = &step, .verify_group = &verifyGroup, .finish_group = &finishGroup, .group_width = &groupWidth };
+        const spec: abi.SpecHooks = .{ .native_drafter = &drafter };
+        const cache: abi.CacheHooks = .{};
+        const weights: abi.WeightHooks = .{};
+        const table: abi.ModelTable = .{ .name = .of("native_fixture"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = &cache, .spec = &spec, .weights = &weights };
+    };
+    var m: u8 = 0;
+    var bound: Bound = .{ .table = &Fake.table, .model = &m, .positions = .hybrid };
+    var x: Transformer = undefined;
+    x.plugin = &bound;
+    try t.expect(!nativeGroups(&x));
+    Fake.width = 4;
+    try t.expect(nativeGroups(&x));
+    try t.expectEqual(@as(u32, 4), nativeGroupWidth(&x));
+    Fake.drafter.group_width = null;
+    try t.expect(nativeGroups(&x));
+    try t.expectEqual(@as(u32, max_native_group), nativeGroupWidth(&x));
+    Fake.drafter.finish_group = null;
+    try t.expect(!nativeGroups(&x));
 }
 
 // Bar: a finished slot's sequence is kept for a native drafter; a later prompt names the slot it repeats furthest, how
