@@ -504,10 +504,10 @@ pub const NgramTable = struct {
     }
 
     /// Only the inference thread may use the reader pool or update its measured policy.
-    fn refreshAfterWarm(self: *const NgramTable) void {
+    fn refreshAfterWarm(self: *const NgramTable, rows: usize) void {
         const p = self.pool orelse return;
-        if (plePrefillPrefetchMode() == .kv_gated and p.warm_finished.swap(false, .acq_rel))
-            self.calibrate(.warmed);
+        if (plePrefillPrefetchMode() != .kv_gated) return;
+        if (p.warm_finished.swap(false, .acq_rel)) self.calibrate(.warmed) else if (p.recheckDue(rows)) self.calibrate(.recheck);
     }
 
     fn calibrate(self: *const NgramTable, phase: CalibrationPhase) void {
@@ -526,7 +526,7 @@ pub const NgramTable = struct {
         for (0..PLE_CALIBRATION_TRIALS) |trial| {
             var serial_rows: [PLE_CALIBRATION_ROWS]i64 = undefined;
             var pool_rows: [PLE_CALIBRATION_ROWS]i64 = undefined;
-            calibrationRows(self.rows, &serial_rows, &pool_rows, phase, trial);
+            calibrationRows(self.rows, &serial_rows, &pool_rows, phase, @as(usize, p.rechecks) * PLE_CALIBRATION_TRIALS + trial);
             var sw = io_util.Stopwatch.init(io);
             self.gatherSerial(&serial_rows, out);
             serial_ns[trial] = sw.read();
@@ -538,13 +538,16 @@ pub const NgramTable = struct {
         const pool = medianNs(&pool_ns);
         if (serial == 0 or pool == 0) return;
         p.recordCalibration(.{ .serial_ns = serial, .pool_ns = pool, .phase = phase });
-        log.info("[qwen4] ngram gather calibration ({s}): {s} (median of {d} trials, {d} rows per arm: serial {d:.2} ms, pool {d:.2} ms)\n", .{
+        var next_buf: [64]u8 = undefined;
+        const next: []const u8 = if (p.recheck_in == 0) "" else std.fmt.bufPrint(&next_buf, "; re-measure {d}/{d} after {d} prefill gathers", .{ p.rechecks + 1, PLE_RECHECKS, p.recheck_in }) catch "";
+        log.info("[qwen4] ngram gather calibration ({s}): {s} (median of {d} trials, {d} rows per arm: serial {d:.2} ms, pool {d:.2} ms){s}\n", .{
             @tagName(phase),
             if (p.prefer_pool) "POOLED" else "SERIAL",
             PLE_CALIBRATION_TRIALS,
             PLE_CALIBRATION_ROWS,
             @as(f64, @floatFromInt(serial)) / 1e6,
             @as(f64, @floatFromInt(pool)) / 1e6,
+            next,
         });
     }
 
@@ -690,7 +693,7 @@ pub const NgramTable = struct {
         const need: usize = self.partLen(0) + 2 * self.partLen(1);
         // Avoid pool wakeups on resident tables unless calibration or long KV warrants them.
         const wide = row_ids.len > PrefetchPool.MAX_ROWS;
-        if (wide) self.refreshAfterWarm();
+        if (wide) self.refreshAfterWarm(row_ids.len);
         const prefer_pool = if (self.pool) |p| p.prefer_pool else false;
         const wide_ok = !wide or plePrefillPrefetchEnabled(kv_len, prefer_pool);
         // Announce the arm that actually runs, not the lever that permits it.
@@ -794,6 +797,9 @@ const PrefetchPool = struct {
     warm_finished: std.atomic.Value(bool) = .init(false),
     prefer_pool: bool = false,
     calib: Calibration = .{},
+    /// Re-measures of a POOLED warm verdict so far, and prefill-width gathers to the next (0 = none due).
+    rechecks: u8 = 0,
+    recheck_in: u32 = 0,
     mu: std.Io.Mutex = .init,
     cv: std.Io.Condition = .init,
     gen: u64 = 0,
@@ -810,6 +816,18 @@ const PrefetchPool = struct {
     fn recordCalibration(self: *PrefetchPool, result: Calibration) void {
         self.calib = result;
         self.prefer_pool = plePrefillPrefetchArm(result.serial_ns, result.pool_ns);
+        // A warm pool win can be a snapshot of a page cache still refilling the table; a serial win stands.
+        const again = result.phase != .load and self.prefer_pool and self.rechecks < PLE_RECHECKS;
+        self.recheck_in = if (again) @as(u32, PLE_RECHECK_FIRST) << @intCast(2 * self.rechecks) else 0;
+    }
+
+    /// Counts prefill-width gathers down to the next re-measure; true when it is due.
+    fn recheckDue(self: *PrefetchPool, rows: usize) bool {
+        if (self.recheck_in == 0 or rows < PREFILL_SAY_MIN_ROWS) return false;
+        self.recheck_in -= 1;
+        if (self.recheck_in != 0) return false;
+        self.rechecks += 1;
+        return true;
     }
 
     fn create() !*PrefetchPool {
@@ -916,7 +934,11 @@ pub const PrefillPrefetchMode = enum { off, kv_gated, on };
 
 const PLE_CALIBRATION_ROWS = 128;
 const PLE_CALIBRATION_TRIALS = 5;
-const CalibrationPhase = enum { load, warmed };
+const PLE_CALIBRATION_STRIPES = 64;
+/// Prefill-width gathers before a POOLED warm verdict's first re-measure; each later one waits 4x longer.
+const PLE_RECHECK_FIRST = 16;
+const PLE_RECHECKS = 6;
+const CalibrationPhase = enum { load, warmed, recheck };
 const Calibration = struct { serial_ns: u64 = 0, pool_ns: u64 = 0, phase: CalibrationPhase = .load };
 
 fn medianNs(samples: []u64) u64 {
@@ -924,17 +946,23 @@ fn medianNs(samples: []u64) u64 {
     return samples[samples.len / 2];
 }
 
-/// Fresh rows per phase and trial, so no trial reads pages an earlier one faulted in.
+/// Fresh rows per phase and trial, so no trial reads pages an earlier one faulted in. Each arm owns every other
+/// stripe: both span the whole file on disjoint rows, since a front-to-back warm can leave one end less cached.
 fn calibrationRows(rows: u64, serial_rows: []i64, pool_rows: []i64, phase: CalibrationPhase, trial: usize) void {
-    const half = rows / 2;
-    var seed: u64 = (if (phase == .load) SPLITMIX_GAMMA else SPLITMIX_M1) +% @as(u64, trial) *% SPLITMIX_M2;
-    for (serial_rows) |*r| {
-        r.* = @intCast(splitmix64(seed) % half);
-        seed +%= SPLITMIX_GAMMA;
-    }
-    for (pool_rows) |*r| {
-        r.* = @intCast(half + splitmix64(seed) % (rows - half));
-        seed +%= SPLITMIX_GAMMA;
+    const stripe = @max(1, rows / (2 * PLE_CALIBRATION_STRIPES));
+    const span = rows / (2 * stripe) * stripe;
+    const base: u64 = switch (phase) {
+        .load => SPLITMIX_GAMMA,
+        .warmed => SPLITMIX_M1,
+        .recheck => SPLITMIX_M2,
+    };
+    var seed: u64 = base +% @as(u64, trial) *% SPLITMIX_M2;
+    for ([_][]i64{ serial_rows, pool_rows }, 0..) |arm_rows, arm| {
+        for (arm_rows) |*r| {
+            const k = splitmix64(seed) % span;
+            r.* = @intCast((2 * (k / stripe) + @as(u64, arm)) * stripe + k % stripe);
+            seed +%= SPLITMIX_GAMMA;
+        }
     }
 }
 
@@ -1314,23 +1342,75 @@ test "ngram prefill calibration: one slow sample does not pick the arm" {
     try testing.expect(plePrefillPrefetchArm(medianNs(&cold_serial), medianNs(&cold_pool)));
 }
 
-test "ngram prefill calibration: sampled rows are bounded and disjoint" {
+test "ngram prefill calibration: both arms sample the whole table, on disjoint rows" {
     for ([_]u64{ 256, 257, 320_000_000 }) |rows| {
         var serial_rows: [PLE_CALIBRATION_ROWS]i64 = undefined;
         var pool_rows: [PLE_CALIBRATION_ROWS]i64 = undefined;
         calibrationRows(rows, &serial_rows, &pool_rows, .load, 0);
         const load_rows = serial_rows;
-        for ([_]CalibrationPhase{ .load, .warmed }) |phase| {
-            for (0..PLE_CALIBRATION_TRIALS) |trial| {
+        for ([_]CalibrationPhase{ .load, .warmed, .recheck }) |phase| {
+            for (0..PLE_CALIBRATION_TRIALS * (PLE_RECHECKS + 1)) |trial| {
                 calibrationRows(rows, &serial_rows, &pool_rows, phase, trial);
-                for (serial_rows) |r| try testing.expect(r >= 0 and r < rows / 2);
-                for (pool_rows) |r| try testing.expect(r >= rows / 2 and r < rows);
+                var low = [2]usize{ 0, 0 };
+                for (serial_rows) |r| {
+                    try testing.expect(r >= 0 and r < rows);
+                    try testing.expect(std.mem.indexOfScalar(i64, &pool_rows, r) == null);
+                    if (r < rows / 2) low[0] += 1;
+                }
+                for (pool_rows) |r| {
+                    try testing.expect(r >= 0 and r < rows);
+                    if (r < rows / 2) low[1] += 1;
+                }
+                // A warm read front to back caches one end of the table better: each arm samples both.
+                for (low) |n| try testing.expect(n >= PLE_CALIBRATION_ROWS / 4 and n <= PLE_CALIBRATION_ROWS * 3 / 4);
             }
         }
         try testing.expect(!std.mem.eql(i64, &load_rows, &serial_rows));
         calibrationRows(rows, &serial_rows, &pool_rows, .load, 1);
         if (rows > 1 << 20) try testing.expect(!std.mem.eql(i64, &load_rows, &serial_rows));
+        var recheck_rows: [PLE_CALIBRATION_ROWS]i64 = undefined;
+        calibrationRows(rows, &recheck_rows, &pool_rows, .recheck, PLE_CALIBRATION_TRIALS);
+        calibrationRows(rows, &serial_rows, &pool_rows, .recheck, 2 * PLE_CALIBRATION_TRIALS);
+        if (rows > 1 << 20) try testing.expect(!std.mem.eql(i64, &recheck_rows, &serial_rows));
     }
+}
+
+test "ngram prefill calibration: a POOLED warm verdict is re-measured, a SERIAL one stands" {
+    const wide = PREFILL_SAY_MIN_ROWS;
+    const cold_serial: Calibration = .{ .serial_ns = 11_340_000, .pool_ns = 490_000, .phase = .warmed };
+    // The load verdict precedes the warm: only a warm verdict schedules re-measures.
+    var pool: PrefetchPool = .{};
+    pool.recordCalibration(.{ .serial_ns = 10_380_000, .pool_ns = 1_050_000, .phase = .load });
+    try testing.expect(pool.prefer_pool);
+    for (0..4 * PLE_RECHECK_FIRST) |_| try testing.expect(!pool.recheckDue(wide));
+    // Every 4x more prefill-width gathers, a bounded number of times; warmup and verify widths never count.
+    pool.recordCalibration(cold_serial);
+    var gap: usize = PLE_RECHECK_FIRST;
+    for (0..PLE_RECHECKS) |_| {
+        for (0..gap - 1) |_| {
+            try testing.expect(!pool.recheckDue(wide - 1));
+            try testing.expect(!pool.recheckDue(wide));
+        }
+        try testing.expect(pool.recheckDue(4544));
+        pool.recordCalibration(.{ .serial_ns = cold_serial.serial_ns, .pool_ns = cold_serial.pool_ns, .phase = .recheck });
+        try testing.expect(pool.prefer_pool);
+        gap *= 4;
+    }
+    for (0..2 * gap) |_| try testing.expect(!pool.recheckDue(wide));
+
+    // A re-measure that reads SERIAL settles the boot.
+    var settled: PrefetchPool = .{};
+    settled.recordCalibration(cold_serial);
+    for (0..PLE_RECHECK_FIRST - 1) |_| try testing.expect(!settled.recheckDue(wide));
+    try testing.expect(settled.recheckDue(wide));
+    settled.recordCalibration(.{ .serial_ns = 360_000, .pool_ns = 570_000, .phase = .recheck });
+    try testing.expect(!settled.prefer_pool);
+    for (0..1 << 16) |_| try testing.expect(!settled.recheckDue(wide));
+
+    var serial: PrefetchPool = .{};
+    serial.recordCalibration(.{ .serial_ns = 420_000, .pool_ns = 570_000, .phase = .warmed });
+    try testing.expect(!serial.prefer_pool);
+    for (0..1 << 16) |_| try testing.expect(!serial.recheckDue(wide));
 }
 
 test "ngram table: a split GGUF's IQ4_NL table reads in place from the shard that holds it" {
@@ -1565,6 +1645,26 @@ test "ngram prefill gather: 4096 rows through the pool equal the direct mmap rea
     const after_refresh = pool.runs.load(.monotonic);
     t.gather(ids, got, 0);
     try testing.expectEqual(after_refresh + @as(u64, if (pool.prefer_pool) ROWS / PrefetchPool.MAX_ROWS else 0), pool.runs.load(.monotonic));
+
+    // A POOLED warm verdict re-measures through both real arms at its 16th prefill gather; overrides never count.
+    pool.recordCalibration(.{ .serial_ns = 11_340_000, .pool_ns = 490_000, .phase = .warmed });
+    ple_prefill_prefetch_override = true;
+    for (0..PLE_RECHECK_FIRST) |_| t.gather(ids, got, 0);
+    ple_prefill_prefetch_override = null;
+    t.gather(dec, d_got, 0);
+    t.gather(warm, w_out, 0);
+    for (0..PLE_RECHECK_FIRST - 1) |_| {
+        const r0 = pool.runs.load(.monotonic);
+        t.gather(ids, got, 0);
+        try testing.expectEqual(r0 + ROWS / PrefetchPool.MAX_ROWS, pool.runs.load(.monotonic));
+    }
+    try testing.expectEqual(CalibrationPhase.warmed, pool.calib.phase);
+    const before_recheck = pool.runs.load(.monotonic);
+    t.gather(ids, got, 0);
+    try testing.expectEqual(CalibrationPhase.recheck, pool.calib.phase);
+    const calibration_runs: u64 = PLE_CALIBRATION_TRIALS * PLE_CALIBRATION_ROWS / PrefetchPool.MAX_ROWS;
+    try testing.expectEqual(before_recheck + calibration_runs + @as(u64, if (pool.prefer_pool) ROWS / PrefetchPool.MAX_ROWS else 0), pool.runs.load(.monotonic));
+    try testing.expectEqualSlices(f32, ref, got);
 }
 
 test "ngram table warm: touches the whole file in the background; close() joins mid-warm" {
