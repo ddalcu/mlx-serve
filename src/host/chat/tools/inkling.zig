@@ -9,7 +9,7 @@ const INKLING_INVOKE_TAG = @import("../reasoning/inkling.zig").INKLING_INVOKE_TA
 const parseToolCalls = @import("parse.zig").parseToolCalls;
 const ParsedToolCall = @import("parse.zig").ParsedToolCall;
 const balancedJsonObject = @import("json_infer.zig").balancedJsonObject;
-const looseRepairToolCallJson = @import("json_repair.zig").looseRepairToolCallJson;
+const parseLooseJsonObject = @import("json_repair.zig").parseLooseJsonObject;
 
 /// A tool-name character per the identifier alphabet every template family's
 /// names draw from. The Inkling NAME is glued directly to the invoke marker,
@@ -75,22 +75,16 @@ pub fn parseInklingToolCalls(allocator: std.mem.Allocator, text: []const u8, cal
             // Only a balanced body is loose-repaired; a truncated one still ships NAME + `{}` (never fragments).
             var recovered = false;
             if (balanced and isCleanBodyEnd(text[pos..])) {
-                if (looseRepairToolCallJson(allocator, body)) |repaired| {
-                    defer allocator.free(repaired);
-                    if (std.json.parseFromSlice(std.json.Value, allocator, repaired, .{})) |reparsed| {
-                        defer reparsed.deinit();
-                        if (reparsed.value == .object) {
-                            const extracted = try extractInklingFields(allocator, reparsed.value, prefix_name);
-                            if (extracted.args_json != null) {
-                                name = extracted.name;
-                                args_json = extracted.args_json;
-                                recovered = true;
-                                log.info("  [tool-parse] loose-repair recovered mangled Inkling tool-call JSON\n", .{});
-                            } else {
-                                allocator.free(extracted.name);
-                            }
-                        }
-                    } else |_| {}
+                if (parseLooseJsonObject(allocator, body, "recovered mangled Inkling tool-call JSON")) |reparsed| {
+                    defer reparsed.deinit();
+                    const extracted = try extractInklingFields(allocator, reparsed.value, prefix_name);
+                    if (extracted.args_json != null) {
+                        name = extracted.name;
+                        args_json = extracted.args_json;
+                        recovered = true;
+                    } else {
+                        allocator.free(extracted.name);
+                    }
                 }
             }
             if (!recovered) {
@@ -175,15 +169,9 @@ fn salvageArgs(allocator: std.mem.Allocator, body: []const u8) !?[]const u8 {
         } else |_| {}
         const after_obj = std.mem.trim(u8, value[obj.len..], " \t\r\n");
         if (after_obj.len == 0 or std.mem.eql(u8, after_obj, "}")) {
-            if (looseRepairToolCallJson(allocator, obj)) |repaired| {
-                defer allocator.free(repaired);
-                if (std.json.parseFromSlice(std.json.Value, allocator, repaired, .{})) |reparsed| {
-                    defer reparsed.deinit();
-                    if (reparsed.value == .object) {
-                        log.info("  [tool-parse] loose-repair salvaged Inkling args object\n", .{});
-                        return try std.json.Stringify.valueAlloc(allocator, reparsed.value, .{});
-                    }
-                } else |_| {}
+            if (parseLooseJsonObject(allocator, obj, "salvaged Inkling args object")) |reparsed| {
+                defer reparsed.deinit();
+                return try std.json.Stringify.valueAlloc(allocator, reparsed.value, .{});
             }
         }
     }

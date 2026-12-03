@@ -824,6 +824,22 @@ const corpus = [_]Expect{
         .tool_arg_value = "out.py",
     },
     .{
+        .family = "inkling",
+        .name = "Inkling write with invalid backslash escape and raw control bytes",
+        .raw = "<|message_model|>write<|content_invoke_tool_json|>{\"name\":\"write\",\"args\":{\"path\":\"a.go\",\"content\":\"case c == '\\'':\n\treturn nil\"}}<|end_message|>",
+        .tool_name = "write",
+        .tool_arg_key = "content",
+        .tool_arg_value = "case c == '\\'':\n\treturn nil",
+    },
+    .{
+        .family = "inkling",
+        .name = "Inkling dropped comma before args with invalid escape inside args",
+        .raw = "<|message_model|>write<|content_invoke_tool_json|>{\"name\":\"write\"args\":{\"path\":\"a.go\",\"content\":\"case '\\'':\"}}<|end_message|>",
+        .tool_name = "write",
+        .tool_arg_key = "content",
+        .tool_arg_value = "case '\\'':",
+    },
+    .{
         // Verbatim capture from DeepSeek-V4-Flash via the ds4 engine
         // (MLX Core agent chat): tool name and each argument as
         // XML child elements, no JSON anywhere. Pre-fix this leaked as
