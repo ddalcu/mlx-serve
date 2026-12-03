@@ -579,8 +579,8 @@ pub const OP_DSV41_TP_LOAD = wire.op("dsv41_tp_load");
 pub const OP_DSV41_TP_DRAFT = wire.op("dsv41_tp_draft");
 /// Never sent: what a worker's `recvMsg` returns for a `Bell.pipe_byte` (`dsv41.tpWorkerPipe`).
 pub const OP_DSV41_TP_PIPE = wire.op("dsv41_tp_pipe");
-/// Tensor parallel: the ablation a state runs under (`dsv41.tpWorkerArm`): has (0 = none), its strength's bits and key,
-/// then its direction `[1, hidden]`.
+/// Tensor parallel: the ablation a state runs under (`dsv41.tpWorkerArm`), its write and read tables after the header;
+/// rows -1 = none.
 pub const OP_DSV41_TP_ARM = wire.OP_DSV41_TP_ARM;
 /// Tensor parallel for a `ModelTable.dist` plugin: one lockstep forward step (rows, pos, mode, logits, tok0/ids).
 pub const OP_PLUGIN_TP = wire.op("plugin_tp");
@@ -1822,13 +1822,14 @@ fn dsv41TpArm(gen: u64, w: ?*const dsv41_mod.AblationWire) anyerror!void {
     const hi: i32 = @intCast(gen >> 31);
     for (1..self.link.size) |k| {
         const x = w orelse {
-            try sendMsg(&self.link, .{ OP_DSV41_TP_ARM, lo, hi, 0, 0, 0, 0, 0 }, @intCast(k));
+            try sendMsg(&self.link, .{ OP_DSV41_TP_ARM, lo, hi, -1, 0, 0, 0, 0 }, @intCast(k));
             continue;
         };
         const key_lo: u32 = @truncate(x.key);
         const key_hi: u32 = @truncate(x.key >> 32);
-        try sendMsg(&self.link, .{ OP_DSV41_TP_ARM, lo, hi, 1, @bitCast(x.strength), @bitCast(key_lo), @bitCast(key_hi), 0 }, @intCast(k));
+        try sendMsg(&self.link, .{ OP_DSV41_TP_ARM, lo, hi, @intCast(x.rows), x.sites, @bitCast(x.strength), @bitCast(key_lo), @bitCast(key_hi) }, @intCast(k));
         try sendNow(&self.link, x.r, @intCast(k));
+        try sendNow(&self.link, x.q, @intCast(k));
     }
 }
 
@@ -2111,16 +2112,18 @@ fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: 
             OP_DSV41_TP_FREE => dsv41_mod.tpWorkerFree(m, &parked, joined(msg[1], msg[2])),
             OP_DSV41_TP_ARM => {
                 const gen = joined(msg[1], msg[2]);
-                if (msg[3] == 0) {
+                if (msg[3] < 0) {
                     try dsv41_mod.tpWorkerArm(m, gen, null);
                     continue;
                 }
-                const shape = [_]c_int{ 1, @intCast(m.cfg.hidden_size) };
+                const shape = [_]c_int{ @max(msg[3], 1), @intCast(m.cfg.hidden_size) };
                 const r = try queuedRecv(link, &shape, .float32, 0);
                 defer _ = mlx.mlx_array_free(r);
-                const key_lo: u32 = @bitCast(msg[5]);
-                const key_hi: u32 = @bitCast(msg[6]);
-                const arm: dsv41_mod.AblationWire = .{ .r = r, .strength = @bitCast(msg[4]), .key = @as(u64, key_hi) << 32 | key_lo };
+                const q = try queuedRecv(link, &shape, .float32, 0);
+                defer _ = mlx.mlx_array_free(q);
+                const key_lo: u32 = @bitCast(msg[6]);
+                const key_hi: u32 = @bitCast(msg[7]);
+                const arm: dsv41_mod.AblationWire = .{ .rows = @intCast(msg[3]), .sites = @intCast(msg[4]), .strength = @bitCast(msg[5]), .key = @as(u64, key_hi) << 32 | key_lo, .r = r, .q = q };
                 try dsv41_mod.tpWorkerArm(m, gen, &arm);
             },
             OP_DSV41_TP_SNAP => {
