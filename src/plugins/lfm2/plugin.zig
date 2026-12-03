@@ -334,5 +334,5 @@ test "lfm2 plugin: an lfm2_moe pack streams its experts with the logits of the s
         },
         .{ .name = "model.safetensors", .bytes = try t.bytes() },
     }) };
-    try @import("../../sdk/testing/conformance.zig").expectStreamedExperts(std.testing.io, a, plugin.name, &table, fx);
+    try @import("../../sdk/testing/conformance.zig").expectStreamedExperts(std.testing.io, a, plugin.name, &table, fx, null);
 }

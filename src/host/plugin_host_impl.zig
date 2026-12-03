@@ -72,16 +72,22 @@ pub const Builtin = struct {
 const Process = struct { builtin: Builtin = undefined, ready: bool = false };
 pub const process_shared = @import("../sdk/util/shared.zig").Shared(Process, "plugin_host_table", .{});
 
-/// The process's `Host` table, built on the first call and published (`host_table.zig`), where every model load reads
-/// it for its plugin (`LoadCtx.host`). The host's plugin startup calls it, before any model loads.
-pub fn processHost() *const abi.Host {
+/// The process's `Host` table, built on the first call: the one a served load and `plugin check` hand a plugin.
+pub fn processTable() *const abi.Host {
     const p = process_shared.get();
     if (!p.ready) {
         p.builtin.init(.{ .allocator = std.heap.c_allocator });
         p.ready = true;
     }
-    @import("host_table.zig").published.get().host = p.builtin.host();
     return p.builtin.host();
+}
+
+/// The process's `Host` table (`processTable`), published (`host_table.zig`), where every model load reads it for its
+/// plugin (`LoadCtx.host`). The host's plugin startup calls it, before any model loads.
+pub fn processHost() *const abi.Host {
+    const h = processTable();
+    @import("host_table.zig").published.get().host = h;
+    return h;
 }
 
 /// The quant plugins the host loaded (`outside.register`, at startup): the one claiming `block_json`.

@@ -419,5 +419,5 @@ test {
 test "qwen3 plugin: a qwen3_moe pack streams its experts with the logits of the same experts in memory" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    try @import("../../sdk/testing/conformance.zig").expectStreamedExperts(std.testing.io, arena.allocator(), plugin.name, &table, try fixtureOf(arena.allocator(), 4));
+    try @import("../../sdk/testing/conformance.zig").expectStreamedExperts(std.testing.io, arena.allocator(), plugin.name, &table, try fixtureOf(arena.allocator(), 4), null);
 }

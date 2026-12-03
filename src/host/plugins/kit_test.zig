@@ -11,6 +11,7 @@ const test_cache = @import("../../sdk/testing/cache_ops.zig");
 const sdk_dylib = @import("../../sdk/dylib.zig");
 const dylib_abi = @import("../../abi/dylib.zig");
 const model_abi = @import("../../abi/plugin.zig");
+const host_abi = @import("../../abi/host.zig");
 /// In the loader's order (file names sorted).
 const examples = [_][]const u8{ "_example", "_example_engine", "_example_media", "_example_quant" };
 
@@ -185,6 +186,50 @@ test "kit examples: a plugin with no fixture is told apart from one failing the 
 fn noFixture(_: *dylib_abi.Fixture) callconv(.c) dylib_abi.Verdict {
     return dylib_abi.Verdict.refuse(.unsupported, "no tiny form");
 }
+
+test "kit examples: plugin check hands a model's fixture load the process's Host table, so a load that reads its pack through format_claimant passes" {
+    var inst = try Installed.init();
+    defer inst.deinit();
+    const a = inst.arena.allocator();
+    const p = inst.set.plugins.items[0];
+    // The model example, its load first asking the host for the format of its pack's block (an outside runner's way).
+    FormatProbe.inner = @ptrCast(@alignCast(p.manifest.table));
+    FormatProbe.table = FormatProbe.inner.*;
+    FormatProbe.table.load = &FormatProbe.load;
+    var m = p.manifest.*;
+    m.table = &FormatProbe.table;
+    var probe = p;
+    probe.manifest = &m;
+    // A load handed no Host (a test host's conformance load) is refused by name.
+    var f: dylib_abi.Fixture = .{};
+    try testing.expect(m.fixture(&f).isOk());
+    defer m.fixture_free(&f);
+    try testing.expectError(error.Conformance, conformance.expectSubject(testing.io, a, .{ .name = p.name(), .table = .{ .model = &FormatProbe.table }, .fixture = try sdk_dylib.filesOf(a, &f) }));
+    // `plugin check` hands it the process's own table, as a served load gets it.
+    try cli.checkPlugin(testing.io, testing.allocator, probe);
+}
+
+/// The model example behind a load that reads its pack's format through `Host.format_claimant`.
+const FormatProbe = struct {
+    var inner: *const model_abi.ModelTable = undefined;
+    var table: model_abi.ModelTable = undefined;
+
+    fn load(ctx: *const model_abi.LoadCtx, out: *model_abi.Verdict) callconv(.c) ?*anyopaque {
+        const host = ctx.host orelse {
+            out.* = model_abi.Verdict.refuse(.failed, "format probe: no Host table");
+            return null;
+        };
+        const claimant = host_abi.formatClaimantOf(host) orelse {
+            out.* = model_abi.Verdict.refuse(.failed, "format probe: the Host has no format_claimant");
+            return null;
+        };
+        if (claimant(host.ctx, .of("{}"), .of("{}")) == null) {
+            out.* = model_abi.Verdict.refuse(.failed, "format probe: no format for the pack");
+            return null;
+        }
+        return inner.load(ctx, out);
+    }
+};
 
 test "kit examples: the model plugin's fixture pack tokenizes and renders its chat template as the server will" {
     var inst = try Installed.init();
