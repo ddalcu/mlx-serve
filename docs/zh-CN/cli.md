@@ -81,6 +81,7 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 | `--prefix-cache-disk N{MB,GB}` | 关闭 | SSD 层级：前缀能跨重启存活（11K Token 的重启 TTFT 从 5.9 s 降到 0.7 s） |
 | `--metrics` | 关闭 | Prometheus `/metrics` + `/` 上的实时仪表盘面板 |
 | `--api-key KEY` | 无 | 要求非 localhost 请求携带令牌（localhost 保持开放） |
+| `--api-key-file PATH` | 无 | 从文件读取密钥（适合 root/系统守护进程，密钥不出现在 argv 或环境变量中）：文件必须是服务器用户拥有的普通文件，权限 0600，去除首尾空白后非空且不超过 4095 字节；文件不合格则启动失败。`--api-key`、`--api-key-env`、`--api-key-file` 只能给一个 |
 | `--lan-share <all\|id,...>` | 关闭 | 通过 Bonjour 把列出的模型（或全部）共享到局域网 —— 只暴露推理，模型管理仍留在主机本地 |
 | `--lan-discover` | 关闭 | 发现其它 Mac 共享的模型：它们在 `/v1/models` 中以 `model@peer` 出现，请求会代理到那台 Mac |
 | `--lan-name NAME` | 主机名 | 其它 Mac 看到的 Bonjour 名称 |

@@ -152,32 +152,57 @@ class VoiceLoop {
     }
   }
 }
-function playSpeech(blob: Blob, signal: AbortSignal): Promise<void> {
+// 1-sample silent PCM WAV used to unlock an Audio element inside a user tap on iOS/iPadOS Safari.
+const SILENT_WAV =
+  "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+
+function unlockSpeechAudio(): HTMLAudioElement {
+  const audio = new Audio();
+  audio.muted = true;
+  audio.src = SILENT_WAV;
+  const reset = () => {
+    if (audio.src !== SILENT_WAV) return;
+    audio.pause();
+    audio.muted = false;
+  };
+  try {
+    void Promise.resolve(audio.play()).then(reset, reset);
+  } catch {
+    reset();
+  }
+  return audio;
+}
+
+function playSpeech(
+  blob: Blob,
+  signal: AbortSignal,
+  audio: HTMLAudioElement,
+): Promise<void> {
+  if (signal.aborted) return Promise.reject(Error(t("Voice stopped.")));
   return new Promise((resolve, reject) => {
-    const url = URL.createObjectURL(blob),
-      audio = new Audio(url);
+    const url = URL.createObjectURL(blob);
     let settled = false;
-    const finish = ( error: Error | undefined) => {
+    const finish = (error: Error | undefined) => {
       if (settled) return;
       settled = true;
+      audio.onended = null;
+      audio.onerror = null;
       audio.pause();
       audio.removeAttribute("src");
       audio.load();
       URL.revokeObjectURL(url);
       signal.removeEventListener("abort", abort);
-      audio.onended = null;
-      audio.onerror = null;
       if (error) reject(error);
       else resolve();
     };
     const abort = () => finish(Error(t("Voice stopped.")));
+    audio.onended = null;
+    audio.onerror = null;
+    audio.muted = false;
+    audio.src = url;
     audio.onended = () => finish(undefined);
     audio.onerror = () => finish(Error(t("Speech playback failed.")));
     signal.addEventListener("abort", abort, { once: true });
-    if (signal.aborted) {
-      abort();
-      return;
-    }
     audio
       .play()
       .catch(() =>
@@ -192,4 +217,4 @@ function playSpeech(blob: Blob, signal: AbortSignal): Promise<void> {
   });
 }
 
-export { voiceAvailable, speechChunks, VoiceLoop, playSpeech };
+export { voiceAvailable, speechChunks, VoiceLoop, unlockSpeechAudio, playSpeech };

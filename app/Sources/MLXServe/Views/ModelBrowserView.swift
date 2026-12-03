@@ -2076,93 +2076,97 @@ private struct LocalModelRow: View {
         appState.refreshModels()
     }
 
+    private var rowInfo: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            HStack(spacing: 6) {
+                // The READABLE name. `displayLabel` (the repo id, plus a
+                // quant suffix so two quants of one GGUF repo are two
+                // distinguishable rows) survives as the subtext below —
+                Text(L10n.text(ModelDisplayName.pretty(model.displayLabel)))
+                    .font(.app(.callout).weight(.medium))
+                    .lineLimit(1)
+                // Drafter checkpoints are real, supported models — they
+                // just aren't loadable as a target on their own. Show a
+                // distinct badge instead of the red "unsupported" warning
+                // that the generic check would otherwise render.
+                // A folder that cannot load says so on the row itself. The
+                // alternative — hiding it — is how two junk folders sat in
+                // this library unnoticed while the server registered both.
+                if let defect = model.defect {
+                    Text(L10n.text(defect.label))
+                        .font(.app(.caption2).weight(.medium))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(Color.orange.opacity(0.15), in: Capsule())
+                        .help(L10n.text(defect.explanation))
+                }
+                if model.kind == .drafter {
+                    Text("Drafter")
+                        .font(.app(.caption2).weight(.medium))
+                        .foregroundStyle(.purple)
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(Color.purple.opacity(0.15), in: Capsule())
+                        .help("Speculative-decoding drafter — pairs with a Gemma 4 base model in Settings, not loadable on its own.")
+                }
+            }
+            // The id itself, under the readable name.
+            Text(L10n.text(model.displayLabel))
+                .font(.app(.caption2))
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+            // Metadata caption: params · quant · architecture · engine, so
+            // the row actually tells the user what the model is — previously
+            // it was just a name and a delete button.
+            HStack(spacing: 6) {
+                // For a broken folder the architecture summary is noise —
+                // what it IS matters less than why it cannot load.
+                Text(L10n.text(model.defect?.explanation ?? model.metadataSummary))
+                    .font(.app(.caption2))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                // Capability icons mirror the search rows.
+                if model.hasVision {
+                    Image(systemName: "eye")
+                        .font(.app(.caption2))
+                        .foregroundStyle(.secondary)
+                        .help("Vision (image input)")
+                }
+                if model.hasToolCalling {
+                    Image(systemName: "wrench")
+                        .font(.app(.caption2))
+                        .foregroundStyle(.secondary)
+                        .help("Tool calling")
+                }
+                // Only flag genuinely unsupported architectures. Drafters
+                // declare `gemma4_assistant` (not in supportedModelTypes)
+                // intentionally — the badge above already explains them.
+                if case .localCopy = downloads.updateChecks[model.id]?.result {
+                    Text("Local copy")
+                        .font(.app(.caption2).weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(Color.secondary.opacity(0.12), in: Capsule())
+                        .help("Not on Hugging Face under this name, so there is nothing to update from.")
+                }
+                if model.kind != .drafter, !model.isSupportedArchitecture {
+                    Text("Unsupported")
+                        .font(.app(.caption2).weight(.medium))
+                        .foregroundStyle(.red.opacity(0.8))
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(Color.red.opacity(0.12), in: Capsule())
+                }
+            }
+        }
+        .contentShape(Rectangle())
+    }
+
     var body: some View {
         HStack(spacing: 8) {
             Button { card = cardRequest } label: {
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 6) {
-                    // The READABLE name. `displayLabel` (the repo id, plus a
-                    // quant suffix so two quants of one GGUF repo are two
-                    // distinguishable rows) survives as the subtext below —
-                    Text(L10n.text(ModelDisplayName.pretty(model.displayLabel)))
-                        .font(.app(.callout).weight(.medium))
-                        .lineLimit(1)
-                    // Drafter checkpoints are real, supported models — they
-                    // just aren't loadable as a target on their own. Show a
-                    // distinct badge instead of the red "unsupported" warning
-                    // that the generic check would otherwise render.
-                    // A folder that cannot load says so on the row itself. The
-                    // alternative — hiding it — is how two junk folders sat in
-                    // this library unnoticed while the server registered both.
-                    if let defect = model.defect {
-                        Text(L10n.text(defect.label))
-                            .font(.app(.caption2).weight(.medium))
-                            .foregroundStyle(.orange)
-                            .padding(.horizontal, 5).padding(.vertical, 1)
-                            .background(Color.orange.opacity(0.15), in: Capsule())
-                            .help(L10n.text(defect.explanation))
-                    }
-                    if model.kind == .drafter {
-                        Text("Drafter")
-                            .font(.app(.caption2).weight(.medium))
-                            .foregroundStyle(.purple)
-                            .padding(.horizontal, 5).padding(.vertical, 1)
-                            .background(Color.purple.opacity(0.15), in: Capsule())
-                            .help("Speculative-decoding drafter — pairs with a Gemma 4 base model in Settings, not loadable on its own.")
-                    }
-                }
-                // The id itself, under the readable name.
-                Text(L10n.text(model.displayLabel))
-                    .font(.app(.caption2))
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .textSelection(.enabled)
-                // Metadata caption: params · quant · architecture · engine, so
-                // the row actually tells the user what the model is — previously
-                // it was just a name and a delete button.
-                HStack(spacing: 6) {
-                    // For a broken folder the architecture summary is noise —
-                    // what it IS matters less than why it cannot load.
-                    Text(L10n.text(model.defect?.explanation ?? model.metadataSummary))
-                        .font(.app(.caption2))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    // Capability icons mirror the search rows.
-                    if model.hasVision {
-                        Image(systemName: "eye")
-                            .font(.app(.caption2))
-                            .foregroundStyle(.secondary)
-                            .help("Vision (image input)")
-                    }
-                    if model.hasToolCalling {
-                        Image(systemName: "wrench")
-                            .font(.app(.caption2))
-                            .foregroundStyle(.secondary)
-                            .help("Tool calling")
-                    }
-                    // Only flag genuinely unsupported architectures. Drafters
-                    // declare `gemma4_assistant` (not in supportedModelTypes)
-                    // intentionally — the badge above already explains them.
-                    if case .localCopy = downloads.updateChecks[model.id]?.result {
-                        Text("Local copy")
-                            .font(.app(.caption2).weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 5).padding(.vertical, 1)
-                            .background(Color.secondary.opacity(0.12), in: Capsule())
-                            .help("Not on Hugging Face under this name, so there is nothing to update from.")
-                    }
-                    if model.kind != .drafter, !model.isSupportedArchitecture {
-                        Text("Unsupported")
-                            .font(.app(.caption2).weight(.medium))
-                            .foregroundStyle(.red.opacity(0.8))
-                            .padding(.horizontal, 5).padding(.vertical, 1)
-                            .background(Color.red.opacity(0.12), in: Capsule())
-                    }
-                }
-            }
-            .contentShape(Rectangle())
+                rowInfo
             }
             .buttonStyle(.plain)
             .disabled(cardRequest == nil)

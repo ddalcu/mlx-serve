@@ -752,11 +752,10 @@ final class MediaGenServiceTests: XCTestCase {
         let tmp = FileManager.default.temporaryDirectory
         let stem = UUID().uuidString
 
-        // A real clip WITH a soundtrack: 2 s so the ladder has room (5 frames
-        // needs ~0.21 s, the next rung 22 needs ~0.92 s).
-        let fps = 24, w = 32, h = 32, nf = 48
+        // A real clip WITH a soundtrack: 0.5 s so the 17k+5 ladder hits the 5-frame rung.
+        let fps = 24, w = 32, h = 32, nf = 12
         let rgb = Data(repeating: 90, count: nf * w * h * 3)
-        let sr = 16000, ch = 2, aFrames = sr * 2
+        let sr = 16000, ch = 2, aFrames = sr / 2
         var pcm = Data(count: aFrames * ch * 2)
         pcm.withUnsafeMutableBytes { raw in
             let p = raw.bindMemory(to: Int16.self)

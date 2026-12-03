@@ -15,6 +15,8 @@ pub fn add(b: *std.Build) void {
     const lint_test = b.addSystemCommand(&.{ "python3", "scripts/lint_test.py" });
     lint_test.setCwd(b.path("."));
     lint_test.has_side_effects = true;
+    lint_test.expectExitCode(0);
+    _ = lint_test.captureStdErr(.{});
     b.step("lint-test", "Run the lint's own tests").dependOn(&lint_test.step);
     // `zig build unit-closure`: no plugin's import closure leaves src/sdk, src/mlx, src/abi, src/kernels, env.zig and
     // the plugin folders (scripts/unit_closure.py), so a plugin edit rebuilds its -Dunits group alone. The plugins
@@ -22,5 +24,6 @@ pub fn add(b: *std.Build) void {
     const closure = b.addSystemCommand(&.{ "python3", "scripts/unit_closure.py", "--except", "clef,qwen4_exp" });
     closure.setCwd(b.path("."));
     closure.has_side_effects = true;
+    closure.expectExitCode(0);
     b.step("unit-closure", "Check every plugin's import closure stays in the SDK and the plugin folders").dependOn(&closure.step);
 }

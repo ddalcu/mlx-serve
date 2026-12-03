@@ -257,6 +257,7 @@ fn mainServer(init: std.process.Init.Minimal) !void {
                 } else |err| switch (err) {
                     error.SkipZigTest => .skip,
                     else => s: {
+                        std.debug.print("error.{t}\n", .{err});
                         if (@errorReturnTrace()) |trace| {
                             std.debug.dumpErrorReturnTrace(trace);
                         }

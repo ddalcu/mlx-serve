@@ -44,7 +44,7 @@ final class MCPFailFastTests: XCTestCase {
         let script = (dir as NSString).appendingPathComponent("dying-mcp-server.sh")
         try """
         #!/bin/sh
-        sleep 0.5
+        sleep 0.05
         echo 'Error: Docker daemon is not accessible' >&2
         exit 1
         """.write(toFile: script, atomically: true, encoding: .utf8)
@@ -115,7 +115,7 @@ final class MCPFailFastTests: XCTestCase {
         let manager = MCPManager()
         var config = MCPConfig()
         config.mcpServers["nopkg"] = MCPServerEntry(
-            command: "npx", args: ["-y", "@absolutely/no-such-package-9z9z9z@0.0.0"], env: nil, disabled: false
+            command: "npx", args: ["--offline", "-y", "@absolutely/no-such-package-9z9z9z@0.0.0"], env: nil, disabled: false
         )
         try manager.saveConfig(config)
 

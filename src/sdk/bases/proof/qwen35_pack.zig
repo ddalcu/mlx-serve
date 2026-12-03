@@ -28,6 +28,14 @@ pub fn config(comptime moe_pack: bool, comptime quantized: bool, comptime expert
         "\"tie_word_embeddings\":false" ++ (if (quantized) ",\"quantization\":{\"group_size\":64,\"bits\":4}}" else "}");
 }
 
+/// The dense pack's config quantized in an MLX `mode` at `bits` / `group` (write it with `Pack.quant` set to match).
+pub fn configQuant(comptime mode: []const u8, comptime bits: c_int, comptime group: c_int) []const u8 {
+    return comptime blk: {
+        const bf16 = config(false, false, 8);
+        break :blk bf16[0 .. bf16.len - 1] ++ std.fmt.comptimePrint(",\"quantization\":{{\"group_size\":{d},\"bits\":{d},\"mode\":\"{s}\"}}}}", .{ group, bits, mode });
+    };
+}
+
 fn at(buf: []u8, layer: usize, name: []const u8) ![]const u8 {
     return std.fmt.bufPrint(buf, "language_model.model.layers.{d}.{s}", .{ layer, name });
 }
@@ -35,6 +43,11 @@ fn at(buf: []u8, layer: usize, name: []const u8) ![]const u8 {
 /// Linear-attention layers 0 and 2, gated attention 1 and 3; 4-bit or bf16 (dense attention: decode reads the
 /// requantized side copies). The shared-expert gate stays bf16.
 pub fn writePack(p: *fixture.Pack, comptime moe_pack: bool, q: bool, experts: c_int) !void {
+    return writePackExpertBits(p, moe_pack, q, experts, 4);
+}
+
+/// Same as `writePack`, quantizing routed experts at `expert_bits` (group 64) when `q` is true.
+pub fn writePackExpertBits(p: *fixture.Pack, comptime moe_pack: bool, q: bool, experts: c_int, expert_bits: c_int) !void {
     var buf: [160]u8 = undefined;
     try p.weight("language_model.model.embed_tokens", VOCAB, H, q);
     try p.norm("language_model.model.norm.weight", H);
@@ -44,9 +57,15 @@ pub fn writePack(p: *fixture.Pack, comptime moe_pack: bool, q: bool, experts: c_
         try p.norm(try at(&buf, i, "post_attention_layernorm.weight"), H);
         if (moe_pack) {
             try p.weight(try at(&buf, i, "mlp.gate"), experts, H, q);
-            try p.tensor(try at(&buf, i, "mlp.switch_mlp.gate_proj"), &.{ experts, MOE_INTER, H }, q);
-            try p.tensor(try at(&buf, i, "mlp.switch_mlp.up_proj"), &.{ experts, MOE_INTER, H }, q);
-            try p.tensor(try at(&buf, i, "mlp.switch_mlp.down_proj"), &.{ experts, H, MOE_INTER }, q);
+            if (q and expert_bits != 4) {
+                try p.affine(try at(&buf, i, "mlp.switch_mlp.gate_proj"), &.{ experts, MOE_INTER, H }, expert_bits, 64);
+                try p.affine(try at(&buf, i, "mlp.switch_mlp.up_proj"), &.{ experts, MOE_INTER, H }, expert_bits, 64);
+                try p.affine(try at(&buf, i, "mlp.switch_mlp.down_proj"), &.{ experts, H, MOE_INTER }, expert_bits, 64);
+            } else {
+                try p.tensor(try at(&buf, i, "mlp.switch_mlp.gate_proj"), &.{ experts, MOE_INTER, H }, q);
+                try p.tensor(try at(&buf, i, "mlp.switch_mlp.up_proj"), &.{ experts, MOE_INTER, H }, q);
+                try p.tensor(try at(&buf, i, "mlp.switch_mlp.down_proj"), &.{ experts, H, MOE_INTER }, q);
+            }
             try p.weight(try at(&buf, i, "mlp.shared_expert.gate_proj"), MOE_INTER, H, q);
             try p.weight(try at(&buf, i, "mlp.shared_expert.up_proj"), MOE_INTER, H, q);
             try p.weight(try at(&buf, i, "mlp.shared_expert.down_proj"), H, MOE_INTER, q);

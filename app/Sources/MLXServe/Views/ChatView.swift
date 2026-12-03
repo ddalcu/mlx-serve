@@ -2645,6 +2645,187 @@ struct ChatDetailView: View {
         .padding(.bottom, 22)
     }
 
+    private func messageBubbleRow(_ m: ChatMessage) -> some View {
+        let isLast = m.id == session?.messages.last?.id
+        // Your message goes alone. A reply takes the model's turn above it
+        // with it, and only where the transcript can be cut.
+        let onDelete: (() -> Void)? = m.role == .user
+            ? { deleteKeepingPlace { appState.deleteMessage(in: sessionId, messageId: m.id) } }
+            : ChatTurn.footerDeletes(m, isLast: isLast)
+                ? { deleteTurn(endingAt: m.id) }
+                : nil
+        // Both roles are editable, and they mean different things. Editing
+        // YOUR message is a re-ask: the turns after it answered something you
+        // no longer said, so they go and it resubmits. Editing the MODEL's is
+        // putting words in its mouth — that turn already happened, and the
+        // point is to steer what comes next (Continue, or the following turn),
+        // so nothing is dropped and nothing re-runs.
+        let onEdit: ((String) -> Void)? = session?.isExternalBridge == true ? nil : { newText in
+            if m.role == .user {
+                editAndResend(messageId: m.id, newText: newText)
+            } else {
+                appState.editAssistantMessage(in: sessionId, messageId: m.id, newText: newText)
+            }
+        }
+        let onRegenerate: (() -> Void)? = (m.role == .assistant && m.id == lastAssistantMessageId)
+            ? { regenerateLastResponse() }
+            : nil
+        // Only the last message: a continuation streams into the END of the
+        // transcript, so offering it on an earlier reply would append the text
+        // to a different bubble.
+        let onContinue: (() -> Void)? = (isLast && canContinue)
+            ? { continueReply() }
+            : nil
+        // Branch here. Offered on both roles and at any depth — unlike
+        // Continue and Regenerate, which act on the END of the transcript, a
+        // fork is a statement about this message. A task run or a bridge
+        // mirror can be branched INTO an ordinary chat, so no read-only gate:
+        // nothing about the source is changed.
+        let onFork: (() -> Void)? = ChatFork.isForkable(session?.messages ?? [], at: m.id)
+            ? { appState.forkSession(sessionId, from: m.id) }
+            : nil
+        return MessageBubble(
+            message: m,
+            sources: sourcesFor(m),
+            onIncreaseContext: {
+                let path = appState.selectedModelPath
+                let has = ModelSettingsFile.load().override(for: path)?.hasSettings ?? false
+                switch ContextIncreaseTarget.resolve(hasOverride: has) {
+                case .modelSettings:
+                    modelSettings = ModelSettingsRequest(path: path, title: ModelDisplayName.pretty((path as NSString).lastPathComponent))
+                case .appSettings:
+                    appState.showSettings()
+                }
+            },
+            onDelete: onDelete,
+            onEdit: onEdit,
+            onRegenerate: onRegenerate,
+            onContinue: onContinue,
+            onSelectRevision: { index in
+                appState.selectRevision(in: sessionId, messageId: m.id, index: index)
+            },
+            onFork: onFork,
+            onWillResize: { applyScroll(.rowWillResize) },
+            onDidResize: { applyScroll(.rowDidResize) },
+            foldStore: foldStore)
+        .equatable()
+        .id(m.id)
+    }
+
+    private var transcriptScrollView: some View {
+        ScrollView {
+            // Not lazy: a lazy stack ESTIMATES its height from the rows
+            // it has built, and every scroll decision below aims at
+            // that number (story: docs/gotchas/app.md).
+            VStack(spacing: ChatMetrics.transcriptSpacing) {
+                if firstVisibleRow > 0 {
+                    showEarlierButton
+                }
+                ForEach(rows[firstVisibleRow...]) { row in
+                    switch row {
+                    case .message(let m):
+                        messageBubbleRow(m)
+                    case .toolCall(let call, let results, let calls, let owned):
+                        ToolCallRow(call: call, results: results, calls: calls,
+                                    ownedHandles: owned,
+                                    sessionId: sessionId).id(call.id)
+                    }
+                }
+                // A property of the transcript's END, not of a row: the
+                // turn stopped on something that carries no footer.
+                if let last = session?.messages.last,
+                   ChatTurn.needsEndFooter(session?.messages ?? [],
+                                           turnInFlight: composerState == .generatingHere) {
+                    TurnEndFooter(
+                        endedAt: last.timestamp,
+                        onRegenerate: canRegenerate ? { regenerateLastResponse() } : nil,
+                        onDelete: { deleteTurn(endingAt: last.id) })
+                }
+                // Live media generation, under the tool-call row that
+                // started it. These block chat decode on the one GPU for
+                // anything from seconds to minutes, so the alternative is
+                // a window that looks frozen. Only in the chat whose turn
+                // ASKED for it — with concurrent turns, ownership rides
+                // `mediaProgressSessionId`, not just "is generating".
+                if composerState == .generatingHere,
+                   chatEngine.mediaProgressSessionId == sessionId,
+                   let progress = chatEngine.mediaProgress {
+                    MediaProgressCard(progress: progress)
+                        .id("mediaProgress")
+                }
+            }
+            // The reading measure. The window is free to be as wide as
+            // the user wants; the prose is not (`ChatMetrics`).
+            .frame(maxWidth: contentWidth)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, ChatMetrics.gutter)
+            .padding(.vertical, 20)
+        }
+        .sheet(item: $modelSettings) { ModelSettingsSheet(request: $0).environmentObject(appState).environmentObject(server).environmentObject(appState.downloads) }
+        // Transcript text used to run straight into the floating model
+        // picker. The toolbar band's own full-width background stays
+        // hidden (the cluster carries its own material — that's what
+        // keeps content from bleeding THROUGH the controls); this is
+        // the other half, frosting the content as it passes UNDER them,
+        // drawn by the scroll view itself so nothing new can intercept
+        // a click.
+        .scrollEdgeEffectStyle(.soft, for: .top)
+        // The empty toolbar band gives that effect nothing to frost, so
+        // unclipped rows would run under it to the window's top edge.
+        .clipped()
+        .contentShape(Rectangle())
+        // A chat opens at its newest line by LAYOUT, with the real
+        // heights in hand, not by a jump aimed at an estimate of them.
+        .defaultScrollAnchor(.bottom, for: .initialOffset)
+        // The transcript is moved from exactly one place — `applyScroll`
+        // — and only ever by a decision `ChatScrollState` made.
+        .scrollPosition($scrollPosition)
+        // While following, the scroll view keeps its own bottom edge
+        // glued as the content grows, so a streamed token costs NOTHING:
+        .defaultScrollAnchor(scrollModel.isPinnedToBottom ? .bottom : nil,
+                             for: .sizeChanges)
+        // The scroll view's OWN geometry says how far the end sits below
+        // the fold. This replaces a preference key published by a 1pt
+        // anchor view, which raced the layout it was measuring and could
+        // not see the viewport at all without a second preference key.
+        .onScrollGeometryChange(for: CGFloat.self) {
+            ChatScrollState.distanceFromBottom($0)
+        } action: { _, distance in
+            applyScroll(.geometryChanged(distanceFromBottom: distance))
+        }
+        // The two numbers a fold's correction is made of.
+        .onScrollGeometryChange(for: CGPoint.self) {
+            CGPoint(x: $0.contentOffset.y, y: $0.contentSize.height)
+        } action: { _, g in
+            applyScroll(.contentGeometry(offsetY: g.x, contentHeight: g.y))
+        }
+        // Who is moving it. The predecessor was an app-global NSEvent
+        // scroll-wheel monitor: it fired for every other window in the
+        // app, disengaged on a single upward notch (including the
+        // rubber-band settle after flinging TO the bottom, which is why
+        // auto-follow so often refused to come back), and was blind to
+        // scroller drags, keyboard scrolling and window resizes.
+        .onScrollPhaseChange { _, phase in
+            applyScroll(.driverChanged(ChatScrollDriver(phase)))
+        }
+        .overlay(alignment: .bottom) {
+            // The old affordance was a 4pt accent strip with hit-testing
+            // off: it reported the state and offered no way out of it.
+            Group {
+                if !scrollModel.isPinnedToBottom {
+                    jumpToLatestButton
+                        .transition(.opacity.combined(with: .scale(scale: 0.85)))
+                }
+            }
+            .animation(.easeInOut(duration: 0.18), value: scrollModel.isPinnedToBottom)
+        }
+        // A new conversation is a new scroll view, laid out from its
+        // initial anchor instead of inheriting an offset measured in
+        // the transcript it replaces. A metrics change rebuilds every
+        // row anyway (they read `ChatMetrics` at build time).
+        .id("transcript-\(sessionId)-\(interfaceTextSize)-\(interfaceCompact)-\(interfaceChatColumn)")
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if isEmptyConversation {
@@ -2655,191 +2836,11 @@ struct ChatDetailView: View {
                 Spacer(minLength: 0)
                 emptyState
             } else {
-            // Messages
-                ScrollView {
-                    // Not lazy: a lazy stack ESTIMATES its height from the rows
-                    // it has built, and every scroll decision below aims at
-                    // that number (story: docs/gotchas/app.md).
-                    VStack(spacing: ChatMetrics.transcriptSpacing) {
-                        if firstVisibleRow > 0 {
-                            showEarlierButton
-                        }
-                        ForEach(rows[firstVisibleRow...]) { row in
-                            switch row {
-                            case .message(let m):
-                                MessageBubble(
-                                    message: m,
-                                    sources: sourcesFor(m),
-                                    onIncreaseContext: {
-                                        let path = appState.selectedModelPath
-                                        let has = ModelSettingsFile.load().override(for: path)?.hasSettings ?? false
-                                        switch ContextIncreaseTarget.resolve(hasOverride: has) {
-                                        case .modelSettings:
-                                            modelSettings = ModelSettingsRequest(path: path, title: ModelDisplayName.pretty((path as NSString).lastPathComponent))
-                                        case .appSettings:
-                                            appState.showSettings()
-                                        }
-                                    },
-                                    // Your message goes alone. A reply takes
-                                    // the model's turn above it with it, and
-                                    // only where the transcript can be cut.
-                                    onDelete: m.role == .user
-                                        ? { deleteKeepingPlace { appState.deleteMessage(in: sessionId, messageId: m.id) } }
-                                        : ChatTurn.footerDeletes(m, isLast: m.id == session?.messages.last?.id)
-                                            ? { deleteTurn(endingAt: m.id) }
-                                            : nil,
-                                    // Both roles are editable, and they mean
-                                    // different things. Editing YOUR message
-                                    // is a re-ask: the turns after it answered
-                                    // something you no longer said, so they go
-                                    // and it resubmits. Editing the MODEL's is
-                                    // putting words in its mouth — that turn
-                                    // already happened, and the point is to
-                                    // steer what comes next (Continue, or the
-                                    // following turn), so nothing is dropped
-                                    // and nothing re-runs.
-                                    onEdit: session?.isExternalBridge == true ? nil : { newText in
-                                        if m.role == .user {
-                                            editAndResend(messageId: m.id, newText: newText)
-                                        } else {
-                                            appState.editAssistantMessage(in: sessionId,
-                                                                          messageId: m.id,
-                                                                          newText: newText)
-                                        }
-                                    },
-                                    onRegenerate: (m.role == .assistant && m.id == lastAssistantMessageId)
-                                        ? { regenerateLastResponse() }
-                                        : nil,
-                                    // Only the last message: a continuation
-                                    // streams into the END of the transcript,
-                                    // so offering it on an earlier reply would
-                                    // append the text to a different bubble.
-                                    onContinue: (m.id == session?.messages.last?.id && canContinue)
-                                        ? { continueReply() }
-                                        : nil,
-                                    onSelectRevision: { index in
-                                        appState.selectRevision(in: sessionId,
-                                                                messageId: m.id,
-                                                                index: index)
-                                    },
-                                    // Branch here. Offered on both roles and at
-                                    // any depth — unlike Continue and
-                                    // Regenerate, which act on the END of the
-                                    // transcript, a fork is a statement about
-                                    // this message. A task run or a bridge
-                                    // mirror can be branched INTO an ordinary
-                                    // chat, so no read-only gate: nothing about
-                                    // the source is changed.
-                                    onFork: ChatFork.isForkable(session?.messages ?? [], at: m.id)
-                                        ? { appState.forkSession(sessionId, from: m.id) }
-                                        : nil,
-                                    onWillResize: { applyScroll(.rowWillResize) },
-                                    onDidResize: { applyScroll(.rowDidResize) },
-                                    foldStore: foldStore)
-                                .equatable()
-                                .id(m.id)
-                            case .toolCall(let call, let results, let calls, let owned):
-                                ToolCallRow(call: call, results: results, calls: calls,
-                                            ownedHandles: owned,
-                                            sessionId: sessionId).id(call.id)
-                            }
-                        }
-                        // A property of the transcript's END, not of a row: the
-                        // turn stopped on something that carries no footer.
-                        if let last = session?.messages.last,
-                           ChatTurn.needsEndFooter(session?.messages ?? [],
-                                                   turnInFlight: composerState == .generatingHere) {
-                            TurnEndFooter(
-                                endedAt: last.timestamp,
-                                onRegenerate: canRegenerate ? { regenerateLastResponse() } : nil,
-                                onDelete: { deleteTurn(endingAt: last.id) })
-                        }
-                        // Live media generation, under the tool-call row that
-                        // started it. These block chat decode on the one GPU for
-                        // anything from seconds to minutes, so the alternative is
-                        // a window that looks frozen. Only in the chat whose turn
-                        // ASKED for it — with concurrent turns, ownership rides
-                        // `mediaProgressSessionId`, not just "is generating".
-                        if composerState == .generatingHere,
-                           chatEngine.mediaProgressSessionId == sessionId,
-                           let progress = chatEngine.mediaProgress {
-                            MediaProgressCard(progress: progress)
-                                .id("mediaProgress")
-                        }
-                    }
-                    // The reading measure. The window is free to be as wide as
-                    // the user wants; the prose is not (`ChatMetrics`).
-                    .frame(maxWidth: contentWidth)
-                    .frame(maxWidth: .infinity)
-                    .padding(.horizontal, ChatMetrics.gutter)
-                    .padding(.vertical, 20)
-                }
-                .sheet(item: $modelSettings) { ModelSettingsSheet(request: $0).environmentObject(appState).environmentObject(server).environmentObject(appState.downloads) }
-                // Transcript text used to run straight into the floating model
-                // picker. The toolbar band's own full-width background stays
-                // hidden (the cluster carries its own material — that's what
-                // keeps content from bleeding THROUGH the controls); this is
-                // the other half, frosting the content as it passes UNDER them,
-                // drawn by the scroll view itself so nothing new can intercept
-                // a click.
-                .scrollEdgeEffectStyle(.soft, for: .top)
-                // The empty toolbar band gives that effect nothing to frost, so
-                // unclipped rows would run under it to the window's top edge.
-                .clipped()
-                .contentShape(Rectangle())
-                // A chat opens at its newest line by LAYOUT, with the real
-                // heights in hand, not by a jump aimed at an estimate of them.
-                .defaultScrollAnchor(.bottom, for: .initialOffset)
-                // The transcript is moved from exactly one place — `applyScroll`
-                // — and only ever by a decision `ChatScrollState` made.
-                .scrollPosition($scrollPosition)
-                // While following, the scroll view keeps its own bottom edge
-                // glued as the content grows, so a streamed token costs NOTHING:
-                .defaultScrollAnchor(scrollModel.isPinnedToBottom ? .bottom : nil,
-                                     for: .sizeChanges)
-                // The scroll view's OWN geometry says how far the end sits below
-                // the fold. This replaces a preference key published by a 1pt
-                // anchor view, which raced the layout it was measuring and could
-                // not see the viewport at all without a second preference key.
-                .onScrollGeometryChange(for: CGFloat.self) {
-                    ChatScrollState.distanceFromBottom($0)
-                } action: { _, distance in
-                    applyScroll(.geometryChanged(distanceFromBottom: distance))
-                }
-                // The two numbers a fold's correction is made of.
-                .onScrollGeometryChange(for: CGPoint.self) {
-                    CGPoint(x: $0.contentOffset.y, y: $0.contentSize.height)
-                } action: { _, g in
-                    applyScroll(.contentGeometry(offsetY: g.x, contentHeight: g.y))
-                }
-                // Who is moving it. The predecessor was an app-global NSEvent
-                // scroll-wheel monitor: it fired for every other window in the
-                // app, disengaged on a single upward notch (including the
-                // rubber-band settle after flinging TO the bottom, which is why
-                // auto-follow so often refused to come back), and was blind to
-                // scroller drags, keyboard scrolling and window resizes.
-                .onScrollPhaseChange { _, phase in
-                    applyScroll(.driverChanged(ChatScrollDriver(phase)))
-                }
-                .overlay(alignment: .bottom) {
-                    // The old affordance was a 4pt accent strip with hit-testing
-                    // off: it reported the state and offered no way out of it.
-                    Group {
-                        if !scrollModel.isPinnedToBottom {
-                            jumpToLatestButton
-                                .transition(.opacity.combined(with: .scale(scale: 0.85)))
-                        }
-                    }
-                    .animation(.easeInOut(duration: 0.18), value: scrollModel.isPinnedToBottom)
-                }
-                // A new conversation is a new scroll view, laid out from its
-                // initial anchor instead of inheriting an offset measured in
-                // the transcript it replaces. A metrics change rebuilds every
-                // row anyway (they read `ChatMetrics` at build time).
-                .id("transcript-\(sessionId)-\(interfaceTextSize)-\(interfaceCompact)-\(interfaceChatColumn)")
-            // The divider belongs to the transcript — against the empty
-            // state's greeting it would draw a line across mid-window.
-            Divider()
+                // Messages
+                transcriptScrollView
+                // The divider belongs to the transcript — against the empty
+                // state's greeting it would draw a line across mid-window.
+                Divider()
             }   // end else (non-empty conversation)
 
             // Input area — iMessage style
@@ -4696,7 +4697,8 @@ struct MessageBubble: View {
                     // reads as machinery, not prose.
                     VStack(alignment: .leading, spacing: 4) {
                         if message.isAgentSummary {
-                            Label("Tool Call", systemImage: "wrench.and.screwdriver")
+                            Label(message.contextCheckpoint == nil ? "Tool Call" : "Context summary",
+                                  systemImage: message.contextCheckpoint == nil ? "wrench.and.screwdriver" : "text.badge.checkmark")
                                 .font(.app(.caption2).weight(.medium))
                                 .foregroundStyle(.secondary)
                         }
@@ -5302,10 +5304,10 @@ enum ChatRowBuilder {
     /// `**name**(args)`. The `** → ` right after the bolded name discriminates
     /// them (and also matches the "→ denied by user" result form).
     static func isResultSummary(_ m: ChatMessage) -> Bool {
-        m.isAgentSummary && m.content.contains("** → ")
+        m.isAgentSummary && m.contextCheckpoint == nil && m.content.contains("** → ")
     }
     static func isCallSummary(_ m: ChatMessage) -> Bool {
-        m.isAgentSummary && !m.content.contains("** → ")
+        m.isAgentSummary && m.contextCheckpoint == nil && !m.content.contains("** → ")
     }
 
     static func rows(from messages: [ChatMessage]) -> [ChatRow] {

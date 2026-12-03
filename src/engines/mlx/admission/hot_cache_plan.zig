@@ -4,6 +4,7 @@ const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
 const log = @import("../../../sdk/util/log.zig");
+const shared = @import("../../../sdk/util/shared.zig");
 const prefix_cache_mod = @import("../cache/prefix_cache.zig");
 const scheduler_mod = @import("../scheduler.zig");
 const testing = std.testing;
@@ -60,23 +61,23 @@ pub fn defaultPrefixCacheAsk(requested: u64, explicit: bool, session_kv: u64) u6
 /// not 0 (`--prefix-cache-mem 0` under SSD-first publishes a real zero).
 const HOT_CACHE_MEM_UNRESOLVED: u64 = std.math.maxInt(u64);
 
-var hot_cache_mem_resolved = std.atomic.Value(u64).init(HOT_CACHE_MEM_UNRESOLVED);
+pub const hotCacheMem_shared = shared.Shared(std.atomic.Value(u64), "hot_cache_mem_resolved", std.atomic.Value(u64).init(HOT_CACHE_MEM_UNRESOLVED));
 
 /// The hot-cache byte budget every post-load reserve must bill: the clamp's answer once loaded, the raw ask before.
 pub fn resolvedPrefixCacheMem() u64 {
     if (http_server.launch().prefix_cache_capacity == 0 or !http_server.launch().prefix_cache_ram_enabled) return 0;
-    const v = hot_cache_mem_resolved.load(.monotonic);
+    const v = hotCacheMem_shared.get().load(.monotonic);
     return if (v != HOT_CACHE_MEM_UNRESOLVED) v else http_server.launch().prefix_cache_mem_bytes;
 }
 
 /// Publish the clamp's answer (inference thread, end of a load); `clearResolvedPrefixCacheMem`
 /// resets it on unload so the next model does not inherit this one's budget.
 pub fn publishResolvedPrefixCacheMem(v: u64) void {
-    hot_cache_mem_resolved.store(v, .monotonic);
+    hotCacheMem_shared.get().store(v, .monotonic);
 }
 
 pub fn clearResolvedPrefixCacheMem() void {
-    hot_cache_mem_resolved.store(HOT_CACHE_MEM_UNRESOLVED, .monotonic);
+    hotCacheMem_shared.get().store(HOT_CACHE_MEM_UNRESOLVED, .monotonic);
 }
 
 /// SSM checkpoints feed reusable prefix tiers; zero capacity disables all reuse.

@@ -1700,7 +1700,7 @@ test "glm5 NAX indexer scores equal relu(q . k) * w summed over heads, causally 
 }
 
 test "glm5 one-token hcPre chain matches collapse, rms_norm and expand" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     mlx.installErrorHandler(); // the threadgroup probe raises on M1/M2: latch it, never exit
     const had_error = mlx.errorPending();
     errdefer mlx.dropLatchedErrorUnless(had_error);
@@ -1878,7 +1878,7 @@ test "glm5 hcPre over R rows equals R one-row dispatches, up to the widest verif
 // Bar: dispatches with no data path between them (a batched tick's row groups, slots' prefills) each equal their
 // own dispatch evaluated alone.
 test "glm5 independent hcPre dispatches in one evaluation equal each evaluated alone" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     mlx.installErrorHandler();
     const had_error = mlx.errorPending();
     errdefer mlx.dropLatchedErrorUnless(had_error);
@@ -2009,7 +2009,7 @@ test "glm5 head-folded latent attention matches sdpa with the keys broadcast to 
 }
 
 test "glm5 one-query indexer scores match the NAX scorer over the pooled keys" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const had_error = mlx.errorPending();
     errdefer mlx.dropLatchedErrorUnless(had_error);
     const s = mlx.gpuStream();
@@ -2068,7 +2068,7 @@ test "glm5 one-query indexer scores match the NAX scorer over the pooled keys" {
 }
 
 test "glm5 one-query top-k expands the chronological top pools, ties to the lower index" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const had_error = mlx.errorPending();
     errdefer mlx.dropLatchedErrorUnless(had_error);
     const s = mlx.gpuStream();
@@ -2216,7 +2216,7 @@ test "glm5 an output tied to a cache update evaluates the update with it" {
 }
 
 test "glm5 a pool's completing row carries its pooled key, across a chunk boundary" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const had_error = mlx.errorPending();
     errdefer mlx.dropLatchedErrorUnless(had_error);
     const s = mlx.gpuStream();

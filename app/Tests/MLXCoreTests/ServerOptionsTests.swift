@@ -59,6 +59,7 @@ final class ServerOptionsTests: XCTestCase {
         XCTAssertEqual(d.llamaCacheEntries, 4)        // scheduler.zig LlamaSettings.seqs
         XCTAssertEqual(d.llamaMtpDrafts, 2)           // scheduler.zig LlamaSettings.mtp_drafts
         XCTAssertEqual(d.llamaUbatch, 0)              // scheduler.zig LlamaSettings.ubatch (libllama default)
+        XCTAssertEqual(d.prefillChunk, 0)             // main.zig: no --prefill-chunk = machine-sized width
         XCTAssertEqual(d.skipMemPreflight, false)     // scheduler.zig skip_mem_preflight
         XCTAssertEqual(d.ssdStreaming, false)         // main.zig ds4_ssd_streaming
         // Deliberate divergence from main.zig's metrics_enabled=false: the tray
@@ -231,6 +232,16 @@ final class ServerOptionsTests: XCTestCase {
         opts.llamaUbatch = 2048
         XCTAssertTrue(contains(opts.toCLIArgs(), flag: "--llama-mtp-drafts", value: "0"))
         XCTAssertTrue(contains(opts.toCLIArgs(), flag: "--llama-ubatch", value: "2048"))
+    }
+
+    func testPrefillChunkEmitsOnlyAPositiveWidth() {
+        XCTAssertFalse(ServerOptions().toCLIArgs().contains("--prefill-chunk"))
+        var opts = ServerOptions()
+        opts.prefillChunk = 16384
+        XCTAssertTrue(contains(opts.toCLIArgs(), flag: "--prefill-chunk", value: "16384"))
+        XCTAssertFalse(opts.serverLaunchEquals(ServerOptions()), "a new width asks for a restart")
+        opts.prefillChunk = -1   // a hand-edited settings file: automatic, never a bad flag
+        XCTAssertFalse(opts.toCLIArgs().contains("--prefill-chunk"))
     }
 
     func testTokenizeCacheEntriesOmittedAtDefault() {
@@ -558,6 +569,7 @@ extension ServerOptionsTests {
         o.llamaCacheEntries = 2   // off the default (4) so the round-trip moves it
         o.llamaMtpDrafts = 4
         o.llamaUbatch = 1024
+        o.prefillChunk = 2048
         o.tokenizeCacheEntries = 16
         o.idleEvictSecs = 1800
         o.defaultMaxTokens = 8192
