@@ -1502,15 +1502,16 @@ fn forwardDistTensor(
     var f_tp = f.*;
     f_tp.tokens = .of(toks);
     f_tp.ids = .{};
+    if (f_tp.logits == .none) f_tp.want_hidden = true;
     const v = table.forward(m, &f_tp, out);
     if (!v.isOk()) {
         freeOut(out, captured);
         log.err("[plugin] {s}: dist tensor forward failed: {s}\n", .{ table.name.slice(), v.why.slice() });
         return if (v.code == .too_large) error.PromptPastServedContext else error.PluginForwardFailed;
     }
-    // Keep multi-row chunks (prefill / spec verify) synchronized before returning so rank 0 never broadcasts the
-    // next OP_PLUGIN_TP while workers are still inside this step's collectives.
-    if (n > 1) {
+    // Always drain this step's collectives before returning so rank 0 never broadcasts the next OP_PLUGIN_TP
+    // (or drops an unused warmup/prefill logits tensor) while workers are still inside this step's all_sum.
+    {
         const eval_vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(eval_vec);
         if (out.logits.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, .{ .ctx = out.logits.ctx });
