@@ -3,11 +3,13 @@
 const std = @import("std");
 const testing = std.testing;
 
+const log = @import("../../../sdk/util/log.zig");
 const INKLING_END_TAG = @import("../reasoning/inkling.zig").INKLING_END_TAG;
 const INKLING_INVOKE_TAG = @import("../reasoning/inkling.zig").INKLING_INVOKE_TAG;
 const parseToolCalls = @import("parse.zig").parseToolCalls;
 const ParsedToolCall = @import("parse.zig").ParsedToolCall;
 const balancedJsonObject = @import("json_infer.zig").balancedJsonObject;
+const parseLooseJsonObject = @import("json_repair.zig").parseLooseJsonObject;
 
 /// A tool-name character per the identifier alphabet every template family's
 /// names draw from. The Inkling NAME is glued directly to the invoke marker,
@@ -40,10 +42,12 @@ pub fn parseInklingToolCalls(allocator: std.mem.Allocator, text: []const u8, cal
         // text = truncation → the NAME + `{}` salvage below.
         const body_start = inv + INKLING_INVOKE_TAG.len;
         var body: []const u8 = "";
+        var balanced = false;
         const after = std.mem.trimStart(u8, text[body_start..], "\n ");
         if (std.mem.startsWith(u8, after, "{")) {
             if (balancedJsonObject(after)) |obj| {
                 body = obj;
+                balanced = true;
                 pos = (body_start + (text.len - body_start - after.len)) + obj.len;
             } else {
                 // Unpaired quotes (a dropped `,"`) or truncation: the payload runs to its end tag or the next call.
@@ -64,38 +68,32 @@ pub fn parseInklingToolCalls(allocator: std.mem.Allocator, text: []const u8, cal
         var args_json: ?[]const u8 = null; // allocated when set
         if (std.json.parseFromSlice(std.json.Value, allocator, body, .{})) |parsed| {
             defer parsed.deinit();
-            if (parsed.value == .object) {
-                if (parsed.value.object.get("name")) |nv| {
-                    if (nv == .string and nv.string.len > 0) {
-                        name = nv.string;
-                        // Marker-echo repair: pi's "Tool <|content_text|>bash
-                        // not found" reply taught the model to copy the garbage
-                        // name INTO its payloads. No real
-                        // tool name contains `<|` — keep the trailing
-                        // identifier run; empty → fall back to the prefix name.
-                        if (std.mem.indexOf(u8, name, "<|") != null) {
-                            name = inklingTrailingNameRun(name, name.len);
-                            if (name.len == 0) name = prefix_name;
-                        }
+            const extracted = try extractInklingFields(allocator, parsed.value, prefix_name);
+            name = extracted.name;
+            args_json = extracted.args_json;
+        } else |_| {
+            // Only a balanced body is loose-repaired; a truncated one still ships NAME + `{}` (never fragments).
+            var recovered = false;
+            if (balanced and isCleanBodyEnd(text[pos..])) {
+                if (parseLooseJsonObject(allocator, body, "recovered mangled Inkling tool-call JSON")) |reparsed| {
+                    defer reparsed.deinit();
+                    const extracted = try extractInklingFields(allocator, reparsed.value, prefix_name);
+                    if (extracted.args_json != null) {
+                        name = extracted.name;
+                        args_json = extracted.args_json;
+                        recovered = true;
+                    } else {
+                        allocator.free(extracted.name);
                     }
                 }
-                if (parsed.value.object.get("args")) |av| {
-                    if (av == .object) {
-                        // Re-serialize through Stringify: escaping + key dedup
-                        // by construction (the tag-converter invariant).
-                        args_json = std.json.Stringify.valueAlloc(allocator, av, .{}) catch null;
-                    }
+            }
+            if (!recovered) {
+                args_json = try salvageArgs(allocator, body);
+                if (args_json == null and balanced) {
+                    log.info("  [tool-parse] unrepairable Inkling args for '{s}' -> empty object\n", .{name});
                 }
-                // `name` borrows from `parsed` — dupe before deinit.
-                name = try allocator.dupe(u8, name);
-            } else {
                 name = try allocator.dupe(u8, name);
             }
-        } else |_| {
-            // A mangled payload can still carry a whole args object (the model drops the `,"` before `args`);
-            // a truncated one ships NAME + {} (never fragments).
-            args_json = try salvageArgs(allocator, body);
-            name = try allocator.dupe(u8, name);
         }
         errdefer allocator.free(name);
         if (name.len == 0) {
@@ -108,7 +106,52 @@ pub fn parseInklingToolCalls(allocator: std.mem.Allocator, text: []const u8, cal
     }
 }
 
-/// The object after the first `args"` key that parses whole, re-serialized; null when there is none.
+const ExtractedInkling = struct {
+    name: []const u8,
+    args_json: ?[]const u8,
+};
+
+fn isCleanBodyEnd(after_body: []const u8) bool {
+    const rest = std.mem.trimStart(u8, after_body, " \t\r\n");
+    if (rest.len == 0 or std.mem.startsWith(u8, rest, INKLING_END_TAG)) return true;
+    var i: usize = 0;
+    while (i < rest.len and inklingIsNameChar(rest[i])) i += 1;
+    return std.mem.startsWith(u8, rest[i..], INKLING_INVOKE_TAG);
+}
+
+fn extractInklingFields(allocator: std.mem.Allocator, val: std.json.Value, prefix_name: []const u8) !ExtractedInkling {
+    var name: []const u8 = prefix_name;
+    var args_json: ?[]const u8 = null;
+    errdefer if (args_json) |a| allocator.free(a);
+    if (val == .object) {
+        if (val.object.get("name")) |nv| {
+            if (nv == .string and nv.string.len > 0) {
+                name = nv.string;
+                // No real tool name contains `<|`; strip any echoed marker prefix
+                // by keeping the trailing identifier run, or fall back to prefix_name.
+                if (std.mem.indexOf(u8, name, "<|") != null) {
+                    name = inklingTrailingNameRun(name, name.len);
+                    if (name.len == 0) name = prefix_name;
+                }
+            }
+        }
+        if (val.object.get("args")) |av| {
+            if (av == .object) {
+                // Re-serialize through Stringify: escaping + key dedup
+                // by construction (the tag-converter invariant).
+                args_json = std.json.Stringify.valueAlloc(allocator, av, .{}) catch null;
+            }
+        }
+    }
+    // `name` may borrow from `val` — dupe before caller deinits `val`.
+    return .{
+        .name = try allocator.dupe(u8, name),
+        .args_json = args_json,
+    };
+}
+
+/// The balanced object after the first `args"` key that parses whole
+/// (strict or via looseRepairToolCallJson), re-serialized; null otherwise.
 fn salvageArgs(allocator: std.mem.Allocator, body: []const u8) !?[]const u8 {
     var from: usize = 0;
     while (std.mem.indexOfPos(u8, body, from, "args\"")) |k| {
@@ -118,10 +161,19 @@ fn salvageArgs(allocator: std.mem.Allocator, body: []const u8) !?[]const u8 {
         const value = std.mem.trimStart(u8, rest[1..], " \t\r\n");
         if (!std.mem.startsWith(u8, value, "{")) continue;
         const obj = balancedJsonObject(value) orelse return null;
-        const parsed = std.json.parseFromSlice(std.json.Value, allocator, obj, .{}) catch continue;
-        defer parsed.deinit();
-        if (parsed.value != .object) continue;
-        return try std.json.Stringify.valueAlloc(allocator, parsed.value, .{});
+        if (std.json.parseFromSlice(std.json.Value, allocator, obj, .{})) |parsed| {
+            defer parsed.deinit();
+            if (parsed.value == .object) {
+                return try std.json.Stringify.valueAlloc(allocator, parsed.value, .{});
+            }
+        } else |_| {}
+        const after_obj = std.mem.trim(u8, value[obj.len..], " \t\r\n");
+        if (after_obj.len == 0 or std.mem.eql(u8, after_obj, "}")) {
+            if (parseLooseJsonObject(allocator, obj, "salvaged Inkling args object")) |reparsed| {
+                defer reparsed.deinit();
+                return try std.json.Stringify.valueAlloc(allocator, reparsed.value, .{});
+            }
+        }
     }
     return null;
 }
@@ -266,4 +318,65 @@ test "parseToolCalls: an Inkling payload missing the comma before args keeps its
     try testing.expectEqual(@as(usize, 1), calls.len);
     try testing.expectEqualStrings("read_file", calls[0].name);
     try testing.expectEqualStrings("{\"path\":\"README.md\"}", calls[0].arguments);
+}
+
+test "parseToolCalls: Inkling balanced body recovers invalid backslash escape and raw control bytes" {
+    const allocator = testing.allocator;
+    // Go code contains `\'` (invalid in RFC 8259 JSON) and raw newline/tab inside string values.
+    const text = "<|message_model|>write<|content_invoke_tool_json|>{\"name\":\"write\",\"args\":{\"path\":\"a.go\",\"content\":\"case c == '\\'':\n\treturn nil\"}}<|end_message|>";
+    const calls = (try parseToolCalls(allocator, text)).?;
+    defer {
+        for (calls) |tc| {
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+        }
+        allocator.free(calls);
+    }
+    try testing.expectEqual(@as(usize, 1), calls.len);
+    try testing.expectEqualStrings("write", calls[0].name);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("a.go", parsed.value.object.get("path").?.string);
+    try testing.expectEqualStrings("case c == '\\'':\n\treturn nil", parsed.value.object.get("content").?.string);
+}
+
+test "parseToolCalls: Inkling dropped comma before args AND invalid escape inside args recovers" {
+    const allocator = testing.allocator;
+    const text = "<|message_model|>write<|content_invoke_tool_json|>{\"name\":\"write\"args\":{\"path\":\"a.go\",\"content\":\"case '\\'':\"}}<|end_message|>";
+    const calls = (try parseToolCalls(allocator, text)).?;
+    defer {
+        for (calls) |tc| {
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+        }
+        allocator.free(calls);
+    }
+    try testing.expectEqual(@as(usize, 1), calls.len);
+    try testing.expectEqualStrings("write", calls[0].name);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("a.go", parsed.value.object.get("path").?.string);
+    try testing.expectEqualStrings("case '\\'':", parsed.value.object.get("content").?.string);
+}
+
+test "parseToolCalls: truncated Inkling write with inner braces or odd quotes still ships empty args" {
+    const allocator = testing.allocator;
+    // Truncated payloads must never ship partial content via loose repair, even if inner quotes mimic a close brace.
+    const cases = [_][]const u8{
+        "<|message_model|>write<|content_invoke_tool_json|>{\"name\":\"write\",\"args\":{\"path\":\"a.js\",\"content\":\"const o = {b: \"x\"}};\nconst p = ",
+        "<|message_model|>write<|content_invoke_tool_json|>{\"name\":\"write\",\"args\":{\"path\":\"a.py\",\"content\":\"s = \"x\" + \"}; more code",
+    };
+    for (cases) |text| {
+        const calls = (try parseToolCalls(allocator, text)).?;
+        defer {
+            for (calls) |tc| {
+                allocator.free(tc.name);
+                allocator.free(tc.arguments);
+            }
+            allocator.free(calls);
+        }
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqualStrings("write", calls[0].name);
+        try testing.expectEqualStrings("{}", calls[0].arguments);
+    }
 }
