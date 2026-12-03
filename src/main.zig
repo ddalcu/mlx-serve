@@ -1755,7 +1755,7 @@ pub fn main(init: std.process.Init) !void {
         if (model_dir.len == 0) {
             const discovery_for_registry = discovery_storage;
             discovery_storage = null; // ownership moves to the registry
-            try runHeadlessServe(io, allocator, discovery_for_registry, host, port, ctx_size, timeout, reasoning_budget, max_resident_models, max_resident_mem, max_resident_mem_explicit, idle_evict_secs, kv_quant_config, cli_pld, spec_flags);
+            try runHeadlessServe(io, allocator, discovery_for_registry, dist_model orelse "", drafter_dir orelse "", host, port, ctx_size, timeout, reasoning_budget, max_resident_models, max_resident_mem, max_resident_mem_explicit, idle_evict_secs, kv_quant_config, cli_pld, spec_flags);
             return;
         }
 
@@ -2132,6 +2132,8 @@ fn runHeadlessServe(
     io: std.Io,
     allocator: std.mem.Allocator,
     discovery: ?model_discovery.DiscoveryResult,
+    dist_model: []const u8,
+    drafter_dir: []const u8,
     host: []const u8,
     port: u16,
     ctx_size: u32,
@@ -2203,8 +2205,9 @@ fn runHeadlessServe(
         .config = stub.config,
         .tok = stub.tok,
         .chat_config = stub.chat_config,
-        .model_dir = "",
+        .model_dir = dist_model,
         .ctx_size = ctx_size,
+        .drafter_dir = drafter_dir,
         .no_initial_load = true,
         .load_vision = false,
         .warmup_eager = false,
