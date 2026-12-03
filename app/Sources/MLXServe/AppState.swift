@@ -1285,6 +1285,16 @@ class AppState: ObservableObject {
         }
     }
 
+    /// Remove a transient message (the reply placeholder shown while a turn
+    /// prepares) without the delete path's bookkeeping: it owns no files and
+    /// was never part of the conversation.
+    func discardTransientMessage(in sessionId: UUID, messageId: UUID) {
+        guard let sIdx = chatSessions.firstIndex(where: { $0.id == sessionId }),
+              let mIdx = chatSessions[sIdx].messages.firstIndex(where: { $0.id == messageId })
+        else { return }
+        chatSessions[sIdx].messages.remove(at: mIdx)
+    }
+
     /// Drop one message from a conversation.
     func deleteMessage(in sessionId: UUID, messageId: UUID) {
         guard let sIdx = chatSessions.firstIndex(where: { $0.id == sessionId }),
