@@ -8301,7 +8301,7 @@ test "exl3 decode chain timing at every rate, funnel lane reader vs the 64-bit m
     const dec: exl3.Decode = .{ .codebook = .mcg, .window = .w15 };
     setDecodeParams(dec);
     defer setDecodeParams(.mul1);
-    const header = comptime metalReplaceAll(codebookHelpers(.mcg, .w15), "!wide && full>", "false>");
+    const header = comptime metalReplaceFound(codebookHelpers(.mcg, .w15), "exl3_lane_type<wide, full, pk>", "exl3_lane_type<wide, false, pk>");
     var base: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
     const pair = try getNamedKernel(&base[0], "sushi_exl3_pair_gemv_merge64", &.{ "x", "suhg", "suhu", "tg", "tu", "slots" }, &.{ "yg", "yu" }, PAIR_GEMV_SOURCE, header);
     const down = try getNamedKernel(&base[1], "sushi_exl3_down_fused_merge64", &.{ "ig", "iu", "trellis", "svhg", "svhu", "suhd", "slots" }, &.{"y"}, DOWN_FUSED_SOURCE, header);
