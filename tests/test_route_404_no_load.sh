@@ -1,7 +1,8 @@
 #!/bin/bash
 # test_route_404_no_load.sh — a path the server does not serve costs NOTHING: a POST to a typo or probe route naming a
 # real model id answers 404 AND the entry stays `unloaded` (the state is the assertion; the 404 passes either way). A
-# real route and `/props` with no default still answer 200. Headless over --model-dir with no --model.
+# real route and `/props` with no default still answer 200, and a real route whose body lacks its required field
+# answers 400 without loading. Headless over --model-dir with no --model.
 #
 #   ./tests/test_route_404_no_load.sh [model_dir] [port]
 #
@@ -70,6 +71,18 @@ if [ "$STATE" = "unloaded" ]; then
 else
     run_test "no model was loaded by the 404s" FAIL "$ID is now '$STATE'"
 fi
+
+# A real route with a body its handler can only refuse (a client's capability probe) is a 400 that loads nothing.
+for case in "/v1/chat/completions|{\"model\":\"$ID\"}" "/v1/completions|{\"model\":\"$ID\"}" \
+            "/v1/messages|{\"model\":\"$ID\",\"max_tokens\":8}"; do
+    p=${case%%|*}; b=${case#*|}
+    CODE=$(curl -s -o /tmp/route404-body.json -w '%{http_code}' -m 600 "$BASE$p" -H "Content-Type: application/json" -d "$b")
+    [ "$CODE" = "400" ] && run_test "POST $p without its required field -> 400" PASS "" \
+                        || run_test "POST $p without its required field -> 400" FAIL "got HTTP $CODE"
+done
+STATE=$(state_of)
+[ "$STATE" = "unloaded" ] && run_test "no model was loaded by the malformed bodies" PASS "" \
+                          || run_test "no model was loaded by the malformed bodies" FAIL "$ID is now '$STATE'"
 
 # The routes that DO exist must be unaffected by the gate.
 CODE=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/v1/models")
