@@ -5170,16 +5170,37 @@ pub fn loadModelWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []c
         if (info.payload_bytes != config.embedded_ple_payload_bytes.?) return error.EmbeddedNgramTableChanged;
     }
     if (config.dist_span == null and config.dist_shard == null and config.dist_dsv41 == null) if (try distributed.planFor(model_dir, config)) |part| switch (part) {
-        .span => |sp| try config.applyLayerSpan(sp),
+        .span => |sp| if (plugin_config.hasDist(config))
+            try plugin_config.reparseWithSpan(io, allocator, model_dir, config, sp)
+        else
+            try config.applyLayerSpan(sp),
         .shard => |sh| try config.applyShard(sh),
         .remote => |r| config.pairDsv41(.{ .lo = r.start, .hi = r.end, .worker = false }),
     };
+    const PluginKeep = struct {
+        b: *const plugin_config.Binding,
+        keep_vision_tower: bool,
+        is_dsv41: bool,
+        fn call(ctx: *const anyopaque, key: []const u8) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ctx));
+            if (self.keep_vision_tower and (!weights_load.shouldKeepWeightKey(key, false) or (self.is_dsv41 and dsv41VisionKey(key)))) return true;
+            const f = plugin_config.tableKeepKey(self.b.table) orelse return true;
+            return f(&self.b.parsed, abi.Str.of(key));
+        }
+    };
+    var pk_ctx: PluginKeep = undefined;
+    const plugin_keep: ?weights_load.KeepKey = if (config.plugin) |b| blk: {
+        if (plugin_config.tableKeepKey(b.table) == null) break :blk null;
+        pk_ctx = .{ .b = b, .keep_vision_tower = load_vision and !config.plugin_media, .is_dsv41 = config.isDsv41() };
+        break :blk .{ .ctx = &pk_ctx, .keep = &PluginKeep.call };
+    } else null;
     // A pack an outside quant plugin reads keeps its tensors as stored: the plugin reads its own dtypes.
     const keep_f16 = config.actDtype() == .float16 or @import("../quant/outside.zig").claimsPack(io, allocator, model_dir);
-    var weights = try loadWeightsOpt(io, allocator, model_dir, .{ .vision = load_vision, .audio_tower = config.qwen_audio != null or config.pluginHears(), .keep_f16 = keep_f16, .skip = if (config.isQwen4() and config.embedded_ple_payload_bytes != null) qwen4_exp.embeddedTensorName else null, .defer_qwen4_norms = config.isQwen4(), .dsv41 = config.isDsv41(), .modelopt = config.modelopt });
+    var weights = try loadWeightsOpt(io, allocator, model_dir, .{ .vision = load_vision, .audio_tower = config.qwen_audio != null or config.pluginHears(), .keep_f16 = keep_f16, .skip = if (config.isQwen4() and config.embedded_ple_payload_bytes != null) qwen4_exp.embeddedTensorName else null, .keep_key = plugin_keep, .defer_qwen4_norms = config.isQwen4(), .dsv41 = config.isDsv41(), .modelopt = config.modelopt });
     errdefer weights.deinit();
     // Still lazy here, so the other ranks' tensors are dropped before any byte is read.
-    if (config.dist_span) |sp| try retainPart(&weights, sp);
+    // A `ModelTable.dist` plugin keeps global checkpoint layer names filtered by `keep_key`, without renumbering.
+    if (config.dist_span) |sp| if (!plugin_config.hasDist(config)) try retainPart(&weights, sp);
     if (config.dist_dsv41) |p| try retainPart(&weights, Dsv41Keep{ .pair = p });
     if (config.dist_shard) |sh| if (sh.rank != 0) try retainPart(&weights, TensorWorker{ .stages = sh.stages });
     if (config.modelopt) try modelopt_pack.adapt(&weights, model_dir, if (config.dist_span) |sp| sp.total else config.num_hidden_layers, config.swiglu_limit > 0.0, config.dist_span, config.dist_shard);
@@ -10772,3 +10793,69 @@ test "applyLayerSpan: the PLE stays at its absolute layer and is local only to t
     try std.testing.expectError(error.DistSplitOffInterval, c.applyLayerSpan(.{ .start = 30, .end = 48, .total = 48 }));
 }
 
+test "loadModelWeights: ModelTable.dist plugin keeps global layer keys via keep_key and skips unowned shards" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const header = "{\"layers.16.w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"layers.17.w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[4,8]}}";
+    var shard_buf: [8 + header.len + 8]u8 = undefined;
+    std.mem.writeInt(u64, shard_buf[0..8], header.len, .little);
+    @memcpy(shard_buf[8..][0..header.len], header);
+    std.mem.writeInt(u32, shard_buf[8 + header.len ..][0..4], @bitCast(@as(f32, 3.0)), .little);
+    std.mem.writeInt(u32, shard_buf[8 + header.len + 4 ..][0..4], @bitCast(@as(f32, 4.0)), .little);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "shard-1.safetensors", .data = &shard_buf });
+    try tmp.dir.writeFile(io, .{ .sub_path = "shard-0.safetensors", .data = "UNOWNED-CORRUPT" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "model.safetensors.index.json",
+        .data = "{\"weight_map\":{\"tok_embeddings.weight\":\"shard-0.safetensors\",\"layers.0.w\":\"shard-0.safetensors\",\"layers.16.w\":\"shard-1.safetensors\",\"layers.17.w\":\"shard-1.safetensors\"}}",
+    });
+
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    const DistFake = struct {
+        fn plan(_: *const abi.Parsed, _: u32, _: [*]abi.LayerSpan, _: u32) callconv(.c) u32 {
+            return 0;
+        }
+        fn serve(_: *anyopaque, _: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            return .ok;
+        }
+        fn keepKey(_: *const abi.Parsed, key: abi.Str) callconv(.c) bool {
+            return std.mem.startsWith(u8, key.slice(), "layers.16.");
+        }
+        const dist_hooks: abi.DistHooks = .{ .plan = &plan, .serve = &serve };
+        const weight_hooks: abi.WeightHooks = .{ .keep_key = &keepKey };
+        const cache_hooks: abi.CacheHooks = .{};
+        const table: abi.ModelTable = .{
+            .name = .of("toy_dist_weights"),
+            .claims = undefined,
+            .parse = undefined,
+            .free_parsed = undefined,
+            .bill = undefined,
+            .load = undefined,
+            .unload = undefined,
+            .forward = undefined,
+            .cache = &cache_hooks,
+            .dist = &dist_hooks,
+            .weights = &weight_hooks,
+        };
+    };
+
+    var binding: plugin_config.Binding = .{ .table = &DistFake.table };
+    var cfg: ModelConfig = .{
+        .model_type = "toy_dist",
+        .num_hidden_layers = 16,
+        .dist_span = .{ .start = 16, .end = 32, .total = 64 },
+        .plugin = &binding,
+    };
+    var w = try loadModelWeights(io, a, dir_path, &cfg, false);
+    defer w.deinit();
+    // Kept under its original global key (NOT renumbered to layers.0.w), and shard-0 was never opened.
+    try std.testing.expectEqual(@as(u32, 1), w.count());
+    try std.testing.expect(w.get("layers.16.w") != null);
+    try std.testing.expect(w.get("layers.0.w") == null);
+    try std.testing.expect(w.get("layers.17.w") == null);
+}

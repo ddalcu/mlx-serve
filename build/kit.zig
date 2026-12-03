@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const plugins = @import("plugins.zig");
+const embeds = @import("kit_embeds.zig");
 
 /// The example plugins (`src/plugins/<name>/`, each with its own build.zig): `plugin new` copies them.
 pub const examples = [_][]const u8{ "_example", "_example_media", "_example_quant", "_example_engine" };
@@ -61,6 +62,17 @@ pub fn add(b: *std.Build, version: []const u8, test_runs: []const *std.Build.Ste
     blocks.has_side_effects = true;
     blocks.expectExitCode(0);
     for (test_runs) |r| r.step.dependOn(&blocks.step);
+    // Every file a staged source embeds is in the staged kit (`kit_embeds.zig`), read from the staged tree itself.
+    const check = b.addRunArtifact(b.addExecutable(.{ .name = "kit_embeds", .root_module = b.createModule(.{
+        .root_source_file = b.path("build/kit_embeds.zig"),
+        .target = b.graph.host,
+    }) }));
+    check.addDirectoryArg(dir.path(b, name));
+    check.addArg(root);
+    check.has_side_effects = true;
+    check.expectExitCode(0);
+    step.dependOn(&check.step);
+    for (test_runs) |r| r.step.dependOn(&check.step);
     for (test_runs) |r| r.setEnvironmentVariable("MLX_SERVE_KIT_PLUGINS", out);
     // The header's static asserts are the layout check: a C or C++ compiler that lays a table out otherwise fails.
     for ([_][]const []const u8{ &.{ "cc", "-x", "c", "-std=c11" }, &.{ "c++", "-x", "c++", "-std=c++17" } }) |lang| {
@@ -96,7 +108,8 @@ fn stage(b: *std.Build, wf: *std.Build.Step.WriteFile, name: []const u8, version
         const dst = b.fmt("{s}/{s}", .{ name, f });
         if (stagedInstead(f)) |text| _ = wf.add(dst, text) else _ = wf.addCopyFile(b.path(f), dst);
     }
-    _ = wf.add(b.fmt("{s}/src/kernels/digests.txt", .{name}), staged.digests);
+    for (staged.folders) |d| _ = wf.addCopyDirectory(b.path(d), b.fmt("{s}/{s}", .{ name, d }), .{});
+    _ = wf.add(b.fmt("{s}/{s}", .{ name, embeds.digests }), staged.digests);
     _ = wf.addCopyFile(b.path("build/kit/build.zig"), b.fmt("{s}/build.zig", .{name}));
     // `kit.streamed`'s read pool, which a streaming plugin compiles in (`build.zig` `streamSources`).
     for ([_][]const u8{ "q3_lookahead4_exl3.c", "q3_lookahead4.h" }) |f|
@@ -112,12 +125,15 @@ fn stage(b: *std.Build, wf: *std.Build.Step.WriteFile, name: []const u8, version
         \\
     , .{version}));
     _ = wf.addCopyFile(b.path("lib/mlx/.version"), b.fmt("{s}/mlx.version", .{name}));
-    // `kit.blocks.qmm` reuses MLX's steel tile matmul in its own kernels: the four headers, as the `mlx_steel_sources` module
-    // (with MLX's gemv.h, for a plugin's own kernel built on MLX's matrix-vector kernel).
-    _ = wf.addCopyFile(b.path("lib/mlx_steel_sources.zig"), b.fmt("{s}/lib/mlx_steel_sources.zig", .{name}));
-    for ([_][]const u8{ "defines.h", "utils/type_traits.h", "utils/integral_constant.h", "gemm/nax.h" }) |h|
-        _ = wf.addCopyFile(b.path(b.fmt("lib/mlx-src/mlx/backend/metal/kernels/steel/{s}", .{h})), b.fmt("{s}/lib/mlx-src/mlx/backend/metal/kernels/steel/{s}", .{ name, h }));
-    _ = wf.addCopyFile(b.path("lib/mlx-src/mlx/backend/metal/kernels/gemv.h"), b.fmt("{s}/lib/mlx-src/mlx/backend/metal/kernels/gemv.h", .{name}));
+    // `kit.blocks.qmm` reuses MLX's steel tile matmul in its own kernels: the `mlx_steel_sources` module and the MLX
+    // headers it embeds.
+    const steel = "lib/mlx_steel_sources.zig";
+    _ = wf.addCopyFile(b.path(steel), b.fmt("{s}/{s}", .{ name, steel }));
+    const steel_src = reader.read(steel) catch |e| std.process.fatal("kit: reading {s}: {t}", .{ steel, e });
+    for (embeds.of(b.allocator, steel_src, steel) catch |e| std.process.fatal("kit: reading {s}'s embeds: {t}", .{ steel, e })) |h| {
+        if (h.computed) std.process.fatal("kit: {s} embeds a computed name under {s}; the kit stages its headers by name", .{ steel, h.path });
+        _ = wf.addCopyFile(b.path(h.path), b.fmt("{s}/{s}", .{ name, h.path }));
+    }
     _ = wf.addCopyFile(b.path("lib/mlx-src/LICENSE"), b.fmt("{s}/lib/mlx-src/LICENSE", .{name}));
     _ = wf.addCopyDirectory(b.path("lib/mlx/include/mlx/c"), b.fmt("{s}/include/mlx/c", .{name}), .{ .include_extensions = &.{".h"} });
     _ = wf.addCopyFile(b.path("lib/mlxc-src/LICENSE"), b.fmt("{s}/include/mlx/LICENSE", .{name}));
@@ -136,27 +152,40 @@ const kit_denied = [_][]const u8{ "src/engines/", "src/host/", "src/plugins/" };
 
 const Staged = struct {
     files: []const []const u8,
-    /// `src/kernels/digests.txt` cut to the kernel files the staged sources name: `mlx/kernels.zig` embeds every file
-    /// the list names, so the kit ships the list of what it carries.
+    /// The folders a staged source embeds from by a computed name, staged whole (`kit_embeds.zig`); `files` holds
+    /// nothing under them.
+    folders: []const []const u8,
+    /// `src/kernels/digests.txt` cut to the kernel files the kit stages (named, embedded or under a staged folder), so
+    /// the kit ships the list of what it carries.
     digests: []const u8,
 };
 
 /// What `kitClosure` stages, or the first edge it refuses and why (`zig build kit` stops on it).
 const Closure = union(enum) { staged: Staged, refused: []const u8 };
 
-/// `start`'s import closure for the kit: `@import`ed sources, `@embedFile`d files and every kernel file a source names
-/// by path. Refuses a source that leaves `src/` or reaches `kit_denied`, and a kernel under `kit_denied`.
-/// `reader.read(path)` gives a source's text.
+/// `start`'s import closure for the kit: `@import`ed sources, what they `@embedFile` outside `test` blocks (a file, or a
+/// computed name's folder: `kit_embeds.zig`) and every kernel file a source names by path. Refuses a source or an embed
+/// that leaves `src/` or reaches `kit_denied`, and a kernel under `kit_denied`. `reader.read(path)` gives a source's text.
 fn kitClosure(a: std.mem.Allocator, reader: anytype, start: []const u8) !Closure {
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     var queue: std.ArrayList([]const u8) = .empty;
     // A kernel's path from `src/`, and the first source that names it.
     var kernels: std.StringHashMapUnmanaged([]const u8) = .empty;
+    var embedded: std.StringHashMapUnmanaged(void) = .empty;
+    var folders: std.StringHashMapUnmanaged(void) = .empty;
     try seen.put(a, start, {});
     try queue.append(a, start);
     while (queue.pop()) |path| {
         const src = if (stagedInstead(path)) |text| text else try reader.read(path);
         try namedKernels(a, src, path, &kernels);
+        for (try embeds.of(a, src, path)) |e| {
+            if (e.computed and std.mem.eql(u8, path, embeds.kernel_helper)) continue;
+            // The kit writes its own cut of the digest list (`Staged.digests`).
+            if (std.mem.eql(u8, e.path, embeds.digests)) continue;
+            if (!std.mem.startsWith(u8, e.path, "src/")) return refuse(a, "{s} embeds {s}, which leaves src/", .{ path, e.path });
+            if (kitDenied(e.path)) return refuse(a, "{s} embeds {s}: the kit must not ship the engine's, the host's or the plugins' files", .{ path, e.path });
+            try (if (e.computed) &folders else &embedded).put(a, e.path, {});
+        }
         for (try plugins.importsOf(a, src)) |imp| {
             if (std.mem.eql(u8, imp, "std") or std.mem.eql(u8, imp, "builtin") or std.mem.eql(u8, imp, "root")) continue;
             if (isKitModule(imp)) continue;
@@ -168,24 +197,48 @@ fn kitClosure(a: std.mem.Allocator, reader: anytype, start: []const u8) !Closure
             try queue.append(a, next);
         }
     }
-    var files: std.ArrayList([]const u8) = .empty;
-    var it = seen.keyIterator();
-    while (it.next()) |k| try files.append(a, k.*);
     var digests: std.ArrayList(u8) = .empty;
-    var lines = std.mem.tokenizeScalar(u8, try reader.read("src/kernels/digests.txt"), '\n');
+    var lines = std.mem.tokenizeScalar(u8, try reader.read(embeds.digests), '\n');
     while (lines.next()) |line| {
-        const by = kernels.get(line[66..]) orelse continue;
         const file = try std.fmt.allocPrint(a, "src/{s}", .{line[66..]});
-        if (kitDenied(file)) return refuse(a, "{s} names the kernel {s}: the kit must not ship the engine's, the host's or the plugins' files", .{ by, file });
-        try files.append(a, file);
+        if (kernels.get(line[66..])) |by| {
+            if (kitDenied(file)) return refuse(a, "{s} names the kernel {s}: the kit must not ship the engine's, the host's or the plugins' files", .{ by, file });
+            try embedded.put(a, file, {});
+        } else if (!embedded.contains(file) and under(folders, file) == null) continue;
         try digests.print(a, "{s}\n", .{line});
     }
-    std.mem.sort([]const u8, files.items, {}, struct {
+    var it = embedded.keyIterator();
+    while (it.next()) |k| try seen.put(a, k.*, {});
+    var files: std.ArrayList([]const u8) = .empty;
+    var fit = seen.keyIterator();
+    while (fit.next()) |k| {
+        if (under(folders, k.*)) |d| {
+            if (stagedInstead(k.*) != null) return refuse(a, "{s} is staged with the kit's own text, but {s} is staged whole", .{ k.*, d });
+        } else try files.append(a, k.*);
+    }
+    var dirs: std.ArrayList([]const u8) = .empty;
+    var dit = folders.keyIterator();
+    while (dit.next()) |k| if (under(folders, k.*) == null) try dirs.append(a, k.*);
+    sortPaths(files.items);
+    sortPaths(dirs.items);
+    return .{ .staged = .{ .files = files.items, .folders = dirs.items, .digests = digests.items } };
+}
+
+/// The staged folder that holds `path` below it, if any.
+fn under(folders: std.StringHashMapUnmanaged(void), path: []const u8) ?[]const u8 {
+    var it = folders.keyIterator();
+    while (it.next()) |d| {
+        if (path.len > d.len and std.mem.startsWith(u8, path, d.*) and path[d.len] == '/') return d.*;
+    }
+    return null;
+}
+
+fn sortPaths(paths: [][]const u8) void {
+    std.mem.sort([]const u8, paths, {}, struct {
         fn lt(_: void, x: []const u8, y: []const u8) bool {
             return std.mem.lessThan(u8, x, y);
         }
     }.lt);
-    return .{ .staged = .{ .files = files.items, .digests = digests.items } };
 }
 
 fn refuse(a: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !Closure {
@@ -300,6 +353,11 @@ test "build kit: the kit stages the blocks, bills and kernels the Ling and GLM r
     for (staged.files) |f| try testing.expect(!std.mem.eql(u8, f, "src/sdk/bases/kda_hybrid/builtin_formats.zig"));
     // A staged kernel ships with its digest line (`mlx/kernels.zig` embeds every file the list names).
     try testing.expect(std.mem.indexOf(u8, staged.digests, "  kernels/kda/qmv_header.metal\n") != null);
+    // The GGUF kernels embed their block headers by a computed name: their folder ships whole, with its digest lines.
+    for (staged.folders) |d| {
+        if (std.mem.eql(u8, d, "src/sdk/quant/gguf/metal")) break;
+    } else return error.NotStaged;
+    try testing.expect(std.mem.indexOf(u8, staged.digests, "  sdk/quant/gguf/metal/kernels/deq_at.fmt.metal\n") != null);
 }
 
 test "build kit: a source that reaches the plugins, the engine, the host or a module is refused, with the edge" {
@@ -354,4 +412,85 @@ test "build kit: a kernel file under the plugins is refused, with the source tha
     try testing.expectEqual(@as(usize, 3), staged.files.len);
     try testing.expectEqualStrings("src/kernels/kda/kda_decode.metal", staged.files[0]);
     try testing.expectEqualStrings(decode_line, staged.digests);
+}
+
+/// The GGUF kernels' embeds, as `sdk/quant/gguf/kernels.zig` writes them: a literal name, a computed one and a test's fixture.
+const gguf_kernels =
+    \\const common = @embedFile("metal/blocks/common.h");
+    \\fn header(comptime p: []const u8) []const u8 {
+    \\    return @embedFile("metal/" ++ p ++ ".h");
+    \\}
+    \\const deq = @embedFile("metal/kernels/deq_at.fmt.metal");
+    \\test "a fixture" {
+    \\    _ = @embedFile("fixtures/" ++ "q6_k" ++ ".bin");
+    \\}
+    \\
+;
+
+test "build kit: a source's embeds are staged, a literal name as its file and a computed one as its folder, never a test's fixture" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const deq_line = "ef778ac8d03f91f2f33d4abf103871373acefe22d7d42598a4034270e7533ca3  sdk/quant/gguf/metal/kernels/deq_at.fmt.metal\n";
+    const tree: plugins.MapReader = .{ .files = &.{
+        .{ "src/kit.zig", "pub const k = @import(\"sdk/quant/gguf/kernels.zig\");\npub const p = @import(\"sdk/quant/nvfp4/plane.zig\");" },
+        .{ "src/sdk/quant/gguf/kernels.zig", gguf_kernels },
+        .{ "src/sdk/quant/nvfp4/plane.zig", "const plane = @embedFile(\"../../../fixtures/csf32_plane.bin\");" },
+        .{ "src/kernels/digests.txt", deq_line },
+    } };
+    const staged = try stagedOf(try kitClosure(a, tree, "src/kit.zig"));
+    const files = [_][]const u8{ "src/fixtures/csf32_plane.bin", "src/kit.zig", "src/sdk/quant/gguf/kernels.zig", "src/sdk/quant/nvfp4/plane.zig" };
+    try testing.expectEqual(files.len, staged.files.len);
+    for (files, staged.files) |want, got| try testing.expectEqualStrings(want, got);
+    try testing.expectEqual(@as(usize, 1), staged.folders.len);
+    try testing.expectEqualStrings("src/sdk/quant/gguf/metal", staged.folders[0]);
+    try testing.expectEqualStrings(deq_line, staged.digests);
+}
+
+/// A tree in memory for the embed check: `read` and `list` as `kit_embeds.missing` asks.
+const Tree = struct {
+    a: std.mem.Allocator,
+    files: []const [2][]const u8,
+    pub fn read(self: Tree, path: []const u8) ![]const u8 {
+        for (self.files) |f| if (std.mem.eql(u8, f[0], path)) return f[1];
+        return error.FileNotFound;
+    }
+    pub fn list(self: Tree, folder: []const u8) ![]const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        for (self.files) |f| {
+            if (folder.len == 0 or (std.mem.startsWith(u8, f[0], folder) and f[0].len > folder.len and f[0][folder.len] == '/')) try out.append(self.a, f[0]);
+        }
+        if (out.items.len == 0) return error.FileNotFound;
+        return out.items;
+    }
+};
+
+test "build kit: the embed check names each file a staged source embeds that the staged kit does not ship" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const repo: Tree = .{ .a = a, .files = &.{
+        .{ "src/sdk/quant/gguf/metal/blocks/common.h", "" },
+        .{ "src/sdk/quant/gguf/metal/blocks/q4_0.h", "" },
+        .{ "src/sdk/quant/gguf/metal/kernels/deq_at.fmt.metal", "" },
+        .{ "src/sdk/quant/gguf/fixtures/q6_k.bin", "" },
+    } };
+    // A kit that ships the kernel files a hand list named, but not the headers.
+    const short: Tree = .{ .a = a, .files = &.{
+        .{ "src/sdk/quant/gguf/kernels.zig", gguf_kernels },
+        .{ "src/sdk/quant/gguf/metal/kernels/deq_at.fmt.metal", "" },
+    } };
+    const gone = try embeds.missing(a, short, repo);
+    try testing.expectEqual(@as(usize, 2), gone.len);
+    try testing.expectEqualStrings("src/sdk/quant/gguf/metal/blocks/common.h", gone[0].path);
+    try testing.expectEqualStrings("src/sdk/quant/gguf/metal/blocks/q4_0.h", gone[1].path);
+    try testing.expectEqualStrings("src/sdk/quant/gguf/kernels.zig", gone[0].by);
+    // The folder staged whole: nothing is missing, and the test's fixture is never asked for.
+    const whole: Tree = .{ .a = a, .files = &.{
+        .{ "src/sdk/quant/gguf/kernels.zig", gguf_kernels },
+        .{ "src/sdk/quant/gguf/metal/blocks/common.h", "" },
+        .{ "src/sdk/quant/gguf/metal/blocks/q4_0.h", "" },
+        .{ "src/sdk/quant/gguf/metal/kernels/deq_at.fmt.metal", "" },
+    } };
+    try testing.expectEqual(@as(usize, 0), (try embeds.missing(a, whole, repo)).len);
 }

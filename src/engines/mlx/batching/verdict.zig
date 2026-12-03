@@ -178,6 +178,7 @@ pub fn modelBatchable(cfg: *const model_mod.ModelConfig) bool {
 /// admission bills the pack at 0, so a second slot's KV and transients would sit outside them.
 fn modelExclusiveDecode(model: *const model_registry_mod.LoadedModel) bool {
     const t = model.transformer orelse return false;
+    if (t.plugin) |b| if (b.dist_peer != null) return true;
     if (t.config.plugin) |p| {
         if (p.parsed.caps.streamed_weights) return true;
         if (p.parsed.caps.slot_state) return false;
@@ -757,4 +758,42 @@ test "--no-batched-decode holds a plain slot single-flight, on and off the flag"
     const live = [_]@import("../admission/pending.zig").AdmitCand{.{ .model = 7, .exclusive = true }};
     var out: [4]usize = undefined;
     try testing.expectEqual(@as(usize, 0), @import("../admission/pending.zig").admitPendingTick(&cand, &live, &out));
+}
+
+test "a pipeline rank-0 plugin stays exclusive via modelExclusiveDecode even with slot_state" {
+    const abi = @import("../../../abi/plugin.zig");
+    const plugin_driver = @import("../plugin/driver.zig");
+    var table: abi.ModelTable = undefined;
+    var binding: @import("../plugin/config.zig").Binding = .{ .table = &table, .parsed = .{ .caps = .{ .slot_state = false } } };
+    var dummy_model: u8 = 0;
+    var bound: plugin_driver.Bound = .{
+        .table = &table,
+        .model = &dummy_model,
+        .dist_peer = null,
+    };
+    const xfm = try testing.allocator.create(transformer_mod.Transformer);
+    defer testing.allocator.destroy(xfm);
+    xfm.plugin = &bound;
+    xfm.rht = null;
+    xfm.config = .{ .plugin = &binding };
+    const lm = try testing.allocator.create(model_registry_mod.LoadedModel);
+    defer testing.allocator.destroy(lm);
+    lm.transformer = xfm;
+    lm.mtp = null;
+    const slot = try testing.allocator.create(Slot);
+    defer testing.allocator.destroy(slot);
+    slot.model = lm;
+    slot.enable_mtp = false;
+    slot.legacy_gen = null;
+
+    try testing.expect(!xfm.ownsModuleDecodeState());
+    try testing.expect(!slotExclusiveDecode(slot));
+
+    bound.dist_peer = @ptrFromInt(0x1000);
+    try testing.expect(xfm.ownsModuleDecodeState());
+    try testing.expect(slotExclusiveDecode(slot));
+
+    // Pipeline exclusivity must win even if a plugin declares `slot_state = true`.
+    binding.parsed.caps.slot_state = true;
+    try testing.expect(slotExclusiveDecode(slot));
 }

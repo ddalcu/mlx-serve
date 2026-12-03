@@ -477,6 +477,7 @@ private struct RecommendedModelTableRow: View {
         .padding(.horizontal, RecTableMetrics.hPad)
         .padding(.vertical, 9)
         .background(isRecommended ? Color.accentColor.opacity(0.07) : Color.clear)
+        .remoteModelContextMenu(repoId: pick.repoId, title: pick.name, card: $card)
         .sheet(item: $card) { ModelDetailSheet(request: $0) }
     }
 
@@ -1131,6 +1132,7 @@ private struct MediaModelRow<Preset: MediaModelPreset>: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
+        .remoteModelContextMenu(repoId: bundle.primaryRepo, title: preset.name, card: $card)
         .sheet(item: $card) { ModelDetailSheet(request: $0) }
     }
 
@@ -1513,6 +1515,7 @@ private struct ModelBrowserRow: View {
         .padding(.horizontal, ModelBrowserMetrics.rowPaddingH)
         .padding(.vertical, 6)
         .opacity(disabled ? 0.4 : 1.0)
+        .remoteModelContextMenu(repoId: model.id, title: model.modelName, card: $card)
         .sheet(item: $card) { ModelDetailSheet(request: $0) }
     }
 
@@ -2454,5 +2457,53 @@ private struct ActiveDownloadRow: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
+    }
+}
+
+/// Right-click menu for rows whose model may not be on this Mac yet
+/// (Recommended, Discover, Media): only actions that need no local folder.
+private struct RemoteModelContextMenu: ViewModifier {
+    let repoId: String
+    let title: String
+    @Binding var card: ModelCardRequest?
+
+    func body(content: Content) -> some View {
+        let actions = ModelRowActions.remoteActions(for: ModelCardRequest(repoId: repoId, title: title))
+        content
+            .contentShape(Rectangle())
+            .contextMenu {
+                ForEach(actions, id: \.self) { action in
+                    switch action {
+                    case .modelDetails(let request):
+                        Button {
+                            card = request
+                        } label: {
+                            Text("Model Details\u{2026}")
+                                .font(.app(.body))
+                        }
+                    case .openOnHuggingFace(let url):
+                        Button {
+                            NSWorkspace.shared.open(url)
+                        } label: {
+                            Text("Open on Hugging Face")
+                                .font(.app(.body))
+                        }
+                    case .copyModelId(let id):
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(id, forType: .string)
+                        } label: {
+                            Text("Copy Model ID")
+                                .font(.app(.body))
+                        }
+                    }
+                }
+            }
+    }
+}
+
+private extension View {
+    func remoteModelContextMenu(repoId: String, title: String, card: Binding<ModelCardRequest?>) -> some View {
+        modifier(RemoteModelContextMenu(repoId: repoId, title: title, card: card))
     }
 }

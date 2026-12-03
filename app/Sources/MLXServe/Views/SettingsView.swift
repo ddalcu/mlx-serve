@@ -2443,12 +2443,12 @@ private struct SpecDecodeSectionContent: View {
             .font(.app(.caption2))
             .foregroundStyle(.secondary)
         if let m = meta["enablePLD"] {
-            let suffix = drafterActive
-                ? " Locked off while Drafter is on (Drafter takes priority)."
-                : ""
+            let explainer = drafterActive
+                ? "\(L10n.text(m.explainer)) \(L10n.text("Locked off while Drafter is on (Drafter takes priority)."))"
+                : m.explainer
             SettingsRow(
                 title: m.title,
-                explainer: m.explainer + suffix,
+                explainer: explainer,
                 isDirty: dirty.dirty(\.enablePLD)
             ) {
                 Toggle("", isOn: opts.enablePLD)

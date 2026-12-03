@@ -945,6 +945,23 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
 
     // MARK: - Agent mode (native tool calling)
 
+    /// The reply placeholder shown while MCP servers connect and the request is
+    /// built; the round's own streaming message replaces it. Without it the chat
+    /// showed nothing until then.
+    private var pendingReplies = PendingReplyPlaceholders()
+
+    private func showPendingReply(turn: UUID, in sessionId: UUID) {
+        guard let placeholder = pendingReplies.show(turn: turn, in: sessionId) else { return }
+        appState.appendMessage(to: sessionId, message: placeholder)
+    }
+
+    /// Remove this turn's placeholder. Called before anything else is appended
+    /// and before the history is read, so it never reaches the model or the transcript.
+    private func dropPendingReply(turn: UUID) {
+        guard let p = pendingReplies.drop(turn: turn) else { return }
+        appState.discardTransientMessage(in: p.session, messageId: p.message)
+    }
+
     /// - Parameter text: the user's message; nil resumes a transcript that already ends on a tool result.
     private func runAgentTurn(sessionId: UUID, text: String?,
                               images: [ChatImage]?, videos: [ChatVideo]? = nil, audio: [ChatAudio]?,
@@ -973,6 +990,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
 
         tasks[sessionId] = Task { [weak self] in
             guard let self else { return }
+            self.showPendingReply(turn: token, in: sessionId)
             // Lazy-spawn MCP servers if MCP mode is on. Idempotent — already-connected servers are skipped.
             if config.mcpMode {
                 // Inherit the chat's working directory so filesystem/shell MCP servers anchor at the
@@ -980,7 +998,11 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                 self.mcpManager.defaultCwd = config.workingDirectory
                 await self.mcpManager.startEnabled()
                 // Stopped while servers started: end the turn without a word.
-                if Task.isCancelled { self.endTurn(sessionId: sessionId, token: token); return }
+                if Task.isCancelled {
+                    self.dropPendingReply(turn: token)
+                    self.endTurn(sessionId: sessionId, token: token)
+                    return
+                }
                 // Surface startup failures inline in chat — otherwise they're hidden behind the
                 // marketplace gear icon and the user just sees "MCP doesn't seem to do anything".
                 if !self.mcpManager.startErrors.isEmpty {
@@ -995,19 +1017,27 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                         role: .assistant,
                         content: "⚠️ MCP startup issues:\n\n\(lines)\n\n\(hint)"
                     )
+                    // The warning goes above the placeholder, which stays last.
+                    self.dropPendingReply(turn: token)
                     self.appState.appendMessage(to: sessionId, message: warning)
+                    self.showPendingReply(turn: token, in: sessionId)
                 }
             }
             do {
+                // Swap the placeholder for the round's own streaming message:
+                // nothing awaits before that message is appended, so it never blinks.
+                self.dropPendingReply(turn: token)
                 try await self.runAgentLoop(api: api, sessionId: sessionId, config: config,
                                             workingDirectory: workDir, approval: approval)
             } catch is CancellationError {
+                self.dropPendingReply(turn: token)
                 // Stopped by user or superseded — `stop(sessionId:)` already
                 // cleared the streaming flag, and a successor turn may be
                 // streaming into this session already. Release only OUR slot.
                 self.endTurn(sessionId: sessionId, token: token)
                 return
             } catch {
+                self.dropPendingReply(turn: token)
                 print("[ChatTurnEngine] Agent error: \(error)")
                 try? "Agent error: \(error)\n".write(toFile: NSString(string: "~/.mlx-serve/debug.log").expandingTildeInPath, atomically: true, encoding: .utf8)
                 self.appendErrorNotice(error, to: sessionId)

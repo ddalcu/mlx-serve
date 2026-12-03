@@ -46,6 +46,7 @@ const logWiredPolicy = @import("runtime/load_requests.zig").logWiredPolicy;
 const makeRoomInRam = @import("runtime/load_requests.zig").makeRoomInRam;
 const doLoadGenOnInferenceThread = @import("runtime/media_load.zig").doLoadGenOnInferenceThread;
 const drafterFor = @import("runtime/cold_load.zig").drafterFor;
+const sidecarUse = @import("runtime/cold_load.zig").sidecarUse;
 const pleTableBill = @import("runtime/preflight.zig").pleTableBill;
 const modelDiskBytes = @import("runtime/preflight.zig").modelDiskBytes;
 const residentModelDiskBytes = @import("runtime/preflight.zig").residentModelDiskBytes;
@@ -353,11 +354,17 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         sch.allocator.destroy(d);
     };
     const drafter_found: []const u8 = chosen_drafter orelse in_dir_drafter orelse "";
-    // A served model without the trunk's table and head (or layer capture) serves without its drafter.
-    const drafter_dir: []const u8 = if (served and drafter_found.len > 0 and !xfm_ptr.plugin.?.drafters) blk: {
-        log.warn("[plugin] {s}: the drafter at {s} needs the plugin's trunk_weight and layer capture: served without it\n", .{ xfm_ptr.plugin.?.table.name.slice(), drafter_found });
-        break :blk "";
-    } else drafter_found;
+    const drafter_dir: []const u8 = if (drafter_found.len == 0) "" else switch (sidecarUse(served, served and xfm_ptr.plugin.?.drafters, if (served) plugin_driver.nativeStages(xfm_ptr) else 0)) {
+        .load => drafter_found,
+        .plugin_drafts => blk: {
+            log.info("[plugin] {s} drafts with its own native drafter ({d} stages); the engine's sidecar loader skips {s}\n", .{ xfm_ptr.plugin.?.table.name.slice(), plugin_driver.nativeStages(xfm_ptr), drafter_found });
+            break :blk "";
+        },
+        .declined => blk: {
+            log.warn("[plugin] {s}: the drafter at {s} needs the plugin's trunk_weight and layer capture: served without it\n", .{ xfm_ptr.plugin.?.table.name.slice(), drafter_found });
+            break :blk "";
+        },
+    };
     if (drafter_dir.len > 0 and dflash_mod.probeIsDflash(sch.io, sch.allocator, drafter_dir)) {
         {
             const d = try sch.allocator.create(DflashModel);
