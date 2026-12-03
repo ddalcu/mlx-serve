@@ -741,6 +741,7 @@ pub fn main(init: std.process.Init) !void {
             arg_start = 2;
             use_default_models_root = true;
         } else if (std.mem.eql(u8, cmd, "worker")) {
+            @import("host/plugins/loader.zig").loadAtStartup(io, allocator, &@import("plugins/registry.zig").entries, false, @import("mlx_stamp").bytes);
             if (mlx_engine.api().cluster_worker(io, allocator, args[2..]) != null) std.process.exit(1);
             return;
         } else if (std.mem.eql(u8, cmd, "dist-probe")) {

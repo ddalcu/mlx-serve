@@ -3359,11 +3359,13 @@ test "plugin driver forward routes through DistHooks.serve when dist_peer is set
     const token_ids = mlx.mlx_array_new_data(&tok_vals, &[_]c_int{ 1, 1 }, 2, .int32);
     defer _ = mlx.mlx_array_free(token_ids);
 
+    var fake_peer: distributed.Peer = undefined;
+    fake_peer.mode = .pipeline;
     var rm: RouteModel = .{};
     var bound: Bound = .{
         .table = &RouteModel.table,
         .model = &rm,
-        .dist_peer = @ptrFromInt(0x1000),
+        .dist_peer = &fake_peer,
     };
     try t.expectError(error.PluginForwardFailed, forward(&xfm, &bound, &ctx, token_ids));
     try t.expectEqual(@as(u32, 1), rm.dist_stage1_calls);
