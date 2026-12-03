@@ -73,12 +73,19 @@ fn thinkBoundBudget(budget: i32) u32 {
 /// allocated; the caller frees it after generation.
 pub fn armThinkBound(allocator: std.mem.Allocator, lm: *LoadedModel, tok: *const Tokenizer, prompt_ids: []const u32, enable_thinking: bool, budget: i32) ?request_mod.ThinkBound {
     if (!enable_thinking or lm.transformer == null) return null;
+    var opener_next: ?u32 = null;
+    var channel_opener: ?u32 = null;
     const closer = promptOpenerMarkerCloser(allocator, lm, tok, prompt_ids) orelse
-        atomicTokenId(allocator, tok, chat_mod.BARE_THINK_CLOSER) orelse {
+        atomicTokenId(allocator, tok, chat_mod.BARE_THINK_CLOSER) orelse blk: {
+        if (lm.chat_config) |cc| if (templateKind(cc.chat_template) == .gemma) if (gemmaThought(allocator, tok)) |m| {
+            channel_opener = m.opener;
+            opener_next = m.next;
+            break :blk m.closer;
+        };
         if (budget >= 0) log.info("  reasoning budget {d}: think markers are not atomic tokens, delivery cap only\n", .{budget});
         return null;
     };
-    const opener = atomicTokenId(allocator, tok, chat_mod.BARE_THINK_OPENER);
+    const opener = channel_opener orelse atomicTokenId(allocator, tok, chat_mod.BARE_THINK_OPENER);
     const opened = promptOpensThink(allocator, lm, tok, prompt_ids);
     if (opener == null and !opened) return null;
 
@@ -91,7 +98,34 @@ pub fn armThinkBound(allocator: std.mem.Allocator, lm: *LoadedModel, tok: *const
     forced[stop_ids.len] = closer;
     @memcpy(forced[stop_ids.len + 1 ..], sep_ids);
     if (budget >= 0) log.info("  reasoning budget {d}: enforced in-stream\n", .{budget});
-    return .{ .budget = thinkBoundBudget(budget), .opener_id = opener, .closer_id = closer, .forced = forced, .in_think = opened };
+    return .{ .budget = thinkBoundBudget(budget), .opener_id = opener, .opener_next = opener_next, .closer_id = closer, .forced = forced, .in_think = opened };
+}
+
+const ChannelThought = struct { opener: u32, next: u32, closer: u32 };
+
+/// Gemma 4 thinks in `<|channel>thought\n ... <channel|>`: the closer is atomic, and the opener is the channel
+/// token followed by `thought`, since the bare channel token also heads the answer.
+fn gemmaThought(allocator: std.mem.Allocator, tok: *const Tokenizer) ?ChannelThought {
+    const closer = atomicTokenId(allocator, tok, "<channel|>") orelse return null;
+    const channel = atomicTokenId(allocator, tok, "<|channel>") orelse return null;
+    const ids = tok.encode(allocator, "<|channel>thought") catch return null;
+    defer allocator.free(ids);
+    if (ids.len != 2 or ids[0] != channel) return null;
+    return .{ .opener = channel, .next = ids[1], .closer = closer };
+}
+
+/// The reasoning dialect a chat template speaks, by the marker only that dialect's template carries.
+fn templateKind(template: []const u8) rp_mod.Kind {
+    return if (std.mem.indexOf(u8, template, "<|content_thinking|>") != null)
+        .inkling
+    else if (std.mem.indexOf(u8, template, "<|channel|>") != null)
+        .harmony
+    else if (std.mem.indexOf(u8, template, "<|eom|>") != null)
+        .muse
+    else if (std.mem.indexOf(u8, template, "<|channel>") != null)
+        .gemma
+    else
+        .bare_think;
 }
 
 /// Arm the forced tool-call opener for a `tool_choice` that obliges a call, or
@@ -189,16 +223,7 @@ pub fn resolveReasoningProtocol(
     const trimmed = std.mem.trimEnd(u8, tail, "\n\r\t ");
 
     const template = chat_config.chat_template;
-    const kind: rp_mod.Kind = if (std.mem.indexOf(u8, template, "<|content_thinking|>") != null)
-        .inkling
-    else if (std.mem.indexOf(u8, template, "<|channel|>") != null)
-        .harmony
-    else if (std.mem.indexOf(u8, template, "<|eom|>") != null)
-        .muse
-    else if (std.mem.indexOf(u8, template, "<|channel>") != null)
-        .gemma
-    else
-        .bare_think;
+    const kind = templateKind(template);
     proto_out.* = .{ .kind = kind };
     const proto = proto_out;
     if (kind != .bare_think) {
