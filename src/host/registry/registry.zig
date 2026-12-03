@@ -1045,22 +1045,24 @@ pub const ModelRegistry = struct {
         }
     }
 
-    /// ds4 has process-wide model globals and exits on a second open. Evict an idle owner; refuse another load
-    /// while that owner is busy, loading or evicting.
-    pub fn ds4EngineVictimLocked(self: *ModelRegistry, exclude_id: []const u8, incoming_ds4: bool) error{Ds4EngineBusy}!?*LoadedModel {
+    /// ds4 has process-wide model globals and exits on a second open. Return the idle resident or
+    /// outgoing owner, unless another ds4 load has already claimed the engine or a reader holds it.
+    fn ds4OwnerLocked(self: *ModelRegistry, exclude_id: []const u8, incoming_ds4: bool) error{Ds4EngineBusy}!?*LoadedModel {
         if (!incoming_ds4) return null;
+        var owner: ?*LoadedModel = null;
         var it = self.entries.valueIterator();
         while (it.next()) |entry_ptr| {
             const entry = entry_ptr.*;
             if (std.mem.eql(u8, entry.id, exclude_id) or !entry.ds4_route) continue;
-            if (entry.state != .ready and entry.state != .loading and entry.state != .evicting) continue;
-            if (entry.state != .ready or entry.refcount.load(.acquire) != 0) {
+            if (entry.state == .unloaded or entry.state == .error_state) continue;
+            if (entry.state == .loading or entry.refcount.load(.acquire) != 0) {
                 log.err("{s}: refused: {s} holds the process ds4 engine and is busy\n", .{ exclude_id, entry.id });
                 return error.Ds4EngineBusy;
             }
-            return entry;
+            // An outgoing owner can coexist with a replacement that already claimed .loading.
+            owner = entry;
         }
-        return null;
+        return owner;
     }
 
     /// Release a borrowed pointer obtained from `ensureLoaded`. Decrements
@@ -1303,9 +1305,14 @@ pub const ModelRegistry = struct {
     /// reader is not waited for: that reader may be the caller's own request.
     pub fn planEvictionsAfterUnloadsLocked(self: *ModelRegistry, entry: *LoadedModel, out: []*LoadedModel, live_bytes: *const fn () u64) error{Ds4EngineBusy}!?usize {
         while (true) {
-            // The mutex was released while waiting, so the ds4 owner may have changed or acquired a reader.
-            const forced = try self.ds4EngineVictimLocked(entry.id, entry.ds4_route);
-            if (self.planEvictionsLocked(entry.id, forced, out, live_bytes())) |n| return n;
+            const owner = try self.ds4OwnerLocked(entry.id, entry.ds4_route);
+            if (owner) |model| {
+                if (model.state == .evicting) {
+                    self.state_cond.waitUncancelable(self.io, &self.mutex);
+                    continue;
+                }
+            }
+            if (self.planEvictionsLocked(entry.id, owner, out, live_bytes())) |n| return n;
             const leaving = self.unloadInFlightLocked() orelse return null;
             while (leaving.state == .evicting) self.state_cond.waitUncancelable(self.io, &self.mutex);
         }
@@ -2758,16 +2765,16 @@ test "ModelRegistry: a second ds4 GGUF unloads an idle ds4 model and is refused 
     reg.mutex.lockUncancelable(reg.io);
     defer reg.mutex.unlock(reg.io);
     // A load that does not open ds4 is unaffected; a reload of the same id is not a second engine.
-    try testing.expect(try reg.ds4EngineVictimLocked("plain", false) == null);
-    try testing.expect(try reg.ds4EngineVictimLocked("first-gguf", true) == null);
+    try testing.expect(try reg.ds4OwnerLocked("plain", false) == null);
+    try testing.expect(try reg.ds4OwnerLocked("first-gguf", true) == null);
     // Busy: refused, nothing marked.
     _ = first.refcount.fetchAdd(1, .acq_rel);
-    try testing.expectError(error.Ds4EngineBusy, reg.ds4EngineVictimLocked("second-gguf", true));
+    try testing.expectError(error.Ds4EngineBusy, reg.ds4OwnerLocked("second-gguf", true));
     try testing.expectEqual(LoadState.ready, first.state);
     try testing.expectEqual(LoadState.ready, plain.state);
     first.refcount.store(0, .release);
     // Idle: the plan evicts it although both caps hold.
-    const victim = (try reg.ds4EngineVictimLocked("second-gguf", true)).?;
+    const victim = (try reg.ds4OwnerLocked("second-gguf", true)).?;
     try testing.expectEqualStrings("first-gguf", victim.id);
     var buf: [16]*LoadedModel = undefined;
     try testing.expectEqual(@as(?usize, 1), reg.planEvictionsLocked(second.id, victim, &buf, 0));
@@ -2777,7 +2784,7 @@ test "ModelRegistry: a second ds4 GGUF unloads an idle ds4 model and is refused 
     reg.markUnloadedLocked(second);
 }
 
-test "ModelRegistry: a second ds4 GGUF is refused while the owner is loading or evicting" {
+test "ModelRegistry: a second ds4 GGUF is refused while the owner is loading or draining a reader" {
     const reg = try ModelRegistry.init(testing.allocator, testing.io, null, 3, 0, null);
     defer reg.deinit();
     const first = try makeReadyStub(reg, "first-gguf", 100);
@@ -2787,15 +2794,69 @@ test "ModelRegistry: a second ds4 GGUF is refused while the owner is loading or 
     defer reg.mutex.unlock(reg.io);
     for ([_]LoadState{ .loading, .evicting }) |state| {
         first.state = state;
-        try testing.expectError(error.Ds4EngineBusy, reg.ds4EngineVictimLocked(second.id, true));
+        first.refcount.store(@intFromBool(state == .evicting), .release);
+        try testing.expectError(error.Ds4EngineBusy, reg.ds4OwnerLocked(second.id, true));
         try testing.expectEqual(state, first.state);
         try testing.expectEqual(LoadState.unloaded, second.state);
-        try testing.expect(try reg.ds4EngineVictimLocked(second.id, false) == null);
+        try testing.expect(try reg.ds4OwnerLocked(second.id, false) == null);
     }
+    first.refcount.store(0, .release);
     first.state = .ready;
-    try testing.expectEqual(first, (try reg.ds4EngineVictimLocked(second.id, true)).?);
+    try testing.expectEqual(first, (try reg.ds4OwnerLocked(second.id, true)).?);
     reg.markUnloadedLocked(first);
-    try testing.expect(try reg.ds4EngineVictimLocked(second.id, true) == null);
+    try testing.expect(try reg.ds4OwnerLocked(second.id, true) == null);
+}
+
+test "ModelRegistry: a second ds4 GGUF waits for an idle owner to finish unloading even when both caps fit" {
+    const reg = try ModelRegistry.init(testing.allocator, testing.io, null, 3, 100, null);
+    defer reg.deinit();
+    const owner = try makeReadyStub(reg, "first-gguf", 10);
+    const incoming = try beginLoad(reg, "second-gguf", 10);
+    owner.ds4_route = true;
+    incoming.ds4_route = true;
+
+    const Unload = struct {
+        fn finish(r: *ModelRegistry, e: *LoadedModel) void {
+            r.mutex.lockUncancelable(r.io);
+            defer r.mutex.unlock(r.io);
+            r.accountEvictedLocked(e.bytes_resident);
+            e.bytes_resident = 0;
+            r.finalizeEvictionLocked(e);
+        }
+    };
+    // The unload can only finish after the planner releases the mutex to wait.
+    reg.mutex.lockUncancelable(reg.io);
+    reg.markEvictingLocked(owner);
+    const unload = std.Thread.spawn(.{}, Unload.finish, .{ reg, owner }) catch |err| {
+        reg.mutex.unlock(reg.io);
+        return err;
+    };
+    var buf: [16]*LoadedModel = undefined;
+    const plan = reg.planEvictionsAfterUnloadsLocked(incoming, &buf, noLiveBytes);
+    const owner_state = owner.state;
+    reg.mutex.unlock(reg.io);
+    unload.join();
+    try testing.expectEqual(@as(?usize, 0), try plan);
+    try testing.expectEqual(LoadState.unloaded, owner_state);
+}
+
+test "ModelRegistry: a third ds4 GGUF is refused when the replacement is already loading" {
+    const reg = try ModelRegistry.init(testing.allocator, testing.io, null, 3, 100, null);
+    defer reg.deinit();
+    _ = try reg.registerStub("first-gguf", "/first-gguf", 10);
+    _ = try reg.registerStub("second-gguf", "/second-gguf", 10);
+    reg.mutex.lockUncancelable(reg.io);
+    defer reg.mutex.unlock(reg.io);
+    // Check the outgoing owner first to ensure it cannot hide the replacement.
+    var entries = reg.entries.valueIterator();
+    const owner = entries.next().?.*;
+    const replacement = entries.next().?.*;
+    reg.markReadyLocked(owner, 10);
+    owner.ds4_route = true;
+    reg.markEvictingLocked(owner);
+    try testing.expect(reg.tryBeginLoadLocked(replacement));
+    replacement.ds4_route = true;
+    try testing.expectError(error.Ds4EngineBusy, reg.ds4OwnerLocked("third-gguf", true));
 }
 
 test "ModelRegistry: ds4 ownership follows the published native engine including eager loads" {
@@ -2812,13 +2873,13 @@ test "ModelRegistry: ds4 ownership follows the published native engine including
     defer first.engine = null;
     reg.markReadyLocked(first, 100);
     try testing.expect(first.ds4_route);
-    try testing.expectEqual(first, (try reg.ds4EngineVictimLocked("second-gguf", true)).?);
+    try testing.expectEqual(first, (try reg.ds4OwnerLocked("second-gguf", true)).?);
     reg.markUnloadedLocked(first);
     try testing.expect(reg.tryBeginLoadLocked(first));
     engine.kind = .llama;
     reg.markReadyLocked(first, 100);
     try testing.expect(!first.ds4_route);
-    try testing.expect(try reg.ds4EngineVictimLocked("second-gguf", true) == null);
+    try testing.expect(try reg.ds4OwnerLocked("second-gguf", true) == null);
 }
 
 test "UnloadMark: models unloaded together count as one pending release" {
