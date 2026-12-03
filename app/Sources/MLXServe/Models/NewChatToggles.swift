@@ -25,15 +25,17 @@ struct NewChatToggles: Codable, Equatable {
 
     /// Seed a fresh session. With nothing recorded yet the old behaviour
     /// stays: Think and Tools off, MCP from the app's global default.
-    static func seed(_ session: inout ChatSession, last: NewChatToggles?, globalMCP: Bool) {
+    /// With "Only use tools when I ask" on, Tools and MCP are never inherited:
+    /// they reach the model only where the user turns them on in that chat.
+    static func seed(_ session: inout ChatSession, last: NewChatToggles?, globalMCP: Bool,
+                     toolsOnlyWhenAsked: Bool = false) {
         guard session.agentId == nil else { return }
-        guard let last else {
-            session.useMCP = globalMCP
-            return
-        }
-        session.mode = last.tools ? .agent : .chat
+        session.useMCP = globalMCP
+        guard let last else { return }
         session.enableThinking = last.thinking
         session.reasoningEffort = last.reasoningEffort
+        guard !toolsOnlyWhenAsked else { return }
+        session.mode = last.tools ? .agent : .chat
         session.useMCP = last.mcp
     }
 }

@@ -54,4 +54,14 @@ final class NewChatTogglesTests: XCTestCase {
         XCTAssertFalse(s.enableThinking)
         XCTAssertFalse(s.useMCP)
     }
+
+    func testToolsOnlyWhenAskedKeepsToolsAndMCPOffInANewChat() {
+        var s = ChatSession()
+        NewChatToggles.seed(&s, last: NewChatToggles(tools: true, thinking: true, reasoningEffort: .high, mcp: true),
+                            globalMCP: false, toolsOnlyWhenAsked: true)
+        XCTAssertEqual(s.mode, .chat)
+        XCTAssertFalse(s.useMCP)
+        XCTAssertTrue(s.enableThinking)
+        XCTAssertEqual(s.reasoningEffort, .high)
+    }
 }

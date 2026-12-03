@@ -956,7 +956,8 @@ class AppState: ObservableObject {
         // the global default and Think/Tools start off. Each tab then remembers
         // its own choice (ChatSession.mode/useMCP/enableThinking).
         session.agentId = agentId
-        NewChatToggles.seed(&session, last: NewChatToggles.last(), globalMCP: mcpMode)
+        NewChatToggles.seed(&session, last: NewChatToggles.last(), globalMCP: mcpMode,
+                            toolsOnlyWhenAsked: serverOptions.toolsOnlyWhenAsked)
         session.groupId = group
         chatSessions.insert(session, at: 0)
         activeChatId = session.id
