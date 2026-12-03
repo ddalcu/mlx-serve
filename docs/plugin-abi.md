@@ -26,6 +26,10 @@ The model plugin table (`ModelTable`) and every struct that crosses it. Extern l
 | `Handle` | `?*anyopaque` | An object the engine owns and the plugin only passes back (a slot's KV cache): opaque until P3 types it. |
 | `max_eos` | `16` |  |
 | `stream_room_cell` | `u64 = 16_384 + 1_024` | The request the stream rooms are billed at (16K prompt + 1K reply): a bank calibration's evidence cell. |
+| `ablation_site_embed` | `u8 = 1` |  |
+| `ablation_site_attn` | `u8 = 2` |  |
+| `ablation_site_ffn` | `u8 = 4` |  |
+| `ablation_site_engram` | `u8 = 8` |  |
 | `max_round_tokens` | `32` | The most tokens a native drafter's round commits (`Round.tokens`). |
 
 ### `AuxImportPlan` (extern struct)
@@ -640,7 +644,7 @@ One forward. `tokens` holds `rows` tokens per slot, slot after slot; `slots`, `p
 
 ### `Ablation` (extern struct)
 
-Directional ablation (Arditi et al. 2024): slot i's forward removes `strengths[i]` times the component along its unit direction from everything it writes to the residual stream (the embedding and each sublayer's output), so `y <- y - s (y . r) r`. The arrays are the host's, valid for the call.
+Directional ablation (Arditi et al. 2024): slot i's forward removes `strengths[i]` times the component along its unit direction from everything it writes to the residual stream (the embedding and each sublayer's output), so `y <- y - s (y . r) r`; a layered table gives each layer its own write `r` and read `q`. The arrays are the host's, valid for the call.
 
 | Field | Type | Default | |
 |---|---|---|---|
@@ -648,6 +652,9 @@ Directional ablation (Arditi et al. 2024): slot i's forward removes `strengths[i
 | `directions` | `Array` | `.{}` | Unit directions `[slots, hidden]` f32, one row per `Forward.slots` entry. |
 | `strengths` | `Span(f32)` | `.{}` | One per slot, in [0, 1]; 0 = that slot is not ablated. |
 | `keys` | `Span(u64)` | `.{}` | One per slot: the profile's identity with the strength folded in (equal keys ablate identically); 0 = none. |
+| `rows` | `Span(u32)` | `.{}` | Layered tables: one per slot, the rows of `directions` (`[slots, R, hidden]`) it uses, row 0 the embedding and row `l + 1` layer `l`'s writes (a layer past them is not ablated); 0 = its row 0 for every write. A layered row is used as given (its norm scales that layer); empty = the `[slots, hidden]` table of unit rows. |
+| `reads` | `Array` | `.{}` | With `rows`: the unit read directions, the shape of `directions`, so a write loses `s (y . q) r`. |
+| `sites` | `Span(u8)` | `.{}` | One per slot: the writes it ablates (`ablation_site_*` bits); empty or 0 = every write. |
 
 ### `Offload` (extern struct)
 

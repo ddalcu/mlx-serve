@@ -806,7 +806,8 @@ pub const Forward = extern struct {
 
 /// Directional ablation (Arditi et al. 2024): slot i's forward removes `strengths[i]` times the component along its
 /// unit direction from everything it writes to the residual stream (the embedding and each sublayer's output), so
-/// `y <- y - s (y . r) r`. The arrays are the host's, valid for the call.
+/// `y <- y - s (y . r) r`; a layered table gives each layer its own write `r` and read `q`. The arrays are the host's,
+/// valid for the call.
 pub const Ablation = extern struct {
     size: u32 = @sizeOf(Ablation),
     /// Unit directions `[slots, hidden]` f32, one row per `Forward.slots` entry.
@@ -815,7 +816,20 @@ pub const Ablation = extern struct {
     strengths: Span(f32) = .{},
     /// One per slot: the profile's identity with the strength folded in (equal keys ablate identically); 0 = none.
     keys: Span(u64) = .{},
+    /// Layered tables: one per slot, the rows of `directions` (`[slots, R, hidden]`) it uses, row 0 the embedding and
+    /// row `l + 1` layer `l`'s writes (a layer past them is not ablated); 0 = its row 0 for every write. A layered
+    /// row is used as given (its norm scales that layer); empty = the `[slots, hidden]` table of unit rows.
+    rows: Span(u32) = .{},
+    /// With `rows`: the unit read directions, the shape of `directions`, so a write loses `s (y . q) r`.
+    reads: Array = .{},
+    /// One per slot: the writes it ablates (`ablation_site_*` bits); empty or 0 = every write.
+    sites: Span(u8) = .{},
 };
+
+pub const ablation_site_embed: u8 = 1;
+pub const ablation_site_attn: u8 = 2;
+pub const ablation_site_ffn: u8 = 4;
+pub const ablation_site_engram: u8 = 8;
 
 /// The engine's calls a forward makes at a layer's projections: each returns true with new references in its outputs
 /// when it computed them from input `x` (`[1, rows, hidden]`), false to leave them to the model.
