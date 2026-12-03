@@ -23,6 +23,7 @@ const fused_act = @import("../../sdk/blocks/mlp/fused_activations.zig");
 const gemma3 = @import("plugin.zig");
 const tape_mod = @import("../../engines/mlx/plugin/tape.zig");
 const Tape = tape_mod.Tape;
+const parity = @import("../../sdk/testing/parity.zig");
 pub const Oracle = @import("../../engines/mlx/plugin/both.zig").Oracle;
 
 const testing = std.testing;
@@ -292,6 +293,75 @@ pub fn expectBatched(b: *Both) !void {
         }
         defer for (rows[0..xs.len]) |r| a.free(r);
         for (rows[xs.len - 1]) |got| try b.check(got, false);
+        for (&positions) |*p| p.* += 1;
+    }
+}
+
+/// `expectBatched` where no tape recorded batched rows. A slot's batched row depends on its own state alone: slot A
+/// stepped beside B and its copy beside C (other tokens, same length) give bit-equal rows. Each batched row, the padded
+/// companions' too, holds to 1e-3 of the top logit of its twin decoding alone: one row and two rows take different
+/// matmul kernels, so not to the bit.
+pub fn expectBatchedAsSolo(b: *Both) !void {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const n = b.cfg.num_hidden_layers;
+    // A beside B and A's copy beside C, then the twins of A, B and C alone.
+    var slots: [7]Slot = undefined;
+    var made: usize = 0;
+    defer for (slots[0..made]) |*s| s.deinit();
+    for (&slots) |*s| {
+        try s.init(n);
+        made += 1;
+    }
+    const pa = [_]i32{ 4, 8, 15, 16, 23, 42, 9 };
+    const pb = [_]i32{ 42, 101, 7 };
+    const pc = [_]i32{ 99, 5, 200 };
+    const prompts = [7][]const i32{ &pa, &pb, &pa, &pc, &pa, &pb, &pc };
+    for (prompts, &slots) |pr, *s| {
+        var g = ops.Graph.init(a, b.xfm.s);
+        defer g.deinit();
+        _ = try g.adopt(try b.xfm.forwardWith(&s.ctx, try fixture.tokens(&g, pr)));
+    }
+    var positions = [2]u32{ pa.len, pb.len };
+    const vocab: usize = @intCast(b.cfg.vocab_size);
+    // Rows: A beside B, B, A beside C, C (batched), then A, B, C alone.
+    const bufs = try a.alloc(f32, 7 * vocab);
+    defer a.free(bufs);
+    const row = struct {
+        fn at(all: []f32, v: usize, i: usize) []f32 {
+            return all[i * v ..][0..v];
+        }
+    }.at;
+    for ([_][3]u32{ .{ 77, 3, 5 }, .{ 190, 64, 31 }, .{ 11, 12, 200 }, .{ 13, 250, 7 } }) |next| {
+        var g = ops.Graph.init(a, b.xfm.s);
+        defer g.deinit();
+        for ([2]usize{ 0, 2 }, [2]u32{ next[1], next[2] }) |k, other| {
+            const ctxs = [_]*ForwardCtx{ &slots[k].ctx, &slots[k + 1].ctx };
+            const rows = try b.xfm.forwardBatchedDecode(&.{ next[0], other }, &ctxs, &positions);
+            defer a.free(rows);
+            for (rows) |r| _ = try g.adopt(r);
+            for (rows, 0..) |r, j| try parity.testReadF32(r, row(bufs, vocab, k + j), b.xfm.s);
+        }
+        for (next, 4..) |id, k| {
+            const one = [_]i32{@intCast(id)};
+            try parity.testReadF32(try g.adopt(try b.xfm.forwardWith(&slots[k].ctx, try fixture.tokens(&g, &one))), row(bufs, vocab, k), b.xfm.s);
+        }
+        for (bufs) |v| if (!std.math.isFinite(v)) return error.TestNonFiniteLogit;
+        try testing.expectEqualSlices(f32, row(bufs, vocab, 0), row(bufs, vocab, 2));
+        for ([_][2]usize{ .{ 0, 4 }, .{ 1, 5 }, .{ 3, 6 } }) |pair| {
+            const got = row(bufs, vocab, pair[0]);
+            const alone = row(bufs, vocab, pair[1]);
+            var top: f32 = 0;
+            var diff: f32 = 0;
+            for (alone, got) |w, x| {
+                top = @max(top, @abs(w));
+                diff = @max(diff, @abs(w - x));
+            }
+            if (!(diff <= 1e-3 * @max(1, top))) {
+                std.debug.print("batched row {d} differs from its solo decode by {d} (largest logit {d})\n", .{ pair[0], diff, top });
+                return error.TestBatchedRowDiffers;
+            }
+        }
         for (&positions) |*p| p.* += 1;
     }
 }
