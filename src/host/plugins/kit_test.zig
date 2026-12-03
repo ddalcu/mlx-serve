@@ -265,6 +265,46 @@ test "kit: the module names the sdk files the Ling and GLM runners import, each 
     try testing.expectEqual(@as(usize, 0), missing);
 }
 
+test "kit: the module names the core files the Inkling 2 runner imports, each as that file" {
+    // (the name, its path from `kit`, the file inkling2 and the files it copies import from outside its folder:
+    // CommunityServe's inkling2_fast runs that runner as an outside plugin)
+    const want = .{
+        .{ "ane.offload", .{ "ane", "offload" }, @import("../../sdk/ane/offload.zig") },
+        .{ "bases.block", .{ "bases", "block" }, @import("../../sdk/bases/block.zig") },
+        .{ "bases.kv", .{ "bases", "kv" }, @import("../../sdk/bases/kv.zig") },
+        .{ "bases.blocks.decoder_attention", .{ "bases", "blocks", "decoder_attention" }, @import("../../sdk/bases/blocks/decoder_attention.zig") },
+        .{ "bases.blocks.embed", .{ "bases", "blocks", "embed" }, @import("../../sdk/bases/blocks/embed.zig") },
+        .{ "bases.blocks.head", .{ "bases", "blocks", "head" }, @import("../../sdk/bases/blocks/head.zig") },
+        .{ "bases.blocks.linear", .{ "bases", "blocks", "linear" }, @import("../../sdk/bases/blocks/linear.zig") },
+        .{ "bases.blocks.row_exact", .{ "bases", "blocks", "row_exact" }, @import("../../sdk/bases/blocks/row_exact.zig") },
+        .{ "bases.blocks.sliding", .{ "bases", "blocks", "sliding" }, @import("../../sdk/bases/blocks/sliding.zig") },
+        .{ "blocks.attention.contract", .{ "blocks", "attention", "contract" }, @import("../../sdk/blocks/attention/contract.zig") },
+        .{ "config.json", .{ "config", "json" }, @import("../../sdk/config/json.zig") },
+        .{ "config.quantization_config", .{ "config", "quantization_config" }, @import("../../sdk/config/quantization_config.zig") },
+        .{ "config.rope_scaling", .{ "config", "rope_scaling" }, @import("../../sdk/config/rope_scaling.zig") },
+        .{ "config.sliding_ring", .{ "config", "sliding_ring" }, @import("../../sdk/config/sliding_ring.zig") },
+        .{ "quant.params", .{ "quant", "params" }, @import("../../sdk/quant/params.zig") },
+        .{ "quant.layout", .{ "quant", "layout" }, @import("../../sdk/quant/layout.zig") },
+        .{ "spec.rounds", .{ "spec", "rounds" }, @import("../../sdk/spec/rounds.zig") },
+        .{ "testing.parity", .{ "testing", "parity" }, @import("../../sdk/testing/parity.zig") },
+        .{ "util.shared", .{ "util", "shared" }, @import("../../sdk/util/shared.zig") },
+        .{ "util.io_util", .{ "util", "io_util" }, @import("../../sdk/util/io_util.zig") },
+        .{ "vision.qwen_vision", .{ "vision", "qwen_vision" }, @import("../../sdk/vision/qwen_vision.zig") },
+        .{ "weights.resident", .{ "weights", "resident" }, @import("../../sdk/weights/resident.zig") },
+        .{ "weights.load", .{ "weights", "load" }, @import("../../sdk/weights/load.zig") },
+        .{ "weights.lora", .{ "weights", "lora" }, @import("../../sdk/weights/lora.zig") },
+    };
+    var missing: usize = 0;
+    inline for (want) |w| {
+        const ok = if (comptime named(w[1])) |T| T == w[2] else false;
+        if (!ok) {
+            std.debug.print("kit.{s} does not name the file the Inkling 2 runner imports\n", .{w[0]});
+            missing += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), missing);
+}
+
 /// The declaration a plugin reaches as `kit.<path[0]>.<path[1]>...`, where each step is a type; null where the kit has
 /// no such name.
 fn named(comptime path: anytype) ?type {
