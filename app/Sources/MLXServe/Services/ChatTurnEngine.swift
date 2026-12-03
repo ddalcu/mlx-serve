@@ -860,28 +860,24 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
 
     // MARK: - Agent mode (native tool calling)
 
-    /// - Parameter text: the user's message; nil resumes a transcript that already ends on a tool result.
-    /// The reply placeholder shown from the moment a tool turn starts, while
-    /// MCP servers connect and the request is built; the reply's own streaming
-    /// message replaces it right before the request goes out. Without it the
-    /// chat showed nothing until then.
-    private var pendingReplyPlaceholder: [UUID: UUID] = [:]
+    /// The reply placeholder shown while MCP servers connect and the request is
+    /// built; the round's own streaming message replaces it. Without it the chat
+    /// showed nothing until then.
+    private var pendingReplies = PendingReplyPlaceholders()
 
-    private func showPendingReply(in sessionId: UUID) {
-        guard pendingReplyPlaceholder[sessionId] == nil else { return }
-        var placeholder = ChatMessage(role: .assistant, content: "")
-        placeholder.isStreaming = true
+    private func showPendingReply(turn: UUID, in sessionId: UUID) {
+        guard let placeholder = pendingReplies.show(turn: turn, in: sessionId) else { return }
         appState.appendMessage(to: sessionId, message: placeholder)
-        pendingReplyPlaceholder[sessionId] = placeholder.id
     }
 
-    /// Remove the placeholder. Called before anything else is appended and
-    /// before the history is read, so it never reaches the model or the transcript.
-    private func dropPendingReply(in sessionId: UUID) {
-        guard let id = pendingReplyPlaceholder.removeValue(forKey: sessionId) else { return }
-        appState.discardTransientMessage(in: sessionId, messageId: id)
+    /// Remove this turn's placeholder. Called before anything else is appended
+    /// and before the history is read, so it never reaches the model or the transcript.
+    private func dropPendingReply(turn: UUID) {
+        guard let p = pendingReplies.drop(turn: turn) else { return }
+        appState.discardTransientMessage(in: p.session, messageId: p.message)
     }
 
+    /// - Parameter text: the user's message; nil resumes a transcript that already ends on a tool result.
     private func runAgentTurn(sessionId: UUID, text: String?,
                               images: [ChatImage]?, videos: [ChatVideo]? = nil, audio: [ChatAudio]?,
                               config: TurnConfig, token: UUID,
@@ -909,7 +905,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
 
         tasks[sessionId] = Task { [weak self] in
             guard let self else { return }
-            self.showPendingReply(in: sessionId)
+            self.showPendingReply(turn: token, in: sessionId)
             // Lazy-spawn MCP servers if MCP mode is on. Idempotent — already-connected servers are skipped.
             if config.mcpMode {
                 // Inherit the chat's working directory so filesystem/shell MCP servers anchor at the
@@ -918,7 +914,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                 await self.mcpManager.startEnabled()
                 // Stopped while servers started: end the turn without a word.
                 if Task.isCancelled {
-                    self.dropPendingReply(in: sessionId)
+                    self.dropPendingReply(turn: token)
                     self.endTurn(sessionId: sessionId, token: token)
                     return
                 }
@@ -937,23 +933,26 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                         content: "⚠️ MCP startup issues:\n\n\(lines)\n\n\(hint)"
                     )
                     // The warning goes above the placeholder, which stays last.
-                    self.dropPendingReply(in: sessionId)
+                    self.dropPendingReply(turn: token)
                     self.appState.appendMessage(to: sessionId, message: warning)
-                    self.showPendingReply(in: sessionId)
+                    self.showPendingReply(turn: token, in: sessionId)
                 }
             }
             do {
+                // Swap the placeholder for the round's own streaming message:
+                // nothing awaits before that message is appended, so it never blinks.
+                self.dropPendingReply(turn: token)
                 try await self.runAgentLoop(api: api, sessionId: sessionId, config: config,
                                             workingDirectory: workDir, approval: approval)
             } catch is CancellationError {
-                self.dropPendingReply(in: sessionId)
+                self.dropPendingReply(turn: token)
                 // Stopped by user or superseded — `stop(sessionId:)` already
                 // cleared the streaming flag, and a successor turn may be
                 // streaming into this session already. Release only OUR slot.
                 self.endTurn(sessionId: sessionId, token: token)
                 return
             } catch {
-                self.dropPendingReply(in: sessionId)
+                self.dropPendingReply(turn: token)
                 print("[ChatTurnEngine] Agent error: \(error)")
                 try? "Agent error: \(error)\n".write(toFile: NSString(string: "~/.mlx-serve/debug.log").expandingTildeInPath, atomically: true, encoding: .utf8)
                 self.appendErrorNotice(error, to: sessionId)
@@ -971,10 +970,6 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
     private func runAgentLoop(api: APIClient, sessionId: UUID, config turnConfig: TurnConfig,
                               workingDirectory initialWorkDir: String?,
                               approval: @escaping (APIClient.ToolCall) async -> Bool) async throws {
-        // Swap the "preparing" placeholder for the round's own streaming
-        // message. Nothing below awaits before that message is appended, so the
-        // indicator never blinks, and the history is read without it.
-        dropPendingReply(in: sessionId)
         var workingDirectory = initialWorkDir
         // One media generation per USER TURN, not per round — a round cap can't
         // bound a model that just calls again next round. This token identifies
