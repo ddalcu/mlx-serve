@@ -1,6 +1,5 @@
 //! Generator.mtpRoundFinish: committing an MTP round.
 const std = @import("std");
-const guardedResidualRows = @import("batched_graph.zig").guardedResidualRows;
 const mlx = @import("../../../../mlx/ffi.zig");
 const transformer_mod = @import("../../transformer.zig");
 const log = @import("../../../../sdk/util/log.zig");
@@ -22,6 +21,7 @@ const mtpLazyPredraftAllowedFor = @import("chain.zig").mtpLazyPredraftAllowedFor
 const mtpRetained = @import("round.zig").mtpRetained;
 const mtpStopPrefix = @import("round.zig").mtpStopPrefix;
 const probsAllPositions = @import("../../sampling/spec_sampling.zig").probsAllPositions;
+const guardedResidualRows = @import("../../sampling/spec_sampling.zig").guardedResidualRows;
 const seedKey = @import("../../sampling/lazy.zig").seedKey;
 const verifyArgmax = @import("../verify.zig").verifyArgmax;
 

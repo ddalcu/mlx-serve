@@ -8,6 +8,7 @@ const SamplingParams = @import("../../sampling/params.zig").SamplingParams;
 const deinit = @import("../../generate/generator.zig").Generator.deinit;
 const seedKey = @import("../../sampling/lazy.zig").seedKey;
 const verifyRows2d = @import("../../sampling/spec_sampling.zig").verifyRows2d;
+const guardedResidualRows = @import("../../sampling/spec_sampling.zig").guardedResidualRows;
 
 
 /// Batched accept/correction graph for one stochastic round. Replaces
@@ -40,62 +41,6 @@ pub const MtpBatchedGraph = struct {
         if (self.accept_defer.ctx != null) _ = mlx.mlx_array_free(self.accept_defer);
     }
 };
-
-/// Compute `max(target_rows - proposal, 0)`, falling back per-row to
-/// `target_rows` when residual mass underflows (`<= 1e-12`) or `proposal`
-/// has a non-finite entry (otherwise `log(0)` makes 2D categorical emit token 0).
-pub fn guardedResidualRows(target_rows: mlx.mlx_array, proposal: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
-    const zero = mlx.mlx_array_new_float(0.0);
-    defer _ = mlx.mlx_array_free(zero);
-    const eps = mlx.mlx_array_new_float(1e-12);
-    defer _ = mlx.mlx_array_free(eps);
-
-    // Reject any proposal row with a non-finite entry so a corrupted proposal
-    // falls back to `target_rows` as a whole.
-    var q_fin = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(q_fin);
-    try mlx.check(mlx.mlx_isfinite(&q_fin, proposal, s));
-    var q_bad = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(q_bad);
-    try mlx.check(mlx.mlx_logical_not(&q_bad, q_fin, s));
-    const last_axis = [_]c_int{-1};
-    var row_q_bad = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(row_q_bad);
-    try mlx.check(mlx.mlx_any_axes(&row_q_bad, q_bad, &last_axis, 1, true, s));
-    var row_q_ok = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(row_q_ok);
-    try mlx.check(mlx.mlx_logical_not(&row_q_ok, row_q_bad, s));
-
-    var diff = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(diff);
-    try mlx.check(mlx.mlx_subtract(&diff, target_rows, proposal, s));
-    var raw_res = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(raw_res);
-    try mlx.check(mlx.mlx_maximum(&raw_res, diff, zero, s));
-
-    var res_fin = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(res_fin);
-    try mlx.check(mlx.mlx_isfinite(&res_fin, raw_res, s));
-    var clean_res = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(clean_res);
-    try mlx.check(mlx.mlx_where(&clean_res, res_fin, raw_res, zero, s));
-
-    var res_sum = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(res_sum);
-    try mlx.check(mlx.mlx_sum_axis(&res_sum, clean_res, -1, true, s));
-
-    var sum_pos = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(sum_pos);
-    try mlx.check(mlx.mlx_greater(&sum_pos, res_sum, eps, s));
-    var row_valid = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(row_valid);
-    try mlx.check(mlx.mlx_logical_and(&row_valid, sum_pos, row_q_ok, s));
-
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_where(&out, row_valid, clean_res, target_rows, s));
-    return out;
-}
 
 pub fn mtpBatchedExactGraph(
     probs_all: mlx.mlx_array,
