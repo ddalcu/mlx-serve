@@ -25,6 +25,13 @@ const nan = std.math.nan(f32);
 /// An object the engine owns and the plugin only passes back (a slot's KV cache): opaque until P3 types it.
 pub const Handle = ?*anyopaque;
 
+pub const AuxImportPlan = extern struct {
+    size: u32 = @sizeOf(AuxImportPlan),
+    peak: u64 = 0,
+    loaded: u64 = 0,
+    destination: u64 = 0,
+};
+
 /// The layers this process serves when a model is split across machines; null = all of them.
 pub const LayerSpan = extern struct {
     size: u32 = @sizeOf(LayerSpan),
@@ -361,11 +368,30 @@ pub const Parsed = extern struct {
     /// sizes and bills the pack as it does that type, so the plugin must match the engine's layout for that type.
     /// A pack the engine cannot parse keeps the generic config. Read through `wantsEngineConfig`.
     engine_config: bool = false,
+    /// The rope scaling this pack can be booted into, for a client that offers it. Read through `scalingOf`.
+    scaling: ScalingFacts = .{},
 
     /// `engine_config`; false for a plugin built before it (its `size` ends before the field).
     pub fn wantsEngineConfig(p: *const Parsed) bool {
         return p.size >= @offsetOf(Parsed, "engine_config") + @sizeOf(bool) and p.engine_config;
     }
+
+    /// `scaling`; empty facts for a plugin built before it (its `size` ends before the field).
+    pub fn scalingOf(p: *const Parsed) ScalingFacts {
+        if (p.size < @offsetOf(Parsed, "scaling") + @sizeOf(ScalingFacts)) return .{};
+        return p.scaling;
+    }
+};
+
+/// A plugin's answer to "how is this pack's rope extended": the JSON object a client deep-merges as the model's
+/// `config_overrides`, and the context that document resolves to. Which arch scales, how far, and where the block
+/// sits in its config.json is the plugin's knowledge, so a client renders this and invents nothing. Both are empty
+/// when the pack ships the rope it wants or the plugin offers no scaling. `overrides` is owned by the parse.
+pub const ScalingFacts = extern struct {
+    size: u32 = @sizeOf(ScalingFacts),
+    overrides: Str = .{},
+    /// The longest context `overrides` resolves to; 0 with no scaling.
+    window: u32 = 0,
 };
 
 // ── Bill ──
@@ -923,6 +949,10 @@ pub const AuxExport = extern struct {
 /// Every call runs on the inference thread, except `free` at process teardown, which runs on the thread tearing the
 /// model down after the inference thread has exited. A snapshot's caller owns it until `free`.
 pub const AuxHooks = extern struct {
+    /// The smallest table a host accepts: the required members. `import_plan_details` and `settings_key` are optional
+    /// tails, absent from a table that ends before them.
+    pub const min_size = @offsetOf(AuxHooks, "import_plan_details");
+
     size: u32 = @sizeOf(AuxHooks),
     reserve: *const fn (m: *anyopaque, slot: u32, tokens: u64) callconv(.c) Verdict,
     commit: *const fn (m: *anyopaque, slot: u32, len: u64) callconv(.c) Verdict,
@@ -957,6 +987,10 @@ pub const AuxHooks = extern struct {
     /// Borrows all inputs; validates every name/shape/dtype before allocating destination state. Success returns
     /// an evaluated, independent snapshot with growth headroom; failure frees partial state and leaves out null.
     import_arrays: *const fn (m: *anyopaque, ids: Span(u32), header: Str, arrays: Span(AuxTensor), out: *Handle) callconv(.c) Verdict,
+    import_plan_details: ?*const fn (m: *anyopaque, header: Str, out: *AuxImportPlan) callconv(.c) Verdict = null,
+    /// A hash of this loaded instance's settings that change the bytes it caches, beyond the engine's own (a numerics
+    /// lever, the arm the load chose). Hosts refuse a peer's entry when it differs; null contributes nothing.
+    settings_key: ?*const fn (m: *anyopaque) callconv(.c) u64 = null,
 };
 
 pub const CacheHooks = extern struct {
@@ -1265,8 +1299,17 @@ test "abi plugin: a Parsed of an older size ends before engine_config, which it 
     try testing.expect(!p.wantsEngineConfig());
 }
 
+test "abi plugin: a Parsed of an older size ends before scaling, which it reads empty" {
+    var p: Parsed = .{ .scaling = .{ .overrides = .of("{\"a\":1}"), .window = 1_048_576 } };
+    try testing.expectEqual(@as(u32, 1_048_576), p.scalingOf().window);
+    try testing.expectEqual(@as(usize, 7), p.scalingOf().overrides.len);
+    p.size = @offsetOf(Parsed, "scaling"); // what a plugin built before the field writes
+    try testing.expectEqual(@as(u32, 0), p.scalingOf().window);
+    try testing.expectEqual(@as(usize, 0), p.scalingOf().overrides.len);
+}
+
 test "abi plugin: every struct opens with its size, set by default" {
-    inline for (.{ Ablation, LayerSpan, Quant, GenDefaults, Shell, NoThink, SamplingDefaults, ChatFacts, MarkerAlias, TokenizerFacts, SsmState, CacheFacts, SpecPolicy, SpecFacts, PlaceholderIds, EmbedFacts, WeightFacts, MropeFacts, Parsed, Shape, Bill, ForwardOut, KvView, LayerCache, CacheHooks, SpecHooks, EmbedHooks, WeightHooks, MediaItem, MediaInput, SpeechFacts, SpeechSampling, ContextGrant }) |T| {
+    inline for (.{ Ablation, LayerSpan, Quant, GenDefaults, Shell, NoThink, SamplingDefaults, ChatFacts, MarkerAlias, TokenizerFacts, SsmState, CacheFacts, SpecPolicy, SpecFacts, PlaceholderIds, EmbedFacts, WeightFacts, MropeFacts, ScalingFacts, Parsed, Shape, Bill, ForwardOut, KvView, LayerCache, CacheHooks, SpecHooks, EmbedHooks, WeightHooks, MediaItem, MediaInput, SpeechFacts, SpeechSampling, ContextGrant }) |T| {
         try testing.expectEqual(@as(usize, 0), @offsetOf(T, "size"));
         const v: T = .{};
         try testing.expectEqual(@as(u32, @sizeOf(T)), v.size);
@@ -1283,12 +1326,17 @@ test "auxiliary tensor structures start with their size" {
     }
 }
 
-test "abi plugin: auxiliary callbacks are required function pointers" {
+test "abi plugin: auxiliary callbacks are function pointers, only the trailing extras optional" {
     const info = @typeInfo(AuxHooks).@"struct";
     inline for (info.field_names, info.field_types, info.field_attrs) |name, T, attrs| {
         if (comptime std.mem.eql(u8, name, "size")) continue;
-        try testing.expect(@typeInfo(T) == .pointer);
-        try testing.expect(attrs.defaultValue(T) == null);
+        if (@typeInfo(T) == .optional) {
+            try testing.expect(@typeInfo(@typeInfo(T).optional.child) == .pointer);
+            try testing.expect(attrs.defaultValue(T).? == null);
+        } else {
+            try testing.expect(@typeInfo(T) == .pointer);
+            try testing.expect(attrs.defaultValue(T) == null);
+        }
     }
 }
 

@@ -12,7 +12,7 @@ const log = @import("../../sdk/util/log.zig");
 const io_util = @import("../../sdk/util/io_util.zig");
 const testing = std.testing;
 
-const slotExclusiveDecode = @import("batching/verdict.zig").slotExclusiveDecode;
+const slotSingleFlight = @import("batching/verdict.zig").slotSingleFlight;
 const runDecodeTick = @import("decode.zig").runDecodeTick;
 const Scheduler = @import("scheduler.zig").Scheduler;
 const adaptiveChunkWidthFor = @import("scheduler/params.zig").adaptiveChunkWidthFor;
@@ -303,7 +303,7 @@ fn takeBoundaryCandidate(sch: *Scheduler, outer: *Slot, priority_room_ns: u64, c
     const x: BoundaryCtx = .{
         .share = prefillDecodeShare(),
         .nested = sch.boundary_depth > 0,
-        .outer_exclusive = slotExclusiveDecode(outer),
+        .outer_exclusive = slotSingleFlight(sch.no_batched_decode, outer),
         .decoding = decoding,
         .max_concurrent = sch.max_concurrent,
         .max_tail = BOUNDARY_MAX_TAIL,
@@ -314,7 +314,7 @@ fn takeBoundaryCandidate(sch: *Scheduler, outer: *Slot, priority_room_ns: u64, c
     for (sch.pending.items[0..n], 0..) |s, i| {
         if (s.cancelled.load(.acquire)) continue;
         const c: BoundaryCand = .{
-            .exclusive = slotExclusiveDecode(s),
+            .exclusive = slotSingleFlight(sch.no_batched_decode, s),
             .has_media = s.vision_embeddings != null or s.media.len > 0,
             .prompt_logprobs = s.prompt_logprobs,
             .generator_path = s.model.transformer != null,

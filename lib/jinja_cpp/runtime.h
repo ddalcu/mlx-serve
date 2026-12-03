@@ -50,6 +50,7 @@ void enable_debug(bool enable);
 struct context {
     std::shared_ptr<std::string> src; // for debugging; use shared_ptr to avoid copying on scope creation
     std::time_t current_time; // for functions that need current time
+    bool current_time_utc = false; // a pinned clock (jinja_set_clock): strftime_now formats it in UTC, the same date in every time zone
 
     bool is_get_stats = false; // whether to collect stats
 
@@ -74,6 +75,7 @@ struct context {
             set_val(pair.first, pair.second);
         }
         current_time = parent.current_time;
+        current_time_utc = parent.current_time_utc;
         is_get_stats = parent.is_get_stats;
         src = parent.src;
     }
@@ -186,10 +188,15 @@ struct for_statement : public statement {
     value execute_impl(context & ctx) override;
 };
 
+// A break or continue unwinding the loop body; `parts` is the output the enclosing ifs had already produced.
+struct loop_signal : public std::exception {
+    std::vector<value> parts;
+};
+
 struct break_statement : public statement {
     std::string type() const override { return "Break"; }
 
-    struct signal : public std::exception {
+    struct signal : public loop_signal {
         const char* what() const noexcept override {
             return "Break statement executed";
         }
@@ -203,7 +210,7 @@ struct break_statement : public statement {
 struct continue_statement : public statement {
     std::string type() const override { return "Continue"; }
 
-    struct signal : public std::exception {
+    struct signal : public loop_signal {
         const char* what() const noexcept override {
             return "Continue statement executed";
         }

@@ -71,6 +71,7 @@ pub const Slot = struct {
     /// Media items in `full_prompt` (owned): the prefix-cache key of their rows.
     media: []prefix_cache_mod.MediaSpan,
     cache_key: u64 = 0,
+    session: u64 = 0,
     client: metrics_mod.Client = .other,
     request_id: u64 = 0,
     /// Hot-cache entry this request restored from (`LookupResult.entry_id`).
@@ -129,6 +130,8 @@ pub const Slot = struct {
     speech: ?@import("../../sdk/request/speech.zig").Request = null,
     serial_reason_logged: bool = false,
     memory_hold_logged: bool = false,
+    /// Since the first memory hold: past `HELD_DRAIN_AFTER_NS` nothing new prefills behind the slot.
+    held_sw: ?@import("../../sdk/util/io_util.zig").Stopwatch = null,
     memory_promised: u64 = 0,
     /// This tick decodes plain (batched) although the slot's MTP head is armed: the
     /// batched forward captures its hidden so the next solo tick can resume speculating.
@@ -316,6 +319,7 @@ pub const Slot = struct {
             .vision_embeddings = params.vision_embeddings,
             .media = media_owned,
             .cache_key = params.cache_key,
+            .session = params.session,
             .client = params.client,
             .request_id = metrics_mod.nextRequestId(),
             .mrope_pos = params.mrope_pos,

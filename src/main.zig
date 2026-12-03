@@ -114,6 +114,9 @@ var ane_slots: u32 = 1;
 // File-level for the same reason.
 var warmup_eager: bool = true;
 var warmup_full: bool = false;
+// `--no-batched-decode`: one request decodes at a time per model. File-level
+// for the same reason (`withLaunchFlags` hands it to every load).
+var no_batched_decode: bool = false;
 // `--ane-image/--ane-video/--ane-audio` + `--ane-split`: the media DiTs' MLP
 // offload, published as ONE value (`ane.media_offload`) after the parse.
 var ane_media: ane_mod.MediaOffload = .{};
@@ -153,8 +156,9 @@ fn printUsage(io: std.Io) void {
         \\                      [--rank k --size n] (default 1 of 2; past a pair
         \\                      --device lists the port facing each rank, own `-`)
         \\                      [--model-dir <dir>]... (default ~/.mlx-serve/models)
-        \\  dist-probe          Measure the RDMA link: --rank 0|1 --coordinator
-        \\                      <ip:port> --device <rdma_enX> [--soak N]
+        \\  dist-probe          Measure the RDMA link: --rank R [--size N]
+        \\                      --coordinator <ip:port> --device <rdma_enX>
+        \\                      [--ring] [--soak N | --soak-secs S] [--chain]
         \\  launch <agent>      Configure + launch a coding agent CLI against the
         \\                      local server (claude, pi, omp, opencode, codex,
         \\                      hermes, aider, zcode); starts the MLX-Serve app if the
@@ -188,6 +192,9 @@ fn printUsage(io: std.Io) void {
         \\                      e.g. '{"text_config":{"rope_parameters":{"rope_type":
         \\                      "yarn","factor":4.0,"original_max_position_embeddings":
         \\                      262144},"max_position_embeddings":1048576}}'
+        \\                      A model's "config_overrides" in model-settings.json
+        \\                      is the per-model form of this flag; this flag wins a
+        \\                      key both name.
         \\  --embedding-max-length <n>  Per-input token ceiling for /v1/embeddings
         \\                      (default auto = the model's declared window; over-limit
         \\                      inputs get a 400 naming index/count/limit, never truncation)
@@ -238,6 +245,10 @@ fn printUsage(io: std.Io) void {
         \\                        auto-disables it on novel content. Pass
         \\                        --no-pld to force-disable.
         \\  --no-pld            Force-disable Prompt Lookup Decoding.
+        \\  --no-batched-decode Decode one request at a time per model, each on
+        \\                        the serial single-slot path: greedy output is
+        \\                        deterministic however many clients arrive
+        \\                        together (throughput trades away).
         \\  --max-concurrent <n>  Sizes the request queue (n + 32 wait before a new
         \\                        one blocks) and caps how many decoders a long
         \\                        prefill admits a newcomer beside (default: 1).
@@ -377,6 +388,12 @@ fn printUsage(io: std.Io) void {
         \\  --ablation-profiles <dir> --ablation-key-file <path>
         \\                      Per-request directional ablation (docs/api.md);
         \\                        the key file is 0600, at least 32 bytes.
+        \\  --cache-transfer    Enable HTTP KV-cache transfer (`POST /v1/cache/export`
+        \\                        and `POST /v1/cache/import`) for loopback peers.
+        \\  --cache-transfer-key-file <path>
+        \\                      Enable HTTP KV-cache transfer from any peer with
+        \\                        `Authorization: Bearer <key>` (0600 file, at least
+        \\                        32 bytes, distinct from `--api-key`).
         \\  --kv-attn-mode {{auto|dense|fused}}
         \\                      Decode read path for quantized KV. `dense`
         \\                        dequantizes K/V before SDPA; `fused` reads
@@ -586,7 +603,7 @@ fn printUsage(io: std.Io) void {
         \\  --dist-device <rdma_enX>  The RDMA port facing the worker (`ibv_devinfo`)
         \\  --dist-split <n>    Pipeline: layers kept here (default: by free memory)
         \\  --dist-size <n>     Macs in the group, this one included (default 2).
-        \\                        Past 2: DeepSeek-V4.1 with --dist tensor only;
+        \\                        Past 2: --dist pipeline or DeepSeek-V4.1 --dist tensor;
         \\                        --dist-device lists the port facing each rank
         \\                        in rank order, this Mac's own `-` (rank 0), and
         \\                        each worker runs `worker --rank k --size n`
@@ -812,6 +829,8 @@ pub fn main(init: std.process.Init) !void {
     var api_key_file: ?[]const u8 = null;
     var api_key_given = false;
     var api_key_env_given = false;
+    var cache_transfer_loopback = false;
+    var cache_transfer_key_file: ?[]const u8 = null;
     // Plan 05 Phase D: multi-model caps. Defaults aim for "comfortable on
     // 32–64 GB systems running Gemma 4 E4B-class models". Override via the
     // CLI flags below; the Swift app exposes them under Advanced settings.
@@ -988,6 +1007,8 @@ pub fn main(init: std.process.Init) !void {
             server_mod.g_tool_autocorrect = false;
         } else if (std.mem.eql(u8, args[i], "--no-pld")) {
             enable_pld = false;
+        } else if (std.mem.eql(u8, args[i], "--no-batched-decode")) {
+            no_batched_decode = true;
         } else if (std.mem.eql(u8, args[i], "--pld-draft-len") and i + 1 < args.len) {
             i += 1;
             pld_draft_len = try std.fmt.parseInt(u32, args[i], 10);
@@ -1338,6 +1359,11 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--ablation-key-file") and i + 1 < args.len) {
             i += 1;
             ablation_key_file = args[i];
+        } else if (std.mem.eql(u8, args[i], "--cache-transfer")) {
+            cache_transfer_loopback = true;
+        } else if (std.mem.eql(u8, args[i], "--cache-transfer-key-file") and i + 1 < args.len) {
+            i += 1;
+            cache_transfer_key_file = args[i];
         } else if (std.mem.eql(u8, args[i], "--kv-attn-mode") and i + 1 < args.len) {
             i += 1;
             if (std.mem.eql(u8, args[i], "dense")) {
@@ -1429,6 +1455,22 @@ pub fn main(init: std.process.Init) !void {
     if (run_model_dir) |d| {
         model_dir = d;
         serve_mode = true;
+    }
+    // The MLX plugin seam (FsPackDir) is absolute-only while the embedded GGUF
+    // engines take a relative path: resolve --model once so every engine serves
+    // the one name and a refusal names the absolute path it looked for.
+    // std.c.getcwd has no Windows import library, so Windows keeps the name as
+    // given (its behavior is unchanged).
+    var model_dir_abs: ?[]u8 = null;
+    defer if (model_dir_abs) |p| allocator.free(p);
+    if (model_dir.len > 0 and !std.fs.path.isAbsolute(model_dir) and
+        @import("builtin").os.tag != .windows)
+    {
+        var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const cwd_ptr = std.c.getcwd(&cwd_buf, cwd_buf.len) orelse return error.NoCwd;
+        const cwd = std.mem.span(@as([*:0]const u8, @ptrCast(cwd_ptr)));
+        model_dir_abs = try cli_mod.absolutizeModelPath(allocator, cwd, model_dir);
+        model_dir = model_dir_abs.?;
     }
     // An adapter needs a model to adapt: the launch keys on the resolved `--model` dir (a `run <model>`
     // subcommand's dir included), read by every load of that model.
@@ -1588,6 +1630,8 @@ pub fn main(init: std.process.Init) !void {
         server_mod.g_metrics = m;
     }
     defer server_mod.g_metrics = null;
+    server_mod.g_cache_transfer = @import("host/http/auth.zig").launchCacheTransfer(allocator, cache_transfer_loopback, cache_transfer_key_file, server_mod.g_api_key) catch std.process.exit(1);
+    defer server_mod.g_cache_transfer = .disabled;
 
     // ── GGUF early-branch: route to an embedded engine ──
     //
@@ -2066,6 +2110,8 @@ fn withLaunchFlags(base: LoadParams, spec: SpecLoadFlags, kv: KVQuantConfig) Loa
     p.tokenize_cache_entries = server_mod.tokenize_cache_entries;
     p.launch_warmup_eager = warmup_eager;
     p.warmup_full = warmup_full;
+    p.no_batched_decode = no_batched_decode;
+    p.cache_transfer = server_mod.g_cache_transfer.enabled();
     p.ane_prefill = ane_prefill;
     p.ane = server_mod.launch().ane;
     p.ane_slots = ane_slots;

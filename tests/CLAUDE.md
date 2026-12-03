@@ -104,10 +104,11 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 - `build_mtp_sidecar.py` MTP sidecar from Qwen weights · `record_mtp_accept_traces.py` **R** the MTP replay fixture
 
 **Scheduler, batching, streams, cancellation**
-- `test_batched_equivalence.sh` batched == serial (incl. kv8) · `test_batched_transition.sh` solo -> batched join
+- `test_batched_equivalence.sh` batched == serial (incl. kv8, and `--no-batched-decode` single-flight) · `test_batched_transition.sh` solo -> batched join
 - `test_batched_features.sh` mixed features in one group · `test_batched_past_block_width.sh` 20 streams beside a drafter
 - `test_concurrent_throughput.sh`, `test_concurrent_cancellation.sh` --max-concurrent
 - `test_prefill_interleave.sh` decode during a cold prefill · `test_boundary_admission.sh` small requests at chunk boundaries
+- `test_admission_held_batch.sh` a request held for memory leaves the rest of its batch admitted
 - `test_first_token_early.sh` prefill token streams first · `test_stream_keepalive.sh` (+ `stream_keepalive_probe.py`) socket liveness
 - `test_disconnect_cancel.sh`, `test_stop_latency.sh`, `test_cancel_commit.sh`, `test_cancel_mid_tick.sh` cancellation
 - `test_shutdown_midstream.sh` SIGTERM mid-stream · `test_connection_thread_reaping.sh` thread stacks reclaimed
@@ -200,6 +201,7 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
   pixal3d, qwen3_aligner, qwen3_asr, qwen3_embedding, qwen3_tts (voice), qwen4_exp, qwen4_yarn, qwen_image21, radio (full, vision),
   stable_audio, tokenizer_parity, trellis2, yue2, heartmula
 - `build_qwen_preprocess_fixture.py`, `build_qwen_vision_fixture.py` Qwen3-VL fixtures · `dsv4_mlx_ref.py` MLX reference
+- `jinja_conformance_ref.py` (+ `jinja_conformance_constructs.jsonl`) Python Jinja2 references for the `jinja conformance` test: every fixture template and the construct corpus
 - `dsv4_template_ab.py`, `dsv41_template_ab.py` byte-exact template A/B · `dsv4_task_compare.py` **R** native vs GGUF tasks
 - `dsv41_api_kld.py` **R** teacher-forced top-20 vs the hosted V4.1 API's continuations (ds4 fixtures): top-1 + KLD, paired runs
 

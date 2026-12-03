@@ -198,6 +198,7 @@ const Shared = struct {
         // returns unavailable on machines/OSes without it) + the per-layer MLP
         // MIL program builder. See lib/ane/ + src/sdk/ane/offload.zig; provenance in NOTICE.
         if (deps.ane) libs.addAneSources(b, mod) else mod.addCSourceFile(.{ .file = b.path("src/ane_stub.c"), .flags = &.{"-O2"} });
+        libs.addRdmaShimSources(b, mod);
 
         // llama.cpp libllama for generic GGUF models (Metal backend, macOS only).
         // Staged by `scripts/fetch-llama.sh` into lib/llama/ (a single self-contained
@@ -205,6 +206,7 @@ const Shared = struct {
         if (deps.llama) libs.addLlamaLib(b, mod);
         _ = libs.addExl3Module(b, mod, target, optimize);
         libs.addStreamSources(b, mod, std.mem.startsWith(u8, root, "src/tests"));
+        if (std.mem.eql(u8, root, "src/tests.zig") or std.mem.eql(u8, root, "src/tests_core.zig")) mod.addImport("jinja_conformance", config.jinjaConformanceModule(b));
 
         // mlx + mlx-c: self-built from the pinned submodules (lib/mlx-src,
         // lib/mlxc-src) into lib/mlx by scripts/build-mlx.sh, with NAX kernels

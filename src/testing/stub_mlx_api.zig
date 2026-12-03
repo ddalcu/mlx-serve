@@ -89,6 +89,21 @@ pub const api: host_mlx.Api = .{
             unreached();
         }
     }.call,
+    .export_cache = struct {
+        fn call(_: *Scheduler, _: *requests.CacheExportRequest) host_mlx.Err {
+            unreached();
+        }
+    }.call,
+    .import_cache = struct {
+        fn call(_: *Scheduler, _: *requests.CacheImportRequest) host_mlx.Err {
+            unreached();
+        }
+    }.call,
+    .cluster_active = struct {
+        fn call() bool {
+            return false;
+        }
+    }.call,
     .complete = struct {
         fn call(_: *Scheduler, _: *host_mlx.Slot) void {
             unreached();
