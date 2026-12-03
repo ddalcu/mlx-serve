@@ -358,7 +358,7 @@ const ExpertLinear = struct {
         var o3 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(o3);
         if (self.quantized) {
-            try mlx.check(mlx.mlx_gather_qmm(&o3, x_rep, self.w, self.scales, self.biases, no_idx, sorted_inds, true, mlx.mlx_optional_int.some(@intCast(self.group_size)), mlx.mlx_optional_int.some(@intCast(self.bits)), "affine", true, s));
+            try mlx.check(mlx.mlx_gather_qmm(&o3, x_rep, self.w, self.scales, self.biases, no_idx, sorted_inds, true, mlx.mlx_optional_int.some(@intCast(self.group_size)), mlx.mlx_optional_int.some(@intCast(self.bits)), "affine", .{ .ctx = null }, true, s));
         } else {
             try mlx.check(mlx.mlx_gather_mm(&o3, x_rep, self.w, no_idx, sorted_inds, false, s));
         }

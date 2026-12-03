@@ -1099,9 +1099,8 @@ pub fn qwen4ExpOomConfig() model_mod.ModelConfig {
     cfg.indexer_budget = 512;
     cfg.indexer_head_dim = 128;
     cfg.indexer_compress_ratio = 4;
-    // Pinned: with nothing pinned `getEffectiveContextLength` reads live GPU memory and every
-    // expectation below depends on the box.
-    cfg.pinned_context = 1_048_576;
+    // Decided: an undecided config sizes against the box, and every expectation below would depend on it.
+    cfg.served = &served_1m;
     return cfg;
 }
 
@@ -1592,9 +1591,13 @@ test "prefillAdmissionBill: every arch carries the evict-to-admit credits (#492)
 
 /// The live 364k agent session: `qwen4ExpOomConfig` plus the deployed pack's indexer budget 2048,
 /// four indexer heads, affine-4 weights and `--ctx-size 786432`; reproduces the incident's bills to the MB.
+const ServedContext = @import("../../../sdk/config/served_context.zig").ServedContext;
+var served_1m: ServedContext = .{ .tokens = 1_048_576, .state = .decided };
+var served_786k: ServedContext = .{ .tokens = 786_432, .state = .decided };
+
 pub fn qwen4ExpLive364kConfig() model_mod.ModelConfig {
     var cfg = qwen4ExpOomConfig();
-    cfg.pinned_context = 786_432;
+    cfg.served = &served_786k;
     cfg.indexer_budget = 2048;
     cfg.indexer_n_heads = 4;
     cfg.quant_bits = 4;

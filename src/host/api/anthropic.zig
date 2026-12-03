@@ -234,6 +234,12 @@ fn buildOpenAIToolsJson(allocator: std.mem.Allocator, tools_array: std.json.Arra
     return try buf.toOwnedSlice(allocator);
 }
 
+/// What this surface refuses in a body before it reads the model; the router answers it with no model loaded.
+pub fn messagesRejectReason(root: std.json.ObjectMap) ?[]const u8 {
+    const v = root.get("messages") orelse return "'messages' is required";
+    return if (v != .array) "'messages' must be an array" else null;
+}
+
 pub fn handleAnthropicMessages(
     allocator: std.mem.Allocator,
     stream: *Conn,
@@ -281,14 +287,11 @@ pub fn handleAnthropicMessages(
     }
 
     // Parse messages array (required)
-    const messages_val = root.get("messages") orelse {
-        try sendAnthropicError(allocator, stream, "invalid_request_error", "'messages' is required", 400);
-        return;
-    };
-    if (messages_val != .array) {
-        try sendAnthropicError(allocator, stream, "invalid_request_error", "'messages' must be an array", 400);
+    if (messagesRejectReason(root)) |reason| {
+        try sendAnthropicError(allocator, stream, "invalid_request_error", reason, 400);
         return;
     }
+    const messages_val = root.get("messages").?;
 
     var messages = std.ArrayList(chat_mod.Message).empty;
     var image_decode_failed = false;
@@ -786,7 +789,7 @@ pub fn handleAnthropicMessages(
     if (prompt_ids.len > effective_ctx) {
         log.warn("POST /v1/messages -> 400 (prompt {d} tokens exceeds ctx_size {d})\n", .{ prompt_ids.len, effective_ctx });
         countRejected();
-        var ovf_buf: [160]u8 = undefined;
+        var ovf_buf: @import("../http/errors.zig").OverflowBuf = undefined;
         try sendAnthropicError(allocator, stream, "invalid_request_error", contextOverflowMessage(&ovf_buf, prompt_ids.len, effective_ctx), 400);
         return;
     }

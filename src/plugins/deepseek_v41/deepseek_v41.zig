@@ -4098,7 +4098,7 @@ pub fn gatherMm(sc: *Scope, x: A, b: *const Bank, lhs: A, idx: A, sorted: bool) 
     if (b.qp.mode == .gguf) return sc.keep(try gguf_kernels.gatherLinear(gguf_kernels.infoOf(b.w, b.s).?, x, b.w, lhs, idx, sorted, sc.s));
     var o = mlx.mlx_array_new();
     if (b.s.ctx == null) return sc.res(mlx.mlx_gather_mm(&o, x, try sc.transpose(b.w, &.{ 0, 2, 1 }), lhs, idx, sorted, sc.s), &o);
-    return sc.res(mlx.mlx_gather_qmm(&o, x, b.w, b.s, b.b, lhs, idx, true, mlx.mlx_optional_int.some(@intCast(b.qp.group_size)), mlx.mlx_optional_int.some(@intCast(b.qp.bits)), b.qp.mode.cstr(), sorted, sc.s), &o);
+    return sc.res(mlx.mlx_gather_qmm(&o, x, b.w, b.s, b.b, lhs, idx, true, mlx.mlx_optional_int.some(@intCast(b.qp.group_size)), mlx.mlx_optional_int.some(@intCast(b.qp.bits)), b.qp.mode.cstr(), .{ .ctx = null }, sorted, sc.s), &o);
 }
 
 pub fn gateUp(sc: *Scope, e: *const Experts, x: A, lhs: A, idx: A, sorted: bool) ![2]A {
@@ -4740,6 +4740,17 @@ fn tpSumFrom(v: ?[*:0]const u8) !TpSumMode {
     };
 }
 
+/// Whether `tpSum` always sums in the activation dtype for `mode` and group `size`, rather than keeping wider parts
+/// in f32 (two-rank already-activation-dtype inputs still sum as-is under the pair rule). Single source of truth for
+/// both `tpSum` and the peer cache settings key (`numerics.tpSumFor`).
+pub fn tpSumAsIs(mode: TpSumMode, size: usize) bool {
+    return switch (mode) {
+        .bf16 => true,
+        .auto => size > 2,
+        .f32 => false,
+    };
+}
+
 /// `x` summed over the tensor-parallel ranks (itself unsplit), in `m.act`: f32 at decode width, so the sum rounds once,
 /// unless `m.tp_sum` sums it as it is.
 pub fn tpSum(sc: *Scope, m: *const Dsv41Model, x: A) !A {
@@ -4748,11 +4759,7 @@ pub fn tpSum(sc: *Scope, m: *const Dsv41Model, x: A) !A {
     // Two ranks' bf16 parts sum as they are: one rounding of their f32 sum, as the cast back makes (JACCL rounds on the
     // CPU, so a tie can land apart). A wider part sums wider at decode width.
     const pair_rule = mlx.mlx_array_dtype(x) == m.act and m.tp.?.size == 2;
-    const as_is = switch (m.tp_sum) {
-        .bf16 => true,
-        .auto => pair_rule or m.tp.?.size > 2,
-        .f32 => pair_rule,
-    };
+    const as_is = tpSumAsIs(m.tp_sum, m.tp.?.size) or pair_rule;
     const part = if (as_is or dim(x, 0) > region_rows) try sc.astype(x, m.act) else try sc.astype(x, .float32);
     return sc.astype(try sc.keep(try sum(part)), m.act);
 }
@@ -6794,9 +6801,8 @@ fn cacheLayout(m: *const Dsv41Model) !cache_codec.Layout {
     return l;
 }
 
-pub fn snapshotImportPlan(m: *const Dsv41Model, header: []const u8) !u64 {
-    const p = try cache_codec.Plan.decode(try cacheLayout(m), header);
-    return p.peak;
+pub fn snapshotImportPlan(m: *const Dsv41Model, header: []const u8) !cache_codec.Plan {
+    return cache_codec.Plan.decode(try cacheLayout(m), header);
 }
 
 fn checkSnapshotRows(r: ?Rows, expected: bool, used: usize, width: usize, dt: mlx.mlx_dtype) !void {
@@ -8820,7 +8826,7 @@ const FfnFixture = struct {
 };
 
 test "dsv41 ffn decode: the two kernels are no further from f32 truth than the composed path, every routed width, affine and mxfp8 shared" {
-    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     const k = 6;
     const d = 512;
@@ -9023,7 +9029,7 @@ test "dsv41 ffn decode, GGUF experts: the two kernels are no further from f32 tr
 }
 
 test "dsv41 ffn prefill: the sorted-gather MoE with its activation and combine kernels is no further from f32 truth than the composed path at 2048 rows, every routed width" {
-    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     const L = 2048;
     const k = 6;
@@ -9218,7 +9224,7 @@ test "dsv41 bench: one-token FFN as a dependent chain, composed vs kernels (DSV4
 }
 
 test "dsv41 topk: the kernel picks the k largest of each row in index order, ties to the lower index" {
-    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     var sc = Scope.init(gpa, mlx.gpuStream());
     defer sc.deinit();
@@ -9259,7 +9265,7 @@ test "dsv41 topk: the kernel picks the k largest of each row in index order, tie
 }
 
 test "dsv41 topk: a threadgroup the GPU refuses is halved until the kernel launches" {
-    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     mlx.installErrorHandler();
     var m: Dsv41Model = undefined;
     m.s = mlx.gpuStream();
@@ -9272,7 +9278,7 @@ test "dsv41 topk: a threadgroup the GPU refuses is halved until the kernel launc
 
 test "dsv41 index scores: the matrix kernel scores what the scalar kernel scores and picks its blocks, near-ties aside" {
     if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     mlx.installErrorHandler();
     const gpa = testing.allocator;
     var sc = Scope.init(gpa, mlx.gpuStream());
@@ -9476,7 +9482,7 @@ test "dsv41 index_nax: NAX multi-row scorer matches idx_tile scores and top-K pi
 }
 
 test "dsv41 decode attention: rows split across threadgroups give the one-threadgroup heads" {
-    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     var sc = Scope.init(gpa, mlx.gpuStream());
     defer sc.deinit();
@@ -9517,7 +9523,7 @@ test "dsv41 decode attention: rows split across threadgroups give the one-thread
 
 test "dsv41 decode attention: the folded inverse rope is ropeTail of the heads, bit for bit" {
     if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     var sc = Scope.init(gpa, mlx.gpuStream());
     defer sc.deinit();
@@ -9569,7 +9575,7 @@ test "dsv41 decode attention: the folded inverse rope is ropeTail of the heads, 
 
 test "dsv41 engram: the kernel writes the op chain's stream bit for bit, decode and prompt widths" {
     if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     var sc = Scope.init(gpa, mlx.gpuStream());
     defer sc.deinit();
@@ -9600,7 +9606,7 @@ test "dsv41 engram: the kernel writes the op chain's stream bit for bit, decode 
 }
 
 test "dsv41 wide attention: the f16 core and the matrix-unit core give the f32 chain's heads at the release's span shape" {
-    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     // Bar: per (row, head) cosine, norm ratio and peak error against the f32 chain, both read in f32.
     const gpa = testing.allocator;
     var sc = Scope.init(gpa, mlx.gpuStream());
@@ -9857,7 +9863,7 @@ test "dsv41 state bytes: snapshots bill window, compressed and index capacities 
 }
 
 test "dsv41 router: the wide f32 matmul gives the logits the decode kernel gives" {
-    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     var sc = Scope.init(gpa, mlx.gpuStream());
     defer sc.deinit();
@@ -9895,7 +9901,7 @@ test "dsv41 router: the wide f32 matmul gives the logits the decode kernel gives
 }
 
 test "dsv41 kv row: a head-width row launches and is normed by its own rms on this GPU" {
-    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     var sc = Scope.init(gpa, mlx.gpuStream());
     defer sc.deinit();
@@ -9933,7 +9939,7 @@ test "dsv41 kv row: a head-width row launches and is normed by its own rms on th
 
 test "dsv41 hc: a threadgroup the GPU refuses is halved until the kernels launch" {
     if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     mlx.installErrorHandler();
     var m: Dsv41Model = undefined;
     try hcTestModel(&m);
@@ -9948,7 +9954,7 @@ test "dsv41 hc: a threadgroup the GPU refuses is halved until the kernels launch
 
 test "dsv41 hc: a decode-width stage gives the wide path's mixes, split, norm and expanded stream bit for bit" {
     if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     mlx.installErrorHandler();
     const gpa = testing.allocator;
     var sc = Scope.init(gpa, mlx.gpuStream());

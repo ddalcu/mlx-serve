@@ -14,9 +14,13 @@ pub const Graph = struct {
     host: config.Host,
     version: []const u8,
     units: bool,
-    /// The server's module (`src/main.zig`; `src/exe.zig` under `-Dunits`) and the unit tests' (`src/tests.zig`).
+    /// The server's module (`src/main.zig`; `src/exe.zig` under `-Dunits`) and the unit tests' modules.
     exe_mod: *std.Build.Module,
     test_mod: *std.Build.Module,
+    test_core_mod: *std.Build.Module,
+    test_llm_mod: *std.Build.Module,
+    test_media_mod: *std.Build.Module,
+    test_contracts_mod: *std.Build.Module,
 
     pub fn init(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, host: config.Host, units: bool) Graph {
         // App version. Release builds pass it explicitly (app/build.sh computes the
@@ -45,31 +49,24 @@ pub const Graph = struct {
         const ds4_commit = b.option([]const u8, "ds4-commit", "Pinned ds4 submodule short commit") orelse config.readDs4Commit(b) orelse "unknown";
         const llama_tag = b.option([]const u8, "llama-tag", "llama.cpp release tag (bNNNN)") orelse config.readLlamaTag(b) orelse "unknown";
 
-        const build_options = b.addOptions();
-        build_options.addOption([]const u8, "version", version);
-        build_options.addOption(bool, "mas", mas);
-        build_options.addOption([]const u8, "mlx_c_version", mlx_c_version);
-        build_options.addOption([]const u8, "ds4_commit", ds4_commit);
-        build_options.addOption([]const u8, "llama_tag", llama_tag);
         const git_sha = b.option([]const u8, "git-sha", "Engine build id for the round-cost table: a release sha stands for the executable bytes, which are then not hashed; the MLX dylib and metallib fingerprints are always mixed in") orelse "";
-        build_options.addOption([]const u8, "git_sha", git_sha);
-        // false for the macOS exe/tests; the iOS static-lib step (`zig build ios-lib`)
-        // builds its own options with ios=true so the engine swaps the embedded
-        // ds4 + llama.cpp engines for no-op stubs (iOS serves MLX safetensors only).
-        build_options.addOption(bool, "ios", false);
-        build_options.addOption(bool, "units", units);
-        // True when the embedded engines (ds4, libllama) are actually linked:
-        // macOS (Metal) and Linux (CUDA) exe = yes; the iOS static lib = no, and the
-        // host leaves their tables out (`src/host/engines/served.zig`). Read this
-        // option, NOT `ios` — `ios` keeps its own meaning (low-mem policy, sandboxing).
-        build_options.addOption(bool, "ds4_engine", true);
-        build_options.addOption(bool, "llama_engine", true);
-        // The corpus replay and benchmark tests run tens of seconds in Debug (#639), so
-        // `zig build test` skips them and `zig build test -Dslow-tests` runs them.
-        build_options.addOption(bool, "slow_tests", b.option(bool, "slow-tests", "Also run the slow corpus-replay and benchmark tests") orelse false);
+        const slow_tests = b.option(bool, "slow-tests", "Also run the slow corpus-replay and benchmark tests") orelse false;
+        const opt_inputs: BuildOptionInputs = .{
+            .version = version,
+            .mas = mas,
+            .mlx_c_version = mlx_c_version,
+            .ds4_commit = ds4_commit,
+            .llama_tag = llama_tag,
+            .git_sha = git_sha,
+            .units = units,
+            .slow_tests = slow_tests,
+        };
+        const build_options = addBuildOptions(b, opt_inputs, true, true);
+        const build_options_mlx = addBuildOptions(b, opt_inputs, false, false);
 
         const shared: Shared = .{
             .build_options = build_options,
+            .build_options_mlx = build_options_mlx,
             .mlx_stamp = config.mlxStampModule(b, "lib/mlx/.version"),
             // ds4 Metal kernel sources embedded via @embedFile and exposed as a
             // named module so src/engines/ds4/bridge.zig can import them with `@import("ds4_metal_sources")`
@@ -80,7 +77,23 @@ pub const Graph = struct {
                 .optimize = optimize,
             }),
             .embedded = .init(b, target, optimize),
+            .c_modules = .init(b, target, optimize),
         };
+        const strip = b.option(bool, "strip", "Omit debug info and Zig symbols from mlx-serve and its main test binary");
+        const exe_mod = shared.engineModule(b, target, optimize, host, "src/main.zig", .{});
+        const test_mod = shared.engineModule(b, target, optimize, host, "src/tests.zig", .{});
+        const test_core_mod = shared.engineModule(b, target, optimize, host, "src/tests_core.zig", .{ .mesh = false });
+        const test_llm_mod = shared.engineModule(b, target, optimize, host, "src/tests_llm.zig", .{ .ds4 = false, .llama = false, .mesh = false });
+        const test_media_mod = shared.engineModule(b, target, optimize, host, "src/tests_media.zig", .{ .ds4 = false, .llama = false, .ane = false });
+        const test_contracts_mod = shared.engineModule(b, target, optimize, host, "src/tests_contracts.zig", .{ .ds4 = false, .llama = false, .ane = false, .mesh = false });
+        // CI and release strip mlx-serve because ReleaseFast debug info can exceed the macOS runner's 7 GB.
+        // Tests keep Zig frames in failure traces unless the caller opts into stripping.
+        exe_mod.strip = strip;
+        test_mod.strip = strip;
+        test_core_mod.strip = strip;
+        test_llm_mod.strip = strip;
+        test_media_mod.strip = strip;
+        test_contracts_mod.strip = strip;
         return .{
             .b = b,
             .target = target,
@@ -88,41 +101,78 @@ pub const Graph = struct {
             .host = host,
             .version = version,
             .units = units,
-            .exe_mod = blk: {
-                const m = shared.engineModule(b, target, optimize, host, "src/main.zig");
-                // CI and release pass -Dstrip: debug info is most of the ReleaseFast compile's peak memory, which
-                // otherwise outgrows a GitHub macOS runner's 7 GB. A stripped binary's crash traces lose Zig names.
-                m.strip = b.option(bool, "strip", "Omit debug info and Zig symbols from the mlx-serve executable");
-                break :blk m;
-            },
-            .test_mod = shared.engineModule(b, target, optimize, host, "src/tests.zig"),
+            .exe_mod = exe_mod,
+            .test_mod = test_mod,
+            .test_core_mod = test_core_mod,
+            .test_llm_mod = test_llm_mod,
+            .test_media_mod = test_media_mod,
+            .test_contracts_mod = test_contracts_mod,
         };
     }
+};
+
+const BuildOptionInputs = struct {
+    version: []const u8,
+    mas: bool,
+    mlx_c_version: []const u8,
+    ds4_commit: []const u8,
+    llama_tag: []const u8,
+    git_sha: []const u8,
+    units: bool,
+    slow_tests: bool,
+};
+
+fn addBuildOptions(b: *std.Build, in: BuildOptionInputs, ds4_engine: bool, llama_engine: bool) *std.Build.Step.Options {
+    const opts = b.addOptions();
+    opts.addOption([]const u8, "version", in.version);
+    opts.addOption(bool, "mas", in.mas);
+    opts.addOption([]const u8, "mlx_c_version", in.mlx_c_version);
+    opts.addOption([]const u8, "ds4_commit", in.ds4_commit);
+    opts.addOption([]const u8, "llama_tag", in.llama_tag);
+    opts.addOption([]const u8, "git_sha", in.git_sha);
+    opts.addOption(bool, "ios", false);
+    opts.addOption(bool, "units", in.units);
+    // True when the embedded engines (ds4, libllama) are actually linked; host leaves their tables out when false.
+    opts.addOption(bool, "ds4_engine", ds4_engine);
+    opts.addOption(bool, "llama_engine", llama_engine);
+    opts.addOption(bool, "slow_tests", in.slow_tests);
+    return opts;
+}
+
+/// Optional native C/ObjC library groups linked into an engine/test module.
+const ModuleDeps = struct {
+    ds4: bool = true,
+    llama: bool = true,
+    ane: bool = true,
+    mesh: bool = true,
 };
 
 /// What the server's and the unit tests' modules import alike.
 const Shared = struct {
     build_options: *std.Build.Step.Options,
+    build_options_mlx: *std.Build.Step.Options,
     mlx_stamp: *std.Build.Module,
     ds4_metal_sources: *std.Build.Module,
     embedded: libs.Embedded,
+    c_modules: libs.CModules,
 
-    fn engineModule(s: Shared, b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, host: config.Host, root: []const u8) *std.Build.Module {
+    fn engineModule(s: Shared, b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, host: config.Host, root: []const u8, deps: ModuleDeps) *std.Build.Module {
+        const opts = if (deps.ds4 and deps.llama) s.build_options else s.build_options_mlx;
         const mod = b.createModule(.{
             .root_source_file = b.path(root),
             .target = target,
             .optimize = optimize,
             .link_libcpp = true,
             .imports = &.{
-                .{ .name = "build_options", .module = s.build_options.createModule() },
+                .{ .name = "build_options", .module = opts.createModule() },
                 .{ .name = "mlx_stamp", .module = s.mlx_stamp },
                 .{ .name = "ds4_metal_sources", .module = s.ds4_metal_sources },
                 .{ .name = "mlx_steel_sources", .module = s.embedded.mlx_steel_sources },
                 .{ .name = "opencode2_plugin", .module = s.embedded.opencode2_plugin },
                 .{ .name = "agent_skills", .module = s.embedded.agent_skills },
-                .{ .name = "jinja_c", .module = libs.addCHeaderModule(b, b.path("lib/jinja_cpp/jinja_wrapper.h"), b.path("lib/jinja_cpp"), target, optimize, "") },
-                .{ .name = "stb", .module = libs.addCHeaderModule(b, b.path("lib/stb_image.h"), b.path("lib"), target, optimize, "") },
-                .{ .name = "webp", .module = libs.addCHeaderModule(b, .{ .cwd_relative = b.fmt("{s}/include/webp/decode.h", .{host.brew_prefix}) }, .{ .cwd_relative = b.fmt("{s}/include", .{host.brew_prefix}) }, target, optimize, "") },
+                .{ .name = "jinja_c", .module = s.c_modules.jinja_c },
+                .{ .name = "stb", .module = s.c_modules.stb },
+                .{ .name = "webp", .module = s.c_modules.webp },
             },
         });
 
@@ -131,27 +181,32 @@ const Shared = struct {
         // Rebuild with: cd lib/jinja_cpp && for f in jinja_wrapper caps lexer parser runtime jinja_string value; do clang++ -std=c++17 -O2 -DNDEBUG -I . -c $f.cpp -o obj/$f.o; done && ar rcs libjinja.a obj/*.o
         mod.addObjectFile(b.path("lib/jinja_cpp/libjinja.a"));
         mod.addIncludePath(b.path("lib/jinja_cpp"));
-        libs.addVendoredSources(b, mod);
+        libs.addImageVendorSources(b, mod);
+        if (deps.mesh) libs.addMeshVendorSources(b, mod);
 
         // ds4 inference engine for DSV4-Flash (Metal backend, macOS only). See
         // `lib/ds4/` submodule pinned at 9139e2a and `src/engines/ds4/bridge.zig`. Kernel
         // sources are embedded via `lib/ds4_metal_sources.zig` and extracted at
         // runtime to ~/.mlx-serve/ds4-metal/<hash>/.
-        libs.addDs4Sources(b, mod);
-        mod.addIncludePath(b.path("lib/ds4"));
+        if (deps.ds4) {
+            libs.addDs4Sources(b, mod);
+            mod.addIncludePath(b.path("lib/ds4"));
+        }
 
         // ANE prefill-MLP offload (perf-plan-aug-17 P5): objc bridge to the
         // private AppleNeuralEngine framework (dlopen'd at runtime — the probe
         // returns unavailable on machines/OSes without it) + the per-layer MLP
         // MIL program builder. See lib/ane/ + src/sdk/ane/offload.zig; provenance in NOTICE.
-        libs.addAneSources(b, mod);
+        if (deps.ane) libs.addAneSources(b, mod) else mod.addCSourceFile(.{ .file = b.path("src/ane_stub.c"), .flags = &.{"-O2"} });
+        libs.addRdmaShimSources(b, mod);
 
         // llama.cpp libllama for generic GGUF models (Metal backend, macOS only).
         // Staged by `scripts/fetch-llama.sh` into lib/llama/ (a single self-contained
         // dylib + headers extracted from the pinned XCFramework). See src/engines/llama/bridge.zig.
-        libs.addLlamaLib(b, mod);
+        if (deps.llama) libs.addLlamaLib(b, mod);
         _ = libs.addExl3Module(b, mod, target, optimize);
-        libs.addStreamSources(b, mod, std.mem.eql(u8, root, "src/tests.zig"));
+        libs.addStreamSources(b, mod, std.mem.startsWith(u8, root, "src/tests"));
+        if (std.mem.eql(u8, root, "src/tests.zig") or std.mem.eql(u8, root, "src/tests_core.zig")) mod.addImport("jinja_conformance", config.jinjaConformanceModule(b));
 
         // mlx + mlx-c: self-built from the pinned submodules (lib/mlx-src,
         // lib/mlxc-src) into lib/mlx by scripts/build-mlx.sh, with NAX kernels
@@ -205,18 +260,12 @@ pub fn addServer(g: *const Graph, plugin_names: []const []const u8) void {
             check_run.addFileArg(obj.getEmittedBin());
         }
         mod.root_source_file = b.path("src/exe.zig");
-        // Plugins dealt round-robin into `unit-groups` objects: each compiles the shared code it reaches once, so fewer
-        // groups cost less CPU, more groups more parallelism. The default is one group per core, 2 to 8.
+        // Plugins in at most `unit-groups` objects (`plugins.unitGroups`): added after host/engine because Zig's
+        // build runner starts dependencies LIFO, so the heavier plugin objects launch in wave 1.
         const cores = std.Thread.getCpuCount() catch 8;
         const default_groups = std.math.clamp(cores, 2, 8);
-        const n_groups = @min(plugin_names.len, b.option(usize, "unit-groups", "Plugin objects under -Dunits (default: one per core, 2 to 8)") orelse default_groups);
-        const groups = b.allocator.alloc([]const []const u8, n_groups) catch @panic("OOM");
-        for (groups, 0..) |*names, gi| {
-            var list: std.ArrayList([]const u8) = .empty;
-            var i = gi;
-            while (i < plugin_names.len) : (i += n_groups) list.append(b.allocator, plugin_names[i]) catch @panic("OOM");
-            names.* = list.items;
-        }
+        const max_groups = b.option(usize, "unit-groups", "Most plugin objects under -Dunits (default: one per core, 2 to 8)") orelse default_groups;
+        const groups = plugins.unitGroups(b.allocator, plugin_names, max_groups, g.optimize) catch @panic("OOM");
         for (plugins.writeUnitRoots(b, groups), 0..) |root, gi| {
             const um = unitModule(g, unit_includes, root);
             const obj = b.addObject(.{ .name = b.fmt("unit-{d}", .{gi}), .root_module = um });
@@ -255,6 +304,8 @@ fn unitModule(g: *const Graph, includes: []const std.Build.Module.IncludeDir, ro
 pub const Tests = struct {
     /// `zig build test`.
     step: *std.Build.Step,
+    /// Step owning the host/build-graph sub-tests (`test-host` under `-Dunits`, else `test`).
+    host_step: *std.Build.Step,
     /// `zig build test-build`.
     build: *std.Build.Step,
     /// The unit-test binary's shard runs.
@@ -263,7 +314,7 @@ pub const Tests = struct {
 };
 
 /// `test-build` and `test`: the unit tests, plus the plugins' own tests, the lint's and the import closure check.
-pub fn addUnitTests(g: *const Graph) Tests {
+pub fn addUnitTests(g: *const Graph, plugin_names: []const []const u8) Tests {
     const b = g.b;
     const test_filter = b.option([]const u8, "test-filter", "Only run tests whose name contains this substring");
     const qwen_preprocess_fixture = b.option(
@@ -271,45 +322,217 @@ pub fn addUnitTests(g: *const Graph) Tests {
         "qwen-preprocess-fixture",
         "CPU reference fixture for the gated Qwen preprocessing parity test",
     );
-    const unit_tests = b.addTest(.{
-        .root_module = g.test_mod,
-        .filters = if (test_filter) |f| &.{f} else &.{},
-        .test_runner = .{ .path = b.path("build/test_runner.zig"), .mode = .server },
-    });
-
+    const filters: []const []const u8 = if (test_filter) |f| &.{f} else &.{};
     const test_build = b.step("test-build", "Compile unit tests without running them");
-    test_build.dependOn(&b.addInstallArtifact(unit_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
-
-    // The one test binary runs as `test-shards` processes in parallel, each every n-th test (build/test_runner.zig);
-    // a filtered run is one process.
-    const shards: u32 = if (test_filter != null) 1 else b.option(u32, "test-shards", "Unit-test processes run in parallel (default: one per 16 GiB of RAM past the first 16, 1 to 8)") orelse defaultShards();
-    const test_runs = b.allocator.alloc(*std.Build.Step.Run, shards) catch @panic("OOM");
     const test_step = b.step("test", "Run unit tests");
+    // The test binaries run in parallel shards (`MLX_SERVE_TEST_SHARD`, build/test_runner.zig); a filtered run defaults to one process unless `-Dtest-shards` is explicit.
+    const shards_opt = b.option(u32, "test-shards", "Unit-test processes run in parallel (default: one per 16 GiB of RAM past the first 16, 1 to 8)");
+    const shards: u32 = @max(shards_opt orelse if (test_filter != null) 1 else defaultShards(), 1);
     // A Run step given an env var copies the WHOLE configure-time environment into the cached configuration, so the
     // tests' own variables (MLX_SERVE_TAPE_RECORD, *_TEST_MODEL) would stay frozen at the last reconfigure.
     b.graph.poisonCache();
-    for (test_runs, 0..) |*run, k| {
-        run.* = b.addRunArtifact(unit_tests);
+
+    const core_step = if (g.units) b.step("test-core", "Run core (host, engines, SDK, ABI), kit, build and lint tests") else test_step;
+    const host_step = core_step;
+    const test_runs: []*std.Build.Step.Run = if (!g.units) blk: {
+        const unit_tests = b.addTest(.{
+            .root_module = g.test_mod,
+            .filters = filters,
+            .test_runner = .{ .path = b.path("build/test_runner.zig"), .mode = .server },
+        });
+        test_build.dependOn(&b.addInstallArtifact(unit_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
+        break :blk addShardedRuns(b, unit_tests, test_step, null, "", shards, test_filter != null, qwen_preprocess_fixture);
+    } else blk: {
+        const pure_media = plugins.pureMediaNames(b, plugin_names);
+        const media_csv = std.mem.join(b.allocator, ",", pure_media) catch @panic("OOM");
+        const core_filters = if (test_filter != null) filters else coreTestFilters();
+        const llm_filters = if (test_filter != null) filters else llmTestFilters(b, plugin_names, pure_media);
+        const media_filters = if (test_filter != null) filters else mediaTestFilters(b, pure_media);
+        const contract_filters = if (test_filter != null) filters else contractTestFilters();
+        const core_bin = b.addTest(.{
+            .name = "test-core",
+            .root_module = g.test_core_mod,
+            .filters = core_filters,
+            .test_runner = .{ .path = b.path("build/test_runner.zig"), .mode = .server },
+        });
+        const llm_bin = b.addTest(.{
+            .name = "test-llm",
+            .root_module = g.test_llm_mod,
+            .filters = llm_filters,
+            .test_runner = .{ .path = b.path("build/test_runner.zig"), .mode = .server },
+        });
+        const media_bin = b.addTest(.{
+            .name = "test-media",
+            .root_module = g.test_media_mod,
+            .filters = media_filters,
+            .test_runner = .{ .path = b.path("build/test_runner.zig"), .mode = .server },
+        });
+        const contracts_bin = b.addTest(.{
+            .name = "test-contracts",
+            .root_module = g.test_contracts_mod,
+            .filters = contract_filters,
+            .test_runner = .{ .path = b.path("build/test_runner.zig"), .mode = .server },
+        });
+        for ([_]*std.Build.Step.Compile{ core_bin, llm_bin, media_bin, contracts_bin }) |bin| {
+            test_build.dependOn(&b.addInstallArtifact(bin, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
+        }
+        const llm_step = b.step("test-llm", "Run LLM model plugin proof, served and conformance tests");
+        const media_step = b.step("test-media", "Run media/3D/audio/image plugin unit tests");
+        const contracts_step = b.step("test-contracts", "Run kernel contract and SDK block/quant/weight unit tests");
+        const core_llm_step = b.step("test-core-llm", "Run core, LLM, kit, build and lint tests");
+        const media_contracts_step = b.step("test-media-contracts", "Run media and kernel contract unit tests");
+        const llm_shards: u32 = @min(shards, 3);
+        const media_shards: u32 = @min(shards, 2);
+        const contract_shards: u32 = @min(shards, if (shards <= 4) @as(u32, 2) else 5);
+        const core_runs = addShardedRuns(b, core_bin, core_step, "core", media_csv, shards, test_filter != null, qwen_preprocess_fixture);
+        _ = addShardedRuns(b, llm_bin, llm_step, "llm", media_csv, llm_shards, test_filter != null, null);
+        _ = addShardedRuns(b, media_bin, media_step, "media", media_csv, media_shards, test_filter != null, null);
+        _ = addShardedRuns(b, contracts_bin, contracts_step, "contracts", media_csv, contract_shards, test_filter != null, null);
+        core_llm_step.dependOn(core_step);
+        core_llm_step.dependOn(llm_step);
+        media_contracts_step.dependOn(media_step);
+        media_contracts_step.dependOn(contracts_step);
+        test_step.dependOn(core_llm_step);
+        test_step.dependOn(media_contracts_step);
+        break :blk core_runs;
+    };
+
+    plugins.addTests(b, host_step);
+    config.addTests(b, host_step);
+    host_step.dependOn(&b.top_level_steps.get("lint-test").?.step);
+    host_step.dependOn(&b.top_level_steps.get("unit-closure").?.step);
+    return .{ .step = test_step, .host_step = host_step, .build = test_build, .runs = test_runs, .filter = test_filter };
+}
+
+fn addShardedRuns(
+    b: *std.Build,
+    bin: *std.Build.Step.Compile,
+    parent: *std.Build.Step,
+    suite: ?[]const u8,
+    media_csv: []const u8,
+    shards: u32,
+    filtered: bool,
+    qwen_preprocess_fixture: ?[]const u8,
+) []*std.Build.Step.Run {
+    const runs = b.allocator.alloc(*std.Build.Step.Run, shards) catch @panic("OOM");
+    for (runs, 0..) |*run, k| {
+        run.* = b.addRunArtifact(bin);
+        if (suite) |s| {
+            run.*.setEnvironmentVariable("MLX_SERVE_TEST_SUITE", s);
+            run.*.setEnvironmentVariable("MLX_SERVE_TEST_MEDIA_PLUGINS", media_csv);
+        }
         if (shards > 1) {
             run.*.setEnvironmentVariable("MLX_SERVE_TEST_SHARD", b.fmt("{d}/{d}", .{ k, shards }));
-            run.*.setName(b.fmt("run test shard {d}/{d}", .{ k, shards }));
+            run.*.setName(if (suite) |s| b.fmt("run test-{s} shard {d}/{d}", .{ s, k, shards }) else b.fmt("run test shard {d}/{d}", .{ k, shards }));
+        } else if (suite) |s| {
+            run.*.setName(b.fmt("run test-{s}", .{s}));
         }
-        // A filtered run is a targeted one, often gated on an env var (ANE_TEST_PACK, QWEN4_TEST_MODEL)
-        // that the run's cache key does not see: it reruns every time.
-        if (test_filter != null) run.*.has_side_effects = true;
+        if (filtered) run.*.has_side_effects = true;
         if (qwen_preprocess_fixture) |fixture| {
             run.*.setEnvironmentVariable("QWEN_PREPROCESS_FIXTURE", fixture);
             run.*.addFileInput(.{ .cwd_relative = b.fmt("{s}/manifest.json", .{fixture}) });
             run.*.addFileInput(.{ .cwd_relative = b.fmt("{s}/source_rgb.bin", .{fixture}) });
             run.*.addFileInput(.{ .cwd_relative = b.fmt("{s}/pixel_values.bin", .{fixture}) });
         }
-        test_step.dependOn(&run.*.step);
+        parent.dependOn(&run.*.step);
     }
-    plugins.addTests(b, test_step);
-    config.addTests(b, test_step);
-    test_step.dependOn(&b.top_level_steps.get("lint-test").?.step);
-    test_step.dependOn(&b.top_level_steps.get("unit-closure").?.step);
-    return .{ .step = test_step, .build = test_build, .runs = test_runs, .filter = test_filter };
+    return runs;
+}
+
+/// Compile-time `--test-filter` prefixes for `test-media` so Zig skips Sema/LLVM codegen for transitively-reached
+/// `host/` and `sdk/` tests owned by the other suites.
+fn mediaTestFilters(b: *std.Build, pure_media: []const []const u8) []const []const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    list.appendSlice(b.allocator, &.{
+        "plugins.registry_test_media.",
+        "sdk.media.",
+        "sdk.mesh.",
+        "sdk.vision.dinov3.",
+        "sdk.bases.dit.",
+        "sdk.blocks.dit.linear.",
+        "sdk.blocks.dit.mixed_linear.",
+        "sdk.blocks.dit.modulate.",
+        "sdk.blocks.dit.timestep.",
+        "sdk.blocks.mlp.gelu.",
+        "sdk.blocks.norms.layer_norm_f32.",
+        "sdk.blocks.schedulers.",
+        "sdk.blocks.text_encoders.",
+        "sdk.blocks.vae.",
+        "host.media_jobs.plugin.flip_test.",
+        "host.media_jobs.plugin.flip_image_test.",
+    }) catch @panic("OOM");
+    for (pure_media) |m| list.append(b.allocator, b.fmt("plugins.{s}.", .{m})) catch @panic("OOM");
+    return list.items;
+}
+
+/// Compile-time `--test-filter` prefixes for `test-core`: host, engines, ABI, MLX and non-contract/non-media SDK.
+fn coreTestFilters() []const []const u8 {
+    return &.{
+        "host.",
+        "engines.",
+        "abi.",
+        "mlx.",
+        "testing.",
+        "env.",
+        "version.",
+        "kit_header.",
+        "sdk.config.",
+        "sdk.dylib.",
+        "sdk.quant.mxfp8.",
+        "sdk.tokenizer.",
+        "sdk.grammar.",
+        "sdk.spec.",
+        "sdk.util.",
+        "sdk.ane.",
+        "sdk.kv.",
+        "sdk.request.",
+        "sdk.vision.",
+        "sdk.bases.",
+        "sdk.bill.",
+        "sdk.diag.",
+        "sdk.plugin.",
+        "sdk.root.",
+        "sdk.testing.conformance.",
+        "sdk.testing.fixture.",
+        "sdk.testing.media_pack.",
+        "sdk.testing.parity.",
+        "sdk.testing.tape.",
+    };
+}
+
+/// Compile-time `--test-filter` prefixes for `test-llm`: model plugins, clef, proof/served harnesses and conformance.
+fn llmTestFilters(b: *std.Build, plugin_names: []const []const u8, pure_media: []const []const u8) []const []const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    list.appendSlice(b.allocator, &.{
+        "plugins.registry.",
+        "plugins.registry_test_core.",
+        "plugins._template",
+        "engines.mlx.plugin.proof",
+        "engines.mlx.plugin.mlx_lm_configs_test.",
+        "engines.mlx.plugin.deepseek_test.",
+        "host.media_jobs.plugin.clef_flip_test.",
+    }) catch @panic("OOM");
+    for (plugin_names) |n| {
+        const is_pm = for (pure_media) |m| {
+            if (std.mem.eql(u8, m, n)) break true;
+        } else false;
+        if (!is_pm) list.append(b.allocator, b.fmt("plugins.{s}.", .{n})) catch @panic("OOM");
+    }
+    return list.items;
+}
+
+fn contractTestFilters() []const []const u8 {
+    return &.{
+        ".contract.",
+        "sdk.testing.kernel_contract.",
+        "sdk.testing.shard.",
+        "sdk.blocks.",
+        "sdk.quant.",
+        "sdk.weights.",
+        "plugins.deepseek_v41.streamed_test.",
+        "plugins.gemma4.gelu_ple_test.",
+        "plugins.qwen4_exp.trunk.warmup.",
+    };
 }
 
 /// Every shard holds its own GPU tests' memory, and the heaviest (dsv41 moe_down) wants ~10 GB: a 16 GB Mac hung with
@@ -342,9 +565,17 @@ pub fn addPluginTests(g: *const Graph, tests: Tests) void {
 /// binary, so this is AstGen + Sema alone — the whole tree in seconds, where
 /// emitting it costs minutes (LLVM, single-threaded, ~4x more again at
 /// ReleaseFast). For the edit loop; a real build still gates every change.
-pub fn addCheck(g: *const Graph) void {
+pub fn addCheck(g: *const Graph, plugin_names: []const []const u8) void {
     const b = g.b;
     const check = b.step("check", "Type-check everything, emitting no binary");
     check.dependOn(&b.addExecutable(.{ .name = "mlx-serve", .root_module = g.exe_mod }).step);
-    check.dependOn(&b.addTest(.{ .root_module = g.test_mod }).step);
+    if (g.units) {
+        const pure_media = plugins.pureMediaNames(b, plugin_names);
+        check.dependOn(&b.addTest(.{ .name = "test-core", .root_module = g.test_core_mod, .filters = coreTestFilters() }).step);
+        check.dependOn(&b.addTest(.{ .name = "test-llm", .root_module = g.test_llm_mod, .filters = llmTestFilters(b, plugin_names, pure_media) }).step);
+        check.dependOn(&b.addTest(.{ .name = "test-media", .root_module = g.test_media_mod, .filters = mediaTestFilters(b, pure_media) }).step);
+        check.dependOn(&b.addTest(.{ .name = "test-contracts", .root_module = g.test_contracts_mod, .filters = contractTestFilters() }).step);
+    } else {
+        check.dependOn(&b.addTest(.{ .root_module = g.test_mod }).step);
+    }
 }

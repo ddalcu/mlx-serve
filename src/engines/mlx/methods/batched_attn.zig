@@ -8,17 +8,9 @@ const MAX_BATCH_ROWS = @import("../../../sdk/bases/run.zig").MAX_BATCH_ROWS;
 const bf16Scalar = @import("../../../mlx/array.zig").bf16Scalar;
 const scalarOf = @import("../../../mlx/array.zig").scalarOf;
 const Transformer = @import("../transformer.zig").Transformer;
-const axisView = @import("../../../mlx/array.zig").axisView;
-const fusedSdpa256Prefill = @import("../../../sdk/blocks/attention/attn256.zig").fusedSdpa256Prefill;
-const kvAttnFusedEligible = @import("../../../sdk/blocks/attention/kv_quant_attn.zig").kvAttnFusedEligible;
-const kvAttnVerifyEligible = @import("../../../sdk/blocks/attention/kv_quant_attn.zig").kvAttnVerifyEligible;
-const logKvAttnFusedEngaged = @import("../../../sdk/blocks/attention/kv_quant_attn.zig").logKvAttnFusedEngaged;
-const qkvAttnDecodeKernel = @import("../../../sdk/blocks/attention/kv_quant_attn.zig").qkvAttnDecodeKernel;
-const qkvAttnVerifyKernel = @import("../../../sdk/blocks/attention/kv_quant_attn.zig").qkvAttnVerifyKernel;
 const DenseKVView = @import("../../../sdk/blocks/attention/kv_view.zig").DenseKVView;
-const sdpaForceFused = @import("../../../sdk/blocks/attention/sdpa.zig").sdpaForceFused;
-const splitCausalSdpa = @import("../../../sdk/blocks/attention/sdpa.zig").splitCausalSdpa;
 const BATCHED_PER_SLOT_ATTN_MIN_KV = @import("../../../sdk/blocks/attention/batched.zig").BATCHED_PER_SLOT_ATTN_MIN_KV;
+const perSlotAttn = @import("../../../sdk/blocks/attention/batched.zig").perSlotAttn;
 
 /// The stacked batched read: every slot's view padded to the longest and concatenated,
 /// one array-mask SDPA for the group. `narrow` (bool, null-ctx for none) removes more
@@ -68,47 +60,11 @@ pub fn perSlotBatchedAttn(
     seq_len: c_int,
     attn_scale: f32,
 ) !mlx.mlx_array {
-    const none_mask = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(none_mask);
-    var outs: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
-    var n: usize = 0;
-    defer for (outs[0..n]) |o| {
-        _ = mlx.mlx_array_free(o);
-    };
     if (!layered.per_slot_attn_logged) {
         layered.per_slot_attn_logged = true;
         log.info("[batched] per-slot attention engaged (slots={d}, rows={d}): no KV pad or stack past {d} tokens\n", .{ views.len, seq_len, BATCHED_PER_SLOT_ATTN_MIN_KV });
     }
-    for (views, 0..) |*dv, i| {
-        const q_i = try axisView(self.s, q, 0, i);
-        defer _ = mlx.mlx_array_free(q_i);
-        const mode: [:0]const u8 = if (seq_len > 1) "causal" else "";
-        var out: ?mlx.mlx_array = null;
-        if (fused[i] and kvAttnFusedEligible(dv, seq_len)) {
-            out = try qkvAttnDecodeKernel(self.s, q_i, dv, attn_scale, mode, none_mask);
-            if (out != null) logKvAttnFusedEngaged(dv, q_i, seq_len);
-        } else if (fused[i] and kvAttnVerifyEligible(dv, seq_len)) {
-            out = try qkvAttnVerifyKernel(self.s, q_i, dv, attn_scale, mode);
-        }
-        if (out == null and seq_len > 1) {
-            out = try fusedSdpa256Prefill(self.s, q_i, dv.k, dv.v, attn_scale, 0);
-            if (out == null) out = try splitCausalSdpa(self.s, q_i, dv.k, dv.v, attn_scale);
-        }
-        if (out == null) {
-            var o = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(o);
-            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&o, q_i, dv.k, dv.v, attn_scale, mode.ptr, none_mask, .{ .ctx = null }, seq_len > 1 and sdpaForceFused(q_i, dv.k), self.s));
-            out = o;
-        }
-        outs[n] = out.?;
-        n += 1;
-    }
-    const vec = mlx.mlx_vector_array_new_data(&outs, n);
-    defer _ = mlx.mlx_vector_array_free(vec);
-    var joined = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(joined);
-    try mlx.check(mlx.mlx_concatenate_axis(&joined, vec, 0, self.s));
-    return joined;
+    return perSlotAttn(self.s, q, views, fused, seq_len, attn_scale);
 }
 
 pub fn padAndStackBatchedKV(

@@ -13,6 +13,7 @@ const engine_abi = @import("../../abi/engine.zig");
 const exactness = @import("../../abi/exactness_test.zig");
 const sdk_plugin = @import("../plugin.zig");
 const fixture = @import("fixture.zig");
+const shard = @import("shard.zig");
 const test_cache = @import("cache_ops.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const Resident = @import("../weights/resident.zig").Resident;
@@ -27,10 +28,35 @@ const Array = common.Array;
 const Claim = common.Claim;
 
 /// Every template and registered plugin of the generated registry `R`, then one claimant per fixture pack.
+/// Splits across `MLX_SERVE_TEST_SHARD` when invoked from a `sharded:` registry test.
 pub fn expectRegistry(comptime R: type) !void {
-    inline for (R.templates) |M| try expectPlugin(M);
-    inline for (R.plugins) |M| try expectPlugin(M);
-    try expectOneClaimant(&R.entries, &R.model_configs);
+    const sh = shard.current();
+    var idx: usize = 0;
+    inline for (R.templates) |M| {
+        if (sh.owns(idx)) try expectPlugin(M);
+        idx += 1;
+    }
+    inline for (R.plugins) |M| {
+        if (sh.owns(idx)) try expectPlugin(M);
+        idx += 1;
+    }
+    if (sh.k == 0) try expectOneClaimant(&R.entries, &R.model_configs);
+}
+
+/// A split test registry's slice of conformance: every plugin (and template, when declared) in `R`, plus the
+/// fixture-pack claimant check when `R` supplies `claimant_entries` and `model_configs`.
+pub fn expectRegistrySlice(comptime R: type) !void {
+    const sh = shard.current();
+    var idx: usize = 0;
+    if (@hasDecl(R, "templates")) inline for (R.templates) |M| {
+        if (sh.owns(idx)) try expectPlugin(M);
+        idx += 1;
+    };
+    inline for (R.plugins) |M| {
+        if (sh.owns(idx)) try expectPlugin(M);
+        idx += 1;
+    }
+    if (@hasDecl(R, "claimant_entries") and sh.k == 0) try expectOneClaimant(&R.claimant_entries, &R.model_configs);
 }
 
 /// A plugin as the suite sees it: a built-in from its root (`subjectOf`) or an outside one from its dylib's manifest.

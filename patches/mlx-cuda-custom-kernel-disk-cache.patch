@@ -4,12 +4,11 @@ process. The module name hashes the generated source, and mlx-serve keys the cac
 its MLX build stamp, so a cached module never outlives its source or its headers.
 
 Retires when upstream caches custom kernels on disk. Not reported upstream yet.
-
 diff --git a/mlx/backend/cuda/custom_kernel.cpp b/mlx/backend/cuda/custom_kernel.cpp
-index c230656d8..35f725c25 100644
+index c7c56582c..df8c6cf9e 100644
 --- a/mlx/backend/cuda/custom_kernel.cpp
 +++ b/mlx/backend/cuda/custom_kernel.cpp
-@@ -319,7 +319,8 @@ void CustomKernel::eval_gpu(
+@@ -302,7 +302,8 @@ void CustomKernel::eval_gpu(
          return std::make_tuple(
              is_precompiled_, source_, std::vector{kernel_name});
        },

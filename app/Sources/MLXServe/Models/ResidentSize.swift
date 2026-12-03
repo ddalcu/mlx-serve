@@ -17,10 +17,13 @@ enum ResidentSize {
         return resident
     }
 
-    /// The bytes of every `.engram.embed.` tensor across the pack's `.safetensors` shards.
+    /// The bytes of every `.engram.embed.` tensor across the pack's `.safetensors` shards, at the
+    /// root and in its `engram/` folder.
     static func engramBytes(inDir dir: String) -> Int64 {
-        let files = (try? FileManager.default.contentsOfDirectory(atPath: dir))?.filter { $0.hasSuffix(".safetensors") } ?? []
-        return files.reduce(0) { $0 + engramBytes(inShard: (dir as NSString).appendingPathComponent($1)) }
+        [dir, (dir as NSString).appendingPathComponent("engram")].reduce(0) { sum, d in
+            let files = (try? FileManager.default.contentsOfDirectory(atPath: d))?.filter { $0.hasSuffix(".safetensors") } ?? []
+            return sum + files.reduce(0) { $0 + engramBytes(inShard: (d as NSString).appendingPathComponent($1)) }
+        }
     }
 
     static func engramBytes(inShard path: String) -> Int64 {

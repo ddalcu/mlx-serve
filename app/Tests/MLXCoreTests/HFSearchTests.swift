@@ -59,16 +59,8 @@ private struct TestHFModel: Identifiable, Codable {
     var estimatedSizeBytes: Int64 {
         HFModel.estimateWeightBytes(parameters: safetensors?.parameters, id: id) ?? 0
     }
-    var modelSize: String {
-        let name = modelName
-        let pattern = #"(?:^|[-_])[Ee]?(\d+(?:\.\d+)?[BbMm])(?![Ii])"#
-        guard let regex = try? NSRegularExpression(pattern: pattern),
-              let match = regex.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)),
-              let range = Range(match.range(at: 1), in: name) else {
-            return "\u{2014}"
-        }
-        return String(name[range]).uppercased()
-    }
+    // Delegates to the real parser so this replica can't drift from it.
+    var modelSize: String { HFModel.paramSizeLabel(forName: modelName) ?? "\u{2014}" }
     var lastModifiedDate: Date? {
         guard let lastModified else { return nil }
         let formatter = ISO8601DateFormatter()
@@ -238,6 +230,9 @@ final class HFModelTests: XCTestCase {
     func testModelSize_DoesNotMatchQuantBits() {
         // "8bit" should NOT be parsed as "8B"
         XCTAssertEqual(TestHFModel.make(id: "x/Qwen3-Coder-Next-8bit").modelSize, "\u{2014}")
+        // A bits-per-weight tag is not a parameter count.
+        XCTAssertEqual(TestHFModel.make(id: "x/DeepSeek-V4.1-Flash-1017-MLX-Serve-iQ-MLX-3.0bpw").modelSize, "\u{2014}")
+        XCTAssertEqual(TestHFModel.make(id: "x/DeepSeek-V4.1-Flash-1017-MLX-Serve-iQ-MLX-Pruned192-2.25bpw").modelSize, "\u{2014}")
         XCTAssertEqual(TestHFModel.make(id: "x/GLM-4.7-Flash-MLX-8bit").modelSize, "\u{2014}")
     }
 
@@ -362,6 +357,15 @@ private extension TestHFModel {
 
 final class HFFallbackSizeTests: XCTestCase {
     private typealias Entry = HFSearchService.TreeFileEntry
+
+    func testSafetensorsSum_leavesOutTheEngramTablesThatStayOnDisk() {
+        let files: [Entry] = [
+            .init(path: "model-00001-of-00002.safetensors", size: 2_000_000_000),
+            .init(path: "model-00002-of-00002.safetensors", size: 3_000_000_000),
+            .init(path: "engram/model-00003-of-00003.safetensors", size: 100_000_000_000),
+        ]
+        XCTAssertEqual(HFSearchService.parseFallbackSize(files: files), .safetensorsSum(5_000_000_000))
+    }
 
     func testSafetensorsSum_winsWhenPresent() {
         let files: [Entry] = [
@@ -516,6 +520,18 @@ final class HFFallbackFetchGateTests: XCTestCase {
 
     func testMlxRow_withParameters_isNotRefetched() {
         XCTAssertFalse(HFSearchService.needsFallbackFetch(mlxWithParams(id: "mlx-community/has-params")))
+    }
+
+    /// Packed weights are priced from the width in the id, a guess (Inkling 2 Mini 8-bit read 8.5 GB for
+    /// 19.7 GB of files): the row fetches its tree, and the tree's exact size replaces the guess.
+    func testQuantizedRow_isFetchedAndTheTreeSizeWins() {
+        let st = HFSafetensors(parameters: ["U32": 5_139_578_880, "BF16": 333_660_672, "U8": 1_401_421_824], total: nil)
+        var m = HFModel(id: "ddalcu/Inkling-2-Mini-MLX-8bit", downloads: 100, likes: 10, lastModified: nil,
+                        tags: ["mlx"], safetensors: st, pipelineTag: "text-generation")
+        XCTAssertTrue(HFSearchService.needsFallbackFetch(m))
+        m.fallbackSizeBytes = 19_720_000_000
+        XCTAssertEqual(m.estimatedSizeBytes, 19_720_000_000)
+        XCTAssertFalse(HFSearchService.needsFallbackFetch(m))
     }
 
     func testIncompatibleRow_isSkipped() {

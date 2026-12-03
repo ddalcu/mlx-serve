@@ -2914,6 +2914,19 @@ private struct CommonPerformanceSectionContent: View {
                 }
             }
         }
+        if let m = meta["prefillChunk"] {
+            SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.prefillChunk)) {
+                Picker("", selection: opts.prefillChunk) {
+                    Text(L10n.text("Automatic")).font(.app(.body)).tag(0)
+                    ForEach([1024, 2048, 4096, 8192, 16384, 32768], id: \.self) { n in
+                        Text(verbatim: "\(n)").font(.app(.body)).tag(n)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(minWidth: 140).font(.app(.body))
+            }
+        }
     }
 }
 

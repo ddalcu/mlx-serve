@@ -12,17 +12,26 @@ const std = @import("std");
 /// (`zig build test` is Debug and ran 6 crashed tests without it).
 pub const stb_write_flags: []const []const u8 = &.{ "-O2", "-fno-sanitize=undefined" };
 
-/// stb_image (JPEG/PNG decode) + stb_image_write (PNG encode), xatlas UV unwrapping + FQMS decimation (MIT, vendored)
-/// with C shims for the Hunyuan3D texture paint stage (lib/{xatlas,fqms}, src/sdk/mesh/uvwrap.zig): portable C/C++.
-pub fn addVendoredSources(b: *std.Build, mod: *std.Build.Module) void {
+/// stb_image (JPEG/PNG decode) + stb_image_write (PNG encode): portable C.
+pub fn addImageVendorSources(b: *std.Build, mod: *std.Build.Module) void {
     mod.addCSourceFile(.{ .file = b.path("lib/stb_image_impl.c"), .flags = &.{"-O2"} });
     mod.addCSourceFile(.{ .file = b.path("lib/stb_image_write_impl.c"), .flags = stb_write_flags });
     mod.addIncludePath(b.path("lib"));
+}
+
+/// xatlas UV unwrapping + FQMS decimation (MIT, vendored) with C shims for Hunyuan3D texture paint (`src/sdk/mesh/uvwrap.zig`).
+pub fn addMeshVendorSources(b: *std.Build, mod: *std.Build.Module) void {
     mod.addCSourceFile(.{ .file = b.path("lib/xatlas/xatlas.cpp"), .flags = &.{ "-std=c++17", "-O2", "-DNDEBUG" } });
     mod.addCSourceFile(.{ .file = b.path("lib/xatlas/xatlas_shim.cpp"), .flags = &.{ "-std=c++17", "-O2", "-DNDEBUG" } });
     mod.addIncludePath(b.path("lib/xatlas"));
     mod.addCSourceFile(.{ .file = b.path("lib/fqms/fqms_shim.cpp"), .flags = &.{ "-std=c++17", "-O2", "-DNDEBUG" } });
     mod.addIncludePath(b.path("lib/fqms"));
+}
+
+/// stb_image + stb_image_write + xatlas + FQMS.
+pub fn addVendoredSources(b: *std.Build, mod: *std.Build.Module) void {
+    addImageVendorSources(b, mod);
+    addMeshVendorSources(b, mod);
 }
 
 /// The embedded files the engine imports by name on every platform: MLX's steel NAX tile headers, the opencode2
@@ -41,32 +50,21 @@ pub const Embedded = struct {
     }
 };
 
-/// Translates a single C header into an importable module (`@import("name")`
-/// at the call site) via `addTranslateC`, replacing an inline `@cImport` —
-/// removed as a language builtin in 0.17.0-dev.
-pub fn addCHeaderModule(
-    b: *std.Build,
-    header_path: std.Build.LazyPath,
-    include_dir: std.Build.LazyPath,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-    ios_sdk: []const u8,
-) *std.Build.Module {
-    const translate = b.addTranslateC(.{
-        .root_source_file = header_path,
-        .target = target,
-        .optimize = optimize,
-    });
-    translate.addIncludePath(include_dir);
-    // iOS cross-compile: addTranslateC (0.17's @cImport replacement) does NOT
-    // inherit the parent module's SDK include search the way inline @cImport
-    // used to, so a header that pulls in <stdio.h>/<inttypes.h> can't find the
-    // Apple libc and translation fails. Wire the SDK's system include here.
-    // Host builds pass "" (their toolchain resolves the system headers).
-    if (ios_sdk.len > 0)
-        translate.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{ios_sdk}) });
-    return translate.createModule();
-}
+/// Static C extern modules (`@import("jinja_c")`, `@import("stb")`, `@import("webp")`),
+/// avoiding `addTranslateC` invocations on every graph.
+pub const CModules = struct {
+    jinja_c: *std.Build.Module,
+    stb: *std.Build.Module,
+    webp: *std.Build.Module,
+
+    pub fn init(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) CModules {
+        return .{
+            .jinja_c = b.createModule(.{ .root_source_file = b.path("src/ffi/jinja_c.zig"), .target = target, .optimize = optimize }),
+            .stb = b.createModule(.{ .root_source_file = b.path("src/ffi/stb.zig"), .target = target, .optimize = optimize }),
+            .webp = b.createModule(.{ .root_source_file = b.path("src/ffi/webp.zig"), .target = target, .optimize = optimize }),
+        };
+    }
+};
 
 pub fn addDs4Sources(b: *std.Build, module: *std.Build.Module) void {
     // Match ds4's Makefile flags (lib/ds4/Makefile lines 10–11). We drop
@@ -140,6 +138,17 @@ pub fn addAneSources(b: *std.Build, module: *std.Build.Module) void {
     module.addCSourceFile(.{ .file = b.path("lib/ane/ane_bridge.m"), .flags = objc_flags });
     module.addCSourceFile(.{ .file = b.path("lib/ane/ane_mlp.m"), .flags = objc_flags });
     module.addIncludePath(b.path("lib/ane"));
+}
+
+/// Dynamic ibverbs shim for macOS Thunderbolt 5 RDMA KV-cache transfer (`lib/rdma_shim`).
+/// Uses `dlopen("librdma.dylib")` at runtime so builds have zero link-time dependency on
+/// Thunderbolt RDMA and degrade cleanly on hosts without it.
+pub fn addRdmaShimSources(b: *std.Build, module: *std.Build.Module) void {
+    module.addCSourceFile(.{
+        .file = b.path("lib/rdma_shim/rdma_shim.c"),
+        .flags = &.{ "-O2", "-std=c11", "-Wall", "-Wextra" },
+    });
+    module.addIncludePath(b.path("lib/rdma_shim"));
 }
 
 pub fn addLlamaLib(b: *std.Build, module: *std.Build.Module) void {

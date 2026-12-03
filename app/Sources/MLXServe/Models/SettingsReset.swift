@@ -100,6 +100,7 @@ enum SettingsReset {
         case .performance:
             return [
                 f("tokenizeCacheEntries") { $0.tokenizeCacheEntries = $1.tokenizeCacheEntries },
+                f("prefillChunk") { $0.prefillChunk = $1.prefillChunk },
                 f("maxConcurrent") { $0.maxConcurrent = $1.maxConcurrent },
                 f("decodeAttnQuantChoice") { $0.decodeAttnQuantChoice = $1.decodeAttnQuantChoice },
                 f("enablePrefixCacheDisk") { $0.enablePrefixCacheDisk = $1.enablePrefixCacheDisk },

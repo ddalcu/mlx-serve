@@ -22,7 +22,11 @@ pub fn unsupportedReason(f: *const gguf.File, buf: []u8) ?[]const u8 {
         const mapped = arch.mapTensor(&name_buf, e.key_ptr.*) orelse return std.fmt.bufPrint(buf, "tensor {s}", .{e.key_ptr.*}) catch "tensor";
         // A tensor the arch skips is never loaded, whatever its type (DeepSeek-V4.1's I32/I64 hash tables), unless
         // the model reads it in place.
-        const served = if (mapped.name.len > 0) arch.serves(mapped.name, e.value_ptr.ty) else arch.readsInPlace(e.key_ptr.*, e.value_ptr.ty);
+        const t = e.value_ptr;
+        const served = if (mapped.name.len > 0)
+            arch.serves(mapped.name, t.ty) and (t.ty != .nvfp4 or @import("arch.zig").nvfp4Loads(mapped, t.n_dims))
+        else
+            arch.readsInPlace(e.key_ptr.*, t.ty);
         if (!served) return std.fmt.bufPrint(buf, "tensor type of {s}", .{e.key_ptr.*}) catch "tensor type";
     }
     return null;
@@ -68,8 +72,8 @@ const TokenizerKind = struct {
         const arch_name = arch_or_null orelse return null;
         if (std.mem.eql(u8, model, "llama") and std.mem.eql(u8, arch_name, "gemma3")) return .{ .head = gemma_head, .model_fields = gemma_model_fields, .also_special = "<eos>", .spm = true };
         const pre = pre_or_null orelse return null;
-        // Llama 4's split (Muse-Glimmer) is the same regex as GPT-4o's.
-        if (std.mem.eql(u8, model, "gpt2") and (std.mem.eql(u8, pre, "gpt-4o") or std.mem.eql(u8, pre, "llama4"))) return .{
+        // Llama 4's split (Muse-Glimmer) and Inkling 2's are the same regex as GPT-4o's.
+        if (std.mem.eql(u8, model, "gpt2") and (std.mem.eql(u8, pre, "gpt-4o") or std.mem.eql(u8, pre, "llama4") or std.mem.eql(u8, pre, "inkling2"))) return .{
             .head =
             \\"pre_tokenizer":{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}]},
             \\"decoder":{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true},
@@ -293,11 +297,14 @@ fn appendDerivedMerges(allocator: std.mem.Allocator, out: *std.ArrayList(u8), to
     }
 }
 
-test "Llama 4's pre-tokenizer reads as GPT-4o's, Flint's keeps its own digit and CJK splits" {
+test "Llama 4's and Inkling 2's pre-tokenizers read as GPT-4o's, Flint's keeps its own digit and CJK splits" {
     const a = std.testing.allocator;
     const muse = TokenizerKind.ofNames("gpt2", "muse-glimmer", "llama4").?;
     try std.testing.expectEqualStrings(TokenizerKind.ofNames("gpt2", "qwen3", "gpt-4o").?.head, muse.head);
     try std.testing.expectEqualStrings("\"ignore_merges\":true,", muse.model_fields);
+    const inkling = TokenizerKind.ofNames("gpt2", "inkling2_loop", "inkling2").?;
+    try std.testing.expectEqualStrings(muse.head, inkling.head);
+    try std.testing.expectEqualStrings(muse.model_fields, inkling.model_fields);
 
     const flint = TokenizerKind.ofNames("gpt2", "flint", "flint").?;
     try std.testing.expectEqualStrings("", flint.model_fields);

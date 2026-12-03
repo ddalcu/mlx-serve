@@ -1088,12 +1088,26 @@ pub fn parseChatEntries(allocator: std.mem.Allocator, body: []const u8) !Models 
 
         try list.append(a, .{
             .id = try a.dupe(u8, id_val.string),
-            .budget = budgetForContext(ctx),
+            // A row with no number yet (its context is decided when it loads) declares none: nothing is baked for it.
+            .budget = if (ctx > 0) budgetForContext(ctx) else .{ .context = 0, .output = 0 },
             .vision = vision,
             .loaded = loaded,
         });
     }
     return .{ .arena = arena, .entries = try list.toOwnedSlice(a) };
+}
+
+/// The rows an agent's config lists: those whose context the server has decided.
+pub fn bakeable(a: std.mem.Allocator, entries: []const Entry) ![]Entry {
+    var out = std.ArrayList(Entry).empty;
+    for (entries) |e| if (e.budget.context > 0) try out.append(a, e);
+    return out.toOwnedSlice(a);
+}
+
+/// Why a launch on `chosen` stops before writing anything; null when it may go on.
+pub fn noNumberRefusal(buf: []u8, chosen: Entry) ?[]const u8 {
+    if (chosen.budget.context > 0) return null;
+    return std.fmt.bufPrint(buf, "the context of {s} is decided when it loads, and it is not loaded: load it first (the app, or POST /v1/load-model), then launch again. Nothing was written.", .{chosen.id}) catch "the model's context is decided when it loads: load it first, then launch again";
 }
 
 // ── Config writes ───────────────────────────────────────────────────────
@@ -1460,6 +1474,13 @@ pub fn cmdLaunch(allocator: std.mem.Allocator, io: std.Io, args: []const []const
         for (models.entries) |e| log.err("  {s}\n", .{e.id});
         std.process.exit(1);
     };
+    var refusal_buf: [320]u8 = undefined;
+    if (noNumberRefusal(&refusal_buf, chosen)) |why| {
+        log.err("{s}\n", .{why});
+        std.process.exit(1);
+    }
+    const baked = try bakeable(allocator, models.entries);
+    defer allocator.free(baked);
 
     // Detect the OpenCode generation before anything is written: the v2
     // profile ships different config files (cli.json + monitor plugin), so
@@ -1533,12 +1554,12 @@ pub fn cmdLaunch(allocator: std.mem.Allocator, io: std.Io, args: []const []const
         }
     }
 
-    writeConfigs(allocator, io, oc_kind, base_url, key, chosen.id, chosen.budget, models.entries) catch |err| {
+    writeConfigs(allocator, io, oc_kind, base_url, key, chosen.id, chosen.budget, baked) catch |err| {
         log.err("could not write the {s} config: {s}\n", .{ @tagName(oc_kind), @errorName(err) });
         std.process.exit(1);
     };
 
-    const script = try launchScript(allocator, oc_kind, base_url, key, chosen.id, chosen.budget, models.entries, oc_bin, parsed.extras);
+    const script = try launchScript(allocator, oc_kind, base_url, key, chosen.id, chosen.budget, baked, oc_bin, parsed.extras);
     defer allocator.free(script);
 
     if (oc_kind == .opencode2) {
@@ -1581,6 +1602,25 @@ pub fn cmdLaunch(allocator: std.mem.Allocator, io: std.Io, args: []const []const
 // ── Tests ───────────────────────────────────────────────────────────────
 
 const t = std.testing;
+
+test "a row with no context yet bakes nothing: never the 32768 fallback, and a launch on it stops by name" {
+    const body =
+        \\{"data":[{"id":"bank","loaded":false,"context_length":null,"max_model_len":null,"capabilities":["chat"],"meta":{"context_length":null,"context_state":"at_load"}},
+        \\{"id":"m2","loaded":true,"context_length":131072,"capabilities":["chat"],"meta":{"context_length":131072}}]}
+    ;
+    var models = try parseChatEntries(t.allocator, body);
+    defer models.deinit();
+    try t.expectEqual(@as(u64, 0), models.entries[0].budget.context);
+    var buf: [320]u8 = undefined;
+    try t.expect(noNumberRefusal(&buf, models.entries[0]) != null);
+    try t.expect(noNumberRefusal(&buf, models.entries[1]) == null);
+    const baked = try bakeable(t.allocator, models.entries);
+    defer t.allocator.free(baked);
+    try t.expectEqual(@as(usize, 1), baked.len);
+    const pi = try piModelsJson(t.allocator, "http://x:1", "", models.entries);
+    defer t.allocator.free(pi);
+    try t.expect(std.mem.indexOf(u8, pi, "32768") == null);
+}
 
 test "omp models.yml: static per-model entries, no discovery, thinking level as reasoning_effort" {
     const entries = [_]Entry{
