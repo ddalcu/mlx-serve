@@ -76,6 +76,8 @@ pub const Draft = struct {
     /// `mtp_config.local_layer_ids` as a mask: the sliding layers; the others attend every committed position. Null =
     /// the config names none.
     local: ?u32 = null,
+    /// The weights ride in the pack's own, under `mtp.` (a GGUF set's DSpark file), not in `draft_file`.
+    in_pack: bool = false,
 
     /// Whether drafter layer `i` attends every committed position (not only the newest `window - 1`).
     pub fn full(d: *const Draft, i: usize) bool {
@@ -272,6 +274,7 @@ fn readDraft(o: std.json.ObjectMap, c: *const Config) ?Draft {
         .rank = int(field(o, "markov_rank")) orelse return null,
         .tap_count = 0,
     };
+    if (field(o, "weights_in_pack")) |v| d.in_pack = v == .bool and v.bool;
     if (field(o, "rms_norm_eps")) |v| d.eps = @floatCast(float(v) orelse return null);
     if (field(o, "rope_theta")) |v| d.theta = @floatCast(float(v) orelse return null);
     const ids = field(o, "target_layer_ids") orelse return null;
@@ -548,13 +551,13 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     };
 
     // A batched tick reads each slot's own cache (`attendSlots`): no slot pads KV to its neighbours'.
-    var p: abi.Parsed = .{ .caps = .{ .moe = true, .images = c.vision != null, .batches_decode = fusedOn(), .batch_pads_kv = false, .prompt_last_row = true } };
+    var p: abi.Parsed = .{ .caps = .{ .moe = true, .images = c.vision != null, .batches_decode = fusedOn(), .batch_pads_kv = false, .prompt_last_row = true, .lora = true } };
     // A DFlash2 draft in `drafter/` serves in place of the bundled head, when the port runs it.
     if (!stub and dir.exists(dir.ctx, abi.Str.of(dflash2_dir ++ "/model.safetensors"))) c.dflash2 = readDflash2File(dir, c.hidden_size, c.visits());
     if (c.dflash2) |d| {
         p.spec.native_stages = d.layers;
         p.spec.native_block = d.block;
-    } else if (c.draft) |d| if (!stub and dir.exists(dir.ctx, abi.Str.of(draft_file))) {
+    } else if (c.draft) |d| if (!stub and (d.in_pack or dir.exists(dir.ctx, abi.Str.of(draft_file)))) {
         p.spec.native_stages = d.layers;
         p.spec.native_block = d.block;
     };

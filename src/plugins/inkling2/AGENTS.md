@@ -6,6 +6,8 @@
 `mtp_config`; `layers.zig` is one layer visit as an op chain (the reference: a CPU stream, any dtype the kernels
 decline); `kernels.zig` the same visit as a few kernels around the matmuls; `plugin.zig` the loop over visits, the
 load, the draft round and the fixture; `vision.zig` + `media.zig` the image tower; `draft.zig` the bundled drafter.
+A GGUF (`--mlx-gguf`, llama.cpp's `inkling2_loop`) loads in mlx-lm's layout through `sdk/quant/gguf/arch/inkling2.zig`;
+a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own under `mtp.` (`mtp_config.weights_in_pack`).
 
 ## The model
 
@@ -33,6 +35,10 @@ load, the draft round and the fixture; `vision.zig` + `media.zig` the image towe
   geometry other than the global one.
 
 ## Rules
+
+- **A GGUF's projections never join** (`joinQuant`, `joinQuant6`): its block type is per tensor (Unsloth's k and v
+  differ), so equal bits/mode say nothing; the shared `loader.join` joins only equal row widths. Every GGUF bank
+  carries a per-expert multiplier on its output (`expert_scale`). Guard: `a --mlx-gguf pack serves the rows ...`.
 
 - **A one-row visit is bound by the dependent launches on its critical path (5-7 us each, any size) and its bytes,
   not by its node count.** Independent launches overlap. A kernel that recomputes to save a launch loses unless the
@@ -156,6 +162,16 @@ load, the draft round and the fixture; `vision.zig` + `media.zig` the image towe
   the parts alone): the tensor unit's quantized matmul takes no other output width, and a verify's rows fell to a slow lane.
 - **The q, k and v gates' down projections are a matmul a gate from 16 rows** (`gateDowns`): MLX's batched matmul leaves
   its few-row kernel there for one several times slower.
+- **A launch adapter folds on the DENSE path only** (`loadLayer` fold): `W' = W + scale·(B@A)` before the joins are built,
+  so decode costs nothing; a quantized target cannot fold (nothing adds into a packed weight) and refuses with
+  `Inkling2LoraQuantizedTarget` — it must come through `--lora-module`.
+- **The fold lands in the weight's own frame**: inkling2 keeps a dense projection as released `[out, in]` (its
+  joined GEMM reads that) while `qmatmulBits`'s dense arm wants `[in, out]`, so `foldDense` takes a `WeightFrame`
+  and refuses a weight that does not match it — a guessed frame transposes, and only square projections survive it.
+- **A runtime adapter's delta applies AFTER the joined projection, on the part slice** (`VisitLora.apply`): the joins'
+  columns are disjoint, so per-slot `y + scale·(x@A)@B` on `part()` equals a merged B — no padded arrays, kernel path included.
+- **No adapter launch drafts** (`drafts_on` conjunct): the head and the adapted trunk drift apart, and a half-agreeing
+  block wastes more rounds than it saves.
 
 ## Packs and proof
 

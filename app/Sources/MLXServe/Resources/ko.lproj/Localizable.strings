@@ -2091,6 +2091,7 @@
 "Median per context length. Samples is the number of sessions behind each result." = "컨텍스트 길이별 중앙값입니다. 샘플 수는 각 결과의 근거가 된 세션 수입니다.";
 "MTP draft tokens" = "MTP 드래프트 토큰 수";
 "Prefill batch size" = "프리필 배치 크기";
+"Prefill chunk" = "프리필 청크";
 "Default (512)" = "기본값(512)";
 "Fixed at %lld steps — this model runs its own %lld-step schedule." = "%lld단계로 고정 — 이 모델은 자체 %lld단계 스케줄로 실행됩니다.";
 "Qwen-Image 2.1 distilled to 8 steps — the same strong prompt understanding and in-image text, in English and Chinese, in 8 steps instead of 40. Qwen Research License (non-commercial)." = "8단계로 증류한 Qwen-Image 2.1입니다. 같은 뛰어난 프롬프트 이해력과 이미지 속 텍스트(영어·중국어)를 40단계가 아닌 8단계로 제공합니다. Qwen Research License(비상업적 용도).";
@@ -2205,6 +2206,7 @@
 "How many requests llama.cpp answers at once, each with its own memory." = "llama.cpp가 동시에 답하는 요청 수이며, 요청마다 메모리를 따로 씁니다.";
 "How many tokens to guess ahead for GGUF models with an MTP head; 0 turns it off." = "MTP 헤드가 있는 GGUF 모델에서 미리 추측할 토큰 수이며, 0이면 끕니다.";
 "How much of a prompt llama.cpp reads at a time; larger is faster but uses more memory." = "llama.cpp가 프롬프트를 한 번에 읽는 양으로, 클수록 빠르지만 메모리를 더 씁니다.";
+"How many prompt tokens MLX and ds4 read at a time. Larger can be faster on long prompts but leaves the prompt cache a little less memory; smaller can avoid a GPU timeout on very long prompts." = "MLX와 ds4가 프롬프트 토큰을 한 번에 읽는 수입니다. 클수록 긴 프롬프트에서 빠를 수 있지만 프롬프트 캐시의 메모리가 조금 줄고, 작을수록 아주 긴 프롬프트에서 GPU 시간 초과를 막을 수 있습니다.";
 "Read a DeepSeek-V4 GGUF from disk so it runs, a bit slower, on Macs with less memory. MLX packs always load fully into memory." = "DeepSeek-V4 GGUF를 디스크에서 읽어 메모리가 적은 Mac에서도 조금 느리게 실행합니다. MLX 패키지는 항상 전부 메모리에 로드됩니다.";
 "Remember recent prompts so repeats start faster; 0 turns it off." = "최근 프롬프트를 기억해 반복될 때 더 빨리 시작하며, 0이면 끕니다.";
 "What's new in each version." = "각 버전의 새로운 점입니다.";

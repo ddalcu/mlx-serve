@@ -934,6 +934,7 @@ test "gatherQsa256 NAX: precise sparse attention and stock fallback" {
 }
 
 test "gatherQsa256: a last-axis slice with an unaligned base declines and reads the same shape as the fallback" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     // The stock `msv_attn_qsa256` kernel stages K/V in `uint4` loads. A
     // `[3,259)` slice of a padded `[1,2,101,264]` cache has a 16-byte row
     // stride (264) but a 6-byte base, so the loads read wrong values. The
@@ -1080,7 +1081,7 @@ test "gatherQsa256 NAX: top-512 selection and partial causal tail vs f32 gather-
 }
 
 test "gatherQsa256 NAX: probe failure latches stock gather bit-identical to the stock arm" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
     transformer.qsa_gather_override = true;
@@ -1203,7 +1204,7 @@ test "gatherQsa256 NAX: latch is consulted before NAX kernel construction" {
     try std.testing.expect(qsaNaxProbeFailed());
     try std.testing.expect(!qsaNaxEnabled());
     const builds = qsaNaxKernelBuilds();
-    if (mlx.noGpuBackend()) return;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return;
     const s = mlx.gpuStream();
     transformer.qsa_gather_override = true;
     defer transformer.qsa_gather_override = null;
@@ -1287,6 +1288,7 @@ test "gatherQsa256: stock then NAX each fire one engaged line" {
 }
 
 test "gatherQsa256: block-gathered QSA parity vs composed 'array' SDPA over the expanded mask (gqa 12, sentinel rows, 16/32 key tiles)" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     transformer.qsa_gather_override = true;
     defer transformer.qsa_gather_override = null;

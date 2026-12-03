@@ -322,7 +322,7 @@ test "verify route packing preserves stable order and row indices" {
 }
 
 test "prefill route packing equals the stable argsort, its inverse and the row indices" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x50A7);
     for ([_]c_int{ 33, 1000, 8192 }) |tokens| for (0..3) |pattern| {

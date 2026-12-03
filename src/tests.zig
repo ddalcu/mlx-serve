@@ -128,6 +128,7 @@ test {
     _ = @import("version.zig");
     _ = @import("mlx/ops.zig");
     _ = @import("mlx/kernels.zig");
+    _ = @import("mlx/pool.zig");
     _ = @import("sdk/bases/bases.zig");
     _ = @import("engines/mlx/plugin/proof.zig");
     _ = @import("engines/mlx/plugin/audit.zig");
@@ -159,6 +160,7 @@ test {
     _ = @import("host/engines/prompt.zig");
     _ = @import("engines/mlx/runtime/engine_load.zig");
     _ = @import("host/chat/format_corpus_test.zig");
+    _ = @import("host/chat/jinja_conformance_test.zig");
     _ = @import("host/chat/tool_traffic_replay_test.zig");
     _ = @import("engines/mlx/spec/mtp_replay_test.zig");
     _ = @import("engines/mlx/spec/mtp_lookup.zig");
@@ -288,6 +290,8 @@ test {
     _ = @import("engines/mlx/cache/ssd/writer.zig");
     _ = @import("host/registry/discovery.zig");
     _ = @import("host/registry/stub_cache.zig");
+    _ = @import("host/registry/served_context.zig");
+    _ = @import("host/registry/served_stub.zig");
     _ = @import("host/registry/pack_dir.zig");
     _ = @import("sdk/quant/gguf/engine_pick.zig");
     _ = @import("host/registry/registry.zig");
@@ -302,6 +306,7 @@ test {
     }
     _ = @import("sdk/media/wav.zig");
     _ = @import("sdk/media/bill.zig");
+    _ = @import("sdk/media/pool.zig");
     _ = @import("sdk/media/video_out.zig");
     _ = @import("sdk/media/image_pixels.zig");
     _ = @import("sdk/media/config_fields.zig");

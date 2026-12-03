@@ -492,6 +492,8 @@ fn refusal(comptime name: []const u8, e: ParseError) abi.Verdict {
 /// request decodes at a time (the bank's decode lane takes a few rows a call), and no vision tower is read.
 pub fn bankFacts(p: *abi.Parsed) void {
     p.caps.streamed_weights = true;
+    // The bank bills its rows to the host's context (`LoadCtx.stream_grow_*`): no limit of its own to report.
+    p.caps.served_context = true;
     p.caps.batches_decode = false;
     p.caps.images = false;
 }

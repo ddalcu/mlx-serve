@@ -514,6 +514,9 @@ pub fn handleConnection(
     defer if (text_gen) {
         _ = request_options.text_gen_live.fetchSub(1, .monotonic);
     };
+    // The request's adapter, off the RAW client string (the resolution below maps an alias to its base
+    // entry): every submit surface reads it off the conn.
+    stream.adapter_id = request_model.adapterIdFor(registry, requested_model_id, path);
     switch (resolveRequestModelId(registry, &request_model.g_model_aliases, requested_model_id, path)) {
         .id => |id| requested_model_id = id,
         .unknown_path => {
@@ -602,12 +605,6 @@ pub fn handleConnection(
     // A status read must not look like use — see `isStatusRoute`.
     const status_read = isStatusRoute(method, path);
     defer if (status_read) scheduler.releaseStatus(lm) else scheduler.release(lm);
-
-    // A model loaded on demand freezes its own auto-context here, for the same
-    // reason the `--model` primary does at startup: the number we advertise is
-    // what clients budget against, and each model has its own dims. Idempotent,
-    // and a no-op under `--ctx-size`.
-    if (lm.config) |c| _ = admission.pinAutoContext(c, false);
 
     // ── Phase C: handlers take `lm` directly and extract their own
     //    locals. handleConnection only needs one decision for every

@@ -338,10 +338,15 @@ fn quantizedPack(a: std.mem.Allocator, tensors: []const fixture.Tensor) ![]u8 {
 
 /// The whole prompt's rows from the fixture with `weights` (safetensors bytes) in place of its own.
 fn wholeRows(a: std.mem.Allocator, gpu: bool, weights: []const u8) ![]f32 {
+    return wholeRowsAs(a, gpu, plugin.config.fixture_config, weights);
+}
+
+fn wholeRowsAs(a: std.mem.Allocator, gpu: bool, cfg: []const u8, weights: []const u8) ![]f32 {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     var fx = try plugin.conformanceFixture(arena.allocator());
     const files = try arena.allocator().dupe(fixture.File, fx.files);
+    files[0].bytes = cfg;
     files[1].bytes = weights;
     fx.files = files;
     var pack = try conformance.Loaded.openWith(testing.io, arena.allocator(), plugin.plugin.name, &plugin.table, fx, .{ .gpu = gpu });
@@ -371,6 +376,124 @@ test "inkling2 proof: oMLX's oQ layout serves the mlx-lm layout's rows, bit for 
         defer a.free(got);
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got));
     };
+}
+
+/// The fixture as `--mlx-gguf` loads a GGUF (`sdk/quant/gguf/arch/inkling2.zig`), and the same weights dense: k as
+/// Q4_0 blocks and v as Q8_0 (row widths that cannot share a buffer), the other attention projections and both banks
+/// as Q8_0 (the expert width widened to `gguf_mi`, a whole block), a per-expert multiplier on each bank's output,
+/// folded into the dense pack's rows.
+fn ggufPacks(a: std.mem.Allocator, tensors: []const fixture.Tensor) !struct { gguf: []u8, dense: []u8 } {
+    const quants = @import("../../sdk/quant/gguf/quants.zig");
+    const gk = @import("../../sdk/quant/gguf/kernels.zig");
+    var g = Tensors.init(a, 0);
+    var d = Tensors.init(a, 0);
+    var prng = std.Random.DefaultPrng.init(0x1a2b);
+    const rng = prng.random();
+    for (tensors) |t0| {
+        var x = t0;
+        const n = x.name;
+        const bank = std.mem.indexOf(u8, n, "mlp.experts.") != null;
+        if (bank) {
+            const up = std.mem.endsWith(u8, n, "gate_up_proj.weight");
+            const sh = try a.dupe(u64, x.shape);
+            if (up) sh[1] = 2 * gguf_mi else sh[2] = gguf_mi;
+            const data = try a.alloc(f32, @intCast(sh[0] * sh[1] * sh[2]));
+            for (data) |*v| v.* = 0.1 * rng.floatNorm(f32);
+            x = .{ .name = n, .shape = sh, .data = data };
+        }
+        const ty: ?quants.GgmlType = if (std.mem.endsWith(u8, n, "self_attn.k_proj.weight"))
+            .q4_0
+        else if (std.mem.endsWith(u8, n, "_proj.weight") and std.mem.indexOf(u8, n, "self_attn.") != null and std.mem.indexOf(u8, n, "sconv") == null or bank)
+            .q8_0
+        else
+            null;
+        const experts: usize = if (bank) @intCast(x.shape[0]) else 1;
+        const mult = try a.alloc(f32, experts);
+        for (mult) |*m| m.* = 0.5 + rng.float(f32);
+        const per = x.data.len / experts;
+        const dense = try a.dupe(f32, x.data);
+        if (ty) |t| {
+            const in: usize = @intCast(x.shape[x.shape.len - 1]);
+            const rows = x.data.len / in;
+            const raw = try a.alloc(u8, rows * in / t.blockElems() * t.blockBytes());
+            rng.bytes(raw);
+            var b: usize = 0;
+            while (b < raw.len) : (b += t.blockBytes()) std.mem.writeInt(u16, raw[b..][0..2], @bitCast(@as(f16, @floatCast(0.002 + 0.01 * rng.float(f32)))), .little);
+            try quants.dequantize(t, raw, dense);
+            const rb = gk.rowBytes(t, in);
+            const rows_packed = try a.alloc(u8, rows * rb);
+            if (gk.isSplit(t, in)) gk.packRows(t, in, rows_packed, raw) else @memcpy(rows_packed, raw);
+            const base = n[0 .. n.len - ".weight".len];
+            var sh = try a.dupe(u64, x.shape);
+            sh[sh.len - 1] = rb;
+            try g.put("{s}.weight", .{base}, .U8, sh, rows_packed);
+            const sentinel = try a.alloc(u8, @backingInt(t) + 1);
+            @memset(sentinel, 0);
+            try g.put("{s}.scales", .{base}, .BOOL, &.{sentinel.len}, sentinel);
+        } else try g.values("{s}", .{n}, x.shape, .F32, x.data);
+        if (bank) {
+            const base = n[0 .. n.len - ".weight".len];
+            try g.values("{s}.expert_scale", .{base}, &.{experts}, .F32, mult);
+            for (0..experts) |e| for (dense[e * per ..][0..per]) |*v| {
+                v.* *= mult[e];
+            };
+        }
+        try d.values("{s}", .{n}, x.shape, .F32, dense);
+    }
+    return .{ .gguf = try g.bytes(), .dense = try d.bytes() };
+}
+
+const gguf_mi = 32;
+
+// Bar: a GGUF pack (mixed ggml block types, per-expert multipliers on its banks) serves its dequantized weights' rows:
+// the greedy token of each of its first 16 rows, and logits within 3% of the peak.
+test "inkling2 proof: a --mlx-gguf pack serves the rows of its dequantized weights" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const packs = try ggufPacks(ar, try plugin.fixtureTensors(ar));
+    const dense_cfg = try std.mem.replaceOwned(u8, ar, plugin.config.fixture_config, "\"intermediate_size\":24", std.fmt.comptimePrint("\"intermediate_size\":{d}", .{gguf_mi}));
+    const cfg = try std.mem.replaceOwned(u8, ar, dense_cfg, "\"eos_token_id\":2,", "\"eos_token_id\":2,\"quantization\":{\"group_size\":32,\"bits\":4,\"mode\":\"gguf\"},");
+    const want = try wholeRowsAs(a, true, dense_cfg, packs.dense);
+    defer a.free(want);
+    const got = try wholeRowsAs(a, true, cfg, packs.gguf);
+    defer a.free(got);
+    const V = want.len / prompt.len;
+    var peak: f32 = 0;
+    for (want) |x| peak = @max(peak, @abs(x));
+    // GGUF matmuls round the activations to 8 bits (as llama.cpp's do), so past the first 16 rows a near-tie of the
+    // random router flips an expert and the rows part.
+    for (0..16) |r| {
+        const w = want[r * V ..][0..V];
+        const o = got[r * V ..][0..V];
+        try testing.expectEqual(argmaxOf(w), argmaxOf(o));
+        for (w, o) |x, y| try testing.expect(@abs(x - y) <= 0.03 * peak);
+    }
+}
+
+// Bar: the `mtp_config` a GGUF set writes for its DSpark file (sdk/quant/gguf/arch/inkling2.zig) parses as this
+// plugin's bundled drafter, its stages declared with no `mtp.safetensors` beside it.
+test "inkling2 proof: a GGUF set's DSpark mtp_config parses as the bundled drafter, its weights in the pack" {
+    const ink = @import("../../sdk/quant/gguf/arch/inkling2.zig");
+    const a = testing.allocator;
+    const ds: ink.Dspark = .{ .hidden = 64, .layers = 3, .heads = 4, .kv_heads = 2, .head_dim = 16, .ffn = 128, .eps = 1e-6, .theta = 1e6, .window = 6, .sliding = 0b101, .block = 8, .rank = 8, .taps = .{ 2, 5, 10, 16, 0, 0, 0, 0 }, .tap_count = 4 };
+    var json: std.ArrayList(u8) = .empty;
+    defer json.deinit(a);
+    try json.appendSlice(a, "{\"model_type\":\"inkling2_loop\",\"eos_token_id\":2,");
+    try ds.mtpConfig(a, &json);
+    try json.appendSlice(a, plugin.config.fixture_text ++ "}");
+    const files = [_]fixture.File{.{ .name = "config.json", .bytes = json.items }};
+    const mem: fixture.MemDir = .{ .files = &files };
+    const dir = mem.packDir();
+    var p: abi.Parsed = .{};
+    try testing.expect(plugin.table.parse(&dir, abi.Str.of(json.items), .{}, null, false, &p).isOk());
+    defer plugin.table.free_parsed(&p);
+    try testing.expectEqual(@as(u32, 3), p.spec.native_stages);
+    try testing.expectEqual(@as(u32, 8), p.spec.native_block);
+    const d = plugin.config.of(&p).draft.?;
+    try testing.expect(d.in_pack and d.window == 6 and d.rank == 8 and d.local.? == 0b101 and d.tap_count == 4 and d.taps[3] == 16);
 }
 
 /// The release parsed and loaded through the plugin table (its defaults), for the tests that run it.
@@ -1623,6 +1746,12 @@ const affine_formats = blk: {
     for (affine_bits, 0..) |bits, i| all[i] = .{ .mode = .affine, .bits = bits, .group = 32 };
     break :blk all;
 };
+/// Each width at one scale group as wide as the fixture's stream.
+const affine_formats_g64 = blk: {
+    var all: [affine_bits.len]ExpertFormat = undefined;
+    for (affine_bits, 0..) |bits, i| all[i] = .{ .mode = .affine, .bits = bits, .group = 64 };
+    break :blk all;
+};
 
 // Bar: the tail's launches against `layers.tail` from the router's own picks, with the new conv state (the old rows
 // behind the rows' k, v and output projections and the MLP's output): on the fixture's dense bank and on each packed
@@ -1679,6 +1808,74 @@ test "inkling2 kernels: the expert tail kernels serve the stream and the conv st
         const fed = try g.concat(&.{ try g.sliceAxis(st, 2, 0, 2 * kv_dim + hidden), try g.astype(try g.concat(&.{ kp, vp, op }, 2), .float32) }, 1);
         const left = try g.sliceAxis(fed, 1, rows, rows + taps - 1);
         try expectClose(got.state, try g.concat(&.{ left, want.mlp_state }, 2), tol, "conv state");
+    };
+}
+
+// Bar: one row's bank launches (`ups`, `downs`) and output projection serve the same bytes at the row widths and the
+// 3-bit word path a GPU before Apple9 takes (generation pinned to an M1's) as at Apple9+'s one row, bit for bit: every
+// packed and affine bank layout, f32 and bf16 rows, with and without per-expert scales, every attention width.
+test "inkling2 kernels: the bank and output projection launches serve the same bytes at every row width" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    var s = try Stage.init(a);
+    defer s.deinit();
+    const saved = device.device_gen_override;
+    defer device.device_gen_override = saved;
+    const wide: device.DeviceGen = .{ .gen = 13, .phone = false };
+    const one: device.DeviceGen = .{ .gen = 17, .phone = false };
+    var body = s.body.*;
+    const hidden: c_int = @intCast(body.cfg.hidden_size);
+    const experts: c_int = @intCast(body.cfg.num_experts);
+    const kv_dim: c_int = @intCast(body.cfg.kvDim());
+    const taps: c_int = @intCast(body.cfg.sconv_kernel);
+    var seed: u64 = 17000;
+    var label: [96]u8 = undefined;
+    for ([_]ExpertFormat{ .{ .mode = .nvfp4, .bits = 4, .group = 16 }, .{ .mode = .mxfp4, .bits = 4, .group = 32 }, .{ .mode = .mxfp8, .bits = 8, .group = 32 } } ++ affine_formats ++ affine_formats_g64) |f| for ([_]ops.Dtype{ .float32, .bfloat16 }) |dt| for ([_]bool{ true, false }) |scaled| {
+        var g = ops.Graph.init(a, fx_stream);
+        defer g.deinit();
+        seed += 20;
+        var L = body.layers[3];
+        body.cfg.moe_intermediate_size = 64;
+        L.gate_up = try packedBank(&g, a, seed, &.{ experts, 128, hidden }, f.bits, f.group, f.mode.?);
+        L.down = try packedBank(&g, a, seed + 1, &.{ experts, hidden, 64 }, f.bits, f.group, f.mode.?);
+        if (scaled) {
+            L.gate_up_scale = try g.addScalar(try randomRow(&g, a, seed + 2, &.{experts}, 0.3, .float32), 1.5);
+            L.down_scale = try g.addScalar(try randomRow(&g, a, seed + 3, &.{experts}, 0.3, .float32), 1.5);
+        }
+        const x = try randomRow(&g, a, seed + 4, &.{ 1, 1, hidden }, 1.0, dt);
+        const residual = try randomRow(&g, a, seed + 5, &.{ 1, 1, hidden }, 1.0, .float32);
+        const st = try randomRow(&g, a, seed + 6, &.{ 1, taps - 1, 2 * kv_dim + 2 * hidden }, 1.0, .float32);
+        const kp = try randomRow(&g, a, seed + 7, &.{ 1, 1, kv_dim }, 1.0, dt);
+        const vp = try randomRow(&g, a, seed + 8, &.{ 1, 1, kv_dim }, 1.0, dt);
+        const op = try randomRow(&g, a, seed + 9, &.{ 1, 1, hidden }, 1.0, dt);
+        const scores = try g.matmul(try g.astype(x, .float32), try g.transpose(L.router, &.{ 1, 0 }));
+        const m: kernels.Middle = .{ .x = x, .scores = scores, .residual = residual, .blocks = null, .op = op };
+        device.device_gen_override = one;
+        const base = try kernels.experts(&g, &L, &body.cfg, &m, kp, vp, st, null);
+        device.device_gen_override = wide;
+        const got = try kernels.experts(&g, &L, &body.cfg, &m, kp, vp, st, null);
+        const what = .{ @tagName(f.mode.?), f.bits, f.group, @tagName(dt), scaled };
+        try expectClose(got.h, base.h, 0, try std.fmt.bufPrint(&label, "stream ({s} {d} bits g{d}, {s}, scaled {})", what));
+        try expectClose(got.state, base.state, 0, try std.fmt.bufPrint(&label, "conv state ({s} {d} bits g{d}, {s}, scaled {})", what));
+    };
+    const heads: c_int = 24;
+    const hd: c_int = 128;
+    for ([_]?u32{ null, 2, 3, 4, 5, 6, 8 }) |bits| for (affine_groups) |group| for ([_]c_int{ 256, 258 }) |n| {
+        if (bits == null and group != 64) continue;
+        var g = ops.Graph.init(a, fx_stream);
+        defer g.deinit();
+        seed += 10;
+        var o: layers.Linear = .{ .w = try randomRow(&g, a, seed, &.{ n, heads * hd }, 0.02, .bfloat16) };
+        if (bits) |b| {
+            const q = try packedBank(&g, a, seed, &.{ 1, n, heads * hd }, b, group, .affine);
+            o = .{ .w = try g.reshape(q.w, &.{ n, -1 }), .s = try g.reshape(q.s, &.{ n, -1 }), .b = try g.reshape(q.b, &.{ n, -1 }), .bits = b, .group_size = group };
+        }
+        const att = try randomRow(&g, a, seed + 1, &.{ 1, heads, 1, hd }, 1.0, .bfloat16);
+        const gate = try g.sigmoid(try randomRow(&g, a, seed + 2, &.{heads * hd}, 2.0, .float32));
+        device.device_gen_override = one;
+        const base = try kernels.oGated(&g, &o, att, gate);
+        device.device_gen_override = wide;
+        try expectClose(try kernels.oGated(&g, &o, att, gate), base, 0, try std.fmt.bufPrint(&label, "output projection ({?d} bits, g{d}, {d} rows)", .{ bits, group, n }));
     };
 }
 
@@ -4424,4 +4621,214 @@ test "inkling2 kernels: quantized split read matches dense over strided 4-bit an
             try expectClose(got_no, want_no, 2e-2, "relsplit_nax_q own=null");
         }
     }
+}
+
+// ── the launch's PEFT adapters (`--lora` folded at load, `--lora-module` at runtime) ──
+
+const lora_stack = @import("../../sdk/weights/lora.zig");
+
+/// The fixture's attention projections' shapes, in canonical-slot order (q, gate, r, sink, k, v, o).
+const slot_shapes = [_][2]usize{
+    .{ 64, 64 }, // q   [out, in]
+    .{ 64, 64 }, // gate
+    .{ 16, 64 }, // r
+    .{ 4, 64 }, //  sink
+    .{ 32, 64 }, // k
+    .{ 32, 64 }, // v
+    .{ 64, 64 }, // o
+};
+const slot_leaves = [_][]const u8{ "q_proj", "gate_proj", "r_proj", "sink_proj", "k_proj", "v_proj", "o_proj" };
+
+/// A rank-1 PEFT adapter on every attention projection of every layer, under `adapter/` in `tmp`:
+/// PEFT's own key spelling, config alpha 2 over r 1. Deterministic, non-zero, small.
+fn writeAdapter(a: std.mem.Allocator, io: std.Io, tmp: *std.testing.TmpDir) !void {
+    const fx = fixture;
+    try tmp.dir.createDirPath(io, "adapter");
+    var tensors: std.ArrayList(fx.Tensor) = .empty;
+    var seed: u64 = 77;
+    for (0..8) |l| for (slot_leaves, slot_shapes) |leaf, sh| {
+        const r: usize = 1;
+        const av = try fx.randomF32(a, seed, r * sh[1], 0.03);
+        seed += 1;
+        const bv = try fx.randomF32(a, seed, sh[0] * r, 0.03);
+        seed += 1;
+        const aname = try std.fmt.allocPrint(a, "base_model.model.layers.{d}.self_attn.{s}.lora_A.weight", .{ l, leaf });
+        const bname = try std.fmt.allocPrint(a, "base_model.model.layers.{d}.self_attn.{s}.lora_B.weight", .{ l, leaf });
+        const ashape = try a.dupe(u64, &.{ r, sh[1] });
+        const bshape = try a.dupe(u64, &.{ sh[0], r });
+        try tensors.append(a, .{ .name = aname, .shape = ashape, .data = av });
+        try tensors.append(a, .{ .name = bname, .shape = bshape, .data = bv });
+    };
+    try tmp.dir.writeFile(io, .{ .sub_path = "adapter/adapter_model.safetensors", .data = try fx.safetensors(a, tensors.items) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "adapter/adapter_config.json", .data =
+        \\{"peft_type":"LORA","r":1,"lora_alpha":2.0,"target_modules":["q_proj","gate_proj","r_proj","sink_proj","k_proj","v_proj","o_proj"]}
+    });
+}
+
+/// The fixture staged in `tmp` (files written by the caller), loaded through the plugin table with the
+/// tmp dir as its `model_dir` — where a launch's adapters key. `closeStaged` unloads it. Mirrors
+/// `conformance.Loaded.openWith`, but over a caller-staged dir instead of a fresh fixture copy. On the CPU
+/// stream: on NAX, MLX's f32 matmul past one row is TF32, and on the random fixture that flips expert picks,
+/// so two GPU forwards of different arithmetic (a folded weight against a delta added after) are not comparable.
+fn openStaged(a: std.mem.Allocator, dir_path: []const u8) !conformance.Loaded {
+    const io = testing.io;
+    var stale: [512]u8 = undefined;
+    if (mlx.takeError(&stale)) |why| std.debug.print("[inkling2 lora] dropped an earlier test's MLX error ({s})\n", .{why});
+    var pack: conformance.Loaded = .{
+        .name = plugin.plugin.name,
+        .table = &plugin.table,
+        .staged = undefined,
+        .stream = mlx.mlx_default_cpu_stream_new(),
+    };
+    errdefer _ = mlx.mlx_stream_free(pack.stream);
+    const cfg_json = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/config.json", .{dir_path}), a, .limited(1 << 20));
+    const files = try a.alloc(fixture.File, 1);
+    files[0] = .{ .name = "config.json", .bytes = cfg_json };
+    const mem = try a.create(fixture.MemDir);
+    mem.* = .{ .files = files };
+    pack.staged = .{ .io = io, .path = try a.dupe(u8, dir_path), .dir = mem.packDir() };
+    if (!plugin.table.parse(&pack.staged.dir, .of(cfg_json), .{}, null, false, &pack.parsed).isOk()) return error.ParseRefused;
+    const caps = pack.parsed.caps;
+    const Resident = @import("../../sdk/weights/resident.zig").Resident;
+    const loadWeightsOpt = @import("../../sdk/weights/load.zig").loadWeightsOpt;
+    var weights = Resident.adopt(try loadWeightsOpt(io, std.heap.c_allocator, dir_path, .{ .vision = caps.images or caps.video or caps.audio, .audio_tower = caps.audio }));
+    defer weights.deinit();
+    const src = weights.source();
+    var why: abi.Verdict = .{};
+    pack.model = plugin.table.load(&.{ .model_dir = .of(pack.staged.path), .dir = &pack.staged.dir, .parsed = &pack.parsed, .stream = .{ .ctx = pack.stream.ctx }, .weights = &src }, &why) orelse {
+        std.debug.print("[inkling2 lora] load refused: {s}\n", .{why.why.slice()});
+        return error.LoadRefused;
+    };
+    return pack;
+}
+
+fn closeStaged(pack: *conformance.Loaded) void {
+    _ = mlx.mlx_synchronize(pack.stream);
+    plugin.table.unload(pack.model);
+    plugin.table.free_parsed(&pack.parsed);
+    _ = mlx.mlx_stream_free(pack.stream);
+}
+
+/// `step` with the request's adapter id (`--lora-module` alias), the engine's `Forward.adapter_id`.
+fn stepAdapter(a: std.mem.Allocator, pack: *conformance.Loaded, cache: *test_cache.TestCache, tokens: []const u32, pos: usize, adapter_id: u64) ![]f32 {
+    var h = [_]abi.Handle{cache.handle()};
+    const slot = [_]u32{0};
+    const positions = [_]u32{@intCast(pos)};
+    var out: abi.ForwardOut = .{};
+    const v = pack.table.forward(pack.model, &.{ .mode = .prefill, .logits = .all_rows, .rows = @intCast(tokens.len), .tokens = .of(tokens), .slots = .of(&slot), .positions = .of(&positions), .caches = .of(&h), .cache_ops = &test_cache.ops, .adapter_id = adapter_id }, &out);
+    try testing.expect(v.isOk());
+    if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
+    return conformance.consumeF32(a, out.logits);
+}
+
+fn maxAbsDiff(x: []const f32, y: []const f32) f32 {
+    var m: f32 = 0;
+    for (x, y) |xv, yv| m = @max(m, @abs(xv - yv));
+    return m;
+}
+
+// Bar: the launch's single `--lora` folds into the dense attention weights before the joins and changes
+// the served rows; the same adapter through a `--lora-module` alias's runtime refs (a per-request
+// `Forward.adapter_id`) serves the fold's rows — within 2^-12 of the logit scale at f32, the fold's
+// argmax off the base's, the alias's argmax equal to the fold's row by row; an unknown adapter id refuses.
+test "inkling2 lora: the launch's fold and its alias's runtime refs serve the same rows" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fx = try plugin.conformanceFixture(ar);
+    for (fx.files) |f| {
+        if (std.fs.path.dirname(f.name)) |d| try tmp.dir.createDirPath(io, d);
+        try tmp.dir.writeFile(io, .{ .sub_path = f.name, .data = f.bytes });
+    }
+    try writeAdapter(ar, io, &tmp);
+    var pbuf: [1024]u8 = undefined;
+    const path = try ar.dupe(u8, pbuf[0..try tmp.dir.realPath(io, &pbuf)]);
+    const adapter_dir = try std.fmt.allocPrint(ar, "{s}/adapter", .{path});
+    defer lora_stack.setLaunch("", null, &.{});
+
+    const logitRows = struct {
+        fn one(an: std.mem.Allocator, pack: *conformance.Loaded, adapter_id: u64) ![]f32 {
+            var cache = try test_cache.TestCache.init(an, pack.parsed.shell.num_hidden_layers);
+            defer cache.deinit();
+            return if (adapter_id == 0) step(an, pack, &cache, &prompt, 0, .all_rows) else stepAdapter(an, pack, &cache, &prompt, 0, adapter_id);
+        }
+    }.one;
+
+    // The attention weights' dtype, read off the loaded model: the fixture ships F32 safetensors with
+    // no quantization, so every arm's matmuls run f32 end to end.
+    const weightsF32 = struct {
+        fn check(pack: *conformance.Loaded) !void {
+            const m: *plugin.Loaded = @ptrCast(@alignCast(pack.model));
+            for (m.layers) |*lay| {
+                if (ops.dtype(lay.q.w) != .float32) return error.NotF32;
+            }
+        }
+    }.check;
+
+    lora_stack.setLaunch(path, null, &.{});
+    var base = try openStaged(ar, path);
+    defer closeStaged(&base);
+    const logits0 = try logitRows(a, &base, 0);
+    defer a.free(logits0);
+
+    // The fold: `--lora` with the CLI's `:0.5` override.
+    lora_stack.setLaunch(path, .{ .path = adapter_dir, .scale = 0.5 }, &.{});
+    var folded = try openStaged(ar, path);
+    defer closeStaged(&folded);
+    const logits1 = try logitRows(a, &folded, 0);
+    defer a.free(logits1);
+
+    // The alias: the same adapter at runtime, selected per request by `Forward.adapter_id`.
+    lora_stack.setLaunch(path, null, &.{.{ .alias = "pi", .path = adapter_dir, .scale = 0.5, .id = 42 }});
+    var rt = try openStaged(ar, path);
+    defer closeStaged(&rt);
+    const logits2 = try logitRows(a, &rt, 42);
+    defer a.free(logits2);
+
+    try weightsF32(&folded);
+    try weightsF32(&rt);
+    // W + s·(B@A) against y + s·(x@A)@B: the same sum in another order, so f32 rounding apart
+    // (measured ~1e-5 of the scale); a dropped, doubled or misplaced delta moves the logits by the
+    // fold's whole size, far past 2^-12 of the scale.
+    var logit_scale: f32 = 0;
+    for (logits1) |x| logit_scale = @max(logit_scale, @abs(x));
+    const d_rt_fold = maxAbsDiff(logits2, logits1);
+    try testing.expect(d_rt_fold <= logit_scale / 4096.0);
+    // The fold moves the answer off the base's, and the alias serves the fold's rows (per row:
+    // the argmax matches, and where the fold moved it off the base's, so does the alias's).
+    const d_fold = maxAbsDiff(logits1, logits0);
+    try testing.expect(d_fold > 1e-3);
+    const vocab = base.parsed.shell.vocab_size;
+    var moved: usize = 0;
+    var r: usize = 0;
+    while (r * vocab < logits0.len) : (r += 1) {
+        const off = r * vocab;
+        const base_arg = argmaxOf(logits0[off..][0..vocab]);
+        const fold_arg = argmaxOf(logits1[off..][0..vocab]);
+        const rt_arg = argmaxOf(logits2[off..][0..vocab]);
+        try testing.expectEqual(fold_arg, rt_arg);
+        if (fold_arg != base_arg) {
+            moved += 1;
+            try testing.expect(rt_arg != base_arg);
+        }
+    }
+    try testing.expect(moved > 0);
+
+    // An adapter id no launch module answers to refuses the forward.
+    lora_stack.setLaunch(path, null, &.{.{ .alias = "pi", .path = adapter_dir, .scale = 0.5, .id = 42 }});
+    var rt2 = try openStaged(ar, path);
+    defer closeStaged(&rt2);
+    var cache3 = try test_cache.TestCache.init(a, rt2.parsed.shell.num_hidden_layers);
+    defer cache3.deinit();
+    const slot = [_]u32{0};
+    const positions = [_]u32{0};
+    var h = [_]abi.Handle{cache3.handle()};
+    var out: abi.ForwardOut = .{};
+    const v = plugin.table.forward(rt2.model, &.{ .mode = .prefill, .logits = .all_rows, .rows = @intCast(prompt.len), .tokens = .of(&prompt), .slots = .of(&slot), .positions = .of(&positions), .caches = .of(&h), .cache_ops = &test_cache.ops, .adapter_id = 7 }, &out);
+    try testing.expect(!v.isOk());
+    try testing.expectEqualStrings("Inkling2LoraUnknownAdapter", v.why.slice());
 }

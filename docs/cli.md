@@ -52,13 +52,16 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 | Flag | Default | Description |
 |---|---|---|
 | `--model PATH` | required | Path to the model directory or a `.gguf` file |
+| `--api-key-file PATH` | none | Read the key from a file instead of argv or the environment (root/system daemons): the file must be a regular file owned by the server's user, mode 0600, non-empty and at most 4095 bytes after trimming; a bad file stops the launch. Give one of `--api-key`, `--api-key-env`, `--api-key-file` |
+| `--lora SPEC` | off | Apply a LoRA adapter to the model: a directory holding `adapter_config.json` beside `adapter_model.safetensors` (Hugging Face PEFT) or `adapters.safetensors` (mlx-lm), or the safetensors file itself. A trailing `:SCALE` overrides the adapter's own scale (PEFT `lora_alpha / r`, mlx-lm `lora_parameters.scale`). Served on Inkling 2 (`thinkingmachines/Inkling-2-Mini`) and dense `qwen3_5` packs (affine, `mxfp4`/`nvfp4`/`mxfp8`, bf16, Prism); any other pack (a routed-expert one included) is refused by name before a weight is read. Inkling 2 folds a dense bf16 target at load (no decode cost; a quantized target must come through `--lora-module`); `qwen3_5` serves it unfused, so a 2-bit pack keeps a delta smaller than its step, and an adapted model makes no row-exact claim (speculative decoding stays greedy-correct, not byte-equal to serial decode). A module no projection of the pack takes fails the load |
+| `--lora-module ALIAS=SPEC` | off (repeatable) | Serve an adapter as its own model named `ALIAS` beside the base — one resident base model, each alias its own request-time adapter (vLLM-style). Request `"model": "ALIAS"`; aliases appear in `/v1/models`. Same `SPEC[:SCALE]` shape as `--lora`. Adapter requests skip the KV prefix cache and speculative decoding |
 | `--serve` | on unless `--prompt` | Start the HTTP server (implied; kept for older scripts) |
 | `--host ADDR` | `0.0.0.0` | Bind address: an IPv4 address or `localhost` (`0.0.0.0` = all interfaces, `127.0.0.1` = strictly local) |
 | `--port N` | `11234` | Port for the HTTP server |
 | `--prompt TEXT` | `"Hello"` | Prompt for interactive mode |
 | `--max-tokens N` | `100` | Maximum tokens to generate |
 | `--temp F` | `0.0` | Sampling temperature (0 = greedy) |
-| `--ctx-size N` | auto | Context window size (auto = computed from GPU memory) |
+| `--ctx-size N` | auto | Context window size, prompt + reply (auto = the largest the model serves under the GPU ceiling, `--gpu-ceiling-gib` / `--memory-preset` included, less the OS reserve). Above a model's limit it is clamped with a warning naming both numbers; a per-model `ctx_size` above it refuses that load. `/v1/models` shows each model's served context, and a longer prompt is a 400 before any prefill |
 | `--embedding-max-length N` | auto | Per-input token ceiling for `/v1/embeddings` (auto = the model's declared window; over-limit inputs get a 400, never silent truncation) |
 | `--timeout N` | `300` | Stall timeout — seconds *without a new token* (a request that keeps producing never times out) |
 | `--reasoning-budget N` | `-1` | Thinking token budget (`-1` = unlimited, `0` = no thinking) |
@@ -68,6 +71,7 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 | `--pld-key-len N` | `3` | N-gram match key length for PLD |
 | `--drafter DIR` | none | Speculative-decoding drafter checkpoint: a Gemma 4 assistant or a DFlash draft companion. Models that ship a `drafter/` subdir (Muse-Glimmer builds) load theirs automatically |
 | `--no-drafter` | off | Never load a drafter, including one shipped inside the checkpoint |
+| `--no-batched-decode` | off | Decode one request at a time per model, each on the serial single-slot path: greedy output is deterministic however many clients arrive together (throughput trades away) |
 | `--draft-block-size N` | auto | Drafts per round for the drafter (auto-sized to what this Mac's verify path can use) |
 | `--no-mtp` / `--mtp` | on when a head is loaded (Metal, CUDA) | Disable the native MTP head; `--mtp` turns it on where it is off by default (Vulkan). Dense and MoE alike |
 | `--mtp-min-depth N` | `1` | Minimum MTP draft depth (1..8); lifts the automatic cap if needed |
@@ -108,6 +112,8 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 | `--dist-device rdma_enX` | none | The RDMA port facing the worker (`ibv_devinfo`) |
 | `--dist-split N` | by free memory | Pipeline: layers kept on this Mac, on a full-attention boundary |
 | `--model-dir PATH` | none | Discover and serve every model in a folder (LRU resident set). Repeatable — folders merge first-wins |
+| `--gpu-ceiling-gib N` | the machine's | Plan every memory bill (load, context, a streamed expert bank) as if the GPU's working set were N GiB, 4 to 4096: serve as a smaller Mac would. Never above this Mac's own Metal working set: a larger value plans with the Mac's, with one warning naming both numbers. It wins over `MLX_SERVE_GPU_CEILING_MB` |
+| `--memory-preset m5-96\|m5-128\|m5-256` | none | `--gpu-ceiling-gib` for a named Mac, its RAM less 16 GiB: `m5-96` = 80, `m5-128` = 112, `m5-256` = 240. Give it or `--gpu-ceiling-gib`, not both. It sets the ceiling only, never the model: any model runs under any preset |
 | `--max-resident-mem N{MB,GB}` | auto | Summed memory cap across loaded models; decides whether a model may load at all (auto = the GPU working-set limit, `0` disables) |
 | `--max-resident-models N` | `3` | How many models stay loaded at once (LRU-evicted) |
 | `--idle-evict-secs N` | off | Unload models nobody is using after this many idle seconds |
@@ -117,3 +123,19 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 | `--no-tool-autocorrect` | off | Turn off schema-driven repair of model-emitted tool arguments |
 | `--log-level` | `info` | Log level (error, warn, info, debug) |
 | `--log-file PATH` | `~/.mlx-serve/logs/` | Where the server log goes |
+
+### DeepSeek-V4.1 EXL3 pack per memory preset
+
+Recommendations, not requirements: any pack runs under any preset. Each is the highest-bpw branch of
+`OpensourceWTF/DeepSeek-V4.1-Flash-1017-streaming-repack-exl3` that serves a 1,048,576-token context
+(`--ctx-size 1048576`) under the preset's ceiling at a usable decode speed. Without `--ctx-size` the streamed bank
+serves the context it was sized for (262,144 tokens when the ceiling holds it).
+
+| Preset | Recommended pack | Why |
+|---|---|---|
+| `m5-256` | 2.68bpw | Serves 1M (220 GB peak) and decodes 84 tok/s. 2.81bpw also fits (228 GB) at the same speed |
+| `m5-128` | 2.25bpw | Serves 1M (156 / 212 slot rows, prompt / decode; 99.6 GB peak) and decodes 43.88 tok/s. 1.68bpw decodes 45.70 at more than twice the KLD; no pack reaches 50 tok/s here |
+| `m5-96` | 1.68bpw | Serves 1M (61 GB peak) at 53 tok/s. 2.25bpw also fits but decodes 31 tok/s |
+
+Decode is the standard 16K cell, greedy, the mean of three prompts. The `m5-128` numbers are the M5 Max 128 GB's own;
+`m5-96` and `m5-256` were measured on an M5 Ultra under the preset's ceiling.

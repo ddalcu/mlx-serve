@@ -13,6 +13,7 @@ const prefill_interleave = @import("prefill_interleave.zig");
 const distributed = @import("cluster/distributed.zig");
 const sleep_inhibit = @import("runtime/sleep_inhibit.zig");
 const depth_bounds = @import("spec/mtp_depth_bounds.zig");
+const lora_stack = @import("../../sdk/weights/lora.zig");
 
 pub fn settings(out: *host.Settings) void {
     out.* = .{
@@ -65,7 +66,9 @@ fn modelPropsJsonOrErr(lm: *const LoadedModel, gpa: std.mem.Allocator) ![]u8 {
     const w = qwen4_mod.warmBytes();
     const ngram_json = try props.ngramWarmPropsJson(gpa, w.live_warm_bytes.load(.acquire), w.live_warm_total.load(.acquire));
     defer gpa.free(ngram_json);
-    return std.mem.concat(gpa, u8, &.{ ane_json, ngram_json });
+    const lora_json = try props.loraPropsJson(gpa, lora_stack.propsFor(lm.path));
+    defer gpa.free(lora_json);
+    return std.mem.concat(gpa, u8, &.{ ane_json, ngram_json, lora_json });
 }
 
 pub fn clusterJson(gpa: std.mem.Allocator) ?[]u8 {

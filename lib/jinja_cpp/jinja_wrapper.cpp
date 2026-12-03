@@ -3,6 +3,7 @@
 #include "runtime.h"
 #include "value.h"
 #include <nlohmann/json.hpp>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -10,6 +11,8 @@
 using json = nlohmann::ordered_json;
 
 static thread_local std::string g_last_error;
+// jinja_set_clock: the Unix second every render takes as "now", or -1 for the real clock.
+static std::atomic<long long> g_pinned_clock{-1};
 
 extern "C" {
 
@@ -48,6 +51,11 @@ char* jinja_render_chat(
 
         // Create jinja context and populate with data
         jinja::context ctx(template_str);
+        const long long pinned = g_pinned_clock.load(std::memory_order_relaxed);
+        if (pinned >= 0) {
+            ctx.current_time = static_cast<std::time_t>(pinned);
+            ctx.current_time_utc = true;
+        }
         jinja::global_from_json(ctx, context_data, /* mark_input = */ true);
 
         // Execute template
@@ -69,6 +77,10 @@ char* jinja_render_chat(
         g_last_error = "unknown jinja render error";
         return nullptr;
     }
+}
+
+void jinja_set_clock(long long unix_seconds) {
+    g_pinned_clock.store(unix_seconds < 0 ? -1 : unix_seconds, std::memory_order_relaxed);
 }
 
 void jinja_str_free(char* s) {

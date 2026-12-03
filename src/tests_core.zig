@@ -6,7 +6,7 @@ pub const io_util = @import("sdk/util/io_util.zig");
 pub const log = @import("sdk/util/log.zig");
 pub const env = @import("env.zig");
 comptime {
-    _ = @import("plugins/registry_test_core.zig");
+    _ = @import("plugins/registry_test_core_llama.zig");
     @import("plugin_host_check.zig").reexports(@This());
 }
 
@@ -61,6 +61,7 @@ test {
     _ = @import("host/engines/prompt.zig");
     _ = @import("engines/mlx/runtime/engine_load.zig");
     _ = @import("host/chat/format_corpus_test.zig");
+    _ = @import("host/chat/jinja_conformance_test.zig");
     _ = @import("host/chat/tool_traffic_replay_test.zig");
     _ = @import("engines/mlx/spec/mtp_replay_test.zig");
     _ = @import("engines/mlx/spec/mtp_lookup.zig");
@@ -115,6 +116,8 @@ test {
     _ = @import("engines/mlx/cache/ssd/writer.zig");
     _ = @import("host/registry/discovery.zig");
     _ = @import("host/registry/stub_cache.zig");
+    _ = @import("host/registry/served_context.zig");
+    _ = @import("host/registry/served_stub.zig");
     _ = @import("host/registry/pack_dir.zig");
     _ = @import("host/registry/registry.zig");
     _ = @import("engines/mlx/scheduler.zig");

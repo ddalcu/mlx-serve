@@ -156,7 +156,9 @@ Model facts the host keeps once at load. Defaults are the generic model's.
 | `ablation` | `bool` | `false` | The forward honours `Forward.ablation` on every pass that writes the residual stream (a native drafter's rounds included). A plugin that resumes its own state across requests (`CacheHooks.resume_prompt`) resumes only under the same `Ablation.keys` entry. |
 | `prompt_last_row` | `bool` | `false` | A prompt forward asked for `Logits.last_row` returns its last row's logits alone, bit-identical to that row of its `.all_rows` result, and still every hidden and captured row it is asked for. The host asks for it on the prefill's prompt forwards unless the request echoes prompt logprobs. |
 | `experts_stream` | `bool` | `false` | The load streams an MLX pack's routed experts on the `stream_experts` setting (`sdk/weights/streamed.zig`): the preflight bills their slot rows, not the experts. Without it the setting is refused by name. |
-| `_` | `u31` | `0` |  |
+| `served_context` | `bool` | `false` | The load reports the context it serves (`LoadCtx.reportGrant`), and the host holds it to that. A model that streams its weights should: one that does not serves the context it was asked for, and the host warns. |
+| `lora` | `bool` | `false` | The load serves the launch's adapters for its model dir (`--lora` / `--lora-module`, `sdk/weights/lora.zig` `launchFor`) and fails when it cannot. Without it the host refuses a model the launch names adapters for, by name, before reading a weight: never served bare. |
+| `_` | `u29` | `0` |  |
 
 ### `ThinkingDefault` (enum(u8))
 
@@ -506,10 +508,33 @@ Valid during `load` only: the model keeps none of its pointers.
 | `tp_rank` | `u32` | `0` | Tensor parallel (DeepSeek-V4.1): this rank's slice of every expert and attention head, the weights already sliced; `tp_size` 0 = whole. |
 | `tp_size` | `u32` | `0` |  |
 | `stream_room_decode` | `u64` | `0` | GPU bytes a streamed bank may fill in the decode phase: the GPU ceiling less the decode phase's bill at 16K + 1K and the wired margin; 0 = the host has none (`decodeRoom`). |
-| `gpu_ceiling_bytes` | `u64` | `0` | The GPU ceiling both rooms were taken from (a bank calibration's key); 0 = unknown. |
+| `gpu_ceiling_bytes` | `u64` | `0` | The GPU ceiling both rooms were taken from (a bank calibration's key, a streamed bank's budget); 0 = unknown. |
 | `stream_grow_prompt` | `u64` | `0` | Each phase's bill growth from the rooms' cell (`stream_room_cell`) to the server's context limit: what a bank calibrated at the cell gives up for a longer context; 0 = none or unknown. |
 | `stream_grow_decode` | `u64` | `0` |  |
 | `bank_fit_key` | `Str` | `.{}` | The key a bank calibration must carry to apply on this server (`bank-fit.json` v3): the canonical key text (`sdk/quant/bank_fit_key.zig`), empty when the host has none. |
+| `served_context` | `u64` | `0` | The context the host asks this load to serve, prompt + reply (`servedContext`); 0 with `.auto` = the largest the model serves. |
+| `served_ask` | `ContextAsk` | `.auto` |  |
+| `grant` | `?*ContextGrant` | `null` | Where the load reports what it serves (`reportGrant`); null = the host reads none. |
+
+### `ContextAsk` (enum(u8))
+
+How `LoadCtx.served_context` asks: `exact` serves it or refuses the load `.too_large`; `at_most` serves it, else the largest under it; `auto` the largest the model serves up to it (0 = no bound).
+
+| Member | Value | |
+|---|---|---|
+| `auto` | |  |
+| `at_most` | |  |
+| `exact` | |  |
+
+### `ContextGrant` (extern struct)
+
+What a load serves: `granted` prompt + reply (0 = no limit of its own), `why` one sentence the host logs.
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `size` | `u32` | `@sizeOf(ContextGrant)` |  |
+| `granted` | `u64` | `0` |  |
+| `why` | `Str` | `.{}` |  |
 
 ### `Mode` (enum(u8))
 
@@ -577,6 +602,7 @@ One forward. `tokens` holds `rows` tokens per slot, slot after slot; `slots`, `p
 | `top_k` | `u32` | `0` | A native drafter's `step_group`: the request's sampling filter (`top_k` 0 = disabled, `top_p` 1 = off, `min_p` 0 = off). Read them only when `size` reaches them. |
 | `top_p` | `f32` | `1.0` |  |
 | `min_p` | `f32` | `0.0` |  |
+| `adapter_id` | `u64` | `0` | The request's LoRA adapter (`--lora-module` alias, hashed at launch): a plugin that loaded the launch's adapters (`sdk/weights/lora.zig` `launchFor`) installs that adapter's refs for this forward and none of the others'. 0 = the base model as loaded (`--lora` folded at load, or no adapter). Read it only when `size` reaches it. |
 
 ### `Ablation` (extern struct)
 
@@ -1699,9 +1725,9 @@ What the host shows while it waits on an engine, reported as deltas from any of 
 | `model_dir` | `Str` |  |  |
 | `model_type` | `Str` |  |  |
 | `config_json` | `Str` |  | config.json, read once by the host |
-| `context` | `u32` |  | the model's ctx_size; 0 = the engine's own |
+| `context` | `u32` |  | the served context the host decided (`context_for`'s answer, or an operator's); 0 = the engine's own |
 | `max_concurrent` | `u32` |  |  |
-| `memory_budget` | `u64` |  | what the engine may hold: GPU ceiling less memory in use, OS reserve out |
+| `memory_budget` | `u64` |  | what the engine may hold; 0 = no budget given |
 | `settings_json` | `Str` |  | launch flags + Model Settings that shape a load (kv_quant, mtp, drafter, caches, cluster) |
 | `options_json` | `Str` |  | empty: an engine plugin reads its settings as its options (`abi.dylib.Option`) |
 | `host` | `*const Host` |  | lives until `close` |
@@ -1965,6 +1991,7 @@ Runs on the engine's thread; returns at once. `stop` ends the request as `finish
 | `chat_template` | `?*const fn (e: *anyopaque) callconv(.c) Str` |  |  |
 | `render` | `?*const fn (e: *anyopaque, chat_json: Str, out: [*]u32, cap: usize) callconv(.c) usize` |  |  |
 | `admission` | `?*const Admission` | `null` |  |
+| `context_for` | `?*const fn (o: *const Open, out: *u32) callconv(.c) Verdict` | `null` | The context `o` would open, prompt + reply, before any open: pure, no GPU, no memory read (`o.context` 0 = the engine's own). Null = known only once it opens. |
 
 ### `Admission` (extern struct)
 
@@ -1974,7 +2001,7 @@ What an engine on the host's GPU thread prices against memory: the context it ad
 |---|---|---|---|
 | `size` | `u32` | `@sizeOf(Admission)` |  |
 | `context` | `*const fn (model: *const anyopaque) callconv(.c) u32` |  | prompt + reply, as advertised |
-| `pin_context` | `*const fn (model: *anyopaque, announce: bool) callconv(.c) u32` |  | freezes it; `announce` logs how |
+| `pin_context` | `*const fn (model: *anyopaque, announce: bool) callconv(.c) u32` |  | v1 slot: answers `context` |
 | `max_safe_context` | `*const fn (model: *const anyopaque) callconv(.c) u32` |  | the largest that fits now, no headroom |
 | `cache_budget` | `*const fn () callconv(.c) u64` |  | the resolved prefix-cache byte budget; 0 = none |
 | `admit` | `*const fn (model: *const anyopaque, keep: Str, prompt: Span(u32), max_tokens: u32, kv_bits: u8, mtp: bool, media_bytes: u64, out: *Bill) callconv(.c) bool` |  | true admits; false refuses, `out` holding what was compared. `keep` names the model no idle unload may take; `kv_bits`: 0 dense, 4 or 8, `kv_configured` = the model's own scheme. |

@@ -213,6 +213,12 @@ pub fn slotExclusiveDecode(slot: *const Slot) bool {
     );
 }
 
+/// The admission predicate: the slot's own exclusivity, or `--no-batched-decode`
+/// held every slot to one request decoding at a time per model.
+pub fn slotSingleFlight(single_flight: bool, slot: *const Slot) bool {
+    return single_flight or slotExclusiveDecode(slot);
+}
+
 /// A pending prefill that does not fit beside live requests waits for them to finish. Alone it
 /// proceeds: the connection thread already admitted it, and nobody would ever free memory for it.
 pub fn holdsForMemory(fits: bool, live_company: bool) bool {
@@ -721,4 +727,32 @@ test "a streamed bank's slot stays exclusive when its plugin also keeps per-slot
     slot.enable_mtp = false;
     slot.legacy_gen = null;
     try testing.expect(slotExclusiveDecode(slot));
+}
+
+test "--no-batched-decode holds a plain slot single-flight, on and off the flag" {
+    // Bar: the flag is the deterministic option — every slot exclusive, whatever the
+    // model — and off it, a plain slot on a batchable model admits beside company.
+    const abi = @import("../../../abi/plugin.zig");
+    var table: abi.ModelTable = undefined;
+    var binding: @import("../plugin/config.zig").Binding = .{ .table = &table, .parsed = .{} };
+    const xfm = try testing.allocator.create(transformer_mod.Transformer);
+    defer testing.allocator.destroy(xfm);
+    xfm.plugin = null;
+    xfm.config = .{ .plugin = &binding };
+    const lm = try testing.allocator.create(model_registry_mod.LoadedModel);
+    defer testing.allocator.destroy(lm);
+    lm.transformer = xfm;
+    lm.mtp = null;
+    const slot = try testing.allocator.create(Slot);
+    defer testing.allocator.destroy(slot);
+    slot.model = lm;
+    slot.enable_mtp = false;
+    slot.legacy_gen = null;
+    try testing.expect(slotSingleFlight(true, slot));
+    try testing.expect(!slotSingleFlight(false, slot));
+    // The admission gate reads it: under the flag a second same-model candidate waits.
+    const cand = [_]@import("../admission/pending.zig").AdmitCand{.{ .model = 7, .exclusive = slotSingleFlight(true, slot) }};
+    const live = [_]@import("../admission/pending.zig").AdmitCand{.{ .model = 7, .exclusive = true }};
+    var out: [4]usize = undefined;
+    try testing.expectEqual(@as(usize, 0), @import("../admission/pending.zig").admitPendingTick(&cand, &live, &out));
 }

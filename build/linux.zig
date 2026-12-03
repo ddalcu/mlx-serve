@@ -47,6 +47,12 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     build_options.addOption(bool, "slow_tests", b.option(bool, "slow-tests", "Also run the slow corpus-replay and benchmark tests") orelse false);
 
     const embedded: libs.Embedded = .init(b, target, optimize);
+    const c_modules: libs.CModules = .init(b, target, optimize);
+    if (windows) b.dependOnDirectoryContents(b.path("lib/jinja_cpp"));
+    const has_win_jinja = windows and blk: {
+        config.buildRootHandle(b).access(b.graph.io, "lib/jinja_cpp/libjinja-windows.a", .{}) catch break :blk false;
+        break :blk true;
+    };
 
     // The server and its unit tests (`zig build test`, root src/tests.zig) share one module setup.
     const mlx_stamp = config.mlxStampModule(b, if (windows) "lib/mlx-win/.version" else "lib/mlx/.version");
@@ -64,19 +70,18 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
                 .{ .name = "mlx_steel_sources", .module = embedded.mlx_steel_sources },
                 .{ .name = "opencode2_plugin", .module = embedded.opencode2_plugin },
                 .{ .name = "agent_skills", .module = embedded.agent_skills },
-                .{ .name = "jinja_c", .module = libs.addCHeaderModule(b, b.path("lib/jinja_cpp/jinja_wrapper.h"), b.path("lib/jinja_cpp"), target, optimize, "") },
-                .{ .name = "stb", .module = libs.addCHeaderModule(b, b.path("lib/stb_image.h"), b.path("lib"), target, optimize, "") },
-                .{ .name = "webp", .module = if (windows)
-                    libs.addCHeaderModule(b, b.path("src/webp_stub.h"), b.path("src"), target, optimize, "")
-                else
-                    libs.addCHeaderModule(b, .{ .cwd_relative = "/usr/include/webp/decode.h" }, .{ .cwd_relative = "/usr/include" }, target, optimize, "") },
+                .{ .name = "jinja_c", .module = c_modules.jinja_c },
+                .{ .name = "stb", .module = c_modules.stb },
+                .{ .name = "webp", .module = c_modules.webp },
             },
         });
 
         // Jinja2 template engine — same vendored sources as the macOS graph, built
         // as an ELF static lib by scripts/build-mlx-linux.sh (zig c++).
         _ = libs.addExl3Module(b, mod, target, optimize);
-        if (windows) {
+        if (has_win_jinja) {
+            mod.addObjectFile(b.path("lib/jinja_cpp/libjinja-windows.a"));
+        } else if (windows) {
             mod.addCSourceFiles(.{
                 .root = b.path("lib/jinja_cpp"),
                 .files = &.{ "caps.cpp", "jinja_string.cpp", "jinja_wrapper.cpp", "lexer.cpp", "parser.cpp", "runtime.cpp", "value.cpp" },
@@ -124,6 +129,10 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .root_module = mods[0],
         .win32_manifest = if (windows) b.path("src/windows/mlx-serve.manifest") else null,
     });
+    // Warm-run trade-off: `linker_allow_shlib_undefined` skips transitive CUDA/BLAS shared-lib
+    // resolution in libds4.so/libmlx.so at link time; CI verifies direct DT_NEEDED/RUNPATH via `readelf -d`
+    // on every run and runs `ldd` on cold builds.
+    if (!windows) exe.linker_allow_shlib_undefined = true;
     const units_step = b.step("units", "Compile every unit (-Dunits: host, engine, plugin groups) without linking");
     if (units) {
         addUnits(b, mods[0], target, optimize, strip, plugin_names, units_step);
@@ -139,11 +148,13 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     run_step.dependOn(&run_cmd.step);
 
     const test_filter = b.option([]const u8, "test-filter", "Only run tests whose name contains this substring");
+    mods[1].addImport("jinja_conformance", config.jinjaConformanceModule(b));
     const unit_tests = b.addTest(.{
         .root_module = mods[1],
         .filters = if (test_filter) |f| &.{f} else &.{},
         .test_runner = .{ .path = b.path("build/test_runner.zig"), .mode = .server },
     });
+    if (!windows) unit_tests.linker_allow_shlib_undefined = true;
     const test_step = b.step("test", "Run unit tests");
     if (builtin.os.tag != .windows) test_step.dependOn(&b.top_level_steps.get("lint-test").?.step); // no python3 there
     if (builtin.os.tag != .windows) test_step.dependOn(&b.top_level_steps.get("unit-closure").?.step);
@@ -172,6 +183,7 @@ fn addUnits(
         .{ "engine-modules", "src/modules_unit.zig" },
     }) |u| addUnit(b, mod, units_step, unitModule(b, mod, includes, target, optimize, strip, u[1]), u[0], u[0]);
     mod.root_source_file = b.path("src/exe.zig");
+    // Plugin groups are added after host/engine because Zig's build runner starts dependencies LIFO (heaviest first).
     const max_groups = b.option(usize, "unit-groups", "Most plugin objects under -Dunits (default 8)") orelse 8;
     const groups = plugins.unitGroups(b.allocator, plugin_names, max_groups, optimize) catch @panic("OOM");
     for (plugins.writeUnitRoots(b, groups), 0..) |root, gi| {

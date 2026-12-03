@@ -129,10 +129,10 @@ struct RecommendedModelPick: Identifiable, Hashable {
             let bits = name[r].dropFirst("mixed-".count).dropLast("bit".count).split(separator: "-")
             return "mixed \(bits.joined(separator: "/"))-bit"
         }
-        if let r = name.range(of: "(iQ-MLX|Sushi)(-Pruned[0-9]+)?-[0-9.]+bpw", options: .regularExpression) {
+        if let r = name.range(of: "(iQ-MLX|Sushi)-[0-9.]+bpw", options: .regularExpression) {
             let tag = name[r].dropLast("bpw".count)
             let dash = tag.lastIndex(of: "-")!
-            return "\(tag[..<dash].replacingOccurrences(of: "-Pruned", with: " Pruned")) \(tag[tag.index(after: dash)...]) bpw"
+            return "\(tag[..<dash]) \(tag[tag.index(after: dash)...]) bpw"
         }
         if let r = name.range(of: "(?<![A-Za-z0-9])[0-9]+bit", options: .regularExpression) {
             return name[r].dropLast("bit".count) + "-bit"
@@ -185,7 +185,7 @@ struct RecommendedModelPick: Identifiable, Hashable {
 extension RecommendedModelPick {
     /// Inkling 2 Mini (26.4B-A3.4B, its middle layers run three times) in our 8-bit pack, with incoai's DFlash2
     /// draft in `drafter/` (the size counts it). `intelligence` is ESTIMATED: the index read predates the model;
-    /// placed between the two MoE picks of its active size. `speed` is ESTIMATED with the draft: 229 tok/s on the M5
+    /// scored with Qwen 3.8 27B. `speed` is ESTIMATED with the draft: 229 tok/s on the M5
     /// Ultra at 4K against Qwen 3.6 35B-A3B's 439 there, scaled to that model's 238 on the M4 Max.
     static let inkling2Mini8bit = RecommendedModelPick(
         id: "inkling-2-mini-8bit",
@@ -195,7 +195,7 @@ extension RecommendedModelPick {
         repoId: "ddalcu/Inkling-2-Mini-MLX-8bit",
         sizeGB: 19.7,
         family: .inkling,
-        intelligence: 45,
+        intelligence: qwen38_27b.intelligence,
         intelligenceIsEstimated: true,
         speed: 62,
         speedIsWithMtp: true,
@@ -392,27 +392,6 @@ extension RecommendedModelPick {
         activeParamsB: 27.0
     )
 
-    /// DeepSeek-V4.1-Flash for a 128 GB Mac: our pack keeps 192 of each layer's 384 experts at 2 bits (the
-    /// 256 GB pick's model, so its intelligence and context). The RAM gate is the 91 GB measured active on a
-    /// 128 GB M4 Max plus room for macOS: a 96 GB Mac has none. `speed` is that M4 Max's 31 tok/s with DSpark
-    /// (on by default), measured with the Engram table read from another Mac's disk.
-    static let deepseekV41Pruned = RecommendedModelPick(
-        id: "deepseek-v41-flash-pruned192",
-        name: "DeepSeek-V4.1-Flash Pruned",
-        tagline: "DeepSeek V4.1 for 128 GB",
-        blurb: "DeepSeek's newest frontier model, slimmed to fit a Mac with 128 GB of memory: each layer keeps the 192 of its 384 experts our agent and coding traffic uses most, at 2 bits per weight. Code, reasoning and tool calls hold up best; chat is weaker than the full model and other languages than English are much weaker. It holds around a million words of context and reads images. About 92 GB stays in memory plus a 203 GB lookup table read from disk as it runs, so plan for the 296 GB download on a fast internal SSD and close other apps first.",
-        repoId: "ddalcu/DeepSeek-V4.1-Flash-1017-MLX-Serve-iQ-MLX-Pruned192-2.25bpw",
-        sizeGB: 296.2,
-        family: .largest,
-        intelligence: deepseekV41Flash.intelligence,
-        intelligenceIsEstimated: true,
-        speed: 16,
-        speedIsWithMtp: true,
-        contextTokens: 1_048_576,
-        activeParamsB: 16.0,
-        ramOverrideGB: 100.0
-    )
-
     /// DeepSeek-V4.1-Flash in our iQ-MLX 3.0 bpw pack on the native
     /// `deepseek_v41` arch: 224 GB of weights resident plus the 203 GB Engram
     /// table, read from disk as it runs (427 GB download). The RAM gate is the
@@ -528,11 +507,10 @@ extension RecommendedModelPick {
     ]
 
     /// The largest models this app runs, ascending by on-disk size (the app's
-    /// smallest-first convention) — Qwen 3.8 Flash-Next (~100 GB), DeepSeek-V4.1-Flash
-    /// pruned for 128 GB (~296 GB download) then V4.1-Flash (~430 GB). Grouped by
-    /// "needs a very large Mac" rather than by vendor.
+    /// smallest-first convention) — Qwen 3.8 Flash-Next (~100 GB) then
+    /// DeepSeek-V4.1-Flash (~430 GB). Grouped by "needs a very large Mac" rather than by vendor.
     static let largestCatalog: [RecommendedModelPick] = [
-        .sushi2bpw, .qwen38FlashNext, .deepseekV41Pruned, .deepseekV41Flash,
+        .sushi2bpw, .qwen38FlashNext, .deepseekV41Flash,
     ]
 
     /// Liquid LFM3, the Recommended pane's first section: the small text model and the Omni that sees, hears and

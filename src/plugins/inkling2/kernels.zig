@@ -89,6 +89,28 @@ pub const lanes_header = "template <typename T> struct msv_ink2_el { typedef hal
 /// ranks its row's picks: fewer, wider ones rank fewer times).
 const bank_rows: c_int = 1;
 const bank_groups: c_int = 8;
+/// On a GPU before Apple9 (M1, M2) more rows a SIMD group win in a dependent chain of decode launches: `want` where it
+/// divides the launch's `n` output rows, else one (the output is the same at every width).
+fn preApple9() bool {
+    const gen = @import("../../mlx/device.zig").deviceGeneration().gen;
+    return gen != 0 and gen < 15;
+}
+fn rowsFor(want: c_int, n: c_int) c_int {
+    return if (preApple9() and @rem(n, want) == 0) want else bank_rows;
+}
+fn upRows(inter: c_int) c_int {
+    return rowsFor(2, inter);
+}
+fn downRows(hidden: c_int) c_int {
+    return rowsFor(4, hidden);
+}
+pub fn oprojRows(n: c_int) c_int {
+    return rowsFor(4, n);
+}
+/// The banks' 3-bit word path, measured on the GPUs before Apple9 only.
+fn fast3() c_int {
+    return @intFromBool(preApple9());
+}
 
 pub var pre_kernel: Kernel = .{ .name = "msv_inkling2_pre", .ins = &.{ "HIN", "BLK", "QY", "NW0", "NW1", "NW2", "BANK", "BPART", "MQ", "PR" }, .outs = &.{ "X", "NORMED", "A", "MSGO", "BOTH" }, .source = kernelSource("plugins/inkling2/kernels/pre.metal") };
 pub var prep_kernel: Kernel = .{ .name = "msv_inkling2_prep", .ins = &.{ "QP", "GP", "RP", "KP", "VP", "KDY", "VDY", "ST", "KW", "VW", "QS", "RS", "RJ", "PR", "PARENT" }, .outs = &.{ "Q", "GATE", "K", "V", "BIAS", "REL" }, .source = kernelSource("plugins/inkling2/kernels/prep.metal") };
@@ -423,7 +445,7 @@ pub fn pre(g: *Graph, L: *const Layer, w: *const Body, h: Array, blocks: ?Array,
     if (ops.shape(x)[0] == 3) for (&qkv, 0..) |*r, i| {
         r.* = try g.sliceAxis(x, 0, @intCast(i), @intCast(i + 1));
     };
-    const ps = try layers.projections(g, L, qkv);
+    const ps = try layers.projections(g, L, w, qkv);
     return .{ .proj = ps.proj, .dyn = ps.dyn, .normed = normed, .messages = messages };
 }
 
@@ -522,9 +544,11 @@ pub fn oGated(g: *Graph, o: *const layers.Linear, att: Array, gate_sigmoid: Arra
     const f = oFormat(o, dt) orelse return error.Inkling2OutputLayout;
     const n = ops.shape(o.w)[0];
     const affine = f.fmt == 3;
-    const y = try launchGrid(g, &oproj_kernel, &.{ att, gate_sigmoid, o.w, if (affine) o.s else o.w, if (affine) o.b else o.w }, 1, .{.{ .shape = &.{ 1, 1, n }, .dtype = dt }}, .{ 32, n, 1 }, .{ 32, 4, 1 }, &.{
+    const rows = oprojRows(n);
+    const y = try launchGrid(g, &oproj_kernel, &.{ att, gate_sigmoid, o.w, if (affine) o.s else o.w, if (affine) o.b else o.w }, 1, .{.{ .shape = &.{ 1, 1, n }, .dtype = dt }}, .{ 32, @divExact(n, rows), 1 }, .{ 32, 4, 1 }, &.{
         .{ "T", .{ .dtype = dt } },            .{ "S", .{ .dtype = if (affine) ops.dtype(o.s) else dt } }, .{ "K", .{ .int = f.k } },
         .{ "GS", .{ .int = @intCast(f.gs) } }, .{ "BITS", .{ .int = @intCast(f.bits) } },                  .{ "FMT", .{ .int = f.fmt } },
+        .{ "ROWS", .{ .int = rows } },
     });
     return y[0];
 }
@@ -1112,12 +1136,12 @@ fn splitReadNaxImpl(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*co
     const tmeta = tree_meta orelse (if (consts != null and consts.?.zero_tmeta.ctx != null) consts.?.zero_tmeta else try g.zeros(&.{ 1, 2 }, .int32));
     const lanes: usize = if (source == .quant) nax_quant_lanes else nax_lanes;
     var targs = [_]struct { [*:0]const u8, TArg }{
-        .{ "T", .{ .dtype = dt } },                               .{ "ST", .{ .dtype = s_dt } },
-        .{ "D", .{ .int = hd } },                                 .{ "HQ", .{ .int = heads } },
-        .{ "HKV", .{ .int = kv_heads } },                         .{ "R", .{ .int = ops.shape(bias)[3] } },
-        .{ "WINDOW", .{ .int = window } },                        .{ "GLOBAL", .{ .int = @intFromBool(L.global) } },
-        .{ "DIRECT", .{ .int = 0 } },                             .{ "TREE", .{ .int = @intFromBool(tree_meta != null) } },
-        .{ "BITS", .{ .int = bits } },                            .{ "GS", .{ .int = gs_c } },
+        .{ "T", .{ .dtype = dt } },                 .{ "ST", .{ .dtype = s_dt } },
+        .{ "D", .{ .int = hd } },                   .{ "HQ", .{ .int = heads } },
+        .{ "HKV", .{ .int = kv_heads } },           .{ "R", .{ .int = ops.shape(bias)[3] } },
+        .{ "WINDOW", .{ .int = window } },          .{ "GLOBAL", .{ .int = @intFromBool(L.global) } },
+        .{ "DIRECT", .{ .int = 0 } },               .{ "TREE", .{ .int = @intFromBool(tree_meta != null) } },
+        .{ "BITS", .{ .int = bits } },              .{ "GS", .{ .int = gs_c } },
         .{ "NR", .{ .int = if (s > 8) 2 else 1 } },
     };
     var outs: [max_slots / nax_quant_lanes]Array = undefined;
@@ -1162,16 +1186,31 @@ fn splitReadNaxImpl(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*co
 
         const o = try launchGrid(g, if (nax) &relsplit_nax_kernel else &relsplit_lanes_kernel, &.{
             q_rows,
-            in_k[0], in_k[1], in_k[2], in_k[3],
-            in_v[0], in_v[1], in_v[2], in_v[3],
-            in_q[0], in_q[1], in_q[2], in_q[3],
-            kb,      vb,      bias,    sinks,
-            gate_sigmoid, tmeta, try g.fromSlice(i32, &sizes, &.{35}), params,
+            in_k[0],
+            in_k[1],
+            in_k[2],
+            in_k[3],
+            in_v[0],
+            in_v[1],
+            in_v[2],
+            in_v[3],
+            in_q[0],
+            in_q[1],
+            in_q[2],
+            in_q[3],
+            kb,
+            vb,
+            bias,
+            sinks,
+            gate_sigmoid,
+            tmeta,
+            try g.fromSlice(i32, &sizes, &.{35}),
+            params,
         }, 3, .{
             if (direct) unused else .{ .shape = &.{ splits, rows * heads, hd }, .dtype = .float32 },
             if (direct) unused else .{ .shape = &.{ splits, rows * heads, 2 }, .dtype = .float32 },
             if (direct) .{ .shape = &.{ 1, rows, heads * hd }, .dtype = dt } else unused,
-        }, .{ splits * 32 * group, kv_heads, @intCast(here) }, .{ 32 * group, 1, 1 }, targs[0 .. if (nax) 12 else 13]);
+        }, .{ splits * 32 * group, kv_heads, @intCast(here) }, .{ 32 * group, 1, 1 }, targs[0..if (nax) 12 else 13]);
         if (source == .quant) {
             split_nax_quant_calls += 1;
             if (!split_nax_quant_engaged) {
@@ -1610,7 +1649,11 @@ pub fn midWith(g: *Graph, L: *const Layer, w: *const Body, attn: Array, out_gate
     const d: c_int = @intCast(cfg.hidden_size);
     const s = ops.shape(h)[1];
     const kt: c_int = @intCast(cfg.sconv_kernel);
-    const op = if (out_gate) |gt| try oGated(g, &L.o, attn, gt) else try layers.projectRows(g, &L.o, attn);
+    // An adapter on the output projection rides its own input, the gated rows: the fused gated read unjoins.
+    const op = if (L.lora.has(w.lora_idx, .o)) blk: {
+        const gatt = if (out_gate) |gt| try gated(g, attn, gt, s) else attn;
+        break :blk try layers.oProj(g, L, w, gatt);
+    } else if (out_gate) |gt| try oGated(g, &L.o, attn, gt) else try layers.projectRows(g, &L.o, attn);
     const dt = ops.dtype(attn);
     if (!floating(ops.dtype(op))) return error.Inkling2StepDtype;
     const gates: ?*const layers.Gates = if (messages != null) &(L.gates orelse return error.Inkling2NoMessageGate) else null;
@@ -1764,12 +1807,12 @@ pub fn ups(g: *Graph, L: *const Layer, cfg: *const Config, x: Array, route: UpsR
         .{ .shape = &.{ s * top_k, 1, inter }, .dtype = dt },
         if (ranked) .{ .shape = &.{ 1, s, top_k }, .dtype = .uint32 } else unused,
         if (ranked) .{ .shape = &.{ 1, s, top_k }, .dtype = .float32 } else unused,
-    }, .{ 32, @divExact(inter, bank_rows), s * top_k }, .{ 32, bank_groups, 1 }, &.{
+    }, .{ 32, @divExact(inter, upRows(inter)), s * top_k }, .{ 32, bank_groups, 1 }, &.{
         .{ "T", .{ .dtype = dt } },                               .{ "K", .{ .int = hidden } },                            .{ "I", .{ .int = inter } },
-        .{ "GS", .{ .int = @intCast(L.gate_up.qp.group_size) } }, .{ "FMT", .{ .int = fmt } },                             .{ "ROWS", .{ .int = bank_rows } },
+        .{ "GS", .{ .int = @intCast(L.gate_up.qp.group_size) } }, .{ "FMT", .{ .int = fmt } },                             .{ "ROWS", .{ .int = upRows(inter) } },
         .{ "BITS", .{ .int = @intCast(L.gate_up.qp.bits) } },     .{ "S", .{ .dtype = ops.dtype(L.gate_up.s) } },          .{ "SCALED", .{ .int = @intFromBool(scaled) } },
         .{ "KSEL", .{ .int = top_k } },                           .{ "E", .{ .int = if (ranked) sh[sh.len - 1] else 1 } }, .{ "SGS", .{ .int = bank_groups } },
-        .{ "ROUTE", .{ .int = @intFromBool(ranked) } },
+        .{ "ROUTE", .{ .int = @intFromBool(ranked) } },       .{ "FAST3", .{ .int = fast3() } },
     });
 }
 
@@ -1977,12 +2020,12 @@ fn expertsWithConsts(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*c
         const st_sh = ops.shape(st);
         const o = try launchGrid(g, &downs_kernel, &.{ act[0], L.down.w, L.down.s, biasesOf(&L.down), sel, dn_scale, weights, m.residual, st, L.mlp_conv, conv_scale, kp, vp, m.op }, 3, .{
             tail_out[0], tail_out[1], .{ .shape = &.{ st_sh[0], st_sh[1], st_sh[2] }, .dtype = .float32 },
-        }, .{ 32, top_k, @divExact(hidden, bank_rows) }, .{ 32, top_k, 1 }, &.{
+        }, .{ 32, top_k, @divExact(hidden, downRows(hidden)) }, .{ 32, top_k, 1 }, &.{
             .{ "T", .{ .dtype = dt } },                        .{ "WT", .{ .dtype = ops.dtype(L.mlp_conv) } },        .{ "I", .{ .int = inter } },
             .{ "D", .{ .int = hidden } },                      .{ "GS", .{ .int = @intCast(L.down.qp.group_size) } }, .{ "FMT", .{ .int = fmt } },
-            .{ "ROWS", .{ .int = bank_rows } },                .{ "KSEL", .{ .int = top_k } },                        .{ "KT", .{ .int = kt } },
+            .{ "ROWS", .{ .int = downRows(hidden) } },               .{ "KSEL", .{ .int = top_k } },                        .{ "KT", .{ .int = kt } },
             .{ "BITS", .{ .int = @intCast(L.down.qp.bits) } }, .{ "S", .{ .dtype = ops.dtype(L.down.s) } },           .{ "SCALED", dn_scaled },
-            .{ "TAIL", .{ .int = 1 } },
+            .{ "TAIL", .{ .int = 1 } },                        .{ "FAST3", .{ .int = fast3() } },
         });
         return .{ .h = o[0], .state = o[2] };
     }

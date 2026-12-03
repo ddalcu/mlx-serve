@@ -32,6 +32,20 @@ pub const Owned = struct {
         for ([_]Array{ l.w, l.s, l.b, l.bias }) |a| try o.own(a);
     }
 
+    /// Swap in a folded weight for a projection (a LoRA fold replaces it at load). If `Owned` already
+    /// holds the old handle it takes the new one in its place, freeing the old; if it does not, the
+    /// weight is not ours yet — `linear`/`proj` will own whatever `l.w` reads at that point, so taking
+    /// it here would make two owners of one handle and `release` would free it twice.
+    pub fn replaceW(o: *Owned, l: *Linear, w: Array) void {
+        const old = l.w;
+        l.w = w;
+        for (o.list.items) |*a| if (a.ctx == old.ctx) {
+            a.* = w;
+            _ = mlx.mlx_array_free(old);
+            return;
+        };
+    }
+
     pub fn release(o: *Owned) void {
         for (o.list.items) |a| _ = mlx.mlx_array_free(a);
         o.list.deinit(gpa);
@@ -121,11 +135,12 @@ pub const Reader = struct {
     }
 
     /// Routed experts stacked under `base` (`[E, out, in]`; dense ones `[E, in, out]`), unowned. A dense bank in a
-    /// quantized pack is refused: the engine gives it the pack's scheme, which no kernel here reads that way.
+    /// quantized pack is refused: the engine gives it the pack's scheme, which no kernel here reads that way. A GGUF
+    /// types each tensor itself, so its float banks are dense.
     pub fn bank(r: *Reader, base: []const u8, in_dim: u32) !Bank {
         const w = try r.weight(base, in_dim);
         if (w.scales.ctx == null) {
-            if (std.mem.eql(u8, r.qctx.block_json.slice(), "{}")) return .{ .w = arr(w.w), .qp = .{ .bits = 0, .group_size = 64 } };
+            if (std.mem.eql(u8, r.qctx.block_json.slice(), "{}") or r.isGguf()) return .{ .w = arr(w.w), .qp = .{ .bits = 0, .group_size = 64 } };
             var x = w;
             r.fmt.release(&x);
             return error.DenseExpertBankUnsupported;
@@ -208,8 +223,8 @@ pub fn bf16Scalar(o: *Owned, v: f32, s: mlx.mlx_stream) !Array {
 }
 
 // Bar: a GGUF set's projections and banks reach the blocks as the format hands them over: ggml blocks beside their
-// sentinel (`QuantMode.gguf`), an affine-coded type's triple as MLX affine at its own widths.
-test "a GGUF's ggml blocks read as the gguf mode, its affine-coded triples as MLX affine" {
+// sentinel (`QuantMode.gguf`), an affine-coded type's triple as MLX affine at its own widths, a float bank dense.
+test "a GGUF's ggml blocks read as the gguf mode, its affine-coded triples as MLX affine, its float banks dense" {
     if (mlx.noGpuBackend()) return error.SkipZigTest;
     const testing = std.testing;
     const resident = @import("../../sdk/weights/resident.zig");
@@ -225,6 +240,9 @@ test "a GGUF's ggml blocks read as the gguf mode, its affine-coded triples as ML
     var dense = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(dense);
     try mlx.check(mlx.mlx_random_normal(&dense, &[_]c_int{ 2, 4, 64 }, 3, .bfloat16, 0, 1, .{ .ctx = null }, s));
+    var float_bank = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_copy(&float_bank, dense, s));
+    try w.put("m.d.weight", float_bank);
     var q = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(q);
     try mlx.check(mlx.mlx_quantize(&q, dense, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(4), "affine", .{}, s));
@@ -250,4 +268,8 @@ test "a GGUF's ggml blocks read as the gguf mode, its affine-coded triples as ML
     };
     try testing.expectEqual(QuantMode.affine, e.qp.mode);
     try testing.expect(e.qp.bits == 4 and e.qp.group_size == 32);
+    // Unsloth's Q8_K_XL keeps some layers' experts BF16.
+    const d = try r.bank("m.d", 64);
+    defer _ = mlx.mlx_array_free(d.w);
+    try testing.expect(d.s.ctx == null and d.qp.bits == 0);
 }
