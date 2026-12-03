@@ -837,6 +837,7 @@ pub const Selector = struct {
         const mlp = self.ubtree_mlp orelse return;
         const vocab: usize = target.config.vocab_size;
         const hidden: c_int = @intCast(target.config.hidden_size);
+        // Bounds transient [chunk, hidden] embeddings and [chunk, factorizer_hidden_width] activations during bind.
         const chunk_max: usize = 16384;
         const n_chunks = (vocab + chunk_max - 1) / chunk_max;
         const pred_parts = try allocator.alloc(mlx.mlx_array, n_chunks);
@@ -921,12 +922,8 @@ fn runFactorizerMlp(emb: mlx.mlx_array, in_t: mlx.mlx_array, out_t: mlx.mlx_arra
     var h = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(h);
     try mlx.check(mlx.mlx_matmul(&h, emb, in_t, s));
-    var sig = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(sig);
-    try mlx.check(mlx.mlx_sigmoid(&sig, h, s));
-    var act = mlx.mlx_array_new();
+    const act = try lilicorr_mod.silu(h, s);
     defer _ = mlx.mlx_array_free(act);
-    try mlx.check(mlx.mlx_multiply(&act, h, sig, s));
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_matmul(&out, act, out_t, s));

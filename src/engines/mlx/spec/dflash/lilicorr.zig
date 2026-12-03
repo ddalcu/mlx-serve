@@ -610,7 +610,7 @@ fn load2(w: *const Weights, key: []const u8) !mlx.mlx_array {
     return out;
 }
 
-fn silu(x: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
+pub fn silu(x: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
     var sg = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(sg);
     try mlx.check(mlx.mlx_sigmoid(&sg, x, s));
