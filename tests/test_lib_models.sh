@@ -64,6 +64,16 @@ ok "skips a present pack past the budget" "$(MAX_MODEL_GB=0 find_fitting_model o
 ok "first fitting candidate wins"         "$(MAX_MODEL_GB=1 find_fitting_model org/none org/big org/small)" "$TMP/b/org/big"
 MAX_MODEL_GB=0 find_fitting_model org/small >/dev/null; ok "nothing fits returns 1" "$?" "1"
 
+echo "── a script whose model is not on the box SKIPs ──"
+# Under set -e, VAR=$(find_model ...) exits the script on a miss before its own SKIP line runs.
+for s in integration_test test_late_system_fold_warning test_lfm3 test_mid_system_cache test_pld_equivalence \
+         test_prefix_cache_disabled test_soak_24h test_stream_keepalive; do
+    out=$(env -u MLX_SERVE_TEST_MODEL -u PLD_TEST_MODEL -u KEEPALIVE_TEST_MODEL -u SOAK_MODEL -u LFM3_MODEL \
+          MLX_SERVE_MODEL_ROOTS="$TMP/none" bash "$(dirname "$0")/$s.sh" 2>&1 </dev/null)
+    rc=$?
+    ok "$s exits 0 with a SKIP" "$rc $(grep -qi skip <<< "$out" && echo SKIP)" "0 SKIP"
+done
+
 unset MLX_SERVE_MODEL_ROOTS
 echo "── default roots ──"
 ok "~/.mlx-serve/models listed first when present" \
