@@ -16,6 +16,8 @@ const row_attn = @import("row_attn.zig");
 const lane_attn = @import("lane_attn.zig");
 const kvq = @import("kv_quant_attn.zig");
 const nax = @import("nax_attention.zig");
+const batched = @import("batched.zig");
+const verify_projection = @import("../linear/verify_projection.zig");
 const int8_attn = @import("../dit/int8_attn.zig");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const kv_view = @import("kv_view.zig");
@@ -2726,6 +2728,599 @@ const nax_registrations = .{
     .{ "msv_nax_attn_256_q8 bf16 (causal, int8 Q/K)", NaxCfg{ .dk = 256, .q8 = true, .gqa = 4 }, qk(&.{ .{ 2, 128, 300 }, .{ 2, 64, 64 } }), &nax_q8 },
 };
 
+// ── multi-slot descriptor batched attention: quant split + chunk merge ──
+
+const BatchedDescCfg = struct {
+    dt: mlx.mlx_dtype = .bfloat16,
+    slots: usize,
+    gqa: usize,
+    d: usize,
+    bits: u32 = 8,
+    gs: usize = 64,
+};
+
+const batched_quant_launch = metal.Launch{
+    .name = "msv_batched_desc_quant_split",
+    .inputs = &batched.QUANT_INPUT_NAMES,
+    .outputs = &.{ "pacc", "pml" },
+    .source = batched.QUANT_SPLIT_SOURCE,
+    .contiguous = false,
+    .tg_bytes = 0,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+const batched_merge_launch = metal.Launch{
+    .name = "msv_batched_desc_merge",
+    .inputs = &batched.MERGE_INPUT_NAMES,
+    .outputs = &.{"out"},
+    .source = batched.MERGE_SOURCE,
+    .contiguous = false,
+    .tg_bytes = (2 * 4 + 4 * 256) * 4,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+/// Metal's `(lk != 0.0f)` join across split simdgroups/chunks: a NaN weight `lk` still participates (`NaN != 0`).
+fn joinMaxNonZero(m: []const f64, l: []const f64, o: []const f64, d: usize, out: []f64, eo: []f64) Row {
+    var mx = -inf;
+    for (m) |x| mx = @max(mx, x);
+    var ls: f64 = 0;
+    var el: f64 = 0;
+    @memset(out, 0);
+    @memset(eo, 0);
+    const sums = spec.gamma(@floatFromInt(m.len + 1), host.U);
+    for (m, l, 0..) |mc, lc, c| {
+        const w = if (lc != 0) @exp(mc - mx) else 0;
+        const eps = if (lc != 0 and w > 0) host.fastExp(mx - mc) + sums else 0;
+        ls += lc * w;
+        el += @abs(lc) * w * eps;
+        for (out, eo, o[c * d ..][0..d]) |*x, *e, v| {
+            x.* += v * w;
+            e.* += @abs(v) * w * eps;
+        }
+    }
+    return .{ .m = mx, .em = 0, .l = ls, .el = el };
+}
+
+fn putSplitOut(want: []f64, mag: ?[]f64, pacc_elems: usize, slot_at: usize, d: usize, st: Row, o: []const f64, eo: []const f64) void {
+    @memcpy(want[slot_at * d ..][0..d], o);
+    want[pacc_elems + slot_at * 2] = st.m;
+    want[pacc_elems + slot_at * 2 + 1] = st.l;
+    if (mag) |m| {
+        for (m[slot_at * d ..][0..d], eo) |*x, e| x.* = host.allowance(e);
+        m[pacc_elems + slot_at * 2] = host.allowance(st.em);
+        m[pacc_elems + slot_at * 2 + 1] = host.allowance(st.el);
+    }
+}
+
+/// Multi-slot descriptor quant split pass (`msv_batched_desc_quant_split`).
+/// rows = kv heads, n = 1 query row per slot, k = longest slot's KV length.
+const BatchedDescSplit = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch,
+    cfg: BatchedDescCfg,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    scale: f64 = 0,
+    lens: [batched.QUANT_CHUNK_MAX]usize = undefined,
+    caps: [batched.QUANT_CHUNK_MAX]usize = undefined,
+    q: []f64 = &.{},
+    ks: [batched.QUANT_CHUNK_MAX][]f64 = undefined,
+    vs: [batched.QUANT_CHUNK_MAX][]f64 = undefined,
+    kes: [batched.QUANT_CHUNK_MAX][]f64 = undefined,
+    ves: [batched.QUANT_CHUNK_MAX][]f64 = undefined,
+    kqs: [batched.QUANT_CHUNK_MAX]host.Quant = undefined,
+    vqs: [batched.QUANT_CHUNK_MAX]host.Quant = undefined,
+    args: [2 + 6 * batched.QUANT_CHUNK_MAX]mlx.mlx_array = undefined,
+    owned: [6 * batched.QUANT_CHUNK_MAX]mlx.mlx_array = @splat(.{ .ctx = null }),
+    n_owned: usize = 0,
+
+    fn init(a: std.mem.Allocator, launch: *const metal.Launch, cfg: BatchedDescCfg) BatchedDescSplit {
+        return .{ .rig = metal.Rig.init(a), .launch = launch, .cfg = cfg, .arena = .init(a) };
+    }
+
+    fn freeOwned(self: *BatchedDescSplit) void {
+        for (self.owned[0..self.n_owned]) |*x| if (x.ctx != null) {
+            _ = mlx.mlx_array_free(x.*);
+            x.* = .{ .ctx = null };
+        };
+        self.n_owned = 0;
+    }
+
+    pub fn deinit(self: *BatchedDescSplit) void {
+        self.freeOwned();
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    fn fillSlotLens(self: *const BatchedDescSplit, shape: Shape, out_lens: *[batched.QUANT_CHUNK_MAX]c_int) void {
+        const c = self.cfg;
+        for (0..c.slots) |bb| {
+            const len = if (bb + 1 == c.slots) shape.k else @max(shape.n, shape.k * (bb + 1) / c.slots);
+            out_lens[bb] = @intCast(len);
+        }
+    }
+
+    fn planOf(self: *const BatchedDescSplit, shape: Shape) ?batched.WorkPlan {
+        const c = self.cfg;
+        if (shape.rows < 1 or shape.n != 1 or shape.k < 1 or c.slots > batched.QUANT_CHUNK_MAX) return null;
+        var slot_lens: [batched.QUANT_CHUNK_MAX]c_int = undefined;
+        self.fillSlotLens(shape, &slot_lens);
+        const hkv: c_int = @intCast(shape.rows);
+        const hq: c_int = @intCast(shape.rows * c.gqa);
+        return batched.descBuildWorkPlan(slot_lens[0..c.slots], hq, hkv);
+    }
+
+    pub fn geometry(self: *const BatchedDescSplit, shape: Shape) ?metal.Geometry {
+        const plan = self.planOf(shape) orelse return null;
+        const c = self.cfg;
+        const total_w: c_int = @intCast(plan.total_work);
+        const hkv: c_int = @intCast(shape.rows);
+        const hq: c_int = @intCast(shape.rows * c.gqa);
+        const d: c_int = @intCast(c.d);
+        const rl = batched.descRowLayout(@intCast(c.gqa));
+        var g = metal.Geometry{
+            .grid = .{ total_w * 32 * rl.nsg, hkv, 1 },
+            .tg = .{ 32 * rl.nsg, 1, 1 },
+        };
+        g.out(&.{ total_w, hq, d }, .float32);
+        g.out(&.{ total_w, hq, 2 }, .float32);
+        g.dtype("T", c.dt);
+        g.int("D", c.d);
+        g.int("R", rl.r_per_tg);
+        g.int("NSG", rl.nsg);
+        g.int("BITS", c.bits);
+        g.int("GS", c.gs);
+        return g;
+    }
+
+    pub fn prepare(self: *BatchedDescSplit, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        self.freeOwned();
+        const a = self.arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const c = self.cfg;
+        const hkv = shape.rows;
+        const hq = hkv * c.gqa;
+        const kl = shape.k;
+        self.scale = host.rt(.float32, 1 / @sqrt(@as(f64, @floatFromInt(c.d))));
+
+        if (fill == .stress) {
+            self.q = try a.alloc(f64, c.slots * hq * c.d);
+            for (self.q, 0..) |*x, i| x.* = if (i % c.d < c.d / 2) @as(f64, 151) else -@as(f64, 151);
+        } else {
+            self.q = try host.uniform(a, rng, c.slots * hq * c.d, -2, 2, c.dt);
+        }
+        if (fill == .nonfinite) host.plant(self.q, c.slots * hq, c.d);
+
+        for (0..c.slots) |bb| {
+            const len = if (bb + 1 == c.slots) kl else @max(@as(usize, 1), kl * (bb + 1) / c.slots);
+            self.lens[bb] = len;
+            self.caps[bb] = len + 24;
+            const rows = hkv * len;
+            for ([2]*host.Quant{ &self.kqs[bb], &self.vqs[bb] }, [2]*[]f64{ &self.ks[bb], &self.vs[bb] }, [2]*[]f64{ &self.kes[bb], &self.ves[bb] }, 0..) |qt, dst, derr, i| {
+                qt.* = try host.quantize(a, rng, rows, c.d, c.bits, c.gs, c.dt);
+                if (fill == .stress) {
+                    @memset(qt.scales, 1);
+                    @memset(qt.biases, 0);
+                }
+                if (fill == .nonfinite and bb == 0 and i == 1) host.plant(qt.scales, rows, c.d / c.gs);
+                const q_codes = try a.alloc(u32, rows * c.d);
+                const top: u32 = (@as(u32, 1) << @intCast(c.bits)) - 1;
+                for (q_codes) |*x| x.* = if (fill == .stress) rng.uintAtMost(u32, 14) else rng.uintAtMost(u32, top);
+                if (fill == .stress and i == 0) {
+                    const half = c.d / 2;
+                    for (0..rows) |r| for (0..half) |j| {
+                        q_codes[r * c.d + half + j] = q_codes[r * c.d + j] + @as(u32, if (j < 2) rng.uintLessThan(u32, 2) else 0);
+                    };
+                }
+                host.dequant(qt, rows, c.d, c.bits, c.gs, q_codes);
+                dst.* = try a.alloc(f64, qt.w.len);
+                derr.* = try a.alloc(f64, qt.w.len);
+                for (dst.*, derr.*, qt.w) |*v, *e, w| {
+                    v.* = w;
+                    e.* = host.U * @abs(w);
+                }
+            }
+        }
+        try self.bind();
+        return true;
+    }
+
+    fn bind(self: *BatchedDescSplit) !void {
+        const rig = &self.rig;
+        rig.reset();
+        const a = self.arena.allocator();
+        const st = rig.stream();
+        const c = self.cfg;
+        const hkv = cInt(self.shape.rows);
+        const hq = hkv * cInt(c.gqa);
+        const d = cInt(c.d);
+
+        self.args[0] = try rig.input(c.dt, &.{ cInt(c.slots), hq, 1, d }, self.q);
+
+        const plan = self.planOf(self.shape).?;
+        const work_off: usize = 7 + 2 * batched.QUANT_CHUNK_MAX;
+        const n_meta = work_off + 3 * plan.total_work;
+        const meta_vals = try a.alloc(f64, n_meta);
+        @memset(meta_vals, 0);
+        meta_vals[0] = @floatFromInt(plan.total_work);
+        meta_vals[1] = @floatFromInt(hq);
+        meta_vals[3] = @floatFromInt(c.gqa);
+        const scale_bits: i32 = @bitCast(@as(f32, @floatCast(self.scale)));
+        meta_vals[4] = @floatFromInt(scale_bits);
+        meta_vals[6] = @floatFromInt(work_off);
+        for (0..plan.total_work) |w| {
+            meta_vals[work_off + 3 * w] = @floatFromInt(plan.items[w].bb);
+            meta_vals[work_off + 3 * w + 1] = @floatFromInt(plan.items[w].s0);
+            meta_vals[work_off + 3 * w + 2] = @floatFromInt(plan.items[w].s1);
+        }
+
+        const wpr = cInt(c.d * c.bits / 32);
+        const gpr = cInt(c.d / c.gs);
+        var q_slots: [batched.QUANT_CHUNK_MAX][6]mlx.mlx_array = undefined;
+        for (0..c.slots) |bb| {
+            const len = self.lens[bb];
+            const cap = self.caps[bb];
+            for ([_]*const host.Quant{ &self.kqs[bb], &self.vqs[bb] }, 0..) |qt, i| {
+                const parts = [_]struct { mlx.mlx_dtype, c_int, []const f64, usize }{
+                    .{ .uint32, wpr, qt.words, c.d * c.bits / 32 },
+                    .{ c.dt, gpr, qt.scales, c.d / c.gs },
+                    .{ c.dt, gpr, qt.biases, c.d / c.gs },
+                };
+                for (parts, 0..) |p, j| {
+                    const buf = try a.alloc(f64, self.shape.rows * cap * p[3]);
+                    @memset(buf, 0);
+                    for (0..self.shape.rows) |h| @memcpy(buf[h * cap * p[3] ..][0 .. len * p[3]], p[2][h * len * p[3] ..][0 .. len * p[3]]);
+                    const full = try rig.input(p[0], &.{ 1, hkv, cInt(cap), p[1] }, buf);
+                    self.owned[self.n_owned] = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_slice(&self.owned[self.n_owned], full, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, hkv, cInt(len), p[1] }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, st));
+                    q_slots[bb][i * 3 + j] = self.owned[self.n_owned];
+                    self.n_owned += 1;
+                }
+            }
+        }
+        for (0..batched.QUANT_CHUNK_MAX) |i| {
+            const idx = if (i < c.slots) i else 0;
+            meta_vals[7 + 2 * i] = @floatFromInt(self.lens[idx]);
+            meta_vals[7 + 2 * i + 1] = @floatFromInt(self.caps[idx]);
+            self.args[2 + i] = q_slots[idx][0];
+            self.args[2 + batched.QUANT_CHUNK_MAX + i] = q_slots[idx][1];
+            self.args[2 + 2 * batched.QUANT_CHUNK_MAX + i] = q_slots[idx][2];
+            self.args[2 + 3 * batched.QUANT_CHUNK_MAX + i] = q_slots[idx][3];
+            self.args[2 + 4 * batched.QUANT_CHUNK_MAX + i] = q_slots[idx][4];
+            self.args[2 + 5 * batched.QUANT_CHUNK_MAX + i] = q_slots[idx][5];
+        }
+        self.args[1] = try rig.input(.int32, &.{@intCast(n_meta)}, meta_vals);
+    }
+
+    pub fn run(self: *BatchedDescSplit) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const BatchedDescSplit) usize {
+        const plan = self.planOf(self.shape).?;
+        const hq = self.shape.rows * self.cfg.gqa;
+        return plan.total_work * hq * self.shape.n * (self.cfg.d + 2);
+    }
+
+    fn emit(self: *const BatchedDescSplit, want: []f64, mag: ?[]f64, sim: Sim) !void {
+        const a = self.rig.a;
+        const c = self.cfg;
+        const d = c.d;
+        const hkv = self.shape.rows;
+        const hq = hkv * c.gqa;
+        const seq = self.shape.n;
+        const plan = self.planOf(self.shape).?;
+        const pacc_elems = plan.total_work * hq * seq * d;
+
+        const max_len = self.shape.k;
+        const keys = try a.alloc(Key, max_len);
+        defer a.free(keys);
+        const ends = try a.alloc(usize, max_len);
+        defer a.free(ends);
+        const terms = try a.alloc(f64, d);
+        defer a.free(terms);
+        const qs = try a.alloc(f64, d);
+        defer a.free(qs);
+        const o_fin = try a.alloc(f64, d);
+        defer a.free(o_fin);
+        const eo_fin = try a.alloc(f64, d);
+        defer a.free(eo_fin);
+
+        for (0..plan.total_work) |w| {
+            const item = plan.items[w];
+            const bb: usize = @intCast(item.bb);
+            const len = self.lens[bb];
+            const s0: usize = @intCast(item.s0);
+            const s1: usize = @intCast(item.s1);
+            for (0..hkv) |hk| for (0..c.gqa) |gi| {
+                const qh = hk * c.gqa + gi;
+                const qrow = self.q[(bb * hq + qh) * d ..][0..d];
+                for (qs, qrow) |*x, y| x.* = host.rt(.float32, y * self.scale);
+                var nk: usize = 0;
+                for (s0..s1) |t| {
+                    const krow = self.ks[bb][(hk * len + t) * d ..][0..d];
+                    const kerr = self.kes[bb][(hk * len + t) * d ..][0..d];
+                    const vrow = self.vs[bb][(hk * len + t) * d ..][0..d];
+                    const verr = self.ves[bb][(hk * len + t) * d ..][0..d];
+                    const x = dotErr(qs, krow, kerr, 1, d, 0, sim, terms);
+                    keys[nk] = .{ .s = x.v, .e = x.e, .v = vrow, .ve = verr };
+                    ends[nk] = nk + 1;
+                    nk += 1;
+                }
+                const fin = online(.{}, .{ .m = -inf }, keys[0..nk], ends[0..nk], o_fin, eo_fin);
+                const slot_at = w * hq + qh;
+                putSplitOut(want, mag, pacc_elems, slot_at, d, fin, o_fin, eo_fin);
+            };
+        }
+    }
+
+    pub fn reference(self: *const BatchedDescSplit, want: []f64, mag: []f64) !void {
+        try self.emit(want, mag, null);
+    }
+
+    pub fn simulate(self: *const BatchedDescSplit, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+        try self.emit(out, null, .{ .acc = acc, .order = order });
+    }
+
+    /// Runs the split pass and feeds its output into `batched.mergeChunks` to match `wrapper()`.
+    fn merged(self: *BatchedDescSplit) ![]const u8 {
+        try self.run();
+        const c = self.cfg;
+        const plan = self.planOf(self.shape).?;
+        var slots: [batched.QUANT_CHUNK_MAX]batched.MergeSlot = undefined;
+        for (0..c.slots) |bb| {
+            slots[bb] = .{ .ch = 0, .w_start = plan.slots[bb].start, .w_count = plan.slots[bb].count };
+        }
+        const merged_out = try batched.mergeChunks(
+            self.rig.stream(),
+            &.{self.rig.output(0)},
+            &.{self.rig.output(1)},
+            slots[0..c.slots],
+            @intCast(self.shape.rows * c.gqa),
+            @intCast(c.d),
+            c.dt,
+        );
+        defer _ = mlx.mlx_array_free(merged_out);
+        return self.rig.bytesOf(&.{merged_out});
+    }
+
+    fn wrapper(self: *BatchedDescSplit) ![]const u8 {
+        const saved_gen = device.device_gen_override;
+        const saved_arch = verify_projection.arch_override;
+        device.device_gen_override = .{ .gen = 17, .phone = false };
+        verify_projection.arch_override = "applegpu_g17d";
+        defer {
+            device.device_gen_override = saved_gen;
+            verify_projection.arch_override = saved_arch;
+        }
+        const c = self.cfg;
+        var views: [batched.QUANT_CHUNK_MAX]kv_view.DenseKVView = undefined;
+        var packed_reads: [batched.QUANT_CHUNK_MAX]bool = @splat(true);
+        for (0..c.slots) |bb| {
+            views[bb] = .{
+                .k = .{ .ctx = null },
+                .v = .{ .ctx = null },
+                .owned = false,
+                .k_triple_q = self.args[2 + bb],
+                .k_triple_scales = self.args[2 + batched.QUANT_CHUNK_MAX + bb],
+                .k_triple_biases = self.args[2 + 2 * batched.QUANT_CHUNK_MAX + bb],
+                .v_triple_q = self.args[2 + 3 * batched.QUANT_CHUNK_MAX + bb],
+                .v_triple_scales = self.args[2 + 4 * batched.QUANT_CHUNK_MAX + bb],
+                .v_triple_biases = self.args[2 + 5 * batched.QUANT_CHUNK_MAX + bb],
+                .has_quant_triple = true,
+                .kv_cap = @intCast(self.caps[bb]),
+                .bits = @intCast(c.bits),
+                .group_size = @intCast(c.gs),
+            };
+        }
+        const got = (try batched.descBatchedAttn(
+            self.rig.stream(),
+            self.args[0],
+            views[0..c.slots],
+            packed_reads[0..c.slots],
+            1,
+            @floatCast(self.scale),
+        )) orelse return error.ExpectedDescAttn;
+        defer _ = mlx.mlx_array_free(got);
+        return self.rig.bytesOf(&.{got});
+    }
+};
+
+fn batchedSplitSpec(comptime name: []const u8, cfg: BatchedDescCfg, served: []const Shape) spec.Spec {
+    return .{
+        .name = name,
+        .accum = .f32,
+        .depth = host.depthOne,
+        .out = .f32,
+        .tiles = .{ .{}, .{}, .{ .size = 64, .min = 64 } },
+        .served = served,
+        .sums = if (cfg.d == 128) .{
+            .f16 = 0,
+            .bf16 = 0,
+            .exact = false,
+            .why = "q is staged as q / sqrt(128) in f32, so no input makes its sums exact in f32",
+        } else .{ .exact = false },
+    };
+}
+
+const BatchedMergeCfg = struct { dt: mlx.mlx_dtype = .bfloat16, hq: usize, d: usize, nch: usize };
+
+/// Multi-chunk merge (`msv_batched_desc_merge`). rows = total slots, n = hq, k = nsplit.
+const BatchedDescMerge = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch,
+    cfg: BatchedMergeCfg,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    starts: [batched.MERGE_MAX_CHUNKS]usize = @splat(0),
+    lens: [batched.MERGE_MAX_CHUNKS]usize = @splat(0),
+    m: []f64 = &.{},
+    l: []f64 = &.{},
+    o: []f64 = &.{},
+    args: [2 * batched.MERGE_MAX_CHUNKS + 1]mlx.mlx_array = undefined,
+
+    fn init(a: std.mem.Allocator, launch: *const metal.Launch, cfg: BatchedMergeCfg) BatchedDescMerge {
+        return .{ .rig = metal.Rig.init(a), .launch = launch, .cfg = cfg, .arena = .init(a) };
+    }
+
+    pub fn deinit(self: *BatchedDescMerge) void {
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    pub fn geometry(self: *const BatchedDescMerge, shape: Shape) ?metal.Geometry {
+        const c = self.cfg;
+        if (shape.rows < c.nch or shape.rows > c.nch * batched.QUANT_CHUNK_MAX) return null;
+        if (shape.n != c.hq or shape.k < 1) return null;
+        var g = metal.Geometry{
+            .grid = .{ 32 * 4, cInt(shape.n), cInt(shape.rows) },
+            .tg = .{ 32 * 4, 1, 1 },
+        };
+        g.out(&.{ cInt(shape.rows), cInt(c.hq), 1, cInt(c.d) }, c.dt);
+        g.dtype("T", c.dt);
+        g.int("D", c.d);
+        return g;
+    }
+
+    pub fn prepare(self: *BatchedDescMerge, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rows = shape.rows * shape.n;
+        try drawStates(a, prng.random(), rows, shape.k, self.cfg.d, fill, &self.m, &self.l, &self.o);
+
+        self.rig.reset();
+        const rig = &self.rig;
+        const c = self.cfg;
+        const meta_vals = try a.alloc(f64, @max(@as(usize, 8), 2 + 3 * shape.rows));
+        @memset(meta_vals, 0);
+        meta_vals[0] = @floatFromInt(shape.rows);
+        meta_vals[1] = @floatFromInt(c.hq);
+        var start: usize = 0;
+        var paccs: [batched.MERGE_MAX_CHUNKS]mlx.mlx_array = undefined;
+        var pmls: [batched.MERGE_MAX_CHUNKS]mlx.mlx_array = undefined;
+        for (0..c.nch) |ch| {
+            const rem_ch = c.nch - ch;
+            const rem_slots = shape.rows - start;
+            const len = (rem_slots + rem_ch - 1) / rem_ch;
+            self.starts[ch] = start;
+            self.lens[ch] = len;
+
+            const ch_work = len * shape.k;
+            const pacc_vals = try a.alloc(f64, ch_work * shape.n * c.d);
+            const pml_vals = try a.alloc(f64, ch_work * shape.n * 2);
+            for (0..len) |sb| {
+                const slot = start + sb;
+                meta_vals[2 + 3 * slot] = @floatFromInt(ch);
+                meta_vals[2 + 3 * slot + 1] = @floatFromInt(sb * shape.k);
+                meta_vals[2 + 3 * slot + 2] = @floatFromInt(shape.k);
+                for (0..shape.n) |row| {
+                    const mr_base = (slot * shape.n + row) * shape.k;
+                    for (0..shape.k) |wk| {
+                        const w = sb * shape.k + wk;
+                        const dst = w * shape.n + row;
+                        pml_vals[2 * dst] = self.m[mr_base + wk];
+                        pml_vals[2 * dst + 1] = self.l[mr_base + wk];
+                        @memcpy(pacc_vals[dst * c.d ..][0..c.d], self.o[(mr_base + wk) * c.d ..][0..c.d]);
+                    }
+                }
+            }
+            paccs[ch] = try rig.input(.float32, &.{ cInt(ch_work), cInt(shape.n), cInt(c.d) }, pacc_vals);
+            pmls[ch] = try rig.input(.float32, &.{ cInt(ch_work), cInt(shape.n), 2 }, pml_vals);
+            start += len;
+        }
+        for (0..batched.MERGE_MAX_CHUNKS) |i| {
+            const idx = if (i < c.nch) i else 0;
+            self.args[2 * i] = paccs[idx];
+            self.args[2 * i + 1] = pmls[idx];
+        }
+        self.args[2 * batched.MERGE_MAX_CHUNKS] = try rig.input(.int32, &.{cInt(meta_vals.len)}, meta_vals);
+        return true;
+    }
+
+    pub fn run(self: *BatchedDescMerge) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const BatchedDescMerge) usize {
+        return self.shape.rows * self.shape.n * self.cfg.d;
+    }
+
+    fn emit(self: *const BatchedDescMerge, want: []f64, mag: ?[]f64, sim: Sim) !void {
+        const d = self.cfg.d;
+        const nch = self.shape.k;
+        const a = self.rig.a;
+        const eo = try a.alloc(f64, d);
+        defer a.free(eo);
+        const t = try a.alloc(f64, nch);
+        defer a.free(t);
+        for (0..self.shape.rows * self.shape.n) |r| {
+            const out = want[r * d ..][0..d];
+            var st = joinMaxNonZero(self.m[r * nch ..][0..nch], self.l[r * nch ..][0..nch], self.o[r * nch * d ..][0 .. nch * d], d, out, eo);
+            if (sim) |x| {
+                for (t, 0..) |*v, c| v.* = self.l[r * nch + c];
+                st.l = spec.sumIn(x.acc, x.order, t);
+                for (out, 0..) |*y, i| {
+                    for (t, 0..) |*v, c| v.* = self.o[(r * nch + c) * d + i];
+                    y.* = spec.sumIn(x.acc, x.order, t);
+                }
+            }
+            normalize(st, out, eo);
+            if (mag) |m| for (m[r * d ..][0..d], eo) |*x, e| {
+                x.* = host.allowance(e);
+            };
+        }
+    }
+
+    pub fn reference(self: *const BatchedDescMerge, want: []f64, mag: []f64) !void {
+        try self.emit(want, mag, null);
+    }
+
+    pub fn simulate(self: *const BatchedDescMerge, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+        try self.emit(out, null, .{ .acc = acc, .order = order });
+    }
+};
+
+fn batchedMergeSpec(comptime name: []const u8, cfg: BatchedMergeCfg, served: []const Shape) spec.Spec {
+    return .{
+        .name = name,
+        .accum = .f32,
+        .depth = host.depthOne,
+        .out = host.elemOf(cfg.dt),
+        .served = served,
+        .sums = .{ .exact = false },
+    };
+}
+
+const bd_quant_8_128_c = BatchedDescCfg{ .slots = 4, .gqa = 2, .d = 128, .bits = 8, .gs = 64 };
+const bd_quant_4_128_f16 = BatchedDescCfg{ .dt = .float16, .slots = 4, .gqa = 4, .d = 128, .bits = 4, .gs = 64 };
+const bd_quant_8_256_c = BatchedDescCfg{ .slots = 4, .gqa = 6, .d = 256, .bits = 8, .gs = 64 };
+const bd_quant_4_256_c = BatchedDescCfg{ .slots = 4, .gqa = 6, .d = 256, .bits = 4, .gs = 64 };
+const bd_merge_bf16_128_c = BatchedMergeCfg{ .hq = 12, .d = 128, .nch = 2 };
+const bd_merge_bf16_256_c = BatchedMergeCfg{ .hq = 12, .d = 256, .nch = 4 };
+const bd_merge_f16_128_c = BatchedMergeCfg{ .dt = .float16, .hq = 8, .d = 128, .nch = 2 };
+
+const batched_split_registrations = .{
+    .{ "msv_batched_desc_quant_split bf16 (4 slots, 8-bit, DK 128, GQA 2)", bd_quant_8_128_c, qk(&.{ .{ 2, 1, 2048 }, .{ 2, 1, 2176 } }), &batched_quant_launch },
+    .{ "msv_batched_desc_quant_split f16 (4 slots, 4-bit, DK 128, GQA 4)", bd_quant_4_128_f16, qk(&.{ .{ 2, 1, 2048 }, .{ 2, 1, 2176 } }), &batched_quant_launch },
+    .{ "msv_batched_desc_quant_split bf16 (4 slots, 8-bit, DK 256, GQA 6)", bd_quant_8_256_c, qk(&.{ .{ 2, 1, 2048 }, .{ 2, 1, 2240 } }), &batched_quant_launch },
+    .{ "msv_batched_desc_quant_split bf16 (4 slots, 4-bit, DK 256, GQA 6)", bd_quant_4_256_c, qk(&.{ .{ 2, 1, 2048 }, .{ 2, 1, 2176 } }), &batched_quant_launch },
+};
+
+const batched_merge_registrations = .{
+    .{ "msv_batched_desc_merge bf16 (2 chunks, DK 128)", bd_merge_bf16_128_c, qk(&.{ .{ 8, 12, 8 }, .{ 7, 12, 16 } }) },
+    .{ "msv_batched_desc_merge bf16 (4 chunks, DK 256)", bd_merge_bf16_256_c, qk(&.{ .{ 16, 12, 8 }, .{ 13, 12, 16 } }) },
+    .{ "msv_batched_desc_merge f16 (2 chunks, DK 128)", bd_merge_f16_128_c, qk(&.{ .{ 8, 8, 8 }, .{ 6, 8, 16 } }) },
+};
+
 pub fn register(set: *kc.Set) !void {
     const a = set.a;
     inline for (gate_registrations) |r| try set.add(Gate, .init(a, r[3], r[1]), gateSpec(r[0], r[1], r[2]), null);
@@ -2739,6 +3334,8 @@ pub fn register(set: *kc.Set) !void {
         sp.nax = r[2] != .merge;
         try set.add(Lane, .init(a, r[1], r[2], r[3], r[4]), sp, null);
     }
+    inline for (batched_split_registrations) |r| try set.add(BatchedDescSplit, .init(a, r[3], r[1]), batchedSplitSpec(r[0], r[1], r[2]), null);
+    inline for (batched_merge_registrations) |r| try set.add(BatchedDescMerge, .init(a, &batched_merge_launch, r[1]), batchedMergeSpec(r[0], r[1], r[2]), null);
 }
 
 // ── tests ──
@@ -2752,7 +3349,7 @@ test "kernel contract attention: each declared launch is the shipped wrapper's, 
     defer set.deinit();
     try register(&set);
     var at: usize = 0;
-    inline for (.{ .{ Gate, gate_registrations.len }, .{ A256, a256_registrations.len }, .{ RowPart, row_registrations.len }, .{ RowMerge, 1 }, .{ Qkv, qkv_registrations.len }, .{ NaxAttn, nax_registrations.len }, .{ Lane, lane_registrations.len } }) |fam| {
+    inline for (.{ .{ Gate, gate_registrations.len }, .{ A256, a256_registrations.len }, .{ RowPart, row_registrations.len }, .{ RowMerge, 1 }, .{ Qkv, qkv_registrations.len }, .{ NaxAttn, nax_registrations.len }, .{ Lane, lane_registrations.len }, .{ BatchedDescSplit, batched_split_registrations.len }, .{ BatchedDescMerge, batched_merge_registrations.len } }) |fam| {
         for (set.kernels.items[at..][0..fam[1]]) |k| {
             const t: *fam[0] = @ptrCast(@alignCast(k.ctx));
             // The NAX wrappers decline on a GPU without NAX.
@@ -2764,11 +3361,11 @@ test "kernel contract attention: each declared launch is the shipped wrapper's, 
                 if (fam[0] == NaxAttn and t.cfg.q8) try t.quantizeLikeWrapper();
                 // A wrapper that declines here (a lane this GPU lacks) is never launched by the engine on it.
                 if (fam[0] == Qkv) _ = t.wrapper() catch |e| if (e == error.Declined) continue else return e;
-                const ours, const theirs = if (fam[0] == RowMerge) continue else if (fam[0] == NaxAttn) switch (t.cfg.phase) {
+                const ours, const theirs = if (fam[0] == RowMerge or fam[0] == BatchedDescMerge) continue else if (fam[0] == NaxAttn) switch (t.cfg.phase) {
                     // The passes ride the last pass's registration.
                     .out, .through => continue,
                     .single, .in => .{ try t.declared(a), try t.wrapper() },
-                } else if (fam[0] == Qkv)
+                } else if (fam[0] == BatchedDescSplit or fam[0] == Qkv)
                     .{ try a.dupe(u8, try t.merged()), try t.wrapper() }
                 else if (fam[0] == RowPart)
                     .{ try t.chained(a), try t.wrapper() }

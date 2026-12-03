@@ -32,6 +32,20 @@ pub const Owned = struct {
         for ([_]Array{ l.w, l.s, l.b, l.bias }) |a| try o.own(a);
     }
 
+    /// Swap in a folded weight for a projection (a LoRA fold replaces it at load). If `Owned` already
+    /// holds the old handle it takes the new one in its place, freeing the old; if it does not, the
+    /// weight is not ours yet — `linear`/`proj` will own whatever `l.w` reads at that point, so taking
+    /// it here would make two owners of one handle and `release` would free it twice.
+    pub fn replaceW(o: *Owned, l: *Linear, w: Array) void {
+        const old = l.w;
+        l.w = w;
+        for (o.list.items) |*a| if (a.ctx == old.ctx) {
+            a.* = w;
+            _ = mlx.mlx_array_free(old);
+            return;
+        };
+    }
+
     pub fn release(o: *Owned) void {
         for (o.list.items) |a| _ = mlx.mlx_array_free(a);
         o.list.deinit(gpa);

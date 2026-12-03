@@ -44,6 +44,7 @@ const llama_policy = @import("engines/llama/policy.zig");
 const gen_mod = @import("host/media_jobs/gen.zig");
 const cli_mod = @import("host/cli/cli.zig");
 const keyfile = @import("host/keyfile.zig");
+const lora_stack = @import("sdk/weights/lora.zig");
 
 // codesign names an executable after its embedded Info.plist; without one it makes up a new name for
 // every build, and the Neural Engine keeps compiled programs per signing name: each app update
@@ -155,8 +156,9 @@ fn printUsage(io: std.Io) void {
         \\                      [--rank k --size n] (default 1 of 2; past a pair
         \\                      --device lists the port facing each rank, own `-`)
         \\                      [--model-dir <dir>]... (default ~/.mlx-serve/models)
-        \\  dist-probe          Measure the RDMA link: --rank 0|1 --coordinator
-        \\                      <ip:port> --device <rdma_enX> [--soak N]
+        \\  dist-probe          Measure the RDMA link: --rank R [--size N]
+        \\                      --coordinator <ip:port> --device <rdma_enX>
+        \\                      [--ring] [--soak N | --soak-secs S] [--chain]
         \\  launch <agent>      Configure + launch a coding agent CLI against the
         \\                      local server (claude, pi, omp, opencode, codex,
         \\                      hermes, aider, zcode); starts the MLX-Serve app if the
@@ -168,6 +170,13 @@ fn printUsage(io: std.Io) void {
         \\
         \\Options:
         \\  --model <dir>       Path to MLX model directory
+        \\  --lora <spec>       Apply a LoRA adapter (PEFT or mlx-lm) to the model: a
+        \\                      directory with adapter_config.json, or a safetensors
+        \\                      file; optional trailing :<scale> overrides its scale
+        \\  --lora-module <a>=<spec>[:<scale>]
+        \\                      Serve an adapter as its own model named <alias>
+        \\                      beside the base (one resident base, repeatable;
+        \\                      request model "<alias>")
         \\  --serve             Start HTTP server mode (the default unless --prompt)
         \\  --host <ip>         IPv4 bind address or localhost (default: 0.0.0.0 —
         \\                      open to the local network; a future version will
@@ -585,7 +594,7 @@ fn printUsage(io: std.Io) void {
         \\  --dist-device <rdma_enX>  The RDMA port facing the worker (`ibv_devinfo`)
         \\  --dist-split <n>    Pipeline: layers kept here (default: by free memory)
         \\  --dist-size <n>     Macs in the group, this one included (default 2).
-        \\                        Past 2: DeepSeek-V4.1 with --dist tensor only;
+        \\                        Past 2: --dist pipeline or DeepSeek-V4.1 --dist tensor;
         \\                        --dist-device lists the port facing each rank
         \\                        in rank order, this Mac's own `-` (rank 0), and
         \\                        each worker runs `worker --rank k --size n`
@@ -601,6 +610,34 @@ fn printUsage(io: std.Io) void {
         \\
     ) catch {};
     stdout_w.interface.flush() catch {};
+}
+
+/// A CLI adapter path is absolute like `--model` has to be: a relative spec resolves against the
+/// process's cwd ONCE, at launch — the server cwd a client can never see never names an adapter.
+fn loraAbs(io: std.Io, allocator: std.mem.Allocator, path: []const u8) []const u8 {
+    if (std.fs.path.isAbsolute(path)) return path;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = std.Io.Dir.cwd().realPathFile(io, path, &buf) catch |e| loraRefuse(e, path);
+    return allocator.dupe(u8, buf[0..n]) catch @panic("out of memory");
+}
+
+/// The launch's adapter-path check: a spec counts as found only when it RESOLVES to a readable
+/// weights file — a PEFT directory layout included (`validatePath` alone refuses directories).
+fn loraAdmit(io: std.Io, allocator: std.mem.Allocator, spec: []const u8) !void {
+    const weights = lora_stack.resolveAdapterWeights(io, allocator, spec) catch |e| return e;
+    allocator.free(weights);
+}
+
+/// An alias that names a real model id can never select its adapter — the registry id wins at
+/// resolve time — so a colliding alias refuses the launch instead of letting the flag lie.
+fn loraRefuseShadow(alias: []const u8) noreturn {
+    log.err("--lora-module alias '{s}' shadows a model id; rename the alias\n", .{alias});
+    std.process.exit(1);
+}
+
+fn loraRefuse(e: anyerror, path: []const u8) noreturn {
+    log.err("adapter not found ({s}): '{s}'\n", .{ @errorName(e), path });
+    std.process.exit(1);
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -718,6 +755,12 @@ pub fn main(init: std.process.Init) !void {
 
     var model_dir: []const u8 = DEFAULT_MODEL_DIR;
     var models_root: ?[]const u8 = null; // --model-dir for plan 05 discovery
+    // The launch's PEFT adapters (`--lora`, `--lora-module`), applied to the model the launch
+    // resolves; read by every load through `sdk/weights/lora.zig`.
+    var lora_single: ?lora_stack.LaunchSingle = null;
+    var lora_modules: [lora_stack.MAX_LORAS]lora_stack.LaunchModule = undefined;
+    var lora_module_n: usize = 0;
+    var model_explicit = false;
     // Additional `--model-dir` folders, scanned after the first. Fixed-size:
     // a handful of library folders is the shape this serves, and a bound the
     // parser enforces beats an allocation the arg loop has to unwind.
@@ -826,6 +869,30 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--model") and i + 1 < args.len) {
             i += 1;
             model_dir = args[i];
+            model_explicit = true;
+        } else if (std.mem.eql(u8, args[i], "--lora") and i + 1 < args.len) {
+            i += 1;
+            const spec = lora_stack.parseSpec(args[i]) catch |e| {
+                log.err("--lora takes <adapter dir or safetensors>[:<scale>] ({s}): '{s}'\n", .{ @errorName(e), args[i] });
+                std.process.exit(1);
+            };
+            lora_single = .{ .path = spec.path, .scale = spec.scale };
+        } else if (std.mem.eql(u8, args[i], "--lora-module") and i + 1 < args.len) {
+            i += 1;
+            const eq = std.mem.indexOfScalar(u8, args[i], '=') orelse {
+                log.err("--lora-module takes <alias>=<adapter dir or safetensors>[:<scale>], got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+            const spec = lora_stack.parseSpec(args[i][eq + 1 ..]) catch |e| {
+                log.err("--lora-module takes <alias>=<adapter dir or safetensors>[:<scale>] ({s}): '{s}'\n", .{ @errorName(e), args[i] });
+                std.process.exit(1);
+            };
+            if (lora_module_n == lora_stack.MAX_LORAS) {
+                log.err("--lora-module is given at most {d} times\n", .{lora_stack.MAX_LORAS});
+                std.process.exit(1);
+            }
+            lora_modules[lora_module_n] = .{ .alias = args[i][0..eq], .path = spec.path, .scale = spec.scale, .id = lora_stack.aliasId(args[i][0..eq]) };
+            lora_module_n += 1;
         } else if (std.mem.eql(u8, args[i], "--port") and i + 1 < args.len) {
             i += 1;
             port = try std.fmt.parseInt(u16, args[i], 10);
@@ -1373,6 +1440,27 @@ pub fn main(init: std.process.Init) !void {
         model_dir = d;
         serve_mode = true;
     }
+    // An adapter needs a model to adapt: the launch keys on the resolved `--model` dir (a `run <model>`
+    // subcommand's dir included), read by every load of that model.
+    if (lora_single != null or lora_module_n > 0) {
+        if (!model_explicit and run_model_dir == null) {
+            log.err("--lora / --lora-module need --model <dir> to adapt\n", .{});
+            std.process.exit(1);
+        }
+        // Paths are checked here, not while parsing: an adapter under no --model is the louder
+        // refusal, and a bad path is on our side of the load — an exit-1 launch refusal, never a
+        // load failure after the model is billed. A spec is absolute before it resolves (a PEFT
+        // dir to its weights file): validatePath alone refuses the directory layout.
+        if (lora_single) |*l| l.path = loraAbs(io, allocator, l.path);
+        for (lora_modules[0..lora_module_n]) |*m| m.path = loraAbs(io, allocator, m.path);
+        const primary_id = dirBasename(model_dir);
+        for (lora_modules[0..lora_module_n]) |m| {
+            if (lora_stack.aliasShadows(m.alias, primary_id, &.{})) loraRefuseShadow(m.alias);
+        }
+        if (lora_single) |l| loraAdmit(io, allocator, l.path) catch |e| loraRefuse(e, l.path);
+        for (lora_modules[0..lora_module_n]) |m| loraAdmit(io, allocator, m.path) catch |e| loraRefuse(e, m.path);
+        lora_stack.setLaunch(model_dir, lora_single, lora_modules[0..lora_module_n]);
+    }
     if (use_default_models_root) serve_mode = true;
     // Offline mode is one --prompt; without one, serving is the default (--serve stays accepted).
     if (prompt == null) serve_mode = true;
@@ -1462,6 +1550,11 @@ pub fn main(init: std.process.Init) !void {
             // serve block below handles this.
         }
     }
+    if (discovery_storage) |*d| for (lora_modules[0..lora_module_n]) |m| {
+        for (d.models) |dm| {
+            if (lora_stack.aliasShadows(m.alias, dm.id, &.{})) loraRefuseShadow(m.alias);
+        }
+    };
     // In serve mode, check if the port is already in use before loading the model
     // (model loading takes seconds — fail fast instead of wasting time)
     if (serve_mode) {
@@ -1616,7 +1709,7 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(1);
         };
         log.info("[dist] cluster host at {s}: the worker can join any time\n", .{coordinator});
-        try err_name.check(mlx_engine.api().cluster_connect(io, allocator, coordinator, device, @intFromEnum(mode), group_model, dist_split, dist_size, dist_join_timeout));
+        try err_name.check(mlx_engine.api().cluster_connect(io, allocator, coordinator, device, @backingInt(mode), group_model, dist_split, dist_size, dist_join_timeout));
     }
 
     if (serve_mode) {

@@ -165,7 +165,7 @@ pub fn Fixture(comptime P: type, comptime golden: []const u8) type {
             defer gen.freeStubCpuState(a, &stub);
             var entry = std.mem.zeroInit(registry_mod.LoadedModel, .{ .allocator = a, .id = "m", .path = self.p.path, .arch_hint = mt, .state = .ready, .config = stub.config, .chat_config = stub.chat_config, .refcount = std.atomic.Value(u32).init(0) });
             entry.media_plugin = self.pe;
-            const got = try models_api.renderModelEntry(a, io, &entry);
+            const got = try models_api.renderModelEntry(a, io, &entry, null);
             defer a.free(got);
             try self.g.check("row", got);
         }

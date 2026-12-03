@@ -232,6 +232,9 @@ pub const SubmitParams = struct {
     prompt_logprobs: bool = false,
     /// Directional ablation; the prefix cache keys a module-owned model's entries by it and is otherwise skipped.
     ablation: ?@import("../../sdk/request/ablation.zig").Request = null,
+    /// The request's LoRA adapter (`--lora-module` alias, `sdk/weights/lora.zig` `serverAdapterId`): the
+    /// engine stamps it onto the plugin forward, and it keys the slot's cache variant. 0 = the base model.
+    adapter_id: u64 = 0,
     /// A spoken reply (the model's `SpeechFacts`); null = text only.
     speech: ?@import("../../sdk/request/speech.zig").Request = null,
     /// Wave 1.A: per-request override of the process-default KV-cache quant

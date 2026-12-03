@@ -18,6 +18,10 @@
 typedef struct msv_ane_model msv_ane_model;
 
 int msv_ane_bridge_available(void);
+/* Verify a private Objective-C selector's runtime type encoding (1 on exact
+ * match, 0 if the class/method is missing or changed). */
+int msv_ane_abi_check(const char *cls, bool is_meta, const char *selector,
+                      const char *expected_encoding);
 
 /* 16KB-aligned, host-mapped, zero-fill on create is the caller's job. */
 IOSurfaceRef msv_ane_bridge_surface(size_t bytes);

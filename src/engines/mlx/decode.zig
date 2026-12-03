@@ -429,6 +429,15 @@ fn expectSoloMtpRoundFailure(latched: ?[:0]const u8, want: []const u8) !void {
     gen.sampling = .{};
     gen.logprobs_n = 1;
     var slot: Slot = undefined;
+    // The tick's batch verdict reads `ctx.adapter_id`; a hand-built slot gives it the base model (0).
+    var moe_seq: usize = 0;
+    slot.ctx = .{
+        .cache = &slot.cache,
+        .moe_seq_offset = &moe_seq,
+        .ssm_entries = &.{},
+        .capture_hidden = null,
+        .vision_embeddings = null,
+    };
     slot.io = testing.io;
     slot.allocator = testing.allocator;
     slot.out_mu = .init;
@@ -492,6 +501,15 @@ test "a batched row whose per-tick guard fails errors alone and the tick returns
     gen.next_token_id = 0;
     var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
     var slot: Slot = undefined;
+    // The tick's batch verdict reads `ctx.adapter_id`; a hand-built slot gives it the base model (0).
+    var moe_seq: usize = 0;
+    slot.ctx = .{
+        .cache = &slot.cache,
+        .moe_seq_offset = &moe_seq,
+        .ssm_entries = &.{},
+        .capture_hidden = null,
+        .vision_embeddings = null,
+    };
     slot.allocator = failing.allocator();
     slot.io = testing.io;
     slot.model = &model;
@@ -543,7 +561,8 @@ test "a crowded MTP row runs the per-tick guards before it joins the batched tic
     slots[0].model = &model;
     const n = mtpCrowdThresholdFor(&slots[0]);
     try testing.expect(n <= MAX_BATCH_GROUP);
-    for (slots[0..n], bounds[0..n], failing[0..n], active[0..n]) |*slot, *bound, *fa, *a| {
+    var moe_seqs: [MAX_BATCH_GROUP]usize = @splat(0);
+    for (slots[0..n], bounds[0..n], failing[0..n], active[0..n], 0..) |*slot, *bound, *fa, *a, i| {
         // A reasoning budget already due: the guard's forced commit allocates first and fails.
         bound.* = .{ .budget = 0, .opener_id = null, .closer_id = 9, .forced = &.{ 7, 9 }, .in_think = true };
         fa.* = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
@@ -593,6 +612,14 @@ test "a crowded MTP row runs the per-tick guards before it joins the batched tic
         slot.out_cond = .init;
         slot.out_event = .unset;
         slot.cache.step = 0;
+        // Same reason as above: the tick's batch verdict reads `ctx.adapter_id`.
+        slot.ctx = .{
+            .cache = &slot.cache,
+            .moe_seq_offset = &moe_seqs[i],
+            .ssm_entries = &.{},
+            .capture_hidden = null,
+            .vision_embeddings = null,
+        };
         a.* = slot;
     }
     var sch: Scheduler = undefined;
