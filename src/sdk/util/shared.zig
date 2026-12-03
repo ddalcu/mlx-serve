@@ -14,7 +14,7 @@ pub fn Shared(comptime T: type, comptime name: []const u8, comptime init: T) typ
         const sym = "mlx_serve_shared_" ++ name;
 
         fn addr() callconv(.c) *anyopaque {
-            return &storage;
+            return @ptrCast(&storage);
         }
 
         comptime {
