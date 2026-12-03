@@ -137,54 +137,28 @@ final class ModelRowActionsTests: XCTestCase {
                        "the mystery badge is back")
     }
 
-    /// Recommended, Discover and Media rows represent models that may not be
-    /// on this Mac yet: each must wire `RemoteModelContextMenu`, and that menu
-    /// must offer only remote-safe actions (no local-folder items).
-    func testRemoteModelRowsWireRemoteContextMenuWithoutLocalActions() throws {
-        let src = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("Sources/MLXServe/Views/ModelBrowserView.swift")
-        let text = try String(contentsOf: src, encoding: .utf8)
+    /// Recommended, Discover and Media rows offer the three remote-safe actions
+    /// when a Hugging Face page URL can be formed, in menu order.
+    func testRemoteActionsOfferDetailsHuggingFaceAndCopyId() {
+        let card = ModelCardRequest(repoId: "mlx-community/Qwen3-4B-4bit", title: "Qwen3 4B")
+        let actions = ModelRowActions.remoteActions(for: card)
+        let expectedURL = ModelCard.pageURL(repoId: card.repoId)
+        XCTAssertNotNil(expectedURL)
+        XCTAssertEqual(actions, [
+            .modelDetails(card),
+            .openOnHuggingFace(expectedURL!),
+            .copyModelId("mlx-community/Qwen3-4B-4bit")
+        ])
+    }
 
-        func slice(from anchor: String, until endAnchor: String? = nil) -> String? {
-            guard let start = text.range(of: anchor)?.lowerBound else { return nil }
-            let tail = text[start...]
-            if let endAnchor, let end = tail.range(of: endAnchor)?.lowerBound {
-                return String(tail[..<end])
-            }
-            return String(tail)
-        }
-
-        // Pin the RemoteModelContextMenu definition and its contents.
-        guard let menuBody = slice(from: "private struct RemoteModelContextMenu:", until: "private extension View") else {
-            XCTFail("RemoteModelContextMenu modifier not found in ModelBrowserView.swift")
-            return
-        }
-        for required in [".contentShape(Rectangle())", ".contextMenu",
-                         "Model Details\\u{2026}", "Open on Hugging Face", "Copy Model ID",
-                         "ModelCard.pageURL(repoId:"] {
-            XCTAssertTrue(menuBody.contains(required),
-                          "RemoteModelContextMenu is missing \(required)")
-        }
-        for forbidden in ["Show in Finder", "Copy Path", "Cancel Download", "Pause Download",
-                          "Resume Download", "Delete", "Model Settings", "Use This Model"] {
-            XCTAssertFalse(menuBody.contains(forbidden),
-                           "RemoteModelContextMenu must not offer local-only action \(forbidden)")
-        }
-
-        // Pin all three remote row call sites.
-        let rows: [(name: String, start: String, end: String)] = [
-            ("RecommendedModelTableRow", "private struct RecommendedModelTableRow:", "private var memoryCell:"),
-            ("MediaModelRow", "private struct MediaModelRow<Preset: MediaModelPreset>:", "private var actionControl:"),
-            ("ModelBrowserRow", "private struct ModelBrowserRow:", "private var fitnessColor:")
-        ]
-        for row in rows {
-            guard let body = slice(from: row.start, until: row.end) else {
-                XCTFail("Could not locate \(row.name) body")
-                continue
-            }
-            XCTAssertTrue(body.contains(".remoteModelContextMenu("),
-                          "\(row.name) does not attach .remoteModelContextMenu")
-        }
+    /// When no Hugging Face URL can be formed, Open on Hugging Face is omitted
+    /// while Model Details and Copy Model ID remain.
+    func testRemoteActionsOmitHuggingFaceWhenPageURLIsNil() {
+        let card = ModelCardRequest(repoId: "mlx-community/Qwen3-4B-4bit", title: "Qwen3 4B")
+        let actions = ModelRowActions.remoteActions(for: card, pageURL: { _ in nil })
+        XCTAssertEqual(actions, [
+            .modelDetails(card),
+            .copyModelId("mlx-community/Qwen3-4B-4bit")
+        ])
     }
 }

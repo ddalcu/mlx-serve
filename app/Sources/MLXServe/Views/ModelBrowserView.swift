@@ -2468,29 +2468,35 @@ private struct RemoteModelContextMenu: ViewModifier {
     @Binding var card: ModelCardRequest?
 
     func body(content: Content) -> some View {
+        let actions = ModelRowActions.remoteActions(for: ModelCardRequest(repoId: repoId, title: title))
         content
             .contentShape(Rectangle())
             .contextMenu {
-                Button {
-                    card = ModelCardRequest(repoId: repoId, title: title)
-                } label: {
-                    Text("Model Details\u{2026}")
-                        .font(.app(.body))
-                }
-                if let url = ModelCard.pageURL(repoId: repoId) {
-                    Button {
-                        NSWorkspace.shared.open(url)
-                    } label: {
-                        Text("Open on Hugging Face")
-                            .font(.app(.body))
+                ForEach(actions, id: \.self) { action in
+                    switch action {
+                    case .modelDetails(let request):
+                        Button {
+                            card = request
+                        } label: {
+                            Text("Model Details\u{2026}")
+                                .font(.app(.body))
+                        }
+                    case .openOnHuggingFace(let url):
+                        Button {
+                            NSWorkspace.shared.open(url)
+                        } label: {
+                            Text("Open on Hugging Face")
+                                .font(.app(.body))
+                        }
+                    case .copyModelId(let id):
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(id, forType: .string)
+                        } label: {
+                            Text("Copy Model ID")
+                                .font(.app(.body))
+                        }
                     }
-                }
-                Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(repoId, forType: .string)
-                } label: {
-                    Text("Copy Model ID")
-                        .font(.app(.body))
                 }
             }
     }
