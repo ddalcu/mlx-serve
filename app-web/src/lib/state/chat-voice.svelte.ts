@@ -176,7 +176,7 @@ function unlockSpeechAudio(): HTMLAudioElement {
 function playSpeech(
   blob: Blob,
   signal: AbortSignal,
-  audio = new Audio(),
+  audio: HTMLAudioElement,
 ): Promise<void> {
   if (signal.aborted) return Promise.reject(Error(t("Voice stopped.")));
   return new Promise((resolve, reject) => {
