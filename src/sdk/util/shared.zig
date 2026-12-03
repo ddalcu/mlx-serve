@@ -14,7 +14,7 @@ pub fn Shared(comptime T: type, comptime name: []const u8, comptime init: T) typ
         const sym = "mlx_serve_shared_" ++ name;
 
         fn addr() callconv(.c) *anyopaque {
-            return &storage;
+            return @ptrCast(&storage);
         }
 
         comptime {
@@ -74,4 +74,15 @@ test "Shared: outside a unit the storage is the module's own and starts at init"
     try @import("std").testing.expectEqual(@as(u32, 7), S.get().*);
     S.get().* += 1;
     try @import("std").testing.expectEqual(@as(u32, 8), S.get().*);
+}
+
+// Bar: a `Shared` whose type is itself a pointer (a load's opened state, null until one opens) compiles and keeps
+// what is stored, as `SharedThreadLocal` already does.
+test "Shared: a pointer type's storage compiles and keeps what is stored" {
+    var x: u32 = 5;
+    const S = Shared(?*u32, "test_shared_pointer", null);
+    try @import("std").testing.expect(S.get().* == null);
+    S.get().* = &x;
+    try @import("std").testing.expectEqual(@as(u32, 5), S.get().*.?.*);
+    S.get().* = null;
 }
