@@ -2737,6 +2737,17 @@
 "based on your last run" = "基于上次运行";
 "based on your last %lld runs" = "基于最近 %lld 次运行";
 "%@ left" = "还剩 %@";
+"Benchmarks" = "基准测试";
+"Remove drafter" = "移除草稿模型";
+"Stop AI Radio?" = "停止 AI 电台？";
+"%lld session%@ · decode tok/s per rung · double-click for detail" = "%lld 次会话 · 每档解码 tok/s · 双击查看详情";
+"Matching %@" = "匹配%@";
+"Also delete the %@ files (%@)?" = "是否同时删除 %@ 文件（%@）？";
+"YaRN to %@" = "YaRN 扩展至 %@";
+"Example templates for %@" = "%@ 示例模板";
+"Auto (%@ GB)" = "自动（%@ GB）";
+"%lld frames at %lld × %lld is more than one response can carry. Shorten the clip, drop a window, or use a smaller canvas." = "%lld 帧（%lld × %lld）超出了单次响应的承载上限。请缩短片段、减少窗口数或使用更小的画布。";
+"%lld source%@" = "%lld 个来源";
 
 /* Quick Create / Templates */
 "Quick Create" = "快速创作";
