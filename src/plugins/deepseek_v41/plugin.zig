@@ -573,8 +573,8 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
 }
 
 /// Slot `k`'s ablation (`out`, null: none), or the refusal of a table this plugin does not run: a bad strength or slot
-/// count, directions that are not `[slots, hidden]` f32, or a model split by layers across two Macs (the other Mac
-/// would run its layers unablated). Before any state moves.
+/// count, directions that are not `[slots, hidden]` f32 (or a layered table), or a model split by layers across two
+/// Macs (the other Mac would run its layers unablated). Before any state moves.
 fn slotAblation(m: *const Model, f: *const abi.Forward, k: usize, out: *?ablation.Spec) ?Verdict {
     out.* = ablation.ofSlot(f, k) catch |e| return switch (e) {
         error.AblationStrength => Verdict.refuse(.unsupported, "deepseek_v41: ablation strength is not in [0, 1]"),
@@ -584,7 +584,7 @@ fn slotAblation(m: *const Model, f: *const abi.Forward, k: usize, out: *?ablatio
     if (m.mdl.pair != null) return Verdict.refuse(.unsupported, "deepseek_v41: ablation does not run split by layers (the other Mac's layers would run unablated)");
     // A tensor split arms the other ranks with each state's ablation before its step (`tpArm`).
     if (m.mdl.tp) |t| if (t.rank == 0 and dsv41.clusterHooks().tp_arm == null) return Verdict.refuse(.unsupported, "deepseek_v41: ablation needs the tensor group's arm message, which this group has not set up");
-    if (!ablation.shapeOk(a, f.slots.len, m.cfg.hidden_size)) return Verdict.refuse(.unsupported, "deepseek_v41: ablation directions are not [slots, hidden] f32");
+    if (!ablation.shapeOk(a, f.slots.len, m.cfg.hidden_size)) return Verdict.refuse(.unsupported, "deepseek_v41: ablation directions are not [slots, hidden] f32 (or a layered [slots, rows, hidden] with its reads)");
     return null;
 }
 

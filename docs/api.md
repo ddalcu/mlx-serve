@@ -34,7 +34,10 @@ compared with surrounding whitespace trimmed; browsers may send `X-Ablation-Key`
 
 A profile is a directory: `manifest.json` (`"format": "mlx-serve-ablation"`, `"version": 1`, `hidden_size`,
 `base_config_sha256`: sha256 of the base pack's exact `config.json` bytes) and `direction.safetensors` (one tensor
-`direction`, `[hidden]`, F32/F16/BF16, normalized at load). Make the key with
+`direction`, `[hidden]`, F32/F16/BF16, normalized at load). Version 2 adds an optional `"sites"` list (`embed`, `attn`,
+`ffn`, `engram`: the writes it ablates) and `"layers": N`: `direction` is then `[N, hidden]` (row 0 the embedding, row
+`l + 1` layer `l`, each used as given so its norm scales that layer) beside an optional `read` `[N, hidden]` (unit rows;
+default the write rows normalized), so a write loses `strength (y . q) r`. Make the key with
 `openssl rand -hex 32 > key && chmod 600 key` and serve only over TLS or loopback: the header is a bearer secret.
 
 ### Request priority
