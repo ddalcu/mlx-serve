@@ -234,6 +234,8 @@ struct AudioGenSettings: Codable, Equatable {
     var text: String = ""
     var refAudioPath: String? = nil
     var refText: String = ""
+    /// OmniVoice language id; empty = Auto.
+    var language: String = ""
 
     private static let storageKey = "audioGenSettings"
 
@@ -255,7 +257,7 @@ extension AudioGenSettings {
     var resolvedModel: AudioModelPreset { resolvedModel(models: []) }
 
     func resolvedModel(models: [ModelInfo]) -> AudioModelPreset {
-        AudioModelPreset.all.first { $0.id == modelId }
+        AudioModelPreset.voicePane.first { $0.id == modelId }
             ?? CustomMediaModels.audioPreset(for: modelId, from: models)
             ?? .qwen3TTS06B8bit
     }
@@ -270,6 +272,7 @@ extension AudioGenSettings {
         if let v = try c.decodeIfPresent(String.self, forKey: .text) { text = v }
         refAudioPath = try c.decodeIfPresent(String.self, forKey: .refAudioPath)
         if let v = try c.decodeIfPresent(String.self, forKey: .refText) { refText = v }
+        if let v = try c.decodeIfPresent(String.self, forKey: .language) { language = v }
     }
 }
 

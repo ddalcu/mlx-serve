@@ -1671,6 +1671,11 @@
 "Ming-3.0-tts 0.5B bf16 (full precision, ~2.9 GB)" = "Ming-3.0-tts 0.5B bf16(전체 정밀도, ~2.9GB)";
 "Clear 44.1 kHz speech in English, Chinese, French and more, faster than real time, with voice cloning from a clip of up to 20 seconds." = "영어, 중국어, 프랑스어 등을 지원하는 선명한 44.1kHz 음성을 실시간보다 빠르게 생성하며, 최대 20초 클립으로 음성을 복제합니다.";
 "The same Ming voice model at full precision — the fastest Ming build on a Mac GPU, at more memory than the 8-bit build." = "같은 Ming 음성 모델의 전체 정밀도 버전입니다. Mac GPU에서 가장 빠른 Ming 빌드이지만 8-bit 빌드보다 메모리를 더 사용합니다.";
+"OmniVoice 8-bit (646 languages, ~1.1 GB)" = "OmniVoice 8-bit(646개 언어, ~1.1GB)";
+"OmniVoice bf16 (full precision, ~1.6 GB)" = "OmniVoice bf16(전체 정밀도, ~1.6GB)";
+"Speech in 646 languages from one small model. Pick the language, or leave it on Auto. It chooses its own voice: no cloning." = "작은 모델 하나로 646개 언어의 음성을 만듭니다. 언어를 고르거나 자동으로 두세요. 목소리는 모델이 직접 고르며 음성 복제는 지원하지 않습니다.";
+"The same 646-language voice model at full precision, at a bit more memory than the 8-bit build." = "같은 646개 언어 음성 모델의 전체 정밀도 버전으로, 8-bit 빌드보다 메모리를 조금 더 사용합니다.";
+"Best for speech in 646 languages" = "646개 언어 음성 합성에 최적";
 "Qwen3-TTS 0.6B 8-bit (balanced, ~2 GB)" = "Qwen3-TTS 0.6B 8-bit(균형, ~2GB)";
 "%lld source%@" = "소스 %lld개";
 "Max tokens to generate per chat turn. \"Auto\" pegs it to the remaining context window — the safe choice on a small-RAM / small-context machine. Per-message overrides win when set." = "채팅 턴마다 생성할 최대 토큰 수입니다. \"자동\"은 남은 컨텍스트 윈도우에 맞춥니다 — RAM이나 컨텍스트가 작은 컴퓨터에서 안전한 선택입니다. 메시지별로 재정의하면 그 값이 우선합니다.";

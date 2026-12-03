@@ -5,6 +5,7 @@ import { AudioController, audioDefaults, audioProfile, buildAudioRequest, length
 const model = (id: string, architecture: string, ...capabilities: string[]): Model => ({ id, capabilities: (capabilities.length ? capabilities : ["audio"]) as Model["capabilities"], architecture, meta: {} });
 const kokoro = model("org/kokoro", "kokoro");
 const qwenTts = model("org/qwen3-tts", "qwen3_tts");
+const omni = model("org/omnivoice", "omnivoice", "audio", "speech");
 const ace = model("org/ace-step", "acestep", "audio", "music");
 const music3 = model("org/minimax-music3", "minimax_music3", "audio", "music");
 const sound = model("org/stable-audio", "stable_audio3");
@@ -53,6 +54,14 @@ describe("buildAudioRequest: speech", () => {
   it("a cloning model sends its reference clip and no Kokoro fields", () => {
     const { body } = buildAudioRequest(qwenTts, draft(qwenTts), { reference: clip });
     expect(body).toEqual({ model: "org/qwen3-tts", input: "hello there", ref_audio: "AAAA" });
+  });
+
+  it("OmniVoice sends a picked language, leaves Auto out, refuses an unknown one and takes no clip", () => {
+    expect(audioProfile(omni)).toMatchObject({ tab: "voice", speechLanguage: true, reference: false, voices: false });
+    expect(buildAudioRequest(omni, draft(omni, { speechLanguage: "pl" }), { reference: clip }).body).toEqual({ model: "org/omnivoice", input: "hello there", language: "pl" });
+    expect(buildAudioRequest(omni, draft(omni), {}).body).toEqual({ model: "org/omnivoice", input: "hello there" });
+    expect(() => buildAudioRequest(omni, draft(omni, { speechLanguage: "klingon" }), {})).toThrow("Choose a speech language.");
+    expect(buildAudioRequest(qwenTts, draft(qwenTts, { speechLanguage: "pl" }), {}).body).not.toHaveProperty("language");
   });
 
   it("asks for text first", () => {

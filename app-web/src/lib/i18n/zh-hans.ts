@@ -10,6 +10,7 @@ const ZH: Record<string, string> = {
   "Composing (%@ s so far)…": "正在作曲（已 %@ 秒）…",
   "Rendering (step %@/%@)…": "正在渲染（第 %@/%@ 步）…",
   "Choose a score plan.": "请选择乐谱方式。",
+  "Choose a speech language.": "请选择语音语言。",
   "Starting…": "正在启动…",
   "Waiting for the next track…": "正在等待下一首…",
   "Writing the next track…": "正在构思下一首…",

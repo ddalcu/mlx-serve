@@ -10,6 +10,7 @@
   import type { IconName } from "../lib/icons";
   import { commonTempos, kokoroVoices, keys, languages, trackClasses, voiceLabel, voiceLanguages, voiceName } from "../lib/state/audio-presets";
   import { musicPlans } from "../lib/state/audio-state.svelte";
+  import { omniVoiceLanguages } from "../lib/state/omnivoice-languages";
   import { tabs, type Field } from "../lib/state/audio-workspace.svelte";
   import { rewriteRequest, tagsFor } from "../lib/state/music-rewrite";
   import Dialog from "../components/Dialog.svelte";
@@ -270,6 +271,15 @@
           <textarea id="audio-prompt" name="prompt" bind:value={ws.d.prompt} placeholder={voice ? t("Enter the text to speak…") : music ? t("Genre, mood, instruments…") : t("What makes it, the material, the space…")}></textarea>
           {#if music}<p class="field-note">{p?.family === "yue2" ? t('Comma-separated tags: language or genre, instruments, mood, lead vocal — e.g. "English, indie pop, bright acoustic guitar, soft drums, warm lead vocal".') : p?.family === "heartmula" ? t('Lowercase tags, comma-separated without spaces — e.g. "pop,piano,female vocal,upbeat".') : t('Genre, mood, instruments — e.g. "upbeat synthwave with driving bass and dreamy pads".')}</p>{/if}
         </section>
+        {#if p?.speechLanguage}
+          <section class="image-section">
+            <label for="audio-speech-language">{t("Language")}</label>
+            <select id="audio-speech-language" name="speechLanguage" bind:value={ws.d.speechLanguage}>
+              <option value="">{t("Auto")}</option>
+              {#each omniVoiceLanguages as [id, name]}<option value={id}>{name} ({id})</option>{/each}
+            </select>
+          </section>
+        {/if}
         {#if p?.voices}
           <section class="image-section">
             <h2>{t("Voice")}</h2>

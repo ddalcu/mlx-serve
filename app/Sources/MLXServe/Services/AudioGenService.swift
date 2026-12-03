@@ -83,6 +83,7 @@ final class AudioGenService: ObservableObject {
                 var wav: Data? = nil
                 var reqJson: [String: Any] = ["model": modelId, "input": text]
                 if let refB64 { reqJson["ref_audio"] = refB64 }
+                if let lang = AudioGenRequest.languageField(request) { reqJson["language"] = lang }
                 for try await ev in api.streamGeneration(
                     port: port, path: "/v1/audio/speech",
                     json: reqJson) {
@@ -164,6 +165,7 @@ final class AudioGenService: ObservableObject {
                let data = try? Data(contentsOf: URL(fileURLWithPath: ref)) {
                 reqJson["ref_audio"] = data.base64EncodedString()
             }
+            if let lang = AudioGenRequest.languageField(request) { reqJson["language"] = lang }
             for try await ev in api.streamGeneration(
                 port: port, path: "/v1/audio/speech", json: reqJson) {
                 switch MediaSSE.classify(ev) {
@@ -230,6 +232,7 @@ final class AudioGenService: ObservableObject {
         if let ref = AudioGenRequest.clonableReference(request) {
             lines.append("reference_voice: \((ref as NSString).lastPathComponent)")
         }
+        if let lang = AudioGenRequest.languageField(request) { lines.append("language: \(lang)") }
         let refText = request.refText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !refText.isEmpty { lines.append("reference_transcript: \(refText)") }
         var out = lines.joined(separator: "\n")

@@ -1672,6 +1672,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         // argument, and the Audio window's reference clip is transient view
         // state, so there is nothing here that could honestly be cloned from.
         req.temperature = s.temperature
+        req.language = s.language
         let path = try await appState.audioGen.generateForAgent(req, server: appState.server,
                                                                 onProgress: onProgress)
         let caption = "Spoke: “\(req.text)”. Saved to \(path)."

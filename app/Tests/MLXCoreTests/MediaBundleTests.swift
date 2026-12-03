@@ -514,15 +514,18 @@ final class MediaBundleTests: XCTestCase {
         XCTAssertEqual(b.primaryRepo, "ddalcu/Kokoro-82M-MLX-Serve")
     }
 
-    /// Class guard: the `.audio` slot hosts three architectures with different
-    /// repo shapes, and `isMing` and `supportsCloning` are the discriminators.
-    /// Another audio backend must not silently inherit the wrong bundle.
+    /// Class guard: the `.audio` slot hosts four architectures with different
+    /// repo shapes, and `isMing`, `isOmniVoice` and `supportsCloning` are the
+    /// discriminators. Another audio backend must not silently inherit the wrong bundle.
     func testAudioBundleDispatchFollowsTheDeclaredCapability() {
         for p in AudioModelPreset.allIncludingVoiceOnly {
             let m = p.bundle.components[0].readyMarkers
             if p.isMing {
                 XCTAssertTrue(m.contains("campplus.safetensors"), "\(p.id) clones with CAM++")
                 XCTAssertFalse(m.contains("speech_tokenizer"), "\(p.id) has no codec tokenizer: it would never read as ready")
+            } else if p.isOmniVoice {
+                XCTAssertTrue(m.contains("audio_tokenizer/model.safetensors"), "\(p.id) decodes with the audio tokenizer")
+                XCTAssertTrue(p.bundle.components[0].selection.recursive, "audio_tokenizer/ is a subdir")
             } else if p.supportsCloning {
                 XCTAssertTrue(m.contains("speech_tokenizer"), "\(p.id) clones — it needs the codec tokenizer")
             } else {
@@ -543,6 +546,19 @@ final class MediaBundleTests: XCTestCase {
                       "every preset a media pane can pick must accept ref_audio")
         XCTAssertTrue(AudioModelPreset.allIncludingVoiceOnly.contains { $0.id == AudioModelPreset.kokoro82M.id },
                       "still downloadable from the model browser")
+    }
+
+    /// OmniVoice designs its own voice, so it joins the Voice pane and the model browser but never
+    /// `all` (Video's "Speak text" and the clone voice send `ref_audio`); the default stays Qwen3-TTS.
+    func testOmniVoiceIsOfferedByTheVoicePaneOnly() {
+        for p in [AudioModelPreset.omniVoice8bit, .omniVoice] {
+            XCTAssertFalse(p.supportsCloning)
+            XCTAssertFalse(AudioModelPreset.all.contains(p), "\(p.id) would reach a ref_audio reader")
+            XCTAssertTrue(AudioModelPreset.voicePane.contains(p))
+            XCTAssertTrue(AudioModelPreset.allIncludingVoiceOnly.contains(p))
+        }
+        XCTAssertEqual(AudioModelPreset.voicePane.first, AudioModelPreset.qwen3TTS06B8bit)
+        XCTAssertTrue(AudioModelPreset.omniVoice8bit.repo.contains("8bit"), "the quantized build is listed first")
     }
 
     /// The readiness contract the download bar reads, against a real temp dir:

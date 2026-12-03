@@ -453,7 +453,7 @@ fn isLetterOrMark(cp: u21) bool {
 }
 
 /// `\p{M}` (Mn, Mc, Me).
-fn isMark(cp: u21) bool {
+pub fn isMark(cp: u21) bool {
     return cp >= 0x300 and inRanges(&MARK_RANGES, cp);
 }
 

@@ -175,6 +175,23 @@ extension MediaBundle {
         )
     }
 
+    /// OmniVoice: the trunk at the root + the audio tokenizer in `audio_tokenizer/`, whose weights are the
+    /// server's own completeness marker (`src/plugins/omnivoice/config.zig`).
+    static func omniVoice(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
+        MediaBundle(
+            id: "omnivoice:\(repo)",
+            displayName: displayName,
+            components: [
+                MediaComponent(
+                    repo: repo,
+                    selection: FileSelection(recursive: true),
+                    readyMarkers: ["config.json", "audio_tokenizer/model.safetensors"]
+                ),
+            ],
+            sizeEstimateGB: sizeGB
+        )
+    }
+
     /// Kokoro: top-level weights + the `g2p/` dictionary subdir, so the download
     /// must be RECURSIVE.
     ///
@@ -759,11 +776,12 @@ extension ImageModelPreset {
 }
 
 extension AudioModelPreset {
-    /// The `.audio` slot hosts THREE architectures with different repo shapes, so
-    /// this dispatches instead of assuming Qwen3-TTS. `isMing` and `supportsCloning`
-    /// are the discriminators the preset declares.
+    /// The `.audio` slot hosts FOUR architectures with different repo shapes, so
+    /// this dispatches instead of assuming Qwen3-TTS. `isMing`, `isOmniVoice` and
+    /// `supportsCloning` are the discriminators the preset declares.
     var bundle: MediaBundle {
         if isMing { return .ming(repo: repo, displayName: name, sizeGB: approxDownloadGB) }
+        if isOmniVoice { return .omniVoice(repo: repo, displayName: name, sizeGB: approxDownloadGB) }
         return supportsCloning
             ? .tts(repo: repo, displayName: name, sizeGB: approxDownloadGB)
             : .kokoro(repo: repo, displayName: name, sizeGB: approxDownloadGB)

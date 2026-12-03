@@ -106,6 +106,11 @@ enum VoiceGenInputs {
     static func showsReference(_ model: AudioModelPreset) -> Bool {
         model.supportsCloning
     }
+
+    /// The language picker: only OmniVoice reads `language` (`AudioGenRequest.languageField`).
+    static func showsLanguage(_ model: AudioModelPreset) -> Bool {
+        model.isOmniVoice
+    }
 }
 
 /// Voice tab — neural TTS with zero-shot voice cloning, run natively by the
@@ -129,6 +134,8 @@ struct VoiceGenView: View {
     @State private var refText: String = ""
     @State private var speed: Double = 1.0
     @State private var temperature: Double = 0.7
+    /// OmniVoice language id; empty = Auto.
+    @State private var language: String = ""
     @State private var showAdvanced: Bool = false
 
     @State private var refError: String? = nil
@@ -196,6 +203,7 @@ struct VoiceGenView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     modelSection
                     textSection
+                    if VoiceGenInputs.showsLanguage(model) { languageSection }
                     if VoiceGenInputs.showsReference(model) { referenceSection }
                     advancedSection
                     // Generate stands apart from the settings it acts on.
@@ -351,7 +359,7 @@ struct VoiceGenView: View {
 
     private var modelChooser: some View {
         MediaModelChooser.pane(
-            all: AudioModelPreset.all,
+            all: AudioModelPreset.voicePane,
             onThisMac: CustomMediaModels.audioPresets(from: server.allModels),
             // "speech", not "audio": see ModelInfo.lanAdvertises — a peer's
             // music model advertises "audio" too.
@@ -452,6 +460,24 @@ struct VoiceGenView: View {
         // picked one — see `MediaDropTarget`.
         .mediaDrop(.audio, isTargeted: $isDropTargeted) { urls in
             if let url = urls.first { acceptReference(url) }
+        }
+    }
+
+    /// Auto sends no `language`: the model reads it off the text.
+    private var languageSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Language").font(.app(.headline).weight(.semibold))
+            Picker(selection: $language) {
+                Text("Auto").tag("")
+                Divider()
+                ForEach(OmniVoiceLanguages.all, id: \.id) { lang in
+                    Text(verbatim: "\(lang.name) (\(lang.id))").tag(lang.id)
+                }
+            } label: { EmptyView() }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .frame(maxWidth: 280, alignment: .leading)
+            .font(.app(.body))
         }
     }
 
@@ -638,6 +664,7 @@ struct VoiceGenView: View {
         lanModel = LanPick.lanId(s.modelId)
         speed = s.speed
         temperature = s.temperature
+        language = s.language
         keepResident = s.keepResident
         text = s.text
         refText = s.refText
@@ -652,6 +679,7 @@ struct VoiceGenView: View {
         s.modelId = LanPick.persisted(lanModel: lanModel, presetId: model.id)
         s.speed = speed
         s.temperature = temperature
+        s.language = language
         s.keepResident = keepResident
         s.text = text
         s.refText = refText
@@ -676,6 +704,7 @@ struct VoiceGenView: View {
             speed: speed,
             temperature: temperature,
             keepResident: keepResident,
+            language: language,
             lanModelId: lanModel
         )
         persist()

@@ -33,5 +33,22 @@ final class VoicePaneInputsTests: XCTestCase {
     func testThePaneAsksForAClipOnExactlyThoseModels() {
         XCTAssertTrue(VoiceGenInputs.showsReference(.qwen3TTS06B8bit))
         XCTAssertFalse(VoiceGenInputs.showsReference(.kokoro82M))
+        XCTAssertFalse(VoiceGenInputs.showsReference(.omniVoice8bit))
+    }
+
+    /// Only OmniVoice reads `language`; Auto is the field left out, and a pick left behind by a model
+    /// switch does not travel to a backend that would ignore or refuse it.
+    func testALanguageReachesOnlyOmniVoice() {
+        var req = AudioGenRequest(model: .omniVoice8bit, text: "cześć", refAudioPath: "/tmp/voice.wav")
+        req.language = "pl"
+        XCTAssertEqual(AudioGenRequest.languageField(req), "pl")
+        XCTAssertNil(AudioGenRequest.clonableReference(req))
+        req.language = ""
+        XCTAssertNil(AudioGenRequest.languageField(req))
+        req.model = .qwen3TTS06B8bit
+        req.language = "pl"
+        XCTAssertNil(AudioGenRequest.languageField(req))
+        XCTAssertTrue(VoiceGenInputs.showsLanguage(.omniVoice))
+        XCTAssertFalse(VoiceGenInputs.showsLanguage(.qwen3TTS06B8bit))
     }
 }

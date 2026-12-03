@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **OmniVoice speaks 646 languages.** k2-fsa's zero-shot TTS runs natively on `/v1/audio/speech` (bf16, 8-bit and the f32 release), with a language picker in the app's Voice tab and the web console; voice cloning is not supported yet.
+
 - **PEFT LoRA adapters on Inkling 2.** `--lora <dir|file>[:scale]` folds an adapter into a dense pack at load (no decode cost), and repeatable `--lora-module <alias>=<adapter>` serves each adapter as its own model name beside one resident base; aliases appear in `/v1/models`, adapter identity (name, scale, digest) in `/props`, an adapter's replies never read the shared KV prefix cache, and a load carrying any adapter drafts nothing (an adapted trunk and the bundled draft head drift apart).
 
 ## v26.11.5 — Ming-Image, HeartMuLa Songs, Faster Qwen Prompts

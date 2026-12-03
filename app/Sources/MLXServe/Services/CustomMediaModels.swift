@@ -61,13 +61,14 @@ enum CustomMediaModels {
         return nil
     }
 
-    /// Cloning-capable TTS only — Kokoro is voice-mode-only by the catalog
+    /// The Voice pane's backends — Kokoro is voice-mode-only by the catalog
     /// rule (`ref_audio` there is a named 400), and ACE-Step advertises
     /// "audio" too but answers the music endpoint.
     private static func audioFamily(arch: String) -> AudioModelPreset? {
         switch arch {
         case "qwen3_tts": return .qwen3TTS06B8bit
         case "dense": return .mingTTS8bit
+        case "omnivoice": return .omniVoice8bit
         default: return nil
         }
     }

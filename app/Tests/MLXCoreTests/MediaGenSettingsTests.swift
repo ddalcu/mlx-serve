@@ -76,6 +76,7 @@ final class MediaGenSettingsTests: XCTestCase {
         s.speed = 1.25
         s.temperature = 0.9
         s.keepResident = true
+        s.language = "pl"
         let decoded = try JSONDecoder().decode(AudioGenSettings.self, from: try JSONEncoder().encode(s))
         XCTAssertEqual(decoded, s)
     }
@@ -235,6 +236,9 @@ final class MediaGenSettingsTests: XCTestCase {
         var s = AudioGenSettings()
         s.modelId = "mlx-audio/qwen3-tts-1.7b-base"
         XCTAssertEqual(s.resolvedModel.id, "mlx-audio/qwen3-tts-1.7b-base")
+        // A Voice-pane-only pick survives a relaunch instead of falling back to the default.
+        s.modelId = AudioModelPreset.omniVoice8bit.id
+        XCTAssertEqual(s.resolvedModel.id, AudioModelPreset.omniVoice8bit.id)
     }
 
     func testVideoResolvesModelAndResolutionById() {

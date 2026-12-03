@@ -3,6 +3,7 @@ import { audioRequest } from "../core/media";
 import { buildMusicRequest } from "../core/music";
 import { randomSeed } from "./image-state.svelte";
 import { kokoroVoices, trackClasses, keys, languages } from "./audio-presets";
+import { omniVoiceLanguages } from "./omnivoice-languages";
 import type { Model } from "../core/models";
 import type { LibraryInput } from "../core/library";
 import type { Client } from "../core/client";
@@ -23,6 +24,7 @@ function audioProfile(model: Model | undefined) {
     ![
       "kokoro",
       "qwen3_tts",
+      "omnivoice",
       "acestep",
       "minimax_music3",
       "stable_audio3",
@@ -31,7 +33,7 @@ function audioProfile(model: Model | undefined) {
     ].includes(family)
   )
     return;
-  const voice = ["kokoro", "qwen3_tts"].includes(family),
+  const voice = ["kokoro", "qwen3_tts", "omnivoice"].includes(family),
     ace = family === "acestep",
     music = ace || ["minimax_music3", "yue2", "heartmula"].includes(family),
     yue2 = family === "yue2",
@@ -42,6 +44,8 @@ function audioProfile(model: Model | undefined) {
     tab: ((voice ? "voice" : music ? "music" : "sound") as AudioTab),
     voices: family === "kokoro",
     speed: family === "kokoro",
+    /** OmniVoice speaks 646 languages; an empty pick is auto (the field left out). */
+    speechLanguage: family === "omnivoice",
     reference: family === "qwen3_tts" || ace,
     source: ace,
     meta: ace,
@@ -95,6 +99,7 @@ function audioDefaults(model?: Model | undefined) {
     keyscale: "",
     timesignature: "",
     language: "en",
+    speechLanguage: "",
     seed: "",
     task: "text2music",
     coverStrength: 1,
@@ -135,6 +140,11 @@ function buildAudioRequest(model: Model | undefined, d: ReturnType<typeof audioD
         throw Error(t("Choose a valid Kokoro voice or comma-separated blend."));
       body.voice = [...new Set(voices)].join(",");
       body.speed = range(d.speed, 0.5, 2, t("Speed"));
+    }
+    if (p.speechLanguage && d.speechLanguage) {
+      if (!omniVoiceLanguages.some(([id]) => id === d.speechLanguage))
+        throw Error(t("Choose a speech language."));
+      body.language = d.speechLanguage;
     }
     if (p.reference && clips.reference) body.ref_audio = clips.reference.base64;
     return {

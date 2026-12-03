@@ -76,10 +76,10 @@ extension VideoModelPreset {
 }
 
 extension AudioModelPreset {
-    /// One job: speech (and every entry in `.all` can clone a voice — the
-    /// voice-only backends live in `allIncludingVoiceOnly` and never reach a
-    /// pane's picker).
-    var capabilityLabel: String { "Best for speech and voice cloning" }
+    /// Every entry in `.all` can clone a voice; OmniVoice (`voicePane` only) is the many-languages job.
+    var capabilityLabel: String {
+        isOmniVoice ? "Best for speech in 646 languages" : "Best for speech and voice cloning"
+    }
 }
 
 extension MusicModelPreset {

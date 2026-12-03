@@ -331,6 +331,19 @@ operation; Pixal3D conditions its voxels on DINOv3 features upsampled by it.
 The Pixal3D pack we publish on Hugging Face carries the released NAF weights
 with NAF's license beside them.
 
+--------------------------------------------------------------------------------
+OmniVoice (k2-fsa)
+https://github.com/k2-fsa/OmniVoice
+https://huggingface.co/k2-fsa/OmniVoice
+Licensed under the Apache License, Version 2.0.
+
+src/plugins/omnivoice/ ports OmniVoice's inference pipeline to MLX: the masked-diffusion
+sampler of omnivoice/models/omnivoice.py, the duration estimate, text cleanup, chunker and
+voice-design checks of omnivoice/utils/, the audio post-processing of utils/audio.py, and
+the Higgs Audio v2 tokenizer's acoustic decoder its packs ship. The language table in
+src/plugins/omnivoice/languages.zig (and its copies in the app and the web console) is
+docs/lang_id_name_map.tsv.
+
 ================================================================================
 MIT License
 ================================================================================

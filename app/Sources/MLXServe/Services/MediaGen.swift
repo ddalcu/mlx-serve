@@ -1460,6 +1460,8 @@ struct AudioModelPreset: Identifiable, Hashable {
     var builtInVoices: [String] = []
     /// A Ming-3.0-tts pack: picks the download bundle, whose files differ from Qwen3-TTS.
     var isMing: Bool = false
+    /// An OmniVoice pack: picks its bundle (`audio_tokenizer/`) and is the one backend that takes `language`.
+    var isOmniVoice: Bool = false
 
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
@@ -1537,6 +1539,33 @@ struct AudioModelPreset: Identifiable, Hashable {
         isMing: true
     )
 
+    /// OmniVoice 8-bit — speech in 646 languages (k2-fsa, Apache-2.0): mlx-community's layout with affine
+    /// 8-bit linears. It designs its own voice: `ref_audio` is a named 400 server-side, so it sits outside `all`.
+    static let omniVoice8bit = AudioModelPreset(
+        id: "mlx-audio/omnivoice-8bit",
+        name: "OmniVoice 8-bit (646 languages, ~1.1 GB)",
+        repo: "commandeaw/OmniVoice-MLX-8bit",
+        approxDownloadGB: 1.1,
+        approxRAMGB: 3,
+        recommendedRefSeconds: 0,
+        description: "Speech in 646 languages from one small model. Pick the language, or leave it on Auto. It chooses its own voice: no cloning.",
+        supportsCloning: false,
+        isOmniVoice: true
+    )
+
+    /// OmniVoice bf16 — the quality reference for the 8-bit build.
+    static let omniVoice = AudioModelPreset(
+        id: "mlx-audio/omnivoice",
+        name: "OmniVoice bf16 (full precision, ~1.6 GB)",
+        repo: "mlx-community/OmniVoice-bf16",
+        approxDownloadGB: 1.6,
+        approxRAMGB: 4,
+        recommendedRefSeconds: 0,
+        description: "The same 646-language voice model at full precision, at a bit more memory than the 8-bit build.",
+        supportsCloning: false,
+        isOmniVoice: true
+    )
+
     /// Kokoro-82M — the fast path. Non-autoregressive, so it is ~17x realtime
     /// against Qwen3-TTS's ~1.3x, at a fifth of the download and a tenth of the
     /// RAM. No cloning; instead 54 built-in voices that BLEND by naming several
@@ -1584,9 +1613,14 @@ struct AudioModelPreset: Identifiable, Hashable {
     /// BY CONSTRUCTION rather than by list ordering.
     static let all: [AudioModelPreset] = [.qwen3TTS06B8bit, .qwen3TTS06B, .mingTTS8bit, .qwen3TTS17B8bit, .mingTTS, .qwen3TTS17B]
 
+    /// What the Voice pane offers: `all` plus the speech-only backends. The pane and the chat tool drop
+    /// `ref_audio` for those (`clonableReference`); `all`'s other readers (Video's "Speak text", the
+    /// clone voice) never see them.
+    static let voicePane: [AudioModelPreset] = all + [.omniVoice8bit, .omniVoice]
+
     /// Every audio preset including voice-mode-only backends — for the model
     /// browser and the catalogue guards, never for a media pane's picker.
-    static let allIncludingVoiceOnly: [AudioModelPreset] = all + [.kokoro82M]
+    static let allIncludingVoiceOnly: [AudioModelPreset] = voicePane + [.kokoro82M]
 }
 
 // MARK: - 3D presets (image → mesh)
@@ -2850,6 +2884,8 @@ struct AudioGenRequest {
     var temperature: Double = 0.7
     /// Keep the model resident after this generation (default off → unload).
     var keepResident: Bool = false
+    /// OmniVoice language id (`OmniVoiceLanguages`); empty = Auto.
+    var language: String = ""
     /// Max-quality opt-out of the server's fast recipe ("fast": false — every
     /// forward dense, ~2.8x slower at 768p, "just a smidge better").
     var bestQuality: Bool = false
@@ -2866,6 +2902,12 @@ struct AudioGenRequest {
         guard request.model.supportsCloning else { return nil }
         guard let path = request.refAudioPath, !path.isEmpty else { return nil }
         return path
+    }
+
+    /// The `language` this request may send: only a backend that reads one, and only a picked one
+    /// (Auto is the field left out). Same reason as `clonableReference`: a pick survives a model switch.
+    static func languageField(_ request: AudioGenRequest) -> String? {
+        request.model.isOmniVoice && !request.language.isEmpty ? request.language : nil
     }
 }
 

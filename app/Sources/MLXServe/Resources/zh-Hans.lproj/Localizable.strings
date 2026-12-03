@@ -1308,6 +1308,11 @@
 "Ming-3.0-tts 0.5B bf16 (full precision, ~2.9 GB)" = "Ming-3.0-tts 0.5B bf16（全精度，约 2.9 GB）";
 "Clear 44.1 kHz speech in English, Chinese, French and more, faster than real time, with voice cloning from a clip of up to 20 seconds." = "清晰的 44.1 kHz 语音，支持英语、中文、法语等，生成速度快于实时，并可从最长 20 秒的片段克隆声音。";
 "The same Ming voice model at full precision — the fastest Ming build on a Mac GPU, at more memory than the 8-bit build." = "同一 Ming 语音模型的全精度版本 —— 在 Mac GPU 上是最快的 Ming 版本，但比 8-bit 版本占用更多内存。";
+"OmniVoice 8-bit (646 languages, ~1.1 GB)" = "OmniVoice 8-bit（646 种语言，约 1.1 GB）";
+"OmniVoice bf16 (full precision, ~1.6 GB)" = "OmniVoice bf16（全精度，约 1.6 GB）";
+"Speech in 646 languages from one small model. Pick the language, or leave it on Auto. It chooses its own voice: no cloning." = "一个小模型即可生成 646 种语言的语音。选择语言，或保持“自动”。声音由模型自行选择，不支持声音克隆。";
+"The same 646-language voice model at full precision, at a bit more memory than the 8-bit build." = "同一 646 种语言语音模型的全精度版本，比 8-bit 版本多占用一些内存。";
+"Best for speech in 646 languages" = "最适合 646 种语言的语音";
 "Qwen3-TTS 0.6B 8-bit (balanced, ~2 GB)" = "Qwen3-TTS 0.6B 8-bit（均衡，约 2 GB）";
 "Qwen3-TTS 0.6B bf16 (full precision, ~2.5 GB)" = "Qwen3-TTS 0.6B bf16（全精度，约 2.5 GB）";
 "Qwen3-TTS 1.7B 8-bit (quality, ~3.1 GB)" = "Qwen3-TTS 1.7B 8-bit（高质量，约 3.1 GB）";
