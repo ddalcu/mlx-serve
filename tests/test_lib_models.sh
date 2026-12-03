@@ -41,6 +41,17 @@ MAX_MODEL_GB=0 model_fits "$TMP/a/org/small"; ok "past the cap"      "$?" "1"
 ok "MAX_MODEL_GB overrides the budget"   "$(MAX_MODEL_GB=7 max_model_gb)"        "7"
 b="$(gpu_budget_gb)"
 ok "GPU budget is a positive integer"    "$([[ "$b" =~ ^[0-9]+$ && "$b" -gt 0 ]] && echo yes)" "yes"
+if [[ "$(uname)" == Darwin ]]; then
+    # 16 KB pages: 1 GB wired, 0.25 GB in the compressor.
+    vm_stat() { printf 'Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:  1000.\nPages wired down:  65536.\nPages occupied by compressor:  16384.\n'; }
+    sysctl() { case "$2" in hw.memsize) echo $(( RAM_GB * 1073741824 )) ;; iogpu.wired_limit_mb) echo "$WIRED_MB" ;; esac; }
+    ok "8 GB Mac: room is RAM less wired, compressor and the 2 GB reserve" "$(RAM_GB=8 WIRED_MB=8000 load_room_gb)" "4"
+    ok "8 GB Mac, limit raised to all of RAM: the room binds"  "$(RAM_GB=8 WIRED_MB=8000 gpu_budget_gb)"  "4"
+    ok "64 GB Mac, limit at 16 GB: the limit binds"           "$(RAM_GB=64 WIRED_MB=16384 gpu_budget_gb)" "16"
+    ok "8 GB Mac: a 5 GB pack does not fit"  "$(RAM_GB=8 WIRED_MB=8000 max_model_gb)" "2"
+    unset -f vm_stat sysctl
+fi
+
 # The cap mirrors the server's load preflight: weights + min(weights/8, 6) + 1 GB.
 gpu_budget_gb() { echo 14; }
 ok "14 GB budget: an 11 GB pack is the largest" "$(max_model_gb)"                "11"
