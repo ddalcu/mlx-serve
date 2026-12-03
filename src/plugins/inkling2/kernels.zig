@@ -1022,7 +1022,7 @@ pub const Path = enum {
     pipelines_at_load,
     /// The accelerator's sites (`accel.zig`): a prompt's attention read and message gates, its trunk projections and
     /// routed experts, a dense tensor at load, a drafter's Markov block, and the prompt-tail schedule (`plugin.fileCut`,
-    /// `plugin.promptHead`; the engine folds on `Caps.folds_prompt_tail`, which `config.zig` declares on the claimant's
+    /// `plugin.promptHead`; the engine folds on `Caps.folds_prompt_tail`, which the host's parse sets on the claimant's
     /// schedule).
     accel_attn_read,
     accel_gates,

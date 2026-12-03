@@ -12,6 +12,8 @@ code wherever a site is null, the call is declined (`unsupported`), or no accele
 - **Load.** `open` runs before the model's weights (so `dense` can answer while they load), `attach` after them
   (`LoadCtx.lend` lends each weight of the geometry, borrowed), `close` at unload.
 - **Schedules.** `schedules(config_json)`, read at parse: order-class schedules the model runs on the accelerator's ask.
+  The host applies them to the parse's caps (`engines/mlx/plugin/config.zig` `parseWithAccel`); a model's
+  `config.zig` declares none of them.
 - **Sites.** Each takes the load's state and the caller's stream; a site answers with new arrays or declines.
 
 ## Inkling 2 (`src/plugins/inkling2/accel.zig`)
@@ -28,7 +30,7 @@ slots reach no row site; `dense` changes the weights every forward reads, and `m
 | `experts` | `kernels.expertsWithConsts` | the down rows `[n, 1, D]` of the sorted pairs |
 | `dense` | `plugin.At.denseOf`, a dense trunk tensor at load | MLX's affine layout, or the tensor stays dense |
 | `markov` | `draft.Drafter.markov`, a greedy block | the block's tokens and confidences |
-| `Schedules.prompt_tail` | `config.accelTail` (`Caps.folds_prompt_tail`), `plugin.promptHead` | the tail rides the last chunk |
+| `Schedules.prompt_tail` | the host's parse (`Caps.folds_prompt_tail`), `plugin.promptHead` | the tail rides the last chunk |
 
 Slots (`Shape.slot`, per layer unless noted): 0-6 the trunk projections in `layers.TrunkSlot` order (`q4`, `kv`, `k`, `v`,
 `k_dyn`, `v_dyn`, `o`; `n` the unpadded rows); 7 the gate_up bank (`n` = 2 x intermediate, `k` = hidden, `experts`); 8

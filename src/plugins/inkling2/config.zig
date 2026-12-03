@@ -236,15 +236,6 @@ pub const Config = struct {
     }
 };
 
-/// The prompt-tail schedule (order class): the prompt's tail rides its last chunk (`Caps.folds_prompt_tail`) only where
-/// the accelerator that claims Inkling 2 asks for it (`abi/accel.zig` `Schedules.prompt_tail`), on a Metal build;
-/// anywhere else the engine's chunks and tail span serve (main's path).
-pub fn accelTail() bool {
-    if (!@import("builtin").os.tag.isDarwin()) return false;
-    const t = @import("../../sdk/accel/outside.zig").claimant("inkling2_loop", "") orelse return false;
-    return t.schedules(.of("")).prompt_tail;
-}
-
 /// The one-row step kernels: Metal only (as `mlx.metalKernelsAvailable`), on unless `MLX_SERVE_INKLING2_FUSED=0`. Only
 /// they serve a verified or a batched visit, so without them (CUDA, the switch off) the pack loads no drafter and
 /// batches no slots.
@@ -560,7 +551,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     };
 
     // A batched tick reads each slot's own cache (`attendSlots`): no slot pads KV to its neighbours'.
-    var p: abi.Parsed = .{ .caps = .{ .moe = true, .images = c.vision != null, .batches_decode = fusedOn(), .batch_pads_kv = false, .prompt_last_row = true, .repeatable_prefill = true, .folds_prompt_tail = accelTail(), .clears_pool_early = true, .lora = true } };
+    var p: abi.Parsed = .{ .caps = .{ .moe = true, .images = c.vision != null, .batches_decode = fusedOn(), .batch_pads_kv = false, .prompt_last_row = true, .repeatable_prefill = true, .clears_pool_early = true, .lora = true } };
     // A DFlash2 draft in `drafter/` serves in place of the bundled head, when the port runs it.
     if (!stub and dir.exists(dir.ctx, abi.Str.of(dflash2_dir ++ "/model.safetensors"))) c.dflash2 = readDflash2File(dir, c.hidden_size, c.visits());
     if (c.dflash2) |d| {
@@ -842,34 +833,6 @@ test "inkling2 config: a repeatable prompt reads no live memory for its width" {
     try testing.expect(parseJson(fixture_config, &p).isOk());
     defer freeParsed(&p);
     try testing.expect(p.caps.repeatable_prefill);
-}
-
-// Bar: the prompt's last chunk and its final span are one forward only where a loaded accelerator asks for the
-// schedule, on a Metal build; without one, or one that does not ask, the engine's chunks and tail span (main's).
-test "inkling2 config: the prompt's tail rides its last chunk only where the accelerator asks" {
-    const accel_abi = @import("../../abi/accel.zig");
-    const outside = @import("../../sdk/accel/outside.zig");
-    const F = struct {
-        var tail = false;
-        fn claims(model_type: accel_abi.Str, _: accel_abi.Str) callconv(.c) accel_abi.Claim {
-            return if (std.mem.eql(u8, model_type.slice(), "inkling2_loop")) .by_type else .no;
-        }
-        fn schedules(_: accel_abi.Str) callconv(.c) accel_abi.Schedules {
-            return .{ .prompt_tail = tail };
-        }
-    };
-    const t: accel_abi.AccelTable = .{ .name = .of("tail_test"), .claims = &F.claims, .schedules = &F.schedules, .bill = undefined, .open = undefined, .attach = undefined, .close = undefined };
-    const one = [_]*const accel_abi.AccelTable{&t};
-    const saved = outside.swapForTest(one[0..0]);
-    defer outside.restoreForTest(saved);
-    for ([_]bool{ false, true }) |registered| for ([_]bool{ false, true }) |asks| {
-        _ = outside.swapForTest(if (registered) one[0..] else one[0..0]);
-        F.tail = asks;
-        var p: abi.Parsed = .{};
-        try testing.expect(parseJson(fixture_config, &p).isOk());
-        defer freeParsed(&p);
-        try testing.expectEqual(registered and asks and @import("builtin").os.tag.isDarwin(), p.caps.folds_prompt_tail);
-    };
 }
 
 // Bar: Inkling 2 asks for the pool clear while the GPU finishes a prompt chunk; the host honors it on NAX only

@@ -154,7 +154,9 @@ pub const Caps = packed struct(u64) {
     repeatable_prefill: bool = false,
     /// The prefill's last chunk and its final span (the last token, and the snapshot backoff's rows) are one forward,
     /// which files the backoff checkpoint inside its rows (`Forward.ssm_checkpoints`, `CacheOps.checkpoint`): a prompt
-    /// costs one forward fewer, and its rows then agree with a restore of it in the order class, not bit for bit.
+    /// costs one forward fewer, and its rows then agree with a restore of it in the order class, not bit for bit. The
+    /// host sets it after the parse from the claiming accelerator's `Schedules.prompt_tail` (`abi/accel.zig`); a
+    /// model's parse leaves it.
     folds_prompt_tail: bool = false,
     /// A prompt chunk's boundary schedules the chunk's arrays and releases the pool's free buffers while the GPU
     /// finishes the chunk, then clears once more after the wait. The same kernels run in the same order, so every value

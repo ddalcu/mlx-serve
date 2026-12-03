@@ -14,6 +14,7 @@ const FsPackDir = @import("../../../host/registry/pack_dir.zig").FsPackDir;
 const intree = @import("intree.zig");
 const outside = @import("../../../host/plugins/loader.zig");
 const model_settings = @import("../../../host/registry/model_settings.zig");
+const accel_outside = @import("../../../sdk/accel/outside.zig");
 
 const ModelConfig = model.ModelConfig;
 
@@ -132,14 +133,37 @@ pub fn bindTableWith(io: std.Io, a: std.mem.Allocator, dir: []const u8, table: *
     defer a.free(cfg);
     const settings = try parseSettings(a, io, dir);
     defer a.free(settings);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const model_type = try sdk_plugin.modelTypeOf(arena.allocator(), cfg);
     const b = try a.create(Binding);
     b.* = .{ .table = table };
-    if (!table.parse(&pd, .of(cfg), .of(settings), null, false, &b.parsed).isOk()) {
+    if (!parseWithAccel(table, &pd, model_type, cfg, settings, false, &b.parsed).isOk()) {
         a.destroy(b);
         return null;
     }
     b.readBillTerms();
     return b;
+}
+
+/// `table`'s parse of a pack, then the host's part of it: the order-class schedules the accelerator that claims the
+/// model asks for (`sdk/accel/outside.zig`, `abi/accel.zig` `Schedules`), as the host owns the quant claimant
+/// (`Host.quant_claimant`). A model's parse declares none of them. `Caps.folds_prompt_tail` is on only where that
+/// accelerator asks for `Schedules.prompt_tail`, on a Metal build; the engine adds the NAX check
+/// (`dispatch.foldsPromptTail`). With no accelerator, or one that does not ask, the engine's chunks and tail span serve
+/// (main's path).
+pub fn parseWithAccel(table: *const abi.ModelTable, dir: *const abi.PackDir, model_type: []const u8, config_json: []const u8, settings: []const u8, stub: bool, out: *abi.Parsed) abi.Verdict {
+    const v = table.parse(dir, .of(config_json), .of(settings), null, stub, out);
+    if (v.isOk()) out.caps.folds_prompt_tail = accelSchedules(model_type).prompt_tail;
+    return v;
+}
+
+/// The schedules of the accelerator that claims `model_type`; none off Metal or where none claims it. The claim and
+/// the schedules read no config, as the model's load asks the same claimant (inkling2 `accel.claimant`).
+fn accelSchedules(model_type: []const u8) @import("../../../abi/accel.zig").Schedules {
+    if (!@import("builtin").os.tag.isDarwin()) return .{};
+    const t = accel_outside.claimant(model_type, "") orelse return .{};
+    return t.schedules(.of(""));
 }
 
 /// The settings a plugin's parse reads, from the pack's model settings: `stream_experts`, which decides the caps of a
@@ -190,7 +214,7 @@ pub fn resolve(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, raw_json
     const settings = try parseSettings(arena.allocator(), io, model_dir);
     const b = try a.create(Binding);
     b.* = .{ .table = table, .outside = outside.ownerOf(table) != null };
-    const v = table.parse(&dir, abi.Str.of(config_json), .of(settings), null, false, &b.parsed);
+    const v = parseWithAccel(table, &dir, model_type, config_json, settings, false, &b.parsed);
     if (!v.isOk()) {
         if (settings.len > 0) log.err("[plugin] {s}: refused under its model settings {s}\n", .{ model_type, settings });
         a.destroy(b);
@@ -225,7 +249,7 @@ pub fn stubOf(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, raw_json:
     const dir = fs.packDir();
     const table = claimant(model_type, config_json, &dir) orelse return null;
     var p: abi.Parsed = .{};
-    if (!table.parse(&dir, abi.Str.of(config_json), .{}, null, true, &p).isOk()) return null;
+    if (!parseWithAccel(table, &dir, model_type, config_json, "", true, &p).isOk()) return null;
     defer table.free_parsed(&p);
     return .{ .shell = p.shell, .caps = p.caps, .speaks = p.speech.codebooks != 0 };
 }
@@ -365,6 +389,38 @@ test "plugin parse settings: the pack's stream_experts and loopcd, as the plugin
         defer a.free(got);
         try testing.expectEqualStrings(k.want, got);
     }
+}
+
+// Bar: the prompt's last chunk and its final span are one forward only where a loaded accelerator asks for the
+// schedule, on a Metal build; without one, or one that does not ask, the engine's chunks and tail span (main's). The
+// host applies it after the model's parse (inkling2 declares nothing); the engine adds NAX (inkling2 nax_proof_test).
+test "plugin parse: inkling2's prompt tail rides its last chunk only where the accelerator asks" {
+    const accel_abi = @import("../../../abi/accel.zig");
+    const ink = @import("../../../plugins/inkling2/config.zig");
+    const F = struct {
+        var tail = false;
+        fn claims(mt: accel_abi.Str, _: accel_abi.Str) callconv(.c) accel_abi.Claim {
+            return if (std.mem.eql(u8, mt.slice(), "inkling2_loop")) .by_type else .no;
+        }
+        fn schedules(_: accel_abi.Str) callconv(.c) accel_abi.Schedules {
+            return .{ .prompt_tail = tail };
+        }
+    };
+    const t: accel_abi.AccelTable = .{ .name = .of("tail_test"), .claims = &F.claims, .schedules = &F.schedules, .bill = undefined, .open = undefined, .attach = undefined, .close = undefined };
+    const one = [_]*const accel_abi.AccelTable{&t};
+    const table: abi.ModelTable = .{ .name = .of("inkling2"), .claims = undefined, .parse = &ink.parse, .free_parsed = &ink.freeParsed, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = undefined, .weights = undefined };
+    const mem: fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = ink.fixture_config }} };
+    const dir = mem.packDir();
+    const saved = accel_outside.swapForTest(one[0..0]);
+    defer accel_outside.restoreForTest(saved);
+    for ([_]bool{ false, true }) |registered| for ([_]bool{ false, true }) |asks| {
+        _ = accel_outside.swapForTest(if (registered) one[0..] else one[0..0]);
+        F.tail = asks;
+        var p: abi.Parsed = .{};
+        try testing.expect(parseWithAccel(&table, &dir, "inkling2_loop", ink.fixture_config, "", true, &p).isOk());
+        defer ink.freeParsed(&p);
+        try testing.expectEqual(registered and asks and @import("builtin").os.tag.isDarwin(), p.caps.folds_prompt_tail);
+    };
 }
 
 test "plugin claimant: a served type goes to its one claimant; an unserved type or two claimants to legacy" {

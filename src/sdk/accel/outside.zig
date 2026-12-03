@@ -1,5 +1,6 @@
 //! Outside accelerator plugins (`abi/accel.zig`) as a model reaches them: the tables the host loaded (`register`) and
-//! the one that claims a model (`claimant`). MLX-free: a model's `config.zig` asks it at parse.
+//! the one that claims a model (`claimant`). The host asks it at parse (`engines/mlx/plugin/config.zig`
+//! `parseWithAccel`), a model at load.
 
 const std = @import("std");
 const abi = @import("../../abi/accel.zig");
