@@ -32,12 +32,8 @@ comptime {
     _ = @import("plugins/qwen4_exp/plugin.zig").EngineCtx;
     _ = @import("plugins/qwen4_exp/plugin.zig").EngineBatch;
     _ = @import("plugins/qwen4_exp/qwen4_exp.zig").warm_shared;
-    _ = @import("plugins/inkling2/plugin.zig").q8_tensors;
-    _ = @import("plugins/inkling2/pf_int8.zig").trunk_plant;
-    _ = @import("plugins/inkling2/pf_int8.zig").fused_off;
-    _ = @import("plugins/inkling2/pf_int8.zig").twin_refused;
-    _ = @import("plugins/inkling2/experts_i8.zig").twin_refused;
     _ = @import("plugins/inkling2/dflash2.zig").conv_norm_refused;
+    _ = @import("plugins/inkling2/accel.zig").current;
     _ = @import("sdk/blocks/attention/nax_attention.zig").naxCli_shared;
     _ = @import("sdk/blocks/attention/decode_attn_quant.zig").cli_shared;
     _ = @import("sdk/blocks/dit/w8a8.zig").w8a8State_shared;

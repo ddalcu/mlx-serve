@@ -236,10 +236,13 @@ pub const Config = struct {
     }
 };
 
-/// `MLX_SERVE_INKLING2_PROMPT_TAIL` (opt-in, order class): the prompt's tail rides its last chunk
-/// (`Caps.folds_prompt_tail`), on a Metal build only; unset, the engine's chunks and tail span serve (main's path).
-pub fn promptTail() bool {
-    return @import("builtin").os.tag.isDarwin() and optIn(.MLX_SERVE_INKLING2_PROMPT_TAIL);
+/// The prompt-tail schedule (order class): the prompt's tail rides its last chunk (`Caps.folds_prompt_tail`) only where
+/// the accelerator that claims Inkling 2 asks for it (`abi/accel.zig` `Schedules.prompt_tail`), on a Metal build;
+/// anywhere else the engine's chunks and tail span serve (main's path).
+pub fn accelTail() bool {
+    if (!@import("builtin").os.tag.isDarwin()) return false;
+    const t = @import("../../sdk/accel/outside.zig").claimant("inkling2_loop", "") orelse return false;
+    return t.schedules(.of("")).prompt_tail;
 }
 
 /// The one-row step kernels: Metal only (as `mlx.metalKernelsAvailable`), on unless `MLX_SERVE_INKLING2_FUSED=0`. Only
@@ -247,47 +250,6 @@ pub fn promptTail() bool {
 /// batches no slots.
 pub fn fusedOn() bool {
     return kernelsServe(@import("builtin").os.tag.isDarwin(), @import("../../env.zig").span(.MLX_SERVE_INKLING2_FUSED));
-}
-
-/// `MLX_SERVE_INKLING2_TRUNK_Q8` (opt-in, inexact): the dense trunk at 8 bits from load, on a Metal build only; unset,
-/// and on another backend, the checkpoint's dense trunk serves (main's path).
-pub fn trunkQ8() bool {
-    return @import("builtin").os.tag.isDarwin() and optIn(.MLX_SERVE_INKLING2_TRUNK_Q8);
-}
-
-/// `MLX_SERVE_INKLING2_PF_INT8` (inexact): the int8 accelerator's level for prompt chunks (`pf_int8.zig`), 1 or 2 on
-/// a Metal build; 0, any other value and another backend serve main's path. Read once a process; a test build reads
-/// it at every call.
-pub fn pfInt8() u32 {
-    if (!@import("builtin").os.tag.isDarwin()) return 0;
-    if (@import("builtin").is_test) return pfInt8Of();
-    const latch = struct {
-        var level_env_cached: ?u32 = null;
-    };
-    if (latch.level_env_cached) |got| return got;
-    latch.level_env_cached = pfInt8Of();
-    return latch.level_env_cached.?;
-}
-
-fn pfInt8Of() u32 {
-    const v = @import("../../env.zig").int(.MLX_SERVE_INKLING2_PF_INT8, u32, 0);
-    return if (v == 1 or v == 2) v else 0;
-}
-
-/// An opt-in arm (`.kill`, default "off" in `src/env.zig`): off unless set on. Its off arm is main's path, which an A/B
-/// compares it against. Read once a process, as the forward asks it every visit; a test build reads it at every call,
-/// so a test can flip it.
-pub fn optIn(comptime name: @EnumLiteral()) bool {
-    const env = @import("../../env.zig");
-    if (@import("builtin").is_test) return env.on(name);
-    const latch = struct {
-        const which = name;
-        var value_env_cached: ?bool = null;
-    };
-    if (latch.value_env_cached) |got| return got;
-    const v = env.on(name);
-    latch.value_env_cached = v;
-    return v;
 }
 
 fn kernelsServe(metal: bool, raw: ?[]const u8) bool {
@@ -598,7 +560,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     };
 
     // A batched tick reads each slot's own cache (`attendSlots`): no slot pads KV to its neighbours'.
-    var p: abi.Parsed = .{ .caps = .{ .moe = true, .images = c.vision != null, .batches_decode = fusedOn(), .batch_pads_kv = false, .prompt_last_row = true, .repeatable_prefill = true, .folds_prompt_tail = promptTail(), .clears_pool_early = true, .lora = true } };
+    var p: abi.Parsed = .{ .caps = .{ .moe = true, .images = c.vision != null, .batches_decode = fusedOn(), .batch_pads_kv = false, .prompt_last_row = true, .repeatable_prefill = true, .folds_prompt_tail = accelTail(), .clears_pool_early = true, .lora = true } };
     // A DFlash2 draft in `drafter/` serves in place of the bundled head, when the port runs it.
     if (!stub and dir.exists(dir.ctx, abi.Str.of(dflash2_dir ++ "/model.safetensors"))) c.dflash2 = readDflash2File(dir, c.hidden_size, c.visits());
     if (c.dflash2) |d| {
@@ -882,19 +844,32 @@ test "inkling2 config: a repeatable prompt reads no live memory for its width" {
     try testing.expect(p.caps.repeatable_prefill);
 }
 
-// Bar: the prompt's last chunk and its final span are one forward only with PROMPT_TAIL=1 on a Metal build; unset or
-// 0, the engine's chunks and tail span (main's).
-test "inkling2 config: the prompt's tail rides its last chunk only with PROMPT_TAIL=1" {
-    const env = @import("../../env.zig");
-    for ([_]?[*:0]const u8{ null, "0", "1" }) |v| {
-        const ov = env.override(.MLX_SERVE_INKLING2_PROMPT_TAIL, v);
-        defer ov.restore();
+// Bar: the prompt's last chunk and its final span are one forward only where a loaded accelerator asks for the
+// schedule, on a Metal build; without one, or one that does not ask, the engine's chunks and tail span (main's).
+test "inkling2 config: the prompt's tail rides its last chunk only where the accelerator asks" {
+    const accel_abi = @import("../../abi/accel.zig");
+    const outside = @import("../../sdk/accel/outside.zig");
+    const F = struct {
+        var tail = false;
+        fn claims(model_type: accel_abi.Str, _: accel_abi.Str) callconv(.c) accel_abi.Claim {
+            return if (std.mem.eql(u8, model_type.slice(), "inkling2_loop")) .by_type else .no;
+        }
+        fn schedules(_: accel_abi.Str) callconv(.c) accel_abi.Schedules {
+            return .{ .prompt_tail = tail };
+        }
+    };
+    const t: accel_abi.AccelTable = .{ .name = .of("tail_test"), .claims = &F.claims, .schedules = &F.schedules, .bill = undefined, .open = undefined, .attach = undefined, .close = undefined };
+    const one = [_]*const accel_abi.AccelTable{&t};
+    const saved = outside.swapForTest(one[0..0]);
+    defer outside.restoreForTest(saved);
+    for ([_]bool{ false, true }) |registered| for ([_]bool{ false, true }) |asks| {
+        _ = outside.swapForTest(if (registered) one[0..] else one[0..0]);
+        F.tail = asks;
         var p: abi.Parsed = .{};
         try testing.expect(parseJson(fixture_config, &p).isOk());
         defer freeParsed(&p);
-        const on = v != null and v.?[0] == '1';
-        try testing.expectEqual(on and @import("builtin").os.tag.isDarwin(), p.caps.folds_prompt_tail);
-    }
+        try testing.expectEqual(registered and asks and @import("builtin").os.tag.isDarwin(), p.caps.folds_prompt_tail);
+    };
 }
 
 // Bar: Inkling 2 asks for the pool clear while the GPU finishes a prompt chunk; the host honors it on NAX only
@@ -904,37 +879,6 @@ test "inkling2 config: the model asks for the early pool clear" {
     try testing.expect(parseJson(fixture_config, &p).isOk());
     defer freeParsed(&p);
     try testing.expect(p.caps.clears_pool_early);
-}
-
-// Bar: TRUNK_Q8 is opt-in: unset or 0 keeps the dense trunk, and =1 quantizes on a Metal build only.
-test "inkling2 config: the 8-bit trunk is opt-in and made on a Metal build only" {
-    const env = @import("../../env.zig");
-    {
-        const ov = env.override(.MLX_SERVE_INKLING2_TRUNK_Q8, "1");
-        defer ov.restore();
-        try testing.expectEqual(@import("builtin").os.tag.isDarwin(), trunkQ8());
-    }
-    for ([_]?[*:0]const u8{ null, "0" }) |v| {
-        const ov = env.override(.MLX_SERVE_INKLING2_TRUNK_Q8, v);
-        defer ov.restore();
-        try testing.expect(!trunkQ8());
-    }
-}
-
-// Bar: PF_INT8 is 0 unless set to 1 or 2, on a Metal build only.
-test "inkling2 config: PF_INT8 is level 1 or 2 when set to it, else 0" {
-    const env = @import("../../env.zig");
-    const metal = @import("builtin").os.tag.isDarwin();
-    for ([_]?[*:0]const u8{ "1", "2" }, [_]u32{ 1, 2 }) |v, want| {
-        const ov = env.override(.MLX_SERVE_INKLING2_PF_INT8, v);
-        defer ov.restore();
-        try testing.expectEqual(@as(u32, if (metal) want else 0), pfInt8());
-    }
-    for ([_]?[*:0]const u8{ null, "0", "3", "x" }) |v| {
-        const ov = env.override(.MLX_SERVE_INKLING2_PF_INT8, v);
-        defer ov.restore();
-        try testing.expectEqual(@as(u32, 0), pfInt8());
-    }
 }
 
 // Bar: the step kernels serve only a Metal build, and there only while the kill switch is not 0.

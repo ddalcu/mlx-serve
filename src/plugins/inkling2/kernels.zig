@@ -19,11 +19,9 @@ const mxfp8 = @import("../../sdk/blocks/qmm/mxfp8_qmv.zig");
 const log = @import("../../sdk/util/log.zig");
 const rel = @import("../inkling/attention.zig");
 const layers = @import("layers.zig");
-const experts_i8 = @import("experts_i8.zig");
-const pf_int8 = @import("pf_int8.zig");
+const accel = @import("accel.zig");
 const MoeBank = @import("../../sdk/bases/blocks/moe.zig").Bank;
 
-const optIn = @import("config.zig").optIn;
 const verifyQmmNaxAvailable = @import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable;
 const gnax = @import("../../sdk/blocks/moe/gather_qmm_nax.zig");
 const Config = @import("config.zig").Config;
@@ -101,26 +99,21 @@ pub const lanes_header = "template <typename T> struct msv_ink2_el { typedef hal
 const bank_rows: c_int = 1;
 const bank_groups: c_int = 8;
 
-pub const pre_ins = &[_][*:0]const u8{ "HIN", "BLK", "QY", "NW0", "NW1", "NW2", "BANK", "BPART", "MQ", "PR" };
-pub const pre_outs = &[_][*:0]const u8{ "X", "NORMED", "A", "MSGO", "BOTH" };
-pub var pre_kernel: Kernel = .{ .name = "msv_inkling2_pre", .ins = pre_ins, .outs = pre_outs, .source = kernelSource("plugins/inkling2/kernels/pre.metal") };
+pub var pre_kernel: Kernel = .{ .name = "msv_inkling2_pre", .ins = &.{ "HIN", "BLK", "QY", "NW0", "NW1", "NW2", "BANK", "BPART", "MQ", "PR" }, .outs = &.{ "X", "NORMED", "A", "MSGO", "BOTH" }, .source = kernelSource("plugins/inkling2/kernels/pre.metal") };
 pub const prep_ins = &[_][*:0]const u8{ "QP", "GP", "RP", "KP", "VP", "KDY", "VDY", "ST", "KW", "VW", "QS", "RS", "RJ", "PR", "PARENT" };
 pub const prep_outs = &[_][*:0]const u8{ "Q", "GATE", "K", "V", "BIAS", "REL" };
-pub var prep_kernel: Kernel = .{ .name = "msv_inkling2_prep", .ins = prep_ins, .outs = prep_outs, .source = kernelSource("plugins/inkling2/kernels/prep_step.metal") };
+pub var prep_kernel: Kernel = .{ .name = "msv_inkling2_prep", .ins = prep_ins, .outs = prep_outs, .source = kernelSource("plugins/inkling2/kernels/prep.metal") };
 /// `prep_kernel` taking its inputs as they are (a prompt chunk past `split_rows`): a joined projection's parts read
 /// by their strides, not copied first.
-pub var prep_strided_kernel: Kernel = .{ .name = "msv_inkling2_prep_strided", .ins = prep_ins, .outs = prep_outs, .source = kernelSource("plugins/inkling2/kernels/prep.metal"), .contiguous = false };
+pub var prep_strided_kernel: Kernel = .{ .name = "msv_inkling2_prep_strided", .ins = prep_ins, .outs = prep_outs, .source = kernelSource("plugins/inkling2/kernels/prep_strided.metal"), .contiguous = false };
 pub var oproj_kernel: Kernel = .{ .name = "msv_inkling2_oproj", .ins = &.{ "ATT", "GATE", "WQ", "WS", "WB" }, .outs = &.{"Y"}, .source = kernelSource("plugins/inkling2/kernels/oproj.metal"), .header = bank_header };
 pub var gated_kernel: Kernel = .{ .name = "msv_inkling2_gated", .ins = &.{ "ATT", "GATE" }, .outs = &.{"OUT"}, .source = kernelSource("plugins/inkling2/kernels/gated.metal") };
-pub const mid_ins = &[_][*:0]const u8{ "OP", "ST", "AW", "HIN", "NORMED", "BLK", "QY", "PN", "MSG3", "PR", "PARENT" };
-pub var mid_kernel: Kernel = .{ .name = "msv_inkling2_mid", .ins = mid_ins, .outs = &.{ "RES", "X", "X32", "M", "BOTH" }, .source = kernelSource("plugins/inkling2/kernels/mid.metal") };
+pub var mid_kernel: Kernel = .{ .name = "msv_inkling2_mid", .ins = &.{ "OP", "ST", "AW", "HIN", "NORMED", "BLK", "QY", "PN", "MSG3", "PR", "PARENT" }, .outs = &.{ "RES", "X", "X32", "M", "BOTH" }, .source = kernelSource("plugins/inkling2/kernels/mid.metal") };
 pub var gate_kernel: Kernel = .{ .name = "msv_inkling2_gate", .ins = &.{ "A", "MS", "ST", "F", "G" }, .outs = &.{"Y"}, .source = kernelSource("plugins/inkling2/kernels/gate.metal") };
-/// A prompt chunk's message gates on the matrix units (`gateAt` past `packed_rows`).
-pub var gate_mm_kernel: Kernel = .{ .name = "msv_inkling2_gate_mm", .ins = &.{ "A", "MS", "ST", "F", "G" }, .outs = &.{"Y"}, .source = kernelSource("plugins/inkling2/kernels/gate_mm.metal"), .header = "#include <metal_simdgroup_matrix>\n" };
-pub var norm_kernel: Kernel = .{ .name = "msv_inkling2_norm", .ins = norm_ins, .outs = norm_outs, .source = kernelSource("plugins/inkling2/kernels/norm_step.metal") };
+pub var norm_kernel: Kernel = .{ .name = "msv_inkling2_norm", .ins = norm_ins, .outs = norm_outs, .source = kernelSource("plugins/inkling2/kernels/norm.metal") };
 /// `norm_kernel` over a prompt's rows one threadgroup a row (`streamRow`).
-pub var norm_row_kernel: Kernel = .{ .name = "msv_inkling2_norm_row", .ins = norm_ins, .outs = norm_outs, .source = kernelSource("plugins/inkling2/kernels/norm.metal") };
-pub const norm_ins = &[_][*:0]const u8{ "Y", "NW0", "NW1", "NW2", "RT", "PR" };
+pub var norm_row_kernel: Kernel = .{ .name = "msv_inkling2_norm_row", .ins = norm_ins, .outs = norm_outs, .source = kernelSource("plugins/inkling2/kernels/norm_row.metal") };
+const norm_ins = &[_][*:0]const u8{ "Y", "NW0", "NW1", "NW2", "RT", "PR" };
 const norm_outs = &[_][*:0]const u8{ "X", "SCORES" };
 pub var topk_kernel: Kernel = .{ .name = "msv_inkling2_topk", .ins = &.{ "SC", "RB", "PR" }, .outs = &.{ "IDX", "WTS" }, .source = kernelSource("plugins/inkling2/kernels/topk.metal") };
 pub var topk_group_kernel: Kernel = .{ .name = "msv_inkling2_topk_group", .ins = &.{ "SC", "RB", "PR" }, .outs = &.{ "IDX", "WTS", "TEXP", "TCNT", "TPICK" }, .source = kernelSource("plugins/inkling2/kernels/topk_group.metal") };
@@ -144,9 +137,6 @@ const markov_header = kernelSource("plugins/inkling2/kernels/markov_header.metal
 pub var markov_rnn_kernel: Kernel = .{ .name = "msv_inkling2_markov_rnn", .ins = &.{ "W", "B", "ST", "PREV", "ROWS", "NEW", "TOK", "AT" }, .outs = &.{"P"}, .source = kernelSource("plugins/inkling2/kernels/markov_rnn.metal") };
 pub var markov_fold_kernel: Kernel = .{ .name = "msv_inkling2_markov_fold", .ins = &.{ "P", "FOLD", "FB", "BASE", "AT", "CAP" }, .outs = &.{ "PM", "PI", "PS" }, .source = kernelSource("plugins/inkling2/kernels/markov_fold.metal"), .header = markov_header };
 pub var markov_fold_q8_kernel: Kernel = .{ .name = "msv_inkling2_markov_fold_q8", .ins = &.{ "P", "FQ", "FS", "FQB", "FB", "BASE", "AT", "CAP", "LPARAMS" }, .outs = &.{ "PM", "PI", "PS", "GM", "SCALED" }, .source = kernelSource("plugins/inkling2/kernels/markov_fold_q8.metal"), .header = markov_header };
-/// `MLX_SERVE_INKLING2_MARKOV_Q8` (opt-in): one RNN step over a block's precomputed context, and the int8 fold a vocab row.
-pub var markov_step_rnn_kernel: Kernel = .{ .name = "msv_inkling2_markov_step_rnn", .ins = &.{ "W", "KAPPA", "ST", "PREV", "TOK", "AT" }, .outs = &.{"P"}, .source = kernelSource("plugins/inkling2/kernels/markov_step_rnn.metal") };
-pub var markov_fold_q8_row_kernel: Kernel = .{ .name = "msv_inkling2_markov_fold_q8_row", .ins = &.{ "P", "FQ", "FSC", "BASE", "AT", "CAP" }, .outs = &.{ "PM", "PI", "PS" }, .source = kernelSource("plugins/inkling2/kernels/markov_fold_q8_row.metal"), .header = markov_header };
 pub var markov_pick_kernel: Kernel = .{ .name = "msv_inkling2_markov_pick", .ins = &.{ "PM", "PI", "PS", "P", "ST", "CAP" }, .outs = &.{ "TOKN", "CONF", "NST" }, .source = kernelSource("plugins/inkling2/kernels/markov_pick.metal"), .header = markov_header };
 pub var markov_fold_batch_kernel: Kernel = .{ .name = "msv_inkling2_markov_fold_batch", .ins = &.{ "P", "FOLD", "FB", "BASE", "AT", "CAP" }, .outs = &.{ "PM", "PI", "PS" }, .source = kernelSource("plugins/inkling2/kernels/markov_fold_batch.metal"), .header = markov_header };
 pub var markov_pick_batch_kernel: Kernel = .{ .name = "msv_inkling2_markov_pick_batch", .ins = &.{ "PM", "PI", "PS", "P", "ST", "CAP" }, .outs = &.{ "TOKN", "CONF", "NST" }, .source = kernelSource("plugins/inkling2/kernels/markov_pick_batch.metal"), .header = markov_header };
@@ -265,7 +255,7 @@ pub fn launchGrid(g: *Graph, k: *Kernel, inputs: []const Array, comptime n: usiz
 }
 
 /// Every plugin kernel, by name, for a pipeline record's replay.
-const all_kernels = [_]*Kernel{ &pre_kernel, &prep_kernel, &prep_strided_kernel, &oproj_kernel, &gated_kernel, &mid_kernel, &gate_kernel, &gate_mm_kernel, &norm_kernel, &norm_row_kernel, &topk_kernel, &topk_group_kernel, &act_kernel, &ups_kernel, &downs_kernel, &group_kernel, &ups_grp_kernel, &downs_grp_kernel, &relattn_kernel, &tile_scan_kernel, &moe_wide_kernel, &router_kernel, &relattn_nax_kernel, &relsplit_nax_kernel, &relsplit_lanes_kernel, &relsplit_kernel, &relcomb_kernel, &markov_rnn_kernel, &markov_fold_kernel, &markov_fold_q8_kernel, &markov_step_rnn_kernel, &markov_fold_q8_row_kernel, &markov_pick_kernel, &markov_fold_batch_kernel, &markov_pick_batch_kernel, &markov_pick_sample_kernel, &markov_pick_rnn_kernel, &relslots_kernel, &relmask_kernel, &sum_kernel, &few_tail_kernel, &state_kernel, &sample_mass_kernel, &sample_search_kernel, &sample_draw_kernel, &accept_tree_kernel, &@import("dflash2.zig").dflash_attn_kernel, &@import("dflash2.zig").dflash_heads_kernel, &@import("dflash2.zig").dflash_conv_norm_kernel, &experts_i8.gate_up_kernel, &experts_i8.down_kernel, &experts_i8.mid_kernel, &experts_i8.norm_kernel, &pf_int8.pre_kernel, &pf_int8.norm_kernel, &pf_int8.gated_kernel, &experts_i8.gate_up_coop_kernel, &experts_i8.down_coop_kernel };
+const all_kernels = [_]*Kernel{ &pre_kernel, &prep_kernel, &prep_strided_kernel, &oproj_kernel, &gated_kernel, &mid_kernel, &gate_kernel, &norm_kernel, &norm_row_kernel, &topk_kernel, &topk_group_kernel, &act_kernel, &ups_kernel, &downs_kernel, &group_kernel, &ups_grp_kernel, &downs_grp_kernel, &relattn_kernel, &tile_scan_kernel, &moe_wide_kernel, &router_kernel, &relattn_nax_kernel, &relsplit_nax_kernel, &relsplit_lanes_kernel, &relsplit_kernel, &relcomb_kernel, &markov_rnn_kernel, &markov_fold_kernel, &markov_fold_q8_kernel, &markov_pick_kernel, &markov_fold_batch_kernel, &markov_pick_batch_kernel, &markov_pick_sample_kernel, &markov_pick_rnn_kernel, &relslots_kernel, &relmask_kernel, &sum_kernel, &few_tail_kernel, &state_kernel, &sample_mass_kernel, &sample_search_kernel, &sample_draw_kernel, &accept_tree_kernel, &@import("dflash2.zig").dflash_attn_kernel, &@import("dflash2.zig").dflash_heads_kernel, &@import("dflash2.zig").dflash_conv_norm_kernel };
 
 /// The plugin's kernel pipelines (`MLX_SERVE_INKLING2_PIPELINES_AT_LOAD`): MLX builds one for each kernel, template
 /// arguments and input and output dtypes at its first launch. At load the build's record is replayed on zero inputs of
@@ -647,12 +637,10 @@ pub fn runs(g: *const Graph, L: *const Layer, cfg: *const Config, h: Array) bool
 
 /// A later loop pass's inputs to `pre.metal`: the last pass's bank and normed output, the layer's message queries
 /// and its gates' dtype.
-pub const Messaged = struct { bank: Array, partial: Array, query: Array, gt: Dtype };
+const Messaged = struct { bank: Array, partial: Array, query: Array, gt: Dtype };
 
-/// `pre.metal` on the stream `h` `[1, S, D]`: its outputs in order. With `rq` (`PF_INT8`, a prompt's first pass), its
-/// twin `pf_int8.pre_kernel` also writes the inputs X rotated and quantized as w8a8's GEMM reads them, into `rq`:
-/// `[inputs, S, D]` int8 and `[inputs, S]` f32 (left as they are where the twin does not run).
-pub fn streams(g: *Graph, cfg: *const Config, consts: ?*const layers.Consts, h: Array, blocks: ?Array, query: Array, nw: [3]Array, inputs: c_int, msg: ?Messaged, rq: ?*[2]Array) ![5]Array {
+/// `pre.metal` on the stream `h` `[1, S, D]`: its outputs in order.
+fn streams(g: *Graph, cfg: *const Config, consts: ?*const layers.Consts, h: Array, blocks: ?Array, query: Array, nw: [3]Array, inputs: c_int, msg: ?Messaged) ![5]Array {
     const d: c_int = @intCast(cfg.hidden_size);
     const s = ops.shape(h)[1];
     const dt = ops.dtype(h);
@@ -664,34 +652,19 @@ pub fn streams(g: *Graph, cfg: *const Config, consts: ?*const layers.Consts, h: 
         const tg = streamGroup(cfg.hidden_size) orelse return error.ThreadLimit;
         // Wide forwards launch one TG per row so BLK/BANK/HIN/QY/MQ are read once per row instead of D/TG times.
         const one_tg = s >= 64 and @divExact(d, tg) <= 4;
-        const ins = [_]Array{ h, blocks orelse h, if (q > 0) query else h, nw[0], nw[1], nw[2], m.bank, m.partial, m.query, eps };
-        const outs = [5]Out{
+        return launchGrid(g, &pre_kernel, &.{ h, blocks orelse h, if (q > 0) query else h, nw[0], nw[1], nw[2], m.bank, m.partial, m.query, eps }, 5, .{
             if (on) unused else .{ .shape = &.{ inputs, s, d }, .dtype = dt },
             .{ .shape = &.{ 1, s, d }, .dtype = .float32 },
             if (on) .{ .shape = &.{ 3, s, d }, .dtype = .float32 } else unused,
             if (on) .{ .shape = &.{ 4, s, d }, .dtype = .float32 } else unused,
             if (on) .{ .shape = &.{ 3, s, 2 * d }, .dtype = m.gt } else unused,
-        };
-        const targs: TArgs = &.{
+        }, .{ if (one_tg) tg else d, s, 1 }, .{ tg, 1, 1 }, &.{
             .{ "T", .{ .dtype = dt } },                                    .{ "GT", .{ .dtype = m.gt } },
             .{ "TG", .{ .int = tg } },                                     .{ "D", .{ .int = d } },
             .{ "Q", .{ .int = q } },                                       .{ "J", .{ .int = inputs } },
             .{ "NB", .{ .int = if (blocks) |b| ops.shape(b)[2] else 0 } }, .{ "MSG", .{ .int = @intFromBool(on) } },
             .{ "NBK", .{ .int = if (on) ops.shape(m.bank)[2] else 0 } },   .{ "ONE_TG", .{ .int = @intFromBool(one_tg) } },
-        };
-        if (rq) |dst| if (!on and one_tg and !pf_int8.twin_refused.get().*) twin: {
-            const o = launchGrid(g, &pf_int8.pre_kernel, &(ins ++ [_]Array{try pf_int8.signs(g, d, dt)}), 7, outs ++ [2]Out{
-                .{ .shape = &.{ inputs, s, d }, .dtype = .int8 },
-                .{ .shape = &.{ inputs, s }, .dtype = .float32 },
-            }, .{ tg, s, 1 }, .{ tg, 1, 1 }, targs) catch |e| if (e == error.ThreadLimit) {
-                pf_int8.twin_refused.get().* = true;
-                break :twin;
-            } else return e;
-            dst.* = .{ o[5], o[6] };
-            engaged(.pf_int8_fused_rq);
-            return o[0..5].*;
-        };
-        return launchGrid(g, &pre_kernel, &ins, 5, outs, .{ if (one_tg) tg else d, s, 1 }, .{ tg, 1, 1 }, targs) catch |e| if (e == error.ThreadLimit and narrow(cfg.hidden_size)) continue else return e;
+        }) catch |e| if (e == error.ThreadLimit and narrow(cfg.hidden_size)) continue else return e;
     }
 }
 
@@ -699,9 +672,6 @@ pub fn streams(g: *Graph, cfg: *const Config, consts: ?*const layers.Consts, h: 
 /// streams), from each gate's state `st` `[n, S, rank]`: `[n, S, D]` f32. A few rows' threads take the forget and
 /// message projections themselves (MLX's f32 matmul at two rows is several launches' latency); a prompt's rows take
 /// them from two matmuls.
-/// `gate_mm_kernel`'s rows a threadgroup.
-pub const gate_mm_rows: c_int = 64;
-
 pub fn gate(g: *Graph, gates: *const layers.Gates, a: Array, ms: Array, st: Array, from: c_int, n: c_int) !Array {
     return gateAt(g, .prompt, gates, a, ms, st, from, n);
 }
@@ -712,20 +682,8 @@ pub fn gateAt(g: *Graph, load: Load, gates: *const layers.Gates, a: Array, ms: A
     const s = ops.shape(st)[1];
     var forget = try g.sliceAxis(gates.forget, 0, from, from + n);
     var message = try g.sliceAxis(gates.message, 0, from, from + n);
-    // Past `packed_rows`, a prompt's rows on NAX (`takes(.gate_mm)`) through one tiled kernel, F st and G st on
-    // the matrix units in f32 and the mix in its epilogue: no [n, S, D] product written and read back, no TF32
-    // (precision-up against the TF32 matmuls). 64-row tiles (eight SIMD groups), each projection slice staged once. A
-    // step's rows, widths the tiles do not divide and every GPU without NAX (M1-M4) take main's gate kernel below (past
-    // `packed_rows`, on two matmuls' products).
-    if (load == .prompt and s > packed_rows and @rem(sh[1], 32) == 0 and @rem(sh[2], 32) == 0 and takes(.gate_mm)) {
-        engaged(.gate_mm);
-        const bm: c_int = gate_mm_rows;
-        const nt = @divExact(bm, 16) * 2 * 32;
-        const o = try launchGrid(g, &gate_mm_kernel, &.{ a, ms, st, forget, message }, 1, .{.{ .shape = &.{ n, s, sh[1] }, .dtype = .float32 }}, .{ nt * @divExact(sh[1], 32), @divTrunc(s + bm - 1, bm), n }, .{ nt, 1, 1 }, &.{
-            .{ "D", .{ .int = sh[1] } }, .{ "RANK", .{ .int = sh[2] } }, .{ "BM", .{ .int = bm } },
-        });
-        return o[0];
-    }
+    // A prompt's rows past `packed_rows` the accelerator answers (`takes(.accel_gates)`); anywhere else main's gates.
+    if (load == .prompt and s > packed_rows and mlx.streamIsGpu(g.s) and takes(.accel_gates)) if (try accel.gates(g, a, ms, st, forget, message, n, s)) |o| return o;
     const projected = s > packed_rows;
     if (projected) {
         const st32 = try g.astype(st, .float32);
@@ -820,22 +778,15 @@ pub fn preAt(g: *Graph, load: Load, L: *const Layer, w: *const Body, h: Array, b
     var x: Array = undefined;
     var normed: Array = undefined;
     var messages: ?Array = null;
-    // PF_INT8: the inputs' producer also writes them rotated and quantized for the int8 projections.
-    var rq: [2]Array = .{ .{}, .{} };
     if (bank) |bk| {
         const gates = &(L.gates orelse return error.Inkling2NoMessageGate);
-        const o = try streams(g, cfg, &w.consts, h, blocks, L.attn_query, L.in_norm, 3, .{ .bank = bk[0], .partial = bk[1], .query = L.message_query, .gt = ops.dtype(gates.down) }, null);
+        const o = try streams(g, cfg, &w.consts, h, blocks, L.attn_query, L.in_norm, 3, .{ .bank = bk[0], .partial = bk[1], .query = L.message_query, .gt = ops.dtype(gates.down) });
         const st = try gateDowns(g, o[4], gates, 0, 3);
-        const mixed = try gateAt(g, load, gates, o[2], o[3], st, 0, 3);
-        if (if (pf_int8.takesQkv(g, load, L, s, 3, dt)) try pf_int8.normRows(g, load, cfg, &w.consts, mixed, L.in_norm, dt) else null) |twin| {
-            x = twin[0];
-            rq = .{ twin[1], twin[2] };
-        } else x = (try normWithConsts(g, load, cfg, &w.consts, mixed, L.in_norm, 3, dt, null))[0];
+        x = (try normWithConsts(g, load, cfg, &w.consts, try gateAt(g, load, gates, o[2], o[3], st, 0, 3), L.in_norm, 3, dt, null))[0];
         normed = o[1];
         messages = o[3];
     } else {
-        const inputs: c_int = if (L.global) 3 else 1;
-        const o = try streams(g, cfg, &w.consts, h, blocks, L.attn_query, L.in_norm, inputs, null, if (pf_int8.takesQkv(g, load, L, s, inputs, dt)) &rq else null);
+        const o = try streams(g, cfg, &w.consts, h, blocks, L.attn_query, L.in_norm, if (L.global) 3 else 1, null);
         x = o[0];
         normed = o[1];
     }
@@ -843,17 +794,54 @@ pub fn preAt(g: *Graph, load: Load, L: *const Layer, w: *const Body, h: Array, b
     if (ops.shape(x)[0] == 3) for (&qkv, 0..) |*r, i| {
         r.* = try g.sliceAxis(x, 0, @intCast(i), @intCast(i + 1));
     };
-    // A runtime adapter's deltas ride the exact projections (`layers.projections`); the int8 copies carry none.
-    const int8_ps = if (w.lora_idx == 0) try pf_int8.projections(g, load, L, qkv, if (rq[0].ctx != null) rq else null) else null;
-    const ps = int8_ps orelse try layers.projections(g, L, w, qkv);
+    // A runtime adapter's deltas ride the exact projections (`layers.projections`); the accelerator's carry none.
+    const accelerated = if (w.lora_idx == 0 and accelRows(g, load, s, dt, .accel_project)) try accelProjections(g, L, qkv) else null;
+    const ps = accelerated orelse try layers.projections(g, L, w, qkv);
     return .{ .proj = ps.proj, .dyn = ps.dyn, .normed = normed, .messages = messages };
+}
+
+/// Whether a forward's `rows` of `dt` are a prompt chunk's the accelerator's site `p` takes: past `packed_rows`, bf16
+/// or f16, on a GPU stream (`takes(p)`: an accelerator serves it, on NAX).
+fn accelRows(g: *const Graph, load: Load, rows: c_int, dt: Dtype, comptime p: Path) bool {
+    return load == .prompt and rows > packed_rows and (dt == .bfloat16 or dt == .float16) and mlx.streamIsGpu(g.s) and takes(p);
+}
+
+/// `layers.projections` on the accelerator (`accel.project`), one call a distinct input, split as the joins split:
+/// q | gate | r | sink off the first input, then k | v off it or k and v off their own, then a global layer's conv
+/// taps. Null (main's projections) where the layer's layout is another or a call declines.
+fn accelProjections(g: *Graph, L: *const Layer, qkv: [3]Array) !?layers.Projections {
+    if (!L.join_q.built()) return null;
+    const one = qkv[1].ctx == qkv[0].ctx and qkv[2].ctx == qkv[0].ctx;
+    const dynamic = L.k_conv == .dynamic;
+    var proj: [6]Array = undefined;
+    var dyn: [2]Array = undefined;
+    if (one and L.join_kv.built()) {
+        var y: [4]Array = undefined;
+        const n: usize = if (dynamic) 4 else 2;
+        if (!try accel.project(g, L, qkv[0], (&[_]layers.TrunkSlot{ .q4, .kv, .k_dyn, .v_dyn })[0..n], y[0..n])) return null;
+        for (proj[0..4], 0..) |*x, i| x.* = try L.join_q.part(g, y[0], i);
+        for (proj[4..6], 0..) |*x, i| x.* = try L.join_kv.part(g, y[1], i);
+        if (dynamic) dyn = .{ y[2], y[3] };
+    } else {
+        var yq: [1]Array = undefined;
+        if (!try accel.project(g, L, qkv[0], &.{.q4}, &yq)) return null;
+        for (proj[0..4], 0..) |*x, i| x.* = try L.join_q.part(g, yq[0], i);
+        const n: usize = if (dynamic) 2 else 1;
+        for ([_]usize{ 1, 2 }, [_][2]layers.TrunkSlot{ .{ .k, .k_dyn }, .{ .v, .v_dyn } }) |j, pair| {
+            var y: [2]Array = undefined;
+            if (!try accel.project(g, L, qkv[j], pair[0..n], y[0..n])) return null;
+            proj[3 + j] = y[0];
+            if (dynamic) dyn[j - 1] = y[1];
+        }
+    }
+    return .{ .proj = proj, .dyn = if (dynamic) dyn else null };
 }
 
 /// The final stream: `layers.finalInput` under the final norm; null where the kernel does not run.
 pub fn finalStream(g: *Graph, w: *const Body, h: Array, blocks: ?Array, norm_weight: Array) !?Array {
     if (!mlx.streamIsGpu(g.s) or !enabled() or streamGroup(w.cfg.hidden_size) == null) return null;
     if (!floating(ops.dtype(h)) or !floating(ops.dtype(norm_weight))) return null;
-    return (try streams(g, &w.cfg, &w.consts, h, blocks, w.final_query, @splat(norm_weight), 1, null, null))[0];
+    return (try streams(g, &w.cfg, &w.consts, h, blocks, w.final_query, @splat(norm_weight), 1, null))[0];
 }
 
 /// What the attention read takes: q (clipped; `[1, H, 1, hd]` log-scaled at one row, `[1, S, H, hd]` for more), the
@@ -1013,98 +1001,74 @@ pub fn relMask(g: *Graph, bias: Array, sinks: Array, keys: c_int, window: c_int,
 
 /// Every path Inkling 2 serves other than main's, one tag each: `takes` is its one gate (a call site adds only its
 /// shapes: the load, rows, dtype), `engaged` names the tag it logs, and the off-NAX proof (`nax_proof_test.zig`)
-/// sweeps every tag. Not here, on every device by design: the engine's repeatable chunk pin and its wait-then-refuse,
-/// the last-row head over every row, the stored round ladder, the warm before ready and its GREEDY_SOLO_ROUNDS switch.
+/// sweeps every tag. Core's own paths are exact (`.nax`); every inexact one is an accelerator's site (`.accel`,
+/// `accel.zig`). Not here, on every device by design: the engine's repeatable chunk pin and its wait-then-refuse, the
+/// last-row head over every row, the stored round ladder, the warm before ready and its GREEDY_SOLO_ROUNDS switch.
 pub const Path = enum {
     /// A prompt's norm, a threadgroup a row (`streamRow`).
     stream_row,
     /// A prompt chunk's prep reading the projections' parts in place (`prepWithConsts`).
     prep_strided,
-    /// A prompt's message gates on the matrix units (`gateAt`).
-    gate_mm,
     /// A prompt's eval points as async evals (`plugin.prefillAsync`).
     prefill_async,
     /// A prompt chunk's gate_up reading its rows through the row map (`rowMapped`).
     gather_rowmap,
     /// The row map's gate_up with its SwiGLU in the epilogue (`gatherMappedAct`).
     gu_act,
-    /// A prompt's read on the tensor unit (`relnaxTakes`).
-    relnax,
     /// A DFlash2 draft's fused layers (`dflash2.Drafter.fusedLayers`).
     dflash2_fused,
     /// The recorded first launches replayed at load (`plugin` load, `pipelinesAtLoad`).
     pipelines_at_load,
-    /// A prompt's tail in its last chunk, its checkpoint filed inside it (`plugin.fileCut`). The engine asks for it on
-    /// `Caps.folds_prompt_tail`, which `config.zig` declares on the switch alone: it cannot reach the probe (MLX-free).
-    prompt_tail,
-    /// A prompt's head over its last row alone (`plugin.promptHead`), on the same switch.
-    prompt_head,
-    /// The dense trunk at 8 bits from load (`plugin` load).
-    trunk_q8,
-    /// The Markov fold's int8 rows (`draft.Drafter` load, `markov`).
-    markov_q8,
-    /// PF_INT8's trunk projections, its producers' quantized twins, its experts and their cooperative GEMMs
-    /// (`pf_int8.loadPlan`, `experts_i8.run`).
-    pf_int8_trunk,
-    pf_int8_fused_rq,
-    pf_int8_experts,
-    pf_int8_experts_coop,
+    /// The accelerator's sites (`accel.zig`): a prompt's attention read and message gates, its trunk projections and
+    /// routed experts, a dense tensor at load, a drafter's Markov block, and the prompt-tail schedule (`plugin.fileCut`,
+    /// `plugin.promptHead`; the engine folds on `Caps.folds_prompt_tail`, which `config.zig` declares on the claimant's
+    /// schedule).
+    accel_attn_read,
+    accel_gates,
+    accel_project,
+    accel_experts,
+    accel_dense,
+    accel_markov,
+    accel_prompt_tail,
 
-    /// `.nax`: on NAX (M5) only, as no M1-M4 run measures it. `.opt_in_nax`: there too, and only with its switch set.
-    pub const Class = enum { nax, opt_in_nax };
+    /// `.nax`: exact, on NAX (M5) only, as no M1-M4 run measures it. `.accel`: there too, and only where the load's
+    /// accelerator serves the site.
+    pub const Class = enum { nax, accel };
 
     /// A path's class, and whether the proof's release request (bf16, head dim 128, a prompt chunk past 1,536 rows, a
-    /// DFlash2 draft, a lever folder) takes it on NAX at the defaults. A path opens to M1-M4 only with a non-NAX Mac's
-    /// measurement.
+    /// DFlash2 draft, a lever folder, no accelerator) takes it on NAX at the defaults. A path opens to M1-M4 only with a
+    /// non-NAX Mac's measurement.
     pub const Facts = struct { class: Class, at_release: bool };
 
     pub fn facts(comptime p: Path) Facts {
         return switch (p) {
-            .stream_row, .prep_strided, .gate_mm, .prefill_async, .gather_rowmap, .gu_act, .relnax, .dflash2_fused, .pipelines_at_load => .{ .class = .nax, .at_release = true },
-            .prompt_tail, .prompt_head, .trunk_q8, .markov_q8, .pf_int8_trunk, .pf_int8_fused_rq, .pf_int8_experts, .pf_int8_experts_coop => .{ .class = .opt_in_nax, .at_release = false },
+            .stream_row, .prep_strided, .prefill_async, .gather_rowmap, .gu_act, .dflash2_fused, .pipelines_at_load => .{ .class = .nax, .at_release = true },
+            .accel_attn_read, .accel_gates, .accel_project, .accel_experts, .accel_dense, .accel_markov, .accel_prompt_tail => .{ .class = .accel, .at_release = false },
+        };
+    }
+
+    /// An `.accel` tag's site.
+    pub fn site(comptime p: Path) accel.Site {
+        return switch (p) {
+            .accel_attn_read => .attn_read,
+            .accel_gates => .gates,
+            .accel_project => .project,
+            .accel_experts => .experts,
+            .accel_dense => .dense,
+            .accel_markov => .markov,
+            .accel_prompt_tail => .prompt_tail,
+            else => @compileError("not an accelerator site: " ++ @tagName(p)),
         };
     }
 };
 
-/// Whether path `p` serves: not sent down main's code by a test (`mainFor`), its opt-in switch set where it has one,
-/// and NAX present (`verifyQmmNaxAvailable`). Off NAX a set switch is logged once, by name, and main's path serves.
+/// Whether path `p` serves: not sent down main's code by a test (`mainFor`), an accelerator site only where the load's
+/// accelerator serves it, and NAX present (`verifyQmmNaxAvailable`).
 pub fn takes(comptime p: Path) bool {
     if (@import("builtin").is_test) if (test_forced) |f| if (f == p) return true;
     if (mainFor(p)) return false;
-    if (comptime Path.facts(p).class == .nax) return verifyQmmNaxAvailable();
-    if (!switchSet(p)) return false;
-    if (verifyQmmNaxAvailable()) return true;
-    switch (p) {
-        .prompt_tail, .prompt_head => offNaxOnce(.MLX_SERVE_INKLING2_PROMPT_TAIL),
-        .trunk_q8 => offNaxOnce(.MLX_SERVE_INKLING2_TRUNK_Q8),
-        .markov_q8 => offNaxOnce(.MLX_SERVE_INKLING2_MARKOV_Q8),
-        .pf_int8_trunk, .pf_int8_fused_rq, .pf_int8_experts, .pf_int8_experts_coop => offNaxOnce(.MLX_SERVE_INKLING2_PF_INT8),
-        else => {},
-    }
-    return false;
-}
-
-/// Whether an opt-in path's switch is set (PF_INT8's at a level that builds the path).
-fn switchSet(comptime p: Path) bool {
-    return switch (p) {
-        .prompt_tail, .prompt_head => @import("config.zig").promptTail(),
-        .trunk_q8 => @import("config.zig").trunkQ8(),
-        .markov_q8 => optIn(.MLX_SERVE_INKLING2_MARKOV_Q8),
-        .pf_int8_trunk, .pf_int8_fused_rq => @import("config.zig").pfInt8() != 0,
-        .pf_int8_experts, .pf_int8_experts_coop => @import("config.zig").pfInt8() == 2,
-        else => true,
-    };
-}
-
-/// Logs once a process that the opt-in `name` is set on a GPU without NAX.
-fn offNaxOnce(comptime name: @EnumLiteral()) void {
-    const once = struct {
-        const which = name;
-        var told_once = false;
-    };
-    if (once.told_once) return;
-    once.told_once = true;
-    log.info("[inkling2] {s} set, but this GPU has no NAX: main's path\n", .{@tagName(name)});
+    if (comptime Path.facts(p).class == .accel) if (!accel.serves(comptime p.site())) return false;
+    return verifyQmmNaxAvailable();
 }
 
 /// The paths a test sends down main's code (`mainFor`), so it compares what each serves; all false unless a test sets
@@ -1116,9 +1080,6 @@ pub var test_forced: ?Path = null;
 
 /// A test build's controls that are not paths.
 pub const TestControls = struct {
-    /// The tensor-unit read on the kernel its shuffled bias replaced, which stages the bias through threadgroup memory
-    /// (`relnax_staged_kernel`): the reference a bit-for-bit proof compares the served read against.
-    relnax_staged: bool = false,
     /// The DFlash2 draft's bit test's planted control: its SiLU x up with the chain's roundings left out.
     dflash2_plant: bool = false,
 };
@@ -1196,7 +1157,7 @@ pub fn wasDeclined(comptime name: @EnumLiteral(), why: []const u8) bool {
 }
 
 /// The load a forward serves, as the paths built for a prompt's rows read it (`prepWithConsts`'s strided read,
-/// `streamRow`, `gateAt`'s tiled gates, `rowMapped`, `plugin.prefillAsync`): `.prompt` a prompt chunk, `.step` a
+/// `streamRow`, `rowMapped`, `plugin.prefillAsync`, the accelerator's sites): `.prompt` a prompt chunk, `.step` a
 /// decode, a verify, a grouped verify or batched slots, which take main's path at any width. One owner: `visit` and
 /// `sequence` read it from the forward's mode (`of`); every such path asks it, never the row count alone (a grouped
 /// verify of 11 DFlash2 lanes is past 64 rows, batched decode past 8). Each such path also asks its gate (`takes`): a
@@ -1226,22 +1187,19 @@ pub fn relative(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: Array, r
 /// `[1, S, H * hd]` directly (fused into `relattn.metal` on non-NAX GPUs, or via `gated` on NAX / small-row paths).
 pub fn relativeWith(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: Array, rel_states: Array, sinks: Array, k: Array, v: Array, offset: c_int, flash: bool, out_gate: ?Array) !Array {
     const s = ops.shape(q_rows)[1];
+    // A prompt's read the accelerator answers (`takes(.accel_attn_read)`), its bias made from the states; anywhere else
+    // main's reads below.
+    if ((s > small_rows or flash) and mlx.streamIsGpu(g.s) and takes(.accel_attn_read)) if (try accelRead(g, L, cfg, q_rows, rel_states, sinks, k, v, offset)) |o| {
+        return if (out_gate) |gt| gated(g, o, gt, s) else o;
+    };
+    if (s > small_rows) if (try relativeNax(g, L, cfg, q_rows, rel_states, sinks, k, v, offset)) |o| {
+        return if (out_gate) |gt| gated(g, o, gt, s) else o;
+    };
     const dt = ops.dtype(q_rows);
     const hd: c_int = @intCast(cfg.head_dim);
     if (ops.dtype(k) != dt or ops.dtype(v) != dt or @rem(hd, 8) != 0) return error.Inkling2StepDtype;
     const heads: c_int = @intCast(cfg.num_attention_heads);
     const keys = ops.shape(k)[2];
-    // `relative_attention_nax.metal`'s read, its bias made in f32 inside it. A prompt it does not take (`relnaxTakes`:
-    // no tensor units, another dtype or width) reads main's `relattn_nax.metal` below: the one fallback.
-    if ((s > small_rows or flash) and relnaxTakes(dt, ops.dtype(k), ops.dtype(v), ops.dtype(rel_states), hd, @intCast(cfg.d_rel))) {
-        const st = try readStates(g, L, cfg, q_rows, rel_states, sinks, offset);
-        const win: c_int = if (L.global) 0 else @intCast(cfg.sliding_window);
-        const sc = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
-        if (try relativeNaxStates(g, heads, @intCast(cfg.num_key_value_heads), st.q, k, v, st.states, try relPad(g, L, dt), st.sinks, win, s, keys, ops.shape(L.rel_proj)[1], sc)) |o| return if (out_gate) |gt| gated(g, o, gt, s) else o;
-    }
-    if (s > small_rows) if (try relativeNax(g, L, cfg, q_rows, rel_states, sinks, k, v, offset)) |o| {
-        return if (out_gate) |gt| gated(g, o, gt, s) else o;
-    };
     const in = try readInputs(g, L, cfg, q_rows, rel_states, sinks, offset);
     const q = in.q;
     const bias = in.bias;
@@ -1271,46 +1229,25 @@ pub fn relativeWith(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: Arra
     return o[0];
 }
 
-/// `relative_attention_nax.metal` (Stéphane Busso's): the flash read's loop on the tensor units, 64 rows a threadgroup
-/// of 4 SIMD groups, keys 32 at a time.
-pub var relnax_kernel: Kernel = .{ .name = "msv_inkling2_relnax", .ins = relnax_ins, .outs = &.{"out"}, .source = kernelSource("plugins/inkling2/kernels/relative_attention_nax.metal"), .header = relnax_header, .contiguous = false };
-const relnax_ins = &[_][*:0]const u8{ "q", "k", "v", "rel", "sinks", "key_start", "sizes", "scale", "relp" };
-const relnax_header = kernelSource("kernels/attention/nax_tiles.metal") ++ kernelSource("kernels/attention/nax_attention.metal");
-
-/// `relnax_kernel` with its bias staged through threadgroup memory between threadgroup barriers: a test build's
-/// reference only (`TestControls.relnax_staged`).
-pub var relnax_staged_kernel: Kernel = .{ .name = "msv_inkling2_relnax_staged", .ins = relnax_ins, .outs = &.{"out"}, .source = kernelSource("plugins/inkling2/kernels/relative_attention_nax_staged.metal"), .header = relnax_header, .contiguous = false };
-
-/// Whether `relative_attention_nax.metal` reads a prompt of these dtypes and widths: tensor units, bf16 q, k, v and
-/// relative states at head dim 128 with 16 relative dims. The read asks it too; every prompt it does not take reads
-/// main's `relattn_nax.metal`.
-pub fn relnaxTakes(q: Dtype, k: Dtype, v: Dtype, states: Dtype, hd: c_int, d_rel: c_int) bool {
-    return takes(.relnax) and
-        q == .bfloat16 and k == .bfloat16 and v == .bfloat16 and states == .bfloat16 and hd == 128 and d_rel == 16;
-}
-
-/// A prompt's flash read (`relative`'s arguments) on the tensor units, its bias made inside the read in f32: `states`
-/// the rows' clipped relative states `[1, S, H, 16]`, `relp` the projection padded by `relPad`. Null where `relnaxTakes`
-/// does not take it.
-pub fn relativeNaxStates(g: *Graph, heads: c_int, kv_heads: c_int, q: Array, k: Array, v: Array, states: Array, relp: Array, sinks: Array, window: c_int, s: c_int, keys: c_int, r: c_int, scale: f32) !?Array {
-    if (!relnaxTakes(ops.dtype(q), ops.dtype(k), ops.dtype(v), ops.dtype(states), ops.shape(q)[3], ops.shape(states)[3]) or ops.dtype(relp) != .bfloat16 or s < 2) return null;
-    engaged(.relnax);
-    // `is_test and`: a served build never analyzes the staged kernel.
-    const kernel = if (@import("builtin").is_test and test_controls.relnax_staged) &relnax_staged_kernel else &relnax_kernel;
-    const o = try launchGrid(g, kernel, &.{
-        q, k, v, try g.contiguous(states), try g.contiguous(sinks), try g.zeros(&.{1}, .int32), try g.fromSlice(i32, &.{ s, keys }, &.{2}), try g.scalar(scale, .float32), relp,
-    }, 1, .{.{ .shape = &.{ 1, s, heads, 128 }, .dtype = .bfloat16 }}, .{ @divTrunc(s + 63, 64) * 128, heads, 1 }, .{ 128, 1, 1 }, &.{
-        .{ "T", .{ .dtype = .bfloat16 } },             .{ "D", .{ .int = 128 } },
-        .{ "HQ", .{ .int = heads } },                  .{ "HKV", .{ .int = kv_heads } },
-        .{ "R", .{ .int = r } },                       .{ "WINDOW", .{ .int = window } },
-        .{ "ALIGN_Q", .{ .flag = @rem(s, 64) == 0 } }, .{ "ALIGN_K", .{ .flag = @rem(keys, 32) == 0 } },
-        .{ "RP", .{ .int = ops.shape(relp)[1] } },     .{ "PADL", .{ .int = relp_before } },
+/// `relativeWith`'s read on the accelerator (`accel.attnRead`): `[1, S, H, hd]` ungated, or null where it declines.
+fn accelRead(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: Array, rel_states: Array, sinks: Array, k: Array, v: Array, offset: c_int) !?Array {
+    const st = try readStates(g, L, cfg, q_rows, rel_states, sinks, offset);
+    const hd: c_int = @intCast(cfg.head_dim);
+    const a = accel.attnReadOf(st.q, k, v, st.states, try relPad(g, L, ops.dtype(q_rows)), st.sinks, .{
+        .heads = @intCast(cfg.num_attention_heads),
+        .kv_heads = @intCast(cfg.num_key_value_heads),
+        .window = if (L.global) 0 else @intCast(cfg.sliding_window),
+        .rows = ops.shape(q_rows)[1],
+        .keys = ops.shape(k)[2],
+        .r = ops.shape(L.rel_proj)[1],
+        .pad_before = relp_before,
+        .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd))),
     });
-    return o[0];
+    return accel.attnRead(g, &a);
 }
 
-/// Zero columns `relPad` puts before a projection's distance 0 and after its last (the read's blocks reach 94 before
-/// and 63 after).
+/// Zero columns `relPad` puts before a projection's distance 0 and after its last (the accelerator's read reaches 94
+/// before and 63 after).
 pub const relp_before = 128;
 const relp_after = 64;
 
@@ -1389,44 +1326,6 @@ pub fn markovStep(g: *Graph, rnn: Array, rnn_bias: Array, state: Array, prev_row
     const p = try markovRnn(g, rnn, rnn_bias, state, prev_rows, rows, newest, token, step);
     const o = try markovPick(g, try markovFold(g, p, fold, fold_bias, base, step, vocab, cap), p, state, cap);
     return .{ .token = o[0], .confidence = o[1], .state = o[2] };
-}
-
-/// Whether `markovStepQ8` serves a drafter with the RNN's step columns `rnn_step` `[3R, 2R]` and the 8-bit fold
-/// `fold_q` `[V, R]` (`MLX_SERVE_INKLING2_MARKOV_Q8`, opt-in).
-pub fn markovQ8Runs(g: *const Graph, rnn_step: Array, fold_q: Array, rank: c_int) bool {
-    const dt = ops.dtype(rnn_step);
-    if (!mlx.streamIsGpu(g.s) or !enabled() or (dt != .bfloat16 and dt != .float16) or ops.dtype(fold_q) != .int8) return false;
-    return @rem(rank, 4) == 0 and @rem(3 * rank, 8) == 0;
-}
-
-/// `markovStep` over the 8-bit fold: the step's RNN reads its block-row and newest-mix share from `kappa`
-/// `[steps, 3R]` f32 (made once a block), and the fold `fold_q` `[V, R]` int8 with a scale a vocab row `fold_sc` `[V]`
-/// f32; `base_b` `[1, steps, V]` f32 is the rows' head logits with the fold's bias in.
-pub fn markovStepQ8(g: *Graph, rnn_step: Array, kappa: Array, state: Array, prev_rows: Array, token: Array, fold_q: Array, fold_sc: Array, base_b: Array, at: c_int, vocab: c_int, softcap: f32) !MarkovStep {
-    const step = try g.fromSlice(i32, &.{at}, &.{1});
-    const cap = try g.fromSlice(f32, &.{softcap}, &.{1});
-    const p = try markovStepRnn(g, rnn_step, kappa, state, prev_rows, token, step);
-    const o = try markovPick(g, try markovFoldQ8Row(g, p, fold_q, fold_sc, base_b, step, vocab, cap, ops.dtype(rnn_step)), p, state, cap);
-    return .{ .token = o[0], .confidence = o[1], .state = o[2] };
-}
-
-/// `markov_step_rnn.metal`: the step's RNN projection `[3 R]` f32 over `rnn_step` `[3 R, 2 R]` plus `kappa`'s row.
-pub fn markovStepRnn(g: *Graph, rnn_step: Array, kappa: Array, state: Array, prev_rows: Array, token: Array, step: Array) !Array {
-    const rank = @divExact(ops.shape(rnn_step)[0], 3);
-    const o = try launch(g, &markov_step_rnn_kernel, &.{ rnn_step, kappa, state, prev_rows, token, step }, 1, .{.{ .shape = &.{3 * rank}, .dtype = .float32 }}, 32 * 3 * rank, 256, &.{
-        .{ "T", .{ .dtype = ops.dtype(rnn_step) } }, .{ "R", .{ .int = rank } },
-    });
-    return o[0];
-}
-
-/// `markov_fold_q8_row.metal`: each threadgroup's (max, argmax, sum of exp) over 64 vocab rows of the 8-bit fold.
-pub fn markovFoldQ8Row(g: *Graph, p: Array, fold_q: Array, fold_sc: Array, base_b: Array, step: Array, vocab: c_int, cap: Array, dt: Dtype) ![3]Array {
-    const groups = @divTrunc(vocab + 63, 64);
-    return launch(g, &markov_fold_q8_row_kernel, &.{ p, fold_q, fold_sc, base_b, step, cap }, 3, .{
-        .{ .shape = &.{groups}, .dtype = .float32 }, .{ .shape = &.{groups}, .dtype = .uint32 }, .{ .shape = &.{groups}, .dtype = .float32 },
-    }, groups * 256, 256, &.{
-        .{ "T", .{ .dtype = dt } }, .{ "R", .{ .int = ops.shape(fold_q)[1] } }, .{ "VOCAB", .{ .int = vocab } },
-    });
 }
 
 /// `markov_rnn.metal`: the step's RNN projection `[3 R]` f32.
@@ -2109,8 +2008,7 @@ pub fn commitPaths(c: *block.Ctx, cfg: *const Config, opens: []const Open, paths
 
 /// `layers.attend`: appends the visit's k and v, reads under the bias and the `sinks`, gates. An `open` verify reads
 /// the cache's rows with its own behind them and appends nothing.
-/// `raw`: the read is returned without its output gate, which one row's `oGated` folds into the output projection and a
-/// prompt chunk's `pf_int8.gatedRows` into its int8 quantization.
+/// `raw`: one row's read is returned without its output gate, which `oGated` folds into the output projection.
 fn attend(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*const layers.Consts, p: *const Prep, sinks: Array, open: ?*Open, raw: bool) !Array {
     const g = c.g;
     const heads: c_int = @intCast(cfg.num_attention_heads);
@@ -2127,11 +2025,6 @@ fn attend(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*const la
     var view = try layers.appendKv(c, c.cache(), L.global, cfg, p.k, p.v, if (span > 0) band.view(span, hd, offset + s, s).span else 0);
     defer kv.release(c, &view);
     if (s > 1) {
-        // A prompt chunk's ungated read (`raw`, past every split read's rows) is gated in its int8 quantization.
-        if (raw) {
-            const dv = kv.dense(view);
-            return relativeWith(g, L, cfg, p.q, p.rel, sinks, dv.k, dv.v, offset, false, null);
-        }
         if (try splitReadNaxImpl(g, L, cfg, consts, p.q, p.rel, sinks, .{ .quant = &.{view} }, null, &.{offset}, p.gate, s, null)) |o| return o;
         const dv = kv.dense(view);
         return readRows(g, L, cfg, p, sinks, dv.k, dv.v, offset, s);
@@ -2384,13 +2277,11 @@ fn slotPartsWithConsts(g: *Graph, consts: ?*const layers.Consts, q: Array, ks: [
 /// A visit between its attention and its experts: the MLP's input, the router's logits `[S, E]` f32, the f32 residual
 /// the MLP's output joins, the block stack when the layer opened a block, and the output projection (the attention
 /// conv's newest inputs).
-/// `xq`, `xs`: the MLP input's int8 copy in 128-groups (`PF_INT8` level 2, a prompt chunk); null otherwise.
-pub const Middle = struct { x: Array, scores: Array, residual: Array, blocks: ?Array, op: Array, xq: Array = .{}, xs: Array = .{} };
+pub const Middle = struct { x: Array, scores: Array, residual: Array, blocks: ?Array, op: Array };
 
 /// `layers.mid`: `attn` are the gated attention rows, `h` the visit's input stream, `normed` its unweighted norm,
 /// `messages` `[4, S, D]` on a later loop pass.
-/// `out_gate`: the output gate of a read `attend` left ungated, applied inside the output projection (one row) or the
-/// int8 path's quantization (a prompt chunk).
+/// `out_gate`: the output gate of a read `attend` left ungated (one row), applied inside the output projection.
 pub fn mid(g: *Graph, L: *const Layer, w: *const Body, attn: Array, out_gate: ?Array, h: Array, normed: Array, blocks: ?Array, st: Array, messages: ?Array) !Middle {
     return midWith(g, L, w, attn, out_gate, h, normed, blocks, st, messages, null);
 }
@@ -2409,7 +2300,7 @@ pub fn midAt(g: *Graph, load: Load, L: *const Layer, w: *const Body, attn: Array
     const op = if (L.lora.has(w.lora_idx, .o)) blk: {
         const gatt = if (out_gate) |gt| try gated(g, attn, gt, s) else attn;
         break :blk try layers.oProj(g, L, w, gatt);
-    } else if (out_gate) |gt| (if (s == 1) try oGated(g, &L.o, attn, gt) else (try pf_int8.gatedRows(g, load, L, attn, gt)) orelse try oRows(g, load, L, try gated(g, attn, gt, s))) else try oRows(g, load, L, attn);
+    } else if (out_gate) |gt| try oGated(g, &L.o, attn, gt) else try oRows(g, load, L, attn);
     const dt = ops.dtype(attn);
     if (!floating(ops.dtype(op))) return error.Inkling2StepDtype;
     const gates: ?*const layers.Gates = if (messages != null) &(L.gates orelse return error.Inkling2NoMessageGate) else null;
@@ -2418,15 +2309,16 @@ pub fn midAt(g: *Graph, load: Load, L: *const Layer, w: *const Body, attn: Array
     const pr = if (w.consts.mid_pr.ctx != null) w.consts.mid_pr else try g.fromSlice(f32, &.{ 1.0 / @sqrt(@as(f32, @floatFromInt(kt + 1))), cfg.rms_norm_eps }, &.{2});
     const par = parent orelse (if (w.consts.zero_i32.ctx != null) w.consts.zero_i32 else try g.zeros(&.{1}, .int32));
     const on = gates != null;
-    // PF_INT8 level 2: the MLP input's producer also writes its int8 copy (`experts_i8.mid_kernel`, `normRows`).
-    const i8_in = experts_i8.takes(load, s, L, dt);
-    var xq: Array = .{};
-    var xsc: Array = .{};
     const o = while (true) {
         const tg = streamGroup(cfg.hidden_size) orelse return error.ThreadLimit;
         const one_tg = s >= 64 and @divExact(d, tg) <= 4;
-        const ins = [_]Array{ op, st, L.attn_conv, h, normed, blocks orelse h, L.mlp_query, L.post_norm, msg3, pr, par };
-        const targs: TArgs = &.{
+        break launchGrid(g, &mid_kernel, &.{ op, st, L.attn_conv, h, normed, blocks orelse h, L.mlp_query, L.post_norm, msg3, pr, par }, 5, .{
+            .{ .shape = &.{ 1, s, d }, .dtype = .float32 },
+            if (on) unused else .{ .shape = &.{ 1, s, d }, .dtype = dt },
+            if (on) unused else .{ .shape = &.{ 1, s, d }, .dtype = .float32 },
+            if (on) .{ .shape = &.{ 1, s, d }, .dtype = .float32 } else unused,
+            if (on) .{ .shape = &.{ 1, s, 2 * d }, .dtype = gt } else unused,
+        }, .{ if (one_tg) tg else d, s, 1 }, .{ tg, 1, 1 }, &.{
             .{ "T", .{ .dtype = ops.dtype(op) } },                         .{ "XT", .{ .dtype = dt } },
             .{ "WT", .{ .dtype = ops.dtype(L.attn_conv) } },               .{ "GT", .{ .dtype = gt } },
             .{ "TG", .{ .int = tg } },                                     .{ "D", .{ .int = d } },
@@ -2434,31 +2326,7 @@ pub fn midAt(g: *Graph, load: Load, L: *const Layer, w: *const Body, attn: Array
             .{ "NB", .{ .int = if (blocks) |b| ops.shape(b)[2] else 0 } }, .{ "BOUND", .{ .int = @intFromBool(L.boundary) } },
             .{ "MSG", .{ .int = @intFromBool(on) } },                      .{ "TREE", .{ .int = @intFromBool(parent != null) } },
             .{ "ONE_TG", .{ .int = @intFromBool(one_tg) } },
-        };
-        if (i8_in and !on and one_tg and !experts_i8.twin_refused.get().*) twin: {
-            const q = launchGrid(g, &experts_i8.mid_kernel, &ins, 7, .{
-                .{ .shape = &.{ 1, s, d }, .dtype = .float32 },
-                .{ .shape = &.{ 1, s, d }, .dtype = dt },
-                .{ .shape = &.{ 1, s, d }, .dtype = .float32 },
-                unused,
-                unused,
-                .{ .shape = &.{ s, d }, .dtype = .int8 },
-                .{ .shape = &.{ s, @divExact(d, experts_i8.gu_group) }, .dtype = .float32 },
-            }, .{ tg, s, 1 }, .{ tg, 1, 1 }, targs) catch |e| if (e == error.ThreadLimit) {
-                experts_i8.twin_refused.get().* = true;
-                break :twin;
-            } else return e;
-            xq = q[5];
-            xsc = q[6];
-            break q[0..5].*;
-        }
-        break launchGrid(g, &mid_kernel, &ins, 5, .{
-            .{ .shape = &.{ 1, s, d }, .dtype = .float32 },
-            if (on) unused else .{ .shape = &.{ 1, s, d }, .dtype = dt },
-            if (on) unused else .{ .shape = &.{ 1, s, d }, .dtype = .float32 },
-            if (on) .{ .shape = &.{ 1, s, d }, .dtype = .float32 } else unused,
-            if (on) .{ .shape = &.{ 1, s, 2 * d }, .dtype = gt } else unused,
-        }, .{ if (one_tg) tg else d, s, 1 }, .{ tg, 1, 1 }, targs) catch |e| if (e == error.ThreadLimit and narrow(cfg.hidden_size)) continue else return e;
+        }) catch |e| if (e == error.ThreadLimit and narrow(cfg.hidden_size)) continue else return e;
     };
     var x = o[1];
     // Wide forwards route through MLX's GEMM; few-row looped visits fuse the scalar router into `norm`.
@@ -2466,30 +2334,28 @@ pub fn midAt(g: *Graph, load: Load, L: *const Layer, w: *const Body, attn: Array
     if (gates) |gs| {
         const state = try gateDowns(g, o[4], gs, 3, 1);
         const wide_router = s > packed_rows;
-        const mixed = try gateAt(g, load, gs, o[3], msg3, state, 3, 1);
-        const eps = if (i8_in) (if (w.consts.eps.ctx != null) w.consts.eps else try g.fromSlice(f32, &.{cfg.rms_norm_eps}, &.{1})) else Array{};
-        if (if (i8_in) try experts_i8.normRows(g, load, cfg, eps, mixed, L.post_norm, dt) else null) |twin| {
-            x = twin[0];
-            xq = twin[1];
-            xsc = twin[2];
-            scores = try g.matmul(try g.astype(x, .float32), try g.transpose(L.router, &.{ 1, 0 }));
-        } else {
-            const xs = try normWithConsts(g, load, cfg, &w.consts, mixed, @splat(L.post_norm), 1, dt, if (wide_router) null else L.router);
-            x = xs[0];
-            scores = if (wide_router) try g.matmul(try g.astype(x, .float32), try g.transpose(L.router, &.{ 1, 0 })) else xs[1];
-        }
+        const xs = try normWithConsts(g, load, cfg, &w.consts, try gateAt(g, load, gs, o[3], msg3, state, 3, 1), @splat(L.post_norm), 1, dt, if (wide_router) null else L.router);
+        x = xs[0];
+        scores = if (wide_router) try g.matmul(try g.astype(x, .float32), try g.transpose(L.router, &.{ 1, 0 })) else xs[1];
     } else scores = if (s > 1 and s <= packed_rows) try routerRows(g, o[2], L.router) else try g.matmul(o[2], try g.transpose(L.router, &.{ 1, 0 }));
     var opened: ?Array = null;
     if (L.boundary) {
         const saved = try g.expandDims(normed, 2);
         opened = if (blocks) |stack| try g.concat(&.{ stack, saved }, 2) else saved;
     }
-    return .{ .x = x, .scores = scores, .residual = o[0], .blocks = opened, .op = op, .xq = xq, .xs = xsc };
+    return .{ .x = x, .scores = scores, .residual = o[0], .blocks = opened, .op = op };
 }
 
-/// The output projection of a read's gated rows: the int8 path's where it takes them.
+/// The output projection of a read's gated rows: the accelerator's where it answers a prompt chunk's
+/// (`takes(.accel_project)`), else main's.
 fn oRows(g: *Graph, load: Load, L: *const Layer, attn: Array) !Array {
-    return (try pf_int8.rows(g, load, L, .o, attn)) orelse try layers.projectRows(g, &L.o, attn);
+    const sh = ops.shape(attn);
+    const rows: c_int = @intCast(mlx.mlx_array_size(attn) / @as(usize, @intCast(sh[sh.len - 1])));
+    if (accelRows(g, load, rows, ops.dtype(attn), .accel_project)) {
+        var y: [1]Array = undefined;
+        if (try accel.project(g, L, attn, &.{.o}, &y)) return y[0];
+    }
+    return layers.projectRows(g, &L.o, attn);
 }
 
 /// A visit's output stream, its new conv state and the MLP's output rows (the conv input the state's last columns
@@ -2858,10 +2724,10 @@ fn expertsWithConsts(g: *Graph, load: Load, L: *const Layer, cfg: *const Config,
     const pairs = try layers.pairs(g, cfg, m.x, picks[0]);
     const sel = pairs.sel;
     const sorted = pairs.inverse != null;
-    // PF_INT8 level 2: both GEMMs on the int8 copies, the gate_up reading `m.xq` through the row map.
-    const dn_i8: ?Array = if (m.xq.ctx != null) (if (pairs.token) |t| try experts_i8.run(g, L, cfg, m.xq, m.xs, t, sel, caps, dt) else null) else null;
+    // A prompt chunk's experts the accelerator answers (`takes(.accel_experts)`): both GEMMs its, the pairs' down rows.
+    const dn_accel: ?Array = if (pairs.token) |t| (if (accelRows(g, load, s, dt, .accel_experts)) try accel.experts(g, L, m.x, t, sel, caps, L.gate_up_scale) else null) else null;
 
-    const act: [1]Array = if (dn_i8 != null) .{.{}} else if (up) |u| .{u[0]} else blk: {
+    const act: [1]Array = if (dn_accel != null) .{.{}} else if (up) |u| .{u[0]} else blk: {
         // A prompt chunk's gate_up reads each sorted pair's row through its row map (the NAX gather's mapped kernel,
         // the same tile and bytes), so the pairs' rows are never written out. A verify or batched slots keep MLX's
         // gather and its bits.
@@ -2893,7 +2759,7 @@ fn expertsWithConsts(g: *Graph, load: Load, L: *const Layer, cfg: *const Config,
         return .{ .h = o[0], .state = o[2], .xm = o[1] };
     }
     const o = blk: {
-        const dn = dn_i8 orelse try layers.gather(g, act[0], &L.down, sel, sorted);
+        const dn = dn_accel orelse try layers.gather(g, act[0], &L.down, sel, sorted);
         if (!floating(ops.dtype(dn))) return error.Inkling2StepDtype;
         // Unsorted pairs sit in (row, pick) order already.
         const inverse = pairs.inverse orelse try g.arange(0, @floatFromInt(n), 1, .uint32);
@@ -2935,8 +2801,7 @@ pub fn visit(c: *block.Ctx, L: *const Layer, w: *const Body, h: Array, blocks: ?
     const one = c.rows == 1 and !batch;
     const tree_parent: ?Array = if (open) |o| (if (o.tree) |t| t.parent else null) else null;
     const p = (try prepWithConsts(g, load, L, cfg, &w.consts, &f.proj, f.dyn, st, if (one and L.global) layers.stepTau(cfg, total) else 1.0, if (one) keysSeen(L, cfg, total) else 0, tree_parent)) orelse return null;
-    // One row's output gate rides its output projection; a prompt chunk's rides its int8 quantization (PF_INT8).
-    const fuse = open == null and ((one and oFormat(&L.o, ops.dtype(h)) != null) or (!batch and pf_int8.takesO(g, load, L, c.rows, ops.dtype(h))));
+    const fuse = one and open == null and oFormat(&L.o, ops.dtype(h)) != null;
     const read = if (batch) try attendSlots(c, L, cfg, &w.consts, &p, f.proj[3]) else try attend(c, L, cfg, &w.consts, &p, f.proj[3], open, fuse);
     const m = try midAt(g, load, L, w, read, if (fuse) p.gate else null, h, f.normed, blocks, st, f.messages, tree_parent);
     const t = try expertsWithConsts(g, load, L, cfg, &w.consts, &m, f.proj[4], f.proj[5], st, open);
@@ -3125,31 +2990,26 @@ test "inkling2 kernels: only a prompt chunk is a prompt's load; the row norm tak
 
 // Bar: on any device, a path whose gate a test forces open engages its own flag and no other's.
 test "inkling2 kernels: an engagement flag is its own path's" {
-    test_forced = .gate_mm;
+    test_forced = .prep_strided;
     defer test_forced = null;
-    resetEngaged(.gate_mm);
+    resetEngaged(.prep_strided);
     resetEngaged(.stream_row);
-    engaged(.gate_mm);
-    try std.testing.expect(wasEngaged(.gate_mm));
+    engaged(.prep_strided);
+    try std.testing.expect(wasEngaged(.prep_strided));
     try std.testing.expect(!wasEngaged(.stream_row));
-    resetEngaged(.gate_mm);
+    resetEngaged(.prep_strided);
 }
 
-// Bar: on any device, no path takes with a test sending it down main's code, and no opt-in takes with its switch off.
-test "inkling2 kernels: a path sent down main's code, or an opt-in with its switch off, takes nothing" {
-    const env = @import("../../env.zig");
+// Bar: on any device, no path takes with a test sending it down main's code, and no accelerator site takes without an
+// accelerator.
+test "inkling2 kernels: a path sent down main's code, or a site no accelerator serves, takes nothing" {
     const saved = test_main;
     defer test_main = saved;
     test_main = .initFill(true);
     inline for (comptime std.meta.tags(Path)) |p| try std.testing.expect(!takes(p));
     test_main = .initFill(false);
-    const tail = env.override(.MLX_SERVE_INKLING2_PROMPT_TAIL, "0");
-    defer tail.restore();
-    const q8 = env.override(.MLX_SERVE_INKLING2_TRUNK_Q8, "0");
-    defer q8.restore();
-    const markov = env.override(.MLX_SERVE_INKLING2_MARKOV_Q8, "0");
-    defer markov.restore();
-    const int8 = env.override(.MLX_SERVE_INKLING2_PF_INT8, "0");
-    defer int8.restore();
-    inline for (comptime std.meta.tags(Path)) |p| if (comptime Path.facts(p).class == .opt_in_nax) try std.testing.expect(!takes(p));
+    const was = accel.current.get().*;
+    defer accel.current.get().* = was;
+    accel.current.get().* = null;
+    inline for (comptime std.meta.tags(Path)) |p| if (comptime Path.facts(p).class == .accel) try std.testing.expect(!takes(p));
 }

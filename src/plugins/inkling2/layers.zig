@@ -21,7 +21,6 @@ const device = @import("../../mlx/device.zig");
 const QuantMode = @import("../../sdk/quant/params.zig").QuantMode;
 const rel = @import("../inkling/attention.zig");
 const Config = @import("config.zig").Config;
-const w8a8 = @import("../../sdk/blocks/dit/w8a8.zig");
 const lora_stack = @import("../../sdk/weights/lora.zig");
 
 const Graph = ops.Graph;
@@ -89,11 +88,6 @@ pub const Layer = struct {
     /// NVFP4's per-expert global scale over 6 x 448, `[experts]` f32; null = none.
     gate_up_scale: Array = .{},
     down_scale: Array = .{},
-    /// `PF_INT8`'s int8 copies of `gate_up` and `down` (level 2, `experts_i8.convert`); null below it.
-    gate_up_i8: I8Bank = .{},
-    down_i8: I8Bank = .{},
-    /// `PF_INT8`'s int8 trunk projections (`pf_int8.trunkLoad`), one a `TrunkSlot`; null at level 0.
-    trunk8: [std.enums.values(TrunkSlot).len]?Trunk8 = @splat(null),
     /// Set on a looped layer, with its q, k, v and mlp message queries `[hidden, 4]`, held as a depth query.
     gates: ?Gates = null,
     message_query: Array = .{},
@@ -101,14 +95,9 @@ pub const Layer = struct {
     lora: VisitLora = .{},
 };
 
-pub const I8Bank = @import("../../sdk/blocks/dit/w8a8_grouped.zig").Bank;
-
-/// The trunk projections a prompt chunk can take on int8: `join_q`, `join_kv`, `k`, `v`, the dynamic convs' kernel
-/// projections, `o`.
+/// The trunk projections an accelerator can take for a prompt chunk (`accel.zig`, its slots 0-6): `join_q`, `join_kv`,
+/// `k`, `v`, the dynamic convs' kernel projections, `o`.
 pub const TrunkSlot = enum(u3) { q4, kv, k, v, k_dyn, v_dyn, o };
-
-/// A projection's int8 copy, its rows padded with zeros to the GEMM's tile, and the rows the projection has.
-pub const Trunk8 = struct { w: w8a8.Weight, n: c_int };
 
 /// Six projections reading one input joined along their output rows (k | v | q | gate | r | sink on a sliding layer).
 pub const Joined6 = struct {

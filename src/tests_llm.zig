@@ -37,8 +37,6 @@ test {
     _ = @import("plugins/inkling2/served_test.zig");
     _ = @import("plugins/inkling2/repro_test.zig");
     _ = @import("plugins/inkling2/nax_proof_test.zig");
-    _ = @import("plugins/inkling2/experts_i8.zig");
-    _ = @import("plugins/inkling2/pf_int8.zig");
     _ = @import("plugins/nemotron_h/proof_test.zig");
     _ = @import("plugins/nemotron_h/mtp_head_test.zig");
     _ = @import("plugins/gemma4/proof_test.zig");

@@ -47,12 +47,6 @@ fn expectRows(ours: []const f32, ref: []const f32) !void {
     try testing.expect(cmp.min_cos > 0.999 and misses == 0);
 }
 
-/// `MLX_SERVE_INKLING2_TRUNK_Q8` for a load: the proofs hold the dense trunk: on the random fixture
-/// an 8-bit rounding flips expert picks, so only TRUNK_Q8's own tests load it at 8 bits.
-fn trunkQ8(on: bool) @import("../../env.zig").Override(.MLX_SERVE_INKLING2_TRUNK_Q8) {
-    return @import("../../env.zig").override(.MLX_SERVE_INKLING2_TRUNK_Q8, if (on) "1" else "0");
-}
-
 const Setup = struct {
     arena: std.heap.ArenaAllocator,
     pack: conformance.Loaded,
@@ -60,13 +54,11 @@ const Setup = struct {
 
     /// The pack with its dense trunk, on the CPU's stream or the GPU's, and the whole prompt's rows from one forward.
     fn init(a: std.mem.Allocator, gpu: bool) !Setup {
-        return initWith(a, gpu, false, "");
+        return initWith(a, gpu, "");
     }
 
-    /// `init` with the trunk at 8 bits when `q8`, under the model settings `settings` (the parse's and the load's).
-    fn initWith(a: std.mem.Allocator, gpu: bool, q8: bool, settings: []const u8) !Setup {
-        const ov = trunkQ8(q8);
-        defer ov.restore();
+    /// `init` under the model settings `settings` (the parse's and the load's).
+    fn initWith(a: std.mem.Allocator, gpu: bool, settings: []const u8) !Setup {
         var arena = std.heap.ArenaAllocator.init(a);
         errdefer arena.deinit();
         var pack = try conformance.Loaded.openWith(testing.io, arena.allocator(), plugin.plugin.name, &plugin.table, try plugin.conformanceFixture(arena.allocator()), .{ .gpu = gpu, .settings = settings });
@@ -517,34 +509,24 @@ const Release = struct {
 
     /// The release with its dense trunk.
     fn open(a: std.mem.Allocator, pack_dir: []const u8) !Release {
-        return openWith(a, pack_dir, false, "");
+        return openWith(a, pack_dir, "");
     }
 
     /// `open`'s load, held for every test that asks for it (`test_loads.hold`), its slots as a fresh load's.
     fn shared(pack_dir: []const u8) !*Release {
-        return sharedWith(pack_dir, false);
-    }
-
-    /// `openWith`'s load, held for every test that asks for it (`test_loads.hold`), its slots as a fresh load's.
-    fn sharedWith(pack_dir: []const u8, q8: bool) !*Release {
-        const ov = trunkQ8(q8);
-        defer ov.restore();
         const Opener = struct {
             dir: []const u8,
-            q8: bool,
             pub fn open(o: @This(), r: *Release, a: std.mem.Allocator) !void {
-                r.* = try openWith(a, o.dir, o.q8, "");
+                r.* = try openWith(a, o.dir, "");
             }
         };
-        const r = try test_loads.hold(Release, &.{ pack_dir, if (q8) "q8" else "dense" }, Opener{ .dir = pack_dir, .q8 = q8 });
+        const r = try test_loads.hold(Release, &.{ pack_dir, "dense" }, Opener{ .dir = pack_dir });
         r.m.freshSlots();
         return r;
     }
 
-    /// The release, its trunk at 8 bits when `q8`, loaded under the host's load settings `settings`.
-    fn openWith(a: std.mem.Allocator, pack_dir: []const u8, q8: bool, settings: []const u8) !Release {
-        const ov = trunkQ8(q8);
-        defer ov.restore();
+    /// The release, loaded under the host's load settings `settings`.
+    fn openWith(a: std.mem.Allocator, pack_dir: []const u8, settings: []const u8) !Release {
         const FsPackDir = @import("../../sdk/util/pack_dir.zig").FsPackDir;
         const io = std.Io.Threaded.global_single_threaded.io();
         var fs = try FsPackDir.open(io, pack_dir);
@@ -1096,8 +1078,6 @@ test "inkling2 proof: media rows splice at the image placeholder" {
     const files = try arena.allocator().dupe(@TypeOf(fx.files[0]), fx.files);
     files[0].bytes = "{\"model_type\":\"inkling2_loop\",\"eos_token_id\":2,\"image_token_id\":59,\"vision_config\":{\"hidden_size\":32,\"num_hidden_layers\":1,\"num_attention_heads\":2}," ++ config.fixture_text ++ "}";
     fx.files = files;
-    const ov = trunkQ8(false);
-    defer ov.restore();
     var pack = try conformance.Loaded.openWith(testing.io, arena.allocator(), plugin.plugin.name, &plugin.table, fx, .{ .gpu = false });
     defer pack.close();
     try testing.expect(pack.parsed.caps.images and pack.parsed.placeholder_ids.image == 59);
@@ -1518,8 +1498,6 @@ const Stage = struct {
     body: *const layers.Body,
 
     fn init(a: std.mem.Allocator) !Stage {
-        const ov = trunkQ8(false);
-        defer ov.restore();
         var arena = std.heap.ArenaAllocator.init(a);
         errdefer arena.deinit();
         const pack = try conformance.Loaded.openWith(testing.io, arena.allocator(), plugin.plugin.name, &plugin.table, try plugin.conformanceFixture(arena.allocator()), .{ .gpu = true });
@@ -4274,7 +4252,7 @@ test "inkling2 kernels: sampled Q8 fold keeps Gumbel scores finite" {
 
 /// The tiny looped fixture's whole-prompt logits under the model settings `settings`.
 fn runLoopCdWhole(a: std.mem.Allocator, settings: []const u8, gpu: bool) ![]f32 {
-    var s = try Setup.initWith(a, gpu, false, settings);
+    var s = try Setup.initWith(a, gpu, settings);
     defer s.deinit(a);
     return a.dupe(f32, s.whole);
 }
@@ -4377,7 +4355,7 @@ test "inkling2 loopcd: logits and adaptive match the exact reference-pass oracle
         "{\"loopcd\":{\"mode\":\"logits\",\"omega\":0.4,\"ref_pass\":1}}",
         "{\"loopcd\":{\"mode\":\"adaptive\",\"omega\":0.6,\"ref_pass\":2}}",
     }) |spec| {
-        var s = try Setup.initWith(a, false, false, spec);
+        var s = try Setup.initWith(a, false, spec);
         defer s.deinit(a);
         var cache = try test_cache.TestCache.init(a, s.pack.parsed.shell.num_hidden_layers);
         defer cache.deinit();
@@ -4467,7 +4445,7 @@ test "inkling2 loopcd: verified block commit preserves main and reference coda c
         "{\"loopcd\":{\"mode\":\"hidden\",\"omega\":0.4,\"ref_pass\":1}}",
         "{\"loopcd\":{\"mode\":\"logits\",\"omega\":0.4,\"ref_pass\":1}}",
     }) |spec| {
-        var s = try Setup.initWith(a, true, false, spec);
+        var s = try Setup.initWith(a, true, spec);
         defer s.deinit(a);
         const m: *plugin.Loaded = @ptrCast(@alignCast(s.pack.model));
         const n_entries = s.pack.parsed.shell.num_hidden_layers;
@@ -4684,10 +4662,9 @@ fn sha256Hex(a: mlx.mlx_array, out: *[64]u8) !void {
     out.* = std.fmt.bytesToHex(d, .lower);
 }
 
-/// On the release (`INKLING2_RELEASE`), a 3,300-token prompt's last-row logits with `path` (a `kernels.Path`, or the
-/// control `relnax_staged`) on main's kernels, then as served (each on its own slot and cache), and the count of words
-/// that differ.
-fn releaseMainDiffers(comptime path: @EnumLiteral()) !usize {
+/// On the release (`INKLING2_RELEASE`), a 3,300-token prompt's last-row logits with `path` on main's kernels, then as
+/// served (each on its own slot and cache), and the count of words that differ.
+fn releaseMainDiffers(comptime path: kernels.Path) !usize {
     const env = @import("../../env.zig");
     const pack_dir = std.mem.span(env.get(.INKLING2_RELEASE) orelse return error.SkipZigTest);
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
@@ -4704,10 +4681,8 @@ fn releaseMainDiffers(comptime path: @EnumLiteral()) !usize {
     var got: [2][]f32 = undefined;
     const saved = kernels.test_main;
     defer kernels.test_main = saved;
-    const saved_controls = kernels.test_controls;
-    defer kernels.test_controls = saved_controls;
     for (0..2) |k| {
-        if (comptime path == .relnax_staged) kernels.test_controls.relnax_staged = k == 0 else kernels.test_main.set(path, k == 0);
+        kernels.test_main.set(path, k == 0);
         const slot: u32 = @intCast(40 + k);
         var cache = try test_cache.TestCache.init(std.heap.c_allocator, n_layers);
         defer cache.deinit();
@@ -4723,170 +4698,6 @@ fn releaseMainDiffers(comptime path: @EnumLiteral()) !usize {
     std.debug.print("inkling2 release: a prompt's logits with {s} as served differ at {d} of {d} (top token {d} / {d})\n", .{ @tagName(path), differ, got[0].len, argmaxOf(got[0]), argmaxOf(got[1]) });
     if (differ > 0 and argmaxOf(got[0]) != argmaxOf(got[1])) return error.TopTokenMoved;
     return differ;
-}
-
-/// On the release, a 3,300-token prompt's last-row logits from a load with `PF_INT8` at `level` under the host's load
-/// settings `settings`, on slot `slot`.
-fn releaseLogitsI8(a: std.mem.Allocator, pack_dir: []const u8, level: [*:0]const u8, settings: []const u8, slot: u32) ![]f32 {
-    const env = @import("../../env.zig");
-    const ov = env.override(.MLX_SERVE_INKLING2_PF_INT8, level);
-    defer ov.restore();
-    test_loads.drop();
-    var rel = try Release.openWith(a, pack_dir, false, settings);
-    defer rel.close();
-    const snippet = [_]u32{ 1719, 220, 46389, 7, 77, 8, 25, 198, 149862, 150003, 149934, 196982, 220, 17, 25, 198, 149860, 149862, 150583, 149934, 198, 149862, 150583, 220, 46389, 7, 77, 196973, 220, 16, 8, 196986, 220, 46389, 7, 77, 196973, 220, 17, 8, 68019, 1719, 150935, 888, 7, 77, 8, 25, 198 };
-    const n: u32 = 3300;
-    const ids = try a.alloc(u32, n);
-    for (ids, 0..) |*x, i| x.* = snippet[i % snippet.len];
-    var cache = try test_cache.TestCache.init(std.heap.c_allocator, rel.parsed.shell.num_hidden_layers);
-    defer cache.deinit();
-    var h = [_]abi.Handle{cache.handle()};
-    var out: abi.ForwardOut = .{};
-    try testing.expect(plugin.table.forward(rel.m, &.{ .mode = .prefill, .logits = .last_row, .rows = n, .tokens = .of(ids), .slots = .of(&[_]u32{slot}), .positions = .of(&[_]u32{0}), .caches = .of(&h), .cache_ops = &test_cache.ops }, &out).isOk());
-    return conformance.consumeF32(a, out.logits);
-}
-
-/// Max |dlogit|, KL from `base` and both rows' top tokens.
-fn logitDistance(base: []const f32, got: []const f32) struct { most: f64, kl: f64, top: [2]u32 } {
-    var most: f64 = 0;
-    var mx_b: f64 = base[0];
-    var mx_g: f64 = got[0];
-    for (base, got) |x, y| {
-        most = @max(most, @abs(@as(f64, x) - y));
-        mx_b = @max(mx_b, x);
-        mx_g = @max(mx_g, y);
-    }
-    var zb: f64 = 0;
-    var zg: f64 = 0;
-    for (base, got) |x, y| {
-        zb += @exp(@as(f64, x) - mx_b);
-        zg += @exp(@as(f64, y) - mx_g);
-    }
-    var kl: f64 = 0;
-    for (base, got) |x, y| {
-        const lp = @as(f64, x) - mx_b - @log(zb);
-        const lq = @as(f64, y) - mx_g - @log(zg);
-        kl += @exp(lp) * (lp - lq);
-    }
-    return .{ .most = most, .kl = kl, .top = .{ argmaxOf(base), argmaxOf(got) } };
-}
-
-fn bitsDiffer(x: []const f32, y: []const f32) usize {
-    var differ: usize = 0;
-    for (x, y) |p, q| {
-        if (@as(u32, @bitCast(p)) != @as(u32, @bitCast(q))) differ += 1;
-    }
-    return differ;
-}
-
-/// Distances of a read's outputs `got` from the float64 read `want`: l2 and max.
-fn distances(got: []const f32, want: []const f64) [2]f64 {
-    var l2: f64 = 0;
-    var most: f64 = 0;
-    for (got, want) |x, y| {
-        const d = @abs(@as(f64, x) - y);
-        l2 += d * d;
-        most = @max(most, d);
-    }
-    return .{ @sqrt(l2), most };
-}
-
-/// The float64 relative read: q `[S, H, 128]`, k, v `[HKV, keys, 128]`, the states `[S, H, 16]` times the projection
-/// `[16, R]` as the bias below R, the sinks `[S, H]`, the rows the last S of the keys under `window` (0: none).
-fn readF64(a: std.mem.Allocator, q: []const f32, k: []const f32, v: []const f32, st: []const f32, p: []const f32, sinks: []const f32, rows: usize, heads: usize, kvh: usize, keys: usize, r: usize, window: usize, scale: f64) ![]f64 {
-    return readF64Rows(a, q, k, v, st, p, sinks, rows, heads, kvh, keys, r, window, scale, 0, rows);
-}
-
-/// `readF64` of rows `from .. to` only: `[to - from, H, 128]`.
-fn readF64Rows(a: std.mem.Allocator, q: []const f32, k: []const f32, v: []const f32, st: []const f32, p: []const f32, sinks: []const f32, rows: usize, heads: usize, kvh: usize, keys: usize, r: usize, window: usize, scale: f64, from: usize, to: usize) ![]f64 {
-    const out = try a.alloc(f64, (to - from) * heads * 128);
-    const logit = try a.alloc(f64, keys);
-    defer a.free(logit);
-    const off = keys - rows;
-    for (from..to) |i| for (0..heads) |h| {
-        const kh = h / (heads / kvh);
-        const qi = q[(i * heads + h) * 128 ..][0..128];
-        const si = st[(i * heads + h) * 16 ..][0..16];
-        var mx: f64 = sinks[i * heads + h];
-        for (0..keys) |c| {
-            logit[c] = -std.math.inf(f64);
-            if (c > off + i) continue;
-            const d = off + i - c;
-            if (window > 0 and d >= window) continue;
-            var dot: f64 = 0;
-            for (qi, k[(kh * keys + c) * 128 ..][0..128]) |x, y| dot += @as(f64, x) * @as(f64, y);
-            var b: f64 = 0;
-            if (d < r) for (0..16) |j| {
-                b += @as(f64, si[j]) * @as(f64, p[j * r + d]);
-            };
-            logit[c] = dot * scale + b;
-            mx = @max(mx, logit[c]);
-        }
-        var den: f64 = @exp(@as(f64, sinks[i * heads + h]) - mx);
-        const o = out[((i - from) * heads + h) * 128 ..][0..128];
-        @memset(o, 0);
-        for (0..keys) |c| {
-            if (logit[c] == -std.math.inf(f64)) continue;
-            const w = @exp(logit[c] - mx);
-            den += w;
-            for (o, v[(kh * keys + c) * 128 ..][0..128]) |*x, y| x.* += w * @as(f64, y);
-        }
-        for (o) |*x| x.* /= den;
-    };
-    return out;
-}
-
-// Bar: every dense trunk tensor of the pack loads at 8 bits (group 64), each within half an 8-bit step of its dense
-// values (MLX's dequantize of the loaded triple against the dense pack's tensor), and the pack still serves its prompt.
-// The logits are not compared: on this random pack one rounding flips an expert pick and the rows diverge.
-test "inkling2 proof: TRUNK_Q8 loads the dense trunk at 8 bits within its rounding" {
-    // TRUNK_Q8 serves on NAX only.
-    if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
-    const a = testing.allocator;
-    var dense = try Setup.init(a, false);
-    defer dense.deinit(a);
-    var q8 = try Setup.initWith(a, false, true, "");
-    defer q8.deinit(a);
-    // Per layer q, gate, r, sink, k, v and o; the 3 global layers' k and v conv projections; the embedding and head.
-    try testing.expectEqual(@as(u32, 8 * 7 + 3 * 2 + 2), plugin.trunkQ8Tensors());
-    const md: *plugin.Loaded = @ptrCast(@alignCast(dense.pack.model));
-    const mq: *plugin.Loaded = @ptrCast(@alignCast(q8.pack.model));
-    const Lin = @import("../../sdk/bases/blocks/linear.zig").Linear;
-    var pairs: std.ArrayList([2]Lin) = .empty;
-    defer pairs.deinit(a);
-    try pairs.append(a, .{ md.base.weights.embed.table, mq.base.weights.embed.table });
-    try pairs.append(a, .{ md.base.weights.head.lin, mq.base.weights.head.lin });
-    for (md.layers, mq.layers) |*ld, *lq| {
-        for ([_]Lin{ ld.q, ld.gate, ld.r, ld.sink, ld.k, ld.v, ld.o }, [_]Lin{ lq.q, lq.gate, lq.r, lq.sink, lq.k, lq.v, lq.o }) |x, y| try pairs.append(a, .{ x, y });
-        if (ld.k_conv == .dynamic) {
-            try pairs.append(a, .{ ld.k_conv.dynamic.proj, lq.k_conv.dynamic.proj });
-            try pairs.append(a, .{ ld.v_conv.dynamic.proj, lq.v_conv.dynamic.proj });
-        }
-    }
-    const s = md.base.s;
-    for (pairs.items) |p| {
-        try testing.expect(p[0].s.ctx == null and p[1].s.ctx != null and p[1].bits == 8 and p[1].group_size == 64);
-        var g = ops.Graph.init(a, s);
-        defer g.deinit();
-        var deq = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_dequantize(&deq, p[1].w, p[1].s, p[1].b, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(8), "affine", .{ .ctx = null }, .{}, s));
-        const dq = try g.adopt(deq);
-        const dw = try g.astype(p[0].w, .float32);
-        const diff = try g.call(mlx.mlx_max, .{ try g.abs(try g.sub(try g.astype(dq, .float32), dw)), false });
-        const top = try g.call(mlx.mlx_max, .{ try g.abs(dw), false });
-        try ops.evalMany(&.{ diff, top });
-        var d: f32 = 0;
-        var w: f32 = 0;
-        try mlx.check(mlx.mlx_array_item_float32(&d, diff));
-        try mlx.check(mlx.mlx_array_item_float32(&w, top));
-        // One 8-bit step of a group is at most 2 max|w| / 255 (0.8%; MLX rounds the grid's zero, so an end value can
-        // sit a whole step off); 2% leaves room and still fails a wrong layout or scale by far.
-        if (!(d <= 0.02 * w)) std.debug.print("[inkling2 proof] TRUNK_Q8: a tensor {d} off at max |w| {d}\n", .{ d, w });
-        try testing.expect(d <= 0.02 * w);
-    }
-    const rows = prompt.len;
-    try testing.expectEqual(rows * VOCAB, q8.whole.len);
-    for (q8.whole) |x| try testing.expect(std.math.isFinite(x));
 }
 
 // Bar: on the release (`INKLING2_RELEASE`), greedy draft rounds (`NativeDrafter.step`) accept drafts and commit the
@@ -5040,7 +4851,7 @@ fn expectSameLastRow(n: u32, got: [2][]f32) !void {
     try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(got[0]), std.mem.sliceAsBytes(got[1]));
 }
 
-// Bar: on the release (`INKLING2_RELEASE`), its dense bf16 head (`TRUNK_Q8=0`): a last-row prompt serves the all-rows
+// Bar: on the release (`INKLING2_RELEASE`), its dense bf16 head: a last-row prompt serves the all-rows
 // forward's last row, bit for bit, at 65 and 300 rows (on an M5, MLX's bf16 matmul takes another kernel past 64 rows).
 test "inkling2 release: a last-row prompt serves the all-rows forward's last row, bit for bit (dense head, 65 and 300 rows)" {
     const env = @import("../../env.zig");
@@ -5049,7 +4860,7 @@ test "inkling2 release: a last-row prompt serves the all-rows forward's last row
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const rel = try Release.sharedWith(pack_dir, false);
+    const rel = try Release.shared(pack_dir);
     for ([_]u32{ 65, 300 }, 0..) |n, i| try expectSameLastRow(n, try releaseLastRows(a, rel, n, @intCast(40 + 2 * i)));
 }
 
@@ -5059,322 +4870,17 @@ test "inkling2 release: a prompt's SwiGLU in the gate_up epilogue serves the sam
     try testing.expectEqual(@as(usize, 0), try releaseMainDiffers(.gu_act));
 }
 
-// Bar: on the release, the tensor-unit read serves a prompt's logits the staged kernel it replaced serves, bit for bit.
-test "inkling2 release: a prompt's tensor-unit read serves the staged kernel's logits" {
-    try testing.expectEqual(@as(usize, 0), try releaseMainDiffers(.relnax_staged));
-}
-
-// Bar: on the release, its 8-bit head (`TRUNK_Q8=1`): a last-row prompt of 4100 rows serves the all-rows
+// Bar: on an 8-bit pack (`INKLING2_PACK`, its 8-bit head): a last-row prompt of 4100 rows serves the all-rows
 // forward's last row, bit for bit (the SDK runs a head that wide as a dequantized dense matmul).
-test "inkling2 release: a last-row prompt serves the all-rows forward's last row, bit for bit (8-bit head, 4100 rows)" {
+test "inkling2 pack: a last-row prompt serves the all-rows forward's last row, bit for bit (8-bit head, 4100 rows)" {
     const env = @import("../../env.zig");
-    const pack_dir = std.mem.span(env.get(.INKLING2_RELEASE) orelse return error.SkipZigTest);
+    const pack_dir = std.mem.span(env.get(.INKLING2_PACK) orelse return error.SkipZigTest);
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    // TRUNK_Q8 serves on NAX only.
-    if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const rel = try Release.sharedWith(pack_dir, true);
+    const rel = try Release.shared(pack_dir);
     try expectSameLastRow(4100, try releaseLastRows(a, rel, 4100, 50));
-}
-
-// Bar: on the release (`INKLING2_RELEASE`), every tensor TRUNK_Q8 quantizes at load is byte for byte (weight, scales,
-// biases) what tests/convert_inkling2.py --bits 8 writes for it (`INKLING2_Q8_REF`, from q8ref_conv.py: the
-// converter's own sanitize and quantize in memory), and the load quantizes exactly the converter's set.
-test "inkling2 release: TRUNK_Q8 serves the bytes tests/convert_inkling2.py --bits 8 writes" {
-    const env = @import("../../env.zig");
-    const pack_dir = std.mem.span(env.get(.INKLING2_RELEASE) orelse return error.SkipZigTest);
-    const ref_path = std.mem.span(env.get(.INKLING2_Q8_REF) orelse return error.SkipZigTest);
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    // TRUNK_Q8 serves on NAX only.
-    if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
-    const Resident = @import("../../sdk/weights/resident.zig").Resident;
-    const loadWeightsOpt = @import("../../sdk/weights/load.zig").loadWeightsOpt;
-    const FsPackDir = @import("../../sdk/util/pack_dir.zig").FsPackDir;
-    const gpa = std.heap.c_allocator;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const ref_json = try std.Io.Dir.cwd().readFileAlloc(io, ref_path, a, .limited(1 << 22));
-    const ref = try std.json.parseFromSliceLeaky(std.json.Value, a, ref_json, .{});
-    var fs = try FsPackDir.open(io, pack_dir);
-    defer fs.close();
-    const pd = fs.packDir();
-    const cfg_json = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/config.json", .{pack_dir}), a, .limited(1 << 20));
-    const t = &plugin.table;
-    var parsed: abi.Parsed = .{};
-    try testing.expect(t.parse(&pd, .of(cfg_json), .{}, null, false, &parsed).isOk());
-    defer t.free_parsed(&parsed);
-    const s = mlx.mlx_default_gpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
-    test_loads.drop();
-    var weights = Resident.adopt(try loadWeightsOpt(io, gpa, pack_dir, .{}));
-    defer weights.deinit();
-    const src = weights.source();
-    const ov = env.override(.MLX_SERVE_INKLING2_TRUNK_Q8, "1");
-    defer ov.restore();
-    var why: abi.Verdict = .{};
-    const mp = t.load(&.{ .model_dir = .of(pack_dir), .dir = &pd, .parsed = &parsed, .stream = .{ .ctx = s.ctx }, .weights = &src }, &why) orelse return error.LoadRefused;
-    defer {
-        _ = mlx.mlx_synchronize(s);
-        t.unload(mp);
-    }
-    const m: *plugin.Loaded = @ptrCast(@alignCast(mp));
-    const Lin = @import("../../sdk/bases/blocks/linear.zig").Linear;
-    const Named = struct { name: []const u8, lin: Lin };
-    var named: std.ArrayList(Named) = .empty;
-    try named.append(a, .{ .name = "model.language_model.embed_tokens", .lin = m.base.weights.embed.table });
-    try named.append(a, .{ .name = "lm_head", .lin = m.base.weights.head.lin });
-    for (m.layers, 0..) |*L, i| {
-        const p = try std.fmt.allocPrint(a, "model.language_model.layers.{d}.self_attn.", .{i});
-        for ([_][]const u8{ "q_proj", "gate_proj", "r_proj", "sink_proj", "k_proj", "v_proj", "o_proj" }, [_]Lin{ L.q, L.gate, L.r, L.sink, L.k, L.v, L.o }) |leaf, l|
-            try named.append(a, .{ .name = try std.mem.concat(a, u8, &.{ p, leaf }), .lin = l });
-        if (L.k_conv == .dynamic) {
-            try named.append(a, .{ .name = try std.mem.concat(a, u8, &.{ p, "k_sconv.weight_proj" }), .lin = L.k_conv.dynamic.proj });
-            try named.append(a, .{ .name = try std.mem.concat(a, u8, &.{ p, "v_sconv.weight_proj" }), .lin = L.v_conv.dynamic.proj });
-        }
-    }
-    try testing.expectEqual(ref.object.count(), named.items.len);
-    try testing.expectEqual(@as(u32, @intCast(named.items.len)), plugin.trunkQ8Tensors());
-    var off: usize = 0;
-    for (named.items) |nl| {
-        const want = ref.object.get(nl.name) orelse {
-            std.debug.print("inkling2 release: {s} is not in the converter's set\n", .{nl.name});
-            off += 3;
-            continue;
-        };
-        try testing.expectEqual(@as(u32, 8), nl.lin.bits);
-        for ([_][]const u8{ "weight", "scales", "biases" }, [_]mlx.mlx_array{ nl.lin.w, nl.lin.s, nl.lin.b }) |leaf, arr| {
-            var hex: [64]u8 = undefined;
-            try sha256Hex(arr, &hex);
-            const w = want.object.get(leaf).?.object.get("sha256").?.string;
-            const same = std.mem.eql(u8, w, &hex);
-            off += @intFromBool(!same);
-            if (!same) std.debug.print("inkling2 release: {s}.{s}: ours {s}, the converter's {s}\n", .{ nl.name, leaf, hex[0..12], w[0..12] });
-        }
-    }
-    std.debug.print("inkling2 release: TRUNK_Q8, {d} of {d} tensors differ from tests/convert_inkling2.py --bits 8\n", .{ off, named.items.len * 3 });
-    try testing.expectEqual(@as(usize, 0), off);
-}
-
-// Bar: on the release (`INKLING2_RELEASE`) on an M5, PF_INT8=1's fused quantize (the producers' twins) serves the
-// unfused level-1 path's logits bit for bit on a prompt's rows, and engages only where it is on.
-test "inkling2 release: PF_INT8=1's fused quantize serves the unfused path's logits bit for bit" {
-    const env = @import("../../env.zig");
-    const pf_int8 = @import("pf_int8.zig");
-    const pack_dir = std.mem.span(env.get(.INKLING2_RELEASE) orelse return error.SkipZigTest);
-    if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
-    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    kernels.resetEngaged(.pf_int8_fused_rq);
-    pf_int8.fused_off.get().* = true;
-    const plain = blk: {
-        defer pf_int8.fused_off.get().* = false;
-        break :blk try releaseLogitsI8(a, pack_dir, "1", "", 55);
-    };
-    try testing.expect(!kernels.wasEngaged(.pf_int8_fused_rq));
-    const fused = try releaseLogitsI8(a, pack_dir, "1", "", 56);
-    try testing.expect(kernels.wasEngaged(.pf_int8_fused_rq));
-    std.debug.print("inkling2 release: PF_INT8=1 fused vs unfused quantize: logits differ at {d} of {d}\n", .{ bitsDiffer(plain, fused), plain.len });
-    try testing.expectEqual(@as(usize, 0), bitsDiffer(plain, fused));
-}
-
-// Bar: on the release (`INKLING2_RELEASE`), PF_INT8=0 serves a prompt's logits bit for bit before and after loads at
-// levels 1 and 2 (nothing an int8 level loads or latches reaches level 0); on an M5 level 1 engages the trunk only and
-// level 2 the trunk and the experts; a level-2 load the host declined (`"accel":false`) builds nothing and serves level
-// 0's bits. Each level's distance from level 0 prints.
-test "inkling2 release: PF_INT8=0 serves the same logits around level 1 and 2 loads, and a declined load serves level 0" {
-    const env = @import("../../env.zig");
-    const pack_dir = std.mem.span(env.get(.INKLING2_RELEASE) orelse return error.SkipZigTest);
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const nax = @import("../../mlx/device.zig").naxAvailable();
-    kernels.resetEngaged(.pf_int8_trunk);
-    kernels.resetEngaged(.pf_int8_experts);
-    const before = try releaseLogitsI8(a, pack_dir, "0", "", 50);
-    try testing.expect(!kernels.wasEngaged(.pf_int8_trunk) and !kernels.wasEngaged(.pf_int8_experts));
-    const one = try releaseLogitsI8(a, pack_dir, "1", "", 51);
-    try testing.expectEqual(nax, kernels.wasEngaged(.pf_int8_trunk));
-    try testing.expect(!kernels.wasEngaged(.pf_int8_experts));
-    const two = try releaseLogitsI8(a, pack_dir, "2", "", 52);
-    try testing.expectEqual(nax, kernels.wasEngaged(.pf_int8_experts));
-    kernels.resetEngaged(.pf_int8_trunk);
-    kernels.resetEngaged(.pf_int8_experts);
-    const declined = try releaseLogitsI8(a, pack_dir, "2", "{\"accel\":false}", 53);
-    try testing.expect(!kernels.wasEngaged(.pf_int8_trunk) and !kernels.wasEngaged(.pf_int8_experts));
-    const after = try releaseLogitsI8(a, pack_dir, "0", "", 54);
-    const d1 = logitDistance(before, one);
-    const d2 = logitDistance(before, two);
-    std.debug.print("inkling2 release: PF_INT8=0 logits differ at {d} of {d} around level 1 and 2 loads, {d} under a declined level 2; vs level 0: level 1 max |dlogit| {d:.4}, KL {d:.6}, top {d} / {d}; level 2 max |dlogit| {d:.4}, KL {d:.6}, top {d} / {d}\n", .{ bitsDiffer(before, after), before.len, bitsDiffer(before, declined), d1.most, d1.kl, d1.top[0], d1.top[1], d2.most, d2.kl, d2.top[0], d2.top[1] });
-    try testing.expectEqual(@as(usize, 0), bitsDiffer(before, after));
-    try testing.expectEqual(@as(usize, 0), bitsDiffer(before, declined));
-}
-
-fn resetPfInt8Engaged() void {
-    kernels.resetEngaged(.pf_int8_trunk);
-    kernels.resetEngaged(.pf_int8_experts);
-    kernels.resetEngaged(.pf_int8_experts_coop);
-    kernels.resetEngaged(.pf_int8_fused_rq);
-}
-
-fn pfInt8Engaged() bool {
-    return kernels.wasEngaged(.pf_int8_trunk) or kernels.wasEngaged(.pf_int8_experts) or kernels.wasEngaged(.pf_int8_experts_coop) or kernels.wasEngaged(.pf_int8_fused_rq);
-}
-
-/// `n` prompt tokens: `quokka_def` repeated.
-fn quokkaRows(a: std.mem.Allocator, n: usize) ![]u32 {
-    const ids = try a.alloc(u32, n);
-    for (ids, 0..) |*x, i| x.* = quokka_def[i % quokka_def.len];
-    return ids;
-}
-
-/// What a release load at `PF_INT8` = `level` serves on the engine's 8-bit KV cache (`--kv-quant 8`): a 300-token
-/// prompt's last-row logits and whether it engaged the int8 trunk and experts; a 40-token prompt's logits (under
-/// `packed_rows`: the exact path at every level) and its next 4 greedy decode steps'.
-fn releaseKv8(a: std.mem.Allocator, pack_dir: []const u8, level: [*:0]const u8, slot0: u32) !struct { long: []f32, engaged: bool, steps: [5][]f32 } {
-    const env = @import("../../env.zig");
-    const ov = env.override(.MLX_SERVE_INKLING2_PF_INT8, level);
-    defer ov.restore();
-    test_loads.drop();
-    var rel = try Release.openWith(a, pack_dir, false, "");
-    defer rel.close();
-    const n_layers = rel.parsed.shell.num_hidden_layers;
-    const kv8 = EngineCache.KVQuantConfig.affine(8);
-    resetPfInt8Engaged();
-    const long_cache = try EngineCache.create(n_layers, kv8);
-    defer long_cache.destroy();
-    const long = try long_cache.forward(rel.m, a, try quokkaRows(a, 300), 0, slot0);
-    const engaged = kernels.wasEngaged(.pf_int8_trunk) and kernels.wasEngaged(.pf_int8_experts);
-    const c = try EngineCache.create(n_layers, kv8);
-    defer c.destroy();
-    var steps: [5][]f32 = undefined;
-    steps[0] = try c.forward(rel.m, a, quokka_def[0..40], 0, slot0 + 1);
-    for (1..5) |t| {
-        const tok = [_]u32{argmaxOf(steps[t - 1])};
-        steps[t] = try c.forward(rel.m, a, &tok, @intCast(40 + t - 1), slot0 + 1);
-    }
-    return .{ .long = long, .engaged = engaged, .steps = steps };
-}
-
-// Bar: on the release on the engine's 8-bit KV cache (`--kv-quant 8`), a PF_INT8=2 load serves a 300-token prompt with
-// the int8 trunk and experts engaged on an M5 (none at level 0) and finite logits, and a short prompt and the decode
-// steps after it byte for byte as a PF_INT8=0 load does. The long prompt's distance from level 0 prints.
-test "inkling2 release: PF_INT8=2 serves an 8-bit KV cache, its decode steps level 0's bytes" {
-    const env = @import("../../env.zig");
-    const pack_dir = std.mem.span(env.get(.INKLING2_RELEASE) orelse return error.SkipZigTest);
-    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const has_nax = @import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable();
-    const zero = try releaseKv8(a, pack_dir, "0", 60);
-    const two = try releaseKv8(a, pack_dir, "2", 62);
-    var differ: usize = 0;
-    for (zero.steps, two.steps) |x, y| differ += bitsDiffer(x, y);
-    const d = logitDistance(zero.long, two.long);
-    std.debug.print("inkling2 release: kv8 PF_INT8=2 vs 0: short prompt + 4 decode steps differ at {d} words; 300-token prompt max |dlogit| {d:.4}, KL {d:.6}, top {d} / {d}; engaged level 0 {}, level 2 {}\n", .{ differ, d.most, d.kl, d.top[0], d.top[1], zero.engaged, two.engaged });
-    try testing.expect(!zero.engaged);
-    try testing.expectEqual(has_nax, two.engaged);
-    for (two.long) |x| try testing.expect(std.math.isFinite(x));
-    try testing.expectEqual(@as(usize, 0), differ);
-}
-
-/// What a release load at `PF_INT8` = `level` serves to 12 slots, each prefilled with `quokka_def`'s first 24 + i
-/// tokens (under `packed_rows`): a batched step of the 12, then a grouped verify of 6 rows a slot (72 rows, past
-/// `packed_rows`), each forward's logits; whether either engaged an int8 path; and whether a 300-token prompt after
-/// them engaged the int8 trunk and experts (the control).
-fn releaseSteps(a: std.mem.Allocator, pack_dir: []const u8, level: [*:0]const u8, slot0: u32) !struct { batched: []f32, verify: []f32, engaged: bool, prompt_engaged: bool } {
-    const env = @import("../../env.zig");
-    const ov = env.override(.MLX_SERVE_INKLING2_PF_INT8, level);
-    defer ov.restore();
-    test_loads.drop();
-    var rel = try Release.openWith(a, pack_dir, false, "");
-    defer rel.close();
-    const m = rel.m;
-    const visits = rel.parsed.shell.num_hidden_layers;
-    const B = 12;
-    var caches: [B]test_cache.TestCache = undefined;
-    var made: usize = 0;
-    defer for (caches[0..made]) |*c| c.deinit();
-    var handles: [B]abi.Handle = undefined;
-    var slots: [B]u32 = undefined;
-    var tokens: [B]u32 = undefined;
-    var positions: [B]u32 = undefined;
-    for (&caches, 0..) |*c, i| {
-        c.* = try test_cache.TestCache.init(std.heap.c_allocator, visits);
-        made = i + 1;
-        handles[i] = c.handle();
-        slots[i] = slot0 + @as(u32, @intCast(i));
-        const n = 24 + i;
-        var out: abi.ForwardOut = .{};
-        try testing.expect(plugin.table.forward(m, &.{ .mode = .prefill, .logits = .last_row, .rows = @intCast(n), .tokens = .of(quokka_def[0..n]), .slots = .of(slots[i .. i + 1]), .positions = .of(&[_]u32{0}), .caches = .of(handles[i .. i + 1]), .cache_ops = &test_cache.ops }, &out).isOk());
-        tokens[i] = argmaxOf(try conformance.consumeF32(a, out.logits));
-        positions[i] = @intCast(n);
-    }
-    resetPfInt8Engaged();
-    var bo: abi.ForwardOut = .{};
-    try testing.expect(plugin.table.forward(m, &.{ .mode = .batched_rows, .logits = .last_row, .rows = 1, .tokens = .of(&tokens), .slots = .of(&slots), .positions = .of(&positions), .caches = .of(&handles), .cache_ops = &test_cache.ops }, &bo).isOk());
-    if (bo.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = bo.hidden.ctx });
-    const batched = try conformance.consumeF32(a, bo.logits);
-
-    var g = ops.Graph.init(a, m.base.s);
-    defer g.deinit();
-    const opens = try a.alloc(kernels.Open, visits);
-    @memset(opens, .{ .g = &g });
-    var sp: plugin.Spec = .{ .visits = &.{}, .keep = 4 };
-    defer {
-        m.base.weights.spec = null;
-        for ([_]mlx.mlx_array{ sp.ring, sp.held }) |x| if (x.ctx != null) {
-            _ = mlx.mlx_array_free(x);
-        };
-    }
-    m.base.weights.spec = &sp;
-    sp.opens = opens;
-    var block: [B * 6]u32 = undefined;
-    var at: [B]u32 = undefined;
-    for (0..B) |i| {
-        @memcpy(block[i * 6 ..][0..6], quokka_def[i .. i + 6]);
-        at[i] = positions[i] + 1;
-    }
-    var vo: abi.ForwardOut = .{};
-    try testing.expect(plugin.table.forward(m, &.{ .mode = .batched_rows, .logits = .all_rows, .rows = 6, .tokens = .of(&block), .slots = .of(&slots), .positions = .of(&at), .caches = .of(&handles), .cache_ops = &test_cache.ops }, &vo).isOk());
-    sp.opens = null;
-    if (vo.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = vo.hidden.ctx });
-    const verify = try conformance.consumeF32(a, vo.logits);
-    const engaged = pfInt8Engaged();
-    var long = try test_cache.TestCache.init(std.heap.c_allocator, visits);
-    defer long.deinit();
-    var lh = [_]abi.Handle{long.handle()};
-    var lo: abi.ForwardOut = .{};
-    try testing.expect(plugin.table.forward(m, &.{ .mode = .prefill, .logits = .last_row, .rows = 300, .tokens = .of(try quokkaRows(a, 300)), .slots = .of(&[_]u32{slot0 + B}), .positions = .of(&[_]u32{0}), .caches = .of(&lh), .cache_ops = &test_cache.ops }, &lo).isOk());
-    _ = try conformance.consumeF32(a, lo.logits);
-    return .{ .batched = batched, .verify = verify, .engaged = engaged, .prompt_engaged = kernels.wasEngaged(.pf_int8_trunk) and kernels.wasEngaged(.pf_int8_experts) };
-}
-
-// Bar: on the release, a PF_INT8=2 load serves 12 batched slots and a grouped verify of 12 slots x 6 rows (72 rows,
-// past `packed_rows`) byte for byte as a PF_INT8=0 load does, and engages no int8 path in either (decode, verify and
-// batched slots keep the packed weights at every level); a prompt after them engages on an M5 at level 2 (control).
-test "inkling2 release: at PF_INT8=2 batched slots and a 72-row grouped verify serve level 0's bytes" {
-    const env = @import("../../env.zig");
-    const pack_dir = std.mem.span(env.get(.INKLING2_RELEASE) orelse return error.SkipZigTest);
-    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const zero = try releaseSteps(a, pack_dir, "0", 70);
-    const two = try releaseSteps(a, pack_dir, "2", 90);
-    const has_nax = @import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable();
-    std.debug.print("inkling2 release: PF_INT8=2 vs 0: batched step differs at {d} of {d}, grouped verify at {d} of {d}; int8 engaged level 0 {}, level 2 {}; a prompt after them engaged level 0 {}, level 2 {}\n", .{ bitsDiffer(zero.batched, two.batched), zero.batched.len, bitsDiffer(zero.verify, two.verify), zero.verify.len, zero.engaged, two.engaged, zero.prompt_engaged, two.prompt_engaged });
-    try testing.expect(!zero.engaged and !two.engaged);
-    try testing.expect(!zero.prompt_engaged);
-    try testing.expectEqual(has_nax, two.prompt_engaged);
-    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(zero.batched), std.mem.sliceAsBytes(two.batched));
-    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(zero.verify), std.mem.sliceAsBytes(two.verify));
 }
 
 // Bar: a prompt forwarded with the engine's eval points (every 2 visits) as async evals (as served) serves the rows
@@ -5485,113 +4991,8 @@ test "inkling2 kernels: a recorded first launch is replayed at load" {
     try testing.expectEqual(@as(usize, 1), again[2]);
 }
 
-// Bar: on NAX, a prompt's message gates on the matrix units (f32 accumulate, the mix in the epilogue) are the f32
-// reference's within 1e-5 of its peak, at 96 rows and a ragged 100.
-test "inkling2 kernels: a prompt's message gates on the matrix units are the f32 reference's" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
-    const a = testing.allocator;
-    const d: c_int = 2304;
-    const rank: c_int = 64;
-    for ([_]c_int{ 96, 100 }) |rows| {
-        var g = ops.Graph.init(a, mlx.gpuStream());
-        defer g.deinit();
-        const streams_in = try randomRow(&g, a, 7310, &.{ 3, rows, d }, 1.0, .float32);
-        const ms = try randomRow(&g, a, 7311, &.{ 3, rows, d }, 1.0, .float32);
-        const st = try randomRow(&g, a, 7312, &.{ 3, rows, rank }, 1.0, .bfloat16);
-        const gates: layers.Gates = .{ .down = st, .forget = try randomRow(&g, a, 7313, &.{ 3, d, rank }, 0.2, .bfloat16), .message = try randomRow(&g, a, 7314, &.{ 3, d, rank }, 0.2, .bfloat16) };
-        const cs = mlx.mlx_default_cpu_stream_new();
-        defer _ = mlx.mlx_stream_free(cs);
-        var cpu = ops.Graph.init(a, cs);
-        defer cpu.deinit();
-        const fp = try cpu.matmul(try cpu.astype(st, .float32), try cpu.transpose(try cpu.astype(gates.forget, .float32), &.{ 0, 2, 1 }));
-        const gp = try cpu.matmul(try cpu.astype(st, .float32), try cpu.transpose(try cpu.astype(gates.message, .float32), &.{ 0, 2, 1 }));
-        const one = try cpu.ones(&.{1}, .float32);
-        const want = try cpu.add(try cpu.mul(try cpu.sub(one, try cpu.tanh(fp)), streams_in), try cpu.mul(try cpu.tanh(gp), ms));
-        const peak = try parity.maxAbsDiffF32(want, try cpu.zeros(&.{ 3, rows, d }, .float32), cs);
-        const got = try kernels.gate(&g, &gates, streams_in, ms, st, 0, 3);
-        const err = try parity.maxAbsDiffF32(got, want, mlx.gpuStream());
-        std.debug.print("[inkling2 kernels] prompt gate on the matrix units at {d} rows: max |d| {d:.7} of peak {d:.3}\n", .{ rows, err, peak });
-        try testing.expect(err <= 1e-5 * peak);
-    }
-}
-
-// Bar: the tensor-unit flash read (`relativeNaxStates`, its bias made from the states inside it) against the mask
-// kernel with MLX's attention over the projected bias on the same rows at the release's head dim 128 and 8 heads over
-// 2 KV heads, global and banded, from the start and behind earlier keys, for row counts on and off its 64-row tiles:
-// 5e-2 of unit-RMS bf16 values.
-test "inkling2 kernels: the tensor-unit flash read is the masked chain's" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
-    const a = testing.allocator;
-    fx_stream = mlx.gpuStream();
-    const R = 16;
-    const scale = 1.0 / @sqrt(128.0);
-    var seed: u64 = 13000;
-    for ([_]c_int{ 0, 48 }) |window| for ([_]c_int{ 70, 128 }) |rows| for ([_]c_int{ 0, 40 }) |offset| {
-        var g = ops.Graph.init(a, fx_stream);
-        defer g.deinit();
-        seed += 10;
-        const total = offset + rows;
-        const keys = if (window == 0) total else @min(total, window + rows - 1);
-        const q = try g.transpose(try randomRow(&g, a, seed, &.{ 1, rows, 8, 128 }, 0.6, .bfloat16), &.{ 0, 2, 1, 3 });
-        const st = try randomRow(&g, a, seed + 1, &.{ 1, rows, 8, 16 }, 0.5, .bfloat16);
-        const proj = try randomRow(&g, a, seed + 5, &.{ 16, R }, 0.25, .bfloat16);
-        const bias = try g.matmul(st, proj);
-        const relp = try g.contiguous(try g.concat(&.{ try g.zeros(&.{ 16, kernels.relp_before }, .bfloat16), proj, try g.zeros(&.{ 16, 64 }, .bfloat16) }, 1));
-        const sinks = try g.astype(try randomRow(&g, a, seed + 2, &.{ 1, rows, 8 }, 1.0, .float32), .float32);
-        const k = try randomRow(&g, a, seed + 3, &.{ 1, 2, keys, 128 }, 0.6, .bfloat16);
-        const v = try randomRow(&g, a, seed + 4, &.{ 1, 2, keys, 128 }, 1.0, .bfloat16);
-        const zero = try g.zeros(&.{ 1, 2, 1, 128 }, .bfloat16);
-        const read = try g.sdpa(q, try g.concat(&.{ k, zero }, 2), try g.concat(&.{ v, zero }, 2), scale, .{ .array = try kernels.relMask(&g, bias, sinks, keys, window, true) });
-        const want = try g.contiguous(try g.transpose(read, &.{ 0, 2, 1, 3 }));
-        const got = (try kernels.relativeNaxStates(&g, 8, 2, q, k, v, st, relp, sinks, window, rows, keys, R, scale)) orelse return error.TestUnexpectedResult;
-        try expectClose(try g.contiguous(got), want, 5e-2, "tensor-unit flash read");
-    };
-}
-
-// Bar: MARKOV_Q8's precomputed-kappa + coalesced Q8 Markov kernels pick the exact same tokens and close probabilities as the op chain.
-test "inkling2 draft: Q8 Markov kernels match op chain tokens and probabilities" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    // MARKOV_Q8 serves on NAX only.
-    if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
-    const a = testing.allocator;
-    fx_stream = mlx.gpuStream();
-    var g = ops.Graph.init(a, fx_stream);
-    defer g.deinit();
-    const H: c_int = 64;
-    const R: c_int = 32;
-    const V: c_int = 256;
-    const vocab: c_int = 250;
-    var d: draft.Drafter = .{
-        .cfg = .{ .layers = 1, .heads = 2, .kv_heads = 1, .head_dim = 16, .intermediate = 48, .window = 16, .block = 5, .rank = @intCast(R), .tap_count = 2 },
-        .hidden = @intCast(H),
-        .s = fx_stream,
-    };
-    d.norm = try g.ones(&.{H}, .bfloat16);
-    d.prev_rows = try randomRow(&g, a, 61001, &.{ V, R }, 0.3, .bfloat16);
-    d.rnn = .{ .w = try randomRow(&g, a, 61002, &.{ 3 * R, 2 * R + 2 * H }, 0.15, .bfloat16) };
-    d.rnn_bias = try randomRow(&g, a, 61003, &.{3 * R}, 0.1, .bfloat16);
-    d.rnn_step = try g.contiguous(try g.sliceAxis(d.rnn.w, 1, 0, 2 * R));
-    d.rnn_ctx = try g.contiguous(try g.sliceAxis(d.rnn.w, 1, 2 * R, 2 * R + 2 * H));
-    d.fold = try randomRow(&g, a, 61004, &.{ R, V }, 0.25, .bfloat16);
-    const qf = try draft.Drafter.quantizeFoldRows(&g, d.fold);
-    d.fold_q8 = qf[0];
-    d.fold_q8_sc = qf[1];
-    d.fold_bias = try randomRow(&g, a, 61005, &.{ 1, 1, V }, 0.2, .bfloat16);
-    const rows = try randomRow(&g, a, 61006, &.{ 1, 4, H }, 0.8, .bfloat16);
-    const newest = try randomRow(&g, a, 61007, &.{ 1, 1, H }, 0.8, .bfloat16);
-    // Clear margins so Q8 quantization (~0.5%) never flips an arbitrary near-tie.
-    const base = try randomRow(&g, a, 61008, &.{ 1, 4, V }, 4.0, .float32);
-    const t1 = try g.fromSlice(i32, &.{17}, &.{1});
-    const want = try d.markov(&g, t1, rows, newest, base, vocab, 30.0, false, null);
-    const got = try d.markov(&g, t1, rows, newest, base, vocab, 30.0, true, null);
-    try expectClose(got.tokens, want.tokens, 0, "q8 drafted tokens");
-    try expectClose(got.confidence, want.confidence, 2e-2, "q8 draft probabilities");
-}
-
-// Bar: at a grouped verify's 72 rows and batched decode's 12, a step's load takes main's gate, norm and prep (the tiled
-// gates, the row norm and the strided prep not engaged); on NAX the same rows as a prompt chunk engage each (control).
+// Bar: at a grouped verify's 72 rows and batched decode's 12, a step's load takes main's gate, norm and prep (the row
+// norm and the strided prep not engaged); on NAX the same rows as a prompt chunk engage each (control).
 test "inkling2 kernels: a verify's or batched slots' rows take main's gate, norm and prep" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
@@ -5616,12 +5017,10 @@ test "inkling2 kernels: a verify's or batched slots' rows take main's gate, norm
         const step_gate = try kernels.gateAt(&g, .step, &gates, streams_in, ms, st, 0, 3);
         const step_norm = (try kernels.normAt(&g, .step, &cfg, streams_in, @splat(nw), 3, .bfloat16, null))[0];
         try ops.evalMany(&.{ step_gate, step_norm });
-        try testing.expect(!kernels.wasEngaged(.gate_mm) and !kernels.wasEngaged(.stream_row));
+        try testing.expect(!kernels.wasEngaged(.stream_row));
         try ops.evalMany(&.{ try kernels.gateAt(&g, .prompt, &gates, streams_in, ms, st, 0, 3), (try kernels.normAt(&g, .prompt, &cfg, streams_in, @splat(nw), 3, .bfloat16, null))[0] });
-        // The tiled gates need more than `packed_rows`; the row norm a threadgroup this GPU has not narrowed past
-        // `row_elems`.
+        // The row norm needs a threadgroup this GPU has not narrowed past `row_elems`.
         try testing.expectEqual(kernels.streamRow(.prompt, rows, d, kernels.streamGroup(2304).?), kernels.wasEngaged(.stream_row));
-        try testing.expectEqual(rows > kernels.packed_rows, kernels.wasEngaged(.gate_mm));
     }
     const body = s.body;
     const taps: c_int = @intCast(body.cfg.sconv_kernel);
@@ -6034,314 +5433,6 @@ test "inkling2 kernels: the prep kernel writes main's prep bytes on contiguous p
     };
 }
 
-/// l2 and max distance of the rows `from .. to` of `got` (`[S, H, 128]` values) from `want` (those rows in float64).
-fn rowDistances(got: []const f32, want: []const f64, from: usize, to: usize, heads: usize) [2]f64 {
-    return distances(got[from * heads * 128 .. to * heads * 128], want);
-}
-
-fn joinDistances(x: [2]f64, y: [2]f64) [2]f64 {
-    return .{ @sqrt(x[0] * x[0] + y[0] * y[0]), @max(x[1], y[1]) };
-}
-
-// Bar: the tensor-unit read as served (its in-read bias) is no farther from the float64 read than main's relattn_nax
-// read, in l2 and in max, at the release's shapes (24 heads over 8, R 1,024): sliding 1,024 and global, 100 and 128
-// rows behind 1,100 keys, and a global read of 128 rows at 16,384 keys (its first and last 16 rows against float64); a
-// planted control (main's read on states one part in 64 off) is farther.
-test "inkling2 kernels: the tensor-unit prompt read is no farther from float64 than main's relattn_nax" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
-    const a = testing.allocator;
-    fx_stream = mlx.gpuStream();
-    const H = 24;
-    const HKV = 8;
-    const R = 1024;
-    const scale = 1.0 / @sqrt(128.0);
-    const Case = struct { window: c_int, rows: c_int, keys: c_int };
-    const cases = [_]Case{
-        .{ .window = 1024, .rows = 128, .keys = 1024 + 128 - 1 }, .{ .window = 1024, .rows = 100, .keys = 1024 + 100 - 1 },
-        .{ .window = 0, .rows = 128, .keys = 1100 + 128 },        .{ .window = 0, .rows = 100, .keys = 1100 + 100 },
-        .{ .window = 0, .rows = 128, .keys = 16384 },
-    };
-    var seed: u64 = 19000;
-    for (cases) |c| {
-        var g = ops.Graph.init(a, fx_stream);
-        defer g.deinit();
-        seed += 10;
-        const rows = c.rows;
-        const keys = c.keys;
-        const q_rows = try randomRow(&g, a, seed, &.{ 1, rows, H, 128 }, 0.6, .bfloat16);
-        const q = try g.transpose(q_rows, &.{ 0, 2, 1, 3 });
-        const st = try randomRow(&g, a, seed + 1, &.{ 1, rows, H, 16 }, 2.0, .bfloat16);
-        const proj = try randomRow(&g, a, seed + 5, &.{ 16, R }, 1.0, .bfloat16);
-        const sinks = try randomRow(&g, a, seed + 2, &.{ 1, rows, H }, 1.0, .float32);
-        const k = try randomRow(&g, a, seed + 3, &.{ 1, HKV, keys, 128 }, 0.6, .bfloat16);
-        const v = try randomRow(&g, a, seed + 4, &.{ 1, HKV, keys, 128 }, 1.0, .bfloat16);
-        const rproj = try g.contiguous(try g.transpose(proj, &.{ 1, 0 }));
-        const old = try kernels.naxRead(&g, q, k, v, try g.contiguous(st), rproj, sinks, c.window);
-        const off_st = try g.astype(try g.mul(try g.astype(st, .float32), try g.scalar(1.0 + 1.0 / 64.0, .float32)), .bfloat16);
-        const control = try kernels.naxRead(&g, q, k, v, try g.contiguous(off_st), rproj, sinks, c.window);
-        const relp = try g.contiguous(try g.concat(&.{ try g.zeros(&.{ 16, kernels.relp_before }, .bfloat16), proj, try g.zeros(&.{ 16, 64 }, .bfloat16) }, 1));
-        const inread = (try kernels.relativeNaxStates(&g, H, HKV, q, k, v, st, relp, sinks, c.window, rows, keys, R, scale)) orelse return error.TestUnexpectedResult;
-        const hq = try hostValues(a, &g, q_rows);
-        defer a.free(hq);
-        const hk = try hostValues(a, &g, k);
-        defer a.free(hk);
-        const hv = try hostValues(a, &g, v);
-        defer a.free(hv);
-        const hs = try hostValues(a, &g, st);
-        defer a.free(hs);
-        const hp = try hostValues(a, &g, proj);
-        defer a.free(hp);
-        const hsk = try hostValues(a, &g, sinks);
-        defer a.free(hsk);
-        const n: usize = @intCast(rows);
-        // The long read's float64 rows are its first and last 16: the rest cost minutes on the CPU.
-        const spans: [2][2]usize = if (keys > 4096) .{ .{ 0, 16 }, .{ n - 16, n } } else .{ .{ 0, n }, .{ n, n } };
-        var want: [2][]f64 = undefined;
-        for (&want, spans) |*w, sp| w.* = try readF64Rows(a, hq, hk, hv, hs, hp, hsk, n, H, HKV, @intCast(keys), R, @intCast(c.window), scale, sp[0], sp[1]);
-        defer for (want) |w| a.free(w);
-        var dist: [3][2]f64 = undefined;
-        for ([_]ops.Array{ old, inread, control }, 0..) |x, i| {
-            const hx = try hostValues(a, &g, x);
-            defer a.free(hx);
-            dist[i] = joinDistances(rowDistances(hx, want[0], spans[0][0], spans[0][1], H), rowDistances(hx, want[1], spans[1][0], spans[1][1], H));
-        }
-        std.debug.print("[inkling2 kernels] prompt read, window {d}, {d} rows, {d} keys: l2 / max from float64: main {e:.4} / {e:.4}, in-read {e:.4} / {e:.4}, planted control {e:.4} / {e:.4}\n", .{ c.window, rows, keys, dist[0][0], dist[0][1], dist[1][0], dist[1][1], dist[2][0], dist[2][1] });
-        try testing.expect(dist[1][0] <= dist[0][0] and dist[1][1] <= dist[0][1]);
-        try testing.expect(!(dist[2][0] <= dist[0][0] and dist[2][1] <= dist[0][1]));
-    }
-}
-
-/// The float64 message gates: `(1 - tanh(F st)) a + tanh(G st) ms` over `n` gates of `rows` rows, `d` wide, `rank` deep.
-fn gateF64(a: std.mem.Allocator, x: []const f32, ms: []const f32, st: []const f32, f: []const f32, gm: []const f32, n: usize, rows: usize, d: usize, rank: usize) ![]f64 {
-    const out = try a.alloc(f64, n * rows * d);
-    for (0..n) |j| for (0..rows) |r| for (0..d) |c| {
-        var fp: f64 = 0;
-        var gp: f64 = 0;
-        const s_row = st[(j * rows + r) * rank ..][0..rank];
-        for (s_row, f[(j * d + c) * rank ..][0..rank], gm[(j * d + c) * rank ..][0..rank]) |sv, fv, gv| {
-            fp += @as(f64, sv) * @as(f64, fv);
-            gp += @as(f64, sv) * @as(f64, gv);
-        }
-        const at = (j * rows + r) * d + c;
-        out[at] = (1.0 - std.math.tanh(fp)) * @as(f64, x[at]) + std.math.tanh(gp) * @as(f64, ms[at]);
-    };
-    return out;
-}
-
-// Bar: on NAX (where the tiled gates run and the projected arm's matmuls are TF32), a prompt's gates on the matrix
-// units are within 1e-5 of the float64 gates' peak and in the projected arm's precision class (a step's: two f32 matmuls and
-// gate.metal): both arms within 1e-6 of the peak in max and 1e-6 x sqrt(n) x peak in l2, the tiled arm within 2x of the
-// projected arm in each, at 96, 100 and 128 rows; a planted control (the tiled arm on a forget projection one part in
-// 64 off) is outside the class.
-test "inkling2 kernels: a prompt's message gates on the matrix units are in the projected arm's precision class" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    const a = testing.allocator;
-    if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
-    fx_stream = mlx.gpuStream();
-    const d: c_int = 2304;
-    const rank: c_int = 64;
-    for ([_]c_int{ 96, 100, 128 }) |rows| {
-        var g = ops.Graph.init(a, fx_stream);
-        defer g.deinit();
-        const seed: u64 = 7800 + @as(u64, @intCast(rows));
-        const x = try randomRow(&g, a, seed, &.{ 3, rows, d }, 1.0, .float32);
-        const ms = try randomRow(&g, a, seed + 1, &.{ 3, rows, d }, 1.0, .float32);
-        const st = try randomRow(&g, a, seed + 2, &.{ 3, rows, rank }, 1.0, .bfloat16);
-        const gates: layers.Gates = .{ .down = st, .forget = try randomRow(&g, a, seed + 3, &.{ 3, d, rank }, 0.2, .bfloat16), .message = try randomRow(&g, a, seed + 4, &.{ 3, d, rank }, 0.2, .bfloat16) };
-        var off = gates;
-        off.forget = try g.astype(try g.mul(try g.astype(gates.forget, .float32), try g.scalar(1.0 + 1.0 / 64.0, .float32)), .bfloat16);
-        var arms: [3]ops.Array = undefined;
-        arms[0] = try kernels.gateAt(&g, .step, &gates, x, ms, st, 0, 3);
-        arms[1] = try kernels.gateAt(&g, .prompt, &gates, x, ms, st, 0, 3);
-        arms[2] = try kernels.gateAt(&g, .prompt, &off, x, ms, st, 0, 3);
-        var host: [5][]f32 = undefined;
-        for ([_]ops.Array{ x, ms, st, gates.forget, gates.message }, &host) |arr, *h| h.* = try hostValues(a, &g, arr);
-        defer for (host) |h| a.free(h);
-        const want = try gateF64(a, host[0], host[1], host[2], host[3], host[4], 3, @intCast(rows), @intCast(d), @intCast(rank));
-        defer a.free(want);
-        var peak: f64 = 0;
-        for (want) |w| peak = @max(peak, @abs(w));
-        var dist: [3][2]f64 = undefined;
-        for (arms, 0..) |arm, i| {
-            const hx = try hostValues(a, &g, arm);
-            defer a.free(hx);
-            dist[i] = distances(hx, want);
-        }
-        std.debug.print("[inkling2 kernels] prompt gates at {d} rows: l2 / max from float64 (peak {d:.3}): projected arm {e:.4} / {e:.4}, tiled arm {e:.4} / {e:.4}, planted control {e:.4} / {e:.4}\n", .{ rows, peak, dist[0][0], dist[0][1], dist[1][0], dist[1][1], dist[2][0], dist[2][1] });
-        try testing.expect(dist[1][1] <= 1e-5 * peak);
-        // The arms round in a different order at the same precision: a relative bar between them flips on one element.
-        const n: f64 = @floatFromInt(want.len);
-        const class = struct {
-            fn f(dd: [2]f64, top: f64, count: f64) bool {
-                return dd[1] <= 1e-6 * top and dd[0] <= 1e-6 * @sqrt(count) * top;
-            }
-        }.f;
-        try testing.expect(class(dist[0], peak, n) and class(dist[1], peak, n));
-        try testing.expect(dist[1][0] <= 2 * dist[0][0] and dist[1][1] <= 2 * dist[0][1]);
-        try testing.expect(!class(dist[2], peak, n));
-    }
-}
-
-const SdkKvCache = @import("../../sdk/kv/cache.zig").KVCache;
-const KvQuant = @import("../../sdk/blocks/attention/kv_quant.zig").KVQuantConfig;
-
-/// A prompt chunk's view of one layer's cache under `config`: the keys before the chunk appended, then the chunk's
-/// `rows`, the view the second append returns (a sliding layer's last `window + rows - 1` keys of it).
-const ChunkView = struct {
-    cache: SdkKvCache,
-    dv: @import("../../sdk/blocks/attention/kv_view.zig").DenseKVView,
-
-    fn init(a: std.mem.Allocator, g: *ops.Graph, config: KvQuant, k: ops.Array, v: ops.Array, rows: c_int) !ChunkView {
-        var cache = try SdkKvCache.initWithConfig(a, 1, config);
-        errdefer cache.deinit();
-        const keys = ops.shape(k)[2];
-        var first = try cache.update(0, try g.sliceAxis(k, 2, 0, keys - rows), try g.sliceAxis(v, 2, 0, keys - rows), g.s, 0);
-        first.deinit();
-        const dv = try cache.update(0, try g.sliceAxis(k, 2, keys - rows, keys), try g.sliceAxis(v, 2, keys - rows, keys), g.s, 0);
-        return .{ .cache = cache, .dv = dv };
-    }
-
-    fn read(c: *const ChunkView, g: *ops.Graph, window: c_int, rows: c_int) ![2]ops.Array {
-        const keys = ops.shape(c.dv.k)[2];
-        const from = if (window > 0) keys - (window + rows - 1) else 0;
-        return .{ try g.sliceAxis(c.dv.k, 2, from, keys), try g.sliceAxis(c.dv.v, 2, from, keys) };
-    }
-
-    fn deinit(c: *ChunkView) void {
-        c.dv.deinit();
-        c.cache.deinit();
-    }
-};
-
-// Bar: a prompt chunk's reads through the cache's views (`--kv-quant 8`'s dequantized view, and kv-off's strided view
-// of the cache's buffer) at the release's shapes, sliding 1,024 and global, 100 and 128 rows behind 1,100 keys: on the
-// kv-off view each read (main's relattn_nax, the tensor-unit read) writes the bytes it writes on contiguous K and V; on
-// the 8-bit view the tensor-unit read is no farther from the float64 read of the view's values than main's read, in l2
-// and in max.
-test "inkling2 kernels: a prompt's reads of an 8-bit cache's view are no farther from float64 than main's read" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
-    const a = testing.allocator;
-    fx_stream = mlx.gpuStream();
-    const H = 24;
-    const HKV = 8;
-    const R = 1024;
-    const scale = 1.0 / @sqrt(128.0);
-    var seed: u64 = 21000;
-    for ([_]c_int{ 1024, 0 }) |window| for ([_]c_int{ 128, 100 }) |rows| {
-        var g = ops.Graph.init(a, fx_stream);
-        defer g.deinit();
-        seed += 10;
-        const total: c_int = 1100 + rows;
-        const q_rows = try randomRow(&g, a, seed, &.{ 1, rows, H, 128 }, 0.6, .bfloat16);
-        const q = try g.transpose(q_rows, &.{ 0, 2, 1, 3 });
-        const st = try randomRow(&g, a, seed + 1, &.{ 1, rows, H, 16 }, 2.0, .bfloat16);
-        const proj = try randomRow(&g, a, seed + 5, &.{ 16, R }, 1.0, .bfloat16);
-        const sinks = try randomRow(&g, a, seed + 2, &.{ 1, rows, H }, 1.0, .float32);
-        const k_all = try randomRow(&g, a, seed + 3, &.{ 1, HKV, total, 128 }, 0.6, .bfloat16);
-        const v_all = try randomRow(&g, a, seed + 4, &.{ 1, HKV, total, 128 }, 1.0, .bfloat16);
-        const rproj = try g.contiguous(try g.transpose(proj, &.{ 1, 0 }));
-        const relp = try g.contiguous(try g.concat(&.{ try g.zeros(&.{ 16, kernels.relp_before }, .bfloat16), proj, try g.zeros(&.{ 16, 64 }, .bfloat16) }, 1));
-        const Reads = struct {
-            fn of(gr: *ops.Graph, qq: ops.Array, kv: [2]ops.Array, s_: ops.Array, rp: ops.Array, rl: ops.Array, sk: ops.Array, w: c_int, n: c_int) ![2]ops.Array {
-                const keys = ops.shape(kv[0])[2];
-                return .{
-                    try kernels.naxRead(gr, qq, kv[0], kv[1], try gr.contiguous(s_), rp, sk, w),
-                    (try kernels.relativeNaxStates(gr, H, HKV, qq, kv[0], kv[1], s_, rl, sk, w, n, keys, R, scale)) orelse return error.TestUnexpectedResult,
-                };
-            }
-        };
-        // kv-off: the cache's view of its buffer reads as contiguous K and V do, bit for bit.
-        var off = try ChunkView.init(a, &g, KvQuant.dense, k_all, v_all, rows);
-        defer off.deinit();
-        const off_kv = try off.read(&g, window, rows);
-        const flat = [2]ops.Array{ try g.contiguous(off_kv[0]), try g.contiguous(off_kv[1]) };
-        const on_view = try Reads.of(&g, q, off_kv, st, rproj, relp, sinks, window, rows);
-        const on_flat = try Reads.of(&g, q, flat, st, rproj, relp, sinks, window, rows);
-        for (on_view, on_flat) |x, y| try expectClose(try g.contiguous(x), try g.contiguous(y), 0, "a read of kv-off's view");
-        // kv8: the dequantized view.
-        var q8 = try ChunkView.init(a, &g, KvQuant.affine(8), k_all, v_all, rows);
-        defer q8.deinit();
-        const q8_kv = try q8.read(&g, window, rows);
-        const reads = try Reads.of(&g, q, q8_kv, st, rproj, relp, sinks, window, rows);
-        const hq = try hostValues(a, &g, q_rows);
-        defer a.free(hq);
-        const hk = try hostValues(a, &g, q8_kv[0]);
-        defer a.free(hk);
-        const hv = try hostValues(a, &g, q8_kv[1]);
-        defer a.free(hv);
-        const hs = try hostValues(a, &g, st);
-        defer a.free(hs);
-        const hp = try hostValues(a, &g, proj);
-        defer a.free(hp);
-        const hsk = try hostValues(a, &g, sinks);
-        defer a.free(hsk);
-        const keys = ops.shape(q8_kv[0])[2];
-        const want = try readF64(a, hq, hk, hv, hs, hp, hsk, @intCast(rows), H, HKV, @intCast(keys), R, @intCast(window), scale);
-        defer a.free(want);
-        var dist: [2][2]f64 = undefined;
-        for (reads, 0..) |x, i| {
-            const hx = try hostValues(a, &g, x);
-            defer a.free(hx);
-            dist[i] = distances(hx, want);
-        }
-        std.debug.print("[inkling2 kernels] 8-bit KV view, window {d}, {d} rows: l2 / max from float64: main {e:.4} / {e:.4}, in-read {e:.4} / {e:.4}\n", .{ window, rows, dist[0][0], dist[0][1], dist[1][0], dist[1][1] });
-        try testing.expect(dist[1][0] <= dist[0][0] and dist[1][1] <= dist[0][1]);
-    };
-}
-
-// Bar: on NAX, a prompt's read the tensor-unit read does not take (`kernels.test_main` at `.relnax`) is main's relattn_nax
-// read (`relativeNax`), bit for bit, and the tensor-unit read does not engage; as served it engages (control). The
-// release's shapes: 24 heads over 8 at head dim 128, 16 relative dims, R 1,024, sliding 1,024 and global, 100 rows
-// behind 1,100 keys.
-test "inkling2 kernels: a prompt read the tensor-unit read does not take is main's relattn_nax, bit for bit" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
-    const a = testing.allocator;
-    fx_stream = mlx.gpuStream();
-    defer kernels.resetEngaged(.relnax);
-    const saved = kernels.test_main;
-    defer kernels.test_main = saved;
-    var cfg = std.mem.zeroes(@import("config.zig").Config);
-    cfg.num_attention_heads = 24;
-    cfg.num_key_value_heads = 8;
-    cfg.head_dim = 128;
-    cfg.d_rel = 16;
-    cfg.sliding_window = 1024;
-    cfg.log_n_floor = 1 << 20;
-    const rows: c_int = 100;
-    const offset: c_int = 1100;
-    var seed: u64 = 23000;
-    for ([_]bool{ false, true }) |global| {
-        var g = ops.Graph.init(a, fx_stream);
-        defer g.deinit();
-        seed += 10;
-        var L: layers.Layer = undefined;
-        L.global = global;
-        L.rel_proj = try randomRow(&g, a, seed, &.{ 16, 1024 }, 1.0, .bfloat16);
-        L.rel_proj_t = .{};
-        const keys = if (global) offset + rows else 1024 + rows - 1;
-        const q = try randomRow(&g, a, seed + 1, &.{ 1, rows, 24, 128 }, 0.6, .bfloat16);
-        const st = try randomRow(&g, a, seed + 2, &.{ 1, rows, 24, 16 }, 2.0, .bfloat16);
-        const sinks = try randomRow(&g, a, seed + 3, &.{ 1, rows, 24 }, 1.0, .float32);
-        const k = try randomRow(&g, a, seed + 4, &.{ 1, 8, keys, 128 }, 0.6, .bfloat16);
-        const v = try randomRow(&g, a, seed + 5, &.{ 1, 8, keys, 128 }, 1.0, .bfloat16);
-        const main_read = try g.contiguous((try kernels.relativeNax(&g, &L, &cfg, q, st, sinks, k, v, offset)) orelse return error.TestUnexpectedResult);
-        {
-            kernels.test_main.set(.relnax, true);
-            defer kernels.test_main.set(.relnax, false);
-            kernels.resetEngaged(.relnax);
-            const got = try g.contiguous(try kernels.relativeWith(&g, &L, &cfg, q, st, sinks, k, v, offset, false, null));
-            try expectClose(got, main_read, 0, "a declined read against main's relattn_nax");
-            try testing.expect(!kernels.wasEngaged(.relnax));
-        }
-        kernels.resetEngaged(.relnax);
-        try ops.evalMany(&.{try kernels.relativeWith(&g, &L, &cfg, q, st, sinks, k, v, offset, false, null)});
-        try testing.expect(kernels.wasEngaged(.relnax));
-    }
-}
-
 /// One forward of `tokens` from `pos` through `co`, asking a checkpoint after each of `cps` (absolute); its logits
 /// rows as f32, or null when `logits` asks none.
 fn forwardAsking(a: std.mem.Allocator, pack: *conformance.Loaded, cache: *test_cache.TestCache, co: *const abi.CacheOps, tokens: []const u32, pos: usize, logits: abi.Logits, cps: []const u64) !?[]f32 {
@@ -6501,8 +5592,6 @@ const RealShape = struct {
     pack: conformance.Loaded,
 
     fn open(a: std.mem.Allocator, bf16: bool, gpu: bool) !RealShape {
-        const ov = trunkQ8(false);
-        defer ov.restore();
         var arena = std.heap.ArenaAllocator.init(a);
         errdefer arena.deinit();
         const ar = arena.allocator();
@@ -6707,9 +5796,9 @@ fn restoredCache(a: std.mem.Allocator, stream: mlx.mlx_stream, from: *const test
 // today's l2.
 test "inkling2 kernels: a prompt's tail rows in its last chunk are no farther from the f32 reference than in a span of their own" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    // A prompt's tail in its last chunk serves on NAX only.
+    // A prompt's tail in its last chunk serves on NAX only, where an accelerator asks for it.
     if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
-    const tail_on = @import("../../env.zig").override(.MLX_SERVE_INKLING2_PROMPT_TAIL, "1");
+    const tail_on = @import("test_accel.zig").use(true);
     defer tail_on.restore();
     const a = testing.allocator;
     var served = try RealShape.open(a, true, true);
@@ -6756,7 +5845,7 @@ test "inkling2 kernels: a prompt's tail rows in its last chunk are no farther fr
         {
             const saved = kernels.test_main;
             defer kernels.test_main = saved;
-            kernels.test_main.set(.prompt_head, true);
+            kernels.test_main.set(.accel_prompt_tail, true);
             _ = try forwardAsking(a, &served.pack, &today, &test_cache.ops, ids[0..w], 0, .none, &.{});
             logits[0] = (try forwardAsking(a, &served.pack, &today, &test_cache.ops, ids[w..], w, .last_row, &.{})).?;
         }

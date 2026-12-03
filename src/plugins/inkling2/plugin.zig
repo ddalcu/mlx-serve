@@ -17,7 +17,7 @@ const run_mod = @import("../../sdk/bases/run.zig");
 const loader = @import("../llama/load.zig");
 const layers = @import("layers.zig");
 const kernels = @import("kernels.zig");
-const pf_int8 = @import("pf_int8.zig");
+const accel = @import("accel.zig");
 const vision = @import("vision.zig");
 const media = @import("media.zig");
 const draft = @import("draft.zig");
@@ -38,34 +38,6 @@ const gpa = std.heap.c_allocator;
 
 /// MLX's nvfp4 global scale is the block's amax; the codes times their block scales carry it over 6 x 448.
 const nvfp4_global_unit: f32 = 6.0 * 448.0;
-/// `At.affine8`'s group, `tests/convert_inkling2.py`'s GROUP_SIZE.
-const q8_group = 64;
-/// Tensors the load's `At.affine8` quantized, for its engagement line.
-pub const q8_tensors = @import("../../sdk/util/shared.zig").Shared(u32, "inkling2_q8_tensors", 0);
-
-/// What the last load's `TRUNK_Q8` quantized.
-pub fn trunkQ8Tensors() u32 {
-    return q8_tensors.get().*;
-}
-
-/// The dense `[out, in]` `l` (unowned) as MLX's 8-bit affine at `q8_group`, evaluated; its dense handle released.
-fn quant8(l: Linear, s: mlx.mlx_stream) !Linear {
-    var v = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(v);
-    try mlx.check(mlx.mlx_quantize(&v, l.w, mlx.mlx_optional_int.some(q8_group), mlx.mlx_optional_int.some(8), "affine", .{ .ctx = null }, s));
-    var parts: [3]Array = @splat(.{ .ctx = null });
-    errdefer for (parts) |p| if (p.ctx != null) {
-        _ = mlx.mlx_array_free(p);
-    };
-    for (&parts, 0..) |*p, k| {
-        p.* = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_vector_array_get(p, v, k));
-    }
-    try ops.evalMany(&parts);
-    _ = mlx.mlx_array_free(l.w);
-    return .{ .w = parts[0], .s = parts[1], .b = parts[2], .bits = 8, .group_size = q8_group, .mode = .affine };
-}
-
 /// The slots whose rounds one verify carries, and whose rings the Spec keeps (the current one and `max_open - 1` parked).
 const max_open = 16;
 
@@ -494,13 +466,13 @@ fn fileCut(r: *const run_mod.Run, states: []const ops.Array) !void {
     for (states, ls[0..states.len], 0..) |x, *l, i| l.* = .{ .layer = @intCast(i), .conv = .{ .ctx = x.ctx } };
     const v = file(r.caches[0], r.prompt_checkpoints[0], .of(ls[0..states.len]));
     if (!v.isOk()) return error.Inkling2CheckpointRefused;
-    kernels.engaged(.prompt_tail);
+    kernels.engaged(.accel_prompt_tail);
 }
 
-/// Whether a forward is one sequence's prompt rows, whose head `finishPrompt` runs: with PROMPT_TAIL on NAX
-/// (`takes(.prompt_head)`); elsewhere (M1-M4, the switch off) main's `Run.finish`.
+/// Whether a forward is one sequence's prompt rows, whose head `finishPrompt` runs: where the accelerator asks for the
+/// prompt-tail schedule, on NAX (`takes(.accel_prompt_tail)`); elsewhere main's `Run.finish`.
 fn promptHead(r: *const run_mod.Run) bool {
-    return kernels.Load.of(r.mode) == .prompt and r.slots == 1 and r.rows > 1 and kernels.takes(.prompt_head);
+    return kernels.Load.of(r.mode) == .prompt and r.slots == 1 and r.rows > 1 and kernels.takes(.accel_prompt_tail);
 }
 
 /// `Run.finish` for a prompt: the last row's logits from a head call over that row alone, and for `.all_rows` the rows
@@ -510,7 +482,7 @@ fn finishPrompt(r: *const run_mod.Run, g: *ops.Graph, c: *block.Ctx, final: ops.
     var out: run_mod.Out = .{};
     if (r.want_hidden) out.hidden = final;
     if (r.logits == .none) return out;
-    kernels.engaged(.prompt_head);
+    kernels.engaged(.accel_prompt_tail);
     const s = ops.shape(final)[1];
     const last_3d = try layers.Head.forward(head, c, try g.sliceAxis(final, 1, s - 1, s));
     const vocab = ops.shape(last_3d)[2];
@@ -1594,9 +1566,9 @@ fn msSince(t0: i64) f32 {
     return @as(f32, @floatFromInt(nowUs() - t0)) / 1000;
 }
 
-/// The pack's shards, plus `PF_INT8`'s int8 weights unless the host declined them (`pf_int8.billBytes`).
+/// The pack's shards, plus the accelerator's bill unless the host declined it (`accel.billBytes`).
 fn residentBytes(p: *const abi.Parsed, _: abi.Str, settings_json: abi.Str, shards: u64, out: *u64) callconv(.c) abi.Verdict {
-    out.* = shards + pf_int8.billBytes(config.of(p), settings_json.slice());
+    out.* = shards + (accel.billBytes(config.of(p), settings_json.slice()) catch |e| return .{ .code = .failed, .why = abi.Str.of(@errorName(e)) });
     return .ok;
 }
 
@@ -1626,6 +1598,8 @@ pub const Loaded = struct {
     lora: layers.LoraSet = .{},
     /// The host table captured at load, bound into `kernels` for cached GPU launches.
     host: ?*const anyopaque = null,
+    /// The accelerator that serves this load's inexact paths (`accel.zig`); null = none, every path exact.
+    accel: ?*accel.Open = null,
 
     /// The block the loaded drafter proposes (the anchor and its masks); 0 = none.
     fn blockWidth(m: *const Loaded) u32 {
@@ -1645,6 +1619,7 @@ pub const Loaded = struct {
     }
 
     fn release(m: *Loaded) void {
+        if (m.accel) |o| accel.close(o);
         if (m.tower) |*t| t.deinit();
         if (m.opened) |o| closeOpen(o);
         if (m.drafter) |d| d.deinit();
@@ -1723,18 +1698,17 @@ const At = struct {
     /// oMLX's oQ layout: mlx-lm's tensors under `oqLeaf`'s names, the projections off one input stored joined along
     /// their rows, a looped layer's gates and message queries stacked under the layer.
     oq: bool = false,
-    /// The dense attention projections, dynamic-conv projections, embedding and head as 8-bit affine at load
-    /// (`MLX_SERVE_INKLING2_TRUNK_Q8=1`, opt-in; unset keeps them dense): MLX's quantize at group 64, the values
-    /// `tests/convert_inkling2.py --bits 8` stores.
-    q8: bool = false,
+    /// The dense attention projections, dynamic-conv projections, embedding and head go through the accelerator's dense
+    /// site at load (`takes(.accel_dense)`), which may hand each back quantized.
+    dense: bool = false,
     /// The launch's single `--lora` adapter, folded into the dense attention weights before the joins.
     fold: ?*const lora_stack.LoadedAdapter = null,
 
-    /// `l` (unowned) as 8-bit affine when `q8` and it is dense, its dense handle released; else `l`.
-    fn affine8(a: At, l: Linear) !Linear {
-        if (!a.q8 or l.s.ctx != null or l.w.ctx == null) return l;
-        q8_tensors.get().* += 1;
-        return quant8(l, a.r.s);
+    /// `l` (unowned), read as `name`, in the accelerator's layout where `dense` and it answers, its dense handle
+    /// released; else `l`.
+    fn denseOf(a: At, name: []const u8, l: Linear) !Linear {
+        if (!a.dense or l.s.ctx != null or l.w.ctx == null) return l;
+        return (try accel.dense(name, l, a.r.s)) orelse l;
     }
 
     fn name(a: At, buf: []u8, comptime leaf: []const u8, comptime rel: []const u8) ![]const u8 {
@@ -1865,7 +1839,8 @@ const At = struct {
     /// A projection the caller owns once it has tried a join.
     fn projRaw(a: At, comptime leaf: []const u8, comptime rel: []const u8, in_dim: u32) !Linear {
         var buf: [256]u8 = undefined;
-        return a.affine8(try a.r.tableAt(try a.name(&buf, leaf, rel), in_dim));
+        const n = try a.name(&buf, leaf, rel);
+        return a.denseOf(n, try a.r.tableAt(n, in_dim));
     }
 
     /// Dense projections off one input joined along their rows: the parts become row views of the joined weight, as
@@ -2001,7 +1976,8 @@ const At = struct {
                 // The release's is a bare `[out, in]` tensor, with no `.weight` leaf for the format to find.
                 .proj = if (cut) |l| l else if (a.release) blk: {
                     var buf: [256]u8 = undefined;
-                    const l = try a.affine8(.{ .w = try a.r.need(try a.name(&buf, "", rel ++ ".weight_proj")) });
+                    const n = try a.name(&buf, "", rel ++ ".weight_proj");
+                    const l = try a.denseOf(n, .{ .w = try a.r.need(n) });
                     try a.o.linear(l);
                     break :blk l;
                 } else try a.proj(leaf ++ ".weight_proj", "", hidden),
@@ -2233,27 +2209,24 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     var fold: ?*const lora_stack.LoadedAdapter = null;
     if (m.lora.folded) |*f| fold = f;
     m.layers = try gpa.alloc(layers.Layer, c.num_hidden_layers);
-    const q8 = kernels.takes(.trunk_q8);
+    // The accelerator opens before the weights (its dense site answers while they load) and builds after them.
+    m.accel = try accel.open(c, ctx, r.s);
+    const dense = kernels.takes(.accel_dense);
     var dir_buf: [512]u8 = undefined;
-    q8_tensors.get().* = 0;
-    for (m.layers, 0..) |*L, i| L.* = try loadLayer(.{ .r = &r, .o = &m.owned, .layer = @intCast(i), .release = release, .oq = oq, .q8 = q8, .fold = fold }, c, @intCast(i));
+    for (m.layers, 0..) |*L, i| L.* = try loadLayer(.{ .r = &r, .o = &m.owned, .layer = @intCast(i), .release = release, .oq = oq, .dense = dense, .fold = fold }, c, @intCast(i));
     for (m.layers, 0..) |*L, li| for (m.lora.runtime, 0..) |*rt, pos|
         layers.installRefs(&L.lora, &rt.adapter, @intCast(li), pos);
-    const pf = pf_int8.loadPlan(r.s, ctx.settings_json.slice());
-    try pf_int8.trunkLoad(&m.owned, r.s, c, m.layers, pf);
-    if (pf.experts) try @import("experts_i8.zig").loadCopies(&m.owned, r.s, c, m.layers, pf.level);
+    if (m.accel) |o| try accel.attach(o, m.layers);
 
-    const at: At = .{ .r = &r, .o = &m.owned, .release = release, .oq = oq, .q8 = q8 };
+    const at: At = .{ .r = &r, .o = &m.owned, .release = release, .oq = oq, .dense = dense };
     const hidden: c_int = @intCast(c.hidden_size);
     var nb: [256]u8 = undefined;
-    const embed = try at.affine8(try r.tableAt(try at.name(&nb, "embed_tokens", "embed"), c.hidden_size));
+    const embed_name = try at.name(&nb, "embed_tokens", "embed");
+    const embed = try at.denseOf(embed_name, try r.tableAt(embed_name, c.hidden_size));
     try m.owned.linear(embed);
-    const head = try at.affine8(try r.tableAt(if (release) try at.name(&nb, "", "unembed") else "lm_head", c.hidden_size));
+    const head_name = if (release) try at.name(&nb, "", "unembed") else "lm_head";
+    const head = try at.denseOf(head_name, try r.tableAt(head_name, c.hidden_size));
     try m.owned.linear(head);
-    if (q8) {
-        kernels.engaged(.trunk_q8);
-        log.info("[inkling2] trunk_q8: {d} dense tensors at 8-bit affine, group {d}\n", .{ q8_tensors.get().*, q8_group });
-    }
     var ones: [2]Array = undefined;
     for (&ones, [_]c_int{ hidden, @intCast(c.head_dim) }) |*x, n| {
         x.* = mlx.mlx_array_new();
@@ -2628,6 +2601,7 @@ test {
     _ = draft;
     _ = @import("fit_key.zig");
     _ = dflash2;
+    _ = accel;
 }
 
 // Bar: two slots that take turns each keep the taps of their own sequence; with every place taken a new slot

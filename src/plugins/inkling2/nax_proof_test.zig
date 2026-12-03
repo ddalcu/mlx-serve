@@ -3,9 +3,9 @@
 //! on a GPU without NAX (M1-M4), or on an M5 in a process of their own under the GPU-family fallback, which every NAX
 //! check reads:
 //!   MLX_SERVE_DIAG=force-gpu-family-fallback=1 zig build test -Dtest-filter="inkling2 nax proof"
-//! The on-NAX twin runs in a plain process on an M5. The release request needs `INKLING2_DFLASH2_PACK` (the release with
-//! its DFlash2 `drafter/`), the opt-ins `INKLING2_RELEASE` (its bundled head). Out of reach: MLX's own NAX kernels and
-//! its TF32 rounding, and speed, which only a real M1-M4 shows.
+//! The on-NAX twins run in a plain process on an M5. The release request needs `INKLING2_DFLASH2_PACK` (the release
+//! with its DFlash2 `drafter/`); the accelerator's sites run under the test accelerator (`test_accel.zig`). Out of
+//! reach: MLX's own NAX kernels and its TF32 rounding, and speed, which only a real M1-M4 shows.
 
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
@@ -20,6 +20,7 @@ const Transformer = @import("../../engines/mlx/transformer.zig").Transformer;
 const plugin = @import("plugin.zig");
 const kernels = @import("kernels.zig");
 const test_loads = @import("test_loads.zig");
+const test_accel = @import("test_accel.zig");
 const verifyQmmNaxAvailable = @import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable;
 
 const testing = std.testing;
@@ -234,8 +235,9 @@ test "inkling2 nax proof: off NAX a served release request engages no path and s
 }
 
 // Bar: on NAX, the same load and request engage every `.nax` tag that applies at the release's shapes
-// (`Path.facts().at_release`): the off-NAX sweep sees each path it holds back.
-test "inkling2 nax proof: on NAX the release request engages every NAX path that applies at its shapes" {
+// (`Path.facts().at_release`), so the off-NAX sweep sees each path it holds back; and at the defaults (no
+// accelerator) the request writes the bytes of the same request with every tag sent down main's code.
+test "inkling2 nax proof: on NAX at the defaults a served release request writes main's bytes" {
     const pack_dir = std.mem.span(env.get(.INKLING2_DFLASH2_PACK) orelse return error.SkipZigTest);
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (!verifyQmmNaxAvailable()) return error.SkipZigTest;
@@ -250,7 +252,7 @@ test "inkling2 nax proof: on NAX the release request engages every NAX path that
     kernels.resetEngagedAll();
     var s = try Served.open(a, pack_dir);
     defer s.close();
-    _ = try serve(a, &s, 100);
+    const served = try serve(a, &s, 100);
     var missed: usize = 0;
     inline for (comptime std.meta.tags(Path)) |p| {
         const f = comptime Path.facts(p);
@@ -258,37 +260,80 @@ test "inkling2 nax proof: on NAX the release request engages every NAX path that
             std.debug.print("[inkling2 nax proof] on NAX: {s} did not engage\n", .{@tagName(p)});
             missed += 1;
         }
+        if (f.class == .accel and kernels.wasEngaged(p)) {
+            std.debug.print("[inkling2 nax proof] on NAX with no accelerator: {s} engaged\n", .{@tagName(p)});
+            missed += 1;
+        }
     }
     try testing.expectEqual(@as(usize, 0), missed);
+    const saved = kernels.test_main;
+    defer kernels.test_main = saved;
+    kernels.test_main = .initFill(true);
+    const main = try serve(a, &s, 200);
+    kernels.test_main = saved;
+    if (!std.mem.eql(u8, main, served)) {
+        var off: usize = 0;
+        for (main, served) |x, y| off += @intFromBool(x != y);
+        std.debug.print("[inkling2 nax proof] on NAX: {d} of {d} bytes differ from main's paths\n", .{ off, main.len });
+    }
+    try testing.expectEqualSlices(u8, main, served);
 }
 
-// Bar: off NAX, the release (its bundled head) loaded with every opt-in set (PROMPT_TAIL, TRUNK_Q8, MARKOV_Q8,
-// PF_INT8=2) serves the request engaging no tag, and the bytes of the same request with every tag sent down main's code.
-test "inkling2 nax proof: off NAX every opt-in set engages no path" {
-    const pack_dir = std.mem.span(env.get(.INKLING2_RELEASE) orelse return error.SkipZigTest);
+// Bar: off NAX, the release beside its DFlash2 draft, loaded with an accelerator that serves every site and asks for
+// the prompt-tail schedule (`test_accel.zig`), serves the request calling no site and engaging no tag, and the bytes of
+// the same request with every tag sent down main's code.
+test "inkling2 nax proof: off NAX an accelerator's sites engage no path" {
+    const pack_dir = std.mem.span(env.get(.INKLING2_DFLASH2_PACK) orelse return error.SkipZigTest);
     try offNax();
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const tail = env.override(.MLX_SERVE_INKLING2_PROMPT_TAIL, "1");
-    defer tail.restore();
-    const q8 = env.override(.MLX_SERVE_INKLING2_TRUNK_Q8, "1");
-    defer q8.restore();
-    const markov = env.override(.MLX_SERVE_INKLING2_MARKOV_Q8, "1");
-    defer markov.restore();
-    const int8 = env.override(.MLX_SERVE_INKLING2_PF_INT8, "2");
-    defer int8.restore();
+    const use = test_accel.use(true);
+    defer use.restore();
     test_loads.drop();
     defer kernels.resetEngagedAll();
     kernels.resetEngagedAll();
     var s = try Served.open(a, pack_dir);
     defer s.close();
+    try testing.expect(s.m.accel != null);
     const served = try serve(a, &s, 100);
-    try expectNoneEngaged("off NAX, every opt-in set");
+    try expectNoneEngaged("off NAX, with an accelerator");
+    for (std.enums.values(@import("../../abi/accel.zig").Site)) |site| try testing.expectEqual(@as(u32, 0), test_accel.calls.get(site));
     const saved = kernels.test_main;
     defer kernels.test_main = saved;
     kernels.test_main = .initFill(true);
     try testing.expectEqualSlices(u8, try serve(a, &s, 200), served);
+}
+
+// Bar: on NAX, with an accelerator that answers the attention read and the message gates with main's own path and
+// declines every other site (`test_accel.zig`), the release request calls the sites, engages the two it answered and
+// no other site's tag, and writes the bytes it writes with no accelerator: an answer reaches the forward in main's
+// place, and a decline serves main's code.
+test "inkling2 nax proof: on NAX an accelerator's answers and declines keep main's bytes" {
+    const pack_dir = std.mem.span(env.get(.INKLING2_DFLASH2_PACK) orelse return error.SkipZigTest);
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!verifyQmmNaxAvailable()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    test_loads.drop();
+    defer kernels.resetEngagedAll();
+    const plain = blk: {
+        var s = try Served.open(a, pack_dir);
+        defer s.close();
+        break :blk try serve(a, &s, 100);
+    };
+    kernels.resetEngagedAll();
+    const use = test_accel.use(false);
+    defer use.restore();
+    var s = try Served.open(a, pack_dir);
+    defer s.close();
+    try testing.expect(s.m.accel != null);
+    const accelerated = try serve(a, &s, 100);
+    inline for (.{ .attn_read, .gates, .project, .experts }) |site| try testing.expect(test_accel.calls.get(site) > 0);
+    try testing.expect(kernels.wasEngaged(.accel_attn_read) and kernels.wasEngaged(.accel_gates));
+    inline for (.{ Path.accel_project, Path.accel_experts, Path.accel_dense, Path.accel_markov, Path.accel_prompt_tail }) |p| try testing.expect(!kernels.wasEngaged(p));
+    try testing.expectEqualSlices(u8, plain, accelerated);
 }
 
 // Bar: off NAX at an M1/M2's GPU generation (13: no drafter loads, `moeWide` stays off), the DFlash2 pair loads no
@@ -366,13 +411,13 @@ test "inkling2 nax proof: the engine honours the early pool clear on NAX only" {
     try testing.expectEqual(verifyQmmNaxAvailable(), t.xfm.clearsPoolEarly());
 }
 
-// Bar: with PROMPT_TAIL=1 the engine folds the prompt's tail only on NAX; off NAX it runs its chunks and the tail
-// span (main's path), as the opt-in's NAX-only rule asks.
+// Bar: with an accelerator that asks for the prompt-tail schedule the engine folds the prompt's tail only on NAX; off
+// NAX it runs its chunks and the tail span (main's path).
 test "inkling2 nax proof: the engine folds the prompt tail on NAX only" {
     const ov = env.override(.MLX_SERVE_INKLING2_PIPELINES_AT_LOAD, "0");
     defer ov.restore();
-    const tail = env.override(.MLX_SERVE_INKLING2_PROMPT_TAIL, "1");
-    defer tail.restore();
+    const use = test_accel.use(true);
+    defer use.restore();
     var t: Tiny = undefined;
     try t.open();
     defer t.close();

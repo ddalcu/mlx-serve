@@ -1,7 +1,6 @@
 //! Inkling 2's trunk kernels in the kernel contract (`contract.zig` registers them): `gate`'s projected arm (the
-//! message gates from the projections' products past `packed_rows`: a step's rows, and a prompt's where the tiled
-//! gates do not divide the widths). Shape: gates x rows x hidden. The kernel has one planted control (an element
-//! short) that gate 3 must catch.
+//! message gates from the projections' products past `packed_rows`: a step's rows and a prompt's). Shape: gates x
+//! rows x hidden. The kernel has one planted control (an element short) that gate 3 must catch.
 
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
@@ -53,8 +52,8 @@ const gate_spec: spec.Spec = .{
     .accum = .none,
     .depth = none,
     .out = .f32,
-    // The attention inputs' three gates and the MLP's one over rows past `packed_rows`: a grouped verify's, and a
-    // prompt's where `gate_mm` does not divide the widths.
+    // The attention inputs' three gates and the MLP's one over rows past `packed_rows`: a grouped verify's and a
+    // prompt's (the accelerator's gates site aside).
     .served = &.{ .{ .rows = 3, .n = 65, .k = D }, .{ .rows = 1, .n = 100, .k = D }, .{ .rows = 3, .n = 128, .k = D }, .{ .rows = 1, .n = 512, .k = D } },
 };
 

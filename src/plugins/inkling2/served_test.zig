@@ -15,6 +15,7 @@ const TokenLogprob = @import("../../sdk/request/logprob.zig").TokenLogprob;
 const abi = @import("../../abi/plugin.zig");
 const plugin = @import("plugin.zig");
 const kernels = @import("kernels.zig");
+const test_accel = @import("test_accel.zig");
 const parity = @import("../../sdk/testing/parity.zig");
 
 const testing = std.testing;
@@ -150,12 +151,12 @@ fn liveStates(t: *Tiny, ids: []const u32, out: []mlx.mlx_array) !usize {
 // widths round f32 apart) and ten times nearer it than the state one row later. Its repeat restores at that
 // checkpoint, forwards its 31 rows as one span, and takes first logprobs within 1e-3 of the cold run's.
 test "inkling2 served: a cold prompt files its backoff checkpoint from inside one forward, and its repeat restores there" {
-    // A prompt's tail in its last chunk serves on NAX only.
+    // A prompt's tail in its last chunk serves on NAX only, where an accelerator asks for it.
     if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
     const a = testing.allocator;
     const ov = env.override(.MLX_SERVE_INKLING2_PIPELINES_AT_LOAD, "0");
     defer ov.restore();
-    const tail_on = env.override(.MLX_SERVE_INKLING2_PROMPT_TAIL, "1");
+    const tail_on = test_accel.use(true);
     defer tail_on.restore();
     var t: Tiny = undefined;
     try t.open();
@@ -210,12 +211,12 @@ test "inkling2 served: a cold prompt files its backoff checkpoint from inside on
     try expectOrderClass("the fixture's repeat", at, &want, &got, 1e-3);
 }
 
-/// A cold prompt of `ids` on the fixture opened under `MLX_SERVE_INKLING2_PROMPT_TAIL` = `v` (the head on main's
-/// `Run.finish` when `main_head`): the rows of each forward, whether `prompt_tail` and `prompt_head` engaged, and its
+/// A cold prompt of `ids` on the fixture opened with an accelerator that asks for the prompt-tail schedule when `tail`
+/// (the head on main's `Run.finish` when `main_head`): the rows of each forward, whether the schedule engaged, and its
 /// first logprobs.
-fn coldUnder(v: ?[*:0]const u8, ids: []const u32, main_head: bool) !struct { rows: [16]u32, n: usize, cut: bool, head: bool, lp: Logprobs } {
+fn coldUnder(tail: bool, ids: []const u32, main_head: bool) !struct { rows: [16]u32, n: usize, folded: bool, lp: Logprobs } {
     const a = testing.allocator;
-    const ov = env.override(.MLX_SERVE_INKLING2_PROMPT_TAIL, v);
+    const ov = test_accel.use(tail);
     defer ov.restore();
     const pl = env.override(.MLX_SERVE_INKLING2_PIPELINES_AT_LOAD, "0");
     defer pl.restore();
@@ -225,9 +226,8 @@ fn coldUnder(v: ?[*:0]const u8, ids: []const u32, main_head: bool) !struct { row
     t.xfm.plugin.?.table = &Rows.table;
     const saved = kernels.test_main;
     defer kernels.test_main = saved;
-    kernels.test_main.set(.prompt_head, main_head);
-    kernels.resetEngaged(.prompt_tail);
-    kernels.resetEngaged(.prompt_head);
+    kernels.test_main.set(.accel_prompt_tail, main_head);
+    kernels.resetEngaged(.accel_prompt_tail);
     try t.xfm.resetCache();
     Rows.n = 0;
     var tok: Tokenizer = undefined;
@@ -238,30 +238,28 @@ fn coldUnder(v: ?[*:0]const u8, ids: []const u32, main_head: bool) !struct { row
     const cps = gen.takeSsmCheckpoints();
     for (cps) |*cp| cp.deinit(a);
     a.free(cps);
-    return .{ .rows = Rows.rows, .n = Rows.n, .cut = kernels.wasEngaged(.prompt_tail), .head = kernels.wasEngaged(.prompt_head), .lp = lp };
+    return .{ .rows = Rows.rows, .n = Rows.n, .folded = kernels.wasEngaged(.accel_prompt_tail), .lp = lp };
 }
 
-// Bar: with PROMPT_TAIL unset (the default) or 0, a cold 60-token prompt runs the engine's chunk and its 31-row tail
-// span as two forwards, engages neither prompt_tail nor prompt_head, and its first logprobs are byte for byte those of
-// the same prompt with the head forced to main's `Run.finish`; on NAX with PROMPT_TAIL=1 it is one forward that engages
-// prompt_tail and prompt_head (control).
-test "inkling2 served: by default a prompt's tail is main's span of its own; PROMPT_TAIL=1 folds it" {
+// Bar: with no accelerator asking for the prompt-tail schedule, a cold 60-token prompt runs the engine's chunk and its
+// 31-row tail span as two forwards, engages no schedule, and its first logprobs are byte for byte those of the same
+// prompt with the head forced to main's `Run.finish`; on NAX with an accelerator that asks, it is one forward that
+// engages the schedule (control).
+test "inkling2 served: by default a prompt's tail is main's span of its own; an accelerator's schedule folds it" {
     var ids: [60]u32 = undefined;
     for (&ids, 0..) |*x, i| x.* = @intCast((i * 7 + 3) % 60);
     const nax = @import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable();
-    const main = try coldUnder(null, &ids, true);
-    for ([_]?[*:0]const u8{ null, "0" }) |v| {
-        const d = try coldUnder(v, &ids, false);
-        try testing.expectEqualSlices(u32, &.{ 29, 31 }, d.rows[0..d.n]);
-        try testing.expect(!d.cut and !d.head);
-        try testing.expectEqualSlices(u8, std.mem.asBytes(&main.lp), std.mem.asBytes(&d.lp));
-    }
+    const main = try coldUnder(false, &ids, true);
+    const d = try coldUnder(false, &ids, false);
+    try testing.expectEqualSlices(u32, &.{ 29, 31 }, d.rows[0..d.n]);
+    try testing.expect(!d.folded);
+    try testing.expectEqualSlices(u8, std.mem.asBytes(&main.lp), std.mem.asBytes(&d.lp));
     // A prompt's tail in its last chunk serves on NAX only.
     if (!nax) return;
-    const on = try coldUnder("1", &ids, false);
-    std.debug.print("[inkling2 served] PROMPT_TAIL default: forwards {any}; =1: forwards {any}, prompt_tail {}, prompt_head {}\n", .{ main.rows[0..main.n], on.rows[0..on.n], on.cut, on.head });
+    const on = try coldUnder(true, &ids, false);
+    std.debug.print("[inkling2 served] default: forwards {any}; the accelerator's schedule: forwards {any}, engaged {}\n", .{ main.rows[0..main.n], on.rows[0..on.n], on.folded });
     try testing.expectEqualSlices(u32, &.{ids.len}, on.rows[0..on.n]);
-    try testing.expect(on.cut and on.head);
+    try testing.expect(on.folded);
 }
 
 // Bar: the engine config of a pack whose config.json names no `image_token_id` carries the plugin's image placeholder.
@@ -302,7 +300,7 @@ test "inkling2 pack: a prompt restored from the prefix cache decodes from logits
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     // A prompt's tail in its last chunk serves on NAX only.
     if (!@import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable()) return error.SkipZigTest;
-    const tail_on = env.override(.MLX_SERVE_INKLING2_PROMPT_TAIL, "1");
+    const tail_on = test_accel.use(true);
     defer tail_on.restore();
     const a = testing.allocator;
     var cfg = try model.parseConfig(testing.io, a, std.mem.span(dir));
@@ -318,7 +316,7 @@ test "inkling2 pack: a prompt restored from the prefix cache decodes from logits
         const today = blk: {
             const saved = kernels.test_main;
             defer kernels.test_main = saved;
-            kernels.test_main.set(.prompt_head, true);
+            kernels.test_main.set(.accel_prompt_tail, true);
             xfm.config.plugin.?.parsed.caps.folds_prompt_tail = false;
             defer xfm.config.plugin.?.parsed.caps.folds_prompt_tail = true;
             break :blk try cold(&xfm, ids[0..n], null);
