@@ -191,7 +191,7 @@ pub fn qsaNaxEligibleFrom(
     if (!qsaNaxOsSupported(os_ver)) return false;
     if (q_dtype != .bfloat16 or k_dtype != .bfloat16 or v_dtype != .bfloat16) return false;
     if (hd != 256) return false;
-    if (gqa != 12) return false;
+    if (gqa != 12 and gqa != 8) return false;
     if (q_len < 16) return false;
     return true;
 }
@@ -258,7 +258,7 @@ fn qsaGatherProbeDispatch(
     const qs = mlx.getShape(q);
     const ks = mlx.getShape(k);
     const gqa: c_int = @divTrunc(qs[1], ks[1]);
-    const nsg: c_int = @divTrunc(gqa + 7, 8);
+    const nsg: c_int = if (nax) 2 else @divTrunc(gqa + 7, 8);
     const bk: c_int = if (nax) 32 else qsaGatherBk();
     const one = [_]c_int{1};
     const scl_data = [_]f32{scale};
@@ -274,6 +274,7 @@ fn qsaGatherProbeDispatch(
     if (mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NSG", nsg) != 0) return null;
     if (mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BK", bk) != 0) return null;
     if (mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RATIO", ratio) != 0) return null;
+    if (nax and mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GQA", gqa) != 0) return null;
     const inputs_arr = [_]mlx.mlx_array{ q, k, v, scl, blocks };
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
@@ -420,7 +421,7 @@ pub fn gatherQsa256(
         qst[1] % 8 == 0 and qst[2] % 8 == 0 and
         kst[1] % 8 == 0 and kst[2] % 8 == 0 and
         vst[1] % 8 == 0 and vst[2] % 8 == 0;
-    var use_nax = nax_aligned and ratio == 4 and qs[0] == 1 and qs[1] == 24 and ks[1] == 2 and bs[2] == 512 and
+    var use_nax = nax_aligned and ratio == 4 and qs[0] == 1 and (qs[1] == 24 or qs[1] == 16) and ks[1] == 2 and bs[2] == 512 and
         qsaNaxEnabled() and qsaNaxEligible(
         mlx.mlx_array_dtype(q),
         mlx.mlx_array_dtype(k),
@@ -444,7 +445,7 @@ pub fn gatherQsa256(
     const scl_data = [_]f32{scale};
     const scl = mlx.mlx_array_new_data(&scl_data, &one, 1, .float32);
     defer _ = mlx.mlx_array_free(scl);
-    const nsg: c_int = @divTrunc(gqa + 7, 8);
+    const nsg: c_int = if (use_nax) 2 else @divTrunc(gqa + 7, 8);
     const bk: c_int = if (use_nax) 32 else qsaGatherBk();
     const key = QsaGatherCfgKey{
         .q_shape = ShapeKey.from(qs),
@@ -466,6 +467,7 @@ pub fn gatherQsa256(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NSG", nsg));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BK", bk));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RATIO", ratio));
+        if (use_nax) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GQA", gqa));
         qsa_gather_cfgs.put(key, .{config});
         break :blk .{config};
     };
@@ -882,7 +884,7 @@ test "qsaNaxEligible: kernel predicate names gqa 12, hd 256, q_len>=16, bf16, NA
     try std.testing.expect(!qsaNaxEligibleFrom(true, "26.3", dt_bf16, dt_f32, dt_bf16, 256, 12, 16));
     try std.testing.expect(!qsaNaxEligibleFrom(true, "26.3", dt_bf16, dt_bf16, dt_f32, 256, 12, 16));
     try std.testing.expect(!qsaNaxEligibleFrom(true, "26.3", dt_bf16, dt_bf16, dt_bf16, 128, 12, 16));
-    try std.testing.expect(!qsaNaxEligibleFrom(true, "26.3", dt_bf16, dt_bf16, dt_bf16, 256, 8, 16));
+    try std.testing.expect(qsaNaxEligibleFrom(true, "26.3", dt_bf16, dt_bf16, dt_bf16, 256, 8, 16));
     try std.testing.expect(!qsaNaxEligibleFrom(true, "26.3", dt_bf16, dt_bf16, dt_bf16, 256, 16, 16));
     try std.testing.expect(!qsaNaxEligibleFrom(true, "26.3", dt_bf16, dt_bf16, dt_bf16, 256, 12, 15));
     try std.testing.expect(!qsaNaxEligibleFrom(true, "26.3", dt_bf16, dt_bf16, dt_bf16, 256, 12, 1));
@@ -905,10 +907,7 @@ test "gatherQsa256 NAX: precise sparse attention and stock fallback" {
     const qL: c_int = 40;
     const kL: c_int = 101;
     const kb: c_int = 512;
-    const q_shape = [_]c_int{ 1, 24, qL, 256 };
     const kv_shape = [_]c_int{ 1, 2, kL, 256 };
-    const q = try attn256RandBf16(rnd, &q_shape, s);
-    defer _ = mlx.mlx_array_free(q);
     const k = try attn256RandBf16(rnd, &kv_shape, s);
     defer _ = mlx.mlx_array_free(k);
     const v = try attn256RandBf16(rnd, &kv_shape, s);
@@ -917,18 +916,25 @@ test "gatherQsa256 NAX: precise sparse attention and stock fallback" {
     defer fx.deinit();
     const scale: f32 = 1.0 / 16.0;
 
-    const ref = try attn256Reference(q, k, v, scale, "array", fx.mask, s);
-    defer _ = mlx.mlx_array_free(ref);
-    for ([_]bool{ false, true }) |enabled| {
-        qsa_nax_override = enabled;
-        const out = (try gatherQsa256(s, q, k, v, scale, fx.blocks, 4)) orelse return error.GatherDeclined;
-        defer _ = mlx.mlx_array_free(out);
-        try std.testing.expect(try attn256MaxDiff(out, ref, s) < 0.005);
+    for ([_]c_int{ 24, 16 }) |q_heads| {
+        const q_shape = [_]c_int{ 1, q_heads, qL, 256 };
+        const q = try attn256RandBf16(rnd, &q_shape, s);
+        defer _ = mlx.mlx_array_free(q);
+        const ref = try attn256Reference(q, k, v, scale, "array", fx.mask, s);
+        defer _ = mlx.mlx_array_free(ref);
+        for ([_]bool{ false, true }) |enabled| {
+            qsa_nax_override = enabled;
+            const out = (try gatherQsa256(s, q, k, v, scale, fx.blocks, 4)) orelse return error.GatherDeclined;
+            defer _ = mlx.mlx_array_free(out);
+            try std.testing.expect(try attn256MaxDiff(out, ref, s) < 0.005);
+        }
+        try std.testing.expect(qsa_gather_used_nax);
     }
-    try std.testing.expect(qsa_gather_used_nax);
+    const q24 = try attn256RandBf16(rnd, &[_]c_int{ 1, 24, qL, 256 }, s);
+    defer _ = mlx.mlx_array_free(q24);
     var smaller = try QsaBlockFixture.build(rnd, qL, kL, 6, 4);
     defer smaller.deinit();
-    const fallback = (try gatherQsa256(s, q, k, v, scale, smaller.blocks, 4)) orelse return error.GatherDeclined;
+    const fallback = (try gatherQsa256(s, q24, k, v, scale, smaller.blocks, 4)) orelse return error.GatherDeclined;
     defer _ = mlx.mlx_array_free(fallback);
     try std.testing.expect(!qsa_gather_used_nax);
 }

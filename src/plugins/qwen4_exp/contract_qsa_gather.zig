@@ -135,6 +135,7 @@ const Gather = struct {
         g.int("NSG", NSG);
         g.int("BK", @as(c_int, BK));
         g.int("RATIO", RATIO);
+        if (self.nax) g.int("GQA", GQA);
         return g;
     }
 
