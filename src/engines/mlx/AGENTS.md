@@ -209,6 +209,8 @@ Kernels + numerics:
 - **A kernel change is checked beyond its speed** (root AGENTS.md lists the loads it is timed at): with speculation off and
   each drafter the model serves (MTP head, DFlash, DSpark); a parity proof against the old path (greedy text drifts at near
   ties, so a text diff is not one); the admission bill and peak (the 8 GB iPhone target); CUDA still builds (Metal-only falls back).
+- **No threadgroup spins on another threadgroup's writes inside one launch**: a ticketed one-launch hc read was bit-equal
+  and safe by argument, yet hung a 7-core M1 GPU for good. Split the phases into two launches.
 - **A Metal tensor over a whole matrix indexes in `int`**: past 2^31 elements its stores wrap into other memory (w8a8's
   GEMM washed out frames of H3's long clips, differently every run). Base each tile's tensor at its own rows with a
   64-bit offset. Guard: `w8a8 GEMM stores an output past 2^31 elements where it belongs`.
