@@ -1098,7 +1098,8 @@ fn sameValues(g: *ops.Graph, x: Array, y: Array) !bool {
 fn expectDspark(comptime P: type, machine: std.Io, files: []const sdk.fixture.File, sampling: SamplingParams, min_accepted: u64, tape: []const u8) !void {
     if (mlx.virtualGpu()) return error.SkipZigTest;
     const a = testing.allocator;
-    const io = machine;
+    const clock = test_clock.Frozen.init(machine);
+    const io = clock.io();
     const ds = env.override(.MLX_SERVE_DSV4_DSPARK, "1");
     defer ds.restore();
     const p = try Served.open(&P.table, files, tape);
@@ -1111,8 +1112,6 @@ fn expectDspark(comptime P: type, machine: std.Io, files: []const sdk.fixture.Fi
     var g = ops.Graph.init(testing.allocator, mlx.gpuStream());
     defer g.deinit();
     try testing.expectEqual(@as(usize, 2), p.xfm.dsparkStages());
-    // ... and were sized on the plain-step prior: a step this machine times would move the rows with its clock.
-    p.xfm.dspark_plain = .{};
     var tok: Tokenizer = undefined;
     const prompt = [_]u32{ 3, 17, 42, 9, 7, 25, 1, 60, 11, 2, 30, 31 };
     var gen = try Generator.initWithOptions(io, a, &p.xfm, &tok, &prompt, 48, sampling, &.{}, .{
@@ -1284,7 +1283,8 @@ test "deepseek_v41 served: a batched verify gives each state its solo verify's r
 fn groupRounds(machine: std.Io, files: []const sdk.fixture.File, prompts: []const []const u32, out: [][24]u32) !u64 {
     const dspark_group = @import("../../engines/mlx/spec/dspark_group.zig");
     const a = testing.allocator;
-    const io = machine;
+    const clock = test_clock.Frozen.init(machine);
+    const io = clock.io();
     var tok: Tokenizer = undefined;
     const p = try Served.open(&@import("../deepseek_v41/plugin.zig").table, files, "");
     defer p.close();

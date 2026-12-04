@@ -50,7 +50,7 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
     // The forward records its attention and MoE arms on qwen4_exp's trunk.
     const plain_trunk = xfm_ptr.qwen4Trunk();
     const observe_plain = Planner.enabled() and plain_trunk != null and N <= Planner.MAX_ROWS;
-    var price_watch = io_util.Stopwatch.init(active[0].io);
+    var price_watch = io_util.Stopwatch.init(if (active[0].legacy_gen) |*g| g.timer.io else active[0].io);
     var price_key: group_cost_mod.GroupShape = .{};
     var price_clean = observe_plain;
     if (observe_plain) {

@@ -341,6 +341,13 @@ extension horizon forever. Fix: an extension dry-spell gate fed by realized exte
 reachable while the base pays. Refit costs only on saturated sweeps whose realized `m_avg` equals the depth; thermal
 soak lies (same-session ratios only).
 
+### A DSpark tape left the recording when the GPU was busy
+Defect: the V4.1 DSpark tape test failed once in the deepseek_v41 filter (round 2 `[5, 0, 5, 15]` for `[5, 0, 7, 14]`).
+Cause: the drafting backoff learns from each round's wall time; a round slowed by the parallel test steps owed a plain
+round. Pinning the learned plain cost did not help: the clock fed it. Fix: tape tests decode on `clock.Frozen`
+(`sdk/testing/clock.zig`), and spec decisions time rounds on the generator's `timer.io` only. Guard: the slow-machine
+DSpark test; lint pins on `spec/`.
+
 ## Allocator, dtypes, kernel arguments
 
 ### A kernel's dtype comes from its inputs (GDN blocked prefill on an f16 pack)

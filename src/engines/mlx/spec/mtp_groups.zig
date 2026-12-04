@@ -501,7 +501,7 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !void {
     defer for (group) |slot| {
         if (slot.legacy_gen) |*gen| gen.mtp_batch_head = false;
     };
-    var tick_sw = io_util.Stopwatch.init(group[0].io);
+    var tick_sw = io_util.Stopwatch.init(group[0].legacy_gen.?.timer.io);
     var gens: [MAX_BATCH_GROUP]*generate_mod.Generator = undefined;
     var chains: [MAX_BATCH_GROUP]generate_mod.Generator.MtpPreDraft = undefined;
     var opens: [MAX_BATCH_GROUP]generate_mod.Generator.MtpRoundOpen = undefined;
@@ -565,7 +565,7 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !void {
         n_chain = i + 1;
     }
 
-    const chain_lap = generate_mod.Generator.SubLap.start(generate_mod.Generator.mtpTraceOn(), live[0].io);
+    const chain_lap = generate_mod.Generator.SubLap.start(generate_mod.Generator.mtpTraceOn(), gens[0].timer.io);
     generate_mod.Generator.mtpChainBuildBatched(gens[0..n], chains[0..n], 0, depth) catch |e| {
         for (live[0..n]) |slot| slot.markError(@errorName(e));
         return;
@@ -801,7 +801,7 @@ fn runBatchedMtpTickInner(sch: *Scheduler, group: []*Slot) !void {
             chains[i] = o.chain;
             depth = @max(depth, o.chain.m);
         }
-        const chain_lap = Generator.SubLap.start(Generator.mtpTraceOn(), open_slots[0].io);
+        const chain_lap = Generator.SubLap.start(Generator.mtpTraceOn(), gens[0].timer.io);
         const built = Generator.mtpChainBuildBatched(gens[0..open_n], chains[0..open_n], 0, depth);
         for (opens[0..open_n], chains[0..open_n]) |*o, c| o.chain = c;
         const dispatched = if (built) |_| Generator.mtpChainDispatchBatched(chains[0..open_n]) else |e| e;
