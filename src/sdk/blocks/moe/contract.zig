@@ -1966,9 +1966,10 @@ const Route = struct {
         var g: metal.Geometry = undefined;
         switch (self.kind) {
             .pack => {
-                if (shape.k != 10 or n < 20 or n > 320) return null;
+                if ((shape.k != 10 and shape.k != 8) or n < shape.k * 2 or n > 320) return null;
                 g = .{ .grid = .{ 128, 1, 1 }, .tg = .{ 128, 1, 1 } };
                 for (0..3) |_| g.out(&.{ni}, .uint32);
+                g.int("TOPK", shape.k);
                 return g;
             },
             .hist, .scatter => g = .{ .grid = .{ @intCast(blocks(shape) * BLOCK), 1, 1 }, .tg = .{ 256, 1, 1 } },

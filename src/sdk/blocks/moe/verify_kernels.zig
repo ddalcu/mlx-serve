@@ -158,7 +158,7 @@ fn expertReduceApply(s: mlx.mlx_stream, down: mlx.mlx_array, inverse: mlx.mlx_ar
 // Preserve input order on ties so routing and the inverse permutation stay stable.
 pub const VERIFY_ROUTE_PACK_SOURCE = kernelSource("kernels/moe/verify_route_pack.metal");
 var verify_route_pack_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var verify_route_pack_configs = QsaCfgCache(c_int, 1){};
+var verify_route_pack_configs = QsaCfgCache([2]c_int, 1){};
 const VerifyRoutePack = struct {
     inverse: mlx.mlx_array = .{},
     sorted: mlx.mlx_array = .{},
@@ -171,9 +171,9 @@ const VerifyRoutePack = struct {
 };
 
 pub fn verifyRoutePack(s: mlx.mlx_stream, ids: mlx.mlx_array, top_k: c_int) !?VerifyRoutePack {
-    if (!mlx.streamIsGpu(s) or !verifySharedHardware() or top_k != 10 or ids.ctx == null or mlx.mlx_array_dtype(ids) != .uint32) return null;
+    if (!mlx.streamIsGpu(s) or !verifySharedHardware() or (top_k != 10 and top_k != 8) or ids.ctx == null or mlx.mlx_array_dtype(ids) != .uint32) return null;
     const shape = mlx.getShape(ids);
-    if (shape.len != 1 or shape[0] < 20 or shape[0] > 320 or @mod(shape[0], 10) != 0) return null;
+    if (shape.len != 1 or shape[0] < top_k * 2 or shape[0] > 320 or @mod(shape[0], top_k) != 0) return null;
     const kernel = blk: {
         if (verify_route_pack_kernel) |kernel| break :blk kernel;
         const ins = [_][*:0]const u8{"ids"};
@@ -187,14 +187,16 @@ pub fn verifyRoutePack(s: mlx.mlx_stream, ids: mlx.mlx_array, top_k: c_int) !?Ve
         verify_route_pack_kernel = kernel;
         break :blk kernel;
     };
+    const key = [2]c_int{ shape[0], top_k };
     const config = blk: {
-        if (verify_route_pack_configs.get(shape[0])) |hit| break :blk hit[0];
+        if (verify_route_pack_configs.get(key)) |hit| break :blk hit[0];
         const config = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
         for (0..3) |_| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, shape.ptr, 1, .uint32));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 128, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 128, 1, 1));
-        verify_route_pack_configs.put(shape[0], .{config});
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "TOPK", top_k));
+        verify_route_pack_configs.put(key, .{config});
         break :blk config;
     };
     const iv = mlx.mlx_vector_array_new_data(&.{ids}, 1);

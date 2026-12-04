@@ -298,7 +298,7 @@ test "verify route packing preserves stable order and row indices" {
             const cpu = mlx.mlx_default_cpu_stream_new();
             defer _ = mlx.mlx_stream_free(cpu);
             try testing.expect((try verifyRoutePack(cpu, input, 10)) == null);
-            try testing.expect((try verifyRoutePack(s, input, 8)) == null);
+            try testing.expect((try verifyRoutePack(s, input, 6)) == null);
             try testing.expect((try verifyRoutePack(s, .{}, 10)) == null);
             var got = (try verifyRoutePack(s, input, 10)) orelse return error.RoutePackDeclined;
             defer got.deinit();
@@ -318,6 +318,28 @@ test "verify route packing preserves stable order and row indices" {
             try testing.expect(try qsaArraysAllEqual(got.sorted, sorted, s));
             try testing.expect(try qsaArraysAllEqual(got.lhs, lhs, s));
         }
+        // top_k = 8 (Qwen4-35B-A3B)
+        const count8 = @divExact(count, 10) * 8;
+        for (ids[0..@intCast(count8)], 0..) |*id, i| id.* = @intCast((i * 37 + 11) % 17);
+        const input8 = mlx.mlx_array_new_data(&ids, &.{count8}, 1, .uint32);
+        defer _ = mlx.mlx_array_free(input8);
+        var got8 = (try verifyRoutePack(s, input8, 8)) orelse return error.RoutePackDeclined;
+        defer got8.deinit();
+        var order8 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(order8);
+        var inverse8 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(inverse8);
+        var sorted8 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sorted8);
+        var lhs8 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(lhs8);
+        try mlx.check(mlx.mlx_argsort_axis(&order8, input8, 0, s));
+        try mlx.check(mlx.mlx_argsort_axis(&inverse8, order8, 0, s));
+        try mlx.check(mlx.mlx_take_axis(&sorted8, input8, order8, 0, s));
+        try mlx.check(mlx.mlx_floor_divide(&lhs8, order8, cachedScalarInt(8), s));
+        try testing.expect(try qsaArraysAllEqual(got8.inverse, inverse8, s));
+        try testing.expect(try qsaArraysAllEqual(got8.sorted, sorted8, s));
+        try testing.expect(try qsaArraysAllEqual(got8.lhs, lhs8, s));
     }
 }
 

@@ -12,5 +12,5 @@ for (uint i = lane; i < n; i += 128) {
   }
   inverse[i] = rank;
   sorted[rank] = key;
-  lhs[rank] = i / 10;
+  lhs[rank] = i / TOPK;
 }
