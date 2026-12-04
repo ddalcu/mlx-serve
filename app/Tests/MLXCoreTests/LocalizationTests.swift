@@ -827,7 +827,7 @@ final class LocalizationTests: XCTestCase {
         assertResolves(ContextSizeDisplay.formatTokens(0), "context auto label", keys: keys)
         assertResolves("Update failed: %@", "update failed", keys: keys)
         assertResolves("Releases are published at github.com/%@/releases.", "releases url note", keys: keys)
-        for copy in ["orientation.landscape", "the source image", "source size",
+        for copy in ["orientation.landscape", "Matching %@", "the source image", "source size",
                      "largest", "large", "medium", "small", "smallest"] {
             assertResolves(copy, "resolution menu copy", keys: keys)
         }
