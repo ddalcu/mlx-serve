@@ -328,7 +328,7 @@ fn oprojSpec(comptime what: []const u8, step: usize, sums: spec.Sums) spec.Spec 
     };
 }
 
-const state_launch = metal.Launch{ .name = "msv_inkling2_state", .inputs = &.{ "ST", "KP", "VP", "OP", "XM" }, .outputs = &.{"NST"}, .source = source("plugins/inkling2/kernels/state.metal"), .tg_bytes = 0, .m1 = 1024, .m2 = 1024 };
+const state_launch = metal.Launch{ .name = "msv_inkling2_state", .inputs = &.{ "ST", "KP", "VP", "OP", "XM" }, .outputs = &.{"NST"}, .source = source("plugins/inkling2/kernels/state.metal"), .tg_bytes = 0, .m1 = 1024, .m2 = 1024, .contiguous = false };
 
 /// The conv kernel's taps: the state holds one row fewer.
 const KT = 4;
@@ -624,7 +624,7 @@ const Act = struct {
     }
 };
 
-const sum_launch = metal.Launch{ .name = "msv_inkling2_sum", .inputs = &.{ "DN", "IDX", "INV", "SC", "WTS", "RES", "ST", "MW", "PR", "PARENT" }, .outputs = &.{ "HOUT", "XM" }, .source = source("plugins/inkling2/kernels/sum.metal"), .tg_bytes = 0, .m1 = 928, .m2 = 928 };
+const sum_launch = metal.Launch{ .name = "msv_inkling2_sum", .inputs = &.{ "DN", "IDX", "INV", "SC", "WTS", "RES", "ST", "MW", "PR", "PARENT", "KP", "VP", "OP" }, .outputs = &.{ "HOUT", "XM", "NST" }, .source = source("plugins/inkling2/kernels/sum.metal"), .contiguous = false, .tg_bytes = 0, .m1 = 928, .m2 = 928 };
 
 /// The model's picks a row, and the kv width a conv state carries before its two stream-wide halves.
 const PICKS = 8;
@@ -647,7 +647,7 @@ const Sum = struct {
     st: []f64 = &.{},
     mw: []f64 = &.{},
     pr: f64 = 0,
-    args: [10]mlx.mlx_array = undefined,
+    args: [13]mlx.mlx_array = undefined,
 
     fn init(a: std.mem.Allocator) Sum {
         return .{ .rig = metal.Rig.init(a), .arena = .init(a) };
@@ -673,6 +673,8 @@ const Sum = struct {
         var g = metal.Geometry{ .grid = .{ @intCast(if (vec4) shape.rows * (shape.k / 4) else shape.rows * shape.k), 1, 1 }, .tg = .{ 64, 1, 1 } };
         g.out(out, .bfloat16);
         g.out(out, .bfloat16);
+        g.out(&.{1}, .float32);
+        g.unread = 0b100;
         g.dtype("T", .bfloat16);
         g.dtype("WT", .bfloat16);
         g.int("K", @as(c_int, PICKS));
@@ -680,6 +682,8 @@ const Sum = struct {
         g.int("SCALED", @as(c_int, @intFromBool(scaled(shape))));
         g.int("TREE", @as(c_int, 0));
         g.int("VEC4", @as(c_int, @intFromBool(vec4)));
+        g.int("STRIP", @as(c_int, 0));
+        g.int("STATE", @as(c_int, 0));
         return g;
     }
 
@@ -735,8 +739,9 @@ const Sum = struct {
         self.rig.reset();
         const rows: c_int = @intCast(shape.rows);
         const dd: c_int = @intCast(d);
+        const dn_in = try self.rig.input(.bfloat16, &.{ @intCast(n), 1, dd }, self.dn);
         self.args = .{
-            try self.rig.input(.bfloat16, &.{ @intCast(n), 1, dd }, self.dn),
+            dn_in,
             try self.rig.input(.uint32, &.{@intCast(n)}, self.idx),
             try self.rig.input(.uint32, &.{@intCast(n)}, self.inv),
             try self.rig.input(.float32, &.{EXPERTS}, self.sc),
@@ -746,6 +751,9 @@ const Sum = struct {
             try self.rig.input(.bfloat16, &.{ dd, KT, 1 }, self.mw),
             try self.rig.input(.float32, &.{1}, &.{self.pr}),
             try self.rig.input(.int32, &.{1}, &.{0}),
+            dn_in,
+            dn_in,
+            dn_in,
         };
         return true;
     }
@@ -1603,7 +1611,7 @@ const DflashAttn = struct {
 };
 
 const NAX_DREL = 16;
-const nax_launch = metal.Launch{ .name = "msv_inkling2_relattn_nax", .inputs = &.{ "q", "k", "v", "rel", "rproj", "sinks", "sizes", "scale" }, .outputs = &.{"out"}, .source = source("plugins/inkling2/kernels/relattn_nax.metal"), .header = source("kernels/common/mpp_tensor_ops.metal"), .contiguous = false, .tg_bytes = 0, .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 17 };
+const nax_launch = metal.Launch{ .name = "msv_inkling2_relattn_nax", .inputs = &.{ "q", "k", "v", "rel", "rproj", "sinks", "GATE", "sizes", "params" }, .outputs = &.{"out"}, .source = source("plugins/inkling2/kernels/relattn_nax.metal"), .header = source("kernels/common/mpp_tensor_ops.metal"), .contiguous = false, .tg_bytes = 0, .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 17 };
 const NAX_ROWS = 16;
 const NAX_BK = 32;
 
@@ -1625,7 +1633,7 @@ const RelNax = struct {
     rproj: []f64 = &.{},
     sinks: []f64 = &.{},
     scale: f64 = @as(f32, 1.0 / @sqrt(@as(f32, SD))),
-    args: [8]mlx.mlx_array = undefined,
+    args: [9]mlx.mlx_array = undefined,
     msg: [256]u8 = undefined,
 
     const Self = @This();
@@ -1645,12 +1653,15 @@ const RelNax = struct {
         var g = metal.Geometry{ .grid = .{ @intCast((shape.rows + 63) / 64 * 128), hq, 1 }, .tg = .{ 128, 1, 1 } };
         g.out(&.{ 1, @intCast(shape.rows), hq, @as(c_int, SD) }, self.dt);
         g.dtype("T", self.dt);
+        g.dtype("ST", .float32);
         g.int("D", @as(c_int, SD));
         g.int("HQ", hq);
         g.int("HKV", @as(c_int, @intCast(shape.n)));
         g.int("R", @as(c_int, R));
         g.int("DREL", @as(c_int, NAX_DREL));
         g.int("WINDOW", @as(c_int, @intCast(self.window)));
+        g.int("GATED", @as(c_int, 0));
+        g.int("GLOBAL", @as(c_int, 0));
         return g;
     }
 
@@ -1679,6 +1690,8 @@ const RelNax = struct {
                 return @intCast(x);
             }
         }.f;
+        const params = try self.rig.input(.float32, &.{2}, &.{ self.scale, 0.0 });
+        const dummy_gate = try self.rig.input(.float32, &.{16}, &@as([16]f64, @splat(0)));
         self.args = .{
             try self.rig.input(self.dt, &.{ 1, ci(hq), ci(shape.rows), SD }, self.q),
             try self.rig.input(self.dt, &.{ 1, ci(shape.n), ci(shape.k), SD }, self.k),
@@ -1686,8 +1699,9 @@ const RelNax = struct {
             try self.rig.input(self.dt, &.{ 1, ci(shape.rows), ci(hq), NAX_DREL }, self.rel),
             try self.rig.input(self.dt, &.{ R, NAX_DREL }, self.rproj),
             try self.rig.input(.float32, &.{ 1, ci(shape.rows), ci(hq) }, self.sinks),
-            try self.rig.input(.int32, &.{2}, &.{ @floatFromInt(shape.rows), @floatFromInt(shape.k) }),
-            try self.rig.scalar(@floatCast(self.scale)),
+            dummy_gate,
+            try self.rig.input(.int32, &.{4}, &.{ @floatFromInt(shape.rows), @floatFromInt(shape.k), 0, 0 }),
+            params,
         };
         return true;
     }
@@ -3880,7 +3894,7 @@ fn routerDepth(shape: Shape) usize {
     return shape.k;
 }
 
-const norm_launch = metal.Launch{ .name = "msv_inkling2_norm", .inputs = &.{ "Y", "NW0", "NW1", "NW2", "RT", "PR" }, .outputs = &.{ "X", "SCORES" }, .source = source("plugins/inkling2/kernels/norm.metal"), .tg_bytes = 4 * (768 / 32) * 3, .m1 = 1024, .m2 = 1024, .adapts = true };
+const norm_launch = metal.Launch{ .name = "msv_inkling2_norm", .inputs = &.{ "Y", "NW0", "NW1", "NW2", "RT", "PR", "A", "MS", "F", "G" }, .outputs = &.{ "X", "SCORES" }, .source = source("plugins/inkling2/kernels/norm.metal"), .tg_bytes = 4 * (768 / 32) * 3, .m1 = 1024, .m2 = 1024, .adapts = true };
 
 /// The model's norm epsilon, as the kernel reads it.
 const NORM_EPS: f32 = 1e-6;
@@ -3906,7 +3920,7 @@ fn Norm(comptime dt: mlx.mlx_dtype, comptime routed: bool) type {
         y: []f64 = &.{},
         nw: [3][]f64 = undefined,
         rt: []f64 = &.{},
-        args: [6]mlx.mlx_array = undefined,
+        args: [10]mlx.mlx_array = undefined,
 
         fn init(al: std.mem.Allocator) Self {
             return .{ .rig = metal.Rig.init(al), .arena = .init(al) };
@@ -3921,8 +3935,9 @@ fn Norm(comptime dt: mlx.mlx_dtype, comptime routed: bool) type {
             if (shape.rows == 0 or shape.n != J or shape.k == 0) return null;
             const tg = kernels.streamGroup(@intCast(shape.k)) orelse return null;
             const d: c_int = @intCast(shape.k);
+            const one_tg = shape.rows >= 64 and !routed and @divExact(d, tg) <= 4 and @import("../../mlx/device.zig").naxAvailable();
             const extra: c_int = if (routed) @divTrunc(@as(c_int, E) * 32 + tg - 1, tg) * tg else 0;
-            var geo = metal.Geometry{ .grid = .{ d + extra, @intCast(shape.rows), 1 }, .tg = .{ tg, 1, 1 } };
+            var geo = metal.Geometry{ .grid = .{ if (one_tg) tg else d + extra, @intCast(shape.rows), 1 }, .tg = .{ tg, 1, 1 } };
             geo.out(&.{ @intCast(J), @intCast(shape.rows), d }, dt);
             if (routed) geo.out(&.{ @intCast(shape.rows), @intCast(E) }, .float32) else {
                 geo.out(&.{1}, .float32);
@@ -3933,6 +3948,8 @@ fn Norm(comptime dt: mlx.mlx_dtype, comptime routed: bool) type {
             geo.int("D", d);
             geo.int("J", @as(c_int, J));
             geo.int("E", @as(c_int, E));
+            geo.int("ONE_TG", @as(c_int, @intFromBool(one_tg)));
+            geo.int("GATED", @as(c_int, 0));
             return geo;
         }
 
@@ -3968,6 +3985,10 @@ fn Norm(comptime dt: mlx.mlx_dtype, comptime routed: bool) type {
                 try self.rig.input(dt, &.{dd}, self.nw[2]),
                 if (routed) try self.rig.input(.float32, &.{ @intCast(E), dd }, self.rt) else y,
                 try self.rig.input(.float32, &.{1}, &.{@as(f64, NORM_EPS)}),
+                y,
+                y,
+                y,
+                y,
             };
             return true;
         }

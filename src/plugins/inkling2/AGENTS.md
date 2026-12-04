@@ -62,6 +62,8 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
 - **Non-NAX wide-tile sorted MoE prefill (`moeWide`, `tile_scan.metal` + `moe_wide.metal`)**: serves non-NAX Apple9+
   from `moe_wide_min_rows` (1536, covering 2048/4096 chunks) with fused soft-capped SwiGLU and direct `rmap` reads;
   below 1536 per-expert tiles underfill and stock sorted `gather_qmm` is faster.
+- **NAX prefill MoE (`moeNaxPrefill`, `sort_inv.metal` + `moe_nax_up.metal`)**: serves NAX past `packed_rows` with one
+  sort+invert, direct `rmap` + fused soft-capped SwiGLU `gate_up`, and shared `Tiles` into `down`.
 - **2 to 16 rows read the keys on the NAX tensor unit in one pass** (`relsplit_nax.metal`, `splitReadNax`; up to 4
   dense lanes a launch, or 2 affine-quantized 4/8-bit g32/64/128 lanes in place via `BITS > 0`, 30 buffers <= 31).
   Without NAX an open verify reads the same quantized triples in place through `relsplit_lanes.metal` (`BITS > 0`, 2
@@ -199,7 +201,7 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
   `relsplit_nax`, `relsplit_lanes`, `relcomb`, `relslots`, `markov_rnn`, `markov_fold`, `markov_pick`, `markov_fold_batch`,
   `markov_pick_batch`, `markov_pick_sample`, `oproj`, `router`, `norm`, `dflash_attn`.
 - Contract entries owed (GPU proofs in `proof_test.zig` cover each): `pre`, `prep`, `mid`, `ups`, `downs`, `relattn`,
-  `gate`'s prompt arm, `group`, `ups_grp`, `downs_grp`, `few_tail`, `topk_group`, `tile_scan`, `moe_wide`,
+  `gate`'s prompt arm, `group`, `ups_grp`, `downs_grp`, `few_tail`, `topk_group`, `tile_scan`, `moe_wide`, `sort_inv`, `moe_nax_up`,
   `markov_fold_q8`, `markov_pick_rnn`,
   `accept_tree`, `sample_tree_draw`/`_mass`/`_search`, `dflash_conv`/`_edges`/`_top16_shard`/`_top16_merge`/`_tree`.
 - Not verified: an image against mlx-lm's tower, the drafter's tokens against oMLX's.

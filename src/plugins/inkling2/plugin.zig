@@ -309,7 +309,7 @@ pub const Model = struct {
                     loop_stack = blocks;
                     loop_blocks = n_blocks;
                 } else {
-                    bank = try g.sliceAxis(blocks.?, 2, loop_blocks + 1, n_blocks);
+                    bank = try g.contiguous(try g.sliceAxis(blocks.?, 2, loop_blocks + 1, n_blocks));
                     bank_partial = try layers.passOutput(g, &w.body, h);
                     if (h.ctx != loop_in.ctx) g.drop(h);
                     h = loop_in;
@@ -1632,7 +1632,7 @@ const At = struct {
         defer _ = mlx.mlx_array_free(raw);
         var g = ops.Graph.init(gpa, a.r.s);
         defer g.deinit();
-        return a.keep(&g, try g.transpose(raw, axes));
+        return a.keep(&g, try g.contiguous(try g.transpose(raw, axes)));
     }
 
     /// A depthwise conv kernel `[C, K, 1]`; the release stores `[C, 1, K]`, oQ `[C, K]`.
@@ -2240,7 +2240,7 @@ fn loadLayer(at: At, c: *const config.Config, i: u32) !layers.Layer {
     defer g.deinit();
     const extent = ops.shape(rel_proj)[1];
     const rel_proj_t = try at.keep(&g, try g.contiguous(try g.transpose(rel_proj, &.{ 1, 0 })));
-    const rel_proj_rev = try at.keep(&g, try g.take(try g.astype(rel_proj, .float32), try g.arange(@floatFromInt(extent - 1), -1, -1, .int32), 1));
+    const rel_proj_rev = try at.keep(&g, try g.contiguous(try g.take(try g.astype(rel_proj, .float32), try g.arange(@floatFromInt(extent - 1), -1, -1, .int32), 1)));
     var L: layers.Layer = .{
         .global = global,
         .boundary = i % c.block_every == 0,
