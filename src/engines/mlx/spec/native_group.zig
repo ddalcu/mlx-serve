@@ -29,7 +29,8 @@ pub fn slotGroupable(slot: *const Slot) bool {
     return plugin_driver.nativeGroups(slot.model.transformer orelse return false);
 }
 
-/// The decode tick's grouped slots: one group round per model, `MAX_SLOTS` slots at a time; a slot alone ticks solo.
+/// The decode tick's grouped slots: one group round per model, at most its drafter's `group_width` slots at a time; a
+/// slot alone ticks solo.
 pub fn runNativeGroups(sch: *Scheduler, slots: []*Slot) !void {
     std.sort.pdq(*Slot, slots, {}, struct {
         fn lt(_: void, a: *Slot, b: *Slot) bool {
@@ -40,9 +41,10 @@ pub fn runNativeGroups(sch: *Scheduler, slots: []*Slot) !void {
     while (start < slots.len) {
         var end = start + 1;
         while (end < slots.len and slots[end].model == slots[start].model) end += 1;
+        const width: usize = if (slots[start].model.transformer) |t| plugin_driver.nativeGroupWidth(t) else MAX_SLOTS;
         var g0 = start;
         while (g0 < end) {
-            const sub = slots[g0..@min(end, g0 + MAX_SLOTS)];
+            const sub = slots[g0..@min(end, g0 + @max(width, 1))];
             if (sub.len == 1) try runSingleDecodeTick(sch, sub[0]) else try runGroupTick(sch, sub);
             g0 += sub.len;
         }

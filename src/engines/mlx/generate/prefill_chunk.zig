@@ -1279,6 +1279,7 @@ test "reservedPrefillTokens: a reserving model reserves its whole request to the
         }
     };
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &Probe.reserving;
     var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true } } };
     var ling = model_mod.ModelConfig{ .model_type = "bailing_hybrid", .plugin = &binding, .ctx_override = 49_975, .max_position_embeddings = 262_144 };

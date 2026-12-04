@@ -17,7 +17,9 @@ pub const examples = [_][]const u8{ "_example", "_example_media", "_example_quan
 /// quant table the host names (`host/plugins/kit_test.zig`).
 const check_plugins = [_]struct { folder: []const u8, name: []const u8 }{.{ .folder = "outside_probe", .name = "_outside_probe" }};
 
-pub fn add(b: *std.Build, version: []const u8, test_runs: []const *std.Build.Step.Run) void {
+/// `optimize`: the unit tests'; the kit-built dylibs they load are built in its safety mode (a `Shared` cell's layout
+/// follows it, `sdk/util/shared.zig`), and the outside probe once more in the other, which the tests see refused.
+pub fn add(b: *std.Build, version: []const u8, optimize: std.builtin.OptimizeMode, test_runs: []const *std.Build.Step.Run) void {
     const name = b.fmt("mlx-serve-plugin-kit-{s}", .{version});
     const gen = b.addRunArtifact(b.addExecutable(.{ .name = "kit_header", .root_module = b.createModule(.{
         .root_source_file = b.path("src/kit_header.zig"),
@@ -40,19 +42,23 @@ pub fn add(b: *std.Build, version: []const u8, test_runs: []const *std.Build.Ste
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = root_buf[0 .. b.root.root_dir.handle.realPath(b.graph.io, &root_buf) catch |e| std.process.fatal("kit: build root: {t}", .{e})];
     const out = b.fmt("{s}/.zig-cache/kit-plugins", .{root});
-    var built: [examples.len + check_plugins.len]struct { file: []const u8, name: []const u8 } = undefined;
-    for (examples, built[0..examples.len]) |ex, *x| x.* = .{ .file = b.fmt("{s}/examples/{s}/build.zig", .{ name, ex }), .name = ex };
-    for (check_plugins, built[examples.len..]) |c, *x| x.* = .{ .file = b.fmt("{s}/checks/{s}/build.zig", .{ name, c.folder }), .name = c.name };
+    const safe = optimize == .debug or optimize == .safe;
+    const Built = struct { file: []const u8, name: []const u8, out: []const u8, optimize: []const u8 };
+    var built: [examples.len + check_plugins.len + 1]Built = undefined;
+    const mode = if (safe) "Debug" else "ReleaseFast";
+    for (examples, built[0..examples.len]) |ex, *x| x.* = .{ .file = b.fmt("{s}/examples/{s}/build.zig", .{ name, ex }), .name = ex, .out = ex, .optimize = mode };
+    for (check_plugins, built[examples.len..][0..check_plugins.len]) |c, *x| x.* = .{ .file = b.fmt("{s}/checks/{s}/build.zig", .{ name, c.folder }), .name = c.name, .out = c.name, .optimize = mode };
+    built[built.len - 1] = .{ .file = b.fmt("{s}/checks/outside_probe/build.zig", .{name}), .name = "_outside_probe", .out = "_outside_probe_other_mode", .optimize = if (safe) "ReleaseFast" else "Debug" };
     for (built) |x| {
         const build = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "--build-file" });
         build.addFileArg(dir.path(b, x.file));
-        build.addArgs(&.{ "--prefix", b.fmt("{s}/{s}", .{ out, x.name }), "--cache-dir", b.fmt("{s}/.zig-cache/kit-nested-{s}", .{ root, x.name }) });
+        build.addArgs(&.{ b.fmt("-Doptimize={s}", .{x.optimize}), "--prefix", b.fmt("{s}/{s}", .{ out, x.out }), "--cache-dir", b.fmt("{s}/.zig-cache/kit-nested-{s}", .{ root, x.out }) });
         // The nested build is incremental itself; the tests rerun only when a dylib's bytes change.
         build.has_side_effects = true;
         build.expectExitCode(0);
         for (test_runs) |r| {
             r.step.dependOn(&build.step);
-            r.addFileInput(.{ .cwd_relative = b.fmt("{s}/{s}/lib/lib{s}.dylib", .{ out, x.name, x.name }) });
+            r.addFileInput(.{ .cwd_relative = b.fmt("{s}/{s}/lib/lib{s}.dylib", .{ out, x.out, x.name }) });
         }
     }
     // Every public function of `kit.blocks` builds from the staged kit.
@@ -111,8 +117,9 @@ fn stage(b: *std.Build, wf: *std.Build.Step.WriteFile, name: []const u8, version
     for (staged.folders) |d| _ = wf.addCopyDirectory(b.path(d), b.fmt("{s}/{s}", .{ name, d }), .{});
     _ = wf.add(b.fmt("{s}/{s}", .{ name, embeds.digests }), staged.digests);
     _ = wf.addCopyFile(b.path("build/kit/build.zig"), b.fmt("{s}/build.zig", .{name}));
-    // `kit.streamed`'s read pool, which a streaming plugin compiles in (`build.zig` `streamSources`).
-    for ([_][]const u8{ "q3_lookahead4_exl3.c", "q3_lookahead4.h" }) |f|
+    // `kit.streamed`'s read pool, which a streaming plugin compiles in (`build.zig` `streamSources`), and the server's
+    // `dsv41_row_qmv` (`rowQmvSource`).
+    for ([_][]const u8{ "q3_lookahead4_exl3.c", "q3_lookahead4.h", "dsv41_row_qmv.cpp", "dsv41_row_qmv.inc" }) |f|
         _ = wf.addCopyFile(b.path(b.fmt("src/sdk/weights/streamed/csrc/{s}", .{f})), b.fmt("{s}/src/sdk/weights/streamed/csrc/{s}", .{ name, f }));
     _ = wf.add(b.fmt("{s}/build.zig.zon", .{name}), b.fmt(
         \\.{{
@@ -135,7 +142,11 @@ fn stage(b: *std.Build, wf: *std.Build.Step.WriteFile, name: []const u8, version
         _ = wf.addCopyFile(b.path(h.path), b.fmt("{s}/{s}", .{ name, h.path }));
     }
     _ = wf.addCopyFile(b.path("lib/mlx-src/LICENSE"), b.fmt("{s}/lib/mlx-src/LICENSE", .{name}));
-    _ = wf.addCopyDirectory(b.path("lib/mlx/include/mlx/c"), b.fmt("{s}/include/mlx/c", .{name}), .{ .include_extensions = &.{".h"} });
+    // mlx-c's headers, and for the server's `dsv41_row_qmv` shim (`build.zig` `rowQmvSource`) MLX's own, metal-cpp's and
+    // mlx-c's private bridge to MLX, all at the pinned MLX.
+    _ = wf.addCopyDirectory(b.path("lib/mlx/include/mlx"), b.fmt("{s}/include/mlx", .{name}), .{ .include_extensions = &.{".h"} });
+    _ = wf.addCopyDirectory(b.path("lib/mlx/include/metal_cpp"), b.fmt("{s}/include/metal_cpp", .{name}), .{ .include_extensions = &.{".hpp"} });
+    _ = wf.addCopyDirectory(b.path("lib/mlxc-src/mlx/c/private"), b.fmt("{s}/include/mlx/c/private", .{name}), .{ .include_extensions = &.{".h"} });
     _ = wf.addCopyFile(b.path("lib/mlxc-src/LICENSE"), b.fmt("{s}/include/mlx/LICENSE", .{name}));
     _ = wf.addCopyFile(header, b.fmt("{s}/include/mlx_serve_plugin.h", .{name}));
     // `scripts/fetch-zig.sh` stages the pinned Zig at the kit's `.zig-toolchain/`.
