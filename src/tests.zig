@@ -133,6 +133,7 @@ test {
     _ = @import("mlx/pool.zig");
     _ = @import("sdk/bases/bases.zig");
     _ = @import("engines/mlx/plugin/proof.zig");
+    _ = @import("engines/mlx/load_join_test.zig");
     _ = @import("engines/mlx/plugin/audit.zig");
     _ = @import("plugins/qwen3/plugin.zig");
     _ = @import("plugins/qwen3_5/plugin.zig");
