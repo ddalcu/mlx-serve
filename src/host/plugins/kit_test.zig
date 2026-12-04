@@ -11,6 +11,7 @@ const test_cache = @import("../../sdk/testing/cache_ops.zig");
 const sdk_dylib = @import("../../sdk/dylib.zig");
 const dylib_abi = @import("../../abi/dylib.zig");
 const model_abi = @import("../../abi/plugin.zig");
+const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
 /// In the loader's order (file names sorted).
 const examples = [_][]const u8{ "_example", "_example_engine", "_example_media", "_example_quant" };
 
@@ -330,7 +331,7 @@ const OutsideToy = struct {
     const table: quant.QuantTable = .{ .name = .of("_outside_toy"), .claims = &claims, .validate = &validate, .bill = &bill, .open = &open, .close = &close, .load_tensor = &load, .load_bank = &load, .release = &release, .matmul = &matmul, .moe = &moe };
 };
 
-test "kit outside quant: a kit-built model dylib, its own quant tables empty, opens its pack through the host's quant_claimant; with the member null nothing claims it" {
+test "kit shared state: a kit-built model dylib reads and writes the server's own cells (its quant tables, its int8 owners)" {
     const built = std.mem.span(env.get(.MLX_SERVE_KIT_PLUGINS) orelse return error.SkipZigTest);
     const outside = @import("../../sdk/quant/outside.zig");
     const host_impl = @import("../plugin_host_impl.zig");
@@ -358,7 +359,7 @@ test "kit outside quant: a kit-built model dylib, its own quant tables empty, op
     try testing.expectEqual(@as(usize, 1), set.plugins.items.len);
     const model = set.plugins.items[0].entry().model.?;
 
-    // A pack the toy claims, and the toy registered with the host (the probe's own list stays empty).
+    // A pack the toy claims, and the toy registered with the host only.
     try tmp.dir.createDirPath(testing.io, "pack");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "pack/config.json", .data = "{\"model_type\":\"_outside_probe\",\"quantization_config\":{\"quant_method\":\"_outside_toy\"}}" });
     const pack = try std.fs.path.join(a, &.{ root, "pack" });
@@ -372,26 +373,39 @@ test "kit outside quant: a kit-built model dylib, its own quant tables empty, op
     OutsideToy.opens = 0;
     OutsideToy.closes = 0;
 
+    // A host whose `quant_claimant` is null: the probe finds the toy in the server's own list.
     var b: host_impl.Builtin = undefined;
     b.init(.{ .allocator = testing.allocator });
     defer b.deinit();
+    var bare = b.table;
+    bare.quant_claimant = null;
     var parsed: model_abi.Parsed = .{};
-    var ctx: model_abi.LoadCtx = .{ .model_dir = .of(pack), .dir = &pd, .parsed = &parsed, .host = b.host() };
+    var ctx: model_abi.LoadCtx = .{ .model_dir = .of(pack), .dir = &pd, .parsed = &parsed, .host = &bare };
     var v: model_abi.Verdict = .{};
     const h = model.load(&ctx, &v) orelse {
         std.debug.print("_outside_probe load: {s}\n", .{v.why.slice()});
         return error.ProbeRefused;
     };
+    // The probe's load armed the int8 prefill for its handle; its unload disarms it.
+    try testing.expect(lane_qmm.int8Armed(@intFromPtr(h)));
     model.unload(h);
+    try testing.expect(!lane_qmm.int8Armed(@intFromPtr(h)));
     try testing.expectEqual(@as(u32, 1), OutsideToy.opens);
     try testing.expectEqual(@as(u32, 1), OutsideToy.closes);
+}
 
-    // The same host with its member null: the probe's own empty list is all it has.
-    var bare = b.table;
-    bare.quant_claimant = null;
-    ctx.host = &bare;
-    v = .{};
-    try testing.expect(model.load(&ctx, &v) == null);
-    try testing.expectEqualStrings("_outside_probe: no outside quant table claims the pack", v.why.slice());
-    try testing.expectEqual(@as(u32, 1), OutsideToy.opens);
+test "kit shared state: a dylib whose cell layout the server lacks is refused at load, naming the cell" {
+    const built = std.mem.span(env.get(.MLX_SERVE_KIT_PLUGINS) orelse return error.SkipZigTest);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The probe built in the other optimize mode: its int8 owner set has another layout (a hash map's safety lock).
+    const path = try std.fmt.allocPrint(a, "{s}/_outside_probe_other_mode/lib/lib_outside_probe.dylib", .{built});
+    switch (try loader.open(a, path, @splat('0'), @import("mlx_stamp").bytes)) {
+        .refused => |why| {
+            try testing.expect(std.mem.startsWith(u8, why, "does not load: "));
+            try testing.expect(std.mem.indexOf(u8, why, "_mlx_serve_shared_lane_qmm_int8_owners_") != null);
+        },
+        else => return error.ExpectedRefused,
+    }
 }
