@@ -1,22 +1,26 @@
 # Changelog
 
-## Unreleased
+## Unreleased — Qwen4
 
-- **Qwen4 and Qwen4-MoE.** Packs of Qwen's next models load as they ship from transformers and mlx-vlm, dense and MoE, with Qwen4's own reasoning efforts (xhigh, high, low, off) and its chat template.
+- **Qwen4 is here.** Qwen4-35B-A3B and the rest of the Qwen4 family run straight from Qwen's BF16 release, mlx-community's 3, 4 and 6-bit packs, oMLX's oQ packs with their MTP draft head, or our 8-bit pack, with image and video input, a 1M-token context, tool calls and Qwen4's reasoning efforts (xhigh, high, low, off). Its n-gram table is read from disk instead of loaded, so the 4-bit pack fits a 32 GB Mac and the app recommends the 8-bit pack on 64 GB (thanks @STRML).
 
-- **PEFT LoRA adapters on Inkling 2.** `--lora <dir|file>[:scale]` folds an adapter into a dense pack at load (no decode cost), and repeatable `--lora-module <alias>=<adapter>` serves each adapter as its own model name beside one resident base; aliases appear in `/v1/models`, adapter identity (name, scale, digest) in `/props`, an adapter's replies never read the shared KV prefix cache, and a load carrying any adapter drafts nothing (an adapted trunk and the bundled draft head drift apart).
+---
 
-## v26.11.5 — Ming-Image, HeartMuLa Songs, Faster Qwen Prompts
+## v26.12.1 — LoRA Adapters, Ming-Image, HeartMuLa Songs, Multi-Mac Pipelines
 
-- **Two new media models.** Ming-Image-0.2-Design makes pictures with a transparent background from text and edits a picture from an instruction, and HeartMuLa-oss-3B writes whole songs in 48 kHz stereo from tags and lyrics, in the server, the app and the web console.
+- **LoRA adapters for text models.** `--lora <adapter>[:scale]` loads a Hugging Face PEFT or mlx-lm adapter into Inkling 2, Qwen3.5/3.8 and Bonsai packs, applied at runtime so even a 2-bit pack keeps the adapter's effect, and repeatable `--lora-module <alias>=<adapter>` serves several adapters as their own model names beside one resident base (thanks @akol1, @h9q2cyxvgm-ui).
+
+- **Two new media models, and video from video.** Ming-Image-0.2-Design makes pictures with a transparent background from text and edits a picture from an instruction, and HeartMuLa-oss-3B writes whole songs in 48 kHz stereo from tags and lyrics, in the server, the app and the web console. MiniMax-H3 can start from an existing clip and its soundtrack instead of noise (thanks @hancheng-ai).
 
 - **Qwen3.5 and 3.8 read prompts up to a third faster on M5.** With a DFlash drafter, dense Qwen3.5/3.8 packs read prompts with int8 activations: Qwen3.8-27B reads 27% faster at 4-bit and 34% faster at 8-bit and answers its first token 19-27% sooner, with decode speed level and no measurable change in its answers. Model Settings ▸ Int8 prefill turns it off.
 
-- **Inkling 2 Mini.** LoopCD contrastive decoding is a Model Settings choice (Off, Hidden, Logits or Adaptive; thanks @beamivalice), several users drafting at once run faster rounds and up to 32 of them stay batched, and a quantized KV cache is read in place while drafts are checked, on every Mac (thanks @CerebralCoding). A long agent session no longer breaks when the model writes an image placeholder into its reasoning.
+- **Inkling 2 Mini.** LoopCD contrastive decoding is a Model Settings choice (Off, Hidden, Logits or Adaptive; thanks @beamivalice), several users drafting at once run faster rounds and up to 32 of them stay batched, and a quantized KV cache is read in place while drafts are checked, on every Mac (thanks @CerebralCoding). It decodes up to 20% faster on M1 and M2 Macs (thanks @chrisvil), Unsloth's Inkling 2 GGUFs run on llama.cpp and on the MLX engine, and a long agent session no longer breaks when the model writes an image placeholder into its reasoning.
 
-- **DeepSeek-V4.1 sizes its DSpark rounds for your Mac**, from the plain decode step it measures there, and copies ahead only as far as copies survive (thanks @STRML).
+- **One model across up to 8 Macs.** `--dist pipeline` now spans a Thunderbolt 5 ring of 2 to 8 Macs, and out-of-tree model plugins can use it too. Opt-in peer KV-cache transfer moves a warm session's prompt cache between servers over HTTP or Thunderbolt 5 RDMA, so the next server answers without re-reading it. DeepSeek-V4.1 sizes its DSpark rounds for your Mac, from the plain decode step it measures there (thanks @STRML).
 
-- **A steadier server.** Settings can require the API key from this Mac too, and every agent the app launches carries it. An idle media model gives a squeezed prompt cache its room back: beside a music model, DeepSeek-V4.1 had re-read a 277k-token agent context on every turn. Long reasoning streams no longer slow down as they grow (thanks @STRML), a cancelled sandbox command stops everything it started (thanks @davidtai), Settings names the hub downloads come from (thanks @lborloz), and the server runs on MLX 0.33 (thanks @pumano). Engine plugins have their own guide.
+- **A steadier server.** Settings can require the API key from this Mac too, every agent the app launches carries it, and `--api-key-file` reads the key from a private file. `--gpu-ceiling-gib` and `--memory-preset` cap the GPU memory every bill plans against (thanks @davidtai), `--no-batched-decode` makes concurrent greedy replies deterministic (thanks @akol1), and a model's YaRN context extension is one click in Model Settings (thanks @Cianidos). Amazon Ergo's chat template and tool calls work out of the box. An idle media model gives a squeezed prompt cache its room back: beside a music model, DeepSeek-V4.1 had re-read a 277k-token agent context on every turn. Long reasoning streams no longer slow down as they grow (thanks @STRML), a cancelled sandbox command stops everything it started (thanks @davidtai), Settings names the hub downloads come from (thanks @lborloz), and the server runs on MLX 0.33 (thanks @pumano). Engine plugins have their own guide.
+
+- **A smoother app.** Long local chats summarize their older history instead of running out of context, and the full transcript stays on disk (thanks @zjinh). Downloads pause and resume, even after a relaunch; MCP chats start fast, a new chat keeps the switches of the last message, the composer shows which model the next message goes to (thanks @trigger2k20), model rows get a right-click menu (thanks @zjinh), and Server settings sets the prefill chunk (thanks @lborloz).
 
 ---
 

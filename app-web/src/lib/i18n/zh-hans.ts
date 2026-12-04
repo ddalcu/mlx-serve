@@ -1261,6 +1261,8 @@ const ZH: Record<string, string> = {
   female: "女声",
   generated: "已生成",
   image: "图像",
+  "Export a prefix-cache snapshot to a peer (opt-in)": "将前缀缓存快照导出给对等服务器（需启用）",
+  "Import a peer's prefix-cache snapshot (opt-in)": "导入对等服务器的前缀缓存快照（需启用）",
   "image %@": "图像 %@",
   "includes in-flight tokens": "包含正在生成的 token",
   "llama.cpp-style server props (chat template, memory)":

@@ -260,6 +260,16 @@ const apiReference = [
     description: N("llama.cpp-style server props (chat template, memory)"),
   },
   {
+    method: "POST",
+    path: "/v1/cache/export",
+    description: N("Export a prefix-cache snapshot to a peer (opt-in)"),
+  },
+  {
+    method: "POST",
+    path: "/v1/cache/import",
+    description: N("Import a peer's prefix-cache snapshot (opt-in)"),
+  },
+  {
     method: "GET",
     path: "/health",
     description: N("Liveness probe"),
