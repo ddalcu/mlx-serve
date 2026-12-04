@@ -1,8 +1,8 @@
-/* Per-owner accounts over MLX's allocator (patches/mlx-allocator-accounts.patch): every buffer the backend allocator
- * hands out is tagged with the calling thread's account and counted there until it is freed, on any thread. Two figures
- * per buffer: sized, the bytes a fresh allocation of the request takes, and slack, the extra length of a reused pool
- * buffer. The sum of sized + slack over all accounts is the backend's active memory. The recorder counts; it decides
- * nothing. It records only once mlx_account_enable has turned it on. */
+/* Per-owner accounts over MLX's allocator (patches/macos/mlx-allocator-accounts.patch): every buffer the backend
+ * allocator hands out is tagged with the calling thread's account and counted there until it is freed, on any thread.
+ * Two figures per buffer: sized, the bytes a fresh allocation of the request takes, and slack, the extra length of a
+ * reused pool buffer. The sum of sized + slack over all accounts is the backend's active memory. The recorder counts;
+ * it decides nothing. It records only once mlx_account_enable has turned it on. */
 #ifndef MLX_SERVE_MLX_ACCOUNT_SHIM_H
 #define MLX_SERVE_MLX_ACCOUNT_SHIM_H
 

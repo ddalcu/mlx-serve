@@ -229,7 +229,8 @@ pub fn addMlxLib(b: *std.Build, module: *std.Build.Module) void {
 }
 
 /// The allocator accounts' C API (`src/mlx/csrc/mlx_account_shim.cpp`) over the staged MLX, which
-/// patches/mlx-allocator-accounts.patch gives the C exports it calls (macOS only: the other graphs leave the patch out).
+/// patches/macos/mlx-allocator-accounts.patch gives the C exports it calls (macOS only: the other graphs leave the
+/// patch out).
 pub fn addAccountShim(b: *std.Build, m: *std.Build.Module) void {
     m.addCSourceFile(.{
         .file = b.path("src/mlx/csrc/mlx_account_shim.cpp"),

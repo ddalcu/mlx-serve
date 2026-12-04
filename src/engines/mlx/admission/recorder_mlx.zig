@@ -1,6 +1,6 @@
 //! The recorder in the engine: MLX's allocator accounts (`mlx/accounts.zig`, over
-//! `patches/mlx-allocator-accounts.patch`) behind the `accounts.Recorder` interface. With the recorder off its scope,
-//! move and close calls return at once (`mlx/accounts.zig`), so the interface records nothing.
+//! `patches/macos/mlx-allocator-accounts.patch`) behind the `accounts.Recorder` interface. With the recorder off its
+//! scope, move and close calls return at once (`mlx/accounts.zig`), so the interface records nothing.
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");

@@ -1,4 +1,4 @@
-// The C API over MLX's account table (patches/mlx-allocator-accounts.patch). The patch exports the table as C
+// The C API over MLX's account table (patches/macos/mlx-allocator-accounts.patch). The patch exports the table as C
 // functions over plain C types (mlx_core_account_*, declared in the staged mlx/allocator.h), so nothing here crosses
 // the C++ ABI: the shim runs against an MLX built by another compiler or C++ library. A staged MLX without the patch
 // fails this file's compile by name. An

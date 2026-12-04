@@ -189,3 +189,4 @@ src/plugins/minimax_h3_image/plugin.zig	!mlx.maxRecommendedWorkingSet()	a media 
 src/plugins/*.zig	!job.gpuHeadroom()	a media job's room is the request's (job.gpuHeadroom(req))
 src/host/registry/registry.zig	mlx_engine.api().admission.registryGate()	the registry's caps are the admission port's to decide
 src/engines/mlx/runtime/loop.zig	@import("../admission/port.zig").finish(s.admission);	every slot's owner record finishes at its one cleanup
+scripts/build-mlx-patches.txt	!lib/mlx-src patches/mlx	a lib/mlx-src patch only macOS builds sits under patches/macos/: Linux and Windows take every patches/mlx*.patch

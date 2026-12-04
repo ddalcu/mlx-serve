@@ -1,4 +1,4 @@
-//! Per-owner accounts over MLX's allocator (`patches/mlx-allocator-accounts.patch`, C API in
+//! Per-owner accounts over MLX's allocator (`patches/macos/mlx-allocator-accounts.patch`, C API in
 //! `mlx/csrc/mlx_account_shim.h`). The allocator tags every buffer it hands out with the calling thread's account
 //! and counts it there until it is freed, on any thread. Each buffer has two figures: `sized`, the bytes a fresh
 //! allocation of the request takes, and `slack`, the extra length of a reused pool buffer. The sum of sized + slack
