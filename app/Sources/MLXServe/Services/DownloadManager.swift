@@ -78,18 +78,21 @@ class DownloadManager: ObservableObject {
     /// by whatever the developer happens to have configured.
     private let pinnedRoot: String?
     private let retryBaseDelay: TimeInterval
+    private let availableDiskSpace: (String) -> Int64?
 
     /// `modelsRoot` exists so the download loop can be driven against a temp
     /// dir in tests; the app takes the configured destination. Kept in sync
     /// with the Zig resolver via `ModelRoots`, which is the single source of
     /// truth for both this and what the server is told to scan.
-    init(modelsRoot: String? = nil, retryBaseDelay: TimeInterval = 2.0) {
+    init(modelsRoot: String? = nil, retryBaseDelay: TimeInterval = 2.0,
+         availableDiskSpace: @escaping (String) -> Int64? = VolumeCapacity.available(atPath:)) {
         if modelsRoot == nil { Self.reactivateDownloadFolderAccess() }
         let root = modelsRoot ?? ModelRoots().downloadRoot
         try? FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
         modelsDir = root
         pinnedRoot = modelsRoot
         self.retryBaseDelay = retryBaseDelay
+        self.availableDiskSpace = availableDiskSpace
     }
 
     /// Security-scoped bookmark for the chosen download folder, re-armed at the
@@ -876,13 +879,17 @@ class DownloadManager: ObservableObject {
             if destDirOverride == nil { PackSource(repo: repoId, subfolder: selection.subfolder).write(dir: destDir) }
 
             let totalSize = neededFiles.reduce(Int64(0)) { $0 + $1.1 }
+            let remainingSize = Self.remainingBytesToDownload(
+                files: neededFiles.map { (selection.localPath(forRemote: $0.0), $0.1) },
+                in: destDir
+            )
             var downloadedSize: Int64 = 0
 
-            // Pre-check disk space
-            if let available = VolumeCapacity.available(atPath: destDir),
-               available < totalSize {
+            // Pre-check disk space against only what is left to write
+            if let available = availableDiskSpace(destDir),
+               remainingSize > 0, available < remainingSize {
                 throw NSError(domain: NSCocoaErrorDomain, code: NSFileWriteOutOfSpaceError, userInfo: [
-                    NSLocalizedDescriptionKey: "Not enough disk space. Need \(formatBytes(totalSize)) but only \(formatBytes(Int64(available))) available."
+                    NSLocalizedDescriptionKey: "Not enough disk space. Need \(formatBytes(remainingSize)) but only \(formatBytes(available)) available."
                 ])
             }
 
@@ -1780,11 +1787,15 @@ class DownloadManager: ObservableObject {
                 sizes.append(sz)
             }
             let totalSize = max(sizes.reduce(Int64(0), +), 1)
+            let remainingSize = Self.remainingBytesToDownload(
+                files: zip(shards, sizes).map { ($0, $1) },
+                in: destDir
+            )
 
-            if let available = VolumeCapacity.available(atPath: destDir),
-               totalSize > 1, available < totalSize {
+            if let available = availableDiskSpace(destDir),
+               remainingSize > 0, available < remainingSize {
                 throw NSError(domain: NSCocoaErrorDomain, code: NSFileWriteOutOfSpaceError, userInfo: [
-                    NSLocalizedDescriptionKey: "Not enough disk space. Need \(formatBytes(totalSize)) but only \(formatBytes(Int64(available))) available."
+                    NSLocalizedDescriptionKey: "Not enough disk space. Need \(formatBytes(remainingSize)) but only \(formatBytes(available)) available."
                 ])
             }
 
@@ -2658,6 +2669,31 @@ class DownloadManager: ObservableObject {
         var request = URLRequest(url: url)
         for (key, value) in hfHeaders(for: url) { request.setValue(value, forHTTPHeaderField: key) }
         return request
+    }
+
+    /// Bytes still needed on disk for `files` under `destDir`, excluding files
+    /// already complete at their expected size and resumable `.partial` bytes.
+    nonisolated static func remainingBytesToDownload(
+        files: [(localPath: String, size: Int64)],
+        in destDir: String
+    ) -> Int64 {
+        let fm = FileManager.default
+        var remaining: Int64 = 0
+        for (localPath, fileSize) in files where fileSize > 0 {
+            let destPath = (destDir as NSString).appendingPathComponent(localPath)
+            if let attrs = try? fm.attributesOfItem(atPath: destPath),
+               let existingSize = attrs[.size] as? Int64,
+               existingSize == fileSize {
+                continue
+            }
+            let partialPath = destPath + ".partial"
+            let banked = min(
+                max(ChunkedFileDownloader.resumableBytes(partialPath: partialPath, fileSize: fileSize), 0),
+                fileSize
+            )
+            remaining += fileSize - banked
+        }
+        return remaining
     }
 
     private func formatBytes(_ bytes: Int64) -> String {

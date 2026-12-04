@@ -399,6 +399,151 @@ final class DownloadManagerTransferTests: XCTestCase {
         sourcesRoot.appendingPathComponent("Services/DownloadManager.swift")
     }
 
+    // MARK: - Resume disk-space pre-check
+
+    func testResumeDiskSpacePrecheckCountsOnlyRemainingBytes() async throws {
+        // Bar: resuming a partially downloaded model must succeed when free
+        // space covers the remaining bytes, even if free space is smaller than
+        // the model's full size.
+        let shard1 = Self.pseudoRandom(bytes: 6 << 20)
+        let shard2 = Self.pseudoRandom(bytes: 4 << 20)
+        let files: [(String, Data)] = [
+            ("config.json", Data(#"{"model_type":"llama"}"#.utf8)),
+            ("tokenizer.json", Data(#"{"version":"1.0"}"#.utf8)),
+            ("model-00001-of-00002.safetensors", shard1),
+            ("model-00002-of-00002.safetensors", shard2),
+        ]
+        HuggingFaceStubProtocol.serve(repo: repoId, files: files)
+
+        let dir = DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId)
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        // Shard 1 already complete; shard 2 half-written via chunked sidecar.
+        let shard1Path = (dir as NSString).appendingPathComponent("model-00001-of-00002.safetensors")
+        try shard1.write(to: URL(fileURLWithPath: shard1Path))
+
+        let shard2Partial = (dir as NSString).appendingPathComponent("model-00002-of-00002.safetensors.partial")
+        let half = shard2.count / 2
+        try shard2.prefix(half).write(to: URL(fileURLWithPath: shard2Partial))
+        let state = ChunkedResumeState(
+            fileSize: Int64(shard2.count),
+            chunks: [
+                .init(start: 0, end: Int64(half - 1), done: Int64(half)),
+                .init(start: Int64(half), end: Int64(shard2.count - 1), done: 0),
+            ]
+        )
+        state.save(forPartial: shard2Partial)
+
+        // Total is ~10 MB; ~2 MB remains; 5 MB is free.
+        let manager = DownloadManager(modelsRoot: tempRoot, availableDiskSpace: { _ in 5 << 20 })
+        await manager.download(repoId: repoId, alertOnFailure: false)
+
+        XCTAssertEqual(manager.downloads[repoId]?.status, .completed,
+                       "error: \(manager.downloads[repoId]?.error ?? "-")")
+        for (name, body) in files {
+            let landed = try Data(contentsOf: URL(fileURLWithPath: (dir as NSString).appendingPathComponent(name)))
+            XCTAssertEqual(landed, body, "\(name) mismatch after resumed download")
+        }
+    }
+
+    func testResumeDiskSpacePrecheckRejectsWhenRemainingExceedsFreeSpace() async throws {
+        // Bar: when free space is below the remaining bytes, pre-check still
+        // fails and reports the remaining need rather than the full model size.
+        let shard1 = Self.pseudoRandom(bytes: 6 << 20)
+        let shard2 = Self.pseudoRandom(bytes: 4 << 20)
+        let files: [(String, Data)] = [
+            ("config.json", Data(#"{"model_type":"llama"}"#.utf8)),
+            ("model-00001-of-00002.safetensors", shard1),
+            ("model-00002-of-00002.safetensors", shard2),
+        ]
+        HuggingFaceStubProtocol.serve(repo: repoId, files: files)
+
+        let dir = DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId)
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try shard1.write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent("model-00001-of-00002.safetensors")))
+
+        let shard2Partial = (dir as NSString).appendingPathComponent("model-00002-of-00002.safetensors.partial")
+        let half = shard2.count / 2
+        try shard2.prefix(half).write(to: URL(fileURLWithPath: shard2Partial))
+
+        let manager = DownloadManager(modelsRoot: tempRoot, availableDiskSpace: { _ in 1 << 20 })
+        await manager.download(repoId: repoId, alertOnFailure: false)
+
+        XCTAssertEqual(manager.downloads[repoId]?.status, .failed)
+        let msg = try XCTUnwrap(manager.downloads[repoId]?.error)
+        XCTAssertTrue(msg.contains("Not enough disk space"), "unexpected error: \(msg)")
+        XCTAssertTrue(msg.contains("Need 2 MB"),
+                      "error should report remaining ~2 MB rather than full ~10 MB, got: \(msg)")
+    }
+
+    func testGgufResumeDiskSpacePrecheckCountsOnlyRemainingBytes() async throws {
+        // Bar: sharded GGUF resume uses remaining bytes for its pre-check too.
+        let shard1 = Self.pseudoRandom(bytes: 6 << 20)
+        let shard2 = Self.pseudoRandom(bytes: 4 << 20)
+        let s1 = "q4/model-00001-of-00002.gguf"
+        let s2 = "q4/model-00002-of-00002.gguf"
+        HuggingFaceStubProtocol.serve(repo: repoId, files: [(s1, shard1), (s2, shard2)])
+
+        let dir = DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId)
+        let sub = (dir as NSString).appendingPathComponent("q4")
+        try FileManager.default.createDirectory(atPath: sub, withIntermediateDirectories: true)
+        try shard1.write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent(s1)))
+        try shard2.prefix(shard2.count / 2).write(
+            to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent(s2 + ".partial"))
+        )
+
+        // Total is 10 MB; 2 MB remains; 5 MB is free.
+        let manager = DownloadManager(modelsRoot: tempRoot, availableDiskSpace: { _ in 5 << 20 })
+        await manager.downloadGguf(repoId: repoId, files: [s1, s2])
+
+        XCTAssertEqual(manager.downloads[repoId]?.status, .completed,
+                       "error: \(manager.downloads[repoId]?.error ?? "-")")
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: (dir as NSString).appendingPathComponent(s1))), shard1)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: (dir as NSString).appendingPathComponent(s2))), shard2)
+    }
+
+    func testRemainingBytesToDownloadEdgeCases() throws {
+        // Bar: completed exact-size files contribute 0; mismatched files,
+        // corrupt sidecars, and missing files count full size; valid partials
+        // deduct banked bytes and clamp at 0.
+        let dir = (tempRoot as NSString).appendingPathComponent("remaining-edge")
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+
+        // Complete exact-size file -> 0 remaining
+        try Data(count: 100).write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent("done.bin")))
+        // Mismatched-size existing file -> full 200 remaining (will be overwritten)
+        try Data(count: 50).write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent("stale.bin")))
+        // Valid chunked sidecar -> 300 - 120 = 180 remaining
+        let chunkedPartial = (dir as NSString).appendingPathComponent("chunked.bin.partial")
+        try Data(count: 300).write(to: URL(fileURLWithPath: chunkedPartial))
+        ChunkedResumeState(
+            fileSize: 300,
+            chunks: [
+                .init(start: 0, end: 149, done: 120),
+                .init(start: 150, end: 299, done: 0),
+            ]
+        ).save(forPartial: chunkedPartial)
+        // Corrupt sidecar -> full 400 remaining (resolvePlan wipes .partial)
+        let badPartial = (dir as NSString).appendingPathComponent("bad.bin.partial")
+        try Data(count: 250).write(to: URL(fileURLWithPath: badPartial))
+        try Data("not-json".utf8).write(to: URL(fileURLWithPath: ChunkedResumeState.sidecarPath(forPartial: badPartial)))
+        // Plain single-stream partial larger than expected -> clamped to 0
+        try Data(count: 90).write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent("over.bin.partial")))
+
+        let remaining = DownloadManager.remainingBytesToDownload(
+            files: [
+                ("done.bin", 100),
+                ("stale.bin", 200),
+                ("chunked.bin", 300),
+                ("bad.bin", 400),
+                ("over.bin", 80),
+                ("fresh.bin", 50),
+                ("unknown.bin", 0),
+            ],
+            in: dir
+        )
+        XCTAssertEqual(remaining, 200 + 180 + 400 + 50)
+    }
+
     // MARK: - Helpers
 
     /// A repo shaped like a real one: small metadata files plus one shard big
