@@ -208,7 +208,7 @@ fn mlpOf(m: *Loaded, r: *reader.Reader, xr: ?*reader.Reader, c: *const config.Co
         var gate = try r.proj(try r.name(&nb, "layers.{d}.mlp.gate_proj", .{i}), hidden);
         var up = try r.proj(try r.name(&nb, "layers.{d}.mlp.up_proj", .{i}), hidden);
         const down = try r.proj(try r.name(&nb, "layers.{d}.mlp.down_proj", .{i}), c.intermediate_size);
-        const gu = if (gate.s.ctx != null) try reader.join(&m.owned, &.{ &gate, &up }, r.s) else b.linear.Joined{};
+        const gu = if (gate.s.ctx != null) try reader.join(r, &m.owned, &.{ &gate, &up }) else b.linear.Joined{};
         for ([_]Linear{ gate, up, down }) |l| try m.owned.linear(l);
         return .{ .first = .{ .gate = gate, .up = up, .down = down, .gu = gu } };
     }
