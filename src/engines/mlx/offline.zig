@@ -118,7 +118,7 @@ fn runOrErr(o: *const host.Offline) !void {
     const sampling = generate_mod.SamplingParams{ .temperature = temperature };
 
     var stdout_buf: [16 * 1024]u8 = undefined;
-    var stdout_w_state = std.Io.File.stdout().writer(io, &stdout_buf);
+    var stdout_w_state = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     const stdout_w = &stdout_w_state.interface;
     defer stdout_w.flush() catch {};
 

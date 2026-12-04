@@ -182,6 +182,13 @@ Defect: per-event clients rendered the ending twice (two "Stopped" banners in th
 chunk re-sent `finish_reason` + `finish_details`; completions put usage on the finish chunk. Fix: `sendSSEUsageChunk`:
 `"choices":[]`, `usage` + `timings` only. Guard: `tests/test_loop_stop_signal.sh` [2], [4].
 
+### `plugin check` into a log file kept only its last line
+Defect: `mlx-serve plugin check ... > log 2>&1` lost "passes the conformance suite" and the head of the stderr lines.
+Cause: `std.Io.File.stdout().writer` is POSITIONAL from byte 0; `out` opened one per line, so each line was a `pwrite`
+at offset 0 over the last. A pipe or a terminal is unseekable, so the writer fell back to streaming and hid it. Fix:
+every stdout writer is `writerStreaming` (writes at the descriptor's offset, after what stderr or the shell wrote).
+Guard: lint pins `!stdout().writer(` / `!stderr().writer(`; `tests/test_plugin_kit.sh` [2] checks into a file.
+
 ## Logprobs
 
 ### Logprobs were misleading, not missing
