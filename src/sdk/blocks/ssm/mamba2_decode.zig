@@ -29,6 +29,12 @@ fn stepFits(rows: c_int, state: c_int) bool {
     return stepThreadgroupBytes(rows, state) <= TG_BYTES_MAX;
 }
 
+/// Whether `step` serves `rows` rows of a model of these widths (`half`: the projections are bf16 or f16), as its own
+/// checks decide: the price reads it to know which path a forward runs.
+pub fn stepServes(rows: c_int, state: c_int, head_dim: c_int, heads: c_int, groups: c_int, kernel: c_int, half: bool) bool {
+    return half and rows >= 1 and stepFits(rows, state) and @rem(state, 32) == 0 and @rem(head_dim, TGY) == 0 and groups > 0 and @rem(heads, groups) == 0 and kernel >= 2;
+}
+
 // grid (32, Dh, B*H), threadgroup (32, TGY, 1): one simdgroup per (b, h, d),
 // each lane owning Ds/32 state columns. B/C of the head's group are conv'd
 // once per threadgroup into shared memory.
@@ -115,13 +121,10 @@ fn buildStepConfig(g: Geometry, dt: mlx.mlx_dtype, all_rows: bool) !void {
 /// caller keeps the op chain).
 pub fn step(g: Geometry, in: Inputs, s: mlx.mlx_stream) !?Outputs {
     if (!mlx.streamIsGpu(s)) return null;
-    if (g.rows < 1) return null;
-    if (!stepFits(g.rows, g.state)) return null;
-    if (@rem(g.state, 32) != 0 or @rem(g.head_dim, TGY) != 0 or @rem(g.heads, g.groups) != 0 or g.conv_kernel < 2) return null;
+    const dt = mlx.mlx_array_dtype(in.proj);
+    if (!stepServes(g.rows, g.state, g.head_dim, g.heads, g.groups, g.conv_kernel, dt == .bfloat16 or dt == .float16)) return null;
     const xd = g.heads * g.head_dim;
     if (g.proj != 2 * xd + 2 * g.groups * g.state + g.heads) return null;
-    const dt = mlx.mlx_array_dtype(in.proj);
-    if (dt != .bfloat16 and dt != .float16) return null;
     for ([_]mlx.mlx_array{ in.conv_state, in.conv_w, in.conv_b, in.A_log, in.dt_bias, in.D }) |arr|
         if (arr.ctx == null or mlx.mlx_array_dtype(arr) != dt) return null;
     if (mlx.mlx_array_dtype(in.ssm_state) != .float32) return null;
