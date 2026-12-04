@@ -171,6 +171,44 @@ test "ownsModuleDecodeState covers every module-owned arch" {
     try testing.expect(t.ownsModuleDecodeState());
 }
 
+test "moduleSpecWiring returns false for tensor plugin peer with verify_truncates" {
+    const dist_mod = @import("cluster/distributed.zig");
+    var t: Transformer = undefined;
+    t.rht = null;
+    var table: abi.ModelTable = undefined;
+    var binding: @import("plugin/config.zig").Binding = .{ .table = &table, .parsed = .{} };
+    binding.parsed.caps.verify_truncates = true;
+    binding.parsed.caps.owns_decode_state = false;
+    var dummy_model: u8 = 0;
+    var peer: dist_mod.Peer = .{
+        .link = .{ .group = undefined, .rank = 0, .size = 2 },
+        .mode = .tensor,
+        .model = "/m/Toy",
+        .split = null,
+    };
+    var bound: plugin_driver.Bound = .{
+        .table = &table,
+        .model = &dummy_model,
+        .dist_peer = &peer,
+    };
+    t.config = .{ .plugin = &binding };
+    t.plugin = &bound;
+
+    // Tensor peer with KV-cache rollback (`verify_truncates`, not `owns_decode_state`) engages sidecar spec wiring.
+    try testing.expect(t.ownsModuleDecodeState());
+    try testing.expect(!t.moduleSpecWiring());
+
+    // Pipeline peer, non-truncating plugin, or module-state-owning plugin stays on moduleSpecWiring.
+    peer.mode = .pipeline;
+    try testing.expect(t.moduleSpecWiring());
+    peer.mode = .tensor;
+    binding.parsed.caps.verify_truncates = false;
+    try testing.expect(t.moduleSpecWiring());
+    binding.parsed.caps.verify_truncates = true;
+    binding.parsed.caps.owns_decode_state = true;
+    try testing.expect(t.moduleSpecWiring());
+}
+
 test "every optional pointer on Transformer is declared module-owned, shared read-only or engine-owned" {
     // A third arch declared like the module-owned ones is exclusive by construction only if it lands in a list:
     // forgetting it is silent until two clients arrive at once.

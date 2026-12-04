@@ -1458,6 +1458,13 @@ fn groupFits(mode: Mode, config: *const model_mod.ModelConfig, size: u32) !void 
     }
 }
 
+fn tensorPlanShard(config: *const model_mod.ModelConfig, size: u32) !Shard {
+    if (pluginSupportsTensor(config, size)) return .{ .rank = 0, .size = size };
+    if (!config.isQwen4()) return error.DistArchUnsupported;
+    if (config.num_experts == 0) return error.DistTensorNeedsMoe;
+    return .{ .rank = 0, .size = 2 };
+}
+
 fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8) !void {
     try groupFits(self.mode, config, cluster().group.?.size);
     if (config.isDsv41()) return planDsv41(self, config, model_dir);
@@ -1471,14 +1478,11 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
     const pl: Plan = .{ .mode = self.mode, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts) };
     switch (self.mode) {
         .tensor => {
-            if (pluginSupportsTensor(config, self.link.size)) {
-                self.shard = .{ .rank = 0, .size = self.link.size };
-                log.info("[dist] tensor (plugin): {s} sharded across {d} Macs\n", .{ std.fs.path.basename(self.model), self.link.size });
-            } else {
-                if (config.num_experts == 0) return error.DistTensorNeedsMoe;
-                self.shard = .{ .rank = 0, .size = 2 };
+            self.shard = try tensorPlanShard(config, self.link.size);
+            if (pluginSupportsTensor(config, self.link.size))
+                log.info("[dist] tensor (plugin): {s} sharded across {d} Macs\n", .{ std.fs.path.basename(self.model), self.link.size })
+            else
                 log.info("[dist] tensor: each expert of {s} split across this Mac and the worker\n", .{std.fs.path.basename(self.model)});
-            }
         },
         .rows => return error.DistArchUnsupported,
         .pipeline => {
@@ -2344,7 +2348,7 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
         log.err("[dist] worker: {s}\n", .{@errorName(err)});
         return err;
     };
-    if (pl.mode == .tensor and pluginSupportsTensor(&config, link.size)) return servePluginTensor(io, allocator, link, dir, &config, pl) catch |err| {
+    if (pl.mode == .tensor and pluginSupportsTensor(&config, link.size)) return servePluginTensor(io, allocator, link, dir, &config) catch |err| {
         log.err("[dist] worker: {s}\n", .{@errorName(err)});
         return err;
     };
@@ -2615,8 +2619,7 @@ pub fn broadcastPluginTpStep(self: *Peer, mode: abi.Mode, logits: abi.Logits, po
 }
 
 /// Worker (`rank > 0`): loads a tensor-sharded `ModelTable.dist` plugin and runs lockstep forwards on `OP_PLUGIN_TP`.
-fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: []const u8, config: *model_mod.ModelConfig, pl: Plan) !bool {
-    _ = pl;
+fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: []const u8, config: *model_mod.ModelConfig) !bool {
     const fail = struct {
         fn send(l: *const Link, code: i32) void {
             sendMsg(l, .{ MAGIC, code, 0, 0, 0, 0, 0, 0 }, 0) catch {};
@@ -3769,6 +3772,71 @@ test "dist N-rank: past a pair only DeepSeek-V4.1's tensor split forms a group, 
     var q: model_mod.ModelConfig = .{ .model_type = "qwen4_exp", .legacy = .{ .caps = .{ .long_ctx = true } }, .num_hidden_layers = 8, .num_experts = 4, .moe_intermediate_size = 512 };
     try groupFits(.tensor, &q, 2);
     try std.testing.expectError(error.DistNeedsPair, groupFits(.tensor, &q, 4));
+}
+
+test "dist N-rank: plugin with DistHooks.supports_tensor takes tensor mode and 1/N share; one without is refused" {
+    const Hooks = struct {
+        fn planFn(_: *const abi.Parsed, _: u32, _: [*]abi.LayerSpan, _: u32) callconv(.c) u32 {
+            return 0;
+        }
+        fn serveFn(_: *anyopaque, _: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            return .ok;
+        }
+        fn supports4(_: *const abi.Parsed, hosts: u32) callconv(.c) bool {
+            return hosts == 2 or hosts == 4;
+        }
+        const tensor_dist: abi.DistHooks = .{ .plan = &planFn, .serve = &serveFn, .supports_tensor = &supports4 };
+        const pipe_only_dist: abi.DistHooks = .{ .plan = &planFn, .serve = &serveFn, .supports_tensor = null };
+        const cache_hooks: abi.CacheHooks = .{};
+        const weight_hooks: abi.WeightHooks = .{};
+        const tensor_table: abi.ModelTable = .{
+            .name = .of("toy_tp"),
+            .claims = undefined,
+            .parse = undefined,
+            .free_parsed = undefined,
+            .bill = undefined,
+            .load = undefined,
+            .unload = undefined,
+            .forward = undefined,
+            .cache = &cache_hooks,
+            .dist = &tensor_dist,
+            .weights = &weight_hooks,
+        };
+        const pipe_table: abi.ModelTable = .{
+            .name = .of("toy_pp"),
+            .claims = undefined,
+            .parse = undefined,
+            .free_parsed = undefined,
+            .bill = undefined,
+            .load = undefined,
+            .unload = undefined,
+            .forward = undefined,
+            .cache = &cache_hooks,
+            .dist = &pipe_only_dist,
+            .weights = &weight_hooks,
+        };
+    };
+
+    var tp_binding: plugin_config.Binding = .{ .table = &Hooks.tensor_table };
+    var tp_cfg: model_mod.ModelConfig = .{ .model_type = "toy_tp", .num_hidden_layers = 8, .plugin = &tp_binding };
+    var pp_binding: plugin_config.Binding = .{ .table = &Hooks.pipe_table };
+    var pp_cfg: model_mod.ModelConfig = .{ .model_type = "toy_pp", .num_hidden_layers = 8, .plugin = &pp_binding };
+
+    const g4: Group = .{ .io = std.testing.io, .allocator = std.testing.allocator, .mode = .tensor, .model = "/m/Toy", .split = null, .size = 4 };
+    try groupFits(.tensor, &tp_cfg, 4);
+    try std.testing.expectEqual(@as(u64, 200 + 80), shareForRanks(g4, &tp_cfg, 800, &.{ 60, 40, 40, 40 }));
+    try std.testing.expectEqual(Shard{ .rank = 0, .size = 4 }, try tensorPlanShard(&tp_cfg, 4));
+    // Unsupported rank count (N=3) is refused and bills the whole model.
+    var g3 = g4;
+    g3.size = 3;
+    try std.testing.expectError(error.DistNeedsPair, groupFits(.tensor, &tp_cfg, 3));
+    try std.testing.expectEqual(@as(u64, 800), shareForRanks(g3, &tp_cfg, 800, &.{ 60, 40, 40 }));
+    try std.testing.expectError(error.DistArchUnsupported, tensorPlanShard(&tp_cfg, 3));
+
+    // Pipeline-only plugin without `supports_tensor` is refused for N=4 tensor and takes full share.
+    try std.testing.expectError(error.DistNeedsPair, groupFits(.tensor, &pp_cfg, 4));
+    try std.testing.expectEqual(@as(u64, 800), shareForRanks(g4, &pp_cfg, 800, &.{ 60, 40, 40, 40 }));
+    try std.testing.expectError(error.DistArchUnsupported, tensorPlanShard(&pp_cfg, 4));
 }
 
 test "after the stop message rank 0 sends the worker nothing more" {
