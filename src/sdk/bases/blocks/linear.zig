@@ -5,6 +5,7 @@ const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const ops = @import("../../../mlx/ops.zig");
 const QuantMode = @import("../../quant/params.zig").QuantMode;
+const lora_stack = @import("../../weights/lora.zig");
 const qmatmulBits = @import("../../blocks/linear/qmatmul.zig").qmatmulBits;
 const sliceQkvPart = @import("../../blocks/linear/fused_rows.zig").sliceQkvPart;
 const qmv2 = @import("../../blocks/qmm/qmv2.zig");
@@ -35,12 +36,43 @@ pub const Linear = struct {
     /// A projection an outside quant plugin loaded (`sdk/quant/outside_model.zig`): its table runs the matmul. `w` is
     /// then the plugin's first array, so a presence check holds; `s` stays unset.
     ext: ?outside.Weight = null,
+    /// Runtime (unfused) LoRA refs (`sdk/weights/lora.zig`, pre-transposed `at` `[in, r]` and `bt` `[r, out]`):
+    /// applied as `y += scale·(x@at)@bt` on the base projection, whose weights — dense or quantized — are never
+    /// touched; `x` is the input in the weight's basis (`project`). Empty (count 0) = none. The arrays belong to the
+    /// loaded adapter that installed them and must outlive every forward until it clears the field.
+    lora_refs: [lora_stack.MAX_LORAS]lora_stack.Ref = @splat(lora_stack.no_ref),
+    lora_count: u8 = 0,
 
     pub fn forward(l: *const Linear, g: *Graph, x: Array) !Array {
-        if (l.bias.ctx == null) return g.adopt(try l.matmul(g, x));
+        if (l.bias.ctx == null) return g.adopt(try l.project(g, x));
         var t = g.scope();
         defer t.deinit();
-        return g.keep(try t.add(try t.adopt(try l.matmul(g, x)), l.bias));
+        return g.keep(try t.add(try t.adopt(try l.project(g, x)), l.bias));
+    }
+
+    /// The projection plus its adapters' `Σ scale·(x_in@at)@bt` — one `addmm` over the concatenated ranks, so `y`
+    /// rounds once — unowned. `x_in` is the input in the weight's basis: a projection that rotates its input holds
+    /// its A rotated too (`lora_stack.textRef`), since a fused seam hands it only the rotation. That arm skips the
+    /// int8 rotated route, which never writes the rotation the delta reads.
+    fn project(l: *const Linear, g: *Graph, x: Array) !Array {
+        if (l.lora_count == 0) return l.matmul(g, x);
+        const refs = l.lora_refs[0..l.lora_count];
+        if (!l.rotatesInput()) {
+            const y = try l.matmul(g, x);
+            defer _ = mlx.mlx_array_free(y);
+            return lora_stack.addTo(y, x, refs, g.s);
+        }
+        const reg = l.rht.?;
+        const xr = try reg.applyIn(x, l.signs, g.s);
+        defer _ = mlx.mlx_array_free(xr);
+        const y = try l.onRotated(reg, xr, g.s);
+        defer _ = mlx.mlx_array_free(y);
+        return lora_stack.addTo(y, xr, refs, g.s);
+    }
+
+    /// Does the projection read its input rotated (`H(signs·x)`)? An adapter's A must be built in that basis.
+    pub fn rotatesInput(l: *const Linear) bool {
+        return l.ext == null and l.rht != null and l.signs.ctx != null;
     }
 
     /// Rows one call takes with each row given its one-row call's bytes: the outside table's declared width for a
@@ -57,7 +89,7 @@ pub const Linear = struct {
             l: *const Linear,
             g: *Graph,
             fn run(c: @This(), part: Array) anyerror!Array {
-                return c.l.matmul(c.g, part);
+                return c.l.project(c.g, part);
             }
         };
         const y = try g.adopt(try eachRows(x, l.exactRows(), g.s, Call{ .l = l, .g = g }, Call.run));
@@ -83,6 +115,11 @@ pub const Linear = struct {
         defer if (l.signs.ctx != null) {
             _ = mlx.mlx_array_free(xr);
         };
+        return l.onRotated(reg, xr, s);
+    }
+
+    /// The rotated arm over an input already in the weight's basis.
+    fn onRotated(l: *const Linear, reg: *rht.Registry, xr: Array, s: ops.Stream) !Array {
         if (try qmv_nax2.qmm(xr, l.w, l.s, l.b, l.bits, l.group_size, s)) |y| return y;
         if (try qmv2.qmm(xr, l.w, l.s, l.b, l.bits, l.group_size, l.signs.ctx != null and reg.bias_is_neg_scale, true, s)) |y| return y;
         if (reg.int8) |ic| if (try qmm_int8.qmm(ic, xr, l.w, l.s, l.b, l.bits, l.group_size, l.signs.ctx != null and reg.bias_is_neg_scale, s)) |y| return y;
@@ -179,4 +216,151 @@ test "linear: forwardRows gives each row of an affine projection its own one-row
         w.* = try l.forward(&g, one);
     }
     try ops.expectBitEqual(try l.forwardRows(&g, x), try g.concat(&want, 1));
+}
+
+test "linear: runtime lora refs equal the folded weight's output" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var stale: [512]u8 = undefined;
+    _ = mlx.takeError(&stale); // a shard neighbour's latch would fail our first matmul
+    const testing = std.testing;
+    const s = mlx.gpuStream();
+    var g = Graph.init(testing.allocator, s);
+    defer g.deinit();
+    const in: usize = 32;
+    const out: usize = 24;
+    const r: usize = 4;
+    var prng = std.Random.DefaultPrng.init(7);
+    var wbuf: [out * in]f32 = undefined;
+    for (&wbuf) |*v| v.* = prng.random().floatNorm(f32) * 0.05;
+    var abuf: [in * r]f32 = undefined; // at [in, r]
+    var bbuf: [r * out]f32 = undefined; // bt [r, out]
+    for (&abuf) |*v| v.* = prng.random().floatNorm(f32) * 0.1;
+    for (&bbuf) |*v| v.* = prng.random().floatNorm(f32) * 0.1;
+    var l: Linear = .{ .w = try g.astype(try g.adopt(mlx.mlx_array_new_data(&wbuf, &[_]c_int{ @intCast(in), @intCast(out) }, 2, .float32)), .bfloat16) };
+    const x = try g.astype(try g.adopt(mlx.mlx_array_new_data(&abuf, &[_]c_int{ 1, 1, @intCast(in) }, 3, .float32)), .bfloat16);
+    // Attach one ref (scale 1.5) and forward through the runtime arm.
+    l.lora_refs[0] = .{ .at = try g.adopt(mlx.mlx_array_new_data(&abuf, &[_]c_int{ @intCast(in), @intCast(r) }, 2, .float32)), .bt = try g.adopt(mlx.mlx_array_new_data(&bbuf, &[_]c_int{ @intCast(r), @intCast(out) }, 2, .float32)), .scale = 1.5 };
+    l.lora_count = 1;
+    defer l.lora_count = 0;
+    const with = try l.forward(&g, x);
+    // The load-time fold arm on the same weight and ref: y' = x @ (W + scale·B@A)^T.
+    var folded: Linear = .{ .w = try g.adopt(try lora_stack.foldDense(l.w, l.lora_refs[0], .in_out, s)) };
+    // The two arms round in different orders (bf16 matmuls vs one f32 fold), so the bar is bf16's
+    // tolerance, not bit equality.
+    const got = try g.astype(with, .float32);
+    const want = try g.astype(try folded.forward(&g, x), .float32);
+    _ = mlx.mlx_array_eval(got);
+    _ = mlx.mlx_array_eval(want);
+    const gd = mlx.mlx_array_data_float32(got) orelse return error.NoData;
+    const wd = mlx.mlx_array_data_float32(want) orelse return error.NoData;
+    var max_abs: f32 = 0;
+    for (0..out) |i| max_abs = @max(max_abs, @abs(gd[i] - wd[i]));
+    try testing.expect(max_abs <= 1e-2);
+}
+
+test "linear: an adapted rotated projection adds scale*(x.A).B to its base, read from x or from a seeded rotation" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const testing = std.testing;
+    const s = mlx.gpuStream();
+    var g = Graph.init(testing.allocator, s);
+    defer g.deinit();
+    const in: usize = 2048;
+    const out: usize = 128;
+    const r: usize = 8;
+    const rows = 5;
+    const scale: f32 = 20.0;
+    var prng = std.Random.DefaultPrng.init(29);
+    const rnd = prng.random();
+    const wbuf = try testing.allocator.alloc(f32, out * in);
+    defer testing.allocator.free(wbuf);
+    for (wbuf) |*v| v.* = rnd.floatNorm(f32) * 0.05;
+    const dense = try g.astype(try g.adopt(mlx.mlx_array_new_data(wbuf.ptr, &[_]c_int{ out, in }, 2, .float32)), .float16);
+    var q = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(q);
+    try mlx.check(mlx.mlx_quantize(&q, dense, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", .{ .ctx = null }, s));
+    var parts: [3]Array = undefined;
+    for (&parts, 0..) |*p, i| {
+        var t = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(&t, q, i));
+        p.* = try g.adopt(t);
+    }
+    var sb: [in]f32 = undefined;
+    for (&sb) |*v| v.* = if (rnd.boolean()) 1.0 else -1.0;
+    const signs = try g.adopt(mlx.mlx_array_new_data(&sb, &[_]c_int{in}, 1, .float32));
+    var reg = rht.Registry.init(testing.allocator, 1024);
+    defer reg.deinit();
+    reg.bias_is_neg_scale = false;
+    const sf = try rht.signsF32(signs, s);
+    defer _ = mlx.mlx_array_free(sf);
+    try mlx.check(mlx.mlx_array_eval(sf));
+    try reg.register(parts[0], signs, sf);
+    const bare: Linear = .{ .w = parts[0], .s = parts[1], .b = parts[2], .bits = 4, .group_size = 64, .rht = &reg, .signs = reg.get(parts[0]).? };
+    const abuf = try testing.allocator.alloc(f32, in * r);
+    defer testing.allocator.free(abuf);
+    for (abuf) |*v| v.* = rnd.floatNorm(f32) * 0.02;
+    var bbuf: [r * out]f32 = undefined;
+    for (&bbuf) |*v| v.* = rnd.floatNorm(f32) * 0.02;
+    const a_raw = try g.adopt(mlx.mlx_array_new_data(abuf.ptr, &[_]c_int{ in, r }, 2, .float32));
+    const b_raw = try g.adopt(mlx.mlx_array_new_data(&bbuf, &[_]c_int{ r, out }, 2, .float32));
+    const xbuf = try testing.allocator.alloc(f32, rows * in);
+    defer testing.allocator.free(xbuf);
+    for (xbuf) |*v| v.* = rnd.floatNorm(f32);
+    const x = try g.astype(try g.adopt(mlx.mlx_array_new_data(xbuf.ptr, &[_]c_int{ 1, rows, in }, 3, .float32)), .float16);
+    // The dense reference on the host, from the f16 x the projection reads: scale * (x.A).B.
+    var xh: [rows * in]f32 = undefined;
+    {
+        const x32 = try g.astype(x, .float32);
+        try mlx.check(mlx.mlx_array_eval(x32));
+        @memcpy(&xh, mlx.mlx_array_data_float32(x32).?[0 .. rows * in]);
+    }
+    var want: [rows * out]f32 = @splat(0);
+    for (0..rows) |i| {
+        var h: [r]f32 = @splat(0);
+        for (0..r) |k| for (0..in) |j| {
+            h[k] += xh[i * in + j] * abuf[j * r + k];
+        };
+        for (0..out) |o| for (0..r) |k| {
+            want[i * out + o] += scale * h[k] * bbuf[k * out + o];
+        };
+    }
+    const base = try bare.forward(&g, x);
+    {
+        const pair = try lora_stack.textRef(a_raw, b_raw, bare.signs, 1024, scale, .float16, s);
+        defer {
+            _ = mlx.mlx_array_free(pair.at);
+            _ = mlx.mlx_array_free(pair.bt);
+        }
+        var l = bare;
+        l.lora_refs[0] = pair;
+        l.lora_count = 1;
+        reg.dropMemo();
+        const from_x = try l.forward(&g, x);
+        // A fused seam hands the projection only the rotation, seeded under itself (`want_normed = false`).
+        const xr = try g.adopt(try rht.transform(x, bare.signs, 1024, false, s));
+        try reg.seed(xr, bare.signs, xr);
+        const from_rot = try l.forward(&g, xr);
+        reg.dropMemo();
+        try ops.expectBitEqual(from_rot, from_x);
+        const d = try g.astype(try g.sub(from_x, base), .float32);
+        try mlx.check(mlx.mlx_array_eval(d));
+        const got = mlx.mlx_array_data_float32(d).?[0 .. rows * out];
+        // f16 output rounding of the base and of the sum dominate the tolerance.
+        for (got, want) |gv, wv| try testing.expectApproxEqAbs(wv, gv, 2e-2 + 2e-2 * @abs(wv));
+    }
+    // And forwardRows takes the delta per part, as forward does.
+    const pair = try lora_stack.textRef(a_raw, b_raw, bare.signs, 1024, scale, .float16, s);
+    defer {
+        _ = mlx.mlx_array_free(pair.at);
+        _ = mlx.mlx_array_free(pair.bt);
+    }
+    var l = bare;
+    l.lora_refs[0] = pair;
+    l.lora_count = 1;
+    var one_rows: [rows]Array = undefined;
+    for (&one_rows, 0..) |*o, i| {
+        reg.dropMemo();
+        o.* = try l.forward(&g, try g.slice(x, &.{ 0, @intCast(i), 0 }, &.{ 1, @intCast(i + 1), @intCast(in) }));
+    }
+    reg.dropMemo();
+    try ops.expectBitEqual(try l.forwardRows(&g, x), try g.concat(&one_rows, 1));
 }

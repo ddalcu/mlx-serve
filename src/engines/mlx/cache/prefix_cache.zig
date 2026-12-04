@@ -23,6 +23,8 @@ const transformer_mod = @import("../transformer.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
 const kv_quant = @import("kv_quant.zig");
 const kv_disk_cache = @import("ssd/disk_tier.zig");
+const session_index_mod = @import("ssd/session_index.zig");
+const boundary_mod = @import("boundary.zig");
 const io_util = @import("../../../sdk/util/io_util.zig");
 const log = @import("../../../sdk/util/log.zig");
 const crt = @import("../../../sdk/util/crt.zig");
@@ -96,6 +98,73 @@ pub fn missKind(candidates: usize, best_raw: usize) MissKind {
     return .no_checkpoint;
 }
 
+/// The most tokens either side of one respelled span may take.
+const RESPELL_MAX_TOKENS = 64;
+
+/// A prompt `respell` changed, with its media items where the new spelling puts them. Caller owns both.
+pub const Respelled = struct { ids: []u32, media: []MediaSpan };
+
+/// `prompt` spelled as `entry` spells the bytes they share, or null when nothing changes. A sampled answer need not
+/// use the tokenizer's canonical tokens (" ----" "--------" where encoding the text gives " " "--------" "----"), so its
+/// re-rendered turn left the cache inside that answer. `spelling.tokenSpelling(id)` is a token's text, null for a
+/// special token, which never respells; a media item (`media`, the prompt's) moves with the run it sits in.
+pub fn respell(allocator: std.mem.Allocator, entry: []const u32, prompt: []const u32, media: []const MediaSpan, spelling: anytype) !?Respelled {
+    var i = std.mem.indexOfDiff(u32, entry, prompt) orelse return null;
+    var span = sameBytes(entry[i..], prompt[i..], spelling) orelse return null;
+    var out: std.ArrayList(u32) = .empty;
+    errdefer out.deinit(allocator);
+    const moved = try allocator.alloc(MediaSpan, media.len);
+    errdefer allocator.free(moved);
+    for (moved, media) |*m, src| m.* = .{ .start = std.math.maxInt(u32), .key = src.key };
+    try copyRun(allocator, &out, prompt, 0, i, media, moved);
+    var j = i;
+    while (true) {
+        try out.appendSlice(allocator, entry[i..][0..span[0]]);
+        i += span[0];
+        j += span[1];
+        const k = std.mem.indexOfDiff(u32, entry[i..], prompt[j..]) orelse break;
+        try copyRun(allocator, &out, prompt, j, k, media, moved);
+        i += k;
+        j += k;
+        span = sameBytes(entry[i..], prompt[j..], spelling) orelse break;
+    }
+    try copyRun(allocator, &out, prompt, j, prompt.len - j, media, moved);
+    // An item that starts inside a respelled run has no place in the new spelling.
+    for (moved) |m| if (m.start == std.math.maxInt(u32)) {
+        allocator.free(moved);
+        out.deinit(allocator);
+        return null;
+    };
+    return .{ .ids = try out.toOwnedSlice(allocator), .media = moved };
+}
+
+/// Appends `prompt[from..][0..len]` to `out`; an item of `media` starting in it lands at its new place in `moved`.
+fn copyRun(allocator: std.mem.Allocator, out: *std.ArrayList(u32), prompt: []const u32, from: usize, len: usize, media: []const MediaSpan, moved: []MediaSpan) !void {
+    for (media, moved) |m, *to| if (m.start >= from and m.start < from + len) {
+        to.start = @intCast(m.start - from + out.items.len);
+    };
+    try out.appendSlice(allocator, prompt[from..][0..len]);
+}
+
+/// The shortest token runs at the head of `a` and `b` that spell the same bytes, as their lengths.
+fn sameBytes(a: []const u32, b: []const u32, spelling: anytype) ?[2]usize {
+    var n: [2]usize = .{ 0, 0 };
+    var rest: [2][]const u8 = .{ "", "" };
+    const sides = [2][]const u32{ a, b };
+    while (true) {
+        for (0..2) |s| if (rest[s].len == 0) {
+            if (n[s] == @min(sides[s].len, RESPELL_MAX_TOKENS)) return null;
+            rest[s] = spelling.tokenSpelling(sides[s][n[s]]) orelse return null;
+            if (rest[s].len == 0) return null;
+            n[s] += 1;
+        };
+        const k = @min(rest[0].len, rest[1].len);
+        if (!std.mem.eql(u8, rest[0][0..k], rest[1][0..k])) return null;
+        rest = .{ rest[0][k..], rest[1][k..] };
+        if (rest[0].len == 0 and rest[1].len == 0) return n;
+    }
+}
+
 /// Why an oversized commit retained nothing; three outcomes used to print one identical line.
 pub const TrimDecline = enum {
     no_restorable_prefix,
@@ -129,6 +198,18 @@ pub const CommitStatus = union(enum) {
     kept_resident: usize,
     /// Declined: oversized with no restorable trim under the budget, or the
     /// trim copy failed. The decline site logs the reason.
+    declined,
+};
+
+pub const ModuleCommit = struct {
+    n: usize,
+    entry_id: u64,
+    /// Sequence published for a tagged prompt boundary. Zero means no tip was published.
+    seq: u64 = 0,
+};
+
+pub const ModuleCommitStatus = union(enum) {
+    ok: ModuleCommit,
     declined,
 };
 
@@ -216,7 +297,7 @@ pub const MODULE_CUT_COST: usize = 512;
 /// `quiet`: the only records owed are module tips still inside their quiet period.
 pub const FlushResult = enum { progress, busy, quiet, done };
 
-const ModulePayload = struct {
+pub const ModulePayload = struct {
     binding: ModuleBinding,
     snapshot: plugin_abi.Handle,
     n: usize,
@@ -226,18 +307,24 @@ const ModulePayload = struct {
     /// Past 0, a decode-end entry: the length of the prompt its generated tail follows. RAM only: the SSD keeps a
     /// conversation's prompt boundary, which every later turn extends whatever its template makes of the tail.
     tail_from: usize = 0,
+    /// A decode-end entry's session: the X-Session-Key of the request that committed it, 0 when untagged. A session
+    /// export sends only its own session's tail (`ramTailOfTip`).
+    session: u64 = 0,
+    /// The session seq returned by this request's boundary commit, or 0 when it published no tip.
+    /// Only the tip with this seq exports the tail.
+    boundary_seq: u64 = 0,
 };
 
 const ModuleRequest = struct { binding: ModuleBinding, media_rows: ?Array, cuts: bool = true };
 
 /// Bounded caller storage; only the selected part transfers references into the tier.
-const ModuleExport = struct {
+pub const ModuleExport = struct {
     tensors: [1024]plugin_abi.AuxTensor = undefined,
     names: [kv_disk_cache.module_record.MAX_ENVELOPE_BYTES]u8 = undefined,
     header: [kv_disk_cache.module_record.MAX_HEADER_BYTES]u8 = undefined,
     out: plugin_abi.AuxExport = .{},
 
-    fn create(a: std.mem.Allocator, m: ModulePayload) !*ModuleExport {
+    pub fn create(a: std.mem.Allocator, m: ModulePayload) !*ModuleExport {
         const self = try a.create(ModuleExport);
         self.* = .{};
         self.out = .{
@@ -256,14 +343,14 @@ const ModuleExport = struct {
         return self;
     }
 
-    fn destroy(self: *ModuleExport, a: std.mem.Allocator) void {
+    pub fn destroy(self: *ModuleExport, a: std.mem.Allocator) void {
         for (self.tensors[0..@min(self.out.tensor_len, self.tensors.len)]) |t| {
             if (t.array.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = t.array.ctx });
         }
         a.destroy(self);
     }
 
-    fn inventory(self: *const ModuleExport, a: std.mem.Allocator) ![]kv_disk_cache.module_record.Tensor {
+    pub fn inventory(self: *const ModuleExport, a: std.mem.Allocator) ![]kv_disk_cache.module_record.Tensor {
         const tensors = try a.alloc(kv_disk_cache.module_record.Tensor, self.out.tensor_len);
         for (self.tensors[0..self.out.tensor_len], tensors) |t, *item| {
             if (t.size != @sizeOf(plugin_abi.AuxTensor) or t.array.ctx == null) return error.BadModuleExport;
@@ -340,6 +427,10 @@ const Entry = struct {
     /// Workload the request belonged to (`server.requestCacheKey`, 0 = anonymous).
     /// Eviction is fair across keys: the key holding the most entries pays first.
     cache_key: u64 = 0,
+    /// `boundary.id` of a module entry's prefix key and tokens: how a session's tip names it.
+    boundary: u64 = 0,
+    /// A text entry's X-Session-Key (`tagSession`), 0 when untagged: a session export sends its newest (`kvSessionMatch`).
+    session: u64 = 0,
     /// Stable identity for observers; `last_used` moves on every touch.
     id: u64 = 0,
     /// Snapshot of the live KVCache at end of generation. Owns refcount-shared
@@ -379,6 +470,9 @@ const Entry = struct {
     /// cache restore picks the largest `pos ≤ matched` and rewinds both KV
     /// and SSM to it.
     ssm_checkpoints: ?[]SSMCheckpoint = null,
+    /// The sliding rings' rows at the committing prompt's end (`KVCache.ringTail`), kept while decode moved the
+    /// entry's own rings past them; billed in `kv_bytes`.
+    ring_tail: ?KVCacheSnapshot = null,
     /// Bytes resident in `ssm_checkpoints` (sum across all checkpoints and
     /// layers). Folded into `kv_bytes` for the byte-budget accounting so the
     /// memory cap covers both KV and SSM state.
@@ -529,6 +623,7 @@ pub fn shutdownPersist(targets: []const FlushTarget, clock: anytype, deadline_ms
         t.checked_out += x.hc.checkedOutOwed();
         t.dropped_bytes += d.drainWriterUntil(clock, deadline_ms);
         d.pollModuleWrites();
+        x.hc.persistDurableTips();
         modules_after += x.hc.moduleCommittedCount();
         t.left_deadline += unfinished -| (x.hc.moduleCommittedCount() -| committed);
         x.hc.cancelModuleExports(.shutdown_expiry);
@@ -566,6 +661,8 @@ const PendingDiskFlush = struct {
     dflash: ?DflashSnap = null,
     mtp: ?DflashSnap = null,
     module: ?ModulePayload = null,
+    /// When the commit captured it: a native record waits out `native_quiet_ms` from here.
+    captured_ms: i64 = 0,
 
     fn deinit(self: *PendingDiskFlush, allocator: std.mem.Allocator) void {
         if (self.module) |m| plugin_driver.auxFree(m.binding.xfm, m.snapshot);
@@ -655,12 +752,18 @@ pub const HotPrefixCache = struct {
     /// A module tip is written once it has gone this long without a turn, when it leaves RAM, or at shutdown: a
     /// conversation taking turns wrote its whole state after every one (~550 GB a day of SSD writes, #1124).
     module_quiet_ms: i64 = MODULE_QUIET_MS,
+    /// The same quiet period for a native (KV + SSM) record; the server sets it to `MODULE_QUIET_MS`, 0 writes each
+    /// turn as it finishes. A conversation taking turns wrote its checkpoints after every one (~720 GB a day, #1439).
+    native_quiet_ms: i64 = 0,
     incoming_tip: ?struct { binding: ModuleBinding, ids: []const u32, media: []const MediaSpan, has_tools: bool, quant_config: kv_quant.KVQuantConfig } = null,
     /// Wave 1.B: total KV bytes the cache is allowed to keep resident across
     /// all entries. 0 disables the byte budget (count cap still applies).
     /// Enforced on `commit`: evict LRU entries (in addition to the count
     /// cap) until `current_kv_bytes + new_entry_bytes <= max_kv_bytes`.
     max_kv_bytes: u64,
+    /// The budget before a revise cut it by more than a quarter, while it stays below three quarters of that: an
+    /// idle media model may hold the room (`budget.reclaimSqueezedCache`). 0 = not squeezed. Smaller moves are noise.
+    squeezed_from: u64 = 0,
     /// Cap on SSM checkpoints kept per entry, mirroring `generate.zig`'s
     /// `ssm_checkpoint_max`. That one bounds a SINGLE prefill; this one bounds
     /// the replace path's merge, which concatenates the previous entry's
@@ -731,6 +834,17 @@ pub const HotPrefixCache = struct {
     module_export_losses_total: u64 = 0,
     /// Byte floor for `restoreWouldPinEntry`; a field so a test can reproduce the live shape.
     restore_pin_min_bytes: u64 = RESTORE_PIN_MIN_BYTES,
+    /// Each tagged session's newest shared prompt boundary. Decode-end entries carry their own session and seq.
+    /// `session_seq` starts above every order in the SSD index (`seedSessionTips`).
+    session_tips: std.AutoHashMapUnmanaged(u64, SessionTip) = .empty,
+    session_seq: u64 = 0,
+    session_tips_seeded: bool = false,
+    tips_unpersisted: bool = false,
+    index_append_failing: bool = false,
+    session_index: ?session_index_mod.Index = null,
+    /// Tips held in memory, and sessions the persisted index keeps: fields so a test reaches either cheaply.
+    session_tip_cap: usize = MAX_SESSION_TIPS,
+    session_file_cap: usize = 65536,
 
     pub fn init(allocator: std.mem.Allocator, max_entries: u32) HotPrefixCache {
         return initWithMem(allocator, max_entries, 0);
@@ -761,11 +875,14 @@ pub const HotPrefixCache = struct {
 
     pub fn deinit(self: *HotPrefixCache) void {
         if (self.disk) |*d| d.pollModuleWrites();
+        self.persistDurableTips();
         self.cancelModuleExports(.unload);
         for (self.entries.items) |*e| {
             freeEntryOwnedState(self.allocator, e);
         }
         self.entries.deinit(self.allocator);
+        self.session_tips.deinit(self.allocator);
+        if (self.session_index) |*index| index.deinit();
         self.dropPendingSnapshots();
         if (self.disk) |*d| d.deinit();
         self.disk = null;
@@ -789,6 +906,8 @@ pub const HotPrefixCache = struct {
         allocator.free(e.tokens);
         allocator.free(e.media);
         e.snapshot.deinit();
+        if (e.ring_tail) |*t| t.deinit();
+        e.ring_tail = null;
         if (e.ssm_checkpoints) |cps| {
             for (cps) |*cp| cp.deinit(allocator);
             allocator.free(cps);
@@ -1025,19 +1144,7 @@ pub const HotPrefixCache = struct {
     /// their shape + dtype so this is exact, not a heuristic. Quant schemes
     /// account for q, scales, biases together.
     fn snapshotBytes(snap: *const KVCacheSnapshot) u64 {
-        var total: u64 = 0;
-        for (snap.entries) |e| {
-            if (!e.initialized) continue;
-            total += @as(u64, mlx.mlx_array_size(e.keys)) * @as(u64, mlx.mlx_array_itemsize(e.keys));
-            total += @as(u64, mlx.mlx_array_size(e.values)) * @as(u64, mlx.mlx_array_itemsize(e.values));
-            if (snap.config.scheme != .off) {
-                total += @as(u64, mlx.mlx_array_size(e.keys_scales)) * @as(u64, mlx.mlx_array_itemsize(e.keys_scales));
-                total += @as(u64, mlx.mlx_array_size(e.keys_biases)) * @as(u64, mlx.mlx_array_itemsize(e.keys_biases));
-                total += @as(u64, mlx.mlx_array_size(e.values_scales)) * @as(u64, mlx.mlx_array_itemsize(e.values_scales));
-                total += @as(u64, mlx.mlx_array_size(e.values_biases)) * @as(u64, mlx.mlx_array_itemsize(e.values_biases));
-            }
-        }
-        return total;
+        return snap.bytes();
     }
 
     /// Resident bytes of a speculative-side snap: the KV plus (qwen4_exp) the head's QSA aux half.
@@ -1351,9 +1458,10 @@ pub const HotPrefixCache = struct {
                 const request = module_request orelse continue;
                 if (!ModuleBinding.same(m.binding, request.binding) or m.n == 0) continue;
                 // An entry that ends inside the prompt restores whole. One that outruns the prompt or leaves it is
-                // worth what the plugin can cut it to, text only: its key covers image rows a cut cannot re-derive.
+                // worth what the plugin can cut it to, text only: its key covers image rows a cut cannot re-derive. A keyed
+                // request takes none: an imported entry holds no direction, so a cut would replay its window plain.
                 const whole = shared == m.n and m.n < prompt_ids.len;
-                const cut = if (whole or !request.cuts or e.media.len > 0 or spansBelow(media, shared).len > 0) 0 else @min(shared, prompt_ids.len -| 1);
+                const cut = if (whole or !request.cuts or request.binding.variant != 0 or e.media.len > 0 or spansBelow(media, shared).len > 0) 0 else @min(shared, prompt_ids.len -| 1);
                 const worth = if (whole) m.n else cut -| MODULE_CUT_COST;
                 if (worth <= best_effective) continue;
                 var key: u64 = 0;
@@ -1370,12 +1478,13 @@ pub const HotPrefixCache = struct {
                 continue;
             }
             if (module_request != null) continue;
-            if (!ringRestores(&e.snapshot, shared, prompt_ids.len)) continue;
+            const tail: ?*const KVCacheSnapshot = if (e.ring_tail) |*t| t else null;
             const effective = if (require_ssm_checkpoint) blk: {
                 const cps = e.ssm_checkpoints orelse continue;
                 const cp = highestCheckpointAtOrBelow(cps, shared) orelse continue;
+                if (!ringRestores(&e.snapshot, cp.pos, prompt_ids.len) and !(tail != null and tailRestores(tail.?, cp.pos))) continue;
                 break :blk cp.pos;
-            } else shared;
+            } else if (ringRestores(&e.snapshot, shared, prompt_ids.len)) shared else if (tail != null and tailRestores(tail.?, @min(shared, tail.?.step))) @min(shared, tail.?.step) else continue;
             if (effective > best_effective or
                 (effective == best_effective and shared > best_shared))
             {
@@ -1439,6 +1548,378 @@ pub const HotPrefixCache = struct {
             return .{ .source = .disk, .disk_id = candidate.id, .n = candidate.n, .prefix_key = candidate.prefix_key };
         }
         return best;
+    }
+
+    pub const RamModuleHit = struct {
+        payload: ModulePayload,
+        tokens: []const u32,
+        quant_config: kv_quant.KVQuantConfig,
+        cache_key: u64,
+        has_tools: bool,
+        media: []const MediaSpan,
+        session: u64,
+    };
+
+    fn ramHit(e: *const Entry) ?RamModuleHit {
+        return .{
+            .payload = e.module orelse return null,
+            .tokens = e.tokens,
+            .quant_config = e.quant_config,
+            .cache_key = e.cache_key,
+            .has_tools = e.has_tools,
+            .media = e.media,
+            .session = 0,
+        };
+    }
+
+    /// The RAM entry a session's newest tip names (`ramHitOfTip`).
+    pub fn findSessionTip(self: *HotPrefixCache, session: u64) ?RamModuleHit {
+        return self.ramHitOfTip(self.sessionTip(session) orelse return null, session);
+    }
+
+    /// The RAM entry a tip names: its prompt boundary as the index recorded it, never a decode-end tail and never an
+    /// entry a slot has checked out. Null when the entry has left RAM (the SSD may still hold it).
+    pub fn ramHitOfTip(self: *const HotPrefixCache, tip: SessionTip, session: u64) ?RamModuleHit {
+        for (self.entries.items) |*e| {
+            const m = e.module orelse continue;
+            if (m.tail_from != 0 or e.checked_out_by != null) continue;
+            if (e.tokens.len != tip.n or e.boundary != tip.id) continue;
+            var hit = ramHit(e) orelse continue;
+            hit.session = session;
+            return hit;
+        }
+        return null;
+    }
+
+    /// The decode-end entry a session export sends beside the tip's boundary. Identity rule: the entry was committed by
+    /// this session's request right after this very boundary commit (its session, and its `boundary_seq` is the tip's
+    /// seq, so a cancelled request's late tail never replaces its retry's), in the boundary's context (binding with its
+    /// variant, tools, quant config, no media), its tokens extend the boundary and its prompt is the boundary or one past
+    /// it. Checked here at every export. Null when there is none. The identity lives on the entry and the tip's seq is
+    /// in the index, so a tip read back from the index finds it as well.
+    pub fn ramTailOfTip(self: *const HotPrefixCache, tip: SessionTip, session: u64) ?RamModuleHit {
+        if (session == 0 or tip.seq == 0) return null;
+        const boundary = self.ramHitOfTip(tip, session) orelse return null;
+        const n = boundary.tokens.len;
+        var best: ?*const Entry = null;
+        for (self.entries.items) |*e| {
+            const m = e.module orelse continue;
+            if (m.tail_from == 0 or m.session != session or m.boundary_seq != tip.seq) continue;
+            if (m.tail_from < n or m.tail_from > n + 1) continue;
+            if (e.tokens.len <= n or e.checked_out_by != null or e.media.len != 0 or boundary.media.len != 0) continue;
+            if (!ModuleBinding.same(m.binding, boundary.payload.binding) or m.binding.variant != tip.variant) continue;
+            if (e.has_tools != boundary.has_tools or !std.meta.eql(e.quant_config, boundary.quant_config)) continue;
+            if (!std.mem.eql(u32, e.tokens[0..n], boundary.tokens)) continue;
+            if (best == null or e.last_used > best.?.last_used) best = e;
+        }
+        var hit = ramHit(best orelse return null) orelse return null;
+        hit.session = session;
+        return hit;
+    }
+
+    pub fn findRamModule(
+        self: *const HotPrefixCache,
+        binding: ModuleBinding,
+        prompt_ids: []const u32,
+        has_tools: bool,
+        quant_config: kv_quant.KVQuantConfig,
+    ) ?RamModuleHit {
+        var best: ?*const Entry = null;
+        var best_n: usize = 0;
+        for (self.entries.items) |*e| {
+            if (e.checked_out_by != null or e.has_tools != has_tools or !std.meta.eql(e.quant_config, quant_config) or e.media.len != 0) continue;
+            const m = e.module orelse continue;
+            if (m.tail_from != 0 or m.n == 0 or m.n > prompt_ids.len) continue;
+            if (!ModuleBinding.same(m.binding, binding)) continue;
+            if (m.n < best_n) continue;
+            if (m.n == best_n and best != null and e.last_used <= best.?.last_used) continue;
+            if (!std.mem.eql(u32, e.tokens[0..m.n], prompt_ids[0..m.n])) continue;
+            var key: u64 = 0;
+            const had_error = mlx.errorPending();
+            if (!plugin_driver.auxPrefixKey(binding.xfm, e.tokens, null, &key).isOk()) {
+                mlx.dropLatchedErrorUnless(had_error);
+                continue;
+            }
+            if (variantKey(key, binding.variant) != m.prefix_key) continue;
+            best = e;
+            best_n = m.n;
+        }
+        return ramHit(best orelse return null);
+    }
+
+    /// Where a session's newest prompt boundary is: `boundary.id` and the token count name the entry in RAM or on the
+    /// SSD, `seq` orders a session's commits across restarts.
+    pub const SessionTip = struct {
+        id: u64,
+        n: usize,
+        variant: u64,
+        seq: u64,
+        /// In the persisted index: a tip goes there only once its record is committed on the SSD (`persistDurableTips`).
+        persisted: bool = false,
+    };
+
+    pub const MAX_SESSION_TIPS: usize = 4096;
+    const SESSION_TIP_CEILING: usize = 16;
+
+    pub fn sessionTip(self: *HotPrefixCache, session: u64) ?SessionTip {
+        if (session == 0) return null;
+        self.seedSessionTips();
+        if (self.session_tips.get(session)) |tip| return tip;
+        const record = (self.tipIndex() orelse return null).find(session) orelse return null;
+        const tip = tipOf(record);
+        _ = self.noteSessionTip(session, tip, false);
+        return tip;
+    }
+
+    /// The session's newest tip of a boundary not in `tried`: the fallback when the records of the tips tried are gone.
+    pub fn sessionTipExcluding(self: *HotPrefixCache, session: u64, tried: []const u64) ?SessionTip {
+        const index = self.tipIndex() orelse return null;
+        return tipOf(index.findExcluding(session, tried) orelse return null);
+    }
+
+    /// A session's tips newest first, each boundary once: a lookup tries one, and `next` is another boundary when its
+    /// record is gone. Visits at most the boundaries the persisted index keeps.
+    pub const TipWalk = struct {
+        session: u64,
+        tried: [session_index_mod.TIPS_PER_SESSION]u64 = undefined,
+        count: usize = 0,
+
+        pub fn next(self: *TipWalk, hc: *HotPrefixCache) ?SessionTip {
+            if (self.count == self.tried.len) return null;
+            const found = if (self.count == 0) hc.sessionTip(self.session) else hc.sessionTipExcluding(self.session, self.tried[0..self.count]);
+            const tip = found orelse return null;
+            self.tried[self.count] = tip.id;
+            self.count += 1;
+            return tip;
+        }
+    };
+
+    fn tipOf(record: session_index_mod.Tip) SessionTip {
+        return .{ .id = record.id, .n = @intCast(record.n), .variant = record.variant, .seq = record.seq, .persisted = true };
+    }
+
+    /// The persisted index, opened beside the SSD tier's records once there is a tier.
+    fn tipIndex(self: *HotPrefixCache) ?*session_index_mod.Index {
+        if (self.session_index) |*index| return index;
+        const d = if (self.disk) |*dd| dd else return null;
+        const path = std.fmt.allocPrint(self.allocator, "{s}/session-tips.bin", .{d.root}) catch return null;
+        defer self.allocator.free(path);
+        self.session_index = session_index_mod.Index.init(self.allocator, d.io, path, self.session_file_cap) catch return null;
+        return &self.session_index.?;
+    }
+
+    /// The persisted tips are what a restart lost: the newest few return to memory, and new commit orders start above
+    /// every one. Waits for a tier, so nothing is handed out before the file has been read.
+    fn seedSessionTips(self: *HotPrefixCache) void {
+        if (self.session_tips_seeded) return;
+        const index = self.tipIndex() orelse return;
+        self.session_tips_seeded = true;
+        var records = std.ArrayList(session_index_mod.Tip).empty;
+        defer records.deinit(self.allocator);
+        index.load(&records) catch return;
+        if (records.items.len == 0) return;
+        self.session_seq = @max(self.session_seq, records.items[records.items.len - 1].seq);
+        for (records.items[records.items.len -| self.session_tip_cap..]) |record| _ = self.noteSessionTip(record.session, tipOf(record), false);
+    }
+
+    fn nextSessionSeq(self: *HotPrefixCache) u64 {
+        self.seedSessionTips();
+        self.session_seq += 1;
+        return self.session_seq;
+    }
+
+    /// A newer commit of a session replaces its tip; an older one never does. A `fresh` tip (a commit, not a read of the
+    /// index) serves RAM exports at once and reaches the persisted index when its record is durable.
+    fn noteSessionTip(self: *HotPrefixCache, session: u64, tip: SessionTip, fresh: bool) bool {
+        if (session == 0) return false;
+        if (self.session_tips.get(session)) |old| if (old.seq > tip.seq) return false;
+        if (self.session_tips.count() >= self.session_tip_cap and !self.session_tips.contains(session)) self.makeRoomForSessionTip();
+        var held = tip;
+        held.persisted = !fresh;
+        self.session_tips.put(self.allocator, session, held) catch return false;
+        if (fresh) {
+            self.tips_unpersisted = true;
+            self.persistDurableTips();
+        }
+        return true;
+    }
+
+    fn publishSessionBoundary(self: *HotPrefixCache, session: u64, e: *const Entry) u64 {
+        if (session == 0) return 0;
+        const seq = self.nextSessionSeq();
+        const tip: SessionTip = .{ .id = e.boundary, .n = e.tokens.len, .variant = e.module.?.binding.variant, .seq = seq };
+        return if (self.noteSessionTip(session, tip, true)) seq else 0;
+    }
+
+    /// Memory gives up a tip nothing needs: one the file holds, else one no entry resolves. A live tip that has no
+    /// record to persist (a checkpoint below the SSD floor, no tier) leaves only at the ceiling.
+    fn makeRoomForSessionTip(self: *HotPrefixCache) void {
+        if (self.dropOldestSessionTip(true) or self.dropGoneSessionTip()) return;
+        if (self.session_tips.count() < SESSION_TIP_CEILING * self.session_tip_cap) return;
+        log.warn("[hot-cache] {d} session tips are live: forgetting the oldest\n", .{self.session_tips.count()});
+        _ = self.dropOldestSessionTip(false);
+    }
+
+    /// Drops a tip whose boundary is in neither RAM nor an SSD record, committed or still being written.
+    fn dropGoneSessionTip(self: *HotPrefixCache) bool {
+        const d = if (self.disk) |*dd| dd else null;
+        var it = self.session_tips.iterator();
+        while (it.next()) |kv| {
+            const tip = kv.value_ptr.*;
+            if (self.ramHoldsBoundary(tip)) continue;
+            if (d) |tier| if (tier.moduleByBoundaryNow(tip.id, tip.n) != null or tier.moduleWritePending(tip.id, tip.n)) continue;
+            return self.session_tips.remove(kv.key_ptr.*);
+        }
+        return false;
+    }
+
+    fn ramHoldsBoundary(self: *const HotPrefixCache, tip: SessionTip) bool {
+        for (self.entries.items) |*e| {
+            if (e.module != null and e.tokens.len == tip.n and e.boundary == tip.id) return true;
+        }
+        return false;
+    }
+
+    fn dropOldestSessionTip(self: *HotPrefixCache, persisted_only: bool) bool {
+        var oldest: ?u64 = null;
+        var oldest_seq: u64 = std.math.maxInt(u64);
+        var it = self.session_tips.iterator();
+        while (it.next()) |kv| {
+            if (persisted_only and !kv.value_ptr.persisted) continue;
+            if (kv.value_ptr.seq < oldest_seq) {
+                oldest_seq = kv.value_ptr.seq;
+                oldest = kv.key_ptr.*;
+            }
+        }
+        return if (oldest) |k| self.session_tips.remove(k) else false;
+    }
+
+    /// Appends to the persisted index each tip whose record is committed on the SSD. A tip published before its record
+    /// is written would outlive a stop in between, and a restart would find a session pointing at nothing.
+    fn persistDurableTips(self: *HotPrefixCache) void {
+        if (!self.tips_unpersisted) return;
+        const d = if (self.disk) |*dd| dd else return;
+        const index = self.tipIndex() orelse return;
+        d.pollModuleWrites();
+        var waiting = false;
+        var it = self.session_tips.iterator();
+        while (it.next()) |kv| {
+            const tip = kv.value_ptr;
+            if (tip.persisted) continue;
+            if (d.moduleByBoundaryNow(tip.id, tip.n) == null) {
+                waiting = true;
+                continue;
+            }
+            index.append(.{ .session = kv.key_ptr.*, .id = tip.id, .n = tip.n, .variant = tip.variant, .seq = tip.seq }) catch |err| {
+                if (!self.index_append_failing) log.warn("[session-index] append failed, the tip stays unpersisted and retries on the next flush: {s}\n", .{@errorName(err)});
+                self.index_append_failing = true;
+                self.disk_dirty = true;
+                waiting = true;
+                break;
+            };
+            self.index_append_failing = false;
+            tip.persisted = true;
+        }
+        self.tips_unpersisted = waiting;
+        while (self.session_tips.count() > self.session_tip_cap and self.dropOldestSessionTip(true)) {}
+    }
+
+    /// Whether a session other than `session` has the prompt boundary of `e` as its tip: a commit that supersedes `e`
+    /// leaves it, and its owed SSD write, for that session's export.
+    fn heldByOtherSession(self: *const HotPrefixCache, e: *const Entry, session: u64) bool {
+        if (e.module == null) return false;
+        var it = self.session_tips.iterator();
+        while (it.next()) |kv| {
+            if (kv.key_ptr.* == session) continue;
+            const t = kv.value_ptr.*;
+            if (t.id == e.boundary and t.n == e.tokens.len) return true;
+        }
+        return false;
+    }
+
+    fn covers(e: *const Entry, binding: ModuleBinding, ids: []const u32, media: []const MediaSpan, has_tools: bool, quant_config: kv_quant.KVQuantConfig) bool {
+        if (e.checked_out_by != null) return false;
+        const m = e.module orelse return false;
+        if (!ModuleBinding.same(m.binding, binding) or e.has_tools != has_tools) return false;
+        if (!std.meta.eql(e.quant_config, quant_config) or e.tokens.len < ids.len) return false;
+        if (mediaSharedBound(e.media, media) < ids.len) return false;
+        if (ids.len > 0 and e.tokens[ids.len - 1] != ids[ids.len - 1]) return false;
+        return std.mem.eql(u32, e.tokens[0..ids.len], ids);
+    }
+
+    /// A covered import has a result. Its sequence is nonzero only when this call gave the session a new tip.
+    pub fn claimCovering(
+        self: *HotPrefixCache,
+        binding: ModuleBinding,
+        ids: []const u32,
+        media: []const MediaSpan,
+        has_tools: bool,
+        quant_config: kv_quant.KVQuantConfig,
+        session: u64,
+    ) ?ModuleCommit {
+        if (session == 0) return if (self.hasModuleCovering(binding, ids, media, has_tools, quant_config))
+            .{ .n = ids.len, .entry_id = 0 }
+        else
+            null;
+        const e = self.exactModuleBoundary(binding, ids, media, has_tools, quant_config) orelse return null;
+        const seq = if (self.sessionCoversBoundary(session, e)) 0 else self.publishSessionBoundary(session, e);
+        return .{ .n = ids.len, .entry_id = e.id, .seq = seq };
+    }
+
+    fn sessionCoversBoundary(self: *HotPrefixCache, session: u64, e: *const Entry) bool {
+        const tip = self.sessionTip(session) orelse return false;
+        if (tip.id == e.boundary) return true;
+        if (tip.n <= e.tokens.len or tip.variant != e.module.?.binding.variant) return false;
+        if (self.ramHitOfTip(tip, session)) |newer| {
+            return moduleRungOf(e, newer.payload.binding, newer.tokens, newer.media, newer.has_tools, newer.quant_config);
+        }
+        const disk = if (self.disk) |*d| d else return false;
+        const newer = disk.moduleByBoundaryNow(tip.id, tip.n) orelse return false;
+        return moduleRungOf(e, e.module.?.binding, newer.tokens, newer.media, newer.has_tools, newer.quant);
+    }
+
+    pub fn exactModuleBoundary(
+        self: *const HotPrefixCache,
+        binding: ModuleBinding,
+        ids: []const u32,
+        media: []const MediaSpan,
+        has_tools: bool,
+        quant_config: kv_quant.KVQuantConfig,
+    ) ?*const Entry {
+        for (self.entries.items) |*e| {
+            if (e.tokens.len != ids.len or !covers(e, binding, ids, media, has_tools, quant_config) or e.module.?.tail_from != 0) continue;
+            return e;
+        }
+        return null;
+    }
+
+    const peer_boundary_checkout = std.math.maxInt(usize);
+
+    pub fn pinPeerBoundary(self: *HotPrefixCache, entry_id: u64) bool {
+        for (self.entries.items) |*e| {
+            if (e.id != entry_id or e.checked_out_by != null) continue;
+            e.checked_out_by = peer_boundary_checkout;
+            return true;
+        }
+        return false;
+    }
+
+    pub fn unpinPeerBoundary(self: *HotPrefixCache) void {
+        self.releaseCheckout(peer_boundary_checkout, "peer bundle");
+    }
+
+    pub fn hasModuleCovering(
+        self: *const HotPrefixCache,
+        binding: ModuleBinding,
+        ids: []const u32,
+        media: []const MediaSpan,
+        has_tools: bool,
+        quant_config: kv_quant.KVQuantConfig,
+    ) bool {
+        for (self.entries.items) |*e| {
+            if (covers(e, binding, ids, media, has_tools, quant_config)) return true;
+        }
+        return false;
     }
 
     /// Re-find by ID after admission. The entry stays: the slot's state shares its buffers until its
@@ -1513,15 +1994,78 @@ pub const HotPrefixCache = struct {
         return cp.pos;
     }
 
+    pub const KvExportMatch = struct { entry: *const Entry, n: usize, checkpoints: []const SSMCheckpoint };
+
+    /// The text entry restoring the most of `prompt_ids`, cut to that length: what a peer export of a model whose
+    /// engine owns its KV sends (`peer_kv`). A hybrid's length is its checkpoint's, the state that restores there,
+    /// sent with up to `keep - 1` checkpoints before it.
+    pub fn kvExportMatch(self: *const HotPrefixCache, prompt_ids: []const u32, has_tools: bool, quant_config: kv_quant.KVQuantConfig, hybrid: bool, keep: usize) ?KvExportMatch {
+        const m = self.findBestRestorableMatch(prompt_ids, has_tools, &.{}, quant_config, hybrid, null) orelse return null;
+        const e = &self.entries.items[m.idx];
+        var n = m.shared;
+        var cps: []const SSMCheckpoint = &.{};
+        if (hybrid) {
+            const all = e.ssm_checkpoints orelse return null;
+            const cp = highestCheckpointAtOrBelow(all, m.shared) orelse return null;
+            const top = (@intFromPtr(cp) - @intFromPtr(all.ptr)) / @sizeOf(SSMCheckpoint) + 1;
+            cps = all[top -| keep..top];
+            n = cp.pos;
+        }
+        // A restore only a ring tail serves stays here: the tail does not transfer.
+        if (n == 0 or !ringRestores(&e.snapshot, n, prompt_ids.len)) return null;
+        return .{ .entry = e, .n = n, .checkpoints = cps };
+    }
+
+    /// What a session export of an engine-owned cache sends: the session's newest text entry (RAM only), whole, with
+    /// its two newest checkpoints: the next turn restores at the decode end, or where it re-renders the reply.
+    pub fn kvSessionMatch(self: *const HotPrefixCache, session: u64, quant_config: kv_quant.KVQuantConfig, hybrid: bool) ?KvExportMatch {
+        var newest: ?*const Entry = null;
+        for (self.entries.items) |*e| {
+            if (e.session == session and (newest == null or e.id > newest.?.id)) newest = e;
+        }
+        const e = newest orelse return null;
+        return self.kvExportMatch(e.tokens, e.has_tools, quant_config, hybrid, 2);
+    }
+
+    /// Tags the text entry holding exactly `tokens` with `session`, after its commit.
+    pub fn tagSession(self: *HotPrefixCache, tokens: []const u32, session: u64) void {
+        if (session == 0) return;
+        for (self.entries.items) |*e| {
+            if (e.module == null and std.mem.eql(u32, e.tokens, tokens)) e.session = session;
+        }
+    }
+
     /// A sliding ring restores only where it still holds the window behind the match; a full
     /// match restores one token short.
     fn ringRestores(snap: *const KVCacheSnapshot, matched: usize, prompt_len: usize) bool {
         return matched - @intFromBool(matched == prompt_len and matched > 0) >= snap.ringFloor();
     }
 
+    /// Whether a `ringTail` holds the window behind `pos`.
+    fn tailRestores(tail: *const KVCacheSnapshot, pos: usize) bool {
+        return pos > 0 and pos <= tail.step and pos >= tail.ringFloor();
+    }
+
     fn findBestMatch(self: *const HotPrefixCache, prompt_ids: []const u32, has_tools: bool, media: []const MediaSpan, quant_config: kv_quant.KVQuantConfig) ?struct { idx: usize, shared: usize } {
         const match = self.findBestRestorableMatch(prompt_ids, has_tools, media, quant_config, false, null) orelse return null;
         return .{ .idx = match.idx, .shared = match.shared };
+    }
+
+    /// `respell` the prompt against the RAM entry it follows furthest, when it leaves that entry inside it.
+    pub fn respellPrompt(self: *const HotPrefixCache, allocator: std.mem.Allocator, prompt_ids: []const u32, media: []const MediaSpan, has_tools: bool, quant_config: kv_quant.KVQuantConfig, spelling: anytype) !?Respelled {
+        var best: ?*const Entry = null;
+        var best_shared: usize = 0;
+        for (self.entries.items) |*e| {
+            if (e.checked_out_by != null or e.module != null or e.has_tools != has_tools) continue;
+            if (!std.meta.eql(e.quant_config, quant_config)) continue;
+            const shared = std.mem.indexOfDiff(u32, e.tokens, prompt_ids) orelse return null;
+            if (mediaSharedBound(e.media, media) < shared) continue;
+            if (shared > best_shared) {
+                best = e;
+                best_shared = shared;
+            }
+        }
+        return respell(allocator, (best orelse return null).tokens, prompt_ids, media, spelling);
     }
 
     /// Try to restore a matching entry into `target_cache`. On success, returns
@@ -1864,7 +2408,16 @@ pub const HotPrefixCache = struct {
                 effective_matched = 0;
             }
         }
-        if (effective_matched > 0 and !ringRestores(&e.snapshot, effective_matched, prompt_ids.len)) {
+        // Rings past the match restore through the rows the entry kept at its prompt's end.
+        var ring_from_tail = false;
+        if (effective_matched > 0 and !ringRestores(&e.snapshot, effective_matched, prompt_ids.len)) if (e.ring_tail) |*t| {
+            if (target_ssm_entries == null) effective_matched = @min(effective_matched, t.step);
+            if (tailRestores(t, effective_matched)) {
+                try target_cache.restoreRingTail(t);
+                ring_from_tail = true;
+            }
+        };
+        if (effective_matched > 0 and !ring_from_tail and !ringRestores(&e.snapshot, effective_matched, prompt_ids.len)) {
             log.info("  [hot-cache] sliding ring holds rows from {d}; match {d} falls behind them\n", .{ e.snapshot.ringFloor(), effective_matched });
             effective_matched = 0;
         }
@@ -2032,8 +2585,9 @@ pub const HotPrefixCache = struct {
         has_tools: bool,
         quant_config: kv_quant.KVQuantConfig,
         cache_key: u64,
-    ) !CommitStatus {
-        return self.commitModuleTail(binding, snapshot, ids, prefix_key, media, has_tools, quant_config, cache_key, 0);
+        session: u64,
+    ) !ModuleCommitStatus {
+        return self.commitModuleTail(binding, snapshot, ids, prefix_key, media, has_tools, quant_config, cache_key, session, 0, 0);
     }
 
     /// `commitModule` of the state where a request's decode stopped, `tail_from` prompt tokens then what it
@@ -2048,8 +2602,10 @@ pub const HotPrefixCache = struct {
         has_tools: bool,
         quant_config: kv_quant.KVQuantConfig,
         cache_key: u64,
+        session: u64,
         tail_from: usize,
-    ) !CommitStatus {
+        boundary_seq: u64,
+    ) !ModuleCommitStatus {
         var retained = false;
         defer if (!retained) plugin_driver.auxFree(binding.xfm, snapshot);
         if (!self.ram_enabled or self.max_entries == 0) return .declined;
@@ -2063,7 +2619,7 @@ pub const HotPrefixCache = struct {
         // until the writer has it, so the next turn restores instead of prefilling the conversation cold.
         const over = self.max_kv_bytes > 0 and aux_bytes > self.max_kv_bytes;
         if (over and (tail_from > 0 or !self.moduleExportable(ids.len))) {
-            self.logModuleDecline(ids.len, aux_bytes, "larger than the budget, raise --prefix-cache-mem");
+            self.logModuleDecline(ids.len, aux_bytes, if (self.squeezed_from > 0) "larger than the budget free memory allows" else "larger than the budget, raise --prefix-cache-mem");
             return .declined;
         }
         const eff_media = spansBelow(media, ids.len);
@@ -2074,7 +2630,7 @@ pub const HotPrefixCache = struct {
         };
         // Allocate before removing any donor; OOM leaves the resident history intact.
         try self.entries.ensureUnusedCapacity(self.allocator, 1);
-        self.supersedeModuleRungs(binding, ids, eff_media, has_tools, quant_config, tail_from == 0);
+        self.supersedeModuleRungs(binding, ids, eff_media, has_tools, quant_config, tail_from == 0, session);
         self.dropSupersededTails(binding, ids, has_tools, quant_config);
         const room = blk: {
             self.incoming_tip = .{ .binding = binding, .ids = ids, .media = eff_media, .has_tools = has_tools, .quant_config = quant_config };
@@ -2086,6 +2642,7 @@ pub const HotPrefixCache = struct {
             self.logModuleDecline(ids.len, aux_bytes, if (tail_from > 0) "a decode-end checkpoint takes no prompt boundary's room" else "no entry could be evicted for it");
             return .declined;
         }
+        const boundary_key = boundary_mod.id(variantKey(prefix_key, binding.variant), ids, eff_media, has_tools, quant_config);
         // Replacement gets a new ID so an earlier selection cannot consume a different checkpoint.
         self.entries.appendAssumeCapacity(.{
             .tokens = keys[0],
@@ -2093,11 +2650,12 @@ pub const HotPrefixCache = struct {
             .has_tools = has_tools,
             .quant_config = quant_config,
             .cache_key = cache_key,
+            .boundary = boundary_key,
             .id = self.bumpCounter(),
             .last_used = self.bumpCounter(),
             .touched_ms = crt.monotonicMs(),
             .snapshot = .{ .entries = &.{}, .step = 0, .allocator = self.allocator, .config = quant_config },
-            .module = .{ .binding = binding, .snapshot = snapshot, .n = ids.len, .prefix_key = variantKey(prefix_key, binding.variant), .aux_bytes = aux_bytes, .tail_from = tail_from },
+            .module = .{ .binding = binding, .snapshot = snapshot, .n = ids.len, .prefix_key = variantKey(prefix_key, binding.variant), .aux_bytes = aux_bytes, .tail_from = tail_from, .session = if (tail_from > 0) session else 0, .boundary_seq = if (tail_from > 0) boundary_seq else 0 },
             .kv_bytes = aux_bytes,
         });
         retained = true;
@@ -2117,8 +2675,10 @@ pub const HotPrefixCache = struct {
                 @as(f64, @floatFromInt(self.max_kv_bytes)) / (1024.0 * 1024.0),
             });
         }
+        const entry = &self.entries.items[last];
+        const seq = if (tail_from == 0) self.publishSessionBoundary(session, entry) else 0;
         self.logResident();
-        return .{ .ok = ids.len };
+        return .{ .ok = .{ .n = ids.len, .entry_id = entry.id, .seq = seq } };
     }
 
     /// Whether the SSD tier writes a module state of `tokens` tokens.
@@ -2201,12 +2761,14 @@ pub const HotPrefixCache = struct {
 
     /// The commit of `ids` makes every shorter entry of its conversation a rung. An entry of the
     /// same length is the same checkpoint and is replaced. Past `MODULE_RUNGS_KEPT` rungs the
-    /// ladder is thinned by `ladderVictim`.
-    fn supersedeModuleRungs(self: *HotPrefixCache, binding: ModuleBinding, ids: []const u32, media: []const MediaSpan, has_tools: bool, quant_config: kv_quant.KVQuantConfig, owed: bool) void {
+    /// ladder is thinned by `ladderVictim`. A rung another session's tip names is no rung of this commit's: it is
+    /// neither cancelled nor thinned, since that session may still export it.
+    fn supersedeModuleRungs(self: *HotPrefixCache, binding: ModuleBinding, ids: []const u32, media: []const MediaSpan, has_tools: bool, quant_config: kv_quant.KVQuantConfig, owed: bool, session: u64) void {
         // Only a conversation's latest state is owed to the SSD: what this commit extends or replaces is not written.
         if (owed) for (self.entries.items) |*e| {
             const m = e.module orelse continue;
             if (!moduleRungOf(e, binding, ids, media, has_tools, quant_config) or !self.moduleExportOwed(m)) continue;
+            if (e.tokens.len < ids.len and self.heldByOtherSession(e, session)) continue;
             self.cancelModule(m, .superseded);
             e.disk_dirty = false;
         };
@@ -2224,7 +2786,7 @@ pub const HotPrefixCache = struct {
             var idxs: [MODULE_RUNGS_KEPT + 2]usize = undefined;
             var n: usize = 0;
             for (self.entries.items, 0..) |*e, j| {
-                if (e.checked_out_by != null) continue;
+                if (e.checked_out_by != null or self.heldByOtherSession(e, session)) continue;
                 if (!moduleRungOf(e, binding, ids, media, has_tools, quant_config)) continue;
                 if (n == lens.len) break;
                 lens[n] = e.tokens.len;
@@ -2387,7 +2949,7 @@ pub const HotPrefixCache = struct {
     fn cancelPendingModules(self: *HotPrefixCache, reason: kv_disk_cache.DiskTier.ModuleCancellation) void {
         self.cancelPendingModule(&self.finishing_disk, reason);
         self.cancelPendingModule(&self.pending_disk, reason);
-        self.disk_dirty = self.diskOwed();
+        self.disk_dirty = self.flushOwed();
     }
 
     fn cancelModuleExports(self: *HotPrefixCache, reason: kv_disk_cache.DiskTier.ModuleCancellation) void {
@@ -2403,7 +2965,7 @@ pub const HotPrefixCache = struct {
             e.disk_dirty = false;
         };
         self.syncModuleLosses();
-        self.disk_dirty = self.diskOwed();
+        self.disk_dirty = self.flushOwed();
     }
 
     /// Commit the current `source_cache` state under the given key. Updates
@@ -2447,7 +3009,7 @@ pub const HotPrefixCache = struct {
         dflash: ?DflashCommit,
         mtp: ?DflashCommit,
     ) !CommitStatus {
-        return self.commitWithMediaState(source_cache, tokens, has_tools, media, 0, ssm_cps, dflash, mtp, tokens.len);
+        return self.commitWithMediaState(source_cache, tokens, has_tools, media, 0, ssm_cps, dflash, mtp, tokens.len, null);
     }
 
     /// `prompt_len` is the committing request's PROMPT length inside `tokens`
@@ -2466,8 +3028,11 @@ pub const HotPrefixCache = struct {
         dflash: ?DflashCommit,
         mtp: ?DflashCommit,
         prompt_len: usize,
+        ring_tail: ?KVCacheSnapshot,
     ) !CommitStatus {
         const quant_config = source_cache.config;
+        var new_tail = ring_tail;
+        defer if (new_tail) |*t| t.deinit();
         // An item's key applies only to rows the entry covers: a cancelled
         // prefill that stopped before an item commits without it.
         var eff_media = spansBelow(media, tokens.len);
@@ -2520,6 +3085,11 @@ pub const HotPrefixCache = struct {
         }
 
         var new_snap = try source_cache.snapshot();
+        // A tail the entry's own rings already restore is not worth its bytes.
+        if (new_tail) |*t| if (ringRestores(&new_snap, t.step, t.step + 1)) {
+            t.deinit();
+            new_tail = null;
+        };
         // The speculative-side payloads are best-effort: a snapshot failure
         // must not cost the trunk KV entry they ride on.
         var new_dflash: ?DflashSnap = null;
@@ -2549,7 +3119,7 @@ pub const HotPrefixCache = struct {
                 log.warn("  [hot-cache] mtp history snapshot failed: {s}\n", .{@errorName(err)});
             }
         }
-        var new_kv_bytes = snapshotBytes(&new_snap);
+        var new_kv_bytes = snapshotBytes(&new_snap) + if (new_tail) |*t| t.bytes() else 0;
         var new_ssm_bytes: u64 = 0;
         if (ssm_cps) |cps| {
             for (cps) |*cp| new_ssm_bytes += ssmCheckpointBytes(cp);
@@ -2662,6 +3232,8 @@ pub const HotPrefixCache = struct {
                         eff_cps = shrunk;
                     }
                 }
+                if (new_tail) |*t| t.deinit();
+                new_tail = null;
                 eff_tokens = tokens[0..tl];
                 // The entry keeps only the items whose rows it still holds.
                 eff_media = spansBelow(eff_media, tl);
@@ -2769,7 +3341,7 @@ pub const HotPrefixCache = struct {
             }
             if (eff_cps) |own| {
                 // Consumes both on every path; on error neither survives.
-                const merged = self.mergeCheckpointLists(cloned, own, firstSpanStart(eff_media)) catch |err| {
+                const merged = self.mergeCheckpointLists(cloned, own, firstSpanStart(eff_media), new_snap.ringFloor(), if (new_tail) |*t| t else null) catch |err| {
                     log.warn("  [hot-cache] checkpoint merge failed: {s}\n", .{@errorName(err)});
                     eff_cps = null;
                     new_bytes -= new_ssm_bytes;
@@ -2830,7 +3402,7 @@ pub const HotPrefixCache = struct {
                 // not touch it.
                 e.ssm_checkpoints = null;
                 const new = eff_cps orelse break :blk old;
-                break :blk try self.mergeCheckpointLists(old, new, firstSpanStart(eff_media));
+                break :blk try self.mergeCheckpointLists(old, new, firstSpanStart(eff_media), new_snap.ringFloor(), if (new_tail) |*t| t else null);
             };
 
             // Free everything the old entry owned EXCEPT the (now-detached)
@@ -2838,6 +3410,9 @@ pub const HotPrefixCache = struct {
             self.allocator.free(e.tokens);
             self.allocator.free(e.media);
             e.snapshot.deinit();
+            if (e.ring_tail) |*t| t.deinit();
+            e.ring_tail = new_tail;
+            new_tail = null;
             // The old speculative payloads describe a strict PREFIX of the
             // new tokens, but they are keyed to their own base_pos and
             // length; the new ones supersede them outright. A commit with no
@@ -2928,6 +3503,7 @@ pub const HotPrefixCache = struct {
             .quant_config = quant_config,
             .kv_bytes = new_bytes,
             .ssm_checkpoints = eff_cps,
+            .ring_tail = new_tail,
             .ssm_bytes = new_ssm_bytes,
             .dflash = new_dflash,
             .dflash_bytes = new_dflash_bytes,
@@ -2947,6 +3523,7 @@ pub const HotPrefixCache = struct {
             }
             return err;
         };
+        new_tail = null;
         self.current_kv_bytes += new_bytes;
         // The trim prices a prefix against the checkpoints that survive a shed, so the shed runs here too.
         if (self.max_kv_bytes > 0) self.shedCheckpointsToFit();
@@ -3080,6 +3657,7 @@ pub const HotPrefixCache = struct {
                 };
             } else |_| {}
         }
+        rec.captured_ms = crt.monotonicMs();
         self.pending_disk = rec;
     }
 
@@ -3347,7 +3925,7 @@ pub const HotPrefixCache = struct {
         const now = if (past_quiet) crt.monotonicMs() else 0;
         for (self.entries.items, 0..) |*e, i| {
             if (!e.disk_dirty or e.checked_out_by != null) continue;
-            if (past_quiet and e.module != null and now - e.touched_ms < self.module_quiet_ms) continue;
+            if (past_quiet and now - e.touched_ms < if (e.module != null) self.module_quiet_ms else self.native_quiet_ms) continue;
             const b = best orelse {
                 best = i;
                 continue;
@@ -3363,6 +3941,15 @@ pub const HotPrefixCache = struct {
         if (self.finishing_disk != null or self.pending_disk != null) return true;
         if (self.owedEntryIndex(false, false) != null) return true;
         return self.modulePublicationPending();
+    }
+
+    /// A tip whose index append failed is owed another try; `diskOwed` leaves it out so a shutdown does not wait on it.
+    fn indexRetryOwed(self: *const HotPrefixCache) bool {
+        return self.tips_unpersisted and self.index_append_failing;
+    }
+
+    fn flushOwed(self: *const HotPrefixCache) bool {
+        return self.diskOwed() or self.indexRetryOwed();
     }
 
     fn modulePublicationPending(self: *const HotPrefixCache) bool {
@@ -3381,21 +3968,52 @@ pub const HotPrefixCache = struct {
     fn flushSlice(self: *HotPrefixCache, s: mlx.mlx_stream, order: SliceOrder) ?SliceResult {
         const d = if (self.disk) |*dd| dd else return null;
         d.pollModuleWrites();
+        self.persistDurableTips();
         d.cleanupModules();
         self.syncModuleLosses();
         self.dropWrittenOverBudget(d);
         if (!self.diskOwed()) {
-            self.disk_dirty = false;
+            self.persistDurableTips();
+            self.disk_dirty = self.indexRetryOwed();
             return null;
         }
-        defer self.disk_dirty = self.diskOwed();
+        if (self.native_quiet_ms > 0) self.dropSupersededNative();
+        defer self.disk_dirty = self.flushOwed();
         if (self.sliceStagedModule(d, s)) |r| return r;
-        if (self.finishing_disk != null) return self.slicePending(d, &self.finishing_disk, s);
+        const quiet = order == .oldest_quiet;
+        if (self.finishing_disk != null and !(quiet and self.nativeFresh(self.finishing_disk.?)))
+            return self.slicePending(d, &self.finishing_disk, s);
         // The live state captured at commit, not what the RAM entry kept after its trim.
         if (order == .newest_first and self.pending_disk != null) return self.slicePending(d, &self.pending_disk, s);
         if (self.owedEntryIndex(order == .newest_first, order == .oldest_quiet)) |i| return self.sliceEntry(d, &self.entries.items[i], s);
-        if (self.slicePending(d, &self.pending_disk, s)) |r| return r;
+        if (!(quiet and self.pending_disk != null and self.nativeFresh(self.pending_disk.?)))
+            if (self.slicePending(d, &self.pending_disk, s)) |r| return r;
         return if (self.modulePublicationPending()) .busy else null;
+    }
+
+    /// Only a conversation's latest native record is owed: one a longer resident record extends is restored from that.
+    fn dropSupersededNative(self: *HotPrefixCache) void {
+        for (self.entries.items) |*e| {
+            if (e.disk_dirty and e.checked_out_by == null and self.supersededNative(e)) e.disk_dirty = false;
+        }
+    }
+
+    /// A later turn re-renders the previous answer, so its record shares all but that record's tail: superseded when
+    /// what the older one adds is under one chunk (a retry of its request prefills less than that).
+    fn supersededNative(self: *const HotPrefixCache, e: *const Entry) bool {
+        if (e.module != null or e.media.len != 0) return false;
+        const chunk: usize = if (self.disk) |d| d.chunk_tokens else return false;
+        for (self.entries.items) |*o| {
+            if (o == e or o.module != null or o.has_tools != e.has_tools or o.last_used < e.last_used) continue;
+            if (o.tokens.len < e.tokens.len) continue;
+            if ((std.mem.indexOfDiff(u32, o.tokens, e.tokens) orelse e.tokens.len) + chunk > e.tokens.len) return true;
+        }
+        return false;
+    }
+
+    /// A native record still inside its quiet period: the conversation's next turn would supersede it.
+    fn nativeFresh(self: *const HotPrefixCache, p: PendingDiskFlush) bool {
+        return p.module == null and crt.monotonicMs() - p.captured_ms < self.native_quiet_ms;
     }
 
     fn sliceStagedModule(self: *HotPrefixCache, d: *kv_disk_cache.DiskTier, s: mlx.mlx_stream) ?SliceResult {
@@ -3418,6 +4036,8 @@ pub const HotPrefixCache = struct {
     /// A new module part stages host bytes, so only the idle loop's admitted flush starts one.
     pub fn flushPendingDisk(self: *HotPrefixCache, s: mlx.mlx_stream) void {
         if (self.nextSliceStartsModulePart(.newest_first)) return;
+        // A native record waits for the idle loop's quiet period; only a staged module part continues here.
+        if (self.native_quiet_ms > 0 and (self.disk == null or self.disk.?.pending_module == null)) return;
         _ = self.flushSlice(s, .newest_first);
     }
 
@@ -3550,6 +4170,8 @@ pub const HotPrefixCache = struct {
         old: []SSMCheckpoint,
         new: []SSMCheckpoint,
         media_start: ?usize,
+        ring_floor: usize,
+        tail: ?*const KVCacheSnapshot,
     ) !?[]SSMCheckpoint {
         var merged = std.ArrayList(SSMCheckpoint).empty;
         var i: usize = 0;
@@ -3592,8 +4214,29 @@ pub const HotPrefixCache = struct {
         self.allocator.free(old);
         self.allocator.free(new);
         sources_freed = true;
+        // The entry's sliding ring restores nothing below its floor (`ringRestores`) but where its ring tail holds the
+        // window: the cap must not thin away the checkpoints it can still reach to keep ones it never will.
+        var reachable: usize = 0;
+        for (merged.items) |c| {
+            var cp = c;
+            if (cp.pos < ring_floor and !(tail != null and tailRestores(tail.?, cp.pos))) cp.deinit(self.allocator) else {
+                merged.items[reachable] = cp;
+                reachable += 1;
+            }
+        }
+        merged.shrinkRetainingCapacity(reachable);
+        if (reachable == 0) {
+            merged.deinit(self.allocator);
+            return null;
+        }
+        // The checkpoint the ring tail restores at is thinned last: without it the tail restores nothing.
+        var tail_cp: ?SSMCheckpoint = if (tail) |t| for (merged.items, 0..) |c, k| {
+            if (c.pos == t.step) break merged.orderedRemove(k);
+        } else null else null;
+        defer if (tail_cp) |*c| c.deinit(self.allocator);
+        const keep_max = self.ssm_checkpoint_max -| @intFromBool(tail_cp != null);
         while (self.ssm_checkpoint_max > 0 and
-            merged.items.len > self.ssm_checkpoint_max)
+            merged.items.len > keep_max)
         {
             // Under three there is no interior to thin; honour the cap by
             // dropping the oldest, which is also the cheapest to redo.
@@ -3605,6 +4248,12 @@ pub const HotPrefixCache = struct {
             );
             var dropped = merged.orderedRemove(drop);
             dropped.deinit(self.allocator);
+        }
+        if (tail_cp) |c| {
+            var at: usize = 0;
+            while (at < merged.items.len and merged.items[at].pos < c.pos) at += 1;
+            try merged.insert(self.allocator, at, c);
+            tail_cp = null;
         }
         const owned = try merged.toOwnedSlice(self.allocator);
         // The inherited latest and this turn's latest both carry the indexer
@@ -3776,6 +4425,8 @@ pub const HotPrefixCache = struct {
         if (max_kv_bytes >> 20 != self.max_kv_bytes >> 20)
             log.info("  [hot-cache] budget revised {d} -> {d} MB\n", .{ self.max_kv_bytes >> 20, max_kv_bytes >> 20 });
         const shrank = budgetShrinks(self.max_kv_bytes, max_kv_bytes);
+        if (shrank and self.squeezed_from == 0) self.squeezed_from = self.max_kv_bytes;
+        if (max_kv_bytes == 0 or max_kv_bytes >= self.squeezed_from / 4 * 3) self.squeezed_from = 0;
         self.max_kv_bytes = max_kv_bytes;
         if (!shrank) return;
         if (self.residentBytes() > max_kv_bytes) self.cancelPendingModules(.memory_pressure);
@@ -3859,6 +4510,10 @@ pub const HotPrefixCache = struct {
     }
 
     fn evictAtWithCancellation(self: *HotPrefixCache, lru_idx: usize, reason: []const u8, cancellation: ?kv_disk_cache.DiskTier.ModuleCancellation) void {
+        // A native record still waiting out its quiet period is written as it leaves RAM.
+        const e = &self.entries.items[lru_idx];
+        if (self.native_quiet_ms > 0 and e.disk_dirty and e.module == null and e.checked_out_by == null and !self.supersededNative(e))
+            self.spillDeclinedToDisk(&e.snapshot, e.tokens, e.has_tools, e.media, e.ssm_checkpoints, if (e.media.len == 0) specCommits(&e.dflash, &e.mtp) else .{});
         var evicted = self.entries.swapRemove(lru_idx);
         const tokens_len = evicted.tokens.len;
         const kv_mb = @as(f64, @floatFromInt(evicted.kv_bytes)) / (1024.0 * 1024.0);
@@ -3877,7 +4532,7 @@ pub const HotPrefixCache = struct {
         self.evicted_billed_bytes +|= billed;
         self.evicted_live_bytes +|= freed_live;
         log.debug("  [hot-cache] eviction ({s}) returned {d} MB live of {d} MB billed, {d} MB parked for the SSD tier; since load {d} of {d} MB\n", .{
-            reason,                                  freed_live >> 20,                 billed >> 20,
+            reason,                                      freed_live >> 20,              billed >> 20,
             (self.parkedBytes() -| parked_before) >> 20, self.evicted_live_bytes >> 20, self.evicted_billed_bytes >> 20,
         });
         if (had_ssm) {
@@ -4223,6 +4878,56 @@ pub const HotPrefixCache = struct {
 // ── Tests ──
 
 const testing = std.testing;
+
+/// Token spellings for the respell tests: 7 is a special token, which has none.
+const TestSpelling = struct {
+    const words = [_]?[]const u8{ "A", " ----", "--------", "--", " ", "------", "B", null, "C" };
+    pub fn tokenSpelling(_: TestSpelling, id: u32) ?[]const u8 {
+        return if (id < words.len) words[id] else null;
+    }
+};
+
+fn freeRespelled(r: Respelled) void {
+    testing.allocator.free(r.ids);
+    testing.allocator.free(r.media);
+}
+
+test "respell: a prompt takes the entry's spelling of the bytes they share, to the entry's end" {
+    // " ----" "--------" "--" and " " "--------" "------" are the same 15 bytes.
+    const entry = [_]u32{ 0, 1, 2, 3, 6 };
+    const prompt = [_]u32{ 0, 4, 2, 5, 6, 8 };
+    const got = (try respell(testing.allocator, &entry, &prompt, &.{}, TestSpelling{})).?;
+    defer freeRespelled(got);
+    try testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3, 6, 8 }, got.ids);
+}
+
+test "respell: two respelled runs in one answer, with plain tokens between them" {
+    const entry = [_]u32{ 0, 1, 2, 3, 6, 0, 1, 2, 3, 6 };
+    const prompt = [_]u32{ 0, 4, 2, 5, 6, 0, 4, 2, 5, 6, 8 };
+    const got = (try respell(testing.allocator, &entry, &prompt, &.{}, TestSpelling{})).?;
+    defer freeRespelled(got);
+    try testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3, 6, 0, 1, 2, 3, 6, 8 }, got.ids);
+}
+
+test "respell: an image after a respelled answer moves by the tokens the respelling saved" {
+    // 7 7 is an image's placeholder run. The answer " " "------" "------" "--" is " ----" "--------" "--", one token less.
+    const entry = [_]u32{ 0, 7, 7, 0, 1, 2, 3, 6 };
+    const prompt = [_]u32{ 0, 7, 7, 0, 4, 5, 5, 3, 6, 0, 7, 7, 8 };
+    const media = [_]MediaSpan{ .{ .start = 1, .key = 9 }, .{ .start = 10, .key = 11 } };
+    const got = (try respell(testing.allocator, &entry, &prompt, &media, TestSpelling{})).?;
+    defer freeRespelled(got);
+    try testing.expectEqualSlices(u32, &.{ 0, 7, 7, 0, 1, 2, 3, 6, 0, 7, 7, 8 }, got.ids);
+    try testing.expectEqualSlices(MediaSpan, &.{ .{ .start = 1, .key = 9 }, .{ .start = 9, .key = 11 } }, got.media);
+}
+
+test "respell: different bytes, a special token, an identical prompt or an item inside the run leave the prompt" {
+    const entry = [_]u32{ 0, 1, 2, 3, 6 };
+    try testing.expectEqual(null, try respell(testing.allocator, &entry, &.{ 0, 4, 2, 6 }, &.{}, TestSpelling{}));
+    try testing.expectEqual(null, try respell(testing.allocator, &.{ 0, 7, 6 }, &.{ 0, 4, 6 }, &.{}, TestSpelling{}));
+    try testing.expectEqual(null, try respell(testing.allocator, &entry, &.{ 0, 1, 2, 3, 6, 8 }, &.{}, TestSpelling{}));
+    const inside = [_]MediaSpan{.{ .start = 2, .key = 9 }};
+    try testing.expectEqual(null, try respell(testing.allocator, &entry, &.{ 0, 4, 2, 5, 6 }, &inside, TestSpelling{}));
+}
 
 test "HotPrefixCache: shouldUse gates hybrid by enable_ssm_checkpoints" {
     var cfg = model_mod.ModelConfig{};
@@ -4794,6 +5499,60 @@ test "HotPrefixCache: disk tier restores across a fresh cache instance (restart 
     }
 }
 
+test "HotPrefixCache: a native record is written once its conversation goes quiet or leaves RAM, not after every turn" {
+    // Bar: inside the quiet period neither the finish nor the idle flush writes; past it the idle flush lands the
+    // latest of a conversation's records only; a conversation evicted inside it is written on its way out of RAM.
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 2, 0);
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-hc", 0, 128);
+    defer hc.deinit();
+    hc.native_quiet_ms = 60_000;
+    var cache = try KVCache.init(testing.allocator, 2);
+    defer cache.deinit();
+    try testFillCache(&cache, s, 2, 600);
+    var a: [600]u32 = undefined;
+    var b: [600]u32 = undefined;
+    for (&a, &b, 0..) |*x, *y, i| {
+        x.* = @intCast(i + 7);
+        y.* = @intCast(i + 900_000);
+    }
+
+    // Two turns of one conversation: the second re-renders the first's answer (its last 10 tokens differ), so only the
+    // second is owed.
+    var a2: [600]u32 = undefined;
+    for (&a2, 0..) |*x, i| x.* = if (i < 590) a[i] else @intCast(i + 400_000);
+    _ = try hc.commit(&cache, &a, false);
+    _ = try hc.commit(&cache, &a2, false);
+    try testing.expectEqual(@as(usize, 2), hc.entries.items.len);
+    hc.flushPendingDisk(s);
+    try testing.expectEqual(FlushResult.quiet, hc.flushOwedSlice(s));
+    try testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
+
+    for (hc.entries.items) |*e| e.touched_ms -= 60_001;
+    if (hc.pending_disk) |*p| p.captured_ms -= 60_001;
+    var n: usize = 0;
+    while (hc.disk_dirty and n < 16) : (n += 1) _ = hc.flushOwedSlice(s);
+    try testing.expect(!hc.disk_dirty);
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+
+    // Two more conversations push the written one out; a third, still fresh, is written as it leaves RAM.
+    _ = try hc.commit(&cache, &b, false);
+    var c = b;
+    c[0] = 5;
+    _ = try hc.commit(&cache, &c, false);
+    try testing.expectEqual(FlushResult.quiet, hc.flushOwedSlice(s));
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+    var d = b;
+    d[0] = 6;
+    _ = try hc.commit(&cache, &d, false);
+    try testing.expectEqual(@as(usize, 2), hc.disk.?.entryCount());
+}
+
 test "HotPrefixCache: a disk restore leaves room for the token it re-forwards" {
     // A grow is not in place: an exact-size restore made the first append copy the whole
     // cache, and the prefill guard refused a restored 38k prompt on a 16 GB Mac for it.
@@ -4880,7 +5639,7 @@ test "HotPrefixCache: media spans bound the reusable prefix at the first differi
     const a = MediaSpan{ .start = 100, .key = 0xA };
     const b = MediaSpan{ .start = 300, .key = 0xB };
     // An item past the committed rows (a cancelled prefill) is not the entry's.
-    _ = try hc.commitWithMediaState(&cache, tokens[0..400], false, &.{ a, b, .{ .start = 450, .key = 0xC } }, 0, null, null, null, 400);
+    _ = try hc.commitWithMediaState(&cache, tokens[0..400], false, &.{ a, b, .{ .start = 450, .key = 0xC } }, 0, null, null, null, 400, null);
     try testing.expectEqualSlices(MediaSpan, &.{ a, b }, hc.entries.items[0].media);
 
     const Case = struct { media: []const MediaSpan, want: usize };
@@ -4906,7 +5665,7 @@ test "HotPrefixCache: media spans bound the reusable prefix at the first differi
     var cache2 = try KVCache.init(testing.allocator, 2);
     defer cache2.deinit();
     try testFillCache(&cache2, s, 2, 600);
-    const st2 = try hc2.commitWithMediaState(&cache2, &tokens, false, &.{ a, b }, 0, null, null, null, tokens.len);
+    const st2 = try hc2.commitWithMediaState(&cache2, &tokens, false, &.{ a, b }, 0, null, null, null, tokens.len, null);
     try testing.expectEqual(@as(usize, 256), st2.ok); // 32 KB / 128 B rows
     try testing.expectEqualSlices(MediaSpan, &.{a}, hc2.entries.items[0].media);
 }
@@ -5289,6 +6048,7 @@ test "HotPrefixCache: hybrid lookup reuses only the prefix before changed media"
         null,
         null,
         cached_tokens.len,
+        null,
     );
 
     var target_cache = try KVCache.init(testing.allocator, 3);
@@ -5467,7 +6227,7 @@ test "HotPrefixCache: a text turn after image turns restores the pre-media prefi
     text_cps[0] = try transformer_mod.captureSsmCheckpoint(testing.allocator, &text_ssm, 4, s);
     text_cps[1] = try transformer_mod.captureSsmCheckpoint(testing.allocator, &text_ssm, 8, s);
     text_cps[2] = try transformer_mod.captureSsmCheckpoint(testing.allocator, &text_ssm, 10, s);
-    _ = try hc.commitWithMediaState(&text_cache, &text_tokens, false, &.{}, 0, text_cps, null, null, text_tokens.len);
+    _ = try hc.commitWithMediaState(&text_cache, &text_tokens, false, &.{}, 0, text_cps, null, null, text_tokens.len, null);
 
     // The image turn restores the pre-media text prefix (cross-key, capped
     // at the boundary) and prefills the rest.
@@ -5500,7 +6260,7 @@ test "HotPrefixCache: a text turn after image turns restores the pre-media prefi
     const image_cps = try testing.allocator.alloc(SSMCheckpoint, 2);
     image_cps[0] = try transformer_mod.captureSsmCheckpoint(testing.allocator, &image_state, 16, s);
     image_cps[1] = try transformer_mod.captureSsmCheckpoint(testing.allocator, &image_state, 18, s);
-    _ = try hc.commitWithMediaState(&image_cache, &image_tokens, false, &image_media, 0, image_cps, null, null, image_tokens.len);
+    _ = try hc.commitWithMediaState(&image_cache, &image_tokens, false, &image_media, 0, image_cps, null, null, image_tokens.len, null);
     try testing.expectEqual(@as(usize, 1), hc.entryCount());
 
     // The next text-only turn must still restore the pre-media prefix: the
@@ -5550,7 +6310,7 @@ test "HotPrefixCache: thinning keeps the highest checkpoint below the media boun
     try testFillCache(&c1, s, 3, 16);
     const first = try testing.allocator.alloc(SSMCheckpoint, 3);
     for (first, 0..) |*c, i| c.* = try transformer_mod.captureSsmCheckpoint(testing.allocator, &ssm, 2 + i * 2, s);
-    _ = try hc.commitWithMediaState(&c1, tokens[0..16], false, &.{.{ .start = media_start, .key = 0xF00D }}, 0, first, null, null, 16);
+    _ = try hc.commitWithMediaState(&c1, tokens[0..16], false, &.{.{ .start = media_start, .key = 0xF00D }}, 0, first, null, null, 16, null);
 
     // The next turn extends the same conversation, so the commit replaces the
     // entry and merges: seven checkpoints thinned down to the cap of three.
@@ -5559,7 +6319,7 @@ test "HotPrefixCache: thinning keeps the highest checkpoint below the media boun
     try testFillCache(&c2, s, 3, 24);
     const second = try testing.allocator.alloc(SSMCheckpoint, 4);
     for (second, 0..) |*c, i| c.* = try transformer_mod.captureSsmCheckpoint(testing.allocator, &ssm, 12 + i * 2, s);
-    _ = try hc.commitWithMediaState(&c2, &tokens, false, &.{.{ .start = media_start, .key = 0xF00D }}, 0, second, null, null, tokens.len);
+    _ = try hc.commitWithMediaState(&c2, &tokens, false, &.{.{ .start = media_start, .key = 0xF00D }}, 0, second, null, null, tokens.len, null);
 
     try testing.expectEqual(@as(usize, 1), hc.entryCount());
     const kept = hc.entries.items[0].ssm_checkpoints.?;
@@ -6190,6 +6950,188 @@ test "HotPrefixCache: replace path bounds SSM checkpoints and keeps them spread"
     try testing.expectEqual(@as(usize, 300), kept[1].pos);
     try testing.expectEqual(@as(usize, 500), kept[2].pos);
     try testing.expectEqual(@as(usize, 800), kept[3].pos);
+}
+
+// Bar: on a sliding ring the cap keeps the checkpoints the ring can still restore, so a turn that leaves the entry
+// inside its last answer restores at that answer's prompt end instead of cold-prefilling the whole prompt.
+test "HotPrefixCache: a sliding entry's checkpoint cap keeps what its ring can restore" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var toks: [400]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i + 11);
+    var srcs: [6][3]SSMCacheEntry = undefined;
+    for (&srcs, 0..) |*e, i| {
+        const f: f64 = @floatFromInt(i + 1);
+        e.* = pcBuildHybrid(s, 100.0 * f, 500.0 * f);
+    }
+    defer for (&srcs) |*e| pcFreeHybrid(e);
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+    hc.ssm_checkpoint_max = 4;
+
+    // An 8-row window over a ring that keeps 24 rows, written 50 rows at a time.
+    const Fill = struct {
+        fn blocks(c: *KVCache, st: mlx.mlx_stream, n: usize) !void {
+            for (0..n) |_| {
+                var k = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(k);
+                try mlx.check(mlx.mlx_zeros(&k, &[_]c_int{ 1, 2, 50, 4 }, 4, .bfloat16, st));
+                var view = try c.updateSliding(0, k, k, st, 8 + 50 - 1, 8, 24);
+                view.deinit();
+            }
+        }
+    };
+    var cache = try KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    try Fill.blocks(&cache, s, 6);
+    const cps1 = try testing.allocator.alloc(SSMCheckpoint, 3);
+    for (cps1, 0..) |*c, i| c.* = try transformer_mod.captureSsmCheckpoint(testing.allocator, &srcs[i], 50 + i * 90, s);
+    _ = try hc.commitWithSsm(&cache, toks[0..300], false, cps1, null, null);
+
+    // The next turn extends it to 400, with checkpoints at its prompt's end and its answer's.
+    try Fill.blocks(&cache, s, 2);
+    var snap = try cache.snapshot();
+    const floor = snap.ringFloor();
+    snap.deinit();
+    try testing.expect(floor > 230 and floor <= 390);
+    const cps2 = try testing.allocator.alloc(SSMCheckpoint, 2);
+    cps2[0] = try transformer_mod.captureSsmCheckpoint(testing.allocator, &srcs[4], 390, s);
+    cps2[1] = try transformer_mod.captureSsmCheckpoint(testing.allocator, &srcs[5], 398, s);
+    _ = try hc.commitWithSsm(&cache, toks[0..400], false, cps2, null, null);
+    try testing.expectEqual(@as(usize, 1), hc.entryCount());
+
+    // A prompt that leaves the entry inside the answer restores at the answer's prompt end.
+    var next = toks;
+    for (next[395..]) |*t| t.* = 7;
+    var target_cache = try KVCache.init(testing.allocator, 1);
+    defer target_cache.deinit();
+    var target_ssm = pcEmptySsm();
+    defer pcFreeHybrid(&target_ssm);
+    var moe_off: usize = 0;
+    const r = try hc.lookupAndRestore(&target_cache, &moe_off, &target_ssm, s, &next, false, &.{}, null, null);
+    try testing.expectEqual(@as(usize, 390), r.matched);
+}
+
+/// An 8-row window over a ring that keeps 64 rows, written 50 rows at a time; a row holds its own position.
+fn pcFillRing(c: *KVCache, st: mlx.mlx_stream, from: usize, n: usize) !void {
+    for (0..n) |b| {
+        var flat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(flat);
+        const lo: f64 = @floatFromInt(from + b * 50);
+        try mlx.check(mlx.mlx_arange(&flat, lo, lo + 50, 1.0, .float32, st));
+        var k = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k);
+        try mlx.check(mlx.mlx_reshape(&k, flat, &[_]c_int{ 1, 1, 50, 1 }, 4, st));
+        var view = try c.updateSliding(0, k, k, st, 8 + 50 - 1, 8, 64);
+        view.deinit();
+    }
+}
+
+/// The sum of the positions a restored ring holds, and its first row.
+fn pcRingRows(ring: *const transformer_mod.KVCacheEntry, s: mlx.mlx_stream) !struct { sum: f32, base: usize } {
+    var sum = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sum);
+    try mlx.check(mlx.mlx_sum(&sum, ring.keys, false, s));
+    _ = mlx.mlx_array_eval(sum);
+    var got: f32 = 0;
+    _ = mlx.mlx_array_item_float32(&got, sum);
+    return .{ .sum = got, .base = ring.base };
+}
+
+test "HotPrefixCache: a prompt that leaves a long answer early restores the rings' rows kept at its prompt end" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var toks: [1000]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i + 11);
+    var srcs: [2][3]SSMCacheEntry = .{ pcBuildHybrid(s, 100.0, 500.0), pcBuildHybrid(s, 200.0, 900.0) };
+    defer for (&srcs) |*e| pcFreeHybrid(e);
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+
+    // A 200-token prompt whose last checkpoint sits at 190, then an 800-token answer that moves the ring past it.
+    var cache = try KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    try pcFillRing(&cache, s, 0, 4);
+    const cps = try testing.allocator.alloc(SSMCheckpoint, 2);
+    cps[0] = try transformer_mod.captureSsmCheckpoint(testing.allocator, &srcs[0], 190, s);
+    const tail = try cache.ringTail(190, s);
+    try testing.expect(tail != null);
+    try pcFillRing(&cache, s, 200, 16);
+    cps[1] = try transformer_mod.captureSsmCheckpoint(testing.allocator, &srcs[1], 998, s);
+    var snap = try cache.snapshot();
+    const floor = snap.ringFloor();
+    snap.deinit();
+    try testing.expect(floor > 250);
+    _ = try hc.commitWithMediaState(&cache, &toks, false, &.{}, 0, cps, null, null, 200, tail);
+
+    // The next prompt leaves the answer at 250, under the entry's ring floor: it resumes at the prompt's checkpoint.
+    var next = toks;
+    for (next[250..]) |*t| t.* = 7;
+    var target_cache = try KVCache.init(testing.allocator, 1);
+    defer target_cache.deinit();
+    var target_ssm = pcEmptySsm();
+    defer pcFreeHybrid(&target_ssm);
+    var moe_off: usize = 0;
+    const r = try hc.lookupAndRestore(&target_cache, &moe_off, &target_ssm, s, &next, false, &.{}, null, null);
+    try testing.expectEqual(@as(usize, 190), r.matched);
+    try testing.expectEqual(@as(usize, 190), target_cache.entries[0].offset);
+    // The window behind 190 is rows 128..189 (from a 32-row boundary, 32 rows of slack): their positions sum to 9827.
+    const rows = try pcRingRows(&target_cache.entries[0], s);
+    try testing.expectEqual(@as(usize, 128), rows.base);
+    try testing.expectApproxEqAbs(@as(f32, 9827), rows.sum, 1e-3);
+}
+
+test "HotPrefixCache: a plain-attention ring restores at the prompt's end after a long answer moved it" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var toks: [1000]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i + 11);
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+
+    // A 200-token prompt, its rings' end kept, then an 800-token answer.
+    var cache = try KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    try pcFillRing(&cache, s, 0, 4);
+    const tail = try cache.ringTail(null, s);
+    try pcFillRing(&cache, s, 200, 16);
+    _ = try hc.commitWithMediaState(&cache, &toks, false, &.{}, 0, null, null, null, 200, tail);
+
+    // The next prompt drops the answer (a template that drops the thought): it shares the prompt and resumes there.
+    var next: [260]u32 = undefined;
+    @memcpy(next[0..200], toks[0..200]);
+    for (next[200..]) |*t| t.* = 7;
+    var target_cache = try KVCache.init(testing.allocator, 1);
+    defer target_cache.deinit();
+    var moe_off: usize = 0;
+    const r = try hc.lookupAndRestore(&target_cache, &moe_off, null, s, &next, false, &.{}, null, null);
+    try testing.expectEqual(@as(usize, 200), r.matched);
+    const rows = try pcRingRows(&target_cache.entries[0], s);
+    try testing.expectEqual(@as(usize, 160), rows.base);
+    try testing.expectApproxEqAbs(@as(f32, 7180), rows.sum, 1e-3);
+}
+
+test "HotPrefixCache: the cap thins the checkpoint the ring tail restores at last" {
+    const a = testing.allocator;
+    var hc = HotPrefixCache.initWithMem(a, 4, 0);
+    defer hc.deinit();
+    hc.ssm_checkpoint_max = 4;
+    const old = try a.alloc(SSMCheckpoint, 3);
+    for (old, [_]usize{ 100, 400, 700 }) |*c, p| c.* = .{ .pos = p, .layers = try a.alloc(transformer_mod.SSMCacheEntrySnapshot, 0) };
+    const new = try a.alloc(SSMCheckpoint, 2);
+    for (new, [_]usize{ 905, 910 }) |*c, p| c.* = .{ .pos = p, .layers = try a.alloc(transformer_mod.SSMCacheEntrySnapshot, 0) };
+    var tail: KVCacheSnapshot = .{ .entries = try a.alloc(transformer_mod.KVCacheEntry, 0), .step = 905, .allocator = a, .config = transformer_mod.KVQuantConfig.dense };
+    defer tail.deinit();
+    // Bar: 905 sits closest to its neighbours, so a plain thin drops it first; the tail keeps it.
+    const merged = (try hc.mergeCheckpointLists(old, new, null, 0, &tail)).?;
+    defer {
+        for (merged) |*c| c.deinit(a);
+        a.free(merged);
+    }
+    try testing.expectEqual(@as(usize, 4), merged.len);
+    var kept = false;
+    for (merged) |c| kept = kept or c.pos == 905;
+    try testing.expect(kept);
 }
 
 test "HotPrefixCache: a revised budget evicts down to fit and a raised one keeps everything" {
@@ -6990,7 +7932,7 @@ test "HotPrefixCache: a failed commit still frees the checkpoints it was handed 
     const cps = try testing.allocator.alloc(SSMCheckpoint, 1);
     cps[0] = .{ .pos = 4, .layers = try testing.allocator.alloc(transformer_mod.SSMCacheEntrySnapshot, 0) };
     var toks = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 };
-    try testing.expectError(error.OutOfMemory, hc.commitWithMediaState(&src, &toks, false, &.{}, 0, cps, null, null, toks.len));
+    try testing.expectError(error.OutOfMemory, hc.commitWithMediaState(&src, &toks, false, &.{}, 0, cps, null, null, toks.len, null));
     // No frees here: the cache owns the checkpoints on every outcome.
 }
 
@@ -7880,7 +8822,7 @@ test "HotPrefixCache: inherit of a greedy continuation stops at the prompt" {
     var heir_cache = try KVCache.init(testing.allocator, 3);
     defer heir_cache.deinit();
     try testFillCache(&heir_cache, s, 3, heir_toks.len);
-    _ = try hc.commitWithMediaState(&heir_cache, &heir_toks, false, &.{}, 0, null, null, null, prompt_len);
+    _ = try hc.commitWithMediaState(&heir_cache, &heir_toks, false, &.{}, 0, null, null, null, prompt_len, null);
 
     var found = false;
     for (hc.entries.items) |*e| {
@@ -11363,7 +12305,7 @@ test "an image turn persists its full media-keyed prefix to the SSD tier" {
                 cps = try testing.allocator.alloc(SSMCheckpoint, positions.len);
                 for (positions, cps.?) |p, *cp| cp.* = try transformer_mod.captureSsmCheckpoint(testing.allocator, &src, p, s);
             }
-            _ = try hc.commitWithMediaState(&cache, &tokens, false, &media, 0, cps, null, null, tokens.len);
+            _ = try hc.commitWithMediaState(&cache, &tokens, false, &media, 0, cps, null, null, tokens.len, null);
             hc.flushPendingDisk(s);
         }
         // A cold RAM tier (idle unload, restart) holds nothing of its own: the record
@@ -11435,7 +12377,7 @@ test "HotPrefixCache v9: a media turn persists media-keyed deep state; same span
         const cps = try testing.allocator.alloc(SSMCheckpoint, 2);
         cps[0] = try transformer_mod.captureSsmCheckpoint(testing.allocator, &src300, 300, s);
         cps[1] = try transformer_mod.captureSsmCheckpoint(testing.allocator, &src512, 512, s);
-        _ = try hc.commitWithMediaState(&cache, &tokens, false, &spans, 0, cps, null, null, 600);
+        _ = try hc.commitWithMediaState(&cache, &tokens, false, &spans, 0, cps, null, null, 600, null);
         try testing.expect(hc.disk_dirty);
         hc.flushPendingDisk(s);
         try testing.expect(!hc.disk_dirty);
@@ -11525,8 +12467,16 @@ const ModuleFake = struct {
         bytes: u64 = 40,
         frees: usize = 0,
 
-        fn put(self: *Snap, cache: *HotPrefixCache, binding: ModuleBinding, media: []const MediaSpan) !CommitStatus {
-            return cache.commitModule(binding, self, self.ids, self.key, media, false, kv_quant.KVQuantConfig.dense, 0);
+        fn put(self: *Snap, cache: *HotPrefixCache, binding: ModuleBinding, media: []const MediaSpan) !ModuleCommitStatus {
+            return self.putSession(cache, binding, media, 0);
+        }
+
+        fn putSession(self: *Snap, cache: *HotPrefixCache, binding: ModuleBinding, media: []const MediaSpan, session: u64) !ModuleCommitStatus {
+            return self.putAs(cache, binding, media, session, false, kv_quant.KVQuantConfig.dense);
+        }
+
+        fn putAs(self: *Snap, cache: *HotPrefixCache, binding: ModuleBinding, media: []const MediaSpan, session: u64, has_tools: bool, quant: kv_quant.KVQuantConfig) !ModuleCommitStatus {
+            return cache.commitModule(binding, self, self.ids, self.key, media, has_tools, quant, 0, session);
         }
     };
     const Rows = struct { start: usize, key: u64 };
@@ -11680,7 +12630,7 @@ test "HotPrefixCache module: longest exact checkpoint wins and KV lookup cannot 
     try testing.expectEqual(@as(usize, 0), cache.restoreModule(binding, 42, 0));
     var long: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10 };
     var short: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2 }, .key = 3 };
-    try testing.expectEqual(CommitStatus{ .ok = 4 }, try long.put(&cache, binding, &.{}));
+    try testing.expectEqual(@as(usize, 4), (try long.put(&cache, binding, &.{})).ok.n);
     _ = try short.put(&cache, binding, &.{});
     const hit = cache.findModuleMatch(binding, &.{ 1, 2, 3, 4, 5 }, false, &.{}, null, kv_quant.KVQuantConfig.dense).?;
     try testing.expectEqual(@as(usize, 4), hit.n);
@@ -11750,6 +12700,46 @@ test "HotPrefixCache module: an entry that outruns the prompt or leaves it is re
     try testing.expectEqual(@as(usize, 1200), cache.findWholeModuleMatch(binding, &far, false, &.{}, null, dense).?.n);
 }
 
+test "HotPrefixCache module: a keyed request is never restored through a cut, a plain one with the same shape still is" {
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const plain = fake.bind(&bound, &xfm);
+    var keyed = plain;
+    keyed.variant = 5;
+    const dense = kv_quant.KVQuantConfig.dense;
+    var ids: [2000]u32 = undefined;
+    for (&ids, 0..) |*x, i| x.* = @intCast(i % 251 + 1);
+    const keyOf = struct {
+        fn f(xs: []const u32) u64 {
+            var k: u64 = 0;
+            for (xs) |x| k += x;
+            return k;
+        }
+    }.f;
+    var prompt: [1600]u32 = @splat(300);
+    @memcpy(prompt[0..1501], ids[0..1501]);
+    // An imported entry holds no direction arrays, so a cut would replay its window plain under a keyed request.
+    for ([_]ModuleBinding{ plain, keyed }) |binding| {
+        var cache = HotPrefixCache.init(testing.allocator, 4);
+        defer cache.deinit();
+        var long: ModuleFake.Snap = .{ .owner = &fake, .ids = &ids, .key = keyOf(&ids) };
+        _ = try long.put(&cache, binding, &.{});
+        const hit = cache.findModuleMatch(binding, &prompt, false, &.{}, null, dense);
+        if (binding.variant == 0) {
+            try testing.expectEqual(@as(usize, 1501), hit.?.cut);
+            continue;
+        }
+        try testing.expect(hit == null);
+        // A whole entry still serves it.
+        var mid: ModuleFake.Snap = .{ .owner = &fake, .ids = ids[0..1200], .key = keyOf(ids[0..1200]) };
+        _ = try mid.put(&cache, binding, &.{});
+        const whole = cache.findModuleMatch(binding, &prompt, false, &.{}, null, dense).?;
+        try testing.expectEqual(@as(usize, 0), whole.cut);
+        try testing.expectEqual(@as(usize, 1200), whole.n);
+    }
+}
+
 test "HotPrefixCache module: a decode-end entry lasts until its conversation commits past its prompt" {
     var fake: ModuleFake = .{};
     var bound: plugin_driver.Bound = undefined;
@@ -11762,7 +12752,7 @@ test "HotPrefixCache module: a decode-end entry lasts until its conversation com
     var boundary: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3 }, .key = 6 };
     var tail: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4, 5, 6 }, .key = 21 };
     _ = try boundary.put(&cache, binding, &.{});
-    _ = try cache.commitModuleTail(binding, &tail, tail.ids, tail.key, &.{}, false, dense, 0, 4);
+    _ = try cache.commitModuleTail(binding, &tail, tail.ids, tail.key, &.{}, false, dense, 0, 0, 4, 0);
     try testing.expectEqual(@as(usize, 2), cache.entries.items.len);
     try testing.expectEqual(@as(usize, 6), cache.findModuleMatch(binding, &.{ 1, 2, 3, 4, 5, 6, 7 }, false, &.{}, null, dense).?.n);
     // The same prompt again (a regenerate): its boundary leaves the old tail alone, its own tail replaces it.
@@ -11770,7 +12760,7 @@ test "HotPrefixCache module: a decode-end entry lasts until its conversation com
     _ = try again.put(&cache, binding, &.{});
     try testing.expectEqual(@as(usize, 0), tail.frees);
     var other: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4, 9 }, .key = 19 };
-    _ = try cache.commitModuleTail(binding, &other, other.ids, other.key, &.{}, false, dense, 0, 4);
+    _ = try cache.commitModuleTail(binding, &other, other.ids, other.key, &.{}, false, dense, 0, 0, 4, 0);
     try testing.expectEqual(@as(usize, 1), tail.frees);
     // The next turn's boundary reaches past the prompt: the tail it rendered differently is dropped.
     var next: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4, 8, 8 }, .key = 26 };
@@ -11781,14 +12771,14 @@ test "HotPrefixCache module: a decode-end entry lasts until its conversation com
     // Room: a tail is the first to go for any commit, and takes no prompt boundary's place itself.
     cache.max_kv_bytes = 120;
     var tail2: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4, 8, 8, 8, 5 }, .key = 39 };
-    _ = try cache.commitModuleTail(binding, &tail2, tail2.ids, tail2.key, &.{}, false, dense, 0, 7);
+    _ = try cache.commitModuleTail(binding, &tail2, tail2.ids, tail2.key, &.{}, false, dense, 0, 0, 7, 0);
     try testing.expectEqual(@as(u64, 120), cache.current_kv_bytes);
     var far: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 70, 71 }, .key = 141 };
     _ = try far.put(&cache, binding, &.{});
     try testing.expectEqual(@as(usize, 1), tail2.frees);
     try testing.expectEqual(@as(usize, 0), next.frees + again.frees);
     var tail3: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 70, 71, 72, 73 }, .key = 286 };
-    try testing.expectEqual(CommitStatus.declined, try cache.commitModuleTail(binding, &tail3, tail3.ids, tail3.key, &.{}, false, dense, 0, 3));
+    try testing.expectEqual(ModuleCommitStatus.declined, try cache.commitModuleTail(binding, &tail3, tail3.ids, tail3.key, &.{}, false, dense, 0, 0, 3, 0));
     try testing.expectEqual(@as(usize, 1), tail3.frees);
     try testing.expectEqual(@as(usize, 0), far.frees + next.frees);
 }
@@ -11832,7 +12822,7 @@ test "HotPrefixCache module: an ineligible longer checkpoint cannot hide a short
             .key = if (case == .prefix_key) 99 else if (case == .ids) 24 else 18,
         };
         var short: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2 }, .key = 3 };
-        _ = try cache.commitModule(binding, &long, long.ids, long.key, &media, case == .tools, if (case == .quant) kv_quant.KVQuantConfig.affine(4) else kv_quant.KVQuantConfig.dense, 0);
+        _ = try cache.commitModule(binding, &long, long.ids, long.key, &media, case == .tools, if (case == .quant) kv_quant.KVQuantConfig.affine(4) else kv_quant.KVQuantConfig.dense, 0, 0);
         _ = try short.put(&cache, binding, &media);
         const prompt: []const u32 = switch (case) {
             .equal_length => &.{ 1, 2, 3, 4 },
@@ -12065,17 +13055,17 @@ test "HotPrefixCache module: oversized disabled and malformed commits free the w
     var kept: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2 }, .key = 3 };
     _ = try kept.put(&cache, binding, &.{});
     var huge: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 8, 9 }, .key = 17, .bytes = 61 };
-    try testing.expectEqual(@as(CommitStatus, .declined), try huge.put(&cache, binding, &.{}));
+    try testing.expectEqual(ModuleCommitStatus.declined, try huge.put(&cache, binding, &.{}));
     try testing.expectEqual(@as(usize, 1), huge.frees);
     try testing.expectEqual(@as(usize, 0), kept.frees);
     try testing.expectEqual(@as(u64, 40), cache.current_kv_bytes);
     var bad: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 8, 9 }, .key = 17 };
-    try testing.expectEqual(@as(CommitStatus, .declined), try cache.commitModule(binding, &bad, &.{ 8, 10 }, 17, &.{}, false, kv_quant.KVQuantConfig.dense, 0));
+    try testing.expectEqual(ModuleCommitStatus.declined, try cache.commitModule(binding, &bad, &.{ 8, 10 }, 17, &.{}, false, kv_quant.KVQuantConfig.dense, 0, 0));
     try testing.expectEqual(@as(usize, 1), bad.frees);
     var disabled = HotPrefixCache.init(testing.allocator, 0);
     defer disabled.deinit();
     var declined: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 8, 9 }, .key = 17 };
-    try testing.expectEqual(@as(CommitStatus, .declined), try declined.put(&disabled, binding, &.{}));
+    try testing.expectEqual(ModuleCommitStatus.declined, try declined.put(&disabled, binding, &.{}));
     try testing.expectEqual(@as(usize, 1), declined.frees);
     try testing.expect(cache.findModuleMatch(binding, &.{}, false, &.{}, null, kv_quant.KVQuantConfig.dense) == null);
     try testing.expect(cache.findModuleMatch(binding, &.{1}, false, &.{}, null, kv_quant.KVQuantConfig.dense) == null);
@@ -12100,7 +13090,7 @@ test "HotPrefixCache module: a snapshot over the byte budget is declined with a 
     var cache = HotPrefixCache.initWithMem(testing.allocator, 2, 3 << 20);
     defer cache.deinit();
     var huge: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 8, 9 }, .key = 17, .bytes = 4 << 20 };
-    try testing.expectEqual(@as(CommitStatus, .declined), try huge.put(&cache, binding, &.{}));
+    try testing.expectEqual(ModuleCommitStatus.declined, try huge.put(&cache, binding, &.{}));
     const text = try tmp.dir.readFileAlloc(testing.io, "s.log", testing.allocator, .limited(4096));
     defer testing.allocator.free(text);
     try testing.expect(std.mem.indexOf(u8, text, "skipped module snapshot (2 tokens, 4.00 MB; 3.00 MB budget)") != null);
@@ -12195,7 +13185,6 @@ test "HotPrefixCache module: loaded instance gate keeps pipeline and streamed pa
     cfg.dist_shard = null;
 }
 
-
 test "HotPrefixCache module: incoming workload pays for eviction before an older conversation" {
     var fake: ModuleFake = .{};
     var bound: plugin_driver.Bound = undefined;
@@ -12210,7 +13199,7 @@ test "HotPrefixCache module: incoming workload pays for eviction before an older
         .{ .owner = &fake, .ids = &.{ 5, 6 }, .key = 11 },
     };
     for (&snaps, 0..) |*snap, i| {
-        _ = try cache.commitModule(binding, snap, snap.ids, snap.key, &.{}, false, kv_quant.KVQuantConfig.dense, if (i == 0) 202 else 101);
+        _ = try cache.commitModule(binding, snap, snap.ids, snap.key, &.{}, false, kv_quant.KVQuantConfig.dense, if (i == 0) 202 else 101, 0);
     }
     try testing.expectEqual(@as(usize, 0), snaps[0].frees);
     try testing.expectEqual(@as(usize, 1), snaps[1].frees);
@@ -12267,7 +13256,7 @@ test "HotPrefixCache module: count or byte pressure with only checked-out surviv
         defer cache.deinit();
         try pcAppendCheckedOut(&cache, &.{ 8, 9 }, 40, 1);
         var snap: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2 }, .key = 3 };
-        try testing.expectEqual(@as(CommitStatus, .declined), try snap.put(&cache, binding, &.{}));
+        try testing.expectEqual(ModuleCommitStatus.declined, try snap.put(&cache, binding, &.{}));
         try testing.expectEqual(@as(usize, 1), snap.frees);
         try testing.expectEqual(@as(usize, 1), cache.entryCount());
         try testing.expectEqual(@as(u64, 40), cache.current_kv_bytes);
@@ -12422,7 +13411,7 @@ test "a module snapshot over the byte budget is held for the SSD tier: served fr
     // Over the budget: it takes the cache whole, is billed (admission sees it) and the next turn restores it.
     var huge = ModuleDiskTest.snap(&fake, &ids);
     huge.bytes = 4 << 20;
-    try testing.expectEqual(CommitStatus{ .ok = 513 }, try huge.put(&hc, binding, &.{}));
+    try testing.expectEqual(@as(usize, 513), (try huge.put(&hc, binding, &.{})).ok.n);
     try testing.expectEqual(@as(usize, 1), hc.entryCount());
     try testing.expectEqual(@as(u64, 4 << 20), hc.residentBytes());
     var longer: [520]u32 = undefined;
@@ -12444,7 +13433,7 @@ test "a module snapshot over the byte budget is held for the SSD tier: served fr
     // Under the tier's persist floor there is nowhere to hold it for: declined, as without a tier.
     var stub = ModuleDiskTest.snap(&fake, ids[0..8]);
     stub.bytes = 4 << 20;
-    try testing.expectEqual(@as(CommitStatus, .declined), try stub.put(&hc, binding, &.{}));
+    try testing.expectEqual(ModuleCommitStatus.declined, try stub.put(&hc, binding, &.{}));
     try testing.expectEqual(@as(usize, 0), hc.entryCount());
 }
 
@@ -12457,9 +13446,9 @@ test "under-floor module commits remain RAM-only" {
     const binding = fake.bind(&bound, &xfm);
     var hc = try ModuleDiskTest.init(&tmp, 2);
     defer hc.deinit();
-    try testing.expectEqual(@as(CommitStatus, .declined), try hc.commitModule(binding, null, &.{ 1, 2 }, 3, &.{}, false, kv_quant.KVQuantConfig.dense, 0));
+    try testing.expectEqual(ModuleCommitStatus.declined, try hc.commitModule(binding, null, &.{ 1, 2 }, 3, &.{}, false, kv_quant.KVQuantConfig.dense, 0, 0));
     var snap = ModuleDiskTest.snap(&fake, &.{ 1, 2 });
-    try testing.expectEqual(@as(CommitStatus, .{ .ok = 2 }), try snap.put(&hc, binding, &.{}));
+    try testing.expectEqual(@as(usize, 2), (try snap.put(&hc, binding, &.{})).ok.n);
     try testing.expectEqual(@as(usize, 0), fake.exports);
     try testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
     const hit = hc.findModuleMatch(binding, &.{ 1, 2, 3 }, false, &.{}, null, kv_quant.KVQuantConfig.dense).?;
@@ -12483,7 +13472,7 @@ test "module registration OOM preserves RAM" {
     var snap = ModuleDiskTest.snap(&fake, ids[0..512]);
     const result = try snap.put(&hc, binding, &.{});
     hc.disk.?.allocator = testing.allocator;
-    try testing.expectEqual(@as(CommitStatus, .{ .ok = 512 }), result);
+    try testing.expectEqual(@as(usize, 512), result.ok.n);
     try testing.expect(failing.has_induced_failure);
     try testing.expectEqual(@as(usize, 0), snap.frees);
     try testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
@@ -13039,4 +14028,830 @@ test "HotPrefixCache: a whole-prompt plugin's checkpoint, stored through CacheOp
         try testing.expectEqual(@as(usize, 6), hit.matched);
     }
     try testing.expectEqualStrings("", try pcSsmDiffField(s, &restored[0], &restored[1]));
+}
+
+test "HotPrefixCache module: a session's tip is its newest committed entry, never a rung or another session's" {
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var cache = HotPrefixCache.init(testing.allocator, 8);
+    defer cache.deinit();
+    var a_short: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2 }, .key = 3 };
+    var a_long: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10 };
+    var b_fork: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 5 }, .key = 11 };
+    _ = try a_short.putSession(&cache, binding, &.{}, 7);
+    _ = try a_long.putSession(&cache, binding, &.{}, 7);
+    _ = try b_fork.putSession(&cache, binding, &.{}, 8);
+
+    const tip_a = cache.findSessionTip(7).?;
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4 }, tip_a.tokens);
+    try testing.expectEqual(@as(u64, 7), tip_a.session);
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 5 }, cache.findSessionTip(8).?.tokens);
+    try testing.expectEqual(@as(?HotPrefixCache.RamModuleHit, null), cache.findSessionTip(9));
+    try testing.expectEqual(@as(?HotPrefixCache.RamModuleHit, null), cache.findSessionTip(0));
+}
+
+test "HotPrefixCache module: a session tip keeps its image spans and an untagged commit is no tip" {
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var cache = HotPrefixCache.init(testing.allocator, 4);
+    defer cache.deinit();
+    const media = [_]MediaSpan{.{ .start = 1, .key = 0xA11CE }};
+    var image: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10 };
+    var plain: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 7, 8 }, .key = 15 };
+    _ = try image.putSession(&cache, binding, &media, 5);
+    _ = try plain.put(&cache, binding, &.{});
+    try testing.expectEqualSlices(MediaSpan, &media, cache.findSessionTip(5).?.media);
+    try testing.expectEqual(@as(?HotPrefixCache.RamModuleHit, null), cache.findSessionTip(6));
+}
+
+test "HotPrefixCache module: the same tokens under a changed image are not covered by the entry" {
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var cache = HotPrefixCache.init(testing.allocator, 4);
+    defer cache.deinit();
+    const media = [_]MediaSpan{.{ .start = 1, .key = 8 }};
+    const changed = [_]MediaSpan{.{ .start = 1, .key = 9 }};
+    var snap: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10 };
+    _ = try snap.put(&cache, binding, &media);
+    const dense = kv_quant.KVQuantConfig.dense;
+    try testing.expect(cache.hasModuleCovering(binding, &.{ 1, 2, 3, 4 }, &media, false, dense));
+    try testing.expect(cache.hasModuleCovering(binding, &.{ 1, 2 }, &media, false, dense));
+    try testing.expect(!cache.hasModuleCovering(binding, &.{ 1, 2, 3, 4 }, &changed, false, dense));
+    try testing.expect(!cache.hasModuleCovering(binding, &.{ 1, 2, 3, 4 }, &.{}, false, dense));
+}
+
+test "HotPrefixCache module: a session's tip is its prompt boundary, not the decode-end tail that follows it" {
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var cache = HotPrefixCache.init(testing.allocator, 8);
+    defer cache.deinit();
+    const dense = kv_quant.KVQuantConfig.dense;
+    var rung: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2 }, .key = 3 };
+    var boundary: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10 };
+    var tail: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4, 5, 6 }, .key = 21 };
+    _ = try rung.putSession(&cache, binding, &.{}, 7);
+    _ = try boundary.putSession(&cache, binding, &.{}, 7);
+    _ = try cache.commitModuleTail(binding, &tail, tail.ids, tail.key, &.{}, false, dense, 0, 7, 4, 0);
+
+    const tip = cache.findSessionTip(7).?;
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4 }, tip.tokens);
+    try testing.expectEqual(@as(usize, 0), tip.payload.tail_from);
+}
+
+test "HotPrefixCache module: a session export's tail is its own decode-end entry past its tip, else none" {
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var cache = HotPrefixCache.init(testing.allocator, 8);
+    defer cache.deinit();
+    const dense = kv_quant.KVQuantConfig.dense;
+    var other: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 5 }, .key = 11 };
+    var boundary: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10 };
+    var tail: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4, 5, 6 }, .key = 21 };
+    var stray: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 9, 9, 9 }, .key = 27 };
+    // A longer prompt's tail on the same conversation: another turn's or session's reply.
+    var longer: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, .key = 36 };
+    _ = try other.putSession(&cache, binding, &.{}, 8);
+    const seq_7 = (try boundary.putSession(&cache, binding, &.{}, 7)).ok.seq;
+    _ = try cache.commitModuleTail(binding, &longer, longer.ids, longer.key, &.{}, false, dense, 0, 9, 7, 0);
+    _ = try cache.commitModuleTail(binding, &tail, tail.ids, tail.key, &.{}, false, dense, 0, 7, 5, seq_7);
+    _ = try cache.commitModuleTail(binding, &stray, stray.ids, stray.key, &.{}, false, dense, 0, 0, 2, 0);
+    try testing.expectEqual(@as(usize, 0), longer.frees);
+
+    // A same-box continuation restores the tail; the export sends it too, so a move loses no reply.
+    const sent = cache.ramTailOfTip(cache.sessionTip(7).?, 7).?;
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5, 6 }, sent.tokens);
+    try testing.expectEqual(@as(u64, 7), sent.session);
+    // The tip itself stays the prompt boundary.
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4 }, cache.findSessionTip(7).?.tokens);
+    // A session with no tail past its boundary has none.
+    try testing.expectEqual(@as(?HotPrefixCache.RamModuleHit, null), cache.ramTailOfTip(cache.sessionTip(8).?, 8));
+}
+
+test "HotPrefixCache module: a session's tail must match its boundary's context and its request's boundary commit" {
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var cache = HotPrefixCache.init(testing.allocator, 8);
+    defer cache.deinit();
+    const dense = kv_quant.KVQuantConfig.dense;
+    var boundary: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10 };
+    const seq_1 = (try boundary.putSession(&cache, binding, &.{}, 7)).ok.seq;
+    try testing.expect(seq_1 != 0);
+    // Another tools setting, quant config or variant on the same tokens is another context: never the tail.
+    var tools: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4, 5, 6 }, .key = 21 };
+    _ = try cache.commitModuleTail(binding, &tools, tools.ids, tools.key, &.{}, true, dense, 0, 7, 5, seq_1);
+    try testing.expectEqual(@as(?HotPrefixCache.RamModuleHit, null), cache.ramTailOfTip(cache.sessionTip(7).?, 7));
+    var quant: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4, 5, 7 }, .key = 22 };
+    _ = try cache.commitModuleTail(binding, &quant, quant.ids, quant.key, &.{}, false, kv_quant.KVQuantConfig.affine(4), 0, 7, 5, seq_1);
+    try testing.expectEqual(@as(?HotPrefixCache.RamModuleHit, null), cache.ramTailOfTip(cache.sessionTip(7).?, 7));
+    var other_variant = binding;
+    other_variant.variant = 99;
+    var variant: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4, 5, 8 }, .key = 23 };
+    _ = try cache.commitModuleTail(other_variant, &variant, variant.ids, variant.key, &.{}, false, dense, 0, 7, 5, seq_1);
+    try testing.expectEqual(@as(?HotPrefixCache.RamModuleHit, null), cache.ramTailOfTip(cache.sessionTip(7).?, 7));
+
+    // A retry commits the boundary again (seq 2) and its tail; the cancelled first request's tail lands later.
+    var again: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10 };
+    const seq_2 = (try again.putSession(&cache, binding, &.{}, 7)).ok.seq;
+    try testing.expect(seq_2 > seq_1);
+    var retry_tail: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4, 9, 9 }, .key = 28 };
+    _ = try cache.commitModuleTail(binding, &retry_tail, retry_tail.ids, retry_tail.key, &.{}, false, dense, 0, 7, 5, seq_2);
+    var late_tail: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4, 5, 5 }, .key = 20 };
+    _ = try cache.commitModuleTail(binding, &late_tail, late_tail.ids, late_tail.key, &.{}, false, dense, 0, 7, 5, seq_1);
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 9, 9 }, cache.ramTailOfTip(cache.sessionTip(7).?, 7).?.tokens);
+}
+
+test "HotPrefixCache module: two sessions that share a boundary and diverge after it each export their own tail" {
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var cache = HotPrefixCache.init(testing.allocator, 8);
+    defer cache.deinit();
+    const dense = kv_quant.KVQuantConfig.dense;
+    // Session 7 sends 1 2 3 4 5 and gets 6; session 8 sends 1 2 3 4 9 and gets 7. Both boundaries are 1 2 3 4.
+    var boundary_7: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10 };
+    var tail_7: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4, 5, 6 }, .key = 21 };
+    var boundary_8: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10 };
+    var tail_8: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4, 9, 7 }, .key = 26 };
+    // An untagged request on the same boundary, newest of all.
+    var boundary_0: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10 };
+    var tail_0: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4, 8, 8 }, .key = 26 };
+    const seq_7 = (try boundary_7.putSession(&cache, binding, &.{}, 7)).ok.seq;
+    _ = try cache.commitModuleTail(binding, &tail_7, tail_7.ids, tail_7.key, &.{}, false, dense, 0, 7, 5, seq_7);
+    const seq_8 = (try boundary_8.putSession(&cache, binding, &.{}, 8)).ok.seq;
+    _ = try cache.commitModuleTail(binding, &tail_8, tail_8.ids, tail_8.key, &.{}, false, dense, 0, 8, 5, seq_8);
+    _ = try boundary_0.put(&cache, binding, &.{});
+    _ = try cache.commitModuleTail(binding, &tail_0, tail_0.ids, tail_0.key, &.{}, false, dense, 0, 0, 5, 0);
+
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5, 6 }, cache.ramTailOfTip(cache.sessionTip(7).?, 7).?.tokens);
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 9, 7 }, cache.ramTailOfTip(cache.sessionTip(8).?, 8).?.tokens);
+
+    // A tip forgotten from memory and read back from the index still finds its resident tail.
+    const tip_8 = cache.sessionTip(8).?;
+    _ = cache.session_tips.remove(8);
+    _ = cache.noteSessionTip(8, .{ .id = tip_8.id, .n = tip_8.n, .variant = tip_8.variant, .seq = tip_8.seq }, false);
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 9, 7 }, cache.ramTailOfTip(cache.sessionTip(8).?, 8).?.tokens);
+
+    // Once a session's own tail is gone, it has none, never another request's tail.
+    for (cache.entries.items, 0..) |e, i| if (std.mem.eql(u32, e.tokens, tail_7.ids)) {
+        cache.evictAt(i, "test");
+        break;
+    };
+    try testing.expectEqual(@as(?HotPrefixCache.RamModuleHit, null), cache.ramTailOfTip(cache.sessionTip(7).?, 7));
+}
+
+test "HotPrefixCache module: another session's longer boundary does not hide a session's own tip" {
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var cache = HotPrefixCache.init(testing.allocator, 8);
+    defer cache.deinit();
+    var a: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2 }, .key = 3 };
+    var b: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10 };
+    _ = try a.putSession(&cache, binding, &.{}, 7);
+    _ = try b.putSession(&cache, binding, &.{}, 8);
+    try testing.expectEqualSlices(u32, &.{ 1, 2 }, cache.findSessionTip(7).?.tokens);
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4 }, cache.findSessionTip(8).?.tokens);
+}
+
+test "HotPrefixCache module: two sessions that commit one prompt both keep their tip" {
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var cache = HotPrefixCache.init(testing.allocator, 8);
+    defer cache.deinit();
+    var a: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3 }, .key = 6 };
+    var b: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3 }, .key = 6 };
+    _ = try a.putSession(&cache, binding, &.{}, 7);
+    _ = try b.putSession(&cache, binding, &.{}, 8);
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3 }, cache.findSessionTip(7).?.tokens);
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3 }, cache.findSessionTip(8).?.tokens);
+}
+
+test "HotPrefixCache module: a session's tip is its newest commit, not its longest" {
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var cache = HotPrefixCache.init(testing.allocator, 8);
+    defer cache.deinit();
+    var long: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10 };
+    var shorter: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3 }, .key = 6 };
+    _ = try long.putSession(&cache, binding, &.{}, 7);
+    _ = try shorter.putSession(&cache, binding, &.{}, 7);
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3 }, cache.findSessionTip(7).?.tokens);
+}
+
+test "HotPrefixCache module: a tip keeps the variant it was committed under, and a declined commit moves nothing" {
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var ablated = binding;
+    ablated.variant = 5;
+    var cache = HotPrefixCache.init(testing.allocator, 8);
+    defer cache.deinit();
+    var first: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2 }, .key = 3 };
+    _ = try first.putSession(&cache, ablated, &.{}, 7);
+    try testing.expectEqual(@as(u64, 5), cache.findSessionTip(7).?.payload.binding.variant);
+
+    var mismatched: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10 };
+    const declined = try cache.commitModule(ablated, &mismatched, &.{ 1, 2, 3 }, mismatched.key, &.{}, false, kv_quant.KVQuantConfig.dense, 0, 7);
+    try testing.expectEqual(ModuleCommitStatus.declined, declined);
+    try testing.expectEqualSlices(u32, &.{ 1, 2 }, cache.findSessionTip(7).?.tokens);
+}
+
+test "HotPrefixCache module: a thinned ladder never drops the rung another session's tip is" {
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var cache = HotPrefixCache.init(testing.allocator, 16);
+    defer cache.deinit();
+    var held: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3 }, .key = 6 };
+    var r2: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2 }, .key = 3 };
+    var r4: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10 };
+    var r6: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4, 5, 6 }, .key = 21 };
+    var r8: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, .key = 36 };
+    _ = try held.putSession(&cache, binding, &.{}, 7);
+    for ([_]*ModuleFake.Snap{ &r2, &r4, &r6, &r8 }) |snap| _ = try snap.putSession(&cache, binding, &.{}, 8);
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3 }, cache.findSessionTip(7).?.tokens);
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, cache.findSessionTip(8).?.tokens);
+}
+
+test "HotPrefixCache module: an import of a boundary an entry holds exactly claims that entry for its session" {
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var cache = HotPrefixCache.init(testing.allocator, 8);
+    defer cache.deinit();
+    const dense = kv_quant.KVQuantConfig.dense;
+    var owner: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10 };
+    _ = try owner.putSession(&cache, binding, &.{}, 7);
+
+    try testing.expect(cache.claimCovering(binding, &.{ 1, 2, 3, 4 }, &.{}, false, dense, 8) != null);
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4 }, cache.findSessionTip(8).?.tokens);
+    try testing.expect(cache.claimCovering(binding, &.{ 1, 2 }, &.{}, false, dense, 9) == null);
+    try testing.expect(cache.findSessionTip(9) == null);
+    try testing.expect(cache.claimCovering(binding, &.{ 9, 9 }, &.{}, false, dense, 10) == null);
+    try testing.expect(cache.findSessionTip(10) == null);
+    try testing.expect(cache.claimCovering(binding, &.{ 1, 2, 3, 4 }, &.{}, false, dense, 0) != null);
+    try testing.expect(cache.findSessionTip(0) == null);
+}
+
+test "HotPrefixCache module: a commit that extends another session's tip keeps that tip's SSD write" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var hc = try ModuleDiskTest.init(&tmp, 4);
+    defer hc.deinit();
+    const ids = ModuleDiskTest.ids(7);
+    var held = ModuleDiskTest.snap(&fake, ids[0..512]);
+    var extension = ModuleDiskTest.snap(&fake, ids[0..513]);
+    _ = try held.putSession(&hc, binding, &.{}, 7);
+    const held_disk_id = hc.entries.items[0].module.?.disk_id.?;
+    _ = try extension.putSession(&hc, binding, &.{}, 8);
+    const cpu = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(cpu);
+    try ModuleDiskTest.finish(&hc, cpu);
+    try testing.expect(hc.disk.?.entryWholeOnDisk(held_disk_id));
+}
+
+test "HotPrefixCache module: a session's tip survives a restart, and a commit after it outranks the persisted record" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    const ids = ModuleDiskTest.ids(7);
+    const other = ModuleDiskTest.ids(9000);
+    const cpu = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var persisted_seq: u64 = 0;
+    {
+        var hc = try ModuleDiskTest.init(&tmp, 4);
+        defer hc.deinit();
+        var first = ModuleDiskTest.snap(&fake, ids[0..512]);
+        var second = ModuleDiskTest.snap(&fake, ids[0..513]);
+        _ = try first.putSession(&hc, binding, &.{}, 7);
+        _ = try second.putSession(&hc, binding, &.{}, 7);
+        try ModuleDiskTest.finish(&hc, cpu);
+        persisted_seq = hc.sessionTip(7).?.seq;
+    }
+    var hc = try ModuleDiskTest.init(&tmp, 4);
+    defer hc.deinit();
+    const restored = hc.sessionTip(7).?;
+    try testing.expectEqual(@as(usize, 513), restored.n);
+    try testing.expectEqual(persisted_seq, restored.seq);
+    try testing.expect(hc.findSessionTip(7) == null);
+    try testing.expect(hc.disk.?.moduleByBoundary(restored.id, restored.n) != null);
+
+    var fresh = ModuleDiskTest.snap(&fake, other[0..512]);
+    _ = try fresh.putSession(&hc, binding, &.{}, 7);
+    try testing.expect(hc.sessionTip(7).?.seq > persisted_seq);
+    try testing.expectEqual(@as(usize, 512), hc.findSessionTip(7).?.tokens.len);
+}
+
+test "HotPrefixCache module: sessions on equal-length prompts under one prefix key each keep their own tokens" {
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var cache = HotPrefixCache.init(testing.allocator, 8);
+    defer cache.deinit();
+    var a: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 0 };
+    var b: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 5, 6, 7, 8 }, .key = 0 };
+    _ = try a.putSession(&cache, binding, &.{}, 7);
+    _ = try b.putSession(&cache, binding, &.{}, 8);
+    const first = cache.findSessionTip(7) orelse return error.TestExpectedTip;
+    const second = cache.findSessionTip(8) orelse return error.TestExpectedTip;
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4 }, first.tokens);
+    try testing.expectEqualSlices(u32, &.{ 5, 6, 7, 8 }, second.tokens);
+}
+
+test "HotPrefixCache module: a tagged import a longer boundary covers is no import of its own boundary, and commits as one" {
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var cache = HotPrefixCache.init(testing.allocator, 8);
+    defer cache.deinit();
+    const dense = kv_quant.KVQuantConfig.dense;
+    var long: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10 };
+    _ = try long.putSession(&cache, binding, &.{}, 7);
+
+    try testing.expect(cache.claimCovering(binding, &.{ 1, 2 }, &.{}, false, dense, 8) == null);
+    var own: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2 }, .key = 3 };
+    _ = try own.putSession(&cache, binding, &.{}, 8);
+    const exported = cache.findSessionTip(8) orelse return error.TestExpectedTip;
+    try testing.expectEqualSlices(u32, &.{ 1, 2 }, exported.tokens);
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4 }, (cache.findSessionTip(7) orelse return error.TestExpectedTip).tokens);
+    try testing.expect(cache.claimCovering(binding, &.{ 1, 2, 3 }, &.{}, false, dense, 0) != null);
+}
+
+test "HotPrefixCache module: a tagged import only a decode-end tail covers still commits its own boundary" {
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var cache = HotPrefixCache.init(testing.allocator, 8);
+    defer cache.deinit();
+    const dense = kv_quant.KVQuantConfig.dense;
+    var boundary: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2 }, .key = 3 };
+    var tail: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10 };
+    _ = try boundary.putSession(&cache, binding, &.{}, 7);
+    _ = try cache.commitModuleTail(binding, &tail, tail.ids, tail.key, &.{}, false, dense, 0, 7, 2, 0);
+
+    try testing.expect(cache.claimCovering(binding, &.{ 1, 2, 3 }, &.{}, false, dense, 8) == null);
+    var own: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3 }, .key = 6 };
+    _ = try own.putSession(&cache, binding, &.{}, 8);
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3 }, (cache.findSessionTip(8) orelse return error.TestExpectedTip).tokens);
+}
+
+test "HotPrefixCache module: two sessions that share one checkpoint both keep their tip across a restart" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    const ids = ModuleDiskTest.ids(7);
+    const cpu = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(cpu);
+    {
+        var hc = try ModuleDiskTest.init(&tmp, 4);
+        defer hc.deinit();
+        var first = ModuleDiskTest.snap(&fake, ids[0..512]);
+        var second = ModuleDiskTest.snap(&fake, ids[0..512]);
+        _ = try first.putSession(&hc, binding, &.{}, 7);
+        _ = try second.putSession(&hc, binding, &.{}, 8);
+        try ModuleDiskTest.finish(&hc, cpu);
+    }
+    var hc = try ModuleDiskTest.init(&tmp, 4);
+    defer hc.deinit();
+    const a = hc.sessionTip(7) orelse return error.TestExpectedTip;
+    const b = hc.sessionTip(8) orelse return error.TestExpectedTip;
+    try testing.expectEqual(a.id, b.id);
+    const record = hc.disk.?.moduleByBoundary(a.id, a.n) orelse return error.TestExpectedRecord;
+    try testing.expectEqual(@as(usize, 512), record.tokens.len);
+}
+
+test "HotPrefixCache module: a session past the in-memory index still resolves from the persisted one" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    const cpu = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var hc = try ModuleDiskTest.init(&tmp, 8);
+    defer hc.deinit();
+    hc.session_tip_cap = 2;
+    const first_ids = ModuleDiskTest.ids(7);
+    const second_ids = ModuleDiskTest.ids(3000);
+    const third_ids = ModuleDiskTest.ids(6000);
+    var first = ModuleDiskTest.snap(&fake, first_ids[0..512]);
+    var second = ModuleDiskTest.snap(&fake, second_ids[0..512]);
+    var third = ModuleDiskTest.snap(&fake, third_ids[0..512]);
+    _ = try first.putSession(&hc, binding, &.{}, 7);
+    _ = try second.putSession(&hc, binding, &.{}, 8);
+    _ = try third.putSession(&hc, binding, &.{}, 9);
+    try ModuleDiskTest.finish(&hc, cpu);
+    _ = hc.flushOwedSlice(cpu);
+
+    try testing.expectEqual(@as(u32, 2), hc.session_tips.count());
+    const oldest = hc.sessionTip(7) orelse return error.TestExpectedTip;
+    try testing.expectEqual(@as(usize, 512), oldest.n);
+    try testing.expect(hc.disk.?.moduleByBoundary(oldest.id, oldest.n) != null);
+    try testing.expect(hc.sessionTip(10) == null);
+}
+
+test "HotPrefixCache module: a tip whose record is gone resolves to nothing" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    const cpu = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(cpu);
+    const ids = ModuleDiskTest.ids(7);
+    {
+        var hc = try ModuleDiskTest.init(&tmp, 4);
+        defer hc.deinit();
+        var snap = ModuleDiskTest.snap(&fake, ids[0..512]);
+        _ = try snap.putSession(&hc, binding, &.{}, 7);
+        try ModuleDiskTest.finish(&hc, cpu);
+    }
+    var hc = try ModuleDiskTest.init(&tmp, 4);
+    defer hc.deinit();
+    const tip = hc.sessionTip(7) orelse return error.TestExpectedTip;
+    try testing.expect(hc.findSessionTip(7) == null);
+    try testing.expect(hc.disk.?.moduleByBoundary(tip.id +% 1, tip.n) == null);
+    try testing.expect(hc.disk.?.moduleByBoundary(tip.id, tip.n + 1) == null);
+}
+
+test "HotPrefixCache module: a restart before a tip's record lands keeps the session's previous durable tip" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    const ids = ModuleDiskTest.ids(7);
+    const cpu = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(cpu);
+    {
+        var hc = try ModuleDiskTest.init(&tmp, 4);
+        defer hc.deinit();
+        var first = ModuleDiskTest.snap(&fake, ids[0..512]);
+        var second = ModuleDiskTest.snap(&fake, ids[0..513]);
+        _ = try first.putSession(&hc, binding, &.{}, 7);
+        try ModuleDiskTest.finish(&hc, cpu);
+        _ = hc.flushOwedSlice(cpu);
+        _ = try second.putSession(&hc, binding, &.{}, 7);
+    }
+    var hc = try ModuleDiskTest.init(&tmp, 4);
+    defer hc.deinit();
+    const tip = hc.sessionTip(7) orelse return error.TestExpectedTip;
+    try testing.expectEqual(@as(usize, 512), tip.n);
+    try testing.expect(hc.disk.?.moduleByBoundary(tip.id, tip.n) != null);
+}
+
+test "HotPrefixCache module: a tip reaches the persisted index only once its record is on the SSD" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    const ids = ModuleDiskTest.ids(7);
+    const cpu = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var hc = try ModuleDiskTest.init(&tmp, 4);
+    defer hc.deinit();
+    var snap = ModuleDiskTest.snap(&fake, ids[0..512]);
+    _ = try snap.putSession(&hc, binding, &.{}, 7);
+    const index = hc.tipIndex() orelse return error.TestExpectedIndex;
+    try testing.expect(index.find(7) == null);
+    try ModuleDiskTest.finish(&hc, cpu);
+    _ = hc.flushOwedSlice(cpu);
+    try testing.expect(index.find(7) != null);
+}
+
+test "HotPrefixCache module: a tip whose record is gone falls back to the session's previous tip" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    const ids = ModuleDiskTest.ids(7);
+    const cpu = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var hc = try ModuleDiskTest.init(&tmp, 4);
+    defer hc.deinit();
+    var first = ModuleDiskTest.snap(&fake, ids[0..512]);
+    var second = ModuleDiskTest.snap(&fake, ids[0..513]);
+    _ = try first.putSession(&hc, binding, &.{}, 7);
+    try ModuleDiskTest.finish(&hc, cpu);
+    _ = hc.flushOwedSlice(cpu);
+    _ = try second.putSession(&hc, binding, &.{}, 7);
+    try ModuleDiskTest.finish(&hc, cpu);
+    _ = hc.flushOwedSlice(cpu);
+
+    const newest = hc.sessionTip(7) orelse return error.TestExpectedTip;
+    try testing.expectEqual(@as(usize, 513), newest.n);
+    const record = hc.disk.?.moduleByBoundary(newest.id, newest.n) orelse return error.TestExpectedRecord;
+    hc.disk.?.retireModule(record.id);
+    try testing.expect(hc.disk.?.moduleByBoundary(newest.id, newest.n) == null);
+    const older = hc.sessionTipExcluding(7, &.{newest.id}) orelse return error.TestExpectedTip;
+    try testing.expectEqual(@as(usize, 512), older.n);
+    try testing.expect(hc.disk.?.moduleByBoundary(older.id, older.n) != null);
+}
+
+test "HotPrefixCache module: claiming one checkpoint again and again never costs the session its previous tip" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    const ids = ModuleDiskTest.ids(7);
+    const dense = kv_quant.KVQuantConfig.dense;
+    const cpu = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(cpu);
+    {
+        var hc = try ModuleDiskTest.init(&tmp, 8);
+        defer hc.deinit();
+        var a = ModuleDiskTest.snap(&fake, ids[0..512]);
+        var b = ModuleDiskTest.snap(&fake, ids[0..513]);
+        _ = try a.putSession(&hc, binding, &.{}, 7);
+        try ModuleDiskTest.finish(&hc, cpu);
+        _ = hc.flushOwedSlice(cpu);
+        _ = try b.putSession(&hc, binding, &.{}, 9);
+        try ModuleDiskTest.finish(&hc, cpu);
+        _ = hc.flushOwedSlice(cpu);
+        for (0..3) |_| try testing.expect(hc.claimCovering(binding, ids[0..513], &.{}, false, dense, 7) != null);
+
+        const newest = hc.sessionTip(7) orelse return error.TestExpectedTip;
+        try testing.expectEqual(@as(usize, 513), newest.n);
+        const record = hc.disk.?.moduleByBoundary(newest.id, newest.n) orelse return error.TestExpectedRecord;
+        hc.disk.?.retireModule(record.id);
+        const older = hc.sessionTipExcluding(7, &.{newest.id}) orelse return error.TestExpectedTip;
+        try testing.expectEqual(@as(usize, 512), older.n);
+    }
+    var hc = try ModuleDiskTest.init(&tmp, 8);
+    defer hc.deinit();
+    const newest = hc.sessionTip(7) orelse return error.TestExpectedTip;
+    try testing.expectEqual(@as(usize, 513), newest.n);
+    try testing.expect(hc.disk.?.moduleByBoundary(newest.id, newest.n) == null);
+    const older = hc.sessionTipExcluding(7, &.{newest.id}) orelse return error.TestExpectedTip;
+    try testing.expectEqual(@as(usize, 512), older.n);
+    try testing.expect(hc.disk.?.moduleByBoundary(older.id, older.n) != null);
+}
+
+fn expectWalkVisitsEachBoundaryOnce(compact: bool) !void {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var hc = try ModuleDiskTest.init(&tmp, 4);
+    defer hc.deinit();
+    hc.session_tips_seeded = true;
+    const index = hc.tipIndex() orelse return error.TestExpectedIndex;
+    const written = [_]u64{ 100, 200, 300, 200 };
+    for (written, 1..) |id, seq| try index.append(.{ .session = 7, .id = id, .n = 512, .variant = 0, .seq = seq });
+    if (compact) {
+        var kept = std.ArrayList(session_index_mod.Tip).empty;
+        defer kept.deinit(testing.allocator);
+        try index.load(&kept);
+    }
+    var visited: [8]u64 = undefined;
+    var count: usize = 0;
+    var walk: HotPrefixCache.TipWalk = .{ .session = 7 };
+    while (walk.next(&hc)) |tip| : (count += 1) {
+        if (count == visited.len) break;
+        visited[count] = tip.id;
+    }
+    try testing.expectEqualSlices(u64, &.{ 200, 300, 100 }, visited[0..count]);
+}
+
+test "HotPrefixCache module: a session's fallback walk visits each boundary once, so a boundary written twice never hides an older one" {
+    try expectWalkVisitsEachBoundaryOnce(false);
+}
+
+test "HotPrefixCache module: the same walk after the index compacted keeps the older boundary" {
+    try expectWalkVisitsEachBoundaryOnce(true);
+}
+
+test "HotPrefixCache module: a checkpoint parked for its SSD write keeps its session's tip while the cap makes room" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    const cpu = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var hc = try ModuleDiskTest.init(&tmp, 2);
+    defer hc.deinit();
+    hc.session_tip_cap = 2;
+    const first_ids = ModuleDiskTest.ids(7);
+    const second_ids = ModuleDiskTest.ids(3000);
+    const third_ids = ModuleDiskTest.ids(6000);
+    var first = ModuleDiskTest.snap(&fake, first_ids[0..512]);
+    var second = ModuleDiskTest.snap(&fake, second_ids[0..512]);
+    var third = ModuleDiskTest.snap(&fake, third_ids[0..512]);
+    _ = try first.putSession(&hc, binding, &.{}, 7);
+    _ = try second.putSession(&hc, binding, &.{}, 8);
+    _ = try third.putSession(&hc, binding, &.{}, 9);
+    try ModuleDiskTest.finish(&hc, cpu);
+
+    const tip = hc.sessionTip(7) orelse return error.TestExpectedTip;
+    try testing.expect(hc.disk.?.moduleByBoundary(tip.id, tip.n) != null);
+}
+
+test "HotPrefixCache module: when the idle flush reports done, every tip whose record landed is in the file" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    const cpu = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var hc = try ModuleDiskTest.init(&tmp, 8);
+    defer hc.deinit();
+    const first_ids = ModuleDiskTest.ids(7);
+    const second_ids = ModuleDiskTest.ids(3000);
+    const third_ids = ModuleDiskTest.ids(6000);
+    var first = ModuleDiskTest.snap(&fake, first_ids[0..512]);
+    var second = ModuleDiskTest.snap(&fake, second_ids[0..512]);
+    var third = ModuleDiskTest.snap(&fake, third_ids[0..512]);
+    _ = try first.putSession(&hc, binding, &.{}, 7);
+    _ = try second.putSession(&hc, binding, &.{}, 8);
+    _ = try third.putSession(&hc, binding, &.{}, 9);
+    var calls: usize = 0;
+    while (hc.flushOwedSlice(cpu) != .done and calls < 64) : (calls += 1) hc.disk.?.drainWriter();
+    try testing.expect(calls < 64);
+    const index = hc.tipIndex() orelse return error.TestExpectedIndex;
+    for ([_]u64{ 7, 8, 9 }) |session| try testing.expect(index.find(session) != null);
+}
+
+test "HotPrefixCache module: sessions that commit one prompt under different cache configurations each export their own entry" {
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var cache = HotPrefixCache.init(testing.allocator, 8);
+    defer cache.deinit();
+    const dense = kv_quant.KVQuantConfig.dense;
+    const kv8 = kv_quant.KVQuantConfig.affine(8);
+    var plain: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10 };
+    var quantized: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10 };
+    var tooled: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10 };
+    _ = try plain.putAs(&cache, binding, &.{}, 7, false, dense);
+    _ = try quantized.putAs(&cache, binding, &.{}, 8, false, kv8);
+    _ = try tooled.putAs(&cache, binding, &.{}, 9, true, dense);
+
+    const first = cache.findSessionTip(7) orelse return error.TestExpectedTip;
+    const second = cache.findSessionTip(8) orelse return error.TestExpectedTip;
+    const third = cache.findSessionTip(9) orelse return error.TestExpectedTip;
+    try testing.expect(std.meta.eql(first.quant_config, dense) and !first.has_tools);
+    try testing.expect(std.meta.eql(second.quant_config, kv8) and !second.has_tools);
+    try testing.expect(std.meta.eql(third.quant_config, dense) and third.has_tools);
+}
+
+test "HotPrefixCache module: a session's SSD record is its own cache configuration's, and another configuration's is no proof its tip is durable" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    const cpu = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(cpu);
+    const dense = kv_quant.KVQuantConfig.dense;
+    const kv8 = kv_quant.KVQuantConfig.affine(8);
+    const ids = ModuleDiskTest.ids(7);
+    var hc = try ModuleDiskTest.init(&tmp, 8);
+    defer hc.deinit();
+    var plain = ModuleDiskTest.snap(&fake, ids[0..512]);
+    var quantized = ModuleDiskTest.snap(&fake, ids[0..512]);
+    _ = try plain.putAs(&hc, binding, &.{}, 7, false, dense);
+    try ModuleDiskTest.finish(&hc, cpu);
+    _ = hc.flushOwedSlice(cpu);
+    _ = try quantized.putAs(&hc, binding, &.{}, 8, false, kv8);
+
+    const tip_8 = hc.sessionTip(8) orelse return error.TestExpectedTip;
+    try testing.expect(hc.disk.?.moduleByBoundary(tip_8.id, tip_8.n) == null);
+    const index = hc.tipIndex() orelse return error.TestExpectedIndex;
+    try testing.expect(index.find(8) == null);
+    try ModuleDiskTest.finish(&hc, cpu);
+    _ = hc.flushOwedSlice(cpu);
+
+    const tip_7 = hc.sessionTip(7) orelse return error.TestExpectedTip;
+    const own_7 = hc.disk.?.moduleByBoundary(tip_7.id, tip_7.n) orelse return error.TestExpectedRecord;
+    const own_8 = hc.disk.?.moduleByBoundary(tip_8.id, tip_8.n) orelse return error.TestExpectedRecord;
+    try testing.expect(std.meta.eql(own_7.quant, dense));
+    try testing.expect(std.meta.eql(own_8.quant, kv8));
+    try testing.expect(index.find(8) != null);
+}
+
+test "HotPrefixCache module: a tip whose index append failed stays unpersisted and persists on the next flush after the failure clears" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    const cpu = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(cpu);
+    const ids = ModuleDiskTest.ids(7);
+    var hc = try ModuleDiskTest.init(&tmp, 4);
+    defer hc.deinit();
+    const index = hc.tipIndex() orelse return error.TestExpectedIndex;
+    try std.Io.Dir.cwd().createDirPath(testing.io, index.path);
+    var snap = ModuleDiskTest.snap(&fake, ids[0..512]);
+    _ = try snap.putSession(&hc, binding, &.{}, 7);
+    const tip = hc.sessionTip(7) orelse return error.TestExpectedTip;
+    var calls: usize = 0;
+    while (hc.disk.?.moduleByBoundaryNow(tip.id, tip.n) == null and calls < 32) : (calls += 1) {
+        _ = hc.flushOwedSlice(cpu);
+        hc.disk.?.drainWriter();
+    }
+    try testing.expect(calls < 32);
+    try testing.expect(!hc.session_tips.get(7).?.persisted);
+    try testing.expect(hc.tips_unpersisted);
+
+    // The idle loop (`step.zig`) comes back to a cache while its flush does not say `.done`.
+    try testing.expect(hc.flushOwedSlice(cpu) != .done);
+    try testing.expect(hc.disk_dirty);
+
+    try std.Io.Dir.cwd().deleteTree(testing.io, index.path);
+    var owed = true;
+    calls = 0;
+    while (owed and calls < 4) : (calls += 1) owed = hc.flushOwedSlice(cpu) != .done;
+    try testing.expect(!owed);
+    try testing.expect(hc.session_tips.get(7).?.persisted);
+    try testing.expect(index.find(7) != null);
+}
+
+test "HotPrefixCache module: a claim whose index append fails leaves the cache owing a retry" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    const cpu = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(cpu);
+    const ids = ModuleDiskTest.ids(7);
+    var hc = try ModuleDiskTest.init(&tmp, 4);
+    defer hc.deinit();
+    var snap = ModuleDiskTest.snap(&fake, ids[0..512]);
+    _ = try snap.putSession(&hc, binding, &.{}, 7);
+    try ModuleDiskTest.finish(&hc, cpu);
+    try testing.expect(!hc.disk_dirty);
+
+    const index = hc.tipIndex() orelse return error.TestExpectedIndex;
+    try std.Io.Dir.cwd().deleteFile(testing.io, index.path);
+    try std.Io.Dir.cwd().createDirPath(testing.io, index.path);
+    try testing.expect(hc.claimCovering(binding, ids[0..512], &.{}, false, kv_quant.KVQuantConfig.dense, 8) != null);
+    try testing.expect(!hc.session_tips.get(8).?.persisted);
+    try testing.expect(hc.disk_dirty);
+}
+
+test "HotPrefixCache module: sessions that claim one resident checkpoint below the persistence floor all keep their export" {
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var cache = HotPrefixCache.init(testing.allocator, 8);
+    defer cache.deinit();
+    cache.session_tip_cap = 4;
+    const dense = kv_quant.KVQuantConfig.dense;
+    var owner: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10 };
+    _ = try owner.putSession(&cache, binding, &.{}, 7);
+    for (8..20) |session| try testing.expect(cache.claimCovering(binding, &.{ 1, 2, 3, 4 }, &.{}, false, dense, session) != null);
+    for (7..20) |session| try testing.expect(cache.findSessionTip(session) != null);
 }

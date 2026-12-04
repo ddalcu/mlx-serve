@@ -3,9 +3,10 @@
 # copy of it) and `_example_engine` as dylibs with no checkout of the server; `mlx-serve plugin check|fixture|install` take them; and the
 # built binary, with plugins switched on in a scratch HOME, loads `_example` and serves its tiny model (the
 # plugin's own fixture written as a pack) on /v1/models and /v1/chat/completions. With `--no-plugins` discovery
-# skips the pack. No model download: the pack is the plugin's. Scratch under ~/claude-tmp.
+# skips the pack. No model download: the pack is the plugin's. And the kit's probe, built in the server's optimize mode
+# ($OPTIMIZE), binds only to host cells the binary exports, and it exports every one. Scratch under ~/claude-tmp.
 #
-# Usage: ./tests/test_plugin_kit.sh [port]   (build first: zig build -Doptimize=ReleaseFast)
+# Usage: [OPTIMIZE=<mode>] ./tests/test_plugin_kit.sh [port]   (build first: zig build -Doptimize=ReleaseFast)
 set -uo pipefail
 source "$(dirname "$0")/lib/server.sh"
 PORT="${1:-11391}"
@@ -55,8 +56,8 @@ check "plugin check passes the new plugin" "$(mlxs plugin check "$SCRATCH/toy" >
 PACK="$SCRATCH/models/t/example"
 mlxs plugin fixture "$DYLIB" "$PACK" >/dev/null 2>&1
 check "plugin fixture writes a pack" "$([ -f "$PACK/config.json" ] && [ -f "$PACK/tokenizer.json" ] && echo 1 || echo 0)"
-OUT="$(mlxs plugin check "$DYLIB" --model "$PACK" 2>&1)"
-check "plugin check --model: conformant, claims and parses the pack" "$(echo "$OUT" | grep -q 'claims and parses' && echo 1 || echo 0)"
+mlxs plugin check "$DYLIB" --model "$PACK" >"$SCRATCH/check.log" 2>&1
+check "plugin check --model into a file: conformant, claims and parses the pack" "$(grep -q 'passes the conformance suite' "$SCRATCH/check.log" && grep -q 'claims and parses' "$SCRATCH/check.log" && echo 1 || echo 0)"
 mlxs plugin install "$DYLIB" >/dev/null 2>&1
 RECEIPT="$FAKE_HOME/.mlx-serve/plugins/_example.json"
 SHA="$(shasum -a 256 "$FAKE_HOME/.mlx-serve/plugins/_example.dylib" 2>/dev/null | cut -d' ' -f1)"
@@ -156,6 +157,22 @@ if srv_wait_health "$URL" 120 0.5 "$SRV"; then
 else
     check "server with plugins off became healthy" 0
 fi
+srv_stop "$SRV"; SRV=""
+
+echo "[6] the kit's probe binds to host cells, and the binary exports every one"
+(cd "$KIT/checks/outside_probe" && "$ZIG" build -Doptimize="${OPTIMIZE:-ReleaseFast}" --prefix "$SCRATCH/out/_outside_probe" --cache-dir "$SCRATCH/zig-cache") >>"$SCRATCH/build.log" 2>&1
+PROBE="$SCRATCH/out/_outside_probe/lib/lib_outside_probe.dylib"
+CELL='^_mlx_serve_(shared_[A-Za-z0-9_]+|kernels_resolve)$'
+WANT="$(nm -u "$PROBE" 2>/dev/null | grep -E "$CELL" | sort -u)"
+OWN="$(nm -gU "$PROBE" 2>/dev/null | awk '{print $3}' | grep -E "$CELL")"
+HAVE="$(dyld_info -exports "$BIN" | awk '{print $2}' | grep -E "$CELL" | sort -u)"
+MISSING="$(comm -23 <(echo "$WANT") <(echo "$HAVE"))"
+# Every server cell (src/sdk/util/shared_cells.zig), whatever its layout hash.
+UNEXPORTED="$(comm -23 <(sed -n '/names = /,/};/p' "$ROOT/src/sdk/util/shared_cells.zig" | grep -o '"[a-z0-9_]*"' | tr -d '"' | sort -u) \
+    <(echo "$HAVE" | sed -E 's/^_mlx_serve_shared_(tls_)?//; s/_[0-9a-f]{8}$//' | sort -u))"
+check "the probe imports host cells ($(echo "$WANT" | grep -c .)) and defines none of its own" "$([ -n "$WANT" ] && [ -z "$OWN" ] && echo 1 || echo 0)"
+check "the binary exports every cell the probe imports${MISSING:+ (missing: $(echo $MISSING))}" "$([ -n "$WANT" ] && [ -z "$MISSING" ] && echo 1 || echo 0)"
+check "the binary exports every server cell${UNEXPORTED:+ (missing: $(echo $UNEXPORTED))}" "$([ -n "$HAVE" ] && [ -z "$UNEXPORTED" ] && echo 1 || echo 0)"
 
 echo
 echo "plugin kit: $PASS passed, $FAIL failed"

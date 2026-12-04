@@ -159,6 +159,21 @@ app/Sources/MLXServe/Services/MossLayout.swift ports its
 scripts/compile_prompt.py.
 
 --------------------------------------------------------------------------------
+Ming-Image
+https://github.com/inclusionAI/Ming-Image
+Copyright (c) 2026 inclusionAI
+Licensed under the MIT License (diffusion/transformer.py and qwen2_5_vit.py, Copyright 2025 The
+Qwen Team and The HuggingFace Inc. team: the Apache License, Version 2.0).
+
+src/plugins/ming_image/ ports the Ming-Image inference pipeline to MLX: the image-generation
+conditioning of modeling_bailingmm2.py (with the Bailing-MoE-v2 decoder and its video-RoPE
+positions from modeling_bailing_moe_v2.py), diffusion/transformer.py, diffusion/pipeline.py's
+sampling loop, the aspect buckets of bailingmm_utils.py, and for edits the Qwen2.5-VL vision
+tower of qwen2_5_vit.py with the picture prep of image_processing_bailingmm2.py and
+processing_bailingmm2.py. tests/dump_ming_image_fixtures.py runs the release's own classes as
+the parity oracle.
+
+--------------------------------------------------------------------------------
 laya-mlx
 https://github.com/mizorewww/laya-mlx
 Copyright laya-mlx contributors
@@ -178,6 +193,29 @@ follows the structure of Splash's q8 attention tile
 (runtime/metal/kernels/common/q8_attention_tile.h): per-page QK and PV through
 the MetalPerformancePrimitives tensor op with an online softmax and split-KV
 partials. Re-implemented over MLX's affine group-quantized cache.
+
+Inkling 2's DFlash2 draft tree follows the scheme of Splash's
+(runtime/metal/kernels/decode/sampling.metal, runtime/metal/abi/VerifyTree.h):
+`src/plugins/inkling2/kernels/dflash_tree.metal` builds a lane's tree best-first
+as `tree_expand` does, with its SplitMix64 row keys and its Gumbel top-k draw of
+a sampled row's children without replacement (the hash constants are Splash's);
+`sample_tree_draw.metal`, `sample_tree_mass.metal`, `sample_tree_search.metal`
+and `accept_tree.metal` accept a sampled row by its recursive rejection over the
+children in the order drawn. Re-implemented as MLX custom kernels over our own
+verify, caches and commit.
+
+--------------------------------------------------------------------------------
+DFlash
+https://github.com/z-lab/dflash
+Copyright (c) 2026 Z Lab
+Licensed under the MIT License.
+
+`src/plugins/inkling2/dflash2.zig` ports the DFlash2 draft model of
+`dflash/model_mlx.py` (the block forward over the target's taps, the grouped
+dynamic convolutions, the candidate path selector) to Zig against mlx-c, for the
+`incoai/Inkling-2-Mini-DFlash2` weights; `tests/dump_inkling2_dflash2_fixtures.py`
+drives that reference for the parity fixtures. The soft cap after the edge
+correction follows the sglang adapter shipped beside the weights (Apache-2.0).
 
 --------------------------------------------------------------------------------
 dflash-mlx
@@ -231,6 +269,11 @@ Used in mlx-serve (`src/engines/mlx/transformer.zig`):
     attention kernel's loop walking each query tile's selected key tiles.
   * Inkling 2's bundled DSpark drafter (`src/plugins/inkling2/draft.zig`), reimplemented in Zig after
     the DFlash drafter of `omlx/patches/inkling2/dspark.py`, the one open reference that runs it.
+  * The Qwen4 hyper-connection prefill up projection on the tensor units with the mix in its epilogue
+    (`src/kernels/hc/hc_prefill_upmix.metal`, `src/kernels/hc/hc_prefill_nax_header.metal`), ported from
+    `omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/hc_prefill_nax.py` at 94363f89.
+    Its tile loop and dequantization are MLX's `steel/gemm/nax.h` and `quantized_nax.h` (Copyright (c)
+    2023-2025 Apple Inc., MIT).
 
 Used in mlx-serve for GLM-5-Next (`src/plugins/glm5_next/glm5_next.zig`, `src/plugins/glm5_next/dsa_nax.zig`,
 `src/sdk/blocks/kda/recurrence.zig`, `src/kernels/kda_*.metal`, `src/kernels/glm5_*.metal`),
@@ -464,7 +507,11 @@ License).
 `src/sdk/blocks/qmm/lane_qmm.zig`'s `PREFILL` kernel ports MLX's affine `qmm_t_nax`
 (`quantized_nax.h`) to a tiled weight layout and inlines `steel/gemm/nax.h`
 with the headers it includes, embedded from the pinned submodule (Copyright
-(c) 2023-2025 Apple Inc., MIT License).
+(c) 2023-2025 Apple Inc., MIT License). Its int8 prefill
+(`src/kernels/qmm/lane_qmm_int8.metal`, `lane_qmm_int8_head.metal`,
+`lane_qmm_int8_quant.metal`) ports MLX's `affine_qmm_t_int_nax`,
+`QuantizedBlockLoaderInt` and `affine_quantize_rows` (`quantized_nax.h`) the
+same way.
 
 `src/plugins/deepseek_v41/kernels/gemv_twin.metal` ports MLX's `GEMVKernel`
 (`gemv.h`), and `src/plugins/deepseek_v41/kernels/gate_gemm_nt.metal` and
@@ -519,12 +566,6 @@ into the mlx-serve binary as the generic GGUF engine. Unmodified.
 `scripts/gguf/gen_tables.py`, `quants.zig` is a port of the reference dequantization
 in ggml/src/ggml-quants.c, and `fixtures/*.bin` hold ggml's own dequant output
 (`scripts/gguf/gen_fixtures.c`).
-
-`src/sdk/quant/gguf/cuda/` (the CUDA arm, opt-in through `MLX_SERVE_GGUF_INT8_ACT`):
-`quant_q8_1.cu` is a port of `quantize_q8_1` in ggml/src/ggml-cuda/quantize.cu, and
-`matvec_*_dp4a.cu` port the `vec_dot_*_q8_1` arithmetic from
-ggml/src/ggml-cuda/vecdotq.cuh, whose `get_int_from_table_16` (the __byte_perm
-codebook lookup) is reproduced in `cuda/common_header.cu`.
 
 --------------------------------------------------------------------------------
 ds4.c
@@ -744,6 +785,17 @@ SnakeBeta: Copyright (c) 2022 NVIDIA CORPORATION (BigVGAN), MIT.
 ahmadw's MLX port, including the decoder those packs fold in. The model WEIGHTS
 are not part of mlx-serve: they are CC BY-NC 4.0 (non-commercial); credit YuE2,
 its model name and https://huggingface.co/m-a-p/YuE2-3B when you publish output.
+
+--------------------------------------------------------------------------------
+HeartMuLa / heartlib
+https://github.com/HeartMuLa/heartlib
+https://huggingface.co/HeartMuLa/HeartMuLa-oss-3B-happy-new-year
+https://huggingface.co/HeartMuLa/HeartCodec-oss-20260123
+Licensed under the Apache License, Version 2.0.
+
+`src/plugins/heartmula/heartmula.zig` ports heartlib's HeartMuLa generation pipeline and the
+HeartCodec decode path (RVQ dequant, flow-matching DiT, Euler windows, scalar decoder); the
+weights (converted by `scripts/convert_heartmula_weights.py`) are Apache-2.0 as published.
 
 --------------------------------------------------------------------------------
 stb_image / stb_image_write

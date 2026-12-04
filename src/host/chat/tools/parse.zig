@@ -5,6 +5,7 @@ const log = @import("../../../sdk/util/log.zig");
 const testing = std.testing;
 
 const indexOfThinkCloseTag = @import("../reasoning/think_tags.zig").indexOfThinkCloseTag;
+const indexOfChannelCloseTag = @import("../reasoning/think_tags.zig").indexOfChannelCloseTag;
 const INKLING_INVOKE_TAG = @import("../reasoning/inkling.zig").INKLING_INVOKE_TAG;
 const HARMONY_CHANNEL_TAG = @import("../reasoning/harmony.zig").HARMONY_CHANNEL_TAG;
 const stripParametersWrapper = @import("json_infer.zig").stripParametersWrapper;
@@ -32,12 +33,13 @@ const hermesCollapsedOpenerRepair = @import("hermes.zig").hermesCollapsedOpenerR
 const hermesSpecialOpenerRepair = @import("hermes.zig").hermesSpecialOpenerRepair;
 const parseHermesToolCall = @import("hermes.zig").parseHermesToolCall;
 const parseMiniCpm5ToolCalls = @import("minicpm5.zig").parseMiniCpm5ToolCalls;
+const parseCtrlToolCalls = @import("ctrl_tags.zig").parseCtrlToolCalls;
 
 /// Parse tool calls from model output text.
 pub fn parseToolCalls(allocator: std.mem.Allocator, text: []const u8) !?[]ParsedToolCall {
     // Strip thinking blocks if present
     var effective_text = text;
-    if (std.mem.indexOf(u8, text, "<channel|>")) |end| {
+    if (indexOfChannelCloseTag(text, 0)) |end| {
         effective_text = std.mem.trimStart(u8, text[end + 10 ..], "\n ");
     } else if (indexOfThinkCloseTag(text, 0)) |close| {
         effective_text = std.mem.trimStart(u8, text[close.pos + close.len ..], "\n ");
@@ -95,6 +97,8 @@ pub fn parseToolCalls(allocator: std.mem.Allocator, text: []const u8) !?[]Parsed
     // marker no other family emits, and the generic `<tool` scan never sees
     // it (the byte before "tool_calls" is `｜`, not `<`).
     try parseDsmlToolCalls(allocator, effective_text, &calls);
+    // Control-tag JSON tool calls (`<ctrl3>{"name":...,"arguments":...}<ctrl4>`).
+    try parseCtrlToolCalls(allocator, effective_text, &calls);
     // LFM2.5 pythonic (`<|tool_call_start|>[fn(a='x')]<|tool_call_end|>`):
     // distinctive marker no other family emits, and the generic `<tool` scan
     // never sees it (the opener is `<|tool_call_start|>`, not `<|tool_call>`).
@@ -1402,4 +1406,22 @@ test "parseXmlElementToolCall is already dup-key + escape safe (characterization
     defer parsed.deinit();
     try testing.expect(parsed.value == .object);
     try testing.expect(parsed.value.object.get("command") != null);
+}
+
+test "parseToolCalls: a Gemma <channel|> inside a hermes parameter value is payload" {
+    const allocator = testing.allocator;
+    const call = "<tool_call>\n<function=Edit>\n<parameter=file_path>\n/x/split.zig\n</parameter>\n<parameter=old_string>\nif (std.mem.indexOf(u8, text, \"<channel|>\")) |end| {\n</parameter>\n<parameter=new_string>\nx\n</parameter>\n</function>\n</tool_call>";
+    for ([_][]const u8{ call, "Reasoning.\n</think>\n\n" ++ call }) |text| {
+        const calls = (try parseToolCalls(allocator, text)) orelse return error.TestUnexpectedResult;
+        defer {
+            for (calls) |tc| {
+                allocator.free(tc.name);
+                allocator.free(tc.arguments);
+            }
+            allocator.free(calls);
+        }
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqualStrings("Edit", calls[0].name);
+        try testing.expect(std.mem.indexOf(u8, calls[0].arguments, "<channel|>") != null);
+    }
 }

@@ -44,12 +44,14 @@ pub fn toModelConfig(a: std.mem.Allocator, c: *const Config, dir: ?[]const u8) !
         // A GGUF carries its table inside: the set's first shard names it.
         const io = std.Io.Threaded.global_single_threaded.io();
         if (gguf_files.isGgufModelPath(io, d)) {
-            m.ngram_table_path = try gguf_files.resolveGgufFile(io, a, d);
+            if (c.ple_layer_idx >= 0) m.ngram_table_path = try gguf_files.resolveGgufFile(io, a, d);
             return m;
         }
-        m.ngram_table_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ d, c.ngramTableFile() });
         errdefer m.deinit(a);
-        if (try qwen4_exp.inspectEmbedded(d, try model.qwen4EmbeddedSpec(&m))) |info| m.embedded_ple_payload_bytes = info.payload_bytes;
+        if (c.ple_layer_idx >= 0) {
+            m.ngram_table_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ d, c.ngramTableFile() });
+            if (try qwen4_exp.inspectEmbedded(d, try model.qwen4EmbeddedSpec(&m))) |info| m.embedded_ple_payload_bytes = info.payload_bytes;
+        }
         if (c.expert_quant) m.exl3 = try sushiSpec(a, d, m.num_experts_per_tok);
     }
     return m;
@@ -58,7 +60,7 @@ pub fn toModelConfig(a: std.mem.Allocator, c: *const Config, dir: ?[]const u8) !
 /// The family's fields the engine's config has no slot for.
 fn isPluginOnly(comptime name: []const u8) bool {
     @setEvalBranchQuota(10_000);
-    for ([_][]const u8{ "embedded_ngram", "mrope_inv_freq", "expert_quant", "trunk_quant", "ngram_file", "ngram_file_len" }) |n| {
+    for ([_][]const u8{ "embedded_ngram", "mrope_inv_freq", "expert_quant", "trunk_quant", "ngram_file", "ngram_file_len", "scaling_overrides", "scaling_window", "thinks_by_default" }) |n| {
         if (std.mem.eql(u8, name, n)) return true;
     }
     return false;
@@ -136,6 +138,12 @@ test "qwen4_exp model config: the iQ-MLX 4.7bpw pack equals the engine's parse, 
 
 test "qwen4_exp model config: NVIDIA's ModelOpt FP4 pack equals the engine's parse, with its processor bounds" {
     try expectEngineParse(&.{ .{ .name = "config.json", .bytes = nvidia_pack }, .{ .name = "preprocessor_config.json", .bytes = nvidia_processor } });
+}
+
+test "qwen4_exp model config: dense Qwen4 and Qwen4-MoE as transformers saves them equal the engine's parse" {
+    try expectEngineParse(&.{.{ .name = "config.json", .bytes = config.tiny_dense }});
+    const text_cfg = config.tiny_dense["{\"model_type\":\"qwen4\",\"text_config\":{".len..];
+    try expectEngineParse(&.{.{ .name = "config.json", .bytes = "{\"model_type\":\"qwen4_moe\",\"text_config\":{\"num_experts\":4,\"num_experts_per_tok\":2,\"moe_intermediate_size\":32," ++ text_cfg }});
 }
 
 test "qwen4_exp model config: the flat text pack and a YaRN window equal the engine's parse" {

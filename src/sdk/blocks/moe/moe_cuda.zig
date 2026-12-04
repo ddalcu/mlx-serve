@@ -153,15 +153,15 @@ fn chain(b: *Bag, s: mlx.mlx_stream, x: mlx.mlx_array, g: [2]mlx.mlx_array, u: [
     const bi = mlx.mlx_optional_int.some(bits);
     const x_5 = try O.r(b, mlx.mlx_reshape, .{ x, &[_]c_int{ rows, 1, 1, 1, xs[1] }, 5, s });
     const ind3 = try O.r(b, mlx.mlx_reshape, .{ inds, &[_]c_int{ rows, 1, topk }, 3, s });
-    const g_5 = try O.r(b, mlx.mlx_gather_qmm, .{ x_5, g[0], g[1], none, none, ind3, true, gi, bi, mode, false, s });
+    const g_5 = try O.r(b, mlx.mlx_gather_qmm, .{x_5, g[0], g[1], none, none, ind3, true, gi, bi, mode, none, false, s});
     const gq = try O.r(b, mlx.mlx_reshape, .{ g_5, &[_]c_int{ rows, 1, topk, -1 }, 4, s });
     const pick = try O.r(b, mlx.mlx_take_axis, .{ gscale, ind3, 0, s });
     const gsc = try O.r(b, mlx.mlx_multiply, .{ gq, try O.r(b, mlx.mlx_expand_dims, .{ pick, -1, s }), s });
     const sl = try O.r(b, mlx.mlx_multiply, .{ gsc, try O.r(b, mlx.mlx_sigmoid, .{ gsc, s }), s });
-    const u_5 = try O.r(b, mlx.mlx_gather_qmm, .{ x_5, u[0], u[1], none, none, ind3, true, gi, bi, mode, false, s });
+    const u_5 = try O.r(b, mlx.mlx_gather_qmm, .{x_5, u[0], u[1], none, none, ind3, true, gi, bi, mode, none, false, s});
     const act = try O.r(b, mlx.mlx_multiply, .{ sl, try O.r(b, mlx.mlx_reshape, .{ u_5, &[_]c_int{ rows, 1, topk, -1 }, 4, s }), s });
 
-    const d_5 = try O.r(b, mlx.mlx_gather_qmm, .{ try O.r(b, mlx.mlx_expand_dims, .{ act, -2, s }), d[0], d[1], none, none, ind3, true, gi, bi, mode, false, s });
+    const d_5 = try O.r(b, mlx.mlx_gather_qmm, .{try O.r(b, mlx.mlx_expand_dims, .{ act, -2, s }), d[0], d[1], none, none, ind3, true, gi, bi, mode, none, false, s});
     const dq = try O.r(b, mlx.mlx_reshape, .{ d_5, &[_]c_int{ rows, 1, topk, -1 }, 4, s });
     const sc = try O.r(b, mlx.mlx_reshape, .{ scores, &[_]c_int{ rows, 1, topk, 1 }, 4, s });
     const w = try O.r(b, mlx.mlx_multiply, .{ dq, sc, s });

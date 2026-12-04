@@ -717,10 +717,10 @@ class AppState: ObservableObject {
         // ⌘Tab-selectable; menu-bar-only → back to accessory.
         ActivationPolicyManager.shared.start()
 
-        // The welcome screen is the app's intro / quick-start screen and hosts
-        // the CLI install button, so it shows on every launch — unless the user
-        // ticked "Don't show this again", in which case the launch goes
-        // straight to Chat (`LaunchDecision`).
+        // The welcome screen is the app's intro / quick-start screen, carries
+        // this release's notes and hosts the CLI install button, so it shows on
+        // every launch — unless the user hid it for this release, in which case
+        // the launch goes straight to Chat until the next update (`LaunchDecision`).
         //
         // The chat window opens in BOTH branches: the welcome is a SHEET on it,
         // and a sheet with no host window is a screen nobody can see. That is
@@ -737,9 +737,9 @@ class AppState: ObservableObject {
         adoptDiscoveredModels(await libraryRefresher.scan(inputs: downloads.scanInputs()))
 
         let hasChat = localModels.contains(where: \.isChatPickable)
-        let suppressed = UserDefaults.standard.bool(forKey: LaunchDecision.suppressDefaultsKey)
-        let decision = LaunchDecision.resolve(welcomeSuppressed: suppressed,
-                                              hasChatModels: hasChat)
+        let decision = LaunchDecision.resolve(
+            hiddenForVersion: UserDefaults.standard.string(forKey: LaunchDecision.hiddenForVersionKey),
+            currentVersion: updates.currentVersion, hasChatModels: hasChat)
         if decision.opensChatWindow { pendingChatOpenTick += 1 }
         if decision.presentsWelcome {
             welcomeHasChatModels = hasChat
@@ -760,6 +760,13 @@ class AppState: ObservableObject {
         case .headless:
             server.startHeadless(modelsDir: ServerManager.modelsRoot, options: serverOptions)
         case .load(let path):
+            // Before the start: the server is still stopped, so the pick's
+            // didSet only records it (`.leaveStopped`) and loads nothing.
+            if let pick = StartupModelChoice.chatPickAfterLaunch(plan: launchPlan,
+                                                                lanChatModelId: server.lanChatModelId,
+                                                                apple: useAppleModel) {
+                selectedModelPath = pick
+            }
             server.start(modelPath: path, options: serverOptions)
         }
         // LAN sharing/discovery lives in the server process — with either
@@ -951,11 +958,13 @@ class AppState: ObservableObject {
         // named after — the sidebar lists it under Agents, where "New Chat"
         // would describe the wrong thing.
         var session = ChatSession(title: ChatSessionTitle.placeholder(hasAgent: agentId != nil))
-        // Seed the new tab's MCP toggle from the global default so a user who
-        // generally runs with MCP on keeps it; Think/Tools start off. Each tab
-        // then remembers its own choice (ChatSession.useMCP/enableThinking).
-        session.useMCP = mcpMode
+        // Seed the new tab's Think/Tools/MCP from the switches the last message
+        // was sent with (`NewChatToggles`); before any is recorded, MCP follows
+        // the global default and Think/Tools start off. Each tab then remembers
+        // its own choice (ChatSession.mode/useMCP/enableThinking).
         session.agentId = agentId
+        NewChatToggles.seed(&session, last: NewChatToggles.last(), globalMCP: mcpMode,
+                            toolsOnlyWhenAsked: serverOptions.toolsOnlyWhenAsked)
         session.groupId = group
         chatSessions.insert(session, at: 0)
         activeChatId = session.id
@@ -1283,6 +1292,16 @@ class AppState: ObservableObject {
            let title = ChatSessionTitle.derived(fromFirstMessage: message.content) {
             chatSessions[idx].title = title
         }
+    }
+
+    /// Remove a transient message (the reply placeholder shown while a turn
+    /// prepares) without the delete path's bookkeeping: it owns no files and
+    /// was never part of the conversation.
+    func discardTransientMessage(in sessionId: UUID, messageId: UUID) {
+        guard let sIdx = chatSessions.firstIndex(where: { $0.id == sessionId }),
+              let mIdx = chatSessions[sIdx].messages.firstIndex(where: { $0.id == messageId })
+        else { return }
+        chatSessions[sIdx].messages.remove(at: mIdx)
     }
 
     /// Drop one message from a conversation.

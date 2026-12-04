@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const log = @import("../util/log.zig");
+const large_page = @import("../util/large_page_allocator.zig");
 const mlx_gguf = @import("../quant/gguf/claim.zig");
 const io_util = @import("../util/io_util.zig");
 
@@ -13,10 +14,27 @@ const Tokenizer = @import("tokenizer.zig").Tokenizer;
 const buildBytesToUnicode = @import("pretokenize.zig").buildBytesToUnicode;
 const hasByteLevel = @import("tokenizer_test.zig").hasByteLevel;
 
+/// The folder holding the pack's tokenizer files (caller frees): `model_dir`, or its `tokenizer-compat/` when only
+/// that holds a `tokenizer.json` (Qwen4's release: a tiktoken tokenizer at the root, the HF one beside it).
+pub fn tokenizerDir(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) ![]u8 {
+    const own = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{model_dir});
+    defer allocator.free(own);
+    const compat = try std.fmt.allocPrint(allocator, "{s}/tokenizer-compat", .{model_dir});
+    errdefer allocator.free(compat);
+    const compat_file = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{compat});
+    defer allocator.free(compat_file);
+    if (std.Io.Dir.accessAbsolute(io, own, .{})) |_| {} else |_| if (std.Io.Dir.accessAbsolute(io, compat_file, .{})) |_| return compat else |_| {}
+    allocator.free(compat);
+    return allocator.dupe(u8, model_dir);
+}
+
 /// Parse tokenizer.json and return a Tokenizer.
 pub fn loadTokenizer(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !Tokenizer {
-    const content = (try mlx_gguf.sidecar(io, allocator, model_dir, .tokenizer)) orelse blk: {
-        const path = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{model_dir});
+    const file_alloc = large_page.scoped(allocator);
+    const content = (try mlx_gguf.sidecar(io, file_alloc, model_dir, .tokenizer)) orelse blk: {
+        const dir = try tokenizerDir(io, allocator, model_dir);
+        defer allocator.free(dir);
+        const path = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{dir});
         defer allocator.free(path);
 
         const file = try std.Io.Dir.openFileAbsolute(io, path, .{});
@@ -24,9 +42,9 @@ pub fn loadTokenizer(io: std.Io, allocator: std.mem.Allocator, model_dir: []cons
 
         var read_buf: [4096]u8 = undefined;
         var reader_state = file.reader(io, &read_buf);
-        break :blk try reader_state.interface.allocRemaining(allocator, .limited(256 * 1024 * 1024));
+        break :blk try reader_state.interface.allocRemaining(file_alloc, .limited(256 * 1024 * 1024));
     };
-    defer allocator.free(content);
+    defer file_alloc.free(content);
     return parseTokenizerContent(io, allocator, content);
 }
 
@@ -114,6 +132,19 @@ pub fn loadTiktoken(io: std.Io, allocator: std.mem.Allocator, path: []const u8) 
 /// Every split of a token whose halves are both tokens is a merge, ordered by
 /// the merged token's rank then its halves' (transformers' tiktoken converter).
 pub fn tiktokenToTokenizerJson(allocator: std.mem.Allocator, file_bytes: []const u8) ![]u8 {
+    return tiktokenToTokenizerJsonWith(allocator, file_bytes, .{});
+}
+
+const default_pre_tokenizer = "{\"type\":\"ByteLevel\"}";
+
+pub const TiktokenJson = struct {
+    pre_tokenizer: []const u8 = default_pre_tokenizer,
+    ignore_merges: bool = false,
+    /// A JSON `added_tokens` array, or empty for none.
+    added_tokens: []const u8 = "",
+};
+
+pub fn tiktokenToTokenizerJsonWith(allocator: std.mem.Allocator, file_bytes: []const u8, opts: TiktokenJson) ![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -149,7 +180,7 @@ pub fn tiktokenToTokenizerJson(allocator: std.mem.Allocator, file_bytes: []const
             try appendJsonEscapedTok(a, o, enc.items);
         }
     };
-    try out.appendSlice(allocator, "{\"pre_tokenizer\":{\"type\":\"ByteLevel\"},\"model\":{\"type\":\"BPE\",\"vocab\":{");
+    try out.print(allocator, "{{\"pre_tokenizer\":{s},\"model\":{{\"type\":\"BPE\",\"ignore_merges\":{},\"vocab\":{{", .{ opts.pre_tokenizer, opts.ignore_merges });
     for (toks.items, 0..) |t, rank| {
         if (rank > 0) try out.append(allocator, ',');
         try out.append(allocator, '"');
@@ -181,7 +212,12 @@ pub fn tiktokenToTokenizerJson(allocator: std.mem.Allocator, file_bytes: []const
             try out.append(allocator, '"');
         }
     }
-    try out.appendSlice(allocator, "]}}");
+    try out.appendSlice(allocator, "]}");
+    if (opts.added_tokens.len != 0) {
+        try out.appendSlice(allocator, ",\"added_tokens\":");
+        try out.appendSlice(allocator, opts.added_tokens);
+    }
+    try out.append(allocator, '}');
     return out.toOwnedSlice(allocator);
 }
 
@@ -209,19 +245,64 @@ fn appendJsonEscapedTok(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), s
 /// Try the fast `tokenizer.json` format, falling back to slow vocab.json+merges.txt.
 pub fn loadTokenizerAny(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !Tokenizer {
     return loadTokenizer(io, allocator, model_dir) catch |e| {
-        if (e == error.FileNotFound) return loadTokenizerSlow(io, allocator, model_dir);
-        return e;
+        if (e != error.FileNotFound) return e;
+        return loadTiktokenPack(io, allocator, model_dir) catch |te| {
+            if (te == error.FileNotFound) return loadTokenizerSlow(io, allocator, model_dir);
+            return te;
+        };
     };
+}
+
+/// A pack whose only tokenizer is `tiktoken.model` (Qwen4 as oMLX ships it), with its specials in
+/// tokenizer_config.json's `added_tokens_decoder` and its split regex in `pretokenize_regex`: the HF
+/// `tokenizer.json` the same files convert to (`ignore_merges`: tiktoken emits a vocabulary word whole).
+/// A pack whose regex lives only in Python code is refused: a guessed regex tokenizes it wrong silently.
+fn loadTiktokenPack(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !Tokenizer {
+    const tik_path = try std.fmt.allocPrint(allocator, "{s}/tiktoken.model", .{model_dir});
+    defer allocator.free(tik_path);
+    const ranks = try readFileAllocTok(io, allocator, tik_path);
+    defer allocator.free(ranks);
+    const cfg_path = try std.fmt.allocPrint(allocator, "{s}/tokenizer_config.json", .{model_dir});
+    defer allocator.free(cfg_path);
+    const cfg = readFileAllocTok(io, allocator, cfg_path) catch |e| return if (e == error.FileNotFound) error.TiktokenNoSplitRegex else e;
+    defer allocator.free(cfg);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, cfg, .{});
+    defer parsed.deinit();
+    const regex = if (parsed.value == .object) parsed.value.object.get("pretokenize_regex") else null;
+    if (regex == null or regex.? != .string) return error.TiktokenNoSplitRegex;
+    var pre: std.ArrayList(u8) = .empty;
+    defer pre.deinit(allocator);
+    try pre.appendSlice(allocator, "{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\",\"pattern\":{\"Regex\":\"");
+    try appendJsonEscapedTok(allocator, &pre, regex.?.string);
+    try pre.appendSlice(allocator, "\"},\"behavior\":\"Isolated\",\"invert\":false},{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"trim_offsets\":false,\"use_regex\":false}]}");
+    var added: std.ArrayList(u8) = .empty;
+    defer added.deinit(allocator);
+    try appendAddedTokens(io, allocator, &added, model_dir);
+    const json = try tiktokenToTokenizerJsonWith(allocator, ranks, .{
+        .pre_tokenizer = pre.items,
+        .ignore_merges = true,
+        .added_tokens = added.items,
+    });
+    defer allocator.free(json);
+    return parseTokenizerContent(io, allocator, json);
+}
+
+fn slabCopy(slab: []u8, pos: *usize, s: []const u8) []const u8 {
+    const dst = slab[pos.* .. pos.* + s.len];
+    @memcpy(dst, s);
+    pos.* += s.len;
+    return dst;
 }
 
 /// Parse a `tokenizer.json`-shaped JSON document into a `Tokenizer`. Split out
 /// from `loadTokenizer` so the slow-format loader (`loadTokenizerSlow`) can feed
-/// synthesized content. `parsed` (and the string keys borrowed from it) is owned
-/// by the returned `Tokenizer.parsed_json`, so `content` may be freed after.
+/// synthesized content. Strings are packed into one flat `Tokenizer.string_slab`
+/// so the parsed JSON DOM is freed before this function returns.
 pub fn parseTokenizerContent(io: std.Io, allocator: std.mem.Allocator, content: []const u8) !Tokenizer {
+    const parse_alloc = large_page.scoped(allocator);
     var sw = io_util.Stopwatch.init(io);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, content, .{});
-    errdefer parsed.deinit();
+    const parsed = try std.json.parseFromSlice(std.json.Value, parse_alloc, content, .{});
+    defer parsed.deinit();
     log.info("  parsed tokenizer ({d} MB) in {d}ms\n", .{ content.len / (1024 * 1024), sw.read() / std.time.ns_per_ms });
 
     const root = parsed.value.object;
@@ -244,32 +325,53 @@ pub fn parseTokenizerContent(io: std.Io, allocator: std.mem.Allocator, content: 
         }
     }
 
-    // Parse vocab — keys borrow directly from `parsed`'s arena (no per-
-    // entry dupe). Pre-size to avoid rehashing during the inserts.
-    var vocab = std.StringHashMap(u32).init(allocator);
-    var id_to_token = std.AutoHashMap(u32, []const u8).init(allocator);
-
     const vocab_obj = model_obj.get("vocab").?.object;
+    var slab_bytes: usize = 0;
+    {
+        var vit = vocab_obj.iterator();
+        while (vit.next()) |entry| slab_bytes += entry.key_ptr.len;
+    }
+    if (model_obj.get("merges")) |merges_val| {
+        for (merges_val.array.items) |merge_val| {
+            const pair = parseMergePair(merge_val) orelse continue;
+            slab_bytes += pair.left.len + pair.right.len;
+        }
+    }
+    if (root.get("added_tokens")) |at_val| {
+        for (at_val.array.items) |token_val| {
+            slab_bytes += token_val.object.get("content").?.string.len;
+        }
+    }
+    const string_slab = try allocator.alloc(u8, slab_bytes);
+    errdefer allocator.free(string_slab);
+    var slab_pos: usize = 0;
+
+    // Parse vocab — keys are packed into `string_slab` (one allocation, no per-entry dupe).
+    var vocab = std.StringHashMap(u32).init(allocator);
+    errdefer vocab.deinit();
+    var id_to_token = std.AutoHashMap(u32, []const u8).init(allocator);
+    errdefer id_to_token.deinit();
+
     try vocab.ensureTotalCapacity(@intCast(vocab_obj.count()));
     try id_to_token.ensureTotalCapacity(@intCast(vocab_obj.count()));
     sw = io_util.Stopwatch.init(io);
     var vit = vocab_obj.iterator();
     while (vit.next()) |entry| {
-        const key = entry.key_ptr.*;
+        const key = slabCopy(string_slab, &slab_pos, entry.key_ptr.*);
         const id: u32 = @intCast(entry.value_ptr.integer);
         try vocab.put(key, id);
         try id_to_token.put(id, key);
     }
     log.info("  loaded {d} vocab entries in {d}ms\n", .{ vocab.count(), sw.read() / std.time.ns_per_ms });
 
-    // Parse merges (array format: [["a", "b"], ...]). String halves are
-    // borrowed from `parsed`'s arena.
+    // Parse merges (array format: [["a", "b"], ...]). String halves live in `string_slab`.
     var merge_ranks = std.HashMap(
         Tokenizer.MergePair,
         u32,
         Tokenizer.MergePairContext,
         std.hash_map.default_max_load_percentage,
     ).init(allocator);
+    errdefer merge_ranks.deinit();
 
     if (model_obj.get("merges")) |merges_val| {
         const merges_arr = merges_val.array;
@@ -283,13 +385,17 @@ pub fn parseTokenizerContent(io: std.Io, allocator: std.mem.Allocator, content: 
             // off a string Value in ReleaseFast spins the loop on garbage, which
             // hung Qwen2.5 loads before this fix.
             const pair = parseMergePair(merge_val) orelse continue;
-            try merge_ranks.put(pair, @intCast(rank));
+            try merge_ranks.put(.{
+                .left = slabCopy(string_slab, &slab_pos, pair.left),
+                .right = slabCopy(string_slab, &slab_pos, pair.right),
+            }, @intCast(rank));
         }
         log.info("  loaded {d} merges in {d}ms\n", .{ merge_ranks.count(), sw.read() / std.time.ns_per_ms });
     }
 
     // Parse added_tokens
     var special_tokens = std.StringHashMap(u32).init(allocator);
+    errdefer special_tokens.deinit();
     var flagged = std.ArrayList(FlaggedSpecial).empty;
     errdefer flagged.deinit(allocator);
     var bos_id: ?u32 = null;
@@ -298,11 +404,10 @@ pub fn parseTokenizerContent(io: std.Io, allocator: std.mem.Allocator, content: 
     if (root.get("added_tokens")) |at_val| {
         for (at_val.array.items) |token_val| {
             const obj = token_val.object;
-            const content_str = obj.get("content").?.string;
+            const content_str = slabCopy(string_slab, &slab_pos, obj.get("content").?.string);
             const id: u32 = @intCast(obj.get("id").?.integer);
             // Include ALL added tokens (both special=true and special=false like <think>, <tool_call>)
-            // so they are tokenized as single atomic units. The string is
-            // borrowed from `parsed`'s arena — no per-entry dupe.
+            // so they are tokenized as single atomic units.
             try special_tokens.put(content_str, id);
             // `special: true` entries additionally feed reserved-output
             // suppression (see `reservedOutputIds`).
@@ -317,6 +422,7 @@ pub fn parseTokenizerContent(io: std.Io, allocator: std.mem.Allocator, content: 
             }
         }
     }
+    std.debug.assert(slab_pos == slab_bytes);
 
     // Try to find BOS/EOS from common special token patterns
     bos_id = special_tokens.get("<bos>") orelse special_tokens.get("<|startoftext|>") orelse special_tokens.get("[CLS]");
@@ -325,6 +431,7 @@ pub fn parseTokenizerContent(io: std.Io, allocator: std.mem.Allocator, content: 
     // Build byte-to-unicode mapping
     const byte_to_unicode = buildBytesToUnicode();
     var unicode_to_byte = std.AutoHashMap(u21, u8).init(allocator);
+    errdefer unicode_to_byte.deinit();
     for (0..256) |b| {
         try unicode_to_byte.put(byte_to_unicode[b], @intCast(b));
     }
@@ -368,7 +475,7 @@ pub fn parseTokenizerContent(io: std.Io, allocator: std.mem.Allocator, content: 
         .unicode_to_byte = unicode_to_byte,
         .bos_id = bos_id,
         .eos_id = eos_id,
-        .parsed_json = parsed,
+        .string_slab = string_slab,
     };
     if (built.installMarkerAliases()) log.info("Tokenizer: K2-Horizon markers alias to <think> / GLM tool tags\n", .{});
     return built;
@@ -592,4 +699,28 @@ pub fn metaspaceFromPreTokenizer(pt: std.json.Value) MetaspaceOpts {
         if (sp == .bool) opts.split = sp.bool;
     }
     return opts;
+}
+
+test "tokenizerDir: the root's tokenizer.json, else tokenizer-compat/ when only it holds one (Qwen4's release)" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    const none = try tokenizerDir(io, a, root);
+    defer a.free(none);
+    try std.testing.expectEqualStrings(root, none);
+
+    try tmp.dir.createDirPath(io, "tokenizer-compat");
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer-compat/tokenizer.json", .data = "{}" });
+    const compat = try tokenizerDir(io, a, root);
+    defer a.free(compat);
+    try std.testing.expect(std.mem.endsWith(u8, compat, "/tokenizer-compat"));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = "{}" });
+    const own = try tokenizerDir(io, a, root);
+    defer a.free(own);
+    try std.testing.expectEqualStrings(root, own);
 }

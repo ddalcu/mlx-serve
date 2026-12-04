@@ -274,7 +274,7 @@ class HFSearchService: ObservableObject {
         // is what verifies its structure and earns (or denies) the Download
         // button. Once verified either way, never refetched.
         if model.isServedMediaRepo { return model.mediaStructureVerified == nil }
-        return model.estimatedSizeBytes == 0 && model.isCompatible
+        return (model.estimatedSizeBytes == 0 || model.sizeIsPricedFromName) && model.isCompatible
     }
 
     /// Marker check against a repo TREE: a marker names a file (exact path)
@@ -349,8 +349,9 @@ class HFSearchService: ObservableObject {
         let variants = MlxVariantScan.variants(files: files)
         if !variants.isEmpty { return .mlxVariants(variants) }
 
+        // DeepSeek-V4.1's `engram/` tables are read from disk, never resident.
         let safetensorsSum = files
-            .filter { $0.path.hasSuffix(".safetensors") }
+            .filter { $0.path.hasSuffix(".safetensors") && !$0.path.hasPrefix("engram/") }
             .reduce(Int64(0)) { $0 + $1.size }
         if safetensorsSum > 0 {
             return .safetensorsSum(safetensorsSum)

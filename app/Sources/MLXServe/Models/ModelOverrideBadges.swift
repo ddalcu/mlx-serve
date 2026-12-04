@@ -32,8 +32,10 @@ enum ModelOverrideBadges {
         if let e = o.engineChoice, engines.map({ $0.isEmpty || $0.contains(e) }) ?? true {
             out.append(OverrideBadge(kind: .engine, text: e == "llama" ? "llama.cpp" : e.uppercased(),
                                      help: "Engine: " + ModelSettingsApply.engineLabel(e)))
-        } else if ModelSettingsApply.hasInt8PrefillRoute(modelType: modelType), o.int8Prefill == true {
-            out.append(OverrideBadge(kind: .engine, text: "Int8", help: "Engine: lossy int8 prefill", lossy: true))
+        } else if ModelSettingsApply.hasInt8PrefillRoute(modelType: modelType), let on = o.int8Prefill,
+                  on != ModelSettingsApply.int8PrefillByDefault(modelType: modelType) {
+            out.append(on ? OverrideBadge(kind: .engine, text: "Int8", help: "Engine: lossy int8 prefill", lossy: true)
+                          : OverrideBadge(kind: .engine, text: "Int8 off", help: "Engine: int8 prefill off"))
         }
 
         let lossyAcceptance = o.mtpAcceptance == .typical || o.mtpAcceptance == .tokenv3

@@ -62,6 +62,12 @@ pub const LoadParams = struct {
     /// checkpoint. `drafter_dir == ""` stopped meaning "off" the moment a
     /// checkpoint could carry its own, so the opt-out needs its own bit.
     no_drafter: bool = false,
+    /// `--no-batched-decode`: one request decodes at a time per model, each on
+    /// the serial single-slot path — greedy output is deterministic however
+    /// many clients arrive together.
+    no_batched_decode: bool = false,
+    /// `--cache-transfer` / `--cache-transfer-key-file`: each load hashes its pack (`pack_identity`) for peers.
+    cache_transfer: bool = false,
     /// Auto-load the Qwen native MTP sidecar when the model dir ships one.
     mtp_enabled: bool = true,
     mtp_head_kv_quant: bool = false,
@@ -212,6 +218,8 @@ pub const SubmitParams = struct {
     media: []const MediaSpan = &.{},
     /// Workload key for hot-cache eviction (`server.requestCacheKey`, 0 = anonymous).
     cache_key: u64 = 0,
+    /// Optional `X-Session-Key` tag (0 = none): tags the module entries the request commits.
+    session: u64 = 0,
     /// A prefix cache of the request's own, in place of the model's (a warm request leaves the model's untouched).
     prefix_cache: ?*handles.HotPrefixCache = null,
     client: metrics_mod.Client = .other,
@@ -228,6 +236,9 @@ pub const SubmitParams = struct {
     prompt_logprobs: bool = false,
     /// Directional ablation; the prefix cache keys a module-owned model's entries by it and is otherwise skipped.
     ablation: ?@import("../../sdk/request/ablation.zig").Request = null,
+    /// The request's LoRA adapter (`--lora-module` alias, `sdk/weights/lora.zig` `serverAdapterId`): the
+    /// engine stamps it onto the plugin forward, and it keys the slot's cache variant. 0 = the base model.
+    adapter_id: u64 = 0,
     /// A spoken reply (the model's `SpeechFacts`); null = text only.
     speech: ?@import("../../sdk/request/speech.zig").Request = null,
     /// Wave 1.A: per-request override of the process-default KV-cache quant

@@ -13,6 +13,7 @@ const testing = std.testing;
 /// The kwargs strings MOVE to the freshly loaded `chat_config` (same allocator).
 /// `mtp_flag` false (`--no-mtp`) stamps the head off unless the model overrides it.
 pub fn applyModelSettings(config: *ModelConfig, chat_config: *ChatConfig, o: *model_settings.Override, mtp_flag: bool) void {
+    config.settings_key = settingsKey(o.*);
     config.ctx_override = o.ctx_size orelse 0;
     config.kv_quant_override = o.kv_quant;
     config.mtp_override = o.mtp orelse if (mtp_flag) null else false;
@@ -26,6 +27,13 @@ pub fn applyModelSettings(config: *ModelConfig, chat_config: *ChatConfig, o: *mo
     o.drafter = null;
     chat_config.chat_template_kwargs = o.chat_template_kwargs;
     o.chat_template_kwargs = null;
+}
+
+/// The model's whole settings entry as one hash: every field, so a setting added later joins the load key.
+pub fn settingsKey(o: model_settings.Override) u64 {
+    var h = std.hash.Wyhash.init(0);
+    @import("served_context.zig").hashAll(&h, o);
+    return h.final();
 }
 
 // ── tests ──

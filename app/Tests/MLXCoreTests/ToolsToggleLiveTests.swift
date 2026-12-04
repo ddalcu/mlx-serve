@@ -196,6 +196,46 @@ final class ToolsToggleLiveTests: XCTestCase {
         XCTAssertEqual(requestCount(), 1, "no retry after Stop")
     }
 
+    /// The reply indicator shows the moment a tool turn starts (before MCP
+    /// servers connect and the request is built), and the placeholder behind it
+    /// never reaches the transcript or the model.
+    func testTheReplyIndicatorShowsAtOnceAndLeavesNoTrace() async throws {
+        let (dir, _) = try workspace()
+        let port = try startServer(script: [["content": "ready", "delay": 1]])
+        // One MCP server that takes 2 s to give up: the turn waits on it, and
+        // its startup warning has to land ABOVE the indicator.
+        let mcpDir = (NSHomeDirectory() as NSString).appendingPathComponent(".mlx-serve")
+        try FileManager.default.createDirectory(atPath: mcpDir, withIntermediateDirectories: true)
+        let mcpPath = (mcpDir as NSString).appendingPathComponent("mcp.json")
+        try #"{"mcpServers":{"slow":{"command":"/bin/sleep","args":["2"]}}}"#
+            .write(toFile: mcpPath, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(atPath: mcpPath) }
+        let appState = AppState(startServerAtLaunch: false)
+        appState.server.port = port
+        appState.server.status = .running   // the fake answers in its place
+        let id = makeSession(appState: appState, dir: dir)
+        func last() -> ChatMessage? { appState.chatSessions.first { $0.id == id }?.messages.last }
+
+        appState.chatEngine.runTurn(sessionId: id, userText: "hello", images: nil, videos: nil, audio: nil,
+                                    config: config(tools: true, mcp: true, dir: dir), approval: { _ in true })
+        try await Task.sleep(nanoseconds: 500_000_000)   // MCP is still starting
+        XCTAssertEqual(last()?.role, .assistant)
+        XCTAssertEqual(last()?.isStreaming, true, "the indicator is up while MCP starts")
+        XCTAssertEqual(requestCount(), 0, "and before the request")
+
+        try await waitUntil(20, "the reply") { last()?.content == "ready" }
+        let msgs = appState.chatSessions.first { $0.id == id }?.messages ?? []
+        let assistants = msgs.filter { $0.role == .assistant }
+        XCTAssertEqual(assistants.count, 2, "the startup warning and the reply, no leftover placeholder")
+        XCTAssertTrue(assistants.first?.content.contains("MCP startup issues") == true, "warning above the reply")
+        XCTAssertFalse(msgs.contains { $0.role == .assistant && $0.content.isEmpty }, "no empty message left")
+        let body = try String(contentsOfFile: requestLog, encoding: .utf8)
+        let req = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(body.split(separator: "\n")[0].utf8)) as? [String: Any])
+        let sent = req["messages"] as? [[String: Any]] ?? []
+        XCTAssertFalse(sent.contains { ($0["role"] as? String) == "assistant" && (($0["content"] as? String) ?? "").isEmpty },
+                       "the placeholder is not sent")
+    }
+
     /// A call the approval lets through only after Stop is not run, and nothing is written.
     func testACallApprovedAfterStopNeverRuns() async throws {
         let (dir, _) = try workspace()

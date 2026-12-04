@@ -43,9 +43,9 @@ pub fn Case(comptime D: type) type {
         p: D.Params,
         arena: std.heap.ArenaAllocator,
         shape: Shape = undefined,
-        ins: [16]In = undefined,
+        ins: [metal.max_buffers]In = undefined,
         n_in: usize = 0,
-        args: [16]mlx.mlx_array = undefined,
+        args: [metal.max_buffers]mlx.mlx_array = undefined,
         /// A stated rule's finding, returned by `check`.
         msg: [256]u8 = undefined,
         /// The outputs `D.output` gathers after each run, for a kernel whose result lands in a bound input.
@@ -69,6 +69,8 @@ pub fn Case(comptime D: type) type {
         pub fn add(self: *Self, dt: mlx.mlx_dtype, dims: []const usize) ![]f64 {
             var n: usize = 1;
             var x = In{ .dt = dt, .nd = dims.len, .v = &.{} };
+            if (self.n_in == self.ins.len) return error.TooManyInputs;
+            if (dims.len > x.dims.len) return error.InputPastFourDims;
             for (dims, 0..) |d, i| {
                 n *= d;
                 x.dims[i] = @intCast(d);
@@ -224,4 +226,20 @@ test "deepseek kernel kit: a float64 sum and a simulated one" {
     const t = [_]f64{ 1, 0x1p-30, -1 };
     try std.testing.expectEqual(@as(f64, 0x1p-30), (Sum{}).of(&t));
     try std.testing.expectEqual(@as(f64, 0), (Sum{ .acc = .f32 }).of(&t));
+}
+
+test "deepseek kernel kit: an input past Metal's 31 buffers is refused, never written past the case" {
+    const D = struct {
+        pub const Params = struct {};
+        pub fn geometry(_: Params, _: Shape) ?metal.Geometry {
+            return .{ .grid = .{ 1, 1, 1 }, .tg = .{ 1, 1, 1 } };
+        }
+        pub fn fill(c: anytype, _: Fill, _: std.Random) !void {
+            for (0..32) |_| _ = try c.add(.float32, &.{1});
+        }
+    };
+    const l = metal.Launch{ .name = "wide", .inputs = &.{}, .outputs = &.{}, .source = "", .tg_bytes = 0 };
+    var c = Case(D).init(std.testing.allocator, &l, .{});
+    defer c.deinit();
+    try std.testing.expectError(error.TooManyInputs, c.prepare(.{ .rows = 1, .n = 1, .k = 1 }, .random, 0));
 }

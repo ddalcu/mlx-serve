@@ -20,6 +20,7 @@ FAIL=0
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
 NC='\033[0m'
 
 check() {
@@ -30,6 +31,11 @@ check() {
         FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC} $desc"
     fi
 }
+# check_timed: a check that needs a prefill longer than the keepalive window (see FAST below).
+check_timed() {
+    if [ "$FAST" = 1 ]; then echo -e "  ${YELLOW}SKIP${NC} $1 (prefill ${DUR}s: raise DISCONNECT_PROMPT_WORDS)"
+    else check "$@"; fi
+}
 
 if [ ! -d "$MODEL" ]; then
     echo "SKIP: model dir not found: $MODEL"
@@ -39,8 +45,8 @@ fi
 srv_preclean "$PORT"
 sleep 1
 # --no-pld for predictable prefill timing; big ctx for the long prompt.
-# A prefill shorter than the 5 s keepalive period observes nothing: on a chip that
-# prefills E4B past 8k tok/s (M5 Ultra, 3.2 s for the default prompt) raise the word count.
+# A prefill shorter than two 5 s keepalive periods observes nothing, and checks 1-2 SKIP: on a chip that
+# prefills E4B past 8k tok/s (M5 Ultra, 3.2 s for the default prompt) raise the word count to run them.
 WORDS="${DISCONNECT_PROMPT_WORDS:-9000}"
 CTX=$(( (WORDS * 3 + 8191) / 8192 * 8192 + 8192 ))
 "$BINARY" --model "$MODEL" --serve --port "$PORT" --ctx-size "$CTX" --no-pld --metrics --log-level debug > "$LOG" 2>&1 &
@@ -71,11 +77,16 @@ big_body 7 > /tmp/disconnect_cancel_big.json
 big_body 1234 > /tmp/disconnect_cancel_big2.json
 
 echo "1. keepalive pings flow during a long prefill (/v1/messages stream)"
+T0=$(date +%s)
 curl -sN -m 120 "$BASE/v1/messages" -H 'Content-Type: application/json' \
     -d @/tmp/disconnect_cancel_big.json > /tmp/disconnect_keepalive.sse
+DUR=$(( $(date +%s) - T0 ))
+# Under two 5 s keepalive periods the stream carries only the initial ping, and check 2's client (gone at 3 s)
+# leaves after the ghost already prefilled, so nothing here can be observed: SKIP, never a vacuous PASS or FAIL.
+FAST=$(( DUR < 10 ? 1 : 0 ))
 PINGS=$(grep -c '"type":"ping"' /tmp/disconnect_keepalive.sse)
-echo "    -> $PINGS ping event(s)"
-check "≥2 ping events (initial + ≥1 during prefill)" "$([ "$PINGS" -ge 2 ] && echo 1 || echo 0)"
+echo "    -> $PINGS ping event(s) over ${DUR}s"
+check_timed "≥2 ping events (initial + ≥1 during prefill)" "$([ "$PINGS" -ge 2 ] && echo 1 || echo 0)"
 grep -q '"type":"message_stop"' /tmp/disconnect_keepalive.sse
 check "request still completes normally" "$([ $? -eq 0 ] && echo 1 || echo 0)"
 
@@ -92,11 +103,11 @@ echo "$SMALL" | grep -q '"type":"message"'
 check "follow-up request succeeded" "$([ $? -eq 0 ] && echo 1 || echo 0)"
 # Post-fix: ghost noticed within one keepalive interval (10s) + chunk abort.
 # Pre-fix: the follow-up waits out the ghost's entire remaining prefill+decode.
-check "follow-up completed in <12s (ghost cancelled)" "$([ "$ELAPSED" -lt 12 ] && echo 1 || echo 0)"
+check_timed "follow-up completed in <12s (ghost cancelled)" "$([ "$ELAPSED" -lt 12 ] && echo 1 || echo 0)"
 # A follow-up admitted at a chunk boundary can finish before the next liveness probe.
 for _ in $(seq 1 15); do grep -q "client disconnected" "$LOG" && break; sleep 1; done
 grep -q "client disconnected" "$LOG"
-check "server logged the disconnect-cancel" "$([ $? -eq 0 ] && echo 1 || echo 0)"
+check_timed "server logged the disconnect-cancel" "$([ $? -eq 0 ] && echo 1 || echo 0)"
 
 echo "3. disconnect mid-decode cancels a non-stream ghost (stream=false)"
 # A non-stream request never idles once tokens flow, so an idle-only peer probe misses a client that left mid-decode.

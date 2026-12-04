@@ -43,6 +43,7 @@ const lilicorr_mod = @import("../spec/dflash/lilicorr.zig");
 const DflashModel = dflash_mod.DflashModel;
 const gdn_decode = @import("../../../sdk/blocks/gdn/decode.zig");
 const KVCache = transformer_mod.KVCache;
+const KVCacheSnapshot = @import("../kv/cache.zig").KVCacheSnapshot;
 const testing = std.testing;
 const CACHE_CLEAR_INTERVAL = @import("prefill_chunk.zig").CACHE_CLEAR_INTERVAL;
 const DflashPol = @import("../spec/dflash.zig").DflashPol;
@@ -163,6 +164,12 @@ pub const Generator = struct {
     /// chokepoint when the request samples (temp ≥ 0.01, top_k ≠ 1) and the
     /// stochastic arm isn't env-killed; meaningless unless `dspark_enabled`.
     dspark_stochastic: bool = false,
+    /// The stochastic arm's typical pair (`dspark.Rule.typical`, LOSSY: the request's `mtp_acceptance`, or a served
+    /// drafter's `default_typical`), null for the exact rule. Copied drafts keep the exact rule whatever it is
+    /// (`dspark.draftRule`).
+    dspark_typical: ?mtp_acceptance.Typical = null,
+    /// Sampled rounds the typical rule decided (`dspark.stochasticVerdict`), for `[spec-stats] dspark typical`.
+    dspark_typical_rounds: u64 = 0,
     dspark_attempted: u64 = 0,
     dspark_accepted_tokens: u64 = 0,
     /// Rounds whose drafts were copied from the context (`dsparkCopyStep`), included in `dspark_attempted`.
@@ -265,7 +272,7 @@ pub const Generator = struct {
     /// Installed verifier route; selected once at init, not checked per token.
     mtp_accept_graph: MtpGraphFn = mtpBatchedExactGraph,
     mtp_accept_prefix: mtp_acceptance.PrefixFn = mtp_acceptance.exactPrefix,
-    mtp_accept_param: f32 = 0,
+    mtp_accept_param: mtp_acceptance.Param = .{},
     /// A sampled request drafts only depth 0 from the draft sampler, every later depth by argmax.
     mtp_greedy_tail: bool = false,
     /// A row-exact trunk verifies sampled rounds with the serial sampler itself:
@@ -441,6 +448,8 @@ pub const Generator = struct {
     /// allocator to free, since the layer-slice backing memory was allocated
     /// here.
     ssm_checkpoint_alloc: ?std.mem.Allocator = null,
+    /// Owned: the sliding rings' rows at the prompt's end (`KVCache.ringTail`), taken by the commit.
+    ring_tail: ?KVCacheSnapshot = null,
 
     // ── Runtime acceptance gate ──
     // Set to true mid-request when the per-request acceptance rate
@@ -665,6 +674,8 @@ pub const Generator = struct {
             self.ssm_checkpoints.deinit(allocator);
             self.ssm_checkpoints = std.ArrayList(SSMCheckpoint).empty;
         }
+        if (self.ring_tail) |*t| t.deinit();
+        self.ring_tail = null;
         self.generated_ids.deinit(allocator);
     }
 
@@ -674,6 +685,11 @@ pub const Generator = struct {
     /// where `allocator` is the same one passed to `initWithOptions`.
     /// After return, `ssm_checkpoints` is empty and the Generator owns
     /// nothing related to checkpoints.
+    pub fn takeRingTail(self: *Generator) ?KVCacheSnapshot {
+        defer self.ring_tail = null;
+        return self.ring_tail;
+    }
+
     pub fn takeSsmCheckpoints(self: *Generator) []SSMCheckpoint {
         const a = self.ssm_checkpoint_alloc orelse return &[_]SSMCheckpoint{};
         const out = self.ssm_checkpoints.toOwnedSlice(a) catch return &[_]SSMCheckpoint{};
@@ -690,6 +706,9 @@ pub const Generator = struct {
     pub const PldStepResult = @import("../spec/pld.zig").PldStepResult;
     pub const nextDspark = @import("../spec/dspark.zig").nextDspark;
     pub const dsparkCopyStep = @import("../spec/dspark.zig").dsparkCopyStep;
+    pub const noteCopy = @import("../spec/dspark.zig").noteCopy;
+    pub const timeRounds = @import("../spec/dspark.zig").timeRounds;
+    pub const keepLadder = @import("../spec/dspark.zig").keepLadder;
     pub const dsparkStep = @import("../spec/dspark.zig").dsparkStep;
     pub const dsparkPlainPipelined = @import("../spec/dspark.zig").dsparkPlainPipelined;
     pub const dsparkPolicyStep = @import("../spec/dspark.zig").dsparkPolicyStep;

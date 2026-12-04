@@ -37,6 +37,16 @@ pub fn drafterFor(no_drafter: bool, explicit: []const u8, setting: ?[]const u8) 
     return s;
 }
 
+/// What the engine's sidecar loader does with a found drafter on this load. A served model whose plugin
+/// lacks the trunk hooks can't take a sidecar; when that plugin drafts on its own (native stages), the
+/// drafter is not lost, so the log must not say it is.
+pub const SidecarUse = enum { load, plugin_drafts, declined };
+
+pub fn sidecarUse(served: bool, plugin_takes_sidecar: bool, native_stages: u32) SidecarUse {
+    if (!served or plugin_takes_sidecar) return .load;
+    return if (native_stages > 0) .plugin_drafts else .declined;
+}
+
 /// Should a cold load bring up the checkpoint's vision tower?
 pub fn coldLoadVision(has_vision: bool) bool {
     return has_vision and !scheduler_mod.no_vision_global;
@@ -66,6 +76,13 @@ test "drafterFor: launch flags win, then the per-model setting, then the in-dir 
     try testing.expectEqualStrings("/s", drafterFor(false, "", "/s").?);
     try testing.expectEqual(@as(?[]const u8, null), drafterFor(false, "", "auto"));
     try testing.expectEqual(@as(?[]const u8, null), drafterFor(false, "", null));
+}
+
+test "sidecarUse: a served model that drafts natively is not reported as losing its drafter" {
+    try testing.expectEqual(SidecarUse.load, sidecarUse(false, false, 0));
+    try testing.expectEqual(SidecarUse.load, sidecarUse(true, true, 0));
+    try testing.expectEqual(SidecarUse.plugin_drafts, sidecarUse(true, false, 8));
+    try testing.expectEqual(SidecarUse.declined, sidecarUse(true, false, 0));
 }
 
 test "coldLoadVision honors the process-wide vision opt-out" {

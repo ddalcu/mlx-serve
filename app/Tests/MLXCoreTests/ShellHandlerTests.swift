@@ -22,9 +22,17 @@ final class ShellHandlerTests: XCTestCase {
         XCTAssertFalse(out.contains("timed out"), out)
     }
 
+    func testShortOutputCommandsNeverDropStdoutOnCleanExit() async throws {
+        let handler = ShellHandler(hostShellAllowed: true, sandboxEnabled: { false })
+        for i in 0..<25 {
+            let out = try await handler.execute(parameters: ["command": "echo burst-\(i)"], workingDirectory: nil)
+            XCTAssertTrue(out.contains("burst-\(i)"), "dropped stdout on iteration \(i): \(out)")
+        }
+    }
+
     func testTimeoutKillsHangingCommandQuickly() async throws {
         let start = Date()
-        let out = try await ShellHandler(timeoutSeconds: 2, hostShellAllowed: true, sandboxEnabled: { false }).execute(parameters: ["command": "sleep 20"], workingDirectory: nil)
+        let out = try await ShellHandler(timeoutSeconds: 0.25, hostShellAllowed: true, sandboxEnabled: { false }).execute(parameters: ["command": "sleep 20"], workingDirectory: nil)
         let elapsed = Date().timeIntervalSince(start)
         XCTAssertTrue(out.contains("timed out"), out)
         // Must be bounded by the timeout, not the 20s sleep.
@@ -84,7 +92,7 @@ final class ShellHandlerTests: XCTestCase {
     func testForegroundTimeoutAdoptsInsteadOfKilling() async throws {
         let reg = ProcessRegistry()
         defer { reg.killAll() }
-        let out = try await ShellHandler(timeoutSeconds: 1, registry: reg, hostShellAllowed: true, sandboxEnabled: { false }).execute(
+        let out = try await ShellHandler(timeoutSeconds: 0.25, registry: reg, hostShellAllowed: true, sandboxEnabled: { false }).execute(
             parameters: ["command": "sleep 30"], workingDirectory: nil)
         XCTAssertTrue(out.contains("managed in the background"), out)
         XCTAssertTrue(out.contains("NOT killed"), out)

@@ -7,7 +7,8 @@ distribution-exact relative to the target model.
 
 * **Typical** (`--mtp-typical 0.2`): for each drafted token `x`, compute the
   target-row entropy `H(p)` and accept iff `p(x) > min(eps, delta*exp(-H(p)))`,
-  with `eps=1`. This is deterministic and consumes no acceptance uniform. On
+  with `eps=1` (no cap) unless a served drafter's default pair
+  (`NativeDrafter.default_typical`) names one. This is deterministic and consumes no acceptance uniform. On
   the first rejection, sample directly from `p` at that position. The full
   accept bonus samples from the final target row.
 * **TokenV3** (`--mtp-tokenv3 0.95`): let

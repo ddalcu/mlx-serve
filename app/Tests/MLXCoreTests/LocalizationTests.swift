@@ -112,19 +112,28 @@ final class LocalizationTests: XCTestCase {
 
     // MARK: - Lookup plumbing
 
-    /// Every Swift file under `Sources`, by name and text.
-    private static func sourceFiles() throws -> [(name: String, text: String)] {
+    /// Every Swift file under `Sources`, by name and text (cached once per test run).
+    private static let cachedSourceFiles: [(name: String, text: String)] = {
         let root = catalogURL
             .deletingLastPathComponent()  // zh-Hans.lproj
             .deletingLastPathComponent()  // Resources
             .deletingLastPathComponent()  // MLXServe
             .deletingLastPathComponent()  // Sources
         let walker = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil)!
-        return try walker.compactMap { element in
-            guard let url = element as? URL, url.pathExtension == "swift" else { return nil }
-            return (url.lastPathComponent, try String(contentsOf: url, encoding: .utf8))
+        return walker.compactMap { element in
+            guard let url = element as? URL, url.pathExtension == "swift",
+                  let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+            return (url.lastPathComponent, text)
         }
+    }()
+
+    private static func sourceFiles() throws -> [(name: String, text: String)] {
+        cachedSourceFiles
     }
+
+    private static let cachedCallIndices: [(name: String, index: [String: [String]])] = {
+        cachedSourceFiles.map { (name: $0.name, index: callIndex(in: $0.text)) }
+    }()
 
     /// Every call in one file, keyed by callee: `row(` → "row", `L10n.text(` →
     /// "L10n.text". Argument text keeps balanced parens, so a nested call cannot
@@ -132,45 +141,51 @@ final class LocalizationTests: XCTestCase {
     /// matches `someRow(`. Built once per file: scanning per helper is what made
     /// this test take 18 seconds.
     private static func callIndex(in text: String) -> [String: [String]] {
-        let characters = Array(text)
+        let bytes = Array(text.utf8)
+        let n = bytes.count
         var index: [String: [String]] = [:]
         var cursor = 0
-        while cursor < characters.count {
-            guard characters[cursor].isLetter || characters[cursor] == "_" else {
+        func isIdentStart(_ b: UInt8) -> Bool {
+            (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || b == 0x5F
+        }
+        func isIdentCont(_ b: UInt8) -> Bool {
+            isIdentStart(b) || (b >= 0x30 && b <= 0x39)
+        }
+        while cursor < n {
+            guard isIdentStart(bytes[cursor]) else {
                 cursor += 1
                 continue
             }
-            var name = ""
-            var end = cursor
-            while end < characters.count {
-                let character = characters[end]
-                if character.isLetter || character.isNumber || character == "_" {
-                    name.append(character)
+            var end = cursor + 1
+            while end < n {
+                let b = bytes[end]
+                if isIdentCont(b) {
                     end += 1
-                } else if character == ".", end + 1 < characters.count,
-                          characters[end + 1].isLetter || characters[end + 1] == "_" {
-                    name.append(character)
+                } else if b == 0x2E && end + 1 < n && isIdentStart(bytes[end + 1]) {
                     end += 1
                 } else {
                     break
                 }
             }
-            guard end < characters.count, characters[end] == "(" else {
-                cursor = max(end, cursor + 1)
+            guard end < n, bytes[end] == 0x28 else {
+                cursor = end
                 continue
             }
             var depth = 0
             var close = end
-            while close < characters.count {
-                if characters[close] == "(" { depth += 1 }
-                if characters[close] == ")" {
+            while close < n {
+                let b = bytes[close]
+                if b == 0x28 { depth += 1 }
+                else if b == 0x29 {
                     depth -= 1
                     if depth == 0 { break }
                 }
                 close += 1
             }
-            if close < characters.count {
-                index[name, default: []].append(String(characters[(end + 1)..<close]))
+            if close < n {
+                let name = String(decoding: bytes[cursor..<end], as: UTF8.self)
+                let args = String(decoding: bytes[(end + 1)..<close], as: UTF8.self)
+                index[name, default: []].append(args)
             }
             // Keep walking INSIDE the argument list: most L10n calls are nested
             // in Text(...)/Label(...) and would otherwise be skipped.
@@ -269,9 +284,8 @@ final class LocalizationTests: XCTestCase {
     func testEveryLookupArgumentCanBeAKey() throws {
         var calls = 0
         var offenders: [String] = []
-        for file in try Self.sourceFiles() {
-            let index = Self.callIndex(in: file.text)
-            for arguments in (index["L10n.text"] ?? []) + (index["L10n.format"] ?? []) {
+        for file in Self.cachedCallIndices {
+            for arguments in (file.index["L10n.text"] ?? []) + (file.index["L10n.format"] ?? []) {
                 calls += 1
                 let key = Self.firstArgument(arguments)
                 if Self.looksLikeValue(key) {
@@ -372,7 +386,7 @@ final class LocalizationTests: XCTestCase {
     /// lookup falls through to the literal by design.
     func testEveryLiteralReachingALookupHelperIsTranslated() throws {
         let files = try Self.sourceFiles()
-        let calls = files.map { (name: $0.name, index: Self.callIndex(in: $0.text)) }
+        let calls = Self.cachedCallIndices
         let keys = Set(try catalog().map(\.key))
         let latinLabels: Set<String> = ["BASE", "Top-p", "TTFT", "n"]
         var sites = 0
@@ -696,6 +710,19 @@ final class LocalizationTests: XCTestCase {
         for copy in ["Quit MLX-Serve", "Keep running when I press ⌘Q",
                      "⌘Q closes the window and the server keeps running. Quit in the menu bar still stops both."] {
             assertResolves(copy, "quit command", keys: keys)
+        }
+    }
+
+    /// The exact spans exist so a line that already hedges can state the time it
+    /// saves precisely. Hedge them too and the cluster summary says 约 twice; drop
+    /// it from the hedged keys and the estimate stops reading as an estimate.
+    func testExactSpansTranslateWithoutTheHedge() throws {
+        let zh = Dictionary(try catalog(), uniquingKeysWith: { first, _ in first })
+        for span in ["%lld sec", "%lld min", "%lld h", "%lld h %lld min"] {
+            let exact = try XCTUnwrap(zh[span], "missing: \(span)")
+            let hedged = try XCTUnwrap(zh["about \(span)"], "missing: about \(span)")
+            XCTAssertFalse(exact.contains("约"), span)
+            XCTAssertTrue(hedged.contains("约"), "about \(span)")
         }
     }
 

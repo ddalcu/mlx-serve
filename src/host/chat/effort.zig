@@ -13,8 +13,23 @@ const appendJsonString = @import("../../sdk/util/json_text.zig").appendJsonStrin
 /// Qwen3.8's effort vocabulary (xhigh|medium|low); `qwen38EffortFor` maps an
 /// absent effort to low on this family.
 pub fn isQwen38EffortTemplate(tpl: []const u8) bool {
-    // Kolibri's effort list also spells 'xhigh' but has its own vocabulary.
-    return std.mem.indexOf(u8, tpl, "'xhigh'") != null and !isKolibriEffortTemplate(tpl);
+    // Kolibri's and Qwen4's effort lists also spell 'xhigh' but have their own vocabularies.
+    return std.mem.indexOf(u8, tpl, "'xhigh'") != null and !isKolibriEffortTemplate(tpl) and !isQwen4EffortTemplate(tpl);
+}
+
+/// Qwen4's effort vocabulary (xhigh|high|low|off): its accepted list spells 'off', Qwen3.8's never does.
+fn isQwen4EffortTemplate(tpl: []const u8) bool {
+    return std.mem.indexOf(u8, tpl, "'xhigh'") != null and std.mem.indexOf(u8, tpl, "'off'") != null and !isKolibriEffortTemplate(tpl);
+}
+
+/// OpenAI's effort vocabulary -> Qwen4's xhigh|high|low|off. The template raises on any other word, on `off` beside
+/// thinking-on and on any other word beside thinking-off; an absent effort keeps its default, high.
+fn qwen4EffortFor(effort: ?[]const u8, enable_thinking: bool) []const u8 {
+    if (!enable_thinking) return "off";
+    const e = effort orelse return "high";
+    if (std.mem.eql(u8, e, "xhigh") or std.mem.eql(u8, e, "max") or std.mem.eql(u8, e, "ultra")) return "xhigh";
+    if (std.mem.eql(u8, e, "low") or std.mem.eql(u8, e, "minimal") or std.mem.eql(u8, e, "none")) return "low";
+    return "high";
 }
 
 /// Kolibri-1's template: the one place that names its private effort variable.
@@ -212,6 +227,10 @@ pub fn serializeExtraContext(allocator: std.mem.Allocator, chat_config: *const C
         const v41 = std.mem.indexOf(u8, chat_config.chat_template, "(range 1-100") != null;
         try buf.appendSlice(allocator, ",\"reasoning_effort\":\"");
         try buf.appendSlice(allocator, if (v41) dsv41EffortFor(effort) else dsv4EffortFor(effort));
+        try buf.append(allocator, '"');
+    } else if (isQwen4EffortTemplate(chat_config.chat_template)) {
+        try buf.appendSlice(allocator, ",\"reasoning_effort\":\"");
+        try buf.appendSlice(allocator, qwen4EffortFor(effort, enable_thinking));
         try buf.append(allocator, '"');
     } else if (qwen38_style) {
         try buf.appendSlice(allocator, ",\"reasoning_effort\":\"");

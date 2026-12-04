@@ -8,6 +8,7 @@ const SamplingParams = @import("../../sampling/params.zig").SamplingParams;
 const deinit = @import("../../generate/generator.zig").Generator.deinit;
 const seedKey = @import("../../sampling/lazy.zig").seedKey;
 const verifyRows2d = @import("../../sampling/spec_sampling.zig").verifyRows2d;
+const guardedResidualRows = @import("../../sampling/spec_sampling.zig").guardedResidualRows;
 
 
 /// Batched accept/correction graph for one stochastic round. Replaces
@@ -46,7 +47,7 @@ pub fn mtpBatchedExactGraph(
     draft_arrs: []const mlx.mlx_array,
     q_probs: ?[]const mlx.mlx_array,
     m: u32,
-    _: f32,
+    _: mtp_acceptance.Param,
     sampling: SamplingParams,
     s: mlx.mlx_stream,
 ) !MtpBatchedGraph {
@@ -121,14 +122,8 @@ pub fn mtpBatchedAcceptGraph(
     var corr_samples = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(corr_samples);
     {
-        var diff = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(diff);
-        try mlx.check(mlx.mlx_subtract(&diff, p_rows, proposal, s));
-        const zero = mlx.mlx_array_new_float(0.0);
-        defer _ = mlx.mlx_array_free(zero);
-        var residual = mlx.mlx_array_new();
+        const residual = try guardedResidualRows(p_rows, proposal, s);
         defer _ = mlx.mlx_array_free(residual);
-        try mlx.check(mlx.mlx_maximum(&residual, diff, zero, s));
         var stack = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(stack);
         {
@@ -186,11 +181,11 @@ pub fn mtpBatchedTypicalGraph(
     draft_arrs: []const mlx.mlx_array,
     q_probs: ?[]const mlx.mlx_array,
     m: u32,
-    delta: f32,
+    pair: mtp_acceptance.Param,
     sampling: SamplingParams,
     s: mlx.mlx_stream,
 ) !MtpBatchedGraph {
-    return mtpBatchedLossyGraph(.typical, probs_all, draft_arrs, q_probs, m, delta, sampling, s);
+    return mtpBatchedLossyGraph(.typical, probs_all, draft_arrs, q_probs, m, pair, sampling, s);
 }
 
 pub fn mtpBatchedTokenV3Graph(
@@ -198,7 +193,7 @@ pub fn mtpBatchedTokenV3Graph(
     draft_arrs: []const mlx.mlx_array,
     q_probs: ?[]const mlx.mlx_array,
     m: u32,
-    alpha: f32,
+    alpha: mtp_acceptance.Param,
     sampling: SamplingParams,
     s: mlx.mlx_stream,
 ) !MtpBatchedGraph {
@@ -213,7 +208,7 @@ pub fn mtpBatchedLossyGraph(
     draft_arrs: []const mlx.mlx_array,
     q_probs: ?[]const mlx.mlx_array,
     m: u32,
-    param: f32,
+    pair: mtp_acceptance.Param,
     sampling: SamplingParams,
     s: mlx.mlx_stream,
 ) !MtpBatchedGraph {
@@ -289,7 +284,7 @@ pub fn mtpBatchedLossyGraph(
         var peak = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(peak);
         try mlx.check(mlx.mlx_max_axis(&peak, p_rows, 1, true, s));
-        const complement = mlx.mlx_array_new_float(1.0 - param);
+        const complement = mlx.mlx_array_new_float(1.0 - pair.value);
         defer _ = mlx.mlx_array_free(complement);
         var cutoff = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(cutoff);
@@ -326,13 +321,7 @@ pub fn mtpBatchedLossyGraph(
             corr_rows = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_array_set(&corr_rows, p_rows));
         } else {
-            var diff = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(diff);
-            try mlx.check(mlx.mlx_subtract(&diff, pi, proposal, s));
-            const zero = mlx.mlx_array_new_float(0.0);
-            defer _ = mlx.mlx_array_free(zero);
-            corr_rows = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_maximum(&corr_rows, diff, zero, s));
+            corr_rows = try guardedResidualRows(pi, proposal, s);
         }
         var stack = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(stack);
@@ -389,12 +378,13 @@ pub fn mtpBatchedLossyGraph(
         var scaled = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(scaled);
         try mlx.check(mlx.mlx_exp(&scaled, sum, s)); // exp(-H)
-        const delta = mlx.mlx_array_new_float(param);
+        const delta = mlx.mlx_array_new_float(pair.value);
         defer _ = mlx.mlx_array_free(delta);
         var raw_floor = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(raw_floor);
         try mlx.check(mlx.mlx_multiply(&raw_floor, scaled, delta, s));
-        const eps = mlx.mlx_array_new_float(1.0);
+        // Medusa's cap (posterior_threshold): the floor is min(eps, delta * e^-H).
+        const eps = mlx.mlx_array_new_float(pair.eps);
         defer _ = mlx.mlx_array_free(eps);
         accept_q = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_minimum(&accept_q, raw_floor, eps, s));
@@ -521,7 +511,7 @@ test "MTP typical batched graph uses entropy floor and target-row correction" {
     const draft = mlx.mlx_array_new_data(&id, &id_shape, 1, .int32);
     defer _ = mlx.mlx_array_free(draft);
     const drafts = [_]mlx.mlx_array{draft};
-    var g = try Generator.mtpBatchedTypicalGraph(probs, &drafts, null, 1, 0.2, .{}, s);
+    var g = try Generator.mtpBatchedTypicalGraph(probs, &drafts, null, 1, .{ .value = 0.2 }, .{}, s);
     defer g.deinit();
     try mlx.check(mlx.mlx_array_eval(g.accept_p));
     try mlx.check(mlx.mlx_array_eval(g.accept_q));
@@ -534,6 +524,30 @@ test "MTP typical batched graph uses entropy floor and target-row correction" {
     const corr = mlx.mlx_array_data_int32(g.corr_samples) orelse return error.InvalidDtype;
     try testing.expect(corr[0] == 0 or corr[0] == 1);
     try testing.expectEqual(@as(i32, 3), corr[1]);
+}
+
+test "typical graph (GPU): eps caps the floor, min(eps, delta * e^-H), as the CPU oracle has it" {
+    const s = mlx.gpuStream();
+    // Row 0 confident (H = 0), row 1 flat over 4 (H = log 4); the second row is the bonus row.
+    const p_data = [_]f32{ 1, 0, 0, 0, 0.25, 0.25, 0.25, 0.25 };
+    const p_shape = [_]c_int{ 1, 2, 4 };
+    const probs = mlx.mlx_array_new_data(&p_data, &p_shape, 3, .float32);
+    defer _ = mlx.mlx_array_free(probs);
+    const id: i32 = 0;
+    const id_shape = [_]c_int{1};
+    const draft = mlx.mlx_array_new_data(&id, &id_shape, 1, .int32);
+    defer _ = mlx.mlx_array_free(draft);
+    const drafts = [_]mlx.mlx_array{draft};
+    const Case = struct { pair: mtp_acceptance.Param, want: f32 };
+    // Medusa's default pair caps the confident row's 0.3 at 0.09; eps 1 leaves it at delta.
+    for ([_]Case{ .{ .pair = .{ .value = 0.3, .eps = 0.09 }, .want = 0.09 }, .{ .pair = .{ .value = 0.3, .eps = 1.0 }, .want = 0.3 } }) |c| {
+        var g = try Generator.mtpBatchedTypicalGraph(probs, &drafts, null, 1, c.pair, .{}, s);
+        defer g.deinit();
+        try mlx.check(mlx.mlx_array_eval(g.accept_q));
+        const floor = mlx.mlx_array_data_float32(g.accept_q) orelse return error.InvalidDtype;
+        try testing.expectApproxEqAbs(c.want, floor[0], 1e-6);
+        try testing.expectApproxEqAbs(@as(f32, @floatCast(mtp_acceptance.typicalThreshold(&.{ 1, 0, 0, 0 }, c.pair.value, c.pair.eps))), floor[0], 1e-6);
+    }
 }
 
 test "a prompt-lookup draft is kept only as often as sampling would keep it under typical acceptance" {
@@ -557,7 +571,7 @@ test "a prompt-lookup draft is kept only as often as sampling would keep it unde
     var g: Generator = undefined;
     g.mtp_accept_graph = Generator.mtpBatchedTypicalGraph;
     g.mtp_accept_prefix = mtp_acceptance.typicalPrefix;
-    g.mtp_accept_param = 0.2;
+    g.mtp_accept_param = .{ .value = 0.2 };
     var prng = std.Random.DefaultPrng.init(0x100C);
     var kept: [2]u32 = .{ 0, 0 };
     for ([_]bool{ false, true }, 0..) |lookup, arm| {
@@ -593,7 +607,7 @@ test "MTP TokenV3 batched graph uses full pi for sampled and one-hot drafts" {
     defer _ = mlx.mlx_array_free(q);
     const qs = [_]mlx.mlx_array{q};
 
-    var sampled = try Generator.mtpBatchedTokenV3Graph(probs, &drafts, &qs, 1, 0.95, .{}, s);
+    var sampled = try Generator.mtpBatchedTokenV3Graph(probs, &drafts, &qs, 1, .{ .value = 0.95 }, .{}, s);
     defer sampled.deinit();
     try mlx.check(mlx.mlx_array_eval(sampled.accept_p));
     try mlx.check(mlx.mlx_array_eval(sampled.accept_q));
@@ -609,7 +623,7 @@ test "MTP TokenV3 batched graph uses full pi for sampled and one-hot drafts" {
     try testing.expect(corr[0] == 0 or corr[0] == 1);
     try testing.expectEqual(@as(i32, 3), corr[1]);
 
-    var onehot = try Generator.mtpBatchedTokenV3Graph(probs, &drafts, null, 1, 0.95, .{}, s);
+    var onehot = try Generator.mtpBatchedTokenV3Graph(probs, &drafts, null, 1, .{ .value = 0.95 }, .{}, s);
     defer onehot.deinit();
     try mlx.check(mlx.mlx_array_eval(onehot.accept_p));
     const onehot_pi = mlx.mlx_array_data_float32(onehot.accept_p) orelse return error.InvalidDtype;
@@ -647,7 +661,7 @@ test "MTP TokenV3 full Qwen3.8 vocabulary graph stays finite at depth three" {
     defer _ = mlx.mlx_array_free(draft);
     const drafts = [_]mlx.mlx_array{ draft, draft, draft };
     const qs = [_]mlx.mlx_array{ q, q, q };
-    var g = try Generator.mtpBatchedTokenV3Graph(probs, &drafts, &qs, 3, 0.95, .{}, s);
+    var g = try Generator.mtpBatchedTokenV3Graph(probs, &drafts, &qs, 3, .{ .value = 0.95 }, .{}, s);
     defer g.deinit();
     try mlx.check(mlx.mlx_array_eval(g.accept_p));
     try mlx.check(mlx.mlx_array_eval(g.accept_defer));
@@ -662,3 +676,85 @@ test "MTP TokenV3 full Qwen3.8 vocabulary graph stays finite at depth three" {
     }
     try testing.expectEqual(@as(i32, 3), corr[3]);
 }
+
+test "batched corrections: zero-sum residual (q >= p on 1-hot p) falls back to p and never emits token 0" {
+    const s = mlx.gpuStream();
+    // f32 rounding: q(t) rounds to 1.0 while drafted q(d) stays positive (1e-8), so max(p - q, 0) == 0.
+    const p_data = [_]f32{
+        0, 0, 1.0, 0, // row 0: 1-hot at token 2
+        0, 0, 0, 1.0, // row 1: 1-hot at token 3
+        0, 1.0, 0, 0, // bonus: 1-hot at token 1
+    };
+    const p_shape = [_]c_int{ 1, 3, 4 };
+    const probs_all = mlx.mlx_array_new_data(&p_data, &p_shape, 3, .float32);
+    defer _ = mlx.mlx_array_free(probs_all);
+
+    const id_shape = [_]c_int{1};
+    const d0_data: i32 = 1;
+    const d1_data: i32 = 1;
+    const d0 = mlx.mlx_array_new_data(&d0_data, &id_shape, 1, .int32);
+    defer _ = mlx.mlx_array_free(d0);
+    const d1 = mlx.mlx_array_new_data(&d1_data, &id_shape, 1, .int32);
+    defer _ = mlx.mlx_array_free(d1);
+    const drafts = [_]mlx.mlx_array{ d0, d1 };
+
+    const q_data0 = [_]f32{ 0.0, 1e-8, 1.0, 0.0 };
+    const q_data1 = [_]f32{ 0.0, 1e-8, 0.0, 1.0 };
+    const q_shape = [_]c_int{ 1, 4 };
+    const q0 = mlx.mlx_array_new_data(&q_data0, &q_shape, 2, .float32);
+    defer _ = mlx.mlx_array_free(q0);
+    const q1 = mlx.mlx_array_new_data(&q_data1, &q_shape, 2, .float32);
+    defer _ = mlx.mlx_array_free(q1);
+    const qs = [_]mlx.mlx_array{ q0, q1 };
+
+    for (0..8) |seed_i| {
+        var g = try Generator.mtpBatchedAcceptGraph(probs_all, &drafts, &qs, 2, .{ .seed = @intCast(seed_i + 1) }, s);
+        defer g.deinit();
+        try mlx.check(mlx.mlx_array_eval(g.corr_samples));
+        const corr = mlx.mlx_array_data_int32(g.corr_samples) orelse return error.InvalidDtype;
+        try testing.expectEqual(@as(i32, 2), corr[0]);
+        try testing.expectEqual(@as(i32, 3), corr[1]);
+        try testing.expectEqual(@as(i32, 1), corr[2]);
+    }
+}
+
+test "batched corrections: NaN in proposal does not emit token 0 and falls back to p" {
+    const s = mlx.gpuStream();
+    const nan = std.math.nan(f32);
+    const p_data = [_]f32{
+        0, 0, 1.0, 0, // row 0: 1-hot at token 2
+        0, 0, 0, 1.0, // row 1: 1-hot at token 3
+        0, 1.0, 0, 0, // bonus: 1-hot at token 1
+    };
+    const p_shape = [_]c_int{ 1, 3, 4 };
+    const probs_all = mlx.mlx_array_new_data(&p_data, &p_shape, 3, .float32);
+    defer _ = mlx.mlx_array_free(probs_all);
+
+    const id_shape = [_]c_int{1};
+    const d0_data: i32 = 1;
+    const d1_data: i32 = 1;
+    const d0 = mlx.mlx_array_new_data(&d0_data, &id_shape, 1, .int32);
+    defer _ = mlx.mlx_array_free(d0);
+    const d1 = mlx.mlx_array_new_data(&d1_data, &id_shape, 1, .int32);
+    defer _ = mlx.mlx_array_free(d1);
+    const drafts = [_]mlx.mlx_array{ d0, d1 };
+
+    // Row 0 has a single NaN in proposal; row 1 is all-NaN proposal.
+    const q_data0 = [_]f32{ 0.1, 0.2, nan, 0.0 };
+    const q_data1 = [_]f32{ nan, nan, nan, nan };
+    const q_shape = [_]c_int{ 1, 4 };
+    const q0 = mlx.mlx_array_new_data(&q_data0, &q_shape, 2, .float32);
+    defer _ = mlx.mlx_array_free(q0);
+    const q1 = mlx.mlx_array_new_data(&q_data1, &q_shape, 2, .float32);
+    defer _ = mlx.mlx_array_free(q1);
+    const qs = [_]mlx.mlx_array{ q0, q1 };
+
+    var g = try Generator.mtpBatchedAcceptGraph(probs_all, &drafts, &qs, 2, .{ .seed = 42 }, s);
+    defer g.deinit();
+    try mlx.check(mlx.mlx_array_eval(g.corr_samples));
+    const corr = mlx.mlx_array_data_int32(g.corr_samples) orelse return error.InvalidDtype;
+    try testing.expectEqual(@as(i32, 2), corr[0]);
+    try testing.expectEqual(@as(i32, 3), corr[1]);
+    try testing.expectEqual(@as(i32, 1), corr[2]);
+}
+

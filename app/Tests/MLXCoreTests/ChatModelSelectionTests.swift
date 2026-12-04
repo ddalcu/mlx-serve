@@ -97,17 +97,40 @@ final class ChatModelSelectionTests: XCTestCase {
         XCTAssertEqual(state.name, m.displayLabel)
     }
 
-    func testAResidentModelWeDidNotPickKeepsTheServersOwnName() {
-        // Another surface (a gen pane, a task) can leave a different model
-        // resident. We have no local label for it, and borrowing the selected
-        // model's label would name the wrong model — the server's id is honest.
+    func testAResidentModelWeDidNotPickNamesThePickAsNotLoaded() {
+        // Another model is resident (the server's start model, a gen pane),
+        // but the chat request names the PICK and loads it. The pill names
+        // what the next message goes to and says it is not loaded yet —
+        // naming the resident one with a green dot promised the wrong model.
         let m = hfCacheModel
         let state = ChatModelSelection.pillState(lanChatModelId: nil,
                                                  residentName: "some/other-model",
                                                  loadingPath: nil,
                                                  selectedPath: m.path,
                                                  models: [m])
+        XCTAssertEqual(state.name, m.displayLabel)
+        XCTAssertFalse(state.isResident)
+        XCTAssertFalse(state.isLoading)
+    }
+
+    func testTheResidentPickReadsAsLoaded() {
+        let m = hfCacheModel
+        let state = ChatModelSelection.pillState(lanChatModelId: nil,
+                                                 residentName: m.name,
+                                                 loadingPath: nil,
+                                                 selectedPath: m.path,
+                                                 models: [m])
+        XCTAssertTrue(state.isResident)
+    }
+
+    func testWithNothingPickedTheResidentModelIsShown() {
+        let state = ChatModelSelection.pillState(lanChatModelId: nil,
+                                                 residentName: "some/other-model",
+                                                 loadingPath: nil,
+                                                 selectedPath: "",
+                                                 models: [hfCacheModel])
         XCTAssertEqual(state.name, "some/other-model")
+        XCTAssertTrue(state.isResident)
     }
 
     func testASwitchInFlightNamesTheModelBeingLoadedAndSaysItIsLoading() {

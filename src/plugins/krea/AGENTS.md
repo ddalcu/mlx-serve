@@ -10,7 +10,7 @@ is assembled: `transformer_*.safetensors` + `text_encoder/` + `vae/` + `tokenize
 |---|---|
 | `config.zig` | MLX-free: claims (`krea*`), caps (variation when `vae/` holds the encoder), bills |
 | `plugin.zig` | the media table: the job (body via `sdk/media/image_request`), LoRA, PNG, the tiny pack |
-| `krea.zig` | linears on `sdk/blocks/dit/mixed_linear` (bf16 or affine, input cast to bf16), encoder on `sdk/blocks/text_encoders/qwen3` (`.table`, bf16 −1), DiT on `sdk/bases/dit` (`Hooks`, adaLN `.plus_one(f32)`), VAE on `sdk/blocks/vae` (RMS 1e-12), schedule, ANE MLP seam, the engine |
+| `krea.zig` | linears on `sdk/blocks/dit/mixed_linear` (bf16 or affine, input cast to bf16), encoder on `sdk/blocks/text_encoders/qwen3` (`.table`, bf16 −1), DiT on `sdk/bases/dit` (`Hooks`, adaLN `.plus_one(f32)`), VAE on `sdk/blocks/vae/qwen_image_vae` (f16), schedule, ANE MLP seam, the engine |
 
 ## Rules
 
@@ -23,8 +23,9 @@ is assembled: `transformer_*.safetensors` + `text_encoder/` + `vae/` + `tokenize
   prompt keeps the masked layout.
 - No edit training and no negative path: `mode:"edit"` and `guidance_scale` are named 400s (`caps`).
 - `--w8a8` fuses q/k/v/gate into one int8 weight (norm + RoPE in one kernel) and gate/up interleaved with SwiGLU in
-  the epilogue; an adapter at a nonzero scale takes the projections apart. `--ane-image` keeps the DiT packed (the
-  ANE seam reads it), and the bill follows (`converts = !ane_image`).
+  the epilogue; an adapter at a nonzero scale takes the projections apart. `--ane-image` keeps a QUANTIZED DiT packed (the
+  ANE seam reads it; a bf16 DiT never qualifies and converts as without it), and the bill follows
+  (`converts = !ane_image or !ditQuantized`).
 - The ANE seam calls the SwiGLU through `forwardRaw` (it owns no graph); a LoRA-attached block declines.
 
 ## Proofs

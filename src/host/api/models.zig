@@ -13,13 +13,17 @@ const mlx_engine = @import("../engines/mlx.zig");
 const log = @import("../../sdk/util/log.zig");
 const model_registry_mod = @import("../registry/registry.zig");
 const model_discovery = @import("../registry/discovery.zig");
+const peekStubMeta = @import("../registry/stub_cache.zig").peek;
 const stubMeta = @import("../registry/stub_cache.zig").stubMeta;
+const served_context = @import("../registry/served_context.zig");
+const served_stub = @import("../registry/served_stub.zig");
 const model_settings_mod = @import("../registry/model_settings.zig");
 const mlx_gguf = @import("../../sdk/quant/gguf/claim.zig");
 const gguf_files = @import("../../sdk/quant/gguf/files.zig");
 const engine_pick = @import("../../sdk/quant/gguf/engine_pick.zig");
 const EngineKind = @import("../engines/served.zig").Kind;
 const media_mod = @import("../media_jobs/gen.zig");
+const lora_stack = @import("../../sdk/weights/lora.zig");
 const metrics = @import("../status.zig");
 const ModelRegistry = model_registry_mod.ModelRegistry;
 const LoadedModel = model_registry_mod.LoadedModel;
@@ -77,20 +81,6 @@ fn mlxGgufClaims(io: std.Io, entry: *LoadedModel) bool {
         entry.mlx_gguf_claim = p != null;
     }
     return entry.mlx_gguf_claim.?;
-}
-
-fn ggufContextCap(io: std.Io, entry: *LoadedModel) u32 {
-    if (entry.gguf_ctx_cap) |cap| return cap;
-    const a = entry.allocator;
-    const cap: u32 = blk: {
-        const path = gguf_files.resolveGgufFile(io, a, entry.path) catch break :blk 0;
-        defer a.free(path);
-        var info = engine_pick.readFromFile(io, a, path) catch break :blk 0;
-        defer info.deinit(a);
-        break :blk info.context_length;
-    };
-    entry.gguf_ctx_cap = cap;
-    return cap;
 }
 
 /// Render the JSON metadata fragment for one entry. For `.ready` entries
@@ -183,11 +173,25 @@ pub fn loadedSupportsVideo(entry: *const LoadedModel) bool {
     return mlx_engine.api().supports_video(entry);
 }
 
-/// The context an unloaded stub advertises: the one a load will serve it at
-/// (`http/server.zig manualContextFor`: the `model-settings.json` pin, else
-/// `--ctx-size`), else the pack's architectural max.
-fn advertisedStubContext(native: u32, manual: u32) u32 {
-    return if (manual > 0) manual else native;
+/// The served context of a row, as `/v1/models` writes it: the number (null until decided), its state and source.
+/// `r` null: the off-lock pass has not reached this row yet.
+fn writeContext(allocator: std.mem.Allocator, r: ?served_context.ServedContext) !struct { number: []u8, meta: []u8 } {
+    const c = r orelse return .{
+        .number = try allocator.dupe(u8, "null"),
+        .meta = try allocator.dupe(u8, "\"context_state\":\"pending\","),
+    };
+    const number = if (c.advertised()) |n| try std.fmt.allocPrint(allocator, "{d}", .{n}) else try allocator.dupe(u8, "null");
+    errdefer allocator.free(number);
+    const why = if (c.why_len > 0) blk: {
+        const esc = try jsonEscape(allocator, c.why());
+        defer allocator.free(esc);
+        break :blk try std.fmt.allocPrint(allocator, "\"context_note\":{s},", .{esc});
+    } else try allocator.dupe(u8, "");
+    defer allocator.free(why);
+    return .{
+        .number = number,
+        .meta = try std.fmt.allocPrint(allocator, "\"context_state\":\"{s}\",\"context_source\":\"{s}\",\"context_epoch\":{d},{s}", .{ @tagName(c.state), @tagName(c.source), c.epoch, why }),
+    };
 }
 
 /// pulls full capabilities/dimensions off the resident config/chat_config;
@@ -199,6 +203,7 @@ pub fn renderModelEntry(
     allocator: std.mem.Allocator,
     io: std.Io,
     entry: *LoadedModel,
+    id_override: ?[]const u8,
 ) ![]u8 {
     var quant_buf: [16]u8 = undefined;
     if (entry.state == .ready and entry.config != null and entry.chat_config != null) {
@@ -210,6 +215,11 @@ pub fn renderModelEntry(
         else
             try std.fmt.allocPrint(allocator, "null", .{});
         defer allocator.free(ctx_str);
+        // A model the owner decided (every chat load) says how; a media load carries no record.
+        const ctx_meta = try writeContext(allocator, if (config.served) |r| r.* else null);
+        defer allocator.free(ctx_meta.number);
+        defer allocator.free(ctx_meta.meta);
+        const ctx_meta_part: []const u8 = if (config.served != null) ctx_meta.meta else "";
 
         const has_chat = readyHasChat(
             config.is_encoder_only,
@@ -256,7 +266,8 @@ pub fn renderModelEntry(
         const arch_label: []const u8 = if (entry.arch_hint.len > 0) entry.arch_hint else config.model_type;
         const facts = try row_facts.forEntry(allocator, io, entry, arch_label, if (has_chat) ctx_len else null, config.quant_mode == .gguf);
         defer allocator.free(facts);
-        const model_id_json = try jsonEscape(allocator, if (entry.id.len > 0) entry.id else config.model_type);
+        const served_id: []const u8 = id_override orelse (if (entry.id.len > 0) entry.id else config.model_type);
+        const model_id_json = try jsonEscape(allocator, served_id);
         defer allocator.free(model_id_json);
         const drafter_loaded = entry.hasDrafter();
         const mtp_loaded = entry.mtp != null or if (entry.engine) |e| e.kind == .llama and e.caps().drafts else false;
@@ -291,8 +302,16 @@ pub fn renderModelEntry(
             try allocator.dupe(u8, "null");
         defer allocator.free(embed_limit_str);
 
+        // The rope recipe the plugin advertises for this pack: a client renders it instead of deciding
+        // which arch scales and by how much. Absent when the plugin offers none.
+        const yarn_str = if (config.scalingRecipe()) |sc|
+            try std.fmt.allocPrint(allocator, ",\"yarn\":{{\"overrides\":{s},\"window\":{d}}}", .{ sc.overrides.slice(), sc.window })
+        else
+            "";
+        defer if (yarn_str.len > 0) allocator.free(yarn_str);
+
         return std.fmt.allocPrint(allocator,
-            \\{{"id":{s},"object":"model","created":{d},"owned_by":"mlx-serve","loaded":true,"state":"ready","bytes_resident":{d},"bytes_on_disk":{s},"context_length":{s},"max_model_len":{s},"batched_decode":{s},"capabilities":{s},"input_modalities":{s}{s}{s},"meta":{{"architecture":"{s}","engine":"{s}","vocab_size":{d},"hidden_size":{d},"num_layers":{d},"quantization":{s},"context_length":{s},"model_max_tokens":{d},"embedding_max_length":{s},"is_moe":{s},"drafter_loaded":{s},"drafter_path":{s},"mtp_loaded":{s},"mtp_available":{s},"spec_exact":{s},"kv_quant":"{s}","gen_temperature":{s},"gen_top_p":{s},"gen_top_k":{s}}}}}
+            \\{{"id":{s},"object":"model","created":{d},"owned_by":"mlx-serve","loaded":true,"state":"ready","bytes_resident":{d},"bytes_on_disk":{s},"context_length":{s},"max_model_len":{s},"batched_decode":{s},"capabilities":{s},"input_modalities":{s}{s}{s},"meta":{{"architecture":"{s}","engine":"{s}","vocab_size":{d},"hidden_size":{d},"num_layers":{d},"quantization":{s},"context_length":{s},{s}"model_max_tokens":{d},"embedding_max_length":{s},"is_moe":{s},"drafter_loaded":{s},"drafter_path":{s},"mtp_loaded":{s},"mtp_available":{s},"spec_exact":{s},"kv_quant":"{s}","gen_temperature":{s},"gen_top_p":{s},"gen_top_k":{s}{s}}}}}
         , .{
             model_id_json,
             nowSecs(io),
@@ -316,18 +335,20 @@ pub fn renderModelEntry(
             config.num_hidden_layers,
             quantizationJson(&quant_buf, config.quant_bits),
             ctx_str,
+            ctx_meta_part,
             config.max_position_embeddings,
             embed_limit_str,
             if (config.isMoe()) "true" else "false",
             if (drafter_loaded) "true" else "false",
             drafter_path_json,
             if (mtp_loaded) "true" else "false",
-            if (mtp_loaded or stubMeta(io, allocator, entry.path).has_mtp) "true" else "false",
+            if (mtp_loaded or peekStubMeta(io, entry.path).has_mtp) "true" else "false",
             if (config.rowExactDecode()) "true" else "false",
             configuredKvQuantFor(config).wireName(),
             gen_temp_str,
             gen_top_p_str,
             gen_top_k_str,
+            yarn_str,
         });
     }
 
@@ -354,9 +375,9 @@ pub fn renderModelEntry(
         );
     } else &[_]u8{};
     defer if (err_part.len > 0) allocator.free(err_part);
-    // Stub metadata sourced from config.json (+ chat-template presence) WITHOUT
-    // faulting in weights: dims, context window, MoE-ness, and capabilities.
-    const sm = stubMeta(io, allocator, entry.path);
+    // Stub metadata sourced from config.json (+ chat-template presence) WITHOUT faulting in weights, read off the
+    // registry lock by `refreshStubs`: the render only reads what it kept.
+    const sm = peekStubMeta(io, entry.path);
 
     // Capabilities. Encoder-only models advertise "embeddings"; chat models get
     // chat/tool_use/streaming/json_schema (gated on chat-template presence, the
@@ -376,12 +397,13 @@ pub fn renderModelEntry(
     // template is adopted at load), so advertise the chat capability set the
     // ready path would.
     const is_gguf_stub = std.mem.eql(u8, entry.arch_hint, "gguf");
-    const gguf_context = if (is_gguf_stub) ggufContextCap(io, entry) else 0;
-    const native_context = if (gguf_context > 0) gguf_context else if (sm.found) sm.max_position_embeddings else 0;
-    const stub_context = if (gguf_context == 0 and sm.found)
-        advertisedStubContext(native_context, http_server.manualContextFor(request_model.g_model_aliases.ctxSizeFor(io, .{ .path = entry.path, .real = entry.real_path })))
-    else
-        native_context;
+    // The served context the owner decides for this row, kept off the lock (`served_stub`).
+    const stub_served: ?served_context.ServedContext = if (served_stub.peek(io, entry.path)) |row| served_stub.shown(&entry.served, row) else null;
+    const stub_context: ?u32 = if (stub_served) |r| r.advertised() else null;
+    const native_context: u32 = if (stub_served) |r| r.model_max else if (sm.found) sm.max_position_embeddings else 0;
+    const stub_ctx = try writeContext(allocator, stub_served);
+    defer allocator.free(stub_ctx.number);
+    defer allocator.free(stub_ctx.meta);
     // Native media-gen stub (image/audio/video) — advertise the modality from
     // the discovery-peeked arch_hint so the app can find it before loading.
     const media_modality = media_mod.modalityFromType(entry.arch_hint);
@@ -428,7 +450,9 @@ pub fn renderModelEntry(
 
     const stub_chat = media_modality == null and !is_encoder_stub and
         (is_gguf_stub or (sm.found and !sm.has_transcription and !sm.is_aligner and sm.has_chat));
-    const facts = try row_facts.forEntry(allocator, io, entry, entry.arch_hint, if (stub_chat) stub_context else null, mlxGgufClaims(io, entry));
+    // No number yet, no budget: an agent bakes nothing rather than a guess.
+    const stub_budget: ?u64 = if (stub_chat) (if (stub_context) |n| n else null) else null;
+    const facts = try row_facts.forEntry(allocator, io, entry, entry.arch_hint, stub_budget, mlxGgufClaims(io, entry));
     defer allocator.free(facts);
 
     const mods_part: []const u8 = if (sm.found and (sm.has_vision or sm.has_audio or sm.has_chat) or is_gguf_stub) blk: {
@@ -459,36 +483,34 @@ pub fn renderModelEntry(
     });
     defer allocator.free(engine_part);
 
-    // Top-level twins of meta.context_length (issue #188): openai-models-list
-    // discovery clients read row-level max_model_len/context_length. Unloaded
-    // stubs advertise the same number meta carries here.
-    const top_ctx_part: []const u8 = if (sm.found or stub_context > 0) blk: {
-        break :blk try std.fmt.allocPrint(allocator, ",\"context_length\":{d},\"max_model_len\":{d}", .{
-            stub_context,
-            stub_context,
-        });
-    } else &[_]u8{};
+    // Top-level twins of meta.context_length (issue #188): openai-models-list discovery clients read row-level
+    // max_model_len/context_length. A row with no number yet carries null in both.
+    const top_ctx_part: []const u8 = if (sm.found or stub_served != null)
+        try std.fmt.allocPrint(allocator, ",\"context_length\":{s},\"max_model_len\":{s}", .{ stub_ctx.number, stub_ctx.number })
+    else
+        &[_]u8{};
     defer if (top_ctx_part.len > 0) allocator.free(top_ctx_part);
 
     // Dimensions/context/quant/MoE — emitted only when config.json was readable.
     const dims_part: []const u8 = if (sm.found) blk: {
-        break :blk try std.fmt.allocPrint(allocator, "\"vocab_size\":{d},\"hidden_size\":{d},\"num_layers\":{d},\"quantization\":{s},\"context_length\":{d},\"model_max_tokens\":{d},\"is_moe\":{s},\"mtp_available\":{s},", .{
+        break :blk try std.fmt.allocPrint(allocator, "\"vocab_size\":{d},\"hidden_size\":{d},\"num_layers\":{d},\"quantization\":{s},\"context_length\":{s},{s}\"model_max_tokens\":{d},\"is_moe\":{s},\"mtp_available\":{s},", .{
             sm.vocab_size,
             sm.hidden_size,
             sm.num_hidden_layers,
             quantizationJson(&quant_buf, sm.quant_bits),
-            stub_context,
+            stub_ctx.number,
+            stub_ctx.meta,
             native_context,
             if (sm.is_moe) "true" else "false",
             if (sm.has_mtp) "true" else "false",
         });
-    } else if (stub_context > 0)
-        try std.fmt.allocPrint(allocator, "\"context_length\":{d},\"model_max_tokens\":{d},", .{ stub_context, stub_context })
+    } else if (stub_served != null)
+        try std.fmt.allocPrint(allocator, "\"context_length\":{s},{s}\"model_max_tokens\":{d},", .{ stub_ctx.number, stub_ctx.meta, native_context })
     else
         &[_]u8{};
     defer if (dims_part.len > 0) allocator.free(dims_part);
 
-    const id_json = try jsonEscape(allocator, entry.id);
+    const id_json = try jsonEscape(allocator, id_override orelse entry.id);
     defer allocator.free(id_json);
     return std.fmt.allocPrint(allocator,
         \\{{"id":{s},"object":"model","created":0,"owned_by":"mlx-serve","loaded":false,"state":"{s}","bytes_resident":0,"bytes_on_disk":{s}{s}{s}{s}{s}{s}{s},"meta":{{{s}{s}{s}"bytes_on_disk":{s}}}}}
@@ -531,6 +553,7 @@ pub fn renderModelsBody(allocator: std.mem.Allocator, io: std.Io, lan_filtered: 
     var alias_buf: [std.fs.max_path_bytes]u8 = undefined;
     // Start the recheck here; the per-row alias/pin reads under the registry lock below ride the refreshed copy.
     request_model.g_model_aliases.refreshNow(io);
+    try refreshStubs(allocator, io, registry);
     {
         registry.mutex.lockUncancelable(io);
         defer registry.mutex.unlock(io);
@@ -551,9 +574,10 @@ pub fn renderModelsBody(allocator: std.mem.Allocator, io: std.Io, lan_filtered: 
         for (ordered.items) |entry| {
             if (lan_filtered and !http_server.g_lan.?.sharedAllows(entry.id)) continue;
             if (entries_buf.items.len > 0) try entries_buf.append(allocator, ',');
-            const json = try renderModelEntry(allocator, io, entry);
+            const json = try renderModelEntry(allocator, io, entry, null);
             defer allocator.free(json);
             try appendAliasedRow(allocator, &entries_buf, json, request_model.g_model_aliases.aliasForPath(io, .{ .path = entry.path, .real = entry.real_path }, &alias_buf));
+            try appendLoraAliasRows(allocator, &entries_buf, entry, io);
         }
     }
 
@@ -583,6 +607,33 @@ pub fn renderModelsBody(allocator: std.mem.Allocator, io: std.Io, lan_filtered: 
     , .{ entries_buf.items, extras.items });
 }
 
+/// What the render reads of each row's pack (`StubMeta`, the served-context prediction), read OFF the registry lock:
+/// it parses configs and engine headers, which must never stall a load or a request holding the lock.
+pub fn refreshStubs(allocator: std.mem.Allocator, io: std.Io, registry: *ModelRegistry) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Pack = struct { path: []const u8, gguf: bool, ready: bool };
+    var packs = std.ArrayList(Pack).empty;
+    {
+        registry.mutex.lockUncancelable(io);
+        defer registry.mutex.unlock(io);
+        var it = registry.entries.valueIterator();
+        while (it.next()) |e| try packs.append(a, .{
+            .path = try a.dupe(u8, e.*.path),
+            .gguf = std.mem.eql(u8, e.*.arch_hint, "gguf") and !(e.*.mlx_gguf_claim orelse false),
+            .ready = e.*.state == .ready,
+        });
+    }
+    for (packs.items) |p| {
+        _ = stubMeta(io, a, p.path);
+        if (p.ready) continue;
+        var ov = request_model.g_model_aliases.overrideFor(io, a, p.path);
+        defer ov.deinit(a);
+        served_stub.refresh(io, a, p.path, p.gguf, &ov);
+    }
+}
+
 /// `/v1/models`' "machine" (behind the API key, unlike `/health`): the OS, the device model
 /// id the app draws its icon from, its memory (the pair card's split estimate), and the
 /// Thunderbolt pair this server leads, if any.
@@ -592,8 +643,9 @@ fn machineJson(allocator: std.mem.Allocator) ![]u8 {
     var model_buf: [64]u8 = undefined;
     const status_mod = @import("../status.zig");
     return std.fmt.allocPrint(allocator, ",\"machine\":{{\"os\":\"{s}\",\"model\":{f},\"free_mib\":{d},\"total_mib\":{d}{s}}}", .{
-        @tagName(builtin.os.tag), std.json.fmt(machineModel(&model_buf), .{}),
-        status_mod.getAvailableMemBytes() >> 20, status_mod.getTotalMemBytes() >> 20, pair,
+        @tagName(builtin.os.tag),                std.json.fmt(machineModel(&model_buf), .{}),
+        status_mod.getAvailableMemBytes() >> 20, status_mod.getTotalMemBytes() >> 20,
+        pair,
     });
 }
 
@@ -617,6 +669,21 @@ fn appendAliasedRow(allocator: std.mem.Allocator, out: *std.ArrayList(u8), row: 
     const esc = try jsonEscape(allocator, a);
     defer allocator.free(esc);
     try out.print(allocator, "{{\"alias\":{s},{s}", .{ esc, row[1..] });
+}
+
+/// One extra `/v1/models` row per `--lora-module` alias served through this entry: the base row with
+/// the alias as `id` (what a client requests), the base's own capabilities and no registry entry of
+/// its own — one resident base. Rendered by `renderModelEntry` itself with the alias as the id, so
+/// nothing here depends on the row's field order or a model id with an escaped quote.
+fn appendLoraAliasRows(allocator: std.mem.Allocator, out: *std.ArrayList(u8), entry: *LoadedModel, io: std.Io) !void {
+    const ld = lora_stack.launchModelDir();
+    if (ld.len == 0 or !lora_stack.dirMatches(ld, entry.path)) return;
+    for (lora_stack.launchModules()) |m| {
+        const row = try renderModelEntry(allocator, io, entry, m.alias);
+        defer allocator.free(row);
+        try out.appendSlice(allocator, ",");
+        try out.appendSlice(allocator, row);
+    }
 }
 
 /// `/v1/models` responses carry the per-process LAN token
@@ -950,11 +1017,94 @@ test "renderModelEntry: a Windows path id stays valid JSON" {
         .state = .unloaded,
         .error_name = null,
     };
-    const row = try renderModelEntry(a, std.testing.io, &e);
+    const row = try renderModelEntry(a, std.testing.io, &e, null);
     defer a.free(row);
     const parsed = try std.json.parseFromSlice(std.json.Value, a, row, .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings(e.id, parsed.value.object.get("id").?.string);
+}
+
+test "renderModelEntry: a ready row advertising a YaRN recipe is one valid JSON object" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const plugin_abi = @import("../../abi/plugin.zig");
+    const plugin_config = @import("../../engines/mlx/plugin/config.zig");
+    const t: plugin_abi.ModelTable = .{ .name = .of("t"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = &.{}, .weights = undefined };
+    var b: plugin_config.Binding = .{ .table = &t, .bill_terms = .{ .flags = null, .prices_prompt = false } };
+    b.parsed.scaling = .{
+        .overrides = .of("{\"text_config\":{\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":4,\"original_max_position_embeddings\":262144},\"max_position_embeddings\":1048576}}"),
+        .window = 1_048_576,
+    };
+    var config = model_mod.ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 262144 };
+    config.plugin = &b;
+    try testing.expect(config.scalingRecipe() != null);
+    var chat_config = chat_mod.ChatConfig{ .chat_template = "template", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+    var entry = std.mem.zeroInit(LoadedModel, .{ .allocator = a, .id = "m", .path = "", .state = .ready, .config = &config, .chat_config = &chat_config, .refcount = std.atomic.Value(u32).init(0) });
+    for ([_]?[]const u8{ null, "alias" }) |id_override| {
+        const row = try renderModelEntry(a, io, &entry, id_override);
+        defer a.free(row);
+        // A doubled closing brace ends the row before `meta` does; the next `data` entry then fails to parse.
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, row, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings(id_override orelse "m", parsed.value.object.get("id").?.string);
+        const yarn = parsed.value.object.get("meta").?.object.get("yarn").?.object;
+        try testing.expectEqual(@as(i64, 1_048_576), yarn.get("window").?.integer);
+        const text_config = yarn.get("overrides").?.object.get("text_config").?.object;
+        try testing.expectEqual(@as(i64, 1_048_576), text_config.get("max_position_embeddings").?.integer);
+    }
+}
+
+test "appendLoraAliasRows: an alias row names the alias as its id, and only under the launch's model" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var e = model_registry_mod.LoadedModel{
+        .allocator = a,
+        .id = "inkling-2-mini",
+        .path = "/models/inkling-2-mini",
+        .bytes_on_disk = null,
+        .arch_hint = "",
+        .config = null,
+        .weights = null,
+        .transformer = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .unloaded,
+        .error_name = null,
+    };
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+
+    // No launch: nothing appended.
+    try appendLoraAliasRows(a, &out, &e, io);
+    try testing.expectEqual(@as(usize, 0), out.items.len);
+
+    // The launch's base is another model: nothing appended.
+    lora_stack.setLaunch("/models/other", null, &.{.{ .alias = "pi", .path = "/adapters/pi" }});
+    defer lora_stack.setLaunch("", null, &.{});
+    try appendLoraAliasRows(a, &out, &e, io);
+    try testing.expectEqual(@as(usize, 0), out.items.len);
+
+    // The base matches: one rendered row per alias, the alias as `id`, a valid row body.
+    lora_stack.setLaunch(e.path, null, &.{ .{ .alias = "pi", .path = "/adapters/pi" }, .{ .alias = "base", .path = "/adapters/b" } });
+    try appendLoraAliasRows(a, &out, &e, io);
+    // out is ",<row>,<row>"; drop the joiner's leading comma and wrap it to parse.
+    const joined = try std.fmt.allocPrint(a, "[{s}]", .{out.items[1..]});
+    defer a.free(joined);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, joined, .{});
+    defer parsed.deinit();
+    const rows = parsed.value.array.items;
+    try testing.expectEqual(@as(usize, 2), rows.len);
+    try testing.expectEqualStrings("pi", rows[0].object.get("id").?.string);
+    try testing.expectEqualStrings("mlx-serve", rows[0].object.get("owned_by").?.string);
+    try testing.expectEqualStrings("base", rows[1].object.get("id").?.string);
 }
 
 test "machineJson names the OS and the device model, as valid JSON" {
@@ -1022,8 +1172,11 @@ test "input_modalities renders resident video weights and native unloaded capabi
     var radio_config = try model_mod.parseConfigFromJson(a, native);
     defer radio_config.deinit(a);
     var chat_config = chat_mod.ChatConfig{
-        .chat_template = "template", .bos_token = null, .eos_token = null,
-        .add_bos_token = false, .allocator = a,
+        .chat_template = "template",
+        .bos_token = null,
+        .eos_token = null,
+        .add_bos_token = false,
+        .allocator = a,
     };
     var encoder = std.mem.zeroInit(vision_mod.VisionEncoder, .{ .allocator = a, .config = qwen_config });
     var radio = std.mem.zeroInit(radio_vision.RadioVision, .{ .allocator = a });
@@ -1035,7 +1188,7 @@ test "input_modalities renders resident video weights and native unloaded capabi
     entry.state = .ready;
     const expect_modalities = struct {
         fn check(alloc: std.mem.Allocator, runtime_io: std.Io, model: *LoadedModel, want: []const []const u8) !void {
-            const json = try renderModelEntry(alloc, runtime_io, model);
+            const json = try renderModelEntry(alloc, runtime_io, model, null);
             defer alloc.free(json);
             const parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
             defer parsed.deinit();
@@ -1053,6 +1206,7 @@ test "input_modalities renders resident video weights and native unloaded capabi
     encoder.radio.?.video_w = .{ .ctx = null };
     try expect_modalities(a, io, entry, &.{ "text", "image" });
     entry.state = .unloaded;
+    try refreshStubs(a, io, reg);
     try expect_modalities(a, io, entry, &.{ "text", "image", "video" });
 }
 
@@ -1083,7 +1237,8 @@ test "GGUF accounting: an unloaded catalog row exposes the trained context witho
         const reg = try ModelRegistry.init(a, io, null, 1, 0, null);
         defer reg.deinit();
         const entry = try reg.registerStubWithArch("stub", path, 0, "gguf");
-        const json = try renderModelEntry(a, io, entry);
+        try refreshStubs(a, io, reg);
+        const json = try renderModelEntry(a, io, entry, null);
         defer a.free(json);
         const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
         defer parsed.deinit();
@@ -1095,7 +1250,7 @@ test "GGUF accounting: an unloaded catalog row exposes the trained context witho
     }
 }
 
-test "GGUF accounting: a zero header context retains the config context" {
+test "GGUF accounting: a zero header context shows the session ds4 opens, not a config.json beside it" {
     const a = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -1112,15 +1267,18 @@ test "GGUF accounting: a zero header context retains the config context" {
     const reg = try ModelRegistry.init(a, io, null, 1, 0, null);
     defer reg.deinit();
     const entry = try reg.registerStubWithArch("stub", path, 0, "gguf");
-    const json = try renderModelEntry(a, io, entry);
+    try refreshStubs(a, io, reg);
+    const json = try renderModelEntry(a, io, entry, null);
     defer a.free(json);
     const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
     defer parsed.deinit();
     const row = parsed.value.object;
-    try testing.expectEqual(@as(i64, 24576), row.get("context_length").?.integer);
-    try testing.expectEqual(@as(i64, 24576), row.get("max_model_len").?.integer);
-    try testing.expectEqual(@as(i64, 24576), row.get("meta").?.object.get("context_length").?.integer);
-    try testing.expectEqual(@as(i64, 24576), row.get("agent_budget").?.object.get("context").?.integer);
+    if (@import("../engines/served.zig").table(.ds4) == null) return error.SkipZigTest;
+    const opens: i64 = @import("../../engines/ds4/bridge.zig").clampSessionCtx(0);
+    try testing.expectEqual(opens, row.get("context_length").?.integer);
+    try testing.expectEqual(opens, row.get("max_model_len").?.integer);
+    try testing.expectEqual(opens, row.get("meta").?.object.get("context_length").?.integer);
+    try testing.expectEqual(opens, row.get("agent_budget").?.object.get("context").?.integer);
 }
 
 test "an unloaded pack that sees and hears lists both, as its loaded row does" {
@@ -1134,7 +1292,8 @@ test "an unloaded pack that sees and hears lists both, as its loaded row does" {
     const reg = try model_registry_mod.ModelRegistry.init(a, io, null, 1, 0, null);
     defer reg.deinit();
     const entry = try reg.registerStub("omni", path, 0);
-    const json = try renderModelEntry(a, io, entry);
+    try refreshStubs(a, io, reg);
+    const json = try renderModelEntry(a, io, entry, null);
     defer a.free(json);
     const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
     defer parsed.deinit();
@@ -1164,7 +1323,9 @@ test "an unloaded row carries its agent budget, media modality and engines" {
     const chat = try reg.registerStubWithArch("chat", chat_path, 0, "llama");
     const image = try reg.registerStubWithArch("image", image_path, 0, "flux2");
 
-    const chat_json = try renderModelEntry(a, io, chat);
+    try refreshStubs(a, io, reg);
+
+    const chat_json = try renderModelEntry(a, io, chat, null);
     defer a.free(chat_json);
     const cp = try std.json.parseFromSlice(std.json.Value, a, chat_json, .{});
     defer cp.deinit();
@@ -1175,7 +1336,9 @@ test "an unloaded row carries its agent budget, media modality and engines" {
     try testing.expect(cp.value.object.get("modality") == null);
     try testing.expectEqualStrings("mlx", cp.value.object.get("engines").?.array.items[0].string);
 
-    const image_json = try renderModelEntry(a, io, image);
+    try refreshStubs(a, io, reg);
+
+    const image_json = try renderModelEntry(a, io, image, null);
     defer a.free(image_json);
     const ip = try std.json.parseFromSlice(std.json.Value, a, image_json, .{});
     defer ip.deinit();
@@ -1212,7 +1375,9 @@ test "an unloaded stub with a ctx_size pin advertises the pin; model_max_tokens 
         request_model.g_model_aliases.settings = saved;
     }
 
-    const json = try renderModelEntry(a, io, chat);
+    try refreshStubs(a, io, reg);
+
+    const json = try renderModelEntry(a, io, chat, null);
     defer a.free(json);
     const p = try std.json.parseFromSlice(std.json.Value, a, json, .{});
     defer p.deinit();
@@ -1244,7 +1409,9 @@ test "an unloaded stub with no pin advertises the launch --ctx-size" {
     defer http_server.serverState().server_config.max_context_size = saved;
     http_server.serverState().server_config.max_context_size = 262144;
 
-    const json = try renderModelEntry(a, io, chat);
+    try refreshStubs(a, io, reg);
+
+    const json = try renderModelEntry(a, io, chat, null);
     defer a.free(json);
     const p = try std.json.parseFromSlice(std.json.Value, a, json, .{});
     defer p.deinit();
@@ -1255,11 +1422,139 @@ test "an unloaded stub with no pin advertises the launch --ctx-size" {
     try testing.expectEqual(@as(i64, 262144), p.value.object.get("agent_budget").?.object.get("context").?.integer);
 }
 
-test "advertisedStubContext: the pin wins over the native max, no pin keeps it" {
-    try testing.expectEqual(@as(u32, 262144), advertisedStubContext(1048576, 262144));
-    try testing.expectEqual(@as(u32, 1048576), advertisedStubContext(1048576, 0));
-    // A pin above the native max is what a load enforces too (manualContext): advertise it verbatim.
-    try testing.expectEqual(@as(u32, 1048576), advertisedStubContext(262144, 1048576));
+test "an unloaded llama.cpp GGUF shows the 8192 its engine opens with no --ctx-size, not its trained length" {
+    if (@import("../engines/served.zig").table(.llama) == null) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const header = try engine_pick.buildHeader(a, &.{
+        .{ .key = "general.architecture", .value = .{ .str = "llama" } },
+        .{ .key = "llama.context_length", .value = .{ .u64_v = 131072 } },
+    });
+    defer a.free(header);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.gguf", .data = header });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const reg = try ModelRegistry.init(a, io, null, 1, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStubWithArch("stub", path, 0, "gguf");
+    try refreshStubs(a, io, reg);
+    const json = try renderModelEntry(a, io, entry, null);
+    defer a.free(json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+    defer parsed.deinit();
+    try testing.expectEqual(@as(i64, 8192), parsed.value.object.get("context_length").?.integer);
+    try testing.expectEqual(@as(i64, 8192), parsed.value.object.get("agent_budget").?.object.get("context").?.integer);
+}
+
+test "one --ctx-size across two unloaded models: served on the larger, clamped on the smaller by name" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "big", "small" }, [_]u32{ 1048576, 131072 }) |d, max| {
+        try tmp.dir.createDirPath(io, d);
+        var name: [64]u8 = undefined;
+        var cfg: [128]u8 = undefined;
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name, "{s}/config.json", .{d}), .data = try std.fmt.bufPrint(&cfg, "{{\"model_type\":\"llama\",\"max_position_embeddings\":{d}}}", .{max}) });
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name, "{s}/chat_template.jinja", .{d}), .data = "{{ messages }}" });
+    }
+    var root_buf: [512]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const big_path = try std.fs.path.join(a, &.{ root, "big" });
+    defer a.free(big_path);
+    const small_path = try std.fs.path.join(a, &.{ root, "small" });
+    defer a.free(small_path);
+    const reg = try model_registry_mod.ModelRegistry.init(a, io, null, 2, 0, null);
+    defer reg.deinit();
+    const big = try reg.registerStubWithArch("big", big_path, 0, "llama");
+    const small = try reg.registerStubWithArch("small", small_path, 0, "llama");
+    const saved = http_server.serverState().server_config.max_context_size;
+    defer http_server.serverState().server_config.max_context_size = saved;
+    http_server.serverState().server_config.max_context_size = 262144;
+    try refreshStubs(a, io, reg);
+    for ([_]*LoadedModel{ big, small }, [_]i64{ 262144, 131072 }) |e, want| {
+        const json = try renderModelEntry(a, io, e, null);
+        defer a.free(json);
+        const p = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+        defer p.deinit();
+        try testing.expectEqual(want, p.value.object.get("context_length").?.integer);
+    }
+}
+
+test "an unloaded stub whose ctx_size is past the model's maximum shows no number, the refusal instead of the pin" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"llama\",\"max_position_embeddings\":1048576}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "chat_template.jinja", .data = "{{ messages }}" });
+    var root_buf: [512]u8 = undefined;
+    const path = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const reg = try model_registry_mod.ModelRegistry.init(a, io, null, 1, 0, null);
+    defer reg.deinit();
+    const chat = try reg.registerStubWithArch("chat", path, 0, "llama");
+    const pin = try std.fmt.allocPrint(a, "{{\"{s}\": {{\"ctx_size\": 2000000}}}}", .{path});
+    defer a.free(pin);
+    const saved = request_model.g_model_aliases.settings;
+    request_model.g_model_aliases.settings = try model_settings_mod.parse(a, pin);
+    defer {
+        request_model.g_model_aliases.settings.deinit();
+        request_model.g_model_aliases.settings = saved;
+    }
+    try refreshStubs(a, io, reg);
+    const json = try renderModelEntry(a, io, chat, null);
+    defer a.free(json);
+    const p = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+    defer p.deinit();
+    try testing.expect(p.value.object.get("context_length").? == .null);
+    const meta = p.value.object.get("meta").?.object;
+    try testing.expectEqualStrings("unservable", meta.get("context_state").?.string);
+    try testing.expect(std.mem.indexOf(u8, meta.get("context_note").?.string, "2000000") != null);
+}
+
+test "the /v1/models render reads no pack under the registry lock; a row the off-lock pass has not reached is pending" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "chat");
+    try tmp.dir.createDirPath(io, "late");
+    for ([_][]const u8{ "chat", "late" }) |d| {
+        var name: [64]u8 = undefined;
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name, "{s}/config.json", .{d}), .data = "{\"model_type\":\"llama\",\"max_position_embeddings\":24576}" });
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name, "{s}/chat_template.jinja", .{d}), .data = "{{ messages }}" });
+    }
+    var root_buf: [512]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const chat_path = try std.fs.path.join(a, &.{ root, "chat" });
+    defer a.free(chat_path);
+    const late_path = try std.fs.path.join(a, &.{ root, "late" });
+    defer a.free(late_path);
+    const reg = try model_registry_mod.ModelRegistry.init(a, io, null, 2, 0, null);
+    defer reg.deinit();
+    const chat = try reg.registerStubWithArch("chat", chat_path, 0, "llama");
+    try refreshStubs(a, io, reg);
+    const late = try reg.registerStubWithArch("late", late_path, 0, "llama");
+    const stub_cache = @import("../registry/stub_cache.zig");
+    const reads = stub_cache.readCount(io);
+    const computed = served_stub.computedCount(io);
+    reg.mutex.lockUncancelable(io);
+    const json = try renderModelEntry(a, io, chat, null);
+    defer a.free(json);
+    const late_json = try renderModelEntry(a, io, late, null);
+    defer a.free(late_json);
+    reg.mutex.unlock(io);
+    try testing.expectEqual(reads, stub_cache.readCount(io));
+    try testing.expectEqual(computed, served_stub.computedCount(io));
+    const p = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+    defer p.deinit();
+    try testing.expectEqual(@as(i64, 24576), p.value.object.get("context_length").?.integer);
+    try testing.expectEqualStrings("decided", p.value.object.get("meta").?.object.get("context_state").?.string);
+    const lp = try std.json.parseFromSlice(std.json.Value, a, late_json, .{});
+    defer lp.deinit();
+    try testing.expect(lp.value.object.get("agent_budget") == null);
 }
 
 test "readyCapsJson: embeddings capability — encoders alone, decoders beside chat" {

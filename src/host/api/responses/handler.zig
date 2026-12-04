@@ -43,6 +43,7 @@ const parseRequestSeed = @import("../sampling.zig").parseRequestSeed;
 const clampJsonI32 = @import("../sampling.zig").clampJsonI32;
 const shouldParseToolCalls = @import("../../chat/tools/pipeline.zig").shouldParseToolCalls;
 const parseToolCallsForRequest = @import("../../chat/tools/pipeline.zig").parseToolCallsForRequest;
+const toolParseText = @import("../../chat/tools/pipeline.zig").toolParseText;
 const getOrInitResponseStore = @import("store.zig").getOrInitResponseStore;
 const getEffectiveContextLength = @import("../admission.zig").getEffectiveContextLength;
 const sendGenerationError = @import("../../http/errors.zig").sendGenerationError;
@@ -526,16 +527,8 @@ fn handleResponsesInner(
     } else default_budget);
 
     // ── tools ──
-    var tools_json: ?[]const u8 = null;
-    var tools_json_owned = false;
-    defer if (tools_json_owned) {
-        if (tools_json) |tj| allocator.free(tj);
-    };
-    var has_tools = root.get("tools") != null;
-
     const tool_choice = try responses_mod.parseToolChoice(allocator, root.get("tool_choice"), root.get("tools"));
     defer if (tool_choice.instruction) |ins| allocator.free(ins);
-    if (!tool_choice.include_tools) has_tools = false;
     if (tool_choice.forced) |ft| if (ft == .name and !chat_mod.toolsDeclare(root.get("tools"), ft.name)) {
         const msg = try std.fmt.allocPrint(allocator, "tool_choice names function \"{s}\", which is not in tools", .{ft.name});
         defer allocator.free(msg);
@@ -549,14 +542,10 @@ fn handleResponsesInner(
     var namespace_aliases = responses_mod.NamespaceAliases.init(allocator);
     defer responses_mod.freeNamespaceAliases(allocator, &namespace_aliases);
 
-    if (has_tools) {
-        if (root.get("tools")) |tools_val| if (tools_val == .array) {
-            const reshaped = try responses_mod.buildToolsJson(allocator, tools_val.array, &namespace_aliases);
-            tools_json = reshaped;
-            tools_json_owned = true;
-            if (reshaped.len <= 2) has_tools = false; // "[]" — no function tools
-        };
-    }
+    const request_tools = try responsesRequestTools(allocator, root.get("tools"), tool_choice.include_tools, &namespace_aliases);
+    defer if (request_tools.json) |tj| allocator.free(tj);
+    const tools_json = request_tools.json;
+    const has_tools = request_tools.has_tools;
 
     // Once tool outputs are supplied for a structured-output request, this turn
     // must produce the final JSON answer. Keeping tools available lets local
@@ -694,7 +683,7 @@ fn handleResponsesInner(
     const effective_ctx = getEffectiveContextLength(config);
     if (prompt_ids.len > effective_ctx) {
         countRejected();
-        var ovf_buf: [160]u8 = undefined;
+        var ovf_buf: @import("../../http/errors.zig").OverflowBuf = undefined;
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", contextOverflowMessage(&ovf_buf, prompt_ids.len, effective_ctx), 400);
         return;
     }
@@ -1103,8 +1092,8 @@ fn handleResponsesInner(
 
                 // Skip a literal think opener if the template did not pre-inject one.
                 if (!skipped_think_open and (think_buf.items.len >= 7 or chat_mod.cannotOpenThink(think_buf.items))) {
-                    if (std.mem.startsWith(u8, think_buf.items, "<think>")) {
-                        var skip: usize = 7;
+                    if (chat_mod.thinkOpenTagLenAt(think_buf.items)) |olen| {
+                        var skip: usize = olen;
                         while (skip < think_buf.items.len and think_buf.items[skip] == '\n') skip += 1;
                         const remaining = try allocator.dupe(u8, think_buf.items[skip..]);
                         think_buf.clearAndFree(allocator);
@@ -1136,21 +1125,21 @@ fn handleResponsesInner(
                     }
                 }
 
-                // Detect close tag (</think>, <channel|>, or Inkling's
+                // Detect close tag (</think>, <ctrl2>, <channel|>, or Inkling's
                 // <|end_message|>; a leading <|content_text|> is a DIRECT
                 // Inkling answer — close immediately with empty reasoning).
-                const tp = std.mem.indexOf(u8, think_buf.items, "</think>");
+                const tp = chat_mod.indexOfThinkCloseTag(think_buf.items, 0);
                 const cp = std.mem.indexOf(u8, think_buf.items, "<channel|>");
-                const close_match: ?struct { pos: usize, tag: []const u8 } = blk: {
-                    if (std.mem.startsWith(u8, think_buf.items, "<|content_text|>")) break :blk .{ .pos = 0, .tag = "<|content_text|>" };
+                const close_match: ?struct { pos: usize, len: usize } = blk: {
+                    if (std.mem.startsWith(u8, think_buf.items, "<|content_text|>")) break :blk .{ .pos = 0, .len = "<|content_text|>".len };
                     if (inkling_think) {
-                        if (std.mem.indexOf(u8, think_buf.items, "<|end_message|>")) |p| break :blk .{ .pos = p, .tag = "<|end_message|>" };
+                        if (std.mem.indexOf(u8, think_buf.items, "<|end_message|>")) |p| break :blk .{ .pos = p, .len = "<|end_message|>".len };
                     }
                     if (tp == null and cp == null) break :blk null;
-                    if (tp == null) break :blk .{ .pos = cp.?, .tag = "<channel|>" };
-                    if (cp == null) break :blk .{ .pos = tp.?, .tag = "</think>" };
-                    if (tp.? <= cp.?) break :blk .{ .pos = tp.?, .tag = "</think>" };
-                    break :blk .{ .pos = cp.?, .tag = "<channel|>" };
+                    if (tp == null) break :blk .{ .pos = cp.?, .len = "<channel|>".len };
+                    if (cp == null) break :blk .{ .pos = tp.?.pos, .len = tp.?.len };
+                    if (tp.?.pos <= cp.?) break :blk .{ .pos = tp.?.pos, .len = tp.?.len };
+                    break :blk .{ .pos = cp.?, .len = "<channel|>".len };
                 };
 
                 if (close_match) |m| {
@@ -1166,7 +1155,7 @@ fn handleResponsesInner(
                     }
                     if (streamed_reasoning_started) live_output_index += 1;
 
-                    const after = m.pos + m.tag.len;
+                    const after = m.pos + m.len;
                     var content_after = std.mem.trimStart(u8, think_buf.items[after..], "\n ");
                     if (std.mem.startsWith(u8, content_after, "<|channel>\n")) {
                         content_after = content_after[11..];
@@ -1176,6 +1165,7 @@ fn handleResponsesInner(
                     if (std.mem.startsWith(u8, content_after, "<|message_model|>")) content_after = content_after["<|message_model|>".len..];
                     if (std.mem.startsWith(u8, content_after, "<|content_text|>")) content_after = content_after["<|content_text|>".len..];
                     if (std.mem.indexOf(u8, content_after, "<|end_message|>")) |em| content_after = content_after[0..em];
+                    if (std.mem.indexOf(u8, content_after, chat_mod.CTRL_TURN_END)) |ce| content_after = content_after[0..ce];
                     content_after = std.mem.trimStart(u8, content_after, "\n ");
                     if (content_after.len > 0) {
                         if (!streamed_message_started) {
@@ -1317,7 +1307,7 @@ fn handleResponsesInner(
 
     var tool_calls: ?[]chat_mod.ParsedToolCall = null;
     if (active_has_tools and shouldParseToolCalls(result.finish_details)) {
-        tool_calls = try parseToolCallsForRequest(allocator, final_text, active_tools_json, parallel_tool_calls_echo);
+        tool_calls = try parseToolCallsForRequest(allocator, toolParseText(final_text, opens_think), active_tools_json, parallel_tool_calls_echo);
     }
     defer if (tool_calls) |tcs| {
         for (tcs) |tc| {
@@ -1491,9 +1481,42 @@ fn completedEventPayload(allocator: std.mem.Allocator, envelope: []const u8, tim
     return std.fmt.allocPrint(allocator, "{{\"type\":\"response.completed\",\"response\":{s},\"timings\":{s}}}", .{ envelope, timings });
 }
 
+const ResponsesRequestTools = struct { json: ?[]const u8 = null, has_tools: bool = false };
+
+/// The caller frees `json`.
+fn responsesRequestTools(allocator: std.mem.Allocator, tools: ?std.json.Value, include_tools: bool, aliases: *responses_mod.NamespaceAliases) !ResponsesRequestTools {
+    var out: ResponsesRequestTools = .{ .has_tools = include_tools and chat_mod.declaresTools(tools) };
+    if (out.has_tools) {
+        out.json = try responses_mod.buildToolsJson(allocator, tools.?.array, aliases);
+        out.has_tools = out.json.?.len > 2;
+    }
+    return out;
+}
+
 // ─── WebSocket transport for /v1/responses ────────────────────────────────
 
 // ── tests ──
+
+test "responsesRequestTools: null or [] tools leave tool mode off, a function tool turns it on with its list" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var aliases = responses_mod.NamespaceAliases.init(a);
+    const cases = [_]struct { tools: []const u8, include: bool, has_tools: bool }{
+        .{ .tools = "null", .include = true, .has_tools = false },
+        .{ .tools = "[]", .include = true, .has_tools = false },
+        .{ .tools = "[{\"type\":\"web_search\"}]", .include = true, .has_tools = false },
+        .{ .tools = "[{\"type\":\"function\",\"name\":\"f\",\"parameters\":{}}]", .include = false, .has_tools = false },
+        .{ .tools = "[{\"type\":\"function\",\"name\":\"f\",\"parameters\":{}}]", .include = true, .has_tools = true },
+    };
+    for (cases) |c| {
+        const tools = try std.json.parseFromSliceLeaky(std.json.Value, a, c.tools, .{});
+        const got = try responsesRequestTools(a, tools, c.include, &aliases);
+        try testing.expectEqual(c.has_tools, got.has_tools);
+        if (c.has_tools) try testing.expect(std.mem.indexOf(u8, got.json.?, "\"f\"") != null);
+    }
+    try testing.expect(!(try responsesRequestTools(a, null, true, &aliases)).has_tools);
+}
 
 test "responsesToolExists validates Responses function tool names" {
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator,

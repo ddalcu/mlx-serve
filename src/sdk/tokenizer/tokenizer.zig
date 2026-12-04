@@ -63,14 +63,20 @@ pub fn reservedOutputIds(
     flagged: []const FlaggedSpecial,
     template_source: []const u8,
     exempt_ids: []const u32,
+    /// Media placeholder ids (0 = none): reserved though the template spells them, only the host places one.
+    placeholder_ids: []const u32,
 ) ![]u32 {
     if (template_source.len == 0) return allocator.alloc(u32, 0);
     var out = std.ArrayList(u32).empty;
     errdefer out.deinit(allocator);
+    for (placeholder_ids) |id| {
+        if (id != 0 and std.mem.indexOfScalar(u32, exempt_ids, id) == null) try out.append(allocator, id);
+    }
     outer: for (flagged) |sp| {
         for (exempt_ids) |e| {
             if (sp.id == e) continue :outer;
         }
+        if (sp.id != 0 and std.mem.indexOfScalar(u32, placeholder_ids, sp.id) != null) continue;
         if (std.mem.indexOf(u8, template_source, sp.content) != null) continue;
         if (isOutputOnlySpecial(sp.content)) continue;
         try out.append(allocator, sp.id);
@@ -159,18 +165,17 @@ pub const Tokenizer = struct {
     bos_id: ?u32,
     eos_id: ?u32,
 
-    /// Parsed `tokenizer.json`. We keep it alive so the map keys/values
-    /// (vocab strings, merge pair halves, special-token names) can be
-    /// borrowed directly from its arena instead of duped per entry — a 30×
-    /// speedup on Gemma-class tokenizers (262k vocab + 514k merges).
-    parsed_json: ?std.json.Parsed(std.json.Value) = null,
+    /// Flat string slab holding every vocab, merge-half, and added-token string
+    /// copied out of `tokenizer.json` in one allocation so the parsed JSON DOM
+    /// is freed before load returns. Null when maps own per-entry dupes (tests).
+    string_slab: ?[]u8 = null,
 
     /// Added tokens flagged `special: true` in tokenizer.json — the
     /// candidate set for reserved-output suppression. NOT the same as
     /// `special_tokens`, which deliberately holds ALL added tokens
     /// (`special: false` entries like `<think>` are atomic-encode units but
-    /// perfectly legitimate output). Content slices borrow `parsed_json`'s
-    /// arena; the slice itself is owned and freed in deinit.
+    /// perfectly legitimate output). Content slices borrow `string_slab`;
+    /// the slice itself is owned and freed in deinit.
     flagged_specials: []const FlaggedSpecial = &.{},
 
     /// `special_tokens` bucketed for `encode`, built once by the loader. Null
@@ -258,21 +263,19 @@ pub const Tokenizer = struct {
     }
 
     pub fn deinit(self: *Tokenizer) void {
-        // Map keys/values either point into `parsed_json`'s arena (no
-        // per-entry free needed) or were duped explicitly when no parsed
-        // JSON is held (e.g., the test-only constructors). Freeing the
-        // parsed JSON deinits its arena in one shot.
+        // Map keys/values either point into `string_slab` (freed in one shot)
+        // or were duped per entry when no slab is held (test constructors).
         if (self.flagged_specials.len > 0) self.allocator.free(self.flagged_specials);
         if (self.special_index) |*x| x.deinit(self.allocator);
         if (self.marker_aliases) |*m| m.deinit();
         if (self.marker_closers) |*m| m.deinit();
-        if (self.parsed_json) |*p| {
+        if (self.string_slab) |slab| {
             self.vocab.deinit();
             self.id_to_token.deinit();
             self.merge_ranks.deinit();
             self.special_tokens.deinit();
             self.unicode_to_byte.deinit();
-            p.deinit();
+            self.allocator.free(slab);
             return;
         }
         var vit = self.vocab.iterator();
@@ -372,9 +375,13 @@ pub const Tokenizer = struct {
         return !isAllWhitespace(token.bytes) and std.mem.indexOf(u8, template, token.bytes) != null;
     }
 
-    /// `text` with every control token wrapped in CONTROL_START/CONTROL_END for `encodeMarked`, and the markers
+    /// What `markControlTokens` wraps: the control tokens of `template` (null = none) and the tokens `ids` names (0 = none).
+    pub const Marks = struct { template: ?[]const u8 = null, ids: []const u32 = &.{} };
+
+    /// `text` with every token `marks` names wrapped in CONTROL_START/CONTROL_END for `encodeMarked`, and the markers
     /// already in it dropped so content cannot forge a pair; null when that changes nothing.
-    pub fn markControlTokens(self: *const Tokenizer, allocator: std.mem.Allocator, text: []const u8, template: []const u8) !?[]u8 {
+    pub fn markControlTokens(self: *const Tokenizer, allocator: std.mem.Allocator, text: []const u8, marks: Marks) !?[]u8 {
+        if (marks.template == null and std.mem.allEqual(u32, marks.ids, 0)) return null;
         var local_index: ?SpecialIndex = null;
         defer if (local_index) |*x| x.deinit(allocator);
         const index = try self.specialIndex(allocator, &local_index);
@@ -390,7 +397,10 @@ pub const Tokenizer = struct {
                 continue;
             }
             for (index.candidates(text[pos])) |c| {
-                if (!std.mem.startsWith(u8, text[pos..], c.bytes) or !self.isControlToken(c, template)) continue;
+                if (!std.mem.startsWith(u8, text[pos..], c.bytes)) continue;
+                const marked = (c.id != 0 and std.mem.indexOfScalar(u32, marks.ids, c.id) != null) or
+                    if (marks.template) |t| self.isControlToken(c, t) else false;
+                if (!marked) continue;
                 try out.appendSlice(allocator, text[copied..pos]);
                 try out.appendSlice(allocator, CONTROL_START);
                 try out.appendSlice(allocator, c.bytes);
@@ -462,6 +472,15 @@ pub const Tokenizer = struct {
             .byte_level_bpe => self.decodeByteLevel(allocator, ids),
             .wordpiece => self.decodeWordPiece(allocator, ids),
         };
+    }
+
+    /// A token's vocabulary text, null for an added token or a `<0xNN>` byte token (its text is not what it decodes
+    /// to): two runs of the remaining tokens with equal spellings decode alike.
+    pub fn tokenSpelling(self: *const Tokenizer, id: u32) ?[]const u8 {
+        const text = self.id_to_token.get(id) orelse return null;
+        if (self.special_tokens.get(text)) |added| if (added == id) return null;
+        if (byteTokenValue(text) != null) return null;
+        return text;
     }
 
     /// Look up a special token ID by its string representation.

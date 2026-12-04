@@ -152,14 +152,14 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
             return e;
         };
         // A quantized layer joins q|k|v|g (the join frees the split copies, leaving row views of its buffer).
-        const joined = if (qkv[0].s.ctx != null) try loader.join(o, &.{ &qkv[0], &qkv[1], &qkv[2], &gw }, s) else b.linear.Joined{};
+        const joined = if (qkv[0].s.ctx != null) try loader.join(&r, o, &.{ &qkv[0], &qkv[1], &qkv[2], &gw }) else b.linear.Joined{};
         for ([_]Linear{ qkv[0], qkv[1], qkv[2], gw }) |l| try o.linear(l);
         const ow = try r.proj(try r.name(&nb, "layers.{d}.self_attn.out_proj", .{i}), q_rows);
         try o.linear(ow);
         var gate = try r.proj(try r.name(&nb, "layers.{d}.mlp.gate_proj", .{i}), hidden);
         var up = try r.proj(try r.name(&nb, "layers.{d}.mlp.up_proj", .{i}), hidden);
         const down = try r.proj(try r.name(&nb, "layers.{d}.mlp.down_proj", .{i}), c.intermediate_size);
-        const gu = if (gate.s.ctx != null) try loader.join(o, &.{ &gate, &up }, s) else b.linear.Joined{};
+        const gu = if (gate.s.ctx != null) try loader.join(&r, o, &.{ &gate, &up }) else b.linear.Joined{};
         for ([_]Linear{ gate, up, down }) |l| try o.linear(l);
         const input_norm = try r.need(try r.name(&nb, "layers.{d}.input_layernorm.weight", .{i}));
         try o.own(input_norm);

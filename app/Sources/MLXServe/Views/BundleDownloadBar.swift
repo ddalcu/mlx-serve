@@ -62,13 +62,12 @@ struct BundleDownloadBar: View {
                 ProgressView(value: a.state.progress).frame(maxWidth: .infinity)
                 Text("\(a.state.percentFormatted) \(a.state.speedFormatted)")
                     .font(.app(.caption2).monospacedDigit()).foregroundStyle(.secondary)
-                Button { downloads.cancelBundle(bundle) } label: {
-                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .help("Cancel download")
+                TransferControls(paused: a.state.status == .paused,
+                                 onPause: { downloads.pauseBundle(bundle) },
+                                 onResume: { downloads.startBundle(bundle) { appState.refreshModels() } },
+                                 onCancel: { downloads.cancelBundle(bundle) })
             }
-            let label = a.count > 1
+            let label = a.state.status == .paused ? L10n.text("Paused: ") : a.count > 1
                 ? L10n.format("Downloading model %lld/%lld: ", Int64(a.index), Int64(a.count))
                 : L10n.text("Downloading: ")
             Text(label + (a.state.currentFile.isEmpty ? a.state.statusText : a.state.currentFile))

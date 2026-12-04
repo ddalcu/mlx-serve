@@ -27,6 +27,12 @@ enum ModelRowActions {
         !model.isDownloading && (model.isDeletable || unlocked)
     }
 
+    /// True when the row offers Resume: an unfinished download in a folder we write to.
+    static func showsResume(_ model: LocalModel) -> Bool {
+        !model.isDownloading && [.interruptedDownload, .missingShards].contains(model.defect)
+            && [.mlxServe, .custom].contains(model.source)
+    }
+
     /// The live transfer filling this row's folder, keyed the way the pill
     /// joins a download to a path (`ChatModelPill.isTransfer`).
     static func transfer(for model: LocalModel,
@@ -96,5 +102,23 @@ enum ModelRowActions {
     /// especially those, since opening the folder is how you confirm it is junk.
     static func revealHelp(_ model: LocalModel) -> String {
         model.quantFile != nil ? "Show this quant in Finder" : "Show in Finder"
+    }
+
+    /// Actions offered in the right-click menu of a row whose model may not be
+    /// on this Mac yet (Recommended, Discover, Media): no local-folder items.
+    enum RemoteAction: Hashable {
+        case modelDetails(ModelCardRequest)
+        case openOnHuggingFace(URL)
+        case copyModelId(String)
+    }
+
+    static func remoteActions(for card: ModelCardRequest,
+                              pageURL: (String) -> URL? = ModelCard.pageURL) -> [RemoteAction] {
+        var actions: [RemoteAction] = [.modelDetails(card)]
+        if let url = pageURL(card.repoId) {
+            actions.append(.openOnHuggingFace(url))
+        }
+        actions.append(.copyModelId(card.repoId))
+        return actions
     }
 }

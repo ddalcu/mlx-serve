@@ -183,6 +183,24 @@ pub fn looseRepairToolCallJson(allocator: std.mem.Allocator, text: []const u8) ?
     return out.toOwnedSlice(allocator) catch null;
 }
 
+/// Run `looseRepairToolCallJson`, strictly re-parse, and return the parsed
+/// document iff the root value is a JSON object (logging `label` on recovery).
+pub fn parseLooseJsonObject(
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    label: []const u8,
+) ?std.json.Parsed(std.json.Value) {
+    const repaired = looseRepairToolCallJson(allocator, text) orelse return null;
+    defer allocator.free(repaired);
+    const reparsed = std.json.parseFromSlice(std.json.Value, allocator, repaired, .{}) catch return null;
+    if (reparsed.value != .object) {
+        reparsed.deinit();
+        return null;
+    }
+    log.info("  [tool-parse] loose-repair {s}\n", .{label});
+    return reparsed;
+}
+
 /// Tolerant re-serialize of a top-level JSON CONTAINER (`[…]` or `{…}`) — the
 /// array-aware sibling of looseRepairToolCallJson. Used by the schema coercion to
 /// salvage a container-typed argument the model mangled (e.g. a missing comma

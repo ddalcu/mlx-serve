@@ -78,9 +78,9 @@ run_request() {
     local logfile
     logfile=$(mktemp)
     if [ "$force_flag" = "1" ]; then
-        MLX_SERVE_FORCE_BATCHED=1 "$BINARY" --model "$MODEL" --serve --port "$PORT" --no-pld --no-mtp > "$logfile" 2>&1 &
+        MLX_SERVE_FORCE_BATCHED=1 "$BINARY" --model "$MODEL" --serve --port "$PORT" --no-pld --no-mtp --no-drafter > "$logfile" 2>&1 &
     else
-        "$BINARY" --model "$MODEL" --serve --port "$PORT" --no-pld --no-mtp > "$logfile" 2>&1 &
+        "$BINARY" --model "$MODEL" --serve --port "$PORT" --no-pld --no-mtp --no-drafter > "$logfile" 2>&1 &
     fi
     local pid=$!
     local up=0
@@ -111,8 +111,8 @@ run_request() {
     local body
     body=$(echo "$payload" | curl -s -X POST -H "Content-Type: application/json" -d @- "$BASE/v1/chat/completions")
     # Engagement is only observable AFTER a decode has run.
-    if [ "$force_flag" = "1" ] && [ "${IS_GDN:-0}" = "1" ] && ! grep -q "gdn batched decode engaged" "$logfile"; then
-        echo -e "  ${RED}FAIL${NC} GatedDeltaNet trunk never entered the batched kernel —" >&2
+    if [ "$force_flag" = "1" ] && batched_missing "$logfile"; then
+        echo -e "  ${RED}FAIL${NC} a batching model never entered the batched kernel —" >&2
         echo "    this comparison would be serial-vs-serial and pass for free." >&2
         tail -20 "$logfile" >&2
         kill $pid 2>/dev/null || true
@@ -122,7 +122,7 @@ run_request() {
     kill $pid 2>/dev/null || true
     wait $pid 2>/dev/null || true
     rm -f "$logfile"
-    echo "$body" | python3 -c "import sys, json; print(json.load(sys.stdin)['choices'][0]['message']['content'])"
+    echo "$body" | python3 -c "import sys, json; m=json.load(sys.stdin)['choices'][0]['message']; print((m.get('reasoning_content') or '') + (m.get('content') or ''))"
 }
 
 run_and_tokenize() {
@@ -131,9 +131,9 @@ run_and_tokenize() {
     local logfile
     logfile=$(mktemp)
     if [ "$force_flag" = "1" ]; then
-        MLX_SERVE_FORCE_BATCHED=1 "$BINARY" --model "$MODEL" --serve --port "$PORT" --no-pld --no-mtp > "$logfile" 2>&1 &
+        MLX_SERVE_FORCE_BATCHED=1 "$BINARY" --model "$MODEL" --serve --port "$PORT" --no-pld --no-mtp --no-drafter > "$logfile" 2>&1 &
     else
-        "$BINARY" --model "$MODEL" --serve --port "$PORT" --no-pld --no-mtp > "$logfile" 2>&1 &
+        "$BINARY" --model "$MODEL" --serve --port "$PORT" --no-pld --no-mtp --no-drafter > "$logfile" 2>&1 &
     fi
     local pid=$!
     local up=0
@@ -154,11 +154,11 @@ run_and_tokenize() {
     local body
     body=$(echo "$payload" | curl -s -X POST -H "Content-Type: application/json" -d @- "$BASE/v1/chat/completions")
     local completion
-    completion=$(echo "$body" | python3 -c "import sys, json; print(json.load(sys.stdin)['choices'][0]['message']['content'])")
+    completion=$(echo "$body" | python3 -c "import sys, json; m=json.load(sys.stdin)['choices'][0]['message']; print((m.get('reasoning_content') or '') + (m.get('content') or ''))")
     local tok_payload
     tok_payload=$(python3 -c "import json,sys; print(json.dumps({'content': sys.argv[1]}))" "$completion")
-    if [ "$force_flag" = "1" ] && [ "${IS_GDN:-0}" = "1" ] && ! grep -q "gdn batched decode engaged" "$logfile"; then
-        echo -e "  ${RED}FAIL${NC} GatedDeltaNet trunk never entered the batched kernel (long arm)" >&2
+    if [ "$force_flag" = "1" ] && batched_missing "$logfile"; then
+        echo -e "  ${RED}FAIL${NC} a batching model never entered the batched kernel (long arm)" >&2
         tail -20 "$logfile" >&2
         kill $pid 2>/dev/null || true
         rm -f "$logfile"
@@ -173,21 +173,11 @@ run_and_tokenize() {
     printf -v "$out_tokens_var" '%s' "$tokens"
 }
 
-# A GatedDeltaNet trunk (qwen3_5 family) routes the batched tick through
-# `forwardMoeBatchedDecode`, a DIFFERENT kernel from the standard batched one.
-# Without this probe the whole test passes vacuously on such a checkpoint: if
-# the batching gate ever stops admitting it, both arms silently become the
-# same serial path and every byte matches.
-IS_GDN=$(python3 - "$MODEL" <<'PYEOF'
-import json, sys, pathlib
-try:
-    c = json.loads((pathlib.Path(sys.argv[1]) / "config.json").read_text())
-except Exception:
-    print("0"); raise SystemExit
-t = c.get("text_config") or c
-print("1" if t.get("full_attention_interval", 0) else "0")
-PYEOF
-)
+# A model /props says batches must show a batched kernel engaged in a forced arm (the standard tick or the
+# recurrent one, `forwardMoeBatchedDecode`): equal output alone cannot tell it from serial.
+batched_missing() {
+    curl -s "$BASE/props" | grep -q '"batching":{"supported":true' && ! grep -qE "\[batched\] (gdn batched decode|batched decode) engaged" "$1"
+}
 
 echo "== batched-kernel byte-equivalence test =="
 echo "  model: $MODEL"
@@ -275,7 +265,7 @@ echo "== real N=2 concurrency (batch != 1) =="
 # first-N-tokens bar against the serial answer.
 sleep 2
 CONC_LOG=$(mktemp)
-"$BINARY" --model "$MODEL" --serve --port "$PORT" --no-pld --no-mtp --max-concurrent 4 > "$CONC_LOG" 2>&1 &
+"$BINARY" --model "$MODEL" --serve --port "$PORT" --no-pld --no-mtp --no-drafter --max-concurrent 4 > "$CONC_LOG" 2>&1 &
 CONC_PID=$!
 up=0
 srv_wait_health "$BASE" 60 1 && up=1
@@ -284,10 +274,16 @@ if [ "$up" != "1" ]; then
     tail -20 "$CONC_LOG"; kill $CONC_PID 2>/dev/null || true; rm -f "$CONC_LOG"; exit 1
 fi
 
+# A raw prompt (no chat template, so a thinking model answers in text whose logprobs are reported): the serial
+# reference first, alone, with its top-2 logprobs for the near-tie acquittal; then the same prompt twice at once.
+RAW_PAYLOAD=$(python3 -c "import json; print(json.dumps({'prompt': 'The river Po rises in the Cottian Alps and flows east across northern Italy, through Turin, past Piacenza and Cremona, and on to the Adriatic. Along its banks', 'max_tokens': $FIRST_N_TOKENS + 10, 'temperature': 0, 'stream': False}))")
+RAW_SERIAL=$(mktemp)
+python3 -c "import json,sys; d=json.loads(sys.argv[1]); d['logprobs']=2; print(json.dumps(d))" "$RAW_PAYLOAD" |
+    curl -s -m 180 -X POST -H "Content-Type: application/json" -d @- "$BASE/v1/completions" > "$RAW_SERIAL"
 CONC_A=$(mktemp); CONC_B=$(mktemp)
-echo "$LONG_JSON_PAYLOAD" | curl -s -m 180 -X POST -H "Content-Type: application/json" -d @- "$BASE/v1/chat/completions" > "$CONC_A" &
+echo "$RAW_PAYLOAD" | curl -s -m 180 -X POST -H "Content-Type: application/json" -d @- "$BASE/v1/completions" > "$CONC_A" &
 CA=$!
-echo "$LONG_JSON_PAYLOAD" | curl -s -m 180 -X POST -H "Content-Type: application/json" -d @- "$BASE/v1/chat/completions" > "$CONC_B" &
+echo "$RAW_PAYLOAD" | curl -s -m 180 -X POST -H "Content-Type: application/json" -d @- "$BASE/v1/completions" > "$CONC_B" &
 CB=$!
 wait $CA; wait $CB
 
@@ -300,56 +296,55 @@ if ! grep -qE "\[batched\] (gdn batched decode|batched decode) engaged \(slots=[
     CONC_SKIPPED=1
 fi
 
+# A batch of >= 2 is not bit-identical to serial (B=2 matmul / recurrence tiles accumulate in a different order; a
+# hybrid's prefix-cache restore adds its own class): a divergence at a serial near-tie is acquitted, wider is a bug.
+TIE_NATS=0.15
+# inkling2's batched rows round apart from a solo row upstream of its experts (its verify rows' class): its parity bar.
+[ "$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]+'/config.json')).get('model_type',''))" "$MODEL")" = "inkling2_loop" ] && TIE_NATS=0.75
+
+check_conc_against_serial() {
+    local label="$1" serial_file="$2" conc_file="$3"
+    local verdict
+    verdict=$(python3 - "$serial_file" "$conc_file" "$FIRST_N_TOKENS" "$TIE_NATS" "$BASE" <<'PYEOF'
+import json, sys, urllib.request
+serial = json.load(open(sys.argv[1]))["choices"][0]
+conc = json.load(open(sys.argv[2]))["choices"][0]["text"]
+n, tie, base = int(sys.argv[3]), float(sys.argv[4]), sys.argv[5]
+def toks(text):
+    req = urllib.request.Request(base + "/tokenize", json.dumps({"content": text}).encode(), {"Content-Type": "application/json"})
+    return json.load(urllib.request.urlopen(req))["tokens"]
+a, b = toks(serial["text"]), toks(conc)
+if not a or not b:
+    print("EMPTY"); raise SystemExit
+for i in range(min(n, len(a), len(b))):
+    if a[i] != b[i]:
+        top = sorted((serial["logprobs"]["top_logprobs"][i] or {}).values(), reverse=True)
+        gap = top[0] - top[1] if len(top) > 1 else 99.0
+        print(f"{'TIE' if gap <= tie else 'DIFF'} at index {i}: single={a[i]} concurrent={b[i]} (serial top-2 gap {gap:.3f} nats, bound {tie})")
+        break
+else:
+    print("OK")
+PYEOF
+)
+    case "$verdict" in
+        OK) return 0 ;;
+        TIE*) echo -e "  ${YELLOW}near-tie${NC} acquitted ($label): $verdict"; return 0 ;;
+        *) echo -e "${RED}FAIL${NC} $label diverged from serial: $verdict"; return 1 ;;
+    esac
+}
+
 if [ -z "${CONC_SKIPPED:-}" ]; then
     CONC_FAIL=0
     for f in "$CONC_A" "$CONC_B"; do
-        txt=$(python3 -c "import sys,json; print(json.load(open(sys.argv[1]))['choices'][0]['message']['content'])" "$f" 2>/dev/null || true)
-        if [ -z "$txt" ]; then
-            echo -e "${RED}FAIL${NC} concurrent request returned no completion"; cat "$f"; CONC_FAIL=1; break
-        fi
-        toks=$(python3 -c "import json,sys; print(json.dumps({'content': sys.argv[1]}))" "$txt" |
-            curl -s -X POST -H "Content-Type: application/json" -d @- "$BASE/tokenize" |
-            python3 -c "import sys,json; print(','.join(str(t) for t in json.load(sys.stdin)['tokens']))")
-        verdict=$(python3 - "$LONG_SINGLE_TOKS" "$toks" "$FIRST_N_TOKENS" <<'PYEOF'
-import sys
-a = sys.argv[1].split(",") if sys.argv[1] else []
-b = sys.argv[2].split(",") if sys.argv[2] else []
-n = min(int(sys.argv[3]), len(a), len(b))
-for i in range(n):
-    if a[i] != b[i]:
-        print(f"DIFF at index {i}: single={a[i]} concurrent={b[i]}")
-        break
-else:
-    print("OK" if n > 0 else "EMPTY")
-PYEOF
-)
-        if [ "$verdict" != "OK" ]; then
-            # A batch of >= 2 is not bit-identical to serial (B=2 matmul /
-            # recurrence tiles accumulate in a different order; a hybrid's
-            # prefix-cache restore adds its own class). Acquit a divergence
-            # whose serial top-2 gap is a near-tie (<= 0.15 nats, the MTP
-            # equivalence bar); anything wider is a real bug.
-            idx=$(echo "$verdict" | sed -n 's/DIFF at index \([0-9]*\):.*/\1/p')
-            gap=$(python3 -c "import json,sys; d=json.loads(sys.argv[1]); d['logprobs']=True; d['top_logprobs']=2; print(json.dumps(d))" "$LONG_JSON_PAYLOAD" |
-                curl -s -m 180 -X POST -H "Content-Type: application/json" -d @- "$BASE/v1/chat/completions" |
-                python3 -c "
-import sys,json
-c=json.load(sys.stdin)['choices'][0]['logprobs']['content']; i=int(sys.argv[1])
-t=c[i]['top_logprobs']; print(round(t[0]['logprob']-t[1]['logprob'],4))" "$idx" 2>/dev/null || echo 99)
-            if python3 -c "import sys; sys.exit(0 if float('$gap') <= 0.15 else 1)"; then
-                echo -e "  ${YELLOW}near-tie${NC} $verdict acquitted: serial top-2 gap at index $idx = $gap nats"
-            else
-                echo -e "${RED}FAIL${NC} N=2 concurrent stream diverged from serial: $verdict (serial top-2 gap $gap nats)"
-                CONC_FAIL=1; break
-            fi
-        fi
+        check_conc_against_serial "N=2 concurrent stream" "$RAW_SERIAL" "$f" || { CONC_FAIL=1; break; }
     done
     if [ "$CONC_FAIL" != "0" ]; then
         tail -20 "$CONC_LOG"
-        kill $CONC_PID 2>/dev/null || true; rm -f "$CONC_LOG" "$CONC_A" "$CONC_B"; exit 1
+        kill $CONC_PID 2>/dev/null || true; rm -f "$CONC_LOG" "$CONC_A" "$CONC_B" "$RAW_SERIAL"; exit 1
     fi
     echo -e "${GREEN}PASS${NC} both concurrent streams match serial for ${FIRST_N_TOKENS} tokens (batch >= 2; near-ties acquitted)"
 fi
+rm -f "$RAW_SERIAL"
 
 # Observability: the verdict a user reads without the log. /props and
 # /v1/models both say the loaded model batches, and a slot that cannot
@@ -390,7 +385,7 @@ echo "== batched-kernel x kv-quant crash guard =="
 
 sleep 2
 KVQ_LOG=$(mktemp)
-MLX_SERVE_FORCE_BATCHED=1 "$BINARY" --model "$MODEL" --serve --port "$PORT" --no-pld --no-mtp --kv-quant 8 > "$KVQ_LOG" 2>&1 &
+MLX_SERVE_FORCE_BATCHED=1 "$BINARY" --model "$MODEL" --serve --port "$PORT" --no-pld --no-mtp --no-drafter --kv-quant 8 > "$KVQ_LOG" 2>&1 &
 KVQ_PID=$!
 up=0
 for i in $(seq 1 60); do
@@ -409,7 +404,7 @@ if [ "$up" != "1" ]; then
 fi
 
 KVQ_BODY=$(echo "$JSON_PAYLOAD" | curl -s -m 60 -X POST -H "Content-Type: application/json" -d @- "$BASE/v1/chat/completions" || true)
-KVQ_CONTENT=$(echo "$KVQ_BODY" | python3 -c "import sys, json; print(json.load(sys.stdin)['choices'][0]['message']['content'])" 2>/dev/null || true)
+KVQ_CONTENT=$(echo "$KVQ_BODY" | python3 -c "import sys, json; m=json.load(sys.stdin)['choices'][0]['message']; print((m.get('reasoning_content') or '') + (m.get('content') or ''))" 2>/dev/null || true)
 
 KVQ_OK=1
 if [ -z "$KVQ_CONTENT" ]; then
@@ -435,6 +430,91 @@ kill $KVQ_PID 2>/dev/null || true
 wait $KVQ_PID 2>/dev/null || true
 rm -f "$KVQ_LOG"
 echo -e "${GREEN}PASS${NC} batched decode survives --kv-quant 8 (server alive, completion returned)"
+
+run_long_n2_arm() {
+    local label="$1"; shift
+    echo
+    echo "== real N=2 >2048 KV tokens ($label) =="
+    sleep 2
+    local logf sa sb ca cb pa pb
+    logf=$(mktemp); sa=$(mktemp); sb=$(mktemp); ca=$(mktemp); cb=$(mktemp); pa=$(mktemp); pb=$(mktemp)
+    "$BINARY" --model "$MODEL" --serve --port "$PORT" --no-pld --no-mtp --no-drafter --max-concurrent 4 "$@" > "$logf" 2>&1 &
+    local pid=$!
+    local up=0
+    srv_wait_health "$BASE" 60 1 && up=1
+    if [ "$up" != "1" ]; then
+        echo -e "${RED}FAIL${NC} $label server did not become healthy in 60s"
+        tail -20 "$logf"; kill $pid 2>/dev/null || true; rm -f "$logf" "$sa" "$sb" "$ca" "$cb" "$pa" "$pb"; exit 1
+    fi
+
+    python3 - "$BASE" "$((FIRST_N_TOKENS + 10))" "$pa" "$pb" <<'PYEOF'
+import json, pathlib, sys, urllib.request
+base, max_toks, out_a, out_b = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+def tok_count(text):
+    req = urllib.request.Request(base + "/tokenize", json.dumps({"content": text}).encode(), {"Content-Type": "application/json"})
+    return len(json.load(urllib.request.urlopen(req))["tokens"])
+def make_prompt(target_tokens, tail):
+    chunk = "The river Po rises in the Cottian Alps and flows east across northern Italy through Turin past Piacenza and Cremona toward the Adriatic coast. "
+    text = chunk * 70
+    while tok_count(text + tail) <= target_tokens:
+        text += chunk * 10
+    return text + tail
+pathlib.Path(out_a).write_text(json.dumps({"prompt": make_prompt(2100, "Along its northern banks"), "max_tokens": max_toks, "temperature": 0, "stream": False}))
+pathlib.Path(out_b).write_text(json.dumps({"prompt": make_prompt(2350, "Past its quiet reeds"), "max_tokens": max_toks, "temperature": 0, "stream": False}))
+PYEOF
+
+    python3 -c "import json,sys; d=json.load(open(sys.argv[1])); d['logprobs']=2; print(json.dumps(d))" "$pa" |
+        curl -s -m 240 -X POST -H "Content-Type: application/json" -d @- "$BASE/v1/completions" > "$sa"
+    python3 -c "import json,sys; d=json.load(open(sys.argv[1])); d['logprobs']=2; print(json.dumps(d))" "$pb" |
+        curl -s -m 240 -X POST -H "Content-Type: application/json" -d @- "$BASE/v1/completions" > "$sb"
+
+    curl -s -m 240 -X POST -H "Content-Type: application/json" -d @"$pa" "$BASE/v1/completions" > "$ca" &
+    local pid_a=$!
+    curl -s -m 240 -X POST -H "Content-Type: application/json" -d @"$pb" "$BASE/v1/completions" > "$cb" &
+    local pid_b=$!
+    wait $pid_a; wait $pid_b
+
+    local arm_skipped=""
+    local desc_hw=0
+    if sysctl -n machdep.cpu.brand_string 2>/dev/null | grep -qE "M5 (Max|Ultra)"; then
+        desc_hw=1
+    fi
+    if ! grep -qE "\[batched\] (gdn batched decode|batched decode) engaged \(slots=[2-9]" "$logf"; then
+        echo -e "  ${YELLOW}NOT RUN${NC} $label requests did not overlap into slots >= 2"
+        arm_skipped=1
+    fi
+
+    if [ -z "$arm_skipped" ]; then
+        if ! check_conc_against_serial "$label slot A (>2k)" "$sa" "$ca" || ! check_conc_against_serial "$label slot B (>2k)" "$sb" "$cb"; then
+            tail -20 "$logf"; kill $pid 2>/dev/null || true; rm -f "$logf" "$sa" "$sb" "$ca" "$cb" "$pa" "$pb"; exit 1
+        fi
+        local has_fused=0 has_desc=0
+        grep -qF "[kv-attn] fused engaged" "$logf" && has_fused=1
+        grep -qF "[batched] descriptor quantized batched attention engaged" "$logf" && has_desc=1
+        if [ "$desc_hw" = "1" ]; then
+            if [ "$has_desc" = "1" ]; then
+                echo -e "${GREEN}PASS${NC} $label N=2 >2048 KV tokens matched serial (descriptor quantized batched attention)"
+            elif [ "$has_fused" = "1" ]; then
+                echo -e "${RED}FAIL${NC} $label batched slots >= 2 past 2048 fused KV tokens without descriptor quantized batched attention log"
+                grep -E "\[batched\]|\[kv-attn\]" "$logf" | head -10 | sed 's/^/    /'
+                tail -20 "$logf"; kill $pid 2>/dev/null || true; rm -f "$logf" "$sa" "$sb" "$ca" "$cb" "$pa" "$pb"; exit 1
+            else
+                echo -e "  ${YELLOW}NOT RUN${NC} $label model does not engage fused kv-attn (concurrent parity matched serial)"
+            fi
+        else
+            if [ "$has_fused" = "1" ]; then
+                echo -e "${GREEN}PASS${NC} $label N=2 >2048 KV tokens matched serial (fused kv-attn)"
+            else
+                echo -e "  ${YELLOW}NOT RUN${NC} $label model does not engage fused kv-attn (concurrent parity matched serial)"
+            fi
+        fi
+    fi
+    kill $pid 2>/dev/null || true
+    wait $pid 2>/dev/null || true
+    rm -f "$logf" "$sa" "$sb" "$ca" "$cb" "$pa" "$pb"
+}
+
+run_long_n2_arm "kv-quant 8 fused" --kv-quant 8 --kv-attn-mode fused
 
 # Pad-waste cap arm (opt-in: MLX_SERVE_PADWASTE_ARM=1): one ~1k-token stream beside one ~64k
 # one. A group past 1024 tokens attends PER SLOT (nothing padded), so the pair batches; only
@@ -487,7 +567,7 @@ pathlib.Path(sys.argv[2]).write_text(json.dumps(body("64k", 50000, 600)))
 pathlib.Path(sys.argv[3]).write_text(json.dumps(body("1k", 800, 400)))
 PW_PYEOF
 
-    "$BINARY" --model "$MODEL" --serve --port "$PORT" --no-pld --no-mtp --max-concurrent 4 > "$PW_LOG" 2>&1 &
+    "$BINARY" --model "$MODEL" --serve --port "$PORT" --no-pld --no-mtp --no-drafter --max-concurrent 4 > "$PW_LOG" 2>&1 &
     PW_PID=$!
     up=0
     srv_wait_health "$BASE" 90 1 && up=1
@@ -554,5 +634,63 @@ PW_PYEOF
     echo -e "${GREEN}PASS${NC} pad-waste cap split the 1k+64k pair (no batch of 2; long slot serial)"
     cleanup_padwaste
 fi
+
+# --no-batched-decode is single-flight decode: the second request waits for the
+# first to finish instead of batching beside it, so a concurrent pair answers
+# exactly what each answers alone (the deterministic option).
+echo
+echo "== no-batched-decode is single-flight decode =="
+SF_LOG=$(mktemp)
+"$BINARY" --model "$MODEL" --serve --port "$PORT" --no-pld --no-mtp --no-drafter --no-batched-decode > "$SF_LOG" 2>&1 &
+SF_PID=$!
+up=0
+srv_wait_health "$BASE" 60 1 && up=1
+if [ "$up" != "1" ]; then
+    echo -e "${RED}FAIL${NC} no-batched-decode server did not become healthy in 60s"
+    tail -20 "$SF_LOG"; kill $SF_PID 2>/dev/null || true; rm -f "$SF_LOG"; exit 1
+fi
+SF_A=$(mktemp); SF_B=$(mktemp); SF_SERIAL=$(mktemp)
+# A serial reference of the same prompt on THIS server, then the pair at once.
+echo "$RAW_PAYLOAD" | curl -s -m 180 -X POST -H "Content-Type: application/json" -d @- "$BASE/v1/completions" > "$SF_SERIAL"
+echo "$RAW_PAYLOAD" | curl -s -m 180 -X POST -H "Content-Type: application/json" -d @- "$BASE/v1/completions" > "$SF_A" &
+SA=$!
+echo "$RAW_PAYLOAD" | curl -s -m 180 -X POST -H "Content-Type: application/json" -d @- "$BASE/v1/completions" > "$SF_B" &
+SB=$!
+wait $SA; wait $SB
+SF_FAIL=0
+if grep -qE "\[batched\] (gdn batched decode|batched decode) engaged \(slots=[2-9]" "$SF_LOG"; then
+    echo -e "${RED}FAIL${NC} a batched group formed under --no-batched-decode"
+    SF_FAIL=1
+fi
+for f in "$SF_A" "$SF_B"; do
+    verdict=$(python3 - "$SF_SERIAL" "$f" <<'PYEOF'
+import json, sys
+serial = json.load(open(sys.argv[1]))["choices"][0]["text"]
+conc = json.load(open(sys.argv[2]))["choices"][0]["text"]
+if serial == conc:
+    print("OK")
+else:
+    for i in range(min(len(serial), len(conc))):
+        if serial[i] != conc[i]:
+            print(f"DIFF at char {i}: serial={serial[i:i+20]!r} concurrent={conc[i:i+20]!r}")
+            break
+    else:
+        print(f"LENGTH DIFF: serial {len(serial)} chars, concurrent {len(conc)} chars")
+PYEOF
+)
+    case "$verdict" in
+        OK) ;;
+        *) echo -e "${RED}FAIL${NC} no-batched-decode stream differs from serial: $verdict"; SF_FAIL=1 ;;
+    esac
+done
+if [ "$SF_FAIL" != "0" ]; then
+    tail -20 "$SF_LOG"
+    kill $SF_PID 2>/dev/null || true; wait $SF_PID 2>/dev/null || true
+    rm -f "$SF_LOG" "$SF_A" "$SF_B" "$SF_SERIAL"; exit 1
+fi
+echo -e "${GREEN}PASS${NC} both concurrent streams equal serial byte for byte under --no-batched-decode (no batched group)"
+kill $SF_PID 2>/dev/null || true
+wait $SF_PID 2>/dev/null || true
+rm -f "$SF_LOG" "$SF_A" "$SF_B" "$SF_SERIAL"
 
 exit 0

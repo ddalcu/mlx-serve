@@ -1,7 +1,7 @@
 // Inkling 2: a visit's stream to its attention inputs for S rows. grid (D, S), threadgroup (TG, 1), TG a multiple of
 // 32 that divides D: one thread per stream element of a row. A sum over a row's stream is redone by each of its
-// threadgroups: each thread takes the elements TG apart, simd_sum folds a SIMD group and RED folds the groups, so no
-// thread loops long.
+// threadgroups: each thread takes the elements TG apart, simd_sum folds a SIMD group, and thread r folds sum r over
+// the groups once (in group order) for the rest to read, so no thread folds every sum.
 // HIN [1, S, D] is the stream; BLK [1, S, NB, D] f32 the open depth blocks; QY [D, Q] f32 the layer's depth queries
 // (Q 0 = the input is the stream itself); NW0..NW2 [D] the J input norms' weights. Input j of a row is the softmax
 // of query min(j, Q - 1) over the row's blocks and its stream's unweighted norm, mixing them.
@@ -27,6 +27,8 @@ constexpr uint R2 = QC + MSG * 4;
 constexpr uint MB = 1 + Q * NS;
 threadgroup float red1[NSG * R1];
 threadgroup float red2[NSG * R2];
+threadgroup float fold1[R1];
+threadgroup float fold2[R2];
 float acc[R1];
 for (uint r = 0; r < R1; r++) acc[r] = 0.0f;
 for (uint i = t; i < D; i += TG) {
@@ -48,11 +50,13 @@ for (uint r = 0; r < R1; r++) {
     if (lane == 0) red1[sg * R1 + r] = acc[r];
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
-for (uint r = 0; r < R1; r++) {
+for (uint r = t; r < R1; r += TG) {
     float s = 0.0f;
     for (uint g = 0; g < NSG; g++) s += red1[g * R1 + r];
-    acc[r] = s;
+    fold1[r] = s;
 }
+threadgroup_barrier(mem_flags::mem_threadgroup);
+for (uint r = 0; r < R1; r++) acc[r] = fold1[r];
 const float hs = metal::precise::rsqrt(acc[0] / float(D) + 1e-6f);
 // Each query's softmax over its sources, the live one last.
 float w[QC * NS];
@@ -72,10 +76,12 @@ if (MSG) for (uint j = 0; j < 4; j++) {
     for (uint n = 0; n < NM; n++) { wm[j * NM + n] = exp(acc[MB + j * NM + n] - mx); tot += wm[j * NM + n]; }
     for (uint n = 0; n < NM; n++) wm[j * NM + n] /= tot;
 }
-float ss[R2], mine[R2];
+constexpr uint ELEMS = ONE_TG ? (D / TG) : 1;
+float ss[R2], mine[ELEMS * R2];
 for (uint r = 0; r < R2; r++) ss[r] = 0.0f;
-for (uint i = t; i < D; i += TG) {
+for (uint i = t, k = 0; i < D; i += TG, k++) {
     const float h = float(HIN[ro + i]);
+    const uint dst = ONE_TG ? k * R2 : 0u;
     for (uint j = 0; j < QC; j++) {
         float a = h;
         if (Q > 0) {
@@ -84,14 +90,14 @@ for (uint i = t; i < D; i += TG) {
             a += w[j * NS + NB] * (h * hs);
         }
         ss[j] += a * a;
-        if (i == e) mine[j] = a;
+        if (ONE_TG || i == e) mine[dst + j] = a;
     }
     if (MSG) for (uint j = 0; j < 4; j++) {
         float m = 0.0f;
         for (uint n = 0; n < NBK; n++) m += wm[j * NM + n] * float(BANK[(row * NBK + n) * D + i]);
         m += wm[j * NM + NBK] * float(BPART[ro + i]);
         ss[QC + j] += m * m;
-        if (i == e) mine[QC + j] = m;
+        if (ONE_TG || i == e) mine[dst + QC + j] = m;
     }
 }
 for (uint r = 0; r < R2; r++) {
@@ -99,24 +105,48 @@ for (uint r = 0; r < R2; r++) {
     if (lane == 0) red2[sg * R2 + r] = ss[r];
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
-for (uint r = 0; r < R2; r++) {
+for (uint r = t; r < R2; r += TG) {
     float s = 0.0f;
     for (uint g = 0; g < NSG; g++) s += red2[g * R2 + r];
-    ss[r] = s / float(D);
+    fold2[r] = s;
 }
-NORMED[ro + e] = float(HIN[ro + e]) * hs;
-if (MSG) {
-    for (uint j = 0; j < 3; j++) {
-        const uint c = min(j, QC - 1);
-        A[(j * S + row) * D + e] = mine[c];
-        BOTH[(j * S + row) * 2 * D + e] = GT(mine[c] * metal::precise::rsqrt(ss[c] + 1e-6f));
-        BOTH[(j * S + row) * 2 * D + D + e] = GT(mine[QC + j] * metal::precise::rsqrt(ss[QC + j] + 1e-6f));
+threadgroup_barrier(mem_flags::mem_threadgroup);
+for (uint r = 0; r < R2; r++) ss[r] = fold2[r] / float(D);
+if constexpr (ONE_TG) {
+    for (uint i = t, k = 0; i < D; i += TG, k++) {
+        const uint src = k * R2;
+        NORMED[ro + i] = float(HIN[ro + i]) * hs;
+        if (MSG) {
+            for (uint j = 0; j < 3; j++) {
+                const uint c = min(j, QC - 1);
+                A[(j * S + row) * D + i] = mine[src + c];
+                BOTH[(j * S + row) * 2 * D + i] = GT(mine[src + c] * metal::precise::rsqrt(ss[c] + 1e-6f));
+                BOTH[(j * S + row) * 2 * D + D + i] = GT(mine[src + QC + j] * metal::precise::rsqrt(ss[QC + j] + 1e-6f));
+            }
+            for (uint j = 0; j < 4; j++) MSGO[(j * S + row) * D + i] = mine[src + QC + j];
+        } else {
+            for (uint j = 0; j < J; j++) {
+                const uint c = min(j, QC - 1);
+                const float nw = float(j == 0 ? NW0[i] : (j == 1 ? NW1[i] : NW2[i]));
+                X[(j * S + row) * D + i] = T(mine[src + c] * metal::precise::rsqrt(ss[c] + PR[0]) * nw);
+            }
+        }
     }
-    for (uint j = 0; j < 4; j++) MSGO[(j * S + row) * D + e] = mine[QC + j];
 } else {
-    for (uint j = 0; j < J; j++) {
-        const uint c = min(j, QC - 1);
-        const float nw = float(j == 0 ? NW0[e] : (j == 1 ? NW1[e] : NW2[e]));
-        X[(j * S + row) * D + e] = T(mine[c] * metal::precise::rsqrt(ss[c] + PR[0]) * nw);
+    NORMED[ro + e] = float(HIN[ro + e]) * hs;
+    if (MSG) {
+        for (uint j = 0; j < 3; j++) {
+            const uint c = min(j, QC - 1);
+            A[(j * S + row) * D + e] = mine[c];
+            BOTH[(j * S + row) * 2 * D + e] = GT(mine[c] * metal::precise::rsqrt(ss[c] + 1e-6f));
+            BOTH[(j * S + row) * 2 * D + D + e] = GT(mine[QC + j] * metal::precise::rsqrt(ss[QC + j] + 1e-6f));
+        }
+        for (uint j = 0; j < 4; j++) MSGO[(j * S + row) * D + e] = mine[QC + j];
+    } else {
+        for (uint j = 0; j < J; j++) {
+            const uint c = min(j, QC - 1);
+            const float nw = float(j == 0 ? NW0[e] : (j == 1 ? NW1[e] : NW2[e]));
+            X[(j * S + row) * D + e] = T(mine[c] * metal::precise::rsqrt(ss[c] + PR[0]) * nw);
+        }
     }
 }

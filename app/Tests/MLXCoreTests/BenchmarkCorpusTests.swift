@@ -76,7 +76,9 @@ final class BenchmarkCorpusTests: XCTestCase {
         // 2048 filler + 300 fixed = 2348 bytes counted as 600 tokens on top of
         // a 10-token template → 3.98 bytes/token; 4096 target → (4086 × 3.98) − 300.
         let fits = [BenchmarkCorpus.LadderFit(bytes: 2048, tokens: 600)]
-        let expected = Int((((4096.0 - 10) * (2348.0 / 590)) - 300).rounded())
+        let bytesPerToken: Double = 2348.0 / 590.0
+        let targetBytes: Double = (4096.0 - 10.0) * bytesPerToken - 300.0
+        let expected = Int(targetBytes.rounded())
         XCTAssertEqual(BenchmarkCorpus.fillerBytesFor(target: 4096, fits: fits, fixedChars: 300), expected)
     }
 

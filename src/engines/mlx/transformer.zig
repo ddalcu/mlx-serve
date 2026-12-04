@@ -415,8 +415,12 @@ pub const Transformer = struct {
     /// spans only its own max_tokens. Inference thread only.
     round_cost: round_cost_mod.Table = .{},
     mtp_group_cost: group_cost_mod.Table = .{},
+    /// The group planner's acceptance and probe progress, pooled over requests. Inference thread only.
+    mtp_group_calibration: @import("spec/mtp_group_planner.zig").Calibration = .{},
     /// What a DSpark group round's verify costs on this model (`spec/dspark_group.zig`). Inference thread only.
     dspark_group_cost: @import("spec/dflash/policy.zig").GroupCost = .{},
+    /// What a plain DSpark step costs on this model, carried from request to request. Inference thread only.
+    dspark_plain: @import("spec/dflash/policy.zig").PlainCost = @import("spec/dflash/policy.zig").PlainCost.seeded,
     cost_trace_active: bool = false,
     cost_attention: u8 = 0,
     cost_moe: u8 = 0,

@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const crt = @import("crt.zig");
+const env = @import("../../env.zig");
 const os_mutex = @import("os_mutex.zig");
 const builtin = @import("builtin");
 const mlx = @import("../../mlx/ffi.zig");
@@ -257,6 +258,38 @@ fn returnedNotShown(os_free: u64) u64 {
 /// Test seam: the kernel's counts, MLX's footprint and the clock, read in place of the machine's.
 pub var reading_override: ?struct { vm: DarwinVm, footprint: u64, now_ms: i64 } = null;
 
+/// Test seam for the two free-RAM readings `memory_ceiling.freeFor` takes from the machine.
+pub const MachineFree = struct { idle: u64, request: u64 };
+
+/// Operator and test overrides of the machine's memory limits, shared across `-Dunits` so
+/// `mlx.applyWiredPolicy` (called from plugins too) honors `--gpu-ceiling-gib`, `--memory-preset`,
+/// and `MLX_SERVE_GPU_CEILING_MB`.
+pub const MemoryOverrides = struct { wired_limit_mb: ?u64 = null, static_ceiling: ?u64 = null, machine_free: ?MachineFree = null, device_working_set: ?u64 = null };
+pub const memory_overrides_shared = @import("shared.zig").Shared(MemoryOverrides, "memory_overrides", .{});
+pub inline fn memoryOverrides() *MemoryOverrides {
+    return memory_overrides_shared.get();
+}
+
+/// Metal's recommended working set, or a test's stand-in for it (`MemoryOverrides.device_working_set`).
+pub fn metalWorkingSet() u64 {
+    return memoryOverrides().device_working_set orelse mlx.maxRecommendedWorkingSet();
+}
+
+/// PURE: the working set a forced ceiling leaves on a device reporting `device` (0 = unknown: CI, no GPU, where the
+/// forced value stands in).
+pub fn workingSetFor(forced: ?u64, device: u64) u64 {
+    const f = forced orelse return device;
+    return if (device > 0) @min(f, device) else f;
+}
+
+/// THE working-set limit every bill reads: Metal's recommended working set, lowered to the operator's forced ceiling
+/// (`--gpu-ceiling-gib`, `--memory-preset`, `MLX_SERVE_GPU_CEILING_MB`) when one is set; 0 when neither is known.
+/// A forced ceiling plans a big Mac as a smaller one, never past what Metal grants. A bill that reads
+/// `mlx.maxRecommendedWorkingSet()` itself escapes the forced ceiling.
+pub fn deviceWorkingSet() u64 {
+    return workingSetFor(memoryOverrides().static_ceiling, metalWorkingSet());
+}
+
 /// `getAvailableMemBytes` for a model load (`computeLoadAvailableBytes`). Other hosts' readings
 /// already count what their OS reclaims (Linux `MemAvailable`, Windows `ullAvailPhys`).
 pub fn getLoadAvailableMemBytes() u64 {
@@ -266,9 +299,38 @@ pub fn getLoadAvailableMemBytes() u64 {
 /// RAM a new wiring or allocation can take beside everything resident: `getLoadAvailableMemBytes` less the
 /// OS reserve, which macOS's figure already leaves out.
 pub fn getLoadRoomBytes() u64 {
-    const avail = getLoadAvailableMemBytes();
-    if (comptime builtin.os.tag == .macos) return avail;
-    return avail -| osReserveBytes(getTotalMemBytes(), mlx.weightsInDeviceMemory());
+    return tryGetLoadRoomBytes() orelse 0;
+}
+
+/// Same as `getLoadRoomBytes`, returning `null` only when the OS memory query fails (distinct from 0 bytes
+/// of remaining headroom on a tight box).
+pub fn tryGetLoadRoomBytes() ?u64 {
+    if (mlx.weightsInDeviceMemory()) {
+        const free = mlx.freeDeviceMemory();
+        if (free == 0) return null;
+        return free -| osReserveBytes(mlx.maxRecommendedWorkingSet(), true);
+    }
+    if (comptime builtin.os.tag == .macos) return darwinLoadRoomBytes();
+    const total = hostTotalMemBytes();
+    if (total == 0) return null;
+    return hostAvailableMemBytes() -| osReserveBytes(total, false);
+}
+
+pub fn parsePressureOverride(raw: []const u8) ?u32 {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "none")) return 0;
+    if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "normal")) return 1;
+    if (std.mem.eql(u8, s, "2") or std.mem.eql(u8, s, "warn") or std.mem.eql(u8, s, "warning")) return 2;
+    if (std.mem.eql(u8, s, "4") or std.mem.eql(u8, s, "crit") or std.mem.eql(u8, s, "critical")) return 4;
+    return null;
+}
+
+pub fn pressureOverrideLevel() ?u32 {
+    const path = env.span(.MLX_SERVE_PRESSURE_OVERRIDE) orelse return null;
+    if (path.len == 0) return null;
+    var buf: [64]u8 = undefined;
+    const n = readProcFile(path, &buf) orelse return 0;
+    return parsePressureOverride(buf[0..n]) orelse 0;
 }
 
 /// The kernel's memory-pressure level: 1 normal, 2 warning, 4 critical; 0 where the OS has no such reading.
@@ -329,13 +391,18 @@ fn darwinFree(v: DarwinVm) u64 {
     return computeAvailableBytes(v.total, v.vm.free_count, v.vm.speculative_count, v.vm.external_page_count, v.vm.purgeable_count, v.vm.wire_count, v.vm.compressor_page_count, v.page);
 }
 
-fn hostLoadAvailableMemBytes() u64 {
-    if (comptime builtin.os.tag != .macos) return hostAvailableMemBytes();
-    const v = darwinVm() orelse return 0;
+fn darwinLoadRoomBytes() ?u64 {
+    const v = darwinVm() orelse return null;
+    if (v.total == 0) return null;
     const room = computeLoadAvailableBytes(v.total, v.vm.wire_count, v.vm.compressor_page_count, v.page, osReserveBytes(v.total, false));
     // MLX's buffers are wired, so this figure shows a return as late as the free one. The credit follows the free
     // figure from every reader: fed this one here and the free one elsewhere, each reading would wipe the other's.
     return room +| returnedNotShown(darwinFree(v));
+}
+
+fn hostLoadAvailableMemBytes() u64 {
+    if (comptime builtin.os.tag != .macos) return hostAvailableMemBytes();
+    return darwinLoadRoomBytes() orelse 0;
 }
 
 const DarwinVm = struct { total: u64, page: u64, vm: VmStats64 };
@@ -744,4 +811,53 @@ test "memoryPressureLevel reads the kernel's level on macOS" {
     if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
     const level = memoryPressureLevel();
     try std.testing.expect(level == 1 or level == 2 or level == 4);
+}
+
+test "prefix cache pressure: override file stays inert until set, then supplies the level" {
+    const t = std.testing;
+    const unset_ov = env.override(.MLX_SERVE_PRESSURE_OVERRIDE, null);
+    defer unset_ov.restore();
+    try t.expectEqual(@as(?u32, null), pressureOverrideLevel());
+
+    const empty_ov = env.override(.MLX_SERVE_PRESSURE_OVERRIDE, "");
+    defer empty_ov.restore();
+    try t.expectEqual(@as(?u32, null), pressureOverrideLevel());
+
+    try t.expectEqual(@as(?u32, 0), parsePressureOverride("none\n"));
+    try t.expectEqual(@as(?u32, 1), parsePressureOverride("1\n"));
+    try t.expectEqual(@as(?u32, 1), parsePressureOverride(" normal "));
+    try t.expectEqual(@as(?u32, 2), parsePressureOverride("2"));
+    try t.expectEqual(@as(?u32, 2), parsePressureOverride("warn\n"));
+    try t.expectEqual(@as(?u32, 2), parsePressureOverride("warning"));
+    try t.expectEqual(@as(?u32, 4), parsePressureOverride("4"));
+    try t.expectEqual(@as(?u32, 4), parsePressureOverride("crit"));
+    try t.expectEqual(@as(?u32, 4), parsePressureOverride("critical\r\n"));
+    try t.expectEqual(@as(?u32, null), parsePressureOverride("bogus"));
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var base_buf: [512]u8 = undefined;
+    const base = base_buf[0..try tmp.dir.realPath(t.io, &base_buf)];
+    var path_buf: [600]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/pressure.level", .{base}, 0);
+
+    const file_ov = env.override(.MLX_SERVE_PRESSURE_OVERRIDE, path.ptr);
+    defer file_ov.restore();
+    try t.expectEqual(@as(?u32, 0), pressureOverrideLevel());
+    if (comptime builtin.os.tag.isDarwin()) {
+        const real = memoryPressureLevel();
+        try t.expect(real == 1 or real == 2 or real == 4);
+    }
+
+    inline for (.{ .{ "none\n", @as(u32, 0) }, .{ "normal\n", @as(u32, 1) }, .{ "warning\n", @as(u32, 2) }, .{ "critical\n", @as(u32, 4) } }) |case| {
+        const fd = crt.openWrite(path.ptr, true);
+        try t.expect(fd >= 0);
+        try t.expectEqual(@as(isize, @intCast(case[0].len)), crt.write(fd, case[0]));
+        crt.close(fd);
+        try t.expectEqual(@as(?u32, case[1]), pressureOverrideLevel());
+        if (comptime builtin.os.tag.isDarwin()) {
+            const real = memoryPressureLevel();
+            try t.expect(real == 1 or real == 2 or real == 4);
+        }
+    }
 }

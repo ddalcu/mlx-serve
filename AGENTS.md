@@ -18,7 +18,7 @@ Native Zig server running MLX-format LMs on Apple Silicon; OpenAI/Anthropic/Olla
 
 ## Stack
 
-Zig 0.17.0 (pinned via `scripts/fetch-zig.sh`); mlx + mlx-c PINNED SUBMODULES (`lib/mlx-src` 0.32.5 pre-release, `lib/mlxc-src` 56b2d39 = PR #127 + `patches/mlxc-gather-qmm-global-scale.patch`, applied by the build scripts) self-built NAX-enabled by `scripts/build-mlx.sh` into `lib/mlx/` (FFI `src/mlx/ffi.zig`); jinja.cpp (wangzhaode, Apache-2.0, NOT llama.cpp's) as `lib/jinja_cpp/libjinja.a`; stb_image + libwebp; safetensors; BPE. Embedded engines: ds4 (`lib/ds4`, DSV4-Flash GGUF), libllama (`lib/llama`, generic GGUF), the Neural Engine runtime (`lib/ane`). Absorbed in-tree: sushi's EXL3 + STQ (`src/sdk/quant/exl3/sushi/`, module `sushi_exl3`, `zig build exl3-test`) and davidtai's mlx-stream expert streamer (`src/sdk/weights/streamed/`, shipped in the kit as `kit.streamed`).
+Zig 0.17.0 (pinned via `scripts/fetch-zig.sh`); mlx + mlx-c PINNED SUBMODULES (`lib/mlx-src`, `lib/mlxc-src`; the patches in `patches/` applied by the build scripts) self-built NAX-enabled by `scripts/build-mlx.sh` into `lib/mlx/` (FFI `src/mlx/ffi.zig`); jinja.cpp (wangzhaode, Apache-2.0, NOT llama.cpp's) as `lib/jinja_cpp/libjinja.a`; stb_image + libwebp; safetensors; BPE. Embedded engines: ds4 (`lib/ds4`, DSV4-Flash GGUF), libllama (`lib/llama`, generic GGUF), the Neural Engine runtime (`lib/ane`). Absorbed in-tree: sushi's EXL3 + STQ (`src/sdk/quant/exl3/sushi/`, module `sushi_exl3`, `zig build exl3-test`) and davidtai's mlx-stream expert streamer (`src/sdk/weights/streamed/`, shipped in the kit as `kit.streamed`).
 
 ## Layout (`src/`)
 
@@ -55,7 +55,7 @@ Generation defaults for omitted fields: body > model `generation_defaults` > glo
 - Zig caches configure-time subprocess output: after a toolchain/SDK change `rm -rf .zig-cache` or the link references a ghost path.
 - **ALWAYS `zig build -Doptimize=ReleaseFast`, never bare `zig build`** (Debug 2–4× slower ⇒ fake regressions). `zig build test` does NOT refresh `zig-out/bin/mlx-serve` — rebuild before any live A/B.
 - **Edit loop: `zig build check`** (35 s, Sema only) → `zig build test` (parallel shards, one per 16 GiB of RAM past the first 16, 1 to 8, `-Dtest-shards=N`; a `sharded:` test splits its own work) → ReleaseFast only to RUN or MEASURE. ReleaseFast is single-threaded LLVM `-O3` per object (no flag tunes it): a plugin edit rebuilds in 0:30 with `-Dunits`, 3:30 without.
-- **`-Dunits=true`** (off by default; `test`/`check` run without it) builds the host and 8 plugin groups as parallel objects; a plugin edit rebuilds its group only while `zig build unit-closure` holds (the plugin's imports stay in `sdk/`, `mlx/`, `abi/`, `kernels/`).
+- **`-Dunits=true`** (off by default; `test`/`check` run without it) builds the host and a plugin group per core (2-8, `-Dunit-groups=N`; fewer cores, fewer and larger units) as parallel objects; a plugin edit rebuilds its group only while `zig build unit-closure` holds (the plugin's imports stay in `sdk/`, `mlx/`, `abi/`, `kernels/`).
   A unit copies every global it reaches: host state is `Shared` / `SharedThreadLocal` (`sdk/util/shared.zig`), checked by `zig build units-check -Dunits=true` (data AND thread-local sections).
 - **Every kernel registers with the kernel contract** (`sdk/testing/kernel_contract/REGISTERING.md`: one `contract.zig`
   per area or plugin, five gates against a float64 reference, planted controls must fail); it runs as ONE `sharded:`
@@ -92,10 +92,10 @@ Hermetic suites: `zig build test -Dtest-filter="format corpus"`, `-Dslow-tests -
 - Tests at the bottom of each source file; shell integration tests in `tests/`. Env levers only for paths with two arms worth comparing (lossy/tradeoff), never for an obvious win/fix; every one is registered in `src/env.zig` (kind, owner, since) and read through it.
 - Commit messages and PR bodies carry no `Co-Authored-By` or generated-by line.
 - Inference thread is the SOLE mlx caller (even frees) — media gen posts to `gen_queue`, never a gpu mutex. Chat runs between gen steps (`Progress.boundary`), CPU-only stages on a worker (`gen_sse.offload`), the job's peak billed to admission (`gen_reserve_bytes`; per request via `GenRequest.peak_bytes` where the request moves it: a 1536 3D cascade vs 1024).
-- Concurrent requests batch-decode on pure-attention archs, the qwen3_5 family incl. `qwen3_5_moe`/`qwen4_exp` (`configBatchesDecode`) and llama.cpp GGUFs; `--max-concurrent` sizes the submit queue, not a decode gate. A slot's verdict is a `BatchVerdict` reason (`[batched] slot serial: <reason>`, `/props` `batching`, `/v1/models` `batched_decode`, `decode_serial_total{reason}`). Slots joining mid-generation drain lazy pipeline state first.
-- A batched group past 1024 KV tokens attends PER SLOT (`perSlotBatchedAttn`: own view, no pad/stack/array mask; causal + quantized-KV kernels eligible). Below that, and on qwen4's QSA reads, the STACKED arm is capped by PADDING WASTE (`groupKeepCount`, `MAX_PAD_WASTE` 1.5, must stay < 2.0); longest slots fall to serial.
+- Concurrent requests batch-decode on pure-attention archs, the qwen3_5 family incl. `qwen3_5_moe`/`qwen4_exp` (`configBatchesDecode`) and llama.cpp GGUFs; `--max-concurrent` sizes the submit queue, not a decode gate; `--no-batched-decode` decodes one request at a time per model (deterministic greedy). A slot's verdict is a `BatchVerdict` reason (`[batched] slot serial: <reason>`, `/props` `batching`, `/v1/models` `batched_decode`, `decode_serial_total{reason}`). Slots joining mid-generation drain lazy pipeline state first.
+- A batched group past 1024 KV tokens attends PER SLOT (`perSlotBatchedAttn` / `slot_reads.perSlot`: own view, no pad/stack/array mask; causal + quantized-KV kernels eligible, with `.affine` 2048..32768-token fused reads using M5 Max/Ultra chunked GPU-descriptor split/merge `descBatchedAttn`). Below that, and on qwen4's QSA reads, the STACKED arm is capped by PADDING WASTE (`groupKeepCount`, `MAX_PAD_WASTE` 1.5, must stay < 2.0); longest slots fall to serial.
 - A batched-decode guard that only runs at N=1 pins a shape that never ships: `MLX_SERVE_FORCE_BATCHED=1` at one slot still has `batch == 1` inside the forward (decode-attn-quant + fused QK-norm gates key on it). `tests/test_batched_equivalence.sh` runs a real two-stream arm; both kernels log `[batched] ... engaged (slots=N)`.
-- A cold prefill YIELDS to decode ticks at chunk boundaries (`scheduler.interleaveDecodeTick`, up to 8 ticks for a quarter of wall time, `interleaveTicksFor`) and narrows to 2048 while anyone decodes (`companyPrefillChunk`: a chunk boundary is the only yield point); bounds the GAP, not 4-way aggregate. Idle cost zero. Guard: `tests/test_prefill_interleave.sh`. The decode share DEFAULTS to 0.25 (`DEFAULT_DECODE_SHARE`; `--prefill-decode-share 0` = the old schedule): without one a quick question waited 90-120 s behind a 90k prefill. With a decode share, the same boundary also admits small pending requests (`admitSmallAtBoundary`: uncached tail at most one chunk, up to 4 per boundary within one decode share of wall time, never from a nested prefill) so a newcomer waits one chunk, not the whole prefill. Guard: `tests/test_boundary_admission.sh`.
+- A cold prefill YIELDS to decode ticks at chunk boundaries (`scheduler.interleaveDecodeTick`, up to 8 ticks for a quarter of wall time, `interleaveTicksFor`) and narrows to 2048 while anyone decodes (`companyPrefillChunk`: a chunk boundary is the only yield point); bounds the GAP, not 4-way aggregate. Guard: `tests/test_prefill_interleave.sh`. The decode share DEFAULTS to 0.25 (`DEFAULT_DECODE_SHARE`; `--prefill-decode-share 0` = the old schedule). With a decode share, the same boundary also admits small pending requests (`admitSmallAtBoundary`: uncached tail at most one chunk, up to 4 per boundary within one decode share of wall time, never from a nested prefill) so a newcomer waits one chunk, not the whole prefill. Guard: `tests/test_boundary_admission.sh`.
 - A loopback request with `X-MLX-Priority: high` may bring a boundary tail up to `PRIORITY_MAX_TAIL` (8192), priced BEFORE it starts (`priorityCostNs` within `PriorityShare.roomNs`: what the outer has read less what it hosted), so a short prefill never hosts a long guest; a small newcomer waits for the guest. Guard: `tests/test_boundary_admission.sh`.
 - KV reuse via prompt-prefix matching; invalidated after tool calls + pad-only gens; hot cache spills to SSD; RAM invalidation propagates to disk.
 - Chat templates live in model dirs; Jinja renders with fallback formatting.
@@ -107,6 +107,9 @@ Hermetic suites: `zig build test -Dtest-filter="format corpus"`, `-Dslow-tests -
 - **A kernel or model port covers every quant layout its arch ships in, when it is written**: affine 2-8 bits at g32/64/128,
   nvfp4/mxfp8, bf16, GGUF (transcoded and raw ggml); one contract case per width; a gate asks the kernel's own width
   check (`affineQmvUnitOk`), never a hand list; a layout left out is refused by name, never silently slower.
+- **A kernel serves every GPU family, KV layout and load**: portable M1-M4 path, NAX tile behind `device()`, crossovers
+  per family; covers bf16 and 8-bit KV; measured at 1 row, few-row verify and prefill chunks, one user and a batch, greedy and
+  sampled, short and long context, none slower; NAX-only tests skip off NAX; a non-NAX Mac measures it before merge.
 - **Code two plugins need belongs in the SDK** (recommendation): when a second plugin wants a block, kernel or helper, promote it to `sdk/blocks/` or `sdk/bases/blocks/` with both plugins' tests rather than copying it, and land a speed-up in `sdk/` first. A deliberate one-model change copies the block into the plugin, marked `//! copied_from: <sdk path>`: a debt to fold back.
 - **One feature, one PR**: UI + Zig in the same PR; split only genuinely unrelated features.
 
@@ -116,7 +119,7 @@ Dispatch on `config.json` `model_type`: the first plugin whose `config.zig` clai
 registry). Each plugin's `AGENTS.md` holds its rules, quirks, packs and oracles (`src/plugins/<name>/AGENTS.md`; the
 name column below is the folder). With `--mlx-gguf` (opt-in, experimental) a GGUF that `sdk/quant/gguf/claim.zig`
 `servablePath` accepts (arch `qwen3(moe)`/`qwen35(moe)`/`qwen3next`/`qwen4exp`/`gemma3`/`gemma4`/`gpt-oss`/`lfm2(moe)`/
-`nemotron_h(_moe)`/`flint`/`muse-glimmer`/`deepseek41`, every tensor type known; a split set opens from its first
+`nemotron_h(_moe)`/`flint`/`muse-glimmer`/`deepseek41`/`inkling2_loop`, every tensor type known; a split set opens from its first
 shard) runs on the MLX path as the matching plugin; `--engine ds4|llama` still wins. Every other GGUF bypasses MLX → embedded engine by header
 (`engine_pick.preferredEngine`: antirez DSV4-Flash + the ds4-only archs `deepseek41`/`qwen4exp`/`glm-dsa`/`glm5-next`
 → ds4, else llama.cpp); a SPLIT GGUF (`split.count` > 1) always → llama.cpp (ds4 `exit()`s on a missing shard). ds4
@@ -131,7 +134,7 @@ DSpark arms with `--dspark` when a `-DSpark-` GGUF sits beside the model (`mtpDr
 | `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3_moe(_text)`, `qwen3_next`, `hy_v3` | `llama`, `qwen3`, `qwen3_next`, `hy_v3` | Standard dense / DeltaNet / Hunyuan 3 MoE |
 | `qwen3_5(_text)`, `qwen3_5_moe(_text)`, `minicpmv4_7` | `qwen3_5` | GDN + optional MoE; Qwen3-VL vision; Qwen3.8 packs; MiniCPM-V 4.7 tower + canvas M-RoPE; native MTP |
 | `prism_hadamard_qwen35` | `prism_hadamard_qwen35` | Bonsai 2: qwen3_5 behind block Hadamard rotations, f16 activations, exact 2-bit GEMVs |
-| `qwen4_exp(_text)` | `qwen4_exp` | Qwen3.8-Flash-Next: hyper-connections, n-gram PLE, QSA; batched text, exclusive MTP slot |
+| `qwen4_exp(_text)`, `qwen4(_text)`, `qwen4_moe(_text)` | `qwen4_exp` | Qwen3.8-Flash-Next + Qwen4: hyper-connections, n-gram PLE (none on dense Qwen4), QSA; batched text, exclusive MTP slot |
 | `nemotron_h`, `nemotron_h_puzzle`, `nemotron_h_omni` | `nemotron_h` | Transformer + Mamba2 hybrid, NoPE attention, RADIO vision, LiLiCorr DFlash, MTP sidecar |
 | `nemo_speechlm` | `nemotron_transcribe` | Nemotron 3.5 Transcribe: the Nemotron-H trunk (weights under `llm.`) + ASR and speaker encoders via `MediaHooks`; `/v1/audio/transcriptions` and chat `input_audio` |
 | `lfm2`, `lfm2_moe`, `lfm2_vl` (`lfm2-vl`) | `lfm2` | Gated conv + attention hybrid; SigLIP2 NaFlex tower with tiling |
@@ -148,7 +151,7 @@ DSpark arms with `--dspark` when a `-DSpark-` GGUF sits beside the model (`mtpDr
 | `qwen3_asr` | `qwen3_asr` | `/v1/audio/transcriptions` only, + the forced aligner (`qwen3_forced_aligner`) |
 | `nemotron_diarization` | `nemotron_diarization` | `diarized_json` speakers, run once over the whole clip |
 | `*.gguf` | engines | ds4 / llama.cpp (above); GGUF presence WINS over a stray config.json |
-| media | `flux2`, `krea`, `mage_flow`, `qwen_image`, `moss_image`, `ltx`, `minimax_h3`, `minimax_h3_image`, `hunyuan3d`, `trellis2`, `pixal3d`, `idol`, `acestep`, `music3`, `stable_audio3`, `yue2`, `qwen3_tts`, `kokoro`, `ming_tts` | Media plugins (`abi/media.zig`); configless packs are claimed from `model_index.json` / `pipeline.json` / `model_config.json` (`sdk/media/pack_claims.zig`) |
+| media | `flux2`, `krea`, `mage_flow`, `qwen_image`, `moss_image`, `ming_image`, `ltx`, `minimax_h3`, `minimax_h3_image`, `hunyuan3d`, `trellis2`, `pixal3d`, `idol`, `acestep`, `music3`, `stable_audio3`, `yue2`, `heartmula`, `qwen3_tts`, `kokoro`, `ming_tts` | Media plugins (`abi/media.zig`); configless packs are claimed from `model_index.json` / `pipeline.json` / `model_config.json` (`sdk/media/pack_claims.zig`) |
 
 Models with `vision_config` but no vision weights disable vision. Embedded-engine detail: `docs/reference.md`.
 

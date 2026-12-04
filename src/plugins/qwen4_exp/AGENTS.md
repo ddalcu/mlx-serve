@@ -1,10 +1,12 @@
-# qwen4_exp plugin (Qwen3.8-Flash-Next)
+# qwen4_exp plugin (Qwen3.8-Flash-Next, Qwen4, Qwen4-MoE)
 
-Owns `qwen4_exp`, `qwen4_exp_text`: a qwen3_5 GDN+MoE trunk in 4 hyper-connection streams, n-gram PLE
-(`ngram_table.bin` or the n-gram rows embedded in the pack's shards), QSA sparse attention past `indexer_budget`,
-an in-checkpoint MTP layer, a Qwen3-VL tower. Packs, oracle: `docs/reference.md`; fixtures: `fixtures/MANIFEST.md`.
+Owns `qwen4_exp`, `qwen4_exp_text` and Qwen4's `qwen4`, `qwen4_text`, `qwen4_moe`, `qwen4_moe_text` (the same trunk:
+dense Qwen4 has no PLE and a dense MLP, both take transformers' QSA defaults per type): a qwen3_5 GDN+MoE trunk in 4
+hyper-connection streams, n-gram PLE (`ngram_table.bin` or the n-gram rows embedded in the pack's shards), QSA sparse
+attention past `indexer_budget`, an in-checkpoint MTP layer, a Qwen3-VL tower. Packs, oracle: `docs/reference.md`; fixtures: `fixtures/MANIFEST.md`.
 
-- Table: `config.zig` (MLX-free claims + parse; `Config` carries `ModelConfig`'s names, `model_config.zig` maps them
+- Table: `config.zig` (MLX-free claims + parse; a pack that shipped an unscaled rope also answers `Parsed.scaling` — the `config_overrides` document that YaRNs it and the window it resolves to, so a client offers the extension without knowing this arch)
+   `Config` carries `ModelConfig`'s names, `model_config.zig` maps them
   one to one, pinned against `parseConfigLegacy` on both shipped packs), `bill.zig`, `plugin.zig` (load + forward),
   `contract.zig` (kernel contract).
 - SERVED by the driver (`served.zig`); the legacy forward is deleted (`served.legacy_removed`, refused by name). The
@@ -37,7 +39,10 @@ an in-checkpoint MTP layer, a Qwen3-VL tower. Packs, oracle: `docs/reference.md`
 ## Rules (from the root AGENTS.md)
 
 - NOT a qwen3_5 pack: hyper-connections, n-gram PLE, QSA around the trunk; HF `hidden_states[i]` is the INPUT of layer
-  i. Vision rows splice BEFORE the hc tile. `isLinearLayer` reads only `full_attention_interval`.
+  i. Vision rows splice BEFORE the hc tile. `isLinearLayer` reads only `full_attention_interval`, which a
+  `layer_types`-only config (transformers' Qwen4: `indexed_attention`) yields at parse; a non-periodic list is refused.
+- An mlx-vlm pack is unmarked and zero-centered (`1 + w` at runtime): with no external n-gram table (embedded shards, or
+  dense Qwen4 with none) the norm convention is read off the indexer norms (`infersQwen4Norms`), never assumed folded.
 - Module state READ-ONLY: text slots batch-decode; only the MTP slot is exclusive (`slotExclusiveDecode`).
 - The spec "hidden" IS the pre-mixer stream (`[B,L,hc*hidden]`); head row r = (stream r, token r+1) at r+1.
 - Per-request state outside conv/ssm rides `SSMCacheEntry.aux_state` + `ple_prev`; every reset/free via

@@ -1,6 +1,7 @@
-//! Qwen3.8-Flash-Next (`qwen4_exp`, `qwen4_exp_text`): the claim, and the parse into `Parsed` plus the family's
-//! `Config`, read with the engine's semantics. MLX-free (discovery runs it). The fields carry the engine's
-//! `ModelConfig` names, so `model_config.zig` hands the trunk module its config one to one.
+//! Qwen3.8-Flash-Next (`qwen4_exp`, `qwen4_exp_text`), Qwen4 (`qwen4`, `qwen4_text`: dense, no PLE) and Qwen4-MoE
+//! (`qwen4_moe`, `qwen4_moe_text`): one trunk. The claim, and the parse into `Parsed` plus the family's `Config`,
+//! read with the engine's semantics. MLX-free (discovery runs it). The fields carry the engine's `ModelConfig` names,
+//! so `model_config.zig` hands the trunk module its config one to one.
 
 const std = @import("std");
 const env = @import("../../env.zig");
@@ -10,7 +11,12 @@ const generation = @import("../../sdk/config/generation.zig");
 const ple_table = @import("ple_table.zig");
 const mrope = @import("../../sdk/vision/mrope.zig");
 
-pub const model_types = [_][]const u8{ "qwen4_exp", "qwen4_exp_text" };
+pub const model_types = [_][]const u8{ "qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text" };
+
+pub fn isModelType(t: []const u8) bool {
+    for (model_types) |m| if (std.mem.eql(u8, t, m)) return true;
+    return false;
+}
 
 pub const claims = sdk.claimsByType(&model_types);
 
@@ -79,6 +85,11 @@ pub const Config = struct {
     ssm_state_f32: bool = false,
 
     rope_yarn: bool = false,
+    /// The recipe a client offers for THIS pack when it shipped an unscaled rope: the `config_overrides` document
+    /// that scales it, and the context that resolves to. Owned by the Config; empty when it is already scaled
+    /// or has no room under this arch's ceiling.
+    scaling_overrides: ?[]const u8 = null,
+    scaling_window: u32 = 0,
     yarn_factor: f32 = 1.0,
     yarn_orig_max_pos: u32 = 0,
     yarn_beta_fast: f32 = 32.0,
@@ -127,6 +138,8 @@ pub const Config = struct {
 
     // The Qwen3-VL tower and its M-RoPE.
     qwen_vision: bool = false,
+    /// Qwen4 and Qwen4-MoE: the template's default effort is high, so thinking is on unless a request says otherwise.
+    thinks_by_default: bool = false,
     qv_depth: u32 = 0,
     qv_hidden: u32 = 0,
     qv_heads: u32 = 0,
@@ -216,6 +229,9 @@ pub const ParseError = error{
     InvalidQwen4NgramVocab,
     InvalidQwen4PleGeometry,
     InvalidQwen4Indexer,
+    InvalidQwen4LayerTypes,
+    UnsupportedQwen4OutputGate,
+    UnsupportedQwen4TopkNorm,
     InvalidTrunkQuant,
     InvalidNgramTableFile,
     /// A shape this plugin does not serve yet (the legacy path keeps it).
@@ -277,6 +293,62 @@ fn q4U64(obj: std.json.ObjectMap, key: []const u8) ParseError!?u64 {
 fn q4U32(obj: std.json.ObjectMap, key: []const u8) ParseError!?u32 {
     const v = try q4U64(obj, key) orelse return null;
     return std.math.cast(u32, v) orelse error.InvalidQwen4ConfigField;
+}
+
+// ── the family's shape keys, read here for both this parse and the engine's legacy one ──
+
+/// A QSA indexer transformers fills in when the config omits it: Qwen4 and Qwen4-MoE carry one, qwen4_exp none.
+pub const QsaDefaults = struct { n_heads: u32, head_dim: u32 = 256, budget: u32 = 2048, ratio: u32 = 4 };
+
+pub fn qsaDefaults(model_type: []const u8) ?QsaDefaults {
+    if (std.mem.eql(u8, model_type, "qwen4") or std.mem.eql(u8, model_type, "qwen4_text")) return .{ .n_heads = 16 };
+    if (std.mem.eql(u8, model_type, "qwen4_moe") or std.mem.eql(u8, model_type, "qwen4_moe_text")) return .{ .n_heads = 4 };
+    return null;
+}
+
+/// `ple_layer_ids` (one-based) as a layer index: absent or empty is no PLE (-1, dense Qwen4); the one id the trunk
+/// serves names its layer; more ids, or one out of range, refuse.
+pub fn pleLayerIndex(cfg: std.json.ObjectMap, num_layers: u32) ParseError!i32 {
+    const v = field(cfg, "ple_layer_ids") orelse return -1;
+    if (v != .array) return error.InvalidQwen4PleLayer;
+    if (v.array.items.len == 0) return -1;
+    if (v.array.items.len != 1 or v.array.items[0] != .integer) return error.InvalidQwen4PleLayer;
+    const id = v.array.items[0].integer;
+    if (id < 1 or id > @as(i64, num_layers)) return error.InvalidQwen4PleLayer;
+    return std.math.cast(i32, id - 1) orelse error.InvalidQwen4PleLayer;
+}
+
+/// The attention period `isLinearLayer` reads: `full_attention_interval`, else the one `layer_types` spells
+/// (transformers saves only the list, naming QSA layers `indexed_attention`). A list no period reproduces, or one
+/// that disagrees with a declared interval, refuses.
+pub fn attentionInterval(cfg: std.json.ObjectMap, num_layers: u32, declared: u32) ParseError!u32 {
+    const lt = field(cfg, "layer_types") orelse return declared;
+    if (lt != .array or lt.array.items.len != num_layers) return error.InvalidQwen4LayerTypes;
+    var period: u32 = 0;
+    for (lt.array.items, 0..) |item, i| {
+        if (item != .string) return error.InvalidQwen4LayerTypes;
+        const attn = std.mem.eql(u8, item.string, "full_attention") or std.mem.eql(u8, item.string, "indexed_attention");
+        if (!attn and !std.mem.eql(u8, item.string, "linear_attention")) return error.InvalidQwen4LayerTypes;
+        if (attn and period == 0) period = @intCast(i + 1);
+    }
+    if (period == 0) return error.InvalidQwen4LayerTypes; // interval 0 reads as every layer full
+    for (0..num_layers) |i| {
+        const attn = !std.mem.eql(u8, lt.array.items[i].string, "linear_attention");
+        if (attn != ((i + 1) % period == 0)) return error.InvalidQwen4LayerTypes;
+    }
+    if (declared != 0 and declared != period) return error.InvalidQwen4LayerTypes;
+    return period;
+}
+
+/// Shapes the trunk computes one way only, refused by name rather than served wrong: a declared output gate other
+/// than sigmoid (`output_gate_type`, else `hidden_act`, as the reference resolves it), unrenormalized top-k routing,
+/// a multi-head indexer key.
+pub fn checkServed(cfg: std.json.ObjectMap) ParseError!void {
+    if (field(cfg, "output_gate_type") orelse field(cfg, "hidden_act")) |g| {
+        if (g != .string or !std.mem.eql(u8, g.string, "sigmoid")) return error.UnsupportedQwen4OutputGate;
+    }
+    if (field(cfg, "norm_topk_prob")) |v| if (v == .bool and !v.bool) return error.UnsupportedQwen4TopkNorm;
+    if (try q4U32(cfg, "indexer_kv_heads")) |n| if (n != 1) return error.InvalidQwen4Indexer;
 }
 
 /// Keys of another family's shapes the engine's generic block would read into fields this arch never serves.
@@ -382,13 +454,16 @@ pub fn parseJson(c: *Config, outer: std.json.ObjectMap) ParseError!void {
     try parseYarn(c, cfg);
     if (try q4U32(cfg, "hc_count")) |v| c.hc_count = v;
     if (try q4U32(cfg, "hc_lowrank")) |v| c.hc_lowrank = v;
-    {
-        const v = field(cfg, "ple_layer_ids") orelse return error.InvalidQwen4PleLayer;
-        if (v != .array or v.array.items.len != 1 or v.array.items[0] != .integer) return error.InvalidQwen4PleLayer;
-        const id = v.array.items[0].integer;
-        if (id < 1 or id > @as(i64, c.num_hidden_layers)) return error.InvalidQwen4PleLayer;
-        c.ple_layer_idx = std.math.cast(i32, id - 1) orelse return error.InvalidQwen4PleLayer;
-    }
+    try checkServed(cfg);
+    c.full_attention_interval = try attentionInterval(cfg, c.num_hidden_layers, c.full_attention_interval);
+    c.ple_layer_idx = try pleLayerIndex(cfg, c.num_hidden_layers);
+    if (field(root, "model_type")) |mt| if (mt == .string) if (qsaDefaults(mt.string)) |d| {
+        c.indexer_n_heads = d.n_heads;
+        c.indexer_head_dim = d.head_dim;
+        c.indexer_budget = d.budget;
+        c.indexer_compress_ratio = d.ratio;
+        c.thinks_by_default = true;
+    };
     if (try q4U32(cfg, "ple_embed_dim")) |v| c.ple_embed_dim = v;
     if (try q4U32(cfg, "ple_conv_kernel_size")) |v| c.ple_conv_kernel = v;
     if (try q4U32(cfg, "ngram_size")) |v| c.ngram_size = v;
@@ -420,6 +495,24 @@ pub fn parseJson(c: *Config, outer: std.json.ObjectMap) ParseError!void {
         if (c.linear_num_key_heads == 0 or c.linear_num_value_heads == 0 or c.linear_num_value_heads % c.linear_num_key_heads != 0)
             return error.InvalidConfigField;
     }
+    planScaling(c);
+}
+
+/// The largest window this arch is validated to serve once scaled.
+const yarn_ceiling: u32 = 1_048_576;
+
+/// The one-click rope recipe for a pack that shipped an unscaled rope: 4× over its own window when that stays
+/// under this arch's ceiling. The block sits where THIS arch reads it.
+fn planScaling(c: *Config) void {
+    if (c.rope_yarn) return;
+    const orig = c.max_position_embeddings;
+    if (orig == 0 or orig >= yarn_ceiling) return;
+    if (orig > yarn_ceiling / 4) return; // only the 4x arm is validated for this arch
+    const factor: u32 = 4;
+    const window = orig * factor;
+    const doc = gpa.print("{{\"text_config\":{{\"rope_parameters\":{{\"rope_type\":\"yarn\",\"factor\":{d},\"original_max_position_embeddings\":{d}}},\"max_position_embeddings\":{d}}}}}", .{ factor, orig, window }) catch return;
+    c.scaling_overrides = doc;
+    c.scaling_window = window;
 }
 
 /// The pack's `ngram_table` block when it names `exl3_ngram_trellis` (`NgramTable`'s trellis arm): the file holding
@@ -552,17 +645,18 @@ fn parseYarn(c: *Config, cfg: std.json.ObjectMap) ParseError!void {
 
 /// Every bound the forward indexes a fixed array with or divides by, refused by name.
 fn validate(c: *const Config) ParseError!void {
+    if (c.indexer_n_heads > 0) {
+        if (c.indexer_head_dim == 0 or c.indexer_compress_ratio == 0) return error.InvalidQwen4Indexer;
+        if (c.indexer_budget < c.indexer_compress_ratio) return error.InvalidQwen4Indexer;
+    }
+    if (c.ple_layer_idx < 0) return; // no PLE: the n-gram keys are never read
     if (c.ngram_size < 2 or c.ngram_size > max_ngram_size) return error.InvalidQwen4NgramSize;
     if (c.heads_per_ngram == 0) return error.InvalidQwen4NgramHeads;
     if (@as(u64, c.ngram_size - 1) * c.heads_per_ngram > max_heads) return error.InvalidQwen4NgramHeads;
     if (c.ngram_vocab_divisor == 0 or c.ngram_vocab_base < 2) return error.InvalidQwen4NgramVocab;
     if (c.ple_embed_dim == 0 or c.ple_embed_dim % ((c.ngram_size - 1) * c.heads_per_ngram) != 0 or c.split_ngram_parts == 0)
         return error.InvalidQwen4PleGeometry;
-    if (c.indexer_n_heads > 0) {
-        if (c.indexer_head_dim == 0 or c.indexer_compress_ratio == 0) return error.InvalidQwen4Indexer;
-        if (c.indexer_budget < c.indexer_compress_ratio) return error.InvalidQwen4Indexer;
-    }
-    if (c.ple_layer_idx < 0 or c.ple_layer_idx >= c.num_hidden_layers) return error.InvalidQwen4PleLayer;
+    if (c.ple_layer_idx >= c.num_hidden_layers) return error.InvalidQwen4PleLayer;
 }
 
 var gdn_state_f32_env: ?bool = null;
@@ -672,7 +766,7 @@ pub fn parseInto(c: *Config, dir: *const abi.PackDir, config_json: []const u8, s
     const doc = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), config_json, .{}) catch return error.InvalidConfigField;
     if (doc != .object) return error.InvalidConfigField;
     const mt = field(doc.object, "model_type") orelse return error.Unsupported;
-    if (mt != .string or (!std.mem.eql(u8, mt.string, model_types[0]) and !std.mem.eql(u8, mt.string, model_types[1]))) return error.Unsupported;
+    if (mt != .string or !isModelType(mt.string)) return error.Unsupported;
     try parseJson(c, doc.object);
     // A sentence-transformers pooling sidecar makes the pack an embedding model.
     if (dir.has("1_Pooling/config.json")) return error.Unsupported;
@@ -704,13 +798,18 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
 }
 
 pub fn freeParsed(p: *abi.Parsed) callconv(.c) void {
-    if (p.private) |ptr| gpa.destroy(@as(*Config, @ptrCast(@alignCast(ptr))));
+    if (p.private) |ptr| {
+        const c: *Config = @ptrCast(@alignCast(ptr));
+        if (c.scaling_overrides) |doc| gpa.free(doc);
+        gpa.destroy(c);
+    }
     p.private = null;
 }
 
 /// What the host reads off a parsed pack.
 pub fn facts(c: *Config) abi.Parsed {
     var p: abi.Parsed = .{ .private = c };
+    if (c.scaling_overrides) |doc| p.scaling = .{ .overrides = abi.Str.of(doc), .window = c.scaling_window };
     p.caps = .{
         .batches_decode = true,
         // Each slot's QSA keys are read per slot inside one stacked forward; the per-slot attention arm declines.
@@ -755,6 +854,7 @@ pub fn facts(c: *Config) abi.Parsed {
     p.chat = .{
         .tool_dialect = .qwen_xml,
         .sampling_defaults = .{ .top_k = 20, .top_p = 0.95 },
+        .thinking_default = if (c.thinks_by_default) .on else .unset,
     };
     p.cache = .{
         .layout_namespace = if (c.ssm_state_f32) abi.Str.of("gdn-f32-state-v1") else .{},
@@ -838,12 +938,69 @@ pub const tiny_text =
     \\ "indexer_budget":8,"indexer_compress_ratio":4,"eos_token_id":1,"max_position_embeddings":4096}
 ;
 
-test "qwen4_exp config: claims both spellings and nothing else" {
+test "qwen4_exp config: claims Qwen3.8-Flash-Next, Qwen4 and Qwen4-MoE in both spellings, nothing else" {
     const none: fixture.MemDir = .{ .files = &.{} };
     const d = none.packDir();
-    try testing.expectEqual(abi.Claim.by_type, claims(.of("qwen4_exp"), .of("{}"), &d));
-    try testing.expectEqual(abi.Claim.by_type, claims(.of("qwen4_exp_text"), .of("{}"), &d));
+    for (model_types) |t| try testing.expectEqual(abi.Claim.by_type, claims(.of(t), .of("{}"), &d));
     try testing.expectEqual(abi.Claim.no, claims(.of("qwen3_5_moe"), .of("{}"), &d));
+    try testing.expectEqual(abi.Claim.no, claims(.of("qwen4_vision"), .of("{}"), &d));
+}
+
+/// Dense Qwen4 as transformers saves it: no PLE, no experts, `layer_types` alone with `indexed_attention`, no QSA keys.
+pub const tiny_dense =
+    \\{"model_type":"qwen4","text_config":{"model_type":"qwen4_text","vocab_size":128,"hidden_size":64,
+    \\ "num_hidden_layers":4,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"intermediate_size":96,
+    \\ "layer_types":["linear_attention","indexed_attention","linear_attention","indexed_attention"],
+    \\ "linear_num_key_heads":2,"linear_num_value_heads":4,"linear_key_head_dim":16,"linear_value_head_dim":16,
+    \\ "hidden_act":"silu","output_gate_type":"sigmoid","eos_token_id":1,"max_position_embeddings":4096}}
+;
+
+test "qwen4_exp config: dense Qwen4 parses with no PLE, its period from layer_types and transformers' QSA defaults" {
+    const c = try parseOk(tiny_dense);
+    defer if (c.scaling_overrides) |doc| gpa.free(doc);
+    defer gpa.destroy(c);
+    try testing.expectEqual(@as(i32, -1), c.ple_layer_idx);
+    try testing.expectEqual(@as(u32, 2), c.full_attention_interval);
+    try testing.expect(!c.isFullLayer(0) and c.isFullLayer(1) and c.attnLayers() == 2);
+    try testing.expectEqual(@as(u32, 0), c.num_experts);
+    try testing.expectEqual(@as(u32, 96), c.intermediate_size);
+    try testing.expectEqual(QsaDefaults{ .n_heads = 16 }, QsaDefaults{ .n_heads = c.indexer_n_heads, .head_dim = c.indexer_head_dim, .budget = c.indexer_budget, .ratio = c.indexer_compress_ratio });
+    try testing.expect(!facts(c).caps.moe and facts(c).chat.thinking_default == .on);
+    // Qwen4-MoE defaults four indexer heads; a key the config spells wins over the default.
+    const text_cfg = tiny_dense["{\"model_type\":\"qwen4\",\"text_config\":{".len..];
+    const moe = try parseOk("{\"model_type\":\"qwen4_moe\",\"text_config\":{\"indexer_budget\":64," ++ text_cfg);
+    defer if (moe.scaling_overrides) |doc| gpa.free(doc);
+    defer gpa.destroy(moe);
+    try testing.expectEqual(@as(u32, 4), moe.indexer_n_heads);
+    try testing.expectEqual(@as(u32, 64), moe.indexer_budget);
+}
+
+test "qwen4_exp config: layer types, output gate and top-k norm the trunk cannot serve are refused by name" {
+    const mem: fixture.MemDir = .{ .files = &.{} };
+    const dir = mem.packDir();
+    const tail = tiny_text["{\"model_type\":\"qwen4_exp_text\",".len..];
+    inline for (.{
+        .{ "\"layer_types\":[\"linear_attention\",\"full_attention\",\"full_attention\",\"linear_attention\"],", "InvalidQwen4LayerTypes" },
+        .{ "\"layer_types\":[\"linear_attention\",\"linear_attention\",\"linear_attention\",\"linear_attention\"],", "InvalidQwen4LayerTypes" },
+        .{ "\"layer_types\":[\"linear_attention\",\"sliding_attention\",\"linear_attention\",\"full_attention\"],", "InvalidQwen4LayerTypes" },
+        // tiny_text declares an interval of 2; a period-4 list disagrees with it.
+        .{ "\"layer_types\":[\"linear_attention\",\"linear_attention\",\"linear_attention\",\"indexed_attention\"],", "InvalidQwen4LayerTypes" },
+        .{ "\"output_gate_type\":\"silu\",", "UnsupportedQwen4OutputGate" },
+        .{ "\"hidden_act\":\"silu\",", "UnsupportedQwen4OutputGate" },
+        .{ "\"norm_topk_prob\":false,", "UnsupportedQwen4TopkNorm" },
+        .{ "\"indexer_kv_heads\":2,", "InvalidQwen4Indexer" },
+    }) |bad| {
+        const json = "{\"model_type\":\"qwen4_exp_text\"," ++ bad[0] ++ tail;
+        var p: abi.Parsed = .{};
+        const v = parse(&dir, .of(json), .{}, null, true, &p);
+        try testing.expect(v.code == .failed and std.mem.indexOf(u8, v.why.slice(), bad[1]) != null and p.private == null);
+    }
+    // A matching list, a sigmoid gate beside a SiLU hidden_act, and renormalized top-k all parse.
+    const ok = try parseOk("{\"model_type\":\"qwen4_exp_text\",\"layer_types\":[\"linear_attention\",\"indexed_attention\",\"linear_attention\",\"full_attention\"]," ++
+        "\"hidden_act\":\"silu\",\"output_gate_type\":\"sigmoid\",\"norm_topk_prob\":true," ++ tail);
+    defer if (ok.scaling_overrides) |doc| gpa.free(doc);
+    defer gpa.destroy(ok);
+    try testing.expectEqual(@as(u32, 2), ok.full_attention_interval);
 }
 
 test "qwen4_exp config: the flat text pack parses with the family defaults and its facts" {
@@ -861,12 +1018,44 @@ test "qwen4_exp config: the flat text pack parses with the family defaults and i
     try testing.expectEqual(@as(f32, 1.0), p.spec.policy.draft_temperature);
 }
 
+test "qwen4_exp config: the recipe scales an unscaled rope, and a scaled one is offered nothing" {
+    const c = try parseOk(tiny_text);
+    defer if (c.scaling_overrides) |d| gpa.free(d);
+    defer gpa.destroy(c);
+    const orig = c.max_position_embeddings;
+    try testing.expect(!c.rope_yarn);
+    try testing.expect(orig > 0 and c.scaling_window > orig and c.scaling_window <= yarn_ceiling);
+    const sc = facts(c).scalingOf();
+    try testing.expectEqual(c.scaling_window, sc.window);
+    const doc = sc.overrides.slice();
+    try testing.expect(std.mem.indexOf(u8, doc, "\"rope_type\":\"yarn\"") != null);
+    var needle: [64]u8 = undefined;
+    const want = std.fmt.bufPrint(&needle, "\"original_max_position_embeddings\":{d}", .{orig}) catch return error.OutOfMemory;
+    try testing.expect(std.mem.indexOf(u8, doc, want) != null);
+
+    // A pack that already ships the scaled rope gets no recipe; so does one at the ceiling.
+    for ([_]struct { mpe: u32, yarn: bool }{ .{ .mpe = orig, .yarn = true }, .{ .mpe = yarn_ceiling, .yarn = false } }) |tcase| {
+        var x: Config = .{};
+        x.max_position_embeddings = tcase.mpe;
+        x.rope_yarn = tcase.yarn;
+        planScaling(&x);
+        try testing.expectEqual(@as(u32, 0), x.scaling_window);
+        try testing.expectEqual(@as(?[]const u8, null), x.scaling_overrides);
+    }
+    // A pack with room only for 2x is offered nothing: that arm is not validated here.
+    var half: Config = .{};
+    half.max_position_embeddings = yarn_ceiling / 2;
+    planScaling(&half);
+    try testing.expectEqual(@as(u32, 0), half.scaling_window);
+    try testing.expectEqual(@as(?[]const u8, null), half.scaling_overrides);
+}
+
 test "qwen4_exp config: a bad bound is refused by name, another family's key is unsupported" {
     const mem: fixture.MemDir = .{ .files = &.{} };
     const dir = mem.packDir();
     var p: abi.Parsed = .{};
-    const no_ple = "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":2}";
-    const v = parse(&dir, .of(no_ple), .{}, null, true, &p);
+    const bad_ple = "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":2,\"ple_layer_ids\":[3]}";
+    const v = parse(&dir, .of(bad_ple), .{}, null, true, &p);
     try testing.expect(v.code == .failed and std.mem.indexOf(u8, v.why.slice(), "InvalidQwen4PleLayer") != null and p.private == null);
     const audio = "{\"model_type\":\"qwen4_exp\",\"audio_config\":{}}";
     try testing.expectEqual(abi.Verdict.Code.unsupported, parse(&dir, .of(audio), .{}, null, true, &p).code);

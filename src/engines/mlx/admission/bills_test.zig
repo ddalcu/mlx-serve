@@ -480,11 +480,11 @@ test "auto-context never sizes past the ceiling as weights grow" {
     try t.expectEqual(@as(u32, 1024), safeContextForBudget(ceiling, ceiling, reserve, per_tok, 262144));
 }
 
-test "slotFixedKvBytes: a MiMo slot bills its sliding rings once, at keep + one chunk of rows" {
+test "slotFixedKvBytes: a MiMo slot bills its sliding rings at keep + one chunk of rows, and the window it keeps at the prompt's end" {
     const t = std.testing;
     // Layer 3 global (4 KV heads), layers 0-2 sliding (8 KV heads).
     const mimo: model_mod.ModelConfig = .{ .model_type = "mimo_v2", .num_hidden_layers = 4, .head_dim = 192, .v_head_dim = 128, .num_key_value_heads = 8, .num_global_key_value_heads = 4, .sliding_window = 128, .sliding_window_pattern = 4 };
-    const rows: u64 = 128 + model_mod.ModelConfig.SLIDING_RING_SLACK + 8192;
+    const rows: u64 = 128 + model_mod.ModelConfig.SLIDING_RING_SLACK + 8192 + @import("../../../sdk/config/sliding_ring.zig").tailRows(128);
     try t.expectEqual(3 * 8 * (192 + 128) * 2 * rows, slotFixedKvBytes(&mimo, 16, 8192));
     try t.expectEqual(kvBytesPerTokenAtBits(3 * 8 * (192 + 128) * 2, 8) * rows, slotFixedKvBytes(&mimo, 8, 8192));
     // The admission guard bills them on an ungated arch too.
@@ -516,12 +516,14 @@ test "sliding layers keep a ring: released laguna, gpt_oss and gemma4 configs bi
         // At 128k with an 8192-row chunk the ring is a small fixed term beside the per-token bill.
         const ctx: u64 = 131072;
         try t.expect(slotFixedKvBytes(&cfg, 16, 8192) + c.global * ctx < c.full * ctx / 4 * 3);
-        // A request's ring holds at most its prompt plus the generation it may add, and keep + its chunk.
+        // A request's ring holds at most its prompt plus the generation it may add, and keep + its chunk; the copy of
+        // its window at the prompt's end at most as many.
         const keep: u64 = cfg.slidingKeepRows();
+        const tail: u64 = @import("../../../sdk/config/sliding_ring.zig").tailRows(c.window);
         const omitted: u64 = std.math.maxInt(u32) / 4;
         for ([_]u64{ 10, 1000 }) |seq| {
-            try t.expectEqual(c.ring_row * (seq + 256), prefillRequestTerms(&cfg, seq, 256, 16, 8192, .{}).slot_fixed_kv_bytes);
-            try t.expectEqual(c.ring_row * (keep + seq), prefillRequestTerms(&cfg, seq, omitted, 16, 8192, .{}).slot_fixed_kv_bytes);
+            try t.expectEqual(c.ring_row * (seq + 256 + @min(tail, seq + 256)), prefillRequestTerms(&cfg, seq, 256, 16, 8192, .{}).slot_fixed_kv_bytes);
+            try t.expectEqual(c.ring_row * (keep + seq + tail), prefillRequestTerms(&cfg, seq, omitted, 16, 8192, .{}).slot_fixed_kv_bytes);
         }
         try t.expectEqual(slotFixedKvBytes(&cfg, 16, 8192), prefillRequestTerms(&cfg, 100_000, 256, 16, 8192, .{}).slot_fixed_kv_bytes);
     }
@@ -1097,9 +1099,8 @@ pub fn qwen4ExpOomConfig() model_mod.ModelConfig {
     cfg.indexer_budget = 512;
     cfg.indexer_head_dim = 128;
     cfg.indexer_compress_ratio = 4;
-    // Pinned: with nothing pinned `getEffectiveContextLength` reads live GPU memory and every
-    // expectation below depends on the box.
-    cfg.pinned_context = 1_048_576;
+    // Decided: an undecided config sizes against the box, and every expectation below would depend on it.
+    cfg.served = &served_1m;
     return cfg;
 }
 
@@ -1590,9 +1591,13 @@ test "prefillAdmissionBill: every arch carries the evict-to-admit credits (#492)
 
 /// The live 364k agent session: `qwen4ExpOomConfig` plus the deployed pack's indexer budget 2048,
 /// four indexer heads, affine-4 weights and `--ctx-size 786432`; reproduces the incident's bills to the MB.
+const ServedContext = @import("../../../sdk/config/served_context.zig").ServedContext;
+var served_1m: ServedContext = .{ .tokens = 1_048_576, .state = .decided };
+var served_786k: ServedContext = .{ .tokens = 786_432, .state = .decided };
+
 pub fn qwen4ExpLive364kConfig() model_mod.ModelConfig {
     var cfg = qwen4ExpOomConfig();
-    cfg.pinned_context = 786_432;
+    cfg.served = &served_786k;
     cfg.indexer_budget = 2048;
     cfg.indexer_n_heads = 4;
     cfg.quant_bits = 4;
@@ -1699,4 +1704,33 @@ test "a WARM append bills the checkpoints its prefill CAPTURES, not the prompt's
     const before = gross - terms.checkpoint_bytes + @as(u64, http_server.launch().ssm_checkpoint_max) * per_cp;
     try t.expectEqual(@as(u64, 10_774), (before * 5 / 4 + qsaMaskBytes(&cfg, chunk, seq)) / mb);
     try t.expect((before * 5 / 4 + qsaMaskBytes(&cfg, chunk, seq)) > available);
+}
+
+// Bar: a plugin's state per token (inkling2's draft context) is billed where the engine knows none: per context token
+// in a session, per prompt token at admission; the engine's own QSA term stays its own.
+test "a plugin's state per token joins the session and admission bills" {
+    const t = std.testing;
+    const abi = @import("../../../abi/plugin.zig");
+    const Own = struct {
+        fn bill(_: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
+            out.* = .{ .state_per_token = 4096 };
+        }
+    };
+    var table: abi.ModelTable = undefined;
+    table.passes = null;
+    table.bill = &Own.bill;
+    var binding: @import("../plugin/config.zig").Binding = .{ .table = &table };
+    binding.readBillTerms();
+    const bare: model_mod.ModelConfig = .{ .model_type = "inkling2_loop", .num_hidden_layers = 48, .num_attention_heads = 24, .num_key_value_heads = 8, .head_dim = 128 };
+    var cfg = bare;
+    cfg.plugin = &binding;
+    const sessionBytesPerToken = @import("bills.zig").sessionBytesPerToken;
+    try t.expectEqual(@as(u64, 4096), statePerTokenBilled(&cfg));
+    try t.expectEqual(sessionBytesPerToken(&bare, 16) + 4096, sessionBytesPerToken(&cfg, 16));
+    try t.expectEqual(@as(u64, 20_000 * 4096), prefillRequestTerms(&cfg, 20_000, 1024, 16, 2048, .{}).state_bytes);
+    try t.expectEqual(@as(u64, 0), prefillRequestTerms(&bare, 20_000, 1024, 16, 2048, .{}).state_bytes);
+    var qwen4 = qwen4ExpLive364kConfig();
+    const own = statePerTokenBilled(&qwen4);
+    qwen4.plugin = &binding;
+    try t.expectEqual(own, statePerTokenBilled(&qwen4));
 }

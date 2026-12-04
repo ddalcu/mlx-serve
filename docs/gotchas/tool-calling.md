@@ -93,6 +93,17 @@ for the next; Jinja2 starts each iteration fresh. Fix: a child scope per iterati
 `namespace()` attributes still carry. Guard: `renderChatTemplate: a set inside a for loop does not carry into the next
 iteration`.
 
+### jinja.cpp drifted from Jinja2 one construct at a time (twelve fixes)
+Defect: a template valid under Python Jinja2 raised in jinja.cpp, or rendered other bytes, and the request silently fell
+back to the generic format. Eleven one-off fixes (`min`/`max`, a loop's `set`, `unique`, float printing, `sort_keys`,
+`str.format`, `sameas`, NUL output, `x.0`, namespace names, `\xHH`) each pinned one construct; the twelfth, `x | float`
+on a float, broke Inkling's template on its own default effort. Cause: nothing compared the engine with Jinja2 as a
+whole, so each gap was found by a model in production. Fix: one conformance test holds every fixture template, over
+the request shapes the server builds, and a construct corpus to Python Jinja2's bytes (transformers' environment);
+`int`/`float` follow `do_int`/`do_float`, `none in [...]` is membership, `join` stringifies, whitespace stripping is
+Python's `str.isspace` set, a template's leading text survives, and `break`/`continue` keep the output an `if` made.
+Guard: `jinja conformance` (`src/host/chat/jinja_conformance_test.zig`, references from `tests/jinja_conformance_ref.py`).
+
 ### A generic role header rewrote tool results into user turns (MiMo)
 Defect: MiMo-V2.6 got every tool result as a `<tool_response>` user turn. Cause: its template renders `<|im_start|>{{
 message.role }}` and never spells `'tool'`; the literal check read that as no tool role. Fix: a template that renders
@@ -300,10 +311,11 @@ emitted a real opener, `saw_think_open`). Guard: the stream/non-stream split inv
 the server invariant and branch on the model's choice, never "the model must think".
 
 ### A model that opens its own think block had no way in
-Defect: Gemma 4, LFM2.5-8B-A1B and Muse streamed their thought as the answer. Cause: the model's own opener
-(`<|channel>` + `thought`, a bare `<think>`, Muse's ` to=self<|message|>`) was swallowed by the marker skip before the
-plain arm saw it. Fix: `modelThinkOpener` latches before the marker skip; `promptOpensMuseHeader` arms the header skip
-at stream start. Guard: `test_thinking_tools.sh` 6b, the smoke matrix stream-vs-non-stream thinking check.
+Defect: Gemma 4, LFM2.5-8B-A1B, Muse and Inkling streamed their thought as the answer. Cause: the model's own opener
+(`<|channel>` + `thought`, a bare `<think>`, Muse's ` to=self<|message|>`, Inkling's `<|content_thinking|>`) was
+swallowed by the marker skip before the plain arm saw it. Fix: `modelThinkOpener` latches before the marker skip;
+`promptOpensMuseHeader` arms the header skip at stream start. Guard: `test_thinking_tools.sh` 6b, the smoke matrix
+stream-vs-non-stream thinking check (a family the matrix does not list is not guarded).
 
 ### `.hold_thinking` streamed nothing for seconds with tools
 Defect: with tools and thinking the first reasoning byte arrived after 4.4 s instead of 0.05 s. Cause: the hold arm
@@ -320,11 +332,13 @@ content, any other recipient is an ATEM tool call (raw string values, JSON keeps
 tests, `tests/test_muse_glimmer.sh`.
 
 ### Thinking-off is enforced in the prompt; reasoning is always delivered
-Defect: thinking-off on Muse and LFM2.5 still generated the whole reasoning pass, then discarded it. Fix:
-`noThinkTailSuffix` commits ` to=user<|message|>` (Muse, no tools) or `</think>` (an unconditional opener) at the
-render's tail; every delivery site splits with `splitThinkBlock(text, true, …)` and ships whatever reasoning exists.
-`splitMuseChannels` classifies the eom-cut body, not the raw chunk (it once dropped the whole answer). Guard: the
-render tail-commit tests, `tests/test_muse_glimmer.sh` [2]/[2b].
+Defect: thinking-off on Muse and LFM2.5 still generated the whole reasoning pass, then discarded it; Inkling 2 at
+effort 0 thought through all of `max_tokens` on a coding prompt. Fix: `noThinkTailSuffix` commits
+` to=user<|message|>` (Muse, no tools), `<|message_model|><|content_text|>` (Inkling, no tools) or `</think>` (an
+unconditional opener) at the render's tail; every delivery site splits with `splitThinkBlock(text, true, …)` and ships
+whatever reasoning exists. `splitMuseChannels` classifies the eom-cut body, not the raw chunk (it once dropped the whole
+answer); `splitInklingChannels` cuts a markerless answer at its `<|end_message|>`. Guard: the render tail-commit tests,
+corpus `Inkling thinking-off without tools`, `tests/test_muse_glimmer.sh` [2]/[2b].
 
 ### Assistant-history reasoning must round-trip (Laguna)
 Defect: Laguna thought on turn 1 and never again in a pi session. Cause: `chat.Message` had no `reasoning_content`, so
@@ -381,3 +395,11 @@ Cause: near its window pi asked `max_tokens` 1; the one token was the message op
 it, found no channel and returned null, and the generic split shipped the raw marker, which the leak trim (cutting at
 the invoke marker) let through. Fix: a text holding only the message head splits to empty content. Guard: corpus `a
 reply cut after its message opener ships no marker`.
+
+### An Inkling call that dropped the `,"` before `args` shipped `{}` (#1329)
+Defect: about half of Inkling 2 Mini's tool calls came back as `"arguments": "{}"` with a required parameter, at temp 0
+every time, serial decode too (the model writes `{"name":"read_file"args":{"path":"README.md"}}`). Cause: the dropped
+`,"` leaves the quotes unpaired, the string-aware brace scan found no balanced body and read it as truncation: NAME +
+`{}`. Fix: an unbalanced payload runs to its end tag (or the next call) and a body that does not parse ships the first
+`args` object that does (`salvageArgs`); a truncated one still ships `{}`. Guard: corpus `a payload missing the comma
+before args keeps its args`.

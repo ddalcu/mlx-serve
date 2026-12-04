@@ -89,6 +89,9 @@ const uncovered = [_][]const u8{
     "qwen3_5_text",     "qwen3_5_moe_text",
     "glm5_next_text",   "nemo_speechlm",
     "nemotron_transcribe",
+    // Qwen4: pinned by the plugin's own configs (`tiny_dense`).
+    "qwen4",            "qwen4_text",
+    "qwen4_moe",        "qwen4_moe_text",
     // mlx-community's Nemotron-Nano-9B-v2 has a bare `Infinity`, which the legacy parse refuses too.
     "nemotron_h",
 };

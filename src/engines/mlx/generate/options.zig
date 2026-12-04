@@ -227,6 +227,8 @@ pub const InitOptions = struct {
     /// chunk-forward instead of its whole duration. Null = the prefill
     /// runs atomically.
     interleave_hook: ?InterleaveHook = null,
+    /// The batched prefill this prompt may join (`batched/prefill_rows.zig`): a one-chunk prefill arrives there.
+    prefill_rows: ?*@import("../batched/prefill_rows.zig").Group = null,
     /// SSD-first write-through (qwen4_exp only; see `WriteThroughHook`).
     write_through_hook: ?WriteThroughHook = null,
     /// The per-chunk prefill width, asked at every chunk boundary after that chunk's

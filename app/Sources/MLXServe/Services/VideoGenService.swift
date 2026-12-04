@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 import SwiftUI
 import AppKit
@@ -242,7 +243,7 @@ final class VideoGenService: ObservableObject {
                 if let eta = clock.eta(totalSteps: max(total, 1),
                                        floorPerStep: pricing.perStep, tail: pricing.tail),
                    eta > 0 {
-                    message += " \(H3TimeEstimate.duration(eta)) left"
+                    message += " \(L10n.format("%@ left", H3TimeEstimate.duration(eta)))"
                 }
                 if let data = MediaSSE.previewJPEG(ev), let img = NSImage(data: data) {
                     setLivePreview(img, for: gen)
@@ -1328,19 +1329,20 @@ final class VideoGenService: ObservableObject {
                 guard let pb = pbOut else { muxFailure = .frameBuffer(f); return }
                 CVPixelBufferLockBaseAddress(pb, [])
                 if let base = CVPixelBufferGetBaseAddress(pb) {
-                    let dst = base.assumingMemoryBound(to: UInt8.self)
                     let bpr = CVPixelBufferGetBytesPerRow(pb)
-                    for h in 0..<height {
-                        let rowBase = ((f * height + h) * width) * 3
-                        for w in 0..<width {
-                            let s = rowBase + w * 3
-                            let d = h * bpr + w * 4
-                            dst[d + 0] = src[s + 2] // B
-                            dst[d + 1] = src[s + 1] // G
-                            dst[d + 2] = src[s + 0] // R
-                            dst[d + 3] = 255        // A
-                        }
-                    }
+                    var srcBuf = vImage_Buffer(
+                        data: UnsafeMutableRawPointer(mutating: src.advanced(by: f * height * width * 3)),
+                        height: vImagePixelCount(height),
+                        width: vImagePixelCount(width),
+                        rowBytes: width * 3
+                    )
+                    var dstBuf = vImage_Buffer(
+                        data: base,
+                        height: vImagePixelCount(height),
+                        width: vImagePixelCount(width),
+                        rowBytes: bpr
+                    )
+                    vImageConvert_RGB888toBGRA8888(&srcBuf, nil, 255, &dstBuf, false, vImage_Flags(kvImageNoFlags))
                 }
                 CVPixelBufferUnlockBaseAddress(pb, [])
                 let pts = CMTime(value: Int64(f) * Int64(ts) / Int64(max(fps, 1)), timescale: ts)

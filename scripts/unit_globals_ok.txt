@@ -32,6 +32,7 @@ sdk.blocks.conv.depthwise.compact_conv_state_copy_count
 sdk.util.system.gpu_cores
 mlx.device.device_gen_cache
 mlx.device.nax_avail_cache
+mlx.device.device_cache
 mlx.ffi.cuda_cache
 mlx.ffi.cuda_integrated_cache
 mlx.ffi.limited_unified_memory
@@ -112,3 +113,16 @@ plugins.deepseek_v41.prompt.gate_gemm.kern
 plugins.deepseek_v41.deepseek_v41.hcf_k
 plugins.deepseek_v41.spec.markov.conf_seen
 plugins.deepseek_v41.spec.markov.conf_exact
+plugins.deepseek_v41.ablation.tap_tie
+
+# Ming-TTS's fused Metal kernel + compiled activation caches (plugin-private, built once on first use)
+~^plugins\.ming_tts\.fused\.(enabled_cache|k_\w+)$
+plugins.ming_tts.model.act_cls
+plugins.ming_tts.model.act_stream
+
+# Constant zero-weight placeholder array (same class as `no_bias`) and deterministic engine build-id cache
+sdk.blocks.moe.gather_qmm_nax.no_wt
+~^engines\.mlx\.spec\.round_cost\.build_id_(buf|len|mu)$
+
+# the sampled DSpark typical-acceptance test's plant (never set in a server)
+engines.mlx.spec.dspark.typical_plant

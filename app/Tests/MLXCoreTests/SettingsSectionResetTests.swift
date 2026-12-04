@@ -34,14 +34,14 @@ final class SettingsSectionResetTests: XCTestCase {
         var o = ServerOptions()
         o.host = "127.0.0.1"; o.port = 9999; o.ctxSize = 32768; o.noVision = true
         o.logLevel = .debug; o.requestTimeout = 5; o.enableMetrics = true
-        o.apiKey = "hunter2"; o.toolAutocorrect = false; o.skipMemPreflight = true
+        o.apiKey = "hunter2"; o.apiKeyStrict = true; o.toolAutocorrect = false; o.skipMemPreflight = true
         o.enablePLD = false; o.pldDraftLen = 9; o.pldKeyLen = 9
         o.enableMTP = false; o.mtpDepth = 6
         o.maxConcurrent = 8; o.kvQuant = .int4; o.hotPrefixCacheEnabled = false; o.prefixCacheEntries = 99
         o.prefixCacheMem = "9GB"; o.enablePrefixCacheDisk = true; o.prefixCacheDisk = "99GB"
         o.llamaKvQuant = .q4; o.llamaCacheEntries = 9; o.llamaMtpDrafts = 0; o.llamaUbatch = 2048
         o.ssdStreaming = true
-        o.tokenizeCacheEntries = 9; o.idleEvictSecs = 900
+        o.tokenizeCacheEntries = 9; o.prefillChunk = 16384; o.idleEvictSecs = 900
         o.defaultMaxTokens = 99; o.defaultTemperature = 1.9; o.defaultTopP = 0.1
         o.defaultTopK = 9; o.defaultRepeatPenalty = 1.5; o.defaultPresencePenalty = 0.5
         o.defaultReasoningBudget = 99; o.defaultEnableThinking = true

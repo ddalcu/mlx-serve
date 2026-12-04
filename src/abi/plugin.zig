@@ -25,6 +25,13 @@ const nan = std.math.nan(f32);
 /// An object the engine owns and the plugin only passes back (a slot's KV cache): opaque until P3 types it.
 pub const Handle = ?*anyopaque;
 
+pub const AuxImportPlan = extern struct {
+    size: u32 = @sizeOf(AuxImportPlan),
+    peak: u64 = 0,
+    loaded: u64 = 0,
+    destination: u64 = 0,
+};
+
 /// The layers this process serves when a model is split across machines; null = all of them.
 pub const LayerSpan = extern struct {
     size: u32 = @sizeOf(LayerSpan),
@@ -143,16 +150,23 @@ pub const Caps = packed struct(u64) {
     /// The load streams an MLX pack's routed experts on the `stream_experts` setting (`sdk/weights/streamed.zig`):
     /// the preflight bills their slot rows, not the experts. Without it the setting is refused by name.
     experts_stream: bool = false,
-    _: u31 = 0,
+    /// The load reports the context it serves (`LoadCtx.reportGrant`), and the host holds it to that. A model that
+    /// streams its weights should: one that does not serves the context it was asked for, and the host warns.
+    served_context: bool = false,
+    /// The load serves the launch's adapters for its model dir (`--lora` / `--lora-module`, `sdk/weights/lora.zig`
+    /// `launchFor`) and fails when it cannot. Without it the host refuses a model the launch names adapters for, by
+    /// name, before reading a weight: never served bare.
+    lora: bool = false,
+    _: u29 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
-pub const ReasoningDialect = enum(u8) { unset, think_tags, gemma_channel, harmony, muse, inkling, content_thinking };
+pub const ReasoningDialect = enum(u8) { unset, think_tags, gemma_channel, harmony, muse, inkling, content_thinking, ctrl_tags };
 /// The effort words a template understands; the tables stay in the host.
 pub const EffortVocab = enum(u8) { none, generic, qwen38, kolibri, dsv4, dsv41, glm5, k2, inkling };
 pub const RoundTrip = enum(u8) { keep, drop_prior_turns, required_field };
 /// The dialect `tool_choice` enforcement commits an opener in; parsing stays dialect-agnostic in the host.
-pub const ToolDialect = enum(u8) { unset, qwen_xml };
+pub const ToolDialect = enum(u8) { unset, qwen_xml, ctrl_json };
 
 pub const NoThink = extern struct {
     size: u32 = @sizeOf(NoThink),
@@ -354,11 +368,30 @@ pub const Parsed = extern struct {
     /// sizes and bills the pack as it does that type, so the plugin must match the engine's layout for that type.
     /// A pack the engine cannot parse keeps the generic config. Read through `wantsEngineConfig`.
     engine_config: bool = false,
+    /// The rope scaling this pack can be booted into, for a client that offers it. Read through `scalingOf`.
+    scaling: ScalingFacts = .{},
 
     /// `engine_config`; false for a plugin built before it (its `size` ends before the field).
     pub fn wantsEngineConfig(p: *const Parsed) bool {
         return p.size >= @offsetOf(Parsed, "engine_config") + @sizeOf(bool) and p.engine_config;
     }
+
+    /// `scaling`; empty facts for a plugin built before it (its `size` ends before the field).
+    pub fn scalingOf(p: *const Parsed) ScalingFacts {
+        if (p.size < @offsetOf(Parsed, "scaling") + @sizeOf(ScalingFacts)) return .{};
+        return p.scaling;
+    }
+};
+
+/// A plugin's answer to "how is this pack's rope extended": the JSON object a client deep-merges as the model's
+/// `config_overrides`, and the context that document resolves to. Which arch scales, how far, and where the block
+/// sits in its config.json is the plugin's knowledge, so a client renders this and invents nothing. Both are empty
+/// when the pack ships the rope it wants or the plugin offers no scaling. `overrides` is owned by the parse.
+pub const ScalingFacts = extern struct {
+    size: u32 = @sizeOf(ScalingFacts),
+    overrides: Str = .{},
+    /// The longest context `overrides` resolves to; 0 with no scaling.
+    window: u32 = 0,
 };
 
 // ── Bill ──
@@ -373,7 +406,7 @@ pub const Shape = extern struct {
 };
 
 /// The plugin's memory terms. A zero or null term is the engine's default arithmetic over the shell and layout.
-/// `flags` and whether `prefill_bytes` is set hold at every shape: the host reads them once a load.
+/// `flags`, `state_per_token` and whether `prefill_bytes` is set hold at every shape: the host reads them once a load.
 pub const Bill = extern struct {
     size: u32 = @sizeOf(Bill),
     kv_per_token: u64 = 0,
@@ -443,7 +476,7 @@ pub const LoadCtx = extern struct {
     /// GPU bytes a streamed bank may fill in the decode phase: the GPU ceiling less the decode phase's bill at 16K + 1K
     /// and the wired margin; 0 = the host has none (`decodeRoom`).
     stream_room_decode: u64 = 0,
-    /// The GPU ceiling both rooms were taken from (a bank calibration's key); 0 = unknown.
+    /// The GPU ceiling both rooms were taken from (a bank calibration's key, a streamed bank's budget); 0 = unknown.
     gpu_ceiling_bytes: u64 = 0,
     /// Each phase's bill growth from the rooms' cell (`stream_room_cell`) to the server's context limit: what a bank
     /// calibrated at the cell gives up for a longer context; 0 = none or unknown.
@@ -452,6 +485,15 @@ pub const LoadCtx = extern struct {
     /// The key a bank calibration must carry to apply on this server (`bank-fit.json` v3): the canonical key text
     /// (`sdk/quant/bank_fit_key.zig`), empty when the host has none.
     bank_fit_key: Str = .{},
+    /// The context the host asks this load to serve, prompt + reply (`servedContext`); 0 with `.auto` = the largest
+    /// the model serves.
+    served_context: u64 = 0,
+    served_ask: ContextAsk = .auto,
+    /// Where the load reports what it serves (`reportGrant`); null = the host reads none.
+    grant: ?*ContextGrant = null,
+    /// The kind of `stream` (`StreamKind`): the host states it from the stream it hands this load, so a load never
+    /// guesses its device from the process. Read through `streamKind`.
+    stream_kind: StreamKind = .gpu,
 
     /// The decode phase's room: `stream_room_decode`, or `stream_room` from a host that sets none or predates it.
     pub fn decodeRoom(c: *const LoadCtx) u64 {
@@ -468,12 +510,56 @@ pub const LoadCtx = extern struct {
         if (c.size < @offsetOf(LoadCtx, "stream_grow_decode") + @sizeOf(u64)) return .{ .prompt = 0, .decode = 0 };
         return .{ .prompt = c.stream_grow_prompt, .decode = c.stream_grow_decode };
     }
+    /// The host's ask (`served_context`, `served_ask`), or null from a host that predates it: the load then reads the
+    /// `ctx_size` setting as before.
+    pub fn servedContext(c: *const LoadCtx) ?struct { tokens: u64, ask: ContextAsk } {
+        if (c.size < @offsetOf(LoadCtx, "grant") + @sizeOf(?*ContextGrant)) return null;
+        return .{ .tokens = c.served_context, .ask = c.served_ask };
+    }
+    /// Reports the context this load serves (0 = no limit of its own) and one static sentence why; nothing to an
+    /// older host.
+    pub fn reportGrant(c: *const LoadCtx, granted: u64, why: []const u8) void {
+        if (c.size < @offsetOf(LoadCtx, "grant") + @sizeOf(?*ContextGrant)) return;
+        const g = c.grant orelse return;
+        if (g.size < @offsetOf(ContextGrant, "why") + @sizeOf(Str)) return;
+        g.granted = granted;
+        g.why = .of(why);
+    }
     /// `bank_fit_key`, or null from a host that sets none or predates it.
     pub fn fitKey(c: *const LoadCtx) ?[]const u8 {
         if (c.size < @offsetOf(LoadCtx, "bank_fit_key") + @sizeOf(Str)) return null;
         const k = c.bank_fit_key.slice();
         return if (k.len == 0) null else k;
     }
+    /// `stream_kind`, or null from a host that predates it: such a host does not say which device the load runs on.
+    pub fn streamKind(c: *const LoadCtx) ?StreamKind {
+        if (c.size < @offsetOf(LoadCtx, "stream_kind") + @sizeOf(StreamKind)) return null;
+        return c.stream_kind;
+    }
+};
+
+/// The device a load's stream runs on (`LoadCtx.stream_kind`). `gpu`: a GPU stream that runs Metal kernels
+/// (`streamIsGpu`); `cpu`: any other stream, where a plugin takes the paths that launch no Metal kernel.
+pub const StreamKind = enum(u8) {
+    gpu,
+    cpu,
+
+    /// The kind of a stream, from whether it runs Metal kernels (`streamIsGpu`): the one rule every host that fills
+    /// `LoadCtx.stream_kind` applies.
+    pub fn of(runs_metal: bool) StreamKind {
+        return if (runs_metal) .gpu else .cpu;
+    }
+};
+
+/// How `LoadCtx.served_context` asks: `exact` serves it or refuses the load `.too_large`; `at_most` serves it, else
+/// the largest under it; `auto` the largest the model serves up to it (0 = no bound).
+pub const ContextAsk = enum(u8) { auto, at_most, exact };
+
+/// What a load serves: `granted` prompt + reply (0 = no limit of its own), `why` one sentence the host logs.
+pub const ContextGrant = extern struct {
+    size: u32 = @sizeOf(ContextGrant),
+    granted: u64 = 0,
+    why: Str = .{},
 };
 
 /// The request the stream rooms are billed at (16K prompt + 1K reply): a bank calibration's evidence cell.
@@ -498,6 +584,27 @@ test "abi plugin: LoadCtx's decode room and ceiling read past an older host's st
     try std.testing.expectEqual(@as(u64, 0), c.gpuCeiling());
 }
 
+test "abi plugin: the served context reads absent past an older host's LoadCtx, and a grant reaches only a host that asks" {
+    const dir: PackDir = undefined;
+    const parsed: Parsed = .{};
+    var g: ContextGrant = .{};
+    var c: LoadCtx = .{ .model_dir = .{}, .dir = &dir, .parsed = &parsed, .served_context = 262_144, .served_ask = .exact, .grant = &g };
+    try std.testing.expectEqual(@as(u64, 262_144), c.servedContext().?.tokens);
+    try std.testing.expectEqual(ContextAsk.exact, c.servedContext().?.ask);
+    c.reportGrant(131_072, "bank at the 131072 rung");
+    try std.testing.expectEqual(@as(u64, 131_072), g.granted);
+    try std.testing.expectEqualStrings("bank at the 131072 rung", g.why.slice());
+    // A new plugin on an older host: its struct ends at the fit key; nothing is read or written past it.
+    g = .{};
+    c.size = @offsetOf(LoadCtx, "served_context");
+    try std.testing.expect(c.servedContext() == null);
+    c.reportGrant(65_536, "x");
+    try std.testing.expectEqual(@as(u64, 0), g.granted);
+    // An older plugin on this host leaves the grant as the host set it; the host reads it only under the cap.
+    try std.testing.expect(!(Caps{}).served_context);
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(ContextGrant));
+}
+
 test "abi plugin: a Bill's flag word is one u32 at its offset, read past an older plugin's struct as absent" {
     try testing.expectEqual(@as(usize, 4), @sizeOf(BillFlags));
     try testing.expectEqual(@as(usize, 32), @bitSizeOf(BillFlags));
@@ -511,6 +618,24 @@ test "abi plugin: a Bill's flag word is one u32 at its offset, read past an olde
 
 test "abi plugin: a decode room is named by_name or billed; every other value is the host's rule" {
     try testing.expectEqual(@as(usize, 2), @typeInfo(DecodeRoom).@"enum".field_names.len);
+}
+
+test "abi plugin: LoadCtx's stream kind is one byte at the end, read past an older host's struct as absent" {
+    const dir: PackDir = undefined;
+    const parsed: Parsed = .{};
+    try testing.expectEqual(@as(usize, 1), @sizeOf(StreamKind));
+    try testing.expectEqual(StreamKind.gpu, StreamKind.of(true));
+    try testing.expectEqual(StreamKind.cpu, StreamKind.of(false));
+    var c: LoadCtx = .{ .model_dir = .{}, .dir = &dir, .parsed = &parsed, .stream_kind = .cpu };
+    try testing.expectEqual(@as(?StreamKind, .cpu), c.streamKind());
+    // Appended: every field before it keeps its offset, so an older plugin reads the same struct.
+    try testing.expect(@offsetOf(LoadCtx, "stream_kind") >= @offsetOf(LoadCtx, "grant") + @sizeOf(?*ContextGrant));
+    // A new plugin on an older host: its struct ends at the grant; the kind is not read.
+    c.size = @offsetOf(LoadCtx, "stream_kind");
+    try testing.expect(c.streamKind() == null);
+    // A host that sets nothing says GPU, the kind the engine serves on wherever it has one.
+    const d: LoadCtx = .{ .model_dir = .{}, .dir = &dir, .parsed = &parsed };
+    try testing.expectEqual(@as(?StreamKind, .gpu), d.streamKind());
 }
 
 test "abi plugin: LoadCtx's bank fit key reads null past an older host's struct and when empty" {
@@ -605,10 +730,43 @@ pub const Forward = extern struct {
     /// arrives as `Mode.decode`. False on decode steps and verify blocks. Read it only when `size` reaches it: an older
     /// host's `Forward` ends before it.
     prefill: bool = false,
-    /// A native drafter's round (`NativeDrafter.step`, `verify`): the request's stop ids. A draft after one is never
-    /// the conversation's, and a state that kept it is one the prefix cache cannot restore. Read it only when `size`
-    /// reaches it.
+    /// A native drafter's round (`NativeDrafter.step`, `verify`): the request's stop ids. A round that commits one
+    /// leaves the state past what the request commits, which the prefix cache cannot restore: `step` verifies none,
+    /// and a block `verify` drew (`draft_probs`) ends on its stop, which the engine tests and never asks `finish` to
+    /// keep. Read it only when `size` reaches it.
     stop_ids: Span(u32) = .{},
+    /// A native drafter's round: the drafts to verify after `t1` (a copy of the context), in place of the drafter's.
+    /// Empty = the drafter drafts. Read it only when `size` reaches it.
+    draft_ids: Span(u32) = .{},
+    /// A sampled native round (`NativeDrafter.verify`): the drafter draws its drafts from its own law at this
+    /// temperature, keyed by `draft_seed`, and returns that law (`ForwardOut.draft_probs`); 0 = its argmax drafts.
+    /// Read it only when `size` reaches it.
+    draft_temperature: f32 = 0,
+    draft_seed: u64 = 0,
+    /// A request's first prompt forward: the slot (`slots`' id of an earlier request) whose sequence this one repeats for
+    /// its first `adopt_len` positions, by the engine's record. State the model keeps per slot beside its caches (a
+    /// native drafter's) may move to this slot, valid up to there. 0 = none. Read it only when `size` reaches it.
+    adopt_slot: u32 = 0,
+    adopt_len: u64 = 0,
+    /// A native drafter's round: what the round costs on this machine by the drafts it verifies, in ms and timed at
+    /// load (`[0]` = it drafted and verified none), for the drafter's choice of how many to verify. Empty = not timed:
+    /// it verifies every draft. Read it only when `size` reaches it.
+    round_ms: Span(f32) = .{},
+    /// A native drafter's `step_group`: the request's sampling filter (`top_k` 0 = disabled, `top_p` 1 = off, `min_p`
+    /// 0 = off). Read them only when `size` reaches them.
+    top_k: u32 = 0,
+    top_p: f32 = 1.0,
+    min_p: f32 = 0.0,
+    /// The request's LoRA adapter (`--lora-module` alias, hashed at launch): a plugin that loaded the launch's
+    /// adapters (`sdk/weights/lora.zig` `launchFor`) installs that adapter's refs for this forward and none of the
+    /// others'. 0 = the base model as loaded (`--lora` folded at load, or no adapter). Read it only when `size`
+    /// reaches it.
+    adapter_id: u64 = 0,
+    /// A native drafter's round (`NativeDrafter.step`, `verify`, `step_group`, `verify_group`): the host settles the
+    /// slot's caches after the round (`NativeDrafter`'s rows rule), so a verify may leave its rejected rows behind.
+    /// Read it only when `size` reaches it: a host whose `Forward` ends before it does not settle, and a model that
+    /// appends every verified row must not draft there.
+    settles_round: bool = false,
 };
 
 /// Directional ablation (Arditi et al. 2024): slot i's forward removes `strengths[i]` times the component along its
@@ -773,6 +931,9 @@ pub const ForwardOut = extern struct {
     owed: Owed = .none,
     /// `NativeDrafter.step`'s result.
     round: Round = .{},
+    /// A sampled native round's drafter law `[drafts, vocab]` f32, a row per verified draft (`Forward.draft_temperature`);
+    /// null = the drafts are point masses. Read it only when `size` reaches it.
+    draft_probs: Array = .{},
 };
 
 // ── Hooks ──
@@ -827,6 +988,10 @@ pub const AuxExport = extern struct {
 /// Every call runs on the inference thread, except `free` at process teardown, which runs on the thread tearing the
 /// model down after the inference thread has exited. A snapshot's caller owns it until `free`.
 pub const AuxHooks = extern struct {
+    /// The smallest table a host accepts: the required members. `import_plan_details` and `settings_key` are optional
+    /// tails, absent from a table that ends before them.
+    pub const min_size = @offsetOf(AuxHooks, "import_plan_details");
+
     size: u32 = @sizeOf(AuxHooks),
     reserve: *const fn (m: *anyopaque, slot: u32, tokens: u64) callconv(.c) Verdict,
     commit: *const fn (m: *anyopaque, slot: u32, len: u64) callconv(.c) Verdict,
@@ -861,6 +1026,10 @@ pub const AuxHooks = extern struct {
     /// Borrows all inputs; validates every name/shape/dtype before allocating destination state. Success returns
     /// an evaluated, independent snapshot with growth headroom; failure frees partial state and leaves out null.
     import_arrays: *const fn (m: *anyopaque, ids: Span(u32), header: Str, arrays: Span(AuxTensor), out: *Handle) callconv(.c) Verdict,
+    import_plan_details: ?*const fn (m: *anyopaque, header: Str, out: *AuxImportPlan) callconv(.c) Verdict = null,
+    /// A hash of this loaded instance's settings that change the bytes it caches, beyond the engine's own (a numerics
+    /// lever, the arm the load chose). Hosts refuse a peer's entry when it differs; null contributes nothing.
+    settings_key: ?*const fn (m: *anyopaque) callconv(.c) u64 = null,
 };
 
 pub const CacheHooks = extern struct {
@@ -906,6 +1075,12 @@ pub const HeadHooks = extern struct {
 };
 
 /// A drafter the model carries in its own forward (DSpark); stages and block are `SpecFacts`.
+/// The rows rule, on the engine's caches (`Forward.caches`), for each slot of a round: a round that starts at `p0` and
+/// commits `n` tokens (`step`, `step_group`: `out.round.n`; `finish`, `finish_group`: `1 + accepted`) reports
+/// `position == p0 + n`. Every cache layer that held `p0` rows when the round began must hold at least that many after
+/// it; the host then drops the rows past it (a verify's rejected drafts) and moves its position to it. A model may
+/// append every verified row or only the kept ones, never fewer. It rewinds only its own state (recurrent state,
+/// histories, the drafter's source row). A round that breaks the rule fails the request.
 pub const NativeDrafter = extern struct {
     size: u32 = @sizeOf(NativeDrafter),
     /// One greedy round on the model's own state: `f.tokens` is the committed token `t1` (not yet in the state, which
@@ -922,6 +1097,43 @@ pub const NativeDrafter = extern struct {
     /// Whether this load drafts: a load may leave its drafter out (a GPU it loses on), and then the model has no
     /// stages. Null = always. Read it only when `size` reaches it.
     active: ?*const fn (m: *anyopaque) callconv(.c) bool = null,
+    /// `verify` for `n` requests at once, one slot each (`fs[k]` is the one-slot `Forward` `verify` takes, `outs[k]` its
+    /// out): their blocks are read as the rows of one forward and stay open together until `finish_group`. Null = one
+    /// open verify at a time.
+    verify_group: ?*const fn (m: *anyopaque, fs: [*]const Forward, outs: [*]ForwardOut, n: u32) callconv(.c) Verdict = null,
+    /// `finish` for the group `verify_group` left open: `accepted[k]` drafts kept of the request of slot `slots[k]`, in
+    /// the order the verify took them; `outs[k].round.position` the model's position after its round.
+    finish_group: ?*const fn (m: *anyopaque, slots: [*]const u32, accepted: [*]const u32, outs: [*]ForwardOut, n: u32) callconv(.c) Verdict = null,
+    /// The most slots whose rounds verify as one forward to the benefit of each on this GPU (where more slots decode, they
+    /// decode plain in the batched group). Null = no limit past the plugin's own.
+    group_width: ?*const fn (m: *anyopaque) callconv(.c) u32 = null,
+    /// One complete round (draft, verify, accept and commit) for `n` requests at once, greedy or sampled (each lane
+    /// reads its own sampling params and seed from `fs[k]`), writing each lane's committed block into `outs[k].round`.
+    /// Null = use `step` / `verify_group` + `finish_group`. Read only when `size` reaches it.
+    step_group: ?*const fn (m: *anyopaque, fs: [*]const Forward, outs: [*]ForwardOut, n: u32) callconv(.c) Verdict = null,
+    /// The model drafts every round: the engine gives it no round policy. Each round runs the drafter's block (cut to
+    /// the token budget), with no plain ticks and no ladder (`Forward.round_ms` is empty). The load's timing request
+    /// times no rounds for it, so the model's ladder stays unmeasured. Its requests never
+    /// join a group round of several slots (`verify_group`, or `step_group` with `n` above 1): each runs its own round
+    /// every tick. False = the rounds the load's ladder prices. Read it only when `size` reaches it.
+    every_round: bool = false,
+    /// The typical acceptance (`--mtp-typical`'s rule, LOSSY) a sampled round takes when the request, its model's settings
+    /// and the launch set none: writes the pair (`delta`, `eps`) and answers true; false = the exact rule. A plugin answers
+    /// true only under a lossy setting of its own. Null = exact. Read it only when `size` reaches it.
+    default_typical: ?*const fn (m: *anyopaque, delta: *f32, eps: *f32) callconv(.c) bool = null,
+};
+
+/// A model that sizes and cuts its own prompt passes (`ModelTable.passes`) in place of the engine's chunk ladder and its
+/// cap. The engine then bills every pass with the model's `Bill.prefill_bytes`, which such a model must set.
+pub const PassHooks = extern struct {
+    size: u32 = @sizeOf(PassHooks),
+    /// At load: the widest prompt pass whose working set (`Bill.prefill_bytes` at that width) fits `budget` bytes, the
+    /// share the engine sizes a chunk against, for a context of `context` tokens. `explicit` is the launch's
+    /// `--prefill-chunk` (0 = none), `ladder` the chunk the engine's ladder pinned. 0 = no passes of its own on this load:
+    /// the ladder's chunk stands.
+    widest: *const fn (p: *const Parsed, budget: u64, context: u64, explicit: u32, ladder: u32) callconv(.c) u32,
+    /// The chunk a prompt of `rows` rows runs at under the pinned pass `widest`; 0 = the engine's chunk.
+    chunk: *const fn (p: *const Parsed, rows: u64, widest: u32) callconv(.c) u32,
 };
 
 /// A trunk tensor a drafter reads beside the trunk's forward.
@@ -956,6 +1168,9 @@ pub const MediaInput = extern struct {
     fps: f32 = 0,
     samples: Span(f32) = .{},
     sample_rate: u32 = 0,
+    /// An image with transparency as decoded, RGBA8 with straight alpha (`rgb` is it composited onto white); empty for
+    /// an opaque image. A processor that composites onto its own background reads it (check `size` first).
+    rgba: Span(u8) = .{},
 };
 
 /// One prepared media item: its pixels (or samples) as a new reference the host owns, and its row plan.
@@ -1043,7 +1258,7 @@ pub const EmbedHooks = extern struct {
 
 pub const DistHooks = extern struct {
     size: u32 = @sizeOf(DistHooks),
-    /// Splits the model across `hosts` machines: one span per host into `out`; returns the count.
+    /// Optional plugin-side split advisory into `out`; the host currently partitions by free memory (`chooseSplits`).
     plan: *const fn (p: *const Parsed, hosts: u32, out: [*]LayerSpan, cap: u32) callconv(.c) u32,
     /// This machine's part of a forward.
     serve: *const fn (m: *anyopaque, f: *const Forward, out: *ForwardOut) callconv(.c) Verdict,
@@ -1101,6 +1316,16 @@ pub const ModelTable = extern struct {
     /// the next call on `m`; the counters reset.
     meters: ?*const fn (m: *anyopaque, slot: u32, out: *Str) callconv(.c) void = null,
     speech: ?*const SpeechHooks = null,
+    /// The model sizes and cuts its own prompt passes; null = the engine's chunk ladder. Read it only when `size` reaches
+    /// it (`passHooks`).
+    passes: ?*const PassHooks = null,
+
+    /// `passes`, or null from a plugin whose table ends before it.
+    pub fn passHooks(t: *const ModelTable) ?*const PassHooks {
+        if (t.size < @offsetOf(ModelTable, "passes") + @sizeOf(?*const PassHooks)) return null;
+        const h = t.passes orelse return null;
+        return if (h.size >= @sizeOf(PassHooks)) h else null;
+    }
 };
 
 /// The modes a model serves: prefill, decode and verify always; the rest as its caps declare. An encoder (`embed`)
@@ -1140,13 +1365,22 @@ test "abi plugin: a Parsed of an older size ends before engine_config, which it 
     try testing.expect(!p.wantsEngineConfig());
 }
 
+test "abi plugin: a Parsed of an older size ends before scaling, which it reads empty" {
+    var p: Parsed = .{ .scaling = .{ .overrides = .of("{\"a\":1}"), .window = 1_048_576 } };
+    try testing.expectEqual(@as(u32, 1_048_576), p.scalingOf().window);
+    try testing.expectEqual(@as(usize, 7), p.scalingOf().overrides.len);
+    p.size = @offsetOf(Parsed, "scaling"); // what a plugin built before the field writes
+    try testing.expectEqual(@as(u32, 0), p.scalingOf().window);
+    try testing.expectEqual(@as(usize, 0), p.scalingOf().overrides.len);
+}
+
 test "abi plugin: every struct opens with its size, set by default" {
-    inline for (.{ Ablation, LayerSpan, Quant, GenDefaults, Shell, NoThink, SamplingDefaults, ChatFacts, MarkerAlias, TokenizerFacts, SsmState, CacheFacts, SpecPolicy, SpecFacts, PlaceholderIds, EmbedFacts, WeightFacts, MropeFacts, Parsed, Shape, Bill, ForwardOut, KvView, LayerCache, CacheHooks, SpecHooks, EmbedHooks, WeightHooks, MediaItem, MediaInput, SpeechFacts, SpeechSampling }) |T| {
+    inline for (.{ Ablation, LayerSpan, Quant, GenDefaults, Shell, NoThink, SamplingDefaults, ChatFacts, MarkerAlias, TokenizerFacts, SsmState, CacheFacts, SpecPolicy, SpecFacts, PlaceholderIds, EmbedFacts, WeightFacts, MropeFacts, ScalingFacts, Parsed, Shape, Bill, ForwardOut, KvView, LayerCache, CacheHooks, SpecHooks, EmbedHooks, WeightHooks, MediaItem, MediaInput, SpeechFacts, SpeechSampling, ContextGrant }) |T| {
         try testing.expectEqual(@as(usize, 0), @offsetOf(T, "size"));
         const v: T = .{};
         try testing.expectEqual(@as(u32, @sizeOf(T)), v.size);
     }
-    inline for (.{ LoadCtx, Forward, Offload, CacheOps, AuxHooks, HeadHooks, NativeDrafter, MediaHooks, DistHooks, ModelTable, SpeechHooks }) |T|
+    inline for (.{ LoadCtx, Forward, Offload, CacheOps, AuxHooks, HeadHooks, NativeDrafter, MediaHooks, DistHooks, ModelTable, SpeechHooks, PassHooks }) |T|
         try testing.expectEqual(@as(usize, 0), @offsetOf(T, "size"));
 }
 
@@ -1158,13 +1392,39 @@ test "auxiliary tensor structures start with their size" {
     }
 }
 
-test "abi plugin: auxiliary callbacks are required function pointers" {
+test "abi plugin: auxiliary callbacks are function pointers, only the trailing extras optional" {
     const info = @typeInfo(AuxHooks).@"struct";
     inline for (info.field_names, info.field_types, info.field_attrs) |name, T, attrs| {
         if (comptime std.mem.eql(u8, name, "size")) continue;
-        try testing.expect(@typeInfo(T) == .pointer);
-        try testing.expect(attrs.defaultValue(T) == null);
+        if (@typeInfo(T) == .optional) {
+            try testing.expect(@typeInfo(@typeInfo(T).optional.child) == .pointer);
+            try testing.expect(attrs.defaultValue(T).? == null);
+        } else {
+            try testing.expect(@typeInfo(T) == .pointer);
+            try testing.expect(attrs.defaultValue(T) == null);
+        }
     }
+}
+
+test "abi plugin: a table that ends before passes, or leaves it null, plans no passes" {
+    const H = struct {
+        fn widest(_: *const Parsed, _: u64, _: u64, _: u32, _: u32) callconv(.c) u32 {
+            return 40_960;
+        }
+        fn chunk(_: *const Parsed, rows: u64, _: u32) callconv(.c) u32 {
+            return @intCast(rows);
+        }
+    };
+    const hooks: PassHooks = .{ .widest = &H.widest, .chunk = &H.chunk };
+    var t: ModelTable = undefined;
+    t.size = @sizeOf(ModelTable);
+    t.passes = &hooks;
+    try testing.expect(t.passHooks() == &hooks);
+    t.size = @offsetOf(ModelTable, "passes");
+    try testing.expect(t.passHooks() == null);
+    t.size = @sizeOf(ModelTable);
+    t.passes = null;
+    try testing.expect(t.passHooks() == null);
 }
 
 test "abi plugin: unset generation defaults read as unset" {

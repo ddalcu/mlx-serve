@@ -12,6 +12,7 @@ const abi = @import("../../abi/plugin.zig");
 const band = @import("../../sdk/bases/blocks/sliding.zig");
 const head_block = @import("../../sdk/bases/blocks/head.zig");
 const sdpaSinks = @import("../../sdk/bases/blocks/decoder_attention.zig").sdpaSinks;
+const kvq = @import("../../sdk/blocks/attention/kv_quant_attn.zig");
 const linear = @import("../../sdk/bases/blocks/linear.zig");
 pub const Linear = linear.Linear;
 const Bank = @import("../../sdk/bases/blocks/moe.zig").Bank;
@@ -20,6 +21,7 @@ const device = @import("../../mlx/device.zig");
 const QuantMode = @import("../../sdk/quant/params.zig").QuantMode;
 const rel = @import("../inkling/attention.zig");
 const Config = @import("config.zig").Config;
+const lora_stack = @import("../../sdk/weights/lora.zig");
 
 const Graph = ops.Graph;
 const Array = ops.Array;
@@ -63,8 +65,10 @@ pub const Layer = struct {
     /// `[heads, head_dim]` and `[heads, d_rel]`.
     q_scale: Array,
     rel_scale: Array,
-    /// `[d_rel, extent]`, and the same f32 with its columns reversed (the one-row step's bias, newest key last).
+    /// `[d_rel, extent]`, its contiguous `[extent, d_rel]` transpose for on-the-fly NAX bias, and the f32 column-reversed
+    /// copy (the one-row step's bias, newest key last).
     rel_proj: Array,
+    rel_proj_t: Array = .{},
     rel_proj_rev: Array,
     k_conv: Conv,
     v_conv: Conv,
@@ -74,9 +78,10 @@ pub const Layer = struct {
     /// `[experts, hidden]` and `[experts]`, f32.
     router: Array,
     router_bias: Array,
-    /// q | gate | r | sink, and a sliding layer's k | v, as one projection each (the parts are its row views).
+    /// q | gate | r | sink, a sliding layer's k | v, and their combined k | v | q | gate | r | sink on pass 0.
     join_q: linear.Joined = .{},
     join_kv: linear.Joined = .{},
+    join_qkv: Joined6 = .{},
     /// Rows alternate gate, up.
     gate_up: Bank,
     down: Bank,
@@ -86,6 +91,39 @@ pub const Layer = struct {
     /// Set on a looped layer, with its q, k, v and mlp message queries `[hidden, 4]`, held as a depth query.
     gates: ?Gates = null,
     message_query: Array = .{},
+    /// The launch's runtime adapters' refs on this visit's projections (`--lora-module`), by position.
+    lora: VisitLora = .{},
+};
+
+/// Six projections reading one input joined along their output rows (k | v | q | gate | r | sink on a sliding layer).
+pub const Joined6 = struct {
+    lin: Linear = .{},
+    widths: [6]c_int = @splat(0),
+
+    pub fn built(j: *const Joined6) bool {
+        return j.lin.w.ctx != null;
+    }
+
+    pub fn part(j: *const Joined6, g: *Graph, y: Array, i: usize) !Array {
+        var start: c_int = 0;
+        for (j.widths[0..i]) |w| start += w;
+        return g.sliceAxis(y, 2, start, start + j.widths[i]);
+    }
+};
+
+/// Pre-evaluated GPU constants shared across visits to avoid per-visit host-to-GPU copies.
+pub const Consts = struct {
+    eps: Array = .{},
+    caps: Array = .{},
+    route_scale: Array = .{},
+    conv_scale: Array = .{},
+    mid_pr: Array = .{},
+    prep_pr_static: Array = .{},
+    prep_pr_dyn: Array = .{},
+    attn_scale: Array = .{},
+    rel_params: Array = .{},
+    zero_i32: Array = .{},
+    zero_tmeta: Array = .{},
 };
 
 pub const Body = struct {
@@ -95,9 +133,141 @@ pub const Body = struct {
     /// Ones `[hidden]` and `[head_dim]` f32: the unweighted norms' weight.
     ones: Array,
     ones_head: Array,
+    consts: Consts = .{},
+    /// The request's runtime adapter, its 1-BASED position in the plugin's `LoraSet.runtime`
+    /// (`Forward.adapter_id` resolved once per forward, before any visit runs); 0 = no adapter, and
+    /// position 0 of every ref table is never installed, so 0 applies nothing.
+    lora_idx: u8 = 0,
 };
 
 pub const projectRows = head_block.project;
+
+// ── runtime (unfused) LoRA adapters ──
+
+/// The launch's loaded adapters, owned by the plugin's `Loaded`. A single `--lora` on a dense BF16 pack
+/// is folded into the attention weights at load and never reaches `Runtime`; `Runtime` serves the
+/// multi-alias (`--lora-module`) mode and any quantized or non-attention target. Owns the arrays its
+/// adapter `File`s carry: outlive every forward until the model unloads.
+pub const LoraSet = struct {
+    /// The fold at load (`--lora`), kept for the identity metadata.
+    folded: ?lora_stack.LoadedAdapter = null,
+    /// Per-alias adapters in launch order (`--lora-module`), each with its hashed request id.
+    runtime: []Runtime = &.{},
+    allocator: std.mem.Allocator = undefined,
+
+    pub const Runtime = struct {
+        id: u64,
+        adapter: lora_stack.LoadedAdapter,
+    };
+
+    pub const empty: LoraSet = .{ .allocator = undefined };
+
+    pub fn any(s: *const LoraSet) bool {
+        return s.folded != null or s.runtime.len > 0;
+    }
+
+    pub fn deinit(s: *LoraSet) void {
+        if (s.folded) |*f| {
+            s.allocator.free(f.name);
+            f.file.deinit();
+        }
+        for (s.runtime) |*r| {
+            s.allocator.free(r.adapter.name);
+            r.adapter.file.deinit();
+        }
+        if (s.runtime.len > 0) s.allocator.free(s.runtime);
+        s.* = empty;
+    }
+};
+
+/// Which projection slot a canonical LoRA target maps onto (`sdk/weights/lora.zig`'s inkling2 table
+/// emits exactly these names). `o` is its own visit; the rest share the layer's input and may be joined.
+pub const SlotId = enum(u3) { q, gate, r, sink, k, v, o };
+
+const slot_names = [_][]const u8{ "q", "gate", "r", "sink", "k", "v", "o" };
+
+/// The adapter's canonical entry for one slot of `layer`, as a runtime ref; null = the adapter misses it.
+pub fn slotRef(adapter: *const lora_stack.LoadedAdapter, layer: u32, slot: SlotId) ?lora_stack.Ref {
+    var name_buf: [64]u8 = undefined;
+    const canon = std.fmt.bufPrint(&name_buf, "layers.{d}.attn.{s}", .{ layer, slot_names[@backingInt(slot)] }) catch return null;
+    const e = adapter.file.find(canon) orelse return null;
+    return .{ .at = e.at, .bt = e.bt, .scale = e.scale };
+}
+
+/// Installs every ref `adapter` carries for `layer`'s visit at the adapter's 1-based launch position
+/// (`Body.lora_idx` 0 = no adapter): one call per layer and alias at load, after the pack's
+/// projections have loaded.
+pub fn installRefs(v: *VisitLora, adapter: *const lora_stack.LoadedAdapter, layer: u32, pos: usize) void {
+    inline for (@typeInfo(SlotId).@"enum".field_names, 0..) |_, i| {
+        const slot: SlotId = @fromBackingInt(@intCast(i));
+        if (slotRef(adapter, layer, slot)) |r| v.set(slot, pos + 1, r);
+    }
+}
+
+/// A visit's runtime LoRA refs, `[slot][1-based adapter position]` (`Body.lora_idx` names the request's
+/// adapter; slots are the canonical targets q, gate, r, sink, k, v, o). Each delta is applied AFTER its
+/// base projection — joined or not, the columns are disjoint so the slot's slice of the joined output
+/// gets exactly its own delta and the base GEMM stays fused. Position 0 is never set, so a request
+/// without an adapter applies none.
+pub const VisitLora = struct {
+    // [slot][1-based position]: index 0 stays `no_ref` so `lora_idx` 0 (no adapter) applies nothing.
+    slots: [7][lora_stack.MAX_LORAS + 1]lora_stack.Ref = @splat(@splat(lora_stack.no_ref)),
+
+    pub fn set(v: *VisitLora, slot: SlotId, pos: usize, r: ?lora_stack.Ref) void {
+        if (pos > lora_stack.MAX_LORAS) return;
+        v.slots[@backingInt(slot)][pos] = r orelse lora_stack.no_ref;
+    }
+
+    /// `y + scale·(x@at)@bt` for the active adapter's ref on `slot`; none leaves `y` as it is.
+    pub fn apply(g: *Graph, v: *const VisitLora, idx: usize, slot: SlotId, x: Array, y: Array) !Array {
+        if (idx == 0 or idx > lora_stack.MAX_LORAS) return y;
+        const r = v.slots[@backingInt(slot)][idx];
+        if (r.at.ctx == null) return y;
+        const d = try g.matmul(try g.matmul(x, r.at), r.bt);
+        return g.add(y, try g.mulScalar(d, r.scale));
+    }
+
+    /// Whether the active adapter targets `slot` (a kernel path unjoins to serve it through ops).
+    pub fn has(v: *const VisitLora, idx: usize, slot: SlotId) bool {
+        if (idx == 0 or idx > lora_stack.MAX_LORAS) return false;
+        return v.slots[@backingInt(slot)][idx].at.ctx != null;
+    }
+};
+
+/// The visit's projections with the active adapter's deltas applied per slot, after the (possibly
+/// joined) base projection. `idx` is the request's 1-based adapter; 0 = no adapter.
+pub fn projections(g: *Graph, L: *const Layer, w: *const Body, qkv: [3]Array) !Projections {
+    const idx = w.lora_idx;
+    var proj: [6]Array = undefined;
+    if (L.join_qkv.built() and qkv[1].ctx == qkv[0].ctx and qkv[2].ctx == qkv[0].ctx) {
+        const y = try projectRows(g, &L.join_qkv.lin, qkv[0]);
+        proj[4] = try L.join_qkv.part(g, y, 0);
+        proj[5] = try L.join_qkv.part(g, y, 1);
+        for (proj[0..4], 0..) |*x, i| x.* = try L.join_qkv.part(g, y, 2 + i);
+    } else {
+        if (L.join_q.built()) {
+            const y = try projectRows(g, &L.join_q.lin, qkv[0]);
+            for (proj[0..4], 0..) |*x, i| x.* = try L.join_q.part(g, y, i);
+        } else for (proj[0..4], [_]*const Linear{ &L.q, &L.gate, &L.r, &L.sink }) |*x, l| {
+            x.* = try projectRows(g, l, qkv[0]);
+        }
+        if (L.join_kv.built() and qkv[1].ctx == qkv[0].ctx and qkv[2].ctx == qkv[0].ctx) {
+            const y = try projectRows(g, &L.join_kv.lin, qkv[0]);
+            for (proj[4..6], 0..) |*x, i| x.* = try L.join_kv.part(g, y, i);
+        } else {
+            proj[4] = try projectRows(g, &L.k, qkv[1]);
+            proj[5] = try projectRows(g, &L.v, qkv[2]);
+        }
+    }
+    if (idx <= lora_stack.MAX_LORAS and idx > 0) {
+        for (proj[0..4], [_]SlotId{ .q, .gate, .r, .sink }) |*x, slot|
+            x.* = try VisitLora.apply(g, &L.lora, idx, slot, qkv[0], x.*);
+        proj[4] = try VisitLora.apply(g, &L.lora, idx, .k, qkv[1], proj[4]);
+        proj[5] = try VisitLora.apply(g, &L.lora, idx, .v, qkv[2], proj[5]);
+    }
+    const dyn: ?[2]Array = if (L.k_conv == .dynamic) .{ try projectRows(g, &L.k_conv.dynamic.proj, qkv[1]), try projectRows(g, &L.v_conv.dynamic.proj, qkv[2]) } else null;
+    return .{ .proj = proj, .dyn = dyn };
+}
 
 fn plainNorm(g: *Graph, x: Array, ones: Array) !Array {
     return g.rmsNorm(x, ones, plain_eps);
@@ -259,32 +429,11 @@ pub fn project(g: *Graph, L: *const Layer, w: *const Body, h: Array, blocks: ?Ar
         x.* = try g.astype(try g.rmsNorm(x.*, nw, cfg.rms_norm_eps), dt);
     }
 
-    const ps = try projections(g, L, qkv);
+    const ps = try projections(g, L, w, qkv);
     return .{ .proj = ps.proj, .dyn = ps.dyn, .stream = stream, .normed = normed };
 }
 
 pub const Projections = struct { proj: [6]Array, dyn: ?[2]Array };
-
-/// q, gate, r, sink, k, v off the normed q, k and v inputs, joined where the pack's layout allows it and the inputs
-/// are one array; then a global layer's projected k and v conv taps.
-pub fn projections(g: *Graph, L: *const Layer, qkv: [3]Array) !Projections {
-    var proj: [6]Array = undefined;
-    if (L.join_q.built()) {
-        const y = try projectRows(g, &L.join_q.lin, qkv[0]);
-        for (proj[0..4], 0..) |*x, i| x.* = try L.join_q.part(g, y, i);
-    } else for (proj[0..4], [_]*const Linear{ &L.q, &L.gate, &L.r, &L.sink }) |*x, l| {
-        x.* = try projectRows(g, l, qkv[0]);
-    }
-    if (L.join_kv.built() and qkv[1].ctx == qkv[0].ctx and qkv[2].ctx == qkv[0].ctx) {
-        const y = try projectRows(g, &L.join_kv.lin, qkv[0]);
-        for (proj[4..6], 0..) |*x, i| x.* = try L.join_kv.part(g, y, i);
-    } else {
-        proj[4] = try projectRows(g, &L.k, qkv[1]);
-        proj[5] = try projectRows(g, &L.v, qkv[2]);
-    }
-    const dyn: ?[2]Array = if (L.k_conv == .dynamic) .{ try projectRows(g, &L.k_conv.dynamic.proj, qkv[1]), try projectRows(g, &L.v_conv.dynamic.proj, qkv[2]) } else null;
-    return .{ .proj = proj, .dyn = dyn };
-}
 
 /// The projections to what the attention reads: the k and v convs behind the visit's conv state `st` (null = the
 /// sequence's start), the clips, the value norm and the gate's sigmoid. Pure: no cache call.
@@ -329,6 +478,17 @@ pub fn appendKv(c: *const Ctx, cache: abi.Handle, global: bool, cfg: *const Conf
     return kv.appendSliding(c, cache, k, v, keep, cfg.sliding_window, cfg.ring);
 }
 
+/// One row's read `[1, H, 1, hd]` of a cache the engine keeps quantized, off its packed words under `bias` `[1, H, 1, keys]`
+/// and `sinks` `[H]`: the dense keys and values (a dequantize of every key each token) never exist. Null where the packed
+/// kernel does not serve the view (dense storage, a request that reads dense, under `KV_ATTN_FUSED_MIN_TK` keys).
+pub fn packedRead(g: *Graph, view: abi.KvView, q: Array, bias: Array, sinks: Array, scale: f32) !?Array {
+    var dv = kv.dense(view);
+    if (!view.packed_reads or !kvq.kvAttnFusedEligible(&dv, 1)) return null;
+    const out = try kvq.qkvAttnDecodeBiased(g.s, q, &dv, scale, bias, sinks) orelse return null;
+    kvq.logKvAttnFusedEngaged(&dv, q, 1);
+    return try g.adopt(out);
+}
+
 /// The attention read: appends the visit's k and v, then attends under the relative bias, the sink and the output
 /// gate. Returns the gated rows `[1, S, H * hd]` in the stream's dtype.
 pub fn attend(c: *Ctx, L: *const Layer, w: *const Body, p: *const Pre) !Array {
@@ -364,7 +524,8 @@ pub fn attend(c: *Ctx, L: *const Layer, w: *const Body, p: *const Pre) !Array {
             bias = try g.mulScalar(bias, tau);
         }
         const mask = try g.astype(try g.reshape(bias, &.{ 1, heads, 1, kv_len }), dt);
-        attn = try sdpaSinks(g, q, dv.k, dv.v, scale, "array", mask, try g.reshape(p.sinks, &.{heads}), false);
+        const sinks = try g.reshape(p.sinks, &.{heads});
+        attn = (try packedRead(g, view, q, mask, sinks, scale)) orelse try sdpaSinks(g, q, dv.k, dv.v, scale, "array", mask, sinks, false);
     } else attn = try wideRead(g, L, cfg, p, dv.k, dv.v, offset);
     const flat = try g.astype(try g.reshape(attn, &.{ 1, s, heads * hd }), .float32);
     return g.astype(try g.mul(flat, p.gate), dt);
@@ -403,8 +564,12 @@ pub fn wideRead(g: *Graph, L: *const Layer, cfg: *const Config, p: *const Pre, k
 pub fn gather(g: *Graph, x: Array, bank: *const Bank, sel: Array, sorted: bool) !Array {
     const dt = ops.dtype(x);
     const rows = gatherRowsDtype(dt, bank.qp.mode, mlx.streamIsGpu(g.s), device.deviceGeneration().gen);
+    // The loader narrows affine scales and biases to bf16 (`narrowsLoadedF16`): fp16 rows beside them promote the
+    // gather to f32 inside MLX (`affine_gather_qmm_rhs_float`), slower than the bf16 rows the cast was meant to avoid.
+    const sc = if (rows != dt and bank.s.ctx != null and ops.dtype(bank.s) != rows) try g.astype(bank.s, rows) else bank.s;
+    const bi = if (rows != dt and bank.b.ctx != null and ops.dtype(bank.b) != rows) try g.astype(bank.b, rows) else bank.b;
     var y = mlx.mlx_array_new();
-    gatherExpertMm(&y, if (rows == dt) x else try g.astype(x, rows), bank.w, bank.s, bank.b, .{ .ctx = null }, sel, bank.qp.bits, bank.qp.group_size, bank.qp.mode, sorted, g.s) catch |e| {
+    gatherExpertMm(&y, if (rows == dt) x else try g.astype(x, rows), bank.w, sc, bi, .{ .ctx = null }, sel, bank.qp.bits, bank.qp.group_size, bank.qp.mode, sorted, g.s) catch |e| {
         _ = mlx.mlx_array_free(y);
         return e;
     };
@@ -495,6 +660,13 @@ fn expertSum(g: *Graph, L: *const Layer, cfg: *const Config, x: Array, r: Route)
 /// residual the MLP's output joins, the block stack when the layer opened a block, and the attention conv's window.
 pub const Mid = struct { x: Array, idx: Array, weights: Array, residual: Array, blocks: ?Array, attn_state: Array };
 
+/// The output projection with the visit's runtime o ref applied (`mid` reads the GATED attention rows,
+/// so the delta rides the same input the adapter was trained on).
+pub fn oProj(g: *Graph, L: *const Layer, w: *const Body, attn: Array) !Array {
+    const y = try projectRows(g, &L.o, attn);
+    return VisitLora.apply(g, &L.lora, w.lora_idx, .o, attn, y);
+}
+
 /// The gated attention rows to the MLP's input: the output projection and its conv, the block boundary or the
 /// residual, depth attention, the loop's message gate, the norm and the router. Pure: no cache call.
 pub fn mid(g: *Graph, L: *const Layer, w: *const Body, attn: Array, stream: Array, normed: Array, blocks: ?Array, st: ?Array, messages: ?Array) !Mid {
@@ -502,7 +674,7 @@ pub fn mid(g: *Graph, L: *const Layer, w: *const Body, attn: Array, stream: Arra
     const dt = ops.dtype(attn);
     const kv_dim: c_int = @intCast(cfg.kvDim());
     const hidden: c_int = @intCast(cfg.hidden_size);
-    const ac = try shortConv(g, try projectRows(g, &L.o, attn), L.attn_conv, try stateColumns(g, st, 2 * kv_dim, hidden));
+    const ac = try shortConv(g, try oProj(g, L, w, attn), L.attn_conv, try stateColumns(g, st, 2 * kv_dim, hidden));
 
     var residual = try g.astype(ac.out, .float32);
     var stack = blocks;
@@ -557,7 +729,7 @@ pub const Head = struct {
     pub fn forward(w: *const Weights, c: *Ctx, x: Array) !Array {
         const g = c.g;
         // Trimmed before the cap: the cap's result is then a dense array, not a strided view of the padded rows.
-        const logits = try g.astype(try g.sliceAxis(try head_block.project(g, &w.lin, x), 2, 0, w.vocab), .float32);
+        const logits = try g.astype(try g.sliceAxis(try projectRows(g, &w.lin, x), 2, 0, w.vocab), .float32);
         return g.mulScalar(try g.tanh(try g.mulScalar(logits, 1.0 / w.softcap)), w.softcap);
     }
 };

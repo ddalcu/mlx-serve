@@ -1142,6 +1142,28 @@ test "ByteFallback decoder: <0xNN> runs decode as bytes, invalid runs as U+FFFD 
     try testing.expectEqual(@as(?u8, null), byteTokenValue("\xe2\x96\x81a"));
 }
 
+// Bar: a `<0xNN>` byte token and an added token have no spelling, so `respell` never swaps one for plain text.
+test "tokenSpelling: plain text spells itself; a byte token and an added token spell nothing" {
+    const allocator = testing.allocator;
+    var vocab = std.StringHashMap(u32).init(allocator);
+    defer vocab.deinit();
+    var merge_ranks = std.HashMap(Tokenizer.MergePair, u32, Tokenizer.MergePairContext, std.hash_map.default_max_load_percentage).init(allocator);
+    defer merge_ranks.deinit();
+    var id_to_token = std.AutoHashMap(u32, []const u8).init(allocator);
+    defer id_to_token.deinit();
+    try id_to_token.put(1, "<0x");
+    try id_to_token.put(10, "<0x41>");
+    try id_to_token.put(30, "<|end|>");
+    var special_tokens = std.StringHashMap(u32).init(allocator);
+    defer special_tokens.deinit();
+    try special_tokens.put("<|end|>", 30);
+    var tok = makeBpeTestTokenizer(allocator, &vocab, &merge_ranks, &id_to_token, &special_tokens);
+    defer tok.unicode_to_byte.deinit();
+    try testing.expectEqualStrings("<0x", tok.tokenSpelling(1).?);
+    try testing.expectEqual(@as(?[]const u8, null), tok.tokenSpelling(10));
+    try testing.expectEqual(@as(?[]const u8, null), tok.tokenSpelling(30));
+}
+
 test "decoderHasByteFallback: Sequence containing ByteFallback, bare ByteFallback, others" {
     const allocator = testing.allocator;
     const seq = try std.json.parseFromSlice(std.json.Value, allocator,
@@ -1302,7 +1324,7 @@ test "reservedOutputIds: an OUTPUT-ONLY special is legit output the template can
     // A harmony template: mentions <|channel|>, never <|constrain|>.
     const template = "<|start|>assistant<|channel|>final<|message|>{{ content }}";
     const eos = [_]u32{200002};
-    const ids = try reservedOutputIds(alloc, &flagged, template, &eos);
+    const ids = try reservedOutputIds(alloc, &flagged, template, &eos, &.{});
     defer alloc.free(ids);
     // Only the genuinely-reserved slot is suppressed.
     try testing.expectEqual(@as(usize, 1), ids.len);
@@ -1318,7 +1340,7 @@ test "reservedOutputIds: Nemotron Transcribe's speaker, event and style tags are
         .{ .id = 14, .content = "<SPECIAL_14>" },
     };
     const eos = [_]u32{2};
-    const ids = try reservedOutputIds(alloc, &flagged, "<|im_start|>{{ content }}", &eos);
+    const ids = try reservedOutputIds(alloc, &flagged, "<|im_start|>{{ content }}", &eos, &.{});
     defer alloc.free(ids);
     try testing.expectEqual(@as(usize, 1), ids.len);
     try testing.expectEqual(@as(u32, 14), ids[0]);
@@ -1346,7 +1368,7 @@ test "reservedOutputIds: specials minus template markers minus eos" {
         "<role>ASSISTANT</role>\n<think></think>{% if tools %}<tool_call>{% endif %}";
     const eos = [_]u32{30};
 
-    const ids = try reservedOutputIds(alloc, &flagged, template, &eos);
+    const ids = try reservedOutputIds(alloc, &flagged, template, &eos, &.{});
     defer alloc.free(ids);
     // Only the FIM markers survive: think/tool/role markers appear in the
     // template, <|endoftext|> is EOS.
@@ -1355,7 +1377,7 @@ test "reservedOutputIds: specials minus template markers minus eos" {
     // No template at all => suppression disabled entirely (fallback-formatted
     // models keep pre-change behavior; ChatML markers are not in any template
     // source we could consult).
-    const none = try reservedOutputIds(alloc, &flagged, "", &eos);
+    const none = try reservedOutputIds(alloc, &flagged, "", &eos, &.{});
     defer alloc.free(none);
     try testing.expectEqual(@as(usize, 0), none.len);
 }
@@ -1366,9 +1388,24 @@ test "reservedOutputIds: every flagged special exempt yields empty set" {
         .{ .id = 5, .content = "<eos>" },
         .{ .id = 6, .content = "<think>" },
     };
-    const ids = try reservedOutputIds(alloc, &flagged, "x<think>y", &[_]u32{5});
+    const ids = try reservedOutputIds(alloc, &flagged, "x<think>y", &[_]u32{5}, &.{});
     defer alloc.free(ids);
     try testing.expectEqual(@as(usize, 0), ids.len);
+}
+
+test "reservedOutputIds: a media placeholder the template renders is never output" {
+    // Bar: every declared placeholder id (0 = none) is masked, flagged or not, though the template spells it; an unused
+    // slot leaves a flagged special at id 0 to the usual rule.
+    const alloc = testing.allocator;
+    const flagged = [_]FlaggedSpecial{
+        .{ .id = 54, .content = "<|unused_200054|>" },
+        .{ .id = 7, .content = "<|content_image|>" },
+        .{ .id = 0, .content = "<unk>" },
+    };
+    const template = "{{ '<|content_image|><|unused_200054|><|end_message|>' }}";
+    const ids = try reservedOutputIds(alloc, &flagged, template, &[_]u32{2}, &.{ 54, 60, 0 });
+    defer alloc.free(ids);
+    try testing.expectEqualSlices(u32, &.{ 54, 60, 0 }, ids);
 }
 
 test "K2-Horizon markers decode to the canonical think / GLM tool-tag spellings" {
@@ -1438,6 +1475,41 @@ test "tiktoken rank file encodes through the merges it implies" {
     try testing.expectError(error.BadTiktoken, tiktokenToTokenizerJson(a, "YQ== 1\n"));
 }
 
+test "loadTokenizerAny: a tiktoken-only pack (oMLX's Qwen4) reads its specials, split regex and whole-word vocab" {
+    const io = testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Bar: "abc" (no merge reaches it) comes out whole, and Qwen's regex keeps "12" as "1" "2".
+    try tmp.dir.writeFile(io, .{ .sub_path = "tiktoken.model", .data = "YQ== 0\nYg== 1\nYw== 2\nYWJj 3\nIA== 4\nMQ== 5\nMg== 6\nMTI= 7\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data =
+        \\{"pretokenize_regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+        \\ "added_tokens_decoder": {"8": {"content": "<|im_end|>", "special": true}, "9": {"content": "<think>", "special": false}}}
+    });
+    var pbuf: [512]u8 = undefined;
+    const plen = try tmp.dir.realPath(io, &pbuf);
+    var tok = try @import("load.zig").loadTokenizerAny(io, testing.allocator, pbuf[0..plen]);
+    defer tok.deinit();
+    const ids = try tok.encode(testing.allocator, "<think>abc 12<|im_end|>");
+    defer testing.allocator.free(ids);
+    try testing.expectEqualSlices(u32, &.{ 9, 3, 4, 5, 6, 8 }, ids);
+    const text = try tok.decode(testing.allocator, &.{ 9, 3, 4, 7 }, false);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("<think>abc 12", text);
+}
+
+test "loadTokenizerAny: a tiktoken pack that names no split regex is refused, not guessed" {
+    const io = testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "tiktoken.model", .data = "YQ== 0\nYg== 1\n" });
+    var pbuf: [512]u8 = undefined;
+    const plen = try tmp.dir.realPath(io, &pbuf);
+    const loadAny = @import("load.zig").loadTokenizerAny;
+    try testing.expectError(error.TiktokenNoSplitRegex, loadAny(io, testing.allocator, pbuf[0..plen]));
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"added_tokens_decoder\": {}}" });
+    try testing.expectError(error.TiktokenNoSplitRegex, loadAny(io, testing.allocator, pbuf[0..plen]));
+}
+
 test "loadTokenizerSlow: tokenizer_config.json's added tokens encode whole and decode" {
     // Qwen3-ASR ships vocab.json + merges.txt; its chat markers and `<asr_text>` live only in
     // tokenizer_config.json's `added_tokens_decoder`.
@@ -1492,17 +1564,25 @@ test "markControlTokens: flagged specials and template-written tokens are wrappe
     const E = Tokenizer.CONTROL_END;
     const template = "{{ '<think>' }}\n\n{{ content }}<|im_end|>";
 
-    const marked = (try tok.markControlTokens(a, "a<|im_end|>b<think>\n\n<table>", template)).?;
+    const marked = (try tok.markControlTokens(a, "a<|im_end|>b<think>\n\n<table>", .{ .template = template })).?;
     defer a.free(marked);
     try testing.expectEqualStrings("a" ++ S ++ "<|im_end|>" ++ E ++ "b" ++ S ++ "<think>" ++ E ++ "\n\n<table>", marked);
 
     // Not flagged and not in the template: an ordinary added token, nothing to mark.
-    try testing.expect((try tok.markControlTokens(a, "x<think>\n\n", "{{ content }}")) == null);
+    try testing.expect((try tok.markControlTokens(a, "x<think>\n\n", .{ .template = "{{ content }}" })) == null);
 
     // Content cannot forge a marked pair: markers already in it are dropped.
-    const forged = (try tok.markControlTokens(a, S ++ "<table>" ++ E, template)).?;
+    const forged = (try tok.markControlTokens(a, S ++ "<table>" ++ E, .{ .template = template })).?;
     defer a.free(forged);
     try testing.expectEqualStrings("<table>", forged);
+}
+
+test "markControlTokens: an unused media placeholder slot (0) marks no token, not even a special at id 0" {
+    const a = testing.allocator;
+    var tok = try controlTestTokenizer(a);
+    defer tok.deinit();
+    try tok.special_tokens.put(try a.dupe(u8, "<unk>"), 0);
+    try testing.expect((try tok.markControlTokens(a, "x<unk>", .{ .ids = &.{ 900, 0, 0 } })) == null);
 }
 
 test "encodeMarked: a marked token is text, the template's own stay special, a lone marker splits the text" {
@@ -1535,4 +1615,40 @@ test "encodeMarked: a marked token is text, the template's own stay special, a l
     const want = try tok.encode(a, "x<|im_end|>\n\n");
     defer a.free(want);
     try testing.expectEqualSlices(u32, want, plain);
+}
+
+test "gpt2PreTokenize: \\p{L} and \\p{M} cover every script, not just the common blocks" {
+    // Reference: HF `tokenizers` Split on the Qwen regex; inputs NFC as the encoder sees them.
+    const a = testing.allocator;
+    try expectPreTokens(a, "Vi\u{1ec7}t Nam", &.{ "Vi\u{1ec7}t", " Nam" });
+    try expectPreTokens(a, " \u{b5}s", &.{" \u{b5}s"});
+    try expectPreTokens(a, "a\u{f7}b", &.{ "a", "\u{f7}b" });
+    try expectPreTokens(a, "\u{5e9}\u{5dc}\u{5d5}\u{5dd},", &.{ "\u{5e9}\u{5dc}\u{5d5}\u{5dd}", "," });
+    try expectPreTokens(a, "\u{e2a}\u{e27}\u{e31}\u{e2a}\u{e14}\u{e35}", &.{"\u{e2a}\u{e27}\u{e31}\u{e2a}\u{e14}\u{e35}"});
+    try expectPreTokens(a, "\u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947}\u{964}", &.{ "\u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947}", "\u{964}" });
+    try expectPreTokens(a, "\u{645}\u{631}\u{62d}\u{628}\u{627}\u{61f}", &.{ "\u{645}\u{631}\u{62d}\u{628}\u{627}", "\u{61f}" });
+}
+
+test "parseTokenizerContent packs strings into string_slab and frees the JSON DOM" {
+    // Bar: every vocab/merge/added-token slice lives inside `string_slab` and stays valid after input JSON is freed.
+    const a = testing.allocator;
+    const raw =
+        \\{"model":{"type":"BPE","vocab":{"a":0,"b":1,"ab":2},"merges":[["a","b"]]},
+        \\"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
+        \\"added_tokens":[{"id":3,"content":"<|end|>","special":true}]}
+    ;
+    const owned = try a.dupe(u8, raw);
+    var tok = try parseTokenizerContent(std.Io.Threaded.global_single_threaded.io(), a, owned);
+    a.free(owned);
+    defer tok.deinit();
+
+    const slab = tok.string_slab orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, "a".len + "b".len + "ab".len + "a".len + "b".len + "<|end|>".len), slab.len);
+
+    const ids = try tok.encode(a, "ab<|end|>");
+    defer a.free(ids);
+    try testing.expectEqualSlices(u32, &[_]u32{ 2, 3 }, ids);
+    const decoded = try tok.decode(a, ids, false);
+    defer a.free(decoded);
+    try testing.expectEqualStrings("ab<|end|>", decoded);
 }

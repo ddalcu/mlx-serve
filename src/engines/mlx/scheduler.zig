@@ -147,6 +147,8 @@ test {
     _ = @import("batching/tick.zig");
     _ = @import("batching/verdict.zig");
     _ = @import("cache/budget.zig");
+    _ = @import("cache/peer_wire.zig");
+    _ = @import("cache/peer_transfer.zig");
     _ = @import("commit.zig");
     _ = @import("decode.zig");
     _ = @import("finish.zig");
@@ -263,6 +265,7 @@ pub fn init(
         .warmup_full = params.warmup_full,
         .prefix_cache_capacity = params.prefix_cache_capacity,
         .prefix_cache_ram_enabled = params.prefix_cache_ram_enabled,
+        .memory_pressure = @import("cache/budget.zig").memoryPressureGauge(),
         .prefix_cache_mem_bytes = params.prefix_cache_mem_bytes,
         .prefix_cache_mem_resolver = if (params.prefix_cache_clamp) &@import("admission/hot_cache_plan.zig").prefixCacheMemForLoad else null,
         .prefix_cache_disk_bytes = params.prefix_cache_disk_bytes,
@@ -288,6 +291,8 @@ pub fn init(
         .drafter_path = params.drafter_dir,
         .hot_prefix_cache = null,
         .max_concurrent = cap,
+        .no_batched_decode = params.no_batched_decode,
+        .cache_transfer = params.cache_transfer,
         .force_batched = force_batched,
         .queue_mu = .init,
         .queue_cond = .init,
@@ -416,6 +421,22 @@ pub fn deinit(self: *Scheduler) void {
         req.done_mu.unlock(self.io);
     }
     self.embed_queue.deinit(self.allocator);
+    for (self.cache_export_queue.items) |req| {
+        req.done_mu.lockUncancelable(self.io);
+        if (req.error_name == null) req.error_name = "Shutdown";
+        req.done = true;
+        req.done_cond.broadcast(self.io);
+        req.done_mu.unlock(self.io);
+    }
+    self.cache_export_queue.deinit(self.allocator);
+    for (self.cache_import_queue.items) |req| {
+        req.done_mu.lockUncancelable(self.io);
+        if (req.error_name == null) req.error_name = "Shutdown";
+        req.done = true;
+        req.done_cond.broadcast(self.io);
+        req.done_mu.unlock(self.io);
+    }
+    self.cache_import_queue.deinit(self.allocator);
     // Phase D: signal any pending cold-load requesters that the
     // server is shutting down. They roll back their entry state and
     // free pre-loaded CPU resources.
@@ -461,6 +482,7 @@ pub fn deinit(self: *Scheduler) void {
             const entry = entry_ptr.*;
             if (entry.state == .ready or entry.state == .evicting) {
                 entry.unloadResident();
+                entry.state = .unloaded;
             }
         }
     }
@@ -888,7 +910,6 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     // ── Stage 1 (registry mutex): claim .loading, plan eviction.
     {
         self.registry.mutex.lockUncancelable(self.io);
-        errdefer self.registry.mutex.unlock(self.io); // bail on early returns
 
         // Wait out any concurrent .loading / .evicting state.
         wait_loop: while (true) {
@@ -934,7 +955,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
         // (multi-victim). On failure — every other resident model is pinned
         // by an in-flight request — roll back and surface a 503 instead of
         // loading anyway and crashing.
-        const n = self.registry.planEvictionsLocked(entry.id, &victims_buf, mlxActiveBytes()) orelse {
+        const n = self.registry.planEvictionsAfterUnloadsLocked(entry.id, &victims_buf, mlxActiveBytes) orelse {
             // Name the numbers. A refusal that logs NOTHING sends the user
             // hunting for a concurrent request that does not exist: on an
             // idle server the cause is always the static cap (#126), and
@@ -1276,6 +1297,8 @@ pub fn batchVerdict(self: *const Scheduler, slot: *const Slot) BatchVerdict {
     if (slot.sampling.constraint != null) return .grammar;
     if (slot.logprobs_n > 0) return .logprobs;
     if (slot.sampling.penalized()) return .penalty;
+    // A runtime adapter is one per forward (`Forward.adapter_id`): it never joins a group.
+    if (slot.ctx.adapter_id != 0) return .adapter;
     const cfg = slot.model.config orelse return .arch;
     // A DeepSeek-V4.1 model under MLX_SERVE_DSV41_EXACT=solo decodes every request alone: a batched row's bits depend
     // on its company, and the mode promises each request its solo plain decode's tokens.
@@ -1349,6 +1372,41 @@ test "a load refused for memory unloads idle models one at a time until it loads
     var c = Fake{ .fits_after = 0, .idle = 3 };
     try t.expectError(error.LoadFailed, loadAfterUnloadingIdle(u32, &c, Fake.failsOther, Fake.unloadOne));
     try t.expectEqual(@as(usize, 0), c.unloaded);
+}
+
+test "a load refused for memory leaves the registry unlocked and the entry unloaded" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"laya\"}" });
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    var reg = try ModelRegistry.init(t.allocator, io, null, 1, 0, null);
+    defer reg.deinit();
+    const busy = try reg.registerStub("busy", "busy", 1024);
+    reg.mutex.lockUncancelable(io);
+    reg.markReadyLocked(busy, 1024);
+    reg.mutex.unlock(io);
+    _ = busy.refcount.fetchAdd(1, .acq_rel);
+    defer _ = busy.refcount.fetchSub(1, .acq_rel);
+    const cold = try reg.registerStub("cold", path, null);
+
+    var sch: Scheduler = undefined;
+    sch.allocator = t.allocator;
+    sch.io = io;
+    sch.registry = reg;
+    sch.gguf_ctx_size = 0;
+    sch.mtp_enabled = false;
+    sch.ane = false;
+    sch.ane_slots = 0;
+
+    try t.expectError(error.NotEnoughMemory, ensureLoadedOnce(&sch, "cold"));
+    try t.expect(reg.mutex.state.load(.acquire) == .unlocked);
+    try t.expectEqual(model_registry_mod.LoadState.unloaded, cold.state);
+    try t.expectEqual(@as(u32, 0), cold.refcount.load(.acquire));
+    try t.expectEqual(@as(u64, 0), reg.reserved_bytes);
 }
 
 test "a live MTP slot never ticks regular, an unarmed one always does" {

@@ -14,8 +14,11 @@ const ane_mod = @import("../../sdk/ane/offload.zig");
 const model_mod = @import("../../sdk/config/model.zig");
 const vision_mod = @import("vision_encoder.zig");
 const prefix_cache_mod = @import("cache/prefix_cache.zig");
+const pack_identity = @import("cache/pack_identity.zig");
 const warm_requests = @import("warm_requests.zig");
 const kv_disk_cache = @import("cache/ssd/disk_tier.zig");
+const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
+const lora_stack = @import("../../sdk/weights/lora.zig");
 const tokenize_cache_mod = @import("../../host/tokenizer/cache.zig");
 const model_registry_mod = @import("../../host/registry/registry.zig");
 const log = @import("../../sdk/util/log.zig");
@@ -43,6 +46,7 @@ const logWiredPolicy = @import("runtime/load_requests.zig").logWiredPolicy;
 const makeRoomInRam = @import("runtime/load_requests.zig").makeRoomInRam;
 const doLoadGenOnInferenceThread = @import("runtime/media_load.zig").doLoadGenOnInferenceThread;
 const drafterFor = @import("runtime/cold_load.zig").drafterFor;
+const sidecarUse = @import("runtime/cold_load.zig").sidecarUse;
 const pleTableBill = @import("runtime/preflight.zig").pleTableBill;
 const modelDiskBytes = @import("runtime/preflight.zig").modelDiskBytes;
 const residentModelDiskBytes = @import("runtime/preflight.zig").residentModelDiskBytes;
@@ -55,7 +59,11 @@ const drafterResidentBytes = @import("runtime/preflight.zig").drafterResidentByt
 const preflightVerdict = @import("runtime/preflight.zig").preflightVerdict;
 const mlxActiveBytes = @import("runtime/preflight.zig").mlxActiveBytes;
 const loadRequirementBytes = @import("runtime/preflight.zig").loadRequirementBytes;
+const wiredLimitAdviceMb = @import("runtime/preflight.zig").wiredLimitAdviceMb;
+const loadGpuLimit = @import("runtime/preflight.zig").loadGpuLimit;
 const scheduler_mod = @import("scheduler.zig");
+const served_context = @import("../../host/registry/served_context.zig");
+const context_mod = @import("admission/context.zig");
 
 /// Phase A1 → Plan 05: do the full model load on the inference thread.
 /// mlx ops here bind to this thread's GPU stream from t0; subsequent
@@ -96,6 +104,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         const scanned = try residentModelDiskBytes(sch.allocator, sch.io, params.model_dir, params.config);
         break :blk residentGateBytes(scanned, params.entry.bytes_on_disk, true).?;
     };
+    try decideServedContext(params, model_bytes, ane_declined or (params.gguf == null and engines_served.aneWanted(params.config, params.ane)));
 
     // GPU-memory pre-flight (MLX path). A Metal OOM during weight load / warmup
     // is thrown by MLX as a C++ exception that can't be caught across the C ABI,
@@ -145,6 +154,17 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 in_dir_drafter = null;
             },
             .refuse => {
+                const need = loadRequirementBytes(weights_bytes);
+                const ram = if (status.getProcAvailableMemBytes() > 0) status.getProcAvailableMemBytes() else status.getLoadAvailableMemBytes();
+                if (wiredLimitAdviceMb(need, loadGpuLimit(), ram, status.getTotalMemBytes())) |mb| {
+                    log.err("Insufficient memory to load model: Metal's working-set limit (iogpu.wired_limit_mb) holds {d:.1} GB, the load needs ~{d:.1} GB ({d:.1} GB of weights plus warmup headroom); RAM holds it. Raise the limit and retry: sudo sysctl iogpu.wired_limit_mb={d}\n", .{
+                        @as(f64, @floatFromInt(loadGpuLimit())) / gb,
+                        @as(f64, @floatFromInt(need)) / gb,
+                        @as(f64, @floatFromInt(weights_bytes)) / gb,
+                        mb,
+                    });
+                    return error.InsufficientMemory;
+                }
                 log.err("Insufficient memory to load model: needs ~{d:.1} GB free ({d:.1} GB of weights{s} plus headroom for warmup buffers and a baseline KV cache) but only {d:.1} GB is available. Close other models/apps (or wait for a prior mlx-serve to fully exit) and retry; pass --skip-mem-preflight to override.{s}\n", .{
                     @as(f64, @floatFromInt(loadRequirementBytes(weights_bytes))) / gb,
                     @as(f64, @floatFromInt(weights_bytes)) / gb,
@@ -183,6 +203,15 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     const served = params.config.plugin != null;
     // Only a plugin serves a pack: refuse the rest before reading any weights.
     if (!served) return error.PluginDeclinedNoLegacy;
+    // The launch's adapters name one model: a plugin that cannot serve them is refused here, before any weight is
+    // read, never served bare. A plugin that declares `caps.lora` fails its own load when an adapter does not fit.
+    if (lora_stack.launchFor(params.model_dir).any()) {
+        const pb = params.config.plugin.?;
+        if (!pb.parsed.caps.lora) {
+            log.err("[lora] {s} ({s}): this pack takes no text adapter\n", .{ params.model_dir, pb.table.name.slice() });
+            return error.LoraUnsupported;
+        }
+    }
     weights_ptr.* = if (served) Weights.init(sch.allocator) else try model_mod.loadModelWeights(sch.io, sch.allocator, params.model_dir, params.config, params.load_vision);
     errdefer weights_ptr.deinit();
     if (!served) {
@@ -198,6 +227,8 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     else
         try Transformer.init(sch.io, sch.allocator, params.config.*);
     errdefer xfm_ptr.deinit();
+
+    served_context.logDecided(params.entry.id, &params.entry.served);
 
     // Reserved-token suppression mask (never sample `<|fim_hole|>`-class
     // specials): derived per model from tokenizer + template + eos.
@@ -323,11 +354,17 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         sch.allocator.destroy(d);
     };
     const drafter_found: []const u8 = chosen_drafter orelse in_dir_drafter orelse "";
-    // A served model without the trunk's table and head (or layer capture) serves without its drafter.
-    const drafter_dir: []const u8 = if (served and drafter_found.len > 0 and !xfm_ptr.plugin.?.drafters) blk: {
-        log.warn("[plugin] {s}: the drafter at {s} needs the plugin's trunk_weight and layer capture: served without it\n", .{ xfm_ptr.plugin.?.table.name.slice(), drafter_found });
-        break :blk "";
-    } else drafter_found;
+    const drafter_dir: []const u8 = if (drafter_found.len == 0) "" else switch (sidecarUse(served, served and xfm_ptr.plugin.?.drafters, if (served) plugin_driver.nativeStages(xfm_ptr) else 0)) {
+        .load => drafter_found,
+        .plugin_drafts => blk: {
+            log.info("[plugin] {s} drafts with its own native drafter ({d} stages); the engine's sidecar loader skips {s}\n", .{ xfm_ptr.plugin.?.table.name.slice(), plugin_driver.nativeStages(xfm_ptr), drafter_found });
+            break :blk "";
+        },
+        .declined => blk: {
+            log.warn("[plugin] {s}: the drafter at {s} needs the plugin's trunk_weight and layer capture: served without it\n", .{ xfm_ptr.plugin.?.table.name.slice(), drafter_found });
+            break :blk "";
+        },
+    };
     if (drafter_dir.len > 0 and dflash_mod.probeIsDflash(sch.io, sch.allocator, drafter_dir)) {
         {
             const d = try sch.allocator.create(DflashModel);
@@ -683,8 +720,8 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
 
     // ANE prefill-MLP offload (`--ane-prefill`, perf-plan-aug-17 P5): built
     // HERE because the mlx dequant must run on the inference thread (sole
-    // MLX caller), with the chunk width resolved through the server's own
-    // pin (idempotent — the later pinAutoContext keeps this value), so the
+    // MLX caller), with the chunk width resolved through the load's own
+    // pin (idempotent: frozen before the served context was decided), so the
     // compiled fixed-shape tile matches the width the forward will run.
     if (params.ane_prefill) {
         const ane_force: ?[]const u8 = env.span(.MLX_SERVE_ANE_FORCE);
@@ -853,6 +890,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         );
         entry.prefix_cache = new_hc;
         entry.prefix_cache.?.qsa_history_required = params.config.indexer_budget != 0;
+        entry.prefix_cache.?.native_quiet_ms = prefix_cache_mod.HotPrefixCache.MODULE_QUIET_MS;
         // Checkpoint-retention arch gate, mirrored once: `HotPrefixCache`/`DiskTier` never
         // see a ModelConfig. The ungated value names the previous behaviour at each site.
         entry.prefix_cache.?.cp_thin = if (params.config.longCtxGated()) .min_span_recency else .min_span;
@@ -872,11 +910,23 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         entry.prefix_cache.?.hybrid = has_ssm_layers;
         const disk_ok = module_binding != null or !has_ssm_layers or enable_ssm_cps;
         if (params.prefix_cache_disk_bytes > 0 and disk_ok) attach: {
+            var ns_buf: [128]u8 = undefined;
+            var compose_buf: [224]u8 = undefined;
+            var ids_buf: [64]u8 = undefined;
+            const int8 = if (xfm_ptr.plugin) |b| lane_qmm.int8Armed(@intFromPtr(b.model)) else false;
+            // A launch's adapters change what the stored K/V mean (runtime ones at least): the launch's
+            // id joins the layout namespace, so each launch gets its own SSD root beside `base`.
+            const base_ns = kv_disk_cache.int8PrefillNamespace(&ns_buf, params.config.cacheLayoutNamespace(), int8);
+            const layout_ns: ?[]const u8 = blk: {
+                const ids = lora_stack.launchNamespace(&ids_buf, entry.path) orelse break :blk base_ns;
+                break :blk std.fmt.bufPrint(&compose_buf, "{s}|{s}", .{ base_ns orelse "", ids }) catch break :blk base_ns;
+            };
             const fp = kv_disk_cache.modelFingerprintWithLayout(
                 sch.allocator,
                 sch.io,
                 entry.path,
-                params.config.cacheLayoutNamespace(),
+                layout_ns,
+                params.config.config_overrides_applied,
             ) catch |err| {
                 log.warn("[disk-cache] fingerprint failed: {s} — persistence off for this model\n", .{@errorName(err)});
                 break :attach;
@@ -955,17 +1005,46 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // `--warmup-full`: ready only once it has served its own first requests, so whoever asks next measures the model,
     // not its compiles. Otherwise it is ready now and owes a short warm-up for when the server is idle.
     const chat = ModelRegistry.chatCapable(entry);
-    if (params.warmup_full) if (warm_marker) |marker| {
-        if (!chat or warm_requests.run(sch, entry)) warm_requests.remember(marker);
-        warm_marker = null;
-    };
+    if (params.warmup_full) {
+        if (warm_marker) |marker| {
+            if (!chat or warm_requests.run(sch, entry)) warm_requests.remember(marker);
+            warm_marker = null;
+        }
+        warm_requests.timeRounds(sch, entry);
+    }
 
     sch.registry.mutex.lockUncancelable(sch.io);
     entry.bytes_live = bytes_live;
     sch.registry.markReadyLocked(entry, bytes_resident);
     sch.registry.mutex.unlock(sch.io);
-    if (warm_marker) |marker| warm_requests.owe(sch, entry, marker, verify_rows, chat);
+    warm_requests.owe(sch, entry, warm_marker, verify_rows, chat);
     publishHotCacheResidency(sch);
+    // A full read of the pack: only a launch that transfers its cache pays it.
+    if (sch.cache_transfer and entry.prefix_cache != null) {
+        pack_identity.start(sch.io, entry.allocator, &entry.pack_identity, entry.path) catch |err| {
+            log.warn("[hot-cache] pack identity not started: {s}\n", .{@errorName(err)});
+        };
+    }
+}
+
+/// The served context of an MLX load, before the plugin opens: from static inputs (the model's own resident bill
+/// under the context ceiling), the remembered record when the key holds. A streamed bank's is its grant at load.
+/// `declined`: the Neural Engine was wanted and the GPU serves it instead.
+fn decideServedContext(params: anytype, model_bytes: u64, declined: bool) !void {
+    const config = params.config;
+    config.resident_bill = committedTextBytes(model_bytes, config);
+    const bank = config.caps().streamed_weights;
+    var in = context_mod.unrecordedInputs(config, context_mod.staticMemoryLimit(config));
+    in.runtime_limit = if (bank) null else 0;
+    in.runtime = if (bank) .mlx_bank else .mlx;
+    in.declined = declined;
+    in.key = served_context.keyOf(params.entry.path, config.settings_key, served_context.launchNow());
+    params.entry.served = served_context.begin(&params.entry.served, in);
+    config.served = &params.entry.served;
+    if (params.entry.served.state == .unservable) {
+        served_context.logDecided(params.entry.id, &params.entry.served);
+        return error.ContextUnservable;
+    }
 }
 
 /// A module tier borrows its loaded transformer and keeps its compatibility identity in its own root.

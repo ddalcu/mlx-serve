@@ -64,9 +64,9 @@ pub const Open = extern struct {
     model_dir: Str,
     model_type: Str,
     config_json: Str, // config.json, read once by the host
-    context: u32, // the model's ctx_size; 0 = the engine's own
+    context: u32, // the served context the host decided (`context_for`'s answer, or an operator's); 0 = the engine's own
     max_concurrent: u32,
-    memory_budget: u64, // what the engine may hold: GPU ceiling less memory in use, OS reserve out
+    memory_budget: u64, // what the engine may hold; 0 = no budget given
     settings_json: Str, // launch flags + Model Settings that shape a load (kv_quant, mtp, drafter, caches, cluster)
     options_json: Str, // empty: an engine plugin reads its settings as its options (`abi.dylib.Option`)
     host: *const Host, // lives until `close`
@@ -246,6 +246,20 @@ pub const Engine = extern struct {
 
     // ── a host_gpu_thread engine's memory side
     admission: ?*const Admission = null,
+
+    // ── appended: the host reads each by size (`contextFor`)
+    /// The context `o` would open, prompt + reply, before any open: pure, no GPU, no memory read (`o.context` 0 =
+    /// the engine's own). Null = known only once it opens.
+    context_for: ?*const fn (o: *const Open, out: *u32) callconv(.c) Verdict = null,
+
+    /// The smallest table this host takes: an engine built before the appended members.
+    pub const min_size: u32 = @offsetOf(Engine, "context_for");
+
+    /// `context_for`, or null from an engine built before it.
+    pub fn contextFor(t: *const Engine) ?*const fn (o: *const Open, out: *u32) callconv(.c) Verdict {
+        if (t.size < @offsetOf(Engine, "context_for") + @sizeOf(usize)) return null;
+        return t.context_for;
+    }
 };
 
 pub const no_token: u32 = 0xffff_ffff;
@@ -258,7 +272,7 @@ pub const entry_symbol = "mlx_serve_engine_v1";
 pub const Admission = extern struct {
     size: u32 = @sizeOf(Admission),
     context: *const fn (model: *const anyopaque) callconv(.c) u32, // prompt + reply, as advertised
-    pin_context: *const fn (model: *anyopaque, announce: bool) callconv(.c) u32, // freezes it; `announce` logs how
+    pin_context: *const fn (model: *anyopaque, announce: bool) callconv(.c) u32, // v1 slot: answers `context`
     max_safe_context: *const fn (model: *const anyopaque) callconv(.c) u32, // the largest that fits now, no headroom
     cache_budget: *const fn () callconv(.c) u64, // the resolved prefix-cache byte budget; 0 = none
     /// true admits; false refuses, `out` holding what was compared. `keep` names the model no idle unload may take;
@@ -384,7 +398,8 @@ test "engine abi: extern layouts are pinned (64-bit)" {
     try expectLayout(Memory, 32, .{ .size = 0, .active = 8, .cache = 16, .peak = 24 });
     try expectLayout(Admission, 48, .{ .size = 0, .context = 8, .pin_context = 16, .max_safe_context = 24, .cache_budget = 32, .admit = 40 });
     try expectLayout(Bill, 48, .{ .size = 0, .needed = 8, .available = 16, .evictable = 24, .reclaimable = 32, .chunk = 40 });
-    try expectLayout(Engine, 160, .{ .size = 0, .version = 4, .probe = 8, .load_bytes = 16, .open = 24, .close = 32, .submit = 40, .cancel = 48, .step = 56, .status = 64, .memory = 72, .report_json = 80, .trim = 88, .media_rows = 96, .embed = 104, .decide = 112, .tokenize = 120, .token_bytes = 128, .chat_template = 136, .render = 144, .admission = 152 });
+    try expectLayout(Engine, 168, .{ .size = 0, .version = 4, .probe = 8, .load_bytes = 16, .open = 24, .close = 32, .submit = 40, .cancel = 48, .step = 56, .status = 64, .memory = 72, .report_json = 80, .trim = 88, .media_rows = 96, .embed = 104, .decide = 112, .tokenize = 120, .token_bytes = 128, .chat_template = 136, .render = 144, .admission = 152, .context_for = 160 });
+    try testing.expectEqual(@as(u32, 160), Engine.min_size);
 }
 
 test "engine abi: every struct carrying `size` has it first, as a u32 defaulting to its own size" {
@@ -394,6 +409,21 @@ test "engine abi: every struct carrying `size` has it first, as a u32 defaulting
         const d = @typeInfo(T).@"struct".field_attrs[0].defaultValue(u32) orelse return error.NoSizeDefault;
         try testing.expectEqual(@as(u32, @sizeOf(T)), d);
     }
+}
+
+test "engine abi: an engine built before context_for reads it as absent; one built after answers" {
+    const Fake = struct {
+        fn ctx(_: *const Open, out: *u32) callconv(.c) Verdict {
+            out.* = 8192;
+            return .{};
+        }
+    };
+    var t: Engine = undefined;
+    t.size = @sizeOf(Engine);
+    t.context_for = &Fake.ctx;
+    try testing.expect(t.contextFor() != null);
+    t.size = Engine.min_size;
+    try testing.expect(t.contextFor() == null);
 }
 
 test "engine abi: Caps bit positions are pinned" {

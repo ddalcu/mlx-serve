@@ -182,6 +182,13 @@ Defect: per-event clients rendered the ending twice (two "Stopped" banners in th
 chunk re-sent `finish_reason` + `finish_details`; completions put usage on the finish chunk. Fix: `sendSSEUsageChunk`:
 `"choices":[]`, `usage` + `timings` only. Guard: `tests/test_loop_stop_signal.sh` [2], [4].
 
+### `plugin check` into a log file kept only its last line
+Defect: `mlx-serve plugin check ... > log 2>&1` lost "passes the conformance suite" and the head of the stderr lines.
+Cause: `std.Io.File.stdout().writer` is POSITIONAL from byte 0; `out` opened one per line, so each line was a `pwrite`
+at offset 0 over the last. A pipe or a terminal is unseekable, so the writer fell back to streaming and hid it. Fix:
+every stdout writer is `writerStreaming` (writes at the descriptor's offset, after what stderr or the shell wrote).
+Guard: lint pins `!stdout().writer(` / `!stderr().writer(`; `tests/test_plugin_kit.sh` [2] checks into a file.
+
 ## Logprobs
 
 ### Logprobs were misleading, not missing
@@ -231,10 +238,10 @@ too. Tell: `OS_REASON_JETSAM` in `log show`. Guard: the `RAM:` tests in `host/re
 
 ### Auto-context is pinned at load, with headroom
 Defect: the advertised context drifted per request with system load (agent CLIs read it once); an omitted `max_tokens`
-silently capped at 4096 under auto-context. Fix: `pinAutoContext` at load; the 85% margin applies to the memory
+silently capped at 4096 under auto-context. Fix: the context is decided once at load (now `served_context.zig`); the 85% margin applies to the memory
 ceiling only, never the model's own max; `clampMaxTokens` and `omittedMaxTokensDefault` take the effective context.
 Never gate on the raw `--ctx-size`; ask `getEffectiveContextLength`. Client side the app writes the advertised window
-verbatim into agent configs, including Claude Code's `CLAUDE_CODE_MAX_CONTEXT_TOKENS`. Guard: `autoContextFor` tests,
+verbatim into agent configs, including Claude Code's `CLAUDE_CODE_MAX_CONTEXT_TOKENS`. Guard: `context.zig`'s unrecorded-context tests,
 `AgentBudgetTests`.
 
 ### The GPU ceiling must see external memory pressure (#64)
@@ -399,6 +406,7 @@ Defect: an extra key appeared under `additionalProperties:false`. Cause: `.after
 property seen, leaving no legal byte; the sampler drew id 0 and enforcement switched off. Fix: the comma is refused
 when nothing can follow; a zero-count mask is a named bug before degrading. Guard:
 `tests/test_json_schema_enforcement.sh`.
+Same at a full array or string: a `,` past `maxItems` or a `\` at `maxLength` led nowhere, so both are refused.
 
 ### JSON-schema decode was 60x slower on Flash Next (#380)
 Defect: 0.9 tok/s against 54 without `response_format`. Cause: `buildMask` walked all 248k tokens through the grammar
@@ -454,6 +462,18 @@ answered `stop` with nothing. Cause: the shim ignored `llama_memory_seq_rm`'s re
 only roll back within a small snapshot window, so nothing was trimmed while `pos` said it was. Fix: on refusal the
 shim clears memory and `sync` cold-prefills. Every hybrid GGUF arch was exposed; the PLD attribution was a
 coincidence. Guard: `llama: re-sync after a long generated tail is a cold decode` (needs a hybrid `LLAMA_TEST_MODEL`).
+
+### llama.cpp rendered a control token as nothing, so Inkling's reasoning landed in the answer
+Defect: an Inkling 2 GGUF on llama.cpp answered with its thinking and its reply run together in `content`. Cause: the
+shim decoded pieces with `special=false`, so `<|end_message|>` and the other channel markers came out empty and the
+host's channel split never saw them (the MLX path hands them over as text). Fix: `special=true`, end of generation
+left empty by the bridge. Guard: `llama bridge: a channel marker renders its text ...` (real GGUF, env-gated).
+
+### A llama.cpp bump moved the MTP head's input and aborted every MTP GGUF
+Defect: after `b12110` -> `b12774` a Qwen3.8 GGUF aborted on its first prompt (`GGML_ASSERT ... embd_state`). Cause:
+the MTP context now reads the target's hidden state as a state embedding (`llama_batch_ext_set_embd_state`); the shim
+still set it as a token embedding. Fix: both MTP writes use `set_embd_state`. Guard: the llama adapter contract on an
+MTP GGUF (`MLX_SERVE_TEST_LLAMA_GGUF`); run it with one whenever the pin moves.
 
 ## Admission, budgets and long context
 
@@ -647,8 +667,13 @@ bounds the inter-token gap, not 4-way aggregate throughput. Guard: `tests/test_p
 
 ### The load preflight never saw the GPU limit
 Defect: with `iogpu.wired_limit_mb` at 36 GB, a 70 GB pack passed the preflight, failed warmup and refused every
-request. Fix: available = min(free, `maxRecommendedWorkingSet()`) at both preflight sites. Embedded engines keep their
-own open-time failure. Guard: `effectiveAvailableBytes is capped by the GPU working-set limit`.
+request. It came back when the forced GPU ceiling (`--memory-preset`, `--gpu-ceiling-gib`) became the reading every bill
+takes: a preset for a 256 GB Mac on a 128 GB one lifted the cap, the slot rows and the served context past Metal's
+working set. Cause: the cap lived at the preflight's call site, not in the reader. Fix: available = min(free, the
+working set) at both preflight sites, and the one reader (`memory_ceiling.deviceWorkingSet`) is the smaller of the forced
+ceiling and Metal's working set, with one warning when a flag asks for more. Embedded engines keep their own open-time
+failure. Guards: `effectiveAvailableBytes is capped by the GPU working-set limit`, `a forced ceiling above this Mac's
+Metal working set plans with the Mac's`.
 
 ### Tokenizer-derived config is set in one place
 Defect: app-loaded models placed every image at the prompt's end. Cause: the user-turn marker and LFM2 image tokens
@@ -879,8 +904,26 @@ entry per folder by real path, under the `org/name` id, and `rescan` compares re
 `tests/test_multi_model_dir.sh` [5][6], `discoverModelsMany lists a folder two roots reach once…`,
 `ModelRegistry: rescan adds no second entry…`.
 
+### A split GGUF in its quant folder was missing from `list` and `/v1/models` (#1259)
+Defect: a 157 GB split quant the app downloaded and served did not appear in `mlx-serve list` or `/v1/models`. Cause:
+the app (and `pull`) save a split quant in its own folder, `<repo>/<quant>/…-00001-of-N.gguf`, and every server-side
+GGUF check read only the repo folder's own files. Fix: `shardFolderFirst` is the app's rule (one complete split set,
+nothing else); `scanLlmGguf`, `isGgufModelPath` and `list` read it below an org folder, and `peekByPath` maps the
+app's shard path to the repo entry. Guard: the tests named for the quant folder in `files.zig`, `discovery.zig`,
+`cli.zig` and `registry.zig`.
+
 ### `/v1/completions` echo logprobs came back as invalid JSON
 
 A logprob that is NaN (a forward that overflowed) or -inf was printed with `{d:.6}`, which writes `nan` / `-inf`: JSON
 has neither, so the client's parser died instead of reading a value. Fix: every logprob float goes through
 `logprobs.jsonLogprob` (NaN `null`, -inf OpenAI's -9999). Guard: `logprobs: a non-finite value is valid JSON ...`.
+
+### A malformed request loaded the default model to earn its 400
+
+Defect: a client's capability probe (`POST /v1/chat/completions {}`, llmprobe sends four) reloaded a 70 GB default the
+user had just unloaded, and evicted the model the client then asked for. Cause: the router resolves and `ensureLoaded`s
+the model before the handler reads the body, so a missing `messages`/`prompt` was refused only after the load. Fix:
+`bodyRejectReason` answers those 400s before the load by calling each handler's own check (`messagesRejectReason`,
+`promptRejectReason`), so the two can never disagree, parsed only when the model is not
+resident; Ollama's promptless calls stay its load handshake. Guards: `a body its handler can only refuse is refused
+without a model`, `tests/test_route_404_no_load.sh`.

@@ -16,6 +16,7 @@ const testing = std.testing;
 const http_server = @import("../http/server.zig");
 const plugin_loader = @import("../plugins/loader.zig");
 const auth = @import("../http/auth.zig");
+const cache_rdma = @import("cache_rdma.zig");
 
 const Conn = @import("../http/conn.zig").Conn;
 const KvAttnMode = @import("request_options.zig").KvAttnMode;
@@ -27,6 +28,8 @@ const PldDefaults = @import("request_options.zig").PldDefaults;
 const getEffectiveContextLength = @import("admission.zig").getEffectiveContextLength;
 const computeMaxSafeContext = @import("admission.zig").computeMaxSafeContext;
 const sendResponse = @import("../http/respond.zig").sendResponse;
+const jsonEscape = @import("format.zig").jsonEscape;
+const lora_stack = @import("../../sdk/weights/lora.zig");
 
 /// Pure body-builder for `GET /props`. Split out from `handleProps` so it
 /// can be unit-tested without standing up a real `LoadedModel`. Caller owns
@@ -103,6 +106,11 @@ fn batchingPropsJson(allocator: std.mem.Allocator, why: scheduler_mod.BatchVerdi
 pub fn ngramWarmPropsJson(allocator: std.mem.Allocator, bytes: u64, total: u64) ![]u8 {
     if (total == 0) return allocator.dupe(u8, "");
     return std.fmt.allocPrint(allocator, ",\"ngram_warm\":{{\"bytes\":{d},\"total\":{d}}}", .{ bytes, total });
+}
+
+/// The /props "cache_transfer" object: advertises whether HTTP and RDMA KV-cache transfer are enabled.
+pub fn cacheTransferPropsJson(allocator: std.mem.Allocator, enabled: bool, rdma: bool) ![]u8 {
+    return std.fmt.allocPrint(allocator, ",\"cache_transfer\":{{\"enabled\":{},\"http\":{},\"rdma\":{}}}", .{ enabled, enabled, enabled and rdma });
 }
 
 /// Effective per-model serving settings, resolved the way a request that sends no overrides sees them.
@@ -244,6 +252,34 @@ pub fn anePropsJson(allocator: std.mem.Allocator, mode_name: []const u8, mlp_lay
     return std.fmt.allocPrint(allocator, ",\"ane\":{{\"mode\":\"{s}\",\"units\":{d},\"mlp_layers\":{d},\"gdn_layers\":{d},\"rows\":{d},\"chunk_rows\":{d},\"share\":{d:.2},\"int8_bytes\":{d},\"evals\":{d},\"eval_failures\":{d},\"unit_evals\":[{s}]}}", .{ mode_name, units.len, mlp_layers, gdn_layers, rows, chunk_rows, share, int8_bytes, evals, eval_failures, rows_buf[0..used] });
 }
 
+/// The loaded model's LoRA adapters (`--lora` / `--lora-module`), what the plugin published at load:
+/// identity only (name, alias, net scale, digest, whether it folded) — never a path. Empty when none.
+pub fn loraPropsJson(allocator: std.mem.Allocator, adapters: []const lora_stack.AdapterMeta) ![]u8 {
+    if (adapters.len == 0) return allocator.dupe(u8, "");
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, ",\"lora\":[");
+    for (adapters, 0..) |a, i| {
+        if (i > 0) try out.append(allocator, ',');
+        const name = try jsonEscape(allocator, a.name);
+        defer allocator.free(name);
+        try out.print(allocator, "{{\"name\":{s},\"scale\":{d:.4},\"folded\":{},\"digest\":{d}", .{
+            name,
+            a.scale,
+            a.folded,
+            a.digest,
+        });
+        if (a.alias.len > 0) {
+            const alias = try jsonEscape(allocator, a.alias);
+            defer allocator.free(alias);
+            try out.print(allocator, ",\"alias\":{s}", .{alias});
+        }
+        try out.append(allocator, '}');
+    }
+    try out.append(allocator, ']');
+    return out.toOwnedSlice(allocator);
+}
+
 pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel) !void {
     const config = lm.config.?;
     const ctx_len = getEffectiveContextLength(config);
@@ -287,7 +323,10 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     defer allocator.free(cluster_json);
     const plugins_json = try plugin_loader.processStatusJson(allocator, auth.peerIsLoopback(stream));
     defer allocator.free(plugins_json);
-    const extra_json = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s},\"plugins\":{s},\"registry_generation\":{d}", .{ engine_json, batching_json, settings_json, cluster_json, plugins_json, registryGeneration() });
+    const ct_enabled = http_server.g_cache_transfer.enabled();
+    const cache_transfer_json = try cacheTransferPropsJson(allocator, ct_enabled, ct_enabled and cache_rdma.isAvailable());
+    defer allocator.free(cache_transfer_json);
+    const extra_json = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s},\"server_version\":\"{s}\",\"plugins\":{s},\"registry_generation\":{d}", .{ engine_json, batching_json, settings_json, cluster_json, cache_transfer_json, build_options.version, plugins_json, registryGeneration() });
     defer allocator.free(extra_json);
 
     const kv_cache_mem: u64 = if (http_server.launch().global_scheduler) |sch|
@@ -330,9 +369,12 @@ pub fn handlePropsNoModel(allocator: std.mem.Allocator, stream: *Conn) !void {
     defer allocator.free(cluster_json);
     const plugins_json = try plugin_loader.processStatusJson(allocator, auth.peerIsLoopback(stream));
     defer allocator.free(plugins_json);
+    const ct_enabled = http_server.g_cache_transfer.enabled();
+    const cache_transfer_json = try cacheTransferPropsJson(allocator, ct_enabled, ct_enabled and cache_rdma.isAvailable());
+    defer allocator.free(cache_transfer_json);
     const body = try std.fmt.allocPrint(allocator,
-        \\{{"total_slots":1,"memory":{{"active_bytes":{d},"peak_bytes":{d},"available_bytes":{d},"max_safe_context":0,"weights_bytes":{d}}},"batching":{{"supported":false,"reason":"no_model","max_group":{d}}}{s},"plugins":{s},"registry_generation":{d}}}
-    , .{ active_mem, peak_mem, available_mem, residentWeightsBytes(stream.io), scheduler_mod.MAX_BATCH_GROUP, cluster_json, plugins_json, registryGeneration() });
+        \\{{"total_slots":1,"memory":{{"active_bytes":{d},"peak_bytes":{d},"available_bytes":{d},"max_safe_context":0,"weights_bytes":{d}}},"batching":{{"supported":false,"reason":"no_model","max_group":{d}}}{s}{s},"server_version":"{s}","plugins":{s},"registry_generation":{d}}}
+    , .{ active_mem, peak_mem, available_mem, residentWeightsBytes(stream.io), scheduler_mod.MAX_BATCH_GROUP, cluster_json, cache_transfer_json, build_options.version, plugins_json, registryGeneration() });
     defer allocator.free(body);
     try sendResponse(stream, "200 OK", "application/json", body);
 }
@@ -428,6 +470,34 @@ test "anePropsJson: the /props ane object carries mode, coverage, the int8 bill 
     try testing.expectEqual(@as(i64, 1), rows_json.items[0].object.get("instance").?.integer);
     try testing.expectEqual(@as(i64, 2), rows_json.items[1].object.get("instance").?.integer);
     try testing.expectEqual(@as(i64, 112), rows_json.items[1].object.get("evals").?.integer);
+}
+
+test "loraPropsJson: the /props lora object names identity, never a path" {
+    const frag = try loraPropsJson(testing.allocator, &.{
+        .{ .alias = "", .name = "adapter_model.safetensors", .scale = 0.5, .folded = true, .digest = 99 },
+        .{ .alias = "pi", .name = "pi.safetensors", .scale = 2.0, .folded = false, .digest = 7 },
+    });
+    defer testing.allocator.free(frag);
+    // Spliced into a props body it stays valid JSON.
+    var config = model_mod.ModelConfig{};
+    config.model_type = "inkling2_loop";
+    const body = try renderPropsBody(testing.allocator, &config, "4096", 1, 2, 3, 4, 5, 0, 0, frag);
+    defer testing.allocator.free(body);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+    defer parsed.deinit();
+    const lora = parsed.value.object.get("lora") orelse return error.MissingLora;
+    try testing.expectEqual(@as(usize, 2), lora.array.items.len);
+    const folded = lora.array.items[0].object;
+    try testing.expectEqualStrings("adapter_model.safetensors", folded.get("name").?.string);
+    try testing.expect(folded.get("folded").?.bool);
+    try testing.expect(folded.get("alias") == null); // the fold is the base model, not an alias
+    try testing.expectEqualStrings("pi", lora.array.items[1].object.get("alias").?.string);
+    // A path is never reported.
+    try testing.expect(std.mem.indexOf(u8, body, "/Users") == null);
+    // No adapters: no object, and the body stays valid JSON.
+    const empty = try loraPropsJson(testing.allocator, &.{});
+    defer testing.allocator.free(empty);
+    try testing.expectEqual(@as(usize, 0), empty.len);
 }
 
 test "settingsPropsJson: /props names the effective serving settings a benchmark ran under" {
@@ -589,4 +659,23 @@ test "renderPropsBody keeps fields the Swift app + integration tests rely on" {
     // The tray splits active_bytes into loaded weights, the prefix KV cache and the rest.
     try testing.expect(std.mem.indexOf(u8, body, "\"weights_bytes\":7777") != null);
     try testing.expect(std.mem.indexOf(u8, body, "\"kv_cache_bytes\":8888") != null);
+}
+
+test "cacheTransferPropsJson advertises cache_transfer capability" {
+    var config = model_mod.ModelConfig{};
+    config.model_type = "deepseek_v41";
+    for ([_]bool{ false, true }) |enabled| {
+        for ([_]bool{ false, true }) |rdma| {
+            const frag = try cacheTransferPropsJson(testing.allocator, enabled, rdma);
+            defer testing.allocator.free(frag);
+            const body = try renderPropsBody(testing.allocator, &config, "4096", 1, 2, 3, 4, 5, 0, 0, frag);
+            defer testing.allocator.free(body);
+            var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+            defer parsed.deinit();
+            const ct = (parsed.value.object.get("cache_transfer") orelse return error.MissingCacheTransfer).object;
+            try testing.expectEqual(enabled, ct.get("enabled").?.bool);
+            try testing.expectEqual(enabled, ct.get("http").?.bool);
+            try testing.expectEqual(enabled and rdma, ct.get("rdma").?.bool);
+        }
+    }
 }

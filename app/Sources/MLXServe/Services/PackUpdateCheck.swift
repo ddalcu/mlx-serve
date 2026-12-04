@@ -213,6 +213,23 @@ extension DownloadManager {
         updateSweep = nil
     }
 
+    /// Finish an unfinished download from its My Models row, after a relaunch too: the folder's marker (or
+    /// its name) says which repo and files it is, and only what is missing or partial is fetched into it.
+    func resume(_ m: LocalModel, onFinish: @escaping @MainActor () -> Void) {
+        Task { @MainActor in
+            let check = await checkForUpdate(m, drafterOff: ModelSettingsFile.load().override(for: m.path)?.drafter == "off")
+            let why: String
+            switch check.result {
+            case .update: return startUpdate(check, onFinish: onFinish)
+            case .skipped(let reason): why = "Cannot resume: \(reason)."
+            case .failed: why = "Could not reach Hugging Face."
+            case .upToDate, .localCopy: why = "Nothing to resume: Hugging Face has no missing files for this folder."
+            }
+            presentFailureAlert(repoId: check.repo.isEmpty ? m.name : check.repo, message: why)
+            onFinish()
+        }
+    }
+
     private func checkForUpdate(_ m: LocalModel, drafterOff: Bool) async -> UpdateCheck {
         let base = m.quantFile == nil ? m.path : (m.path as NSString).deletingLastPathComponent
         let marker = PackSource.read(dir: base) ?? PackSource.read(dir: (base as NSString).deletingLastPathComponent)

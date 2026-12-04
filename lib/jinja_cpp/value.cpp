@@ -4,12 +4,16 @@
 // for converting from JSON to jinja values
 #include <nlohmann/json.hpp>
 
+#include <charconv>
 #include <sstream>
 #include <string>
 #include <cctype>
 #include <vector>
 #include <optional>
 #include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <cstdlib>
 
 #define FILENAME "jinja-value"
 
@@ -179,10 +183,49 @@ static value tojson(const func_args & args) {
     return mk_val<value_string>(json_str);
 }
 
+static value resolve_attr(const value & item, const value & attribute, value & val_default) {
+    if (!is_val<value_object>(item)) {
+        throw raised_exception("selectattr: item is not an object");
+    }
+    if (item->has_key(attribute)) {
+        return item->at(attribute, val_default);
+    }
+    const std::string attr_str = attribute->as_string().str();
+    if (attr_str.find('.') == std::string::npos) {
+        return val_default;
+    }
+    value cur = item;
+    size_t start = 0;
+    while (start <= attr_str.size()) {
+        size_t dot = attr_str.find('.', start);
+        std::string part = (dot == std::string::npos) ? attr_str.substr(start) : attr_str.substr(start, dot - start);
+        if (!is_val<value_object>(cur)) {
+            return val_default;
+        }
+        value key = mk_val<value_string>(part);
+        cur = cur->at(key, val_default);
+        if (cur->is_undefined()) {
+            return val_default;
+        }
+        if (dot == std::string::npos) {
+            break;
+        }
+        start = dot + 1;
+    }
+    return cur;
+}
+
 template<bool is_reject>
 static value selectattr(const func_args & args) {
-    args.ensure_count(2, 4);
-    args.ensure_vals<value_array, value_string, value_string, value_string>(true, true, false, false);
+    if (args.count() < 2) {
+        throw raised_exception("selectattr: expected at least 2 arguments");
+    }
+    if (!is_val<value_array>(args.get_pos(0))) {
+        throw raised_exception("selectattr: first argument must be an array");
+    }
+    if (!is_val<value_string>(args.get_pos(1))) {
+        throw raised_exception("selectattr: attribute name must be a string");
+    }
 
     auto arr = args.get_pos(0)->as_array();
     auto attribute = args.get_pos(1);
@@ -192,68 +235,219 @@ static value selectattr(const func_args & args) {
     if (args.count() == 2) {
         // example: array | selectattr("active")
         for (const auto & item : arr) {
-            if (!is_val<value_object>(item)) {
-                throw raised_exception("selectattr: item is not an object");
-            }
-            value attr_val = item->at(attribute, val_default);
+            value attr_val = resolve_attr(item, attribute, val_default);
             bool is_selected = attr_val->as_bool();
             if constexpr (is_reject) is_selected = !is_selected;
             if (is_selected) out->push_back(item);
         }
         return out;
-
-    } else if (args.count() == 3) {
-        // example: array | selectattr("equalto", "text")
-        // translated to: test_is_equalto(item, "text")
-        std::string test_name = args.get_pos(1)->as_string().str();
-        value test_val = args.get_pos(2);
-        auto & builtins = global_builtins();
-        auto it = builtins.find("test_is_" + test_name);
-        if (it == builtins.end()) {
-            throw raised_exception("selectattr: unknown test '" + test_name + "'");
-        }
-        auto test_fn = it->second;
-        for (const auto & item : arr) {
-            func_args test_args(args.ctx);
-            test_args.push_back(item); // current object
-            test_args.push_back(test_val); // extra argument
-            value test_result = test_fn(test_args);
-            bool is_selected = test_result->as_bool();
-            if constexpr (is_reject) is_selected = !is_selected;
-            if (is_selected) out->push_back(item);
-        }
-        return out;
-
-    } else if (args.count() == 4) {
-        // example: array | selectattr("status", "equalto", "active")
-        // translated to: test_is_equalto(item.status, "active")
-        std::string test_name = args.get_pos(2)->as_string().str();
-        auto extra_arg = args.get_pos(3);
-        auto & builtins = global_builtins();
-        auto it = builtins.find("test_is_" + test_name);
-        if (it == builtins.end()) {
-            throw raised_exception("selectattr: unknown test '" + test_name + "'");
-        }
-        auto test_fn = it->second;
-        for (const auto & item : arr) {
-            if (!is_val<value_object>(item)) {
-                throw raised_exception("selectattr: item is not an object");
-            }
-            value attr_val = item->at(attribute, val_default);
-            func_args test_args(args.ctx);
-            test_args.push_back(attr_val); // attribute value
-            test_args.push_back(extra_arg); // extra argument
-            value test_result = test_fn(test_args);
-            bool is_selected = test_result->as_bool();
-            if constexpr (is_reject) is_selected = !is_selected;
-            if (is_selected) out->push_back(item);
-        }
-        return out;
-    } else {
-        throw raised_exception("selectattr: invalid number of arguments");
     }
 
+    // args.count() >= 3:
+    //   3 args: array | selectattr("id", "defined") -> test_is_defined(item.id)
+    //   4+ args: array | selectattr("role", "in", ["system", "developer"]) -> test_is_in(item.role, [...])
+    if (!is_val<value_string>(args.get_pos(2))) {
+        throw raised_exception("selectattr: test name must be a string");
+    }
+    std::string test_name = args.get_pos(2)->as_string().str();
+    auto & builtins = global_builtins();
+    auto it = builtins.find("test_is_" + test_name);
+    if (it == builtins.end()) {
+        throw raised_exception("selectattr: unknown test '" + test_name + "'");
+    }
+    auto test_fn = it->second;
+    for (const auto & item : arr) {
+        value attr_val = resolve_attr(item, attribute, val_default);
+        func_args test_args(args.ctx);
+        test_args.push_back(attr_val);
+        for (size_t i = 3; i < args.count(); ++i) {
+            test_args.push_back(args.get_pos(i));
+        }
+        value test_result = test_fn(test_args);
+        bool is_selected = test_result->as_bool();
+        if constexpr (is_reject) is_selected = !is_selected;
+        if (is_selected) out->push_back(item);
+    }
     return out;
+}
+
+template<bool is_reject>
+static value select_filter(const func_args & args) {
+    if (args.count() < 1) {
+        throw raised_exception("select: expected at least 1 argument");
+    }
+    if (!is_val<value_array>(args.get_pos(0))) {
+        throw raised_exception("select: first argument must be an array");
+    }
+
+    auto arr = args.get_pos(0)->as_array();
+    auto out = mk_val<value_array>();
+
+    if (args.count() == 1) {
+        // example: array | select
+        for (const auto & item : arr) {
+            bool is_selected = item->as_bool();
+            if constexpr (is_reject) is_selected = !is_selected;
+            if (is_selected) out->push_back(item);
+        }
+        return out;
+    }
+
+    // args.count() >= 2:
+    //   2 args: array | select("even") -> test_is_even(item)
+    //   3+ args: array | select("equalto", "text") -> test_is_equalto(item, "text")
+    if (!is_val<value_string>(args.get_pos(1))) {
+        throw raised_exception("select: test name must be a string");
+    }
+    std::string test_name = args.get_pos(1)->as_string().str();
+    auto & builtins = global_builtins();
+    auto it = builtins.find("test_is_" + test_name);
+    if (it == builtins.end()) {
+        throw raised_exception("select: unknown test '" + test_name + "'");
+    }
+    auto test_fn = it->second;
+    for (const auto & item : arr) {
+        func_args test_args(args.ctx);
+        test_args.push_back(item);
+        for (size_t i = 2; i < args.count(); ++i) {
+            test_args.push_back(args.get_pos(i));
+        }
+        value test_result = test_fn(test_args);
+        bool is_selected = test_result->as_bool();
+        if constexpr (is_reject) is_selected = !is_selected;
+        if (is_selected) out->push_back(item);
+    }
+    return out;
+}
+
+// Python's int(s, base) and float(s) grammars: the whole string (whitespace aside) or nothing.
+static std::string_view py_trimmed(const std::string & s) {
+    std::string_view v(s);
+    v.remove_prefix(py_space_prefix(v));
+    v.remove_suffix(py_space_suffix(v));
+    return v;
+}
+
+// ASCII digits of `base` with single underscores between them; false if any other byte appears.
+static bool py_digits(std::string_view v, int base, bool lead_underscore_ok, std::string & out) {
+    bool prev_digit = lead_underscore_ok;
+    if (v.empty()) return false;
+    for (char c : v) {
+        if (c == '_') {
+            if (!prev_digit) return false;
+            prev_digit = false;
+            continue;
+        }
+        const int d = (c >= '0' && c <= '9') ? c - '0' : (c >= 'a' && c <= 'z') ? c - 'a' + 10 : (c >= 'A' && c <= 'Z') ? c - 'A' + 10 : 99;
+        if (d >= base) return false;
+        out += c;
+        prev_digit = true;
+    }
+    return prev_digit;
+}
+
+static bool py_parse_int(const std::string & s, int base, int64_t & res) {
+    std::string_view v = py_trimmed(s);
+    bool neg = false;
+    if (!v.empty() && (v[0] == '+' || v[0] == '-')) { neg = v[0] == '-'; v.remove_prefix(1); }
+    bool prefixed = false;
+    if (v.size() >= 2 && v[0] == '0') {
+        const char p = static_cast<char>(std::tolower(static_cast<unsigned char>(v[1])));
+        const int pb = p == 'x' ? 16 : p == 'o' ? 8 : p == 'b' ? 2 : 0;
+        if (pb != 0 && (base == 0 || base == pb)) { base = pb; v.remove_prefix(2); prefixed = true; }
+    }
+    if (base == 0) {
+        base = 10;
+        // Python refuses a decimal literal with a leading zero ("010") at base 0.
+        if (v.size() > 1 && v[0] == '0' && v.find_first_not_of("0_") != std::string_view::npos) return false;
+    }
+    if (base < 2 || base > 36) return false;
+    std::string digits;
+    if (!py_digits(v, base, prefixed, digits)) return false;
+    errno = 0;
+    char * end = nullptr;
+    const long long n = std::strtoll(digits.c_str(), &end, base);
+    if (errno == ERANGE || *end != '\0') return false;
+    res = neg ? -n : n;
+    return true;
+}
+
+static bool py_parse_float(const std::string & s, double & res) {
+    std::string_view v = py_trimmed(s);
+    std::string norm;
+    if (!v.empty() && (v[0] == '+' || v[0] == '-')) { norm += v[0]; v.remove_prefix(1); }
+    std::string lower(v);
+    for (char & c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (lower == "inf" || lower == "infinity" || lower == "nan") {
+        res = std::strtod((norm + lower).c_str(), nullptr);
+        return true;
+    }
+    const size_t e = lower.find('e');
+    const std::string_view mant = std::string_view(lower).substr(0, e);
+    const size_t dot = mant.find('.');
+    std::string ip, fp;
+    if (dot == std::string_view::npos) {
+        if (!py_digits(mant, 10, false, ip)) return false;
+    } else {
+        const std::string_view a = mant.substr(0, dot), b = mant.substr(dot + 1);
+        if (a.empty() && b.empty()) return false;
+        if (!a.empty() && !py_digits(a, 10, false, ip)) return false;
+        if (!b.empty() && !py_digits(b, 10, false, fp)) return false;
+    }
+    norm += (ip.empty() ? "0" : ip) + "." + (fp.empty() ? "0" : fp);
+    if (e != std::string::npos) {
+        std::string_view ex = std::string_view(lower).substr(e + 1);
+        norm += 'e';
+        if (!ex.empty() && (ex[0] == '+' || ex[0] == '-')) { norm += ex[0]; ex.remove_prefix(1); }
+        std::string ed;
+        if (!py_digits(ex, 10, false, ed)) return false;
+        norm += ed;
+    }
+    res = std::strtod(norm.c_str(), nullptr);
+    return true;
+}
+
+// Python's str(v), as the value's own `string` filter spells it.
+static std::string py_str(context & ctx, const value & v) {
+    func_args a(ctx);
+    a.push_back(v);
+    return v->get_builtins().at("string")(a)->as_string().str();
+}
+
+// Jinja2's do_int: int(x) (int(s, base) for a string), else int(float(x)), else the default.
+static value py_int_filter(const func_args & args) {
+    value input = args.get_pos(0);
+    value val_default = args.get_kwarg_or_pos("default", 1);
+    value val_base = args.get_kwarg_or_pos("base", 2);
+    auto fallback = [&]() -> value { return val_default->is_undefined() ? mk_val<value_int>(0) : val_default; };
+    auto from_float = [&](double d) -> value {
+        if (std::isinf(d)) throw raised_exception("int(): cannot convert float infinity to integer");
+        if (std::isnan(d) || d >= 9.2233720368547758e18 || d < -9.2233720368547758e18) return fallback();
+        return mk_val<value_int>(static_cast<int64_t>(d));
+    };
+    if (is_val<value_bool>(input)) return mk_val<value_int>(input->as_bool() ? 1 : 0);
+    if (is_val<value_int>(input)) return mk_val<value_int>(input->as_int());
+    if (is_val<value_float>(input)) return from_float(input->as_float());
+    if (is_val<value_string>(input)) {
+        const std::string s = input->as_string().str();
+        int64_t n = 0;
+        if (py_parse_int(s, val_base->is_undefined() ? 10 : static_cast<int>(val_base->as_int()), n)) return mk_val<value_int>(n);
+        double d = 0.0;
+        if (py_parse_float(s, d) && !std::isinf(d)) return from_float(d);
+    }
+    return fallback();
+}
+
+// Jinja2's do_float: float(x), else the default.
+static value py_float_filter(const func_args & args) {
+    value input = args.get_pos(0);
+    value val_default = args.get_kwarg_or_pos("default", 1);
+    if (is_val<value_bool>(input)) return mk_val<value_float>(input->as_bool() ? 1.0 : 0.0);
+    if (is_val<value_int>(input)) return mk_val<value_float>(static_cast<double>(input->as_int()));
+    if (is_val<value_float>(input)) return mk_val<value_float>(input->as_float());
+    double d = 0.0;
+    if (is_val<value_string>(input) && py_parse_float(input->as_string().str(), d)) return mk_val<value_float>(d);
+    return val_default->is_undefined() ? mk_val<value_float>(0.0) : val_default;
 }
 
 static value default_value(const func_args & args) {
@@ -287,13 +481,46 @@ const func_builtins & global_builtins() {
             }
             return out;
         }},
+        {"dict", [](const func_args & args) -> value {
+            auto out = mk_val<value_object>();
+            out->has_builtins = true;
+            bool saw_pos = false;
+            for (const auto & arg : args.get_args()) {
+                if (is_val<value_kwarg>(arg)) {
+                    auto kwarg = cast_val<value_kwarg>(arg);
+                    out->insert(kwarg->key, kwarg->val);
+                } else {
+                    if (saw_pos) {
+                        throw raised_exception("dict() expected at most 1 positional argument");
+                    }
+                    saw_pos = true;
+                    if (is_val<value_object>(arg)) {
+                        for (const auto & pair : arg->as_ordered_object()) {
+                            out->insert(pair.first, pair.second);
+                        }
+                    } else if (is_val<value_array>(arg)) {
+                        for (const auto & item : arg->as_array()) {
+                            if (!is_val<value_array>(item) || item->as_array().size() != 2) {
+                                throw raised_exception("dict() iterable items must be 2-element pairs");
+                            }
+                            const auto & pair = item->as_array();
+                            out->insert(pair[0], pair[1]);
+                        }
+                    } else {
+                        throw raised_exception("dict() positional argument must be a mapping or iterable of pairs");
+                    }
+                }
+            }
+            return out;
+        }},
         {"strftime_now", [](const func_args & args) -> value {
             args.ensure_vals<value_string>();
             std::string format = args.get_pos(0)->as_string().str();
             // get current time
             // TODO: make sure this is the same behavior as Python's strftime
             char buf[100];
-            if (std::strftime(buf, sizeof(buf), format.c_str(), std::localtime(&args.ctx.current_time))) {
+            const std::tm * tm = args.ctx.current_time_utc ? std::gmtime(&args.ctx.current_time) : std::localtime(&args.ctx.current_time);
+            if (std::strftime(buf, sizeof(buf), format.c_str(), tm)) {
                 return mk_val<value_string>(std::string(buf));
             } else {
                 throw raised_exception("strftime_now: failed to format time");
@@ -468,11 +695,8 @@ const func_builtins & value_int_t::get_builtins() const {
             int64_t val = args.get_pos(0)->as_int();
             return mk_val<value_int>(val < 0 ? -val : val);
         }},
-        {"float", [](const func_args & args) -> value {
-            args.ensure_vals<value_int>();
-            double val = static_cast<double>(args.get_pos(0)->as_int());
-            return mk_val<value_float>(val);
-        }},
+        {"float", py_float_filter},
+        {"int", py_int_filter},
         {"safe", tojson},
         {"string", tojson},
         {"tojson", tojson},
@@ -489,11 +713,8 @@ const func_builtins & value_float_t::get_builtins() const {
             double val = args.get_pos(0)->as_float();
             return mk_val<value_float>(val < 0.0 ? -val : val);
         }},
-        {"int", [](const func_args & args) -> value {
-            args.ensure_vals<value_float>();
-            int64_t val = static_cast<int64_t>(args.get_pos(0)->as_float());
-            return mk_val<value_int>(val);
-        }},
+        {"float", py_float_filter},
+        {"int", py_int_filter},
         {"safe", tojson},
         {"string", tojson},
         {"tojson", tojson},
@@ -695,31 +916,8 @@ const func_builtins & value_string_t::get_builtins() const {
             res->val_str.mark_input_based_on(args.get_pos(0)->val_str);
             return res;
         }},
-        {"int", [](const func_args & args) -> value {
-            value val_input   = args.get_pos(0);
-            value val_default = args.get_kwarg_or_pos("default", 1);
-            value val_base    = args.get_kwarg_or_pos("base",    2);
-            const int base = val_base->is_undefined() ? 10 : val_base->as_int();
-            if (is_val<value_string>(val_input) == false) {
-                throw raised_exception("int() first argument must be a string");
-            }
-            std::string str = val_input->as_string().str();
-            try {
-                return mk_val<value_int>(std::stoi(str, nullptr, base));
-            } catch (...) {
-                return mk_val<value_int>(val_default->is_undefined() ? 0 : val_default->as_int());
-            }
-        }},
-        {"float", [](const func_args & args) -> value {
-            args.ensure_vals<value_string>();
-            value val_default = args.get_kwarg_or_pos("default", 1);
-            std::string str = args.get_pos(0)->as_string().str();
-            try {
-                return mk_val<value_float>(std::stod(str));
-            } catch (...) {
-                return mk_val<value_float>(val_default->is_undefined() ? 0.0 : val_default->as_float());
-            }
-        }},
+        {"int", py_int_filter},
+        {"float", py_float_filter},
         {"string", [](const func_args & args) -> value {
             // no-op
             args.ensure_vals<value_string>();
@@ -835,16 +1033,8 @@ const func_builtins & value_bool_t::get_builtins() const {
     };
     static const func_builtins builtins = {
         {"default", default_value},
-        {"int", [](const func_args & args) -> value {
-            args.ensure_vals<value_bool>();
-            bool val = args.get_pos(0)->as_bool();
-            return mk_val<value_int>(val ? 1 : 0);
-        }},
-        {"float", [](const func_args & args) -> value {
-            args.ensure_vals<value_bool>();
-            bool val = args.get_pos(0)->as_bool();
-            return mk_val<value_float>(val ? 1.0 : 0.0);
-        }},
+        {"int", py_int_filter},
+        {"float", py_float_filter},
         {"safe", tostring},
         {"string", tostring},
         {"tojson", tojson},
@@ -856,6 +1046,8 @@ const func_builtins & value_bool_t::get_builtins() const {
 const func_builtins & value_array_t::get_builtins() const {
     static const func_builtins builtins = {
         {"default", default_value},
+        {"float", py_float_filter},
+        {"int", py_int_filter},
         {"list", [](const func_args & args) -> value {
             args.ensure_vals<value_array>();
             const auto & arr = args.get_pos(0)->as_array();
@@ -951,9 +1143,9 @@ const func_builtins & value_array_t::get_builtins() const {
             return is_val<value_tuple>(val) ? mk_val<value_tuple>(std::move(arr)) : mk_val<value_array>(std::move(arr));
         }},
         {"selectattr", selectattr<false>},
-        {"select", selectattr<false>},
+        {"select", select_filter<false>},
         {"rejectattr", selectattr<true>},
-        {"reject", selectattr<true>},
+        {"reject", select_filter<true>},
         {"join", [](const func_args & args) -> value {
             args.ensure_count(1, 3);
             if (!is_val<value_array>(args.get_pos(0))) {
@@ -978,10 +1170,7 @@ const func_builtins & value_array_t::get_builtins() const {
                         val_arr = val_arr->at(attribute);
                     }
                 }
-                if (!is_val<value_string>(val_arr) && !is_val<value_int>(val_arr) && !is_val<value_float>(val_arr)) {
-                    throw raised_exception("join() can only join arrays of strings or numerics");
-                }
-                result += val_arr->as_string().str();
+                result += is_val<value_string>(val_arr) ? val_arr->as_string().str() : py_str(args.ctx, val_arr);
                 if (i < arr.size() - 1) {
                     result += delim;
                 }
@@ -1142,6 +1331,8 @@ const func_builtins & value_object_t::get_builtins() const {
 
     static const func_builtins builtins = {
         // {"default", default_value}, // cause issue with gpt-oss
+        {"float", py_float_filter},
+        {"int", py_int_filter},
         {"get", [](const func_args & args) -> value {
             args.ensure_count(2, 3);
             if (!is_val<value_object>(args.get_pos(0))) {
@@ -1238,6 +1429,8 @@ const func_builtins & value_none_t::get_builtins() const {
     };
     static const func_builtins builtins = {
         {"default", default_value},
+        {"float", py_float_filter},
+        {"int", py_int_filter},
         {"tojson", tojson},
         {"string", tostring},
         {"safe", tostring},
@@ -1399,6 +1592,36 @@ void global_from_json(context & ctx, const nlohmann::ordered_json & json_obj, bo
     }
 }
 
+// Python's float repr, which json.dumps also writes: the shortest digits that round-trip,
+// in exponent form below 1e-4 and from 1e16 on.
+std::string float_repr(double v) {
+    if (std::isnan(v)) return "nan";
+    if (std::isinf(v)) return v < 0 ? "-inf" : "inf";
+    char buf[32];
+    char * end = std::to_chars(buf, buf + sizeof(buf), v, std::chars_format::scientific).ptr;
+    std::string sci(buf, end);
+    std::string out;
+    size_t i = 0;
+    if (sci[0] == '-') { out.push_back('-'); i = 1; }
+    size_t e = sci.find('e');
+    std::string digits;
+    for (size_t k = i; k < e; ++k) if (sci[k] != '.') digits.push_back(sci[k]);
+    int exp = std::stoi(sci.substr(e + 1));
+    int n = static_cast<int>(digits.size());
+    if (exp < -4 || exp >= 16) {
+        out += digits[0];
+        if (n > 1) out += "." + digits.substr(1);
+        std::string mag = std::to_string(exp < 0 ? -exp : exp);
+        out += exp < 0 ? "e-" : "e+";
+        if (mag.size() < 2) out.push_back('0');
+        return out + mag;
+    }
+    int point = exp + 1;
+    if (point <= 0) return out + "0." + std::string(-point, '0') + digits;
+    if (point >= n) return out + digits + std::string(point - n, '0') + ".0";
+    return out + digits.substr(0, point) + "." + digits.substr(point);
+}
+
 // recursively convert value to JSON string
 // TODO: avoid circular references
 static void value_to_json_internal(std::ostringstream & oss, const value & val, int curr_lvl, int indent, const std::string_view item_sep, const std::string_view key_sep, bool sort_keys) {
@@ -1416,7 +1639,7 @@ static void value_to_json_internal(std::ostringstream & oss, const value & val, 
     } else if (is_val<value_int>(val)) {
         oss << val->as_int();
     } else if (is_val<value_float>(val)) {
-        oss << val->as_float();
+        oss << float_repr(val->as_float());
     } else if (is_val<value_string>(val)) {
         oss << "\"";
         for (char c : val->as_string().str()) {

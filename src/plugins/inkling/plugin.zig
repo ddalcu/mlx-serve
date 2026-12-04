@@ -208,7 +208,7 @@ fn denseOf(r: *loader.Reader, o: *loader.Owned, c: *const config.Config, i: u32)
     var gate = try r.proj(try r.name(&nb, "layers.{d}.mlp.gate_proj", .{i}), c.hidden_size);
     var up = try r.proj(try r.name(&nb, "layers.{d}.mlp.up_proj", .{i}), c.hidden_size);
     const down = try r.proj(try r.name(&nb, "layers.{d}.mlp.down_proj", .{i}), c.intermediate_size);
-    const gu = if (gate.s.ctx != null) try loader.join(o, &.{ &gate, &up }, r.s) else b.linear.Joined{};
+    const gu = if (gate.s.ctx != null) try loader.join(r, o, &.{ &gate, &up }) else b.linear.Joined{};
     for ([_]Linear{ gate, up, down }) |l| try o.linear(l);
     const gain = try r.share(try r.name(&nb, "layers.{d}.mlp.global_scale", .{i}));
     if (gain.ctx != null) try o.own(gain);

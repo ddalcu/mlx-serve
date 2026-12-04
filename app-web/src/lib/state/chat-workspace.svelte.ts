@@ -5,7 +5,7 @@ import { t } from "../i18n/i18n";
 import { audioDefaults, audioProfile, buildAudioRequest } from "./audio-state.svelte";
 import { ChatController, SessionStore } from "./chat-state.svelte";
 import { browserTools } from "./chat-tools";
-import { playSpeech, VoiceLoop, voiceAvailable, type Recognition } from "./chat-voice.svelte";
+import { playSpeech, unlockSpeechAudio, VoiceLoop, voiceAvailable, type Recognition } from "./chat-voice.svelte";
 import { defaultModel, loadNotice, type Connection } from "./connection.svelte";
 import { imageProfile } from "./image-state.svelte";
 
@@ -273,7 +273,8 @@ export class ChatWorkspace {
     this.voiceModel = model.id;
     this.voiceName = voiceName;
     const client = this.client(),
-      session = this.c.active;
+      session = this.c.active,
+      audio = unlockSpeechAudio();
     this.voice = new VoiceLoop({
       recognition: () => new Recognition(),
       send: async (text, signal) => {
@@ -291,7 +292,7 @@ export class ChatWorkspace {
         const request = buildAudioRequest(model, { ...audioDefaults(model), prompt: text, voice: this.voiceName });
         return (await audioRequest(client, request.path, request.body, { signal, timeoutMs: 600000 })).blob;
       },
-      play: playSpeech,
+      play: (blob, signal) => playSpeech(blob, signal, audio),
       stopChat: () => this.c.stop(),
       changed: () => {},
     });

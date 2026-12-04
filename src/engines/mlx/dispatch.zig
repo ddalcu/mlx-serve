@@ -56,6 +56,7 @@ pub fn ownsModuleDecodeState(self: *const Transformer) bool {
     }
     // A pipeline rank 0's worker holds the later layers' per-request state.
     if (intree.trunk(self)) |t| if (t.dist_peer != null) return true;
+    if (self.plugin) |b| if (b.dist_peer != null) return true;
     return false;
 }
 
@@ -123,6 +124,7 @@ pub fn forward(self: *Transformer, token_ids: mlx.mlx_array) !mlx.mlx_array {
 }
 
 pub fn forwardWith(self: *Transformer, ctx: *ForwardCtx, token_ids: mlx.mlx_array) !mlx.mlx_array {
+    if (ctx.prefilled) |row| return row.take(ctx, token_ids);
     if (ctx.batch_slots == null) try self.ssmGroupRelease(ctx);
     if (self.plugin) |b| return plugin_driver.forward(self, b, ctx, token_ids);
     return error.PluginDeclinedNoLegacy;
@@ -147,6 +149,21 @@ test "ownsModuleDecodeState covers every module-owned arch" {
     t.plugin = null;
     t.rht = null;
     try testing.expect(!t.ownsModuleDecodeState());
+
+    // A plugin bound to a distributed pipeline peer (`Bound.dist_peer`) owns remote worker cache state.
+    var table: abi.ModelTable = undefined;
+    var binding: @import("plugin/config.zig").Binding = .{ .table = &table, .parsed = .{} };
+    var dummy_model: u8 = 0;
+    var bound: plugin_driver.Bound = .{
+        .table = &table,
+        .model = &dummy_model,
+        .dist_peer = null,
+    };
+    t.config = .{ .plugin = &binding };
+    t.plugin = &bound;
+    try testing.expect(!t.ownsModuleDecodeState());
+    bound.dist_peer = @ptrFromInt(0x1000);
+    try testing.expect(t.ownsModuleDecodeState());
 }
 
 test "every optional pointer on Transformer is declared module-owned, shared read-only or engine-owned" {

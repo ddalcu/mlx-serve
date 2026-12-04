@@ -237,5 +237,5 @@ done
 
 echo
 echo "Results: $PASS passed, $FAIL failed ($RAN models ran)"
-[ "$RAN" -eq 0 ] && { echo "SKIP: no fleet models found on this machine"; exit 0; }
+[ "$RAN" -eq 0 ] && [ "$FAIL" -eq 0 ] && { echo "SKIP: no fleet models found on this machine"; exit 0; }
 [ "$FAIL" -eq 0 ]

@@ -119,6 +119,7 @@ fn preloadTextCpuState(allocator: std.mem.Allocator, io: std.Io, model_dir: []co
 
     config.applyTokenizer(tok, cc.eos_token);
     if (config.radio_vision) cc.video_placeholder = "<img>";
+    cc.media_ids = config.mediaPlaceholderIds();
 
     return .{ .config = config, .tok = tok, .chat_config = cc };
 }
@@ -194,7 +195,7 @@ pub fn buildGgufStubCpuState(allocator: std.mem.Allocator, engine: gguf_meta.Eng
         .unicode_to_byte = std.AutoHashMap(u21, u8).init(allocator),
         .bos_id = null,
         .eos_id = null,
-        .parsed_json = null,
+        .string_slab = null,
     };
     errdefer tok.deinit();
 

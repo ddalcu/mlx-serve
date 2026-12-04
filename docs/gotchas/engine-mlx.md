@@ -53,6 +53,23 @@ clamps an inflated snapshot to the matched length`.
 Defect: reusing a cache whose generated tool-call tokens are not in `cached_prompt_ids` corrupts attention. Fix:
 invalidate after tool calls and pad-only generations.
 
+### An agent's long answers fell out of the cache because the next prompt spelled them in other tokens
+Defect: in a Ship Score run on Inkling 2 three requests restored nothing (18K, 31K and 62K tokens prefilled cold),
+each right after a long `write` call. Cause: the model samples at temperature 1 with no top-p, and its answer spelled a
+comment's dashes `" ----" "--------"` where encoding the same text gives `" " "--------" "----"`; the re-rendered turn
+left the cached tokens there, and on its sliding rings no checkpoint near that point could restore. Fix: before the
+lookup the prompt takes the cached entry's spelling wherever the bytes agree (`respell`, `HotPrefixCache.respellPrompt`;
+never across an added token, never for a greedy or seeded request). Guard: the `respell:` tests in `prefix_cache.zig`.
+
+### The same misses came back in sessions with screenshots, and each one re-read the whole prompt
+Defect: a pi session on Inkling 2 with 64 screenshots cold-prefilled ten prompts of 47K to 440K tokens (15 minutes),
+each diverging inside the previous answer. Cause: `respell` skipped any prompt with media, since a respelled answer
+moves every image after it; and the fallback, the previous prompt's end checkpoint, had been thinned away: the cap
+spread 16 checkpoints over the whole prompt, though a sliding ring restores nothing below its floor. Fix: `respell`
+moves each media span with the run that carries it (refused when one starts inside a respelled run; M-RoPE prompts
+stay out), and `mergeCheckpointLists` drops checkpoints below the entry's `ringFloor` before the cap thins. Guards:
+`respell: an image after a respelled answer…`, `HotPrefixCache: a sliding entry's checkpoint cap keeps…`.
+
 ### Sliding layers keep the full buffer; the view is what is trimmed
 Defect: (design) Gemma 4 E4B's 512-token window. Fix: the buffer keeps every row, as mlx-lm's `RotatingKVCache` does;
 `slidingViewFor` sizes the view the forward reaches (`window + q_len - 1`), at prefill too (it was once decode-only,
@@ -92,6 +109,15 @@ superseded was parked and written as well. Fix: the idle flush leaves a module t
 write it, and a commit cancels the unwritten export of what it extends or replaces (`superseded`, not a loss). A
 crash loses the cached state of a conversation that never paused: it prefills once. Guard: `a module tip is written
 once it has gone quiet`, `a turn's commit drops the unwritten export of the state it supersedes`.
+
+### The #1124 quiet period covered module records only; native KV + SSM records still wrote every turn (#1439)
+Defect: ~720 GB a day of SSD writes on Qwen3.8 Flash Next, after the #1124 fix. Cause: the quiet gate read
+`e.module != null`, and a native record was written twice per turn anyway: by the finish path (`flushPendingDisk`)
+and by the idle loop; each turn re-renders the previous answer, so every turn kept its own record. Fix:
+`native_quiet_ms` (the server sets 60 s): the finish path leaves native records to the idle loop, which writes one
+only once its conversation has been quiet that long and never one a newer record covers to within a chunk
+(`supersededNative`); an eviction writes a fresh one on its way out of RAM; a shutdown writes the rest. Guard: `a
+native record is written once its conversation goes quiet or leaves RAM`.
 
 ### A warm turn that could not share its prefix was refused (PR #518)
 Defect: a 46k-of-47.7k-warm agent turn on a 64 GB Mac got `PrefillDoesNotFit`. Cause: off SSD-first a restore shares
@@ -323,6 +349,13 @@ Defect: two-chunk plans paid a mid-pipeline sync the cost surface could not see,
 extension horizon forever. Fix: an extension dry-spell gate fed by realized extensions; one extension position stays
 reachable while the base pays. Refit costs only on saturated sweeps whose realized `m_avg` equals the depth; thermal
 soak lies (same-session ratios only).
+
+### A DSpark tape left the recording when the GPU was busy
+Defect: the V4.1 DSpark tape test failed once in the deepseek_v41 filter (round 2 `[5, 0, 5, 15]` for `[5, 0, 7, 14]`).
+Cause: the drafting backoff learns from each round's wall time; a round slowed by the parallel test steps owed a plain
+round. Pinning the learned plain cost did not help: the clock fed it. Fix: tape tests decode on `clock.Frozen`
+(`sdk/testing/clock.zig`), and spec decisions time rounds on the generator's `timer.io` only. Guard: the slow-machine
+DSpark test; lint pins on `spec/`.
 
 ## Allocator, dtypes, kernel arguments
 
@@ -792,6 +825,18 @@ Defect: `MLX_SERVE_FORCE_BATCHED=1` at one slot still has `batch == 1`, which ar
 QK-norm gates that real N>1 does not. Fix: `tests/test_batched_equivalence.sh` runs a real two-stream arm and both
 kernels log `[batched] ... engaged (slots=N)`; an arm whose curls did not overlap reports NOT-RUN.
 
+### A plain row in the batched tick skipped the serial step's per-tick guards
+Defect: a plain request decoding beside others ran a repetition loop to `max_tokens` that the same request alone had
+cut (`[loop-stop]`); its `reasoning_budget_tokens` never closed the thought and `tool_choice: required` never forced
+the call. Cause: `loopGuardTick` (the loop cut, then `thinkBoundTick` and `toolForceTick`) opens the serial step and the
+MTP and DSpark group rounds; the split loop sent a plain row straight to `runBatchedDecodeTick`. Fix: `guardSpentTick`
+runs it on every batchable row first, and on a crowded MTP group's rows (`mtp_plain_tick`) before they join the plain
+tick; a row whose guard spent the tick sits the group out, and a guard failure fails that row alone. A batched row's
+forced commit forwards its pending token inside the span's chunk (the serial step forwarded it alone), so a hybrid
+trunk's answer after the commit can round differently from the serial step's. Guards: `test_batched_tick_guards.sh`,
+`a batched row whose per-tick guard fails errors alone and the tick returns`, `a crowded MTP row runs the per-tick
+guards before it joins the batched tick`.
+
 ### DSpark on LFM2.5: three silent zeros
 Defect: LFM2.5 DSpark drafters loaded nothing, or engaged at near-zero acceptance, without an error. Cause: the
 contract splits across root and `dflash_config`; a hybrid veto aimed at the Gemma drafter blocked every hybrid trunk
@@ -998,7 +1043,11 @@ padded 59k rows per tick. Fix: `KVCache.kvLenForBatching` reads the first attent
 ### PLE prefill measures table reads, never infers residency
 Defect: a cold 29.8 GiB n-gram table gave 1.6-3.0 s TTFT after startup though the KV was short; one slow sample later
 put a warm table on the slower pool (#821). Fix: `NgramTable.calibrateArm` measures both read arms on the inference
-thread before and after warming, median of 5 trials; explicit overrides win.
+thread before and after warming, median of 5 trials; explicit overrides win. A warm verdict could still hold a boot on
+the slower pool (#1392): the serial arm sampled the table's first half and the pool its second, which the page cache
+can hold unequally. Fix: the arms sample alternate stripes of the whole table, and a POOLED warm verdict is re-measured
+on fresh rows (6 times at most) until one reads SERIAL. Guard: `ngram prefill calibration: both arms sample the whole
+table ...`, `... a POOLED warm verdict is re-measured ...`.
 
 ### A contaminated round-cost cell that no trial could re-measure
 Defect: the 27B pack benched 51 tok/s on a day it did 66: a persisted w2 cell read 3x w1, so the plan never left width
@@ -1624,30 +1673,143 @@ Defect: Inkling 2's agent run on an M5 re-prefilled its whole ~100k-token contex
 `sliding ring holds rows from ...; match ... falls behind them`. Cause: the native drafter's round kept every draft
 the trunk agreed with, a stop token and a draft after it included; the decode-end entry then held tokens the
 conversation never contains, the next prompt matched one or two short of its end, and the nearest checkpoint below
-that sat behind the sliding ring. Fix: the engine hands a round the request's stop ids (`Forward.stop_ids`) and the
-drafter verifies nothing after one (`draftsToVerify`). Guards: `plugin native drafter: a round is handed the
-request's stop ids`, `inkling2 draft: a round proposes no draft after a stop`.
+that sat behind the sliding ring. A kept stop alone still left the live state one row past the committed length,
+which `rollbackSsmTo` cannot undo after a drafted round, so no decode-end entry was written. Fix: the engine hands a
+round the request's stop ids (`Forward.stop_ids`) and the drafter never verifies one (`draftsToVerify`): the trunk's
+token carries the stop. Guards: `plugin native drafter: a round is handed the request's stop ids`, `inkling2 draft: a
+round never verifies a stop`.
 
-### A CUDA custom kernel ran another dtype's code
-Defect: on CUDA an Inkling 2 visit's conv state came out wrong by whole units (max diff 5.26) the first time a kernel
-that had run on f32 rows was launched on bf16 ones.
-Cause: MLX's `cuda_kernel` keeps a compiled module by its name and template arguments, while the signature it
-generates types each pointer from the array it is handed. A kernel with no dtype template argument for an input
-(`state.metal` reads its rows by their own type) reused the f32 module and read bf16 bytes as floats. The same source
-is right on Metal.
-Fix: `launchCuda` (`plugins/inkling2/kernels.zig`) adds every input's and output's dtype to the launch as template
-ints (`MSL_TYPES0..`, four bits each), so each signature is a module of its own. MLX's key is unchanged.
-Guard: `inkling2 kernels: the expert tail kernels serve the stream and the conv state of the chain they replace` (f32
-rows, then bf16, through `state`).
+### A round priced on a clock inside the request read 93 or 208 tok/s by seed
+Defect: Inkling 2's sampled requests ran at plain-decode speed or at twice it depending on the seed and the boot,
+and five separate pieces of code priced a round (the plugin's own row costs and widths, the engine's doubling
+backoff, a plain-step average, a copy-landing average). Cause: each fed wall-clock samples of live rounds back into
+the next decision, so one slow round, or a warm-up's compile, moved a request onto another path, and what it then
+measured kept it there. Fix: `sdk/spec/rounds.zig`. A load times the model's rounds once, by draft count, with a
+request of its own (`rounds.Timing`, `warm_requests.timeRounds`); a request counts what its own rounds kept
+(`Acceptance`, `CopyStats`) and runs the copy, the drafter's block or the plain step with the most expected tokens
+per ms (`Controller.choose`). Nothing reads a clock inside a request, so with one ladder a seeded request makes the
+same choices again; boots time their own ladders (within 1%), so a choice near a tie can still differ across boots.
+A plain step is timed as the mean of a run of pipelined ticks, never the least one. Guards: `Timing: a cell keeps
+the least of its timed rounds`, `Controller: plain when no round pays`, `plugin native drafter: no rounds before the
+load's timing request`.
 
-### A llama.cpp bump took the process down on the first MTP draft
-Defect: after the `b11429` -> `b12119` pin bump, any GGUF drafting with an MTP head aborted mid-request with
-`llama-graph.cpp:224: GGML_ASSERT(ubatch->embd_state && "this graph requires a state embedding")`. Cause: llama.cpp
-split a batch entry's INPUT embedding from the extra hidden a later stage carries, and the NextN draft graph now reads
-only the latter; the shim still passed the trunk's hidden through `llama_batch_ext_set_embd_token`. Fix: both draft
-sites in `lib/llama_shim/llama_shim.cpp` use `llama_batch_ext_set_embd_state`, as llama.cpp's own `common_batch` does
-for MTP. Guard: `the contract holds on a real GGUF drafting with an MTP head` (`MLX_SERVE_TEST_LLAMA_GGUF`) — every
-other real-GGUF arm ran without drafts, so a whole-process abort passed CI.
+### A drawn draft block cut before its stop id ended sampled turns less often than the model does
+Defect: a native drafter's sampled round dropped a drafted stop id and everything after it before the verify, as a
+greedy round does. Cause: a greedy block is a function of the context, so cutting it changes nothing; a drawn block
+is a sample, and the accept rule (keep with min(1, p/q), else draw the residual) is exact only if every drawn draft
+is tested. A dropped stop was replaced by a fresh draw from the trunk, so the stop needed two draws to land: where
+drafter and trunk both gave it 0.5, the turn ended a quarter of the time. Fix: a drawn block ends ON its stop
+(`draftsToVerify` in the plugin), the engine tests it like any draft, and an accepted stop becomes the pending token
+(`stopPending`), so its row is never committed. Rule: no cut of a drawn block may depend on what was drawn. Guards:
+`an accepted stop id is the pending token`, `inkling2 draft: only a drawn block verifies a stop`.
+
+### A prompt's rate fell by a third by 64K because its attention kernel did not use the tensor units
+Defect: Inkling 2's prompt processing read 4,900 tok/s at 4K and 3,200 at 64K on an M5 Ultra.
+Cause: the 8 global visits cost time per (row, key) pair, so a prompt's total grows with its square, and their read was
+an 8x8-SIMD-matrix flash kernel (`relattn.metal`); fitting
+tokens/s against length (time a token = a + c x length) showed the same `a` and a `c` 4x larger. Fix:
+`relattn_nax.metal`, the same read as `matmul2d` ops on the tensor unit (7.2K 5,130 -> 5,840 tok/s, 28.7K 4,275 -> 5,648,
+57K 3,414 -> 5,110), the old kernel kept where there is no NAX. Rule: a prompt rate that falls with length is the attention
+kernel; fit `a + c x length` before looking anywhere else. Guards: `a prompt's rows read on the tensor unit are the masked
+chain's`, the `relattn_nax` contract cases.
+
+### A default-on switch read with `env.on` was off in every server that did not set it
+Defect: the batched group rounds of a served drafter (`MLX_SERVE_NATIVE_GROUPS`, registered default `on`) never ran in a plain
+`mlx-serve --serve`: eight simultaneous requests all yielded speculation to plain batched decode after two ticks. Cause:
+`env.on` is "set and not 0", so an unset variable reads off, and every A/B passed `=1` explicitly. Fix: `env.notOff` reads a
+default-on switch (on unless `0`). Rule: a switch whose registered default is on is read with `notOff`, and a bench boots the
+default arm without the variable. Guard: `notOff: a default-on switch is off only at 0, where on reads unset as off`.
+
+### The same greedy request answered differently the second time
+Defect: on Inkling 2 a repeated temperature-0 request changed its text within 200 tokens for 10 of 12 prompts (3 of 12
+before the drafter's state carried over), and a seeded sampled one never repeated. Cause: a request that repeats a
+finished one adopted its drafter state (context rows, calibration) and copied its answer as drafts, so its rounds
+lined up differently; a verify row's logits differ from another alignment's in the low bits (bf16), and a near-tie
+token flips. Fix: a greedy or seeded request (`SamplingParams.repeats`) adopts nothing and copies no earlier answer;
+an unseeded sampled one keeps both. Rule: state carried between requests may speed a request up, never change what
+a request that asks to repeat reads. Beside other requests a group still follows arrival order. Guard: `plugin native
+drafter: only an unseeded sampled request continues an earlier one`.
+
+### A kernel template argument that carried a launch's rows filled the proof table, and every launch then paid an evaluation
+Defect: Inkling 2's decode ran 10 ms a round slower for the life of a process, from the first boot of a build (its warm
+requests) or after a few dozen distinct prompt lengths: an 18 ms verify took 28. Cause: the conv kernels took the rows
+a slot (`RPS`) as a template argument, so every prompt length was a new instantiation; `kernels.zig` proves a wide
+threadgroup once per instantiation in a 256-entry table, and a full table re-proves, one synchronous evaluation a launch.
+Fix: the kernels read the count from their inputs' shapes, and the table holds 2048. Rule: a template argument never
+carries a launch's shape. Guard: `inkling2 kernels: a forward of another length instantiates no kernel anew`.
+
+### A turn that left a long answer early re-read the whole context on a sliding-ring model (#1291)
+Defect: Inkling 2 agent sessions re-prefilled 67k-235k tokens on 29 of 462 turns (`hybrid miss (no checkpoint ≤ 90183
+of 90552)`, `sliding ring holds rows from 88032`); Gemma 4 26B re-prefilled the whole context on EVERY follow-up after a
+reply past ~2K tokens (its template drops the thought, so the history leaves the reply at its first token). Cause: decode
+moves every sliding ring past the window a restore at the prompt's end reads, so no state below the match was
+restorable. Fix: the prefill keeps the rings' window at the prompt's end (`KVCache.ringTail`; a hybrid's at its last
+checkpoint), the entry holds it while its own rings cannot restore there (`Entry.ring_tail`, billed) and the restore
+binds it (`restoreRingTail`). Guards: `HotPrefixCache: a prompt that leaves a long answer early restores the rings' rows
+kept at its prompt end`, `... a plain-attention ring restores at the prompt's end after a long answer moved it`.
+
+### The advertised context was not the context the load served (13 one-path fixes)
+Defect: a DeepSeek-V4.1 EXL3 streamed pack advertised 1,048,576 while its bank was billed for 262,144; a 300K prompt
+prefilled 32 chunks, then failed with a 500 that named neither number. Other rows: a llama.cpp stub at the trained
+length the load never opened, an outside engine under `--ctx-size`, a reload re-pinned from the memory of that moment.
+Cause: ten places picked a context from their own inputs; the host advertised its pick before the runtime made its own,
+and a plugin bank had no way to report back (#1131 deleted the one that existed). Fix: one owner
+(`host/registry/served_context.zig`) decides one record per entry from static inputs, asks engines (`context_for`) and
+plugins (`LoadCtx.reportGrant`), confirms before ready; every reader reads it. A plugin built before the grant still
+loads: it serves the context it was asked for, and the host warns that it should report. Rule: no code but the owner computes,
+clamps or writes a context. Guards: the `decide`/`confirm`/`begin` tests, `dsv41 bank: the host's ask reaches the bank`.
+
+### A music model loaded beside DeepSeek-V4.1 made every agent turn re-read 277k tokens
+Defect: after an agent generated one ACE-Step clip, each DeepSeek-V4.1 turn prefilled its whole ~277k-token context
+cold (1:14 a turn, from ~1 s). Cause: the load re-clamped the hot cache against free memory (`budget revised 2048 -> 0
+MB`); a module-state model reuses a prefix only through a ~1 GB snapshot, so every commit was declined, and the idle
+media model held the room until something unloaded it. Fix: a prefill whose cache a revise cut by over a quarter
+first unloads the least recently used idle media model, one per cut, then re-clamps grow-only (`reclaimSqueezedCache`,
+`squeezed_from`); a media job that grew active memory re-checks the budgets, since the weights land at the first job.
+Guard: `a squeezed hot cache takes its room back from an idle media model, never a held one or a chat model`.
+
+### Concurrent greedy requests answered differently from a solo run
+Defect: two identical temperature=0 requests gave different answers from each other and from one request alone.
+Cause: concurrent requests batch-decode, and a batched group is not row-exact across batch widths — the batched
+attention arm reduces in a different order than the solo arm (~1e-4), so a near-tie argmax flips; a slot that joins
+mid-generation also sits at a different decode position than a solo run ever visits. Fix: `--no-batched-decode` holds
+every slot single-flight, one request decoding at a time per model on the serial path. Rule: `--max-concurrent` sizes
+the queue and boundary admission, never the decode path; determinism is the flag's job. Guards: the `slotSingleFlight`
+test + the `--no-batched-decode` arm of `tests/test_batched_equivalence.sh`.
+
+### One request held for memory stalled every request admitted beside it (#1399)
+Defect: with many live agent requests, a small request waited minutes behind a large one while memory sat free and
+nothing prefilled. Cause: an admitted batch prefills smallest uncached tail first, but the live-memory hold bills the
+cold prompt; a warm long conversation (tiny tail, large bill) led the batch, was held, and the prefill loop put it and
+every slot behind it back in `pending` unevaluated, every tick, until a live request ended. Fix: a held slot alone goes
+back to `pending` (ahead of what was queued, in batch order, its index clamped since a held slot can leave mid-batch)
+and the loop tries the rest (`prefillBatch`). Skipping it unbounded starves it under steady traffic (newcomers keep the
+live set busy), so after `HELD_DRAIN_AFTER_NS` (10 s) held, the rest go back with it and the live set drains.
+Guards: the three `prefillBatch` tests in `step.zig`, `tests/test_admission_held_batch.sh`.
+
+### A drafter's rejected rows stayed in the engine's cache
+Defect: a plugin drafter that verifies on the engine's cache (Hy4's DFly2) failed its second round
+(`Hy4fDflyHistoryLength`); plain ticks after a round read the rejected drafts as context, and a reply that ended there
+stored a shifted prefix entry. Cause: two rules for one fact. The drafter appended every verified row and expected the
+host to drop the rejected ones; the host had moved to "the plugin commits through the caches" (Inkling 2 appends only
+the kept rows) and only copied the round's position into `cache.step` and `moe_seq_offset`. `CacheOps` has no truncate,
+and nothing told the plugin which rule held. Fix: one owner, `settleNativeRound`, ends every greedy and sampled round:
+the position must be the start plus the tokens committed, no layer may hold fewer rows, the rows past it are dropped,
+and both counters follow. Group rounds (`step_group`, `verify_group` and `finish_group`) settle each slot through the
+same step. The rule is on `NativeDrafter`; `Forward.settles_round` says the host keeps it. Guards: `plugin native
+drafter: a drafter on the engine's cache verifies several rows and the rejected ones leave the cache`, `... the cache a
+drafted request leaves restores to the plain stream`, `... a sampled round's finish leaves the committed rows only`,
+`... a round that appends less than it commits fails`, `... a fused group round leaves each slot's layers and counters
+at its round's position`, `... a split group round leaves each slot's layers and counters at its round's position`,
+`plugin driver: a native round that reports a position other than its start plus its tokens fails`.
+
+### A one-launch kernel that spins on another threadgroup hung an M1
+Defect: the Qwen4 hc read fused its norm/down and up/mix launches into one grid; up/mix threadgroups spun on a device
+counter until every down partial landed. Roles came from an arrival ticket, so every producer had started before any
+waiter spun, and it passed on an M5 Ultra (bit-equal, two concurrent launches covered). On a 7-core M1 its multi-row
+test never returned: the process sat in `Event::wait` at 0% CPU. Cause: the forward-progress argument assumes running
+threadgroups always finish and device writes become visible to spinning reads; Metal guarantees neither. It was also
+flat on the Ultra. Fix: dropped; the two launches stay. Rule in `src/engines/mlx/AGENTS.md`.
 
 ### The MLX GGUF path declined every file on CUDA, and its own types declined it back
 Defect: `--mlx-gguf` was Metal-only, so on CUDA a GGUF fell back to llama.cpp and mlx-serve's own engine (prefix-cache

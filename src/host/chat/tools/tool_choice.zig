@@ -25,6 +25,11 @@ pub fn toolsDeclare(tools: ?std.json.Value, name: []const u8) bool {
     return false;
 }
 
+pub fn declaresTools(tools: ?std.json.Value) bool {
+    const t = tools orelse return false;
+    return t == .array and t.array.items.len > 0;
+}
+
 fn toolName(t: std.json.Value) ?[]const u8 {
     if (t != .object) return null;
     const holder = if (t.object.get("function")) |f| f else t;
@@ -46,13 +51,24 @@ pub fn narrowForced(forced: ForcedTool, tools: ?std.json.Value) ForcedTool {
 /// or null for a dialect we cannot spell (the instruction line alone asks then).
 pub fn forcedToolOpener(allocator: std.mem.Allocator, template: []const u8, forced: ForcedTool) !?[]u8 {
     // The pair, escaped or literal: Llama 3.1 spells a different `<function=` dialect.
-    if (std.mem.indexOf(u8, template, "<tool_call>\\n<function=") == null and
-        std.mem.indexOf(u8, template, "<tool_call>\n<function=") == null) return null;
-    return switch (forced) {
-        // Not past `=`: the pre-tokenizer joins it to the name (`=get`), so a lone `=` steers the name.
-        .any => try allocator.dupe(u8, "<tool_call>\n<function"),
-        .name => |n| try std.fmt.allocPrint(allocator, "<tool_call>\n<function={s}>\n", .{n}),
-    };
+    if (std.mem.indexOf(u8, template, "<tool_call>\\n<function=") != null or
+        std.mem.indexOf(u8, template, "<tool_call>\n<function=") != null)
+    {
+        return switch (forced) {
+            // Not past `=`: the pre-tokenizer joins it to the name (`=get`), so a lone `=` steers the name.
+            .any => try allocator.dupe(u8, "<tool_call>\n<function"),
+            .name => |n| try std.fmt.allocPrint(allocator, "<tool_call>\n<function={s}>\n", .{n}),
+        };
+    }
+    if (std.mem.indexOf(u8, template, "<ctrl3>") != null and
+        std.mem.indexOf(u8, template, "<ctrl4>") != null)
+    {
+        return switch (forced) {
+            .any => try allocator.dupe(u8, "<ctrl3>{\"name\":\""),
+            .name => |n| try std.fmt.allocPrint(allocator, "<ctrl3>{{\"name\":\"{s}\",\"arguments\":", .{n}),
+        };
+    }
+    return null;
 }
 
 /// Append tool definitions as a system prompt section.

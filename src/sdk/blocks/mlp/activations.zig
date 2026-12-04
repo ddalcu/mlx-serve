@@ -4,7 +4,6 @@
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const fused_activations = @import("fused_activations.zig");
-const bf16Scalar = @import("../../../mlx/array.zig").bf16Scalar;
 const scalarOf = @import("../../../mlx/array.zig").scalarOf;
 const all16BitPatterns = @import("fused_activations.zig").all16BitPatterns;
 const fusedClampedSwiGLU = @import("fused_activations.zig").fusedClampedSwiGLU;
@@ -17,12 +16,13 @@ const tableGateMul = @import("fused_activations.zig").tableGateMul;
 // ── Activation functions ──
 
 pub fn reluSquaredOp(x: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
-    const zero = bf16Scalar(0.0, s);
+    const zero = try scalarOf(0.0, mlx.mlx_array_dtype(x), s);
     defer _ = mlx.mlx_array_free(zero);
     var relu = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(relu);
     try mlx.check(mlx.mlx_maximum(&relu, x, zero, s));
     var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_square(&out, relu, s));
     return out;
 }
@@ -140,3 +140,37 @@ pub fn swigluClampLimit(swiglu_limit: f32, swiglu_clamp: bool) ?u32 {
 }
 
 pub const HiddenAct = enum { gelu_approx, gelu, silu, relu_sq };
+
+test "reluSquaredOp preserves float16 input dtype and matches float32 reference" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    const vals = [_]f32{ -3.5, -0.25, 0.0, 0.5, 1.5, 4.0 };
+    const sh = [_]c_int{@intCast(vals.len)};
+    const x32 = mlx.mlx_array_new_data(&vals, &sh, 1, .float32);
+    defer _ = mlx.mlx_array_free(x32);
+    var x16 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x16);
+    try mlx.check(mlx.mlx_astype(&x16, x32, .float16, s));
+
+    const y16 = try reluSquaredOp(x16, s);
+    defer _ = mlx.mlx_array_free(y16);
+    try mlx.check(mlx.mlx_array_eval(y16));
+    try std.testing.expectEqual(mlx.mlx_dtype.float16, mlx.mlx_array_dtype(y16));
+
+    var y16_as_f32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(y16_as_f32);
+    try mlx.check(mlx.mlx_astype(&y16_as_f32, y16, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(y16_as_f32));
+    const got = mlx.mlx_array_data_float32(y16_as_f32).?[0..vals.len];
+
+    const y32 = try reluSquaredOp(x32, s);
+    defer _ = mlx.mlx_array_free(y32);
+    try mlx.check(mlx.mlx_array_eval(y32));
+    try std.testing.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(y32));
+    const ref = mlx.mlx_array_data_float32(y32).?[0..vals.len];
+
+    for (got, ref) |g, r| {
+        try std.testing.expectApproxEqAbs(r, g, 1e-3);
+    }
+}

@@ -66,6 +66,8 @@ pub const ForwardCtx = struct {
     /// hybrid path (both fields) hands over the residual BEFORE the final
     /// norm: that is what the Nemotron-H head reads.
     capture_hidden_all: ?*mlx.mlx_array = null,
+    /// A batched prefill's rows for this prompt (`batched/prefill_rows.zig`): `forwardWith` reads them in place of forwarding.
+    prefilled: ?*@import("batched/prefill_rows.zig").Row = null,
     /// qwen4_exp: receives the PRE-mixer hyper-connection stream `[B, L,
     /// hc*hidden]` (all positions) — what the MTP head consumes.
     capture_stream_all: ?*mlx.mlx_array = null,
@@ -104,6 +106,9 @@ pub const ForwardCtx = struct {
     /// A prompt forward read at most at its last row's logits (no prompt logprobs): a model declaring
     /// `Caps.prompt_last_row` is asked for that row alone.
     last_row_logits: bool = false,
+    /// An interior prefill chunk whose logits and hidden rows are discarded: `owns_decode_state` plugins receive
+    /// `abi.Logits.none` with `want_hidden = false`.
+    no_logits: bool = false,
     /// The engine's prompt forwarding: a prompt chunk, or the split prefill's final-token span, which is one row and so
     /// reaches the plugin as `Mode.decode`. False from the first decode step on. Reaches plugins as `Forward.prefill`,
     /// which the calibration tap gates on: by mode alone, the last prompt token is dropped.
@@ -127,6 +132,9 @@ pub const ForwardCtx = struct {
     cp_sink: ?*const CheckpointSink = null,
     /// The caches a native drafter's open verify commits through at its finish (`NativeDrafter.verify`).
     native_slot: CacheSlot = undefined,
+    /// The position the open verify started from: its finish settles the caches from it, not from `cache.step`, which
+    /// the verify's own appends moved.
+    native_p0: u64 = 0,
     /// Qwen3-VL interleaved M-RoPE. `mrope_pos` is the server-computed flat
     /// [3 × mrope_total] i32 position-id table (axis-major: t,h,w rows), borrowed
     /// from the slot. `mrope_delta` shifts the scalar decode RoPE (decode tokens
@@ -165,6 +173,9 @@ pub const ForwardCtx = struct {
     kv_attn_fused: bool = false,
     /// The request's directional ablation (`abi.Forward.ablation`); null = none.
     ablation: ?@import("../../sdk/request/ablation.zig").Request = null,
+    /// The request's LoRA adapter (`--lora-module` alias, `SubmitParams.adapter_id`); the plugin forward
+    /// stamps it onto `abi.Forward.adapter_id`. 0 = the base model as loaded.
+    adapter_id: u64 = 0,
     /// Batched-embeddings: additive key-padding mask [B, 1, 1, T] consumed
     /// by the BERT encoder forward so padded positions never attend. Null
     /// (the default) keeps the unmasked single-sequence path.
@@ -209,6 +220,9 @@ pub const ForwardCtx = struct {
     /// A served model's id for this slot (`Forward.slots`), 0 until its first forward, and what its last `defer_host`
     /// forward left owed (`plugin/settle.zig`).
     plugin_slot: u32 = 0,
+    /// The request's first prompt forward names this earlier slot (`Forward.adopt_slot`); cleared once handed over.
+    adopt_slot: u32 = 0,
+    adopt_len: u64 = 0,
     plugin_owed: abi.Owed = .none,
 
     /// The shell's own sequence (`defaultCtx`, rebuilt per call): one id across its forwards.

@@ -11,6 +11,8 @@ normalized to −1 dBFS. Packs: `ddalcu/ACE-Step-1.5-XL-Turbo-MLX-Serve-{4bit,8b
 - `config.zig`: claims (`model_type: acestep`, complete once `text_encoder/model.safetensors` lands), bills.
 - `acestep.zig`: geometry parse (config.json + text_encoder/config.json), encoders, DiT, DCW, VAE, FSQ (cover),
   the ANE MLP seam (`--ane-audio`), the engine.
+- `kernels.zig`, `kernels/*.metal`, `contract.zig`: fused Metal kernels for Oobleck VAE (`snake`, `snake_res`,
+  polyphase `conv_t1` overlap-add) and DiT (`adaln`, `res_norm`, `qkv_rope`, `head_norm`, sliding-window FlashAttention).
 
 ## Request contract
 `prompt` (required), `lyrics`, `instrumental`, `vocal_language`, `bpm` [30, 300], `keyscale`, `timesignature`,

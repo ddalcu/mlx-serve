@@ -19,6 +19,12 @@ src/host/http/router.zig	if (!routeExists(path)) {	the route-existence 404 is an
 src/host/http/server.zig	conn_thread.detach();	every connection thread is detached after spawn
 src/host/api/chat_completions.zig	RequestMedia.init(allocator)	request media is owned by RequestMedia, never a handler-local list
 src/host/api/anthropic.zig	RequestMedia.init(allocator)	request media is owned by RequestMedia, never a handler-local list
+src/host/api/chat_stream.zig	parseToolCallsForRequest(allocator, toolParseText(gen_text, opens_think and !think_closed),	every surface parses tool calls from the text left after a template-opened thought, never the raw generation
+src/host/api/anthropic_stream.zig	parseToolCallsForRequest(allocator, toolParseText(gen_text, opens_think and !think_closed),	every surface parses tool calls from the text left after a template-opened thought, never the raw generation
+src/host/api/chat_completions.zig	parseToolCallsForRequest(allocator, toolParseText(final_text, opens_think),	every surface parses tool calls from the text left after a template-opened thought, never the raw generation
+src/host/api/responses/handler.zig	parseToolCallsForRequest(allocator, toolParseText(final_text, opens_think),	every surface parses tool calls from the text left after a template-opened thought, never the raw generation
+src/host/api/anthropic.zig	final_text = think_split.content;	every surface parses tool calls from the text left after a template-opened thought, never the raw generation
+src/host/api/*.zig	!parseToolCallsForRequest(allocator, gen_text,	every surface parses tool calls from the text left after a template-opened thought, never the raw generation
 src/engines/mlx/*.zig	sleep_inhibit.setActive(holdsSleepWhileParked(sch));	the inference loop drops the sleep assertion before it parks
 src/engines/mlx/scheduler.zig	coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path)	the cold-load LoadRequest re-applies the retained launch settings
 src/engines/mlx/load.zig	clamped_prefix_mem,	HotPrefixCache.initWithMem takes the clamped budget, never the raw launch flag
@@ -48,7 +54,7 @@ src/engines/mlx/admission/*.zig	ctxCacheShare(ctxSizingCacheReserve(config), cei
 src/engines/mlx/prefill.zig	.pinned_prefill_chunk = companyPrefillChunk(req_prefill_chunk,	the prefill loop's width comes from the request's chosen chunk, never xfm.config
 src/engines/mlx/prefill.zig	const pin = cfg.pinned_prefill_chunk;	the prefill width falls back to the model config's pin the guard billed
 src/engines/mlx/generate.zig	!xfm.config.pinned_prefill_chunk	the Transformer's config copy predates the pin; never read it there
-src/engines/mlx/admission/context.zig	pinPrefillChunk(config)	the prefill width is frozen at the top of pinAutoContext, before anything reads it
+src/engines/mlx/admission/context.zig	pinPrefillChunk(config)	the prefill width is frozen before the static memory limit bills it
 # Batching, KV and prefix cache.
 src/engines/mlx/batching/verdict.zig	t.ownsModuleDecodeState()	exclusive decode asks the transformer, never one hardcoded arch
 src/engines/mlx/batching/verdict.zig	!return t.dsv4 != null;	exclusive decode asks the transformer, never one hardcoded arch
@@ -111,7 +117,7 @@ src/engines/mlx/spec/mtp/ev_plan.zig	row.label	the MTP depth-cap resolver names 
 src/engines/mlx/spec/mtp/ev_plan.zig	mtp_depth_cap_logged	the MTP depth-cap resolver names its row once
 src/engines/mlx/finish.zig	logQsaArms();	every request-finalize seam that logs [spec-stats] also logs [qsa-arms]
 src/engines/mlx/step.zig	admitPendingTick(cand_buf[0..n_cands], live_buf[0..n_live], &admit_idx)	the pending drain admits through admitPendingTick
-src/engines/mlx/step.zig	.exclusive = slotExclusiveDecode(s)	a candidate's exclusive bit comes from the per-slot predicate
+src/engines/mlx/step.zig	.exclusive = slotSingleFlight(sch.no_batched_decode, s)	a candidate's exclusive bit comes from the per-slot predicate under the single-flight flag
 src/engines/mlx/step.zig	!to_prefill[n_prefill] = sch.pending.orderedRemove(0)	no path admits without the gate
 # Plugins.
 src/plugins/ltx/video.zig	!some(4)	LTX quant reads solve (bits, gs) from geometry, never a hardcoded width
@@ -138,3 +144,9 @@ src/plugins/qwen4_exp/kernels/qsa_attn_d_vload.metal	!(thread T*)&	a kernel rein
 src/kernels/quant/norm_rotate.metal	!(thread T*)&	a kernel reinterprets a uint4 through as_type (msv_unpack8, msv_pack8), never a thread-pointer pun
 src/kernels/quant/norm_rotate.metal	!(thread const T*)&	a kernel reinterprets a uint4 through as_type (msv_unpack8, msv_pack8), never a thread-pointer pun
 tests/*.sh	!-f "mlx-serve	a test script frees its port with srv_preclean, never a pkill pattern (it takes a server the script did not start)
+app/Sources/MLXServe/MLXServeApp.swift	.windowManagerRole(.principal)	resizable window scenes are principal windows, or an LSUIElement app cannot take them full screen
+src/host/api/*.zig	!get("tools") != null	tool mode and the tools thinking default need a non-empty top-level tools array (declaresTools)
+src/*.zig	!stdout().writer(	stdout is written with writerStreaming: a positional File.Writer starts at byte 0, so in a redirected file it overwrites what is already there
+src/*.zig	!stderr().writer(	stderr is written with writerStreaming: a positional File.Writer starts at byte 0, so in a redirected file it overwrites what is already there
+src/engines/mlx/spec/*.zig	![0].io)	a spec decision times rounds on the generator's clock (timer.io), which a tape test freezes, never a slot's
+src/engines/mlx/spec/*.zig	!Stopwatch.init(std.Io	a spec decision times rounds on the generator's clock (timer.io), never the process's

@@ -8,6 +8,7 @@ const crt = @import("../sdk/util/crt.zig");
 const os_mutex = @import("../sdk/util/os_mutex.zig");
 const builtin = @import("builtin");
 const log = @import("../sdk/util/log.zig");
+const system = @import("../sdk/util/system.zig");
 const kernels = @import("kernels.zig");
 
 // ── Opaque handle types ──
@@ -358,6 +359,8 @@ pub extern "c" fn mlx_array_data_float16(arr: mlx_array) ?[*]const f16;
 pub extern "c" fn mlx_array_data_bfloat16(arr: mlx_array) ?[*]const u16;
 pub extern "c" fn mlx_array_data_int32(arr: mlx_array) ?[*]const i32;
 pub extern "c" fn mlx_array_data_uint32(arr: mlx_array) ?[*]const u32;
+pub extern "c" fn mlx_array_data_uint16(arr: mlx_array) ?[*]const u16;
+pub extern "c" fn mlx_array_data_uint64(arr: mlx_array) ?[*]const u64;
 pub extern "c" fn mlx_array_data_uint8(arr: mlx_array) ?[*]const u8;
 
 // Distributed (mlx-c distributed.h / distributed_group.h); JACCL = RDMA over Thunderbolt 5
@@ -366,8 +369,8 @@ pub extern "c" fn mlx_distributed_group_new() mlx_distributed_group;
 pub extern "c" fn mlx_distributed_is_available(bk: ?[*:0]const u8) bool;
 pub extern "c" fn mlx_distributed_init(res: *mlx_distributed_group, strict: bool, bk: ?[*:0]const u8) c_int;
 pub extern "c" fn mlx_distributed_group_free(group: mlx_distributed_group) c_int;
-pub extern "c" fn mlx_distributed_group_rank(group: mlx_distributed_group) c_int;
-pub extern "c" fn mlx_distributed_group_size(group: mlx_distributed_group) c_int;
+pub extern "c" fn mlx_distributed_group_get_rank(res: *c_int, group: mlx_distributed_group) c_int;
+pub extern "c" fn mlx_distributed_group_get_size(res: *c_int, group: mlx_distributed_group) c_int;
 pub extern "c" fn mlx_distributed_all_sum(res: *mlx_array, x: mlx_array, group: mlx_distributed_group, s: mlx_stream) c_int;
 pub extern "c" fn mlx_distributed_all_gather(res: *mlx_array, x: mlx_array, group: mlx_distributed_group, s: mlx_stream) c_int;
 pub extern "c" fn mlx_distributed_send(res: *mlx_array, x: mlx_array, dst: c_int, group: mlx_distributed_group, s: mlx_stream) c_int;
@@ -397,7 +400,8 @@ pub extern "c" fn mlx_closure_new_func_payload(
 pub extern "c" fn mlx_closure_free(cls: mlx_closure) c_int;
 pub extern "c" fn mlx_closure_apply(res: *mlx_vector_array, cls: mlx_closure, input: mlx_vector_array) c_int;
 pub extern "c" fn mlx_compile(res: *mlx_closure, fun: mlx_closure, shapeless: bool) c_int;
-pub extern "c" fn mlx_detail_compile_clear_cache() c_int;
+pub const mlx_compile_cache = extern struct { ctx: ?*anyopaque = null };
+pub extern "c" fn mlx_detail_compile_clear_cache(cache: mlx_compile_cache) c_int;
 
 // Map string -> array
 pub extern "c" fn mlx_map_string_to_array_new() mlx_map_string_to_array;
@@ -424,10 +428,10 @@ pub const mlx_io_vtable = extern struct {
     is_open: *const fn (?*anyopaque) callconv(.c) bool,
     good: *const fn (?*anyopaque) callconv(.c) bool,
     tell: *const fn (?*anyopaque) callconv(.c) usize,
-    seek: *const fn (?*anyopaque, i64, c_int) callconv(.c) void,
-    read: *const fn (?*anyopaque, [*]u8, usize) callconv(.c) void,
-    read_at_offset: *const fn (?*anyopaque, [*]u8, usize, usize) callconv(.c) void,
-    write: *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void,
+    seek: *const fn (?*anyopaque, i64, c_int) callconv(.c) c_int,
+    read: *const fn (?*anyopaque, [*]u8, usize) callconv(.c) usize,
+    read_at_offset: *const fn (?*anyopaque, [*]u8, usize, usize) callconv(.c) usize,
+    write: *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) usize,
     label: *const fn (?*anyopaque) callconv(.c) [*:0]const u8,
     free: *const fn (?*anyopaque) callconv(.c) void,
 };
@@ -498,7 +502,7 @@ pub extern "c" fn mlx_sort_axis(res: *mlx_array, a: mlx_array, axis: c_int, s: m
 pub extern "c" fn mlx_argsort_axis(res: *mlx_array, a: mlx_array, axis: c_int, s: mlx_stream) c_int;
 pub extern "c" fn mlx_topk(res: *mlx_array, a: mlx_array, k: c_int, s: mlx_stream) c_int;
 pub extern "c" fn mlx_topk_axis(res: *mlx_array, a: mlx_array, k: c_int, axis: c_int, s: mlx_stream) c_int;
-pub extern "c" fn mlx_cumsum(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, s: mlx_stream) c_int;
+pub extern "c" fn mlx_cumsum_axis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, dtype: mlx_optional_dtype, s: mlx_stream) c_int;
 
 pub extern "c" fn mlx_mean_axis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, s: mlx_stream) c_int;
 // Variance along one axis — the InstanceNorm1d half of Kokoro's AdaIN1d
@@ -517,6 +521,7 @@ pub extern "c" fn mlx_right_shift(res: *mlx_array, a: mlx_array, b: mlx_array, s
 
 pub extern "c" fn mlx_equal(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) c_int;
 pub extern "c" fn mlx_array_equal(res: *mlx_array, a: mlx_array, b: mlx_array, equal_nan: bool, s: mlx_stream) c_int;
+pub extern "c" fn mlx_bitwise_xor(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) c_int;
 pub extern "c" fn mlx_remainder(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) c_int;
 pub extern "c" fn mlx_where(res: *mlx_array, condition: mlx_array, x: mlx_array, y: mlx_array, s: mlx_stream) c_int;
 
@@ -541,7 +546,7 @@ pub extern "c" fn mlx_less_equal(res: *mlx_array, a: mlx_array, b: mlx_array, s:
 pub extern "c" fn mlx_quantized_matmul(res: *mlx_array, x: mlx_array, w: mlx_array, scales: mlx_array, biases: mlx_array, transpose_w: bool, group_size: mlx_optional_int, bits: mlx_optional_int, mode: [*:0]const u8, s: mlx_stream) c_int;
 
 // Gathered quantized matmul (for MoE expert dispatch)
-pub extern "c" fn mlx_gather_qmm(res: *mlx_array, x: mlx_array, w: mlx_array, scales: mlx_array, biases: mlx_array, lhs_indices: mlx_array, rhs_indices: mlx_array, transpose_w: bool, group_size: mlx_optional_int, bits: mlx_optional_int, mode: [*:0]const u8, sorted_indices: bool, s: mlx_stream) c_int;
+pub extern "c" fn mlx_gather_qmm(res: *mlx_array, x: mlx_array, w: mlx_array, scales: mlx_array, biases: mlx_array, lhs_indices: mlx_array, rhs_indices: mlx_array, transpose_w: bool, group_size: mlx_optional_int, bits: mlx_optional_int, mode: [*:0]const u8, global_scale: mlx_array, sorted_indices: bool, s: mlx_stream) c_int;
 // Dense gathered matmul — the unquantized analog of gather_qmm, used for bf16
 // MoE expert dispatch. No transpose flag: `b` must already be [..., in, out].
 pub extern "c" fn mlx_gather_mm(res: *mlx_array, a: mlx_array, b: mlx_array, lhs_indices: mlx_array, rhs_indices: mlx_array, sorted_indices: bool, s: mlx_stream) c_int;
@@ -594,6 +599,10 @@ pub extern "c" fn mlx_split(res: *mlx_vector_array, a: mlx_array, num_splits: c_
 pub const mlx_optional_dtype = extern struct {
     value: mlx_dtype = .float32,
     has_value: bool = false,
+
+    pub fn none() mlx_optional_dtype {
+        return .{ .has_value = false };
+    }
 };
 
 // ── Fast ops ──
@@ -626,9 +635,14 @@ pub extern "c" fn mlx_fast_metal_kernel_config_add_template_arg_bool(cls: mlx_fa
 pub extern "c" fn mlx_fast_metal_kernel_config_set_verbose(cls: mlx_fast_metal_kernel_config, verbose: bool) c_int;
 
 pub const mlx_fast_metal_kernel = extern struct { ctx: ?*anyopaque = null };
-/// Every Metal kernel's source and header pass through `kernels.resolve` (the `MLX_SERVE_KERNEL_DIR` override).
+/// Every Metal kernel's source and header pass through `kernels.resolve` (the `MLX_SERVE_KERNEL_DIR` override), and its
+/// name takes the digest of those texts (`kernels.textName`: MLX caches a kernel's library by name).
 pub fn mlx_fast_metal_kernel_new(name: [*:0]const u8, input_names: mlx_vector_string, output_names: mlx_vector_string, source: [*:0]const u8, header: [*:0]const u8, ensure_row_contiguous: bool, atomic_outputs: bool) mlx_fast_metal_kernel {
-    return c_metal_kernel_new(name, input_names, output_names, kernels.resolve(source), kernels.resolve(header), ensure_row_contiguous, atomic_outputs);
+    const src = kernels.resolve(source);
+    const hdr = kernels.resolve(header);
+    const named = kernels.textName(name, src, hdr) orelse return .{ .ctx = null };
+    defer std.heap.c_allocator.free(named);
+    return c_metal_kernel_new(named.ptr, input_names, output_names, src, hdr, ensure_row_contiguous, atomic_outputs);
 }
 const c_metal_kernel_new = @extern(*const fn ([*:0]const u8, mlx_vector_string, mlx_vector_string, [*:0]const u8, [*:0]const u8, bool, bool) callconv(.c) mlx_fast_metal_kernel, .{ .name = "mlx_fast_metal_kernel_new" });
 pub extern "c" fn mlx_fast_metal_kernel_free(cls: mlx_fast_metal_kernel) c_int;
@@ -647,7 +661,7 @@ pub extern "c" fn mlx_random_bits(res: *mlx_array, shape: [*]const c_int, shape_
 pub extern "c" fn mlx_random_randint(res: *mlx_array, low: mlx_array, high: mlx_array, shape: [*]const c_int, shape_num: usize, dtype: mlx_dtype, key: mlx_array, s: mlx_stream) c_int;
 
 // ── Sampler ops ──
-pub extern "c" fn mlx_cummax(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, s: mlx_stream) c_int;
+pub extern "c" fn mlx_cummax_axis(res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, s: mlx_stream) c_int;
 pub extern "c" fn mlx_logsumexp_axis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, s: mlx_stream) c_int;
 pub extern "c" fn mlx_all(res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) c_int;
 pub extern "c" fn mlx_isfinite(res: *mlx_array, a: mlx_array, s: mlx_stream) c_int;
@@ -983,6 +997,18 @@ pub fn wiredFitTarget(active_bytes: usize, slack_bytes: usize, max_rec: usize) ?
     return @min(target, cap);
 }
 
+/// Upper bound on Metal wired residency: the smaller of `device_working_set` and
+/// `@min(prev_wired_limit, active_bytes) + load_room_bytes`. Unwired MLX buffers sit in
+/// anonymous pages already counted in `load_room_bytes`, so only bytes that could already be
+/// wired under `prev_wired_limit` are added back. `null` load room falls back to
+/// `device_working_set`; `0` working set returns `null`.
+pub fn wiredCap(device_working_set: u64, active_bytes: u64, prev_wired_limit: u64, load_room_bytes: ?u64) ?usize {
+    if (device_working_set == 0) return null;
+    const already_wired = @min(prev_wired_limit, active_bytes);
+    const cap = if (load_room_bytes) |room| @min(device_working_set, already_wired +| room) else device_working_set;
+    return @intCast(@min(cap, std.math.maxInt(usize)));
+}
+
 pub const WiredPolicyResult = struct { mode: WiredMode, target: ?usize };
 
 pub fn maxRecommendedWorkingSet() usize {
@@ -1021,44 +1047,189 @@ fn defaultDeviceInfoSize(key: [*:0]const u8) usize {
 /// Headroom the wired fit leaves above active memory for scratch.
 const WIRED_SLACK_BYTES: usize = 64 << 20;
 
-/// Apply the wired-residency policy. Call on the inference thread AFTER a
-/// model load or unload completes (and from the offline run path after load)
-/// so `fit` capacity tracks the live set. The caller logs the result.
+/// Last wired limit accepted by `mlx_set_wired_limit` (MLX starts at 0 and has no getter).
+pub const wired_limit_shared = @import("../sdk/util/shared.zig").Shared(
+    std.atomic.Value(usize),
+    "mlx_wired_limit",
+    std.atomic.Value(usize).init(0),
+);
+
+fn setWiredLimit(limit: usize) usize {
+    var prev: usize = 0;
+    if (mlx_set_wired_limit(&prev, limit) == 0) {
+        wired_limit_shared.get().store(limit, .release);
+    }
+    return prev;
+}
+
+fn wiredLimitCap(active: usize) ?usize {
+    const max_rec = maxRecommendedWorkingSet();
+    if (max_rec == 0) return null;
+    // Clamp against the hardware's `max_rec` (never a test's `device_working_set`) so
+    // `mlx_set_wired_limit` cannot exceed the device's recommended working set.
+    const device_ws = system.workingSetFor(system.memoryOverrides().static_ceiling, max_rec);
+    const prev_wired = wired_limit_shared.get().load(.acquire);
+    return wiredCap(device_ws, @as(u64, active), @as(u64, prev_wired), system.tryGetLoadRoomBytes());
+}
+
+/// Apply the wired-residency policy, clamping `.max` and `.fit` targets to `wiredCap`.
+/// Call on the inference thread after a model load or unload completes (and mid-load from
+/// `wireLoaded` / offline) so residency tracks the live set without starving the OS reserve.
 pub fn applyWiredPolicy() WiredPolicyResult {
     const mode = WiredMode.fromEnv(env.span(.MLX_SERVE_WIRED));
     if (noGpuBackend()) return .{ .mode = mode, .target = null };
-    var prev: usize = 0;
     switch (mode) {
         .off => {
-            _ = mlx_set_wired_limit(&prev, 0);
+            _ = setWiredLimit(0);
             return .{ .mode = mode, .target = 0 };
         },
         .max => {
-            const max_rec = maxRecommendedWorkingSet();
-            if (max_rec == 0) return .{ .mode = mode, .target = null };
-            _ = mlx_set_wired_limit(&prev, max_rec);
-            return .{ .mode = mode, .target = max_rec };
+            var active: usize = 0;
+            _ = mlx_get_active_memory(&active);
+            const target = wiredLimitCap(active) orelse return .{ .mode = mode, .target = null };
+            _ = setWiredLimit(target);
+            return .{ .mode = mode, .target = target };
         },
         .fit => {
             // Drop cached (free) buffers first so the resize walk wires only
             // live weights and the capacity leaves no headroom for scratch.
             _ = mlx_clear_cache();
-            const max_rec = maxRecommendedWorkingSet();
             var active: usize = 0;
             _ = mlx_get_active_memory(&active);
-            const target = wiredFitTarget(active, WIRED_SLACK_BYTES, max_rec) orelse
+            const cap = wiredLimitCap(active) orelse return .{ .mode = mode, .target = null };
+            const target = wiredFitTarget(active, WIRED_SLACK_BYTES, cap) orelse
                 return .{ .mode = mode, .target = null };
             // Shrink-then-grow forces ResidencySet::resize to re-walk, pulling
             // buffers allocated since the last apply out of the unwired set.
-            _ = mlx_set_wired_limit(&prev, 0);
-            _ = mlx_set_wired_limit(&prev, target);
+            _ = setWiredLimit(0);
+            _ = setWiredLimit(target);
             return .{ .mode = mode, .target = target };
         },
     }
 }
 
+test "wiredCap clamps wired residency to already-wired bytes plus load room and the effective GPU ceiling" {
+    // Bar: unwired active bytes are never double-counted with load room, already-wired bytes are credited up to the prior limit, and only a failed OS query (null) falls back.
+    const GiB: u64 = 1 << 30;
+    try std.testing.expectEqual(@as(?usize, @intCast(200 * GiB)), wiredCap(240 * GiB, 180 * GiB, 0, 200 * GiB));
+    try std.testing.expectEqual(@as(?usize, 0), wiredCap(240 * GiB, 196 * GiB, 0, 0));
+    try std.testing.expectEqual(@as(?usize, @intCast(206 * GiB)), wiredCap(240 * GiB, 196 * GiB, 206 * GiB, 10 * GiB));
+    try std.testing.expectEqual(@as(?usize, @intCast(160 * GiB)), wiredCap(240 * GiB, 196 * GiB, 150 * GiB, 10 * GiB));
+    try std.testing.expectEqual(@as(?usize, @intCast(232 * GiB)), wiredCap(240 * GiB, 100 * GiB, 200 * GiB, 132 * GiB));
+    const ceil_190: u64 = 190_000 << 20;
+    try std.testing.expectEqual(@as(?usize, @intCast(ceil_190)), wiredCap(ceil_190, 100 * GiB, 200 * GiB, 132 * GiB));
+    try std.testing.expectEqual(@as(?usize, @intCast(8 * GiB)), wiredCap(11 * GiB, 6 * GiB, 8 * GiB, 2 * GiB));
+    try std.testing.expectEqual(@as(?usize, @intCast(196 * GiB)), wiredCap(240 * GiB, 196 * GiB, 206 * GiB, 0));
+    try std.testing.expectEqual(@as(?usize, @intCast(240 * GiB)), wiredCap(240 * GiB, 100 * GiB, 0, null));
+    try std.testing.expectEqual(@as(?usize, null), wiredCap(0, 100 * GiB, 0, 10 * GiB));
+}
+
+test "applyWiredPolicy reads load room, honors os-reserve and gpu-ceiling overrides, and ignores file cache" {
+    // Bar: applyWiredPolicy excludes unwired allocations on first apply, credits already-wired bytes on re-apply, stays invariant across file-cache swings, and honors overrides.
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (noGpuBackend() or virtualGpu()) return error.SkipZigTest;
+    const GiB: u64 = 1 << 30;
+    const page: u64 = 16384;
+    const max_rec = maxRecommendedWorkingSet();
+
+    const saved_env = env.override(.MLX_SERVE_WIRED, "max");
+    defer saved_env.restore();
+    const saved_ov = system.memoryOverrides().*;
+    defer system.memoryOverrides().* = saved_ov;
+    const saved_res = system.osReserveOverride().*;
+    defer system.osReserveOverride().* = saved_res;
+    const lag_st = system.return_lag_shared.get();
+    const saved_lag = lag_st.lag;
+    defer {
+        system.reading_override = null;
+        lag_st.lag = saved_lag;
+    }
+    const saved_limit = setWiredLimit(0);
+    defer _ = setWiredLimit(saved_limit);
+
+    var probe = mlx_array_new();
+    defer _ = mlx_array_free(probe);
+    try check(mlx_arange(&probe, 0, 4 << 20, 1, .float32, gpuStream()));
+    try check(mlx_array_eval(probe));
+    var active: usize = 0;
+    _ = mlx_get_active_memory(&active);
+    try std.testing.expect(active >= (16 << 20));
+    if (max_rec <= @as(usize, @intCast(@min(@as(u64, active) +| 2 * GiB, std.math.maxInt(usize))))) return error.SkipZigTest;
+
+    system.memoryOverrides().static_ceiling = null;
+    system.osReserveOverride().* = null;
+    lag_st.lag = .{};
+
+    system.reading_override = system.plantVm(128 * GiB, page, .{ .wired = 117 * GiB, .anonymous = 2 * GiB, .compressor = 1 * GiB, .purgeable = 0, .file = 1 * GiB });
+    const low_file = applyWiredPolicy();
+    try std.testing.expectEqual(@as(?usize, @intCast(2 * GiB)), low_file.target);
+    try std.testing.expect(low_file.target.? < max_rec);
+
+    const reapplied = applyWiredPolicy();
+    const expected_reapplied: usize = @intCast(@min(@as(u64, low_file.target.?), @as(u64, active)) + 2 * GiB);
+    try std.testing.expectEqual(@as(?usize, expected_reapplied), reapplied.target);
+    try std.testing.expect(reapplied.target.? > low_file.target.?);
+
+    _ = setWiredLimit(0);
+    system.reading_override = system.plantVm(128 * GiB, page, .{ .wired = 117 * GiB, .anonymous = 2 * GiB, .compressor = 1 * GiB, .purgeable = 0, .file = 7 * GiB });
+    const high_file = applyWiredPolicy();
+    try std.testing.expectEqual(low_file.target, high_file.target);
+
+    _ = setWiredLimit(0);
+    system.reading_override = system.plantVm(128 * GiB, page, .{ .wired = 121 * GiB, .anonymous = 1 * GiB, .compressor = 1 * GiB, .purgeable = 0, .file = 1 * GiB });
+    const tight = applyWiredPolicy();
+    try std.testing.expect(tight.target.? < low_file.target.?);
+
+    _ = setWiredLimit(0);
+    system.reading_override = system.plantVm(128 * GiB, page, .{ .wired = 117 * GiB, .anonymous = 2 * GiB, .compressor = 1 * GiB, .purgeable = 0, .file = 1 * GiB });
+    system.osReserveOverride().* = 1 * GiB;
+    const smaller_reserve = applyWiredPolicy();
+    try std.testing.expect(smaller_reserve.target.? > low_file.target.?);
+
+    const ceil: u64 = 512 << 20;
+    system.memoryOverrides().static_ceiling = ceil;
+    const capped = applyWiredPolicy();
+    try std.testing.expectEqual(@as(?usize, @intCast(ceil)), capped.target);
+}
+
 test "custom Metal kernels run on the Metal backend only" {
     try std.testing.expectEqual(builtin.os.tag.isDarwin(), metalKernelsAvailable());
+}
+
+test "two Metal kernels under one name with different texts each run their own text" {
+    if (noGpuBackend() or virtualGpu()) return error.SkipZigTest;
+    const s = gpuStream();
+    const ins = [_][*:0]const u8{"x"};
+    const outs = [_][*:0]const u8{"y"};
+    const iv = mlx_vector_string_new_data(&ins, ins.len);
+    defer _ = mlx_vector_string_free(iv);
+    const ov = mlx_vector_string_new_data(&outs, outs.len);
+    defer _ = mlx_vector_string_free(ov);
+    const x = mlx_array_new_data(&[_]f32{0}, &[_]c_int{1}, 1, .float32);
+    defer _ = mlx_array_free(x);
+    var got: [2]f32 = undefined;
+    for ([_][*:0]const u8{ "y[0] = x[0] + 1.0f;", "y[0] = x[0] + 2.0f;" }, &got) |src, *g| {
+        const k = mlx_fast_metal_kernel_new("msv_test_one_name_two_texts", iv, ov, src, "", true, false);
+        if (k.ctx == null) return error.MetalKernelCompileFailed;
+        defer _ = mlx_fast_metal_kernel_free(k);
+        const cfg = mlx_fast_metal_kernel_config_new();
+        defer _ = mlx_fast_metal_kernel_config_free(cfg);
+        try check(mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{1}, 1, .float32));
+        try check(mlx_fast_metal_kernel_config_set_grid(cfg, 1, 1, 1));
+        try check(mlx_fast_metal_kernel_config_set_thread_group(cfg, 1, 1, 1));
+        const in_vec = mlx_vector_array_new_data(&[_]mlx_array{x}, 1);
+        defer _ = mlx_vector_array_free(in_vec);
+        var out_vec = mlx_vector_array_new();
+        defer _ = mlx_vector_array_free(out_vec);
+        try check(mlx_fast_metal_kernel_apply(&out_vec, k, in_vec, cfg, s));
+        var y = mlx_array_new();
+        defer _ = mlx_array_free(y);
+        try check(mlx_vector_array_get(&y, out_vec, 0));
+        try check(mlx_array_eval(y));
+        try check(mlx_array_item_float32(g, y));
+    }
+    try std.testing.expectEqual(@as(f32, 1), got[0]);
+    try std.testing.expectEqual(@as(f32, 2), got[1]);
 }
 
 /// Evaluates every array reachable through `value`'s fields (structs, optionals, arrays, slices),
