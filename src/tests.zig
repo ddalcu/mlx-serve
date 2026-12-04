@@ -18,6 +18,8 @@ export fn msv_test_process_init() void {
     // MLX v0.33 routes a large affine qmm to an int8 MMA path; the kernel contract's `replaced` baselines
     // are byte-equal to the fp NAX qmm, so pin MLX to the fp path for the whole test process.
     env.set(.MLX_ENABLE_INT8_QMM, "0");
+    // Every `Shared` cell, which the kit-built dylibs the tests load bind to.
+    @import("shared_all.zig").keep();
     @import("mlx/state.zig").applyMlxCacheLimit();
 }
 

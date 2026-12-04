@@ -87,12 +87,27 @@ pub fn resolve(text: [*:0]const u8) [*:0]const u8 {
     return resolveHere(text);
 }
 
-fn resolveHere(text: [*:0]const u8) callconv(.c) [*:0]const u8 {
+pub fn resolveHere(text: [*:0]const u8) callconv(.c) [*:0]const u8 {
     if (!env_read) {
         env_read = true;
         if (env.get(.MLX_SERVE_KERNEL_DIR)) |dir| overrides = .{ .root = std.mem.span(dir) };
     }
     return if (overrides) |*o| o.get(text) else text;
+}
+
+/// `name` with the digest of the texts MLX compiles under it (`src`, `hdr`): MLX keys a custom kernel's library on
+/// its name and template arguments, never its text, so two copies of one kernel in a process (the server's and a
+/// plugin's from another kit, two pins of one library) would otherwise share the first one's pipeline. The caller
+/// frees the result with `std.heap.c_allocator`; null when it cannot be made.
+pub fn textName(name: [*:0]const u8, src: [*:0]const u8, hdr: [*:0]const u8) ?[:0]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update(std.mem.span(hdr));
+    h.update(&.{0});
+    h.update(std.mem.span(src));
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    const hex = std.fmt.bytesToHex(d[0..8].*, .lower);
+    return std.fmt.allocPrintSentinel(std.heap.c_allocator, "{s}_t{s}", .{ std.mem.span(name), &hex }, 0) catch null;
 }
 
 // ── tests ──
@@ -156,4 +171,19 @@ test "an override directory replaces whole-file kernel texts and nothing else" {
     try std.testing.expectEqual(@as([*:0]const u8, absent), o.get(absent));
     const piece = source("kernels/common/mpp_tensor_ops.metal") ++ "// more";
     try std.testing.expectEqual(@as([*:0]const u8, piece), o.get(piece));
+}
+
+test "a kernel's name carries its texts' digest: other text, other name; the same text, the same name" {
+    const a = textName("msv_k", "y[0] = 1;", "") orelse return error.OutOfMemory;
+    defer std.heap.c_allocator.free(a);
+    const b = textName("msv_k", "y[0] = 2;", "") orelse return error.OutOfMemory;
+    defer std.heap.c_allocator.free(b);
+    const c = textName("msv_k", "y[0] = 1;", "") orelse return error.OutOfMemory;
+    defer std.heap.c_allocator.free(c);
+    const d = textName("msv_k", "y[0] = 1;", "#define X\n") orelse return error.OutOfMemory;
+    defer std.heap.c_allocator.free(d);
+    try std.testing.expect(std.mem.startsWith(u8, a, "msv_k_t"));
+    try std.testing.expect(!std.mem.eql(u8, a, b));
+    try std.testing.expectEqualStrings(a, c);
+    try std.testing.expect(!std.mem.eql(u8, a, d));
 }

@@ -14,8 +14,6 @@ pub const log = main_mod.log;
 
 comptime {
     @export(if (builtin.os.tag == .windows) &hostMainWindows else &hostMain, .{ .name = "mlx_serve_host_main" });
-    // The host owns every `Shared`'s storage; the engine and plugin units link to it.
-    _ = @import("shared_all.zig");
 }
 
 /// Marks the host unit: the MLX engine's objects are opaque here (`abi/mlx_handles.zig`), reached through its table.

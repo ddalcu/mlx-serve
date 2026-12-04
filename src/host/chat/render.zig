@@ -1119,6 +1119,50 @@ test "renderChatTemplate: Qwen3.8-27B ACCEPTS thinking-off natively (hermetic)" 
     }
 }
 
+// Bar: every effort word and thinking-off render the Qwen4 template itself (its system line), never the fallback.
+test "renderChatTemplate: Qwen4's effort vocabulary (xhigh|high|low|off) renders natively (hermetic)" {
+    const allocator = testing.allocator;
+    const config = ChatConfig{
+        .chat_template = @embedFile("../../fixtures/qwen4_chat_template.jinja"),
+        .bos_token = null,
+        .eos_token = "<|im_end|>",
+        .add_bos_token = false,
+        .allocator = allocator,
+    };
+    const tools_json =
+        \\[{"type":"function","function":{"name":"get_time","description":"Get time","parameters":{"type":"object","properties":{"timezone":{"type":"string"}},"required":["timezone"]}}}]
+    ;
+    const tc = [_]ToolCall{.{ .id = "tc_0", .name = "get_time", .arguments = "{\"timezone\": \"UTC\"}" }};
+    const messages = [_]Message{
+        .{ .role = "user", .content = "What time is it?" },
+        .{ .role = "assistant", .content = "", .reasoning_content = "Ask the clock.", .tool_calls = &tc },
+        .{ .role = "tool", .content = "12:34 UTC", .tool_call_id = "tc_0" },
+    };
+    const cases = [_]struct { thinking: bool, effort: ?[]const u8, want: []const u8 }{
+        .{ .thinking = true, .effort = null, .want = "high" },
+        .{ .thinking = true, .effort = "medium", .want = "high" },
+        .{ .thinking = true, .effort = "high", .want = "high" },
+        .{ .thinking = true, .effort = "xhigh", .want = "xhigh" },
+        .{ .thinking = true, .effort = "max", .want = "xhigh" },
+        .{ .thinking = true, .effort = "minimal", .want = "low" },
+        .{ .thinking = false, .effort = null, .want = "off" },
+        .{ .thinking = false, .effort = "high", .want = "off" },
+    };
+    for (cases) |case| {
+        const rendered = try renderChatTemplate(allocator, &messages, &config, tools_json, null, case.thinking, case.effort, false);
+        defer allocator.free(rendered);
+        var line: [64]u8 = undefined;
+        const want = try std.fmt.bufPrint(&line, "<|im_start|>system\nReasoning effort is set to {s}.", .{case.want});
+        try testing.expect(std.mem.startsWith(u8, rendered, want));
+        try testing.expect(std.mem.indexOf(u8, rendered, "<function=get_time>\n<parameter=timezone>\nUTC\n</parameter>") != null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "<think>Ask the clock.</think><tool_call>") != null);
+        try testing.expect(std.mem.indexOf(u8, rendered, "<|im_start|>tool\n12:34 UTC\n<|im_end|>") != null);
+        // Thinking on leaves the template's bare opener; off is closed by the template, nothing appended.
+        try testing.expect(std.mem.endsWith(u8, rendered, if (case.thinking) "<|im_start|>assistant\n<think>" else "<|im_start|>assistant\n<think></think>"));
+        try testing.expectEqual(case.thinking, promptTailOpensThink(rendered));
+    }
+}
+
 test "assistant history reasoning_content reaches a template that reads it (laguna round-trip)" {
     // laguna's chat_template.jinja persists reasoning across turns: history
     // assistant messages render <think>{message.reasoning|reasoning_content}</think>.

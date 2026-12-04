@@ -85,22 +85,37 @@ pub const bill = struct {
 pub const outside_model = @import("sdk/quant/outside_model.zig");
 
 /// The rest of the SDK a model runner that left the tree still calls (CommunityServe's inkling2_fast, Inkling 2's
-/// runner): the util, quant, weight, config, spec and vision modules the in-tree runner imports. Each is the server's
-/// own file, so a fix lands once; none reaches the engine or the host. A pack's quant format is the host's
-/// (`Host.format_claimant`): the built-in formats reach a module the kit does not ship.
+/// runner, and nvfp4_ds41, DeepSeek-V4.1's runner): the kernel texts and MLX's process state, the util, quant, weight,
+/// config, tokenizer, spec and vision modules the in-tree runners import. Each is the server's own file, so a fix lands
+/// once; none reaches the engine or the host. A pack's quant format is the host's (`Host.format_claimant`): the
+/// built-in formats reach a module the kit does not ship.
+pub const mlx_kernels = @import("mlx/kernels.zig");
+pub const mlx_state = @import("mlx/state.zig");
 pub const util = struct {
     pub const shared = @import("sdk/util/shared.zig");
     pub const io_util = @import("sdk/util/io_util.zig");
+    pub const crt = @import("sdk/util/crt.zig");
+    pub const err_name = @import("sdk/util/err_name.zig");
 };
 pub const quant = struct {
     pub const params = @import("sdk/quant/params.zig");
     /// The weight layouts (`Weight.layout`).
     pub const layout = @import("sdk/quant/layout.zig");
+    pub const outside = @import("sdk/quant/outside.zig");
+    pub const gguf = struct {
+        pub const root = @import("sdk/quant/gguf/root.zig");
+        pub const kernels = @import("sdk/quant/gguf/kernels.zig");
+        pub const quants = @import("sdk/quant/gguf/quants.zig");
+        pub const claim = @import("sdk/quant/gguf/claim.zig");
+        pub const contract = @import("sdk/quant/gguf/contract.zig");
+        pub const deepseek41 = @import("sdk/quant/gguf/arch/deepseek41.zig");
+    };
 };
 pub const weights = struct {
     pub const resident = @import("sdk/weights/resident.zig");
     pub const load = @import("sdk/weights/load.zig");
     pub const lora = @import("sdk/weights/lora.zig");
+    pub const shard = @import("sdk/weights/shard.zig");
 };
 /// A pack's config.json readers.
 pub const config = struct {
@@ -109,7 +124,9 @@ pub const config = struct {
     pub const rope_scaling = @import("sdk/config/rope_scaling.zig");
     pub const sliding_ring = @import("sdk/config/sliding_ring.zig");
 };
+pub const tokenizer = @import("sdk/tokenizer/tokenizer.zig");
 pub const spec = struct {
+    pub const mtp_acceptance = @import("sdk/spec/mtp_acceptance.zig");
     /// A drafter's round widths (`Calibration`, `chooseRows`, `Costs`): a native drafter that cuts its own block.
     pub const rounds = @import("sdk/spec/rounds.zig");
 };
@@ -122,6 +139,8 @@ pub const testing = struct {
     pub const kernel_contract = @import("sdk/testing/kernel_contract/root.zig");
     /// The reference comparisons the blocks' and plugins' parity tests share.
     pub const parity = @import("sdk/testing/parity.zig");
+    /// A pack's `config.json` through a plugin's own parse, for a test that runs a module on a pack from disk.
+    pub const pack_config = @import("sdk/testing/pack_config.zig");
 };
 
 /// Layer blocks the server's own plugins are built from, for a plugin that would rather call them than write the layer

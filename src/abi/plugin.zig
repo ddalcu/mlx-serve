@@ -1128,6 +1128,23 @@ pub const NativeDrafter = extern struct {
     /// join a group round of several slots (`verify_group`, or `step_group` with `n` above 1): each runs its own round
     /// every tick. False = the rounds the load's ladder prices. Read it only when `size` reaches it.
     every_round: bool = false,
+    /// The typical acceptance (`--mtp-typical`'s rule, LOSSY) a sampled round takes when the request, its model's settings
+    /// and the launch set none: writes the pair (`delta`, `eps`) and answers true; false = the exact rule. A plugin answers
+    /// true only under a lossy setting of its own. Null = exact. Read it only when `size` reaches it.
+    default_typical: ?*const fn (m: *anyopaque, delta: *f32, eps: *f32) callconv(.c) bool = null,
+};
+
+/// A model that sizes and cuts its own prompt passes (`ModelTable.passes`) in place of the engine's chunk ladder and its
+/// cap. The engine then bills every pass with the model's `Bill.prefill_bytes`, which such a model must set.
+pub const PassHooks = extern struct {
+    size: u32 = @sizeOf(PassHooks),
+    /// At load: the widest prompt pass whose working set (`Bill.prefill_bytes` at that width) fits `budget` bytes, the
+    /// share the engine sizes a chunk against, for a context of `context` tokens. `explicit` is the launch's
+    /// `--prefill-chunk` (0 = none), `ladder` the chunk the engine's ladder pinned. 0 = no passes of its own on this load:
+    /// the ladder's chunk stands.
+    widest: *const fn (p: *const Parsed, budget: u64, context: u64, explicit: u32, ladder: u32) callconv(.c) u32,
+    /// The chunk a prompt of `rows` rows runs at under the pinned pass `widest`; 0 = the engine's chunk.
+    chunk: *const fn (p: *const Parsed, rows: u64, widest: u32) callconv(.c) u32,
 };
 
 /// A trunk tensor a drafter reads beside the trunk's forward.
@@ -1310,10 +1327,21 @@ pub const ModelTable = extern struct {
     /// the next call on `m`; the counters reset.
     meters: ?*const fn (m: *anyopaque, slot: u32, out: *Str) callconv(.c) void = null,
     speech: ?*const SpeechHooks = null,
+    /// The model sizes and cuts its own prompt passes; null = the engine's chunk ladder. Read it only when `size` reaches
+    /// it (`passHooks`).
+    passes: ?*const PassHooks = null,
+
     /// The load's own warm-up has run and the model serves requests from now on: work the plugin does only while it
     /// warms stops here. Once per load, on the inference thread, after the load's own requests (`--warmup-full`) and
     /// before the first one it serves. Read it through `readyOf`.
     ready: ?*const fn (m: *anyopaque) callconv(.c) void = null,
+
+    /// `passes`, or null from a plugin whose table ends before it.
+    pub fn passHooks(t: *const ModelTable) ?*const PassHooks {
+        if (t.size < @offsetOf(ModelTable, "passes") + @sizeOf(?*const PassHooks)) return null;
+        const h = t.passes orelse return null;
+        return if (h.size >= @sizeOf(PassHooks)) h else null;
+    }
 
     /// `ready`, null on a table whose `size` ends before it.
     pub fn readyOf(t: *const ModelTable) ?*const fn (m: *anyopaque) callconv(.c) void {
@@ -1386,7 +1414,7 @@ test "abi plugin: every struct opens with its size, set by default" {
         const v: T = .{};
         try testing.expectEqual(@as(u32, @sizeOf(T)), v.size);
     }
-    inline for (.{ LoadCtx, Forward, Offload, CacheOps, AuxHooks, HeadHooks, NativeDrafter, MediaHooks, DistHooks, ModelTable, SpeechHooks }) |T|
+    inline for (.{ LoadCtx, Forward, Offload, CacheOps, AuxHooks, HeadHooks, NativeDrafter, MediaHooks, DistHooks, ModelTable, SpeechHooks, PassHooks }) |T|
         try testing.expectEqual(@as(usize, 0), @offsetOf(T, "size"));
 }
 
@@ -1410,6 +1438,27 @@ test "abi plugin: auxiliary callbacks are function pointers, only the trailing e
             try testing.expect(attrs.defaultValue(T) == null);
         }
     }
+}
+
+test "abi plugin: a table that ends before passes, or leaves it null, plans no passes" {
+    const H = struct {
+        fn widest(_: *const Parsed, _: u64, _: u64, _: u32, _: u32) callconv(.c) u32 {
+            return 40_960;
+        }
+        fn chunk(_: *const Parsed, rows: u64, _: u32) callconv(.c) u32 {
+            return @intCast(rows);
+        }
+    };
+    const hooks: PassHooks = .{ .widest = &H.widest, .chunk = &H.chunk };
+    var t: ModelTable = undefined;
+    t.size = @sizeOf(ModelTable);
+    t.passes = &hooks;
+    try testing.expect(t.passHooks() == &hooks);
+    t.size = @offsetOf(ModelTable, "passes");
+    try testing.expect(t.passHooks() == null);
+    t.size = @sizeOf(ModelTable);
+    t.passes = null;
+    try testing.expect(t.passHooks() == null);
 }
 
 test "abi plugin: a model table built before `ready` reads it as absent" {

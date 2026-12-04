@@ -1475,6 +1475,41 @@ test "tiktoken rank file encodes through the merges it implies" {
     try testing.expectError(error.BadTiktoken, tiktokenToTokenizerJson(a, "YQ== 1\n"));
 }
 
+test "loadTokenizerAny: a tiktoken-only pack (oMLX's Qwen4) reads its specials, split regex and whole-word vocab" {
+    const io = testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Bar: "abc" (no merge reaches it) comes out whole, and Qwen's regex keeps "12" as "1" "2".
+    try tmp.dir.writeFile(io, .{ .sub_path = "tiktoken.model", .data = "YQ== 0\nYg== 1\nYw== 2\nYWJj 3\nIA== 4\nMQ== 5\nMg== 6\nMTI= 7\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data =
+        \\{"pretokenize_regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+        \\ "added_tokens_decoder": {"8": {"content": "<|im_end|>", "special": true}, "9": {"content": "<think>", "special": false}}}
+    });
+    var pbuf: [512]u8 = undefined;
+    const plen = try tmp.dir.realPath(io, &pbuf);
+    var tok = try @import("load.zig").loadTokenizerAny(io, testing.allocator, pbuf[0..plen]);
+    defer tok.deinit();
+    const ids = try tok.encode(testing.allocator, "<think>abc 12<|im_end|>");
+    defer testing.allocator.free(ids);
+    try testing.expectEqualSlices(u32, &.{ 9, 3, 4, 5, 6, 8 }, ids);
+    const text = try tok.decode(testing.allocator, &.{ 9, 3, 4, 7 }, false);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("<think>abc 12", text);
+}
+
+test "loadTokenizerAny: a tiktoken pack that names no split regex is refused, not guessed" {
+    const io = testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "tiktoken.model", .data = "YQ== 0\nYg== 1\n" });
+    var pbuf: [512]u8 = undefined;
+    const plen = try tmp.dir.realPath(io, &pbuf);
+    const loadAny = @import("load.zig").loadTokenizerAny;
+    try testing.expectError(error.TiktokenNoSplitRegex, loadAny(io, testing.allocator, pbuf[0..plen]));
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"added_tokens_decoder\": {}}" });
+    try testing.expectError(error.TiktokenNoSplitRegex, loadAny(io, testing.allocator, pbuf[0..plen]));
+}
+
 test "loadTokenizerSlow: tokenizer_config.json's added tokens encode whole and decode" {
     // Qwen3-ASR ships vocab.json + merges.txt; its chat markers and `<asr_text>` live only in
     // tokenizer_config.json's `added_tokens_decoder`.

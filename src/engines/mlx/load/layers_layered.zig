@@ -39,7 +39,9 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
     log.info("Precomputing MoE layer weights...\n", .{});
     const prefix = config.weight_prefix;
     const moe_layers = try allocator.alloc(MoeLayerWeights, config.num_hidden_layers);
+    errdefer allocator.free(moe_layers);
     const ssm_entries = try allocator.alloc(SSMCacheEntry, config.num_hidden_layers);
+    errdefer allocator.free(ssm_entries);
     var owned_bf16: std.ArrayList(mlx.mlx_array) = .empty;
     errdefer {
         for (owned_bf16.items) |a| _ = mlx.mlx_array_free(a);
@@ -561,11 +563,12 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
     }
 
     // The PLE is placed by exact equality inside the loop above and nothing downstream notices
-    // its absence; a silently PLE-less qwen4 emits plausible text.
+    // its absence; a silently PLE-less qwen4 emits plausible text. A layer whose shards carry PLE
+    // weights counts too: a config that names no PLE layer (dense Qwen4's shape) cannot hide one.
     if (config.isQwen4()) {
         const has_ple = try allocator.alloc(bool, moe_layers.len);
         defer allocator.free(has_ple);
-        for (moe_layers, 0..) |*lw, i| has_ple[i] = lw.ple != null;
+        for (moe_layers, 0..) |*lw, i| has_ple[i] = lw.ple != null or getLayerWeightOpt(weights, name_buf, prefix, @intCast(i), "ple.key_proj.weight") != null;
         if (!model_mod.qwen4PleInstalledAt(has_ple, if (config.pleLocalLayer()) |l| @intCast(l) else -1)) {
             log.err("[qwen4] the PLE was not installed at layer {d} ({d} layers carry PLE weights)\n", .{ config.ple_layer_idx, std.mem.count(bool, has_ple, &.{true}) });
             return error.Qwen4PleNotInstalled;

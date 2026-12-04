@@ -317,6 +317,28 @@ const corpus = [_]Expect{
         .content_exact = "The answer is 391.",
         .reasoning_contains = "double-check",
     },
+    // Qwen4's template (llama.cpp's Qwen4-35B-A3B.jinja) closes the thought with no separators: `<think>R</think>C`.
+    // Synthetic until a live capture exists.
+    .{
+        .family = "qwen4",
+        .name = "compact think close, template-opened",
+        .raw = "17*20=340, 17*3=51, total 391.</think>17 × 23 = 391.",
+        .thinking = true,
+        .opened_by_template = true,
+        .content_exact = "17 × 23 = 391.",
+        .reasoning_contains = "17*20=340",
+    },
+    .{
+        .family = "qwen4",
+        .name = "compact think close straight into an XML tool call",
+        .raw = "Need the weather.</think><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>",
+        .thinking = true,
+        .opened_by_template = true,
+        .reasoning_contains = "Need the weather.",
+        .tool_name = "get_weather",
+        .tool_arg_key = "city",
+        .tool_arg_value = "Paris",
+    },
     .{
         .family = "qwen",
         .name = "thinking-off prose passes through verbatim",

@@ -347,6 +347,7 @@ test "driver: streamed plugin room follows its own bill and preserves the margin
         }
     };
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &Probe.bill;
     var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true } } };
     var cfg = ModelConfig{ .plugin = &binding };
@@ -368,6 +369,7 @@ test "driver: a streamed built-in GLM's room is the ceiling less the engine's GL
         }
     };
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &Probe.empty;
     var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true } } };
     var cfg = @import("../admission/bills_test.zig").glm5TestConfig();
@@ -409,6 +411,7 @@ test "driver: a streamed plugin's room bills the widest chunk the engine runs: a
     const saved = gen.prefillCli().*;
     defer gen.prefillCli().* = saved;
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &Probe.bill;
     var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true } } };
     // A model with a score sheet (Ling's MLA): the default 8192, an explicit 4096, an explicit 16384.
@@ -447,6 +450,7 @@ test "driver: a streamed built-in GLM's decode room is the ceiling less the engi
         }
     };
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &Probe.empty;
     var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true } } };
     var cfg = @import("../admission/bills_test.zig").glm5TestConfig();
@@ -472,6 +476,7 @@ test "driver: a streamed built-in GLM's bills grow from the rooms' cell to its c
         }
     };
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &Probe.empty;
     var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true } } };
     var cfg = @import("../admission/bills_test.zig").glm5TestConfig();
@@ -537,6 +542,7 @@ test "driver: a streamed Ling's prompt is billed at the chunk the engine runs fo
     defer gen.prefillCli().* = saved;
     gen.prefillCli().* = .{ .override = 4096, .explicit = true };
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &Probe.scoresBill;
     var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true } } };
     var cfg = try model.parseConfigFromJson(t.allocator, @embedFile("../../../fixtures/model-configs/bailing_hybrid-ling-3.1-flash-exl3-2.60bpw.json"));
@@ -632,6 +638,7 @@ test "driver: a whole-prompt pass is billed the checkpoints the engine's plan fi
         server.launch().* = saved_launch;
     }
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &CheckpointProbe.bill;
     var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true, .whole_prompt_prefill = true } } };
     var cfg = try model.parseConfigFromJson(t.allocator, @embedFile("../../../fixtures/model-configs/bailing_hybrid-ling-3.1-flash-exl3-2.60bpw.json"));
@@ -739,6 +746,7 @@ test "driver: a whole-prompt pass's checkpoints are billed at the plugin's check
     gen.prefillCli().* = .{};
     defaultCheckpointLaunch();
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &CheckpointProbe.bill;
     var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true, .whole_prompt_prefill = true } } };
     var cfg = try model.parseConfigFromJson(t.allocator, @embedFile("../../../fixtures/model-configs/bailing_hybrid-ling-3.1-flash-exl3-2.60bpw.json"));
@@ -766,6 +774,7 @@ test "driver: a whole-prompt pass's checkpoints are billed at the plugin's check
     p.caps.streamed_weights = true;
     p.caps.whole_prompt_prefill = true;
     var v41_table: abi.ModelTable = undefined;
+    v41_table.passes = null;
     v41_table.bill = &v41_bill.bill;
     var v41_binding: plugin_config.Binding = .{ .table = &v41_table, .parsed = p };
     var ds = try model.parseConfigFromJson(t.allocator, json);
@@ -792,6 +801,7 @@ test "driver: a streamed GLM, which forms no score sheet, keeps the base chunk a
         }
     };
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &Probe.empty;
     var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true } } };
     var cfg = @import("../admission/bills_test.zig").glm5TestConfig();
@@ -825,6 +835,7 @@ test "driver: a streamed Ling's decode room is the ceiling less the engine's dec
         }
     };
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &Probe.bill;
     var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true }, .spec = .{ .mtp_layout = .in_checkpoint } } };
     var cfg = try model.parseConfigFromJson(t.allocator, @embedFile("../../../fixtures/model-configs/bailing_hybrid-ling-3.0-tiny-4bit.json"));
@@ -881,6 +892,7 @@ test "driver: Ling's decode room leaves GLM's rooms as they were: the built-in's
         }
     };
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &Probe.empty;
     var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true }, .spec = .{ .mtp_layout = .in_checkpoint } } };
     var cfg = @import("../admission/bills_test.zig").glm5TestConfig();
@@ -966,6 +978,7 @@ fn streamedBinding(table: *abi.ModelTable, bill: @FieldType(abi.ModelTable, "bil
 
 test "driver: a streamed model outside GLM's and Ling's names whose bill sets decode_room billed gets its own decode room" {
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     var binding = streamedBinding(&table, &FlagProbe.pricedBilled);
     var toy = try FlagCfg.init(&binding, "toy_hybrid");
     defer toy.deinit();
@@ -978,6 +991,7 @@ test "driver: a streamed model outside GLM's and Ling's names whose bill sets de
 
 test "driver: a streamed GLM that prices its own prompt and sets decode_room billed gets its own decode room" {
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     var binding = streamedBinding(&table, &FlagProbe.pricedBilled);
     var cfg = @import("../admission/bills_test.zig").glm5TestConfig();
     cfg.plugin = &binding;
@@ -987,6 +1001,7 @@ test "driver: a streamed GLM that prices its own prompt and sets decode_room bil
 
 test "driver: a streamed GLM whose decode_room holds the unnamed value 2 keeps the by-name decode rule" {
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     var binding = streamedBinding(&table, &FlagProbe.unnamed2);
     var cfg = @import("../admission/bills_test.zig").glm5TestConfig();
     cfg.plugin = &binding;
@@ -996,6 +1011,7 @@ test "driver: a streamed GLM whose decode_room holds the unnamed value 2 keeps t
 
 test "driver: a plugin's bill at the current size that leaves its flags alone keeps the by-name decode rule" {
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     var binding = streamedBinding(&table, &FlagProbe.termsOnly);
     // GLM's shape (no prompt bill of its own): decode-billed by name.
     var glm = @import("../admission/bills_test.zig").glm5TestConfig();
@@ -1017,6 +1033,7 @@ test "driver: a plugin's bill at the current size that leaves its flags alone ke
 
 test "driver: an older plugin's bill, sized before its flags, keeps the by-name decode rule" {
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     var binding = streamedBinding(&table, &FlagProbe.olderTerms);
     var glm = @import("../admission/bills_test.zig").glm5TestConfig();
     glm.plugin = &binding;
@@ -1824,6 +1841,20 @@ pub fn nativeFinish(xfm: *Transformer, ctx: *ForwardCtx, accepted: u32) !u64 {
     return out.round.position;
 }
 
+/// The typical pair the served drafter's sampled rounds take when nothing else set the request's acceptance
+/// (`NativeDrafter.default_typical`, a lossy setting of the plugin's own); null = the exact rule.
+pub fn nativeDefaultTypical(xfm: *const Transformer) ?@import("../../../sdk/spec/mtp_acceptance.zig").Typical {
+    const nd = nativeDrafter(xfm) orelse return null;
+    if (nd.size < @offsetOf(abi.NativeDrafter, "default_typical") + @sizeOf(@FieldType(abi.NativeDrafter, "default_typical"))) return null;
+    const f = nd.default_typical orelse return null;
+    var delta: f32 = 0;
+    var eps: f32 = 1;
+    if (!f(xfm.plugin.?.model, &delta, &eps)) return null;
+    // A pair the rule cannot read is the exact rule's, as `--mtp-typical` refuses it at launch.
+    if (!std.math.isFinite(delta) or !(delta > 0) or !(eps > 0 and eps <= 1)) return null;
+    return .{ .delta = delta, .eps = eps };
+}
+
 /// Whether the served drafter supports fused single-call draft+verify+accept+commit (`NativeDrafter.step_group`).
 pub fn nativeStepGroupAvail(xfm: *const Transformer) bool {
     const nd = nativeDrafter(xfm) orelse return false;
@@ -1897,10 +1928,11 @@ pub fn nativeStepGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []cons
 /// The most slots one group round carries (the plugin's `max_open`).
 pub const max_native_group = 16;
 
-/// Whether the served drafter opens the verifies of several slots as one forward (`NativeDrafter.verify_group`).
+/// Whether the served drafter opens the verifies of several slots as one forward (`NativeDrafter.verify_group`), on this
+/// load: a drafter whose group carries one slot (`group_width` 1: a load whose module batches no verify) runs solo rounds.
 pub fn nativeGroups(xfm: *const Transformer) bool {
     const nd = nativeDrafter(xfm) orelse return false;
-    return nd.verify_group != null and nd.finish_group != null;
+    return nd.verify_group != null and nd.finish_group != null and nativeGroupWidth(xfm) > 1;
 }
 
 /// The most slots a group round carries to the benefit of each (`NativeDrafter.group_width`).
@@ -2971,6 +3003,86 @@ test "plugin driver: a native round and a finish move moe_seq_offset with cache.
     try t.expectEqual(@as(u64, 17), try nativeFinish(&x, &ctx, 1));
     try t.expectEqual(@as(usize, 17), kv.step);
     try t.expectEqual(kv.step, off);
+}
+
+// Bar: a served drafter groups slots only where its load batches them: verify_group and finish_group set and a
+// group_width past 1 (none = the engine's most); width 1 (a load whose module batches no verify) runs solo rounds.
+test "plugin driver: a native drafter whose group carries one slot runs solo rounds" {
+    const t = std.testing;
+    const Fake = struct {
+        var width: u32 = 1;
+        fn step(_: *anyopaque, _: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            return .ok;
+        }
+        fn verifyGroup(_: *anyopaque, _: [*]const abi.Forward, _: [*]abi.ForwardOut, _: u32) callconv(.c) abi.Verdict {
+            return .ok;
+        }
+        fn finishGroup(_: *anyopaque, _: [*]const u32, _: [*]const u32, _: [*]abi.ForwardOut, _: u32) callconv(.c) abi.Verdict {
+            return .ok;
+        }
+        fn groupWidth(_: *anyopaque) callconv(.c) u32 {
+            return width;
+        }
+        var drafter: abi.NativeDrafter = .{ .step = &step, .verify_group = &verifyGroup, .finish_group = &finishGroup, .group_width = &groupWidth };
+        const spec: abi.SpecHooks = .{ .native_drafter = &drafter };
+        const cache: abi.CacheHooks = .{};
+        const weights: abi.WeightHooks = .{};
+        const table: abi.ModelTable = .{ .name = .of("native_fixture"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = &cache, .spec = &spec, .weights = &weights };
+    };
+    var m: u8 = 0;
+    var bound: Bound = .{ .table = &Fake.table, .model = &m, .positions = .hybrid };
+    var x: Transformer = undefined;
+    x.plugin = &bound;
+    try t.expect(!nativeGroups(&x));
+    Fake.width = 4;
+    try t.expect(nativeGroups(&x));
+    try t.expectEqual(@as(u32, 4), nativeGroupWidth(&x));
+    Fake.drafter.group_width = null;
+    try t.expect(nativeGroups(&x));
+    try t.expectEqual(@as(u32, max_native_group), nativeGroupWidth(&x));
+    Fake.drafter.finish_group = null;
+    try t.expect(!nativeGroups(&x));
+}
+
+// Bar: a served drafter's default typical pair reaches the engine only from a drafter that offers one and answers true
+// with a pair the rule reads; none, false, a bad pair, or a table that ends before the field is the exact rule.
+test "plugin driver: a native drafter's default typical pair, and the exact rule otherwise" {
+    const t = std.testing;
+    const Fake = struct {
+        var answer = true;
+        var pair: [2]f32 = .{ 0.3, 0.09 };
+        fn step(_: *anyopaque, _: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            return .ok;
+        }
+        fn typical(_: *anyopaque, delta: *f32, eps: *f32) callconv(.c) bool {
+            delta.* = pair[0];
+            eps.* = pair[1];
+            return answer;
+        }
+        var drafter: abi.NativeDrafter = .{ .step = &step, .default_typical = &typical };
+        const spec: abi.SpecHooks = .{ .native_drafter = &drafter };
+        const cache: abi.CacheHooks = .{};
+        const weights: abi.WeightHooks = .{};
+        const table: abi.ModelTable = .{ .name = .of("native_fixture"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = &cache, .spec = &spec, .weights = &weights };
+    };
+    var m: u8 = 0;
+    var bound: Bound = .{ .table = &Fake.table, .model = &m, .positions = .hybrid };
+    var x: Transformer = undefined;
+    x.plugin = &bound;
+    const got = nativeDefaultTypical(&x).?;
+    try t.expectEqual(@as(f32, 0.3), got.delta);
+    try t.expectEqual(@as(f32, 0.09), got.eps);
+    Fake.answer = false;
+    try t.expect(nativeDefaultTypical(&x) == null);
+    Fake.answer = true;
+    Fake.pair = .{ 0.3, 1.5 };
+    try t.expect(nativeDefaultTypical(&x) == null);
+    Fake.pair = .{ 0.3, 0.09 };
+    Fake.drafter.size = @offsetOf(abi.NativeDrafter, "default_typical");
+    try t.expect(nativeDefaultTypical(&x) == null);
+    Fake.drafter.size = @sizeOf(abi.NativeDrafter);
+    Fake.drafter.default_typical = null;
+    try t.expect(nativeDefaultTypical(&x) == null);
 }
 
 // Bar: a finished slot's sequence is kept for a native drafter; a later prompt names the slot it repeats furthest, how

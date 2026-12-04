@@ -12,6 +12,7 @@ const sdk_dylib = @import("../../sdk/dylib.zig");
 const dylib_abi = @import("../../abi/dylib.zig");
 const model_abi = @import("../../abi/plugin.zig");
 const host_abi = @import("../../abi/host.zig");
+const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
 /// In the loader's order (file names sorted).
 const examples = [_][]const u8{ "_example", "_example_engine", "_example_media", "_example_quant" };
 
@@ -350,6 +351,46 @@ test "kit: the module names the core files the Inkling 2 runner imports, each as
     try testing.expectEqual(@as(usize, 0), missing);
 }
 
+test "kit: the module names the core files the DeepSeek-V4.1 runner imports, each as that file" {
+    // (the name, its path from `kit`, the file deepseek_v41 imports from outside its folder: CommunityServe's
+    // nvfp4_ds41 runs that runner as an outside plugin)
+    const want = .{
+        .{ "mlx_kernels", .{"mlx_kernels"}, @import("../../mlx/kernels.zig") },
+        .{ "mlx_state", .{"mlx_state"}, @import("../../mlx/state.zig") },
+        .{ "util.shared", .{ "util", "shared" }, @import("../../sdk/util/shared.zig") },
+        .{ "util.io_util", .{ "util", "io_util" }, @import("../../sdk/util/io_util.zig") },
+        .{ "util.crt", .{ "util", "crt" }, @import("../../sdk/util/crt.zig") },
+        .{ "util.err_name", .{ "util", "err_name" }, @import("../../sdk/util/err_name.zig") },
+        .{ "quant.params", .{ "quant", "params" }, @import("../../sdk/quant/params.zig") },
+        .{ "quant.layout", .{ "quant", "layout" }, @import("../../sdk/quant/layout.zig") },
+        .{ "quant.outside", .{ "quant", "outside" }, @import("../../sdk/quant/outside.zig") },
+        .{ "quant.gguf.root", .{ "quant", "gguf", "root" }, @import("../../sdk/quant/gguf/root.zig") },
+        .{ "quant.gguf.kernels", .{ "quant", "gguf", "kernels" }, @import("../../sdk/quant/gguf/kernels.zig") },
+        .{ "quant.gguf.quants", .{ "quant", "gguf", "quants" }, @import("../../sdk/quant/gguf/quants.zig") },
+        .{ "quant.gguf.claim", .{ "quant", "gguf", "claim" }, @import("../../sdk/quant/gguf/claim.zig") },
+        .{ "quant.gguf.contract", .{ "quant", "gguf", "contract" }, @import("../../sdk/quant/gguf/contract.zig") },
+        .{ "quant.gguf.deepseek41", .{ "quant", "gguf", "deepseek41" }, @import("../../sdk/quant/gguf/arch/deepseek41.zig") },
+        .{ "weights.resident", .{ "weights", "resident" }, @import("../../sdk/weights/resident.zig") },
+        .{ "weights.load", .{ "weights", "load" }, @import("../../sdk/weights/load.zig") },
+        .{ "weights.shard", .{ "weights", "shard" }, @import("../../sdk/weights/shard.zig") },
+        .{ "tokenizer", .{"tokenizer"}, @import("../../sdk/tokenizer/tokenizer.zig") },
+        .{ "spec.mtp_acceptance", .{ "spec", "mtp_acceptance" }, @import("../../sdk/spec/mtp_acceptance.zig") },
+        .{ "spec.rounds", .{ "spec", "rounds" }, @import("../../sdk/spec/rounds.zig") },
+        .{ "vision.qwen_vision", .{ "vision", "qwen_vision" }, @import("../../sdk/vision/qwen_vision.zig") },
+        .{ "blocks.attention.contract", .{ "blocks", "attention", "contract" }, @import("../../sdk/blocks/attention/contract.zig") },
+        .{ "testing.pack_config", .{ "testing", "pack_config" }, @import("../../sdk/testing/pack_config.zig") },
+    };
+    var missing: usize = 0;
+    inline for (want) |w| {
+        const ok = if (comptime named(w[1])) |T| T == w[2] else false;
+        if (!ok) {
+            std.debug.print("kit.{s} does not name the file the DeepSeek-V4.1 runner imports\n", .{w[0]});
+            missing += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), missing);
+}
+
 /// The declaration a plugin reaches as `kit.<path[0]>.<path[1]>...`, where each step is a type; null where the kit has
 /// no such name.
 fn named(comptime path: anytype) ?type {
@@ -415,7 +456,7 @@ const OutsideToy = struct {
     const table: quant.QuantTable = .{ .name = .of("_outside_toy"), .claims = &claims, .validate = &validate, .bill = &bill, .open = &open, .close = &close, .load_tensor = &load, .load_bank = &load, .release = &release, .matmul = &matmul, .moe = &moe };
 };
 
-test "kit outside quant: a kit-built model dylib, its own quant tables empty, opens its pack through the host's quant_claimant; with the member null nothing claims it" {
+test "kit shared state: a kit-built model dylib reads and writes the server's own cells (its quant tables, its int8 owners)" {
     const built = std.mem.span(env.get(.MLX_SERVE_KIT_PLUGINS) orelse return error.SkipZigTest);
     const outside = @import("../../sdk/quant/outside.zig");
     const host_impl = @import("../plugin_host_impl.zig");
@@ -443,7 +484,7 @@ test "kit outside quant: a kit-built model dylib, its own quant tables empty, op
     try testing.expectEqual(@as(usize, 1), set.plugins.items.len);
     const model = set.plugins.items[0].entry().model.?;
 
-    // A pack the toy claims, and the toy registered with the host (the probe's own list stays empty).
+    // A pack the toy claims, and the toy registered with the host only.
     try tmp.dir.createDirPath(testing.io, "pack");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "pack/config.json", .data = "{\"model_type\":\"_outside_probe\",\"quantization_config\":{\"quant_method\":\"_outside_toy\"}}" });
     const pack = try std.fs.path.join(a, &.{ root, "pack" });
@@ -457,26 +498,51 @@ test "kit outside quant: a kit-built model dylib, its own quant tables empty, op
     OutsideToy.opens = 0;
     OutsideToy.closes = 0;
 
+    // A host whose `quant_claimant` is null: the probe finds the toy in the server's own list.
     var b: host_impl.Builtin = undefined;
     b.init(.{ .allocator = testing.allocator });
     defer b.deinit();
+    var bare = b.table;
+    bare.quant_claimant = null;
     var parsed: model_abi.Parsed = .{};
-    var ctx: model_abi.LoadCtx = .{ .model_dir = .of(pack), .dir = &pd, .parsed = &parsed, .host = b.host() };
+    var ctx: model_abi.LoadCtx = .{ .model_dir = .of(pack), .dir = &pd, .parsed = &parsed, .host = &bare };
     var v: model_abi.Verdict = .{};
     const h = model.load(&ctx, &v) orelse {
         std.debug.print("_outside_probe load: {s}\n", .{v.why.slice()});
         return error.ProbeRefused;
     };
+    // The probe's load armed the int8 prefill for its handle; its unload disarms it.
+    try testing.expect(lane_qmm.int8Armed(@intFromPtr(h)));
     model.unload(h);
+    try testing.expect(!lane_qmm.int8Armed(@intFromPtr(h)));
     try testing.expectEqual(@as(u32, 1), OutsideToy.opens);
     try testing.expectEqual(@as(u32, 1), OutsideToy.closes);
+}
 
-    // The same host with its member null: the probe's own empty list is all it has.
-    var bare = b.table;
-    bare.quant_claimant = null;
-    ctx.host = &bare;
-    v = .{};
-    try testing.expect(model.load(&ctx, &v) == null);
-    try testing.expectEqualStrings("_outside_probe: no outside quant table claims the pack", v.why.slice());
-    try testing.expectEqual(@as(u32, 1), OutsideToy.opens);
+test "kit shared state: a dylib whose cell layout the server lacks is refused at load, naming the cell" {
+    const built = std.mem.span(env.get(.MLX_SERVE_KIT_PLUGINS) orelse return error.SkipZigTest);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The probe built in the other optimize mode: its int8 owner set has another layout (a hash map's safety lock).
+    const path = try std.fmt.allocPrint(a, "{s}/_outside_probe_other_mode/lib/lib_outside_probe.dylib", .{built});
+    switch (try loader.open(a, path, @splat('0'), @import("mlx_stamp").bytes)) {
+        .refused => |why| {
+            try testing.expect(std.mem.startsWith(u8, why, "does not load: "));
+            try testing.expect(std.mem.indexOf(u8, why, "_mlx_serve_shared_lane_qmm_int8_owners_") != null);
+        },
+        else => return error.ExpectedRefused,
+    }
+}
+
+test "kit shared state: the server exports every cell an image may bind to, and only those" {
+    const names = @import("../../sdk/util/shared_cells.zig").names;
+    const cells = @import("../../shared_all.zig").cells;
+    try testing.expectEqual(names.len, cells.len);
+    inline for (cells) |c| {
+        var listed = false;
+        for (names) |n| listed = listed or std.mem.eql(u8, n, c.cell_name);
+        if (!listed) std.debug.print("{s} is not in sdk/util/shared_cells.zig\n", .{c.cell_name});
+        try testing.expect(listed);
+    }
 }
