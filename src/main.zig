@@ -6,6 +6,7 @@ const LoadParams = @import("host/gpu_thread/params.zig").LoadParams;
 const err_name = @import("sdk/util/err_name.zig");
 pub const env = @import("env.zig");
 const crt = @import("sdk/util/crt.zig");
+const LargePageAllocator = @import("sdk/util/large_page_allocator.zig").LargePageAllocator;
 const build_options = @import("build_options");
 // pub: Sushi's EXL3 module (src/sdk/quant/exl3/sushi) reaches these through its host root.
 pub const mlx = @import("mlx/ffi.zig");
@@ -656,7 +657,8 @@ pub fn main(init: std.process.Init) !void {
     if (@import("builtin").os.tag == .macos) std.mem.doNotOptimizeAway(&info_plist);
     // The server owns every `Shared`'s storage; `-Dunits` objects and outside plugins bind to it.
     @import("shared_all.zig").keep();
-    const allocator = init.gpa;
+    var large_alloc = LargePageAllocator.init(init.gpa);
+    const allocator = large_alloc.allocator();
     const io = init.io;
 
     // Bound MLX's reclaimable buffer pool before anything can allocate. ONCE,
