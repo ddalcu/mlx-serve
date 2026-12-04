@@ -213,6 +213,7 @@ const Shared = struct {
         // enabled (the Homebrew bottle ships without them). MUST come before the
         // /opt/homebrew lib path so a leftover brew mlx-c can never win the link.
         libs.addMlxLib(b, mod);
+        libs.addAccountShim(b, mod);
         // webp include/lib paths (homebrew)
         mod.addIncludePath(.{ .cwd_relative = b.fmt("{s}/include", .{host.brew_prefix}) });
         mod.addLibraryPath(.{ .cwd_relative = b.fmt("{s}/lib", .{host.brew_prefix}) });

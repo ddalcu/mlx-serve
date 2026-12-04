@@ -20,6 +20,7 @@ export fn msv_test_process_init() void {
     env.set(.MLX_ENABLE_INT8_QMM, "0");
     // Every `Shared` cell, which the kit-built dylibs the tests load bind to.
     @import("shared_all.zig").keep();
+    @import("mlx/accounts.zig").applyLever();
     @import("mlx/state.zig").applyMlxCacheLimit();
 }
 
@@ -182,6 +183,9 @@ test {
     _ = @import("engines/mlx/admission/port_test.zig");
     _ = @import("engines/mlx/admission/lifecycle.zig");
     _ = @import("engines/mlx/admission/engine_hooks.zig");
+    _ = @import("engines/mlx/admission/accounts.zig");
+    _ = @import("engines/mlx/admission/recorder_mlx.zig");
+    _ = @import("mlx/accounts_test.zig");
     _ = @import("sdk/kv/media_span.zig");
     _ = @import("host/api/generation_settings.zig");
     _ = @import("sdk/config/model.zig");

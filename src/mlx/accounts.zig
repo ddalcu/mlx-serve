@@ -1,0 +1,149 @@
+//! Per-owner accounts over MLX's allocator (`patches/mlx-allocator-accounts.patch`, C API in
+//! `mlx/csrc/mlx_account_shim.h`). The allocator tags every buffer it hands out with the calling thread's account
+//! and counts it there until it is freed, on any thread. Each buffer has two figures: `sized`, the bytes a fresh
+//! allocation of the request takes, and `slack`, the extra length of a reused pool buffer. The sum of sized + slack
+//! over all accounts is MLX's active memory. The recorder only counts; the owner of the accounts decides.
+//!
+//! Off unless `MLX_SERVE_ACCOUNTS` is set (`applyLever`, at process start). Off, the allocator's hooks return at one
+//! branch and `enter`/`leave`/`moveArrays`/`close` return at one branch here, so nothing is recorded.
+//!
+//! A scope: `const prev = accounts.enter(id); defer accounts.leave(prev);`.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const env = @import("../env.zig");
+const ffi = @import("ffi.zig");
+const log = @import("../sdk/util/log.zig");
+
+/// The fixed number of account slots.
+pub const max: u32 = 4096;
+/// Bytes allocated outside any account: every thread starts here.
+pub const unscoped: u32 = 0;
+/// Bytes that live as long as the process.
+pub const process: u32 = 1;
+
+/// Only the macOS graph links the shim and applies the patch to its MLX.
+pub const available = builtin.os.tag == .macos;
+
+/// Whether the recorder is on: set once by `applyLever`, before any thread allocates.
+pub const on_shared = @import("../sdk/util/shared.zig").Shared(bool, "mlx_accounts", false);
+
+pub fn on() bool {
+    return on_shared.get().*;
+}
+
+/// Turns the recorder on when the lever is set. Called first in `main()` and in each test process, before the first
+/// MLX buffer: a buffer allocated before recording starts would free as a miss.
+pub fn applyLever() void {
+    if (!env.on(.MLX_SERVE_ACCOUNTS)) return;
+    if (comptime !available) {
+        log.warn("[accounts] the allocator accounts lever is set, but this build has no recorder: it stays off\n", .{});
+        return;
+    }
+    if (mlx_account_enable() != 0) {
+        log.err("[accounts] the allocator accounts lever is set, but MLX buffers are already live: the recorder stays off\n", .{});
+        return;
+    }
+    on_shared.get().* = true;
+    log.info("[accounts] MLX's allocator records every buffer in its thread's account\n", .{});
+}
+
+/// One account's slot.
+pub const Stat = extern struct {
+    sized: u64 = 0,
+    slack: u64 = 0,
+    /// The highest sized + slack since the slot was opened or its peak was reset.
+    peak: u64 = 0,
+    /// Live buffers.
+    buffers: u64 = 0,
+
+    pub fn held(s: Stat) u64 {
+        return s.sized + s.slack;
+    }
+};
+
+pub extern "c" fn mlx_account_enable() c_int;
+pub extern "c" fn mlx_account_enabled() c_int;
+pub extern "c" fn mlx_account_scope_set(id: u32) u32;
+pub extern "c" fn mlx_account_scope_get() u32;
+pub extern "c" fn mlx_account_move_arrays(arrs: [*]const ffi.mlx_array, n: usize, to: u32, moved: ?*u64) c_int;
+pub extern "c" fn mlx_account_close(id: u32, heir: u32) u64;
+pub extern "c" fn mlx_account_snapshot(out: [*]Stat, n: usize) usize;
+pub extern "c" fn mlx_account_reset_peak(id: u32) void;
+pub extern "c" fn mlx_account_owner(a: ffi.mlx_array, out: *u32) c_int;
+pub extern "c" fn mlx_account_totals(accounts: ?*u64, active: ?*u64) void;
+pub extern "c" fn mlx_account_sized_bytes(bytes: u64) u64;
+pub extern "c" fn mlx_account_stat_of(id: u32) Stat;
+pub extern "c" fn mlx_account_misses() u64;
+
+/// Sets the calling thread's account to `id` and returns the previous one, for `leave`.
+pub fn enter(id: u32) u32 {
+    if (!on()) return unscoped;
+    std.debug.assert(id < max);
+    return mlx_account_scope_set(id);
+}
+
+/// Restores the account `enter` returned.
+pub fn leave(prev: u32) void {
+    if (!on()) return;
+    _ = mlx_account_scope_set(prev);
+}
+
+/// The calling thread's account.
+pub fn current() u32 {
+    return mlx_account_scope_get();
+}
+
+/// Moves the buffers behind evaluated arrays to account `to` (each array's data buffer only; arrays not evaluated and
+/// buffers MLX's allocator did not make are skipped). Returns the sized + slack that changed account.
+pub fn moveArrays(arrs: []const ffi.mlx_array, to: u32) error{AccountMove}!u64 {
+    if (!on()) return 0;
+    var moved: u64 = 0;
+    if (mlx_account_move_arrays(arrs.ptr, arrs.len, to, &moved) != 0) return error.AccountMove;
+    return moved;
+}
+
+/// Moves every buffer of `id` to `heir` and empties `id`'s slot. Returns the moved sized + slack.
+pub fn close(id: u32, heir: u32) u64 {
+    if (!on()) return 0;
+    return mlx_account_close(id, heir);
+}
+
+/// The account the buffer behind an evaluated array is tagged with; null when it has none.
+pub fn owner(a: ffi.mlx_array) ?u32 {
+    var id: u32 = 0;
+    return if (mlx_account_owner(a, &id) == 0) id else null;
+}
+
+/// Copies the slots [0, out.len).
+pub fn snapshot(out: []Stat) void {
+    _ = mlx_account_snapshot(out.ptr, out.len);
+}
+
+pub fn stat(id: u32) Stat {
+    return mlx_account_stat_of(id);
+}
+
+pub fn resetPeak(id: u32) void {
+    mlx_account_reset_peak(id);
+}
+
+/// The sum over all accounts and MLX's active memory, read together. With the recorder on they are equal unless an
+/// allocator path is not recorded.
+pub const Totals = struct { accounts: u64, active: u64 };
+
+pub fn totals() Totals {
+    var t: Totals = .{ .accounts = 0, .active = 0 };
+    mlx_account_totals(&t.accounts, &t.active);
+    return t;
+}
+
+/// The backend's fresh-allocation size for a request of `bytes`.
+pub fn sizedBytes(bytes: u64) u64 {
+    return mlx_account_sized_bytes(bytes);
+}
+
+/// Frees of buffers the table did not hold: zero unless an allocator path is not recorded.
+pub fn misses() u64 {
+    return mlx_account_misses();
+}

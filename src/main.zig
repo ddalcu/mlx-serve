@@ -656,6 +656,8 @@ pub fn main(init: std.process.Init) !void {
     if (@import("builtin").os.tag == .macos) std.mem.doNotOptimizeAway(&info_plist);
     // The server owns every `Shared`'s storage; `-Dunits` objects and outside plugins bind to it.
     @import("shared_all.zig").keep();
+    // Before the first MLX buffer: one allocated earlier would free outside the recorder.
+    @import("mlx/accounts.zig").applyLever();
     const allocator = init.gpa;
     const io = init.io;
 

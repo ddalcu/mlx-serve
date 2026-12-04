@@ -228,6 +228,17 @@ pub fn addMlxLib(b: *std.Build, module: *std.Build.Module) void {
     module.addRPath(.{ .cwd_relative = "@loader_path/../../../lib/mlx/lib" });
 }
 
+/// The allocator accounts' C API (`src/mlx/csrc/mlx_account_shim.cpp`) over the staged MLX, which
+/// patches/mlx-allocator-accounts.patch gives the C exports it calls (macOS only: the other graphs leave the patch out).
+pub fn addAccountShim(b: *std.Build, m: *std.Build.Module) void {
+    m.addCSourceFile(.{
+        .file = b.path("src/mlx/csrc/mlx_account_shim.cpp"),
+        .flags = &.{ "-std=c++17", "-O2", "-fno-sanitize=all", "-Wall", "-Wextra", "-Wno-unused-parameter" },
+    });
+    m.addIncludePath(b.path("src/mlx/csrc"));
+    m.linkSystemLibrary("mlx", .{ .use_pkg_config = .no });
+}
+
 /// `src/sdk/quant/exl3/sushi/`: Sushi's EXL3 + STQ module (`sushi_exl3`), kept as upstream ships it. It reaches
 /// mlx, log and io_util through `mlx_host`, so the host root exposes them.
 pub fn addExl3Module(b: *std.Build, host: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
