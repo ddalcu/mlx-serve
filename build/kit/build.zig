@@ -33,10 +33,13 @@ pub fn plugin(b: *std.Build, opts: Options) *std.Build.Step.Compile {
 
     const wf = b.addWriteFiles();
     _ = wf.addCopyFile(kit.path("mlx.version"), "mlx.version");
+    // The marker binds every host `Shared` the dylib reaches to the server's one storage (`sdk/util/shared.zig`), by
+    // name at load: a cell the server lacks refuses the dylib.
     const entry = wf.add("dylib.zig",
         \\comptime {
         \\    @import("mlx_serve").dylib.exportManifest(@import("plugin"), @embedFile("mlx.version"));
         \\}
+        \\pub const mlx_serve_unit = true;
         \\
     );
     const lib = b.addLibrary(.{ .name = opts.name, .linkage = .dynamic, .root_module = b.createModule(.{

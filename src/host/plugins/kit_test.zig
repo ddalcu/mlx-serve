@@ -409,3 +409,15 @@ test "kit shared state: a dylib whose cell layout the server lacks is refused at
         else => return error.ExpectedRefused,
     }
 }
+
+test "kit shared state: the server exports every cell an image may bind to, and only those" {
+    const names = @import("../../sdk/util/shared_cells.zig").names;
+    const cells = @import("../../shared_all.zig").cells;
+    try testing.expectEqual(names.len, cells.len);
+    inline for (cells) |c| {
+        var listed = false;
+        for (names) |n| listed = listed or std.mem.eql(u8, n, c.cell_name);
+        if (!listed) std.debug.print("{s} is not in sdk/util/shared_cells.zig\n", .{c.cell_name});
+        try testing.expect(listed);
+    }
+}
