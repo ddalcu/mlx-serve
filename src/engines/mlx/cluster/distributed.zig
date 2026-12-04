@@ -3518,6 +3518,7 @@ test "dist N-rank: tensor DSpark stages split only when the pack declares and sh
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
     var table: @import("../../../abi/plugin.zig").ModelTable = undefined;
+    table.passes = null;
     var cfg: v41.Config = .{ .num_hidden_layers = 4 };
     var b: @import("../plugin/config.zig").Binding = .{ .table = &table, .parsed = .{ .private = &cfg } };
     var c: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .plugin = &b };

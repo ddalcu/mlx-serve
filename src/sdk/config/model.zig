@@ -571,6 +571,10 @@ pub const ModelConfig = struct {
     /// `generate.effectivePrefillChunk` all read THIS field, so the bill and the
     /// forward can never disagree. Explicit `--prefill-chunk` still wins.
     pinned_prefill_chunk: u32 = 0,
+    /// The widest prompt pass a model that sizes its own passes pinned (`ModelTable.passes`, `passWidest`), from the same
+    /// share as `pinned_prefill_chunk` (which it then is); `cappedPrefillChunk` returns it uncapped and each prompt is
+    /// cut as the model says (`passPrefillChunk`). 0 = the engine's ladder and its cap.
+    pass_rows: u32 = 0,
 
     // Stop tokens (populated from config.json)
     eos_token_ids: [8]u32 = @splat(0),
@@ -1028,10 +1032,46 @@ pub const ModelConfig = struct {
         return if (self.isDsv41()) 8192 else 0;
     }
 
-    /// `width` no wider than `prefillChunkMax`, an explicit `--prefill-chunk` included.
+    /// `width` no wider than `prefillChunkMax`, an explicit `--prefill-chunk` included. A model that sizes its own
+    /// passes (`pass_rows`) runs its pinned pass.
     pub fn cappedPrefillChunk(self: *const ModelConfig, width: usize) usize {
+        if (self.pass_rows > 0) return self.pass_rows;
         const max = self.prefillChunkMax();
         return if (max == 0) width else @min(width, max);
+    }
+
+    /// The plugin's own prompt passes (`ModelTable.passes`), null for a model that leaves them to the engine.
+    pub fn passHooks(self: *const ModelConfig) ?*const abi.PassHooks {
+        const b = self.plugin orelse return null;
+        return b.table.passHooks();
+    }
+
+    /// At load, under `passHooks`: the widest pass the model takes within `budget` bytes for a `context`-token context,
+    /// `explicit` the launch's `--prefill-chunk` (0 = none) and `ladder` the engine's pin; 0 = the ladder stands.
+    pub fn passWidest(self: *const ModelConfig, budget: u64, context: u64, explicit: u32, ladder: u32) u32 {
+        const h = self.passHooks() orelse return 0;
+        return h.widest(&self.plugin.?.parsed, budget, context, explicit, ladder);
+    }
+
+    /// The chunk a prefill of `rows` prompt rows runs at under the pass the request was admitted at (`pinned`): the
+    /// model's cut where it sizes its own passes, else null (the engine's chunk). The pass comes in as the request's
+    /// width (its admitted pin), not from this config.
+    pub fn passPrefillChunk(self: *const ModelConfig, pinned: usize, rows: usize) ?usize {
+        const h = self.passHooks() orelse return null;
+        if (pinned == 0) return null;
+        const c = h.chunk(&self.plugin.?.parsed, rows, std.math.cast(u32, pinned) orelse std.math.maxInt(u32));
+        return if (c == 0) null else @as(usize, c);
+    }
+
+    /// The prompt bill of a model that sizes its own passes: its `Bill.prefill_bytes` at `chunk` for a `seq`-token
+    /// prompt; null for every other model (and one whose bill prices no prompt).
+    pub fn passPromptBill(self: *const ModelConfig, seq: u64, chunk: u64, kv_bits: u64) ?u64 {
+        if (self.passHooks() == null) return null;
+        const b = self.plugin.?;
+        var bill: abi.Bill = .{};
+        b.table.bill(&b.parsed, &.{ .context = seq }, &bill);
+        const f = bill.prefill_bytes orelse return null;
+        return f(&b.parsed, seq, std.math.cast(u32, chunk) orelse std.math.maxInt(u32), std.math.cast(u8, kv_bits) orelse 16, 0);
     }
 
     /// Rows a sliding layer keeps past its window on an arch that caches only the window
@@ -4951,6 +4991,7 @@ test "a V4.1 pair serves one request at a time: no per-slot state, no batched de
 
 test "isNemoSpeech names the Transcribe plugin, not any Nemotron-H trunk that hears" {
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     table.name = abi.Str.of("nemotron_h");
     var b: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .audio = true } } };
     const c: ModelConfig = .{ .plugin = &b, .plugin_media = true, .model_type = "nemotron_h" };

@@ -265,6 +265,46 @@ test "kit: the module names the sdk files the Ling and GLM runners import, each 
     try testing.expectEqual(@as(usize, 0), missing);
 }
 
+test "kit: the module names the core files the DeepSeek-V4.1 runner imports, each as that file" {
+    // (the name, its path from `kit`, the file deepseek_v41 imports from outside its folder: CommunityServe's
+    // nvfp4_ds41 runs that runner as an outside plugin)
+    const want = .{
+        .{ "mlx_kernels", .{"mlx_kernels"}, @import("../../mlx/kernels.zig") },
+        .{ "mlx_state", .{"mlx_state"}, @import("../../mlx/state.zig") },
+        .{ "util.shared", .{ "util", "shared" }, @import("../../sdk/util/shared.zig") },
+        .{ "util.io_util", .{ "util", "io_util" }, @import("../../sdk/util/io_util.zig") },
+        .{ "util.crt", .{ "util", "crt" }, @import("../../sdk/util/crt.zig") },
+        .{ "util.err_name", .{ "util", "err_name" }, @import("../../sdk/util/err_name.zig") },
+        .{ "quant.params", .{ "quant", "params" }, @import("../../sdk/quant/params.zig") },
+        .{ "quant.layout", .{ "quant", "layout" }, @import("../../sdk/quant/layout.zig") },
+        .{ "quant.outside", .{ "quant", "outside" }, @import("../../sdk/quant/outside.zig") },
+        .{ "quant.gguf.root", .{ "quant", "gguf", "root" }, @import("../../sdk/quant/gguf/root.zig") },
+        .{ "quant.gguf.kernels", .{ "quant", "gguf", "kernels" }, @import("../../sdk/quant/gguf/kernels.zig") },
+        .{ "quant.gguf.quants", .{ "quant", "gguf", "quants" }, @import("../../sdk/quant/gguf/quants.zig") },
+        .{ "quant.gguf.claim", .{ "quant", "gguf", "claim" }, @import("../../sdk/quant/gguf/claim.zig") },
+        .{ "quant.gguf.contract", .{ "quant", "gguf", "contract" }, @import("../../sdk/quant/gguf/contract.zig") },
+        .{ "quant.gguf.deepseek41", .{ "quant", "gguf", "deepseek41" }, @import("../../sdk/quant/gguf/arch/deepseek41.zig") },
+        .{ "weights.resident", .{ "weights", "resident" }, @import("../../sdk/weights/resident.zig") },
+        .{ "weights.load", .{ "weights", "load" }, @import("../../sdk/weights/load.zig") },
+        .{ "weights.shard", .{ "weights", "shard" }, @import("../../sdk/weights/shard.zig") },
+        .{ "tokenizer", .{"tokenizer"}, @import("../../sdk/tokenizer/tokenizer.zig") },
+        .{ "spec.mtp_acceptance", .{ "spec", "mtp_acceptance" }, @import("../../sdk/spec/mtp_acceptance.zig") },
+        .{ "spec.rounds", .{ "spec", "rounds" }, @import("../../sdk/spec/rounds.zig") },
+        .{ "vision.qwen_vision", .{ "vision", "qwen_vision" }, @import("../../sdk/vision/qwen_vision.zig") },
+        .{ "blocks.attention.contract", .{ "blocks", "attention", "contract" }, @import("../../sdk/blocks/attention/contract.zig") },
+        .{ "testing.pack_config", .{ "testing", "pack_config" }, @import("../../sdk/testing/pack_config.zig") },
+    };
+    var missing: usize = 0;
+    inline for (want) |w| {
+        const ok = if (comptime named(w[1])) |T| T == w[2] else false;
+        if (!ok) {
+            std.debug.print("kit.{s} does not name the file the DeepSeek-V4.1 runner imports\n", .{w[0]});
+            missing += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), missing);
+}
+
 /// The declaration a plugin reaches as `kit.<path[0]>.<path[1]>...`, where each step is a type; null where the kit has
 /// no such name.
 fn named(comptime path: anytype) ?type {
