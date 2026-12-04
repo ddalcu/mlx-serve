@@ -1810,3 +1810,12 @@ waiter spun, and it passed on an M5 Ultra (bit-equal, two concurrent launches co
 test never returned: the process sat in `Event::wait` at 0% CPU. Cause: the forward-progress argument assumes running
 threadgroups always finish and device writes become visible to spinning reads; Metal guarantees neither. It was also
 flat on the Ultra. Fix: dropped; the two launches stay. Rule in `src/engines/mlx/AGENTS.md`.
+
+### A CPU f16 addmm read past its output
+Defect: an f16 `addmm` on the CPU stream could fault with SIGBUS when its output ended just before an unreadable page.
+Cause: MLX's CPU `AddMM` fills the output with C and then calls Accelerate's BNNS GEMM with beta=1. With beta=1 and B
+transposed, BNNS reads C up to 32 bytes past its last element at some shapes (M 33, 200, 673, N 2 or 3), when C
+does not start on a 64-byte boundary. A donated slice of a buffer's last rows is such a C. Fix: one MLX patch
+(`patches/mlx-cpu-bnns-accumulate-copy.patch`): with beta != 0, BNNS accumulates into a copy of C with 256 bytes after
+it, and the output takes the result; the GEMM and its bits are unchanged. Guard: `a CPU f16 addmm reads nothing past
+its output: C ends flush against a PROT_NONE page`.
