@@ -413,6 +413,11 @@ pub fn initWithOptions(
             @intCast(reserved_tokens),
         );
 
+        // A one-chunk prompt joins the batched prefill: its forwards and snapshot come back as rows.
+        if (options.prefill_rows) |group| if (options.write_through_hook == null and
+            (loop_end == 0 or nextChunkEnd(0, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid) == loop_end))
+            try group.arrive(xfm, allocator, &ctx, ids_i32[0..loop_end], ids_i32[loop_end..], if (want_ssm_cp and loop_end > 0) ssm_cp_offset + loop_end else null);
+
         var pos: usize = 0;
         if (options.prefill_expected) |e| e.store(@intCast(loop_end), .monotonic);
         while (pos < loop_end) {
@@ -581,7 +586,7 @@ pub fn initWithOptions(
             // already-resident state.
             const abs_end_for_cp2 = end + ssm_cp_offset;
             if (want_ssm_cp and ssmCapturePos(ssm_cp_stride, abs_end_for_cp2, dense_low_grid)) {
-                const cp = try captureSsmCheckpoint(allocator, ctx.ssm_entries.?, abs_end_for_cp2, xfm.s);
+                const cp = try snapshotAt(allocator, &ctx, abs_end_for_cp2, xfm.s);
                 fileCheckpoint(allocator, &ssm_checkpoints, cp, options.ssm_checkpoint_max, cp_thin, options.ssm_low_anchors) catch |e| {
                     var doomed = cp;
                     doomed.deinit(allocator);
@@ -690,7 +695,7 @@ pub fn initWithOptions(
                 // may have been a stride-aligned one (already evaluated)
                 // or a partial tail (also evaluated). The snapshot is a
                 // cheap refcount-share.
-                const cp = try captureSsmCheckpoint(allocator, ctx.ssm_entries.?, final_abs, xfm.s);
+                const cp = try snapshotAt(allocator, &ctx, final_abs, xfm.s);
                 fileCheckpoint(allocator, &ssm_checkpoints, cp, options.ssm_checkpoint_max, cp_thin, options.ssm_low_anchors) catch |e| {
                     var doomed = cp;
                     doomed.deinit(allocator);
@@ -1220,6 +1225,12 @@ pub fn initWithOptions(
 
     attachCp(&gen, &ssm_checkpoints, &ring_tail, allocator);
     return gen;
+}
+
+/// The SSM snapshot at `pos`: a batched prefill's, taken before its tails ran, else the live state's.
+fn snapshotAt(allocator: std.mem.Allocator, ctx: *ForwardCtx, pos: usize, s: mlx.mlx_stream) !SSMCheckpoint {
+    if (ctx.prefilled) |row| if (row.takeCheckpoint(pos)) |cp| return cp;
+    return captureSsmCheckpoint(allocator, ctx.ssm_entries.?, pos, s);
 }
 
 // ── tests ──
