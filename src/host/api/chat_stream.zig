@@ -8,6 +8,7 @@ const kv_quant = @import("../../sdk/blocks/attention/kv_quant.zig");
 const tokenizer_mod = @import("../../sdk/tokenizer/tokenizer.zig");
 const generate_mod = @import("../../sdk/request/request.zig");
 const chat_mod = @import("../chat/chat.zig");
+const nextThinkOpen = @import("../chat/reasoning/split.zig").nextThinkOpen;
 const rp_mod = @import("../../sdk/grammar/protocol.zig");
 const log = @import("../../sdk/util/log.zig");
 const responses_mod = @import("responses/model.zig");
@@ -786,6 +787,7 @@ pub fn handleStreamingGeneration(
                     content_after = "";
                 }
                 if (std.mem.indexOf(u8, content_after, "<|eot|>")) |et| content_after = content_after[0..et];
+                if (std.mem.indexOf(u8, content_after, chat_mod.CTRL_TURN_END)) |ce| content_after = content_after[0..ce];
                 content_after = std.mem.trimStart(u8, content_after, "\n ");
                 if (content_after.len > 0) {
                     // The reasoning above this point never reaches the client,
@@ -944,8 +946,7 @@ pub fn handleStreamingGeneration(
             // generated is delivered, thinking flag or not.
             {
                 const think_split = chat_mod.splitThinkBlock(gen_text, true, opens_think and !think_closed);
-                // `budget_exhausted` means the cap was already streamed in full.
-                if (chat_mod.unstreamedReasoning(if (budget_exhausted) "" else think_split.reasoning_content orelse "", reasoning_streamed)) |reasoning| {
+                if (chat_mod.unstreamedReasoning(endReasoning(gen_text, think_split.reasoning_content, budget_exhausted, think_closed), reasoning_streamed)) |reasoning| {
                     reasoning_tokens_sent += countTextTokens(allocator, lm, tok, reasoning);
                     // Apply reasoning budget truncation if set
                     const final_reasoning = if (reasoning_budget >= 0) blk: {
@@ -1051,6 +1052,25 @@ pub fn handleStreamingGeneration(
 }
 
 const StreamUsage = struct { prompt: u32, completion: u32, cached: u32, reasoning: u32 };
+
+/// The reasoning the split before a tool call may still send. Past the cap it was streamed in full. Past a thought
+/// the stream already closed, the buffer holds what followed it, streamed as content, unless a thought re-opened
+/// there and is still held: a closer with no opener before it is stray (Gemma 4 planning on after a forced close,
+/// then `<channel|>` before its call), and splitting on it handed the content back as reasoning, so the client got
+/// the plan twice.
+fn endReasoning(text: []const u8, split: ?[]const u8, budget_exhausted: bool, think_closed: bool) []const u8 {
+    if (budget_exhausted or (think_closed and nextThinkOpen(text, 0) == null)) return "";
+    return split orelse "";
+}
+
+test "endReasoning: what followed a closed thought is never resent as reasoning" {
+    const plan = "1. call the tool<channel|><|tool_call>call:f{}<tool_call|>";
+    try std.testing.expectEqualStrings("", endReasoning(plan, "1. call the tool", false, true));
+    const reopened = "ok <|channel>thought\nmore<|tool_call>call:f{}<tool_call|>";
+    try std.testing.expectEqualStrings("more", endReasoning(reopened, "more", false, true));
+    try std.testing.expectEqualStrings("", endReasoning("x", "past the cap", true, false));
+    try std.testing.expectEqualStrings("still thinking", endReasoning("still thinking", "still thinking", false, false));
+}
 
 /// The stream's end: the finish_reason chunk, the usage chunk when `usage` is set, then `[DONE]`.
 /// Timings ship once: on the usage chunk when one follows, else on the finish chunk (llama.cpp's

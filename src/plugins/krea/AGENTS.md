@@ -23,8 +23,9 @@ is assembled: `transformer_*.safetensors` + `text_encoder/` + `vae/` + `tokenize
   prompt keeps the masked layout.
 - No edit training and no negative path: `mode:"edit"` and `guidance_scale` are named 400s (`caps`).
 - `--w8a8` fuses q/k/v/gate into one int8 weight (norm + RoPE in one kernel) and gate/up interleaved with SwiGLU in
-  the epilogue; an adapter at a nonzero scale takes the projections apart. `--ane-image` keeps the DiT packed (the
-  ANE seam reads it), and the bill follows (`converts = !ane_image`).
+  the epilogue; an adapter at a nonzero scale takes the projections apart. `--ane-image` keeps a QUANTIZED DiT packed (the
+  ANE seam reads it; a bf16 DiT never qualifies and converts as without it), and the bill follows
+  (`converts = !ane_image or !ditQuantized`).
 - The ANE seam calls the SwiGLU through `forwardRaw` (it owns no graph); a LoRA-attached block declines.
 
 ## Proofs

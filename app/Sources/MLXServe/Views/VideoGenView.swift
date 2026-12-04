@@ -1317,15 +1317,17 @@ struct VideoGenView: View {
         let gib = 1024.0 * 1024.0 * 1024.0
         let need = Double(H3Plan.peakBytes(model: model, width: effectiveSize.width, height: effectiveSize.height,
                                            frames: numFrames, fast: effectiveFast, turbo: turboEngaged)) / gib
-        var out = String(format: "Needs about %.0f GB at this size and length; your Mac has %d GB. ", need, total)
+        var out = L10n.format("Needs about %.0f GB at this size and length; your Mac has %d GB. ", need, total)
         let floorFits = H3Plan.fits(model: model, width: effectiveSize.width, height: effectiveSize.height,
                                     frames: cap, fast: effectiveFast, turbo: turboEngaged, availableGB: total)
-        out += floorFits && cap < numFrames ? "About \(cap) frames fits here" : "Try a smaller resolution"
+        out += floorFits && cap < numFrames
+            ? L10n.format("About %lld frames fits here", Int64(cap))
+            : L10n.text("Try a smaller resolution")
         if effectiveFast {
             let slow = Double(H3Plan.peakBytes(model: model, width: effectiveSize.width, height: effectiveSize.height,
                                                frames: numFrames, fast: false)) / gib
             if slow < need - 2 {
-                out += String(format: ", or turn on Max quality to drop the step cache (%.0f GB, but several times slower)", slow)
+                out += L10n.format(", or turn on Max quality to drop the step cache (%.0f GB, but several times slower)", slow)
             }
         }
         return out + "."

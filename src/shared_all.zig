@@ -20,7 +20,7 @@ comptime {
     _ = @import("host/host_table.zig").published;
     _ = @import("host/http/server.zig").serverState_shared;
     _ = @import("host/http/server.zig").launch_shared;
-    _ = @import("host/registry/memory_ceiling.zig").overrides_shared;
+    _ = @import("sdk/util/system.zig").memory_overrides_shared;
     _ = @import("sdk/util/system.zig").return_lag_shared;
     _ = @import("sdk/blocks/qmm/lane_qmm.zig").int8_owners_shared;
     _ = @import("sdk/util/system.zig").os_reserve_shared;
@@ -51,6 +51,7 @@ comptime {
     _ = @import("engines/mlx/cluster/distributed.zig").cluster_shared;
     _ = @import("engines/mlx/diag/profile.zig").profileState_shared;
     _ = @import("engines/mlx/ssm/group.zig").ssmGroup_shared;
+    _ = @import("mlx/ffi.zig").wired_limit_shared;
     _ = @import("mlx/ffi.zig").latch_shared;
     _ = @import("mlx/ffi.zig").fault_chunk;
     _ = @import("mlx/ffi.zig").fault_step;

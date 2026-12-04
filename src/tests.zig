@@ -41,6 +41,7 @@ test {
     _ = @import("sdk/blocks/linear/qmv_rows_test.zig");
     _ = @import("sdk/blocks/linear/verify_projection_test.zig");
     _ = @import("sdk/blocks/linear/verify_qmm_test.zig");
+    _ = @import("sdk/blocks/mlp/activations.zig");
     _ = @import("sdk/blocks/mlp/fused_activations_test.zig");
     _ = @import("sdk/blocks/moe/decode_test.zig");
     _ = @import("sdk/blocks/moe/verify_kernels_test.zig");
@@ -340,6 +341,7 @@ test {
     _ = @import("plugins/qwen_image/edit.zig");
     _ = @import("plugins/moss_image/moss_image.zig");
     _ = @import("sdk/weights/lora.zig");
+    _ = @import("sdk/weights/load.zig");
     _ = @import("sdk/ane/offload.zig");
     _ = @import("engines/ane/dflash.zig");
     _ = @import("engines/ane/lm.zig");

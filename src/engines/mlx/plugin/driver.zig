@@ -74,6 +74,8 @@ pub const Bound = struct {
     ladder_asked: bool = false,
     /// Each layer's kind (`CacheHooks.layout`), `.full` past the layout or without one.
     kinds: [128]abi.LayerKind = @splat(.full),
+    /// Pipeline-parallel rank 0's handle on its workers (`ModelTable.dist`); null when standalone or on a worker.
+    dist_peer: ?*distributed.Peer = null,
 
     /// A layer holding recurrent state a batched tick merges.
     pub fn recurrentAt(b: *const Bound, layer: usize) bool {
@@ -1058,7 +1060,7 @@ pub fn loadWith(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_di
 
 /// Whether `b`'s table keeps a tensor the pack's index names (`WeightHooks.keep_key`); no hook or no index: it does.
 fn keepsAny(io: std.Io, a: std.mem.Allocator, b: *const plugin_config.Binding, model_dir: []const u8) bool {
-    const keep = b.table.weights.keep_key orelse return true;
+    const keep = plugin_config.tableKeepKey(b.table) orelse return true;
     var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{}) catch return true;
     defer dir.close(io);
     var arena = std.heap.ArenaAllocator.init(a);
@@ -1101,12 +1103,15 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     const grow = streamGrowAt(config, @import("../admission/context.zig").getEffectiveContextLength(config), growthStart(&dir, ceiling, fit_key));
     const ask = servedAsk(config);
     var grant: abi.ContextGrant = .{};
+    const abi_span: abi.LayerSpan = if (config.dist_span) |sp| .{ .first = sp.start, .count = sp.len() } else .{};
     const m = b.table.load(&.{
         .model_dir = abi.Str.of(model_dir),
         .dir = &dir,
         .parsed = &b.parsed,
         .settings_json = abi.Str.of(loadSettings(&settings_buf, config)),
+        .span = if (config.dist_span != null) &abi_span else null,
         .stream = .{ .ctx = s.ctx },
+        .stream_kind = .of(mlx.streamIsGpu(s)),
         .host = @import("../../../host/host_table.zig").get(),
         .weights = if (lend) &src else null,
         .stream_room = streamRoom(config),
@@ -1176,8 +1181,12 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     // decode bit for bit: no row-exact claim, and no lane tiling (`tileLaneWeights`) under projections that read the
     // MLX layout.
     if (b.parsed.caps.lora and lora_stack.launchFor(model_dir).any()) xfm.config.row_exact_covered = false;
+    const dist_peer: ?*distributed.Peer = if (config.dist_span != null and plugin_config.tableDist(b.table) != null and distributed.serves(model_dir))
+        if (distributed.peer()) |p| (if (p.mode == .pipeline) p else null) else null
+    else
+        null;
     const bound = try a.create(Bound);
-    bound.* = .{ .table = b.table, .model = m, .drafters = caps.dflash_capture and trunk, .trunk = trunk };
+    bound.* = .{ .table = b.table, .model = m, .drafters = caps.dflash_capture and trunk, .trunk = trunk, .dist_peer = dist_peer };
     bind(bound, &b.parsed);
     xfm.plugin = bound;
     log.info("[plugin] {s} serves {s} ({d} layers)\n", .{ b.table.name.slice(), config.model_type, config.num_hidden_layers });
@@ -1292,7 +1301,7 @@ fn mropeAngles(xfm: *const Transformer, ctx: *const ForwardCtx, base: usize, row
 }
 
 /// The engine's eval cadence for a forward of `rows` over `total_kv` keys (the legacy dense forward's).
-fn evalEvery(cfg: *const ModelConfig, positions: Positions, rows: u32, total_kv: u64, kv_dequant: bool) u32 {
+pub fn evalEvery(cfg: *const ModelConfig, positions: Positions, rows: u32, total_kv: u64, kv_dequant: bool) u32 {
     if (!eval_cadence.prefillEvalCadenceApplies(@intCast(rows))) return 0;
     // A recurrent model's linear layers each hold a chunk-wide stream until the next point, as the admission bill counts.
     if (positions != .kv_step) return eval_cadence.prefillEvalCadenceFor(eval_cadence.PREFILL_EVAL_CADENCE_DEFAULT, cfg, rows, total_kv, kv_dequant);
@@ -1364,6 +1373,82 @@ const Ablated = struct {
         if (self.abl.directions.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = self.abl.directions.ctx });
     }
 };
+
+/// Rank 0 pipeline forward through `dist.serve`:
+///   Stage 1 (pre-hop): embed + local layers -> `[B, S, H]` hidden
+///   Ring hop: `hopper.hop(hidden, offset)` -> final `[B, S, H]` hidden from rank N-1
+///   Stage 3 (post-hop): final norm + head on returned hidden -> logits (and hidden if asked)
+fn forwardDistPipeline(
+    table: *const abi.ModelTable,
+    m: *anyopaque,
+    dist: *const abi.DistHooks,
+    f: *const abi.Forward,
+    offset: usize,
+    hopper: anytype,
+    out: *abi.ForwardOut,
+    captured: []abi.Array,
+) !void {
+    var f_pre = f.*;
+    f_pre.embeds = .{};
+    f_pre.hidden_in = .{};
+    f_pre.want_hidden = true;
+    f_pre.logits = .none;
+    var out_pre: abi.ForwardOut = .{ .captured = out.captured };
+    const v_pre = dist.serve(m, &f_pre, &out_pre);
+    if (!v_pre.isOk()) {
+        freeOut(&out_pre, captured);
+        log.err("[plugin] {s}: dist pre-hop forward failed: {s}\n", .{ table.name.slice(), v_pre.why.slice() });
+        return if (v_pre.code == .too_large) error.PromptPastServedContext else error.PluginForwardFailed;
+    }
+    if (out_pre.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out_pre.logits.ctx });
+    if (out_pre.draft_probs.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out_pre.draft_probs.ctx });
+    const h_pre: Array = .{ .ctx = out_pre.hidden.ctx };
+    const empty_out: abi.ForwardOut = .{};
+    if (h_pre.ctx == null or mlx.getShape(h_pre).len != 3) {
+        if (h_pre.ctx != null) _ = mlx.mlx_array_free(h_pre);
+        freeOut(&empty_out, captured);
+        log.err("[plugin] {s}: dist pre-hop forward returned no 3-D hidden rows\n", .{table.name.slice()});
+        return error.PluginForwardFailed;
+    }
+    const h_back = blk: {
+        defer _ = mlx.mlx_array_free(h_pre);
+        break :blk hopper.hop(h_pre, offset) catch |err| {
+            freeOut(&empty_out, captured);
+            return err;
+        };
+    };
+    defer if (h_back.ctx != null) {
+        _ = mlx.mlx_array_free(h_back);
+    };
+    if (h_back.ctx == null) {
+        freeOut(&empty_out, captured);
+        log.err("[plugin] {s}: dist hop returned no hidden rows\n", .{table.name.slice()});
+        return error.PluginForwardFailed;
+    }
+
+    var f_post = f.*;
+    f_post.embeds = .{};
+    f_post.ids = .{};
+    f_post.tokens = .{};
+    f_post.hidden_in = .{ .ctx = h_back.ctx };
+    f_post.capture_layers = .{};
+    var out_post: abi.ForwardOut = .{};
+    const v_post = dist.serve(m, &f_post, &out_post);
+    if (!v_post.isOk()) {
+        freeOut(&out_post, captured);
+        log.err("[plugin] {s}: dist post-hop forward failed: {s}\n", .{ table.name.slice(), v_post.why.slice() });
+        return if (v_post.code == .too_large) error.PromptPastServedContext else error.PluginForwardFailed;
+    }
+    if (f_post.logits != .none and out_post.logits.ctx == null) {
+        freeOut(&out_post, captured);
+        log.err("[plugin] {s}: dist post-hop forward returned no logits\n", .{table.name.slice()});
+        return error.PluginForwardFailed;
+    }
+    out.logits = out_post.logits;
+    out.hidden = out_post.hidden;
+    out.draft_probs = out_post.draft_probs;
+    out.owed = out_pre.owed;
+}
 
 /// `forwardWith` for a served model: logits `[1, rows, vocab]` as the legacy forward returns them (the final-normed
 /// hidden instead under `skip_lm_head`), with the capture targets `ctx` names filled.
@@ -1445,14 +1530,21 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
     };
     if (ctx.prefill) ctx.adopt_slot = 0;
     var out: abi.ForwardOut = .{ .captured = &captured };
-    intree.enter(ctx);
-    const v = b.table.forward(b.model, &f, &out);
-    intree.leave();
-    if (!v.isOk()) {
-        freeOut(&out, captured[0..ids.len]);
-        log.err("[plugin] {s}: forward failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
-        // A prompt past what the model serves is the request's to fix: the host answers it as the overflow 400.
-        return if (v.code == .too_large) error.PromptPastServedContext else error.PluginForwardFailed;
+    const dist_hooks = if (b.dist_peer != null) plugin_config.tableDist(b.table) else null;
+    if (dist_hooks) |dist| {
+        intree.enter(ctx);
+        defer intree.leave();
+        try forwardDistPipeline(b.table, b.model, dist, &f, base, b.dist_peer.?, &out, captured[0..ids.len]);
+    } else {
+        intree.enter(ctx);
+        const v = b.table.forward(b.model, &f, &out);
+        intree.leave();
+        if (!v.isOk()) {
+            freeOut(&out, captured[0..ids.len]);
+            log.err("[plugin] {s}: forward failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
+            // A prompt past what the model serves is the request's to fix: the host answers it as the overflow 400.
+            return if (v.code == .too_large) error.PromptPastServedContext else error.PluginForwardFailed;
+        }
     }
     // A `.kv_step` slot advances it too, as the legacy layered forward did: MiMo's MTP rollback truncates from it.
     ctx.moe_seq_offset.* += rows;
@@ -1527,6 +1619,12 @@ pub const RoundAsk = struct {
     min_p: f32 = 0.0,
 };
 
+/// Whether the served model's native drafter drafts every round (`NativeDrafter.every_round`): no round policy.
+pub fn nativeEveryRound(xfm: *const Transformer) bool {
+    const nd = nativeDrafter(xfm) orelse return false;
+    return nd.size >= @offsetOf(abi.NativeDrafter, "every_round") + @sizeOf(bool) and nd.every_round;
+}
+
 /// One native drafter round from the committed token `t1` (`NativeDrafter.step`); the model's state,
 /// `ctx.cache.step` and `ctx.moe_seq_offset` move to the round's position.
 pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) !abi.Round {
@@ -1556,6 +1654,7 @@ pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) 
         .stop_ids = .of(ask.stops),
         .draft_ids = .of(ask.copy),
         .round_ms = .of(ask.round_ms),
+        .settles_round = true,
     };
     var out: abi.ForwardOut = .{};
     intree.enter(ctx);
@@ -1566,9 +1665,7 @@ pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) 
         return error.PluginForwardFailed;
     }
     if (out.round.n == 0 or out.round.n > abi.max_round_tokens) return error.PluginForwardFailed;
-    ctx.cache.step = @intCast(out.round.position);
-    // A recurrent model's next forward is positioned from it (`Positions`): the round's rows ran inside the plugin.
-    ctx.moe_seq_offset.* = @intCast(out.round.position);
+    try settleNativeRound(xfm, ctx, pos[0], out.round.n, out.round.position);
     return out.round;
 }
 
@@ -1617,6 +1714,34 @@ pub fn adoptFor(xfm: *const Transformer, prompt: []const u32) ?Adopt {
     return best;
 }
 
+/// The one owner of a slot's caches and position after a native round (`NativeDrafter`'s rows rule), one slot's or a
+/// group's (`nativeRound`, `nativeFinish`, `nativeStepGroup`, `nativeFinishGroup`): the round started at `p0` and
+/// committed `committed` tokens, so the model stands at `p0 + committed`. Every layer that holds at least `p0` rows
+/// (the layers the round could append to; one that reads another layer's KV, or was never written, holds fewer) must
+/// hold at least that many; the rows past it, a verify's rejected drafts, leave the cache. Then `cache.step` and
+/// `moe_seq_offset` (a recurrent model's next forward is positioned from it) move to it. A round that breaks the rule
+/// fails the request: a cache that disagrees with its position reads the wrong history.
+fn settleNativeRound(xfm: *Transformer, ctx: *ForwardCtx, p0: u64, committed: u64, position: u64) !void {
+    const name = xfm.plugin.?.table.name.slice();
+    if (position != p0 + committed) {
+        log.err("[plugin] {s}: draft round reported position {d}, not {d} + {d} committed\n", .{ name, position, p0, committed });
+        return error.PluginForwardFailed;
+    }
+    var over = false;
+    for (ctx.cache.entries) |*e| {
+        if (!e.initialized or e.offset < p0) continue;
+        if (e.offset < position) {
+            log.err("[plugin] {s}: draft round left a layer at {d} rows, short of position {d}\n", .{ name, e.offset, position });
+            return error.PluginForwardFailed;
+        }
+        if (e.offset > position) over = true;
+    }
+    // A failure inside the truncate fails the request, whose commit then files nothing.
+    if (over) try ctx.cache.truncate(@intCast(position), xfm.s);
+    ctx.cache.step = @intCast(position);
+    ctx.moe_seq_offset.* = @intCast(position);
+}
+
 /// Whether the served drafter lets the engine accept a block itself (`NativeDrafter.verify` and `finish`): a sampled request.
 pub fn nativeSplit(xfm: *const Transformer) bool {
     const nd = nativeDrafter(xfm) orelse return false;
@@ -1642,6 +1767,7 @@ pub fn nativeVerify(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk)
     defer ablated.deinit();
     // A drafter on the engine's caches commits through them at the finish: the slot outlives this call.
     ctx.native_slot = slotFor(xfm, ctx);
+    ctx.native_p0 = pos[0];
     const handles = [_]abi.Handle{ctx.native_slot.handle()};
     const f: abi.Forward = .{
         .mode = .verify,
@@ -1660,6 +1786,7 @@ pub fn nativeVerify(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk)
         .draft_temperature = if (ask.law) |l| l.temperature else 0,
         .draft_seed = if (ask.law) |l| l.seed else 0,
         .round_ms = .of(ask.round_ms),
+        .settles_round = true,
     };
     var out: abi.ForwardOut = .{};
     intree.enter(ctx);
@@ -1677,8 +1804,7 @@ pub fn nativeVerify(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk)
     return .{ .round = out.round, .logits = .{ .ctx = out.logits.ctx }, .law = .{ .ctx = out.draft_probs.ctx } };
 }
 
-/// The second half (`NativeDrafter.finish`): keeps `accepted` drafts and moves `ctx.cache.step` and
-/// `ctx.moe_seq_offset` to the model's position.
+/// The second half (`NativeDrafter.finish`): keeps `accepted` drafts; the caches settle from the verify's start.
 pub fn nativeFinish(xfm: *Transformer, ctx: *ForwardCtx, accepted: u32) !u64 {
     const b = xfm.plugin.?;
     const nd = nativeDrafter(xfm).?;
@@ -1688,8 +1814,7 @@ pub fn nativeFinish(xfm: *Transformer, ctx: *ForwardCtx, accepted: u32) !u64 {
         log.err("[plugin] {s}: draft finish failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
         return error.PluginForwardFailed;
     }
-    ctx.cache.step = @intCast(out.round.position);
-    ctx.moe_seq_offset.* = @intCast(out.round.position);
+    try settleNativeRound(xfm, ctx, ctx.native_p0, 1 + @as(u64, accepted), out.round.position);
     return out.round.position;
 }
 
@@ -1700,8 +1825,9 @@ pub fn nativeStepGroupAvail(xfm: *const Transformer) bool {
 }
 
 /// Fused single-call round for `n` slots (`NativeDrafter.step_group`): greedy or sampled, each slot with its own
-/// sampling parameters, writing each slot's committed block into `out[k]` and advancing `cache.step`/`moe_seq_offset`.
-/// Returns `error.PluginStepGroupUnsupported` when the plugin declines (caller falls back to split verify/finish).
+/// sampling parameters, writing each slot's committed block into `out[k]`; each slot's caches settle from its start
+/// (`settleNativeRound`). Returns `error.PluginStepGroupUnsupported` when the plugin declines (caller falls back to
+/// split verify/finish).
 pub fn nativeStepGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []const u32, asks: []const RoundAsk, out: []abi.Round) !void {
     const b = xfm.plugin.?;
     const nd = nativeDrafter(xfm).?;
@@ -1743,6 +1869,7 @@ pub fn nativeStepGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []cons
             .top_k = ask.top_k,
             .top_p = ask.top_p,
             .min_p = ask.min_p,
+            .settles_round = true,
         };
     }
     if (n == 1) intree.enter(ctxs[0]);
@@ -1755,9 +1882,8 @@ pub fn nativeStepGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []cons
         log.err("[plugin] {s}: step_group failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
         return error.PluginForwardFailed;
     }
-    for (ctxs, outs[0..n], out[0..n]) |ctx, o, *r| {
-        ctx.cache.step = @intCast(o.round.position);
-        ctx.moe_seq_offset.* = @intCast(o.round.position);
+    for (ctxs, pos[0..n], outs[0..n], out[0..n]) |ctx, p, o, *r| {
+        try settleNativeRound(xfm, ctx, p[0], o.round.n, o.round.position);
         r.* = o.round;
     }
 }
@@ -1779,8 +1905,8 @@ pub fn nativeGroupWidth(xfm: *const Transformer) u32 {
 }
 
 /// `nativeVerify` for several slots of one model at once (`NativeDrafter.verify_group`): `ctxs[k]` asks `asks[k]` after
-/// `t1s[k]`; the blocks are read as one forward and stay open together until `nativeFinishGroup`. The caller frees every
-/// `out[k].logits` and `out[k].law`.
+/// `t1s[k]`; the blocks are read as one forward and stay open together until `nativeFinishGroup`, each slot's start
+/// kept in its context for the settle. The caller frees every `out[k].logits` and `out[k].law`.
 pub fn nativeVerifyGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []const u32, asks: []const RoundAsk, out: []Verified) !void {
     const b = xfm.plugin.?;
     const nd = nativeDrafter(xfm).?;
@@ -1798,6 +1924,7 @@ pub fn nativeVerifyGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []co
         slot_ids[k] = .{settle.slotId(b, ctx)};
         pos[k] = .{@intCast(ctx.cache.step)};
         ctx.native_slot = slotFor(xfm, ctx);
+        ctx.native_p0 = pos[k][0];
         handles[k] = .{ctx.native_slot.handle()};
         fs[k] = .{
             .mode = .verify,
@@ -1814,6 +1941,7 @@ pub fn nativeVerifyGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []co
             .draft_temperature = if (ask.law) |l| l.temperature else 0,
             .draft_seed = if (ask.law) |l| l.seed else 0,
             .round_ms = .of(ask.round_ms),
+            .settles_round = true,
         };
     }
     const v = nd.verify_group.?(b.model, &fs, &outs, @intCast(n));
@@ -1828,7 +1956,7 @@ pub fn nativeVerifyGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []co
 }
 
 /// `nativeFinish` for the group `nativeVerifyGroup` left open: `accepted[k]` drafts kept of `ctxs[k]`'s round, in the
-/// order it was verified; each slot's state and position move to its round's.
+/// order it was verified; each slot's caches settle from the start its verify kept.
 pub fn nativeFinishGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, accepted: []const u32) !void {
     const b = xfm.plugin.?;
     const nd = nativeDrafter(xfm).?;
@@ -1841,9 +1969,8 @@ pub fn nativeFinishGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, accepted:
         log.err("[plugin] {s}: group finish failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
         return error.PluginForwardFailed;
     }
-    for (ctxs, outs[0..n]) |ctx, o| {
-        ctx.cache.step = @intCast(o.round.position);
-        ctx.moe_seq_offset.* = @intCast(o.round.position);
+    for (ctxs, accepted, outs[0..n]) |ctx, a, o| {
+        try settleNativeRound(xfm, ctx, ctx.native_p0, 1 + @as(u64, a), o.round.position);
     }
 }
 
@@ -2741,7 +2868,8 @@ test "unsupported disk hooks preserve RAM auxiliary snapshots" {
 }
 
 // Bar: a sampled round's verify hands the drafter the slot's caches, their ops and the suppress mask (a drafter on
-// the engine's caches commits through them at its finish), the slot living in the request's context past the call.
+// the engine's caches commits through them at its finish), the slot living in the request's context past the call,
+// says the host settles the caches after it, and leaves its start for the finish.
 test "plugin driver: a native verify carries the slot's cache, its ops and the suppress mask" {
     const t = std.testing;
     const Fake = struct {
@@ -2749,8 +2877,10 @@ test "plugin driver: a native verify carries the slot's cache, its ops and the s
         var handle: ?abi.Handle = null;
         var ops_given = false;
         var mask: ?*anyopaque = null;
+        var settles = false;
         fn verify(_: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
             caches = f.caches.len;
+            settles = f.settles_round;
             handle = if (f.caches.len == 1) f.caches.slice()[0] else null;
             ops_given = f.cache_ops != null;
             mask = f.suppress_mask.ctx;
@@ -2791,6 +2921,9 @@ test "plugin driver: a native verify carries the slot's cache, its ops and the s
     try t.expectEqual(@intFromPtr(&ctx.native_slot), @intFromPtr(Fake.handle.?));
     try t.expect(Fake.ops_given);
     try t.expectEqual(suppress.ctx, Fake.mask);
+    // The host settles after the round, from the position the verify started at.
+    try t.expect(Fake.settles);
+    try t.expectEqual(@as(u64, 12), ctx.native_p0);
 }
 
 test "plugin driver: a native round and a finish move moe_seq_offset with cache.step" {
@@ -2801,7 +2934,8 @@ test "plugin driver: a native round and a finish move moe_seq_offset with cache.
             return .ok;
         }
         fn finish(_: *anyopaque, accepted: u32, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
-            out.round = .{ .position = 20 + accepted };
+            // `t1` and the kept drafts after the verify that started at 15
+            out.round = .{ .position = 15 + 1 + accepted };
             return .ok;
         }
         const drafter: abi.NativeDrafter = .{ .step = &step, .finish = &finish };
@@ -2816,7 +2950,9 @@ test "plugin driver: a native round and a finish move moe_seq_offset with cache.
     var x: Transformer = undefined;
     x.plugin = &bound;
     x.suppress_mask = null;
+    // A model whose layers the engine's cache does not hold (no entries): the settle checks positions only.
     var kv: KVCache = undefined;
+    kv.entries = &.{};
     kv.step = 12;
     var off: usize = 12;
     var ctx: ForwardCtx = .{ .cache = &kv, .moe_seq_offset = &off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
@@ -2824,8 +2960,10 @@ test "plugin driver: a native round and a finish move moe_seq_offset with cache.
     try t.expectEqual(@as(u64, 15), r.position);
     try t.expectEqual(@as(usize, 15), kv.step);
     try t.expectEqual(kv.step, off);
-    try t.expectEqual(@as(u64, 21), try nativeFinish(&x, &ctx, 1));
-    try t.expectEqual(@as(usize, 21), kv.step);
+    // The finish settles from where its verify started, which `nativeVerify` leaves in the context.
+    ctx.native_p0 = 15;
+    try t.expectEqual(@as(u64, 17), try nativeFinish(&x, &ctx, 1));
+    try t.expectEqual(@as(usize, 17), kv.step);
     try t.expectEqual(kv.step, off);
 }
 
@@ -2869,4 +3007,294 @@ test "plugin driver: a prompt names the finished slot whose sequence it repeats"
     x.plugin = &plain_bound;
     noteSequence(&x, 9, &.{ 1, 2 }, &.{});
     try t.expect(adoptFor(&x, &.{ 1, 2 }) == null);
+}
+
+// Bar: a round's reported position is the start plus the tokens it committed, exactly: one reaching past it (the
+// verify's rejected rows counted as kept) fails the request, and the position stays where it was.
+test "plugin driver: a native round that reports a position other than its start plus its tokens fails" {
+    const t = std.testing;
+    const Fake = struct {
+        var extra: u64 = 0;
+        fn step(_: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            out.round = .{ .n = 2, .accepted = 1, .next_token = 9, .rows = 4, .position = f.positions.slice()[0] + 2 + extra };
+            return .ok;
+        }
+        fn finish(_: *anyopaque, accepted: u32, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            out.round = .{ .position = 12 + 1 + accepted + extra };
+            return .ok;
+        }
+        const drafter: abi.NativeDrafter = .{ .step = &step, .finish = &finish };
+        const spec: abi.SpecHooks = .{ .native_drafter = &drafter };
+        const cache: abi.CacheHooks = .{};
+        const weights: abi.WeightHooks = .{};
+        const table: abi.ModelTable = .{ .name = .of("native_fixture"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = &cache, .spec = &spec, .weights = &weights };
+    };
+    var m: u8 = 0;
+    var bound: Bound = .{ .table = &Fake.table, .model = &m, .positions = .hybrid };
+    var x: Transformer = undefined;
+    x.plugin = &bound;
+    x.suppress_mask = null;
+    var kv: KVCache = undefined;
+    kv.entries = &.{};
+    var off: usize = 12;
+    var ctx: ForwardCtx = .{ .cache = &kv, .moe_seq_offset = &off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    ctx.native_p0 = 12;
+    for ([_]u64{ 2, 1 }) |extra| {
+        Fake.extra = extra;
+        kv.step = 12;
+        off = 12;
+        try t.expectError(error.PluginForwardFailed, nativeRound(&x, &ctx, 5, .{ .cap = 4 }));
+        try t.expectError(error.PluginForwardFailed, nativeFinish(&x, &ctx, 1));
+        try t.expectEqual(@as(usize, 12), kv.step);
+        try t.expectEqual(@as(usize, 12), off);
+    }
+    Fake.extra = 0;
+    _ = try nativeRound(&x, &ctx, 5, .{ .cap = 4 });
+    try t.expectEqual(@as(usize, 14), kv.step);
+}
+
+test "plugin driver: dist pipeline runs Stage 1 -> hop -> Stage 3 with clean ownership and error paths" {
+    const t = std.testing;
+    const MockModel = struct {
+        stage1_calls: u32 = 0,
+        stage3_calls: u32 = 0,
+        fail_stage1: bool = false,
+        null_stage1_hidden: bool = false,
+        fail_stage3: bool = false,
+        null_stage3_logits: bool = false,
+        saw_stage3_val: f32 = 0,
+
+        fn get(m: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(m));
+        }
+        fn plan(_: *const abi.Parsed, _: u32, _: [*]abi.LayerSpan, _: u32) callconv(.c) u32 {
+            return 0;
+        }
+        fn serve(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            const self = get(m);
+            if (f.hidden_in.ctx == null) {
+                self.stage1_calls += 1;
+                if (f.embeds.ctx != null or !f.want_hidden or f.logits != .none)
+                    return abi.Verdict.refuse(.failed, "bad stage1 forward");
+                if (self.fail_stage1) return abi.Verdict.refuse(.failed, "stage1 boom");
+                if (self.null_stage1_hidden) return .ok;
+                const vals = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+                out.hidden = .{ .ctx = mlx.mlx_array_new_data(&vals, &[_]c_int{ 1, 2, 4 }, 3, .float32).ctx };
+                return .ok;
+            }
+            self.stage3_calls += 1;
+            if (f.embeds.ctx != null or f.ids.ctx != null or f.tokens.len != 0)
+                return abi.Verdict.refuse(.failed, "bad stage3 forward");
+            if (self.fail_stage3) return abi.Verdict.refuse(.failed, "stage3 boom");
+            const h_in: Array = .{ .ctx = f.hidden_in.ctx };
+            mlx.check(mlx.mlx_array_eval(h_in)) catch return abi.Verdict.refuse(.failed, "eval fail");
+            const data = mlx.mlx_array_data_float32(h_in) orelse return abi.Verdict.refuse(.failed, "no data");
+            self.saw_stage3_val = data[0];
+            if (!self.null_stage3_logits and f.logits != .none) {
+                const lvals = [_]f32{ data[0] * 2.0, data[1] * 2.0, data[7] * 2.0 };
+                out.logits = .{ .ctx = mlx.mlx_array_new_data(&lvals, &[_]c_int{ 1, 3 }, 2, .float32).ctx };
+            }
+            if (f.want_hidden) {
+                const hvals = [_]f32{ data[0] + 1.0, data[1], data[2], data[3], data[4], data[5], data[6], data[7] };
+                out.hidden = .{ .ctx = mlx.mlx_array_new_data(&hvals, &[_]c_int{ 1, 2, 4 }, 3, .float32).ctx };
+            }
+            return .ok;
+        }
+        const dist_hooks: abi.DistHooks = .{ .plan = &plan, .serve = &serve };
+        const cache_hooks: abi.CacheHooks = .{};
+        const weight_hooks: abi.WeightHooks = .{};
+        const table: abi.ModelTable = .{
+            .name = .of("dist_fixture"),
+            .claims = undefined,
+            .parse = undefined,
+            .free_parsed = undefined,
+            .bill = undefined,
+            .load = undefined,
+            .unload = undefined,
+            .forward = undefined,
+            .cache = &cache_hooks,
+            .dist = &dist_hooks,
+            .weights = &weight_hooks,
+        };
+    };
+    const MockHopper = struct {
+        calls: u32 = 0,
+        last_offset: usize = 0,
+        fail: bool = false,
+
+        fn hop(self: *@This(), h: Array, offset: usize) !Array {
+            self.calls += 1;
+            self.last_offset = offset;
+            if (self.fail) return error.DistPeerDiverged;
+            try t.expectEqualSlices(c_int, &.{ 1, 2, 4 }, mlx.getShape(h));
+            try t.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(h));
+            try mlx.check(mlx.mlx_array_eval(h));
+            const src = mlx.mlx_array_data_float32(h) orelse return error.NoData;
+            var transformed: [8]f32 = undefined;
+            for (&transformed, src[0..8]) |*dst, v| dst.* = v + 10.0;
+            return mlx.mlx_array_new_data(&transformed, &[_]c_int{ 1, 2, 4 }, 3, .float32);
+        }
+    };
+
+    const base_f: abi.Forward = .{
+        .mode = .prefill,
+        .logits = .last_row,
+        .want_hidden = true,
+        .rows = 2,
+        .tokens = .{},
+    };
+
+    // Happy path: Stage 1 -> hop (+10) -> Stage 3 (*2 logits, +1 hidden[0]).
+    {
+        var mm: MockModel = .{};
+        var hopper: MockHopper = .{};
+        var out: abi.ForwardOut = .{};
+        try forwardDistPipeline(&MockModel.table, &mm, &MockModel.dist_hooks, &base_f, 7, &hopper, &out, &.{});
+        defer freeOut(&out, &.{});
+        try t.expectEqual(@as(u32, 1), mm.stage1_calls);
+        try t.expectEqual(@as(u32, 1), hopper.calls);
+        try t.expectEqual(@as(usize, 7), hopper.last_offset);
+        try t.expectEqual(@as(u32, 1), mm.stage3_calls);
+        try t.expectApproxEqAbs(@as(f32, 11.0), mm.saw_stage3_val, 1e-6);
+
+        const logits: Array = .{ .ctx = out.logits.ctx };
+        try mlx.check(mlx.mlx_array_eval(logits));
+        const lg = mlx.mlx_array_data_float32(logits).?[0..3];
+        try t.expectApproxEqAbs(@as(f32, 22.0), lg[0], 1e-6);
+        try t.expectApproxEqAbs(@as(f32, 24.0), lg[1], 1e-6);
+        try t.expectApproxEqAbs(@as(f32, 36.0), lg[2], 1e-6);
+
+        const hidden: Array = .{ .ctx = out.hidden.ctx };
+        try mlx.check(mlx.mlx_array_eval(hidden));
+        try t.expectApproxEqAbs(@as(f32, 12.0), mlx.mlx_array_data_float32(hidden).?[0], 1e-6);
+    }
+
+    // Stage 1 failure skips hop and Stage 3.
+    {
+        var mm: MockModel = .{ .fail_stage1 = true };
+        var hopper: MockHopper = .{};
+        var out: abi.ForwardOut = .{};
+        try t.expectError(error.PluginForwardFailed, forwardDistPipeline(&MockModel.table, &mm, &MockModel.dist_hooks, &base_f, 0, &hopper, &out, &.{}));
+        try t.expectEqual(@as(u32, 0), hopper.calls);
+        try t.expectEqual(@as(u32, 0), mm.stage3_calls);
+    }
+
+    // Null Stage 1 hidden fails before hop.
+    {
+        var mm: MockModel = .{ .null_stage1_hidden = true };
+        var hopper: MockHopper = .{};
+        var out: abi.ForwardOut = .{};
+        try t.expectError(error.PluginForwardFailed, forwardDistPipeline(&MockModel.table, &mm, &MockModel.dist_hooks, &base_f, 0, &hopper, &out, &.{}));
+        try t.expectEqual(@as(u32, 0), hopper.calls);
+    }
+
+    // Hop failure propagates cleanly without running Stage 3.
+    {
+        var mm: MockModel = .{};
+        var hopper: MockHopper = .{ .fail = true };
+        var out: abi.ForwardOut = .{};
+        try t.expectError(error.DistPeerDiverged, forwardDistPipeline(&MockModel.table, &mm, &MockModel.dist_hooks, &base_f, 4, &hopper, &out, &.{}));
+        try t.expectEqual(@as(u32, 1), hopper.calls);
+        try t.expectEqual(@as(u32, 0), mm.stage3_calls);
+    }
+
+    // Stage 3 failure and missing logits both fail cleanly.
+    {
+        var mm: MockModel = .{ .fail_stage3 = true };
+        var hopper: MockHopper = .{};
+        var out: abi.ForwardOut = .{};
+        try t.expectError(error.PluginForwardFailed, forwardDistPipeline(&MockModel.table, &mm, &MockModel.dist_hooks, &base_f, 0, &hopper, &out, &.{}));
+    }
+    {
+        var mm: MockModel = .{ .null_stage3_logits = true };
+        var hopper: MockHopper = .{};
+        var out: abi.ForwardOut = .{};
+        try t.expectError(error.PluginForwardFailed, forwardDistPipeline(&MockModel.table, &mm, &MockModel.dist_hooks, &base_f, 0, &hopper, &out, &.{}));
+    }
+}
+
+test "plugin driver forward routes through DistHooks.serve when dist_peer is set and table.forward when null" {
+    const t = std.testing;
+
+    const RouteModel = struct {
+        direct_calls: u32 = 0,
+        dist_stage1_calls: u32 = 0,
+
+        fn get(m: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(m));
+        }
+        fn plan(_: *const abi.Parsed, _: u32, _: [*]abi.LayerSpan, _: u32) callconv(.c) u32 {
+            return 0;
+        }
+        fn distServe(m: *anyopaque, _: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            get(m).dist_stage1_calls += 1;
+            // Fail Stage 1 cleanly before `peer.hop` so no live RDMA peer is dereferenced.
+            return abi.Verdict.refuse(.failed, "dist stage1 reached");
+        }
+        fn directForward(m: *anyopaque, _: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            get(m).direct_calls += 1;
+            const vals = [_]f32{ 1.0, 2.0, 3.0 };
+            out.logits = .{ .ctx = mlx.mlx_array_new_data(&vals, &[_]c_int{ 1, 1, 3 }, 3, .float32).ctx };
+            return .ok;
+        }
+        const dist_hooks: abi.DistHooks = .{ .plan = &plan, .serve = &distServe };
+        const cache_hooks: abi.CacheHooks = .{};
+        const weight_hooks: abi.WeightHooks = .{};
+        const table: abi.ModelTable = .{
+            .name = .of("route_fixture"),
+            .claims = undefined,
+            .parse = undefined,
+            .free_parsed = undefined,
+            .bill = undefined,
+            .load = undefined,
+            .unload = undefined,
+            .forward = &directForward,
+            .cache = &cache_hooks,
+            .dist = &dist_hooks,
+            .weights = &weight_hooks,
+        };
+    };
+
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var binding: plugin_config.Binding = .{ .table = &RouteModel.table, .parsed = .{} };
+    var xfm: Transformer = undefined;
+    xfm.allocator = t.allocator;
+    xfm.s = s;
+    xfm.config = .{ .plugin = &binding };
+    xfm.embedding_mode = false;
+    xfm.ane_prefill = null;
+    xfm.plugin = null;
+    xfm.rht = null;
+
+    var kv = try KVCache.init(t.allocator, 1);
+    defer kv.deinit();
+    var moe_off: usize = 0;
+    var ctx: ForwardCtx = .{
+        .cache = &kv,
+        .moe_seq_offset = &moe_off,
+        .ssm_entries = null,
+        .capture_hidden = null,
+        .vision_embeddings = null,
+    };
+
+    const tok_vals = [_]i32{5};
+    const token_ids = mlx.mlx_array_new_data(&tok_vals, &[_]c_int{ 1, 1 }, 2, .int32);
+    defer _ = mlx.mlx_array_free(token_ids);
+
+    var rm: RouteModel = .{};
+    var bound: Bound = .{
+        .table = &RouteModel.table,
+        .model = &rm,
+        .dist_peer = @ptrFromInt(0x1000),
+    };
+    try t.expectError(error.PluginForwardFailed, forward(&xfm, &bound, &ctx, token_ids));
+    try t.expectEqual(@as(u32, 1), rm.dist_stage1_calls);
+    try t.expectEqual(@as(u32, 0), rm.direct_calls);
+
+    bound.dist_peer = null;
+    const logits = try forward(&xfm, &bound, &ctx, token_ids);
+    defer _ = mlx.mlx_array_free(logits);
+    try t.expectEqual(@as(u32, 1), rm.dist_stage1_calls);
+    try t.expectEqual(@as(u32, 1), rm.direct_calls);
 }

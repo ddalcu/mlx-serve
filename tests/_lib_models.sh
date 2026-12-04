@@ -8,8 +8,9 @@
 #
 # Roots: MLX_SERVE_MODEL_ROOTS (colon list) replaces ~/.mlx-serve/models, ~/.lmstudio/models and
 # models|models-dl|Models|gguf on every mounted volume. Budget (model_fits) mirrors the server's load preflight:
-# weights + min(weights/8, 6) + 1 GB against iogpu.wired_limit_mb when raised, else 3/4 of RAM (Linux: the first
-# NVIDIA GPU); MAX_MODEL_GB overrides, MODEL_HEADROOM_GB adds KV room. find_fitting_model skips packs past it.
+# weights + min(weights/8, 6) + 1 GB against iogpu.wired_limit_mb when raised, else 3/4 of RAM, never past the RAM
+# a load can count on right now (Linux: the first NVIDIA GPU); MAX_MODEL_GB overrides, MODEL_HEADROOM_GB adds KV
+# room. find_fitting_model skips packs past it.
 # Tests: bash tests/test_lib_models.sh (hermetic).
 
 model_roots() {
@@ -48,8 +49,26 @@ model_gb() {
     echo $(( (${kb:-0} + 1048575) / 1048576 ))
 }
 
+# What a load can count on right now, read as the server's preflight reads it
+# (sdk/util/system.zig computeLoadAvailableBytes): RAM less wired and compressor
+# pages, less the OS reserve of RAM/8 clamped to 2-8 GB.
+load_room_gb() {
+    vm_stat | awk -v total="$(sysctl -n hw.memsize)" '
+        /page size of/ { ps = $8 }
+        /^Pages wired down:/ || /^Pages occupied by compressor:/ { gsub(/\./, "", $NF); used += $NF }
+        END {
+            gib = 1073741824; reserve = total / 8
+            if (reserve < 2 * gib) reserve = 2 * gib
+            if (reserve > 8 * gib) reserve = 8 * gib
+            room = total - used * ps - reserve
+            print (room > 0 ? int(room / gib) : 0)
+        }'
+}
+
 # Metal's working set: iogpu.wired_limit_mb when it is raised, else the macOS
-# default of about 3/4 of RAM. Linux: the first NVIDIA GPU's memory.
+# default of about 3/4 of RAM, capped at load_room_gb: a limit raised to all of
+# RAM (8000 MB on an 8 GB Mac) promises memory the OS still holds, and the
+# server refuses the load by the smaller figure. Linux: the first NVIDIA GPU's memory.
 gpu_budget_gb() {
     local mb
     if [[ "$(uname)" == Linux ]]; then
@@ -59,7 +78,9 @@ gpu_budget_gb() {
     fi
     mb=$(sysctl -n iogpu.wired_limit_mb 2>/dev/null)
     [[ "${mb:-0}" -gt 0 ]] || mb=$(( $(sysctl -n hw.memsize) / 1048576 * 3 / 4 ))
-    echo $(( mb / 1024 ))
+    local room; room=$(load_room_gb)
+    (( mb / 1024 < room )) && room=$(( mb / 1024 ))
+    echo "$room"
 }
 
 # Largest pack the server's load preflight admits on this box: it wants

@@ -1186,7 +1186,8 @@ pub fn loadDit(io: std.Io, allocator: std.mem.Allocator, s: S, model_dir: []cons
             .attn = try Attention.load(&w, allocator, attnk, feat, cfg.heads, cfg.kvheads, hd, s),
             .mlp = try SwiGLU.load(&w, allocator, mlpk, feat, mlpdim, s),
         };
-        if (!ane.aneState().media_offload.image) { // the ANE seam reads the packed weights
+        // The ANE seam reads the packed weights, and takes only a quantized DiT: a bf16 one converts as without it.
+        if (!ane.aneState().media_offload.image or !b.mlp.gate.quantized) {
             inline for (.{ &b.attn.wq, &b.attn.wk, &b.attn.wv, &b.attn.gate, &b.attn.wo, &b.mlp.gate, &b.mlp.up }) |l| try l.toW8a8(s);
             try b.mlp.down.toW8a8(s);
             try b.attn.fuseW8a8(s);

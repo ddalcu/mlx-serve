@@ -42,10 +42,10 @@ pub fn caps(dir: *const abi.PackDir, out: *abi.MediaCaps) callconv(.c) void {
     };
 }
 
-/// Everything stays resident; the DiT at its int8 size under `--w8a8`, unless `--ane-image` keeps it packed for
-/// the ANE seam.
+/// Everything stays resident; the DiT at its int8 size under `--w8a8`, unless `--ane-image` keeps a quantized DiT
+/// packed for the ANE seam (a bf16 one converts as without it).
 pub fn billLoad(dir: *const abi.PackDir, m: *const abi.Machine) callconv(.c) u64 {
-    return pack_bytes.residentWeights(dir, m, !m.ane_image);
+    return pack_bytes.residentWeights(dir, m, !m.ane_image or !pack_bytes.ditQuantized(dir));
 }
 
 /// No per-request term: the load bill is the model's peak.

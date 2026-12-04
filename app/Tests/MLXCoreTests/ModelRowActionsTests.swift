@@ -136,4 +136,29 @@ final class ModelRowActionsTests: XCTestCase {
         XCTAssertFalse(text.contains("externaldrive.badge.icloud"),
                        "the mystery badge is back")
     }
+
+    /// Recommended, Discover and Media rows offer the three remote-safe actions
+    /// when a Hugging Face page URL can be formed, in menu order.
+    func testRemoteActionsOfferDetailsHuggingFaceAndCopyId() {
+        let card = ModelCardRequest(repoId: "mlx-community/Qwen3-4B-4bit", title: "Qwen3 4B")
+        let actions = ModelRowActions.remoteActions(for: card)
+        let expectedURL = ModelCard.pageURL(repoId: card.repoId)
+        XCTAssertNotNil(expectedURL)
+        XCTAssertEqual(actions, [
+            .modelDetails(card),
+            .openOnHuggingFace(expectedURL!),
+            .copyModelId("mlx-community/Qwen3-4B-4bit")
+        ])
+    }
+
+    /// When no Hugging Face URL can be formed, Open on Hugging Face is omitted
+    /// while Model Details and Copy Model ID remain.
+    func testRemoteActionsOmitHuggingFaceWhenPageURLIsNil() {
+        let card = ModelCardRequest(repoId: "mlx-community/Qwen3-4B-4bit", title: "Qwen3 4B")
+        let actions = ModelRowActions.remoteActions(for: card, pageURL: { _ in nil })
+        XCTAssertEqual(actions, [
+            .modelDetails(card),
+            .copyModelId("mlx-community/Qwen3-4B-4bit")
+        ])
+    }
 }

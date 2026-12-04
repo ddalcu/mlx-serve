@@ -51,6 +51,19 @@ pub fn promptOpensThink(
     return chat_mod.promptTailOpensThink(tail);
 }
 
+fn promptOpensCtrlThink(
+    allocator: std.mem.Allocator,
+    lm: *LoadedModel,
+    tok: *const Tokenizer,
+    prompt_ids: []const u32,
+) bool {
+    if (prompt_ids.len == 0) return false;
+    const n = @min(prompt_ids.len, 8);
+    const tail = decodeTokens(allocator, lm, tok, prompt_ids[prompt_ids.len - n ..], false) catch return false;
+    defer allocator.free(tail);
+    return chat_mod.promptThinkTailClass(tail) == .ctrl;
+}
+
 /// One token id for `text`, or null when the tokenizer spells it in pieces.
 fn atomicTokenId(allocator: std.mem.Allocator, tok: *const Tokenizer, text: []const u8) ?u32 {
     const ids = tok.encode(allocator, text) catch return null;
@@ -73,14 +86,13 @@ fn thinkBoundBudget(budget: i32) u32 {
 /// allocated; the caller frees it after generation.
 pub fn armThinkBound(allocator: std.mem.Allocator, lm: *LoadedModel, tok: *const Tokenizer, prompt_ids: []const u32, enable_thinking: bool, budget: i32) ?request_mod.ThinkBound {
     if (!enable_thinking or lm.transformer == null) return null;
-    const closer = promptOpenerMarkerCloser(allocator, lm, tok, prompt_ids) orelse
-        atomicTokenId(allocator, tok, chat_mod.BARE_THINK_CLOSER) orelse {
+    const is_ctrl = promptOpensCtrlThink(allocator, lm, tok, prompt_ids);
+    const markers = resolveThinkBoundMarkers(allocator, lm, tok, prompt_ids, is_ctrl) orelse {
         if (budget >= 0) log.info("  reasoning budget {d}: think markers are not atomic tokens, delivery cap only\n", .{budget});
         return null;
     };
-    const opener = atomicTokenId(allocator, tok, chat_mod.BARE_THINK_OPENER);
-    const opened = promptOpensThink(allocator, lm, tok, prompt_ids);
-    if (opener == null and !opened) return null;
+    const opened = is_ctrl or promptOpensThink(allocator, lm, tok, prompt_ids);
+    if (markers.opener == null and !opened) return null;
 
     const stop_ids = tok.encode(allocator, THINK_BOUND_EARLY_STOP) catch return null;
     defer allocator.free(stop_ids);
@@ -88,10 +100,61 @@ pub fn armThinkBound(allocator: std.mem.Allocator, lm: *LoadedModel, tok: *const
     defer allocator.free(sep_ids);
     const forced = allocator.alloc(u32, stop_ids.len + 1 + sep_ids.len) catch return null;
     @memcpy(forced[0..stop_ids.len], stop_ids);
-    forced[stop_ids.len] = closer;
+    forced[stop_ids.len] = markers.closer;
     @memcpy(forced[stop_ids.len + 1 ..], sep_ids);
     if (budget >= 0) log.info("  reasoning budget {d}: enforced in-stream\n", .{budget});
-    return .{ .budget = thinkBoundBudget(budget), .opener_id = opener, .closer_id = closer, .forced = forced, .in_think = opened };
+    return .{ .budget = thinkBoundBudget(budget), .opener_id = markers.opener, .opener_next = markers.opener_next, .closer_id = markers.closer, .forced = forced, .in_think = opened };
+}
+
+const ThinkBoundMarkers = struct { opener: ?u32, opener_next: ?u32 = null, closer: u32 };
+
+/// Pick the atomic opener/closer ids for `armThinkBound`: ctrl tags first,
+/// then Gemma 4's thought channel (which needs a confirming token), then K2
+/// marker closers and bare `<think>`.
+fn resolveThinkBoundMarkers(
+    allocator: std.mem.Allocator,
+    lm: *LoadedModel,
+    tok: *const Tokenizer,
+    prompt_ids: []const u32,
+    is_ctrl: bool,
+) ?ThinkBoundMarkers {
+    if (is_ctrl) {
+        const closer = atomicTokenId(allocator, tok, chat_mod.CTRL_THINK_CLOSE) orelse return null;
+        return .{ .opener = atomicTokenId(allocator, tok, chat_mod.CTRL_THINK_OPEN), .closer = closer };
+    }
+    if (lm.chat_config) |cc| if (templateKind(cc.chat_template) == .gemma) if (gemmaThought(allocator, tok)) |m| {
+        return .{ .opener = m.opener, .opener_next = m.next, .closer = m.closer };
+    };
+    const closer = promptOpenerMarkerCloser(allocator, lm, tok, prompt_ids) orelse
+        atomicTokenId(allocator, tok, chat_mod.BARE_THINK_CLOSER) orelse return null;
+    return .{ .opener = atomicTokenId(allocator, tok, chat_mod.BARE_THINK_OPENER), .closer = closer };
+}
+
+const ChannelThought = struct { opener: u32, next: u32, closer: u32 };
+
+/// Gemma 4 thinks in `<|channel>thought\n ... <channel|>`: the closer is atomic, and the opener is the channel
+/// token followed by `thought`, since the bare channel token also heads the answer.
+fn gemmaThought(allocator: std.mem.Allocator, tok: *const Tokenizer) ?ChannelThought {
+    const closer = atomicTokenId(allocator, tok, "<channel|>") orelse return null;
+    const channel = atomicTokenId(allocator, tok, "<|channel>") orelse return null;
+    const ids = tok.encode(allocator, "<|channel>thought") catch return null;
+    defer allocator.free(ids);
+    if (ids.len != 2 or ids[0] != channel) return null;
+    return .{ .opener = channel, .next = ids[1], .closer = closer };
+}
+
+/// The reasoning dialect a chat template speaks, by the marker only that dialect's template carries.
+fn templateKind(template: []const u8) rp_mod.Kind {
+    return if (std.mem.indexOf(u8, template, "<|content_thinking|>") != null)
+        .inkling
+    else if (std.mem.indexOf(u8, template, "<|channel|>") != null)
+        .harmony
+    else if (std.mem.indexOf(u8, template, "<|eom|>") != null)
+        .muse
+    else if (std.mem.indexOf(u8, template, "<|channel>") != null)
+        .gemma
+    else
+        .bare_think;
 }
 
 /// Arm the forced tool-call opener for a `tool_choice` that obliges a call, or
@@ -105,12 +168,13 @@ pub fn armToolForce(allocator: std.mem.Allocator, lm: *LoadedModel, tok: *const 
     const cc = lm.chat_config orelse return null;
     const text = (chat_mod.forcedToolOpener(allocator, cc.chat_template, ft) catch return null) orelse return null;
     defer allocator.free(text);
-    const opened = promptOpensThink(allocator, lm, tok, prompt_ids);
-    const closer = atomicTokenId(allocator, tok, chat_mod.BARE_THINK_CLOSER);
+    const is_ctrl = promptOpensCtrlThink(allocator, lm, tok, prompt_ids);
+    const opened = is_ctrl or promptOpensThink(allocator, lm, tok, prompt_ids);
+    const closer = atomicTokenId(allocator, tok, if (is_ctrl) chat_mod.CTRL_THINK_CLOSE else chat_mod.BARE_THINK_CLOSER);
     if (opened and closer == null) return null;
     const opener = tok.encode(allocator, text) catch return null;
     defer allocator.free(opener);
-    const sep = tok.encode(allocator, "\n\n") catch return null;
+    const sep = tok.encode(allocator, if (is_ctrl) "" else "\n\n") catch return null;
     defer allocator.free(sep);
     const head: usize = if (opened) 1 + sep.len else 0;
     const forced = allocator.alloc(u32, head + opener.len) catch return null;
@@ -189,16 +253,7 @@ pub fn resolveReasoningProtocol(
     const trimmed = std.mem.trimEnd(u8, tail, "\n\r\t ");
 
     const template = chat_config.chat_template;
-    const kind: rp_mod.Kind = if (std.mem.indexOf(u8, template, "<|content_thinking|>") != null)
-        .inkling
-    else if (std.mem.indexOf(u8, template, "<|channel|>") != null)
-        .harmony
-    else if (std.mem.indexOf(u8, template, "<|eom|>") != null)
-        .muse
-    else if (std.mem.indexOf(u8, template, "<|channel>") != null)
-        .gemma
-    else
-        .bare_think;
+    const kind = templateKind(template);
     proto_out.* = .{ .kind = kind };
     const proto = proto_out;
     if (kind != .bare_think) {
@@ -223,6 +278,10 @@ pub fn resolveReasoningProtocol(
                 var closer_buf: [32]u8 = undefined;
                 const closer = std.fmt.bufPrint(&closer_buf, "</think:{s}>", .{suffix}) catch return false;
                 if (!proto.setCloser(closer)) return false;
+            },
+            .ctrl => {
+                proto.kind = .bare_think;
+                if (!proto.setCloser(chat_mod.CTRL_THINK_CLOSE)) return false;
             },
             .none => {
                 const opener = templateThinkOpener(template) orelse return false;
@@ -270,8 +329,10 @@ pub fn resolveReasoningProtocol(
     for ([_][]const u8{
         "<|start|>",         "<|channel|>",          "<|message|>",      "<|channel>",      "<channel|>",
         "<|message_model|>", "<|content_thinking|>", "<|content_text|>", "<|end_message|>", "<|end|>",
-        "<|eom|>",
+        "<|eom|>",           "<ctrl0>",              "<ctrl1>",          "<ctrl2>",         "<ctrl3>",
+        "<ctrl4>",           "<ctrl100>",
     }) |text| {
+        if (proto.special_len >= proto.specials.len) break;
         if (tok.specialTokenId(text)) |id| {
             proto.specials[proto.special_len] = .{ .id = id, .text = text };
             proto.special_len += 1;

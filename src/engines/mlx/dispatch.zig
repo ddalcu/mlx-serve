@@ -56,6 +56,7 @@ pub fn ownsModuleDecodeState(self: *const Transformer) bool {
     }
     // A pipeline rank 0's worker holds the later layers' per-request state.
     if (intree.trunk(self)) |t| if (t.dist_peer != null) return true;
+    if (self.plugin) |b| if (b.dist_peer != null) return true;
     return false;
 }
 
@@ -147,6 +148,21 @@ test "ownsModuleDecodeState covers every module-owned arch" {
     t.plugin = null;
     t.rht = null;
     try testing.expect(!t.ownsModuleDecodeState());
+
+    // A plugin bound to a distributed pipeline peer (`Bound.dist_peer`) owns remote worker cache state.
+    var table: abi.ModelTable = undefined;
+    var binding: @import("plugin/config.zig").Binding = .{ .table = &table, .parsed = .{} };
+    var dummy_model: u8 = 0;
+    var bound: plugin_driver.Bound = .{
+        .table = &table,
+        .model = &dummy_model,
+        .dist_peer = null,
+    };
+    t.config = .{ .plugin = &binding };
+    t.plugin = &bound;
+    try testing.expect(!t.ownsModuleDecodeState());
+    bound.dist_peer = @ptrFromInt(0x1000);
+    try testing.expect(t.ownsModuleDecodeState());
 }
 
 test "every optional pointer on Transformer is declared module-owned, shared read-only or engine-owned" {

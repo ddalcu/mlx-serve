@@ -57,7 +57,17 @@ struct ChatModelPill: View {
         if appState.useAppleModel { return .green }
         guard server.status == .running else { return .secondary.opacity(0.5) }
         if server.lanChatModelId != nil { return .green }
-        return server.chatModelInfo == nil ? .orange : .green
+        // The pick is what the next message goes to; a DIFFERENT resident
+        // model does not make the chat ready, the pick loads first.
+        return server.chatModelInfo == nil || !pill.isResident ? .orange : .green
+    }
+
+    /// The pick is local and not in memory while the server runs, so the next
+    /// message waits for its load.
+    private func waitsForLoad(_ pill: ChatModelPillState) -> Bool {
+        !pill.isResident && !pill.isLoading && server.status == .running
+            && server.lanChatModelId == nil && !appState.useAppleModel
+            && appState.selectedModelPath.isEmpty == false
     }
 
     private var selection: Binding<String> {
@@ -205,7 +215,9 @@ struct ChatModelPill: View {
         .help(pill.isLoading
               ? L10n.format("Loading %@ · %@", ModelDisplayName.pretty(pill.name),
                             appState.loadingModelPath.flatMap { LoadProgress.lookup(server.loadProgress, path: $0) }?.label ?? L10n.text("Starting"))
-              : L10n.text("Chat model. Click to switch — models on this Mac and any shared by other Macs on your network."))
+              : waitsForLoad(pill)
+                ? L10n.format("%@ is not loaded yet. Your next message loads it first.", ModelDisplayName.pretty(pill.name))
+                : L10n.text("Chat model. Click to switch — models on this Mac and any shared by other Macs on your network."))
     }
 
     @ViewBuilder

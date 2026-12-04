@@ -337,7 +337,7 @@ done
 
 echo
 echo "Results: $PASS passed, $FAIL failed ($RAN models ran)"
-if [ "$RAN" -eq 0 ]; then
+if [ "$RAN" -eq 0 ] && [ "$FAIL" -eq 0 ]; then
     echo "SKIP: no matrix models found on this machine"
     exit 0
 fi
