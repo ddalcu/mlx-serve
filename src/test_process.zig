@@ -4,12 +4,15 @@
 const env = @import("env.zig");
 const mlx = @import("mlx/ffi.zig");
 
-/// Caps MLX's buffer pool as the server's `main` does.
+/// Caps MLX's buffer pool and latches MLX's errors as the server's `main` does. Without the latch, mlx-c's default
+/// handler prints a failed op to stdout (the runner's protocol channel, so the message is lost) and exits with 255,
+/// ending every test after it unnamed.
 pub fn init() void {
     // MLX v0.33 routes a large affine qmm to an int8 MMA path; the kernel contract's `replaced` baselines
     // are byte-equal to the fp NAX qmm, so pin MLX to the fp path for the whole test process.
     env.set(.MLX_ENABLE_INT8_QMM, "0");
     @import("mlx/state.zig").applyMlxCacheLimit();
+    mlx.installErrorHandler();
 }
 
 // ── tests ──
