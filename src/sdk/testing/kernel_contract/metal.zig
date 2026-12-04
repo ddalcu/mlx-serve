@@ -14,6 +14,13 @@ pub const TArg = struct {
     v: union(enum) { int: c_int, flag: bool, dtype: mlx.mlx_dtype },
 };
 
+/// Metal's argument table: a kernel binds at most this many buffers (MLX binds each input, then each output).
+pub const max_buffers = 31;
+
+comptime {
+    std.debug.assert(max_buffers <= @bitSizeOf(@FieldType(Geometry, "unread")));
+}
+
 /// An output's shape and dtype.
 pub const Out = struct { shape: [4]c_int = @splat(0), ndim: usize, dtype: mlx.mlx_dtype };
 
@@ -22,34 +29,46 @@ pub const Out = struct { shape: [4]c_int = @splat(0), ndim: usize, dtype: mlx.ml
 pub const Geometry = struct {
     grid: [3]c_int,
     tg: [3]c_int,
-    outs: [6]Out = undefined,
+    outs: [max_buffers]Out = undefined,
     n_outs: usize = 0,
     targs: [20]TArg = undefined,
     n_targs: usize = 0,
     poison: f32 = std.math.nan(f32),
     /// Outputs (bit i: output i) this dispatch never writes by design: left out of the output bytes.
-    unread: u8 = 0,
+    unread: u32 = 0,
+    /// An output, template arg or output dim past its array was asked for and dropped: gate 5 and the rig refuse it.
+    full: bool = false,
 
     pub fn out(g: *Geometry, shape: []const c_int, dt: mlx.mlx_dtype) void {
         var o = Out{ .ndim = shape.len, .dtype = dt };
+        if (g.n_outs == g.outs.len or shape.len > o.shape.len) {
+            g.full = true;
+            return;
+        }
         @memcpy(o.shape[0..shape.len], shape);
         g.outs[g.n_outs] = o;
         g.n_outs += 1;
     }
 
-    pub fn int(g: *Geometry, name: [*:0]const u8, v: anytype) void {
-        g.targs[g.n_targs] = .{ .name = name, .v = .{ .int = @intCast(v) } };
+    fn arg(g: *Geometry, t: TArg) void {
+        if (g.n_targs == g.targs.len) {
+            g.full = true;
+            return;
+        }
+        g.targs[g.n_targs] = t;
         g.n_targs += 1;
+    }
+
+    pub fn int(g: *Geometry, name: [*:0]const u8, v: anytype) void {
+        g.arg(.{ .name = name, .v = .{ .int = @intCast(v) } });
     }
 
     pub fn flag(g: *Geometry, name: [*:0]const u8, v: bool) void {
-        g.targs[g.n_targs] = .{ .name = name, .v = .{ .flag = v } };
-        g.n_targs += 1;
+        g.arg(.{ .name = name, .v = .{ .flag = v } });
     }
 
     pub fn dtype(g: *Geometry, name: [*:0]const u8, dt: mlx.mlx_dtype) void {
-        g.targs[g.n_targs] = .{ .name = name, .v = .{ .dtype = dt } };
-        g.n_targs += 1;
+        g.arg(.{ .name = name, .v = .{ .dtype = dt } });
     }
 
     pub fn threads(g: Geometry) u32 {
@@ -96,6 +115,24 @@ pub const Launch = struct {
     pub fn record(l: Launch, name: []const u8, shape: spec.Shape, threads: u32) limits.MetalLaunch {
         const m = l.limitsAt(shape);
         return .{ .name = name, .threads = threads, .tg_memory = l.tg_bytes, .m1 = m[0], .m2 = m[1], .adapts = l.adapts, .offline = l.offline, .min_gen = l.min_gen };
+    }
+
+    /// Gate 5's problems of `g` as this launch's description, named `name`, written to `out`; returns how many.
+    pub fn described(l: Launch, name: []const u8, g: Geometry, out: *std.ArrayList(u8), a: std.mem.Allocator) !usize {
+        var n: usize = 0;
+        if (g.full) {
+            try out.print(a, "{s}: its geometry asks past {d} outputs, {d} template args or {d} dims an output\n", .{ name, g.outs.len, g.targs.len, g.outs[0].shape.len });
+            n += 1;
+        }
+        if (g.n_outs != l.outputs.len) {
+            try out.print(a, "{s}: its geometry describes {d} outputs, its launch registers {d}\n", .{ name, g.n_outs, l.outputs.len });
+            n += 1;
+        }
+        if (l.inputs.len + l.outputs.len > max_buffers) {
+            try out.print(a, "{s}: {d} inputs and {d} outputs, past the {d} buffers Metal binds\n", .{ name, l.inputs.len, l.outputs.len, max_buffers });
+            n += 1;
+        }
+        return n;
     }
 };
 
@@ -251,6 +288,10 @@ pub const Rig = struct {
     /// One dispatch of `l` at `g` on `args` (the inputs, in the launch's order), waited for; the outputs' bytes
     /// land in `outputBytes`.
     pub fn launch(r: *Rig, l: *const Launch, g: Geometry, args: []const mlx.mlx_array) !void {
+        if (g.full) {
+            std.debug.print("[kernel-contract] {s}: its geometry asks past its arrays\n", .{l.name});
+            return error.GeometryFull;
+        }
         const k = try r.kernelFor(l);
         const cfg = mlx.mlx_fast_metal_kernel_config_new();
         defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
@@ -287,7 +328,7 @@ pub const Rig = struct {
         _ = mlx.mlx_eval(o);
         try latched();
         r.out_bytes.clearRetainingCapacity();
-        for (r.outs.items, 0..) |x, i| if (g.unread & (@as(u8, 1) << @intCast(i)) == 0) try r.out_bytes.appendSlice(r.a, try bytes(x));
+        for (r.outs.items, 0..) |x, i| if (g.unread & (@as(u32, 1) << @intCast(i)) == 0) try r.out_bytes.appendSlice(r.a, try bytes(x));
     }
 
     /// The i-th output of the last launch (a rig-owned handle).

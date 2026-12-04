@@ -43,9 +43,9 @@ pub fn Case(comptime D: type) type {
         p: D.Params,
         arena: std.heap.ArenaAllocator,
         shape: Shape = undefined,
-        ins: [16]In = undefined,
+        ins: [metal.max_buffers]In = undefined,
         n_in: usize = 0,
-        args: [16]mlx.mlx_array = undefined,
+        args: [metal.max_buffers]mlx.mlx_array = undefined,
         /// A stated rule's finding, returned by `check`.
         msg: [256]u8 = undefined,
         /// The outputs `D.output` gathers after each run, for a kernel whose result lands in a bound input.
@@ -69,6 +69,8 @@ pub fn Case(comptime D: type) type {
         pub fn add(self: *Self, dt: mlx.mlx_dtype, dims: []const usize) ![]f64 {
             var n: usize = 1;
             var x = In{ .dt = dt, .nd = dims.len, .v = &.{} };
+            if (self.n_in == self.ins.len) return error.TooManyInputs;
+            if (dims.len > x.dims.len) return error.InputPastFourDims;
             for (dims, 0..) |d, i| {
                 n *= d;
                 x.dims[i] = @intCast(d);

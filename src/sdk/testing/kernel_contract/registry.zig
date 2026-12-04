@@ -51,8 +51,8 @@ pub fn build(a: std.mem.Allocator) !Set {
     return set;
 }
 
-/// Gate 5 on `k`: its Metal launch at every shape of its spec (served and edges) on every Apple family, problems
-/// written to `out`; returns how many (0 for a kernel with no Metal launch).
+/// Gate 5 on `k`: its Metal launch at every shape of its spec (served and edges) on every Apple family, and each
+/// shape's geometry against the launch, problems written to `out`; returns how many (0 for a kernel with no Metal launch).
 pub fn gate5(a: std.mem.Allocator, k: gates.Kernel, out: *std.ArrayList(u8)) !usize {
     const launch = k.vt.launch orelse return 0;
     const geometry = k.vt.geometry orelse return 0;
@@ -65,7 +65,7 @@ pub fn gate5(a: std.mem.Allocator, k: gates.Kernel, out: *std.ArrayList(u8)) !us
     defer scratch.deinit(a);
     for (list) |shape| if (geometry(k.ctx, shape)) |g| {
         scratch.clearRetainingCapacity();
-        const here = try limits.metalAll(&.{l.record(k.spec.name, shape, g.threads())}, &scratch, a);
+        const here = try limits.metalAll(&.{l.record(k.spec.name, shape, g.threads())}, &scratch, a) + try l.described(k.spec.name, g, &scratch, a);
         if (here == 0) continue;
         if (shapes == 0) try out.print(a, "{s}  (first at {d}x{d}x{d})\n", .{ scratch.items, shape.rows, shape.n, shape.k });
         shapes += 1;
