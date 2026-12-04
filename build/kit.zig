@@ -117,8 +117,9 @@ fn stage(b: *std.Build, wf: *std.Build.Step.WriteFile, name: []const u8, version
     for (staged.folders) |d| _ = wf.addCopyDirectory(b.path(d), b.fmt("{s}/{s}", .{ name, d }), .{});
     _ = wf.add(b.fmt("{s}/{s}", .{ name, embeds.digests }), staged.digests);
     _ = wf.addCopyFile(b.path("build/kit/build.zig"), b.fmt("{s}/build.zig", .{name}));
-    // `kit.streamed`'s read pool, which a streaming plugin compiles in (`build.zig` `streamSources`).
-    for ([_][]const u8{ "q3_lookahead4_exl3.c", "q3_lookahead4.h" }) |f|
+    // `kit.streamed`'s read pool, which a streaming plugin compiles in (`build.zig` `streamSources`), and the server's
+    // `dsv41_row_qmv` (`rowQmvSource`).
+    for ([_][]const u8{ "q3_lookahead4_exl3.c", "q3_lookahead4.h", "dsv41_row_qmv.cpp", "dsv41_row_qmv.inc" }) |f|
         _ = wf.addCopyFile(b.path(b.fmt("src/sdk/weights/streamed/csrc/{s}", .{f})), b.fmt("{s}/src/sdk/weights/streamed/csrc/{s}", .{ name, f }));
     _ = wf.add(b.fmt("{s}/build.zig.zon", .{name}), b.fmt(
         \\.{{
@@ -141,7 +142,11 @@ fn stage(b: *std.Build, wf: *std.Build.Step.WriteFile, name: []const u8, version
         _ = wf.addCopyFile(b.path(h.path), b.fmt("{s}/{s}", .{ name, h.path }));
     }
     _ = wf.addCopyFile(b.path("lib/mlx-src/LICENSE"), b.fmt("{s}/lib/mlx-src/LICENSE", .{name}));
-    _ = wf.addCopyDirectory(b.path("lib/mlx/include/mlx/c"), b.fmt("{s}/include/mlx/c", .{name}), .{ .include_extensions = &.{".h"} });
+    // mlx-c's headers, and for the server's `dsv41_row_qmv` shim (`build.zig` `rowQmvSource`) MLX's own, metal-cpp's and
+    // mlx-c's private bridge to MLX, all at the pinned MLX.
+    _ = wf.addCopyDirectory(b.path("lib/mlx/include/mlx"), b.fmt("{s}/include/mlx", .{name}), .{ .include_extensions = &.{".h"} });
+    _ = wf.addCopyDirectory(b.path("lib/mlx/include/metal_cpp"), b.fmt("{s}/include/metal_cpp", .{name}), .{ .include_extensions = &.{".hpp"} });
+    _ = wf.addCopyDirectory(b.path("lib/mlxc-src/mlx/c/private"), b.fmt("{s}/include/mlx/c/private", .{name}), .{ .include_extensions = &.{".h"} });
     _ = wf.addCopyFile(b.path("lib/mlxc-src/LICENSE"), b.fmt("{s}/include/mlx/LICENSE", .{name}));
     _ = wf.addCopyFile(header, b.fmt("{s}/include/mlx_serve_plugin.h", .{name}));
     // `scripts/fetch-zig.sh` stages the pinned Zig at the kit's `.zig-toolchain/`.
