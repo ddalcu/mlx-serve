@@ -443,6 +443,7 @@ pub fn mixedNaxShapeEnabled(bits: u32, group_size: u32, n: c_int, m: c_int) bool
 /// at M=7, 0.95-0.98x at M 3-5. Shared-expert shapes (N/K 640) lose and stay below the floor.
 pub fn mixedPlainShapeEnabled(bits: u32, group_size: u32, n: c_int) bool {
     if (bits == 4) return true;
+    if (bits == 8) return (group_size == 64 or group_size == 128) and n >= 4096;
     if (bits != 5 and bits != 6) return false;
     return (group_size == 64 or group_size == 128) and n >= MIXED_PLAIN_MIN_N;
 }

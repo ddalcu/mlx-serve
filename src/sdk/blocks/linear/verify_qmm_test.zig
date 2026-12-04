@@ -419,10 +419,14 @@ test "mixedPlainShapeEnabled: adoption is what was MEASURED, per width and per s
     };
     try t.expect(!mixedPlainShapeEnabled(6, 32, 17408));
 
-    // 8-bit HAS a correct kernel arm and a parity test, and is still default
-    // OFF: measured 1.01-1.04x, inside what this harness resolves. One env var
-    // from on — an unmeasured default is the thing this predicate exists to prevent.
-    try t.expect(!mixedPlainShapeEnabled(8, 64, 17408));
+    // 8-bit wide projections (N >= 4096, gs 64/128) measured on Qwen4-35B-A3B
+    // oQ4e-mtp (M5 Max): +10.6-13.4% single-stream and +4.5% 4-stream decode
+    // on GDN qkv/z (8192/4096) and attn q (8192); narrow N < 4096 stay off.
+    try t.expect(mixedPlainShapeEnabled(8, 64, 4096));
+    try t.expect(mixedPlainShapeEnabled(8, 64, 17408));
+    try t.expect(mixedPlainShapeEnabled(8, 128, 4096));
+    try t.expect(!mixedPlainShapeEnabled(8, 64, 2048));
+    try t.expect(!mixedPlainShapeEnabled(8, 32, 17408));
     // A width with no unpack arm is never adopted, whatever the shape.
     for ([_]u32{ 2, 3, 7 }) |b| try t.expect(!mixedPlainShapeEnabled(b, 64, 17408));
 }
@@ -679,11 +683,11 @@ test "verifyQmm: split-K + msg + NAX verify-width kernels match stock qmm (4-bit
             defer _ = mlx.mlx_array_free(x6);
             try mlx.check(mlx.mlx_astype(&x6, x6f, .bfloat16, s));
             const got6_opt = try verifyQmm(s, x6, wq, wsc, wbi, bits, gs);
-            if (bits != 8) {
+            if (bits != 8 or n >= 4096) {
                 try testing.expect(got6_opt != null);
                 const got6 = got6_opt.?;
                 defer _ = mlx.mlx_array_free(got6);
-                try expectVerifyQmmNoWorseThanStock(s, x6, wq, wsc, wbi, bits, gs, wdq_t, got6, "plain-SIMD q5/q6");
+                try expectVerifyQmmNoWorseThanStock(s, x6, wq, wsc, wbi, bits, gs, wdq_t, got6, "plain-SIMD q5/q6/q8");
             } else {
                 try testing.expectEqual(@as(?mlx.mlx_array, null), got6_opt);
             }

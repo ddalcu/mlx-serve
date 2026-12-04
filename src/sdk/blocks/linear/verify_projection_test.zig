@@ -27,7 +27,8 @@ const model_mod = @import("../../weights/load.zig");
 const qsaArraysAllEqual = @import("../../testing/parity.zig").qsaArraysAllEqual;
 
 fn joinedDeclines(arch: []const u8, widths: []const c_int, total: c_int, k: c_int, n: c_int, gs: c_int) bool {
-    // Joined rows cannot reproduce a slot's solo NAX reduction.
+    // Joined rows cannot reproduce a slot's solo plain-SIMD or NAX reduction.
+    if (verify_qmm.mixedPlainEnabled(8, @intCast(gs), n)) return true;
     for (widths) |width| if (qmvNax(width, k, n, 8)) return true;
     if (total == 12 and n >= 2560 and gs == 64) return false;
     return !qmvRows(dualDieArch(arch), total, k, n, gs, 8);
@@ -317,7 +318,10 @@ fn soloQmvReference(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: m
         var chunk = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(chunk);
         try mlx.check(mlx.mlx_slice(&chunk, x, &.{ 0, at, 0 }, 3, &.{ 1, @min(at + chunk_rows, m), k }, 3, &.{ 1, 1, 1 }, 3, s));
-        parts[count] = try qmatmulBits(chunk, w, sc, bi, 8, 64, .affine, s);
+        var qmv_out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(qmv_out);
+        try mlx.check(mlx.mlx_quantized_matmul(&qmv_out, chunk, w, sc, bi, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(8), "affine", s));
+        parts[count] = qmv_out;
         count += 1;
     }
     if (count == 1) return parts[0];
