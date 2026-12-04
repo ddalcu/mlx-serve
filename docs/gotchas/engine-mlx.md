@@ -110,6 +110,14 @@ write it, and a commit cancels the unwritten export of what it extends or replac
 crash loses the cached state of a conversation that never paused: it prefills once. Guard: `a module tip is written
 once it has gone quiet`, `a turn's commit drops the unwritten export of the state it supersedes`.
 
+### The #1124 quiet period covered module records only; native KV + SSM records still wrote every turn (#1439)
+Defect: ~720 GB a day of SSD writes on Qwen3.8 Flash Next, after the #1124 fix. Cause: the quiet gate read
+`e.module != null`, and a native record was written twice per turn anyway: by the finish path (`flushPendingDisk`)
+and by the idle loop. Fix: `native_quiet_ms` (the server sets 60 s): the finish path leaves native records to the idle
+loop, which writes an entry, a pending or a parked snapshot only once its conversation has been quiet that long; an
+eviction writes a fresh one on its way out of RAM; a shutdown writes the rest. Guard: `a native record is written
+once its conversation goes quiet or leaves RAM`.
+
 ### A warm turn that could not share its prefix was refused (PR #518)
 Defect: a 46k-of-47.7k-warm agent turn on a 64 GB Mac got `PrefillDoesNotFit`. Cause: off SSD-first a restore shares
 buffers and the first append copies the whole prefix; the bill was honest. Fix: a full-entry hit that cannot share
