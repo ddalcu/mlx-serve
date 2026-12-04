@@ -48,6 +48,7 @@ pub fn applyLever() void {
 }
 
 /// One account's slot.
+/// The layout of the shim's `mlx_account_stat` (which static_asserts it against the patch's): its one Zig definition.
 pub const Stat = extern struct {
     sized: u64 = 0,
     slack: u64 = 0,
@@ -57,7 +58,7 @@ pub const Stat = extern struct {
     buffers: u64 = 0,
 
     pub fn held(s: Stat) u64 {
-        return s.sized + s.slack;
+        return s.sized +| s.slack;
     }
 };
 

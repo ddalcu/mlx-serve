@@ -4,18 +4,20 @@
 //! account only at a named move (`Move`). The ledger (`ledger.zig`) is the one owner: it alone opens, closes, scopes
 //! and moves accounts, and every write here takes its `Right`.
 //!
-//! This file is MLX-free: the recorder is an interface (`Recorder`), served by MLX in the engine (`recorder_mlx.zig`)
-//! and by `Fake` in tests, so the invariant can be checked over random events without a GPU.
+//! The recorder is an interface (`Recorder`), served by MLX in the engine (`recorder_mlx.zig`) and by `Fake` in tests,
+//! so the invariant can be checked over random events without a GPU. The slot figures' layout and the slot constants
+//! are the recorder's C API's (`mlx/accounts.zig`), defined there once.
 
 const std = @import("std");
 const testing = std.testing;
 const Right = @import("ledger.zig").Right;
 const test_right = @import("ledger.zig").test_right;
+const c_api = @import("../../../mlx/accounts.zig");
 
 /// The recorder's slots: 0 = unscoped, 1 = process; 2.. are opened by the accounts' owner.
-pub const max_accounts: u32 = 4096;
-pub const unscoped: u32 = 0;
-pub const process: u32 = 1;
+pub const max_accounts: u32 = c_api.max;
+pub const unscoped: u32 = c_api.unscoped;
+pub const process: u32 = c_api.process;
 
 /// What an account holds. One owner each.
 pub const Kind = enum(u8) {
@@ -54,18 +56,8 @@ pub const Handle = packed struct(u64) {
     }
 };
 
-/// One account's recorded figures (the recorder's `mlx_account_stat`): bytes at the backend's fresh-allocation size,
-/// the extra length of reused pool buffers, the peak of the two, and the live buffer count.
-pub const Stat = extern struct {
-    sized: u64 = 0,
-    slack: u64 = 0,
-    peak: u64 = 0,
-    buffers: u64 = 0,
-
-    pub fn held(s: Stat) u64 {
-        return s.sized +| s.slack;
-    }
-};
+/// One account's recorded figures: the recorder's `mlx_account_stat`.
+pub const Stat = c_api.Stat;
 
 /// The named events at which buffers change account. A move's source and destination are open accounts; the owner
 /// records which named event moved them.

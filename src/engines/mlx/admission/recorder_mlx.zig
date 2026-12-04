@@ -16,10 +16,9 @@ extern "c" fn mlx_account_close(id: u32, heir: u32) u64;
 extern "c" fn mlx_account_reset_peak(id: u32) void;
 
 comptime {
-    std.debug.assert(@sizeOf(rec.Stat) == @sizeOf(accounts.Stat));
-    std.debug.assert(rec.max == accounts.max_accounts);
     // An `mlx_array` is one pointer (its ctx): the opaque handles are its layout.
     std.debug.assert(@sizeOf(ops.Array) == @sizeOf(accounts.Recorder.Array));
+    std.debug.assert(@alignOf(ops.Array) == @alignOf(accounts.Recorder.Array) and @offsetOf(ops.Array, "ctx") == 0);
 }
 
 pub fn recorder() accounts.Recorder {
@@ -57,7 +56,7 @@ fn close(_: ?*anyopaque, id: u32, heir: u32) u64 {
     return mlx_account_close(id, heir);
 }
 fn snapshot(_: ?*anyopaque, out: []accounts.Stat) void {
-    rec.snapshot(@ptrCast(out));
+    rec.snapshot(out);
 }
 fn resetPeak(_: ?*anyopaque, id: u32) void {
     if (!rec.on()) return;
@@ -71,7 +70,7 @@ fn ownerArr(_: ?*anyopaque, a: accounts.Recorder.Array) ?u32 {
     return rec.owner(.{ .ctx = a });
 }
 fn statOf(_: ?*anyopaque, id: u32) accounts.Stat {
-    return @bitCast(rec.stat(id));
+    return rec.stat(id);
 }
 
 /// The account a buffer behind an evaluated array is tagged with; null if it is in none.
