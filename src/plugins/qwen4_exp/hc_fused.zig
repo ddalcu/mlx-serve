@@ -58,7 +58,7 @@ pub fn hcReadJoined(a: std.mem.Allocator, s: mlx.mlx_stream, inputs: []const mlx
     if (total > HC_FUSED_MAX_ROWS or w.inject_flat.ctx == null) return null;
     if (inputs[0].ctx == null) return null;
     const first_shape = mlx.getShape(inputs[0]);
-    if (first_shape.len != 3 or (first_shape[2] != 10240 and first_shape[2] != 8192)) return null;
+    if (first_shape.len != 3 or first_shape[2] <= 0 or @mod(first_shape[2], 4) != 0) return null;
     const stream_dim = first_shape[2];
     const hidden = @divExact(stream_dim, 4);
     for (inputs) |input| {
