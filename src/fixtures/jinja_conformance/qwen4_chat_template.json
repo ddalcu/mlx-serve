@@ -1,6 +1,6 @@
 {
  "template": "qwen4_chat_template",
- "sha256": "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78",
+ "sha256": "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0",
  "cases": [
   {
    "id": "simple/think_off",

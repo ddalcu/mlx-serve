@@ -27,6 +27,7 @@ const outside_plugins = @import("../plugins/loader.zig");
 const pack_dir = @import("pack_dir.zig");
 const FsPackDir = pack_dir.FsPackDir;
 const registry = @import("../../plugins/registry.zig");
+const template_load = @import("../chat/template_load.zig");
 
 /// The file whose presence makes a media pack of `model_type` COMPLETE (its plugin's `required_file`), or null. Every
 /// H3/LTX download holds a valid config.json for the tens of minutes its big weights are still `.partial`: registering
@@ -955,8 +956,8 @@ pub fn parseStubMeta(allocator: std.mem.Allocator, config_json: []const u8, has_
     // The model card's window, not the trunk's 262144 (model.zig EMBEDDING_GEMMA2_WINDOW).
     const embedding_gemma2_window: u32 = 8192;
     if (embedding_gemma2) meta.max_position_embeddings = if (meta.max_position_embeddings == 0) embedding_gemma2_window else @min(meta.max_position_embeddings, embedding_gemma2_window);
-    // Their packs ship no template; the loader embeds ours (chat.loadChatConfig).
-    const embeds_template = std.mem.eql(u8, mt, "deepseek_v4") or std.mem.eql(u8, mt, "deepseek_v41");
+    // These packs ship no template, or one jinja.cpp cannot run; the loader embeds ours (chat.loadChatConfig).
+    const embeds_template = std.mem.eql(u8, mt, "deepseek_v41") or template_load.familyFallbackTemplate(mt) != null;
     meta.has_chat = (has_chat_template or embeds_template) and !meta.is_encoder;
     meta.has_embedding = meta.is_encoder;
     if (root.get("pooling_mode")) |v| {
@@ -1009,7 +1010,8 @@ pub fn readStubMeta(io: std.Io, allocator: std.mem.Allocator, abs_path: []const 
     const sniff = sniffChatTemplate(io, allocator, dir);
     var meta = parseStubMeta(allocator, bytes, sniff.present);
     if (mlx_engine.api().plugin_stub(io, allocator, trimmed, bytes)) |st| applyServedStub(&meta, st);
-    meta.has_thinking = meta.has_chat and sniff.thinking;
+    // A chat pack with no template of its own runs the embedded one, and each of those thinks.
+    meta.has_thinking = meta.has_chat and (sniff.thinking or !sniff.present);
     meta.has_mtp = mtp.dirAdvertisesMtp(io, allocator, dir);
     // A sentence-transformers pooling sidecar marks embedding capability even
     // when config.json says nothing (the load path parses its mode; the stub
@@ -1038,6 +1040,15 @@ const TemplateSniff = struct { present: bool = false, thinking: bool = false };
 /// or a `tokenizer_config.json` that carries a `chat_template` key — and whether
 /// it can think. Cheap proxy used to gate capabilities on unloaded stubs.
 fn sniffChatTemplate(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir) TemplateSniff {
+    const own = sniffChatTemplateIn(io, allocator, dir);
+    if (own.present) return own;
+    // A release whose HF tokenizer and template sit in `tokenizer-compat/` (Qwen4), as `tokenizerDir` reads it.
+    var compat = dir.openDir(io, "tokenizer-compat", .{}) catch return own;
+    defer compat.close(io);
+    return sniffChatTemplateIn(io, allocator, compat);
+}
+
+fn sniffChatTemplateIn(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir) TemplateSniff {
     if (dir.readFileAlloc(io, "chat_template.jinja", allocator, .limited(8 * 1024 * 1024))) |bytes| {
         defer allocator.free(bytes);
         return .{ .present = true, .thinking = templateSupportsThinking(bytes) };
@@ -2294,6 +2305,25 @@ test "readStubMeta: has_thinking reads the template on disk" {
     try std.testing.expect(!readStubMeta(io, allocator, model_dir).has_thinking);
     try tmp.dir.writeFile(io, .{ .sub_path = "m/chat_template.jinja", .data = "<|im_start|>assistant\n<think>\n" });
     try std.testing.expect(readStubMeta(io, allocator, model_dir).has_thinking);
+}
+
+test "readStubMeta: a template-less Qwen4 pack chats and thinks on the embedded template; another arch does neither" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    for ([_][]const u8{ "qwen4_moe", "qwen3_5" }, [_]bool{ true, false }) |mt, embedded| {
+        try tmp.dir.createDirPath(io, mt);
+        var cb: [128]u8 = undefined;
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&cb, "{s}/config.json", .{mt}), .data = try std.fmt.bufPrint(cb[64..], "{{\"model_type\":\"{s}\",\"hidden_size\":8}}", .{mt}) });
+        const model_dir = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ path_buf[0..root_len], mt });
+        defer allocator.free(model_dir);
+        const m = readStubMeta(io, allocator, model_dir);
+        try std.testing.expectEqual(embedded, m.has_chat);
+        try std.testing.expectEqual(embedded, m.has_thinking);
+    }
 }
 
 test "config discovery tolerates invalid roots and oversized metadata" {

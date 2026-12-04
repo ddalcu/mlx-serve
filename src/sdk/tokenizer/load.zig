@@ -13,10 +13,26 @@ const Tokenizer = @import("tokenizer.zig").Tokenizer;
 const buildBytesToUnicode = @import("pretokenize.zig").buildBytesToUnicode;
 const hasByteLevel = @import("tokenizer_test.zig").hasByteLevel;
 
+/// The folder holding the pack's tokenizer files (caller frees): `model_dir`, or its `tokenizer-compat/` when only
+/// that holds a `tokenizer.json` (Qwen4's release: a tiktoken tokenizer at the root, the HF one beside it).
+pub fn tokenizerDir(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) ![]u8 {
+    const own = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{model_dir});
+    defer allocator.free(own);
+    const compat = try std.fmt.allocPrint(allocator, "{s}/tokenizer-compat", .{model_dir});
+    errdefer allocator.free(compat);
+    const compat_file = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{compat});
+    defer allocator.free(compat_file);
+    if (std.Io.Dir.accessAbsolute(io, own, .{})) |_| {} else |_| if (std.Io.Dir.accessAbsolute(io, compat_file, .{})) |_| return compat else |_| {}
+    allocator.free(compat);
+    return allocator.dupe(u8, model_dir);
+}
+
 /// Parse tokenizer.json and return a Tokenizer.
 pub fn loadTokenizer(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !Tokenizer {
     const content = (try mlx_gguf.sidecar(io, allocator, model_dir, .tokenizer)) orelse blk: {
-        const path = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{model_dir});
+        const dir = try tokenizerDir(io, allocator, model_dir);
+        defer allocator.free(dir);
+        const path = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{dir});
         defer allocator.free(path);
 
         const file = try std.Io.Dir.openFileAbsolute(io, path, .{});
@@ -114,6 +130,19 @@ pub fn loadTiktoken(io: std.Io, allocator: std.mem.Allocator, path: []const u8) 
 /// Every split of a token whose halves are both tokens is a merge, ordered by
 /// the merged token's rank then its halves' (transformers' tiktoken converter).
 pub fn tiktokenToTokenizerJson(allocator: std.mem.Allocator, file_bytes: []const u8) ![]u8 {
+    return tiktokenToTokenizerJsonWith(allocator, file_bytes, .{});
+}
+
+const default_pre_tokenizer = "{\"type\":\"ByteLevel\"}";
+
+pub const TiktokenJson = struct {
+    pre_tokenizer: []const u8 = default_pre_tokenizer,
+    ignore_merges: bool = false,
+    /// A JSON `added_tokens` array, or empty for none.
+    added_tokens: []const u8 = "",
+};
+
+pub fn tiktokenToTokenizerJsonWith(allocator: std.mem.Allocator, file_bytes: []const u8, opts: TiktokenJson) ![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -149,7 +178,7 @@ pub fn tiktokenToTokenizerJson(allocator: std.mem.Allocator, file_bytes: []const
             try appendJsonEscapedTok(a, o, enc.items);
         }
     };
-    try out.appendSlice(allocator, "{\"pre_tokenizer\":{\"type\":\"ByteLevel\"},\"model\":{\"type\":\"BPE\",\"vocab\":{");
+    try out.print(allocator, "{{\"pre_tokenizer\":{s},\"model\":{{\"type\":\"BPE\",\"ignore_merges\":{},\"vocab\":{{", .{ opts.pre_tokenizer, opts.ignore_merges });
     for (toks.items, 0..) |t, rank| {
         if (rank > 0) try out.append(allocator, ',');
         try out.append(allocator, '"');
@@ -181,7 +210,12 @@ pub fn tiktokenToTokenizerJson(allocator: std.mem.Allocator, file_bytes: []const
             try out.append(allocator, '"');
         }
     }
-    try out.appendSlice(allocator, "]}}");
+    try out.appendSlice(allocator, "]}");
+    if (opts.added_tokens.len != 0) {
+        try out.appendSlice(allocator, ",\"added_tokens\":");
+        try out.appendSlice(allocator, opts.added_tokens);
+    }
+    try out.append(allocator, '}');
     return out.toOwnedSlice(allocator);
 }
 
@@ -209,9 +243,46 @@ fn appendJsonEscapedTok(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), s
 /// Try the fast `tokenizer.json` format, falling back to slow vocab.json+merges.txt.
 pub fn loadTokenizerAny(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !Tokenizer {
     return loadTokenizer(io, allocator, model_dir) catch |e| {
-        if (e == error.FileNotFound) return loadTokenizerSlow(io, allocator, model_dir);
-        return e;
+        if (e != error.FileNotFound) return e;
+        return loadTiktokenPack(io, allocator, model_dir) catch |te| {
+            if (te == error.FileNotFound) return loadTokenizerSlow(io, allocator, model_dir);
+            return te;
+        };
     };
+}
+
+/// A pack whose only tokenizer is `tiktoken.model` (Qwen4 as oMLX ships it), with its specials in
+/// tokenizer_config.json's `added_tokens_decoder` and its split regex in `pretokenize_regex`: the HF
+/// `tokenizer.json` the same files convert to (`ignore_merges`: tiktoken emits a vocabulary word whole).
+/// A pack whose regex lives only in Python code is refused: a guessed regex tokenizes it wrong silently.
+fn loadTiktokenPack(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !Tokenizer {
+    const tik_path = try std.fmt.allocPrint(allocator, "{s}/tiktoken.model", .{model_dir});
+    defer allocator.free(tik_path);
+    const ranks = try readFileAllocTok(io, allocator, tik_path);
+    defer allocator.free(ranks);
+    const cfg_path = try std.fmt.allocPrint(allocator, "{s}/tokenizer_config.json", .{model_dir});
+    defer allocator.free(cfg_path);
+    const cfg = readFileAllocTok(io, allocator, cfg_path) catch |e| return if (e == error.FileNotFound) error.TiktokenNoSplitRegex else e;
+    defer allocator.free(cfg);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, cfg, .{});
+    defer parsed.deinit();
+    const regex = if (parsed.value == .object) parsed.value.object.get("pretokenize_regex") else null;
+    if (regex == null or regex.? != .string) return error.TiktokenNoSplitRegex;
+    var pre: std.ArrayList(u8) = .empty;
+    defer pre.deinit(allocator);
+    try pre.appendSlice(allocator, "{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\",\"pattern\":{\"Regex\":\"");
+    try appendJsonEscapedTok(allocator, &pre, regex.?.string);
+    try pre.appendSlice(allocator, "\"},\"behavior\":\"Isolated\",\"invert\":false},{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"trim_offsets\":false,\"use_regex\":false}]}");
+    var added: std.ArrayList(u8) = .empty;
+    defer added.deinit(allocator);
+    try appendAddedTokens(io, allocator, &added, model_dir);
+    const json = try tiktokenToTokenizerJsonWith(allocator, ranks, .{
+        .pre_tokenizer = pre.items,
+        .ignore_merges = true,
+        .added_tokens = added.items,
+    });
+    defer allocator.free(json);
+    return parseTokenizerContent(io, allocator, json);
 }
 
 /// Parse a `tokenizer.json`-shaped JSON document into a `Tokenizer`. Split out
@@ -592,4 +663,28 @@ pub fn metaspaceFromPreTokenizer(pt: std.json.Value) MetaspaceOpts {
         if (sp == .bool) opts.split = sp.bool;
     }
     return opts;
+}
+
+test "tokenizerDir: the root's tokenizer.json, else tokenizer-compat/ when only it holds one (Qwen4's release)" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    const none = try tokenizerDir(io, a, root);
+    defer a.free(none);
+    try std.testing.expectEqualStrings(root, none);
+
+    try tmp.dir.createDirPath(io, "tokenizer-compat");
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer-compat/tokenizer.json", .data = "{}" });
+    const compat = try tokenizerDir(io, a, root);
+    defer a.free(compat);
+    try std.testing.expect(std.mem.endsWith(u8, compat, "/tokenizer-compat"));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = "{}" });
+    const own = try tokenizerDir(io, a, root);
+    defer a.free(own);
+    try std.testing.expectEqualStrings(root, own);
 }

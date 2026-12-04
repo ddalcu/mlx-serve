@@ -12,6 +12,9 @@ const distributed_mod = @import("../../engines/mlx/cluster/distributed.zig");
 const fused_rows = @import("../../sdk/blocks/linear/fused_rows.zig");
 const Trunk = @import("trunk.zig").Trunk;
 const loadHcWeights = @import("load.zig").loadHcWeights;
+const splitMergedInject = @import("load.zig").splitMergedInject;
+const splitPackedExperts = @import("load.zig").splitPackedExperts;
+const transposeTorchConvs = @import("load.zig").transposeTorchConvs;
 const loadQwen4Mtp = @import("mtp.zig").loadQwen4Mtp;
 const qsaNaxArm = @import("qsa/gather.zig").qsaNaxArm;
 const qsaScoreFusedArm = @import("../../sdk/blocks/attention/sparse_block/score.zig").qsaScoreFusedArm;
@@ -73,6 +76,9 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
         qsaScoreFusedArm();
         qsaNaxArm();
     }
+    if (config.hc_count != 0) try splitMergedInject(weights, config.hc_lowrank, config.hc_count, s);
+    try splitPackedExperts(weights, s);
+    try transposeTorchConvs(weights, s);
     const prefix = config.weight_prefix;
     var name_buf: [256]u8 = undefined;
 
@@ -257,7 +263,7 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
         if (config.embedded_ple_payload_bytes) |bytes| {
             if (table.embeddedPayloadBytes() != bytes) return error.EmbeddedNgramTableChanged;
         }
-        if (table.rows != st.hash.total_rows or table.dim * st.hash.n_heads != config.ple_embed_dim) {
+        if (!st.hash.fitsTableRows(table.rows) or table.dim * st.hash.n_heads != config.ple_embed_dim) {
             log.err("[qwen4] ngram_table.bin geometry {d}x{d} does not match the config ({d} rows, {d} heads x dim)\n", .{ table.rows, table.dim, st.hash.total_rows, st.hash.n_heads });
             return error.NgramTableMismatch;
         }

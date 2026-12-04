@@ -2185,7 +2185,9 @@ pub fn qwen4EmbeddedSpec(config: *const ModelConfig) !qwen4_exp.EmbeddedSpec {
     const hash = try qwen4_exp.NgramHash.init(config.vocab_size, config.ngram_size, config.heads_per_ngram, config.ngram_vocab_base, config.ngram_vocab_divisor, config.ngram_seed, 0, config.ngram_eos);
     if (config.ple_embed_dim == 0 or config.ple_embed_dim % hash.n_heads != 0) return error.InvalidQwen4PleGeometry;
     if (config.ple_layer_idx < 0) return error.InvalidQwen4PleLayer;
-    return .{ .rows = hash.total_rows, .dim = config.ple_embed_dim / hash.n_heads, .shards = config.split_ngram_parts, .layer_index = @intCast(config.ple_layer_idx) };
+    var spec: qwen4_exp.EmbeddedSpec = .{ .rows = hash.total_rows, .dim = config.ple_embed_dim / hash.n_heads, .shards = config.split_ngram_parts, .layer_index = @intCast(config.ple_layer_idx), .n_heads = hash.n_heads };
+    for (hash.vocab[0..hash.n_heads], spec.head_rows[0..hash.n_heads]) |v, *r| r.* = @intCast(v);
+    return spec;
 }
 
 /// True when the layer loop installed the PLE on exactly the layer the config names. A negative
@@ -5277,7 +5279,8 @@ fn inferLoadedQwen4Norms(config: *const ModelConfig, weights: *const Weights, s:
                 sum += number;
             }
             const mean: f32 = @floatCast(sum / @as(f64, @floatFromInt(config.indexer_head_dim)));
-            const current: Qwen4NormConvention = if (mean >= -0.2 and mean <= 0.2) .delta else if (mean >= 0.8 and mean <= 1.2) .folded else return error.AmbiguousQwen4NormConvention;
+            // The conventions sit 1.0 apart; a trained norm drifts up to ~0.3 from its centre, the middle is refused.
+            const current: Qwen4NormConvention = if (@abs(mean) <= 0.4) .delta else if (@abs(mean - 1) <= 0.4) .folded else return error.AmbiguousQwen4NormConvention;
             if (inferred) |prior| {
                 if (prior != current) return error.AmbiguousQwen4NormConvention;
             } else inferred = current;
@@ -5484,6 +5487,9 @@ test "Qwen4 loaded indexer norms infer only unanimous finite full-attention anch
         .{ .value = 0.05, .dtype = .float32, .expected = .delta },
         .{ .value = 0.05, .dtype = .float16, .expected = .delta },
         .{ .value = 0.95, .dtype = .bfloat16, .expected = .folded },
+        // Qwen4-35B-A3B's trained indexer norms reach 1.30 folded (0.30 zero-centered).
+        .{ .value = 1.30, .dtype = .bfloat16, .expected = .folded },
+        .{ .value = 0.30, .dtype = .bfloat16, .expected = .delta },
     }) |case| {
         var weights = Weights.init(testing.allocator);
         defer weights.deinit();

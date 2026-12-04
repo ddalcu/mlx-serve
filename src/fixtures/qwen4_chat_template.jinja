@@ -196,9 +196,16 @@
             {%- set reasoning = '' -%}
         {%- endif -%}
         {%- set content = render_content(message.get('content')) | trim -%}
-        {{- '<|im_start|>assistant\n' -}}
+        {{- '<|im_start|>assistant\n<think>' -}}
+        {#- Keep prefilled tags outside the assistant loss mask. -#}
+        {%- if effort == 'off' and not reasoning -%}
+            {{- '</think>' -}}
+            {%- set think_completion = '' -%}
+        {%- else -%}
+            {%- set think_completion = reasoning + '</think>' -%}
+        {%- endif -%}
         {%- generation -%}
-        {{- '<think>' + reasoning + '</think>' + content -}}
+        {{- think_completion + content -}}
         {%- if message.get('tool_calls') -%}
             {{- render_tool_calls(message['tool_calls']) -}}
         {%- endif -%}
