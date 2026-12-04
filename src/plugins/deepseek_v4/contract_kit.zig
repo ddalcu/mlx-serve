@@ -225,3 +225,19 @@ test "deepseek kernel kit: a float64 sum and a simulated one" {
     try std.testing.expectEqual(@as(f64, 0x1p-30), (Sum{}).of(&t));
     try std.testing.expectEqual(@as(f64, 0), (Sum{ .acc = .f32 }).of(&t));
 }
+
+test "deepseek kernel kit: an input past Metal's 31 buffers is refused, never written past the case" {
+    const D = struct {
+        pub const Params = struct {};
+        pub fn geometry(_: Params, _: Shape) ?metal.Geometry {
+            return .{ .grid = .{ 1, 1, 1 }, .tg = .{ 1, 1, 1 } };
+        }
+        pub fn fill(c: anytype, _: Fill, _: std.Random) !void {
+            for (0..32) |_| _ = try c.add(.float32, &.{1});
+        }
+    };
+    const l = metal.Launch{ .name = "wide", .inputs = &.{}, .outputs = &.{}, .source = "", .tg_bytes = 0 };
+    var c = Case(D).init(std.testing.allocator, &l, .{});
+    defer c.deinit();
+    try std.testing.expectError(error.TooManyInputs, c.prepare(.{ .rows = 1, .n = 1, .k = 1 }, .random, 0));
+}

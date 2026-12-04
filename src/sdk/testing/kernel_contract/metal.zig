@@ -372,3 +372,39 @@ fn captureStdout(a: std.mem.Allocator, dst: *std.ArrayList(u8), comptime f: anyt
     const close = std.mem.lastIndexOf(u8, text, "\n```") orelse return error.CaptureFailed;
     try dst.appendSlice(a, text[open + 4 .. close]);
 }
+
+// ── tests ──
+
+test "kernel contract: a Geometry describes 31 outputs, as many buffers as Metal binds" {
+    var g = Geometry{ .grid = .{ 1, 1, 1 }, .tg = .{ 1, 1, 1 } };
+    for (0..31) |i| g.out(&.{ @intCast(i + 1), 2, 3, 4 }, .float32);
+    try std.testing.expectEqual(@as(usize, 31), g.n_outs);
+    for (g.outs[0..g.n_outs], 0..) |o, i| try std.testing.expectEqual([4]c_int{ @intCast(i + 1), 2, 3, 4 }, o.shape);
+}
+
+test "kernel contract rig: a launch of 10 outputs returns the bytes of each it reads, the unread 10th left out" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const l = Launch{
+        .name = "ten_outputs",
+        .inputs = &.{"x"},
+        .outputs = &.{ "o0", "o1", "o2", "o3", "o4", "o5", "o6", "o7", "o8", "o9" },
+        .source =
+        \\uint i = thread_position_in_grid.x;
+        \\o0[i] = x[i]; o1[i] = x[i] + 1; o2[i] = x[i] + 2; o3[i] = x[i] + 3; o4[i] = x[i] + 4;
+        \\o5[i] = x[i] + 5; o6[i] = x[i] + 6; o7[i] = x[i] + 7; o8[i] = x[i] + 8; o9[i] = x[i] + 9;
+        ,
+        .tg_bytes = 0,
+    };
+    var g = Geometry{ .grid = .{ 8, 1, 1 }, .tg = .{ 8, 1, 1 } };
+    for (0..l.outputs.len) |i| {
+        g.out(&.{8}, .float32);
+        if (i == l.outputs.len - 1) g.unread |= @as(@TypeOf(g.unread), 1) << @intCast(i);
+    }
+    var r = Rig.init(std.testing.allocator);
+    defer r.deinit();
+    const x = try r.input(.float32, &.{8}, &.{ 0, 1, 2, 3, 4, 5, 6, 7 });
+    try r.launch(&l, g, &.{x});
+    const got = std.mem.bytesAsSlice(f32, r.outputBytes());
+    try std.testing.expectEqual(@as(usize, 9 * 8), got.len);
+    for (got, 0..) |v, at| try std.testing.expectEqual(@as(f32, @floatFromInt(at % 8 + at / 8)), v);
+}
