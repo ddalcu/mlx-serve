@@ -1,45 +1,80 @@
-//! Allocator wrapper that backs large allocations (`>= LARGE_THRESHOLD`) with
-//! `std.heap.page_allocator` (`mmap`/`munmap`) while forwarding smaller ones
-//! to the underlying allocator.
+//! Scoped allocator for bulk transient owners (tokenizer JSON parse / tables,
+//! SSD-tier safetensors staging buffers) that backs allocations `>= LARGE_THRESHOLD`
+//! with `std.heap.page_allocator` (`mmap`/`munmap`) while forwarding smaller ones
+//! to `std.heap.c_allocator`.
 //!
-//! On macOS, `libmalloc` caches freed `Malloc Large` regions as dirty pages in
-//! `Malloc Large (empty)` (even across `malloc_zone_pressure_relief`), so bulk
-//! temporary buffers (tokenizer JSON DOMs, SSD-tier safetensors staging buffers,
-//! unloaded tokenizer hash maps) stay charged to `phys_footprint` until exit.
-//! Routing large allocations through `page_allocator` returns them to the OS
-//! immediately on `free`.
+//! On macOS, `libmalloc` keeps freed `Malloc Large` regions as dirty pages in
+//! `Malloc Large (empty)` (even across `malloc_zone_pressure_relief`). Routing
+//! only these known bulk owners through `page_allocator` returns their pages to
+//! the OS on `free` without putting hot per-step decode buffers behind `mmap`,
+//! and falls back to `fallback` in Debug/tests so leak checking stays intact.
 
 const std = @import("std");
 const builtin = @import("builtin");
 
 pub const LARGE_THRESHOLD: usize = 256 * 1024;
 
-pub const LargePageAllocator = struct {
+/// Returns a stateless macOS Release allocator that maps allocations `>= LARGE_THRESHOLD`
+/// directly via `std.heap.page_allocator` and smaller ones via `std.heap.c_allocator`.
+/// In Debug builds, unit tests, and non-macOS targets, returns `fallback` unchanged so
+/// `DebugAllocator` / `testing.allocator` observe every allocation.
+pub fn scoped(fallback: std.mem.Allocator) std.mem.Allocator {
+    if (comptime builtin.os.tag != .macos or builtin.mode == .debug or builtin.is_test) {
+        return fallback;
+    }
+    return .{
+        .ptr = undefined,
+        .vtable = &stateless_vtable,
+    };
+}
+
+fn isLarge(len: usize, alignment: std.mem.Alignment) bool {
+    return len >= LARGE_THRESHOLD and alignment.toByteUnits() <= std.heap.page_size_min;
+}
+
+const stateless_vtable: std.mem.Allocator.VTable = .{
+    .alloc = statelessAlloc,
+    .resize = statelessResize,
+    .remap = statelessRemap,
+    .free = statelessFree,
+};
+
+fn statelessAlloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+    if (isLarge(len, alignment)) return std.heap.page_allocator.rawAlloc(len, alignment, ret_addr);
+    return std.heap.c_allocator.rawAlloc(len, alignment, ret_addr);
+}
+
+fn statelessResize(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+    const was_large = isLarge(memory.len, alignment);
+    const now_large = isLarge(new_len, alignment);
+    if (was_large != now_large) return false;
+    if (was_large) return std.heap.page_allocator.rawResize(memory, alignment, new_len, ret_addr);
+    return std.heap.c_allocator.rawResize(memory, alignment, new_len, ret_addr);
+}
+
+fn statelessRemap(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+    const was_large = isLarge(memory.len, alignment);
+    const now_large = isLarge(new_len, alignment);
+    if (was_large != now_large) return null;
+    if (was_large) return std.heap.page_allocator.rawRemap(memory, alignment, new_len, ret_addr);
+    return std.heap.c_allocator.rawRemap(memory, alignment, new_len, ret_addr);
+}
+
+fn statelessFree(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+    if (isLarge(memory.len, alignment)) {
+        std.heap.page_allocator.rawFree(memory, alignment, ret_addr);
+    } else {
+        std.heap.c_allocator.rawFree(memory, alignment, ret_addr);
+    }
+}
+
+/// Parameterized instance for unit tests (always active, independent of OS/build mode).
+const TestRouter = struct {
     backing: std.mem.Allocator,
-    large: std.mem.Allocator = std.heap.page_allocator,
+    large: std.mem.Allocator,
 
-    pub fn init(backing: std.mem.Allocator) LargePageAllocator {
-        return .{ .backing = backing };
-    }
-
-    pub fn allocator(self: *LargePageAllocator) std.mem.Allocator {
-        if (comptime builtin.os.tag != .macos) return self.backing;
-        return .{
-            .ptr = self,
-            .vtable = &vtable,
-        };
-    }
-
-    /// Always-active allocator for unit tests (independent of OS).
-    fn testAllocator(self: *LargePageAllocator) std.mem.Allocator {
-        return .{
-            .ptr = self,
-            .vtable = &vtable,
-        };
-    }
-
-    fn isLarge(len: usize, alignment: std.mem.Alignment) bool {
-        return len >= LARGE_THRESHOLD and alignment.toByteUnits() <= std.heap.page_size_min;
+    fn allocator(self: *TestRouter) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
     }
 
     const vtable: std.mem.Allocator.VTable = .{
@@ -50,13 +85,13 @@ pub const LargePageAllocator = struct {
     };
 
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
-        const self: *LargePageAllocator = @ptrCast(@alignCast(ctx));
+        const self: *TestRouter = @ptrCast(@alignCast(ctx));
         if (isLarge(len, alignment)) return self.large.rawAlloc(len, alignment, ret_addr);
         return self.backing.rawAlloc(len, alignment, ret_addr);
     }
 
     fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
-        const self: *LargePageAllocator = @ptrCast(@alignCast(ctx));
+        const self: *TestRouter = @ptrCast(@alignCast(ctx));
         const was_large = isLarge(memory.len, alignment);
         const now_large = isLarge(new_len, alignment);
         if (was_large != now_large) return false;
@@ -65,7 +100,7 @@ pub const LargePageAllocator = struct {
     }
 
     fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
-        const self: *LargePageAllocator = @ptrCast(@alignCast(ctx));
+        const self: *TestRouter = @ptrCast(@alignCast(ctx));
         const was_large = isLarge(memory.len, alignment);
         const now_large = isLarge(new_len, alignment);
         if (was_large != now_large) return null;
@@ -74,7 +109,7 @@ pub const LargePageAllocator = struct {
     }
 
     fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
-        const self: *LargePageAllocator = @ptrCast(@alignCast(ctx));
+        const self: *TestRouter = @ptrCast(@alignCast(ctx));
         if (isLarge(memory.len, alignment)) {
             self.large.rawFree(memory, alignment, ret_addr);
         } else {
@@ -85,7 +120,11 @@ pub const LargePageAllocator = struct {
 
 const testing = std.testing;
 
-test "LargePageAllocator routes large allocations to page_allocator and small to backing" {
+test "LargePageAllocator: scoped preserves testing.allocator and router splits at LARGE_THRESHOLD" {
+    // In tests, scoped() returns the caller's allocator so leak checking stays active.
+    const passthrough = scoped(testing.allocator);
+    try testing.expectEqual(testing.allocator.vtable, passthrough.vtable);
+
     const Counting = struct {
         allocs: usize = 0,
         frees: usize = 0,
@@ -121,26 +160,23 @@ test "LargePageAllocator routes large allocations to page_allocator and small to
 
     var small_counter: Counting = .{ .inner = testing.allocator };
     var large_counter: Counting = .{ .inner = testing.allocator };
-    var lpa: LargePageAllocator = .{
+    var router: TestRouter = .{
         .backing = small_counter.asAllocator(),
         .large = large_counter.asAllocator(),
     };
-    const a = lpa.testAllocator();
+    const a = router.allocator();
 
-    // Small stays on backing.
     const sm = try a.alloc(u8, 1024);
     try testing.expectEqual(@as(usize, 1), small_counter.allocs);
     try testing.expectEqual(@as(usize, 0), large_counter.allocs);
     a.free(sm);
     try testing.expectEqual(@as(usize, 1), small_counter.frees);
 
-    // Large goes to page_allocator.
     const lg = try a.alloc(u8, LARGE_THRESHOLD);
     try testing.expectEqual(@as(usize, 1), large_counter.allocs);
     a.free(lg);
     try testing.expectEqual(@as(usize, 1), large_counter.frees);
 
-    // Growing across the threshold moves cleanly from backing to large; shrinking moves back.
     var list: std.ArrayList(u8) = .empty;
     defer list.deinit(a);
     try list.appendNTimes(a, 0xab, 4096);

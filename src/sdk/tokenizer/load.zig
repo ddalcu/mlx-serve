@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const log = @import("../util/log.zig");
+const large_page = @import("../util/large_page_allocator.zig");
 const mlx_gguf = @import("../quant/gguf/claim.zig");
 const io_util = @import("../util/io_util.zig");
 
@@ -29,7 +30,8 @@ pub fn tokenizerDir(io: std.Io, allocator: std.mem.Allocator, model_dir: []const
 
 /// Parse tokenizer.json and return a Tokenizer.
 pub fn loadTokenizer(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !Tokenizer {
-    const content = (try mlx_gguf.sidecar(io, allocator, model_dir, .tokenizer)) orelse blk: {
+    const file_alloc = large_page.scoped(allocator);
+    const content = (try mlx_gguf.sidecar(io, file_alloc, model_dir, .tokenizer)) orelse blk: {
         const dir = try tokenizerDir(io, allocator, model_dir);
         defer allocator.free(dir);
         const path = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{dir});
@@ -40,9 +42,9 @@ pub fn loadTokenizer(io: std.Io, allocator: std.mem.Allocator, model_dir: []cons
 
         var read_buf: [4096]u8 = undefined;
         var reader_state = file.reader(io, &read_buf);
-        break :blk try reader_state.interface.allocRemaining(allocator, .limited(256 * 1024 * 1024));
+        break :blk try reader_state.interface.allocRemaining(file_alloc, .limited(256 * 1024 * 1024));
     };
-    defer allocator.free(content);
+    defer file_alloc.free(content);
     return parseTokenizerContent(io, allocator, content);
 }
 
@@ -296,7 +298,8 @@ fn slabCopy(slab: []u8, pos: *usize, s: []const u8) []const u8 {
 /// from `loadTokenizer` so the slow-format loader (`loadTokenizerSlow`) can feed
 /// synthesized content. Strings are packed into one flat `Tokenizer.string_slab`
 /// so the parsed JSON DOM is freed before this function returns.
-pub fn parseTokenizerContent(io: std.Io, allocator: std.mem.Allocator, content: []const u8) !Tokenizer {
+pub fn parseTokenizerContent(io: std.Io, base_allocator: std.mem.Allocator, content: []const u8) !Tokenizer {
+    const allocator = large_page.scoped(base_allocator);
     var sw = io_util.Stopwatch.init(io);
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, content, .{});
     defer parsed.deinit();
