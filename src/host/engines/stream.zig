@@ -7,6 +7,7 @@ const std = @import("std");
 const abi = @import("../../abi/engine.zig");
 const logprob = @import("../../sdk/request/logprob.zig");
 const ConstraintSpan = @import("../../sdk/grammar/protocol.zig").ConstraintSpan;
+const crt = @import("../../sdk/util/crt.zig");
 
 pub const LogprobResult = logprob.LogprobResult;
 pub const TokenLogprob = logprob.TokenLogprob;
@@ -247,6 +248,25 @@ pub const Stream = struct {
         self.out_cond.broadcast(self.io);
         self.out_event.set(self.io);
     }
+
+    /// The engine's `finished`, up to `timeout_ms`: true once it came. A cancelled stream reads as done before the
+    /// engine stops, and its timings arrive only with `finished`.
+    pub fn awaitFinished(self: *Stream, timeout_ms: i64) bool {
+        const start: std.Io.Timestamp = .now(self.io, .boot);
+        while (true) {
+            self.out_mu.lockUncancelable(self.io);
+            if (self.finished or self.error_code != null) {
+                self.out_mu.unlock(self.io);
+                return true;
+            }
+            // Armed under the lock, as in `waitNextTimeout`.
+            self.out_event.reset();
+            self.out_mu.unlock(self.io);
+            const left = timeout_ms - @as(i64, @intCast(@divTrunc(start.untilNow(self.io, .boot).nanoseconds, std.time.ns_per_ms)));
+            if (left <= 0) return false;
+            self.out_event.waitTimeout(self.io, .{ .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake } }) catch return false;
+        }
+    }
 };
 
 /// The engine's thread: writes the event into the stream. `prefilled` and `tokens` before `finished`, which is last.
@@ -377,4 +397,28 @@ test "stream: a constraint span is visible with the token that carries it; the l
     try testing.expectEqualStrings("repetition_loop", s.finish_details.?);
     try testing.expectEqual(@as(usize, 1), s.loop_trim_start.?);
     try testing.expect(!s.was_pad_only);
+}
+
+test "stream: awaitFinished waits for a cancelled request's finished and its timings, and gives up at the bound" {
+    const s = try Stream.create(testing.allocator, testing.io);
+    defer s.release();
+    s.engineHolds();
+    s.cancel();
+    try testing.expectEqual(NextResult.done, s.waitNext());
+    const t = try std.Thread.spawn(.{}, struct {
+        fn run(st: *Stream) void {
+            crt.sleepMs(20);
+            const stats: abi.Stats = .{ .prefill_ns = 11, .decode_ns = 22 };
+            _ = send(st, .{ .kind = .finished, .reason = .cancelled, .stats = &stats });
+        }
+    }.run, .{s});
+    defer t.join();
+    try testing.expect(s.awaitFinished(5000));
+    try testing.expectEqual(@as(u64, 22), s.decode_ns);
+    try testing.expectEqual(@as(u64, 11), s.prefill_ns);
+
+    const c = try Stream.create(testing.allocator, testing.io);
+    defer c.release();
+    c.cancel();
+    try testing.expect(!c.awaitFinished(10));
 }
