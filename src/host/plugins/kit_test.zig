@@ -409,7 +409,7 @@ const OutsideToy = struct {
 test "kit shared state: a kit-built model dylib reads and writes the server's own cells (its quant tables, its int8 owners)" {
     const built = std.mem.span(env.get(.MLX_SERVE_KIT_PLUGINS) orelse return error.SkipZigTest);
     const outside = @import("../../sdk/quant/outside.zig");
-    const host_impl = @import("../plugin_host_impl.zig");
+    const host_impl = @import("../../sdk/host_process.zig");
     const FsPackDir = @import("../../sdk/util/pack_dir.zig").FsPackDir;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
