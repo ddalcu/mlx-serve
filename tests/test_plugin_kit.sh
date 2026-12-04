@@ -47,7 +47,8 @@ KIT="$SCRATCH/kit"
 (cd "$KIT/examples/_example" && "$ZIG" build --prefix "$SCRATCH/out/_example" --cache-dir "$SCRATCH/zig-cache") >"$SCRATCH/build.log" 2>&1
 DYLIB="$SCRATCH/out/_example/lib/lib_example.dylib"
 check "_example builds from the kit alone" "$([ -f "$DYLIB" ] && echo 1 || echo 0)"
-check "the dylib links no MLX of its own" "$(otool -L "$DYLIB" | grep -q mlx && echo 0 || echo 1)"
+LINKS="$(otool -L "$DYLIB")"
+check "the dylib links no MLX of its own" "$(grep -q mlx <<<"$LINKS" && echo 0 || echo 1)"
 
 echo "[2] plugin new | check | fixture | install"
 mlxs plugin new toy --kit "$KIT" --dir "$SCRATCH" >/dev/null 2>&1
@@ -179,7 +180,8 @@ echo "[7] the probe's own test process reaches the server's facilities through H
 (cd "$KIT/checks/outside_probe" && "$ZIG" build gpu-test -Doptimize="${OPTIMIZE:-ReleaseFast}" -Dmlx-lib="$ROOT/lib/mlx/lib" --cache-dir "$SCRATCH/zig-cache") >>"$SCRATCH/build.log" 2>&1
 GPU_RC=$?
 check "the probe's gpu-test passes: an event, an allocation and row_qmv through the process's Host" "$([ $GPU_RC = 0 ] && echo 1 || echo 0)"
-check "the binary exports dsv41_row_qmv, which a dylib built before HostGpu.row_qmv binds" "$(dyld_info -exports "$BIN" | awk '{print $2}' | grep -qx '_dsv41_row_qmv' && echo 1 || echo 0)"
+EXPORTS="$(dyld_info -exports "$BIN" | awk '{print $2}')"
+check "the binary exports dsv41_row_qmv, which a dylib built before HostGpu.row_qmv binds" "$(grep -qx '_dsv41_row_qmv' <<<"$EXPORTS" && echo 1 || echo 0)"
 
 echo
 echo "plugin kit: $PASS passed, $FAIL failed"
