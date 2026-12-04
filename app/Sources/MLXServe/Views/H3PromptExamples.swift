@@ -324,22 +324,22 @@ N/A
         switch format {
         case .ltx:
             guard words < 15 else { return nil }
-            return "LTX-Video performs best with detailed 4 to 8 sentence prompts. Consider starting from an example template."
+            return L10n.text("LTX-Video performs best with detailed 4 to 8 sentence prompts. Consider starting from an example template.")
         case .h3Base:
             if let first = baseSections.first, !prompt.contains(first) {
-                return "MiniMax-H3 was trained on labelled prompts. Start with “\(first)”, then “overall_soundscape:” and “non_diegetic_music:”. Consider starting from an example template."
+                return L10n.format("MiniMax-H3 was trained on labelled prompts. Start with “%@”, then “overall_soundscape:” and “non_diegetic_music:”. Consider starting from an example template.", first)
             }
             guard words < 25 else { return nil }
-            return "MiniMax-H3 was trained on detailed shot descriptions - style, action, camera movement and sound. Consider starting from an example template."
+            return L10n.text("MiniMax-H3 was trained on detailed shot descriptions - style, action, camera movement and sound. Consider starting from an example template.")
         case .h3Reference:
             if let first = referenceSections.first, !prompt.contains(first) {
-                return "MiniMax-H3 REF2VA was trained on six labelled sections starting with “\(first)”. “retention_analysis:” is what states each reference's role. Consider starting from an example template."
+                return L10n.format("MiniMax-H3 REF2VA was trained on six labelled sections starting with “%@”. “retention_analysis:” is what states each reference's role. Consider starting from an example template.", first)
             }
             if !prompt.contains("retention_analysis:") {
-                return "Add “retention_analysis:” - it is the only place the model is told what to do with each reference."
+                return L10n.text("Add “retention_analysis:” - it is the only place the model is told what to do with each reference.")
             }
             guard words < 25 else { return nil }
-            return "MiniMax-H3 REF2VA was trained on detailed shot descriptions. Consider starting from an example template."
+            return L10n.text("MiniMax-H3 REF2VA was trained on detailed shot descriptions. Consider starting from an example template.")
         }
     }
 
