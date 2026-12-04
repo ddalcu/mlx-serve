@@ -30,6 +30,12 @@ pub const Source = extern struct {
     /// engine's reads after the load no longer see it, and the caller holds no borrowed handle of it. True when the
     /// source held it. Null = every tensor kept for the source's life. Appended: called only where `size` reaches it.
     release: ?*const fn (ctx: ?*anyopaque, a: Array) callconv(.c) bool = null,
+    /// Swaps the source's own handle `a` (a tensor `get` handed out) for `with`, which it takes: a load that joined
+    /// `a` into a bigger buffer hands the source a view of that buffer with `a`'s shape and dtype, so `a`'s buffer is
+    /// freed now while `get` and the engine's reads after the load still see the tensor. True when the source held `a`
+    /// (it then owns `with`); false leaves `with` the caller's. Null = no swap. Appended: called only where `size`
+    /// reaches it.
+    replace: ?*const fn (ctx: ?*anyopaque, a: Array, with: Array) callconv(.c) bool = null,
 
     pub fn tensor(self: *const Source, name: []const u8) Array {
         return self.get(self.ctx, Str.of(name));
@@ -40,6 +46,13 @@ pub const Source = extern struct {
         if (self.size < @offsetOf(Source, "release") + @sizeOf(?*const anyopaque)) return false;
         const f = self.release orelse return false;
         return f(self.ctx, a);
+    }
+
+    /// `replace`; false (`with` still the caller's) on a source without it.
+    pub fn replaceTensor(self: *const Source, a: Array, with: Array) bool {
+        if (self.size < @offsetOf(Source, "replace") + @sizeOf(?*const anyopaque)) return false;
+        const f = self.replace orelse return false;
+        return f(self.ctx, a, with);
     }
 };
 
@@ -301,6 +314,30 @@ test "abi quant: a source's release is called only where its size reaches it" {
     // A source without it keeps every tensor.
     src = .{ .ctx = null, .get = &F.get };
     try testing.expect(!src.releaseTensor(.{ .ctx = &x }));
+    try testing.expectEqual(@as(u32, 1), F.calls);
+}
+
+test "abi quant: a source's replace is called only where its size reaches it" {
+    const F = struct {
+        var calls: u32 = 0;
+        fn get(_: ?*anyopaque, _: Str) callconv(.c) Array {
+            return .{};
+        }
+        fn replace(_: ?*anyopaque, a: Array, _: Array) callconv(.c) bool {
+            calls += 1;
+            return a.ctx != null;
+        }
+    };
+    var x: u8 = 0;
+    var y: u8 = 0;
+    var src: Source = .{ .ctx = null, .get = &F.get, .replace = &F.replace };
+    try testing.expect(src.replaceTensor(.{ .ctx = &x }, .{ .ctx = &y }));
+    // A host built before the field: its source ends before `replace`.
+    src.size = @offsetOf(Source, "replace");
+    try testing.expect(!src.replaceTensor(.{ .ctx = &x }, .{ .ctx = &y }));
+    // A source without it swaps nothing.
+    src = .{ .ctx = null, .get = &F.get };
+    try testing.expect(!src.replaceTensor(.{ .ctx = &x }, .{ .ctx = &y }));
     try testing.expectEqual(@as(u32, 1), F.calls);
 }
 

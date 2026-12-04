@@ -305,7 +305,7 @@ pub fn renderModelEntry(
         // The rope recipe the plugin advertises for this pack: a client renders it instead of deciding
         // which arch scales and by how much. Absent when the plugin offers none.
         const yarn_str = if (config.scalingRecipe()) |sc|
-            try std.fmt.allocPrint(allocator, ",\"yarn\":{{\"overrides\":{s},\"window\":{d}}}}}", .{ sc.overrides.slice(), sc.window })
+            try std.fmt.allocPrint(allocator, ",\"yarn\":{{\"overrides\":{s},\"window\":{d}}}", .{ sc.overrides.slice(), sc.window })
         else
             "";
         defer if (yarn_str.len > 0) allocator.free(yarn_str);
@@ -1022,6 +1022,36 @@ test "renderModelEntry: a Windows path id stays valid JSON" {
     const parsed = try std.json.parseFromSlice(std.json.Value, a, row, .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings(e.id, parsed.value.object.get("id").?.string);
+}
+
+test "renderModelEntry: a ready row advertising a YaRN recipe is one valid JSON object" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const plugin_abi = @import("../../abi/plugin.zig");
+    const plugin_config = @import("../../engines/mlx/plugin/config.zig");
+    const t: plugin_abi.ModelTable = .{ .name = .of("t"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = &.{}, .weights = undefined };
+    var b: plugin_config.Binding = .{ .table = &t, .bill_terms = .{ .flags = null, .prices_prompt = false } };
+    b.parsed.scaling = .{
+        .overrides = .of("{\"text_config\":{\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":4,\"original_max_position_embeddings\":262144},\"max_position_embeddings\":1048576}}"),
+        .window = 1_048_576,
+    };
+    var config = model_mod.ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 262144 };
+    config.plugin = &b;
+    try testing.expect(config.scalingRecipe() != null);
+    var chat_config = chat_mod.ChatConfig{ .chat_template = "template", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+    var entry = std.mem.zeroInit(LoadedModel, .{ .allocator = a, .id = "m", .path = "", .state = .ready, .config = &config, .chat_config = &chat_config, .refcount = std.atomic.Value(u32).init(0) });
+    for ([_]?[]const u8{ null, "alias" }) |id_override| {
+        const row = try renderModelEntry(a, io, &entry, id_override);
+        defer a.free(row);
+        // A doubled closing brace ends the row before `meta` does; the next `data` entry then fails to parse.
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, row, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings(id_override orelse "m", parsed.value.object.get("id").?.string);
+        const yarn = parsed.value.object.get("meta").?.object.get("yarn").?.object;
+        try testing.expectEqual(@as(i64, 1_048_576), yarn.get("window").?.integer);
+        const text_config = yarn.get("overrides").?.object.get("text_config").?.object;
+        try testing.expectEqual(@as(i64, 1_048_576), text_config.get("max_position_embeddings").?.integer);
+    }
 }
 
 test "appendLoraAliasRows: an alias row names the alias as its id, and only under the launch's model" {

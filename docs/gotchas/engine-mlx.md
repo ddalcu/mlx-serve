@@ -1793,3 +1793,11 @@ drafted request leaves restores to the plain stream`, `... a sampled round's fin
 `... a round that appends less than it commits fails`, `... a fused group round leaves each slot's layers and counters
 at its round's position`, `... a split group round leaves each slot's layers and counters at its round's position`,
 `plugin driver: a native round that reports a position other than its start plus its tokens fails`.
+
+### A one-launch kernel that spins on another threadgroup hung an M1
+Defect: the Qwen4 hc read fused its norm/down and up/mix launches into one grid; up/mix threadgroups spun on a device
+counter until every down partial landed. Roles came from an arrival ticket, so every producer had started before any
+waiter spun, and it passed on an M5 Ultra (bit-equal, two concurrent launches covered). On a 7-core M1 its multi-row
+test never returned: the process sat in `Event::wait` at 0% CPU. Cause: the forward-progress argument assumes running
+threadgroups always finish and device writes become visible to spinning reads; Metal guarantees neither. It was also
+flat on the Ultra. Fix: dropped; the two launches stay. Rule in `src/engines/mlx/AGENTS.md`.

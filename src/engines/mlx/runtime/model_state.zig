@@ -61,12 +61,11 @@ pub fn freeMlx(self: *LoadedModel) void {
     }
 }
 
-/// Free only the mlx-allocating state (weights/transformer/vision/
-/// drafter/prefix_cache), leaving CPU-only fields (config/tokenizer/
-/// chat_config) AND the discovery stub (id/path/bytes_on_disk) intact.
-/// Used by eviction so the registry keeps the entry around as
-/// `.unloaded` for later listing/reload, AND by `Scheduler.deinit` so
-/// mlx frees happen on the inference thread.
+/// Free MLX-allocating state (weights/transformer/vision/drafter/prefix_cache)
+/// plus tokenizer-dependent CPU state (tokenizer/token_bytes/tokenize_cache),
+/// leaving listing metadata (config/chat_config) and the discovery stub intact.
+/// Used by eviction so the registry keeps the entry around as `.unloaded` for
+/// later listing/reload, and by `Scheduler.deinit`.
 pub fn unloadResident(self: *LoadedModel) void {
     // A Thunderbolt pair's model unloads on both Macs; its next load plans again.
     if (distributed.serves(self.path)) distributed.release();
@@ -77,6 +76,7 @@ pub fn unloadResident(self: *LoadedModel) void {
     }
     self.gen_busy = false;
     freeMlx(self);
+    self.releaseTokenizerState();
     if (self.drafter_path.len > 0) {
         self.allocator.free(self.drafter_path);
         self.drafter_path = "";

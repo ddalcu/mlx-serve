@@ -18,6 +18,7 @@ const Slot = @import("../slot.zig").Slot;
 const batchedTickAction = @import("../spec/mtp_groups.zig").batchedTickAction;
 const Planner = @import("../spec/mtp_groups.zig").Planner;
 const plannerShape = @import("../spec/mtp_groups.zig").plannerShape;
+const tickPriceable = @import("../spec/mtp_groups.zig").tickPriceable;
 const plannerOutputClock = @import("../spec/wiring.zig").plannerOutputClock;
 
 pub fn runBatchedDecodeTick(sch: *Scheduler, active: []*Slot) !void {
@@ -63,6 +64,7 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
             const gen = &slot.legacy_gen.?;
             if (gen.has_pending_logits or gen.has_pending_token or slot.planner_plain_transition or slot.mtp_plain_tick) price_clean = false;
         }
+        price_clean = price_clean and tickPriceable(active);
     }
     defer if (observe_plain) {
         plain_trunk.?.cost_trace_active = false;

@@ -12,7 +12,7 @@ const formats = @import("../../sdk/quant/formats.zig");
 const native = @import("../../sdk/quant/native.zig");
 const gguf_format = @import("../../sdk/quant/gguf/format.zig");
 const QuantMode = @import("../../sdk/quant/params.zig").QuantMode;
-const fuseRowGroup = @import("../../sdk/blocks/linear/fused_rows.zig").fuseRowGroup;
+const fused_rows = @import("../../sdk/blocks/linear/fused_rows.zig");
 
 const gpa = std.heap.c_allocator;
 const Array = mlx.mlx_array;
@@ -59,6 +59,8 @@ pub const Reader = struct {
     qctx: quant_abi.LoadCtx,
     prefix: []const u8,
     s: mlx.mlx_stream,
+    /// The source tensor each projection leaf shares, for `join` to free at the join.
+    links: fused_rows.Links = .{},
 
     /// Opens the pack's quant format over `ctx.weights` (`block_json` = the `quantization` block, "{}" = dense) and
     /// probes the weight prefix among `prefixes` by `<prefix>.<probe>`. Close with `close`.
@@ -77,6 +79,7 @@ pub const Reader = struct {
     }
 
     pub fn close(r: *Reader) void {
+        r.links.deinit();
         r.fmt.close(&r.qctx);
     }
 
@@ -125,7 +128,13 @@ pub const Reader = struct {
     /// The projection `base` through the pack's quant format (`in_dim` pins its quant params), unowned.
     pub fn proj(r: *Reader, base: []const u8, in_dim: u32) !Linear {
         const w = try r.weight(base, in_dim);
-        return .{ .w = arr(w.w), .s = arr(w.scales), .b = arr(w.biases), .bits = w.bits, .group_size = w.group_size, .mode = r.modeOf(&w) };
+        return r.noted(base, .{ .w = arr(w.w), .s = arr(w.scales), .b = arr(w.biases), .bits = w.bits, .group_size = w.group_size, .mode = r.modeOf(&w) });
+    }
+
+    /// `l`, its leaves noted against the source tensors they share (`links`).
+    fn noted(r: *Reader, base: []const u8, l: Linear) Linear {
+        r.links.note(r.src, base, .{ l.w, l.s, l.b });
+        return l;
     }
 
     /// A GGUF weight's layout is its block type, read by the kernels off the sentinel; never an MLX mode. Its
@@ -168,15 +177,15 @@ pub fn arr(a: abi.Array) Array {
 }
 
 /// Joins quantized projections reading one input into one buffer (rows) when they share a packed geometry, rewriting
-/// each to a row view of it and freeing its own copy; empty when they do not.
-pub fn join(o: *Owned, parts: []const *Linear, s: mlx.mlx_stream) !Joined {
+/// each to a row view of it and freeing its own copy and the source's; empty when they do not.
+pub fn join(r: *Reader, o: *Owned, parts: []const *Linear) !Joined {
     var triples: [4][3]*Array = undefined;
     var originals: [4][3]Array = undefined;
     for (parts, 0..) |p, i| {
         triples[i] = .{ &p.w, &p.s, &p.b };
         originals[i] = .{ p.w, p.s, p.b };
     }
-    const fused = (try fuseRowGroup(triples[0..parts.len], s)) orelse return .{};
+    const fused = (try fused_rows.joinAndRelease(r.src, &r.links, triples[0..parts.len], r.s)) orelse return .{};
     for (originals[0..parts.len]) |orig| for (orig) |a| if (a.ctx != null) {
         _ = mlx.mlx_array_free(a);
     };

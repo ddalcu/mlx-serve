@@ -66,6 +66,8 @@ pub const ForwardCtx = struct {
     /// hybrid path (both fields) hands over the residual BEFORE the final
     /// norm: that is what the Nemotron-H head reads.
     capture_hidden_all: ?*mlx.mlx_array = null,
+    /// A batched prefill's rows for this prompt (`batched/prefill_rows.zig`): `forwardWith` reads them in place of forwarding.
+    prefilled: ?*@import("batched/prefill_rows.zig").Row = null,
     /// qwen4_exp: receives the PRE-mixer hyper-connection stream `[B, L,
     /// hc*hidden]` (all positions) — what the MTP head consumes.
     capture_stream_all: ?*mlx.mlx_array = null,

@@ -116,12 +116,9 @@ pub fn upVectorized(rows: c_int, hc: c_int, r: c_int, bits: u32, gs: c_int) bool
     return true;
 }
 
-/// Simdgroups per threadgroup of the vectorized up launch, two columns each. One row has the least work per column, so the
-/// widest threadgroup hides the weight loads best there; more rows already fill the time. The arithmetic order does not
-/// depend on this, so a row sums the same at every row count whichever width serves it.
-fn upvSgs(rows: c_int) c_int {
-    return if (rows == 1) 16 else 8;
-}
+/// Simdgroups per threadgroup of the vectorized up launch, two columns each, at every row count: a wider threadgroup is
+/// slower even at one row. The arithmetic order does not depend on it.
+pub const UPV_SGS: c_int = 8;
 
 /// The up launch's 16-byte weight loads need a 16-byte-aligned buffer. A lazy weight has no data pointer yet, so it is
 /// evaluated here: the launch must not depend on whether an earlier read already did, or one row would sum in
@@ -208,7 +205,7 @@ pub fn read(
         const up = try config(&.{ .{ rows * hidden, dt }, .{ rows * hc, dt } }, .{ 32 * COLS_TG, @divExact(hidden, COLS_TG), rows }, 32 * COLS_TG, &.{ .{ "HC", hc }, .{ "H", hidden }, .{ "R", R }, .{ "GS", gs }, .{ "BITS", @intCast(bits) }, .{ "INJ", inj }, .{ "COLS", COLS_TG } }, dt);
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(up);
         const upv: ?mlx.mlx_fast_metal_kernel_config = if (upVectorized(rows, hc, R, bits, gs))
-            try config(&.{ .{ rows * hidden, dt }, .{ rows * hc, dt } }, .{ 32 * upvSgs(rows) * @divExact(hidden, 2 * upvSgs(rows)), 1, 1 }, 32 * upvSgs(rows), &.{ .{ "HC", hc }, .{ "H", hidden }, .{ "R", R }, .{ "GS", gs }, .{ "BITS", @intCast(bits) }, .{ "INJ", inj }, .{ "ROWS", rows }, .{ "SGS", upvSgs(rows) } }, dt)
+            try config(&.{ .{ rows * hidden, dt }, .{ rows * hc, dt } }, .{ 32 * UPV_SGS * @divExact(hidden, 2 * UPV_SGS), 1, 1 }, 32 * UPV_SGS, &.{ .{ "HC", hc }, .{ "H", hidden }, .{ "R", R }, .{ "GS", gs }, .{ "BITS", @intCast(bits) }, .{ "INJ", inj }, .{ "ROWS", rows }, .{ "SGS", UPV_SGS } }, dt)
         else
             null;
         if (armed[armed_next]) |old| {
