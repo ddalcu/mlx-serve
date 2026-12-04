@@ -1,6 +1,7 @@
 //! Every `Shared` the server holds. An image that can load a plugin (the server's `main`, the test process that loads
 //! kit dylibs) calls `keep`, so it defines and exports every cell, which `-Dunits` objects and outside plugin dylibs bind
-//! to by name (`sdk/util/shared.zig`). A new `Shared` goes on this list and in `sdk/util/shared_cells.zig`.
+//! to by name (`sdk/util/shared.zig`). A new `Shared` goes on this list, and in `sdk/util/shared_cells.zig` with the
+//! file that declares it.
 
 const std = @import("std");
 
