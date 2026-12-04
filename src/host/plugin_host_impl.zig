@@ -48,6 +48,7 @@ pub const Builtin = struct {
             .gpu = &gpu_table,
             .ane = @import("plugin_ane.zig").table(),
             .quant_claimant = quantClaimant,
+            .model_scope = modelScope,
         } };
     }
 
@@ -81,6 +82,12 @@ pub fn processHost() *const abi.Host {
     }
     @import("host_table.zig").published.get().host = p.builtin.host();
     return p.builtin.host();
+}
+
+/// The engine's model scope where its accounts are on (`host_table.model_scope`); else nothing changes.
+fn modelScope(_: ?*anyopaque, enter: bool, prev: *u32) callconv(.c) void {
+    if (@import("host_table.zig").model_scope.get().f) |f| return f(enter, prev);
+    if (enter) prev.* = std.math.maxInt(u32);
 }
 
 /// The quant plugins the host loaded (`outside.register`, at startup): the one claiming `block_json`.

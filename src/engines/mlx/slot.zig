@@ -458,7 +458,7 @@ pub const Slot = struct {
         for (self.prompt_logprobs_buf.items) |*lp| self.allocator.free(lp.top_logprobs);
         self.prompt_logprobs_buf.deinit(self.allocator);
         self.out_buf.deinit(self.allocator);
-        @import("admission/ledger.zig").closeSlot(self.ledger);
+        @import("admission/ledger.zig").closeSlot(self.ledger, self.model.ledger_accounts[0]);
         self.allocator.destroy(self);
     }
 

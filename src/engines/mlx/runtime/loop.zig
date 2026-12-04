@@ -226,6 +226,7 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
         publishHotCacheResidency(sch);
         // finishSlot's clear ran before these slots were freed, and a decode-phase cancel never reached it.
         _ = mlx.mlx_clear_cache();
+        @import("../admission/ledger.zig").census("slot cleanup");
     }
     for (vision_batch[0..vision_n]) |req| runVisionEncode(sch, req);
     for (embed_batch[0..embed_n]) |req| runEmbedRequest(sch, req);

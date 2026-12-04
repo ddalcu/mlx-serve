@@ -22,6 +22,7 @@ const log = @import("../../../sdk/util/log.zig");
 const mlx_accounts = @import("../../../mlx/accounts.zig");
 const accounts = @import("accounts.zig");
 const recorder_mlx = @import("recorder_mlx.zig");
+const plugin_driver = @import("../plugin/driver.zig");
 const Slot = @import("../slot.zig").Slot;
 const KVCache = @import("../kv/cache.zig").KVCache;
 const SSMCacheEntry = @import("../ssm/entry.zig").SSMCacheEntry;
@@ -121,7 +122,7 @@ pub const Ledger = struct {
         const left = l.rec.stat(i).held();
         if (left == 0) return 0;
         _ = l.rec.close(right(), i, accounts.unscoped);
-        log.warn("[accounts] {s}: {d} KB left in a {s} account, moved to unscoped\n", .{ what, left >> 10, @tagName(l.table.?.kindOf(i)) });
+        log.warn("[accounts] {s}: {d} KB ({d} B) left in a {s} account, moved to unscoped\n", .{ what, left >> 10, left, @tagName(l.table.?.kindOf(i)) });
         return left;
     }
 };
@@ -129,12 +130,47 @@ pub const Ledger = struct {
 pub const Scope = struct {
     l: ?*Ledger = null,
     prev: u32 = 0,
+    /// A forward's scope also marks its model for `Host.model_scope`; the mark before it, restored at leave.
+    marked: bool = false,
+    mark_prev: u64 = 0,
 
     pub fn leave(s: Scope) void {
         const l = s.l orelse return;
         _ = l.rec.scopeSet(right(), s.prev);
+        if (s.marked) model_mark.get().* = s.mark_prev;
+    }
+
+    fn marking(s: Scope, model: u64) Scope {
+        if (s.l == null) return s;
+        var m = s;
+        m.marked = true;
+        m.mark_prev = model_mark.get().*;
+        model_mark.get().* = model;
+        return m;
     }
 };
+
+/// The model account of the forward the calling thread runs (handle bits; 0 = none), for `Host.model_scope`.
+pub const model_mark = @import("../../../sdk/util/shared.zig").SharedThreadLocal(u64, "admission_model_mark", 0);
+
+const no_prev: u32 = std.math.maxInt(u32);
+
+/// `Host.model_scope`: `enter` puts the calling thread in the account of the model whose forward runs (`model_mark`)
+/// and writes the account it left to `prev`; `enter` false with that `prev` goes back. Nothing marked, nothing changes.
+fn modelScopeIn(l: *Ledger, mark: Handle, enter: bool, prev: *u32) void {
+    if (enter) {
+        prev.* = no_prev;
+        if (!l.on()) return;
+        const i = l.index(mark) orelse return;
+        prev.* = l.rec.scopeSet(right(), i);
+    } else if (prev.* != no_prev and l.on()) {
+        _ = l.rec.scopeSet(right(), prev.*);
+    }
+}
+
+fn modelScopeC(enter: bool, prev: *u32) callconv(.c) void {
+    modelScopeIn(live(), @bitCast(model_mark.get().*), enter, prev);
+}
 
 /// The server's ledger, over MLX's recorder.
 pub const ledger_shared = @import("../../../sdk/util/shared.zig").Shared(Ledger, "admission_ledger", .{ .rec = recorder_mlx.recorder() });
@@ -148,6 +184,7 @@ pub fn enterProcess() void {
     const l = live();
     if (!l.on()) return;
     _ = l.scopeBase(accounts.process);
+    @import("../../../host/host_table.zig").model_scope.get().f = modelScopeC;
 }
 
 // ── slots ──
@@ -170,7 +207,7 @@ pub fn openSlot(slot: *Slot) void {
 pub fn workScope(slot: *const Slot) Scope {
     const l = live();
     if (!l.on()) return .{};
-    return l.scope(slot.ledger.work);
+    return l.scope(slot.ledger.work).marking(slot.model.ledger_accounts[0]);
 }
 
 /// The end of a prompt, every exit: its slot's arrays are evaluated in the work scope, so a state its last forward
@@ -203,12 +240,39 @@ pub fn sweepAll(slots: []const *Slot) void {
 
 /// A slot's end, after its arrays are freed: its accounts close. What the hot cache still holds of its buffers moves
 /// to unscoped, where it still counts.
-pub fn closeSlot(acc: SlotAccounts) void {
-    const l = live();
+pub fn closeSlot(acc: SlotAccounts, model: u64) void {
+    closeSlotIn(live(), acc, handleOf(model));
+}
+
+/// What survives the slot's keep account (a plugin's state parked for a later request to continue) is its model's.
+fn closeSlotIn(l: *Ledger, acc: SlotAccounts, model: Handle) void {
     if (!l.on() or acc.keep.isNone()) return;
     for (acc.loans) |h| unloan(l, h);
     _ = l.close(acc.work, .none);
-    _ = l.close(acc.keep, .none);
+    _ = l.close(acc.keep, model);
+}
+
+/// Each kind's bytes, after a request's cleanup, with the accounts on: what a census of the accounts reads.
+pub fn census(what: []const u8) void {
+    const l = live();
+    if (!l.on()) return;
+    const t = if (l.table) |*tt| tt else return;
+    var by_kind: [@typeInfo(accounts.Kind).@"enum".field_names.len]u64 = @splat(0);
+    var total: u64 = 0;
+    for (0..t.high) |i| {
+        const idx: u32 = @intCast(i);
+        if (!t.isOpen(idx)) continue;
+        const b = l.rec.stat(idx).held();
+        by_kind[@backingInt(t.kindOf(idx))] += b;
+        total += b;
+    }
+    var buf: [512]u8 = undefined;
+    var n: usize = 0;
+    inline for (@typeInfo(accounts.Kind).@"enum".field_names, 0..) |name, k| {
+        const part = std.fmt.bufPrint(buf[n..], " {s} {d}", .{ name, by_kind[k] }) catch "";
+        n += part.len;
+    }
+    log.info("[accounts] census ({s}): accounts {d} B, unscoped {d} B;{s}\n", .{ what, total, by_kind[@backingInt(accounts.Kind.unscoped)], buf[0..n] });
 }
 
 // ── hot-cache entries, the encoder cache and jobs ──
@@ -344,21 +408,21 @@ pub fn loadScope(m: *LoadedModel) Scope {
     if (l.index(handleOf(m.ledger_accounts[0])) == null) {
         m.ledger_accounts = .{ @bitCast(l.open(.model)), @bitCast(l.open(.step)) };
     }
-    return l.scope(handleOf(m.ledger_accounts[0]));
+    return l.scope(handleOf(m.ledger_accounts[0])).marking(m.ledger_accounts[0]);
 }
 
 /// A model's decode, verify, drafter and MTP steps allocate in its step account.
 pub fn stepScope(m: *const LoadedModel) Scope {
     const l = live();
     if (!l.on()) return .{};
-    return l.scope(handleOf(m.ledger_accounts[1]));
+    return l.scope(handleOf(m.ledger_accounts[1])).marking(m.ledger_accounts[0]);
 }
 
 /// `stepScope` of a group's model (one model a group); nothing for no slots.
 pub fn stepScopeOf(slots: []const *Slot) Scope {
     const l = live();
     if (!l.on() or slots.len == 0) return .{};
-    return l.scope(handleOf(slots[0].model.ledger_accounts[1]));
+    return l.scope(handleOf(slots[0].model.ledger_accounts[1])).marking(slots[0].model.ledger_accounts[0]);
 }
 
 pub const ModelAccounts = struct { model: Handle = .none, step: Handle = .none, group: Handle = .none };
@@ -508,6 +572,19 @@ fn collect(w: *Walk, slot: *Slot) void {
         };
         if (g.has_pending_logits) w.add(g.pending_logits);
         if (g.has_pending_token) w.add(g.pending_token);
+    }
+    // The plugin's own per-slot arrays, as it lists them (`CacheHooks.slot_arrays`); a plugin without the hook lists
+    // none, and they stay where they were allocated.
+    const xfm = slot.model.transformer orelse return;
+    const id = if (slot.ctx.plugin_slot != 0) slot.ctx.plugin_slot else if (slot.legacy_gen) |*g| g.ctx.plugin_slot else 0;
+    if (id == 0) return;
+    var arrays: [64]ops.Array = undefined;
+    var at: u32 = 0;
+    while (true) {
+        const n = plugin_driver.auxSlotArrays(xfm, id, at, &arrays);
+        for (arrays[0..n]) |a| w.add(a);
+        if (n < arrays.len) break;
+        at += n;
     }
 }
 
@@ -681,6 +758,43 @@ test "ledger: the store move puts a job's rows in the encoder cache's account, o
     try testing.expectEqual(@as(?u32, cache.index), f.ownerOf(rows));
 }
 
+test "ledger: a slot's close leaves what survives its keep account (a plugin's parked state) to its model" {
+    var f = accounts.Fake.init(testing.allocator);
+    defer f.deinit();
+    var l = fakeLedger(&f);
+    const model = l.open(.model);
+    const acc: SlotAccounts = .{ .keep = l.open(.keep), .work = l.open(.work) };
+    const ks = l.scope(acc.keep);
+    const parked = try f.alloc(30_000);
+    ks.leave();
+    closeSlotIn(&l, acc, model);
+    try testing.expectEqual(@as(?u32, model.index), f.ownerOf(parked));
+    try testing.expect(l.index(acc.keep) == null and l.index(acc.work) == null);
+}
+
+test "ledger: Host.model_scope puts a model-level build in the marked model's account, and goes back" {
+    var f = accounts.Fake.init(testing.allocator);
+    defer f.deinit();
+    var l = fakeLedger(&f);
+    const model = l.open(.model);
+    const work = l.open(.work);
+    const ws = l.scope(work);
+    var prev: u32 = 0;
+    modelScopeIn(&l, model, true, &prev);
+    const built = try f.alloc(20_000);
+    modelScopeIn(&l, model, false, &prev);
+    const step = try f.alloc(10_000);
+    ws.leave();
+    try testing.expectEqual(@as(?u32, model.index), f.ownerOf(built));
+    try testing.expectEqual(@as(?u32, work.index), f.ownerOf(step));
+    // Nothing marked: nothing changes, and the leave restores nothing.
+    modelScopeIn(&l, .none, true, &prev);
+    try testing.expectEqual(no_prev, prev);
+    try testing.expectEqual(accounts.unscoped, f.scope);
+    modelScopeIn(&l, .none, false, &prev);
+    try testing.expectEqual(accounts.unscoped, f.scope);
+}
+
 test "ledger: with the accounts lever off, the server's ledger opens, scopes and moves nothing" {
     if (mlx_accounts.on()) return error.SkipZigTest;
     var f = accounts.Fake.init(testing.allocator);
@@ -700,6 +814,10 @@ test "ledger: with the accounts lever off, the server's ledger opens, scopes and
     try testing.expect(cache.isNone());
     const job = beginJobIn(&l, .none);
     try testing.expect(job.l == null);
+    var prev: u32 = 0;
+    modelScopeIn(&l, .{ .index = 2, .gen = 1 }, true, &prev);
+    try testing.expectEqual(no_prev, prev);
+    try testing.expectEqual(accounts.unscoped, f.scope);
     std.debug.print("ledger: lever off: nothing opened, scoped or moved\n", .{});
 }
 

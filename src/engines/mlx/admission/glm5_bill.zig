@@ -116,7 +116,7 @@ pub fn streamedHotCacheCapped(config: *const model_mod.ModelConfig) bool {
     const b = config.plugin orelse return false;
     if (!b.parsed.caps.streamed_weights) return false;
     const hooks = b.table.cache;
-    return hooks.size < @sizeOf(abi.CacheHooks) or hooks.aux == null;
+    return hooks.size < abi.CacheHooks.negotiated_size or hooks.aux == null;
 }
 
 /// GLM-5's decode-phase bill at the same cell (`LoadCtx.stream_room_decode`): the prompt's KV and checkpoints, a

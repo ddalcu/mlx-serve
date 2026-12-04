@@ -136,7 +136,9 @@ const Head = extern struct { size: u32, version: u32 };
 /// its missing tail would be read as garbage).
 fn sized(comptime T: type, p: ?*const anyopaque) bool {
     const s = p orelse return true;
-    return @as(*const u32, @ptrCast(@alignCast(s))).* >= @sizeOf(T);
+    // A table whose optional tail grew takes an older build's size (`negotiated_size`); the host reads the tail by size.
+    const min: u32 = if (@hasDecl(T, "negotiated_size")) T.negotiated_size else @sizeOf(T);
+    return @as(*const u32, @ptrCast(@alignCast(s))).* >= min;
 }
 
 /// The host's checks on a manifest, before any other member is read: refuses by name a manifest, table or hook table
@@ -311,9 +313,12 @@ test "abi dylib: a model table with a hook table older than the host's is refuse
     var t: model_abi.ModelTable = .{ .name = .of("toy"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = &cache, .weights = &weights };
     const m: Manifest = .{ .name = .of("toy"), .kind = .model, .mlx = .of(pin), .table = &t, .fixture = noFixture, .fixture_free = noFree };
     try testing.expect(negotiate(&m, pin).isOk());
+    // A cache table built before `slot_arrays` loads; one shorter still is refused.
+    cache.size = model_abi.CacheHooks.negotiated_size;
+    try testing.expect(negotiate(&m, pin).isOk());
     cache.size -= 1;
     try testing.expectEqualStrings("a model hook table is older than this host's", negotiate(&m, pin).why.slice());
-    cache.size += 1;
+    cache.size = @sizeOf(model_abi.CacheHooks);
     // Bar: a table one version older loads (its shorter structs read by size); one newer is refused, so the plugin
     // never writes a grown `Parsed` or `Bill` past this host's.
     t.version = model_abi.version - 1;

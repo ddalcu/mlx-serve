@@ -2058,6 +2058,15 @@ pub fn resumePrompt(xfm: *const Transformer, ctx: *ForwardCtx, prompt: []const u
 }
 
 /// Bytes a served model's own conversation state holds now (`CacheHooks.state_bytes`); 0 without one.
+/// The model's per-slot arrays beside the engine's caches (`CacheHooks.slot_arrays`), from the `at`-th into `out`; 0
+/// from a model without the hook.
+pub fn auxSlotArrays(xfm: *const Transformer, slot: u32, at: u32, out: []Array) u32 {
+    const b = xfm.plugin orelse return 0;
+    const f = b.table.cache.slotArrays() orelse return 0;
+    const n = f(b.model, slot, at, @ptrCast(out.ptr), @intCast(out.len));
+    return @min(n, @as(u32, @intCast(out.len)));
+}
+
 pub fn stateBytes(xfm: *const Transformer) u64 {
     const b = xfm.plugin orelse return 0;
     const f = b.table.cache.state_bytes orelse return 0;
@@ -2074,7 +2083,7 @@ pub const AuxBinding = struct {
 pub fn auxBinding(xfm: *const Transformer) ?AuxBinding {
     const b = xfm.plugin orelse return null;
     const cache = b.table.cache;
-    if (cache.size < @sizeOf(abi.CacheHooks)) return null;
+    if (cache.size < abi.CacheHooks.negotiated_size) return null;
     const hooks = cache.aux orelse return null;
     if (hooks.size < abi.AuxHooks.min_size) return null;
     return .{ .model = b.model, .hooks = hooks };
@@ -2599,6 +2608,33 @@ const AuxFake = struct {
         return .{ .name = .of("aux_fixture"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = cache, .weights = &weights };
     }
 };
+
+test "a plugin whose cache table predates slot_arrays lists no per-slot arrays; one with it lists them, capped" {
+    const t = std.testing;
+    const S = struct {
+        fn list(_: *anyopaque, slot: u32, at: u32, out: [*]Array, cap: u32) callconv(.c) u32 {
+            if (slot != 7 or at != 0) return 0;
+            for (out[0..@min(cap, 3)], 0..) |*a, i| a.* = .{ .ctx = @ptrFromInt(0x100 + i) };
+            return 3;
+        }
+    };
+    var fake: AuxFake = .{};
+    var cache: abi.CacheHooks = .{ .slot_arrays = &S.list };
+    const table = AuxFake.table(&cache);
+    var bound: Bound = .{ .table = &table, .model = &fake };
+    var x: Transformer = undefined;
+    x.plugin = &bound;
+    var out: [2]Array = undefined;
+    try t.expectEqual(@as(u32, 2), auxSlotArrays(&x, 7, 0, &out));
+    try t.expectEqual(@as(?*anyopaque, @ptrFromInt(0x101)), out[1].ctx);
+    // A table built before the field: it loads (`dylib.negotiate`), its auxiliary hooks still bind, and it lists none.
+    cache.aux = &AuxFake.hooks;
+    cache.size = abi.CacheHooks.negotiated_size;
+    try t.expectEqual(@as(u32, 0), auxSlotArrays(&x, 7, 0, &out));
+    try t.expect(auxBinding(&x) != null);
+    x.plugin = null;
+    try t.expectEqual(@as(u32, 0), auxSlotArrays(&x, 7, 0, &out));
+}
 
 test "absent and short auxiliary tables refuse without calling hooks" {
     const t = std.testing;

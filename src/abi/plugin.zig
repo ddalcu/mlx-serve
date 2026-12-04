@@ -565,6 +565,18 @@ pub const ContextGrant = extern struct {
 /// The request the stream rooms are billed at (16K prompt + 1K reply): a bank calibration's evidence cell.
 pub const stream_room_cell: u64 = 16_384 + 1_024;
 
+test "abi plugin: a cache hook table from before slot_arrays reads it as null" {
+    const S = struct {
+        fn f(_: *anyopaque, _: u32, _: u32, _: [*]Array, _: u32) callconv(.c) u32 {
+            return 0;
+        }
+    };
+    var c: CacheHooks = .{ .slot_arrays = &S.f };
+    try testing.expect(c.slotArrays() != null);
+    c.size = CacheHooks.negotiated_size;
+    try testing.expect(c.slotArrays() == null);
+}
+
 test "abi plugin: LoadCtx's decode room and ceiling read past an older host's struct as its prompt room and 0" {
     const dir: PackDir = undefined;
     const parsed: Parsed = .{};
@@ -1045,6 +1057,21 @@ pub const CacheHooks = extern struct {
     resume_prompt: ?*const fn (m: *anyopaque, slot: u32, prompt: Span(u32), media_rows: Array) callconv(.c) u64 = null,
     /// Bytes that module-owned state holds now (the cache budget's resident figures).
     state_bytes: ?*const fn (m: *anyopaque) callconv(.c) u64 = null,
+    /// Allocation-free: the arrays the model keeps for `slot` beside the engine's caches (its own KV, state, drafter
+    /// state), from the `at`-th, at most `cap` into `out` (borrowed); returns how many it wrote (a list shorter than
+    /// `cap` ends it). With the host's accounts on, the engine moves their buffers into the slot's account after each
+    /// forward. Read it through `slotArrays`, which answers null for a table that predates it. Null = none: the arrays
+    /// stay counted where they were allocated.
+    slot_arrays: ?*const fn (m: *anyopaque, slot: u32, at: u32, out: [*]Array, cap: u32) callconv(.c) u32 = null,
+
+    /// The size a table built before `slot_arrays` has: the host loads it, and reads the field as null.
+    pub const negotiated_size = @offsetOf(CacheHooks, "slot_arrays");
+
+    /// `slot_arrays`, or null from a table that predates it.
+    pub fn slotArrays(h: *const CacheHooks) @FieldType(CacheHooks, "slot_arrays") {
+        if (h.size < @offsetOf(CacheHooks, "slot_arrays") + @sizeOf(usize)) return null;
+        return h.slot_arrays;
+    }
 };
 
 /// An MTP head's calls. `forward` takes the head's token rows (`ids` or `tokens`), the trunk's hidden rows in

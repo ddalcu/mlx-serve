@@ -877,6 +877,7 @@ A plugin's opaque per-slot state beside the KV cache, under the RAM prefix cache
 | `aux` | `?*const AuxHooks` | `null` |  |
 | `resume_prompt` | `?*const fn (m: *anyopaque, slot: u32, prompt: Span(u32), media_rows: Array) callconv(.c) u64` | `null` | Module-owned conversation state (`Caps.owns_decode_state`): called before slot `slot`'s prefill with the whole prompt and its media rows (empty = none); returns the prompt tokens the slot's state already holds, from which the engine prefills and which it reports as cached. 0 = none held: the plugin has reset that state for a cold prefill. |
 | `state_bytes` | `?*const fn (m: *anyopaque) callconv(.c) u64` | `null` | Bytes that module-owned state holds now (the cache budget's resident figures). |
+| `slot_arrays` | `?*const fn (m: *anyopaque, slot: u32, at: u32, out: [*]Array, cap: u32) callconv(.c) u32` | `null` | Allocation-free: the arrays the model keeps for `slot` beside the engine's caches (its own KV, state, drafter state), from the `at`-th, at most `cap` into `out` (borrowed); returns how many it wrote (a list shorter than `cap` ends it). With the host's accounts on, the engine moves their buffers into the slot's account after each forward. Read it through `slotArrays`, which answers null for a table that predates it. Null = none: the arrays stay counted where they were allocated. |
 
 ### `HeadHooks` (extern struct)
 
@@ -1550,6 +1551,11 @@ One custom kernel as mlx-c's `mlx_fast_{metal,cuda}_kernel_new` takes it. The ca
 | `gpu` | `*const HostGpu` |  |  |
 | `ane` | `?*const HostAne` | `null` | The Neural Engine; read it through `aneOf`, which also answers null for a host older than this field. |
 | `quant_claimant` | `?*const fn (ctx: ?*anyopaque, block_json: Str, config_json: Str) callconv(.c) ?*const quant.QuantTable` | `null` | The outside quant table the host loaded that claims a pack's quantization block `block_json` of `config_json`: the highest claim; null when none claims or two tie (the host logs a tie by name). A model plugin's own dylib holds no quant table, so its loads ask here (`outside.Format.open`). Read it through `quantClaimantOf`, which also answers null for a host older than this field. Any thread. |
+| `model_scope` | `?*const fn (ctx: ?*anyopaque, enter: bool, prev: *u32) callconv(.c) void` | `null` | Allocates in the model's own memory account: `enter` makes what the calling thread allocates from here on the account of the model whose forward runs, and writes the account it left to `prev`; `enter` false with that `prev` goes back. For a model-level build inside a forward (a cache the model keeps for every request); outside a forward, or with the host's accounts off, it changes nothing. Read it through `modelScopeOf`, which answers null for a host older than this field. GPU thread. |
+
+### `modelScopeOf(h: *const Host) @FieldType(Host, "model_scope")`
+
+`h.model_scope`, or null where the host has none or predates it (its `size` ends before the field).
 
 ### `quantClaimantOf(h: *const Host) ?*const fn (ctx: ?*anyopaque, block_json: Str, config_json: Str) callconv(.c) ?*const quant.QuantTable`
 

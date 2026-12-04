@@ -95,7 +95,20 @@ pub const Host = extern struct {
     /// holds no quant table, so its loads ask here (`outside.Format.open`). Read it through `quantClaimantOf`, which
     /// also answers null for a host older than this field. Any thread.
     quant_claimant: ?*const fn (ctx: ?*anyopaque, block_json: Str, config_json: Str) callconv(.c) ?*const quant.QuantTable = null,
+
+    /// Allocates in the model's own memory account: `enter` makes what the calling thread allocates from here on the
+    /// account of the model whose forward runs, and writes the account it left to `prev`; `enter` false with that
+    /// `prev` goes back. For a model-level build inside a forward (a cache the model keeps for every request); outside
+    /// a forward, or with the host's accounts off, it changes nothing. Read it through `modelScopeOf`, which answers
+    /// null for a host older than this field. GPU thread.
+    model_scope: ?*const fn (ctx: ?*anyopaque, enter: bool, prev: *u32) callconv(.c) void = null,
 };
+
+/// `h.model_scope`, or null where the host has none or predates it (its `size` ends before the field).
+pub fn modelScopeOf(h: *const Host) @FieldType(Host, "model_scope") {
+    if (h.size < @offsetOf(Host, "model_scope") + @sizeOf(@FieldType(Host, "model_scope"))) return null;
+    return h.model_scope;
+}
 
 /// `h.quant_claimant`, or null where the host has none or predates it (its `size` ends before the field).
 pub fn quantClaimantOf(h: *const Host) ?*const fn (ctx: ?*anyopaque, block_json: Str, config_json: Str) callconv(.c) ?*const quant.QuantTable {
@@ -327,6 +340,22 @@ test "abi host: quantClaimantOf answers null for a host that predates the field 
     try t.expect(quantClaimantOf(&h) == null);
 }
 
+test "abi host: modelScopeOf answers null for a host that predates the field or leaves it null" {
+    const t = std.testing;
+    const S = struct {
+        fn scope(_: ?*anyopaque, _: bool, _: *u32) callconv(.c) void {}
+    };
+    var h: Host = undefined;
+    h.size = @sizeOf(Host);
+    h.model_scope = &S.scope;
+    try t.expect(modelScopeOf(&h) == &S.scope);
+    h.size = @offsetOf(Host, "model_scope");
+    try t.expect(modelScopeOf(&h) == null);
+    h.size = @sizeOf(Host);
+    h.model_scope = null;
+    try t.expect(modelScopeOf(&h) == null);
+}
+
 test "abi host: the table layouts are pinned (size first, offsets fixed, growth only at the end)" {
     const t = std.testing;
     if (@sizeOf(usize) != 8) return error.SkipZigTest;
@@ -337,10 +366,10 @@ test "abi host: the table layouts are pinned (size first, offsets fixed, growth 
         .{ "latch_pending", 64 },    .{ "latch_check", 72 },     .{ "latch_drop_unless", 80 },
         .{ "gpu_context_lost", 88 }, .{ "kernel", 96 },          .{ "lever", 104 },
         .{ "counter", 112 },         .{ "memory_ceiling", 120 }, .{ "gpu", 128 },
-        .{ "ane", 136 },             .{ "quant_claimant", 144 },
+        .{ "ane", 136 },             .{ "quant_claimant", 144 }, .{ "model_scope", 152 },
     };
     inline for (host_fields) |f| try t.expectEqual(f[1], @offsetOf(Host, f[0]));
-    try t.expectEqual(@as(usize, 152), @sizeOf(Host));
+    try t.expectEqual(@as(usize, 160), @sizeOf(Host));
     try t.expectEqual(host_fields.len, @typeInfo(Host).@"struct".field_names.len);
 
     const gpu_fields = [_]struct { []const u8, usize }{
