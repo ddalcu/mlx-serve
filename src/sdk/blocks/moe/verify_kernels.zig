@@ -34,7 +34,7 @@ pub fn verifyExpertReuse(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, 
     const k = xs[2];
     const n = ws[1];
     if (count < 2 or count > 320 or ws[0] < 1 or @divTrunc(count, ws[0]) >= 4) return null;
-    if (k != 640 or n != 2560) return null;
+    if (!((k == 640 and n == 2560) or (k == 512 and n == 2048))) return null;
     if (ws[2] != @divExact(k, 8) or ss[0] != ws[0] or ss[1] != n or ss[2] != @divExact(k, 64)) return null;
     const kernel = blk: {
         if (verify_expert_reuse_kernel) |value| break :blk value;
@@ -295,7 +295,7 @@ pub fn verifyIndexedExpertInput(s: mlx.mlx_stream, x: mlx.mlx_array, lhs: mlx.ml
     if (x.ctx == null or lhs.ctx == null or mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(lhs) != .uint32) return null;
     const xs = mlx.getShape(x);
     const ix = mlx.getShape(lhs);
-    if (xs.len != 2 or xs[1] != 2560 or xs[0] < 2 or xs[0] > 32 or ix.len != 1 or ix[0] != xs[0] * 10) return null;
+    if (xs.len != 2 or xs[0] < 2 or xs[0] > 32 or ix.len != 1 or !((xs[1] == 2560 and ix[0] == xs[0] * 10) or (xs[1] == 2048 and ix[0] == xs[0] * 8))) return null;
     // Explicit LHS indices disable MLX's sorted matrix path; keep both arms below it.
     if (@divTrunc(ix[0], experts) >= 4) return null;
     var view = mlx.mlx_array_new();
