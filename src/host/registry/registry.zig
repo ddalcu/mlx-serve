@@ -38,7 +38,7 @@ const mlx_engine = @import("../engines/mlx.zig");
 pub const Generations = struct { load: std.atomic.Value(u64) = .init(0), last_unload: UnloadMark = .{} };
 /// Load bookkeeping one copy for every compile unit (`Shared`): the generation bumped every time a model becomes
 /// `.ready`, and the last unload.
-pub const generations_shared = @import("../../sdk/util/shared.zig").Shared(Generations, "registry_generations", .{});
+pub const generations_shared = @import("../../sdk/util/shared.zig").Shared(Generations, "registry_generations", .{}, @This());
 pub inline fn generations() *Generations {
     return generations_shared.get();
 }

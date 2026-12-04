@@ -30,7 +30,7 @@ const State = struct {
     files: [max_files]struct { fd: c_int, block: u64 } = @splat(.{ .fd = -1, .block = 0 }),
     n_files: usize = 0,
 };
-pub const shared_state = @import("../../../sdk/util/shared.zig").Shared(State, "dsv41_engram_direct", .{});
+pub const shared_state = @import("../../../sdk/util/shared.zig").Shared(State, "dsv41_engram_direct", .{}, @This());
 pub inline fn ps() *State {
     return shared_state.get();
 }

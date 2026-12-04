@@ -13,7 +13,7 @@ const routed_mod = @import("../weights/routed.zig");
 const max_tables = 16;
 const Tables = struct { items: [max_tables]*const abi.QuantTable = undefined, n: usize = 0 };
 /// Set once at startup by the host's plugin loader, before any load; read-only after.
-pub const tables = @import("../util/shared.zig").Shared(Tables, "outside_quant_tables", .{});
+pub const tables = @import("../util/shared.zig").Shared(Tables, "outside_quant_tables", .{}, @This());
 
 pub fn register(t: *const abi.QuantTable) void {
     const s = tables.get();

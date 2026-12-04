@@ -169,7 +169,7 @@ OWN="$(nm -gU "$PROBE" 2>/dev/null | awk '{print $3}' | grep -E "$CELL")"
 HAVE="$(dyld_info -exports "$BIN" | awk '{print $2}' | grep -E "$CELL" | sort -u)"
 MISSING="$(comm -23 <(echo "$WANT") <(echo "$HAVE"))"
 # Every server cell (src/sdk/util/shared_cells.zig), whatever its layout hash.
-UNEXPORTED="$(comm -23 <(sed -n '/names = /,/};/p' "$ROOT/src/sdk/util/shared_cells.zig" | grep -o '"[a-z0-9_]*"' | tr -d '"' | sort -u) \
+UNEXPORTED="$(comm -23 <(sed -n 's/^ *\.{ "\([a-z0-9_]*\)", .*/\1/p' "$ROOT/src/sdk/util/shared_cells.zig" | sort -u) \
     <(echo "$HAVE" | sed -E 's/^_mlx_serve_shared_(tls_)?//; s/_[0-9a-f]{8}$//' | sort -u))"
 check "the probe imports host cells ($(echo "$WANT" | grep -c .)) and defines none of its own" "$([ -n "$WANT" ] && [ -z "$OWN" ] && echo 1 || echo 0)"
 check "the binary exports every cell the probe imports${MISSING:+ (missing: $(echo $MISSING))}" "$([ -n "$WANT" ] && [ -z "$MISSING" ] && echo 1 || echo 0)"

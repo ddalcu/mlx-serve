@@ -325,7 +325,7 @@ const CliState = struct {
     /// `--mtp-head-kv-quant`.
     mtp_head_kv_quant: bool = false,
 };
-pub const cli_shared = @import("../../sdk/util/shared.zig").Shared(CliState, "transformer_cli", .{});
+pub const cli_shared = @import("../../sdk/util/shared.zig").Shared(CliState, "transformer_cli", .{}, @This());
 pub inline fn cli() *CliState {
     return cli_shared.get();
 }

@@ -1520,7 +1520,7 @@ const LaunchState = struct {
     module_count: usize = 0,
 };
 
-pub const launch_shared = @import("../util/shared.zig").Shared(LaunchState, "lora_launch", .{});
+pub const launch_shared = @import("../util/shared.zig").Shared(LaunchState, "lora_launch", .{}, @This());
 
 /// Startup (main.zig): store the parsed launch. The paths and the module slice are argv-backed and
 /// process-lifetime; nothing here is freed.
@@ -1591,7 +1591,7 @@ pub const AdapterMeta = struct { alias: []const u8, name: []const u8, scale: f32
 
 const PropsState = struct { model_dir: []const u8 = "", adapters: []const AdapterMeta = &.{} };
 
-pub const props_shared = @import("../util/shared.zig").Shared(PropsState, "lora_props", .{});
+pub const props_shared = @import("../util/shared.zig").Shared(PropsState, "lora_props", .{}, @This());
 
 /// Publish a load's adapter identity. The published slice and names are NOT freed (bounded by
 /// `MAX_LORAS` + 1 per load, process-lifetime): a `/props` read between an unload and the next

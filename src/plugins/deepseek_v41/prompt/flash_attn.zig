@@ -27,7 +27,7 @@ const State = struct {
     mode: Mode = .off,
     explicit: bool = false,
 };
-pub const shared_state = @import("../../../sdk/util/shared.zig").Shared(State, "dsv41_flash_attn", .{});
+pub const shared_state = @import("../../../sdk/util/shared.zig").Shared(State, "dsv41_flash_attn", .{}, @This());
 pub inline fn ps() *State {
     return shared_state.get();
 }
