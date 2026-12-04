@@ -160,7 +160,7 @@ pub const Flags = struct {
     mtp_greedy_tail: bool = false,
     max_mtp_ctx: u32 = 0,
     /// 0 = the full history.
-    mtp_history_window: usize = 0,
+    mtp_history_window: ?usize = null,
     /// Set by `--prefill-chunk`: the explicit width, which turns machine sizing off.
     prefill_chunk: ?usize = null,
     prefill_trace: bool = false,

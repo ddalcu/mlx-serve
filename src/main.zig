@@ -379,8 +379,8 @@ fn printUsage(io: std.Io) void {
         \\  --mtp-history-window <n>
         \\                      MTP prefill-history window: prompts forwarding
         \\                        more than 16384 tokens only build head history
-        \\                        for the last <n> (default: 0 = full history;
-        \\                        windowing costs acceptance on stock Qwen heads).
+        \\                        for the last <n> (default: 0 = full history, or
+        \\                        8192 past 128K on QSA models; pass 0 to force full).
         \\  --kv-quant <mode>   KV-cache quantization scheme:
         \\                        off (default), 4, 8     — affine group quant.
         \\                          Per-request override via the `kv_quant`

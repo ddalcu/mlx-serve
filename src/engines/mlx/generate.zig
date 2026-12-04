@@ -134,7 +134,7 @@ pub var mtp_greedy_tail_default: bool = false;
 /// stock Qwen3.6-27B head, window 8192 cost 14 acceptance points (68.2% ->
 /// 54.0%) and 4.2 decode tok/s for ZERO prefill benefit (184.7 vs 185.1
 /// tok/s); at 32K it was a wash. Qwen's stock head drafts from deep history.
-pub var mtp_history_window_override: usize = 0;
+pub var mtp_history_window_override: ?usize = null;
 
 /// `--max-mtp-ctx N`: MTP stays off past N context tokens (0 = unlimited). Read by the HTTP
 /// admission gate and by `nextMtp` per round (`mtp.mtpCtxWithinLimit`).
