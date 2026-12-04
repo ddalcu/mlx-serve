@@ -347,6 +347,7 @@ test "GLM bill: a reserving Ling's decode bills its reserved KV once, beside its
     defer saved.restore();
     http_server.launch().ssm_checkpoint_stride = 0;
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     var binding = reserveBinding(&table, .{ .decode_room = .billed, .reserves_request = true }, true);
     var cfg = try model_mod.parseConfigFromJson(t.allocator, @embedFile("../../../fixtures/model-configs/bailing_hybrid-ling-3.1-flash-exl3-2.60bpw.json"));
     const own = cfg.plugin;
@@ -378,6 +379,7 @@ test "GLM bill: a reserving model's MTP head rows are its own layer kind's" {
     http_server.launch().ssm_checkpoint_stride = 0;
     const wide = generate_mod.WIDE_PREFILL_CHUNK;
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     var binding = reserveBinding(&table, .{ .decode_room = .billed, .reserves_request = true }, false);
     var glm = glm5TestConfig();
     glm.plugin = &binding;
@@ -398,6 +400,7 @@ test "GLM bill: a reserving model's MTP head rows are its own layer kind's" {
 test "GLM bill: an MTP head's row is one trunk layer's KV row on GLM-5, Ling and a GQA model" {
     const t = std.testing;
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     var binding = reserveBinding(&table, .{ .decode_room = .billed, .reserves_request = true }, false);
     var glm = glm5TestConfig();
     glm.plugin = &binding;
@@ -429,6 +432,7 @@ test "GLM bill: a reserving request's decode bill holds two hot-cache terms besi
     http_server.launch().ssm_checkpoint_stride = 0;
     const wide = generate_mod.WIDE_PREFILL_CHUNK;
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     var binding = reserveBinding(&table, .{ .decode_room = .billed, .reserves_request = true }, false);
     var glm = glm5TestConfig();
     glm.plugin = &binding;
@@ -448,6 +452,7 @@ test "GLM bill: without reserves_request, or without a decode room, the decode b
     http_server.launch().ssm_checkpoint_stride = 0;
     const wide = generate_mod.WIDE_PREFILL_CHUNK;
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     var binding = reserveBinding(&table, .{ .decode_room = .billed }, false);
     var glm = glm5TestConfig();
     glm.plugin = &binding;
@@ -471,6 +476,7 @@ test "GLM bill: a bound plugin's bill is read once for its decode room, reservat
         }
     };
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &Count.bill;
     var binding: @import("../plugin/config.zig").Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true } } };
     binding.readBillTerms();

@@ -1,6 +1,7 @@
 //! Tiny random qwen4_exp packs: four layers (GDN at 0 and 2, QSA attention at 1 and 3), the n-gram PLE at layer 2
 //! with its `ngram_table.bin`, hyper-connections, a routed + shared MoE, bf16 or 4-bit projections, and the
-//! in-checkpoint MTP head. The QSA budget is 8 tokens, so a short prompt crosses it.
+//! in-checkpoint MTP head. The QSA budget is 8 tokens, so a short prompt crosses it. `Opts.dense` is dense Qwen4 as
+//! transformers saves it: no PLE or n-gram table, a dense MLP, `layer_types` in place of the interval.
 
 const std = @import("std");
 const sdk = @import("../../sdk/root.zig");
@@ -22,6 +23,7 @@ const dv = 32;
 const experts = 4;
 const inter = 32;
 const shared = 32;
+const dense_inter = 96;
 const hc = 4;
 const lowrank = 16;
 const ple_dim = 64;
@@ -43,6 +45,20 @@ pub const config_json = std.fmt.comptimePrint(
     \\ "rope_parameters":{{"rope_theta":10000.0,"rope_type":"default","partial_rotary_factor":0.25}},
     \\ "max_position_embeddings":4096,"bos_token_id":1,"eos_token_id":1}}}}
 , .{ vocab, hidden, layers, heads, kv_heads, head_dim, hc, lowrank, hk, hv, dk, dv, experts, inter, shared, ple_dim, idx_heads, idx_dim });
+
+/// Dense Qwen4: the same trunk with a dense MLP, no PLE keys, `indexed_attention` layer types.
+pub const dense_config_json = std.fmt.comptimePrint(
+    \\{{"model_type":"qwen4","language_model_only":true,"tie_word_embeddings":false,
+    \\ "text_config":{{"model_type":"qwen4_text","vocab_size":{d},"hidden_size":{d},"num_hidden_layers":{d},
+    \\ "layer_types":["linear_attention","indexed_attention","linear_attention","indexed_attention"],
+    \\ "num_attention_heads":{d},"num_key_value_heads":{d},"head_dim":{d},"intermediate_size":{d},
+    \\ "hc_count":{d},"hc_lowrank":{d},"linear_num_key_heads":{d},"linear_num_value_heads":{d},
+    \\ "linear_key_head_dim":{d},"linear_value_head_dim":{d},"linear_conv_kernel_dim":4,
+    \\ "indexer_n_heads":{d},"indexer_kv_heads":1,"indexer_head_dim":{d},"indexer_budget":8,"indexer_compress_ratio":4,
+    \\ "rms_norm_eps":1e-6,"hidden_act":"silu","output_gate_type":"sigmoid","partial_rotary_factor":0.25,
+    \\ "rope_parameters":{{"rope_theta":10000.0,"rope_type":"default","partial_rotary_factor":0.25}},
+    \\ "max_position_embeddings":4096,"bos_token_id":1,"eos_token_id":1}}}}
+, .{ vocab, hidden, layers, heads, kv_heads, head_dim, dense_inter, hc, lowrank, hk, hv, dk, dv, idx_heads, idx_dim });
 
 const quant_block = std.fmt.comptimePrint("\"quantization\":{{\"group_size\":{d},\"bits\":4,\"mode\":\"affine\"}}", .{group});
 
@@ -102,6 +118,12 @@ fn writeLayer(p: *Pack, comptime L: []const u8, li: usize, full: bool, with_ple:
         try p.t.fill(L ++ ".self_attn.indexer.q_layernorm.weight", .{li}, &.{idx_dim}, .BF16, 1.0);
         try p.t.fill(L ++ ".self_attn.indexer.k_layernorm.weight", .{li}, &.{idx_dim}, .BF16, 1.0);
     }
+    if (opts.dense) {
+        try p.proj(L ++ ".mlp.gate_proj", .{li}, &.{}, dense_inter, hidden, 0.1);
+        try p.proj(L ++ ".mlp.up_proj", .{li}, &.{}, dense_inter, hidden, 0.1);
+        try p.proj(L ++ ".mlp.down_proj", .{li}, &.{}, hidden, dense_inter, 0.1);
+        return;
+    }
     try p.t.rand(L ++ ".mlp.gate.weight", .{li}, &.{ experts, hidden }, .BF16, 0.1);
     try p.t.rand(L ++ ".mlp.shared_expert_gate.weight", .{li}, &.{ 1, hidden }, .BF16, 0.1);
     try p.proj(L ++ ".mlp.shared_expert.gate_proj", .{li}, &.{}, shared, hidden, 0.1);
@@ -136,6 +158,8 @@ pub const Opts = struct {
     expert_scale: ?f32 = null,
     /// Every expert's gate-projection scale (`mlp.switch_mlp.gate_proj.expert_scale`, applied before the SiLU).
     gate_expert_scale: ?f32 = null,
+    /// Dense Qwen4 (`dense_config_json`): a dense MLP on every layer and the head, no PLE, no n-gram table.
+    dense: bool = false,
 };
 
 /// The image placeholder of a `vision` pack.
@@ -151,7 +175,7 @@ pub fn filesWith(a: std.mem.Allocator, seed: u64, precision: Precision, opts: Op
         try p.t.values("language_model.lm_head.weight", .{}, &.{ vocab, hidden }, .BF16, &head);
     } else try p.proj("language_model.lm_head", .{}, &.{}, vocab, hidden, 0.1);
     try p.hcBlock("language_model.model.hyper_connection_mixer", .{}, false);
-    for (0..layers) |li| try writeLayer(&p, "language_model.model.layers.{d}", li, li % 2 == 1, li == 2, opts);
+    for (0..layers) |li| try writeLayer(&p, "language_model.model.layers.{d}", li, li % 2 == 1, li == 2 and !opts.dense, opts);
     const M = "language_model.mtp";
     try p.proj(M ++ ".fc_embedding", .{}, &.{}, hidden, hidden, 0.1);
     try p.proj(M ++ ".fc_hidden", .{}, &.{}, hidden, hidden, 0.1);
@@ -159,16 +183,16 @@ pub fn filesWith(a: std.mem.Allocator, seed: u64, precision: Precision, opts: Op
     try p.t.fill(M ++ ".pre_fc_norm_hidden.weight", .{}, &.{hc * hidden}, .BF16, 1.0);
     try p.hcBlock(M ++ ".hyper_connection_mixer", .{}, false);
     try writeLayer(&p, M ++ ".layers.{d}", 0, true, false, opts);
-    var cfg: []const u8 = config_json;
+    var cfg: []const u8 = if (opts.dense) dense_config_json else config_json;
     if (opts.vision) {
         const rope = try std.mem.replaceOwned(u8, a, cfg, "\"partial_rotary_factor\":0.25}", "\"partial_rotary_factor\":0.25,\"mrope_section\":[2,1,1],\"mrope_interleaved\":true}");
         cfg = try std.mem.concat(a, u8, &.{ "{\"image_token_id\":120,\"video_token_id\":123,\"vision_start_token_id\":121,\"vision_end_token_id\":122,\"vision_config\":{\"depth\":2,\"hidden_size\":32,\"num_heads\":2,\"intermediate_size\":64,\"patch_size\":16,\"out_hidden_size\":64},", rope[1..] });
     }
     if (p.q) cfg = try std.mem.concat(a, u8, &.{ cfg[0 .. cfg.len - 1], ",", quant_block, "}" });
-    const out = try a.alloc(sdk.fixture.File, 3);
+    const out = try a.alloc(sdk.fixture.File, if (opts.dense) 2 else 3);
     out[0] = .{ .name = "config.json", .bytes = cfg };
     out[1] = .{ .name = "model.safetensors", .bytes = try p.t.bytes() };
-    out[2] = .{ .name = "ngram_table.bin", .bytes = try ngramTable(a, seed) };
+    if (!opts.dense) out[2] = .{ .name = "ngram_table.bin", .bytes = try ngramTable(a, seed) };
     return out;
 }
 

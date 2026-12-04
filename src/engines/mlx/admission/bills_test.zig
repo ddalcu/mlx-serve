@@ -1717,6 +1717,7 @@ test "a plugin's state per token joins the session and admission bills" {
         }
     };
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     table.bill = &Own.bill;
     var binding: @import("../plugin/config.zig").Binding = .{ .table = &table };
     binding.readBillTerms();

@@ -658,13 +658,13 @@ pub const QwenVision = struct {
         // pixel_values feature order — a full-window Conv3d as a plain Linear.
         const conv_w = try must(weights, &buf, fmtKey(&kbuf, prefix, "patch_embed.proj.weight"));
         const cw_shape = mlx.getShape(conv_w);
-        std.debug.assert(cw_shape.len == 5);
-        const out_c = cw_shape[0];
-        const flat_in = cw_shape[1] * cw_shape[2] * cw_shape[3] * cw_shape[4];
         const layout = patchProjLayout(cw_shape, config.temporal_patch, config.patch) orelse {
             log.warn("QWEN VISION: unreadable patch_embed.proj.weight shape (tps={d}, ps={d})\n", .{ config.temporal_patch, config.patch });
             return error.MissingVisionWeights;
         };
+        const out_c = cw_shape[0];
+        var flat_in: c_int = 1;
+        for (cw_shape[1..]) |d| flat_in *= d;
         log.info("[vision] qwen patch_embed layout: {s}\n", .{@tagName(layout)});
         var patch_w = mlx.mlx_array_new();
         {
@@ -677,8 +677,8 @@ pub const QwenVision = struct {
                     try mlx.check(mlx.mlx_transpose_axes(&transposed, conv_w, &perm, 5, s));
                     try mlx.check(mlx.mlx_reshape(&patch_w, transposed, &flat_shape, 2, s));
                 },
-                // Already [out, C, kT, ps, ps] — flatten as-is.
-                .channels_first => try mlx.check(mlx.mlx_reshape(&patch_w, conv_w, &flat_shape, 2, s)),
+                // Already [out, C, kT, ps, ps] or its flattening.
+                .channels_first, .flat => try mlx.check(mlx.mlx_reshape(&patch_w, conv_w, &flat_shape, 2, s)),
             }
         }
         const patch_b = try must(weights, &buf, fmtKey(&kbuf, prefix, "patch_embed.proj.bias"));
@@ -1272,19 +1272,22 @@ fn fmtKey(buf: *[256]u8, prefix: []const u8, suffix: []const u8) []const u8 {
 /// `vision_tower.`; avlp12's Qwen3.8 "Alis" packs ship the same 333 tensors
 /// under `model.visual.` (pure rename, substructure identical), oMLX 0.7.1's
 /// GLM-5.3 oQ packs under `vision_model.`.
-pub const VISION_PREFIXES = [_][]const u8{ "vision_tower.", "model.visual.", "vision_model." };
+pub const VISION_PREFIXES = [_][]const u8{ "vision_tower.", "model.visual.", "vision_model.", "model.vision_tower." };
 
 /// Stored axis order of `patch_embed.proj.weight`. mlx_lm's Conv3d writes
 /// channels LAST (`[out, kT, ps, ps, Cin]`); a straight torch export keeps
 /// channels FIRST (`[out, Cin, kT, ps, ps]` — avlp12's Alis packs). Reading
 /// one as the other produces a running tower that describes every image as
-/// black-and-white stripes, so the layout is DERIVED from the shape.
-pub const PatchProjLayout = enum { channels_last, channels_first };
+/// black-and-white stripes, so the layout is DERIVED from the shape. mlx-lm's Qwen4 stores a Linear,
+/// `[out, Cin*kT*ps*ps]` in the channels-first order (`flat`).
+pub const PatchProjLayout = enum { channels_last, channels_first, flat };
 
 pub fn patchProjLayout(shape: []const c_int, temporal_patch: u32, patch: u32) ?PatchProjLayout {
-    if (shape.len != 5 or temporal_patch == 0 or patch == 0) return null;
+    if (temporal_patch == 0 or patch == 0) return null;
     const tps: c_int = @intCast(temporal_patch);
     const ps: c_int = @intCast(patch);
+    if (shape.len == 2) return if (shape[1] == 3 * tps * ps * ps) .flat else null;
+    if (shape.len != 5) return null;
     if (shape[1] == tps and shape[2] == ps and shape[3] == ps) return .channels_last;
     if (shape[2] == tps and shape[3] == ps and shape[4] == ps) return .channels_first;
     return null;
@@ -1392,6 +1395,13 @@ test "qwen vision tower prefix and patch_embed layout are PROBED, not hardcoded"
         try put(&w, allocator, "model.visual.patch_embed.proj.weight");
         try std.testing.expectEqualStrings("model.visual.", resolveVisionPrefix(&w).?);
     }
+    // mlx-lm's Qwen4 spelling (mlx-community's Qwen4-35B-A3B vision packs).
+    {
+        var w = Weights.init(allocator);
+        defer w.deinit();
+        try put(&w, allocator, "model.vision_tower.patch_embed.proj.weight");
+        try std.testing.expectEqualStrings("model.vision_tower.", resolveVisionPrefix(&w).?);
+    }
     // oMLX 0.7.1 spelling (Jundot's GLM-5.3-Flash oQ packs).
     {
         var w = Weights.init(allocator);
@@ -1412,6 +1422,9 @@ test "qwen vision tower prefix and patch_embed layout are PROBED, not hardcoded"
         try std.testing.expectEqual(PatchProjLayout.channels_last, patchProjLayout(&.{ 768, 2, 16, 16, 3 }, 2, 16).?);
         // avlp12/Qwen3.8-27B-Alis-MLX-4bit
         try std.testing.expectEqual(PatchProjLayout.channels_first, patchProjLayout(&.{ 1152, 3, 2, 16, 16 }, 2, 16).?);
+        // mlx-community/Qwen4-35B-A3B-3bit: a Linear over the channels-first window
+        try std.testing.expectEqual(PatchProjLayout.flat, patchProjLayout(&.{ 1152, 1536 }, 2, 16).?);
+        try std.testing.expect(patchProjLayout(&.{ 1152, 1535 }, 2, 16) == null);
         try std.testing.expect(patchProjLayout(&.{ 1152, 3, 2, 16 }, 2, 16) == null);
         try std.testing.expect(patchProjLayout(&.{ 1152, 5, 5, 5, 5 }, 2, 16) == null);
     }

@@ -1770,3 +1770,19 @@ back to `pending` (ahead of what was queued, in batch order, its index clamped s
 and the loop tries the rest (`prefillBatch`). Skipping it unbounded starves it under steady traffic (newcomers keep the
 live set busy), so after `HELD_DRAIN_AFTER_NS` (10 s) held, the rest go back with it and the live set drains.
 Guards: the three `prefillBatch` tests in `step.zig`, `tests/test_admission_held_batch.sh`.
+
+### A drafter's rejected rows stayed in the engine's cache
+Defect: a plugin drafter that verifies on the engine's cache (Hy4's DFly2) failed its second round
+(`Hy4fDflyHistoryLength`); plain ticks after a round read the rejected drafts as context, and a reply that ended there
+stored a shifted prefix entry. Cause: two rules for one fact. The drafter appended every verified row and expected the
+host to drop the rejected ones; the host had moved to "the plugin commits through the caches" (Inkling 2 appends only
+the kept rows) and only copied the round's position into `cache.step` and `moe_seq_offset`. `CacheOps` has no truncate,
+and nothing told the plugin which rule held. Fix: one owner, `settleNativeRound`, ends every greedy and sampled round:
+the position must be the start plus the tokens committed, no layer may hold fewer rows, the rows past it are dropped,
+and both counters follow. Group rounds (`step_group`, `verify_group` and `finish_group`) settle each slot through the
+same step. The rule is on `NativeDrafter`; `Forward.settles_round` says the host keeps it. Guards: `plugin native
+drafter: a drafter on the engine's cache verifies several rows and the rejected ones leave the cache`, `... the cache a
+drafted request leaves restores to the plain stream`, `... a sampled round's finish leaves the committed rows only`,
+`... a round that appends less than it commits fails`, `... a fused group round leaves each slot's layers and counters
+at its round's position`, `... a split group round leaves each slot's layers and counters at its round's position`,
+`plugin driver: a native round that reports a position other than its start plus its tokens fails`.
