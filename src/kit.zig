@@ -73,10 +73,52 @@ pub const bill = struct {
 };
 /// A model plugin's side of an outside quant plugin's pack: its stored projections, resident experts and the bank's fit.
 pub const outside_model = @import("sdk/quant/outside_model.zig");
+
+/// The rest of the SDK a model runner that left the tree still calls (CommunityServe's nvfp4_ds41, DeepSeek-V4.1's
+/// runner): the kernel texts and MLX's process state, the util, quant, weight, tokenizer, spec and vision modules the
+/// in-tree runner imports. Each is the server's own file, so a fix lands once; none reaches the engine or the host.
+pub const mlx_kernels = @import("mlx/kernels.zig");
+pub const mlx_state = @import("mlx/state.zig");
+pub const util = struct {
+    pub const shared = @import("sdk/util/shared.zig");
+    pub const io_util = @import("sdk/util/io_util.zig");
+    pub const crt = @import("sdk/util/crt.zig");
+    pub const err_name = @import("sdk/util/err_name.zig");
+};
+pub const quant = struct {
+    pub const params = @import("sdk/quant/params.zig");
+    /// The weight layouts (`Weight.layout`).
+    pub const layout = @import("sdk/quant/layout.zig");
+    pub const outside = @import("sdk/quant/outside.zig");
+    pub const gguf = struct {
+        pub const root = @import("sdk/quant/gguf/root.zig");
+        pub const kernels = @import("sdk/quant/gguf/kernels.zig");
+        pub const quants = @import("sdk/quant/gguf/quants.zig");
+        pub const claim = @import("sdk/quant/gguf/claim.zig");
+        pub const contract = @import("sdk/quant/gguf/contract.zig");
+        pub const deepseek41 = @import("sdk/quant/gguf/arch/deepseek41.zig");
+    };
+};
+pub const weights = struct {
+    pub const resident = @import("sdk/weights/resident.zig");
+    pub const load = @import("sdk/weights/load.zig");
+    pub const shard = @import("sdk/weights/shard.zig");
+};
+pub const tokenizer = @import("sdk/tokenizer/tokenizer.zig");
+pub const spec = struct {
+    pub const mtp_acceptance = @import("sdk/spec/mtp_acceptance.zig");
+    /// A drafter's round widths (`Calibration`, `chooseRows`, `Costs`): a native drafter that cuts its own block.
+    pub const rounds = @import("sdk/spec/rounds.zig");
+};
+pub const vision = struct {
+    pub const qwen_vision = @import("sdk/vision/qwen_vision.zig");
+};
 /// The kernel contract (`sdk/testing/kernel_contract/REGISTERING.md`): a plugin registers its own kernels' specs and runs
 /// the gates in its own test step.
 pub const testing = struct {
     pub const kernel_contract = @import("sdk/testing/kernel_contract/root.zig");
+    /// A pack's `config.json` through a plugin's own parse, for a test that runs a module on a pack from disk.
+    pub const pack_config = @import("sdk/testing/pack_config.zig");
 };
 
 /// Layer blocks the server's own plugins are built from, for a plugin that would rather call them than write the layer
@@ -163,6 +205,8 @@ pub const blocks = struct {
         pub const nax_attention = @import("sdk/blocks/attention/nax_attention.zig");
         pub const row_attn = @import("sdk/blocks/attention/row_attn.zig");
         pub const sdpa = @import("sdk/blocks/attention/sdpa.zig");
+        /// The attention kernels' contract helpers, for a plugin that registers its own attention kernels.
+        pub const contract = @import("sdk/blocks/attention/contract.zig");
     };
     pub const moe = struct {
         pub const decode = @import("sdk/blocks/moe/decode.zig");

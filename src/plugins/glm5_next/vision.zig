@@ -209,7 +209,10 @@ pub const GlmVision = struct {
         const layout = qwen_vision.patchProjLayout(cshape, config.qv_temporal_patch, config.qv_patch) orelse return error.InvalidVisionWeights;
         var patch_w = mlx.mlx_array_new();
         try flat.append(allocator, patch_w);
-        {
+        if (layout == .flat) {
+            try mlx.check(mlx.mlx_reshape(&patch_w, conv3d, cshape.ptr, 2, s));
+            flat.items[0] = patch_w;
+        } else {
             var t = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(t);
             const perm: []const c_int = if (layout == .channels_last) &.{ 0, 4, 1, 2, 3 } else &.{ 0, 1, 2, 3, 4 };

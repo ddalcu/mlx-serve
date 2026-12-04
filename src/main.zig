@@ -679,6 +679,8 @@ pub fn main(init: std.process.Init) !void {
     env.init();
     // Referenced, or the linker strips the unreferenced section.
     if (@import("builtin").os.tag == .macos) std.mem.doNotOptimizeAway(&info_plist);
+    // The server owns every `Shared`'s storage; `-Dunits` objects and outside plugins bind to it.
+    @import("shared_all.zig").keep();
     const allocator = init.gpa;
     const io = init.io;
 

@@ -58,7 +58,7 @@ fn nthPrimeAfter(start: u64, count: u32) u64 {
 }
 
 /// Config-driven bounds; `model.validateQwen4Config` refuses a checkpoint past them at load.
-pub const MAX_HEADS = 32;
+pub const MAX_HEADS = embedded_ple.max_heads;
 pub const MAX_NGRAM_SIZE = 8;
 
 /// Everything `Qwen4ExpTextNGramEmbedding.__init__` derives from the config.
@@ -107,6 +107,12 @@ pub const NgramHash = struct {
         }
         h.total_rows = (total + divisor - 1) / divisor * divisor;
         return h;
+    }
+
+    /// A table serves the hash when it holds every row the hash reaches; a split pack pads it to `total_rows`.
+    pub fn fitsTableRows(self: *const NgramHash, rows: u64) bool {
+        const reach: u64 = @intCast(self.offsets[self.n_heads - 1] + self.vocab[self.n_heads - 1]);
+        return rows >= reach and rows <= self.total_rows;
     }
 
     /// Row ids for `ids`, given the (ngram_size-1) tokens that precede them
@@ -661,6 +667,10 @@ pub const NgramTable = struct {
     }
 
     fn dequantRow(self: *const NgramTable, words: []const u8, scales: []const u8, biases: []const u8, out: []f32) void {
+        if (self.fmt == .bf16) {
+            for (out[0..self.dim], 0..) |*o, i| o.* = bf16ToF32(std.mem.readInt(u16, words[i * 2 ..][0..2], .little));
+            return;
+        }
         if (self.fmt == .nvfp4) return dequantNvfp4Row(words, scales, self.embedded.?.scale, out[0..self.dim]);
         if (self.fmt == .trellis) return trellisRow(words, self.bits, out[0..self.dim]);
         // The type and the row length were proven by a row at open.
@@ -1018,6 +1028,17 @@ test "ngram hash reproduces the reference multipliers, primes and offsets" {
     try testing.expectEqual(@as(u64, 320001536), h.total_rows);
 }
 
+test "ngram table rows fit from every row the hash reaches (a per-head pack) up to the padded total" {
+    const h = try NgramHash.init(248320, 3, 8, 20_000_000, 128, 1234, 0, 248044);
+    const reach: u64 = 300001275 + 20000171;
+    for ([_]struct { rows: u64, fits: bool }{
+        .{ .rows = reach, .fits = true },
+        .{ .rows = h.total_rows, .fits = true },
+        .{ .rows = reach - 1, .fits = false },
+        .{ .rows = h.total_rows + 1, .fits = false },
+    }) |c| try testing.expectEqual(c.fits, h.fitsTableRows(c.rows));
+}
+
 test "ngram row ids match the reference on an eos-split history" {
     // Reference (modeling_qwen4_exp.py, run in python): history
     // [eos, eos | 5, 7, eos, 9, 11]; shifts reset across the eos.
@@ -1207,6 +1228,28 @@ test "embedded PLE refuses an NVFP4 table whose group is not 16" {
     try std.testing.expectError(error.EmbeddedPleGeometry, embedded_ple.openEmbedded(path_buf[0..path_len], .{ .rows = 3, .dim = 32, .shards = 2 }));
 }
 
+test "embedded PLE reads Qwen's dense BF16 shards (weights only) row for row" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    try embedded_ple.writeBf16Fixture(&td);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try td.dir.realPath(io, &path_buf);
+    var table = try NgramTable.openEmbedded(path_buf[0..path_len], .{ .rows = 3, .dim = 4, .shards = 2 });
+    defer table.close();
+    try std.testing.expectEqual(embedded_ple.Format.bf16, table.fmt);
+    try std.testing.expectEqual(@as(u64, 24), table.embeddedPayloadBytes());
+    var out: [4]f32 = undefined;
+    for (0..3) |r| {
+        table.row(r, &out);
+        const v: f32 = @floatFromInt(r + 1);
+        try std.testing.expectEqualSlices(f32, &.{ v, -v, 0.5, 2 }, &out);
+    }
+    var gathered: [8]f32 = undefined;
+    table.gather(&.{ 2, 0 }, &gathered, 0);
+    try std.testing.expectEqualSlices(f32, &.{ 3, -3, 0.5, 2, 1, -1, 0.5, 2 }, &gathered);
+}
+
 test "embedded PLE reads the affine width off the shard geometry" {
     const io = std.Io.Threaded.global_single_threaded.io();
     const spec: EmbeddedSpec = .{ .rows = 2, .dim = 32, .shards = 1 };
@@ -1284,12 +1327,13 @@ test "embedded PLE rows and gathers match the merged table" {
 /// until the snapshot machinery carries it.
 pub const Qwen4State = struct {
     hash: NgramHash,
-    table: NgramTable,
+    /// Null without a PLE layer (dense Qwen4): only a PLE layer's forward reads it.
+    table: ?NgramTable,
     /// The table as one no-copy GPU buffer; null = the host gather serves every forward.
     gpu: ?ple_gpu.Table = null,
 
     pub fn deinit(self: *Qwen4State) void {
-        self.table.close();
+        if (self.table) |*t| t.close();
         if (self.gpu) |g| g.release();
         self.gpu = null;
     }

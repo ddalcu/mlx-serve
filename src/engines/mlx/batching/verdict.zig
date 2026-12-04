@@ -676,6 +676,7 @@ test "a streamed bank's slot is exclusive on GLM and Ling; unstreamed, or a plug
     // Bar: the bank's rooms are billed for one live request, so a second waits in `pending`.
     const abi = @import("../../../abi/plugin.zig");
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     var binding: @import("../plugin/config.zig").Binding = .{ .table = &table };
     var glm = @import("../admission/bills_test.zig").glm5TestConfig();
     glm.plugin = &binding;
@@ -713,6 +714,7 @@ test "a streamed bank's slot stays exclusive when its plugin also keeps per-slot
     // Bar: the streamed-bank rule is read before `slot_state`, which would otherwise interleave the slots.
     const abi = @import("../../../abi/plugin.zig");
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     var binding: @import("../plugin/config.zig").Binding = .{ .table = &table, .parsed = .{ .caps = .{ .streamed_weights = true, .slot_state = true } } };
     const xfm = try testing.allocator.create(transformer_mod.Transformer);
     defer testing.allocator.destroy(xfm);
