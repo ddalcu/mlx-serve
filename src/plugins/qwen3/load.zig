@@ -10,7 +10,7 @@ const bases = @import("../../sdk/bases/bases.zig");
 const formats = @import("../../sdk/quant/formats.zig");
 const native = @import("../../sdk/quant/native.zig");
 const hadamard = @import("../../sdk/quant/hadamard/format.zig");
-const fuseRowGroup = @import("../../sdk/blocks/linear/fused_rows.zig").fuseRowGroup;
+const fused_rows = @import("../../sdk/blocks/linear/fused_rows.zig");
 const daq = @import("../../sdk/blocks/attention/decode_attn_quant.zig");
 const log = @import("../../sdk/util/log.zig");
 
@@ -49,6 +49,8 @@ pub const Reader = struct {
     qctx: quant_abi.LoadCtx,
     prefix: []const u8,
     s: mlx.mlx_stream,
+    /// The source tensor each projection leaf shares, for `join` to free at the join.
+    links: fused_rows.Links = .{},
     /// Every rotated projection read so far has biases exactly -scales (`hadamard.NEG_SCALE`).
     neg_scale: bool = true,
 
@@ -71,6 +73,7 @@ pub const Reader = struct {
     }
 
     pub fn close(r: *Reader) void {
+        r.links.deinit();
         r.fmt.close(&r.qctx);
     }
 
@@ -110,7 +113,13 @@ pub const Reader = struct {
             return error.RowScaledFp8Unsupported;
         }
         if (w.side.ctx != null) r.neg_scale = r.neg_scale and w.flags & hadamard.NEG_SCALE != 0;
-        return .{ .w = ctxArr(w.w), .s = ctxArr(w.scales), .b = ctxArr(w.biases), .bits = w.bits, .group_size = w.group_size, .mode = native.modeOf(&w), .signs = ctxArr(w.side) };
+        return r.noted(base, .{ .w = ctxArr(w.w), .s = ctxArr(w.scales), .b = ctxArr(w.biases), .bits = w.bits, .group_size = w.group_size, .mode = native.modeOf(&w), .signs = ctxArr(w.side) });
+    }
+
+    /// `l`, its leaves noted against the source tensors they share (`links`).
+    fn noted(r: *Reader, base: []const u8, l: Linear) Linear {
+        r.links.note(r.src, base, .{ l.w, l.s, l.b });
+        return l;
     }
 
     /// A routed-expert bank `base` (`[experts, out, in]`) through the pack's quant format, unowned.
@@ -159,15 +168,15 @@ pub const Reader = struct {
 };
 
 /// Joins quantized projections reading one input into one buffer (rows) when they share a packed geometry, rewriting
-/// each to a row view of it and freeing its own copy; empty when they do not.
-pub fn join(o: *Owned, parts: []const *Linear, s: mlx.mlx_stream) !Joined {
+/// each to a row view of it and freeing its own copy and the source's; empty when they do not.
+pub fn join(r: *Reader, o: *Owned, parts: []const *Linear) !Joined {
     var triples: [4][3]*Array = undefined;
     var originals: [4][3]Array = undefined;
     for (parts, 0..) |p, i| {
         triples[i] = .{ &p.w, &p.s, &p.b };
         originals[i] = .{ p.w, p.s, p.b };
     }
-    const fused = (try fuseRowGroup(triples[0..parts.len], s)) orelse return .{};
+    const fused = (try fused_rows.joinAndRelease(r.src, &r.links, triples[0..parts.len], r.s)) orelse return .{};
     for (originals[0..parts.len]) |orig| for (orig) |a| if (a.ctx != null) {
         _ = mlx.mlx_array_free(a);
     };

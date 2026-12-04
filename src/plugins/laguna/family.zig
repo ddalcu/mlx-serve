@@ -159,7 +159,7 @@ pub fn loadFamily(comptime D: type, ctx: *const abi.LoadCtx) !*Loaded(D) {
             var gate = try r.proj(try r.name(&nb, "layers.{d}.mlp.gate_proj", .{i}), hidden);
             var up = try r.proj(try r.name(&nb, "layers.{d}.mlp.up_proj", .{i}), hidden);
             const down = try r.proj(try r.name(&nb, "layers.{d}.mlp.down_proj", .{i}), c.intermediate_size);
-            const gu = if (gate.s.ctx != null) try loader.join(o, &.{ &gate, &up }, s) else b.linear.Joined{};
+            const gu = if (gate.s.ctx != null) try loader.join(&r, o, &.{ &gate, &up }) else b.linear.Joined{};
             for ([_]Linear{ gate, up, down }) |l| try o.linear(l);
             L.mlp = try mlpOf(D, &r, o, i, .{ .dense = .{ .gate = gate, .up = up, .down = down, .gu = gu } });
             continue;
