@@ -579,7 +579,7 @@ const Dec = struct {
                 g.int("GATE", @intFromBool(c.gate));
             },
             .normgate => {
-                g = .{ .grid = .{ 32, @intCast(S), NV }, .tg = .{ 32, 1, 1 } };
+                g = .{ .grid = .{ 32, @intCast(S), NV }, .tg = .{ 32, if (S >= 17) 2 else 1, 1 } };
                 g.out(&.{ 1, S, VD }, d);
                 g.dtype("T", d);
                 inline for (.{ .{ "HV", NV }, .{ "DV", DV }, .{ "ZSTRIDE", VD }, .{ "ZOFF", 0 } }) |kv| g.int(kv[0], kv[1]);

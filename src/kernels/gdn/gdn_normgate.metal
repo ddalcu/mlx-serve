@@ -1,5 +1,5 @@
 uint lane = thread_position_in_threadgroup.x;
-uint row = threadgroup_position_in_grid.y;
+uint row = thread_position_in_grid.y;
 uint head = threadgroup_position_in_grid.z;
 uint base = (row * uint(HV) + head) * uint(DV) + lane * 4;
 float xs[4];
