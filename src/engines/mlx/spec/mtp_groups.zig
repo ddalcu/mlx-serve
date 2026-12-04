@@ -308,6 +308,16 @@ fn planProbe(
     return true;
 }
 
+/// The planner takes a request over once, starting it from the model's calibration.
+fn plannerOwn(xfm: *Transformer, gen: *Generator) void {
+    if (!gen.mtp_planner_owned) {
+        const seed = xfm.mtp_group_calibration.seed();
+        gen.mtp_planner_history = seed.history;
+        gen.mtp_planner_probes = seed.probes;
+    }
+    gen.mtp_planner_owned = true;
+}
+
 pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
     if (!Planner.enabled() or active.len == 0 or active.len > Planner.MAX_ROWS) return false;
     const xfm = active[0].model.transformer orelse return false;
@@ -348,7 +358,7 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
         for (active, rows[0..active.len]) |slot, row| {
             const gen = &slot.legacy_gen.?;
             if (gen.mtp != null) try gen.mtpDetachHead(slot.allocator, true);
-            if (row.cap > 0) gen.mtp_planner_owned = true;
+            if (row.cap > 0) plannerOwn(xfm, gen);
             slot.planner_plain_transition = true;
             slot.mtp_plain_tick = row.cap > 0;
         }
@@ -374,7 +384,7 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
         return true;
     }
     for (active, rows[0..active.len]) |slot, row| if (row.cap > 0) {
-        slot.legacy_gen.?.mtp_planner_owned = true;
+        plannerOwn(xfm, &slot.legacy_gen.?);
     };
     var prices = PlannerPrices.init(active);
     var decision = Planner.choose(rows[0..active.len], &prices);

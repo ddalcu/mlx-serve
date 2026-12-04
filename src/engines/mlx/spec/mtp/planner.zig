@@ -45,6 +45,7 @@ pub fn mtpPlannerObserve(self: *Generator, observed: u32, accepted: u32) void {
     self.mtp_hidden_stale = false;
     self.mtp_planner_recovery.observe(self.completion_tokens, self.mtp_planner_recovering);
     if (self.mtp_planner_probe and !self.mtp_planner_recovering) self.mtp_planner_probes +|= 1;
+    if (!self.warm) self.xfm.mtp_group_calibration.observe(observed, @min(observed, accepted), self.mtp_planner_probes);
 }
 
 pub fn mtpRoundPlan(self: *Generator) MtpRoundPlan {
