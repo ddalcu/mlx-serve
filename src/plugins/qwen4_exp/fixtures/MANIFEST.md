@@ -9,5 +9,8 @@
   its converted pack and `fixture.safetensors` under `~/claude-tmp/qwen4-tiny/`; run with `QWEN4_TEST_MODEL=<pack>`
   plus `QWEN4_FIXTURE`, `QWEN4_FIXTURE_BF16` (streams at cos 0.999) or `QWEN4_FIXTURE_VISION`;
   `-Dtest-filter="qwen4 fixture"`. YaRN: `tests/dump_qwen4_yarn_fixtures.py`.
+- Dense Qwen4 (env-gated, `proof_test.zig`): `tests/dump_qwen4_dense_fixture.py --out <dir>` writes a tiny transformers
+  `Qwen4ForCausalLM` as an mlx-vlm pack plus its logits; `QWEN4_DENSE_MODEL=<dir>/pack QWEN4_DENSE_FIXTURE=<dir>/fixture.safetensors`,
+  `-Dtest-filter="qwen4 dense fixture"` (cos 0.995 per row).
 - Real pack: `QWEN4_TEST_MODEL=<Flash Next pack>` arms the long-context, MTP and PLE tests; `tests/qwen4_engagement.sh
   <pack>` (boots a server) prints which tuned paths engaged.

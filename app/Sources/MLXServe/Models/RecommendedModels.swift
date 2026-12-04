@@ -438,6 +438,27 @@ extension RecommendedModelPick {
         activeParamsB: 3.0
     )
 
+    /// Qwen4-35B-A3B in our 8-bit pack (mlx-lm layout, no MTP head). 60 GB on disk, but the 20 GB n-gram
+    /// table is mmapped, so the RAM gate is mlx-serve's own measured pre-flight (41.2 GB): a 64 GB Mac.
+    /// `intelligence` is ESTIMATED (released 2026-12-03, no index entry): between the 3.6 35B-A3B it succeeds
+    /// and Qwen 3.8 27B. `speed` is ESTIMATED: 118-127 tok/s plain decode on the M5 Ultra, scaled by Inkling's
+    /// M5 Ultra to M4 Max ratio (~0.54) to ~66 tok/s.
+    static let qwen4_35bA3b8bit = RecommendedModelPick(
+        id: "qwen4-35b-a3b-8bit",
+        name: "Qwen4 35B-A3B",
+        tagline: "Qwen's newest, at 8-bit",
+        blurb: "Qwen's newest generation: a mixture-of-experts model that wakes only 3 billion of its 35 billion parameters per word, reads images and video, and holds about a million words of context. Strong at coding, tool use and reasoning. This is our 8-bit build, the closest to the original weights; part of the 60 GB download is a lookup table read from disk as it runs, so it fits a Mac with 64 GB of memory.",
+        repoId: "ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit",
+        sizeGB: 59.9,
+        family: .qwen,
+        intelligence: 58,
+        intelligenceIsEstimated: true,
+        speed: 33,
+        contextTokens: 1_048_576,
+        activeParamsB: 3.0,
+        ramOverrideGB: 41.2
+    )
+
     /// Qwen 3.8 Flash-Next (125B-A6B) in our iQ-MLX 4.7 bpw pack (the mixed
     /// 4/8-bit layout, experts quantized with an importance matrix):
     /// the qwen3_5 trunk inside hyper-connections, an n-gram embedding table
@@ -503,7 +524,7 @@ extension RecommendedModelPick {
     /// Discover search instead, and the 3.6 27B MTP pack stays out on the
     /// maintainer's call (the 3.8 is better for the same RAM).
     static let qwenCatalog: [RecommendedModelPick] = [
-        .mimo9b, .bonsai2_27b, .qwen38_27b, .qwen36_35bA3b,
+        .mimo9b, .bonsai2_27b, .qwen38_27b, .qwen36_35bA3b, .qwen4_35bA3b8bit,
     ]
 
     /// The largest models this app runs, ascending by on-disk size (the app's

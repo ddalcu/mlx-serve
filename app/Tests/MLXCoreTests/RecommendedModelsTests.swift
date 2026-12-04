@@ -115,20 +115,22 @@ final class RecommendedModelsTests: XCTestCase {
     }
 
     /// **The invariant that makes hand-tuning the speed scores safe.** Decode
-    /// on Apple Silicon is bandwidth-bound, so a model that wakes MORE
-    /// parameters per token can never be faster than one that wakes fewer. A
-    /// tie in active params is unconstrained — that's where quantization
-    /// (26B-A4B at 4-bit vs 8-bit) and expert-bank size legitimately differ.
-    /// A pick scored at its draft-head rate is a different quantity and is
-    /// swept separately below.
+    /// on Apple Silicon is bandwidth-bound, so a model that reads MORE weight
+    /// bytes per token (active params x bits) can never be faster than one that
+    /// reads fewer: an 8-bit 3B-active model reads more than a 4-bit 4B-active
+    /// one. A tie is unconstrained. A pick scored at its draft-head rate is a
+    /// different quantity and is swept separately below.
     func testABiggerModelIsNeverScoredFasterThanASmallerOne() {
-        let byActiveDescending = allRecommended.filter { !$0.speedIsWithMtp }
-            .sorted { $0.activeParamsB > $1.activeParamsB }
-        for (i, big) in byActiveDescending.enumerated() {
-            for small in byActiveDescending[(i + 1)...] where small.activeParamsB < big.activeParamsB {
+        func bytesPerToken(_ p: RecommendedModelPick) -> Double {
+            p.activeParamsB * (Double(p.quantLabel?.prefix { $0.isNumber } ?? "") ?? 16)
+        }
+        let byBytesDescending = allRecommended.filter { !$0.speedIsWithMtp }
+            .sorted { bytesPerToken($0) > bytesPerToken($1) }
+        for (i, big) in byBytesDescending.enumerated() {
+            for small in byBytesDescending[(i + 1)...] where bytesPerToken(small) < bytesPerToken(big) {
                 XCTAssertLessThanOrEqual(
                     big.speed, small.speed,
-                    "\(big.id) wakes \(big.activeParamsB)B and is scored FASTER (\(big.speed)) than \(small.id) at \(small.activeParamsB)B (\(small.speed))"
+                    "\(big.id) reads \(bytesPerToken(big)) and is scored FASTER (\(big.speed)) than \(small.id) at \(bytesPerToken(small)) (\(small.speed))"
                 )
             }
         }
@@ -183,7 +185,7 @@ final class RecommendedModelsTests: XCTestCase {
         let estimated = Set(allRecommended.filter(\.intelligenceIsEstimated).map(\.id))
         XCTAssertEqual(estimated, ["qwen38-27b", "bonsai2-27b", "qwen38-flash-next", "mimo-9b",
                                    "sushi-2bpw", "lfm3-1.7b", "lfm3-omni-2b", "deepseek-v41-flash",
-                                   "inkling-2-mini-8bit"])
+                                   "inkling-2-mini-8bit", "qwen4-35b-a3b-8bit"])
     }
 
     /// The bar fractions the pane draws stay inside the track, and context —
@@ -221,6 +223,19 @@ final class RecommendedModelsTests: XCTestCase {
         XCTAssertEqual(RecommendedModelPick.mimo9b.activeParamsB, 9.7) // dense
         XCTAssertEqual(RecommendedModelPick.gemma31B.activeParamsB, 31.0)      // dense
         XCTAssertEqual(RecommendedModelPick.inkling2Mini8bit.activeParamsB, 3.4) // 26.4B total
+    }
+
+    /// Our Qwen4 8-bit pack loads with 41.2 GB free (the n-gram table is mmapped, not resident):
+    /// a stock 64 GB Mac's GPU working set holds it, a stock 48 GB one's does not.
+    func testQwen4EightBitFitsA64GBMacNot48() {
+        let p = RecommendedModelPick.qwen4_35bA3b8bit
+        XCTAssertEqual(p.repoId, "ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit")
+        XCTAssertEqual(p.quantLabel, "8-bit")
+        XCTAssertEqual(p.contextTokens, 1_048_576)
+        XCTAssertEqual(p.activeParamsB, 3.0)
+        XCTAssertTrue(p.meetsSystemRequirements(memory: mac(64)))
+        XCTAssertFalse(p.meetsSystemRequirements(memory: mac(48)))
+        XCTAssertTrue(p.blurb.contains("64 GB"))
     }
 
     /// Our Inkling 2 Mini 8-bit pack, with its DFlash2 draft, fits a 32 GB Mac and not a 24 GB one.
@@ -407,6 +422,7 @@ final class RecommendedModelsTests: XCTestCase {
             "prism-ml/Ternary-Bonsai-2-27B-mlx-2bit",
             "ddalcu/Qwen3.8-27B-MLX-Serve-4bit",
             "ddalcu/Qwen3.6-35B-A3B-MLX-Serve-4bit",
+            "ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit",
         ])
         XCTAssertFalse(repoIds.contains("ddalcu/Qwen3.6-27B-4bit-MTP-MLX-Serve"))
     }

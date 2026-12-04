@@ -12,6 +12,9 @@ const distributed_mod = @import("../../engines/mlx/cluster/distributed.zig");
 const fused_rows = @import("../../sdk/blocks/linear/fused_rows.zig");
 const Trunk = @import("trunk.zig").Trunk;
 const loadHcWeights = @import("load.zig").loadHcWeights;
+const splitMergedInject = @import("load.zig").splitMergedInject;
+const splitPackedExperts = @import("load.zig").splitPackedExperts;
+const transposeTorchConvs = @import("load.zig").transposeTorchConvs;
 const loadQwen4Mtp = @import("mtp.zig").loadQwen4Mtp;
 const qsaNaxArm = @import("qsa/gather.zig").qsaNaxArm;
 const qsaScoreFusedArm = @import("../../sdk/blocks/attention/sparse_block/score.zig").qsaScoreFusedArm;
@@ -73,6 +76,9 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
         qsaScoreFusedArm();
         qsaNaxArm();
     }
+    if (config.hc_count != 0) try splitMergedInject(weights, config.hc_lowrank, config.hc_count, s);
+    try splitPackedExperts(weights, s);
+    try transposeTorchConvs(weights, s);
     const prefix = config.weight_prefix;
     var name_buf: [256]u8 = undefined;
 
@@ -247,28 +253,30 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
     errdefer a.destroy(st);
     st.* = .{
         .hash = try qwen4_mod.NgramHash.init(config.vocab_size, config.ngram_size, config.heads_per_ngram, config.ngram_vocab_base, config.ngram_vocab_divisor, config.ngram_seed, 0, config.ngram_eos),
-        .table = if (config.embedded_ple_payload_bytes != null)
+        .table = if (config.ple_layer_idx < 0) null else if (config.embedded_ple_payload_bytes != null)
             try qwen4_mod.NgramTable.openEmbedded(std.fs.path.dirname(config.ngram_table_path orelse return error.MissingNgramTable) orelse return error.MissingNgramTable, try model.qwen4EmbeddedSpec(config))
         else
             try qwen4_mod.NgramTable.open(config.ngram_table_path orelse return error.MissingNgramTable),
     };
     errdefer st.deinit();
-    if (config.embedded_ple_payload_bytes) |bytes| {
-        if (st.table.embeddedPayloadBytes() != bytes) return error.EmbeddedNgramTableChanged;
-    }
-    if (st.table.rows != st.hash.total_rows or st.table.dim * st.hash.n_heads != config.ple_embed_dim) {
-        log.err("[qwen4] ngram_table.bin geometry {d}x{d} does not match the config ({d} rows, {d} heads x dim)\n", .{ st.table.rows, st.table.dim, st.hash.total_rows, st.hash.n_heads });
-        return error.NgramTableMismatch;
-    }
-    if (st.table.fmt == .trellis) try trellisHeadBias(&st.table, weights, st.hash.n_heads);
-    var weights_bytes: usize = 0;
-    _ = mlx.mlx_get_active_memory(&weights_bytes);
-    // A pipeline rank without the PLE layer, or a tensor worker, never reads the table.
-    if (config.pleLocalLayer() != null and !(if (config.dist_shard) |sh| sh.rank != 0 else false)) {
-        st.gpu = ple_gpu.load(&st.table, ple_gpu.pleGpu().enabled, weights_bytes);
-        if (st.gpu == null) st.table.calibrateArm();
-        // The weights load just evicted the table from page cache; an embedded pack's GPU arm holds its own copy.
-        if (st.gpu == null or st.table.embedded == null) st.table.startWarm();
+    if (st.table) |*table| {
+        if (config.embedded_ple_payload_bytes) |bytes| {
+            if (table.embeddedPayloadBytes() != bytes) return error.EmbeddedNgramTableChanged;
+        }
+        if (!st.hash.fitsTableRows(table.rows) or table.dim * st.hash.n_heads != config.ple_embed_dim) {
+            log.err("[qwen4] ngram_table.bin geometry {d}x{d} does not match the config ({d} rows, {d} heads x dim)\n", .{ table.rows, table.dim, st.hash.total_rows, st.hash.n_heads });
+            return error.NgramTableMismatch;
+        }
+        if (table.fmt == .trellis) try trellisHeadBias(table, weights, st.hash.n_heads);
+        var weights_bytes: usize = 0;
+        _ = mlx.mlx_get_active_memory(&weights_bytes);
+        // A pipeline rank without the PLE layer, or a tensor worker, never reads the table.
+        if (config.pleLocalLayer() != null and !(if (config.dist_shard) |sh| sh.rank != 0 else false)) {
+            st.gpu = ple_gpu.load(table, ple_gpu.pleGpu().enabled, weights_bytes);
+            if (st.gpu == null) table.calibrateArm();
+            // The weights load just evicted the table from page cache; an embedded pack's GPU arm holds its own copy.
+            if (st.gpu == null or table.embedded == null) table.startWarm();
+        }
     }
     // A pipeline split's head would read the last layer's stream, which lives on the worker.
     var head = if (config.dist_span != null) null else try loadQwen4Mtp(a, config.*, weights, &name_buf, s);
@@ -280,7 +288,9 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
         };
         try o.load.eval();
     }
-    log.info("[qwen4] n-gram table {d} rows x {d} ({d}-bit, mmapped), PLE at layer {d}, QSA budget {d}/{d}\n", .{ st.table.rows, st.table.dim, st.table.bits, config.ple_layer_idx, config.indexer_budget, config.indexer_compress_ratio });
+    if (st.table) |t| {
+        log.info("[qwen4] n-gram table {d} rows x {d} ({d}-bit, mmapped), PLE at layer {d}, QSA budget {d}/{d}\n", .{ t.rows, t.dim, t.bits, config.ple_layer_idx, config.indexer_budget, config.indexer_compress_ratio });
+    } else log.info("[qwen4] no n-gram PLE, QSA budget {d}/{d}\n", .{ config.indexer_budget, config.indexer_compress_ratio });
 
     // Prism's ternary codec writes every affine bias as exactly -scale; only then do the 2-bit kernels serve.
     var ternary_2bit = false;

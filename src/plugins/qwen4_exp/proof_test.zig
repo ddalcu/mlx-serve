@@ -205,6 +205,129 @@ fn expectSteps(precision: fixture.Precision, own: bool, oracle: *Oracle) !void {
     try oracle.close();
 }
 
+// Bar: dense Qwen4 (no PLE table, a dense MLP) loads and serves every step bit-equal to the bare trunk, finite.
+test "qwen4_exp plugin: dense Qwen4 loads with no n-gram table and every step equals the bare trunk bit for bit" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_]fixture.Precision{ .bf16, .q4 }) |precision| {
+        const t = try Twin.open(try fixture.filesWith(arena.allocator(), 7, precision, .{ .dense = true }));
+        defer t.close();
+        try testing.expect(t.inner().qwen4.?.table == null and t.cfg.ple_layer_idx == -1);
+        for (t.inner().moe_layers) |*lw| try testing.expect(lw.mlp == .dense and lw.ple == null);
+        var lc = try Caches.init(t.cfg.num_hidden_layers);
+        defer lc.deinit(&t.xfm);
+        var pc = try Caches.init(t.cfg.num_hidden_layers);
+        defer pc.deinit(t.inner());
+        for (steps) |st| {
+            const pos = lc.pos;
+            const want = try t.legacy(&lc, st.mode, st.ids, null, null);
+            defer _ = mlx.mlx_array_free(want);
+            var out: abi.ForwardOut = .{};
+            const got = try t.plugin(&pc, pos, st.mode, st.ids, &out, false);
+            defer _ = mlx.mlx_array_free(got);
+            try ops.expectBitEqual(got, want);
+            try testing.expect(try relErr(got, want) == 0);
+        }
+    }
+}
+
+// Bar: a config that names no PLE layer beside shards that carry one is refused at load, never served PLE-less.
+test "qwen4_exp plugin: PLE weights in a pack whose config names no PLE layer are refused by name" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const fs = try fixture.files(arena.allocator(), 9, .bf16);
+    var stripped = fs[0..2].*;
+    stripped[0].bytes = try std.mem.replaceOwned(u8, arena.allocator(), fs[0].bytes, "\"ple_layer_ids\":[3],", "");
+    try testing.expect(stripped[0].bytes.len < fs[0].bytes.len);
+    try testing.expectError(error.Qwen4PleNotInstalled, Twin.open(&stripped));
+}
+
+/// Least cosine between `got` and `want` rows of `v` logits.
+fn minRowCos(got: Array, want: []const f32, v: usize) !f32 {
+    const g = try @import("../../sdk/testing/parity.zig").qwen4ReadF32(testing.allocator, got, mlx.gpuStream());
+    defer testing.allocator.free(g);
+    try testing.expectEqual(want.len, g.len);
+    var worst: f32 = 1;
+    var r: usize = 0;
+    while (r < want.len) : (r += v) {
+        var dot: f64 = 0;
+        var gg: f64 = 0;
+        var ww: f64 = 0;
+        for (g[r..][0..v], want[r..][0..v]) |x, y| {
+            dot += x * y;
+            gg += x * x;
+            ww += y * y;
+        }
+        worst = @min(worst, @as(f32, @floatCast(dot / @sqrt(gg * ww))));
+    }
+    return worst;
+}
+
+// Bar: an mlx-vlm dense Qwen4 pack (unmarked zero-centered norms, no PLE) served by the table tracks transformers'
+// logits at cos 0.995 per row (the family oracle's bar), f32 streams, over a full prefill and a decode past the QSA budget.
+test "qwen4 dense fixture: an mlx-vlm dense Qwen4 pack matches transformers (QWEN4_DENSE_MODEL, QWEN4_DENSE_FIXTURE)" {
+    const env = @import("../../env.zig");
+    const model_dir = env.span(.QWEN4_DENSE_MODEL) orelse return error.SkipZigTest;
+    const fixture_path = env.span(.QWEN4_DENSE_FIXTURE) orelse return error.SkipZigTest;
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var dir = try std.Io.Dir.cwd().openDir(io, model_dir, .{});
+    defer dir.close(io);
+    var files: [2]sdk.fixture.File = undefined;
+    for (&files, [_][]const u8{ "config.json", "model.safetensors" }) |*f, name| f.* = .{ .name = name, .bytes = try dir.readFileAlloc(io, name, arena.allocator(), .limited(1 << 30)) };
+    const t = try Twin.open(&files);
+    defer t.close();
+    try testing.expectEqual(model.Qwen4NormConvention.delta, t.cfg.qwen4_norm_convention.?);
+    t.inner().qwen4_stream_f32 = true;
+
+    var fx = try model.loadWeightsSingleFile(a, fixture_path);
+    defer fx.deinit();
+    const read = @import("../../sdk/testing/parity.zig").qwen4ReadF32;
+    const s = mlx.gpuStream();
+    const ids_arr = fx.get("input_ids") orelse return error.MissingFixtureTensor;
+    try mlx.check(mlx.mlx_array_eval(ids_arr));
+    const ids_i = mlx.mlx_array_data_int32(ids_arr) orelse return error.Unreadable;
+    const T: usize = mlx.mlx_array_size(ids_arr);
+    const ids = try arena.allocator().alloc(u32, T);
+    for (ids, ids_i[0..T]) |*d, x| d.* = @intCast(x);
+    const v: usize = t.cfg.vocab_size;
+    const full = try read(a, fx.get("logits_full") orelse return error.MissingFixtureTensor, s);
+    defer a.free(full);
+    const dec = try read(a, fx.get("logits_decode") orelse return error.MissingFixtureTensor, s);
+    defer a.free(dec);
+    const t_pre = T - dec.len / v;
+
+    var worst: f32 = 1;
+    {
+        var c = try Caches.init(t.cfg.num_hidden_layers);
+        defer c.deinit(t.inner());
+        var out: abi.ForwardOut = .{};
+        const got = try t.plugin(&c, 0, .prefill, ids, &out, false);
+        defer _ = mlx.mlx_array_free(got);
+        worst = @min(worst, try minRowCos(got, full, v));
+    }
+    {
+        var c = try Caches.init(t.cfg.num_hidden_layers);
+        defer c.deinit(t.inner());
+        var out: abi.ForwardOut = .{};
+        const pre = try t.plugin(&c, 0, .prefill, ids[0..t_pre], &out, false);
+        _ = mlx.mlx_array_free(pre);
+        for (t_pre..T) |k| {
+            var o: abi.ForwardOut = .{};
+            const got = try t.plugin(&c, @intCast(k), .decode, ids[k..][0..1], &o, false);
+            defer _ = mlx.mlx_array_free(got);
+            worst = @min(worst, try minRowCos(got, dec[(k - t_pre) * v ..][0..v], v));
+        }
+    }
+    std.debug.print("[qwen4 dense fixture] min row cos {d:.6} over {d} prefill + {d} decode rows\n", .{ worst, T, T - t_pre });
+    try testing.expect(worst > 0.995);
+}
+
 test "qwen4_exp plugin: bf16 pack, every step on the engine's slot caches equals the legacy forward bit for bit" {
     if (mlx.noGpuBackend()) return error.SkipZigTest;
     var oracle = try Oracle.open("proof-bf16");

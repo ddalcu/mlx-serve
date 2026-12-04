@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — Qwen4
+
+- **Qwen4 is here.** Qwen4-35B-A3B and the rest of the Qwen4 family run straight from Qwen's BF16 release, mlx-community's 3, 4 and 6-bit packs, oMLX's oQ packs with their MTP draft head, or our 8-bit pack, with image and video input, a 1M-token context, tool calls and Qwen4's reasoning efforts (xhigh, high, low, off). Its n-gram table is read from disk instead of loaded, so the 4-bit pack fits a 32 GB Mac and the app recommends the 8-bit pack on 64 GB (thanks @STRML).
+
+---
+
 ## v26.12.1 — LoRA Adapters, Ming-Image, HeartMuLa Songs, Multi-Mac Pipelines
 
 - **LoRA adapters for text models.** `--lora <adapter>[:scale]` loads a Hugging Face PEFT or mlx-lm adapter into Inkling 2, Qwen3.5/3.8 and Bonsai packs, applied at runtime so even a 2-bit pack keeps the adapter's effect, and repeatable `--lora-module <alias>=<adapter>` serves several adapters as their own model names beside one resident base (thanks @akol1, @h9q2cyxvgm-ui).

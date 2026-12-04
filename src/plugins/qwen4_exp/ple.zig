@@ -110,7 +110,7 @@ pub fn pleEmbedding(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array, en
     // A pipelined serial step on the GPU arm leaves its history settle to the next forward:
     // by now those ids are evaluated, so the read waits on nothing.
     if (ctx.ple_pending) |p| if (p.gpu) try self.flushDeferredPle(ctx);
-    const emb_dim: usize = st.table.dim * st.hash.n_heads;
+    const emb_dim: usize = st.table.?.dim * st.hash.n_heads;
     const n: usize = mlx.mlx_array_size(token_ids);
     const batch: c_int = @intCast(n / @as(usize, @intCast(seq_len)));
     const shape = [_]c_int{ batch, seq_len, @intCast(emb_dim) };
@@ -159,7 +159,7 @@ pub fn pleEmbeddingGpu(self: *Trunk, ctx: *ForwardCtx, tbl: ple_gpu.Table, token
     const st = self.qwen4.?;
     if (ctx.ple_defer and ctx.ple_pending != null) return error.PlePendingAlreadySet;
     const prev = plePrevOf(entry, st.hash.eos);
-    const flat = try ple_gpu.embed(self.s, tbl, &st.hash, &st.table, token_ids, prev[0 .. st.hash.ngram_size - 1]);
+    const flat = try ple_gpu.embed(self.s, tbl, &st.hash, &st.table.?, token_ids, prev[0 .. st.hash.ngram_size - 1]);
     defer _ = mlx.mlx_array_free(flat);
     var emb = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(emb);
@@ -381,13 +381,13 @@ pub fn pleFillFromIds(self: *Trunk, ctx: *ForwardCtx, ids_c: mlx.mlx_array, entr
         const prev = pleAdvanceSerial(st, entry, ids, capture);
         st.hash.rowIds(prev[0..ctx_len], ids, rows);
     }
-    const emb_dim: usize = st.table.dim * nh;
+    const emb_dim: usize = st.table.?.dim * nh;
     const host = try self.allocator.alloc(f32, n * emb_dim);
     defer self.allocator.free(host);
     var gclk: ProfClock = if (prof.profileFwdOn()) ProfClock.init() else undefined;
     // The pool's arm is a kv-length question; `ctx.moe_seq_offset` is the pre-chunk
     // position (`cache.step` is 0 forever on a GDN trunk).
-    st.table.gather(rows, host, @intCast(ctx.moe_seq_offset.*));
+    st.table.?.gather(rows, host, @intCast(ctx.moe_seq_offset.*));
     if (prof.profileFwdOn()) log.info("[qwen4-prof] ple gather S={d}: {d:.2} ms\n", .{ seq_len, @as(f64, @floatFromInt(gclk.lap())) / 1e6 });
     std.debug.assert(pk.len == host.len);
     for (host, pk) |v, *o| o.* = qwen4_mod.bf16Rne(v);
@@ -1192,7 +1192,7 @@ test "qwen4 PLE gpu arm: without --ple-gpu the load wraps no table buffer and a 
     try off.init(false);
     defer off.deinit();
     try testing.expect(off.gpu == null);
-    try testing.expect(!off.st.table.gpu_owns_map);
+    try testing.expect(!off.st.table.?.gpu_owns_map);
     var ctx = off.ctx();
     var e = pleArmEntry();
     const d0 = ple_gpu.dispatches;
@@ -1203,5 +1203,5 @@ test "qwen4 PLE gpu arm: without --ple-gpu the load wraps no table buffer and a 
     var on: PleArmFixture = undefined;
     try on.init(null);
     defer on.deinit();
-    try testing.expect(on.gpu != null and on.st.table.gpu_owns_map);
+    try testing.expect(on.gpu != null and on.st.table.?.gpu_owns_map);
 }

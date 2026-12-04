@@ -114,8 +114,9 @@ def fixtures(inputs_dir):
     for path in sorted(Path(inputs_dir).glob("*.inputs.json")):
         doc = json.loads(path.read_text(encoding="utf-8"))
         name = doc["template"]
-        src = (ROOT / "src" / "fixtures" / f"{name}.jinja").read_text(encoding="utf-8")
-        if hashlib.sha256(src.encode("utf-8")).hexdigest() != doc["sha256"]:
+        raw = (ROOT / "src" / "fixtures" / f"{name}.jinja").read_bytes()  # read_text would rewrite a CRLF template
+        src = raw.decode("utf-8")
+        if hashlib.sha256(raw).hexdigest() != doc["sha256"]:
             sys.exit(f"{name}: the dump is of another revision of the template; dump again")
         template = compile_template(src)
         cases = []

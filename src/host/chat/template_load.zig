@@ -4,6 +4,7 @@ const std = @import("std");
 const tokenizer_mod = @import("../../sdk/tokenizer/tokenizer.zig");
 const log = @import("../../sdk/util/log.zig");
 const mlx_gguf = @import("../../sdk/quant/gguf/claim.zig");
+const tokenizerDir = @import("../../sdk/tokenizer/load.zig").tokenizerDir;
 const Tokenizer = tokenizer_mod.Tokenizer;
 const testing = std.testing;
 
@@ -14,25 +15,35 @@ const ChatConfig = @import("types.zig").ChatConfig;
 const renderChatTemplate = @import("render.zig").renderChatTemplate;
 const templateRendersToolTurn = @import("render.zig").templateRendersToolTurn;
 
-/// True when `<model_dir>/config.json` declares the given model_type. Any
-/// read/parse failure is false — this only ARMS a family fallback, never
-/// blocks a load.
-fn dirModelTypeIs(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, want: []const u8) bool {
+/// `<model_dir>/config.json`'s model_type (caller frees), or null. Any read/parse failure is null — this only
+/// ARMS a family template, never blocks a load.
+fn dirModelType(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) ?[]u8 {
     // A `--mlx-gguf` file's config is rebuilt from its metadata, never on disk.
-    const content = (mlx_gguf.sidecar(io, allocator, model_dir, .config) catch return false) orelse blk: {
-        const cfg_path = std.fmt.allocPrint(allocator, "{s}/config.json", .{model_dir}) catch return false;
+    const content = (mlx_gguf.sidecar(io, allocator, model_dir, .config) catch return null) orelse blk: {
+        const cfg_path = std.fmt.allocPrint(allocator, "{s}/config.json", .{model_dir}) catch return null;
         defer allocator.free(cfg_path);
-        const file = std.Io.Dir.openFileAbsolute(io, cfg_path, .{}) catch return false;
+        const file = std.Io.Dir.openFileAbsolute(io, cfg_path, .{}) catch return null;
         defer file.close(io);
         var buf: [4096]u8 = undefined;
         var rs = file.reader(io, &buf);
-        break :blk rs.interface.allocRemaining(allocator, .limited(1 << 22)) catch return false;
+        break :blk rs.interface.allocRemaining(allocator, .limited(1 << 22)) catch return null;
     };
     defer allocator.free(content);
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, content, .{}) catch return false;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, content, .{}) catch return null;
     defer parsed.deinit();
-    const mt = parsed.value.object.get("model_type") orelse return false;
-    return mt == .string and std.mem.eql(u8, mt.string, want);
+    const mt = (if (parsed.value == .object) parsed.value.object.get("model_type") else null) orelse return null;
+    return if (mt == .string) allocator.dupe(u8, mt.string) catch null else null;
+}
+
+/// Our pinned template for a family whose packs can ship none (discovery reads it to mark them chat-capable):
+/// pipenetwork's REAP DSV4 builds and oMLX's Qwen4 packs carry only a Python encoder, and the generic fallback
+/// renders wrong-family markers the model echoes into degeneration.
+pub fn familyFallbackTemplate(model_type: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, model_type, "deepseek_v4")) return @embedFile("../../fixtures/dsv4_chat_template.jinja");
+    for ([_][]const u8{ "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text" }) |t| {
+        if (std.mem.eql(u8, model_type, t)) return @embedFile("../../fixtures/qwen4_chat_template.jinja");
+    }
+    return null;
 }
 
 /// Is this `chat_template` entry just an `{% include %}` POINTER at the
@@ -87,8 +98,10 @@ fn chatTemplateFromValue(v: ?std.json.Value) ?[]const u8 {
 
 /// Load chat template configuration from tokenizer_config.json.
 pub fn loadChatConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !ChatConfig {
+    const tok_dir = try tokenizerDir(io, allocator, model_dir);
+    defer allocator.free(tok_dir);
     const content = (try mlx_gguf.sidecar(io, allocator, model_dir, .tokenizer_config)) orelse blk: {
-        const path = try std.fmt.allocPrint(allocator, "{s}/tokenizer_config.json", .{model_dir});
+        const path = try std.fmt.allocPrint(allocator, "{s}/tokenizer_config.json", .{tok_dir});
         defer allocator.free(path);
 
         const file = try std.Io.Dir.openFileAbsolute(io, path, .{});
@@ -107,11 +120,14 @@ pub fn loadChatConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []con
 
     // DeepSeek's V4.1 template merges dicts with `**` (jinja.cpp cannot parse it)
     // and the repack's departs from encoding.py; ours is pinned to the encoder.
-    const dsv41 = dirModelTypeIs(io, allocator, model_dir, "deepseek_v41");
+    const model_type = dirModelType(io, allocator, model_dir);
+    defer if (model_type) |t| allocator.free(t);
+    const mt = model_type orelse "";
+    const dsv41 = std.mem.eql(u8, mt, "deepseek_v41");
     if (dsv41) log.info("chat: deepseek_v41 — using the embedded V4.1 transcription\n", .{});
     // Nemotron Transcribe's own template repeats a list (`["<|audio|>"] * n`), which jinja.cpp cannot run; a failed render
     // drops to the generic format, which carries no audio placeholder.
-    const nemo_speech = dirModelTypeIs(io, allocator, model_dir, "nemo_speechlm") or dirModelTypeIs(io, allocator, model_dir, "nemotron_transcribe");
+    const nemo_speech = std.mem.eql(u8, mt, "nemo_speechlm") or std.mem.eql(u8, mt, "nemotron_transcribe");
     const chat_template: []const u8 = if (dsv41)
         try allocator.dupe(u8, @embedFile("../../fixtures/dsv41_chat_template.jinja"))
     else if (nemo_speech)
@@ -120,7 +136,7 @@ pub fn loadChatConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []con
         try allocator.dupe(u8, t)
     else blk: {
         // Fall back to chat_template.jinja file (e.g. Qwen3.5 models)
-        const jinja_path = try std.fmt.allocPrint(allocator, "{s}/chat_template.jinja", .{model_dir});
+        const jinja_path = try std.fmt.allocPrint(allocator, "{s}/chat_template.jinja", .{tok_dir});
         defer allocator.free(jinja_path);
         if (std.Io.Dir.openFileAbsolute(io, jinja_path, .{})) |f| {
             defer f.close(io);
@@ -128,16 +144,9 @@ pub fn loadChatConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []con
             var jinja_reader = f.reader(io, &jinja_buf);
             break :blk try jinja_reader.interface.allocRemaining(allocator, .limited(1 * 1024 * 1024));
         } else |_| {
-            // Family fallback: a deepseek_v4 checkpoint that ships NO
-            // template at all (pipenetwork REAP builds — their python
-            // package does its own encoding) gets OUR byte-pinned DSV4
-            // transcription. The generic fallback renders wrong-family
-            // markers the model then echoes into degeneration (the
-            // silent-fallback class, live), and DSML tool
-            // calling depends on the real template.
-            if (dirModelTypeIs(io, allocator, model_dir, "deepseek_v4")) {
-                log.info("chat: deepseek_v4 checkpoint ships no chat_template — using the embedded DSV4 transcription\n", .{});
-                break :blk try allocator.dupe(u8, @embedFile("../../fixtures/dsv4_chat_template.jinja"));
+            if (familyFallbackTemplate(mt)) |t| {
+                log.info("chat: {s} checkpoint ships no chat_template — using our pinned template\n", .{mt});
+                break :blk try allocator.dupe(u8, t);
             }
             break :blk try allocator.dupe(u8, "");
         }
@@ -397,6 +406,37 @@ test "formatChat: a media placeholder spelled in an assistant's answer or reason
     const text = try tok.decode(a, ids, false);
     defer a.free(text);
     try std.testing.expect(std.mem.indexOf(u8, text, "accent <image> for the strip") != null);
+}
+
+test "loadChatConfig: a pack whose HF tokenizer sits in tokenizer-compat/ reads its config and template there" {
+    const allocator = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\": \"qwen4_moe\"}" });
+    try tmp.dir.createDirPath(io, "tokenizer-compat");
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer-compat/tokenizer.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer-compat/tokenizer_config.json", .data = "{\"eos_token\": \"<|im_end|>\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer-compat/chat_template.jinja", .data = "COMPAT" });
+    var pbuf: [512]u8 = undefined;
+    const plen = try tmp.dir.realPath(io, &pbuf);
+    var cc = try loadChatConfig(io, allocator, pbuf[0..plen]);
+    defer cc.deinit();
+    try testing.expectEqualStrings("COMPAT", cc.chat_template);
+}
+
+test "loadChatConfig: a template-less Qwen4 pack (oMLX ships Qwen's Python encoder) gets Qwen's pinned template" {
+    const allocator = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"eos_token\": \"<|im_end|>\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\": \"qwen4_moe\"}" });
+    var pbuf: [512]u8 = undefined;
+    const plen = try tmp.dir.realPath(io, &pbuf);
+    var cc = try loadChatConfig(io, allocator, pbuf[0..plen]);
+    defer cc.deinit();
+    try testing.expectEqualStrings(@embedFile("../../fixtures/qwen4_chat_template.jinja"), cc.chat_template);
 }
 
 test "loadChatConfig: template-less deepseek_v4 checkpoint gets the embedded DSV4 template" {
