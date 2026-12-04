@@ -269,6 +269,11 @@ Used in mlx-serve (`src/engines/mlx/transformer.zig`):
     attention kernel's loop walking each query tile's selected key tiles.
   * Inkling 2's bundled DSpark drafter (`src/plugins/inkling2/draft.zig`), reimplemented in Zig after
     the DFlash drafter of `omlx/patches/inkling2/dspark.py`, the one open reference that runs it.
+  * The Qwen4 hyper-connection prefill up projection on the tensor units with the mix in its epilogue
+    (`src/kernels/hc/hc_prefill_upmix.metal`, `src/kernels/hc/hc_prefill_nax_header.metal`), ported from
+    `omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/hc_prefill_nax.py` at 94363f89.
+    Its tile loop and dequantization are MLX's `steel/gemm/nax.h` and `quantized_nax.h` (Copyright (c)
+    2023-2025 Apple Inc., MIT).
 
 Used in mlx-serve for GLM-5-Next (`src/plugins/glm5_next/glm5_next.zig`, `src/plugins/glm5_next/dsa_nax.zig`,
 `src/sdk/blocks/kda/recurrence.zig`, `src/kernels/kda_*.metal`, `src/kernels/glm5_*.metal`),

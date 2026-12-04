@@ -662,6 +662,8 @@ const PendingDiskFlush = struct {
     dflash: ?DflashSnap = null,
     mtp: ?DflashSnap = null,
     module: ?ModulePayload = null,
+    /// When the commit captured it: a native record waits out `native_quiet_ms` from here.
+    captured_ms: i64 = 0,
 
     fn deinit(self: *PendingDiskFlush, allocator: std.mem.Allocator) void {
         if (self.module) |m| plugin_driver.auxFree(m.binding.xfm, m.snapshot);
@@ -751,6 +753,9 @@ pub const HotPrefixCache = struct {
     /// A module tip is written once it has gone this long without a turn, when it leaves RAM, or at shutdown: a
     /// conversation taking turns wrote its whole state after every one (~550 GB a day of SSD writes, #1124).
     module_quiet_ms: i64 = MODULE_QUIET_MS,
+    /// The same quiet period for a native (KV + SSM) record; the server sets it to `MODULE_QUIET_MS`, 0 writes each
+    /// turn as it finishes. A conversation taking turns wrote its checkpoints after every one (~720 GB a day, #1439).
+    native_quiet_ms: i64 = 0,
     incoming_tip: ?struct { binding: ModuleBinding, ids: []const u32, media: []const MediaSpan, has_tools: bool, quant_config: kv_quant.KVQuantConfig } = null,
     /// Wave 1.B: total KV bytes the cache is allowed to keep resident across
     /// all entries. 0 disables the byte budget (count cap still applies).
@@ -3653,6 +3658,7 @@ pub const HotPrefixCache = struct {
                 };
             } else |_| {}
         }
+        rec.captured_ms = crt.monotonicMs();
         self.pending_disk = rec;
     }
 
@@ -3920,7 +3926,7 @@ pub const HotPrefixCache = struct {
         const now = if (past_quiet) crt.monotonicMs() else 0;
         for (self.entries.items, 0..) |*e, i| {
             if (!e.disk_dirty or e.checked_out_by != null) continue;
-            if (past_quiet and e.module != null and now - e.touched_ms < self.module_quiet_ms) continue;
+            if (past_quiet and now - e.touched_ms < if (e.module != null) self.module_quiet_ms else self.native_quiet_ms) continue;
             const b = best orelse {
                 best = i;
                 continue;
@@ -3972,14 +3978,43 @@ pub const HotPrefixCache = struct {
             self.disk_dirty = self.indexRetryOwed();
             return null;
         }
+        if (self.native_quiet_ms > 0) self.dropSupersededNative();
         defer self.disk_dirty = self.flushOwed();
         if (self.sliceStagedModule(d, s)) |r| return r;
-        if (self.finishing_disk != null) return self.slicePending(d, &self.finishing_disk, s);
+        const quiet = order == .oldest_quiet;
+        if (self.finishing_disk != null and !(quiet and self.nativeFresh(self.finishing_disk.?)))
+            return self.slicePending(d, &self.finishing_disk, s);
         // The live state captured at commit, not what the RAM entry kept after its trim.
         if (order == .newest_first and self.pending_disk != null) return self.slicePending(d, &self.pending_disk, s);
         if (self.owedEntryIndex(order == .newest_first, order == .oldest_quiet)) |i| return self.sliceEntry(d, &self.entries.items[i], s);
-        if (self.slicePending(d, &self.pending_disk, s)) |r| return r;
+        if (!(quiet and self.pending_disk != null and self.nativeFresh(self.pending_disk.?)))
+            if (self.slicePending(d, &self.pending_disk, s)) |r| return r;
         return if (self.modulePublicationPending()) .busy else null;
+    }
+
+    /// Only a conversation's latest native record is owed: one a longer resident record extends is restored from that.
+    fn dropSupersededNative(self: *HotPrefixCache) void {
+        for (self.entries.items) |*e| {
+            if (e.disk_dirty and e.checked_out_by == null and self.supersededNative(e)) e.disk_dirty = false;
+        }
+    }
+
+    /// A later turn re-renders the previous answer, so its record shares all but that record's tail: superseded when
+    /// what the older one adds is under one chunk (a retry of its request prefills less than that).
+    fn supersededNative(self: *const HotPrefixCache, e: *const Entry) bool {
+        if (e.module != null or e.media.len != 0) return false;
+        const chunk: usize = if (self.disk) |d| d.chunk_tokens else return false;
+        for (self.entries.items) |*o| {
+            if (o == e or o.module != null or o.has_tools != e.has_tools or o.last_used < e.last_used) continue;
+            if (o.tokens.len < e.tokens.len) continue;
+            if ((std.mem.indexOfDiff(u32, o.tokens, e.tokens) orelse e.tokens.len) + chunk > e.tokens.len) return true;
+        }
+        return false;
+    }
+
+    /// A native record still inside its quiet period: the conversation's next turn would supersede it.
+    fn nativeFresh(self: *const HotPrefixCache, p: PendingDiskFlush) bool {
+        return p.module == null and crt.monotonicMs() - p.captured_ms < self.native_quiet_ms;
     }
 
     fn sliceStagedModule(self: *HotPrefixCache, d: *kv_disk_cache.DiskTier, s: mlx.mlx_stream) ?SliceResult {
@@ -4002,6 +4037,8 @@ pub const HotPrefixCache = struct {
     /// A new module part stages host bytes, so only the idle loop's admitted flush starts one.
     pub fn flushPendingDisk(self: *HotPrefixCache, s: mlx.mlx_stream) void {
         if (self.nextSliceStartsModulePart(.newest_first)) return;
+        // A native record waits for the idle loop's quiet period; only a staged module part continues here.
+        if (self.native_quiet_ms > 0 and (self.disk == null or self.disk.?.pending_module == null)) return;
         _ = self.flushSlice(s, .newest_first);
     }
 
@@ -4474,6 +4511,10 @@ pub const HotPrefixCache = struct {
     }
 
     fn evictAtWithCancellation(self: *HotPrefixCache, lru_idx: usize, reason: []const u8, cancellation: ?kv_disk_cache.DiskTier.ModuleCancellation) void {
+        // A native record still waiting out its quiet period is written as it leaves RAM.
+        const e = &self.entries.items[lru_idx];
+        if (self.native_quiet_ms > 0 and e.disk_dirty and e.module == null and e.checked_out_by == null and !self.supersededNative(e))
+            self.spillDeclinedToDisk(&e.snapshot, e.tokens, e.has_tools, e.media, e.ssm_checkpoints, if (e.media.len == 0) specCommits(&e.dflash, &e.mtp) else .{});
         var evicted = self.entries.swapRemove(lru_idx);
         const tokens_len = evicted.tokens.len;
         const kv_mb = @as(f64, @floatFromInt(evicted.kv_bytes)) / (1024.0 * 1024.0);
@@ -5454,6 +5495,60 @@ test "HotPrefixCache: disk tier restores across a fresh cache instance (restart 
         // shared prefix makes a diverged "hit" slower than a cold prefill.
         try testing.expectEqual(@as(u32, 4), hc2.disk.?.chunks_loaded_last);
     }
+}
+
+test "HotPrefixCache: a native record is written once its conversation goes quiet or leaves RAM, not after every turn" {
+    // Bar: inside the quiet period neither the finish nor the idle flush writes; past it the idle flush lands the
+    // latest of a conversation's records only; a conversation evicted inside it is written on its way out of RAM.
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 2, 0);
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-hc", 0, 128);
+    defer hc.deinit();
+    hc.native_quiet_ms = 60_000;
+    var cache = try KVCache.init(testing.allocator, 2);
+    defer cache.deinit();
+    try testFillCache(&cache, s, 2, 600);
+    var a: [600]u32 = undefined;
+    var b: [600]u32 = undefined;
+    for (&a, &b, 0..) |*x, *y, i| {
+        x.* = @intCast(i + 7);
+        y.* = @intCast(i + 900_000);
+    }
+
+    // Two turns of one conversation: the second re-renders the first's answer (its last 10 tokens differ), so only the
+    // second is owed.
+    var a2: [600]u32 = undefined;
+    for (&a2, 0..) |*x, i| x.* = if (i < 590) a[i] else @intCast(i + 400_000);
+    _ = try hc.commit(&cache, &a, false);
+    _ = try hc.commit(&cache, &a2, false);
+    try testing.expectEqual(@as(usize, 2), hc.entries.items.len);
+    hc.flushPendingDisk(s);
+    try testing.expectEqual(FlushResult.quiet, hc.flushOwedSlice(s));
+    try testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
+
+    for (hc.entries.items) |*e| e.touched_ms -= 60_001;
+    if (hc.pending_disk) |*p| p.captured_ms -= 60_001;
+    var n: usize = 0;
+    while (hc.disk_dirty and n < 16) : (n += 1) _ = hc.flushOwedSlice(s);
+    try testing.expect(!hc.disk_dirty);
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+
+    // Two more conversations push the written one out; a third, still fresh, is written as it leaves RAM.
+    _ = try hc.commit(&cache, &b, false);
+    var c = b;
+    c[0] = 5;
+    _ = try hc.commit(&cache, &c, false);
+    try testing.expectEqual(FlushResult.quiet, hc.flushOwedSlice(s));
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+    var d = b;
+    d[0] = 6;
+    _ = try hc.commit(&cache, &d, false);
+    try testing.expectEqual(@as(usize, 2), hc.disk.?.entryCount());
 }
 
 test "HotPrefixCache: a disk restore leaves room for the token it re-forwards" {

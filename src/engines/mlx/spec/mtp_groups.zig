@@ -98,6 +98,13 @@ fn plannerInputSame(a: group_cost_mod.GroupShape, b: group_cost_mod.GroupShape) 
     return std.meta.eql(aa, bb);
 }
 
+/// Whether a tick's wall may price its shape: a row's first decode step also evaluates its prefill's lazy tail (the
+/// head history of its last span, its checkpoint copies), so a tick a row enters fresh prices nothing.
+pub fn tickPriceable(rows: []const *Slot) bool {
+    for (rows) |slot| if (slot.legacy_gen) |*gen| if (gen.completion_tokens == 0) return false;
+    return true;
+}
+
 fn plannerPriceTransition(previous: u8, width: u8, pending: bool) bool {
     return width > 0 and (pending or previous != width);
 }
@@ -308,6 +315,16 @@ fn planProbe(
     return true;
 }
 
+/// The planner takes a request over once, starting it from the model's calibration.
+fn plannerOwn(xfm: *Transformer, gen: *Generator) void {
+    if (!gen.mtp_planner_owned) {
+        const seed = xfm.mtp_group_calibration.seed();
+        gen.mtp_planner_history = seed.history;
+        gen.mtp_planner_probes = seed.probes;
+    }
+    gen.mtp_planner_owned = true;
+}
+
 pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
     if (!Planner.enabled() or active.len == 0 or active.len > Planner.MAX_ROWS) return false;
     const xfm = active[0].model.transformer orelse return false;
@@ -348,7 +365,7 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
         for (active, rows[0..active.len]) |slot, row| {
             const gen = &slot.legacy_gen.?;
             if (gen.mtp != null) try gen.mtpDetachHead(slot.allocator, true);
-            if (row.cap > 0) gen.mtp_planner_owned = true;
+            if (row.cap > 0) plannerOwn(xfm, gen);
             slot.planner_plain_transition = true;
             slot.mtp_plain_tick = row.cap > 0;
         }
@@ -374,7 +391,7 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
         return true;
     }
     for (active, rows[0..active.len]) |slot, row| if (row.cap > 0) {
-        slot.legacy_gen.?.mtp_planner_owned = true;
+        plannerOwn(xfm, &slot.legacy_gen.?);
     };
     var prices = PlannerPrices.init(active);
     var decision = Planner.choose(rows[0..active.len], &prices);
@@ -419,10 +436,11 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
     const pn = execution.speculative_n;
     const zn = execution.plain_n;
     var changed = false;
+    const priceable = tickPriceable(active);
     for (active, decision.widths[0..active.len]) |slot, width| {
         const row_changed = slot.planner_last_width != width;
         changed = changed or row_changed;
-        slot.planner_price_transition = plannerPriceTransition(slot.planner_last_width, width, slot.planner_price_transition);
+        slot.planner_price_transition = plannerPriceTransition(slot.planner_last_width, width, slot.planner_price_transition) or !priceable;
         slot.planner_last_width = width;
     }
     for (execution.plain[0..zn], 0..) |row, i| {
@@ -501,7 +519,7 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !void {
     defer for (group) |slot| {
         if (slot.legacy_gen) |*gen| gen.mtp_batch_head = false;
     };
-    var tick_sw = io_util.Stopwatch.init(group[0].io);
+    var tick_sw = io_util.Stopwatch.init(group[0].legacy_gen.?.timer.io);
     var gens: [MAX_BATCH_GROUP]*generate_mod.Generator = undefined;
     var chains: [MAX_BATCH_GROUP]generate_mod.Generator.MtpPreDraft = undefined;
     var opens: [MAX_BATCH_GROUP]generate_mod.Generator.MtpRoundOpen = undefined;
@@ -565,7 +583,7 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !void {
         n_chain = i + 1;
     }
 
-    const chain_lap = generate_mod.Generator.SubLap.start(generate_mod.Generator.mtpTraceOn(), live[0].io);
+    const chain_lap = generate_mod.Generator.SubLap.start(generate_mod.Generator.mtpTraceOn(), gens[0].timer.io);
     generate_mod.Generator.mtpChainBuildBatched(gens[0..n], chains[0..n], 0, depth) catch |e| {
         for (live[0..n]) |slot| slot.markError(@errorName(e));
         return;
@@ -801,7 +819,7 @@ fn runBatchedMtpTickInner(sch: *Scheduler, group: []*Slot) !void {
             chains[i] = o.chain;
             depth = @max(depth, o.chain.m);
         }
-        const chain_lap = Generator.SubLap.start(Generator.mtpTraceOn(), open_slots[0].io);
+        const chain_lap = Generator.SubLap.start(Generator.mtpTraceOn(), gens[0].timer.io);
         const built = Generator.mtpChainBuildBatched(gens[0..open_n], chains[0..open_n], 0, depth);
         for (opens[0..open_n], chains[0..open_n]) |*o, c| o.chain = c;
         const dispatched = if (built) |_| Generator.mtpChainDispatchBatched(chains[0..open_n]) else |e| e;
@@ -1126,6 +1144,45 @@ test "scheduler prices each shared execution once and preserves row sampling geo
     try testing.expectEqual(@as(u8, 5), group_cost_mod.GroupShape.part(plain_b.rows[0], 24));
     try testing.expectEqual(@as(u8, 0), group_cost_mod.GroupShape.part(plain_b.rows[0], 40));
     try testing.expectEqual(@as(u64, 0), plain_b.head_format);
+}
+
+test "a row's first decode step prices nothing: the model's plain price keeps its clean samples" {
+    var xfm: Transformer = undefined;
+    xfm.rht = null;
+    xfm.round_cost = .{ .layout = .long };
+    xfm.mtp_group_cost = .{};
+    var model: LoadedModel = undefined;
+    model.transformer = &xfm;
+    var a: Slot = undefined;
+    var b: Slot = undefined;
+    a.model = &model;
+    b.model = &model;
+    a.legacy_gen = @as(Generator, undefined);
+    b.legacy_gen = @as(Generator, undefined);
+    a.legacy_gen.?.completion_tokens = 5;
+    b.legacy_gen.?.completion_tokens = 7;
+    const slots = [_]*Slot{ &a, &b };
+    var geometry = group_cost_mod.GroupShape{ .n = 2, .kv_format = 8, .head_format = 8 };
+    geometry.rows[0] = group_cost_mod.GroupShape.row(1, 1, 1, 2, 1, 3, 1);
+    geometry.rows[1] = group_cost_mod.GroupShape.row(1, 1, 1, 2, 1, 3, 1);
+    var prices = PlannerPrices{ .slots = &slots, .geometry = geometry };
+    const plain = prices.keyFor(&slots, &.{ 0, 0 });
+    const tick = struct {
+        fn run(table: *group_cost_mod.Table, rows: []const *Slot, key: group_cost_mod.GroupShape, ms: f32) void {
+            if (tickPriceable(rows)) _ = table.observeShape(key, ms, &.{ 1, 1 }, &.{ ms, ms }, .round);
+        }
+    }.run;
+    for (0..4) |_| tick(&xfm.mtp_group_cost, &slots, plain, 8);
+    const clean = prices.price(&.{ 0, 0 }).?;
+    // A pair fresh from one batched prefill: its first tick carries both prefills' tails.
+    b.legacy_gen.?.completion_tokens = 0;
+    tick(&xfm.mtp_group_cost, &slots, plain, 28);
+    const after = prices.price(&.{ 0, 0 }).?;
+    try testing.expectEqual(clean.ms, after.ms);
+    try testing.expectEqual(clean.samples, after.samples);
+    try testing.expectEqual(clean.mean_lower_ms, after.mean_lower_ms);
+    b.legacy_gen.?.completion_tokens = 1;
+    try testing.expect(tickPriceable(&slots));
 }
 
 test "planner pools recurring head histories without mixing the cold first history" {
