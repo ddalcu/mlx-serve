@@ -136,7 +136,7 @@ fn replThreadMain(allocator: std.mem.Allocator, io: std.Io, port: u16) void {
 
 fn printUsage(io: std.Io) void {
     var stdout_buf: [4096]u8 = undefined;
-    var stdout_w = std.Io.File.stdout().writer(io, &stdout_buf);
+    var stdout_w = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     stdout_w.interface.writeAll(
         \\mlx-serve — MLX inference server for Apple Silicon
         \\
@@ -872,7 +872,7 @@ pub fn main(init: std.process.Init) !void {
                 .ds4_commit = build_options.ds4_commit,
             };
             var ver_buf: [512]u8 = undefined;
-            var ver_w = std.Io.File.stdout().writer(io, &ver_buf);
+            var ver_w = std.Io.File.stdout().writerStreaming(io, &ver_buf);
             version_mod.writeReport(&ver_w.interface, info) catch {};
             ver_w.interface.flush() catch {};
             return;
@@ -2406,7 +2406,7 @@ fn runGgufOffline(
         }
     };
     var stdout_buf: [4096]u8 = undefined;
-    var stdout = std.Io.File.stdout().writer(io, &stdout_buf);
+    var stdout = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     try stdout.interface.writeAll("\n");
     var out: Out = .{ .s = s, .w = &stdout.interface };
     const v = s.table.submit(s.handle, 1, &.{

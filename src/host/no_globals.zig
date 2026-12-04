@@ -49,7 +49,7 @@ pub fn main(init: std.process.Init) !void {
     const roots: []const []const u8 = if (args.len > 1) args[1..] else &.{ "src/sdk", "src/plugins" };
 
     var out_buf: [8192]u8 = undefined;
-    var out_w = std.Io.File.stdout().writer(io, &out_buf);
+    var out_w = std.Io.File.stdout().writerStreaming(io, &out_buf);
     const w = &out_w.interface;
 
     const Tally = struct { vars: usize = 0, tls: usize = 0 };
