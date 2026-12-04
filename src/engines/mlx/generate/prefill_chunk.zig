@@ -61,22 +61,20 @@ pub const SpecDisableReason = enum {
     company,
 };
 
-/// Effective MTP history window for a prefill forwarding `prefix_len`
-/// positions: 0 (capture everything) unless windowing is on AND the tail is
-/// past the threshold — short/medium prompts keep byte-identical behavior.
-/// Default MTP prefill-history window for QSA sparse-attention models at
-/// ultra-long context (>= 128K). On QSA models the trunk attends over a fixed
-/// `indexer_budget` (2048), so scanning full 256K-1M history inside the 1-layer
-/// MTP head dominates round time; windowing the head to 8192 preserves ~71-75%
-/// draft acceptance while lifting 256K-1M decode by +11% to +81% (lossless).
+/// QSA trunks attend over a fixed `indexer_budget`, so past 128K forwarded
+/// tokens the head's full-history scan dominates a round: window it by default.
 pub const QSA_MTP_HISTORY_WINDOW_DEFAULT: usize = 8192;
 pub const QSA_MTP_HISTORY_WINDOW_MIN_PREFIX: usize = 131072;
 
+/// Effective MTP history window for a prefill forwarding `prefix_len`
+/// positions: 0 (capture everything) unless windowing is on AND the tail is
+/// past the threshold — short/medium prompts keep byte-identical behavior.
 pub fn effectiveMtpHistoryWindow(prefix_len: usize, window: usize) usize {
     if (window == 0 or prefix_len <= mtp_mod.HISTORY_WINDOW_THRESHOLD) return 0;
     return window;
 }
 
+/// `override_window` null = the arch default (QSA past 128K, else full); an explicit 0 = full.
 pub fn effectiveMtpHistoryWindowFor(prefix_len: usize, override_window: ?usize, is_qsa: bool) usize {
     if (override_window) |w| return effectiveMtpHistoryWindow(prefix_len, w);
     if (is_qsa and prefix_len >= QSA_MTP_HISTORY_WINDOW_MIN_PREFIX) return QSA_MTP_HISTORY_WINDOW_DEFAULT;
