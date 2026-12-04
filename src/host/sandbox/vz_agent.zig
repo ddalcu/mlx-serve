@@ -1092,8 +1092,9 @@ test "e2e: a malformed first frame yields an error frame, not a hang" {
     defer thread.join();
     defer _ = c.close(fds[0]);
 
-    // `.stdout` where `.request` is required.
-    try writeFrame(fds[0], .stdout, "nope");
+    // `.stdout` where `.request` is required, sent in one write: the agent
+    // hangs up after the header, so a separate payload write can hit EPIPE.
+    try writeAll(fds[0], &(encodeHeader(.stdout, "nope".len) ++ "nope".*));
 
     var header: [header_len]u8 = undefined;
     try readExact(fds[0], &header);
