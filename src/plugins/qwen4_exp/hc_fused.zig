@@ -568,7 +568,7 @@ test "hc prefill: pending write, normalized streams, fused inject projection and
     const s = mlx.gpuStream();
     var xfm = std.mem.zeroInit(Trunk, .{ .s = s, .allocator = testing.allocator });
     xfm.compileQwen4Hc();
-    defer inline for (.{ xfm.compiled_hc_silu, xfm.compiled_hc_mix, xfm.compiled_hc_inj, xfm.compiled_hc_write }) |slot| {
+    defer inline for (.{ xfm.compiled_hc_silu, xfm.compiled_hc_mix, xfm.compiled_hc_inj, xfm.compiled_hc_write, xfm.compiled_ple_gvn, xfm.compiled_ple_tail }) |slot| {
         if (slot) |closure| _ = mlx.mlx_closure_free(closure);
     };
     try testing.expect(xfm.compiled_hc_write != null and xfm.compiled_hc_mix != null);
@@ -647,7 +647,7 @@ test "hc prefill on CUDA: the fused write, norm and mix are bit-identical to the
     const s = mlx.gpuStream();
     var xfm = std.mem.zeroInit(Trunk, .{ .s = s, .allocator = testing.allocator });
     xfm.compileQwen4Hc();
-    defer inline for (.{ xfm.compiled_hc_silu, xfm.compiled_hc_mix, xfm.compiled_hc_inj, xfm.compiled_hc_write }) |slot| {
+    defer inline for (.{ xfm.compiled_hc_silu, xfm.compiled_hc_mix, xfm.compiled_hc_inj, xfm.compiled_hc_write, xfm.compiled_ple_gvn, xfm.compiled_ple_tail }) |slot| {
         if (slot) |closure| _ = mlx.mlx_closure_free(closure);
     };
     try testing.expect(xfm.compiled_hc_write != null and xfm.compiled_hc_mix != null);

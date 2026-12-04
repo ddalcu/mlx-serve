@@ -22,18 +22,23 @@ const hcReadFused = @import("hc_fused.zig").hcReadFused;
 const hcReadJoined = @import("hc_fused.zig").hcReadJoined;
 const HcWeights = @import("weights.zig").HcWeights;
 const PleWeights = @import("weights.zig").PleWeights;
+const pleGvnCallback = @import("ple.zig").pleGvnCallback;
+const pleTailCallback = @import("ple.zig").pleTailCallback;
 
-/// qwen4_exp: compile the four hyper-connection elementwise tails.
+/// qwen4_exp: compile the four hyper-connection elementwise tails and the two PLE prefill kernels.
 pub fn compileQwen4Hc(self: *Trunk) void {
+    const me: *anyopaque = @ptrCast(self);
     const specs = .{
-        .{ &self.compiled_hc_silu, &hcSiluCallback, true },
-        .{ &self.compiled_hc_mix, &hcMixCallback, false },
-        .{ &self.compiled_hc_inj, &hcInjCallback, true },
-        .{ &self.compiled_hc_write, &hcWriteCallback, true },
+        .{ &self.compiled_hc_silu, &hcSiluCallback, true, me },
+        .{ &self.compiled_hc_mix, &hcMixCallback, false, me },
+        .{ &self.compiled_hc_inj, &hcInjCallback, true, me },
+        .{ &self.compiled_hc_write, &hcWriteCallback, true, me },
+        .{ &self.compiled_ple_gvn, &pleGvnCallback, false, @as(*anyopaque, @ptrCast(&self.s)) },
+        .{ &self.compiled_ple_tail, &pleTailCallback, false, @as(*anyopaque, @ptrCast(&self.s)) },
     };
     var n: usize = 0;
     inline for (specs) |sp| {
-        const raw = mlx.mlx_closure_new_func_payload(sp[1], @ptrCast(self), null);
+        const raw = mlx.mlx_closure_new_func_payload(sp[1], sp[3], null);
         var compiled = mlx.mlx_closure{ .ctx = null };
         const rc = mlx.mlx_compile(&compiled, raw, sp[2]);
         _ = mlx.mlx_closure_free(raw);
@@ -42,7 +47,7 @@ pub fn compileQwen4Hc(self: *Trunk) void {
             n += 1;
         }
     }
-    if (n > 0) log.info("[qwen4] hyper-connection tails compiled ({d}/4 kernels)\n", .{n});
+    if (n > 0) log.info("[qwen4] hyper-connection and PLE tails compiled ({d}/6 kernels)\n", .{n});
 }
 
 pub fn hcSiluCallback(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
