@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
+const system = @import("../../../sdk/util/system.zig");
 const transformer_mod = @import("../transformer.zig");
 const generate_mod = @import("../generate.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
@@ -45,8 +46,7 @@ pub fn prefillAdmissionBill(config: *const model_mod.ModelConfig, prompt_len: us
     const kv_bits: u64 = if (kv_cfg.scheme == .off) 16 else kv_cfg.bits;
     // Available = the lesser of Metal's static working-set max and what is physically reachable
     // now (#64). Read before the width is chosen: on a per-request arch the width is a function of it.
-    var active_mem: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active_mem);
+    const active_mem = system.memoryNow().active;
     const total_limit: u64 = currentGpuMemoryCeiling(config, active_mem);
     const available = if (total_limit > active_mem) total_limit - active_mem else 0;
 
@@ -381,7 +381,6 @@ test "the admission probe bills the request's OWN kv-quant and chunking, not the
 test "the ceiling, the headroom, the bill and the load figure read the one planted memory reading" {
     const t = std.testing;
     const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
-    const system = @import("../../../sdk/util/system.zig");
     const GB: u64 = 1 << 30;
     const saved = memory_ceiling.overrides().*;
     defer memory_ceiling.overrides().* = saved;

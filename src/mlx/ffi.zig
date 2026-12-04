@@ -1084,8 +1084,7 @@ pub fn applyWiredPolicy() WiredPolicyResult {
             return .{ .mode = mode, .target = 0 };
         },
         .max => {
-            var active: usize = 0;
-            _ = mlx_get_active_memory(&active);
+            const active: usize = @intCast(system.memoryNow().active);
             const target = wiredLimitCap(active) orelse return .{ .mode = mode, .target = null };
             _ = setWiredLimit(target);
             return .{ .mode = mode, .target = target };
@@ -1094,8 +1093,7 @@ pub fn applyWiredPolicy() WiredPolicyResult {
             // Drop cached (free) buffers first so the resize walk wires only
             // live weights and the capacity leaves no headroom for scratch.
             _ = mlx_clear_cache();
-            var active: usize = 0;
-            _ = mlx_get_active_memory(&active);
+            const active: usize = @intCast(system.memoryNow().active);
             const cap = wiredLimitCap(active) orelse return .{ .mode = mode, .target = null };
             const target = wiredFitTarget(active, WIRED_SLACK_BYTES, cap) orelse
                 return .{ .mode = mode, .target = null };

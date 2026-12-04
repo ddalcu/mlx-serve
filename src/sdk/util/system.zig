@@ -239,11 +239,8 @@ pub const return_lag_shared = @import("shared.zig").Shared(ReturnLagState, "mem_
 fn returnedNotShown(os_free: u64) u64 {
     if (comptime !is_macos) return 0;
     if (os_free == 0) return 0;
-    var active: usize = 0;
-    var pool: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active);
-    _ = mlx.mlx_get_cache_memory(&pool);
-    var footprint: u64 = @as(u64, active) +| pool;
+    const m = memoryNow();
+    var footprint: u64 = m.active +| m.pool;
     var now_ms = crt.monotonicMs();
     if (reading_override) |r| {
         footprint = r.footprint;
@@ -314,6 +311,7 @@ pub fn deviceWorkingSet() u64 {
 /// `getAvailableMemBytes` for a model load (`computeLoadAvailableBytes`). Other hosts' readings
 /// already count what their OS reclaims (Linux `MemAvailable`, Windows `ullAvailPhys`).
 pub fn getLoadAvailableMemBytes() u64 {
+    if (memoryOverrides().load_available) |v| return v;
     return memoryPool(mlx.weightsInDeviceMemory(), mlx.freeDeviceMemory(), hostLoadAvailableMemBytes());
 }
 

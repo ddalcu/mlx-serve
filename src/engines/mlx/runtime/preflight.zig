@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
+const system = @import("../../../sdk/util/system.zig");
 const ple_gpu = @import("../../../plugins/qwen4_exp/ple_gpu.zig");
 const gen_mod = @import("../../../host/media_jobs/gen.zig");
 const mtp_mod = @import("../../../sdk/spec/mtp/mtp.zig");
@@ -78,9 +79,7 @@ pub fn genLoadResidentBytes(media_peak: u64, bytes_on_disk: u64) u64 {
 
 /// Bytes MLX holds right now across every resident model (an allocator counter, safe off the inference thread).
 pub fn mlxActiveBytes() u64 {
-    var n: usize = 0;
-    _ = mlx.mlx_get_active_memory(&n);
-    return n;
+    return system.memoryNow().active;
 }
 
 /// The n-gram table is resident, wired, only on the `--ple-gpu` arm, and sits outside the
@@ -726,7 +725,6 @@ test "a sidecar bills its loaded width, and only an in-dir one is dropped to fit
 }
 
 test "load preflight: a load macOS can make room for is admitted; one beside another resident model is refused" {
-    const system = @import("../../../sdk/util/system.zig");
     const GB: u64 = 1024 * 1024 * 1024;
     const page: u64 = 16384;
     const total: u64 = 128 * GB;
@@ -781,7 +779,7 @@ test "memInsufficientForLoad: headroom + unknown-query guards" {
 }
 
 test "availForLoad: only a load that would be refused makes media residency let go" {
-    const overrides = @import("../../../sdk/util/system.zig").memoryOverrides();
+    const overrides = system.memoryOverrides();
     const saved = overrides.*;
     defer overrides.* = saved;
     overrides.load_available = 64 << 30;
