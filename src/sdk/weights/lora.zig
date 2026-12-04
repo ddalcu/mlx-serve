@@ -132,7 +132,7 @@ pub fn parseKey(key: []const u8) ?KeyInfo {
 // comment above for the taxonomy of naming schemes this covers.
 // ════════════════════════════════════════════════════════════════════════
 
-pub const Arch = enum { flux2, krea2, minimax_h3, qwen_image21, inkling2, qwen3_5, generic };
+pub const Arch = enum { flux2, krea2, minimax_h3, qwen_image21, inkling2, qwen3_5, bailing_hybrid, generic };
 
 /// Which piece of a fused up-projection a canonical target draws from, when
 /// the source tensor packs several linears together (BFL's fused QKV in
@@ -365,6 +365,26 @@ const qwen3_5_table = blk: {
     break :blk rows;
 };
 
+// Ling 3.0 (`bailing_hybrid`): mlx-lm's module paths under `layers.{}` (`model.layers.N` in its adapter files).
+// Routed experts and the router are not targets.
+const bailing_hybrid_table = blk: {
+    const modules = .{
+        "attention.q_proj",           "attention.k_proj",           "attention.v_proj",         "attention.g_proj",
+        "attention.f_proj",           "attention.b_proj",           "attention.o_proj",         "attention.q_a_proj",
+        "attention.q_b_proj",         "attention.kv_a_proj_with_mqa", "attention.kv_b_proj",    "attention.dense",
+        "mlp.gate_proj",              "mlp.up_proj",                "mlp.down_proj",            "mlp.shared_experts.gate_proj",
+        "mlp.shared_experts.up_proj", "mlp.shared_experts.down_proj",
+    };
+    const prefixes = .{ "layers.{}.", "model.layers.{}." };
+    var rows: [modules.len * prefixes.len]AliasRow = undefined;
+    var n = 0;
+    for (modules) |m| for (prefixes) |pfx| {
+        rows[n] = t("layers.{}." ++ m, pfx ++ m);
+        n += 1;
+    };
+    break :blk rows;
+};
+
 fn archTable(arch: Arch) []const AliasRow {
     return switch (arch) {
         .flux2 => &flux2_table,
@@ -373,6 +393,7 @@ fn archTable(arch: Arch) []const AliasRow {
         .qwen_image21 => &qwen_image21_table,
         .inkling2 => &inkling2_table,
         .qwen3_5 => &qwen3_5_table,
+        .bailing_hybrid => &bailing_hybrid_table,
         .generic => &.{},
     };
 }
@@ -2904,6 +2925,27 @@ test "qwen3_5 table maps mlx-lm's, Hugging Face's and a text pack's keys onto th
     }
     try testing.expect(!tableHasCanonical("layers.3.mlp.experts.0.gate_proj", .qwen3_5));
     try testing.expect(!tableHasCanonical("layers.0.mlp.not_a_projection", .qwen3_5));
+}
+
+test "bailing_hybrid table maps mlx-lm's Ling adapter keys onto the trunk's names; routed experts and the router are no target" {
+    const cases = [_]struct { key: []const u8, want: []const u8 }{
+        .{ .key = "model.layers.3.attention.q_a_proj.lora_a", .want = "layers.3.attention.q_a_proj" },
+        .{ .key = "model.layers.0.attention.f_proj.lora_b", .want = "layers.0.attention.f_proj" },
+        .{ .key = "model.layers.12.mlp.shared_experts.down_proj.lora_a", .want = "layers.12.mlp.shared_experts.down_proj" },
+        .{ .key = "layers.7.attention.dense.lora_b", .want = "layers.7.attention.dense" },
+    };
+    for (cases) |c| {
+        const info = parseKey(c.key).?;
+        var bufs: [MAX_FANOUT]CanonBuf = undefined;
+        var outs: [MAX_FANOUT]CanonMatch = undefined;
+        const matches = canonicalize(info.module, info.flat, .bailing_hybrid, &bufs, &outs);
+        try testing.expectEqual(@as(usize, 1), matches.len);
+        try testing.expectEqualStrings(c.want, matches[0].canon);
+        try testing.expect(tableHasCanonical(matches[0].canon, .bailing_hybrid));
+    }
+    try testing.expect(!tableHasCanonical("layers.3.mlp.switch_mlp.gate_proj", .bailing_hybrid));
+    try testing.expect(!tableHasCanonical("layers.3.mlp.gate", .bailing_hybrid));
+    try testing.expect(!tableHasCanonical("layers.3.self_attn.q_proj", .bailing_hybrid));
 }
 
 test "loadPeft: an mlx-lm adapter loads in Ref's orientation at its own scale; a stray or half pair refuses" {
