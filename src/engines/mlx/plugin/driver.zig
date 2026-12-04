@@ -2057,16 +2057,20 @@ pub fn resumePrompt(xfm: *const Transformer, ctx: *ForwardCtx, prompt: []const u
     return @min(n, prompt.len -| 1);
 }
 
-/// Bytes a served model's own conversation state holds now (`CacheHooks.state_bytes`); 0 without one.
-/// The model's per-slot arrays beside the engine's caches (`CacheHooks.slot_arrays`), from the `at`-th into `out`; 0
-/// from a model without the hook.
+/// The model's per-slot arrays beside the engine's caches (`CacheHooks.slot_arrays`), from the `at`-th into `out`
+/// (at most 64 per call); 0 from a model without the hook. The hook fills the ABI's handles and each crosses by value.
 pub fn auxSlotArrays(xfm: *const Transformer, slot: u32, at: u32, out: []Array) u32 {
     const b = xfm.plugin orelse return 0;
     const f = b.table.cache.slotArrays() orelse return 0;
-    const n = f(b.model, slot, at, @ptrCast(out.ptr), @intCast(out.len));
-    return @min(n, @as(u32, @intCast(out.len)));
+    var got: [64]abi.Array = undefined;
+    const cap: u32 = @intCast(@min(out.len, got.len));
+    @memset(got[0..cap], .{});
+    const n = @min(f(b.model, slot, at, &got, cap), cap);
+    for (out[0..n], got[0..n]) |*dst, x| dst.* = .{ .ctx = x.ctx };
+    return n;
 }
 
+/// Bytes a served model's own conversation state holds now (`CacheHooks.state_bytes`); 0 without one.
 pub fn stateBytes(xfm: *const Transformer) u64 {
     const b = xfm.plugin orelse return 0;
     const f = b.table.cache.state_bytes orelse return 0;
@@ -2612,7 +2616,7 @@ const AuxFake = struct {
 test "a plugin whose cache table predates slot_arrays lists no per-slot arrays; one with it lists them, capped" {
     const t = std.testing;
     const S = struct {
-        fn list(_: *anyopaque, slot: u32, at: u32, out: [*]Array, cap: u32) callconv(.c) u32 {
+        fn list(_: *anyopaque, slot: u32, at: u32, out: [*]abi.Array, cap: u32) callconv(.c) u32 {
             if (slot != 7 or at != 0) return 0;
             for (out[0..@min(cap, 3)], 0..) |*a, i| a.* = .{ .ctx = @ptrFromInt(0x100 + i) };
             return 3;

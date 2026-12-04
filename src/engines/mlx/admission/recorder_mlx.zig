@@ -3,7 +3,6 @@
 //! ledger's `Right` (`ledger.zig`). With the recorder off its scope, move and close calls return at once, so the
 //! interface records nothing.
 
-const std = @import("std");
 const ops = @import("../../../mlx/ops.zig");
 const accounts = @import("accounts.zig");
 
@@ -14,12 +13,6 @@ extern "c" fn mlx_account_scope_set(id: u32) u32;
 extern "c" fn mlx_account_move_arrays(arrs: [*]const ops.Array, n: usize, to: u32, moved: ?*u64) c_int;
 extern "c" fn mlx_account_close(id: u32, heir: u32) u64;
 extern "c" fn mlx_account_reset_peak(id: u32) void;
-
-comptime {
-    // An `mlx_array` is one pointer (its ctx): the opaque handles are its layout.
-    std.debug.assert(@sizeOf(ops.Array) == @sizeOf(accounts.Recorder.Array));
-    std.debug.assert(@alignOf(ops.Array) == @alignOf(accounts.Recorder.Array) and @offsetOf(ops.Array, "ctx") == 0);
-}
 
 pub fn recorder() accounts.Recorder {
     return .{ .ctx = null, .vt = &vt };
@@ -46,9 +39,17 @@ fn scopeGet(_: ?*anyopaque) u32 {
 }
 fn moveArrays(_: ?*anyopaque, arrays: []const accounts.Recorder.Array, to: u32) u64 {
     if (!rec.on() or arrays.len == 0) return 0;
-    const arrs: [*]const ops.Array = @ptrCast(arrays.ptr);
+    // Each opaque handle crosses back by value, a chunk at a time.
+    var chunk: [256]ops.Array = undefined;
     var moved: u64 = 0;
-    if (mlx_account_move_arrays(arrs, arrays.len, to, &moved) != 0) return 0;
+    var i: usize = 0;
+    while (i < arrays.len) : (i += chunk.len) {
+        const k = @min(chunk.len, arrays.len - i);
+        for (chunk[0..k], arrays[i..][0..k]) |*dst, a| dst.* = .{ .ctx = a };
+        var m: u64 = 0;
+        if (mlx_account_move_arrays(&chunk, k, to, &m) != 0) return moved;
+        moved += m;
+    }
     return moved;
 }
 fn close(_: ?*anyopaque, id: u32, heir: u32) u64 {

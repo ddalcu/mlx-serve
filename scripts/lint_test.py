@@ -118,6 +118,33 @@ class Hygiene(unittest.TestCase):
         ok = HDR + "fn f(parent: *ops.Graph, x: Array) !Array {\n    var g = parent.scope();\n    defer g.deinit();\n    return parent.keep(try g.add(x, x));\n}\n"
         self.assertEqual(count("graph-scope", {"src/sdk/x.zig": ok}), 0)
 
+    def test_extern_twin_layouts(self):
+        stat = "pub const Stat = extern struct {\n    bytes: u64,\n    peak: u64 = 0,\n};\n"
+        twin = "const Figures = extern struct { bytes: u64, peak: u64 };\n"
+        self.assertEqual(count("extern-twin", {"src/mlx/a.zig": HDR + stat, "src/engines/mlx/b.zig": HDR + twin}), 2)
+        other = "const Figures = extern struct { bytes: u64, peak: u32 };\n"
+        self.assertEqual(count("extern-twin", {"src/mlx/a.zig": HDR + stat, "src/engines/mlx/b.zig": HDR + other}), 0)
+        # The ABI's two sides repeat each other's handles on purpose.
+        sides = {"src/mlx/ffi.zig": HDR + "pub const mlx_array = extern struct { ctx: ?*anyopaque };\n",
+                 "src/abi/common.zig": HDR + "pub const Array = extern struct { ctx: ?*anyopaque = null };\n"}
+        self.assertEqual(count("extern-twin", sides), 0)
+        self.assertEqual(count("extern-twin", {**sides, "src/engines/mlx/c.zig": HDR + "const H = extern struct { ctx: ?*anyopaque };\n"}), 1)
+
+    def test_extern_twin_c_types(self):
+        imp = HDR + 'const mlx = @import("../../mlx/ffi.zig");\nconst ops = @import("../../mlx/ops.zig");\nconst Array = mlx.mlx_array;\n'
+        bad = imp + ("fn list(_: *anyopaque, out: [*]Array, cap: u32) callconv(.c) u32 {\n    return cap;\n}\n"
+                     "const Get = *const fn (\n    a: ops.Array,\n) callconv(.c) bool;\n"
+                     "fn mv(xs: []const ?*anyopaque) void {\n    const arrs: [*]const ops.Array = @ptrCast(xs.ptr);\n    _ = arrs;\n}\n")
+        self.assertEqual(count("extern-twin", {"src/engines/mlx/x.zig": bad}), 3)
+        arg = imp + "fn aux(out: []Array) u32 {\n    return f(@ptrCast(out.ptr), @intCast(out.len));\n}\n"
+        self.assertEqual(count("extern-twin", {"src/engines/mlx/x.zig": arg}), 1)
+        other_fn = imp + "fn a(out: []Array) void {\n    _ = out;\n}\nfn b(out: []u8) void {\n    g(@ptrCast(out.ptr));\n}\n"
+        self.assertEqual(count("extern-twin", {"src/engines/mlx/x.zig": other_fn}), 0)
+        ok = imp + ("fn list(_: *anyopaque, out: [*]abi.Array, cap: u32) callconv(.c) u32 {\n    return cap;\n}\n"
+                    "fn body(res: *mlx.mlx_vector_array, in: mlx.mlx_vector_array, p: ?*anyopaque) callconv(.c) c_int {\n    return 0;\n}\n"
+                    "fn take(a: Array) abi.Array {\n    return .{ .ctx = a.ctx };\n}\n")
+        self.assertEqual(count("extern-twin", {"src/engines/mlx/x.zig": ok}), 0)
+
 
 class PinsForksRatchets(unittest.TestCase):
     def test_split_root_test_import(self):

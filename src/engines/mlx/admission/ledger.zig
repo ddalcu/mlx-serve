@@ -503,8 +503,8 @@ const Walk = struct {
                 w.failed = true;
             };
         } else {
-            // An `mlx_array` is the recorder's opaque array (`recorder_mlx.zig` asserts the layout).
-            const arrays: [*]const accounts.Recorder.Array = @ptrCast(&w.buf);
+            var arrays: [w.buf.len]accounts.Recorder.Array = undefined;
+            for (arrays[0..w.n], w.buf[0..w.n]) |*dst, a| dst.* = recorder_mlx.arr(a);
             _ = w.l.move(w.ev, arrays[0..w.n], w.to);
         }
         w.n = 0;

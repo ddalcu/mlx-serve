@@ -104,6 +104,9 @@ MLX errors + threads:
 - **On Linux a thread's static TLS comes out of its stack**: std's 256 KiB thread-local signal stack made a 64 KiB `stack_size` an EINVAL that Zig treats as `unreachable`; explicit stacks are 1 MiB.
 - **A weight is LAZY until evaluated**: force-eval at init; `mlx_compile` re-runs a CAPTURED lazy load per call.
 - **Ownership by PROVENANCE, never content** (`{slice, owned}`).
+- **One C value, one Zig type per side**: `abi.Array` and `mlx_array` share a layout but cross only by a per-value
+  `.{ .ctx = x.ctx }` (`plugin/driver.zig`), never a slice `@ptrCast` or a hook typed with MLX's array; a C struct gets one
+  extern declaration. Guard: lint `extern-twin`.
 
 ## Attention, spec decode, sampling, kernels
 

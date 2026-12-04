@@ -4,3 +4,4 @@ pin-unmatched
 test-root-split
 source-scan-test
 history-comment
+extern-twin

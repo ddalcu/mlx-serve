@@ -54,6 +54,8 @@ RULES = [
     ("pin-unmatched", "a scripts/lint_pins.txt line no file matches (a `!` line: one some file holds)"),
     ("test-root-split", "a test file src/tests.zig imports that no -Dunits root (src/tests_<suite>.zig) imports"),
     ("file-over-cap", f"a file over {SOFT_CAP} production lines"),
+    ("extern-twin", "a second Zig type for one C value: an extern struct repeating another's fields outside the ABI's "
+                    "two sides, a C function type naming MLX's array, or a @ptrCast between array-handle slices"),
 ]
 RULE_IDS = [r for r, _ in RULES]
 
@@ -380,6 +382,128 @@ def r_graph_scope(f, ctx):
             yield i, f"fn {m.group(2)}"
 
 
+# The plugin ABI's two sides. src/abi/ does not import MLX, so its handles repeat src/mlx/ffi.zig's layouts on purpose;
+# a value crosses between them only by a per-value copy (`.{ .ctx = x.ctx }`, plugin/driver.zig).
+ABI_SIDES = ("src/abi", "src/mlx/ffi.zig")
+EXTERN_STRUCT = re.compile(r'\bextern\s+struct\s*\{')
+DECL_NAME = re.compile(r'(?:const|var)\s+(\w+)\s*(?::[^=]*)?=\s*$')
+MEMBER_KEYWORD = re.compile(r'^(?:pub|const|var|fn|comptime|test|usingnamespace|export|extern|inline)\b')
+FIELD = re.compile(r'^(\w+)\s*:\s*(.+)$', re.S)
+C_FN = re.compile(r'\bfn\b[^;{]*?callconv\(\.c\)[^{,;=]*', re.S)
+HANDLE_SLICE_CAST = re.compile(r'@ptrCast\b.*\[\*?\](?:const\s+)?(?:\w+\.)*(?:Array|mlx_array)\b'
+                               r'|\[\*?\](?:const\s+)?(?:\w+\.)*(?:Array|mlx_array)\b.*@ptrCast\b')
+# A name declared as a slice, many-pointer or fixed array of array handles (`out: []Array`, `var buf: [64]ops.Array`).
+HANDLE_SLICE_DECL = re.compile(r'(\w+)\s*:\s*\[[*\d\w]*\](?:const\s+)?(?:\w+\.)*(?:Array|mlx_array)\b')
+MLX_ARRAY_MODULES = ("src/mlx/ops.zig", "src/sdk/bases/block.zig")
+# Twins main already holds, listed until their owners fold them: the ANE engine's copy of abi's AneIo, and two copies
+# of macOS's struct statfs. A new twin is not added here; it gets one type.
+EXTERN_TWIN_KNOWN = {("src/engines/ane/rt.zig", "Io"), ("src/plugins/deepseek_v41/prompt/engram_direct.zig", "Statfs"),
+                     ("src/sdk/weights/streamed/expert/io.zig", "Statfs")}
+# Slice casts main already holds, by enclosing fn: HostGpu's shim calls in the host.
+EXTERN_TWIN_KNOWN_CASTS = {("src/host/plugin_host_impl.zig", "arrays"), ("src/host/plugin_host_impl.zig", "wait"),
+                           ("src/host/plugin_host_impl.zig", "signal")}
+
+
+def split_members(body):
+    """A container body's top-level members: split at depth-0 `,` and `;`, and after a depth-0 `}`."""
+    out, cur, depth = [], [], 0
+    for ch in body:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        if depth == 0 and ch in ",;":
+            out.append("".join(cur)); cur = []
+            continue
+        cur.append(ch)
+        if depth == 0 and ch == "}":
+            out.append("".join(cur)); cur = []
+    out.append("".join(cur))
+    return out
+
+
+def extern_layouts(f):
+    """(line index, name, fields) per extern struct in f; fields = ((name, type with whitespace dropped), ...)."""
+    text = "\n".join(f.code)
+    for m in EXTERN_STRUCT.finditer(text):
+        depth, k = 1, m.end()
+        while k < len(text) and depth:
+            depth += {"{": 1, "}": -1}.get(text[k], 0)
+            k += 1
+        fields = []
+        for mem in split_members(text[m.end():k - 1]):
+            mem = mem.strip()
+            fm = FIELD.match(mem)
+            if not mem or MEMBER_KEYWORD.match(mem) or not fm:
+                continue
+            ty = re.split(r'=(?![=>])', fm.group(2), maxsplit=1)[0]
+            fields.append((fm.group(1), re.sub(r'\s+', "", ty)))
+        if fields:
+            i = text.count("\n", 0, m.start())
+            line_start = text.rfind("\n", 0, m.start()) + 1
+            dn = DECL_NAME.search(text[line_start:m.start()])
+            yield i, dn.group(1) if dn else "(anonymous)", tuple(fields)
+
+
+def extern_twins(srcs):
+    """(path, line index, message) per extern struct outside ABI_SIDES whose fields repeat another extern struct's:
+    two Zig types for one C value, which then meet through a cast or refuse to (an `@bitCast` between them)."""
+    groups = collections.defaultdict(list)
+    for f in srcs:
+        for i, name, fields in extern_layouts(f):
+            groups[fields].append((f.path, i, name))
+    for decls in groups.values():
+        if len(decls) < 2:
+            continue
+        for path, i, name in decls:
+            if under(path, *ABI_SIDES) or (path, name) in EXTERN_TWIN_KNOWN:
+                continue
+            op, oi, on = next(d for d in decls if d[:2] != (path, i))
+            yield path, i, f"{name} repeats {op}:{oi + 1} {on}'s fields: one C value gets one Zig type"
+
+
+def mlx_array_names(f):
+    """A regex for the names this file gives MLX's array: `x.mlx_array`, `ops.Array` through any alias of an
+    MLX_ARRAY_MODULES import, and local consts naming either."""
+    mods = {a for _, a, d in f.imports if a and d in MLX_ARRAY_MODULES}
+    alts = [r'\b\w+\.mlx_array\b'] + [rf'(?<![.\w]){re.escape(a)}\.Array\b' for a in sorted(mods)]
+    pat = re.compile("|".join(alts))
+    local = set()
+    for l, c in zip(f.lines, f.code):
+        m = re.match(r'\s*(?:pub\s+)?const\s+(\w+)\s*=\s*(.+?);', c)
+        if m and (pat.search(m.group(2)) or re.search(r'@import\("[^"]*(?:mlx/ops|bases/block)\.zig"\)\.Array\b', l)):
+            local.add(m.group(1))
+    alts += [rf'(?<![.\w]){re.escape(a)}\b' for a in sorted(local)]
+    return re.compile("|".join(alts))
+
+
+def r_extern_twin(f, ctx):
+    """Per file: a C function type naming MLX's array (the ABI's C hooks take abi.Array; MLX's closures take
+    mlx_vector_array), and a @ptrCast on a line naming a slice of array handles, or of one its fn declares as such
+    (copy `.ctx` per value instead)."""
+    if under(f.path, *ABI_SIDES):
+        return
+    text = "\n".join(f.code)
+    if "callconv(.c)" in text:
+        names = mlx_array_names(f)
+        for m in C_FN.finditer(text):
+            hit = names.search(m.group(0))
+            if hit:
+                at = text.count("\n", 0, m.start())
+                yield at, f"C function type names {hit.group(0)}: an ABI hook takes abi.Array"
+    fn_start, fn_name = 0, ""
+    for i, c in enumerate(f.code):
+        m = census.FN_OPEN.match(f.lines[i])
+        if m:
+            fn_start, fn_name = i, m.group(2)
+        if "@ptrCast" not in c or (f.path, fn_name) in EXTERN_TWIN_KNOWN_CASTS:
+            continue
+        held = {d.group(1) for d in HANDLE_SLICE_DECL.finditer("\n".join(f.code[fn_start:i + 1]))}
+        arg = held and re.search(r'@ptrCast\(\s*&?(?:' + "|".join(sorted(held)) + r')(?:\.ptr)?\s*\)', c)
+        if HANDLE_SLICE_CAST.search(c) or arg:
+            yield i, "@ptrCast between array-handle slices: copy `.ctx` per value"
+
+
 def r_file_over_cap(f, ctx):
     if f.prod_lines > SOFT_CAP:
         yield 0, f"{f.prod_lines} production lines"
@@ -403,6 +527,7 @@ FILE_RULES = {
     "source-scan-test": r_source_scan_test,
     "graph-scope": r_graph_scope,
     "file-over-cap": r_file_over_cap,
+    "extern-twin": r_extern_twin,
 }
 
 
@@ -497,9 +622,10 @@ def run(files, pins_text, enforced):
     plugins = sorted({plugin_of(p) for p in files if plugin_of(p)})
     ctx = Ctx(plugins)
     viol = {r: [] for r in RULE_IDS}  # (path, line index, message, in test)
-    prod_by_folder, fork_list = collections.Counter(), []
+    prod_by_folder, fork_list, srcs = collections.Counter(), [], []
     for path in sorted(files):
         f = Src(path, files[path])
+        srcs.append(f)
         prod_by_folder[folder_of(path)] += f.prod_lines
         for rid, rule in FILE_RULES.items():
             for i, msg in rule(f, ctx):
@@ -510,6 +636,9 @@ def run(files, pins_text, enforced):
         viol["pin-unmatched"].append((PINS, n - 1, msg, False))
     for i, msg in split_root_gaps(files):
         viol["test-root-split"].append((FULL_TEST_ROOT, i, msg, True))
+    by_path = {f.path: f for f in srcs}
+    for path, i, msg in extern_twins(srcs):
+        viol["extern-twin"].append((path, i, msg, by_path[path].is_test[i]))
     return {"viol": viol, "prod_by_folder": prod_by_folder, "forks": fork_list, "enforced": enforced,
             "files": len(files)}
 
