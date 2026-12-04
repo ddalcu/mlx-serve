@@ -105,8 +105,8 @@ inline fn layerNorm(x: mlx.mlx_array, w: mlx.mlx_array, b: mlx.mlx_array, s: S) 
     return keepDtype(o, x, s);
 }
 /// MLX's fast norms return the promoted dtype of x and their params, so the f32 params
-/// (`normVec`) would run every f16 activation after a norm in f32.
-fn keepDtype(o: mlx.mlx_array, x: mlx.mlx_array, s: S) !mlx.mlx_array {
+/// (`normVec`) would run every f16 activation after a norm in f32. Every norm in the plugin casts through this.
+pub fn keepDtype(o: mlx.mlx_array, x: mlx.mlx_array, s: S) !mlx.mlx_array {
     const dt = mlx.mlx_array_dtype(x);
     if (mlx.mlx_array_dtype(o) == dt) return o;
     defer _ = mlx.mlx_array_free(o);

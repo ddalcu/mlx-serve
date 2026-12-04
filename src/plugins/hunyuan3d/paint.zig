@@ -31,6 +31,7 @@ const model_mod = @import("../../sdk/weights/load.zig");
 
 const Weights = model_mod.Weights;
 const S = mlx.mlx_stream;
+const hy3d = @import("hunyuan3d.zig");
 const graph_call = @import("../../sdk/media/graph_call.zig").call;
 const ops = @import("../../mlx/ops.zig");
 const conv_blk = @import("../../sdk/blocks/vae/conv.zig");
@@ -132,6 +133,23 @@ pub const Scheduler = struct {
 // ════════════════════════════════════════════════════════════════════════
 
 const testing = std.testing;
+
+test "hy3d-paint: layerNorm keeps an f16 activation f16 under its f32 params" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var x = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x);
+    try mlx.check(mlx.mlx_ones(&x, &[_]c_int{ 2, 8 }, 2, .float16, s));
+    var w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w);
+    try mlx.check(mlx.mlx_ones(&w, &[_]c_int{8}, 1, .float32, s));
+    var b = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(b);
+    try mlx.check(mlx.mlx_zeros(&b, &[_]c_int{8}, 1, .float32, s));
+    const ln = try layerNorm(x, w, b, 1e-6, s);
+    defer _ = mlx.mlx_array_free(ln);
+    try testing.expectEqual(mlx.mlx_dtype.float16, mlx.mlx_array_dtype(ln));
+}
 
 test "hy3d-paint scheduler: zero-SNR alphas table matches diffusers" {
     const a = testing.allocator;
@@ -240,7 +258,7 @@ inline fn silu(x: mlx.mlx_array, s: S) !mlx.mlx_array {
 inline fn layerNorm(x: mlx.mlx_array, w: mlx.mlx_array, b: mlx.mlx_array, eps: f32, s: S) !mlx.mlx_array {
     var o = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_fast_layer_norm(&o, x, w, b, eps, s));
-    return o;
+    return hy3d.keepDtype(o, x, s);
 }
 fn scalarF(v: f32) mlx.mlx_array {
     return mlx.mlx_array_new_float(v);
