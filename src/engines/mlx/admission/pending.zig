@@ -15,10 +15,10 @@ const port = @import("port.zig");
 
 /// Cold bill against live memory; the gated arch runs its own warm pass inside `runPrefill`.
 pub fn slotHoldsForMemory(sch: *Scheduler, slot: *Slot) bool {
-    const cfg = slot.model.config orelse return false;
-    if (cfg.longCtxGated()) return false;
-    if (slot.model.transformer == null) return false;
-    const numbers_fn = scheduler_mod.prefill_admission_numbers orelse return false;
+    const cfg = slot.model.config orelse return holdUnbilled(slot);
+    if (cfg.longCtxGated()) return holdUnbilled(slot);
+    if (slot.model.transformer == null) return holdUnbilled(slot);
+    const numbers_fn = scheduler_mod.prefill_admission_numbers orelse return holdUnbilled(slot);
     // A prefill hosting a nested admission holds memory but is in no list: it is company too.
     const live = liveDecodingCount(sch) + @intFromBool(sch.boundary_outer != null);
     if (live == 0) sch.promise_ledger = .{};
@@ -32,7 +32,7 @@ pub fn slotHoldsForMemory(sch: *Scheduler, slot: *Slot) bool {
         }
     };
     var hold: Hold = .{ .fits = admissionFits(bill[0], bill[1], sch.promise_ledger.outstanding(active_now), sch.gen_reserve_bytes, live) };
-    const verdict = port.claim(.prompt_hold, &.{ .ctx = &hold, .fits = Hold.fitsNow, .company = live > 0 or sch.gen_reserve_bytes > 0 });
+    const verdict = port.claim(.prompt_hold, &.{ .ctx = &hold, .fits = Hold.fitsNow, .company = live > 0 or sch.gen_reserve_bytes > 0, .bytes = bill[0], .owner = slot.admission });
     if (verdict != .wait) {
         if (slot.memory_promised == 0) {
             slot.memory_promised = bill[0];
@@ -45,6 +45,12 @@ pub fn slotHoldsForMemory(sch: *Scheduler, slot: *Slot) bool {
         log.info("[admission] held: {d} tokens do not fit beside {d} live request(s) and {d} MB of media job; waiting for one to finish\n", .{ slot.full_prompt.len, live, sch.gen_reserve_bytes >> 20 });
     }
     return true;
+}
+
+/// A hold the caller has no bill for (the gated arch bills inside `runPrefill`; a harness installs none): the port
+/// still decides, on the claim alone.
+fn holdUnbilled(slot: *Slot) bool {
+    return port.claim(.prompt_hold, &.{ .ctx = slot, .owner = slot.admission }) == .wait;
 }
 
 pub fn releasePromise(sch: *Scheduler, slot: *Slot) void {

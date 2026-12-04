@@ -216,6 +216,8 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
         if (s.prefix_cache) |hc| hc.releaseCheckout(@intFromPtr(s), "slot cleanup");
         releasePluginSlot(s);
         if (s.model.transformer) |xfm| if (xfm.qwen4Trunk()) |t| t.resetQsaPooledRope();
+        // The one end of every slot: its owner record finishes with the bytes it named.
+        @import("../admission/port.zig").finish(s.admission);
         s.deinit();
     }
     if (cleanup_n > 0) {

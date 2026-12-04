@@ -245,7 +245,13 @@ pub fn flushOwedDiskSlices(sch: *Scheduler) prefix_cache_mod.FlushResult {
     var owed: [16]prefix_cache_mod.FlushTarget = undefined;
     var result: prefix_cache_mod.FlushResult = .done;
     for (owed[0..diskCaches(sch, &owed, true)]) |o| {
-        const slice = if (admitModuleStaging(sch, o.hc)) o.hc.flushOwedSlice(o.s) else .busy;
+        // Each slice is its own staging job, with its own owner record.
+        const owner = port.open(.ssd_staging);
+        defer port.finish(owner);
+        const slice = if (admitModuleStaging(sch, o.hc, owner)) blk: {
+            port.pass(owner);
+            break :blk o.hc.flushOwedSlice(o.s);
+        } else .busy;
         if (slice == .progress) result = .progress;
         if (slice == .busy and result != .progress) result = .busy;
         if (slice == .quiet and result == .done) result = .quiet;
@@ -280,8 +286,10 @@ const ModuleStagingProbe = struct {
     }
 };
 
-fn admitModuleStaging(sch: *Scheduler, hc: *prefix_cache_mod.HotPrefixCache) bool {
-    if (hc.nextModuleStagingBytes() == 0) return true;
+fn admitModuleStaging(sch: *Scheduler, hc: *prefix_cache_mod.HotPrefixCache, owner: port.Owner) bool {
+    const need = hc.nextModuleStagingBytes();
+    // A slice that stages nothing has no test of its own.
+    if (need == 0) return port.claim(.ssd_staging, &.{ .ctx = hc, .owner = owner }) == .admit;
     const cfg = cacheConfig(sch, hc) orelse return false;
     var probe: ModuleStagingProbe = .{ .sch = sch, .hc = hc, .cfg = cfg };
     const Claim = struct {
@@ -295,7 +303,7 @@ fn admitModuleStaging(sch: *Scheduler, hc: *prefix_cache_mod.HotPrefixCache) boo
             return report.admitted;
         }
     };
-    return port.claim(.ssd_staging, &.{ .ctx = &probe, .fits = Claim.fits, .hooks = .{ .evict = Claim.evict } }) == .admit;
+    return port.claim(.ssd_staging, &.{ .ctx = &probe, .fits = Claim.fits, .hooks = .{ .evict = Claim.evict }, .bytes = need, .owner = owner }) == .admit;
 }
 
 fn cacheConfig(sch: *Scheduler, hc: *prefix_cache_mod.HotPrefixCache) ?*const model_mod.ModelConfig {

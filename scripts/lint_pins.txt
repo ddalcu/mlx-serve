@@ -173,3 +173,19 @@ src/engines/mlx/runtime/media_runner.zig	!GpuMemoryCeiling(	a memory decision re
 src/host/http/request.zig	!GpuMemoryCeiling(	a memory decision reads its ceiling through the admission port
 src/engines/mlx/cluster/distributed.zig	!status.getAvailableMemBytes()	cluster placement reads host RAM through the admission port
 src/engines/mlx/runtime/preflight.zig	!status.getLoadAvailableMemBytes()	the load preflight reads host RAM through the admission port
+# A plugin's GPU room comes from the host table (`Request.gpu_room`), never its own live reading.
+src/plugins/trellis2/plugin.zig	!mlx.mlx_get_active_memory(	a media job's room comes from the host table
+src/plugins/trellis2/plugin.zig	!mlx.maxRecommendedWorkingSet()	a media job's room comes from the host table
+src/plugins/moss_image/plugin.zig	!mlx.mlx_get_active_memory(	a media job's room comes from the host table
+src/plugins/moss_image/plugin.zig	!mlx.maxRecommendedWorkingSet()	a media job's room comes from the host table
+src/plugins/qwen_image/plugin.zig	!mlx.mlx_get_active_memory(	a media job's room comes from the host table
+src/plugins/qwen_image/plugin.zig	!mlx.maxRecommendedWorkingSet()	a media job's room comes from the host table
+src/plugins/ming_image/plugin.zig	!mlx.mlx_get_active_memory(	a media job's room comes from the host table
+src/plugins/ming_image/plugin.zig	!mlx.maxRecommendedWorkingSet()	a media job's room comes from the host table
+src/plugins/minimax_h3/plugin.zig	!mlx.mlx_get_active_memory(	a media job's room comes from the host table
+src/plugins/minimax_h3/plugin.zig	!mlx.maxRecommendedWorkingSet()	a media job's room comes from the host table
+src/plugins/minimax_h3_image/plugin.zig	!mlx.mlx_get_active_memory(	a media job's room comes from the host table
+src/plugins/minimax_h3_image/plugin.zig	!mlx.maxRecommendedWorkingSet()	a media job's room comes from the host table
+src/plugins/*.zig	!job.gpuHeadroom()	a media job's room is the request's (job.gpuHeadroom(req))
+src/host/registry/registry.zig	mlx_engine.api().admission.registryGate()	the registry's caps are the admission port's to decide
+src/engines/mlx/runtime/loop.zig	@import("../admission/port.zig").finish(s.admission);	every slot's owner record finishes at its one cleanup

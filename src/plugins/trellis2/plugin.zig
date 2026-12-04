@@ -103,7 +103,7 @@ pub fn parseOpts(body: *const job.Body, has_512: bool) Parsed {
 /// A resolution whose peak exceeds what the GPU can still take, refused by name with both numbers.
 pub fn resolutionRefusal(req: *const abi.Request, resolution: u32) ?Verdict {
     const need = config.peakBytes(resolution);
-    const room = job.gpuHeadroom();
+    const room = job.gpuHeadroom(req);
     if (need <= room) return null;
     const gb: f64 = 1 << 30;
     return req.refuseFmt(.unsupported, "this resolution needs more GPU memory than is free: send a lower 'resolution'", "resolution {d} needs ~{d:.1} GB of free GPU memory but {d:.1} GB is free: send a lower 'resolution' (1024 needs ~{d:.0} GB)", .{

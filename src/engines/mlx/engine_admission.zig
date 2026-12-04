@@ -16,6 +16,8 @@ pub const table: abi.Admission = .{
     .cache_budget = cacheBudget,
     .admit = admit,
     .import_fits = importFits,
+    .registry_gate = @import("admission/engine_hooks.zig").registryGate,
+    .job_room = @import("admission/engine_hooks.zig").jobRoom,
 };
 
 fn config(model: *const anyopaque) *const ModelConfig {

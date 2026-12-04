@@ -153,8 +153,9 @@ fn mainBefore(site: port.Site, w: *World) port.Verdict {
         },
         // the tail, the export read-back, the receiver check, the upload pre-check: the room as it is.
         .peer_import_tail, .peer_export_readback, .peer_export_receiver, .peer_import_upload => if (w.fitsNow()) .admit else .refuse,
-        // loadAfterUnloadingIdle: try, and on a memory refusal unload one idle model and try again.
-        .load_retry => blk: {
+        // loadAfterUnloadingIdle: try, and on a memory refusal unload one idle model and try again. planEvictionsLocked:
+        // while the caps do not hold, plan out the oldest idle model; none left refuses.
+        .load_retry, .registry_gate => blk: {
             while (!w.fitsNow()) if (!w.unloadOne()) break :blk .refuse;
             break :blk .admit;
         },
@@ -239,7 +240,7 @@ fn portAsk(site: port.Site, w: *World) port.Ask {
         .module_restore, .ssd_staging => .{ .ctx = w, .fits = H.fits, .hooks = .{ .evict = H.evictFree } },
         .peer_import => .{ .ctx = w, .fits = H.fits, .fits_alone = H.fitsAloneImport, .hooks = .{ .evict = H.evictFree } },
         .peer_import_tail, .peer_export_readback, .peer_export_receiver, .peer_import_upload => .{ .ctx = w, .fits = H.fits },
-        .load_retry => .{ .ctx = w, .fits = H.fits, .hooks = .{ .unload_idle = H.unload } },
+        .load_retry, .registry_gate => .{ .ctx = w, .fits = H.fits, .hooks = .{ .unload_idle = H.unload } },
         .load_ram => .{ .ctx = w, .fits = H.fits, .fits_alone = H.fitsAloneRam, .hooks = .{ .unload_idle = H.unloadPlan } },
         .load_preflight => .{ .ctx = w, .fits = H.fits, .hooks = .{ .media = H.residencyOnly } },
         .peer_export_copy, .media_job => .{ .ctx = w, .bytes = w.need },
@@ -248,7 +249,12 @@ fn portAsk(site: port.Site, w: *World) port.Ask {
 }
 
 fn throughPort(site: port.Site, w: *World) port.Verdict {
-    const ask = portAsk(site, w);
+    return throughPortAs(site, w, .none);
+}
+
+fn throughPortAs(site: port.Site, w: *World, owner: port.Owner) port.Verdict {
+    var ask = portAsk(site, w);
+    ask.owner = owner;
     return switch (port.spec(site).kind) {
         .claim => port.claim(site, &ask),
         .alone => if (port.alone(site, &ask)) .admit else .refuse,
@@ -258,10 +264,10 @@ fn throughPort(site: port.Site, w: *World) port.Verdict {
 
 /// Every site that admits, waits or refuses.
 const decision_sites = [_]port.Site{
-    .prompt,           .prompt_precheck,      .prompt_hold,        .module_restore,
-    .ssd_staging,      .peer_import,          .peer_import_tail,   .peer_export_readback,
-    .peer_export_copy, .load_retry,           .load_ram,           .load_preflight,
-    .media_job,        .peer_export_receiver, .peer_import_upload,
+    .prompt,           .prompt_precheck, .prompt_hold,          .module_restore,
+    .ssd_staging,      .peer_import,     .peer_import_tail,     .peer_export_readback,
+    .peer_export_copy, .load_retry,      .load_ram,             .load_preflight,
+    .media_job,        .registry_gate,   .peer_export_receiver, .peer_import_upload,
 };
 
 /// The worlds every site runs in: fits outright, fits after media, after a takeover, after evictions, only after the
@@ -400,4 +406,103 @@ test "no change: the asker-less deciders run main's step once" {
     var q: R = .{};
     port.reclaim(.squeezed_media_unload, &.{ .ctx = &q, .unload_idle = R.unload });
     try testing.expectEqual(@as(usize, 1), q.unloads);
+}
+
+test "the owner lifecycle: every (state, event) pair moves as the table says, and finished has no exits" {
+    const L = port.Life;
+    const E = port.LifeEvent;
+    const want = struct {
+        fn of(from: L, e: E) ?L {
+            return switch (from) {
+                .claimed => switch (e) {
+                    .admit => .admitted,
+                    .refuse, .finish => .finished,
+                    .pass, .end => null,
+                },
+                .admitted => switch (e) {
+                    .admit => .admitted,
+                    .refuse, .finish => .finished,
+                    .pass => .passing,
+                    .end => null,
+                },
+                .passing => switch (e) {
+                    .admit => .passing,
+                    .pass => null,
+                    .refuse, .finish => .finished,
+                    .end => .admitted,
+                },
+                .finished => null,
+            };
+        }
+    }.of;
+    for (std.enums.values(L)) |from| for (std.enums.values(E)) |e| {
+        if (want(from, e)) |to| {
+            try testing.expectEqual(to, try port.life.apply(from, e));
+        } else try testing.expectError(error.Refused, port.life.apply(from, e));
+    };
+    try testing.expect(port.life.terminal(.finished));
+}
+
+test "no change: main's policy decides every site the same with an owner through its whole life" {
+    port.usePolicy(&policy_main.policy);
+    defer port.useMachine();
+    port.useFixed(.{ .active = 32, .live_ceiling = 40, .idle_ceiling = 36, .static_ceiling = 64, .context_ceiling = 56 });
+    const refused_before = port.refusedMoves();
+    for (decision_sites) |site| {
+        if (port.spec(site).kind != .claim) continue;
+        for (worlds()) |w0| {
+            var bare = w0;
+            var owned = w0;
+            const want = throughPort(site, &bare);
+            const o = port.open(site);
+            try testing.expect(!o.isNone());
+            try testing.expectEqual(port.Life.claimed, port.lifeOf(o).?);
+            const got = throughPortAs(site, &owned, o);
+            try testing.expectEqual(want, got);
+            try testing.expectEqualSlices(bool, &bare.evicted, &owned.evicted);
+            try testing.expectEqual(bare.unloaded, owned.unloaded);
+            try testing.expectEqual(bare.freed, owned.freed);
+            switch (got) {
+                .admit => {
+                    try testing.expectEqual(port.Life.admitted, port.lifeOf(o).?);
+                    port.pass(o);
+                    try testing.expectEqual(port.Life.passing, port.lifeOf(o).?);
+                    port.end(o);
+                    port.finish(o);
+                },
+                .wait => {
+                    try testing.expectEqual(port.Life.claimed, port.lifeOf(o).?);
+                    port.finish(o);
+                },
+                .refuse => if (port.spec(site).refusal_ends) {
+                    try testing.expect(port.lifeOf(o) == null); // finished, its record free
+                } else port.finish(o),
+            }
+            try testing.expect(port.lifeOf(o) == null);
+        }
+    }
+    try testing.expectEqual(refused_before, port.refusedMoves());
+}
+
+test "the owner records are reused only under a new generation" {
+    const a = port.open(.prompt);
+    port.finish(a);
+    const b = port.open(.prompt);
+    defer port.finish(b);
+    try testing.expect(port.lifeOf(a) == null);
+    try testing.expectEqual(port.Life.claimed, port.lifeOf(b).?);
+}
+
+test "the admit-all test policy admits every claim and alone check, gives nothing back and keeps the lifecycle" {
+    port.usePolicy(&policy_main.admit_all);
+    defer port.usePolicy(&policy_main.policy);
+    defer port.useMachine();
+    port.useFixed(.{ .active = 32, .live_ceiling = 40 });
+    for (decision_sites) |site| {
+        var w: World = .{ .need = 200, .entries = &.{ 3, 4, 5 }, .idle = &.{ 1, 2 }, .emb = 1, .residency = 1 };
+        const o = if (port.spec(site).kind == .claim) port.open(site) else port.Owner.none;
+        try testing.expectEqual(port.Verdict.admit, throughPortAs(site, &w, o));
+        try testing.expectEqual(@as(u64, 0), w.freed);
+        port.finish(o);
+    }
 }

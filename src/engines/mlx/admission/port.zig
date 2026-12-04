@@ -11,6 +11,7 @@ const mlx = @import("../../../mlx/ffi.zig");
 const system = @import("../../../sdk/util/system.zig");
 const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
 const ModelConfig = @import("../../../sdk/config/model.zig").ModelConfig;
+const log = @import("../../../sdk/util/log.zig");
 const testing = std.testing;
 
 pub const Kind = enum {
@@ -72,6 +73,9 @@ pub const Spec = struct {
     mode: Mode = .{},
     /// The figures a `reading` site may ask for.
     figures: Figures = .empty,
+    /// A refusal here ends the owner's request or job. False: the claim is an optional part of work that goes on
+    /// without it (a module restore that falls back to a cold prefill, a bundle's tail).
+    refusal_ends: bool = true,
 };
 
 /// Every decision site, one per call. A new decider adds its site here, and `spec` gives it a kind and mode.
@@ -102,6 +106,9 @@ pub const Site = enum {
     load_preflight,
     /// A media job on the inference thread (`runGenRequests`).
     media_job,
+    /// The registry's caps (resident bytes, model count) for a load: idle models are planned out, oldest first, until
+    /// they hold, through the engine table (`Admission.registry_gate`).
+    registry_gate,
     /// The sender's check that the receiver can take an export.
     peer_export_receiver,
     /// The connection thread's check before an import body is read.
@@ -118,6 +125,8 @@ pub const Site = enum {
     chunk_pin,
     /// The live room the largest context fits now (`computeMemoryContext`, `/props`).
     memory_context,
+    /// The room a running media job may still take, as the host table hands it to the plugin (`Request.gpu_room`).
+    job_room,
     /// The hot-cache budget at load and at every revise (`prefixCacheMemForLoad`).
     cache_plan,
     /// The static room a streamed bank shares with one prompt (`driver.streamRoom`).
@@ -149,13 +158,14 @@ pub fn spec(site: Site) Spec {
         // The hot-cache step here credits what the inference thread's pass gives back; it evicts nothing itself.
         .prompt_precheck => .{ .kind = .claim, .mode = .{ .takes = .{ .hot_cache = true, .idle_models = true } } },
         .prompt_hold => .{ .kind = .claim, .mode = .{ .no_fit = .wait } },
-        .module_restore, .ssd_staging => .{ .kind = .claim, .mode = .{ .takes = .{ .hot_cache = true } } },
+        .module_restore => .{ .kind = .claim, .mode = .{ .takes = .{ .hot_cache = true } }, .refusal_ends = false },
+        .ssd_staging => .{ .kind = .claim, .mode = .{ .takes = .{ .hot_cache = true } } },
         .peer_import => .{ .kind = .claim, .mode = .{ .refuse_first = true, .takes = .{ .hot_cache = true } } },
         // Ask only: an optional tail never takes anything back.
-        .peer_import_tail => .{ .kind = .claim },
+        .peer_import_tail => .{ .kind = .claim, .refusal_ends = false },
         // Another machine's request gives back nothing local.
         .peer_export_readback, .peer_export_copy => .{ .kind = .claim },
-        .load_retry => .{ .kind = .claim, .mode = .{ .takes = .{ .idle_models = true } } },
+        .load_retry, .registry_gate => .{ .kind = .claim, .mode = .{ .takes = .{ .idle_models = true } } },
         .load_ram => .{ .kind = .claim, .mode = .{ .refuse_first = true, .takes = .{ .idle_models = true } } },
         .load_preflight => .{ .kind = .claim, .mode = .{ .takes = .{ .media = true } } },
         .media_job => .{ .kind = .claim },
@@ -166,7 +176,7 @@ pub fn spec(site: Site) Spec {
         .cache_plan => .{ .kind = .reading, .figures = .initMany(&.{ .active, .live, .idle, .static }) },
         .hold_ledger, .evict_measure, .media_job_growth => .{ .kind = .reading, .figures = .initOne(.active) },
         .load_room => .{ .kind = .reading, .figures = .initMany(&.{ .load, .proc, .load_room }) },
-        .media_load_gpu => .{ .kind = .reading, .figures = .initOne(.job) },
+        .media_load_gpu, .job_room => .{ .kind = .reading, .figures = .initOne(.job) },
         .cluster_place => .{ .kind = .reading, .figures = .initOne(.host) },
         .pressure_reclamp, .budget_revise => .{ .kind = .reclaim, .mode = .{ .takes = .{ .hot_cache = true } } },
         .squeezed_media_unload => .{ .kind = .reclaim, .mode = .{ .takes = .{ .idle_models = true } } },
@@ -216,7 +226,52 @@ pub const Ask = struct {
     /// Live work runs beside this claim, so a wait ends.
     company: bool = false,
     hooks: Hooks = .{},
+    /// The request or job this claim is for (`open`); none for a claim that holds nothing once decided.
+    owner: Owner = .none,
 };
+
+// ── the owner lifecycle: one record per request or job, kept here ──
+
+/// An owner's place in its life: claimed (asked, not yet admitted), admitted, in a pass, finished.
+pub const Life = enum { claimed, admitted, passing, finished };
+
+/// What moves an owner. `admit` and `refuse` come from a claim's verdict; `pass`, `end` and `finish` from its caller.
+pub const LifeEvent = enum { admit, refuse, pass, end, finish };
+
+pub const life = @import("lifecycle.zig").Machine(Life, LifeEvent, &.{
+    .{ .claimed, .admit, .admitted },
+    .{ .claimed, .refuse, .finished },
+    .{ .claimed, .finish, .finished },
+    // A later claim of an admitted owner (its prompt after its hold, a grow) is granted or refused in place.
+    .{ .admitted, .admit, .admitted },
+    .{ .admitted, .refuse, .finished },
+    .{ .admitted, .pass, .passing },
+    .{ .admitted, .finish, .finished },
+    .{ .passing, .admit, .passing },
+    .{ .passing, .refuse, .finished },
+    .{ .passing, .end, .admitted },
+    .{ .passing, .finish, .finished },
+});
+
+/// A handle to one owner record: its slot and the generation that opened it; `none` = no owner.
+pub const Owner = packed struct(u32) {
+    slot: u16,
+    gen: u16,
+    pub const none: Owner = .{ .slot = 0, .gen = 0 };
+    pub fn isNone(o: Owner) bool {
+        return o.gen == 0;
+    }
+};
+
+pub const Record = struct {
+    gen: u16 = 0,
+    site: Site = .prompt,
+    life: Life = .finished,
+    /// What the claims granted so far priced, in the caller's terms; a policy that keeps its own bookkeeping reads it.
+    bytes: u64 = 0,
+};
+
+pub const MAX_OWNERS = 512;
 
 pub const Reclaim = struct {
     ctx: *anyopaque,
@@ -235,6 +290,8 @@ pub const Policy = struct {
     alone: *const fn (site: Site, ask: *const Ask) bool,
     reading: *const fn (site: Site, figure: Figure, config: ?*const ModelConfig, active: u64) u64,
     reclaim: *const fn (site: Site, mode: Mode, r: *const Reclaim, g: Grant) void,
+    /// After every owner move the port made: `from` → `to` on `event`.
+    moved: *const fn (owner: Owner, rec: *const Record, from: Life, event: LifeEvent) void,
 };
 
 /// The one source of machine memory readings. Every live read a decision takes goes through it, so a test can fix them.
@@ -293,6 +350,10 @@ const State = struct {
     policy: *const Policy,
     reader: *const Reader,
     fixed: Fixed = .{},
+    records: [MAX_OWNERS]Record = @splat(.{}),
+    next_gen: u16 = 1,
+    /// Lifecycle moves refused (a caller out of order): counted and logged, never applied.
+    refused_moves: u32 = 0,
 };
 
 pub const state_shared = @import("../../../sdk/util/shared.zig").Shared(State, "admission_port", .{
@@ -385,7 +446,80 @@ pub fn usePolicy(p: *const Policy) void {
 pub fn claim(site: Site, ask: *const Ask) Verdict {
     const s = spec(site);
     std.debug.assert(s.kind == .claim);
-    return st().policy.claim(site, s.mode, ask, grant());
+    const v = st().policy.claim(site, s.mode, ask, grant());
+    if (!ask.owner.isNone()) switch (v) {
+        .admit => {
+            if (recordOf(ask.owner)) |r| r.bytes +|= ask.bytes;
+            move(ask.owner, .admit);
+        },
+        .refuse => if (s.refusal_ends) move(ask.owner, .refuse),
+        .wait => {},
+    };
+    return v;
+}
+
+/// A new owner in `claimed`, for `site`'s request or job; `none` when every record is in use (its claims then decide
+/// as an owner-less claim's).
+pub fn open(site: Site) Owner {
+    const state = st();
+    for (&state.records, 0..) |*r, i| {
+        if (i == 0 or r.life != .finished) continue;
+        const gen = state.next_gen;
+        state.next_gen = if (gen == std.math.maxInt(u16)) 1 else gen + 1;
+        r.* = .{ .gen = gen, .site = site, .life = .claimed };
+        return .{ .slot = @intCast(i), .gen = gen };
+    }
+    return .none;
+}
+
+/// The owner takes part in a scheduler pass (a prompt pass, a decode tick, a job's run).
+pub fn pass(o: Owner) void {
+    move(o, .pass);
+}
+
+/// The owner's pass ended.
+pub fn end(o: Owner) void {
+    move(o, .end);
+}
+
+/// The owner is done; its record is free once the policy has seen the move.
+pub fn finish(o: Owner) void {
+    move(o, .finish);
+}
+
+/// Lifecycle moves refused so far.
+pub fn refusedMoves() u32 {
+    return st().refused_moves;
+}
+
+/// Whether the owner is in a pass (a pass that ended in a refusal is not).
+pub fn inPass(o: Owner) bool {
+    const r = recordOf(o) orelse return false;
+    return r.life == .passing;
+}
+
+pub fn lifeOf(o: Owner) ?Life {
+    const r = recordOf(o) orelse return null;
+    return r.life;
+}
+
+fn recordOf(o: Owner) ?*Record {
+    if (o.isNone()) return null;
+    const r = &st().records[o.slot];
+    return if (r.gen == o.gen) r else null;
+}
+
+/// The one write of an owner's state: from the state it is in, along the table, or refused.
+fn move(o: Owner, event: LifeEvent) void {
+    const r = recordOf(o) orelse return;
+    const from = r.life;
+    r.life = life.apply(from, event) catch {
+        st().refused_moves +%= 1;
+        log.warn("[admission] owner {d} ({s}): {s} refused in state {s}\n", .{ o.slot, @tagName(r.site), @tagName(event), @tagName(from) });
+        return;
+    };
+    st().policy.moved(o, r, from, event);
+    if (r.life == .finished) r.gen = 0;
 }
 
 pub fn alone(site: Site, ask: *const Ask) bool {

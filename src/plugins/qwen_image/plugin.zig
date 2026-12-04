@@ -113,7 +113,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
             gen.start_step = image_request.img2imgStartStep(steps, j.strength);
             break :blk e.m.generateImage(gpa, j.prompt, w, h, j.seed, steps, gen, sp);
         },
-        .edit => return edit(e, &j, sp),
+        .edit => return edit(e, req, &j, sp),
     } catch |err| return if (err == error.Cancelled) job.client_left else job.failure(err, "generation failed");
     return finish(e, img);
 }
@@ -122,14 +122,14 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
 /// uncatchable: refused by name.
 fn canvasRefusal(req: *const abi.Request, w: u32, h: u32) ?Verdict {
     const need = config.genTransientBytes(w, h);
-    const room = job.gpuHeadroom();
+    const room = job.gpuHeadroom(req);
     if (need > room) log.info("[image] bill refused: {d}x{d} needs {d} MB, headroom {d} MB\n", .{ w, h, need >> 20, room >> 20 });
     return image_request.canvasRefusal(req, w, h, need, room);
 }
 
 /// The edit output follows the LAST condition image; its working set (references + target) is checked against the
 /// GPU's live headroom, and the prefix cache rides only where it fits too.
-fn edit(e: *Engine, j: *const image_request.Job, sp: anytype) Verdict {
+fn edit(e: *Engine, req: *const abi.Request, j: *const image_request.Job, sp: anytype) Verdict {
     var refs: [config.edit_ref_cap][]const u8 = undefined;
     refs[0] = j.image.?;
     for (j.refs, 1..) |r, i| refs[i] = r;
@@ -144,7 +144,7 @@ fn edit(e: *Engine, j: *const image_request.Job, sp: anytype) Verdict {
     const base = config.editTransientBytes(@intCast(n), j.ref_resolution, dims.w, dims.h);
     const prefix = config.editPrefixBytes(@intCast(n), j.ref_resolution, cfg.layers, cfg.hidden(), if (j.guidance_scale != 1) 2 else 1);
     const steps = qi.resolveSteps(null, j.steps);
-    const room = job.gpuHeadroom();
+    const room = job.gpuHeadroom(req);
     const cache = config.editPlan(steps, base, prefix, room) orelse {
         log.info("[image] edit bill refused: {d} refs at refres {d} + {d}x{d} target needs {d} MB over the reserve, headroom {d} MB\n", .{
             n, j.ref_resolution, dims.w, dims.h, (base -| config.EDIT_TRANSIENT_BYTES) >> 20, room >> 20,

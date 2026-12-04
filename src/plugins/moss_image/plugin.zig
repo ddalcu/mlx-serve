@@ -89,7 +89,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     // A canvas past the default the load reserved can run past the working set, and that Metal OOM mid-denoise is
     // uncatchable: refused by name.
     const need = config.genTransientBytes(w, h);
-    const room = job.gpuHeadroom();
+    const room = job.gpuHeadroom(req);
     if (need > room) log.info("[image] bill refused: {d}x{d} needs {d} MB, headroom {d} MB\n", .{ w, h, need >> 20, room >> 20 });
     if (image_request.canvasRefusal(req, w, h, need, room)) |v| return v;
     const img = e.m.generateImage(j.prompt, w, h, j.seed, steps, .{ .guidance_scale = j.guidance_scale, .negative_prompt = j.negative_prompt }, sp) catch |err|

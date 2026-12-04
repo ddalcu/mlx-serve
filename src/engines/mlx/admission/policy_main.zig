@@ -14,7 +14,32 @@ pub const policy: port.Policy = .{
     .alone = alone,
     .reading = reading,
     .reclaim = reclaim,
+    .moved = moved,
 };
+
+/// A test's policy: every claim and every alone check is admitted, nothing is given back or reclaimed, readings are
+/// main's. A harness with no admission says so by installing it.
+pub const admit_all: port.Policy = .{
+    .name = "admit-all",
+    .claim = struct {
+        fn f(_: port.Site, _: port.Mode, _: *const port.Ask, _: port.Grant) port.Verdict {
+            return .admit;
+        }
+    }.f,
+    .alone = struct {
+        fn f(_: port.Site, _: *const port.Ask) bool {
+            return true;
+        }
+    }.f,
+    .reading = reading,
+    .reclaim = struct {
+        fn f(_: port.Site, _: port.Mode, _: *const port.Reclaim, _: port.Grant) void {}
+    }.f,
+    .moved = moved,
+};
+
+/// Main keeps no owner bookkeeping: its decisions read the bill and the machine, never the lifecycle.
+fn moved(_: port.Owner, _: *const port.Record, _: port.Life, _: port.LifeEvent) void {}
 
 fn claim(site: port.Site, mode: port.Mode, ask: *const port.Ask, g: port.Grant) port.Verdict {
     _ = site;

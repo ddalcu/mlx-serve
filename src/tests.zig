@@ -180,6 +180,8 @@ test {
     _ = @import("engines/mlx/admission/port.zig");
     _ = @import("engines/mlx/admission/policy_main.zig");
     _ = @import("engines/mlx/admission/port_test.zig");
+    _ = @import("engines/mlx/admission/lifecycle.zig");
+    _ = @import("engines/mlx/admission/engine_hooks.zig");
     _ = @import("sdk/kv/media_span.zig");
     _ = @import("host/api/generation_settings.zig");
     _ = @import("sdk/config/model.zig");

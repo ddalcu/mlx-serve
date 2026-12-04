@@ -434,10 +434,10 @@ fn initClip(req: *const abi.Request, b: *const job.Body, need: InitNeeds, s: mlx
 pub const Mem = struct { host_avail: u64 = 0, total: u64 = 0, gpu_limit: u64, gpu_active: u64 };
 
 pub fn memNow(req: *const abi.Request) Mem {
-    var active: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active);
     const m = req.machine orelse &abi.Machine{};
-    return .{ .host_avail = m.ram_available, .total = m.ram_total, .gpu_limit = mlx.maxRecommendedWorkingSet(), .gpu_active = active };
+    // The GPU's figures as the host table gives them: its working set, and in use whatever its room leaves of it.
+    const limit = job.gpuWorkingSet(req);
+    return .{ .host_avail = m.ram_available, .total = m.ram_total, .gpu_limit = limit, .gpu_active = limit -| job.gpuHeadroom(req) };
 }
 
 fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) callconv(.c) Verdict {

@@ -13,6 +13,7 @@ const media_progress = @import("../../../sdk/media/progress.zig");
 const log = @import("../../../sdk/util/log.zig");
 const server_mod = @import("../../http/server.zig");
 const engine = @import("engine.zig");
+const mlx_engine = @import("../../engines/mlx.zig");
 const Engine = engine.Engine;
 
 const Conn = server_mod.Conn;
@@ -143,7 +144,7 @@ pub fn diarize(e: *Engine, a: std.mem.Allocator, pcm: []const f32) ?struct { pro
     var msg_buf: [512]u8 = undefined;
     var msg_len: usize = 0;
     const mach = engine.machine();
-    const req: abi.Request = .{ .body = .of("{}"), .inputs = .of(&inputs), .message = .{ .ptr = &msg_buf, .cap = msg_buf.len, .len = &msg_len }, .machine = &mach, .dir = &e.pack };
+    const req: abi.Request = .{ .body = .of("{}"), .inputs = .of(&inputs), .message = .{ .ptr = &msg_buf, .cap = msg_buf.len, .len = &msg_len }, .machine = &mach, .dir = &e.pack, .gpu_room = mlx_engine.api().admission.jobRoom() };
     const turn: abi.Progress = .{ .ctx = null, .report = quietReport, .boundary = chatTurn };
     const v = t.step(e.handle, &req, &turn);
     var out: abi.Str = .{};
@@ -219,6 +220,7 @@ const Job = struct {
         self.req.message = .{ .ptr = &self.msg_buf, .cap = self.msg_buf.len, .len = &self.msg_len };
         self.mach = engine.machine();
         self.req.machine = &self.mach;
+        self.req.gpu_room = mlx_engine.api().admission.jobRoom();
         self.sink.prog = self.sink.sctx.progress();
     }
 

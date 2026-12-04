@@ -44,6 +44,9 @@ const admission: abi_engine.Admission = .{
             unreached();
         }
     }.call,
+    // The registry decides its caps through the admission port in every root; the port links without the engine.
+    .registry_gate = @import("../engines/mlx/admission/engine_hooks.zig").registryGate,
+    .job_room = @import("../engines/mlx/admission/engine_hooks.zig").jobRoom,
 };
 
 fn stubFacts(_: *const LoadedModel, out: *host_mlx.Facts) void {

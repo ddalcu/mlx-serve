@@ -113,7 +113,7 @@ pub const ModuleImportProbe = struct {
     }
 
     /// The port's claim on `hc`: `site` names the claim, and its hot-cache pass evicts LRU entries until the peak fits.
-    pub fn claimOn(self: *@This(), site: port.Site, hc: *prefix_cache_mod.HotPrefixCache, seq_tokens: u64) bool {
+    pub fn claimOn(self: *@This(), site: port.Site, hc: *prefix_cache_mod.HotPrefixCache, seq_tokens: u64, owner: port.Owner) bool {
         const Claim = struct {
             probe: *ModuleImportProbe,
             hc: *prefix_cache_mod.HotPrefixCache,
@@ -130,7 +130,7 @@ pub const ModuleImportProbe = struct {
             }
         };
         var claim: Claim = .{ .probe = self, .hc = hc, .seq_tokens = seq_tokens };
-        return port.claim(site, &.{ .ctx = &claim, .fits = Claim.fitsNow, .hooks = .{ .evict = Claim.evict } }) == .admit;
+        return port.claim(site, &.{ .ctx = &claim, .fits = Claim.fitsNow, .hooks = .{ .evict = Claim.evict }, .bytes = self.peak, .owner = owner }) == .admit;
     }
 };
 
@@ -148,7 +148,7 @@ fn restoreDiskModule(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.Mod
     const inventory = d.moduleInventory(match.disk_id) orelse return false;
     peak = try moduleImportPeak(peak, inventory);
     var probe: ModuleImportProbe = .{ .sch = sch, .cfg = slot.model.config orelse return false, .peak = peak };
-    if (!probe.claimOn(.module_restore, hc, slot.full_prompt.len)) {
+    if (!probe.claimOn(.module_restore, hc, slot.full_prompt.len, slot.admission)) {
         log.info("[disk-cache] module import id={d} skipped: peak {d} bytes does not fit\n", .{ match.disk_id, peak });
         return false;
     }
@@ -584,6 +584,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 .ctx = &prompt,
                 .fits = Prompt.fits,
                 .hooks = .{ .media = Prompt.media, .take_over = Prompt.takeOver, .evict = Prompt.evict, .own = Prompt.own },
+                .owner = slot.admission,
             });
             if (prompt.err) |err| return err;
             if (verdict != .admit) {
@@ -596,6 +597,9 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 return error.PrefillDoesNotFit;
             }
         }
+    } else {
+        // No bill installed (a harness): the port still decides, on the claim alone.
+        if (port.claim(.prompt, &.{ .ctx = slot, .owner = slot.admission }) != .admit) return error.PrefillDoesNotFit;
     }
 
     // The prefill width for this request, chosen after the admission pass evicted. Falls

@@ -281,12 +281,37 @@ pub const Admission = extern struct {
     /// Whether a peer import of `peak` bytes fits before its body is read, beside `other_reserved` bytes of other
     /// transfers and with `reclaimable` bytes of hot cache the import may take; null = no check.
     import_fits: ?*const fn (model: *const anyopaque, peak: u64, other_reserved: u64, reclaimable: u64) callconv(.c) bool = null,
+    /// The registry's caps for a load: true when they hold, after `gate.unload_one` planned out what it had to; false
+    /// refuses (the caller rolls its plan back).
+    registry_gate: ?*const fn (gate: *const RegistryGate) callconv(.c) bool = null,
+    /// The room a running media job may still take on the GPU, as the engine's admission policy reads it.
+    job_room: ?*const fn () callconv(.c) u64 = null,
 
     /// `import_fits`, or null for a table built before it (its `size` ends before the field).
     pub fn importFits(a: *const Admission) ?*const fn (model: *const anyopaque, peak: u64, other_reserved: u64, reclaimable: u64) callconv(.c) bool {
         if (a.size < @offsetOf(Admission, "import_fits") + @sizeOf(?*const anyopaque)) return null;
         return a.import_fits;
     }
+
+    /// `registry_gate`, or null for a table built before it.
+    pub fn registryGate(a: *const Admission) ?*const fn (gate: *const RegistryGate) callconv(.c) bool {
+        if (a.size < @offsetOf(Admission, "registry_gate") + @sizeOf(?*const anyopaque)) return null;
+        return a.registry_gate;
+    }
+
+    /// `job_room`, or null for a table built before it.
+    pub fn jobRoom(a: *const Admission) ?*const fn () callconv(.c) u64 {
+        if (a.size < @offsetOf(Admission, "job_room") + @sizeOf(?*const anyopaque)) return null;
+        return a.job_room;
+    }
+};
+
+/// What the registry's caps gate offers the engine's admission port: whether the caps hold with the load's plan so
+/// far, and one more idle model planned out (false when none is left or the plan is full).
+pub const RegistryGate = extern struct {
+    ctx: *anyopaque,
+    fits: *const fn (ctx: *anyopaque) callconv(.c) bool,
+    unload_one: *const fn (ctx: *anyopaque) callconv(.c) bool,
 };
 
 pub const kv_configured: u8 = 0xff;
@@ -405,7 +430,7 @@ test "engine abi: extern layouts are pinned (64-bit)" {
     try expectLayout(Sink, 16, .{ .ctx = 0, .event = 8 });
     try expectLayout(Status, 32, .{ .size = 0, .running = 4, .waiting = 8, .decode_tps = 16, .prefill_tps = 24 });
     try expectLayout(Memory, 32, .{ .size = 0, .active = 8, .cache = 16, .peak = 24 });
-    try expectLayout(Admission, 56, .{ .size = 0, .context = 8, .pin_context = 16, .max_safe_context = 24, .cache_budget = 32, .admit = 40, .import_fits = 48 });
+    try expectLayout(Admission, 72, .{ .size = 0, .context = 8, .pin_context = 16, .max_safe_context = 24, .cache_budget = 32, .admit = 40, .import_fits = 48, .registry_gate = 56, .job_room = 64 });
     try expectLayout(Bill, 48, .{ .size = 0, .needed = 8, .available = 16, .evictable = 24, .reclaimable = 32, .chunk = 40 });
     try expectLayout(Engine, 168, .{ .size = 0, .version = 4, .probe = 8, .load_bytes = 16, .open = 24, .close = 32, .submit = 40, .cancel = 48, .step = 56, .status = 64, .memory = 72, .report_json = 80, .trim = 88, .media_rows = 96, .embed = 104, .decide = 112, .tokenize = 120, .token_bytes = 128, .chat_template = 136, .render = 144, .admission = 152, .context_for = 160 });
     try testing.expectEqual(@as(u32, 160), Engine.min_size);
