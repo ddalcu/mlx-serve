@@ -855,16 +855,12 @@ const Up = struct {
         self.arena.deinit();
     }
 
-    fn sgs(rows: usize) c_int {
-        return if (rows == 1) 16 else 8;
-    }
-
     pub fn geometry(self: *const Up, shape: Shape) ?metal.Geometry {
         const c = self.cfg;
         const rows: c_int = @intCast(shape.rows);
         if (shape.rows < 1 or shape.rows > 16) return null;
         var g: metal.Geometry = if (self.vec)
-            .{ .grid = .{ 32 * sgs(shape.rows) * @divExact(HID, 2 * sgs(shape.rows)), 1, 1 }, .tg = .{ 32 * sgs(shape.rows), 1, 1 } }
+            .{ .grid = .{ 32 * hd2.UPV_SGS * @divExact(HID, 2 * hd2.UPV_SGS), 1, 1 }, .tg = .{ 32 * hd2.UPV_SGS, 1, 1 } }
         else
             .{ .grid = .{ 32 * 16, HID / 16, rows }, .tg = .{ 32 * 16, 1, 1 } };
         g.out(&.{rows * HID}, .bfloat16);
@@ -879,7 +875,7 @@ const Up = struct {
         g.int("INJ", @intFromBool(c.inj));
         if (self.vec) {
             g.int("ROWS", rows);
-            g.int("SGS", sgs(shape.rows));
+            g.int("SGS", hd2.UPV_SGS);
         } else g.int("COLS", 16);
         return g;
     }
