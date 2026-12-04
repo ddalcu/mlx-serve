@@ -1,12 +1,8 @@
 # Changelog
 
-## Unreleased — Qwen4
+## v26.12.1 — Qwen4, LoRA Adapters, Ming-Image, HeartMuLa Songs, Multi-Mac Pipelines
 
 - **Qwen4 is here.** Qwen4-35B-A3B and the rest of the Qwen4 family run straight from Qwen's BF16 release, mlx-community's 3, 4 and 6-bit packs, oMLX's oQ packs with their MTP draft head, or our 8-bit pack, with image and video input, a 1M-token context, tool calls and Qwen4's reasoning efforts (xhigh, high, low, off). Its n-gram table is read from disk instead of loaded, so the 4-bit pack fits a 32 GB Mac and the app recommends the 8-bit pack on 64 GB (thanks @STRML).
-
----
-
-## v26.12.1 — LoRA Adapters, Ming-Image, HeartMuLa Songs, Multi-Mac Pipelines
 
 - **LoRA adapters for text models.** `--lora <adapter>[:scale]` loads a Hugging Face PEFT or mlx-lm adapter into Inkling 2, Qwen3.5/3.8 and Bonsai packs, applied at runtime so even a 2-bit pack keeps the adapter's effect, and repeatable `--lora-module <alias>=<adapter>` serves several adapters as their own model names beside one resident base (thanks @akol1, @h9q2cyxvgm-ui).
 
@@ -20,7 +16,13 @@
 
 - **A steadier server.** Settings can require the API key from this Mac too, every agent the app launches carries it, and `--api-key-file` reads the key from a private file. `--gpu-ceiling-gib` and `--memory-preset` cap the GPU memory every bill plans against (thanks @davidtai), `--no-batched-decode` makes concurrent greedy replies deterministic (thanks @akol1), and a model's YaRN context extension is one click in Model Settings (thanks @Cianidos). Amazon Ergo's chat template and tool calls work out of the box. An idle media model gives a squeezed prompt cache its room back: beside a music model, DeepSeek-V4.1 had re-read a 277k-token agent context on every turn. Long reasoning streams no longer slow down as they grow (thanks @STRML), a cancelled sandbox command stops everything it started (thanks @davidtai), Settings names the hub downloads come from (thanks @lborloz), and the server runs on MLX 0.33 (thanks @pumano). Engine plugins have their own guide.
 
-- **A smoother app.** Long local chats summarize their older history instead of running out of context, and the full transcript stays on disk (thanks @zjinh). Downloads pause and resume, even after a relaunch; MCP chats start fast, a new chat keeps the switches of the last message, the composer shows which model the next message goes to (thanks @trigger2k20), model rows get a right-click menu (thanks @zjinh), and Server settings sets the prefill chunk (thanks @lborloz).
+- **A smoother app.** Long local chats summarize their older history instead of running out of context, and the full transcript stays on disk (thanks @zjinh). Downloads pause and resume, even after a relaunch; MCP chats start fast, a new chat keeps the switches of the last message, the composer shows which model the next message goes to (thanks @trigger2k20), model rows get a right-click menu (thanks @zjinh), Server settings sets the prefill chunk (thanks @lborloz), MCP servers in the Agent Sandbox see your workspace paths (thanks @trigger2k20), and the app speaks Simplified Chinese throughout (thanks @zjinh).
+
+- **Fixes.** Gemma 4 keeps to `--reasoning-budget` while it streams (thanks @natefriedman). One request waiting for memory no longer holds up the rest of its batch (thanks @brandondyal). The Metal wired limit stays within what macOS can spare (thanks @STRML). Sampled and speculative decode never draw an infinite score (thanks @neon-sunset). A tool call written inside unfinished thinking is no longer run (thanks @dmumber), and a stray thinking closer before a tool call no longer repeats the reply as reasoning. A `--dist tensor` pair whose worker dies exits instead of hanging (thanks @dellathefella). A bf16 Krea pack keeps its int8 speed-up under `--ane-image` (thanks @fearless-holdings). The web console's voice chat plays its replies again (thanks @wireddude, @altoption), and `localhost` works wherever the server takes an address (thanks @viktortnk).
+
+### Thank you
+
+@abe238, @akol1, @altoption, @beamivalice, @bitworks-io, @brandondyal, @CerebralCoding, @chrisvil, @Cianidos, @davidtai, @dellathefella, @dmumber, @fearless-holdings, @h9q2cyxvgm-ui, @hancheng-ai, @infinitr0us, @jegork, @JJJ-M, @lborloz, @Legorobotdude, @matpcoelho, @mp-tyzhao, @natefriedman, @neon-sunset, @Ninthkitten, @nulearnmaster, @nunez, @omerkonan, @perrynzhou, @poporacchi, @pumano, @somefunprojects, @STRML, @Teejer, @trigger2k20, @viktortnk, @wireddude, @zjinh
 
 ---
 
