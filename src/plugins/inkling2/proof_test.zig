@@ -4832,3 +4832,174 @@ test "inkling2 lora: the launch's fold and its alias's runtime refs serve the sa
     try testing.expect(!v.isOk());
     try testing.expectEqualStrings("Inkling2LoraUnknownAdapter", v.why.slice());
 }
+
+// Bar: `slotKps` keeps `splits == 1` (DIRECT) for short contexts and `splits <= 128` (keeping `relcomb.metal` on its `sw[128]` fast path) out to 512K.
+test "inkling2 kernels: slotKps bounds splits and enables DIRECT on short contexts" {
+    for ([_]usize{ 1, 2, 4, 8 }) |here| {
+        const k_short = kernels.slotKps(256, here);
+        try testing.expectEqual(@as(c_int, 1), @divTrunc(256 + k_short - 1, k_short));
+        for ([_]c_int{ 1024, 4096, 32768, 131072, 524288 }) |most| {
+            const kps = kernels.slotKps(most, here);
+            try testing.expect(kps >= 256 and @rem(kps, 32) == 0);
+            const splits = @divTrunc(most + kps - 1, kps);
+            try testing.expect(splits >= 1 and splits <= 128);
+        }
+    }
+}
+
+// Bar: quantized in-place `relslots.metal` (`BITS = 4|8`, `GS = 32|64|128`, `D = 128` & `D = 64`, bf16 & f16,
+// `DIRECT = 0|1` & mixed-chunk, sliding `max_seq` offset, 1..5 slots) over real strided `KVCache` affine triples
+// matches dense `slotsRead` on dequantized K/V; declines invalid views/geometries.
+test "inkling2 kernels: quantized relslots matches dense over strided 4-bit and 8-bit KVCache" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const KVCache = @import("../../engines/mlx/kv/cache.zig").KVCache;
+    const KVQuantConfig = @import("../../engines/mlx/cache/kv_quant.zig").KVQuantConfig;
+    const cache_ops = @import("../../engines/mlx/kv/cache_ops.zig");
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    const saved = fx_stream;
+    fx_stream = s;
+    defer fx_stream = saved;
+
+    const heads: c_int = 24;
+    const kv_heads: c_int = 8;
+    const hd: c_int = 128;
+    const r_ext: c_int = 1024;
+    var cfg = std.mem.zeroes(plugin.config.Config);
+    cfg.hidden_size = 2304;
+    cfg.num_attention_heads = @intCast(heads);
+    cfg.num_key_value_heads = @intCast(kv_heads);
+    cfg.head_dim = @intCast(hd);
+    cfg.sliding_window = 1024;
+
+    var seed: u64 = 98000;
+    const widths = [_]struct { bits: u8, gs: u32, dt: ops.Dtype }{
+        .{ .bits = 4, .gs = 32, .dt = .bfloat16 },
+        .{ .bits = 4, .gs = 64, .dt = .bfloat16 },
+        .{ .bits = 4, .gs = 128, .dt = .bfloat16 },
+        .{ .bits = 8, .gs = 32, .dt = .bfloat16 },
+        .{ .bits = 8, .gs = 64, .dt = .bfloat16 },
+        .{ .bits = 8, .gs = 128, .dt = .bfloat16 },
+        .{ .bits = 4, .gs = 64, .dt = .float16 },
+    };
+    const cases = [_]struct { lens: []const c_int, window: c_int }{
+        // Single slot (n=1, DIRECT=1), 2-slot DIRECT=1, mixed DIRECT=1 + DIRECT=0 chunks (n=3), sliding with non-zero offset, and 5-slot multi-chunk.
+        .{ .lens = &.{64}, .window = 0 },
+        .{ .lens = &.{ 48, 180, 1400 }, .window = 0 },
+        .{ .lens = &.{ 120, 600, 1400 }, .window = 1024 },
+        .{ .lens = &.{ 32, 300, 700, 1100, 1600 }, .window = 0 },
+    };
+    for (widths) |w| for (cases, 0..) |tc, ci| {
+        if ((w.gs != 64 or w.dt != .bfloat16) and ci >= 2) continue;
+        var g = ops.Graph.init(a, s);
+        defer g.deinit();
+        seed += 40;
+        const n = tc.lens.len;
+        var kvcs: [5]KVCache = undefined;
+        var slots: [5]cache_ops.Slot = undefined;
+        var views: [5]abi.KvView = undefined;
+        var dks: [5]ops.Array = undefined;
+        var dvs: [5]ops.Array = undefined;
+        var made: usize = 0;
+        defer for (0..made) |i| {
+            cache_ops.ops.release(&views[i]);
+            kvcs[i].deinit();
+        };
+        const qcfg: KVQuantConfig = .{ .scheme = .affine, .bits = w.bits, .group_size = w.gs };
+        for (tc.lens, 0..) |clen, i| {
+            kvcs[i] = try KVCache.initWithConfig(a, 1, qcfg);
+            slots[i] = .{ .kv = &kvcs[i], .packed_reads = true };
+            const rk = try randomRow(&g, a, seed + i * 2, &.{ 1, kv_heads, clen, hd }, 0.6, w.dt);
+            const rv = try randomRow(&g, a, seed + i * 2 + 1, &.{ 1, kv_heads, clen, hd }, 1.0, w.dt);
+            views[i] = .{};
+            // Exercise non-zero `data_offset` sliding slice when `window > 0` and `clen > window`.
+            const keep: u32 = if (tc.window > 0) @intCast(tc.window) else 0;
+            try testing.expect(cache_ops.ops.append(slots[i].handle(), 0, .{ .ctx = rk.ctx }, .{ .ctx = rv.ctx }, keep, .{ .ctx = s.ctx }, &views[i]).isOk());
+            dks[i] = .{ .ctx = views[i].k.ctx };
+            dvs[i] = .{ .ctx = views[i].v.ctx };
+            made += 1;
+        }
+        const ns: c_int = @intCast(n);
+        const q = try randomRow(&g, a, seed + 20, &.{ 1, ns, heads, hd }, 0.6, w.dt);
+        const bias = try randomRow(&g, a, seed + 21, &.{ 1, ns, heads, r_ext }, 1.0, w.dt);
+        const sinks = try randomRow(&g, a, seed + 22, &.{ 1, ns, heads }, 1.0, .float32);
+        const gate = try g.sigmoid(try randomRow(&g, a, seed + 23, &.{ns * heads * hd}, 2.0, .float32));
+
+        try testing.expect(kernels.slotsQuantRuns(&g, &cfg, w.dt, views[0..n]));
+        const before = kernels.slots_quant_calls;
+        const got = try kernels.slotsReadQuant(&g, q, views[0..n], bias, sinks, tc.window, gate);
+        try testing.expect(kernels.slots_quant_calls > before);
+        const want = try kernels.slotsRead(&g, q, dks[0..n], dvs[0..n], bias, sinks, tc.window, gate);
+        try expectClose(got, want, 2e-2, "relslots quant vs dense");
+
+        // Guard checks on first production case.
+        if (w.bits == 4 and w.gs == 64 and w.dt == .bfloat16 and ci == 1) {
+            try testing.expect(!kernels.slotsQuantRuns(&g, &cfg, w.dt, &.{}));
+            var bad: [3]abi.KvView = undefined;
+            @memcpy(&bad, views[0..3]);
+            bad[0].packed_reads = false;
+            try testing.expect(!kernels.slotsQuantRuns(&g, &cfg, w.dt, &bad));
+            bad[0].packed_reads = true;
+            bad[1].bits = 8;
+            try testing.expect(!kernels.slotsQuantRuns(&g, &cfg, w.dt, &bad));
+            var oob_cfg = cfg;
+            oob_cfg.num_attention_heads = 64; // G=8, D=128 -> 33,280 B > 32 KiB TG limit.
+            try testing.expect(!kernels.slotsQuantRuns(&g, &oob_cfg, w.dt, views[0..3]));
+            try testing.expect(!kernels.slotsRuns(&g, &oob_cfg, w.dt, dks[0..3], dvs[0..3]));
+        }
+    };
+
+    // Exercise the `BITS > 0, D != 128` fallback path (`D = 64`, `g32` and `g64`, 4-bit and 8-bit) and `< 8` elements guard.
+    var cfg64 = cfg;
+    cfg64.num_attention_heads = 8;
+    cfg64.num_key_value_heads = 2;
+    cfg64.head_dim = 64;
+    for ([_]struct { bits: u8, gs: u32 }{ .{ .bits = 4, .gs = 32 }, .{ .bits = 8, .gs = 64 } }) |w| {
+        var g = ops.Graph.init(a, s);
+        defer g.deinit();
+        seed += 40;
+        const lens = [_]c_int{ 60, 320 };
+        var kvcs: [2]KVCache = undefined;
+        var slots: [2]cache_ops.Slot = undefined;
+        var views: [2]abi.KvView = undefined;
+        var dks: [2]ops.Array = undefined;
+        var dvs: [2]ops.Array = undefined;
+        var made: usize = 0;
+        defer for (0..made) |i| {
+            cache_ops.ops.release(&views[i]);
+            kvcs[i].deinit();
+        };
+        const qcfg: KVQuantConfig = .{ .scheme = .affine, .bits = w.bits, .group_size = w.gs };
+        for (lens, 0..) |clen, i| {
+            kvcs[i] = try KVCache.initWithConfig(a, 1, qcfg);
+            slots[i] = .{ .kv = &kvcs[i], .packed_reads = true };
+            const rk = try randomRow(&g, a, seed + i * 2, &.{ 1, 2, clen, 64 }, 0.6, .bfloat16);
+            const rv = try randomRow(&g, a, seed + i * 2 + 1, &.{ 1, 2, clen, 64 }, 1.0, .bfloat16);
+            views[i] = .{};
+            try testing.expect(cache_ops.ops.append(slots[i].handle(), 0, .{ .ctx = rk.ctx }, .{ .ctx = rv.ctx }, 0, .{ .ctx = s.ctx }, &views[i]).isOk());
+            dks[i] = .{ .ctx = views[i].k.ctx };
+            dvs[i] = .{ .ctx = views[i].v.ctx };
+            made += 1;
+        }
+        const q = try randomRow(&g, a, seed + 20, &.{ 1, 2, 8, 64 }, 0.6, .bfloat16);
+        const bias = try randomRow(&g, a, seed + 21, &.{ 1, 2, 8, 256 }, 1.0, .bfloat16);
+        const sinks = try randomRow(&g, a, seed + 22, &.{ 1, 2, 8 }, 1.0, .float32);
+        const gate = try g.sigmoid(try randomRow(&g, a, seed + 23, &.{2 * 8 * 64}, 2.0, .float32));
+        try testing.expect(kernels.slotsQuantRuns(&g, &cfg64, .bfloat16, &views));
+        const got = try kernels.slotsReadQuant(&g, q, &views, bias, sinks, 0, gate);
+        const want = try kernels.slotsRead(&g, q, &dks, &dvs, bias, sinks, 0, gate);
+        try expectClose(got, want, 2e-2, "relslots quant D=64 vs dense");
+        // Tiny cache (`1 * 2 * 1 = 2 < 8` scale elements) must decline to avoid `constant` address-space cast.
+        if (w.gs == 64) {
+            var tiny = try KVCache.initWithConfig(a, 1, qcfg);
+            defer tiny.deinit();
+            var tslot: cache_ops.Slot = .{ .kv = &tiny, .packed_reads = true };
+            var tview: abi.KvView = .{};
+            const tk = try randomRow(&g, a, seed + 30, &.{ 1, 2, 1, 64 }, 0.5, .bfloat16);
+            const tv = try randomRow(&g, a, seed + 31, &.{ 1, 2, 1, 64 }, 0.5, .bfloat16);
+            try testing.expect(cache_ops.ops.append(tslot.handle(), 0, .{ .ctx = tk.ctx }, .{ .ctx = tv.ctx }, 0, .{ .ctx = s.ctx }, &tview).isOk());
+            defer cache_ops.ops.release(&tview);
+            try testing.expect(!kernels.slotsQuantRuns(&g, &cfg64, .bfloat16, &.{tview}));
+        }
+    }
+}
