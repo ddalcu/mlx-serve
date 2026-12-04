@@ -3,8 +3,8 @@
 // One query and KV head per threadgroup; selected blocks ascend before the causal tail.
     // Grid: (query, KV head); 2 simdgroups: sg = which 128-dim half of D.
     // Tensor-unit fragments (MLX NAX layout): each lane holds rows (fm, fm + 8)
-    // x columns (fn .. fn + 3) of a 16x16 fragment. Rows are the 12 heads of
-    // the query (rows 12..15 idle); columns of S are keys.
+    // x columns (fn .. fn + 3) of a 16x16 fragment. Rows are the GQA (8..16)
+    // heads of the query, the rest idle; columns of S are keys.
     constexpr int D = 256;
     constexpr int TDH = 8;      // 16-wide head-dim fragments per half
     constexpr int SB = 8;       // blocks (4 tokens each) per step: 32 keys
@@ -262,7 +262,7 @@
         continue;
       }
       const float rr = 1.0f / sum_s[i];
-      device bfloat* o = (device bfloat*)out + ((size_t(bb) * (2 * GQA) + (i == 0 ? h0 : h1)) * qL + tq) * D + dh * 128 + fcol;
+      device bfloat* o = (device bfloat*)out + ((size_t(bb) * q_shape[1] + (i == 0 ? h0 : h1)) * qL + tq) * D + dh * 128 + fcol;
       UNROLL for (short jj = 0; jj < TDH / 2; ++jj) {
         vec<bfloat, 8> w;
         UNROLL for (short j = 0; j < 4; ++j) {

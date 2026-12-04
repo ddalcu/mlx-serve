@@ -191,7 +191,8 @@ pub fn qsaNaxEligibleFrom(
     if (!qsaNaxOsSupported(os_ver)) return false;
     if (q_dtype != .bfloat16 or k_dtype != .bfloat16 or v_dtype != .bfloat16) return false;
     if (hd != 256) return false;
-    if (gqa != 12) return false;
+    // The grouped heads are the rows of one 16-row tensor-unit tile.
+    if (gqa < 8 or gqa > 16) return false;
     if (q_len < 16) return false;
     return true;
 }
@@ -222,6 +223,11 @@ pub var qsa_nax_probe_fail_override: bool = false;
 pub var qsa_nax_probe_flip_override: bool = false;
 var qsa_nax_kernel_builds: usize = 0;
 pub var qsa_gather_used_nax: bool = false;
+
+/// Simdgroups a gather threadgroup runs: the stock kernel one per 8 grouped heads, NAX always the two 128-dim halves.
+pub fn qsaGatherNsg(nax: bool, gqa: c_int) c_int {
+    return if (nax) 2 else @divTrunc(gqa + 7, 8);
+}
 pub var qsa_gather_engaged_stock: u32 = 0;
 pub var qsa_gather_engaged_nax: u32 = 0;
 
@@ -258,7 +264,7 @@ fn qsaGatherProbeDispatch(
     const qs = mlx.getShape(q);
     const ks = mlx.getShape(k);
     const gqa: c_int = @divTrunc(qs[1], ks[1]);
-    const nsg: c_int = @divTrunc(gqa + 7, 8);
+    const nsg = qsaGatherNsg(nax, gqa);
     const bk: c_int = if (nax) 32 else qsaGatherBk();
     const one = [_]c_int{1};
     const scl_data = [_]f32{scale};
@@ -274,6 +280,7 @@ fn qsaGatherProbeDispatch(
     if (mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NSG", nsg) != 0) return null;
     if (mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BK", bk) != 0) return null;
     if (mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RATIO", ratio) != 0) return null;
+    if (nax and mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GQA", gqa) != 0) return null;
     const inputs_arr = [_]mlx.mlx_array{ q, k, v, scl, blocks };
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
@@ -293,11 +300,16 @@ fn qsaGatherProbeDispatch(
     return out;
 }
 
+/// Both grouped-head geometries the kernel serves (Flash Next's 24 query heads, Qwen4's 16) against the stock kernel.
 fn qsaNaxRunProbe() bool {
     if (mlx.noGpuBackend()) return false;
     const s = mlx.gpuStream();
     if (!mlx.streamIsGpu(s)) return false;
-    const q = qsaProbeLcgBf16(s, &[_]c_int{ 1, 24, 16, 256 }, 0x9A7E016) orelse return false;
+    return qsaNaxProbeHeads(s, 24) and qsaNaxProbeHeads(s, 16);
+}
+
+fn qsaNaxProbeHeads(s: mlx.mlx_stream, hq: c_int) bool {
+    const q = qsaProbeLcgBf16(s, &[_]c_int{ 1, hq, 16, 256 }, 0x9A7E016) orelse return false;
     defer _ = mlx.mlx_array_free(q);
     const k = qsaProbeLcgBf16(s, &[_]c_int{ 1, 2, 16, 256 }, 0x51A2002) orelse return false;
     defer _ = mlx.mlx_array_free(k);
@@ -420,7 +432,7 @@ pub fn gatherQsa256(
         qst[1] % 8 == 0 and qst[2] % 8 == 0 and
         kst[1] % 8 == 0 and kst[2] % 8 == 0 and
         vst[1] % 8 == 0 and vst[2] % 8 == 0;
-    var use_nax = nax_aligned and ratio == 4 and qs[0] == 1 and qs[1] == 24 and ks[1] == 2 and bs[2] == 512 and
+    var use_nax = nax_aligned and ratio == 4 and qs[0] == 1 and ks[1] == 2 and bs[2] == 512 and
         qsaNaxEnabled() and qsaNaxEligible(
         mlx.mlx_array_dtype(q),
         mlx.mlx_array_dtype(k),
@@ -444,7 +456,7 @@ pub fn gatherQsa256(
     const scl_data = [_]f32{scale};
     const scl = mlx.mlx_array_new_data(&scl_data, &one, 1, .float32);
     defer _ = mlx.mlx_array_free(scl);
-    const nsg: c_int = @divTrunc(gqa + 7, 8);
+    const nsg = qsaGatherNsg(use_nax, gqa);
     const bk: c_int = if (use_nax) 32 else qsaGatherBk();
     const key = QsaGatherCfgKey{
         .q_shape = ShapeKey.from(qs),
@@ -466,6 +478,7 @@ pub fn gatherQsa256(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NSG", nsg));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BK", bk));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RATIO", ratio));
+        if (use_nax) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GQA", gqa));
         qsa_gather_cfgs.put(key, .{config});
         break :blk .{config};
     };
@@ -870,7 +883,7 @@ test "qsaNaxOsSupported: cooperative input tensors require macOS 26.3" {
     try std.testing.expect(!qsaNaxOsSupported(""));
 }
 
-test "qsaNaxEligible: kernel predicate names gqa 12, hd 256, q_len>=16, bf16, NAX, macOS 26.3" {
+test "qsaNaxEligible: kernel predicate names gqa 8..16, hd 256, q_len>=16, bf16, NAX, macOS 26.3" {
     const dt_bf16 = mlx.mlx_dtype.bfloat16;
     const dt_f32 = mlx.mlx_dtype.float32;
     try std.testing.expect(qsaNaxEligibleFrom(true, "26.3", dt_bf16, dt_bf16, dt_bf16, 256, 12, 16));
@@ -882,8 +895,10 @@ test "qsaNaxEligible: kernel predicate names gqa 12, hd 256, q_len>=16, bf16, NA
     try std.testing.expect(!qsaNaxEligibleFrom(true, "26.3", dt_bf16, dt_f32, dt_bf16, 256, 12, 16));
     try std.testing.expect(!qsaNaxEligibleFrom(true, "26.3", dt_bf16, dt_bf16, dt_f32, 256, 12, 16));
     try std.testing.expect(!qsaNaxEligibleFrom(true, "26.3", dt_bf16, dt_bf16, dt_bf16, 128, 12, 16));
-    try std.testing.expect(!qsaNaxEligibleFrom(true, "26.3", dt_bf16, dt_bf16, dt_bf16, 256, 8, 16));
-    try std.testing.expect(!qsaNaxEligibleFrom(true, "26.3", dt_bf16, dt_bf16, dt_bf16, 256, 16, 16));
+    try std.testing.expect(qsaNaxEligibleFrom(true, "26.3", dt_bf16, dt_bf16, dt_bf16, 256, 8, 16));
+    try std.testing.expect(qsaNaxEligibleFrom(true, "26.3", dt_bf16, dt_bf16, dt_bf16, 256, 16, 16));
+    try std.testing.expect(!qsaNaxEligibleFrom(true, "26.3", dt_bf16, dt_bf16, dt_bf16, 256, 7, 16));
+    try std.testing.expect(!qsaNaxEligibleFrom(true, "26.3", dt_bf16, dt_bf16, dt_bf16, 256, 17, 16));
     try std.testing.expect(!qsaNaxEligibleFrom(true, "26.3", dt_bf16, dt_bf16, dt_bf16, 256, 12, 15));
     try std.testing.expect(!qsaNaxEligibleFrom(true, "26.3", dt_bf16, dt_bf16, dt_bf16, 256, 12, 1));
 }
