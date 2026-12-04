@@ -562,7 +562,7 @@ fn hcFusedReadParity(bits: u32, gs: u32) !void {
     }
 }
 
-test "hc prefill: pending write, normalized streams, native inject reduction and BF16 mix across shapes" {
+test "hc prefill: pending write, normalized streams, fused inject projection and BF16 mix across shapes" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const hp = @import("../../sdk/blocks/hc/hc_prefill.zig");
     const s = mlx.gpuStream();
@@ -627,7 +627,11 @@ test "hc prefill: pending write, normalized streams, native inject reduction and
             var raw = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(raw);
             try mlx.check(mlx.mlx_matmul(&raw, flat, iw, s));
-            try testing.expectEqual(@as(f32, 0), try attn256MaxDiff(n.raw_inject, raw, s));
+            // The fused inject sums in its own order: within one bf16 ulp of the largest projection.
+            var zero = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(zero);
+            try mlx.check(mlx.mlx_zeros(&zero, &[_]c_int{ b, seq, hc }, 3, .bfloat16, s));
+            try testing.expect(try attn256MaxDiff(n.raw_inject, raw, s) <= try attn256MaxDiff(raw, zero, s) * 0x1p-7);
             const expected = (try @import("../../engines/mlx/compiled.zig").applyClosure(xfm.compiled_hc_mix, &.{ x, normed })) orelse return error.MissingCompiledHc;
             defer _ = mlx.mlx_array_free(expected);
             const mixed = (try hp.mix(s, x, normed, b, seq)) orelse return error.HcFusedDeclined;

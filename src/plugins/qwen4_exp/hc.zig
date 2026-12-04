@@ -310,10 +310,13 @@ pub fn hcReadNormed(self: *Trunk, n4: mlx.mlx_array, w: *const HcWeights, batch:
     defer _ = mlx.mlx_array_free(up4);
     try mlx.check(mlx.mlx_reshape(&up4, up, &shape4, 4, self.s));
     var mixed: mlx.mlx_array = undefined;
-    const prefill_mix = if (@import("../../sdk/blocks/hc/hc_prefill.zig").eligible(batch, seq_len, self.config.hc_count, self.config.hidden_size, w.inject_flat, mlx.mlx_array_dtype(n4)))
-        (try @import("../../sdk/blocks/hc/hc_prefill.zig").mix(self.s, up4, n4, batch, seq_len)) orelse try @import("../../sdk/blocks/hc/hc_prefill_cuda.zig").mix(self.s, up4, n4)
-    else
-        null;
+    const hp = @import("../../sdk/blocks/hc/hc_prefill.zig");
+    const prefill_mix = if (hp.eligible(batch, seq_len, self.config.hc_count, self.config.hidden_size, w.inject_flat, mlx.mlx_array_dtype(n4))) blk: {
+        // The up projection with the mix in its epilogue first: the lazy `up` above then never runs.
+        const uqp = if (w.up_s.ctx != null) self.quantParamsHinted(w.up_w, w.up_s, upInputDim(w)) else null;
+        const fused = if (uqp != null and uqp.?.mode == .affine) try hp.upMix(self.s, act, w.up_w, w.up_s, w.up_b, n4, uqp.?.bits, uqp.?.group_size, batch, seq_len) else null;
+        break :blk fused orelse (try hp.mix(self.s, up4, n4, batch, seq_len)) orelse try @import("../../sdk/blocks/hc/hc_prefill_cuda.zig").mix(self.s, up4, n4);
+    } else null;
     if (prefill_mix) |m| {
         mixed = m;
     } else if (try applyClosure(self.compiled_hc_mix, &.{ up4, n4 })) |m| {
