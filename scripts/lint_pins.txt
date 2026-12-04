@@ -148,3 +148,5 @@ app/Sources/MLXServe/MLXServeApp.swift	.windowManagerRole(.principal)	resizable 
 src/host/api/*.zig	!get("tools") != null	tool mode and the tools thinking default need a non-empty top-level tools array (declaresTools)
 src/*.zig	!stdout().writer(	stdout is written with writerStreaming: a positional File.Writer starts at byte 0, so in a redirected file it overwrites what is already there
 src/*.zig	!stderr().writer(	stderr is written with writerStreaming: a positional File.Writer starts at byte 0, so in a redirected file it overwrites what is already there
+src/engines/mlx/spec/*.zig	![0].io)	a spec decision times rounds on the generator's clock (timer.io), which a tape test freezes, never a slot's
+src/engines/mlx/spec/*.zig	!Stopwatch.init(std.Io	a spec decision times rounds on the generator's clock (timer.io), never the process's

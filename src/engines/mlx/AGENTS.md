@@ -141,6 +141,8 @@ Attention + KV:
 Spec decode:
 - **Verify invariant** (all drafters): `cache.step = prompt_len + emitted`, t1 NOT in cache on entry, verify input `[t1, draft…]`, partial-accept correction from ORIGINAL `verify_logits[accepted]`.
 - **A capture gate is a promise the forward must keep**: `supportsLayerCapture` said yes while `forwardGlm5With` ignored `capture_layers`, and the first DFlash prefill crashed on an unfilled slot. An arch that passes the gate fills every slot (GLM taps the MEAN of its hyper-connection streams); `dflash.encodeContext` names an unfilled one (`DflashCaptureMissing`). Guard: `glm5_next DFlash capture`.
+- **A spec decision times rounds on the generator's clock** (`timer.io`, never a slot's or the process's): a tape test
+  decodes on `clock.Frozen` (`sdk/testing/clock.zig`), so a policy that learns from round times takes one branch on any load.
 - **A stalled round is not what a round costs** (`Drafting.record` bounds a round at twice the rounds before it): one round that waited on a kernel's first compile owed hundreds of plain ticks, and DeepSeek-V4.1's first request after an install wrote code at serial speed.
 - **A sparse target's DFlash is policy-driven** (`engines/mlx/spec/dflash/policy.zig`, GLM): rows follow the selector's calibrated confidence, plain ticks ride the serial pipeline with their taps parked (`dflash_pending`), and the plain cost is the REQUEST's own tick interval — the shared round-cost table's plain cell ran stale-high and the policy never stepped back.
 - **A native drafter's round is handed the request's stop ids and never verifies one** (`Forward.stop_ids`): the trunk's own
