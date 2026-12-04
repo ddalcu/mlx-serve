@@ -305,7 +305,7 @@ pub fn renderModelEntry(
         // The rope recipe the plugin advertises for this pack: a client renders it instead of deciding
         // which arch scales and by how much. Absent when the plugin offers none.
         const yarn_str = if (config.scalingRecipe()) |sc|
-            try std.fmt.allocPrint(allocator, ",\"yarn\":{{\"overrides\":{s},\"window\":{d}}}}}", .{ sc.overrides.slice(), sc.window })
+            try std.fmt.allocPrint(allocator, ",\"yarn\":{{\"overrides\":{s},\"window\":{d}}}", .{ sc.overrides.slice(), sc.window })
         else
             "";
         defer if (yarn_str.len > 0) allocator.free(yarn_str);
