@@ -193,7 +193,7 @@ pub fn addVerifyPle(self: *Trunk, row: anytype, pw: *const PleWeights, layer: us
 }
 
 pub fn hcReadVerifyRows(self: *Trunk, rows: anytype, w: *const HcWeights) !?[]HcRead {
-    if (self.qwen4 == null or self.config.hc_count != 4 or self.config.hidden_size == 0 or @mod(self.config.hidden_size, 64) != 0 or rows.len < 2 or rows.len > 8) return null;
+    if (self.qwen4 == null or self.config.hc_count != 4 or self.config.hidden_size == 0 or rows.len < 2 or rows.len > 8) return null;
     const width = rows[0].seq;
     const has_pending = rows[0].pending != null;
     var inputs: [8]mlx.mlx_array = undefined;
