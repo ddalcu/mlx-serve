@@ -167,3 +167,22 @@ test "_template: decode logits equal the host reference rms(embed[t]) . embed" {
         try testing.expectApproxEqAbs(dot, logits[j], 1e-4);
     }
 }
+
+test "_template: a load on the GPU stream reads its safetensors and serves the CPU load's logits" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cpu = try conformance.Loaded.open(testing.io, a, plugin.name, &table, try conformanceFixture(a));
+    defer cpu.close();
+    var gpu = try conformance.Loaded.openWith(testing.io, a, plugin.name, &table, try conformanceFixture(a), .{ .gpu = true });
+    defer gpu.close();
+    const token: u32 = 3;
+    var want: abi.ForwardOut = .{};
+    try testing.expect(forward(cpu.model, &.{ .mode = .decode, .rows = 1, .tokens = .of(&.{token}) }, &want).isOk());
+    var got: abi.ForwardOut = .{};
+    try testing.expect(forward(gpu.model, &.{ .mode = .decode, .rows = 1, .tokens = .of(&.{token}) }, &got).isOk());
+    const w = try conformance.consumeF32(a, want.logits);
+    const g = try conformance.consumeF32(a, got.logits);
+    for (w, g) |x, y| try testing.expectApproxEqAbs(x, y, 1e-4);
+}
