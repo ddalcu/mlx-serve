@@ -242,7 +242,12 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, reason: []const u8) void {
     // MLX parks freed buffers in a size-keyed pool rather than releasing them —
     // so without this a short turn hands everything it stranded to the next one
     // and the process footprint ratchets across a session (issue #110).
-    _ = mlx.mlx_clear_cache();
+    if (finishReturnsPool(sch)) _ = mlx.mlx_clear_cache();
+}
+
+/// The last finisher returns the pool: company still decoding would re-allocate it on its next tick.
+fn finishReturnsPool(sch: *Scheduler) bool {
+    return @import("batching/verdict.zig").liveDecodingCount(sch) == 0;
 }
 
 // ── tests ──
@@ -464,4 +469,23 @@ test "[short-gen] carries both token counts, the ids and what they decode to" {
     @memset(&long, 'x');
     const capped = formatShortGen(&buf, "stop", 1, &.{}, &long, "pld");
     try testing.expectEqual(@as(usize, SHORT_GEN_TEXT_CAP), std.mem.count(u8, capped, "x"));
+}
+
+test "a finish returns the pool only once nobody else decodes" {
+    var sch: Scheduler = undefined;
+    sch.io = testing.io;
+    sch.queue_mu = .init;
+    sch.decoding = .empty;
+    defer sch.decoding.deinit(testing.allocator);
+    var slots: [2]Slot = undefined;
+    for (&slots) |*s| {
+        s.cancelled = .init(false);
+        s.finished = false;
+        s.error_code = null;
+        try sch.decoding.append(testing.allocator, s);
+    }
+    slots[0].finished = true;
+    try testing.expect(!finishReturnsPool(&sch));
+    slots[1].finished = true;
+    try testing.expect(finishReturnsPool(&sch));
 }
