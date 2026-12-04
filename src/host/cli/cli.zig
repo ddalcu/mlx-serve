@@ -702,7 +702,7 @@ pub fn cmdList(allocator: std.mem.Allocator, io: std.Io) !void {
     defer allocator.free(root);
 
     var out_buf: [4096]u8 = undefined;
-    var stdout_w = std.Io.File.stdout().writer(io, &out_buf);
+    var stdout_w = std.Io.File.stdout().writerStreaming(io, &out_buf);
     const w = &stdout_w.interface;
     defer w.flush() catch {};
 
@@ -931,7 +931,7 @@ pub fn runRepl(allocator: std.mem.Allocator, io: std.Io, port: u16) !void {
     defer allocator.free(chat_url);
 
     var out_buf: [4096]u8 = undefined;
-    var stdout_w = std.Io.File.stdout().writer(io, &out_buf);
+    var stdout_w = std.Io.File.stdout().writerStreaming(io, &out_buf);
     const w = &stdout_w.interface;
     try w.writeAll("\n>>> chat is live — /bye to exit\n");
     try w.flush();

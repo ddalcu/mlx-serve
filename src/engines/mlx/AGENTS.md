@@ -81,6 +81,9 @@ Prefix cache (RAM + SSD):
 - **SSD KV tier**: persists the FULL media-keyed record — image rows included, under the v9 (tokens, spans) identity — and clamps what a lookup serves AT MATCH (`mediaSharedBound` per entry: agreeing spans read the media rows back, a divergent list stops below the first differing item, a text turn at the entry's first item; #494 → #782); spec payloads stay text-only; checkpoints come off the TOP of the flush budget; hybrid arm ranks by restorable checkpoint (`bestHybridMatch`); a RAM decline spills (`spillDeclinedToDisk`, 4 GB floor).
 - **The idle loop lands EVERY owed session, oldest first** (`Entry.disk_dirty`, `flushOwedSlice`, one bounded slice per call): failed writes retire the export; module Writer backpressure retains its blob and cursor for a wakeable timed retry. A checked-out KV entry is never owed.
 - **A module tip is written once it has gone quiet, not after every turn** (`module_quiet_ms` 60 s, `FlushResult.quiet`; eviction parks it and a shutdown writes it at once), and a state its own conversation superseded is never written (`ModuleCancellation.superseded`, no loss counted): every DeepSeek-V4.1 turn rewrote the whole state, ~550 GB a day (#1124).
+- **A native (KV + SSM) record waits for the same quiet period, and only the latest is written** (`native_quiet_ms`,
+  `supersededNative`: a newer turn re-renders the answer, so it covers the older to within a chunk): gating modules
+  only left every Qwen3.8 turn writing its checkpoints (#1439).
 - **SIGTERM finishes owed slices under a deadline** (`--shutdown-persist-secs`, default 45, `shutdownPersist`): KV fences queued bytes at expiry; modules cancel unfinished identities without fencing. Writer teardown can still join an in-flight write; launchd's `ExitTimeOut` must allow the persistence window.
 - **A change to what stored K/V MEAN gets a fresh SSD root** (`ModelConfig.cacheLayoutNamespace` → `modelFingerprintWithLayout`; null keeps the old root): the fingerprint hashes only the dir, the config's stat and the overrides, so a fixed model would restore its buggy keys (Nemotron-H NoPE).
 - **A disk restore evals each chunk before loading the next** (a lazy `mlx_load_safetensors` holds its fd until eval: 256 files = ~250k tokens); restore entry points drop their own latch, or the cold fallback fails.
@@ -119,7 +122,7 @@ Attention + KV:
 - **Every KV buffer is sized from the OPERAND it stores** (K/V widths differ on MLA; an MLA cache is billed per ATTENTION head); a scheme with a shape constraint refuses at LOAD.
 - **A fallible re-init BEHIND a `deinit` leaves a freed object** — build first, then swap (`KVCache.reinit`). A handle freed before a fallible op is reset AT the free (`updateDense`). Guard: `KVCache dense update` fault sweep.
 - **KV growth is PROPORTIONAL** (`nextCapacity` +25%, floor one chunk, cap 8192) and stops at the context plus the widest verify (`limitGrowth`, set per request). `active` flat while phys climbs = the POOL (`/props` `memory.cache_bytes`).
-- **Allocator cache**: `mlx_clear_cache()` per CHUNK and per emitted block, un-skippable (#110): `applyMlxCacheLimit` once in `main()`; cadence interval-based; `Generator.advanceStep` is the one step mover; `finishSlot` clears the tail.
+- **Allocator cache**: `mlx_clear_cache()` per CHUNK and per emitted block, un-skippable (#110): `applyMlxCacheLimit` once in `main()`; cadence interval-based; `Generator.advanceStep` is the one step mover; `finishSlot` clears the tail once nobody else decodes (`finishReturnsPool`: company would re-allocate it next tick).
 - **Hybrid-SSM prefix cache retains ~3.4× what it reports** (lever = ENTRY COUNT, `ramCappedPrefixCacheEntries`). SSM-checkpoint stride never sub-divides the chunk; dense hd-256 chunk cap 8192, MoE 4096.
 - **Hybrid prefix candidates rank by RESTORABLE SSM position** (`findBestRestorableMatch`). The always-on SSM snapshot sits `SSM_SNAPSHOT_BACKOFF` (30) tokens BEFORE prompt end.
 - **A re-rendered answer re-tokenizes, and a sampled answer need not be canonical** (`" ----" "--------"` against
@@ -141,6 +144,8 @@ Attention + KV:
 Spec decode:
 - **Verify invariant** (all drafters): `cache.step = prompt_len + emitted`, t1 NOT in cache on entry, verify input `[t1, draft…]`, partial-accept correction from ORIGINAL `verify_logits[accepted]`.
 - **A capture gate is a promise the forward must keep**: `supportsLayerCapture` said yes while `forwardGlm5With` ignored `capture_layers`, and the first DFlash prefill crashed on an unfilled slot. An arch that passes the gate fills every slot (GLM taps the MEAN of its hyper-connection streams); `dflash.encodeContext` names an unfilled one (`DflashCaptureMissing`). Guard: `glm5_next DFlash capture`.
+- **A spec decision times rounds on the generator's clock** (`timer.io`, never a slot's or the process's): a tape test
+  decodes on `clock.Frozen` (`sdk/testing/clock.zig`), so a policy that learns from round times takes one branch on any load.
 - **A stalled round is not what a round costs** (`Drafting.record` bounds a round at twice the rounds before it): one round that waited on a kernel's first compile owed hundreds of plain ticks, and DeepSeek-V4.1's first request after an install wrote code at serial speed.
 - **A sparse target's DFlash is policy-driven** (`engines/mlx/spec/dflash/policy.zig`, GLM): rows follow the selector's calibrated confidence, plain ticks ride the serial pipeline with their taps parked (`dflash_pending`), and the plain cost is the REQUEST's own tick interval — the shared round-cost table's plain cell ran stale-high and the policy never stepped back.
 - **A native drafter's round is handed the request's stop ids and never verifies one** (`Forward.stop_ids`): the trunk's own
@@ -209,6 +214,8 @@ Kernels + numerics:
 - **A kernel change is checked beyond its speed** (root AGENTS.md lists the loads it is timed at): with speculation off and
   each drafter the model serves (MTP head, DFlash, DSpark); a parity proof against the old path (greedy text drifts at near
   ties, so a text diff is not one); the admission bill and peak (the 8 GB iPhone target); CUDA still builds (Metal-only falls back).
+- **No threadgroup spins on another threadgroup's writes inside one launch**: a ticketed one-launch hc read was bit-equal
+  and safe by argument, yet hung a 7-core M1 GPU for good. Split the phases into two launches.
 - **A Metal tensor over a whole matrix indexes in `int`**: past 2^31 elements its stores wrap into other memory (w8a8's
   GEMM washed out frames of H3's long clips, differently every run). Base each tile's tensor at its own rows with a
   64-bit offset. Guard: `w8a8 GEMM stores an output past 2^31 elements where it belongs`.

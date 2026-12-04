@@ -1,10 +1,11 @@
 //! QSA's block-gathered prefill attention in the kernel contract: each query token attends to the keys of its sorted
 //! selected blocks, then its own incomplete tail, with an online softmax over BK-key tiles. Two kernels compute it:
 //! the SIMD-matrix kernel (`msv_attn_qsa256`) and the NAX one Flash Next's geometry takes on M5
-//! (`msv_qsa_nax_precise`, P split in two halves for the tensor unit). Both are held to float64 per (token, head):
+//! (`msv_qsa_nax_precise`, P split in two halves for the tensor unit; at Qwen4's GQA 8 one tile holds two tokens, which
+//! walk the union of their selections, each masking the other's picks). Both are held to float64 per (token, head):
 //! each weight's score error and the online rescales priced as one relative error per term (the common factor of
 //! the running max cancels in the ratio), the sums' gamma, the divide and the bf16 store. Rows = query tokens,
-//! n = kv, k = the selection width. Flash Next's heads: 24 q heads over 2 kv heads, hd 256, scale 1/16.
+//! n = kv, k = the selection width. Heads over 2 kv heads: Flash Next's 24 and Qwen4's 16, hd 256, scale 1/16.
 
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
@@ -77,6 +78,17 @@ const launches = [_]metal.Launch{
         .offline = false,
         .min_gen = 17,
     },
+    .{
+        .name = "msv_qsa_nax_precise",
+        .inputs = &.{ "q", "k", "v", "scl", "blocks" },
+        .outputs = &.{"out"},
+        .source = gather.QSA_NAX_SOURCE,
+        .header = gather.QSA_NAX_HEADER,
+        .contiguous = false,
+        .tg_bytes = gather.qsa_nax_pair_tg_bytes,
+        .offline = false,
+        .min_gen = 17,
+    },
 };
 
 const Gather = struct {
@@ -101,15 +113,51 @@ const Gather = struct {
     msg: [256]u8 = undefined,
 
     fn init(a: std.mem.Allocator, nax: bool, hq: usize) Gather {
-        return .{ .rig = metal.Rig.init(a), .launch = &launches[@intFromBool(nax)], .nax = nax, .hq = hq, .arena = .init(a) };
+        const pair = nax and gather.qsaNaxPaired(@intCast(hq / HK));
+        return .{ .rig = metal.Rig.init(a), .launch = &launches[if (pair) 2 else @intFromBool(nax)], .nax = nax, .hq = hq, .arena = .init(a) };
+    }
+
+    fn paired(self: *const Gather) bool {
+        return self.nax and gather.qsaNaxPaired(@intCast(self.gqa()));
+    }
+
+    /// Token s's blocks in walk order: its selection, then its tail block when it has tail keys.
+    fn walk(self: *const Gather, s: usize, out: []usize) []usize {
+        const p = self.shape.n - self.shape.rows + s;
+        const complete = (p + 1) / RATIO;
+        const sel = @min(complete, self.shape.k);
+        for (out[0..sel], self.blocks[s * self.shape.k ..][0..sel]) |*o, b| o.* = @intFromFloat(b);
+        const tail = p + 1 > complete * RATIO;
+        if (tail) out[sel] = complete;
+        return out[0 .. sel + @intFromBool(tail)];
+    }
+
+    /// The tile steps (eight blocks each, one rescale each) token s rides: its own blocks, or paired, the union of its
+    /// pair's two sorted lists.
+    fn steps(self: *const Gather, s: usize) usize {
+        var a: [513]usize = undefined;
+        var b: [513]usize = undefined;
+        const s0 = if (self.paired()) s & ~@as(usize, 1) else s;
+        const x = self.walk(s0, &a);
+        const y = if (self.paired() and s0 + 1 < self.shape.rows) self.walk(s0 + 1, &b) else b[0..0];
+        var i: usize = 0;
+        var j: usize = 0;
+        var u: usize = 0;
+        while (i < x.len or j < y.len) : (u += 1) {
+            if (j == y.len or (i < x.len and x[i] < y[j])) {
+                i += 1;
+            } else if (i == x.len or y[j] < x[i]) {
+                j += 1;
+            } else {
+                i += 1;
+                j += 1;
+            }
+        }
+        return (u + 7) / 8;
     }
 
     fn gqa(self: *const Gather) usize {
         return self.hq / HK;
-    }
-
-    fn nsg(self: *const Gather) c_int {
-        return if (self.nax) 2 else @intCast((self.gqa() + 7) / 8);
     }
 
     pub fn deinit(self: *Gather) void {
@@ -130,19 +178,20 @@ const Gather = struct {
     }
 
     /// The wrapper's dispatch: one threadgroup a (token, kv head), NSG simdgroups of 8 heads (NAX: the two
-    /// 128-dim halves); NAX serves only Flash Next's 512-block selection, from 16 tokens.
+    /// 128-dim halves, the GQA heads rows of one 16-row tile); NAX serves only the 512-block selection, from 16 tokens.
     pub fn geometry(self: *const Gather, shape: Shape) ?metal.Geometry {
         if (shape.rows < 1 or shape.n < shape.rows or shape.k < 1) return null;
         if (self.nax and shape.k != 512) return null;
         const s: c_int = @intCast(shape.rows);
-        const n_sg = self.nsg();
-        var g = metal.Geometry{ .grid = .{ s * 32, HK * n_sg, 1 }, .tg = .{ 32, n_sg, 1 } };
+        const nsg: c_int = gather.qsaGatherNsg(self.nax, @intCast(self.gqa()));
+        var g = metal.Geometry{ .grid = .{ gather.qsaGatherGroups(s, self.paired()) * 32, HK * nsg, 1 }, .tg = .{ 32, nsg, 1 } };
         g.out(&.{ 1, @intCast(self.hq), s, BD }, .bfloat16);
         g.dtype("T", .bfloat16);
-        g.int("NSG", n_sg);
+        g.int("NSG", nsg);
         g.int("BK", @as(c_int, BK));
         g.int("RATIO", RATIO);
         if (self.nax) g.int("GQA", @as(c_int, @intCast(self.gqa())));
+        if (self.nax) g.int("PAIR", @intFromBool(self.paired()));
         return g;
     }
 
@@ -229,11 +278,10 @@ const Gather = struct {
         self.t = try a.alloc(f64, self.hq * total);
         self.dt = try a.alloc(f64, self.hq * total);
         const c = @as(f64, SCALE) * LOG2E;
-        const gqa_n = self.gqa();
         for (0..self.hq) |h| for (0..shape.rows) |s| {
             const qr = self.q[(h * shape.rows + s) * BD ..][0..BD];
             for (self.visibleRows(s), h * total + self.off[s]..) |r, i| {
-                const d = dot(qr, self.k[((h / gqa_n) * self.cap() + r) * BD ..][0..BD]);
+                const d = dot(qr, self.k[((h / self.gqa()) * self.cap() + r) * BD ..][0..BD]);
                 self.t[i] = d[0] * c;
                 self.dt[i] = spec.gamma(SCORE_DEPTH, U) * d[1] * c;
             }
@@ -355,7 +403,7 @@ const Gather = struct {
                 lo = @min(lo, x);
                 dmax = @max(dmax, e);
             }
-            const tiles: f64 = @floatFromInt((L + BK - 1) / BK);
+            const tiles: f64 = @floatFromInt(@max((L + BK - 1) / BK, self.steps(s)));
             const eta = std.math.exp2(2 * U * (hi - lo + 2 * dmax)) * std.math.pow(f64, 1 + EXP2_ERR, tiles + 1) * std.math.pow(f64, 1 + U, tiles) - 1;
             const g = spec.gamma(@as(f64, @floatFromInt(L)) + 2 * tiles + 2, U);
             var l_lo: f64 = 0;
@@ -422,29 +470,28 @@ fn depth(shape: Shape) usize {
 /// short prompt below it (every complete block selected), each token's tail 0..3 keys. Tokens are independent
 /// threadgroups, so a few stand in for a 2048-token chunk; NAX takes chunks from 16 tokens.
 const served: []const Shape = &.{ .{ .rows = 8, .n = 2100, .k = 512 }, .{ .rows = 4, .n = 8192, .k = 512 }, .{ .rows = 16, .n = 700, .k = 512 } };
-const nax_served: []const Shape = &.{ .{ .rows = 16, .n = 2100, .k = 512 }, .{ .rows = 16, .n = 700, .k = 512 } };
+/// NAX (from 16 tokens): an odd count leaves a paired tile's last token alone; a deep chunk's random picks barely overlap.
+const nax_served: []const Shape = &.{ .{ .rows = 16, .n = 2100, .k = 512 }, .{ .rows = 16, .n = 700, .k = 512 }, .{ .rows = 17, .n = 2100, .k = 512 }, .{ .rows = 17, .n = 8192, .k = 512 } };
 
 const inf_nan: spec.Known = .{ .gate = .nonfinite, .finding = "P reaches the tensor unit as two half pieces summing to it; a weight exact in half leaves a zero second piece, and zero times an infinite value is NaN: an infinite value comes out NaN where float64 gives the infinity" };
 
+/// Flash Next's 24 query heads and Qwen4's 16, each over 2 kv heads.
+const head_counts = [_]usize{ 24, 16 };
+
 pub fn register(set: *kc.Set) !void {
-    const cases = [_]struct { nax: bool, hq: usize, name: []const u8 }{
-        .{ .nax = false, .hq = 24, .name = "attn_qsa256 bf16 (gathered QSA prefill attention)" },
-        .{ .nax = true, .hq = 24, .name = "qsa_nax_precise bf16 (gathered QSA prefill attention, NAX)" },
-        .{ .nax = true, .hq = 16, .name = "qsa_nax_precise bf16 (gathered QSA prefill attention, NAX, gqa=8)" },
-    };
-    inline for (cases) |c| {
-        try set.add(Gather, .init(set.a, c.nax, c.hq), .{
-            .name = c.name,
+    inline for (head_counts) |hq| inline for (.{ false, true }) |nax| {
+        try set.add(Gather, .init(set.a, nax, hq), .{
+            .name = std.fmt.comptimePrint("{s} bf16, {d} heads (gathered QSA prefill attention{s})", .{ if (nax) "qsa_nax_precise" else "attn_qsa256", hq, if (nax) ", NAX" else "" }),
             .accum = .f32,
             .depth = depth,
             // The reciprocal of the denominator and the product with it.
             .ops = 2,
             .out = .bf16,
-            .served = if (c.nax) nax_served else served,
-            .known = if (c.nax) inf_nan else null,
-            .nax = c.nax,
+            .served = if (nax) nax_served else served,
+            .known = if (nax) inf_nan else null,
+            .nax = nax,
         }, null);
-    }
+    };
 }
 
 // ── tests ──
@@ -452,21 +499,16 @@ pub fn register(set: *kc.Set) !void {
 test "kernel contract qwen4_exp: the declared gathered-attention launches are the shipped wrapper's, byte for byte" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = std.testing.allocator;
-    const cases = [_]struct { nax: bool, hq: usize }{
-        .{ .nax = false, .hq = 24 },
-        .{ .nax = true, .hq = 24 },
-        .{ .nax = true, .hq = 16 },
-    };
-    inline for (cases) |c| {
-        if (c.nax and !(gather.qsaNaxEnabled() and device.naxAvailable())) return error.SkipZigTest;
-        var k = Gather.init(a, c.nax, c.hq);
+    for (head_counts) |hq| inline for (.{ false, true }) |nax| {
+        if (nax and !(gather.qsaNaxEnabled() and device.naxAvailable())) return error.SkipZigTest;
+        var k = Gather.init(a, nax, hq);
         defer k.deinit();
-        for (if (c.nax) nax_served else served) |shape| {
+        for (if (nax) nax_served else served) |shape| {
             try std.testing.expect(try k.prepare(shape, .random, 4));
             try k.run();
             const ours = try a.dupe(u8, k.rig.outputBytes());
             defer a.free(ours);
             try std.testing.expectEqualSlices(u8, try k.wrapper(), ours);
         }
-    }
+    };
 }

@@ -195,7 +195,7 @@ pub fn buildGgufStubCpuState(allocator: std.mem.Allocator, engine: gguf_meta.Eng
         .unicode_to_byte = std.AutoHashMap(u21, u8).init(allocator),
         .bos_id = null,
         .eos_id = null,
-        .parsed_json = null,
+        .string_slab = null,
     };
     errdefer tok.deinit();
 
