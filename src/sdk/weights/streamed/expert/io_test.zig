@@ -1725,5 +1725,5 @@ test "dsv41 io: unaligned speculative record exceeding slot_bytes is never marke
     // Verify C pool ABI/limits match the synced header constants.
     try testing.expectEqual(@as(i32, 512), c.q3ld_max_gates());
     try testing.expectEqual(@as(i32, 768), c.q3ld_max_gate_tickets());
-    try testing.expectEqual(@as(i32, 2026110203), c.q3ld_abi());
+    try testing.expectEqual(@as(i32, 2026120401), c.q3ld_abi());
 }
