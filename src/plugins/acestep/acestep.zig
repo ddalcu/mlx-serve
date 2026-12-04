@@ -50,6 +50,8 @@ const timestep = @import("../../sdk/blocks/dit/timestep.zig");
 const flow_match = @import("../../sdk/blocks/schedulers/flow_match.zig");
 const qwen3 = @import("../../sdk/blocks/text_encoders/qwen3.zig");
 const config_fields = @import("../../sdk/media/config_fields.zig");
+const fused_act = @import("../../sdk/blocks/mlp/fused_activations.zig");
+const ace_kernels = @import("kernels.zig");
 
 // ── architecture facts (converted config.json mirrors these; the checkpoint
 // family has exactly one member so they double as defaults) ─────────────────
@@ -147,7 +149,7 @@ const DCW_HIGH: f32 = 0.02;
 const NORMALIZE_DB: f32 = -1.0; // peak-normalize target
 pub const MIN_DURATION_S: u32 = 10;
 pub const MAX_DURATION_S: u32 = 600;
-const VAE_CHUNK_FRAMES: usize = 512; // latent frames per decode window (~20 s)
+const VAE_CHUNK_FRAMES: usize = 1024; // latent frames per decode window (~41 s; polyphase conv_t1 keeps peak ~1 GB)
 const VAE_CHUNK_FRAMES_LOWMEM: usize = 128; // ~5 s — decode is the pipeline's peak
 const VAE_OVERLAP_FRAMES: usize = 64; // reference tiled-decode overlap
 
@@ -974,112 +976,419 @@ fn buildCrossKv(e: *const Engine, allocator: std.mem.Allocator, cond: mlx.mlx_ar
     return .{ .ks = ks, .vs = vs };
 }
 
+/// Pre-resolved linear weight for DiT hot loop (no per-step string formatting or map lookups).
+const LinWeight = union(enum) {
+    w8: *const w8a8.Weight,
+    affine: struct { w: mlx.mlx_array, scales: mlx.mlx_array, biases: mlx.mlx_array, bits: u32, gs: u32, owned: bool },
+    dense: struct { wt: mlx.mlx_array, owned: bool },
+
+    fn deinit(self: *const LinWeight) void {
+        switch (self.*) {
+            .w8 => {},
+            .affine => |a| if (a.owned) {
+                _ = mlx.mlx_array_free(a.w);
+                _ = mlx.mlx_array_free(a.scales);
+                _ = mlx.mlx_array_free(a.biases);
+            },
+            .dense => |d| if (d.owned) {
+                _ = mlx.mlx_array_free(d.wt);
+            },
+        }
+    }
+
+    fn forward(self: *const LinWeight, x: mlx.mlx_array, s: S) !mlx.mlx_array {
+        switch (self.*) {
+            .w8 => |q| return w8a8.forward(x, q, s),
+            .affine => |a| {
+                var o = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_quantized_matmul(&o, x, a.w, a.scales, a.biases, true, mlx.mlx_optional_int.some(@intCast(a.gs)), mlx.mlx_optional_int.some(@intCast(a.bits)), "affine", s));
+                return o;
+            },
+            .dense => |d| {
+                var o = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_matmul(&o, x, d.wt, s));
+                return o;
+            },
+        }
+    }
+};
+
+const DitLayer = struct {
+    scale_shift_table: mlx.mlx_array,
+    sa_norm_w: mlx.mlx_array,
+    ca_norm_w: mlx.mlx_array,
+    mlp_norm_w: mlx.mlx_array,
+    sa_q_norm_w: mlx.mlx_array,
+    sa_k_norm_w: mlx.mlx_array,
+    ca_q_norm_w: mlx.mlx_array,
+    qkv: ?LinWeight = null,
+    sa_q: ?LinWeight = null,
+    sa_k: ?LinWeight = null,
+    sa_v: ?LinWeight = null,
+    sa_o: LinWeight,
+    ca_q: LinWeight,
+    ca_o: LinWeight,
+    gate_up: ?LinWeight = null,
+    down: LinWeight,
+
+    fn deinit(self: *const DitLayer) void {
+        if (self.qkv) |*lw| lw.deinit();
+        if (self.sa_q) |*lw| lw.deinit();
+        if (self.sa_k) |*lw| lw.deinit();
+        if (self.sa_v) |*lw| lw.deinit();
+        self.sa_o.deinit();
+        self.ca_q.deinit();
+        self.ca_o.deinit();
+        if (self.gate_up) |*lw| lw.deinit();
+        self.down.deinit();
+    }
+};
+
+const VaeConvT1 = struct {
+    w_poly: mlx.mlx_array, // [C_in, 2*stride*C_out]
+    bias: ?mlx.mlx_array, // borrowed from vae_w
+    stride: c_int,
+    c_out: c_int,
+
+    fn deinit(self: *const VaeConvT1) void {
+        _ = mlx.mlx_array_free(self.w_poly);
+    }
+};
+
+fn resolveLinWeight(w: *const Weights, a: std.mem.Allocator, prefix: []const u8, in_features: u32, s: S) !LinWeight {
+    if (w.w8.get(prefix)) |q| return .{ .w8 = q };
+    const wk = try std.fmt.allocPrint(a, "{s}.weight", .{prefix});
+    defer a.free(wk);
+    const sk = try std.fmt.allocPrint(a, "{s}.scales", .{prefix});
+    defer a.free(sk);
+    const bk = try std.fmt.allocPrint(a, "{s}.biases", .{prefix});
+    defer a.free(bk);
+    if (w.get(sk)) |scales| {
+        const wq = try getW(w, wk);
+        const qb = try getW(w, bk);
+        const w_cols: u32 = @intCast(mlx.getShape(wq)[1]);
+        const s_cols: u32 = @intCast(mlx.getShape(scales)[1]);
+        return .{ .affine = .{
+            .w = wq,
+            .scales = scales,
+            .biases = qb,
+            .bits = @divExact(32 * w_cols, in_features),
+            .gs = @divExact(in_features, s_cols),
+            .owned = false,
+        } };
+    }
+    const wd = try getW(w, wk);
+    const axes = [_]c_int{ 1, 0 };
+    const wt = try transpose(wd, &axes, s);
+    _ = mlx.mlx_array_eval(wt);
+    return .{ .dense = .{ .wt = wt, .owned = true } };
+}
+
+fn concatArraysAxis0(arrs: []const mlx.mlx_array, s: S) !mlx.mlx_array {
+    const vec = mlx.mlx_vector_array_new_data(arrs.ptr, arrs.len);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var cat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cat);
+    try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 0, s));
+    var out = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_contiguous(&out, cat, false, s));
+    _ = mlx.mlx_array_eval(out);
+    return out;
+}
+
+/// Fuse sibling linears (same input) along axis 0, dropping the separate keys from `w.map` so
+/// resident memory does not grow. Returns null if any projection is w8a8, has a bias, or mismatches quant params.
+fn tryFuseLinWeights(w: *Weights, tmp_alloc: std.mem.Allocator, prefixes: []const []const u8, in_features: u32, s: S) !?LinWeight {
+    var ws: [3]mlx.mlx_array = undefined;
+    var scs: [3]mlx.mlx_array = undefined;
+    var bis: [3]mlx.mlx_array = undefined;
+    var is_affine = false;
+    var bits: u32 = 0;
+    var gs: u32 = 0;
+    var dense_dt: mlx.mlx_dtype = .bfloat16;
+
+    for (prefixes, 0..) |pfx, i| {
+        if (w.w8.get(pfx) != null) return null;
+        const ak = try std.fmt.allocPrint(tmp_alloc, "{s}.bias", .{pfx});
+        if (w.get(ak) != null) return null;
+        const wk = try std.fmt.allocPrint(tmp_alloc, "{s}.weight", .{pfx});
+        const sk = try std.fmt.allocPrint(tmp_alloc, "{s}.scales", .{pfx});
+        const bk = try std.fmt.allocPrint(tmp_alloc, "{s}.biases", .{pfx});
+        const w_arr = w.get(wk) orelse return null;
+        if (w.get(sk)) |s_arr| {
+            const b_arr = w.get(bk) orelse return null;
+            const b = @divExact(32 * @as(u32, @intCast(mlx.getShape(w_arr)[1])), in_features);
+            const g = @divExact(in_features, @as(u32, @intCast(mlx.getShape(s_arr)[1])));
+            if (i == 0) {
+                is_affine = true;
+                bits = b;
+                gs = g;
+            } else if (!is_affine or b != bits or g != gs) return null;
+            ws[i] = w_arr;
+            scs[i] = s_arr;
+            bis[i] = b_arr;
+        } else {
+            const dt = mlx.mlx_array_dtype(w_arr);
+            if (i == 0) {
+                is_affine = false;
+                dense_dt = dt;
+            } else if (is_affine or dt != dense_dt) return null;
+            ws[i] = w_arr;
+        }
+    }
+
+    const fused: LinWeight = if (is_affine) blk: {
+        const fw = try concatArraysAxis0(ws[0..prefixes.len], s);
+        errdefer _ = mlx.mlx_array_free(fw);
+        const fs = try concatArraysAxis0(scs[0..prefixes.len], s);
+        errdefer _ = mlx.mlx_array_free(fs);
+        const fb = try concatArraysAxis0(bis[0..prefixes.len], s);
+        break :blk .{ .affine = .{ .w = fw, .scales = fs, .biases = fb, .bits = bits, .gs = gs, .owned = true } };
+    } else blk: {
+        const fw = try concatArraysAxis0(ws[0..prefixes.len], s);
+        defer _ = mlx.mlx_array_free(fw);
+        const axes = [_]c_int{ 1, 0 };
+        const fwt = try transpose(fw, &axes, s);
+        _ = mlx.mlx_array_eval(fwt);
+        break :blk .{ .dense = .{ .wt = fwt, .owned = true } };
+    };
+
+    for (prefixes) |pfx| {
+        const wk = try std.fmt.allocPrint(tmp_alloc, "{s}.weight", .{pfx});
+        w.remove(wk);
+        if (is_affine) {
+            const sk = try std.fmt.allocPrint(tmp_alloc, "{s}.scales", .{pfx});
+            const bk = try std.fmt.allocPrint(tmp_alloc, "{s}.biases", .{pfx});
+            w.remove(sk);
+            w.remove(bk);
+        }
+    }
+    return fused;
+}
+
 /// One DiT layer. `proj6` is the shared [1,6,D] timestep projection; each layer
 /// adds its own scale_shift_table. AdaLN wraps self-attn and MLP; cross-attn is
 /// a plain residual (no AdaLN, no RoPE).
-fn ditLayer(e: *const Engine, a: std.mem.Allocator, li: u32, h_in: mlx.mlx_array, proj6: mlx.mlx_array, sliding_mask: ?mlx.mlx_array, cross_k: mlx.mlx_array, cross_v: mlx.mlx_array, s: S) !mlx.mlx_array {
-    const w = &e.w;
+/// When `pre_nx` is non-null, the caller already fused the previous layer's MLP residual with this layer's
+/// self-attn AdaLN; when `next_layer` is non-null, this layer fuses its MLP residual with `next_layer`'s
+/// self-attn AdaLN and returns both `h_out` and `next_nx`.
+const DitLayerOut = struct { h: mlx.mlx_array, next_nx: ?mlx.mlx_array = null };
+
+fn ditLayerFast(
+    e: *const Engine,
+    a: std.mem.Allocator,
+    li: u32,
+    h_in: mlx.mlx_array,
+    pre_nx: ?mlx.mlx_array,
+    proj6: mlx.mlx_array,
+    sliding_mask: ?mlx.mlx_array,
+    use_sliding: bool,
+    cross_k: mlx.mlx_array,
+    cross_v: mlx.mlx_array,
+    next_layer: ?*const DitLayer,
+    s: S,
+) !DitLayerOut {
+    const L = &e.dit_layers[li];
     const cfg = e.cfg;
     const nh: c_int = @intCast(cfg.heads);
     const nkv: c_int = @intCast(cfg.kv_heads);
     const hd: c_int = @intCast(cfg.head_dim);
-    const d: c_int = @intCast(cfg.hidden);
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.head_dim)));
-    const pfx = try std.fmt.allocPrint(a, "decoder.layers.{d}", .{li});
+    const tbl = L.scale_shift_table;
 
-    // mod = scale_shift_table + proj6 → 6× [1,1,D]
-    const tbl = try getW(w, try std.fmt.allocPrint(a, "{s}.scale_shift_table", .{pfx}));
-    const mod6 = try addA(tbl, proj6, s);
-    defer _ = mlx.mlx_array_free(mod6);
-    var chunks: [6]mlx.mlx_array = undefined;
-    for (0..6) |ci| {
-        chunks[ci] = try sliceA(mod6, &[_]c_int{ 0, @intCast(ci), 0 }, &[_]c_int{ 1, @intCast(ci + 1), d }, &[_]c_int{ 1, 1, 1 }, s);
-    }
-    defer for (0..6) |ci| {
-        _ = mlx.mlx_array_free(chunks[ci]);
+    // ── self-attention AdaLN (already computed by previous layer when pre_nx != null) ──
+    var nx_owned = false;
+    const nx = if (pre_nx) |p| p else blk: {
+        nx_owned = true;
+        if (try ace_kernels.ditAdaLn(h_in, L.sa_norm_w, tbl, proj6, cfg.eps, true, 0, 1, s)) |y| break :blk y;
+        // Fallback for non-GPU / unsupported dtype
+        const d: c_int = @intCast(cfg.hidden);
+        const mod6 = try addA(tbl, proj6, s);
+        defer _ = mlx.mlx_array_free(mod6);
+        const sh0 = try sliceA(mod6, &[_]c_int{ 0, 0, 0 }, &[_]c_int{ 1, 1, d }, &[_]c_int{ 1, 1, 1 }, s);
+        defer _ = mlx.mlx_array_free(sh0);
+        const sc0 = try sliceA(mod6, &[_]c_int{ 0, 1, 0 }, &[_]c_int{ 1, 2, d }, &[_]c_int{ 1, 1, 1 }, s);
+        defer _ = mlx.mlx_array_free(sc0);
+        const one = mlx.mlx_array_new_float(1.0);
+        defer _ = mlx.mlx_array_free(one);
+        const n0 = try rmsNorm(h_in, L.sa_norm_w, cfg.eps, s);
+        defer _ = mlx.mlx_array_free(n0);
+        const sc1 = try addA(sc0, one, s);
+        defer _ = mlx.mlx_array_free(sc1);
+        const n1 = try mulA(n0, sc1, s);
+        defer _ = mlx.mlx_array_free(n1);
+        break :blk try addA(n1, sh0, s);
     };
-    const one = mlx.mlx_array_new_float(1.0);
-    defer _ = mlx.mlx_array_free(one);
+    defer if (nx_owned) {
+        _ = mlx.mlx_array_free(nx);
+    };
 
-    // ── self-attention with AdaLN ──
-    const sa_norm_w = try getW(w, try std.fmt.allocPrint(a, "{s}.self_attn_norm.weight", .{pfx}));
-    const n0 = try rmsNorm(h_in, sa_norm_w, cfg.eps, s);
-    defer _ = mlx.mlx_array_free(n0);
-    const sc1 = try addA(chunks[1], one, s); // 1 + scale_msa
-    defer _ = mlx.mlx_array_free(sc1);
-    const n1 = try mulA(n0, sc1, s);
-    defer _ = mlx.mlx_array_free(n1);
-    const nx = try addA(n1, chunks[0], s); // + shift_msa
-    defer _ = mlx.mlx_array_free(nx);
-
-    const q = try lin(w, a, nx, try std.fmt.allocPrint(a, "{s}.self_attn.q_proj", .{pfx}), s);
-    defer _ = mlx.mlx_array_free(q);
-    const k = try lin(w, a, nx, try std.fmt.allocPrint(a, "{s}.self_attn.k_proj", .{pfx}), s);
-    defer _ = mlx.mlx_array_free(k);
-    const v = try lin(w, a, nx, try std.fmt.allocPrint(a, "{s}.self_attn.v_proj", .{pfx}), s);
-    defer _ = mlx.mlx_array_free(v);
-    const qh = try splitHeads(q, nh, hd, s);
-    defer _ = mlx.mlx_array_free(qh);
-    const kh = try splitHeads(k, nkv, hd, s);
-    defer _ = mlx.mlx_array_free(kh);
-    const vh = try splitHeads(v, nkv, hd, s);
-    defer _ = mlx.mlx_array_free(vh);
-    const qn_w = try getW(w, try std.fmt.allocPrint(a, "{s}.self_attn.q_norm.weight", .{pfx}));
-    const qn = try rmsNorm(qh, qn_w, cfg.eps, s);
-    defer _ = mlx.mlx_array_free(qn);
-    const kn_w = try getW(w, try std.fmt.allocPrint(a, "{s}.self_attn.k_norm.weight", .{pfx}));
-    const kn = try rmsNorm(kh, kn_w, cfg.eps, s);
-    defer _ = mlx.mlx_array_free(kn);
-    const qr = try ropeInPlace(qn, hd, cfg.rope_theta, s);
+    // ── self-attention Q/K/V + QK-norm + RoPE ──
+    var qr: mlx.mlx_array = undefined;
+    var kr: mlx.mlx_array = undefined;
+    var vh: mlx.mlx_array = undefined;
+    if (L.qkv) |*qkv_w| {
+        const qkv = try qkv_w.forward(nx, s);
+        defer _ = mlx.mlx_array_free(qkv);
+        if (try ace_kernels.ditQkvRope(qkv, L.sa_q_norm_w, L.sa_k_norm_w, e.rope_inv_freq, nh, nkv, cfg.eps, s)) |heads| {
+            qr = heads.q;
+            kr = heads.k;
+            vh = heads.v;
+        } else {
+            const tp: c_int = mlx.getShape(qkv)[1];
+            const q_end = nh * hd;
+            const k_end = q_end + nkv * hd;
+            const v_end = k_end + nkv * hd;
+            const q = try sliceA(qkv, &[_]c_int{ 0, 0, 0 }, &[_]c_int{ 1, tp, q_end }, &[_]c_int{ 1, 1, 1 }, s);
+            defer _ = mlx.mlx_array_free(q);
+            const k = try sliceA(qkv, &[_]c_int{ 0, 0, q_end }, &[_]c_int{ 1, tp, k_end }, &[_]c_int{ 1, 1, 1 }, s);
+            defer _ = mlx.mlx_array_free(k);
+            const v = try sliceA(qkv, &[_]c_int{ 0, 0, k_end }, &[_]c_int{ 1, tp, v_end }, &[_]c_int{ 1, 1, 1 }, s);
+            defer _ = mlx.mlx_array_free(v);
+            const qh = try splitHeads(q, nh, hd, s);
+            defer _ = mlx.mlx_array_free(qh);
+            const kh = try splitHeads(k, nkv, hd, s);
+            defer _ = mlx.mlx_array_free(kh);
+            vh = try splitHeads(v, nkv, hd, s);
+            const qn = try rmsNorm(qh, L.sa_q_norm_w, cfg.eps, s);
+            defer _ = mlx.mlx_array_free(qn);
+            const kn = try rmsNorm(kh, L.sa_k_norm_w, cfg.eps, s);
+            defer _ = mlx.mlx_array_free(kn);
+            qr = try ropeInPlace(qn, hd, cfg.rope_theta, s);
+            kr = try ropeInPlace(kn, hd, cfg.rope_theta, s);
+        }
+    } else {
+        const q = try L.sa_q.?.forward(nx, s);
+        defer _ = mlx.mlx_array_free(q);
+        const k = try L.sa_k.?.forward(nx, s);
+        defer _ = mlx.mlx_array_free(k);
+        const v = try L.sa_v.?.forward(nx, s);
+        defer _ = mlx.mlx_array_free(v);
+        const qh = try splitHeads(q, nh, hd, s);
+        defer _ = mlx.mlx_array_free(qh);
+        const kh = try splitHeads(k, nkv, hd, s);
+        defer _ = mlx.mlx_array_free(kh);
+        vh = try splitHeads(v, nkv, hd, s);
+        const qn = try rmsNorm(qh, L.sa_q_norm_w, cfg.eps, s);
+        defer _ = mlx.mlx_array_free(qn);
+        const kn = try rmsNorm(kh, L.sa_k_norm_w, cfg.eps, s);
+        defer _ = mlx.mlx_array_free(kn);
+        qr = try ropeInPlace(qn, hd, cfg.rope_theta, s);
+        kr = try ropeInPlace(kn, hd, cfg.rope_theta, s);
+    }
     defer _ = mlx.mlx_array_free(qr);
-    const kr = try ropeInPlace(kn, hd, cfg.rope_theta, s);
     defer _ = mlx.mlx_array_free(kr);
-    const merged = if (sliding_mask) |m| blk: {
-        const attn = try sdpa(qr, kr, vh, scale, m, "array", s);
+    defer _ = mlx.mlx_array_free(vh);
+
+    const merged = if (use_sliding) blk: {
+        if (try ace_kernels.slidingAttn(qr, kr, vh, scale, @intCast(cfg.sliding_window), s)) |mo| break :blk mo;
+        const attn = try sdpa(qr, kr, vh, scale, sliding_mask, "array", s);
         defer _ = mlx.mlx_array_free(attn);
         break :blk try mergeHeads(attn, s);
     } else try attnMerged(qr, kr, vh, scale, s);
     defer _ = mlx.mlx_array_free(merged);
-    const sa_out = try lin(w, a, merged, try std.fmt.allocPrint(a, "{s}.self_attn.o_proj", .{pfx}), s);
+    const sa_out = try L.sa_o.forward(merged, s);
     defer _ = mlx.mlx_array_free(sa_out);
-    const gated = try mulA(sa_out, chunks[2], s); // × gate_msa
-    defer _ = mlx.mlx_array_free(gated);
-    const h1 = try addA(h_in, gated, s);
-    defer _ = mlx.mlx_array_free(h1);
 
-    // ── cross-attention (plain residual) ──
-    const ca_norm_w = try getW(w, try std.fmt.allocPrint(a, "{s}.cross_attn_norm.weight", .{pfx}));
-    const cn = try rmsNorm(h1, ca_norm_w, cfg.eps, s);
+    // ── self-attn residual + gate + cross-attn RMSNorm ──
+    var h1: mlx.mlx_array = undefined;
+    var cn: mlx.mlx_array = undefined;
+    if (try ace_kernels.ditResNorm(h_in, sa_out, L.ca_norm_w, tbl, tbl, proj6, cfg.eps, true, 2, false, 0, 0, s)) |rn| {
+        h1 = rn.h;
+        cn = rn.y;
+    } else {
+        const d: c_int = @intCast(cfg.hidden);
+        const mod6 = try addA(tbl, proj6, s);
+        defer _ = mlx.mlx_array_free(mod6);
+        const gt = try sliceA(mod6, &[_]c_int{ 0, 2, 0 }, &[_]c_int{ 1, 3, d }, &[_]c_int{ 1, 1, 1 }, s);
+        defer _ = mlx.mlx_array_free(gt);
+        const gated = try mulA(sa_out, gt, s);
+        defer _ = mlx.mlx_array_free(gated);
+        h1 = try addA(h_in, gated, s);
+        cn = try rmsNorm(h1, L.ca_norm_w, cfg.eps, s);
+    }
+    defer _ = mlx.mlx_array_free(h1);
     defer _ = mlx.mlx_array_free(cn);
-    const cq = try lin(w, a, cn, try std.fmt.allocPrint(a, "{s}.cross_attn.q_proj", .{pfx}), s);
+
+    // ── cross-attention ──
+    const cq = try L.ca_q.forward(cn, s);
     defer _ = mlx.mlx_array_free(cq);
-    const cqh = try splitHeads(cq, nh, hd, s);
-    defer _ = mlx.mlx_array_free(cqh);
-    const cqn_w = try getW(w, try std.fmt.allocPrint(a, "{s}.cross_attn.q_norm.weight", .{pfx}));
-    const cqn = try rmsNorm(cqh, cqn_w, cfg.eps, s);
+    const cqn = if (try ace_kernels.ditHeadNorm(cq, L.ca_q_norm_w, nh, cfg.eps, s)) |q| q else blk: {
+        const cqh = try splitHeads(cq, nh, hd, s);
+        defer _ = mlx.mlx_array_free(cqh);
+        break :blk try rmsNorm(cqh, L.ca_q_norm_w, cfg.eps, s);
+    };
     defer _ = mlx.mlx_array_free(cqn);
     const cmerged = try attnMerged(cqn, cross_k, cross_v, scale, s);
     defer _ = mlx.mlx_array_free(cmerged);
-    const ca_out = try lin(w, a, cmerged, try std.fmt.allocPrint(a, "{s}.cross_attn.o_proj", .{pfx}), s);
+    const ca_out = try L.ca_o.forward(cmerged, s);
     defer _ = mlx.mlx_array_free(ca_out);
-    const h2 = try addA(h1, ca_out, s);
-    defer _ = mlx.mlx_array_free(h2);
 
-    // ── MLP with AdaLN ──
-    const mlp_norm_w = try getW(w, try std.fmt.allocPrint(a, "{s}.mlp_norm.weight", .{pfx}));
-    const m0 = try rmsNorm(h2, mlp_norm_w, cfg.eps, s);
-    defer _ = mlx.mlx_array_free(m0);
-    const sc2 = try addA(chunks[4], one, s); // 1 + c_scale_msa
-    defer _ = mlx.mlx_array_free(sc2);
-    const m1 = try mulA(m0, sc2, s);
-    defer _ = mlx.mlx_array_free(m1);
-    const mx_in = try addA(m1, chunks[3], s); // + c_shift_msa
+    // ── cross-attn residual + MLP AdaLN ──
+    var h2: mlx.mlx_array = undefined;
+    var mx_in: mlx.mlx_array = undefined;
+    if (try ace_kernels.ditResNorm(h1, ca_out, L.mlp_norm_w, tbl, tbl, proj6, cfg.eps, false, 0, true, 3, 4, s)) |rn| {
+        h2 = rn.h;
+        mx_in = rn.y;
+    } else {
+        const d: c_int = @intCast(cfg.hidden);
+        h2 = try addA(h1, ca_out, s);
+        const mod6 = try addA(tbl, proj6, s);
+        defer _ = mlx.mlx_array_free(mod6);
+        const sh3 = try sliceA(mod6, &[_]c_int{ 0, 3, 0 }, &[_]c_int{ 1, 4, d }, &[_]c_int{ 1, 1, 1 }, s);
+        defer _ = mlx.mlx_array_free(sh3);
+        const sc4 = try sliceA(mod6, &[_]c_int{ 0, 4, 0 }, &[_]c_int{ 1, 5, d }, &[_]c_int{ 1, 1, 1 }, s);
+        defer _ = mlx.mlx_array_free(sc4);
+        const one = mlx.mlx_array_new_float(1.0);
+        defer _ = mlx.mlx_array_free(one);
+        const m0 = try rmsNorm(h2, L.mlp_norm_w, cfg.eps, s);
+        defer _ = mlx.mlx_array_free(m0);
+        const sc2 = try addA(sc4, one, s);
+        defer _ = mlx.mlx_array_free(sc2);
+        const m1 = try mulA(m0, sc2, s);
+        defer _ = mlx.mlx_array_free(m1);
+        mx_in = try addA(m1, sh3, s);
+    }
+    defer _ = mlx.mlx_array_free(h2);
     defer _ = mlx.mlx_array_free(mx_in);
-    const down = try aceMlpMaybeAne(e, a, w, pfx, li, mx_in, s);
+
+    // ── MLP (fused gate_up + swigluJoined when available, else ANE/w8a8 path) ──
+    const down = if (L.gate_up) |*gu_w| blk: {
+        const gu_raw = try gu_w.forward(mx_in, s);
+        defer _ = mlx.mlx_array_free(gu_raw);
+        const gu = if (try fused_act.swigluJoined(s, gu_raw)) |y| y else act_fb: {
+            const tp: c_int = mlx.getShape(gu_raw)[1];
+            const half: c_int = @divExact(mlx.getShape(gu_raw)[2], 2);
+            const g = try sliceA(gu_raw, &[_]c_int{ 0, 0, 0 }, &[_]c_int{ 1, tp, half }, &[_]c_int{ 1, 1, 1 }, s);
+            defer _ = mlx.mlx_array_free(g);
+            const u = try sliceA(gu_raw, &[_]c_int{ 0, 0, half }, &[_]c_int{ 1, tp, half * 2 }, &[_]c_int{ 1, 1, 1 }, s);
+            defer _ = mlx.mlx_array_free(u);
+            const ga = try silu(g, s);
+            defer _ = mlx.mlx_array_free(ga);
+            break :act_fb try mulA(ga, u, s);
+        };
+        defer _ = mlx.mlx_array_free(gu);
+        break :blk try L.down.forward(gu, s);
+    } else blk: {
+        const pfx = try std.fmt.allocPrint(a, "decoder.layers.{d}", .{li});
+        break :blk try aceMlpMaybeAne(e, a, &e.w, pfx, li, mx_in, s);
+    };
     defer _ = mlx.mlx_array_free(down);
-    const fgated = try mulA(down, chunks[5], s); // × c_gate_msa
+
+    // ── MLP residual + gate (fused with next layer's self-attn AdaLN when possible) ──
+    if (next_layer) |nl| {
+        if (try ace_kernels.ditResNorm(h2, down, nl.sa_norm_w, tbl, nl.scale_shift_table, proj6, cfg.eps, true, 5, true, 0, 1, s)) |rn| {
+            return .{ .h = rn.h, .next_nx = rn.y };
+        }
+    }
+    const d: c_int = @intCast(cfg.hidden);
+    const mod6 = try addA(tbl, proj6, s);
+    defer _ = mlx.mlx_array_free(mod6);
+    const gt5 = try sliceA(mod6, &[_]c_int{ 0, 5, 0 }, &[_]c_int{ 1, 6, d }, &[_]c_int{ 1, 1, 1 }, s);
+    defer _ = mlx.mlx_array_free(gt5);
+    const fgated = try mulA(down, gt5, s);
     defer _ = mlx.mlx_array_free(fgated);
-    return addA(h2, fgated, s);
+    return .{ .h = try addA(h2, fgated, s) };
 }
 
 /// Full DiT forward: xt [1,T,64] f32 + context [1,T,128] f32 → velocity
@@ -1139,16 +1448,38 @@ fn ditForward(e: *const Engine, allocator: std.mem.Allocator, xt_f32: mlx.mlx_ar
     }
 
     const tp: c_int = mlx.getShape(h)[1];
-    const band = try slidingBandMask(tp, @intCast(cfg.sliding_window), s);
-    defer _ = mlx.mlx_array_free(band);
+    const need_mask = !mlx.streamIsGpu(s) or cfg.head_dim != 128;
+    const band: ?mlx.mlx_array = if (need_mask) try slidingBandMask(tp, @intCast(cfg.sliding_window), s) else null;
+    defer if (band) |b| {
+        _ = mlx.mlx_array_free(b);
+    };
+
+    var pre_nx: ?mlx.mlx_array = null;
+    defer if (pre_nx) |p| {
+        _ = mlx.mlx_array_free(p);
+    };
 
     var li: u32 = 0;
     while (li < cfg.layers) : (li += 1) {
-        const mask: ?mlx.mlx_array = if (li % 2 == 0) band else null;
-        const nh = try ditLayer(e, a, li, h, proj6, mask, cross.ks[li], cross.vs[li], s);
+        const is_sliding = (li % 2 == 0);
+        const mask: ?mlx.mlx_array = if (is_sliding) band else null;
+        const next_l: ?*const DitLayer = if (li + 1 < cfg.layers) &e.dit_layers[li + 1] else null;
+        const out_l = try ditLayerFast(e, a, li, h, pre_nx, proj6, mask, is_sliding, cross.ks[li], cross.vs[li], next_l, s);
         _ = mlx.mlx_array_free(h);
-        h = nh;
-        _ = mlx.mlx_array_eval(h);
+        if (pre_nx) |p| _ = mlx.mlx_array_free(p);
+        h = out_l.h;
+        pre_nx = out_l.next_nx;
+        // Bound the lazy graph every 8 layers rather than syncing on every layer.
+        if ((li + 1) % 8 == 0 or li + 1 == cfg.layers) {
+            if (pre_nx) |p| {
+                const pair = [_]mlx.mlx_array{ h, p };
+                const v = mlx.mlx_vector_array_new_data(&pair, 2);
+                defer _ = mlx.mlx_vector_array_free(v);
+                _ = mlx.mlx_eval(v);
+            } else {
+                _ = mlx.mlx_array_eval(h);
+            }
+        }
         _ = arena_inst.reset(.retain_capacity);
     }
 
@@ -1303,20 +1634,39 @@ fn applyDcwDouble(x_next: mlx.mlx_array, denoised: mlx.mlx_array, t_curr: f32, s
 const VAE_STRIDES_DOWN = [_]u32{ 2, 4, 4, 6, 10 };
 
 /// Snake with log-stored α/β (sdk's `snakeBetaLog`), computed f32 (exp headroom) and cast back to x's dtype. α/β
-/// stored [C] f32 by the converter.
+/// stored [C] f32 by the converter. Uses the fused Metal kernel on GPU.
 fn snake(e: *const Engine, a: std.mem.Allocator, x: mlx.mlx_array, prefix: []const u8, s: S) !mlx.mlx_array {
-    const alpha = try getW(&e.vae_w, try std.fmt.allocPrint(a, "{s}.alpha", .{prefix}));
-    const beta = try getW(&e.vae_w, try std.fmt.allocPrint(a, "{s}.beta", .{prefix}));
-    var g = ops.Graph.init(a, s);
-    defer g.deinit();
-    const y = try snake_block.snakeBetaLog(&g, try g.astype(x, .float32), alpha, beta);
-    return g.escape(try g.astype(y, mlx.mlx_array_dtype(x)));
+    return snakeBias(e, a, x, prefix, null, s);
 }
 
-fn vaeConv(e: *const Engine, a: std.mem.Allocator, x: mlx.mlx_array, prefix: []const u8, stride: c_int, padding: c_int, dilation: c_int, s: S) !mlx.mlx_array {
+fn snakeBias(e: *const Engine, a: std.mem.Allocator, x: mlx.mlx_array, prefix: []const u8, bias: ?mlx.mlx_array, s: S) !mlx.mlx_array {
+    const alpha = try getW(&e.vae_w, try std.fmt.allocPrint(a, "{s}.alpha", .{prefix}));
+    const beta = try getW(&e.vae_w, try std.fmt.allocPrint(a, "{s}.beta", .{prefix}));
+    if (try ace_kernels.snakeBetaLog(x, alpha, beta, bias, s)) |y| return y;
+    var xb = x;
+    var xb_owned = false;
+    defer if (xb_owned) {
+        _ = mlx.mlx_array_free(xb);
+    };
+    if (bias) |b| {
+        xb = try addA(x, b, s);
+        xb_owned = true;
+    }
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+    const y = try snake_block.snakeBetaLog(&g, try g.astype(xb, .float32), alpha, beta);
+    return g.escape(try g.astype(y, mlx.mlx_array_dtype(xb)));
+}
+
+fn vaeConvRaw(e: *const Engine, a: std.mem.Allocator, x: mlx.mlx_array, prefix: []const u8, stride: c_int, padding: c_int, dilation: c_int, s: S) !mlx.mlx_array {
     const w = try getW(&e.vae_w, try std.fmt.allocPrint(a, "{s}.weight", .{prefix}));
     var o = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_conv1d(&o, x, w, stride, padding, dilation, 1, s));
+    return o;
+}
+
+fn vaeConv(e: *const Engine, a: std.mem.Allocator, x: mlx.mlx_array, prefix: []const u8, stride: c_int, padding: c_int, dilation: c_int, s: S) !mlx.mlx_array {
+    var o = try vaeConvRaw(e, a, x, prefix, stride, padding, dilation, s);
     if (e.vae_w.get(try std.fmt.allocPrint(a, "{s}.bias", .{prefix}))) |b| {
         const ob = try addA(o, b, s);
         _ = mlx.mlx_array_free(o);
@@ -1337,14 +1687,29 @@ fn vaeConvT(e: *const Engine, a: std.mem.Allocator, x: mlx.mlx_array, prefix: []
     return o;
 }
 
+/// Polyphase GEMM + overlap-add for `decoder.block.{bi}.conv_t1`, avoiding MLX's zero-unfold conv_transpose1d.
+fn vaeConvTFast(e: *const Engine, a: std.mem.Allocator, x: mlx.mlx_array, bi: usize, prefix: []const u8, stride: c_int, padding: c_int, s: S) !mlx.mlx_array {
+    if (e.vae_conv_t1[bi]) |ct| {
+        const xsh = mlx.getShape(x);
+        const x2 = try reshape(x, &[_]c_int{ xsh[1], xsh[2] }, s);
+        defer _ = mlx.mlx_array_free(x2);
+        var poly = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(poly);
+        try mlx.check(mlx.mlx_matmul(&poly, x2, ct.w_poly, s));
+        if (try ace_kernels.convT1Overlap(poly, ct.bias, ct.stride, ct.c_out, s)) |o| return o;
+    }
+    return vaeConvT(e, a, x, prefix, stride, padding, s);
+}
+
 /// Residual unit: snake1 → conv1 (k7, dilated) → snake2 → conv2 (k1) → +x.
 fn vaeResUnit(e: *const Engine, a: std.mem.Allocator, x: mlx.mlx_array, prefix: []const u8, dilation: c_int, s: S) !mlx.mlx_array {
     const pad = @divTrunc((7 - 1) * dilation, 2);
     const s1 = try snake(e, a, x, try std.fmt.allocPrint(a, "{s}.snake1", .{prefix}), s);
     defer _ = mlx.mlx_array_free(s1);
-    const c1 = try vaeConv(e, a, s1, try std.fmt.allocPrint(a, "{s}.conv1", .{prefix}), 1, pad, dilation, s);
+    const c1 = try vaeConvRaw(e, a, s1, try std.fmt.allocPrint(a, "{s}.conv1", .{prefix}), 1, pad, dilation, s);
     defer _ = mlx.mlx_array_free(c1);
-    const s2 = try snake(e, a, c1, try std.fmt.allocPrint(a, "{s}.snake2", .{prefix}), s);
+    const b1 = e.vae_w.get(try std.fmt.allocPrint(a, "{s}.conv1.bias", .{prefix}));
+    const s2 = try snakeBias(e, a, c1, try std.fmt.allocPrint(a, "{s}.snake2", .{prefix}), b1, s);
     defer _ = mlx.mlx_array_free(s2);
     const c2 = try vaeConv(e, a, s2, try std.fmt.allocPrint(a, "{s}.conv2", .{prefix}), 1, 0, 1, s);
     defer _ = mlx.mlx_array_free(c2);
@@ -1352,36 +1717,75 @@ fn vaeResUnit(e: *const Engine, a: std.mem.Allocator, x: mlx.mlx_array, prefix: 
 }
 
 /// Decode one latent window [1,Tw,64] bf16 → audio [1,Tw*1920,2] bf16.
+/// Fuses conv1.bias + snake2 and conv2.bias + residual_add + next snake1 across every residual unit.
 fn vaeDecodeWindow(e: *const Engine, allocator: std.mem.Allocator, latents: mlx.mlx_array, s: S) !mlx.mlx_array {
     var arena_inst = std.heap.ArenaAllocator.init(allocator);
     defer arena_inst.deinit();
     const a = arena_inst.allocator();
 
-    var h = try vaeConv(e, a, latents, "decoder.conv1", 1, 3, 1, s);
+    const h0 = try vaeConv(e, a, latents, "decoder.conv1", 1, 3, 1, s);
+    var sn_next = try snake(e, a, h0, "decoder.block.0.snake1", s);
+    _ = mlx.mlx_array_free(h0);
+    errdefer _ = mlx.mlx_array_free(sn_next);
+
     // 5 upsample blocks, strides reversed([2,4,4,6,10]) = [10,6,4,4,2].
+    const dils = [_]c_int{ 1, 3, 9 };
     var bi: usize = 0;
     while (bi < 5) : (bi += 1) {
         const stride: c_int = @intCast(VAE_STRIDES_DOWN[4 - bi]);
         const pad: c_int = @intCast((VAE_STRIDES_DOWN[4 - bi] + 1) / 2);
         const pfx = try std.fmt.allocPrint(a, "decoder.block.{d}", .{bi});
-        const sn0 = try snake(e, a, h, try std.fmt.allocPrint(a, "{s}.snake1", .{pfx}), s);
-        _ = mlx.mlx_array_free(h);
-        const up = try vaeConvT(e, a, sn0, try std.fmt.allocPrint(a, "{s}.conv_t1", .{pfx}), stride, pad, s);
-        _ = mlx.mlx_array_free(sn0);
-        const r1 = try vaeResUnit(e, a, up, try std.fmt.allocPrint(a, "{s}.res_unit1", .{pfx}), 1, s);
-        _ = mlx.mlx_array_free(up);
-        const r2 = try vaeResUnit(e, a, r1, try std.fmt.allocPrint(a, "{s}.res_unit2", .{pfx}), 3, s);
-        _ = mlx.mlx_array_free(r1);
-        const r3 = try vaeResUnit(e, a, r2, try std.fmt.allocPrint(a, "{s}.res_unit3", .{pfx}), 9, s);
-        _ = mlx.mlx_array_free(r2);
-        h = r3;
-        _ = mlx.mlx_array_eval(h);
+        var cur = try vaeConvTFast(e, a, sn_next, bi, try std.fmt.allocPrint(a, "{s}.conv_t1", .{pfx}), stride, pad, s);
+        _ = mlx.mlx_array_free(sn_next);
+        sn_next = try snake(e, a, cur, try std.fmt.allocPrint(a, "{s}.res_unit1.snake1", .{pfx}), s);
+
+        for (dils, 1..) |dil, ri| {
+            const rpfx = try std.fmt.allocPrint(a, "{s}.res_unit{d}", .{ pfx, ri });
+            const rpad = @divTrunc((7 - 1) * dil, 2);
+            const c1 = try vaeConvRaw(e, a, sn_next, try std.fmt.allocPrint(a, "{s}.conv1", .{rpfx}), 1, rpad, dil, s);
+            _ = mlx.mlx_array_free(sn_next);
+            const b1 = e.vae_w.get(try std.fmt.allocPrint(a, "{s}.conv1.bias", .{rpfx}));
+            const s2 = try snakeBias(e, a, c1, try std.fmt.allocPrint(a, "{s}.snake2", .{rpfx}), b1, s);
+            _ = mlx.mlx_array_free(c1);
+            const c2 = try vaeConvRaw(e, a, s2, try std.fmt.allocPrint(a, "{s}.conv2", .{rpfx}), 1, 0, 1, s);
+            _ = mlx.mlx_array_free(s2);
+            defer _ = mlx.mlx_array_free(c2);
+            const b2 = e.vae_w.get(try std.fmt.allocPrint(a, "{s}.conv2.bias", .{rpfx}));
+
+            const next_snake_pfx = if (ri < 3)
+                try std.fmt.allocPrint(a, "{s}.res_unit{d}.snake1", .{ pfx, ri + 1 })
+            else if (bi < 4)
+                try std.fmt.allocPrint(a, "decoder.block.{d}.snake1", .{bi + 1})
+            else
+                "decoder.snake1";
+            const na = try getW(&e.vae_w, try std.fmt.allocPrint(a, "{s}.alpha", .{next_snake_pfx}));
+            const nb = try getW(&e.vae_w, try std.fmt.allocPrint(a, "{s}.beta", .{next_snake_pfx}));
+            if (try ace_kernels.snakeResBetaLog(cur, c2, b2, na, nb, s)) |ro| {
+                _ = mlx.mlx_array_free(cur);
+                cur = ro.sum;
+                sn_next = ro.y;
+            } else {
+                var c2b = c2;
+                var c2b_owned = false;
+                defer if (c2b_owned) {
+                    _ = mlx.mlx_array_free(c2b);
+                };
+                if (b2) |bb| {
+                    c2b = try addA(c2, bb, s);
+                    c2b_owned = true;
+                }
+                const nxt = try addA(cur, c2b, s);
+                _ = mlx.mlx_array_free(cur);
+                cur = nxt;
+                sn_next = try snake(e, a, cur, next_snake_pfx, s);
+            }
+        }
+        _ = mlx.mlx_array_free(cur);
+        _ = mlx.mlx_array_eval(sn_next);
         _ = arena_inst.reset(.retain_capacity);
     }
-    const sn = try snake(e, a, h, "decoder.snake1", s);
-    _ = mlx.mlx_array_free(h);
-    const out = try vaeConv(e, a, sn, "decoder.conv2", 1, 3, 1, s);
-    _ = mlx.mlx_array_free(sn);
+    const out = try vaeConv(e, a, sn_next, "decoder.conv2", 1, 3, 1, s);
+    _ = mlx.mlx_array_free(sn_next);
     return out;
 }
 
@@ -1859,6 +2263,109 @@ pub const Engine = struct {
     ane_eng: ?*ane.AnePrefill = null,
     ane_rest: []AceRest = &.{},
 
+    /// Pre-resolved / fused DiT layers, polyphase VAE conv_t1 weights, and RoPE frequencies.
+    dit_layers: []DitLayer = &.{},
+    vae_conv_t1: [5]?VaeConvT1 = .{ null, null, null, null, null },
+    rope_inv_freq: mlx.mlx_array = .{ .ctx = null },
+
+    fn initFastPaths(self: *Engine) !void {
+        const a = self.allocator;
+        const s = self.s;
+        var arena_inst = std.heap.ArenaAllocator.init(a);
+        defer arena_inst.deinit();
+        const ta = arena_inst.allocator();
+
+        self.rope_inv_freq = ace_kernels.ropeInvFreq(self.cfg.rope_theta);
+        _ = mlx.mlx_array_eval(self.rope_inv_freq);
+
+        // Pre-resolve and fuse DiT layer weights (qkv + gate_up).
+        const layers = try a.alloc(DitLayer, self.cfg.layers);
+        var built: usize = 0;
+        errdefer {
+            for (layers[0..built]) |*l| l.deinit();
+            a.free(layers);
+        }
+        const attn_in: u32 = self.cfg.heads * self.cfg.head_dim;
+        const allow_gu_fuse = !ane.aneState().media_offload.audio;
+        for (0..self.cfg.layers) |li| {
+            const pfx = try std.fmt.allocPrint(ta, "decoder.layers.{d}", .{li});
+            const q_pfx = try std.fmt.allocPrint(ta, "{s}.self_attn.q_proj", .{pfx});
+            const k_pfx = try std.fmt.allocPrint(ta, "{s}.self_attn.k_proj", .{pfx});
+            const v_pfx = try std.fmt.allocPrint(ta, "{s}.self_attn.v_proj", .{pfx});
+            const qkv = try tryFuseLinWeights(&self.w, ta, &.{ q_pfx, k_pfx, v_pfx }, self.cfg.hidden, s);
+            var sa_q: ?LinWeight = null;
+            var sa_k: ?LinWeight = null;
+            var sa_v: ?LinWeight = null;
+            if (qkv == null) {
+                sa_q = try resolveLinWeight(&self.w, ta, q_pfx, self.cfg.hidden, s);
+                sa_k = try resolveLinWeight(&self.w, ta, k_pfx, self.cfg.hidden, s);
+                sa_v = try resolveLinWeight(&self.w, ta, v_pfx, self.cfg.hidden, s);
+            }
+            const g_pfx = try std.fmt.allocPrint(ta, "{s}.mlp.gate_proj", .{pfx});
+            const u_pfx = try std.fmt.allocPrint(ta, "{s}.mlp.up_proj", .{pfx});
+            const gate_up = if (allow_gu_fuse) try tryFuseLinWeights(&self.w, ta, &.{ g_pfx, u_pfx }, self.cfg.hidden, s) else null;
+
+            layers[li] = .{
+                .scale_shift_table = try getW(&self.w, try std.fmt.allocPrint(ta, "{s}.scale_shift_table", .{pfx})),
+                .sa_norm_w = try getW(&self.w, try std.fmt.allocPrint(ta, "{s}.self_attn_norm.weight", .{pfx})),
+                .ca_norm_w = try getW(&self.w, try std.fmt.allocPrint(ta, "{s}.cross_attn_norm.weight", .{pfx})),
+                .mlp_norm_w = try getW(&self.w, try std.fmt.allocPrint(ta, "{s}.mlp_norm.weight", .{pfx})),
+                .sa_q_norm_w = try getW(&self.w, try std.fmt.allocPrint(ta, "{s}.self_attn.q_norm.weight", .{pfx})),
+                .sa_k_norm_w = try getW(&self.w, try std.fmt.allocPrint(ta, "{s}.self_attn.k_norm.weight", .{pfx})),
+                .ca_q_norm_w = try getW(&self.w, try std.fmt.allocPrint(ta, "{s}.cross_attn.q_norm.weight", .{pfx})),
+                .qkv = qkv,
+                .sa_q = sa_q,
+                .sa_k = sa_k,
+                .sa_v = sa_v,
+                .sa_o = try resolveLinWeight(&self.w, ta, try std.fmt.allocPrint(ta, "{s}.self_attn.o_proj", .{pfx}), attn_in, s),
+                .ca_q = try resolveLinWeight(&self.w, ta, try std.fmt.allocPrint(ta, "{s}.cross_attn.q_proj", .{pfx}), self.cfg.hidden, s),
+                .ca_o = try resolveLinWeight(&self.w, ta, try std.fmt.allocPrint(ta, "{s}.cross_attn.o_proj", .{pfx}), attn_in, s),
+                .gate_up = gate_up,
+                .down = try resolveLinWeight(&self.w, ta, try std.fmt.allocPrint(ta, "{s}.mlp.down_proj", .{pfx}), self.cfg.intermediate, s),
+            };
+            built = li + 1;
+            _ = arena_inst.reset(.retain_capacity);
+        }
+        self.dit_layers = layers;
+
+        // Repack Oobleck VAE decoder conv_t1 weights for polyphase GEMM on GPU.
+        if (mlx.streamIsGpu(s)) {
+            for (0..5) |bi| {
+                const stride: c_int = @intCast(VAE_STRIDES_DOWN[4 - bi]);
+                const wk = try std.fmt.allocPrint(ta, "decoder.block.{d}.conv_t1.weight", .{bi});
+                const bk = try std.fmt.allocPrint(ta, "decoder.block.{d}.conv_t1.bias", .{bi});
+                if (self.vae_w.get(wk)) |w_arr| {
+                    const sh = mlx.getShape(w_arr);
+                    if (sh.len == 3 and sh[1] == 2 * stride and @rem(sh[0], 4) == 0) {
+                        const w_poly = try ace_kernels.repackConvT1Weight(w_arr, s);
+                        self.vae_conv_t1[bi] = .{
+                            .w_poly = w_poly,
+                            .bias = self.vae_w.get(bk),
+                            .stride = stride,
+                            .c_out = sh[0],
+                        };
+                        self.vae_w.remove(wk);
+                    }
+                }
+                _ = arena_inst.reset(.retain_capacity);
+            }
+        }
+    }
+
+    fn deinitFastPaths(self: *Engine) void {
+        for (self.dit_layers) |*l| l.deinit();
+        if (self.dit_layers.len > 0) self.allocator.free(self.dit_layers);
+        self.dit_layers = &.{};
+        for (&self.vae_conv_t1) |*slot| {
+            if (slot.*) |*ct| ct.deinit();
+            slot.* = null;
+        }
+        if (self.rope_inv_freq.ctx != null) {
+            _ = mlx.mlx_array_free(self.rope_inv_freq);
+            self.rope_inv_freq = .{ .ctx = null };
+        }
+    }
+
     pub fn load(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, low_mem: bool) !*Engine {
         var cfg_buf: [64 * 1024]u8 = undefined;
         const self = try allocator.create(Engine);
@@ -1867,6 +2374,9 @@ pub const Engine = struct {
         self.io = io;
         self.ane_eng = null;
         self.ane_rest = &.{};
+        self.dit_layers = &.{};
+        self.vae_conv_t1 = .{ null, null, null, null, null };
+        self.rope_inv_freq = .{ .ctx = null };
         self.s = mlx.mlx_default_gpu_stream_new();
         self.cfg = try parseCfg(allocator, try config_fields.read(io, &cfg_buf, model_dir, "config.json"));
         self.te_cfg = try parseQwenCfg(allocator, try config_fields.read(io, &cfg_buf, model_dir, "text_encoder/config.json"));
@@ -1882,6 +2392,8 @@ pub const Engine = struct {
         }
         self.vae_w = try loadFileWeights(allocator, model_dir, "vae.safetensors");
         errdefer self.vae_w.deinit();
+        try self.initFastPaths();
+        errdefer self.deinitFastPaths();
         self.fsq_w = null;
         self.model_dir = try allocator.dupe(u8, model_dir);
         errdefer allocator.free(self.model_dir);
@@ -1902,6 +2414,7 @@ pub const Engine = struct {
 
     pub fn deinit(self: *Engine) void {
         self.aneDeinit();
+        self.deinitFastPaths();
         self.w.deinit();
         self.vae_w.deinit();
         if (self.fsq_w) |*f| f.deinit();
@@ -3368,4 +3881,8 @@ test "acestep config: the published config.json and text encoder config are the 
     ));
     try std.testing.expectError(error.BadPackConfig, parseCfg(a, "{\"vae_hop\":960}"));
     try std.testing.expectError(error.BadPackConfig, parseCfg(a, "{\"num_key_value_heads\":0}"));
+}
+
+test {
+    _ = ace_kernels;
 }
