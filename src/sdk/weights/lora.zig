@@ -1390,6 +1390,103 @@ pub fn loadPeft(
     };
 }
 
+/// A plugin's launch `--lora`, attached unfused: the plugin walks its layers and `one`s (or `ref`s and `set`s) each
+/// projection; `finish` refuses modules no projection took and publishes the adapter's identity.
+pub const LaunchAttach = struct {
+    ad: LoadedAdapter,
+    act: mlx.mlx_dtype,
+    s: mlx.mlx_stream,
+    taken: usize = 0,
+    n: usize = 0,
+    rotated: usize = 0,
+    nb: [128]u8 = undefined,
+
+    /// Null when the launch names no adapter for `model_dir`; a `--lora-module` alias is refused by name.
+    pub fn open(model_dir: []const u8, arch: Arch, act: mlx.mlx_dtype, s: mlx.mlx_stream) !?LaunchAttach {
+        const lv = launchFor(model_dir);
+        if (!lv.any()) return null;
+        if (lv.modules.len > 0) {
+            log.err("[lora] {s}: --lora-module is not served on {s}; pass the adapter as --lora\n", .{ model_dir, @tagName(arch) });
+            return error.LoraModules;
+        }
+        const single = lv.single.?;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        return .{ .ad = try loadPeft(io, std.heap.c_allocator, single.path, arch, single.scale, true), .act = act, .s = s };
+    }
+
+    pub fn deinit(a: *LaunchAttach) void {
+        std.heap.c_allocator.free(a.ad.name);
+        a.ad.file.deinit();
+    }
+
+    /// The ref for `layers.<i>.<name>` on a projection `[in -> out]`, A rotated by `signs` when given; null when the
+    /// adapter names none. A shape that does not fit fails the load.
+    pub fn ref(a: *LaunchAttach, i: usize, name: []const u8, in: c_int, out: c_int, signs: ?mlx.mlx_array, block: c_int) !?Ref {
+        const module = try std.fmt.bufPrint(&a.nb, "layers.{d}.{s}", .{ i, name });
+        const e = a.ad.file.find(module) orelse return null;
+        a.taken += 1;
+        const ash = mlx.getShape(e.at);
+        const bsh = mlx.getShape(e.bt);
+        if (ash[0] != in or bsh[1] != out) {
+            log.err("[lora] {s}: A {any} / B {any} do not fit the projection [{d} -> {d}]\n", .{ module, ash, bsh, in, out });
+            return error.LoraShape;
+        }
+        if (signs != null) a.rotated += 1;
+        return try textRef(e.at, e.bt, signs, block, e.scale, a.act, a.s);
+    }
+
+    /// `layers.<i>.<name>` on the `Linear` `l`, when the adapter names it: its ref, set on `l`.
+    pub fn one(a: *LaunchAttach, owner: anytype, i: usize, name: []const u8, l: anytype, block: c_int) !void {
+        if (l.w.ctx == null) return;
+        const in, const out = try projDims(l);
+        const signs: ?mlx.mlx_array = if (l.rotatesInput()) l.signs else null;
+        if (try a.ref(i, name, in, out, signs, block)) |r| try a.set(owner, l, r);
+    }
+
+    /// Gives `r`'s arrays to `owner` (`own(Array) !void`), or frees them when that fails, and serves `r` on `l`.
+    pub fn set(a: *LaunchAttach, owner: anytype, l: anytype, r: Ref) !void {
+        owner.own(r.at) catch |e| {
+            _ = mlx.mlx_array_free(r.at);
+            _ = mlx.mlx_array_free(r.bt);
+            return e;
+        };
+        owner.own(r.bt) catch |e| {
+            _ = mlx.mlx_array_free(r.bt);
+            return e;
+        };
+        l.lora_refs[0] = r;
+        l.lora_count = 1;
+        a.n += 1;
+    }
+
+    pub fn finish(a: *LaunchAttach, model_dir: []const u8) !void {
+        if (a.taken != a.ad.file.entries.len) {
+            log.err("[lora] {s}: {d} of {d} adapter modules name no projection of this pack\n", .{ a.ad.name, a.ad.file.entries.len - a.taken, a.ad.file.entries.len });
+            return error.LoraUnmatched;
+        }
+        const meta = try std.heap.c_allocator.alloc(AdapterMeta, 1);
+        meta[0] = .{ .alias = "", .name = try std.heap.c_allocator.dupe(u8, a.ad.name), .scale = a.ad.scale, .folded = false, .digest = a.ad.digest };
+        publishProps(model_dir, meta);
+        log.info("[lora] attached {d} projections/groups ({d} with A rotated into the Hadamard basis), scale {d}, {s}\n", .{ a.n, a.rotated, a.ad.scale, @tagName(a.act) });
+    }
+};
+
+/// `[in, out]` of a stored projection: a dense weight is kept transposed; a quantized one is `[out, packed in]`, its
+/// in-width its sign vector's or the columns unpacked. An outside or block-scaled fp8 (`bits` 0) one has none here.
+pub fn projDims(l: anytype) ![2]c_int {
+    if (l.ext != null) return error.LoraUnsupportedLayout;
+    const sh = mlx.getShape(l.w);
+    if (l.s.ctx == null) return .{ sh[0], sh[1] };
+    if (l.signs.ctx != null) return .{ @intCast(mlx.mlx_array_size(l.signs)), sh[0] };
+    if (l.bits == 0) return error.LoraUnsupportedLayout;
+    return .{ @divExact(sh[sh.len - 1] * 32, @as(c_int, @intCast(l.bits))), sh[0] };
+}
+
+/// A projection's served ref, null when unadapted.
+pub fn refOf(l: anytype) ?*const Ref {
+    return if (l.lora_count > 0) &l.lora_refs[0] else null;
+}
+
 /// Whether `module` is one of `arch`'s canonical names (rendered, not an alias): the strict gate
 /// a text load runs, so a tensor no linear answers to refuses the adapter instead of passing through.
 fn tableHasCanonical(module: []const u8, arch: Arch) bool {
