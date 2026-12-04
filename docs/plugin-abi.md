@@ -1226,6 +1226,7 @@ One job. `inputs` by modality, in body order: image = `image` then each `ref_ima
 | `message` | `Message` | `.{}` |  |
 | `machine` | `?*const Machine` | `null` | The machine facts read when this step began (live RAM included); null outside the host. |
 | `dir` | `?*const PackDir` | `null` | The pack, valid for the engine's lifetime (the job reads files by name instead of re-opening the path). |
+| `gpu_room` | `?*const fn () callconv(.c) u64` | `null` | The GPU room the job may still take now, from the host's admission policy: the one room a plugin sizes its canvas, tiles or plan against. Null outside the host, or from a host before this field. |
 
 ### `PreviewOpts` (extern struct)
 
@@ -2053,6 +2054,19 @@ What an engine on the host's GPU thread prices against memory: the context it ad
 | `max_safe_context` | `*const fn (model: *const anyopaque) callconv(.c) u32` |  | the largest that fits now, no headroom |
 | `cache_budget` | `*const fn () callconv(.c) u64` |  | the resolved prefix-cache byte budget; 0 = none |
 | `admit` | `*const fn (model: *const anyopaque, keep: Str, prompt: Span(u32), max_tokens: u32, kv_bits: u8, mtp: bool, media_bytes: u64, out: *Bill) callconv(.c) bool` |  | true admits; false refuses, `out` holding what was compared. `keep` names the model no idle unload may take; `kv_bits`: 0 dense, 4 or 8, `kv_configured` = the model's own scheme. |
+| `import_fits` | `?*const fn (model: *const anyopaque, peak: u64, other_reserved: u64, reclaimable: u64) callconv(.c) bool` | `null` | Whether a peer import of `peak` bytes fits before its body is read, beside `other_reserved` bytes of other transfers and with `reclaimable` bytes of hot cache the import may take; null = no check. |
+| `registry_gate` | `?*const fn (gate: *const RegistryGate) callconv(.c) bool` | `null` | The registry's caps for a load: true when they hold, after `gate.unload_one` planned out what it had to; false refuses (the caller rolls its plan back). |
+| `job_room` | `?*const fn () callconv(.c) u64` | `null` | The room a running media job may still take on the GPU, as the engine's admission policy reads it. |
+
+### `RegistryGate` (extern struct)
+
+What the registry's caps gate offers the engine's admission port: whether the caps hold with the load's plan so far, and one more idle model planned out (false when none is left or the plan is full).
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `ctx` | `*anyopaque` |  |  |
+| `fits` | `*const fn (ctx: *anyopaque) callconv(.c) bool` |  |  |
+| `unload_one` | `*const fn (ctx: *anyopaque) callconv(.c) bool` |  |  |
 
 ### `Bill` (extern struct)
 

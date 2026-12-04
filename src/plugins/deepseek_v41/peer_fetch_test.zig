@@ -10,6 +10,7 @@ const fixture = @import("../deepseek_v4/fixture.zig");
 const cache_transfer = @import("../../host/api/cache_transfer.zig");
 const cache_rdma = @import("../../host/api/cache_rdma.zig");
 const prefix_cache = @import("../../engines/mlx/cache/prefix_cache.zig");
+const admission_port = @import("../../engines/mlx/admission/port.zig");
 const peer_wire = @import("../../engines/mlx/cache/peer_wire.zig");
 const peer_transfer = @import("../../engines/mlx/cache/peer_transfer.zig");
 const pack_identity = @import("../../engines/mlx/cache/pack_identity.zig");
@@ -398,8 +399,8 @@ test "dsv41 peer fetch: export from model A and importWireModule into model B pr
             if (r == .done) break;
         }
         try testing.expect(hc.disk.?.entryWholeOnDisk(disk_id));
-        hc.setBudget(1);
-        hc.setBudget(0);
+        hc.setBudget(admission_port.test_grant, 1);
+        hc.setBudget(admission_port.test_grant, 0);
         try testing.expectEqual(@as(usize, 0), hc.entries.items.len);
         const disk_match = hc.findModuleMatch(prefix_cache.ModuleBinding.init(&disk_only.xfm).?, &disk_prompt, false, &.{}, null, KVQuantConfig.dense);
         try testing.expect(disk_match != null and disk_match.?.source == .disk);
@@ -617,8 +618,8 @@ test "peer transfer session: a session whose RAM entry is gone exports from the 
     }
     try testing.expect(hc.disk.?.entryWholeOnDisk(disk_id));
     const tip_tokens = hc.sessionTip(9).?.n;
-    hc.setBudget(1);
-    hc.setBudget(0);
+    hc.setBudget(admission_port.test_grant, 1);
+    hc.setBudget(admission_port.test_grant, 0);
     try testing.expectEqual(@as(usize, 0), hc.entries.items.len);
 
     try testing.expectEqual(@as(@TypeOf(exportBySession(model_a, 10)), .not_found), exportBySession(model_a, 10));
@@ -687,8 +688,8 @@ test "peer transfer session: a newest SSD import that fails with an MLX error le
     landOwedWrites(model_a);
     const hc = model_a.entry.prefix_cache.?;
     try testing.expectEqual(@as(usize, 513), hc.sessionTip(9).?.n);
-    hc.setBudget(1);
-    hc.setBudget(0);
+    hc.setBudget(admission_port.test_grant, 1);
+    hc.setBudget(admission_port.test_grant, 0);
     try testing.expectEqual(@as(usize, 0), hc.entries.items.len);
 
     peer_transfer.after_aux_import_for_test = failFirstImport;

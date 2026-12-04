@@ -153,7 +153,7 @@ fn mainBefore(site: port.Site, w: *World) port.Verdict {
         },
         // the tail, the export read-back, the receiver check, the upload pre-check: the room as it is.
         .peer_import_tail, .peer_export_readback, .peer_export_receiver, .peer_import_upload => if (w.fitsNow()) .admit else .refuse,
-        // loadAfterUnloadingIdle: try, and on a memory refusal unload one idle model and try again. planEvictionsLocked:
+        // ensureLoaded: try, and on a memory refusal unload one idle model and try again. planEvictionsLocked:
         // while the caps do not hold, plan out the oldest idle model; none left refuses.
         .load_retry, .registry_gate => blk: {
             while (!w.fitsNow()) if (!w.unloadOne()) break :blk .refuse;
