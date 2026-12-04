@@ -209,3 +209,24 @@ test "mamba2 step: threadgroup memory follows the row bucket and stays in budget
     try t.expect(!stepFits(16, 256));
     try t.expect(!stepFits(4, 1024));
 }
+
+test "mamba2 step and group norm: a model with zero groups is declined, never divided by" {
+    const t = std.testing;
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var proj = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(proj);
+    try mlx.check(mlx.mlx_zeros(&proj, &[_]c_int{ 1, 1, 136 }, 3, .bfloat16, s));
+    const none = mlx.mlx_array_new();
+    const g: Geometry = .{ .batch = 1, .rows = 1, .heads = 8, .groups = 0, .head_dim = 8, .state = 32, .conv_kernel = 4, .proj = 136 };
+    const in: Inputs = .{ .proj = proj, .conv_state = none, .ssm_state = none, .conv_w = none, .conv_b = none, .A_log = none, .dt_bias = none, .D = none, .dt_lo = none, .dt_hi = none, .rows = none, .all_rows = false };
+    try t.expect((try step(g, in, s)) == null);
+    var x = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x);
+    try mlx.check(mlx.mlx_zeros(&x, &[_]c_int{ 1, 1, 256 }, 3, .bfloat16, s));
+    var w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w);
+    try mlx.check(mlx.mlx_zeros(&w, &[_]c_int{256}, 1, .bfloat16, s));
+    try t.expect((try groupNorm(x, w, none, 0, s)) == null);
+}
