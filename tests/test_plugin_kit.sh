@@ -4,7 +4,8 @@
 # built binary, with plugins switched on in a scratch HOME, loads `_example` and serves its tiny model (the
 # plugin's own fixture written as a pack) on /v1/models and /v1/chat/completions. With `--no-plugins` discovery
 # skips the pack. No model download: the pack is the plugin's. And the kit's probe, built in the server's optimize mode
-# ($OPTIMIZE), binds only to host cells the binary exports, and it exports every one. Scratch under ~/claude-tmp.
+# ($OPTIMIZE), binds only to host cells the binary exports, and it exports every one; its own test executable reaches
+# the server's facilities through the process's Host table. Scratch under ~/claude-tmp.
 #
 # Usage: [OPTIMIZE=<mode>] ./tests/test_plugin_kit.sh [port]   (build first: zig build -Doptimize=ReleaseFast)
 set -uo pipefail
@@ -173,6 +174,12 @@ UNEXPORTED="$(comm -23 <(sed -n '/names = /,/};/p' "$ROOT/src/sdk/util/shared_ce
 check "the probe imports host cells ($(echo "$WANT" | grep -c .)) and defines none of its own" "$([ -n "$WANT" ] && [ -z "$OWN" ] && echo 1 || echo 0)"
 check "the binary exports every cell the probe imports${MISSING:+ (missing: $(echo $MISSING))}" "$([ -n "$WANT" ] && [ -z "$MISSING" ] && echo 1 || echo 0)"
 check "the binary exports every server cell${UNEXPORTED:+ (missing: $(echo $UNEXPORTED))}" "$([ -n "$HAVE" ] && [ -z "$UNEXPORTED" ] && echo 1 || echo 0)"
+
+echo "[7] the probe's own test process reaches the server's facilities through Host; the binary keeps dsv41_row_qmv"
+(cd "$KIT/checks/outside_probe" && "$ZIG" build gpu-test -Doptimize="${OPTIMIZE:-ReleaseFast}" -Dmlx-lib="$ROOT/lib/mlx/lib" --cache-dir "$SCRATCH/zig-cache") >>"$SCRATCH/build.log" 2>&1
+GPU_RC=$?
+check "the probe's gpu-test passes: an event, an allocation and row_qmv through the process's Host" "$([ $GPU_RC = 0 ] && echo 1 || echo 0)"
+check "the binary exports dsv41_row_qmv, which a dylib built before HostGpu.row_qmv binds" "$(dyld_info -exports "$BIN" | awk '{print $2}' | grep -qx '_dsv41_row_qmv' && echo 1 || echo 0)"
 
 echo
 echo "plugin kit: $PASS passed, $FAIL failed"
