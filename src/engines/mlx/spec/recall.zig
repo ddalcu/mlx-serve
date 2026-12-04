@@ -1153,7 +1153,7 @@ pub const State = struct {
     failures: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
 };
 
-pub const shared_state = shared_util.Shared(State, "recall", .{});
+pub const shared_state = shared_util.Shared(State, "recall", .{}, @This());
 
 /// Set by main.zig from `--recall-dir`. Owned by the c_allocator, process lifetime.
 pub fn setBaseDir(dir: []const u8) bool {
@@ -1386,7 +1386,7 @@ const WorkerState = struct {
     /// writes into the record it emptied.
     generation: std.atomic.Value(u64) = .init(0),
 };
-pub const worker_state = shared_util.Shared(WorkerState, "recall_worker", .{});
+pub const worker_state = shared_util.Shared(WorkerState, "recall_worker", .{}, @This());
 
 fn freeJob(j: RecordJob) void {
     gpa.free(j.prompt);

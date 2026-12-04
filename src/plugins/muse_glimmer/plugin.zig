@@ -134,14 +134,14 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
         var k = try r.proj(try r.name(&nb, "layers.{d}.self_attn.k_proj", .{i}), hidden);
         var v = try r.proj(try r.name(&nb, "layers.{d}.self_attn.v_proj", .{i}), hidden);
         var gate = try r.proj(try r.name(&nb, "layers.{d}.self_attn.gate_proj", .{i}), hidden);
-        const qkv = if (q.s.ctx != null) try loader.join(o, &.{ &q, &k, &v, &gate }, s) else b.linear.Joined{};
+        const qkv = if (q.s.ctx != null) try loader.join(&r, o, &.{ &q, &k, &v, &gate }) else b.linear.Joined{};
         for ([_]Linear{ q, k, v, gate }) |l| try o.linear(l);
         const ow = try r.proj(try r.name(&nb, "layers.{d}.self_attn.o_proj", .{i}), c.num_attention_heads * c.head_dim);
         try o.linear(ow);
         var mg = try r.proj(try r.name(&nb, "layers.{d}.mlp.gate_proj", .{i}), hidden);
         var mu = try r.proj(try r.name(&nb, "layers.{d}.mlp.up_proj", .{i}), hidden);
         const md = try r.proj(try r.name(&nb, "layers.{d}.mlp.down_proj", .{i}), c.intermediate_size);
-        const gu = if (mg.s.ctx != null) try loader.join(o, &.{ &mg, &mu }, s) else b.linear.Joined{};
+        const gu = if (mg.s.ctx != null) try loader.join(&r, o, &.{ &mg, &mu }) else b.linear.Joined{};
         for ([_]Linear{ mg, mu, md }) |l| try o.linear(l);
 
         const global = c.global[i];

@@ -73,6 +73,12 @@ pub fn sharesModuleReadonlyState(self: *const Transformer) bool {
 /// Covers both the owned and the shared-readonly lists so a shared arch
 /// does not fall onto the generic wiring and pick up PLD by default.
 pub fn moduleSpecWiring(self: *const Transformer) bool {
+    // A tensor-parallel KV-cache plugin (`dist_peer.mode == .tensor`, `Caps.verify_truncates`) stays single-flight
+    // through `ownsModuleDecodeState` while rewinding rejected drafts via lockstep `cache.truncate`, so sidecar
+    // DFlash/DSpark speculation engages normally.
+    if (self.plugin) |b| if (b.dist_peer) |p| if (p.mode == .tensor) {
+        if (servedCaps(self)) |c| if (c.verify_truncates and !c.owns_decode_state) return false;
+    };
     return self.ownsModuleDecodeState() or self.sharesModuleReadonlyState();
 }
 
@@ -124,6 +130,7 @@ pub fn forward(self: *Transformer, token_ids: mlx.mlx_array) !mlx.mlx_array {
 }
 
 pub fn forwardWith(self: *Transformer, ctx: *ForwardCtx, token_ids: mlx.mlx_array) !mlx.mlx_array {
+    if (ctx.prefilled) |row| return row.take(ctx, token_ids);
     if (ctx.batch_slots == null) try self.ssmGroupRelease(ctx);
     if (self.plugin) |b| return plugin_driver.forward(self, b, ctx, token_ids);
     return error.PluginDeclinedNoLegacy;
@@ -163,6 +170,44 @@ test "ownsModuleDecodeState covers every module-owned arch" {
     try testing.expect(!t.ownsModuleDecodeState());
     bound.dist_peer = @ptrFromInt(0x1000);
     try testing.expect(t.ownsModuleDecodeState());
+}
+
+test "moduleSpecWiring returns false for tensor plugin peer with verify_truncates" {
+    const dist_mod = @import("cluster/distributed.zig");
+    var t: Transformer = undefined;
+    t.rht = null;
+    var table: abi.ModelTable = undefined;
+    var binding: @import("plugin/config.zig").Binding = .{ .table = &table, .parsed = .{} };
+    binding.parsed.caps.verify_truncates = true;
+    binding.parsed.caps.owns_decode_state = false;
+    var dummy_model: u8 = 0;
+    var peer: dist_mod.Peer = .{
+        .link = .{ .group = undefined, .rank = 0, .size = 2 },
+        .mode = .tensor,
+        .model = "/m/Toy",
+        .split = null,
+    };
+    var bound: plugin_driver.Bound = .{
+        .table = &table,
+        .model = &dummy_model,
+        .dist_peer = &peer,
+    };
+    t.config = .{ .plugin = &binding };
+    t.plugin = &bound;
+
+    // Tensor peer with KV-cache rollback (`verify_truncates`, not `owns_decode_state`) engages sidecar spec wiring.
+    try testing.expect(t.ownsModuleDecodeState());
+    try testing.expect(!t.moduleSpecWiring());
+
+    // Pipeline peer, non-truncating plugin, or module-state-owning plugin stays on moduleSpecWiring.
+    peer.mode = .pipeline;
+    try testing.expect(t.moduleSpecWiring());
+    peer.mode = .tensor;
+    binding.parsed.caps.verify_truncates = false;
+    try testing.expect(t.moduleSpecWiring());
+    binding.parsed.caps.verify_truncates = true;
+    binding.parsed.caps.owns_decode_state = true;
+    try testing.expect(t.moduleSpecWiring());
 }
 
 test "every optional pointer on Transformer is declared module-owned, shared read-only or engine-owned" {

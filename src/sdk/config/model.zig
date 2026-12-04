@@ -2448,7 +2448,7 @@ const ModelCliState = struct {
     /// therefore the way to A/B a scaling experiment on identical weights.
     config_overrides: ?[]const u8 = null,
 };
-pub const modelCli_shared = @import("../util/shared.zig").Shared(ModelCliState, "model_cli", .{});
+pub const modelCli_shared = @import("../util/shared.zig").Shared(ModelCliState, "model_cli", .{}, @This());
 inline fn modelCli() *ModelCliState {
     return modelCli_shared.get();
 }
@@ -5159,6 +5159,26 @@ test "shardExperts cuts DeepSeek-V4.1's experts (gate/up rows, down columns) and
     }
 }
 
+fn applyPlannedPart(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *ModelConfig, part: distributed.Part) !void {
+    switch (part) {
+        .span => |sp| if (plugin_config.hasDist(config))
+            try plugin_config.reparseWithSpan(io, allocator, model_dir, config, sp)
+        else
+            try config.applyLayerSpan(sp),
+        .shard => |sh| if (plugin_config.hasDist(config)) {
+            config.dist_shard = sh;
+        } else try config.applyShard(sh),
+        .remote => |r| config.pairDsv41(.{ .lo = r.start, .hi = r.end, .worker = false }),
+    }
+}
+
+/// Tensor-capable `ModelTable.dist` plugins read large multi-shard packs across ranks without duplicating them in OS
+/// page cache (`F_NOCACHE`), leaving in-tree tensor loads on their existing reader.
+fn pluginTensorNocache(config: *const ModelConfig) bool {
+    const sh = config.dist_shard orelse return false;
+    return plugin_config.supportsTensor(config, sh.size);
+}
+
 /// The text model's weights for `config`.
 pub fn loadModelWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *ModelConfig, load_vision: bool) !Weights {
     try admitExl3Backend(config, mlx.metalKernelsAvailable());
@@ -5172,13 +5192,8 @@ pub fn loadModelWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []c
         const info = (try qwen4_exp.inspectEmbedded(model_dir, try qwen4EmbeddedSpec(config))) orelse return error.MissingEmbeddedNgramTable;
         if (info.payload_bytes != config.embedded_ple_payload_bytes.?) return error.EmbeddedNgramTableChanged;
     }
-    if (config.dist_span == null and config.dist_shard == null and config.dist_dsv41 == null) if (try distributed.planFor(model_dir, config)) |part| switch (part) {
-        .span => |sp| if (plugin_config.hasDist(config))
-            try plugin_config.reparseWithSpan(io, allocator, model_dir, config, sp)
-        else
-            try config.applyLayerSpan(sp),
-        .shard => |sh| try config.applyShard(sh),
-        .remote => |r| config.pairDsv41(.{ .lo = r.start, .hi = r.end, .worker = false }),
+    if (config.dist_span == null and config.dist_shard == null and config.dist_dsv41 == null) if (try distributed.planFor(model_dir, config)) |part| {
+        try applyPlannedPart(io, allocator, model_dir, config, part);
     };
     const PluginKeep = struct {
         b: *const plugin_config.Binding,
@@ -5199,15 +5214,17 @@ pub fn loadModelWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []c
     } else null;
     // A pack an outside quant plugin reads keeps its tensors as stored: the plugin reads its own dtypes.
     const keep_f16 = config.actDtype() == .float16 or @import("../quant/outside.zig").claimsPack(io, allocator, model_dir);
-    var weights = try loadWeightsOpt(io, allocator, model_dir, .{ .vision = load_vision, .audio_tower = config.qwen_audio != null or config.pluginHears(), .keep_f16 = keep_f16, .skip = if (config.isQwen4() and config.embedded_ple_payload_bytes != null) qwen4_exp.embeddedTensorName else null, .keep_key = plugin_keep, .defer_qwen4_norms = config.isQwen4(), .dsv41 = config.isDsv41(), .modelopt = config.modelopt });
+    var weights = try loadWeightsOpt(io, allocator, model_dir, .{ .vision = load_vision, .audio_tower = config.qwen_audio != null or config.pluginHears(), .keep_f16 = keep_f16, .skip = if (config.isQwen4() and config.embedded_ple_payload_bytes != null) qwen4_exp.embeddedTensorName else null, .keep_key = plugin_keep, .defer_qwen4_norms = config.isQwen4(), .dsv41 = config.isDsv41(), .nocache = pluginTensorNocache(config), .modelopt = config.modelopt });
     errdefer weights.deinit();
     // Still lazy here, so the other ranks' tensors are dropped before any byte is read.
-    // A `ModelTable.dist` plugin keeps global checkpoint layer names filtered by `keep_key`, without renumbering.
-    if (config.dist_span) |sp| if (!plugin_config.hasDist(config)) try retainPart(&weights, sp);
+    // A `ModelTable.dist` plugin keeps global checkpoint layer names filtered by `keep_key`, without renumbering,
+    // and slices its own tensor-parallel shards at `ModelTable.load`.
+    const plugin_dist = plugin_config.hasDist(config);
+    if (config.dist_span) |sp| if (!plugin_dist) try retainPart(&weights, sp);
     if (config.dist_dsv41) |p| try retainPart(&weights, Dsv41Keep{ .pair = p });
-    if (config.dist_shard) |sh| if (sh.rank != 0) try retainPart(&weights, TensorWorker{ .stages = sh.stages });
+    if (config.dist_shard) |sh| if (!plugin_dist and sh.rank != 0) try retainPart(&weights, TensorWorker{ .stages = sh.stages });
     if (config.modelopt) try modelopt_pack.adapt(&weights, model_dir, if (config.dist_span) |sp| sp.total else config.num_hidden_layers, config.swiglu_limit > 0.0, config.dist_span, config.dist_shard);
-    if (config.dist_shard) |sh| try shardExperts(&weights, sh, config.modelopt);
+    if (config.dist_shard) |sh| if (!plugin_dist) try shardExperts(&weights, sh, config.modelopt);
     if (config.isDsv41() and !(if (config.dist_dsv41) |p| p.worker else false)) try loadDsv41Residents(io, allocator, &weights, model_dir);
     if (config.isQwen4()) {
         defer reportF16Narrowing();
@@ -9390,6 +9407,12 @@ test "narrowsLoadedF16 catches per-channel tables, not matmul operands" {
     try testing.expect(!narrowsLoadedF16("vision_tower.blocks.0.attn.qkv.weight", 2, .float16));
     try testing.expect(!narrowsLoadedF16("language_model.model.layers.0.linear_attn.conv1d.weight", 3, .float16));
 
+    // EXL3 1-D Hadamard scale vectors stay f16 (narrowing to bf16 drops 3 mantissa bits on every tile).
+    try testing.expect(!narrowsLoadedF16("layers.0.attention.wqkv.suh", 1, .float16));
+    try testing.expect(!narrowsLoadedF16("layers.0.attention.wqkv.svh", 1, .float16));
+    try testing.expect(!narrowsLoadedF16("output.suh", 1, .float16));
+    try testing.expect(!narrowsLoadedF16("output.svh", 1, .float16));
+
     // Everything already in the engine's dtype, and packed weights, are left
     // alone.
     try testing.expect(!narrowsLoadedF16("model.layers.0.input_layernorm.weight", 1, .bfloat16));
@@ -10894,4 +10917,63 @@ test "loadModelWeights: ModelTable.dist plugin keeps global layer keys via keep_
     try std.testing.expect(w.get("layers.16.w") != null);
     try std.testing.expect(w.get("layers.0.w") == null);
     try std.testing.expect(w.get("layers.17.w") == null);
+}
+
+test "loadModelWeights: .shard skips applyShard and enables nocache only for tensor-capable dist plugins" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const TensorFake = struct {
+        fn plan(_: *const abi.Parsed, _: u32, _: [*]abi.LayerSpan, _: u32) callconv(.c) u32 {
+            return 0;
+        }
+        fn serve(_: *anyopaque, _: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            return .ok;
+        }
+        fn supportsTensor(_: *const abi.Parsed, hosts: u32) callconv(.c) bool {
+            return hosts == 2 or hosts == 4;
+        }
+        const dist_hooks: abi.DistHooks = .{ .plan = &plan, .serve = &serve, .supports_tensor = &supportsTensor };
+        const cache_hooks: abi.CacheHooks = .{};
+        const weight_hooks: abi.WeightHooks = .{};
+        const table: abi.ModelTable = .{
+            .name = .of("toy_tensor_dist"),
+            .claims = undefined,
+            .parse = undefined,
+            .free_parsed = undefined,
+            .bill = undefined,
+            .load = undefined,
+            .unload = undefined,
+            .forward = undefined,
+            .cache = &cache_hooks,
+            .dist = &dist_hooks,
+            .weights = &weight_hooks,
+        };
+    };
+
+    var binding: plugin_config.Binding = .{ .table = &TensorFake.table };
+    var pcfg: ModelConfig = .{
+        .model_type = "toy_tensor",
+        .num_hidden_layers = 4,
+        .num_experts = 8,
+        .moe_intermediate_size = 512,
+        .plugin = &binding,
+    };
+    try std.testing.expect(!pluginTensorNocache(&pcfg));
+    try applyPlannedPart(io, a, "", &pcfg, .{ .shard = .{ .rank = 1, .size = 4 } });
+    // Dist plugin keeps its unhalved config geometry and records `dist_shard` directly without calling `applyShard`.
+    try std.testing.expectEqual(@as(?distributed.Shard, .{ .rank = 1, .size = 4 }), pcfg.dist_shard);
+    try std.testing.expectEqual(@as(u32, 512), pcfg.moe_intermediate_size);
+    try std.testing.expect(pluginTensorNocache(&pcfg));
+
+    // In-tree tensor path still calls `applyShard` and does NOT trigger plugin nocache.
+    var qcfg: ModelConfig = .{
+        .model_type = "qwen4_exp",
+        .num_hidden_layers = 4,
+        .num_experts = 8,
+        .moe_intermediate_size = 512,
+    };
+    try applyPlannedPart(io, a, "", &qcfg, .{ .shard = .{ .rank = 0, .size = 2 } });
+    try std.testing.expectEqual(@as(?distributed.Shard, .{ .rank = 0, .size = 2 }), qcfg.dist_shard);
+    try std.testing.expectEqual(@as(u32, 256), qcfg.moe_intermediate_size);
+    try std.testing.expect(!pluginTensorNocache(&qcfg));
 }

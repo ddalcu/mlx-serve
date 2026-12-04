@@ -20,7 +20,7 @@ const ClaimState = struct {
     /// proofs' tapes were recorded over (`plugins/lfm2/proof.zig` `openGguf`).
     mlx_layouts: bool = true,
 };
-pub const claimState_shared = @import("../../util/shared.zig").Shared(ClaimState, "gguf_claim", .{});
+pub const claimState_shared = @import("../../util/shared.zig").Shared(ClaimState, "gguf_claim", .{}, @This());
 pub inline fn claimState() *ClaimState {
     return claimState_shared.get();
 }

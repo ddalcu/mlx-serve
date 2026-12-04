@@ -60,11 +60,14 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
         return null;
     };
     const s: mlx.mlx_stream = .{ .ctx = ctx.stream.ctx };
+    // MLX has no GPU kernel for a file load: read on a CPU stream, compute on `s` (the GPU's where the engine serves).
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
     var w = mlx.mlx_map_string_to_array_new();
     defer _ = mlx.mlx_map_string_to_array_free(w);
     var meta = mlx.mlx_map_string_to_string_new();
     defer _ = mlx.mlx_map_string_to_string_free(meta);
-    if (mlx.mlx_load_safetensors(&w, &meta, path, s) != 0) {
+    if (mlx.mlx_load_safetensors(&w, &meta, path, cpu) != 0) {
         out.* = Verdict.refuse(.failed, "_template: model.safetensors does not load");
         return null;
     }
@@ -166,4 +169,23 @@ test "_template: decode logits equal the host reference rms(embed[t]) . embed" {
         for (0..h) |k| dot += x[k] * inv * embed[j * h + k];
         try testing.expectApproxEqAbs(dot, logits[j], 1e-4);
     }
+}
+
+test "_template: a load on the GPU stream reads its safetensors and serves the CPU load's logits" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cpu = try conformance.Loaded.open(testing.io, a, plugin.name, &table, try conformanceFixture(a));
+    defer cpu.close();
+    var gpu = try conformance.Loaded.openWith(testing.io, a, plugin.name, &table, try conformanceFixture(a), .{ .gpu = true });
+    defer gpu.close();
+    const token: u32 = 3;
+    var want: abi.ForwardOut = .{};
+    try testing.expect(forward(cpu.model, &.{ .mode = .decode, .rows = 1, .tokens = .of(&.{token}) }, &want).isOk());
+    var got: abi.ForwardOut = .{};
+    try testing.expect(forward(gpu.model, &.{ .mode = .decode, .rows = 1, .tokens = .of(&.{token}) }, &got).isOk());
+    const w = try conformance.consumeF32(a, want.logits);
+    const g = try conformance.consumeF32(a, got.logits);
+    for (w, g) |x, y| try testing.expectApproxEqAbs(x, y, 1e-4);
 }

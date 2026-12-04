@@ -337,8 +337,15 @@ pub fn applyMedia(c: *ModelConfig, table: *const abi.ModelTable, p: *const abi.P
 pub fn tableDist(table: *const abi.ModelTable) ?*const abi.DistHooks {
     if (table.size < @offsetOf(abi.ModelTable, "dist") + @sizeOf(?*const abi.DistHooks)) return null;
     const d = table.dist orelse return null;
-    if (d.size < @sizeOf(abi.DistHooks)) return null;
+    if (d.size < @offsetOf(abi.DistHooks, "serve") + @sizeOf(@FieldType(abi.DistHooks, "serve"))) return null;
     return d;
+}
+
+/// Whether `config` is served by a plugin that declares `ModelTable.dist` and supports `hosts`-way tensor sharding.
+pub fn supportsTensor(config: *const ModelConfig, hosts: u32) bool {
+    const b = config.plugin orelse return false;
+    const d = tableDist(b.table) orelse return false;
+    return d.supportsTensor(&b.parsed, hosts);
 }
 
 /// The plugin's weight key filter (`WeightHooks.keep_key`), checking struct sizes safely; null when absent.

@@ -43,7 +43,7 @@ pub const Known = error{
 };
 
 /// The name of the last unknown error this thread received, one per thread across every compile unit.
-pub const last_tls = @import("shared.zig").SharedThreadLocal([]const u8, "err_name_last", "");
+pub const last_tls = @import("shared.zig").SharedThreadLocal([]const u8, "err_name_last", "", @This());
 pub inline fn last() []const u8 {
     return last_tls.get().*;
 }

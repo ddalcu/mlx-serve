@@ -325,7 +325,7 @@ const CliState = struct {
     /// `--mtp-head-kv-quant`.
     mtp_head_kv_quant: bool = false,
 };
-pub const cli_shared = @import("../../sdk/util/shared.zig").Shared(CliState, "transformer_cli", .{});
+pub const cli_shared = @import("../../sdk/util/shared.zig").Shared(CliState, "transformer_cli", .{}, @This());
 pub inline fn cli() *CliState {
     return cli_shared.get();
 }
@@ -415,6 +415,8 @@ pub const Transformer = struct {
     /// spans only its own max_tokens. Inference thread only.
     round_cost: round_cost_mod.Table = .{},
     mtp_group_cost: group_cost_mod.Table = .{},
+    /// The group planner's acceptance and probe progress, pooled over requests. Inference thread only.
+    mtp_group_calibration: @import("spec/mtp_group_planner.zig").Calibration = .{},
     /// What a DSpark group round's verify costs on this model (`spec/dspark_group.zig`). Inference thread only.
     dspark_group_cost: @import("spec/dflash/policy.zig").GroupCost = .{},
     /// What a plain DSpark step costs on this model, carried from request to request. Inference thread only.

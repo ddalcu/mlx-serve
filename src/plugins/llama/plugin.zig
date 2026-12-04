@@ -120,10 +120,10 @@ pub fn loadDense(comptime D: type, ctx: *const abi.LoadCtx, comptime normOf: any
         var up = try r.proj(try r.name(&nb, "layers.{d}.mlp.up_proj", .{i}), hidden);
         const down = try r.proj(try r.name(&nb, "layers.{d}.mlp.down_proj", .{i}), c.intermediate_size);
         const qkv = if (q.s.ctx != null and q.bias.ctx == null and k.bias.ctx == null and v.bias.ctx == null)
-            try loader.join(o, &.{ &q, &k, &v }, s)
+            try loader.join(&r, o, &.{ &q, &k, &v })
         else
             b.linear.Joined{};
-        const gu = if (gate.s.ctx != null) try loader.join(o, &.{ &gate, &up }, s) else b.linear.Joined{};
+        const gu = if (gate.s.ctx != null) try loader.join(&r, o, &.{ &gate, &up }) else b.linear.Joined{};
         for ([_]Linear{ q, k, v, ow, gate, up, down }) |l| try o.linear(l);
         const input_norm = try r.need(try r.name(&nb, "layers.{d}.input_layernorm.weight", .{i}));
         try o.own(input_norm);

@@ -107,6 +107,7 @@ final class LocalizationTests: XCTestCase {
 
     func testUnknownKeysAndFormattingFallBackToEnglish() {
         XCTAssertEqual(L10n.text("Not a key in any catalog"), "Not a key in any catalog")
+        XCTAssertEqual(L10n.text("orientation.landscape", fallback: "Landscape"), "Landscape")
         XCTAssertEqual(L10n.format("Download %@ (%lld MB)", "flux", 512), "Download flux (512 MB)")
     }
 
@@ -723,6 +724,128 @@ final class LocalizationTests: XCTestCase {
             let hedged = try XCTUnwrap(zh["about \(span)"], "missing: about \(span)")
             XCTAssertFalse(exact.contains("约"), span)
             XCTAssertTrue(hedged.contains("约"), "about \(span)")
+        }
+    }
+
+    /// Quality tiers, section resets, update summaries, resolution menus, and
+    /// every server-flag title/explainer must resolve in the zh-Hans catalog.
+    func testInterpolatedAndFieldUiCopyResolvesInTheCatalog() throws {
+        let keys = Set(try catalog().map(\.key))
+        for copy in [
+            "server default",
+            "instructions",
+            "key",
+            "value",
+            "default",
+            "Update from %@: %lld file, %@",
+            "Update from %@: %lld files, %@",
+            "KV cache stored at %@-bit",
+            "%@ — %lld layers, %lld-dim",
+            "%@ loaded — faster decode via speculative decoding",
+            "Assistant drafter",
+            "%@ context",
+            "Comma-separated tags: language or genre, instruments, mood, lead vocal — e.g. \"English, indie pop, bright acoustic guitar, soft drums, warm lead vocal\".",
+            "A few short tags, one of each kind it needs: genre (just one), timbre, gender, mood, instrument, scene, region, topic — e.g. \"pop,bright,female,happy,piano\".",
+            "Strength. Negative values reverse the effect; type a value to go past the slider (±%lld max).",
+            "Strength. Type a value to go past the slider (%lld max); tick Negative to go below 0.",
+        ] {
+            assertResolves(copy, "ui copy", keys: keys)
+        }
+
+        for preset in QualityPreset.allCases {
+            assertResolves(preset.label, "quality preset (\(preset.rawValue))", keys: keys)
+        }
+        for category in SettingsCategory.allCases {
+            assertResolves(category.title, "settings category title", keys: keys)
+            assertResolves(category.sidebarLabel, "settings sidebar label", keys: keys)
+        }
+        for selection: SettingsSelection in [.all] + SettingsCategory.allCases.map(SettingsSelection.category) {
+            let sectionName: String? = if case .category(let c) = selection { c.sidebarLabel } else { nil }
+            let vals = sectionName.map { [($0, "%@")] } ?? []
+            assertResolves(SettingsReset.buttonLabel(selection), "settings reset button", values: vals, keys: keys)
+            assertResolves(SettingsReset.confirmTitle(selection), "settings reset title", values: vals, keys: keys)
+            assertResolves(SettingsReset.confirmMessage(selection), "settings reset message", values: vals, keys: keys)
+        }
+        for section in ModelBrowserSection.allCases {
+            assertResolves(section.title, "model browser section", keys: keys)
+        }
+        for kind in CastKind.allCases {
+            assertResolves(kind.label, "cast kind", keys: keys)
+        }
+        for tool in AgentToolKind.allCases {
+            assertResolves(tool.displayName, "agent tool", keys: keys)
+        }
+        for format: VideoPromptFormat in [.ltx, .h3Base, .h3Reference] {
+            assertResolves(H3PromptExamples.templatesTitle(for: format), "video templates title", keys: keys)
+            if let hint = H3PromptExamples.hint(for: format, prompt: "short") {
+                let first = format == .h3Base ? (H3PromptExamples.baseSections.first ?? "")
+                    : format == .h3Reference ? (H3PromptExamples.referenceSections.first ?? "") : ""
+                let vals = first.isEmpty ? [] : [(first, "%@")]
+                assertResolves(hint, "video prompt hint", values: vals, keys: keys)
+            }
+        }
+        if let first = H3PromptExamples.baseSections.first,
+           let hint = H3PromptExamples.hint(for: .h3Base, prompt: "\(first) brief") {
+            assertResolves(hint, "h3 base short hint", keys: keys)
+        }
+        if let first = H3PromptExamples.referenceSections.first {
+            if let hint = H3PromptExamples.hint(for: .h3Reference, prompt: "\(first) brief") {
+                assertResolves(hint, "h3 ref missing retention_analysis", keys: keys)
+            }
+            if let hint = H3PromptExamples.hint(for: .h3Reference, prompt: "\(first) retention_analysis: brief") {
+                assertResolves(hint, "h3 ref short hint", keys: keys)
+            }
+        }
+
+        assertResolves(PackUpdateCheck.summary([]), "pack update summary empty", keys: keys)
+        for sample: [UpdateResult] in [
+            [.update(.init(files: 1, bytes: 1, replaces: 0))],
+            [.update(.init(files: 1, bytes: 1, replaces: 0)), .update(.init(files: 1, bytes: 1, replaces: 0))],
+            [.localCopy],
+            [.localCopy, .localCopy],
+            [.skipped("no repo")],
+            [.failed],
+        ] {
+            assertResolves(PackUpdateCheck.summary(sample), "pack update summary", keys: keys)
+        }
+        for (files, replaces) in [(1, 0), (2, 1), (2, 2)] {
+            let m = LocalModel(id: "org/MdL", name: "MdL", path: "/tmp/m",
+                               sizeFormatted: "1 GB", modelType: "mlx", source: .mlxServe, kind: .base)
+            let check = UpdateCheck(
+                result: .update(.init(files: files, bytes: 1_000_000_000, replaces: replaces)),
+                repo: "org/MdL", selection: .chat(drafter: false))
+            let items = replaces == 2 ? [(m, check), (m, check)] : [(m, check)]
+            for line in PackUpdateCheck.sweepMessage(items).components(separatedBy: "\n") where !line.isEmpty {
+                assertResolves(line, "pack sweep line",
+                               values: [("MdL", "%@"), ("%lld.%lld GB", "%@")], keys: keys)
+            }
+        }
+        for (name, field) in ServerOptions.serverFlagFields {
+            assertResolves(field.title, "server flag title (\(name))", keys: keys)
+            assertResolves(field.explainer, "server flag explainer (\(name))", keys: keys)
+        }
+        assertResolves(ContextSizeDisplay.formatTokens(0), "context auto label", keys: keys)
+        assertResolves("Off", "memory picker off option", keys: keys)
+        assertResolves("%@ context, KV %@", "live context row", keys: keys)
+        assertResolves("Native multi-token-prediction head loaded — faster decode via speculative decoding",
+                       "MTP badge help", keys: keys)
+        assertResolves("Could not reset generation defaults: %@", "reset failure", keys: keys)
+        assertResolves("Update failed: %@", "update failed", keys: keys)
+        assertResolves("Releases are published at github.com/%@/releases.", "releases url note", keys: keys)
+        for copy in ["orientation.landscape", "Square", "Portrait",
+                     "Matching %@", "the source image", "source size",
+                     "largest", "large", "medium", "small", "smallest"] {
+            assertResolves(copy, "resolution menu copy", keys: keys)
+        }
+        for preset in VideoModelPreset.all {
+            for r in preset.resolutions {
+                if let ratio = r.ratio, ratio.contains(where: \.isLetter) {
+                    assertResolves(ratio, "video ratio (\(preset.id))", keys: keys)
+                }
+                if let note = r.note {
+                    assertResolves(note, "video resolution note (\(preset.id))", keys: keys)
+                }
+            }
         }
     }
 

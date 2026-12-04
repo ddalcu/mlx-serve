@@ -38,7 +38,7 @@ const mlx_engine = @import("../engines/mlx.zig");
 pub const Generations = struct { load: std.atomic.Value(u64) = .init(0), last_unload: UnloadMark = .{} };
 /// Load bookkeeping one copy for every compile unit (`Shared`): the generation bumped every time a model becomes
 /// `.ready`, and the last unload.
-pub const generations_shared = @import("../../sdk/util/shared.zig").Shared(Generations, "registry_generations", .{});
+pub const generations_shared = @import("../../sdk/util/shared.zig").Shared(Generations, "registry_generations", .{}, @This());
 pub inline fn generations() *Generations {
     return generations_shared.get();
 }
@@ -402,22 +402,7 @@ pub const LoadedModel = struct {
         }
         self.gen_busy = false;
         mlx_engine.api().free_model_state(self);
-        if (self.token_bytes) |*tb| {
-            // Decoded from `tokenizer`'s vocabulary — same lifetime, freed
-            // first so the table never outlives the ids it describes.
-            tb.deinit();
-            self.token_bytes = null;
-        }
-        for (self.reasoning_markers.items) |marker| {
-            marker.arena.deinit();
-            self.allocator.destroy(marker);
-        }
-        self.reasoning_markers.deinit(self.allocator);
-        if (self.tokenizer) |tok| {
-            tok.deinit();
-            self.allocator.destroy(tok);
-            self.tokenizer = null;
-        }
+        self.releaseTokenizerState();
         if (self.chat_config) |cc| {
             cc.deinit();
             self.allocator.destroy(cc);
@@ -428,10 +413,6 @@ pub const LoadedModel = struct {
             self.allocator.destroy(c);
             self.config = null;
         }
-        if (self.tokenize_cache) |*tc| {
-            tc.deinit();
-            self.tokenize_cache = null;
-        }
         if (self.error_name) |n| self.allocator.free(n);
         if (self.drafter_path.len > 0) self.allocator.free(self.drafter_path);
         if (self.arch_hint.len > 0) self.allocator.free(self.arch_hint);
@@ -440,22 +421,41 @@ pub const LoadedModel = struct {
         if (self.real_path.len > 0) self.allocator.free(self.real_path);
     }
 
-    /// Free the CPU-only state `unloadResident` deliberately RETAINS —
-    /// `token_bytes`, `tokenizer`, `chat_config`, `config`, `tokenize_cache`. A
-    /// reload installs a fresh set over the retained one, so every install site
-    /// calls this first or the previous generation is orphaned. Idempotent.
+    /// Free tokenizer-dependent CPU state (`token_bytes`, `reasoning_markers`,
+    /// `tokenizer`, `tokenize_cache`). Called on unload (refcount == 0, no
+    /// `.unloaded` reader touches these) as well as reload and teardown.
+    pub fn releaseTokenizerState(self: *LoadedModel) void {
+        if (self.token_bytes) |*tb| {
+            // Decoded from `tokenizer`'s vocabulary — same lifetime, freed
+            // first so the table never outlives the ids it describes.
+            tb.deinit();
+            self.token_bytes = null;
+        }
+        for (self.reasoning_markers.items) |marker| {
+            marker.arena.deinit();
+            self.allocator.destroy(marker);
+        }
+        self.reasoning_markers.clearAndFree(self.allocator);
+        if (self.tokenizer) |tok| {
+            tok.deinit();
+            self.allocator.destroy(tok);
+            self.tokenizer = null;
+        }
+        if (self.tokenize_cache) |*tc| {
+            tc.deinit();
+            self.tokenize_cache = null;
+        }
+    }
+
+    /// Free the CPU-only state `unloadResident` retains (`chat_config`, `config`)
+    /// plus any tokenizer state still attached. A reload installs a fresh set
+    /// over the retained one, so every install site calls this first. Idempotent.
     ///
     /// READER CONTRACT: this runs on the inference thread, OFF the registry
     /// mutex, with the entry `.loading`. So the mutex alone does not make a
-    /// read of these five fields safe — a reader holding no refcount must take
-    /// the mutex AND skip them while `.loading`.
-    ///
-    /// Order matches `deinit`: `token_bytes` is decoded from the tokenizer's
-    /// vocabulary, so it must never outlive the ids it describes. What
-    /// serialises this against `grammarTokenBytes` and the tokenize cache is
-    /// the REFCOUNT, not their own mutexes — a reload cannot begin until every
-    /// borrower has released.
-    /// Free only the MLX-allocating state, leaving CPU-only fields (config/tokenizer/chat_config) and the
+    /// read of `config`/`chat_config` safe — a reader holding no refcount must
+    /// take the mutex AND skip them while `.loading`.
+    /// Free MLX-allocating state plus tokenizer state, leaving `config`, `chat_config`, and the
     /// discovery stub intact: eviction keeps the entry `.unloaded` for later listing and reload. Inference thread.
     pub fn unloadResident(self: *LoadedModel) void {
         mlx_engine.api().unload_resident(self);
@@ -469,15 +469,7 @@ pub const LoadedModel = struct {
         // `.loading` would make every guarded reader a use-after-free, so fail
         // loudly here rather than silently there.
         std.debug.assert(self.state == .loading or self.config == null);
-        if (self.token_bytes) |*tb| {
-            tb.deinit();
-            self.token_bytes = null;
-        }
-        if (self.tokenizer) |tok| {
-            tok.deinit();
-            self.allocator.destroy(tok);
-            self.tokenizer = null;
-        }
+        self.releaseTokenizerState();
         if (self.chat_config) |cc| {
             cc.deinit();
             self.allocator.destroy(cc);
@@ -487,10 +479,6 @@ pub const LoadedModel = struct {
             c.deinit(self.allocator);
             self.allocator.destroy(c);
             self.config = null;
-        }
-        if (self.tokenize_cache) |*tc| {
-            tc.deinit();
-            self.tokenize_cache = null;
         }
     }
 
@@ -1768,15 +1756,17 @@ test "LoadedModel: a reload frees the CPU state the previous load left behind" {
     entry.config.?.* = std.mem.zeroes(model_mod.ModelConfig);
     entry.config.?.ngram_table_path = try testing.allocator.dupe(u8, "/m/ngram_table.bin");
 
-    // Unload retains it by contract.
-    entry.unloadResident();
-    try testing.expect(entry.tokenizer != null);
-    try testing.expect(entry.config != null);
-
     // `token_bytes` is decoded from the tokenizer's vocabulary, so order matters.
     _ = try entry.grammarTokenBytes(testing.allocator, reg.io);
     entry.tokenize_cache = tokenize_cache_mod.TokenizeCache.init(testing.allocator, 4);
     try testing.expect(entry.token_bytes != null);
+
+    // Unload frees tokenizer-dependent CPU state immediately while retaining config for listing.
+    entry.unloadResident();
+    try testing.expect(entry.tokenizer == null);
+    try testing.expect(entry.token_bytes == null);
+    try testing.expect(entry.tokenize_cache == null);
+    try testing.expect(entry.config != null);
 
     // Reload: `.loading` is the precondition the reader contract rests on, so
     // the test claims it the way `tryBeginLoadLocked` does.

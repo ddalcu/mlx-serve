@@ -514,6 +514,8 @@ const OP_DSV41_TP_LOAD: i32 = 13;
 const OP_DSV41_TP_DRAFT: i32 = 14;
 /// Never sent: what a worker's `recvMsg` returns for a `Bell.pipe_byte` (`dsv41.tpWorkerPipe`).
 const OP_DSV41_TP_PIPE: i32 = 15;
+/// Tensor parallel for a `ModelTable.dist` plugin: one lockstep forward step (rows, pos, mode, logits, tok0/ids).
+const OP_PLUGIN_TP: i32 = 17;
 pub const OP_RELEASE = wire.OP_RELEASE;
 
 /// `link` as a plugin's split job talks over it (`sdk/util/wire.zig`).
@@ -998,7 +1000,7 @@ const ClusterState = struct {
     /// Receives from the worker in progress on the inference thread (`queuedRecv`).
     recvs: std.atomic.Value(u32) = .init(0),
 };
-pub const cluster_shared = @import("../../../sdk/util/shared.zig").Shared(ClusterState, "cluster_state", .{});
+pub const cluster_shared = @import("../../../sdk/util/shared.zig").Shared(ClusterState, "cluster_state", .{}, @This());
 inline fn cluster() *ClusterState {
     return cluster_shared.get();
 }
@@ -1272,6 +1274,11 @@ pub fn pluginHasDist(config: *const model_mod.ModelConfig) bool {
     return plugin_config.hasDist(config);
 }
 
+/// Whether `config` is served by a plugin that declares `ModelTable.dist` tensor sharding for `size` ranks.
+pub fn pluginSupportsTensor(config: *const model_mod.ModelConfig, size: u32) bool {
+    return plugin_config.supportsTensor(config, size);
+}
+
 /// Whether `config` supports N-rank pipeline parallelism (legacy Qwen4 or a `ModelTable.dist` plugin).
 pub fn supportsPipeline(config: *const model_mod.ModelConfig) bool {
     return config.isQwen4() or pluginHasDist(config);
@@ -1290,7 +1297,7 @@ pub fn shareForRanks(g: Group, config: *const model_mod.ModelConfig, whole: u64,
         return whole * (n - (r[1] - r[0])) / n;
     }
     return switch (g.mode) {
-        .tensor => if (config.isQwen4() and g.size == 2) tensorShare(whole, g.size) else whole,
+        .tensor => if ((config.isQwen4() and g.size == 2) or pluginSupportsTensor(config, g.size)) tensorShare(whole, g.size) else whole,
         .rows => whole,
         .pipeline => blk: {
             if (!supportsPipeline(config)) return whole;
@@ -1424,8 +1431,9 @@ fn groupFits(mode: Mode, config: *const model_mod.ModelConfig, size: u32) !void 
             return error.DistNeedsPair;
         },
         .tensor => {
+            if (pluginSupportsTensor(config, size)) return;
             if (size > 2 and !config.isDsv41()) {
-                log.err("[dist] {d} Macs with --dist tensor serve only DeepSeek-V4.1; {s} pairs two\n", .{ size, config.model_type });
+                log.err("[dist] {d} Macs with --dist tensor serve only DeepSeek-V4.1 or a tensor-capable plugin; {s} pairs two\n", .{ size, config.model_type });
                 return error.DistNeedsPair;
             }
             if (config.shardUneven(size)) |dim| {
@@ -1450,11 +1458,18 @@ fn groupFits(mode: Mode, config: *const model_mod.ModelConfig, size: u32) !void 
     }
 }
 
+fn tensorPlanShard(config: *const model_mod.ModelConfig, size: u32) !Shard {
+    if (pluginSupportsTensor(config, size)) return .{ .rank = 0, .size = size };
+    if (!config.isQwen4()) return error.DistArchUnsupported;
+    if (config.num_experts == 0) return error.DistTensorNeedsMoe;
+    return .{ .rank = 0, .size = 2 };
+}
+
 fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8) !void {
     try groupFits(self.mode, config, cluster().group.?.size);
     if (config.isDsv41()) return planDsv41(self, config, model_dir);
     const can_pipe = self.mode == .pipeline and supportsPipeline(config);
-    const can_tensor = self.mode == .tensor and config.isQwen4();
+    const can_tensor = self.mode == .tensor and (config.isQwen4() or pluginSupportsTensor(config, self.link.size));
     if (!can_pipe and !can_tensor) {
         log.err("[dist] {s}: this architecture ({s}) has no multi-Mac {s} path yet\n", .{ self.model, config.model_type, @tagName(self.mode) });
         return error.DistArchUnsupported;
@@ -1463,9 +1478,11 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
     const pl: Plan = .{ .mode = self.mode, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts) };
     switch (self.mode) {
         .tensor => {
-            if (config.num_experts == 0) return error.DistTensorNeedsMoe;
-            self.shard = .{ .rank = 0, .size = 2 };
-            log.info("[dist] tensor: each expert of {s} split across this Mac and the worker\n", .{std.fs.path.basename(self.model)});
+            self.shard = try tensorPlanShard(config, self.link.size);
+            if (pluginSupportsTensor(config, self.link.size))
+                log.info("[dist] tensor (plugin): {s} sharded across {d} Macs\n", .{ std.fs.path.basename(self.model), self.link.size })
+            else
+                log.info("[dist] tensor: each expert of {s} split across this Mac and the worker\n", .{std.fs.path.basename(self.model)});
         },
         .rows => return error.DistArchUnsupported,
         .pipeline => {
@@ -2331,6 +2348,10 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
         log.err("[dist] worker: {s}\n", .{@errorName(err)});
         return err;
     };
+    if (pl.mode == .tensor and pluginSupportsTensor(&config, link.size)) return servePluginTensor(io, allocator, link, dir, &config) catch |err| {
+        log.err("[dist] worker: {s}\n", .{@errorName(err)});
+        return err;
+    };
     var xfm = load(io, allocator, dir, &config, pl.mode, pl.span) catch |err| {
         log.err("[dist] worker load failed: {s}\n", .{@errorName(err)});
         fail.send(link, LOAD_FAILED);
@@ -2545,6 +2566,189 @@ fn servePluginPipeline(io: std.Io, allocator: std.mem.Allocator, link: *const Li
         }
     }
     log.info("[dist] worker rank {d}: stopped by rank 0 after {d} forwards\n", .{ link.rank, forwards });
+    return false;
+}
+
+/// Collective operations (`abi.DistOps`) backed by `link`'s JACCL group for a tensor-parallel plugin.
+pub fn makeDistOps(link: *const Link) abi.DistOps {
+    const Call = struct {
+        fn sum(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
+            const l: *const Link = @ptrCast(@alignCast(ctx.?));
+            const r = l.allSum(.{ .ctx = x.ctx }) catch |e| return .{ .code = .failed, .why = abi.Str.of(@errorName(e)) };
+            out.* = .{ .ctx = r.ctx };
+            return .ok;
+        }
+        fn gather(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
+            const l: *const Link = @ptrCast(@alignCast(ctx.?));
+            const r = l.allGather(.{ .ctx = x.ctx }) catch |e| return .{ .code = .failed, .why = abi.Str.of(@errorName(e)) };
+            out.* = .{ .ctx = r.ctx };
+            return .ok;
+        }
+    };
+    return .{
+        .ctx = @constCast(link),
+        .rank = link.rank,
+        .world_size = link.size,
+        .all_sum = &Call.sum,
+        .all_gather = &Call.gather,
+    };
+}
+
+/// Host (rank 0): broadcasts one lockstep tensor-parallel plugin forward step to every worker rank (`1..size-1`).
+pub fn broadcastPluginTpStep(self: *Peer, mode: abi.Mode, logits: abi.Logits, pos: usize, tokens: []const u32) !void {
+    if (!self.ready) try self.awaitReady();
+    if (tokens.len == 0) return error.DistBadMessage;
+    const rows_i32 = std.math.cast(i32, tokens.len) orelse return error.DistBadMessage;
+    const tok0: i32 = if (tokens.len == 1) @intCast(tokens[0]) else 0;
+    sendAll(&self.link, .{
+        OP_PLUGIN_TP,
+        rows_i32,
+        @intCast(pos & 0x7fffffff),
+        @intCast(pos >> 31),
+        @intFromEnum(mode),
+        tok0,
+        @intFromEnum(logits),
+        0,
+    });
+    if (tokens.len > 1) {
+        const a = mlx.mlx_array_new_data(tokens.ptr, &[_]c_int{@intCast(tokens.len)}, 1, .int32);
+        defer _ = mlx.mlx_array_free(a);
+        for (1..self.link.size) |r| try sendNow(&self.link, a, @intCast(r));
+    }
+    self.exchanges += 1;
+}
+
+/// Worker (`rank > 0`): loads a tensor-sharded `ModelTable.dist` plugin and runs lockstep forwards on `OP_PLUGIN_TP`.
+fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: []const u8, config: *model_mod.ModelConfig) !bool {
+    const fail = struct {
+        fn send(l: *const Link, code: i32) void {
+            sendMsg(l, .{ MAGIC, code, 0, 0, 0, 0, 0, 0 }, 0) catch {};
+        }
+    };
+    config.dist_shard = .{ .rank = link.rank, .size = link.size };
+    const b_cfg = config.plugin orelse {
+        fail.send(link, LOAD_FAILED);
+        return error.NotPluginServed;
+    };
+    const s = mlx.gpuStream();
+    var dist_ops = makeDistOps(link);
+    var xfm = plugin_driver.loadWithDist(io, allocator, config, dir, s, &dist_ops) catch |err| {
+        log.err("[dist] worker tensor load failed: {s}\n", .{@errorName(err)});
+        fail.send(link, LOAD_FAILED);
+        return err;
+    };
+    defer xfm.deinit();
+    _ = mlx.applyWiredPolicy();
+
+    const bound = xfm.plugin orelse {
+        fail.send(link, LOAD_FAILED);
+        return error.NotPluginServed;
+    };
+    var cache_layers: u32 = config.num_hidden_layers;
+    if (b_cfg.table.cache.layout) |layout_fn| {
+        var layout_buf: [128]abi.LayerCache = undefined;
+        const n_lay = layout_fn(&b_cfg.parsed, null, &layout_buf, layout_buf.len);
+        if (n_lay > 0) cache_layers = n_lay;
+    }
+    if (xfm.cache.entries.len != cache_layers) {
+        xfm.cache.reinit(cache_layers, xfm.cache.config) catch |err| {
+            fail.send(link, LOAD_FAILED);
+            return err;
+        };
+    }
+
+    var active: usize = 0;
+    _ = mlx.mlx_get_active_memory(&active);
+    try sendMsg(link, .{ MAGIC, 0, mib(active), 0, 0, 0, 0, 0 }, 0);
+    log.info("[dist] worker rank {d} ready ({d} MiB resident, tensor 1/{d})\n", .{ link.rank, active >> 20, link.size });
+
+    var tok_buf: std.ArrayList(u32) = .empty;
+    defer tok_buf.deinit(allocator);
+    var off: usize = 0;
+    var forwards: u64 = 0;
+    while (true) {
+        const m = try recvMsg(link, 0);
+        switch (m[0]) {
+            OP_STOP => break,
+            OP_RELEASE => return true,
+            OP_PLUGIN_TP => {
+                if (m[1] <= 0 or m[2] < 0 or m[3] < 0) return error.DistBadMessage;
+                const rows: u32 = @intCast(m[1]);
+                const pos: usize = @as(usize, @intCast(m[2])) | (@as(usize, @intCast(m[3])) << 31);
+                const pos_u32 = std.math.cast(u32, pos) orelse return error.DistBadMessage;
+                const mode = std.enums.fromInt(abi.Mode, m[4]) orelse return error.DistBadMessage;
+                const logits_mode = std.enums.fromInt(abi.Logits, m[6]) orelse return error.DistBadMessage;
+
+                tok_buf.clearRetainingCapacity();
+                try tok_buf.resize(allocator, rows);
+                if (rows == 1) {
+                    if (m[5] < 0) return error.DistBadMessage;
+                    tok_buf.items[0] = @intCast(m[5]);
+                } else {
+                    const id_arr = try recvNow(link, &.{@intCast(rows)}, .int32, 0);
+                    defer _ = mlx.mlx_array_free(id_arr);
+                    const raw_ids = mlx.mlx_array_data_int32(id_arr) orelse return error.DistBadMessage;
+                    for (0..rows) |i| tok_buf.items[i] = @intCast(raw_ids[i]);
+                }
+
+                if (pos == 0) {
+                    try xfm.cache.reinit(cache_layers, xfm.cache.config);
+                    if (xfm.ssm_entries) |entries| for (entries) |*e| {
+                        Loaded.freeEntry(e);
+                        e.* = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false };
+                    };
+                    off = 0;
+                } else if (pos < off) {
+                    try xfm.cache.truncate(pos, s);
+                    off = pos;
+                } else if (pos > off) {
+                    log.err("[dist] tensor forward at {d} but worker rank {d} holds {d} tokens\n", .{ pos, link.rank, off });
+                    return error.DistPeerDiverged;
+                }
+
+                var slot: cache_ops.Slot = .{ .kv = &xfm.cache, .ssm = xfm.ssm_entries orelse &.{} };
+                const handles = [_]abi.Handle{slot.handle()};
+                const slot_ids = [_]u32{0};
+                const positions = [_]u32{pos_u32};
+                const f: abi.Forward = .{
+                    .mode = mode,
+                    .logits = logits_mode,
+                    .want_hidden = logits_mode == .none,
+                    .rows = rows,
+                    .tokens = .of(tok_buf.items),
+                    .slots = .of(&slot_ids),
+                    .positions = .of(&positions),
+                    .caches = .of(&handles),
+                    .cache_ops = &cache_ops.ops,
+                    .eval_every = plugin_driver.evalEvery(config, bound.positions, rows, pos + rows, xfm.cache.config.scheme != .off),
+                };
+                var out: abi.ForwardOut = .{};
+                const v = bound.table.forward(bound.model, &f, &out);
+                if (!v.isOk()) {
+                    if (out.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
+                    if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
+                    if (out.draft_probs.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.draft_probs.ctx });
+                    log.err("[dist] worker rank {d}: tensor forward failed: {s}\n", .{ link.rank, v.why.slice() });
+                    return error.PluginForwardFailed;
+                }
+                defer {
+                    if (out.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
+                    if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
+                    if (out.draft_probs.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.draft_probs.ctx });
+                }
+                if (out.logits.ctx != null) {
+                    try evalOne(.{ .ctx = out.logits.ctx });
+                } else if (out.hidden.ctx != null) {
+                    try evalOne(.{ .ctx = out.hidden.ctx });
+                }
+                off += rows;
+                forwards += 1;
+                if (rows > 1 or forwards % 256 == 0) log.info("[dist] worker rank {d}: tensor forward {d}: {d} rows, now at {d} tokens\n", .{ link.rank, forwards, rows, off });
+            },
+            else => return error.DistBadMessage,
+        }
+    }
+    log.info("[dist] worker rank {d}: stopped by rank 0 after {d} tensor forwards\n", .{ link.rank, forwards });
     return false;
 }
 
@@ -3569,6 +3773,71 @@ test "dist N-rank: past a pair only DeepSeek-V4.1's tensor split forms a group, 
     var q: model_mod.ModelConfig = .{ .model_type = "qwen4_exp", .legacy = .{ .caps = .{ .long_ctx = true } }, .num_hidden_layers = 8, .num_experts = 4, .moe_intermediate_size = 512 };
     try groupFits(.tensor, &q, 2);
     try std.testing.expectError(error.DistNeedsPair, groupFits(.tensor, &q, 4));
+}
+
+test "dist N-rank: plugin with DistHooks.supports_tensor takes tensor mode and 1/N share; one without is refused" {
+    const Hooks = struct {
+        fn planFn(_: *const abi.Parsed, _: u32, _: [*]abi.LayerSpan, _: u32) callconv(.c) u32 {
+            return 0;
+        }
+        fn serveFn(_: *anyopaque, _: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            return .ok;
+        }
+        fn supports4(_: *const abi.Parsed, hosts: u32) callconv(.c) bool {
+            return hosts == 2 or hosts == 4;
+        }
+        const tensor_dist: abi.DistHooks = .{ .plan = &planFn, .serve = &serveFn, .supports_tensor = &supports4 };
+        const pipe_only_dist: abi.DistHooks = .{ .plan = &planFn, .serve = &serveFn, .supports_tensor = null };
+        const cache_hooks: abi.CacheHooks = .{};
+        const weight_hooks: abi.WeightHooks = .{};
+        const tensor_table: abi.ModelTable = .{
+            .name = .of("toy_tp"),
+            .claims = undefined,
+            .parse = undefined,
+            .free_parsed = undefined,
+            .bill = undefined,
+            .load = undefined,
+            .unload = undefined,
+            .forward = undefined,
+            .cache = &cache_hooks,
+            .dist = &tensor_dist,
+            .weights = &weight_hooks,
+        };
+        const pipe_table: abi.ModelTable = .{
+            .name = .of("toy_pp"),
+            .claims = undefined,
+            .parse = undefined,
+            .free_parsed = undefined,
+            .bill = undefined,
+            .load = undefined,
+            .unload = undefined,
+            .forward = undefined,
+            .cache = &cache_hooks,
+            .dist = &pipe_only_dist,
+            .weights = &weight_hooks,
+        };
+    };
+
+    var tp_binding: plugin_config.Binding = .{ .table = &Hooks.tensor_table };
+    var tp_cfg: model_mod.ModelConfig = .{ .model_type = "toy_tp", .num_hidden_layers = 8, .plugin = &tp_binding };
+    var pp_binding: plugin_config.Binding = .{ .table = &Hooks.pipe_table };
+    var pp_cfg: model_mod.ModelConfig = .{ .model_type = "toy_pp", .num_hidden_layers = 8, .plugin = &pp_binding };
+
+    const g4: Group = .{ .io = std.testing.io, .allocator = std.testing.allocator, .mode = .tensor, .model = "/m/Toy", .split = null, .size = 4 };
+    try groupFits(.tensor, &tp_cfg, 4);
+    try std.testing.expectEqual(@as(u64, 200 + 80), shareForRanks(g4, &tp_cfg, 800, &.{ 60, 40, 40, 40 }));
+    try std.testing.expectEqual(Shard{ .rank = 0, .size = 4 }, try tensorPlanShard(&tp_cfg, 4));
+    // Unsupported rank count (N=3) is refused and bills the whole model.
+    var g3 = g4;
+    g3.size = 3;
+    try std.testing.expectError(error.DistNeedsPair, groupFits(.tensor, &tp_cfg, 3));
+    try std.testing.expectEqual(@as(u64, 800), shareForRanks(g3, &tp_cfg, 800, &.{ 60, 40, 40 }));
+    try std.testing.expectError(error.DistArchUnsupported, tensorPlanShard(&tp_cfg, 3));
+
+    // Pipeline-only plugin without `supports_tensor` is refused for N=4 tensor and takes full share.
+    try std.testing.expectError(error.DistNeedsPair, groupFits(.tensor, &pp_cfg, 4));
+    try std.testing.expectEqual(@as(u64, 800), shareForRanks(g4, &pp_cfg, 800, &.{ 60, 40, 40, 40 }));
+    try std.testing.expectError(error.DistArchUnsupported, tensorPlanShard(&pp_cfg, 4));
 }
 
 test "after the stop message rank 0 sends the worker nothing more" {
