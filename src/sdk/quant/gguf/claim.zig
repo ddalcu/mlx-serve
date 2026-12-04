@@ -27,7 +27,7 @@ pub inline fn claimState() *ClaimState {
 
 /// Resolved .gguf path when this engine serves `model_dir`, else null. Caller frees.
 pub fn servablePath(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) ?[]u8 {
-    if (comptime @import("builtin").os.tag == .windows) return null; // Metal-only engine
+    if (comptime @import("builtin").os.tag == .windows) return null; // no Metal, no CUDA kernels there
     if (!claimState().enabled or !gguf_files.isGgufModelPath(io, model_dir)) return null;
     const path = gguf_files.resolveGgufFile(io, allocator, model_dir) catch return null;
     var f = gguf.gguf.File.open(allocator, path) catch {
@@ -36,7 +36,7 @@ pub fn servablePath(io: std.Io, allocator: std.mem.Allocator, model_dir: []const
     };
     defer f.deinit();
     var buf: [256]u8 = undefined;
-    if (gguf.meta.unsupportedReason(&f, &buf)) |why| {
+    if (gguf.meta.unsupportedReason(&f, &buf, &gguf.kernels.available)) |why| {
         log.debug("[gguf] mlx engine declines {s}: {s}\n", .{ path, why });
         allocator.free(path);
         return null;
@@ -49,7 +49,7 @@ pub const Sidecar = enum { config, tokenizer, tokenizer_config, generation_confi
 /// The JSON a model dir would hold in `<which>.json`, null when `model_dir`
 /// is not ours. Caller frees.
 pub fn sidecar(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, which: Sidecar) !?[]u8 {
-    if (comptime @import("builtin").os.tag == .windows) return null; // Metal-only engine
+    if (comptime @import("builtin").os.tag == .windows) return null; // no Metal, no CUDA kernels there
     const path = servablePath(io, allocator, model_dir) orelse return null;
     defer allocator.free(path);
     var f = try gguf.gguf.File.open(allocator, path);

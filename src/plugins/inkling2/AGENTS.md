@@ -57,6 +57,11 @@ load, the draft round and the fixture; `vision.zig` + `media.zig` the image towe
   and the mask path keeps them.
 - **A few-row f32 dot stays in a kernel** (`routerRows`, `gate`'s dots, 2 to `small_rows` rows): on NAX, MLX's f32
   matmul past one row is TF32 (~1e-3) at ~7x a row's latency; its one-row path is exact.
+- **On CUDA a kernel is its Metal body behind `kernels/common/msl_cuda.cu`** (`Kernel.cuda`, `kernels.serves`): it
+  serves there once it holds its proof AND beats MLX's op in its place. `oproj`, `ups` and `downs` hold theirs and
+  lose to MLX's qmv and gather, so they decline; the caps (`fusedOn`: drafter, batched slots) stay Metal's.
+- **A CUDA block shares one register file**: the stream kernels' group is capped at `sure_threads` there (768 is
+  refused at the release's width, which no 64-wide fixture shows). Guard: `the stream kernels launch at the release's width`.
 - **A kernel is more exact than its op chain**, and on the random fixture a last bit flips an expert pick:
   rows-against-one-row proofs hold on the CPU stream, a GPU proof compares forwards of the same width (batched: a
   slot's row moves with neither its place nor its neighbours), and each kernel has a direct test against its chain.

@@ -1077,6 +1077,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--llama-ubatch") and i + 1 < args.len) {
             i += 1;
             server_mod.llama_settings.ubatch = parseLlamaInt(args[i], "--llama-ubatch", 0, 8192);
+
         } else if (std.mem.eql(u8, args[i], "--ssm-checkpoint-stride") and i + 1 < args.len) {
             // Phase 1 (perf-plan): per-position SSM/conv state snapshots during
             // chunked prefill enable multi-turn warm reuse on hybrid SSM
@@ -1396,10 +1397,10 @@ pub fn main(init: std.process.Init) !void {
     // containing one) bypasses the MLX safetensors path entirely. Both offline
     // (`--prompt`) and serve (`--serve`) modes are wired; serve constructs a stub
     // LoadedModel whose request handlers route through the engine.
-    // Its kernels are Metal-only; on CUDA llama.cpp serves the same files faster.
-    if (mlx_gguf_enabled and !mlx.metalKernelsAvailable())
-        log.warn("[gguf] --mlx-gguf needs Metal kernels; GGUFs go to llama.cpp/ds4 on this backend\n", .{});
-    mlx_gguf.claimState().enabled = mlx_gguf_enabled and engine_override == null and mlx.metalKernelsAvailable();
+    // Metal has a kernel for every ggml type; CUDA has the ported decoders and declines the rest by name.
+    if (mlx_gguf_enabled and !mlx_gguf.kernels.backendHasKernels())
+        log.warn("[gguf] --mlx-gguf needs Metal or CUDA kernels; GGUFs go to llama.cpp/ds4 on this backend\n", .{});
+    mlx_gguf.claimState().enabled = mlx_gguf_enabled and engine_override == null and mlx_gguf.kernels.backendHasKernels();
     // The model's engine setting outranks `--engine`, as every per-model setting outranks its flag.
     const gguf_setting = model_settings_mod.ggufEngineFor(allocator, io, model_dir);
     const mlx_gguf_path = if (gguf_setting == null) mlx_gguf.servablePath(io, allocator, model_dir) else null;

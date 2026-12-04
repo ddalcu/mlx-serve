@@ -158,6 +158,12 @@ pub const Arch = union(enum) {
     /// Whether `ty` loads in an MLX layout and runs on MLX's own kernels: MXFP4 as mxfp4, the affine-coded types as
     /// affine (`affine.zig`). Q8_0's copy grows by its bias (a dense Q8_0 decode is bandwidth-bound), so it keeps its
     /// blocks except where the model's fused kernels are affine-keyed.
+    /// Whether a tensor of `ty` reaches the raw-ggml kernels at all: a plain dtype loads as an array, and a type
+    /// this arch transcodes goes to MLX's own affine layout and kernels. Only the rest needs a decoder per backend.
+    pub fn needsRawKernel(self: Arch, ty: @import("quants.zig").GgmlType) bool {
+        return ty.blockElems() > 1 and !self.transcodes(ty);
+    }
+
     pub fn transcodes(self: Arch, ty: @import("quants.zig").GgmlType) bool {
         if (ty == .mxfp4) return true;
         if (@import("affine.zig").bitsOf(ty) == null) return false;

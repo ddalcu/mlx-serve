@@ -50,9 +50,90 @@ mlx-serve on NVIDIA GPUs: MLX's CUDA backend on Linux (x86_64 and aarch64) and W
 - **Where CUDA has no concurrent managed access (Windows, WSL), a CPU-stream buffer is pinned HOST memory that the GPU reads over PCIe** (decode ran 4.6x slower). Every weight loader takes `mlx.weightLoadStream()`, and `status.get{Available,Total}MemBytes` report VRAM there.
 - **On an integrated GPU (DGX Spark) CUDA managed memory reads at about two thirds of the GPU pool's bandwidth** (162 against 236 GB/s on GB10; `cudaMemAdvise` and prefetch do not help): weights load on the GPU stream there (`mlx.weightsInGpuPool`), and an array built from host bytes moves with `mlx.toGpuPool`. A host read of a weight (`mlx_array_data_*`) migrates it back to managed memory, and so does a CPU-stream op that reads a GPU load (MLX's cross-stream fence): load-time passes run on `mlx.weightLoadStream()`.
 - **One process loads ONE CUDA runtime**: a second cuBLAS copy left llama.cpp silently on its CPU backend. Story: `docs/gotchas/engine-mlx.md`.
-
-## Measuring
-
+- **`MLX_SERVE_GGUF_INT8_ACT=1` is the LOSSY opt-in that matches llama.cpp's decode numerics**:
+  activations to q8_1 (`quant_q8_1.cu`, byte-for-byte their `quantize_q8_1` — d = amax/127, ds =
+  (d, d * sum of the QUANTIZED values)) and the dot through `__dp4a`, as their `vec_dot_*_q8_1` do.
+  Default OFF because it changes generated text. Measured on sm_120: q6_k 209 -> 296 GB/s at one row,
+  and the 2-8 row width (spec verify) q4_k 7 -> 135, q6_k 18 -> 125; q8_0 unchanged, being already at
+  the memory ceiling. Agreement against the exact kernels is cos 0.99999, relative rms 0.45%
+  (`int8-activation kernels agree with the exact ones`) — that test is also the only correctness
+  check these kernels get, since they cannot meet the exact path's bit bar.
+- **A MoE GGUF's decode gather is the matvec body with two different macros** (`GG_W` offset by the
+  pair's expert, `GG_X` by its row), exactly as Metal's `.gather` is, so a new decoder lands once for
+  both kinds and both backends. Without it every MoE GGUF CRASHED at load on CUDA — not in a forward,
+  in `weights.warmKernels`, which warms each (type, shape) through `gatherLinear` before the first
+  request. The gather must run the PER-TYPE body, not the generic one: it took LFM2-8B-A1B from 77.7
+  to 165.5 tok/s (+113%).
+- **No dp4a GEMM can beat cuBLAS's bf16 here — measure the ceiling before building one.** Probes in
+  the prefill ubench: dp4a issues **21.6 T MAC/s** on sm_120 (about its FP32 rate, not 4x it) while
+  the materialize + bf16 GEMM it would replace already achieves 23.7 on the same work. int8 mma
+  issues **258.5**, so tensor cores are the only int8 prefill lever, and a dp4a GEMM is a dead end
+  however well blocked. A 128x64 dp4a GEMM with an 8x4 register tile was written, reached 45% of
+  that ceiling, and was deleted once the mma one dominated it at every width.
+- **Stage BOTH mma operands in shared memory — that is the kernel, not an optimization.** Read from
+  global, a warp's fragment load scatters over the 8 rows its lane mapping asks for, so one load
+  becomes 8 transactions and the kernel runs at the dp4a kernel's speed with 12x the arithmetic
+  available. The fp16 SCALES are worst: every lane group wants the same 8 rows' 2 bytes, 16 times per
+  k-step, ~5.4 GB per GEMM against a 23 MB weight. Staged, both global reads are contiguous runs.
+- **The weight type belongs in the GEMM's STAGING loop, as macros, one body for all of them.** The
+  int8 mma GEMM stages both operands anyway, so unpacking there is free — which is exactly what
+  llama.cpp's `load_tiles_*` are. A prelude defines `GG_BWORD` (a group's 4-weight int) and
+  `GG_BSCALE` (its scale and offset); q8_0/q4_k/q5_k/iq4_nl/iq4_xs are served, all correct first try.
+  A kernel body is concatenated INSIDE the kernel function, so a prelude can only `#define` — no
+  function definitions; `headerFor(ty)` is the file-scope part, which is where a codebook comes from.
+- **A k-quant's offset term needs the activation SUM, and q8_1 already carries it.** A weight is
+  `sc*q - mn`, so the dot is `sc*dx*<mma> - mn*sum(x)`, and `sum(x)` over the group is the q8_1
+  block's `s` field (`d * sum of the quantized values`) — that is what that field is for, and what
+  llama.cpp's D4/DS4 layout distinction selects. `GG_HAS_MIN 0` compiles the term out for q8_0.
+- **q6_k cannot use `m16n8k32`**: its scales are per 16 weights, so one mma of K=32 spans two scale
+  groups. It needs a 16-wide dot, as llama.cpp's own `vec_dot_q6_K_q8_1_mma` has; it is unserved.
+- **A bigger GEMM tile is not free.** 128x128 halves the bytes a GEMM moves in total and measured
+  WORSE at every width than 64x64: it drops to 1-2 blocks per SM and the staging barrier then has
+  nothing to overlap with. Past ~128 rows the kernel is memory-bound and loses; closing that needs
+  double buffering, not a bigger tile. `MMQ_MAX_ROWS` is where it stops winning, measured.
+- **One large ubench shape overstates a GEMM.** The int8 mma GEMM wins 2-4x at 16-128 rows on a
+  2048x10752 gate and only 1.1-1.4x on the 1024x3072 layer a 1B model actually dispatches, where the
+  extra q8_1 quantize pass eats it. Keep a small shape in the ubench and judge end-to-end too.
+- **The gather needs a CUDA-tuned shape, not Metal's `GATHER_RPT`/`GATHER_SIMDGROUPS`.** 16 rows per
+  warp over 4 warps (`cuda.gatherShape`, swept: best at every pair count >= 2) against Metal's 4 over
+  8 took one token through 4 of 32 experts from 62 to 157 GB/s, and LFM2-8B-A1B from 165.5 to 212.0
+  tok/s. Count the `n_out` instances in the block-count floor — they supply the blocks it guards.
+  What is left is occupancy: 4 pairs is ~112 blocks, and 8 pairs reaches 258 GB/s on the same kernel.
+- **A Metal-only kernel must DECLINE on CUDA, not be reached.** `gatherSwiGLU` returned a Metal
+  kernel unconditionally and `gatherLinear`'s tile arm had no backend test, so both would abort a
+  load with `[metal_kernel] No Metal back-end`. A decline falls back to a path both backends serve.
+- **The lossy lever is checked BEFORE the exact kernels (`cuda.pick`), and that order is the
+  contract.** An exact kernel checked first makes the lever DEAD for its type: iq4_nl and iq4_xs each
+  had a dp4a kernel nothing ever dispatched to, worth 8x at 8 rows and +21% end-to-end decode on an
+  IQ4_NL pack (92.7 -> 116.8 tok/s). q8_0 is the one exception the lever declines, being at the
+  memory ceiling already. Guarded by its own test, since every arm returns the same answer.
+- **The exact k-quant matvecs are ONE row by design.** The multi-row transformation that paid for
+  q8_0/iq4_nl/iq4_xs was tried on q4_k/q5_k/q6_k and REFUSED: at 8 rows q4_k stayed at 7 GB/s, q5_k
+  at 8, q6_k FELL 18 -> 9. They are load-issue bound, not weight-bandwidth bound — the dot re-reads x
+  as 2-byte scalar loads, so M rows cost M times the loads to save one weight read. Past one row they
+  belong on the dp4a arm; an exact version needs vectorized x loads first.
+- **The tiled int8 GEMM (`mmq_q8.cu`) serves 9-32 rows, NOT prefill.** MEASURED on sm_120: 16 rows
+  54 -> 116 and 32 rows 62 -> 95 GB/s against materialize + MLX's GEMM, but 48 rows 62 -> 47 and
+  2048 rows 10 -> 2, because a block re-reads its weight tile per m-tile. Hence `MMQ_MAX_ROWS = 32`.
+  Prefill parity needs llama.cpp's real mmq (mma tensor cores, double-buffered tiles), not this.
+- **A GGUF type's decode kernel is per type on CUDA, and the k-quants are ALU-bound.** q8_0 (a scale
+  multiply) reaches ~95% of the memory ceiling with 16-byte loads, activations staged per unit and
+  `matvecShape` rows per warp; q4_k/q5_k/q6_k/iq4_xs/iq4_nl reach only ~50% with the same shape, and
+  dropping q4_k's register staging changed nothing (226 vs 243 GB/s). The cost is unpacking, not
+  loads, so the lever is llama.cpp's mmvq (q8_1 activations, four int8 MACs per `__dp4a`), not more
+  tuning. Plan: `~/plans/gguf-cuda-kernel-plan.md`.
+- **Prefill on the MLX GGUF path is the GEMM, not the materialize**: at one 2048-token chunk the
+  dequantize is 0.19-0.41 ms, the transpose 0.00-0.02 (MLX keeps it lazy) and MLX's bf16 matmul
+  1.90-1.95 ms at 47.5 TFLOP/s. Avoiding the materialize at all (a `matmat` port) is worth ~+10%;
+  the 2x is an int8 tensor-core GEMM (mmq). nvrtc inside `mlx_fast_cuda_kernel` compiles both
+  `__dp4a` and `mma.m16n8k32.s8`, so MMQ's tile loaders can be vendored over our raw blocks.
+- **`dequant` stages a block in shared memory before writing.** A thread owns a whole unit, so
+  writing straight out puts the warp's stores UNIT*sizeof(T) apart: 23.4 MB of q8_0 cost 1.01 ms
+  that way (~66 GB/s of traffic) against 0.20-0.25 ms streamed out with consecutive lanes on
+  consecutive addresses. It feeds every prefill through `dequantMatmul`, so it is not a side path.
+- **`--mlx-gguf` serves a DENSE GGUF on CUDA; the MoE and fused arms are Metal-only still.** Every raw-block decoder is ported (`sdk/quant/gguf/cuda.zig`, all 20 ggml types, gated by the fixture oracle), so `dequant` works and `kernels.linear` takes `dequantMatmul` (materialize + MLX GEMM) at every width. A file holding a type with no decoder here is declined BY NAME (`meta.unsupportedReason` takes the backend's predicate), never served wrong. `matvec`/`matmat`/`gatherLinear` and a plugin's own fused kernels (`dsv41_moe_gu_gguf`) have no CUDA arm, so a MoE GGUF still goes to llama.cpp.
+- **The CUDA decoders are the Metal ones**: `cuda/common_header.cu` shims MSL's address spaces, component-wise vector arithmetic, `as_type`, `select` and `popcount`, so `metal/blocks/*.h` and `metal/tables/*.h` compile for both backends from one source. A new type or codebook lands once; only the shim, the kernel bodies and the dispatch are per-backend.
+- **Correct is not fast yet**: on gemma-4-E4B Q4_K_M the MLX path matched llama.cpp's output byte for byte at 21.5 against 97.3 tok/s decode and 204 against 5420 tok/s prefill, in half the VRAM (3.65 vs 7.19 GB) since the weights stay quantized. Port `matmat` before quoting the MLX path for prompt-heavy work.
 - **A kernel microbench must rotate its weights past L2.** The 5060 Ti's L2 held a 28 MB matrix and read it at 760 GB/s on a 448 GB/s card. Rotate copies that total more than ~5x L2.
 - **The forward ladder is the in-situ meter**: `MLX_SERVE_DIAG=decode-fwd-ubench-s=<rows>,decode-fwd-ubench-kv=2048 tests/fwd_ubench.sh <model> 30`. `MLX_CUDA_QMV_MAX_ROWS=1` plus `MLX_SERVE_CUDA_QMV_TC=0` is MLX's stock path.
 - **Tok/s comes from llmprobe** (`tests/bench.sh --url`, `/bench`), with each arm proven by its own log: `[spec-stats] mode=` and `[qmv-cuda] tensor-core rows kernel engaged`.

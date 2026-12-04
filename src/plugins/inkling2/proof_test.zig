@@ -67,8 +67,15 @@ const Setup = struct {
 };
 
 /// The streams a proof runs on: the CPU's, and the GPU's where there is a real one.
+/// Whether a GPU here runs the kernels `ks`: a test of them skips otherwise.
+fn kernelsOn(ks: []const *const kernels.Kernel) bool {
+    return !(mlx.noGpuBackend() or mlx.virtualGpu()) and kernels.serves(mlx.gpuStream(), ks);
+}
+
 fn streams() []const bool {
-    return if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) &.{false} else &.{ false, true };
+    // On CUDA MLX's f32 matmul is TF32 unless `MLX_ENABLE_TF32=0`: a product good to 1e-3 flips a pick on this pack.
+    const tf32 = mlx.cudaAvailable() and !std.mem.eql(u8, @import("../../env.zig").span(.MLX_ENABLE_TF32) orelse "1", "0");
+    return if (!tf32 and kernelsOn(&(kernels.visit_set ++ kernels.loop_set ++ .{&kernels.relmask_kernel}))) &.{ false, true } else &.{false};
 }
 
 // On the CPU's stream, where the step's chain and the wide forward's are the same sums: the GPU's f32 matmul is good
@@ -486,7 +493,7 @@ const stage_cases = [_]StageCase{
 // rows. f32: 1e-4, and 2e-2 where the chain goes through the GPU's f32 matmul (good to about 1e-3 per product). bf16:
 // a bf16 step of the largest values (0.05 to 0.1), since a last-bit difference rounds an element the other way.
 test "inkling2 kernels: the stream kernels serve the projections of the chain they replace" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!kernelsOn(&(kernels.visit_set ++ kernels.loop_set ++ .{&kernels.relmask_kernel}))) return error.SkipZigTest;
     const a = testing.allocator;
     var s = try Stage.init(a);
     defer s.deinit();
@@ -539,7 +546,7 @@ fn randomProjected(g: *ops.Graph, a: std.mem.Allocator, seed: u64, L: *const lay
 // Bar: as above, on a sliding and a global layer. One row: with and without log-scaling, its bias row for a view
 // shorter than, as long as and longer than the relative extent. A prompt's rows: the clipped relative states.
 test "inkling2 kernels: the prep kernel serves the values of the chain it replaces" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!kernelsOn(&.{&kernels.prep_kernel})) return error.SkipZigTest;
     const a = testing.allocator;
     var s = try Stage.init(a);
     defer s.deinit();
@@ -588,7 +595,7 @@ test "inkling2 kernels: the prep kernel serves the values of the chain it replac
 
 // Bar: as above; the picks are the chain's experts, each at its chain weight.
 test "inkling2 kernels: the mid kernels serve the values of the chain they replace" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!kernelsOn(&(kernels.visit_set ++ kernels.loop_set ++ .{&kernels.router_kernel}))) return error.SkipZigTest;
     const a = testing.allocator;
     var s = try Stage.init(a);
     defer s.deinit();
@@ -670,7 +677,7 @@ const affine_groups = [_]u32{ 32, 64, 128 };
 // Bar: one row's fused output projection serves `projectRows(gated(read, gate))` within one bf16 rounding, on every
 // affine width and group a pack's attention may carry and on a dense weight.
 test "inkling2 kernels: the output projection kernel serves the gated read through the projection" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!kernelsOn(&.{&kernels.oproj_kernel})) return error.SkipZigTest;
     const a = testing.allocator;
     var s = try Stage.init(a);
     defer s.deinit();
@@ -709,7 +716,7 @@ const affine_formats = blk: {
 // and affine layout a bank can load in, with and without per-expert scales, at one row (the packed banks read in place), a few
 // rows (unsorted pairs) and a prompt's (sorted). f32 2e-3 (MLX's fp kernels sum in another order), bf16 0.3 (two steps of its largest sums).
 test "inkling2 kernels: the expert tail kernels serve the stream and the conv state of the chain they replace" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!kernelsOn(&kernels.visit_set)) return error.SkipZigTest;
     const a = testing.allocator;
     var s = try Stage.init(a);
     defer s.deinit();
@@ -760,7 +767,7 @@ test "inkling2 kernels: the expert tail kernels serve the stream and the conv st
 
 // Bar: the packed kernels take an affine bank at every width a pack may be re-quantized to, read in place.
 test "inkling2 kernels: an affine bank is a packed format at every width" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!kernelsOn(&.{ &kernels.ups_kernel, &kernels.downs_kernel })) return error.SkipZigTest;
     const a = testing.allocator;
     fx_stream = mlx.gpuStream();
     var seed: u64 = 14000;
@@ -1057,7 +1064,7 @@ test "inkling2 draft: the verify cut follows the cost a row adds on each machine
 // Bar: the few-row router kernel's logits are each row's one-row matmul (exact f32; the matmul over all the rows
 // at once is only good to ~1e-3), to 1e-5 of the largest.
 test "inkling2 kernels: the router kernel's rows are the matmul's" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!kernelsOn(&.{&kernels.router_kernel})) return error.SkipZigTest;
     const a = testing.allocator;
     fx_stream = mlx.gpuStream();
     for ([_]c_int{ 2, 7 }) |rows| {
@@ -1076,7 +1083,7 @@ test "inkling2 kernels: the router kernel's rows are the matmul's" {
 
 // Bar: the gate's product in f32, rounded once: the chain's bytes.
 test "inkling2 kernels: the gated kernel is the attention read times its gate, rounded once" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!kernelsOn(&.{&kernels.gated_kernel})) return error.SkipZigTest;
     const a = testing.allocator;
     fx_stream = mlx.gpuStream();
     for ([_]ops.Dtype{ .float32, .bfloat16 }) |dt| {

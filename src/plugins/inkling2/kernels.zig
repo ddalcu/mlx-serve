@@ -25,7 +25,7 @@ const Dtype = ops.Dtype;
 const Layer = layers.Layer;
 const Body = layers.Body;
 
-const Kernel = struct {
+pub const Kernel = struct {
     name: [*:0]const u8,
     ins: []const [*:0]const u8,
     outs: []const [*:0]const u8,
@@ -33,8 +33,15 @@ const Kernel = struct {
     header: [*:0]const u8 = "",
     /// False = the kernel walks its inputs' strides itself (a cache view is not copied).
     contiguous: bool = true,
+    /// The same body serves on CUDA behind the dialect header: it holds its proof there and beats what MLX runs in
+    /// its place. The packed bank readers (`oproj`, `ups`, `downs`) hold theirs and lose, so they stay off.
+    cuda: bool = false,
     built: ?mlx.mlx_fast_metal_kernel = null,
+    built_cuda: ?mlx.mlx_fast_cuda_kernel = null,
 };
+
+/// MSL's spelling of a kernel body on CUDA: prepended as the header, and `MSL_KERNEL` opens the body.
+const cuda_dialect = kernelSource("kernels/common/msl_cuda.cu");
 
 /// The SDK's fp4 and fp8 decodes under the packed expert kernels' chunk reader.
 pub const bank_header = moe_fp4.NV_SCALE ++ moe_fp4.DOT16 ++ mxfp8.HEADER ++ kernelSource("plugins/inkling2/kernels/bank_header.metal");
@@ -43,19 +50,19 @@ pub const bank_header = moe_fp4.NV_SCALE ++ moe_fp4.DOT16 ++ mxfp8.HEADER ++ ker
 const bank_rows: c_int = 1;
 const bank_groups: c_int = 2;
 
-pub var pre_kernel: Kernel = .{ .name = "msv_inkling2_pre", .ins = &.{ "HIN", "BLK", "QY", "NW0", "NW1", "NW2", "BANK", "BPART", "MQ", "PR" }, .outs = &.{ "X", "NORMED", "A", "MSGO", "BOTH" }, .source = kernelSource("plugins/inkling2/kernels/pre.metal") };
-pub var prep_kernel: Kernel = .{ .name = "msv_inkling2_prep", .ins = &.{ "QP", "GP", "RP", "KP", "VP", "KDY", "VDY", "ST", "KW", "VW", "QS", "RS", "RJ", "PR" }, .outs = &.{ "Q", "GATE", "K", "V", "BIAS", "REL" }, .source = kernelSource("plugins/inkling2/kernels/prep.metal") };
+pub var pre_kernel: Kernel = .{ .name = "msv_inkling2_pre", .ins = &.{ "HIN", "BLK", "QY", "NW0", "NW1", "NW2", "BANK", "BPART", "MQ", "PR" }, .outs = &.{ "X", "NORMED", "A", "MSGO", "BOTH" }, .source = kernelSource("plugins/inkling2/kernels/pre.metal"), .cuda = true };
+pub var prep_kernel: Kernel = .{ .name = "msv_inkling2_prep", .ins = &.{ "QP", "GP", "RP", "KP", "VP", "KDY", "VDY", "ST", "KW", "VW", "QS", "RS", "RJ", "PR" }, .outs = &.{ "Q", "GATE", "K", "V", "BIAS", "REL" }, .source = kernelSource("plugins/inkling2/kernels/prep.metal"), .cuda = true };
 pub var oproj_kernel: Kernel = .{ .name = "msv_inkling2_oproj", .ins = &.{ "ATT", "GATE", "WQ", "WS", "WB" }, .outs = &.{"Y"}, .source = kernelSource("plugins/inkling2/kernels/oproj.metal"), .header = bank_header };
-pub var gated_kernel: Kernel = .{ .name = "msv_inkling2_gated", .ins = &.{ "ATT", "GATE" }, .outs = &.{"OUT"}, .source = kernelSource("plugins/inkling2/kernels/gated.metal") };
-pub var mid_kernel: Kernel = .{ .name = "msv_inkling2_mid", .ins = &.{ "OP", "ST", "AW", "HIN", "NORMED", "BLK", "QY", "PN", "MSG3", "PR" }, .outs = &.{ "RES", "X", "X32", "M", "BOTH" }, .source = kernelSource("plugins/inkling2/kernels/mid.metal") };
-pub var gate_kernel: Kernel = .{ .name = "msv_inkling2_gate", .ins = &.{ "A", "MS", "ST", "F", "G" }, .outs = &.{"Y"}, .source = kernelSource("plugins/inkling2/kernels/gate.metal") };
-pub var norm_kernel: Kernel = .{ .name = "msv_inkling2_norm", .ins = &.{ "Y", "NW0", "NW1", "NW2", "RT", "PR" }, .outs = &.{ "X", "SCORES" }, .source = kernelSource("plugins/inkling2/kernels/norm.metal") };
-pub var topk_kernel: Kernel = .{ .name = "msv_inkling2_topk", .ins = &.{ "SC", "RB", "PR" }, .outs = &.{ "IDX", "WTS" }, .source = kernelSource("plugins/inkling2/kernels/topk.metal") };
-pub var act_kernel: Kernel = .{ .name = "msv_inkling2_act", .ins = &.{ "GU", "IDX", "SC", "PR" }, .outs = &.{"ACT"}, .source = kernelSource("plugins/inkling2/kernels/act.metal") };
+pub var gated_kernel: Kernel = .{ .name = "msv_inkling2_gated", .ins = &.{ "ATT", "GATE" }, .outs = &.{"OUT"}, .source = kernelSource("plugins/inkling2/kernels/gated.metal"), .cuda = true };
+pub var mid_kernel: Kernel = .{ .name = "msv_inkling2_mid", .ins = &.{ "OP", "ST", "AW", "HIN", "NORMED", "BLK", "QY", "PN", "MSG3", "PR" }, .outs = &.{ "RES", "X", "X32", "M", "BOTH" }, .source = kernelSource("plugins/inkling2/kernels/mid.metal"), .cuda = true };
+pub var gate_kernel: Kernel = .{ .name = "msv_inkling2_gate", .ins = &.{ "A", "MS", "ST", "F", "G" }, .outs = &.{"Y"}, .source = kernelSource("plugins/inkling2/kernels/gate.metal"), .cuda = true };
+pub var norm_kernel: Kernel = .{ .name = "msv_inkling2_norm", .ins = &.{ "Y", "NW0", "NW1", "NW2", "RT", "PR" }, .outs = &.{ "X", "SCORES" }, .source = kernelSource("plugins/inkling2/kernels/norm.metal"), .cuda = true };
+pub var topk_kernel: Kernel = .{ .name = "msv_inkling2_topk", .ins = &.{ "SC", "RB", "PR" }, .outs = &.{ "IDX", "WTS" }, .source = kernelSource("plugins/inkling2/kernels/topk.metal"), .cuda = true };
+pub var act_kernel: Kernel = .{ .name = "msv_inkling2_act", .ins = &.{ "GU", "IDX", "SC", "PR" }, .outs = &.{"ACT"}, .source = kernelSource("plugins/inkling2/kernels/act.metal"), .cuda = true };
 pub var ups_kernel: Kernel = .{ .name = "msv_inkling2_ups", .ins = &.{ "X", "WQ", "WS", "WB", "IDX", "SC", "PR" }, .outs = &.{"ACT"}, .source = kernelSource("plugins/inkling2/kernels/ups.metal"), .header = bank_header };
 pub var downs_kernel: Kernel = .{ .name = "msv_inkling2_downs", .ins = &.{ "ACT", "WQ", "WS", "WB", "IDX", "SC", "WTS", "RES", "ST", "MW", "PR" }, .outs = &.{ "HOUT", "XM" }, .source = kernelSource("plugins/inkling2/kernels/downs.metal"), .header = bank_header };
 pub var relattn_kernel: Kernel = .{ .name = "msv_inkling2_relattn", .ins = &.{ "q", "k", "v", "rel", "sinks", "key_start", "sizes", "scale" }, .outs = &.{"out"}, .source = kernelSource("plugins/inkling2/kernels/relattn.metal"), .contiguous = false };
-pub var router_kernel: Kernel = .{ .name = "msv_inkling2_router", .ins = &.{ "X", "RT" }, .outs = &.{"SC"}, .source = kernelSource("plugins/inkling2/kernels/router.metal") };
+pub var router_kernel: Kernel = .{ .name = "msv_inkling2_router", .ins = &.{ "X", "RT" }, .outs = &.{"SC"}, .source = kernelSource("plugins/inkling2/kernels/router.metal"), .cuda = true };
 pub var relsplit_kernel: Kernel = .{ .name = "msv_inkling2_relsplit", .ins = &.{ "q", "k", "v", "rel", "sinks", "sizes", "scale" }, .outs = &.{ "PART", "ML" }, .source = kernelSource("plugins/inkling2/kernels/relsplit.metal"), .contiguous = false };
 pub var relcomb_kernel: Kernel = .{ .name = "msv_inkling2_relcomb", .ins = &.{ "PART", "ML", "GATE" }, .outs = &.{"OUT"}, .source = kernelSource("plugins/inkling2/kernels/relcomb.metal") };
 /// The Markov kernels' argmax order.
@@ -64,11 +71,19 @@ pub var markov_rnn_kernel: Kernel = .{ .name = "msv_inkling2_markov_rnn", .ins =
 pub var markov_fold_kernel: Kernel = .{ .name = "msv_inkling2_markov_fold", .ins = &.{ "P", "FOLD", "FB", "BASE", "AT", "CAP" }, .outs = &.{ "PM", "PI", "PS" }, .source = kernelSource("plugins/inkling2/kernels/markov_fold.metal"), .header = markov_header };
 pub var markov_pick_kernel: Kernel = .{ .name = "msv_inkling2_markov_pick", .ins = &.{ "PM", "PI", "PS", "P", "ST", "CAP" }, .outs = &.{ "TOKN", "CONF", "NST" }, .source = kernelSource("plugins/inkling2/kernels/markov_pick.metal"), .header = markov_header };
 pub var relslots_kernel: Kernel = .{ .name = "msv_inkling2_relslots", .ins = &.{ "q", "k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "rel", "sinks", "KEYS", "scale" }, .outs = &.{ "PART", "ML" }, .source = kernelSource("plugins/inkling2/kernels/relslots.metal"), .contiguous = false };
-pub var relmask_kernel: Kernel = .{ .name = "msv_inkling2_relmask", .ins = &.{ "rel", "sinks", "sizes" }, .outs = &.{"M"}, .source = kernelSource("plugins/inkling2/kernels/relmask.metal") };
-pub var sum_kernel: Kernel = .{ .name = "msv_inkling2_sum", .ins = &.{ "DN", "IDX", "INV", "SC", "WTS", "RES", "ST", "MW", "PR" }, .outs = &.{ "HOUT", "XM" }, .source = kernelSource("plugins/inkling2/kernels/sum.metal") };
-pub var state_kernel: Kernel = .{ .name = "msv_inkling2_state", .ins = &.{ "ST", "KP", "VP", "OP", "XM" }, .outs = &.{"NST"}, .source = kernelSource("plugins/inkling2/kernels/state.metal") };
+pub var relmask_kernel: Kernel = .{ .name = "msv_inkling2_relmask", .ins = &.{ "rel", "sinks", "sizes" }, .outs = &.{"M"}, .source = kernelSource("plugins/inkling2/kernels/relmask.metal"), .cuda = true };
+pub var sum_kernel: Kernel = .{ .name = "msv_inkling2_sum", .ins = &.{ "DN", "IDX", "INV", "SC", "WTS", "RES", "ST", "MW", "PR" }, .outs = &.{ "HOUT", "XM" }, .source = kernelSource("plugins/inkling2/kernels/sum.metal"), .cuda = true };
+pub var state_kernel: Kernel = .{ .name = "msv_inkling2_state", .ins = &.{ "ST", "KP", "VP", "OP", "XM" }, .outs = &.{"NST"}, .source = kernelSource("plugins/inkling2/kernels/state.metal"), .cuda = true };
 
-pub const enabled = @import("config.zig").fusedOn;
+/// Whether the kernels `ks` run on `s`: the kill switch on, a GPU stream, and a backend that compiles each of them
+/// (Metal all; CUDA those marked `cuda`). A kernel left out declines here, by name, and its op chain serves.
+pub fn serves(s: mlx.mlx_stream, ks: []const *const Kernel) bool {
+    if (!@import("config.zig").switchOn() or !mlx.streamOnGpuDevice(s)) return false;
+    if (mlx.metalKernelsAvailable()) return true;
+    if (!mlx.cudaAvailable()) return false;
+    for (ks) |k| if (!k.cuda) return false;
+    return true;
+}
 
 const TArg = union(enum) { dtype: Dtype, int: c_int };
 const Out = struct { shape: []const c_int, dtype: Dtype };
@@ -83,6 +98,7 @@ fn launch(g: *Graph, k: *Kernel, inputs: []const Array, comptime n: usize, outs:
 }
 
 fn launchGrid(g: *Graph, k: *Kernel, inputs: []const Array, comptime n: usize, outs: [n]Out, grid: [3]c_int, tg: [3]c_int, targs: TArgs) ![n]Array {
+    if (!mlx.metalKernelsAvailable()) return launchCuda(g, k, inputs, n, outs, grid, tg, targs);
     const kernel = k.built orelse blk: {
         const iv = mlx.mlx_vector_string_new_data(k.ins.ptr, k.ins.len);
         defer _ = mlx.mlx_vector_string_free(iv);
@@ -125,6 +141,66 @@ fn launchGrid(g: *Graph, k: *Kernel, inputs: []const Array, comptime n: usize, o
     return res;
 }
 
+/// The most inputs a kernel here names (`relslots`).
+const max_inputs = 21;
+const type_words = [_][*:0]const u8{ "MSL_TYPES0", "MSL_TYPES1", "MSL_TYPES2", "MSL_TYPES3" };
+
+/// `launchGrid` on MLX's CUDA backend: the same grid and threadgroup (a block), the body behind the dialect header,
+/// the grid as a last input so the threads CUDA adds to fill a block leave.
+fn launchCuda(g: *Graph, k: *Kernel, inputs: []const Array, comptime n: usize, outs: [n]Out, grid: [3]c_int, tg: [3]c_int, targs: TArgs) ![n]Array {
+    if (!k.cuda) return error.Inkling2KernelBackend;
+    const kernel = k.built_cuda orelse blk: {
+        const a = std.heap.c_allocator;
+        const text = @import("../../mlx/kernels.zig");
+        const header = try std.fmt.allocPrintSentinel(a, "{s}{s}", .{ text.resolve(cuda_dialect), text.resolve(k.header) }, 0);
+        defer a.free(header);
+        const source = try std.fmt.allocPrintSentinel(a, "MSL_KERNEL\n{s}", .{text.resolve(k.source)}, 0);
+        defer a.free(source);
+        var names: [max_inputs + 1][*:0]const u8 = undefined;
+        @memcpy(names[0..k.ins.len], k.ins);
+        names[k.ins.len] = "MSL_GRID";
+        const iv = mlx.mlx_vector_string_new_data(&names, k.ins.len + 1);
+        defer _ = mlx.mlx_vector_string_free(iv);
+        const ov = mlx.mlx_vector_string_new_data(k.outs.ptr, k.outs.len);
+        defer _ = mlx.mlx_vector_string_free(ov);
+        const made = mlx.mlx_fast_cuda_kernel_new(k.name, iv, ov, source, header, k.contiguous, 0);
+        if (made.ctx == null) return error.CudaKernelCompileFailed;
+        k.built_cuda = made;
+        break :blk made;
+    };
+    const cfg = mlx.mlx_fast_cuda_kernel_config_new();
+    defer _ = mlx.mlx_fast_cuda_kernel_config_free(cfg);
+    for (outs) |o| try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(cfg, o.shape.ptr, o.shape.len, o.dtype));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(cfg, grid[0], grid[1], grid[2]));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_thread_group(cfg, tg[0], tg[1], tg[2]));
+    for (targs) |t| switch (t[1]) {
+        .dtype => |d| try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_dtype(cfg, t[0], d)),
+        .int => |v| try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(cfg, t[0], v)),
+    };
+    var ins: [max_inputs + 1]Array = undefined;
+    @memcpy(ins[0..inputs.len], inputs);
+    ins[inputs.len] = try g.fromSlice(i32, &grid, &.{3});
+    // MLX keys a compiled `cuda_kernel` by its name and template arguments alone, and the signature it compiles
+    // carries the arrays' dtypes: they ride as template ints (seven a word), or a second dtype runs the first's code.
+    var types: [(max_inputs + 5 + 6) / 7]c_int = @splat(0);
+    for (inputs, 0..) |x, i| types[i / 7] |= @as(c_int, @intFromEnum(ops.dtype(x))) << @intCast(4 * (i % 7));
+    for (outs, inputs.len..) |o, i| types[i / 7] |= @as(c_int, @intFromEnum(o.dtype)) << @intCast(4 * (i % 7));
+    for (types[0 .. (inputs.len + n + 6) / 7], type_words[0 .. (inputs.len + n + 6) / 7]) |word, name|
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(cfg, name, word));
+    const iv = mlx.mlx_vector_array_new_data(&ins, inputs.len + 1);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_cuda_kernel_apply(&ov, kernel, iv, cfg, g.s));
+    var res: [n]Array = undefined;
+    for (&res, 0..) |*r, i| {
+        var o = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(&o, ov, i));
+        r.* = try g.adopt(o);
+    }
+    return res;
+}
+
 fn floating(dt: Dtype) bool {
     return dt == .bfloat16 or dt == .float16 or dt == .float32;
 }
@@ -136,7 +212,8 @@ var stream_threads: u32 = 768;
 /// The threadgroup of a kernel that sums over the stream: SIMD groups of 32 that tile the width, as few groups as
 /// `stream_threads` allow (every group redoes the sums).
 fn streamGroup(hidden: u32) ?c_int {
-    var tg: u32 = stream_threads;
+    // A CUDA block shares one register file: past `sure_threads` a body's registers decide whether it launches.
+    var tg: u32 = if (mlx.metalKernelsAvailable()) stream_threads else @min(stream_threads, sure_threads);
     while (tg >= 32) : (tg -= 32) if (hidden % tg == 0) return @intCast(tg);
     return null;
 }
@@ -168,9 +245,14 @@ fn unproven(k: *const Kernel, tg: [3]c_int, targs: TArgs) ?u64 {
     return if (std.mem.indexOfScalar(u64, probed[0..probed_n], key) == null) key else null;
 }
 
-/// Whether the kernels serve a one-row visit of `L` on the stream `h`.
+/// What every visit launches, and what a later loop pass adds.
+pub const visit_set = [_]*const Kernel{ &pre_kernel, &prep_kernel, &gated_kernel, &mid_kernel, &topk_kernel, &act_kernel, &sum_kernel, &state_kernel };
+pub const loop_set = [_]*const Kernel{ &gate_kernel, &norm_kernel };
+
+/// Whether the kernels serve a visit of `L` on the stream `h`.
 pub fn runs(g: *const Graph, L: *const Layer, cfg: *const Config, h: Array) bool {
-    if (!mlx.streamIsGpu(g.s) or !enabled()) return false;
+    if (!serves(g.s, &visit_set) or (L.gates != null and !serves(g.s, &loop_set))) return false;
+    if (ops.shape(h)[1] > 1 and !serves(g.s, &.{&relmask_kernel})) return false;
     // The top-k kernel's threadgroup is the experts.
     if (streamGroup(cfg.hidden_size) == null or cfg.num_experts > sure_threads or cfg.top_k > cfg.num_experts) return false;
     const kw = if (L.k_conv == .dynamic) L.k_conv.dynamic.static else L.k_conv.static;
@@ -290,7 +372,7 @@ pub fn pre(g: *Graph, L: *const Layer, w: *const Body, h: Array, blocks: ?Array,
 
 /// The final stream: `layers.finalInput` under the final norm; null where the kernel does not run.
 pub fn finalStream(g: *Graph, w: *const Body, h: Array, blocks: ?Array, norm_weight: Array) !?Array {
-    if (!mlx.streamIsGpu(g.s) or !enabled() or streamGroup(w.cfg.hidden_size) == null) return null;
+    if (!serves(g.s, &.{&pre_kernel}) or streamGroup(w.cfg.hidden_size) == null) return null;
     if (!floating(ops.dtype(h)) or !floating(ops.dtype(norm_weight))) return null;
     return (try streams(g, &w.cfg, h, blocks, w.final_query, @splat(norm_weight), 1, null))[0];
 }
@@ -417,7 +499,7 @@ pub fn relative(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: Array, r
     const sink_rows = in.sinks;
     const window: c_int = if (L.global) 0 else @intCast(cfg.sliding_window);
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
-    if (s <= small_rows and !flash) {
+    if ((s <= small_rows and !flash) or !serves(g.s, &.{&relattn_kernel})) {
         const zero = try g.zeros(&.{ 1, @intCast(cfg.num_key_value_heads), 1, hd }, dt);
         const read = try g.sdpa(q, try g.concat(&.{ k, zero }, 2), try g.concat(&.{ v, zero }, 2), scale, .{ .array = try relMask(g, bias, sink_rows, keys, window, true) });
         return g.transpose(read, &.{ 0, 2, 1, 3 });
@@ -441,7 +523,7 @@ const markov_cols = 8;
 /// stream: half dtypes, the fold read 8 columns at a time.
 pub fn markovRuns(g: *const Graph, rnn: Array, fold: Array, rank: c_int) bool {
     const dt = ops.dtype(fold);
-    if (!mlx.streamIsGpu(g.s) or !enabled() or (dt != .bfloat16 and dt != .float16) or ops.dtype(rnn) != dt) return false;
+    if (!serves(g.s, &.{ &markov_rnn_kernel, &markov_fold_kernel, &markov_pick_kernel }) or (dt != .bfloat16 and dt != .float16) or ops.dtype(rnn) != dt) return false;
     return @rem(ops.shape(fold)[1], markov_cols) == 0 and @rem(3 * rank, 8) == 0;
 }
 
@@ -523,6 +605,7 @@ pub fn splitRead(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: Array, 
     const hd: c_int = @intCast(cfg.head_dim);
     const group = @divTrunc(heads, kv_heads);
     if (s < split_from or s > split_rows or (dt != .bfloat16 and dt != .float16) or ops.dtype(k) != dt or ops.dtype(v) != dt) return null;
+    if (!serves(g.s, &.{ &relsplit_kernel, &relcomb_kernel })) return null;
     if (@rem(hd, 8) != 0 or @rem(heads, kv_heads) != 0 or 32 * group > sure_threads) return null;
     const in = try readInputs(g, L, cfg, q_rows, rel_states, sinks, offset);
     const window: c_int = if (L.global) 0 else @intCast(cfg.sliding_window);
@@ -721,7 +804,7 @@ const slot_groups = 8;
 /// Whether `slotsRead` serves batched slots of `dt` on `g`'s stream: a float dtype the caches share, head widths of
 /// whole 8-value chunks, the query heads a KV head in one threadgroup's memory.
 pub fn slotsRuns(g: *const Graph, cfg: *const Config, dt: Dtype, ks: []const Array, vs: []const Array) bool {
-    if (!mlx.streamIsGpu(g.s) or !enabled() or !floating(dt)) return false;
+    if (!serves(g.s, &.{ &relslots_kernel, &relcomb_kernel }) or !floating(dt)) return false;
     const group = cfg.num_attention_heads / cfg.num_key_value_heads;
     if (cfg.head_dim % 8 != 0 or cfg.num_attention_heads % cfg.num_key_value_heads != 0 or group > slot_groups) return false;
     for (ks, vs) |k, v| if (ops.dtype(k) != dt or ops.dtype(v) != dt) return false;
@@ -832,7 +915,7 @@ pub fn mid(g: *Graph, L: *const Layer, w: *const Body, attn: Array, out_gate: ?A
         const xs = try norm(g, cfg, try gate(g, gs, o[3], msg3, state, 3, 1), @splat(L.post_norm), 1, dt, L.router);
         x = xs[0];
         scores = xs[1];
-    } else scores = if (s > 1 and s <= small_rows) try routerRows(g, o[2], L.router) else try g.matmul(o[2], try g.transpose(L.router, &.{ 1, 0 }));
+    } else scores = if (s > 1 and s <= small_rows and serves(g.s, &.{&router_kernel})) try routerRows(g, o[2], L.router) else try g.matmul(o[2], try g.transpose(L.router, &.{ 1, 0 }));
     const picks = try topK(g, scores, L.router_bias, try g.fromSlice(f32, &.{cfg.route_scale}, &.{1}), top_k);
     var opened: ?Array = null;
     if (L.boundary) {
@@ -912,7 +995,8 @@ pub fn experts(g: *Graph, L: *const Layer, cfg: *const Config, m: *const Middle,
     const kt: c_int = @intCast(cfg.sconv_kernel);
     const n = s * top_k;
     // A few rows read both packed banks in place, their picks in (row, pick) order; one row either.
-    const few = s > 1 and s <= packed_rows and 32 * top_k <= sure_threads and packedFormat(&L.gate_up, hidden) != null and packedFormat(&L.down, inter) != null;
+    const in_place = serves(g.s, &.{ &ups_kernel, &downs_kernel });
+    const few = in_place and s > 1 and s <= packed_rows and 32 * top_k <= sure_threads and packedFormat(&L.gate_up, hidden) != null and packedFormat(&L.down, inter) != null;
     const pairs = try layers.pairs(g, cfg, m.x, m.idx);
     const sel = if (few) try g.reshape(m.idx, &.{n}) else pairs.sel;
     const caps = try g.fromSlice(f32, &.{ 1.0 / cfg.gate_softcap, cfg.gate_softcap, 1.0 / cfg.up_softcap, cfg.up_softcap }, &.{4});
@@ -925,7 +1009,7 @@ pub fn experts(g: *Graph, L: *const Layer, cfg: *const Config, m: *const Middle,
     const tail_out: [2]Out = .{ .{ .shape = &.{ 1, s, hidden }, .dtype = dt }, .{ .shape = &.{ 1, s, hidden }, .dtype = dt } };
     const sorted = pairs.inverse != null;
 
-    const act = if (if (s == 1 or few) packedFormat(&L.gate_up, hidden) else null) |fmt|
+    const act = if (if (in_place and (s == 1 or few)) packedFormat(&L.gate_up, hidden) else null) |fmt|
         try launchGrid(g, &ups_kernel, &.{ m.x, L.gate_up.w, L.gate_up.s, biasesOf(&L.gate_up), sel, gu_scale, caps }, 1, act_out, .{ 32, @divExact(inter, bank_rows), n }, .{ 32, bank_groups, 1 }, &.{
             .{ "T", .{ .dtype = dt } },                               .{ "K", .{ .int = hidden } }, .{ "I", .{ .int = inter } },
             .{ "GS", .{ .int = @intCast(L.gate_up.qp.group_size) } }, .{ "FMT", .{ .int = fmt } },  .{ "ROWS", .{ .int = bank_rows } },
@@ -939,7 +1023,7 @@ pub fn experts(g: *Graph, L: *const Layer, cfg: *const Config, m: *const Middle,
     };
 
     // The down kernel's threadgroup holds every pick of its rows.
-    const o = if (if ((s == 1 and 32 * top_k <= sure_threads) or few) packedFormat(&L.down, inter) else null) |fmt| blk: {
+    const o = if (if ((in_place and s == 1 and 32 * top_k <= sure_threads) or few) packedFormat(&L.down, inter) else null) |fmt| blk: {
         const packed_out = try launchGrid(g, &downs_kernel, &.{ act[0], L.down.w, L.down.s, biasesOf(&L.down), sel, dn_scale, m.weights, m.residual, st, L.mlp_conv, conv_scale }, 2, .{ if (few) unused else tail_out[0], tail_out[1] }, .{ 32, top_k, s * @divExact(hidden, bank_rows) }, .{ 32, top_k, 1 }, &.{
             .{ "T", .{ .dtype = dt } },         .{ "WT", .{ .dtype = ops.dtype(L.mlp_conv) } },        .{ "I", .{ .int = inter } },
             .{ "D", .{ .int = hidden } },       .{ "GS", .{ .int = @intCast(L.down.qp.group_size) } }, .{ "FMT", .{ .int = fmt } },
@@ -993,7 +1077,7 @@ pub fn visit(c: *block.Ctx, L: *const Layer, w: *const Body, h: Array, blocks: ?
     const total = @as(c_int, @intCast(c.offset())) + 1;
     const one = c.rows == 1 and !batch;
     const p = (try prep(g, L, cfg, &f.proj, f.dyn, st, if (one and L.global) layers.stepTau(cfg, total) else 1.0, if (one) keysSeen(L, cfg, total) else 0)) orelse return null;
-    const fuse = one and open == null and oFormat(&L.o, ops.dtype(h)) != null;
+    const fuse = one and open == null and serves(g.s, &.{&oproj_kernel}) and oFormat(&L.o, ops.dtype(h)) != null;
     const read = if (batch) try attendSlots(c, L, cfg, &p, f.proj[3]) else try attend(c, L, cfg, &p, f.proj[3], open, fuse);
     const m = try mid(g, L, w, read, if (fuse) p.gate else null, h, f.normed, blocks, st, f.messages);
     const t = try experts(g, L, cfg, &m, f.proj[4], f.proj[5], st, open);
@@ -1034,4 +1118,37 @@ test "inkling2 kernels: a threadgroup past the pipeline's limit is refused by na
     try std.testing.expectEqualSlices(c_int, &.{ 768, 576, 384, 288, 256, 192, 128, 96 }, seen[0..count]);
     stream_threads = 64;
     try std.testing.expect(streamGroup(64).? == 64 and narrow(64) and streamGroup(64).? == 32 and !narrow(64));
+}
+
+// Bar: the stream kernels launch and evaluate at the release's width. A fixture's 64-wide stream fits any group; at
+// 2304 the group reaches the size where a backend refuses the launch.
+test "inkling2 kernels: the stream kernels launch at the release's width" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !serves(mlx.gpuStream(), &.{ &pre_kernel, &norm_kernel })) return error.SkipZigTest;
+    mlx.installErrorHandler();
+    var g = Graph.init(std.testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    var cfg = std.mem.zeroes(Config);
+    cfg.hidden_size = 2304;
+    cfg.rms_norm_eps = 1e-6;
+    const h = try g.ones(&.{ 1, 2, 2304 }, .bfloat16);
+    const nw: [3]Array = @splat(try g.ones(&.{2304}, .bfloat16));
+    const o = try streams(&g, &cfg, h, null, .{}, nw, 3, null);
+    try ops.eval(o[0]);
+    const x = try norm(&g, &cfg, try g.ones(&.{ 3, 2, 2304 }, .float32), nw, 3, .bfloat16, null);
+    try ops.eval(x[0]);
+    try std.testing.expect(!mlx.errorPending());
+}
+
+// Bar: the contract's limits gate on CUDA (`limits.cuda`; its other gates have no CUDA rig yet). A CUDA-served
+// kernel's block is at most `sure_threads`, which fits every SM at the most registers a thread can hold, so no body's
+// register count refuses a launch; the 768 threads Metal takes do not fit at a third of that.
+test "inkling2 kernels: a CUDA block fits every SM at any register count" {
+    const limits = @import("../../sdk/testing/kernel_contract/root.zig").limits;
+    const a = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    for (limits.sms) |t| {
+        try std.testing.expectEqual(@as(usize, 0), try limits.cuda(.{ .name = "inkling2", .threads = sure_threads }, .{ .regs = t.regs_thread, .static = 4096 }, t, &out, a));
+        try std.testing.expect(try limits.cuda(.{ .name = "inkling2", .threads = 768 }, .{ .regs = 96, .static = 4096 }, t, &out, a) > 0);
+    }
 }

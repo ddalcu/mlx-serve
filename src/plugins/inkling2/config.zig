@@ -152,9 +152,19 @@ pub fn fusedOn() bool {
     return kernelsServe(@import("builtin").os.tag.isDarwin(), @import("../../env.zig").span(.MLX_SERVE_INKLING2_FUSED));
 }
 
+/// The kill switch alone. Which kernel runs on which backend is `kernels.serves`: a visit's kernels reach further than
+/// the caps `fusedOn` answers for, which wait on a verify and batched slots proven on that backend.
+pub fn switchOn() bool {
+    return wanted(@import("../../env.zig").span(.MLX_SERVE_INKLING2_FUSED));
+}
+
+fn wanted(raw: ?[]const u8) bool {
+    const r = raw orelse return true;
+    return !(r.len > 0 and r[0] == '0');
+}
+
 fn kernelsServe(metal: bool, raw: ?[]const u8) bool {
-    const r = raw orelse return metal;
-    return metal and !(r.len > 0 and r[0] == '0');
+    return metal and wanted(raw);
 }
 
 const gpa = std.heap.c_allocator;

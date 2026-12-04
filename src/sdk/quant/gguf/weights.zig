@@ -4,6 +4,7 @@
 const std = @import("std");
 const env = @import("../../../env.zig");
 const mlx = @import("../../../mlx/ffi.zig");
+const cuda = @import("cuda.zig");
 const gguf = @import("gguf.zig");
 const kernels = @import("kernels.zig");
 const affine = @import("affine.zig");
@@ -46,7 +47,11 @@ fn loadTensor(allocator: std.mem.Allocator, f: *const gguf.File, key: []const u8
     defer if (uncached) |r| allocator.free(r.buf);
     if (uncached) |r| t.data = r.data;
     if (t.ty.isQuantized()) {
-        if (mlx_layouts and arch.loadsMlx(mapped.name, t.ty) and try (if (t.ty == .mxfp4) loadMxfp4(allocator, t, mapped, out) else loadAffine(allocator, t, mapped, hp, out))) return;
+        // A type with its own kernel on THIS backend stays raw: the transcode exists because Metal's
+        // raw k-quant kernels were not worth it, and the affine form is BIGGER (20 bytes per 32
+        // weights against q4_k's 144 per 256, 11% more to stream on a bandwidth-bound decode).
+        const mlx_layout = arch.loadsMlx(mapped.name, t.ty) and !cuda.rawPreferred(t.ty);
+        if (mlx_layouts and mlx_layout and try (if (t.ty == .mxfp4) loadMxfp4(allocator, t, mapped, out) else loadAffine(allocator, t, mapped, hp, out))) return;
         try loadQuantized(allocator, t, mapped, hp, out, s);
     } else {
         try put(allocator, out, mapped.name, try loadFloat(allocator, t, mapped.transform, hp, s));
