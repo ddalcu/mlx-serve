@@ -21,6 +21,7 @@ const mtpLazyPredraftAllowedFor = @import("chain.zig").mtpLazyPredraftAllowedFor
 const mtpRetained = @import("round.zig").mtpRetained;
 const mtpStopPrefix = @import("round.zig").mtpStopPrefix;
 const probsAllPositions = @import("../../sampling/spec_sampling.zig").probsAllPositions;
+const guardedResidualRows = @import("../../sampling/spec_sampling.zig").guardedResidualRows;
 const seedKey = @import("../../sampling/lazy.zig").seedKey;
 const verifyArgmax = @import("../verify.zig").verifyArgmax;
 
@@ -234,10 +235,9 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
                 // the FULL sharpened q distribution under sharp drafts
                 // (exact Leviathan residual), the one-hot of the lazy
                 // draft id under greedy drafts (arange == id).
-                var diff = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(diff);
+                var residual: mlx.mlx_array = undefined;
                 if (q_probs) |qslots| {
-                    try mlx.check(mlx.mlx_subtract(&diff, per_pos_probs.?[a], qslots[a], s));
+                    residual = try guardedResidualRows(per_pos_probs.?[a], qslots[a], s);
                 } else {
                     var onehot_b = mlx.mlx_array_new();
                     defer _ = mlx.mlx_array_free(onehot_b);
@@ -245,13 +245,9 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
                     var onehot = mlx.mlx_array_new();
                     defer _ = mlx.mlx_array_free(onehot);
                     try mlx.check(mlx.mlx_astype(&onehot, onehot_b, .float32, s));
-                    try mlx.check(mlx.mlx_subtract(&diff, per_pos_probs.?[a], onehot, s));
+                    residual = try guardedResidualRows(per_pos_probs.?[a], onehot, s);
                 }
-                const zero = mlx.mlx_array_new_float(0.0);
-                defer _ = mlx.mlx_array_free(zero);
-                var residual = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(residual);
-                try mlx.check(mlx.mlx_maximum(&residual, diff, zero, s));
                 var log_res = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(log_res);
                 try mlx.check(mlx.mlx_log(&log_res, residual, s));

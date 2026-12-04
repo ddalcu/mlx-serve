@@ -491,6 +491,9 @@ pub const LoadCtx = extern struct {
     served_ask: ContextAsk = .auto,
     /// Where the load reports what it serves (`reportGrant`); null = the host reads none.
     grant: ?*ContextGrant = null,
+    /// The kind of `stream` (`StreamKind`): the host states it from the stream it hands this load, so a load never
+    /// guesses its device from the process. Read through `streamKind`.
+    stream_kind: StreamKind = .gpu,
 
     /// The decode phase's room: `stream_room_decode`, or `stream_room` from a host that sets none or predates it.
     pub fn decodeRoom(c: *const LoadCtx) u64 {
@@ -527,6 +530,24 @@ pub const LoadCtx = extern struct {
         if (c.size < @offsetOf(LoadCtx, "bank_fit_key") + @sizeOf(Str)) return null;
         const k = c.bank_fit_key.slice();
         return if (k.len == 0) null else k;
+    }
+    /// `stream_kind`, or null from a host that predates it: such a host does not say which device the load runs on.
+    pub fn streamKind(c: *const LoadCtx) ?StreamKind {
+        if (c.size < @offsetOf(LoadCtx, "stream_kind") + @sizeOf(StreamKind)) return null;
+        return c.stream_kind;
+    }
+};
+
+/// The device a load's stream runs on (`LoadCtx.stream_kind`). `gpu`: a GPU stream that runs Metal kernels
+/// (`streamIsGpu`); `cpu`: any other stream, where a plugin takes the paths that launch no Metal kernel.
+pub const StreamKind = enum(u8) {
+    gpu,
+    cpu,
+
+    /// The kind of a stream, from whether it runs Metal kernels (`streamIsGpu`): the one rule every host that fills
+    /// `LoadCtx.stream_kind` applies.
+    pub fn of(runs_metal: bool) StreamKind {
+        return if (runs_metal) .gpu else .cpu;
     }
 };
 
@@ -597,6 +618,24 @@ test "abi plugin: a Bill's flag word is one u32 at its offset, read past an olde
 
 test "abi plugin: a decode room is named by_name or billed; every other value is the host's rule" {
     try testing.expectEqual(@as(usize, 2), @typeInfo(DecodeRoom).@"enum".field_names.len);
+}
+
+test "abi plugin: LoadCtx's stream kind is one byte at the end, read past an older host's struct as absent" {
+    const dir: PackDir = undefined;
+    const parsed: Parsed = .{};
+    try testing.expectEqual(@as(usize, 1), @sizeOf(StreamKind));
+    try testing.expectEqual(StreamKind.gpu, StreamKind.of(true));
+    try testing.expectEqual(StreamKind.cpu, StreamKind.of(false));
+    var c: LoadCtx = .{ .model_dir = .{}, .dir = &dir, .parsed = &parsed, .stream_kind = .cpu };
+    try testing.expectEqual(@as(?StreamKind, .cpu), c.streamKind());
+    // Appended: every field before it keeps its offset, so an older plugin reads the same struct.
+    try testing.expect(@offsetOf(LoadCtx, "stream_kind") >= @offsetOf(LoadCtx, "grant") + @sizeOf(?*ContextGrant));
+    // A new plugin on an older host: its struct ends at the grant; the kind is not read.
+    c.size = @offsetOf(LoadCtx, "stream_kind");
+    try testing.expect(c.streamKind() == null);
+    // A host that sets nothing says GPU, the kind the engine serves on wherever it has one.
+    const d: LoadCtx = .{ .model_dir = .{}, .dir = &dir, .parsed = &parsed };
+    try testing.expectEqual(@as(?StreamKind, .gpu), d.streamKind());
 }
 
 test "abi plugin: LoadCtx's bank fit key reads null past an older host's struct and when empty" {
@@ -723,6 +762,11 @@ pub const Forward = extern struct {
     /// others'. 0 = the base model as loaded (`--lora` folded at load, or no adapter). Read it only when `size`
     /// reaches it.
     adapter_id: u64 = 0,
+    /// A native drafter's round (`NativeDrafter.step`, `verify`, `step_group`, `verify_group`): the host settles the
+    /// slot's caches after the round (`NativeDrafter`'s rows rule), so a verify may leave its rejected rows behind.
+    /// Read it only when `size` reaches it: a host whose `Forward` ends before it does not settle, and a model that
+    /// appends every verified row must not draft there.
+    settles_round: bool = false,
 };
 
 /// Directional ablation (Arditi et al. 2024): slot i's forward removes `strengths[i]` times the component along its
@@ -1031,6 +1075,12 @@ pub const HeadHooks = extern struct {
 };
 
 /// A drafter the model carries in its own forward (DSpark); stages and block are `SpecFacts`.
+/// The rows rule, on the engine's caches (`Forward.caches`), for each slot of a round: a round that starts at `p0` and
+/// commits `n` tokens (`step`, `step_group`: `out.round.n`; `finish`, `finish_group`: `1 + accepted`) reports
+/// `position == p0 + n`. Every cache layer that held `p0` rows when the round began must hold at least that many after
+/// it; the host then drops the rows past it (a verify's rejected drafts) and moves its position to it. A model may
+/// append every verified row or only the kept ones, never fewer. It rewinds only its own state (recurrent state,
+/// histories, the drafter's source row). A round that breaks the rule fails the request.
 pub const NativeDrafter = extern struct {
     size: u32 = @sizeOf(NativeDrafter),
     /// One greedy round on the model's own state: `f.tokens` is the committed token `t1` (not yet in the state, which
@@ -1061,6 +1111,12 @@ pub const NativeDrafter = extern struct {
     /// reads its own sampling params and seed from `fs[k]`), writing each lane's committed block into `outs[k].round`.
     /// Null = use `step` / `verify_group` + `finish_group`. Read only when `size` reaches it.
     step_group: ?*const fn (m: *anyopaque, fs: [*]const Forward, outs: [*]ForwardOut, n: u32) callconv(.c) Verdict = null,
+    /// The model drafts every round: the engine gives it no round policy. Each round runs the drafter's block (cut to
+    /// the token budget), with no plain ticks and no ladder (`Forward.round_ms` is empty). The load's timing request
+    /// times no rounds for it, so the model's ladder stays unmeasured. Its requests never
+    /// join a group round of several slots (`verify_group`, or `step_group` with `n` above 1): each runs its own round
+    /// every tick. False = the rounds the load's ladder prices. Read it only when `size` reaches it.
+    every_round: bool = false,
     /// The typical acceptance (`--mtp-typical`'s rule, LOSSY) a sampled round takes when the request, its model's settings
     /// and the launch set none: writes the pair (`delta`, `eps`) and answers true; false = the exact rule. A plugin answers
     /// true only under a lossy setting of its own. Null = exact. Read it only when `size` reaches it.

@@ -1060,8 +1060,9 @@ pub fn initWithOptions(
             .dspark_stochastic = dspark_stochastic,
             .dspark_typical = dspark_typical,
             // A streamed EXL3 bank verifies the whole block on a greedy request: its verify costs about a plain tick.
-            // A plugin's drafter runs the rounds its load's ladder prices; a load not timed yet decodes plainly.
-            .dspark_pol = if (!dspark_active) null else if (intree.dsv41(xfm)) |dm| dsparkPolicy(xfm.dspark_plain, if (!dspark_stochastic and dm.cfg.dsv41_exl3_bank) std.math.maxInt(u32) else 0) else if (plugin_driver.nativeDrafter(xfm) != null) .{
+            // A plugin's drafter runs the rounds its load's ladder prices; a load not timed yet decodes plainly. One that
+            // drafts every round (`NativeDrafter.every_round`) gets no policy: it runs the drafter's block each round.
+            .dspark_pol = if (!dspark_active) null else if (intree.dsv41(xfm)) |dm| dsparkPolicy(xfm.dspark_plain, if (!dspark_stochastic and dm.cfg.dsv41_exl3_bank) std.math.maxInt(u32) else 0) else if (plugin_driver.nativeDrafter(xfm) != null and !plugin_driver.nativeEveryRound(xfm)) .{
                 .rounds = if (xfm.plugin.?.ladder) |l| .{ .ladder = l, .acc = .{ .prior = if (dspark_stochastic) spec_rounds.Acceptance.SAMPLED else spec_rounds.Acceptance.GREEDY } } else null,
             } else null,
             .drafter = if (drafter_active) options.drafter else null,

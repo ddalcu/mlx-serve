@@ -189,6 +189,7 @@ Model facts the host keeps once at load. Defaults are the generic model's.
 | `muse` | |  |
 | `inkling` | |  |
 | `content_thinking` | |  |
+| `ctrl_tags` | |  |
 
 ### `EffortVocab` (enum(u8))
 
@@ -222,6 +223,7 @@ The dialect `tool_choice` enforcement commits an opener in; parsing stays dialec
 |---|---|---|
 | `unset` | |  |
 | `qwen_xml` | |  |
+| `ctrl_json` | |  |
 
 ### `NoThink` (extern struct)
 
@@ -535,6 +537,16 @@ Valid during `load` only: the model keeps none of its pointers.
 | `served_context` | `u64` | `0` | The context the host asks this load to serve, prompt + reply (`servedContext`); 0 with `.auto` = the largest the model serves. |
 | `served_ask` | `ContextAsk` | `.auto` |  |
 | `grant` | `?*ContextGrant` | `null` | Where the load reports what it serves (`reportGrant`); null = the host reads none. |
+| `stream_kind` | `StreamKind` | `.gpu` | The kind of `stream` (`StreamKind`): the host states it from the stream it hands this load, so a load never guesses its device from the process. Read through `streamKind`. |
+
+### `StreamKind` (enum(u8))
+
+The device a load's stream runs on (`LoadCtx.stream_kind`). `gpu`: a GPU stream that runs Metal kernels (`streamIsGpu`); `cpu`: any other stream, where a plugin takes the paths that launch no Metal kernel.
+
+| Member | Value | |
+|---|---|---|
+| `gpu` | |  |
+| `cpu` | |  |
 
 ### `ContextAsk` (enum(u8))
 
@@ -623,6 +635,7 @@ One forward. `tokens` holds `rows` tokens per slot, slot after slot; `slots`, `p
 | `top_p` | `f32` | `1.0` |  |
 | `min_p` | `f32` | `0.0` |  |
 | `adapter_id` | `u64` | `0` | The request's LoRA adapter (`--lora-module` alias, hashed at launch): a plugin that loaded the launch's adapters (`sdk/weights/lora.zig` `launchFor`) installs that adapter's refs for this forward and none of the others'. 0 = the base model as loaded (`--lora` folded at load, or no adapter). Read it only when `size` reaches it. |
+| `settles_round` | `bool` | `false` | A native drafter's round (`NativeDrafter.step`, `verify`, `step_group`, `verify_group`): the host settles the slot's caches after the round (`NativeDrafter`'s rows rule), so a verify may leave its rejected rows behind. Read it only when `size` reaches it: a host whose `Forward` ends before it does not settle, and a model that appends every verified row must not draft there. |
 
 ### `Ablation` (extern struct)
 
@@ -888,7 +901,7 @@ An MTP head's calls. `forward` takes the head's token rows (`ids` or `tokens`), 
 
 ### `NativeDrafter` (extern struct)
 
-A drafter the model carries in its own forward (DSpark); stages and block are `SpecFacts`.
+A drafter the model carries in its own forward (DSpark); stages and block are `SpecFacts`. The rows rule, on the engine's caches (`Forward.caches`), for each slot of a round: a round that starts at `p0` and commits `n` tokens (`step`, `step_group`: `out.round.n`; `finish`, `finish_group`: `1 + accepted`) reports `position == p0 + n`. Every cache layer that held `p0` rows when the round began must hold at least that many after it; the host then drops the rows past it (a verify's rejected drafts) and moves its position to it. A model may append every verified row or only the kept ones, never fewer. It rewinds only its own state (recurrent state, histories, the drafter's source row). A round that breaks the rule fails the request.
 
 | Field | Type | Default | |
 |---|---|---|---|
@@ -901,6 +914,7 @@ A drafter the model carries in its own forward (DSpark); stages and block are `S
 | `finish_group` | `?*const fn (m: *anyopaque, slots: [*]const u32, accepted: [*]const u32, outs: [*]ForwardOut, n: u32) callconv(.c) Verdict` | `null` | `finish` for the group `verify_group` left open: `accepted[k]` drafts kept of the request of slot `slots[k]`, in the order the verify took them; `outs[k].round.position` the model's position after its round. |
 | `group_width` | `?*const fn (m: *anyopaque) callconv(.c) u32` | `null` | The most slots whose rounds verify as one forward to the benefit of each on this GPU (where more slots decode, they decode plain in the batched group). Null = no limit past the plugin's own. |
 | `step_group` | `?*const fn (m: *anyopaque, fs: [*]const Forward, outs: [*]ForwardOut, n: u32) callconv(.c) Verdict` | `null` | One complete round (draft, verify, accept and commit) for `n` requests at once, greedy or sampled (each lane reads its own sampling params and seed from `fs[k]`), writing each lane's committed block into `outs[k].round`. Null = use `step` / `verify_group` + `finish_group`. Read only when `size` reaches it. |
+| `every_round` | `bool` | `false` | The model drafts every round: the engine gives it no round policy. Each round runs the drafter's block (cut to the token budget), with no plain ticks and no ladder (`Forward.round_ms` is empty). The load's timing request times no rounds for it, so the model's ladder stays unmeasured. Its requests never join a group round of several slots (`verify_group`, or `step_group` with `n` above 1): each runs its own round every tick. False = the rounds the load's ladder prices. Read it only when `size` reaches it. |
 | `default_typical` | `?*const fn (m: *anyopaque, delta: *f32, eps: *f32) callconv(.c) bool` | `null` | The typical acceptance (`--mtp-typical`'s rule, LOSSY) a sampled round takes when the request, its model's settings and the launch set none: writes the pair (`delta`, `eps`) and answers true; false = the exact rule. A plugin answers true only under a lossy setting of its own. Null = exact. Read it only when `size` reaches it. |
 
 ### `PassHooks` (extern struct)

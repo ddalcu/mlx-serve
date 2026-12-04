@@ -6,7 +6,7 @@ const testing = std.testing;
 
 const parseToolCalls = @import("parse.zig").parseToolCalls;
 const ParsedToolCall = @import("parse.zig").ParsedToolCall;
-const looseRepairToolCallJson = @import("json_repair.zig").looseRepairToolCallJson;
+const parseLooseJsonObject = @import("json_repair.zig").parseLooseJsonObject;
 const unwrapDoubleBraces = @import("json_repair.zig").unwrapDoubleBraces;
 const sanitizeToolName = @import("json_repair.zig").sanitizeToolName;
 const isJsonLiteral = @import("../../../sdk/util/json_text.zig").isJsonLiteral;
@@ -51,18 +51,14 @@ pub fn parseGemma4ToolCall(allocator: std.mem.Allocator, content: []const u8, in
     // than the custom <|"|> format. Recover that BEFORE the custom-format
     // converter, which would garble standard JSON. looseRepair returns null for
     // the bare-key `{key:<|"|>v<|"|>}` form, so the custom path still runs.
-    if (looseRepairToolCallJson(allocator, args_str)) |repaired| {
-        var keep = false;
-        defer if (!keep) allocator.free(repaired);
-        if (std.json.parseFromSlice(std.json.Value, allocator, repaired, .{})) |reparsed| {
-            defer reparsed.deinit();
-            if (reparsed.value == .object) {
-                const name_owned = allocator.dupe(u8, name) catch return null;
-                keep = true;
-                log.info("  [tool-parse] loose-repair recovered mangled Gemma 4 tool-call JSON\n", .{});
-                return .{ .name = name_owned, .arguments = repaired };
-            }
-        } else |_| {}
+    if (parseLooseJsonObject(allocator, args_str, "recovered mangled Gemma 4 tool-call JSON")) |reparsed| {
+        defer reparsed.deinit();
+        const arguments = std.json.Stringify.valueAlloc(allocator, reparsed.value, .{}) catch return null;
+        const name_owned = allocator.dupe(u8, name) catch {
+            allocator.free(arguments);
+            return null;
+        };
+        return .{ .name = name_owned, .arguments = arguments };
     }
 
     // Convert Gemma 4 custom format to JSON:

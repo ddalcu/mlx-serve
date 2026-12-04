@@ -913,8 +913,10 @@ pub fn acceptRead(self: *Generator, p: *PendingAccept, accepted_cap: u32) !Verdi
 
 /// A draft's acceptance: min(1, p/q) for one drawn from law q (0 where q gave it none), p for a point mass.
 pub fn acceptProb(p: f32, q: ?f32) f32 {
+    if (!std.math.isFinite(p) or p <= 0) return 0;
     const law = q orelse return @min(1.0, p);
-    return if (law > 0) @min(1.0, p / law) else 0;
+    if (!std.math.isFinite(law) or law <= 0) return 0;
+    return @min(1.0, p / law);
 }
 
 /// Whether a sampled request's rounds accept serially: its draws are keyed (`sampling.keyed`, its seed set), as
@@ -1470,6 +1472,15 @@ test "a drawn draft is accepted with min(1, p/q), a point mass with p" {
     try testing.expectApproxEqAbs(@as(f32, 0.5), acceptProb(0.2, 0.4), 1e-7);
     try testing.expectEqual(@as(f32, 1), acceptProb(0.4, 0.2));
     try testing.expectEqual(@as(f32, 0), acceptProb(0.4, 0));
+    // Non-finite or negative densities reject (0).
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    try testing.expectEqual(@as(f32, 0), acceptProb(nan, null));
+    try testing.expectEqual(@as(f32, 0), acceptProb(nan, 0.5));
+    try testing.expectEqual(@as(f32, 0), acceptProb(0.5, nan));
+    try testing.expectEqual(@as(f32, 0), acceptProb(inf, 0.5));
+    try testing.expectEqual(@as(f32, 0), acceptProb(0.5, inf));
+    try testing.expectEqual(@as(f32, 0), acceptProb(-0.1, null));
 }
 
 // Bar: a greedy slot keeps the drafts that are the trunk's picks, and the pick after them is its next token.
