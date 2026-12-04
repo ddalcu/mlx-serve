@@ -5,6 +5,7 @@ const registry = @import("../../../host/registry/registry.zig");
 const distributed = @import("../cluster/distributed.zig");
 const pack_identity = @import("../cache/pack_identity.zig");
 const LoadedModel = registry.LoadedModel;
+const ledger = @import("../admission/ledger.zig");
 
 /// Frees the entry's MLX objects (MTP head, drafters, vision tower, transformer, weights, prefix cache), in
 /// dependency order. Null fields are skipped.
@@ -76,7 +77,9 @@ pub fn unloadResident(self: *LoadedModel) void {
         self.media_plugin = null;
     }
     self.gen_busy = false;
+    const accounts = ledger.modelAccounts(self);
     freeMlx(self);
+    ledger.closeModel(self, accounts);
     if (self.drafter_path.len > 0) {
         self.allocator.free(self.drafter_path);
         self.drafter_path = "";

@@ -53,6 +53,8 @@ pub fn runNativeGroups(sch: *Scheduler, slots: []*Slot) !void {
 }
 
 fn runGroupTick(sch: *Scheduler, group: []*Slot) !void {
+    const step_scope = @import("../admission/ledger.zig").stepScopeOf(group);
+    defer step_scope.leave();
     var inner_err: ?anyerror = null;
     runGroupTickInner(sch, group) catch |e| {
         inner_err = e;

@@ -193,6 +193,9 @@ pub const LoadedModel = struct {
     config: ?*ModelConfig,
     weights: ?*Weights,
     transformer: ?*Transformer,
+    /// The MLX engine's memory accounts for this model (its ledger's model and step handles, as bits): its weights and
+    /// model-level caches, and its decode steps. 0 = none open.
+    ledger_accounts: [2]u64 = @splat(0),
     /// Per-model tokenizer (different vocabularies across models). Phase 05
     /// moves ownership here from main.zig so the tokenizer's lifetime
     /// matches the model's residency.

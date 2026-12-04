@@ -58,6 +58,8 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
     const sch = ctx.scheduler;
     const params = ctx.params;
     defer sch.inference_done.store(true, .release);
+    // Outside every other scope this thread allocates in the process account.
+    @import("../admission/ledger.zig").enterProcess();
     // Covers shutdown and startup-load failure.
     defer sleep_inhibit.release();
 

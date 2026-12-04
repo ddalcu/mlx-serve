@@ -1,0 +1,505 @@
+//! The ledger: the one owner of the memory accounts (`accounts.zig`) MLX's allocator records into
+//! (`recorder_mlx.zig`). It alone opens, closes, scopes and moves an account: every write of the table and the
+//! recorder takes its `Right`, which only this file makes, so a write anywhere else does not compile. It decides
+//! nothing; a policy reads its accounts.
+//!
+//! The accounts it keeps: a model's weights and model-level caches (`model`, opened at its load) and its decode steps
+//! (`step`); a slot's KV, state and checkpoints (`keep`) and its prompt's forwards (`work`), opened at its first
+//! prefill; a model's merged decode state (`group`). A forward runs in its account's scope; after it, the sweep moves
+//! every buffer behind the slot's arrays to its keep account (the adopt move). A closed account's survivors move to
+//! its heir, unscoped when it has none.
+//!
+//! Off unless the recorder is on (`mlx/accounts.zig`): every entry point returns at one branch. The inference thread
+//! is its only caller, except `closeSlot` of a slot that never prefilled (it holds no account).
+
+const std = @import("std");
+const builtin = @import("builtin");
+const mlx = @import("../../../mlx/ffi.zig");
+const ops = @import("../../../mlx/ops.zig");
+const log = @import("../../../sdk/util/log.zig");
+const mlx_accounts = @import("../../../mlx/accounts.zig");
+const accounts = @import("accounts.zig");
+const recorder_mlx = @import("recorder_mlx.zig");
+const Slot = @import("../slot.zig").Slot;
+const KVCache = @import("../kv/cache.zig").KVCache;
+const SSMCacheEntry = @import("../ssm/entry.zig").SSMCacheEntry;
+const SSMCheckpoint = @import("../ssm/checkpoint.zig").SSMCheckpoint;
+const LoadedModel = @import("../../../host/registry/registry.zig").LoadedModel;
+const testing = std.testing;
+
+pub const Handle = accounts.Handle;
+
+/// The right to write an account. Only `right` makes one, and only the ledger holds it.
+pub const Right = struct { key: *const Key };
+const Key = struct { k: u8 };
+const key: Key = .{ .k = 0 };
+
+fn right() Right {
+    return .{ .key = &key };
+}
+
+/// A test that writes the table or a fake recorder directly.
+pub const test_right: Right = if (builtin.is_test) .{ .key = &key } else @compileError("an account write outside a test is the ledger's alone");
+
+pub const Ledger = struct {
+    rec: accounts.Recorder,
+    /// Made at the first open.
+    table: ?accounts.Table = null,
+    /// A test ledger over the fake recorder records with the lever off too.
+    always: bool = false,
+
+    pub fn on(l: *const Ledger) bool {
+        return l.always or mlx_accounts.on();
+    }
+
+    fn index(l: *const Ledger, h: Handle) ?u32 {
+        if (l.table) |*t| return t.resolve(h);
+        return null;
+    }
+
+    /// A new account of `kind`; none while off or when every slot is open.
+    pub fn open(l: *Ledger, kind: accounts.Kind) Handle {
+        if (!l.on()) return .none;
+        if (l.table == null) l.table = accounts.Table.init();
+        return l.table.?.open(right(), kind) orelse .none;
+    }
+
+    /// Closes `h`: what it still holds moves to `heir` (unscoped when none). Returns the moved bytes.
+    pub fn close(l: *Ledger, h: Handle, heir: Handle) u64 {
+        if (!l.on()) return 0;
+        const i = l.index(h) orelse return 0;
+        const moved = l.rec.close(right(), i, l.index(heir) orelse accounts.unscoped);
+        _ = l.table.?.close(right(), h);
+        return moved;
+    }
+
+    /// The calling thread allocates in `h` until the scope leaves; nothing changes for a closed or absent account.
+    pub fn scope(l: *Ledger, h: Handle) Scope {
+        if (!l.on()) return .{};
+        const i = l.index(h) orelse return .{};
+        return .{ .l = l, .prev = l.rec.scopeSet(right(), i) };
+    }
+
+    /// The scope of a base account (`accounts.process`), which no handle names.
+    pub fn scopeBase(l: *Ledger, id: u32) Scope {
+        if (!l.on()) return .{};
+        return .{ .l = l, .prev = l.rec.scopeSet(right(), id) };
+    }
+
+    /// Moves the buffers behind `arrays` to `to` at the named event `m`. Returns their bytes.
+    pub fn move(l: *Ledger, m: accounts.Move, arrays: []const accounts.Recorder.Array, to: Handle) u64 {
+        _ = m;
+        if (!l.on() or arrays.len == 0) return 0;
+        const i = l.index(to) orelse return 0;
+        return l.rec.moveArrays(right(), arrays, i);
+    }
+
+    /// The bytes `h` holds.
+    pub fn held(l: *const Ledger, h: Handle) u64 {
+        if (!l.on()) return 0;
+        const i = l.index(h) orelse return 0;
+        return l.rec.stat(i).held();
+    }
+
+    /// A synchronize point for a forward's account: it must hold nothing once the slots it served were swept. A
+    /// leftover moves to unscoped, where it still counts, and is logged. Returns it.
+    pub fn syncPoint(l: *Ledger, h: Handle, what: []const u8) u64 {
+        if (!l.on()) return 0;
+        const i = l.index(h) orelse return 0;
+        const left = l.rec.stat(i).held();
+        if (left == 0) return 0;
+        _ = l.rec.close(right(), i, accounts.unscoped);
+        log.warn("[accounts] {s}: {d} KB left in a {s} account, moved to unscoped\n", .{ what, left >> 10, @tagName(l.table.?.kindOf(i)) });
+        return left;
+    }
+};
+
+pub const Scope = struct {
+    l: ?*Ledger = null,
+    prev: u32 = 0,
+
+    pub fn leave(s: Scope) void {
+        const l = s.l orelse return;
+        _ = l.rec.scopeSet(right(), s.prev);
+    }
+};
+
+/// The server's ledger, over MLX's recorder.
+pub const ledger_shared = @import("../../../sdk/util/shared.zig").Shared(Ledger, "admission_ledger", .{ .rec = recorder_mlx.recorder() });
+
+pub fn live() *Ledger {
+    return ledger_shared.get();
+}
+
+/// The inference thread allocates in the process account outside every other scope. Its start calls it once.
+pub fn enterProcess() void {
+    const l = live();
+    if (!l.on()) return;
+    _ = l.scopeBase(accounts.process);
+}
+
+// ── slots ──
+
+pub const SlotAccounts = struct { keep: Handle = .none, work: Handle = .none };
+
+/// A slot's keep and work accounts, opened at its first prefill; a held slot that prefills again keeps them.
+pub fn openSlot(slot: *Slot) void {
+    const l = live();
+    if (!l.on() or !slot.ledger.keep.isNone()) return;
+    slot.ledger = .{ .keep = l.open(.keep), .work = l.open(.work) };
+}
+
+/// The prompt's restore and forwards allocate in the slot's work account.
+pub fn workScope(slot: *const Slot) Scope {
+    const l = live();
+    if (!l.on()) return .{};
+    return l.scope(slot.ledger.work);
+}
+
+/// The end of a prompt, every exit: its slot's arrays are evaluated in the work scope, so a state its last forward
+/// left lazy frees the graph inputs it holds there; then the scope leaves, the sweep moves the arrays to the keep
+/// account, and the work account must hold nothing (a synchronize point). Nothing evaluates after a latched MLX error.
+pub fn endPrompt(slot: *Slot, s: Scope) void {
+    const l = live();
+    if (!l.on()) return;
+    const evaluated = !mlx.errorPending() and evalSlot(l, slot);
+    s.leave();
+    sweepInto(l, slot, slot.ledger.keep, .adopt);
+    if (evaluated) _ = l.syncPoint(slot.ledger.work, "prompt end");
+}
+
+/// After a forward of `slot`: every buffer behind its arrays moves to its keep account.
+pub fn sweep(slot: *Slot) void {
+    const l = live();
+    if (!l.on()) return;
+    sweepInto(l, slot, slot.ledger.keep, .adopt);
+}
+
+/// After a decode tick: `sweep` of every slot still running (a finished slot's arrays may be freed already).
+pub fn sweepAll(slots: []const *Slot) void {
+    const l = live();
+    if (!l.on()) return;
+    for (slots) |s| if (!s.finished) sweepInto(l, s, s.ledger.keep, .adopt);
+}
+
+/// A slot's end, after its arrays are freed: its accounts close. What the hot cache still holds of its buffers moves
+/// to unscoped, where it still counts.
+pub fn closeSlot(acc: SlotAccounts) void {
+    const l = live();
+    if (!l.on() or acc.keep.isNone()) return;
+    _ = l.close(acc.work, .none);
+    _ = l.close(acc.keep, .none);
+}
+
+// ── models ──
+
+fn handleOf(bits: u64) Handle {
+    return @bitCast(bits);
+}
+
+/// A model's load allocates in its model account, opened at its first load (`LoadedModel.ledger_accounts`: the model
+/// and step handles).
+pub fn loadScope(m: *LoadedModel) Scope {
+    const l = live();
+    if (!l.on()) return .{};
+    if (l.index(handleOf(m.ledger_accounts[0])) == null) {
+        m.ledger_accounts = .{ @bitCast(l.open(.model)), @bitCast(l.open(.step)) };
+    }
+    return l.scope(handleOf(m.ledger_accounts[0]));
+}
+
+/// A model's decode, verify, drafter and MTP steps allocate in its step account.
+pub fn stepScope(m: *const LoadedModel) Scope {
+    const l = live();
+    if (!l.on()) return .{};
+    return l.scope(handleOf(m.ledger_accounts[1]));
+}
+
+/// `stepScope` of a group's model (one model a group); nothing for no slots.
+pub fn stepScopeOf(slots: []const *Slot) Scope {
+    const l = live();
+    if (!l.on() or slots.len == 0) return .{};
+    return l.scope(handleOf(slots[0].model.ledger_accounts[1]));
+}
+
+pub const ModelAccounts = struct { model: Handle = .none, step: Handle = .none, group: Handle = .none };
+
+/// A model's accounts, read before its unload frees what names them.
+pub fn modelAccounts(m: *const LoadedModel) ModelAccounts {
+    if (!live().on()) return .{};
+    const group: Handle = if (m.transformer) |xfm| handleOf(xfm.ssm_group.account) else .none;
+    return .{ .model = handleOf(m.ledger_accounts[0]), .step = handleOf(m.ledger_accounts[1]), .group = group };
+}
+
+/// A model's unload, after its arrays are freed: its accounts close.
+pub fn closeModel(m: *LoadedModel, acc: ModelAccounts) void {
+    const l = live();
+    if (!l.on()) return;
+    _ = l.close(acc.group, .none);
+    _ = l.close(acc.step, .none);
+    _ = l.close(acc.model, .none);
+    m.ledger_accounts = @splat(0);
+}
+
+/// After a batched step of one model's `slots`: the merged state of its decode group moves to the model's group account (the
+/// merge move). A member that leaves gets its row back as an array of its own, which its next sweep adopts.
+pub fn adoptGroup(slots: []const *Slot) void {
+    const l = live();
+    if (!l.on() or slots.len == 0) return;
+    const xfm = slots[0].model.transformer orelse return;
+    const g = &xfm.ssm_group;
+    if (!g.live) return;
+    var h = handleOf(g.account);
+    if (l.index(h) == null) {
+        h = l.open(.group);
+        g.account = @bitCast(h);
+    }
+    var w: Walk = .{ .l = l, .to = h, .ev = .merge };
+    addState(&w, g.layers);
+    w.flush();
+}
+
+// ── the sweep ──
+
+/// The arrays a walk collects, moved in batches (or evaluated, for `evalSlot`).
+const Walk = struct {
+    l: *Ledger,
+    to: Handle,
+    ev: accounts.Move,
+    buf: [256]ops.Array = undefined,
+    n: usize = 0,
+    /// Evaluate the arrays instead of moving them; `failed` after an MLX failure.
+    eval: bool = false,
+    failed: bool = false,
+
+    fn add(w: *Walk, a: ops.Array) void {
+        if (a.ctx == null) return;
+        if (w.n == w.buf.len) w.flush();
+        w.buf[w.n] = a;
+        w.n += 1;
+    }
+
+    fn flush(w: *Walk) void {
+        if (w.n == 0) return;
+        if (w.eval) {
+            ops.evalMany(w.buf[0..w.n]) catch {
+                w.failed = true;
+            };
+        } else {
+            // An `mlx_array` is the recorder's opaque array (`recorder_mlx.zig` asserts the layout).
+            const arrays: []const accounts.Recorder.Array = @ptrCast(w.buf[0..w.n]);
+            _ = w.l.move(w.ev, arrays, w.to);
+        }
+        w.n = 0;
+    }
+};
+
+fn sweepInto(l: *Ledger, slot: *Slot, to: Handle, ev: accounts.Move) void {
+    var w: Walk = .{ .l = l, .to = to, .ev = ev };
+    collect(&w, slot);
+    w.flush();
+}
+
+/// Evaluates every array the sweep of `slot` reaches, in the calling thread's scope. False on an MLX failure.
+fn evalSlot(l: *Ledger, slot: *Slot) bool {
+    var w: Walk = .{ .l = l, .to = .none, .ev = .adopt, .eval = true };
+    collect(&w, slot);
+    w.flush();
+    return !w.failed;
+}
+
+/// A KV cache's rows; a RAM restore's shared rows stay the hot entry's until the first write copies them.
+fn addKv(w: *Walk, cache: *const KVCache, shared_too: bool) void {
+    for (cache.entries) |*e| {
+        if (!e.initialized or (e.shared_view and !shared_too)) continue;
+        inline for (.{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases }) |a| w.add(a);
+    }
+}
+
+fn addState(w: *Walk, ents: []const SSMCacheEntry) void {
+    for (ents) |*e| inline for (.{ e.conv_state, e.ssm_state, e.spec_state_seq, e.spec_conv_input, e.spec_state_in, e.aux_state, e.spec_ple_input, e.qsa_pooled, e.qsa_key_buf, e.qsa_pooled_buf, e.qsa_score_bank, e.qsa_score_buf }) |a| w.add(a);
+}
+
+fn addCheckpoints(w: *Walk, cps: []const SSMCheckpoint) void {
+    for (cps) |*cp| for (cp.layers) |*s| inline for (.{ s.conv_state, s.ssm_state, s.aux_state, s.qsa_pooled }) |a| w.add(a);
+}
+
+/// What the sweep walks: the slot's KV and recurrent state, and its Generator's checkpoints, MTP head history, DFlash
+/// context, the ring rows kept for its commit and its pending logits and token.
+fn collect(w: *Walk, slot: *Slot) void {
+    addKv(w, &slot.cache, false);
+    if (slot.ssm_entries) |ents| addState(w, ents);
+    if (slot.legacy_gen) |*g| {
+        addCheckpoints(w, g.ssm_checkpoints.items);
+        if (g.mtp_cache) |*mc| switch (mc.*) {
+            .qwen => |*c| addKv(w, c, true),
+            .plugin => |*r| {
+                addKv(w, &r.kv, true);
+                addState(w, r.ssm);
+            },
+            // A head whose history is its trunk's keeps none here.
+            else => {},
+        };
+        if (g.dflash_ctx) |*dc| {
+            addKv(w, &dc.cache, true);
+            w.add(dc.anchor);
+        }
+        if (g.ring_tail) |*t| for (t.entries) |*e| {
+            if (e.initialized) inline for (.{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases }) |a| w.add(a);
+        };
+        if (g.has_pending_logits) w.add(g.pending_logits);
+        if (g.has_pending_token) w.add(g.pending_token);
+    }
+}
+
+// ── tests ──
+
+fn fakeLedger(f: *accounts.Fake) Ledger {
+    return .{ .rec = f.recorder(), .always = true };
+}
+
+test "ledger: an account scopes its thread's allocations, and closing it moves its survivors to the heir" {
+    var f = accounts.Fake.init(testing.allocator);
+    defer f.deinit();
+    var l = fakeLedger(&f);
+    const keep = l.open(.keep);
+    const work = l.open(.work);
+    try testing.expect(!keep.isNone() and !work.isNone());
+    const s = l.scope(work);
+    const a = try f.alloc(100_000);
+    const b = try f.alloc(5_000);
+    s.leave();
+    try testing.expectEqual(accounts.unscoped, f.scope);
+    try testing.expectEqual(@as(?u32, work.index), f.ownerOf(a));
+    _ = l.move(.adopt, &.{accounts.fakeArray(a)}, keep);
+    try testing.expectEqual(@as(?u32, keep.index), f.ownerOf(a));
+    try testing.expectEqual(f.sized(5_000), l.held(work));
+    // The work account closes with the keep account as heir: its survivor moves there, and the handle stops resolving.
+    _ = l.close(work, keep);
+    try testing.expectEqual(@as(?u32, keep.index), f.ownerOf(b));
+    try testing.expectEqual(@as(u64, 0), l.held(work));
+    try testing.expectEqual(f.activeBytes(), l.held(keep));
+    // A scope of a closed account changes nothing.
+    const gone = l.scope(work);
+    defer gone.leave();
+    try testing.expectEqual(accounts.unscoped, f.scope);
+}
+
+test "ledger: a synchronize point moves a forward account's leftover to unscoped, where it still counts" {
+    var f = accounts.Fake.init(testing.allocator);
+    defer f.deinit();
+    var l = fakeLedger(&f);
+    const work = l.open(.work);
+    const s = l.scope(work);
+    const a = try f.alloc(3 * 16384);
+    s.leave();
+    try testing.expectEqual(@as(u64, 3 * 16384), l.syncPoint(work, "test"));
+    try testing.expectEqual(@as(?u32, accounts.unscoped), f.ownerOf(a));
+    try testing.expectEqual(@as(u64, 0), l.held(work));
+    try testing.expectEqual(@as(u64, 0), l.syncPoint(work, "test"));
+}
+
+test "ledger: with the accounts lever off, the server's ledger opens, scopes and moves nothing" {
+    if (mlx_accounts.on()) return error.SkipZigTest;
+    var f = accounts.Fake.init(testing.allocator);
+    defer f.deinit();
+    var l: Ledger = .{ .rec = f.recorder() };
+    const h = l.open(.keep);
+    try testing.expect(h.isNone());
+    try testing.expect(l.table == null);
+    const s = l.scope(.{ .index = 2, .gen = 1 });
+    defer s.leave();
+    try testing.expectEqual(accounts.unscoped, f.scope);
+    try testing.expect(s.l == null);
+    try testing.expectEqual(@as(u64, 0), l.move(.adopt, &.{accounts.fakeArray(1)}, .{ .index = 2, .gen = 1 }));
+    std.debug.print("ledger: lever off: nothing opened, scoped or moved\n", .{});
+}
+
+test "ledger: with the accounts lever on, a model scope and a work scope put MLX's buffers in their accounts, and the adopt move takes them to the keep account" {
+    if (comptime !mlx_accounts.available) return error.SkipZigTest;
+    if (!mlx_accounts.on()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const l = live();
+    var g = ops.Graph.init(testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    const n = 5 << 14;
+
+    const model = l.open(.model);
+    const keep = l.open(.keep);
+    const work = l.open(.work);
+    defer {
+        _ = l.close(work, .none);
+        _ = l.close(keep, .none);
+        _ = l.close(model, .none);
+    }
+    const ms = l.scope(model);
+    const w0 = g.zeros(&.{n}, .uint8);
+    const e0 = if (w0) |v| ops.eval(v) else |e| e;
+    ms.leave();
+    const weights = try w0;
+    try e0;
+    const ws = l.scope(work);
+    const k0 = g.zeros(&.{n}, .uint8);
+    const e1 = if (k0) |v| ops.eval(v) else |e| e;
+    ws.leave();
+    const kv = try k0;
+    try e1;
+    std.debug.print("ledger: lever on: model {d} B, work {d} B before the sweep\n", .{ l.held(model), l.held(work) });
+    try testing.expectEqual(@as(?u32, model.index), recorder_mlx.ownerOf(weights));
+    try testing.expectEqual(@as(?u32, work.index), recorder_mlx.ownerOf(kv));
+    try testing.expect(l.held(model) >= mlx_accounts.sizedBytes(n));
+    try testing.expect(l.move(.adopt, &.{recorder_mlx.arr(kv)}, keep) >= mlx_accounts.sizedBytes(n));
+    try testing.expectEqual(@as(?u32, keep.index), recorder_mlx.ownerOf(kv));
+    try testing.expectEqual(@as(?u32, model.index), recorder_mlx.ownerOf(weights));
+}
+
+fn testEntry(keys: ops.Array, shared: bool) @import("../../../sdk/kv/cache.zig").KVCacheEntry {
+    return .{
+        .keys = keys,
+        .values = .{},
+        .keys_scales = .{},
+        .keys_biases = .{},
+        .values_scales = .{},
+        .values_biases = .{},
+        .key_view = .{},
+        .value_view = .{},
+        .key_scales_view = .{},
+        .key_biases_view = .{},
+        .value_scales_view = .{},
+        .value_biases_view = .{},
+        .offset = 1,
+        .initialized = true,
+        .shared_view = shared,
+    };
+}
+
+test "ledger: with the accounts lever on, the sweep moves a KV cache's rows to the keep account and leaves a RAM share's to its entry" {
+    if (comptime !mlx_accounts.available) return error.SkipZigTest;
+    if (!mlx_accounts.on()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const l = live();
+    var g = ops.Graph.init(testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    const keep = l.open(.keep);
+    const work = l.open(.work);
+    defer {
+        _ = l.close(work, .none);
+        _ = l.close(keep, .none);
+    }
+    const ws = l.scope(work);
+    const r0 = g.zeros(&.{4 << 14}, .uint8);
+    const r1 = g.zeros(&.{2 << 14}, .uint8);
+    const ev = if (r0) |a| (if (r1) |b| ops.evalMany(&.{ a, b }) else |e| e) else |e| e;
+    ws.leave();
+    const own = try r0;
+    const shared = try r1;
+    try ev;
+    var entries = [_]@import("../../../sdk/kv/cache.zig").KVCacheEntry{ testEntry(own, false), testEntry(shared, true) };
+    var cache: KVCache = undefined;
+    cache.entries = &entries;
+    var w: Walk = .{ .l = l, .to = keep, .ev = .adopt };
+    addKv(&w, &cache, false);
+    w.flush();
+    try testing.expectEqual(@as(?u32, keep.index), recorder_mlx.ownerOf(own));
+    try testing.expectEqual(@as(?u32, work.index), recorder_mlx.ownerOf(shared));
+}

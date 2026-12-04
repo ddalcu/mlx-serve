@@ -57,6 +57,7 @@ pub const cells = .{
     @import("mlx/ffi.zig").fault_chunk,
     @import("mlx/ffi.zig").fault_step,
     @import("mlx/accounts.zig").on_shared,
+    @import("engines/mlx/admission/ledger.zig").ledger_shared,
 };
 
 /// References each cell's exported address function, and the kernel loader's exported `resolve` a plugin binds to too:

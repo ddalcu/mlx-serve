@@ -1,6 +1,7 @@
 //! Prefill of one slot.
 
 const std = @import("std");
+const ledger = @import("admission/ledger.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const transformer_mod = @import("transformer.zig");
 const generate_mod = @import("generate.zig");
@@ -330,6 +331,11 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         @import("finish.zig").releasePluginSlot(slot);
         publishHotCacheResidency(sch);
     };
+    // The restore and the prompt's forwards allocate in the slot's work account; on every exit its arrays move to its
+    // keep account, and the work account must then hold nothing.
+    ledger.openSlot(slot);
+    const work_scope = ledger.workScope(slot);
+    defer ledger.endPrompt(slot, work_scope);
     if (module_binding) |binding| {
         hot_matched = @intCast(try restoreModulePrompt(sch, slot, binding));
         prefill_tokens = slot.full_prompt[hot_matched..];

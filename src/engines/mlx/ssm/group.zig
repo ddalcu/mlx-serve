@@ -66,6 +66,9 @@ pub const PersistentSsmGroup = struct {
     layers: []SSMCacheEntry = &.{},
     kinds: []SsmMergeKind = &.{},
     live: bool = false,
+    /// The merged layers' account in the ledger (`admission/ledger.zig` `adoptGroup`), as its handle's bits; it
+    /// outlives a clear and closes with the model.
+    account: u64 = 0,
 
     pub fn matches(self: *const PersistentSsmGroup, ctxs: []const *ForwardCtx) bool {
         if (!self.live or self.n != ctxs.len) return false;

@@ -84,6 +84,7 @@ test {
     _ = @import("engines/mlx/admission/engine_hooks.zig");
     _ = @import("engines/mlx/admission/accounts.zig");
     _ = @import("engines/mlx/admission/recorder_mlx.zig");
+    _ = @import("engines/mlx/admission/ledger.zig");
     _ = @import("mlx/accounts_test.zig");
     _ = @import("sdk/kv/media_span.zig");
     _ = @import("sdk/quant/mxfp8.zig");

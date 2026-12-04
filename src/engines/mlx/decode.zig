@@ -60,6 +60,9 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
     // and O(active), never per token. Finished slots are excluded, so the last
     // slot's completion drives this to 0 (live == total at rest).
     defer sch.inflight_generated_tokens.store(sumInflightGeneratedTokens(active), .monotonic);
+    // Each step runs in its model's step account (the ticks below); after the tick each running slot's arrays move
+    // to its keep account.
+    defer @import("admission/ledger.zig").sweepAll(active);
 
     // Contention discipline for the spec cost model's kv term: it learns
     // from realized round times, and contention only ever ADDS time. Rather
@@ -254,6 +257,8 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
 }
 
 pub fn runSingleDecodeTick(sch: *Scheduler, slot: *Slot) !void {
+    const step_scope = @import("admission/ledger.zig").stepScope(slot.model);
+    defer step_scope.leave();
     var inner_err: ?anyerror = null;
     runSingleDecodeTickInner(sch, slot) catch |e| switch (e) {
         // A reasoning-protocol dead end is this request's failure; the tick

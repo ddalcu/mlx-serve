@@ -31,6 +31,9 @@ Memory bills + admission:
 - **Every GPU-memory decision is ONE call to the admission port** (`admission/port.zig`: a `Site`, its kind and mode in `spec`,
   main's order in `policy_main.zig`; live reads through its one `Reader`; evict, budget and unload primitives take a `Grant`
   only the port makes): a decider outside it does not compile. A new decider adds a site. Guard: `port_test.zig`.
+- **Every memory account is the ledger's** (`admission/ledger.zig`, on with `MLX_SERVE_ACCOUNTS=1`): it alone opens,
+  closes, scopes and moves one, each write taking its `Right`; a forward runs in its account's scope and the sweep adopts
+  the slot's arrays after it. A write outside it does not compile.
 - **KV is billed per CACHING LAYER at the arch's OWN K/V widths** (`kvBytesPerToken` ← `attnCacheLayerCount`; only `.attention` blocks of a `layer_block_types` hybrid; sliding rings in `slotFixedKvBytes`); STORED and SCORED widths are two parameters (`prefillScoreHeadDim`).
 - **The prefill working set includes the arch's OWN streams** (`prefillStreamBytesPerToken`: GDN q/k/v across cadence layers, MoE `top_k` replication) plus a RUNTIME floor (`PREFILL_RUNTIME_FLOOR_BYTES`); a lazily copied side-channel state must be NAMED in the cadence eval (`evalCadencePoint`, #366).
 - **The guard bills what the ARCH reads** (`prefillAttnKeys`, `prefillFfnWidth`, dsv4 own term); a bill follows its buffer (QSA ring once per slot, `qsaRingBytes`); qwen4 MTP head KV billed at its effective width (`--mtp-head-kv-quant` opt-in).

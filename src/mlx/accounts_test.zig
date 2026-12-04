@@ -81,7 +81,7 @@ test "mlx accounts: random allocations, ops, frees, moves and closes keep every 
 
     const lo: u32 = 100;
     const hi: u32 = 132;
-    for (lo..hi) |id| _ = accounts.close(@intCast(id), accounts.unscoped);
+    for (lo..hi) |id| _ = accounts.raw.close(@intCast(id), accounts.unscoped);
     const misses0 = accounts.misses();
 
     const Live = struct { a: A, owner: u32 };
@@ -102,19 +102,19 @@ test "mlx accounts: random allocations, ops, frees, moves and closes keep every 
         const s = lo + r.uintLessThan(u32, hi - lo);
         if (action < 35 or live.items.len < 4) {
             if (live.items.len >= 64) continue;
-            const prev = accounts.enter(s);
+            const prev = accounts.raw.enter(s);
             const a = uninit(sizes[r.uintLessThan(usize, sizes.len)]);
-            accounts.leave(prev);
+            accounts.raw.leave(prev);
             try live.append(testing.allocator, .{ .a = try a, .owner = s });
             counts[0] += 1;
         } else if (action < 55) {
             if (live.items.len >= 64) continue;
             const x = live.items[r.uintLessThan(usize, live.items.len)].a;
             var y = mlx.mlx_array_new();
-            const prev = accounts.enter(s);
+            const prev = accounts.raw.enter(s);
             const rc = mlx.mlx_add(&y, x, x, if (r.boolean()) gpu else cpu);
             const ev = if (rc == 0) mlx.mlx_array_eval(y) else rc;
-            accounts.leave(prev);
+            accounts.raw.leave(prev);
             if (rc != 0 or ev != 0) {
                 _ = mlx.mlx_array_free(y);
                 return error.MlxError;
@@ -133,12 +133,12 @@ test "mlx accounts: random allocations, ops, frees, moves and closes keep every 
                 idx[j] = r.uintLessThan(usize, live.items.len);
                 picked[j] = live.items[idx[j]].a;
             }
-            _ = try accounts.moveArrays(picked[0..k], s);
+            _ = try accounts.raw.moveArrays(picked[0..k], s);
             for (idx[0..k]) |i| live.items[i].owner = s;
             counts[3] += 1;
         } else {
             const heir = if (s + 1 < hi) s + 1 else lo;
-            _ = accounts.close(s, heir);
+            _ = accounts.raw.close(s, heir);
             for (live.items) |*l| {
                 if (l.owner == s) l.owner = heir;
             }
@@ -170,15 +170,15 @@ test "mlx accounts: a reused larger pool buffer puts its extra length in slack" 
     defer pool.restore();
     try testing.expectEqual(@as(u64, 2 * page), accounts.sizedBytes(page + 1));
     const id: u32 = 140;
-    _ = accounts.close(id, accounts.unscoped);
+    _ = accounts.raw.close(id, accounts.unscoped);
     try mlx.check(mlx.mlx_clear_cache());
 
     // Fresh buffers: sized is the request under the backend's rule, no slack. Below the heap cut, between it and a
     // page, and above a page.
     for ([_]usize{ 100, 1000, 3 * page + 100 }) |bytes| {
-        const prev = accounts.enter(id);
+        const prev = accounts.raw.enter(id);
         const a = try uninit(bytes);
-        accounts.leave(prev);
+        accounts.raw.leave(prev);
         const st = accounts.stat(id);
         std.debug.print("mlx accounts: fresh {d} B: sized {d} slack {d}\n", .{ bytes, st.sized, st.slack });
         try testing.expectEqual(accounts.sizedBytes(bytes), st.sized);
@@ -188,9 +188,9 @@ test "mlx accounts: a reused larger pool buffer puts its extra length in slack" 
         try testing.expectEqual(@as(u64, 0), accounts.stat(id).held());
     }
     // The 4-page buffer is pooled now. A 2-page-and-a-byte request (3 pages) takes it back: one page of slack.
-    const prev = accounts.enter(id);
+    const prev = accounts.raw.enter(id);
     const b = try uninit(2 * page + 1);
-    accounts.leave(prev);
+    accounts.raw.leave(prev);
     defer _ = mlx.mlx_array_free(b);
     const st = accounts.stat(id);
     std.debug.print("mlx accounts: reused for {d} B: sized {d} slack {d}\n", .{ 2 * page + 1, st.sized, st.slack });
@@ -215,15 +215,15 @@ test "mlx accounts: an svd on the cpu stream allocates its workspace in the call
     try mlx.check(mlx.mlx_array_eval(a));
 
     const id: u32 = 141;
-    _ = accounts.close(id, accounts.unscoped);
+    _ = accounts.raw.close(id, accounts.unscoped);
     // An empty pool: every buffer below is fresh, so the slot holds no slack and its peak is exact.
     try mlx.check(mlx.mlx_clear_cache());
     var res = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(res);
-    const prev = accounts.enter(id);
+    const prev = accounts.raw.enter(id);
     const rc = mlx_linalg_svd(&res, a, true, cpu);
     const ev = if (rc == 0) mlx.mlx_eval(res) else rc;
-    accounts.leave(prev);
+    accounts.raw.leave(prev);
     try mlx.check(rc);
     try mlx.check(ev);
     try mlx.check(mlx.mlx_synchronize(cpu));
@@ -250,18 +250,18 @@ test "mlx accounts: a free on another thread subtracts from the buffer's account
     if (!accounts.on()) return error.SkipZigTest;
     const id: u32 = 142;
     const other: u32 = 143;
-    _ = accounts.close(id, accounts.unscoped);
-    _ = accounts.close(other, accounts.unscoped);
-    const prev = accounts.enter(id);
+    _ = accounts.raw.close(id, accounts.unscoped);
+    _ = accounts.raw.close(other, accounts.unscoped);
+    const prev = accounts.raw.enter(id);
     const a = try uninit(5 * page);
-    accounts.leave(prev);
+    accounts.raw.leave(prev);
     try testing.expectEqual(@as(u64, 1), accounts.stat(id).buffers);
     try testing.expect(accounts.stat(id).held() >= 5 * page);
 
     const T = struct {
         fn run(x: A, in: u32, seen: *u32) void {
-            const p = accounts.enter(in);
-            defer accounts.leave(p);
+            const p = accounts.raw.enter(in);
+            defer accounts.raw.leave(p);
             seen.* = accounts.current();
             _ = mlx.mlx_array_free(x);
         }
@@ -282,21 +282,21 @@ test "mlx accounts: a move skips a no-copy alias that MLX's allocator did not ma
     if (!accounts.on()) return error.SkipZigTest;
     const id: u32 = 144;
     const to: u32 = 145;
-    _ = accounts.close(id, accounts.unscoped);
-    _ = accounts.close(to, accounts.unscoped);
-    const prev = accounts.enter(id);
+    _ = accounts.raw.close(id, accounts.unscoped);
+    _ = accounts.raw.close(to, accounts.unscoped);
+    const prev = accounts.raw.enter(id);
     const base = try uninit(4 * page);
-    accounts.leave(prev);
+    accounts.raw.leave(prev);
     defer _ = mlx.mlx_array_free(base);
     var alias = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(alias);
     try testing.expectEqual(@as(c_int, 0), dsv41_alloc_alias(&alias, base, 0, &[_]c_int{4 * page}, 1, .uint8));
 
     try testing.expectEqual(@as(?u32, null), accounts.owner(alias));
-    try testing.expectEqual(@as(u64, 0), try accounts.moveArrays(&.{alias}, to));
+    try testing.expectEqual(@as(u64, 0), try accounts.raw.moveArrays(&.{alias}, to));
     try testing.expectEqual(@as(u64, 0), accounts.stat(to).buffers);
     const held = accounts.stat(id).held();
-    try testing.expectEqual(held, try accounts.moveArrays(&.{ alias, base, base }, to));
+    try testing.expectEqual(held, try accounts.raw.moveArrays(&.{ alias, base, base }, to));
     try testing.expectEqual(@as(?u32, to), accounts.owner(base));
     try testing.expectEqual(@as(u64, 0), accounts.stat(id).held());
     try testing.expectEqual(@as(u64, 1), accounts.stat(to).buffers);
@@ -307,7 +307,7 @@ test "mlx accounts: a move skips a no-copy alias that MLX's allocator did not ma
     defer _ = mlx.mlx_array_free(lazy);
     try mlx.check(mlx.mlx_add(&lazy, base, base, gpu));
     try testing.expectEqual(@as(?u32, null), accounts.owner(lazy));
-    try testing.expectEqual(@as(u64, 0), try accounts.moveArrays(&.{lazy}, id));
+    try testing.expectEqual(@as(u64, 0), try accounts.raw.moveArrays(&.{lazy}, id));
     try expectBalanced();
 }
 
@@ -316,11 +316,11 @@ test "mlx accounts: with the accounts lever on, an allocation counts in the acco
     if (!env.on(.MLX_SERVE_ACCOUNTS)) return error.SkipZigTest;
     try testing.expect(accounts.on());
     const id: u32 = 150;
-    _ = accounts.close(id, accounts.unscoped);
-    const prev = accounts.enter(id);
+    _ = accounts.raw.close(id, accounts.unscoped);
+    const prev = accounts.raw.enter(id);
     try testing.expectEqual(id, accounts.current());
     const a = uninit(5 * page);
-    accounts.leave(prev);
+    accounts.raw.leave(prev);
     const x = try a;
     const st = accounts.stat(id);
     std.debug.print("mlx accounts: lever on: {d} B in account {d}: sized {d}, slack {d}, buffers {d}\n", .{ 5 * page, id, st.sized, st.slack, st.buffers });
@@ -339,10 +339,10 @@ test "mlx accounts: with the accounts lever off, the allocator records nothing" 
     try testing.expect(!accounts.on());
     try testing.expectEqual(@as(c_int, 0), accounts.mlx_account_enabled());
     const id: u32 = 151;
-    const prev = accounts.enter(id);
+    const prev = accounts.raw.enter(id);
     try testing.expectEqual(accounts.unscoped, accounts.current());
     const a = uninit(5 * page);
-    accounts.leave(prev);
+    accounts.raw.leave(prev);
     const x = try a;
     defer _ = mlx.mlx_array_free(x);
     const t = accounts.totals();

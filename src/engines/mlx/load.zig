@@ -86,6 +86,9 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     const TyInfo = @typeInfo(Ty);
     const Inner = if (TyInfo == .pointer) TyInfo.pointer.child else Ty;
     params.entry.load_progress.start(io_util.nowMsMonotonic(sch.io));
+    // The load allocates in the model's account: its weights and what it builds.
+    const load_scope = @import("admission/ledger.zig").loadScope(params.entry);
+    defer load_scope.leave();
     // A model an outside engine plugin names is its, over every built-in.
     if (@import("../../host/plugins/loader.zig").engineFor(std.fs.path.basename(params.model_dir))) |p| return engines_load.loadOutside(sch, params, p);
     const ane_declined = if (@hasField(Inner, "ane_declined")) params.ane_declined else false;

@@ -136,6 +136,8 @@ pub const Slot = struct {
     memory_promised: u64 = 0,
     /// The request's owner record in the admission port (`port.open`), from its first admission pass to its cleanup.
     admission: admission_port.Owner = .none,
+    /// The slot's memory accounts (`admission/ledger.zig`), from its first prefill to its end.
+    ledger: @import("admission/ledger.zig").SlotAccounts = .{},
     /// This tick decodes plain (batched) although the slot's MTP head is armed: the
     /// batched forward captures its hidden so the next solo tick can resume speculating.
     mtp_plain_tick: bool = false,
@@ -456,6 +458,7 @@ pub const Slot = struct {
         for (self.prompt_logprobs_buf.items) |*lp| self.allocator.free(lp.top_logprobs);
         self.prompt_logprobs_buf.deinit(self.allocator);
         self.out_buf.deinit(self.allocator);
+        @import("admission/ledger.zig").closeSlot(self.ledger);
         self.allocator.destroy(self);
     }
 

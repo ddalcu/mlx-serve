@@ -2,12 +2,11 @@
 //! `mlx/csrc/mlx_account_shim.h`). The allocator tags every buffer it hands out with the calling thread's account
 //! and counts it there until it is freed, on any thread. Each buffer has two figures: `sized`, the bytes a fresh
 //! allocation of the request takes, and `slack`, the extra length of a reused pool buffer. The sum of sized + slack
-//! over all accounts is MLX's active memory. The recorder only counts; the owner of the accounts decides.
+//! over all accounts is MLX's active memory. The recorder only counts and reads here; its writes (scopes, moves,
+//! closes) belong to the engine's ledger (`engines/mlx/admission/ledger.zig`), which declares them for itself.
 //!
 //! Off unless `MLX_SERVE_ACCOUNTS` is set (`applyLever`, at process start). Off, the allocator's hooks return at one
-//! branch and `enter`/`leave`/`moveArrays`/`close` return at one branch here, so nothing is recorded.
-//!
-//! A scope: `const prev = accounts.enter(id); defer accounts.leave(prev);`.
+//! branch, so nothing is recorded.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -64,49 +63,21 @@ pub const Stat = extern struct {
 
 pub extern "c" fn mlx_account_enable() c_int;
 pub extern "c" fn mlx_account_enabled() c_int;
-pub extern "c" fn mlx_account_scope_set(id: u32) u32;
+extern "c" fn mlx_account_scope_set(id: u32) u32;
 pub extern "c" fn mlx_account_scope_get() u32;
-pub extern "c" fn mlx_account_move_arrays(arrs: [*]const ffi.mlx_array, n: usize, to: u32, moved: ?*u64) c_int;
-pub extern "c" fn mlx_account_close(id: u32, heir: u32) u64;
+extern "c" fn mlx_account_move_arrays(arrs: [*]const ffi.mlx_array, n: usize, to: u32, moved: ?*u64) c_int;
+extern "c" fn mlx_account_close(id: u32, heir: u32) u64;
 pub extern "c" fn mlx_account_snapshot(out: [*]Stat, n: usize) usize;
-pub extern "c" fn mlx_account_reset_peak(id: u32) void;
+extern "c" fn mlx_account_reset_peak(id: u32) void;
 pub extern "c" fn mlx_account_owner(a: ffi.mlx_array, out: *u32) c_int;
 pub extern "c" fn mlx_account_totals(accounts: ?*u64, active: ?*u64) void;
 pub extern "c" fn mlx_account_sized_bytes(bytes: u64) u64;
 pub extern "c" fn mlx_account_stat_of(id: u32) Stat;
 pub extern "c" fn mlx_account_misses() u64;
 
-/// Sets the calling thread's account to `id` and returns the previous one, for `leave`.
-pub fn enter(id: u32) u32 {
-    if (!on()) return unscoped;
-    std.debug.assert(id < max);
-    return mlx_account_scope_set(id);
-}
-
-/// Restores the account `enter` returned.
-pub fn leave(prev: u32) void {
-    if (!on()) return;
-    _ = mlx_account_scope_set(prev);
-}
-
 /// The calling thread's account.
 pub fn current() u32 {
     return mlx_account_scope_get();
-}
-
-/// Moves the buffers behind evaluated arrays to account `to` (each array's data buffer only; arrays not evaluated and
-/// buffers MLX's allocator did not make are skipped). Returns the sized + slack that changed account.
-pub fn moveArrays(arrs: []const ffi.mlx_array, to: u32) error{AccountMove}!u64 {
-    if (!on()) return 0;
-    var moved: u64 = 0;
-    if (mlx_account_move_arrays(arrs.ptr, arrs.len, to, &moved) != 0) return error.AccountMove;
-    return moved;
-}
-
-/// Moves every buffer of `id` to `heir` and empties `id`'s slot. Returns the moved sized + slack.
-pub fn close(id: u32, heir: u32) u64 {
-    if (!on()) return 0;
-    return mlx_account_close(id, heir);
 }
 
 /// The account the buffer behind an evaluated array is tagged with; null when it has none.
@@ -122,10 +93,6 @@ pub fn snapshot(out: []Stat) void {
 
 pub fn stat(id: u32) Stat {
     return mlx_account_stat_of(id);
-}
-
-pub fn resetPeak(id: u32) void {
-    mlx_account_reset_peak(id);
 }
 
 /// The sum over all accounts and MLX's active memory, read together. With the recorder on they are equal unless an
@@ -147,3 +114,37 @@ pub fn sizedBytes(bytes: u64) u64 {
 pub fn misses() u64 {
     return mlx_account_misses();
 }
+
+/// The recorder's writes, for the tests of the patch itself; the engine writes through its ledger alone.
+pub const raw = if (builtin.is_test) struct {
+    /// Sets the calling thread's account to `id` and returns the previous one, for `leave`.
+    pub fn enter(id: u32) u32 {
+        if (!on()) return unscoped;
+        std.debug.assert(id < max);
+        return mlx_account_scope_set(id);
+    }
+
+    /// Restores the account `enter` returned.
+    pub fn leave(prev: u32) void {
+        if (!on()) return;
+        _ = mlx_account_scope_set(prev);
+    }
+
+    /// Moves the buffers behind evaluated arrays to account `to`. Returns the sized + slack that changed account.
+    pub fn moveArrays(arrs: []const ffi.mlx_array, to: u32) error{AccountMove}!u64 {
+        if (!on()) return 0;
+        var moved: u64 = 0;
+        if (mlx_account_move_arrays(arrs.ptr, arrs.len, to, &moved) != 0) return error.AccountMove;
+        return moved;
+    }
+
+    /// Moves every buffer of `id` to `heir` and empties `id`'s slot. Returns the moved sized + slack.
+    pub fn close(id: u32, heir: u32) u64 {
+        if (!on()) return 0;
+        return mlx_account_close(id, heir);
+    }
+
+    pub fn resetPeak(id: u32) void {
+        mlx_account_reset_peak(id);
+    }
+} else @compileError("the recorder's writes outside its tests go through engines/mlx/admission/ledger.zig");
