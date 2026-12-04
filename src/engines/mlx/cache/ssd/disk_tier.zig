@@ -54,6 +54,7 @@ const kv_quant = @import("../kv_quant.zig");
 const transformer_mod = @import("../../transformer.zig");
 const model = @import("../../../../sdk/config/model.zig");
 const io_util = @import("../../../../sdk/util/io_util.zig");
+const large_page = @import("../../../../sdk/util/large_page_allocator.zig");
 const disk_writer = @import("writer.zig");
 pub const module_record = @import("module_record.zig");
 const log = @import("../../../../sdk/util/log.zig");
@@ -443,6 +444,7 @@ fn rawBytes(a: mlx.mlx_array) ?[*]const u8 {
 
 pub const DiskTier = struct {
     allocator: std.mem.Allocator,
+    blob_allocator: std.mem.Allocator,
     io: std.Io,
     /// Absolute root for this model's entries (`<base>/<fingerprint>`). Owned.
     root: []u8,
@@ -590,6 +592,7 @@ pub const DiskTier = struct {
         try std.Io.Dir.cwd().createDirPath(io, root);
         var self: DiskTier = .{
             .allocator = allocator,
+            .blob_allocator = large_page.scoped(allocator),
             .io = io,
             .root = root,
             .max_bytes = max_bytes,
@@ -721,7 +724,7 @@ pub const DiskTier = struct {
         if (m.cursor >= m.manifest.part_bytes.len + 2) return .done;
         self.pending_module = blk: {
             const bytes = try self.encodeModuleFile(e, tensors, s);
-            errdefer self.allocator.free(bytes);
+            errdefer self.blob_allocator.free(bytes);
             const path = try self.moduleFilePath(e, false);
             break :blk .{ .id = id, .path = path, .bytes = bytes, .meta = false };
         };
@@ -731,17 +734,17 @@ pub const DiskTier = struct {
     fn encodeModuleFile(self: *DiskTier, e: *IndexEntry, tensors: []NamedTensor, s: mlx.mlx_stream) ![]u8 {
         const m = &e.module.?;
         if (m.cursor == 0) {
-            const raw = try self.allocator.alloc(u8, @intCast(m.manifest.token_bytes));
+            const raw = try self.blob_allocator.alloc(u8, @intCast(m.manifest.token_bytes));
             for (e.tokens, 0..) |id, i| std.mem.writeInt(u32, raw[i * 4 ..][0..4], id, .little);
             return raw;
         }
-        if (m.cursor == 1) return self.allocator.dupe(u8, m.header);
+        if (m.cursor == 1) return self.blob_allocator.dupe(u8, m.header);
         const part: u32 = @intCast(m.cursor - 2);
         try self.validateModuleTensors(m.manifest.tensors, part, tensors);
         self.module_materialization_bytes = self.modulePartStagingBytes(e.id);
         defer self.module_materialization_bytes = 0;
         const bytes = try self.serializeSafetensors(tensors, no_meta, s);
-        errdefer self.allocator.free(bytes);
+        errdefer self.blob_allocator.free(bytes);
         if (bytes.len != m.manifest.part_bytes[part]) return error.BadModulePart;
         return bytes;
     }
@@ -808,9 +811,9 @@ pub const DiskTier = struct {
             if (pending.id != id or !pending.meta) return .busy;
             return self.trySubmitModuleFile(e);
         }
-        const bytes = try self.allocator.dupe(u8, m.meta);
+        const bytes = try self.blob_allocator.dupe(u8, m.meta);
         const path = self.moduleFilePath(e, true) catch |err| {
-            self.allocator.free(bytes);
+            self.blob_allocator.free(bytes);
             return err;
         };
         self.pending_module = .{ .id = id, .path = path, .bytes = bytes, .meta = true };
@@ -862,7 +865,7 @@ pub const DiskTier = struct {
         if (self.pending_module) |pending| {
             if (pending.id == e.id) {
                 self.allocator.free(pending.path);
-                self.allocator.free(pending.bytes);
+                self.blob_allocator.free(pending.bytes);
                 self.pending_module = null;
             }
         }
@@ -1084,7 +1087,7 @@ pub const DiskTier = struct {
     pub fn enableBackgroundWriter(self: *DiskTier) void {
         if (self.writer != null) return;
         const w = self.allocator.create(disk_writer.Writer) catch return;
-        w.* = disk_writer.Writer.init(self.allocator, self.io);
+        w.* = disk_writer.Writer.initWithBlobAllocator(self.allocator, self.blob_allocator, self.io);
         w.start() catch {
             self.allocator.destroy(w);
             if (self.module_context != null) {
@@ -2998,8 +3001,8 @@ pub const DiskTier = struct {
         try hw.appendSlice(self.allocator, "}");
 
         const total = 8 + header.items.len + data_len;
-        const out = try self.allocator.alloc(u8, total);
-        errdefer self.allocator.free(out);
+        const out = try self.blob_allocator.alloc(u8, total);
+        errdefer self.blob_allocator.free(out);
         std.mem.writeInt(u64, out[0..8], @intCast(header.items.len), .little);
         @memcpy(out[8 .. 8 + header.items.len], header.items);
         var cursor: usize = 8 + header.items.len;
@@ -3757,7 +3760,7 @@ pub const DiskTier = struct {
         if (self.writer) |w| {
             // The index rides the same FIFO queue as the chunks, so it is the last file to land.
             errdefer self.allocator.free(final_path);
-            const bytes = try self.allocator.dupe(u8, buf.items);
+            const bytes = try self.blob_allocator.dupe(u8, buf.items);
             w.submit(final_path, bytes);
             return;
         }

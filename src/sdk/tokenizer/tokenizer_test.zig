@@ -1628,3 +1628,27 @@ test "gpt2PreTokenize: \\p{L} and \\p{M} cover every script, not just the common
     try expectPreTokens(a, "\u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947}\u{964}", &.{ "\u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947}", "\u{964}" });
     try expectPreTokens(a, "\u{645}\u{631}\u{62d}\u{628}\u{627}\u{61f}", &.{ "\u{645}\u{631}\u{62d}\u{628}\u{627}", "\u{61f}" });
 }
+
+test "parseTokenizerContent packs strings into string_slab and frees the JSON DOM" {
+    // Bar: every vocab/merge/added-token slice lives inside `string_slab` and stays valid after input JSON is freed.
+    const a = testing.allocator;
+    const raw =
+        \\{"model":{"type":"BPE","vocab":{"a":0,"b":1,"ab":2},"merges":[["a","b"]]},
+        \\"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
+        \\"added_tokens":[{"id":3,"content":"<|end|>","special":true}]}
+    ;
+    const owned = try a.dupe(u8, raw);
+    var tok = try parseTokenizerContent(std.Io.Threaded.global_single_threaded.io(), a, owned);
+    a.free(owned);
+    defer tok.deinit();
+
+    const slab = tok.string_slab orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, "a".len + "b".len + "ab".len + "a".len + "b".len + "<|end|>".len), slab.len);
+
+    const ids = try tok.encode(a, "ab<|end|>");
+    defer a.free(ids);
+    try testing.expectEqualSlices(u32, &[_]u32{ 2, 3 }, ids);
+    const decoded = try tok.decode(a, ids, false);
+    defer a.free(decoded);
+    try testing.expectEqualStrings("ab<|end|>", decoded);
+}

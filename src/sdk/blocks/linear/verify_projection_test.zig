@@ -29,7 +29,7 @@ const qsaArraysAllEqual = @import("../../testing/parity.zig").qsaArraysAllEqual;
 fn joinedDeclines(arch: []const u8, widths: []const c_int, total: c_int, k: c_int, n: c_int, gs: c_int) bool {
     // Joined rows cannot reproduce a slot's solo NAX reduction.
     for (widths) |width| if (qmvNax(width, k, n, 8)) return true;
-    if (total == 12 and n >= 2560 and gs == 64) return false;
+    if (total == 12 and n >= 2048 and gs == 64) return false;
     return !qmvRows(dualDieArch(arch), total, k, n, gs, 8);
 }
 
@@ -67,7 +67,7 @@ test "verify shared projection preserves solo qmv values across request widths, 
     if (mlx.noGpuBackend() or !verifySharedHardware()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x5A4E);
-    for ([_]u32{ 64, 128 }) |gs| for ([_][2]c_int{ .{ 2560, 640 }, .{ 640, 2560 } }) |shape| {
+    for ([_]u32{ 64, 128 }) |gs| for ([_][2]c_int{ .{ 2560, 640 }, .{ 640, 2560 }, .{ 2048, 512 }, .{ 512, 2048 } }) |shape| {
         const k = shape[0];
         const n = shape[1];
         const weight = try attn256RandBf16(prng.random(), &.{ n, k }, s);
@@ -130,7 +130,7 @@ test "verify GDN projections preserve solo qmv values across request widths" {
     if (mlx.noGpuBackend() or !verifySharedHardware()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x5A4E);
-    for ([_][2]c_int{ .{ 2560, 10240 }, .{ 2560, 6144 }, .{ 2560, 48 }, .{ 6144, 2560 } }) |shape| {
+    for ([_][2]c_int{ .{ 2560, 10240 }, .{ 2560, 6144 }, .{ 2560, 48 }, .{ 6144, 2560 }, .{ 2048, 8192 }, .{ 2048, 4096 }, .{ 2048, 32 }, .{ 4096, 2048 } }) |shape| {
         const k = shape[0];
         const n = shape[1];
         const weight = try attn256RandBf16(prng.random(), &.{ n, k }, s);
@@ -192,7 +192,7 @@ test "verify attention projections preserve solo qmv values across request width
     if (mlx.noGpuBackend() or !verifySharedHardware()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x5A4E);
-    for ([_][2]c_int{ .{ 2560, 12288 }, .{ 2560, 512 }, .{ 6144, 2560 } }) |shape| {
+    for ([_][2]c_int{ .{ 2560, 12288 }, .{ 2560, 512 }, .{ 6144, 2560 }, .{ 2048, 8192 }, .{ 2048, 512 }, .{ 4096, 2048 } }) |shape| {
         const k = shape[0];
         const n = shape[1];
         const weight = try attn256RandBf16(prng.random(), &.{ n, k }, s);
@@ -336,7 +336,7 @@ test "the wide dense verify tile preserves the stock QMV reduction" {
     if (mlx.noGpuBackend() or !verifySharedHardware()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x719E);
-    for ([_][2]c_int{ .{ 2560, 10240 }, .{ 2560, 6144 }, .{ 6144, 2560 }, .{ 640, 2560 } }) |shape| {
+    for ([_][2]c_int{ .{ 2560, 10240 }, .{ 2560, 6144 }, .{ 6144, 2560 }, .{ 640, 2560 }, .{ 2048, 8192 }, .{ 2048, 4096 }, .{ 4096, 2048 }, .{ 512, 2048 } }) |shape| {
         const k = shape[0];
         const n = shape[1];
         const weights = try attn256RandBf16(prng.random(), &.{ n, k }, s);

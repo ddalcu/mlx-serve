@@ -40,6 +40,7 @@ const areas = .{
     @import("../../../plugins/deepseek_v41/contract.zig"),
     @import("../../../plugins/idol/contract.zig"),
     @import("../../../plugins/inkling2/contract.zig"),
+    @import("../../../plugins/acestep/contract.zig"),
 };
 
 pub const Set = @import("set.zig").Set;
@@ -51,8 +52,8 @@ pub fn build(a: std.mem.Allocator) !Set {
     return set;
 }
 
-/// Gate 5 on `k`: its Metal launch at every shape of its spec (served and edges) on every Apple family, problems
-/// written to `out`; returns how many (0 for a kernel with no Metal launch).
+/// Gate 5 on `k`: its Metal launch at every shape of its spec (served and edges) on every Apple family, and each
+/// shape's geometry against the launch, problems written to `out`; returns how many (0 for a kernel with no Metal launch).
 pub fn gate5(a: std.mem.Allocator, k: gates.Kernel, out: *std.ArrayList(u8)) !usize {
     const launch = k.vt.launch orelse return 0;
     const geometry = k.vt.geometry orelse return 0;
@@ -65,7 +66,7 @@ pub fn gate5(a: std.mem.Allocator, k: gates.Kernel, out: *std.ArrayList(u8)) !us
     defer scratch.deinit(a);
     for (list) |shape| if (geometry(k.ctx, shape)) |g| {
         scratch.clearRetainingCapacity();
-        const here = try limits.metalAll(&.{l.record(k.spec.name, shape, g.threads())}, &scratch, a);
+        const here = try limits.metalAll(&.{l.record(k.spec.name, shape, g.threads())}, &scratch, a) + try l.described(k.spec.name, g, &scratch, a);
         if (here == 0) continue;
         if (shapes == 0) try out.print(a, "{s}  (first at {d}x{d}x{d})\n", .{ scratch.items, shape.rows, shape.n, shape.k });
         shapes += 1;
@@ -109,6 +110,50 @@ test "kernel contract gate 5: every registered launch fits every chip, every lim
     try std.testing.expectEqual(@as(usize, 0), bad);
 }
 
+/// A dispatch of `outs` outputs of rank `rank` and `args` template args.
+fn wide(comptime outs: usize, comptime args: usize, comptime rank: usize) fn (spec.Shape) metal.Geometry {
+    return struct {
+        fn f(_: spec.Shape) metal.Geometry {
+            var g = metal.Geometry{ .grid = .{ 1, 1, 1 }, .tg = .{ 1, 1, 1 } };
+            const dims: [rank]c_int = @splat(1);
+            for (0..outs) |_| g.out(&dims, .float32);
+            for (0..args) |_| g.int("N", 1);
+            return g;
+        }
+    }.f;
+}
+
+test "kernel contract gate 5: a geometry past Metal's 31 buffers or unlike its launch is named, never written past" {
+    const a = std.testing.allocator;
+    const Row = @import("controls.zig").Row;
+    const names: [32][*:0]const u8 = @splat("y");
+    const one = struct {
+        fn f(_: spec.Shape) usize {
+            return 1;
+        }
+    }.f;
+    const cases = [_]struct { name: []const u8, outs: usize, dispatch: *const fn (spec.Shape) metal.Geometry, bad: bool }{
+        .{ .name = "29 outputs and 2 inputs", .outs = 29, .dispatch = wide(29, 0, 1), .bad = false },
+        .{ .name = "30 outputs and 2 inputs", .outs = 30, .dispatch = wide(30, 0, 1), .bad = true },
+        .{ .name = "a 32nd output", .outs = 32, .dispatch = wide(32, 0, 1), .bad = true },
+        .{ .name = "a 21st template arg", .outs = 1, .dispatch = wide(1, 21, 1), .bad = true },
+        .{ .name = "a 5-D output", .outs = 1, .dispatch = wide(1, 0, 5), .bad = true },
+        .{ .name = "2 outputs where the launch registers 1", .outs = 1, .dispatch = wide(2, 0, 1), .bad = true },
+    };
+    inline for (cases) |c| {
+        const l = metal.Launch{ .name = "wide", .inputs = &.{ "x", "w" }, .outputs = names[0..c.outs], .source = "", .tg_bytes = 0, .m1 = 1024, .m2 = 1024 };
+        var set = Set.init(a);
+        defer set.deinit();
+        const s = spec.Spec{ .name = c.name, .accum = .f32, .depth = one, .out = .f32, .tiles = .{ .{}, .{}, .{} }, .served = &.{.{ .rows = 1, .n = 1, .k = 1 }} };
+        try set.add(Row, Row.init(a, &l, .sum, c.dispatch), s, null);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(a);
+        const n = try gate5(a, set.kernels.items[0], &out);
+        try std.testing.expectEqual(c.bad, n > 0);
+        if (c.bad) try std.testing.expect(std.mem.indexOf(u8, out.items, c.name) != null);
+    }
+}
+
 test "sharded: kernel contract gates 1-4: every registered kernel passes, every planted control goes red" {
     if (!builtin.os.tag.isDarwin() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -129,6 +174,7 @@ test {
     // Each area's own tests (its drift guards) run only when a test references its file.
     inline for (areas) |area| _ = area;
     _ = @import("spec.zig");
+    _ = @import("metal.zig");
     _ = @import("limits.zig");
     _ = @import("offline.zig");
     _ = @import("host.zig");

@@ -5,6 +5,7 @@ const std = @import("std");
 const qwen4_mod = @import("qwen4_exp.zig");
 const ple_gpu = @import("ple_gpu.zig");
 const mlx = @import("../../mlx/ffi.zig");
+const ops = @import("../../mlx/ops.zig");
 const exl3 = @import("../../sdk/quant/exl3/format.zig");
 const model_mod = @import("../../sdk/config/model.zig");
 const log = @import("../../sdk/util/log.zig");
@@ -31,6 +32,9 @@ const Qwen4Trace = @import("mtp.zig").Qwen4Trace;
 const ssmFreeQsaState = @import("qsa/history.zig").ssmFreeQsaState;
 const qsaArraysAllEqual = @import("../../sdk/testing/parity.zig").qsaArraysAllEqual;
 const PleWeights = @import("weights.zig").PleWeights;
+const applyClosure = @import("../../engines/mlx/compiled.zig").applyClosure;
+const closureIn = @import("../../engines/mlx/compiled.zig").closureIn;
+const closureOut = @import("../../engines/mlx/compiled.zig").closureOut;
 
 pub var verify_fault_after_ple_row: ?usize = null;
 
@@ -471,18 +475,27 @@ pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_i
     var value4 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(value4);
     try mlx.check(mlx.mlx_reshape(&value4, value, &v_shape, 4, self.s));
-    var gv4 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(gv4);
-    try mlx.check(mlx.mlx_multiply(&gv4, g_sig, value4, self.s)); // [B,S,hc,hidden]
     const flat_shape = [_]c_int{ batch, seq_len, hc * hidden };
+    // Prefill widths: compiled kernels norm the gated value and run the conv tail, so the gated value `gv`
+    // is never stored; decode and verify keep the op chain.
+    const fused = seq_len >= PLE_TAIL_FUSED_ROWS and self.compiled_ple_gvn != null and self.compiled_ple_tail != null;
     var gv = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(gv);
-    try mlx.check(mlx.mlx_reshape(&gv, gv4, &flat_shape, 3, self.s));
-    const gvn4 = try self.hcGroupNorm(gv, pw.norm_conv, batch, seq_len);
-    defer _ = mlx.mlx_array_free(gvn4);
     var gvn = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(gvn);
-    try mlx.check(mlx.mlx_reshape(&gvn, gvn4, &flat_shape, 3, self.s));
+    if (fused) {
+        const gvn4 = (try applyClosure(self.compiled_ple_gvn, &.{ value4, g_sig, pw.norm_conv, self.rms_eps_arr })) orelse return error.PleClosure;
+        defer _ = mlx.mlx_array_free(gvn4);
+        try mlx.check(mlx.mlx_reshape(&gvn, gvn4, &flat_shape, 3, self.s));
+    } else {
+        var gv4 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gv4);
+        try mlx.check(mlx.mlx_multiply(&gv4, g_sig, value4, self.s)); // [B,S,hc,hidden]
+        try mlx.check(mlx.mlx_reshape(&gv, gv4, &flat_shape, 3, self.s));
+        const gvn4 = try self.hcGroupNorm(gv, pw.norm_conv, batch, seq_len);
+        defer _ = mlx.mlx_array_free(gvn4);
+        try mlx.check(mlx.mlx_reshape(&gvn, gvn4, &flat_shape, 3, self.s));
+    }
 
     // Dilated depthwise causal conv over [state | gvn].
     const dilation: c_int = @intCast(cfg.ngram_size);
@@ -501,11 +514,17 @@ pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_i
     var cat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(cat);
     try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 1, self.s));
-    var conv = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(conv);
-    try mlx.check(mlx.mlx_conv1d(&conv, cat, pw.conv_w, 1, 0, dilation, hc * hidden, self.s));
-    const conv_act = try self.silu(conv);
-    defer _ = mlx.mlx_array_free(conv_act);
+    const out = if (fused) (try applyClosure(self.compiled_ple_tail, &.{ cat, pw.conv_w, value4, g_sig })) orelse return error.PleClosure else blk: {
+        var conv = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(conv);
+        try mlx.check(mlx.mlx_conv1d(&conv, cat, pw.conv_w, 1, 0, dilation, hc * hidden, self.s));
+        const conv_act = try self.silu(conv);
+        defer _ = mlx.mlx_array_free(conv_act);
+        var sum = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_add(&sum, gv, conv_act, self.s));
+        break :blk sum;
+    };
+    errdefer _ = mlx.mlx_array_free(out);
     // New state = the last state_len rows of the concat (materialized —
     // a view outliving `cat` pins the whole buffer).
     {
@@ -525,13 +544,210 @@ pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_i
         entry.spec_ple_input = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_array_set(&entry.spec_ple_input, cat));
     }
-    var out = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_add(&out, gv, conv_act, self.s));
     if (Trunk.qwen4_trace) |tr| Qwen4Trace.set(&tr.ple_out, out);
     return out;
 }
 
+/// Rows from which a PLE forward takes the compiled kernels; fewer (decode, verify) keep the op chain.
+pub const PLE_TAIL_FUSED_ROWS: c_int = 17;
+
+fn closureStream(payload: ?*anyopaque) mlx.mlx_stream {
+    return @as(*const mlx.mlx_stream, @ptrCast(@alignCast(payload.?))).*;
+}
+
+/// The conv input `rms_norm(g·v)·w` over each stream's `hidden`, from the value `[B,S,1,H]` and gate `[B,S,hc,1]`:
+/// the mean square is the gate's square times the value's, so only `[B,S]` is reduced and the gated value is
+/// never stored. f32 inside, one rounding. Payload: the `mlx_stream`.
+pub fn pleGvnCallback(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+    const s = closureStream(payload);
+    var in: [4]mlx.mlx_array = undefined;
+    for (&in, 0..) |*a, i| a.* = closureIn(input, i) orelse return -1;
+    defer for (in) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const out = pleGvn(s, in[0], in[1], in[2], in[3]) catch return -1;
+    return closureOut(res, out);
+}
+
+fn pleGvn(s: mlx.mlx_stream, value4: mlx.mlx_array, gate: mlx.mlx_array, w: mlx.mlx_array, eps: mlx.mlx_array) !mlx.mlx_array {
+    var g = ops.Graph.init(std.heap.c_allocator, s);
+    defer g.deinit();
+    const v = try g.astype(value4, .float32);
+    const ms = try g.mean(try g.mul(v, v), -1, true);
+    const gt = try g.astype(gate, .float32);
+    const r = try g.rsqrt(try g.add(try g.mul(try g.mul(gt, gt), ms), eps));
+    const y = try g.mul(try g.mul(try g.mul(gt, v), r), try g.astype(w, .float32));
+    return g.escape(try g.astype(y, mlx.mlx_array_dtype(value4)));
+}
+
+/// `g·v + silu(conv1d(cat, w))` for the depthwise causal conv, in `[B,S,hc,H]`: the K taps as shifted views of
+/// `cat`, summed in f32 as conv1d's accumulator, `g·v` rounded as the op chain rounds it. The dilation is `cat`'s
+/// state rows over K-1. Payload: the `mlx_stream`.
+pub fn pleTailCallback(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+    const s = closureStream(payload);
+    var in: [4]mlx.mlx_array = undefined;
+    for (&in, 0..) |*a, i| a.* = closureIn(input, i) orelse return -1;
+    defer for (in) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const out = pleTail(s, in[0], in[1], in[2], in[3]) catch return -1;
+    return closureOut(res, out);
+}
+
+fn pleTail(s: mlx.mlx_stream, cat: mlx.mlx_array, w: mlx.mlx_array, value4: mlx.mlx_array, gate: mlx.mlx_array) !mlx.mlx_array {
+    const b = mlx.mlx_array_shape(gate)[0];
+    const n = mlx.mlx_array_shape(gate)[1];
+    const hc = mlx.mlx_array_shape(gate)[2];
+    const h = mlx.mlx_array_shape(value4)[3];
+    const rows = mlx.mlx_array_shape(cat)[1];
+    const taps = mlx.mlx_array_shape(w)[1];
+    const dilation = @divExact(rows - n, taps - 1);
+    var g = ops.Graph.init(std.heap.c_allocator, s);
+    defer g.deinit();
+    const cat4 = try g.reshape(cat, &.{ b, rows, hc, h });
+    var acc: ?mlx.mlx_array = null;
+    for (0..@intCast(taps)) |ku| {
+        const k: c_int = @intCast(ku);
+        const view = try g.slice(cat4, &.{ 0, k * dilation, 0, 0 }, &.{ b, k * dilation + n, hc, h });
+        const tap = try g.reshape(try g.slice(w, &.{ 0, k, 0 }, &.{ hc * h, k + 1, 1 }), &.{ hc, h });
+        const prod = try g.mul(try g.astype(view, .float32), try g.astype(tap, .float32));
+        acc = if (acc) |a| try g.add(a, prod) else prod;
+    }
+    const conv = try g.astype(acc.?, mlx.mlx_array_dtype(cat));
+    const act = try g.mul(conv, try g.sigmoid(conv));
+    const out = try g.add(try g.mul(gate, value4), act);
+    return g.escape(try g.reshape(out, &.{ b, n, hc * h }));
+}
+
 // ── tests ──
+
+fn pleRandBf16(s: mlx.mlx_stream, rnd: std.Random, shape: []const c_int, scale: f32) !mlx.mlx_array {
+    var n: usize = 1;
+    for (shape) |d| n *= @intCast(d);
+    const host = try std.testing.allocator.alloc(f32, n);
+    defer std.testing.allocator.free(host);
+    for (host) |*v| v.* = rnd.floatNorm(f32) * scale;
+    const f = mlx.mlx_array_new_data(host.ptr, shape.ptr, @intCast(shape.len), .float32);
+    defer _ = mlx.mlx_array_free(f);
+    var out = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_astype(&out, f, .bfloat16, s));
+    try mlx.check(mlx.mlx_array_eval(out));
+    return out;
+}
+
+fn pleCompile(cb: anytype, s: *mlx.mlx_stream) !mlx.mlx_closure {
+    const raw = mlx.mlx_closure_new_func_payload(cb, @ptrCast(s), null);
+    defer _ = mlx.mlx_closure_free(raw);
+    var c = mlx.mlx_closure{ .ctx = null };
+    try mlx.check(mlx.mlx_compile(&c, raw, false));
+    return c;
+}
+
+fn pleCat(g: *ops.Graph, a: mlx.mlx_array, b: mlx.mlx_array) !mlx.mlx_array {
+    const vec = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ a, b }, 2);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    return g.call(mlx.mlx_concatenate_axis, .{ vec, @as(c_int, 1) });
+}
+
+const PleErr = struct {
+    sum: f64 = 0,
+    max: f64 = 0,
+    fn add(e: *PleErr, got: f32, want: f64) void {
+        const d = @abs(got - want);
+        e.sum += d;
+        e.max = @max(e.max, d);
+    }
+    fn noWorse(e: PleErr, shipped: PleErr) !void {
+        try std.testing.expect(e.sum <= shipped.sum and e.max <= shipped.max);
+    }
+};
+
+test "PLE compiled kernels: the normed gated value and the conv tail no worse than the op chain vs f64" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var s = mlx.gpuStream();
+    const gvn_c = try pleCompile(&pleGvnCallback, &s);
+    defer _ = mlx.mlx_closure_free(gvn_c);
+    const tail_c = try pleCompile(&pleTailCallback, &s);
+    defer _ = mlx.mlx_closure_free(tail_c);
+    var prng = std.Random.DefaultPrng.init(0x91e7a);
+    const rnd = prng.random();
+    const hc: usize = 4;
+    const hd: usize = 128;
+    const ch = hc * hd;
+    const taps: usize = 4;
+    const dil: usize = 3;
+    const state: usize = (taps - 1) * dil;
+    const eps: f32 = 1e-6;
+    const eps_arr = mlx.mlx_array_new_float(eps);
+    defer _ = mlx.mlx_array_free(eps_arr);
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+    const ones_h = try g.ones(&.{@intCast(hd)}, .bfloat16);
+    for ([_][2]usize{ .{ 1, 17 }, .{ 2, 37 }, .{ 1, 1001 } }) |bn| {
+        const b = bn[0];
+        const n = bn[1];
+        const bi: c_int = @intCast(b);
+        const ni: c_int = @intCast(n);
+        const value4 = try g.adopt(try pleRandBf16(s, rnd, &.{ bi, ni, 1, @intCast(hd) }, 1.0));
+        const gate = try g.sigmoid(try g.adopt(try pleRandBf16(s, rnd, &.{ bi, ni, @intCast(hc), 1 }, 2.0)));
+        const wn = try g.adopt(try pleRandBf16(s, rnd, &.{ @intCast(hc), @intCast(hd) }, 1.0));
+        const wc = try g.adopt(try pleRandBf16(s, rnd, &.{ @intCast(ch), @intCast(taps), 1 }, 0.5));
+        const st = try g.adopt(try pleRandBf16(s, rnd, &.{ bi, @intCast(state), @intCast(ch) }, 1.0));
+        const flat = [_]c_int{ bi, ni, @intCast(ch) };
+
+        const gv = try g.reshape(try g.mul(gate, value4), &flat);
+        const gvn_old = try g.reshape(try g.mul(try g.rmsNorm(try g.reshape(gv, &.{ bi, ni, @intCast(hc), @intCast(hd) }), ones_h, eps), wn), &flat);
+        const cat_old = try pleCat(&g, st, gvn_old);
+        const conv = try g.call(mlx.mlx_conv1d, .{ cat_old, wc, @as(c_int, 1), @as(c_int, 0), @as(c_int, @intCast(dil)), @as(c_int, @intCast(ch)) });
+        const out_old = try g.add(gv, try g.mul(conv, try g.sigmoid(conv)));
+
+        const gvn_new = try g.reshape(try g.adopt((try applyClosure(gvn_c, &.{ value4, gate, wn, eps_arr })).?), &flat);
+        const cat_new = try pleCat(&g, st, gvn_new);
+        const out_new = try g.adopt((try applyClosure(tail_c, &.{ cat_new, wc, value4, gate })).?);
+        try std.testing.expectEqual(mlx.mlx_array_dtype(out_old), mlx.mlx_array_dtype(out_new));
+
+        var host: [9][]f32 = undefined;
+        for (&host, [_]mlx.mlx_array{ value4, gate, wn, wc, st, gvn_old, gvn_new, out_old, out_new }) |*h, x| h.* = try qwen4ReadF32(a, x, s);
+        defer for (host) |h| a.free(h);
+        const v, const gt, const w_n, const w_c, const sv, const go, const gn, const oo, const on = host;
+        const ref_gvn = try a.alloc(f64, b * (state + n) * ch);
+        defer a.free(ref_gvn);
+        var e_gvn_old: PleErr = .{};
+        var e_gvn_new: PleErr = .{};
+        var e_out_old: PleErr = .{};
+        var e_out_new: PleErr = .{};
+        for (0..b) |bb| {
+            for (0..state) |i| for (0..ch) |c| {
+                ref_gvn[(bb * (state + n) + i) * ch + c] = sv[(bb * state + i) * ch + c];
+            };
+            for (0..n) |i| for (0..hc) |c| {
+                var ms: f64 = 0;
+                for (0..hd) |j| {
+                    const x = @as(f64, gt[(bb * n + i) * hc + c]) * v[(bb * n + i) * hd + j];
+                    ms += x * x;
+                }
+                const r = 1 / @sqrt(ms / @as(f64, @floatFromInt(hd)) + eps);
+                for (0..hd) |j| {
+                    const want = @as(f64, gt[(bb * n + i) * hc + c]) * v[(bb * n + i) * hd + j] * r * w_n[c * hd + j];
+                    ref_gvn[(bb * (state + n) + state + i) * ch + c * hd + j] = want;
+                    const at = (bb * n + i) * ch + c * hd + j;
+                    e_gvn_old.add(go[at], want);
+                    e_gvn_new.add(gn[at], want);
+                }
+            };
+            for (0..n) |i| for (0..ch) |c| {
+                var acc: f64 = 0;
+                for (0..taps) |k| acc += @as(f64, w_c[c * taps + k]) * ref_gvn[(bb * (state + n) + i + k * dil) * ch + c];
+                const want = @as(f64, gt[(bb * n + i) * hc + c / hd]) * v[(bb * n + i) * hd + c % hd] + acc / (1 + @exp(-acc));
+                e_out_old.add(oo[(bb * n + i) * ch + c], want);
+                e_out_new.add(on[(bb * n + i) * ch + c], want);
+            };
+        }
+        try e_gvn_new.noWorse(e_gvn_old);
+        try e_out_new.noWorse(e_out_old);
+    }
+}
 
 test "pleClaimSpecCapture: two S>1 entries keep their own prev ++ ids" {
     const t = std.testing;

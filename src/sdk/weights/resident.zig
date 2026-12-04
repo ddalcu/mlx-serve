@@ -21,7 +21,7 @@ pub const Resident = struct {
 
     /// The formats' view; borrows `self`, which must not move while it is in use.
     pub fn source(self: *const Resident) abi.Source {
-        return .{ .ctx = @constCast(self), .get = get, .resident = true, .release = release };
+        return .{ .ctx = @constCast(self), .get = get, .resident = true, .release = release, .replace = replace };
     }
 
     /// The whole map behind `src` when it is a resident source, moved out (the source is left empty): an in-tree
@@ -43,6 +43,11 @@ pub const Resident = struct {
     fn release(ctx: ?*anyopaque, a: abi.Array) callconv(.c) bool {
         const self: *Resident = @ptrCast(@alignCast(ctx.?));
         return self.weights.removeArray(.{ .ctx = a.ctx });
+    }
+
+    fn replace(ctx: ?*anyopaque, a: abi.Array, with: abi.Array) callconv(.c) bool {
+        const self: *Resident = @ptrCast(@alignCast(ctx.?));
+        return self.weights.replaceArray(.{ .ctx = a.ctx }, .{ .ctx = with.ctx });
     }
 };
 
@@ -136,6 +141,18 @@ pub const Weights = struct {
         var it = self.map.iterator();
         while (it.next()) |e| if (e.value_ptr.ctx == arr.ctx) {
             self.remove(e.key_ptr.*);
+            return true;
+        };
+        return false;
+    }
+
+    /// `replace` by handle: the entry holding `arr` takes `with` and frees `arr`; false (`with` still the caller's)
+    /// when no entry holds it.
+    pub fn replaceArray(self: *Weights, arr: mlx.mlx_array, with: mlx.mlx_array) bool {
+        var it = self.map.valueIterator();
+        while (it.next()) |v| if (v.ctx == arr.ctx) {
+            _ = mlx.mlx_array_free(v.*);
+            v.* = with;
             return true;
         };
         return false;
@@ -279,5 +296,21 @@ test "resident: a release drops the source's own handle, and refuses one it does
     try testing.expect(src.releaseTensor(.{ .ctx = a.ctx }));
     try testing.expectEqual(@as(?*anyopaque, null), src.tensor("x.weight").ctx);
     try testing.expect(src.tensor("y.weight").ctx != null);
+    try testing.expectEqual(@as(u32, 1), r.weights.count());
+}
+
+test "resident: a replace swaps the source's own handle for the one it is given, and refuses one it does not hold" {
+    var w = Weights.init(testing.allocator);
+    const a = mlx.mlx_array_new_float(2.0);
+    try w.put("x.weight", a);
+    var r = Resident.adopt(w);
+    defer r.deinit();
+    const src = r.source();
+    const other = mlx.mlx_array_new_float(4.0);
+    defer _ = mlx.mlx_array_free(other);
+    const with = mlx.mlx_array_new_float(5.0);
+    try testing.expect(!src.replaceTensor(.{ .ctx = other.ctx }, .{ .ctx = with.ctx }));
+    try testing.expect(src.replaceTensor(.{ .ctx = a.ctx }, .{ .ctx = with.ctx }));
+    try testing.expectEqual(with.ctx, src.tensor("x.weight").ctx);
     try testing.expectEqual(@as(u32, 1), r.weights.count());
 }

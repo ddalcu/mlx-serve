@@ -246,7 +246,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
         const d = &m.body.prism;
         for (d.layers, 0..) |*L, i| {
             try layerCommon(Prism, m, &r, c, L, @intCast(i), s);
-            L.mlp = try denseMlp(m, &r, c, i, s);
+            L.mlp = try denseMlp(m, &r, c, i);
         }
         d.base.weights = try trunk(Prism, m, &r, c, d.layers);
         try bindRotations(m.rht.?, &d.base.weights, d.layers, r.neg_scale, s);
@@ -256,7 +256,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
         const d = &m.body.dense;
         for (d.layers, 0..) |*L, i| {
             try layerCommon(Dense, m, &r, c, L, @intCast(i), s);
-            L.mlp = try denseMlp(m, &r, c, i, s);
+            L.mlp = try denseMlp(m, &r, c, i);
         }
         d.base.weights = try trunk(Dense, m, &r, c, d.layers);
         // `caps.lora` holds only for a dense pack (config.zig), so the host has refused the adapter on any other.
@@ -383,12 +383,12 @@ fn attachJoined(m: *Loaded, l: *Linear, j: lora.Ref) !void {
     l.lora_count = 1;
 }
 
-fn denseMlp(m: *Loaded, r: *ld.Reader, c: *const config.Config, i: usize, s: mlx.mlx_stream) !b.mlp.GatedMlp.Weights {
+fn denseMlp(m: *Loaded, r: *ld.Reader, c: *const config.Config, i: usize) !b.mlp.GatedMlp.Weights {
     var nb: [256]u8 = undefined;
     var gate = try r.proj(try r.name(&nb, "layers.{d}.mlp.gate_proj", .{i}), c.hidden_size);
     var up = try r.proj(try r.name(&nb, "layers.{d}.mlp.up_proj", .{i}), c.hidden_size);
     const down = try r.proj(try r.name(&nb, "layers.{d}.mlp.down_proj", .{i}), c.intermediate_size);
-    const gu = if (gate.s.ctx != null) try ld.join(&m.owned, &.{ &gate, &up }, s) else b.linear.Joined{};
+    const gu = if (gate.s.ctx != null) try ld.join(r, &m.owned, &.{ &gate, &up }) else b.linear.Joined{};
     for ([_]Linear{ gate, up, down }) |l| try m.owned.linear(l);
     return .{ .gate = gate, .up = up, .down = down, .gu = gu };
 }
@@ -541,10 +541,10 @@ fn layerCommon(comptime D: type, m: *Loaded, r: *ld.Reader, c: *const config.Con
     // A GDN layer's a/b projections read its input unrotated; the MLP after attention only through rotated weights.
     L.input_norm = normOf(D, m, try norm(m, r, "input_layernorm.weight", i), c.linear(i));
     L.post_norm = normOf(D, m, try norm(m, r, "post_attention_layernorm.weight", i), false);
-    L.mixer = if (c.linear(i)) .{ .first = try gdnLayer(m, r, c, i, s) } else .{ .second = try attnLayer(m, r, c, i, s) };
+    L.mixer = if (c.linear(i)) .{ .first = try gdnLayer(m, r, c, i) } else .{ .second = try attnLayer(m, r, c, i, s) };
 }
 
-fn gdnLayer(m: *Loaded, r: *ld.Reader, c: *const config.Config, i: u32, s: mlx.mlx_stream) !gdn.Gdn.Weights {
+fn gdnLayer(m: *Loaded, r: *ld.Reader, c: *const config.Config, i: u32) !gdn.Gdn.Weights {
     const hidden = c.hidden_size;
     var nb: [256]u8 = undefined;
     if (c.next) {
@@ -569,7 +569,7 @@ fn gdnLayer(m: *Loaded, r: *ld.Reader, c: *const config.Config, i: u32, s: mlx.m
     var a = try r.proj(try r.name(&nb, "layers.{d}.linear_attn.in_proj_a", .{i}), hidden);
     var bb = try r.proj(try r.name(&nb, "layers.{d}.linear_attn.in_proj_b", .{i}), hidden);
     const out = try r.proj(try r.name(&nb, "layers.{d}.linear_attn.out_proj", .{i}), c.linear_num_value_heads * c.linear_value_head_dim);
-    const in = if (qkv.s.ctx != null) try ld.join(&m.owned, &.{ &qkv, &z, &a, &bb }, s) else b.linear.Joined{};
+    const in = if (qkv.s.ctx != null) try ld.join(r, &m.owned, &.{ &qkv, &z, &a, &bb }) else b.linear.Joined{};
     for ([_]Linear{ qkv, z, a, bb, out }) |l| try m.owned.linear(l);
     return .{
         .qkv = qkv,
@@ -597,7 +597,7 @@ fn attnLayer(m: *Loaded, r: *ld.Reader, c: *const config.Config, i: u32, s: mlx.
     // Row-exact trunks on NAX join q|k|v (one lane matmul at every width), as the engine's loader does. A rotated
     // projection takes no join and no side copy (a copy would bypass its rotation).
     const rotated = c.hadamard_block > 0;
-    const qkv = if (!c.next and !c.moe() and !rotated and naxAvailable() and q.s.ctx != null) try ld.join(&m.owned, &.{ &q, &k, &v }, s) else b.linear.Joined{};
+    const qkv = if (!c.next and !c.moe() and !rotated and naxAvailable() and q.s.ctx != null) try ld.join(r, &m.owned, &.{ &q, &k, &v }) else b.linear.Joined{};
     for ([_]Linear{ q, k, v, o }) |l| try m.owned.linear(l);
     return .{
         .q = .{ .lin = q, .dq = if (rotated) .{} else try ld.sideCopy(&m.owned, q, i, n, s) },

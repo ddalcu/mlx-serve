@@ -5,6 +5,7 @@ const std = @import("std");
 const env = @import("../../../env.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const Weights = @import("../../weights/resident.zig").Weights;
+const quant_abi = @import("../../../abi/quant.zig");
 const testing = std.testing;
 const transposeBf16Weight = @import("../../../mlx/array.zig").transposeBf16Weight;
 const QuantParams = @import("../../quant/params.zig").QuantParams;
@@ -227,6 +228,155 @@ pub fn fuseRowsInPlace(
     return fused;
 }
 
+// ── a join frees its sources ──
+//
+// One invariant, owned here: a joined source's buffer is freed at its join. The load's tensor map (the `abi.Source`
+// the plugin reads) keeps only row views of the joined buffer under the source's names, shapes and dtypes, so a load
+// holds its kept bytes plus one join at a time, never every joined source at once (`runtime/preflight.zig`
+// `PackTransient.join` prices exactly that).
+
+/// Which source tensor each projection leaf a load's reader handed out shares its buffer with, by the source's name
+/// for it. A reader notes each projection it loads (`note`); a join (`joinAndRelease`) finds each part's tensor here
+/// and swaps it for a row view of the joined buffer. The reader frees the table when it closes (`deinit`).
+pub const Links = struct {
+    names: std.AutoHashMapUnmanaged(usize, []u8) = .empty,
+
+    /// Notes the leaves of the projection `base` (`<base>.weight`, `.scales`, `.biases`), each one whose source tensor
+    /// has its shape and dtype. An allocation failure leaves a leaf unnoted: its buffer is then freed when the load
+    /// ends, as before the join freed it.
+    pub fn note(l: *Links, src: *const quant_abi.Source, base: []const u8, leaves: [3]mlx.mlx_array) void {
+        for (leaves, [_][]const u8{ "weight", "scales", "biases" }) |leaf, suffix| {
+            if (leaf.ctx == null) continue;
+            var nb: [320]u8 = undefined;
+            const full = std.fmt.bufPrint(&nb, "{s}.{s}", .{ base, suffix }) catch continue;
+            if (!sameLayout(.{ .ctx = src.tensor(full).ctx }, leaf)) continue;
+            const name = links_gpa.dupe(u8, full) catch continue;
+            const gop = l.names.getOrPut(links_gpa, @intFromPtr(leaf.ctx.?)) catch {
+                links_gpa.free(name);
+                continue;
+            };
+            if (gop.found_existing) links_gpa.free(gop.value_ptr.*);
+            gop.value_ptr.* = name;
+        }
+    }
+
+    /// The source's own handle of the tensor `leaf` was noted against, when the two share one buffer (the same data
+    /// pointer, both evaluated); the note is dropped either way. Empty when there is none.
+    fn take(l: *Links, src: *const quant_abi.Source, leaf: mlx.mlx_array) mlx.mlx_array {
+        const key = @intFromPtr(leaf.ctx orelse return .{ .ctx = null });
+        const kv = l.names.fetchRemove(key) orelse return .{ .ctx = null };
+        defer links_gpa.free(kv.value);
+        const held: mlx.mlx_array = .{ .ctx = src.tensor(kv.value).ctx };
+        return if (sameBuffer(held, leaf)) held else .{ .ctx = null };
+    }
+
+    pub fn deinit(l: *Links) void {
+        var it = l.names.valueIterator();
+        while (it.next()) |v| links_gpa.free(v.*);
+        l.names.deinit(links_gpa);
+        l.* = .{};
+    }
+};
+
+const links_gpa = std.heap.c_allocator;
+
+fn sameLayout(a: mlx.mlx_array, b: mlx.mlx_array) bool {
+    if (a.ctx == null or b.ctx == null) return false;
+    if (mlx.mlx_array_dtype(a) != mlx.mlx_array_dtype(b)) return false;
+    return std.mem.eql(c_int, mlx.getShape(a), mlx.getShape(b));
+}
+
+/// `a` and `b` are one buffer: the same layout and data pointer, both evaluated (an unevaluated array has no data).
+fn sameBuffer(a: mlx.mlx_array, b: mlx.mlx_array) bool {
+    if (!sameLayout(a, b)) return false;
+    var ready_a = false;
+    var ready_b = false;
+    if (mlx._mlx_array_is_available(&ready_a, a) != 0 or mlx._mlx_array_is_available(&ready_b, b) != 0) return false;
+    if (!ready_a or !ready_b) return false;
+    const pa = mlx.mlx_array_data_uint8(a) orelse return false;
+    const pb = mlx.mlx_array_data_uint8(b) orelse return false;
+    return pa == pb;
+}
+
+/// Rows [start, start + n) of `a` (every other axis whole), a view.
+fn rowView(a: mlx.mlx_array, start: c_int, n: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    const sh = mlx.getShape(a);
+    if (sh.len == 0 or sh.len > 4) return error.RowViewRank;
+    var lo: [4]c_int = @splat(0);
+    var hi: [4]c_int = undefined;
+    const st: [4]c_int = @splat(1);
+    for (sh, 0..) |d, i| hi[i] = d;
+    lo[0] = start;
+    hi[0] = start + n;
+    const nd: usize = sh.len;
+    var view = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(view);
+    try mlx.check(mlx.mlx_slice(&view, a, &lo, nd, &hi, nd, &st, nd, s));
+    return view;
+}
+
+/// Hands the source a row view of `joined` in place of each of `held`: the source's own handles of the tensors joined
+/// into it, in row order, `widths[i]` rows each from row `start`. Each held buffer is freed now (when nothing else
+/// holds it), and `get` and the engine's reads after the load see the same name, shape and dtype. Returns each part's
+/// new handle in the source, empty where the source took none (no handle, a view of another layout, an old host, a
+/// source without `replace`); a later join of `joined` into a bigger buffer hands those on in turn.
+pub fn releaseToRows(src: *const quant_abi.Source, held: []const mlx.mlx_array, widths: []const c_int, start: c_int, joined: mlx.mlx_array, s: mlx.mlx_stream) ![4]mlx.mlx_array {
+    var out: [4]mlx.mlx_array = @splat(.{ .ctx = null });
+    std.debug.assert(held.len == widths.len and held.len <= 4);
+    var row = start;
+    for (held, widths, 0..) |h, w, i| {
+        defer row += w;
+        if (h.ctx == null or joined.ctx == null) continue;
+        // A tensor two parts share is swapped once.
+        if (for (held[0..i]) |e| {
+            if (e.ctx == h.ctx) break true;
+        } else false) continue;
+        const view = try rowView(joined, row, w, s);
+        if (sameLayout(view, h) and src.replaceTensor(.{ .ctx = h.ctx }, .{ .ctx = view.ctx })) {
+            out[i] = view;
+        } else _ = mlx.mlx_array_free(view);
+    }
+    return out;
+}
+
+/// `releaseToRows` over each leaf a group joined (weight, scales, biases; a GGUF group joins its weights only):
+/// `held[i]` the source's handles of part i's leaves, `widths[i]` its rows, part 0 from row `start`. Returns the
+/// source's new handles, as `releaseToRows`.
+fn releaseGroup(src: *const quant_abi.Source, held: []const [3]mlx.mlx_array, widths: []const c_int, start: c_int, joined: [3]mlx.mlx_array, s: mlx.mlx_stream) ![4][3]mlx.mlx_array {
+    var out: [4][3]mlx.mlx_array = @splat(@splat(.{ .ctx = null }));
+    const n = held.len;
+    const gguf = joined[1].ctx != null and mlx.mlx_array_dtype(joined[1]) == .bool_;
+    for (joined, 0..) |j, which| {
+        if (j.ctx == null or (gguf and which > 0)) continue;
+        var col: [4]mlx.mlx_array = undefined;
+        for (held, 0..) |h, i| col[i] = h[which];
+        const got = try releaseToRows(src, col[0..n], widths, start, j, s);
+        for (0..n) |i| out[i][which] = got[i];
+    }
+    return out;
+}
+
+/// The release half of `joinAndRelease`, for a join built elsewhere: `joined`'s leaves hold `orig`'s parts in row
+/// order from row `start`, `widths[i]` rows each (other rows are the join's own: a pad, other parts). Each part's
+/// source tensor, found in `links`, becomes a row view of `joined`. Every part and `joined` must be evaluated.
+pub fn releaseJoined(src: *const quant_abi.Source, links: *Links, orig: []const [3]mlx.mlx_array, widths: []const c_int, start: c_int, joined: [3]mlx.mlx_array, s: mlx.mlx_stream) !void {
+    var held: [4][3]mlx.mlx_array = undefined;
+    for (orig, 0..) |o, i| for (o, 0..) |a, which| {
+        held[i][which] = links.take(src, a);
+    };
+    _ = try releaseGroup(src, held[0..orig.len], widths, start, joined, s);
+}
+
+/// `fuseRowGroup` that frees each part's buffer at the join: the source tensor each part's leaf shares (noted in
+/// `links` by the reader) becomes a row view of the joined buffer. The parts' own handles (the values `parts` pointed
+/// at before the call) stay the caller's to free, as with `fuseRowGroup`.
+pub fn joinAndRelease(src: *const quant_abi.Source, links: *Links, parts: []const [3]*mlx.mlx_array, s: mlx.mlx_stream) !?FusedRows {
+    var orig: [4][3]mlx.mlx_array = undefined;
+    for (parts, 0..) |p, i| orig[i] = .{ p[0].*, p[1].*, p[2].* };
+    const fused = (try fuseRowGroup(parts, s)) orelse return null;
+    try releaseJoined(src, links, orig[0..parts.len], fused.widths[0..parts.len], 0, .{ fused.w, fused.s, fused.b }, s);
+    return fused;
+}
 
 /// Slice `[B, S, total]` back into the three projections. At decode (B*S == 1)
 /// every slice is contiguous memory; at prefill they are strided views whose

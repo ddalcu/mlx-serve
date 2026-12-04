@@ -332,6 +332,176 @@ pub fn forwardQwen4VerifyRows(
     mtp.mtp_verify_moe_group_last_ops = group_ops;
 }
 
+/// Several slots' prompt rows in one forward: the per-token blocks run once over the rows laid end to end, each
+/// mixer and the n-gram PLE over its own row and state. `out_logits[i]` is row i's last-token `[1, 1, V]`; a ctx's
+/// `capture_hidden` / `capture_hidden_all` are filled as the solo forward fills them.
+pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *ForwardCtx, out_logits: []mlx.mlx_array) !void {
+    const cfg = &self.config;
+    const ml = self.moe_layers;
+    const n = token_rows.len;
+    const hc: c_int = @intCast(cfg.hc_count);
+    var seqs: [MAX_BATCH_ROWS]c_int = undefined;
+    var starts: [MAX_BATCH_ROWS]c_int = undefined;
+    var gens: [MAX_BATCH_ROWS]u64 = undefined;
+    var offsets: [MAX_BATCH_ROWS]usize = undefined;
+    var total: c_int = 0;
+    var kv_end: u64 = 0;
+    for (token_rows, ctxs, 0..) |tokens, ctx, i| {
+        seqs[i] = mlx.getShape(tokens)[1];
+        starts[i] = total;
+        total += seqs[i];
+        offsets[i] = ctx.moe_seq_offset.*;
+        kv_end = @max(kv_end, offsets[i] + @as(u64, @intCast(seqs[i])));
+        self.fwd_gen +%= 1;
+        gens[i] = self.fwd_gen;
+    }
+
+    var h = mlx.mlx_array_new();
+    defer if (h.ctx != null) {
+        _ = mlx.mlx_array_free(h);
+    };
+    {
+        const ids = try concatTokens(self.s, token_rows);
+        defer _ = mlx.mlx_array_free(ids);
+        const emb = try self.embedding(ids);
+        defer _ = mlx.mlx_array_free(emb);
+        try mlx.check(mlx.mlx_tile(&h, emb, &.{ 1, 1, hc }, 3, self.s));
+    }
+    if (self.qwen4_stream_f32 or env.onCached(&qwen4_stream_f32_env, .QWEN4_STREAM_F32)) {
+        var h32 = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_astype(&h32, h, .float32, self.s));
+        _ = mlx.mlx_array_free(h);
+        h = h32;
+    }
+    const eval_cadence = prefillEvalCadenceFor(PREFILL_EVAL_CADENCE_DEFAULT, cfg, @intCast(total), kv_end, ctxs[0].cache.config.scheme != .off);
+    var pending: ?HcPending = null;
+    defer if (pending) |*pd| pd.deinit();
+    var parts: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
+    var made: usize = 0;
+    defer for (parts[0..made]) |p| {
+        _ = mlx.mlx_array_free(p);
+    };
+    const n_layers = layerCap(cfg.num_hidden_layers);
+    for (0..n_layers) |layer_idx| {
+        const lw = &ml[layer_idx];
+        if (lw.ple) |*pw| {
+            try self.hcFlush(&h, 1, total, &pending);
+            for (0..n) |i| {
+                self.fwd_gen = gens[i];
+                const hs = try tokenSlice(self.s, h, starts[i], seqs[i]);
+                defer _ = mlx.mlx_array_free(hs);
+                parts[i] = try self.pleForward(ctxs[i], hs, token_rows[i], pw, &ctxs[i].ssm_entries.?[layer_idx], layer_idx, 1, seqs[i]);
+                made += 1;
+            }
+            const add = try concatTokens(self.s, parts[0..n]);
+            defer _ = mlx.mlx_array_free(add);
+            for (parts[0..made]) |p| _ = mlx.mlx_array_free(p);
+            made = 0;
+            var with_ple = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_add(&with_ple, h, add, self.s));
+            _ = mlx.mlx_array_free(h);
+            h = with_ple;
+        }
+
+        var pre = try self.hcReadPending(&h, &lw.hc_attn.?, 1, total, &pending);
+        defer pre.deinit();
+        for (0..n) |i| {
+            self.fwd_gen = gens[i];
+            const x = try tokenSlice(self.s, pre.mixed, starts[i], seqs[i]);
+            defer _ = mlx.mlx_array_free(x);
+            const entry = &ctxs[i].ssm_entries.?[layer_idx];
+            parts[i] = switch (lw.attn) {
+                .linear => |la| try self.gatedDeltaNet(x, &la, entry, layer_idx, 1, seqs[i], true),
+                .full => |fa| try self.qwen4AttnWith(ctxs[i], x, &fa, entry, @intCast(layer_idx), @intCast(offsets[i]), 0, 1, seqs[i], true),
+            };
+            made += 1;
+        }
+        const attn_out = try concatTokens(self.s, parts[0..n]);
+        defer _ = mlx.mlx_array_free(attn_out);
+        for (parts[0..made]) |p| _ = mlx.mlx_array_free(p);
+        made = 0;
+        try self.hcWriteOrDefer(&h, attn_out, pre.inj, 1, total, lw.hc_mlp.?.inject_flat, &pending);
+
+        var pre2 = try self.hcReadPending(&h, &lw.hc_mlp.?, 1, total, &pending);
+        defer pre2.deinit();
+        const mlp_out = switch (lw.mlp) {
+            .moe => |*mw| if (self.dist_tp) |tp| try self.moeTensorParallel(tp, pre2.mixed, mw, @intCast(layer_idx)) else try self.moeMLP(pre2.mixed, mw),
+            .dense => |*dw| try self.denseMLP(pre2.mixed, dw),
+        };
+        defer _ = mlx.mlx_array_free(mlp_out);
+        try self.hcWriteOrDefer(&h, mlp_out, pre2.inj, 1, total, if (layer_idx + 1 < n_layers) ml[layer_idx + 1].hc_attn.?.inject_flat else .{ .ctx = null }, &pending);
+        if (prefillEvalCadenceApplies(total) and ((layer_idx + 1) % eval_cadence == 0 or layer_idx + 1 == n_layers)) {
+            // One sync for every row: `evalCadencePoint`'s reason to name each conv_state holds per row.
+            const vec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(vec);
+            _ = mlx.mlx_vector_array_append_value(vec, h);
+            for (ctxs) |ctx| for (ctx.ssm_entries.?) |*e| {
+                if (e.initialized and e.conv_state.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, e.conv_state);
+            };
+            try mlx.check(mlx.mlx_eval(vec));
+        }
+    }
+
+    try self.hcFlush(&h, 1, total, &pending);
+    var last_idx: [MAX_BATCH_ROWS]i32 = undefined;
+    for (ctxs, 0..) |ctx, i| {
+        ctx.moe_seq_offset.* += @intCast(seqs[i]);
+        last_idx[i] = starts[i] + seqs[i] - 1;
+        if (ctx.capture_hidden_all) |target| {
+            const all = try tokenSlice(self.s, h, starts[i], seqs[i]);
+            defer _ = mlx.mlx_array_free(all);
+            _ = mlx.mlx_array_set(target, all);
+        }
+        if (ctx.capture_hidden) |target| {
+            const last = try tokenSlice(self.s, h, last_idx[i], 1);
+            defer _ = mlx.mlx_array_free(last);
+            _ = mlx.mlx_array_set(target, last);
+        }
+    }
+    // The mixer and the head read only each row's last token.
+    const idx = mlx.mlx_array_new_data(@ptrCast(&last_idx), &[_]c_int{@intCast(n)}, 1, .int32);
+    defer _ = mlx.mlx_array_free(idx);
+    var lasts = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(lasts);
+    try mlx.check(mlx.mlx_take_axis(&lasts, h, idx, 1, self.s));
+    var no_pending: ?HcPending = null;
+    const mix = try self.hcReadPending(&lasts, &self.qwen4_mixer, 1, @intCast(n), &no_pending);
+    if (mix.inj.ctx != null) _ = mlx.mlx_array_free(mix.inj);
+    defer _ = mlx.mlx_array_free(mix.mixed);
+    const logits = try self.lmHeadProject(mix.mixed);
+    defer _ = mlx.mlx_array_free(logits);
+    const vocab = mlx.getShape(logits)[2];
+    var done: usize = 0;
+    errdefer for (out_logits[0..done]) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    for (0..n) |i| {
+        const r: c_int = @intCast(i);
+        out_logits[i] = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_slice(&out_logits[i], logits, &.{ 0, r, 0 }, 3, &.{ 1, r + 1, vocab }, 3, &.{ 1, 1, 1 }, 3, self.s));
+        done += 1;
+    }
+}
+
+/// `x[:, start:start+len]` of a `[1, T, D]` array.
+fn tokenSlice(s: mlx.mlx_stream, x: mlx.mlx_array, start: c_int, len: c_int) !mlx.mlx_array {
+    const d = mlx.getShape(x)[2];
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_slice(&out, x, &.{ 0, start, 0 }, 3, &.{ 1, start + len, d }, 3, &.{ 1, 1, 1 }, 3, s));
+    return out;
+}
+
+/// `xs` laid end to end on the token axis.
+fn concatTokens(s: mlx.mlx_stream, xs: []const mlx.mlx_array) !mlx.mlx_array {
+    const vec = mlx.mlx_vector_array_new_data(xs.ptr, xs.len);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_concatenate_axis(&out, vec, 1, s));
+    return out;
+}
+
 /// Qwen3.8-Flash-Next forward: embeddings tiled into `hc` residual
 /// streams; every block reads a gated mix of the streams and writes back
 /// through per-stream scalar gates; the n-gram PLE adds to the streams
@@ -1148,6 +1318,178 @@ test "qwen4 prefill: one lazy 64-token forward gives the same logits every time 
         } else first = f;
     }
     try testing.expectEqual(@as(usize, 0), differing);
+}
+
+fn lastRowF32(alloc: std.mem.Allocator, logits: mlx.mlx_array, s: mlx.mlx_stream) ![]f32 {
+    const sh = mlx.getShape(logits);
+    var last = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(last);
+    try mlx.check(mlx.mlx_slice(&last, logits, &.{ 0, sh[1] - 1, 0 }, 3, &.{ 1, sh[1], sh[2] }, 3, &.{ 1, 1, 1 }, 3, s));
+    return qwen4ReadF32(alloc, last, s);
+}
+
+test "qwen4 prefill rows: rows of 5/37/300 tokens, cold and past a cached prefix, are no worse than solo vs an f32-stream truth (QWEN4_TEST_MODEL)" {
+    const model_dir = std.c.getenv("QWEN4_TEST_MODEL") orelse return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const s = mlx.gpuStream();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var config = try model_mod.parseConfig(io, allocator, std.mem.span(model_dir));
+    defer if (config.ngram_table_path) |p| allocator.free(p);
+    var weights = try model_mod.loadModelWeights(io, allocator, std.mem.span(model_dir), &config, false);
+    defer weights.deinit();
+    var xfm = try Trunk.init(io, allocator, config, &weights);
+    defer xfm.deinit();
+    xfm.compileQwen4Hc();
+    xfm.compileGdnGate();
+    xfm.compileMoeRouting();
+    const n_layers = config.num_hidden_layers;
+
+    const lens = [_]usize{ 5, 37, 300 };
+    const cached = 64;
+    var ids: [lens.len][cached + 300 + 1]i32 = undefined;
+    for (&ids, 0..) |*row, r| for (row, 0..) |*t, i| {
+        t.* = @intCast(1000 + (r * 7919 + i * 37 + (i * i) % 101) % 30000);
+    };
+    var worst_j: f64 = 0;
+    var worst_s: f64 = 0;
+    var worst_state_j: f64 = 0;
+    var worst_state_s: f64 = 0;
+    // A short row joined with a long one runs the long row's kernel widths, a bf16 path as far from truth as solo's
+    // but not equal to it: the joint's summed logit 1-cos within 1.5x of solo's, no case past 3x, and as many top-1
+    // agreements with truth give or take two near-ties. One row alone through the joint path equals solo.
+    var sum_s: f64 = 0;
+    var sum_j: f64 = 0;
+    var agree_s: usize = 0;
+    var agree_j: usize = 0;
+    for ([_][lens.len]usize{ .{ 0, 0, 0 }, .{ cached, cached, cached }, .{ 0, cached, 0 } }) |pres| {
+        // Arms per row: the f32-stream truth, the solo forward, the joint forward.
+        var flat: [3 * lens.len]*Qwen4TestSlot = undefined;
+        var made: usize = 0;
+        defer for (flat[0..made]) |sl| sl.deinit(allocator);
+        for (&flat) |*sl| {
+            sl.* = try Qwen4TestSlot.init(allocator, n_layers);
+            made += 1;
+        }
+        const truth = flat[0..lens.len];
+        const solo = flat[lens.len .. 2 * lens.len];
+        const joint = flat[2 * lens.len ..];
+        var row_arrs: [lens.len]mlx.mlx_array = undefined;
+        var ctxs: [lens.len]*ForwardCtx = undefined;
+        for (0..lens.len) |r| {
+            const pre = pres[r];
+            if (pre > 0) {
+                xfm.qwen4_stream_f32 = true;
+                _ = mlx.mlx_array_free(try truth[r].forward(&xfm, ids[r][0..pre]));
+                xfm.qwen4_stream_f32 = false;
+                _ = mlx.mlx_array_free(try solo[r].forward(&xfm, ids[r][0..pre]));
+                _ = mlx.mlx_array_free(try joint[r].forward(&xfm, ids[r][0..pre]));
+            }
+            row_arrs[r] = mlx.mlx_array_new_data(@ptrCast(&ids[r][pre]), &[_]c_int{ 1, @intCast(lens[r]) }, 2, .int32);
+            ctxs[r] = &joint[r].ctx;
+        }
+        defer for (row_arrs) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        var out: [lens.len]mlx.mlx_array = undefined;
+        try xfm.forwardQwen4PrefillRows(&row_arrs, &ctxs, &out);
+        defer for (out) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        var one_out: [lens.len]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
+        defer for (one_out) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        for (0..lens.len) |r| {
+            const one = try Qwen4TestSlot.init(allocator, n_layers);
+            defer one.deinit(allocator);
+            if (pres[r] > 0) _ = mlx.mlx_array_free(try one.forward(&xfm, ids[r][0..pres[r]]));
+            var c1 = [_]*ForwardCtx{&one.ctx};
+            _ = mlx.mlx_array_free(one_out[r]);
+            try xfm.forwardQwen4PrefillRows(row_arrs[r .. r + 1], &c1, one_out[r .. r + 1]);
+            try mlx.check(mlx.mlx_array_eval(one_out[r]));
+        }
+        // The prompt's last logits, then one decode step that reads every state the prompt left.
+        for (0..lens.len) |r| for (0..2) |phase| {
+            const pre = pres[r];
+            const span = if (phase == 0) ids[r][pre .. pre + lens[r]] else ids[r][pre + lens[r] .. pre + lens[r] + 1];
+            xfm.qwen4_stream_f32 = true;
+            const lt = try truth[r].forward(&xfm, span);
+            xfm.qwen4_stream_f32 = false;
+            defer _ = mlx.mlx_array_free(lt);
+            const ls = try solo[r].forward(&xfm, span);
+            defer _ = mlx.mlx_array_free(ls);
+            const lj = if (phase == 0) out[r] else try joint[r].forward(&xfm, span);
+            defer if (phase == 1) {
+                _ = mlx.mlx_array_free(lj);
+            };
+            const t = try lastRowF32(allocator, lt, s);
+            defer allocator.free(t);
+            const so = try lastRowF32(allocator, ls, s);
+            defer allocator.free(so);
+            const jo = try lastRowF32(allocator, lj, s);
+            defer allocator.free(jo);
+            const cs = qwen4CompareRows(so, t, 1, t.len);
+            const cj = qwen4CompareRows(jo, t, 1, t.len);
+            if (phase == 0) {
+                const o1 = try lastRowF32(allocator, one_out[r], s);
+                defer allocator.free(o1);
+                try testing.expect(1 - qwen4CompareRows(o1, so, 1, t.len).min_cos <= 1e-4);
+            }
+            var top: f32 = -std.math.inf(f32);
+            var second: f32 = -std.math.inf(f32);
+            for (t) |x| {
+                if (x > top) {
+                    second = top;
+                    top = x;
+                } else if (x > second) second = x;
+            }
+            const ties: Qwen4Ties = .{ .qsa_gap = null, .route_gap = null, .logit_margin = &[_]f32{top - second} };
+            std.debug.print("[qwen4 prefill rows] cached {d} row {d} ({d} tok) {s}: 1-cos solo {e:.3} joint {e:.3}, top-1 solo {d} joint {d}\n", .{ pre, r, lens[r], if (phase == 0) "prompt" else "next", 1 - cs.min_cos, 1 - cj.min_cos, cs.argmax_agree, cj.argmax_agree });
+            worst_s = @max(worst_s, 1 - cs.min_cos);
+            worst_j = @max(worst_j, 1 - cj.min_cos);
+            sum_s += 1 - cs.min_cos;
+            sum_j += 1 - cj.min_cos;
+            try testing.expect(1 - cj.min_cos <= 3 * (1 - cs.min_cos) + 1e-5);
+            if (!ties.argmaxTied(0, t)) {
+                agree_s += cs.argmax_agree;
+                agree_j += cj.argmax_agree;
+            }
+        };
+        // GDN states: a row's mean error over the layers within 1.5x of solo's, no layer past 3x.
+        for (0..lens.len) |r| {
+            try testing.expectEqual(solo[r].off, joint[r].off);
+            var state_s: f64 = 0;
+            var state_j: f64 = 0;
+            for (truth[r].entries, solo[r].entries, joint[r].entries) |*et, *es, *ej| {
+                try testing.expectEqual(es.ple_prev_valid, ej.ple_prev_valid);
+                try testing.expectEqualSlices(u32, &es.ple_prev, &ej.ple_prev);
+                try testing.expectEqual(qwen4Rows(es.aux_state), qwen4Rows(ej.aux_state));
+                try testing.expectEqual(qwen4Rows(es.qsa_pooled), qwen4Rows(ej.qsa_pooled));
+                try testing.expectEqual(es.ssm_state.ctx != null, ej.ssm_state.ctx != null);
+                if (es.ssm_state.ctx == null or mlx.mlx_array_size(es.ssm_state) == 0) continue;
+                const t = try qwen4ReadF32(allocator, et.ssm_state, s);
+                defer allocator.free(t);
+                const so = try qwen4ReadF32(allocator, es.ssm_state, s);
+                defer allocator.free(so);
+                const jo = try qwen4ReadF32(allocator, ej.ssm_state, s);
+                defer allocator.free(jo);
+                const es_err = 1 - qwen4CompareRows(so, t, 1, t.len).min_cos;
+                const ej_err = 1 - qwen4CompareRows(jo, t, 1, t.len).min_cos;
+                worst_state_s = @max(worst_state_s, es_err);
+                worst_state_j = @max(worst_state_j, ej_err);
+                state_s += es_err;
+                state_j += ej_err;
+                try testing.expect(ej_err <= 3 * es_err + 1e-3);
+            }
+            try testing.expect(state_j <= 1.5 * state_s + 1e-3);
+        }
+    }
+    std.debug.print("[qwen4 prefill rows] worst GDN state 1-cos vs truth: solo {e:.3} joint {e:.3}\n", .{ worst_state_s, worst_state_j });
+    std.debug.print("[qwen4 prefill rows] 1-cos vs truth, worst solo {e:.3} joint {e:.3}, summed solo {e:.3} joint {e:.3}; top-1 agreements solo {d} joint {d}\n", .{ worst_s, worst_j, sum_s, sum_j, agree_s, agree_j });
+    try testing.expect(sum_j <= 1.5 * sum_s);
+    try testing.expect(agree_j + 2 >= agree_s);
 }
 
 test "qwen4 deferred PLE: pipelined decode AND MTP verify widths match the direct forward (QWEN4_TEST_MODEL)" {

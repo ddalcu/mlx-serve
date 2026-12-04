@@ -81,8 +81,9 @@ pub fn mtpCoarsePairs(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc:
     const xs = mlx.getShape(x);
     const ws = mlx.getShape(w);
     const ss = mlx.getShape(sc);
-    if (xs.len != 3 or xs[0] < 2 or xs[0] > 8 or xs[1] != 1 or xs[2] != 2560) return null;
-    if (!std.mem.eql(c_int, ws, &.{ 248320, 240 }) or !std.mem.eql(c_int, ss, &.{ 248320, 40 }) or !std.mem.eql(c_int, ss, mlx.getShape(bi))) return null;
+    if (xs.len != 3 or xs[0] < 2 or xs[0] > 8 or xs[1] != 1 or (xs[2] != 2560 and xs[2] != 2048)) return null;
+    const k = xs[2];
+    if (!std.mem.eql(c_int, ws, &.{ 248320, @divExact(k * 3, 32) }) or !std.mem.eql(c_int, ss, &.{ 248320, @divExact(k, 64) }) or !std.mem.eql(c_int, ss, mlx.getShape(bi))) return null;
     const kernel = blk: {
         if (mtp_coarse_pairs_kernel) |value| break :blk value;
         const ins = [_][*:0]const u8{ "x", "w", "sc", "bi", "K_size", "N_size" };
@@ -107,7 +108,7 @@ pub fn mtpCoarsePairs(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc:
         mtp_coarse_pairs_cfgs.put(xs[0], .{value});
         break :blk value;
     };
-    const values = [_]mlx.mlx_array{ x, w, sc, bi, cachedScalarInt(2560), cachedScalarInt(248320) };
+    const values = [_]mlx.mlx_array{ x, w, sc, bi, cachedScalarInt(k), cachedScalarInt(248320) };
     const iv = mlx.mlx_vector_array_new_data(&values, values.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
@@ -179,7 +180,7 @@ pub fn verifyWideProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_arra
     const m = xs[1];
     const k = xs[2];
     const n = ws[0];
-    if ((k != 640 and k != 2560 and k != 6144) or n < 8 or @mod(n, 8) != 0 or ws[1] != @divExact(k, 4) or ss[0] != n or ss[1] != @divExact(k, 64) or !std.mem.eql(c_int, ss, mlx.getShape(bi))) return null;
+    if ((k != 512 and k != 640 and k != 2048 and k != 2560 and k != 4096 and k != 6144) or n < 8 or @mod(n, 8) != 0 or ws[1] != @divExact(k, 4) or ss[0] != n or ss[1] != @divExact(k, 64) or !std.mem.eql(c_int, ss, mlx.getShape(bi))) return null;
     const kernel = blk: {
         if (verify_wide_kernel) |value| break :blk value;
         const ins = [_][*:0]const u8{ "x", "w", "sc", "bi" };
@@ -249,10 +250,10 @@ fn verifyJoinedProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array,
     const n = ws[0];
     const wide = kind != .shared;
     const shape_ok = switch (kind) {
-        .shared => (k == 2560 and n == 640) or (k == 640 and n == 2560),
-        .gdn => (k == 2560 and (n == 10240 or n == 6144 or n == 48)) or (k == 6144 and n == 2560),
-        .lm_head => k == 2560 and n == 248320,
-        .attention => (k == 2560 and (n == 12288 or n == 512)) or (k == 6144 and n == 2560),
+        .shared => (k == 2560 and n == 640) or (k == 640 and n == 2560) or (k == 2048 and n == 512) or (k == 512 and n == 2048),
+        .gdn => (k == 2560 and (n == 10240 or n == 6144 or n == 48)) or (k == 6144 and n == 2560) or (k == 2048 and (n == 8192 or n == 4096 or n == 32)) or (k == 4096 and n == 2048),
+        .lm_head => (k == 2560 or k == 2048) and n == 248320,
+        .attention => (k == 2560 and (n == 12288 or n == 512)) or (k == 6144 and n == 2560) or (k == 2048 and (n == 8192 or n == 512)) or (k == 4096 and n == 2048),
     };
     if (!shape_ok) return null;
     const qp = affineParamsFromGeometry(w, sc, @intCast(k)) orelse return null;
@@ -270,7 +271,7 @@ fn verifyJoinedProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array,
         total += width;
     }
     if (total != xs[1] or total > (if (wide) @as(c_int, 12) else 24)) return null;
-    if (total == 12 and n >= 2560 and qp.bits == 8 and qp.group_size == 64) {
+    if (total == 12 and n >= 2048 and qp.bits == 8 and qp.group_size == 64) {
         if (try verifyWideProjection(s, x, w, sc, bi, 6)) |value| {
             mtp_verify_kernel_calls[0] +%= 1;
             const Once = struct {

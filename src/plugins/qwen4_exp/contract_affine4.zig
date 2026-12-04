@@ -497,6 +497,13 @@ pub fn register(set: *kc.Set) !void {
     try add(set, "moe_affine4 gate+up bf16 3-bit (top-6 + an ungated shared slice)", .gateup, .ungated, 3, &.{.{ .rows = 6, .n = 256, .k = 1024 }});
     try add(set, "moe_affine4 down+reduce bf16 3-bit (top-8, no shared expert)", .downred, .none, 3, &.{.{ .rows = 8, .n = 2048, .k = 768 }});
     try add(set, "moe_affine4 down+reduce bf16 3-bit (top-6 + an ungated shared slice)", .downred, .ungated, 3, &.{.{ .rows = 6, .n = 1024, .k = 256 }});
+    // Qwen4-35B-A3B's 8-bit pack: top-8 of 512-wide experts over hidden 2048, a gated shared expert; the other widths.
+    try add(set, "moe_affine4 gate+up bf16 8-bit (top-8, 512 x 2048)", .gateup, .none, 8, &.{.{ .rows = 8, .n = 512, .k = 2048 }});
+    try add(set, "moe_affine4 down+reduce bf16 8-bit (top-8, a gated shared expert)", .downred, .gated, 8, &.{.{ .rows = 8, .n = 2048, .k = 512 }});
+    inline for (.{ 2, 5, 6 }) |b| {
+        try add(set, std.fmt.comptimePrint("moe_affine4 gate+up bf16 {d}-bit (top-8, 512 x 2048)", .{b}), .gateup, .none, b, &.{.{ .rows = 8, .n = 512, .k = 2048 }});
+        try add(set, std.fmt.comptimePrint("moe_affine4 down+reduce bf16 {d}-bit (top-8, a gated shared expert)", .{b}), .downred, .gated, b, &.{.{ .rows = 8, .n = 2048, .k = 512 }});
+    }
 }
 
 // ── tests ──
@@ -504,7 +511,7 @@ pub fn register(set: *kc.Set) !void {
 test "kernel contract qwen4_exp: the affine-4 launches, chained, are moe_affine4.decode's bytes" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = std.testing.allocator;
-    for ([_]u32{ 4, 3 }) |bits| for ([_]Shared{ .none, .gated, .ungated }) |sh| {
+    for ([_]u32{ 4, 3, 8, 2, 5, 6 }) |bits| for ([_]Shared{ .none, .gated, .ungated }) |sh| {
         var k = Affine4.init(a, .gateup, sh, bits);
         defer k.deinit();
         k.both = true;

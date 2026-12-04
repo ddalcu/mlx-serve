@@ -65,7 +65,7 @@ pub fn verifyRowsJoined(
     var total: c_int = 0;
     for (inputs, 0..) |input, i| {
         const shape = mlx.getShape(input);
-        if (shape.len != 3 or shape[0] != 1 or shape[2] != 2560 or shape[1] < 2 or shape[1] > 6) return null;
+        if (shape.len != 3 or shape[0] != 1 or shape[2] != self.config.hidden_size or shape[1] < 2 or shape[1] > 6) return null;
         widths[i] = shape[1];
         total += shape[1];
     }
