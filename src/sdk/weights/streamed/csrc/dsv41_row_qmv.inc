@@ -7,7 +7,8 @@
 // grid of M rows gives every row the one-row call's bits, the weights read once per output tile by the M threadgroups
 // the GPU runs side by side. This primitive is that launch, bound as MLX's `qmv()` binds it (quantized.cpp), against
 // the pinned MLX's metallib: no MLX change, no source compiled at run time. Batched (`[B, M, K]` against `[B, N, K']`)
-// as MLX's `_batch_1` kernel (wo_a's groups). Included by mlx_alloc_shim.cpp (a fixed list of csrc files).
+// as MLX's `_batch_1` kernel (wo_a's groups). Included by mlx_alloc_shim.cpp (a fixed list of csrc files), and by
+// dsv41_row_qmv.cpp, which the plugin kit ships.
 //
 // A workaround for how the pinned MLX dispatches M > 1. It binds MLX internals: the `qmv_fast` kernel's name, its
 // buffer order and its tile (`results_per_simdgroup = 4`). decode/exact_test.zig's row-qmv bit test (the default suite,

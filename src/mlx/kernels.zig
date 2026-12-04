@@ -87,7 +87,7 @@ pub fn resolve(text: [*:0]const u8) [*:0]const u8 {
     return resolveHere(text);
 }
 
-fn resolveHere(text: [*:0]const u8) callconv(.c) [*:0]const u8 {
+pub fn resolveHere(text: [*:0]const u8) callconv(.c) [*:0]const u8 {
     if (!env_read) {
         env_read = true;
         if (env.get(.MLX_SERVE_KERNEL_DIR)) |dir| overrides = .{ .root = std.mem.span(dir) };
