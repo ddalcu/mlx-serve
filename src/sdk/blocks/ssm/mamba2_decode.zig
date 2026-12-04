@@ -162,7 +162,7 @@ pub fn groupNorm(x: mlx.mlx_array, w: mlx.mlx_array, eps: mlx.mlx_array, groups:
     if (sh.len != 3) return null;
     const rows = sh[0] * sh[1];
     const xd = sh[2];
-    if (@rem(xd, groups) != 0) return null;
+    if (groups <= 0 or @rem(xd, groups) != 0) return null;
     const gs = @divExact(xd, groups);
     if (@rem(gs, 128) != 0 or gs > 4096) return null; // GS/4 threads, whole simdgroups
     const dt = mlx.mlx_array_dtype(x);
