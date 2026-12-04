@@ -825,9 +825,15 @@ final class LocalizationTests: XCTestCase {
             assertResolves(field.explainer, "server flag explainer (\(name))", keys: keys)
         }
         assertResolves(ContextSizeDisplay.formatTokens(0), "context auto label", keys: keys)
+        assertResolves("Off", "memory picker off option", keys: keys)
+        assertResolves("%@ context, KV %@", "live context row", keys: keys)
+        assertResolves("Native multi-token-prediction head loaded — faster decode via speculative decoding",
+                       "MTP badge help", keys: keys)
+        assertResolves("Could not reset generation defaults: %@", "reset failure", keys: keys)
         assertResolves("Update failed: %@", "update failed", keys: keys)
         assertResolves("Releases are published at github.com/%@/releases.", "releases url note", keys: keys)
-        for copy in ["orientation.landscape", "Matching %@", "the source image", "source size",
+        for copy in ["orientation.landscape", "Square", "Portrait",
+                     "Matching %@", "the source image", "source size",
                      "largest", "large", "medium", "small", "smallest"] {
             assertResolves(copy, "resolution menu copy", keys: keys)
         }
