@@ -534,7 +534,10 @@ fn admitImport(sch: *Scheduler, cfg: *const ModelConfig, hc: *prefix_cache_mod.H
         port.claim(.peer_import_tail, &.{ .ctx = &probe, .fits = ImportClaim.fits, .bytes = peak, .owner = owner }) == .admit
     else blk: {
         var c: ImportClaim = .{ .probe = &probe, .hc = hc, .seq_tokens = @intCast(env.ids.len) };
-        break :blk port.claim(.peer_import, &.{ .ctx = &c, .fits = ImportClaim.fitsNow, .fits_alone = ImportClaim.fitsAlone, .hooks = .{ .evict = ImportClaim.evict }, .bytes = peak, .owner = owner }) == .admit;
+        const ok = port.claim(.peer_import, &.{ .ctx = &c, .fits = ImportClaim.fitsNow, .fits_alone = ImportClaim.fitsAlone, .hooks = .{ .evict = ImportClaim.evict }, .bytes = peak, .owner = owner }) == .admit;
+        // Residency is republished once a claim got past its refuse-first check, evicted or not.
+        if (ok or c.alone_ok) publishHotCacheResidency(sch);
+        break :blk ok;
     };
     // The import runs as the owner's one pass; its caller finishes the owner when the import ends.
     if (admitted) port.pass(owner);
@@ -546,6 +549,8 @@ const ImportClaim = struct {
     probe: *prefill_mod.ModuleImportProbe,
     hc: *prefix_cache_mod.HotPrefixCache,
     seq_tokens: u64,
+    /// The refuse-first check ran and passed.
+    alone_ok: bool = false,
 
     fn fits(ctx: *anyopaque) bool {
         return prefill_mod.ModuleImportProbe.fits(ctx);
@@ -557,13 +562,12 @@ const ImportClaim = struct {
     fn fitsAlone(ctx: *anyopaque) bool {
         const c: *ImportClaim = @ptrCast(@alignCast(ctx));
         const p = c.probe;
-        return p.peak <= prefillHeadroomNow(p.cfg, stagedHostBytes(p.sch) -| p.body_bytes) +| c.hc.residentBytes();
+        c.alone_ok = p.peak <= prefillHeadroomNow(p.cfg, stagedHostBytes(p.sch) -| p.body_bytes) +| c.hc.residentBytes();
+        return c.alone_ok;
     }
     fn evict(ctx: *anyopaque, g: port.Grant, _: bool) bool {
         const c: *ImportClaim = @ptrCast(@alignCast(ctx));
-        const report = c.hc.evictLruToAdmit(g, c.seq_tokens, c.probe, prefill_mod.ModuleImportProbe.fits, false);
-        publishHotCacheResidency(c.probe.sch);
-        return report.admitted;
+        return c.hc.evictLruToAdmit(g, c.seq_tokens, c.probe, prefill_mod.ModuleImportProbe.fits, false).admitted;
     }
 };
 

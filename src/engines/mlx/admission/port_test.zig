@@ -112,11 +112,13 @@ const World = struct {
     }
 };
 
-// ── main before the port: the decision each call site took, step for step ──
+// ── main before the port: the decision each call site took, step for step, at 82f8b2664 ──
+// This proves the policy against main's decision at each site. That the call sites hand the port main's inputs and
+// keep main's side effects is proved by main's own tests run on main and on the port alike (the window step).
 
 fn mainBefore(site: port.Site, w: *World) port.Verdict {
     return switch (site) {
-        // prefill.zig: embeddings, media residency, take over a shared restore, evict keeping it, drop the restore and
+        // prefill.zig:432-523: embeddings, media residency, take over a shared restore, evict keeping it, drop the restore and
         // evict again, refuse.
         .prompt => blk: {
             var fits = w.fitsNow();
@@ -133,7 +135,7 @@ fn mainBefore(site: port.Site, w: *World) port.Verdict {
             }
             break :blk if (fits) .admit else .refuse;
         },
-        // admitPrompt: fits, else admit on the inference thread's credit or a shared prefix, else unload idle models
+        // admit.zig:222-283 admitPrompt: fits, else admit on the inference thread's credit or a shared prefix, else unload idle models
         // oldest first until it fits.
         .prompt_precheck => blk: {
             if (w.fitsNow()) break :blk .admit;
@@ -142,37 +144,37 @@ fn mainBefore(site: port.Site, w: *World) port.Verdict {
             while (!w.fitsNow()) if (!w.unloadOne()) break :blk .refuse;
             break :blk .admit;
         },
-        // slotHoldsForMemory: back to pending only without a fit and with company.
+        // pending.zig:17-41 slotHoldsForMemory: back to pending only without a fit and with company.
         .prompt_hold => if (!w.fitsNow() and w.company) .wait else .admit,
-        // restoreDiskModule, admitModuleStaging: evict until the peak fits.
+        // prefill.zig:129 restoreDiskModule, budget.zig:264-271 admitModuleStaging: evict until the peak fits.
         .module_restore, .ssd_staging => if (w.evictPass(false)) .admit else .refuse,
-        // admitImport: refused before any eviction when the room and the whole cache cannot hold it.
+        // peer_transfer.zig:512-521 admitImport: refused before any eviction when the room and the whole cache cannot hold it.
         .peer_import => blk: {
             if (w.need > w.room() +| w.resident()) break :blk .refuse;
             break :blk if (w.evictPass(false)) .admit else .refuse;
         },
-        // the tail, the export read-back, the receiver check, the upload pre-check: the room as it is.
+        // peer_transfer.zig:516 the tail, :239 the export read-back, :458 the receiver check, request.zig:281-304 the upload pre-check: the room as it is.
         .peer_import_tail, .peer_export_readback, .peer_export_receiver, .peer_import_upload => if (w.fitsNow()) .admit else .refuse,
-        // ensureLoaded: try, and on a memory refusal unload one idle model and try again. planEvictionsLocked:
-        // while the caps do not hold, plan out the oldest idle model; none left refuses.
+        // scheduler.zig:808-835 ensureLoaded: try, and on a memory refusal unload one idle model and try again. planEvictionsLocked:
+        // (registry.zig:1244-1281) while the caps do not hold, plan out the oldest idle model; none left refuses.
         .load_retry, .registry_gate => blk: {
             while (!w.fitsNow()) if (!w.unloadOne()) break :blk .refuse;
             break :blk .admit;
         },
-        // makeRoomInRam: nothing when it fits or when every idle model cannot make it fit; else the fewest, oldest first.
+        // load_requests.zig:68-83 makeRoomInRam: nothing when it fits or when every idle model cannot make it fit; else the fewest, oldest first.
         .load_ram => blk: {
             if (w.fitsNow()) break :blk .admit;
             if (w.room() +| w.idleTotal() < w.need) break :blk .refuse;
             while (!w.fitsNow()) _ = w.unloadOne();
             break :blk .admit;
         },
-        // availForLoad: a load that would be refused makes the media residency let go.
+        // preflight.zig:241-253 availForLoad: a load that would be refused makes the media residency let go.
         .load_preflight => blk: {
             if (w.fitsNow()) break :blk .admit;
             if (w.mediaStep(1).?) if (w.fitsNow()) break :blk .admit;
             break :blk .refuse;
         },
-        // the export copies and a media job: main never checked them.
+        // peer_transfer.zig:357, :409 the export copies and media_runner.zig:99 a media job: main never checked them.
         .peer_export_copy, .media_job => .admit,
         else => unreachable,
     };

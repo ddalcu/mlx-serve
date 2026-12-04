@@ -124,13 +124,14 @@ pub const ModuleImportProbe = struct {
             }
             fn evict(ctx: *anyopaque, g: port.Grant, _: bool) bool {
                 const c: *@This() = @ptrCast(@alignCast(ctx));
-                const admitted = c.hc.evictLruToAdmit(g, c.seq_tokens, c.probe, ModuleImportProbe.fits, false).admitted;
-                publishHotCacheResidency(c.probe.sch);
-                return admitted;
+                return c.hc.evictLruToAdmit(g, c.seq_tokens, c.probe, ModuleImportProbe.fits, false).admitted;
             }
         };
         var claim: Claim = .{ .probe = self, .hc = hc, .seq_tokens = seq_tokens };
-        return port.claim(site, &.{ .ctx = &claim, .fits = Claim.fitsNow, .hooks = .{ .evict = Claim.evict }, .bytes = self.peak, .owner = owner }) == .admit;
+        const admitted = port.claim(site, &.{ .ctx = &claim, .fits = Claim.fitsNow, .hooks = .{ .evict = Claim.evict }, .bytes = self.peak, .owner = owner }) == .admit;
+        // Residency is republished after every restore claim, evicted or not.
+        publishHotCacheResidency(self.sch);
+        return admitted;
     }
 };
 
