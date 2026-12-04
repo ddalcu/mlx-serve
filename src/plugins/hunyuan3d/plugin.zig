@@ -359,6 +359,40 @@ test "hunyuan3d: a job whose GPU stage latched a failure is refused by class, ne
     try testing.expectEqualStrings("generation failed", v.why.slice());
 }
 
+test "hunyuan3d: an SDF chunk whose eval fails is an error, never an unevaluated array for the host to read" {
+    if (mlx.virtualGpu()) return error.SkipZigTest;
+    mlx.installErrorHandler();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try MediaPack(@This()).open(arena.allocator());
+    defer pack.close();
+    const e: *Engine = @ptrCast(@alignCast(pack.engine));
+    const dec = &e.m.vae;
+    const s = dec.s;
+    var set = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(set);
+    try mlx.check(mlx.mlx_zeros(&set, &[_]c_int{ 1, 8, @intCast(dec.cfg.vae_width) }, 3, .float16, s));
+    var kv = try hy3d.geoDecodePrepare(dec, set);
+    defer kv.deinit();
+    // Queries cut from an array no Metal buffer can hold: the graph builds, its eval fails.
+    var zeros = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(zeros);
+    try mlx.check(mlx.mlx_zeros(&zeros, &[_]c_int{ 1 << 20, 1 << 20, 64 }, 3, .float32, s));
+    var huge = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(huge);
+    try mlx.check(mlx.mlx_contiguous(&huge, zeros, false, s));
+    var cut = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cut);
+    try mlx.check(mlx.mlx_slice(&cut, huge, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, 1, 24 }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+    var q = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q);
+    try mlx.check(mlx.mlx_reshape(&q, cut, &[_]c_int{ 1, 8, 3 }, 3, s));
+    var stale: [512]u8 = undefined;
+    _ = mlx.takeError(&stale);
+    defer _ = mlx.takeError(&stale);
+    try testing.expectError(error.MlxError, hy3d.geoDecodeChunk(dec, &kv, q));
+}
+
 test "hunyuan3d: a job on the tiny pack is a GLB; fields and a missing paint stage are refused by name" {
     if (mlx.virtualGpu()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
