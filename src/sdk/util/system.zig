@@ -264,10 +264,31 @@ pub const MachineFree = struct { idle: u64, request: u64 };
 /// Operator and test overrides of the machine's memory limits, shared across `-Dunits` so
 /// `mlx.applyWiredPolicy` (called from plugins too) honors `--gpu-ceiling-gib`, `--memory-preset`,
 /// and `MLX_SERVE_GPU_CEILING_MB`.
-pub const MemoryOverrides = struct { wired_limit_mb: ?u64 = null, static_ceiling: ?u64 = null, machine_free: ?MachineFree = null, device_working_set: ?u64 = null };
+pub const MemoryOverrides = struct {
+    wired_limit_mb: ?u64 = null,
+    static_ceiling: ?u64 = null,
+    machine_free: ?MachineFree = null,
+    device_working_set: ?u64 = null,
+    mlx: ?MlxMemory = null,
+    load_available: ?u64 = null,
+};
 pub const memory_overrides_shared = @import("shared.zig").Shared(MemoryOverrides, "memory_overrides", .{});
 pub inline fn memoryOverrides() *MemoryOverrides {
     return memory_overrides_shared.get();
+}
+
+/// MLX's own memory: bytes live arrays hold (`active`) and freed buffers its pool keeps for reuse (`pool`).
+pub const MlxMemory = struct { active: u64, pool: u64 };
+
+/// THE reading of MLX's memory every admission, ceiling and bill takes, or a test's planted one
+/// (`MemoryOverrides.mlx`): a test that read the live figure itself raced every free still in flight.
+pub fn memoryNow() MlxMemory {
+    if (memoryOverrides().mlx) |m| return m;
+    var active: usize = 0;
+    var pool: usize = 0;
+    _ = mlx.mlx_get_active_memory(&active);
+    _ = mlx.mlx_get_cache_memory(&pool);
+    return .{ .active = active, .pool = pool };
 }
 
 /// Metal's recommended working set, or a test's stand-in for it (`MemoryOverrides.device_working_set`).

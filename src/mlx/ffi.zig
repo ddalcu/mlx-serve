@@ -1147,16 +1147,10 @@ test "applyWiredPolicy reads load room, honors os-reserve and gpu-ceiling overri
     const saved_limit = setWiredLimit(0);
     defer _ = setWiredLimit(saved_limit);
 
-    var probe = mlx_array_new();
-    defer _ = mlx_array_free(probe);
-    try check(mlx_arange(&probe, 0, 4 << 20, 1, .float32, gpuStream()));
-    try check(mlx_array_eval(probe));
-    var active: usize = 0;
-    _ = mlx_get_active_memory(&active);
-    try std.testing.expect(active >= (16 << 20));
-    if (max_rec <= @as(usize, @intCast(@min(@as(u64, active) +| 2 * GiB, std.math.maxInt(usize))))) return error.SkipZigTest;
+    if (max_rec <= 3 * GiB) return error.SkipZigTest;
 
     system.memoryOverrides().static_ceiling = null;
+    system.memoryOverrides().mlx = .{ .active = 1 * GiB, .pool = 0 };
     system.osReserveOverride().* = null;
     lag_st.lag = .{};
 
@@ -1166,7 +1160,7 @@ test "applyWiredPolicy reads load room, honors os-reserve and gpu-ceiling overri
     try std.testing.expect(low_file.target.? < max_rec);
 
     const reapplied = applyWiredPolicy();
-    const expected_reapplied: usize = @intCast(@min(@as(u64, low_file.target.?), @as(u64, active)) + 2 * GiB);
+    const expected_reapplied: usize = @intCast(@min(@as(u64, low_file.target.?), 1 * GiB) + 2 * GiB);
     try std.testing.expectEqual(@as(?usize, expected_reapplied), reapplied.target);
     try std.testing.expect(reapplied.target.? > low_file.target.?);
 

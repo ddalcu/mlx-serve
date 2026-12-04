@@ -936,15 +936,22 @@ test "peer transfer session: a mismatched bundle refuses the tail and retains th
     try testing.expectEqual(@as(usize, 1), f.receiver.entry.prefix_cache.?.entries.items.len);
 }
 
+/// A planted box with room for the tail less one byte. Its MLX reading sits far above the live one: an admission that
+/// read the machine instead would see the room a free in flight leaves and take the tail.
 fn restrictHeadroomForTail(f: SessionBundleFixture) !void {
     var tail = try peer_wire.decode(testing.allocator, f.members[1].body);
     defer tail.deinit();
     var plan: abi.AuxImportPlan = .{};
     try testing.expect(driver.auxImportPlanDetails(&f.receiver.xfm, tail.plugin_header, &plan).isOk());
     const peak = try prefill_request.moduleImportPeak(plan.peak, tail.tensors) + f.members[1].body.len;
-    var active: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active);
-    memory_ceiling.overrides().* = .{ .static_ceiling = active + peak - 1, .wired_limit_mb = 0 };
+    const active: u64 = 64 << 30;
+    memory_ceiling.overrides().* = .{
+        .static_ceiling = active + peak - 1,
+        .device_working_set = active + peak,
+        .wired_limit_mb = 0,
+        .machine_free = .{ .idle = active + peak, .request = active + peak },
+        .mlx = .{ .active = active, .pool = 0 },
+    };
 }
 
 test "peer transfer session: a bundle with room for one entry keeps its boundary" {

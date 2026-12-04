@@ -638,6 +638,7 @@ test "the hot cache is sized against memory nobody holds, while requests may cou
     defer clearResolvedPrefixCacheMem();
     memory_ceiling.overrides().static_ceiling = 400 * GB;
     memory_ceiling.overrides().device_working_set = 400 * GB;
+    memory_ceiling.overrides().mlx = .{ .active = 0, .pool = 0 };
 
     var idle: u64 = 0;
     memory_ceiling.overrides().machine_free = .{ .idle = 80 * GB, .request = 80 * GB };
@@ -682,6 +683,7 @@ test "an auto context leaves its hot cache the share it was sized beside" {
     memory_ceiling.overrides().device_working_set = 16 * GB;
     memory_ceiling.overrides().wired_limit_mb = 0;
     memory_ceiling.overrides().machine_free = .{ .idle = 5 * GB, .request = 16 * GB };
+    memory_ceiling.overrides().mlx = .{ .active = 0, .pool = 0 };
 
     var idle: u64 = 0;
     http_server.serverState().server_config.max_context_size = 0;
