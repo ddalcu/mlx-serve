@@ -1061,7 +1061,15 @@ test "driver: a module-owned streamed plugin receives the configured KV precisio
 
 /// Loads the served pack at `model_dir` (`config.plugin` set) and returns the shell that forwards through it.
 pub fn load(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir: []const u8, s: mlx.mlx_stream) !Transformer {
-    return loadWith(io, a, config, model_dir, s, null);
+    return loadWithDist(io, a, config, model_dir, s, null);
+}
+
+/// `load` with explicit tensor-parallel collective hooks (`dist_ops`) for a worker rank.
+pub fn loadWithDist(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir: []const u8, s: mlx.mlx_stream, dist_ops: ?*const abi.DistOps) !Transformer {
+    if (config.plugin == null) return error.NotPluginServed;
+    if (!distributed.serves(model_dir) and dist_ops == null and !keepsAny(io, a, config.plugin.?, model_dir))
+        return loadTensors(io, a, config, model_dir, s, model.Weights.init(a), false, dist_ops);
+    return loadTensors(io, a, config, model_dir, s, try loadSplit(io, a, model_dir, config, null), true, dist_ops);
 }
 
 /// `load`; with `tower`, the vision tower's tensors load too and move into it (the engine's encoder reads them, the
@@ -1071,8 +1079,8 @@ pub fn loadWith(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_di
     // A table that keeps none of the pack's tensors reads its own (`LoadCtx.weights` null). A pack the cluster serves
     // still loads here: the load plans its split.
     if (tower == null and !distributed.serves(model_dir) and !keepsAny(io, a, config.plugin.?, model_dir))
-        return loadTensors(io, a, config, model_dir, s, model.Weights.init(a), false);
-    return loadTensors(io, a, config, model_dir, s, try loadSplit(io, a, model_dir, config, tower), true);
+        return loadTensors(io, a, config, model_dir, s, model.Weights.init(a), false, null);
+    return loadTensors(io, a, config, model_dir, s, try loadSplit(io, a, model_dir, config, tower), true, null);
 }
 
 /// Whether `b`'s table keeps a tensor the pack's index names (`WeightHooks.keep_key`); no hook or no index: it does.
@@ -1095,11 +1103,11 @@ pub fn loadMap(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
         m.deinit();
         return error.NotPluginServed;
     }
-    return loadTensors(io, a, config, model_dir, s, map, true);
+    return loadTensors(io, a, config, model_dir, s, map, true, null);
 }
 
 /// `lend`: the plugin is handed `map` (`LoadCtx.weights`), else null.
-fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir: []const u8, s: mlx.mlx_stream, map: model.Weights, lend: bool) !Transformer {
+fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir: []const u8, s: mlx.mlx_stream, map: model.Weights, lend: bool, worker_dist: ?*const abi.DistOps) !Transformer {
     const b = config.plugin.?;
     var res = Resident.adopt(map);
     // The model holds its own references: the map's go once the plugin has read it.
@@ -1121,6 +1129,13 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     const ask = servedAsk(config);
     var grant: abi.ContextGrant = .{};
     const abi_span: abi.LayerSpan = if (config.dist_span) |sp| .{ .first = sp.start, .count = sp.len() } else .{};
+    const tp_peer: ?*distributed.Peer = if (worker_dist == null and config.dist_shard != null and
+        plugin_config.supportsTensor(config, config.dist_shard.?.size) and distributed.serves(model_dir))
+        if (distributed.peer()) |p| (if (p.mode == .tensor) p else null) else null
+    else
+        null;
+    var rank0_dist: abi.DistOps = if (tp_peer) |p| distributed.makeDistOps(&p.link) else undefined;
+    const load_dist: ?*const abi.DistOps = worker_dist orelse if (tp_peer != null) &rank0_dist else null;
     const m = b.table.load(&.{
         .model_dir = abi.Str.of(model_dir),
         .dir = &dir,
@@ -1144,6 +1159,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
         .served_context = ask.tokens,
         .served_ask = ask.ask,
         .grant = &grant,
+        .dist = load_dist,
     }, &why) orelse {
         if (why.code == .too_large) {
             log.warn("[plugin] {s}: load refused: {s}\n", .{ b.table.name.slice(), why.why.slice() });
@@ -1198,10 +1214,11 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     // decode bit for bit: no row-exact claim, and no lane tiling (`tileLaneWeights`) under projections that read the
     // MLX layout.
     if (b.parsed.caps.lora and lora_stack.launchFor(model_dir).any()) xfm.config.row_exact_covered = false;
-    const dist_peer: ?*distributed.Peer = if (config.dist_span != null and plugin_config.tableDist(b.table) != null and distributed.serves(model_dir))
-        if (distributed.peer()) |p| (if (p.mode == .pipeline) p else null) else null
-    else
-        null;
+    const dist_peer: ?*distributed.Peer = tp_peer orelse
+        if (config.dist_span != null and plugin_config.tableDist(b.table) != null and distributed.serves(model_dir))
+            if (distributed.peer()) |p| (if (p.mode == .pipeline) p else null) else null
+        else
+            null;
     const bound = try a.create(Bound);
     bound.* = .{ .table = b.table, .model = m, .drafters = caps.dflash_capture and trunk, .trunk = trunk, .dist_peer = dist_peer };
     bind(bound, &b.parsed);
@@ -1467,6 +1484,62 @@ fn forwardDistPipeline(
     out.owed = out_pre.owed;
 }
 
+/// Rank 0 tensor-parallel forward: broadcasts the step's tokens/position/mode to every worker rank, then runs
+/// `table.forward` in lockstep over the group's JACCL collectives (capturing rank 0's `capture_layers` for DFlash/DSpark).
+fn forwardDistTensor(
+    a: std.mem.Allocator,
+    table: *const abi.ModelTable,
+    m: *anyopaque,
+    f: *const abi.Forward,
+    token_ids: Array,
+    offset: usize,
+    peer: *distributed.Peer,
+    out: *abi.ForwardOut,
+    captured: []abi.Array,
+    s: mlx.mlx_stream,
+) !void {
+    const n: usize = @intCast(f.rows);
+    var stack_toks: [256]u32 = undefined;
+    const toks: []u32 = if (n <= stack_toks.len) stack_toks[0..n] else try a.alloc(u32, n);
+    defer if (n > stack_toks.len) a.free(toks);
+
+    var ids_i32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ids_i32);
+    if (mlx.mlx_array_dtype(token_ids) == .int32) {
+        try mlx.check(mlx.mlx_array_set(&ids_i32, token_ids));
+    } else {
+        try mlx.check(mlx.mlx_astype(&ids_i32, token_ids, .int32, s));
+    }
+    try mlx.check(mlx.mlx_array_eval(ids_i32));
+    const ptr = mlx.mlx_array_data_int32(ids_i32) orelse return error.PluginForwardFailed;
+    for (0..n) |i| toks[i] = @intCast(ptr[i]);
+
+    try distributed.broadcastPluginTpStep(peer, f.mode, f.logits, offset, toks);
+
+    var f_tp = f.*;
+    f_tp.tokens = .of(toks);
+    f_tp.ids = .{};
+    if (f_tp.logits == .none) f_tp.want_hidden = true;
+    const v = table.forward(m, &f_tp, out);
+    if (!v.isOk()) {
+        freeOut(out, captured);
+        log.err("[plugin] {s}: dist tensor forward failed: {s}\n", .{ table.name.slice(), v.why.slice() });
+        return if (v.code == .too_large) error.PromptPastServedContext else error.PluginForwardFailed;
+    }
+    // Always drain this step's collectives before returning so rank 0 never broadcasts the next OP_PLUGIN_TP
+    // (or drops an unused warmup/prefill logits tensor) while workers are still inside this step's all_sum.
+    {
+        const eval_vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(eval_vec);
+        if (out.logits.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, .{ .ctx = out.logits.ctx });
+        if (out.hidden.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, .{ .ctx = out.hidden.ctx });
+        for (captured) |c| if (c.ctx != null) {
+            _ = mlx.mlx_vector_array_append_value(eval_vec, .{ .ctx = c.ctx });
+        };
+        if (mlx.mlx_vector_array_size(eval_vec) > 0) try mlx.check(mlx.mlx_eval(eval_vec));
+    }
+}
+
 /// `forwardWith` for a served model: logits `[1, rows, vocab]` as the legacy forward returns them (the final-normed
 /// hidden instead under `skip_lm_head`), with the capture targets `ctx` names filled.
 pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array) !Array {
@@ -1547,11 +1620,16 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
     };
     if (ctx.prefill) ctx.adopt_slot = 0;
     var out: abi.ForwardOut = .{ .captured = &captured };
-    const dist_hooks = if (b.dist_peer != null) plugin_config.tableDist(b.table) else null;
-    if (dist_hooks) |dist| {
+    if (b.dist_peer) |peer| {
         intree.enter(ctx);
         defer intree.leave();
-        try forwardDistPipeline(b.table, b.model, dist, &f, base, b.dist_peer.?, &out, captured[0..ids.len]);
+        if (peer.mode == .tensor) {
+            try forwardDistTensor(xfm.allocator, b.table, b.model, &f, token_ids, base, peer, &out, captured[0..ids.len], xfm.s);
+        } else if (plugin_config.tableDist(b.table)) |dist| {
+            try forwardDistPipeline(b.table, b.model, dist, &f, base, peer, &out, captured[0..ids.len]);
+        } else {
+            return error.DistArchUnsupported;
+        }
     } else {
         intree.enter(ctx);
         const v = b.table.forward(b.model, &f, &out);
@@ -3394,11 +3472,13 @@ test "plugin driver forward routes through DistHooks.serve when dist_peer is set
     const token_ids = mlx.mlx_array_new_data(&tok_vals, &[_]c_int{ 1, 1 }, 2, .int32);
     defer _ = mlx.mlx_array_free(token_ids);
 
+    var fake_peer: distributed.Peer = undefined;
+    fake_peer.mode = .pipeline;
     var rm: RouteModel = .{};
     var bound: Bound = .{
         .table = &RouteModel.table,
         .model = &rm,
-        .dist_peer = @ptrFromInt(0x1000),
+        .dist_peer = &fake_peer,
     };
     try t.expectError(error.PluginForwardFailed, forward(&xfm, &bound, &ctx, token_ids));
     try t.expectEqual(@as(u32, 1), rm.dist_stage1_calls);

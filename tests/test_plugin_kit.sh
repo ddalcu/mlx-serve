@@ -58,8 +58,8 @@ check "plugin check passes the new plugin" "$(mlxs plugin check "$SCRATCH/toy" >
 PACK="$SCRATCH/models/t/example"
 mlxs plugin fixture "$DYLIB" "$PACK" >/dev/null 2>&1
 check "plugin fixture writes a pack" "$([ -f "$PACK/config.json" ] && [ -f "$PACK/tokenizer.json" ] && echo 1 || echo 0)"
-OUT="$(mlxs plugin check "$DYLIB" --model "$PACK" 2>&1)"
-check "plugin check --model: conformant, claims and parses the pack" "$(echo "$OUT" | grep -q 'claims and parses' && echo 1 || echo 0)"
+mlxs plugin check "$DYLIB" --model "$PACK" >"$SCRATCH/check.log" 2>&1
+check "plugin check --model into a file: conformant, claims and parses the pack" "$(grep -q 'passes the conformance suite' "$SCRATCH/check.log" && grep -q 'claims and parses' "$SCRATCH/check.log" && echo 1 || echo 0)"
 mlxs plugin install "$DYLIB" >/dev/null 2>&1
 RECEIPT="$FAKE_HOME/.mlx-serve/plugins/_example.json"
 SHA="$(shasum -a 256 "$FAKE_HOME/.mlx-serve/plugins/_example.dylib" 2>/dev/null | cut -d' ' -f1)"

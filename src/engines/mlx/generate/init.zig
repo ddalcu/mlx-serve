@@ -37,7 +37,7 @@ const decodeShareCapped = @import("prefill_chunk.zig").decodeShareCapped;
 const dsparkArmFor = @import("../spec/dspark.zig").dsparkArmFor;
 const dsparkEnabled = @import("../spec/dspark.zig").dsparkEnabled;
 const dsparkPolicy = @import("../spec/dspark.zig").dsparkPolicy;
-const effectiveMtpHistoryWindow = @import("prefill_chunk.zig").effectiveMtpHistoryWindow;
+const effectiveMtpHistoryWindowFor = @import("prefill_chunk.zig").effectiveMtpHistoryWindowFor;
 const effectivePrefillChunk = @import("prefill_chunk.zig").effectivePrefillChunk;
 const effectiveSsmCheckpointStride = @import("prefill_chunk.zig").effectiveSsmCheckpointStride;
 const firstTokenLogprobs = @import("../sampling/logprobs.zig").firstTokenLogprobs;
@@ -410,7 +410,7 @@ pub fn initWithOptions(
         // Last-window MTP history: chunks entirely before the window skip
         // the full-hidden capture AND the head forward (see
         // mtp.SUGGESTED_HISTORY_WINDOW). 0 = capture every chunk.
-        const mtp_hist_window = effectiveMtpHistoryWindow(prefix_len, generate_mod.mtp_history_window_override);
+        const mtp_hist_window = effectiveMtpHistoryWindowFor(prefix_len, generate_mod.mtp_history_window_override, xfm.config.indexer_budget > 0);
 
         // Reserve the whole request's cache capacity before the first chunk writes: a grow
         // is not in place, so a long prefill's peak carried a second copy of everything so
@@ -431,6 +431,11 @@ pub fn initWithOptions(
             if (xfm.qwen4Trunk()) |t| if (t.qwen4_mtp) |*m| &m.entry else null else null,
             @intCast(reserved_tokens),
         );
+
+        // A one-chunk prompt joins the batched prefill: its forwards and snapshot come back as rows.
+        if (options.prefill_rows) |group| if (options.write_through_hook == null and
+            (loop_end == 0 or nextChunkEnd(0, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid) == loop_end))
+            try group.arrive(xfm, allocator, &ctx, ids_i32[0..loop_end], ids_i32[loop_end..], if (want_ssm_cp and loop_end > 0) ssm_cp_offset + loop_end else null);
 
         var pos: usize = 0;
         if (options.prefill_expected) |e| e.store(@intCast(loop_end), .monotonic);
@@ -600,7 +605,7 @@ pub fn initWithOptions(
             // already-resident state.
             const abs_end_for_cp2 = end + ssm_cp_offset;
             if (want_ssm_cp and ssmCapturePos(ssm_cp_stride, abs_end_for_cp2, dense_low_grid)) {
-                const cp = try captureSsmCheckpoint(allocator, ctx.ssm_entries.?, abs_end_for_cp2, xfm.s);
+                const cp = try snapshotAt(allocator, &ctx, abs_end_for_cp2, xfm.s);
                 fileCheckpoint(allocator, &ssm_checkpoints, cp, options.ssm_checkpoint_max, cp_thin, options.ssm_low_anchors) catch |e| {
                     var doomed = cp;
                     doomed.deinit(allocator);
@@ -709,7 +714,7 @@ pub fn initWithOptions(
                 // may have been a stride-aligned one (already evaluated)
                 // or a partial tail (also evaluated). The snapshot is a
                 // cheap refcount-share.
-                const cp = try captureSsmCheckpoint(allocator, ctx.ssm_entries.?, final_abs, xfm.s);
+                const cp = try snapshotAt(allocator, &ctx, final_abs, xfm.s);
                 fileCheckpoint(allocator, &ssm_checkpoints, cp, options.ssm_checkpoint_max, cp_thin, options.ssm_low_anchors) catch |e| {
                     var doomed = cp;
                     doomed.deinit(allocator);
@@ -841,7 +846,7 @@ pub fn initWithOptions(
     if (tail_mtp_capture) {
         const prefix_len = prompt_ids.len - 1;
         const ends: []const u64 = if (whole_plan) |wp| wp.spans else &.{};
-        const hist_window = effectiveMtpHistoryWindow(prefix_len, generate_mod.mtp_history_window_override);
+        const hist_window = effectiveMtpHistoryWindowFor(prefix_len, generate_mod.mtp_history_window_override, xfm.config.indexer_budget > 0);
         var lo: usize = final_start;
         var k: usize = 0;
         while (lo < prefix_len) : (k += 1) {
@@ -1240,6 +1245,12 @@ pub fn initWithOptions(
 
     attachCp(&gen, &ssm_checkpoints, &ring_tail, allocator);
     return gen;
+}
+
+/// The SSM snapshot at `pos`: a batched prefill's, taken before its tails ran, else the live state's.
+fn snapshotAt(allocator: std.mem.Allocator, ctx: *ForwardCtx, pos: usize, s: mlx.mlx_stream) !SSMCheckpoint {
+    if (ctx.prefilled) |row| if (row.takeCheckpoint(pos)) |cp| return cp;
+    return captureSsmCheckpoint(allocator, ctx.ssm_entries.?, pos, s);
 }
 
 // ── tests ──

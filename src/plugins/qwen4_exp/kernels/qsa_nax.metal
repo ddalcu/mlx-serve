@@ -1,15 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // Ported from oMLX (jundot/omlx) omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/qsa_nax.py @ d6b2b92.
 // One query and KV head per threadgroup; selected blocks ascend before the causal tail.
+// PAIR (GQA 8): rows fm + 8 of the tile are query t + 1's heads; the pair walks the union of the two
+// rows' block lists, merged in threadgroup memory, each row masking the keys it did not select.
     // Grid: (query, KV head); 2 simdgroups: sg = which 128-dim half of D.
     // Tensor-unit fragments (MLX NAX layout): each lane holds rows (fm, fm + 8)
-    // x columns (fn .. fn + 3) of a 16x16 fragment. Rows are the 12 heads of
-    // the query (rows 12..15 idle); columns of S are keys.
+    // x columns (fn .. fn + 3) of a 16x16 fragment. Rows are the GQA (8..16)
+    // heads of the query, the rest idle; columns of S are keys.
     constexpr int D = 256;
     constexpr int TDH = 8;      // 16-wide head-dim fragments per half
     constexpr int SB = 8;       // blocks (4 tokens each) per step: 32 keys
     constexpr int PV_K = PV_TERMS == 2 ? 32 : 16;
+    static_assert(!PAIR || GQA == 8, "a paired tile holds two queries of 8 heads");
     threadgroup float xchg[2][8 * 32];
+    threadgroup uint uni[PAIR ? 2 * TOPK + 2 : 1];
+    threadgroup ushort dpre[PAIR ? TOPK + 2 : 1];
+    threadgroup int sg_tot[2];
 
     const int tq = int(threadgroup_position_in_grid.x);
     const int kvh = int(threadgroup_position_in_grid.y);
@@ -22,15 +28,16 @@
     const int qL = q_shape[2], kL = k_shape[2];
     const int bb = int(threadgroup_position_in_grid.z);
     const float scale2 = scl[0] * 1.44269504089f;
-    const int p = kL - qL + tq;
+    const int t0 = PAIR ? 2 * tq : tq;           // the tile's (first) query
+    const bool has1 = PAIR && t0 + 1 < qL;       // a paired tile's second query (an odd S's last row has none)
+    const int p = kL - qL + t0;
     const int complete = (p + 1) >> 2;
     const int nsel = min(TOPK, complete);        // valid selected blocks
     const int ntail = p + 1 - (complete << 2);   // 0..3 tail tokens
-    const int U = nsel + (ntail > 0 ? 1 : 0);    // blocks: selection, then tail
-    const int nsteps = (U + SB - 1) / SB;
-    const bool r1_ok = fm + 8 < GQA;             // row fm + 8 is a real head
+    const bool r1_ok = PAIR ? has1 : fm + 8 < GQA; // row fm + 8 is a real head (of query t0 + 1 when paired)
     const int h0 = kvh * GQA + fm;
-    const int h1 = kvh * GQA + (r1_ok ? fm + 8 : fm);
+    const int h1 = PAIR ? h0 : kvh * GQA + (r1_ok ? fm + 8 : fm);
+    const int t1 = has1 ? t0 + 1 : t0;
 
     // Strides (elements): q [1, H, Lq, D], k/v [1, KVH, kL, D]; the last dim is
     // contiguous and rows are 16-byte aligned. Head dims are permuted per lane:
@@ -43,9 +50,82 @@
     const short fcol = 2 * fn;
     const device bfloat* kb = (const device bfloat*)k + bb * k_strides[0] + kvh * k_strides[1] + dh * 128 + fcol;
     const device bfloat* vb = (const device bfloat*)v + bb * v_strides[0] + kvh * v_strides[1] + dh * 128 + fcol;
-    const device bfloat* qp0 = (const device bfloat*)q + bb * q_strides[0] + h0 * sqh + tq * sql + dh * 128 + fcol;
-    const device bfloat* qp1 = (const device bfloat*)q + bb * q_strides[0] + h1 * sqh + tq * sql + dh * 128 + fcol;
-    const device int* blk = blocks + bb * blocks_strides[0] + tq * blocks_strides[1];
+    const device bfloat* qp0 = (const device bfloat*)q + bb * q_strides[0] + h0 * sqh + t0 * sql + dh * 128 + fcol;
+    const device bfloat* qp1 = (const device bfloat*)q + bb * q_strides[0] + h1 * sqh + t1 * sql + dh * 128 + fcol;
+    const device int* blk = blocks + bb * blocks_strides[0] + t0 * blocks_strides[1];
+
+    // Blocks to walk: the selection then the tail; paired, the ascending union of both rows' lists (each list
+    // the selection then the tail), an entry the block | row 0's visible tokens << 24 | row 1's << 27.
+    int U = nsel + (ntail > 0 ? 1 : 0);
+    if (PAIR) {
+      const int tid = dh * 32 + lane;
+      const device int* blk1 = blk + blocks_strides[1];
+      const int c1 = (p + 2) >> 2;
+      const int nsel1 = has1 ? min(TOPK, c1) : 0;
+      const int ntail1 = has1 ? p + 2 - (c1 << 2) : 0;
+      const int LA = U;
+      const int LB = nsel1 + (ntail1 > 0 ? 1 : 0);
+      auto ea = [&](int i) -> int { return i < nsel ? blk[i] : complete; };
+      auto eb = [&](int j) -> int { return j < nsel1 ? blk1[j] : c1; };
+      auto lowA = [&](int x) -> int {
+        int lo = 0, hi = LA;
+        while (lo < hi) {
+          const int m = (lo + hi) >> 1;
+          if (ea(m) < x) lo = m + 1; else hi = m;
+        }
+        return lo;
+      };
+      auto lowB = [&](int x) -> int {
+        int lo = 0, hi = LB;
+        while (lo < hi) {
+          const int m = (lo + hi) >> 1;
+          if (eb(m) < x) lo = m + 1; else hi = m;
+        }
+        return lo;
+      };
+      // dpre[j]: row 1's entries before j that row 0 also lists (a run of RUN entries a thread).
+      constexpr int RUN = (TOPK + 1 + 63) / 64;
+      const int j0 = tid * RUN;
+      uint dup = 0;
+      int c = 0;
+      for (int r = 0; r < RUN && j0 + r < LB; ++r) {
+        const int x = eb(j0 + r);
+        const int l = lowA(x);
+        if (l < LA && ea(l) == x) {
+          dup |= 1u << r;
+          ++c;
+        }
+      }
+      int pre = simd_prefix_exclusive_sum(c);
+      const int tot = simd_sum(c);
+      if (lane == 0) sg_tot[dh] = tot;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (dh == 1) pre += sg_tot[0];
+      const int dups = sg_tot[0] + sg_tot[1];
+      for (int r = 0; r < RUN && j0 + r < LB; ++r) {
+        dpre[j0 + r] = ushort(pre);
+        pre += (dup >> r) & 1;
+      }
+      if (tid == 0) dpre[LB] = ushort(dups);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (int i = tid; i < LA; i += 64) {
+        const int x = ea(i);
+        const int l = lowB(x);
+        const bool both = l < LB && eb(l) == x;
+        const uint n0 = i < nsel ? 4 : ntail;
+        const uint n1 = both ? (l < nsel1 ? 4 : ntail1) : 0;
+        uni[i + l - dpre[l]] = uint(x) | n0 << 24 | n1 << 27;
+      }
+      for (int j = tid; j < LB; j += 64) {
+        const int x = eb(j);
+        const int l = lowA(x);
+        if (l < LA && ea(l) == x) continue;
+        uni[j - dpre[j] + l] = uint(x) | uint(j < nsel1 ? 4 : ntail1) << 27;
+      }
+      U = LA + LB - dups;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const int nsteps = (U + SB - 1) / SB;
 
     constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(
         16, 32, 32, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
@@ -80,9 +160,9 @@
     // Step metadata, prefetched one step ahead: the block of each key row this
     // lane loads (keys 16 (r / 2) + fm + 8 (r % 2) -> slot key / 4) and the
     // number of visible tokens of this lane's S column block (slot 4 f + fn / 4).
-    auto blk_at = [&](int u) -> int { return u < nsel ? blk[u] : complete; };
+    auto blk_at = [&](int u) -> int { return PAIR ? int(uni[u] & 0xFFFFFFu) : (u < nsel ? blk[u] : complete); };
     int nrow_b[4];
-    int ncol_n[2];
+    int ncol_n[2][2];  // [fragment][row half]
     auto fetch = [&](int u0) {
       UNROLL for (short r = 0; r < 4; ++r) {
         const int u = u0 + ((16 * (r >> 1) + fm + 8 * (r & 1)) >> 2);
@@ -90,7 +170,14 @@
       }
       UNROLL for (short f = 0; f < 2; ++f) {
         const int u = u0 + 4 * f + (fn >> 2);
-        ncol_n[f] = u < nsel ? 4 : (u < U ? ntail : 0);
+        if (PAIR) {
+          const uint e = u < U ? uni[u] : 0u;
+          ncol_n[f][0] = int((e >> 24) & 7u);
+          ncol_n[f][1] = int((e >> 27) & 7u);
+        } else {
+          ncol_n[f][0] = u < nsel ? 4 : (u < U ? ntail : 0);
+          ncol_n[f][1] = ncol_n[f][0];
+        }
       }
     };
     fetch(0);
@@ -103,9 +190,10 @@
       UNROLL for (short r = 0; r < 4; ++r) {
         krow[r] = uint(min(nrow_b[r] * 4 + (fm & 3), kL - 1));
       }
-      int nvis[2];
+      int nvis[2][2];
       UNROLL for (short f = 0; f < 2; ++f) {
-        nvis[f] = ncol_n[f];
+        nvis[f][0] = ncol_n[f][0];
+        nvis[f][1] = ncol_n[f][1];
       }
       if (step + 1 < nsteps) {
         fetch((step + 1) * SB);
@@ -160,12 +248,11 @@
       }
 
       // Scale and mask: this lane's columns fn..fn+3 of fragment f are the four
-      // tokens of one block; the first nvis of them are visible.
+      // tokens of one block; the first nvis of them are visible (per row half when paired).
       UNROLL for (short f = 0; f < 2; ++f) {
         UNROLL for (short j = 0; j < 4; ++j) {
-          const bool ok = j < nvis[f];
-          s[f][j] = ok ? s[f][j] * scale2 : -INFINITY;
-          s[f][4 + j] = ok ? s[f][4 + j] * scale2 : -INFINITY;
+          s[f][j] = j < nvis[f][0] ? s[f][j] * scale2 : -INFINITY;
+          s[f][4 + j] = j < nvis[f][1] ? s[f][4 + j] * scale2 : -INFINITY;
         }
       }
       // Online softmax per row (rows fm and fm + 8 of the fragments).
@@ -262,7 +349,7 @@
         continue;
       }
       const float rr = 1.0f / sum_s[i];
-      device bfloat* o = (device bfloat*)out + ((size_t(bb) * (2 * GQA) + (i == 0 ? h0 : h1)) * qL + tq) * D + dh * 128 + fcol;
+      device bfloat* o = (device bfloat*)out + ((size_t(bb) * q_shape[1] + (i == 0 ? h0 : h1)) * qL + (i == 0 ? t0 : t1)) * D + dh * 128 + fcol;
       UNROLL for (short jj = 0; jj < TDH / 2; ++jj) {
         vec<bfloat, 8> w;
         UNROLL for (short j = 0; j < 4; ++j) {
