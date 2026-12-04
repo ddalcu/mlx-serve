@@ -16,6 +16,8 @@ comptime {
 /// The test process's setup (`test_process.zig`); `build/test_runner.zig` calls it first.
 export fn msv_test_process_init() void {
     @import("test_process.zig").init();
+    // Every `Shared` cell, which the kit-built dylibs the tests load bind to.
+    @import("shared_all.zig").keep();
 }
 
 test {

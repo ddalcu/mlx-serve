@@ -129,9 +129,12 @@ jobs:
       - name: Verify staged mlx (NAX kernels + minos)
         run: bash tests/test_mlx_staged_nax.sh
 
-      # The kit builds its example from itself, `plugin new|check|fixture|install` work, and the binary above serves a
-      # kit-built dylib's pack (CPU-light: the fixture pack is 2 layers at width 16).
+      # The kit builds its example from itself, `plugin new|check|fixture|install` work, the binary above serves a
+      # kit-built dylib's pack (CPU-light: the fixture pack is 2 layers at width 16) and exports every host cell a
+      # dylib built in its optimize mode binds to.
       - name: Plugin kit end to end
+        env:
+          OPTIMIZE: ${{ github.event_name == 'pull_request' && 'Debug' || 'ReleaseFast' }}
         run: bash tests/test_plugin_kit.sh
 
       - name: Save Zig global cache
