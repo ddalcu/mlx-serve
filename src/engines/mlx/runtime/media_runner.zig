@@ -1,6 +1,7 @@
 //! Media-gen jobs on the inference thread, and chat yielding between their steps.
 
 const std = @import("std");
+const port = @import("../admission/port.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const pool = @import("../../../mlx/pool.zig");
 const gen_sse = @import("../../../host/media_jobs/sse.zig");
@@ -96,6 +97,7 @@ pub fn runGenRequests(sch: *Scheduler, reqs: []*GenRequest) void {
     // The whole estimated peak, though live memory already holds part of it: the side that
     // cannot OOM.
     sch.gen_reserve_bytes = if (req.peak_bytes > 0) req.peak_bytes else scheduler_mod.mediaPeakFor(sch, req.model);
+    _ = port.claim(.media_job, &.{ .ctx = req, .bytes = sch.gen_reserve_bytes });
     defer {
         media_progress.genYield().* = null;
         media_progress.streamKeepalive().* = null;
@@ -109,8 +111,7 @@ pub fn runGenRequests(sch: *Scheduler, reqs: []*GenRequest) void {
     var prev_mem_limit: usize = 0;
     const gen_mem_limit = genMemoryLimit(mlx.cudaAvailable(), sch.gen_reserve_bytes);
     if (gen_mem_limit) |lim| _ = mlx.mlx_set_memory_limit(&prev_mem_limit, lim);
-    var active_before: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active_before);
+    const active_before = port.active(.media_job_growth);
     runGenJobs(reqs);
     if (gen_mem_limit != null) {
         var tmp: usize = 0;
@@ -133,8 +134,7 @@ pub fn runGenRequests(sch: *Scheduler, reqs: []*GenRequest) void {
         r.done_mu.unlock(sch.io);
     }
     // A media model's weights become resident at its first job, after its load's re-check.
-    var active_after: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active_after);
+    const active_after = port.active(.media_job_growth);
     if (active_after > active_before) scheduler_mod.reviseHotCacheBudgets(sch, false);
 }
 

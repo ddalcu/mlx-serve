@@ -20,6 +20,7 @@ const loadRamRoom = @import("preflight.zig").loadRamRoom;
 const loadRequirementBytes = @import("preflight.zig").loadRequirementBytes;
 const scheduler_mod = @import("../scheduler.zig");
 const warm_requests = @import("../warm_requests.zig");
+const port = @import("../admission/port.zig");
 
 /// Plan 05 Phase D: service a cold-load work item on the inference thread.
 /// Conn thread has already:
@@ -67,20 +68,50 @@ fn evictResident(sch: *Scheduler, victims: []const *LoadedModel) void {
 /// past `--skip-mem-preflight` too: an idle model reloads, an overcommitted Mac kills the server.
 pub fn makeRoomInRam(sch: *Scheduler, keep_id: []const u8, weights: u64) void {
     const room = loadRamRoom() orelse return;
-    const need = loadRequirementBytes(weights);
-    var victims: [16]*LoadedModel = undefined;
-    sch.registry.mutex.lockUncancelable(sch.io);
-    const n = sch.registry.planRamEvictionsLocked(keep_id, &victims, room, need);
-    sch.registry.mutex.unlock(sch.io);
-    if (n == 0) return;
-    log.info("[registry] {s} needs ~{d:.1} GB beside {d:.1} GB of free RAM: unloading {d} idle model(s)\n", .{
-        keep_id,
-        @as(f64, @floatFromInt(need)) / 1_073_741_824.0,
-        @as(f64, @floatFromInt(room)) / 1_073_741_824.0,
-        n,
-    });
-    evictResident(sch, victims[0..n]);
+    var r: RamRoom = .{ .sch = sch, .keep_id = keep_id, .room = room, .need = loadRequirementBytes(weights) };
+    _ = port.claim(.load_ram, &.{ .ctx = &r, .fits = RamRoom.fits, .fits_alone = RamRoom.fitsAlone, .hooks = .{ .unload_idle = RamRoom.unload } });
 }
+
+/// A load's claim on RAM. Its idle step unloads, as one plan, the fewest idle models (oldest first) that make it fit.
+const RamRoom = struct {
+    sch: *Scheduler,
+    keep_id: []const u8,
+    room: u64,
+    need: u64,
+    planned: bool = false,
+
+    fn of(ctx: *anyopaque) *RamRoom {
+        return @ptrCast(@alignCast(ctx));
+    }
+    fn fits(ctx: *anyopaque) bool {
+        const r = of(ctx);
+        return r.planned or r.need <= r.room;
+    }
+    fn fitsAlone(ctx: *anyopaque) bool {
+        const r = of(ctx);
+        r.sch.registry.mutex.lockUncancelable(r.sch.io);
+        defer r.sch.registry.mutex.unlock(r.sch.io);
+        return r.sch.registry.ramReachableLocked(r.keep_id, r.room) >= r.need;
+    }
+    fn unload(ctx: *anyopaque, _: port.Grant) bool {
+        const r = of(ctx);
+        if (r.planned) return false;
+        var victims: [16]*LoadedModel = undefined;
+        r.sch.registry.mutex.lockUncancelable(r.sch.io);
+        const n = r.sch.registry.planRamEvictionsLocked(r.keep_id, &victims, r.room, r.need);
+        r.sch.registry.mutex.unlock(r.sch.io);
+        if (n == 0) return false;
+        log.info("[registry] {s} needs ~{d:.1} GB beside {d:.1} GB of free RAM: unloading {d} idle model(s)\n", .{
+            r.keep_id,
+            @as(f64, @floatFromInt(r.need)) / 1_073_741_824.0,
+            @as(f64, @floatFromInt(r.room)) / 1_073_741_824.0,
+            n,
+        });
+        evictResident(r.sch, victims[0..n]);
+        r.planned = true;
+        return true;
+    }
+};
 
 pub fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) void {
     // Step 1: evict victims (if any) BEFORE the load, so peak GPU residency

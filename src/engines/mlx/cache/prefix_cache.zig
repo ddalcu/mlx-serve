@@ -19,6 +19,7 @@ const Qwen4Trunk = @import("../../../plugins/qwen4_exp/trunk.zig").Trunk;
 const qsaTestAppendPool = @import("../../../plugins/qwen4_exp/qsa/history.zig").qsaTestAppendPool;
 const env = @import("../../../env.zig");
 const mlx = @import("../../../mlx/ffi.zig");
+const port = @import("../admission/port.zig");
 const transformer_mod = @import("../transformer.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
 const kv_quant = @import("kv_quant.zig");
@@ -4382,8 +4383,9 @@ pub const HotPrefixCache = struct {
     }
 
     /// Re-clamp the byte budget after the machine's residency changed (a model loaded
-    /// or unloaded beside this one). Shrinking evicts LRU down to the new cap; 0 = uncapped.
-    pub fn setBudget(self: *HotPrefixCache, max_kv_bytes: u64) void {
+    /// or unloaded beside this one). Shrinking evicts LRU down to the new cap; 0 = uncapped. The figure is the admission
+    /// port's (`budget_revise`, `pressure_reclamp`); the cache enforces it.
+    pub fn setBudget(self: *HotPrefixCache, _: port.Grant, max_kv_bytes: u64) void {
         if (max_kv_bytes == self.max_kv_bytes) return;
         if (max_kv_bytes >> 20 != self.max_kv_bytes >> 20)
             log.info("  [hot-cache] budget revised {d} -> {d} MB\n", .{ self.max_kv_bytes >> 20, max_kv_bytes >> 20 });
@@ -4689,8 +4691,10 @@ pub const HotPrefixCache = struct {
         return entry_tokens > shared *| RESTORE_PIN_RATIO;
     }
 
+    /// A hot-cache pass of the admission port's policy (`admission/port.zig`), which alone holds a `Grant`.
     pub fn evictLruToAdmit(
         self: *HotPrefixCache,
+        _: port.Grant,
         seq_tokens: u64,
         ctx: ?*anyopaque,
         fits: *const fn (?*anyopaque) bool,
@@ -4699,13 +4703,11 @@ pub const HotPrefixCache = struct {
         var report = EvictionReport{};
         while (!fits(ctx)) {
             // Accounting bytes are what the entry was billed; live bytes are what the allocator got back.
-            var live_before: usize = 0;
-            _ = mlx.mlx_get_active_memory(&live_before);
+            const live_before = port.active(.evict_measure);
             const acct_before = self.residentBytes();
             if (!self.evictForAdmission(if (protect_restored) self.last_restored_used else null)) break;
-            var live_after: usize = 0;
-            _ = mlx.mlx_get_active_memory(&live_after);
-            const freed_live: u64 = @as(u64, live_before) -| @as(u64, live_after);
+            const live_after = port.active(.evict_measure);
+            const freed_live: u64 = live_before -| live_after;
             report.entries += 1;
             report.bytes += freed_live;
             const acct_delta = acct_before -| self.residentBytes();
@@ -7060,12 +7062,12 @@ test "HotPrefixCache: a revised budget evicts down to fit and a raised one keeps
     const one = hc.entries.items[0].kv_bytes;
 
     // Shrink to one entry's worth: the LRU (A) goes, B stays whole.
-    hc.setBudget(one);
+    hc.setBudget(port.test_grant, one);
     try testing.expectEqual(@as(usize, 1), hc.entryCount());
     try testing.expect(hc.current_kv_bytes <= hc.max_kv_bytes);
     try testing.expectEqual(@as(u32, 1000), hc.entries.items[0].tokens[0]);
     // Raise (0 = uncapped): nothing moves.
-    hc.setBudget(0);
+    hc.setBudget(port.test_grant, 0);
     try testing.expectEqual(@as(usize, 1), hc.entryCount());
     try testing.expectEqual(@as(u64, 0), hc.max_kv_bytes);
 }
@@ -9442,7 +9444,7 @@ test "evictLruToAdmit: oldest first, never the entry THIS request restored, and 
             return false;
         }
     };
-    const rep = hc.evictLruToAdmit(458_832, null, Never.call, true);
+    const rep = hc.evictLruToAdmit(port.test_grant, 458_832, null, Never.call, true);
     try testing.expect(!rep.admitted);
     try testing.expectEqual(@as(usize, 2), rep.entries); // A and C, oldest first
     try testing.expectEqual(@as(usize, 1), hc.entryCount());
@@ -9457,7 +9459,7 @@ test "evictLruToAdmit: oldest first, never the entry THIS request restored, and 
     try testing.expect(!rep.shared_stop);
 
     // Unprotected, B goes too, and the allocator gets ~nothing back, which the pass notices.
-    const rest = hc.evictLruToAdmit(458_832, null, Never.call, false);
+    const rest = hc.evictLruToAdmit(port.test_grant, 458_832, null, Never.call, false);
     try testing.expect(!rest.admitted);
     try testing.expectEqual(@as(usize, 0), hc.entryCount());
     try testing.expect(rest.accounted_bytes > 0);
@@ -9518,7 +9520,7 @@ test "a trivial share of a whole session is a LIEN, and the admission pass gets 
             return cache.entryCount() == 0;
         }
     };
-    const rep = hc.evictLruToAdmit(786_369, &hc, Fits.call, true);
+    const rep = hc.evictLruToAdmit(port.test_grant, 786_369, &hc, Fits.call, true);
     try t.expect(rep.admitted);
     try t.expectEqual(@as(usize, 1), rep.entries);
     try t.expect(rep.bytes > 0);
@@ -9561,7 +9563,7 @@ test "a PROPORTIONATE share still restores, and is still protected" {
             return false;
         }
     };
-    const rep = hc.evictLruToAdmit(786_369, null, Never.call, true);
+    const rep = hc.evictLruToAdmit(port.test_grant, 786_369, null, Never.call, true);
     try t.expectEqual(@as(usize, 0), rep.entries);
     try t.expectEqual(@as(usize, 1), hc.entryCount());
 
@@ -9728,7 +9730,7 @@ test "a 0-token outcome is not a restore: no LRU bump, no protection, and the en
             return cache.entryCount() == 0;
         }
     };
-    const rep = hc.evictLruToAdmit(600_000, &hc, Fits.call, true);
+    const rep = hc.evictLruToAdmit(port.test_grant, 600_000, &hc, Fits.call, true);
     try t.expect(rep.admitted);
     try t.expectEqual(@as(usize, 2), rep.entries);
 }
@@ -9814,7 +9816,7 @@ test "the lien weighs the share a restore DELIVERS, not the one it matched" {
             return cache.entryCount() == 0;
         }
     };
-    const rep = hc.evictLruToAdmit(600_000, &hc, Fits.call, true);
+    const rep = hc.evictLruToAdmit(port.test_grant, 600_000, &hc, Fits.call, true);
     try t.expect(rep.admitted);
     try t.expectEqual(@as(usize, 1), rep.entries);
     // Billed bytes: the live allocator delta is not deterministic on the CI runner.
@@ -11724,7 +11726,7 @@ test "restore by move: a checked-out entry is invisible to a second slot, to evi
             return false;
         }
     };
-    const report = hc.evictLruToAdmit(608, null, Never.fits, false);
+    const report = hc.evictLruToAdmit(port.test_grant, 608, null, Never.fits, false);
     try testing.expectEqual(@as(usize, 0), report.entries);
     try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
     try testing.expectEqual(@as(?usize, 42), hc.entries.items[0].checked_out_by);
@@ -12974,7 +12976,7 @@ test "HotPrefixCache module: oversized disabled and malformed commits free the w
     try testing.expectEqual(@as(usize, 1), declined.frees);
     try testing.expect(cache.findModuleMatch(binding, &.{}, false, &.{}, null, kv_quant.KVQuantConfig.dense) == null);
     try testing.expect(cache.findModuleMatch(binding, &.{1}, false, &.{}, null, kv_quant.KVQuantConfig.dense) == null);
-    cache.setBudget(20);
+    cache.setBudget(port.test_grant, 20);
     try testing.expectEqual(@as(usize, 1), kept.frees);
     try testing.expectEqual(@as(u64, 0), cache.current_kv_bytes);
 }
@@ -13763,7 +13765,7 @@ test "budget shrink cancels pending module sources" {
     const hit = hc.findModuleMatch(binding, &ids, false, &.{}, null, kv_quant.KVQuantConfig.dense).?;
     _ = hc.restoreModule(binding, hit.entry_id, 0);
     try testing.expectEqual(@as(u64, 40), hc.residentBytes());
-    hc.setBudget(20);
+    hc.setBudget(port.test_grant, 20);
     try testing.expectEqual(@as(u64, 0), hc.residentBytes());
     try testing.expectEqual(@as(usize, 1), snap.frees);
     try testing.expectEqual(@as(u64, 1), hc.module_export_losses_total);

@@ -1322,19 +1322,8 @@ pub const ModelRegistry = struct {
     pub fn planRamEvictionsLocked(self: *ModelRegistry, exclude_id: []const u8, out: []*LoadedModel, room: u64, need: u64) usize {
         if (need <= room) return 0;
         var idle: [16]*LoadedModel = undefined;
-        var n_idle: usize = 0;
-        var reachable = room;
-        var it = self.entries.valueIterator();
-        while (it.next()) |entry_ptr| {
-            const e = entry_ptr.*;
-            if (e.state != .ready or e.refcount.load(.acquire) != 0 or std.mem.eql(u8, e.id, exclude_id)) continue;
-            if (e.servesGguf() or n_idle == idle.len) continue;
-            if (mlx_engine.api().holds_pair(e.path)) continue;
-            idle[n_idle] = e;
-            n_idle += 1;
-            reachable +|= e.bytes_resident;
-        }
-        if (reachable < need) return 0;
+        const n_idle = self.ramIdleLocked(exclude_id, &idle);
+        if (self.ramReachableLocked(exclude_id, room) < need) return 0;
         std.sort.pdq(*LoadedModel, idle[0..n_idle], {}, struct {
             fn older(_: void, a: *LoadedModel, b: *LoadedModel) bool {
                 return a.last_used_ns < b.last_used_ns;
@@ -1346,6 +1335,29 @@ pub const ModelRegistry = struct {
             self.markEvictingLocked(idle[n]);
             out[n] = idle[n];
             free +|= idle[n].bytes_resident;
+        }
+        return n;
+    }
+
+    /// RAM a load of everything but `exclude_id` could reach: `room` plus every idle model an unload may take.
+    pub fn ramReachableLocked(self: *ModelRegistry, exclude_id: []const u8, room: u64) u64 {
+        var idle: [16]*LoadedModel = undefined;
+        var reachable = room;
+        for (idle[0..self.ramIdleLocked(exclude_id, &idle)]) |e| reachable +|= e.bytes_resident;
+        return reachable;
+    }
+
+    /// The idle models a load may unload for RAM, at most `out.len`.
+    fn ramIdleLocked(self: *ModelRegistry, exclude_id: []const u8, out: []*LoadedModel) usize {
+        var n: usize = 0;
+        var it = self.entries.valueIterator();
+        while (it.next()) |entry_ptr| {
+            const e = entry_ptr.*;
+            if (e.state != .ready or e.refcount.load(.acquire) != 0 or std.mem.eql(u8, e.id, exclude_id)) continue;
+            if (e.servesGguf() or n == out.len) continue;
+            if (mlx_engine.api().holds_pair(e.path)) continue;
+            out[n] = e;
+            n += 1;
         }
         return n;
     }

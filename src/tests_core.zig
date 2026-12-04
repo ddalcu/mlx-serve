@@ -76,6 +76,9 @@ test {
     _ = @import("engines/mlx/admission/glm5_bill.zig");
     _ = @import("engines/mlx/admission/hot_cache_plan.zig");
     _ = @import("engines/mlx/admission/prefill_chunk.zig");
+    _ = @import("engines/mlx/admission/port.zig");
+    _ = @import("engines/mlx/admission/policy_main.zig");
+    _ = @import("engines/mlx/admission/port_test.zig");
     _ = @import("sdk/kv/media_span.zig");
     _ = @import("sdk/quant/mxfp8.zig");
     _ = @import("host/api/generation_settings.zig");

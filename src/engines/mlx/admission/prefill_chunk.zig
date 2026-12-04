@@ -13,16 +13,15 @@ const log = @import("../../../sdk/util/log.zig");
 const prefix_cache_mod = @import("../cache/prefix_cache.zig");
 const scheduler_mod = @import("../scheduler.zig");
 const http_server = @import("../../../host/http/server.zig");
+const port = @import("port.zig");
 const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
 
 const manualServed = @import("context.zig").manualServed;
-const contextCeiling = @import("../../../host/registry/memory_ceiling.zig").contextCeiling;
 const resolvedPrefixCacheMem = @import("hot_cache_plan.zig").resolvedPrefixCacheMem;
 const clearResolvedPrefixCacheMem = @import("hot_cache_plan.zig").clearResolvedPrefixCacheMem;
 const autoContextFrom = @import("context.zig").autoContextFrom;
 const getEffectiveContextLength = @import("context.zig").getEffectiveContextLength;
 const physicalMemoryCeiling = @import("../../../host/registry/memory_ceiling.zig").physicalMemoryCeiling;
-const currentGpuMemoryCeiling = @import("../../../host/registry/memory_ceiling.zig").currentGpuMemoryCeiling;
 const safeContextForBudget = @import("context.zig").safeContextForBudget;
 const defaultKvBits = @import("bills.zig").defaultKvBits;
 const prefillTransientReserve = @import("bills.zig").prefillTransientReserve;
@@ -197,7 +196,7 @@ pub fn staticPrefillChunk(config: *const model_mod.ModelConfig) u32 {
     // The override's precedence is the second gated input: ungated, `--prefill-chunk` still outranks the pin only at
     // forward time, as before.
     const pin_override: u32 = if (config.longCtxGated()) explicitPrefillChunk() else 0;
-    return billedPrefillChunk(config, kv_bits, contextCeiling(), config.resident_bill, sizerCtxKvBytes(config, kv_bits), hot_cache_ask, pin_override);
+    return billedPrefillChunk(config, kv_bits, port.reading(.chunk_pin, .context, config, 0), config.resident_bill, sizerCtxKvBytes(config, kv_bits), hot_cache_ask, pin_override);
 }
 
 /// Freeze this model's prefill chunk at load (`staticPrefillChunk`). Idempotent. Runs before the served context is
@@ -211,7 +210,7 @@ pub fn pinPrefillChunk(config: *model_mod.ModelConfig) u32 {
         if (config.longCtxGated() and explicitPrefillChunk() == 0) {
             const kv_bits: u64 = defaultKvBits(config);
             const hot_cache_ask = resolvedPrefixCacheMem();
-            const share_only = resolvePrefillChunk(config, kv_bits, contextCeiling(), config.resident_bill, 0, hot_cache_ask);
+            const share_only = resolvePrefillChunk(config, kv_bits, port.reading(.chunk_pin, .context, config, 0), config.resident_bill, 0, hot_cache_ask);
             if (share_only > config.pinned_prefill_chunk) {
                 log.info("[prefill] chunk {d} (ctx bar: the --ctx-size KV bill; share-only would allow {d})\n", .{ config.pinned_prefill_chunk, share_only });
             }
@@ -235,7 +234,7 @@ fn pinPasses(config: *model_mod.ModelConfig) void {
     if (config.passHooks() == null) return;
     const kv_bits: u64 = defaultKvBits(config);
     const hot_cache_ask = if (config.longCtxGated()) resolvedPrefixCacheMem() else legacyPrefixCacheAsk();
-    const cap = prefillChunkCap(config, contextCeiling(), config.resident_bill, sizerCtxKvBytes(config, kv_bits), hot_cache_ask);
+    const cap = prefillChunkCap(config, port.reading(.chunk_pin, .context, config, 0), config.resident_bill, sizerCtxKvBytes(config, kv_bits), hot_cache_ask);
     const manual = manualServed(config);
     const context: u64 = if (manual > 0) manual else config.contextCap();
     const rows = config.passWidest(cap, context, explicitPrefillChunk(), config.pinned_prefill_chunk);
@@ -364,9 +363,8 @@ pub fn requestPrefillChunkNow(
 
     const seq: u64 = @intCast(prompt_len);
     const kv_bits: u64 = if (kv_cfg.scheme == .off) 16 else kv_cfg.bits;
-    var active_mem: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active_mem);
-    const available: u64 = currentGpuMemoryCeiling(config, active_mem) -| active_mem;
+    const active_mem = port.active(.request_chunk);
+    const available: u64 = port.reading(.request_chunk, .live, config, active_mem) -| active_mem;
     const warm = WarmPrefix{ .matched_tokens = warm_matched, .capacity_tokens = warm_capacity, .will_donate = warm_will_donate, .mtp_on = enable_mtp };
     const chosen = chooseRequestPrefillChunk(config, seq, max_tokens, kv_bits, available, pin, 0, warm);
     if (chosen != pin) {
@@ -464,12 +462,11 @@ pub fn adaptivePrefillWidth(
 /// allocator holds, read once per chunk boundary after its `mlx_clear_cache`. The same
 /// expression `prefillAdmissionBill` compares against.
 pub fn prefillHeadroomNow(config: *const model_mod.ModelConfig, staged_host: u64) u64 {
-    var active_mem: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active_mem);
+    const active_mem = port.active(.chunk_room);
     // The SSD write-through stages chunk blobs as host bytes behind a ~1 GiB permit that
-    // `mlx_get_active_memory` does not count; on unified memory they are the same pool. Read at
+    // MLX's live bytes do not count; on unified memory they are the same pool. Read at
     // the hook site (inference thread) and passed in.
-    return prefillHeadroomFrom(currentGpuMemoryCeiling(config, active_mem), active_mem, staged_host);
+    return prefillHeadroomFrom(port.reading(.chunk_room, .live, config, active_mem), active_mem, staged_host);
 }
 
 /// Pure half of `prefillHeadroomNow`.

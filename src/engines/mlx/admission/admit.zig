@@ -1,4 +1,4 @@
-//! AdmissionBill, fitAfterUnloadingIdle; prefillAdmissionBill, verdict/log, the scheduler hooks, admitPrompt
+//! AdmissionBill, prefillAdmissionBill, verdict/log, the scheduler hooks, admitPrompt
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
@@ -11,7 +11,7 @@ const model_registry_mod = @import("../../../host/registry/registry.zig");
 const http_server = @import("../../../host/http/server.zig");
 
 const configuredKvQuantFor = @import("../../../host/http/server.zig").configuredKvQuantFor;
-const currentGpuMemoryCeiling = @import("../../../host/registry/memory_ceiling.zig").currentGpuMemoryCeiling;
+const port = @import("port.zig");
 const explicitPrefillChunk = @import("prefill_chunk.zig").explicitPrefillChunk;
 const qsaScoreFusedOffGuard = @import("bills_test.zig").qsaScoreFusedOffGuard;
 const WarmPrefix = @import("bills.zig").WarmPrefix;
@@ -29,13 +29,6 @@ const qwen4ExpOomConfig = @import("bills_test.zig").qwen4ExpOomConfig;
 /// guard and the inference thread's evict-or-refuse decision cannot compute them differently.
 pub const AdmissionBill = @import("../../../abi/engine.zig").Bill;
 
-/// Unloads idle resident models, least recently used first, until `fits` holds; false when
-/// nothing idle is left. An idle model is memory its next request reloads.
-pub fn fitAfterUnloadingIdle(ctx: anytype, fits: fn (@TypeOf(ctx)) bool, unloadOne: fn (@TypeOf(ctx)) bool) bool {
-    while (!fits(ctx)) if (!unloadOne(ctx)) return false;
-    return true;
-}
-
 pub fn prefillAdmissionBill(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_override: ?transformer_mod.KVQuantConfig, prompt_tokens: ?[]const u32, warm: WarmPrefix) AdmissionBill {
     const heads = config.num_attention_heads;
     if (heads == 0) return .{ .needed = 0, .available = std.math.maxInt(u64) };
@@ -45,9 +38,8 @@ pub fn prefillAdmissionBill(config: *const model_mod.ModelConfig, prompt_len: us
     const kv_bits: u64 = if (kv_cfg.scheme == .off) 16 else kv_cfg.bits;
     // Available = the lesser of Metal's static working-set max and what is physically reachable
     // now (#64). Read before the width is chosen: on a per-request arch the width is a function of it.
-    var active_mem: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active_mem);
-    const total_limit: u64 = currentGpuMemoryCeiling(config, active_mem);
+    const active_mem = port.active(.prompt_bill);
+    const total_limit: u64 = port.reading(.prompt_bill, .live, config, active_mem);
     const available = if (total_limit > active_mem) total_limit - active_mem else 0;
 
     // A vision prefill chunks like text since issue #197 (the splice resumes its row index across
@@ -227,51 +219,60 @@ pub fn admitPrompt(config: *const model_mod.ModelConfig, keep: []const u8, promp
     // The request's media rows are one more tensor the prefill allocates.
     bill.needed += media_bytes;
     logAdmissionDecision(bill);
-    const needed = bill.needed;
-    const available = bill.available;
     // Evict to admit (#353): when the bill only fails because the cache is holding memory, admit;
     // the inference thread evicts LRU entries until it fits and refuses by name only if it still does not.
-    if (needed > available and bill.fitsAfterEviction()) {
-        log.info("  prompt {d} tokens needs ~{d}MB, ~{d}MB available + ~{d}MB reclaimable hot cache (of ~{d}MB resident) — admitting, the prefill will evict\n", .{
-            prompt_len, needed / (1024 * 1024), available / (1024 * 1024), bill.evictionCredit() / (1024 * 1024), bill.evictable / (1024 * 1024),
-        });
-        return true;
-    }
-    // Warm deferral. The bill above is cold; a non-zero `pinnedResidentBytes` means an entry
-    // this prompt would restore from is holding bytes that will neither be allocated nor
-    // reclaimed. How many is knowable only on the inference thread, which bills with `WarmPrefix`.
-    if (needed > available and pinnedResidentBytes(bill) > 0) {
-        log.info("  prompt {d} tokens needs ~{d}MB cold, ~{d}MB available, and ~{d}MB of hot cache is a prefix this prompt would SHARE — deferring to the prefill, which bills the warm request\n", .{
-            prompt_len, needed / (1024 * 1024), available / (1024 * 1024), pinnedResidentBytes(bill) / (1024 * 1024),
-        });
-        return true;
-    }
-    if (needed > available) if (http_server.launch().global_scheduler) |sch| {
-        const Rebill = struct {
-            sch: *scheduler_mod.Scheduler,
-            keep: []const u8,
-            bill: *AdmissionBill,
-            config: *const model_mod.ModelConfig,
-            prompt_ids: []const u32,
-            max_tokens: u32,
-            kv_override: ?transformer_mod.KVQuantConfig,
-            enable_mtp: bool,
-            media_bytes: u64,
-            fn fits(r: *@This()) bool {
-                return r.bill.fits();
-            }
-            fn unloadOne(r: *@This()) bool {
-                const id = scheduler_mod.idleModelToUnload(r.sch, r.keep) orelse return false;
-                log.info("  prompt {d} tokens does not fit — unloading idle model {s} first\n", .{ r.prompt_ids.len, id });
-                r.sch.unloadModelIfIdle(id, 0) catch return false;
-                r.bill.* = prefillAdmissionBill(r.config, r.prompt_ids.len, r.max_tokens, r.kv_override, r.prompt_ids, .{ .mtp_on = r.enable_mtp });
-                r.bill.needed += r.media_bytes;
+    // The guard's claim. Its hot-cache step evicts nothing here: it admits when the inference thread's pass (#353)
+    // or its warm bill can make room. Its idle step unloads every idle model but `keep`, oldest first, re-billing each time.
+    const Precheck = struct {
+        sch: ?*scheduler_mod.Scheduler,
+        keep: []const u8,
+        bill: *AdmissionBill,
+        config: *const model_mod.ModelConfig,
+        prompt_ids: []const u32,
+        max_tokens: u32,
+        kv_override: ?transformer_mod.KVQuantConfig,
+        enable_mtp: bool,
+        media_bytes: u64,
+        fn of(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn fits(ctx: *anyopaque) bool {
+            return of(ctx).bill.fits();
+        }
+        fn credit(ctx: *anyopaque, _: port.Grant, _: bool) bool {
+            const r = of(ctx);
+            const b = r.bill.*;
+            // Evict to admit (#353): the bill only fails because the cache is holding memory.
+            if (b.fitsAfterEviction()) {
+                log.info("  prompt {d} tokens needs ~{d}MB, ~{d}MB available + ~{d}MB reclaimable hot cache (of ~{d}MB resident) — admitting, the prefill will evict\n", .{
+                    r.prompt_ids.len, b.needed / (1024 * 1024), b.available / (1024 * 1024), b.evictionCredit() / (1024 * 1024), b.evictable / (1024 * 1024),
+                });
                 return true;
             }
-        };
-        var rebill = Rebill{ .sch = sch, .keep = keep, .bill = &bill, .config = config, .prompt_ids = prompt_ids, .max_tokens = max_tokens, .kv_override = kv_override, .enable_mtp = enable_mtp, .media_bytes = media_bytes };
-        if (fitAfterUnloadingIdle(&rebill, Rebill.fits, Rebill.unloadOne)) return true;
+            // Warm deferral. The bill above is cold; a non-zero `pinnedResidentBytes` means an entry
+            // this prompt would restore from is holding bytes that will neither be allocated nor
+            // reclaimed. How many is knowable only on the inference thread, which bills with `WarmPrefix`.
+            if (pinnedResidentBytes(b) > 0) {
+                log.info("  prompt {d} tokens needs ~{d}MB cold, ~{d}MB available, and ~{d}MB of hot cache is a prefix this prompt would SHARE — deferring to the prefill, which bills the warm request\n", .{
+                    r.prompt_ids.len, b.needed / (1024 * 1024), b.available / (1024 * 1024), pinnedResidentBytes(b) / (1024 * 1024),
+                });
+                return true;
+            }
+            return false;
+        }
+        fn unloadOne(ctx: *anyopaque, g: port.Grant) bool {
+            const r = of(ctx);
+            const sch = r.sch orelse return false;
+            const id = scheduler_mod.idleModelToUnload(sch, g, r.keep) orelse return false;
+            log.info("  prompt {d} tokens does not fit — unloading idle model {s} first\n", .{ r.prompt_ids.len, id });
+            sch.unloadModelIfIdle(id, 0) catch return false;
+            r.bill.* = prefillAdmissionBill(r.config, r.prompt_ids.len, r.max_tokens, r.kv_override, r.prompt_ids, .{ .mtp_on = r.enable_mtp });
+            r.bill.needed += r.media_bytes;
+            return true;
+        }
     };
+    var pre: Precheck = .{ .sch = http_server.launch().global_scheduler, .keep = keep, .bill = &bill, .config = config, .prompt_ids = prompt_ids, .max_tokens = max_tokens, .kv_override = kv_override, .enable_mtp = enable_mtp, .media_bytes = media_bytes };
+    if (port.claim(.prompt_precheck, &.{ .ctx = &pre, .fits = Precheck.fits, .hooks = .{ .evict = Precheck.credit, .unload_idle = Precheck.unloadOne } }) == .admit) return true;
     if (bill.needed > bill.available) {
         const needed_mb = bill.needed / (1024 * 1024);
         const avail_mb = bill.available / (1024 * 1024);
@@ -291,27 +292,32 @@ test "a prompt that does not fit unloads idle models, oldest first, until it fit
         available: u64,
         idle: []const u64, // resident bytes, least recently used first
         unloaded: usize = 0,
-        fn fits(f: *@This()) bool {
+        fn fits(ctx: *anyopaque) bool {
+            const f: *@This() = @ptrCast(@alignCast(ctx));
             return f.needed <= f.available;
         }
-        fn unloadOne(f: *@This()) bool {
+        fn unloadOne(ctx: *anyopaque, _: port.Grant) bool {
+            const f: *@This() = @ptrCast(@alignCast(ctx));
             if (f.unloaded == f.idle.len) return false;
             f.available += f.idle[f.unloaded];
             f.unloaded += 1;
             return true;
         }
+        fn claim(f: *@This()) bool {
+            return port.claim(.prompt_precheck, &.{ .ctx = f, .fits = fits, .hooks = .{ .unload_idle = unloadOne } }) == .admit;
+        }
     };
     // Already fits: nothing is unloaded.
     var a = Fake{ .needed = 5, .available = 9, .idle = &.{ 15, 3 } };
-    try t.expect(fitAfterUnloadingIdle(&a, Fake.fits, Fake.unloadOne));
+    try t.expect(a.claim());
     try t.expectEqual(@as(usize, 0), a.unloaded);
     // The live shape: GLM's prompt needs 10.5 GB beside 9.4 GB free and an idle 14.7 GB image model.
     var b = Fake{ .needed = 10_558, .available = 9_466, .idle = &.{ 14_730, 8_000 } };
-    try t.expect(fitAfterUnloadingIdle(&b, Fake.fits, Fake.unloadOne));
+    try t.expect(b.claim());
     try t.expectEqual(@as(usize, 1), b.unloaded);
     // Nothing idle left to give back: still refused.
     var c = Fake{ .needed = 50, .available = 9, .idle = &.{ 15, 3 } };
-    try t.expect(!fitAfterUnloadingIdle(&c, Fake.fits, Fake.unloadOne));
+    try t.expect(!c.claim());
     try t.expectEqual(@as(usize, 2), c.unloaded);
 }
 

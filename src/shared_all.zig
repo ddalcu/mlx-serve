@@ -44,6 +44,7 @@ pub const cells = .{
     @import("sdk/media/progress.zig").GenYield,
     @import("sdk/media/progress.zig").StreamKeepalive,
     @import("engines/mlx/admission/hot_cache_plan.zig").hotCacheMem_shared,
+    @import("engines/mlx/admission/port.zig").state_shared,
     @import("sdk/weights/lora.zig").launch_shared,
     @import("sdk/weights/lora.zig").props_shared,
     @import("engines/mlx/transformer.zig").cli_shared,

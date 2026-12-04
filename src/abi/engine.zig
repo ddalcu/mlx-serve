@@ -278,6 +278,15 @@ pub const Admission = extern struct {
     /// true admits; false refuses, `out` holding what was compared. `keep` names the model no idle unload may take;
     /// `kv_bits`: 0 dense, 4 or 8, `kv_configured` = the model's own scheme.
     admit: *const fn (model: *const anyopaque, keep: Str, prompt: Span(u32), max_tokens: u32, kv_bits: u8, mtp: bool, media_bytes: u64, out: *Bill) callconv(.c) bool,
+    /// Whether a peer import of `peak` bytes fits before its body is read, beside `other_reserved` bytes of other
+    /// transfers and with `reclaimable` bytes of hot cache the import may take; null = no check.
+    import_fits: ?*const fn (model: *const anyopaque, peak: u64, other_reserved: u64, reclaimable: u64) callconv(.c) bool = null,
+
+    /// `import_fits`, or null for a table built before it (its `size` ends before the field).
+    pub fn importFits(a: *const Admission) ?*const fn (model: *const anyopaque, peak: u64, other_reserved: u64, reclaimable: u64) callconv(.c) bool {
+        if (a.size < @offsetOf(Admission, "import_fits") + @sizeOf(?*const anyopaque)) return null;
+        return a.import_fits;
+    }
 };
 
 pub const kv_configured: u8 = 0xff;
@@ -396,7 +405,7 @@ test "engine abi: extern layouts are pinned (64-bit)" {
     try expectLayout(Sink, 16, .{ .ctx = 0, .event = 8 });
     try expectLayout(Status, 32, .{ .size = 0, .running = 4, .waiting = 8, .decode_tps = 16, .prefill_tps = 24 });
     try expectLayout(Memory, 32, .{ .size = 0, .active = 8, .cache = 16, .peak = 24 });
-    try expectLayout(Admission, 48, .{ .size = 0, .context = 8, .pin_context = 16, .max_safe_context = 24, .cache_budget = 32, .admit = 40 });
+    try expectLayout(Admission, 56, .{ .size = 0, .context = 8, .pin_context = 16, .max_safe_context = 24, .cache_budget = 32, .admit = 40, .import_fits = 48 });
     try expectLayout(Bill, 48, .{ .size = 0, .needed = 8, .available = 16, .evictable = 24, .reclaimable = 32, .chunk = 40 });
     try expectLayout(Engine, 168, .{ .size = 0, .version = 4, .probe = 8, .load_bytes = 16, .open = 24, .close = 32, .submit = 40, .cancel = 48, .step = 56, .status = 64, .memory = 72, .report_json = 80, .trim = 88, .media_rows = 96, .embed = 104, .decide = 112, .tokenize = 120, .token_bytes = 128, .chat_template = 136, .render = 144, .admission = 152, .context_for = 160 });
     try testing.expectEqual(@as(u32, 160), Engine.min_size);

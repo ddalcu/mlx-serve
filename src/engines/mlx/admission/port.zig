@@ -1,0 +1,462 @@
+//! The admission port: every GPU-memory decision of the MLX engine is one call here, answered by the active policy.
+//! A call names its `Site`; `spec` holds each site's kind and mode, their one definition. The caller brings its facts
+//! (`Ask.fits` on its own bill) and the give-back steps it can offer (`Hooks`); the policy reads memory through the
+//! one `Reader`, orders the steps and gives the verdict. Main's policy (`policy_main.zig`) is the default; a policy is
+//! never absent. The evict, budget and unload primitives take a `Grant`, which only this file makes and only a policy
+//! is handed, so a decision taken outside the port does not compile.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const mlx = @import("../../../mlx/ffi.zig");
+const system = @import("../../../sdk/util/system.zig");
+const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
+const ModelConfig = @import("../../../sdk/config/model.zig").ModelConfig;
+const testing = std.testing;
+
+pub const Kind = enum {
+    /// Admit, wait or refuse work, giving back what the mode allows first.
+    claim,
+    /// Whether a claim would fit with everything it may take gone; no side effect (connection-thread pre-checks).
+    alone,
+    /// A memory figure a sizer prices against (`Figure`).
+    reading,
+    /// A decision no request asked for: a budget re-clamp or an idle unload.
+    reclaim,
+};
+
+/// What a claim may give back. A policy takes them in this order: media, the hot cache, idle models.
+pub const Takes = struct { media: bool = false, hot_cache: bool = false, idle_models: bool = false };
+
+/// When the caller's own give-back (`Hooks.own`) runs: before the policy's steps, or after its hot-cache pass.
+pub const Own = enum { none, before_policy, after_policy };
+
+/// What a claim that still does not fit gets: a refusal, or a wait behind live work (`Ask.company`).
+pub const NoFit = enum { refuse, wait };
+
+pub const Mode = struct {
+    /// Refuse, with nothing given back, a claim that cannot fit even with all it may take gone (`Ask.fits_alone`).
+    refuse_first: bool = false,
+    takes: Takes = .{},
+    own: Own = .none,
+    no_fit: NoFit = .refuse,
+};
+
+/// The memory figure a reading returns.
+pub const Figure = enum {
+    /// MLX's live bytes.
+    active,
+    /// The machine's static ceiling, the same boot to boot (`staticGpuMemoryCeiling`).
+    static,
+    /// The static ceiling less the OS reserve, which a served context is decided under (`contextCeiling`).
+    context,
+    /// The GPU ceiling under external pressure now (`currentGpuMemoryCeiling`).
+    live,
+    /// The ceiling a hot cache may keep while the server idles (`idleCacheGpuMemoryCeiling`).
+    idle,
+    /// The room a running job may still take: Metal's working set less live bytes.
+    job,
+    /// Host RAM a model load may take (`getLoadAvailableMemBytes`).
+    load,
+    /// The per-process limit's room, where the OS has one (iOS); 0 elsewhere.
+    proc,
+    /// Host RAM a load can take beside everything resident.
+    load_room,
+    /// Host RAM the OS will grant now.
+    host,
+};
+
+pub const Figures = std.EnumSet(Figure);
+
+pub const Spec = struct {
+    kind: Kind,
+    mode: Mode = .{},
+    /// The figures a `reading` site may ask for.
+    figures: Figures = .empty,
+};
+
+/// Every decision site, one per call. A new decider adds its site here, and `spec` gives it a kind and mode.
+pub const Site = enum {
+    /// The prefill's admission pass on the inference thread (`prefill.zig`).
+    prompt,
+    /// The connection thread's guard before a prompt is queued (`admitPrompt`).
+    prompt_precheck,
+    /// A pending prompt beside live work, re-billed before its prefill (`slotHoldsForMemory`).
+    prompt_hold,
+    /// An SSD module snapshot restored into a prompt (`restoreDiskModule`).
+    module_restore,
+    /// An owed SSD flush slice staging its blob in host memory (`admitModuleStaging`).
+    ssd_staging,
+    /// A peer import: a single module, a bundle's boundary, or an engine-KV session.
+    peer_import,
+    /// A bundle's optional tail after its boundary was admitted.
+    peer_import_tail,
+    /// The SSD read-back of a session tip for another machine's export (`tipHit`).
+    peer_export_readback,
+    /// The contiguous copies an export makes on the inference thread.
+    peer_export_copy,
+    /// A load refused for memory, retried after idle unloads (`ensureLoaded`).
+    load_retry,
+    /// Idle unloads that let a load fit in RAM (`makeRoomInRam`).
+    load_ram,
+    /// The load preflight: a resident media cache lets go before a load is refused (`availForLoad`).
+    load_preflight,
+    /// A media job on the inference thread (`runGenRequests`).
+    media_job,
+    /// The sender's check that the receiver can take an export.
+    peer_export_receiver,
+    /// The connection thread's check before an import body is read.
+    peer_import_upload,
+    /// The live room a prompt's bill compares against (`prefillAdmissionBill`).
+    prompt_bill,
+    /// The live room a per-request prefill width is chosen in (`requestPrefillChunkNow`).
+    request_chunk,
+    /// The live room of one prefill chunk, one import or one staging slice (`prefillHeadroomNow`).
+    chunk_room,
+    /// The static room the served context is decided under (`memoryLimitAt`).
+    served_context,
+    /// The static room the load-time prefill width and pass rows are pinned under (`pinPrefillChunk`, `pinPasses`).
+    chunk_pin,
+    /// The live room the largest context fits now (`computeMemoryContext`, `/props`).
+    memory_context,
+    /// The hot-cache budget at load and at every revise (`prefixCacheMemForLoad`).
+    cache_plan,
+    /// The static room a streamed bank shares with one prompt (`driver.streamRoom`).
+    stream_room,
+    /// The live bytes a pending prompt's sibling ledger counts (`slotHoldsForMemory`).
+    hold_ledger,
+    /// What an eviction gave back, live, for the shared-entry stop (`evictLruToAdmit`).
+    evict_measure,
+    /// Host RAM a model load may take, and the room beside residents (load preflight, `makeRoomInRam`).
+    load_room,
+    /// The GPU working set a media model's load still has (`media_load.zig`).
+    media_load_gpu,
+    /// Whether a media job grew live memory, which re-checks the budgets (`runGenRequests`).
+    media_job_growth,
+    /// Host RAM per rank that a pipeline split plans from (`cluster/distributed.zig`).
+    cluster_place,
+    /// A change in the OS memory-pressure level re-clamps the hot-cache budgets (`followMemoryPressure`).
+    pressure_reclamp,
+    /// A squeezed hot cache unloads one idle media model (`reclaimSqueezedCache`).
+    squeezed_media_unload,
+    /// Residency changed (a load, an unload, a media job, a prefill in the armed window): the budgets follow.
+    budget_revise,
+};
+
+/// The one definition of each site's kind and mode.
+pub fn spec(site: Site) Spec {
+    return switch (site) {
+        .prompt => .{ .kind = .claim, .mode = .{ .takes = .{ .media = true, .hot_cache = true }, .own = .after_policy } },
+        // The hot-cache step here credits what the inference thread's pass gives back; it evicts nothing itself.
+        .prompt_precheck => .{ .kind = .claim, .mode = .{ .takes = .{ .hot_cache = true, .idle_models = true } } },
+        .prompt_hold => .{ .kind = .claim, .mode = .{ .no_fit = .wait } },
+        .module_restore, .ssd_staging => .{ .kind = .claim, .mode = .{ .takes = .{ .hot_cache = true } } },
+        .peer_import => .{ .kind = .claim, .mode = .{ .refuse_first = true, .takes = .{ .hot_cache = true } } },
+        // Ask only: an optional tail never takes anything back.
+        .peer_import_tail => .{ .kind = .claim },
+        // Another machine's request gives back nothing local.
+        .peer_export_readback, .peer_export_copy => .{ .kind = .claim },
+        .load_retry => .{ .kind = .claim, .mode = .{ .takes = .{ .idle_models = true } } },
+        .load_ram => .{ .kind = .claim, .mode = .{ .refuse_first = true, .takes = .{ .idle_models = true } } },
+        .load_preflight => .{ .kind = .claim, .mode = .{ .takes = .{ .media = true } } },
+        .media_job => .{ .kind = .claim },
+        .peer_export_receiver, .peer_import_upload => .{ .kind = .alone },
+        .prompt_bill, .request_chunk, .chunk_room, .memory_context => .{ .kind = .reading, .figures = .initMany(&.{ .active, .live }) },
+        .served_context, .chunk_pin => .{ .kind = .reading, .figures = .initOne(.context) },
+        .stream_room => .{ .kind = .reading, .figures = .initOne(.static) },
+        .cache_plan => .{ .kind = .reading, .figures = .initMany(&.{ .active, .live, .idle, .static }) },
+        .hold_ledger, .evict_measure, .media_job_growth => .{ .kind = .reading, .figures = .initOne(.active) },
+        .load_room => .{ .kind = .reading, .figures = .initMany(&.{ .load, .proc, .load_room }) },
+        .media_load_gpu => .{ .kind = .reading, .figures = .initOne(.job) },
+        .cluster_place => .{ .kind = .reading, .figures = .initOne(.host) },
+        .pressure_reclamp, .budget_revise => .{ .kind = .reclaim, .mode = .{ .takes = .{ .hot_cache = true } } },
+        .squeezed_media_unload => .{ .kind = .reclaim, .mode = .{ .takes = .{ .idle_models = true } } },
+    };
+}
+
+pub const Verdict = enum { admit, wait, refuse };
+
+/// The right to run an evict, budget or unload primitive. Only `grant` makes one, and only a policy is handed one.
+pub const Grant = struct { key: *const Key };
+const Key = struct { k: u8 };
+const key: Key = .{ .k = 0 };
+
+fn grant() Grant {
+    return .{ .key = &key };
+}
+
+/// A test that drives a primitive directly.
+pub const test_grant: Grant = if (builtin.is_test) .{ .key = &key } else @compileError("a grant outside a test is made by the port only");
+
+/// The give-back steps a caller can offer. Each re-asks nothing itself; the policy re-asks `Ask.fits` after a step that
+/// gave something back.
+pub const Hooks = struct {
+    /// Media step `i` (0, 1, ...): null when there is no step `i`, else whether it gave something back.
+    media: ?*const fn (ctx: *anyopaque, i: u8) ?bool = null,
+    /// Take over the entry the prompt restored from instead of copying it; true when it moved.
+    take_over: ?*const fn (ctx: *anyopaque) bool = null,
+    /// One hot-cache pass, evicting until the claim fits or nothing is left; true when it fits after. Off the
+    /// inference thread it evicts nothing and answers whether the pass there will make the claim fit.
+    evict: ?*const fn (ctx: *anyopaque, g: Grant, after_own: bool) bool = null,
+    /// The caller's own give-back; true when it gave something back. A hook that fails keeps its error in `ctx` and
+    /// answers false; the caller returns it after the claim.
+    own: ?*const fn (ctx: *anyopaque) bool = null,
+    /// One idle-model step; false when nothing idle is left.
+    unload_idle: ?*const fn (ctx: *anyopaque, g: Grant) bool = null,
+};
+
+pub const Ask = struct {
+    ctx: *anyopaque,
+    /// The caller's bill against the reading it priced it with. Null: the caller has no test of its own, and the claim
+    /// is `bytes`.
+    fits: ?*const fn (ctx: *anyopaque) bool = null,
+    /// Whether the claim fits with everything its mode may take gone (`Mode.refuse_first`).
+    fits_alone: ?*const fn (ctx: *anyopaque) bool = null,
+    /// The claim's bytes as the caller priced them, where it has no `fits`.
+    bytes: u64 = 0,
+    /// Live work runs beside this claim, so a wait ends.
+    company: bool = false,
+    hooks: Hooks = .{},
+};
+
+pub const Reclaim = struct {
+    ctx: *anyopaque,
+    /// A re-clamp that may raise a budget but never lower one.
+    grow_only: bool = false,
+    /// Re-clamp every resident hot cache's budget.
+    revise: ?*const fn (ctx: *anyopaque, g: Grant, grow_only: bool) void = null,
+    /// Unload one idle model; false when none is.
+    unload_idle: ?*const fn (ctx: *anyopaque, g: Grant) bool = null,
+};
+
+/// A policy: the code behind the port that decides.
+pub const Policy = struct {
+    name: []const u8,
+    claim: *const fn (site: Site, mode: Mode, ask: *const Ask, g: Grant) Verdict,
+    alone: *const fn (site: Site, ask: *const Ask) bool,
+    reading: *const fn (site: Site, figure: Figure, config: ?*const ModelConfig, active: u64) u64,
+    reclaim: *const fn (site: Site, mode: Mode, r: *const Reclaim, g: Grant) void,
+};
+
+/// The one source of machine memory readings. Every live read a decision takes goes through it, so a test can fix them.
+pub const Reader = struct {
+    active: *const fn () u64,
+    live_ceiling: *const fn (config: ?*const ModelConfig, active: u64) u64,
+    idle_ceiling: *const fn (config: ?*const ModelConfig, active: u64) u64,
+    static_ceiling: *const fn () u64,
+    context_ceiling: *const fn () u64,
+    working_set: *const fn () u64,
+    load_avail: *const fn () u64,
+    proc_avail: *const fn () u64,
+    load_room: *const fn () u64,
+    host_avail: *const fn () u64,
+};
+
+fn machineActive() u64 {
+    var n: usize = 0;
+    _ = mlx.mlx_get_active_memory(&n);
+    return n;
+}
+
+/// The machine's own readings.
+pub const machine: Reader = .{
+    .active = machineActive,
+    .live_ceiling = memory_ceiling.currentGpuMemoryCeiling,
+    .idle_ceiling = memory_ceiling.idleCacheGpuMemoryCeiling,
+    .static_ceiling = memory_ceiling.staticGpuMemoryCeiling,
+    .context_ceiling = memory_ceiling.contextCeiling,
+    .working_set = workingSet,
+    .load_avail = system.getLoadAvailableMemBytes,
+    .proc_avail = system.getProcAvailableMemBytes,
+    .load_room = system.getLoadRoomBytes,
+    .host_avail = system.getAvailableMemBytes,
+};
+
+fn workingSet() u64 {
+    return mlx.maxRecommendedWorkingSet();
+}
+
+/// Fixed readings in place of the machine's; a ceiling is the same for every model and active figure.
+pub const Fixed = struct {
+    active: u64 = 0,
+    live_ceiling: u64 = 0,
+    idle_ceiling: u64 = 0,
+    static_ceiling: u64 = 0,
+    context_ceiling: u64 = 0,
+    working_set: u64 = 0,
+    load_avail: u64 = 0,
+    proc_avail: u64 = 0,
+    load_room: u64 = 0,
+    host_avail: u64 = 0,
+};
+
+const State = struct {
+    policy: *const Policy,
+    reader: *const Reader,
+    fixed: Fixed = .{},
+};
+
+pub const state_shared = @import("../../../sdk/util/shared.zig").Shared(State, "admission_port", .{
+    .policy = &@import("policy_main.zig").policy,
+    .reader = &machine,
+});
+
+fn st() *State {
+    return state_shared.get();
+}
+
+const fixed_reader: Reader = .{
+    .active = struct {
+        fn f() u64 {
+            return st().fixed.active;
+        }
+    }.f,
+    .live_ceiling = struct {
+        fn f(_: ?*const ModelConfig, _: u64) u64 {
+            return st().fixed.live_ceiling;
+        }
+    }.f,
+    .idle_ceiling = struct {
+        fn f(_: ?*const ModelConfig, _: u64) u64 {
+            return st().fixed.idle_ceiling;
+        }
+    }.f,
+    .static_ceiling = struct {
+        fn f() u64 {
+            return st().fixed.static_ceiling;
+        }
+    }.f,
+    .context_ceiling = struct {
+        fn f() u64 {
+            return st().fixed.context_ceiling;
+        }
+    }.f,
+    .working_set = struct {
+        fn f() u64 {
+            return st().fixed.working_set;
+        }
+    }.f,
+    .load_avail = struct {
+        fn f() u64 {
+            return st().fixed.load_avail;
+        }
+    }.f,
+    .proc_avail = struct {
+        fn f() u64 {
+            return st().fixed.proc_avail;
+        }
+    }.f,
+    .load_room = struct {
+        fn f() u64 {
+            return st().fixed.load_room;
+        }
+    }.f,
+    .host_avail = struct {
+        fn f() u64 {
+            return st().fixed.host_avail;
+        }
+    }.f,
+};
+
+/// The reader every policy reads through.
+pub fn reader() *const Reader {
+    return st().reader;
+}
+
+/// Read `f` in place of the machine until `useMachine`.
+pub fn useFixed(f: Fixed) void {
+    st().fixed = f;
+    st().reader = &fixed_reader;
+}
+
+pub fn useMachine() void {
+    st().reader = &machine;
+}
+
+pub fn policy() *const Policy {
+    return st().policy;
+}
+
+pub fn usePolicy(p: *const Policy) void {
+    st().policy = p;
+}
+
+// ── the calls ──
+
+pub fn claim(site: Site, ask: *const Ask) Verdict {
+    const s = spec(site);
+    std.debug.assert(s.kind == .claim);
+    return st().policy.claim(site, s.mode, ask, grant());
+}
+
+pub fn alone(site: Site, ask: *const Ask) bool {
+    std.debug.assert(spec(site).kind == .alone);
+    return st().policy.alone(site, ask);
+}
+
+/// The live bytes `site` prices against.
+pub fn active(site: Site) u64 {
+    return reading(site, .active, null, 0);
+}
+
+/// Figure `f` at `site`; `active_now` is the live figure the caller read through `active` (a ceiling depends on it).
+pub fn reading(site: Site, f: Figure, config: ?*const ModelConfig, active_now: u64) u64 {
+    const s = spec(site);
+    std.debug.assert(s.kind == .reading and s.figures.contains(f));
+    return st().policy.reading(site, f, config, active_now);
+}
+
+pub fn reclaim(site: Site, r: *const Reclaim) void {
+    const s = spec(site);
+    std.debug.assert(s.kind == .reclaim);
+    st().policy.reclaim(site, s.mode, r, grant());
+}
+
+// ── the step trace a test reads ──
+
+/// A give-back step a policy ran, in order.
+pub const Step = enum { refused_first, media, take_over, evict, own, evict_after_own, unload_idle, revise, waited };
+
+pub const Trace = struct {
+    steps: [32]Step = undefined,
+    n: usize = 0,
+
+    pub fn slice(t: *const Trace) []const Step {
+        return t.steps[0..t.n];
+    }
+};
+
+/// Test builds record every step a policy runs; other builds record nothing.
+pub var trace: if (builtin.is_test) Trace else void = if (builtin.is_test) .{} else {};
+
+pub fn record(s: Step) void {
+    if (comptime builtin.is_test) {
+        if (trace.n < trace.steps.len) {
+            trace.steps[trace.n] = s;
+            trace.n += 1;
+        }
+    }
+}
+
+pub fn resetTrace() void {
+    if (comptime builtin.is_test) trace = .{};
+}
+
+// ── tests ──
+
+test "every site has a spec, and a reading site names its figures" {
+    for (std.enums.values(Site)) |site| {
+        const s = spec(site);
+        try testing.expect(s.kind != .reading or s.figures.count() > 0);
+        try testing.expect(s.kind == .reading or s.figures.count() == 0);
+    }
+}
+
+test "the fixed reader answers every reading in place of the machine" {
+    defer useMachine();
+    useFixed(.{ .active = 3, .live_ceiling = 10, .idle_ceiling = 9, .static_ceiling = 12, .context_ceiling = 11 });
+    try testing.expectEqual(@as(u64, 3), reader().active());
+    try testing.expectEqual(@as(u64, 10), reader().live_ceiling(null, 3));
+    try testing.expectEqual(@as(u64, 9), reader().idle_ceiling(null, 3));
+    try testing.expectEqual(@as(u64, 12), reader().static_ceiling());
+    try testing.expectEqual(@as(u64, 11), reader().context_ceiling());
+}

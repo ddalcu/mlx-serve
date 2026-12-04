@@ -19,6 +19,7 @@ const testing = std.testing;
 const Scheduler = @import("../scheduler.zig").Scheduler;
 const Slot = @import("../slot.zig").Slot;
 const drainSideQueues = @import("../runtime/loop.zig").drainSideQueues;
+const port = @import("../admission/port.zig");
 
 /// Republish the hot cache's residency for the connection thread's admission guard.
 /// Called from the inference thread after a commit, eviction, invalidation or model switch.
@@ -35,6 +36,14 @@ pub const BudgetRevise = @import("../../../host/gpu_thread/scheduler.zig").Budge
 /// `grow_only`: the free figure lags an unload's freed pages, so a revise that follows one may
 /// raise a budget but never lower it; lowering evicts entries the settled figure would keep.
 pub fn reviseHotCacheBudgets(sch: *Scheduler, grow_only: bool) void {
+    port.reclaim(.budget_revise, &.{ .ctx = sch, .grow_only = grow_only, .revise = reviseFor });
+}
+
+fn reviseFor(ctx: *anyopaque, g: port.Grant, grow_only: bool) void {
+    reviseBudgets(@ptrCast(@alignCast(ctx)), g, grow_only);
+}
+
+fn reviseBudgets(sch: *Scheduler, g: port.Grant, grow_only: bool) void {
     const resolve = sch.prefix_cache_mem_resolver orelse return;
     sch.registry.mutex.lockUncancelable(sch.io);
     // The resolver publishes the process-global budget the admission guard reads, so the
@@ -51,7 +60,7 @@ pub fn reviseHotCacheBudgets(sch: *Scheduler, grow_only: bool) void {
             var idle: u64 = 0;
             const budget = resolve(config, sch.prefix_cache_mem_bytes, .{ .exclude_bytes = hc.residentBytes(), .quiet = true }, &idle);
             if (grow_only and prefix_cache_mod.HotPrefixCache.budgetShrinks(hc.max_kv_bytes, budget)) continue;
-            hc.setBudget(budget);
+            hc.setBudget(g, budget);
             hc.ssd_idle_mem = idle;
         }
     }
@@ -63,10 +72,20 @@ pub fn reviseHotCacheBudgets(sch: *Scheduler, grow_only: bool) void {
 /// asked for, a module-state chat model with no room for its snapshot re-prefills the whole conversation every turn.
 /// Inference thread only, in the main pass before `hc`'s model prefills; the armed window revises the budgets.
 pub fn reclaimSqueezedCache(sch: *Scheduler, hc: *prefix_cache_mod.HotPrefixCache) void {
-    const victim = squeezedCacheVictim(sch, hc) orelse return;
-    log.info("[hot-cache] budget squeezed to {d} MB: unloading idle media model id={s}\n", .{ hc.max_kv_bytes >> 20, victim.id });
-    @import("../runtime/load_requests.zig").unloadEntry(sch, victim);
-    sch.budget_revise_sw = io_util.Stopwatch.init(sch.io);
+    const Squeezed = struct {
+        sch: *Scheduler,
+        hc: *prefix_cache_mod.HotPrefixCache,
+        fn unload(ctx: *anyopaque, _: port.Grant) bool {
+            const q: *@This() = @ptrCast(@alignCast(ctx));
+            const victim = squeezedCacheVictim(q.sch, q.hc) orelse return false;
+            log.info("[hot-cache] budget squeezed to {d} MB: unloading idle media model id={s}\n", .{ q.hc.max_kv_bytes >> 20, victim.id });
+            @import("../runtime/load_requests.zig").unloadEntry(q.sch, victim);
+            q.sch.budget_revise_sw = io_util.Stopwatch.init(q.sch.io);
+            return true;
+        }
+    };
+    var squeezed: Squeezed = .{ .sch = sch, .hc = hc };
+    port.reclaim(.squeezed_media_unload, &.{ .ctx = &squeezed, .unload_idle = Squeezed.unload });
 }
 
 /// The idle media model `reclaimSqueezedCache` unloads, marked `.evicting`; null while `hc` is not squeezed or no
@@ -99,7 +118,7 @@ fn followMemoryPressureAt(sch: *Scheduler, now_ms: i64) ?u32 {
     const gauge = &sch.memory_pressure;
     if (gauge.sampleAt(now_ms)) |move| {
         log.info("[hot-cache] memory pressure {s}: {s}, re-clamping the budgets\n", .{ @tagName(move), gauge.levelName() });
-        reviseHotCacheBudgets(sch, move == .eased);
+        port.reclaim(.pressure_reclamp, &.{ .ctx = sch, .grow_only = move == .eased, .revise = reviseFor });
     }
     if (!gauge.readable) return null;
     return if (gauge.level != 0 or gauge.settling()) 1000 else 5000;
@@ -265,9 +284,18 @@ fn admitModuleStaging(sch: *Scheduler, hc: *prefix_cache_mod.HotPrefixCache) boo
     if (hc.nextModuleStagingBytes() == 0) return true;
     const cfg = cacheConfig(sch, hc) orelse return false;
     var probe: ModuleStagingProbe = .{ .sch = sch, .hc = hc, .cfg = cfg };
-    const report = hc.evictLruToAdmit(0, &probe, ModuleStagingProbe.fits, false);
-    if (report.entries > 0) publishHotCacheResidency(sch);
-    return report.admitted;
+    const Claim = struct {
+        fn fits(ctx: *anyopaque) bool {
+            return ModuleStagingProbe.fits(ctx);
+        }
+        fn evict(ctx: *anyopaque, g: port.Grant, _: bool) bool {
+            const p: *ModuleStagingProbe = @ptrCast(@alignCast(ctx));
+            const report = p.hc.evictLruToAdmit(g, 0, p, ModuleStagingProbe.fits, false);
+            if (report.entries > 0) publishHotCacheResidency(p.sch);
+            return report.admitted;
+        }
+    };
+    return port.claim(.ssd_staging, &.{ .ctx = &probe, .fits = Claim.fits, .hooks = .{ .evict = Claim.evict } }) == .admit;
 }
 
 fn cacheConfig(sch: *Scheduler, hc: *prefix_cache_mod.HotPrefixCache) ?*const model_mod.ModelConfig {
