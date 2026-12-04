@@ -400,6 +400,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 prefill_tokens = slot.full_prompt[hot_matched..];
                 hot_checked_out = lookup.checked_out or lookup.slot_owned;
                 slot.restored_entry = lookup.entry_id;
+                // A restore by share: the slot uses the entry's buffers, which stay the entry's.
+                if (!hot_checked_out) ledger.loan(slot, hc.entryAccount(lookup.entry_id));
             }
             if (dfl_target) |*dc| {
                 // Adopt only a context that lines up EXACTLY with the trunk
@@ -658,7 +660,10 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // Restore by move, the transfer: the last point at which nothing has written to `slot.cache`.
     // Everything above can still refuse and `releaseCheckout` then hands the entry back whole;
     // nothing between here and `initWithOptions` may fail.
-    if (slot.prefix_cache) |hc| hc.donateCheckout(@intFromPtr(slot));
+    if (slot.prefix_cache) |hc| {
+        hc.ledgerCheckOut(@intFromPtr(slot), slot.ledger.keep);
+        hc.donateCheckout(@intFromPtr(slot));
+    }
     const graphs_were = mlx.setCudaGraphs(mlx.prefillKeepsCudaGraphs());
     defer _ = mlx.setCudaGraphs(graphs_were);
     var gen = Generator.initWithOptions(

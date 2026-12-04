@@ -151,6 +151,9 @@ pub const Table = struct {
         open: bool = false,
         kind: Kind = .unscoped,
         next_free: u32 = 0,
+        /// An entry account's loans: slots that still share some of its buffers, the last of them its heir at close.
+        loans: u16 = 0,
+        borrower: Handle = .none,
     };
 
     pub fn init() Table {
@@ -176,6 +179,8 @@ pub const Table = struct {
         s.open = true;
         s.kind = kind;
         s.next_free = 0;
+        s.loans = 0;
+        s.borrower = .none;
         return .{ .index = index, .gen = s.gen };
     }
 

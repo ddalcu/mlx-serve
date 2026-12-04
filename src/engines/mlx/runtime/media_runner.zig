@@ -90,6 +90,9 @@ pub fn genYieldEnabled(cuda: bool) bool {
 /// merged jobs (`takeMergeable`) run as one `run_many` call.
 pub fn runGenRequests(sch: *Scheduler, reqs: []*GenRequest) void {
     const req = reqs[0];
+    // The batch allocates in a job account; what outlives it (weights a first job loads) is the model's.
+    const job = @import("../admission/ledger.zig").beginJob(req.model);
+    defer job.end();
     req.model.gen_busy = true;
     var gy = GenYield{ .sch = sch, .step_sw = io_util.Stopwatch.init(sch.io) };
     const hook = gen_sse.Yield{ .ctx = &gy, .step = GenYield.step, .serve_until = GenYield.serveUntil, .wake = GenYield.wake };

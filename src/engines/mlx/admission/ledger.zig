@@ -5,9 +5,11 @@
 //!
 //! The accounts it keeps: a model's weights and model-level caches (`model`, opened at its load) and its decode steps
 //! (`step`); a slot's KV, state and checkpoints (`keep`) and its prompt's forwards (`work`), opened at its first
-//! prefill; a model's merged decode state (`group`). A forward runs in its account's scope; after it, the sweep moves
-//! every buffer behind the slot's arrays to its keep account (the adopt move). A closed account's survivors move to
-//! its heir, unscoped when it has none.
+//! prefill; a model's merged decode state (`group`); each hot-cache entry, pending SSD holder and encoder cache
+//! (`entry`); each media, vision or embedding job (`job`). A forward runs in its account's scope; after it, the sweep
+//! moves every buffer behind the slot's arrays to its keep account (the adopt move), but never one an entry account
+//! holds: a cache's buffers stay its until it closes. A closed account's survivors move to its heir (the slot an entry
+//! is loaned to, or the model a job ran for), unscoped when it has none.
 //!
 //! Off unless the recorder is on (`mlx/accounts.zig`): every entry point returns at one branch. The inference thread
 //! is its only caller, except `closeSlot` of a slot that never prefilled (it holds no account).
@@ -64,11 +66,14 @@ pub const Ledger = struct {
         return l.table.?.open(right(), kind) orelse .none;
     }
 
-    /// Closes `h`: what it still holds moves to `heir` (unscoped when none). Returns the moved bytes.
+    /// Closes `h`: what it still holds moves to `heir`, else to the slot it is loaned to, else to unscoped. Returns
+    /// the moved bytes.
     pub fn close(l: *Ledger, h: Handle, heir: Handle) u64 {
         if (!l.on()) return 0;
         const i = l.index(h) orelse return 0;
-        const moved = l.rec.close(right(), i, l.index(heir) orelse accounts.unscoped);
+        const t = &l.table.?;
+        const to = l.index(heir) orelse (if (t.slots[i].loans > 0) l.index(t.slots[i].borrower) else null) orelse accounts.unscoped;
+        const moved = l.rec.close(right(), i, to);
         _ = l.table.?.close(right(), h);
         return moved;
     }
@@ -92,6 +97,13 @@ pub const Ledger = struct {
         if (!l.on() or arrays.len == 0) return 0;
         const i = l.index(to) orelse return 0;
         return l.rec.moveArrays(right(), arrays, i);
+    }
+
+    /// The open entry account (a cache's) that holds `a`'s buffer, if any.
+    fn cacheOwner(l: *const Ledger, a: ops.Array) ?u32 {
+        const o = l.rec.owner(recorder_mlx.arr(a)) orelse return null;
+        if (l.table) |*t| if (t.isOpen(o) and t.kindOf(o) == .entry) return o;
+        return null;
     }
 
     /// The bytes `h` holds.
@@ -140,7 +152,12 @@ pub fn enterProcess() void {
 
 // ── slots ──
 
-pub const SlotAccounts = struct { keep: Handle = .none, work: Handle = .none };
+pub const SlotAccounts = struct {
+    keep: Handle = .none,
+    work: Handle = .none,
+    /// The entry accounts whose buffers the slot shares (a RAM restore by share): its sweep leaves them there.
+    loans: [4]Handle = @splat(.none),
+};
 
 /// A slot's keep and work accounts, opened at its first prefill; a held slot that prefills again keeps them.
 pub fn openSlot(slot: *Slot) void {
@@ -166,6 +183,8 @@ pub fn endPrompt(slot: *Slot, s: Scope) void {
     s.leave();
     sweepInto(l, slot, slot.ledger.keep, .adopt);
     if (evaluated) _ = l.syncPoint(slot.ledger.work, "prompt end");
+    // A restore or a module commit during the prompt changed what the cache holds.
+    if (slot.prefix_cache) |hc| hc.ledgerSync();
 }
 
 /// After a forward of `slot`: every buffer behind its arrays moves to its keep account.
@@ -187,8 +206,128 @@ pub fn sweepAll(slots: []const *Slot) void {
 pub fn closeSlot(acc: SlotAccounts) void {
     const l = live();
     if (!l.on() or acc.keep.isNone()) return;
+    for (acc.loans) |h| unloan(l, h);
     _ = l.close(acc.work, .none);
     _ = l.close(acc.keep, .none);
+}
+
+// ── hot-cache entries, the encoder cache and jobs ──
+
+pub fn on() bool {
+    return live().on();
+}
+
+/// The slot shares entry account `h`'s buffers (a RAM restore by share): its sweep leaves them in the entry, and the
+/// slot is the entry's heir if the entry closes first. The loan ends once the slot holds none of them, or at its end.
+pub fn loan(slot: *Slot, h: Handle) void {
+    loanIn(live(), &slot.ledger.loans, slot.ledger.keep, h);
+}
+
+fn loanIn(l: *Ledger, loans: *[4]Handle, keep: Handle, h: Handle) void {
+    if (!l.on()) return;
+    const i = l.index(h) orelse return;
+    for (loans) |o| if (o.index == h.index and o.gen == h.gen) return;
+    for (loans) |*o| if (o.isNone()) {
+        o.* = h;
+        const s = &l.table.?.slots[i];
+        s.loans += 1;
+        s.borrower = keep;
+        return;
+    };
+}
+
+/// After a slot's sweep (`w`): a loan ends once the slot holds none of its entry's buffers and no shared row.
+fn endLoans(l: *Ledger, w: *const Walk, loans: *[4]Handle) void {
+    if (w.saw_shared) return;
+    for (loans, 0..) |*h, k| if (!h.isNone() and !w.still[k]) {
+        unloan(l, h.*);
+        h.* = .none;
+    };
+}
+
+fn unloan(l: *Ledger, h: Handle) void {
+    const i = l.index(h) orelse return;
+    const s = &l.table.?.slots[i];
+    s.loans -|= 1;
+}
+
+/// A cache holder's account (`h`, opened here when it has none) takes the buffers behind `arrays` that no other cache
+/// holder has: a commit's hand-over from the slot, or what a closed holder left. True when `h` opened now.
+pub fn adoptForCache(h: *Handle, arrays: []const ops.Array) bool {
+    return adoptIn(live(), h, arrays);
+}
+
+fn adoptIn(l: *Ledger, h: *Handle, arrays: []const ops.Array) bool {
+    if (!l.on()) return false;
+    var opened = false;
+    if (l.index(h.*) == null) {
+        h.* = l.open(.entry);
+        if (h.isNone()) return false;
+        opened = true;
+    }
+    var w: Walk = .{ .l = l, .to = h.*, .ev = .hand_over, .keep_other_caches = true };
+    for (arrays) |a| w.add(a);
+    w.flush();
+    return opened;
+}
+
+/// Moves the buffers behind `arrays` to `to` whatever holds them: a checked-out entry's KV to the slot that took it.
+pub fn checkOut(arrays: []const ops.Array, to: Handle) void {
+    checkOutIn(live(), arrays, to);
+}
+
+fn checkOutIn(l: *Ledger, arrays: []const ops.Array, to: Handle) void {
+    if (!l.on()) return;
+    var w: Walk = .{ .l = l, .to = to, .ev = .check_out };
+    for (arrays) |a| w.add(a);
+    w.flush();
+}
+
+/// A vision job's rows enter the encoder cache, whose entry account `h` opens at its first store.
+pub fn store(h: *Handle, a: ops.Array) void {
+    storeIn(live(), h, a);
+}
+
+fn storeIn(l: *Ledger, h: *Handle, a: ops.Array) void {
+    if (!l.on()) return;
+    if (l.index(h.*) == null) h.* = l.open(.entry);
+    _ = l.move(.store, &.{recorder_mlx.arr(a)}, h.*);
+}
+
+/// A cache holder's end, after its buffers are freed: what another still holds moves to its heir.
+pub fn closeCacheAccount(h: Handle) void {
+    const l = live();
+    if (!l.on()) return;
+    _ = l.close(h, .none);
+}
+
+pub fn heldBy(h: Handle) u64 {
+    return live().held(h);
+}
+
+/// A media, vision or embedding job's account: it allocates there until `end`, and what outlives it (weights a media
+/// model loads at its first job, rows handed to a request) moves to the model's account.
+pub const Job = struct {
+    l: ?*Ledger = null,
+    scope: Scope = .{},
+    h: Handle = .none,
+    heir: Handle = .none,
+
+    pub fn end(j: Job) void {
+        const l = j.l orelse return;
+        j.scope.leave();
+        _ = l.close(j.h, j.heir);
+    }
+};
+
+pub fn beginJob(m: *const LoadedModel) Job {
+    return beginJobIn(live(), handleOf(m.ledger_accounts[0]));
+}
+
+fn beginJobIn(l: *Ledger, model: Handle) Job {
+    if (!l.on()) return .{};
+    const h = l.open(.job);
+    return .{ .l = l, .scope = l.scope(h), .h = h, .heir = model };
 }
 
 // ── models ──
@@ -271,9 +410,23 @@ const Walk = struct {
     /// Evaluate the arrays instead of moving them; `failed` after an MLX failure.
     eval: bool = false,
     failed: bool = false,
+    /// A slot's sweep or a cache's adoption: a buffer another cache holder's account has stays there.
+    keep_other_caches: bool = false,
+    /// A slot's sweep: its loans, whether a buffer of each is still among its arrays, and whether a shared row was.
+    loans: []const Handle = &.{},
+    still: [4]bool = @splat(false),
+    saw_shared: bool = false,
 
     fn add(w: *Walk, a: ops.Array) void {
         if (a.ctx == null) return;
+        if (w.keep_other_caches and !w.eval) if (w.l.cacheOwner(a)) |o| {
+            if (o != w.to.index) {
+                for (w.loans, 0..) |h, k| if (h.index == o and h.gen == w.l.table.?.slots[o].gen) {
+                    w.still[k] = true;
+                };
+                return;
+            }
+        };
         if (w.n == w.buf.len) w.flush();
         w.buf[w.n] = a;
         w.n += 1;
@@ -295,9 +448,10 @@ const Walk = struct {
 };
 
 fn sweepInto(l: *Ledger, slot: *Slot, to: Handle, ev: accounts.Move) void {
-    var w: Walk = .{ .l = l, .to = to, .ev = ev };
+    var w: Walk = .{ .l = l, .to = to, .ev = ev, .keep_other_caches = true, .loans = &slot.ledger.loans };
     collect(&w, slot);
     w.flush();
+    endLoans(l, &w, &slot.ledger.loans);
 }
 
 /// Evaluates every array the sweep of `slot` reaches, in the calling thread's scope. False on an MLX failure.
@@ -311,7 +465,11 @@ fn evalSlot(l: *Ledger, slot: *Slot) bool {
 /// A KV cache's rows; a RAM restore's shared rows stay the hot entry's until the first write copies them.
 fn addKv(w: *Walk, cache: *const KVCache, shared_too: bool) void {
     for (cache.entries) |*e| {
-        if (!e.initialized or (e.shared_view and !shared_too)) continue;
+        if (!e.initialized) continue;
+        if (e.shared_view and !shared_too) {
+            w.saw_shared = true;
+            continue;
+        }
         inline for (.{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases }) |a| w.add(a);
     }
 }
@@ -328,6 +486,7 @@ fn addCheckpoints(w: *Walk, cps: []const SSMCheckpoint) void {
 /// context, the ring rows kept for its commit and its pending logits and token.
 fn collect(w: *Walk, slot: *Slot) void {
     addKv(w, &slot.cache, false);
+    if (slot.vision_embeddings) |v| w.add(v);
     if (slot.ssm_entries) |ents| addState(w, ents);
     if (slot.legacy_gen) |*g| {
         addCheckpoints(w, g.ssm_checkpoints.items);
@@ -399,6 +558,129 @@ test "ledger: a synchronize point moves a forward account's leftover to unscoped
     try testing.expectEqual(@as(u64, 0), l.syncPoint(work, "test"));
 }
 
+fn fa(id: usize) ops.Array {
+    return .{ .ctx = accounts.fakeArray(id) };
+}
+
+test "ledger: a cache holder's adoption takes a slot's buffer and leaves one another holder has" {
+    var f = accounts.Fake.init(testing.allocator);
+    defer f.deinit();
+    var l = fakeLedger(&f);
+    const keep = l.open(.keep);
+    var other = l.open(.entry);
+    const ks = l.scope(keep);
+    const x = try f.alloc(20_000);
+    ks.leave();
+    const os = l.scope(other);
+    const y = try f.alloc(30_000);
+    os.leave();
+    var entry: Handle = .none;
+    try testing.expect(adoptIn(&l, &entry, &.{ fa(x), fa(y) }));
+    try testing.expectEqual(@as(?u32, entry.index), f.ownerOf(x));
+    try testing.expectEqual(@as(?u32, other.index), f.ownerOf(y));
+    // A second adoption opens nothing new.
+    try testing.expect(!adoptIn(&l, &entry, &.{fa(x)}));
+    _ = adoptIn(&l, &other, &.{fa(x)});
+    try testing.expectEqual(@as(?u32, entry.index), f.ownerOf(x));
+}
+
+test "ledger: the check-out move takes an entry's buffer to the slot that checked it out" {
+    var f = accounts.Fake.init(testing.allocator);
+    defer f.deinit();
+    var l = fakeLedger(&f);
+    const keep = l.open(.keep);
+    var entry: Handle = .none;
+    const x = try f.alloc(20_000);
+    _ = adoptIn(&l, &entry, &.{fa(x)});
+    try testing.expectEqual(@as(?u32, entry.index), f.ownerOf(x));
+    checkOutIn(&l, &.{fa(x)}, keep);
+    try testing.expectEqual(@as(?u32, keep.index), f.ownerOf(x));
+}
+
+test "ledger: a slot's sweep leaves a loaned entry's buffer to it, keeping the loan while it shares one, and ends it after" {
+    var f = accounts.Fake.init(testing.allocator);
+    defer f.deinit();
+    var l = fakeLedger(&f);
+    const keep = l.open(.keep);
+    var entry: Handle = .none;
+    const shared = try f.alloc(20_000);
+    _ = adoptIn(&l, &entry, &.{fa(shared)});
+    var loans: [4]Handle = @splat(.none);
+    loanIn(&l, &loans, keep, entry);
+    try testing.expectEqual(@as(u16, 1), l.table.?.slots[entry.index].loans);
+    const own = try f.alloc(10_000);
+    {
+        var w: Walk = .{ .l = &l, .to = keep, .ev = .adopt, .keep_other_caches = true, .loans = &loans };
+        w.add(fa(shared));
+        w.add(fa(own));
+        w.flush();
+        endLoans(&l, &w, &loans);
+    }
+    try testing.expectEqual(@as(?u32, entry.index), f.ownerOf(shared));
+    try testing.expectEqual(@as(?u32, keep.index), f.ownerOf(own));
+    try testing.expect(!loans[0].isNone());
+    // The slot's first write copied the shared rows: it holds none of the entry's buffers, and the loan ends.
+    {
+        var w: Walk = .{ .l = &l, .to = keep, .ev = .adopt, .keep_other_caches = true, .loans = &loans };
+        w.add(fa(own));
+        w.flush();
+        endLoans(&l, &w, &loans);
+    }
+    try testing.expect(loans[0].isNone());
+    try testing.expectEqual(@as(u16, 0), l.table.?.slots[entry.index].loans);
+}
+
+test "ledger: an entry that closes while loaned leaves what survives it to the borrowing slot" {
+    var f = accounts.Fake.init(testing.allocator);
+    defer f.deinit();
+    var l = fakeLedger(&f);
+    const keep = l.open(.keep);
+    var entry: Handle = .none;
+    const x = try f.alloc(20_000);
+    _ = adoptIn(&l, &entry, &.{fa(x)});
+    var loans: [4]Handle = @splat(.none);
+    loanIn(&l, &loans, keep, entry);
+    _ = l.close(entry, .none);
+    try testing.expectEqual(@as(?u32, keep.index), f.ownerOf(x));
+    // Without a loan the survivor goes to unscoped, where it still counts.
+    var e2: Handle = .none;
+    const y = try f.alloc(20_000);
+    _ = adoptIn(&l, &e2, &.{fa(y)});
+    _ = l.close(e2, .none);
+    try testing.expectEqual(@as(?u32, accounts.unscoped), f.ownerOf(y));
+}
+
+test "ledger: a job allocates in its own account, and what outlives it closes into its model's" {
+    var f = accounts.Fake.init(testing.allocator);
+    defer f.deinit();
+    var l = fakeLedger(&f);
+    const model = l.open(.model);
+    const job = beginJobIn(&l, model);
+    try testing.expectEqual(job.h.index, f.scope);
+    const kept = try f.alloc(40_000);
+    const temp = try f.alloc(10_000);
+    try f.free(temp);
+    job.end();
+    try testing.expectEqual(accounts.unscoped, f.scope);
+    try testing.expectEqual(@as(?u32, model.index), f.ownerOf(kept));
+    try testing.expectEqual(@as(u64, 0), l.held(job.h));
+}
+
+test "ledger: the store move puts a job's rows in the encoder cache's account, opened at its first store" {
+    var f = accounts.Fake.init(testing.allocator);
+    defer f.deinit();
+    var l = fakeLedger(&f);
+    const job = l.open(.job);
+    const js = l.scope(job);
+    const rows = try f.alloc(50_000);
+    js.leave();
+    var cache: Handle = .none;
+    storeIn(&l, &cache, fa(rows));
+    try testing.expect(!cache.isNone());
+    try testing.expectEqual(accounts.Kind.entry, l.table.?.kindOf(cache.index));
+    try testing.expectEqual(@as(?u32, cache.index), f.ownerOf(rows));
+}
+
 test "ledger: with the accounts lever off, the server's ledger opens, scopes and moves nothing" {
     if (mlx_accounts.on()) return error.SkipZigTest;
     var f = accounts.Fake.init(testing.allocator);
@@ -412,6 +694,12 @@ test "ledger: with the accounts lever off, the server's ledger opens, scopes and
     try testing.expectEqual(accounts.unscoped, f.scope);
     try testing.expect(s.l == null);
     try testing.expectEqual(@as(u64, 0), l.move(.adopt, &.{accounts.fakeArray(1)}, .{ .index = 2, .gen = 1 }));
+    var cache: Handle = .none;
+    try testing.expect(!adoptIn(&l, &cache, &.{fa(1)}));
+    storeIn(&l, &cache, fa(1));
+    try testing.expect(cache.isNone());
+    const job = beginJobIn(&l, .none);
+    try testing.expect(job.l == null);
     std.debug.print("ledger: lever off: nothing opened, scoped or moved\n", .{});
 }
 

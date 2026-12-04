@@ -1,6 +1,7 @@
 //! Vision and embedding work items, encoded on the inference thread.
 
 const std = @import("std");
+const ledger = @import("admission/ledger.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const generate_mod = @import("generate.zig");
 const model_mod = @import("../../sdk/config/model.zig");
@@ -29,6 +30,8 @@ pub const EmbedRequest = @import("../../host/gpu_thread/requests.zig").EmbedRequ
 /// not the scheduler's borrowed-view singleton — each LoadedModel has its
 /// own vision encoder when applicable.
 pub fn runVisionEncode(sch: *Scheduler, req: *VisionEncodeRequest) void {
+    const job = ledger.beginJob(req.model);
+    defer job.end();
     const vision_enc = req.model.vision_encoder orelse {
         finishVisionRequest(sch, req, "VisionEncoderNotLoaded");
         return;
@@ -60,6 +63,7 @@ pub fn runVisionEncode(sch: *Scheduler, req: *VisionEncodeRequest) void {
                 return;
             };
             vision_enc.emb_cache.put(vision_enc.allocator, key, emb, vision_mod.EmbeddingCache.CAP_BYTES, epoch);
+            ledger.store(&vision_enc.ledger_account, emb);
         }
         req.item_tokens[i] = @intCast(mlx.getShape(emb)[1]);
         if (vision_enc.plugin_media) |*pm| keepRun(req, pm, key, i) catch |err| {
@@ -278,6 +282,8 @@ fn finishVisionRequest(sch: *Scheduler, req: *VisionEncodeRequest, err_name: []c
 /// forward pass via `generate.computeEmbeddingsBatch(xfm, ...)`, which resets
 /// the global xfm.cache before every sub-batch, and wakes the conn thread.
 pub fn runEmbedRequest(sch: *Scheduler, req: *EmbedRequest) void {
+    const job = ledger.beginJob(req.model);
+    defer job.end();
     const xfm_ptr = req.model.transformer.?;
     // Held in a local: the request lives on the waiting thread's stack and is gone once `done` is observed.
     const vision = req.vision_embeddings;

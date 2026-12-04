@@ -20,6 +20,7 @@ const qsaTestAppendPool = @import("../../../plugins/qwen4_exp/qsa/history.zig").
 const env = @import("../../../env.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const port = @import("../admission/port.zig");
+const ledger = @import("../admission/ledger.zig");
 const transformer_mod = @import("../transformer.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
 const kv_quant = @import("kv_quant.zig");
@@ -506,6 +507,8 @@ const Entry = struct {
     checkout_donated: bool = false,
     /// A module state larger than the byte budget, resident only until the SSD tier has it (`dropWrittenOverBudget`).
     over_budget: bool = false,
+    /// The entry's memory account (`admission/ledger.zig`), opened at the first `ledgerSync` after it lands.
+    account: ledger.Handle = .none,
 };
 
 /// What a spec-snap adoption may do, decided before any mlx call.
@@ -662,8 +665,11 @@ const PendingDiskFlush = struct {
     dflash: ?DflashSnap = null,
     mtp: ?DflashSnap = null,
     module: ?ModulePayload = null,
+    /// The holder's memory account (`admission/ledger.zig`).
+    account: ledger.Handle = .none,
 
     fn deinit(self: *PendingDiskFlush, allocator: std.mem.Allocator) void {
+        defer ledger.closeCacheAccount(self.account);
         if (self.module) |m| plugin_driver.auxFree(m.binding.xfm, m.snapshot);
         self.snapshot.deinit();
         allocator.free(self.tokens);
@@ -895,6 +901,10 @@ pub const HotPrefixCache = struct {
     /// checkpoint array. Used by `deinit`, eviction, and replace paths so
     /// they don't drift apart.
     fn freeEntryOwnedState(allocator: std.mem.Allocator, e: *Entry) void {
+        defer {
+            ledger.closeCacheAccount(e.account);
+            e.account = .none;
+        }
         if (e.module) |m| {
             plugin_driver.auxFree(m.binding.xfm, m.snapshot);
             e.module = null;
@@ -2568,6 +2578,72 @@ pub const HotPrefixCache = struct {
         }
     }
 
+    // ── memory accounts (`admission/ledger.zig`) ──
+
+    /// The account of RAM entry `id`; none when it is gone or has none.
+    pub fn entryAccount(self: *const HotPrefixCache, id: u64) ledger.Handle {
+        for (self.entries.items) |*e| if (e.id == id) return e.account;
+        return .none;
+    }
+
+    /// The check-out move: the KV of the entry `slot_id` checked out, about to be donated, goes to the slot's keep
+    /// account `keep`.
+    pub fn ledgerCheckOut(self: *const HotPrefixCache, slot_id: usize, keep: ledger.Handle) void {
+        if (!ledger.on()) return;
+        var list: std.ArrayList(Array) = .empty;
+        defer list.deinit(self.allocator);
+        for (self.entries.items) |*e| if (e.checked_out_by == slot_id and !e.checkout_donated) addSnapArrays(self.allocator, &list, &e.snapshot);
+        ledger.checkOut(list.items, keep);
+    }
+
+    /// Every entry, then every pending holder, takes into its own account the buffers it keeps that no other holder
+    /// has (the hand-over from a slot, or what a closed holder left); an entry's account opens here. Entries first: a
+    /// buffer a holder shares with the entry the same commit landed is the entry's. A module state is its plugin's to
+    /// list, not the engine's to walk: it stays where it was allocated.
+    pub fn ledgerSync(self: *HotPrefixCache) void {
+        if (!ledger.on()) return;
+        var list: std.ArrayList(Array) = .empty;
+        defer list.deinit(self.allocator);
+        for (self.entries.items) |*e| {
+            list.clearRetainingCapacity();
+            addSnapArrays(self.allocator, &list, &e.snapshot);
+            if (e.ring_tail) |*t| addSnapArrays(self.allocator, &list, t);
+            addCpArrays(self.allocator, &list, e.ssm_checkpoints);
+            if (e.dflash) |*d| addSpecArrays(self.allocator, &list, d);
+            if (e.mtp) |*m| addSpecArrays(self.allocator, &list, m);
+            if (ledger.adoptForCache(&e.account, list.items)) log.info("  [accounts] hot-cache entry {d} ({d} tokens): {d} KB in its account, {d} KB billed\n", .{ e.id, e.tokens.len, ledger.heldBy(e.account) >> 10, e.kv_bytes >> 10 });
+        }
+        for ([_]*?PendingDiskFlush{ &self.pending_disk, &self.finishing_disk }) |holder| if (holder.*) |*p| {
+            list.clearRetainingCapacity();
+            addSnapArrays(self.allocator, &list, &p.snapshot);
+            addCpArrays(self.allocator, &list, p.ssm_cps);
+            if (p.dflash) |*d| addSpecArrays(self.allocator, &list, d);
+            if (p.mtp) |*m| addSpecArrays(self.allocator, &list, m);
+            _ = ledger.adoptForCache(&p.account, list.items);
+        };
+    }
+
+    fn addSnapArrays(a: std.mem.Allocator, out: *std.ArrayList(Array), snap: *const KVCacheSnapshot) void {
+        for (snap.entries) |*e| {
+            if (!e.initialized) continue;
+            for ([_]Array{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases }) |x| if (x.ctx != null) out.append(a, x) catch {};
+        }
+    }
+
+    fn addStateArrays(a: std.mem.Allocator, out: *std.ArrayList(Array), l: *const transformer_mod.SSMCacheEntrySnapshot) void {
+        for ([_]Array{ l.conv_state, l.ssm_state, l.aux_state, l.qsa_pooled }) |x| if (x.ctx != null) out.append(a, x) catch {};
+    }
+
+    fn addCpArrays(a: std.mem.Allocator, out: *std.ArrayList(Array), cps: ?[]const SSMCheckpoint) void {
+        for (cps orelse return) |*cp| for (cp.layers) |*l| addStateArrays(a, out, l);
+    }
+
+    fn addSpecArrays(a: std.mem.Allocator, out: *std.ArrayList(Array), d: *const DflashSnap) void {
+        addSnapArrays(a, out, &d.snapshot);
+        if (d.head_aux) |*h| addStateArrays(a, out, h);
+        if (d.tail_hidden) |h| if (h.ctx != null) out.append(a, h) catch {};
+    }
+
     /// Takes snapshot ownership on every outcome, including allocation errors and declines.
     /// IDs/key must come from auxDescribe and describe the committing prompt's forwarded prefix.
     /// Media is clipped below that boundary. Oversized checkpoints are declined whole, never trimmed.
@@ -2915,7 +2991,9 @@ pub const HotPrefixCache = struct {
             .has_tools = e.has_tools,
             .media = e.media,
             .module = m,
+            .account = e.account,
         };
+        e.account = .none;
         e.module = null;
         e.tokens = &.{};
         e.media = &.{};

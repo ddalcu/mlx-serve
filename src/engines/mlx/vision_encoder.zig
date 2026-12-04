@@ -177,6 +177,8 @@ pub const VisionEncoder = struct {
     s: mlx.mlx_stream,
     allocator: std.mem.Allocator,
     emb_cache: EmbeddingCache = .{},
+    /// The encoder cache's memory account (`admission/ledger.zig`), opened at its first store.
+    ledger_account: @import("admission/ledger.zig").Handle = .none,
 
     // Patch embedding
     patch_proj_w: mlx.mlx_array, // [hidden, patch_dim] = [768, 768]
@@ -369,6 +371,7 @@ pub const VisionEncoder = struct {
 
     pub fn deinit(self: *VisionEncoder) void {
         self.emb_cache.deinit(self.allocator);
+        @import("admission/ledger.zig").closeCacheAccount(self.ledger_account);
         _ = mlx.mlx_array_free(self.half);
         _ = mlx.mlx_array_free(self.one);
         if (self.qwen) |*q| q.deinit();
