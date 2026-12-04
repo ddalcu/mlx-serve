@@ -280,7 +280,7 @@ pub fn load(io: std.Io, a: std.mem.Allocator, xfm: *Transformer, model_dir: []co
     // A refused head turns MTP off, never the next request: a failed read inside the load latched its error.
     const had_err = mlx.errorPending();
     defer mlx.dropLatchedErrorUnless(had_err);
-    const v = hooks.load(b.model, &.{ .model_dir = abi.Str.of(model_dir), .dir = &dir, .parsed = parsed, .stream = .{ .ctx = xfm.s.ctx } });
+    const v = hooks.load(b.model, &.{ .model_dir = abi.Str.of(model_dir), .dir = &dir, .parsed = parsed, .stream = .{ .ctx = xfm.s.ctx }, .stream_kind = .of(mlx.streamIsGpu(xfm.s)) });
     if (!v.isOk()) {
         // A pack that ships no head is not a failed load.
         if (std.mem.eql(u8, v.why.slice(), "MissingMtpWeight")) {
