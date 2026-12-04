@@ -67,7 +67,8 @@ test {
     _ = @import("plugins/llama/proof_test.zig");
     _ = @import("plugins/registry.zig");
     _ = @import("engines/mlx/plugin/proof.zig");
-    _ = @import("engines/mlx/load_join_test.zig");
+    _ = @import("plugins/qwen3_5/load_join_test.zig");
+    _ = @import("plugins/glm5_next/load_join_test.zig");
     _ = @import("plugins/qwen3/plugin.zig");
     _ = @import("plugins/qwen3_5/plugin.zig");
     _ = @import("plugins/qwen3_next/plugin.zig");
