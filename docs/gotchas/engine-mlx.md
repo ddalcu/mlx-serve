@@ -1786,3 +1786,12 @@ drafted request leaves restores to the plain stream`, `... a sampled round's fin
 `... a round that appends less than it commits fails`, `... a fused group round leaves each slot's layers and counters
 at its round's position`, `... a split group round leaves each slot's layers and counters at its round's position`,
 `plugin driver: a native round that reports a position other than its start plus its tokens fails`.
+
+### A CPU f16 addmm read past its output
+Defect: an f16 `addmm` on the CPU stream could fault with SIGBUS when its output ended just before an unreadable page.
+Cause: MLX's CPU `AddMM` fills the output with C and then calls Accelerate's BNNS GEMM with beta=1. With beta=1 and B
+transposed, BNNS reads C up to 32 bytes past its last element at some shapes (M 33, 200, 673, N 2 or 3), when C
+does not start on a 64-byte boundary. A donated slice of a buffer's last rows is such a C. Fix: one MLX patch
+(`patches/mlx-cpu-bnns-accumulate-copy.patch`): with beta != 0, BNNS accumulates into a copy of C with 256 bytes after
+it, and the output takes the result; the GEMM and its bits are unchanged. Guard: `a CPU f16 addmm reads nothing past
+its output: C ends flush against a PROT_NONE page`.
