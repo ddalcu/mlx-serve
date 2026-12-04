@@ -872,7 +872,7 @@ test "qsaNaxOsSupported: cooperative input tensors require macOS 26.3" {
     try std.testing.expect(!qsaNaxOsSupported(""));
 }
 
-test "qsaNaxEligible: kernel predicate names gqa 12, hd 256, q_len>=16, bf16, NAX, macOS 26.3" {
+test "qsaNaxEligible: kernel predicate names gqa 8 and 12, hd 256, q_len>=16, bf16, NAX, macOS 26.3" {
     const dt_bf16 = mlx.mlx_dtype.bfloat16;
     const dt_f32 = mlx.mlx_dtype.float32;
     try std.testing.expect(qsaNaxEligibleFrom(true, "26.3", dt_bf16, dt_bf16, dt_bf16, 256, 12, 16));

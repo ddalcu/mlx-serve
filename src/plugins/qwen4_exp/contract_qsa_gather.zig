@@ -18,9 +18,7 @@ const metal = kc.metal;
 const Shape = spec.Shape;
 
 const BD = 256;
-const HQ = 24;
 const HK = 2;
-const GQA = HQ / HK;
 const RATIO = 4;
 const SCALE: f32 = 1.0 / 16.0;
 const LOG2E: f64 = 1.44269504088896340736;
@@ -32,7 +30,6 @@ const U: f64 = 0x1p-24;
 const EXP2_ERR: f64 = 0x1p-20;
 /// Rows of the cache past kv: the view the kernels read is strided.
 const SPARE = 64;
-const NSG = (GQA + 7) / 8;
 /// Keys a tile (the stock kernel's default BK; NAX's eight blocks a step).
 const BK: usize = gather.QSA_GATHER_BK_DEFAULT;
 
@@ -86,6 +83,7 @@ const Gather = struct {
     rig: metal.Rig,
     launch: *const metal.Launch,
     nax: bool,
+    hq: usize,
     arena: std.heap.ArenaAllocator,
     shape: Shape = undefined,
     q: []f64 = &.{},
@@ -102,8 +100,16 @@ const Gather = struct {
     views: [2]mlx.mlx_array = .{ .{ .ctx = null }, .{ .ctx = null } },
     msg: [256]u8 = undefined,
 
-    fn init(a: std.mem.Allocator, nax: bool) Gather {
-        return .{ .rig = metal.Rig.init(a), .launch = &launches[@intFromBool(nax)], .nax = nax, .arena = .init(a) };
+    fn init(a: std.mem.Allocator, nax: bool, hq: usize) Gather {
+        return .{ .rig = metal.Rig.init(a), .launch = &launches[@intFromBool(nax)], .nax = nax, .hq = hq, .arena = .init(a) };
+    }
+
+    fn gqa(self: *const Gather) usize {
+        return self.hq / HK;
+    }
+
+    fn nsg(self: *const Gather) c_int {
+        return if (self.nax) 2 else @intCast((self.gqa() + 7) / 8);
     }
 
     pub fn deinit(self: *Gather) void {
@@ -129,13 +135,14 @@ const Gather = struct {
         if (shape.rows < 1 or shape.n < shape.rows or shape.k < 1) return null;
         if (self.nax and shape.k != 512) return null;
         const s: c_int = @intCast(shape.rows);
-        var g = metal.Geometry{ .grid = .{ s * 32, HK * NSG, 1 }, .tg = .{ 32, NSG, 1 } };
-        g.out(&.{ 1, HQ, s, BD }, .bfloat16);
+        const n_sg = self.nsg();
+        var g = metal.Geometry{ .grid = .{ s * 32, HK * n_sg, 1 }, .tg = .{ 32, n_sg, 1 } };
+        g.out(&.{ 1, @intCast(self.hq), s, BD }, .bfloat16);
         g.dtype("T", .bfloat16);
-        g.int("NSG", NSG);
+        g.int("NSG", n_sg);
         g.int("BK", @as(c_int, BK));
         g.int("RATIO", RATIO);
-        if (self.nax) g.int("GQA", GQA);
+        if (self.nax) g.int("GQA", @as(c_int, @intCast(self.gqa())));
         return g;
     }
 
@@ -179,7 +186,7 @@ const Gather = struct {
         const a = self.arena.allocator();
         var prng = std.Random.DefaultPrng.init(seed);
         const rng = prng.random();
-        self.q = try a.alloc(f64, HQ * shape.rows * BD);
+        self.q = try a.alloc(f64, self.hq * shape.rows * BD);
         self.k = try a.alloc(f64, HK * self.cap() * BD);
         self.v = try a.alloc(f64, HK * self.cap() * BD);
         for ([_][]f64{ self.q, self.k, self.v }) |x| for (x) |*e| {
@@ -219,13 +226,14 @@ const Gather = struct {
             self.v[(0 * self.cap() + own[own.len - 1]) * BD + 11] = -std.math.inf(f64);
         }
         const total = self.off[shape.rows];
-        self.t = try a.alloc(f64, HQ * total);
-        self.dt = try a.alloc(f64, HQ * total);
+        self.t = try a.alloc(f64, self.hq * total);
+        self.dt = try a.alloc(f64, self.hq * total);
         const c = @as(f64, SCALE) * LOG2E;
-        for (0..HQ) |h| for (0..shape.rows) |s| {
+        const gqa_n = self.gqa();
+        for (0..self.hq) |h| for (0..shape.rows) |s| {
             const qr = self.q[(h * shape.rows + s) * BD ..][0..BD];
             for (self.visibleRows(s), h * total + self.off[s]..) |r, i| {
-                const d = dot(qr, self.k[((h / GQA) * self.cap() + r) * BD ..][0..BD]);
+                const d = dot(qr, self.k[((h / gqa_n) * self.cap() + r) * BD ..][0..BD]);
                 self.t[i] = d[0] * c;
                 self.dt[i] = spec.gamma(SCORE_DEPTH, U) * d[1] * c;
             }
@@ -242,7 +250,7 @@ const Gather = struct {
             try mlx.check(mlx.mlx_slice(view, f, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, HK, @intCast(shape.n), BD }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, st));
         }
         self.args = .{
-            try self.rig.input(.bfloat16, &.{ 1, HQ, @intCast(shape.rows), BD }, self.q),
+            try self.rig.input(.bfloat16, &.{ 1, @intCast(self.hq), @intCast(shape.rows), BD }, self.q),
             self.views[0],
             self.views[1],
             try self.rig.input(.float32, &.{1}, &.{SCALE}),
@@ -256,11 +264,11 @@ const Gather = struct {
     }
 
     pub fn count(self: *const Gather) usize {
-        return HQ * self.shape.rows * BD;
+        return self.hq * self.shape.rows * BD;
     }
 
     fn vrow(self: *const Gather, h: usize, r: usize) []const f64 {
-        return self.v[((h / GQA) * self.cap() + r) * BD ..][0..BD];
+        return self.v[((h / self.gqa()) * self.cap() + r) * BD ..][0..BD];
     }
 
     /// Head h's scores and their bounds at token s.
@@ -299,7 +307,7 @@ const Gather = struct {
         const n = self.shape.k * RATIO + RATIO;
         const buf = try self.rig.a.alloc(f64, 2 * n);
         defer self.rig.a.free(buf);
-        for (0..HQ) |h| for (0..self.shape.rows) |s| {
+        for (0..self.hq) |h| for (0..self.shape.rows) |s| {
             const L = self.off[s + 1] - self.off[s];
             self.exact(h, s, acc, order, buf[0..L], buf[n..][0..L], out[(h * self.shape.rows + s) * BD ..][0..BD]);
         };
@@ -330,7 +338,7 @@ const Gather = struct {
         var num: [BD]f64 = undefined;
         var mag: [BD]f64 = undefined;
         var planted: usize = 0;
-        for (0..HQ) |h| for (0..self.shape.rows) |s| {
+        for (0..self.hq) |h| for (0..self.shape.rows) |s| {
             const base = (h * self.shape.rows + s) * BD;
             for (&got, 0..) |*g, d| g.* = spec.read(.bf16, out, base + d);
             const rows = self.visibleRows(s);
@@ -419,17 +427,22 @@ const nax_served: []const Shape = &.{ .{ .rows = 16, .n = 2100, .k = 512 }, .{ .
 const inf_nan: spec.Known = .{ .gate = .nonfinite, .finding = "P reaches the tensor unit as two half pieces summing to it; a weight exact in half leaves a zero second piece, and zero times an infinite value is NaN: an infinite value comes out NaN where float64 gives the infinity" };
 
 pub fn register(set: *kc.Set) !void {
-    inline for (.{ false, true }) |nax| {
-        try set.add(Gather, .init(set.a, nax), .{
-            .name = if (nax) "qsa_nax_precise bf16 (gathered QSA prefill attention, NAX)" else "attn_qsa256 bf16 (gathered QSA prefill attention)",
+    const cases = [_]struct { nax: bool, hq: usize, name: []const u8 }{
+        .{ .nax = false, .hq = 24, .name = "attn_qsa256 bf16 (gathered QSA prefill attention)" },
+        .{ .nax = true, .hq = 24, .name = "qsa_nax_precise bf16 (gathered QSA prefill attention, NAX)" },
+        .{ .nax = true, .hq = 16, .name = "qsa_nax_precise bf16 (gathered QSA prefill attention, NAX, gqa=8)" },
+    };
+    inline for (cases) |c| {
+        try set.add(Gather, .init(set.a, c.nax, c.hq), .{
+            .name = c.name,
             .accum = .f32,
             .depth = depth,
             // The reciprocal of the denominator and the product with it.
             .ops = 2,
             .out = .bf16,
-            .served = if (nax) nax_served else served,
-            .known = if (nax) inf_nan else null,
-            .nax = nax,
+            .served = if (c.nax) nax_served else served,
+            .known = if (c.nax) inf_nan else null,
+            .nax = c.nax,
         }, null);
     }
 }
@@ -439,11 +452,16 @@ pub fn register(set: *kc.Set) !void {
 test "kernel contract qwen4_exp: the declared gathered-attention launches are the shipped wrapper's, byte for byte" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = std.testing.allocator;
-    inline for (.{ false, true }) |nax| {
-        if (nax and !(gather.qsaNaxEnabled() and device.naxAvailable())) return error.SkipZigTest;
-        var k = Gather.init(a, nax);
+    const cases = [_]struct { nax: bool, hq: usize }{
+        .{ .nax = false, .hq = 24 },
+        .{ .nax = true, .hq = 24 },
+        .{ .nax = true, .hq = 16 },
+    };
+    inline for (cases) |c| {
+        if (c.nax and !(gather.qsaNaxEnabled() and device.naxAvailable())) return error.SkipZigTest;
+        var k = Gather.init(a, c.nax, c.hq);
         defer k.deinit();
-        for (if (nax) nax_served else served) |shape| {
+        for (if (c.nax) nax_served else served) |shape| {
             try std.testing.expect(try k.prepare(shape, .random, 4));
             try k.run();
             const ours = try a.dupe(u8, k.rig.outputBytes());
