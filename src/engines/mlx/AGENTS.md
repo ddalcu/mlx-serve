@@ -119,7 +119,7 @@ Attention + KV:
 - **Every KV buffer is sized from the OPERAND it stores** (K/V widths differ on MLA; an MLA cache is billed per ATTENTION head); a scheme with a shape constraint refuses at LOAD.
 - **A fallible re-init BEHIND a `deinit` leaves a freed object** — build first, then swap (`KVCache.reinit`). A handle freed before a fallible op is reset AT the free (`updateDense`). Guard: `KVCache dense update` fault sweep.
 - **KV growth is PROPORTIONAL** (`nextCapacity` +25%, floor one chunk, cap 8192) and stops at the context plus the widest verify (`limitGrowth`, set per request). `active` flat while phys climbs = the POOL (`/props` `memory.cache_bytes`).
-- **Allocator cache**: `mlx_clear_cache()` per CHUNK and per emitted block, un-skippable (#110): `applyMlxCacheLimit` once in `main()`; cadence interval-based; `Generator.advanceStep` is the one step mover; `finishSlot` clears the tail.
+- **Allocator cache**: `mlx_clear_cache()` per CHUNK and per emitted block, un-skippable (#110): `applyMlxCacheLimit` once in `main()`; cadence interval-based; `Generator.advanceStep` is the one step mover; `finishSlot` clears the tail once nobody else decodes (`finishReturnsPool`: company would re-allocate it next tick).
 - **Hybrid-SSM prefix cache retains ~3.4× what it reports** (lever = ENTRY COUNT, `ramCappedPrefixCacheEntries`). SSM-checkpoint stride never sub-divides the chunk; dense hd-256 chunk cap 8192, MoE 4096.
 - **Hybrid prefix candidates rank by RESTORABLE SSM position** (`findBestRestorableMatch`). The always-on SSM snapshot sits `SSM_SNAPSHOT_BACKOFF` (30) tokens BEFORE prompt end.
 - **A re-rendered answer re-tokenizes, and a sampled answer need not be canonical** (`" ----" "--------"` against
@@ -209,6 +209,8 @@ Kernels + numerics:
 - **A kernel change is checked beyond its speed** (root AGENTS.md lists the loads it is timed at): with speculation off and
   each drafter the model serves (MTP head, DFlash, DSpark); a parity proof against the old path (greedy text drifts at near
   ties, so a text diff is not one); the admission bill and peak (the 8 GB iPhone target); CUDA still builds (Metal-only falls back).
+- **No threadgroup spins on another threadgroup's writes inside one launch**: a ticketed one-launch hc read was bit-equal
+  and safe by argument, yet hung a 7-core M1 GPU for good. Split the phases into two launches.
 - **A Metal tensor over a whole matrix indexes in `int`**: past 2^31 elements its stores wrap into other memory (w8a8's
   GEMM washed out frames of H3's long clips, differently every run). Base each tile's tensor at its own rows with a
   64-bit offset. Guard: `w8a8 GEMM stores an output past 2^31 elements where it belongs`.

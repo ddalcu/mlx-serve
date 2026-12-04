@@ -1,0 +1,287 @@
+//! Batched prefill (qwen4_exp): prompts admitted together forward as one (`Trunk.forwardQwen4PrefillRows`). Each slot's
+//! prefill runs as usual until its chunk loop, where it arrives here and the scheduler prefills the next slot; the last
+//! arrival runs the joint forwards (chunk spans, each checkpoint, tail spans), and every prefill then reads its own
+//! rows (`Row.take`) and checkpoint (`Row.takeCheckpoint`) in place of forwarding. Until it runs, a request that
+//! arrived meanwhile joins it from `pending` (the scheduler's `BatchRun.recruit`).
+
+const std = @import("std");
+const mlx = @import("../../../mlx/ffi.zig");
+const log = @import("../../../sdk/util/log.zig");
+const modules = @import("../modules/call.zig");
+const intree = @import("../plugin/intree.zig");
+const checkpoint = @import("../ssm/checkpoint.zig");
+const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
+const Transformer = @import("../transformer.zig").Transformer;
+const MAX_BATCH_ROWS = @import("layered.zig").MAX_BATCH_ROWS;
+const Slot = @import("../slot.zig").Slot;
+const slotUncachedTail = @import("../prefill_interleave.zig").slotUncachedTail;
+
+/// The most uncached tokens a slot brings to a group: one prefill chunk.
+pub const GROUP_MAX_TAIL: usize = 2048;
+/// The fewest rows that forward as one: a pair prefills one by one, so its first row decodes (and warms its MTP head)
+/// while the second prefills, which is worth more than one shared forward.
+pub const GROUP_MIN_ROWS: usize = 3;
+
+pub const Fact = struct { model: usize, eligible: bool };
+
+/// What the grouping reads off a slot: a text-only qwen4_exp prompt whose spec wiring forwards nothing of its own.
+pub fn factOf(slot: *Slot, no_batched_decode: bool) Fact {
+    const xfm = slot.model.transformer orelse return .{ .model = 0, .eligible = false };
+    const eligible = !no_batched_decode and intree.inner(xfm) != null and !slot.warm and
+        slot.vision_embeddings == null and slot.mrope_pos == null and slot.media.len == 0 and
+        !slot.prompt_logprobs and slot.speech == null and slot.dflash == null and
+        !(slot.enable_drafter and slot.drafter != null) and slotUncachedTail(slot) <= GROUP_MAX_TAIL;
+    return .{ .model = @intFromPtr(slot.model), .eligible = eligible };
+}
+
+/// `order` = the group first (the eligible slots of the first eligible one's model, at most `MAX_BATCH_ROWS`), then
+/// the rest, each in its own order. Returns the group's size: a lone eligible slot opens a group later arrivals join.
+pub fn groupOrder(facts: []const Fact, order: []usize) usize {
+    for (order[0..facts.len], 0..) |*o, i| o.* = i;
+    const lead = for (facts) |f| {
+        if (f.eligible) break f.model;
+    } else return 0;
+    var n: usize = 0;
+    for (facts, 0..) |f, i| if (f.eligible and f.model == lead and n < MAX_BATCH_ROWS) {
+        order[n] = i;
+        n += 1;
+    };
+    var k = n;
+    for (facts, 0..) |_, i| if (std.mem.indexOfScalar(usize, order[0..n], i) == null) {
+        order[k] = i;
+        k += 1;
+    };
+    return n;
+}
+
+const Span = struct {
+    len: usize = 0,
+    logits: mlx.mlx_array = .{ .ctx = null },
+    last: mlx.mlx_array = .{ .ctx = null },
+    all: mlx.mlx_array = .{ .ctx = null },
+
+    fn deinit(s: *Span) void {
+        inline for (.{ s.logits, s.last, s.all }) |a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a);
+        };
+        s.* = .{};
+    }
+};
+
+/// One slot's prompt in the group: what it asked for and, after the joint forwards, what they produced.
+pub const Row = struct {
+    ctx: *ForwardCtx,
+    allocator: std.mem.Allocator,
+    chunk: []const i32,
+    tail: []const i32,
+    cp_pos: ?usize,
+    spans: [2]Span = .{ .{}, .{} },
+    n_spans: usize = 0,
+    next: usize = 0,
+    checkpoint: ?checkpoint.SSMCheckpoint = null,
+
+    /// The forward `forwardWith` was asked for, read from the joint forward's rows.
+    pub fn take(row: *Row, ctx: *ForwardCtx, token_ids: mlx.mlx_array) !mlx.mlx_array {
+        if (row.next >= row.n_spans) return error.PrefilledSpanMismatch;
+        const span = &row.spans[row.next];
+        if (@as(usize, @intCast(mlx.getShape(token_ids)[1])) != span.len) return error.PrefilledSpanMismatch;
+        row.next += 1;
+        if (row.next == row.n_spans) ctx.prefilled = null;
+        if (ctx.capture_hidden) |t| _ = mlx.mlx_array_set(t, span.last);
+        if (ctx.capture_hidden_all) |t| _ = mlx.mlx_array_set(t, span.all);
+        var out = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&out, span.logits));
+        return out;
+    }
+
+    /// The checkpoint taken between the joint forwards, if it is the one asked for.
+    pub fn takeCheckpoint(row: *Row, pos: usize) ?checkpoint.SSMCheckpoint {
+        const cp = row.checkpoint orelse return null;
+        if (cp.pos != pos) return null;
+        row.checkpoint = null;
+        return cp;
+    }
+
+    fn deinit(row: *Row) void {
+        for (&row.spans) |*s| s.deinit();
+        if (row.checkpoint) |*cp| cp.deinit(row.allocator);
+        row.checkpoint = null;
+    }
+};
+
+/// The group the scheduler is prefilling now (inference thread only).
+pub var active: ?*Group = null;
+
+/// The group `slot` prefills in, if any.
+pub fn forSlot(slot: *Slot) ?*Group {
+    const g = active orelse return null;
+    return if (g.member(slot)) g else null;
+}
+
+pub const Group = struct {
+    members: []const *Slot,
+    /// Prefills the slots after the one arriving (the scheduler's chain).
+    rest: *const fn (*anyopaque) void,
+    rest_ctx: *anyopaque,
+    xfm: *Transformer = undefined,
+    rows: [MAX_BATCH_ROWS]Row = undefined,
+    n: usize = 0,
+    done: bool = false,
+    failed: ?anyerror = null,
+
+    pub fn member(g: *const Group, slot: *Slot) bool {
+        return std.mem.indexOfScalar(*Slot, g.members, slot) != null;
+    }
+
+    /// A prefill whose chunk loop is one chunk (`chunk`, may be empty) and its tail: the remaining slots prefill now,
+    /// then `ctx.prefilled` holds this row's forwards (unless it ended up alone).
+    pub fn arrive(g: *Group, xfm: *Transformer, allocator: std.mem.Allocator, ctx: *ForwardCtx, chunk: []const i32, tail: []const i32, cp_pos: ?usize) !void {
+        if (g.done or g.n == MAX_BATCH_ROWS) return;
+        g.xfm = xfm;
+        const row = &g.rows[g.n];
+        row.* = .{ .ctx = ctx, .allocator = allocator, .chunk = chunk, .tail = tail, .cp_pos = cp_pos };
+        g.n += 1;
+        g.rest(g.rest_ctx);
+        if (!g.done) g.flush();
+        if (g.failed) |e| return e;
+        if (row.n_spans > 0) ctx.prefilled = row;
+    }
+
+    fn flush(g: *Group) void {
+        g.done = true;
+        if (g.n < 2) return;
+        g.joint() catch |e| {
+            g.failed = e;
+            for (g.rows[0..g.n]) |*row| row.deinit();
+        };
+    }
+
+    fn joint(g: *Group) !void {
+        const t = intree.inner(g.xfm) orelse return error.PrefillRowsUnsupported;
+        for (g.rows[0..g.n]) |*row| try g.xfm.ssmGroupRelease(row.ctx);
+        const chunk_tokens = try g.forwardSpans(t, .chunk);
+        // The snapshot a chunk loop takes at its end, before the tails move the state on.
+        const vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(vec);
+        for (g.rows[0..g.n]) |*row| if (row.cp_pos != null) for (row.ctx.ssm_entries.?) |*e| {
+            if (e.conv_state.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, e.conv_state);
+            if (e.ssm_state.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, e.ssm_state);
+        };
+        try mlx.check(mlx.mlx_eval(vec));
+        for (g.rows[0..g.n]) |*row| if (row.cp_pos) |pos| {
+            row.checkpoint = try checkpoint.captureSsmCheckpoint(row.allocator, row.ctx.ssm_entries.?, pos, g.xfm.s);
+        };
+        const tail_tokens = try g.forwardSpans(t, .tail);
+        const Once = struct {
+            var logged = false;
+        };
+        const level_info = !Once.logged;
+        Once.logged = true;
+        if (level_info) log.info("[batched-prefill] engaged (rows={d} tokens={d})\n", .{ g.n, chunk_tokens + tail_tokens }) else log.debug("[batched-prefill] engaged (rows={d} tokens={d})\n", .{ g.n, chunk_tokens + tail_tokens });
+    }
+
+    /// One joint forward over every row's chunk (or tail) span; returns the tokens it forwarded.
+    fn forwardSpans(g: *Group, t: anytype, which: enum { chunk, tail }) !usize {
+        var tokens: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
+        var ctxs: [MAX_BATCH_ROWS]*ForwardCtx = undefined;
+        var spans: [MAX_BATCH_ROWS]*Span = undefined;
+        var m: usize = 0;
+        var total: usize = 0;
+        defer for (tokens[0..m], ctxs[0..m]) |a, ctx| {
+            _ = mlx.mlx_array_free(a);
+            ctx.capture_hidden = null;
+            ctx.capture_hidden_all = null;
+        };
+        for (g.rows[0..g.n]) |*row| {
+            const ids = if (which == .chunk) row.chunk else row.tail;
+            if (ids.len == 0) continue;
+            const span = &row.spans[row.n_spans];
+            span.* = .{ .len = ids.len, .last = mlx.mlx_array_new(), .all = mlx.mlx_array_new() };
+            row.n_spans += 1;
+            tokens[m] = mlx.mlx_array_new_data(@ptrCast(ids.ptr), &[_]c_int{ 1, @intCast(ids.len) }, 2, .int32);
+            ctxs[m] = row.ctx;
+            spans[m] = span;
+            row.ctx.capture_hidden = &span.last;
+            row.ctx.capture_hidden_all = &span.all;
+            m += 1;
+            total += ids.len;
+        }
+        if (m == 0) return 0;
+        var out: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
+        try modules.call("qwen4_prefill_rows", .{ t, tokens[0..m], ctxs[0..m], out[0..m] });
+        for (spans[0..m], out[0..m]) |span, logits| span.logits = logits;
+        return total;
+    }
+
+    pub fn deinit(g: *Group) void {
+        for (g.rows[0..g.n]) |*row| row.deinit();
+    }
+};
+
+// ── tests ──
+
+const testing = std.testing;
+
+test "groupOrder: the first eligible slot's model leads, others keep their order, a lone eligible slot leads alone" {
+    var order: [6]usize = undefined;
+    const mixed = [_]Fact{
+        .{ .model = 1, .eligible = false },
+        .{ .model = 2, .eligible = true },
+        .{ .model = 3, .eligible = true },
+        .{ .model = 2, .eligible = true },
+        .{ .model = 2, .eligible = false },
+        .{ .model = 2, .eligible = true },
+    };
+    try testing.expectEqual(@as(usize, 3), groupOrder(&mixed, &order));
+    try testing.expectEqualSlices(usize, &.{ 1, 3, 5, 0, 2, 4 }, &order);
+    const lone = [_]Fact{ .{ .model = 1, .eligible = true }, .{ .model = 2, .eligible = true }, .{ .model = 3, .eligible = false } };
+    try testing.expectEqual(@as(usize, 1), groupOrder(&lone, order[0..3]));
+    try testing.expectEqualSlices(usize, &.{ 0, 1, 2 }, order[0..3]);
+    const late = [_]Fact{ .{ .model = 1, .eligible = false }, .{ .model = 2, .eligible = true } };
+    try testing.expectEqual(@as(usize, 1), groupOrder(&late, order[0..2]));
+    try testing.expectEqualSlices(usize, &.{ 1, 0 }, order[0..2]);
+    const none = [_]Fact{.{ .model = 1, .eligible = false }};
+    try testing.expectEqual(@as(usize, 0), groupOrder(&none, order[0..1]));
+    var many: [MAX_BATCH_ROWS + 2]Fact = @splat(.{ .model = 7, .eligible = true });
+    var wide: [MAX_BATCH_ROWS + 2]usize = undefined;
+    try testing.expectEqual(@as(usize, MAX_BATCH_ROWS), groupOrder(&many, &wide));
+    for (wide, 0..) |o, i| try testing.expectEqual(i, o);
+    many[0].eligible = false;
+    try testing.expectEqual(@as(usize, MAX_BATCH_ROWS), groupOrder(&many, &wide));
+    try testing.expectEqual(@as(usize, 0), wide[MAX_BATCH_ROWS]);
+}
+
+test "Row.take: spans in order, captures filled, a wrong width refused, the ctx released after the last" {
+    var ctx: ForwardCtx = .{ .cache = undefined, .moe_seq_offset = undefined, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    var row: Row = .{ .ctx = &ctx, .allocator = testing.allocator, .chunk = &.{}, .tail = &.{}, .cp_pos = null };
+    defer row.deinit();
+    const vals = [_]f32{ 1, 2, 3 };
+    for (&row.spans, [_]usize{ 5, 2 }) |*span, len| {
+        span.* = .{
+            .len = len,
+            .logits = mlx.mlx_array_new_data(@ptrCast(&vals), &[_]c_int{ 1, 1, 3 }, 3, .float32),
+            .last = mlx.mlx_array_new_data(@ptrCast(&vals), &[_]c_int{ 1, 1, 3 }, 3, .float32),
+            .all = mlx.mlx_array_new_data(@ptrCast(&vals), &[_]c_int{ 1, 1, 3 }, 3, .float32),
+        };
+    }
+    row.n_spans = 2;
+    ctx.prefilled = &row;
+    var ids5: [5]i32 = @splat(1);
+    const a5 = mlx.mlx_array_new_data(@ptrCast(&ids5), &[_]c_int{ 1, 5 }, 2, .int32);
+    defer _ = mlx.mlx_array_free(a5);
+    const a2 = mlx.mlx_array_new_data(@ptrCast(&ids5), &[_]c_int{ 1, 2 }, 2, .int32);
+    defer _ = mlx.mlx_array_free(a2);
+    try testing.expectError(error.PrefilledSpanMismatch, row.take(&ctx, a2));
+    var all = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(all);
+    ctx.capture_hidden_all = &all;
+    const l0 = try row.take(&ctx, a5);
+    _ = mlx.mlx_array_free(l0);
+    try testing.expect(all.ctx != null and mlx.mlx_array_size(all) == 3);
+    try testing.expect(ctx.prefilled != null);
+    ctx.capture_hidden_all = null;
+    const l1 = try row.take(&ctx, a2);
+    _ = mlx.mlx_array_free(l1);
+    try testing.expect(ctx.prefilled == null);
+    try testing.expectError(error.PrefilledSpanMismatch, row.take(&ctx, a2));
+}
