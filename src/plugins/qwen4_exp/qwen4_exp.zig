@@ -1284,12 +1284,13 @@ test "embedded PLE rows and gathers match the merged table" {
 /// until the snapshot machinery carries it.
 pub const Qwen4State = struct {
     hash: NgramHash,
-    table: NgramTable,
+    /// Null without a PLE layer (dense Qwen4): only a PLE layer's forward reads it.
+    table: ?NgramTable,
     /// The table as one no-copy GPU buffer; null = the host gather serves every forward.
     gpu: ?ple_gpu.Table = null,
 
     pub fn deinit(self: *Qwen4State) void {
-        self.table.close();
+        if (self.table) |*t| t.close();
         if (self.gpu) |g| g.release();
         self.gpu = null;
     }

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Qwen4 and Qwen4-MoE.** Packs of Qwen's next models load as they ship from transformers and mlx-vlm, dense and MoE, with Qwen4's own reasoning efforts (xhigh, high, low, off) and its chat template.
+
 - **PEFT LoRA adapters on Inkling 2.** `--lora <dir|file>[:scale]` folds an adapter into a dense pack at load (no decode cost), and repeatable `--lora-module <alias>=<adapter>` serves each adapter as its own model name beside one resident base; aliases appear in `/v1/models`, adapter identity (name, scale, digest) in `/props`, an adapter's replies never read the shared KV prefix cache, and a load carrying any adapter drafts nothing (an adapted trunk and the bundled draft head drift apart).
 
 ## v26.11.5 — Ming-Image, HeartMuLa Songs, Faster Qwen Prompts

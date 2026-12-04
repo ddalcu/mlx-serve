@@ -18,6 +18,7 @@ const transcription = @import("../../host/api/audio/transcription.zig");
 const qwen4_exp = @import("../../plugins/qwen4_exp/qwen4_exp.zig");
 const distributed = @import("../../engines/mlx/cluster/distributed.zig");
 const qwen4_ple = @import("../../plugins/qwen4_exp/ple_table.zig");
+const qwen4_config = @import("../../plugins/qwen4_exp/config.zig");
 const kv_quant_mod = @import("../blocks/attention/kv_quant.zig");
 const mtp_acceptance_mod = @import("../spec/mtp_acceptance.zig");
 const weights_load = @import("../weights/load.zig");
@@ -1786,7 +1787,7 @@ fn parseConfigWith(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
         config.has_vision = false;
     }
     // A GGUF's table is inside the file (the qwen4_exp plugin finds it there).
-    if (config.isQwen4() and !std.mem.endsWith(u8, model_dir, ".gguf")) {
+    if (config.isQwen4() and config.ple_layer_idx >= 0 and !std.mem.endsWith(u8, model_dir, ".gguf")) {
         config.ngram_table_path = try std.fmt.allocPrint(allocator, "{s}/ngram_table.bin", .{model_dir});
         if (try qwen4_exp.inspectEmbedded(model_dir, try qwen4EmbeddedSpec(&config))) |info| {
             config.embedded_ple_payload_bytes = info.payload_bytes;
@@ -2152,6 +2153,13 @@ fn gdnStateF32Enabled() bool {
 /// Range-check every qwen4_exp bound the forward indexes a fixed array with or divides by.
 /// Names travel to the client as "Model load failed: <name>".
 fn validateQwen4Config(config: *const ModelConfig) !void {
+    // The forward divides kv by the ratio and selects `budget / ratio` blocks.
+    if (config.indexer_n_heads > 0) {
+        if (config.indexer_head_dim == 0) return error.InvalidQwen4Indexer;
+        if (config.indexer_compress_ratio == 0) return error.InvalidQwen4Indexer;
+        if (config.indexer_budget < config.indexer_compress_ratio) return error.InvalidQwen4Indexer;
+    }
+    if (config.ple_layer_idx < 0) return; // no PLE (dense Qwen4): the n-gram keys are never read
     // `NgramHash.multipliers` is [MAX_NGRAM_SIZE]i64; `ple_prev` is written ngram_size-1 deep.
     if (config.ngram_size < 2 or config.ngram_size > qwen4_exp.MAX_NGRAM_SIZE) {
         return error.InvalidQwen4NgramSize;
@@ -2167,14 +2175,8 @@ fn validateQwen4Config(config: *const ModelConfig) !void {
     if (config.ple_embed_dim == 0 or config.ple_embed_dim % ((config.ngram_size - 1) * config.heads_per_ngram) != 0 or config.split_ngram_parts == 0) {
         return error.InvalidQwen4PleGeometry;
     }
-    // The forward divides kv by the ratio and selects `budget / ratio` blocks.
-    if (config.indexer_n_heads > 0) {
-        if (config.indexer_head_dim == 0) return error.InvalidQwen4Indexer;
-        if (config.indexer_compress_ratio == 0) return error.InvalidQwen4Indexer;
-        if (config.indexer_budget < config.indexer_compress_ratio) return error.InvalidQwen4Indexer;
-    }
     const layers: i64 = if (config.dist_span) |sp| sp.total else config.num_hidden_layers;
-    if (config.ple_layer_idx < 0 or config.ple_layer_idx >= layers) {
+    if (config.ple_layer_idx >= layers) {
         return error.InvalidQwen4PleLayer;
     }
 }
@@ -3094,9 +3096,8 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
             config.qwen_vision = false;
             try parseMiniCpmVision(&config, root);
         }
-    } else if (std.mem.eql(u8, model_type, "qwen4_exp") or
-        std.mem.eql(u8, model_type, "qwen4_exp_text"))
-    {
+    } else if (qwen4_config.isModelType(model_type)) {
+        // Qwen4 and Qwen4-MoE are qwen4_exp's trunk (dense Qwen4: no PLE, a dense MLP).
         config.model_type = "qwen4_exp";
         config.legacy.caps.long_ctx = true;
         config.weight_prefix = "language_model.model";
@@ -3131,14 +3132,14 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
         // Read strictly; range-checked in `validateQwen4Config` once every field is in.
         if (try qwen4ConfigU32(cfg_obj, "hc_count")) |v| config.hc_count = v;
         if (try qwen4ConfigU32(cfg_obj, "hc_lowrank")) |v| config.hc_lowrank = v;
-        {
-            const v = jsonField(cfg_obj, "ple_layer_ids") orelse return error.InvalidQwen4PleLayer;
-            if (v != .array or v.array.items.len != 1 or v.array.items[0] != .integer) {
-                return error.InvalidQwen4PleLayer;
-            }
-            const id = v.array.items[0].integer;
-            if (id < 1 or id > @as(i64, config.num_hidden_layers)) return error.InvalidQwen4PleLayer;
-            config.ple_layer_idx = std.math.cast(i32, id - 1) orelse return error.InvalidQwen4PleLayer;
+        try qwen4_config.checkServed(cfg_obj);
+        config.full_attention_interval = try qwen4_config.attentionInterval(cfg_obj, config.num_hidden_layers, config.full_attention_interval);
+        config.ple_layer_idx = try qwen4_config.pleLayerIndex(cfg_obj, config.num_hidden_layers);
+        if (qwen4_config.qsaDefaults(model_type)) |d| {
+            config.indexer_n_heads = d.n_heads;
+            config.indexer_head_dim = d.head_dim;
+            config.indexer_budget = d.budget;
+            config.indexer_compress_ratio = d.ratio;
         }
         if (try qwen4ConfigU32(cfg_obj, "ple_embed_dim")) |v| config.ple_embed_dim = v;
         if (try qwen4ConfigU32(cfg_obj, "ple_conv_kernel_size")) |v| config.ple_conv_kernel = v;
@@ -5285,9 +5286,15 @@ fn inferLoadedQwen4Norms(config: *const ModelConfig, weights: *const Weights, s:
     return inferred orelse error.InvalidQwen4NormAnchor;
 }
 
+/// An unmarked pack with its n-gram table in the shards, or with no table (dense Qwen4), is the release's or
+/// mlx-vlm's layout: its convention is read off the indexer norms. An unmarked external table is our converter's, folded.
+fn infersQwen4Norms(config: *const ModelConfig) bool {
+    return config.qwen4_norm_convention == null and (config.embedded_ple_payload_bytes != null or config.ple_layer_idx < 0);
+}
+
 fn resolveAndFoldQwen4Norms(config: *ModelConfig, weights: *Weights, s: mlx.mlx_stream, model_dir: []const u8) !void {
     const marked = config.qwen4_norm_convention != null;
-    const inferred = config.qwen4_norm_convention == null and config.embedded_ple_payload_bytes != null;
+    const inferred = infersQwen4Norms(config);
     const convention = if (config.qwen4_norm_convention) |marker| marker else if (inferred)
         inferLoadedQwen4Norms(config, weights, s) catch |err| {
             log.err("[qwen4] cannot infer norm convention for {s}: {s}; set qwen4_norm_convention to delta or folded in this checkpoint's config.json.\n", .{ model_dir, @errorName(err) });
@@ -5387,7 +5394,7 @@ test "Qwen4 norm convention and embedded table layout are independent" {
     var converted = Weights.init(allocator);
     defer converted.deinit();
     try loadSafetensorsFile(allocator, &converted, path, s, .{ .defer_qwen4_norms = true });
-    var external_folded_config = ModelConfig{ .model_type = "qwen4_exp", .legacy = .{ .caps = .{ .long_ctx = true } } };
+    var external_folded_config = ModelConfig{ .model_type = "qwen4_exp", .legacy = .{ .caps = .{ .long_ctx = true } }, .ple_layer_idx = 1 };
     try resolveAndFoldQwen4Norms(&external_folded_config, &converted, s, "fixture");
     try testing.expect(converted.get(shard) != null);
     try testing.expect(converted.get(scale) != null);
@@ -5437,6 +5444,30 @@ fn addQwen4NormTestArray(weights: *Weights, name: []const u8, values: []const f3
     const key = try weights.allocator.dupe(u8, name);
     errdefer weights.allocator.free(key);
     try weights.map.put(key, value);
+}
+
+test "Qwen4 norms: an unmarked pack with no PLE (dense Qwen4 from mlx-vlm) reads its zero-centered norms as delta" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const shape = [_]c_int{4};
+    const values = [_]f32{ 0.05, 0.05, 0.05, 0.05 };
+    var weights = Weights.init(testing.allocator);
+    defer weights.deinit();
+    for ([_][]const u8{ "q_layernorm", "k_layernorm" }) |n| {
+        var buf: [96]u8 = undefined;
+        try addQwen4NormTestArray(&weights, try std.fmt.bufPrint(&buf, "language_model.model.layers.0.self_attn.indexer.{s}.weight", .{n}), &values, &shape, .bfloat16, s);
+    }
+    var config = ModelConfig{ .model_type = "qwen4_exp", .legacy = .{ .caps = .{ .long_ctx = true } }, .num_hidden_layers = 1, .full_attention_interval = 1, .indexer_head_dim = 4 };
+    try resolveAndFoldQwen4Norms(&config, &weights, s, "fixture");
+    try testing.expectEqual(Qwen4NormConvention.delta, config.qwen4_norm_convention.?);
+    // The fold made the stored delta the multiplier the forward reads.
+    var f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(f);
+    try mlx.check(mlx.mlx_astype(&f, weights.get("language_model.model.layers.0.self_attn.indexer.q_layernorm.weight").?, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(f));
+    try testing.expectApproxEqAbs(@as(f32, 1.05), mlx.mlx_array_data_float32(f).?[0], 1e-2);
+    // An unmarked external-table pack keeps the converter's folded default.
+    try testing.expect(!infersQwen4Norms(&.{ .model_type = "qwen4_exp", .legacy = .{ .caps = .{ .long_ctx = true } }, .ple_layer_idx = 1 }));
 }
 
 test "Qwen4 loaded indexer norms infer only unanimous finite full-attention anchors" {
@@ -5546,7 +5577,7 @@ test "Qwen4 folded f16 keeps generic narrowing after convention resolution" {
         var weights = Weights.init(testing.allocator);
         defer weights.deinit();
         try addQwen4NormTestArray(&weights, name, &values, &shape, .float16, s);
-        var config = ModelConfig{ .model_type = "qwen4_exp", .legacy = .{ .caps = .{ .long_ctx = true } }, .qwen4_norm_convention = marker };
+        var config = ModelConfig{ .model_type = "qwen4_exp", .legacy = .{ .caps = .{ .long_ctx = true } }, .qwen4_norm_convention = marker, .ple_layer_idx = 1 };
         try resolveAndFoldQwen4Norms(&config, &weights, s, "fixture");
         try testing.expectEqual(Qwen4NormConvention.folded, config.qwen4_norm_convention.?);
         try testing.expectEqual(if (narrow1dEnabled()) mlx.mlx_dtype.bfloat16 else mlx.mlx_dtype.float16, mlx.mlx_array_dtype(weights.get(name).?));
@@ -10449,11 +10480,14 @@ test "qwen4_exp config: an armed QSA indexer must carry a usable budget and rati
     try testing.expectEqual(@as(u32, 0), dense.indexer_compress_ratio);
 }
 
-test "qwen4_exp config: the PLE layer id must name exactly one layer that exists" {
-    try testing.expectError(error.InvalidQwen4PleLayer, parseConfigFromJson(
-        testing.allocator,
-        qwen4CaseJson("\"ngram_size\":3"),
-    ));
+test "qwen4_exp config: the PLE layer id must name exactly one layer that exists; none means no PLE" {
+    // Absent or empty is dense Qwen4's shape: no PLE, the n-gram keys unread.
+    for ([_][]const u8{ qwen4CaseJson("\"ngram_size\":3"), qwen4CaseJson("\"ple_layer_ids\":[]") }) |json| {
+        var none = try parseConfigFromJson(testing.allocator, json);
+        defer none.deinit(testing.allocator);
+        try testing.expectEqual(@as(i32, -1), none.ple_layer_idx);
+        try testing.expect(none.isQwen4());
+    }
     try testing.expectError(error.InvalidQwen4PleLayer, parseConfigFromJson(
         testing.allocator,
         qwen4CaseJson("\"ple_layer_ids\":[0]"),
@@ -10465,10 +10499,6 @@ test "qwen4_exp config: the PLE layer id must name exactly one layer that exists
     try testing.expectError(error.InvalidQwen4PleLayer, parseConfigFromJson(
         testing.allocator,
         qwen4CaseJson("\"ple_layer_ids\":[2,5]"),
-    ));
-    try testing.expectError(error.InvalidQwen4PleLayer, parseConfigFromJson(
-        testing.allocator,
-        qwen4CaseJson("\"ple_layer_ids\":[]"),
     ));
     try testing.expectError(error.InvalidQwen4PleLayer, parseConfigFromJson(
         testing.allocator,
