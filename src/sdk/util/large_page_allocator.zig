@@ -188,3 +188,29 @@ test "LargePageAllocator: scoped preserves testing.allocator and router splits a
     list.shrinkAndFree(a, 1024);
     try testing.expectEqual(@as(u8, 0xab), list.items[1023]);
 }
+
+test "LargePageAllocator: release vtable handles small, large, and cross-threshold resize" {
+    const a: std.mem.Allocator = .{
+        .ptr = undefined,
+        .vtable = &stateless_vtable,
+    };
+
+    const sm = try a.alloc(u8, 1024);
+    @memset(sm, 0x11);
+    try testing.expectEqual(@as(u8, 0x11), sm[1023]);
+    a.free(sm);
+
+    const lg = try a.alloc(u8, LARGE_THRESHOLD);
+    @memset(lg, 0x22);
+    try testing.expectEqual(@as(u8, 0x22), lg[LARGE_THRESHOLD - 1]);
+    a.free(lg);
+
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(a);
+    try list.appendNTimes(a, 0x33, 4096);
+    try list.ensureTotalCapacity(a, LARGE_THRESHOLD + 4096);
+    try testing.expectEqual(@as(u8, 0x33), list.items[0]);
+    try testing.expectEqual(@as(u8, 0x33), list.items[4095]);
+    list.shrinkAndFree(a, 1024);
+    try testing.expectEqual(@as(u8, 0x33), list.items[1023]);
+}

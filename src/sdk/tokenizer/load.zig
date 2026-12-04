@@ -298,10 +298,10 @@ fn slabCopy(slab: []u8, pos: *usize, s: []const u8) []const u8 {
 /// from `loadTokenizer` so the slow-format loader (`loadTokenizerSlow`) can feed
 /// synthesized content. Strings are packed into one flat `Tokenizer.string_slab`
 /// so the parsed JSON DOM is freed before this function returns.
-pub fn parseTokenizerContent(io: std.Io, base_allocator: std.mem.Allocator, content: []const u8) !Tokenizer {
-    const allocator = large_page.scoped(base_allocator);
+pub fn parseTokenizerContent(io: std.Io, allocator: std.mem.Allocator, content: []const u8) !Tokenizer {
+    const parse_alloc = large_page.scoped(allocator);
     var sw = io_util.Stopwatch.init(io);
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, content, .{});
+    const parsed = try std.json.parseFromSlice(std.json.Value, parse_alloc, content, .{});
     defer parsed.deinit();
     log.info("  parsed tokenizer ({d} MB) in {d}ms\n", .{ content.len / (1024 * 1024), sw.read() / std.time.ns_per_ms });
 
