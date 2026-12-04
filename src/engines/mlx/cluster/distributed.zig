@@ -2635,7 +2635,7 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
         return err;
     };
     defer xfm.deinit();
-    _ = applySafeWiredPolicy();
+    _ = mlx.applyWiredPolicy();
 
     const bound = xfm.plugin orelse {
         fail.send(link, LOAD_FAILED);
