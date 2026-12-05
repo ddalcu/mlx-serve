@@ -558,7 +558,7 @@ fn parseCoordinator(text: []const u8) !Coordinator {
 // ── Wire protocol: fixed int32[8] control messages, then any payload tensor ──
 
 pub const MAGIC = wire.MAGIC;
-const VERSION: i32 = 6;
+const VERSION: i32 = 7;
 pub const Msg = wire.Msg;
 const OP_FORWARD: i32 = 1;
 pub const OP_STOP = wire.OP_STOP;
@@ -580,6 +580,9 @@ const OP_DSV41_TP_LOAD: i32 = 13;
 const OP_DSV41_TP_DRAFT: i32 = 14;
 /// Never sent: what a worker's `recvMsg` returns for a `Bell.pipe_byte` (`dsv41.tpWorkerPipe`).
 const OP_DSV41_TP_PIPE: i32 = 15;
+/// Tensor parallel: the ablation a state runs under (`dsv41.tpWorkerArm`): has (0 = none), its strength's bits and key,
+/// then its direction `[1, hidden]`.
+const OP_DSV41_TP_ARM: i32 = 16;
 /// Tensor parallel for a `ModelTable.dist` plugin: one lockstep forward step (rows, pos, mode, logits, tok0/ids).
 const OP_PLUGIN_TP: i32 = 17;
 pub const OP_RELEASE = wire.OP_RELEASE;
@@ -1601,6 +1604,7 @@ fn planDsv41(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []con
             dsv41_mod.clusterHooks().tp_batch = &dsv41TpBatch;
             dsv41_mod.clusterHooks().tp_draft = &dsv41TpDraft;
             dsv41_mod.clusterHooks().tp_free = &dsv41TpFree;
+            dsv41_mod.clusterHooks().tp_arm = &dsv41TpArm;
             dsv41_mod.clusterHooks().tp_snap = &dsv41TpSnap;
             dsv41_mod.clusterHooks().tp_load = &dsv41TpLoad;
             return;
@@ -1755,6 +1759,24 @@ fn dsv41TpFree(gen: u64) void {
     const self = peer() orelse return;
     if (!self.ready) return;
     sendAll(&self.link, .{ OP_DSV41_TP_FREE, @intCast(gen & 0x7fffffff), @intCast(gen >> 31), 0, 0, 0, 0, 0 });
+}
+
+/// Host: the state `gen` runs under `w`'s ablation (null: none); every worker arms its copy before the state's next step.
+fn dsv41TpArm(gen: u64, w: ?*const dsv41_mod.AblationWire) anyerror!void {
+    const self = peer() orelse return error.DistWorkerNotJoined;
+    if (!self.ready) try self.awaitReady();
+    const lo: i32 = @intCast(gen & 0x7fffffff);
+    const hi: i32 = @intCast(gen >> 31);
+    for (1..self.link.size) |k| {
+        const x = w orelse {
+            try sendMsg(&self.link, .{ OP_DSV41_TP_ARM, lo, hi, 0, 0, 0, 0, 0 }, @intCast(k));
+            continue;
+        };
+        const key_lo: u32 = @truncate(x.key);
+        const key_hi: u32 = @truncate(x.key >> 32);
+        try sendMsg(&self.link, .{ OP_DSV41_TP_ARM, lo, hi, 1, @bitCast(x.strength), @bitCast(key_lo), @bitCast(key_hi), 0 }, @intCast(k));
+        try sendNow(&self.link, x.r, @intCast(k));
+    }
 }
 
 /// A control message with no payload to every worker. Best effort, like the pair's: a worker it misses has left,
@@ -2029,6 +2051,20 @@ fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: 
                 try dsv41_mod.tpWorkerDraft(m, allocator, &parked, gens[0..n], p0s[0..n], t1s[0..n]);
             },
             OP_DSV41_TP_FREE => dsv41_mod.tpWorkerFree(m, &parked, joined(msg[1], msg[2])),
+            OP_DSV41_TP_ARM => {
+                const gen = joined(msg[1], msg[2]);
+                if (msg[3] == 0) {
+                    try dsv41_mod.tpWorkerArm(m, gen, null);
+                    continue;
+                }
+                const shape = [_]c_int{ 1, @intCast(m.cfg.hidden_size) };
+                const r = try queuedRecv(link, &shape, .float32, 0);
+                defer _ = mlx.mlx_array_free(r);
+                const key_lo: u32 = @bitCast(msg[5]);
+                const key_hi: u32 = @bitCast(msg[6]);
+                const arm: dsv41_mod.AblationWire = .{ .r = r, .strength = @bitCast(msg[4]), .key = @as(u64, key_hi) << 32 | key_lo };
+                try dsv41_mod.tpWorkerArm(m, gen, &arm);
+            },
             OP_DSV41_TP_SNAP => {
                 const op = std.enums.fromInt(dsv41_mod.SnapOp, msg[1]) orelse return error.DistBadMessage;
                 try dsv41_mod.tpWorkerSnap(m, allocator, &parked, &snaps, op, joined(msg[2], msg[3]), joined(msg[4], msg[5]));

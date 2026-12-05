@@ -97,6 +97,24 @@ pub fn retain(a: ?Ablation) ?Ablation {
     return .{ .r = ref(x.r), .col = ref(x.col), .s = ref(x.s), .key = x.key };
 }
 
+/// An ablation as it crosses to the other tensor ranks (`dsv41.tpArm`): its direction `r` `[1, dim]` f32, strength and key.
+pub const Wire = struct { r: A, strength: f32, key: u64 };
+
+/// `a` for the wire: its direction as a new `[1, dim]` array the caller owns.
+pub fn toWire(a: Ablation, s: S) !Wire {
+    var strength: f32 = 0;
+    try mlx.check(mlx.mlx_array_item_float32(&strength, a.s));
+    var r = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(r);
+    try mlx.check(mlx.mlx_reshape(&r, a.r, &[_]c_int{ 1, mlx.getShape(a.r)[0] }, 2, s));
+    return .{ .r = r, .strength = strength, .key = a.key };
+}
+
+/// The ablation a wire carries, armed on this rank like a one-row table (`dim` wide): new arrays the caller owns.
+pub fn fromWire(w: Wire, dim: usize, s: S) !Ablation {
+    return armed(.{ .directions = .{ .ctx = w.r.ctx }, .strength = w.strength, .key = w.key }, dim, s);
+}
+
 /// The resident bytes of an ablation's arrays: `r` `[dim]`, `col` `[dim, 1]` and `s` `[1]`, all f32. What a state or
 /// a snapshot retains, and therefore what it bills.
 pub fn retainedBytes(a: ?Ablation) u64 {
