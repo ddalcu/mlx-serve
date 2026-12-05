@@ -365,6 +365,13 @@ fn qsaNaxProbeHeads(s: mlx.mlx_stream, hq: c_int) bool {
     return true;
 }
 
+/// Kernel geometry constants for `qsa_nax.metal` / `qsa_nax_header.metal`.
+pub const QSA_NAX_RATIO: c_int = 4; // 4 tokens per block (fm & 3 / shift >> 2)
+pub const QSA_NAX_TOPK: c_int = 512; // `constant int TOPK = 512` in qsa_nax_header.metal
+pub const QSA_NAX_GQA_MIN: c_int = 8; // one 16-row tensor-unit tile holds 8..16 grouped heads
+pub const QSA_NAX_GQA_MAX: c_int = 16;
+pub const QSA_NAX_TILE_KEYS: usize = 32; // SB=8 blocks x 4 tokens/block per loop step
+
 /// Whether the M5+ NAX QSA kernel is armed and ready for split-K verify (`S = 2..15`).
 pub fn qsaNaxReady() bool {
     qsaNaxArm();
@@ -467,7 +474,7 @@ pub fn gatherQsa256(
         qst[1] % 8 == 0 and qst[2] % 8 == 0 and
         kst[1] % 8 == 0 and kst[2] % 8 == 0 and
         vst[1] % 8 == 0 and vst[2] % 8 == 0;
-    var use_nax = nax_aligned and ratio == 4 and qs[0] == 1 and ks[1] == 2 and bs[2] == 512 and
+    var use_nax = nax_aligned and ratio == QSA_NAX_RATIO and qs[0] == 1 and ks[1] == 2 and bs[2] == QSA_NAX_TOPK and
         qsaNaxEnabled() and qsaNaxEligible(
         mlx.mlx_array_dtype(q),
         mlx.mlx_array_dtype(k),

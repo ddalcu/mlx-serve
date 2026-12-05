@@ -352,7 +352,7 @@ pub fn qsaAttnKernelEnabled() bool {
 pub var qsa_attn_dense_override: ?bool = null;
 
 /// The fused kernel's bf16 (dense KV) variant; the test seam's false hands dense KV back to the mask arm and the
-/// union qsa_gather.
+/// union gather.
 pub fn qsaAttnDenseEnabled() bool {
     return qsa_attn_dense_override orelse true;
 }
@@ -513,11 +513,13 @@ pub fn qsaSparseAttnFloor(
     const gqa = @divExact(qs[1], h_kv);
     if (gqa <= 0 or gqa > 64) return null;
 
-    // On M5+ NAX, dense bf16 verify/decode widths (S=1..15) run split-K `qsa_nax` (PAIR=0, 2 KB TG)
-    // feeding the existing `qsa_attn_merge` kernel (1.5x-1.95x faster than simdgroup_matrix dsplit).
-    const use_nax_split = n == 1 and dense and ratio == 4 and h_kv == 2 and bs[2] == 512 and
-        gqa >= 8 and gqa <= 16 and qsa_attn_bk_override == null and
-        qsa_gather.qsaNaxReady() and qsa_gather.qsaNaxAligned(q_rope, kvin.arrays[0], kvin.arrays[1], blocks[0]);
+    // On M5+ NAX, dense bf16 verify widths (S = 2..15) run split-K `qsa_nax` (PAIR=0, ~2 KB TG)
+    // feeding the existing `qsa_attn_merge` kernel; S = 1 stays on `qsa_decode_parts.metal`.
+    const use_nax_split = n == 1 and dense and seq_len >= 2 and seq_len < FUSED256_MIN_Q_LEN and
+        ratio == qsa_gather.QSA_NAX_RATIO and bs[2] == qsa_gather.QSA_NAX_TOPK and
+        gqa >= qsa_gather.QSA_NAX_GQA_MIN and gqa <= qsa_gather.QSA_NAX_GQA_MAX and
+        qsa_attn_bk_override == null and qsa_gather.qsaNaxReady() and
+        qsa_gather.qsaNaxAligned(q_rope, kvin.arrays[0], kvin.arrays[1], blocks[0]);
     const kernel = (if (use_nax_split) getQsaNaxSplitKernel() else if (n > 1) getQsaAttnSlotsKernel() else if (dense) getQsaAttnDKernel() else getQsaAttnQKernel()) catch return null;
     const merge_kernel = getQsaAttnMergeKernel() catch return null;
     const nsg: c_int = if (use_nax_split) 2 else @divTrunc(gqa + 7, 8);
