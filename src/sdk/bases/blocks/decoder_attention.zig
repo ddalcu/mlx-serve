@@ -205,7 +205,7 @@ pub fn DecoderAttention(comptime opts: Options) type {
 
             // A caller's additive term (a left-padded prompt) reaches every layer's scores as an explicit array, the band
             // summed in on a sliding layer; the fused kernels mask from geometry alone and never see it.
-            const extra = c.wide() and c.mask_add.ctx != null;
+            const extra = c.wide() and c.mask_add.ctx != null and !(window > 0 and c.mask_add_global_only);
             if (extra) {
                 mode = "array";
                 mask = if (window > 0) try g.add(try sliding.bandOnce(c, s, kv_len, @intCast(window)), c.mask_add) else c.mask_add;

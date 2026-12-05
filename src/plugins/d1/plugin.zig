@@ -1,11 +1,12 @@
-//! D1 typed decisions on the media table: `POST /v1/decisions` through LiquidAI's D1-3B (an LFM2-VL trunk); the answer
-//! is a softmax over each option's token group at the LM head, no new weights. Text only; one request at a time.
+//! d1 typed decisions on the media table: `POST /v1/decisions` through LiquidAI's D1-3B (an LFM2-VL trunk) or d1-2B /
+//! d1-Omni-2B (LFM3, set attention); the answer is a softmax over each option's token group, no new weights. Text
+//! only; one request at a time.
 
 const std = @import("std");
 const abi = @import("../../abi/media.zig");
 const sdk = @import("../../sdk/root.zig");
 const d1 = @import("d1.zig");
-const decision = @import("../laya/decision_job.zig");
+const decision = @import("../../sdk/decision/job.zig");
 pub const config = @import("config.zig");
 
 pub const plugin = config.plugin;
@@ -16,7 +17,7 @@ const Backend = struct {
     pub const Extra = void;
 
     pub fn prepare(_: *Engine, _: std.mem.Allocator, body: *const decision.Body) !void {
-        if (body.get("images") != null) return error.D1TextOnly;
+        for ([_][]const u8{ "images", "video", "audio" }) |k| if (body.get(k) != null) return error.D1TextOnly;
     }
     pub fn freeExtra(_: std.mem.Allocator, _: void) void {}
 
@@ -117,7 +118,7 @@ test "d1 plugin: the served LFM2 trunk scores branches bit-equal to the engine's
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const mlx = @import("../../mlx/ffi.zig");
-    const kev = @import("../kev/kev.zig");
+    const dtrunk = @import("../../sdk/decision/trunk.zig");
     const Tape = @import("../../sdk/testing/tape.zig").Tape;
     if (mlx.noGpuBackend()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(a);
@@ -148,7 +149,7 @@ test "d1 plugin: the served LFM2 trunk scores branches bit-equal to the engine's
     const eng = try d1.Engine.load(io, a, dir, s);
     defer eng.deinit();
     var got: Collect = .{ .eng = eng };
-    try kev.scoreBranches(a, &eng.trunk, &state, &branches, &got, Collect.run);
+    try dtrunk.scoreBranches(a, &eng.trunk, &state, &branches, &got, Collect.run);
     defer for (got.out) |x| {
         _ = mlx.mlx_array_free(x);
     };

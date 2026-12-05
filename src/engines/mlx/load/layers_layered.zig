@@ -11,7 +11,6 @@ const Weights = @import("../../../sdk/config/model.zig").Weights;
 const concatRows = @import("../../../mlx/array.zig").concatRows;
 const materializedOwnedCopy = @import("../../../mlx/array.zig").materializedOwnedCopy;
 const naxAvailable = @import("../../../mlx/device.zig").naxAvailable;
-const hy3ExpertContainer = @import("../../../plugins/hy_v3/load.zig").hy3ExpertContainer;
 const loadHcWeights = @import("../../../plugins/qwen4_exp/load.zig").loadHcWeights;
 const loadPleWeights = @import("../../../plugins/qwen4_exp/load.zig").loadPleWeights;
 const fuseRowsInPlace = @import("../../../sdk/blocks/linear/fused_rows.zig").fuseRowsInPlace;
@@ -48,7 +47,6 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
         owned_bf16.deinit(allocator);
     }
     const is_gemma4 = config.isGemma4Layers();
-    const is_hy3 = std.mem.eql(u8, config.model_type, "hy_v3");
     const is_qwen4 = config.isQwen4();
     // Attention projections that may ship dense bf16 beside quantized experts.
     const probe_attn_scales = config.modelopt;
@@ -277,9 +275,7 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
             }
         }
 
-        // hy_v3: layers [0, first_k_dense_replace) are DENSE (layer 0 on the
-        // 295B) — they take the dense binding arm below. Every established
-        // arch has first_k_dense_replace == 0, so layer_is_moe == isMoe() there.
+        // Layers [0, first_k_dense_replace) are DENSE: they take the dense binding arm below.
         const layer_is_moe = config.isMoe() and li >= config.first_k_dense_replace;
         if (layer_is_moe and is_gemma4) {
             // Gemma 4 MoE: different weight naming, Sigma-MoE routing, no shared expert gate.
@@ -392,69 +388,6 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
                 try mlx.check(mlx.mlx_multiply(&folded, rs, root_scalar, s));
                 try owned_bf16.append(allocator, folded);
                 lw.mlp.moe.router_scale = folded;
-            }
-        } else if (layer_is_moe and is_hy3) {
-            // Hy3 (hy_v3): stacked experts (already [E, out, packed] in MLX
-            // conversions — never per-expert), the QUANTIZED router under
-            // mlp.router.gate.* (8-bit on shipped checkpoints; scales optional
-            // for a bf16 build — mlx-community oQ2e ships a bf16 router), the
-            // f32 selection bias mlp.expert_bias, and an UNGATED shared expert
-            // under mlp.shared_mlp.* (absent on 0-shared configs — binds empty
-            // and moeMLP skips the branch). route_norm and router_scaling_factor
-            // ride on the weights struct so moeMLP2 needs no config re-derivation
-            // per call. The expert container name varies by converter
-            // (`mlp.experts.*` in ox-ox builds, `mlp.switch_mlp.*` in mlx-lm
-            // builds) — probe once and thread the resolved name through.
-            const ex = hy3ExpertContainer(weights, name_buf, prefix, li);
-            var exbuf: [64]u8 = undefined;
-            lw.mlp = .{
-                .moe = .{
-                    .router_w = try getLayerWeight(weights, name_buf, prefix, li, "mlp.router.gate.weight"),
-                    .router_s = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.router.gate.scales") orelse mlx.mlx_array_new(),
-                    .router_b = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.router.gate.biases") orelse mlx.mlx_array_new(),
-                    .switch_gate_w = try getLayerWeight(weights, name_buf, prefix, li, moeExpertSuffix(&exbuf, ex, "gate_proj.weight")),
-                    .switch_gate_s = getLayerWeightOpt(weights, name_buf, prefix, li, moeExpertSuffix(&exbuf, ex, "gate_proj.scales")) orelse mlx.mlx_array_new(),
-                    .switch_gate_b = getLayerWeightOpt(weights, name_buf, prefix, li, moeExpertSuffix(&exbuf, ex, "gate_proj.biases")) orelse mlx.mlx_array_new(),
-                    .switch_up_w = try getLayerWeight(weights, name_buf, prefix, li, moeExpertSuffix(&exbuf, ex, "up_proj.weight")),
-                    .switch_up_s = getLayerWeightOpt(weights, name_buf, prefix, li, moeExpertSuffix(&exbuf, ex, "up_proj.scales")) orelse mlx.mlx_array_new(),
-                    .switch_up_b = getLayerWeightOpt(weights, name_buf, prefix, li, moeExpertSuffix(&exbuf, ex, "up_proj.biases")) orelse mlx.mlx_array_new(),
-                    .switch_down_w = try getLayerWeight(weights, name_buf, prefix, li, moeExpertSuffix(&exbuf, ex, "down_proj.weight")),
-                    .switch_down_s = getLayerWeightOpt(weights, name_buf, prefix, li, moeExpertSuffix(&exbuf, ex, "down_proj.scales")) orelse mlx.mlx_array_new(),
-                    .switch_down_b = getLayerWeightOpt(weights, name_buf, prefix, li, moeExpertSuffix(&exbuf, ex, "down_proj.biases")) orelse mlx.mlx_array_new(),
-                    .shared_gate_w = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.shared_mlp.gate_proj.weight") orelse mlx.mlx_array_new(),
-                    .shared_gate_s = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.shared_mlp.gate_proj.scales") orelse mlx.mlx_array_new(),
-                    .shared_gate_b = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.shared_mlp.gate_proj.biases") orelse mlx.mlx_array_new(),
-                    .shared_up_w = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.shared_mlp.up_proj.weight") orelse mlx.mlx_array_new(),
-                    .shared_up_s = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.shared_mlp.up_proj.scales") orelse mlx.mlx_array_new(),
-                    .shared_up_b = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.shared_mlp.up_proj.biases") orelse mlx.mlx_array_new(),
-                    .shared_down_w = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.shared_mlp.down_proj.weight") orelse mlx.mlx_array_new(),
-                    .shared_down_s = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.shared_mlp.down_proj.scales") orelse mlx.mlx_array_new(),
-                    .shared_down_b = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.shared_mlp.down_proj.biases") orelse mlx.mlx_array_new(),
-                    .expert_bias = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.expert_bias") orelse blk: {
-                        // moe_router_enable_expert_bias=false checkpoints ship no
-                        // bias tensor; the reference keeps zeros — selection
-                        // reduces to plain sigmoid top-k. Non-null keeps moeMLP2
-                        // on the sigmoid chain (null would fall back to softmax).
-                        var zeros = mlx.mlx_array_new();
-                        const zshape = [_]c_int{@intCast(config.num_experts)};
-                        try mlx.check(mlx.mlx_zeros(&zeros, &zshape, 1, .float32, s));
-                        try owned_bf16.append(allocator, zeros);
-                        break :blk zeros;
-                    },
-                    .route_norm = config.moe_route_norm,
-                    .route_scale = config.router_scaling_factor,
-                    .shared_ungated = true,
-                },
-            };
-            {
-                const mw = &lw.mlp.moe;
-                try maybeTransposeForBf16(&mw.router_w, mw.router_s, &owned_bf16, allocator, s);
-                try maybeTransposeForBf16(&mw.switch_gate_w, mw.switch_gate_s, &owned_bf16, allocator, s);
-                try maybeTransposeForBf16(&mw.switch_up_w, mw.switch_up_s, &owned_bf16, allocator, s);
-                try maybeTransposeForBf16(&mw.switch_down_w, mw.switch_down_s, &owned_bf16, allocator, s);
-                try maybeTransposeForBf16(&mw.shared_gate_w, mw.shared_gate_s, &owned_bf16, allocator, s);
-                try maybeTransposeForBf16(&mw.shared_up_w, mw.shared_up_s, &owned_bf16, allocator, s);
-                try maybeTransposeForBf16(&mw.shared_down_w, mw.shared_down_s, &owned_bf16, allocator, s);
             }
         } else if (layer_is_moe) {
             // Qwen3.5 MoE — also serves Qwen3-30B-A3B (`qwen3_moe`), which shares

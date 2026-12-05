@@ -908,7 +908,6 @@
 "Remove this LoRA" = "이 LoRA 제거";
 "Recolour something" = "일부 색상 바꾸기";
 "Error (quietest)" = "오류(가장 조용함)";
-"Laya is not a chat model. It reads a piece of text (the state) and answers typed questions about it in one forward pass, with calibrated probabilities. A few milliseconds per request, so it suits routing, triage, moderation and scoring." = "Laya는 채팅 모델이 아닙니다. 텍스트(상태)를 읽고 한 번의 순전파로 유형이 지정된 질문에 보정된 확률과 함께 답합니다. 요청당 수 밀리초가 걸려 라우팅, 분류, 콘텐츠 검토, 점수 산정에 적합합니다.";
 "Length: same as the source clip." = "길이: 원본 클립과 동일.";
 "%lld bytes" = "%lld바이트";
 "%@ needs approval" = "%@ 승인 필요";
@@ -1244,8 +1243,6 @@
 "Nature aerial" = "자연 항공 촬영";
 "3D Generation — photo to mesh (Hunyuan3D 2.1)" = "3D 생성 — 사진을 메시로 (Hunyuan3D 2.1)";
 "Menu bar" = "메뉴 막대";
-"Hunyuan 3 295B-A21B (2-bit)" = "Hunyuan 3 295B-A21B(2비트)";
-"Laya Decisions" = "Laya 의사결정";
 "Source image (optional)" = "원본 이미지(선택 사항)";
 "Re-read the server's settings" = "서버 설정 다시 읽기";
 "A tiny, very fast voice model with 54 built-in voices you can blend together. No cloning — pick or mix a voice instead." = "함께 혼합할 수 있는 내장 음성 54개를 갖춘 아주 작고 빠른 음성 모델. 복제는 지원하지 않습니다 — 대신 음성을 선택하거나 혼합하세요.";
@@ -1977,7 +1974,6 @@
 "System prompt and skills updated" = "시스템 프롬프트와 스킬이 업데이트되었습니다";
 "Auto-scroll" = "자동 스크롤";
 "512 × 512 (fastest) · ~3s" = "512 × 512 (가장 빠름) · ~3초";
-"Answers carry the chosen value, per-option `probabilities`, a `confidence` and an `action.act_probability` (how sure the model is that acting on the answer is right)." = "답에는 선택된 값, 선택지별 `probabilities`, `confidence`, 그리고 답에 따라 행동하는 것이 옳다고 모델이 확신하는 정도인 `action.act_probability`가 포함됩니다.";
 "Generated image" = "생성된 이미지";
 "This is in the Hugging Face cache, where models share downloaded files. Deleting it can break other models that share the same files.\n\nDelete %@?" = "다운로드 파일을 여러 모델이 공유하는 Hugging Face 캐시에 있습니다. 삭제하면 같은 파일을 공유하는 다른 모델이 작동하지 않을 수 있습니다.\n\n%@을(를) 삭제할까요?";
 "Copy Error" = "오류 복사";
@@ -2032,7 +2028,6 @@
 " Generation defaults apply to the next request without a restart. Per-model rules are kept." = " 생성 기본값은 다시 시작하지 않아도 다음 요청부터 적용됩니다. 모델별 규칙은 유지됩니다.";
 "%lld s" = "%lld초";
 "Add LoRA adapter for custom style. Several can stack at once." = "사용자 지정 스타일을 위한 LoRA 어댑터를 추가합니다. 여러 개를 동시에 겹쳐 쓸 수 있습니다.";
-"Answers carry the chosen value and per-option `probabilities`; choice and score add a `confidence`. Kev has no `action` field." = "답변에는 선택된 값과 옵션별 `probabilities`가 포함되며, choice와 score에는 `confidence`가 추가됩니다. Kev에는 `action` 필드가 없습니다.";
 "Clip length" = "클립 길이";
 "Connect a coding agent CLI (Claude Code, pi, oh-my-pi, OpenCode, Codex, hermes, aider, fx, Grok) to this server — shows the terminal commands to run" = "코딩 에이전트 CLI(Claude Code, pi, oh-my-pi, OpenCode, Codex, hermes, aider, fx, Grok)를 이 서버에 연결 — 실행할 터미널 명령을 보여 줍니다";
 "Decisions" = "의사결정";
@@ -2041,10 +2036,7 @@
 "Serves every other .gguf file. Its own kernels and KV layout, so the MLX rows do not apply." = "그 밖의 모든 .gguf 파일을 실행합니다. 자체 커널과 KV 레이아웃을 쓰므로 MLX 항목은 적용되지 않습니다.";
 "Serves DeepSeek-V4-Flash GGUF files." = "DeepSeek-V4-Flash GGUF 파일을 실행합니다.";
 "Serve GGUF files on MLX (experimental)" = "MLX에서 GGUF 파일 실행(실험적)";
-"Kev Decisions" = "Kev 의사결정";
-"Kev is not a chat model. It reads the state once, then scores every option of each question with a small head on a Qwen3.5 model. About 60 ms per question on an M4 Max: slower than Laya, and often more accurate on nuanced text. Suits triage, routing and labeling where getting it right matters more than speed." = "Kev는 채팅 모델이 아닙니다. 상태를 한 번 읽은 뒤, Qwen3.5 모델 위의 작은 헤드로 각 질문의 모든 선택지에 점수를 매깁니다. M4 Max에서 질문당 약 60ms로 Laya보다 느리지만, 미묘한 텍스트에서는 더 정확한 경우가 많습니다. 속도보다 정확도가 중요한 분류, 라우팅, 라벨링에 적합합니다.";
 "Open %@ in Decisions" = "의사결정에서 %@ 열기";
-"Pick a Laya or Kev model in Models → Downloaded and press Use." = "모델 → 다운로드됨에서 Laya 또는 Kev 모델을 선택하고 사용을 누르세요.";
 "Refer to the pictures by number — the source is image 1, references follow in order: “replace the face of the man in image 1 with the face from image 2”. Click a picture to drop its name into the prompt." = "그림은 번호로 지칭하세요 — 원본이 image 1이고 참조 그림이 순서대로 이어집니다: “replace the face of the man in image 1 with the face from image 2”. 그림을 클릭하면 그 이름이 프롬프트에 삽입됩니다.";
 "Requires the fx CLI: https://fx.sh" = "fx CLI가 필요합니다: https://fx.sh";
 "Requires the grok CLI: curl -fsSL https://x.ai/cli/install.sh | bash" = "grok CLI가 필요합니다: curl -fsSL https://x.ai/cli/install.sh | bash";
@@ -2507,3 +2499,4 @@
 "Adaptive (slower)" = "적응형(더 느림)";
 "Off (Default)" = "끔(기본값)";
 "Custom (kept)" = "사용자 지정(유지됨)";
+"d1 is not a chat model. It is LiquidAI's decision model: it scores each question's options from the next-token distribution at the answer, writing no output tokens. d1-2B reads up to 16 questions in one pass and also answers multiple choice and number estimates; D1-3B reads one question at a time. This build takes text only; pictures and audio are refused." = "d1은 채팅 모델이 아닙니다. LiquidAI의 의사결정 모델로, 답변 위치의 다음 토큰 분포로 각 질문의 선택지에 점수를 매기며 출력 토큰은 생성하지 않습니다. d1-2B는 한 번의 패스로 최대 16개 질문을 읽고 다중 선택과 수치 추정에도 답합니다. D1-3B는 질문을 하나씩 읽습니다. 이 빌드는 텍스트만 지원하며 이미지와 오디오는 거부됩니다.";

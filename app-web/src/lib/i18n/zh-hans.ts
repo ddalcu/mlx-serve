@@ -657,8 +657,8 @@ const ZH: Record<string, string> = {
   "Last frame": "末帧",
   "Last seen ": "最后观测于 ",
   "Launch %@": "启动 %@",
-  "Laya, Kev and Clef typed decisions · choice / score / noul questions over a JSON state":
-    "Laya、Kev 和 Clef 类型化决策 · 基于 JSON 状态的选择 / 评分 / noul 问题",
+  "d1 and Clef typed decisions · choice / score / noul questions over a JSON state":
+    "d1 和 Clef 类型化决策 · 基于 JSON 状态的选择 / 评分 / noul 问题",
   "Layer weights (%@ numbers, comma or space separated)":
     "层权重（%@ 个数字，以逗号或空格分隔）",
   "Leave empty, or tick Instrumental, for a track with no vocals. Section tags:":

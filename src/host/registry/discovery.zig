@@ -1935,7 +1935,6 @@ test "isSupportedModelType accepts qwen3_moe (Qwen3-30B-A3B)" {
     try testing.expect(isSupportedModelType("qwen3"));
     try testing.expect(isSupportedModelType("minicpmv4_7"));
     try testing.expect(isSupportedModelType("qwen3_asr"));
-    try testing.expect(isSupportedModelType("kolibri1"));
     try testing.expect(isSupportedModelType("flint"));
     try testing.expect(isSupportedModelType("lfm2_moe"));
     // A genuinely unknown arch is still rejected.
@@ -2359,28 +2358,6 @@ test "clef: the joint head identifies a decision pack before its Qwen config" {
         try testing.expectEqual(ModelKind.decision, modelKindFromType(peek.supported));
         try testing.expect(isMediaModelType(peek.supported));
     }
-}
-
-test "a Kev pack is a decision model even though its root config.json is its qwen3_5 base" {
-    const io = std.testing.io;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-
-    try tmp.dir.createDirPath(io, "org/kev-pack");
-    try tmp.dir.writeFile(io, .{ .sub_path = "org/kev-pack/config.json", .data = "{\"model_type\":\"qwen3_5\"}" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "org/kev-pack/kev_config.json", .data = "{\"format\":\"kev\"}" });
-    try tmp.dir.createDirPath(io, "org/plain-qwen");
-    try tmp.dir.writeFile(io, .{ .sub_path = "org/plain-qwen/config.json", .data = "{\"model_type\":\"qwen3_5\"}" });
-
-    var result = try discoverModelsInDir(io, allocator, tmp.dir, "/root");
-    defer result.deinit();
-    try testing.expectEqual(@as(usize, 2), result.models.len);
-    try testing.expectEqualStrings("org/kev-pack", result.models[0].id);
-    try testing.expectEqualStrings("kev", result.models[0].model_type);
-    try testing.expectEqual(ModelKind.decision, modelKindFromType(result.models[0].model_type));
-    try testing.expectEqualStrings("qwen3_5", result.models[1].model_type);
-    try testing.expectEqual(ModelKind.chat, modelKindFromType(result.models[1].model_type));
 }
 
 test "a D1 pack is a decision model: its config is LFM2-VL, its auto_map names the card's class" {

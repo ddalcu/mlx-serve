@@ -23,10 +23,8 @@ private let supportedArchitectureTagPrefixes: [String] = [
     "nemotron",   // nemotron_h (Mamba2 SSM hybrid)
     "lfm",        // lfm2, lfm2_vl (Liquid state-space hybrid; VL serves images)
     "bert",       // encoder-only embedding models (/v1/embeddings)
-    "hunyuan",    // Tencent Hunyuan 3 (model_type hy_v3) — repos tag "hunyuan"
-    "hy_v3",      // …and/or the model_type verbatim (some tag only that)
     "laguna",     // poolside Laguna S 2.1 — repos tag "laguna" and/or "laguna-s-2.1"
-    "inkling",    // Thinking Machines Inkling Small — repos tag "inkling" and/or "inkling_mm_model"
+    "inkling",    // Thinking Machines Inkling 2 — repos tag "inkling" and/or "inkling2_loop"
     "muse",       // meta-models Muse-Glimmer-30B — repos tag "muse_glimmer" (and *_text)
     "bailing",    // inclusionAI Ling 3.0 — repos tag "bailing_moe_v3" and/or "bailing_hybrid"
     "ling",       // …and/or the family name
@@ -52,13 +50,9 @@ let supportedModelTypes: Set<String> = [
     "lfm3", "lfm3_vl", "lfm3_audio", "lfm3_omni", // Liquid LFM3: text, VL, speech in + out, all of it
     "nemotron_h", "nemotron_h_puzzle", "nemotron_h_omni",
     "nemo_speechlm", "nemotron_transcribe", // NVIDIA Nemotron 3.5 Transcribe (speech in, Nemotron-H trunk); mlx-audio names it the second
-    "hy_v3", // Tencent Hunyuan 3 (295B-A21B MoE)
     "laguna", // poolside Laguna S 2.1 (117.6B-A8.5B MoE coder)
-    "kolibri1", // Aleph Alpha Kolibri-1 (78B-A3.5B MoE)
     "flint", // Recursive Flint (39.8B-A2.5B MoE coder)
-    "mimo_v2", "mimo_v2_flash", // Xiaomi MiMo-V2.6-Flash (309B-A15B MoE, mlx-lm layout packs)
     "glm5_next", "glm5_next_text", // Z.ai GLM-5.3-Flash (KDA + DSA hybrid MoE, text + vision)
-    "inkling_mm_model", // Thinking Machines Inkling Small (276B-A12B MoE)
     "inkling2_loop", // Thinking Machines Inkling 2 Mini (26.4B-A3.4B looped MoE; text and images)
     "muse_glimmer", "muse_glimmer_text", // meta-models Muse-Glimmer-30B (text + vision)
     "bailing_hybrid", // inclusionAI Ling 3.0 (KDA + MLA hybrid MoE)
@@ -102,7 +96,7 @@ private let mediaModelTypePrefixes: [String] = ["flux2", "krea", "mage_flow", "q
 // asserts this agrees; the server's own discovery and dispatch read those plugins.
 private let mediaModelTypeExactValues: Set<String> = [
     "qwen3_tts", "dense", "AudioVideo", "acestep", "minimax_h3", "minimax_h3_image", "minimax_music3", "kokoro",
-    "mageflow", "laya", "kev", "stable_audio3", "clef", "d1", "yue2", "heartmula", "nemotron_diarization", "trellis2", "pixal3d",
+    "mageflow", "stable_audio3", "clef", "d1", "yue2", "heartmula", "nemotron_diarization", "trellis2", "pixal3d",
     "idol", "bailingmm_moe_v2_lite",
 ]
 
@@ -127,7 +121,7 @@ func isMediaModelType(_ modelType: String) -> Bool {
 /// Typed-decision models (`POST /v1/decisions`): the Use button opens the
 /// Decisions window instead of a create pane.
 func isDecisionModelType(_ modelType: String) -> Bool {
-    modelType == "laya" || modelType == "kev" || modelType == "d1" || modelType == "clef"
+    modelType == "d1" || modelType == "clef"
 }
 
 /// Media architectures a **Discover search row** may offer as a download.

@@ -131,7 +131,7 @@ DSpark arms with `--dspark` when a `-DSpark-` GGUF sits beside the model (`mtpDr
 | `gemma3`, `gemma3_text` | `gemma3` | + EmbeddingGemma encoder when `use_bidirectional_attention` (`embedding_gemma`) |
 | `embedding_gemma2` | `embedding_gemma2` | Gemma 4 trunk trained bidirectional; images + video frames on `/v1/embeddings` `messages` |
 | `bert` | `bert` | Embedding encoder, per-checkpoint pooling |
-| `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3_moe(_text)`, `qwen3_next`, `hy_v3` | `llama`, `qwen3`, `qwen3_next`, `hy_v3` | Standard dense / DeltaNet / Hunyuan 3 MoE |
+| `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3_moe(_text)`, `qwen3_next` | `llama`, `qwen3`, `qwen3_next` | Standard dense / DeltaNet |
 | `qwen3_5(_text)`, `qwen3_5_moe(_text)`, `minicpmv4_7` | `qwen3_5` | GDN + optional MoE; Qwen3-VL vision; Qwen3.8 packs; MiniCPM-V 4.7 tower + canvas M-RoPE; native MTP |
 | `prism_hadamard_qwen35` | `prism_hadamard_qwen35` | Bonsai 2: qwen3_5 behind block Hadamard rotations, f16 activations, exact 2-bit GEMVs |
 | `qwen4_exp(_text)`, `qwen4(_text)`, `qwen4_moe(_text)` | `qwen4_exp` | Qwen3.8-Flash-Next + Qwen4: hyper-connections, n-gram PLE (none on dense Qwen4), QSA; batched text, exclusive MTP slot |
@@ -139,15 +139,13 @@ DSpark arms with `--dspark` when a `-DSpark-` GGUF sits beside the model (`mtpDr
 | `nemo_speechlm` | `nemotron_transcribe` | Nemotron 3.5 Transcribe: the Nemotron-H trunk (weights under `llm.`) + ASR and speaker encoders via `MediaHooks`; `/v1/audio/transcriptions` and chat `input_audio` |
 | `lfm2`, `lfm2_moe`, `lfm2_vl` (`lfm2-vl`) | `lfm2` | Gated conv + attention hybrid; SigLIP2 NaFlex tower with tiling |
 | `lfm3`, `lfm3_vl`, `lfm3_audio`, `lfm3_omni` | `lfm3` | Gated conv + full/sliding gated attention, sandwich norms, zero-tail partial RoPE; VL + speech towers via `MediaHooks`; speech OUT via `SpeechHooks` (OpenAI `modalities`, `/v1/audio/speech`) |
-| `laguna`, `kolibri1`, `flint` | same | Sliding + NoPE attention arms with sigmoid MoE and an UNGATED shared expert |
+| `laguna`, `flint` | same | Sliding + NoPE attention arms with sigmoid MoE and an UNGATED shared expert |
 | `gpt_oss`, `spark2_5`, `k2_horizon`, `muse_glimmer(_text)` | same | Sink attention / sliding dense / grouped-RMS Llama / Muse VL (Harmony channels, ATEM tools) |
-| `mimo_v2`, `mimo_v2_flash` | `mimo_v2` | MiMo-V2.6-Flash, mlx-lm's layout (release refused by name); legacy forward deleted; MTP = 3 heads (`mtp_head.zig`); stream packs (`expert_streaming`) refused by name |
-| `inkling_mm_model` | `inkling` | NO RoPE (relative-logit bias + short convs); serial, spec off |
 | `inkling2_loop` | `inkling2` | Inkling 2 Mini, as released or in mlx-lm's layout: 24 layers run as 48 visits (the middle 12 three times), depth attention in place of the residual; images, its bundled draft head, batched decode |
 | `deepseek_v4`, `deepseek_v41` | `deepseek_v4`, `deepseek_v41` | 1M ctx, module-owned state (V4 single-flight; V4.1 one state per slot, decode and DSpark rounds batched), DSML tools on our byte-pinned templates, DSpark; V4.1 images; EXL3 stream packs through a quant plugin's bank; `stream_experts` streams an MLX pack's experts |
 | `bailing_hybrid` | `bailing_hybrid` | Ling 3.0: KDA + MLA hybrid MoE |
 | `glm5_next(_text)` | `glm5_next` | GLM-5.3-Flash: KDA + DSA inside mHC, 288-expert MoE, batched decode, `mtp.0` head, vision |
-| `kev`, `laya`, `d1`, `clef` | same | Typed decisions (`POST /v1/decisions`) |
+| `d1`, `clef` | same | Typed decisions (`POST /v1/decisions`); d1-2B/Omni (LFM3) read set attention |
 | `qwen3_asr` | `qwen3_asr` | `/v1/audio/transcriptions` only, + the forced aligner (`qwen3_forced_aligner`) |
 | `nemotron_diarization` | `nemotron_diarization` | `diarized_json` speakers, run once over the whole clip |
 | `*.gguf` | engines | ds4 / llama.cpp (above); GGUF presence WINS over a stray config.json |

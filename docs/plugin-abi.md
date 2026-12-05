@@ -1740,7 +1740,7 @@ What this opened model does beyond the required core (sampling, seed, EOS, cance
 | `video` | `bool` | `false` |  |
 | `audio` | `bool` | `false` |  |
 | `embed` | `bool` | `false` |  |
-| `decide` | `bool` | `false` | typed decisions (laya, kev) |
+| `decide` | `bool` | `false` | typed decisions (d1, clef) |
 | `owns_tokenizer` | `bool` | `false` | a GGUF engine that carries its own vocabulary |
 | `owns_template` | `bool` | `false` | ... and renders its own chat prompt |
 | `batches` | `bool` | `false` | reported in /props and /v1/models |

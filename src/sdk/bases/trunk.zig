@@ -94,6 +94,8 @@ pub const Trunk = struct {
         /// Filled with each captured layer's rows (new references), `capture_layers.len` of them.
         captured: []Array = &.{},
         mask_add: Array = .{ .ctx = null },
+        /// `mask_add` reaches the full-attention layers only (`Forward.mask_add_global_only`).
+        mask_add_global_only: bool = false,
     };
 
     /// One forward of `ids` (`[1, rows]`) after what `cache` holds: the hidden rows `[1, rows, hidden]` (or the
@@ -127,6 +129,7 @@ pub const Trunk = struct {
             .cache_ops = &Ops.ops,
             .eval_every = self.evalEvery(rows, base + rows),
             .mask_add = .{ .ctx = step.mask_add.ctx },
+            .mask_add_global_only = step.mask_add_global_only,
         };
         var out: abi.ForwardOut = .{ .captured = &captured };
         const v = self.table.forward(self.model, &f, &out);

@@ -83,14 +83,6 @@ test "flip: minimax_h3 answers its legacy arm's bytes" {
     try f.expectRow(.video);
 }
 
-test "flip: laya answers its legacy arm's bytes" {
-    try expectDecisions(Fixture(@import("../../../plugins/laya/plugin.zig"), @embedFile("../../../plugins/laya/fixtures/legacy_http.golden")), &.{});
-}
-
-test "flip: kev answers its legacy arm's bytes" {
-    try expectDecisions(Fixture(@import("../../../plugins/kev/plugin.zig"), @embedFile("../../../plugins/kev/fixtures/legacy_http.golden")), &.{});
-}
-
 test "flip: d1 answers its legacy arm's bytes" {
     try expectDecisions(Fixture(@import("../../../plugins/d1/plugin.zig"), @embedFile("../../../plugins/d1/fixtures/legacy_http.golden")), &.{});
 }
@@ -143,7 +135,6 @@ test "flip: each served type keeps its legacy completeness marker (none where le
         .{ "minimax_music3", "vocoder.safetensors" },              .{ "acestep", "text_encoder/model.safetensors" },
         .{ "stable_audio3", "t5gemma-b-b-ul2/model.safetensors" }, .{ "yue2", "vae.safetensors" },
         .{ "kokoro", null },                                       .{ "qwen3_tts", null },
-        .{ "laya", null },                                         .{ "kev", null },
         .{ "d1", null },                                           .{ "clef", null },
         .{ "nemotron_diarization", null },
     };

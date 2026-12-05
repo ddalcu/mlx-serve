@@ -802,6 +802,13 @@ pub const Forward = extern struct {
     /// Read it only when `size` reaches it: a host whose `Forward` ends before it does not settle, and a model that
     /// appends every verified row must not draft there.
     settles_round: bool = false,
+    /// `mask_add` reaches the full-attention layers only; a sliding layer keeps its own causal band (d1's set
+    /// attention). Read it through `maskAddGlobalOnly`: an older host's `Forward` ends before it.
+    mask_add_global_only: bool = false,
+
+    pub fn maskAddGlobalOnly(f: *const Forward) bool {
+        return f.size >= @offsetOf(Forward, "mask_add_global_only") + @sizeOf(bool) and f.mask_add_global_only;
+    }
 };
 
 /// Directional ablation (Arditi et al. 2024): slot i's forward removes `strengths[i]` times the component along its

@@ -1,7 +1,7 @@
 //! The dense family's load helpers over the engine's loaded tensors (`LoadCtx.weights`): a reader that resolves each
 //! projection through the pack's quant format, the arrays a model owns, quantized row joins (q|k|v, gate|up) built
 //! as the engine's loader built them, the weight prefix probe and the head lookup. Shared by llama and the plugins
-//! that compose the same decoder (k2_horizon, spark2_5, laguna, flint, kolibri1, muse_glimmer).
+//! that compose the same decoder (k2_horizon, spark2_5, laguna, flint, muse_glimmer).
 
 const std = @import("std");
 const abi = @import("../../abi/plugin.zig");
