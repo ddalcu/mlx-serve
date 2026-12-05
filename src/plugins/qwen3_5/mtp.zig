@@ -525,7 +525,11 @@ pub fn forwardLanes(h: *const Head, f: *const abi.Forward, out: *abi.ForwardOut)
     defer fr.deinit();
 
     var offsets: [mtp_mod.MAX_LANES]i32 = undefined;
-    for (positions, 0..) |p, k| offsets[k] = @intCast(p);
+    var max_pos: usize = 0;
+    for (positions, 0..) |p, k| {
+        offsets[k] = @intCast(p);
+        max_pos = @max(max_pos, p);
+    }
     const off_arr = mlx.mlx_array_new_data(&offsets, &[_]c_int{nc}, 1, .int32);
     defer _ = mlx.mlx_array_free(off_arr);
     var roped: [2]Array = .{ mlx.mlx_array_new(), mlx.mlx_array_new() };
@@ -538,7 +542,7 @@ pub fn forwardLanes(h: *const Head, f: *const abi.Forward, out: *abi.ForwardOut)
         try mlx.check(mlx.mlx_transpose_axes(&by_lane, x, &[_]c_int{ 2, 1, 0, 3 }, 4, s));
         var r = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(r);
-        try mlx.check(mlx.mlx_fast_rope_dynamic(&r, by_lane, ropeDims(c), false, ropeBase(h, 0), rope_scaling.positionScale(c.rope), off_arr, h.rope.freqs, s));
+        try mlx.check(mlx.mlx_fast_rope_dynamic(&r, by_lane, ropeDims(c), false, ropeBase(h, @intCast(max_pos + 1)), rope_scaling.positionScale(c.rope), off_arr, h.rope.freqs, s));
         _ = mlx.mlx_array_free(o.*);
         o.* = try mscaled(h, r, s);
     }
