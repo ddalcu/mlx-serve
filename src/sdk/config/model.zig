@@ -575,6 +575,8 @@ pub const ModelConfig = struct {
     /// share as `pinned_prefill_chunk` (which it then is); `cappedPrefillChunk` returns it uncapped and each prompt is
     /// cut as the model says (`passPrefillChunk`). 0 = the engine's ladder and its cap.
     pass_rows: u32 = 0,
+    /// R's boot terms (`engines/mlx/repro.inputsDigest`), hashed once a load for the per-request `[repro]` line.
+    repro_inputs: u64 = 0,
 
     // Stop tokens (populated from config.json)
     eos_token_ids: [8]u32 = @splat(0),

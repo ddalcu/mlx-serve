@@ -105,6 +105,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         break :blk residentGateBytes(scanned, params.entry.bytes_on_disk, true).?;
     };
     try decideServedContext(params, model_bytes, ane_declined or (params.gguf == null and engines_served.aneWanted(params.config, params.ane)));
+    params.config.repro_inputs = @import("repro.zig").inputsDigest(sch.io, sch.allocator, params.model_dir);
 
     // GPU-memory pre-flight (MLX path). A Metal OOM during weight load / warmup
     // is thrown by MLX as a C++ exception that can't be caught across the C ABI,
