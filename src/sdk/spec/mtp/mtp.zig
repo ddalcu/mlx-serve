@@ -2766,11 +2766,11 @@ pub fn forwardWithMrope(
     const seq_len: c_int = h_shape[1];
 
     // Merged history+draft forward: only the LAST row's output has a consumer
-    // (the logits slice below already said so). Flush the leading rows
+    // (the logits/hidden slice below already said so). Flush the leading rows
     // through the K/V-only path, then run the full layer on the last row
     // alone — it attends the whole cache, so the math it feeds the draft
     // chain sees the same history.
-    if (want_logits and seq_len > 1 and mtpKvOnlyEnabled()) {
+    if (seq_len > 1 and mtpKvOnlyEnabled()) {
         const strides1 = [_]c_int{1};
         var ids_head = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(ids_head);
@@ -2798,7 +2798,7 @@ pub fn forwardWithMrope(
             try mlx.check(mlx.mlx_slice(&hid_last, hidden, &start1, 3, &stop1, 3, &strides3, 3, s));
         }
         try appendKvOnly(self, target, cache, ids_head, hid_head, rope_offset, mrope_ctx);
-        return forwardWithMrope(self, target, cache, ids_last, hid_last, rope_offset + seq_len - 1, true, mrope_ctx);
+        return forwardWithMrope(self, target, cache, ids_last, hid_last, rope_offset + seq_len - 1, want_logits, mrope_ctx);
     }
     const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.query_pre_attn_scalar)));
     const rope_dims: c_int = @intFromFloat(@as(f32, @floatFromInt(cfg.head_dim)) * cfg.partial_rotary_factor);
