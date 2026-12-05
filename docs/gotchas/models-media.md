@@ -549,6 +549,14 @@ verify row routes to K experts, so weight traffic grows with depth. Fix: the hyb
 norm; depth is 1 or 2; verify windows ≤ 8 rows ride the in-place expert path. Guard: `nextMtp on a Nemotron-H trunk
 emits the serial greedy stream`.
 
+### An adapted shared expert must leave the fused affine-4 MoE kernel
+Defect: a `--lora` on a Ling 3.0 pack's shared experts changed prefill but not one-row decode. Cause: the fused
+ungated affine-4 kernel (`moe.ungatedA4`) reads the shared expert's raw weights and never sees its LoRA refs. Fix:
+`ungatedA4` returns null for an adapted shared expert, so decode takes `sharedDown`, which adds them (not byte-equal
+to the kernel, so a zero-B adapter there is exact on prefill only). Likewise the kda_hybrid trunk's `Model.mm` adds a
+projection's refs itself, since it calls the quantized matmul directly.
+Guard: `bailing_hybrid lora` in `plugins/glm5_next/proof_test.zig`; `[L]` in `tests/test_text_lora.sh`.
+
 ### Nemotron-H: the fused add+norm path dropped the shared expert
 Defect: after the decode fusions, text degenerated after ~30 tokens with every kernel test green. Cause: the fused
 MoE-combine kept only the routed slots once the shared expert stopped riding the banks. Fix: the kernel takes the
