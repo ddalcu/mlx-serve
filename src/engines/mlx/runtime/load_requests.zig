@@ -10,6 +10,7 @@ const LoadedModel = model_registry_mod.LoadedModel;
 const aneWanted = @import("../../../host/engines/served.zig").aneWanted;
 const engines_load = @import("engine_load.zig");
 const moveHotCacheViewOff = scheduler_mod.moveHotCacheViewOff;
+const persistForUnload = @import("../cache/budget.zig").persistForUnload;
 const publishHotCacheResidency = scheduler_mod.publishHotCacheResidency;
 const doLoadOnInferenceThread = @import("../load.zig").doLoadOnInferenceThread;
 const loadErrorName = @import("../../../host/media_jobs/plugin/engine.zig").loadErrorName;
@@ -50,6 +51,7 @@ fn evictResident(sch: *Scheduler, victims: []const *LoadedModel) void {
         });
         moveHotCacheViewOff(sch, victim);
         warm_requests.forget(sch, victim);
+        persistForUnload(sch, victim);
         victim.unloadResident();
         sch.registry.mutex.lockUncancelable(sch.io);
         sch.registry.accountEvictedLocked(victim_bytes);
@@ -207,6 +209,7 @@ pub fn unloadEntry(sch: *Scheduler, entry: *LoadedModel) void {
     });
     moveHotCacheViewOff(sch, entry);
     warm_requests.forget(sch, entry);
+    persistForUnload(sch, entry);
     entry.unloadResident();
     // unloadResident freed the arrays into MLX's allocator cache — clear it
     // so the unload actually returns the memory to the OS (the whole point
