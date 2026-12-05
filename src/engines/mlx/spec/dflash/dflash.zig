@@ -580,7 +580,7 @@ pub const DEFAULT_QUANT_BITS: u32 = 8;
 /// The lever was defaulted on at block 16, where the head was 10 ms of a
 /// 175 ms round; at block 5 it is under 2 ms of ~60 and the acceptance it
 /// costs is worth more than the bytes it saves; `bindWithDraftBits` selects a width for an A/B.
-pub const DEFAULT_DRAFT_HEAD_BITS: u32 = 4;
+pub const DEFAULT_DRAFT_HEAD_BITS: u32 = 0;
 /// Preferred affine group size, narrowed to 32 when 64 does not divide the
 /// contraction dim, dense when neither does.
 pub const QUANT_GROUP: u32 = 64;
