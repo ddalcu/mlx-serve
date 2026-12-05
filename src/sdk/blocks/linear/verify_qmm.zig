@@ -447,17 +447,6 @@ pub fn mixedPlainShapeEnabled(bits: u32, group_size: u32, n: c_int) bool {
     return (group_size == 64 or group_size == 128) and n >= MIXED_PLAIN_MIN_N;
 }
 
-/// Row-aware plain-SIMD adoption for opt-in callers (such as Inkling 2) that do not share Qwen's
-/// bit-for-bit QMV `verify_projection` contract: closes the 8-bit g64 M=2..5 (N>=2048) and M=6 (N>=100000) cliffs.
-pub fn mixedPlainShapeEnabledForM(bits: u32, group_size: u32, n: c_int, m: c_int) bool {
-    if (mixedPlainShapeEnabled(bits, group_size, n)) return true;
-    if (bits == 8 and group_size == 64) {
-        if (m >= 2 and m <= 5 and n >= 2048) return true;
-        if (m == 6 and n >= 100000) return true;
-    }
-    return false;
-}
-
 /// The N below which the byte-addressed unpack loses to stock (27B's 1024-wide
 /// K/V projections), and the reason force-all-shapes gives back most of the win.
 pub const MIXED_PLAIN_MIN_N: c_int = 2560;
@@ -473,34 +462,6 @@ pub var vqmm_mixed_nax_test_force: ?bool = null;
 pub fn mixedPlainEnabled(bits: u32, group_size: u32, n: c_int) bool {
     if (vqmm_mixed_plain_test_force) |v| return v;
     return mixedPlainShapeEnabled(bits, group_size, n);
-}
-
-/// Opt-in 8-bit g64 plain-SIMD verify dispatch for M=2..5 (N>=2048) and M=6 (N>=100000).
-pub fn verifyQmmPlain8(
-    s: mlx.mlx_stream,
-    x: mlx.mlx_array,
-    w: mlx.mlx_array,
-    sc: mlx.mlx_array,
-    bi: mlx.mlx_array,
-    group_size: u32,
-) !?mlx.mlx_array {
-    if (!verifyQmmEnabled() or !mlx.streamIsGpu(s) or group_size != 64) return null;
-    if (sc.ctx == null or bi.ctx == null) return null;
-    const xd = mlx.mlx_array_dtype(x);
-    if (xd != .bfloat16 and xd != .float16) return null;
-    const xsh = mlx.getShape(x);
-    if (xsh.len < 2) return null;
-    const K: c_int = xsh[xsh.len - 1];
-    var m: c_int = 1;
-    for (xsh[0 .. xsh.len - 1]) |d| m *= d;
-    if (m < 2 or m > 6) return null;
-    const wsh = mlx.getShape(w);
-    if (wsh.len != 2) return null;
-    const N: c_int = wsh[0];
-    if (!mixedPlainShapeEnabledForM(8, group_size, N, m)) return null;
-    if (@mod(K, 64) != 0 or @mod(N, 4) != 0) return null;
-    if (@as(i64, wsh[1]) * 32 != @as(i64, K) * 8) return null;
-    return verifyQmmImpl(s, x, w, sc, bi, 8, group_size, true);
 }
 
 /// Pure lane selection for the verify-qmm family (hermetically pinned by
@@ -564,19 +525,6 @@ pub fn verifyQmm(
     bits: u32,
     group_size: u32,
 ) !?mlx.mlx_array {
-    return verifyQmmImpl(s, x, w, sc, bi, bits, group_size, false);
-}
-
-fn verifyQmmImpl(
-    s: mlx.mlx_stream,
-    x: mlx.mlx_array,
-    w: mlx.mlx_array,
-    sc: mlx.mlx_array,
-    bi: mlx.mlx_array,
-    bits: u32,
-    group_size: u32,
-    force_plain: bool,
-) !?mlx.mlx_array {
     if (!verifyQmmEnabled() or !mlx.streamIsGpu(s)) return null;
     // The plain-SIMD split-K/msg kernels carry byte-addressed 5/6/8-bit unpack,
     // but mixed-width adoption remains restricted to measured width/shape
@@ -608,7 +556,7 @@ fn verifyQmmImpl(
         // NAX tile validated, so 5/6/8-bit no longer fall through to stock on
         // every M1-M4 machine — but adoption is per-shape and measured.
         .splitk, .msg => {
-            if (!force_plain and !mixedPlainEnabled(bits, group_size, N)) return null;
+            if (!mixedPlainEnabled(bits, group_size, N)) return null;
             // A lane that silently declines is indistinguishable from one that
             // is merely slow, so every A/B arm has to be readable from its own
             // log rather than from the env it was launched with.

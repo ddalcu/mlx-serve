@@ -24,7 +24,7 @@ const device = @import("../../mlx/device.zig");
 const Array = ops.Array;
 const Graph = ops.Graph;
 const gpa = std.heap.c_allocator;
-const project = @import("layers.zig").projectRows;
+const project = head_block.project;
 
 var dflash_conv_kernel: kernels.Kernel = .{ .name = "msv_inkling2_dflash_conv", .ins = &.{ "X", "DYN", "BASE", "RES" }, .outs = &.{"OUT"}, .source = kernelSource("plugins/inkling2/kernels/dflash_conv.metal") };
 var dflash_top16_shard_kernel: kernels.Kernel = .{ .name = "msv_inkling2_dflash_top16_shard", .ins = &.{"LOGITS"}, .outs = &.{ "PIDS", "PVALS" }, .source = kernelSource("plugins/inkling2/kernels/dflash_top16_shard.metal") };

@@ -1228,7 +1228,7 @@ fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut)
         }
     } else {
         const raw_logits = if (raw_head)
-            try layers.projectRows(&g, &w.head.lin, .{ .ctx = fo.hidden.ctx })
+            try b.head.project(&g, &w.head.lin, .{ .ctx = fo.hidden.ctx })
         else
             ops.Array{ .ctx = fo.logits.ctx };
         const result = try kernels.sampleAndAcceptTreeWithSoftcap(
@@ -1407,7 +1407,7 @@ fn stepGroup(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) !abi.V
     if (!v.isOk()) return v;
 
     const raw_logits = if (raw_head)
-        try layers.projectRows(&g, &w.head.lin, .{ .ctx = fo.hidden.ctx })
+        try b.head.project(&g, &w.head.lin, .{ .ctx = fo.hidden.ctx })
     else
         ops.Array{ .ctx = fo.logits.ctx };
     const result = try kernels.sampleAndAcceptTreeWithSoftcap(

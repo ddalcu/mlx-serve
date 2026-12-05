@@ -140,18 +140,7 @@ pub const Body = struct {
     lora_idx: u8 = 0,
 };
 
-const verify_qmm = @import("../../sdk/blocks/linear/verify_qmm.zig");
-
-pub fn projectRows(g: *Graph, lin: *const Linear, x: Array) !Array {
-    if (lin.s.ctx != null and lin.b.ctx != null and lin.mode == .affine and lin.bits == 8 and lin.group_size == 64 and
-        lin.bias.ctx == null and lin.ext == null and lin.rht == null and !lin.ternary and lin.lora_count == 0)
-    {
-        if (try verify_qmm.verifyQmmPlain8(g.s, x, lin.w, lin.s, lin.b, lin.group_size)) |y| {
-            return g.adopt(y);
-        }
-    }
-    return head_block.project(g, lin, x);
-}
+pub const projectRows = head_block.project;
 
 // ── runtime (unfused) LoRA adapters ──
 
