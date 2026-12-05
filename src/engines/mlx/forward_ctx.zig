@@ -171,7 +171,7 @@ pub const ForwardCtx = struct {
     /// the cache scheme is .affine (.off has no quant triple to consume).
     /// Default false → unchanged dense SDPA path.
     kv_attn_fused: bool = false,
-    /// Packed KV reads on verify widths (`rows > 1`) when `kv_attn_fused` is false.
+    /// Packed KV reads on open draft verifies when `kv_attn_fused` is false.
     kv_attn_verify_fused: bool = false,
     /// The request's directional ablation (`abi.Forward.ablation`); null = none.
     ablation: ?@import("../../sdk/request/ablation.zig").Request = null,

@@ -889,8 +889,8 @@ pub const KvView = extern struct {
     v_q: Array = .{},
     v_scales: Array = .{},
     v_biases: Array = .{},
-    /// Packed reads on verify widths (`rows > 1`) when `packed_reads` is false (auto mode below the single-row
-    /// crossover on a plugin that declared a lower verify crossover). Read through `packedVerify`.
+    /// Packed reads on open draft verifies when `packed_reads` is false (auto mode below the host crossover on a
+    /// plugin that declared a lower verify crossover). Read through `packedVerify`.
     packed_verify: bool = false,
 
     pub fn packedVerify(v: *const KvView) bool {
@@ -1112,9 +1112,10 @@ pub const CacheHooks = extern struct {
     resume_prompt: ?*const fn (m: *anyopaque, slot: u32, prompt: Span(u32), media_rows: Array) callconv(.c) u64 = null,
     /// Bytes that module-owned state holds now (the cache budget's resident figures).
     state_bytes: ?*const fn (m: *anyopaque) callconv(.c) u64 = null,
-    /// Prompt length in tokens from which `--kv-attn-mode auto` engages packed KV reads on verify widths (`rows > 1`)
-    /// on this machine (`-1` = the host's default crossover). Single-row reads keep the host's default crossover.
-    /// Called once at load on the inference thread. Null = host default. Read through `kvAttnAutoCrossover`.
+    /// Prompt length in tokens from which `--kv-attn-mode auto` engages packed KV reads on open draft verifies
+    /// on this machine (`-1` = the host's default crossover). Plain decode and non-verify reads keep the host's
+    /// default crossover. Called once at load on the inference thread. Null = host default. Read through
+    /// `kvAttnAutoCrossover`.
     kv_attn_auto_crossover: ?*const fn (p: *const Parsed) callconv(.c) i32 = null,
 
     pub fn kvAttnAutoCrossover(c: *const CacheHooks, p: *const Parsed) ?usize {

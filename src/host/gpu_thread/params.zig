@@ -215,7 +215,7 @@ pub const SubmitParams = struct {
     /// instead of dequant + dense SDPA. No effect when the cache scheme
     /// isn't `.affine`. Default false → unchanged behavior.
     kv_attn_fused: bool = false,
-    /// Packed KV reads on verify widths (`rows > 1`) when `kv_attn_fused` is false (plugin verify crossover).
+    /// Packed KV reads on open draft verifies when `kv_attn_fused` is false (plugin verify crossover).
     kv_attn_verify_fused: bool = false,
     /// Vision embeddings spliced at image-token positions during prefill.
     /// Ownership transferred to the slot; freed on slot.deinit.

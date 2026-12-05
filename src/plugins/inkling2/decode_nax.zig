@@ -91,7 +91,8 @@ fn floating(dt: Dtype) bool {
 
 /// 3-lane NAX quantized-KV verify attention (`decode_quant_split_nax.metal`): reads affine-quantized KV triples in
 /// place (4- or 8-bit, g32/64/128) with capacity-based strides, `HALF_Q` (`s <= 8`), and `splitKpsNax`.
-/// Returns null off NAX, when `!v.packedVerify()`, or on ineligible shapes/dtypes/capacities.
+/// Returns null off NAX, on ineligible shapes/dtypes/capacities, or when packed reads are disabled for this call
+/// (`v.packedVerify()` for open draft verifies where `own != null`; `v.packed_reads` when `own == null`).
 pub fn splitReadQuant(
     g: *Graph,
     L: *const Layer,
@@ -144,7 +145,8 @@ pub fn splitReadQuant(
     var most: c_int = 0;
 
     for (views, 0..) |v, i| {
-        if (!v.packedVerify() or v.bits != b or v.group_size != gs) return null;
+        const allow_packed = if (own != null) v.packedVerify() else v.packed_reads;
+        if (!allow_packed or v.bits != b or v.group_size != gs) return null;
         if (v.k_q.ctx == null or v.k_scales.ctx == null or v.k_biases.ctx == null or
             v.v_q.ctx == null or v.v_scales.ctx == null or v.v_biases.ctx == null) return null;
         const kq: Array = .{ .ctx = v.k_q.ctx };
@@ -688,8 +690,9 @@ test "inkling2 decode_nax: splitKpsNax keeps DIRECT <=64, wide multi-lane <=1040
     try testing.expectEqual(@as(c_int, 256), splitKpsNax(16384, 2));
 }
 
-// Bar: `packed_verify` engages NAX verify attention (`s > 1`) while leaving single-row `packedRead` (`s == 1`) off.
-test "inkling2 decode_nax: packed_verify engages verify attention while single-row packedRead stays off" {
+// Bar: `packed_verify` engages open draft verify (`own != null`) only; single-row `packedRead` (`s == 1`) and
+// non-verify `splitReadQuant` (`own == null`) stay gated on `packed_reads` (host 8192 crossover).
+test "inkling2 decode_nax: packed_verify engages open verify only while single-row and non-verify reads stay off" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var g = Graph.init(testing.allocator, s);
@@ -751,13 +754,20 @@ test "inkling2 decode_nax: packed_verify engages verify attention while single-r
     };
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
 
-    // Single-row packedRead must decline when only packed_verify is set.
+    // Single-row packedRead and non-verify (own == null) splitReadQuant must decline when only packed_verify is set.
     try testing.expect((try layers.packedRead(&g, view, q1, bias1, sinks1, scale)) == null);
-    // Verify-width splitReadQuant must engage when packed_verify is set.
+    try testing.expect((try splitReadQuant(&g, &L, &cfg, null, q, rel_st, sinks, &.{view}, null, &.{cached}, gate, rows, null)) == null);
+    // Open draft verify (own != null) must engage when packed_verify is set.
     const got = (try splitReadQuant(&g, &L, &cfg, null, q, rel_st, sinks, &.{view}, .{ own_k, own_v }, &.{cached}, gate, rows, null)) orelse return error.QuantSplitNaxDeclined;
     try ops.evalMany(&.{got});
 
+    // Non-verify (own == null) engages only when packed_reads itself is true (prompt >= 8192 or --kv-attn-mode fused).
+    view.packed_reads = true;
+    const got_fused = (try splitReadQuant(&g, &L, &cfg, null, q, rel_st, sinks, &.{view}, null, &.{cached}, gate, rows, null)) orelse return error.QuantSplitNaxDeclined;
+    try ops.evalMany(&.{got_fused});
+
     // When both flags are false (e.g. --kv-attn-mode dense), splitReadQuant must decline.
+    view.packed_reads = false;
     view.packed_verify = false;
     try testing.expect((try splitReadQuant(&g, &L, &cfg, null, q, rel_st, sinks, &.{view}, .{ own_k, own_v }, &.{cached}, gate, rows, null)) == null);
 }

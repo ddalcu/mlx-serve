@@ -38,7 +38,7 @@ pub fn For(comptime E: type) type {
             batched_append: bool = true,
             /// The request's `ForwardCtx.kv_attn_fused`, handed to attention on every view.
             packed_reads: bool = false,
-            /// The request's `ForwardCtx.kv_attn_verify_fused`, handed to verify-width (`rows > 1`) attention.
+            /// The request's `ForwardCtx.kv_attn_verify_fused`, handed to open draft verify attention.
             packed_verify: bool = false,
             /// Set on every slot of a batched tick whose engine keeps the batch's recurrent state merged across ticks
             /// (one entry per layer, rows in slot order): `state_rows` / `set_state_rows` read and write it whole.
