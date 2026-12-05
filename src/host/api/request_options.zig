@@ -98,23 +98,28 @@ pub fn resolveKvAttnFusedPure(mode: KvAttnMode, explicit: ?bool, prompt_len: usi
     return resolveKvAttnFusedPureAt(mode, explicit, prompt_len, scheme, KV_ATTN_AUTO_CROSSOVER_TOKENS);
 }
 
-/// Wrapper reading the live server config + scheduler default scheme.
-/// Exact decode (a DFlash drafter bound) reads every row through `row_attn`
-/// over the dense view: the packed kernels neither take a draft tree's mask
-/// nor give a serial step and a verify row the same bits.
-pub fn resolveKvAttnFused(config: *const model_mod.ModelConfig, explicit: ?bool, prompt_len: usize, kv_override: ?kv_quant_mod.KVQuantConfig) bool {
-    if (config.rowExactDecode()) return false;
+pub const KvAttnFlags = struct {
+    fused: bool,
+    verify_fused: bool,
+};
+
+/// Resolve both single-row and verify-width (`rows > 1`) packed KV read flags in one pass.
+/// Exact decode (a DFlash drafter bound) reads every row through `row_attn` over the dense view;
+/// otherwise `verify_fused` honors a plugin-declared `kv_attn_auto_crossover` in `auto` mode
+/// while `fused` stays at `KV_ATTN_AUTO_CROSSOVER_TOKENS`.
+pub fn resolveKvAttnFlags(config: *const model_mod.ModelConfig, explicit: ?bool, prompt_len: usize, kv_override: ?kv_quant_mod.KVQuantConfig) KvAttnFlags {
+    if (config.rowExactDecode()) return .{ .fused = false, .verify_fused = false };
     const scheme: kv_quant_mod.Scheme = (kv_override orelse configuredKvQuantFor(config)).scheme;
-    return resolveKvAttnFusedPure(http_server.serverState().server_config.kv_attn_mode, explicit, prompt_len, scheme);
+    const mode = http_server.serverState().server_config.kv_attn_mode;
+    const verify_crossover = config.kv_attn_auto_crossover orelse KV_ATTN_AUTO_CROSSOVER_TOKENS;
+    return .{
+        .fused = resolveKvAttnFusedPureAt(mode, explicit, prompt_len, scheme, KV_ATTN_AUTO_CROSSOVER_TOKENS),
+        .verify_fused = resolveKvAttnFusedPureAt(mode, explicit, prompt_len, scheme, verify_crossover),
+    };
 }
 
-/// Verify-width (`rows > 1`) packed KV read policy: honors a plugin-declared `kv_attn_auto_crossover` in `auto` mode
-/// while keeping single-row decode (`resolveKvAttnFused`) at `KV_ATTN_AUTO_CROSSOVER_TOKENS`.
-pub fn resolveKvAttnVerifyFused(config: *const model_mod.ModelConfig, explicit: ?bool, prompt_len: usize, kv_override: ?kv_quant_mod.KVQuantConfig) bool {
-    if (config.rowExactDecode()) return false;
-    const scheme: kv_quant_mod.Scheme = (kv_override orelse configuredKvQuantFor(config)).scheme;
-    const crossover = config.kv_attn_auto_crossover orelse KV_ATTN_AUTO_CROSSOVER_TOKENS;
-    return resolveKvAttnFusedPureAt(http_server.serverState().server_config.kv_attn_mode, explicit, prompt_len, scheme, crossover);
+pub fn resolveKvAttnFused(config: *const model_mod.ModelConfig, explicit: ?bool, prompt_len: usize, kv_override: ?kv_quant_mod.KVQuantConfig) bool {
+    return resolveKvAttnFlags(config, explicit, prompt_len, kv_override).fused;
 }
 
 /// Per-request `kv_attn_mode` body field: "fused" | "dense" force the read
@@ -451,7 +456,7 @@ test "resolveKvAttnFused: exact decode never reads packed KV, even when a reques
     try std.testing.expect(resolveKvAttnFused(&cfg, true, 8192, kv8));
 }
 
-test "resolveKvAttnVerifyFused: plugin-declared crossover applies only to verify widths, keeping single-row at host default" {
+test "resolveKvAttnFlags: plugin-declared crossover applies only to verify widths, keeping single-row at host default" {
     const t = std.testing;
     const prev = http_server.serverState().server_config.kv_attn_mode;
     defer http_server.serverState().server_config.kv_attn_mode = prev;
@@ -459,21 +464,21 @@ test "resolveKvAttnVerifyFused: plugin-declared crossover applies only to verify
     const kv8 = kv_quant_mod.KVQuantConfig.affine(8);
 
     var cfg = model_mod.ModelConfig{};
-    try t.expect(!resolveKvAttnFused(&cfg, null, 32, kv8));
-    try t.expect(!resolveKvAttnVerifyFused(&cfg, null, 32, kv8));
-    try t.expect(resolveKvAttnFused(&cfg, null, KV_ATTN_AUTO_CROSSOVER_TOKENS, kv8));
-    try t.expect(resolveKvAttnVerifyFused(&cfg, null, KV_ATTN_AUTO_CROSSOVER_TOKENS, kv8));
+    try t.expectEqual(KvAttnFlags{ .fused = false, .verify_fused = false }, resolveKvAttnFlags(&cfg, null, 32, kv8));
+    try t.expectEqual(KvAttnFlags{ .fused = true, .verify_fused = true }, resolveKvAttnFlags(&cfg, null, KV_ATTN_AUTO_CROSSOVER_TOKENS, kv8));
 
     cfg.kv_attn_auto_crossover = 0;
-    try t.expect(!resolveKvAttnFused(&cfg, null, 32, kv8));
-    try t.expect(resolveKvAttnVerifyFused(&cfg, null, 32, kv8));
-    try t.expect(!resolveKvAttnVerifyFused(&cfg, false, 32, kv8));
-    try t.expect(!resolveKvAttnVerifyFused(&cfg, null, 32, kv_quant_mod.KVQuantConfig.dense));
+    try t.expectEqual(KvAttnFlags{ .fused = false, .verify_fused = true }, resolveKvAttnFlags(&cfg, null, 32, kv8));
+    try t.expectEqual(KvAttnFlags{ .fused = false, .verify_fused = false }, resolveKvAttnFlags(&cfg, false, 32, kv8));
+    try t.expectEqual(KvAttnFlags{ .fused = false, .verify_fused = false }, resolveKvAttnFlags(&cfg, null, 32, kv_quant_mod.KVQuantConfig.dense));
     http_server.serverState().server_config.kv_attn_mode = .dense;
-    try t.expect(!resolveKvAttnVerifyFused(&cfg, null, 32, kv8));
+    try t.expectEqual(KvAttnFlags{ .fused = false, .verify_fused = false }, resolveKvAttnFlags(&cfg, null, 32, kv8));
     http_server.serverState().server_config.kv_attn_mode = .fused;
-    try t.expect(resolveKvAttnFused(&cfg, null, 32, kv8));
-    try t.expect(resolveKvAttnVerifyFused(&cfg, null, 32, kv8));
+    try t.expectEqual(KvAttnFlags{ .fused = true, .verify_fused = true }, resolveKvAttnFlags(&cfg, null, 32, kv8));
+    cfg.model_type = "qwen3_5";
+    cfg.row_exact_covered = true;
+    cfg.dflash_bound = true;
+    try t.expectEqual(KvAttnFlags{ .fused = false, .verify_fused = false }, resolveKvAttnFlags(&cfg, true, 8192, kv8));
 }
 
 test "resolveKvAttnFusedPure: explicit > mode; auto keys on scheme + crossover" {
