@@ -117,7 +117,7 @@ pub const Meta = struct {
     }
 
     pub fn passSlot(self: Meta, pass: usize) usize {
-        std.debug.assert(pass >= 1);
+        std.debug.assert(pass >= 1 and self.num_passes >= 2);
         return @min(pass, self.num_passes - 1) - 1;
     }
 };
@@ -463,6 +463,7 @@ pub fn parseWeightsHost(a: std.mem.Allocator, meta: Meta, payload: []const u8, g
             @memset(mix_gamma_tanh, &.{});
         }
         out.mixers = try a.alloc(CrossMixer, meta.mixer_layers_len);
+        @memset(out.mixers, .{});
         for (out.mixers, meta.mixerLayers()) |*m, lid| {
             m.* = .{ .layer_id = lid };
             if (pass_slots > 0) {
@@ -860,12 +861,22 @@ const TestTensor = struct {
 };
 
 fn buildSafetensors(a: std.mem.Allocator, tensors: []const TestTensor) ![]u8 {
+    return buildSafetensorsWithMeta(a, tensors, null);
+}
+
+fn buildSafetensorsWithMeta(a: std.mem.Allocator, tensors: []const TestTensor, metadata_json: ?[]const u8) ![]u8 {
     var hdr = std.ArrayList(u8).empty;
     defer hdr.deinit(a);
     try hdr.append(a, '{');
+    var first = true;
+    if (metadata_json) |md| {
+        try hdr.print(a, "\"__metadata__\":{s}", .{md});
+        first = false;
+    }
     var offset: usize = 0;
-    for (tensors, 0..) |t, i| {
-        if (i > 0) try hdr.append(a, ',');
+    for (tensors) |t| {
+        if (!first) try hdr.append(a, ',');
+        first = false;
         try hdr.print(a, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[", .{ t.name, t.dtype });
         for (t.shape, 0..) |d, j| {
             if (j > 0) try hdr.append(a, ',');
@@ -931,6 +942,7 @@ const SyntheticBundleOpts = struct {
     loop_cd_ref: CdRef = .first,
     loop_cd_rms_mode: CdRmsMode = .per_stream,
     wdt: WeightDtype = .bfloat16,
+    metadata_json: ?[]const u8 = null,
     extra_tensor: ?TestTensor = null,
     omit_tensor: ?[]const u8 = null,
     override_tensor: ?TestTensor = null,
@@ -1074,7 +1086,7 @@ fn makeSyntheticBundle(a: std.mem.Allocator, geom: Geometry, opts: SyntheticBund
         shape_idx += 1;
     }
 
-    const st = try buildSafetensors(a, tensors.items);
+    const st = try buildSafetensorsWithMeta(a, tensors.items, opts.metadata_json);
     errdefer a.free(st);
     var sha: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(st, &sha, .{});
@@ -1200,7 +1212,7 @@ test "qwen4 loop manifest: valid v4 and sushi_compat bundles parse and map visit
     defer l_f16.deinit();
     try testing.expectEqual(WeightDtype.float16, l_f16.meta.dtype);
 
-    const b_t1 = try makeSyntheticBundle(a, geom, .{ .num_passes = 1, .delta_rms_match = false, .emit_tanh = false });
+    const b_t1 = try makeSyntheticBundle(a, geom, .{ .num_passes = 1, .delta_rms_match = false, .emit_tanh = false, .metadata_json = "{\"format\":\"pt\"}" });
     defer a.free(b_t1.json);
     defer a.free(b_t1.st);
     var l_t1 = try parseWeightsHost(a, try parseManifest(a, b_t1.json, geom), b_t1.st, geom);
@@ -1256,10 +1268,11 @@ test "qwen4 loop manifest: hostile inputs refuse by name" {
         try testing.expectError(error.LoopManifestTooLarge, loadSidecarHost(io, a, dir_path, geom));
     }
 
-    // 2. Invalid JSON, duplicate JSON keys, missing required fields -> LoopManifestInvalid.
+    // 2. Invalid JSON, duplicate JSON keys (top-level and nested), missing required fields -> LoopManifestInvalid.
     try testing.expectError(error.LoopManifestInvalid, parseManifest(a, "{not json", geom));
     try testing.expectError(error.LoopManifestInvalid, parseManifest(a, "[]", geom));
     try testing.expectError(error.LoopManifestInvalid, parseManifest(a, "{\"format\":\"" ++ format ++ "\",\"format\":\"" ++ format ++ "\"}", geom));
+    try testing.expectError(error.LoopManifestInvalid, parseManifest(a, "{\"format\":\"" ++ format ++ "\",\"nested\":{\"a\":1,\"a\":2}}", geom));
     try testing.expectError(error.LoopManifestInvalid, parseManifest(a, "{}", geom));
 
     // 3. Wrong format -> LoopFormatUnsupported.
@@ -1315,17 +1328,27 @@ test "qwen4 loop manifest: hostile inputs refuse by name" {
             std.crypto.hash.sha2.Sha256.hash(&buf, &mt.sha256, .{});
             try testing.expectError(error.LoopHeaderInvalid, parseWeightsHost(a, mt, &buf, geom));
         }
-        // Duplicate JSON keys in safetensors header
-        {
-            const hdr = "{\"a\":{\"dtype\":\"F32\",\"shape\":[1,1],\"data_offsets\":[0,4]},\"a\":{\"dtype\":\"F32\",\"shape\":[1,1],\"data_offsets\":[0,4]}}";
-            var buf = try a.alloc(u8, 8 + hdr.len + 4);
+        // Duplicate JSON keys (top-level and nested) and non-object __metadata__ in safetensors header -> LoopHeaderInvalid.
+        for ([_][]const u8{
+            "{\"a\":{\"dtype\":\"F32\",\"shape\":[1,1],\"data_offsets\":[0,4]},\"a\":{\"dtype\":\"F32\",\"shape\":[1,1],\"data_offsets\":[0,4]}}",
+            "{\"workspace_entry.norm_s.weight\":{\"dtype\":\"F32\",\"dtype\":\"BF16\",\"shape\":[4,8],\"data_offsets\":[0,128]}}",
+            "{\"__metadata__\":\"bad\",\"workspace_entry.norm_s.weight\":{\"dtype\":\"F32\",\"shape\":[4,8],\"data_offsets\":[0,128]}}",
+            "{\"__metadata__\":123,\"workspace_entry.norm_s.weight\":{\"dtype\":\"F32\",\"shape\":[4,8],\"data_offsets\":[0,128]}}",
+        }) |bad_hdr| {
+            var buf = try a.alloc(u8, 8 + bad_hdr.len + 128);
             defer a.free(buf);
-            std.mem.writeInt(u64, buf[0..8], hdr.len, .little);
-            @memcpy(buf[8 .. 8 + hdr.len], hdr);
-            @memset(buf[8 + hdr.len ..], 0);
+            std.mem.writeInt(u64, buf[0..8], bad_hdr.len, .little);
+            @memcpy(buf[8 .. 8 + bad_hdr.len], bad_hdr);
+            @memset(buf[8 + bad_hdr.len ..], 0);
             var mt = valid_meta;
             std.crypto.hash.sha2.Sha256.hash(buf, &mt.sha256, .{});
             try testing.expectError(error.LoopHeaderInvalid, parseWeightsHost(a, mt, buf, geom));
+        }
+        // tensor_count mismatch on an otherwise valid safetensors bundle -> LoopHeaderInvalid.
+        {
+            var mt_tc = valid_meta;
+            mt_tc.tensor_count += 1;
+            try testing.expectError(error.LoopHeaderInvalid, parseWeightsHost(a, mt_tc, valid.st, geom));
         }
         // Overflowing / reversed / out-of-bounds data_offsets
         for ([_][]const u8{
@@ -1489,26 +1512,30 @@ test "qwen4 loop manifest: hostile inputs refuse by name" {
         defer a.free(b_inf_f32.st);
         try testing.expectError(error.LoopNonFinite, parseWeightsHost(a, try parseManifest(a, b_inf_f32.json, geom), b_inf_f32.st, geom));
 
-        const nan_bf16 = try wordBytes(a, 2 * geom.hc_count * geom.hidden_size * 4, 0x7FC0);
-        defer a.free(nan_bf16);
-        const b_nan_bf16 = try makeSyntheticBundle(a, geom, .{
-            .override_tensor = .{ .name = "workspace_entry.entry_a_t", .dtype = "BF16", .shape = &.{ 2 * geom.hc_count * geom.hidden_size, 4 }, .bytes = nan_bf16 },
-        });
-        defer a.free(b_nan_bf16.json);
-        defer a.free(b_nan_bf16.st);
-        try testing.expectError(error.LoopNonFinite, parseWeightsHost(a, try parseManifest(a, b_nan_bf16.json, geom), b_nan_bf16.st, geom));
+        for ([_]u16{ 0x7FC0, 0x7F80, 0xFF80 }) |bad_bf16| {
+            const bad_bytes = try wordBytes(a, 2 * geom.hc_count * geom.hidden_size * 4, bad_bf16);
+            defer a.free(bad_bytes);
+            const b_bad_bf16 = try makeSyntheticBundle(a, geom, .{
+                .override_tensor = .{ .name = "workspace_entry.entry_a_t", .dtype = "BF16", .shape = &.{ 2 * geom.hc_count * geom.hidden_size, 4 }, .bytes = bad_bytes },
+            });
+            defer a.free(b_bad_bf16.json);
+            defer a.free(b_bad_bf16.st);
+            try testing.expectError(error.LoopNonFinite, parseWeightsHost(a, try parseManifest(a, b_bad_bf16.json, geom), b_bad_bf16.st, geom));
+        }
 
-        const inf_f16 = try wordBytes(a, 2 * geom.hc_count * geom.hidden_size * 4, 0x7C00);
-        defer a.free(inf_f16);
-        const b_inf_f16 = try makeSyntheticBundle(a, geom, .{
-            .wdt = .float16,
-            .delta_rms_match = false,
-            .emit_tanh = false,
-            .override_tensor = .{ .name = "workspace_entry.entry_a_t", .dtype = "F16", .shape = &.{ 2 * geom.hc_count * geom.hidden_size, 4 }, .bytes = inf_f16 },
-        });
-        defer a.free(b_inf_f16.json);
-        defer a.free(b_inf_f16.st);
-        try testing.expectError(error.LoopNonFinite, parseWeightsHost(a, try parseManifest(a, b_inf_f16.json, geom), b_inf_f16.st, geom));
+        for ([_]u16{ 0x7C00, 0xFC00, 0x7E00 }) |bad_f16| {
+            const bad_bytes = try wordBytes(a, 2 * geom.hc_count * geom.hidden_size * 4, bad_f16);
+            defer a.free(bad_bytes);
+            const b_bad_f16 = try makeSyntheticBundle(a, geom, .{
+                .wdt = .float16,
+                .delta_rms_match = false,
+                .emit_tanh = false,
+                .override_tensor = .{ .name = "workspace_entry.entry_a_t", .dtype = "F16", .shape = &.{ 2 * geom.hc_count * geom.hidden_size, 4 }, .bytes = bad_bytes },
+            });
+            defer a.free(b_bad_f16.json);
+            defer a.free(b_bad_f16.st);
+            try testing.expectError(error.LoopNonFinite, parseWeightsHost(a, try parseManifest(a, b_bad_f16.json, geom), b_bad_f16.st, geom));
+        }
     }
 }
 
@@ -1547,4 +1574,21 @@ test "qwen4 loop manifest: real Looped-Qwen4-35B-A3B bundles validate when prese
             try testing.expectEqualSlices(f32, ms.one_plus_dkappa[ps], mm.one_plus_dkappa[ps]);
         }
     }
+}
+
+test "qwen4 loop manifest: parseWeightsHost handles OOM cleanly across all allocations" {
+    const a = testing.allocator;
+    const geom = testGeom();
+    const b = try makeSyntheticBundle(a, geom, .{ .delta_rms_match = true, .sushi_compat = false, .emit_raw = true, .emit_tanh = true });
+    defer a.free(b.json);
+    defer a.free(b.st);
+    const mt = try parseManifest(a, b.json, geom);
+
+    try testing.checkAllAllocationFailures(a, struct {
+        fn run(alloc: std.mem.Allocator, m: Meta, payload: []const u8, g: Geometry) !void {
+            var loaded = try parseWeightsHost(alloc, m, payload, g);
+            defer loaded.deinit();
+            try testing.expect(loaded.residentBytes() > 0);
+        }
+    }.run, .{ mt, b.st, geom });
 }
