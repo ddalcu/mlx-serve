@@ -25,6 +25,77 @@ const uint lo = shard * chunk;
 const uint hi = min(uint(V), lo + chunk);
 const device T* src = LOGITS + size_t(row) * size_t(STRIDE);
 
+if constexpr (GREEDY != 0) {
+    float mx = -INFINITY;
+    int best_id = int(V);
+    uint adm = 0u;
+    auto proc_g = [&](uint col, float raw) {
+        if constexpr (MASK != 0) {
+            if (SUPPRESS[col]) return;
+        }
+        if (isnan(raw) || raw == -INFINITY) return;
+        ++adm;
+        if (raw > mx || (raw == mx && int(col) < best_id)) {
+            mx = raw;
+            best_id = int(col);
+        }
+    };
+    if constexpr ((STRIDE % 4) == 0) {
+        const uint vec_hi = (hi > lo) ? (lo + ((hi - lo) & ~3u)) : lo;
+        for (uint col = lo + tid * 4u; col < vec_hi; col += 1024u) {
+            const vec<T, 4> q4 = *(const device vec<T, 4>*)(src + col);
+            proc_g(col + 0u, float(q4.x));
+            proc_g(col + 1u, float(q4.y));
+            proc_g(col + 2u, float(q4.z));
+            proc_g(col + 3u, float(q4.w));
+        }
+        if (vec_hi + tid < hi) {
+            proc_g(vec_hi + tid, float(src[vec_hi + tid]));
+        }
+    } else {
+        for (uint col = lo + tid; col < hi; col += 256u) {
+            proc_g(col, float(src[col]));
+        }
+    }
+    float smx = mx;
+    int sbi = best_id;
+    for (uint off = 16u; off > 0u; off >>= 1) {
+        const float om = simd_shuffle_xor(smx, off);
+        const int oi = simd_shuffle_xor(sbi, off);
+        if (om > smx || (om == smx && oi < sbi)) { smx = om; sbi = oi; }
+    }
+    const uint sadm = simd_sum(adm);
+    threadgroup float tg_mx[8];
+    threadgroup int tg_id[8];
+    threadgroup uint tg_adm[8];
+    if (lane == 0u) {
+        tg_mx[sg] = smx;
+        tg_id[sg] = sbi;
+        tg_adm[sg] = sadm;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float gmx = tg_mx[0];
+        int gid = tg_id[0];
+        uint gadm = tg_adm[0];
+        for (uint s = 1u; s < 8u; ++s) {
+            gadm += tg_adm[s];
+            if (tg_mx[s] > gmx || (tg_mx[s] == gmx && tg_id[s] < gid)) {
+                gmx = tg_mx[s];
+                gid = tg_id[s];
+            }
+        }
+        if constexpr (SCAP != 0) {
+            if (isfinite(gmx)) gmx = sc_cap * metal::precise::tanh(gmx * sc_inv);
+        }
+        const size_t out = (size_t(row) * uint(SHARDS) + shard) * 5u;
+        PMASS[out + 0u] = gmx;
+        PMASS[out + 1u] = 0.0f;
+        PMASS[out + 2u] = float(gadm);
+        PMASS[out + 3u] = as_type<float>(gid);
+        PMASS[out + 4u] = -INFINITY;
+    }
+} else {
 float mx = -INFINITY;
 int best_id = int(V);
 float sum = 0.0f;
@@ -154,18 +225,6 @@ if (tid == 0u) {
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-if constexpr (GREEDY != 0) {
-    if (tid == 0u) {
-        const size_t out = (size_t(row) * uint(SHARDS) + shard) * 5u;
-        PMASS[out + 0u] = sh_gmx;
-        PMASS[out + 1u] = 0.0f;
-        PMASS[out + 2u] = float(sh_gadm);
-        PMASS[out + 3u] = as_type<float>(sh_gid);
-        PMASS[out + 4u] = -INFINITY;
-    }
-    return;
-}
-
 // Exact tight threshold search over the 256*4=1024 register candidates (ZERO overflow possible).
 // Guarantees count(v > eff_floor) <= TOPK_CAP while preserving eff_floor >= sh_floor.
 threadgroup uint tg_cnt_sg[8];
@@ -275,4 +334,5 @@ if (tid == 0u) {
     PMASS[out + 2u] = float(sh_gadm);
     PMASS[out + 3u] = as_type<float>(sh_gid);
     PMASS[out + 4u] = final_floor;
+}
 }
