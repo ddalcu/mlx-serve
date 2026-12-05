@@ -1104,6 +1104,17 @@ pub const CacheHooks = extern struct {
     resume_prompt: ?*const fn (m: *anyopaque, slot: u32, prompt: Span(u32), media_rows: Array) callconv(.c) u64 = null,
     /// Bytes that module-owned state holds now (the cache budget's resident figures).
     state_bytes: ?*const fn (m: *anyopaque) callconv(.c) u64 = null,
+    /// Prompt length in tokens from which `--kv-attn-mode auto` engages packed KV reads on this machine (`-1` = the
+    /// host's default crossover). Called once at load on the inference thread. Null = host default. Read through
+    /// `kvAttnAutoCrossover`.
+    kv_attn_auto_crossover: ?*const fn (p: *const Parsed) callconv(.c) i32 = null,
+
+    pub fn kvAttnAutoCrossover(c: *const CacheHooks, p: *const Parsed) ?usize {
+        if (c.size < @offsetOf(CacheHooks, "kv_attn_auto_crossover") + @sizeOf(@FieldType(CacheHooks, "kv_attn_auto_crossover"))) return null;
+        const f = c.kv_attn_auto_crossover orelse return null;
+        const v = f(p);
+        return if (v < 0) null else @intCast(v);
+    }
 };
 
 /// An MTP head's calls. `forward` takes the head's token rows (`ids` or `tokens`), the trunk's hidden rows in
@@ -1556,4 +1567,25 @@ test "abi plugin: prefill, decode and verify are always declared; batched rows f
     try testing.expect(declaresMode(.{}, .verify) and !declaresMode(.{}, .batched_rows));
     try testing.expect(declaresMode(.{ .batches_decode = true }, .batched_rows));
     try testing.expect(declaresMode(.{ .embed = true }, .prefill) and !declaresMode(.{ .embed = true }, .decode));
+}
+
+test "abi plugin: CacheHooks.kvAttnAutoCrossover honours size gate, null, negative default, and non-negative value" {
+    const H = struct {
+        fn zero(_: *const Parsed) callconv(.c) i32 {
+            return 0;
+        }
+        fn fallback(_: *const Parsed) callconv(.c) i32 {
+            return -1;
+        }
+    };
+    const p: Parsed = .{};
+    var c: CacheHooks = .{ .kv_attn_auto_crossover = &H.zero };
+    try testing.expectEqual(@as(?usize, 0), c.kvAttnAutoCrossover(&p));
+    c.kv_attn_auto_crossover = &H.fallback;
+    try testing.expectEqual(@as(?usize, null), c.kvAttnAutoCrossover(&p));
+    c.kv_attn_auto_crossover = null;
+    try testing.expectEqual(@as(?usize, null), c.kvAttnAutoCrossover(&p));
+    c.kv_attn_auto_crossover = &H.zero;
+    c.size = @offsetOf(CacheHooks, "kv_attn_auto_crossover");
+    try testing.expectEqual(@as(?usize, null), c.kvAttnAutoCrossover(&p));
 }

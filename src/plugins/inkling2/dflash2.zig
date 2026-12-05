@@ -940,7 +940,7 @@ pub fn attnParts(g: *Graph, q: Array, kb: Array, vb: Array, rings: []const Array
 }
 
 /// The block rows past which a draft reads the trunk's dense head (`Drafter.headFor`).
-pub const dense_head_rows = 64;
+pub const dense_head_rows = 16;
 
 // ── tests ──
 

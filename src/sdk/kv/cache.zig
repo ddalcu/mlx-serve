@@ -1287,3 +1287,100 @@ fn sliceRowsOwned(x: mlx.mlx_array, from: usize, to: usize, s: mlx.mlx_stream) !
     try mlx.check(mlx.mlx_slice(&sliced, x, &start, 4, &stop, 4, &strides, 4, s));
     return materializedOwnedCopy(s, sliced);
 }
+
+// ── tests ──
+
+// Bar: `KVCache.appendSpans` matches per-lane `update` / `updateSliding` bit-for-bit across affine 8-bit, 4-bit, dense, and sliding rings.
+test "KVCache.appendSpans matches per-lane update bit-for-bit across affine 4/8-bit, dense and sliding rings" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const ops = @import("../../mlx/ops.zig");
+    const testing = std.testing;
+    const s = mlx.gpuStream();
+    var g = ops.Graph.init(testing.allocator, s);
+    defer g.deinit();
+
+    const makeBf16 = struct {
+        fn run(gr: *ops.Graph, shape: []const c_int, seed: u64) !ops.Array {
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            const buf = try testing.allocator.alloc(f32, n);
+            defer testing.allocator.free(buf);
+            var prng = std.Random.DefaultPrng.init(seed);
+            const rng = prng.random();
+            for (buf) |*x| x.* = (rng.float(f32) * 2.0 - 1.0) * 0.5;
+            return gr.astype(try gr.fromSlice(f32, buf, shape), .bfloat16);
+        }
+    }.run;
+
+    const kv_heads: c_int = 8;
+    const hd: c_int = 128;
+    const schemes = [_]KVQuantConfig{ KVQuantConfig.affine(8), KVQuantConfig.affine(4), KVQuantConfig.dense };
+    const starts = [_]u32{ 0, 5, 8, 12 };
+    const lens = [_]u32{ 3, 2, 4, 1 };
+    const total_t: c_int = 16;
+
+    for (schemes, 0..) |scheme, si| {
+        for ([_]bool{ false, true }) |sliding| {
+            const win: u32 = if (sliding) 16 else 0;
+            const ring: u32 = if (sliding) 32 else 0;
+            var got_c: [4]KVCache = undefined;
+            var ref_c: [4]KVCache = undefined;
+            var got_ptrs: [4]*KVCache = undefined;
+            var built: usize = 0;
+            defer for (0..built) |i| {
+                got_c[i].deinit();
+                ref_c[i].deinit();
+            };
+            for (0..4) |i| {
+                got_c[i] = try KVCache.initWithConfig(testing.allocator, 1, scheme);
+                ref_c[i] = try KVCache.initWithConfig(testing.allocator, 1, scheme);
+                got_ptrs[i] = &got_c[i];
+                built = i + 1;
+                const init_len: c_int = @intCast(20 + i * 7);
+                const k0 = try makeBf16(&g, &.{ 1, kv_heads, init_len, hd }, 0x9900 + si * 50 + i * 2);
+                const v0 = try makeBf16(&g, &.{ 1, kv_heads, init_len, hd }, 0x9901 + si * 50 + i * 2);
+                var dv1 = if (sliding) try got_c[i].updateSliding(0, k0, v0, s, 0, win, ring) else try got_c[i].update(0, k0, v0, s, 0);
+                dv1.deinit();
+                var dv2 = if (sliding) try ref_c[i].updateSliding(0, k0, v0, s, 0, win, ring) else try ref_c[i].update(0, k0, v0, s, 0);
+                dv2.deinit();
+            }
+
+            const k_all = try makeBf16(&g, &.{ 1, kv_heads, total_t, hd }, 0xaa00 + si);
+            const v_all = try makeBf16(&g, &.{ 1, kv_heads, total_t, hd }, 0xaa01 + si);
+
+            try KVCache.appendSpans(k_all, v_all, &got_ptrs, &starts, &lens, 0, win, ring, s);
+            for (0..4) |i| {
+                const a: c_int = @intCast(starts[i]);
+                const b: c_int = @intCast(starts[i] + lens[i]);
+                const ks = try g.sliceAxis(k_all, 2, a, b);
+                const vs = try g.sliceAxis(v_all, 2, a, b);
+                var dv = if (sliding) try ref_c[i].updateSliding(0, ks, vs, s, 0, win, ring) else try ref_c[i].update(0, ks, vs, s, 0);
+                dv.deinit();
+            }
+
+            for (0..4) |i| {
+                try testing.expectEqual(ref_c[i].entries[0].offset, got_c[i].entries[0].offset);
+                try testing.expectEqual(ref_c[i].entries[0].base, got_c[i].entries[0].base);
+                var gdv = try got_c[i].denseView(0, s);
+                defer gdv.deinit();
+                var rdv = try ref_c[i].denseView(0, s);
+                defer rdv.deinit();
+                const gk = try g.astype(gdv.k, .float32);
+                const rk = try g.astype(rdv.k, .float32);
+                const gv = try g.astype(gdv.v, .float32);
+                const rv = try g.astype(rdv.v, .float32);
+                try ops.evalMany(&.{ gk, rk, gv, rv });
+                const n_el = mlx.mlx_array_size(rk);
+                try testing.expectEqual(n_el, mlx.mlx_array_size(gk));
+                const gkd = mlx.mlx_array_data_float32(gk).?;
+                const rkd = mlx.mlx_array_data_float32(rk).?;
+                const gvd = mlx.mlx_array_data_float32(gv).?;
+                const rvd = mlx.mlx_array_data_float32(rv).?;
+                for (0..n_el) |j| {
+                    try testing.expectEqual(rkd[j], gkd[j]);
+                    try testing.expectEqual(rvd[j], gvd[j]);
+                }
+            }
+        }
+    }
+}

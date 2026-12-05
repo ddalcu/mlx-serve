@@ -1180,6 +1180,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
             return error.ContextUnservable;
         }
     }
+    config.kv_attn_auto_crossover = b.table.cache.kvAttnAutoCrossover(&b.parsed);
     var xfm = try moduleShell(a, config.*, s);
     errdefer xfm.deinit();
     xfm.cache.deinit();
