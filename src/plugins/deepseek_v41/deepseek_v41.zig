@@ -80,6 +80,8 @@ const acore = @import("prompt/attn_core.zig");
 const fa = @import("prompt/flash_attn.zig");
 /// Directional ablation (ablation.zig): every write to the residual stream loses the direction of the pass's state.
 const abl = @import("ablation.zig");
+/// A state's ablation as it crosses to the other tensor ranks (`ClusterHooksState.tp_arm`, `tpWorkerArm`).
+pub const AblationWire = abl.Wire;
 const Shard = @import("../../sdk/weights/shard.zig").Shard;
 const array_util = @import("../../mlx/array.zig");
 
@@ -590,6 +592,10 @@ pub const Dsv41Model = struct {
     ablation: ?abl.Ablation = null,
     /// Calibration: the stream entering each layer of every prompt pass (`abl.StreamTap`), the plugin's; null = none.
     stream_tap: ?*abl.StreamTap = null,
+    /// Tensor rank 0: the ablation key each state gen's workers were last armed with (`tpArm`); absent = none.
+    tp_sent: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    /// Tensor worker: the ablation rank 0 armed each state gen with (`tpWorkerArm`); absent = none.
+    tp_arms: std.AutoHashMapUnmanaged(u64, abl.Ablation) = .empty,
 
     fn dropAhead(self: *Dsv41Model) void {
         if (self.ahead) |a| a.finish();
@@ -600,6 +606,10 @@ pub const Dsv41Model = struct {
         // scratch_x1.zig: the prompt's regions let go with the model.
         sx1.releaseAll();
         if (self.dec_state) |*st| st.deinit();
+        self.tp_sent.deinit(self.gpa);
+        var arms = self.tp_arms.valueIterator();
+        while (arms.next()) |ab| ab.deinit();
+        self.tp_arms.deinit(self.gpa);
         self.dropAhead();
         self.gpa.free(self.prompt);
         for (self.engrams) |*e| e.table.close();
@@ -1850,6 +1860,8 @@ const ClusterHooksState = struct {
     tp_batch: ?*const fn (gens: []const u64, p0s: []const usize, chunks: []const []const u32, verify: bool) anyerror!void = null,
     /// Tensor parallel, rank 0: the state `gen` is gone.
     tp_free: ?*const fn (gen: u64) void = null,
+    /// Tensor parallel, rank 0: the state `gen` now runs under `wire`'s ablation (null: none), before its next step.
+    tp_arm: ?*const fn (gen: u64, wire: ?*const abl.Wire) anyerror!void = null,
     /// Tensor parallel, rank 0: a snapshot read from disk, as the cache tensors of `tpLoadPlan` in order.
     tp_load: ?*const fn (id: u64, ids: []const u32, tensors: []const A) anyerror!void = null,
     /// Tensor parallel, rank 0: a snapshot moved, appeared or went (`SnapOp`).
@@ -5290,7 +5302,7 @@ fn blockTail(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p
     };
     var ao: [1]A = undefined;
     if (oa) |v| ao[0] = try ly.wo_b.apply(sc, v) else try runRegion(sc, m, li, .attn_out, &.{try attnDecode(sc, m, ly, q, ls.win, comp_rows, topk, p0, scale, inv)}, &ao);
-    if (m.tp != null) return try tpFfn(sc, m, li, x, try tpSum(sc, m, ao[0]), &sa, pre);
+    if (m.tp != null) return try tpFfn(sc, m, li, x, try abl.ablate(sc, m, try tpSum(sc, m, ao[0])), &sa, pre);
     return try ffnStretch(sc, m, li, x, try abl.ablate(sc, m, ao[0]), &sa, pre);
 }
 
@@ -5431,7 +5443,7 @@ fn tpFfn(sc: *Scope, m: *Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, p
     try runRegion(sc, m, li, .ffn_pre, &.{ x, ao, sa.pre, sa.post, sa.comb }, &p);
     pre.* = p[1];
     const part = try moeFused(sc, m, ly, p[4], p[5], p[6]) orelse try moePartial(sc, m, ly, p[4], p[5], p[6]);
-    return hcExpand(sc, p[0], try tpSum(sc, m, part), &.{ .pre = p[1], .post = p[2], .comb = p[3] });
+    return hcExpand(sc, p[0], try abl.ablate(sc, m, try tpSum(sc, m, part)), &.{ .pre = p[1], .post = p[2], .comb = p[3] });
 }
 
 /// A block's FFN stretch at decode width from the attention's output `ao` and mix `sa`: the new stream, `pre` set to the
@@ -5665,11 +5677,13 @@ fn extendIds(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: Ids, want:
 /// Whether a tensor rank's decode step keeps its token on the GPU: a worker's always does (rank 0 handed it over as
 /// one); rank 0's when the other ranks last stepped this live state to where it stands and the step needs nothing a
 /// header carries (a snapshot, a verify, every row's logits).
-fn tpPipeStep(m: *const Dsv41Model, st: *const State, want: Want) !bool {
+fn tpPipeStep(m: *Dsv41Model, st: *const State, want: Want) !bool {
     if (m.tp.?.rank != 0) return true;
     const pipe = clusterHooks().tp_pipe orelse return false;
     if (want != .last or st.verify != null or m.dec_state == null or st != &m.dec_state.?) return false;
     if (st.snap_at) |at| if (at == st.n + 1) return false;
+    // An arm is a message of its own: the step then goes with its id.
+    try tpArm(m, st, m.state_gen);
     return pipe(m.state_gen, st.n);
 }
 
@@ -5693,6 +5707,7 @@ fn tpToken(m: *const Dsv41Model, gpa: std.mem.Allocator, t: A) !A {
 pub fn tpWorkerPipe(m: *Dsv41Model, gpa: std.mem.Allocator) !void {
     const st = if (m.dec_state) |*s| s else return error.DistPeerDiverged;
     if (st.verify != null) return error.DistPeerDiverged;
+    tpWorkerWear(m, st, m.state_gen);
     const zero: i32 = 0;
     const t = mlx.mlx_array_new_data(&zero, &[_]c_int{1}, 1, .int32);
     defer _ = mlx.mlx_array_free(t);
@@ -5767,6 +5782,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         if (m.dec_state == null or st != &m.dec_state.?) return error.Dsv41TpStateNotLive;
         // An image's rows exist on this rank only: they ride with the step.
         if (img_rows.ctx != null) try evalAll(&.{img_rows});
+        try tpArm(m, st, m.state_gen);
         try step(ids.host, p0, if (st.snap_at) |at| at == p0 + L else false, want == .all, if (st.verify) |v| v.n0 == p0 else false, m.state_gen, if (img_rows.ctx != null) img_rows else null);
     };
 
@@ -6085,8 +6101,48 @@ fn followVerifyOf(m: *Dsv41Model, st: *State, p0: usize) !void {
 }
 
 /// Rank 0 tells the other ranks a state is gone (`ClusterHooksState.tp_free`).
-pub fn tpFree(m: *const Dsv41Model, gen: u64) void {
-    if (m.tp) |t| if (t.rank == 0) if (clusterHooks().tp_free) |free| free(gen);
+pub fn tpFree(m: *Dsv41Model, gen: u64) void {
+    if (m.tp) |t| if (t.rank == 0) {
+        _ = m.tp_sent.remove(gen);
+        if (clusterHooks().tp_free) |free| free(gen);
+    };
+}
+
+/// Rank 0, before a step on the state `gen`: the other ranks run it under `st`'s ablation too (each rank keeps its own
+/// residual stream), sent when it differs from the one they were armed with.
+fn tpArm(m: *Dsv41Model, st: *const State, gen: u64) !void {
+    if (m.tp.?.rank != 0) return;
+    const held = m.tp_sent.get(gen);
+    if (st.ablation) |ab| {
+        if (held) |k| if (k != 0 and k == ab.key) return;
+    } else if (held == null) return;
+    const arm = clusterHooks().tp_arm orelse return error.DsvTpNotJoined;
+    const ab = st.ablation orelse {
+        try arm(gen, null);
+        _ = m.tp_sent.remove(gen);
+        return;
+    };
+    const w = try abl.toWire(ab, m.s);
+    defer _ = mlx.mlx_array_free(w.r);
+    // The link sends on the CPU stream: a payload is evaluated before it goes, as every tensor rank 0 sends is.
+    try evalAll(&.{w.r});
+    try arm(gen, &w);
+    try m.tp_sent.put(m.gpa, gen, ab.key);
+}
+
+/// Tensor worker: rank 0 armed the state `gen` with `wire`'s ablation (null: none), worn from its next step on.
+pub fn tpWorkerArm(m: *Dsv41Model, gen: u64, wire: ?*const abl.Wire) !void {
+    if (m.tp_arms.fetchRemove(gen)) |kv| kv.value.deinit();
+    const w = wire orelse return;
+    const ab = try abl.fromWire(w.*, m.cfg.hidden_size, m.s);
+    errdefer ab.deinit();
+    try m.tp_arms.put(m.gpa, gen, ab);
+}
+
+/// Tensor worker: the state `gen` (`st`) runs under the ablation rank 0 armed it with, whatever a restore left on it.
+fn tpWorkerWear(m: *const Dsv41Model, st: *State, gen: u64) void {
+    abl.stateDisarm(st);
+    st.ablation = abl.retain(m.tp_arms.get(gen));
 }
 
 /// What a snapshot read from disk sends the other ranks: its layers' caches and Engram history. The ranks build them
@@ -6226,6 +6282,7 @@ pub fn tpActivate(m: *Dsv41Model, parked: *Parked, gen: u64) !void {
 
 /// Tensor-parallel rank past 0: rank 0 dropped the state `gen`.
 pub fn tpWorkerFree(m: *Dsv41Model, parked: *Parked, gen: u64) void {
+    if (m.tp_arms.fetchRemove(gen)) |kv| kv.value.deinit();
     if (m.dec_state != null and m.state_gen == gen) {
         m.dec_state.?.deinit();
         m.dec_state = null;
@@ -6243,6 +6300,7 @@ pub fn tpWorkerBatch(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, ge
         const st = if (m.dec_state != null and m.state_gen == g) &m.dec_state.? else parked.getPtr(g) orelse return error.DistPeerDiverged;
         try followVerifyOf(m, st, p0);
         if (st.n != p0) return error.DistPeerDiverged;
+        tpWorkerWear(m, st, g);
         o.* = st;
     }
     _ = mlx.mlx_array_free(try extendBatched(m, gpa, states[0..gens.len], gens, chunks, verify));
@@ -6261,6 +6319,7 @@ pub fn tpWorkerStep(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, gen
         m.dec_state = try initState(m, gpa);
     } else if (p0 != m.dec_state.?.n and !try restoreAt(m, p0)) return error.DistPeerDiverged;
     const st = &m.dec_state.?;
+    tpWorkerWear(m, st, gen);
     if (verify) try armVerify(st, m.n_layers);
     const out = try extendIds(m, gpa, st, .{ .host = ids }, want, if (images) |r| .{ .rows = r, .offset = 0 } else null);
     _ = mlx.mlx_array_free(out);
@@ -7628,6 +7687,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
         var p0s: [region_rows]usize = undefined;
         for (states, p0s[0..N]) |st, *p| p.* = st.n;
         const batch = clusterHooks().tp_batch orelse return error.DsvTpNotJoined;
+        for (states, gens) |st, g| try tpArm(m, st, g);
         try batch(gens, p0s[0..N], chunks, verify);
     };
     const targets: usize = if (m.n_mtp > 0) c.dsv4_n_dspark_target_layers else 0;
@@ -7768,7 +7828,7 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
     try runRegion(&sc, m, li, .attn_out, &.{try sc.concat(heads, 0)}, &ao);
     var o: [2]A = undefined; // the new stream, the FFN's mix
     if (m.tp != null) {
-        o[0] = try tpFfn(&sc, m, li, x, try tpSum(&sc, m, ao[0]), &.{ .pre = a[0], .post = a[1], .comb = a[2] }, &o[1]);
+        o[0] = try tpFfn(&sc, m, li, x, try abl.ablate(&sc, m, try tpSum(&sc, m, ao[0])), &.{ .pre = a[0], .post = a[1], .comb = a[2] }, &o[1]);
     } else o[0] = try ffnStretch(&sc, m, li, x, try abl.ablate(&sc, m, ao[0]), &.{ .pre = a[0], .post = a[1], .comb = a[2] }, &o[1]);
     for (0..N) |k| {
         const lo, const hi = sp.bounds(k);
@@ -7819,7 +7879,7 @@ fn batchedFused(sc: *Scope, m: *Dsv41Model, states: []const *State, sp: *const S
     var ao: [1]A = undefined;
     try runRegion(sc, m, li, .attn_out, &.{try sc.concat(heads[0..states.len], 0)}, &ao);
     var pre = none;
-    const y = try tpFfn(sc, m, li, x, try tpSum(sc, m, ao[0]), &w.sa, &pre);
+    const y = try tpFfn(sc, m, li, x, try abl.ablate(sc, m, try tpSum(sc, m, ao[0])), &w.sa, &pre);
     for (0..states.len) |k| {
         const lo, const hi = sp.bounds(k);
         hold(&sp.xs[k], try sc.slice(y, 0, lo, hi));
@@ -8069,9 +8129,10 @@ fn draftBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *St
 }
 
 /// Rank 0 of a sharded draft: the states it drafts and their first tokens to every other rank, before its first sum.
-fn tpDraft(m: *const Dsv41Model, states: []const *State, gens: []const u64, t1s: []const u32) !void {
+fn tpDraft(m: *Dsv41Model, states: []const *State, gens: []const u64, t1s: []const u32) !void {
     if (m.tp.?.rank != 0) return;
     const send = clusterHooks().tp_draft orelse return error.DsvTpNotJoined;
+    for (states, gens) |st, g| try tpArm(m, st, g);
     var p0s: [region_rows]usize = undefined;
     for (states, p0s[0..states.len]) |st, *p| p.* = st.n;
     try send(gens, p0s[0..states.len], t1s);
@@ -8086,8 +8147,13 @@ pub fn tpWorkerDraft(m: *Dsv41Model, gpa: std.mem.Allocator, parked: *Parked, ge
         const st = try tpStateOf(m, parked, g);
         try followVerifyOf(m, st, p0);
         if (st.n != p0) return error.DistPeerDiverged;
+        tpWorkerWear(m, st, g);
         o.* = st;
     }
+    // Rank 0 hands over one draft per ablation (`draftBatchedUnder`): its states agree.
+    const ablation_was = m.ablation;
+    m.ablation = states[0].ablation;
+    defer m.ablation = ablation_was;
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
     const g = try batchGraph(&sc, m, gpa, states[0..gens.len], t1s, false);
@@ -11878,6 +11944,75 @@ test "dsv41 pair cuts: valid only where no layer past the cut reads what a layer
     for (0..9) |x| try testing.expectEqual(x == 0 or x == 1 or x == 2 or x == 5 or x == 8, pairCutOk(&c, x));
     // The worker's share of 40% of memory is 3.2 layers: the run within it, holding no Engram layer.
     try testing.expectEqual([2]usize{ 5, 8 }, pairRange(&c, 60, 40).?);
+}
+
+test "dsv41 tensor parallel: rank 0 arms a state's workers once per ablation and disarms a plain one; a worker wears it" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var host: Dsv41Model = undefined;
+    host.tp = .{ .rank = 0, .size = 2 };
+    host.tp_sent = .empty;
+    host.gpa = gpa;
+    host.s = mlx.gpuStream();
+    defer host.tp_sent.deinit(gpa);
+    var worker: Dsv41Model = undefined;
+    worker.tp = .{ .rank = 1, .size = 2 };
+    worker.tp_arms = .empty;
+    worker.cfg.hidden_size = 4;
+    worker.gpa = gpa;
+    worker.s = mlx.gpuStream();
+    defer {
+        var it = worker.tp_arms.valueIterator();
+        while (it.next()) |ab| ab.deinit();
+        worker.tp_arms.deinit(gpa);
+    }
+    const Link = struct {
+        var w: *Dsv41Model = undefined;
+        var sent: u32 = 0;
+        fn arm(gen: u64, x: ?*const abl.Wire) anyerror!void {
+            sent += 1;
+            try tpWorkerArm(w, gen, x);
+        }
+    };
+    Link.w = &worker;
+    Link.sent = 0;
+    clusterHooks().tp_arm = &Link.arm;
+    defer clusterHooks().tp_arm = null;
+    var sc = Scope.init(gpa, host.s);
+    defer sc.deinit();
+    const keep = struct {
+        fn f32s(scope: *Scope, data: []const f32, shape: []const c_int) !A {
+            return scope.keep(mlx.mlx_array_new_data(data.ptr, shape.ptr, @intCast(shape.len), .float32));
+        }
+    }.f32s;
+    var st: State = undefined;
+    st.ablation = .{ .r = try keep(&sc, &.{ 1, 0, 0, 0 }, &.{4}), .col = try keep(&sc, &.{ 1, 0, 0, 0 }, &.{ 4, 1 }), .s = try sc.keep(mlx.mlx_array_new_float(0.5)), .key = 0x5eed };
+    try tpArm(&host, &st, 7);
+    try tpArm(&host, &st, 7);
+    try testing.expectEqual(@as(u32, 1), Link.sent);
+    var wst: State = undefined;
+    wst.ablation = null;
+    tpWorkerWear(&worker, &wst, 7);
+    defer abl.stateDisarm(&wst);
+    const y = try keep(&sc, &.{ 1, 2, 3, 4 }, &.{ 1, 4 });
+    const got = try hostF32(try abl.ablateWith(&sc, wst.ablation orelse return error.TestExpectedAblation, y));
+    defer gpa.free(got);
+    try testing.expectEqualSlices(f32, &.{ 0.5, 2, 3, 4 }, got);
+    // A plain step disarms once; a freed gen is armed afresh.
+    st.ablation = null;
+    try tpArm(&host, &st, 7);
+    try tpArm(&host, &st, 7);
+    try testing.expectEqual(@as(u32, 2), Link.sent);
+    try testing.expect(worker.tp_arms.get(7) == null);
+    st.ablation = .{ .r = try keep(&sc, &.{ 0, 1, 0, 0 }, &.{4}), .col = try keep(&sc, &.{ 0, 1, 0, 0 }, &.{ 4, 1 }), .s = try sc.keep(mlx.mlx_array_new_float(1)), .key = 0xab1e };
+    try tpArm(&host, &st, 7);
+    tpFree(&host, 7);
+    try tpArm(&host, &st, 7);
+    try testing.expectEqual(@as(u32, 4), Link.sent);
+    tpWorkerWear(&worker, &wst, 7);
+    const one = try hostF32(try abl.ablateWith(&sc, wst.ablation.?, y));
+    defer gpa.free(one);
+    try testing.expectEqualSlices(f32, &.{ 1, 0, 3, 4 }, one);
 }
 
 test "dsv41 pair: a host and a worker split at a valid cut give the unsplit model's logits, resume included (DSV41_TINY)" {
