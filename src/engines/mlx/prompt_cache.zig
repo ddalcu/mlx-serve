@@ -43,7 +43,7 @@ pub const PrefillCache = struct {
 /// Reset all caches for a new request (KV cache + SSM state for MoE).
 pub fn resetCache(self: *Transformer) !void {
     const prev_config = self.cache.config;
-    try self.cache.reinit(self.config.num_hidden_layers, prev_config);
+    try self.cache.reinit(self.config.cacheLayerCount(), prev_config);
     if (self.ssm_entries) |entries| {
         for (entries) |*e| {
             ssmFreeSpecCapture(e);
@@ -81,7 +81,7 @@ pub fn tryRestoreCache(self: *Transformer, new_ids: []const u32) !usize {
 
     // Full prefix match with tokens remaining — restore cached state.
     const prev_config = self.cache.config;
-    try self.cache.reinit(self.config.num_hidden_layers, prev_config);
+    try self.cache.reinit(self.config.cacheLayerCount(), prev_config);
     self.cache.step = pc.kv_step;
     for (pc.kv_entries, 0..) |src, i| {
         if (src.initialized) {

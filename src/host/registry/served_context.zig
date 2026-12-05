@@ -354,6 +354,8 @@ test "keyOf: every launch flag and every per-model setting field moves the key" 
         .engine = .mlx,
         .chat_template_kwargs = "{}",
         .drafter = "off",
+        .loop = "auto",
+        .loop_depth = 2,
         .loopcd = "{}",
         .config_overrides = "{}",
     };

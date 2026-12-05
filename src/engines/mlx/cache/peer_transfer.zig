@@ -53,6 +53,7 @@ pub fn modelLayoutKey(cfg: *const ModelConfig, xfm: *const Transformer) u64 {
     }
     std.hash.autoHash(&h, .{
         cfg.num_hidden_layers,
+        cfg.cacheLayerCount(),
         cfg.hidden_size,
         cfg.num_attention_heads,
         cfg.num_key_value_heads,
@@ -553,7 +554,7 @@ fn importKv(
     }
     const t_admit = io_util.nowUsMonotonic(sch.io);
 
-    var dec = peer_kv.decode(hc.allocator, env, cfg.num_hidden_layers, cfg.needsSsmEntries()) catch |err| {
+    var dec = peer_kv.decode(hc.allocator, env, cfg.cacheLayerCount(), cfg.needsSsmEntries()) catch |err| {
         const r: requests.CacheImportRefusal = switch (err) {
             error.BadEnvelope => .bad_envelope,
             error.MlxError => importArraysRefusal(),

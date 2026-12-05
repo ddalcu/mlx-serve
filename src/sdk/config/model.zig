@@ -529,6 +529,10 @@ pub const ModelConfig = struct {
     drafter_ctx_bytes_per_token: u64 = 0,
     /// `drafter` setting: null or "auto" = the in-dir probe, "off", or a path. Owned.
     drafter_override: ?[]const u8 = null,
+    /// Looped-depth adapter overrides (`model-settings.json`, transferred by `applyModelSettings`). Owned.
+    loop_override: ?[]const u8 = null,
+    loop_depth_override: ?u32 = null,
+    loopcd_override: ?[]const u8 = null,
     /// The pack's `config_overrides` document that was deep-merged into the bytes this config was parsed
     /// from. The SSD KV root hashes THIS, so a stored cache is never filed under a rope the load did not use. Owned.
     config_overrides_applied: ?[]const u8 = null,
@@ -963,6 +967,12 @@ pub const ModelConfig = struct {
     /// instead of a per-token cache — billing them as attention layers made
     /// the memory model charge a uniform arch's footprint for a model
     /// carrying a fraction of it (bailing_hybrid: 6 of 24).
+    /// Per-layer / per-visit cache slot count: virtual visits when a plugin binds them, else `num_hidden_layers`.
+    pub fn cacheLayerCount(self: *const ModelConfig) u32 {
+        if (self.plugin) |b| if (b.parsed.shell.num_hidden_layers > 0) return b.parsed.shell.num_hidden_layers;
+        return self.num_hidden_layers;
+    }
+
     pub fn attnCacheLayerCount(self: *const ModelConfig) u32 {
         // A `layer_block_types` hybrid (LFM2 via `layer_types`, Nemotron-H via
         // `hybrid_override_pattern`) never sets `full_attention_interval`, so
@@ -1168,6 +1178,10 @@ pub const ModelConfig = struct {
     /// full-attn layer, context-independent, billed once per slot.
     pub fn qsaRingBytes(self: *const ModelConfig) u64 {
         if (self.indexer_budget == 0 or self.indexer_head_dim == 0) return 0;
+        if (self.plugin) |b| if (self.cacheLayerCount() > self.num_hidden_layers) {
+            const fixed = b.billTerms().fixed_slot_bytes;
+            if (fixed > 0) return fixed;
+        };
         const n = @as(u64, self.attnCacheLayerCount());
         const hd = @as(u64, self.indexer_head_dim);
         const rows = @as(u64, @intCast(@import("../../engines/mlx/transformer.zig").QSA_RING_ROWS));
@@ -1188,6 +1202,7 @@ pub const ModelConfig = struct {
     /// Bytes one SSM checkpoint holds: recurrent state + conv window of every linear layer.
     /// The QSA key history is not here (it lands on the newest checkpoint only).
     pub fn ssmCheckpointBytes(self: *const ModelConfig) u64 {
+        if (self.plugin) |b| if (b.parsed.cache.ssm_state.checkpoint_bytes > 0) return b.parsed.cache.ssm_state.checkpoint_bytes;
         if (self.linear_num_value_heads == 0) return 0;
         const linear_layers: u64 = @as(u64, self.num_hidden_layers) -| self.attnCacheLayerCount();
         if (linear_layers == 0) return 0;
@@ -1714,6 +1729,11 @@ pub const ModelConfig = struct {
         self.pack_dir = null;
         if (self.drafter_override) |p| allocator.free(p);
         self.drafter_override = null;
+        if (self.loop_override) |p| allocator.free(p);
+        self.loop_override = null;
+        self.loop_depth_override = null;
+        if (self.loopcd_override) |p| allocator.free(p);
+        self.loopcd_override = null;
         if (self.config_overrides_applied) |p| allocator.free(p);
         self.config_overrides_applied = null;
         if (self.plugin) |b| b.destroy(allocator);

@@ -17,6 +17,7 @@ const FsPackDir = @import("../../../host/registry/pack_dir.zig").FsPackDir;
 const intree = @import("intree.zig");
 const outside = @import("../../../host/plugins/loader.zig");
 const model_settings = @import("../../../host/registry/model_settings.zig");
+const loop_launch = @import("../../../sdk/weights/loop_launch.zig");
 
 const ModelConfig = model.ModelConfig;
 
@@ -135,11 +136,11 @@ pub fn bindTableWith(io: std.Io, a: std.mem.Allocator, dir: []const u8, table: *
     defer a.free(cfg);
     var pack = model_settings.settingsForPack(a, io, dir);
     defer pack.deinit(a);
-    const settings = try parseSettingsOf(a, pack);
-    defer a.free(settings);
+    const settings = try parseSettingsFor(a, pack, dir, &pd);
+    defer a.free(settings.json);
     const b = try a.create(Binding);
     b.* = .{ .table = table };
-    if (!table.parse(&pd, .of(cfg), .of(settings), null, false, &b.parsed).isOk()) {
+    if (!table.parse(&pd, .of(cfg), .of(settings.json), null, false, &b.parsed).isOk()) {
         a.destroy(b);
         return null;
     }
@@ -147,19 +148,68 @@ pub fn bindTableWith(io: std.Io, a: std.mem.Allocator, dir: []const u8, table: *
     return b;
 }
 
+fn appendSettingsFields(w: *std.Io.Writer, o: model_settings.Override, emit_comma: *bool) !void {
+    if (o.stream_experts) |st| {
+        if (emit_comma.*) try w.writeByte(',') else emit_comma.* = true;
+        switch (st) {
+            .on => try w.writeAll("\"stream_experts\":true"),
+            .rows => |n| try w.print("\"stream_experts\":{d}", .{n}),
+        }
+    }
+    if (o.loopcd) |l| {
+        if (emit_comma.*) try w.writeByte(',') else emit_comma.* = true;
+        try w.print("\"loopcd\":{s}", .{l});
+    }
+    if (o.loop) |l| {
+        if (emit_comma.*) try w.writeByte(',') else emit_comma.* = true;
+        try w.print("\"loop\":{f}", .{std.json.fmt(l, .{})});
+    }
+    if (o.loop_depth) |d| {
+        if (emit_comma.*) try w.writeByte(',') else emit_comma.* = true;
+        try w.print("\"loop_depth\":{d}", .{d});
+    }
+}
+
 /// The `settings_json` a plugin's parse reads, from the pack's model settings it was looked up under:
-/// `stream_experts` (the caps of a pack that can stream) and a looped model's `loopcd`. Caller frees.
+/// `stream_experts`, `loop`, `loop_depth`, and `loopcd`. Caller frees.
 fn parseSettingsOf(a: std.mem.Allocator, o: model_settings.Override) ![]const u8 {
     var w: std.Io.Writer.Allocating = .init(a);
     defer w.deinit();
-    if (o.stream_experts) |st| switch (st) {
-        .on => try w.writer.writeAll(",\"stream_experts\":true"),
-        .rows => |n| try w.writer.print(",\"stream_experts\":{d}", .{n}),
-    };
-    if (o.loopcd) |l| try w.writer.print(",\"loopcd\":{s}", .{l});
-    const body = w.written();
-    if (body.len == 0) return a.dupe(u8, "");
-    return std.fmt.allocPrint(a, "{{{s}}}", .{body[1..]});
+    var emit_comma = false;
+    try appendSettingsFields(&w.writer, o, &emit_comma);
+    if (!emit_comma) return a.dupe(u8, "");
+    return std.fmt.allocPrint(a, "{{{s}}}", .{w.written()});
+}
+
+/// Extends `parseSettingsOf` with `"model_dir"` and CLI `"cli_loop"` when loop configuration or
+/// an auto-detected `<model>/loop/loop_adapter_mlx.json` sidecar may apply. Caller frees `json`.
+fn parseSettingsFor(
+    a: std.mem.Allocator,
+    o: model_settings.Override,
+    model_dir: []const u8,
+    dir: *const abi.PackDir,
+) !struct { json: []const u8, has_user_settings: bool } {
+    var loop_buf: [4096]u8 = undefined;
+    const cli = if (model_dir.len > 0) loop_launch.launchFor(&loop_buf, model_dir) else null;
+    const has_dir_loop = dir.has("loop/loop_adapter_mlx.json");
+    const need_loop = (o.loop != null or o.loop_depth != null or o.loopcd != null or cli != null or has_dir_loop) and model_dir.len > 0;
+
+    var w: std.Io.Writer.Allocating = .init(a);
+    defer w.deinit();
+    var emit_comma = false;
+    try appendSettingsFields(&w.writer, o, &emit_comma);
+    const has_user = emit_comma or cli != null;
+
+    if (need_loop) {
+        if (emit_comma) try w.writer.writeByte(',') else emit_comma = true;
+        try w.writer.print("\"model_dir\":{f}", .{std.json.fmt(model_dir, .{})});
+        if (cli) |c| {
+            try w.writer.writeAll(",\"cli_loop\":");
+            try std.json.Stringify.value(c, .{ .emit_null_optional_fields = false }, &w.writer);
+        }
+    }
+    if (!emit_comma) return .{ .json = try a.dupe(u8, ""), .has_user_settings = false };
+    return .{ .json = try std.fmt.allocPrint(a, "{{{s}}}", .{w.written()}), .has_user_settings = has_user };
 }
 
 /// The overrides a pack's config.json is served under, deep-merged in order: the pack's per-model
@@ -200,12 +250,12 @@ pub fn resolve(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, raw_json
     const dir = fs.packDir();
     const table = claimant(model_type, config_json, &dir) orelse
         return .{ .declined = if (served.serves(model_type)) "no single claimant" else "type not served" };
-    const settings = try parseSettingsOf(arena.allocator(), pack);
+    const settings = try parseSettingsFor(arena.allocator(), pack, model_dir, &dir);
     const b = try a.create(Binding);
     b.* = .{ .table = table, .outside = outside.ownerOf(table) != null };
-    const v = table.parse(&dir, abi.Str.of(config_json), .of(settings), null, false, &b.parsed);
+    const v = table.parse(&dir, abi.Str.of(config_json), .of(settings.json), null, false, &b.parsed);
     if (!v.isOk()) {
-        if (settings.len > 0) log.err("[plugin] {s}: refused under its model settings {s}\n", .{ model_type, settings });
+        if (settings.has_user_settings) log.err("[plugin] {s}: refused under its model settings {s}\n", .{ model_type, settings.json });
         a.destroy(b);
         return .{ .declined = v.why.slice() };
     }
@@ -239,8 +289,9 @@ pub fn stubOf(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, raw_json:
     defer fs.close();
     const dir = fs.packDir();
     const table = claimant(model_type, config_json, &dir) orelse return null;
+    const settings = parseSettingsFor(arena.allocator(), pack, model_dir, &dir) catch return null;
     var p: abi.Parsed = .{};
-    if (!table.parse(&dir, abi.Str.of(config_json), .{}, null, true, &p).isOk()) return null;
+    if (!table.parse(&dir, abi.Str.of(config_json), .of(settings.json), null, true, &p).isOk()) return null;
     defer table.free_parsed(&p);
     return .{ .shell = p.shell, .caps = p.caps, .speaks = p.speech.codebooks != 0 };
 }
@@ -380,10 +431,10 @@ pub fn reparseWithSpan(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, 
     var pack = model_settings.settingsForPack(a, io, model_dir);
     defer pack.deinit(a);
     const config_json = try mergeOverrides(arena.allocator(), quoted, pack.config_overrides, model.getConfigOverrides());
-    const settings = try parseSettingsOf(arena.allocator(), pack);
+    const settings = try parseSettingsFor(arena.allocator(), pack, model_dir, &dir);
     const abi_span: abi.LayerSpan = .{ .first = span.start, .count = span.len() };
     var next: abi.Parsed = .{};
-    const v = b.table.parse(&dir, abi.Str.of(config_json), .of(settings), &abi_span, false, &next);
+    const v = b.table.parse(&dir, abi.Str.of(config_json), .of(settings.json), &abi_span, false, &next);
     if (!v.isOk()) {
         log.err("[plugin] {s}: span {d}..{d} refused: {s}\n", .{ b.table.name.slice(), span.start, span.end, v.why.slice() });
         return error.DistLayerSpanMismatch;
@@ -441,10 +492,10 @@ pub fn spannedResidentBytes(
     var pack = model_settings.settingsForPack(a, io, model_dir);
     defer pack.deinit(a);
     const config_json = try mergeOverrides(arena.allocator(), quoted, pack.config_overrides, model.getConfigOverrides());
-    const parse_settings = try parseSettingsOf(arena.allocator(), pack);
+    const parse_settings = try parseSettingsFor(arena.allocator(), pack, model_dir, &dir);
     const abi_span: abi.LayerSpan = .{ .first = span.start, .count = span.len() };
     var spanned: abi.Parsed = .{};
-    const pv = b.table.parse(&dir, abi.Str.of(config_json), .of(parse_settings), &abi_span, true, &spanned);
+    const pv = b.table.parse(&dir, abi.Str.of(config_json), .of(parse_settings.json), &abi_span, true, &spanned);
     if (!pv.isOk()) return error.DistLayerSpanMismatch;
     defer b.table.free_parsed(&spanned);
     var out = shards;
@@ -503,6 +554,43 @@ test "plugin parse settings: the pack's stream_experts and loopcd, as the plugin
         defer a.free(got);
         try testing.expectEqualStrings(k.want, got);
     }
+}
+
+test "plugin parse settings: loop and loop_depth forward alongside loopcd with JSON escaping and CLI overrides" {
+    const a = testing.allocator;
+    const loop_path = "/tmp/my \"quoted\" \\adapter/with/very/long/path/past/128/bytes/0123456789012345678901234567890123456789012345678901234567890123456789";
+    const s = try parseSettingsOf(a, .{
+        .loop = loop_path,
+        .loop_depth = 3,
+        .loopcd = "{\"mode\":\"hidden\",\"omega\":0.25,\"ref\":\"first\"}",
+    });
+    defer a.free(s);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, s, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings(loop_path, parsed.value.object.get("loop").?.string);
+    try testing.expectEqual(@as(i64, 3), parsed.value.object.get("loop_depth").?.integer);
+    try testing.expectEqualStrings("hidden", parsed.value.object.get("loopcd").?.object.get("mode").?.string);
+
+    loop_launch.setLaunch("/models/q4", .{
+        .path = loop_path,
+        .depth = 4,
+        .cd_omega = 0.4,
+        .cd_ref = .prev,
+    });
+    defer loop_launch.setLaunch("", .{});
+
+    const mem: fixture.MemDir = .{ .files = &.{} };
+    const pd = mem.packDir();
+    const sf = try parseSettingsFor(a, .{ .loop = "off" }, "/models/q4", &pd);
+    defer a.free(sf.json);
+    try testing.expect(sf.has_user_settings);
+    const pf = try std.json.parseFromSlice(std.json.Value, a, sf.json, .{});
+    defer pf.deinit();
+    try testing.expectEqualStrings("/models/q4", pf.value.object.get("model_dir").?.string);
+    const cli_obj = pf.value.object.get("cli_loop").?.object;
+    try testing.expectEqualStrings(loop_path, cli_obj.get("path").?.string);
+    try testing.expectEqual(@as(i64, 4), cli_obj.get("depth").?.integer);
+    try testing.expectEqualStrings("prev", cli_obj.get("cd_ref").?.string);
 }
 
 test "plugin claimant: a served type goes to its one claimant; an unserved type or two claimants to legacy" {

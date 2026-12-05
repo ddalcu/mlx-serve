@@ -2,7 +2,8 @@
 //! Handles both `mlx/` (`*_tanh` gates + `delta_rms_match`) and `sushi/` (`sushi_compat` pre-folded) bundles.
 
 const std = @import("std");
-pub const CdRef = @import("../../sdk/weights/loop_launch.zig").CdRef;
+const abi_common = @import("../../abi/common.zig");
+pub const CdRef = @import("../../sdk/weights/loop_spec.zig").CdRef;
 
 pub const format = "mlx_serve_looped_qwen4_exp_v1";
 pub const manifest_filename = "loop_adapter_mlx.json";
@@ -120,6 +121,30 @@ pub const Meta = struct {
         std.debug.assert(pass >= 1 and self.num_passes >= 2);
         return @min(pass, self.num_passes - 1) - 1;
     }
+
+    pub fn digest(self: Meta) u64 {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update(format ++ "\x00");
+        h.update(&self.sha256);
+        h.update(std.mem.asBytes(&self.core_start));
+        h.update(std.mem.asBytes(&self.core_end));
+        h.update(std.mem.asBytes(&self.num_passes));
+        h.update(std.mem.asBytes(&self.coda_lora_layers));
+        h.update(@tagName(self.mixer_source));
+        h.update(@tagName(self.s_hat_mode));
+        h.update(@tagName(self.dtype));
+        const omega: f32 = if (self.loop_cd_omega == 0.0) 0.0 else self.loop_cd_omega;
+        h.update(std.mem.asBytes(&@as(u32, @bitCast(omega))));
+        h.update(@tagName(self.loop_cd_ref));
+        h.update(@tagName(self.loop_cd_rms_mode));
+        const drm: u8 = @intFromBool(self.delta_rms_match);
+        const sc: u8 = @intFromBool(self.delta_rms_match and self.sushi_compat);
+        h.update(&.{ drm, sc });
+        for (self.mixerLayers()) |lid| h.update(std.mem.asBytes(&lid));
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return std.mem.readInt(u64, out[0..8], .little) | 1;
+    }
 };
 
 pub const WorkspaceEntry = struct {
@@ -205,28 +230,21 @@ pub const LoadedHost = struct {
         return total;
     }
 
+    /// Exact GPU byte footprint once uploaded to `LoopRuntime` (every array stored in F32).
+    pub fn gpuResidentBytes(self: *const LoadedHost) u64 {
+        var elems: u64 = self.entry.norm_s.len + self.entry.norm_a.len + self.entry.entry_a_t.len + self.entry.entry_b_t.len;
+        for (self.entry.gs_tanh) |g| elems += g.len;
+        for (self.entry.gm) |g| elems += g.len;
+        for (self.mixers) |*m| {
+            elems += m.norm.len + m.mix_a_t.len + m.mix_b_t.len;
+            for (m.one_plus_dkappa) |g| elems += g.len;
+            for (m.gamma) |g| elems += g.len;
+        }
+        return elems * @sizeOf(f32);
+    }
+
     pub fn digest(self: *const LoadedHost) u64 {
-        var h = std.crypto.hash.sha2.Sha256.init(.{});
-        h.update(format ++ "\x00");
-        h.update(&self.meta.sha256);
-        h.update(std.mem.asBytes(&self.meta.core_start));
-        h.update(std.mem.asBytes(&self.meta.core_end));
-        h.update(std.mem.asBytes(&self.meta.num_passes));
-        h.update(std.mem.asBytes(&self.meta.coda_lora_layers));
-        h.update(@tagName(self.meta.mixer_source));
-        h.update(@tagName(self.meta.s_hat_mode));
-        h.update(@tagName(self.meta.dtype));
-        const omega: f32 = if (self.meta.loop_cd_omega == 0.0) 0.0 else self.meta.loop_cd_omega;
-        h.update(std.mem.asBytes(&@as(u32, @bitCast(omega))));
-        h.update(@tagName(self.meta.loop_cd_ref));
-        h.update(@tagName(self.meta.loop_cd_rms_mode));
-        const drm: u8 = @intFromBool(self.meta.delta_rms_match);
-        const sc: u8 = @intFromBool(self.meta.delta_rms_match and self.meta.sushi_compat);
-        h.update(&.{ drm, sc });
-        for (self.meta.mixerLayers()) |lid| h.update(std.mem.asBytes(&lid));
-        var out: [32]u8 = undefined;
-        h.final(&out);
-        return std.mem.readInt(u64, out[0..8], .little) | 1;
+        return self.meta.digest();
     }
 
     pub fn digestAt(self: *const LoadedHost, depth: u32) u64 {
@@ -618,6 +636,14 @@ pub fn parseWeightsHost(a: std.mem.Allocator, meta: Meta, payload: []const u8, g
     return out;
 }
 
+pub fn loadManifestHost(io: std.Io, a: std.mem.Allocator, dir_path: []const u8, geom: Geometry) !Meta {
+    var d = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
+    defer d.close(io);
+    const raw_json = try readBoundedFile(io, a, d, manifest_filename, max_manifest_bytes, error.LoopManifestTooLarge, error.LoopManifestInvalid);
+    defer a.free(raw_json);
+    return try parseManifest(a, raw_json, geom);
+}
+
 pub fn loadSidecarHost(io: std.Io, a: std.mem.Allocator, dir_path: []const u8, geom: Geometry) !LoadedHost {
     var d = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
     defer d.close(io);
@@ -630,6 +656,44 @@ pub fn loadSidecarHost(io: std.Io, a: std.mem.Allocator, dir_path: []const u8, g
     defer a.free(payload);
 
     return try parseWeightsHost(a, meta, payload, geom);
+}
+
+pub fn loadManifestFromPackDir(a: std.mem.Allocator, dir: *const abi_common.PackDir, geom: Geometry) Error!Meta {
+    const raw_json = try readPackFile(a, dir, "loop/" ++ manifest_filename, max_manifest_bytes, error.LoopManifestTooLarge, error.LoopManifestInvalid);
+    defer a.free(raw_json);
+    return try parseManifest(a, raw_json, geom);
+}
+
+pub fn loadSidecarFromPackDir(a: std.mem.Allocator, dir: *const abi_common.PackDir, geom: Geometry) Error!LoadedHost {
+    const meta = try loadManifestFromPackDir(a, dir, geom);
+    const payload = try readPackFile(a, dir, "loop/" ++ weights_filename, max_weights_bytes, error.LoopWeightsTooLarge, error.LoopHeaderInvalid);
+    defer a.free(payload);
+    return try parseWeightsHost(a, meta, payload, geom);
+}
+
+fn readPackFile(
+    a: std.mem.Allocator,
+    dir: *const abi_common.PackDir,
+    rel: []const u8,
+    max_bytes: usize,
+    too_large_err: Error,
+    not_file_err: Error,
+) Error![]u8 {
+    if (!dir.has(rel)) return not_file_err;
+    const sz_u64 = dir.fileBytes(rel);
+    if (sz_u64 == 0) return not_file_err;
+    if (sz_u64 > max_bytes) return too_large_err;
+    const size: usize = @intCast(sz_u64);
+    const buf = try a.alloc(u8, size);
+    errdefer a.free(buf);
+    var why: abi_common.Verdict = .{};
+    const got = dir.readFile(rel, buf, &why) orelse return if (why.code == .too_large) too_large_err else not_file_err;
+    if (got.len != size) {
+        const dup = try a.dupe(u8, got);
+        a.free(buf);
+        return dup;
+    }
+    return buf;
 }
 
 fn readBoundedFile(

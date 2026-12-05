@@ -263,8 +263,8 @@ pub const Slot = struct {
         // Per-slot KVCache, honoring the process-level kv-quant setting. For
         // embedded slots the engine owns its own cache — we initialize a
         // zero-layer shell so `Slot.deinit` is symmetric with the MLX path.
-        const slot_kv_layers: u32 = if (is_embedded) 0 else config.num_hidden_layers;
-        var cache = try KVCache.initWithConfig(allocator, slot_kv_layers, kv_quant_config);
+        const cache_layers: u32 = if (is_embedded) 0 else config.cacheLayerCount();
+        var cache = try KVCache.initWithConfig(allocator, cache_layers, kv_quant_config);
         errdefer cache.deinit();
 
         // Per-slot SSM cache. Mirror the same predicate `Transformer.init`
@@ -279,7 +279,7 @@ pub const Slot = struct {
         // cold-prefill every request.
         var ssm_entries: ?[]SSMCacheEntry = null;
         if (!is_embedded and config.needsSsmEntries()) {
-            const entries = try allocator.alloc(SSMCacheEntry, config.num_hidden_layers);
+            const entries = try allocator.alloc(SSMCacheEntry, cache_layers);
             for (entries) |*e| {
                 e.* = .{
                     .conv_state = mlx.mlx_array_new(),
@@ -770,4 +770,41 @@ test "a slot reads and writes its model's prefix cache, or the one its request b
     const none = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
     defer none.deinit();
     try testing.expect(none.prefix_cache == null);
+}
+
+test "Slot.init sizes KVCache and SSMCacheEntry from bound parsed.shell.num_hidden_layers while ModelConfig.num_hidden_layers stays physical" {
+    const testing = std.testing;
+    const plugin_cfg = @import("plugin/config.zig");
+    const plugin_abi = @import("../../abi/plugin.zig");
+    var lm: model_registry_mod.LoadedModel = undefined;
+    lm.engine = null;
+    lm.transformer = null;
+    lm.prefix_cache = null;
+
+    var table: plugin_abi.ModelTable = undefined;
+    table.passes = null;
+    var binding: plugin_cfg.Binding = .{
+        .table = &table,
+        .parsed = .{
+            .shell = .{ .num_hidden_layers = 72 },
+            .cache = .{ .ssm_state = .{ .entries = 72 } },
+        },
+    };
+    var cfg: ModelConfig = .{
+        .num_hidden_layers = 40,
+        .full_attention_interval = 4,
+        .plugin = &binding,
+    };
+    const params: SubmitParams = .{
+        .model = &lm,
+        .prompt_ids = &.{ 1, 2 },
+        .sampling = .{ .temperature = 0 },
+        .eos_token_ids = &.{},
+        .max_tokens = 1,
+    };
+    const slot = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer slot.deinit();
+    try testing.expectEqual(@as(u32, 40), cfg.num_hidden_layers);
+    try testing.expectEqual(@as(usize, 72), slot.cache.entries.len);
+    try testing.expectEqual(@as(usize, 72), slot.ssm_entries.?.len);
 }

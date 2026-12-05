@@ -60,7 +60,7 @@ fn runOrErr(o: *const host.Offline) !void {
     // through Slot caches via the scheduler; here we swap the
     // Transformer's own legacy cache to match.
     if (kv_quant_config.scheme != .off) {
-        try xfm.cache.reinit(config.num_hidden_layers, kv_quant_config);
+        try xfm.cache.reinit(config.cacheLayerCount(), kv_quant_config);
     }
     if (xfm.qwen4Trunk()) |t| try t.qwen4MtpApplyKvQuant(transformer_mod.Transformer.qwen4MtpHeadKvConfig(kv_quant_config));
 

@@ -43,12 +43,16 @@ pub const Override = struct {
     /// The speculation sidecar: "off", "auto" (the pack's own `drafter/`) or an
     /// absolute path. Owned.
     drafter: ?[]const u8 = null,
+    /// Looped-depth adapter path, "auto", or "off" (JSON `false` -> "off"). Owned.
+    loop: ?[]const u8 = null,
+    /// Looped-depth pass count `T` (1..8).
+    loop_depth: ?u32 = null,
     /// A looped model's LoopCD decoding, as its plugin's parse reads it: the entry's JSON value. Owned.
     loopcd: ?[]const u8 = null,
 
     pub fn isEmpty(o: Override) bool {
         return o.ctx_size == null and o.kv_quant == null and o.mtp == null and o.mtp_acceptance == null and
-            o.mtp_greedy_tail == null and o.int8_prefill == null and o.lm_head_mxfp8 == null and o.ane == null and o.stream_experts == null and o.engine == null and o.chat_template_kwargs == null and o.config_overrides == null and o.drafter == null and o.loopcd == null;
+            o.mtp_greedy_tail == null and o.int8_prefill == null and o.lm_head_mxfp8 == null and o.ane == null and o.stream_experts == null and o.engine == null and o.chat_template_kwargs == null and o.config_overrides == null and o.drafter == null and o.loop == null and o.loop_depth == null and o.loopcd == null;
     }
 
     /// Whether the model runs on the Neural Engine: the engine setting's choice, else the `ane` switch.
@@ -73,10 +77,13 @@ pub const Override = struct {
         if (o.chat_template_kwargs) |k| alloc.free(k);
         if (o.config_overrides) |c| alloc.free(c);
         if (o.drafter) |d| alloc.free(d);
+        if (o.loop) |l| alloc.free(l);
         if (o.loopcd) |l| alloc.free(l);
         o.chat_template_kwargs = null;
         o.config_overrides = null;
         o.drafter = null;
+        o.loop = null;
+        o.loop_depth = null;
         o.loopcd = null;
     }
 };
@@ -253,7 +260,24 @@ fn fromValue(alloc: std.mem.Allocator, v: std.json.Value) Override {
     if (obj.get("config_overrides")) |c| if (c == .object and c.object.count() > 0) {
         o.config_overrides = std.json.Stringify.valueAlloc(alloc, c, .{}) catch null;
     };
-    if (obj.get("loopcd")) |l| o.loopcd = std.json.Stringify.valueAlloc(alloc, l, .{}) catch null;
+    if (obj.get("loop")) |l| switch (l) {
+        .string => |s| if (s.len > 0) {
+            o.loop = alloc.dupe(u8, s) catch null;
+        },
+        .bool => |b| if (!b) {
+            o.loop = alloc.dupe(u8, "off") catch null;
+        },
+        else => {},
+    };
+    if (obj.get("loop_depth")) |d| switch (d) {
+        .integer => |iv| if (iv >= 1 and iv <= 8) {
+            o.loop_depth = @intCast(iv);
+        },
+        else => {},
+    };
+    if (obj.get("loopcd")) |l| if (l != .null) {
+        o.loopcd = std.json.Stringify.valueAlloc(alloc, l, .{}) catch null;
+    };
     return o;
 }
 
@@ -446,7 +470,7 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         };
     };
     var rows_buf: [16]u8 = undefined;
-    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} accept={s} greedy_tail={s} int8={s} lm_head_mxfp8={s} ane={s} stream_experts={s} engine={s} drafter={s} kwargs={s} cfg={s} loopcd={s}\n", .{
+    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} accept={s} greedy_tail={s} int8={s} lm_head_mxfp8={s} ane={s} stream_experts={s} engine={s} drafter={s} kwargs={s} cfg={s} loop={s} loop_depth={d} loopcd={s}\n", .{
         model_path,
         o.ctx_size orelse 0,
         if (o.kv_quant) |k| k.wireName() else "default",
@@ -464,6 +488,8 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         o.drafter orelse "auto",
         o.chat_template_kwargs orelse "none",
         o.config_overrides orelse "none",
+        o.loop orelse "auto",
+        o.loop_depth orelse 0,
         o.loopcd orelse "off",
     });
     return o;
@@ -782,6 +808,43 @@ test "model_settings: loopcd is kept as its JSON for the plugin's parse" {
     defer b.deinit(t);
     try std.testing.expectEqualStrings("{\"mode\":\"logits\",\"omega\":0.4}", b.loopcd.?);
     try std.testing.expect(!b.isEmpty());
+}
+
+test "model_settings: loop and loop_depth parse alongside loopcd and ignore invalid values" {
+    const t = std.testing.allocator;
+    var s = try parse(t,
+        \\{"/m/a": {"loop": "/tmp/a\"b/loop", "loop_depth": 3, "loopcd": {"mode": "hidden", "omega": 0.15, "ref": "first"}},
+        \\ "/m/b": {"loop": "rel_loop", "loop_depth": 1},
+        \\ "/m/c": {"loop": false},
+        \\ "/m/d": {"loop": "", "loop_depth": 9, "loopcd": null},
+        \\ "/m/e": {"loop": true, "loop_depth": 0}}
+    );
+    defer s.deinit();
+
+    var a = s.lookup(t, "/m/a");
+    defer a.deinit(t);
+    try std.testing.expectEqualStrings("/tmp/a\"b/loop", a.loop.?);
+    try std.testing.expectEqual(@as(?u32, 3), a.loop_depth);
+    try std.testing.expect(a.loopcd != null);
+    try std.testing.expect(!a.isEmpty());
+
+    var b = s.lookup(t, "/m/b");
+    defer b.deinit(t);
+    try std.testing.expectEqualStrings("rel_loop", b.loop.?);
+    try std.testing.expectEqual(@as(?u32, 1), b.loop_depth);
+
+    var c = s.lookup(t, "/m/c");
+    defer c.deinit(t);
+    try std.testing.expectEqualStrings("off", c.loop.?);
+    try std.testing.expect(!c.isEmpty());
+
+    var d = s.lookup(t, "/m/d");
+    defer d.deinit(t);
+    try std.testing.expect(d.isEmpty());
+
+    var e = s.lookup(t, "/m/e");
+    defer e.deinit(t);
+    try std.testing.expect(e.isEmpty());
 }
 
 test "model_settings: bad values ignored, bad JSON = empty" {

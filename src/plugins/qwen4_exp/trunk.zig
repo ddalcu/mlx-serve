@@ -25,6 +25,7 @@ const DtypeCastCache = @import("../../mlx/dtype.zig").DtypeCastCache;
 const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
 const Outside = @import("outside.zig").Outside;
 const outside_quant = @import("../../sdk/quant/outside.zig");
+const loop_ops = @import("loop_ops.zig");
 
 pub const Trunk = struct {
     /// Borrowed: its owner (the plugin's model, or the engine's legacy shell) frees it after the trunk.
@@ -113,6 +114,8 @@ pub const Trunk = struct {
     mtp_oqe_affine_trunk: bool = false,
     /// The outside quant plugin claiming the pack: the linears and routed banks it runs (null: none claims it).
     outside: ?*Outside = null,
+    /// Looped-depth adapter runtime (`effective_depth >= 2`); null when inactive or T == 1.
+    loop: ?loop_ops.LoopRuntime = null,
 
     pub var qwen4_trace: ?*mtp.Qwen4Trace = null;
     pub var qsa_engaged_logged: bool = false;
@@ -372,6 +375,10 @@ pub const Trunk = struct {
         self.s = mlx.gpuStream();
     }
 
+    pub fn loopResidentBytes(self: *const Trunk) u64 {
+        return if (self.loop) |*lp| lp.residentBytes() else 0;
+    }
+
     /// The compiled routing, GDN gate and hyper-connection closures the forward reads.
     pub fn prepare(self: *Trunk) void {
         if (mlx.noGpuBackend()) return;
@@ -423,5 +430,9 @@ pub const Trunk = struct {
         self.allocator.free(self.moe_owned_bf16);
         if (self.outside) |o| o.destroy();
         self.outside = null;
+        if (self.loop) |*lp| {
+            lp.deinit();
+            self.loop = null;
+        }
     }
 };

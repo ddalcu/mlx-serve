@@ -154,14 +154,15 @@ fn residentModelDiskBytesCore(
         if (config.plugin) |b| if (b.table.weights.resident_bytes != null and dist.pluginHasDist(config)) {
             if (pipeline_span) |span| {
                 const raw_shards = try baseShardBytes(allocator, io, model_dir, config);
-                var settings: [128]u8 = undefined;
+                const settings = try plugin_driver.loadSettingsAlloc(allocator, config);
+                defer allocator.free(settings);
                 if (try @import("../plugin/config.zig").spannedResidentBytes(
                     io,
                     allocator,
                     model_dir,
                     b,
                     span,
-                    plugin_driver.loadSettings(&settings, config),
+                    settings,
                     raw_shards,
                 )) |rank0_bytes| {
                     const bank_extra: u64 = if (config.modelopt and span.total > 0)
@@ -194,9 +195,10 @@ fn shardResidentBytes(allocator: std.mem.Allocator, io: std.Io, model_dir: []con
     const shards = try baseShardBytes(allocator, io, model_dir, config);
     const b = config.plugin orelse return shards;
     const f = b.table.weights.resident_bytes orelse return shards;
-    var settings: [128]u8 = undefined;
+    const settings = try plugin_driver.loadSettingsAlloc(allocator, config);
+    defer allocator.free(settings);
     var out = shards;
-    const v = f(&b.parsed, .of(model_dir), .of(plugin_driver.loadSettings(&settings, config)), shards, &out);
+    const v = f(&b.parsed, .of(model_dir), .of(settings), shards, &out);
     if (!v.isOk()) {
         log.err("[preflight] {s}: {s}\n", .{ b.table.name.slice(), v.why.slice() });
         return error.ResidentBytesRefused;

@@ -108,12 +108,17 @@ const gpa = std.heap.c_allocator;
 /// geometry (QSA reads a sparse subset of it past the indexer budget).
 pub fn layout(p: *const abi.Parsed, span: ?*const abi.LayerSpan, out: [*]abi.LayerCache, cap: u32) callconv(.c) u32 {
     const c = config.of(p);
+    if (c.isLoopActive() and span != null) return 0;
     const first: u32 = if (span) |s| s.first else 0;
-    const n = @min(if (span) |s| s.count else c.num_hidden_layers, cap);
-    for (out[0..n], first..) |*l, li| l.* = if (c.isFullLayer(@intCast(li)))
-        .{ .kind = .full, .kv_heads = c.num_key_value_heads, .k_dim = c.head_dim, .v_dim = c.head_dim }
-    else
-        .{ .kind = .linear };
+    const total = c.visitCount();
+    const n = @min(if (span) |s| s.count else total, cap);
+    for (out[0..n], first..) |*l, vi| {
+        const phys = if (c.isLoopActive()) c.visitAt(@intCast(vi)).layer else @as(u32, @intCast(vi));
+        l.* = if (c.isFullLayer(phys))
+            .{ .kind = .full, .kv_heads = c.num_key_value_heads, .k_dim = c.head_dim, .v_dim = c.head_dim }
+        else
+            .{ .kind = .linear };
+    }
     return n;
 }
 
@@ -156,6 +161,8 @@ const Rec = struct {
 
 pub const Model = struct {
     cfg: model.ModelConfig,
+    /// Visit count for per-slot KV/SSM caches (`totalVisits` when looped, else `cfg.num_hidden_layers`).
+    visits: u32 = 0,
     weights: model.Weights,
     trunk: Trunk,
     /// The cache a settle-only context names (it reads no cache).
@@ -177,15 +184,16 @@ pub const Model = struct {
     }
 
     fn ownSlot(m: *Model, id: u32, pos: u64) !*OwnSlot {
+        const cache_layers = if (m.visits > 0) m.visits else m.cfg.num_hidden_layers;
         for (m.own.items) |*o| if (o.id == id) {
             if (pos == 0) {
                 o.deinit(&m.trunk);
-                o.* = try OwnSlot.init(id, m.cfg.num_hidden_layers);
+                o.* = try OwnSlot.init(id, cache_layers);
             } else if (o.pos != pos) return error.PositionDoesNotFollow;
             return o;
         };
         if (pos != 0) return error.PositionDoesNotFollow;
-        try m.own.append(gpa, try OwnSlot.init(id, m.cfg.num_hidden_layers));
+        try m.own.append(gpa, try OwnSlot.init(id, cache_layers));
         return &m.own.items[m.own.items.len - 1];
     }
 };
@@ -216,7 +224,14 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     const io = std.Io.Threaded.global_single_threaded.io();
     const m = try gpa.create(Model);
     errdefer gpa.destroy(m);
-    m.* = .{ .cfg = undefined, .weights = undefined, .trunk = undefined, .scratch = try KVCache.init(gpa, 0), .caps = ctx.parsed.caps };
+    m.* = .{
+        .cfg = undefined,
+        .visits = ctx.parsed.shell.num_hidden_layers,
+        .weights = undefined,
+        .trunk = undefined,
+        .scratch = try KVCache.init(gpa, 0),
+        .caps = ctx.parsed.caps,
+    };
     errdefer m.scratch.deinit();
     m.cfg = try toModelConfig(gpa, config.of(ctx.parsed), ctx.model_dir.slice());
     errdefer m.cfg.deinit(gpa);
@@ -260,9 +275,10 @@ const SlotCaches = struct { kv: *KVCache, ssm: []SSMCacheEntry, packed_reads: bo
 
 fn slotCaches(m: *Model, f: *const abi.Forward, i: usize) !SlotCaches {
     const pos: u64 = if (f.positions.len > i) f.positions.slice()[i] else 0;
+    const cache_layers = if (m.visits > 0) m.visits else m.cfg.num_hidden_layers;
     if (f.cache_ops != null and f.cache_ops.?.sdkSlots() and f.caches.len > i) {
         const s: *engine_cache_ops.Slot = @ptrCast(@alignCast(f.caches.slice()[i].?));
-        if (s.ssm.len != m.cfg.num_hidden_layers) return error.SlotWithoutSsmEntries;
+        if (s.ssm.len != cache_layers) return error.SlotWithoutSsmEntries;
         return .{ .kv = s.kv, .ssm = s.ssm, .packed_reads = s.packed_reads };
     }
     const id: u32 = if (f.slots.len > i) f.slots.slice()[i] else @intCast(i);
@@ -579,16 +595,22 @@ fn meters(mp: *anyopaque, slot: u32, out: *abi.Str) callconv(.c) void {
 }
 
 /// An n-gram table embedded in the shards is read from disk per lookup: never resident.
+/// Active loop adapter weights are uploaded in F32 on the GPU and count toward resident bytes.
 fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, _: abi.Str, shards: u64, out: *u64) callconv(.c) Verdict {
-    out.* = shards;
     const c = config.of(p);
-    if (!c.embedded_ngram) return .ok;
-    var mc = toModelConfig(gpa, c, null) catch |e| return Verdict.named(.failed, @errorName(e));
-    defer mc.deinit(gpa);
-    const spec = model.qwen4EmbeddedSpec(&mc) catch |e| return Verdict.named(.failed, @errorName(e));
-    const info = (@import("qwen4_exp.zig").inspectEmbedded(model_dir.slice(), spec) catch |e| return Verdict.named(.failed, @errorName(e))) orelse return .ok;
-    if (info.payload_bytes > shards) return Verdict.named(.failed, "InvalidEmbeddedNgramTable");
-    out.* = shards - info.payload_bytes;
+    var bytes = shards +| c.loop_resident_bytes;
+    if (c.embedded_ngram) {
+        var mc = toModelConfig(gpa, c, null) catch |e| return Verdict.named(.failed, @errorName(e));
+        defer mc.deinit(gpa);
+        const spec = model.qwen4EmbeddedSpec(&mc) catch |e| return Verdict.named(.failed, @errorName(e));
+        const info = (@import("qwen4_exp.zig").inspectEmbedded(model_dir.slice(), spec) catch |e| return Verdict.named(.failed, @errorName(e))) orelse {
+            out.* = bytes;
+            return .ok;
+        };
+        if (info.payload_bytes > shards) return Verdict.named(.failed, "InvalidEmbeddedNgramTable");
+        bytes = (shards - info.payload_bytes) +| c.loop_resident_bytes;
+    }
+    out.* = bytes;
     return .ok;
 }
 
@@ -655,4 +677,115 @@ test "qwen4_exp batched forward: an M-RoPE slot runs at its cache position, its 
     engineBatch().* = &.{};
     var c: ForwardCtx = .{ .cache = undefined, .moe_seq_offset = undefined, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
     try std.testing.expectEqual(@as(u32, 3800), batchedCachePos(&f, 0, &c));
+}
+
+test "qwen4_exp plugin: looped pack layout maps visits, sizes OwnSlot to visits, and adds loop resident bytes" {
+    const t = std.testing;
+    const a = t.allocator;
+    const fixture_mod = @import("../../sdk/testing/fixture.zig");
+
+    const hc: usize = 4;
+    const dim: usize = 64;
+    const rank: usize = 2;
+    const hc_d = hc * dim;
+    const f32_len = hc_d * 4;
+    const a_len = 2 * hc_d * rank * 2;
+    const b_len = rank * hc_d * 2;
+    const payload_len = (2 + 2 * 3) * f32_len + a_len + b_len;
+    var hdr = std.ArrayList(u8).empty;
+    defer hdr.deinit(a);
+    try hdr.append(a, '{');
+    var off: usize = 0;
+    inline for (.{ "workspace_entry.norm_s.weight", "workspace_entry.norm_a.weight" }) |name| {
+        if (off > 0) try hdr.append(a, ',');
+        try hdr.print(a, "\"{s}\":{{\"dtype\":\"F32\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ name, hc, dim, off, off + f32_len });
+        off += f32_len;
+    }
+    try hdr.print(a, ",\"workspace_entry.entry_a_t\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ 2 * hc_d, rank, off, off + a_len });
+    off += a_len;
+    try hdr.print(a, ",\"workspace_entry.entry_b_t\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ rank, hc_d, off, off + b_len });
+    off += b_len;
+    for ([_]u32{ 1, 2 }) |p| {
+        inline for (.{ "gs_tanh", "gm", "gm_tanh" }) |sfx| {
+            try hdr.print(a, ",\"pass.{d}.workspace_entry.{s}\":{{\"dtype\":\"F32\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ p, sfx, hc, dim, off, off + f32_len });
+            off += f32_len;
+        }
+    }
+    try hdr.append(a, '}');
+    const st = try a.alloc(u8, 8 + hdr.items.len + payload_len);
+    defer a.free(st);
+    @memset(st, 0);
+    std.mem.writeInt(u64, st[0..8], @intCast(hdr.items.len), .little);
+    @memcpy(st[8 .. 8 + hdr.items.len], hdr.items);
+    var sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(st, &sha, .{});
+    const sha_hex = std.fmt.bytesToHex(sha, .lower);
+    const mjson = try std.fmt.allocPrint(a,
+        \\{{"format":"mlx_serve_looped_qwen4_exp_v1","sha256":"{s}","num_passes":3,"core_start":1,"core_end":3,"hc_count":4,"hidden_size":64,"mixer_layers":[],"mixer_source":"core_exit","s_hat_mode":"rms_match","delta_rms_match":true,"coda_lora_layers":0,"loop_cd_omega":0,"loop_cd_ref":"first","loop_cd_rms_mode":"per_stream","dtype":"bfloat16","tensor_count":10}}
+    , .{sha_hex});
+    defer a.free(mjson);
+
+    const mem: fixture_mod.MemDir = .{ .files = &.{
+        .{ .name = "config.json", .bytes = config.tiny_text },
+        .{ .name = "loop/loop_adapter_mlx.json", .bytes = mjson },
+        .{ .name = "loop/loop_adapter_mlx.safetensors", .bytes = st },
+    } };
+    const pd = mem.packDir();
+    var p: abi.Parsed = .{};
+    try t.expect(config.parse(&pd, .of(config.tiny_text), .{}, null, false, &p).isOk());
+    defer config.freeParsed(&p);
+
+    // layout maps 8 visits (0..8 -> linear, full, linear, full, linear, full, linear, full).
+    var lay: [16]abi.LayerCache = undefined;
+    try t.expectEqual(@as(u32, 8), layout(&p, null, &lay, lay.len));
+    const want_full = [_]bool{ false, true, false, true, false, true, false, true };
+    for (want_full, 0..) |is_full, vi| {
+        try t.expectEqual(if (is_full) abi.LayerKind.full else abi.LayerKind.linear, lay[vi].kind);
+    }
+
+    // residentBytes adds sidecar GPU resident bytes.
+    var out: u64 = 0;
+    try t.expect(residentBytes(&p, .{}, .{}, 1000, &out).isOk());
+    try t.expect(out > 1000);
+
+    // OwnSlot and slotCaches size to m.visits (8) while m.cfg.num_hidden_layers remains physical (4).
+    var m: Model = .{
+        .cfg = try toModelConfig(gpa, config.of(&p), null),
+        .visits = p.shell.num_hidden_layers,
+        .weights = model.Weights.init(gpa),
+        .trunk = undefined,
+        .scratch = try KVCache.init(gpa, 0),
+        .caps = p.caps,
+    };
+    m.trunk.ssm_group = .{};
+    defer {
+        for (m.own.items) |*o| o.deinit(&m.trunk);
+        m.own.deinit(gpa);
+        m.scratch.deinit();
+        m.weights.deinit();
+        m.cfg.deinit(gpa);
+    }
+    try t.expectEqual(@as(u32, 4), m.cfg.num_hidden_layers);
+    const dummy_f: abi.Forward = .{ .mode = .prefill, .rows = 1, .tokens = .{} };
+    const sc = try slotCaches(&m, &dummy_f, 0);
+    try t.expectEqual(@as(usize, 8), sc.kv.entries.len);
+    try t.expectEqual(@as(usize, 8), sc.ssm.len);
+
+    // Engine slot with physical-only (4) SSM entries is rejected; visit-sized (8) succeeds.
+    var phys_kv = try KVCache.init(gpa, 4);
+    defer phys_kv.deinit();
+    var phys_ssm: [4]SSMCacheEntry = @splat(.{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false });
+    var es_bad: engine_cache_ops.Slot = .{ .kv = &phys_kv, .ssm = &phys_ssm };
+    var cache_ptrs = [_]?*anyopaque{@ptrCast(&es_bad)};
+    const f_bad: abi.Forward = .{ .mode = .prefill, .rows = 1, .tokens = .{}, .cache_ops = &engine_cache_ops.ops, .caches = .of(&cache_ptrs) };
+    try t.expectError(error.SlotWithoutSsmEntries, slotCaches(&m, &f_bad, 0));
+
+    var visit_kv = try KVCache.init(gpa, 8);
+    defer visit_kv.deinit();
+    var visit_ssm: [8]SSMCacheEntry = @splat(.{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false });
+    var es_ok: engine_cache_ops.Slot = .{ .kv = &visit_kv, .ssm = &visit_ssm };
+    var ok_ptrs = [_]?*anyopaque{@ptrCast(&es_ok)};
+    const f_ok: abi.Forward = .{ .mode = .prefill, .rows = 1, .tokens = .{}, .cache_ops = &engine_cache_ops.ops, .caches = .of(&ok_ptrs) };
+    const got_ok = try slotCaches(&m, &f_ok, 0);
+    try t.expectEqual(@as(usize, 8), got_ok.ssm.len);
 }

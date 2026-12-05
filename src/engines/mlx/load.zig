@@ -249,7 +249,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         if (tail_override != null) "model-settings.json" else "--mtp-greedy-tail",
     });
     if (kv_quant_config.scheme != .off) {
-        try xfm_ptr.cache.reinit(params.config.num_hidden_layers, kv_quant_config);
+        try xfm_ptr.cache.reinit(params.config.cacheLayerCount(), kv_quant_config);
     }
     transformer_mod.cli().mtp_head_kv_quant = params.mtp_head_kv_quant;
     if (xfm_ptr.qwen4Trunk()) |t| try t.qwen4MtpApplyKvQuant(Transformer.qwen4MtpHeadKvConfig(kv_quant_config));

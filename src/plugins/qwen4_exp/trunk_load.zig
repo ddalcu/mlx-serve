@@ -33,6 +33,10 @@ const firstNonTernaryBias = @import("../../sdk/quant/ternary.zig").firstNonTerna
 const plugin_abi = @import("../../abi/plugin.zig");
 const outside_mod = @import("outside.zig");
 const headPrefix = @import("mtp.zig").headPrefix;
+const loop = @import("loop.zig");
+const loop_ops = @import("loop_ops.zig");
+const loop_launch = @import("../../sdk/weights/loop_launch.zig");
+const loop_spec = @import("../../sdk/weights/loop_spec.zig");
 
 /// A config field or bound weight the trunk's forward never reads (its arms are another family's), named; null when
 /// none. The plugin's config and the layer binder produce none of these for a qwen4_exp pack, so a hit is a layout
@@ -280,8 +284,11 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
             if (st.gpu == null or table.embedded == null) table.startWarm();
         }
     }
-    // A pipeline split's head would read the last layer's stream, which lives on the worker.
-    var head = if (config.dist_span != null) null else try loadQwen4Mtp(a, config.*, weights, &name_buf, s);
+    var loop_rt = try loadLoopRuntime(io, a, config, opts.ctx, s);
+    errdefer if (loop_rt) |*lp| lp.deinit();
+    const loop_active = if (loop_rt) |*lp| lp.isActive() else false;
+    // A pipeline split's or active loop's head stays unloaded (MTP is disabled under depth looping).
+    var head = if (config.dist_span != null or loop_active) null else try loadQwen4Mtp(a, config.*, weights, &name_buf, s);
     errdefer if (head) |*h| h.deinit(a);
     if (ext) |o| {
         if (head) |*h| if (h.layer.mlp == .moe) {
@@ -341,7 +348,86 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
         .mtp_uniform_affine_trunk = calibrated and uniform_bits and mtp_nax_profile.mtpNaxUniformAffineTrunkFrom(config, ml.moe_layers),
         .mtp_oqe_affine_trunk = calibrated and config.quant_bits == 4 and mtp_nax_profile.mtpNaxOqeAffineTrunkFrom(config, ml.moe_layers),
         .outside = ext,
+        .loop = loop_rt,
     };
+}
+
+fn loopSettingsJson(aa: std.mem.Allocator, config: *const model.ModelConfig, ctx: ?*const plugin_abi.LoadCtx) ![]const u8 {
+    if (ctx) |c| {
+        const s = c.settings_json.slice();
+        if (s.len > 0) return s;
+    }
+    if (config.loop_override == null and config.loop_depth_override == null and config.loopcd_override == null) return "";
+    const loopcd_val: ?std.json.Value = if (config.loopcd_override) |raw|
+        std.json.parseFromSliceLeaky(std.json.Value, aa, raw, .{}) catch std.json.Value{ .string = raw }
+    else
+        null;
+    const S = struct {
+        loop: ?[]const u8 = null,
+        loop_depth: ?u32 = null,
+        loopcd: ?std.json.Value = null,
+    };
+    return try std.json.Stringify.valueAlloc(aa, S{
+        .loop = config.loop_override,
+        .loop_depth = config.loop_depth_override,
+        .loopcd = loopcd_val,
+    }, .{ .emit_null_optional_fields = false });
+}
+
+fn loadLoopRuntime(
+    io: std.Io,
+    a: std.mem.Allocator,
+    config: *const model.ModelConfig,
+    ctx: ?*const plugin_abi.LoadCtx,
+    s: mlx.mlx_stream,
+) !?loop_ops.LoopRuntime {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const settings_json = try loopSettingsJson(aa, config, ctx);
+    const fwd = try loop_spec.parseForwarded(aa, settings_json);
+    const model_dir = if (ctx) |c| (if (c.model_dir.len > 0) c.model_dir.slice() else fwd.model_dir) else (config.pack_dir orelse fwd.model_dir);
+
+    var loop_buf: [4096]u8 = undefined;
+    const cli = fwd.cli orelse if (model_dir.len > 0) loop_launch.launchFor(&loop_buf, model_dir) else null;
+    const ov = try loop_spec.parseSettingsAndCli(aa, cli, settings_json);
+    if (ov.off) return null;
+
+    var maybe_spec = try loop_launch.resolveLoopSpec(a, cli, settings_json, model_dir);
+    defer if (maybe_spec) |*sp| sp.deinit(a);
+
+    const geom: loop.Geometry = .{ .layers = config.num_hidden_layers, .hc_count = config.hc_count, .hidden_size = config.hidden_size };
+    var host: loop.LoadedHost = undefined;
+    if (maybe_spec) |sp| {
+        host = try loop.loadSidecarHost(io, a, sp.path, geom);
+    } else if (cli == null or cli.?.path.len == 0) {
+        if (ov.settings_path != null) return null;
+        const pdir = if (ctx) |c| c.dir else null;
+        if (pdir) |pd| {
+            if (!pd.has("loop/" ++ loop.manifest_filename)) return null;
+            host = try loop.loadSidecarFromPackDir(a, pd, geom);
+        } else return null;
+    } else return null;
+    defer host.deinit();
+
+    const eff_depth = ov.depth orelse host.meta.num_passes;
+    _ = try loop.totalVisits(host.meta, config.num_hidden_layers, eff_depth);
+    const eff_omega = ov.cd_omega orelse host.meta.loop_cd_omega;
+    if (!std.math.isFinite(eff_omega) or eff_omega < 0.0) return error.InvalidLoopCd;
+    const eff_ref = ov.cd_ref orelse host.meta.loop_cd_ref;
+
+    if (eff_depth <= 1) return null;
+    if (config.dist_span != null or config.dist_shard != null) return error.LoopDistributedUnsupported;
+
+    var rt = try loop_ops.LoopRuntime.loadFromHost(s, &host, eff_depth, eff_omega, eff_ref);
+    errdefer rt.deinit();
+    const sha_prefix = std.fmt.bytesToHex(host.meta.sha256[0..4], .lower);
+    log.info(
+        "[qwen4_exp] loop active: T={d} core={d}..{d} delta_rms_match={s} cd_omega={d:.3} sha256={s}\n",
+        .{ eff_depth, host.meta.core_start, host.meta.core_end, if (host.meta.delta_rms_match) "true" else "false", eff_omega, sha_prefix },
+    );
+    return rt;
 }
 
 /// A pack only an outside quant plugin reads, refused by name when none claims it (its EXL3 weights would bind as
@@ -511,4 +597,135 @@ test "qwen4_exp trunk: an expert_quant pack binds its experts' trellis leaves, w
         bound += 1;
     };
     try testing.expect(bound > 0);
+}
+
+fn writeTestLoopSidecar(
+    io: std.Io,
+    a: std.mem.Allocator,
+    dir: std.Io.Dir,
+    sub_dir: []const u8,
+    corrupt_sha: bool,
+) !void {
+    const hc: usize = 4;
+    const dim: usize = 64;
+    const rank: usize = 2;
+    const hc_d = hc * dim;
+    const f32_len = hc_d * 4;
+    const a_len = 2 * hc_d * rank * 2;
+    const b_len = rank * hc_d * 2;
+    const payload_len = (2 + 2 * 3) * f32_len + a_len + b_len;
+    var hdr = std.ArrayList(u8).empty;
+    defer hdr.deinit(a);
+    try hdr.append(a, '{');
+    var off: usize = 0;
+    inline for (.{ "workspace_entry.norm_s.weight", "workspace_entry.norm_a.weight" }) |name| {
+        if (off > 0) try hdr.append(a, ',');
+        try hdr.print(a, "\"{s}\":{{\"dtype\":\"F32\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ name, hc, dim, off, off + f32_len });
+        off += f32_len;
+    }
+    try hdr.print(a, ",\"workspace_entry.entry_a_t\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ 2 * hc_d, rank, off, off + a_len });
+    off += a_len;
+    try hdr.print(a, ",\"workspace_entry.entry_b_t\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ rank, hc_d, off, off + b_len });
+    off += b_len;
+    for ([_]u32{ 1, 2 }) |p| {
+        inline for (.{ "gs_tanh", "gm", "gm_tanh" }) |sfx| {
+            try hdr.print(a, ",\"pass.{d}.workspace_entry.{s}\":{{\"dtype\":\"F32\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ p, sfx, hc, dim, off, off + f32_len });
+            off += f32_len;
+        }
+    }
+    try hdr.append(a, '}');
+    const st = try a.alloc(u8, 8 + hdr.items.len + payload_len);
+    defer a.free(st);
+    @memset(st, 0);
+    std.mem.writeInt(u64, st[0..8], @intCast(hdr.items.len), .little);
+    @memcpy(st[8 .. 8 + hdr.items.len], hdr.items);
+    var sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(st, &sha, .{});
+    if (corrupt_sha) sha[0] ^= 0xff;
+    const sha_hex = std.fmt.bytesToHex(sha, .lower);
+    const json = try std.fmt.allocPrint(a,
+        \\{{"format":"mlx_serve_looped_qwen4_exp_v1","sha256":"{s}","num_passes":3,"core_start":1,"core_end":3,"hc_count":4,"hidden_size":64,"mixer_layers":[],"mixer_source":"core_exit","s_hat_mode":"rms_match","delta_rms_match":true,"coda_lora_layers":0,"loop_cd_omega":0.15,"loop_cd_ref":"first","loop_cd_rms_mode":"per_stream","dtype":"bfloat16","tensor_count":10}}
+    , .{sha_hex});
+    defer a.free(json);
+    try dir.createDirPath(io, sub_dir);
+    const jpath = try std.fs.path.join(a, &.{ sub_dir, loop.manifest_filename });
+    defer a.free(jpath);
+    const spath = try std.fs.path.join(a, &.{ sub_dir, loop.weights_filename });
+    defer a.free(spath);
+    try dir.writeFile(io, .{ .sub_path = jpath, .data = json });
+    try dir.writeFile(io, .{ .sub_path = spath, .data = st });
+}
+
+test "qwen4_exp trunk_load: active loop uploads runtime and skips MTP; T=1 validates sidecar and keeps MTP" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const testing = std.testing;
+    const a = testing.allocator;
+    const io = testing.io;
+    const fixture_mod = @import("fixture.zig");
+    const qconfig = @import("config.zig");
+    const toModelConfig = @import("model_config.zig").toModelConfig;
+    const FsPackDir = @import("../../host/registry/pack_dir.zig").FsPackDir;
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const pack_files = try fixture_mod.files(arena.allocator(), 7, .bf16);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (pack_files) |f| try tmp.dir.writeFile(io, .{ .sub_path = f.name, .data = f.bytes });
+    try writeTestLoopSidecar(io, a, tmp.dir, "loop", false);
+
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    var fs = try FsPackDir.open(io, dir);
+    defer fs.close();
+    const pd = fs.packDir();
+
+    // 1. Active T=3 loop: loop runtime uploaded, loopResidentBytes() > 0, MTP head skipped.
+    const s_auto = try std.fmt.allocPrint(a, "{{\"model_dir\":\"{s}\"}}", .{dir});
+    defer a.free(s_auto);
+    var p_active: plugin_abi.Parsed = .{};
+    try testing.expect(qconfig.parse(&pd, .of(pack_files[0].bytes), .of(s_auto), null, false, &p_active).isOk());
+    defer qconfig.freeParsed(&p_active);
+    var cfg_active = try toModelConfig(a, qconfig.of(&p_active), dir);
+    defer cfg_active.deinit(a);
+    var w_active = try model.loadModelWeights(io, a, dir, &cfg_active, false);
+    defer w_active.deinit();
+    model.resolveWeightPrefix(&cfg_active, &w_active);
+    const ctx_active: plugin_abi.LoadCtx = .{
+        .model_dir = .of(dir),
+        .dir = &pd,
+        .parsed = &p_active,
+        .settings_json = .of("{}"),
+    };
+    var tr_active = try load(io, a, &cfg_active, &w_active, .{ .ctx = &ctx_active });
+    defer tr_active.deinit();
+    try testing.expect(tr_active.loop != null and tr_active.loop.?.isActive());
+    try testing.expectEqual(@as(u32, 3), tr_active.loop.?.effective_depth);
+    try testing.expect(tr_active.loopResidentBytes() > 0);
+    try testing.expectEqual(qconfig.of(&p_active).loop_resident_bytes, tr_active.loopResidentBytes());
+    try testing.expect(tr_active.qwen4_mtp == null);
+
+    // 2. T=1 with valid sidecar: validates cleanly, leaves loop = null (loopResidentBytes == 0), keeps MTP head loaded.
+    var cfg_t1 = try toModelConfig(a, qconfig.of(&p_active), dir);
+    defer cfg_t1.deinit(a);
+    var w_t1 = try model.loadModelWeights(io, a, dir, &cfg_t1, false);
+    defer w_t1.deinit();
+    model.resolveWeightPrefix(&cfg_t1, &w_t1);
+    const ctx_t1: plugin_abi.LoadCtx = .{
+        .model_dir = .of(dir),
+        .dir = &pd,
+        .parsed = &p_active,
+        .settings_json = .of("{\"loop_depth\":1}"),
+    };
+    var tr_t1 = try load(io, a, &cfg_t1, &w_t1, .{ .ctx = &ctx_t1 });
+    defer tr_t1.deinit();
+    try testing.expect(tr_t1.loop == null);
+    try testing.expectEqual(@as(u64, 0), tr_t1.loopResidentBytes());
+    try testing.expect(tr_t1.qwen4_mtp != null);
+
+    // 3. T=1 still rejects a corrupt sidecar.
+    try writeTestLoopSidecar(io, a, tmp.dir, "loop", true);
+    try testing.expectError(error.LoopSha256Mismatch, load(io, a, &cfg_t1, &w_t1, .{ .ctx = &ctx_t1 }));
 }

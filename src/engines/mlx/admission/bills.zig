@@ -5,6 +5,7 @@ const std = @import("std");
 const transformer_mod = @import("../transformer.zig");
 const generate_mod = @import("../generate.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
+const plugin_abi = @import("../../../abi/plugin.zig");
 const ane_mod = @import("../../../sdk/ane/offload.zig");
 const http_server = @import("../../../host/http/server.zig");
 
@@ -213,9 +214,47 @@ pub const WarmPrefix = struct {
     }
 };
 
+fn pluginVisitLayout(config: *const model_mod.ModelConfig, buf: *[128]plugin_abi.LayerCache) ?[]const plugin_abi.LayerCache {
+    if (config.cacheLayerCount() <= config.num_hidden_layers) return null;
+    const b = config.plugin orelse return null;
+    const layout_fn = b.table.cache.layout orelse return null;
+    const n = layout_fn(&b.parsed, null, buf, buf.len);
+    if (n == 0) return null;
+    return buf[0..n];
+}
+
+fn billedAttnLayerCount(config: *const model_mod.ModelConfig) u32 {
+    var buf: [128]plugin_abi.LayerCache = undefined;
+    if (pluginVisitLayout(config, &buf)) |lays| {
+        var attn: u32 = 0;
+        for (lays) |l| if (l.kind == .full or l.kind == .sliding) {
+            attn += 1;
+        };
+        return attn;
+    }
+    return config.attnCacheLayerCount();
+}
+
 /// PURE: the most KV-caching layers that fall inside one window of `window` consecutive layers,
 /// i.e. how many old buffers can be alive at once at that eval cadence.
 pub fn attnLayersPerEvalWindow(config: *const model_mod.ModelConfig, window: u32) u32 {
+    var buf: [128]plugin_abi.LayerCache = undefined;
+    if (pluginVisitLayout(config, &buf)) |lays| {
+        const n: u32 = @intCast(lays.len);
+        const attn = billedAttnLayerCount(config);
+        if (window == 0 or n == 0) return 0;
+        if (window >= n) return attn;
+        var best: u32 = 0;
+        var start: u32 = 0;
+        while (start + window <= n) : (start += 1) {
+            var count: u32 = 0;
+            for (lays[start .. start + window]) |l| {
+                if (l.kind == .full or l.kind == .sliding) count += 1;
+            }
+            if (count > best) best = count;
+        }
+        return @min(best, attn);
+    }
     const n = config.num_hidden_layers;
     if (window == 0 or n == 0) return 0;
     if (window >= n) return config.attnCacheLayerCount();
@@ -239,7 +278,7 @@ pub fn attnLayersPerEvalWindow(config: *const model_mod.ModelConfig, window: u32
 /// the whole layer loop and therefore does pay the whole old cache.
 fn growCoexistBytes(config: *const model_mod.ModelConfig, warm: WarmPrefix, seq: u64, kv_per_tok: u64) u64 {
     if (!warm.grows(seq)) return 0;
-    const attn = config.attnCacheLayerCount();
+    const attn = billedAttnLayerCount(config);
     if (attn == 0) return 0;
     const span: u64 = seq -| warm.matched_tokens;
     const window: u32 = if (transformer_mod.Transformer.prefillEvalCadenceApplies(@intCast(@min(span, 1 << 20))))
@@ -293,7 +332,7 @@ pub fn prefillStreamBytesPerTokenOn(config: *const model_mod.ModelConfig, nax: b
     // replica) and the per-core KDA recurrence holds no per-layer q/k/v stream.
     if (nax and config.isGlm5()) return 0;
     var per_tok: u64 = 0;
-    const linear_layers: u64 = @as(u64, config.num_hidden_layers) -| config.attnCacheLayerCount();
+    const linear_layers: u64 = @as(u64, config.cacheLayerCount()) -| billedAttnLayerCount(config);
     if (config.linear_num_value_heads > 0 and linear_layers > 0) {
         const qkv: u64 = 2 * @as(u64, config.linear_num_key_heads) * config.linear_key_head_dim +
             @as(u64, config.linear_num_value_heads) * config.linear_value_head_dim;
@@ -347,6 +386,7 @@ pub fn prefillFfnWidth(config: *const model_mod.ModelConfig) u64 {
 /// at the copies a live slot holds (one; two without history sharing), plus the f32 block-score bank the two-copy slack used to
 /// hide. One helper because the auto-context sizer and the admission guard must agree.
 pub fn statePerTokenBilled(config: *const model_mod.ModelConfig) u64 {
+    if (config.cacheLayerCount() > config.num_hidden_layers) return pluginStatePerToken(config);
     const one = config.qsaHistoryBytesPerToken();
     if (one == 0) return pluginStatePerToken(config);
     const copies: u64 = if (transformer_mod.qsaHistoryShareEnabled()) 1 else 2;
@@ -412,8 +452,11 @@ fn mtpHeadStateBytesPerToken(config: *const model_mod.ModelConfig) u64 {
     return statePerTokenBilled(config) / n;
 }
 
-/// A loaded head drafts by default, so its KV is billed unless the model opts out.
+/// A loaded head drafts by default, so its KV is billed unless the model opts out (or a looped plugin disables MTP).
 pub fn mtpHeadBilled(config: *const model_mod.ModelConfig) bool {
+    if (config.plugin) |b| {
+        if (config.cacheLayerCount() > config.num_hidden_layers and b.parsed.spec.mtp_layout == .none) return false;
+    }
     return config.mtp_override != false;
 }
 

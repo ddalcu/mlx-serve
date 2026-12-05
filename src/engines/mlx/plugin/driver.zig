@@ -136,28 +136,47 @@ fn headMxfp8Setting(config: *const ModelConfig) ?bool {
 }
 
 /// `LoadCtx.settings_json`: the load settings stated for this model (a plugin that serves them reads them): the lossy
-/// `lm_head_mxfp8`, the `mtp` head, the lossy `int8_prefill`, `stream_experts` and the model's `ctx_size`. `buf` holds 128 bytes.
-pub fn loadSettings(buf: []u8, config: *const ModelConfig) []const u8 {
-    var w: std.Io.Writer = .fixed(buf);
-    w.writeByte('{') catch unreachable;
-    if (headMxfp8Setting(config)) |on| w.print("\"lm_head_mxfp8\":{s}", .{if (on) "true" else "false"}) catch unreachable;
-    if (config.mtp_override) |on| w.print("{s}\"mtp\":{s}", .{ if (w.end > 1) "," else "", if (on) "true" else "false" }) catch unreachable;
-    if (config.int8_prefill_override) |on| w.print("{s}\"int8_prefill\":{s}", .{ if (w.end > 1) "," else "", if (on) "true" else "false" }) catch unreachable;
-    if (config.stream_experts_override) |st| {
-        if (w.end > 1) w.writeByte(',') catch unreachable;
-        switch (st) {
-            .on => w.writeAll("\"stream_experts\":true") catch unreachable,
-            .rows => |n| w.print("\"stream_experts\":{d}", .{n}) catch unreachable,
-        }
-    }
+/// `lm_head_mxfp8`, the `mtp` head, the lossy `int8_prefill`, `stream_experts`, `ctx_size`, `kv_quant`, `loop`,
+/// `loop_depth`, and `loopcd`. Caller frees.
+pub fn loadSettingsAlloc(a: std.mem.Allocator, config: *const ModelConfig) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
     const ctx = @import("../admission/context.zig").manualServed(config);
-    if (ctx > 0) w.print("{s}\"ctx_size\":{d}", .{ if (w.end > 1) "," else "", ctx }) catch unreachable;
-    if (config.caps().owns_decode_state and config.caps().streamed_weights) {
-        const kv = @import("../../../host/http/server.zig").configuredKvQuantFor(config);
-        w.print("{s}\"kv_quant\":\"{s}\"", .{ if (w.end > 1) "," else "", kv.wireName() }) catch unreachable;
-    }
-    w.writeByte('}') catch unreachable;
-    return w.buffered();
+    const kv_str: ?[]const u8 = if (config.caps().owns_decode_state and config.caps().streamed_weights)
+        @import("../../../host/http/server.zig").configuredKvQuantFor(config).wireName()
+    else
+        null;
+    const stream_val: ?std.json.Value = if (config.stream_experts_override) |st| switch (st) {
+        .on => .{ .bool = true },
+        .rows => |n| .{ .integer = @intCast(n) },
+    } else null;
+    const loopcd_val: ?std.json.Value = if (config.loopcd_override) |raw|
+        std.json.parseFromSliceLeaky(std.json.Value, aa, raw, .{}) catch std.json.Value{ .string = raw }
+    else
+        null;
+    const Settings = struct {
+        lm_head_mxfp8: ?bool = null,
+        mtp: ?bool = null,
+        int8_prefill: ?bool = null,
+        stream_experts: ?std.json.Value = null,
+        ctx_size: ?u64 = null,
+        kv_quant: ?[]const u8 = null,
+        loop: ?[]const u8 = null,
+        loop_depth: ?u32 = null,
+        loopcd: ?std.json.Value = null,
+    };
+    return std.json.Stringify.valueAlloc(a, Settings{
+        .lm_head_mxfp8 = headMxfp8Setting(config),
+        .mtp = config.mtp_override,
+        .int8_prefill = config.int8_prefill_override,
+        .stream_experts = stream_val,
+        .ctx_size = if (ctx > 0) ctx else null,
+        .kv_quant = kv_str,
+        .loop = config.loop_override,
+        .loop_depth = config.loop_depth_override,
+        .loopcd = loopcd_val,
+    }, .{ .emit_null_optional_fields = false });
 }
 
 /// The record once a plugin's load returned: its grant when it declares `Caps.served_context`, else the context it
@@ -1052,8 +1071,9 @@ test "driver: a module-owned streamed plugin receives the configured KV precisio
     cfg.legacy.caps.owns_decode_state = true;
     cfg.legacy.caps.streamed_weights = true;
     cfg.kv_quant_override = @import("../../../sdk/blocks/attention/kv_quant.zig").KVQuantConfig.affine(8);
-    var buf: [256]u8 = undefined;
-    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, loadSettings(&buf, &cfg), .{});
+    const settings_json = try loadSettingsAlloc(std.testing.allocator, &cfg);
+    defer std.testing.allocator.free(settings_json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, settings_json, .{});
     defer parsed.deinit();
     const value = parsed.value.object.get("kv_quant") orelse return error.MissingKvPrecision;
     try std.testing.expectEqualStrings("8", value.string);
@@ -1120,7 +1140,6 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     var why: abi.Verdict = .{};
     // A placeholder only the tokenizer names (RADIO's `<image>`) comes from the engine config, which read it.
     if (b.parsed.caps.images and b.parsed.placeholder_ids.image == 0) b.parsed.placeholder_ids.image = config.image_token_id;
-    var settings_buf: [128]u8 = undefined;
     const ceiling = @import("../../../host/registry/memory_ceiling.zig").staticGpuMemoryCeiling();
     // A streamed bank's calibration applies only under this server's key; a key that cannot be read is none.
     const fit_key: ?[]u8 = if (b.parsed.caps.streamed_weights) @import("fit_key.zig").hostKey(a, io, fs.root, config, &dir) catch null else null;
@@ -1136,31 +1155,35 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
         null;
     var rank0_dist: abi.DistOps = if (tp_peer) |p| distributed.makeDistOps(&p.link) else undefined;
     const load_dist: ?*const abi.DistOps = worker_dist orelse if (tp_peer != null) &rank0_dist else null;
-    const m = b.table.load(&.{
-        .model_dir = abi.Str.of(model_dir),
-        .dir = &dir,
-        .parsed = &b.parsed,
-        .settings_json = abi.Str.of(loadSettings(&settings_buf, config)),
-        .span = if (config.dist_span != null) &abi_span else null,
-        .stream = .{ .ctx = s.ctx },
-        .stream_kind = .of(mlx.streamIsGpu(s)),
-        .host = @import("../../../host/host_table.zig").get(),
-        .weights = if (lend) &src else null,
-        .stream_room = streamRoom(config),
-        .stream_room_decode = streamRoomDecode(config),
-        .stream_grow_prompt = grow.prompt,
-        .stream_grow_decode = grow.decode,
-        .bank_fit_key = if (fit_key) |k| abi.Str.of(k) else .{},
-        .gpu_ceiling_bytes = ceiling,
-        .wired_margin_bytes = @import("../../../host/http/server.zig").serverState().wired_limit_margin_bytes,
-        .pair_remote = if (config.dist_dsv41) |p| .{ .first = @intCast(p.lo), .count = @intCast(p.hi - p.lo) } else .{},
-        .tp_rank = if (config.dist_shard) |sh| sh.rank else 0,
-        .tp_size = if (config.dist_shard) |sh| sh.size else 0,
-        .served_context = ask.tokens,
-        .served_ask = ask.ask,
-        .grant = &grant,
-        .dist = load_dist,
-    }, &why) orelse {
+    const m = blk: {
+        const load_settings = try loadSettingsAlloc(a, config);
+        defer a.free(load_settings);
+        break :blk b.table.load(&.{
+            .model_dir = abi.Str.of(model_dir),
+            .dir = &dir,
+            .parsed = &b.parsed,
+            .settings_json = abi.Str.of(load_settings),
+            .span = if (config.dist_span != null) &abi_span else null,
+            .stream = .{ .ctx = s.ctx },
+            .stream_kind = .of(mlx.streamIsGpu(s)),
+            .host = @import("../../../host/host_table.zig").get(),
+            .weights = if (lend) &src else null,
+            .stream_room = streamRoom(config),
+            .stream_room_decode = streamRoomDecode(config),
+            .stream_grow_prompt = grow.prompt,
+            .stream_grow_decode = grow.decode,
+            .bank_fit_key = if (fit_key) |k| abi.Str.of(k) else .{},
+            .gpu_ceiling_bytes = ceiling,
+            .wired_margin_bytes = @import("../../../host/http/server.zig").serverState().wired_limit_margin_bytes,
+            .pair_remote = if (config.dist_dsv41) |p| .{ .first = @intCast(p.lo), .count = @intCast(p.hi - p.lo) } else .{},
+            .tp_rank = if (config.dist_shard) |sh| sh.rank else 0,
+            .tp_size = if (config.dist_shard) |sh| sh.size else 0,
+            .served_context = ask.tokens,
+            .served_ask = ask.ask,
+            .grant = &grant,
+            .dist = load_dist,
+        }, &why);
+    } orelse {
         if (why.code == .too_large) {
             log.warn("[plugin] {s}: load refused: {s}\n", .{ b.table.name.slice(), why.why.slice() });
             return error.InsufficientMemory;
@@ -1179,16 +1202,17 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
             return error.ContextUnservable;
         }
     }
+    const n_cache_layers = config.cacheLayerCount();
     var xfm = try moduleShell(a, config.*, s);
     errdefer xfm.deinit();
     xfm.cache.deinit();
-    xfm.cache = try KVCache.init(a, config.num_hidden_layers);
+    xfm.cache = try KVCache.init(a, n_cache_layers);
     // A drafter embedding through the trunk's table re-applies its scale (`Transformer.emb_scale`, freed by deinit).
     // bf16, as the legacy load builds it: an f32 scalar promotes every bf16 row it multiplies.
     if (b.parsed.spec.embed_scale > 0) xfm.emb_scale = bf16Scalar(b.parsed.spec.embed_scale, s);
     // The shell's own context's recurrent entries (a slot brings its own), freed by `Transformer.deinit`.
     if (config.needsSsmEntries()) {
-        const entries = try a.alloc(SSMCacheEntry, config.num_hidden_layers);
+        const entries = try a.alloc(SSMCacheEntry, n_cache_layers);
         for (entries) |*e| e.* = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false };
         xfm.ssm_entries = entries;
     }
@@ -2451,16 +2475,26 @@ fn bindMerged(xfm: *Transformer, ctxs: []const *ForwardCtx) !?Merged {
         for (ctxs) |c| try xfm.ssmGroupRelease(c);
         return null;
     }
+    const n_layers = cfg.cacheLayerCount();
     for (ctxs) |c| {
         const e = c.ssm_entries orelse return null;
-        if (e.len != cfg.num_hidden_layers) return null;
+        if (e.len != n_layers) return null;
     }
     const persist = xfm.persistent_group_state_override orelse true;
     xfm.ssm_group.allocator = xfm.allocator;
     const stable = persist and xfm.ssm_group.live and xfm.ssm_group.matches(ctxs);
-    const kinds = try xfm.allocator.alloc(group.SsmMergeKind, cfg.num_hidden_layers);
+    const kinds = try xfm.allocator.alloc(group.SsmMergeKind, n_layers);
     errdefer xfm.allocator.free(kinds);
-    for (kinds, 0..) |*k, l| k.* = .{ .linear = cfg.isLinearLayer(@intCast(l)) };
+    var lay: [128]abi.LayerCache = undefined;
+    var have_layout = false;
+    if (n_layers > cfg.num_hidden_layers and n_layers <= lay.len) {
+        if (cfg.plugin) |pb| if (pb.table.cache.layout) |layout_fn| {
+            have_layout = layout_fn(&pb.parsed, null, &lay, lay.len) == n_layers;
+        };
+    }
+    for (kinds, 0..) |*k, l| k.* = .{
+        .linear = if (have_layout) lay[l].kind == .linear else cfg.isLinearLayer(@intCast(l)),
+    };
     const bound = try group.ssmBindTickState(xfm.allocator, xfm.s, &xfm.ssm_group, ctxs, kinds, persist);
     return .{ .merged = bound.merged, .kinds = kinds, .owned = bound.owned, .stable = stable, .persist = persist };
 }
@@ -2499,26 +2533,59 @@ fn perSlot(xfm: *Transformer, x: Array, n: usize) ![]Array {
 }
 
 test "driver: the load settings JSON carries the head and stream_experts settings a model states" {
-    var buf: [96]u8 = undefined;
+    const a = std.testing.allocator;
     var config: ModelConfig = .{ .lm_head_mxfp8_override = false };
-    try std.testing.expectEqualStrings("{\"lm_head_mxfp8\":false}", loadSettings(&buf, &config));
+    const s0 = try loadSettingsAlloc(a, &config);
+    defer a.free(s0);
+    try std.testing.expectEqualStrings("{\"lm_head_mxfp8\":false}", s0);
     config.stream_experts_override = .on;
-    try std.testing.expectEqualStrings("{\"lm_head_mxfp8\":false,\"stream_experts\":true}", loadSettings(&buf, &config));
+    const s1 = try loadSettingsAlloc(a, &config);
+    defer a.free(s1);
+    try std.testing.expectEqualStrings("{\"lm_head_mxfp8\":false,\"stream_experts\":true}", s1);
     config.stream_experts_override = .{ .rows = 64 };
-    try std.testing.expectEqualStrings("{\"lm_head_mxfp8\":false,\"stream_experts\":64}", loadSettings(&buf, &config));
+    const s2 = try loadSettingsAlloc(a, &config);
+    defer a.free(s2);
+    try std.testing.expectEqualStrings("{\"lm_head_mxfp8\":false,\"stream_experts\":64}", s2);
 }
 
 test "plugin driver: the load settings carry the model's lm_head_mxfp8 and mtp" {
-    var buf: [128]u8 = undefined;
+    const a = std.testing.allocator;
     var c: ModelConfig = .{};
-    try std.testing.expectEqualStrings("{}", loadSettings(&buf, &c));
+    const s0 = try loadSettingsAlloc(a, &c);
+    defer a.free(s0);
+    try std.testing.expectEqualStrings("{}", s0);
     c.mtp_override = false;
-    try std.testing.expectEqualStrings("{\"mtp\":false}", loadSettings(&buf, &c));
+    const s1 = try loadSettingsAlloc(a, &c);
+    defer a.free(s1);
+    try std.testing.expectEqualStrings("{\"mtp\":false}", s1);
     c.lm_head_mxfp8_override = false;
-    try std.testing.expectEqualStrings("{\"lm_head_mxfp8\":false,\"mtp\":false}", loadSettings(&buf, &c));
+    const s2 = try loadSettingsAlloc(a, &c);
+    defer a.free(s2);
+    try std.testing.expectEqualStrings("{\"lm_head_mxfp8\":false,\"mtp\":false}", s2);
     // A plugin that sizes memory for a request reads the context the model is set to.
     c.ctx_override = 262144;
-    try std.testing.expectEqualStrings("{\"lm_head_mxfp8\":false,\"mtp\":false,\"ctx_size\":262144}", loadSettings(&buf, &c));
+    const s3 = try loadSettingsAlloc(a, &c);
+    defer a.free(s3);
+    try std.testing.expectEqualStrings("{\"lm_head_mxfp8\":false,\"mtp\":false,\"ctx_size\":262144}", s3);
+}
+
+test "driver: loadSettingsAlloc heap-allocates and JSON-escapes arbitrary loop paths past 128 bytes" {
+    const a = std.testing.allocator;
+    const long_path = "/tmp/loop \"adapter\" \\with\\quotes/and/a/very/long/directory/name/that/exceeds/128/bytes/0123456789012345678901234567890123456789";
+    const c: ModelConfig = .{
+        .loop_override = long_path,
+        .loop_depth_override = 4,
+        .loopcd_override = "{\"mode\":\"hidden\",\"omega\":0.3,\"ref\":\"first\"}",
+    };
+    const json = try loadSettingsAlloc(a, &c);
+    defer a.free(json);
+    try std.testing.expect(json.len > 128);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+    defer parsed.deinit();
+    const o = parsed.value.object;
+    try std.testing.expectEqualStrings(long_path, o.get("loop").?.string);
+    try std.testing.expectEqual(@as(i64, 4), o.get("loop_depth").?.integer);
+    try std.testing.expectEqualStrings("first", o.get("loopcd").?.object.get("ref").?.string);
 }
 
 test "driver: a DeepSeek-V4.1 pack's vision, aligner and image rows move to the tower; its trunk stays" {

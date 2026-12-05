@@ -10,6 +10,8 @@ const sdk = @import("../../sdk/plugin.zig");
 const generation = @import("../../sdk/config/generation.zig");
 const ple_table = @import("ple_table.zig");
 const mrope = @import("../../sdk/vision/mrope.zig");
+const loop = @import("loop.zig");
+const loop_spec = @import("../../sdk/weights/loop_spec.zig");
 
 pub const model_types = [_][]const u8{ "qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text" };
 
@@ -174,6 +176,19 @@ pub const Config = struct {
     /// The M-RoPE spectrum `Parsed.mrope` points at (the YaRN table when the rope scales).
     mrope_inv_freq: [64]f64 = @splat(0),
 
+    /// Looped-depth adapter resolved at parse (`loop_configured` distinguishes sidecar at T=1 from no loop).
+    loop_path: ?[]u8 = null,
+    loop_configured: bool = false,
+    loop_depth: u32 = 1,
+    loop_cd_omega: f32 = 0.0,
+    loop_cd_ref: loop.CdRef = .prev,
+    loop_meta: loop.Meta = .{},
+    loop_digest: u64 = 0,
+    total_visits: u32 = 0,
+    loop_resident_bytes: u64 = 0,
+    cache_ns_buf: [96]u8 = @splat(0),
+    cache_ns_len: usize = 0,
+
     fn addEos(self: *Config, id: u32) void {
         if (self.num_eos_tokens < self.eos_token_ids.len) {
             self.eos_token_ids[self.num_eos_tokens] = id;
@@ -203,6 +218,38 @@ pub const Config = struct {
             if (self.isFullLayer(@intCast(li))) n += 1;
         }
         return n;
+    }
+
+    pub fn isLoopActive(self: *const Config) bool {
+        return self.loop_configured and self.loop_depth >= 2;
+    }
+
+    pub fn visitCount(self: *const Config) u32 {
+        return if (self.isLoopActive() and self.total_visits > 0) self.total_visits else self.num_hidden_layers;
+    }
+
+    pub fn visitAt(self: *const Config, visit_idx: u32) loop.VisitInfo {
+        if (!self.isLoopActive()) return .{ .layer = visit_idx, .pass = 0 };
+        return loop.visitInfo(self.loop_meta, self.num_hidden_layers, self.loop_depth, visit_idx);
+    }
+
+    pub fn attnVisits(self: *const Config) u32 {
+        if (!self.isLoopActive()) return self.attnLayers();
+        const n = self.visitCount();
+        var cnt: u32 = 0;
+        for (0..n) |vi| {
+            if (self.isFullLayer(self.visitAt(@intCast(vi)).layer)) cnt += 1;
+        }
+        return cnt;
+    }
+
+    pub fn linearVisits(self: *const Config) u32 {
+        return self.visitCount() -| self.attnVisits();
+    }
+
+    pub fn cacheNamespace(self: *const Config) []const u8 {
+        if (self.cache_ns_len > 0) return self.cache_ns_buf[0..self.cache_ns_len];
+        return if (self.ssm_state_f32) "gdn-f32-state-v1" else "";
     }
 
     /// The longest sequence the rope resolves: `original_max_position_embeddings x factor` under YaRN.
@@ -235,10 +282,13 @@ pub const ParseError = error{
     UnsupportedQwen4TopkNorm,
     InvalidTrunkQuant,
     InvalidNgramTableFile,
+    InvalidLoopSetting,
+    InvalidLoopCd,
+    LoopUnreadable,
     /// A shape this plugin does not serve yet (the legacy path keeps it).
     Unsupported,
     OutOfMemory,
-};
+} || loop.Error;
 
 // Readers with the engine parser's semantics: a JSON null reads as an omitted key.
 
@@ -781,29 +831,165 @@ pub fn parseInto(c: *Config, dir: *const abi.PackDir, config_json: []const u8, s
     c.embedded_ngram = indexNamesNgramShards(dir);
 }
 
+fn mapLoopFsError(e: anyerror) ParseError {
+    return switch (e) {
+        error.LoopManifestTooLarge,
+        error.LoopManifestInvalid,
+        error.LoopFormatUnsupported,
+        error.LoopWeightsTooLarge,
+        error.LoopHeaderInvalid,
+        error.LoopSha256Mismatch,
+        error.LoopDepthInvalid,
+        error.LoopVisitsExceedLimit,
+        error.LoopBoundsInvalid,
+        error.LoopGeometryMismatch,
+        error.LoopTensorMissing,
+        error.LoopShapeMismatch,
+        error.LoopKeyUnexpected,
+        error.LoopNonFinite,
+        error.LoopLoraUnsupportedInV1,
+        error.LoopDistributedUnsupported,
+        error.OutOfMemory,
+        => |le| @errorCast(le),
+        else => error.LoopUnreadable,
+    };
+}
+
+fn readDiskManifest(io: std.Io, dir_path: []const u8, geom: loop.Geometry) ParseError!loop.Meta {
+    return loop.loadManifestHost(io, gpa, dir_path, geom) catch |e| return mapLoopFsError(e);
+}
+
+fn loopDigestAtMeta(meta: loop.Meta, depth: u32) u64 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    const base = meta.digest();
+    h.update(std.mem.asBytes(&base));
+    h.update(std.mem.asBytes(&depth));
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return std.mem.readInt(u64, out[0..8], .little) | 1;
+}
+
+fn formatLoopCacheNamespace(c: *Config) void {
+    const ssm_prefix = if (c.ssm_state_f32) "gdn-f32-state-v1:" else "";
+    const sha_prefix = std.fmt.bytesToHex(c.loop_meta.sha256[0..4], .lower);
+    const w_norm: f32 = if (c.loop_cd_omega == 0.0) 0.0 else c.loop_cd_omega;
+    const w_bits: u32 = @bitCast(w_norm);
+    const written = std.fmt.bufPrint(
+        &c.cache_ns_buf,
+        "{s}loop-{s}-m{x:0>16}-d{d}-w{x:0>8}-{s}",
+        .{ ssm_prefix, sha_prefix, c.loop_meta.digest(), c.loop_depth, w_bits, @tagName(c.loop_cd_ref) },
+    ) catch return;
+    c.cache_ns_len = written.len;
+}
+
+fn parseLoop(c: *Config, dir: *const abi.PackDir, settings_json: []const u8, has_span: bool, stub: bool) ParseError!void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const fwd = try loop_spec.parseForwarded(aa, settings_json);
+    const ov = try loop_spec.parseSettingsAndCli(aa, fwd.cli, settings_json);
+    if (ov.off) return;
+
+    var maybe_spec = loop_spec.resolveLoopSpec(gpa, fwd.cli, settings_json, fwd.model_dir) catch |e| switch (e) {
+        error.InvalidLoopSetting => return error.InvalidLoopSetting,
+        error.InvalidLoopCd => return error.InvalidLoopCd,
+        error.LoopDepthInvalid => return error.LoopDepthInvalid,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    defer if (maybe_spec) |*sp| sp.deinit(gpa);
+
+    const geom: loop.Geometry = .{ .layers = c.num_hidden_layers, .hc_count = c.hc_count, .hidden_size = c.hidden_size };
+
+    var meta: loop.Meta = undefined;
+    var resident_bytes: u64 = 0;
+    var resolved_depth_ov: ?u32 = ov.depth;
+    var resolved_omega_ov: ?f32 = ov.cd_omega;
+    var resolved_ref_ov: ?loop.CdRef = ov.cd_ref;
+    var spec_path_to_save: ?[]const u8 = null;
+
+    if (maybe_spec) |sp| {
+        resolved_depth_ov = sp.depth;
+        resolved_omega_ov = sp.cd_omega;
+        resolved_ref_ov = sp.cd_ref;
+        spec_path_to_save = sp.path;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        if (stub) {
+            meta = try readDiskManifest(io, sp.path, geom);
+        } else {
+            var host = loop.loadSidecarHost(io, gpa, sp.path, geom) catch |e| return mapLoopFsError(e);
+            defer host.deinit();
+            meta = host.meta;
+            resident_bytes = host.gpuResidentBytes();
+        }
+    } else if (fwd.cli == null or fwd.cli.?.path.len == 0) {
+        if (ov.settings_path == null and dir.has("loop/" ++ loop.manifest_filename)) {
+            if (stub) {
+                meta = try loop.loadManifestFromPackDir(gpa, dir, geom);
+            } else {
+                var host = try loop.loadSidecarFromPackDir(gpa, dir, geom);
+                defer host.deinit();
+                meta = host.meta;
+                resident_bytes = host.gpuResidentBytes();
+            }
+        } else return;
+    } else return;
+
+    const eff_depth = resolved_depth_ov orelse meta.num_passes;
+    const total_visits = try loop.totalVisits(meta, c.num_hidden_layers, eff_depth);
+    const eff_omega = resolved_omega_ov orelse meta.loop_cd_omega;
+    if (!std.math.isFinite(eff_omega) or eff_omega < 0.0) return error.InvalidLoopCd;
+    const eff_ref = resolved_ref_ov orelse meta.loop_cd_ref;
+
+    if (eff_depth >= 2 and has_span) return error.LoopDistributedUnsupported;
+
+    if (spec_path_to_save) |p| c.loop_path = try gpa.dupe(u8, p);
+    c.loop_configured = true;
+    c.loop_depth = eff_depth;
+    c.loop_cd_omega = eff_omega;
+    c.loop_cd_ref = eff_ref;
+    c.loop_meta = meta;
+    c.loop_digest = loopDigestAtMeta(meta, eff_depth);
+    c.total_visits = total_visits;
+    c.loop_resident_bytes = if (eff_depth >= 2) resident_bytes else 0;
+    if (c.isLoopActive()) formatLoopCacheNamespace(c);
+}
+
 pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.Str, span: ?*const abi.LayerSpan, stub: bool, out: *abi.Parsed) callconv(.c) abi.Verdict {
-    _ = settings_json;
-    if (span != null) return abi.Verdict.refuse(.unsupported, "qwen4_exp: a layer span (the cluster split) is served by the legacy path");
     const c = gpa.create(Config) catch return abi.Verdict.refuse(.failed, "qwen4_exp: out of memory");
     c.* = .{};
     parseInto(c, dir, config_json.slice(), stub) catch |e| {
-        gpa.destroy(c);
+        freeConfig(c);
         return switch (e) {
             error.Unsupported => abi.Verdict.refuse(.unsupported, "qwen4_exp: a shape this plugin does not serve yet"),
             error.OutOfMemory => abi.Verdict.refuse(.failed, "qwen4_exp: out of memory"),
             inline else => |x| abi.Verdict.refuse(.failed, "qwen4_exp: " ++ @errorName(x)),
         };
     };
+    parseLoop(c, dir, settings_json.slice(), span != null, stub) catch |e| {
+        freeConfig(c);
+        return switch (e) {
+            error.Unsupported => abi.Verdict.refuse(.unsupported, "qwen4_exp: a shape this plugin does not serve yet"),
+            error.OutOfMemory => abi.Verdict.refuse(.failed, "qwen4_exp: out of memory"),
+            inline else => |x| abi.Verdict.refuse(.failed, "qwen4_exp: " ++ @errorName(x)),
+        };
+    };
+    if (span != null) {
+        freeConfig(c);
+        return abi.Verdict.refuse(.unsupported, "qwen4_exp: a layer span (the cluster split) is served by the legacy path");
+    }
     out.* = facts(c);
     return .ok;
 }
 
+fn freeConfig(c: *Config) void {
+    if (c.scaling_overrides) |doc| gpa.free(doc);
+    if (c.loop_path) |lp| gpa.free(lp);
+    gpa.destroy(c);
+}
+
 pub fn freeParsed(p: *abi.Parsed) callconv(.c) void {
-    if (p.private) |ptr| {
-        const c: *Config = @ptrCast(@alignCast(ptr));
-        if (c.scaling_overrides) |doc| gpa.free(doc);
-        gpa.destroy(c);
-    }
+    if (p.private) |ptr| freeConfig(@ptrCast(@alignCast(ptr)));
     p.private = null;
 }
 
@@ -812,7 +998,7 @@ pub fn facts(c: *Config) abi.Parsed {
     var p: abi.Parsed = .{ .private = c };
     if (c.scaling_overrides) |doc| p.scaling = .{ .overrides = abi.Str.of(doc), .window = c.scaling_window };
     p.caps = .{
-        .batches_decode = true,
+        .batches_decode = !c.isLoopActive(),
         // Each slot's QSA keys are read per slot inside one stacked forward; the per-slot attention arm declines.
         .batch_per_slot_attn = false,
         .shared_readonly_state = true,
@@ -829,7 +1015,7 @@ pub fn facts(c: *Config) abi.Parsed {
         .vocab_size = c.vocab_size,
         .hidden_size = c.hidden_size,
         .intermediate_size = c.intermediate_size,
-        .num_hidden_layers = c.num_hidden_layers,
+        .num_hidden_layers = c.visitCount(),
         .num_attention_heads = c.num_attention_heads,
         .num_key_value_heads = c.num_key_value_heads,
         .head_dim = c.head_dim,
@@ -859,10 +1045,11 @@ pub fn facts(c: *Config) abi.Parsed {
         .sampling_defaults = .{ .top_k = 20, .top_p = 0.95 },
         .thinking_default = if (c.thinks_by_default) .on else .unset,
     };
+    const ns = c.cacheNamespace();
     p.cache = .{
-        .layout_namespace = if (c.ssm_state_f32) abi.Str.of("gdn-f32-state-v1") else .{},
+        .layout_namespace = if (ns.len > 0) abi.Str.of(ns) else .{},
         .ssm_state = .{
-            .entries = c.num_hidden_layers,
+            .entries = c.visitCount(),
             .dtype = if (c.ssm_state_f32) .f32 else .bf16,
             // The aux buffers (PLE window, QSA keys) are written in place.
             .snapshot_policy = .in_place,
@@ -870,7 +1057,7 @@ pub fn facts(c: *Config) abi.Parsed {
         },
     };
     p.spec = .{
-        .mtp_layout = .in_checkpoint,
+        .mtp_layout = if (c.isLoopActive()) .none else .in_checkpoint,
         .head_module_owned = true,
         // Module archs run only their own MTP head: PLD and drafters are unmeasured here. Flash Next drafts best at
         // the target's own temperature.
@@ -903,10 +1090,10 @@ pub fn facts(c: *Config) abi.Parsed {
     return p;
 }
 
-/// Bytes one SSM checkpoint holds: the recurrent state and conv window of every linear layer.
+/// Bytes one SSM checkpoint holds: the recurrent state and conv window of every linear visit.
 pub fn ssmCheckpointBytes(c: *const Config) u64 {
     if (c.linear_num_value_heads == 0) return 0;
-    const linear: u64 = @as(u64, c.num_hidden_layers) -| c.attnLayers();
+    const linear: u64 = c.linearVisits();
     if (linear == 0) return 0;
     const elem: u64 = if (c.ssm_state_f32) 4 else 2;
     const state: u64 = @as(u64, c.linear_num_value_heads) * c.linear_value_head_dim * c.linear_key_head_dim * elem;
@@ -960,8 +1147,7 @@ pub const tiny_dense =
 
 test "qwen4_exp config: dense Qwen4 parses with no PLE, its period from layer_types and transformers' QSA defaults" {
     const c = try parseOk(tiny_dense);
-    defer if (c.scaling_overrides) |doc| gpa.free(doc);
-    defer gpa.destroy(c);
+    defer freeConfig(c);
     try testing.expectEqual(@as(i32, -1), c.ple_layer_idx);
     try testing.expectEqual(@as(u32, 2), c.full_attention_interval);
     try testing.expect(!c.isFullLayer(0) and c.isFullLayer(1) and c.attnLayers() == 2);
@@ -972,8 +1158,7 @@ test "qwen4_exp config: dense Qwen4 parses with no PLE, its period from layer_ty
     // Qwen4-MoE defaults four indexer heads; a key the config spells wins over the default.
     const text_cfg = tiny_dense["{\"model_type\":\"qwen4\",\"text_config\":{".len..];
     const moe = try parseOk("{\"model_type\":\"qwen4_moe\",\"text_config\":{\"indexer_budget\":64," ++ text_cfg);
-    defer if (moe.scaling_overrides) |doc| gpa.free(doc);
-    defer gpa.destroy(moe);
+    defer freeConfig(moe);
     try testing.expectEqual(@as(u32, 4), moe.indexer_n_heads);
     try testing.expectEqual(@as(u32, 64), moe.indexer_budget);
 }
@@ -1001,14 +1186,13 @@ test "qwen4_exp config: layer types, output gate and top-k norm the trunk cannot
     // A matching list, a sigmoid gate beside a SiLU hidden_act, and renormalized top-k all parse.
     const ok = try parseOk("{\"model_type\":\"qwen4_exp_text\",\"layer_types\":[\"linear_attention\",\"indexed_attention\",\"linear_attention\",\"full_attention\"]," ++
         "\"hidden_act\":\"silu\",\"output_gate_type\":\"sigmoid\",\"norm_topk_prob\":true," ++ tail);
-    defer if (ok.scaling_overrides) |doc| gpa.free(doc);
-    defer gpa.destroy(ok);
+    defer freeConfig(ok);
     try testing.expectEqual(@as(u32, 2), ok.full_attention_interval);
 }
 
 test "qwen4_exp config: the flat text pack parses with the family defaults and its facts" {
     const c = try parseOk(tiny_text);
-    defer gpa.destroy(c);
+    defer freeConfig(c);
     try testing.expectEqual(@as(u32, 4), c.hc_count);
     try testing.expectEqual(@as(i32, 1), c.ple_layer_idx);
     try testing.expectEqual(@as(u32, 32), c.query_pre_attn_scalar);
@@ -1023,8 +1207,7 @@ test "qwen4_exp config: the flat text pack parses with the family defaults and i
 
 test "qwen4_exp config: the recipe scales an unscaled rope, and a scaled one is offered nothing" {
     const c = try parseOk(tiny_text);
-    defer if (c.scaling_overrides) |d| gpa.free(d);
-    defer gpa.destroy(c);
+    defer freeConfig(c);
     const orig = c.max_position_embeddings;
     try testing.expect(!c.rope_yarn);
     try testing.expect(orig > 0 and c.scaling_window > orig and c.scaling_window <= yarn_ceiling);
@@ -1093,4 +1276,166 @@ test "qwen4_exp config: a K pack's trunk_quant and trellis n-gram table parse; a
         const v = parse(&dir, .of(json), .{}, null, true, &p);
         try testing.expect(v.code == .failed and std.mem.indexOf(u8, v.why.slice(), bad[1]) != null and p.private == null);
     }
+}
+
+fn makeTestLoopSidecar(
+    a: std.mem.Allocator,
+    hc: usize,
+    dim: usize,
+    core_start: u32,
+    core_end: u32,
+    num_passes: u32,
+    cd_omega: f32,
+    cd_ref: []const u8,
+) !struct { json: []u8, st: []u8 } {
+    const rank: usize = 2;
+    const hc_d = hc * dim;
+    const f32_len = hc_d * 4;
+    const a_len = 2 * hc_d * rank * 2;
+    const b_len = rank * hc_d * 2;
+    const pass_slots = num_passes - 1;
+    // workspace_entry.norm_s, norm_a, entry_a_t, entry_b_t + pass.{1..}(gs_tanh, gm, gm_tanh)
+    const f32_count = 2 + pass_slots * 3;
+    const payload_len = f32_count * f32_len + a_len + b_len;
+    const hdr = blk: {
+        var list = std.ArrayList(u8).empty;
+        errdefer list.deinit(a);
+        try list.append(a, '{');
+        var off: usize = 0;
+        inline for (.{ "workspace_entry.norm_s.weight", "workspace_entry.norm_a.weight" }) |name| {
+            if (off > 0) try list.append(a, ',');
+            try list.print(a, "\"{s}\":{{\"dtype\":\"F32\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ name, hc, dim, off, off + f32_len });
+            off += f32_len;
+        }
+        try list.print(a, ",\"workspace_entry.entry_a_t\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ 2 * hc_d, rank, off, off + a_len });
+        off += a_len;
+        try list.print(a, ",\"workspace_entry.entry_b_t\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ rank, hc_d, off, off + b_len });
+        off += b_len;
+        var p: u32 = 1;
+        while (p < num_passes) : (p += 1) {
+            inline for (.{ "gs_tanh", "gm", "gm_tanh" }) |sfx| {
+                try list.print(a, ",\"pass.{d}.workspace_entry.{s}\":{{\"dtype\":\"F32\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ p, sfx, hc, dim, off, off + f32_len });
+                off += f32_len;
+            }
+        }
+        try list.append(a, '}');
+        break :blk try list.toOwnedSlice(a);
+    };
+    defer a.free(hdr);
+
+    const st = try a.alloc(u8, 8 + hdr.len + payload_len);
+    errdefer a.free(st);
+    @memset(st, 0);
+    std.mem.writeInt(u64, st[0..8], @intCast(hdr.len), .little);
+    @memcpy(st[8 .. 8 + hdr.len], hdr);
+    // BF16 entries must not all stay 0 if validated finite (0 is finite in BF16).
+    var sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(st, &sha, .{});
+    const sha_hex = std.fmt.bytesToHex(sha, .lower);
+    const tensor_count: u32 = 4 + pass_slots * 3;
+    const json = try std.fmt.allocPrint(a,
+        \\{{"format":"mlx_serve_looped_qwen4_exp_v1","sha256":"{s}","num_passes":{d},"core_start":{d},"core_end":{d},"hc_count":{d},"hidden_size":{d},"mixer_layers":[],"mixer_source":"core_exit","s_hat_mode":"rms_match","delta_rms_match":true,"coda_lora_layers":0,"loop_cd_omega":{d:.3},"loop_cd_ref":"{s}","loop_cd_rms_mode":"per_stream","dtype":"bfloat16","tensor_count":{d}}}
+    , .{ sha_hex, num_passes, core_start, core_end, hc, dim, cd_omega, cd_ref, tensor_count });
+    return .{ .json = json, .st = st };
+}
+
+test "qwen4_exp config: looped pack reports totalVisits layout, cache namespace, and disables batching" {
+    const a = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pack/loop");
+    try tmp.dir.createDirPath(io, "alt_loop");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/config.json", .data = tiny_text });
+
+    const b1 = try makeTestLoopSidecar(a, 4, 64, 1, 3, 3, 0.0, "first");
+    defer {
+        a.free(b1.json);
+        a.free(b1.st);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/loop/loop_adapter_mlx.json", .data = b1.json });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/loop/loop_adapter_mlx.safetensors", .data = b1.st });
+
+    const b2 = try makeTestLoopSidecar(a, 4, 64, 1, 3, 2, 0.25, "prev");
+    defer {
+        a.free(b2.json);
+        a.free(b2.st);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "alt_loop/loop_adapter_mlx.json", .data = b2.json });
+    try tmp.dir.writeFile(io, .{ .sub_path = "alt_loop/loop_adapter_mlx.safetensors", .data = b2.st });
+
+    var rbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = rbuf[0..try tmp.dir.realPath(io, &rbuf)];
+    const pack_dir = try std.fs.path.join(a, &.{ root, "pack" });
+    defer a.free(pack_dir);
+    const alt_dir = try std.fs.path.join(a, &.{ root, "alt_loop" });
+    defer a.free(alt_dir);
+
+    const files = [_]fixture.File{
+        .{ .name = "config.json", .bytes = tiny_text },
+        .{ .name = "loop/loop_adapter_mlx.json", .bytes = b1.json },
+        .{ .name = "loop/loop_adapter_mlx.safetensors", .bytes = b1.st },
+    };
+    const mem: fixture.MemDir = .{ .files = &files };
+    const pd = mem.packDir();
+
+    const s_auto = try std.fmt.allocPrint(a, "{{\"model_dir\":\"{s}\"}}", .{pack_dir});
+    defer a.free(s_auto);
+
+    // Active T=3 via <model>/loop/ auto-detect.
+    var p3: abi.Parsed = .{};
+    const v3 = parse(&pd, .of(tiny_text), .of(s_auto), null, false, &p3);
+    try testing.expect(v3.isOk());
+    defer freeParsed(&p3);
+    try testing.expectEqual(@as(u32, 8), p3.shell.num_hidden_layers);
+    try testing.expectEqual(@as(u32, 8), p3.cache.ssm_state.entries);
+    try testing.expect(!p3.caps.batches_decode);
+    try testing.expectEqual(abi.MtpLayout.none, p3.spec.mtp_layout);
+    try testing.expect(p3.cache.layout_namespace.len > "gdn-f32-state-v1".len);
+
+    // Partial depth override (T=2) via forwarded cli_loop changes totalVisits and cache namespace.
+    const s_cli2 = try std.fmt.allocPrint(a, "{{\"model_dir\":\"{s}\",\"cli_loop\":{{\"depth\":2,\"cd_omega\":0.15,\"cd_ref\":\"prev\"}}}}", .{pack_dir});
+    defer a.free(s_cli2);
+    var p2: abi.Parsed = .{};
+    try testing.expect(parse(&pd, .of(tiny_text), .of(s_cli2), null, false, &p2).isOk());
+    defer freeParsed(&p2);
+    try testing.expectEqual(@as(u32, 6), p2.shell.num_hidden_layers);
+    try testing.expect(!p2.caps.batches_decode);
+    try testing.expect(!std.mem.eql(u8, p3.cache.layout_namespace.slice(), p2.cache.layout_namespace.slice()));
+
+    // span != null with active loop refuses with LoopDistributedUnsupported.
+    var p_dist: abi.Parsed = .{};
+    const v_dist = parse(&pd, .of(tiny_text), .of(s_auto), &.{ .first = 0, .count = 4 }, false, &p_dist);
+    try testing.expect(v_dist.code == .failed);
+    try testing.expect(std.mem.indexOf(u8, v_dist.why.slice(), "LoopDistributedUnsupported") != null);
+
+    // T=1 keeps stock visits, batching, MTP, and stock layout_namespace.
+    const s_t1 = try std.fmt.allocPrint(a, "{{\"model_dir\":\"{s}\",\"loop_depth\":1}}", .{pack_dir});
+    defer a.free(s_t1);
+    var p1: abi.Parsed = .{};
+    try testing.expect(parse(&pd, .of(tiny_text), .of(s_t1), null, false, &p1).isOk());
+    defer freeParsed(&p1);
+    try testing.expectEqual(@as(u32, 4), p1.shell.num_hidden_layers);
+    try testing.expect(p1.caps.batches_decode);
+    try testing.expectEqual(abi.MtpLayout.in_checkpoint, p1.spec.mtp_layout);
+    try testing.expectEqualStrings("gdn-f32-state-v1", p1.cache.layout_namespace.slice());
+
+    // cli_loop path overrides settings "loop": "off" and auto-detect.
+    const s_alt = try std.fmt.allocPrint(a, "{{\"model_dir\":\"{s}\",\"loop\":\"off\",\"cli_loop\":{{\"path\":\"{s}\"}}}}", .{ pack_dir, alt_dir });
+    defer a.free(s_alt);
+    var p_alt: abi.Parsed = .{};
+    try testing.expect(parse(&pd, .of(tiny_text), .of(s_alt), null, false, &p_alt).isOk());
+    defer freeParsed(&p_alt);
+    try testing.expectEqual(@as(u32, 6), p_alt.shell.num_hidden_layers);
+    try testing.expect(!std.mem.eql(u8, p2.cache.layout_namespace.slice(), p_alt.cache.layout_namespace.slice()));
+
+    // cli_loop off suppresses auto-detect and settings.
+    const s_off = try std.fmt.allocPrint(a, "{{\"model_dir\":\"{s}\",\"cli_loop\":{{\"off\":true}}}}", .{pack_dir});
+    defer a.free(s_off);
+    var p_off: abi.Parsed = .{};
+    try testing.expect(parse(&pd, .of(tiny_text), .of(s_off), null, false, &p_off).isOk());
+    defer freeParsed(&p_off);
+    try testing.expectEqual(@as(u32, 4), p_off.shell.num_hidden_layers);
+    try testing.expect(p_off.caps.batches_decode);
 }

@@ -25,6 +25,11 @@ pub fn applyModelSettings(config: *ModelConfig, chat_config: *ChatConfig, o: *mo
     config.stream_experts_override = o.stream_experts;
     config.drafter_override = o.drafter;
     o.drafter = null;
+    config.loop_depth_override = o.loop_depth;
+    config.loop_override = o.loop;
+    o.loop = null;
+    config.loopcd_override = o.loopcd;
+    o.loopcd = null;
     chat_config.chat_template_kwargs = o.chat_template_kwargs;
     o.chat_template_kwargs = null;
 }

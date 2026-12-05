@@ -41,10 +41,15 @@ fn engineConfig(p: *const abi.Parsed) model_mod.ModelConfig {
 
 pub fn bill(p: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
     const cfg = engineConfig(p);
+    const c = qconfig.of(p);
+    var attn_cfg = cfg;
+    attn_cfg.full_attention_interval = 0;
+    attn_cfg.num_hidden_layers = c.attnVisits();
     out.* = .{
-        .fixed_slot_bytes = cfg.qsaRingBytes(),
-        .state_per_token = bills.statePerTokenBilled(&cfg),
-        .ssm_checkpoint = cfg.ssmCheckpointBytes(),
+        .kv_per_token = attn_cfg.kvBytesPerToken(),
+        .fixed_slot_bytes = attn_cfg.qsaRingBytes(),
+        .state_per_token = bills.statePerTokenBilled(&attn_cfg),
+        .ssm_checkpoint = qconfig.ssmCheckpointBytes(c),
         .prefill_bytes = &prefillBytes,
         .batched_kv_len = &batchedKvLen,
     };
@@ -140,4 +145,98 @@ test "qsaMaskBytes: a qwen4_exp twin bills the QSA mask and steps a rung the qwe
     const ceiling = weights + (twin_bill + q4_bill) / 2 * 4;
     try t.expectEqual(@as(u32, 8192), resolvePrefillChunk(&twin, 16, ceiling, weights, 0, 0));
     try t.expectEqual(@as(u32, 4096), resolvePrefillChunk(&q4, 16, ceiling, weights, 0, 0));
+}
+
+test "qwen4_exp bill: looped pack scales slot billing by visits" {
+    const t = std.testing;
+    const a = t.allocator;
+    const fixture = @import("../../sdk/testing/fixture.zig");
+
+    // Stock unlooped 4-layer pack: layers 1, 3 are full attention (2 full, 2 linear).
+    const stock_mem: fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = qconfig.tiny_text }} };
+    const stock_dir = stock_mem.packDir();
+    var p_stock: abi.Parsed = .{};
+    try t.expect(qconfig.parse(&stock_dir, .of(qconfig.tiny_text), .{}, null, true, &p_stock).isOk());
+    defer qconfig.freeParsed(&p_stock);
+    var b_stock: abi.Bill = .{};
+    bill(&p_stock, &.{ .context = 65536 }, &b_stock);
+
+    // Build a valid T=3 loop sidecar over core 1..3 -> 8 visits (4 full, 4 linear = 2x stock).
+    const hc: usize = 4;
+    const dim: usize = 64;
+    const rank: usize = 2;
+    const hc_d = hc * dim;
+    const f32_len = hc_d * 4;
+    const a_len = 2 * hc_d * rank * 2;
+    const b_len = rank * hc_d * 2;
+    const payload_len = (2 + 2 * 3) * f32_len + a_len + b_len;
+    var hdr = std.ArrayList(u8).empty;
+    defer hdr.deinit(a);
+    try hdr.append(a, '{');
+    var off: usize = 0;
+    inline for (.{ "workspace_entry.norm_s.weight", "workspace_entry.norm_a.weight" }) |name| {
+        if (off > 0) try hdr.append(a, ',');
+        try hdr.print(a, "\"{s}\":{{\"dtype\":\"F32\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ name, hc, dim, off, off + f32_len });
+        off += f32_len;
+    }
+    try hdr.print(a, ",\"workspace_entry.entry_a_t\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ 2 * hc_d, rank, off, off + a_len });
+    off += a_len;
+    try hdr.print(a, ",\"workspace_entry.entry_b_t\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ rank, hc_d, off, off + b_len });
+    off += b_len;
+    for ([_]u32{ 1, 2 }) |p| {
+        inline for (.{ "gs_tanh", "gm", "gm_tanh" }) |sfx| {
+            try hdr.print(a, ",\"pass.{d}.workspace_entry.{s}\":{{\"dtype\":\"F32\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ p, sfx, hc, dim, off, off + f32_len });
+            off += f32_len;
+        }
+    }
+    try hdr.append(a, '}');
+    const st = try a.alloc(u8, 8 + hdr.items.len + payload_len);
+    defer a.free(st);
+    @memset(st, 0);
+    std.mem.writeInt(u64, st[0..8], @intCast(hdr.items.len), .little);
+    @memcpy(st[8 .. 8 + hdr.items.len], hdr.items);
+    var sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(st, &sha, .{});
+    const sha_hex = std.fmt.bytesToHex(sha, .lower);
+    const mjson = try std.fmt.allocPrint(a,
+        \\{{"format":"mlx_serve_looped_qwen4_exp_v1","sha256":"{s}","num_passes":3,"core_start":1,"core_end":3,"hc_count":4,"hidden_size":64,"mixer_layers":[],"mixer_source":"core_exit","s_hat_mode":"rms_match","delta_rms_match":true,"coda_lora_layers":0,"loop_cd_omega":0,"loop_cd_ref":"first","loop_cd_rms_mode":"per_stream","dtype":"bfloat16","tensor_count":10}}
+    , .{sha_hex});
+    defer a.free(mjson);
+
+    const loop_mem: fixture.MemDir = .{ .files = &.{
+        .{ .name = "config.json", .bytes = qconfig.tiny_text },
+        .{ .name = "loop/loop_adapter_mlx.json", .bytes = mjson },
+        .{ .name = "loop/loop_adapter_mlx.safetensors", .bytes = st },
+    } };
+    const loop_dir = loop_mem.packDir();
+    var p_loop: abi.Parsed = .{};
+    try t.expect(qconfig.parse(&loop_dir, .of(qconfig.tiny_text), .{}, null, false, &p_loop).isOk());
+    defer qconfig.freeParsed(&p_loop);
+    var b_loop: abi.Bill = .{};
+    bill(&p_loop, &.{ .context = 65536 }, &b_loop);
+
+    try t.expectEqual(b_stock.kv_per_token * 2, b_loop.kv_per_token);
+    try t.expect(b_loop.kv_per_token > 0);
+    try t.expectEqual(b_stock.fixed_slot_bytes * 2, b_loop.fixed_slot_bytes);
+    try t.expectEqual(b_stock.state_per_token * 2, b_loop.state_per_token);
+    try t.expectEqual(b_stock.ssm_checkpoint * 2, b_loop.ssm_checkpoint);
+
+    // Engine ModelConfig with bound looped plugin reads visit-scaled bills while keeping physical num_hidden_layers.
+    const plugin_cfg = @import("../../engines/mlx/plugin/config.zig");
+    var mc = try toModelConfig(a, qconfig.of(&p_loop), null);
+    defer mc.deinit(a);
+    var binding: plugin_cfg.Binding = .{
+        .table = &@import("plugin.zig").table,
+        .parsed = p_loop,
+    };
+    binding.readBillTerms();
+    mc.plugin = &binding;
+    defer mc.plugin = null;
+    try t.expectEqual(@as(u32, 4), mc.num_hidden_layers);
+    try t.expectEqual(@as(u32, 8), mc.cacheLayerCount());
+    try t.expectEqual(b_loop.kv_per_token, mc.kvBytesPerToken());
+    try t.expectEqual(b_loop.fixed_slot_bytes, mc.qsaRingBytes());
+    try t.expectEqual(b_loop.state_per_token, bills.statePerTokenBilled(&mc));
+    try t.expectEqual(b_loop.ssm_checkpoint, mc.ssmCheckpointBytes());
+    try t.expect(!bills.mtpHeadBilled(&mc));
 }
