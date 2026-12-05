@@ -62,6 +62,10 @@ const TokenizerKind = struct {
         \\"unk_token":"<unk>","fuse_unk":true,"byte_fallback":true,
     ;
 
+    const qwen35_head =
+        \\"pre_tokenizer":{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}]},
+    ;
+
     fn of(f: *const gguf.File) ?TokenizerKind {
         const model = f.getString("tokenizer.ggml.model") orelse return null;
         return ofNames(model, f.getString("general.architecture"), f.getString("tokenizer.ggml.pre"));
@@ -107,9 +111,9 @@ const TokenizerKind = struct {
         \\"pre_tokenizer":{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"\\p{N}{1,3}"},"behavior":"Isolated","invert":false},{"type":"Split","pattern":{"Regex":"[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+"},"behavior":"Isolated","invert":false},{"type":"Split","pattern":{"Regex":"[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}]},
         \\"decoder":{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true},
         };
-        if (std.mem.eql(u8, model, "gpt2") and std.mem.eql(u8, pre, "qwen35")) return .{ .head =
-        \\"pre_tokenizer":{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}]},
-        };
+        if (std.mem.eql(u8, model, "gpt2") and std.mem.eql(u8, pre, "qwen35")) return .{ .head = qwen35_head };
+        // Qwen4: Qwen3.5's split over a tiktoken vocab, whole-word tokens ahead of the merges.
+        if (std.mem.eql(u8, model, "gpt2") and std.mem.eql(u8, pre, "qwen4")) return .{ .head = qwen35_head, .model_fields = "\"ignore_merges\":true," };
         return null;
     }
 };
@@ -317,6 +321,14 @@ test "Llama 4's and Inkling 2's pre-tokenizers read as GPT-4o's, Flint's keeps i
     try std.testing.expectEqualStrings("\\p{N}{1,3}", splits[0].object.get("pattern").?.object.get("Regex").?.string);
     try std.testing.expectEqualStrings("[\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}]+", splits[1].object.get("pattern").?.object.get("Regex").?.string);
     try std.testing.expect(TokenizerKind.ofNames("gpt2", "flint", "llama-bpe") == null);
+}
+
+test "Qwen4's pre-tokenizer is Qwen3.5's split with whole-word tokens ahead of the merges" {
+    const q35 = TokenizerKind.ofNames("gpt2", "qwen35", "qwen35").?;
+    const q4 = TokenizerKind.ofNames("gpt2", "qwen4exp", "qwen4").?;
+    try std.testing.expectEqualStrings(q35.head, q4.head);
+    try std.testing.expectEqualStrings("", q35.model_fields);
+    try std.testing.expectEqualStrings("\"ignore_merges\":true,", q4.model_fields);
 }
 
 test "DeepSeek-V4.1's image placeholder stays one token when the DS4 converter types it as a normal one" {

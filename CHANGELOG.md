@@ -1,5 +1,33 @@
 # Changelog
 
+## v26.12.2 — Faster Qwen4
+
+### Highlights
+
+- **Qwen4-35B-A3B gets faster.** It reads prompts 10% faster, eight users at once decode 27% faster, and its first token now lands sooner than on oMLX. On M5 its prompt reading and draft checks run on the NAX kernels, and past 128K tokens its draft head reads a recent 8K window so long chats keep their speed (thanks @cowboycoderhq).
+
+- **Qwen4 GGUFs on the MLX path.** unsloth's Qwen4-35B-A3B GGUF sets load with `--mlx-gguf`.
+
+- **ACE-Step songs come 1.5-1.65x faster**, from fused audio-decoder and DiT kernels and a faster sliding-window attention (thanks @ivanfioravanti).
+
+- **Tensor parallelism for outside model plugins.** `--dist tensor` spreads an outside plugin's model across 2 or more Macs, with headless drafters, and EXL3 packs keep their full-precision scales (thanks @STRML).
+
+### Fixes
+
+- **Models load from external and network drives.** A slow disk no longer makes macOS cut the GPU off in a model's first seconds, and weights still load only as they are needed (thanks @minitechnik, @altoption, @Rdx-ai-art).
+- **Hermes installs in the Agent Sandbox.** The sandbox's Linux files now live on a hidden case-sensitive volume, so packages whose file names differ only in case install intact; an existing sandbox moves over on its own (thanks @Rastafabisch).
+- **Leaner memory.** Freed memory goes back to macOS, an unloaded model drops its tokenizer, and a resumed download checks free disk first (thanks @zjinh).
+- **Answers and APIs come out right.** Hunyuan3D's half-precision path is fixed (thanks @brandondyal), `/v1/models` is valid JSON again for YaRN models (thanks @remydlc, @dmumber), and a launch LoRA's prompt cache no longer mixes adapter scales (thanks @h9q2cyxvgm-ui).
+- **A steadier server and app.** The SSD cache writes a conversation once it goes quiet, a redirected log keeps every line, and the Chinese UI is complete (thanks @zjinh).
+
+### Thank you
+
+Everyone below helped make this release with code, fixes or bug reports. Thank you!
+
+@altoption, @brandondyal, @cowboycoderhq, @davidtai, @dmumber, @h9q2cyxvgm-ui, @ivanfioravanti, @minitechnik, @Rastafabisch, @Rdx-ai-art, @remydlc, @STRML, @zjinh
+
+---
+
 ## v26.12.1 — Qwen4, LoRA Adapters, Ming-Image, HeartMuLa Songs, Multi-Mac Pipelines
 
 - **Qwen4 is here.** Qwen4-35B-A3B and the rest of the Qwen4 family run straight from Qwen's BF16 release, mlx-community's 3, 4 and 6-bit packs, oMLX's oQ packs with their MTP draft head, or our 8-bit pack, with image and video input, a 1M-token context, tool calls and Qwen4's reasoning efforts (xhigh, high, low, off). Its n-gram table is read from disk instead of loaded, so the 4-bit pack fits a 32 GB Mac and the app recommends the 8-bit pack on 64 GB (thanks @STRML).

@@ -494,6 +494,9 @@ pub const LoadCtx = extern struct {
     /// The kind of `stream` (`StreamKind`): the host states it from the stream it hands this load, so a load never
     /// guesses its device from the process. Read through `streamKind`.
     stream_kind: StreamKind = .gpu,
+    /// Tensor-parallel collectives for a `ModelTable.dist` plugin loaded on a `--dist tensor` group; null otherwise.
+    /// Read through `distOps()` so older hosts that predate this field read null.
+    dist: ?*const DistOps = null,
 
     /// The decode phase's room: `stream_room_decode`, or `stream_room` from a host that sets none or predates it.
     pub fn decodeRoom(c: *const LoadCtx) u64 {
@@ -535,6 +538,11 @@ pub const LoadCtx = extern struct {
     pub fn streamKind(c: *const LoadCtx) ?StreamKind {
         if (c.size < @offsetOf(LoadCtx, "stream_kind") + @sizeOf(StreamKind)) return null;
         return c.stream_kind;
+    }
+    /// Tensor-parallel collective table (`dist`), or null when not loaded in tensor-parallel mode or on an older host.
+    pub fn distOps(c: *const LoadCtx) ?*const DistOps {
+        if (c.size < @offsetOf(LoadCtx, "dist") + @sizeOf(?*const DistOps)) return null;
+        return c.dist;
     }
 };
 
@@ -648,6 +656,33 @@ test "abi plugin: LoadCtx's bank fit key reads null past an older host's struct 
     c.size = @sizeOf(LoadCtx);
     c.bank_fit_key = .{};
     try std.testing.expect(c.fitKey() == null);
+}
+
+test "abi plugin: LoadCtx.distOps and DistHooks.supportsTensor return null/false past older structs" {
+    const dir: PackDir = undefined;
+    const parsed: Parsed = .{};
+    const ops: DistOps = .{ .rank = 1, .world_size = 4, .all_sum = undefined, .all_gather = undefined };
+    var c: LoadCtx = .{ .model_dir = .{}, .dir = &dir, .parsed = &parsed, .dist = &ops };
+    try std.testing.expectEqual(@as(?*const DistOps, &ops), c.distOps());
+    c.size = @offsetOf(LoadCtx, "dist");
+    try std.testing.expect(c.distOps() == null);
+
+    const T = struct {
+        fn plan(_: *const Parsed, _: u32, _: [*]LayerSpan, _: u32) callconv(.c) u32 {
+            return 0;
+        }
+        fn serve(_: *anyopaque, _: *const Forward, _: *ForwardOut) callconv(.c) Verdict {
+            return .ok;
+        }
+        fn sup(_: *const Parsed, hosts: u32) callconv(.c) bool {
+            return hosts == 4;
+        }
+    };
+    var dh: DistHooks = .{ .plan = &T.plan, .serve = &T.serve, .supports_tensor = &T.sup };
+    try std.testing.expect(dh.supportsTensor(&parsed, 4));
+    try std.testing.expect(!dh.supportsTensor(&parsed, 3));
+    dh.size = @offsetOf(DistHooks, "supports_tensor");
+    try std.testing.expect(!dh.supportsTensor(&parsed, 4));
 }
 
 pub const Mode = enum(u8) { prefill, decode, verify, batched_rows };
@@ -1256,12 +1291,34 @@ pub const EmbedHooks = extern struct {
     project: ?*const fn (m: *anyopaque, pooled: Array, out: *Array) callconv(.c) Verdict = null,
 };
 
+/// Collective operations handed to a `ModelTable.dist` plugin loaded on a `--dist tensor` group (`LoadCtx.dist`).
+/// The pointers inside remain valid until `ModelTable.unload` returns; plugins may copy this struct by value.
+pub const DistOps = extern struct {
+    size: u32 = @sizeOf(DistOps),
+    ctx: ?*anyopaque = null,
+    rank: u32 = 0,
+    world_size: u32 = 1,
+    /// Elementwise sum of `x` across every rank in the group; returns a new owned `Array` reference in `out`.
+    all_sum: *const fn (ctx: ?*anyopaque, x: Array, out: *Array) callconv(.c) Verdict,
+    /// Concatenates every rank's `x` on axis 0 in rank order; returns a new owned `Array` reference in `out`.
+    all_gather: *const fn (ctx: ?*anyopaque, x: Array, out: *Array) callconv(.c) Verdict,
+};
+
 pub const DistHooks = extern struct {
     size: u32 = @sizeOf(DistHooks),
     /// Optional plugin-side split advisory into `out`; the host currently partitions by free memory (`chooseSplits`).
     plan: *const fn (p: *const Parsed, hosts: u32, out: [*]LayerSpan, cap: u32) callconv(.c) u32,
-    /// This machine's part of a forward.
+    /// This machine's part of a pipeline forward.
     serve: *const fn (m: *anyopaque, f: *const Forward, out: *ForwardOut) callconv(.c) Verdict,
+    /// Whether this parsed model can be tensor-sharded across `hosts` ranks (every sharded dim divides evenly).
+    /// Null = pipeline-only plugin. Read through `supportsTensor`.
+    supports_tensor: ?*const fn (p: *const Parsed, hosts: u32) callconv(.c) bool = null,
+
+    pub fn supportsTensor(d: *const DistHooks, p: *const Parsed, hosts: u32) bool {
+        if (d.size < @offsetOf(DistHooks, "supports_tensor") + @sizeOf(?*const fn (*const Parsed, u32) callconv(.c) bool)) return false;
+        const f = d.supports_tensor orelse return false;
+        return f(p, hosts);
+    }
 };
 
 /// A layer projection the engine reads beside the forward (`WeightHooks.layer_weight`).

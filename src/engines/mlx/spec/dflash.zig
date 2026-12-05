@@ -29,15 +29,15 @@ const capAcceptedForTokenBudget = @import("verify.zig").capAcceptedForTokenBudge
 const dflashTraceEnabled = @import("mtp/trace.zig").dflashTraceEnabled;
 const dflashTreeNodes = @import("dflash_tree.zig").dflashTreeNodes;
 const filteredProbsBlock = @import("../sampling/spec_sampling.zig").filteredProbsBlock;
+const mtp_acceptance = @import("../../../sdk/spec/mtp_acceptance.zig");
+const mtpBatchedAcceptGraph = @import("mtp/batched_graph.zig").mtpBatchedAcceptGraph;
+const MtpBatchedGraph = @import("mtp/batched_graph.zig").MtpBatchedGraph;
 const mtpDepthPolicy = @import("mtp/ev_plan.zig").mtpDepthPolicy;
-const pldOneHotRow = @import("../sampling/spec_sampling.zig").pldOneHotRow;
-const probAt = @import("../sampling/spec_sampling.zig").probAt;
+const probsAllPositions = @import("../sampling/spec_sampling.zig").probsAllPositions;
 const probsAtLastPos = @import("../sampling/spec_sampling.zig").probsAtLastPos;
 const sampleFromProbs = @import("../sampling/spec_sampling.zig").sampleFromProbs;
-const sampleResidual = @import("../sampling/spec_sampling.zig").sampleResidual;
 const selectorQRow = @import("../sampling/spec_sampling.zig").selectorQRow;
 const sliceProbRow = @import("../sampling/spec_sampling.zig").sliceProbRow;
-const specAcceptProb = @import("mtp/depth.zig").specAcceptProb;
 const specDecodeUnsupported = @import("verify.zig").specDecodeUnsupported;
 const verifyArgmax = @import("verify.zig").verifyArgmax;
 
@@ -567,23 +567,54 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
 
     // ── Phase 3: decide the longest accepted prefix ──
     const vl_shape = mlx.getShape(verify_logits);
-    var per_pos_logits: ?[]mlx.mlx_array = null;
-    var per_pos_logits_n: usize = 0;
-    defer if (per_pos_logits) |slots| {
-        for (slots[0..per_pos_logits_n]) |arr| _ = mlx.mlx_array_free(arr);
-        allocator.free(slots);
-    };
+    var batched_accept: ?MtpBatchedGraph = null;
+    defer if (batched_accept) |*bg| bg.deinit();
     if (stochastic) {
-        const slots = try allocator.alloc(mlx.mlx_array, bs);
-        per_pos_logits = slots;
-        const slice_strides = [_]c_int{ 1, 1, 1 };
-        for (slots, 0..) |*slot, idx| {
-            slot.* = mlx.mlx_array_new();
-            per_pos_logits_n = idx + 1;
-            const start = [_]c_int{ 0, @intCast(idx), 0 };
-            const stop = [_]c_int{ vl_shape[0], @as(c_int, @intCast(idx)) + 1, vl_shape[2] };
-            try mlx.check(mlx.mlx_slice(slot, verify_logits, &start, 3, &stop, 3, &slice_strides, 3, s));
+        const probs_all = try probsAllPositions(verify_logits, self.sampling, s);
+        defer _ = mlx.mlx_array_free(probs_all);
+
+        const draft_arrs = try allocator.alloc(mlx.mlx_array, m);
+        var draft_arrs_n: usize = 0;
+        defer {
+            for (draft_arrs[0..draft_arrs_n]) |arr| _ = mlx.mlx_array_free(arr);
+            allocator.free(draft_arrs);
         }
+        var draft_flat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(draft_flat);
+        try mlx.check(mlx.mlx_reshape(&draft_flat, draft_ids, &[_]c_int{@intCast(m)}, 1, s));
+        for (draft_arrs, 0..) |*slot, idx| {
+            slot.* = mlx.mlx_array_new();
+            draft_arrs_n = idx + 1;
+            const idx_c: c_int = @intCast(idx);
+            try mlx.check(mlx.mlx_slice(slot, draft_flat, &[_]c_int{idx_c}, 1, &[_]c_int{idx_c + 1}, 1, &[_]c_int{1}, 1, s));
+        }
+
+        var q_rows: ?[]mlx.mlx_array = null;
+        var q_rows_n: usize = 0;
+        defer if (q_rows) |rows| {
+            for (rows[0..q_rows_n]) |arr| _ = mlx.mlx_array_free(arr);
+            allocator.free(rows);
+        };
+        if (draft_q.ctx != null or sel_path != null) {
+            const rows = try allocator.alloc(mlx.mlx_array, m);
+            q_rows = rows;
+            for (rows, 0..) |*slot, idx| {
+                slot.* = if (draft_q.ctx != null)
+                    try sliceProbRow(draft_q, @intCast(idx), s)
+                else
+                    try selectorQRow(sel_path.?, idx, m_draft, vl_shape[2], s);
+                q_rows_n = idx + 1;
+            }
+        }
+
+        batched_accept = try mtpBatchedAcceptGraph(
+            probs_all,
+            draft_arrs,
+            if (q_rows) |rows| rows else null,
+            m,
+            self.nextDraw(),
+            s,
+        );
     }
     // Committed entries: masked like every other block decoder's.
     var verify_argmax: CommittedArgmax = .{};
@@ -604,7 +635,13 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
         const eval_vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(eval_vec);
         _ = mlx.mlx_vector_array_append_value(eval_vec, draft_ids);
-        if (!stochastic) _ = mlx.mlx_vector_array_append_value(eval_vec, verify_argmax.lazy());
+        if (batched_accept) |*bg| {
+            _ = mlx.mlx_vector_array_append_value(eval_vec, bg.accept_p);
+            if (bg.accept_q.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, bg.accept_q);
+            _ = mlx.mlx_vector_array_append_value(eval_vec, bg.corr_samples);
+        } else {
+            _ = mlx.mlx_vector_array_append_value(eval_vec, verify_argmax.lazy());
+        }
         try mlx.check(mlx.mlx_async_eval(eval_vec));
     }
     var drafts = try allocator.alloc(u32, m);
@@ -619,26 +656,16 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
     if (!stochastic) try mlx.check(mlx.mlx_array_eval(verify_argmax.lazy()));
 
     var accepted: u32 = 0;
-    if (stochastic) {
-        var k: u32 = 0;
-        while (k < m) : (k += 1) {
-            const target_p = try probsAtLastPos(per_pos_logits.?[k], self.sampling, s);
-            defer _ = mlx.mlx_array_free(target_p);
-            const p_draft = try probAt(target_p, drafts[k], s);
-            const accept_prob: f32 = if (draft_q.ctx != null) blk: {
-                const q_row = try sliceProbRow(draft_q, k, s);
-                defer _ = mlx.mlx_array_free(q_row);
-                break :blk specAcceptProb(p_draft, try probAt(q_row, drafts[k], s));
-            } else if (sel_path) |sp| blk: {
-                // Selector-sampled draft: q is the traced step's own
-                // candidate softmax — exact, no GPU read.
-                const kk = sp.cand_ids.len / @as(usize, m_draft);
-                break :blk specAcceptProb(p_draft, sp.q.?[@as(usize, k) * kk + sp.chosen_idx[k]]);
-            } else @min(1.0, p_draft);
-            const u: f32 = self.prng.random().float(f32);
-            if (u >= accept_prob) break;
-            accepted += 1;
+    if (batched_accept) |*bg| {
+        try mlx.check(mlx.mlx_array_eval(bg.accept_p));
+        const p_data = mlx.mlx_array_data_float32(bg.accept_p) orelse return error.MlxArrayDataNull;
+        var q_data: ?[]const f32 = null;
+        if (bg.accept_q.ctx != null) {
+            try mlx.check(mlx.mlx_array_eval(bg.accept_q));
+            const q_ptr = mlx.mlx_array_data_float32(bg.accept_q) orelse return error.MlxArrayDataNull;
+            q_data = q_ptr[0..m];
         }
+        accepted = mtp_acceptance.exactPrefix(p_data[0..m], q_data, null, &self.prng);
     } else {
         const argmax_data = try verify_argmax.ids(1 + m);
         var k: u32 = 0;
@@ -661,25 +688,10 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
     if (serial) self.sampling.draw = self.generated_ids.items.len + accepted + 2;
 
     const next_pending: u32 = blk: {
-        if (stochastic) {
-            const correction_logits = per_pos_logits.?[accepted];
-            const probs = try probsAtLastPos(correction_logits, self.sampling, s);
-            defer _ = mlx.mlx_array_free(probs);
-            if (accepted < m) {
-                // norm(max(0, p − q)) against the q the draft was drawn
-                // from — a one-hot here is the WRONG residual for a
-                // sampled draft, and wrong silently.
-                const q_row = if (draft_q.ctx != null)
-                    try sliceProbRow(draft_q, accepted, s)
-                else if (sel_path) |sp|
-                    try selectorQRow(sp, accepted, m_draft, vl_shape[2], s)
-                else
-                    try pldOneHotRow(drafts[accepted], vl_shape[2], s);
-                defer _ = mlx.mlx_array_free(q_row);
-                break :blk try sampleResidual(probs, q_row, self.correctionDraw(accepted), s);
-            } else {
-                break :blk try sampleFromProbs(probs, self.correctionDraw(accepted), s);
-            }
+        if (batched_accept) |*bg| {
+            try mlx.check(mlx.mlx_array_eval(bg.corr_samples));
+            const corr_data = mlx.mlx_array_data_int32(bg.corr_samples) orelse return error.MlxArrayDataNull;
+            break :blk @intCast(corr_data[accepted]);
         } else {
             const argmax_data = try verify_argmax.ids(1 + m);
             break :blk @intCast(argmax_data[accepted]);
@@ -1374,6 +1386,7 @@ fn policyArm(arm: PolicyArm, serial: []const u32) !dflash_policy.PositionStats {
     if (arm.copy) try testing.expect(gen.dflash_copies > 0);
     try testing.expect(!gen.spec_disabled_runtime);
     try testing.expectEqual(@as(usize, want), got.items.len);
+    try testing.expectEqual(want, gen.completion_tokens);
     if (!arm.sampled) for (reference, got.items) |a, b| try testing.expectEqual(a, b);
     // The scheduler settles the context to the committed prefix, whatever lookahead the run ended on.
     const committed = prompt.len + gen.generated_ids.items.len - gen.unforwarded_tail;
@@ -1409,9 +1422,11 @@ test "dflash: the round policy runs plain rounds between drafted ones, the strea
         for (&serial) |*t| t.* = (try gen.next(allocator)).?;
     }
 
-    // The v1 block drafter verifies its whole block.
+    // The v1 block drafter verifies its whole block (greedy and sampled).
     const v1 = try policyArm(.{ .v2 = false }, &serial);
     try testing.expect(v1.rows[4] > 0);
+    const v1_sampled = try policyArm(.{ .v2 = false, .sampled = true }, &serial);
+    try testing.expect(v1_sampled.rows[4] > 0);
     // The DFlash2 selector: two rows of a three-draft block, then the whole block once it is trusted.
     const two = try policyArm(.{ .v2 = true, .pin_rows = 2 }, &serial);
     try testing.expect(two.rows[2] > 0 and two.rows[3] == 0 and two.rows[4] == 0);

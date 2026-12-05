@@ -136,7 +136,7 @@ fn replThreadMain(allocator: std.mem.Allocator, io: std.Io, port: u16) void {
 
 fn printUsage(io: std.Io) void {
     var stdout_buf: [4096]u8 = undefined;
-    var stdout_w = std.Io.File.stdout().writer(io, &stdout_buf);
+    var stdout_w = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     stdout_w.interface.writeAll(
         \\mlx-serve — MLX inference server for Apple Silicon
         \\
@@ -379,8 +379,8 @@ fn printUsage(io: std.Io) void {
         \\  --mtp-history-window <n>
         \\                      MTP prefill-history window: prompts forwarding
         \\                        more than 16384 tokens only build head history
-        \\                        for the last <n> (default: 0 = full history;
-        \\                        windowing costs acceptance on stock Qwen heads).
+        \\                        for the last <n> (default: 0 = full history, or
+        \\                        8192 past 128K on QSA models; pass 0 to force full).
         \\  --kv-quant <mode>   KV-cache quantization scheme:
         \\                        off (default), 4, 8     — affine group quant.
         \\                          Per-request override via the `kv_quant`
@@ -743,6 +743,7 @@ pub fn main(init: std.process.Init) !void {
             arg_start = 2;
             use_default_models_root = true;
         } else if (std.mem.eql(u8, cmd, "worker")) {
+            @import("host/plugins/loader.zig").loadAtStartup(io, allocator, &@import("plugins/registry.zig").entries, false, @import("mlx_stamp").bytes);
             if (mlx_engine.api().cluster_worker(io, allocator, args[2..]) != null) std.process.exit(1);
             return;
         } else if (std.mem.eql(u8, cmd, "dist-probe")) {
@@ -872,7 +873,7 @@ pub fn main(init: std.process.Init) !void {
                 .ds4_commit = build_options.ds4_commit,
             };
             var ver_buf: [512]u8 = undefined;
-            var ver_w = std.Io.File.stdout().writer(io, &ver_buf);
+            var ver_w = std.Io.File.stdout().writerStreaming(io, &ver_buf);
             version_mod.writeReport(&ver_w.interface, info) catch {};
             ver_w.interface.flush() catch {};
             return;
@@ -1756,7 +1757,7 @@ pub fn main(init: std.process.Init) !void {
         if (model_dir.len == 0) {
             const discovery_for_registry = discovery_storage;
             discovery_storage = null; // ownership moves to the registry
-            try runHeadlessServe(io, allocator, discovery_for_registry, host, port, ctx_size, timeout, reasoning_budget, max_resident_models, max_resident_mem, max_resident_mem_explicit, idle_evict_secs, kv_quant_config, cli_pld, spec_flags);
+            try runHeadlessServe(io, allocator, discovery_for_registry, dist_model orelse "", drafter_dir orelse "", host, port, ctx_size, timeout, reasoning_budget, max_resident_models, max_resident_mem, max_resident_mem_explicit, idle_evict_secs, kv_quant_config, cli_pld, spec_flags);
             return;
         }
 
@@ -2133,6 +2134,8 @@ fn runHeadlessServe(
     io: std.Io,
     allocator: std.mem.Allocator,
     discovery: ?model_discovery.DiscoveryResult,
+    dist_model: []const u8,
+    drafter_dir: []const u8,
     host: []const u8,
     port: u16,
     ctx_size: u32,
@@ -2204,8 +2207,9 @@ fn runHeadlessServe(
         .config = stub.config,
         .tok = stub.tok,
         .chat_config = stub.chat_config,
-        .model_dir = "",
+        .model_dir = dist_model,
         .ctx_size = ctx_size,
+        .drafter_dir = drafter_dir,
         .no_initial_load = true,
         .load_vision = false,
         .warmup_eager = false,
@@ -2406,7 +2410,7 @@ fn runGgufOffline(
         }
     };
     var stdout_buf: [4096]u8 = undefined;
-    var stdout = std.Io.File.stdout().writer(io, &stdout_buf);
+    var stdout = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     try stdout.interface.writeAll("\n");
     var out: Out = .{ .s = s, .w = &stdout.interface };
     const v = s.table.submit(s.handle, 1, &.{

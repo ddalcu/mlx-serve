@@ -220,29 +220,35 @@ enum SettingsReset {
 
     static func buttonLabel(_ selection: SettingsSelection) -> String {
         switch selection {
-        case .all:               return "Reset All Settings"
-        case .category(let c):   return "Reset \(c.sidebarLabel)"
+        case .all:
+            return L10n.text("Reset All Settings")
+        case .category(let c):
+            return L10n.format("Reset %@", L10n.text(c.sidebarLabel))
         }
     }
 
     static func confirmTitle(_ selection: SettingsSelection) -> String {
         switch selection {
-        case .all:               return "Reset ALL settings to defaults?"
-        case .category(let c):   return "Reset \(c.sidebarLabel) to defaults?"
+        case .all:
+            return L10n.text("Reset ALL settings to defaults?")
+        case .category(let c):
+            return L10n.format("Reset %@ to defaults?", L10n.text(c.sidebarLabel))
         }
     }
 
     static func confirmMessage(_ selection: SettingsSelection) -> String {
         switch selection {
         case .all:
-            return "This resets every section — Server, Speculative Decoding, Performance, Generation Defaults, Voice, Agent Sandbox and Messaging — not just the one you're looking at. Your Telegram bot token is kept, since only @BotFather can reissue it. Generation defaults apply to the next request; launch flags apply after Restart Now."
+            return L10n.text("This resets every section — Server, Speculative Decoding, Performance, Generation Defaults, Voice, Agent Sandbox and Messaging — not just the one you're looking at. Your Telegram bot token is kept, since only @BotFather can reissue it. Generation defaults apply to the next request; launch flags apply after Restart Now.")
         case .category(let c):
-            let scope = "This resets only the \(c.sidebarLabel) section. Every other section is left untouched."
-            let tail = c == .messaging
-                ? " Your Telegram bot token is kept, since only @BotFather can reissue it."
-                : ""
-            if c == .requestDefaults { return scope + " Generation defaults apply to the next request without a restart. Per-model rules are kept." }
-            return scope + tail + " The running server keeps its current flags until you hit Restart Now."
+            let section = L10n.text(c.sidebarLabel)
+            if c == .requestDefaults {
+                return L10n.format("This resets only the %@ section. Every other section is left untouched. Generation defaults apply to the next request without a restart. Per-model rules are kept.", section)
+            }
+            if c == .messaging {
+                return L10n.format("This resets only the %@ section. Every other section is left untouched. Your Telegram bot token is kept, since only @BotFather can reissue it. The running server keeps its current flags until you hit Restart Now.", section)
+            }
+            return L10n.format("This resets only the %@ section. Every other section is left untouched. The running server keeps its current flags until you hit Restart Now.", section)
         }
     }
 }

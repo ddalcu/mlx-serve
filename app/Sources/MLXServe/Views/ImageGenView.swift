@@ -620,7 +620,7 @@ struct ImageGenView: View {
                     Button("The source image does not fit this model.") {}
                         .disabled(true)
                 } else {
-                    Section("Matching \(sourceRatio ?? "the source image")") {
+                    Section(L10n.format("Matching %@", sourceRatio ?? L10n.text("the source image"))) {
                         ForEach(choices.filter(\.isSourceSize)) { choice in
                             Button(choiceLabel(choice)) {
                                 setCanvas(width: choice.canvas.width, height: choice.canvas.height)
@@ -642,9 +642,9 @@ struct ImageGenView: View {
 
     private func orientationName(_ o: ResolutionOption.Orientation) -> String {
         switch o {
-        case .landscape: return "Landscape"
-        case .square:    return "Square"
-        case .portrait:  return "Portrait"
+        case .landscape: return L10n.text("orientation.landscape", fallback: L10n.text("Landscape"))
+        case .square:    return L10n.text("Square")
+        case .portrait:  return L10n.text("Portrait")
         }
     }
 
@@ -652,7 +652,7 @@ struct ImageGenView: View {
     /// above them already says which.
     private func choiceLabel(_ choice: SourceCanvasChoice) -> String {
         var out = "\(choice.canvas.width) × \(choice.canvas.height)"
-        if let name = choice.name { out += " - \(name)" }
+        if let name = choice.name { out += " - \(L10n.text(name))" }
         return out
     }
 

@@ -678,15 +678,16 @@ struct StatusMenuView: View {
                     .font(.app(.caption))
                     .foregroundStyle(.secondary)
                     .frame(width: 16)
-                    .help(info.slotKind.label)
+                    .help(L10n.text(info.slotKind.label))
                 Text(info.name)
                     .font(.app(.caption).monospaced())
                     .lineLimit(2)
                     .truncationMode(.middle)
                     .fixedSize(horizontal: false, vertical: true)
                     .help(info.slotKind == .chat
-                          ? "\(info.slotKind.label) — \(info.layers) layers, \(info.hiddenSize)-dim"
-                          : info.slotKind.label)
+                          ? L10n.format("%@ — %lld layers, %lld-dim",
+                                        L10n.text(info.slotKind.label), Int64(info.layers), Int64(info.hiddenSize))
+                          : L10n.text(info.slotKind.label))
                 let paired = server.cluster.map { $0.joined && $0.serves(info.name) } ?? false
                 if paired {
                     ThunderboltBadge()
@@ -763,8 +764,9 @@ struct StatusMenuView: View {
                         .background(Color.green.opacity(0.15))
                         .clipShape(Capsule())
                         .help(badge == "+MTP"
-                              ? "Native multi-token-prediction head loaded — faster decode via speculative decoding"
-                              : "\(info.drafterStone?.label ?? "Assistant drafter") loaded — faster decode via speculative decoding")
+                              ? L10n.text("Native multi-token-prediction head loaded — faster decode via speculative decoding")
+                              : L10n.format("%@ loaded — faster decode via speculative decoding",
+                                            info.drafterStone?.label ?? L10n.text("Assistant drafter")))
                 }
                 if info.bytesResident > 0 {
                     Text(MemoryInfo.format(Int64(clamping: info.bytesResident)))

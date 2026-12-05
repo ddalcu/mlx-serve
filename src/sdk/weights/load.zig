@@ -41,6 +41,7 @@ pub const LoadOpts = struct {
     keep_key: ?KeepKey = null,
     defer_qwen4_norms: bool = false,
     dsv41: bool = false,
+    nocache: bool = false,
     shard: []const u8 = "",
     owners: ?*const Owners = null,
     carriers: ?*const Carriers = null,
@@ -336,6 +337,7 @@ pub fn viewByteAffineWeights(weights: *Weights, s: mlx.mlx_stream) !void {
 /// below any quant noise floor.
 pub fn narrowsLoadedF16(key: []const u8, ndim: usize, dtype: mlx.mlx_dtype) bool {
     if (dtype != .float16) return false;
+    if (std.mem.endsWith(u8, key, ".suh") or std.mem.endsWith(u8, key, ".svh")) return false;
     if (std.mem.endsWith(u8, key, ".scales") or std.mem.endsWith(u8, key, ".biases")) return true;
     return ndim == 1;
 }
@@ -384,7 +386,7 @@ pub fn loadSafetensorsFile(
     var meta_map = mlx.mlx_map_string_to_string_new();
     defer _ = mlx.mlx_map_string_to_string_free(meta_map);
 
-    if (opts.dsv41 and comptime builtin.os.tag.isDarwin())
+    if ((opts.dsv41 or opts.nocache) and comptime builtin.os.tag.isDarwin())
         try @import("nocache_reader.zig").loadSafetensors(&tensor_map, &meta_map, path, s)
     else
         try mlx.check(mlx.mlx_load_safetensors(&tensor_map, &meta_map, path, s));

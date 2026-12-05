@@ -120,11 +120,17 @@ if (tid == 0u) {
             if (u_res < cand_res || !(outside_mass * outside_scale > 1e-12f)) {
                 float acc = 0.0f;
                 const float target = (u_res < cand_res) ? u_res : (u_res * cand_res);
-                int chosen = sh_cands[0];
+                int last_pos = cut_id;
+                int chosen = -1;
                 for (uint i = 0u; i < uint(K); ++i) {
-                    acc += p_rem[i];
-                    if (acc >= target) { chosen = sh_cands[i]; break; }
+                    const float pr = p_rem[i];
+                    if (pr > 0.0f) {
+                        last_pos = sh_cands[i];
+                        acc += pr;
+                        if (acc >= target) { chosen = sh_cands[i]; break; }
+                    }
                 }
+                if (chosen < 0) chosen = last_pos;
                 SELECTED[row] = chosen;
                 sh_done = 1;
             } else {
@@ -139,9 +145,6 @@ if (sh_done != 0) return;
 
 // Full-vocab coalesced scan over admitted tokens (excluding sh_cands when sh_has_cands == 1).
 const uint excl = sh_has_cands;
-const uint per_t = (uint(V) + 255u) / 256u;
-const uint t_lo = tid * per_t;
-const uint t_hi = min(uint(V), t_lo + per_t);
 
 auto is_excluded = [&](uint col) -> bool {
     if (!excl) return false;
@@ -151,13 +154,13 @@ auto is_excluded = [&](uint col) -> bool {
 
 float my_sum = 0.0f;
 int my_last = -1;
-for (uint col = t_lo; col < t_hi; ++col) {
-    if (is_excluded(col)) continue;
+for (uint col = tid; col < uint(V); col += 256u) {
     if constexpr (MASK != 0) if (SUPPRESS[col]) continue;
     const float raw = float(src[col]);
     if (isnan(raw) || raw == -INFINITY) continue;
     const float v = raw * inv_t;
     if (v > cut_l || (v == cut_l && int(col) <= cut_id)) {
+        if (is_excluded(col)) continue;
         my_sum += metal::exp(v - rmax);
         my_last = int(col);
     }
@@ -186,13 +189,13 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 if (my_sum > 0.0f && target >= before && target < after) {
     float acc = before;
     int hit = my_last;
-    for (uint col = t_lo; col < t_hi; ++col) {
-        if (is_excluded(col)) continue;
+    for (uint col = tid; col < uint(V); col += 256u) {
         if constexpr (MASK != 0) if (SUPPRESS[col]) continue;
         const float raw = float(src[col]);
         if (isnan(raw) || raw == -INFINITY) continue;
         const float v = raw * inv_t;
         if (v > cut_l || (v == cut_l && int(col) <= cut_id)) {
+            if (is_excluded(col)) continue;
             acc += metal::exp(v - rmax);
             if (acc >= target) { hit = int(col); break; }
         }

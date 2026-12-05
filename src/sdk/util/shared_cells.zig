@@ -1,25 +1,65 @@
-//! The server's `Shared` / `SharedThreadLocal` cells by name: the only names an image that binds to the server's cells
-//! may declare (`shared.zig`). `src/shared_all.zig` makes the server export exactly these.
+//! The server's `Shared` / `SharedThreadLocal` cells: each name and the file that declares it (a path under `src/`).
+//! An image that binds to the server's cells may declare only these names, each only in its own file (`shared.zig`).
+//! `src/shared_all.zig` makes the server export exactly these.
 
 const std = @import("std");
 
-pub const names = [_][]const u8{
-    "ane_offload",        "cluster_state",         "decode_attn_quant_cli",  "decode_profile",
-    "dsv41_cluster",      "dsv41_engram_decode",   "dsv41_engram_direct",    "dsv41_flash_attn",
-    "dsv41_scratch",      "dsv41_scratch_attn",    "dsv41_scratch_x1",       "dsv41_transient_keep",
-    "engine_refused",     "err_name_last",         "gen_yield",              "gguf_claim",
-    "h3_cluster",         "h3_residents",          "hot_cache_mem_resolved", "lane_qmm_int8_owners",
-    "launch",             "log_state",             "lora_launch",            "lora_props",
-    "mem_return_lag",     "memory_overrides",      "mlx_error_latch",        "mlx_fault_chunk",
-    "mlx_fault_step",     "mlx_wired_limit",       "model_cli",              "moe_rows_stats",
-    "nax_attention_cli",  "os_reserve_override",   "outside_plugins",        "outside_quant_tables",
-    "ple_gpu",            "plugin_host_published", "plugin_host_table",      "prefill_cli",
-    "qwen4_engine_batch", "qwen4_engine_ctx",      "qwen4_warm",             "registry_generations",
-    "server_config",      "ssm_group",             "stream_keepalive",       "streamed_expert",
-    "transformer_cli",    "w8a8",
+pub const cells = [_]struct { []const u8, []const u8 }{
+    .{ "ane_offload", "sdk/ane/offload.zig" },
+    .{ "cluster_state", "engines/mlx/cluster/distributed.zig" },
+    .{ "decode_attn_quant_cli", "sdk/blocks/attention/decode_attn_quant.zig" },
+    .{ "decode_profile", "engines/mlx/diag/profile.zig" },
+    .{ "dsv41_cluster", "plugins/deepseek_v41/deepseek_v41.zig" },
+    .{ "dsv41_engram_decode", "plugins/deepseek_v41/decode/engram_decode.zig" },
+    .{ "dsv41_engram_direct", "plugins/deepseek_v41/prompt/engram_direct.zig" },
+    .{ "dsv41_flash_attn", "plugins/deepseek_v41/prompt/flash_attn.zig" },
+    .{ "dsv41_scratch", "plugins/deepseek_v41/prompt/scratch.zig" },
+    .{ "dsv41_scratch_attn", "plugins/deepseek_v41/prompt/scratch_attn.zig" },
+    .{ "dsv41_scratch_x1", "plugins/deepseek_v41/prompt/scratch_x1.zig" },
+    .{ "dsv41_transient_keep", "plugins/deepseek_v41/prompt/transient_keep.zig" },
+    .{ "engine_refused", "host/engines/refusal.zig" },
+    .{ "err_name_last", "sdk/util/err_name.zig" },
+    .{ "gen_yield", "sdk/media/progress.zig" },
+    .{ "gguf_claim", "sdk/quant/gguf/claim.zig" },
+    .{ "h3_cluster", "plugins/minimax_h3/cluster.zig" },
+    .{ "h3_residents", "plugins/minimax_h3/h3.zig" },
+    .{ "hot_cache_mem_resolved", "engines/mlx/admission/hot_cache_plan.zig" },
+    .{ "lane_qmm_int8_owners", "sdk/blocks/qmm/lane_qmm.zig" },
+    .{ "launch", "host/http/server.zig" },
+    .{ "log_state", "sdk/util/log.zig" },
+    .{ "lora_launch", "sdk/weights/lora.zig" },
+    .{ "lora_props", "sdk/weights/lora.zig" },
+    .{ "mem_return_lag", "sdk/util/system.zig" },
+    .{ "memory_overrides", "sdk/util/system.zig" },
+    .{ "mlx_error_latch", "mlx/ffi.zig" },
+    .{ "mlx_fault_chunk", "mlx/ffi.zig" },
+    .{ "mlx_fault_step", "mlx/ffi.zig" },
+    .{ "mlx_wired_limit", "mlx/ffi.zig" },
+    .{ "model_cli", "sdk/config/model.zig" },
+    .{ "moe_rows_stats", "sdk/blocks/moe/gather_qmv_rows.zig" },
+    .{ "nax_attention_cli", "sdk/blocks/attention/nax_attention.zig" },
+    .{ "os_reserve_override", "sdk/util/system.zig" },
+    .{ "outside_plugins", "host/plugins/loader.zig" },
+    .{ "outside_quant_tables", "sdk/quant/outside.zig" },
+    .{ "ple_gpu", "plugins/qwen4_exp/ple_gpu.zig" },
+    .{ "plugin_host_published", "host/host_table.zig" },
+    .{ "plugin_host_table", "host/plugin_host_impl.zig" },
+    .{ "prefill_cli", "engines/mlx/generate.zig" },
+    .{ "qwen4_engine_batch", "plugins/qwen4_exp/plugin.zig" },
+    .{ "qwen4_engine_ctx", "plugins/qwen4_exp/plugin.zig" },
+    .{ "qwen4_warm", "plugins/qwen4_exp/qwen4_exp.zig" },
+    .{ "registry_generations", "host/registry/registry.zig" },
+    .{ "server_config", "host/http/server.zig" },
+    .{ "ssm_group", "engines/mlx/ssm/group.zig" },
+    .{ "stream_keepalive", "sdk/media/progress.zig" },
+    .{ "streamed_expert", "sdk/weights/streamed/expert.zig" },
+    .{ "transformer_cli", "engines/mlx/transformer.zig" },
+    .{ "w8a8", "sdk/blocks/dit/w8a8.zig" },
 };
 
-pub fn has(comptime name: []const u8) bool {
-    inline for (names) |n| if (comptime std.mem.eql(u8, n, name)) return true;
-    return false;
+/// The file that declares the server cell `name`, or null when the server has none.
+pub fn file(comptime name: []const u8) ?[]const u8 {
+    @setEvalBranchQuota(20_000);
+    inline for (cells) |c| if (comptime std.mem.eql(u8, c[0], name)) return c[1];
+    return null;
 }

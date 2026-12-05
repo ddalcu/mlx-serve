@@ -30,7 +30,8 @@ The MLX engine boundary:
 - **An `Io` handed into another unit is rebuilt there** (`io_util.local`, at the engine table, the module calls and the stream table): its vtable returns the numbers of the unit that built it, so the host's `FileNotFound` read as `HostUnreachable` and qwen3_asr failed to load.
 - **State two units touch is `Shared`** (`sdk/util/shared.zig`), the host owns it and lists it in `src/shared_all.zig`; a plain `pub var` the engine reads splits into two copies under `-Dunits` (`zig build units-check` names them). A plugin is told apart by its table's NAME, never its address: each unit holds its own copy of a table.
 - **An outside plugin binds to the server's `Shared` cells and never defines its own**: no `Shared` of its own (a name off
-  `sdk/util/shared_cells.zig` fails its build), no copy of `system.zig` or `lane_qmm.zig`; plugin state is a plain `var`.
+  `sdk/util/shared_cells.zig`, or a server cell outside the file listed there, fails its build: a copy of a kit file
+  too), no copy of `system.zig` or `lane_qmm.zig`; plugin state is a plain `var`. A cell passes its file's `@This()`.
 - **An engine plugin serves the model FOLDERS it names** (`loader.engineFor`, by folder name, over every built-in):
   discovery and the `/v1/models` badge see the folder, while a `--model-dir` id carries its org (`t/<folder>`), so a
   match on the id loaded the folder on MLX. It runs its own thread or is refused (`Served.openTable`).

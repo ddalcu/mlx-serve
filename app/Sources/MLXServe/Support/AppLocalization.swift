@@ -11,6 +11,12 @@ enum L10n {
         Bundle.main.localizedString(forKey: key, value: key, table: nil)
     }
 
+    /// Look up a disambiguated key, falling back to `fallback` when the active
+    /// catalog does not override it.
+    static func text(_ key: String, fallback: String) -> String {
+        Bundle.main.localizedString(forKey: key, value: fallback, table: nil)
+    }
+
     /// `key` is the English sentence with %-placeholders, so it doubles as the
     /// English fallback and as the format string for every translation.
     static func format(_ key: String, _ arguments: CVarArg...) -> String {

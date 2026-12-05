@@ -26,7 +26,7 @@ enum ContextSizeDisplay {
 
     /// "Auto" for 0; otherwise a 1024-based K/M abbreviation.
     static func formatTokens(_ n: Int) -> String {
-        if n == 0 { return "Auto" }
+        if n == 0 { return L10n.text("Auto") }
         if n >= 1_048_576 { return "\(n / 1_048_576)M" }
         if n >= 1024 { return "\(n / 1024)K" }
         return "\(n)"

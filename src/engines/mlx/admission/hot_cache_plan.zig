@@ -1,7 +1,7 @@
 //! prefix-cache and SSM checkpoint settings; hot-cache plan, SSD-first budgets, prefixCacheMemForLoad
 
 const std = @import("std");
-const mlx = @import("../../../mlx/ffi.zig");
+const system = @import("../../../sdk/util/system.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
 const log = @import("../../../sdk/util/log.zig");
 const shared = @import("../../../sdk/util/shared.zig");
@@ -61,7 +61,7 @@ pub fn defaultPrefixCacheAsk(requested: u64, explicit: bool, session_kv: u64) u6
 /// not 0 (`--prefix-cache-mem 0` under SSD-first publishes a real zero).
 const HOT_CACHE_MEM_UNRESOLVED: u64 = std.math.maxInt(u64);
 
-pub const hotCacheMem_shared = shared.Shared(std.atomic.Value(u64), "hot_cache_mem_resolved", std.atomic.Value(u64).init(HOT_CACHE_MEM_UNRESOLVED));
+pub const hotCacheMem_shared = shared.Shared(std.atomic.Value(u64), "hot_cache_mem_resolved", std.atomic.Value(u64).init(HOT_CACHE_MEM_UNRESOLVED), @This());
 
 /// The hot-cache byte budget every post-load reserve must bill: the clamp's answer once loaded, the raw ask before.
 pub fn resolvedPrefixCacheMem() u64 {
@@ -325,8 +325,7 @@ fn ramFirstContextForLoad(config: *const model_mod.ModelConfig, kv_bits: u64, ac
 pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, revise: scheduler_mod.BudgetRevise, idle_out: *u64) u64 {
     // RAM-first default: no idle allowance. Written first so every early return carries it.
     idle_out.* = 0;
-    var active_mem: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active_mem);
+    var active_mem: usize = @intCast(system.memoryNow().active);
     active_mem -|= @as(usize, @intCast(@min(revise.exclude_bytes, std.math.maxInt(usize))));
     const kv_bits: u64 = defaultKvBits(config);
     // Arch gate: the budget resolver changed three inputs at once (static ceiling, the
@@ -638,6 +637,7 @@ test "the hot cache is sized against memory nobody holds, while requests may cou
     defer clearResolvedPrefixCacheMem();
     memory_ceiling.overrides().static_ceiling = 400 * GB;
     memory_ceiling.overrides().device_working_set = 400 * GB;
+    memory_ceiling.overrides().mlx = .{ .active = 0, .pool = 0 };
 
     var idle: u64 = 0;
     memory_ceiling.overrides().machine_free = .{ .idle = 80 * GB, .request = 80 * GB };
@@ -674,7 +674,6 @@ test "an auto context leaves its hot cache the share it was sized beside" {
     defer http_server.serverState().server_config.max_context_size = orig_ctx;
     defer clearResolvedPrefixCacheMem();
     // The context is sized under the static ceiling (no OS reserve here): the box the request ceiling describes.
-    const system = @import("../../../sdk/util/system.zig");
     const orig_reserve = system.osReserveOverride().*;
     defer system.osReserveOverride().* = orig_reserve;
     system.osReserveOverride().* = 0;
@@ -682,6 +681,7 @@ test "an auto context leaves its hot cache the share it was sized beside" {
     memory_ceiling.overrides().device_working_set = 16 * GB;
     memory_ceiling.overrides().wired_limit_mb = 0;
     memory_ceiling.overrides().machine_free = .{ .idle = 5 * GB, .request = 16 * GB };
+    memory_ceiling.overrides().mlx = .{ .active = 0, .pool = 0 };
 
     var idle: u64 = 0;
     http_server.serverState().server_config.max_context_size = 0;

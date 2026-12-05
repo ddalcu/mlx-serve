@@ -3339,6 +3339,226 @@ test "inkling2 kernels: sampleAndAcceptTree greedy, filtering, and exact multi-c
     }
 }
 
+fn modInvU64(a_in: u64) u64 {
+    var inv: u64 = 1;
+    for (0..6) |_| inv = inv *% (2 -% a_in *% inv);
+    return inv;
+}
+
+fn invMix64(h_in: u64) u64 {
+    const inv2 = comptime modInvU64(0x94d049bb133111eb);
+    const inv1 = comptime modInvU64(0xbf58476d1ce4e5b9);
+    var v = h_in ^ (h_in >> 31) ^ (h_in >> 62);
+    v = v *% inv2;
+    v = v ^ (v >> 27) ^ (v >> 54);
+    v = v *% inv1;
+    return v ^ (v >> 30) ^ (v >> 60);
+}
+
+fn seedForUniform(u_target: f32, row: u32, tag: u32) u64 {
+    const clamped = std.math.clamp(u_target, 0.5 * 0x1p-23, 1.0 - 0.5 * 0x1p-23);
+    const q: u64 = @intFromFloat(@max(0.0, @floor(clamped * 8388608.0 - 0.5)));
+    const h = q << 41;
+    return invMix64(h) ^ (0x9e3779b97f4a7c15 *% @as(u64, row * 8 + tag + 1));
+}
+
+// Bar: `sample_tree_search` keeps top-p histogram mass accurate across 200k small-mass logits, and `sample_tree_draw`
+// avoids returning a zero-residual `sh_cands[0]` or dropping admitted outside tokens across 200k-vocab coalesced scans.
+test "inkling2 kernels: sample_tree_search top_p accuracy and sample_tree_draw residual fallback + coalesced scan" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    fx_stream = mlx.gpuStream();
+    var gr = ops.Graph.init(alloc, fx_stream);
+    defer gr.deinit();
+
+    // Part 1: sample_tree_search top_p boundary accuracy across 200k-vocab distributions.
+    {
+        const vocab: usize = 200_000;
+        const vocab_i: c_int = @intCast(vocab);
+        const shards: c_int = 16;
+        const logits_host = try alloc.alloc(f32, vocab);
+        defer alloc.free(logits_host);
+        const mask_arr = try gr.zeros(&.{1}, .bool_);
+
+        // 1A: 100k tokens at -13.0 (true cum_mass ~= 0.899426 < 0.90) + 99,999 tokens at -13.5.
+        logits_host[0] = 0.0;
+        for (1..100_001) |idx| logits_host[idx] = -13.0;
+        for (100_001..vocab) |idx| logits_host[idx] = -13.5;
+
+        const logits_1a = try gr.fromSlice(f32, logits_host, &.{ 1, vocab_i });
+        const lp_1a = try gr.fromSlice(f32, &.{ 1.0, 0.0, 0.90, 0.0 }, &.{ 1, 4 });
+        const pm_1a = (try kernels.launchGrid(&gr, &kernels.sample_mass_kernel, &.{ logits_1a, mask_arr, lp_1a }, 1, .{.{ .shape = &.{ 1, shards, 4 }, .dtype = .float32 }}, .{ shards * 256, 1, 1 }, .{ 256, 1, 1 }, &.{
+            .{ "T", .{ .dtype = .float32 } }, .{ "V", .{ .int = vocab_i } }, .{ "STRIDE", .{ .int = vocab_i } }, .{ "SHARDS", .{ .int = shards } }, .{ "W", .{ .int = 1 } }, .{ "MASK", .{ .int = 0 } },
+        }))[0];
+        const vr_1a = (try kernels.launchGrid(&gr, &kernels.sample_search_kernel, &.{ logits_1a, mask_arr, lp_1a, pm_1a }, 1, .{.{ .shape = &.{ 1, 4 }, .dtype = .float32 }}, .{ 256, 1, 1 }, .{ 256, 1, 1 }, &.{
+            .{ "T", .{ .dtype = .float32 } }, .{ "V", .{ .int = vocab_i } }, .{ "STRIDE", .{ .int = vocab_i } }, .{ "SHARDS", .{ .int = shards } }, .{ "W", .{ .int = 1 } }, .{ "MASK", .{ .int = 0 } },
+        }))[0];
+        try ops.evalMany(&.{ pm_1a, vr_1a });
+        const vr1a = (mlx.mlx_array_data_float32(vr_1a) orelse return error.MlxOpFailed)[0..4];
+        const cut_l_1a = vr1a[1];
+        const cut_id_1a: i32 = @bitCast(vr1a[2]);
+        const kept_1a = vr1a[3];
+
+        var rsum_1a: f64 = 0.0;
+        var cpu_kept_1a: f64 = 0.0;
+        for (logits_host, 0..) |v, col_idx| {
+            const w = @exp(@as(f64, v));
+            rsum_1a += w;
+            if (v > cut_l_1a or (v == cut_l_1a and @as(i32, @intCast(col_idx)) <= cut_id_1a)) cpu_kept_1a += w;
+        }
+        try testing.expect(cut_l_1a < -13.25);
+        try testing.expect(@as(f64, kept_1a) >= 0.90 * rsum_1a - 1e-5);
+        try testing.expectApproxEqAbs(@as(f64, kept_1a), cpu_kept_1a, 1e-4 * cpu_kept_1a);
+
+        // 1B: Flat uniform 200k logits with top_p=0.90 and top_p=1.0.
+        @memset(logits_host, 0.0);
+        const logits_flat = try gr.fromSlice(f32, logits_host, &.{ 1, vocab_i });
+        for ([_]f32{ 0.90, 1.0 }) |tp| {
+            const lp_f = try gr.fromSlice(f32, &.{ 1.0, 0.0, tp, 0.0 }, &.{ 1, 4 });
+            const pm_f = (try kernels.launchGrid(&gr, &kernels.sample_mass_kernel, &.{ logits_flat, mask_arr, lp_f }, 1, .{.{ .shape = &.{ 1, shards, 4 }, .dtype = .float32 }}, .{ shards * 256, 1, 1 }, .{ 256, 1, 1 }, &.{
+                .{ "T", .{ .dtype = .float32 } }, .{ "V", .{ .int = vocab_i } }, .{ "STRIDE", .{ .int = vocab_i } }, .{ "SHARDS", .{ .int = shards } }, .{ "W", .{ .int = 1 } }, .{ "MASK", .{ .int = 0 } },
+            }))[0];
+            const vr_f = (try kernels.launchGrid(&gr, &kernels.sample_search_kernel, &.{ logits_flat, mask_arr, lp_f, pm_f }, 1, .{.{ .shape = &.{ 1, 4 }, .dtype = .float32 }}, .{ 256, 1, 1 }, .{ 256, 1, 1 }, &.{
+                .{ "T", .{ .dtype = .float32 } }, .{ "V", .{ .int = vocab_i } }, .{ "STRIDE", .{ .int = vocab_i } }, .{ "SHARDS", .{ .int = shards } }, .{ "W", .{ .int = 1 } }, .{ "MASK", .{ .int = 0 } },
+            }))[0];
+            try ops.eval(vr_f);
+            const vrf = (mlx.mlx_array_data_float32(vr_f) orelse return error.MlxOpFailed)[0..4];
+            try testing.expectApproxEqAbs(@as(f32, 200_000.0), vrf[3], 10.0);
+        }
+
+        // 1C: Tiny mf (< 0.5 -> mq == 0) in bin 498, handled via cb = NBINS - 1u.
+        for (0..10) |idx| logits_host[idx] = 0.0;
+        for (10..vocab) |idx| logits_host[idx] = -19.5;
+        const logits_tiny = try gr.fromSlice(f32, logits_host, &.{ 1, vocab_i });
+        const lp_tiny = try gr.fromSlice(f32, &.{ 1.0, 0.0, 0.99999, 0.0 }, &.{ 1, 4 });
+        const pm_tiny = (try kernels.launchGrid(&gr, &kernels.sample_mass_kernel, &.{ logits_tiny, mask_arr, lp_tiny }, 1, .{.{ .shape = &.{ 1, shards, 4 }, .dtype = .float32 }}, .{ shards * 256, 1, 1 }, .{ 256, 1, 1 }, &.{
+            .{ "T", .{ .dtype = .float32 } }, .{ "V", .{ .int = vocab_i } }, .{ "STRIDE", .{ .int = vocab_i } }, .{ "SHARDS", .{ .int = shards } }, .{ "W", .{ .int = 1 } }, .{ "MASK", .{ .int = 0 } },
+        }))[0];
+        const vr_tiny = (try kernels.launchGrid(&gr, &kernels.sample_search_kernel, &.{ logits_tiny, mask_arr, lp_tiny, pm_tiny }, 1, .{.{ .shape = &.{ 1, 4 }, .dtype = .float32 }}, .{ 256, 1, 1 }, .{ 256, 1, 1 }, &.{
+            .{ "T", .{ .dtype = .float32 } }, .{ "V", .{ .int = vocab_i } }, .{ "STRIDE", .{ .int = vocab_i } }, .{ "SHARDS", .{ .int = shards } }, .{ "W", .{ .int = 1 } }, .{ "MASK", .{ .int = 0 } },
+        }))[0];
+        try ops.eval(vr_tiny);
+        const vrt = (mlx.mlx_array_data_float32(vr_tiny) orelse return error.MlxOpFailed)[0..4];
+        var cpu_tiny: f64 = 0.0;
+        for (logits_host) |v| cpu_tiny += @exp(@as(f64, v));
+        try testing.expectApproxEqAbs(@as(f64, vrt[3]), cpu_tiny, 1e-4 * cpu_tiny);
+    }
+
+    // Part 2: sample_tree_draw zero-residual sh_cands[0] fallback + cand_res == 0 fallback + coalesced 200k scan.
+    {
+        const vocab: usize = 4096;
+        const vocab_i: c_int = @intCast(vocab);
+        const shards: c_int = 16;
+        const k_cands: usize = 16;
+        const logits_host = try alloc.alloc(f32, vocab);
+        defer alloc.free(logits_host);
+        @memset(logits_host, -100.0);
+        logits_host[10] = 5.0;
+        logits_host[11] = 0.0;
+        for (12..26) |idx| logits_host[idx] = -15.5;
+        logits_host[100] = 0.0;
+
+        const mask_host = try alloc.alloc(bool, vocab);
+        defer alloc.free(mask_host);
+        @memset(mask_host, false);
+        mask_host[10] = true; // suppresses sh_cands[0]
+
+        const logits_arr = try gr.fromSlice(f32, logits_host, &.{ 1, vocab_i });
+        const mask_arr = try gr.fromSlice(bool, mask_host, &.{vocab_i});
+        const lp_arr = try gr.fromSlice(f32, &.{ 1.0, 0.0, 1.0, 0.0 }, &.{ 1, 4 });
+
+        const pmass = (try kernels.launchGrid(&gr, &kernels.sample_mass_kernel, &.{ logits_arr, mask_arr, lp_arr }, 1, .{.{ .shape = &.{ 1, shards, 4 }, .dtype = .float32 }}, .{ shards * 256, 1, 1 }, .{ 256, 1, 1 }, &.{
+            .{ "T", .{ .dtype = .float32 } }, .{ "V", .{ .int = vocab_i } }, .{ "STRIDE", .{ .int = vocab_i } }, .{ "SHARDS", .{ .int = shards } }, .{ "W", .{ .int = 1 } }, .{ "MASK", .{ .int = 1 } },
+        }))[0];
+        const vrow = (try kernels.launchGrid(&gr, &kernels.sample_search_kernel, &.{ logits_arr, mask_arr, lp_arr, pmass }, 1, .{.{ .shape = &.{ 1, 4 }, .dtype = .float32 }}, .{ 256, 1, 1 }, .{ 256, 1, 1 }, &.{
+            .{ "T", .{ .dtype = .float32 } }, .{ "V", .{ .int = vocab_i } }, .{ "STRIDE", .{ .int = vocab_i } }, .{ "SHARDS", .{ .int = shards } }, .{ "W", .{ .int = 1 } }, .{ "MASK", .{ .int = 1 } },
+        }))[0];
+        try ops.eval(vrow);
+        const kept_mass = (mlx.mlx_array_data_float32(vrow) orelse return error.MlxOpFailed)[3];
+
+        var cands_host: [k_cands]i32 = undefined;
+        var next_q_host: [k_cands]f32 = @splat(0.0);
+        for (0..k_cands) |i| cands_host[i] = @intCast(10 + i);
+        next_q_host[0] = 1.0;
+
+        const tmeta_arr = try gr.fromSlice(i32, &.{ 0, 0 }, &.{ 1, 2 });
+        const cands_arr = try gr.fromSlice(i32, &cands_host, &.{ 1, 1, @intCast(k_cands) });
+        const next_q_arr = try gr.fromSlice(f32, &next_q_host, &.{ 1, 1, @intCast(k_cands) });
+        const draws_arr = try gr.astype(try gr.fromSlice(i32, &.{ 0, 255, 255, 255 }, &.{ 1, 4 }), .uint8);
+
+        const cand_res: f32 = (1.0 + 14.0 * @exp(-15.5)) / kept_mass;
+        for ([_]f32{ 1e-7, 2e-7 }) |d| {
+            const u_res = cand_res - d;
+            const seed = seedForUniform(u_res, 0, 5);
+            const seed_arr = try gr.fromSlice(u32, &.{ @truncate(seed), @truncate(seed >> 32) }, &.{ 1, 2 });
+            const sel = (try kernels.launchGrid(&gr, &kernels.sample_draw_kernel, &.{ logits_arr, mask_arr, lp_arr, vrow, seed_arr, tmeta_arr, cands_arr, next_q_arr, draws_arr }, 1, .{.{ .shape = &.{1}, .dtype = .int32 }}, .{ 256, 1, 1 }, .{ 256, 1, 1 }, &.{
+                .{ "T", .{ .dtype = .float32 } }, .{ "V", .{ .int = vocab_i } }, .{ "STRIDE", .{ .int = vocab_i } }, .{ "W", .{ .int = 1 } }, .{ "MASK", .{ .int = 1 } }, .{ "TREE", .{ .int = 1 } }, .{ "R", .{ .int = 1 } }, .{ "K", .{ .int = @intCast(k_cands) } },
+            }))[0];
+            try ops.eval(sel);
+            const tok = (mlx.mlx_array_data_int32(sel) orelse return error.MlxOpFailed)[0];
+            try testing.expect(tok != 10);
+            try testing.expect(tok >= 11 and tok <= 25);
+        }
+
+        // 2B: cand_res == 0 and outside_mass == 0: sh_cands[0]=10 suppressed, only cut_id=77 admitted -> returns 77.
+        @memset(logits_host, -100.0);
+        logits_host[10] = 5.0;
+        logits_host[77] = 2.0;
+        const logits_2b = try gr.fromSlice(f32, logits_host, &.{ 1, vocab_i });
+        const pm_2b = (try kernels.launchGrid(&gr, &kernels.sample_mass_kernel, &.{ logits_2b, mask_arr, lp_arr }, 1, .{.{ .shape = &.{ 1, shards, 4 }, .dtype = .float32 }}, .{ shards * 256, 1, 1 }, .{ 256, 1, 1 }, &.{
+            .{ "T", .{ .dtype = .float32 } }, .{ "V", .{ .int = vocab_i } }, .{ "STRIDE", .{ .int = vocab_i } }, .{ "SHARDS", .{ .int = shards } }, .{ "W", .{ .int = 1 } }, .{ "MASK", .{ .int = 1 } },
+        }))[0];
+        const vr_2b = (try kernels.launchGrid(&gr, &kernels.sample_search_kernel, &.{ logits_2b, mask_arr, lp_arr, pm_2b }, 1, .{.{ .shape = &.{ 1, 4 }, .dtype = .float32 }}, .{ 256, 1, 1 }, .{ 256, 1, 1 }, &.{
+            .{ "T", .{ .dtype = .float32 } }, .{ "V", .{ .int = vocab_i } }, .{ "STRIDE", .{ .int = vocab_i } }, .{ "SHARDS", .{ .int = shards } }, .{ "W", .{ .int = 1 } }, .{ "MASK", .{ .int = 1 } },
+        }))[0];
+        var cands_2b: [k_cands]i32 = @splat(-1);
+        cands_2b[0] = 10;
+        const cands_2b_arr = try gr.fromSlice(i32, &cands_2b, &.{ 1, 1, @intCast(k_cands) });
+        const seed_2b = seedForUniform(0.25, 0, 5);
+        const seed_2b_arr = try gr.fromSlice(u32, &.{ @truncate(seed_2b), @truncate(seed_2b >> 32) }, &.{ 1, 2 });
+        const sel_2b = (try kernels.launchGrid(&gr, &kernels.sample_draw_kernel, &.{ logits_2b, mask_arr, lp_arr, vr_2b, seed_2b_arr, tmeta_arr, cands_2b_arr, next_q_arr, draws_arr }, 1, .{.{ .shape = &.{1}, .dtype = .int32 }}, .{ 256, 1, 1 }, .{ 256, 1, 1 }, &.{
+            .{ "T", .{ .dtype = .float32 } }, .{ "V", .{ .int = vocab_i } }, .{ "STRIDE", .{ .int = vocab_i } }, .{ "W", .{ .int = 1 } }, .{ "MASK", .{ .int = 1 } }, .{ "TREE", .{ .int = 1 } }, .{ "R", .{ .int = 1 } }, .{ "K", .{ .int = @intCast(k_cands) } },
+        }))[0];
+        try ops.eval(sel_2b);
+        const tok_2b = (mlx.mlx_array_data_int32(sel_2b) orelse return error.MlxOpFailed)[0];
+        try testing.expectEqual(@as(i32, 77), tok_2b);
+
+        // 2C: Coalesced full-vocab outside draw over 200k vocab (u_res > cand_res).
+        const v200: usize = 200_000;
+        const v200_i: c_int = @intCast(v200);
+        const l200_host = try alloc.alloc(f32, v200);
+        defer alloc.free(l200_host);
+        for (0..v200) |idx| l200_host[idx] = -2.0 + @as(f32, @floatFromInt(idx % 64)) * 0.03;
+        const m200_host = try alloc.alloc(bool, v200);
+        defer alloc.free(m200_host);
+        @memset(m200_host, false);
+        m200_host[10] = true;
+        const l200_arr = try gr.fromSlice(f32, l200_host, &.{ 1, v200_i });
+        const m200_arr = try gr.fromSlice(bool, m200_host, &.{v200_i});
+        const lp200_arr = try gr.fromSlice(f32, &.{ 1.0, 0.0, 0.9, 0.0 }, &.{ 1, 4 });
+        const pm200 = (try kernels.launchGrid(&gr, &kernels.sample_mass_kernel, &.{ l200_arr, m200_arr, lp200_arr }, 1, .{.{ .shape = &.{ 1, shards, 4 }, .dtype = .float32 }}, .{ shards * 256, 1, 1 }, .{ 256, 1, 1 }, &.{
+            .{ "T", .{ .dtype = .float32 } }, .{ "V", .{ .int = v200_i } }, .{ "STRIDE", .{ .int = v200_i } }, .{ "SHARDS", .{ .int = shards } }, .{ "W", .{ .int = 1 } }, .{ "MASK", .{ .int = 1 } },
+        }))[0];
+        const vr200 = (try kernels.launchGrid(&gr, &kernels.sample_search_kernel, &.{ l200_arr, m200_arr, lp200_arr, pm200 }, 1, .{.{ .shape = &.{ 1, 4 }, .dtype = .float32 }}, .{ 256, 1, 1 }, .{ 256, 1, 1 }, &.{
+            .{ "T", .{ .dtype = .float32 } }, .{ "V", .{ .int = v200_i } }, .{ "STRIDE", .{ .int = v200_i } }, .{ "SHARDS", .{ .int = shards } }, .{ "W", .{ .int = 1 } }, .{ "MASK", .{ .int = 1 } },
+        }))[0];
+        const seed_2c = seedForUniform(0.95, 0, 5);
+        const seed_2c_arr = try gr.fromSlice(u32, &.{ @truncate(seed_2c), @truncate(seed_2c >> 32) }, &.{ 1, 2 });
+        const sel_2c = (try kernels.launchGrid(&gr, &kernels.sample_draw_kernel, &.{ l200_arr, m200_arr, lp200_arr, vr200, seed_2c_arr, tmeta_arr, cands_arr, next_q_arr, draws_arr }, 1, .{.{ .shape = &.{1}, .dtype = .int32 }}, .{ 256, 1, 1 }, .{ 256, 1, 1 }, &.{
+            .{ "T", .{ .dtype = .float32 } }, .{ "V", .{ .int = v200_i } }, .{ "STRIDE", .{ .int = v200_i } }, .{ "W", .{ .int = 1 } }, .{ "MASK", .{ .int = 1 } }, .{ "TREE", .{ .int = 1 } }, .{ "R", .{ .int = 1 } }, .{ "K", .{ .int = @intCast(k_cands) } },
+        }))[0];
+        try ops.evalMany(&.{ vr200, sel_2c });
+        const vr200_data = (mlx.mlx_array_data_float32(vr200) orelse return error.MlxOpFailed)[0..4];
+        const tok_2c = (mlx.mlx_array_data_int32(sel_2c) orelse return error.MlxOpFailed)[0];
+        try testing.expect(tok_2c >= 0 and tok_2c < v200_i);
+        try testing.expect(tok_2c < 10 or tok_2c > 25);
+        const v_tok = l200_host[@intCast(tok_2c)];
+        const cut_l_200 = vr200_data[1];
+        const cut_id_200: i32 = @bitCast(vr200_data[2]);
+        try testing.expect(v_tok > cut_l_200 or (v_tok == cut_l_200 and tok_2c <= cut_id_200));
+    }
+}
+
 // Bar: the bundled head's groups run up to 8 slots on NAX (2 elsewhere); DFlash2's run to the GPU's width.
 test "inkling2 plugin: a group of the bundled head's slots is 8 wide on NAX (2 elsewhere), of DFlash2's the GPU's" {
     try testing.expectEqual(@as(u32, 8), plugin.groupWidth(false, true));
