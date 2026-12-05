@@ -500,10 +500,7 @@ pub fn verifyQmmPlain8(
     if (!mixedPlainShapeEnabledForM(8, group_size, N, m)) return null;
     if (@mod(K, 64) != 0 or @mod(N, 4) != 0) return null;
     if (@as(i64, wsh[1]) * 32 != @as(i64, K) * 8) return null;
-    const prev = vqmm_mixed_plain_test_force;
-    vqmm_mixed_plain_test_force = true;
-    defer vqmm_mixed_plain_test_force = prev;
-    return verifyQmm(s, x, w, sc, bi, 8, group_size);
+    return verifyQmmImpl(s, x, w, sc, bi, 8, group_size, true);
 }
 
 /// Pure lane selection for the verify-qmm family (hermetically pinned by
@@ -567,6 +564,19 @@ pub fn verifyQmm(
     bits: u32,
     group_size: u32,
 ) !?mlx.mlx_array {
+    return verifyQmmImpl(s, x, w, sc, bi, bits, group_size, false);
+}
+
+fn verifyQmmImpl(
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    w: mlx.mlx_array,
+    sc: mlx.mlx_array,
+    bi: mlx.mlx_array,
+    bits: u32,
+    group_size: u32,
+    force_plain: bool,
+) !?mlx.mlx_array {
     if (!verifyQmmEnabled() or !mlx.streamIsGpu(s)) return null;
     // The plain-SIMD split-K/msg kernels carry byte-addressed 5/6/8-bit unpack,
     // but mixed-width adoption remains restricted to measured width/shape
@@ -598,7 +608,7 @@ pub fn verifyQmm(
         // NAX tile validated, so 5/6/8-bit no longer fall through to stock on
         // every M1-M4 machine — but adoption is per-shape and measured.
         .splitk, .msg => {
-            if (!mixedPlainEnabled(bits, group_size, N)) return null;
+            if (!force_plain and !mixedPlainEnabled(bits, group_size, N)) return null;
             // A lane that silently declines is indistinguishable from one that
             // is merely slow, so every A/B arm has to be readable from its own
             // log rather than from the env it was launched with.

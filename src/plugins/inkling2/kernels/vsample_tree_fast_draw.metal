@@ -1,6 +1,6 @@
 // Inkling 2: certified single-pass GPU sampling + multi-child sparse-16 rejection sampling from shard top-K candidates.
-// Resolves >=99% of sampled steps with ZERO vocab DRAM reads; emits SELECTED_FAST[row] = -1 if the distribution is
-// wider than the certified top-K candidate floor, delegating those rows to the exact full-vocab fallback kernels.
+// Resolves sampled steps without re-reading vocab logits; emits SELECTED_FAST[row] = -1 if the distribution is
+// wider than the certified top-K candidate floor, delegating those rows to the full-vocab fallback kernels.
 // grid (256, B * W, 1), threadgroup (256, 1, 1).
 // Outputs: SELECTED_FAST [B * W] i32, RSTATS [B * W, 4] f32 = { rmax, rsum, float(radm), as_type<float>(rargmax) }.
 const uint row = threadgroup_position_in_grid.y;

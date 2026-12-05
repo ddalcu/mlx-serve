@@ -64,7 +64,8 @@ constexpr int BK = 64;
 constexpr int WPAD = 72;
 constexpr int XPAD = 72;
 
-threadgroup float scratch[2880];
+threadgroup float4 scratch_v[720];
+threadgroup float* scratch = (threadgroup float*)scratch_v;
 threadgroup uint tg_picks[16];
 
 threadgroup T* W_tile = (threadgroup T*)scratch;

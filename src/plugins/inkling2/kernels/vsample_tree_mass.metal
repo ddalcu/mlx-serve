@@ -188,13 +188,13 @@ float eff_floor = sh_floor;
 if (sampled && isfinite(sh_gmx) && sh_gmx > sh_floor) {
     const uint tot_all = count_gt(eff_floor);
     if (tot_all > uint(TOPK_CAP)) {
-        float lo_t = isfinite(eff_floor) ? eff_floor : (sh_gmx - 64.0f);
+        float lo_t = isfinite(eff_floor) ? max(eff_floor, sh_gmx - 64.0f) : (sh_gmx - 64.0f);
         float hi_t = sh_gmx;
         if (count_gt(lo_t) <= uint(TOPK_CAP)) {
             hi_t = lo_t;
         } else {
             for (uint it = 0u; it < 10u; ++it) {
-                const float mid = 0.5f * (lo_t + hi_t);
+                const float mid = 0.5f * lo_t + 0.5f * hi_t;
                 if (count_gt(mid) > uint(TOPK_CAP)) lo_t = mid;
                 else hi_t = mid;
             }

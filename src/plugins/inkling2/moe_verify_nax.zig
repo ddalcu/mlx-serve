@@ -73,6 +73,7 @@ fn packedFormat(w: *const Bank, k_dim: c_int) ?c_int {
         if ((gs != 32 and gs != 64 and gs != 128) or @rem(k_dim, gs) != 0) return null;
         const sdt = ops.dtype(w.s);
         if (sdt != .bfloat16 and sdt != .float16) return null;
+        if (ops.dtype(w.b) != sdt) return null;
         return 3;
     }
     if (ops.dtype(w.s) != .uint8) return null;
@@ -174,9 +175,8 @@ pub fn downNax(
     return out[0];
 }
 
-/// Minimum rows where NAX BM=16 strictly beats scalar `ups_grp`+`downs_grp` on M5 Max:
-/// NVFP4/MXFP4 cross over at S=32 (1.01x..1.40x at S=32..64; past S=64 MLX's BM=32/64 NAX gather wins).
-/// MXFP8/Affine cross over at S=56 (1.06x at S=64, 1.04-1.05x + fused few_tail at S=72..128).
+/// Minimum and maximum verify/batched row counts for NAX BM=16 grouped MoE.
+/// NVFP4/MXFP4 run on 36..64 rows; MXFP8/Affine run on 56..128 (open) or 56..64 (closed).
 pub fn rowBoundsFor(gu_fmt: c_int, dn_fmt: c_int, is_open: bool) struct { min: c_int, max: c_int } {
     const is_8bit = (gu_fmt == 2 or dn_fmt == 2 or gu_fmt == 3 or dn_fmt == 3);
     if (is_8bit) return .{ .min = 56, .max = if (is_open) max_verify_rows else kernels.packed_rows };

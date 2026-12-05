@@ -17,12 +17,13 @@ const uint top_k = uint(LPARAMS[b * 4u + 1u]);
 const float rmax = VROW[size_t(row) * 4u + 0u];
 const float cut_l = VROW[size_t(row) * 4u + 1u];
 const int cut_id = as_type<int>(VROW[size_t(row) * 4u + 2u]);
+const int fallback_id = (cut_id >= 0 && cut_id < int(V)) ? cut_id : 0;
 const float kept_mass = VROW[size_t(row) * 4u + 3u];
 const float sc_cap = SC_PARAM[0];
 const float sc_inv = SC_PARAM[1];
 
 if (temp <= 0.0f || top_k == 1u) {
-    if (tid == 0u) SELECTED[row] = cut_id;
+    if (tid == 0u) SELECTED[row] = fallback_id;
     return;
 }
 
@@ -90,7 +91,7 @@ if (tid == 0u) {
         float outside_scale = 1.0f;
         float q_mass = 1.0f;
         bool accepted = false;
-        int picked_tok = cut_id;
+        int picked_tok = fallback_id;
 
         for (uint ch = 0u; ch < 4u; ++ch) {
             const uint di = uint(DRAWS[draw_off + ch]);
@@ -127,7 +128,7 @@ if (tid == 0u) {
             if (u_res < cand_res || !(outside_mass * outside_scale > 1e-12f)) {
                 float acc = 0.0f;
                 const float target = (u_res < cand_res) ? u_res : (u_res * cand_res);
-                int last_pos = cut_id;
+                int last_pos = fallback_id;
                 int chosen = -1;
                 for (uint i = 0u; i < uint(K); ++i) {
                     const float pr = p_rem[i];
@@ -211,7 +212,7 @@ if (tid == 0u) {
         for (int t = 255; t >= 0; --t) {
             if (tg_last[t] >= 0) { tok = tg_last[t]; break; }
         }
-        if (tok < 0) tok = cut_id;
+        if (tok < 0) tok = fallback_id;
     }
     SELECTED[row] = tok;
 }

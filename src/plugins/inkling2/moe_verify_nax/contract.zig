@@ -1,6 +1,6 @@
 //! Kernel contracts (Gates 1-5) for Inkling 2's NAX BM=16 grouped verify/batched MoE kernels:
 //! `vmoe_group.metal` (fused top-k + BM=16 tile grouping), `vmoe_up_nax.metal` (gate_up + SwiGLU),
-//! and `vmoe_down_nax.metal` (down projection) across NVFP4, MXFP4, MXFP8, and Affine 4/8-bit.
+//! and `vmoe_down_nax.metal` (down projection) across NVFP4, MXFP4, MXFP8, and Affine 2-8-bit.
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
@@ -30,7 +30,7 @@ const vmoe_group_launch = metal.Launch{
     .inputs = &.{ "SC", "RB", "PR" },
     .outputs = &.{ "IDX", "WTS", "TEXP", "TCNT", "TPICK" },
     .source = source("plugins/inkling2/kernels/vmoe_group.metal"),
-    .tg_bytes = 6464,
+    .tg_bytes = 8256,
     .m1 = 1024,
     .m2 = 1024,
 };
@@ -462,7 +462,11 @@ pub fn register(set: *kc.Set) !void {
         .{ 0, QuantMode.nvfp4, 4, 16, true, "nvfp4" },
         .{ 1, QuantMode.mxfp4, 4, 32, false, "mxfp4" },
         .{ 2, QuantMode.mxfp8, 8, 32, false, "mxfp8" },
+        .{ 3, QuantMode.affine, 2, 64, false, "affine q2 g64" },
+        .{ 3, QuantMode.affine, 3, 64, false, "affine q3 g64" },
         .{ 3, QuantMode.affine, 4, 32, false, "affine q4 g32" },
+        .{ 3, QuantMode.affine, 5, 64, false, "affine q5 g64" },
+        .{ 3, QuantMode.affine, 6, 64, false, "affine q6 g64" },
         .{ 3, QuantMode.affine, 8, 64, false, "affine q8 g64" },
         .{ 3, QuantMode.affine, 4, 128, false, "affine q4 g128" },
     }) |c| {

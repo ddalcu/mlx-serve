@@ -47,7 +47,7 @@ const vsample_search_launch = metal.Launch{
     .inputs = &.{ "LOGITS", "SUPPRESS", "LPARAMS", "SC_PARAM", "RSTATS", "SELECTED_FAST" },
     .outputs = &.{"VROW"},
     .source = source("plugins/inkling2/kernels/vsample_tree_search.metal"),
-    .tg_bytes = 8320,
+    .tg_bytes = 8372,
     .m1 = 1024,
     .m2 = 1024,
 };
@@ -154,6 +154,33 @@ const VsampleMass = struct {
         try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
     }
 
+    fn wrapper(self: *Self) ![]const u8 {
+        var g = ops.Graph.init(self.rig.a, self.rig.stream());
+        defer g.deinit();
+        const rows: c_int = @intCast(self.shape.rows);
+        const v: c_int = @intCast(self.shape.n);
+        const stride: c_int = @intCast(self.shape.k);
+        const out = try kernels.launchGrid(&g, &vsample.vsample_mass_kernel, &self.args, 3, .{
+            .{ .shape = &.{ rows, vsample.num_shards, 5 }, .dtype = .float32 },
+            if (self.greedy) kernels.unused else .{ .shape = &.{ rows, vsample.num_shards, vsample.topk_cap }, .dtype = .float32 },
+            if (self.greedy) .{ .shape = &.{1}, .dtype = .int32 } else .{ .shape = &.{ rows, vsample.num_shards, vsample.topk_cap }, .dtype = .int32 },
+        }, .{ vsample.num_shards * 256, rows, 1 }, .{ 256, 1, 1 }, &.{
+            .{ "T", .{ .dtype = .bfloat16 } },
+            .{ "V", .{ .int = v } },
+            .{ "STRIDE", .{ .int = stride } },
+            .{ "SHARDS", .{ .int = vsample.num_shards } },
+            .{ "W", .{ .int = rows } },
+            .{ "MASK", .{ .int = 0 } },
+            .{ "SCAP", .{ .int = @intFromBool(self.scap) } },
+            .{ "GREEDY", .{ .int = @intFromBool(self.greedy) } },
+            .{ "TOPK_CAP", .{ .int = vsample.topk_cap } },
+        });
+        return if (self.greedy)
+            self.rig.bytesOf(&.{out[0]})
+        else
+            self.rig.bytesOf(&.{ out[0], out[1], out[2] });
+    }
+
     pub fn count(self: *const Self) usize {
         return self.shape.rows;
     }
@@ -225,6 +252,13 @@ const VsampleStage = struct {
     search_args: [6]mlx.mlx_array = undefined,
     draw_args: [11]mlx.mlx_array = undefined,
     accept_args: [6]mlx.mlx_array = undefined,
+    scaled_logits: []f64 = &.{},
+    row_max: []f64 = &.{},
+    row_argmax: []i32 = &.{},
+    row_top20_min: []f64 = &.{},
+    want_accepted: i32 = 0,
+    want_next: i32 = 0,
+    msg: [256]u8 = undefined,
 
     const Self = @This();
 
@@ -318,6 +352,37 @@ const VsampleStage = struct {
         if (fill == .nonfinite) lbuf[0] = std.math.nan(f64);
         self.logits_arr = try self.rig.input(.bfloat16, &.{ w, stride }, lbuf);
         self.mask_arr = try self.rig.inputRaw(.bool_, &.{1}, &[_]u8{0});
+        const inv_t: f64 = if (self.stage == .accept) 1.0 else (1.0 / 0.7);
+        self.scaled_logits = try a.alloc(f64, shape.rows * shape.n);
+        self.row_max = try a.alloc(f64, shape.rows);
+        self.row_argmax = try a.alloc(i32, shape.rows);
+        self.row_top20_min = try a.alloc(f64, shape.rows);
+        const sort_tmp = try a.alloc(f64, shape.n);
+        for (0..shape.rows) |r| {
+            var mx: f64 = -std.math.inf(f64);
+            var arg: i32 = 0;
+            var n_valid: usize = 0;
+            for (0..shape.n) |c| {
+                const raw = lbuf[r * shape.k + c];
+                if (std.math.isNan(raw) or raw == -std.math.inf(f64)) {
+                    self.scaled_logits[r * shape.n + c] = -std.math.inf(f64);
+                    continue;
+                }
+                const scv = 30.0 * std.math.tanh(raw / 30.0) * inv_t;
+                self.scaled_logits[r * shape.n + c] = scv;
+                sort_tmp[n_valid] = scv;
+                n_valid += 1;
+                if (scv > mx) {
+                    mx = scv;
+                    arg = @intCast(c);
+                }
+            }
+            self.row_max[r] = mx;
+            self.row_argmax[r] = arg;
+            std.mem.sort(f64, sort_tmp[0..n_valid], {}, std.sort.desc(f64));
+            const k_idx = @min(n_valid, 20) - 1;
+            self.row_top20_min[r] = sort_tmp[k_idx];
+        }
         const lp = [_]f64{ if (self.stage == .accept) 0.0 else 0.7, 20.0, 0.95, 0.0 };
         self.lparams = try self.rig.input(.float32, &.{ 1, 4 }, &lp);
         const sc = [_]f64{ 30.0, 1.0 / 30.0 };
@@ -387,9 +452,28 @@ const VsampleStage = struct {
         const tok_buf = try a.alloc(i32, @intCast(w));
         const par_buf = try a.alloc(i32, @intCast(w));
         for (0..@intCast(w)) |i| {
-            tok_buf[i] = @intCast(i + 1);
+            tok_buf[i] = if (i == 0) 5 else if (i <= 2 and i < shape.rows) self.row_argmax[i - 1] else @mod(self.row_argmax[i - 1] + 1, v);
             par_buf[i] = @as(i32, @intCast(i)) - 1;
         }
+        // Compute expected greedy tree walk along the linear chain (cap = w - 1, no stops).
+        var cur: usize = 0;
+        var acc: i32 = 0;
+        while (acc < w - 1) {
+            const want_tok = self.row_argmax[cur];
+            var found: ?usize = null;
+            for (0..@intCast(w)) |j| {
+                if (par_buf[j] == @as(i32, @intCast(cur)) and tok_buf[j] == want_tok) {
+                    found = j;
+                    break;
+                }
+            }
+            if (found) |nxt| {
+                acc += 1;
+                cur = nxt;
+            } else break;
+        }
+        self.want_accepted = acc;
+        self.want_next = self.row_argmax[cur];
         self.tokens = try self.rig.inputRaw(.int32, &.{ 1, w }, std.mem.sliceAsBytes(tok_buf));
         self.parent = try self.rig.inputRaw(.int32, &.{ 1, w }, std.mem.sliceAsBytes(par_buf));
         const cap_v = [_]u32{@intCast(w - 1)};
@@ -416,36 +500,110 @@ const VsampleStage = struct {
         }
     }
 
+    fn wrapper(self: *Self) ![]const u8 {
+        var g = ops.Graph.init(self.rig.a, self.rig.stream());
+        defer g.deinit();
+        const w: c_int = @intCast(self.shape.rows);
+        const v: c_int = @intCast(self.shape.n);
+        const stride: c_int = @intCast(self.shape.k);
+        return switch (self.stage) {
+            .fast_draw => {
+                const out = try kernels.launchGrid(&g, &vsample.vsample_fast_draw_kernel, &self.fast_args, 2, .{
+                    .{ .shape = &.{w}, .dtype = .int32 },
+                    .{ .shape = &.{ w, 4 }, .dtype = .float32 },
+                }, .{ 256, w, 1 }, .{ 256, 1, 1 }, &.{
+                    .{ "V", .{ .int = v } }, .{ "SHARDS", .{ .int = vsample.num_shards } }, .{ "W", .{ .int = w } },
+                    .{ "TOPK_CAP", .{ .int = vsample.topk_cap } }, .{ "TREE", .{ .int = 0 } }, .{ "R", .{ .int = 1 } }, .{ "K", .{ .int = 1 } },
+                });
+                return self.rig.bytesOf(&.{ out[0], out[1] });
+            },
+            .search => {
+                const out = try kernels.launchGrid(&g, &vsample.vsample_search_kernel, &self.search_args, 1, .{.{ .shape = &.{ w, 4 }, .dtype = .float32 }}, .{ 256, w, 1 }, .{ 256, 1, 1 }, &.{
+                    .{ "T", .{ .dtype = .bfloat16 } }, .{ "V", .{ .int = v } }, .{ "STRIDE", .{ .int = stride } },
+                    .{ "W", .{ .int = w } }, .{ "MASK", .{ .int = 0 } }, .{ "SCAP", .{ .int = 1 } },
+                });
+                return self.rig.bytesOf(&.{out[0]});
+            },
+            .draw => {
+                const out = try kernels.launchGrid(&g, &vsample.vsample_draw_kernel, &self.draw_args, 1, .{.{ .shape = &.{w}, .dtype = .int32 }}, .{ 256, w, 1 }, .{ 256, 1, 1 }, &.{
+                    .{ "T", .{ .dtype = .bfloat16 } }, .{ "V", .{ .int = v } }, .{ "STRIDE", .{ .int = stride } },
+                    .{ "W", .{ .int = w } }, .{ "MASK", .{ .int = 0 } }, .{ "SCAP", .{ .int = 1 } },
+                    .{ "TREE", .{ .int = 0 } }, .{ "R", .{ .int = 1 } }, .{ "K", .{ .int = 1 } },
+                });
+                return self.rig.bytesOf(&.{out[0]});
+            },
+            .accept => {
+                const out = try kernels.launchGrid(&g, &vsample.vsample_accept_kernel, &self.accept_args, 1, .{.{ .shape = &.{ 1, 2 + 2 * w }, .dtype = .int32 }}, .{ 1, 1, 1 }, .{ 1, 1, 1 }, &.{
+                    .{ "W", .{ .int = w } }, .{ "SHARDS", .{ .int = vsample.num_shards } },
+                });
+                return self.rig.bytesOf(&.{out[0]});
+            },
+        };
+    }
+
     pub fn count(self: *const Self) usize {
         return self.shape.rows;
     }
 
-    pub fn reference(_: *const Self, want: []f64, mag: []f64) !void {
-        @memset(want, 0);
-        @memset(mag, 0);
+    pub fn reference(self: *const Self, want: []f64, mag: []f64) !void {
+        for (0..self.shape.rows) |r| {
+            const v = if (self.stage == .search) self.row_max[r] else @as(f64, @floatFromInt(self.row_argmax[r]));
+            want[r] = v;
+            mag[r] = @abs(v);
+        }
     }
 
     pub fn check(self: *Self, gate: kc.gates.Gate) !?[]const u8 {
         _ = gate;
         const v: i32 = @intCast(self.shape.n);
         switch (self.stage) {
-            .fast_draw, .draw => {
+            .fast_draw => {
                 const ids = mlx.mlx_array_data_int32(self.rig.output(0)).?[0..self.shape.rows];
-                for (ids) |id| {
-                    if (self.stage == .fast_draw and id == -1) continue;
+                const rs = mlx.mlx_array_data_float32(self.rig.output(1)).?[0 .. self.shape.rows * 4];
+                for (0..self.shape.rows) |r| {
+                    const id = ids[r];
+                    if (id < 0 or id >= v) return std.fmt.bufPrint(&self.msg, "row {d} fast_draw missed or out of range: id={d}", .{ r, id }) catch "fast_draw invalid id";
+                    const picked = self.scaled_logits[r * self.shape.n + @as(usize, @intCast(id))];
+                    if (picked < self.row_top20_min[r] - 1e-3) {
+                        return std.fmt.bufPrint(&self.msg, "row {d} fast_draw id={d} val={d:.4} below top-20 floor {d:.4}", .{ r, id, picked, self.row_top20_min[r] }) catch "fast_draw outside top-k";
+                    }
+                    const got_mx: f64 = rs[r * 4 + 0];
+                    if (@abs(got_mx - self.row_max[r]) > 1e-4 * @max(1.0, @abs(self.row_max[r])) or !(rs[r * 4 + 1] > 0.0)) {
+                        return std.fmt.bufPrint(&self.msg, "row {d} rstats max={d:.4} want={d:.4} sum={d:.4}", .{ r, got_mx, self.row_max[r], rs[r * 4 + 1] }) catch "rstats mismatch";
+                    }
+                }
+            },
+            .draw => {
+                const ids = mlx.mlx_array_data_int32(self.rig.output(0)).?[0..self.shape.rows];
+                for (0..self.shape.rows) |r| {
+                    const id = ids[r];
                     if (id < 0 or id >= v) return "drawn token out of vocab range";
+                    const picked = self.scaled_logits[r * self.shape.n + @as(usize, @intCast(id))];
+                    if (picked < self.row_top20_min[r] - 1e-3) {
+                        return std.fmt.bufPrint(&self.msg, "row {d} draw id={d} val={d:.4} below top-20 floor {d:.4}", .{ r, id, picked, self.row_top20_min[r] }) catch "draw outside top-k";
+                    }
                 }
             },
             .search => {
                 const vr = mlx.mlx_array_data_float32(self.rig.output(0)).?[0 .. self.shape.rows * 4];
                 for (0..self.shape.rows) |r| {
-                    if (std.math.isNan(vr[r * 4 + 0]) or !(vr[r * 4 + 3] > 0.0)) return "invalid vrow stats";
+                    const got_mx: f64 = vr[r * 4 + 0];
+                    const cut_l: f64 = vr[r * 4 + 1];
+                    const cut_id: i32 = @bitCast(vr[r * 4 + 2]);
+                    const kept: f64 = vr[r * 4 + 3];
+                    if (@abs(got_mx - self.row_max[r]) > 1e-4 * @max(1.0, @abs(self.row_max[r]))) {
+                        return std.fmt.bufPrint(&self.msg, "row {d} search rmax={d:.4} want={d:.4}", .{ r, got_mx, self.row_max[r] }) catch "search rmax mismatch";
+                    }
+                    if (!std.math.isFinite(cut_l) or cut_l > got_mx + 1e-4 or cut_id < 0 or cut_id > v or !std.math.isFinite(kept) or !(kept > 0.0)) {
+                        return "invalid vrow stats";
+                    }
                 }
             },
             .accept => {
                 const res = mlx.mlx_array_data_int32(self.rig.output(0)).?[0 .. 2 + 2 * self.shape.rows];
-                if (res[0] < 0 or res[0] >= @as(i32, @intCast(self.shape.rows))) return "invalid accepted count";
-                if (res[1] < 0 or res[1] >= v) return "invalid next_token";
+                if (res[0] != self.want_accepted or res[1] != self.want_next) {
+                    return std.fmt.bufPrint(&self.msg, "accept got=({d},{d}) want=({d},{d})", .{ res[0], res[1], self.want_accepted, self.want_next }) catch "accept mismatch";
+                }
             },
         }
         return null;
@@ -491,6 +649,38 @@ pub fn register(set: *kc.Set) !void {
 }
 
 // ── tests ──
+
+test "kernel contract inkling2 vsample: each declared launch matches its shipped wrapper byte for byte" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    try register(&set);
+    for (set.kernels.items) |k| {
+        const shape = k.spec.served[0];
+        if (std.mem.indexOf(u8, k.spec.name, "vsample_tree_mass") != null) {
+            const p: *VsampleMass = @ptrCast(@alignCast(k.ctx));
+            try std.testing.expect(try p.prepare(shape, .random, 17));
+            try p.run();
+            const ours = if (p.greedy)
+                try a.dupe(u8, try p.rig.bytesOf(&.{p.rig.output(0)}))
+            else
+                try a.dupe(u8, try p.rig.bytesOf(&.{ p.rig.output(0), p.rig.output(1), p.rig.output(2) }));
+            defer a.free(ours);
+            try std.testing.expectEqualSlices(u8, try p.wrapper(), ours);
+        } else {
+            const p: *VsampleStage = @ptrCast(@alignCast(k.ctx));
+            try std.testing.expect(try p.prepare(shape, .random, 19));
+            try p.run();
+            const ours = if (p.stage == .fast_draw)
+                try a.dupe(u8, try p.rig.bytesOf(&.{ p.rig.output(0), p.rig.output(1) }))
+            else
+                try a.dupe(u8, p.rig.outputBytes());
+            defer a.free(ours);
+            try std.testing.expectEqualSlices(u8, try p.wrapper(), ours);
+        }
+    }
+}
 
 test "kernel contract inkling2 vsample: gates 1-4" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
