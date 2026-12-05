@@ -48,6 +48,8 @@ pub const cells = [_]struct { []const u8, []const u8 }{
     .{ "qwen4_engine_batch", "plugins/qwen4_exp/plugin.zig" },
     .{ "qwen4_engine_ctx", "plugins/qwen4_exp/plugin.zig" },
     .{ "qwen4_warm", "plugins/qwen4_exp/qwen4_exp.zig" },
+    .{ "recall", "engines/mlx/spec/recall.zig" },
+    .{ "recall_worker", "engines/mlx/spec/recall.zig" },
     .{ "registry_generations", "host/registry/registry.zig" },
     .{ "server_config", "host/http/server.zig" },
     .{ "ssm_group", "engines/mlx/ssm/group.zig" },
