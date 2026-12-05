@@ -21,6 +21,7 @@ export fn msv_test_process_init() void {
 }
 
 test {
+    _ = @import("engines/mlx/spec/recall.zig");
     _ = @import("test_process.zig");
     _ = @import("sdk/blocks/hc/hc_cuda_test.zig");
     _ = @import("plugins/stable_audio3/plugin.zig");
