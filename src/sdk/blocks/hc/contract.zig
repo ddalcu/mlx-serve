@@ -645,7 +645,8 @@ const Nd = struct {
         if (shape.rows < 1 or shape.rows > 16) return null;
         const inj: c_int = @intFromBool(c.inj);
         const groups = @divExact(R, 8) + inj;
-        var g = metal.Geometry{ .grid = .{ 256, groups * HC, 1 }, .tg = .{ 256, 1, 1 } };
+        const loop_rows = @import("../../../mlx/device.zig").naxAvailable();
+        var g = metal.Geometry{ .grid = .{ 256, groups * HC, if (loop_rows) 1 else rows }, .tg = .{ 256, 1, 1 } };
         g.out(&.{rows * K}, .bfloat16);
         g.out(&.{rows * HC * (R + HC)}, .float32);
         g.out(&.{if (c.wr) rows * K else 1}, .bfloat16);
@@ -660,7 +661,7 @@ const Nd = struct {
         g.int("WR", @intFromBool(c.wr));
         g.int("RPS", 1);
         g.int("ROWS_TG", 8);
-        g.int("ROWS", rows);
+        g.int("ROWS", if (loop_rows) rows else 1);
         return g;
     }
 
@@ -1187,7 +1188,14 @@ test "kernel contract hc: hc_decode2_nd multi-row outputs match row-by-row singl
             var nd = Nd.init(a, case.launch, case.cfg, part);
             defer nd.deinit();
             try std.testing.expect(try nd.prepare(.{ .rows = case.rows, .n = R, .k = K }, .random, 17));
-            try nd.run();
+            // Exercise the in-threadgroup row loop (`grid.z = 1, ROWS = case.rows`) on every GPU,
+            // including non-NAX hardware, and verify bit-equality against `ROWS = 1` row by row.
+            var geo_multi = nd.geometry(.{ .rows = case.rows, .n = R, .k = K }).?;
+            geo_multi.grid[2] = 1;
+            for (geo_multi.tmpl[0..geo_multi.nt]) |*tm| {
+                if (std.mem.eql(u8, std.mem.span(tm.name), "ROWS")) tm.val = .{ .int = @intCast(case.rows) };
+            }
+            try nd.rig.launch(case.launch, geo_multi, &nd.args);
             const multi = try a.dupe(u8, nd.rig.outputBytes());
             defer a.free(multi);
 

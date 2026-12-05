@@ -53,7 +53,9 @@ if (down) {
 float wv[PER];
 for (int i = 0; i < PER; ++i) wv[i] = float(nw[base + int(t) + 256 * i]);
 
-for (int row = 0; row < ROWS; ++row) {
+const int row0 = int(threadgroup_position_in_grid.z);
+for (int dr = 0; dr < ROWS; ++dr) {
+  const int row = row0 + dr;
   const size_t xrow = (size_t)row * K;
   float xv[PER];
   T written[PER];
@@ -138,6 +140,6 @@ for (int row = 0; row < ROWS; ++row) {
     }
   }
   if constexpr (ROWS > 1) {
-    if (row + 1 < ROWS) threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (dr + 1 < ROWS) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
