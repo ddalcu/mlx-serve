@@ -394,14 +394,14 @@ const Gather = struct {
     }
 
     fn nax(self: *const Gather) bool {
-        return self.kind != .gather;
+        return self.kind == .gather_nax or self.kind == .gather_nax_gu;
     }
 
     fn pairs(self: *const Gather, shape: Shape) usize {
         return if (self.nax()) 61 * shape.rows + 3 else TOPK * shape.rows;
     }
 
-    /// The wrappers' dispatch (`gatherLinear`'s decode gather and `gatherNax`, `gatherNaxSwiGLU`).
+    /// The wrappers' dispatch (`gatherLinear`'s decode gather, `gatherDownReduce`, `gatherNax`, `gatherNaxSwiGLU`).
     pub fn geometry(self: *const Gather, shape: Shape) ?metal.Geometry {
         if (shape.k == 0 or shape.k % self.ty.blockElems() != 0 or shape.n == 0 or shape.rows == 0) return null;
         const p: c_int = @intCast(self.pairs(shape));
@@ -410,18 +410,27 @@ const Gather = struct {
         if (self.kind == .gather) {
             const groups = @divFloor(n + kernels.GATHER_RPT * kernels.GATHER_SIMDGROUPS - 1, kernels.GATHER_RPT * kernels.GATHER_SIMDGROUPS);
             g = .{ .grid = .{ kernels.SIMD_WIDTH, kernels.GATHER_SIMDGROUPS * groups, p }, .tg = .{ kernels.SIMD_WIDTH, kernels.GATHER_SIMDGROUPS, 1 } };
+            g.out(&.{ p, n }, dt);
+        } else if (self.kind == .gather_down_reduce) {
+            const tokens: c_int = @intCast(shape.rows);
+            const groups = @divFloor(n + kernels.GATHER_DOWN_RPT * kernels.GATHER_DOWN_SG - 1, kernels.GATHER_DOWN_RPT * kernels.GATHER_DOWN_SG);
+            g = .{ .grid = .{ kernels.SIMD_WIDTH, kernels.GATHER_DOWN_SG * groups, tokens }, .tg = .{ kernels.SIMD_WIDTH, kernels.GATHER_DOWN_SG, 1 } };
+            g.out(&.{ tokens, n }, dt);
         } else {
             if (shape.n % 128 != 0 or shape.k % 64 != 0) return null;
             const groups = @divFloor(p + 63, 64) + GATHER_EXPERTS;
             g = .{ .grid = .{ if (self.kind == .gather_nax_gu) 2 * n else n, groups, 1 }, .tg = .{ 128, 1, 1 } };
+            g.out(&.{ p, n }, dt);
         }
-        g.out(&.{ p, n }, dt);
         for (kernels.layoutConsts(self.ty, @intCast(shape.k), @intCast(kernels.rowBytes(self.ty, shape.k)))) |c| g.int(std.mem.span(c[0]), c[1]);
         g.int("N", n);
         if (self.kind == .gather) {
             g.int("M", 1);
             g.int("RPT", kernels.GATHER_RPT);
             g.int("XDIV", TOPK);
+        } else if (self.kind == .gather_down_reduce) {
+            g.int("K_EXP", TOPK);
+            g.int("RPT", kernels.GATHER_DOWN_RPT);
         } else g.int("E", GATHER_EXPERTS);
         g.dtype("T", dt);
         return g;
@@ -436,7 +445,7 @@ const Gather = struct {
         const rng = prng.random();
         const P = self.pairs(shape);
         self.ids = try a.alloc(usize, P);
-        if (self.kind == .gather) {
+        if (!self.nax()) {
             for (0..P / TOPK) |t| {
                 var pool: [GATHER_EXPERTS]usize = undefined;
                 for (&pool, 0..) |*e, i| e.* = i;
@@ -470,11 +479,17 @@ const Gather = struct {
             self.args[1 + b] = try self.rig.input(.uint8, &.{ GATHER_EXPERTS, @intCast(shape.n), rb }, bank.bytes);
         }
         var at = 1 + banks;
-        if (self.kind == .gather) {
+        if (!self.nax()) {
             const v = try a.alloc(f64, P);
             for (v, self.ids) |*o, e| o.* = @floatFromInt(e);
             self.args[at] = try self.rig.input(.uint32, &.{@intCast(P)}, v);
             at += 1;
+            if (self.kind == .gather_down_reduce) {
+                self.wts = try a.alloc(f64, P);
+                for (self.wts) |*wt| wt.* = spec.roundTo(.bf16, 0.05 + rng.float(f64) * 0.45);
+                self.args[at] = try self.rig.input(dt, &.{@intCast(P)}, self.wts);
+                at += 1;
+            }
         } else {
             // Each expert's first row and first 64-row tile (`runStarts`).
             const offs = try a.alloc(f64, GATHER_EXPERTS + 1);
@@ -507,7 +522,7 @@ const Gather = struct {
     }
 
     pub fn count(self: *const Gather) usize {
-        return self.pairs(self.shape) * self.shape.n;
+        return if (self.kind == .gather_down_reduce) self.shape.rows * self.shape.n else self.pairs(self.shape) * self.shape.n;
     }
 
     /// Pair `p`'s row `o` of bank `b`: the sum (in `acc`, or float64) and its terms' magnitude.
@@ -530,6 +545,25 @@ const Gather = struct {
         const t = try self.arena.child_allocator.alloc(f64, self.shape.k);
         defer self.arena.child_allocator.free(t);
         const N = self.shape.n;
+        if (self.kind == .gather_down_reduce) {
+            const flip = 0x1p-8 / spec.gamma(@floatFromInt(self.shape.k), 0x1p-24);
+            for (0..self.shape.rows) |tok| for (0..N) |o| {
+                var sum: f64 = 0;
+                var m_acc: f64 = 0;
+                for (0..TOPK) |e_i| {
+                    const p = tok * TOPK + e_i;
+                    const g = self.dot(0, p, o, acc, order, t);
+                    const wt = self.wts[p];
+                    const term = spec.roundTo(.bf16, spec.roundTo(.bf16, g[0]) * wt);
+                    sum += term;
+                    m_acc += (g[1] + @abs(g[0]) * flip) * @abs(wt) * 2 + @abs(term) * flip;
+                }
+                const i = tok * N + o;
+                out[i] = sum;
+                mag[i] = m_acc;
+            };
+            return;
+        }
         for (0..self.pairs(self.shape)) |p| for (0..N) |o| {
             const g = self.dot(0, p, o, acc, order, t);
             const i = p * N + o;
@@ -579,6 +613,19 @@ const Gather = struct {
         defer _ = mlx.mlx_array_free(idv);
         const y = switch (self.kind) {
             .gather, .gather_nax => try kernels.gatherLinear(.{ .ty = self.ty }, x3, self.args[1], .{ .ctx = null }, idv, self.kind == .gather_nax, s),
+            .gather_down_reduce => blk: {
+                const R: c_int = @intCast(self.shape.rows);
+                var xd = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(xd);
+                try mlx.check(mlx.mlx_reshape(&xd, self.args[0], &[_]c_int{ R, TOPK, K }, 3, s));
+                var id2 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(id2);
+                try mlx.check(mlx.mlx_reshape(&id2, idv, &[_]c_int{ R, TOPK }, 2, s));
+                var wt2 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(wt2);
+                try mlx.check(mlx.mlx_reshape(&wt2, self.args[3], &[_]c_int{ R, TOPK }, 2, s));
+                break :blk (try kernels.gatherDownReduce(.{ .ty = self.ty }, xd, self.args[1], id2, wt2, null, s)) orelse return error.NotServed;
+            },
             else => (try kernels.gatherNaxSwiGLU(.{ .ty = self.ty }, .{ .ty = self.ty }, x3, self.args[1], self.args[2], idv, self.args[5], self.args[6], s)) orelse return error.NotServed,
         };
         defer _ = mlx.mlx_array_free(y);
@@ -590,6 +637,7 @@ const Gather = struct {
 const nax_tg_bytes = 4 * (128 * (2 * 32 + 8) / 2);
 
 fn GatherLaunch(comptime kind: kernels.Kind, comptime ty: GgmlType) type {
+    const is_nax = kind == .gather_nax or kind == .gather_nax_gu;
     return struct {
         const launch: metal.Launch = .{
             .name = "gguf_" ++ @tagName(kind) ++ "_" ++ @tagName(ty),
@@ -597,37 +645,44 @@ fn GatherLaunch(comptime kind: kernels.Kind, comptime ty: GgmlType) type {
             .outputs = &.{"out"},
             .source = kernels.source(kind, ty),
             .header = kernels.kernelHeader(kind, ty),
-            .tg_bytes = if (kind == .gather) 0 else nax_tg_bytes,
-            .m1 = if (kind == .gather) 1024 else 0,
-            .m2 = if (kind == .gather) 1024 else 0,
-            .offline = kind == .gather,
-            .min_gen = if (kind == .gather) 13 else 17,
+            .tg_bytes = if (is_nax) nax_tg_bytes else 0,
+            .m1 = if (is_nax) 0 else 1024,
+            .m2 = if (is_nax) 0 else 1024,
+            .offline = !is_nax,
+            .min_gen = if (is_nax) 17 else 13,
         };
     };
 }
 
-/// Served: the decode gather at one token and a 3-token verify (whole 32-unit strides of K and not), the matrix units
-/// at 125 and 308 pairs over the 8 experts; a 4096-deep row each, where Q4_0's small integers outgrow fp16 sums.
-const gather_shapes: []const Shape = &.{ .{ .rows = 1, .n = 256, .k = 2048 }, .{ .rows = 3, .n = 96, .k = 1280 }, .{ .rows = 1, .n = 32, .k = 4096 } };
+/// Served: the decode gather at one token and a 3-token verify (whole 32-unit strides, 16-unit K=512, and non-multiple),
+/// the matrix units at 125 and 308 pairs over the 8 experts; a 4096-deep row each, where Q4_0's small integers outgrow fp16 sums.
+const gather_shapes: []const Shape = &.{ .{ .rows = 1, .n = 256, .k = 2048 }, .{ .rows = 1, .n = 256, .k = 512 }, .{ .rows = 3, .n = 96, .k = 1280 }, .{ .rows = 1, .n = 32, .k = 4096 } };
 const nax_shapes: []const Shape = &.{ .{ .rows = 2, .n = 128, .k = 512 }, .{ .rows = 5, .n = 256, .k = 1024 }, .{ .rows = 1, .n = 128, .k = 4096 } };
 
 fn gatherSpec(comptime kind: kernels.Kind, comptime ty: GgmlType) spec.Spec {
     const gu = kind == .gather_nax_gu;
+    const dr = kind == .gather_down_reduce;
+    const is_nax = kind == .gather_nax or gu;
     return .{
         .name = "gguf " ++ @tagName(kind) ++ " " ++ @tagName(ty) ++ " bf16",
         .accum = .f32,
         .depth = depthK,
-        .ops = if (gu) 8 else 0,
-        .mids = if (gu) 1 else 0,
+        .ops = if (gu) 8 else if (dr) TOPK else 0,
+        .mids = if (gu or dr) 1 else 0,
         .out = .bf16,
-        .tiles = if (kind == .gather)
+        .tiles = if (!is_nax)
             .{ .{}, .{ .size = 32 }, .{ .size = 1024, .step = @max(32, ty.blockElems()), .min = @max(32, ty.blockElems()) } }
         else
             .{ .{}, .{ .size = 128, .step = 128, .min = 128 }, .{ .size = 64, .step = @max(64, ty.blockElems()), .min = @max(64, ty.blockElems()) } },
-        .served = if (kind == .gather) gather_shapes else nax_shapes,
-        .sums = if (gu) .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "each sum rounds to bf16 before the activation; the plain gather_nax arm proves the sums" } else .{},
+        .served = if (!is_nax) gather_shapes else nax_shapes,
+        .sums = if (gu)
+            .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "each sum rounds to bf16 before the activation; the plain gather_nax arm proves the sums" }
+        else if (dr)
+            .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "each expert sum and weighted product rounds to bf16 before reducing across experts; the plain gather arm proves the sums" }
+        else
+            .{},
         .known = if (gu) swiglu_nan else null,
-        .nax = kind != .gather,
+        .nax = is_nax,
     };
 }
 
@@ -684,7 +739,7 @@ pub fn register(set: *kc.Set) !void {
         try set.add(Gguf, .init(a, &Launch(kind, ty, .float32).launch, kind, ty, .float32), matvecSpec(kind, ty, .f32), null);
         try set.add(Gguf, .init(a, &Launch(kind, ty, .bfloat16).launch, kind, ty, .bfloat16), matvecSpec(kind, ty, .bf16), null);
     };
-    inline for (gather_types) |ty| inline for (.{ kernels.Kind.gather, kernels.Kind.gather_nax, kernels.Kind.gather_nax_gu }) |kind| {
+    inline for (gather_types) |ty| inline for (.{ kernels.Kind.gather, kernels.Kind.gather_down_reduce, kernels.Kind.gather_nax, kernels.Kind.gather_nax_gu }) |kind| {
         try set.add(Gather, .init(a, &GatherLaunch(kind, ty).launch, kind, ty), gatherSpec(kind, ty), null);
     };
 }

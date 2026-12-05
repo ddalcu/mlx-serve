@@ -21,10 +21,15 @@ pub fn aliasFusedRotations(reg: *rht.Registry, layers: []MoeLayerWeights) !void 
         if (lw.attn == .linear) {
             const la = &lw.attn.linear;
             if (la.in.w.ctx != null and !try reg.alias(la.in.w, (&[_]mlx.mlx_array{ la.qkv_w, la.z_w, la.a_w, la.b_w })[0..la.in.count])) la.in.w = .{ .ctx = null };
+            if (la.in_qz.w.ctx != null and !try reg.alias(la.in_qz.w, &.{ la.qkv_w, la.z_w })) la.in_qz.w = .{ .ctx = null };
+            if (la.in_ab.w.ctx != null and !try reg.alias(la.in_ab.w, &.{ la.a_w, la.b_w })) la.in_ab.w = .{ .ctx = null };
         }
         if (lw.mlp == .dense) {
             const dw = &lw.mlp.dense;
             if (dw.gu.w.ctx != null and !try reg.alias(dw.gu.w, &.{ dw.gate_w, dw.up_w })) dw.gu.w = .{ .ctx = null };
+        } else if (lw.mlp == .moe) {
+            const mw = &lw.mlp.moe;
+            if (mw.shared_gu.w.ctx != null and !try reg.alias(mw.shared_gu.w, &.{ mw.shared_gate_w, mw.shared_up_w })) mw.shared_gu.w = .{ .ctx = null };
         }
     }
 }
