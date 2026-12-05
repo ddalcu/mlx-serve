@@ -2923,6 +2923,7 @@ pub const HotPrefixCache = struct {
     }
 
     fn entryExportOwed(self: *const HotPrefixCache, e: *const Entry) bool {
+        if (!e.disk_dirty) return false;
         const m = e.module orelse return false;
         return self.moduleExportOwed(m);
     }
@@ -2968,7 +2969,7 @@ pub const HotPrefixCache = struct {
     fn cancelPendingModule(self: *HotPrefixCache, slot: *?PendingDiskFlush, reason: kv_disk_cache.DiskTier.ModuleCancellation) void {
         const p = if (slot.*) |*pp| pp else return;
         const m = p.module orelse return;
-        if (self.moduleExportOwed(m)) self.cancelModule(m, reason);
+        self.cancelModule(m, reason);
         p.deinit(self.allocator);
         slot.* = null;
     }
@@ -4811,6 +4812,7 @@ pub const HotPrefixCache = struct {
         return true;
     }
 
+    /// Bitmask of entries with an in-flight SSD module export; entries past 256 fall back to live lookup.
     const OwedMask = struct {
         bits: [256]bool = @splat(false),
         any: bool = false,
