@@ -30,10 +30,10 @@ for (uint lv = 0u; lv < NLEV; ++lv) {
       run = 1u;
     }
   }
-  const device float4* sc4 = (const device float4*)(scores + row_el0 + vec_lo);
+  const auto sc4_base = scores + row_el0 + vec_lo;
   const uint nvec = (vec_hi - vec_lo) >> 2;
   for (uint v = tid; v < nvec; v += TGN) {
-    const float4 fv = sc4[v];
+    const float4 fv = msv_qsa_load4(sc4_base + (ulong)v * 4ul);
     const float arr[4] = { fv.x, fv.y, fv.z, fv.w };
     #pragma unroll
     for (int e = 0; e < 4; ++e) {
@@ -130,7 +130,7 @@ for (uint base = SEL_LO; base < SEL_HI; base += TGN * 4u) {
   const uint i4 = base + tid * 4u;
   uint gmask = 0u, emask = 0u;
   if (i4 + 4u <= SEL_HI && ((c_row_el0 + i4) & 3ul) == 0ul) {
-    const float4 fv = *(const device float4*)(scores + c_row_el0 + i4);
+    const float4 fv = msv_qsa_load4(scores + c_row_el0 + i4);
     const float arr[4] = { fv.x, fv.y, fv.z, fv.w };
     #pragma unroll
     for (uint e = 0u; e < 4u; ++e) {
