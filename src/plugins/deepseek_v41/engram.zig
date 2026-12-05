@@ -980,9 +980,22 @@ pub const Prefetch = struct {
         return table.read(self.gpa, mine);
     }
 
-    /// Does a grid start at `at` and cover `len` tokens?
+    /// Does a grid start at `at` and cover `len` tokens? A position check only: `matches` decides what is handed over.
     pub fn covers(self: *const Prefetch, at: usize, len: usize) bool {
         for (self.grids) |g| if (g.at == at and g.len >= len) return true;
+        return false;
+    }
+
+    /// Does the grid `take` reads at `at` begin with `rows` (`Hash.rows` of a chunk) in spans of `span`? Then each of
+    /// its spans hands over the rows a read of `rows` would; the same position alone can carry another history's ids.
+    /// A grid more than a span wider would keep the chunk waiting on spans it never takes (`run` reads every span of a
+    /// table before the next table's).
+    pub fn matches(self: *const Prefetch, at: usize, rows: []const u32, span: usize) bool {
+        if (self.span != span) return false;
+        for (self.grids) |g| if (g.at == at) {
+            const per_token = if (g.len == 0) 0 else g.ids.len / g.len;
+            return g.ids.len >= rows.len and g.ids.len - rows.len <= span * per_token and std.mem.eql(u32, g.ids[0..rows.len], rows);
+        };
         return false;
     }
 
@@ -1134,6 +1147,42 @@ test "dsv41 engram: a dead token (an image span's) makes every n-gram across it 
     // The token before the image hashes as if nothing followed it (no look-ahead).
     h.rows(&.{}, &.{3}, want[0..48]);
     try testing.expectEqualSlices(u32, want[0..48], got[0..48]);
+}
+
+test "dsv41 engram: a read-ahead matches only the ids hashed from its own history, not its position and tokens alone" {
+    const cfg = releaseConfig();
+    const h = try Hash.init(&cfg, 2);
+    const nc = h.cols();
+    const chunk = [_]u32{ 77, 5, 1024 };
+    var mine: [3 * 2 * 24]u32 = undefined;
+    h.rows(&.{ 3, 99091, 2 }, &chunk, &mine);
+    var other: [3 * 2 * 24]u32 = undefined;
+    h.rows(&.{ 3, 41, 9 }, &chunk, &other);
+    // Read ahead at 3 from the first history; a chunk of the same tokens at 3 after another history.
+    const pf = try Prefetch.start(testing.allocator, &.{}, &.{.{ .at = 3, .len = 3, .ids = &mine }}, nc, 2);
+    defer pf.finish();
+    try testing.expect(pf.covers(3, 3));
+    try testing.expect(!pf.matches(3, &other, 2));
+    try testing.expect(pf.matches(3, &mine, 2));
+    // A narrower chunk adopts the grid's first rows; another position or span partition does not.
+    try testing.expect(pf.matches(3, mine[0 .. 2 * 2 * nc], 2));
+    try testing.expect(!pf.matches(4, &mine, 2));
+    try testing.expect(!pf.matches(3, &mine, 4));
+}
+
+test "dsv41 engram: a chunk adopts a read-ahead at most one span wider than itself" {
+    const cfg = releaseConfig();
+    const h = try Hash.init(&cfg, 2);
+    const nc = h.cols();
+    var ids: [3 * 2 * 24]u32 = undefined;
+    h.rows(&.{ 3, 99091, 2 }, &.{ 77, 5, 1024 }, &ids);
+    // A grid of three tokens in spans of one.
+    const pf = try Prefetch.start(testing.allocator, &.{}, &.{.{ .at = 3, .len = 3, .ids = &ids }}, nc, 1);
+    defer pf.finish();
+    try testing.expect(pf.matches(3, &ids, 1));
+    try testing.expect(pf.matches(3, ids[0 .. 2 * 2 * nc], 1));
+    // One token would wait behind the reads of two spans it never takes.
+    try testing.expect(!pf.matches(3, ids[0 .. 2 * nc], 1));
 }
 
 /// An MLX pack's layer-1 table in one shard: 4 rows, head_dim 64, 8-bit g32

@@ -192,6 +192,11 @@ pub fn effectivePrefillChunk(head_dim: u32, n_heads: u32, total_ctx: usize, slid
     return boundedPrefillChunk(base, head_dim, n_heads, total_ctx, sliding_band_arch, is_moe, long_ctx_gated);
 }
 
+/// The width a `seq`-token prompt pinned at `pinned` forwards at, the arch's cap included: the width admission bills.
+pub fn promptChunk(config: *const model_mod.ModelConfig, seq: usize, pinned: usize) usize {
+    return config.cappedPrefillChunk(effectivePrefillChunk(config.prefillScoreHeadDim(), config.num_attention_heads, seq, config.has_sliding_window, config.isMoe(), config.longCtxGated(), pinned));
+}
+
 /// A prefill width under the decode share's cap (0 = no cap).
 pub fn decodeShareCapped(width: usize, cap: usize) usize {
     return if (cap == 0) width else @min(width, cap);

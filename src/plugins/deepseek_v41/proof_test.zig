@@ -658,7 +658,7 @@ test "deepseek_v41 CED encode interior: mid-prefill snap_at and cancelled prefil
     }
 }
 
-test "deepseek_v41 CED encode interior: all_rows, pair, TP and disabled CED never encode" {
+test "deepseek_v41 CED encode interior: all_rows, pair and disabled CED never encode" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -681,15 +681,12 @@ test "deepseek_v41 CED encode interior: all_rows, pair, TP and disabled CED neve
     try testing.expectEqual(@as(u64, 0), m.mdl.ced_stats.encode_chunks);
     v41.table.release_slot.?(t.m, 1);
 
-    // 2) `m.pair != null` and `m.tp != null` refuse `Want.encode`.
+    // 2) `m.pair != null` refuses `Want.encode` (a tensor split's: the next test).
     var st = try dsv41.initState(m.mdl, testing.allocator);
     defer st.deinit();
     m.mdl.pair = .{ .lo = 1, .hi = 2, .worker = false };
     try testing.expectError(error.Dsv41EncodeUnsupported, dsv41.extend(m.mdl, testing.allocator, &st, p[0..16], .encode));
     m.mdl.pair = null;
-    m.mdl.tp = .{ .rank = 0, .size = 4 };
-    try testing.expectError(error.Dsv41EncodeUnsupported, dsv41.extend(m.mdl, testing.allocator, &st, p[0..16], .encode));
-    m.mdl.tp = null;
 
     // 3) Disabled CED (`MLX_SERVE_DSV41_CED=0`) never encodes even on `.none` forwards.
     const prev_ced = env.get(.MLX_SERVE_DSV41_CED);
@@ -703,6 +700,152 @@ test "deepseek_v41 CED encode interior: all_rows, pair, TP and disabled CED neve
     try slotForwardNoLogits(t, .prefill, &.{2}, p[0..16], &.{0});
     try testing.expectEqual(@as(u64, 0), m.mdl.ced_stats.encode_chunks);
     try testing.expect(!m.mdl.dec_state.?.decoder_stale);
+}
+
+/// Rank 0 and a worker of a tensor pair in one process, each holding the whole model (a sum is its own part): rank 0's
+/// step runs on the worker as it arrives, and every sum each rank builds is logged by its size.
+const TpLink = struct {
+    var w: *dsv41.Dsv41Model = undefined;
+    var park: *dsv41.Parked = undefined;
+    var on_worker = false;
+    var sums: [2]std.ArrayList(usize) = .{ .empty, .empty };
+
+    fn join(worker: *dsv41.Dsv41Model, parked: *dsv41.Parked) void {
+        w = worker;
+        park = parked;
+        const hooks = dsv41.clusterHooks();
+        hooks.tp_sum = &sum;
+        hooks.tp_prompt = &prompt;
+        hooks.tp_step = &step;
+    }
+
+    fn leave() void {
+        const hooks = dsv41.clusterHooks();
+        hooks.tp_sum = null;
+        hooks.tp_prompt = null;
+        hooks.tp_step = null;
+        for (&sums) |*s| s.deinit(testing.allocator);
+        sums = .{ .empty, .empty };
+    }
+
+    fn sum(x: mlx.mlx_array) anyerror!mlx.mlx_array {
+        try sums[@intFromBool(on_worker)].append(testing.allocator, mlx.mlx_array_size(x));
+        var o = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&o, x));
+        return o;
+    }
+
+    fn prompt(gen: u64, ids: []const u32) anyerror!void {
+        try dsv41.holdPrompt(w, gen, ids);
+    }
+
+    fn step(ids: []const u32, p0: usize, snap: bool, want: dsv41.Want, replay: bool, verify: bool, gen: u64, vision: bool, images: ?mlx.mlx_array, next_rows: ?usize) anyerror!void {
+        on_worker = true;
+        defer on_worker = false;
+        try dsv41.tpWorkerStep(w, testing.allocator, park, gen, ids, p0, snap, want, replay, verify, vision, images, next_rows);
+    }
+};
+
+/// Every cache row of two states, bit for bit.
+fn expectSameState(a: *const dsv41.State, b: *const dsv41.State) !void {
+    try testing.expectEqual(a.n, b.n);
+    try testing.expectEqual(a.decoder_stale, b.decoder_stale);
+    for (a.layers, b.layers) |*x, *y| {
+        try expectRowsEqual(x.win.buf, y.win.buf, 0, x.win.cap, x.win.cap);
+        inline for (.{ "comp", "idx_k" }) |f| if (@field(x, f)) |rows| {
+            try testing.expectEqual(rows.used, @field(y, f).?.used);
+            try expectRowsEqual(rows.buf, @field(y, f).?.buf, 0, rows.used, rows.used);
+        };
+        inline for (.{ "pend_kv", "pend_gate" }) |f| {
+            try testing.expectEqual(@field(x, f).ctx == null, @field(y, f).ctx == null);
+            if (@field(x, f).ctx != null) {
+                const u = try hostRows(@field(x, f));
+                defer testing.allocator.free(u);
+                const v = try hostRows(@field(y, f));
+                defer testing.allocator.free(v);
+                try testing.expectEqualSlices(f32, u, v);
+            }
+        }
+    }
+}
+
+test "deepseek_v41 CED encode interior: a tensor pair's ranks both run its interior chunks encoder-only and end as replaying every chunk does, each replaying where rank 0 does" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const files = try fixture.v41Files(arena.allocator(), 7);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    try writeEngramPackForTest(testing.allocator, td.dir, 96, .{ 1, 2 });
+    var path: [512]u8 = undefined;
+    const dir = path[0..try td.dir.realPath(io, &path)];
+    const aux = v41.table.cache.aux orelse return error.MissingAuxHooks;
+    var p: [8705]u32 = undefined; // a cold 4096-row chunk (its lead runs first), one read ahead, a replayed one, the last row
+    for (&p, 0..) |*x, i| x.* = @intCast(3 + (i * 37 + i * i) % 90);
+    const chunks = [_][2]usize{ .{ 0, 4096 }, .{ 4096, 8192 }, .{ 8192, 8704 } };
+
+    // Arm 0 asks each chunk's logits, so every chunk replays the decoder; arm 1 asks none, so rank 0 decides.
+    var twins: [2][2]*Twin = undefined;
+    var opened: usize = 0;
+    defer for (twins[0..opened]) |rk| for (rk) |t| t.close();
+    var logits: [2][]f32 = undefined;
+    var made: usize = 0;
+    defer for (logits[0..made]) |l| testing.allocator.free(l);
+    var sums: [2]usize = undefined;
+    for (&twins, &logits, &sums, 0..) |*rk, *out, *n_sums, arm| {
+        rk[0] = try engramTwin(files, dir);
+        rk[1] = engramTwin(files, dir) catch |e| {
+            rk[0].close();
+            return e;
+        };
+        opened += 1;
+        const host = (@as(*v41.Model, @ptrCast(@alignCast(rk[0].m)))).mdl;
+        const worker = (@as(*v41.Model, @ptrCast(@alignCast(rk[1].m)))).mdl;
+        const w: usize = host.cfg.sliding_window;
+        host.ced_min_skip = w;
+        // The worker's own setting would run arm 0's chunk 1 whole: it replays where rank 0 does.
+        worker.ced_min_skip = 2 * 4096;
+        host.tp = .{ .rank = 0, .size = 2 };
+        worker.tp = .{ .rank = 1, .size = 2 };
+        var parked: dsv41.Parked = .init(testing.allocator);
+        defer dsv41.dropParked(&parked);
+        TpLink.join(worker, &parked);
+        defer TpLink.leave();
+        defer {
+            host.tp = null;
+            worker.tp = null;
+        }
+        try testing.expect(aux.begin_prompt(rk[0].m, 1, .of(&p), .{}, 0, true).isOk());
+        for (chunks) |r| {
+            if (arm == 0) testing.allocator.free(try slotForward(rk[0], .prefill, &.{1}, p[r[0]..r[1]], &.{@intCast(r[0])})) else try slotForwardNoLogits(rk[0], .prefill, &.{1}, p[r[0]..r[1]], &.{@intCast(r[0])});
+            // The cold chunk's lead read its rest's rows ahead, the rest the next whole chunk's: on both ranks alike.
+            if (r[0] == 0) for ([_]*dsv41.Dsv41Model{ host, worker }) |m| try testing.expect(liveAhead(m).?.covers(4096, 4096));
+            try testing.expectEqual(host.dec_state.?.decoder_stale, worker.dec_state.?.decoder_stale);
+        }
+        out.* = try slotForward(rk[0], .prefill, &.{1}, p[8704..8705], &.{8704});
+        made += 1;
+        // Arm 0: only chunk 0's lead skips the decoder. Arm 1: chunk 1 does too; chunk 2 leaves too few rows after it.
+        try testing.expectEqual(@as(u64, if (arm == 0) 1 else 3), host.ced_stats.encode_chunks);
+        try testing.expectEqual(@as(u64, if (arm == 0) 3 else 1), host.ced_stats.chunks);
+        try testing.expectEqual(host.ced_stats, worker.ced_stats);
+        // The worker built the same sums in the same order and stands where rank 0 does, row for row.
+        try testing.expectEqualSlices(usize, TpLink.sums[0].items, TpLink.sums[1].items);
+        try expectSameState(&host.dec_state.?, &worker.dec_state.?);
+        n_sums.* = TpLink.sums[0].items.len;
+    }
+    try testing.expect(sums[1] < sums[0]);
+    try testing.expectEqualSlices(f32, logits[0], logits[1]);
+    const a = &(@as(*v41.Model, @ptrCast(@alignCast(twins[0][0].m)))).mdl.dec_state.?;
+    const b = &(@as(*v41.Model, @ptrCast(@alignCast(twins[1][0].m)))).mdl.dec_state.?;
+    const win: usize = (@as(*v41.Model, @ptrCast(@alignCast(twins[0][0].m)))).mdl.cfg.sliding_window;
+    for (a.layers, b.layers) |*x, *y| {
+        inline for (.{ "comp", "idx_k" }) |f| if (@field(x, f)) |rows| {
+            try testing.expectEqual(rows.used, @field(y, f).?.used);
+            try expectRowsEqual(@field(y, f).?.buf, rows.buf, 0, rows.used, rows.used);
+        };
+        try expectRowsEqual(y.win.buf, x.win.buf, p.len - win, p.len, x.win.cap);
+    }
 }
 
 fn isPrime(n: u64) bool {
@@ -867,7 +1010,7 @@ test "deepseek_v41 CED encode interior: cold Engram chunk splits leadRows and ma
     try attachTinyEngramForTest(enc_m.mdl, dir);
     enc_m.mdl.ced_min_skip = w;
     try testing.expect(aux.begin_prompt(enc_t.m, 1, .of(&p), .{}, 0, true).isOk());
-    try testing.expect(enc_m.mdl.ahead == null);
+    try testing.expect(liveAhead(enc_m.mdl) == null);
 
     // Cold chunk 0 (4096 >= LEAD_MIN, !read_ahead): extendEncodeResumable must split at leadRows -> 2 .encode chunks + ahead for [4096..8192).
     try slotForwardNoLogits(enc_t, .prefill, &.{1}, p[0..4096], &.{0});
@@ -875,8 +1018,7 @@ test "deepseek_v41 CED encode interior: cold Engram chunk splits leadRows and ma
     try testing.expectEqual(@as(u64, 4096), enc_m.mdl.ced_stats.encode_rows);
     try testing.expectEqual(@as(u64, 0), enc_m.mdl.ced_stats.chunks);
     try testing.expect(enc_m.mdl.dec_state.?.decoder_stale);
-    try testing.expect(enc_m.mdl.ahead != null);
-    try testing.expect(enc_m.mdl.ahead.?.covers(4096, 4096));
+    try testing.expect(liveAhead(enc_m.mdl).?.covers(4096, 4096));
 
     // Warm chunk 1 (4096 covered by read-ahead): runs in 1 .encode chunk and prefetches [8192..8704).
     try slotForwardNoLogits(enc_t, .prefill, &.{1}, p[4096..8192], &.{4096});
@@ -884,8 +1026,7 @@ test "deepseek_v41 CED encode interior: cold Engram chunk splits leadRows and ma
     try testing.expectEqual(@as(u64, 8192), enc_m.mdl.ced_stats.encode_rows);
     try testing.expectEqual(@as(u64, 0), enc_m.mdl.ced_stats.chunks);
     try testing.expect(enc_m.mdl.dec_state.?.decoder_stale);
-    try testing.expect(enc_m.mdl.ahead != null);
-    try testing.expect(enc_m.mdl.ahead.?.covers(8192, 512));
+    try testing.expect(liveAhead(enc_m.mdl).?.covers(8192, 512));
 
     // Tail repair chunk 2 + final row 3: bit-identical to cold reference.
     testing.allocator.free(try slotForward(enc_t, .prefill, &.{1}, p[8192..8704], &.{8192}));
@@ -894,6 +1035,239 @@ test "deepseek_v41 CED encode interior: cold Engram chunk splits leadRows and ma
     const enc_logits = try slotForward(enc_t, .prefill, &.{1}, p[8704..8705], &.{8704});
     defer testing.allocator.free(enc_logits);
     try testing.expectEqualSlices(f32, cold_logits, enc_logits);
+}
+
+/// The live state's Engram read-ahead (`dsv41.Armed`), if any.
+fn liveAhead(mdl: *const dsv41.Dsv41Model) ?*engram.Prefetch {
+    const a = mdl.armed.get(mdl.state_gen) orelse return null;
+    return a.ahead;
+}
+
+/// A twin with the tiny Engram pack at `dir` attached (`writeEngramPackForTest`).
+fn engramTwin(files: anytype, dir: []const u8) !*Twin {
+    const t = try Twin.open(files, "");
+    errdefer t.close();
+    const m: *v41.Model = @ptrCast(@alignCast(t.m));
+    try attachTinyEngramForTest(m.mdl, dir);
+    return t;
+}
+
+test "deepseek_v41 read-ahead: another slot's step at a prompt's read-ahead position, on its next tokens, reads its own Engram rows" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const files = try fixture.v41Files(arena.allocator(), 7);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    try writeEngramPackForTest(testing.allocator, td.dir, 96, .{ 1, 2 });
+    var path: [512]u8 = undefined;
+    const dir = path[0..try td.dir.realPath(io, &path)];
+    const aux = v41.table.cache.aux orelse return error.MissingAuxHooks;
+    var pa: [64]u32 = undefined;
+    for (&pa, 0..) |*x, i| x.* = @intCast(3 + (i * 37 + i * i) % 90);
+    var hb: [32]u32 = undefined;
+    for (&hb, 0..) |*x, i| x.* = @intCast(3 + (i * 11 + 5) % 90);
+    // B's step at 32: one token (a device decode) or two (a host chunk), A's next ones after another history.
+    for ([_][]const u32{ pa[32..33], pa[32..34] }) |step| {
+        var got: [2][]f32 = undefined;
+        for (&got, 0..) |*out, with_a| {
+            const t = try engramTwin(files, dir);
+            defer t.close();
+            try testing.expect(aux.begin_prompt(t.m, 2, .of(&hb), .{}, 0, true).isOk());
+            testing.allocator.free(try slotForward(t, .prefill, &.{2}, &hb, &.{0}));
+            if (with_a == 1) {
+                // Slot A's first chunk reads its next one's rows ahead at 32, hashed from A's history.
+                try testing.expect(aux.begin_prompt(t.m, 1, .of(&pa), .{}, 0, true).isOk());
+                testing.allocator.free(try slotForward(t, .prefill, &.{1}, pa[0..32], &.{0}));
+            }
+            out.* = try slotForward(t, if (step.len == 1) .decode else .prefill, &.{2}, step, &.{32});
+        }
+        defer for (got) |g| testing.allocator.free(g);
+        try testing.expectEqualSlices(f32, got[0], got[1]);
+    }
+}
+
+test "deepseek_v41 read-ahead: a prompt's read-ahead outlives another slot's step and a finished request's re-arm, and its next chunk adopts it" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const files = try fixture.v41Files(arena.allocator(), 7);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    try writeEngramPackForTest(testing.allocator, td.dir, 96, .{ 1, 2 });
+    var path: [512]u8 = undefined;
+    const dir = path[0..try td.dir.realPath(io, &path)];
+    const aux = v41.table.cache.aux orelse return error.MissingAuxHooks;
+    var pa: [96]u32 = undefined;
+    for (&pa, 0..) |*x, i| x.* = @intCast(3 + (i * 37 + i * i) % 90);
+    var hb: [32]u32 = undefined;
+    for (&hb, 0..) |*x, i| x.* = @intCast(3 + (i * 11 + 5) % 90);
+    const tok: u32 = 7;
+    try testing.expect(pa[32] != tok);
+    var got: [2][]f32 = undefined;
+    for (&got, 0..) |*out, with_b| {
+        const t = try engramTwin(files, dir);
+        defer t.close();
+        const mdl = (@as(*v41.Model, @ptrCast(@alignCast(t.m)))).mdl;
+        if (with_b == 1) {
+            try testing.expect(aux.begin_prompt(t.m, 2, .of(&hb), .{}, 0, true).isOk());
+            testing.allocator.free(try slotForward(t, .prefill, &.{2}, &hb, &.{0}));
+        }
+        try testing.expect(aux.begin_prompt(t.m, 1, .of(&pa), .{}, 0, true).isOk());
+        testing.allocator.free(try slotForward(t, .prefill, &.{1}, pa[0..32], &.{0}));
+        if (with_b == 1) {
+            const ra = liveAhead(mdl) orelse return error.TestExpectedReadAhead;
+            const gen_a = mdl.state_gen;
+            // B decodes a token other than A's next, then is armed where it stopped (`commitModuleDecodeEnd`).
+            testing.allocator.free(try slotForward(t, .decode, &.{2}, &.{tok}, &.{32}));
+            var ended: [34]u32 = undefined;
+            @memcpy(ended[0..32], &hb);
+            ended[32] = tok;
+            ended[33] = 0;
+            try testing.expect(aux.begin_prompt(t.m, 2, .of(&ended), .{}, 33, true).isOk());
+            try testing.expect(mdl.armed.get(gen_a).?.ahead == ra);
+            // A's next chunk adopts it: its grid holds that chunk's ids hashed from A's history (identity token map).
+            var ids: [32 * 2 * 24]u32 = undefined;
+            mdl.hash.?.rows(pa[0..32], pa[32..64], &ids);
+            try testing.expect(ra.matches(32, &ids, mdl.span));
+        }
+        testing.allocator.free(try slotForward(t, .prefill, &.{1}, pa[32..64], &.{32}));
+        try testing.expect(liveAhead(mdl).?.covers(64, 32));
+        out.* = try slotForward(t, .prefill, &.{1}, pa[64..96], &.{64});
+    }
+    defer for (got) |g| testing.allocator.free(g);
+    try testing.expectEqualSlices(f32, got[0], got[1]);
+}
+
+test "deepseek_v41 read-ahead: a tensor worker reads an image chunk's rows ahead hashed as rank 0's (vision bit), and refuses rows without it" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const files = try fixture.v41Files(arena.allocator(), 7);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    try writeEngramPackForTest(testing.allocator, td.dir, 96, .{ 1, 2 });
+    var path: [512]u8 = undefined;
+    const dir = path[0..try td.dir.realPath(io, &path)];
+    const t = try engramTwin(files, dir);
+    defer t.close();
+    const mdl = (@as(*v41.Model, @ptrCast(@alignCast(t.m)))).mdl;
+    const image: u32 = 17;
+    mdl.cfg.image_token_id = image;
+    // This process as a pair's worker whose sums are its own parts: only the read-ahead's ids matter here.
+    mdl.tp = .{ .rank = 1, .size = 2 };
+    defer mdl.tp = null;
+    const Own = struct {
+        fn sum(x: mlx.mlx_array) anyerror!mlx.mlx_array {
+            var o = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&o, x));
+            return o;
+        }
+    };
+    dsv41.clusterHooks().tp_sum = &Own.sum;
+    defer dsv41.clusterHooks().tp_sum = null;
+    // Chunk 1 holds no image position, chunk 2 two.
+    var p: [64]u32 = undefined;
+    for (&p, 0..) |*x, i| x.* = @intCast(20 + (i * 37 + i * i) % 70);
+    p[40] = image;
+    p[41] = image;
+    const gen: u64 = 9;
+    try dsv41.holdPrompt(mdl, gen, &p);
+    var parked: dsv41.Parked = .init(testing.allocator);
+    defer dsv41.dropParked(&parked);
+    try dsv41.tpWorkerStep(mdl, testing.allocator, &parked, gen, p[0..32], 0, false, .last, false, false, true, null, null);
+    const ra = mdl.armed.get(gen).?.ahead orelse return error.TestExpectedReadAhead;
+    var comp: [32]u32 = undefined;
+    for (p[32..], &comp) |x, *o| o.* = if (x == image) engram.Hash.DEAD else x;
+    var dead: [32 * 2 * 24]u32 = undefined;
+    mdl.hash.?.rows(p[0..32], &comp, &dead);
+    var text: [32 * 2 * 24]u32 = undefined;
+    mdl.hash.?.rows(p[0..32], p[32..], &text);
+    try testing.expect(ra.matches(32, &dead, mdl.span));
+    try testing.expect(!ra.matches(32, &text, mdl.span));
+    // Image rows beside a step rank 0 runs without them are a diverged peer's.
+    const rows = mlx.mlx_array_new_float(0);
+    defer _ = mlx.mlx_array_free(rows);
+    try testing.expectError(error.DistPeerDiverged, dsv41.tpWorkerStep(mdl, testing.allocator, &parked, gen, p[32..], 32, false, .last, false, false, false, rows, null));
+}
+
+test "deepseek_v41 read-ahead: rank 0 sends a state's prompt once, with the gen its steps carry, and the worker reads the same rows ahead" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const files = try fixture.v41Files(arena.allocator(), 7);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    try writeEngramPackForTest(testing.allocator, td.dir, 96, .{ 1, 2 });
+    var path: [512]u8 = undefined;
+    const dir = path[0..try td.dir.realPath(io, &path)];
+    const aux = v41.table.cache.aux orelse return error.MissingAuxHooks;
+    const host_t = try engramTwin(files, dir);
+    defer host_t.close();
+    const worker_t = try engramTwin(files, dir);
+    defer worker_t.close();
+    const host = (@as(*v41.Model, @ptrCast(@alignCast(host_t.m)))).mdl;
+    const worker = (@as(*v41.Model, @ptrCast(@alignCast(worker_t.m)))).mdl;
+    var parked: dsv41.Parked = .init(testing.allocator);
+    defer dsv41.dropParked(&parked);
+    // The link in process: each rank's sums are its own parts; a message runs on the worker as it arrives.
+    const Link = struct {
+        var w: *dsv41.Dsv41Model = undefined;
+        var park: *dsv41.Parked = undefined;
+        var sent: [4]struct { prompt: bool, gen: u64 } = undefined;
+        var n: usize = 0;
+        fn sum(x: mlx.mlx_array) anyerror!mlx.mlx_array {
+            var o = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&o, x));
+            return o;
+        }
+        fn prompt(gen: u64, ids: []const u32) anyerror!void {
+            sent[n] = .{ .prompt = true, .gen = gen };
+            n += 1;
+            try dsv41.holdPrompt(w, gen, ids);
+        }
+        fn step(ids: []const u32, p0: usize, snap: bool, want: dsv41.Want, replay: bool, verify: bool, gen: u64, vision: bool, images: ?mlx.mlx_array, next_rows: ?usize) anyerror!void {
+            sent[n] = .{ .prompt = false, .gen = gen };
+            n += 1;
+            try dsv41.tpWorkerStep(w, testing.allocator, park, gen, ids, p0, snap, want, replay, verify, vision, images, next_rows);
+        }
+    };
+    Link.w = worker;
+    Link.park = &parked;
+    Link.n = 0;
+    const hooks = dsv41.clusterHooks();
+    hooks.tp_sum = &Link.sum;
+    hooks.tp_prompt = &Link.prompt;
+    hooks.tp_step = &Link.step;
+    defer {
+        hooks.tp_sum = null;
+        hooks.tp_prompt = null;
+        hooks.tp_step = null;
+    }
+    host.tp = .{ .rank = 0, .size = 2 };
+    defer host.tp = null;
+    worker.tp = .{ .rank = 1, .size = 2 };
+    defer worker.tp = null;
+    var pa: [64]u32 = undefined;
+    for (&pa, 0..) |*x, i| x.* = @intCast(3 + (i * 37 + i * i) % 90);
+    try testing.expect(aux.begin_prompt(host_t.m, 1, .of(&pa), .{}, 0, false).isOk());
+    testing.allocator.free(try slotForward(host_t, .prefill, &.{1}, pa[0..32], &.{0}));
+    // The request's first forward reset the state: the prompt goes once, under the gen the step carries.
+    try testing.expectEqual(@as(usize, 2), Link.n);
+    try testing.expect(Link.sent[0].prompt and !Link.sent[1].prompt);
+    const gen = host.state_gen;
+    try testing.expectEqual(gen, Link.sent[0].gen);
+    try testing.expectEqual(gen, Link.sent[1].gen);
+    var ids: [32 * 2 * 24]u32 = undefined;
+    host.hash.?.rows(pa[0..32], pa[32..64], &ids);
+    try testing.expect(host.armed.get(gen).?.ahead.?.matches(32, &ids, host.span));
+    try testing.expect(worker.armed.get(gen).?.ahead.?.matches(32, &ids, worker.span));
+    testing.allocator.free(try slotForward(host_t, .prefill, &.{1}, pa[32..64], &.{32}));
+    try testing.expectEqual(@as(usize, 3), Link.n);
 }
 
 /// The logits of `tail` on a slot restored from `sn` at its end (the prompt `ids`).

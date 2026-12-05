@@ -53,9 +53,9 @@ pub fn prefillTransientReserveAtKv(
 ) u64 {
     const seq: u64 = @max(kv_len, chunk);
     // The arch that bills its own prompt pass is priced the same way here as at admission (`prefillNeededAtChunk`): a
-    // model that sizes its own passes by its own bill, DeepSeek-V4.1 in-tree by the engine's.
+    // model that sizes its own passes by its own bill, DeepSeek-V4.1 in-tree by the engine's, its KV term zeroed as below.
     if (config.passPromptBill(seq, chunk, kv_bits)) |b| return b;
-    if (config.isDsv41()) return @import("prefill_chunk.zig").dsv41PrefillMemoryNeeded(config, seq, chunk);
+    if (config.isDsv41()) return @import("prefill_chunk.zig").dsv41PrefillMemoryNeeded(config, 0, seq, chunk);
     return prefillMemoryNeeded(
         seq,
         config.num_attention_heads,
