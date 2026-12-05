@@ -72,11 +72,11 @@ pub const Builtin = struct {
 };
 
 const Process = struct { builtin: Builtin = undefined, ready: bool = false };
-pub const process_shared = shared.Shared(Process, "plugin_host_table", .{});
+pub const process_shared = shared.Shared(Process, "plugin_host_table", .{}, @This());
 
 /// A struct: `Shared` hands its storage out as `*anyopaque`, which a pointer does not coerce to.
 pub const Published = struct { host: ?*const abi.Host = null };
-pub const published = shared.Shared(Published, "plugin_host_published", .{});
+pub const published = shared.Shared(Published, "plugin_host_published", .{}, @This());
 
 /// Builds the process's table once (the first build's `opts` stay), arms the MLX error latch as the server does
 /// (mlx-c's default handler exits the process), and publishes it. The server's start calls it before any plugin code

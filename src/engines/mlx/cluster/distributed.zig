@@ -1000,7 +1000,7 @@ const ClusterState = struct {
     /// Receives from the worker in progress on the inference thread (`queuedRecv`).
     recvs: std.atomic.Value(u32) = .init(0),
 };
-pub const cluster_shared = @import("../../../sdk/util/shared.zig").Shared(ClusterState, "cluster_state", .{});
+pub const cluster_shared = @import("../../../sdk/util/shared.zig").Shared(ClusterState, "cluster_state", .{}, @This());
 inline fn cluster() *ClusterState {
     return cluster_shared.get();
 }

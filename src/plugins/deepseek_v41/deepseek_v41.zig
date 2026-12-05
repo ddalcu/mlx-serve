@@ -1833,7 +1833,7 @@ const ClusterHooksState = struct {
 /// What rank 0 did with a snapshot, for the other ranks to do with their copy: `take` (state `a`'s snapshot kept as
 /// id `b`), `restore` (id `a` made state `b`), `clone` (id `a` copied to id `b`), `free` (id `a`).
 pub const SnapOp = enum(i32) { take, restore, clone, free, capture };
-pub const clusterHooks_shared = @import("../../sdk/util/shared.zig").Shared(ClusterHooksState, "dsv41_cluster", .{});
+pub const clusterHooks_shared = @import("../../sdk/util/shared.zig").Shared(ClusterHooksState, "dsv41_cluster", .{}, @This());
 pub inline fn clusterHooks() *ClusterHooksState {
     return clusterHooks_shared.get();
 }

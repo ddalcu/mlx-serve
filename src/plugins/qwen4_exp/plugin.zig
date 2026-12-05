@@ -50,13 +50,13 @@ pub const table = abi.ModelTable{
 pub fn engineCtx() *?*const ForwardCtx {
     return EngineCtx.get();
 }
-pub const EngineCtx = @import("../../sdk/util/shared.zig").SharedThreadLocal(?*const ForwardCtx, "qwen4_engine_ctx", null);
+pub const EngineCtx = @import("../../sdk/util/shared.zig").SharedThreadLocal(?*const ForwardCtx, "qwen4_engine_ctx", null, @This());
 
 /// Each slot's engine context of the batched forward in flight (`intree.enterBatch`), else empty.
 pub fn engineBatch() *[]const *const ForwardCtx {
     return EngineBatch.get();
 }
-pub const EngineBatch = @import("../../sdk/util/shared.zig").SharedThreadLocal([]const *const ForwardCtx, "qwen4_engine_batch", &.{});
+pub const EngineBatch = @import("../../sdk/util/shared.zig").SharedThreadLocal([]const *const ForwardCtx, "qwen4_engine_batch", &.{}, @This());
 
 /// Slot `i`'s cache position in a batched forward. An M-RoPE slot's `Forward.positions` entry carries its delta, so
 /// the slot's engine context gives the cache position back and lends its table to `ctx`; the trunk re-adds the delta

@@ -111,7 +111,7 @@ pub const PrefillCli = struct {
     /// it, the per-request and adaptive rungs included.
     machine_cap: usize = std.math.maxInt(usize),
 };
-pub const prefillCli_shared = @import("../../sdk/util/shared.zig").Shared(PrefillCli, "prefill_cli", .{});
+pub const prefillCli_shared = @import("../../sdk/util/shared.zig").Shared(PrefillCli, "prefill_cli", .{}, @This());
 pub inline fn prefillCli() *PrefillCli {
     return prefillCli_shared.get();
 }
