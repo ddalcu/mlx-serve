@@ -4,7 +4,8 @@
 # built binary, with plugins switched on in a scratch HOME, loads `_example` and serves its tiny model (the
 # plugin's own fixture written as a pack) on /v1/models and /v1/chat/completions. With `--no-plugins` discovery
 # skips the pack. No model download: the pack is the plugin's. And the kit's probe, built in the server's optimize mode
-# ($OPTIMIZE), binds only to host cells the binary exports, and it exports every one. Scratch under ~/claude-tmp.
+# ($OPTIMIZE), binds only to host cells the binary exports, and it exports every one; a plugin's copy of a kit file that
+# declares a server cell does not build. Scratch under ~/claude-tmp.
 #
 # Usage: [OPTIMIZE=<mode>] ./tests/test_plugin_kit.sh [port]   (build first: zig build -Doptimize=ReleaseFast)
 set -uo pipefail
@@ -168,11 +169,22 @@ OWN="$(nm -gU "$PROBE" 2>/dev/null | awk '{print $3}' | grep -E "$CELL")"
 HAVE="$(dyld_info -exports "$BIN" | awk '{print $2}' | grep -E "$CELL" | sort -u)"
 MISSING="$(comm -23 <(echo "$WANT") <(echo "$HAVE"))"
 # Every server cell (src/sdk/util/shared_cells.zig), whatever its layout hash.
-UNEXPORTED="$(comm -23 <(sed -n '/names = /,/};/p' "$ROOT/src/sdk/util/shared_cells.zig" | grep -o '"[a-z0-9_]*"' | tr -d '"' | sort -u) \
+UNEXPORTED="$(comm -23 <(sed -n 's/^ *\.{ "\([a-z0-9_]*\)", .*/\1/p' "$ROOT/src/sdk/util/shared_cells.zig" | sort -u) \
     <(echo "$HAVE" | sed -E 's/^_mlx_serve_shared_(tls_)?//; s/_[0-9a-f]{8}$//' | sort -u))"
 check "the probe imports host cells ($(echo "$WANT" | grep -c .)) and defines none of its own" "$([ -n "$WANT" ] && [ -z "$OWN" ] && echo 1 || echo 0)"
 check "the binary exports every cell the probe imports${MISSING:+ (missing: $(echo $MISSING))}" "$([ -n "$WANT" ] && [ -z "$MISSING" ] && echo 1 || echo 0)"
 check "the binary exports every server cell${UNEXPORTED:+ (missing: $(echo $UNEXPORTED))}" "$([ -n "$HAVE" ] && [ -z "$UNEXPORTED" ] && echo 1 || echo 0)"
+
+echo "[7] a plugin's copy of a kit file that declares a server cell does not build, naming the cell and the copy"
+# The copy keeps the server cell's name and layout (err_name_last, a []const u8): built, it would bind to the server's.
+cp -R "$KIT/checks/outside_probe" "$KIT/checks/vendored_cell"
+sed 's|@import("shared.zig")|@import("mlx_serve").util.shared|' "$KIT/src/sdk/util/err_name.zig" >"$KIT/checks/vendored_cell/err_name_copy.zig"
+printf '\nexport fn _vendored_err_name() usize {\n    return @intFromPtr(@import("err_name_copy.zig").last_tls.get());\n}\n' >>"$KIT/checks/vendored_cell/plugin.zig"
+(cd "$KIT/checks/vendored_cell" && "$ZIG" build --prefix "$SCRATCH/out/vendored_cell" --cache-dir "$SCRATCH/zig-cache") >"$SCRATCH/vendored.log" 2>&1
+VBUILT=$?
+[ "$VBUILT" = 0 ] && echo "    built; it binds: $(nm -u "$SCRATCH/out/vendored_cell/lib/lib_outside_probe.dylib" 2>/dev/null | grep -E "$CELL" | grep err_name)"
+check "the copy does not build" "$([ "$VBUILT" != 0 ] && echo 1 || echo 0)"
+check "the error names the cell, the copy and the server's file" "$(grep -qE '"err_name_last" is declared in ([a-z_0-9]+\.)?err_name_copy, not in the server.s sdk/util/err_name.zig' "$SCRATCH/vendored.log" && echo 1 || echo 0)"
 
 echo
 echo "plugin kit: $PASS passed, $FAIL failed"

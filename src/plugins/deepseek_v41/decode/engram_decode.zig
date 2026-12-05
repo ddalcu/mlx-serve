@@ -27,7 +27,7 @@ const State = struct {
     pool: Pool = .{},
     early_jobs: [max_tables]Early = @splat(.{}),
 };
-pub const shared_state = @import("../../../sdk/util/shared.zig").Shared(State, "dsv41_engram_decode", .{});
+pub const shared_state = @import("../../../sdk/util/shared.zig").Shared(State, "dsv41_engram_decode", .{}, @This());
 pub inline fn ps() *State {
     return shared_state.get();
 }

@@ -3,6 +3,8 @@
 //! the host sets or reads (CLI choices, memory accounting, the cluster, the MLX error latch, the log sink) would split
 //! into one copy per image. `Shared` keeps the storage in the server, which exports it by an address function per cell,
 //! and every other image binds to that function by name when it loads. Outside such an image it is a plain global.
+//! A cell names the file that declares it (`@This()`): an image that binds takes a cell only from the server's own file
+//! for it, so a plugin's copy of that file cannot bind its state to the server's by reusing the name and the layout.
 //! `scripts/unit_globals.py` fails on a duplicated global that is neither shared nor listed as safe to duplicate.
 
 const std = @import("std");
@@ -12,12 +14,14 @@ const cells = @import("shared_cells.zig");
 /// object, or a dylib the plugin kit builds).
 pub const in_unit = @hasDecl(@import("root"), "mlx_serve_unit");
 
-pub fn Shared(comptime T: type, comptime name: []const u8, comptime init: T) type {
+/// `owner`: the declaring file's `@This()`.
+pub fn Shared(comptime T: type, comptime name: []const u8, comptime init: T, comptime owner: type) type {
     return struct {
         var storage: T = init;
         var cached: ?*T = null;
-        const sym = symbol("mlx_serve_shared_", name, T);
+        const sym = symbol("mlx_serve_shared_", name, T, owner);
         pub const cell_name = name;
+        pub const cell_owner = owner;
 
         pub fn addr() callconv(.c) *anyopaque {
             return &storage;
@@ -40,11 +44,12 @@ pub fn Shared(comptime T: type, comptime name: []const u8, comptime init: T) typ
 
 /// A `threadlocal` the server and every other image share: the server holds the storage, and another image takes the
 /// CURRENT thread's slot from it on every access (each thread's address differs, so nothing is cached).
-pub fn SharedThreadLocal(comptime T: type, comptime name: []const u8, comptime init: T) type {
+pub fn SharedThreadLocal(comptime T: type, comptime name: []const u8, comptime init: T, comptime owner: type) type {
     return struct {
         threadlocal var storage: T = init;
-        const sym = symbol("mlx_serve_shared_tls_", name, T);
+        const sym = symbol("mlx_serve_shared_tls_", name, T, owner);
         pub const cell_name = name;
+        pub const cell_owner = owner;
 
         pub fn addr() callconv(.c) *anyopaque {
             return @ptrCast(&storage);
@@ -63,10 +68,25 @@ pub fn SharedThreadLocal(comptime T: type, comptime name: []const u8, comptime i
 }
 
 /// A cell's symbol: its name and its layout as this image computes it, so an image whose `T` differs (another kit,
-/// another optimize mode) fails to bind at load, by name, rather than reading the server's bytes as its own.
-fn symbol(comptime prefix: []const u8, comptime name: []const u8, comptime T: type) [:0]const u8 {
-    if (in_unit and !cells.has(name)) @compileError("`Shared` \"" ++ name ++ "\" is not a server cell (sdk/util/shared_cells.zig): a plugin's own state is a plain `var`");
+/// another optimize mode) fails to bind at load, by name, rather than reading the server's bytes as its own. An image
+/// that binds takes only a server cell, declared in the server's file for it.
+fn symbol(comptime prefix: []const u8, comptime name: []const u8, comptime T: type, comptime owner: type) [:0]const u8 {
+    if (in_unit) {
+        const file = cells.file(name) orelse @compileError("`Shared` \"" ++ name ++ "\" is not a server cell (sdk/util/shared_cells.zig): a plugin's own state is a plain `var`");
+        if (comptime !std.mem.eql(u8, @typeName(owner), fileType(file)))
+            @compileError("`Shared` \"" ++ name ++ "\" is declared in " ++ @typeName(owner) ++ ", not in the server's " ++ file ++ " (sdk/util/shared_cells.zig): a plugin's own state is a plain `var`");
+    }
     return std.fmt.comptimePrint("{s}{s}_{x:0>8}", .{ prefix, name, layoutHash(T) });
+}
+
+/// The type name `@This()` has in `file` (a path under `src/`) in this image's copy of the server's files: the module's
+/// prefix (this file's type name less `sdk.util.shared`) and the path with `.` for `/`, less `.zig`.
+pub fn fileType(comptime file: []const u8) []const u8 {
+    const own = @typeName(@This());
+    comptime var name: []const u8 = own[0 .. own.len - "sdk.util.shared".len];
+    inline for (file[0 .. file.len - ".zig".len]) |c| name = name ++ &[_]u8{if (c == '/') '.' else c};
+    const done = name;
+    return done;
 }
 
 fn layoutHash(comptime T: type) u32 {
@@ -92,7 +112,7 @@ fn layout(comptime T: type) []const u8 {
 }
 
 test "SharedThreadLocal: each thread starts at init and keeps its own value" {
-    const S = SharedThreadLocal(u32, "test_shared_tls", 3);
+    const S = SharedThreadLocal(u32, "test_shared_tls", 3, @This());
     S.get().* = 9;
     var other: u32 = 0;
     const t = try std.Thread.spawn(.{}, struct {
@@ -106,7 +126,7 @@ test "SharedThreadLocal: each thread starts at init and keeps its own value" {
 }
 
 test "Shared: outside a unit the storage is the module's own and starts at init" {
-    const S = Shared(u32, "test_shared_counter", 7);
+    const S = Shared(u32, "test_shared_counter", 7, @This());
     try std.testing.expectEqual(@as(u32, 7), S.get().*);
     S.get().* += 1;
     try std.testing.expectEqual(@as(u32, 8), S.get().*);
@@ -118,4 +138,9 @@ test "Shared: a cell's symbol follows its layout: size, alignment and field offs
     try std.testing.expect(layoutHash(A) != layoutHash(struct { a: u64, b: u64 }));
     try std.testing.expect(layoutHash(A) != layoutHash(?A));
     try std.testing.expect(layoutHash(struct { a: A }) != layoutHash(struct { a: extern struct { a: u64, b: u32 } }));
+}
+
+test "Shared: a cell's declaring file is the type name its `@This()` has" {
+    try std.testing.expectEqualStrings(@typeName(@import("err_name.zig")), fileType("sdk/util/err_name.zig"));
+    try std.testing.expectEqualStrings(@typeName(@This()), fileType("sdk/util/shared.zig"));
 }

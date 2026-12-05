@@ -46,7 +46,7 @@ const ExpertState = struct {
     /// it back when the loaded model goes or the load fails. A second is refused by name, never at the pool's start.
     reader_taken: std.atomic.Value(bool) = .init(false),
 };
-pub const expertState_shared = @import("../../util/shared.zig").Shared(ExpertState, "streamed_expert", .{});
+pub const expertState_shared = @import("../../util/shared.zig").Shared(ExpertState, "streamed_expert", .{}, @This());
 inline fn expertState() *ExpertState {
     return expertState_shared.get();
 }
