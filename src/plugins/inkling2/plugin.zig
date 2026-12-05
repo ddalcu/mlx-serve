@@ -508,9 +508,9 @@ pub fn groupWidth(dflash2_draft: bool, nax: bool) u32 {
     return if (nax) max_open else 8;
 }
 
-/// Auto-mode crossover for packed verify KV reads (`rows > 1`): Inkling 2's NAX quantized verify kernel reads looped
-/// layers in place faster than dequantizing to dense bf16 from any prompt length, while single-row decode keeps the
-/// host's default crossover; off NAX both keep the host's default.
+/// Auto-mode crossover for open draft verify KV reads: Inkling 2's NAX quantized verify kernel reads looped layers
+/// in place faster than dequantizing to dense bf16 from any prompt length, while single-row decode, batched plain
+/// decode, and non-verify reads keep the host's default crossover; off NAX all paths keep the host's default.
 pub fn kvAttnAutoCrossoverFor(nax: bool) i32 {
     return if (nax) 0 else -1;
 }

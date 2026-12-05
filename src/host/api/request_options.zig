@@ -90,7 +90,7 @@ pub const KvAttnFlags = struct {
     verify_fused: bool,
 };
 
-/// Resolve both single-row and verify-width (`rows > 1`) packed KV read flags in one pass.
+/// Resolve both non-verify and open-verify packed KV read flags in one pass.
 /// Exact decode (a DFlash drafter bound) reads every row through `row_attn` over the dense view;
 /// otherwise `verify_fused` honors a plugin-declared `kv_attn_auto_crossover` in `auto` mode
 /// while `fused` stays at `KV_ATTN_AUTO_CROSSOVER_TOKENS`.
