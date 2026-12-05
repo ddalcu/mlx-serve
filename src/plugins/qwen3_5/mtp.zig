@@ -22,7 +22,6 @@ const rht = @import("../../sdk/quant/hadamard/rht.zig");
 const gguf_kernels = @import("../../sdk/quant/gguf/kernels.zig");
 const axisView = @import("../../mlx/array.zig").axisView;
 const gated_attention = @import("../../sdk/bases/blocks/gated_attention.zig");
-const log = @import("../../sdk/util/log.zig");
 
 const Array = mlx.mlx_array;
 const Verdict = abi.Verdict;
@@ -470,8 +469,6 @@ fn sliceAngles(mr: ?[2]Array, start: c_int, stop: c_int, s: mlx.mlx_stream) !?[2
     return out;
 }
 
-var kv_only_rerank_logged = std.atomic.Value(bool).init(false);
-
 /// The head layer over `n` rows at `off`; the last row's normed output.
 fn forwardRows(h: *const Head, kv: Kv, ids: Array, hidden: Array, off: c_int, want_logits: bool, mr: ?[2]Array) !Array {
     const m = &h.m;
@@ -479,10 +476,7 @@ fn forwardRows(h: *const Head, kv: Kv, ids: Array, hidden: Array, off: c_int, wa
     const c = h.c;
     const n: c_int = mlx.getShape(hidden)[1];
     const hs: c_int = @intCast(c.hidden_size);
-    if (n > 1) {
-        if (!want_logits and !kv_only_rerank_logged.swap(true, .monotonic)) {
-            log.info("[mtp] rerank kv-only split engaged\n", .{});
-        }
+    if (want_logits and n > 1) {
         const ids_head = try sliceRows(ids, 0, n - 1, s);
         defer _ = mlx.mlx_array_free(ids_head);
         const ids_last = try sliceRows(ids, n - 1, n, s);
@@ -500,7 +494,7 @@ fn forwardRows(h: *const Head, kv: Kv, ids: Array, hidden: Array, off: c_int, wa
             _ = mlx.mlx_array_free(a);
         };
         try appendKvOnly(h, kv, ids_head, hid_head, off, mr_head);
-        return forwardRows(h, kv, ids_last, hid_last, off + n - 1, want_logits, mr_last);
+        return forwardRows(h, kv, ids_last, hid_last, off + n - 1, true, mr_last);
     }
     const fr = try front(h, ids, hidden, n);
     defer fr.deinit();

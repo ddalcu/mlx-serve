@@ -357,20 +357,6 @@ test "mtp: multi-row forward projects the LAST row only and equals appendHistory
     try testing.expectEqual(cache_c.step, cache_e.step);
     try close(full_pos.logits, positioned.logits, 16, s);
     try close(full_pos.hidden_next, positioned.hidden_next, 8, s);
-
-    // want_logits = false (rerank path): KV-only split returns [1, 1, H] hidden_next matching full.
-    mtp.mtp_kv_only_override = true;
-    var cache_f = try m.makeCache(allocator);
-    defer cache_f.deinit();
-    const rerank_split = try mtp.forwardWithMrope(m, xfm, &cache_f, ids3_arr, hidden3, 0, false, null);
-    defer {
-        if (rerank_split.logits.ctx != null) _ = mlx.mlx_array_free(rerank_split.logits);
-        _ = mlx.mlx_array_free(rerank_split.hidden_next);
-    }
-    try testing.expect(rerank_split.logits.ctx == null);
-    try testing.expectEqual(cache_b.step, cache_f.step);
-    try testing.expectEqual(@as(c_int, 1), mlx.getShape(rerank_split.hidden_next)[1]);
-    try close(rerank_split.hidden_next, full.hidden_next, 8, s);
 }
 
 test "mtp: forwardLanes equals N solo steps" {
