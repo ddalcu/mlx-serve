@@ -174,7 +174,14 @@ pub const Arch = union(enum) {
     /// dynamic quants put Q6_K on the head, the shared experts and the Engram projections, where the forward has no
     /// raw-block read; a routed expert bank keeps its Q6_K blocks and their gather kernel.
     pub fn loadsMlx(self: Arch, name: []const u8, ty: @import("quants.zig").GgmlType) bool {
-        return self.transcodes(ty) or (self == .deepseek41 and ty == .q6_k and !routedExpert(name));
+        return self.transcodes(ty) or (self == .deepseek41 and ty == .q6_k and !routedExpert(name)) or self.hcAffine8(name, ty);
+    }
+
+    /// Qwen4's hyper-connection projections load as 8-bit affine whatever their ggml type: the fused CUDA/Metal read takes
+    /// one width for the down and up halves, and Unsloth mixes Q8_0, Q6_K and Q4_K across them (a Q4_K code fits 8 bits
+    /// exactly). A read that declines costs ~20 unfused ops per block.
+    pub fn hcAffine8(self: Arch, name: []const u8, ty: @import("quants.zig").GgmlType) bool {
+        return self == .qwen4exp and std.mem.indexOf(u8, name, "hyper_connection") != null and @import("affine.zig").layoutBits(ty) != null;
     }
 
     /// Whether a tensor the loader leaves in the file is one the model can read there at `ty`. DeepSeek-V4.1 reads
@@ -191,6 +198,12 @@ pub const Arch = union(enum) {
     /// Whether `ty` loads in an MLX layout and runs on MLX's own kernels: MXFP4 as mxfp4, the affine-coded types as
     /// affine (`affine.zig`). Q8_0's copy grows by its bias (a dense Q8_0 decode is bandwidth-bound), so it keeps its
     /// blocks except where the model's fused kernels are affine-keyed.
+    /// Whether a tensor of `ty` reaches the raw-ggml kernels at all: a plain dtype loads as an array, and a type
+    /// this arch transcodes goes to MLX's own affine layout and kernels. Only the rest needs a decoder per backend.
+    pub fn needsRawKernel(self: Arch, ty: @import("quants.zig").GgmlType) bool {
+        return ty.blockElems() > 1 and !self.transcodes(ty);
+    }
+
     pub fn transcodes(self: Arch, ty: @import("quants.zig").GgmlType) bool {
         if (ty == .mxfp4 or ty == .nvfp4) return true;
         if (@import("affine.zig").bitsOf(ty) == null) return false;

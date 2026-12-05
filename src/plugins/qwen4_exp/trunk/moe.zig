@@ -64,6 +64,7 @@ const verifyExpertReuse = verify_kernels.verifyExpertReuse;
 const verifyIndexedExpertInput = verify_kernels.verifyIndexedExpertInput;
 const verifyRoutePack = verify_kernels.verifyRoutePack;
 const MoeMlpWeights = @import("../../../sdk/blocks/moe/weights.zig").MoeMlpWeights;
+const expert_sum_block = @import("../../../sdk/blocks/moe/expert_sum.zig");
 
 pub fn moeRouterLogits(self: *Trunk, router_x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx.mlx_array {
     const qp = self.quantParamsHinted(mw.router_w, mw.router_s, lastDim(router_x));
@@ -771,6 +772,12 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     // Weight by scores: down_out * norm_scores[..., None] → sum over K.
     // The fused down+reduce path already did both inside its one dispatch.
     var expert_sum = mlx.mlx_array_new();
+    if (!moe_reduced and !skip_shared and !shared_fused and mw.shared_expert_gate_w != null and !qwen4Standin().moe_shared) {
+        if (shared_down) |sd| if (try expert_sum_block.weightedSum(self.s, down_out, norm_scores, .{ .down = sd, .logit = routed.gate_logit })) |tail| {
+            _ = mlx.mlx_array_free(expert_sum);
+            return tail;
+        };
+    }
     if (moe_reduced) {
         _ = mlx.mlx_array_set(&expert_sum, down_out); // [B, S, hidden]
     } else {

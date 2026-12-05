@@ -567,6 +567,12 @@ into the mlx-serve binary as the generic GGUF engine. Unmodified.
 in ggml/src/ggml-quants.c, and `fixtures/*.bin` hold ggml's own dequant output
 (`scripts/gguf/gen_fixtures.c`).
 
+`src/sdk/quant/gguf/cuda/` (the CUDA arm, opt-in through `MLX_SERVE_GGUF_INT8_ACT`):
+`quant_q8_1.cu` is a port of `quantize_q8_1` in ggml/src/ggml-cuda/quantize.cu, and
+`matvec_*_dp4a.cu` port the `vec_dot_*_q8_1` arithmetic from
+ggml/src/ggml-cuda/vecdotq.cuh, whose `get_int_from_table_16` (the __byte_perm
+codebook lookup) is reproduced in `cuda/common_header.cu`.
+
 --------------------------------------------------------------------------------
 ds4.c
 https://github.com/antirez/ds4

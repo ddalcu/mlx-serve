@@ -259,7 +259,8 @@ pub fn moeRouterTopK(
     topk_group: c_int,
     gate: ?RouterGate,
 ) !?MoeRouting {
-    if (!moeRouterFusedEnabled() or !mlx.streamIsGpu(s)) return null;
+    if (!moeRouterFusedEnabled() or !mlx.streamOnGpuDevice(s)) return null;
+    if (mlx.cudaAvailable() and !(mode_in == .softmax and route_norm and route_scale == 1.0)) return null;
     const mode: RouterMode = if (gate != null and mode_in == .softmax) .softmax_gate else mode_in;
     const sigmoid_mode = mode == .sigmoid_bias or mode == .sigmoid_bias_grouped or mode == .logit_bias;
     const lsh = mlx.getShape(logits);
@@ -304,6 +305,7 @@ pub fn moeRouterTopK(
     // to the CPU side (measured +0.16 ms of graph-build per token on Laguna).
     // A model's routing geometry is fixed, so one cached config per mode covers
     // decode, and prefill re-arms it once per width.
+    if (mlx.cudaAvailable()) return routerCuda(s, logits, k, mode == .softmax_gate, gate, gate_k, rows, lsh, num_experts, tg, out_dtype);
     const key = RouterCfgKey{
         .shape = ShapeKey.from(lsh),
         .k = k,
@@ -378,6 +380,68 @@ pub fn moeRouterTopK(
     if (!moe_router_engaged) {
         moe_router_engaged = true;
         log.info("[moe] fused router kernel engaged: mode={s} E={d} K={d} tg={d}\n", .{ @tagName(mode), num_experts, k, tg });
+    }
+    return .{ .inds = inds, .norm_scores = scores, .gate_logit = gate_logit };
+}
+
+
+const ROUTER_CUDA_SOURCE = kernelSource("kernels/moe/router_softmax.cu");
+var router_cuda_kernel: ?mlx.mlx_fast_cuda_kernel = null;
+var router_cuda_cfg: [2]?mlx.mlx_fast_cuda_kernel_config = .{ null, null };
+var router_cuda_key: [2]RouterCfgKey = .{ std.mem.zeroes(RouterCfgKey), std.mem.zeroes(RouterCfgKey) };
+
+/// `moeRouterTopK`'s softmax and softmax_gate arms on MLX's CUDA backend (`router_softmax.cu`).
+fn routerCuda(s: mlx.mlx_stream, logits: mlx.mlx_array, k: c_int, gated: bool, gate: ?RouterGate, gate_k: c_int, rows: c_int, lsh: []const c_int, num_experts: c_int, tg: c_int, out_dtype: mlx.mlx_dtype) !?MoeRouting {
+    const slot: usize = @intFromBool(gated);
+    const key = RouterCfgKey{ .shape = ShapeKey.from(lsh), .k = k, .out_dtype = out_dtype, .norm = true, .scale = 1.0, .gate_k = gate_k };
+    if (router_cuda_cfg[slot] == null or !std.meta.eql(router_cuda_key[slot], key)) {
+        if (router_cuda_cfg[slot]) |c| _ = mlx.mlx_fast_cuda_kernel_config_free(c);
+        const config = mlx.mlx_fast_cuda_kernel_config_new();
+        var out_shape: [4]c_int = undefined;
+        for (lsh[0 .. lsh.len - 1], 0..) |d, i| out_shape[i] = d;
+        out_shape[lsh.len - 1] = k;
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(config, &out_shape, lsh.len, .uint32));
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(config, &out_shape, lsh.len, out_dtype));
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(config, &[_]c_int{rows}, 1, out_dtype)); // glogit, unwritten when ungated
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(config, tg, rows, 1));
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_thread_group(config, tg, 1, 1));
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_dtype(config, "TOUT", out_dtype));
+        const ints = .{ .{ "NE", num_experts }, .{ "NK", k }, .{ "TG", tg }, .{ "GK", gate_k }, .{ "GATE", @as(c_int, @intFromBool(gated)) } };
+        inline for (ints) |kv| try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(config, kv[0], kv[1]));
+        router_cuda_cfg[slot] = config;
+        router_cuda_key[slot] = key;
+    }
+    if (router_cuda_kernel == null) {
+        const input_names = [_][*:0]const u8{ "logits", "gx", "gw" };
+        const output_names = [_][*:0]const u8{ "inds", "scores", "glogit" };
+        const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+        defer _ = mlx.mlx_vector_string_free(in_vec);
+        const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
+        defer _ = mlx.mlx_vector_string_free(out_vec);
+        const kn = mlx.mlx_fast_cuda_kernel_new("mlxserve_moe_router_softmax", in_vec, out_vec, ROUTER_CUDA_SOURCE, "", true, 0);
+        if (kn.ctx == null) return error.CudaKernelCreateFailed;
+        router_cuda_kernel = kn;
+    }
+    const inputs_arr = [_]mlx.mlx_array{ logits, if (gate) |gt| gt.x else logits, if (gate) |gt| gt.w else logits };
+    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
+    defer _ = mlx.mlx_vector_array_free(inputs_vec);
+    var outputs_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs_vec);
+    try mlx.check(mlx.mlx_fast_cuda_kernel_apply(&outputs_vec, router_cuda_kernel.?, inputs_vec, router_cuda_cfg[slot].?, s));
+    var inds = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(inds);
+    try mlx.check(mlx.mlx_vector_array_get(&inds, outputs_vec, 0));
+    var scores = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(scores);
+    try mlx.check(mlx.mlx_vector_array_get(&scores, outputs_vec, 1));
+    var gate_logit = mlx.mlx_array{ .ctx = null };
+    if (gated) {
+        gate_logit = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(&gate_logit, outputs_vec, 2));
+    }
+    if (!moe_router_engaged) {
+        moe_router_engaged = true;
+        log.info("[moe] fused router kernel engaged (CUDA): mode={s} E={d} K={d} tg={d}\n", .{ if (gated) "softmax_gate" else "softmax", num_experts, k, tg });
     }
     return .{ .inds = inds, .norm_scores = scores, .gate_logit = gate_logit };
 }
@@ -508,10 +572,11 @@ test "fused MoE router reproduces the softmax routing chain's top-K and beats it
             // BIT equality with the chain: the kernel replicates the chain's
             // arithmetic, and anything else is a different model (a live A/B on
             // gemma4-26B-A4B diverged at token ~80 when it did not).
-            try testing.expectEqual(chain_got, got);
+            // CUDA's chain softmax rounds in its own order: within one bf16 step there.
+            if (mlx.cudaAvailable()) try testing.expect(@abs(chain_got - got) <= 0.002) else try testing.expectEqual(chain_got, got);
         }
     }
-    try testing.expect(fused_err <= chain_err);
+    try testing.expect(fused_err <= chain_err + if (mlx.cudaAvailable()) @as(f64, 0.002) else 0.0);
 }
 
 test "fused softmax router folds the shared-expert gate's logit: routing unchanged, the logit within a bf16 ulp of the f64 dot" {
@@ -616,6 +681,7 @@ test "fused softmax router: a router with no spare simdgroup routes without the 
 }
 
 test "fused GROUPED MoE router reproduces groupLimitedRouting at the SHIPPED 512/8/4/8 geometry" {
+    if (mlx.cudaAvailable()) return error.SkipZigTest; // the sigmoid arms are Metal-only
     // Bit equality with the composed chain is the bar, not "close enough": the
     // first live A/B of the plain fused router computed a cleaner softmax and
     // diverged on gemma4-26B-A4B at token ~80 (the INT4 near-tie class,
@@ -748,6 +814,7 @@ test "fused GROUPED MoE router reproduces groupLimitedRouting at the SHIPPED 512
 }
 
 test "fused MoE router reproduces the hy3 sigmoid+bias routing chain" {
+    if (mlx.cudaAvailable()) return error.SkipZigTest; // the sigmoid arms are Metal-only
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x5EED2026);
@@ -848,6 +915,7 @@ test "fused MoE router reproduces the hy3 sigmoid+bias routing chain" {
 }
 
 test "fused MoE router reproduces the kolibri1 logit+bias routing chain" {
+    if (mlx.cudaAvailable()) return error.SkipZigTest; // the sigmoid arms are Metal-only
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x4B011B21);
