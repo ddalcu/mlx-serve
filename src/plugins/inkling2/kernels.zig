@@ -147,6 +147,7 @@ pub var markov_pick_batch_kernel: Kernel = .{ .name = "msv_inkling2_markov_pick_
 pub var markov_pick_sample_kernel: Kernel = .{ .name = "msv_inkling2_markov_pick_sample", .ins = &.{ "PM", "PI", "P", "ST", "CAP", "LPARAMS", "SEEDS", "AT" }, .outs = &.{ "TOKN", "CANDS", "PROBS", "DRAW", "NST" }, .source = kernelSource("plugins/inkling2/kernels/markov_pick_sample.metal"), .header = markov_header };
 pub var markov_pick_rnn_kernel: Kernel = .{ .name = "msv_inkling2_markov_pick_rnn", .ins = &.{ "PM", "PI", "PS", "GM", "P", "ST", "CAP", "W", "B", "PREV", "ROWS", "NEW", "AT" }, .outs = &.{ "TOKN", "CONF", "NST", "PN", "LSE" }, .source = kernelSource("plugins/inkling2/kernels/markov_pick_rnn.metal"), .header = markov_header };
 pub var relslots_kernel: Kernel = .{ .name = "msv_inkling2_relslots", .ins = &.{ "q", "k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "rel", "sinks", "KEYS", "scale" }, .outs = &.{ "PART", "ML" }, .source = kernelSource("plugins/inkling2/kernels/relslots.metal"), .contiguous = false };
+pub var relslots_nax_kernel: Kernel = .{ .name = "msv_inkling2_relslots_nax", .ins = &.{ "q", "k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "rel", "sinks", "GATE", "sizes" }, .outs = &.{ "PART", "ML" }, .source = kernelSource("plugins/inkling2/kernels/relslots_nax.metal"), .contiguous = false };
 pub var relmask_kernel: Kernel = .{ .name = "msv_inkling2_relmask", .ins = &.{ "rel", "sinks", "sizes" }, .outs = &.{"M"}, .source = kernelSource("plugins/inkling2/kernels/relmask.metal") };
 pub var sum_kernel: Kernel = .{ .name = "msv_inkling2_sum", .ins = &.{ "DN", "IDX", "INV", "SC", "WTS", "RES", "ST", "MW", "PR", "PARENT" }, .outs = &.{ "HOUT", "XM" }, .source = kernelSource("plugins/inkling2/kernels/sum.metal") };
 pub var few_tail_kernel: Kernel = .{ .name = "msv_inkling2_few_tail", .ins = &.{ "DN", "IDX", "SC", "WTS", "RES", "ST", "MW", "PR", "KP", "VP", "OP", "PARENT" }, .outs = &.{ "HOUT", "XM", "WIN" }, .source = kernelSource("plugins/inkling2/kernels/few_tail.metal") };
@@ -990,6 +991,52 @@ pub fn splitJoin(g: *Graph, parts: [2]Array, gate_sigmoid: Array, s: c_int, dt: 
     return o[0];
 }
 
+const QuantViews = struct { bits: c_int, gs: c_int, q_w: c_int, sc_w: c_int, s_dt: Dtype };
+
+/// Validates affine-quantized KV views (`4|8`-bit, `g32|64|128`, matching shapes/dtypes across all six handles and
+/// >= 8 elements so MLX binds in `device` address space). Shared by `splitReadNaxImpl` and `slotsQuantRuns`.
+fn quantViews(cfg: *const Config, views: []const abi.KvView) ?QuantViews {
+    if (views.len == 0 or cfg.head_dim == 0 or cfg.num_key_value_heads == 0) return null;
+    const kv_heads: c_int = @intCast(cfg.num_key_value_heads);
+    const hd: c_int = @intCast(cfg.head_dim);
+    const b = views[0].bits;
+    const gs = views[0].group_size;
+    if ((b != 4 and b != 8) or (gs != 32 and gs != 64 and gs != 128)) return null;
+    const bits: c_int = @intCast(b);
+    const gs_c: c_int = @intCast(gs);
+    if (@rem(hd, gs_c) != 0 or views[0].k_scales.ctx == null) return null;
+    const s_dt = ops.dtype(.{ .ctx = views[0].k_scales.ctx });
+    if (!floating(s_dt)) return null;
+    const q_w: c_int = @divExact(hd, @divExact(@as(c_int, 32), bits));
+    const sc_w: c_int = @divExact(hd, gs_c);
+    for (views) |v| {
+        if (!v.packed_reads or v.bits != b or v.group_size != gs) return null;
+        if (v.k_q.ctx == null or v.k_scales.ctx == null or v.k_biases.ctx == null or
+            v.v_q.ctx == null or v.v_scales.ctx == null or v.v_biases.ctx == null) return null;
+        const kq: Array = .{ .ctx = v.k_q.ctx };
+        const ks: Array = .{ .ctx = v.k_scales.ctx };
+        const kb_: Array = .{ .ctx = v.k_biases.ctx };
+        const vq: Array = .{ .ctx = v.v_q.ctx };
+        const vs: Array = .{ .ctx = v.v_scales.ctx };
+        const vb_: Array = .{ .ctx = v.v_biases.ctx };
+        if (ops.dtype(kq) != .uint32 or ops.dtype(vq) != .uint32) return null;
+        if (ops.dtype(ks) != s_dt or ops.dtype(kb_) != s_dt or ops.dtype(vs) != s_dt or ops.dtype(vb_) != s_dt) return null;
+        const ksh = ops.shape(kq);
+        const vsh = ops.shape(vq);
+        const ssh = ops.shape(ks);
+        const bsh = ops.shape(kb_);
+        const vssh = ops.shape(vs);
+        const vbsh = ops.shape(vb_);
+        if (ksh.len != 4 or vsh.len != 4 or ssh.len != 4 or bsh.len != 4 or vssh.len != 4 or vbsh.len != 4) return null;
+        if (ksh[0] != 1 or ksh[1] != kv_heads or ksh[3] != q_w or vsh[0] != 1 or vsh[1] != kv_heads or vsh[2] != ksh[2] or vsh[3] != q_w) return null;
+        if (ssh[0] != 1 or ssh[1] != kv_heads or ssh[2] != ksh[2] or ssh[3] != sc_w or bsh[0] != 1 or bsh[1] != kv_heads or bsh[2] != ksh[2] or bsh[3] != sc_w) return null;
+        if (vssh[0] != 1 or vssh[1] != kv_heads or vssh[2] != ksh[2] or vssh[3] != sc_w or vbsh[0] != 1 or vbsh[1] != kv_heads or vbsh[2] != ksh[2] or vbsh[3] != sc_w) return null;
+        // MLX binds inputs with < 8 elements in `constant` address space; require `device` for all KV buffers.
+        if (ksh[2] <= 0 or @as(i64, ksh[2]) * @as(i64, kv_heads) * @as(i64, sc_w) < 8) return null;
+    }
+    return .{ .bits = bits, .gs = gs_c, .q_w = q_w, .sc_w = sc_w, .s_dt = s_dt };
+}
+
 /// Lanes one launch of `relsplit_nax.metal` reads: 4 dense (K, V per lane) or 2 quantized (6 packed KV buffers per lane,
 /// 30 buffers <= 31).
 pub const nax_lanes = 4;
@@ -1086,38 +1133,14 @@ fn splitReadNaxImpl(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*co
         },
         .quant => |views| {
             if (2 * 32 * hd * 2 > 32768) return null;
-            const b = views[0].bits;
-            const gs = views[0].group_size;
-            if ((b != 4 and b != 8) or (gs != 32 and gs != 64 and gs != 128)) return null;
-            gs_c = @intCast(gs);
-            if (@rem(hd, gs_c) != 0 or views[0].k_scales.ctx == null) return null;
-            s_dt = ops.dtype(.{ .ctx = views[0].k_scales.ctx });
-            if (!floating(s_dt)) return null;
-            bits = @intCast(b);
+            const qv = quantViews(cfg, views) orelse return null;
+            bits = qv.bits;
+            gs_c = qv.gs;
+            s_dt = qv.s_dt;
             const li: c_int = @as(c_int, @intCast(n)) * s;
             if (li * heads * hd * 2 < 4096 or (own != null and li * kv_heads * hd * 2 < 4096)) return null;
-            const q_w: c_int = @divExact(hd, @divExact(@as(c_int, 32), bits));
-            const sc_w: c_int = @divExact(hd, gs_c);
             for (views, 0..) |v, i| {
-                if (!v.packed_reads or v.bits != b or v.group_size != gs) return null;
-                if (v.k_q.ctx == null or v.k_scales.ctx == null or v.k_biases.ctx == null or
-                    v.v_q.ctx == null or v.v_scales.ctx == null or v.v_biases.ctx == null) return null;
-                const kq: Array = .{ .ctx = v.k_q.ctx };
-                const ks: Array = .{ .ctx = v.k_scales.ctx };
-                const kb_: Array = .{ .ctx = v.k_biases.ctx };
-                const vq: Array = .{ .ctx = v.v_q.ctx };
-                const vs: Array = .{ .ctx = v.v_scales.ctx };
-                const vb_: Array = .{ .ctx = v.v_biases.ctx };
-                if (ops.dtype(kq) != .uint32 or ops.dtype(vq) != .uint32) return null;
-                if (ops.dtype(ks) != s_dt or ops.dtype(kb_) != s_dt or ops.dtype(vs) != s_dt or ops.dtype(vb_) != s_dt) return null;
-                const ksh = ops.shape(kq);
-                const vsh = ops.shape(vq);
-                const ssh = ops.shape(ks);
-                if (ksh.len != 4 or vsh.len != 4 or ssh.len != 4) return null;
-                if (ksh[1] != kv_heads or ksh[3] != q_w or vsh[1] != kv_heads or vsh[2] != ksh[2] or vsh[3] != q_w or ssh[2] != ksh[2] or ssh[3] != sc_w) return null;
-                const cached = ksh[2];
-                // MLX binds inputs with < 8 elements in `constant` address space; require `device` for all KV buffers.
-                if (cached <= 0 or cached * kv_heads * sc_w < 8) return null;
+                const cached = ops.shape(.{ .ctx = v.k_q.ctx })[2];
                 cached_arr[i] = cached;
                 keys[i] = cached + own_rows;
                 first[i] = if (window > 0) @max(0, keys[i] - s - window + 1) else 0;
@@ -1493,18 +1516,21 @@ fn attendSlots(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*con
     var views: [max_slots]abi.KvView = undefined;
     var made: usize = 0;
     defer for (views[0..made]) |*v| kv.release(c, v);
-    var ks: [max_slots]Array = undefined;
-    var vs: [max_slots]Array = undefined;
     for (c.caches, c.positions, 0..) |cache, position, i| {
         const at: c_int = @intCast(i);
         const offset: c_int = @intCast(position);
         views[i] = try layers.appendKv(c, cache, L.global, cfg, try g.sliceAxis(p.k, 2, at, at + 1), try g.sliceAxis(p.v, 2, at, at + 1), if (span > 0) band.view(span, hd, offset + 1, 1).span else 0);
         made += 1;
-        const dv = kv.dense(views[i]);
+    }
+    const use_quant = slotsQuantRuns(g, cfg, dt, views[0..n]);
+    var ks: [max_slots]Array = undefined;
+    var vs: [max_slots]Array = undefined;
+    if (!use_quant) for (views[0..n], 0..) |v, i| {
+        const dv = kv.dense(v);
         ks[i] = dv.k;
         vs[i] = dv.v;
-    }
-    const use_slots = slotsRuns(g, cfg, dt, ks[0..n], vs[0..n]);
+    };
+    const use_slots = use_quant or slotsRuns(g, cfg, dt, ks[0..n], vs[0..n]);
     var q = if (use_slots) p.q else try g.transpose(p.q, &.{ 0, 2, 1, 3 });
     var states = p.rel;
     if (L.global) {
@@ -1527,6 +1553,8 @@ fn attendSlots(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*con
     const bias = try g.matmul(states, rel_proj);
     if (use_slots) {
         const sink_rows = try g.contiguous(try g.astype(sinks, .float32));
+        if (use_quant) return slotsReadQuant(g, q, views[0..n], bias, sink_rows, @intCast(span), p.gate);
+        if (@import("../../mlx/device.zig").naxAvailable()) return slotsReadNax(g, q, ks[0..n], vs[0..n], bias, sink_rows, @intCast(span), p.gate);
         return slotsReadWithConsts(g, consts, q, ks[0..n], vs[0..n], bias, sink_rows, @intCast(span), p.gate);
     }
     return slotsChain(g, q, ks[0..n], vs[0..n], bias, sinks, @intCast(span), p.gate);
@@ -1549,19 +1577,67 @@ pub fn slotsChain(g: *Graph, q: Array, ks: []const Array, vs: []const Array, bia
 
 /// Slots one launch of `relslots.metal` reads: each slot's K, V and K's strides take a buffer, and a kernel has 31.
 pub const slots_per_read = 8;
+pub const slots_quant_per_read = 2;
 /// Its keys a threadgroup and SIMD groups a threadgroup.
 const slot_keys = 256;
 const slot_groups = 8;
 
+/// Quantized dispatch count of `relslots_nax.metal` (test seam).
+pub var slots_quant_calls: usize = 0;
+var slots_quant_engaged: bool = false;
+
+/// Runtime keys-per-split for `relslots_nax.metal`: keeps `splits == 1` (`DIRECT`) up to 256 keys and keeps splits
+/// bounded (`splits * here <= 128`, staying on `relcomb.metal`'s cached `sw[128]` fast path).
+pub fn slotKps(most: c_int, here: usize) c_int {
+    std.debug.assert(here >= 1);
+    const max_splits: c_int = @max(@as(c_int, 16), @divTrunc(@as(c_int, 128), @as(c_int, @intCast(here))));
+    const base: c_int = if (most <= 4096) 256 else 512;
+    const floor_kps: c_int = @divTrunc(@divTrunc(most + max_splits - 1, max_splits) + 31, 32) * 32;
+    return @max(base, floor_kps);
+}
+
+fn slotsGeoOk(cfg: *const Config) bool {
+    if (cfg.head_dim == 0 or cfg.num_key_value_heads == 0) return false;
+    if (cfg.head_dim % 8 != 0 or cfg.num_attention_heads % cfg.num_key_value_heads != 0) return false;
+    const group: u64 = cfg.num_attention_heads / cfg.num_key_value_heads;
+    if (group > slot_groups) return false;
+    const dl: u64 = (cfg.head_dim + 31) / 32;
+    // `sm`, `sl` `[NSG][G]` and `so` `[NSG][G][DL * 32]` f32 must fit Metal's 32 KiB threadgroup memory limit.
+    return 4 * (2 * slot_groups * group + slot_groups * group * dl * 32) <= 32768;
+}
+
 /// Whether `slotsRead` serves batched slots of `dt` on `g`'s stream: a float dtype the caches share, head widths of
-/// whole 8-value chunks, the query heads a KV head in one threadgroup's memory.
+/// whole 8-value chunks, and the query heads a KV head fitting in one threadgroup's memory.
 pub fn slotsRuns(g: *const Graph, cfg: *const Config, dt: Dtype, ks: []const Array, vs: []const Array) bool {
     if (!mlx.streamIsGpu(g.s) or !enabled() or !floating(dt)) return false;
-    const group = cfg.num_attention_heads / cfg.num_key_value_heads;
-    if (cfg.head_dim % 8 != 0 or cfg.num_attention_heads % cfg.num_key_value_heads != 0 or group > slot_groups) return false;
-    for (ks, vs) |k, v| if (ops.dtype(k) != dt or ops.dtype(v) != dt) return false;
+    if (ks.len == 0 or ks.len > max_slots or ks.len != vs.len) return false;
+    if (!slotsGeoOk(cfg)) return false;
+    const kv_heads: c_int = @intCast(cfg.num_key_value_heads);
+    const hd: c_int = @intCast(cfg.head_dim);
+    for (ks, vs) |k, v| {
+        if (ops.dtype(k) != dt or ops.dtype(v) != dt) return false;
+        const ksh = ops.shape(k);
+        const vsh = ops.shape(v);
+        if (ksh.len != 4 or vsh.len != 4) return false;
+        if (ksh[0] != 1 or ksh[1] != kv_heads or ksh[2] <= 0 or ksh[3] != hd) return false;
+        if (vsh[0] != 1 or vsh[1] != kv_heads or vsh[2] != ksh[2] or vsh[3] != hd) return false;
+        if (@as(i64, ksh[1]) * @as(i64, ksh[2]) * @as(i64, ksh[3]) < 8) return false;
+    }
     return true;
 }
+
+/// Whether `slotsReadQuant` serves affine-quantized KV views (4/8-bit, g32/64/128) in place on NAX GPUs.
+pub fn slotsQuantRuns(g: *const Graph, cfg: *const Config, dt: Dtype, views: []const abi.KvView) bool {
+    if (!mlx.streamIsGpu(g.s) or !enabled() or !floating(dt) or !@import("../../mlx/device.zig").naxAvailable()) return false;
+    if (views.len == 0 or views.len > max_slots) return false;
+    if (!slotsGeoOk(cfg)) return false;
+    return quantViews(cfg, views) != null;
+}
+
+const SlotsSource = union(enum) {
+    dense: struct { ks: []const Array, vs: []const Array },
+    quant: []const abi.KvView,
+};
 
 /// One row a slot read behind its own cache view (`ks[i]`, `vs[i]` `[1, Hkv, keys_i, hd]`, the row at its last key,
 /// V laid out as K) under its bias rows `bias` `[1, n, H, R]` and sinks `[1, n, H]` f32, `q` `[1, n, H, hd]`
@@ -1630,6 +1706,141 @@ fn slotPartsWithConsts(g: *Graph, consts: ?*const layers.Consts, q: Array, ks: [
         .{ "HKV", .{ .int = ops.shape(ks[0])[1] } }, .{ "R", .{ .int = ops.shape(bias)[3] } }, .{ "NS", .{ .int = ng } },
         .{ "NSG", .{ .int = slot_groups } },         .{ "KB", .{ .int = slot_keys } },         .{ "WINDOW", .{ .int = window } },
     });
+}
+
+/// NAX dense batched slot read (`relslots_nax.metal`, runtime `slotKps`, `DIRECT=1` when 1 split).
+pub fn slotsReadNax(g: *Graph, q: Array, ks: []const Array, vs: []const Array, bias: Array, sinks: Array, window: c_int, gate_sigmoid: Array) !Array {
+    return slotsReadNaxImpl(g, q, .{ .dense = .{ .ks = ks, .vs = vs } }, bias, sinks, window, gate_sigmoid);
+}
+
+/// NAX batched slot read over affine-quantized KV views (`4|8`-bit, `g32|64|128`; `v_q` laid out as `k_q`,
+/// `k_biases` as `k_scales`, `v_biases` as `v_scales`) in place, up to 2 slots a launch.
+pub fn slotsReadQuant(g: *Graph, q: Array, views: []const abi.KvView, bias: Array, sinks: Array, window: c_int, gate_sigmoid: Array) !Array {
+    return slotsReadNaxImpl(g, q, .{ .quant = views }, bias, sinks, window, gate_sigmoid);
+}
+
+fn slotsReadNaxImpl(g: *Graph, q: Array, source: SlotsSource, bias: Array, sinks: Array, window: c_int, gate_sigmoid: Array) !Array {
+    const n: usize = switch (source) {
+        .dense => |d| d.ks.len,
+        .quant => |vs| vs.len,
+    };
+    const per: usize = if (source == .quant) slots_quant_per_read else slots_per_read;
+    const width = ops.shape(q)[2] * ops.shape(q)[3];
+    var outs: [max_slots / slots_quant_per_read]Array = undefined;
+    var groups: usize = 0;
+    var from: usize = 0;
+    while (from < n) : (groups += 1) {
+        const to = @min(n, from + per);
+        const whole = from == 0 and to == n;
+        const lo: c_int = @intCast(from);
+        const hi: c_int = @intCast(to);
+        const qg = if (whole) q else try g.sliceAxis(q, 1, lo, hi);
+        const bg = if (whole) bias else try g.sliceAxis(bias, 1, lo, hi);
+        const sg = if (whole) sinks else try g.sliceAxis(sinks, 1, lo, hi);
+        const gg = if (whole) gate_sigmoid else try g.sliceAxis(gate_sigmoid, 0, lo * width, hi * width);
+        const sub: SlotsSource = switch (source) {
+            .dense => |d| .{ .dense = .{ .ks = d.ks[from..to], .vs = d.vs[from..to] } },
+            .quant => |vs| .{ .quant = vs[from..to] },
+        };
+        const r = try slotLaunchNax(g, qg, sub, bg, sg, gg, window, true);
+        outs[groups] = if (r.direct) r.out[0] else try splitJoin(g, r.out, gg, hi - lo, ops.dtype(q));
+        from = to;
+    }
+    return if (groups == 1) outs[0] else g.concat(outs[0..groups], 1);
+}
+
+/// `relslots_nax.metal` (`DIRECT=0`) for up to `slots_per_read` dense slots: `[splits, n * H, hd]` and `[splits, n * H, 2]` f32.
+pub fn slotPartsNax(g: *Graph, q: Array, ks: []const Array, vs: []const Array, bias: Array, sinks: Array, window: c_int) ![2]Array {
+    return (try slotLaunchNax(g, q, .{ .dense = .{ .ks = ks, .vs = vs } }, bias, sinks, null, window, false)).out;
+}
+
+/// `relslots_nax.metal` (`DIRECT=0`) for up to 2 quantized KV views: `[splits, n * H, hd]` and `[splits, n * H, 2]` f32.
+pub fn slotPartsQuant(g: *Graph, q: Array, views: []const abi.KvView, bias: Array, sinks: Array, window: c_int) ![2]Array {
+    return (try slotLaunchNax(g, q, .{ .quant = views }, bias, sinks, null, window, false)).out;
+}
+
+fn slotLaunchNax(g: *Graph, q: Array, source: SlotsSource, bias: Array, sinks: Array, gate_sigmoid: ?Array, window: c_int, allow_direct: bool) !struct { out: [2]Array, direct: bool } {
+    const dt = ops.dtype(q);
+    const heads = ops.shape(q)[2];
+    const hd = ops.shape(q)[3];
+    const n: usize = switch (source) {
+        .dense => |d| d.ks.len,
+        .quant => |vs| vs.len,
+    };
+    const cap: usize = if (source == .quant) slots_quant_per_read else slots_per_read;
+    std.debug.assert(n >= 1 and n <= cap);
+    const ng: c_int = @intCast(n);
+    var inputs: [21]Array = undefined;
+    inputs[0] = q;
+    var sizes: [11]i32 = @splat(0);
+    var most: c_int = 1;
+    var kv_heads: c_int = 0;
+    var bits: c_int = 0;
+    var gs_c: c_int = 1;
+    var s_dt: Dtype = dt;
+    switch (source) {
+        .dense => |d| {
+            kv_heads = ops.shape(d.ks[0])[1];
+            for (0..slots_per_read) |j| {
+                const at = if (j < n) j else 0;
+                inputs[1 + j] = d.ks[at];
+                inputs[1 + slots_per_read + j] = d.vs[at];
+                if (j >= n) continue;
+                const len = ops.shape(d.ks[j])[2];
+                sizes[j] = len;
+                most = @max(most, if (window > 0) @min(len, window) else len);
+            }
+        },
+        .quant => |views| {
+            bits = @intCast(views[0].bits);
+            gs_c = @intCast(views[0].group_size);
+            s_dt = ops.dtype(.{ .ctx = views[0].k_scales.ctx });
+            const v0 = views[0];
+            const v1 = views[if (n > 1) 1 else 0];
+            const kq0: Array = .{ .ctx = v0.k_q.ctx };
+            const kq1: Array = .{ .ctx = v1.k_q.ctx };
+            const vq0: Array = .{ .ctx = v0.v_q.ctx };
+            const vq1: Array = .{ .ctx = v1.v_q.ctx };
+            kv_heads = ops.shape(kq0)[1];
+            inputs[1..9].* = .{ kq0, kq1, .{ .ctx = v0.k_scales.ctx }, .{ .ctx = v1.k_scales.ctx }, .{ .ctx = v0.v_scales.ctx }, .{ .ctx = v1.v_scales.ctx }, kq0, kq0 };
+            inputs[9..17].* = .{ vq0, vq1, .{ .ctx = v0.k_biases.ctx }, .{ .ctx = v1.k_biases.ctx }, .{ .ctx = v0.v_biases.ctx }, .{ .ctx = v1.v_biases.ctx }, vq0, vq0 };
+            for (views, 0..) |v, j| {
+                const len = ops.shape(.{ .ctx = v.k_q.ctx })[2];
+                sizes[j] = len;
+                most = @max(most, if (window > 0) @min(len, window) else len);
+            }
+        },
+    }
+    const kps = slotKps(most, n);
+    const splits: c_int = @max(1, @divTrunc(most + kps - 1, kps));
+    const direct = allow_direct and gate_sigmoid != null and splits == 1;
+    const scale_f32: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+    sizes[8] = kps;
+    sizes[9] = @bitCast(scale_f32);
+    sizes[10] = ng;
+    inputs[17] = bias;
+    inputs[18] = sinks;
+    inputs[19] = gate_sigmoid orelse sinks;
+    inputs[20] = try g.fromSlice(i32, &sizes, &.{11});
+    const o = try launchGrid(g, &relslots_nax_kernel, &inputs, 2, .{
+        if (direct) .{ .shape = &.{ 1, ng, heads * hd }, .dtype = dt } else .{ .shape = &.{ splits, ng * heads, hd }, .dtype = .float32 },
+        if (direct) unused else .{ .shape = &.{ splits, ng * heads, 2 }, .dtype = .float32 },
+    }, .{ splits * 32 * slot_groups, kv_heads, ng }, .{ 32 * slot_groups, 1, 1 }, &.{
+        .{ "T", .{ .dtype = dt } },          .{ "ST", .{ .dtype = s_dt } },
+        .{ "D", .{ .int = hd } },            .{ "HQ", .{ .int = heads } },
+        .{ "HKV", .{ .int = kv_heads } },    .{ "R", .{ .int = ops.shape(bias)[3] } },
+        .{ "NSG", .{ .int = slot_groups } }, .{ "WINDOW", .{ .int = window } },
+        .{ "BITS", .{ .int = bits } },       .{ "GS", .{ .int = gs_c } },
+        .{ "DIRECT", .{ .int = @intFromBool(direct) } },
+    });
+    if (source == .quant) {
+        slots_quant_calls += 1;
+        if (!slots_quant_engaged) {
+            slots_quant_engaged = true;
+            log.info("[kv-attn] inkling2 relslots quant engaged: bits={d} gs={d} D={d} Hq={d} Hkv={d} slots={d}\n", .{ bits, gs_c, hd, heads, kv_heads, n });
+        }
+    }
+    return .{ .out = o, .direct = direct };
 }
 
 /// A visit between its attention and its experts: the MLP's input, the router's logits `[S, E]` f32, the f32 residual
