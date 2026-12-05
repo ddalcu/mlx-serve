@@ -91,7 +91,7 @@ fn floating(dt: Dtype) bool {
 
 /// 3-lane NAX quantized-KV verify attention (`decode_quant_split_nax.metal`): reads affine-quantized KV triples in
 /// place (4- or 8-bit, g32/64/128) with capacity-based strides, `HALF_Q` (`s <= 8`), and `splitKpsNax`.
-/// Returns null off NAX, when `packed_reads == false`, or on ineligible shapes/dtypes/capacities.
+/// Returns null off NAX, when `!v.packedVerify()`, or on ineligible shapes/dtypes/capacities.
 pub fn splitReadQuant(
     g: *Graph,
     L: *const Layer,
@@ -144,7 +144,7 @@ pub fn splitReadQuant(
     var most: c_int = 0;
 
     for (views, 0..) |v, i| {
-        if (!v.packed_reads or v.bits != b or v.group_size != gs) return null;
+        if (!v.packedVerify() or v.bits != b or v.group_size != gs) return null;
         if (v.k_q.ctx == null or v.k_scales.ctx == null or v.k_biases.ctx == null or
             v.v_q.ctx == null or v.v_scales.ctx == null or v.v_biases.ctx == null) return null;
         const kq: Array = .{ .ctx = v.k_q.ctx };
@@ -686,4 +686,78 @@ test "inkling2 decode_nax: splitKpsNax keeps DIRECT <=64, wide multi-lane <=1040
     try testing.expectEqual(@as(c_int, 128), splitKpsNax(4096, 4));
     try testing.expectEqual(@as(c_int, 256), splitKpsNax(16384, 1));
     try testing.expectEqual(@as(c_int, 256), splitKpsNax(16384, 2));
+}
+
+// Bar: `packed_verify` engages NAX verify attention (`s > 1`) while leaving single-row `packedRead` (`s == 1`) off.
+test "inkling2 decode_nax: packed_verify engages verify attention while single-row packedRead stays off" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var g = Graph.init(testing.allocator, s);
+    defer g.deinit();
+
+    const heads: c_int = 24;
+    const kv_heads: c_int = 8;
+    const hd: c_int = 128;
+    const d_rel: c_int = 16;
+    const rel_ext: c_int = 32;
+    const cached: c_int = 304;
+    const rows: c_int = 6;
+
+    var cfg: Config = undefined;
+    cfg.num_attention_heads = heads;
+    cfg.num_key_value_heads = kv_heads;
+    cfg.head_dim = hd;
+    cfg.sliding_window = 1024;
+    cfg.log_n_floor = 128;
+    cfg.log_alpha = 0.08;
+
+    const q = try randArray(&g, &.{ 1, rows, heads, hd }, .bfloat16, 0x7101, 0.4);
+    const q1 = try randArray(&g, &.{ 1, heads, 1, hd }, .bfloat16, 0x7102, 0.4);
+    const bias1 = try randArray(&g, &.{ 1, heads, 1, cached }, .bfloat16, 0x7103, 0.2);
+    const rel_st = try randArray(&g, &.{ 1, rows, heads, d_rel }, .bfloat16, 0x7104, 0.3);
+    const sinks = try randArray(&g, &.{ 1, rows, heads }, .bfloat16, 0x7105, 0.5);
+    const sinks1 = try randArray(&g, &.{heads}, .bfloat16, 0x7106, 0.5);
+    const own_k = try randArray(&g, &.{ 1, kv_heads, rows, hd }, .bfloat16, 0x7107, 0.4);
+    const own_v = try randArray(&g, &.{ 1, kv_heads, rows, hd }, .bfloat16, 0x7108, 0.4);
+    const gate = try g.sigmoid(try randArray(&g, &.{rows * heads * hd}, .float32, 0x7109, 1.0));
+    const rel_proj = try randArray(&g, &.{ d_rel, rel_ext }, .bfloat16, 0x710a, 0.25);
+
+    var L: Layer = undefined;
+    L.global = true;
+    L.rel_proj = rel_proj;
+
+    var cache = try KVCache.initWithConfig(testing.allocator, 1, .{ .scheme = .affine, .bits = 8, .group_size = 64 });
+    defer cache.deinit();
+    const k0 = try randArray(&g, &.{ 1, kv_heads, cached, hd }, .bfloat16, 0x710b, 0.4);
+    const v0 = try randArray(&g, &.{ 1, kv_heads, cached, hd }, .bfloat16, 0x710c, 0.4);
+    var dv = try cache.update(0, k0, v0, s, 0);
+    defer dv.deinit();
+    const entry = &cache.entries[0];
+
+    var view: abi.KvView = .{
+        .k = .{ .ctx = dv.k.ctx },
+        .v = .{ .ctx = dv.v.ctx },
+        .packed_reads = false,
+        .packed_verify = true,
+        .bits = 8,
+        .group_size = 64,
+        .capacity = @intCast(KVCache.bufferCapacity(entry.keys)),
+        .k_q = .{ .ctx = entry.key_view.ctx },
+        .k_scales = .{ .ctx = entry.key_scales_view.ctx },
+        .k_biases = .{ .ctx = entry.key_biases_view.ctx },
+        .v_q = .{ .ctx = entry.value_view.ctx },
+        .v_scales = .{ .ctx = entry.value_scales_view.ctx },
+        .v_biases = .{ .ctx = entry.value_biases_view.ctx },
+    };
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+
+    // Single-row packedRead must decline when only packed_verify is set.
+    try testing.expect((try layers.packedRead(&g, view, q1, bias1, sinks1, scale)) == null);
+    // Verify-width splitReadQuant must engage when packed_verify is set.
+    const got = (try splitReadQuant(&g, &L, &cfg, null, q, rel_st, sinks, &.{view}, .{ own_k, own_v }, &.{cached}, gate, rows, null)) orelse return error.QuantSplitNaxDeclined;
+    try ops.evalMany(&.{got});
+
+    // When both flags are false (e.g. --kv-attn-mode dense), splitReadQuant must decline.
+    view.packed_verify = false;
+    try testing.expect((try splitReadQuant(&g, &L, &cfg, null, q, rel_st, sinks, &.{view}, .{ own_k, own_v }, &.{cached}, gate, rows, null)) == null);
 }

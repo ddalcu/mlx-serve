@@ -27,6 +27,7 @@ const http_server = @import("../http/server.zig");
 const Conn = @import("../http/conn.zig").Conn;
 const capture = @import("../media_jobs/plugin/test_conn.zig").capture;
 const resolveKvAttnFused = @import("request_options.zig").resolveKvAttnFused;
+const resolveKvAttnVerifyFused = @import("request_options.zig").resolveKvAttnVerifyFused;
 const mtpCapable = @import("request_options.zig").mtpCapable;
 const getTimeoutNs = @import("../http/server.zig").getTimeoutNs;
 const decodeTokens = @import("tokenize.zig").decodeTokens;
@@ -262,6 +263,7 @@ pub fn handleStreamingGeneration(
         .pld_draft_len = http_server.serverState().server_config.default_pld_draft_len,
         .pld_key_len = http_server.serverState().server_config.default_pld_key_len,
         .kv_attn_fused = resolveKvAttnFused(config, kv_attn_explicit, prompt_ids.len, kv_quant_override),
+        .kv_attn_verify_fused = resolveKvAttnVerifyFused(config, kv_attn_explicit, prompt_ids.len, kv_quant_override),
         .logprobs_n = logprobs_n,
         .vision_embeddings = slot_ve_s,
         .media = media,

@@ -19,6 +19,7 @@ const http_server = @import("../http/server.zig");
 const Conn = @import("../http/conn.zig").Conn;
 const spec_gate_threshold = @import("request_options.zig").spec_gate_threshold;
 const resolveKvAttnFused = @import("request_options.zig").resolveKvAttnFused;
+const resolveKvAttnVerifyFused = @import("request_options.zig").resolveKvAttnVerifyFused;
 const resolveSampling = @import("sampling.zig").resolveSampling;
 const parseLogitBias = @import("sampling.zig").parseLogitBias;
 const generationMaxTokens = @import("sampling.zig").generationMaxTokens;
@@ -567,6 +568,7 @@ fn handleStreamingCompletion(
         .pld_draft_len = http_server.serverState().server_config.default_pld_draft_len,
         .pld_key_len = http_server.serverState().server_config.default_pld_key_len,
         .kv_attn_fused = resolveKvAttnFused(lm.config.?, null, prompt_ids.len, null),
+        .kv_attn_verify_fused = resolveKvAttnVerifyFused(lm.config.?, null, prompt_ids.len, null),
         .logprobs_n = logprobs_n,
         .cache_key = cache_key,
         .client = stream.client,
