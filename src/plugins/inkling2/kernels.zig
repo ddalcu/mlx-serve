@@ -15,6 +15,7 @@ const band = @import("../../sdk/bases/blocks/sliding.zig");
 const slot_state = @import("../../sdk/bases/blocks/state.zig");
 const sdpaSinks = @import("../../sdk/bases/blocks/decoder_attention.zig").sdpaSinks;
 const moe_fp4 = @import("../../sdk/blocks/moe/moe_fp4.zig");
+const gather_qmm_nax = @import("../../sdk/blocks/moe/gather_qmm_nax.zig");
 const mxfp8 = @import("../../sdk/blocks/qmm/mxfp8_qmv.zig");
 const log = @import("../../sdk/util/log.zig");
 const rel = @import("../inkling/attention.zig");
@@ -113,12 +114,12 @@ fn fast3() c_int {
 }
 
 pub var pre_kernel: Kernel = .{ .name = "msv_inkling2_pre", .ins = &.{ "HIN", "BLK", "QY", "NW0", "NW1", "NW2", "BANK", "BPART", "MQ", "PR" }, .outs = &.{ "X", "NORMED", "A", "MSGO", "BOTH" }, .source = kernelSource("plugins/inkling2/kernels/pre.metal") };
-pub var prep_kernel: Kernel = .{ .name = "msv_inkling2_prep", .ins = &.{ "QP", "GP", "RP", "KP", "VP", "KDY", "VDY", "ST", "KW", "VW", "QS", "RS", "RJ", "PR", "PARENT" }, .outs = &.{ "Q", "GATE", "K", "V", "BIAS", "REL" }, .source = kernelSource("plugins/inkling2/kernels/prep.metal") };
+pub var prep_kernel: Kernel = .{ .name = "msv_inkling2_prep", .ins = &.{ "QP", "GP", "RP", "KP", "VP", "KDY", "VDY", "ST", "KW", "VW", "QS", "RS", "RJ", "PR", "PARENT" }, .outs = &.{ "Q", "GATE", "K", "V", "BIAS", "REL" }, .source = kernelSource("plugins/inkling2/kernels/prep.metal"), .contiguous = false };
 pub var oproj_kernel: Kernel = .{ .name = "msv_inkling2_oproj", .ins = &.{ "ATT", "GATE", "WQ", "WS", "WB" }, .outs = &.{"Y"}, .source = kernelSource("plugins/inkling2/kernels/oproj.metal"), .header = bank_header };
 pub var gated_kernel: Kernel = .{ .name = "msv_inkling2_gated", .ins = &.{ "ATT", "GATE" }, .outs = &.{"OUT"}, .source = kernelSource("plugins/inkling2/kernels/gated.metal") };
 pub var mid_kernel: Kernel = .{ .name = "msv_inkling2_mid", .ins = &.{ "OP", "ST", "AW", "HIN", "NORMED", "BLK", "QY", "PN", "MSG3", "PR", "PARENT" }, .outs = &.{ "RES", "X", "X32", "M", "BOTH" }, .source = kernelSource("plugins/inkling2/kernels/mid.metal") };
 pub var gate_kernel: Kernel = .{ .name = "msv_inkling2_gate", .ins = &.{ "A", "MS", "ST", "F", "G" }, .outs = &.{"Y"}, .source = kernelSource("plugins/inkling2/kernels/gate.metal") };
-pub var norm_kernel: Kernel = .{ .name = "msv_inkling2_norm", .ins = &.{ "Y", "NW0", "NW1", "NW2", "RT", "PR" }, .outs = &.{ "X", "SCORES" }, .source = kernelSource("plugins/inkling2/kernels/norm.metal") };
+pub var norm_kernel: Kernel = .{ .name = "msv_inkling2_norm", .ins = &.{ "Y", "NW0", "NW1", "NW2", "RT", "PR", "A", "MS", "F", "G" }, .outs = &.{ "X", "SCORES" }, .source = kernelSource("plugins/inkling2/kernels/norm.metal") };
 pub var topk_kernel: Kernel = .{ .name = "msv_inkling2_topk", .ins = &.{ "SC", "RB", "PR" }, .outs = &.{ "IDX", "WTS" }, .source = kernelSource("plugins/inkling2/kernels/topk.metal") };
 pub var topk_group_kernel: Kernel = .{ .name = "msv_inkling2_topk_group", .ins = &.{ "SC", "RB", "PR" }, .outs = &.{ "IDX", "WTS", "TEXP", "TCNT", "TPICK" }, .source = kernelSource("plugins/inkling2/kernels/topk_group.metal") };
 pub var act_kernel: Kernel = .{ .name = "msv_inkling2_act", .ins = &.{ "GU", "IDX", "SC", "PR" }, .outs = &.{"ACT"}, .source = kernelSource("plugins/inkling2/kernels/act.metal") };
@@ -129,9 +130,11 @@ pub var ups_grp_kernel: Kernel = .{ .name = "msv_inkling2_ups_grp", .ins = &.{ "
 pub var downs_grp_kernel: Kernel = .{ .name = "msv_inkling2_downs_grp", .ins = &.{ "ACT", "WQ", "WS", "WB", "TEXP", "TCNT", "TPICK" }, .outs = &.{"DN"}, .source = kernelSource("plugins/inkling2/kernels/downs_grp.metal"), .header = bank_header };
 pub var relattn_kernel: Kernel = .{ .name = "msv_inkling2_relattn", .ins = &.{ "q", "k", "v", "rel", "sinks", "key_start", "sizes", "scale", "GATE" }, .outs = &.{"out"}, .source = kernelSource("plugins/inkling2/kernels/relattn.metal"), .contiguous = false };
 pub var tile_scan_kernel: Kernel = .{ .name = "msv_inkling2_tile_scan", .ins = &.{ "idx", "params" }, .outs = &.{ "tiles", "tile_count" }, .source = kernelSource("plugins/inkling2/kernels/tile_scan.metal") };
+pub var sort_inv_kernel: Kernel = .{ .name = "msv_inkling2_sort_inv", .ins = &.{ "ORDER", "FLAT" }, .outs = &.{ "SEL", "RMAP", "INV" }, .source = kernelSource("plugins/inkling2/kernels/sort_inv.metal") };
 pub var moe_wide_kernel: Kernel = .{ .name = "msv_inkling2_moe_wide", .ins = &.{ "X", "W", "WS", "WB", "tiles", "tile_count", "SC", "PR", "RMAP" }, .outs = &.{"Y"}, .source = kernelSource("plugins/inkling2/kernels/moe_wide.metal"), .header = bank_header };
+pub var moe_nax_up_kernel: Kernel = .{ .name = "msv_inkling2_moe_nax_up", .ins = &.{ "x", "w", "scales", "biases", "tiles", "tile_count", "params", "rmap", "esc", "caps" }, .outs = &.{"y"}, .source = kernelSource("plugins/inkling2/kernels/moe_nax_up.metal"), .header = kernelSource("kernels/moe/gather_qmm_nax_header.metal") ++ kernelSource("kernels/moe/gather_qmm_nax_mapped_header.metal") };
 pub var router_kernel: Kernel = .{ .name = "msv_inkling2_router", .ins = &.{ "X", "RT" }, .outs = &.{"SC"}, .source = kernelSource("plugins/inkling2/kernels/router.metal") };
-pub var relattn_nax_kernel: Kernel = .{ .name = "msv_inkling2_relattn_nax", .ins = &.{ "q", "k", "v", "rel", "rproj", "sinks", "sizes", "scale" }, .outs = &.{"out"}, .source = kernelSource("plugins/inkling2/kernels/relattn_nax.metal"), .header = kernelSource("kernels/common/mpp_tensor_ops.metal"), .contiguous = false };
+pub var relattn_nax_kernel: Kernel = .{ .name = "msv_inkling2_relattn_nax", .ins = &.{ "q", "k", "v", "rel", "rproj", "sinks", "GATE", "sizes", "params" }, .outs = &.{"out"}, .source = kernelSource("plugins/inkling2/kernels/relattn_nax.metal"), .header = kernelSource("kernels/common/mpp_tensor_ops.metal"), .contiguous = false };
 pub var relsplit_nax_kernel: Kernel = .{ .name = "msv_inkling2_relsplit_nax", .ins = &.{ "q", "k0", "k1", "k2", "k3", "v0", "v1", "v2", "v3", "q0", "q1", "q2", "q3", "kb", "vb", "rel", "sinks", "GATE", "TMETA", "sizes", "params" }, .outs = &.{ "PART", "ML", "OUT" }, .source = kernelSource("plugins/inkling2/kernels/relsplit_nax.metal"), .header = kernelSource("kernels/common/mpp_tensor_ops.metal"), .contiguous = false };
 pub var relsplit_lanes_kernel: Kernel = .{ .name = "msv_inkling2_relsplit_lanes", .ins = &.{ "q", "k0", "k1", "k2", "k3", "v0", "v1", "v2", "v3", "q0", "q1", "q2", "q3", "kb", "vb", "rel", "sinks", "GATE", "TMETA", "sizes", "params" }, .outs = &.{ "PART", "ML", "OUT" }, .source = kernelSource("plugins/inkling2/kernels/relsplit_lanes.metal"), .header = lanes_header, .contiguous = false };
 pub var relsplit_kernel: Kernel = .{ .name = "msv_inkling2_relsplit", .ins = &.{ "q", "k", "v", "kb", "vb", "rel", "sinks", "sizes", "scale" }, .outs = &.{ "PART", "ML" }, .source = kernelSource("plugins/inkling2/kernels/relsplit.metal"), .contiguous = false };
@@ -148,9 +151,9 @@ pub var markov_pick_sample_kernel: Kernel = .{ .name = "msv_inkling2_markov_pick
 pub var markov_pick_rnn_kernel: Kernel = .{ .name = "msv_inkling2_markov_pick_rnn", .ins = &.{ "PM", "PI", "PS", "GM", "P", "ST", "CAP", "W", "B", "PREV", "ROWS", "NEW", "AT" }, .outs = &.{ "TOKN", "CONF", "NST", "PN", "LSE" }, .source = kernelSource("plugins/inkling2/kernels/markov_pick_rnn.metal"), .header = markov_header };
 pub var relslots_kernel: Kernel = .{ .name = "msv_inkling2_relslots", .ins = &.{ "q", "k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "rel", "sinks", "KEYS", "scale" }, .outs = &.{ "PART", "ML" }, .source = kernelSource("plugins/inkling2/kernels/relslots.metal"), .contiguous = false };
 pub var relmask_kernel: Kernel = .{ .name = "msv_inkling2_relmask", .ins = &.{ "rel", "sinks", "sizes" }, .outs = &.{"M"}, .source = kernelSource("plugins/inkling2/kernels/relmask.metal") };
-pub var sum_kernel: Kernel = .{ .name = "msv_inkling2_sum", .ins = &.{ "DN", "IDX", "INV", "SC", "WTS", "RES", "ST", "MW", "PR", "PARENT" }, .outs = &.{ "HOUT", "XM" }, .source = kernelSource("plugins/inkling2/kernels/sum.metal") };
-pub var few_tail_kernel: Kernel = .{ .name = "msv_inkling2_few_tail", .ins = &.{ "DN", "IDX", "SC", "WTS", "RES", "ST", "MW", "PR", "KP", "VP", "OP", "PARENT" }, .outs = &.{ "HOUT", "XM", "WIN" }, .source = kernelSource("plugins/inkling2/kernels/few_tail.metal") };
-pub var state_kernel: Kernel = .{ .name = "msv_inkling2_state", .ins = &.{ "ST", "KP", "VP", "OP", "XM" }, .outs = &.{"NST"}, .source = kernelSource("plugins/inkling2/kernels/state.metal") };
+pub var sum_kernel: Kernel = .{ .name = "msv_inkling2_sum", .ins = &.{ "DN", "IDX", "INV", "SC", "WTS", "RES", "ST", "MW", "PR", "PARENT", "KP", "VP", "OP" }, .outs = &.{ "HOUT", "XM", "NST" }, .source = kernelSource("plugins/inkling2/kernels/sum.metal"), .contiguous = false };
+pub var few_tail_kernel: Kernel = .{ .name = "msv_inkling2_few_tail", .ins = &.{ "DN", "IDX", "SC", "WTS", "RES", "ST", "MW", "PR", "KP", "VP", "OP", "PARENT" }, .outs = &.{ "HOUT", "XM", "WIN" }, .source = kernelSource("plugins/inkling2/kernels/few_tail.metal"), .contiguous = false };
+pub var state_kernel: Kernel = .{ .name = "msv_inkling2_state", .ins = &.{ "ST", "KP", "VP", "OP", "XM" }, .outs = &.{"NST"}, .source = kernelSource("plugins/inkling2/kernels/state.metal"), .contiguous = false };
 pub var sample_mass_kernel: Kernel = .{ .name = "msv_inkling2_sample_mass", .ins = &.{ "LOGITS", "SUPPRESS", "LPARAMS" }, .outs = &.{"PMASS"}, .source = kernelSource("plugins/inkling2/kernels/sample_tree_mass.metal") };
 pub var sample_search_kernel: Kernel = .{ .name = "msv_inkling2_sample_search", .ins = &.{ "LOGITS", "SUPPRESS", "LPARAMS", "PMASS" }, .outs = &.{"VROW"}, .source = kernelSource("plugins/inkling2/kernels/sample_tree_search.metal") };
 pub var sample_draw_kernel: Kernel = .{ .name = "msv_inkling2_sample_draw", .ins = &.{ "LOGITS", "SUPPRESS", "LPARAMS", "VROW", "SEEDS", "TMETA", "CANDS", "NEXT_Q", "DRAWS" }, .outs = &.{"SELECTED"}, .source = kernelSource("plugins/inkling2/kernels/sample_tree_draw.metal") };
@@ -386,6 +389,39 @@ pub fn norm(g: *Graph, cfg: *const Config, y: Array, nw: [3]Array, n: c_int, dt:
     return normWithConsts(g, cfg, null, y, nw, n, dt, router);
 }
 
+/// Fused `gate (PROJ=1)` + `norm (ONE_TG=1)` for wide prefill rows (`s > packed_rows`, `router == null`):
+/// skips materializing the `[n, S, D]` f32 gated intermediate between `gate_kernel` and `norm_kernel`.
+fn gateNormPrefill(g: *Graph, cfg: *const Config, consts: ?*const layers.Consts, gates: *const layers.Gates, a: Array, ms: Array, st: Array, from: c_int, n: c_int, nw: [3]Array, dt: Dtype) !Array {
+    const st32 = try g.astype(st, .float32);
+    const forget = try g.matmul(st32, try g.transpose(try g.astype(try g.sliceAxis(gates.forget, 0, from, from + n), .float32), &.{ 0, 2, 1 }));
+    const message = try g.matmul(st32, try g.transpose(try g.astype(try g.sliceAxis(gates.message, 0, from, from + n), .float32), &.{ 0, 2, 1 }));
+    return normGated(g, cfg, consts, a, ms, forget, message, nw, n, dt);
+}
+
+/// `norm_kernel` with `GATED = 1`: fuses `(1 - tanh(forget)) * a + tanh(message) * ms` into weighted RMS norm.
+pub fn normGated(g: *Graph, cfg: *const Config, consts: ?*const layers.Consts, a: Array, ms: Array, forget: Array, message: Array, nw: [3]Array, n: c_int, dt: Dtype) !Array {
+    const d: c_int = @intCast(cfg.hidden_size);
+    const s = ops.shape(a)[1];
+    const eps = if (consts != null and consts.?.eps.ctx != null) consts.?.eps else try g.fromSlice(f32, &.{cfg.rms_norm_eps}, &.{1});
+    while (true) {
+        const tg = streamGroup(cfg.hidden_size) orelse return error.ThreadLimit;
+        const one_tg = @divExact(d, tg) <= 4;
+        const o = launchGrid(g, &norm_kernel, &.{ a, nw[0], nw[1], nw[2], a, eps, a, ms, forget, message }, 2, .{
+            .{ .shape = &.{ n, s, d }, .dtype = dt },
+            unused,
+        }, .{ if (one_tg) tg else d, s, 1 }, .{ tg, 1, 1 }, &.{
+            .{ "T", .{ .dtype = dt } },
+            .{ "TG", .{ .int = tg } },
+            .{ "D", .{ .int = d } },
+            .{ "J", .{ .int = n } },
+            .{ "E", .{ .int = 0 } },
+            .{ "ONE_TG", .{ .int = @intFromBool(one_tg) } },
+            .{ "GATED", .{ .int = 1 } },
+        }) catch |e| if (e == error.ThreadLimit and narrow(cfg.hidden_size)) continue else return e;
+        return o[0];
+    }
+}
+
 fn normWithConsts(g: *Graph, cfg: *const Config, consts: ?*const layers.Consts, y: Array, nw: [3]Array, n: c_int, dt: Dtype, router: ?Array) ![2]Array {
     const d: c_int = @intCast(cfg.hidden_size);
     const s = ops.shape(y)[1];
@@ -393,11 +429,18 @@ fn normWithConsts(g: *Graph, cfg: *const Config, consts: ?*const layers.Consts, 
     const eps = if (consts != null and consts.?.eps.ctx != null) consts.?.eps else try g.fromSlice(f32, &.{cfg.rms_norm_eps}, &.{1});
     while (true) {
         const tg = streamGroup(cfg.hidden_size) orelse return error.ThreadLimit;
-        return launchGrid(g, &norm_kernel, &.{ y, nw[0], nw[1], nw[2], router orelse y, eps }, 2, .{
+        const one_tg = s >= 64 and router == null and @divExact(d, tg) <= 4 and @import("../../mlx/device.zig").naxAvailable();
+        return launchGrid(g, &norm_kernel, &.{ y, nw[0], nw[1], nw[2], router orelse y, eps, y, y, y, y }, 2, .{
             .{ .shape = &.{ n, s, d }, .dtype = dt },
             if (router != null) .{ .shape = &.{ s, experts_n }, .dtype = .float32 } else unused,
-        }, .{ d + if (router != null) routerThreads(cfg, tg) else 0, s, 1 }, .{ tg, 1, 1 }, &.{
-            .{ "T", .{ .dtype = dt } }, .{ "TG", .{ .int = tg } }, .{ "D", .{ .int = d } }, .{ "J", .{ .int = n } }, .{ "E", .{ .int = experts_n } },
+        }, .{ if (one_tg) tg else d + if (router != null) routerThreads(cfg, tg) else 0, s, 1 }, .{ tg, 1, 1 }, &.{
+            .{ "T", .{ .dtype = dt } },
+            .{ "TG", .{ .int = tg } },
+            .{ "D", .{ .int = d } },
+            .{ "J", .{ .int = n } },
+            .{ "E", .{ .int = experts_n } },
+            .{ "ONE_TG", .{ .int = @intFromBool(one_tg) } },
+            .{ "GATED", .{ .int = 0 } },
         }) catch |e| if (e == error.ThreadLimit and narrow(cfg.hidden_size)) continue else return e;
     }
 }
@@ -433,7 +476,10 @@ pub fn pre(g: *Graph, L: *const Layer, w: *const Body, h: Array, blocks: ?Array,
         const gates = &(L.gates orelse return error.Inkling2NoMessageGate);
         const o = try streams(g, cfg, &w.consts, h, blocks, L.attn_query, L.in_norm, 3, .{ .bank = bk[0], .partial = bk[1], .query = L.message_query, .gt = ops.dtype(gates.down) });
         const st = try gateDowns(g, o[4], gates, 0, 3);
-        x = (try normWithConsts(g, cfg, &w.consts, try gate(g, gates, o[2], o[3], st, 0, 3), L.in_norm, 3, dt, null))[0];
+        x = if (ops.shape(st)[1] > packed_rows and @import("../../mlx/device.zig").naxAvailable())
+            try gateNormPrefill(g, cfg, &w.consts, gates, o[2], o[3], st, 0, 3, L.in_norm, dt)
+        else
+            (try normWithConsts(g, cfg, &w.consts, try gate(g, gates, o[2], o[3], st, 0, 3), L.in_norm, 3, dt, null))[0];
         normed = o[1];
         messages = o[3];
     } else {
@@ -585,12 +631,14 @@ pub fn relative(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: Array, r
 }
 
 /// `relative` with an optional fused output gate `out_gate` `[S * H * hd]` f32: when given, returns the gated output
-/// `[1, S, H * hd]` directly (fused into `relattn.metal` on non-NAX GPUs, or via `gated` on NAX / small-row paths).
+/// `[1, S, H * hd]` directly (fused into `relattn_nax.metal` on NAX and `relattn.metal` on non-NAX, or via `gated` on small rows).
 pub fn relativeWith(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: Array, rel_states: Array, sinks: Array, k: Array, v: Array, offset: c_int, flash: bool, out_gate: ?Array) !Array {
+    return relativeWithConsts(g, L, cfg, null, q_rows, rel_states, sinks, k, v, offset, flash, out_gate);
+}
+
+fn relativeWithConsts(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*const layers.Consts, q_rows: Array, rel_states: Array, sinks: Array, k: Array, v: Array, offset: c_int, flash: bool, out_gate: ?Array) !Array {
     const s = ops.shape(q_rows)[1];
-    if (s > small_rows) if (try relativeNax(g, L, cfg, q_rows, rel_states, sinks, k, v, offset)) |o| {
-        return if (out_gate) |gt| gated(g, o, gt, s) else o;
-    };
+    if (s > small_rows) if (try relativeNaxWith(g, L, cfg, consts, q_rows, rel_states, sinks, k, v, offset, out_gate)) |o| return o;
     const dt = ops.dtype(q_rows);
     const hd: c_int = @intCast(cfg.head_dim);
     if (ops.dtype(k) != dt or ops.dtype(v) != dt or @rem(hd, 8) != 0) return error.Inkling2StepDtype;
@@ -633,39 +681,49 @@ fn relProjT(g: *Graph, L: *const Layer, dt: Dtype) !Array {
 /// `relative`'s read of a prompt's rows on the NAX tensor unit (`relattn_nax.metal`): `[1, S, H, hd]`, null where it does
 /// not serve the read (a GPU without NAX, a dtype but half or bfloat16, a head width off 16).
 pub fn relativeNax(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: Array, rel_states: Array, sinks: Array, k: Array, v: Array, offset: c_int) !?Array {
+    return relativeNaxWith(g, L, cfg, null, q_rows, rel_states, sinks, k, v, offset, null);
+}
+
+fn relativeNaxWith(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*const layers.Consts, q_rows: Array, rel_states: Array, sinks: Array, k: Array, v: Array, offset: c_int, out_gate: ?Array) !?Array {
     const dt = ops.dtype(q_rows);
     const hd: c_int = @intCast(cfg.head_dim);
-    if ((dt != .bfloat16 and dt != .float16) or ops.dtype(k) != dt or ops.dtype(v) != dt or @rem(hd, 16) != 0) return null;
+    if ((dt != .bfloat16 and dt != .float16) or ops.dtype(k) != dt or ops.dtype(v) != dt or !floating(ops.dtype(sinks)) or @rem(hd, 16) != 0) return null;
     if (!mlx.streamIsGpu(g.s) or !enabled() or !@import("../../mlx/device.zig").naxAvailable()) return null;
-    const s = ops.shape(q_rows)[1];
-    var q = try g.transpose(q_rows, &.{ 0, 2, 1, 3 });
-    var states = rel_states;
-    if (L.global and offset + s > @as(c_int, @intCast(cfg.log_n_floor))) {
-        const tau = try g.adopt(try rel.inklingLogScaleTau(g.s, offset, s, cfg.log_n_floor, cfg.log_alpha));
-        q = try g.astype(try g.mul(try g.astype(q, .float32), tau), dt);
-        states = try g.astype(try g.mul(try g.astype(states, .float32), try g.reshape(tau, &.{ 1, s, 1, 1 })), dt);
-    }
+    const q = try g.transpose(q_rows, &.{ 0, 2, 1, 3 });
     const rproj = try relProjT(g, L, dt);
-    const sink_rows = try g.contiguous(try g.astype(sinks, .float32));
-    return try naxRead(g, q, k, v, try g.contiguous(states), rproj, sink_rows, if (L.global) 0 else @intCast(cfg.sliding_window));
+    return try naxReadFull(g, consts, q, k, v, try g.contiguous(rel_states), rproj, sinks, out_gate, if (L.global) 0 else @intCast(cfg.sliding_window), L.global, offset, @intCast(cfg.log_n_floor), cfg.log_alpha);
 }
 
 /// `relattn_nax.metal` over prepared inputs: `q` `[1, H, S, hd]`, `k` and `v` `[1, Hkv, keys, hd]`, `rel_states`
-/// `[1, S, H, d_rel]`, `rproj` `[R, d_rel]` and `sinks` `[1, S, H]` f32; `window` 0 on a global layer. `[1, S, H, hd]`.
+/// `[1, S, H, d_rel]`, `rproj` `[R, d_rel]` and `sinks` `[1, S, H]`; `window` 0 on a global layer. `[1, S, H, hd]`.
 pub fn naxRead(g: *Graph, q: Array, k: Array, v: Array, rel_states: Array, rproj: Array, sinks: Array, window: c_int) !Array {
+    return naxReadFull(g, null, q, k, v, rel_states, rproj, sinks, null, window, false, 0, 0, 0.0);
+}
+
+pub fn naxReadFull(g: *Graph, consts: ?*const layers.Consts, q: Array, k: Array, v: Array, rel_states: Array, rproj: Array, sinks: Array, out_gate: ?Array, window: c_int, global: bool, offset: c_int, log_n_floor: c_int, log_alpha: f32) !Array {
     const dt = ops.dtype(q);
     const sh = ops.shape(q);
     const heads = sh[1];
     const s = sh[2];
     const hd = sh[3];
-    const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+    const params = if (consts != null and consts.?.rel_params.ctx != null)
+        consts.?.rel_params
+    else
+        try g.fromSlice(f32, &.{ 1.0 / @sqrt(@as(f32, @floatFromInt(hd))), log_alpha }, &.{2});
+    const fused_gate = out_gate != null;
     const o = try launchGrid(g, &relattn_nax_kernel, &.{
-        q, k, v, rel_states, rproj, sinks, try g.fromSlice(i32, &.{ s, ops.shape(k)[2] }, &.{2}), try g.scalar(scale, .float32),
-    }, 1, .{.{ .shape = &.{ 1, s, heads, hd }, .dtype = dt }}, .{ @divTrunc(s + 63, 64) * 128, heads, 1 }, .{ 128, 1, 1 }, &.{
-        .{ "T", .{ .dtype = dt } },                .{ "D", .{ .int = hd } },
-        .{ "HQ", .{ .int = heads } },              .{ "HKV", .{ .int = ops.shape(k)[1] } },
-        .{ "R", .{ .int = ops.shape(rproj)[0] } }, .{ "DREL", .{ .int = ops.shape(rproj)[1] } },
+        q, k, v, rel_states, rproj, sinks, out_gate orelse gather_qmm_nax.wtArg(.{}), try g.fromSlice(i32, &.{ s, ops.shape(k)[2], offset, log_n_floor }, &.{4}), params,
+    }, 1, .{.{ .shape = if (fused_gate) &.{ 1, s, heads * hd } else &.{ 1, s, heads, hd }, .dtype = dt }}, .{ @divTrunc(s + 63, 64) * 128, heads, 1 }, .{ 128, 1, 1 }, &.{
+        .{ "T", .{ .dtype = dt } },
+        .{ "ST", .{ .dtype = ops.dtype(sinks) } },
+        .{ "D", .{ .int = hd } },
+        .{ "HQ", .{ .int = heads } },
+        .{ "HKV", .{ .int = ops.shape(k)[1] } },
+        .{ "R", .{ .int = ops.shape(rproj)[0] } },
+        .{ "DREL", .{ .int = ops.shape(rproj)[1] } },
         .{ "WINDOW", .{ .int = window } },
+        .{ "GATED", .{ .int = @intFromBool(fused_gate) } },
+        .{ "GLOBAL", .{ .int = @intFromBool(global) } },
     });
     return o[0];
 }
@@ -1308,10 +1366,10 @@ pub fn splitReadLanesM4(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: 
 }
 
 /// A few or a prompt's rows read behind the keys `k`, `v` (the rows at their last S), gated.
-fn readRows(g: *Graph, L: *const Layer, cfg: *const Config, p: *const Prep, sinks: Array, k: Array, v: Array, offset: c_int, _: c_int) !Array {
+fn readRows(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*const layers.Consts, p: *const Prep, sinks: Array, k: Array, v: Array, offset: c_int, _: c_int) !Array {
     if (try splitReadNax(g, L, cfg, p.q, p.rel, sinks, k, v, null, offset, p.gate)) |o| return o;
     if (try splitRead(g, L, cfg, p.q, p.rel, sinks, k, v, null, offset, p.gate)) |o| return o;
-    return relativeWith(g, L, cfg, p.q, p.rel, sinks, k, v, offset, false, p.gate);
+    return relativeWithConsts(g, L, cfg, consts, p.q, p.rel, sinks, k, v, offset, false, p.gate);
 }
 
 /// A draft verify's visit: its rows read the cache without appending and leave here, kept by `g`, what a commit
@@ -1385,7 +1443,7 @@ fn attend(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*const la
     if (s > 1) {
         if (try splitReadNaxImpl(g, L, cfg, consts, p.q, p.rel, sinks, .{ .quant = &.{view} }, null, &.{offset}, p.gate, s, null)) |o| return o;
         const dv = kv.dense(view);
-        return readRows(g, L, cfg, p, sinks, dv.k, dv.v, offset, s);
+        return readRows(g, L, cfg, consts, p, sinks, dv.k, dv.v, offset, s);
     }
     const dv = kv.dense(view);
     if (ops.shape(dv.k)[2] != ops.shape(p.bias)[3]) return error.Inkling2KvView;
@@ -1444,7 +1502,7 @@ fn attendOpen(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*cons
         // The cache is read where it lies; a read the split kernel does not serve joins the rows to a copy of it.
         outs[i] = if (try splitReadNax(g, L, cfg, q, rel_states, sink_rows, cached[0], cached[1], own, offset, gate_rows)) |read| read else if (try splitRead(g, L, cfg, q, rel_states, sink_rows, cached[0], cached[1], own, offset, gate_rows)) |read| read else blk: {
             const slot_p: Prep = .{ .q = q, .k = own[0], .v = own[1], .gate = gate_rows, .bias = p.bias, .rel = rel_states };
-            break :blk try readRows(g, L, cfg, &slot_p, sink_rows, try g.concat(&.{ cached[0], own[0] }, 2), try g.concat(&.{ cached[1], own[1] }, 2), offset, s);
+            break :blk try readRows(g, L, cfg, consts, &slot_p, sink_rows, try g.concat(&.{ cached[0], own[0] }, 2), try g.concat(&.{ cached[1], own[1] }, 2), offset, s);
         };
     }
     return if (n == 1) outs[0] else g.concat(outs[0..n], 1);
@@ -1687,9 +1745,14 @@ pub fn midWith(g: *Graph, L: *const Layer, w: *const Body, attn: Array, out_gate
     if (gates) |gs| {
         const state = try gateDowns(g, o[4], gs, 3, 1);
         const wide_router = s > packed_rows;
-        const xs = try normWithConsts(g, cfg, &w.consts, try gate(g, gs, o[3], msg3, state, 3, 1), @splat(L.post_norm), 1, dt, if (wide_router) null else L.router);
-        x = xs[0];
-        scores = if (wide_router) try g.matmul(try g.astype(x, .float32), try g.transpose(L.router, &.{ 1, 0 })) else xs[1];
+        if (wide_router and @import("../../mlx/device.zig").naxAvailable()) {
+            x = try gateNormPrefill(g, cfg, &w.consts, gs, o[3], msg3, state, 3, 1, @splat(L.post_norm), dt);
+            scores = try g.matmul(try g.astype(x, .float32), try g.transpose(L.router, &.{ 1, 0 }));
+        } else {
+            const xs = try normWithConsts(g, cfg, &w.consts, try gate(g, gs, o[3], msg3, state, 3, 1), @splat(L.post_norm), 1, dt, if (wide_router) null else L.router);
+            x = xs[0];
+            scores = if (wide_router) try g.matmul(try g.astype(x, .float32), try g.transpose(L.router, &.{ 1, 0 })) else xs[1];
+        }
     } else scores = if (s > 1 and s <= packed_rows) try routerRows(g, o[2], L.router) else try g.matmul(o[2], try g.transpose(L.router, &.{ 1, 0 }));
     var opened: ?Array = null;
     if (L.boundary) {
@@ -1730,9 +1793,50 @@ pub fn pickSumWith(g: *Graph, dn: Array, sel: Array, inverse: Array, scale: Arra
     const out: Out = .{ .shape = &.{ 1, s, d }, .dtype = dt };
     const vec4 = @rem(d, 256) == 0;
     const grid = if (vec4) s * @divExact(d, 4) else s * d;
-    return launch(g, &sum_kernel, &.{ dn, sel, inverse, scale, weights, residual, st, taps, conv_scale, par }, 2, .{ out, out }, grid, 64, &.{
-        .{ "T", .{ .dtype = dt } }, .{ "WT", .{ .dtype = ops.dtype(taps) } }, .{ "K", .{ .int = k } }, .{ "KT", .{ .int = ops.shape(st)[1] + 1 } }, .{ "SCALED", .{ .int = @intFromBool(scaled) } }, .{ "TREE", .{ .int = @intFromBool(parent != null) } }, .{ "VEC4", .{ .int = @intFromBool(vec4) } },
+    const o = try launch(g, &sum_kernel, &.{ dn, sel, inverse, scale, weights, residual, st, taps, conv_scale, par, dn, dn, dn }, 3, .{ out, out, unused }, grid, 64, &.{
+        .{ "T", .{ .dtype = dt } },          .{ "WT", .{ .dtype = ops.dtype(taps) } }, .{ "K", .{ .int = k } },
+        .{ "KT", .{ .int = ops.shape(st)[1] + 1 } }, .{ "SCALED", .{ .int = @intFromBool(scaled) } }, .{ "TREE", .{ .int = @intFromBool(parent != null) } },
+        .{ "VEC4", .{ .int = @intFromBool(vec4) } }, .{ "STRIP", .{ .int = 0 } },     .{ "STATE", .{ .int = 0 } },
     });
+    return .{ o[0], o[1] };
+}
+
+/// Fused `pickSum` + conv state update (`STATE = 1`, `STRIP = 1` on wide non-tree prompts): reads `DN` once per row
+/// instead of `KT` times and writes `NST` directly without materializing `XM` or launching `state.metal`.
+pub fn pickSumState(g: *Graph, consts: ?*const layers.Consts, dn: Array, sel: Array, inverse: Array, scale: Array, weights: Array, residual: Array, st: Array, taps: Array, kp: Array, vp: Array, op: Array, k: c_int, scaled: bool) !Tail {
+    const s = ops.shape(residual)[1];
+    const d = ops.shape(residual)[2];
+    const st_sh = ops.shape(st);
+    const nslot = st_sh[0];
+    const kt = st_sh[1] + 1;
+    const sw = st_sh[2];
+    const rps = @divExact(s, nslot);
+    const off = sw - d;
+    const dt = ops.dtype(dn);
+    const par = if (consts != null and consts.?.zero_i32.ctx != null) consts.?.zero_i32 else try g.zeros(&.{1}, .int32);
+    const vec4 = @rem(d, 256) == 0;
+    const strip = vec4 and rps >= @max(@as(c_int, 8), kt - 1);
+    const conv_sc: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(kt + 1)));
+    const ts: c_int = if (rps < 256) 16 else if (rps < 1024) 32 else 64;
+    const pr = if (strip)
+        try g.fromSlice(f32, &.{ conv_sc, @floatFromInt(ts) }, &.{2})
+    else if (consts != null and consts.?.conv_scale.ctx != null)
+        consts.?.conv_scale
+    else
+        try g.fromSlice(f32, &.{conv_sc}, &.{1});
+    const nstrips = if (strip) @divTrunc(rps + ts - 1, ts) else rps;
+    const n_comp = nslot * nstrips * (if (vec4) @divExact(d, 4) else d);
+    const total_threads = n_comp + nslot * (kt - 1) * off;
+    const o = try launch(g, &sum_kernel, &.{ dn, sel, inverse, scale, weights, residual, st, taps, pr, par, kp, vp, op }, 3, .{
+        .{ .shape = &.{ 1, s, d }, .dtype = dt },
+        unused,
+        .{ .shape = &.{ nslot, kt - 1, sw }, .dtype = .float32 },
+    }, total_threads, 64, &.{
+        .{ "T", .{ .dtype = dt } },                 .{ "WT", .{ .dtype = ops.dtype(taps) } }, .{ "K", .{ .int = k } },
+        .{ "KT", .{ .int = kt } },                   .{ "SCALED", .{ .int = @intFromBool(scaled) } }, .{ "TREE", .{ .int = 0 } },
+        .{ "VEC4", .{ .int = @intFromBool(vec4) } }, .{ "STRIP", .{ .int = @intFromBool(strip) } },   .{ "STATE", .{ .int = 1 } },
+    });
+    return .{ .h = o[0], .state = o[2] };
 }
 
 /// The most rows the packed expert kernels serve (64 * 8 = 512 fits `group.metal`'s shared buffer).
@@ -1835,6 +1939,113 @@ pub fn tileScan(g: *Graph, sel: Array, num_experts: u32, bm: c_int) !ExpertTiles
 /// Minimum prefill rows for `moeWide`: below 1536, per-expert row counts underfill wide 32/64-row tiles and stock
 /// sorted `gather_qmm` is faster; from 1536 rows on, `moeWide` wins via fused SwiGLU and direct `rmap` row reads.
 pub const moe_wide_min_rows: c_int = 1536;
+
+/// Sorts `flat` `[N]` expert picks once and derives `{ sel, rmap, inverse }` in a single pass without a second sort.
+pub fn sortInv(g: *Graph, flat: Array, top_k: c_int) ![3]Array {
+    return sortInvOrder(g, try g.argsort(flat, 0), flat, top_k);
+}
+
+/// `sort_inv_kernel` over a prepared argsort permutation `order` and `flat` picks `[N]`.
+pub fn sortInvOrder(g: *Graph, order: Array, flat: Array, top_k: c_int) ![3]Array {
+    const n = ops.shape(flat)[0];
+    return launch(g, &sort_inv_kernel, &.{ order, flat }, 3, .{
+        .{ .shape = &.{n}, .dtype = .uint32 },
+        .{ .shape = &.{n}, .dtype = .uint32 },
+        .{ .shape = &.{n}, .dtype = .uint32 },
+    }, n, 256, &.{.{ "KSEL", .{ .int = top_k } }});
+}
+
+/// Fused NAX prefill `gate_up` with direct `rmap` gather and interleaved soft-capped SwiGLU, sharing expert tiles with `down`.
+pub fn moeNaxUp(g: *Graph, x: Array, rmap: Array, bank: anytype, esc: Array, sel: Array, caps: Array, tiles: gather_qmm_nax.Tiles, p: gather_qmm_nax.Plan) !Array {
+    const ws = ops.shape(bank.w);
+    const m = ops.shape(sel)[0];
+    const n_full = ws[1];
+    const half_n = @divExact(n_full, 2);
+    const k = ops.shape(x)[2];
+    const mx = bank.qp.mode.isFp4();
+    const scaled = esc.ctx != null;
+    const cols = @divTrunc(n_full + 63, 64);
+    const grid_x = if (p.gx > 0) p.gx else cols;
+    const grid_y = if (p.gx > 0) @divTrunc(tiles.max_tiles + p.gx - 1, p.gx) * cols else tiles.max_tiles;
+    const params = try g.fromSlice(i32, &.{ n_full, k }, &.{2});
+    const o = try launchGrid(g, &moe_nax_up_kernel, &.{
+        x,
+        bank.w,
+        bank.s,
+        gather_qmm_nax.biasArg(bank.b),
+        tiles.tiles,
+        tiles.count,
+        params,
+        rmap,
+        gather_qmm_nax.wtArg(esc),
+        caps,
+    }, 1, .{.{ .shape = &.{ m, 1, half_n }, .dtype = .bfloat16 }}, .{ grid_x * 32, grid_y * 2, @divTrunc(p.bm, 32) }, .{ 32, 2, @divTrunc(p.bm, 32) }, &.{
+        .{ "T", .{ .dtype = .bfloat16 } },
+        .{ "GS", .{ .int = @intCast(bank.qp.group_size) } },
+        .{ "BITS", .{ .int = @intCast(bank.qp.bits) } },
+        .{ "MX", .{ .int = @intFromBool(mx) } },
+        .{ "SCHED", .{ .int = if (p.sched == .db) 1 else 0 } },
+        .{ "ALIGN_N", .{ .int = @intFromBool(@rem(n_full, 64) == 0) } },
+        .{ "ALIGN_K", .{ .int = @intFromBool(@rem(k, p.bk) == 0) } },
+        .{ "BM", .{ .int = p.bm } },
+        .{ "BK", .{ .int = p.bk } },
+        .{ "GX", .{ .int = p.gx } },
+        .{ "PAD", .{ .int = p.pad } },
+        .{ "SCALED", .{ .int = @intFromBool(scaled) } },
+    });
+    return o[0];
+}
+
+fn naxPrefillBankOk(bank: anytype) bool {
+    if (bank.s.ctx == null) return false;
+    return switch (bank.qp.mode) {
+        .nvfp4 => bank.qp.bits == 4 and bank.qp.group_size == 16 and ops.dtype(bank.s) == .uint8,
+        .mxfp4 => bank.qp.bits == 4 and bank.qp.group_size == 32 and ops.dtype(bank.s) == .uint8,
+        .affine => (bank.qp.bits == 2 or bank.qp.bits == 3 or bank.qp.bits == 4 or bank.qp.bits == 8) and
+            (bank.qp.group_size == 32 or bank.qp.group_size == 64 or bank.qp.group_size == 128) and
+            ops.dtype(bank.s) == .bfloat16 and bank.b.ctx != null and ops.dtype(bank.b) == .bfloat16,
+        else => false,
+    };
+}
+
+/// NAX prefill MoE: single sort+invert, direct `rmap` + fused soft-capped SwiGLU `gate_up`, shared `Tiles` into `down`.
+fn moeNaxPrefill(g: *Graph, L: *const Layer, cfg: *const Config, x: Array, idx: Array, caps: Array) !?struct { dn: Array, sel: Array, inverse: Array } {
+    if (!mlx.streamIsGpu(g.s) or !enabled() or !@import("../../mlx/device.zig").naxAvailable()) return null;
+    if (ops.dtype(x) != .bfloat16) return null;
+    if (!naxPrefillBankOk(&L.gate_up)) return null;
+    if (L.gate_up_scale.ctx != null and cfg.num_experts < 8) return null;
+    const s = ops.shape(x)[1];
+    const hidden: c_int = @intCast(cfg.hidden_size);
+    const inter: c_int = @intCast(cfg.moe_intermediate_size);
+    const top_k: c_int = @intCast(cfg.top_k);
+    const n = s * top_k;
+    if (n < 16 or @rem(2 * inter, 64) != 0 or @rem(hidden, 32) != 0 or cfg.num_experts > 2048) return null;
+
+    const flat = try g.reshape(idx, &.{n});
+    const si = try sortInv(g, flat, top_k);
+    const sel = si[0];
+    const rmap = si[1];
+    const inverse = si[2];
+
+    const x_rows = try g.reshape(x, &.{ s, 1, hidden });
+    const gu_mx = L.gate_up.qp.mode.isFp4();
+    if (!gather_qmm_nax.promptSupported(x_rows, L.gate_up.w, L.gate_up.s, L.gate_up.b, sel, L.gate_up.qp.bits, L.gate_up.qp.group_size, gu_mx, rmap)) return null;
+    const p_up = gather_qmm_nax.plan(n, @intCast(cfg.num_experts), hidden, 2 * inter, false);
+    const raw_tiles = try gather_qmm_nax.scanTiles(sel, n, @intCast(cfg.num_experts), p_up.bm, g.s);
+    errdefer _ = mlx.mlx_array_free(raw_tiles.count);
+    const tiles: gather_qmm_nax.Tiles = .{
+        .tiles = try g.adopt(raw_tiles.tiles),
+        .count = try g.adopt(raw_tiles.count),
+        .max_tiles = raw_tiles.max_tiles,
+    };
+    const act = try moeNaxUp(g, x_rows, rmap, &L.gate_up, L.gate_up_scale, sel, caps, tiles, p_up);
+    const dn_mx = L.down.qp.mode.isFp4();
+    const dn = if (try gather_qmm_nax.sortedGatherPromptWithTiles(act, L.down.w, L.down.s, L.down.b, sel, tiles, p_up.bm, L.down.qp.bits, L.down.qp.group_size, dn_mx, true, g.s)) |got|
+        try g.adopt(got)
+    else
+        try layers.gather(g, act, &L.down, sel, true);
+    return .{ .dn = dn, .sel = sel, .inverse = inverse };
+}
 
 /// Whether `moeWide` serves a prompt's sorted experts on this GPU: non-NAX Apple9+ (native `simdgroup_matrix<bfloat>`),
 /// packed banks over multiples of 32, and rows at or past `moe_wide_min_rows`.
@@ -1983,6 +2194,10 @@ fn expertsWithConsts(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*c
         return .{ .h = ft[0], .state = ft[2] };
     }
 
+    if (s > packed_rows and open == null) if (try moeNaxPrefill(g, L, cfg, m.x, picks[0], caps)) |nax| {
+        return pickSumState(g, consts, nax.dn, nax.sel, nax.inverse, dn_scale, weights, m.residual, st, L.mlp_conv, kp, vp, m.op, top_k, L.down_scale.ctx != null);
+    };
+
     if (moeWideRuns(g, dt, s, cfg, L)) {
         const flat = try g.reshape(picks[0], &.{n});
         const order = try g.argsort(flat, 0);
@@ -2029,14 +2244,15 @@ fn expertsWithConsts(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*c
         });
         return .{ .h = o[0], .state = o[2] };
     }
-    const o = blk: {
-        const dn = try layers.gather(g, act[0], &L.down, sel, sorted);
-        if (!floating(ops.dtype(dn))) return error.Inkling2StepDtype;
-        // Unsorted pairs sit in (row, pick) order already.
-        const inverse = pairs.inverse orelse try g.arange(0, @floatFromInt(n), 1, .uint32);
-        const tree_parent: ?Array = if (open) |v| (if (v.tree) |tr| tr.parent else null) else null;
-        break :blk try pickSumWith(g, dn, sel, inverse, dn_scale, weights, m.residual, st, L.mlp_conv, conv_scale, top_k, L.down_scale.ctx != null, tree_parent);
-    };
+    const dn = try layers.gather(g, act[0], &L.down, sel, sorted);
+    if (!floating(ops.dtype(dn))) return error.Inkling2StepDtype;
+    // Unsorted pairs sit in (row, pick) order already.
+    const inverse = pairs.inverse orelse try g.arange(0, @floatFromInt(n), 1, .uint32);
+    if (open == null and s > packed_rows and @import("../../mlx/device.zig").naxAvailable()) {
+        return pickSumState(g, consts, dn, sel, inverse, dn_scale, weights, m.residual, st, L.mlp_conv, kp, vp, m.op, top_k, L.down_scale.ctx != null);
+    }
+    const tree_parent: ?Array = if (open) |v| (if (v.tree) |tr| tr.parent else null) else null;
+    const o = try pickSumWith(g, dn, sel, inverse, dn_scale, weights, m.residual, st, L.mlp_conv, conv_scale, top_k, L.down_scale.ctx != null, tree_parent);
     if (open) |v| {
         const nslot = ops.shape(st)[0];
         const rows = try g.astype(try g.concat(&.{ kp, vp, m.op, o[1] }, 2), .float32);

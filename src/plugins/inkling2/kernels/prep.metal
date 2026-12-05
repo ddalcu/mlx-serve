@@ -27,7 +27,7 @@ threadgroup float buf[HD];
 threadgroup float n2_sh;
 if (i < QD) {
     const uint at = row * QD + i;
-    const float mine = float(QP[at]) * float(QS[i]);
+    const float mine = float(QP[size_t(row) * QP_strides[1] + i]) * float(QS[i]);
     buf[t] = mine * mine;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (t == 0) {
@@ -41,7 +41,7 @@ if (i < QD) {
     T q = T(mine * f);
     if (tau != 1.0f) q = T(float(q) * tau);
     Q[at] = q;
-    GATE[at] = 1.0f / (1.0f + exp(-float(GP[at])));
+    GATE[at] = 1.0f / (1.0f + exp(-float(GP[size_t(row) * GP_strides[1] + i])));
     return;
 }
 uint r = i - QD;
@@ -50,7 +50,7 @@ if (r < 2 * C) {
     const uint c = is_v ? r - C : r;
     const uint h = c / HD;
     const uint off = is_v ? C : 0u;
-    const float x = float(is_v ? VP[row * C + c] : KP[row * C + c]);
+    const float x = float(is_v ? VP[size_t(row) * VP_strides[1] + c] : KP[size_t(row) * KP_strides[1] + c]);
     const uint slot = row / RPS;
     float y = 0.0f;
     for (uint j = 0; j < KT; j++) {
@@ -64,7 +64,7 @@ if (r < 2 * C) {
         }
         float wv = x;
         if (p < 0) wv = ST[(slot * (KT - 1) + uint(int(KT - 1) + p)) * SW + off + c];
-        else if (j + 1 < KT) wv = float(is_v ? VP[(slot * RPS + uint(p)) * C + c] : KP[(slot * RPS + uint(p)) * C + c]);
+        else if (j + 1 < KT) wv = float(is_v ? VP[size_t(slot * RPS + uint(p)) * VP_strides[1] + c] : KP[size_t(slot * RPS + uint(p)) * KP_strides[1] + c]);
         float wt;
         if (DYN) {
             const uint lag = KT - 1 - j;
@@ -104,19 +104,20 @@ if (!WIDE) {
     }
 }
 const uint rp = row * H * DREL + h * DREL;
+const size_t rp_in = size_t(row) * RP_strides[1] + h * DREL;
 float n2 = 0.0f;
 for (uint j = 0; j < DREL; j++) {
-    const float v = float(RP[rp + j]) * float(RS[h * DREL + j]);
+    const float v = float(RP[rp_in + j]) * float(RS[h * DREL + j]);
     n2 += v * v;
 }
 const float f = min(rel_thr / (sqrt(n2) + 1e-6f), 1.0f);
 if (WIDE) {
     const uint j = r % DREL;
-    REL[rp + j] = T(float(RP[rp + j]) * float(RS[h * DREL + j]) * f);
+    REL[rp + j] = T(float(RP[rp_in + j]) * float(RS[h * DREL + j]) * f);
     return;
 }
 const uint col = r % KV;
 const uint d = col + R - KV;
 float acc = 0.0f;
-for (uint j = 0; j < DREL; j++) acc += float(T(float(RP[rp + j]) * float(RS[h * DREL + j]) * f)) * RJ[j * R + d];
+for (uint j = 0; j < DREL; j++) acc += float(T(float(RP[rp_in + j]) * float(RS[h * DREL + j]) * f)) * RJ[j * R + d];
 BIAS[r] = T(acc * tau);

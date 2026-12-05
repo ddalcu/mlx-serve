@@ -183,14 +183,14 @@ const Pair = struct { w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, si
 /// An MXFP4 bank has no biases; the kernel signature still binds the slot. 16
 /// elements: MLX binds an array under 8 in `constant`, not `device`.
 var no_bias: mlx.mlx_array = .{ .ctx = null };
-fn biasArg(bi: mlx.mlx_array) mlx.mlx_array {
+pub fn biasArg(bi: mlx.mlx_array) mlx.mlx_array {
     if (bi.ctx != null) return bi;
     if (no_bias.ctx == null) no_bias = mlx.mlx_array_new_data(&@as([16]u16, @splat(0)), &[_]c_int{16}, 1, .bfloat16);
     return no_bias;
 }
 
 var no_wt: mlx.mlx_array = .{ .ctx = null };
-fn wtArg(wt: mlx.mlx_array) mlx.mlx_array {
+pub fn wtArg(wt: mlx.mlx_array) mlx.mlx_array {
     if (wt.ctx != null) return wt;
     if (no_wt.ctx == null) no_wt = mlx.mlx_array_new_data(&@as([16]f32, @splat(0)), &[_]c_int{16}, 1, .float32);
     return no_wt;
@@ -237,14 +237,22 @@ fn outputAt(vec: mlx.mlx_vector_array, index: usize) !mlx.mlx_array {
 }
 
 fn launch(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, bits: u32, group: u32, mx: bool, p: Plan, s: mlx.mlx_stream) !mlx.mlx_array {
+    return launchWithTiles(x, w, sc, bi, idx, null, bits, group, mx, p, s);
+}
+
+fn launchWithTiles(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, pre_tiles: ?Tiles, bits: u32, group: u32, mx: bool, p: Plan, s: mlx.mlx_stream) !mlx.mlx_array {
     const xs = mlx.getShape(x);
     const ws = mlx.getShape(w);
     const m = xs[0];
     const e = ws[0];
     const n = ws[1];
     const k = xs[2];
-    const t = try scanTiles(idx, m, e, p.bm, s);
-    defer t.deinit();
+    var own_tiles: ?Tiles = null;
+    defer if (own_tiles) |t| t.deinit();
+    const t = pre_tiles orelse blk: {
+        own_tiles = try scanTiles(idx, m, e, p.bm, s);
+        break :blk own_tiles.?;
+    };
     const params = mlx.mlx_array_new_data(&[_]c_int{ n, k }, &[_]c_int{2}, 1, .int32);
     defer _ = mlx.mlx_array_free(params);
     const inputs = [_]mlx.mlx_array{ x, w, sc, biasArg(bi), t.tiles, t.count, params };
@@ -376,16 +384,26 @@ fn armed(key: CanaryKey, s: mlx.mlx_stream) bool {
 
 /// Sorted rhs indices must be one contiguous run per expert.
 pub fn sortedGather(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, bits: u32, group: u32, mx: bool, nax_available: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
-    return sortedGatherAt(x, w, sc, bi, idx, bits, group, mx, nax_available, false, s);
+    return sortedGatherAt(x, w, sc, bi, idx, null, 0, bits, group, mx, nax_available, false, s);
 }
 
 /// `sortedGather` for a prompt's rows, which keep no stock kernel's bits: it also takes calls of under four rows an
 /// expert, which MLX would run as one gather_qmv a row (each row reading its experts' weights again).
 pub fn sortedGatherPrompt(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, bits: u32, group: u32, mx: bool, nax_available: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
-    return sortedGatherAt(x, w, sc, bi, idx, bits, group, mx, nax_available, true, s);
+    return sortedGatherAt(x, w, sc, bi, idx, null, 0, bits, group, mx, nax_available, true, s);
 }
 
-fn sortedGatherAt(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, bits: u32, group: u32, mx: bool, nax_available: bool, prompt: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
+/// `sortedGatherPrompt` reusing pre-scanned expert tiles when `pre_tiles` matches the chosen `plan.bm`.
+pub fn sortedGatherPromptWithTiles(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, pre_tiles: ?Tiles, pre_bm: c_int, bits: u32, group: u32, mx: bool, nax_available: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
+    return sortedGatherAt(x, w, sc, bi, idx, pre_tiles, pre_bm, bits, group, mx, nax_available, true, s);
+}
+
+/// Checks whether a bank matches the NAX sorted-gather prompt kernel's dtypes and geometry.
+pub fn promptSupported(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, bits: u32, group: u32, mx: bool, row_map: ?mlx.mlx_array) bool {
+    return supported(x, w, sc, bi, idx, bits, group, mx, row_map, true);
+}
+
+fn sortedGatherAt(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, pre_tiles: ?Tiles, pre_bm: c_int, bits: u32, group: u32, mx: bool, nax_available: bool, prompt: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
     if (!nax_available or !mlx.streamIsGpu(s)) return null;
     if (!supported(x, w, sc, bi, idx, bits, group, mx, null, prompt)) return null;
     const xs = mlx.getShape(x);
@@ -393,7 +411,8 @@ fn sortedGatherAt(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx
     const p = plan(xs[0], ws[0], xs[2], ws[1], false);
     const key: CanaryKey = .{ .plan = p, .bits = bits, .group = group, .align_n = @rem(ws[1], 64) == 0, .align_k = @rem(xs[2], p.bk) == 0, .mx = mx };
     if (!armed(key, s)) return null;
-    const out = try launch(x, w, sc, bi, idx, bits, group, mx, p, s);
+    const use_tiles = if (pre_tiles != null and pre_bm == p.bm) pre_tiles else null;
+    const out = try launchWithTiles(x, w, sc, bi, idx, use_tiles, bits, group, mx, p, s);
     if (!engaged_logged) {
         engaged_logged = true;
         log.info("[gather-nax] engaged: {s} bm={d} bk={d} M={d} E={d} N={d} K={d}\n", .{ @tagName(p.sched), p.bm, p.bk, xs[0], ws[0], ws[1], xs[2] });
