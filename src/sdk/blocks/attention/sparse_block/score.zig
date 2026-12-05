@@ -118,7 +118,7 @@ pub fn qsaScoreRowsPerTg(layout: QsaScoreLayout, nsg: c_int) c_int {
 }
 
 pub fn qsaScoreNsh(nslab: u32, ngrp: u32, layout: QsaScoreLayout) u32 {
-    const slabs_per: u32 = if (layout == .h4) 32 else 1;
+    const slabs_per: u32 = if (layout == .h4) 16 else 1;
     var nsh: u32 = @max(@as(u32, 1), nslab / slabs_per);
     const min_nsh: u32 = @max(@as(u32, 1), (256 + ngrp - 1) / ngrp);
     if (nsh < min_nsh) nsh = min_nsh;
@@ -213,7 +213,7 @@ fn qsaScoreFusedDispatch(s: mlx.mlx_stream, q: mlx.mlx_array, pooled: mlx.mlx_ar
     const nsg = qsaScoreNsg(layout);
     const r_tg = qsaScoreRowsPerTg(layout, nsg);
     const ngrp: c_int = @divTrunc(rows + r_tg - 1, r_tg);
-    const nslab: u32 = @intCast(@divTrunc(nb + 31, 32));
+    const nslab: u32 = @intCast(@divTrunc(nb + 63, 64));
     const nsh: c_int = @intCast(qsaScoreNsh(nslab, @intCast(ngrp), layout));
     const kernel = try getQsaScoreKernel();
     const key = QsaScoreCfgKey{
