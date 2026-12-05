@@ -52,12 +52,15 @@ const qwen4BatchedPleForward = @import("ple.zig").qwen4BatchedPleForward;
 const Qwen4AttnProf = @import("prof.zig").Qwen4AttnProf;
 const Qwen4FwdProf = @import("prof.zig").Qwen4FwdProf;
 const ssmFreeQsaState = @import("qsa/history.zig").ssmFreeQsaState;
+const loop_mod = @import("loop.zig");
+const loop_ops = @import("loop_ops.zig");
 
 /// qwen4_exp's batched decode builds each step's graph while the GPU idles, so its ladder ships ON at this stride.
 /// Serial decode and other arches keep `decode_async_ladder`.
 pub const QWEN4_DECODE_ASYNC_LADDER_DEFAULT: u32 = 4;
 
 pub fn qwen4VerifyRowsEligible(self: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *ForwardCtx) bool {
+    if (self.loop) |*lp| if (lp.isActive()) return false;
     // A tensor shard's MoE is half of each expert until `moeTensorParallel` adds the
     // peer's half; the grouped arm calls `moeVerifyRows` directly and would skip it.
     if (self.dist_tp != null) return false;
@@ -336,6 +339,22 @@ pub fn forwardQwen4VerifyRows(
 /// mixer and the n-gram PLE over its own row and state. `out_logits[i]` is row i's last-token `[1, 1, V]`; a ctx's
 /// `capture_hidden` / `capture_hidden_all` are filled as the solo forward fills them.
 pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *ForwardCtx, out_logits: []mlx.mlx_array) !void {
+    if (self.loop) |*lp| if (lp.isActive()) {
+        var done: usize = 0;
+        errdefer for (out_logits[0..done]) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        for (token_rows, ctxs, 0..) |tokens, ctx, i| {
+            const full = try self.forwardQwen4With(ctx, tokens);
+            defer _ = mlx.mlx_array_free(full);
+            const sh = mlx.getShape(full);
+            var last = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&last, full, &.{ 0, sh[1] - 1, 0 }, 3, &.{ 1, sh[1], sh[2] }, 3, &.{ 1, 1, 1 }, 3, self.s));
+            out_logits[i] = last;
+            done += 1;
+        }
+        return;
+    };
     const cfg = &self.config;
     const ml = self.moe_layers;
     const n = token_rows.len;
@@ -514,6 +533,167 @@ pub fn forwardQwen4Stream(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array)
     return self.forwardQwen4With(ctx, .{ .ctx = null });
 }
 
+const LoopVisit = struct {
+    layer_idx: usize,
+    pass: usize,
+    is_core_entry: bool,
+    is_core_exit: bool,
+    in_core: bool,
+    mixer_idx: ?usize,
+};
+
+fn loopVisitInfo(lp_opt: ?*const loop_ops.LoopRuntime, n_layers: usize, visit: usize) LoopVisit {
+    const lp = lp_opt orelse return .{
+        .layer_idx = visit,
+        .pass = 0,
+        .is_core_entry = false,
+        .is_core_exit = false,
+        .in_core = false,
+        .mixer_idx = null,
+    };
+    const info = loop_mod.visitInfo(lp.meta, @intCast(n_layers), lp.effective_depth, @intCast(visit));
+    const cs: usize = lp.meta.core_start;
+    const ce: usize = lp.meta.core_end;
+    const in_core = visit >= cs and visit < cs + @as(usize, lp.effective_depth) * @as(usize, lp.meta.coreLen());
+    return .{
+        .layer_idx = info.layer,
+        .pass = info.pass,
+        .is_core_entry = in_core and info.layer == cs,
+        .is_core_exit = in_core and info.layer == ce - 1,
+        .in_core = in_core,
+        .mixer_idx = if (in_core) lp.meta.mixerIndexOf(info.layer) else null,
+    };
+}
+
+const LoopState = struct {
+    anchor: mlx.mlx_array = .{ .ctx = null },
+    prev_core_exit: mlx.mlx_array = .{ .ctx = null },
+    cd_ref: mlx.mlx_array = .{ .ctx = null },
+    taps: [loop_mod.max_mixer_layers]mlx.mlx_array = @splat(.{ .ctx = null }),
+    next_taps: [loop_mod.max_mixer_layers]mlx.mlx_array = @splat(.{ .ctx = null }),
+
+    fn deinit(self: *LoopState) void {
+        inline for (.{ &self.anchor, &self.prev_core_exit, &self.cd_ref }) |p| {
+            if (p.ctx != null) _ = mlx.mlx_array_free(p.*);
+            p.* = .{ .ctx = null };
+        }
+        for (&self.taps) |*p| {
+            if (p.ctx != null) _ = mlx.mlx_array_free(p.*);
+            p.* = .{ .ctx = null };
+        }
+        for (&self.next_taps) |*p| {
+            if (p.ctx != null) _ = mlx.mlx_array_free(p.*);
+            p.* = .{ .ctx = null };
+        }
+    }
+
+    fn setRef(dst: *mlx.mlx_array, src: mlx.mlx_array) !void {
+        var next = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(next);
+        try mlx.check(mlx.mlx_array_set(&next, src));
+        if (dst.ctx != null) _ = mlx.mlx_array_free(dst.*);
+        dst.* = next;
+    }
+
+    fn rotateTaps(self: *LoopState, count: usize) void {
+        for (0..count) |i| {
+            if (self.taps[i].ctx != null) _ = mlx.mlx_array_free(self.taps[i]);
+            self.taps[i] = self.next_taps[i];
+            self.next_taps[i] = .{ .ctx = null };
+        }
+    }
+
+    fn clearCoreScratch(self: *LoopState, count: usize) void {
+        inline for (.{ &self.anchor, &self.prev_core_exit }) |p| {
+            if (p.ctx != null) _ = mlx.mlx_array_free(p.*);
+            p.* = .{ .ctx = null };
+        }
+        for (0..count) |i| {
+            if (self.taps[i].ctx != null) _ = mlx.mlx_array_free(self.taps[i]);
+            self.taps[i] = .{ .ctx = null };
+            if (self.next_taps[i].ctx != null) _ = mlx.mlx_array_free(self.next_taps[i]);
+            self.next_taps[i] = .{ .ctx = null };
+        }
+    }
+};
+
+fn loopBeforeVisit(
+    self: *Trunk,
+    lp: *const loop_ops.LoopRuntime,
+    vi: LoopVisit,
+    st: *LoopState,
+    h: *mlx.mlx_array,
+    pending: *?HcPending,
+    batch: c_int,
+    seq_len: c_int,
+) !void {
+    if (!vi.in_core) return;
+    if (vi.is_core_entry) {
+        try self.hcFlush(h, batch, seq_len, pending);
+        if (vi.pass == 0) {
+            try LoopState.setRef(&st.anchor, h.*);
+        } else {
+            const entered = try lp.applyWorkspaceEntry(self.s, st.anchor, st.prev_core_exit, vi.pass);
+            _ = mlx.mlx_array_free(h.*);
+            h.* = entered;
+        }
+    }
+    if (vi.pass >= 1) if (vi.mixer_idx) |midx| {
+        try self.hcFlush(h, batch, seq_len, pending);
+        const m_src = switch (lp.meta.mixer_source) {
+            .core_exit => st.prev_core_exit,
+            .layer_tap => st.taps[midx],
+        };
+        const mixed = try lp.applyCrossPassMixer(self.s, h.*, m_src, vi.layer_idx, vi.pass);
+        _ = mlx.mlx_array_free(h.*);
+        h.* = mixed;
+    };
+}
+
+fn loopAfterVisit(
+    self: *Trunk,
+    lp: *const loop_ops.LoopRuntime,
+    vi: LoopVisit,
+    st: *LoopState,
+    h: *mlx.mlx_array,
+    pending: *?HcPending,
+    batch: c_int,
+    seq_len: c_int,
+) !void {
+    if (!vi.in_core) return;
+    const depth: usize = lp.effective_depth;
+    if (lp.meta.mixer_source == .layer_tap and vi.pass + 1 < depth) {
+        if (vi.mixer_idx) |midx| {
+            try self.hcFlush(h, batch, seq_len, pending);
+            try LoopState.setRef(&st.next_taps[midx], h.*);
+        }
+    }
+    if (!vi.is_core_exit) return;
+    try self.hcFlush(h, batch, seq_len, pending);
+    if (lp.cd_omega > 0.0) {
+        const ref_pass: usize = switch (lp.cd_ref) {
+            .first => 0,
+            .prev => depth - 2,
+        };
+        if (vi.pass == ref_pass) {
+            try LoopState.setRef(&st.cd_ref, h.*);
+        }
+    }
+    if (vi.pass + 1 < depth) {
+        try LoopState.setRef(&st.prev_core_exit, h.*);
+        if (lp.meta.mixer_source == .layer_tap) st.rotateTaps(lp.meta.mixer_layers_len);
+    } else {
+        st.clearCoreScratch(lp.meta.mixer_layers_len);
+        if (lp.cd_omega > 0.0 and st.cd_ref.ctx != null) {
+            const cd_out = try lp.applyLoopCd(self.s, h.*, st.cd_ref);
+            _ = mlx.mlx_array_free(h.*);
+            h.* = cd_out;
+            _ = mlx.mlx_array_free(st.cd_ref);
+            st.cd_ref = .{ .ctx = null };
+        }
+    }
+}
+
 pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array) !mlx.mlx_array {
     const stream_in = ctx.stream_in;
     self.fwd_gen +%= 1; // per-forward QSA scratch key
@@ -576,21 +756,34 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
 
     const ladder = if (ctx.batch_slots != null) self.decode_async_ladder_qwen4 else self.decode_async_ladder;
     var ladder_blocked = false;
-    for (0..layerCap(cfg.num_hidden_layers)) |layer_idx| {
-        const li: u32 = @intCast(layer_idx);
-        const lw = &ml[layer_idx];
-        const entry = &entries[layer_idx];
+    const lp_opt: ?*const loop_ops.LoopRuntime = if (self.loop) |*lp| (if (lp.isActive()) lp else null) else null;
+    var loop_st: LoopState = .{};
+    defer if (lp_opt != null) loop_st.deinit();
+    const n_layers = layerCap(cfg.num_hidden_layers);
+    if (lp_opt) |lp| if (n_layers < lp.meta.core_end) return error.LoopBoundsInvalid;
+    const total_visits: usize = if (lp_opt) |lp| try loop_mod.totalVisits(lp.meta, @intCast(n_layers), lp.effective_depth) else n_layers;
+    if (entries.len < total_visits) return error.MissingSsmEntries;
 
-        if (lw.ple) |*pw| {
+    for (0..total_visits) |visit_idx| {
+        const vi = loopVisitInfo(lp_opt, n_layers, visit_idx);
+        const layer_idx = vi.layer_idx;
+        const li: u32 = @intCast(layer_idx);
+        const cache_li: u32 = @intCast(visit_idx);
+        const lw = &ml[layer_idx];
+        const entry = &entries[visit_idx];
+
+        if (lp_opt) |lp| try loopBeforeVisit(self, lp, vi, &loop_st, &h, &pending, batch, seq_len);
+
+        if (vi.pass == 0) if (lw.ple) |*pw| {
             try self.hcFlush(&h, batch, seq_len, &pending);
-            const add = try self.pleForward(ctx, h, token_ids, pw, entry, layer_idx, batch, seq_len);
+            const add = try self.pleForward(ctx, h, token_ids, pw, entry, visit_idx, batch, seq_len);
             defer _ = mlx.mlx_array_free(add);
             var h_ple = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_add(&h_ple, h, add, self.s));
             _ = mlx.mlx_array_free(h);
             h = h_ple;
             try prof.lap(h, .ple);
-        }
+        };
 
         const si = qwen4Standin();
         var pre: HcRead = if (si.hc) try self.hcReadStandin(h, batch, seq_len) else try self.hcReadPending(&h, &lw.hc_attn.?, batch, seq_len, &pending);
@@ -602,13 +795,13 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         };
         try prof.lap(pre.mixed, .hc_read);
         const attn_out = switch (lw.attn) {
-            .linear => |la| if (si.gdn) try standinRef(pre.mixed) else try self.gatedDeltaNet(pre.mixed, &la, entry, layer_idx, batch, seq_len, is_prefill),
-            .full => |fa| if (si.attn) try standinRef(pre.mixed) else try self.qwen4AttnWith(ctx, pre.mixed, &fa, entry, li, @intCast(offset), 0, batch, seq_len, is_prefill),
+            .linear => |la| if (si.gdn) try standinRef(pre.mixed) else try self.gatedDeltaNet(pre.mixed, &la, entry, visit_idx, batch, seq_len, is_prefill),
+            .full => |fa| if (si.attn) try standinRef(pre.mixed) else try self.qwen4AttnWith(ctx, pre.mixed, &fa, entry, cache_li, @intCast(offset), 0, batch, seq_len, is_prefill),
         };
         defer _ = mlx.mlx_array_free(attn_out);
         try prof.lap(attn_out, if (lw.attn == .linear) .gdn else .attn);
-        if (layer_idx == 3) if (Trunk.qwen4_trace) |tr| Qwen4Trace.set(&tr.attn3_out, attn_out);
-        if (layer_idx == 0) if (Trunk.qwen4_trace) |tr| {
+        if (vi.pass == 0 and layer_idx == 3) if (Trunk.qwen4_trace) |tr| Qwen4Trace.set(&tr.attn3_out, attn_out);
+        if (vi.pass == 0 and layer_idx == 0) if (Trunk.qwen4_trace) |tr| {
             Qwen4Trace.set(&tr.mixed_attn, pre.mixed);
             Qwen4Trace.set(&tr.inj_attn, pre.inj);
             Qwen4Trace.set(&tr.attn_out, attn_out);
@@ -626,16 +819,24 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         };
         defer _ = mlx.mlx_array_free(mlp_out);
         try prof.lap(mlp_out, .mlp);
-        if (layer_idx == 0) if (Trunk.qwen4_trace) |tr| {
+        if (vi.pass == 0 and layer_idx == 0) if (Trunk.qwen4_trace) |tr| {
             Qwen4Trace.set(&tr.mixed_mlp, pre2.mixed);
             Qwen4Trace.set(&tr.inj_mlp, pre2.inj);
             Qwen4Trace.set(&tr.mlp_out, mlp_out);
         };
-        if (si.hc) h = try self.hcWrite(h, mlp_out, pre2.inj, batch, seq_len) else try self.hcWriteOrDefer(&h, mlp_out, pre2.inj, batch, seq_len, if (layer_idx + 1 < layerCap(cfg.num_hidden_layers)) ml[layer_idx + 1].hc_attn.?.inject_flat else .{ .ctx = null }, &pending);
+        const next_vi: ?LoopVisit = if (visit_idx + 1 < total_visits) loopVisitInfo(lp_opt, n_layers, visit_idx + 1) else null;
+        const need_flush_after = lp_opt != null and ((vi.in_core and (vi.is_core_exit or (lp_opt.?.meta.mixer_source == .layer_tap and vi.mixer_idx != null and vi.pass + 1 < lp_opt.?.effective_depth))) or
+            (next_vi != null and next_vi.?.in_core and (next_vi.?.is_core_entry or (next_vi.?.pass >= 1 and next_vi.?.mixer_idx != null))));
+        const next_inject = if (next_vi != null and !need_flush_after)
+            (if (ml[next_vi.?.layer_idx].hc_attn) |ha| ha.inject_flat else mlx.mlx_array{ .ctx = null })
+        else
+            mlx.mlx_array{ .ctx = null };
+        if (si.hc) h = try self.hcWrite(h, mlp_out, pre2.inj, batch, seq_len) else try self.hcWriteOrDefer(&h, mlp_out, pre2.inj, batch, seq_len, next_inject, &pending);
         if (prof.timing) try self.hcFlush(&h, batch, seq_len, &pending);
         try prof.lap(h, .hc_write);
+        if (lp_opt) |lp| try loopAfterVisit(self, lp, vi, &loop_st, &h, &pending, batch, seq_len);
         prof.endLayer(if (lw.ple != null) .ple else if (lw.attn == .linear) .gdn else .attn);
-        if (ladder != 0 and seq_len == 1 and (layer_idx + 1) % ladder == 0 and !ladder_blocked) {
+        if (ladder != 0 and seq_len == 1 and (visit_idx + 1) % ladder == 0 and !ladder_blocked) {
             // A host-filled PLE leaf reads as zeros until `flushDeferredPle`, so fill it before the first early
             // eval; while its ids are still a lazy sample, skip the ladder for this forward rather than sync.
             if (ctx.ple_pending) |pp| if (!pp.gpu) {
@@ -643,10 +844,10 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
                 if (mlx._mlx_array_is_available(&ids_avail, pp.token_ids) == 0 and ids_avail) try self.flushDeferredPle(ctx) else ladder_blocked = true;
             };
             // `mlp_out` rides along: the HC write that folds it into `h` is deferred to the next read.
-            if (!ladder_blocked) ladderStepMulti(&.{ h, mlp_out }, ladder, layer_idx, seq_len);
+            if (!ladder_blocked) ladderStepMulti(&.{ h, mlp_out }, ladder, visit_idx, seq_len);
         }
 
-        if (!self.config.dflash_bound) if (ctx.capture_layers) |cl| {
+        if (!self.config.dflash_bound and vi.pass == 0) if (ctx.capture_layers) |cl| {
             for (cl.ids, cl.out) |cid, *slot| {
                 if (cid == li) {
                     try self.hcFlush(&h, batch, seq_len, &pending);
@@ -654,10 +855,10 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
                 }
             }
         };
-        if (is_prefill and prefillEvalCadenceApplies(seq_len) and ((layer_idx + 1) % eval_cadence == 0 or layer_idx + 1 == layerCap(cfg.num_hidden_layers))) {
+        if (is_prefill and prefillEvalCadenceApplies(seq_len) and ((visit_idx + 1) % eval_cadence == 0 or visit_idx + 1 == total_visits)) {
             try evalCadencePoint(h, ctx.ssm_entries);
         }
-        dt.layer(h, layer_idx);
+        dt.layer(h, visit_idx);
     }
 
     if (stream_in != null or self.dist_peer != null) try self.hcFlush(&h, batch, seq_len, &pending);
@@ -2439,5 +2640,374 @@ test "qwen4 decode ladder: batched N=2 decode fills the PLE leaf first, logits a
                 for (a.entries, b.entries) |*ea, *eb| try expectPleHistoryEqual(ea, eb);
             }
         }
+    }
+}
+
+fn fillLoopTestF32(dst: []f32, seed: u64, scale: f64, bias: f64) void {
+    var s = seed +% 0x9E3779B97F4A7C15;
+    for (dst) |*v| {
+        s = s *% 6364136223846793005 +% 1442695040888963407;
+        const u: i64 = @intCast((s >> 32) & 0xFFFF);
+        const centered = (@as(f64, @floatFromInt(u)) / 32768.0) - 1.0;
+        v.* = @floatCast(centered * scale + bias);
+    }
+}
+
+fn fillLoopTestBf16(dst: []u16, seed: u64, scale: f64) void {
+    var s = seed +% 0xBF58476D1CE4E5B9;
+    for (dst) |*w| {
+        s = s *% 6364136223846793005 +% 1442695040888963407;
+        const u: i64 = @intCast((s >> 32) & 0xFFFF);
+        const centered = (@as(f64, @floatFromInt(u)) / 32768.0) - 1.0;
+        const f: f32 = @floatCast(centered * scale);
+        const bits: u32 = @bitCast(f);
+        const lsb = (bits >> 16) & 1;
+        w.* = @truncate((bits +% (0x7FFF + lsb)) >> 16);
+    }
+}
+
+fn writeForwardLoopSidecar(
+    io: std.Io,
+    a: std.mem.Allocator,
+    dir: std.Io.Dir,
+    sub_dir: []const u8,
+    mixer_source: []const u8,
+    cd_omega: f32,
+    cd_ref: []const u8,
+) !void {
+    const hc: usize = 4;
+    const dim: usize = 64;
+    const rank: usize = 4;
+    const hc_d = hc * dim;
+    const f32_bytes = hc_d * 4;
+    const entry_a_elems = 2 * hc_d * rank;
+    const entry_b_elems = rank * hc_d;
+    const mix_a_elems = hc_d * rank;
+    const mix_b_elems = rank * hc_d;
+    const mixers = [_]u32{ 1, 2 };
+
+    var hdr = std.ArrayList(u8).empty;
+    defer hdr.deinit(a);
+    var raw = std.ArrayList(u8).empty;
+    defer raw.deinit(a);
+
+    const addF32 = struct {
+        fn push(al: std.mem.Allocator, h: *std.ArrayList(u8), r: *std.ArrayList(u8), first: *bool, name: []const u8, shape0: usize, shape1: usize, vals: []const f32) !void {
+            const off = r.items.len;
+            const bytes = std.mem.sliceAsBytes(vals);
+            try r.appendSlice(al, bytes);
+            if (!first.*) try h.append(al, ',');
+            first.* = false;
+            try h.print(al, "\"{s}\":{{\"dtype\":\"F32\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ name, shape0, shape1, off, off + bytes.len });
+        }
+    }.push;
+    const addBf16 = struct {
+        fn push(al: std.mem.Allocator, h: *std.ArrayList(u8), r: *std.ArrayList(u8), first: *bool, name: []const u8, shape0: usize, shape1: usize, vals: []const u16) !void {
+            const off = r.items.len;
+            const bytes = std.mem.sliceAsBytes(vals);
+            try r.appendSlice(al, bytes);
+            if (!first.*) try h.append(al, ',');
+            first.* = false;
+            try h.print(al, "\"{s}\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ name, shape0, shape1, off, off + bytes.len });
+        }
+    }.push;
+
+    const f_buf = try a.alloc(f32, hc_d);
+    defer a.free(f_buf);
+    const ea_buf = try a.alloc(u16, entry_a_elems);
+    defer a.free(ea_buf);
+    const eb_buf = try a.alloc(u16, entry_b_elems);
+    defer a.free(eb_buf);
+    const ma_buf = try a.alloc(u16, mix_a_elems);
+    defer a.free(ma_buf);
+    const mb_buf = try a.alloc(u16, mix_b_elems);
+    defer a.free(mb_buf);
+
+    try hdr.append(a, '{');
+    var first = true;
+    var tensor_count: usize = 0;
+
+    fillLoopTestF32(f_buf, 11, 0.2, 0.0);
+    try addF32(a, &hdr, &raw, &first, "workspace_entry.norm_s.weight", hc, dim, f_buf);
+    fillLoopTestF32(f_buf, 12, 0.2, 0.0);
+    try addF32(a, &hdr, &raw, &first, "workspace_entry.norm_a.weight", hc, dim, f_buf);
+    fillLoopTestBf16(ea_buf, 13, 0.25);
+    try addBf16(a, &hdr, &raw, &first, "workspace_entry.entry_a_t", 2 * hc_d, rank, ea_buf);
+    fillLoopTestBf16(eb_buf, 14, 0.25);
+    try addBf16(a, &hdr, &raw, &first, "workspace_entry.entry_b_t", rank, hc_d, eb_buf);
+    tensor_count += 4;
+
+    var key_buf: [128]u8 = undefined;
+    for ([_]u32{ 1, 2 }) |p| {
+        fillLoopTestF32(f_buf, 100 + p, 0.25, 0.15);
+        try addF32(a, &hdr, &raw, &first, try std.fmt.bufPrint(&key_buf, "pass.{d}.workspace_entry.gs_tanh", .{p}), hc, dim, f_buf);
+        fillLoopTestF32(f_buf, 110 + p, 0.2, 0.05);
+        try addF32(a, &hdr, &raw, &first, try std.fmt.bufPrint(&key_buf, "pass.{d}.workspace_entry.gm", .{p}), hc, dim, f_buf);
+        fillLoopTestF32(f_buf, 120 + p, 0.2, 0.05);
+        try addF32(a, &hdr, &raw, &first, try std.fmt.bufPrint(&key_buf, "pass.{d}.workspace_entry.gm_tanh", .{p}), hc, dim, f_buf);
+        tensor_count += 3;
+    }
+
+    for (mixers) |lid| {
+        fillLoopTestF32(f_buf, 200 + lid, 0.2, 0.0);
+        try addF32(a, &hdr, &raw, &first, try std.fmt.bufPrint(&key_buf, "mixer.{d}.norm.weight", .{lid}), hc, dim, f_buf);
+        fillLoopTestBf16(ma_buf, 210 + lid, 0.25);
+        try addBf16(a, &hdr, &raw, &first, try std.fmt.bufPrint(&key_buf, "mixer.{d}.mix_a_t", .{lid}), hc_d, rank, ma_buf);
+        fillLoopTestBf16(mb_buf, 220 + lid, 0.25);
+        try addBf16(a, &hdr, &raw, &first, try std.fmt.bufPrint(&key_buf, "mixer.{d}.mix_b_t", .{lid}), rank, hc_d, mb_buf);
+        tensor_count += 3;
+        for ([_]u32{ 1, 2 }) |p| {
+            fillLoopTestF32(f_buf, 300 + lid * 10 + p, 0.15, 1.0);
+            try addF32(a, &hdr, &raw, &first, try std.fmt.bufPrint(&key_buf, "pass.{d}.mixer.{d}.one_plus_dkappa", .{ p, lid }), hc, dim, f_buf);
+            fillLoopTestF32(f_buf, 310 + lid * 10 + p, 0.15, 1.0);
+            try addF32(a, &hdr, &raw, &first, try std.fmt.bufPrint(&key_buf, "pass.{d}.mixer.{d}.one_plus_dkappa_tanh", .{ p, lid }), hc, dim, f_buf);
+            fillLoopTestF32(f_buf, 320 + lid * 10 + p, 0.2, 0.05);
+            try addF32(a, &hdr, &raw, &first, try std.fmt.bufPrint(&key_buf, "pass.{d}.mixer.{d}.gamma", .{ p, lid }), hc, dim, f_buf);
+            fillLoopTestF32(f_buf, 330 + lid * 10 + p, 0.2, 0.05);
+            try addF32(a, &hdr, &raw, &first, try std.fmt.bufPrint(&key_buf, "pass.{d}.mixer.{d}.gamma_tanh", .{ p, lid }), hc, dim, f_buf);
+            tensor_count += 4;
+        }
+    }
+    _ = f32_bytes;
+    try hdr.append(a, '}');
+
+    const st = try a.alloc(u8, 8 + hdr.items.len + raw.items.len);
+    defer a.free(st);
+    std.mem.writeInt(u64, st[0..8], @intCast(hdr.items.len), .little);
+    @memcpy(st[8 .. 8 + hdr.items.len], hdr.items);
+    @memcpy(st[8 + hdr.items.len ..], raw.items);
+
+    var sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(st, &sha, .{});
+    const sha_hex = std.fmt.bytesToHex(sha, .lower);
+    const json = try std.fmt.allocPrint(a,
+        \\{{"format":"mlx_serve_looped_qwen4_exp_v1","sha256":"{s}","num_passes":3,"core_start":1,"core_end":3,"hc_count":4,"hidden_size":64,"mixer_layers":[1,2],"mixer_source":"{s}","s_hat_mode":"rms_match","delta_rms_match":true,"coda_lora_layers":0,"loop_cd_omega":{d},"loop_cd_ref":"{s}","loop_cd_rms_mode":"per_stream","dtype":"bfloat16","tensor_count":{d}}}
+    , .{ sha_hex, mixer_source, cd_omega, cd_ref, tensor_count });
+    defer a.free(json);
+
+    try dir.createDirPath(io, sub_dir);
+    const jpath = try std.fs.path.join(a, &.{ sub_dir, loop_mod.manifest_filename });
+    defer a.free(jpath);
+    const spath = try std.fs.path.join(a, &.{ sub_dir, loop_mod.weights_filename });
+    defer a.free(spath);
+    try dir.writeFile(io, .{ .sub_path = jpath, .data = json });
+    try dir.writeFile(io, .{ .sub_path = spath, .data = st });
+}
+
+fn forwardLoopSlice(
+    a: std.mem.Allocator,
+    xfm: *Trunk,
+    sl: *Qwen4TestSlot,
+    tokens: []const i32,
+) ![]f32 {
+    const shape = [_]c_int{ 1, @intCast(tokens.len) };
+    const arr = mlx.mlx_array_new_data(@ptrCast(tokens.ptr), &shape, 2, .int32);
+    if (arr.ctx == null) return error.MlxError;
+    defer _ = mlx.mlx_array_free(arr);
+    const logits = try xfm.forwardQwen4With(&sl.ctx, arr);
+    defer _ = mlx.mlx_array_free(logits);
+    return qwen4ReadF32(a, logits, xfm.s);
+}
+
+fn runForwardLoopSequence(
+    a: std.mem.Allocator,
+    xfm: *Trunk,
+    visits: u32,
+    prompt: []const i32,
+    chunks: []const usize,
+    decode_tokens: []const i32,
+) ![]f32 {
+    const sl = try Qwen4TestSlot.init(a, visits);
+    defer sl.deinit(a);
+    var out = std.ArrayList(f32).empty;
+    errdefer out.deinit(a);
+
+    var pos: usize = 0;
+    for (chunks) |clen| {
+        const part = try forwardLoopSlice(a, xfm, sl, prompt[pos .. pos + clen]);
+        defer a.free(part);
+        try out.appendSlice(a, part);
+        pos += clen;
+    }
+    try testing.expectEqual(prompt.len, pos);
+    for (decode_tokens) |tok| {
+        const one = [_]i32{tok};
+        const part = try forwardLoopSlice(a, xfm, sl, &one);
+        defer a.free(part);
+        try out.appendSlice(a, part);
+    }
+    return out.toOwnedSlice(a);
+}
+
+test "qwen4 forward loop: T=1 with sidecar is bit-equal to stock" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    const fixture_mod = @import("fixture.zig");
+    const qconfig = @import("config.zig");
+    const toModelConfig = @import("model_config.zig").toModelConfig;
+    const trunk_load = @import("trunk_load.zig");
+    const plugin_abi = @import("../../abi/plugin.zig");
+    const FsPackDir = @import("../../host/registry/pack_dir.zig").FsPackDir;
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const pack_files = try fixture_mod.files(arena.allocator(), 7, .bf16);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (pack_files) |f| try tmp.dir.writeFile(io, .{ .sub_path = f.name, .data = f.bytes });
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    // 1. Stock trunk without sidecar.
+    var fs = try FsPackDir.open(io, dir);
+    defer fs.close();
+    const pd = fs.packDir();
+    var p_stock: plugin_abi.Parsed = .{};
+    try testing.expect(qconfig.parse(&pd, .of(pack_files[0].bytes), .{}, null, false, &p_stock).isOk());
+    defer qconfig.freeParsed(&p_stock);
+    var cfg_stock = try toModelConfig(a, qconfig.of(&p_stock), dir);
+    defer cfg_stock.deinit(a);
+    var w_stock = try model_mod.loadModelWeights(io, a, dir, &cfg_stock, false);
+    defer w_stock.deinit();
+    model_mod.resolveWeightPrefix(&cfg_stock, &w_stock);
+    var tr_stock = try trunk_load.load(io, a, &cfg_stock, &w_stock, .{});
+    defer tr_stock.deinit();
+    try testing.expect(tr_stock.loop == null);
+
+    // 2. Sidecar present with T=1 via trunk_load.load (loop == null).
+    try writeForwardLoopSidecar(io, a, tmp.dir, "loop", "core_exit", 0.15, "first");
+    const s_t1 = try std.fmt.allocPrint(a, "{{\"model_dir\":\"{s}\",\"loop_depth\":1}}", .{dir});
+    defer a.free(s_t1);
+    var p_t1: plugin_abi.Parsed = .{};
+    try testing.expect(qconfig.parse(&pd, .of(pack_files[0].bytes), .of(s_t1), null, false, &p_t1).isOk());
+    defer qconfig.freeParsed(&p_t1);
+    var cfg_t1 = try toModelConfig(a, qconfig.of(&p_t1), dir);
+    defer cfg_t1.deinit(a);
+    var w_t1 = try model_mod.loadModelWeights(io, a, dir, &cfg_t1, false);
+    defer w_t1.deinit();
+    model_mod.resolveWeightPrefix(&cfg_t1, &w_t1);
+    const ctx_t1: plugin_abi.LoadCtx = .{ .model_dir = .of(dir), .dir = &pd, .parsed = &p_t1, .settings_json = .of("{\"loop_depth\":1}") };
+    var tr_t1 = try trunk_load.load(io, a, &cfg_t1, &w_t1, .{ .ctx = &ctx_t1 });
+    defer tr_t1.deinit();
+    try testing.expect(tr_t1.loop == null);
+
+    const prompt = [_]i32{ 3, 7, 1, 12, 30, 5, 9, 22, 4, 17, 2, 28 };
+    const dec = [_]i32{ 40, 41 };
+    const whole_chunks = [_]usize{prompt.len};
+
+    const stock_logits = try runForwardLoopSequence(a, &tr_stock, cfg_stock.num_hidden_layers, &prompt, &whole_chunks, &dec);
+    defer a.free(stock_logits);
+    const t1_logits = try runForwardLoopSequence(a, &tr_t1, cfg_t1.num_hidden_layers, &prompt, &whole_chunks, &dec);
+    defer a.free(t1_logits);
+    try expectLogitBitsEqual(stock_logits, t1_logits);
+
+    // 3. Also pin inactive LoopRuntime (loop != null, effective_depth == 1) takes exact stock path.
+    const loop_dir = try std.fs.path.join(a, &.{ dir, "loop" });
+    defer a.free(loop_dir);
+    var host = try loop_mod.loadSidecarHost(io, a, loop_dir, .{ .layers = cfg_t1.num_hidden_layers, .hc_count = cfg_t1.hc_count, .hidden_size = cfg_t1.hidden_size });
+    defer host.deinit();
+    tr_t1.loop = try loop_ops.LoopRuntime.loadFromHost(tr_t1.s, &host, 1, 0.15, .first);
+    try testing.expect(!tr_t1.loop.?.isActive());
+    const rt1_logits = try runForwardLoopSequence(a, &tr_t1, cfg_t1.num_hidden_layers, &prompt, &whole_chunks, &dec);
+    defer a.free(rt1_logits);
+    try expectLogitBitsEqual(stock_logits, rt1_logits);
+}
+
+test "qwen4 forward loop: T=3 prompt, chunked, and token-by-token agree" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const decode_attn_quant = @import("../../sdk/blocks/attention/decode_attn_quant.zig");
+    const prev_dq = decode_attn_quant.decode_attn_quant_override;
+    decode_attn_quant.decode_attn_quant_override = false;
+    defer decode_attn_quant.decode_attn_quant_override = prev_dq;
+    const a = testing.allocator;
+    const io = testing.io;
+    const fixture_mod = @import("fixture.zig");
+    const qconfig = @import("config.zig");
+    const toModelConfig = @import("model_config.zig").toModelConfig;
+    const trunk_load = @import("trunk_load.zig");
+    const plugin_abi = @import("../../abi/plugin.zig");
+    const FsPackDir = @import("../../host/registry/pack_dir.zig").FsPackDir;
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const pack_files = try fixture_mod.files(arena.allocator(), 7, .bf16);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (pack_files) |f| try tmp.dir.writeFile(io, .{ .sub_path = f.name, .data = f.bytes });
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    var fs = try FsPackDir.open(io, dir);
+    defer fs.close();
+    const pd = fs.packDir();
+
+    // Stock baseline for verifying T=3 diverges from stock.
+    var p_stock: plugin_abi.Parsed = .{};
+    try testing.expect(qconfig.parse(&pd, .of(pack_files[0].bytes), .{}, null, false, &p_stock).isOk());
+    defer qconfig.freeParsed(&p_stock);
+    var cfg_stock = try toModelConfig(a, qconfig.of(&p_stock), dir);
+    defer cfg_stock.deinit(a);
+    var w_stock = try model_mod.loadModelWeights(io, a, dir, &cfg_stock, false);
+    defer w_stock.deinit();
+    model_mod.resolveWeightPrefix(&cfg_stock, &w_stock);
+    var tr_stock = try trunk_load.load(io, a, &cfg_stock, &w_stock, .{});
+    defer tr_stock.deinit();
+
+    const prompt = [_]i32{ 3, 7, 1, 12, 30, 5, 9, 22, 4, 17, 2, 28 };
+    const dec = [_]i32{ 40, 41 };
+    const whole_chunks = [_]usize{prompt.len};
+    const split_chunks = [_]usize{ 5, 5, 2 };
+    const single_chunks: [prompt.len]usize = @splat(1);
+    const total_rows = prompt.len + dec.len;
+
+    const stock_logits = try runForwardLoopSequence(a, &tr_stock, cfg_stock.num_hidden_layers, &prompt, &whole_chunks, &dec);
+    defer a.free(stock_logits);
+
+    const arms = .{
+        .{ "core_exit", "first" },
+        .{ "layer_tap", "prev" },
+    };
+    inline for (arms) |arm| {
+        try writeForwardLoopSidecar(io, a, tmp.dir, "loop", arm[0], 0.15, arm[1]);
+        const s_auto = try std.fmt.allocPrint(a, "{{\"model_dir\":\"{s}\"}}", .{dir});
+        defer a.free(s_auto);
+        var p_loop: plugin_abi.Parsed = .{};
+        try testing.expect(qconfig.parse(&pd, .of(pack_files[0].bytes), .of(s_auto), null, false, &p_loop).isOk());
+        defer qconfig.freeParsed(&p_loop);
+        const visits = p_loop.shell.num_hidden_layers;
+        try testing.expectEqual(@as(u32, 8), visits);
+
+        var cfg_loop = try toModelConfig(a, qconfig.of(&p_loop), dir);
+        defer cfg_loop.deinit(a);
+        var w_loop = try model_mod.loadModelWeights(io, a, dir, &cfg_loop, false);
+        defer w_loop.deinit();
+        model_mod.resolveWeightPrefix(&cfg_loop, &w_loop);
+        const ctx_loop: plugin_abi.LoadCtx = .{ .model_dir = .of(dir), .dir = &pd, .parsed = &p_loop, .settings_json = .of("{}") };
+        var tr_loop = try trunk_load.load(io, a, &cfg_loop, &w_loop, .{ .ctx = &ctx_loop });
+        defer tr_loop.deinit();
+        tr_loop.qwen4_stream_f32 = true;
+        try testing.expect(tr_loop.loop != null and tr_loop.loop.?.isActive());
+
+        const whole = try runForwardLoopSequence(a, &tr_loop, visits, &prompt, &whole_chunks, &dec);
+        defer a.free(whole);
+        const chunked = try runForwardLoopSequence(a, &tr_loop, visits, &prompt, &split_chunks, &dec);
+        defer a.free(chunked);
+        const tok_by_tok = try runForwardLoopSequence(a, &tr_loop, visits, &prompt, &single_chunks, &dec);
+        defer a.free(tok_by_tok);
+
+        const vocab: usize = @intCast(cfg_loop.vocab_size);
+        try testing.expectEqual(total_rows * vocab, whole.len);
+        try testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(stock_logits), std.mem.sliceAsBytes(whole)));
+
+        const cmp_chunked = qwen4CompareRows(chunked, whole, total_rows, vocab);
+        try testing.expect(cmp_chunked.min_cos > 0.999);
+        try testing.expectEqual(total_rows, cmp_chunked.argmax_agree);
+
+        const cmp_tbt = qwen4CompareRows(tok_by_tok, whole, total_rows, vocab);
+        try testing.expect(cmp_tbt.min_cos > 0.999);
+        try testing.expectEqual(total_rows, cmp_tbt.argmax_agree);
     }
 }
