@@ -659,7 +659,7 @@ fn writeTestLoopSidecar(
     try dir.writeFile(io, .{ .sub_path = spath, .data = st });
 }
 
-test "qwen4_exp trunk_load: active loop uploads runtime and skips MTP; T=1 validates sidecar and keeps MTP" {
+test "qwen4_exp trunk_load: active loop uploads runtime and keeps MTP; T=1 validates sidecar and keeps MTP" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const testing = std.testing;
     const a = testing.allocator;
@@ -685,7 +685,7 @@ test "qwen4_exp trunk_load: active loop uploads runtime and skips MTP; T=1 valid
     defer fs.close();
     const pd = fs.packDir();
 
-    // 1. Active T=3 loop: loop runtime uploaded, loopResidentBytes() > 0, MTP head skipped.
+    // 1. Active T=3 loop: loop runtime uploaded, loopResidentBytes() > 0, MTP head loaded.
     const s_auto = try std.fmt.allocPrint(a, "{{\"model_dir\":\"{s}\"}}", .{dir});
     defer a.free(s_auto);
     var p_active: plugin_abi.Parsed = .{};
@@ -708,7 +708,7 @@ test "qwen4_exp trunk_load: active loop uploads runtime and skips MTP; T=1 valid
     try testing.expectEqual(@as(u32, 3), tr_active.loop.?.effective_depth);
     try testing.expect(tr_active.loopResidentBytes() > 0);
     try testing.expectEqual(qconfig.of(&p_active).loop_resident_bytes, tr_active.loopResidentBytes());
-    try testing.expect(tr_active.qwen4_mtp == null);
+    try testing.expect(tr_active.qwen4_mtp != null);
 
     // 2. T=1 with valid sidecar: validates cleanly, leaves loop = null (loopResidentBytes == 0), keeps MTP head loaded.
     var cfg_t1 = try toModelConfig(a, qconfig.of(&p_active), dir);

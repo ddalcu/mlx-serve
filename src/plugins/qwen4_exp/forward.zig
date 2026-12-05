@@ -3021,3 +3021,291 @@ test "qwen4 forward loop: T=3 prompt, chunked, and token-by-token agree" {
         try testing.expectEqual(total_rows, cmp_tbt.argmax_agree);
     }
 }
+
+const ForwardLoopMtpPack = struct {
+    arena: std.heap.ArenaAllocator,
+    tmp: testing.TmpDir,
+    dir_buf: [std.fs.max_path_bytes]u8 = undefined,
+    dir_len: usize = 0,
+    fs: @import("../../host/registry/pack_dir.zig").FsPackDir,
+    parsed: @import("../../abi/plugin.zig").Parsed,
+    cfg: model_mod.ModelConfig,
+    weights: model_mod.Weights,
+    tr: Trunk,
+
+    fn init(a: std.mem.Allocator, io: std.Io) !*ForwardLoopMtpPack {
+        const fixture_mod = @import("fixture.zig");
+        const qconfig = @import("config.zig");
+        const toModelConfig = @import("model_config.zig").toModelConfig;
+        const trunk_load = @import("trunk_load.zig");
+        const plugin_abi = @import("../../abi/plugin.zig");
+        const FsPackDir = @import("../../host/registry/pack_dir.zig").FsPackDir;
+
+        const self = try a.create(ForwardLoopMtpPack);
+        errdefer a.destroy(self);
+        self.arena = std.heap.ArenaAllocator.init(a);
+        errdefer self.arena.deinit();
+        const pack_files = try fixture_mod.files(self.arena.allocator(), 7, .bf16);
+
+        self.tmp = testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        for (pack_files) |f| try self.tmp.dir.writeFile(io, .{ .sub_path = f.name, .data = f.bytes });
+        try writeForwardLoopSidecar(io, a, self.tmp.dir, "loop", "core_exit", 0.15, "first");
+        self.dir_len = try self.tmp.dir.realPath(io, &self.dir_buf);
+        const dir = self.dir_buf[0..self.dir_len];
+
+        self.fs = try FsPackDir.open(io, dir);
+        errdefer self.fs.close();
+        const pd = self.fs.packDir();
+        const settings = try std.fmt.allocPrint(a, "{{\"model_dir\":\"{s}\"}}", .{dir});
+        defer a.free(settings);
+        self.parsed = .{};
+        try testing.expect(qconfig.parse(&pd, .of(pack_files[0].bytes), .of(settings), null, false, &self.parsed).isOk());
+        errdefer qconfig.freeParsed(&self.parsed);
+
+        self.cfg = try toModelConfig(a, qconfig.of(&self.parsed), dir);
+        errdefer self.cfg.deinit(a);
+        self.weights = try model_mod.loadModelWeights(io, a, dir, &self.cfg, false);
+        errdefer self.weights.deinit();
+        model_mod.resolveWeightPrefix(&self.cfg, &self.weights);
+
+        const ctx_loop: plugin_abi.LoadCtx = .{ .model_dir = .of(dir), .dir = &pd, .parsed = &self.parsed, .settings_json = .of("{}") };
+        self.tr = try trunk_load.load(io, a, &self.cfg, &self.weights, .{ .ctx = &ctx_loop });
+        self.tr.qwen4_stream_f32 = true;
+        return self;
+    }
+
+    fn deinit(self: *ForwardLoopMtpPack, a: std.mem.Allocator) void {
+        const qconfig = @import("config.zig");
+        self.tr.deinit();
+        self.weights.deinit();
+        self.cfg.deinit(a);
+        qconfig.freeParsed(&self.parsed);
+        self.fs.close();
+        self.tmp.cleanup();
+        self.arena.deinit();
+        a.destroy(self);
+    }
+};
+
+fn argmaxRowF32(logits: []const f32) i32 {
+    var best: usize = 0;
+    for (logits, 0..) |v, i| if (v > logits[best]) {
+        best = i;
+    };
+    return @intCast(best);
+}
+
+test "qwen4 forward loop mtp: T=3 partial-accept and 0-accept rollback match un-speculated decode" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const decode_attn_quant = @import("../../sdk/blocks/attention/decode_attn_quant.zig");
+    const prev_dq = decode_attn_quant.decode_attn_quant_override;
+    decode_attn_quant.decode_attn_quant_override = false;
+    defer decode_attn_quant.decode_attn_quant_override = prev_dq;
+    const a = testing.allocator;
+    const io = testing.io;
+    const pack = try ForwardLoopMtpPack.init(a, io);
+    defer pack.deinit(a);
+    const s = pack.tr.s;
+
+    try testing.expect(pack.tr.isLoopActive());
+    try testing.expect(pack.tr.qwen4_mtp != null);
+    const visits = pack.tr.visitCount();
+    try testing.expectEqual(@as(u32, 8), visits);
+
+    const vocab: usize = @intCast(pack.cfg.vocab_size);
+    const prompt = [_]i32{ 3, 7, 1, 12, 30, 5, 9, 22, 4, 17 };
+    const cont_tokens = [_]i32{ 40, 41, 42 };
+    const verify_len: usize = 4;
+
+    for ([_]u32{ 2, 0 }) |accepted| {
+        const sl = try Qwen4TestSlot.init(a, visits);
+        defer sl.deinit(a);
+
+        // Prefill prompt while capturing pre-mixer stream for the MTP head.
+        var h_all = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(h_all);
+        sl.ctx.capture_stream_all = &h_all;
+        const p_logits_arr = try sl.forward(&pack.tr, &prompt);
+        sl.ctx.capture_stream_all = null;
+        defer _ = mlx.mlx_array_free(p_logits_arr);
+        const p_logits = try qwen4ReadF32(a, p_logits_arr, s);
+        defer a.free(p_logits);
+        const t1 = argmaxRowF32(p_logits[(prompt.len - 1) * vocab ..]);
+
+        // Draft 3 tokens with the in-checkpoint MTP head.
+        try pack.tr.qwen4MtpReset();
+        const h_shape = mlx.getShape(h_all);
+        {
+            var h_prefix = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(h_prefix);
+            try mlx.check(mlx.mlx_slice(&h_prefix, h_all, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ h_shape[0], @intCast(prompt.len - 1), h_shape[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+            const prime_ids = mlx.mlx_array_new_data(@ptrCast(prompt[1..].ptr), &[_]c_int{ 1, @intCast(prompt.len - 1) }, 2, .int32);
+            defer _ = mlx.mlx_array_free(prime_ids);
+            const po = try pack.tr.qwen4MtpForward(h_prefix, prime_ids, 1, null, .all_rows);
+            _ = mlx.mlx_array_free(po.logits);
+            _ = mlx.mlx_array_free(po.stream);
+        }
+        var drafts: [verify_len - 1]i32 = undefined;
+        var cur_h = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cur_h);
+        try mlx.check(mlx.mlx_slice(&cur_h, h_all, &[_]c_int{ 0, @intCast(prompt.len - 1), 0 }, 3, &[_]c_int{ h_shape[0], @intCast(prompt.len), h_shape[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+        var cur_tok = t1;
+        for (0..drafts.len) |d| {
+            const one = [_]i32{cur_tok};
+            const tid = mlx.mlx_array_new_data(@ptrCast(&one), &[_]c_int{ 1, 1 }, 2, .int32);
+            defer _ = mlx.mlx_array_free(tid);
+            const mo = try pack.tr.qwen4MtpForward(cur_h, tid, @intCast(prompt.len + d), null, .last_row);
+            defer _ = mlx.mlx_array_free(mo.logits);
+            const m_logits = try qwen4ReadF32(a, mo.logits, s);
+            defer a.free(m_logits);
+            drafts[d] = argmaxRowF32(m_logits);
+            cur_tok = drafts[d];
+            _ = mlx.mlx_array_free(cur_h);
+            cur_h = mo.stream;
+        }
+
+        const verify_tokens = [_]i32{ t1, drafts[0], drafts[1], drafts[2] };
+        const kv_step_snap = sl.cache.step;
+        const base = sl.off;
+        sl.ctx.capture_ssm_seq = true;
+        const v_logits = try sl.forward(&pack.tr, &verify_tokens);
+        sl.ctx.capture_ssm_seq = false;
+        _ = mlx.mlx_array_free(v_logits);
+
+        try sl.cache.truncate(base + 1 + accepted, s);
+        sl.cache.step = kv_step_snap;
+        for (sl.entries) |*e| try ssmRollbackFromCapture(e, accepted, @intCast(verify_len), s);
+        for (sl.entries) |*e| ssmFreeSpecCapture(e);
+        sl.off = base + 1 + accepted;
+
+        var got = std.ArrayList(f32).empty;
+        defer got.deinit(a);
+        for (cont_tokens) |tok| {
+            const one = [_]i32{tok};
+            const part = try forwardLoopSlice(a, &pack.tr, sl, &one);
+            defer a.free(part);
+            try got.appendSlice(a, part);
+        }
+
+        // Un-speculated T=3 reference: same prefill, accepted prefix decoded token-by-token, then cont_tokens.
+        const ref_sl = try Qwen4TestSlot.init(a, visits);
+        defer ref_sl.deinit(a);
+        const ref_prefill = try forwardLoopSlice(a, &pack.tr, ref_sl, &prompt);
+        a.free(ref_prefill);
+        for (verify_tokens[0 .. 1 + accepted]) |tok| {
+            const one = [_]i32{tok};
+            const part = try forwardLoopSlice(a, &pack.tr, ref_sl, &one);
+            a.free(part);
+        }
+        var want = std.ArrayList(f32).empty;
+        defer want.deinit(a);
+        for (cont_tokens) |tok| {
+            const one = [_]i32{tok};
+            const part = try forwardLoopSlice(a, &pack.tr, ref_sl, &one);
+            defer a.free(part);
+            try want.appendSlice(a, part);
+        }
+
+        const cmp = qwen4CompareRows(got.items, want.items, cont_tokens.len, vocab);
+        try testing.expect(cmp.min_cos > 0.999);
+        try testing.expectEqual(cont_tokens.len, cmp.argmax_agree);
+    }
+}
+
+test "qwen4 forward loop mtp: forwardRowAxisVerify stays solo when loop is active" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const decode_attn_quant = @import("../../sdk/blocks/attention/decode_attn_quant.zig");
+    const prev_dq = decode_attn_quant.decode_attn_quant_override;
+    decode_attn_quant.decode_attn_quant_override = false;
+    defer decode_attn_quant.decode_attn_quant_override = prev_dq;
+    const a = testing.allocator;
+    const io = testing.io;
+    const pack = try ForwardLoopMtpPack.init(a, io);
+    defer pack.deinit(a);
+    const s = pack.tr.s;
+
+    try testing.expect(pack.tr.isLoopActive());
+    const visits = pack.tr.visitCount();
+    const vocab: usize = @intCast(pack.cfg.vocab_size);
+    const stream_dim: usize = @intCast(pack.cfg.hc_count * pack.cfg.hidden_size);
+    const prompts = [2][]const i32{
+        &.{ 3, 7, 1, 12, 30, 5, 9, 22, 4 },
+        &.{ 11, 4, 19, 8, 25, 2, 14, 6, 29, 1 },
+    };
+    const row_tokens = [2][3]i32{
+        .{ 40, 41, 42 },
+        .{ 43, 44, 45 },
+    };
+
+    var slots: [2]*Qwen4TestSlot = undefined;
+    var made: usize = 0;
+    defer for (0..made) |i| slots[i].deinit(a);
+    var rows: [2]mlx.mlx_array = @splat(.{ .ctx = null });
+    defer for (rows) |r| if (r.ctx != null) {
+        _ = mlx.mlx_array_free(r);
+    };
+    var ctxs: [2]*ForwardCtx = undefined;
+
+    for (0..2) |i| {
+        slots[i] = try Qwen4TestSlot.init(a, visits);
+        made += 1;
+        _ = mlx.mlx_array_free(try slots[i].forward(&pack.tr, prompts[i]));
+        rows[i] = mlx.mlx_array_new_data(@ptrCast(&row_tokens[i]), &[_]c_int{ 1, 3 }, 2, .int32);
+        ctxs[i] = &slots[i].ctx;
+    }
+
+    try testing.expect(!pack.tr.qwen4VerifyRowsEligible(&rows, &ctxs));
+    const attn_before = verify_projection.mtp_verify_attn_rows_calls;
+    const gdn_before = verify_projection.mtp_verify_gdn_rows_calls;
+
+    var out_logits: [2]mlx.mlx_array = @splat(.{ .ctx = null });
+    var out_last: [2]mlx.mlx_array = @splat(.{ .ctx = null });
+    var out_all: [2]mlx.mlx_array = @splat(.{ .ctx = null });
+    defer for (0..2) |i| {
+        if (out_logits[i].ctx != null) _ = mlx.mlx_array_free(out_logits[i]);
+        if (out_last[i].ctx != null) _ = mlx.mlx_array_free(out_last[i]);
+        if (out_all[i].ctx != null) _ = mlx.mlx_array_free(out_all[i]);
+    };
+
+    try pack.tr.forwardRowAxisVerify(&rows, &ctxs, &out_logits, &out_last, &out_all, null, null);
+    try testing.expectEqual(attn_before, verify_projection.mtp_verify_attn_rows_calls);
+    try testing.expectEqual(gdn_before, verify_projection.mtp_verify_gdn_rows_calls);
+    try testing.expect(pack.tr.verify_joined_logits.ctx == null);
+
+    for (0..2) |i| {
+        const ref_sl = try Qwen4TestSlot.init(a, visits);
+        defer ref_sl.deinit(a);
+        _ = mlx.mlx_array_free(try ref_sl.forward(&pack.tr, prompts[i]));
+
+        var ref_last = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_last);
+        var ref_all = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_all);
+        ref_sl.ctx.capture_hidden = &ref_last;
+        ref_sl.ctx.capture_hidden_all = &ref_all;
+        ref_sl.ctx.capture_ssm_seq = true;
+        const ref_logits = try pack.tr.forwardQwen4With(&ref_sl.ctx, rows[i]);
+        defer _ = mlx.mlx_array_free(ref_logits);
+
+        const got_l = try qwen4ReadF32(a, out_logits[i], s);
+        defer a.free(got_l);
+        const want_l = try qwen4ReadF32(a, ref_logits, s);
+        defer a.free(want_l);
+        const cmp_l = qwen4CompareRows(got_l, want_l, 3, vocab);
+        try testing.expect(cmp_l.min_cos > 0.999);
+        try testing.expectEqual(@as(usize, 3), cmp_l.argmax_agree);
+
+        const got_last = try qwen4ReadF32(a, out_last[i], s);
+        defer a.free(got_last);
+        const want_last = try qwen4ReadF32(a, ref_last, s);
+        defer a.free(want_last);
+        try testing.expect(qwen4CompareRows(got_last, want_last, 1, stream_dim).min_cos > 0.999);
+
+        const got_all = try qwen4ReadF32(a, out_all[i], s);
+        defer a.free(got_all);
+        const want_all = try qwen4ReadF32(a, ref_all, s);
+        defer a.free(want_all);
+        try testing.expect(qwen4CompareRows(got_all, want_all, 3, stream_dim).min_cos > 0.999);
+    }
+}
