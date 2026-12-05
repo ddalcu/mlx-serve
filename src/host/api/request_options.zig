@@ -84,14 +84,25 @@ pub const KV_ATTN_AUTO_CROSSOVER_TOKENS: usize = 8192;
 
 /// Pure resolution core (unit-tested): explicit per-request choice >
 /// server mode; `auto` = fused iff the request's EFFECTIVE cache scheme is
-/// .affine and the prompt clears the crossover.
-pub fn resolveKvAttnFusedPure(mode: KvAttnMode, explicit: ?bool, prompt_len: usize, scheme: kv_quant_mod.Scheme) bool {
+/// .affine and the prompt clears `crossover`.
+pub fn resolveKvAttnFusedPureAt(mode: KvAttnMode, explicit: ?bool, prompt_len: usize, scheme: kv_quant_mod.Scheme, crossover: usize) bool {
     if (explicit) |e| return e;
     return switch (mode) {
         .dense => false,
         .fused => true,
-        .auto => scheme == .affine and prompt_len >= KV_ATTN_AUTO_CROSSOVER_TOKENS,
+        .auto => scheme == .affine and prompt_len >= crossover,
     };
+}
+
+pub fn resolveKvAttnFusedPure(mode: KvAttnMode, explicit: ?bool, prompt_len: usize, scheme: kv_quant_mod.Scheme) bool {
+    return resolveKvAttnFusedPureAt(mode, explicit, prompt_len, scheme, KV_ATTN_AUTO_CROSSOVER_TOKENS);
+}
+
+/// Auto-mode crossover for packed KV reads: Inkling-2's NAX quantized verify kernel reads 48 looped layers in place
+/// faster than dequantizing to dense bf16 from any prompt length, while non-NAX GPUs and other archs keep 8192.
+pub fn kvAttnAutoCrossover(model_type: []const u8, nax: bool) usize {
+    if (nax and std.mem.eql(u8, model_type, "inkling2_loop")) return 0;
+    return KV_ATTN_AUTO_CROSSOVER_TOKENS;
 }
 
 /// Wrapper reading the live server config + scheduler default scheme.
@@ -101,7 +112,8 @@ pub fn resolveKvAttnFusedPure(mode: KvAttnMode, explicit: ?bool, prompt_len: usi
 pub fn resolveKvAttnFused(config: *const model_mod.ModelConfig, explicit: ?bool, prompt_len: usize, kv_override: ?kv_quant_mod.KVQuantConfig) bool {
     if (config.rowExactDecode()) return false;
     const scheme: kv_quant_mod.Scheme = (kv_override orelse configuredKvQuantFor(config)).scheme;
-    return resolveKvAttnFusedPure(http_server.serverState().server_config.kv_attn_mode, explicit, prompt_len, scheme);
+    const crossover = kvAttnAutoCrossover(config.model_type, mlx_engine.settings().nax_available);
+    return resolveKvAttnFusedPureAt(http_server.serverState().server_config.kv_attn_mode, explicit, prompt_len, scheme, crossover);
 }
 
 /// Per-request `kv_attn_mode` body field: "fused" | "dense" force the read
@@ -452,6 +464,13 @@ test "resolveKvAttnFusedPure: explicit > mode; auto keys on scheme + crossover" 
     try t.expect(!resolveKvAttnFusedPure(.auto, null, KV_ATTN_AUTO_CROSSOVER_TOKENS - 1, .affine));
     // Auto never engages off (no triples to consume).
     try t.expect(!resolveKvAttnFusedPure(.auto, null, 1 << 20, .off));
+    // Inkling-2 on NAX engages auto packed reads from prompt_len=0 while keeping dense opt-out and non-NAX crossover.
+    try t.expectEqual(@as(usize, 0), kvAttnAutoCrossover("inkling2_loop", true));
+    try t.expectEqual(KV_ATTN_AUTO_CROSSOVER_TOKENS, kvAttnAutoCrossover("inkling2_loop", false));
+    try t.expectEqual(KV_ATTN_AUTO_CROSSOVER_TOKENS, kvAttnAutoCrossover("qwen3_5", true));
+    try t.expect(resolveKvAttnFusedPureAt(.auto, null, 32, .affine, kvAttnAutoCrossover("inkling2_loop", true)));
+    try t.expect(!resolveKvAttnFusedPureAt(.dense, null, 32, .affine, kvAttnAutoCrossover("inkling2_loop", true)));
+    try t.expect(!resolveKvAttnFusedPureAt(.auto, false, 32, .affine, kvAttnAutoCrossover("inkling2_loop", true)));
 }
 
 test "MTP drafts by default on Metal and CUDA, and only when asked elsewhere" {

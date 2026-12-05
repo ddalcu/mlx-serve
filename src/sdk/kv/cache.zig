@@ -455,6 +455,93 @@ pub const KVCache = struct {
         return out;
     }
 
+    fn sliceSeqSpan(s: mlx.mlx_stream, arr: mlx.mlx_array, from: u32, len: u32) !mlx.mlx_array {
+        const sh = mlx.getShape(arr);
+        const start = [_]c_int{ 0, 0, @intCast(from), 0 };
+        const stop = [_]c_int{ sh[0], sh[1], @intCast(from + len), sh[3] };
+        const strides = [_]c_int{ 1, 1, 1, 1 };
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_slice(&out, arr, &start, 4, &stop, 4, &strides, 4, s));
+        return out;
+    }
+
+    /// Appends variable-length slices of `k`/`v` `[1, H, T, D]` to `caches[0..n]` at `layer` (`caches[i]` gets
+    /// `lens[i]` rows from `starts[i]`; sliding ring when `ring > 0`). Homogeneous affine caches (4- or 8-bit)
+    /// quantize `k` and `v` once across all lanes and skip unused dense dequant views.
+    pub fn appendSpans(
+        k: mlx.mlx_array,
+        v: mlx.mlx_array,
+        caches: []const *KVCache,
+        starts: []const u32,
+        lens: []const u32,
+        layer: u32,
+        window: u32,
+        ring: u32,
+        s: mlx.mlx_stream,
+    ) !void {
+        if (caches.len == 0) return;
+        const first = caches[0].config;
+        var all_affine = first.scheme == .affine and (first.bits == 4 or first.bits == 8);
+        if (all_affine) {
+            for (caches[1..]) |cache| {
+                if (cache.config.scheme != .affine or cache.config.bits != first.bits or cache.config.group_size != first.group_size) {
+                    all_affine = false;
+                    break;
+                }
+            }
+        }
+        if (all_affine) {
+            var new_kq = try kv_quant.quantizeAffine(s, k, first.group_size, first.bits);
+            defer new_kq.deinit();
+            var new_vq = try kv_quant.quantizeAffine(s, v, first.group_size, first.bits);
+            defer new_vq.deinit();
+            const total_t: u32 = @intCast(mlx.getShape(new_kq.q)[2]);
+            for (caches, starts, lens) |cache, from, len| {
+                if (ring > 0) {
+                    const e = &cache.entries[layer];
+                    e.keep = ring;
+                    e.window = window;
+                }
+                if (from == 0 and len == total_t) {
+                    try cache.writeAffineChunk(layer, new_kq, new_vq, s, 0);
+                    continue;
+                }
+                const kq_q = try sliceSeqSpan(s, new_kq.q, from, len);
+                defer _ = mlx.mlx_array_free(kq_q);
+                const kq_s = try sliceSeqSpan(s, new_kq.scales, from, len);
+                defer _ = mlx.mlx_array_free(kq_s);
+                const kq_b = try sliceSeqSpan(s, new_kq.biases, from, len);
+                defer _ = mlx.mlx_array_free(kq_b);
+                const vq_q = try sliceSeqSpan(s, new_vq.q, from, len);
+                defer _ = mlx.mlx_array_free(vq_q);
+                const vq_s = try sliceSeqSpan(s, new_vq.scales, from, len);
+                defer _ = mlx.mlx_array_free(vq_s);
+                const vq_b = try sliceSeqSpan(s, new_vq.biases, from, len);
+                defer _ = mlx.mlx_array_free(vq_b);
+                try cache.writeAffineChunk(
+                    layer,
+                    .{ .q = kq_q, .scales = kq_s, .biases = kq_b },
+                    .{ .q = vq_q, .scales = vq_s, .biases = vq_b },
+                    s,
+                    0,
+                );
+            }
+            return;
+        }
+        for (caches, starts, lens) |cache, from, len| {
+            const k_slot = try sliceSeqSpan(s, k, from, len);
+            defer _ = mlx.mlx_array_free(k_slot);
+            const v_slot = try sliceSeqSpan(s, v, from, len);
+            defer _ = mlx.mlx_array_free(v_slot);
+            var view = if (ring > 0)
+                try cache.updateSliding(layer, k_slot, v_slot, s, 0, window, ring)
+            else
+                try cache.update(layer, k_slot, v_slot, s, 0);
+            view.deinit();
+        }
+    }
+
     fn appendAffineBatched(
         stacked_k: mlx.mlx_array,
         stacked_v: mlx.mlx_array,
@@ -765,7 +852,7 @@ pub const KVCache = struct {
         try buildSliceView(s, &entry.key_view, entry.keys, total, view_start);
         try buildSliceView(s, &entry.value_view, entry.values, total, view_start);
 
-        return .{ .k = entry.key_view, .v = entry.value_view, .owned = false };
+        return .{ .k = entry.key_view, .v = entry.value_view, .owned = false, .kv_cap = @intCast(bufferCapacity(entry.keys)) };
     }
 
     /// Read-side accessor: return a dense `[B,H,T,D]` K/V pair for the layer.
@@ -777,7 +864,7 @@ pub const KVCache = struct {
         const entry = &self.entries[layer];
         if (entry.initialized and entry.key_view.ctx == null) try self.rebuildViews(entry, s);
         switch (self.config.scheme) {
-            .off => return .{ .k = entry.key_view, .v = entry.value_view, .owned = false },
+            .off => return .{ .k = entry.key_view, .v = entry.value_view, .owned = false, .kv_cap = if (entry.initialized) @intCast(bufferCapacity(entry.keys)) else 0 },
             .affine => {
                 if (!entry.initialized) {
                     return .{ .k = entry.key_view, .v = entry.value_view, .owned = false };

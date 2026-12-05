@@ -137,6 +137,8 @@ pub const Settings = struct {
     mtp_head_kv_quant: bool = false,
     /// `--prefill-chunk` when given, else 0.
     explicit_prefill_chunk: u32 = 0,
+    /// M5-class Metal NAX tensor unit available on this device.
+    nax_available: bool = false,
 };
 
 /// Live engine numbers the metrics sampler publishes.
