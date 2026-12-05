@@ -97,12 +97,20 @@ inline fn contig(x: mlx.mlx_array, s: S) !mlx.mlx_array {
 inline fn rmsNorm(x: mlx.mlx_array, w: mlx.mlx_array, s: S) !mlx.mlx_array {
     var o = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_fast_rms_norm(&o, x, w, LN_EPS, s));
-    return o;
+    return keepDtype(o, x, s);
 }
 inline fn layerNorm(x: mlx.mlx_array, w: mlx.mlx_array, b: mlx.mlx_array, s: S) !mlx.mlx_array {
     var o = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_fast_layer_norm(&o, x, w, b, LN_EPS, s));
-    return o;
+    return keepDtype(o, x, s);
+}
+/// MLX's fast norms return the promoted dtype of x and their params, so the f32 params
+/// (`normVec`) would run every f16 activation after a norm in f32. Every norm in the plugin casts through this.
+pub fn keepDtype(o: mlx.mlx_array, x: mlx.mlx_array, s: S) !mlx.mlx_array {
+    const dt = mlx.mlx_array_dtype(x);
+    if (mlx.mlx_array_dtype(o) == dt) return o;
+    defer _ = mlx.mlx_array_free(o);
+    return astype(o, dt, s);
 }
 fn concat(arrs: []const mlx.mlx_array, axis: c_int, s: S) !mlx.mlx_array {
     const vec = mlx.mlx_vector_array_new();
@@ -1760,7 +1768,9 @@ pub fn geoDecodeChunk(vae: *VaeDecoder, kv: *const GeoKv, queries: mlx.mlx_array
     defer _ = mlx.mlx_array_free(logits);
     // Cast to f32 BEFORE the caller stores it (fp16 grid = stair-step artifacts).
     const f = try astype(logits, .float32, s);
-    _ = mlx.mlx_array_eval(f);
+    errdefer _ = mlx.mlx_array_free(f);
+    // The caller reads it on the host: reading an array whose eval failed faults inside MLX.
+    try mlx.check(mlx.mlx_array_eval(f));
     return f;
 }
 
@@ -2337,6 +2347,26 @@ test "hy3d timestep embedding is sin-first f32" {
     // i=1024/2: f = exp(−ln(1e4)·0.5) = 0.01
     const f_mid: f32 = @floatCast(std.math.exp(-std.math.log(f64, std.math.e, 10000.0) * 0.5));
     try testing.expectApproxEqAbs(@sin(0.5 * f_mid), d[512], 1e-6);
+}
+
+test "hy3d norms keep an f16 activation f16 under their f32 params" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var x = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x);
+    try mlx.check(mlx.mlx_ones(&x, &[_]c_int{ 2, 8 }, 2, .float16, s));
+    var w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w);
+    try mlx.check(mlx.mlx_ones(&w, &[_]c_int{8}, 1, .float32, s));
+    var b = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(b);
+    try mlx.check(mlx.mlx_zeros(&b, &[_]c_int{8}, 1, .float32, s));
+    const ln = try layerNorm(x, w, b, s);
+    defer _ = mlx.mlx_array_free(ln);
+    try testing.expectEqual(mlx.mlx_dtype.float16, mlx.mlx_array_dtype(ln));
+    const rn = try rmsNorm(x, w, s);
+    defer _ = mlx.mlx_array_free(rn);
+    try testing.expectEqual(mlx.mlx_dtype.float16, mlx.mlx_array_dtype(rn));
 }
 
 test "hy3d MixedLinear infers 8-bit group-64 geometry on the f16 engine" {

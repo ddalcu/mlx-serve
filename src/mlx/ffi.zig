@@ -1052,6 +1052,7 @@ pub const wired_limit_shared = @import("../sdk/util/shared.zig").Shared(
     std.atomic.Value(usize),
     "mlx_wired_limit",
     std.atomic.Value(usize).init(0),
+    @This(),
 );
 
 fn setWiredLimit(limit: usize) usize {
@@ -1481,7 +1482,7 @@ const LatchState = struct {
     mlx_error_mtx: os_mutex.Mutex = .{},
     gpu_context_lost: std.atomic.Value(bool) = .init(false),
 };
-pub const latch_shared = @import("../sdk/util/shared.zig").Shared(LatchState, "mlx_error_latch", .{});
+pub const latch_shared = @import("../sdk/util/shared.zig").Shared(LatchState, "mlx_error_latch", .{}, @This());
 inline fn latch() *LatchState {
     return latch_shared.get();
 }
@@ -1677,8 +1678,8 @@ fn FaultSite(comptime name: @EnumLiteral()) type {
 
 /// Process-wide under `-Dunits` (sdk/util/shared.zig): the host's plugin table and the engine count one checkpoint
 /// sequence.
-pub const fault_chunk = @import("../sdk/util/shared.zig").Shared(FaultSite(.MLX_FAULT_CHUNK), "mlx_fault_chunk", .{ .msg = FAULT_CHUNK_MSG });
-pub const fault_step = @import("../sdk/util/shared.zig").Shared(FaultSite(.MLX_FAULT_STEP), "mlx_fault_step", .{ .msg = FAULT_STEP_MSG });
+pub const fault_chunk = @import("../sdk/util/shared.zig").Shared(FaultSite(.MLX_FAULT_CHUNK), "mlx_fault_chunk", .{ .msg = FAULT_CHUNK_MSG }, @This());
+pub const fault_step = @import("../sdk/util/shared.zig").Shared(FaultSite(.MLX_FAULT_STEP), "mlx_fault_step", .{ .msg = FAULT_STEP_MSG }, @This());
 
 /// Consume a latched failure: `error.OutOfMemory` for the memory class, else `error.MlxFailure`.
 fn consumeLatch() !void {

@@ -110,6 +110,15 @@ write it, and a commit cancels the unwritten export of what it extends or replac
 crash loses the cached state of a conversation that never paused: it prefills once. Guard: `a module tip is written
 once it has gone quiet`, `a turn's commit drops the unwritten export of the state it supersedes`.
 
+### The #1124 quiet period covered module records only; native KV + SSM records still wrote every turn (#1439)
+Defect: ~720 GB a day of SSD writes on Qwen3.8 Flash Next, after the #1124 fix. Cause: the quiet gate read
+`e.module != null`, and a native record was written twice per turn anyway: by the finish path (`flushPendingDisk`)
+and by the idle loop; each turn re-renders the previous answer, so every turn kept its own record. Fix:
+`native_quiet_ms` (the server sets 60 s): the finish path leaves native records to the idle loop, which writes one
+only once its conversation has been quiet that long and never one a newer record covers to within a chunk
+(`supersededNative`); an eviction writes a fresh one on its way out of RAM; a shutdown writes the rest. Guard: `a
+native record is written once its conversation goes quiet or leaves RAM`.
+
 ### A warm turn that could not share its prefix was refused (PR #518)
 Defect: a 46k-of-47.7k-warm agent turn on a 64 GB Mac got `PrefillDoesNotFit`. Cause: off SSD-first a restore shares
 buffers and the first append copies the whole prefix; the bill was honest. Fix: a full-entry hit that cannot share
@@ -340,6 +349,13 @@ Defect: two-chunk plans paid a mid-pipeline sync the cost surface could not see,
 extension horizon forever. Fix: an extension dry-spell gate fed by realized extensions; one extension position stays
 reachable while the base pays. Refit costs only on saturated sweeps whose realized `m_avg` equals the depth; thermal
 soak lies (same-session ratios only).
+
+### A DSpark tape left the recording when the GPU was busy
+Defect: the V4.1 DSpark tape test failed once in the deepseek_v41 filter (round 2 `[5, 0, 5, 15]` for `[5, 0, 7, 14]`).
+Cause: the drafting backoff learns from each round's wall time; a round slowed by the parallel test steps owed a plain
+round. Pinning the learned plain cost did not help: the clock fed it. Fix: tape tests decode on `clock.Frozen`
+(`sdk/testing/clock.zig`), and spec decisions time rounds on the generator's `timer.io` only. Guard: the slow-machine
+DSpark test; lint pins on `spec/`.
 
 ## Allocator, dtypes, kernel arguments
 
@@ -1786,3 +1802,29 @@ drafted request leaves restores to the plain stream`, `... a sampled round's fin
 `... a round that appends less than it commits fails`, `... a fused group round leaves each slot's layers and counters
 at its round's position`, `... a split group round leaves each slot's layers and counters at its round's position`,
 `plugin driver: a native round that reports a position other than its start plus its tokens fails`.
+
+### A one-launch kernel that spins on another threadgroup hung an M1
+Defect: the Qwen4 hc read fused its norm/down and up/mix launches into one grid; up/mix threadgroups spun on a device
+counter until every down partial landed. Roles came from an arrival ticket, so every producer had started before any
+waiter spun, and it passed on an M5 Ultra (bit-equal, two concurrent launches covered). On a 7-core M1 its multi-row
+test never returned: the process sat in `Event::wait` at 0% CPU. Cause: the forward-progress argument assumes running
+threadgroups always finish and device writes become visible to spinning reads; Metal guarantees neither. It was also
+flat on the Ultra. Fix: dropped; the two launches stay. Rule in `src/engines/mlx/AGENTS.md`.
+
+### A CPU f16 addmm read past its output
+Defect: an f16 `addmm` on the CPU stream could fault with SIGBUS when its output ended just before an unreadable page.
+Cause: MLX's CPU `AddMM` fills the output with C and then calls Accelerate's BNNS GEMM with beta=1. With beta=1 and B
+transposed, BNNS reads C up to 32 bytes past its last element at some shapes (M 33, 200, 673, N 2 or 3), when C
+does not start on a 64-byte boundary. A donated slice of a buffer's last rows is such a C. Fix: one MLX patch
+(`patches/mlx-cpu-bnns-accumulate-copy.patch`): with beta != 0, BNNS accumulates into a copy of C with 256 bytes after
+it, and the output takes the result; the GEMM and its bits are unchanged. Guard: `a CPU f16 addmm reads nothing past
+its output: C ends flush against a PROT_NONE page`.
+
+### A model on a slow disk lost the GPU in its first forward
+Defect: a pack on an external HDD or a slow SSD loaded, then warmup hit `kIOGPUCommandBufferCallbackErrorTimeout` and
+every request after it failed (`gpu_context_lost`, #1398, #1219). Cause: weights load lazily, the file read is a CPU
+`Load`, and MLX encodes the GPU op that consumes it as a wait inside a committed command buffer; a read longer than
+Metal's ~5 s watchdog kills the buffer and Metal then ignores the process. Fix: one MLX patch
+(`patches/mlx-gpu-waits-for-reads.patch`): before it encodes GPU work, `eval` waits on the host for the reads it has
+issued, so no command buffer waits on a disk. Reads stay lazy and parallel, decode issues none. Guard: `a GPU op on a
+tensor read slower than Metal's ~5 s watchdog waits for the read on the host` (`-Dslow-tests`).

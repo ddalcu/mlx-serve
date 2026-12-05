@@ -22,6 +22,7 @@ pub fn load(allocator: std.mem.Allocator, f: *const gguf.File, out: *WeightMap, 
     var name_buf: [160]u8 = undefined;
     var it = f.tensors.iterator();
     while (it.next()) |e| {
+        if (try loadFused(allocator, f, e.key_ptr.*, e.value_ptr.*, arch, mlx_layouts, out, s)) continue;
         const mapped = arch.mapTensor(&name_buf, e.key_ptr.*) orelse return error.UnsupportedTensor;
         try loadTensor(allocator, f, e.key_ptr.*, e.value_ptr.*, mapped, arch, hp, mlx_layouts, out, s);
     }
@@ -58,6 +59,48 @@ fn loadTensor(allocator: std.mem.Allocator, f: *const gguf.File, key: []const u8
         return;
     }
     return loadMapped(allocator, t, m, arch, hp, mlx_layouts, out, s);
+}
+
+/// The two tensors a fused one (arch/qwen4exp.zig `fused`) holds, each through its own name's mapping; false when
+/// `key` is not fused.
+fn loadFused(allocator: std.mem.Allocator, f: *const gguf.File, key: []const u8, tensor: gguf.Tensor, arch: Arch, mlx_layouts: bool, out: *WeightMap, s: mlx.mlx_stream) !bool {
+    if (arch != .qwen4exp) return false;
+    const hp = arch.qwen4exp;
+    const blk = arch_mod.splitLayer(key, hp.base.n_layers) orelse return false;
+    const pair = arch_mod.qwen4exp.fused(blk.leaf, hp) orelse return false;
+    if (tensor.n_dims != 2 or tensor.dims[1] <= pair.a_rows) return error.BadShape;
+    const uncached = try f.readUncached(allocator, key);
+    defer if (uncached) |r| allocator.free(r.buf);
+    const data = if (uncached) |r| r.data else tensor.data;
+    var whole = tensor;
+    whole.data = data;
+    for (rowHalves(whole, pair.a_rows), [_][]const u8{ pair.a, pair.b }) |half, leaf| {
+        var gguf_name: [96]u8 = undefined;
+        var name_buf: [160]u8 = undefined;
+        const mapped = arch.mapTensor(&name_buf, try std.fmt.bufPrint(&gguf_name, "blk.{d}.{s}", .{ blk.layer, leaf })) orelse return error.UnsupportedTensor;
+        try loadMapped(allocator, half, mapped, arch, arch.gdn(), mlx_layouts, out, s);
+    }
+    return true;
+}
+
+/// A 2-D tensor's first `a_rows` rows and the rest: whole rows, so each half keeps its type and bytes.
+fn rowHalves(t: gguf.Tensor, a_rows: u64) [2]gguf.Tensor {
+    const cut = a_rows * (t.data.len / @as(usize, @intCast(t.dims[1])));
+    var halves = [_]gguf.Tensor{ t, t };
+    halves[0].dims[1] = a_rows;
+    halves[0].data = t.data[0..cut];
+    halves[1].dims[1] = t.dims[1] - a_rows;
+    halves[1].data = t.data[cut..];
+    return halves;
+}
+
+test "rowHalves cuts whole rows, each half keeps its type" {
+    const bytes = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+    const halves = rowHalves(.{ .dims = .{ 32, 3, 1, 1 }, .n_dims = 2, .ty = .q8_0, .data = &bytes }, 1);
+    try std.testing.expectEqualSlices(u8, bytes[0..4], halves[0].data);
+    try std.testing.expectEqualSlices(u8, bytes[4..], halves[1].data);
+    try std.testing.expectEqual(@as(u64, 2), halves[1].dims[1]);
+    try std.testing.expect(halves[1].ty == .q8_0);
 }
 
 fn loadMapped(allocator: std.mem.Allocator, t: gguf.Tensor, mapped: arch_mod.Mapped, arch: Arch, hp: qwen35.Hparams, mlx_layouts: bool, out: *WeightMap, s: mlx.mlx_stream) !void {
@@ -1645,6 +1688,11 @@ test "real model loads into a weight map (a real GGUF, env-gated)" {
             const qk = map.get(try std.fmt.bufPrint(&nb, p ++ "layers.{d}.self_attn.indexer.index_qk_proj.weight", .{li})).?;
             try std.testing.expectEqual(@as(c_int, @intCast((hp.idx_heads + 1) * hp.idx_dim)), mlx.getShape(qk)[0]);
             try std.testing.expect(map.get(arch_mod.qwen4exp.table_name) == null);
+            // A file that fuses the projections (llama.cpp's newer converter) lands under the unfused names.
+            if (f.tensors.get("blk.0.ssm_beta_alpha.weight") != null) {
+                try std.testing.expectEqual(@as(c_int, @intCast(hp.base.nv)), mlx.getShape(map.get(p ++ "layers.0.linear_attn.in_proj_b.weight").?)[0]);
+                try std.testing.expectEqual(@as(c_int, @intCast(hp.hc_count)), mlx.getShape(map.get(p ++ "layers.0.attn_hyper_connection.block_inject_weight.weight").?)[0]);
+            }
         },
         inline .gemma3, .qwen3, .muse_glimmer => |hp| {
             const q = map.get("model.layers.0.self_attn.q_proj.weight").?;

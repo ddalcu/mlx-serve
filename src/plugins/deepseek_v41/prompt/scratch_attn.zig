@@ -62,7 +62,7 @@ const State = struct {
     run_n: usize = 0,
     ready_event: i32 = -1,
 };
-pub const shared_state = @import("../../../sdk/util/shared.zig").Shared(State, "dsv41_scratch_attn", .{});
+pub const shared_state = @import("../../../sdk/util/shared.zig").Shared(State, "dsv41_scratch_attn", .{}, @This());
 pub inline fn ps() *State {
     return shared_state.get();
 }

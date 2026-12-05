@@ -581,8 +581,11 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
     /// The stale-image fix: drop the cached rootfs for the current base image
     /// and tear down any live guest — the next boot re-pulls fresh.
     func repullBaseImage() {
-        repullBaseImage(shutdownBlocking: { $0.shutdown() },
-                        deleteImageDir: { try? FileManager.default.removeItem(at: $0) })
+        repullBaseImage(shutdownBlocking: { $0.shutdown() }, deleteImage: { image in
+            // The old place first, or `imageDir` would move it onto the volume only to delete it.
+            try? FileManager.default.removeItem(at: self.legacyImageDir(image))
+            try? FileManager.default.removeItem(at: self.imageDir(image))
+        })
     }
 
     /// Seam for tests (same pattern as `teardown(shutdownBlocking:)`), and the
@@ -594,11 +597,10 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
     /// FIRST; call off-main (the alert site uses Task.detached — the stop
     /// blocks up to ~10 s).
     func repullBaseImage(shutdownBlocking: (VzGuest) -> Void,
-                         deleteImageDir: (URL) -> Void) {
+                         deleteImage: (String) -> Void) {
         let image = { lock.lock(); defer { lock.unlock() }; return baseImage }()
         if let g = detachGuest() { shutdownBlocking(g) }
-        let dir = cacheDir.appendingPathComponent("images/\(Self.imageDirName(image))", isDirectory: true)
-        deleteImageDir(dir)
+        deleteImage(image)
     }
 
     // MARK: Factory reset (Settings → Reset Sandbox)
@@ -625,8 +627,10 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
         terminalCwd = "/workspace"
         bootLock.unlock()
         let dir = dataDirectory
+        let volume = rootfsVolume
         DispatchQueue.global(qos: .userInitiated).async {
             g?.shutdown() // blocking, bounded — files closed before the delete
+            CaseSensitiveVolume.detach(volume) // its bundle is deleted with the rest
             try? FileManager.default.removeItem(at: dir)
             DispatchQueue.main.async {
                 self.transcriptStore.reset()
@@ -1400,7 +1404,7 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
             return override
         }
         let fm = FileManager.default
-        let dir = cacheDir.appendingPathComponent("images/\(Self.imageDirName(image))", isDirectory: true)
+        let dir = imageDir(image)
         let marker = dir.appendingPathComponent(Self.archMarkerName())
         let shPath = dir.appendingPathComponent("bin/sh").path
         let sidecar = dir.appendingPathComponent(OCIClient.configSidecarName).path
@@ -1422,6 +1426,51 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
         }
         fm.createFile(atPath: marker.path, contents: Data())
         return dir.path
+    }
+
+    /// Where an image's rootfs lived before the case-sensitive volume.
+    private func legacyImageDir(_ image: String) -> URL {
+        cacheDir.appendingPathComponent("images/\(Self.imageDirName(image))", isDirectory: true)
+    }
+
+    /// Where the case-sensitive sandbox volume (`CaseSensitiveVolume`) mounts.
+    private var rootfsVolume: URL { cacheDir.appendingPathComponent("rootfs", isDirectory: true) }
+
+    /// An image's rootfs dir, on the case-sensitive volume; a guest pulled before the volume existed moves
+    /// onto it once, keeping what was installed in it. A volume that cannot mount leaves the old place.
+    private func imageDir(_ image: String) -> URL {
+        let old = legacyImageDir(image)
+        #if MAS_BUILD
+        return old // the App Sandbox cannot run hdiutil
+        #else
+        let name = "images/\(Self.imageDirName(image))"
+        let volume: URL
+        do {
+            volume = try CaseSensitiveVolume.ensureMounted(
+                bundle: cacheDir.appendingPathComponent("rootfs.sparsebundle"), mountPoint: rootfsVolume)
+        } catch {
+            NSLog("[sandbox] case-sensitive volume unavailable, guest stays case-insensitive: \(error.localizedDescription)")
+            return old
+        }
+        let dir = volume.appendingPathComponent(name, isDirectory: true)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: old.path), !fm.fileExists(atPath: dir.path) {
+            // Copy under a temporary name, then rename: a copy cut short never reads as a cached rootfs.
+            let staging = volume.appendingPathComponent("\(name).moving", isDirectory: true)
+            try? fm.removeItem(at: staging)
+            do {
+                try fm.createDirectory(at: staging.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try fm.copyItem(at: old, to: staging)
+                try fm.moveItem(at: staging, to: dir)
+                try? fm.removeItem(at: old)
+            } catch {
+                try? fm.removeItem(at: staging)
+                NSLog("[sandbox] could not move the guest onto the case-sensitive volume: \(error.localizedDescription)")
+                return old
+            }
+        }
+        return dir
+        #endif
     }
 }
 

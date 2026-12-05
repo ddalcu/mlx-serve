@@ -13,6 +13,7 @@ const intree = @import("../../engines/mlx/plugin/intree.zig");
 const depth_bounds = @import("../../engines/mlx/spec/mtp_depth_bounds.zig");
 const lazyForward = @import("../../engines/mlx/generate/step.zig").lazyForward;
 const Generator = @import("../../engines/mlx/generate/generator.zig").Generator;
+const test_clock = @import("../../sdk/testing/clock.zig");
 const MtpHeadRef = @import("../../engines/mlx/spec/mtp_head_ref.zig").MtpHeadRef;
 const Tokenizer = @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer;
 const Transformer = @import("../../engines/mlx/transformer.zig").Transformer;
@@ -117,7 +118,8 @@ fn generate(x: *Transformer, head: ?MtpHeadRef, run: *Run) !void {
     try x.resetCache();
     var tok: Tokenizer = undefined; // never read by the Generator
     const prompt = [_]u32{ 3, 7, 1, 12, 30, 5, 9, 22, 4, 17, 2, 28, 40, 41, 3, 7 };
-    var gen = try Generator.initWithOptions(testing.io, a, x, &tok, &prompt, run.tokens.len, .{ .temperature = 0.0 }, &.{}, .{
+    const clock = test_clock.Frozen.init(testing.io);
+    var gen = try Generator.initWithOptions(clock.io(), a, x, &tok, &prompt, run.tokens.len, .{ .temperature = 0.0 }, &.{}, .{
         .mtp_enabled = head != null,
         .mtp = head,
         .model_has_mtp = head != null,

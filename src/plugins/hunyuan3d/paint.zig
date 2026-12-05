@@ -31,6 +31,7 @@ const model_mod = @import("../../sdk/weights/load.zig");
 
 const Weights = model_mod.Weights;
 const S = mlx.mlx_stream;
+const hy3d = @import("hunyuan3d.zig");
 const graph_call = @import("../../sdk/media/graph_call.zig").call;
 const ops = @import("../../mlx/ops.zig");
 const conv_blk = @import("../../sdk/blocks/vae/conv.zig");
@@ -132,6 +133,23 @@ pub const Scheduler = struct {
 // ════════════════════════════════════════════════════════════════════════
 
 const testing = std.testing;
+
+test "hy3d-paint: layerNorm keeps an f16 activation f16 under its f32 params" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var x = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x);
+    try mlx.check(mlx.mlx_ones(&x, &[_]c_int{ 2, 8 }, 2, .float16, s));
+    var w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w);
+    try mlx.check(mlx.mlx_ones(&w, &[_]c_int{8}, 1, .float32, s));
+    var b = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(b);
+    try mlx.check(mlx.mlx_zeros(&b, &[_]c_int{8}, 1, .float32, s));
+    const ln = try layerNorm(x, w, b, 1e-6, s);
+    defer _ = mlx.mlx_array_free(ln);
+    try testing.expectEqual(mlx.mlx_dtype.float16, mlx.mlx_array_dtype(ln));
+}
 
 test "hy3d-paint scheduler: zero-SNR alphas table matches diffusers" {
     const a = testing.allocator;
@@ -240,7 +258,7 @@ inline fn silu(x: mlx.mlx_array, s: S) !mlx.mlx_array {
 inline fn layerNorm(x: mlx.mlx_array, w: mlx.mlx_array, b: mlx.mlx_array, eps: f32, s: S) !mlx.mlx_array {
     var o = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_fast_layer_norm(&o, x, w, b, eps, s));
-    return o;
+    return hy3d.keepDtype(o, x, s);
 }
 fn scalarF(v: f32) mlx.mlx_array {
     return mlx.mlx_array_new_float(v);
@@ -2020,7 +2038,7 @@ pub const PaintEngine = struct {
             defer rel_(noise);
             const nsh = [_]c_int{ 12, 4, 64, 64 };
             try mlx.check(mlx.mlx_random_normal(&noise, &nsh, 4, .float32, 0.0, 1.0, key, s));
-            _ = mlx.mlx_array_eval(noise);
+            try mlx.check(mlx.mlx_array_eval(noise));
             const nd = mlx.mlx_array_data_float32(noise) orelse return error.NoData;
             @memcpy(lat_cpu, nd[0..lat_n]);
         }
@@ -2038,8 +2056,8 @@ pub const PaintEngine = struct {
             defer rel_(va);
             const vb = try self.unet.forward(lat_mx, tf, embeds_normal, embeds_position, dino.context, &ref_cache, 1.0, &ropes);
             defer rel_(vb);
-            _ = mlx.mlx_array_eval(va);
-            _ = mlx.mlx_array_eval(vb);
+            try mlx.check(mlx.mlx_array_eval(va));
+            try mlx.check(mlx.mlx_array_eval(vb));
             const da = mlx.mlx_array_data_float32(va) orelse return error.NoData;
             const db = mlx.mlx_array_data_float32(vb) orelse return error.NoData;
             @memcpy(va_cpu, da[0..lat_n]);
@@ -2061,7 +2079,7 @@ pub const PaintEngine = struct {
             defer rel_(z);
             const img = try self.vae.decode(z); // [1,3,H,W] f32 in [-1,1]
             defer rel_(img);
-            _ = mlx.mlx_array_eval(img);
+            try mlx.check(mlx.mlx_array_eval(img));
             const d = mlx.mlx_array_data_float32(img) orelse return error.NoData;
             const hw = @as(usize, vsz) * @as(usize, vsz);
             const out = try alloc.alloc(f32, hw * 3);

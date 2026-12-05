@@ -3,7 +3,8 @@
 //! mean, summed in bf16 as that mean is), and the two-launch decode read: the norm + down launch (`nd`) and the
 //! up + mix launch (`u2` per row, `u2v` vectorized for 8-bit). The decode launches meet the float64 bound with a
 //! forward-error allowance (`host.Val`): they round the norm, SiLU, sigmoid and mix to bf16 after fast-math rsqrt and
-//! exp. `nd` writes bf16 and f32 outputs, so it registers once per dtype. Served on every Apple GPU (M1 and up).
+//! exp. `nd` writes bf16 and f32 outputs, so it registers once per dtype. Served on every Apple GPU (M1 and up),
+//! but the prefill up + mix (NAX only): bit-equal to MLX's quantized up projection then the prefill mix.
 //! CUDA twins (`hc_cuda*.cu`, `hc_prefill_cuda*.cu`): no rig yet, not registered.
 
 const std = @import("std");
@@ -28,13 +29,13 @@ const K = HC * HID;
 const R = 320;
 const EPS: f32 = 1e-6;
 
-/// Threadgroup bytes: `partial[32]` + `inv` (f32).
+/// Threadgroup bytes: `partial[32]`, `inv` and `ipart[32 * HC]` (f32).
 const norm_launch: metal.Launch = .{
     .name = "msv_hc_prefill_norm",
-    .inputs = &.{ "x", "w", "eps", "wo", "wi" },
-    .outputs = &.{ "normed", "stream" },
+    .inputs = &.{ "x", "w", "eps", "wo", "wi", "iw" },
+    .outputs = &.{ "normed", "stream", "raw" },
     .source = kernelSource("kernels/hc/hc_prefill_norm.metal"),
-    .tg_bytes = 132,
+    .tg_bytes = 132 + 4 * 32 * HC,
     .m1 = 1024,
     .m2 = 1024,
 };
@@ -47,6 +48,20 @@ const mix_launch: metal.Launch = .{
     .tg_bytes = 0,
     .m1 = 1024,
     .m2 = 1024,
+};
+
+/// Threadgroup bytes: the weight tile `Ws[64 * 72]` and `half01[64 * 16]` (bf16). NAX only.
+const upmix_launch: metal.Launch = .{
+    .name = "msv_hc_prefill_upmix",
+    .inputs = &.{ "act", "w", "scales", "biases", "xn", "sigtab" },
+    .outputs = &.{"mixed"},
+    .source = kernelSource("kernels/hc/hc_prefill_upmix.metal"),
+    .header = kernelSource("kernels/hc/hc_prefill_nax_header.metal"),
+    .tg_bytes = 2 * 64 * 72 + 2 * 64 * 16,
+    .m1 = 1024,
+    .m2 = 1024,
+    .offline = false,
+    .min_gen = 17,
 };
 
 /// Threadgroup bytes: `xs[H]` (bf16), `npart[8]`, `tgi[8 * HC]` (f32).
@@ -93,22 +108,27 @@ fn u2vLaunch(comptime m: u32) metal.Launch {
 
 // ── prefill norm ──
 
+/// Which outputs a prefill norm registration reads: the normed and written streams, or the inject projection.
+const NormPart = enum { streams, inject };
+
 /// A shape's rows are the streams, `n` the tokens (one batch row), `k` the hidden width: the gates' small shapes
 /// vary the streams (the kernels take 1..8), since the wrappers take more than 16 tokens.
 const PrefillNorm = struct {
     rig: metal.Rig,
     launch: *const metal.Launch,
     wr: bool,
+    part: NormPart,
     arena: std.heap.ArenaAllocator,
     shape: Shape = undefined,
     x: []f64 = &.{},
     w: []f64 = &.{},
     wo: []f64 = &.{},
     wi: []f64 = &.{},
-    args: [5]mlx.mlx_array = undefined,
+    iw: []f64 = &.{},
+    args: [6]mlx.mlx_array = undefined,
 
-    fn init(a: std.mem.Allocator, wr: bool) PrefillNorm {
-        return .{ .rig = metal.Rig.init(a), .launch = &norm_launch, .wr = wr, .arena = .init(a) };
+    fn init(a: std.mem.Allocator, wr: bool, part: NormPart) PrefillNorm {
+        return .{ .rig = metal.Rig.init(a), .launch = &norm_launch, .wr = wr, .part = part, .arena = .init(a) };
     }
 
     pub fn deinit(self: *PrefillNorm) void {
@@ -121,10 +141,11 @@ const PrefillNorm = struct {
         const hc: c_int = @intCast(shape.rows);
         const h: c_int = @intCast(shape.k);
         if (shape.n <= 16 or shape.k % 128 != 0 or shape.k > 4096) return null;
-        var g = metal.Geometry{ .grid = .{ s * hc * @divTrunc(h, 4), 1, 1 }, .tg = .{ @divTrunc(h, 4), 1, 1 } };
+        var g = metal.Geometry{ .grid = .{ s * @divTrunc(h, 4), 1, 1 }, .tg = .{ @divTrunc(h, 4), 1, 1 } };
         g.out(&.{ 1, s, hc, h }, .bfloat16);
         if (self.wr) g.out(&.{ 1, s, hc * h }, .bfloat16) else g.out(&.{ 1, 1, 1 }, .bfloat16);
-        if (!self.wr) g.unread = 0b10;
+        g.out(&.{ 1, s, hc }, .bfloat16);
+        g.unread = if (self.part == .inject) 0b011 else if (self.wr) 0b100 else 0b110;
         g.dtype("T", .bfloat16);
         g.int("H", h);
         g.int("HC", hc);
@@ -145,10 +166,29 @@ const PrefillNorm = struct {
         self.w = try host.uniform(a, rng, width, 0.5, 1.5, .bfloat16);
         self.wo = try host.uniform(a, rng, s * shape.k, -2, 2, .bfloat16);
         self.wi = try host.uniform(a, rng, s * shape.rows, 0, 2, .bfloat16);
+        self.iw = try host.uniform(a, rng, width * shape.rows, -0.05, 0.05, .bfloat16);
         switch (fill) {
             .random => {},
             .nonfinite => host.plant(self.x, s * shape.rows, shape.k),
-            .stress => {
+            .stress => if (self.part == .inject) {
+                // A token's row of all +8 or all -8 norms to +-1 exactly, so normed = +-w. The second half of the
+                // columns mirrors the first with the inject weight negated, but for one more in column 0: each sum is
+                // +-w[0], exact in fp32, after partial sums near 2^15 that fp16 and bf16 cannot hold.
+                const half = width / 2;
+                for (0..s) |t| {
+                    const v: f64 = if (rng.boolean()) 8 else -8;
+                    @memset(self.x[t * width ..][0..width], v);
+                }
+                for (self.w[0..half], self.w[half..]) |*lo, *hi| {
+                    lo.* = @floatFromInt(rng.intRangeAtMost(i32, 1, 4));
+                    hi.* = lo.*;
+                }
+                for (self.iw[0 .. half * shape.rows], self.iw[half * shape.rows ..], 0..) |*lo, *hi, i| {
+                    lo.* = @floatFromInt(rng.intRangeAtMost(i32, 1, 4));
+                    hi.* = -lo.* - @as(f64, if (i < shape.rows) 1 else 0);
+                }
+                @memset(self.wo, 0);
+            } else {
                 for (self.x) |*v| v.* = @floatFromInt(rng.intRangeAtMost(i32, -64, 64));
                 @memset(self.w, 1);
                 @memset(self.wo, 0);
@@ -164,6 +204,7 @@ const PrefillNorm = struct {
             try rig.scalar(EPS),
             if (self.wr) try rig.input(.bfloat16, &.{ 1, S, 1, @intCast(shape.k) }, self.wo) else x,
             if (self.wr) try rig.input(.bfloat16, &.{ 1, S, @intCast(shape.rows), 1 }, self.wi) else x,
+            try rig.input(.bfloat16, &.{ @intCast(width), @intCast(shape.rows) }, self.iw),
         };
         return true;
     }
@@ -173,6 +214,7 @@ const PrefillNorm = struct {
     }
 
     pub fn count(self: *const PrefillNorm) usize {
+        if (self.part == .inject) return self.shape.n * self.shape.rows;
         const n = self.shape.n * self.shape.rows * self.shape.k;
         return if (self.wr) 2 * n else n;
     }
@@ -188,6 +230,7 @@ const PrefillNorm = struct {
     }
 
     fn outputsIn(self: *const PrefillNorm, want: []f64, mag: ?[]f64, acc: ?spec.Accum, order: spec.Order) !void {
+        if (self.part == .inject) return self.injectIn(want, mag, acc, order);
         const h = self.shape.k;
         const rows = self.shape.n * self.shape.rows;
         const v = try self.rig.a.alloc(f64, h);
@@ -208,6 +251,55 @@ const PrefillNorm = struct {
         if (mag) |m| for (m, want) |*o, y| {
             o.* = @abs(y) / 2;
         };
+    }
+
+    /// raw[token, j] = sum over the token's streams of bf16 normed * iw[col, j]; the normed values carry the norm's
+    /// rounding error (`Val`), the sum its own: four values per stream per thread, the simdgroup and partials trees.
+    fn injectIn(self: *const PrefillNorm, want: []f64, mag: ?[]f64, acc: ?spec.Accum, order: spec.Order) !void {
+        const h = self.shape.k;
+        const hc = self.shape.rows;
+        const a = self.rig.a;
+        const xn = try a.alloc(Val, hc * h);
+        defer a.free(xn);
+        const v = try a.alloc(f64, h);
+        defer a.free(v);
+        const sq = try a.alloc(f64, h);
+        defer a.free(sq);
+        const terms = try a.alloc(f64, hc * h);
+        defer a.free(terms);
+        const ss_depth: f64 = @floatFromInt(prefillDepth(self.shape));
+        const depth: f64 = @floatFromInt(4 * hc + 5 + 5);
+        for (0..self.shape.n) |token| {
+            for (0..hc) |st| {
+                const row = token * hc + st;
+                for (v, sq, 0..) |*o, *q, i| {
+                    o.* = self.streamAt(row, i);
+                    q.* = o.* * o.*;
+                }
+                const ss = if (acc) |ac| spec.sumIn(ac, order, sq) else host.sum(sq);
+                const inv = 1 / @sqrt(ss / @as(f64, @floatFromInt(h)) + EPS);
+                // The sum's rounding (halved by the square root), the mean, + eps, precise rsqrt, the product.
+                const rel = spec.gamma(ss_depth, U) / 2 + 4 * U;
+                for (xn[st * h ..][0..h], v, 0..) |*o, x, i| {
+                    const inner = host.round(.bfloat16, .{ .v = x * inv, .e = @abs(x * inv) * rel });
+                    const w = self.w[st * h + i];
+                    o.* = host.round(.bfloat16, .{ .v = inner.v * w, .e = @abs(w) * inner.e });
+                }
+            }
+            for (0..hc) |j| {
+                var e: f64 = 0;
+                var m: f64 = 0;
+                for (terms, xn, 0..) |*t, x, col| {
+                    const iw = self.iw[col * hc + j];
+                    t.* = x.v * iw;
+                    e += @abs(iw) * x.e;
+                    m += @abs(t.*);
+                }
+                const at = token * hc + j;
+                want[at] = if (acc) |ac| spec.sumIn(ac, order, terms) else host.sum(terms);
+                if (mag) |mm| mm[at] = host.allowance(e + spec.gamma(depth, U) * m);
+            }
+        }
     }
 
     pub fn reference(self: *const PrefillNorm, want: []f64, mag: []f64) !void {
@@ -235,10 +327,9 @@ const PrefillNorm = struct {
         const x = self.args;
         var g = ops.Graph.init(self.rig.a, self.rig.stream());
         defer g.deinit();
-        // The inject weight feeds the matmul after the kernel, not the kernel; any [width, hc] stands in.
-        const iw = try g.zeros(&.{ @intCast(self.shape.rows * self.shape.k), @intCast(self.shape.rows) }, .bfloat16);
-        const n = (try hp.norm(self.rig.stream(), x[0], x[1], iw, x[2], 1, @intCast(self.shape.n), if (self.wr) .{ .out = x[3], .inj = x[4] } else null)) orelse return error.Declined;
+        const n = (try hp.norm(self.rig.stream(), x[0], x[1], x[5], x[2], 1, @intCast(self.shape.n), if (self.wr) .{ .out = x[3], .inj = x[4] } else null)) orelse return error.Declined;
         defer n.deinit();
+        if (self.part == .inject) return self.rig.bytesOf(&.{n.raw_inject});
         return if (self.wr) self.rig.bytesOf(&.{ n.normalized, n.stream }) else self.rig.bytesOf(&.{n.normalized});
     }
 };
@@ -340,6 +431,177 @@ const PrefillMix = struct {
 
     fn wrapper(self: *PrefillMix) ![]const u8 {
         const out = (try hp.mix(self.rig.stream(), self.args[0], self.args[1], 1, @intCast(self.shape.n))) orelse return error.Declined;
+        defer _ = mlx.mlx_array_free(out);
+        return self.rig.bytesOf(&.{out});
+    }
+};
+
+// ── prefill up + mix (NAX) ──
+
+/// The up projection with the mix in its epilogue: a shape is `{ tokens, hidden, low rank }`. The kernel serves any
+/// token count; the wrapper takes it where MLX's own up projection runs unsplit (`plainQmmNax`), the served shapes.
+const PrefillUpMix = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch,
+    bits: u32,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    act: []f64 = &.{},
+    xn: []f64 = &.{},
+    tab: []f64 = &.{},
+    uw: host.Quant = undefined,
+    /// The weights as the kernel stages them: f32 `scale * q + bias` rounded to bf16.
+    wb: []f64 = &.{},
+    args: [6]mlx.mlx_array = undefined,
+
+    fn init(a: std.mem.Allocator, bits: u32) PrefillUpMix {
+        return .{ .rig = metal.Rig.init(a), .launch = &upmix_launch, .bits = bits, .arena = .init(a) };
+    }
+
+    pub fn deinit(self: *PrefillUpMix) void {
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    pub fn geometry(self: *const PrefillUpMix, shape: Shape) ?metal.Geometry {
+        if (shape.rows == 0 or shape.n % 16 != 0 or shape.k % 64 != 0) return null;
+        const m: c_int = @intCast(shape.rows);
+        const h: c_int = @intCast(shape.n);
+        var g = metal.Geometry{ .grid = .{ 128 * @divExact(h, 16), @divTrunc(m + 63, 64), 1 }, .tg = .{ 128, 1, 1 } };
+        g.out(&.{ 1, m, h }, .bfloat16);
+        g.dtype("T", .bfloat16);
+        g.int("BITS", self.bits);
+        g.int("R", shape.k);
+        g.int("H", shape.n);
+        return g;
+    }
+
+    pub fn prepare(self: *PrefillUpMix, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const n = shape.rows;
+        const r = shape.k;
+        const width = HC * shape.n;
+        self.act = try host.uniform(a, rng, n * r, -2, 2, .bfloat16);
+        self.xn = try host.uniform(a, rng, n * width, -3, 3, .bfloat16);
+        self.uw = try host.quantize(a, rng, width, r, self.bits, 64, .bfloat16);
+        switch (fill) {
+            .random => {},
+            .nonfinite => {
+                host.plant(self.act, n, r);
+                host.plant(self.xn, n, width);
+            },
+            .stress => {
+                // Gate 4: as the decode up's stress, each up dot is exactly -1 in fp32 (integers 100..200 against
+                // mirrored integer weights past fp16's and bf16's integers), then every later stage is the device's.
+                for (0..n) |t| for (0..r / 2) |k| {
+                    const v: f64 = @floatFromInt(rng.intRangeAtMost(i32, 100, 200));
+                    self.act[t * r + k] = v;
+                    self.act[t * r + k + r / 2] = v + @as(f64, if (k == 0) 1 else 0);
+                };
+                for (self.xn) |*v| v.* = @floatFromInt(rng.intRangeAtMost(i32, -8, 8));
+                try integerWeights(a, rng, &self.uw, width, r, self.bits, 64, true);
+            },
+        }
+        self.wb = try a.alloc(f64, self.uw.w.len);
+        for (self.wb, self.uw.w) |*o, w| o.* = host.rt(.bfloat16, host.rt(.float32, w));
+        const rig = &self.rig;
+        rig.reset();
+        self.tab = try host.read(a, try hp.sigmoidTable(rig.stream()), rig.stream());
+        const wr: c_int = @intCast(width);
+        self.args = .{
+            try rig.input(.bfloat16, &.{ @intCast(n), @intCast(r) }, self.act),
+            try rig.input(.uint32, &.{ wr, @intCast(r * self.bits / 32) }, self.uw.words),
+            try rig.input(.bfloat16, &.{ wr, @intCast(r / 64) }, self.uw.scales),
+            try rig.input(.bfloat16, &.{ wr, @intCast(r / 64) }, self.uw.biases),
+            try rig.input(.bfloat16, &.{ 1, @intCast(n), HC, @intCast(shape.n) }, self.xn),
+            try rig.input(.bfloat16, &.{65536}, self.tab),
+        };
+        return true;
+    }
+
+    pub fn run(self: *PrefillUpMix) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const PrefillUpMix) usize {
+        return self.shape.rows * self.shape.n;
+    }
+
+    /// The table's sigmoid of `u` rounded to bf16, and how far it can move while the device's `u` stays within `u.e`.
+    fn sig(self: *const PrefillUpMix, u: Val) Val {
+        const at = struct {
+            fn f(tab: []const f64, x: f64) f64 {
+                return tab[spec.toBf16(@floatCast(x))];
+            }
+        }.f;
+        const v = at(self.tab, u.v);
+        if (u.e == 0 or !std.math.isFinite(u.v)) return .{ .v = v };
+        return .{ .v = v, .e = @max(@abs(at(self.tab, u.v + u.e) - v), @abs(at(self.tab, u.v - u.e) - v)) };
+    }
+
+    /// Each up dot in fp32 (MLX's tile loop, 16-deep MMA slices) rounded to bf16, the table's sigmoid, the bf16
+    /// product, the streams summed in bf16 in stream order, times 1 / 4.
+    fn outputsIn(self: *const PrefillUpMix, want: []f64, mag: ?[]f64, acc: ?spec.Accum, order: spec.Order) !void {
+        const a = self.rig.a;
+        const h = self.shape.n;
+        const r = self.shape.k;
+        const terms = try a.alloc(f64, r);
+        defer a.free(terms);
+        for (0..self.shape.rows) |t| {
+            const x = self.act[t * r ..][0..r];
+            for (0..h) |j| {
+                var value = Val.exact(0);
+                for (0..HC) |s| {
+                    const w = self.wb[(s * h + j) * r ..][0..r];
+                    var dot: f64 = undefined;
+                    var m: f64 = undefined;
+                    if (acc) |ac| {
+                        for (terms, x, w) |*o, xv, wv| o.* = xv * wv;
+                        dot = spec.sumIn(ac, order, terms);
+                        m = host.sumAbs(terms);
+                    } else {
+                        const d = host.dot(x, w);
+                        dot = d[0];
+                        m = d[1];
+                    }
+                    const u = host.round(.bfloat16, .{ .v = dot, .e = spec.gamma(@floatFromInt(r), U) * m });
+                    const g = self.sig(u);
+                    const xv = self.xn[(t * HC + s) * h + j];
+                    const p = host.round(.bfloat16, .{ .v = g.v * xv, .e = @abs(xv) * g.e });
+                    value = if (s == 0) p else host.round(.bfloat16, .{ .v = p.v + value.v, .e = p.e + value.e });
+                }
+                want[t * h + j] = value.v * 0.25;
+                if (mag) |mg| mg[t * h + j] = host.allowance(0.25 * value.e);
+            }
+        }
+    }
+
+    pub fn reference(self: *const PrefillUpMix, want: []f64, mag: []f64) !void {
+        try self.outputsIn(want, mag, null, .sequential);
+    }
+
+    pub fn simulate(self: *const PrefillUpMix, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+        try self.outputsIn(out, null, acc, order);
+    }
+
+    pub fn replaced(self: *PrefillUpMix) ![]const u8 {
+        var g = ops.Graph.init(self.rig.a, self.rig.stream());
+        defer g.deinit();
+        const x = self.args;
+        const up = try g.qmm(x[0], x[1], x[2], x[3], 64, @intCast(self.bits));
+        const out = (try hp.mix(self.rig.stream(), up, x[4], 1, @intCast(self.shape.rows))) orelse return error.Declined;
+        defer _ = mlx.mlx_array_free(out);
+        return self.rig.bytesOf(&.{out});
+    }
+
+    fn wrapper(self: *PrefillUpMix) ![]const u8 {
+        const x = self.args;
+        const out = (try hp.upMix(self.rig.stream(), x[0], x[1], x[2], x[3], x[4], self.bits, 64, 1, @intCast(self.shape.rows))) orelse return error.Declined;
         defer _ = mlx.mlx_array_free(out);
         return self.rig.bytesOf(&.{out});
     }
@@ -593,16 +855,12 @@ const Up = struct {
         self.arena.deinit();
     }
 
-    fn sgs(rows: usize) c_int {
-        return if (rows == 1) 16 else 8;
-    }
-
     pub fn geometry(self: *const Up, shape: Shape) ?metal.Geometry {
         const c = self.cfg;
         const rows: c_int = @intCast(shape.rows);
         if (shape.rows < 1 or shape.rows > 16) return null;
         var g: metal.Geometry = if (self.vec)
-            .{ .grid = .{ 32 * sgs(shape.rows) * @divExact(HID, 2 * sgs(shape.rows)), 1, 1 }, .tg = .{ 32 * sgs(shape.rows), 1, 1 } }
+            .{ .grid = .{ 32 * hd2.UPV_SGS * @divExact(HID, 2 * hd2.UPV_SGS), 1, 1 }, .tg = .{ 32 * hd2.UPV_SGS, 1, 1 } }
         else
             .{ .grid = .{ 32 * 16, HID / 16, rows }, .tg = .{ 32 * 16, 1, 1 } };
         g.out(&.{rows * HID}, .bfloat16);
@@ -617,7 +875,7 @@ const Up = struct {
         g.int("INJ", @intFromBool(c.inj));
         if (self.vec) {
             g.int("ROWS", rows);
-            g.int("SGS", sgs(shape.rows));
+            g.int("SGS", hd2.UPV_SGS);
         } else g.int("COLS", 16);
         return g;
     }
@@ -763,6 +1021,7 @@ fn mixDepth(shape: Shape) usize {
 }
 
 const prefill_shapes: []const Shape = &.{ .{ .rows = HC, .n = 17, .k = HID }, .{ .rows = HC, .n = 64, .k = HID } };
+const upmix_shapes: []const Shape = &.{.{ .rows = 65, .n = 2048, .k = 256 }};
 const decode_rows: []const Shape = &.{ .{ .rows = 1, .n = R, .k = K }, .{ .rows = 4, .n = R, .k = K }, .{ .rows = 16, .n = R, .k = K } };
 const decode_one: []const Shape = &.{.{ .rows = 1, .n = R, .k = K }};
 
@@ -807,8 +1066,16 @@ const upv8 = u2vLaunch(576);
 
 pub fn register(set: *kc.Set) !void {
     const a = set.a;
-    try set.add(PrefillNorm, .init(a, false), prefillNormSpec("hc_prefill_norm bf16", false), null);
-    try set.add(PrefillNorm, .init(a, true), prefillNormSpec("hc_prefill_norm bf16 (pending write)", true), null);
+    try set.add(PrefillNorm, .init(a, false, .streams), prefillNormSpec("hc_prefill_norm bf16", false), null);
+    try set.add(PrefillNorm, .init(a, true, .streams), prefillNormSpec("hc_prefill_norm bf16 (pending write)", true), null);
+    try set.add(PrefillNorm, .init(a, true, .inject), .{
+        .name = "hc_prefill_norm bf16 (inject projection)",
+        .accum = .f32,
+        // The reference carries the norm's rounding and the sums' as its allowance (`host.allowance`).
+        .depth = host.depthOne,
+        .out = .bf16,
+        .served = prefill_shapes,
+    }, null);
     try set.add(PrefillMix, .init(a), .{
         .name = "hc_prefill_mix bf16",
         // MLX's mean over the bf16 streams accumulates in bf16; the kernel reproduces it.
@@ -818,6 +1085,13 @@ pub fn register(set: *kc.Set) !void {
         .replaces = "sigmoid -> multiply -> mean",
         .served = prefill_shapes,
     }, null);
+    // Qwen4's hidden 2048 and low rank 256, at the fewest tokens the wrapper takes; one registration per width.
+    inline for (.{ 4, 5, 6, 8 }) |bits| {
+        var up_mix = decodeSpec(std.fmt.comptimePrint("hc_prefill_upmix {d}-bit g64 (NAX)", .{bits}), .bf16, upmix_shapes, .{});
+        up_mix.replaces = "quantized_matmul -> hc_prefill_mix";
+        up_mix.nax = true;
+        try set.add(PrefillUpMix, .init(a, bits), up_mix, null);
+    }
     const exact: spec.Sums = .{};
     try set.add(Nd, .init(a, &nd8, .{ .bits = 8 }, .streams), decodeSpec("hc_read_nd 8-bit (normed + written streams)", .bf16, decode_rows, norm_sums), null);
     try set.add(Nd, .init(a, &nd8, .{ .bits = 8 }, .partials), decodeSpec("hc_read_nd 8-bit (down + inject partials)", .f32, decode_rows, exact), null);
@@ -862,8 +1136,8 @@ fn decodeDrift(a: std.mem.Allocator, nd: *Nd, up: *Up, rows: usize) !void {
 test "kernel contract hc: each declared launch is the shipped wrapper's, byte for byte" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = std.testing.allocator;
-    for ([_]bool{ false, true }) |wr| {
-        var n = PrefillNorm.init(a, wr);
+    for ([_]bool{ false, true }, [_]NormPart{ .streams, .inject }) |wr, part| {
+        var n = PrefillNorm.init(a, wr, part);
         defer n.deinit();
         try std.testing.expect(try n.prepare(prefill_shapes[0], .random, 3));
         try n.run();
@@ -875,6 +1149,15 @@ test "kernel contract hc: each declared launch is the shipped wrapper's, byte fo
         var m = PrefillMix.init(a);
         defer m.deinit();
         try std.testing.expect(try m.prepare(prefill_shapes[0], .random, 4));
+        try m.run();
+        const ours = try a.dupe(u8, m.rig.outputBytes());
+        defer a.free(ours);
+        try std.testing.expectEqualSlices(u8, try m.wrapper(), ours);
+    }
+    if (@import("../../../mlx/device.zig").naxAvailable()) {
+        var m = PrefillUpMix.init(a, 8);
+        defer m.deinit();
+        try std.testing.expect(try m.prepare(upmix_shapes[0], .random, 5));
         try m.run();
         const ours = try a.dupe(u8, m.rig.outputBytes());
         defer a.free(ours);

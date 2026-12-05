@@ -156,7 +156,7 @@ fn loadLayer(m: *Loaded, r: *reader.Reader, c: *const config.Config, i: u32) !Mo
             var k = try r.proj(try r.name(&nb, "layers.{d}.self_attn.k_proj", .{i}), hidden);
             var v = try r.proj(try r.name(&nb, "layers.{d}.self_attn.v_proj", .{i}), hidden);
             const o = try r.proj(try r.name(&nb, "layers.{d}.self_attn.out_proj", .{i}), c.num_attention_heads * c.head_dim);
-            const qkv = if (q.s.ctx != null) try reader.join(&m.owned, &.{ &q, &k, &v }, s) else b.linear.Joined{};
+            const qkv = if (q.s.ctx != null) try reader.join(r, &m.owned, &.{ &q, &k, &v }) else b.linear.Joined{};
             for ([_]Linear{ q, k, v, o }) |l| try m.owned.linear(l);
             const q_norm = try r.share(try r.name(&nb, "layers.{d}.self_attn.q_layernorm.weight", .{i}));
             try m.owned.own(q_norm);
@@ -219,7 +219,7 @@ fn mlpOf(m: *Loaded, r: *reader.Reader, c: *const config.Config, i: u32) !Mlp.We
     var gate = try r.proj(try r.name(&nb, "layers.{d}.feed_forward.{s}", .{ i, keys[0] }), hidden);
     var up = try r.proj(try r.name(&nb, "layers.{d}.feed_forward.{s}", .{ i, keys[1] }), hidden);
     const down = try r.proj(try r.name(&nb, "layers.{d}.feed_forward.{s}", .{ i, keys[2] }), c.intermediate_size);
-    const gu = if (gate.s.ctx != null) try reader.join(&m.owned, &.{ &gate, &up }, r.s) else b.linear.Joined{};
+    const gu = if (gate.s.ctx != null) try reader.join(r, &m.owned, &.{ &gate, &up }) else b.linear.Joined{};
     for ([_]Linear{ gate, up, down }) |l| try m.owned.linear(l);
     return .{ .first = .{ .gate = gate, .up = up, .down = down, .gu = gu } };
 }

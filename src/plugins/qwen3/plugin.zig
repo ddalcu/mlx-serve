@@ -150,7 +150,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     } else {
         m.body = .{ .dense = .{ .base = .{ .weights = undefined, .shared = shared, .a = gpa, .s = s, .placeholders = ctx.parsed.placeholder_ids }, .layers = &.{} } };
         errdefer m.release();
-        try loadDense(m, &r, c, s);
+        try loadDense(m, &r, c);
     }
     return m;
 }
@@ -162,7 +162,7 @@ fn norm(m: *Loaded, r: *ld.Reader, comptime leaf: []const u8, i: usize) !Array {
     return a;
 }
 
-fn loadDense(m: *Loaded, r: *ld.Reader, c: *const config.Config, s: mlx.mlx_stream) !void {
+fn loadDense(m: *Loaded, r: *ld.Reader, c: *const config.Config) !void {
     const d = &m.body.dense;
     d.layers = try gpa.alloc(Dense.Layer, c.num_hidden_layers);
     const freqs = try ropeFreqs(m, c);
@@ -177,8 +177,8 @@ fn loadDense(m: *Loaded, r: *ld.Reader, c: *const config.Config, s: mlx.mlx_stre
         var gate = try r.proj(try r.name(&nb, "layers.{d}.mlp.gate_proj", .{i}), hidden);
         var up = try r.proj(try r.name(&nb, "layers.{d}.mlp.up_proj", .{i}), hidden);
         const down = try r.proj(try r.name(&nb, "layers.{d}.mlp.down_proj", .{i}), c.intermediate_size);
-        const qkv = if (q.s.ctx != null) try ld.join(&m.owned, &.{ &q, &k, &v }, s) else b.linear.Joined{};
-        const gu = if (gate.s.ctx != null) try ld.join(&m.owned, &.{ &gate, &up }, s) else b.linear.Joined{};
+        const qkv = if (q.s.ctx != null) try ld.join(r, &m.owned, &.{ &q, &k, &v }) else b.linear.Joined{};
+        const gu = if (gate.s.ctx != null) try ld.join(r, &m.owned, &.{ &gate, &up }) else b.linear.Joined{};
         for ([_]Linear{ q, k, v, o, gate, up, down }) |l| try m.owned.linear(l);
         L.* = .{
             .input_norm = try norm(m, r, "input_layernorm.weight", i),

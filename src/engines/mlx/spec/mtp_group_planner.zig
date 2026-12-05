@@ -38,6 +38,41 @@ pub const History = struct {
     }
 };
 
+/// Probe rounds that calibrate the narrow widths, and after which a request probes no more.
+pub const PROBES_NARROW: u8 = 12;
+pub const PROBES_DONE: u8 = 16;
+/// A request this close to its budget does not calibrate: its probe would outlive the request.
+pub const PROBE_MIN_REMAINING: u32 = 32;
+
+/// Trials per depth a new request inherits: enough for `choose`, few enough that its own rounds take over.
+pub const PRIOR_TRIALS: u16 = 8;
+
+/// The model's calibration, pooled over every request's grouped rounds: a new request starts from it
+/// instead of probing alone, which a short request never finishes.
+pub const Calibration = struct {
+    history: History = .{},
+    probes: u8 = 0,
+
+    pub const Seed = struct { history: History, probes: u8 };
+
+    pub fn observe(self: *Calibration, drafted: u32, retained: u32, probes: u8) void {
+        self.history.observe(drafted, retained);
+        self.probes = @max(self.probes, probes);
+    }
+
+    pub fn seed(self: Calibration) Seed {
+        var history: History = .{};
+        for (self.history.trials, self.history.accepted, 0..) |trials, accepted, j| {
+            if (trials == 0) continue;
+            const weight = @min(trials, PRIOR_TRIALS);
+            history.trials[j] = weight;
+            history.accepted[j] = @intCast((@as(u32, accepted) * weight + trials / 2) / trials);
+        }
+        // The wide probe is for a request whose narrow widths lost; a seeded one at a new group size is only unpriced.
+        return .{ .history = history, .probes = if (self.probes >= PROBES_NARROW) PROBES_DONE else self.probes };
+    }
+};
+
 pub const Row = struct {
     history: *const History,
     cap: u8 = 4,
@@ -316,6 +351,27 @@ test "declines unmeasured rounds and row counts above eight" {
     try testing.expectEqual(@as(usize, 0), fixture.calls);
 }
 
+test "a new request starts from the model's calibration, weighted as a prior" {
+    var model: Calibration = .{};
+    model.observe(4, 3, 5);
+    try testing.expectEqual(@as(u8, 5), model.seed().probes);
+    for (0..200) |_| model.observe(4, 3, 12);
+    const seeded = model.seed();
+    try testing.expectEqual(PROBES_DONE, seeded.probes);
+    for (0..3) |j| try testing.expectEqual(PRIOR_TRIALS, seeded.history.trials[j]);
+    try testing.expectEqual(@as(u16, 0), seeded.history.accepted[3]);
+    try testing.expect(seeded.history.trials[3] > 0);
+    // A prior the request's own rounds outweigh quickly.
+    try testing.expect(seeded.history.expected(3) > 3.5);
+    var own = seeded.history;
+    for (0..16) |_| own.observe(4, 0);
+    try testing.expect(own.expected(3) < 2.5);
+    // An empty model seeds an empty request.
+    const empty = (Calibration{}).seed();
+    try testing.expectEqual(@as(u8, 0), empty.probes);
+    try testing.expectEqual(@as(u16, 0), empty.history.trials[0]);
+}
+
 pub const Action = enum { plain, prime, speculate };
 
 pub fn action(width: u8, hidden_stale: bool) Action {
@@ -323,13 +379,13 @@ pub fn action(width: u8, hidden_stale: bool) Action {
 }
 
 pub fn probeWidth(rounds: u8, remaining: u32, cap: u8) ?u8 {
-    if (remaining < 96 or rounds >= 16) return null;
-    const width: u8 = if (rounds < 4) 1 else if (rounds < 12) 2 else 4;
+    if (remaining < PROBE_MIN_REMAINING or rounds >= PROBES_DONE) return null;
+    const width: u8 = if (rounds < 4) 1 else if (rounds < PROBES_NARROW) 2 else 4;
     return if (width <= cap) width else null;
 }
 
 pub fn shouldProbe(decision: Decision, rounds: u8) bool {
-    if (rounds < 12) return true;
+    if (rounds < PROBES_NARROW) return true;
     for (decision.widths[0..decision.n]) |width| if (width > 0) return false;
     return true;
 }
@@ -340,7 +396,7 @@ pub const Recovery = struct {
     burst: u8 = 0,
 
     pub fn width(self: Recovery, completed: u32, remaining: u32, cap: u8, probes: u8) ?u8 {
-        if (probes < 12 or remaining < 96 or cap == 0 or self.rounds >= 8) return null;
+        if (probes < PROBES_NARROW or remaining < 96 or cap == 0 or self.rounds >= 8) return null;
         if (self.burst == 0 and completed -| self.last_spec_tokens < 48) return null;
         return @min(2, cap);
     }
@@ -367,7 +423,8 @@ test "calibration is bounded and declines near the token budget" {
     try testing.expectEqual(@as(?u8, 2), probeWidth(11, 300, 4));
     try testing.expectEqual(@as(?u8, 4), probeWidth(12, 300, 4));
     try testing.expect(probeWidth(16, 300, 4) == null);
-    try testing.expect(probeWidth(0, 95, 4) == null);
+    try testing.expectEqual(@as(?u8, 1), probeWidth(0, 32, 4));
+    try testing.expect(probeWidth(0, 31, 4) == null);
     try testing.expect(probeWidth(4, 300, 1) == null);
     try testing.expect(probeWidth(12, 300, 2) == null);
 }

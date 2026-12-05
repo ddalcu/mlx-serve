@@ -62,6 +62,14 @@ fn apply(kernel: mlx.mlx_fast_metal_kernel, inputs: []const mlx.mlx_array, out_s
 
 pub const Bank = struct { w: mlx.mlx_array, s: mlx.mlx_array, b: mlx.mlx_array };
 
+/// The affine widths the kernels read: a lane's 16 codes are whole words (2/4/8) or BITS ushorts (3/5/6).
+pub fn servesBits(bits: c_int) bool {
+    return switch (bits) {
+        2, 3, 4, 5, 6, 8 => true,
+        else => false,
+    };
+}
+
 /// One-expert views of a layer's banks, bound in place of them: MLX bills a command buffer for the
 /// `data_size` of every array a kernel binds, and a whole bank (419 MB) forced a commit per kernel.
 /// The kernels address experts from the buffer pointer, so the view only changes the billing.
@@ -119,7 +127,7 @@ pub fn decode(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, down: B
     const gs: c_int = @intCast(group_size);
     if (hidden <= 0 or inter <= 0 or @rem(gsh[2] * 32, hidden) != 0) return null;
     const bits: c_int = @divExact(gsh[2] * 32, hidden);
-    if ((bits != 3 and bits != 4) or dsh[2] * 32 != inter * bits) return null;
+    if (!servesBits(bits) or dsh[2] * 32 != inter * bits) return null;
     if (@rem(hidden, gs) != 0 or @rem(inter, gs) != 0 or @rem(inter, ROWS * SGS) != 0 or @rem(hidden, ROWS * SGS) != 0) return null;
     if (@rem(hidden, 16) != 0 or @rem(inter, 16) != 0) return null;
     const xsh = mlx.getShape(x);
@@ -226,6 +234,15 @@ test "moe affine-4 decode: no worse than the per-slot gather kernels against the
     try routedDecodeCase(4, 64, 2560, 640, 10);
     try routedDecodeCase(3, 64, 2048, 768, 8);
     try routedDecodeCase(3, 32, 2048, 768, 8);
+}
+
+test "moe affine decode: 2/5/6/8-bit banks are no worse than the per-slot gather kernels against the f32 truth" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    try routedDecodeCase(8, 64, 2048, 512, 8);
+    try routedDecodeCase(8, 32, 2048, 512, 8);
+    try routedDecodeCase(6, 64, 2048, 512, 8);
+    try routedDecodeCase(5, 64, 2048, 512, 8);
+    try routedDecodeCase(2, 64, 2048, 512, 8);
 }
 
 fn routedDecodeCase(comptime bits: u32, comptime group_size: u32, comptime H: c_int, comptime I: c_int, comptime TOPK: c_int) !void {
@@ -508,7 +525,7 @@ fn ungatedFoldCase(comptime bits: c_int, comptime H: c_int, comptime I: c_int, c
     try testing.expect(rms_f <= rms_c * 1.15 + 1e-6);
 }
 
-test "moe affine-4 decode: declines unsupported or mismatched bit-widths" {
+test "moe affine-4 decode: declines mismatched bit-widths" {
     if (mlx.noGpuBackend()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0xA4DC);
@@ -563,9 +580,8 @@ test "moe affine-4 decode: declines unsupported or mismatched bit-widths" {
     // Positive control: 3/3/3 at the same geometry succeeds.
     const ok3 = (try decode(s, x, qb[4].b, qb[4].b, qb[5].b, null, null, null, inds, scores, sigtab, 64)) orelse return error.DecodeDeclined;
     defer _ = mlx.mlx_array_free(ok3);
-    // 2-bit and 8-bit routed banks decline.
-    try testing.expect((try decode(s, x, qb[0].b, qb[0].b, qb[1].b, null, null, null, inds, scores, sigtab, 64)) == null);
-    try testing.expect((try decode(s, x, qb[2].b, qb[2].b, qb[3].b, null, null, null, inds, scores, sigtab, 64)) == null);
+    // 2-bit gate+up with an 8-bit down declines.
+    try testing.expect((try decode(s, x, qb[0].b, qb[0].b, qb[3].b, null, null, null, inds, scores, sigtab, 64)) == null);
     // Mismatched gate/up (3-bit) vs down (4-bit) declines.
     try testing.expect((try decode(s, x, qb[4].b, qb[4].b, qb[6].b, null, null, null, inds, scores, sigtab, 64)) == null);
     // 3-bit routed with 4-bit ungated shared declines.

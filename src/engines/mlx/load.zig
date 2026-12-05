@@ -890,6 +890,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         );
         entry.prefix_cache = new_hc;
         entry.prefix_cache.?.qsa_history_required = params.config.indexer_budget != 0;
+        entry.prefix_cache.?.native_quiet_ms = prefix_cache_mod.HotPrefixCache.MODULE_QUIET_MS;
         // Checkpoint-retention arch gate, mirrored once: `HotPrefixCache`/`DiskTier` never
         // see a ModelConfig. The ungated value names the previous behaviour at each site.
         entry.prefix_cache.?.cp_thin = if (params.config.longCtxGated()) .min_span_recency else .min_span;
