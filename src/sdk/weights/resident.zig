@@ -61,6 +61,33 @@ pub const Weights = struct {
         };
     }
 
+    /// With the memory accounts on (`mlx/accounts.zig`), reads every tensor now, so its buffer lands in the account
+    /// the load runs in, not in whichever forward first touches it. `skip` keeps a tensor lazy (a streamed pack's
+    /// routed experts). Nothing happens with the accounts off.
+    pub fn materialize(self: *const Weights, skip: ?*const fn ([]const u8) bool) !void {
+        if (!@import("../../mlx/accounts.zig").on()) return;
+        var batch: [256]mlx.mlx_array = undefined;
+        var n: usize = 0;
+        var it = self.map.iterator();
+        while (it.next()) |e| {
+            if (skip) |f| if (f(e.key_ptr.*)) continue;
+            batch[n] = e.value_ptr.*;
+            n += 1;
+            if (n == batch.len) {
+                try evalAll(batch[0..n]);
+                n = 0;
+            }
+        }
+        try evalAll(batch[0..n]);
+    }
+
+    fn evalAll(xs: []const mlx.mlx_array) !void {
+        if (xs.len == 0) return;
+        const v = mlx.mlx_vector_array_new_data(xs.ptr, xs.len);
+        defer _ = mlx.mlx_vector_array_free(v);
+        try mlx.check(mlx.mlx_eval(v));
+    }
+
     pub fn deinit(self: *Weights) void {
         var it = self.map.iterator();
         while (it.next()) |entry| {

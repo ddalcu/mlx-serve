@@ -1100,12 +1100,21 @@ pub fn loadMap(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
 }
 
 /// `lend`: the plugin is handed `map` (`LoadCtx.weights`), else null.
+const streamed = @import("../../../sdk/weights/streamed.zig");
+
 fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir: []const u8, s: mlx.mlx_stream, map: model.Weights, lend: bool) !Transformer {
     const b = config.plugin.?;
     var res = Resident.adopt(map);
     // The model holds its own references: the map's go once the plugin has read it.
     defer res.deinit();
     try quantizeHead(&res.weights, b, config, s);
+    // With the memory accounts on, the pack's tensors are read here, in the load's model account; a streamed pack's
+    // routed experts stay lazy.
+    if (@import("../../../mlx/accounts.zig").on()) {
+        var probe: [128]u8 = undefined;
+        const streams = b.parsed.caps.streamed_weights or streamed.Setting.parse(loadSettings(&probe, config)) != null;
+        try res.weights.materialize(if (streams) &streamed.expertTensor else null);
+    }
     const src = res.source();
     var fs = try FsPackDir.open(io, model_dir);
     defer fs.close();

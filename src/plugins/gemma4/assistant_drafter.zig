@@ -592,6 +592,7 @@ pub fn loadDrafter(
 
     var weights = try model_mod.loadWeights(io, allocator, model_dir);
     defer weights.deinit();
+    try weights.materialize(null);
 
     if (weights.get("pre_projection.scales") != null) {
         log.info("[drafter] quantized checkpoint — dequantizing to bf16\n", .{});

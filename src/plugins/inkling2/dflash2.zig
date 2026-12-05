@@ -165,6 +165,7 @@ pub const Drafter = struct {
         var path: [std.fs.max_path_bytes]u8 = undefined;
         var w = try wload.loadWeightsSingleFile(gpa, try std.fmt.bufPrint(&path, "{s}/model.safetensors", .{dir}));
         defer w.deinit();
+        try w.materialize(null);
         const d = try gpa.create(Drafter);
         errdefer gpa.destroy(d);
         d.* = .{ .cfg = cfg, .hidden = hidden, .s = s };
