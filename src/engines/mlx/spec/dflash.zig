@@ -1386,6 +1386,7 @@ fn policyArm(arm: PolicyArm, serial: []const u32) !dflash_policy.PositionStats {
     if (arm.copy) try testing.expect(gen.dflash_copies > 0);
     try testing.expect(!gen.spec_disabled_runtime);
     try testing.expectEqual(@as(usize, want), got.items.len);
+    try testing.expectEqual(want, gen.completion_tokens);
     if (!arm.sampled) for (reference, got.items) |a, b| try testing.expectEqual(a, b);
     // The scheduler settles the context to the committed prefix, whatever lookahead the run ended on.
     const committed = prompt.len + gen.generated_ids.items.len - gen.unforwarded_tail;
@@ -1424,7 +1425,8 @@ test "dflash: the round policy runs plain rounds between drafted ones, the strea
     // The v1 block drafter verifies its whole block (greedy and sampled).
     const v1 = try policyArm(.{ .v2 = false }, &serial);
     try testing.expect(v1.rows[4] > 0);
-    _ = try policyArm(.{ .v2 = false, .sampled = true }, &serial);
+    const v1_sampled = try policyArm(.{ .v2 = false, .sampled = true }, &serial);
+    try testing.expect(v1_sampled.rows[4] > 0);
     // The DFlash2 selector: two rows of a three-draft block, then the whole block once it is trusted.
     const two = try policyArm(.{ .v2 = true, .pin_rows = 2 }, &serial);
     try testing.expect(two.rows[2] > 0 and two.rows[3] == 0 and two.rows[4] == 0);
