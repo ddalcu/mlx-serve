@@ -62,7 +62,6 @@ pub const LayerType = enum {
 
 pub const TargetHiddenReduction = enum {
     none,
-    stream_mean,
     next_layer_mix,
 };
 
@@ -342,8 +341,6 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !D
         if (thr == .string) {
             if (std.mem.eql(u8, thr.string, "next_layer_mix")) {
                 target_hidden_reduction = .next_layer_mix;
-            } else if (std.mem.eql(u8, thr.string, "stream_mean")) {
-                target_hidden_reduction = .stream_mean;
             } else if (std.mem.eql(u8, thr.string, "none")) {
                 target_hidden_reduction = .none;
             } else {
@@ -3041,17 +3038,6 @@ test "dflash: a config declaring is_causal true parses and enables block-causal 
     defer cfg.deinit(allocator);
     try testing.expect(cfg.is_causal);
     try testing.expectEqual(TargetHiddenReduction.next_layer_mix, cfg.target_hidden_reduction);
-
-    const stream_mean_json =
-        \\{"model_type":"qwen3","is_causal":false,
-        \\ "dflash_config":{"block_size":4,"mask_token_id":7,"target_layer_ids":[1,3],"target_hidden_reduction":"stream_mean"},
-        \\ "hidden_size":64,"num_hidden_layers":1,"num_attention_heads":4,"head_dim":16,
-        \\ "intermediate_size":128,"rms_norm_eps":1e-5,
-        \\ "layer_types":["full_attention"]}
-    ;
-    var sm = try parseConfigFromJson(allocator, stream_mean_json);
-    defer sm.deinit(allocator);
-    try testing.expectEqual(TargetHiddenReduction.stream_mean, sm.target_hidden_reduction);
 
     const bad_thr_json =
         \\{"model_type":"qwen3","is_causal":false,
