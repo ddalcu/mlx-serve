@@ -62,13 +62,10 @@ for (int k0 = k_begin; k0 < k_end; k0 += BK) {
     float bias = float(biases[n_global * K_by_gs + (k0 / GS)]);
 
     if constexpr (BITS == 4) {
+        const uint2 p2 = *(const device uint2*)wp;
         _Pragma("unroll")
         for (int pack = 0; pack < 2; ++pack) {
-            uint32_t p =
-                uint32_t(wp[pack * 4 + 0]) |
-                (uint32_t(wp[pack * 4 + 1]) << 8) |
-                (uint32_t(wp[pack * 4 + 2]) << 16) |
-                (uint32_t(wp[pack * 4 + 3]) << 24);
+            uint32_t p = (pack == 0) ? p2.x : p2.y;
             _Pragma("unroll")
             for (int ki = 0; ki < 8; ++ki) {
                 uint32_t q = (p >> (ki * 4)) & 0xFu;
@@ -108,12 +105,28 @@ for (int k0 = k_begin; k0 < k_end; k0 += BK) {
         }
     } else {
         static_assert(BITS == 8, "unsupported NAX affine width");
-        _Pragma("unroll")
-        for (int ki = 0; ki < BK; ++ki) {
-            uint32_t q = uint32_t(wp[ki]);
-            B_tile[sg_id][ki * BN + int(lane)] =
-                T(float(q) * scale + bias);
-        }
+        const uint4 q4 = *(const device uint4*)wp;
+        const uchar4 b0 = as_type<uchar4>(q4.x);
+        const uchar4 b1 = as_type<uchar4>(q4.y);
+        const uchar4 b2 = as_type<uchar4>(q4.z);
+        const uchar4 b3 = as_type<uchar4>(q4.w);
+        threadgroup T* dst = &B_tile[sg_id][int(lane)];
+        dst[0 * BN] = T(float(b0.x) * scale + bias);
+        dst[1 * BN] = T(float(b0.y) * scale + bias);
+        dst[2 * BN] = T(float(b0.z) * scale + bias);
+        dst[3 * BN] = T(float(b0.w) * scale + bias);
+        dst[4 * BN] = T(float(b1.x) * scale + bias);
+        dst[5 * BN] = T(float(b1.y) * scale + bias);
+        dst[6 * BN] = T(float(b1.z) * scale + bias);
+        dst[7 * BN] = T(float(b1.w) * scale + bias);
+        dst[8 * BN] = T(float(b2.x) * scale + bias);
+        dst[9 * BN] = T(float(b2.y) * scale + bias);
+        dst[10 * BN] = T(float(b2.z) * scale + bias);
+        dst[11 * BN] = T(float(b2.w) * scale + bias);
+        dst[12 * BN] = T(float(b3.x) * scale + bias);
+        dst[13 * BN] = T(float(b3.y) * scale + bias);
+        dst[14 * BN] = T(float(b3.z) * scale + bias);
+        dst[15 * BN] = T(float(b3.w) * scale + bias);
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
 

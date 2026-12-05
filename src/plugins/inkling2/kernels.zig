@@ -1908,6 +1908,7 @@ pub fn experts(g: *Graph, L: *const Layer, cfg: *const Config, m: *const Middle,
 }
 
 fn expertsWithConsts(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*const layers.Consts, m: *const Middle, kp: Array, vp: Array, st: Array, open: ?*Open) !Tail {
+    if (try @import("moe_verify_nax.zig").forward(g, L, cfg, consts, m, kp, vp, st, open)) |tail| return tail;
     const dt = ops.dtype(m.x);
     const s = ops.shape(m.x)[1];
     const top_k: c_int = @intCast(cfg.top_k);
@@ -2116,77 +2117,23 @@ pub fn sampleAndAcceptTree(
     stops: []const u32,
     tree_in: ?SampleTreeIn,
 ) !Array {
-    const b: c_int = @intCast(lanes.len);
-    const total_rows: c_int = b * w;
-    const flat_logits = try g.reshape(logits, &.{ total_rows, -1 });
-    const stride = ops.shape(flat_logits)[1];
-    const dt = ops.dtype(flat_logits);
-    const has_mask = suppress_mask.ctx != null;
-    const mask = if (has_mask) suppress_mask else try g.zeros(&.{1}, .bool_);
+    return sampleAndAcceptTreeWithSoftcap(g, logits, vocab, 0.0, suppress_mask, tokens, parent, lanes, w, stops, tree_in);
+}
 
-    var lp: [max_slots * 4]f32 = undefined;
-    var seeds: [max_slots * 2]u32 = undefined;
-    var caps: [max_slots]u32 = undefined;
-    for (lanes, 0..) |l, i| {
-        lp[i * 4 + 0] = l.temperature;
-        lp[i * 4 + 1] = @floatFromInt(l.top_k);
-        lp[i * 4 + 2] = l.top_p;
-        lp[i * 4 + 3] = l.min_p;
-        seeds[i * 2 + 0] = @truncate(l.seed);
-        seeds[i * 2 + 1] = @truncate(l.seed >> 32);
-        caps[i] = l.accept_cap;
-    }
-    const lparams = try g.fromSlice(f32, lp[0 .. lanes.len * 4], &.{ b, 4 });
-    const seed_arr = try g.fromSlice(u32, seeds[0 .. lanes.len * 2], &.{ b, 2 });
-    const cap_arr = try g.fromSlice(u32, caps[0..lanes.len], &.{b});
-
-    const shards: c_int = 16;
-    const pmass = (try launchGrid(g, &sample_mass_kernel, &.{ flat_logits, mask, lparams }, 1, .{.{ .shape = &.{ total_rows, shards, 4 }, .dtype = .float32 }}, .{ shards * 256, total_rows, 1 }, .{ 256, 1, 1 }, &.{
-        .{ "T", .{ .dtype = dt } },
-        .{ "V", .{ .int = vocab } },
-        .{ "STRIDE", .{ .int = stride } },
-        .{ "SHARDS", .{ .int = shards } },
-        .{ "W", .{ .int = w } },
-        .{ "MASK", .{ .int = @intFromBool(has_mask) } },
-    }))[0];
-
-    const vrow = (try launchGrid(g, &sample_search_kernel, &.{ flat_logits, mask, lparams, pmass }, 1, .{.{ .shape = &.{ total_rows, 4 }, .dtype = .float32 }}, .{ 256, total_rows, 1 }, .{ 256, 1, 1 }, &.{
-        .{ "T", .{ .dtype = dt } },
-        .{ "V", .{ .int = vocab } },
-        .{ "STRIDE", .{ .int = stride } },
-        .{ "SHARDS", .{ .int = shards } },
-        .{ "W", .{ .int = w } },
-        .{ "MASK", .{ .int = @intFromBool(has_mask) } },
-    }))[0];
-
-    const has_tree = tree_in != null;
-    const ti: SampleTreeIn = tree_in orelse .{
-        .tmeta = try g.zeros(&.{ total_rows, 2 }, .int32),
-        .cands = try g.zeros(&.{ 1, 1, 1 }, .int32),
-        .next_q = try g.zeros(&.{ 1, 1, 1 }, .float32),
-        .draws = try g.zeros(&.{ total_rows, 4 }, .uint8),
-        .r = 1,
-        .k = 1,
-    };
-    const selected = (try launchGrid(g, &sample_draw_kernel, &.{ flat_logits, mask, lparams, vrow, seed_arr, ti.tmeta, ti.cands, ti.next_q, ti.draws }, 1, .{.{ .shape = &.{total_rows}, .dtype = .int32 }}, .{ 256, total_rows, 1 }, .{ 256, 1, 1 }, &.{
-        .{ "T", .{ .dtype = dt } },
-        .{ "V", .{ .int = vocab } },
-        .{ "STRIDE", .{ .int = stride } },
-        .{ "W", .{ .int = w } },
-        .{ "MASK", .{ .int = @intFromBool(has_mask) } },
-        .{ "TREE", .{ .int = @intFromBool(has_tree) } },
-        .{ "R", .{ .int = ti.r } },
-        .{ "K", .{ .int = ti.k } },
-    }))[0];
-
-    var stop_buf: [16]i32 = @splat(-1);
-    const n_stops: usize = @min(stops.len, stop_buf.len);
-    for (stops[0..n_stops], stop_buf[0..n_stops]) |s_id, *dst| dst.* = @intCast(s_id);
-    const stop_arr = try g.fromSlice(i32, &stop_buf, &.{@intCast(stop_buf.len)});
-    const nstop_arr = try g.fromSlice(u32, &.{@intCast(n_stops)}, &.{1});
-    return (try launchGrid(g, &accept_tree_kernel, &.{ tokens, parent, selected, cap_arr, stop_arr, nstop_arr }, 1, .{.{ .shape = &.{ b, 2 + 2 * w }, .dtype = .int32 }}, .{ b, 1, 1 }, .{ 1, 1, 1 }, &.{
-        .{ "W", .{ .int = w } },
-    }))[0];
+pub fn sampleAndAcceptTreeWithSoftcap(
+    g: *Graph,
+    logits: Array,
+    vocab: c_int,
+    softcap: f32,
+    suppress_mask: Array,
+    tokens: Array,
+    parent: Array,
+    lanes: []const SampleLane,
+    w: c_int,
+    stops: []const u32,
+    tree_in: ?SampleTreeIn,
+) !Array {
+    return @import("vsample.zig").sampleAndAcceptTree(g, logits, vocab, softcap, suppress_mask, tokens, parent, lanes, w, stops, tree_in);
 }
 
 // ── tests ──
@@ -2222,4 +2169,9 @@ test "inkling2 kernels: a threadgroup past the pipeline's limit is refused by na
     try std.testing.expectEqualSlices(c_int, &.{ 768, 576, 384, 288, 256, 192, 128, 96 }, seen[0..count]);
     stream_threads = 64;
     try std.testing.expect(streamGroup(64).? == 64 and narrow(64) and streamGroup(64).? == 32 and !narrow(64));
+}
+
+test {
+    _ = @import("moe_verify_nax.zig");
+    _ = @import("vsample.zig");
 }

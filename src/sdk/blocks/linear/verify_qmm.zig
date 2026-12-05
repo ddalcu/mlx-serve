@@ -447,6 +447,17 @@ pub fn mixedPlainShapeEnabled(bits: u32, group_size: u32, n: c_int) bool {
     return (group_size == 64 or group_size == 128) and n >= MIXED_PLAIN_MIN_N;
 }
 
+/// Row-aware plain-SIMD adoption for opt-in callers (such as Inkling 2) that do not share Qwen's
+/// bit-for-bit QMV `verify_projection` contract: closes the 8-bit g64 M=2..5 (N>=2048) and M=6 (N>=100000) cliffs.
+pub fn mixedPlainShapeEnabledForM(bits: u32, group_size: u32, n: c_int, m: c_int) bool {
+    if (mixedPlainShapeEnabled(bits, group_size, n)) return true;
+    if (bits == 8 and group_size == 64) {
+        if (m >= 2 and m <= 5 and n >= 2048) return true;
+        if (m == 6 and n >= 100000) return true;
+    }
+    return false;
+}
+
 /// The N below which the byte-addressed unpack loses to stock (27B's 1024-wide
 /// K/V projections), and the reason force-all-shapes gives back most of the win.
 pub const MIXED_PLAIN_MIN_N: c_int = 2560;
@@ -462,6 +473,37 @@ pub var vqmm_mixed_nax_test_force: ?bool = null;
 pub fn mixedPlainEnabled(bits: u32, group_size: u32, n: c_int) bool {
     if (vqmm_mixed_plain_test_force) |v| return v;
     return mixedPlainShapeEnabled(bits, group_size, n);
+}
+
+/// Opt-in 8-bit g64 plain-SIMD verify dispatch for M=2..5 (N>=2048) and M=6 (N>=100000).
+pub fn verifyQmmPlain8(
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    w: mlx.mlx_array,
+    sc: mlx.mlx_array,
+    bi: mlx.mlx_array,
+    group_size: u32,
+) !?mlx.mlx_array {
+    if (!verifyQmmEnabled() or !mlx.streamIsGpu(s) or group_size != 64) return null;
+    if (sc.ctx == null or bi.ctx == null) return null;
+    const xd = mlx.mlx_array_dtype(x);
+    if (xd != .bfloat16 and xd != .float16) return null;
+    const xsh = mlx.getShape(x);
+    if (xsh.len < 2) return null;
+    const K: c_int = xsh[xsh.len - 1];
+    var m: c_int = 1;
+    for (xsh[0 .. xsh.len - 1]) |d| m *= d;
+    if (m < 2 or m > 6) return null;
+    const wsh = mlx.getShape(w);
+    if (wsh.len != 2) return null;
+    const N: c_int = wsh[0];
+    if (!mixedPlainShapeEnabledForM(8, group_size, N, m)) return null;
+    if (@mod(K, 64) != 0 or @mod(N, 4) != 0) return null;
+    if (@as(i64, wsh[1]) * 32 != @as(i64, K) * 8) return null;
+    const prev = vqmm_mixed_plain_test_force;
+    vqmm_mixed_plain_test_force = true;
+    defer vqmm_mixed_plain_test_force = prev;
+    return verifyQmm(s, x, w, sc, bi, 8, group_size);
 }
 
 /// Pure lane selection for the verify-qmm family (hermetically pinned by
@@ -635,6 +677,9 @@ var vqmm_splitk_cfgs = KernelCfgCache(VqmmSplitkKey, 1, 64){};
 
 const VQMM_MSG_NSG: c_int = 8; // simdgroups per threadgroup (their sweep winner)
 
+const VqmmMsgKey = struct { m: c_int, n: c_int, gs: u32, bits: u32, dtype: mlx.mlx_dtype };
+var vqmm_msg_cfgs = KernelCfgCache(VqmmMsgKey, 1, 32){};
+
 pub fn runVerifyQmmMsg(
     s: mlx.mlx_stream,
     x: mlx.mlx_array,
@@ -652,18 +697,23 @@ pub fn runVerifyQmmMsg(
     const K_arr = cachedScalarInt(K);
     const N_arr = cachedScalarInt(N);
 
-    const config = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(config);
-    const y_shape = [_]c_int{ m, N };
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &y_shape, 2, xd));
-    const cols: c_int = vqmmMsgBn(m) * VQMM_MSG_NSG;
-    const tg_count: c_int = @divTrunc(N + cols - 1, cols); // in-kernel n0 guard covers the tail
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 32 * VQMM_MSG_NSG, tg_count, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32 * VQMM_MSG_NSG, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", xd));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GS", @intCast(group_size)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BITS", @intCast(bits)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NSG", VQMM_MSG_NSG));
+    const key = VqmmMsgKey{ .m = m, .n = N, .gs = group_size, .bits = bits, .dtype = xd };
+    const config = if (vqmm_msg_cfgs.get(key)) |hit| hit[0] else blk: {
+        const cfg = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+        const y_shape = [_]c_int{ m, N };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &y_shape, 2, xd));
+        const cols: c_int = vqmmMsgBn(m) * VQMM_MSG_NSG;
+        const tg_count: c_int = @divTrunc(N + cols - 1, cols); // in-kernel n0 guard covers the tail
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32 * VQMM_MSG_NSG, tg_count, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32 * VQMM_MSG_NSG, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", xd));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "GS", @intCast(group_size)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BITS", @intCast(bits)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NSG", VQMM_MSG_NSG));
+        vqmm_msg_cfgs.put(key, .{cfg});
+        break :blk cfg;
+    };
 
     const inputs_arr = [_]mlx.mlx_array{ x, w, sc, bi, K_arr, N_arr };
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);

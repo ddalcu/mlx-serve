@@ -24,6 +24,7 @@ const VqmmScalar = verify_qmm.VqmmScalar;
 const VqmmTile = verify_qmm.VqmmTile;
 const mixedNaxShapeEnabled = verify_qmm.mixedNaxShapeEnabled;
 const mixedPlainShapeEnabled = verify_qmm.mixedPlainShapeEnabled;
+const mixedPlainShapeEnabledForM = verify_qmm.mixedPlainShapeEnabledForM;
 const runVerifyQmmMsg = verify_qmm.runVerifyQmmMsg;
 const verifyQmm = verify_qmm.verifyQmm;
 const vqmmLaneFor = verify_qmm.vqmmLaneFor;
@@ -1358,4 +1359,18 @@ test "verifyQmm mixed-width NAX µbench (diag vqmm-mixed-ubench)" {
             sh.name, sh.bits, stock_ms, nax_ms, nax_ms / stock_ms,
         });
     }
+}
+
+// Bar: 8-bit g64 plain-SIMD lane engages at M=2..5 (N>=2048) and M=6 (N>=100000), stays off elsewhere.
+test "mixedPlainShapeEnabledForM: 8-bit g64 closes M=2..5 and M=6 lm_head cliffs without regressing M=6..7 trunk" {
+    for ([_]c_int{ 2, 3, 4, 5 }) |m| {
+        try testing.expect(mixedPlainShapeEnabledForM(8, 64, 2304, m));
+        try testing.expect(mixedPlainShapeEnabledForM(8, 64, 6592, m));
+        try testing.expect(mixedPlainShapeEnabledForM(8, 64, 201024, m));
+        try testing.expect(!mixedPlainShapeEnabledForM(8, 64, 1024, m));
+        try testing.expect(!mixedPlainShapeEnabledForM(8, 32, 6592, m));
+    }
+    try testing.expect(mixedPlainShapeEnabledForM(8, 64, 201024, 6));
+    try testing.expect(!mixedPlainShapeEnabledForM(8, 64, 5120, 6));
+    try testing.expect(!mixedPlainShapeEnabledForM(8, 64, 201024, 7));
 }

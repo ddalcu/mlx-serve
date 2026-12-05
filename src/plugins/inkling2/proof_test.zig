@@ -3573,10 +3573,12 @@ test "inkling2 plugin: a lane's tree rows follow the device, the lanes and the s
     try testing.expectEqual(@as(u32, if (nax) 8 else 5), plugin.treeWidth(2, false));
     try testing.expectEqual(@as(u32, if (nax) 6 else 5), plugin.treeWidth(3, false));
     try testing.expectEqual(@as(u32, if (nax) 6 else 5), plugin.treeWidth(4, false));
+    try testing.expectEqual(@as(u32, if (nax) 6 else 4), plugin.treeWidth(6, false));
     try testing.expectEqual(@as(u32, 4), plugin.treeWidth(8, false));
     try testing.expectEqual(@as(u32, if (nax) 6 else 4), plugin.treeWidth(16, false));
     try testing.expectEqual(@as(u32, if (nax) 6 else 8), plugin.treeWidth(1, true));
     try testing.expectEqual(@as(u32, 5), plugin.treeWidth(4, true));
+    try testing.expectEqual(@as(u32, 4), plugin.treeWidth(6, true));
     try testing.expectEqual(@as(u32, 4), plugin.treeWidth(8, true));
     try testing.expectEqual(@as(u32, if (nax) 6 else 4), plugin.treeWidth(16, true));
 }

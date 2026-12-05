@@ -987,7 +987,7 @@ pub fn treeWidth(n: usize, sampled: bool) u32 {
     if (!device.naxAvailable()) return if (n == 1) 8 else if (n <= 4) 5 else 4;
     if (n * 6 > kernels.packed_rows) return 6;
     if (sampled) return if (n <= 2) 6 else if (n <= 4) 5 else 4;
-    return if (n <= 2) 8 else if (n <= 4) 6 else 4;
+    return if (n <= 2) 8 else if (n <= 6) 6 else 4;
 }
 
 /// Verify rows per lane for a grouped bundled-drafter round (`stepGroupBundled`), picking the width `2..block`
@@ -1168,10 +1168,12 @@ fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut)
         if (fo.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = fo.logits.ctx });
         if (fo.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = fo.hidden.ctx });
     }
+    const raw_head = sampled and !cfg.usesRefCoda() and kernels.enabled() and mlx.streamIsGpu(m.base.s);
     m.split.follow(false);
     const v = run_mod.tableForward(Model, &m.base, &.{
         .mode = .batched_rows,
-        .logits = .all_rows,
+        .logits = if (raw_head) .none else .all_rows,
+        .want_hidden = raw_head,
         .rows = w_rows,
         .tokens = .{},
         .ids = .{ .ctx = all_ids.ctx },
@@ -1225,10 +1227,15 @@ fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut)
             for (0..accepted) |k| outs[i].round.tokens[1 + k] = @intCast(lane_drafts[k]);
         }
     } else {
-        const result = try kernels.sampleAndAcceptTree(
+        const raw_logits = if (raw_head)
+            try layers.projectRows(&g, &w.head.lin, .{ .ctx = fo.hidden.ctx })
+        else
+            ops.Array{ .ctx = fo.logits.ctx };
+        const result = try kernels.sampleAndAcceptTreeWithSoftcap(
             &g,
-            .{ .ctx = fo.logits.ctx },
+            raw_logits,
             w.head.vocab,
+            if (raw_head) w.head.softcap else 0.0,
             .{ .ctx = fs[0].suppress_mask.ctx },
             all_tokens,
             parent,
@@ -1376,10 +1383,12 @@ fn stepGroup(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) !abi.V
         if (fo.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = fo.logits.ctx });
         if (fo.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = fo.hidden.ctx });
     }
+    const raw_head = !cfg.usesRefCoda() and kernels.enabled() and mlx.streamIsGpu(m.base.s);
     m.split.follow(false);
     const v = run_mod.tableForward(Model, &m.base, &.{
         .mode = if (n == 1) .verify else .batched_rows,
-        .logits = .all_rows,
+        .logits = if (raw_head) .none else .all_rows,
+        .want_hidden = raw_head,
         .rows = w_rows,
         .tokens = .{},
         .ids = .{ .ctx = tree.tokens.ctx },
@@ -1397,10 +1406,15 @@ fn stepGroup(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) !abi.V
     };
     if (!v.isOk()) return v;
 
-    const result = try kernels.sampleAndAcceptTree(
+    const raw_logits = if (raw_head)
+        try layers.projectRows(&g, &w.head.lin, .{ .ctx = fo.hidden.ctx })
+    else
+        ops.Array{ .ctx = fo.logits.ctx };
+    const result = try kernels.sampleAndAcceptTreeWithSoftcap(
         &g,
-        .{ .ctx = fo.logits.ctx },
+        raw_logits,
         w.head.vocab,
+        if (raw_head) w.head.softcap else 0.0,
         .{ .ctx = fs[0].suppress_mask.ctx },
         tree.tokens,
         tree.parent,
