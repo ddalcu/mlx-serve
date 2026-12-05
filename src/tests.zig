@@ -341,6 +341,7 @@ test {
     _ = @import("plugins/qwen_image/edit.zig");
     _ = @import("plugins/moss_image/moss_image.zig");
     _ = @import("sdk/weights/lora.zig");
+    _ = @import("sdk/weights/loop_launch.zig");
     _ = @import("sdk/weights/load.zig");
     _ = @import("sdk/ane/offload.zig");
     _ = @import("engines/ane/dflash.zig");

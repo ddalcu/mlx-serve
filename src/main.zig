@@ -44,6 +44,7 @@ const gen_mod = @import("host/media_jobs/gen.zig");
 const cli_mod = @import("host/cli/cli.zig");
 const keyfile = @import("host/keyfile.zig");
 const lora_stack = @import("sdk/weights/lora.zig");
+const loop_launch = @import("sdk/weights/loop_launch.zig");
 
 // codesign names an executable after its embedded Info.plist; without one it makes up a new name for
 // every build, and the Neural Engine keeps compiled programs per signing name: each app update
@@ -176,6 +177,13 @@ fn printUsage(io: std.Io) void {
         \\                      Serve an adapter as its own model named <alias>
         \\                      beside the base (one resident base, repeatable;
         \\                      request model "<alias>")
+        \\  --loop <dir|off>    Apply a recurrent-depth loop adapter directory
+        \\                      (loop_adapter_mlx.json), or "off" to disable
+        \\                      auto-detection of <model>/loop/
+        \\  --loop-depth <T>    Override recurrent loop depth (1..8)
+        \\  --loopcd-omega <f>  Override LoopCD-Hidden extrapolation weight (>= 0)
+        \\  --loopcd-ref <first|prev>
+        \\                      Override LoopCD-Hidden reference pass
         \\  --serve             Start HTTP server mode (the default unless --prompt)
         \\  --host <ip>         IPv4 bind address or localhost (default: 0.0.0.0 —
         \\                      open to the local network; a future version will
@@ -673,6 +681,23 @@ fn loraRefuse(e: anyerror, path: []const u8) noreturn {
     std.process.exit(1);
 }
 
+fn loopAbs(io: std.Io, allocator: std.mem.Allocator, path: []const u8) []const u8 {
+    if (std.fs.path.isAbsolute(path)) return path;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = std.Io.Dir.cwd().realPathFile(io, path, &buf) catch |e| loopRefuse(e, path);
+    return allocator.dupe(u8, buf[0..n]) catch @panic("out of memory");
+}
+
+fn loopAdmitDir(io: std.Io, path: []const u8) void {
+    var dir = std.Io.Dir.openDirAbsolute(io, path, .{}) catch |e| loopRefuse(e, path);
+    dir.close(io);
+}
+
+fn loopRefuse(e: anyerror, path: []const u8) noreturn {
+    log.err("--loop directory unreadable ({s}): '{s}'\n", .{ @errorName(e), path });
+    std.process.exit(1);
+}
+
 pub fn main(init: std.process.Init) !void {
     crt.exportHomeDefault();
     env.init();
@@ -798,6 +823,11 @@ pub fn main(init: std.process.Init) !void {
     var lora_single: ?lora_stack.LaunchSingle = null;
     var lora_modules: [lora_stack.MAX_LORAS]lora_stack.LaunchModule = undefined;
     var lora_module_n: usize = 0;
+    var loop_path_arg: ?[]const u8 = null;
+    var loop_off = false;
+    var loop_depth_arg: ?u32 = null;
+    var loopcd_omega_arg: ?f32 = null;
+    var loopcd_ref_arg: ?loop_launch.CdRef = null;
     var model_explicit = false;
     // Additional `--model-dir` folders, scanned after the first. Fixed-size:
     // a handful of library folders is the shape this serves, and a bound the
@@ -936,6 +966,37 @@ pub fn main(init: std.process.Init) !void {
             }
             lora_modules[lora_module_n] = .{ .alias = args[i][0..eq], .path = spec.path, .scale = spec.scale, .id = lora_stack.aliasId(args[i][0..eq]) };
             lora_module_n += 1;
+        } else if (std.mem.eql(u8, args[i], "--loop") and i + 1 < args.len) {
+            i += 1;
+            if (args[i].len == 0) {
+                log.err("--loop takes <dir> or 'off', got empty string\n", .{});
+                std.process.exit(1);
+            }
+            if (std.mem.eql(u8, args[i], "off")) {
+                loop_off = true;
+                loop_path_arg = null;
+            } else {
+                loop_off = false;
+                loop_path_arg = args[i];
+            }
+        } else if (std.mem.eql(u8, args[i], "--loop-depth") and i + 1 < args.len) {
+            i += 1;
+            loop_depth_arg = loop_launch.parseDepth(args[i]) catch {
+                log.err("--loop-depth: expected integer in 1..8, got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+        } else if (std.mem.eql(u8, args[i], "--loopcd-omega") and i + 1 < args.len) {
+            i += 1;
+            loopcd_omega_arg = loop_launch.parseCdOmega(args[i]) catch {
+                log.err("--loopcd-omega: expected finite number >= 0, got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+        } else if (std.mem.eql(u8, args[i], "--loopcd-ref") and i + 1 < args.len) {
+            i += 1;
+            loopcd_ref_arg = loop_launch.parseCdRef(args[i]) catch {
+                log.err("--loopcd-ref: expected 'first' or 'prev', got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
         } else if (std.mem.eql(u8, args[i], "--port") and i + 1 < args.len) {
             i += 1;
             port = try std.fmt.parseInt(u16, args[i], 10);
@@ -1550,6 +1611,26 @@ pub fn main(init: std.process.Init) !void {
         if (lora_single) |l| loraAdmit(io, allocator, l.path) catch |e| loraRefuse(e, l.path);
         for (lora_modules[0..lora_module_n]) |m| loraAdmit(io, allocator, m.path) catch |e| loraRefuse(e, m.path);
         lora_stack.setLaunch(model_dir, lora_single, lora_modules[0..lora_module_n]);
+    }
+    if (loop_off or loop_path_arg != null or loop_depth_arg != null or loopcd_omega_arg != null or loopcd_ref_arg != null) {
+        if (!model_explicit and run_model_dir == null) {
+            log.err("--loop / --loop-depth / --loopcd-* need --model <dir> to adapt\n", .{});
+            std.process.exit(1);
+        }
+        var resolved_loop_path: []const u8 = "";
+        if (!loop_off) {
+            if (loop_path_arg) |lp| {
+                resolved_loop_path = loopAbs(io, allocator, lp);
+                loopAdmitDir(io, resolved_loop_path);
+            }
+        }
+        loop_launch.setLaunch(model_dir, .{
+            .path = resolved_loop_path,
+            .off = loop_off,
+            .depth = loop_depth_arg,
+            .cd_omega = loopcd_omega_arg,
+            .cd_ref = loopcd_ref_arg,
+        });
     }
     if (use_default_models_root) serve_mode = true;
     // Offline mode is one --prompt; without one, serving is the default (--serve stays accepted).

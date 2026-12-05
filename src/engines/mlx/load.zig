@@ -19,6 +19,7 @@ const warm_requests = @import("warm_requests.zig");
 const kv_disk_cache = @import("cache/ssd/disk_tier.zig");
 const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
 const lora_stack = @import("../../sdk/weights/lora.zig");
+const loop_launch = @import("../../sdk/weights/loop_launch.zig");
 const tokenize_cache_mod = @import("../../host/tokenizer/cache.zig");
 const model_registry_mod = @import("../../host/registry/registry.zig");
 const log = @import("../../sdk/util/log.zig");
@@ -911,15 +912,26 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         const disk_ok = module_binding != null or !has_ssm_layers or enable_ssm_cps;
         if (params.prefix_cache_disk_bytes > 0 and disk_ok) attach: {
             var ns_buf: [128]u8 = undefined;
-            var compose_buf: [224]u8 = undefined;
-            var ids_buf: [64]u8 = undefined;
+            var compose_buf: [256]u8 = undefined;
+            var lora_buf: [64]u8 = undefined;
+            var loop_buf: [64]u8 = undefined;
             const int8 = if (xfm_ptr.plugin) |b| lane_qmm.int8Armed(@intFromPtr(b.model)) else false;
-            // A launch's adapters change what the stored K/V mean (runtime ones at least): the launch's
-            // id joins the layout namespace, so each launch gets its own SSD root beside `base`.
+            // Launch adapters (LoRA / loop) change what the stored K/V mean: their launch ids
+            // join the layout namespace, so each launch gets its own SSD root beside `base`.
             const base_ns = kv_disk_cache.int8PrefillNamespace(&ns_buf, params.config.cacheLayoutNamespace(), int8);
+            const lora_ns = lora_stack.launchNamespace(&lora_buf, entry.path);
+            const loop_ns = loop_launch.launchNamespace(&loop_buf, entry.path);
             const layout_ns: ?[]const u8 = blk: {
-                const ids = lora_stack.launchNamespace(&ids_buf, entry.path) orelse break :blk base_ns;
-                break :blk std.fmt.bufPrint(&compose_buf, "{s}|{s}", .{ base_ns orelse "", ids }) catch break :blk base_ns;
+                if (lora_ns) |a| {
+                    if (loop_ns) |b| {
+                        break :blk std.fmt.bufPrint(&compose_buf, "{s}|{s}|{s}", .{ base_ns orelse "", a, b }) catch break :blk base_ns;
+                    }
+                    break :blk std.fmt.bufPrint(&compose_buf, "{s}|{s}", .{ base_ns orelse "", a }) catch break :blk base_ns;
+                }
+                if (loop_ns) |b| {
+                    break :blk std.fmt.bufPrint(&compose_buf, "{s}|{s}", .{ base_ns orelse "", b }) catch break :blk base_ns;
+                }
+                break :blk base_ns;
             };
             const fp = kv_disk_cache.modelFingerprintWithLayout(
                 sch.allocator,
