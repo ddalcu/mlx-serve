@@ -126,19 +126,19 @@ pub fn writeUnitRoots(b: *std.Build, groups: []const []const []const u8) []const
 /// Regenerate with `scripts/unit_groups.py` when plugins come or go; a test names any plugin the table misses.
 const packed_groups = [_][]const []const []const u8{
     &.{
-        &.{ "clef", "d1", "gemma3", "gemma4", "hy_v3", "kev", "lfm2", "ltx", "moss_image", "prism_hadamard_qwen35", "qwen3", "qwen3_5", "qwen3_asr", "qwen3_next", "qwen4_exp" },
-        &.{ "bailing_hybrid", "bert", "deepseek_v41", "embedding_gemma", "embedding_gemma2", "flint", "glm5_next", "gpt_oss", "inkling", "inkling2", "k2_horizon", "kolibri1", "laguna", "lfm3", "llama", "mimo_v2", "muse_glimmer", "nemotron_h", "nemotron_transcribe", "spark2_5" },
-        &.{ "acestep", "flux2", "heartmula", "hunyuan3d", "idol", "kokoro", "krea", "laya", "mage_flow", "ming_image", "ming_tts", "minimax_h3", "minimax_h3_image", "music3", "nemotron_diarization", "pixal3d", "qwen3_tts", "qwen_image", "stable_audio3", "trellis2", "yue2" },
+        &.{ "clef", "d1", "gemma3", "gemma4", "lfm2", "ltx", "moss_image", "prism_hadamard_qwen35", "qwen3", "qwen3_5", "qwen3_asr", "qwen3_next", "qwen4_exp" },
+        &.{ "bailing_hybrid", "bert", "deepseek_v41", "embedding_gemma", "embedding_gemma2", "flint", "glm5_next", "gpt_oss", "inkling2", "k2_horizon", "laguna", "lfm3", "llama", "muse_glimmer", "nemotron_h", "nemotron_transcribe", "spark2_5" },
+        &.{ "acestep", "flux2", "heartmula", "hunyuan3d", "idol", "kokoro", "krea", "mage_flow", "ming_image", "ming_tts", "minimax_h3", "minimax_h3_image", "music3", "nemotron_diarization", "pixal3d", "qwen3_tts", "qwen_image", "stable_audio3", "trellis2", "yue2" },
         &.{"deepseek_v4"},
     },
     &.{
-        &.{ "bailing_hybrid", "clef", "d1", "gemma3", "gemma4", "glm5_next", "hy_v3", "inkling2", "kev", "laguna", "lfm2", "ltx", "moss_image", "nemotron_h", "nemotron_transcribe", "prism_hadamard_qwen35", "qwen3", "qwen3_5", "qwen3_asr", "qwen3_next", "qwen4_exp" },
-        &.{ "acestep", "bert", "deepseek_v41", "embedding_gemma", "embedding_gemma2", "flint", "flux2", "gpt_oss", "inkling", "k2_horizon", "kolibri1", "krea", "lfm3", "llama", "mage_flow", "mimo_v2", "ming_image", "ming_tts", "minimax_h3", "minimax_h3_image", "muse_glimmer", "nemotron_diarization", "qwen_image", "spark2_5" },
-        &.{ "deepseek_v4", "heartmula", "hunyuan3d", "idol", "kokoro", "laya", "music3", "pixal3d", "qwen3_tts", "stable_audio3", "trellis2", "yue2" },
+        &.{ "bailing_hybrid", "clef", "d1", "gemma3", "gemma4", "glm5_next", "inkling2", "laguna", "lfm2", "ltx", "moss_image", "nemotron_h", "nemotron_transcribe", "prism_hadamard_qwen35", "qwen3", "qwen3_5", "qwen3_asr", "qwen3_next", "qwen4_exp" },
+        &.{ "acestep", "bert", "deepseek_v41", "embedding_gemma", "embedding_gemma2", "flint", "flux2", "gpt_oss", "k2_horizon", "krea", "lfm3", "llama", "mage_flow", "ming_image", "ming_tts", "minimax_h3", "minimax_h3_image", "muse_glimmer", "nemotron_diarization", "qwen_image", "spark2_5" },
+        &.{ "deepseek_v4", "heartmula", "hunyuan3d", "idol", "kokoro", "music3", "pixal3d", "qwen3_tts", "stable_audio3", "trellis2", "yue2" },
     },
     &.{
-        &.{ "acestep", "bailing_hybrid", "bert", "clef", "d1", "embedding_gemma", "embedding_gemma2", "flint", "gemma3", "gemma4", "glm5_next", "gpt_oss", "hy_v3", "inkling", "inkling2", "k2_horizon", "kev", "kolibri1", "krea", "laguna", "lfm2", "lfm3", "llama", "ltx", "mimo_v2", "ming_image", "moss_image", "muse_glimmer", "nemotron_h", "nemotron_transcribe", "prism_hadamard_qwen35", "qwen3", "qwen3_5", "qwen3_asr", "qwen3_next", "qwen4_exp", "spark2_5" },
-        &.{ "deepseek_v4", "deepseek_v41", "flux2", "heartmula", "hunyuan3d", "idol", "kokoro", "laya", "mage_flow", "ming_tts", "minimax_h3", "minimax_h3_image", "music3", "nemotron_diarization", "pixal3d", "qwen3_tts", "qwen_image", "stable_audio3", "trellis2", "yue2" },
+        &.{ "acestep", "bailing_hybrid", "bert", "clef", "d1", "embedding_gemma", "embedding_gemma2", "flint", "gemma3", "gemma4", "glm5_next", "gpt_oss", "inkling2", "k2_horizon", "krea", "laguna", "lfm2", "lfm3", "llama", "ltx", "ming_image", "moss_image", "muse_glimmer", "nemotron_h", "nemotron_transcribe", "prism_hadamard_qwen35", "qwen3", "qwen3_5", "qwen3_asr", "qwen3_next", "qwen4_exp", "spark2_5" },
+        &.{ "deepseek_v4", "deepseek_v41", "flux2", "heartmula", "hunyuan3d", "idol", "kokoro", "mage_flow", "ming_tts", "minimax_h3", "minimax_h3_image", "music3", "nemotron_diarization", "pixal3d", "qwen3_tts", "qwen_image", "stable_audio3", "trellis2", "yue2" },
     },
 };
 

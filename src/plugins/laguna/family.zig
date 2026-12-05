@@ -1,4 +1,4 @@
-//! What Laguna, Flint and Kolibri share: an MLP slot holding a dense MLP or the routed experts per layer, and the load
+//! What Laguna and Flint share: an MLP slot holding a dense MLP or the routed experts per layer, and the load
 //! of the family's checkpoints (mlx-lm / rec_mlx / Aleph Alpha layouts) over the engine's loaded tensors into a
 //! `Decoder` whose mixer is `LagunaAttention`. The forward and the decode match `forwardMoeWith` /
 //! `forwardMoeBatchedDecode` (`proof_test.zig`).
@@ -82,14 +82,12 @@ fn yarnTables(o: *loader.Owned, c: *const config.Config) !struct { freqs: Array,
 }
 
 /// `Decoder(TableEmbed, RmsNorm, Mixer, Mlp, AddNorm, LmHead)` loaded from the family's checkpoint; `Mixer` is
-/// `DecodeCopies(LagunaAttention(...))` or kolibri1's `PostNormed` of it, and `D`'s MLP `Mlp` or kolibri1's `PostNormed(Moe)`.
+/// `DecodeCopies(LagunaAttention(...))` and `D`'s MLP `Mlp`.
 pub fn loadFamily(comptime D: type, ctx: *const abi.LoadCtx) !*Loaded(D) {
     const c = config.of(ctx.parsed);
     var r = try loader.Reader.open(ctx, c.block_json, &.{"model"}, "embed_tokens.weight");
     defer r.close();
     const s = r.s;
-    const kolibri = c.kind == .kolibri1;
-
     const M = Loaded(D);
     const m = try gpa.create(M);
     errdefer gpa.destroy(m);
@@ -147,28 +145,27 @@ pub fn loadFamily(comptime D: type, ctx: *const abi.LoadCtx) !*Loaded(D) {
             d.* = try b.decode_copies.decodeCopy(l, @intCast(i), c.num_hidden_layers, s);
             try o.linear(d.*);
         }
-        L.mixer = try mixerOf(D, &r, o, c, i, attn, dqs);
+        L.mixer = try attnOf(@FieldType(D.Layer, "mixer"), &r, o, c, i, attn, dqs);
         L.input_norm = try r.need(try r.name(&nb, "layers.{d}.input_layernorm.weight", .{i}));
         try o.own(L.input_norm);
-        // Kolibri's checkpoint names the pre-FFN norm `post_attention_layernorm` and the attention output's `post_attn_norm`.
         L.post_norm = try r.need(try r.name(&nb, "layers.{d}.post_attention_layernorm.weight", .{i}));
         try o.own(L.post_norm);
 
-        const moe_layer = if (kolibri) true else r.has(try r.name(&nb, "layers.{d}.mlp.switch_mlp.gate_proj.weight", .{i}));
+        const moe_layer = r.has(try r.name(&nb, "layers.{d}.mlp.switch_mlp.gate_proj.weight", .{i}));
         if (!moe_layer) {
             var gate = try r.proj(try r.name(&nb, "layers.{d}.mlp.gate_proj", .{i}), hidden);
             var up = try r.proj(try r.name(&nb, "layers.{d}.mlp.up_proj", .{i}), hidden);
             const down = try r.proj(try r.name(&nb, "layers.{d}.mlp.down_proj", .{i}), c.intermediate_size);
             const gu = if (gate.s.ctx != null) try loader.join(&r, o, &.{ &gate, &up }) else b.linear.Joined{};
             for ([_]Linear{ gate, up, down }) |l| try o.linear(l);
-            L.mlp = try mlpOf(D, &r, o, i, .{ .dense = .{ .gate = gate, .up = up, .down = down, .gu = gu } });
+            L.mlp = .{ .dense = .{ .gate = gate, .up = up, .down = down, .gu = gu } };
             continue;
         }
         var w = try moeOf(&r, o, c, i);
         if (m.experts) |*x| try b.moe.bindStreamed(&w, x, try r.name(&nb, "layers.{d}.mlp", .{i}));
         m.route_fns[i] = b.moe.compileRouting(&w, s);
         w.route_fn = m.route_fns[i];
-        L.mlp = try mlpOf(D, &r, o, i, .{ .moe = w });
+        L.mlp = .{ .moe = w };
     }
 
     const embed = try r.tableAt(try r.name(&nb, "embed_tokens", .{}), hidden);
@@ -182,17 +179,6 @@ pub fn loadFamily(comptime D: type, ctx: *const abi.LoadCtx) !*Loaded(D) {
         .head = try loader.headOf(&r, o, embed, hidden, c.tie_word_embeddings),
     };
     return m;
-}
-
-/// The attention weights in `D`'s mixer: the per-type extras (Laguna's softplus gate, Flint's sinks in the activation
-/// dtype) and Kolibri's output norm.
-fn mixerOf(comptime D: type, r: *loader.Reader, o: *loader.Owned, c: *const config.Config, i: usize, a: anytype, dqs: [4]Linear) !@FieldType(D.Layer, "mixer") {
-    const W = @FieldType(D.Layer, "mixer");
-    if (!@hasField(W, "norm")) return attnOf(W, r, o, c, i, a, dqs);
-    var nb: [256]u8 = undefined;
-    const n = try r.need(try r.name(&nb, "layers.{d}.post_attn_norm.weight", .{i}));
-    try o.own(n);
-    return .{ .inner = try attnOf(@FieldType(W, "inner"), r, o, c, i, a, dqs), .norm = n };
 }
 
 /// A `DecodeCopies(LagunaAttention(...))`'s weights: `a` plus Laguna's softplus gate or Flint's sinks (in the
@@ -220,7 +206,6 @@ fn attnOf(comptime W: type, r: *loader.Reader, o: *loader.Owned, c: *const confi
                 w.sinks = cast;
             }
         },
-        .kolibri1 => {},
     }
     return .{ .inner = w, .dq = dqs };
 }
@@ -230,39 +215,26 @@ fn copyAttn(comptime W: type, a: anytype) W {
     return .{ .q = a.q, .k = a.k, .v = a.v, .o = a.o, .q_norm = a.q_norm, .k_norm = a.k_norm, .geo = a.geo, .mscale = a.mscale, .window = a.window, .ring = a.ring };
 }
 
-/// The MLP slot of `D`: the family's `Mlp`, or Kolibri's routed experts behind their output norm.
-fn mlpOf(comptime D: type, r: *loader.Reader, o: *loader.Owned, i: usize, w: Mlp.Weights) !@FieldType(D.Layer, "mlp") {
-    const W = @FieldType(D.Layer, "mlp");
-    if (W == Mlp.Weights) return w;
-    var nb: [256]u8 = undefined;
-    const n = try r.need(try r.name(&nb, "layers.{d}.post_ffn_norm.weight", .{i}));
-    try o.own(n);
-    return .{ .inner = w.moe, .norm = n };
-}
-
 /// The routed experts: Laguna/Flint read qwen3_moe's names (`mlp.gate` or HF-native `mlp.gate.proj` router,
-/// `mlp.switch_mlp.*`, an ungated `mlp.shared_expert.*`, the selection bias zero where a converter dropped it);
-/// Kolibri reads `mlp.experts.*` (or `mlp.switch_mlp.*`), a dense router widened to f32, `mlp.expert_bias` and
-/// `mlp.shared_experts.*`.
+/// `mlp.switch_mlp.*`, an ungated `mlp.shared_expert.*`, the selection bias zero where a converter dropped it).
 fn moeOf(r: *loader.Reader, o: *loader.Owned, c: *const config.Config, i: usize) !Moe.Weights {
     const hidden = c.hidden_size;
-    const kolibri = c.kind == .kolibri1;
     var nb: [256]u8 = undefined;
     var kb: [256]u8 = undefined;
-    const router_base = if (kolibri or r.has(try r.name(&nb, "layers.{d}.mlp.gate.weight", .{i})) or
+    const router_base = if (r.has(try r.name(&nb, "layers.{d}.mlp.gate.weight", .{i})) or
         !r.has(try r.name(&kb, "layers.{d}.mlp.gate.proj.weight", .{i}))) "mlp.gate" else "mlp.gate.proj";
-    var router = try r.proj(try r.name(&nb, "layers.{d}.{s}", .{ i, router_base }), hidden);
+    const router = try r.proj(try r.name(&nb, "layers.{d}.{s}", .{ i, router_base }), hidden);
     try o.linear(router);
-    const container = if (!kolibri or !r.has(try r.name(&nb, "layers.{d}.mlp.experts.gate_proj.weight", .{i}))) "mlp.switch_mlp" else "mlp.experts";
+    const container = "mlp.switch_mlp";
     const banks = [_][]const u8{ "gate_proj", "up_proj", "down_proj" };
     var bank: [3]b.moe.Bank = undefined;
     for (banks, &bank, 0..) |nm, *bk, j| {
         bk.* = try r.bank(try r.name(&nb, "layers.{d}.{s}.{s}", .{ i, container, nm }), if (j == 2) c.moe_intermediate_size else hidden);
         for ([_]Array{ bk.w, bk.s, bk.b }) |a| try o.own(a);
     }
-    const shared_base = if (kolibri) "mlp.shared_experts" else "mlp.shared_expert";
+    const shared_base = "mlp.shared_expert";
     var shared: ?b.moe.SharedExpert = null;
-    if (kolibri or r.has(try r.name(&nb, "layers.{d}.{s}.gate_proj.weight", .{ i, shared_base }))) {
+    if (r.has(try r.name(&nb, "layers.{d}.{s}.gate_proj.weight", .{ i, shared_base }))) {
         const gate = try r.proj(try r.name(&nb, "layers.{d}.{s}.gate_proj", .{ i, shared_base }), hidden);
         try o.linear(gate);
         const up = try r.proj(try r.name(&nb, "layers.{d}.{s}.up_proj", .{ i, shared_base }), hidden);
@@ -284,19 +256,6 @@ fn moeOf(r: *loader.Reader, o: *loader.Owned, c: *const config.Config, i: usize)
         .top_k = @intCast(c.top_k),
         .experts = @intCast(c.num_experts),
     };
-    if (kolibri) {
-        if (router.s.ctx != null) return error.UnsupportedKolibriConfig;
-        var r32 = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(r32);
-        try mlx.check(mlx.mlx_astype(&r32, router.w, .float32, r.s));
-        try o.own(r32);
-        router.w = r32;
-        w.router = router;
-        const bias = try r.need(try r.name(&nb, "layers.{d}.mlp.expert_bias", .{i}));
-        try o.own(bias);
-        w.route = .{ .logit_bias = bias };
-        return w;
-    }
     const bias = blk: {
         if (try optional(r, try r.name(&nb, "layers.{d}.mlp.gate.e_score_correction_bias", .{i}))) |a| break :blk a;
         if (c.kind == .flint) if (try optional(r, try r.name(&nb, "layers.{d}.mlp.gate.expert_bias", .{i}))) |a| break :blk a;
@@ -316,7 +275,7 @@ fn optional(r: *const loader.Reader, full: []const u8) !?Array {
 }
 
 /// The table's unload and forward over a `Loaded(D)`; `batches` = the type's `Caps.batches_decode` (the legacy
-/// decodes Laguna and Kolibri serially, so their tables refuse batched rows).
+/// decodes Laguna serially, so their tables refuse batched rows).
 pub fn Table(comptime D: type, comptime batches: bool) type {
     if (batches and !D.batches_decode) @compileError("a batched family type over a base that cannot batch");
     return struct {
@@ -394,21 +353,17 @@ pub fn conformancePack(a: std.mem.Allocator, comptime kind: config.Kind, json: [
         switch (kind) {
             .laguna => try p.rand(try p.at(i, "self_attn.g_proj.weight"), &.{ HEADS, H }, 0.1),
             .flint => try p.rand(try p.at(i, "self_attn.softmax_offset"), &.{HEADS}, 1.0),
-            .kolibri1 => {
-                try p.one(try p.at(i, "post_attn_norm.weight"), ones);
-                try p.one(try p.at(i, "post_ffn_norm.weight"), ones);
-            },
         }
-        if (i == 0 and kind != .kolibri1) {
+        if (i == 0) {
             try p.rand(try p.at(i, "mlp.gate_proj.weight"), &.{ INTER, H }, 0.1);
             try p.rand(try p.at(i, "mlp.up_proj.weight"), &.{ INTER, H }, 0.1);
             try p.rand(try p.at(i, "mlp.down_proj.weight"), &.{ H, INTER }, 0.1);
             continue;
         }
-        const ex = if (kind == .kolibri1) "mlp.experts" else "mlp.switch_mlp";
-        const se = if (kind == .kolibri1) "mlp.shared_experts" else "mlp.shared_expert";
+        const ex = "mlp.switch_mlp";
+        const se = "mlp.shared_expert";
         try p.rand(try p.at(i, "mlp.gate.weight"), &.{ E, H }, 0.1);
-        try p.rand(try p.at(i, if (kind == .kolibri1) "mlp.expert_bias" else "mlp.gate.e_score_correction_bias"), &.{E}, 0.1);
+        try p.rand(try p.at(i, "mlp.gate.e_score_correction_bias"), &.{E}, 0.1);
         for ([_][]const u8{ "gate_proj", "up_proj" }) |nm| {
             try p.rand(try p.at(i, try std.fmt.allocPrint(a, "{s}.{s}.weight", .{ ex, nm })), &.{ E, MI, H }, 0.1);
             try p.rand(try p.at(i, try std.fmt.allocPrint(a, "{s}.{s}.weight", .{ se, nm })), &.{ MI, H }, 0.1);

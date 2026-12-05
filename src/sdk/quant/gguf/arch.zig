@@ -169,12 +169,20 @@ pub const Arch = union(enum) {
         return routedExpert(name);
     }
 
-    /// Whether the mapped tensor `name` of type `ty` loads in an MLX layout: a type that `transcodes`, and
-    /// DeepSeek-V4.1's Q6_K outside the routed experts, requantized to 8-bit affine (`affine.layoutBits`). Unsloth's
-    /// dynamic quants put Q6_K on the head, the shared experts and the Engram projections, where the forward has no
-    /// raw-block read; a routed expert bank keeps its Q6_K blocks and their gather kernel.
+    /// Whether the mapped tensor `name` of type `ty` loads in an MLX layout: a type that `transcodes`, DeepSeek-V4.1's
+    /// and Qwen4's non-routed Q6_K (which also un-tiles GDN `out_proj` at load instead of transposing on every step),
+    /// or a Qwen4 hyper-connection down/up projection (`hcAffine8`).
     pub fn loadsMlx(self: Arch, name: []const u8, ty: @import("quants.zig").GgmlType) bool {
-        return self.transcodes(ty) or (self == .deepseek41 and ty == .q6_k and !routedExpert(name));
+        return self.transcodes(ty) or self.hcAffine8(name, ty) or ((self == .deepseek41 or self == .qwen4exp) and ty == .q6_k and !routedExpert(name));
+    }
+
+    /// Qwen4's fused hyper-connection read requires one affine bit-width across down and up; Unsloth's packs pair Q8_0
+    /// down with Q6_K or Q4_K up, so widen every group-32 affine/Q6_K HC projection to 8-bit affine.
+    pub fn hcAffine8(self: Arch, name: []const u8, ty: @import("quants.zig").GgmlType) bool {
+        if (self != .qwen4exp) return false;
+        const affine = @import("affine.zig");
+        if (affine.layoutBits(ty) == null or affine.groupOf(ty) != 32) return false;
+        return std.mem.indexOf(u8, name, "input_mix_weight_") != null;
     }
 
     /// Whether a tensor the loader leaves in the file is one the model can read there at `ty`. DeepSeek-V4.1 reads
@@ -185,7 +193,7 @@ pub const Arch = union(enum) {
     }
 
     fn routedExpert(name: []const u8) bool {
-        return std.mem.indexOf(u8, name, ".ffn.experts.") != null;
+        return std.mem.indexOf(u8, name, ".ffn.experts.") != null or std.mem.indexOf(u8, name, ".mlp.switch_mlp.") != null;
     }
 
     /// Whether `ty` loads in an MLX layout and runs on MLX's own kernels: MXFP4 as mxfp4, the affine-coded types as
@@ -195,6 +203,12 @@ pub const Arch = union(enum) {
         if (ty == .mxfp4 or ty == .nvfp4) return true;
         if (@import("affine.zig").bitsOf(ty) == null) return false;
         return ty != .q8_0 or self == .qwen4exp or self == .deepseek41;
+    }
+
+    /// Whether a tensor of `ty` reaches the raw-ggml kernels at all: a plain dtype loads as an array, and a type this
+    /// arch transcodes goes to MLX's own affine layout and kernels. Only the rest needs a decoder per backend.
+    pub fn needsRawKernel(self: Arch, ty: @import("quants.zig").GgmlType) bool {
+        return ty.blockElems() > 1 and !self.transcodes(ty);
     }
 
     /// The GatedDeltaNet geometry the un-tiling transforms read (zeroes for an arch that has none).
@@ -240,13 +254,32 @@ test "DeepSeek-V4.1 reads raw ggml blocks only in its routed experts: another te
     try std.testing.expect(!ds.serves("head.weight", .iq4_nl) and !ds.serves("layers.0.ffn.shared_experts.w1.weight", .iq2_xxs));
 }
 
-test "DeepSeek-V4.1's Q6_K outside the routed experts loads requantized; a routed bank and other archs keep its blocks" {
+test "DeepSeek-V4.1 and Qwen4 load non-routed Q6_K requantized; routed banks and other archs keep its blocks" {
     const ds: Arch = .{ .deepseek41 = std.mem.zeroes(deepseek41.Hparams) };
     const qwen4: Arch = .{ .qwen4exp = std.mem.zeroes(qwen4exp.Hparams) };
+    const qwen35_arch: Arch = .{ .qwen35 = std.mem.zeroes(qwen35.Hparams) };
     for ([_][]const u8{ "head.weight", "embed.weight", "layers.0.ffn.shared_experts.w1.weight", "layers.1.engram.key_proj.weight" }) |name|
         try std.testing.expect(ds.serves(name, .q6_k) and ds.loadsMlx(name, .q6_k));
     try std.testing.expect(ds.serves("layers.0.ffn.experts.w2.weight", .q6_k) and !ds.loadsMlx("layers.0.ffn.experts.w2.weight", .q6_k));
-    try std.testing.expect(!ds.transcodes(.q6_k) and !qwen4.loadsMlx("head.weight", .q6_k) and qwen4.serves("head.weight", .q6_k));
+    try std.testing.expect(!ds.transcodes(.q6_k) and !qwen35_arch.loadsMlx("head.weight", .q6_k) and qwen35_arch.serves("head.weight", .q6_k));
+    for ([_][]const u8{
+        "lm_head.weight",
+        "model.language_model.layers.0.linear_attn.out_proj.weight",
+        "model.language_model.layers.0.mlp.shared_expert.down_proj.weight",
+    }) |name|
+        try std.testing.expect(qwen4.serves(name, .q6_k) and qwen4.loadsMlx(name, .q6_k));
+    try std.testing.expect(qwen4.serves("model.language_model.layers.0.mlp.switch_mlp.down_proj.weight", .q6_k));
+    try std.testing.expect(!qwen4.loadsMlx("model.language_model.layers.0.mlp.switch_mlp.down_proj.weight", .q6_k));
+    for ([_][]const u8{
+        "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_up.weight",
+        "model.language_model.layers.0.mlp_hyper_connection.input_mix_weight_down.weight",
+        "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight",
+    }) |name| {
+        try std.testing.expect(qwen4.hcAffine8(name, .q6_k) and qwen4.loadsMlx(name, .q6_k));
+        try std.testing.expect(qwen4.hcAffine8(name, .q4_k) and qwen4.loadsMlx(name, .q4_k));
+        try std.testing.expect(!qwen4.hcAffine8(name, .q2_0));
+    }
+    try std.testing.expect(!qwen4.hcAffine8("model.language_model.layers.0.attn_hyper_connection.block_inject_weight.weight", .q6_k));
     try std.testing.expect(ds.loadsMlx("head.weight", .q5_k) and ds.loadsMlx("layers.0.ffn.experts.w2.weight", .q5_k));
 }
 

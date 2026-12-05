@@ -5,9 +5,9 @@ const std = @import("std");
 const abi = @import("../../abi/media.zig");
 const sdk = @import("../../sdk/root.zig");
 const clef = @import("clef.zig");
-const laya = @import("../laya/laya.zig");
+const json = @import("../../sdk/decision/json.zig");
 const chat = @import("../../host/chat/chat.zig");
-const decision = @import("../laya/decision_job.zig");
+const decision = @import("../../sdk/decision/job.zig");
 pub const config = @import("config.zig");
 
 pub const plugin = config.plugin;
@@ -36,7 +36,7 @@ const Backend = struct {
     }
 
     fn message(err: anyerror) ?[]const u8 {
-        return clef.errorMessage(err) orelse laya.errorMessage(err);
+        return clef.errorMessage(err) orelse json.errorMessage(err);
     }
 
     pub fn refusal(req: *const abi.Request, l: decision.Limits, err: anyerror) abi.Verdict {

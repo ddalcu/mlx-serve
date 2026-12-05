@@ -1,5 +1,17 @@
 # Changelog
 
+## v26.12.3 — d1-2B Decisions
+
+### Highlights
+
+- **LiquidAI d1-2B and d1-Omni-2B on `/v1/decisions`.** They read up to 16 questions in one pass, return calibrated probabilities, add multiple-choice and number-estimate questions, and d1-2B reads pictures too (`demo/d1-webcam.html` reads your webcam); D1-3B keeps working as before.
+
+### Removed
+
+- **Hunyuan 3, MiMo-V2.6-Flash, Kolibri-1, Inkling Small, Laya and Kev are no longer supported.** Newer models replace them: Qwen4 and GLM-5.3-Flash for chat, Inkling 2 Mini for Inkling, and d1 or Clef for typed decisions. Hunyuan 3 GGUFs still run through llama.cpp.
+
+---
+
 ## v26.12.2 — Faster Qwen4
 
 ### Highlights

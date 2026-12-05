@@ -654,7 +654,7 @@ test "GGUF accounting: disk-only tails require the native layout guards" {
             var tensors = [_]TensorInfo{
                 .{ .name = "output.weight", .ggml_type = 1, .dims = &.{256} },
                 .{ .name = if (engram) "blk.1.engram_embd.weight" else "per_layer_token_embd.weight", .ggml_type = if (engram) 24 else 30, .dims = if (engram) &.{ 264, 16 } else &.{ 160, 64 }, .offset = page },
-                .{ .name = "blk.14.engram_embd.weight", .ggml_type = 24, .dims = &.{ 264, 16 }, .offset = 2 * page },
+                .{ .name = "blk.14.engram_embd.weight", .ggml_type = 24, .dims = &.{ 264, 16 }, .offset = 4 * page },
             };
             var count: usize = if (engram) 3 else 2;
             switch (change) {
@@ -671,7 +671,7 @@ test "GGUF accounting: disk-only tails require the native layout guards" {
                 .overlap => tensors[2].offset = page,
                 .unaligned => tensors[1].offset += 1,
                 .offset_overflow => tensors[1].offset = std.math.maxInt(u64),
-                .resident_after => tensors[0].offset = 3 * page,
+                .resident_after => tensors[0].offset = 5 * page,
                 .unsupported_resident => tensors[0].ggml_type = 42,
                 .native_iq4 => {
                     tensors[0].ggml_type = 20;

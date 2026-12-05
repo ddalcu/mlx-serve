@@ -269,7 +269,6 @@
 "Answer as agent" = "以 Agent 身份回答";
 "Answer in as few words as the question needs — usually one to three sentences. Lead with the answer, skip preamble and sign-offs, and add detail only when asked." = "用回答问题所需的最少字数作答 —— 通常一到三句话。先给出答案，省略开场白和客套结尾，只在被要求时才补充细节。";
 "Answers carry the chosen value and per-option `probabilities`; choice and score add a `confidence`." = "答案里包含被选中的值和各选项的 `probabilities`；choice 和 score 还带 `confidence`。";
-"Answers carry the chosen value, per-option `probabilities`, a `confidence` and an `action.act_probability` (how sure the model is that acting on the answer is right)." = "答案里包含被选中的值、各选项的 `probabilities`、一个 `confidence`，以及 `action.act_probability`（模型对「按此答案行动是正确的」有多大把握）。";
 "Anything you want on the row: your name, a nickname, what else was running." = "想写在这一行的任何内容：你的名字、昵称、当时还在运行什么。";
 "App" = "应用";
 "App Default" = "应用默认";
@@ -809,7 +808,6 @@
 "How many of the steps follow the source. 1 keeps it all the way; lower lets the caption take over for the last steps." = "有多少步跟随源音频。1 表示全程跟随；数值更低时，最后几步由描述文本主导。";
 "How many times this repo has been pulled from HuggingFace" = "该仓库从 HuggingFace 拉取的次数";
 "Hugging Face Cache" = "Hugging Face 缓存";
-"Hunyuan 3 295B-A21B (2-bit)" = "Hunyuan 3 295B-A21B（2-bit）";
 "Hunyuan3D 2.1 has no download yet — convert the weights on-device with tests/convert_hunyuan3d_weights.py (see the repo README). They install to ~/.mlx-serve/models/local/." = "Hunyuan3D 2.1 暂无下载 —— 请用 tests/convert_hunyuan3d_weights.py 在本机转换权重（见仓库 README）。转换结果会安装到 ~/.mlx-serve/models/local/。";
 "I couldn't read that — try “every day at 8am”." = "无法识别 —— 请试试“every day at 8am”。";
 "Identity" = "身份";
@@ -869,8 +867,6 @@
 "Keep a subject (image reference)" = "保留主体（图片参考）";
 "Keep model loaded after generating" = "生成后保持模型常驻";
 "Keep writing from where this left off" = "从中断处继续写";
-"Kev Decisions" = "Kev 决策";
-"Kev is not a chat model. It reads the state once, then scores every option of each question with a small head on a Qwen3.5 model. About 60 ms per question on an M4 Max: slower than Laya, and often more accurate on nuanced text. Suits triage, routing and labeling where getting it right matters more than speed." = "Kev 不是聊天模型。它先读一遍 state，再用 Qwen3.5 模型上的一个小头为每个问题的每个选项打分。在 M4 Max 上每个问题约 60 毫秒：比 Laya 慢，但对细微的文本通常更准确。适合准确比速度更重要的分诊、分流与标注。";
 "Key" = "调性";
 "Keys are stored in plain text in ~/.mlx-serve/providers.json. Prefer an environment variable name for a shared machine. Provider models are never shared over the LAN." = "令牌以明文形式保存在 ~/.mlx-serve/providers.json 中。共用机器建议改用环境变量名。提供商的模型不会通过局域网共享。";
 "Kill Process" = "终止进程";
@@ -896,8 +892,6 @@
 "Launch Claude Code…" = "启动 Claude Code…";
 "Launch a coding agent against this server — on this Mac or inside the sandbox" = "针对此服务器启动编码 Agent —— 在这台 Mac 上或沙盒内";
 "Launch a coding agent — on this Mac (%@) or inside the sandbox (pi, hermes)" = "启动编码 Agent —— 在这台 Mac 上（%@）或在沙盒内（pi、hermes）";
-"Laya Decisions" = "Laya 决策";
-"Laya is not a chat model. It reads a piece of text (the state) and answers typed questions about it in one forward pass, with calibrated probabilities. A few milliseconds per request, so it suits routing, triage, moderation and scoring." = "Laya 不是聊天模型。它读取一段文本（state），一次前向就对它回答带类型的问题，并给出校准过的概率。每个请求只需几毫秒，适合分流、分诊、审核与评分。";
 "Layer weights (%lld numbers, comma or space separated)" = "层权重（%lld 个数字，用逗号或空格分隔）";
 "Leave blank for browser login (recommended). Fill in only for headless / CI use. Create at dev.azure.com/<org>/_usersSettings/tokens. A saved token is kept when this is blank; remove it in mcp.json." = "留空则使用浏览器登录（推荐）。仅在无界面 / CI 场景下填写。可在 dev.azure.com/<org>/_usersSettings/tokens 创建。留空时保留已保存的令牌；如需删除，请编辑 mcp.json。";
 "Leave it empty to go back to the automatic name." = "留空即可恢复为自动命名。";
@@ -2654,7 +2648,6 @@
 "No Thunderbolt RDMA port is up. Connect the cable and turn RDMA on." = "没有可用的雷雳 RDMA 端口。请连接线缆并开启 RDMA。";
 
 /* Decisions */
-"D1 is not a chat model. It is LiquidAI's decision model on LFM2.5-VL-3B: it reads the state once and scores each question's options from the next-token distribution at the answer, writing no output tokens. This build takes text only; pictures are refused." = "D1 不是对话模型。它是 LiquidAI 基于 LFM2.5-VL-3B 的决策模型：只读取一次状态，并根据回答处的下一个词元分布为每个问题的选项评分，不生成输出词元。当前版本仅支持纯文本，不接受图片。";
 
 /* Music & AI Radio */
 "AI Radio stopped: %@" = "AI 电台已停止：%@";
@@ -3097,3 +3090,4 @@
 "1.2x slower" = "慢 1.2 倍";
 "1.8x slower" = "慢 1.8 倍";
 "2.9x slower" = "慢 2.9 倍";
+"d1 is not a chat model. It is LiquidAI's decision model: it scores each question's options from the next-token distribution at the answer, writing no output tokens. d1-2B reads up to 16 questions in one pass and also answers multiple choice and number estimates; D1-3B reads one question at a time. d1-2B also reads pictures; audio is refused." = "d1 不是聊天模型。它是 LiquidAI 的决策模型：根据答案位置的下一个 Token 分布为每个问题的选项打分，不生成任何输出 Token。d1-2B 一次前向最多读取 16 个问题，还能回答多选与数值估计；D1-3B 一次读取一个问题。d1-2B 还能读取图片；音频会被拒绝。";

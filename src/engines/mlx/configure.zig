@@ -94,4 +94,6 @@ pub fn apply(f: *const host.Flags) void {
     scheduler_mod.prefill_decode_share = f.prefill_decode_share;
     @import("transformer.zig").cli().mtp_head_kv_quant = f.mtp_head_kv_quant;
     generate_mod.mtp_acceptance_default = f.mtp_acceptance;
+    // Recall: the launch flags become the store's Shared state, once, here.
+    @import("spec/recall.zig").applyFlags(f);
 }

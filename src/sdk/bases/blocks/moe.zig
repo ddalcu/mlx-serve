@@ -627,6 +627,8 @@ fn ungatedA4(w: *const Moe.Weights, bits: u32, group_size: u32) ?moe_affine4.Ung
     const se = w.shared orelse return null;
     if (se.gated() or se.gate.s.ctx == null) return null;
     for ([_]*const Linear{ &se.gate, &se.up, &se.down }) |l| {
+        // The kernels read the raw weights: an adapted shared expert (`--lora`) takes `sharedDown`, which adds it.
+        if (l.lora_count > 0) return null;
         if (l.mode != .affine or l.bits != bits or l.group_size != group_size) return null;
     }
     return .{

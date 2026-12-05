@@ -10,7 +10,7 @@ const Transformer = @import("../../engines/mlx/transformer.zig").Transformer;
 const driver = @import("../../engines/mlx/plugin/driver.zig");
 const qwen4CompareRows = @import("../../sdk/testing/parity.zig").qwen4CompareRows;
 const qwen4ReadF32 = @import("../../sdk/testing/parity.zig").qwen4ReadF32;
-const mimoDecidedMisses = @import("../../sdk/testing/parity.zig").decidedMisses;
+const decidedMisses = @import("../../sdk/testing/parity.zig").decidedMisses;
 
 // ── tests ──
 
@@ -56,7 +56,7 @@ test "flint fixture: one-shot and chunked prefill + decode vs rec_mlx's model (F
     defer allocator.free(ours_full);
     const a = qwen4CompareRows(ours_full, ref, @intCast(T), v);
     std.debug.print("[flint fixture] one-shot {d} rows: min cos {d:.5}, argmax {d}/{d}\n", .{ a.rows, a.min_cos, a.argmax_agree, a.rows });
-    try testing.expect(a.min_cos > 0.995 and mimoDecidedMisses(ours_full, ref, @intCast(T), v) == 0);
+    try testing.expect(a.min_cos > 0.995 and decidedMisses(ours_full, ref, @intCast(T), v) == 0);
 
     try xfm.resetCache();
     const t_pre: c_int = T - 8;
@@ -74,7 +74,7 @@ test "flint fixture: one-shot and chunked prefill + decode vs rec_mlx's model (F
         defer allocator.free(row);
         const r_ref = ref[@as(usize, @intCast(t)) * v ..][0..v];
         worst = @min(worst, qwen4CompareRows(row, r_ref, 1, v).min_cos);
-        misses += mimoDecidedMisses(row, r_ref, 1, v);
+        misses += decidedMisses(row, r_ref, 1, v);
     }
     std.debug.print("[flint fixture] chunked prefill + {d} decode steps: min cos {d:.5}, decided misses {d}\n", .{ T - t_pre, worst, misses });
     try testing.expect(worst > 0.995 and misses == 0);
@@ -156,7 +156,7 @@ test "flint batched decode: a slot in a two-slot tick tracks rec_mlx's model as 
         defer allocator.free(bv);
         cos_serial = @min(cos_serial, qwen4CompareRows(sv, r, 1, v).min_cos);
         cos_batched = @min(cos_batched, qwen4CompareRows(bv, r, 1, v).min_cos);
-        misses += mimoDecidedMisses(bv, r, 1, v);
+        misses += decidedMisses(bv, r, 1, v);
         // Slot B decodes its own shifted sequence: batched must agree with serial B.
         const sb = try qwen4ReadF32(allocator, lb, s);
         defer allocator.free(sb);
