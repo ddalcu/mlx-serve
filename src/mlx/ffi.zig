@@ -1039,18 +1039,43 @@ pub fn wiredResidency() ?WiredResidency {
     return .{ .tracked = v[0], .wired = v[1], .limit = v[2] };
 }
 
-/// The `[wired]` line after an apply; a shortfall (wired below tracked) is warned by name. Returns the unwired bytes.
+/// A `[wired]` line's figures, in MB (`limit`, `wired`, `tracked`; the last two 0 on a libmlx without residency stats).
+pub const WiredLine = struct {
+    mode: WiredMode,
+    limit: usize,
+    wired: usize,
+    tracked: usize,
+
+    /// True when `next` earns a line after `self`: another mode, or a figure that moved by more than 1%.
+    pub fn moved(self: WiredLine, next: WiredLine) bool {
+        if (self.mode != next.mode) return true;
+        for ([_]usize{ self.limit, self.wired, self.tracked }, [_]usize{ next.limit, next.wired, next.tracked }) |p, q|
+            if ((@max(p, q) - @min(p, q)) *| 100 > p) return true;
+        return false;
+    }
+};
+
+/// The last `[wired]` line printed (one per process: a plugin's applies and the server's share it).
+pub const wired_line_shared = @import("../sdk/util/shared.zig").Shared(?WiredLine, "mlx_wired_line", null, @This());
+
+/// The `[wired]` line after an apply, printed only when it `moved` from the last one printed; a shortfall (wired
+/// below tracked) is always warned by name. Returns the unwired bytes.
 pub fn logWired(r: WiredPolicyResult) usize {
     const MB = 1024 * 1024;
     const t = r.target orelse {
         log.debug("[wired] mode={s} declined (no gpu / empty live set)\n", .{@tagName(r.mode)});
         return 0;
     };
-    const res = r.residency orelse {
-        log.info("[wired] mode={s} limit={d} MB (this libmlx reports no residency)\n", .{ @tagName(r.mode), t / MB });
-        return 0;
-    };
-    log.info("[wired] mode={s} limit={d} MB, wired {d} of {d} MB tracked\n", .{ @tagName(r.mode), t / MB, res.wired / MB, res.tracked / MB });
+    const res = r.residency orelse WiredResidency{ .tracked = 0, .wired = 0, .limit = t };
+    const line = WiredLine{ .mode = r.mode, .limit = t / MB, .wired = res.wired / MB, .tracked = res.tracked / MB };
+    const last = wired_line_shared.get();
+    if (if (last.*) |prev| prev.moved(line) else true) {
+        last.* = line;
+        if (r.residency == null)
+            log.info("[wired] mode={s} limit={d} MB (this libmlx reports no residency)\n", .{ @tagName(r.mode), line.limit })
+        else
+            log.info("[wired] mode={s} limit={d} MB, wired {d} of {d} MB tracked\n", .{ @tagName(r.mode), line.limit, line.wired, line.tracked });
+    }
     const short = res.unwired();
     if (short > 0) log.warn("[wired] residency shortfall: {d} MB tracked are not wired (mode={s}, limit {d} MB); the GPU pages them back in on use\n", .{ short / MB, @tagName(r.mode), res.limit / MB });
     return short;
@@ -1289,6 +1314,18 @@ test "wired residency: an apply whose limit is below the tracked bytes reports t
     try std.testing.expect(res.tracked >= 128 << 20);
     try std.testing.expect(res.wired <= limit);
     try std.testing.expectEqual(res.tracked - res.wired, logWired(r));
+}
+
+test "wired residency: a [wired] line prints only for another mode or a figure moved by more than 1%" {
+    // Bar: a load's per-layer applies (each ~100 MB more of ~310 GB) print no line; a new mode, a 1%+ move or an unload does.
+    const a = WiredLine{ .mode = .max, .limit = 499642, .wired = 309370, .tracked = 309370 };
+    try std.testing.expect(!a.moved(a));
+    try std.testing.expect(!a.moved(.{ .mode = .max, .limit = 499643, .wired = 309473, .tracked = 309473 }));
+    try std.testing.expect(a.moved(.{ .mode = .fit, .limit = 499642, .wired = 309370, .tracked = 309370 }));
+    try std.testing.expect(a.moved(.{ .mode = .max, .limit = 499219, .wired = 418702, .tracked = 418702 }));
+    try std.testing.expect(a.moved(.{ .mode = .max, .limit = 499642, .wired = 0, .tracked = 0 }));
+    const off = WiredLine{ .mode = .off, .limit = 0, .wired = 0, .tracked = 0 };
+    try std.testing.expect(!off.moved(off));
 }
 
 test "custom Metal kernels run on the Metal backend only" {
