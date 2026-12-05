@@ -1,4 +1,4 @@
-// Inkling 2: fused greedy PMASS-reduction + tree walk (2-launch greedy path: vsample_tree_mass -> vsample_tree_accept).
+// Inkling 2: fused greedy PMASS-reduction + tree walk (2-launch greedy path: sample_tree_mass -> vsample_tree_accept).
 // grid (B, 1, 1), threadgroup (1, 1, 1).
 // PMASS [B * W, SHARDS, 5] f32 = { max, sum, adm, as_type<float>(argmax), floor }.
 // RESULT [B, 2 + 2 * W] i32: { accepted, next_token, path_rows[0..W-1], emitted_tokens[0..W-1] }.

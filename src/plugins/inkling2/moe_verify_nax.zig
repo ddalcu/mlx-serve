@@ -1,4 +1,5 @@
-//! NAX-only BM=16 grouped verify/batched MoE for Inkling 2:
+//! NAX-only BM=16 grouped verify/batched MoE for Inkling 2 (separate from prefill's omlx_gqmm, which requires
+//! BM % 32 == 0, omits MXFP8, and uses a multi-pass argsort/tile_scan pipeline suited to large chunks):
 //! 1. `vmoe_group.metal`: fused top-k routing + BM=16 expert tile grouping for S=2..128 (N <= 1024).
 //! 2. `vmoe_up_nax.metal`: NAX matmul2d(16, 32, 16) gate_up + soft-capped SwiGLU across NVFP4, MXFP4, MXFP8, and Affine.
 //! 3. `vmoe_down_nax.metal`: NAX matmul2d(16, 32, 16) down projection across all 4 packed formats.

@@ -1,6 +1,6 @@
-//! Kernel contracts (Gates 1-5) for Inkling 2's fast verify-tree sampler kernels:
-//! `vsample_tree_mass.metal`, `vsample_tree_fast_draw.metal`, `vsample_tree_search.metal`,
-//! `vsample_tree_draw.metal`, and `vsample_tree_accept.metal`.
+//! Kernel contracts (Gates 1-5) for Inkling 2's verify-tree sampler kernels:
+//! `sample_tree_mass.metal`, `sample_tree_search.metal`, `sample_tree_draw.metal`,
+//! `vsample_tree_fast_draw.metal`, and `vsample_tree_accept.metal`.
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
@@ -22,11 +22,11 @@ fn inputFromArray(rig: *metal.Rig, arr: mlx.mlx_array) !mlx.mlx_array {
     return rig.inputRaw(dt, sh, raw);
 }
 
-const vsample_mass_launch = metal.Launch{
-    .name = "msv_inkling2_vsample_mass",
+const sample_mass_launch = metal.Launch{
+    .name = "msv_inkling2_sample_mass",
     .inputs = &.{ "LOGITS", "SUPPRESS", "LPARAMS", "SC_PARAM" },
     .outputs = &.{ "PMASS", "PCAND_VAL", "PCAND_ID" },
-    .source = source("plugins/inkling2/kernels/vsample_tree_mass.metal"),
+    .source = source("plugins/inkling2/kernels/sample_tree_mass.metal"),
     .tg_bytes = 768,
     .m1 = 1024,
     .m2 = 1024,
@@ -42,21 +42,21 @@ const vsample_fast_draw_launch = metal.Launch{
     .m2 = 1024,
 };
 
-const vsample_search_launch = metal.Launch{
-    .name = "msv_inkling2_vsample_search",
-    .inputs = &.{ "LOGITS", "SUPPRESS", "LPARAMS", "SC_PARAM", "RSTATS", "SELECTED_FAST" },
+const sample_search_launch = metal.Launch{
+    .name = "msv_inkling2_sample_search",
+    .inputs = &.{ "LOGITS", "SUPPRESS", "LPARAMS", "PMASS", "SC_PARAM", "SELECTED_FAST" },
     .outputs = &.{"VROW"},
-    .source = source("plugins/inkling2/kernels/vsample_tree_search.metal"),
+    .source = source("plugins/inkling2/kernels/sample_tree_search.metal"),
     .tg_bytes = 8372,
     .m1 = 1024,
     .m2 = 1024,
 };
 
-const vsample_draw_launch = metal.Launch{
-    .name = "msv_inkling2_vsample_draw",
-    .inputs = &.{ "LOGITS", "SUPPRESS", "LPARAMS", "SC_PARAM", "VROW", "SELECTED_FAST", "SEEDS", "TMETA", "CANDS", "NEXT_Q", "DRAWS" },
+const sample_draw_launch = metal.Launch{
+    .name = "msv_inkling2_sample_draw",
+    .inputs = &.{ "LOGITS", "SUPPRESS", "LPARAMS", "VROW", "SEEDS", "TMETA", "CANDS", "NEXT_Q", "DRAWS", "SC_PARAM", "SELECTED_FAST" },
     .outputs = &.{"SELECTED"},
-    .source = source("plugins/inkling2/kernels/vsample_tree_draw.metal"),
+    .source = source("plugins/inkling2/kernels/sample_tree_draw.metal"),
     .tg_bytes = 1280,
     .m1 = 1024,
     .m2 = 1024,
@@ -72,11 +72,11 @@ const vsample_accept_launch = metal.Launch{
     .m2 = 1024,
 };
 
-/// Contract harness for `vsample_tree_mass` (greedy + sampled, with inline bf16 softcap).
+/// Contract harness for `sample_tree_mass` (greedy + sampled, with inline bf16 softcap and FAST=1).
 /// Shape: rows = B * W (W = 6), n = V (vocab), k = STRIDE (>= V).
 const VsampleMass = struct {
     rig: metal.Rig,
-    launch: *const metal.Launch = &vsample_mass_launch,
+    launch: *const metal.Launch = &sample_mass_launch,
     arena: std.heap.ArenaAllocator,
     greedy: bool,
     scap: bool,
@@ -120,6 +120,7 @@ const VsampleMass = struct {
         g.int("W", rows);
         g.int("MASK", 0);
         g.int("SCAP", @intFromBool(self.scap));
+        g.int("FAST", 1);
         g.int("GREEDY", @intFromBool(self.greedy));
         g.int("TOPK_CAP", vsample.topk_cap);
         return g;
@@ -160,7 +161,7 @@ const VsampleMass = struct {
         const rows: c_int = @intCast(self.shape.rows);
         const v: c_int = @intCast(self.shape.n);
         const stride: c_int = @intCast(self.shape.k);
-        const out = try kernels.launchGrid(&g, &vsample.vsample_mass_kernel, &self.args, 3, .{
+        const out = try kernels.launchGrid(&g, &kernels.sample_mass_kernel, &self.args, 3, .{
             .{ .shape = &.{ rows, vsample.num_shards, 5 }, .dtype = .float32 },
             if (self.greedy) kernels.unused else .{ .shape = &.{ rows, vsample.num_shards, vsample.topk_cap }, .dtype = .float32 },
             if (self.greedy) .{ .shape = &.{1}, .dtype = .int32 } else .{ .shape = &.{ rows, vsample.num_shards, vsample.topk_cap }, .dtype = .int32 },
@@ -172,6 +173,7 @@ const VsampleMass = struct {
             .{ "W", .{ .int = rows } },
             .{ "MASK", .{ .int = 0 } },
             .{ "SCAP", .{ .int = @intFromBool(self.scap) } },
+            .{ "FAST", .{ .int = 1 } },
             .{ "GREEDY", .{ .int = @intFromBool(self.greedy) } },
             .{ "TOPK_CAP", .{ .int = vsample.topk_cap } },
         });
@@ -267,8 +269,8 @@ const VsampleStage = struct {
             .rig = metal.Rig.init(a),
             .launch = switch (stage) {
                 .fast_draw => &vsample_fast_draw_launch,
-                .search => &vsample_search_launch,
-                .draw => &vsample_draw_launch,
+                .search => &sample_search_launch,
+                .draw => &sample_draw_launch,
                 .accept => &vsample_accept_launch,
             },
             .stage = stage,
@@ -306,9 +308,11 @@ const VsampleStage = struct {
                 g.dtype("T", .bfloat16);
                 g.int("V", v);
                 g.int("STRIDE", stride);
+                g.int("SHARDS", 1);
                 g.int("W", w);
                 g.int("MASK", 0);
                 g.int("SCAP", 1);
+                g.int("FAST", 1);
                 return g;
             },
             .draw => {
@@ -320,6 +324,7 @@ const VsampleStage = struct {
                 g.int("W", w);
                 g.int("MASK", 0);
                 g.int("SCAP", 1);
+                g.int("FAST", 1);
                 g.int("TREE", 0);
                 g.int("R", 1);
                 g.int("K", 1);
@@ -390,7 +395,7 @@ const VsampleStage = struct {
 
         var g = ops.Graph.init(self.rig.a, self.rig.stream());
         defer g.deinit();
-        const mass = try kernels.launchGrid(&g, &vsample.vsample_mass_kernel, &.{ self.logits_arr, self.mask_arr, self.lparams, self.sc_param }, 3, .{
+        const mass = try kernels.launchGrid(&g, &kernels.sample_mass_kernel, &.{ self.logits_arr, self.mask_arr, self.lparams, self.sc_param }, 3, .{
             .{ .shape = &.{ w, vsample.num_shards, 5 }, .dtype = .float32 },
             .{ .shape = &.{ w, vsample.num_shards, vsample.topk_cap }, .dtype = .float32 },
             .{ .shape = &.{ w, vsample.num_shards, vsample.topk_cap }, .dtype = .int32 },
@@ -402,6 +407,7 @@ const VsampleStage = struct {
             .{ "W", .{ .int = w } },
             .{ "MASK", .{ .int = 0 } },
             .{ "SCAP", .{ .int = 1 } },
+            .{ "FAST", .{ .int = 1 } },
             .{ "GREEDY", .{ .int = @intFromBool(self.stage == .accept) } },
             .{ "TOPK_CAP", .{ .int = vsample.topk_cap } },
         });
@@ -439,13 +445,15 @@ const VsampleStage = struct {
         });
         self.rstats = try inputFromArray(&self.rig, fast[1]);
 
-        const vr = (try kernels.launchGrid(&g, &vsample.vsample_search_kernel, &.{ self.logits_arr, self.mask_arr, self.lparams, self.sc_param, self.rstats, self.sel_fast }, 1, .{.{ .shape = &.{ w, 4 }, .dtype = .float32 }}, .{ 256, w, 1 }, .{ 256, 1, 1 }, &.{
+        const vr = (try kernels.launchGrid(&g, &kernels.sample_search_kernel, &.{ self.logits_arr, self.mask_arr, self.lparams, self.rstats, self.sc_param, self.sel_fast }, 1, .{.{ .shape = &.{ w, 4 }, .dtype = .float32 }}, .{ 256, w, 1 }, .{ 256, 1, 1 }, &.{
             .{ "T", .{ .dtype = .bfloat16 } },
             .{ "V", .{ .int = v } },
             .{ "STRIDE", .{ .int = stride } },
+            .{ "SHARDS", .{ .int = 1 } },
             .{ "W", .{ .int = w } },
             .{ "MASK", .{ .int = 0 } },
             .{ "SCAP", .{ .int = 1 } },
+            .{ "FAST", .{ .int = 1 } },
         }))[0];
         self.vrow = try inputFromArray(&self.rig, vr);
 
@@ -484,8 +492,8 @@ const VsampleStage = struct {
         self.nstops = try self.rig.inputRaw(.uint32, &.{1}, std.mem.sliceAsBytes(&ns_v));
 
         self.fast_args = .{ self.lparams, self.pmass, self.pcval, self.pcid, self.seeds, self.tmeta, self.cands, self.next_q, self.draws };
-        self.search_args = .{ self.logits_arr, self.mask_arr, self.lparams, self.sc_param, self.rstats, self.sel_fast };
-        self.draw_args = .{ self.logits_arr, self.mask_arr, self.lparams, self.sc_param, self.vrow, self.sel_fast, self.seeds, self.tmeta, self.cands, self.next_q, self.draws };
+        self.search_args = .{ self.logits_arr, self.mask_arr, self.lparams, self.rstats, self.sc_param, self.sel_fast };
+        self.draw_args = .{ self.logits_arr, self.mask_arr, self.lparams, self.vrow, self.seeds, self.tmeta, self.cands, self.next_q, self.draws, self.sc_param, self.sel_fast };
         self.accept_args = .{ self.tokens, self.parent, self.pmass, self.cap_arr, self.stops, self.nstops };
         return true;
     }
@@ -518,16 +526,16 @@ const VsampleStage = struct {
                 return self.rig.bytesOf(&.{ out[0], out[1] });
             },
             .search => {
-                const out = try kernels.launchGrid(&g, &vsample.vsample_search_kernel, &self.search_args, 1, .{.{ .shape = &.{ w, 4 }, .dtype = .float32 }}, .{ 256, w, 1 }, .{ 256, 1, 1 }, &.{
+                const out = try kernels.launchGrid(&g, &kernels.sample_search_kernel, &self.search_args, 1, .{.{ .shape = &.{ w, 4 }, .dtype = .float32 }}, .{ 256, w, 1 }, .{ 256, 1, 1 }, &.{
                     .{ "T", .{ .dtype = .bfloat16 } }, .{ "V", .{ .int = v } }, .{ "STRIDE", .{ .int = stride } },
-                    .{ "W", .{ .int = w } }, .{ "MASK", .{ .int = 0 } }, .{ "SCAP", .{ .int = 1 } },
+                    .{ "SHARDS", .{ .int = 1 } }, .{ "W", .{ .int = w } }, .{ "MASK", .{ .int = 0 } }, .{ "SCAP", .{ .int = 1 } }, .{ "FAST", .{ .int = 1 } },
                 });
                 return self.rig.bytesOf(&.{out[0]});
             },
             .draw => {
-                const out = try kernels.launchGrid(&g, &vsample.vsample_draw_kernel, &self.draw_args, 1, .{.{ .shape = &.{w}, .dtype = .int32 }}, .{ 256, w, 1 }, .{ 256, 1, 1 }, &.{
+                const out = try kernels.launchGrid(&g, &kernels.sample_draw_kernel, &self.draw_args, 1, .{.{ .shape = &.{w}, .dtype = .int32 }}, .{ 256, w, 1 }, .{ 256, 1, 1 }, &.{
                     .{ "T", .{ .dtype = .bfloat16 } }, .{ "V", .{ .int = v } }, .{ "STRIDE", .{ .int = stride } },
-                    .{ "W", .{ .int = w } }, .{ "MASK", .{ .int = 0 } }, .{ "SCAP", .{ .int = 1 } },
+                    .{ "W", .{ .int = w } }, .{ "MASK", .{ .int = 0 } }, .{ "SCAP", .{ .int = 1 } }, .{ "FAST", .{ .int = 1 } },
                     .{ "TREE", .{ .int = 0 } }, .{ "R", .{ .int = 1 } }, .{ "K", .{ .int = 1 } },
                 });
                 return self.rig.bytesOf(&.{out[0]});
@@ -613,7 +621,7 @@ const VsampleStage = struct {
 pub fn register(set: *kc.Set) !void {
     const served = [_]Shape{ .{ .rows = 6, .n = 256, .k = 288 }, .{ .rows = 8, .n = 2048, .k = 2080 } };
     try set.add(VsampleMass, .init(set.a, true, true), .{
-        .name = "inkling2 vsample_tree_mass bf16 (greedy, inline softcap)",
+        .name = "inkling2 sample_tree_mass bf16 (greedy, inline softcap)",
         .accum = .none,
         .depth = host.depthOne,
         .out = .f32,
@@ -622,7 +630,7 @@ pub fn register(set: *kc.Set) !void {
         .served = &served,
     }, null);
     try set.add(VsampleMass, .init(set.a, false, true), .{
-        .name = "inkling2 vsample_tree_mass bf16 (sampled, inline softcap)",
+        .name = "inkling2 sample_tree_mass bf16 (sampled, inline softcap)",
         .accum = .none,
         .depth = host.depthOne,
         .out = .f32,
@@ -632,8 +640,8 @@ pub fn register(set: *kc.Set) !void {
     }, null);
     inline for (.{
         .{ Stage.fast_draw, "vsample_tree_fast_draw" },
-        .{ Stage.search, "vsample_tree_search" },
-        .{ Stage.draw, "vsample_tree_draw" },
+        .{ Stage.search, "sample_tree_search" },
+        .{ Stage.draw, "sample_tree_draw" },
         .{ Stage.accept, "vsample_tree_accept" },
     }) |s| {
         try set.add(VsampleStage, .init(set.a, s[0]), .{
@@ -658,7 +666,7 @@ test "kernel contract inkling2 vsample: each declared launch matches its shipped
     try register(&set);
     for (set.kernels.items) |k| {
         const shape = k.spec.served[0];
-        if (std.mem.indexOf(u8, k.spec.name, "vsample_tree_mass") != null) {
+        if (std.mem.indexOf(u8, k.spec.name, "sample_tree_mass") != null) {
             const p: *VsampleMass = @ptrCast(@alignCast(k.ctx));
             try std.testing.expect(try p.prepare(shape, .random, 17));
             try p.run();

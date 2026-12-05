@@ -1,8 +1,8 @@
 //! Fast GPU verify-tree sampling for Inkling 2:
 //! 1. Inline softcap (`softcap * precise::tanh(raw / softcap)`) directly over raw bf16/f16/f32 LM-head logits.
-//! 2. 2-launch all-greedy path (`vsample_tree_mass` -> `vsample_tree_accept`), eliminating `search` and `draw`.
-//! 3. Single-pass certified top-K sampled path (`vsample_tree_mass` -> `vsample_tree_fast_draw`) with exact full-vocab
-//!    fallback (`vsample_tree_search` -> `vsample_tree_draw`) for wide distributions.
+//! 2. 2-launch all-greedy path (`sample_tree_mass` -> `vsample_tree_accept`), eliminating `search` and `draw`.
+//! 3. Single-pass certified top-K sampled path (`sample_tree_mass` -> `vsample_tree_fast_draw`) with exact full-vocab
+//!    fallback (`sample_tree_search` -> `sample_tree_draw` with `FAST=1`) for wide distributions.
 
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
@@ -19,32 +19,11 @@ const Kernel = kernels.Kernel;
 pub const num_shards: c_int = 16;
 pub const topk_cap: c_int = 32;
 
-pub var vsample_mass_kernel: Kernel = .{
-    .name = "msv_inkling2_vsample_mass",
-    .ins = &.{ "LOGITS", "SUPPRESS", "LPARAMS", "SC_PARAM" },
-    .outs = &.{ "PMASS", "PCAND_VAL", "PCAND_ID" },
-    .source = kernelSource("plugins/inkling2/kernels/vsample_tree_mass.metal"),
-};
-
 pub var vsample_fast_draw_kernel: Kernel = .{
     .name = "msv_inkling2_vsample_fast_draw",
     .ins = &.{ "LPARAMS", "PMASS", "PCAND_VAL", "PCAND_ID", "SEEDS", "TMETA", "CANDS", "NEXT_Q", "DRAWS" },
     .outs = &.{ "SELECTED_FAST", "RSTATS" },
     .source = kernelSource("plugins/inkling2/kernels/vsample_tree_fast_draw.metal"),
-};
-
-pub var vsample_search_kernel: Kernel = .{
-    .name = "msv_inkling2_vsample_search",
-    .ins = &.{ "LOGITS", "SUPPRESS", "LPARAMS", "SC_PARAM", "RSTATS", "SELECTED_FAST" },
-    .outs = &.{"VROW"},
-    .source = kernelSource("plugins/inkling2/kernels/vsample_tree_search.metal"),
-};
-
-pub var vsample_draw_kernel: Kernel = .{
-    .name = "msv_inkling2_vsample_draw",
-    .ins = &.{ "LOGITS", "SUPPRESS", "LPARAMS", "SC_PARAM", "VROW", "SELECTED_FAST", "SEEDS", "TMETA", "CANDS", "NEXT_Q", "DRAWS" },
-    .outs = &.{"SELECTED"},
-    .source = kernelSource("plugins/inkling2/kernels/vsample_tree_draw.metal"),
 };
 
 pub var vsample_accept_kernel: Kernel = .{
@@ -117,7 +96,7 @@ pub fn sampleAndAcceptTree(
     }
 
     if (is_greedy) {
-        const mass = try kernels.launchGrid(g, &vsample_mass_kernel, &.{ flat_logits, mask, lparams, sc_param }, 3, .{
+        const mass = try kernels.launchGrid(g, &kernels.sample_mass_kernel, &.{ flat_logits, mask, lparams, sc_param }, 3, .{
             .{ .shape = &.{ total_rows, num_shards, 5 }, .dtype = .float32 },
             kernels.unused,
             .{ .shape = &.{1}, .dtype = .int32 },
@@ -129,6 +108,7 @@ pub fn sampleAndAcceptTree(
             .{ "W", .{ .int = w } },
             .{ "MASK", .{ .int = @intFromBool(has_mask) } },
             .{ "SCAP", .{ .int = @intFromBool(has_scap) } },
+            .{ "FAST", .{ .int = 1 } },
             .{ "GREEDY", .{ .int = 1 } },
             .{ "TOPK_CAP", .{ .int = topk_cap } },
         });
@@ -149,7 +129,7 @@ pub fn sampleAndAcceptTree(
         .k = 1,
     };
 
-    const mass = try kernels.launchGrid(g, &vsample_mass_kernel, &.{ flat_logits, mask, lparams, sc_param }, 3, .{
+    const mass = try kernels.launchGrid(g, &kernels.sample_mass_kernel, &.{ flat_logits, mask, lparams, sc_param }, 3, .{
         .{ .shape = &.{ total_rows, num_shards, 5 }, .dtype = .float32 },
         .{ .shape = &.{ total_rows, num_shards, topk_cap }, .dtype = .float32 },
         .{ .shape = &.{ total_rows, num_shards, topk_cap }, .dtype = .int32 },
@@ -161,6 +141,7 @@ pub fn sampleAndAcceptTree(
         .{ "W", .{ .int = w } },
         .{ "MASK", .{ .int = @intFromBool(has_mask) } },
         .{ "SCAP", .{ .int = @intFromBool(has_scap) } },
+        .{ "FAST", .{ .int = 1 } },
         .{ "GREEDY", .{ .int = 0 } },
         .{ "TOPK_CAP", .{ .int = topk_cap } },
     });
@@ -178,22 +159,25 @@ pub fn sampleAndAcceptTree(
         .{ "K", .{ .int = ti.k } },
     });
 
-    const vrow = (try kernels.launchGrid(g, &vsample_search_kernel, &.{ flat_logits, mask, lparams, sc_param, fast[1], fast[0] }, 1, .{.{ .shape = &.{ total_rows, 4 }, .dtype = .float32 }}, .{ 256, total_rows, 1 }, .{ 256, 1, 1 }, &.{
+    const vrow = (try kernels.launchGrid(g, &kernels.sample_search_kernel, &.{ flat_logits, mask, lparams, fast[1], sc_param, fast[0] }, 1, .{.{ .shape = &.{ total_rows, 4 }, .dtype = .float32 }}, .{ 256, total_rows, 1 }, .{ 256, 1, 1 }, &.{
         .{ "T", .{ .dtype = dt } },
         .{ "V", .{ .int = vocab } },
         .{ "STRIDE", .{ .int = stride } },
+        .{ "SHARDS", .{ .int = 1 } },
         .{ "W", .{ .int = w } },
         .{ "MASK", .{ .int = @intFromBool(has_mask) } },
         .{ "SCAP", .{ .int = @intFromBool(has_scap) } },
+        .{ "FAST", .{ .int = 1 } },
     }))[0];
 
-    const selected = (try kernels.launchGrid(g, &vsample_draw_kernel, &.{ flat_logits, mask, lparams, sc_param, vrow, fast[0], seed_arr, ti.tmeta, ti.cands, ti.next_q, ti.draws }, 1, .{.{ .shape = &.{total_rows}, .dtype = .int32 }}, .{ 256, total_rows, 1 }, .{ 256, 1, 1 }, &.{
+    const selected = (try kernels.launchGrid(g, &kernels.sample_draw_kernel, &.{ flat_logits, mask, lparams, vrow, seed_arr, ti.tmeta, ti.cands, ti.next_q, ti.draws, sc_param, fast[0] }, 1, .{.{ .shape = &.{total_rows}, .dtype = .int32 }}, .{ 256, total_rows, 1 }, .{ 256, 1, 1 }, &.{
         .{ "T", .{ .dtype = dt } },
         .{ "V", .{ .int = vocab } },
         .{ "STRIDE", .{ .int = stride } },
         .{ "W", .{ .int = w } },
         .{ "MASK", .{ .int = @intFromBool(has_mask) } },
         .{ "SCAP", .{ .int = @intFromBool(has_scap) } },
+        .{ "FAST", .{ .int = 1 } },
         .{ "TREE", .{ .int = @intFromBool(has_tree) } },
         .{ "R", .{ .int = ti.r } },
         .{ "K", .{ .int = ti.k } },
@@ -285,14 +269,14 @@ test "inkling2 vsample: inline bf16 softcap, 2-launch greedy, certified fast-pat
         const mask = try g.zeros(&.{1}, .bool_);
         const lp = try g.fromSlice(f32, &.{ 5.0, 0.0, 0.99, 0.0 }, &.{ 1, 4 });
         const sc = try g.fromSlice(f32, &.{ softcap, 1.0 / softcap }, &.{2});
-        const fmass = try kernels.launchGrid(&g, &vsample_mass_kernel, &.{ flat_bf16, mask, lp, sc }, 3, .{
+        const fmass = try kernels.launchGrid(&g, &kernels.sample_mass_kernel, &.{ flat_bf16, mask, lp, sc }, 3, .{
             .{ .shape = &.{ W, num_shards, 5 }, .dtype = .float32 },
             .{ .shape = &.{ W, num_shards, topk_cap }, .dtype = .float32 },
             .{ .shape = &.{ W, num_shards, topk_cap }, .dtype = .int32 },
         }, .{ num_shards * 256, W, 1 }, .{ 256, 1, 1 }, &.{
             .{ "T", .{ .dtype = .bfloat16 } }, .{ "V", .{ .int = V } }, .{ "STRIDE", .{ .int = STRIDE } },
             .{ "SHARDS", .{ .int = num_shards } }, .{ "W", .{ .int = W } }, .{ "MASK", .{ .int = 0 } },
-            .{ "SCAP", .{ .int = 1 } }, .{ "GREEDY", .{ .int = 0 } }, .{ "TOPK_CAP", .{ .int = topk_cap } },
+            .{ "SCAP", .{ .int = 1 } }, .{ "FAST", .{ .int = 1 } }, .{ "GREEDY", .{ .int = 0 } }, .{ "TOPK_CAP", .{ .int = topk_cap } },
         });
         const ffast = try kernels.launchGrid(&g, &vsample_fast_draw_kernel, &.{
             lp, fmass[0], fmass[1], fmass[2], try g.fromSlice(u32, &.{ 0xdeadbeef, 0 }, &.{ 1, 2 }),
@@ -330,14 +314,14 @@ test "inkling2 vsample: inline bf16 softcap, 2-launch greedy, certified fast-pat
         const mask = try g.zeros(&.{1}, .bool_);
         const lp = try g.fromSlice(f32, &.{ 0.7, 0.0, 0.95, 0.0 }, &.{ 1, 4 });
         const sc = try g.fromSlice(f32, &.{ 30.0, 1.0 / 30.0 }, &.{2});
-        const mass = try kernels.launchGrid(&g, &vsample_mass_kernel, &.{ lg200, mask, lp, sc }, 3, .{
+        const mass = try kernels.launchGrid(&g, &kernels.sample_mass_kernel, &.{ lg200, mask, lp, sc }, 3, .{
             .{ .shape = &.{ W, num_shards, 5 }, .dtype = .float32 },
             .{ .shape = &.{ W, num_shards, topk_cap }, .dtype = .float32 },
             .{ .shape = &.{ W, num_shards, topk_cap }, .dtype = .int32 },
         }, .{ num_shards * 256, W, 1 }, .{ 256, 1, 1 }, &.{
             .{ "T", .{ .dtype = .bfloat16 } }, .{ "V", .{ .int = V200 } }, .{ "STRIDE", .{ .int = S200 } },
             .{ "SHARDS", .{ .int = num_shards } }, .{ "W", .{ .int = W } }, .{ "MASK", .{ .int = 0 } },
-            .{ "SCAP", .{ .int = 1 } }, .{ "GREEDY", .{ .int = 0 } }, .{ "TOPK_CAP", .{ .int = topk_cap } },
+            .{ "SCAP", .{ .int = 1 } }, .{ "FAST", .{ .int = 1 } }, .{ "GREEDY", .{ .int = 0 } }, .{ "TOPK_CAP", .{ .int = topk_cap } },
         });
         const seeds = try g.fromSlice(u32, &.{ 1234, 5678 }, &.{ 1, 2 });
         const fast = try kernels.launchGrid(&g, &vsample_fast_draw_kernel, &.{
