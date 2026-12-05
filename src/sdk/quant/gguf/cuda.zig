@@ -12,7 +12,7 @@ const GgmlType = quants.GgmlType;
 const kernels = @import("kernels.zig");
 const env = @import("../../../env.zig");
 
-pub const Kind = enum { dequant, matvec, gather, matvec_q8, matvec_iq4nl, matvec_q4k, matvec_q6k, matvec_q5k, matvec_iq4xs, quant_q8_1, matvec_q4k_dp4a, matvec_q8_dp4a, matvec_q6k_dp4a, matvec_q5k_dp4a, matvec_iq4nl_dp4a, matvec_iq4xs_dp4a, mmq_mma };
+pub const Kind = enum { dequant, matvec, gather, gather_swiglu, matvec_q8, matvec_iq4nl, matvec_q4k, matvec_q6k, matvec_q5k, matvec_iq4xs, quant_q8_1, matvec_q4k_dp4a, matvec_q8_dp4a, matvec_q6k_dp4a, matvec_q5k_dp4a, matvec_iq4nl_dp4a, matvec_iq4xs_dp4a, mmq_mma };
 
 /// Warps per block of the matvec arms.
 pub const MATVEC_WARPS: c_int = 4;
@@ -95,9 +95,8 @@ fn dp4aKind(ty: GgmlType) ?Kind {
 /// more rows per warp reuses a lane's staged activations down its rows, which took the plain matvec
 /// from 322 to 424 GB/s, and the gather's `n_out` instances already supply the blocks that
 /// `matvecShape`'s block-count floor is there to guarantee — so count them in it.
-fn gatherShape(rows: c_int, n_out: c_int) struct { rpt: c_int, warps: c_int } {
+fn gatherShape(rows: c_int, n_out: c_int, min_blocks: c_int) struct { rpt: c_int, warps: c_int } {
     const warps: c_int = 4;
-    const min_blocks: c_int = 64;
     var rpt: c_int = 16;
     while (rpt > 1 and @divFloor(rows + rpt * warps - 1, rpt * warps) * n_out < min_blocks) rpt = @divExact(rpt, 2);
     return .{ .rpt = rpt, .warps = warps };
@@ -105,7 +104,7 @@ fn gatherShape(rows: c_int, n_out: c_int) struct { rpt: c_int, warps: c_int } {
 
 pub fn gather(ty: GgmlType, x: mlx.mlx_array, w: mlx.mlx_array, ids: mlx.mlx_array, in: c_int, row_bytes: c_int, rows: c_int, n_out: c_int, xdiv: c_int, out_shape: []const c_int, s: mlx.mlx_stream) !mlx.mlx_array {
     const dt = mlx.mlx_array_dtype(x);
-    var sh = gatherShape(rows, n_out);
+    var sh = gatherShape(rows, n_out, 64);
     if (gather_rpt_force) |r| sh.rpt = r;
     const groups = @divFloor(rows + sh.rpt * sh.warps - 1, sh.rpt * sh.warps);
     var key = cfgKey(.gather, ty, in, row_bytes, rows, n_out, dt, out_shape);
@@ -129,6 +128,44 @@ pub fn gather(ty: GgmlType, x: mlx.mlx_array, w: mlx.mlx_array, ids: mlx.mlx_arr
     var outs = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outs);
     try mlx.check(mlx.mlx_fast_cuda_kernel_apply(&outs, try kernel(.gather, ty), in_vec, config, s));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, outs, 0));
+    return out;
+}
+
+/// Whether `gatherSwiGLU` serves `ty`: the types the generic gather body decodes (a dedicated kernel keeps its own).
+pub fn swigluFusable(ty: GgmlType) bool {
+    return serves(ty) and switch (ty) {
+        .q4_k, .q5_k, .q6_k, .q8_0, .iq4_nl, .iq4_xs => false,
+        else => true,
+    };
+}
+
+/// `kernels.gatherSwiGLU` on CUDA: gate and up gathers plus the activation in one launch, [n_out, rows] out.
+pub fn gatherSwiGLU(ty: GgmlType, x: mlx.mlx_array, wg: mlx.mlx_array, wu: mlx.mlx_array, ids: mlx.mlx_array, sigtab: mlx.mlx_array, in: c_int, row_bytes: c_int, rows: c_int, n_out: c_int, xdiv: c_int, out_shape: []const c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    const dt = mlx.mlx_array_dtype(x);
+    const sh = gatherShape(rows, n_out, 256);
+    const groups = @divFloor(rows + sh.rpt * sh.warps - 1, sh.rpt * sh.warps);
+    var key = cfgKey(.gather_swiglu, ty, in, row_bytes, rows, n_out, dt, out_shape);
+    key.extra = xdiv;
+    const config = cachedCfg(key) orelse blk: {
+        const c = mlx.mlx_fast_cuda_kernel_config_new();
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(c, out_shape.ptr, out_shape.len, dt));
+        for (kernels.layoutConsts(ty, in, row_bytes) ++ [_]kernels.Const{ .{ "N", rows }, .{ "RPT", sh.rpt }, .{ "XDIV", xdiv } }) |cst|
+            try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, cst[0], cst[1]));
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(c, kernels.SIMD_WIDTH, sh.warps * groups, n_out));
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_thread_group(c, kernels.SIMD_WIDTH, sh.warps, 1));
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_dtype(c, "T", dt));
+        rememberCfg(key, c);
+        break :blk c;
+    };
+    const inputs = [_]mlx.mlx_array{ x, wg, wu, ids, sigtab };
+    const in_vec = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
+    defer _ = mlx.mlx_vector_array_free(in_vec);
+    var outs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outs);
+    try mlx.check(mlx.mlx_fast_cuda_kernel_apply(&outs, try kernel(.gather_swiglu, ty), in_vec, config, s));
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_vector_array_get(&out, outs, 0));
@@ -265,18 +302,33 @@ fn gatherBody(comptime ty: GgmlType) [:0]const u8 {
     };
 }
 
+/// The IQ codebook in shared memory, `DEQ_AT` reading it there: from `__constant__` memory a lookup at a
+/// data-dependent index serialises across the warp. Every thread reaches the barrier (no early return before it).
+fn stagedGrid(comptime ty: GgmlType) []const u8 {
+    const g = comptime kernels.gridOf(ty) orelse return "";
+    return std.fmt.comptimePrint(
+        \\__shared__ {s} gg_grid[{d}];
+        \\for (unsigned i = threadIdx.y * blockDim.x + threadIdx.x; i < {d}; i += blockDim.x * blockDim.y) gg_grid[i] = {s}[i];
+        \\__syncthreads();
+        \\#undef DEQ_AT
+        \\#define DEQ_AT(w, row, blk, u, o) deq_{s}((w) + ((size_t)(row) * NB + (blk)) * BB, u, o, gg_grid)
+        \\
+    , .{ g.elem, g.len, g.len, g.table, @tagName(ty) });
+}
+
 /// `kernels.prelude` is dialect-free (its `uint` comes from the shim), so the block constants and
 /// DEQ_AT are shared too; NU bounds `dequant`'s rounded-up grid.
 fn source(comptime kind: Kind, comptime ty: GgmlType) [:0]const u8 {
     return kernels.preludeFor(ty) ++ switch (kind) {
         .dequant => @embedFile("cuda/dequant.cu"),
         // The codebook stays in __constant__ memory here; Metal stages it in threadgroup memory first.
-        .matvec => "#define GG_W w\n#define GG_X (x + (size_t)z * M * K)\n" ++ @embedFile("cuda/matvec.cu"),
+        .matvec => "#define GG_W w\n#define GG_X (x + (size_t)z * M * K)\n" ++ stagedGrid(ty) ++ @embedFile("cuda/matvec.cu"),
         // MoE decode: instance z is one (token, expert) pair, `ids[z]` its expert in the bank
         // w [experts, N, row bytes] and z / XDIV its activation row (XDIV = experts per token, 1
         // when the rows come already gathered). The SAME body as `.matvec`, so a new decoder lands
         // once for both kinds and both backends.
-        .gather => "#define GG_W (w + (size_t)ids[z] * N * ROWB)\n#define GG_X (x + (size_t)(z / XDIV) * K)\n" ++ gatherBody(ty),
+        .gather => "#define GG_W (w + (size_t)ids[z] * N * ROWB)\n#define GG_X (x + (size_t)(z / XDIV) * K)\n" ++ stagedGrid(ty) ++ gatherBody(ty),
+        .gather_swiglu => stagedGrid(ty) ++ @embedFile("cuda/gather_swiglu.cu"),
         .matvec_q8 => "#define GG_W w\n#define GG_X (x + (size_t)z * M * K)\n" ++ @embedFile("cuda/matvec_q8.cu"),
         .matvec_iq4nl => "#define GG_W w\n#define GG_X (x + (size_t)z * M * K)\n" ++ @embedFile("cuda/matvec_iq4nl.cu"),
         .matvec_q4k => "#define GG_W w\n#define GG_X (x + (size_t)z * M * K)\n" ++ @embedFile("cuda/matvec_q4k.cu"),
@@ -346,6 +398,7 @@ fn kernelFor(comptime kind: Kind, comptime ty: GgmlType) Error!mlx.mlx_fast_cuda
         .dequant => [_][*:0]const u8{"w"},
         .matvec, .matvec_q8, .matvec_iq4nl, .matvec_q4k, .matvec_q6k, .matvec_q5k, .matvec_iq4xs => [_][*:0]const u8{ "x", "w" },
         .gather => [_][*:0]const u8{ "x", "w", "ids" },
+        .gather_swiglu => [_][*:0]const u8{ "x", "wg", "wu", "ids", "sigtab" },
         .quant_q8_1 => [_][*:0]const u8{"x"},
         .matvec_q4k_dp4a, .matvec_q8_dp4a, .matvec_q6k_dp4a, .matvec_q5k_dp4a, .matvec_iq4nl_dp4a, .matvec_iq4xs_dp4a, .mmq_mma => [_][*:0]const u8{ "xq", "w" },
     };
@@ -689,6 +742,52 @@ test "gguf q8_0 decode matvec ubench: GB/s per kernel over the LFM2 shapes (diag
     std.debug.print("[gguf-q8-ubench] per-forward matvec ms:", .{});
     for (kinds, 0..) |kd, ki| std.debug.print("  {s}={d:.2}", .{ @tagName(kd), totals[ki] * 1000 });
     std.debug.print("   (decode budget at 146 tok/s = 6.85 ms)\n", .{});
+}
+
+test "gguf k-quant decode matvec ubench: GB/s of the per-type kernels over the Qwen4 shapes (diag gguf-q8-ubench)" {
+    if (env.get(.GGUF_Q8_UBENCH) == null) return error.SkipZigTest;
+    if (!mlx.cudaAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const s = mlx.gpuStream();
+    const ITERS = 200;
+    try rampClocks(s);
+    const shapes = [_]struct { ty: GgmlType, k: c_int, n: c_int }{
+        .{ .ty = .q4_k, .k = 2048, .n = 8192 },
+        .{ .ty = .q4_k, .k = 2048, .n = 4096 },
+        .{ .ty = .q5_k, .k = 2048, .n = 248320 },
+        .{ .ty = .q5_k, .k = 2048, .n = 512 },
+        .{ .ty = .q5_k, .k = 512, .n = 2048 },
+        .{ .ty = .q6_k, .k = 2048, .n = 8192 },
+        .{ .ty = .q6_k, .k = 4096, .n = 2048 },
+        .{ .ty = .q6_k, .k = 2048, .n = 512 },
+    };
+    std.debug.print("\n", .{});
+    for (shapes) |sh| {
+        const rb = kernels.rowBytes(sh.ty, @intCast(sh.k));
+        const bytes = @as(usize, @intCast(sh.n)) * rb;
+        const raw = try a.alloc(u8, bytes);
+        defer a.free(raw);
+        var prng = std.Random.DefaultPrng.init(0x9E3);
+        prng.random().bytes(raw);
+        const w = mlx.mlx_array_new_data(raw.ptr, &[_]c_int{ sh.n, @intCast(rb) }, 2, .uint8);
+        defer _ = mlx.mlx_array_free(w);
+        var x = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x);
+        try mlx.check(mlx.mlx_zeros(&x, &[_]c_int{ 1, sh.k }, 2, .bfloat16, s));
+        for (0..3) |_| {
+            const y0 = try matvec(sh.ty, x, w, sh.k, @intCast(rb), sh.n, 1, &[_]c_int{ 1, sh.n }, s);
+            defer _ = mlx.mlx_array_free(y0);
+            try mlx.check(mlx.mlx_array_eval(y0));
+        }
+        const ys = try a.alloc(mlx.mlx_array, ITERS);
+        defer a.free(ys);
+        const t0 = nowNs();
+        for (ys) |*y| y.* = try matvec(sh.ty, x, w, sh.k, @intCast(rb), sh.n, 1, &[_]c_int{ 1, sh.n }, s);
+        for (ys) |y| try mlx.check(mlx.mlx_array_eval(y));
+        const secs = @as(f64, @floatFromInt(nowNs() - t0)) / 1e9 / @as(f64, ITERS);
+        for (ys) |y| _ = mlx.mlx_array_free(y);
+        std.debug.print("[gguf-kq-ubench] {s:<5} K={d:>5} N={d:>6}  {d:>6.1} GB/s  {d:>7.1} us\n", .{ @tagName(sh.ty), sh.k, sh.n, @as(f64, @floatFromInt(bytes)) / secs / 1e9, secs * 1e6 });
+    }
 }
 
 test "gguf q8_0 decode matvec shape sweep: rows per warp x warps per block (diag gguf-q8-ubench)" {

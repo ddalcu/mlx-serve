@@ -164,6 +164,20 @@ __device__ inline float gg_warp_sum(float v) {
     return v;
 }
 
+// Small-K matvecs: a row has fewer units than the warp has lanes, so the warp splits into G groups of LPR
+// lanes that each own different rows (RPT / G per group) instead of leaving lanes idle. G = 1 is the whole
+// warp on every row. nu and rpt are powers of two or the grouping is off.
+constexpr unsigned gg_row_groups(unsigned nu, unsigned rpt) {
+    const unsigned g = (nu < 32 && 32 % nu == 0) ? 32 / nu : 1;
+    return g < rpt ? g : rpt;
+}
+
+// The sum over a group of `lpr` aligned lanes, landing in the group's first lane.
+__device__ inline float gg_group_sum(float v, unsigned lpr) {
+    for (unsigned o = lpr / 2; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+
 // One unit against M activation rows of K values each (`x` = the unit's first value in row 0): a verify step or a
 // decode batch pays for the weight read once. M is a constant so the loop unrolls into M vector registers.
 template <typename T, unsigned M, unsigned K>
@@ -213,3 +227,14 @@ struct GgOut {
         out[4 * i + 3] = (T)v.w;
     }
 };
+
+/// Eight consecutive activations as floats through 16-byte loads (the caller's pointer is 16-byte aligned).
+template <typename T> __device__ __forceinline__ void gg_ldx8(const T *p, float *o) {
+    constexpr int NV = sizeof(T) * 8 / 16;
+    uint4 v[NV];
+#pragma unroll
+    for (int i = 0; i < NV; i++) v[i] = ((const uint4 *)p)[i];
+    const T *t = (const T *)v;
+#pragma unroll
+    for (int i = 0; i < 8; i++) o[i] = (float)t[i];
+}

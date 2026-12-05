@@ -8,12 +8,15 @@ const unsigned lid = threadIdx.x;
 const unsigned r0 = (blockIdx.y * blockDim.y + threadIdx.y) * RPT;
 const unsigned nu = K / 64;
 const unsigned z = blockIdx.z;
+constexpr unsigned G = gg_row_groups(K / 64, RPT);
+constexpr unsigned LPR = 32 / G;
+const unsigned g = lid / LPR, sub = lid % LPR;
 
-float acc[RPT];
+float acc[RPT / G];
 #pragma unroll
-for (unsigned r = 0; r < RPT; r++) acc[r] = 0.0f;
+for (unsigned r = 0; r < RPT / G; r++) acc[r] = 0.0f;
 
-for (unsigned u = lid; u < nu; u += 32) {
+for (unsigned u = sub; u < nu; u += LPR) {
     const T *xp = GG_X + (size_t)u * 64;
     float xlo[32], xhi[32];
     float sx_lo = 0.0f, sx_hi = 0.0f;
@@ -27,8 +30,8 @@ for (unsigned u = lid; u < nu; u += 32) {
     const unsigned blk = u / 4, j = u % 4;
 
 #pragma unroll
-    for (unsigned r = 0; r < RPT; r++) {
-        const unsigned row = r0 + r;
+    for (unsigned r = 0; r < RPT / G; r++) {
+        const unsigned row = r0 + g + G * r;
         if (row >= N) break;
         const uint8_t *b = GG_W + (size_t)row * ROWB + (size_t)blk * 176;
         const float d = gg_half(b, 0), dmin = gg_half(b, 2);
@@ -53,7 +56,7 @@ for (unsigned u = lid; u < nu; u += 32) {
 }
 
 #pragma unroll
-for (unsigned r = 0; r < RPT; r++) {
-    const float total = gg_warp_sum(acc[r]);
-    if (lid == 0 && r0 + r < N) out[(size_t)z * N + r0 + r] = (T)total;
+for (unsigned r = 0; r < RPT / G; r++) {
+    const float total = gg_group_sum(acc[r], LPR);
+    if (sub == 0 && r0 + g + G * r < N) out[(size_t)z * N + r0 + g + G * r] = (T)total;
 }

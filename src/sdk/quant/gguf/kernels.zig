@@ -196,7 +196,7 @@ fn colsServes(ty: GgmlType, in: c_int, per: c_int) bool {
 
 /// An IQ type's codebook, read at data-dependent indices: from `constant` memory those reads serialize, so the
 /// matvec and tile kinds stage it in threadgroup memory first (as ggml's own Metal kernels do).
-fn gridOf(ty: GgmlType) ?struct { table: []const u8, elem: []const u8, len: u32, halves: bool = false } {
+pub fn gridOf(ty: GgmlType) ?struct { table: []const u8, elem: []const u8, len: u32, halves: bool = false } {
     // IQ1's 8 KB grid stays in `constant`: staged, it costs the tile kernels more occupancy than its reads cost. The
     // IQ2 grids of 8 magnitudes an entry stage as two half4 each (exact): a lookup skips the byte unpack.
     return switch (ty) {
@@ -664,9 +664,9 @@ fn pairsOf(ty: GgmlType, x: mlx.mlx_array, w: mlx.mlx_array, rhs_idx: mlx.mlx_ar
 /// lhs indices. Null where `gatherLinear` would not run its matvec (prefill-sized pair counts), or the banks differ.
 pub fn gatherSwiGLU(gate: Info, up: Info, x: mlx.mlx_array, wg: mlx.mlx_array, wu: mlx.mlx_array, rhs_idx: mlx.mlx_array, sigtab: mlx.mlx_array, s: mlx.mlx_stream) !?mlx.mlx_array {
     const ty = gate.ty;
-    // Metal-only kernel: declining lets the caller run the two gathers and the activation instead,
-    // which `gatherLinear` serves on both backends. Without this the load CRASHES on CUDA.
-    if (!mlx.metalKernelsAvailable()) return null;
+    // Declining lets the caller run the two gathers and the activation instead, which `gatherLinear` serves on both backends.
+    const on_cuda = !mlx.metalKernelsAvailable();
+    if (on_cuda and !cuda.swigluFusable(ty)) return null;
     if (up.ty != ty or !ty.isQuantized() or gate.tiled != null or up.tiled != null) return null;
     const dt = mlx.mlx_array_dtype(x);
     if (dt != .bfloat16 and dt != .float16) return null;
@@ -679,8 +679,9 @@ pub fn gatherSwiGLU(gate: Info, up: Info, x: mlx.mlx_array, wg: mlx.mlx_array, w
     var ids = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ids);
     try mlx.check(mlx.mlx_astype(&ids, rhs_idx, .uint32, s));
-    const groups = @divFloor(p.rows + GATHER_RPT * SIMDGROUPS - 1, GATHER_RPT * SIMDGROUPS);
     const nd = mlx.getShape(rhs_idx).len + 2;
+    if (on_cuda) return try cuda.gatherSwiGLU(ty, x, wg, wu, ids, sigtab, p.in, ws[2], p.rows, p.n_out, xdiv, p.out_shape[0..nd], s);
+    const groups = @divFloor(p.rows + GATHER_RPT * SIMDGROUPS - 1, GATHER_RPT * SIMDGROUPS);
     return try apply(try kernel(.gather_swiglu, ty), &.{ x, wg, wu, ids, sigtab }, p.out_shape[0..nd], dt, .{ SIMD_WIDTH, SIMDGROUPS * groups, p.n_out }, .{ SIMD_WIDTH, SIMDGROUPS, 1 }, &(layoutConsts(ty, p.in, ws[2]) ++ [_]Const{ .{ "N", p.rows }, .{ "RPT", GATHER_RPT }, .{ "XDIV", xdiv } }), s);
 }
 
@@ -1631,7 +1632,7 @@ fn testValues(y: mlx.mlx_array, s: mlx.mlx_stream) ![]f32 {
 
 // Bar: one pass over both banks writes exactly what the two gathers and MLX's SwiGLU chain write.
 test "gatherSwiGLU equals two gathers and MLX's SwiGLU bit for bit, at the decode and the sorted verify layouts" {
-    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const fused_activations = @import("../../blocks/mlp/fused_activations.zig");
     const s = mlx.mlx_default_gpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
@@ -1651,6 +1652,7 @@ test "gatherSwiGLU equals two gathers and MLX's SwiGLU bit for bit, at the decod
             .{ .x_shape = &.{ 5, 1, k }, .ids = &.{ 0, 0, 1, 3, 3 }, .ids_shape = &.{5} },
         };
         for (cases) |c| for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |dt| {
+            if (!mlx.metalKernelsAvailable() and !cuda.swigluFusable(ty)) continue;
             var n_x: usize = 1;
             for (c.x_shape) |d| n_x *= @intCast(d);
             const xv = try std.testing.allocator.alloc(f32, n_x);

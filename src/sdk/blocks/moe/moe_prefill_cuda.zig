@@ -490,7 +490,7 @@ test "moe_prefill_cuda: an affine expert GEMM at every width is MLX's 8-bit gath
         try testing.expectEqual(before + 1, affine_served);
         var ref = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(ref);
-        try mlx.check(mlx.mlx_gather_qmm(&ref, x, w_wide, sc, bi, .{}, inds, true, mlx.mlx_optional_int.some(group), mlx.mlx_optional_int.some(8), "affine", true, s));
+        try mlx.check(mlx.mlx_gather_qmm(&ref, x, w_wide, sc, bi, .{}, inds, true, mlx.mlx_optional_int.some(group), mlx.mlx_optional_int.some(8), "affine", mlx.mlx_array_new(), true, s));
         const d = try apart(s, got, ref);
         const step = std.math.pow(f32, 2, @floor(@log2(d.largest)) - 7);
         if (d.worst > step or d.differing * 200 > d.total)

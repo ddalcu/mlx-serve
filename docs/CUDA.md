@@ -123,6 +123,22 @@ mlx-serve on NVIDIA GPUs: MLX's CUDA backend on Linux (x86_64 and aarch64) and W
   dropping q4_k's register staging changed nothing (226 vs 243 GB/s). The cost is unpacking, not
   loads, so the lever is llama.cpp's mmvq (q8_1 activations, four int8 MACs per `__dp4a`), not more
   tuning. Plan: `~/plans/gguf-cuda-kernel-plan.md`.
+- **Qwen4-35B-A3B IQ2_S on the 5060 Ti decodes at ~68 tok/s (was ~37-50).** Two fixes, found by an nsys node trace
+  (the IQ2/IQ3 gathers were 18% of a token, the K-quant matvecs with small K the rest): (1) a K-quant body with
+  `K/unit < 32` leaves lanes idle (K=256 q6_k ran 2 of 32), so `gg_row_groups` splits the warp into lane groups that own
+  different rows; (2) the IQ codebook stages in shared memory (`stagedGrid` in `cuda.zig`) instead of `__constant__`.
+  Both are bit-compatible with the old arms. The int8 mma prefill is capped at 128 tokens by design, so a 20k prompt
+  still prefills through materialize + GEMM (~780 tok/s).
+  Decode there is CPU-bound on op count (~3.5 us of host time per launch), so launches per token matter more than kernel
+  GB/s. Unsloth mixes Q8_0/Q6_K/Q4_K across Qwen4's hyper-connection halves and the fused read needs one width, so
+  `Arch.hcAffine8` loads every HC projection as 8-bit affine (2,889 -> 2,170 launches/token, IQ2_S 68 -> 75 tok/s).
+  The GDN prework (conv+SiLU, q/k norm, g/beta) and norm-gate are one launch each on CUDA too (`kernels/gdn/gdn_prework.cu`,
+  `gdn_normgate.cu`; within one rounding step of MLX's op chain, not bit-identical): 2,170 -> 1,776 launches, IQ2_S ~79, IQ2_XXS ~82 tok/s.
+  PLE's CPU gather does not show in a `perf` profile of decode, so it is not worth a CUDA kernel.
+  The MoE decode tail is three more fusions: the softmax router + shared-gate dot (`kernels/moe/router_softmax.cu`), gate+up+SwiGLU
+  over the generic IQ gathers (`cuda/gather_swiglu.cu`, `gatherShape` floor 256 blocks: 64 was SLOWER than two gathers),
+  and the score-weighted K-sum + gated shared add (`sdk/blocks/moe/expert_sum.zig`, each add rounds to bf16 like MLX's reduce).
+  1,776 -> 1,091 launches/token, IQ2_S ~84, IQ2_XXS ~88 tok/s. The router matches the chain within one bf16 step, not bit for bit.
 - **Prefill on the MLX GGUF path is the GEMM, not the materialize**: at one 2048-token chunk the
   dequantize is 0.19-0.41 ms, the transpose 0.00-0.02 (MLX keeps it lazy) and MLX's bf16 matmul
   1.90-1.95 ms at 47.5 TFLOP/s. Avoiding the materialize at all (a `matmat` port) is worth ~+10%;

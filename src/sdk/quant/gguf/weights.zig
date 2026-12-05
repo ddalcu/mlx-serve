@@ -109,8 +109,8 @@ fn loadMapped(allocator: std.mem.Allocator, t: gguf.Tensor, mapped: arch_mod.Map
         // A type with its own kernel on THIS backend stays raw: the transcode exists because Metal's
         // raw k-quant kernels were not worth it, and the affine form is BIGGER (20 bytes per 32
         // weights against q4_k's 144 per 256, 11% more to stream on a bandwidth-bound decode).
-        const mlx_layout = arch.loadsMlx(mapped.name, t.ty) and !cuda.rawPreferred(t.ty);
-        if (mlx_layouts and mlx_layout and try (if (t.ty == .mxfp4) loadMxfp4(allocator, t, mapped, out) else loadAffine(allocator, t, mapped, hp, out))) return;
+        const mlx_layout = arch.loadsMlx(mapped.name, t.ty) and (arch.hcAffine8(mapped.name, t.ty) or !cuda.rawPreferred(t.ty));
+        if (mlx_layouts and mlx_layout and try (if (t.ty == .mxfp4) loadMxfp4(allocator, t, mapped, out) else loadAffine(allocator, t, mapped, hp, out, if (arch.hcAffine8(mapped.name, t.ty)) 8 else null))) return;
         try loadQuantized(allocator, t, mapped, hp, out, s);
     } else {
         try put(allocator, out, mapped.name, try loadFloat(allocator, t, mapped.transform, hp, s));
@@ -449,7 +449,7 @@ pub fn loadMtp(allocator: std.mem.Allocator, f: *const gguf.File, out: *WeightMa
             // The trunk's injects are dense: the head's quantized ones join them as bf16.
             try put(allocator, out, mapped.name, try dequantized(allocator, t));
         } else if (t.ty.isQuantized()) {
-            if (affine.bitsOf(t.ty) != null and try loadAffine(allocator, t, mapped, base, out)) {
+            if (affine.bitsOf(t.ty) != null and try loadAffine(allocator, t, mapped, base, out, null)) {
                 if (headBits(mapped.name, t)) |bits| try requantHead(out, mapped.name, t, bits, s);
                 continue;
             }
@@ -643,8 +643,8 @@ fn loadedBytes(t: gguf.Tensor, transcoded: bool) u64 {
 
 /// A tensor of an affine-coded type (affine.zig) in MLX's layout: `<base>.weight` u32 codes, `.scales` and `.biases`
 /// bf16, one per `affine.groupOf` weights. False when its type or transform keeps the ggml blocks.
-fn loadAffine(allocator: std.mem.Allocator, t: gguf.Tensor, mapped: arch_mod.Mapped, hp: qwen35.Hparams, out: *WeightMap) !bool {
-    const bits = affine.layoutBits(t.ty) orelse return false;
+fn loadAffine(allocator: std.mem.Allocator, t: gguf.Tensor, mapped: arch_mod.Mapped, hp: qwen35.Hparams, out: *WeightMap, widen: ?u32) !bool {
+    const bits = widen orelse affine.layoutBits(t.ty) orelse return false;
     if (!std.mem.endsWith(u8, mapped.name, ".weight") or t.n_dims < 2 or t.n_dims > 3) return false;
     const in: usize = @intCast(t.dims[0]);
     const rows: usize = @intCast(t.elems() / t.dims[0]);
@@ -1226,7 +1226,7 @@ test "the MTP head loads in our packs' head layout: experts 4-bit g64, the rest 
             }
             map.deinit();
         }
-        try std.testing.expect(try loadAffine(a, t, .{ .name = c.name, .transform = .none }, std.mem.zeroes(qwen35.Hparams), &map));
+        try std.testing.expect(try loadAffine(a, t, .{ .name = c.name, .transform = .none }, std.mem.zeroes(qwen35.Hparams), &map, null));
         try std.testing.expectEqual(c.bits, headBits(c.name, t));
         if (c.bits) |bits| try requantHead(&map, c.name, t, bits, s);
         const stem = c.name[0 .. c.name.len - "weight".len];
@@ -1327,7 +1327,7 @@ test "an affine-coded tensor loads as MLX affine: mlx's dequant equals ggml's, v
                 }
                 map.deinit();
             }
-            try std.testing.expect(try loadAffine(a, t, .{ .name = "x.weight", .transform = tr }, hp, &map));
+            try std.testing.expect(try loadAffine(a, t, .{ .name = "x.weight", .transform = tr }, hp, &map, null));
             // f32 scales: mlx's dequant computes in the scales' dtype, the matmul kernels in f32.
             var sc32 = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(sc32);

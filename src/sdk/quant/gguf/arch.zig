@@ -174,7 +174,14 @@ pub const Arch = union(enum) {
     /// dynamic quants put Q6_K on the head, the shared experts and the Engram projections, where the forward has no
     /// raw-block read; a routed expert bank keeps its Q6_K blocks and their gather kernel.
     pub fn loadsMlx(self: Arch, name: []const u8, ty: @import("quants.zig").GgmlType) bool {
-        return self.transcodes(ty) or (self == .deepseek41 and ty == .q6_k and !routedExpert(name));
+        return self.transcodes(ty) or (self == .deepseek41 and ty == .q6_k and !routedExpert(name)) or self.hcAffine8(name, ty);
+    }
+
+    /// Qwen4's hyper-connection projections load as 8-bit affine whatever their ggml type: the fused CUDA/Metal read takes
+    /// one width for the down and up halves, and Unsloth mixes Q8_0, Q6_K and Q4_K across them (a Q4_K code fits 8 bits
+    /// exactly). A read that declines costs ~20 unfused ops per block.
+    pub fn hcAffine8(self: Arch, name: []const u8, ty: @import("quants.zig").GgmlType) bool {
+        return self == .qwen4exp and std.mem.indexOf(u8, name, "hyper_connection") != null and @import("affine.zig").layoutBits(ty) != null;
     }
 
     /// Whether a tensor the loader leaves in the file is one the model can read there at `ty`. DeepSeek-V4.1 reads

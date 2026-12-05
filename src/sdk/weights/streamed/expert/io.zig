@@ -347,6 +347,7 @@ pub fn openUncachedFollowing(path: [*:0]const u8, errno: ?*c_int) OpenError!Unca
 }
 
 fn openUncachedWith(path: [*:0]const u8, errno: ?*c_int, follow: bool) OpenError!UncachedFd {
+    if (comptime builtin.os.tag != .macos) return error.OpenFailed; // F_NOCACHE and Darwin's Stat
     const fd = std.c.open(path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = !follow, .CLOEXEC = true }, @as(std.c.mode_t, 0));
     if (fd < 0) {
         const e = std.c._errno().*;
