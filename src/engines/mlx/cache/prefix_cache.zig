@@ -19,6 +19,7 @@ const Qwen4Trunk = @import("../../../plugins/qwen4_exp/trunk.zig").Trunk;
 const qsaTestAppendPool = @import("../../../plugins/qwen4_exp/qsa/history.zig").qsaTestAppendPool;
 const env = @import("../../../env.zig");
 const mlx = @import("../../../mlx/ffi.zig");
+const system = @import("../../../sdk/util/system.zig");
 const transformer_mod = @import("../transformer.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
 const kv_quant = @import("kv_quant.zig");
@@ -4744,13 +4745,10 @@ pub const HotPrefixCache = struct {
         var report = EvictionReport{};
         while (!fits(ctx)) {
             // Accounting bytes are what the entry was billed; live bytes are what the allocator got back.
-            var live_before: usize = 0;
-            _ = mlx.mlx_get_active_memory(&live_before);
+            const live_before = system.memoryNow().active;
             const acct_before = self.residentBytes();
             if (!self.evictForAdmission(if (protect_restored) self.last_restored_used else null)) break;
-            var live_after: usize = 0;
-            _ = mlx.mlx_get_active_memory(&live_after);
-            const freed_live: u64 = @as(u64, live_before) -| @as(u64, live_after);
+            const freed_live: u64 = live_before -| system.memoryNow().active;
             report.entries += 1;
             report.bytes += freed_live;
             const acct_delta = acct_before -| self.residentBytes();
