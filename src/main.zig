@@ -681,8 +681,7 @@ fn loraRefuse(e: anyerror, path: []const u8) noreturn {
     std.process.exit(1);
 }
 
-fn loopAbs(io: std.Io, allocator: std.mem.Allocator, path: []const u8) []const u8 {
-    if (std.fs.path.isAbsolute(path)) return path;
+fn loopAbsAlloc(io: std.Io, allocator: std.mem.Allocator, path: []const u8) []u8 {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const n = std.Io.Dir.cwd().realPathFile(io, path, &buf) catch |e| loopRefuse(e, path);
     return allocator.dupe(u8, buf[0..n]) catch @panic("out of memory");
@@ -1613,14 +1612,24 @@ pub fn main(init: std.process.Init) !void {
         lora_stack.setLaunch(model_dir, lora_single, lora_modules[0..lora_module_n]);
     }
     if (loop_off or loop_path_arg != null or loop_depth_arg != null or loopcd_omega_arg != null or loopcd_ref_arg != null) {
-        if (!model_explicit and run_model_dir == null) {
+        if ((!model_explicit and run_model_dir == null) or model_dir.len == 0) {
             log.err("--loop / --loop-depth / --loopcd-* need --model <dir> to adapt\n", .{});
             std.process.exit(1);
         }
+        if (loop_off and (loop_depth_arg != null or loopcd_omega_arg != null or loopcd_ref_arg != null)) {
+            log.warn("--loop off disables the loop adapter; ignoring --loop-depth / --loopcd-*\n", .{});
+        }
+        var resolved_loop_owned: ?[]u8 = null;
+        defer if (resolved_loop_owned) |p| allocator.free(p);
         var resolved_loop_path: []const u8 = "";
         if (!loop_off) {
             if (loop_path_arg) |lp| {
-                resolved_loop_path = loopAbs(io, allocator, lp);
+                if (std.fs.path.isAbsolute(lp)) {
+                    resolved_loop_path = lp;
+                } else {
+                    resolved_loop_owned = loopAbsAlloc(io, allocator, lp);
+                    resolved_loop_path = resolved_loop_owned.?;
+                }
                 loopAdmitDir(io, resolved_loop_path);
             }
         }

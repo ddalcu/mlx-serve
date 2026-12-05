@@ -87,30 +87,39 @@ pub fn setLaunch(model_dir: []const u8, cfg: LaunchConfig) void {
     st.cd_ref = cfg.cd_ref;
 }
 
-/// What the launch configured for a load of `model_dir`, or null when unset / for another model.
-pub fn launchFor(model_dir: []const u8) ?LaunchConfig {
+/// What the launch configured for a load of `model_dir`, copying `path` into caller-owned `buf`
+/// under lock; returns `null` when unset, for another model, or when `buf.len < path.len`.
+pub fn launchFor(buf: []u8, model_dir: []const u8) ?LaunchConfig {
     var stored_buf: [MAX_PATH]u8 = undefined;
     var stored_len: usize = 0;
-    var path_slice: []const u8 = "";
-    var cfg: LaunchConfig = .{};
+    var path_len: usize = 0;
+    var off: bool = false;
+    var depth: ?u32 = null;
+    var cd_omega: ?f32 = null;
+    var cd_ref: ?CdRef = null;
     {
         const st = launch_shared.get();
         st.mu.lock();
         defer st.mu.unlock();
         if (st.model_dir_len == 0) return null;
+        if (st.path_len > buf.len) return null;
         stored_len = st.model_dir_len;
         @memcpy(stored_buf[0..stored_len], st.model_dir_buf[0..stored_len]);
-        path_slice = st.path_buf[0..st.path_len];
-        cfg = .{
-            .path = path_slice,
-            .off = st.off,
-            .depth = st.depth,
-            .cd_omega = st.cd_omega,
-            .cd_ref = st.cd_ref,
-        };
+        path_len = st.path_len;
+        @memcpy(buf[0..path_len], st.path_buf[0..path_len]);
+        off = st.off;
+        depth = st.depth;
+        cd_omega = st.cd_omega;
+        cd_ref = st.cd_ref;
     }
     if (!dirMatches(stored_buf[0..stored_len], model_dir)) return null;
-    return cfg;
+    return .{
+        .path = buf[0..path_len],
+        .off = off,
+        .depth = depth,
+        .cd_omega = cd_omega,
+        .cd_ref = cd_ref,
+    };
 }
 
 /// Layout-namespace suffix for the launch's loop config on `model_dir` (`"loop-launch-<16-hex>"`),
@@ -276,6 +285,9 @@ pub fn resolveLoopSpec(
                 }
             },
             .object => |co| {
+                var mode_off = false;
+                var seen_omega = false;
+                var seen_ref = false;
                 var it = co.iterator();
                 while (it.next()) |kv| {
                     const k = kv.key_ptr.*;
@@ -283,7 +295,7 @@ pub fn resolveLoopSpec(
                     if (std.mem.eql(u8, k, "mode")) {
                         if (v != .string) return error.InvalidLoopCd;
                         if (std.mem.eql(u8, v.string, "off")) {
-                            settings_omega = 0.0;
+                            mode_off = true;
                         } else if (!std.mem.eql(u8, v.string, "hidden")) {
                             return error.InvalidLoopCd;
                         }
@@ -295,12 +307,18 @@ pub fn resolveLoopSpec(
                         };
                         if (!std.math.isFinite(w) or w < 0) return error.InvalidLoopCd;
                         settings_omega = w;
+                        seen_omega = true;
                     } else if (std.mem.eql(u8, k, "ref")) {
                         if (v != .string) return error.InvalidLoopCd;
                         settings_ref = try parseCdRef(v.string);
+                        seen_ref = true;
                     } else {
                         return error.InvalidLoopCd;
                     }
+                }
+                if (mode_off) {
+                    if (seen_omega or seen_ref) return error.InvalidLoopCd;
+                    settings_omega = 0.0;
                 }
             },
             else => return error.InvalidLoopCd,
@@ -344,6 +362,10 @@ const testing = std.testing;
 
 test "loop_launch: setLaunch keys per model_dir" {
     defer setLaunch("", .{});
+    var buf1: [256]u8 = undefined;
+    var buf2: [256]u8 = undefined;
+    var small_buf: [4]u8 = undefined;
+
     setLaunch("/models/base", .{
         .path = "/abs/loop",
         .off = false,
@@ -351,21 +373,28 @@ test "loop_launch: setLaunch keys per model_dir" {
         .cd_omega = 0.15,
         .cd_ref = .first,
     });
-    const got = launchFor("/models/base") orelse return error.TestUnexpectedResult;
+    const got = launchFor(&buf1, "/models/base") orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("/abs/loop", got.path);
     try testing.expect(!got.off);
     try testing.expectEqual(@as(?u32, 3), got.depth);
     try testing.expectEqual(@as(?f32, 0.15), got.cd_omega);
     try testing.expectEqual(@as(?CdRef, .first), got.cd_ref);
-    try testing.expect(launchFor("/models/base/") != null);
-    try testing.expect(launchFor("/models/other") == null);
+    try testing.expect(launchFor(&buf2, "/models/base/") != null);
+    try testing.expect(launchFor(&buf2, "/models/other") == null);
+    try testing.expect(launchFor(&small_buf, "/models/base") == null);
+
+    // Subsequent setLaunch must not mutate previously returned got.path.
+    setLaunch("/models/base", .{ .path = "/abs/second", .depth = 2 });
+    try testing.expectEqualStrings("/abs/loop", got.path);
+    const second = launchFor(&buf2, "/models/base") orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("/abs/second", second.path);
 
     setLaunch("/models/base", .{ .off = true });
-    const off_cfg = launchFor("/models/base") orelse return error.TestUnexpectedResult;
+    const off_cfg = launchFor(&buf2, "/models/base") orelse return error.TestUnexpectedResult;
     try testing.expect(off_cfg.off);
 
     setLaunch("", .{});
-    try testing.expect(launchFor("/models/base") == null);
+    try testing.expect(launchFor(&buf2, "/models/base") == null);
 }
 
 test "loop_launch: launchNamespace changes with depth, omega, and rewritten weights" {
@@ -374,8 +403,15 @@ test "loop_launch: launchNamespace changes with depth, omega, and rewritten weig
     defer tmp.cleanup();
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
     const root = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
-    try tmp.dir.writeFile(io, .{ .sub_path = "loop_adapter_mlx.json", .data = "{\"format\":\"mlx_serve_looped_qwen4_exp_v1\"}" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "loop_adapter_mlx.safetensors", .data = "aaaa" });
+    try tmp.dir.createDirPath(io, "a");
+    try tmp.dir.createDirPath(io, "b");
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/loop_adapter_mlx.json", .data = "{\"format\":\"mlx_serve_looped_qwen4_exp_v1\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/loop_adapter_mlx.safetensors", .data = "aaaa" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b/loop_adapter_mlx.safetensors", .data = "aaaa" });
+    const dir_a = try std.fs.path.join(testing.allocator, &.{ root, "a" });
+    defer testing.allocator.free(dir_a);
+    const dir_b = try std.fs.path.join(testing.allocator, &.{ root, "b" });
+    defer testing.allocator.free(dir_b);
     defer setLaunch("", .{});
 
     var b0: [64]u8 = undefined;
@@ -384,8 +420,11 @@ test "loop_launch: launchNamespace changes with depth, omega, and rewritten weig
     var b3: [64]u8 = undefined;
     var b4: [64]u8 = undefined;
     var b5: [64]u8 = undefined;
+    var b6: [64]u8 = undefined;
+    var b7: [64]u8 = undefined;
+    var b8: [64]u8 = undefined;
 
-    setLaunch("/models/base", .{ .path = root, .depth = 3, .cd_omega = 0.15, .cd_ref = .first });
+    setLaunch("/models/base", .{ .path = dir_a, .depth = 3, .cd_omega = 0.15, .cd_ref = .first });
     const ns0 = launchNamespace(&b0, "/models/base") orelse return error.TestUnexpectedResult;
     try testing.expect(std.mem.startsWith(u8, ns0, "loop-launch-"));
     try testing.expectEqual(@as(usize, "loop-launch-".len + 16), ns0.len);
@@ -395,25 +434,51 @@ test "loop_launch: launchNamespace changes with depth, omega, and rewritten weig
     try testing.expectEqualStrings(ns0, launchNamespace(&b1, "/models/base").?);
 
     // Depth change moves namespace.
-    setLaunch("/models/base", .{ .path = root, .depth = 2, .cd_omega = 0.15, .cd_ref = .first });
+    setLaunch("/models/base", .{ .path = dir_a, .depth = 2, .cd_omega = 0.15, .cd_ref = .first });
     try testing.expect(!std.mem.eql(u8, ns0, launchNamespace(&b2, "/models/base").?));
 
     // Omega change moves namespace.
-    setLaunch("/models/base", .{ .path = root, .depth = 3, .cd_omega = 0.30, .cd_ref = .first });
+    setLaunch("/models/base", .{ .path = dir_a, .depth = 3, .cd_omega = 0.30, .cd_ref = .first });
     try testing.expect(!std.mem.eql(u8, ns0, launchNamespace(&b3, "/models/base").?));
 
     // CdRef change moves namespace.
-    setLaunch("/models/base", .{ .path = root, .depth = 3, .cd_omega = 0.15, .cd_ref = .prev });
+    setLaunch("/models/base", .{ .path = dir_a, .depth = 3, .cd_omega = 0.15, .cd_ref = .prev });
     try testing.expect(!std.mem.eql(u8, ns0, launchNamespace(&b4, "/models/base").?));
 
+    // Path change moves namespace.
+    setLaunch("/models/base", .{ .path = dir_b, .depth = 3, .cd_omega = 0.15, .cd_ref = .first });
+    try testing.expect(!std.mem.eql(u8, ns0, launchNamespace(&b5, "/models/base").?));
+
+    // Partial CLI override without --loop (path == "") produces non-null namespace when depth != 1 or cd_* set.
+    setLaunch("/models/base", .{ .depth = 3 });
+    const ns_partial = launchNamespace(&b6, "/models/base") orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.startsWith(u8, ns_partial, "loop-launch-"));
+    setLaunch("/models/base", .{ .cd_omega = 0.2 });
+    try testing.expect(launchNamespace(&b6, "/models/base") != null);
+
+    // Weights size change with unchanged mtime moves namespace.
+    setLaunch("/models/base", .{ .path = dir_a, .depth = 3, .cd_omega = 0.15, .cd_ref = .first });
+    const orig_mtime = blk: {
+        const f0 = try tmp.dir.openFile(io, "a/loop_adapter_mlx.safetensors", .{ .mode = .read_only });
+        defer f0.close(io);
+        break :blk (try f0.stat(io)).mtime;
+    };
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/loop_adapter_mlx.safetensors", .data = "aaaaaa" });
+    {
+        const f_sz = try tmp.dir.openFile(io, "a/loop_adapter_mlx.safetensors", .{ .mode = .read_write });
+        defer f_sz.close(io);
+        try f_sz.setTimestamps(io, .{ .modify_timestamp = .{ .new = orig_mtime } });
+    }
+    const ns_resized = launchNamespace(&b7, "/models/base") orelse return error.TestUnexpectedResult;
+    try testing.expect(!std.mem.eql(u8, ns0, ns_resized));
+
     // Rewritten weights file at same path + same size with updated mtime moves namespace.
-    setLaunch("/models/base", .{ .path = root, .depth = 3, .cd_omega = 0.15, .cd_ref = .first });
-    try tmp.dir.writeFile(io, .{ .sub_path = "loop_adapter_mlx.safetensors", .data = "bbbb" });
-    const f = try tmp.dir.openFile(io, "loop_adapter_mlx.safetensors", .{ .mode = .read_write });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/loop_adapter_mlx.safetensors", .data = "bbbbbb" });
+    const f = try tmp.dir.openFile(io, "a/loop_adapter_mlx.safetensors", .{ .mode = .read_write });
     defer f.close(io);
     const st = try f.stat(io);
     try f.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = st.mtime.nanoseconds + std.time.ns_per_s } } });
-    try testing.expect(!std.mem.eql(u8, ns0, launchNamespace(&b5, "/models/base").?));
+    try testing.expect(!std.mem.eql(u8, ns_resized, launchNamespace(&b8, "/models/base").?));
 }
 
 test "loop_launch: off flag suppresses namespace" {
@@ -505,8 +570,19 @@ test "loop_launch: resolveLoopSpec precedence, partial CLI overrides, relative s
         try testing.expectEqual(@as(?CdRef, .prev), s2.cd_ref);
     }
 
-    // 5. settings "loop": "off" suppresses auto-detect; CLI --loop beats settings "off".
+    // 5. settings "loop": "off" / false suppress auto-detect; "auto" falls back; "/abs/path" stays verbatim; CLI --loop beats settings "off".
     try testing.expect((try resolveLoopSpec(a, null, "{\"loop\":\"off\"}", model_dir)) == null);
+    try testing.expect((try resolveLoopSpec(a, null, "{\"loop\":false}", model_dir)) == null);
+    {
+        var s_auto = (try resolveLoopSpec(a, null, "{\"loop\":\"auto\"}", model_dir)) orelse return error.TestUnexpectedResult;
+        defer s_auto.deinit(a);
+        try testing.expectEqualStrings(expected_auto, s_auto.path);
+    }
+    {
+        var s_abs = (try resolveLoopSpec(a, null, "{\"loop\":\"/abs/loop/dir\"}", model_dir)) orelse return error.TestUnexpectedResult;
+        defer s_abs.deinit(a);
+        try testing.expectEqualStrings("/abs/loop/dir", s_abs.path);
+    }
     {
         var spec = (try resolveLoopSpec(a, .{ .path = cli_dir }, "{\"loop\":\"off\"}", model_dir)) orelse return error.TestUnexpectedResult;
         defer spec.deinit(a);
@@ -523,11 +599,33 @@ test "loop_launch: resolveLoopSpec precedence, partial CLI overrides, relative s
         try testing.expectEqual(@as(?u32, 1), spec.depth);
     }
 
-    // 8. Invalid settings values are rejected.
+    // 8. loopcd string forms ("off", "hidden") and {"mode":"off"} alone.
+    {
+        var s_off = (try resolveLoopSpec(a, null, "{\"loopcd\":\"off\"}", model_dir)) orelse return error.TestUnexpectedResult;
+        defer s_off.deinit(a);
+        try testing.expectEqual(@as(?f32, 0.0), s_off.cd_omega);
+
+        var s_hid = (try resolveLoopSpec(a, null, "{\"loopcd\":\"hidden\"}", model_dir)) orelse return error.TestUnexpectedResult;
+        defer s_hid.deinit(a);
+        try testing.expectEqual(@as(?f32, null), s_hid.cd_omega);
+        try testing.expectEqual(@as(?CdRef, null), s_hid.cd_ref);
+
+        var s_moff = (try resolveLoopSpec(a, null, "{\"loopcd\":{\"mode\":\"off\"}}", model_dir)) orelse return error.TestUnexpectedResult;
+        defer s_moff.deinit(a);
+        try testing.expectEqual(@as(?f32, 0.0), s_moff.cd_omega);
+    }
+
+    // 9. Invalid settings values (including empty loop, relative loop with empty model_dir, and "mode":"off" paired with omega/ref in either key order).
+    try testing.expectError(error.InvalidLoopSetting, resolveLoopSpec(a, null, "{\"loop\":\"\"}", model_dir));
+    try testing.expectError(error.InvalidLoopSetting, resolveLoopSpec(a, null, "{\"loop\":\"alt_loop\"}", ""));
     try testing.expectError(error.LoopDepthInvalid, resolveLoopSpec(a, null, "{\"loop_depth\":9}", model_dir));
     try testing.expectError(error.LoopDepthInvalid, resolveLoopSpec(a, null, "{\"loop_depth\":0}", model_dir));
     try testing.expectError(error.InvalidLoopCd, resolveLoopSpec(a, null, "{\"loopcd\":{\"omega\":-0.1}}", model_dir));
     try testing.expectError(error.InvalidLoopCd, resolveLoopSpec(a, null, "{\"loopcd\":{\"ref\":\"last\"}}", model_dir));
+    try testing.expectError(error.InvalidLoopCd, resolveLoopSpec(a, null, "{\"loopcd\":{\"mode\":\"off\",\"omega\":0.2}}", model_dir));
+    try testing.expectError(error.InvalidLoopCd, resolveLoopSpec(a, null, "{\"loopcd\":{\"omega\":0.2,\"mode\":\"off\"}}", model_dir));
+    try testing.expectError(error.InvalidLoopCd, resolveLoopSpec(a, null, "{\"loopcd\":{\"mode\":\"off\",\"ref\":\"prev\"}}", model_dir));
+    try testing.expectError(error.InvalidLoopCd, resolveLoopSpec(a, null, "{\"loopcd\":{\"ref\":\"first\",\"mode\":\"off\"}}", model_dir));
 }
 
 test "loop_launch: CLI flag parsers validate bounds and syntax" {
