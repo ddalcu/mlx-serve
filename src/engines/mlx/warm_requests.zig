@@ -249,6 +249,14 @@ fn submit(sch: *Scheduler, entry: *LoadedModel, cache: ?*prefix_cache_mod.HotPre
     const cfg = entry.config.?;
     // The request-level defaults of `host/api/request_options.zig`; the engine picks one mode from them.
     const sidecar = entry.dflash != null or (entry.drafter != null and !cfg.isMoe() and !cfg.has_hybrid_layers);
+    const kv_mode = @import("../../host/http/server.zig").serverState().server_config.kv_attn_mode;
+    const kv_scheme = (cfg.kv_quant_override orelse sch.kv_quant_config).scheme;
+    const kv_crossover: usize = if (@import("../../mlx/device.zig").naxAvailable() and std.mem.eql(u8, cfg.model_type, "inkling2_loop")) 0 else 8192;
+    const kv_attn_fused = !cfg.rowExactDecode() and switch (kv_mode) {
+        .dense => false,
+        .fused => true,
+        .auto => kv_scheme == .affine and ids.len >= kv_crossover,
+    };
     const slot = try scheduler_mod.submitNow(sch, .{
         .model = entry,
         .prefix_cache = cache,
@@ -265,6 +273,7 @@ fn submit(sch: *Scheduler, entry: *LoadedModel, cache: ?*prefix_cache_mod.HotPre
         .enable_mtp = true,
         .mtp = entry.mtp,
         .mtp_depth = entry.mtp_depth,
+        .kv_attn_fused = kv_attn_fused,
     });
     slot.metrics_recorded = true;
     slot.warm = true;

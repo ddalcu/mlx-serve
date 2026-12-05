@@ -62,6 +62,7 @@ pub fn For(comptime E: type) type {
             .set_state_rows = setStateRows,
             .sdk_slots = true,
             .checkpoint = checkpoint,
+            .append_spans = appendSpans,
         };
 
         const Rows = @import("../util/state_rows.zig").Rows(state, setState);
@@ -139,6 +140,15 @@ pub fn For(comptime E: type) type {
             var kvs: [MAX_BATCH_ROWS]*KVCache = undefined;
             for (caches[0..n], 0..) |h, i| kvs[i] = slotOf(h).kv;
             KVCache.appendFromStacked(mx(k), mx(v), kvs[0..n], layer, .{ .ctx = s.ctx }, keep, slotOf(caches[0]).batched_append) catch |e| return failed(e);
+            return .ok;
+        }
+
+        fn appendSpans(caches: [*]const abi.Handle, n: u32, layer: u32, k: abi.Array, v: abi.Array, starts: [*]const u32, lens: [*]const u32, window: u32, ring: u32, s: abi.Stream) callconv(.c) abi.Verdict {
+            if (n == 0) return .ok;
+            if (n > MAX_BATCH_ROWS) return abi.Verdict.refuse(.too_large, "more batched rows than MAX_BATCH_ROWS");
+            var kvs: [MAX_BATCH_ROWS]*KVCache = undefined;
+            for (caches[0..n], 0..) |h, i| kvs[i] = slotOf(h).kv;
+            KVCache.appendSpans(mx(k), mx(v), kvs[0..n], starts[0..n], lens[0..n], layer, window, ring, .{ .ctx = s.ctx }) catch |e| return failed(e);
             return .ok;
         }
 

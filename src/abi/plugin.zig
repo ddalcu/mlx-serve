@@ -925,6 +925,9 @@ pub const CacheOps = extern struct {
     /// A whole-prompt prefill's checkpoint: the named layers' states after `pos` tokens, `pos` the next position of
     /// `Forward.ssm_checkpoints`. The engine files its own copies; a layer not named keeps none. Null = not served.
     checkpoint: ?*const fn (cache: Handle, pos: u64, states: Span(LayerState)) callconv(.c) Verdict = null,
+    /// Appends variable-length slices of `k`/`v` `[1, H, T, D]` (`caches[i]` gets `lens[i]` rows from `starts[i]`) at
+    /// `layer` (sliding ring when `ring > 0`): quantizes once across all lanes under affine KV. Null = not served.
+    append_spans: ?*const fn (caches: [*]const Handle, n: u32, layer: u32, k: Array, v: Array, starts: [*]const u32, lens: [*]const u32, window: u32, ring: u32, s: Stream) callconv(.c) Verdict = null,
 
     pub fn sdkSlots(self: *const CacheOps) bool {
         return self.size >= @sizeOf(CacheOps) and self.sdk_slots;
@@ -933,6 +936,11 @@ pub const CacheOps = extern struct {
     /// `checkpoint`, or null from a host whose table ends before it.
     pub fn checkpointOp(self: *const CacheOps) @FieldType(CacheOps, "checkpoint") {
         return if (self.size >= @offsetOf(CacheOps, "checkpoint") + @sizeOf(@FieldType(CacheOps, "checkpoint"))) self.checkpoint else null;
+    }
+
+    /// `append_spans`, or null from a host whose table ends before it.
+    pub fn appendSpansOp(self: *const CacheOps) @FieldType(CacheOps, "append_spans") {
+        return if (self.size >= @offsetOf(CacheOps, "append_spans") + @sizeOf(@FieldType(CacheOps, "append_spans"))) self.append_spans else null;
     }
 };
 
