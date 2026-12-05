@@ -353,6 +353,14 @@ shard on disk`.
 
 ## Memory bills and admission
 
+### A test that aimed its ceiling at a live memory reading flaked
+Defect: the peer tail-admission test admitted a tail it set no room for, once in many runs. Cause: it read MLX's active
+memory, set the ceiling one byte short of the tail, and admission read active memory again: any free in flight between
+the two reads gave the tail its room. About ten admission, ceiling and bill sites read MLX's memory themselves, so no
+test could plant it. Fix: they read `system.memoryNow()`, which `MemoryOverrides.mlx` plants (`load_available` plants
+the load figure); tests plant the box they describe. Guard: lint pins `!_memory(&` on the admission paths; the
+planted-reading test in `admission/admit.zig`.
+
 ### A gate that runs before the estimator that knows better is the estimator (#126)
 Defect: MiniMax-H3 was permanently unloadable on 48 GB Macs: an idle server answered 503 "retry after current requests
 complete", logging nothing. Cause: the registry gate billed `bytes_on_disk` x 1.1 before the media preflight's staged

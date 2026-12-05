@@ -110,7 +110,7 @@ test "modalityName: the capability spelling, audio split by the route its backen
     const pack = pbuf[0..try tmp.dir.realPath(io, &pbuf)]; // the audio plugins' caps read no file
     try t.expectEqualStrings("image", modalityName(io, "", "flux2-klein-4b").?);
     try t.expectEqualStrings("3d", modalityName(io, "", "trellis2").?);
-    try t.expectEqualStrings("decisions", modalityName(io, "", "kev").?);
+    try t.expectEqualStrings("decisions", modalityName(io, "", "d1").?);
     try t.expectEqualStrings("video", modalityName(io, "", "minimax_h3").?);
     try t.expectEqualStrings("speech", modalityName(io, pack, "kokoro").?);
     try t.expectEqualStrings("speech", modalityName(io, pack, "qwen3_tts").?);

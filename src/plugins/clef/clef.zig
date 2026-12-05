@@ -1,8 +1,8 @@
 //! Cloudflare Clef joint schema decisions, matching the mlx-community MLX packs.
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
-const laya = @import("../laya/laya.zig");
-const kev = @import("../kev/kev.zig");
+const djson = @import("../../sdk/decision/json.zig");
+const dtrunk = @import("../../sdk/decision/trunk.zig");
 const model = @import("../../sdk/config/model.zig");
 const tokenizer = @import("../../sdk/tokenizer/tokenizer.zig");
 const transformer = @import("../../engines/mlx/transformer.zig");
@@ -18,7 +18,7 @@ const qwen_vision = @import("../../sdk/vision/qwen_vision.zig");
 const mrope = @import("../../sdk/vision/mrope.zig");
 const A = mlx.mlx_array;
 const S = mlx.mlx_stream;
-const free = laya.free;
+const free = dtrunk.free;
 const V = std.json.Value;
 const Allocator = std.mem.Allocator;
 
@@ -35,7 +35,7 @@ fn less(_: void, x: []const u8, y: []const u8) bool {
 }
 
 fn json(a: Allocator, out: *std.ArrayList(u8), value: V, depth: usize) !void {
-    if (depth > laya.MAX_JSON_DEPTH) return error.NestingTooDeep;
+    if (depth > djson.MAX_JSON_DEPTH) return error.NestingTooDeep;
     switch (value) {
         .object => |obj| {
             const keys = try a.dupe([]const u8, obj.keys());
@@ -44,7 +44,7 @@ fn json(a: Allocator, out: *std.ArrayList(u8), value: V, depth: usize) !void {
             try out.append(a, '{');
             for (keys, 0..) |key, i| {
                 if (i != 0) try out.append(a, ',');
-                try laya.wireString(a, out, key);
+                try djson.wireString(a, out, key);
                 try out.append(a, ':');
                 try json(a, out, obj.get(key).?, depth + 1);
             }
@@ -58,9 +58,9 @@ fn json(a: Allocator, out: *std.ArrayList(u8), value: V, depth: usize) !void {
             }
             try out.append(a, ']');
         },
-        .string => |s| try laya.wireString(a, out, s),
-        .number_string => |s| try laya.pyNumber(a, out, s),
-        .float => |f| try laya.pyFloat(a, out, f),
+        .string => |s| try djson.wireString(a, out, s),
+        .number_string => |s| try djson.pyNumber(a, out, s),
+        .float => |f| try djson.pyFloat(a, out, f),
         .integer => |i| try out.print(a, "{d}", .{i}),
         .bool => |b| try out.appendSlice(a, if (b) "true" else "false"),
         .null => try out.appendSlice(a, "null"),
@@ -147,7 +147,7 @@ fn makeOption(a: Allocator, id: []const u8, description: V, order: usize) !Optio
         try text.append(a, ',');
     }
     try text.appendSlice(a, "\"option_id\":");
-    try laya.wireString(a, &text, id);
+    try djson.wireString(a, &text, id);
     try text.append(a, '}');
     if (!std.unicode.utf8ValidateSlice(text.items)) return error.LoneSurrogate;
     const owned_id = try a.dupe(u8, id);
@@ -301,10 +301,10 @@ fn appendAnswers(a: Allocator, out: *std.ArrayList(u8), qs: []const Question, pr
     try out.append(a, '{');
     for (qs, probabilities, 0..) |q, probs, qi| {
         if (qi != 0) try out.append(a, ',');
-        try laya.wireString(a, out, q.id);
+        try djson.wireString(a, out, q.id);
         try out.print(a, ":{{\"type\":\"{s}\",", .{@tagName(q.t)});
         if (q.t == .noul) {
-            try out.print(a, "\"noul\":{d}}}", .{kev.roundProb(probs[0])});
+            try out.print(a, "\"noul\":{d}}}", .{djson.roundProb(probs[0])});
             continue;
         }
         var best: usize = 0;
@@ -313,25 +313,25 @@ fn appendAnswers(a: Allocator, out: *std.ArrayList(u8), qs: []const Question, pr
         };
         if (q.t == .choice) {
             try out.appendSlice(a, "\"choice\":");
-            try laya.wireString(a, out, q.options[best].id);
+            try djson.wireString(a, out, q.options[best].id);
         } else {
             var score: f64 = 0;
             for (probs, 0..) |p, i| score += @as(f64, @floatFromInt(i)) * p;
-            try out.print(a, "\"score\":{d},\"legend\":{{", .{kev.roundProb(score)});
+            try out.print(a, "\"score\":{d},\"legend\":{{", .{djson.roundProb(score)});
             for (q.options, 0..) |o, i| {
                 if (i != 0) try out.append(a, ',');
-                try laya.wireString(a, out, o.id);
+                try djson.wireString(a, out, o.id);
                 try out.append(a, ':');
                 try json(a, out, o.description, 0);
             }
             try out.append(a, '}');
         }
-        try out.print(a, ",\"confidence\":{d},\"probabilities\":{{", .{kev.roundProb(probs[best])});
+        try out.print(a, ",\"confidence\":{d},\"probabilities\":{{", .{djson.roundProb(probs[best])});
         for (0..q.options.len) |order| {
             for (q.options, 0..) |o, i| if (o.order == order) {
                 if (order != 0) try out.append(a, ',');
-                try laya.wireString(a, out, o.id);
-                try out.print(a, ":{d}", .{kev.roundProb(probs[i])});
+                try djson.wireString(a, out, o.id);
+                try out.print(a, ":{d}", .{djson.roundProb(probs[i])});
                 break;
             };
         }
@@ -386,7 +386,7 @@ const Ops = struct {
     fn scalar(self: *Ops, x: A, value: f32) !A {
         const f = mlx.mlx_array_new_float(value);
         defer free(f);
-        return self.own(try laya.astype(f, mlx.mlx_array_dtype(x), self.s));
+        return self.own(try dtrunk.astype(f, mlx.mlx_array_dtype(x), self.s));
     }
     fn add(self: *Ops, x: A, y: A) !A {
         return self.binary(mlx.mlx_add, x, y);
@@ -395,10 +395,10 @@ const Ops = struct {
         return self.binary(mlx.mlx_multiply, x, y);
     }
     fn reshape(self: *Ops, x: A, shape: []const c_int) !A {
-        return self.own(try laya.reshape(x, shape, self.s));
+        return self.own(try dtrunk.reshape(x, shape, self.s));
     }
     fn transpose(self: *Ops, x: A, axes: []const c_int) !A {
-        return self.own(try laya.transposeAxes(x, axes, self.s));
+        return self.own(try dtrunk.transposeAxes(x, axes, self.s));
     }
     fn rows(self: *Ops, x: A, start: usize, end: usize) !A {
         const shape = mlx.getShape(x);
@@ -516,7 +516,7 @@ const Head = struct {
         return self.ops.binary(mlx.mlx_matmul, x, wt);
     }
     fn norm(self: Head, x: A, name: []const u8) !A {
-        return self.ops.own(try laya.layerNorm(x, try weight(self.weights, name, ".weight"), try weight(self.weights, name, ".bias"), 1e-5, self.ops.s));
+        return self.ops.own(try dtrunk.layerNorm(x, try weight(self.weights, name, ".weight"), try weight(self.weights, name, ".bias"), 1e-5, self.ops.s));
     }
     fn attention(self: Head, query: A, memory: A, name: []const u8) !A {
         const o = self.ops;
@@ -529,7 +529,7 @@ const Head = struct {
             const x = if (i == 0) query else memory;
             const wt = try o.transpose(try o.rows(w, i * @as(usize, @intCast(d)), (i + 1) * @as(usize, @intCast(d))), &.{ 1, 0 });
             const bi = try o.rows(b, i * @as(usize, @intCast(d)), (i + 1) * @as(usize, @intCast(d)));
-            const projected = try o.own(try laya.linear(x, wt, bi, o.s));
+            const projected = try o.own(try dtrunk.linear(x, wt, bi, o.s));
             qkv[i] = try o.transpose(try o.reshape(projected, &.{ 1, mlx.getShape(x)[0], nh, @divExact(d, nh) }), &.{ 0, 2, 1, 3 });
         }
         var attended = mlx.mlx_array_new();
@@ -616,7 +616,7 @@ pub const Engine = struct {
         try checkHead(&self.head_weights, self.head_config);
         var it = self.head_weights.map.valueIterator();
         while (it.next()) |w| {
-            const cast = try laya.astype(w.*, .bfloat16, s);
+            const cast = try dtrunk.astype(w.*, .bfloat16, s);
             free(w.*);
             w.* = cast;
         }
@@ -768,10 +768,10 @@ pub const Engine = struct {
 
     fn lexical(self: *Engine, o: *Ops, ids: []const u32) !A {
         const index = try o.own(mlx.mlx_array_new_data(ids.ptr, &[_]c_int{@intCast(ids.len)}, 1, .uint32));
-        const w = try o.own(try laya.take(self.xfm.lm_head_w, index, 0, o.s));
+        const w = try o.own(try dtrunk.take(self.xfm.lm_head_w, index, 0, o.s));
         if (self.xfm.lm_head_s.ctx == null) return w;
-        const scales = try o.own(try laya.take(self.xfm.lm_head_s, index, 0, o.s));
-        const biases = if (self.xfm.lm_head_b.ctx != null) try o.own(try laya.take(self.xfm.lm_head_b, index, 0, o.s)) else A{};
+        const scales = try o.own(try dtrunk.take(self.xfm.lm_head_s, index, 0, o.s));
+        const biases = if (self.xfm.lm_head_b.ctx != null) try o.own(try dtrunk.take(self.xfm.lm_head_b, index, 0, o.s)) else A{};
         const qp = params.computeQuantParams(.of(&self.config), self.xfm.lm_head_w, self.xfm.lm_head_s, self.config.hidden_size);
         var out = mlx.mlx_array_new();
         errdefer free(out);
@@ -840,7 +840,7 @@ pub const Engine = struct {
         defer a.free(types);
         for (qs, types) |q, *t| t.* = @backingInt(q.t);
         const type_ids = try o.own(mlx.mlx_array_new_data(types.ptr, &[_]c_int{@intCast(types.len)}, 1, .uint32));
-        const type_embeddings = try o.own(try laya.take(try weight(&self.head_weights, "type_embedding", ".weight"), type_ids, 0, o.s));
+        const type_embeddings = try o.own(try dtrunk.take(try weight(&self.head_weights, "type_embedding", ".weight"), type_ids, 0, o.s));
         var fields = try o.add(try o.add(try o.add(base_fields, try head.norm(try o.cat(summaries, 0), "option_summary_norm")), try head.linear(global, "global_projection")), type_embeddings);
         for (0..self.head_config.layers) |i| {
             const norm1 = try head.norm(fields, try std.fmt.bufPrint(&b1, "layers.{d}.norm1", .{i}));
@@ -881,7 +881,7 @@ pub const Engine = struct {
             const features = try o.cat(&.{ rf, opts, prod, diff }, -1);
             const residual = try head.feedforward(features, "residual_scorer.0", "residual_scorer.3");
             const logits = try o.add(prior, try o.mul(gate, try o.add(try o.mul(joint_scale, cosine), residual)));
-            const p = try o.softmax(try o.own(try laya.astype(logits, .float32, o.s)), 0);
+            const p = try o.softmax(try o.own(try dtrunk.astype(logits, .float32, o.s)), 0);
             try mlx.check(mlx.mlx_array_eval(p));
             const values = mlx.mlx_array_data_float32(p).?[0..q.options.len];
             const result = try a.alloc(f64, values.len);
@@ -904,7 +904,7 @@ pub const Engine = struct {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(a);
         try out.appendSlice(a, "{\"model\":");
-        try laya.wireString(a, &out, model_id);
+        try djson.wireString(a, &out, model_id);
         try out.appendSlice(a, ",\"answers\":");
         try appendAnswers(a, &out, questions.qs, probs);
         try out.print(a, ",\"usage\":{{\"input_tokens\":{d},\"output_tokens\":0}}}}", .{enc.ids.len});
@@ -932,7 +932,7 @@ pub fn errorMessage(err: anyerror) ?[]const u8 {
 
 test "clef: rendering, option ordering and confidence follow the joint schema contract" {
     const a = std.testing.allocator;
-    const p = try laya.parseRequestJson(a, "{\"q\":{\"type\":\"choice\",\"criteria\":{\"z\":null,\"a\":{\"z\":2,\"a\":\"é\"}}},\"s\":{\"type\":\"score\",\"criteria\":[\"low\",\"high\"]}}");
+    const p = try djson.parseRequestJson(a, "{\"q\":{\"type\":\"choice\",\"criteria\":{\"z\":null,\"a\":{\"z\":2,\"a\":\"é\"}}},\"s\":{\"type\":\"score\",\"criteria\":[\"low\",\"high\"]}}");
     defer p.deinit();
     var qs = try Questions.init(a, p.value, 64);
     defer qs.deinit(a);
@@ -955,7 +955,7 @@ test "clef: rendering, option ordering and confidence follow the joint schema co
 test "clef: reject malformed schemas before inference" {
     const a = std.testing.allocator;
     for ([_][]const u8{ "{\"q\":{\"type\":\"choice\",\"criteria\":[]}}", "{\"q\":{\"type\":\"score\",\"criteria\":{}}}", "{\"q\":{\"type\":\"noul\",\"criteria\":2}}", "{\"q\":null}", "{}" }) |body| {
-        const p = try laya.parseRequestJson(a, body);
+        const p = try djson.parseRequestJson(a, body);
         defer p.deinit();
         if (Questions.init(a, p.value, 64)) |result| {
             var qs = result;
@@ -966,7 +966,7 @@ test "clef: reject malformed schemas before inference" {
 }
 
 fn checkSchemaAllocation(a: Allocator) !void {
-    const parsed = try laya.parseRequestJson(a, "{\"q\":{\"type\":\"choice\",\"criteria\":{\"a\":null,\"b\":\"second\"}},\"s\":{\"type\":\"score\",\"criteria\":[\"low\",\"high\"]}}");
+    const parsed = try djson.parseRequestJson(a, "{\"q\":{\"type\":\"choice\",\"criteria\":{\"a\":null,\"b\":\"second\"}},\"s\":{\"type\":\"score\",\"criteria\":[\"low\",\"high\"]}}");
     defer parsed.deinit();
     var qs = try Questions.init(a, parsed.value, 64);
     defer qs.deinit(a);
@@ -999,7 +999,7 @@ test "clef: live joint head agrees with the published MLX loader" {
     defer engine.deinit();
     const body = try fixture.readFile(io, "tests/fixtures/clef/request.json");
     defer a.free(body);
-    const p = try laya.parseRequestJson(a, body);
+    const p = try djson.parseRequestJson(a, body);
     defer p.deinit();
     var qs = try Questions.init(a, p.value.object.get("questions").?, 64);
     defer qs.deinit(a);
@@ -1017,7 +1017,7 @@ test "clef: live joint head agrees with the published MLX loader" {
     if (std.c.getenv("CLEF_TEST_REFERENCE")) |raw_path| {
         var reference = try model.loadWeightsSingleFile(a, std.mem.span(raw_path));
         defer reference.deinit();
-        const ref_ids = try laya.astype(reference.get("ids").?, .uint32, engine.stream);
+        const ref_ids = try dtrunk.astype(reference.get("ids").?, .uint32, engine.stream);
         defer free(ref_ids);
         try mlx.check(mlx.mlx_array_eval(ref_ids));
         try std.testing.expectEqual(enc.ids.len, @as(usize, @intCast(mlx.getShape(ref_ids)[0])));
@@ -1054,7 +1054,7 @@ test "clef: live joint head agrees with the published MLX loader" {
     defer a.free(image.pixels);
     const request = try fixture.readFile(io, "tests/fixtures/clef/image-request.json");
     defer a.free(request);
-    const image_req = try laya.parseRequestJson(a, request);
+    const image_req = try djson.parseRequestJson(a, request);
     defer image_req.deinit();
     var image_qs = try Questions.init(a, image_req.value.object.get("questions").?, 64);
     defer image_qs.deinit(a);

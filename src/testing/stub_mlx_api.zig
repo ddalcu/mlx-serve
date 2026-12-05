@@ -249,6 +249,26 @@ pub const api: host_mlx.Api = .{
             unreached();
         }
     }.call,
+    .recall_rows = struct {
+        fn call(_: std.mem.Allocator, _: *?[]host_mlx.RecallStats, _: *bool) host_mlx.Err {
+            unreached();
+        }
+    }.call,
+    .recall_empty = struct {
+        fn call(_: std.mem.Allocator, _: *?[]host_mlx.RecallEmptyRow, _: *bool) host_mlx.Err {
+            unreached();
+        }
+    }.call,
+    .recall_exempts = struct {
+        fn call(_: *const @import("../sdk/tokenizer/tokenizer.zig").Tokenizer, _: []const u32, _: bool) bool {
+            unreached();
+        }
+    }.call,
+    .recall_lane = struct {
+        fn call(_: bool) bool {
+            unreached();
+        }
+    }.call,
     .install_admission_hooks = struct {
         fn call(_: bool) void {
             unreached();

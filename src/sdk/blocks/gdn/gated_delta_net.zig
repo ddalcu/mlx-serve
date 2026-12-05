@@ -60,6 +60,9 @@ pub const LinearAttnWeights = struct {
     /// Row-joined [qkv | z | a | b] (separate projections only); the fields
     /// above are views of it once built (fuseRowGroup).
     in: FusedRows = .{},
+    /// Fallback pair joins for mixed-quant packs where [qkv, z] and [a, b] differ in quant type.
+    in_qz: FusedRows = .{},
+    in_ab: FusedRows = .{},
     /// q/k/v quantized at different widths cannot join: `qkv_w` is null and each projects alone.
     qkv_parts: [3]QW = .{ .{}, .{}, .{} },
 

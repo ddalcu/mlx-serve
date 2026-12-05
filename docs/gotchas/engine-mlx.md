@@ -1205,7 +1205,7 @@ rope tables (queries are rotated, cached keys carry positions), so M-RoPE slots 
 Defect: MiMo segfaulted on a garbage `vision_embeddings` handle. Cause: the MTP stash held `MAX_DEPTH + 1` ids, prompt
 lookup committed up to 14, and ReleaseFast wrote past it into `ForwardCtx`. Fix: `MAX_ROUND_DRAFTS` = the max over
 every round producer. Tell: a segfault on a field nothing writes at a small-integer address: rebuild ReleaseSafe and
-replay. Guard: `tests/test_mimo_v2.sh` [9].
+replay. Guard: `MAX_ROUND_DRAFTS` sized from every round producer.
 
 ### A full-buffer sliding layer caches every token it never reads
 Defect: 87% of MiMo's 222 KB/token KV was sliding rows attention never reads; at the app's 1M context the bill left no
@@ -1819,6 +1819,95 @@ does not start on a 64-byte boundary. A donated slice of a buffer's last rows is
 (`patches/mlx-cpu-bnns-accumulate-copy.patch`): with beta != 0, BNNS accumulates into a copy of C with 256 bytes after
 it, and the output takes the result; the GEMM and its bits are unchanged. Guard: `a CPU f16 addmm reads nothing past
 its output: C ends flush against a PROT_NONE page`.
+
+### The MLX GGUF path declined every file on CUDA, and its own types declined it back
+Defect: `--mlx-gguf` was Metal-only, so on CUDA a GGUF fell back to llama.cpp and mlx-serve's own engine (prefix-cache
+ladder, SSD streaming, batched decode) was unreachable for a whole file format. Cause: `sdk/quant/gguf/kernels.zig` is
+`mlx_fast_metal_kernel` MSL throughout. Fix: `cuda.zig` builds the same decoders through `mlx_fast_cuda_kernel` behind
+`cuda/common_header.cu`, a dialect shim, so `metal/blocks/*.h` serves both backends; `dequant` plus the existing
+`dequantMatmul` fallback is enough to serve a dense pack. Two traps on the way: the availability predicate first
+refused `f32` (a plain dtype reaches no kernel) and then every transcoded type (`q4_k` goes to MLX's own affine
+layout), so it must ask `Arch.needsRawKernel`, not just "do I have a decoder". Guard: `GPU dequant equals the CPU
+reference for every type this backend serves` + the `linear` arm, both now running on whichever backend is present.
+
+### A GGUF kernel that owns a whole unit per thread strides the warp across sectors
+Defect: on CUDA the ported GGUF kernels ran at a fraction of the card's bandwidth — the q8_0 decode
+matvec at 40% of it, and `dequantize` at ~66 GB/s of traffic (1.01 ms for a 23.4 MB weight), which
+every prefill pays through `dequantMatmul`. Cause: the Metal shape gives each thread one whole unit,
+so a warp's accesses sit UNIT bytes apart and each instruction touches 32 sectors instead of four
+128-byte lines — fine on Metal, ruinous on CUDA. Fix: the matvec reads its unit in 16-byte loads and
+stages the activations once for all its rows (40% -> ~95% of ceiling); `dequant` stages the block in
+shared memory and streams it out with consecutive lanes on consecutive addresses (4x). Two shapes
+that LOOK like the same fix are measured losses and were deleted: one warp per row (re-reads x per
+row) and staging weight bytes in shared memory (staging pays only when the bytes are reused, and a
+weight row is read once). Guard: `GPU dequant equals the CPU reference for every type this backend
+serves` + `linear equals a CPU dot product`, both now running on whichever backend is present.
+
+## A lossy lever behind an exact kernel is a lever that never runs
+
+`MLX_SERVE_GGUF_INT8_ACT` turns on q8_1 activations and `__dp4a` for the six GGUF types that have a
+dp4a kernel. On CUDA it read as a 2-4% end-to-end win and iq4_nl packs sat at 78% of llama.cpp, which
+looked like the codebook being the cost. It was dispatch order: `cuda.matvec` checked the exact
+per-type kernels first, so for every type that had BOTH an exact multi-row kernel and a dp4a one
+(q8_0, iq4_nl, iq4_xs) the lever could never fire. iq4_nl's dp4a kernel had never run outside its own
+ubench, where the kernel is forced.
+
+Checking the lever first took iq4_nl from 23 to 188 GB/s at 8 rows, 221 to ~300 at one row, and the
+pack from 92.7 to 116.8 tok/s — 94% of llama.cpp against 78%. q8_0 is excluded from the lever
+instead, being bandwidth-bound at the ceiling where dp4a is both lossy and slower (430 vs 459 GB/s).
+
+No correctness test could see this: every arm computes the same answer, just slower or less exactly.
+The guard is a test over the PURE pick (`cuda.pick`, no GPU) asserting the lever is reachable for
+every type that has a dp4a kernel and that nothing lossy is picked when it is off.
+
+## Every MoE GGUF crashed at load on CUDA, in the kernel WARM-UP
+
+`--mlx-gguf` served dense GGUFs on CUDA for a while before any MoE pack was tried. The first one
+(LFM2-8B-A1B, 32 experts, top-4) died with `[mlx] [metal_kernel] No Metal back-end` and
+`model load failed: MlxError`, with no hint of which kernel — and the obvious suspects (the MoE router
+and gather_qmv block kernels) were all correctly gated on `streamIsGpu`. A gdb breakpoint on
+`mlx_fast_metal_kernel_new` named it in one shot: `gguf_gather_q4_k`, from
+`sdk.quant.gguf.weights.warmKernels`, which runs one decode and one prefill call per distinct
+(type, shape) at LOAD so Metal compiles them outside the first request. So the crash was not in a
+forward at all.
+
+`gatherLinear`'s per-pair arm was Metal-only; its prefill arm (`dequantize` + `mlx_gather_mm`) already
+worked on CUDA. The fix needed no new kernel: a gather IS the matvec body with the bank base offset by
+`ids[z]` and the activation base by `z / XDIV`, which is how the Metal side builds it too, so the CUDA
+arm is one macro prelude over `matvec.cu`. Two neighbours had the same latent bug and now decline
+instead: `gatherSwiGLU` (no backend test at all) and `gatherLinear`'s tile arm.
+
+Then the gather must use the PER-TYPE decoder. Pointed at the generic byte-load body it ran at
+77.7 tok/s; over the per-type bodies (one `switch` on the type, the same files the matvec uses) it
+runs at 165.5, against llama.cpp's 324. What is left is launch-bound, not kernel-bound: three gathers
+per MoE layer over four-row slices.
+
+## A 9-second JIT compile that looked like a 5x regression
+
+A new int8 mma GEMM measured 136 tok/s against 735 for the path it replaced on a 16-slot batched
+run — a 5.4x regression, reported as decisive. It did not reproduce: the next two rounds were 727 and
+660 against 683 and 659, identical within noise. The first run had paid nvrtc's ~9 s JIT of the new
+kernel INSIDE the timed trial (12.08 s against 2.49 s for the same 1800 tokens), because the warm-up
+request was 4 tokens long and went through the matvec, never touching the GEMM.
+
+**Cause:** `mlx_fast_cuda_kernel` compiles on first use, per kernel, and a warm-up only warms the
+kernels it actually dispatches to.
+
+**Fix/guard:** warm the EXACT kernel under test, not just the model — a warm-up whose width and type
+reach the same dispatch arm — and never report a single-trial arm. The ubenches call `rampClocks`
+and run best-of-N for the same reason.
+
+## A GEMM that wins 4x in the ubench and nothing end-to-end
+
+The same kernel wins 2-4x at 16-128 rows on the ubench's 2048x10752 gate and is neutral end-to-end on
+a 0.8B pack. Both numbers are real: a 1B model's linears are ~1024x3072, where the win is 1.1-1.4x,
+and the q8_1 quantize pass the kernel needs per call eats that at those sizes.
+
+**Cause:** a ubench with one big shape measures the shape a 30B model dispatches, not the shape under
+test end-to-end.
+
+**Fix/guard:** `gguf-prefill-ubench` carries a small shape (`q8_0 small`) next to the big one, and a
+kernel's gate is set from the width where it wins, not from where it exists.
 
 ### A model on a slow disk lost the GPU in its first forward
 Defect: a pack on an external HDD or a slow SSD loaded, then warmup hit `kIOGPUCommandBufferCallbackErrorTimeout` and

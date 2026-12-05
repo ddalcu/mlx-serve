@@ -1580,7 +1580,7 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
     defer ablated.deinit();
     const ablation = try ablated.init(&.{ctx});
     const want_hidden = !head or ctx.capture_hidden != null or ctx.capture_hidden_all != null;
-    const drop_logits = head and ctx.no_logits and module and !capture and !ctx.spec_verify and !want_hidden and ids.len == 0;
+    const drop_logits = head and ctx.no_logits and module and !capture and !ctx.spec_verify and !want_hidden;
     const f: abi.Forward = .{
         .mode = mode,
         .row_exact = xfm.config.dflash_bound,

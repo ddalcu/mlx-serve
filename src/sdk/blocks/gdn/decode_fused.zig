@@ -163,7 +163,7 @@ fn sigTable(seq: c_int, table: bool) bool {
 /// caller keeps the composed chain. The caller owns all six outputs (and
 /// installs `conv_state` into the SSM cache entry).
 pub fn gdnPreworkFused(s: mlx.mlx_stream, in: GdnPreworkArgs) !?GdnPrework {
-    if (!gdnPreworkEnabled() or !mlx.streamIsGpu(s)) return null;
+    if (!gdnPreworkEnabled() or !mlx.streamOnGpuDevice(s)) return null;
     if (!gdnPrefillFusedFor(in.seq, in.batch) and (in.seq < 1 or in.seq > 9 or in.batch < 1 or in.batch * in.seq > GDN_FUSED_MAX_ROWS)) return null;
     if (in.seq < 3 and !gdnDecodeFusedEnabled()) return null;
     if (in.dk != 128 or in.dv != 128) return null;
@@ -187,6 +187,7 @@ pub fn gdnPreworkFused(s: mlx.mlx_stream, in: GdnPreworkArgs) !?GdnPrework {
 
     const nkeep: c_int = 3;
     const gt = in.g_dtype orelse dt;
+    if (mlx.cudaAvailable()) return preworkCuda(s, in, dt, gt, c_dim, nkeep);
     const tab = sigTable(in.seq, in.table);
     const key = GdnPreworkCfgKey{ .hk = in.hk, .hv = in.hv, .seq = in.seq, .batch = in.batch, .c = c_dim, .qs = in.qkv_stride, .qo = in.qkv_off, .bs = in.b_stride, .bo = in.b_off, .as = in.a_stride, .ao = in.a_off, .dt = dt, .gt = gt, .gate = in.gate, .tab = tab };
     if (gdn_prework_cfg == null or !std.meta.eql(gdn_prework_cfg_key, key)) {
@@ -246,6 +247,78 @@ pub fn gdnPreworkFused(s: mlx.mlx_stream, in: GdnPreworkArgs) !?GdnPrework {
     if (!gdn_prework_engaged) {
         gdn_prework_engaged = true;
         log.info("[gdn] packed prework engaged: Hk={d} Hv={d} S={d} B={d}\n", .{ in.hk, in.hv, in.seq, in.batch });
+    }
+    return out;
+}
+
+
+const GDN_CUDA_HEADER = kernelSource("kernels/gdn/gdn_cuda_header.cu");
+const GDN_PREWORK_CUDA_SOURCE = kernelSource("kernels/gdn/gdn_prework.cu");
+var gdn_prework_cuda_kernel: ?mlx.mlx_fast_cuda_kernel = null;
+var gdn_prework_cuda_cfg: ?mlx.mlx_fast_cuda_kernel_config = null;
+var gdn_prework_cuda_key: GdnPreworkCfgKey = std.mem.zeroes(GdnPreworkCfgKey);
+
+/// `gdnPreworkFused` on MLX's CUDA backend (the composed chain's rounding, `gdn_prework.cu`).
+fn preworkCuda(s: mlx.mlx_stream, in: GdnPreworkArgs, dt: mlx.mlx_dtype, gt: mlx.mlx_dtype, c_dim: c_int, nkeep: c_int) !?GdnPrework {
+    const key = GdnPreworkCfgKey{ .hk = in.hk, .hv = in.hv, .seq = in.seq, .batch = in.batch, .c = c_dim, .qs = in.qkv_stride, .qo = in.qkv_off, .bs = in.b_stride, .bo = in.b_off, .as = in.a_stride, .ao = in.a_off, .dt = dt, .gt = gt, .gate = in.gate, .tab = false };
+    if (gdn_prework_cuda_cfg == null or !std.meta.eql(gdn_prework_cuda_key, key)) {
+        if (gdn_prework_cuda_cfg) |c| _ = mlx.mlx_fast_cuda_kernel_config_free(c);
+        const config = mlx.mlx_fast_cuda_kernel_config_new();
+        const q_shape = [_]c_int{ in.batch, in.seq, in.hk, in.dk };
+        const v_shape = [_]c_int{ in.batch, in.seq, in.hv, in.dv };
+        const st_shape = [_]c_int{ in.batch, nkeep, c_dim };
+        const g_shape = [_]c_int{ in.batch, in.seq, in.hv };
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(config, &q_shape, 4, dt));
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(config, &q_shape, 4, dt));
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(config, &v_shape, 4, dt));
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(config, &st_shape, 3, dt));
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(config, &g_shape, 3, gt));
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(config, &g_shape, 3, dt));
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(config, 32, in.batch * in.seq, 2 * in.hk + in.hv));
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_thread_group(config, 32, 1, 1));
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_dtype(config, "T", dt));
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_dtype(config, "GT", gt));
+        const ints = .{ .{ "HK", in.hk }, .{ "HV", in.hv }, .{ "DK", in.dk }, .{ "DV", in.dv }, .{ "NKEEP", nkeep }, .{ "C", c_dim }, .{ "QSTRIDE", in.qkv_stride }, .{ "QOFF", in.qkv_off }, .{ "BSTRIDE", in.b_stride }, .{ "BOFF", in.b_off }, .{ "ASTRIDE", in.a_stride }, .{ "AOFF", in.a_off }, .{ "GATE", @as(c_int, @intFromBool(in.gate)) } };
+        inline for (ints) |kv| try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(config, kv[0], kv[1]));
+        gdn_prework_cuda_cfg = config;
+        gdn_prework_cuda_key = key;
+    }
+    if (gdn_prework_cuda_kernel == null) {
+        const input_names = [_][*:0]const u8{ "qkv", "conv_state", "conv_w", "q_scale", "k_scale", "b_in", "a_in", "A_log", "dt_bias", "seq", "qk_eps" };
+        const output_names = [_][*:0]const u8{ "q_out", "k_out", "v_out", "conv_out", "g_out", "beta_out" };
+        const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+        defer _ = mlx.mlx_vector_string_free(in_vec);
+        const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
+        defer _ = mlx.mlx_vector_string_free(out_vec);
+        const k = mlx.mlx_fast_cuda_kernel_new("mlxserve_gdn_prework", in_vec, out_vec, GDN_PREWORK_CUDA_SOURCE, GDN_CUDA_HEADER, true, 0);
+        if (k.ctx == null) return error.CudaKernelCreateFailed;
+        gdn_prework_cuda_kernel = k;
+    }
+    const seq_arr = mlx.mlx_array_new_int(in.seq);
+    defer _ = mlx.mlx_array_free(seq_arr);
+    const eps_arr = mlx.mlx_array_new_float(in.qk_eps);
+    defer _ = mlx.mlx_array_free(eps_arr);
+    const inputs_arr = [_]mlx.mlx_array{ in.qkv, in.conv_state, in.conv_w, in.q_scale, in.k_scale, in.b, in.a, in.A_log, in.dt_bias, seq_arr, eps_arr };
+    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
+    defer _ = mlx.mlx_vector_array_free(inputs_vec);
+    var outputs_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs_vec);
+    try mlx.check(mlx.mlx_fast_cuda_kernel_apply(&outputs_vec, gdn_prework_cuda_kernel.?, inputs_vec, gdn_prework_cuda_cfg.?, s));
+    var out = GdnPrework{ .q = mlx.mlx_array_new(), .k = mlx.mlx_array_new(), .v = mlx.mlx_array_new(), .conv_state = mlx.mlx_array_new(), .g = mlx.mlx_array_new(), .beta = mlx.mlx_array_new() };
+    errdefer {
+        inline for (.{ &out.q, &out.k, &out.v, &out.conv_state, &out.g, &out.beta }) |p| {
+            if (p.*.ctx != null) _ = mlx.mlx_array_free(p.*);
+        }
+    }
+    try mlx.check(mlx.mlx_vector_array_get(&out.q, outputs_vec, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&out.k, outputs_vec, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&out.v, outputs_vec, 2));
+    try mlx.check(mlx.mlx_vector_array_get(&out.conv_state, outputs_vec, 3));
+    try mlx.check(mlx.mlx_vector_array_get(&out.g, outputs_vec, 4));
+    try mlx.check(mlx.mlx_vector_array_get(&out.beta, outputs_vec, 5));
+    if (!gdn_prework_engaged) {
+        gdn_prework_engaged = true;
+        log.info("[gdn] packed prework engaged (CUDA): Hk={d} Hv={d} S={d} B={d}\n", .{ in.hk, in.hv, in.seq, in.batch });
     }
     return out;
 }
@@ -310,7 +383,7 @@ fn normGate(
     prompt: bool,
     table: bool,
 ) !?mlx.mlx_array {
-    if (dv != 128 or !mlx.streamIsGpu(s)) return null;
+    if (dv != 128 or !mlx.streamOnGpuDevice(s)) return null;
     const prefill = promptRows(prompt, seq, batch) or gdnPrefillFusedFor(seq, batch);
     if (!prefill and !gdnDecodeFusedEnabled()) return null;
     if (!prefill and (seq < 1 or seq > GDN_FUSED_MAX_ROWS or batch < 1 or batch * seq > GDN_FUSED_MAX_ROWS)) return null;
@@ -333,6 +406,7 @@ fn normGate(
         }
         return null;
     }
+    if (mlx.cudaAvailable()) return normGateCuda(s, y, z, z_off, z_stride, norm_w, eps, swish, hv, dv, batch, seq, prefill, dt);
     const tab = sigTable(seq, table);
     const key = GdnNormGateCfgKey{ .hv = hv, .seq = seq, .batch = batch, .zs = z_stride, .zo = z_off, .swish = swish, .dt = dt, .tab = tab };
     if (gdn_normgate_cfg == null or !std.meta.eql(gdn_normgate_cfg_key, key)) {
@@ -363,6 +437,54 @@ fn normGate(
     if (!gdn_normgate_engaged) {
         gdn_normgate_engaged = true;
         log.info("[gdn] fused norm-gate engaged: Hv={d} S={d} gate={s}\n", .{ hv, seq, if (swish) "swish" else "sigmoid" });
+    }
+    return out;
+}
+
+
+const GDN_NORMGATE_CUDA_SOURCE = kernelSource("kernels/gdn/gdn_normgate.cu");
+var gdn_normgate_cuda_kernel: ?mlx.mlx_fast_cuda_kernel = null;
+var gdn_normgate_cuda_cfg: ?mlx.mlx_fast_cuda_kernel_config = null;
+var gdn_normgate_cuda_key: GdnNormGateCfgKey = std.mem.zeroes(GdnNormGateCfgKey);
+
+/// `normGate` on MLX's CUDA backend (`gdn_normgate.cu`).
+fn normGateCuda(s: mlx.mlx_stream, y: mlx.mlx_array, z: mlx.mlx_array, z_off: c_int, z_stride: c_int, norm_w: mlx.mlx_array, eps: mlx.mlx_array, swish: bool, hv: c_int, dv: c_int, batch: c_int, seq: c_int, prefill: bool, dt: mlx.mlx_dtype) !?mlx.mlx_array {
+    const key = GdnNormGateCfgKey{ .hv = hv, .seq = seq, .batch = batch, .zs = z_stride, .zo = z_off, .swish = swish, .dt = dt, .tab = prefill };
+    if (gdn_normgate_cuda_cfg == null or !std.meta.eql(gdn_normgate_cuda_key, key)) {
+        if (gdn_normgate_cuda_cfg) |c| _ = mlx.mlx_fast_cuda_kernel_config_free(c);
+        const config = mlx.mlx_fast_cuda_kernel_config_new();
+        const out_shape = [_]c_int{ batch, seq, hv * dv };
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(config, &out_shape, 3, dt));
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(config, 32, batch * seq, hv));
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_thread_group(config, 32, if (prefill) 2 else 1, 1));
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_dtype(config, "T", dt));
+        const ints = .{ .{ "HV", hv }, .{ "DV", dv }, .{ "ZSTRIDE", z_stride }, .{ "ZOFF", z_off }, .{ "SWISH", @as(c_int, @intFromBool(swish)) } };
+        inline for (ints) |kv| try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(config, kv[0], kv[1]));
+        gdn_normgate_cuda_cfg = config;
+        gdn_normgate_cuda_key = key;
+    }
+    if (gdn_normgate_cuda_kernel == null) {
+        const input_names = [_][*:0]const u8{ "y", "z", "norm_w", "eps" };
+        const output_names = [_][*:0]const u8{"out"};
+        const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+        defer _ = mlx.mlx_vector_string_free(in_vec);
+        const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
+        defer _ = mlx.mlx_vector_string_free(out_vec);
+        const k = mlx.mlx_fast_cuda_kernel_new("mlxserve_gdn_normgate", in_vec, out_vec, GDN_NORMGATE_CUDA_SOURCE, GDN_CUDA_HEADER, true, 0);
+        if (k.ctx == null) return error.CudaKernelCreateFailed;
+        gdn_normgate_cuda_kernel = k;
+    }
+    const inputs_arr = [_]mlx.mlx_array{ y, z, norm_w, eps };
+    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
+    defer _ = mlx.mlx_vector_array_free(inputs_vec);
+    var outputs_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs_vec);
+    try mlx.check(mlx.mlx_fast_cuda_kernel_apply(&outputs_vec, gdn_normgate_cuda_kernel.?, inputs_vec, gdn_normgate_cuda_cfg.?, s));
+    var out = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_vector_array_get(&out, outputs_vec, 0));
+    if (!gdn_normgate_engaged) {
+        gdn_normgate_engaged = true;
+        log.info("[gdn] fused norm-gate engaged (CUDA): Hv={d} S={d} gate={s}\n", .{ hv, seq, if (swish) "swish" else "sigmoid" });
     }
     return out;
 }

@@ -1,4 +1,4 @@
-//! Laguna's attention-MoE family (`laguna`, `flint`, `kolibri1`): the claim and the parse into `Parsed` plus the
+//! Laguna's attention-MoE family (`laguna`, `flint`): the claim and the parse into `Parsed` plus the
 //! family's own fields (per-layer kinds, heads and RoPE, YaRN on Laguna's full layers, the router). MLX-free. A config
 //! the legacy reading filled from another family's defaults (no `head_dim`, `sliding_window` or `layer_types`), a
 //! malformed value, or a feature key it dropped silently, is refused `unsupported`.
@@ -22,9 +22,9 @@ pub const plugin = @import("../../sdk/plugin.zig").Plugin{
     .gate_models = &.{},
 };
 
-pub const Kind = enum { laguna, flint, kolibri1 };
+pub const Kind = enum { laguna, flint };
 
-/// Laguna's own claim and parse (Flint's and Kolibri's live in their folders' config.zig).
+/// Laguna's own claim and parse (Flint's lives in its folder's config.zig).
 pub const model_types = [_][]const u8{"laguna"};
 pub const claims = sdk.claimsByType(&model_types);
 pub const parse = Parser(.laguna).parse;
@@ -195,12 +195,6 @@ pub fn Parser(comptime kind: Kind) type {
                             if (i < max_layers) c.no_rope[i] = true;
                         }
                     }
-                },
-                .kolibri1 => {
-                    c.rope_local_base_freq = c.rope_theta;
-                    c.route_norm = false;
-                    if (field(cfg, "norm_topk_prob")) |v| if (v == .bool and v.bool) return unsupported("norm_topk_prob");
-                    for (0..c.num_hidden_layers) |i| c.no_rope[i] = c.global[i];
                 },
             }
             if (qpas == 0) return unsupported("query_pre_attn_scalar");

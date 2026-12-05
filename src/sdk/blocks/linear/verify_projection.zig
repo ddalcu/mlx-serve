@@ -72,7 +72,8 @@ pub var verify_group_rows: usize = 0;
 // MLX affine qmv-fast reduction, with one 3-bit weight read serving two rows.
 pub const MTP_COARSE_PAIRS_SOURCE = kernelSource("kernels/linear/mtp_coarse_pairs.metal");
 var mtp_coarse_pairs_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var mtp_coarse_pairs_cfgs = QsaCfgCache(c_int, 1){};
+const MtpCoarsePairsKey = struct { batch: c_int, k: c_int, n: c_int };
+var mtp_coarse_pairs_cfgs = QsaCfgCache(MtpCoarsePairsKey, 1){};
 
 pub fn mtpCoarsePairs(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, gs: u32) !?mlx.mlx_array {
     if (!mlx.streamIsGpu(s) or !verifySharedHardware() or bits != 3 or gs != 64) return null;
@@ -81,9 +82,14 @@ pub fn mtpCoarsePairs(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc:
     const xs = mlx.getShape(x);
     const ws = mlx.getShape(w);
     const ss = mlx.getShape(sc);
-    if (xs.len != 3 or xs[0] < 2 or xs[0] > 8 or xs[1] != 1 or (xs[2] != 2560 and xs[2] != 2048)) return null;
+    if (xs.len != 3 or xs[0] < 2 or xs[0] > 8 or xs[1] != 1) return null;
+    if (ws.len != 2 or ss.len != 2) return null;
     const k = xs[2];
-    if (!std.mem.eql(c_int, ws, &.{ 248320, @divExact(k * 3, 32) }) or !std.mem.eql(c_int, ss, &.{ 248320, @divExact(k, 64) }) or !std.mem.eql(c_int, ss, mlx.getShape(bi))) return null;
+    const n = ws[0];
+    if (k < 512 or @rem(k, 512) != 0) return null;
+    if (n < 8 or @rem(n, 8) != 0) return null;
+    if (ws[1] != @divExact(k * 3, 32)) return null;
+    if (!std.mem.eql(c_int, ss, &.{ n, @divExact(k, 64) }) or !std.mem.eql(c_int, ss, mlx.getShape(bi))) return null;
     const kernel = blk: {
         if (mtp_coarse_pairs_kernel) |value| break :blk value;
         const ins = [_][*:0]const u8{ "x", "w", "sc", "bi", "K_size", "N_size" };
@@ -97,18 +103,19 @@ pub fn mtpCoarsePairs(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc:
         mtp_coarse_pairs_kernel = value;
         break :blk value;
     };
+    const key = MtpCoarsePairsKey{ .batch = xs[0], .k = k, .n = n };
     const cfg = blk: {
-        if (mtp_coarse_pairs_cfgs.get(xs[0])) |hit| break :blk hit[0];
+        if (mtp_coarse_pairs_cfgs.get(key)) |hit| break :blk hit[0];
         const value = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(value);
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(value, &.{ xs[0], 1, 248320 }, 3, .bfloat16));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(value, 32, 248320 / 4, @divTrunc(xs[0] + 1, 2)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(value, &.{ xs[0], 1, n }, 3, .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(value, 32, @divExact(n, 4), @divTrunc(xs[0] + 1, 2)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(value, 32, 2, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(value, "T", .bfloat16));
-        mtp_coarse_pairs_cfgs.put(xs[0], .{value});
+        mtp_coarse_pairs_cfgs.put(key, .{value});
         break :blk value;
     };
-    const values = [_]mlx.mlx_array{ x, w, sc, bi, cachedScalarInt(k), cachedScalarInt(248320) };
+    const values = [_]mlx.mlx_array{ x, w, sc, bi, cachedScalarInt(k), cachedScalarInt(n) };
     const iv = mlx.mlx_vector_array_new_data(&values, values.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();

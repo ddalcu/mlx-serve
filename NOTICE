@@ -174,16 +174,6 @@ processing_bailingmm2.py. tests/dump_ming_image_fixtures.py runs the release's o
 the parity oracle.
 
 --------------------------------------------------------------------------------
-laya-mlx
-https://github.com/mizorewww/laya-mlx
-Copyright laya-mlx contributors
-Licensed under the Apache License, Version 2.0.
-
-src/plugins/laya/laya.zig is an op-for-op port of the laya_mlx runtime: prompt and sequence
-construction, the ModernBERT encoder, decision head, marker scorer, action head
-and calibration, so /v1/decisions answers match the reference.
-
---------------------------------------------------------------------------------
 Inco Splash
 https://github.com/incoai/splash
 Licensed under the Apache License, Version 2.0.
@@ -567,6 +557,12 @@ into the mlx-serve binary as the generic GGUF engine. Unmodified.
 in ggml/src/ggml-quants.c, and `fixtures/*.bin` hold ggml's own dequant output
 (`scripts/gguf/gen_fixtures.c`).
 
+`src/sdk/quant/gguf/cuda/` (the CUDA arm, opt-in through `MLX_SERVE_GGUF_INT8_ACT`):
+`quant_q8_1.cu` is a port of `quantize_q8_1` in ggml/src/ggml-cuda/quantize.cu, and
+`matvec_*_dp4a.cu` port the `vec_dot_*_q8_1` arithmetic from
+ggml/src/ggml-cuda/vecdotq.cuh, whose `get_int_from_table_16` (the __byte_perm
+codebook lookup) is reproduced in `cuda/common_header.cu`.
+
 --------------------------------------------------------------------------------
 ds4.c
 https://github.com/antirez/ds4
@@ -817,8 +813,8 @@ and they are listed because they made that work possible.
   * poolside `modeling_laguna.py` (Apache-2.0), the reference for the `laguna`
     architecture.
   * The `inkling_mlx/` package bundled with Thinking Machines' Inkling Small
-    checkpoints (Apache-2.0), the reference and parity oracle for
-    `inkling_mm_model`.
+    checkpoints (Apache-2.0), the reference for the relative-logit bias
+    `inkling2_loop` shares (`src/plugins/inkling2/rel.zig`).
   * mlx-lm's `mlx_lm/models/inkling2` (MIT, ml-explore/mlx-lm#2086), the
     reference and parity oracle for `inkling2_loop`, its image tower and its
     processor.

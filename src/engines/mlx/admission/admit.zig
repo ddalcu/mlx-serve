@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
+const system = @import("../../../sdk/util/system.zig");
 const transformer_mod = @import("../transformer.zig");
 const generate_mod = @import("../generate.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
@@ -45,8 +46,7 @@ pub fn prefillAdmissionBill(config: *const model_mod.ModelConfig, prompt_len: us
     const kv_bits: u64 = if (kv_cfg.scheme == .off) 16 else kv_cfg.bits;
     // Available = the lesser of Metal's static working-set max and what is physically reachable
     // now (#64). Read before the width is chosen: on a per-request arch the width is a function of it.
-    var active_mem: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active_mem);
+    const active_mem = system.memoryNow().active;
     const total_limit: u64 = currentGpuMemoryCeiling(config, active_mem);
     const available = if (total_limit > active_mem) total_limit - active_mem else 0;
 
@@ -361,6 +361,12 @@ test "the admission probe bills the request's OWN kv-quant and chunking, not the
     defer qsa_fused_off.deinit();
     // The probe used to hardcode `kv_override = null`, pricing a `kv_quant: 4` request at fp16 on the inference thread.
     const t = std.testing;
+    const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
+    const saved = memory_ceiling.overrides().*;
+    defer memory_ceiling.overrides().* = saved;
+    // Every bill on one planted box with room for the widest rung: the KV quant alone moves `needed`.
+    const room: u64 = 1 << 40;
+    memory_ceiling.overrides().* = .{ .static_ceiling = room, .device_working_set = room, .wired_limit_mb = 0, .machine_free = .{ .idle = room, .request = room }, .mlx = .{ .active = 0, .pool = 0 } };
     const cfg = qwen4ExpOomConfig();
     const seq: usize = 200_000;
     const q4 = transformer_mod.KVQuantConfig.affine(4);
@@ -370,6 +376,29 @@ test "the admission probe bills the request's OWN kv-quant and chunking, not the
     const bill16 = prefillAdmissionBill(&cfg, seq, 2048, transformer_mod.KVQuantConfig.dense, null, .{});
     try t.expect(bill4.needed < bill8.needed);
     try t.expect(bill8.needed < bill16.needed);
+}
+
+test "the ceiling, the headroom, the bill and the load figure read the one planted memory reading" {
+    const t = std.testing;
+    const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
+    const GB: u64 = 1 << 30;
+    const saved = memory_ceiling.overrides().*;
+    defer memory_ceiling.overrides().* = saved;
+    memory_ceiling.overrides().* = .{
+        .static_ceiling = 100 * GB,
+        .device_working_set = 100 * GB,
+        .wired_limit_mb = 0,
+        .machine_free = .{ .idle = 50 * GB, .request = 50 * GB },
+        .mlx = .{ .active = 7 * GB, .pool = 3 * GB },
+        .load_available = 40 * GB,
+    };
+    const cfg = qwen4ExpOomConfig();
+    try t.expectEqual(60 * GB, currentGpuMemoryCeiling(&cfg, 7 * GB));
+    try t.expectEqual(53 * GB, @import("prefill_chunk.zig").prefillHeadroomNow(&cfg, 0));
+    try t.expectEqual(53 * GB, prefillAdmissionBill(&cfg, 1024, 64, null, null, .{}).available);
+    try t.expectEqual(7 * GB, @import("../runtime/preflight.zig").mlxActiveBytes());
+    try t.expectEqual(@as(u64, mlx.maxRecommendedWorkingSet()) -| 7 * GB, @import("../../../sdk/media/job.zig").gpuHeadroom());
+    try t.expectEqual(40 * GB, system.getLoadAvailableMemBytes());
 }
 
 test "pinnedResidentBytes names the entry a restore would share, and only that" {

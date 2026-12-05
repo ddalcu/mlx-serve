@@ -34,11 +34,6 @@ an empty `vision_config`). Fix: `resolveWeightPrefix` re-points the config when 
 and the other nesting has weights (only between `model` and `language_model.model`, `.`-boundary match). When
 converters disagree about a name and config.json cannot settle it, probe the tensors.
 
-### A converter's container name: `mlp.experts` vs `mlp.switch_mlp` (hy_v3)
-Defect: every mlx-lm-converted Hy3 pack died with `MISSING WEIGHT: model.layers.1.mlp.experts.gate_proj.weight`.
-Cause: the binding hardcoded one converter's name. Fix: `hy3ExpertContainer` probes per layer. Guard:
-`hy3ExpertContainer resolves both mlx-lm switch_mlp and ox-ox experts naming`.
-
 ### A converter that keeps the HF module layout renames the router (Laguna oQ, #169)
 Defect: oQ Laguna packs died with `MISSING WEIGHT: …mlp.gate.weight`. Cause: poolside's build flattens the router to
 `mlp.gate.weight`; the oQ converter keeps HF's nested `mlp.gate.proj.weight` (the bias buffer never moves). Fix:
@@ -554,6 +549,14 @@ verify row routes to K experts, so weight traffic grows with depth. Fix: the hyb
 norm; depth is 1 or 2; verify windows ≤ 8 rows ride the in-place expert path. Guard: `nextMtp on a Nemotron-H trunk
 emits the serial greedy stream`.
 
+### An adapted shared expert must leave the fused affine-4 MoE kernel
+Defect: a `--lora` on a Ling 3.0 pack's shared experts changed prefill but not one-row decode. Cause: the fused
+ungated affine-4 kernel (`moe.ungatedA4`) reads the shared expert's raw weights and never sees its LoRA refs. Fix:
+`ungatedA4` returns null for an adapted shared expert, so decode takes `sharedDown`, which adds them (not byte-equal
+to the kernel, so a zero-B adapter there is exact on prefill only). Likewise the kda_hybrid trunk's `Model.mm` adds a
+projection's refs itself, since it calls the quantized matmul directly.
+Guard: `bailing_hybrid lora` in `plugins/glm5_next/proof_test.zig`; `[L]` in `tests/test_text_lora.sh`.
+
 ### Nemotron-H: the fused add+norm path dropped the shared expert
 Defect: after the decode fusions, text degenerated after ~30 tokens with every kernel test green. Cause: the fused
 MoE-combine kept only the routed slots once the shared expert stopped riding the banks. Fix: the kernel takes the
@@ -616,7 +619,7 @@ Defect: `MiMo-V2.6-Flash-Sushi-2.3bpw` died in warmup on a bf16 `o_proj`; later 
 source shard still carries bf16 copies beside the affine triples and the loader kept the last listed; the heads were
 stored like the trunk (fused e4m3 QKV) and never converted. Fix: duplicated tensors load from the shard the index
 names (`indexOwners`; the loader resolves every duplicated `.weight` key against its shard headers, so this holds for
-any indexed pack); embed/head are dense by dtype; the heads get the trunk's QKV split and MLP decode. Guard: `indexOwners: the index names the shard…`, the smoke `mimo_v2_sushi.mtp` cell.
+any indexed pack); embed/head are dense by dtype; the heads get the trunk's QKV split and MLP decode. Guard: `indexOwners: the index names the shard…`.
 
 ### An abliteration fork's dense `o_proj` kept the trunk's retired quant pair
 Defect: `GLM-5.3-Flash-Sushi-2bpw-Abliterated` loaded 81.5 GB then 500'd every request: `[quantized_matmul] The weight

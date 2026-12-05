@@ -275,11 +275,9 @@ fn ceilingFor(config: ?*const model_mod.ModelConfig, active_mem: u64, holder: Ho
     // M1 Pro). Add them back and subtract the known figure once. Zero — and so
     // exactly the old expression — whenever no offload is resident.
     const ane_bytes = ane_mod.aneState().live_int8_bytes.load(.monotonic);
-    var cache_mem: usize = 0;
-    _ = mlx.mlx_get_cache_memory(&cache_mem);
     return gpuCeilingWithWiredFloor(
         getGpuWorkingSetLimit(),
-        active_mem +| @as(u64, cache_mem),
+        active_mem +| system.memoryNow().pool,
         freeFor(holder) +| ane_bytes,
         wiredCeilingFloorFor(config),
     ) -| ane_bytes;

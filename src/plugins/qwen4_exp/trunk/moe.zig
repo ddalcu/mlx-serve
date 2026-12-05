@@ -64,6 +64,7 @@ const verifyExpertReuse = verify_kernels.verifyExpertReuse;
 const verifyIndexedExpertInput = verify_kernels.verifyIndexedExpertInput;
 const verifyRoutePack = verify_kernels.verifyRoutePack;
 const MoeMlpWeights = @import("../../../sdk/blocks/moe/weights.zig").MoeMlpWeights;
+const expert_sum_block = @import("../../../sdk/blocks/moe/expert_sum.zig");
 
 pub fn moeRouterLogits(self: *Trunk, router_x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx.mlx_array {
     const qp = self.quantParamsHinted(mw.router_w, mw.router_s, lastDim(router_x));
@@ -73,9 +74,25 @@ pub fn moeRouterLogits(self: *Trunk, router_x: mlx.mlx_array, mw: *const MoeMlpW
 /// Gate/up/geglu/down of the shared expert. Only `.verify_rows` declines (null);
 /// the other primitives always project.
 pub fn moeSharedDown(self: *Trunk, comptime proj: SharedProjKind, x: mlx.mlx_array, mw: *const MoeMlpWeights, widths: []const c_int) !?mlx.mlx_array {
-    const gate = (try self.moeSharedProject(proj, x, mw.shared_gate_w, mw.shared_gate_s, mw.shared_gate_b, widths)) orelse return null;
+    var gate: mlx.mlx_array = undefined;
+    var up: mlx.mlx_array = undefined;
+    const rows: c_int = if (lastDim(x)) |d| @divExact(@as(c_int, @intCast(mlx.mlx_array_size(x))), @as(c_int, @intCast(d))) else 0;
+    if (proj == .qmatmul and mw.shared_gu.w.ctx != null and rows > 0 and self.rowGroupServes(rows)) {
+        const both = try self.qmatmul(x, mw.shared_gu.w, mw.shared_gu.s, mw.shared_gu.b);
+        defer _ = mlx.mlx_array_free(both);
+        gate = mlx.mlx_array_new();
+        up = mlx.mlx_array_new();
+        try mw.shared_gu.part(&gate, both, 0, self.s);
+        try mw.shared_gu.part(&up, both, 1, self.s);
+    } else {
+        gate = (try self.moeSharedProject(proj, x, mw.shared_gate_w, mw.shared_gate_s, mw.shared_gate_b, widths)) orelse return null;
+        errdefer _ = mlx.mlx_array_free(gate);
+        up = (try self.moeSharedProject(proj, x, mw.shared_up_w, mw.shared_up_s, mw.shared_up_b, widths)) orelse {
+            _ = mlx.mlx_array_free(gate);
+            return null;
+        };
+    }
     defer _ = mlx.mlx_array_free(gate);
-    const up = (try self.moeSharedProject(proj, x, mw.shared_up_w, mw.shared_up_s, mw.shared_up_b, widths)) orelse return null;
     defer _ = mlx.mlx_array_free(up);
     const act = try self.computeGeglu(gate, up);
     defer _ = mlx.mlx_array_free(act);
@@ -632,7 +649,10 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             }
         }
 
-        if (fused_act == null and mapped_gate == null and input_view == null) fused_act = try self.ggufSwiGLU(x_rep, mw, gate_qp, up_qp, sorted_inds);
+        if (fused_act == null and mapped_gate == null and input_view == null) {
+            fused_act = (try self.ggufSwiGLU(x_rep, mw, gate_qp, up_qp, sorted_inds)) orelse
+                try ggufNaxSwiGLU(self, x_rep, mw, gate_qp, up_qp, sorted_inds);
+        }
         const expert_act = if (fused_act) |act| act else blk: {
             const use_mapped_gate = mapped_gate != null;
             var gate_out_3d = mapped_gate orelse mlx.mlx_array_new();
@@ -733,7 +753,8 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         defer _ = mlx.mlx_array_free(x_exp);
         try mlx.check(mlx.mlx_reshape(&x_exp, expert_x, &exp_shape, 5, self.s));
 
-        const expert_act = (try self.ggufSwiGLU(x_exp, mw, gate_qp, up_qp, inds)) orelse blk: {
+        const gguf_act = try ggufSwiGLURaw(self, x_exp, mw, gate_qp, up_qp, inds);
+        const expert_act = gguf_act orelse blk: {
             var gate_out_5d = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(gate_out_5d);
             try gatherExpertMm(&gate_out_5d, x_exp, mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b, no_idx, inds, gate_qp.bits, gate_qp.group_size, gate_qp.mode, false, self.s);
@@ -752,13 +773,28 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         };
         defer _ = mlx.mlx_array_free(expert_act);
 
-        var act_exp = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(act_exp);
-        try mlx.check(mlx.mlx_expand_dims(&act_exp, expert_act, -2, self.s));
-        var down_5d = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(down_5d);
-        try gatherExpertMm(&down_5d, act_exp, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, no_idx, inds, down_qp.bits, down_qp.group_size, down_qp.mode, false, self.s);
-        try mlx.check(mlx.mlx_squeeze(&down_out, down_5d, self.s)); // [B, S, K, hidden]
+        const gguf_sh: ?gguf_kernels.SharedTail = if (!skip_shared and !shared_fused and mw.shared_expert_gate_w != null and !qwen4Standin().moe_shared)
+            if (shared_down) |sd| if (routed.gate_logit.ctx != null) .{ .down = sd, .logit = routed.gate_logit } else null else null
+        else
+            null;
+        if (try ggufDownReduce(self, expert_act, mw, down_qp, inds, norm_scores, gguf_sh)) |summed| {
+            _ = mlx.mlx_array_free(down_out);
+            down_out = summed;
+            moe_reduced = true;
+            shared_fused = gguf_sh != null;
+        } else {
+            var act_exp = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(act_exp);
+            if (gguf_act != null) {
+                try mlx.check(mlx.mlx_array_set(&act_exp, expert_act));
+            } else {
+                try mlx.check(mlx.mlx_expand_dims(&act_exp, expert_act, -2, self.s));
+            }
+            var down_5d = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(down_5d);
+            try gatherExpertMm(&down_5d, act_exp, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, no_idx, inds, down_qp.bits, down_qp.group_size, down_qp.mode, false, self.s);
+            try mlx.check(mlx.mlx_squeeze(&down_out, down_5d, self.s)); // [B, S, K, hidden]
+        }
     }
 
     if (self.cost_trace_active) self.cost_moe |= cost_arm;
@@ -771,6 +807,12 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     // Weight by scores: down_out * norm_scores[..., None] → sum over K.
     // The fused down+reduce path already did both inside its one dispatch.
     var expert_sum = mlx.mlx_array_new();
+    if (!moe_reduced and !skip_shared and !shared_fused and mw.shared_expert_gate_w != null and !qwen4Standin().moe_shared) {
+        if (shared_down) |sd| if (try expert_sum_block.weightedSum(self.s, down_out, norm_scores, .{ .down = sd, .logit = routed.gate_logit })) |tail| {
+            _ = mlx.mlx_array_free(expert_sum);
+            return tail;
+        };
+    }
     if (moe_reduced) {
         _ = mlx.mlx_array_set(&expert_sum, down_out); // [B, S, hidden]
     } else {
@@ -1125,7 +1167,9 @@ pub fn moeMLP2(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx.mlx_array
 /// A GGUF pack's raw ggml gate and up banks through one gather with the SwiGLU fused (`gguf_kernels.gatherSwiGLU`),
 /// bit for bit the two gathers and `computeGeglu` it replaces, squeezed as they are. Null where it does not serve.
 /// The loader refuses a clamped SwiGLU (`trunk_load.unservedLayout`), so none is checked here.
-pub fn ggufSwiGLU(self: *Trunk, x: mlx.mlx_array, mw: *const MoeMlpWeights, gate_qp: QuantParams, up_qp: QuantParams, ids: mlx.mlx_array) !?mlx.mlx_array {
+/// Un-squeezed `gguf_kernels.gatherSwiGLU` output (`[B, S, K, 1, N]`): feeds `ggufDownReduce` or `gatherExpertMm`
+/// directly without a round-trip `squeeze` + `expand_dims`.
+pub fn ggufSwiGLURaw(self: *Trunk, x: mlx.mlx_array, mw: *const MoeMlpWeights, gate_qp: QuantParams, up_qp: QuantParams, ids: mlx.mlx_array) !?mlx.mlx_array {
     if (gate_qp.mode != .gguf or up_qp.mode != .gguf or self.config.hidden_act != .silu) return null;
     if (mw.gate_expert_scale.ctx != null or mw.up_expert_scale.ctx != null) return null;
     const gi = gguf_kernels.infoOf(mw.switch_gate_w, mw.switch_gate_s) orelse return null;
@@ -1133,12 +1177,40 @@ pub fn ggufSwiGLU(self: *Trunk, x: mlx.mlx_array, mw: *const MoeMlpWeights, gate
     const dt = mlx.mlx_array_dtype(x);
     if (dt != .bfloat16 and dt != .float16) return null;
     const sigtab = try swigluSigTable(self.s, dt, std.heap.c_allocator);
-    const y = (try gguf_kernels.gatherSwiGLU(gi, ui, x, mw.switch_gate_w, mw.switch_up_w, ids, sigtab, self.s)) orelse return null;
+    return try gguf_kernels.gatherSwiGLU(gi, ui, x, mw.switch_gate_w, mw.switch_up_w, ids, sigtab, self.s);
+}
+
+pub fn ggufSwiGLU(self: *Trunk, x: mlx.mlx_array, mw: *const MoeMlpWeights, gate_qp: QuantParams, up_qp: QuantParams, ids: mlx.mlx_array) !?mlx.mlx_array {
+    const y = (try ggufSwiGLURaw(self, x, mw, gate_qp, up_qp, ids)) orelse return null;
     defer _ = mlx.mlx_array_free(y);
     var act = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(act);
     try mlx.check(mlx.mlx_squeeze(&act, y, self.s));
     return act;
+}
+
+/// Sorted prefill gate+up+SwiGLU on the matrix units (`gguf_kernels.gatherNaxSwiGLU`): passes unit weights (`1.0f`)
+/// since `moePrefillExpertReduce` applies routing weights after the down projection.
+pub fn ggufNaxSwiGLU(self: *Trunk, x: mlx.mlx_array, mw: *const MoeMlpWeights, gate_qp: QuantParams, up_qp: QuantParams, sorted_inds: mlx.mlx_array) !?mlx.mlx_array {
+    if (gate_qp.mode != .gguf or up_qp.mode != .gguf or self.config.hidden_act != .silu) return null;
+    if (mw.gate_expert_scale.ctx != null or mw.up_expert_scale.ctx != null) return null;
+    const gi = gguf_kernels.infoOf(mw.switch_gate_w, mw.switch_gate_s) orelse return null;
+    const ui = gguf_kernels.infoOf(mw.switch_up_w, mw.switch_up_s) orelse return null;
+    const n: c_int = @intCast(mlx.mlx_array_size(sorted_inds));
+    var wts = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wts);
+    try mlx.check(mlx.mlx_ones(&wts, &[_]c_int{n}, 1, .float32, self.s));
+    const lim_v: f32 = 0.0;
+    const lim = mlx.mlx_array_new_data(&lim_v, &[_]c_int{1}, 1, .float32);
+    defer _ = mlx.mlx_array_free(lim);
+    return try gguf_kernels.gatherNaxSwiGLU(gi, ui, x, mw.switch_gate_w, mw.switch_up_w, sorted_inds, wts, lim, self.s);
+}
+
+/// Fused decode down projection + weighted sum over top-K experts (`gguf_kernels.gatherDownReduce`).
+pub fn ggufDownReduce(self: *Trunk, expert_act: mlx.mlx_array, mw: *const MoeMlpWeights, down_qp: QuantParams, ids: mlx.mlx_array, norm_scores: mlx.mlx_array, shared: ?gguf_kernels.SharedTail) !?mlx.mlx_array {
+    if (down_qp.mode != .gguf) return null;
+    const di = gguf_kernels.infoOf(mw.switch_down_w, mw.switch_down_s) orelse return null;
+    return try gguf_kernels.gatherDownReduce(di, expert_act, mw.switch_down_w, ids, norm_scores, shared, self.s);
 }
 
 pub fn useGatherQmvDecode(self: *const Trunk, gate_qp: QuantParams, up_qp: QuantParams) bool {
