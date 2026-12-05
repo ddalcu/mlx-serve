@@ -1394,7 +1394,6 @@ fn attend(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*const la
     defer kv.release(c, &view);
     if (s > 1) {
         if (try @import("decode_nax.zig").splitReadQuant(g, L, cfg, consts, p.q, p.rel, sinks, &.{view}, null, &.{offset}, p.gate, s, null)) |o| return o;
-        if (try splitReadNaxImpl(g, L, cfg, consts, p.q, p.rel, sinks, .{ .quant = &.{view} }, null, &.{offset}, p.gate, s, null)) |o| return o;
         const dv = kv.dense(view);
         return readRows(g, L, cfg, p, sinks, dv.k, dv.v, offset, s);
     }
@@ -1426,19 +1425,22 @@ fn attendOpen(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*cons
         made += 1;
         whole_at[i] = @intCast(position);
     }
-    // Quantized KV caches read packed triples in place on NAX (3 lanes/launch, HALF_Q, splitKpsNax), falling back to 2-lane relsplit_nax.
-    if (try @import("decode_nax.zig").splitReadQuant(g, L, cfg, consts, p.q, p.rel, sinks, views[0..n], .{ p.k, p.v }, whole_at[0..n], p.gate, s, tree_meta)) |read| return read;
-    if (try splitReadNaxImpl(g, L, cfg, consts, p.q, p.rel, sinks, .{ .quant = views[0..n] }, .{ p.k, p.v }, whole_at[0..n], p.gate, s, tree_meta)) |read| return read;
+    // Quantized KV caches read packed triples in place: 3-lane NAX kernel on M5+, 2-lane relsplit off NAX.
+    if (@import("../../mlx/device.zig").naxAvailable()) {
+        if (try @import("decode_nax.zig").splitReadQuant(g, L, cfg, consts, p.q, p.rel, sinks, views[0..n], .{ p.k, p.v }, whole_at[0..n], p.gate, s, tree_meta)) |read| return read;
+    } else {
+        if (try splitReadNaxImpl(g, L, cfg, consts, p.q, p.rel, sinks, .{ .quant = views[0..n] }, .{ p.k, p.v }, whole_at[0..n], p.gate, s, tree_meta)) |read| return read;
+    }
     var whole_cap: [max_slots]u32 = undefined;
     for (0..n) |i| {
         const dv = kv.dense(views[i]);
         whole_k[i] = dv.k;
         whole_v[i] = dv.v;
-        whole_cap[i] = views[i].capacity;
+        // Owned views are freshly dequantized contiguous tensors (stride == cached); unowned views slice a pre-allocated buffer (stride == capacity).
+        whole_cap[i] = if (views[i].owned) @intCast(ops.shape(dv.k)[2]) else views[i].capacity;
     }
-    // The tensor unit reads up to 8 dense slots in one launch via `decode_nax.splitReadDense`, falling back to 4-lane NAX / M4.
+    // Dense open verify: 8-lane NAX kernel on M5+, 4-lane M4 kernel off NAX (and tiny/f32 shapes).
     if (try @import("decode_nax.zig").splitReadDense(g, L, cfg, consts, p.q, p.rel, sinks, whole_k[0..n], whole_v[0..n], whole_cap[0..n], .{ p.k, p.v }, whole_at[0..n], p.gate, s, tree_meta)) |read| return read;
-    if (try splitReadNaxImpl(g, L, cfg, consts, p.q, p.rel, sinks, .{ .dense = .{ .ks = whole_k[0..n], .vs = whole_v[0..n] } }, .{ p.k, p.v }, whole_at[0..n], p.gate, s, tree_meta)) |read| return read;
     if (try splitReadLanesM4(g, L, cfg, p.q, p.rel, sinks, whole_k[0..n], whole_v[0..n], .{ p.k, p.v }, whole_at[0..n], p.gate, s, tree_meta)) |read| return read;
     if (tree_meta != null) return error.Inkling2TreeAttend;
     for (c.positions, 0..) |position, i| {

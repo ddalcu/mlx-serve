@@ -85,13 +85,6 @@ pub fn resolveKvAttnFusedPure(mode: KvAttnMode, explicit: ?bool, prompt_len: usi
     return resolveKvAttnFusedPureAt(mode, explicit, prompt_len, scheme, KV_ATTN_AUTO_CROSSOVER_TOKENS);
 }
 
-/// Auto-mode crossover for packed KV reads: Inkling-2's NAX quantized verify kernel reads 48 looped layers in place
-/// faster than dequantizing to dense bf16 from any prompt length, while non-NAX GPUs and other archs keep 8192.
-pub fn kvAttnAutoCrossover(model_type: []const u8, nax: bool) usize {
-    if (nax and std.mem.eql(u8, model_type, "inkling2_loop")) return 0;
-    return KV_ATTN_AUTO_CROSSOVER_TOKENS;
-}
-
 /// Wrapper reading the live server config + scheduler default scheme.
 /// Exact decode (a DFlash drafter bound) reads every row through `row_attn`
 /// over the dense view: the packed kernels neither take a draft tree's mask
@@ -99,7 +92,7 @@ pub fn kvAttnAutoCrossover(model_type: []const u8, nax: bool) usize {
 pub fn resolveKvAttnFused(config: *const model_mod.ModelConfig, explicit: ?bool, prompt_len: usize, kv_override: ?kv_quant_mod.KVQuantConfig) bool {
     if (config.rowExactDecode()) return false;
     const scheme: kv_quant_mod.Scheme = (kv_override orelse configuredKvQuantFor(config)).scheme;
-    const crossover = kvAttnAutoCrossover(config.model_type, mlx_engine.settings().nax_available);
+    const crossover = config.kv_attn_auto_crossover orelse KV_ATTN_AUTO_CROSSOVER_TOKENS;
     return resolveKvAttnFusedPureAt(http_server.serverState().server_config.kv_attn_mode, explicit, prompt_len, scheme, crossover);
 }
 
@@ -437,6 +430,25 @@ test "resolveKvAttnFused: exact decode never reads packed KV, even when a reques
     try std.testing.expect(resolveKvAttnFused(&cfg, true, 8192, kv8));
 }
 
+test "resolveKvAttnFused: plugin-declared crossover overrides default without model-name checks" {
+    const t = std.testing;
+    const prev = http_server.serverState().server_config.kv_attn_mode;
+    defer http_server.serverState().server_config.kv_attn_mode = prev;
+    http_server.serverState().server_config.kv_attn_mode = .auto;
+    const kv8 = kv_quant_mod.KVQuantConfig.affine(8);
+
+    var cfg = model_mod.ModelConfig{};
+    try t.expect(!resolveKvAttnFused(&cfg, null, 32, kv8));
+    try t.expect(resolveKvAttnFused(&cfg, null, KV_ATTN_AUTO_CROSSOVER_TOKENS, kv8));
+
+    cfg.kv_attn_auto_crossover = 0;
+    try t.expect(resolveKvAttnFused(&cfg, null, 32, kv8));
+    try t.expect(!resolveKvAttnFused(&cfg, false, 32, kv8));
+    try t.expect(!resolveKvAttnFused(&cfg, null, 32, kv_quant_mod.KVQuantConfig.dense));
+    http_server.serverState().server_config.kv_attn_mode = .dense;
+    try t.expect(!resolveKvAttnFused(&cfg, null, 32, kv8));
+}
+
 test "resolveKvAttnFusedPure: explicit > mode; auto keys on scheme + crossover" {
     const t = std.testing;
     // Explicit per-request choice outranks every mode.
@@ -451,13 +463,10 @@ test "resolveKvAttnFusedPure: explicit > mode; auto keys on scheme + crossover" 
     try t.expect(!resolveKvAttnFusedPure(.auto, null, KV_ATTN_AUTO_CROSSOVER_TOKENS - 1, .affine));
     // Auto never engages off (no triples to consume).
     try t.expect(!resolveKvAttnFusedPure(.auto, null, 1 << 20, .off));
-    // Inkling-2 on NAX engages auto packed reads from prompt_len=0 while keeping dense opt-out and non-NAX crossover.
-    try t.expectEqual(@as(usize, 0), kvAttnAutoCrossover("inkling2_loop", true));
-    try t.expectEqual(KV_ATTN_AUTO_CROSSOVER_TOKENS, kvAttnAutoCrossover("inkling2_loop", false));
-    try t.expectEqual(KV_ATTN_AUTO_CROSSOVER_TOKENS, kvAttnAutoCrossover("qwen3_5", true));
-    try t.expect(resolveKvAttnFusedPureAt(.auto, null, 32, .affine, kvAttnAutoCrossover("inkling2_loop", true)));
-    try t.expect(!resolveKvAttnFusedPureAt(.dense, null, 32, .affine, kvAttnAutoCrossover("inkling2_loop", true)));
-    try t.expect(!resolveKvAttnFusedPureAt(.auto, false, 32, .affine, kvAttnAutoCrossover("inkling2_loop", true)));
+    // Custom crossover (e.g. 0 declared by a plugin) honors mode and explicit opt-out.
+    try t.expect(resolveKvAttnFusedPureAt(.auto, null, 32, .affine, 0));
+    try t.expect(!resolveKvAttnFusedPureAt(.dense, null, 32, .affine, 0));
+    try t.expect(!resolveKvAttnFusedPureAt(.auto, false, 32, .affine, 0));
 }
 
 test "MTP drafts by default on Metal and CUDA, and only when asked elsewhere" {
