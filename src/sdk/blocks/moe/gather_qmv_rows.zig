@@ -179,7 +179,7 @@ pub fn gatherQmvGateUpRows(
     if (ish.len != 2) return null;
     const nrows: c_int = ish[0];
     const topk: c_int = ish[1];
-    if (nrows < 1 or nrows > 8 or topk < 1 or topk > 16) return null;
+    if (nrows < 1 or nrows > 64 or topk < 1 or topk > 16) return null;
     const xsh = mlx.getShape(x);
     if (xsh.len != 2 or xsh[0] != nrows or xsh[1] != K) return null;
     const sgs_per_tg: c_int = 8;

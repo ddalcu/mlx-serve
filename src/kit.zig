@@ -216,10 +216,12 @@ pub const blocks = struct {
         pub const gather_qmm_nax = @import("sdk/blocks/moe/gather_qmm_nax.zig");
         pub const gather_qmv = @import("sdk/blocks/moe/gather_qmv.zig");
         pub const gather_qmv_rows = @import("sdk/blocks/moe/gather_qmv_rows.zig");
+        pub const grouped_qmv8 = @import("sdk/blocks/moe/grouped_qmv8.zig");
         pub const moe_affine4 = @import("sdk/blocks/moe/moe_affine4.zig");
         pub const moe_fp4 = @import("sdk/blocks/moe/moe_fp4.zig");
         pub const router_kernel = @import("sdk/blocks/moe/router_kernel.zig");
         pub const routing = @import("sdk/blocks/moe/routing.zig");
+        pub const shared_gate_add = @import("sdk/blocks/moe/shared_gate_add.zig");
         pub const verify_kernels = @import("sdk/blocks/moe/verify_kernels.zig");
         pub const weights = @import("sdk/blocks/moe/weights.zig");
     };
