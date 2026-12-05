@@ -198,10 +198,10 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
   splice, a verified block's commit, batched slots against each slot alone (CPU) or reordered and re-neighboured
   (GPU), and each kernel against its chain.
 - `contract.zig`: `gated`, `state`, `relmask`, `act`, `sum`, `topk`, `gate` (its one-row arm), `relsplit`, `relattn_nax`,
-  `relsplit_nax`, `relsplit_lanes`, `relcomb`, `relslots`, `markov_rnn`, `markov_fold`, `markov_pick`, `markov_fold_batch`,
+  `relsplit_nax`, `relsplit_lanes`, `relcomb`, `relslots`, `sort_inv`, `moe_nax_up`, `markov_rnn`, `markov_fold`, `markov_pick`, `markov_fold_batch`,
   `markov_pick_batch`, `markov_pick_sample`, `oproj`, `router`, `norm`, `dflash_attn`.
 - Contract entries owed (GPU proofs in `proof_test.zig` cover each): `pre`, `prep`, `mid`, `ups`, `downs`, `relattn`,
-  `gate`'s prompt arm, `group`, `ups_grp`, `downs_grp`, `few_tail`, `topk_group`, `tile_scan`, `moe_wide`, `sort_inv`, `moe_nax_up`,
+  `gate`'s prompt arm, `group`, `ups_grp`, `downs_grp`, `few_tail`, `topk_group`, `tile_scan`, `moe_wide`,
   `markov_fold_q8`, `markov_pick_rnn`,
   `accept_tree`, `sample_tree_draw`/`_mass`/`_search`, `dflash_conv`/`_edges`/`_top16_shard`/`_top16_merge`/`_tree`.
 - Not verified: an image against mlx-lm's tower, the drafter's tokens against oMLX's.

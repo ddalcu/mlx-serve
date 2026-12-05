@@ -392,11 +392,16 @@ pub fn norm(g: *Graph, cfg: *const Config, y: Array, nw: [3]Array, n: c_int, dt:
 /// Fused `gate (PROJ=1)` + `norm (ONE_TG=1)` for wide prefill rows (`s > packed_rows`, `router == null`):
 /// skips materializing the `[n, S, D]` f32 gated intermediate between `gate_kernel` and `norm_kernel`.
 fn gateNormPrefill(g: *Graph, cfg: *const Config, consts: ?*const layers.Consts, gates: *const layers.Gates, a: Array, ms: Array, st: Array, from: c_int, n: c_int, nw: [3]Array, dt: Dtype) !Array {
-    const d: c_int = @intCast(cfg.hidden_size);
-    const s = ops.shape(st)[1];
     const st32 = try g.astype(st, .float32);
     const forget = try g.matmul(st32, try g.transpose(try g.astype(try g.sliceAxis(gates.forget, 0, from, from + n), .float32), &.{ 0, 2, 1 }));
     const message = try g.matmul(st32, try g.transpose(try g.astype(try g.sliceAxis(gates.message, 0, from, from + n), .float32), &.{ 0, 2, 1 }));
+    return normGated(g, cfg, consts, a, ms, forget, message, nw, n, dt);
+}
+
+/// `norm_kernel` with `GATED = 1`: fuses `(1 - tanh(forget)) * a + tanh(message) * ms` into weighted RMS norm.
+pub fn normGated(g: *Graph, cfg: *const Config, consts: ?*const layers.Consts, a: Array, ms: Array, forget: Array, message: Array, nw: [3]Array, n: c_int, dt: Dtype) !Array {
+    const d: c_int = @intCast(cfg.hidden_size);
+    const s = ops.shape(a)[1];
     const eps = if (consts != null and consts.?.eps.ctx != null) consts.?.eps else try g.fromSlice(f32, &.{cfg.rms_norm_eps}, &.{1});
     while (true) {
         const tg = streamGroup(cfg.hidden_size) orelse return error.ThreadLimit;
@@ -695,7 +700,7 @@ pub fn naxRead(g: *Graph, q: Array, k: Array, v: Array, rel_states: Array, rproj
     return naxReadFull(g, null, q, k, v, rel_states, rproj, sinks, null, window, false, 0, 0, 0.0);
 }
 
-fn naxReadFull(g: *Graph, consts: ?*const layers.Consts, q: Array, k: Array, v: Array, rel_states: Array, rproj: Array, sinks: Array, out_gate: ?Array, window: c_int, global: bool, offset: c_int, log_n_floor: c_int, log_alpha: f32) !Array {
+pub fn naxReadFull(g: *Graph, consts: ?*const layers.Consts, q: Array, k: Array, v: Array, rel_states: Array, rproj: Array, sinks: Array, out_gate: ?Array, window: c_int, global: bool, offset: c_int, log_n_floor: c_int, log_alpha: f32) !Array {
     const dt = ops.dtype(q);
     const sh = ops.shape(q);
     const heads = sh[1];
@@ -1937,8 +1942,12 @@ pub const moe_wide_min_rows: c_int = 1536;
 
 /// Sorts `flat` `[N]` expert picks once and derives `{ sel, rmap, inverse }` in a single pass without a second sort.
 pub fn sortInv(g: *Graph, flat: Array, top_k: c_int) ![3]Array {
+    return sortInvOrder(g, try g.argsort(flat, 0), flat, top_k);
+}
+
+/// `sort_inv_kernel` over a prepared argsort permutation `order` and `flat` picks `[N]`.
+pub fn sortInvOrder(g: *Graph, order: Array, flat: Array, top_k: c_int) ![3]Array {
     const n = ops.shape(flat)[0];
-    const order = try g.argsort(flat, 0);
     return launch(g, &sort_inv_kernel, &.{ order, flat }, 3, .{
         .{ .shape = &.{n}, .dtype = .uint32 },
         .{ .shape = &.{n}, .dtype = .uint32 },
