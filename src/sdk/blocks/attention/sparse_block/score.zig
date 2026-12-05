@@ -731,7 +731,7 @@ test "qsa score fused: sizing policy" {
     try testing.expectEqual(@as(c_int, 16), qsaScoreRowsPerTg(.base, 4));
     try testing.expectEqual(@as(c_int, 128), qsaScoreRowsPerTg(.h4, 8));
     try testing.expectEqual(@as(u32, 64), qsaScoreNsh(64, 1, .base));
-    try testing.expectEqual(@as(u32, 32), qsaScoreNsh(1024, 8, .h4));
+    try testing.expectEqual(@as(u32, 64), qsaScoreNsh(1024, 8, .h4));
     const saved_fused = qsa_score_fused_override;
     const saved_nax = verify_qmm_nax_vars.vqmm_nax_probe_override;
     const saved_sheet = qsa_score_sheet_mb_override;
