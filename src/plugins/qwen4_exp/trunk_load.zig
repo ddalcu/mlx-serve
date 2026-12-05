@@ -286,9 +286,8 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
     }
     var loop_rt = try loadLoopRuntime(io, a, config, opts.ctx, s);
     errdefer if (loop_rt) |*lp| lp.deinit();
-    const loop_active = if (loop_rt) |*lp| lp.isActive() else false;
-    // A pipeline split's or active loop's head stays unloaded (MTP is disabled under depth looping).
-    var head = if (config.dist_span != null or loop_active) null else try loadQwen4Mtp(a, config.*, weights, &name_buf, s);
+    // A pipeline split's head stays unloaded.
+    var head = if (config.dist_span != null) null else try loadQwen4Mtp(a, config.*, weights, &name_buf, s);
     errdefer if (head) |*h| h.deinit(a);
     if (ext) |o| {
         if (head) |*h| if (h.layer.mlp == .moe) {

@@ -30,7 +30,7 @@ const Slot = struct {
 
     fn init(t: *Trunk, kv_config: KVQuantConfig) !*Slot {
         const alloc = t.allocator;
-        const n_layers = t.config.num_hidden_layers;
+        const n_layers = t.visitCount();
         const sl = try alloc.create(Slot);
         errdefer alloc.destroy(sl);
         var cache = try KVCache.initWithConfig(alloc, n_layers, kv_config);
@@ -86,7 +86,7 @@ pub fn warmupSpecVerify(self: *Trunk, max_width: u32, kv_config: KVQuantConfig) 
     var lap = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
     const width_cap: usize = @min(@max(max_width, 1), MAX_WIDTH_WARM);
     const group_cap: usize = if (verifyQmmNaxAvailable()) 16 else 7;
-    const max_rows: usize = @min(specWarmGroupRows(group_cap), MAX_BATCH_ROWS);
+    const max_rows: usize = if (self.isLoopActive()) 1 else @min(specWarmGroupRows(group_cap), MAX_BATCH_ROWS);
 
     var slots: [MAX_BATCH_ROWS]*Slot = undefined;
     var n_slots: usize = 0;

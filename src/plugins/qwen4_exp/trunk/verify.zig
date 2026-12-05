@@ -261,7 +261,7 @@ pub fn forwardRowAxisVerify(
             if (ctxs[i].ssm_entries) |entries| for (entries) |*e| ssmFreeSpecCapture(e);
         }
     }
-    if (self.qwen4VerifyRowsEligible(token_rows, ctxs)) {
+    if (self.qwen4VerifyRowsEligible(token_rows, ctxs) and !self.isLoopActive()) {
         const Once = struct {
             var logged = false;
         };

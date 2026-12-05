@@ -1052,7 +1052,7 @@ pub fn facts(c: *Config) abi.Parsed {
         },
     };
     p.spec = .{
-        .mtp_layout = if (c.isLoopActive()) .none else .in_checkpoint,
+        .mtp_layout = .in_checkpoint,
         .head_module_owned = true,
         // Module archs run only their own MTP head: PLD and drafters are unmeasured here. Flash Next drafts best at
         // the target's own temperature.
@@ -1387,7 +1387,7 @@ test "qwen4_exp config: looped pack reports totalVisits layout, cache namespace,
     try testing.expectEqual(@as(u32, 8), p3.shell.num_hidden_layers);
     try testing.expectEqual(@as(u32, 8), p3.cache.ssm_state.entries);
     try testing.expect(!p3.caps.batches_decode);
-    try testing.expectEqual(abi.MtpLayout.none, p3.spec.mtp_layout);
+    try testing.expectEqual(abi.MtpLayout.in_checkpoint, p3.spec.mtp_layout);
     try testing.expect(p3.cache.layout_namespace.len > "gdn-f32-state-v1".len);
 
     // Partial depth override (T=2) via forwarded cli_loop changes totalVisits and cache namespace.
@@ -1443,7 +1443,7 @@ test "qwen4_exp config: looped pack reports totalVisits layout, cache namespace,
     try testing.expectEqual(@as(u32, 8), p_stub.cache.ssm_state.entries);
     try testing.expect(!p_stub.caps.batches_decode);
     try testing.expect(p_stub.caps.loop_adapter);
-    try testing.expectEqual(abi.MtpLayout.none, p_stub.spec.mtp_layout);
+    try testing.expectEqual(abi.MtpLayout.in_checkpoint, p_stub.spec.mtp_layout);
     try testing.expect(p_stub.cache.layout_namespace.len > "gdn-f32-state-v1".len);
     try testing.expectEqual(@as(u64, 0), of(&p_stub).loop_resident_bytes);
 }

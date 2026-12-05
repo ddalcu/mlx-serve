@@ -758,6 +758,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     const ladder = if (ctx.batch_slots != null) self.decode_async_ladder_qwen4 else self.decode_async_ladder;
     var ladder_blocked = false;
     const lp_opt: ?*const loop_ops.LoopRuntime = if (self.loop) |*lp| (if (lp.isActive()) lp else null) else null;
+    const loop_depth: usize = if (lp_opt) |lp| lp.effective_depth else 1;
     var loop_st: LoopState = .{};
     defer if (lp_opt != null) loop_st.deinit();
     const n_layers = layerCap(cfg.num_hidden_layers);
@@ -854,7 +855,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
             if (!ladder_blocked) ladderStepMulti(&.{ h, mlp_out }, ladder, visit_idx, seq_len);
         }
 
-        if (!self.config.dflash_bound and vi.pass == 0) if (ctx.capture_layers) |cl| {
+        if (!self.config.dflash_bound and (!vi.in_core or vi.pass + 1 == loop_depth)) if (ctx.capture_layers) |cl| {
             for (cl.ids, cl.out) |cid, *slot| {
                 if (cid == li) {
                     try self.hcFlush(&h, batch, seq_len, &pending);

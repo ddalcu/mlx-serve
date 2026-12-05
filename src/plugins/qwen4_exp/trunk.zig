@@ -25,6 +25,7 @@ const DtypeCastCache = @import("../../mlx/dtype.zig").DtypeCastCache;
 const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
 const Outside = @import("outside.zig").Outside;
 const outside_quant = @import("../../sdk/quant/outside.zig");
+const loop_mod = @import("loop.zig");
 const loop_ops = @import("loop_ops.zig");
 
 pub const Trunk = struct {
@@ -377,6 +378,19 @@ pub const Trunk = struct {
 
     pub fn loopResidentBytes(self: *const Trunk) u64 {
         return if (self.loop) |*lp| lp.residentBytes() else 0;
+    }
+
+    pub fn isLoopActive(self: *const Trunk) bool {
+        return if (self.loop) |*lp| lp.isActive() else false;
+    }
+
+    pub fn visitCount(self: *const Trunk) u32 {
+        if (self.loop) |*lp| {
+            if (lp.isActive()) {
+                return loop_mod.totalVisits(lp.meta, self.config.num_hidden_layers, lp.effective_depth) catch self.config.num_hidden_layers;
+            }
+        }
+        return self.config.num_hidden_layers;
     }
 
     /// The compiled routing, GDN gate and hyper-connection closures the forward reads.
