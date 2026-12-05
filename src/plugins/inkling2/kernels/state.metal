@@ -17,7 +17,7 @@ if (at < KT - 1) {
     return;
 }
 const uint r = slot * RPS + at - (KT - 1);
-if (col < C) NST[e] = float(KP[r * C + col]);
-else if (col < 2 * C) NST[e] = float(VP[r * C + col - C]);
+if (col < C) NST[e] = float(KP[size_t(r) * KP_strides[1] + col]);
+else if (col < 2 * C) NST[e] = float(VP[size_t(r) * VP_strides[1] + col - C]);
 else if (col < SW - D) NST[e] = float(OP[r * D + col - 2 * C]);
 else NST[e] = float(XM[r * D + col - (SW - D)]);
