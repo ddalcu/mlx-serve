@@ -3,13 +3,16 @@
 # model by absolute path -> generate (at a NON-1024 size, exercising the relaxed
 # Krea size gate) -> assert a valid PNG of the requested size -> coexist with a
 # chat model -> unload. Proves the image-backend seam routes `krea*` to the Krea
-# engine and that chat + Krea coexist on one process/port.
+# engine and that chat + Krea coexist on one process/port. With KREA_RAW_MODEL,
+# Krea 2 Raw runs real CFG at its defaults (52 steps, guidance 4.5, the server's
+# stage line says so) and its negative_prompt moves the image; Turbo refuses
+# guidance_scale.
 #
 # Skips gracefully when no Krea model is present. The Krea dir must be assembled
 # (transformer_*.safetensors + text_encoder/ + vae/ + tokenizer/ + config.json
-# with {"model_type":"krea2_turbo"}).
+# with {"model_type":"krea2_turbo"}, or "krea2_raw" for Raw).
 #
-# Usage: KREA_MODEL=<dir> CHAT_MODEL=<dir> ./tests/test_krea_gen.sh [port]
+# Usage: KREA_MODEL=<dir> [KREA_RAW_MODEL=<dir>] CHAT_MODEL=<dir> ./tests/test_krea_gen.sh [port]
 set -uo pipefail
 source "$(dirname "$0")/lib/server.sh"
 PORT="${1:-11399}"
@@ -140,6 +143,10 @@ code=$(api /v1/images/generations -X POST -H 'Content-Type: application/json' \
   -d "{\"model\":\"$KREA_ID\",\"prompt\":\"x\",\"mode\":\"edit\",\"image\":\"aGk=\"}" -o /dev/null -w "%{http_code}")
 [ "$code" = "400" ] || { echo "FAIL: edit mode on Krea returned $code (want 400)"; exit 1; }
 echo "PASS: mode=edit on Krea -> 400 (FLUX.2-only)"
+code=$(api /v1/images/generations -X POST -H 'Content-Type: application/json' \
+  -d "{\"model\":\"$KREA_ID\",\"prompt\":\"x\",\"guidance_scale\":3}" -o /dev/null -w "%{http_code}")
+[ "$code" = "400" ] || { echo "FAIL: guidance_scale on Krea Turbo returned $code (want 400)"; exit 1; }
+echo "PASS: guidance_scale on Krea Turbo -> 400 (Raw only)"
 
 # 5. Coexistence with a chat model.
 if [ -n "$CHAT" ]; then
@@ -169,4 +176,35 @@ assert m and m[0]['state']=='unloaded', 'Krea should be unloaded: '+json.dumps(d
 print('PASS: unload-model -> Krea unloaded (stub retained)')
 "
 
-echo "ALL PASS: Krea-2-Turbo image gen (headless boot, load->gen->unload, relaxed size, coexistence)"
+# 7. Krea 2 Raw: real CFG at its defaults, and the negative prompt moves the image.
+RAW="${KREA_RAW_MODEL:-}"
+if [ -n "$RAW" ] && [ -f "$RAW/config.json" ]; then
+  RAW_ID="$(basename "$RAW")"
+  api /v1/load-model -X POST -H 'Content-Type: application/json' -d "{\"model\":\"$RAW\"}" >/dev/null
+  mark=$(wc -l < /tmp/test_krea_server.log)
+  gen_raw() { # <out.json> <extra JSON fields>
+    local code
+    code=$(api /v1/images/generations -X POST -H 'Content-Type: application/json' \
+      -d "{\"model\":\"$RAW_ID\",\"prompt\":\"a red fox in the snow\",\"size\":\"512x512\",\"seed\":5$2}" -o "$1" -w "%{http_code}")
+    [ "$code" = "200" ] || { echo "FAIL: Krea Raw http $code"; head -c 300 "$1"; exit 1; }
+  }
+  gen_raw /tmp/test_krea_raw_a.json ""
+  tail -n +"$((mark + 1))" /tmp/test_krea_server.log | grep -q "\[krea\] stages: .*(52 steps, cfg 4.50)" \
+    || { echo "FAIL: Krea Raw did not run its defaults (52 steps, cfg 4.50)"; grep "\[krea\] stages" /tmp/test_krea_server.log | tail -2; exit 1; }
+  echo "PASS: Krea Raw defaults to 52 steps of real CFG at 4.5"
+  gen_raw /tmp/test_krea_raw_b.json ",\"steps\":52,\"negative_prompt\":\"snow, winter\""
+  python3 - /tmp/test_krea_raw_a.json /tmp/test_krea_raw_b.json <<'PY'
+import sys, json, base64, struct
+a, b = (base64.b64decode(json.load(open(p))["data"][0]["b64_json"]) for p in sys.argv[1:3])
+for png in (a, b):
+    assert png[:8] == b"\x89PNG\r\n\x1a\n" and struct.unpack(">II", png[16:24]) == (512, 512), "not a 512x512 PNG"
+assert a != b, "negative_prompt left the image unchanged"
+print("PASS: Krea Raw negative_prompt changes the image")
+PY
+  [ $? -eq 0 ] || exit 1
+  api /v1/unload-model -X POST -H 'Content-Type: application/json' -d "{\"model\":\"$RAW_ID\"}" >/dev/null
+else
+  echo "SKIP: Krea Raw (set KREA_RAW_MODEL to an assembled krea2_raw dir)"
+fi
+
+echo "ALL PASS: Krea-2 image gen (headless boot, load->gen->unload, relaxed size, coexistence, Raw CFG)"
