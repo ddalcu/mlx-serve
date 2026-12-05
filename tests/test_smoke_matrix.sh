@@ -48,8 +48,6 @@ ARCHES=(
     "qwen4_exp|yes|ddalcu/Qwen3.8-Flash-Next-MLX-Serve-mixed-4-8bit|ddalcu/Qwen3.8-Flash-Next-MLX-Serve-iQ-MLX-3.3bpw|ddalcu/Qwen3.8-Flash-Next-MLX-Serve-iQ-MLX-4.7bpw"
     "qwen4_exp_sushi|yes|beamster/Qwen3.8-Flash-Next-Sushi-2bpw"
     "bailing_hybrid|yes|rapid-mlx/Ling-3.0-tiny-MLX-4bit"
-    "mimo_v2|yes|ddalcu/MiMo-V2.6-Flash-MLX-Serve-MXFP4-Q8"
-    "mimo_v2_sushi|yes|beamster/MiMo-V2.6-Flash-Sushi-2.3bpw"
     "glm5_next|yes|ddalcu/GLM-5.3-Flash-MLX-Serve-iQ-MLX-5.1bpw"
     "glm5_next_sushi|yes|beamster/GLM-5.3-Flash-Sushi-2bpw"
     "inkling2|yes|mlx-community/Inkling-2-Mini-4bit|ddalcu/Inkling-2-Mini-MLX-8bit"

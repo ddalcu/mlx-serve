@@ -1,4 +1,4 @@
-# mlx-serve decisions (Laya, Kev, Clef): `POST /v1/decisions`
+# mlx-serve decisions (d1, Clef): `POST /v1/decisions`
 
 A decision model (capability `decisions`) answers typed questions about a STATE
 with probabilities instead of free text. Use it for game logic an LLM is too
@@ -6,18 +6,14 @@ slow or too unpredictable for: NPC intent, dialogue routing, moderation, "is
 the player stuck", "which quest fits this situation", difficulty scoring. It
 never generates text; pair it with a chat model when you also need words.
 
-Four families share this endpoint (also available as `POST /v1/systemone`):
+Two families share this endpoint (also available as `POST /v1/systemone`):
 
-- **Laya** (model type `laya`, ~0.35 GB): a few milliseconds per request.
-  Pick it when you call often and speed matters most.
-- **Kev** (model type `kev`, ~4 GB): about 60 ms per question on an M4 Max,
-  and often more accurate on nuanced text (on one 2,394-headline news-labeling
-  test: Laya 55%, Kev-4B 79%). Pick it when getting the answer right matters
-  more than speed.
-- **D1** (model type `d1`, `LiquidAI/d1-3B` in bf16, ~6 GB): an LFM2.5-VL-3B
-  decision model. This build takes text only (an `images` field is a 400). A
-  choice's or score's `confidence` is the chosen option's probability, which is
-  not Kev's or Clef's. Int8 (torchao) packs are refused by name.
+- **d1** (model type `d1`): LiquidAI's decision models. `LiquidAI/d1-2B-MLX-8bit`
+  (~2.5 GB, LFM3) reads up to 16 questions in one forward and adds multiple
+  choice and number estimates; `LiquidAI/d1-3B` (bf16, ~6 GB, LFM2.5-VL) reads
+  one question at a time. d1-2B also takes up to 16 `images` (base64 or data
+  URIs); `audio` and `video` are a 400, and so are images on D1-3B. A choice's or score's `confidence` is the chosen option's
+  probability. Int8 (torchao) packs are refused by name.
 - **Clef / Clef-Flash** (model type `clef`): jointly score all questions over
   text and optional images. MLX 4-bit and 8-bit packs are supported.
 
@@ -53,8 +49,11 @@ Four families share this endpoint (also available as `POST /v1/systemone`):
     the object form; use `null` for labels without descriptions.
   - `score`: ordinal scale. `criteria` is a list from low to high; items may be
     strings or objects.
-- `instructions`: the question, in plain words. Required for Laya; Kev
-  and Clef accept a question without it, but always send it.
+  - d1-2B only: a `choice` with `"multiple": true` answers yes or no per option;
+    `number` with `"range": [low, high]` (optional `step`, `unit`) estimates a
+    value. `text`, `date`, `box` and a `number` without a range are a 400.
+- `instructions`: the question, in plain words. d1 requires it; Clef accepts a
+  question without it, but always send it.
 - Clef accepts `images`, an array of base64 strings or image data URLs (up to
   16). Remote image URLs, videos and `media_kwargs` are rejected. Its context
   limit is 16,384 tokens: the state is truncated by default, preserving the
@@ -77,20 +76,23 @@ Four families share this endpoint (also available as `POST /v1/systemone`):
 
 - `noul`: probability of true. `choice`: the argmax label plus every label's
   probability. `score`: expected index on the scale (0 = first criterion).
+- d1-2B: a multiple choice answers `{"type": "choice", "choices": [labels at
+  0.5 or above], "probabilities": {label: P(yes)}}`; an estimate answers
+  `{"type": "number", "number": median, "interval": [p10, p90], "unit": ...}`.
 - `confidence` (0-1) says how sure the model is; `action.act_probability` is
   its probability that the answer is safe to act on rather than escalate. Gate
   game behavior on them: act above a threshold you tune, fall back to a default
   below it.
-- Kev, D1 and Clef answers have no `action`, and their `noul` answers no `confidence`; gate
+- d1 and Clef answers have no `action`, and their `noul` answers no `confidence`; gate
   on the probability itself (`noul`, or the chosen label's probability).
 - The numbers are illustrative; always read them from the response.
 
 ## Usage notes
 
 - Fast enough for per-event calls (NPC turn, room enter, chat message), not per
-  frame. Debounce and cache by state hash. Kev answers questions one after
+  frame. Debounce and cache by state hash. d1-3B answers questions one after
   another, so its request time grows with the number of questions.
 - Same state + same questions = same answers. Change the wording of
   `instructions` or add criteria descriptions to steer it, then re-test.
-- Errors are 400s naming the problem (`question 'type' must be one of choice,
-  score, noul`, `choice 'criteria' must be ...`).
+- Errors are 400s naming the problem (`"type" must be one of: choice, score,
+  noul, number`, `choice 'criteria' must be ...`).

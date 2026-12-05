@@ -12,6 +12,7 @@
 # Heads: any mtp.sidecar_rel_paths file or a checkpoint carrying an mtp_marker_key; standalone sidecars rebuild with
 # tests/build_mtp_sidecar.py.
 
+T=$(mktemp -d)  # per run: another user's leftovers in /tmp are not ours to overwrite
 set -u
 source "$(dirname "$0")/lib/server.sh"
 source "$(dirname "$0")/_lib_models.sh"
@@ -88,7 +89,7 @@ fi
 
 PASS=0
 FAIL=0
-LOG=/tmp/mtp_equiv_server.log
+LOG=$T/mtp_equiv_server.log
 
 start_server() { # $1 = extra flags
     srv_preclean "$PORT"
@@ -228,8 +229,8 @@ check() { # $1 name, $2 expected-prefix-file, $3 actual-file, $4 expected new mt
 
 echo "── baseline server (--no-mtp) ──"
 start_server "--no-mtp"
-chat_nonstream > /tmp/mtp_base_chat.txt
-messages_nonstream > /tmp/mtp_base_msg.txt
+chat_nonstream > $T/mtp_base_chat.txt
+messages_nonstream > $T/mtp_base_msg.txt
 if grep -q "mode=mtp" "$LOG"; then
     echo "FAIL: --no-mtp server ran MTP rounds"; FAIL=$((FAIL+1))
 else
@@ -256,12 +257,12 @@ if [ -n "$EXPECT_AUTO_PROFILE" ]; then
     fi
 fi
 ENGAGE_BASE=0
-chat_nonstream > /tmp/mtp_on_chat.txt
-check "chat non-stream" /tmp/mtp_base_chat.txt /tmp/mtp_on_chat.txt yes
-chat_stream > /tmp/mtp_on_chat_stream.txt
-check "chat stream" /tmp/mtp_base_chat.txt /tmp/mtp_on_chat_stream.txt yes
-messages_nonstream > /tmp/mtp_on_msg.txt
-check "messages non-stream" /tmp/mtp_base_msg.txt /tmp/mtp_on_msg.txt yes
+chat_nonstream > $T/mtp_on_chat.txt
+check "chat non-stream" $T/mtp_base_chat.txt $T/mtp_on_chat.txt yes
+chat_stream > $T/mtp_on_chat_stream.txt
+check "chat stream" $T/mtp_base_chat.txt $T/mtp_on_chat_stream.txt yes
+messages_nonstream > $T/mtp_on_msg.txt
+check "messages non-stream" $T/mtp_base_msg.txt $T/mtp_on_msg.txt yes
 # Acceptance floor: a broken head engages but accepts ~0 tokens per round.
 # avg_per_round is depth-independent (per_draft_pct divides by depth and
 # legitimately dilutes on chained creative drafts at the depth-3 default).

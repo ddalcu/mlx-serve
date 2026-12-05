@@ -1205,7 +1205,7 @@ rope tables (queries are rotated, cached keys carry positions), so M-RoPE slots 
 Defect: MiMo segfaulted on a garbage `vision_embeddings` handle. Cause: the MTP stash held `MAX_DEPTH + 1` ids, prompt
 lookup committed up to 14, and ReleaseFast wrote past it into `ForwardCtx`. Fix: `MAX_ROUND_DRAFTS` = the max over
 every round producer. Tell: a segfault on a field nothing writes at a small-integer address: rebuild ReleaseSafe and
-replay. Guard: `tests/test_mimo_v2.sh` [9].
+replay. Guard: `MAX_ROUND_DRAFTS` sized from every round producer.
 
 ### A full-buffer sliding layer caches every token it never reads
 Defect: 87% of MiMo's 222 KB/token KV was sliding rows attention never reads; at the app's 1M context the bill left no
@@ -1819,3 +1819,12 @@ does not start on a 64-byte boundary. A donated slice of a buffer's last rows is
 (`patches/mlx-cpu-bnns-accumulate-copy.patch`): with beta != 0, BNNS accumulates into a copy of C with 256 bytes after
 it, and the output takes the result; the GEMM and its bits are unchanged. Guard: `a CPU f16 addmm reads nothing past
 its output: C ends flush against a PROT_NONE page`.
+
+### A model on a slow disk lost the GPU in its first forward
+Defect: a pack on an external HDD or a slow SSD loaded, then warmup hit `kIOGPUCommandBufferCallbackErrorTimeout` and
+every request after it failed (`gpu_context_lost`, #1398, #1219). Cause: weights load lazily, the file read is a CPU
+`Load`, and MLX encodes the GPU op that consumes it as a wait inside a committed command buffer; a read longer than
+Metal's ~5 s watchdog kills the buffer and Metal then ignores the process. Fix: one MLX patch
+(`patches/mlx-gpu-waits-for-reads.patch`): before it encodes GPU work, `eval` waits on the host for the reads it has
+issued, so no command buffer waits on a disk. Reads stay lazy and parallel, decode issues none. Guard: `a GPU op on a
+tensor read slower than Metal's ~5 s watchdog waits for the read on the host` (`-Dslow-tests`).

@@ -844,7 +844,7 @@ pub const DiskTier = struct {
         const idx = self.moduleIndex(id) orelse return;
         // A newer state of the same conversation takes its place: nothing a restart could use is lost.
         if (reason == .superseded) self.entries.items[idx].module.?.loss_counted = true;
-        self.retireModuleEntry(&self.entries.items[idx], .cancelled, "module export cancelled");
+        self.retireModuleEntry(&self.entries.items[idx], .cancelled, @tagName(reason));
     }
 
     /// Faulty imports and ordinary committed eviction retire an identity without export loss.
@@ -875,7 +875,12 @@ pub const DiskTier = struct {
         self.total_bytes -|= e.bytes;
         e.bytes = m.accepted_bytes;
         self.total_bytes += e.bytes;
-        log.warn("  [disk-cache] module e{d} {s} ({s})\n", .{ e.id, @tagName(state), why });
+        log.warn("  [disk-cache] module e{d} {s} ({s}, {d:.2} MB)\n", .{
+            e.id,
+            @tagName(state),
+            why,
+            @as(f64, @floatFromInt(m.manifest.bytes)) / (1024.0 * 1024.0),
+        });
     }
 
     pub fn cleanupModules(self: *DiskTier) void {

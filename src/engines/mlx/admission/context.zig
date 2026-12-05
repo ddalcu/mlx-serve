@@ -203,8 +203,7 @@ pub fn computeMemoryContext(config: *const model_mod.ModelConfig) u32 {
         config.pinned_prefill_chunk,
     )));
 
-    var active_mem: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active_mem);
+    const active_mem = system_vars.memoryNow().active;
 
     // Real reachable ceiling, so auto-context shrinks under external memory pressure (#64).
     const ceiling = currentGpuMemoryCeiling(config, active_mem);

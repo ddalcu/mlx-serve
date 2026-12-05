@@ -4,6 +4,7 @@
 const std = @import("std");
 const abi = @import("../../abi/media.zig");
 const mlx = @import("../../mlx/ffi.zig");
+const system = @import("../util/system.zig");
 const progress = @import("progress.zig");
 const webp = @import("webp");
 const png = @import("png.zig");
@@ -97,9 +98,7 @@ pub const Body = struct {
 
 /// What the GPU can still take: Metal's working set less live MLX memory.
 pub fn gpuHeadroom() u64 {
-    var active: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active);
-    return mlx.maxRecommendedWorkingSet() -| @as(u64, active);
+    return mlx.maxRecommendedWorkingSet() -| system.memoryNow().active;
 }
 
 /// A failed job: `busy` when it ran out of memory (the machine's capacity, as chat's 503), else `failed`.

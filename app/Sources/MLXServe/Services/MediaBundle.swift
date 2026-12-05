@@ -200,43 +200,6 @@ extension MediaBundle {
         )
     }
 
-    /// Laya typed decisions (`POST /v1/decisions`): one small repo, no root
-    /// config.json. Markers are the two configs discovery keys on plus the
-    /// weights and the tokenizer the encoder cannot run without.
-    static func laya(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
-        MediaBundle(
-            id: "laya:\(repo)",
-            displayName: displayName,
-            components: [
-                MediaComponent(
-                    repo: repo,
-                    selection: FileSelection(recursive: true),
-                    readyMarkers: ["rl_agent_config.json", "encoder/config.json", "model.safetensors", "tokenizer/tokenizer.json"]
-                ),
-            ],
-            sizeEstimateGB: sizeGB
-        )
-    }
-
-    /// Kev typed decisions: a Qwen3.5 trunk plus the pointer head. Markers
-    /// are the head, its config, the trunk's config and weight index, and the
-    /// tokenizer; the weights index covers both one-file and sharded packs.
-    static func kev(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
-        MediaBundle(
-            id: "kev:\(repo)",
-            displayName: displayName,
-            components: [
-                MediaComponent(
-                    repo: repo,
-                    selection: FileSelection(recursive: true),
-                    readyMarkers: ["kev_config.json", "kev_head.safetensors", "config.json",
-                                   "model.safetensors.index.json", "tokenizer.json"]
-                ),
-            ],
-            sizeEstimateGB: sizeGB
-        )
-    }
-
     static func clef(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
         MediaBundle(
             id: "clef:\(repo)",

@@ -1,4 +1,4 @@
-//! Split unit-test root: pure-SDK media/3D/audio/image/video plugins, sdk/media and sdk/mesh.
+//! Split unit-test root: pure-SDK media/3D/audio/image/video/decision plugins, sdk/media, sdk/mesh and sdk/decision.
 
 // pub: Sushi's EXL3 module (src/sdk/quant/exl3/sushi) reaches these through its host root.
 pub const mlx = @import("mlx/ffi.zig");
@@ -28,9 +28,10 @@ test {
     _ = @import("host/media_jobs/plugin/flip_image_test.zig");
     _ = @import("plugins/nemotron_diarization/diarization.zig");
     _ = @import("plugins/kokoro/kokoro.zig");
-    _ = @import("plugins/laya/laya.zig");
-    _ = @import("plugins/kev/kev.zig");
     _ = @import("plugins/d1/d1.zig");
+    _ = @import("sdk/decision/json.zig");
+    _ = @import("sdk/decision/job.zig");
+    _ = @import("sdk/decision/trunk.zig");
     _ = @import("plugins/kokoro/g2p.zig");
     _ = @import("sdk/media/wav.zig");
     _ = @import("sdk/media/bill.zig");
