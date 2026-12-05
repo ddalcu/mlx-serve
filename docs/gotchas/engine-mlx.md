@@ -1908,3 +1908,12 @@ test end-to-end.
 
 **Fix/guard:** `gguf-prefill-ubench` carries a small shape (`q8_0 small`) next to the big one, and a
 kernel's gate is set from the width where it wins, not from where it exists.
+
+### A model on a slow disk lost the GPU in its first forward
+Defect: a pack on an external HDD or a slow SSD loaded, then warmup hit `kIOGPUCommandBufferCallbackErrorTimeout` and
+every request after it failed (`gpu_context_lost`, #1398, #1219). Cause: weights load lazily, the file read is a CPU
+`Load`, and MLX encodes the GPU op that consumes it as a wait inside a committed command buffer; a read longer than
+Metal's ~5 s watchdog kills the buffer and Metal then ignores the process. Fix: one MLX patch
+(`patches/mlx-gpu-waits-for-reads.patch`): before it encodes GPU work, `eval` waits on the host for the reads it has
+issued, so no command buffer waits on a disk. Reads stay lazy and parallel, decode issues none. Guard: `a GPU op on a
+tensor read slower than Metal's ~5 s watchdog waits for the read on the host` (`-Dslow-tests`).
