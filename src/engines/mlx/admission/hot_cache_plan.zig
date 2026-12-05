@@ -61,7 +61,7 @@ pub fn defaultPrefixCacheAsk(requested: u64, explicit: bool, session_kv: u64) u6
 /// not 0 (`--prefix-cache-mem 0` under SSD-first publishes a real zero).
 const HOT_CACHE_MEM_UNRESOLVED: u64 = std.math.maxInt(u64);
 
-pub const hotCacheMem_shared = shared.Shared(std.atomic.Value(u64), "hot_cache_mem_resolved", std.atomic.Value(u64).init(HOT_CACHE_MEM_UNRESOLVED));
+pub const hotCacheMem_shared = shared.Shared(std.atomic.Value(u64), "hot_cache_mem_resolved", std.atomic.Value(u64).init(HOT_CACHE_MEM_UNRESOLVED), @This());
 
 /// The hot-cache byte budget every post-load reserve must bill: the clamp's answer once loaded, the raw ask before.
 pub fn resolvedPrefixCacheMem() u64 {

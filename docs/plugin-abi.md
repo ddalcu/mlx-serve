@@ -538,6 +538,7 @@ Valid during `load` only: the model keeps none of its pointers.
 | `served_ask` | `ContextAsk` | `.auto` |  |
 | `grant` | `?*ContextGrant` | `null` | Where the load reports what it serves (`reportGrant`); null = the host reads none. |
 | `stream_kind` | `StreamKind` | `.gpu` | The kind of `stream` (`StreamKind`): the host states it from the stream it hands this load, so a load never guesses its device from the process. Read through `streamKind`. |
+| `dist` | `?*const DistOps` | `null` | Tensor-parallel collectives for a `ModelTable.dist` plugin loaded on a `--dist tensor` group; null otherwise. Read through `distOps()` so older hosts that predate this field read null. |
 
 ### `StreamKind` (enum(u8))
 
@@ -1046,13 +1047,27 @@ Speech output (`Parsed.speech`); every hook runs on the inference thread.
 | `size` | `u32` | `@sizeOf(EmbedHooks)` |  |
 | `project` | `?*const fn (m: *anyopaque, pooled: Array, out: *Array) callconv(.c) Verdict` | `null` | The projection head over pooled rows; pooling itself is `EmbedFacts.pooling`. |
 
+### `DistOps` (extern struct)
+
+Collective operations handed to a `ModelTable.dist` plugin loaded on a `--dist tensor` group (`LoadCtx.dist`). The pointers inside remain valid until `ModelTable.unload` returns; plugins may copy this struct by value.
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `size` | `u32` | `@sizeOf(DistOps)` |  |
+| `ctx` | `?*anyopaque` | `null` |  |
+| `rank` | `u32` | `0` |  |
+| `world_size` | `u32` | `1` |  |
+| `all_sum` | `*const fn (ctx: ?*anyopaque, x: Array, out: *Array) callconv(.c) Verdict` |  | Elementwise sum of `x` across every rank in the group; returns a new owned `Array` reference in `out`. |
+| `all_gather` | `*const fn (ctx: ?*anyopaque, x: Array, out: *Array) callconv(.c) Verdict` |  | Concatenates every rank's `x` on axis 0 in rank order; returns a new owned `Array` reference in `out`. |
+
 ### `DistHooks` (extern struct)
 
 | Field | Type | Default | |
 |---|---|---|---|
 | `size` | `u32` | `@sizeOf(DistHooks)` |  |
 | `plan` | `*const fn (p: *const Parsed, hosts: u32, out: [*]LayerSpan, cap: u32) callconv(.c) u32` |  | Optional plugin-side split advisory into `out`; the host currently partitions by free memory (`chooseSplits`). |
-| `serve` | `*const fn (m: *anyopaque, f: *const Forward, out: *ForwardOut) callconv(.c) Verdict` |  | This machine's part of a forward. |
+| `serve` | `*const fn (m: *anyopaque, f: *const Forward, out: *ForwardOut) callconv(.c) Verdict` |  | This machine's part of a pipeline forward. |
+| `supports_tensor` | `?*const fn (p: *const Parsed, hosts: u32) callconv(.c) bool` | `null` | Whether this parsed model can be tensor-sharded across `hosts` ranks (every sharded dim divides evenly). Null = pipeline-only plugin. Read through `supportsTensor`. |
 
 ### `LayerWeight` (enum(u8))
 

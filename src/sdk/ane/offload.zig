@@ -203,7 +203,7 @@ const AneState = struct {
     live_int8_bytes: std.atomic.Value(u64) = .init(0),
     live_layers: std.atomic.Value(u64) = .init(0),
 };
-pub const aneState_shared = @import("../util/shared.zig").Shared(AneState, "ane_offload", .{});
+pub const aneState_shared = @import("../util/shared.zig").Shared(AneState, "ane_offload", .{}, @This());
 pub inline fn aneState() *AneState {
     return aneState_shared.get();
 }

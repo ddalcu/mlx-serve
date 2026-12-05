@@ -144,9 +144,13 @@ enum PackUpdateCheck {
         let lines = items.map { item -> String in
             guard case .update(let u) = item.check.result else { return item.model.name }
             replacing += u.replaces > 0 ? 1 : 0
-            return "\(item.model.name): \(u.files) \(u.files == 1 ? "file" : "files"), \(SystemMemoryInfo.preciseGB(Double(u.bytes) / 1e9))"
+            return L10n.format(u.files == 1 ? "%@: %lld file, %@" : "%@: %lld files, %@",
+                               item.model.name, Int64(u.files),
+                               SystemMemoryInfo.preciseGB(Double(u.bytes) / 1e9))
         }
-        let note = replacing == 0 ? "" : "\n\n\(replacing == 1 ? "One update replaces" : "\(replacing) updates replace") files you already have."
+        let note = replacing == 0 ? "" : "\n\n" + (replacing == 1
+            ? L10n.text("One update replaces files you already have.")
+            : L10n.format("%lld updates replace files you already have.", Int64(replacing)))
         return lines.joined(separator: "\n") + note
     }
 
@@ -162,9 +166,12 @@ enum PackUpdateCheck {
             case .upToDate: break
             }
         }
-        let words = [("update", "updates"), ("local copy", "local copies"), ("skipped", "skipped"), ("failed", "failed")]
-        let parts = zip(counts, words).filter { $0.0 > 0 }.map { "\($0.0) \($0.0 == 1 ? $0.1.0 : $0.1.1)" }
-        return parts.isEmpty ? "All up to date" : parts.joined(separator: ", ")
+        var parts: [String] = []
+        if counts[0] > 0 { parts.append(L10n.format(counts[0] == 1 ? "%lld update" : "%lld updates", Int64(counts[0]))) }
+        if counts[1] > 0 { parts.append(L10n.format(counts[1] == 1 ? "%lld local copy" : "%lld local copies", Int64(counts[1]))) }
+        if counts[2] > 0 { parts.append(L10n.format("%lld skipped", Int64(counts[2]))) }
+        if counts[3] > 0 { parts.append(L10n.format("%lld failed", Int64(counts[3]))) }
+        return parts.isEmpty ? L10n.text("All up to date") : parts.joined(separator: ", ")
     }
 
     /// A listing's HTTP status and the wanted files, judged against `dir`.

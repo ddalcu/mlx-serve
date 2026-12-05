@@ -69,7 +69,7 @@ pub const Builtin = struct {
 /// The process's table: one kernel cache, latch and log for every plugin, built at the server's start and kept for the
 /// process.
 const Process = struct { builtin: Builtin = undefined, ready: bool = false };
-pub const process_shared = @import("../sdk/util/shared.zig").Shared(Process, "plugin_host_table", .{});
+pub const process_shared = @import("../sdk/util/shared.zig").Shared(Process, "plugin_host_table", .{}, @This());
 
 /// The process's `Host` table, built on the first call and published (`host_table.zig`), where every model load reads
 /// it for its plugin (`LoadCtx.host`). The host's plugin startup calls it, before any model loads.
