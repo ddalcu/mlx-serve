@@ -42,7 +42,7 @@ const State = struct {
     kept: [max_kept]A = undefined,
     n_kept: usize = 0,
 };
-pub const shared_state = @import("../../../sdk/util/shared.zig").Shared(State, "dsv41_transient_keep", .{});
+pub const shared_state = @import("../../../sdk/util/shared.zig").Shared(State, "dsv41_transient_keep", .{}, @This());
 pub inline fn ps() *State {
     return shared_state.get();
 }

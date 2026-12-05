@@ -170,6 +170,62 @@ pub fn sliceLastDim(arr: mlx.mlx_array, start: c_int, stop: c_int, s: mlx.mlx_st
     return out;
 }
 
+test "a CPU f16 addmm reads nothing past its output: C ends flush against a PROT_NONE page" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const page = std.heap.pageSize();
+    // y = C + x @ w^T, C the last 33 rows of a one-page [4096, 2] f16 buffer, donated to y.
+    const rows = 4096;
+    const m = 33;
+    const n = 2;
+    const k = 64;
+    var ones: [m * k]f16 = undefined;
+    @memset(&ones, 1);
+    var zeros: [rows * n]f16 = undefined;
+    @memset(&zeros, 0);
+    const x = mlx.mlx_array_new_data(&ones, &[_]c_int{ m, k }, 2, .float16);
+    defer _ = mlx.mlx_array_free(x);
+    const w = mlx.mlx_array_new_data(&ones, &[_]c_int{ n, k }, 2, .float16);
+    defer _ = mlx.mlx_array_free(w);
+    var wt = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wt);
+    try mlx.check(mlx.mlx_transpose(&wt, w, s));
+    // A buffer whose next page is taken stays alive, so the next try gets another address.
+    var taken: [64]mlx.mlx_array = undefined;
+    var n_taken: usize = 0;
+    defer for (taken[0..n_taken]) |t| {
+        _ = mlx.mlx_array_free(t);
+    };
+    while (n_taken < taken.len) {
+        const whole = mlx.mlx_array_new_data(&zeros, &[_]c_int{ rows, n }, 2, .float16);
+        const end = @intFromPtr(mlx.mlx_array_data_float16(whole).?) + rows * n * 2;
+        const hint: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(end);
+        const guard = try std.posix.mmap(hint, page, .{}, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        defer std.posix.munmap(guard);
+        if (guard.ptr != hint) {
+            taken[n_taken] = whole;
+            n_taken += 1;
+            continue;
+        }
+        var c = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_slice(&c, whole, &[_]c_int{ rows - m, 0 }, 2, &[_]c_int{ rows, n }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        try mlx.check(mlx.mlx_array_eval(c));
+        _ = mlx.mlx_array_free(whole);
+        const c_data = @intFromPtr(mlx.mlx_array_data_float16(c).?);
+        var y = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(y);
+        try mlx.check(mlx.mlx_addmm(&y, c, x, wt, 1, 1, s));
+        _ = mlx.mlx_array_free(c);
+        try mlx.check(mlx.mlx_array_eval(y));
+        // y took C's buffer, so the GEMM accumulated in the rows that end at the guard.
+        try testing.expectEqual(c_data, @intFromPtr(mlx.mlx_array_data_float16(y).?));
+        try testing.expectEqual(@as(f16, k), mlx.mlx_array_data_float16(y).?[m * n - 1]);
+        return;
+    }
+    return error.NoFreePageAfterC;
+}
+
 test "takeContig releases `view` exactly once on every faulted op (CPU stream, no GPU)" {
     // Driven with the fault injector at `mlx.check`: `arm(k)` fails the k-th checked call, so
     // the sweep walks every error path. On the pre-fix shape k = 2 double-frees and aborts.

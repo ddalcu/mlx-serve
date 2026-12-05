@@ -210,7 +210,7 @@ pub const Scheduler = struct {
     /// started probing `<model_dir>/drafter` at load: without it here, a server
     /// launched with speculation off re-enabled it on every model switched to.
     /// `drafter_dir` is the launch `--drafter` path and `primary_model_dir` the
-    /// `--model` it belongs to — see `coldLoadDrafterDir` for why it is not
+    /// `--model` (or headless `--dist-model`) it belongs to — see `coldLoadDrafterDir` for why it is not
     /// simply copied across.
     no_drafter: bool,
     drafter_dir: []const u8,

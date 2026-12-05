@@ -111,7 +111,7 @@ pub const PrefillCli = struct {
     /// it, the per-request and adaptive rungs included.
     machine_cap: usize = std.math.maxInt(usize),
 };
-pub const prefillCli_shared = @import("../../sdk/util/shared.zig").Shared(PrefillCli, "prefill_cli", .{});
+pub const prefillCli_shared = @import("../../sdk/util/shared.zig").Shared(PrefillCli, "prefill_cli", .{}, @This());
 pub inline fn prefillCli() *PrefillCli {
     return prefillCli_shared.get();
 }
@@ -128,13 +128,10 @@ pub var mtp_acceptance_default: mtp_acceptance.Mode = .exact;
 /// `--mtp-greedy-tail`, set once by the serve CLI.
 pub var mtp_greedy_tail_default: bool = false;
 
-/// MTP prefill-history window (`--mtp-history-window`; 0 = full history).
-/// Same set-once-at-CLI-parse contract as `PrefillCli`.
-/// DEFAULT 0 (full): the A/B gate failed for windowing — at 64K ctx on the
-/// stock Qwen3.6-27B head, window 8192 cost 14 acceptance points (68.2% ->
-/// 54.0%) and 4.2 decode tok/s for ZERO prefill benefit (184.7 vs 185.1
-/// tok/s); at 32K it was a wash. Qwen's stock head drafts from deep history.
-pub var mtp_history_window_override: usize = 0;
+/// MTP prefill-history window (`--mtp-history-window`; 0 = full history, null =
+/// `effectiveMtpHistoryWindowFor`'s default). Same set-once contract as `PrefillCli`.
+/// Full on dense heads: Qwen's stock head drafts from deep history, windowing it lost acceptance.
+pub var mtp_history_window_override: ?usize = null;
 
 /// `--max-mtp-ctx N`: MTP stays off past N context tokens (0 = unlimited). Read by the HTTP
 /// admission gate and by `nextMtp` per round (`mtp.mtpCtxWithinLimit`).

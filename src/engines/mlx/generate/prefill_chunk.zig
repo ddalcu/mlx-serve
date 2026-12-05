@@ -61,12 +61,24 @@ pub const SpecDisableReason = enum {
     company,
 };
 
+/// QSA trunks attend over a fixed `indexer_budget`, so past 128K forwarded
+/// tokens the head's full-history scan dominates a round: window it by default.
+pub const QSA_MTP_HISTORY_WINDOW_DEFAULT: usize = 8192;
+pub const QSA_MTP_HISTORY_WINDOW_MIN_PREFIX: usize = 131072;
+
 /// Effective MTP history window for a prefill forwarding `prefix_len`
 /// positions: 0 (capture everything) unless windowing is on AND the tail is
 /// past the threshold — short/medium prompts keep byte-identical behavior.
 pub fn effectiveMtpHistoryWindow(prefix_len: usize, window: usize) usize {
     if (window == 0 or prefix_len <= mtp_mod.HISTORY_WINDOW_THRESHOLD) return 0;
     return window;
+}
+
+/// `override_window` null = the arch default (QSA past 128K, else full); an explicit 0 = full.
+pub fn effectiveMtpHistoryWindowFor(prefix_len: usize, override_window: ?usize, is_qsa: bool) usize {
+    if (override_window) |w| return effectiveMtpHistoryWindow(prefix_len, w);
+    if (is_qsa and prefix_len >= QSA_MTP_HISTORY_WINDOW_MIN_PREFIX) return QSA_MTP_HISTORY_WINDOW_DEFAULT;
+    return 0;
 }
 
 /// Does prefill chunk [pos, end) contribute MTP history? Zero window = all
@@ -901,6 +913,13 @@ test "MTP history window: threshold gate and chunk membership" {
     try testing.expectEqual(@as(usize, 8192), effectiveMtpHistoryWindow(65536, 8192));
     // 0 = full history at any length (the --mtp-history-window 0 escape).
     try testing.expectEqual(@as(usize, 0), effectiveMtpHistoryWindow(65536, 0));
+    // QSA default: unset override windows at >= 128K; dense stays full; explicit 0 forces full.
+    try testing.expectEqual(@as(usize, 0), effectiveMtpHistoryWindowFor(131071, null, true));
+    try testing.expectEqual(QSA_MTP_HISTORY_WINDOW_DEFAULT, effectiveMtpHistoryWindowFor(131072, null, true));
+    try testing.expectEqual(QSA_MTP_HISTORY_WINDOW_DEFAULT, effectiveMtpHistoryWindowFor(524288, null, true));
+    try testing.expectEqual(@as(usize, 0), effectiveMtpHistoryWindowFor(524288, null, false));
+    try testing.expectEqual(@as(usize, 0), effectiveMtpHistoryWindowFor(524288, 0, true));
+    try testing.expectEqual(@as(usize, 16384), effectiveMtpHistoryWindowFor(524288, 16384, true));
 
     // Chunk membership at prefix 32768, window 8192: the window starts at
     // 24576. Chunks entirely before it skip capture; the boundary chunk

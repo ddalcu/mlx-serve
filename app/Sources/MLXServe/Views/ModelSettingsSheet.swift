@@ -400,8 +400,11 @@ struct ModelSettingsSheet: View {
                 }
                 if let live, live.loaded {
                     LabeledContent("Live") {
-                        Text(isGguf ? "\(ContextSizeDisplay.formatTokens(live.contextLength)) context"
-                             : "\(ContextSizeDisplay.formatTokens(live.contextLength)) context, KV \(live.kvQuant.isEmpty ? "default" : live.kvQuant)")
+                        Text(isGguf
+                             ? L10n.format("%@ context", ContextSizeDisplay.formatTokens(live.contextLength))
+                             : L10n.format("%@ context, KV %@",
+                                           ContextSizeDisplay.formatTokens(live.contextLength),
+                                           live.kvQuant.isEmpty ? L10n.text("default") : live.kvQuant))
                             .foregroundStyle(.secondary).font(.app(.body))
                     }
                 }

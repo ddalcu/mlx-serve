@@ -1123,6 +1123,10 @@ pub const HotPrefixCache = struct {
     /// Load-time gate after the plugin has loaded. Auxiliary-only caches use the module
     /// commit/restore functions; their disk tier, if any, is a module tier (`DiskTier.initWithModule`).
     pub fn shouldUseInstance(config: *const model_mod.ModelConfig, enable_ssm_checkpoints: bool, xfm: *const transformer_mod.Transformer) bool {
+        // Generic `ModelTable.dist` tensor workers hold only their live KV cache at the current step (not
+        // mirrored snapshots): restoring a hot prefix-cache entry on rank 0 would advance `cache.step` past
+        // the workers' offset and diverge on the next forward.
+        if (xfm.plugin) |b| if (b.dist_peer) |p| if (p.mode == .tensor) return false;
         // A module snapshot holds this rank's state only: a pipeline worker holds the rest at the live position, and a
         // tensor split's plugin says through its enabled hook whether its workers keep their halves of each snapshot.
         // Other models keep `shouldUse` exactly (a tensor-parallel rank 0 keeps its KV cache: the worker is stateless).
@@ -13183,6 +13187,46 @@ test "HotPrefixCache module: loaded instance gate keeps pipeline and streamed pa
     try testing.expect(HotPrefixCache.shouldUse(&cfg, false));
     try testing.expect(HotPrefixCache.shouldUseInstance(&cfg, false, &xfm));
     cfg.dist_shard = null;
+}
+
+test "HotPrefixCache: shouldUseInstance disables hot cache for tensor-parallel plugins with dist_peer" {
+    const distributed = @import("../cluster/distributed.zig");
+    var cfg = model_mod.ModelConfig{};
+    cfg.legacy.caps.prefix_cache = true;
+    cfg.dist_shard = .{ .rank = 0, .size = 4 };
+    var fake_peer: distributed.Peer = undefined;
+    fake_peer.mode = .tensor;
+    const cache_hooks: plugin_abi.CacheHooks = .{};
+    const weights: plugin_abi.WeightHooks = .{};
+    const table: plugin_abi.ModelTable = .{
+        .name = .of("tp_plugin_fixture"),
+        .claims = undefined,
+        .parse = undefined,
+        .free_parsed = undefined,
+        .bill = undefined,
+        .load = undefined,
+        .unload = undefined,
+        .forward = undefined,
+        .cache = &cache_hooks,
+        .weights = &weights,
+    };
+    var bound: plugin_driver.Bound = .{
+        .table = &table,
+        .model = @ptrFromInt(0x1000),
+        .dist_peer = &fake_peer,
+    };
+    var xfm: transformer_mod.Transformer = undefined;
+    xfm.plugin = &bound;
+    // Tensor-parallel plugin with `dist_peer.mode == .tensor`: workers hold live KV only, no snapshots.
+    try testing.expect(!HotPrefixCache.shouldUseInstance(&cfg, false, &xfm));
+    // Single-node plugin (`dist_peer == null`) keeps hot prefix cache enabled.
+    bound.dist_peer = null;
+    try testing.expect(HotPrefixCache.shouldUseInstance(&cfg, false, &xfm));
+    // Aux-cache plugin bound to a generic tensor peer is also disabled.
+    var fake: ModuleFake = .{};
+    _ = fake.bind(&bound, &xfm);
+    bound.dist_peer = &fake_peer;
+    try testing.expect(!HotPrefixCache.shouldUseInstance(&cfg, true, &xfm));
 }
 
 test "HotPrefixCache module: incoming workload pays for eviction before an older conversation" {

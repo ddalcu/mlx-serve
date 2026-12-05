@@ -1,0 +1,54 @@
+diff --git a/mlx/backend/cpu/gemms/bnns.cpp b/mlx/backend/cpu/gemms/bnns.cpp
+index 45c2a1074..ec0e0cdbc 100644
+--- a/mlx/backend/cpu/gemms/bnns.cpp
++++ b/mlx/backend/cpu/gemms/bnns.cpp
+@@ -1,6 +1,9 @@
+ // Copyright © 2023-2024 Apple Inc.
+ #include <Accelerate/Accelerate.h>
+ 
++#include <algorithm>
++#include <memory>
++
+ #include "mlx/array.h"
+ #include "mlx/backend/common/utils.h"
+ #include "mlx/backend/cpu/gemm.h"
+@@ -25,6 +28,10 @@ constexpr BNNSDataType to_bnns_dtype<bfloat16_t>() {
+   return BNNSDataTypeBFloat16;
+ }
+ 
++// BNNS's accumulating GEMM (beta != 0) reads past C's last element; this
++// covers its reach with room to spare.
++constexpr size_t accumulate_slack = 256;
++
+ template <typename T>
+ void matmul_bnns(
+     const T* a,
+@@ -127,6 +134,16 @@ void matmul_bnns(
+   auto bnns_filter =
+       BNNSFilterCreateLayerBroadcastMatMul(&gemm_params, nullptr);
+ 
++  // Accumulate into a copy of C with accumulate_slack after it, so that read
++  // stays inside memory this call owns; C takes the result.
++  T* c = out;
++  std::unique_ptr<T[]> accumulator;
++  size_t c_size = batch_size * M * N;
++  if (beta != 0.0) {
++    accumulator = std::make_unique<T[]>(c_size + accumulate_slack / sizeof(T));
++    std::copy(out, out + c_size, accumulator.get());
++    c = accumulator.get();
++  }
+   for (int i = 0; i < batch_size; ++i) {
+     BNNSFilterApplyTwoInput(
+         bnns_filter,
+@@ -134,7 +151,10 @@ void matmul_bnns(
+             a + elem_to_loc(M * K * i, a_shape, a_strides)),
+         reinterpret_cast<const uint8_t*>(
+             b + elem_to_loc(K * N * i, b_shape, b_strides)),
+-        reinterpret_cast<uint8_t*>(out + M * N * i));
++        reinterpret_cast<uint8_t*>(c + M * N * i));
++  }
++  if (c != out) {
++    std::copy(c, c + c_size, out);
+   }
+ 
+   BNNSFilterDestroy(bnns_filter);
