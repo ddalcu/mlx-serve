@@ -51,7 +51,7 @@ mlx-serve serve               # 对外提供你下载过的全部模型，按需
 - **在本地模型上跑编码 Agent。** `mlx-serve launch claude` 会启动连接到你这台 Mac 的 Claude Code，并按模型真实的上下文窗口配置好。Codex、OpenCode、pi、Grok 等也一样。[集成](docs/zh-CN/integrations.md)
 - **图像、视频、音乐、语音与 3D。** FLUX.2、Qwen-Image、Krea、MOSS-Image、LTX-Video、MiniMax-H3、ACE-Step、YuE2、支持语音克隆的 Qwen3-TTS，以及 Hunyuan3D，在应用里或通过 HTTP 都能用。[应用](docs/zh-CN/app.md)
 - **转写与会议纪要。** 30 种语言的语音转文字，带逐词时间戳和说话人区分。菜单栏能录下一通会议并写好纪要。[API](docs/zh-CN/api.md#其它端点)
-- **比你的 Mac 更大的模型。** GLM-5.3-Flash、MiMo-V2.6-Flash 与 DeepSeek-V4.1-Flash 从 SSD 读取专家权重，在 128 GB 的 Mac 上就能运行。两台 Mac 用一根 Thunderbolt 5 线连起来，可以一起跑一个模型；局域网里的 Mac 也能互相使用对方的模型。[CLI](docs/zh-CN/cli.md) · [常见问题](docs/zh-CN/faq.md#我的多台-mac-能通过网络共享模型吗)
+- **比你的 Mac 更大的模型。** GLM-5.3-Flash 与 DeepSeek-V4.1-Flash 从 SSD 读取专家权重，在 128 GB 的 Mac 上就能运行。两台 Mac 用一根 Thunderbolt 5 线连起来，可以一起跑一个模型；局域网里的 Mac 也能互相使用对方的模型。[CLI](docs/zh-CN/cli.md) · [常见问题](docs/zh-CN/faq.md#我的多台-mac-能通过网络共享模型吗)
 - **住在你 Mac 上的助手。** 和你的文档对话，免提语音交流，给 Agent 一个沙盒 shell 和 MCP 工具，或者用自然语言安排定时任务。[应用](docs/zh-CN/app.md)
 - **你的工具已经在用的 API。** OpenAI 的 chat、completions 与 Responses，Anthropic Messages，以及 Ollama，全在同一个端口上，支持流式输出、工具调用、JSON Schema、视觉与推理。[API](docs/zh-CN/api.md)
 
@@ -67,7 +67,7 @@ mlx-serve serve               # 对外提供你下载过的全部模型，按需
 | 36 GB | Qwen 3.8 27B 6-bit |
 | 48–64 GB | Qwen 3.8 27B 8-bit |
 | 96 GB 及以上 | Qwen3.8-Flash-Next（125B，每个 token 约激活 6B） |
-| 128 GB | 另加 GLM-5.3-Flash、MiMo-V2.6-Flash 与 DeepSeek-V4.1-Flash，从 SSD 流式读取 |
+| 128 GB | 另加 GLM-5.3-Flash 与 DeepSeek-V4.1-Flash，从 SSD 流式读取 |
 | 256 GB | 另加 GLM-5.3（744B），从 SSD 流式读取 |
 
 还有成千上万个模型也能跑：任何受支持架构的 MLX 模型，以及任何 GGUF。[天梯榜](https://mlxserve.com/llm-tier-list/)给热门模型排了名，[docs/models.md](docs/zh-CN/models.md) 列出了每一种架构。

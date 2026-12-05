@@ -17,7 +17,7 @@ const sdpaSinks = @import("../../sdk/bases/blocks/decoder_attention.zig").sdpaSi
 const moe_fp4 = @import("../../sdk/blocks/moe/moe_fp4.zig");
 const mxfp8 = @import("../../sdk/blocks/qmm/mxfp8_qmv.zig");
 const log = @import("../../sdk/util/log.zig");
-const rel = @import("../inkling/attention.zig");
+const rel = @import("rel.zig");
 const layers = @import("layers.zig");
 const Config = @import("config.zig").Config;
 

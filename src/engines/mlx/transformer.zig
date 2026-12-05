@@ -1017,9 +1017,7 @@ test {
     _ = @import("methods/gated_full_attn.zig");
     _ = @import("methods/attn_proj.zig");
     _ = @import("../../plugins/laguna/ubench_test.zig");
-    _ = @import("../../plugins/inkling/attention.zig");
     _ = @import("verify/joined_rows.zig");
-    _ = @import("../../plugins/inkling/moe.zig");
     _ = @import("methods/moe.zig");
     _ = @import("../../sdk/blocks/moe/decode.zig");
     _ = @import("../../sdk/blocks/attention/masks.zig");
@@ -1044,8 +1042,6 @@ test {
     _ = @import("../../sdk/blocks/linear/prefill_dq_gemm.zig");
     _ = @import("../../sdk/blocks/moe/verify_kernels.zig");
     _ = @import("load/exl3_bank.zig");
-    _ = @import("../../plugins/hy_v3/load.zig");
     _ = @import("modules/shell.zig");
-    _ = @import("../../plugins/mimo_v2/fixtures.zig");
     _ = @import("../../plugins/flint/fixtures.zig");
 }

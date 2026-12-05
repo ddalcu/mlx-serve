@@ -32,16 +32,16 @@ Declared today:
   argmaxes
   flip): `qwen3_5` MoE and bf16 packs, `prism_hadamard_qwen35`, `qwen3_next`, `qwen4_exp` (MTP on by default; auto
   depth is not byte-reproducible), `qwen3`, `llama`, `gemma3`, `gemma4` (Gemma drafter, PLD), `laguna`, `flint`,
-  `kolibri1`, `deepseek_v4` / `deepseek_v41` (DSpark), `glm5_next`, `mimo_v2`, `lfm2` (DSpark/PLD: greedy equality is
-  asserted on an echo prompt only), `bailing_hybrid`, `hy_v3`, `muse_glimmer` (DFlash is byte-identical at 8 bits and
+  `deepseek_v4` / `deepseek_v41` (DSpark), `glm5_next`, `lfm2` (DSpark/PLD: greedy equality is
+  asserted on an echo prompt only), `bailing_hybrid`, `muse_glimmer` (DFlash is byte-identical at 8 bits and
   diverges at 4, `tests/test_dflash.sh` [5]), `spark2_5`, `k2_horizon`, `gpt_oss`.
 - **Resumed, unverified** (no known divergence, no guard runs a same-prompt resume): `prism_hadamard_qwen35`,
   `qwen4_exp` (QSA/PLE state; `tests/test_prefix_inherit_qsa.sh` compares only the first greedy tokens), `qwen3`,
-  `qwen3_asr`, `llama`, `gemma3`, `laguna`, `flint`, `kolibri1`, `deepseek_v41` (module-owned state resumes one
-  conversation), `glm5_next`, `mimo_v2`, `bailing_hybrid`, `hy_v3`, `inkling`, `muse_glimmer`, `spark2_5`,
+  `qwen3_asr`, `llama`, `gemma3`, `laguna`, `flint`, `deepseek_v41` (module-owned state resumes one
+  conversation), `glm5_next`, `bailing_hybrid`, `muse_glimmer`, `spark2_5`,
   `k2_horizon`, `gpt_oss`. `deepseek_v4` has no prefix cache.
 - **Concurrent**: archs that batch decode (B > 1) are not row-exact across batch widths; serial archs (`qwen3_next`,
-  `laguna`, `kolibri1`, `bailing_hybrid`, `hy_v3`, `inkling`, `gpt_oss`, `nemotron_h`, `lfm2`) and the single-flight
+  `laguna`, `bailing_hybrid`, `gpt_oss`, `nemotron_h`, `lfm2`) and the single-flight
   `deepseek_v4`/`deepseek_v41` are equal to solo by construction but no guard checks it. `--no-batched-decode` decodes one request at a time per model, deterministic on the MLX path (embedded engines keep their own session books); guard: the arm in `tests/test_batched_equivalence.sh`.
 - **Embedded engines** (`ds4`, `llama`, `ane`): every contract unverified. The adapters ignore `Request.no_drafts` and
   `CacheHint.cold`, and ds4 reports `Stats.drafted = 0`, so a drafted check could not see a draft.
@@ -65,7 +65,7 @@ Declared today:
 - **Ollama sink**: SSE keepalive comments are dropped, and a LAN-tunnelled reply is not marked `length_framed`, so
   its close waits for the peer.
 - **K2-Horizon** with a JSON schema keeps thinking off.
-- **A sliding ring drops rows past window + 2048** (`mimo_v2`, `laguna`, `flint`, `kolibri1`, `gpt_oss`, `gemma4`): a
+- **A sliding ring drops rows past window + 2048** (`laguna`, `flint`, `gpt_oss`, `gemma4`): a
   prefix-cache hit restores only where the entry still holds the window behind the match (`ringFloor`); on the SSD
   tier the ring layers persist from the first whole chunk the ring still holds, so a disk restore serves only matches
   past that chunk plus the window, and a session whose ring dropped rows writes its chunks instead of linking a donor's.
@@ -114,7 +114,6 @@ classes the composed chain treats differently):
 
 ## Not served yet
 
-- The MiMo FP8 release (refused by name; `src/sdk/quant/fp8_block128.zig` exists but is not a registered format).
 - Quant blocks we ignore are not refused by name (bitsandbytes, compressed-tensors FP8, a modelopt_fp4 drafter).
 - ds4 reasoning budget on the plain path (refused by name).
 - EmbeddingGemma 2 audio; Muse's MoVA; the EigenLabs Nemotron-3.5-Bolt IQ2 pack (`iq2_xxs` is refused).

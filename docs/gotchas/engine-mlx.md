@@ -1205,7 +1205,7 @@ rope tables (queries are rotated, cached keys carry positions), so M-RoPE slots 
 Defect: MiMo segfaulted on a garbage `vision_embeddings` handle. Cause: the MTP stash held `MAX_DEPTH + 1` ids, prompt
 lookup committed up to 14, and ReleaseFast wrote past it into `ForwardCtx`. Fix: `MAX_ROUND_DRAFTS` = the max over
 every round producer. Tell: a segfault on a field nothing writes at a small-integer address: rebuild ReleaseSafe and
-replay. Guard: `tests/test_mimo_v2.sh` [9].
+replay. Guard: `MAX_ROUND_DRAFTS` sized from every round producer.
 
 ### A full-buffer sliding layer caches every token it never reads
 Defect: 87% of MiMo's 222 KB/token KV was sliding rows attention never reads; at the app's 1M context the bill left no
