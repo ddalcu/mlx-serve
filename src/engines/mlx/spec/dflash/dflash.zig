@@ -1997,6 +1997,7 @@ pub fn topKRows(logits: mlx.mlx_array, k: usize, s: mlx.mlx_stream) !?[2]mlx.mlx
     const sh = mlx.getShape(logits);
     const dt = mlx.mlx_array_dtype(logits);
     if (sh.len != 3 or sh[0] != 1 or sh[2] < 256 * @as(c_int, @intCast(k)) or (dt != .bfloat16 and dt != .float16 and dt != .float32)) return null;
+    if (try mtp_mod.draftTopKWithValues(s, logits, sh[1], sh[2], @intCast(k))) |top| return top;
     const key = TopKKey{ .m = sh[1], .v = sh[2], .k = @intCast(k), .dt = dt };
     if (topk_kernel == null) {
         const ins = [_][*:0]const u8{"logits"};
