@@ -538,6 +538,7 @@ Valid during `load` only: the model keeps none of its pointers.
 | `served_ask` | `ContextAsk` | `.auto` |  |
 | `grant` | `?*ContextGrant` | `null` | Where the load reports what it serves (`reportGrant`); null = the host reads none. |
 | `stream_kind` | `StreamKind` | `.gpu` | The kind of `stream` (`StreamKind`): the host states it from the stream it hands this load, so a load never guesses its device from the process. Read through `streamKind`. |
+| `dist` | `?*const DistOps` | `null` | Tensor-parallel collectives for a `ModelTable.dist` plugin loaded on a `--dist tensor` group; null otherwise. Read through `distOps()` so older hosts that predate this field read null. |
 
 ### `StreamKind` (enum(u8))
 
@@ -615,7 +616,7 @@ One forward. `tokens` holds `rows` tokens per slot, slot after slot; `slots`, `p
 | `offload` | `?*const Offload` | `null` | An engine unit computing a prompt chunk's projections beside the GPU (`Caps.ane_prefill`); null = none. |
 | `tree` | `Tree` | `.{}` | A verify whose rows form a draft tree (`Caps.spec_tree`); null `table` = a chain. |
 | `pipeline_every` | `u32` | `0` | A verify hands the residual built so far to the GPU every this many layers (0 = never), so the GPU runs while the rest of the graph is built. |
-| `mask_add` | `Array` | `.{}` | An additive attention mask `[1, 1, rows, rows]` over a prompt forwarded whole from position 0 (causal itself, finite: a left-padded prompt's pads masked), summed into every layer's scores (`Caps.prefill_mask`); empty = none. |
+| `mask_add` | `Array` | `.{}` | An additive attention mask `[1, 1, rows, rows]` over a prompt forwarded whole from position 0 (finite: a left-padded prompt's pads masked, or d1's set attention, not causal), summed into every layer's scores, or the full-attention layers' only (`mask_add_global_only`) (`Caps.prefill_mask`); empty = none. |
 | `accept_cap` | `u32` | `0` | A native drafter's round (`NativeDrafter.step`): the most drafts it may keep, the tokens still allowed less one. |
 | `suppress_mask` | `Array` | `.{}` | The sampler's suppress mask `[vocab]` (true = never drawn), which a round's greedy accept applies; empty = none. |
 | `embeds` | `Array` | `.{}` | Input rows `[slots, rows, hidden]` in place of the ids' embedding (a spoken frame's `SpeechHooks.frame_rows`); empty = embed the ids. |
@@ -636,6 +637,7 @@ One forward. `tokens` holds `rows` tokens per slot, slot after slot; `slots`, `p
 | `min_p` | `f32` | `0.0` |  |
 | `adapter_id` | `u64` | `0` | The request's LoRA adapter (`--lora-module` alias, hashed at launch): a plugin that loaded the launch's adapters (`sdk/weights/lora.zig` `launchFor`) installs that adapter's refs for this forward and none of the others'. 0 = the base model as loaded (`--lora` folded at load, or no adapter). Read it only when `size` reaches it. |
 | `settles_round` | `bool` | `false` | A native drafter's round (`NativeDrafter.step`, `verify`, `step_group`, `verify_group`): the host settles the slot's caches after the round (`NativeDrafter`'s rows rule), so a verify may leave its rejected rows behind. Read it only when `size` reaches it: a host whose `Forward` ends before it does not settle, and a model that appends every verified row must not draft there. |
+| `mask_add_global_only` | `bool` | `false` | `mask_add` reaches the full-attention layers only; a sliding layer keeps its own causal band (d1's set attention). Read it through `maskAddGlobalOnly`: an older host's `Forward` ends before it. |
 
 ### `Ablation` (extern struct)
 
@@ -1046,13 +1048,27 @@ Speech output (`Parsed.speech`); every hook runs on the inference thread.
 | `size` | `u32` | `@sizeOf(EmbedHooks)` |  |
 | `project` | `?*const fn (m: *anyopaque, pooled: Array, out: *Array) callconv(.c) Verdict` | `null` | The projection head over pooled rows; pooling itself is `EmbedFacts.pooling`. |
 
+### `DistOps` (extern struct)
+
+Collective operations handed to a `ModelTable.dist` plugin loaded on a `--dist tensor` group (`LoadCtx.dist`). The pointers inside remain valid until `ModelTable.unload` returns; plugins may copy this struct by value.
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `size` | `u32` | `@sizeOf(DistOps)` |  |
+| `ctx` | `?*anyopaque` | `null` |  |
+| `rank` | `u32` | `0` |  |
+| `world_size` | `u32` | `1` |  |
+| `all_sum` | `*const fn (ctx: ?*anyopaque, x: Array, out: *Array) callconv(.c) Verdict` |  | Elementwise sum of `x` across every rank in the group; returns a new owned `Array` reference in `out`. |
+| `all_gather` | `*const fn (ctx: ?*anyopaque, x: Array, out: *Array) callconv(.c) Verdict` |  | Concatenates every rank's `x` on axis 0 in rank order; returns a new owned `Array` reference in `out`. |
+
 ### `DistHooks` (extern struct)
 
 | Field | Type | Default | |
 |---|---|---|---|
 | `size` | `u32` | `@sizeOf(DistHooks)` |  |
 | `plan` | `*const fn (p: *const Parsed, hosts: u32, out: [*]LayerSpan, cap: u32) callconv(.c) u32` |  | Optional plugin-side split advisory into `out`; the host currently partitions by free memory (`chooseSplits`). |
-| `serve` | `*const fn (m: *anyopaque, f: *const Forward, out: *ForwardOut) callconv(.c) Verdict` |  | This machine's part of a forward. |
+| `serve` | `*const fn (m: *anyopaque, f: *const Forward, out: *ForwardOut) callconv(.c) Verdict` |  | This machine's part of a pipeline forward. |
+| `supports_tensor` | `?*const fn (p: *const Parsed, hosts: u32) callconv(.c) bool` | `null` | Whether this parsed model can be tensor-sharded across `hosts` ranks (every sharded dim divides evenly). Null = pipeline-only plugin. Read through `supportsTensor`. |
 
 ### `LayerWeight` (enum(u8))
 
@@ -1312,6 +1328,7 @@ Where a format reads a pack's tensors: the resident source (`sdk/weights/residen
 | `get` | `*const fn (ctx: ?*anyopaque, name: Str) callconv(.c) Array` |  | The tensor `name` (the full key, `<base>.weight`) as the source holds it, borrowed for the source's life; an empty array when the pack has none. |
 | `resident` | `bool` | `false` | `ctx` is an SDK `Resident` whose map an in-tree model may take (`Resident.take`). A flag, not `get`'s address: every compile unit holds its own copy of the function. |
 | `release` | `?*const fn (ctx: ?*anyopaque, a: Array) callconv(.c) bool` | `null` | Lets go of the source's own handle `a` (a tensor `get` handed out) before the source's life ends: `get` and the engine's reads after the load no longer see it, and the caller holds no borrowed handle of it. True when the source held it. Null = every tensor kept for the source's life. Appended: called only where `size` reaches it. |
+| `replace` | `?*const fn (ctx: ?*anyopaque, a: Array, with: Array) callconv(.c) bool` | `null` | Swaps the source's own handle `a` (a tensor `get` handed out) for `with`, which it takes: a load that joined `a` into a bigger buffer hands the source a view of that buffer with `a`'s shape and dtype, so `a`'s buffer is freed now while `get` and the engine's reads after the load still see the tensor. True when the source held `a` (it then owns `with`); false leaves `with` the caller's. Null = no swap. Appended: called only where `size` reaches it. |
 
 ### `Weight` (extern struct)
 
@@ -1724,7 +1741,7 @@ What this opened model does beyond the required core (sampling, seed, EOS, cance
 | `video` | `bool` | `false` |  |
 | `audio` | `bool` | `false` |  |
 | `embed` | `bool` | `false` |  |
-| `decide` | `bool` | `false` | typed decisions (laya, kev) |
+| `decide` | `bool` | `false` | typed decisions (d1, clef) |
 | `owns_tokenizer` | `bool` | `false` | a GGUF engine that carries its own vocabulary |
 | `owns_template` | `bool` | `false` | ... and renders its own chat prompt |
 | `batches` | `bool` | `false` | reported in /props and /v1/models |

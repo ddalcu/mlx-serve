@@ -1225,55 +1225,6 @@ test "appendedSpecialId: the special a TemplateProcessing appends after a single
     try testing.expectEqual(@as(?u32, null), appendedSpecialId(bl.value, &specials));
 }
 
-test "byte_fallback: real Laya tokenizer matches HF `tokenizers` on out-of-vocab scripts (LAYA_TEST_MODEL)" {
-    // tests/fixtures/laya/tokenizer_cases.json is dumped by
-    // tests/dump_laya_fixtures.py from the Python `tokenizers` library.
-    const model = env.get(.LAYA_TEST_MODEL) orelse return error.SkipZigTest;
-    const fx = env.get(.LAYA_FIXTURES) orelse return error.SkipZigTest;
-    const allocator = testing.allocator;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const tok_dir = try std.fmt.allocPrint(allocator, "{s}/tokenizer", .{std.mem.span(model)});
-    defer allocator.free(tok_dir);
-    var tok = try loadTokenizer(io, allocator, tok_dir);
-    defer tok.deinit();
-    try testing.expect(tok.byte_fallback);
-    try testing.expect(tok.byte_fallback_decode);
-
-    const path = try std.fmt.allocPrint(allocator, "{s}/tokenizer_cases.json", .{std.mem.span(fx)});
-    defer allocator.free(path);
-    const f = try std.Io.Dir.openFileAbsolute(io, path, .{});
-    defer f.close(io);
-    var rb: [4096]u8 = undefined;
-    var rs = f.reader(io, &rb);
-    const text = try rs.interface.allocRemaining(allocator, .limited(1 << 20));
-    defer allocator.free(text);
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, text, .{});
-    defer parsed.deinit();
-
-    var byte_cases: usize = 0;
-    for (parsed.value.array.items) |c| {
-        const name = c.object.get("name").?.string;
-        const input = c.object.get("text").?.string;
-        const want = c.object.get("ids").?.array.items;
-        const ids = try tok.encode(allocator, input);
-        defer allocator.free(ids);
-        var same = ids.len == want.len;
-        if (same) for (ids, want) |g, w| {
-            if (g != @as(u32, @intCast(w.integer))) same = false;
-        };
-        if (!same) {
-            std.debug.print("\n[byte-fallback] {s}: got {any}\n                want {any}\n", .{ name, ids, want });
-            return error.TokenizationMismatch;
-        }
-        if (c.object.get("byte_tokens").?.integer > 0) byte_cases += 1;
-        const decoded = try tok.decode(allocator, ids, false);
-        defer allocator.free(decoded);
-        try testing.expectEqualStrings(c.object.get("decoded").?.string, decoded);
-    }
-    try testing.expect(byte_cases >= 3);
-    std.debug.print("\n[byte-fallback] {d} cases match HF tokenizers ({d} exercise byte tokens)\n", .{ parsed.value.array.items.len, byte_cases });
-}
-
 test "parseMergePair handles both array and space-joined-string formats" {
     const alloc = testing.allocator;
     // Array format (Qwen3 / Gemma 4): ["left","right"].
@@ -1627,4 +1578,28 @@ test "gpt2PreTokenize: \\p{L} and \\p{M} cover every script, not just the common
     try expectPreTokens(a, "\u{e2a}\u{e27}\u{e31}\u{e2a}\u{e14}\u{e35}", &.{"\u{e2a}\u{e27}\u{e31}\u{e2a}\u{e14}\u{e35}"});
     try expectPreTokens(a, "\u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947}\u{964}", &.{ "\u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947}", "\u{964}" });
     try expectPreTokens(a, "\u{645}\u{631}\u{62d}\u{628}\u{627}\u{61f}", &.{ "\u{645}\u{631}\u{62d}\u{628}\u{627}", "\u{61f}" });
+}
+
+test "parseTokenizerContent packs strings into string_slab and frees the JSON DOM" {
+    // Bar: every vocab/merge/added-token slice lives inside `string_slab` and stays valid after input JSON is freed.
+    const a = testing.allocator;
+    const raw =
+        \\{"model":{"type":"BPE","vocab":{"a":0,"b":1,"ab":2},"merges":[["a","b"]]},
+        \\"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
+        \\"added_tokens":[{"id":3,"content":"<|end|>","special":true}]}
+    ;
+    const owned = try a.dupe(u8, raw);
+    var tok = try parseTokenizerContent(std.Io.Threaded.global_single_threaded.io(), a, owned);
+    a.free(owned);
+    defer tok.deinit();
+
+    const slab = tok.string_slab orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, "a".len + "b".len + "ab".len + "a".len + "b".len + "<|end|>".len), slab.len);
+
+    const ids = try tok.encode(a, "ab<|end|>");
+    defer a.free(ids);
+    try testing.expectEqualSlices(u32, &[_]u32{ 2, 3 }, ids);
+    const decoded = try tok.decode(a, ids, false);
+    defer a.free(decoded);
+    try testing.expectEqualStrings("ab<|end|>", decoded);
 }

@@ -61,12 +61,24 @@ pub const SpecDisableReason = enum {
     company,
 };
 
+/// QSA trunks attend over a fixed `indexer_budget`, so past 128K forwarded
+/// tokens the head's full-history scan dominates a round: window it by default.
+pub const QSA_MTP_HISTORY_WINDOW_DEFAULT: usize = 8192;
+pub const QSA_MTP_HISTORY_WINDOW_MIN_PREFIX: usize = 131072;
+
 /// Effective MTP history window for a prefill forwarding `prefix_len`
 /// positions: 0 (capture everything) unless windowing is on AND the tail is
 /// past the threshold — short/medium prompts keep byte-identical behavior.
 pub fn effectiveMtpHistoryWindow(prefix_len: usize, window: usize) usize {
     if (window == 0 or prefix_len <= mtp_mod.HISTORY_WINDOW_THRESHOLD) return 0;
     return window;
+}
+
+/// `override_window` null = the arch default (QSA past 128K, else full); an explicit 0 = full.
+pub fn effectiveMtpHistoryWindowFor(prefix_len: usize, override_window: ?usize, is_qsa: bool) usize {
+    if (override_window) |w| return effectiveMtpHistoryWindow(prefix_len, w);
+    if (is_qsa and prefix_len >= QSA_MTP_HISTORY_WINDOW_MIN_PREFIX) return QSA_MTP_HISTORY_WINDOW_DEFAULT;
+    return 0;
 }
 
 /// Does prefill chunk [pos, end) contribute MTP history? Zero window = all
@@ -901,6 +913,13 @@ test "MTP history window: threshold gate and chunk membership" {
     try testing.expectEqual(@as(usize, 8192), effectiveMtpHistoryWindow(65536, 8192));
     // 0 = full history at any length (the --mtp-history-window 0 escape).
     try testing.expectEqual(@as(usize, 0), effectiveMtpHistoryWindow(65536, 0));
+    // QSA default: unset override windows at >= 128K; dense stays full; explicit 0 forces full.
+    try testing.expectEqual(@as(usize, 0), effectiveMtpHistoryWindowFor(131071, null, true));
+    try testing.expectEqual(QSA_MTP_HISTORY_WINDOW_DEFAULT, effectiveMtpHistoryWindowFor(131072, null, true));
+    try testing.expectEqual(QSA_MTP_HISTORY_WINDOW_DEFAULT, effectiveMtpHistoryWindowFor(524288, null, true));
+    try testing.expectEqual(@as(usize, 0), effectiveMtpHistoryWindowFor(524288, null, false));
+    try testing.expectEqual(@as(usize, 0), effectiveMtpHistoryWindowFor(524288, 0, true));
+    try testing.expectEqual(@as(usize, 16384), effectiveMtpHistoryWindowFor(524288, 16384, true));
 
     // Chunk membership at prefix 32768, window 8192: the window starts at
     // 24576. Chunks entirely before it skip capture; the boundary chunk
@@ -946,13 +965,6 @@ test "boundedPrefillChunk: fused-causal (default) non-sliding hd-256 — MoE cap
     try testing.expectEqual(@as(usize, 8192), boundedPrefillChunk(8192, 256, 16, 8192, true, false, false));
     // Fused head dims never cap regardless of arch.
     try testing.expectEqual(@as(usize, 8192), boundedPrefillChunk(8192, 128, 24, 1_000_000, false, false, false));
-}
-
-test "boundedPrefillChunk: MiMo builds no prefill score tensor, so its chunk never shrinks with the prompt" {
-    const cfg: model_mod.ModelConfig = .{ .model_type = "mimo_v2", .head_dim = 192, .num_attention_heads = 64, .has_sliding_window = true };
-    try testing.expectEqual(@as(u32, 0), cfg.prefillScoreHeadDim());
-    for ([_]usize{ 8192, 32768, 262_144 }) |ctx| try testing.expectEqual(@as(usize, 8192), boundedPrefillChunk(8192, cfg.prefillScoreHeadDim(), 64, ctx, true, true, false));
-    try testing.expect(transformer_mod.prefillHeadDimFused(cfg.prefillScoreHeadDim()));
 }
 
 test "boundedPrefillChunk: DeepSeek-V4.1 attends a window plus its index picks, so its chunk never shrinks with the prompt" {
@@ -1137,7 +1149,7 @@ test "reservedPrefillTokens: every arch reserves its prompt; only qwen4_exp pre-
     );
     try t.expect(reservedPrefillTokens(&qwen4, seq, max_tokens, chunk) > seq);
 
-    for ([_][]const u8{ "qwen3_5", "qwen3_5_moe", "lfm2", "nemotron_h", "bailing_hybrid", "llama", "mimo_v2" }) |mt| {
+    for ([_][]const u8{ "qwen3_5", "qwen3_5_moe", "lfm2", "nemotron_h", "bailing_hybrid", "llama" }) |mt| {
         var cfg = model_mod.ModelConfig{ .model_type = mt, .max_position_embeddings = 262_144 };
         try t.expectEqual(seq + chunk, reservedPrefillTokens(&cfg, seq, max_tokens, chunk));
         // One chunk never grows mid-prefill: nothing to reserve.

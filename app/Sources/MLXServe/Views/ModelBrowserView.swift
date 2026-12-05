@@ -2219,7 +2219,11 @@ private struct LocalModelRow: View {
                     .buttonStyle(.plain)
                     .font(.app(.callout))
                     .disabled(downloads.downloads[check.repo]?.status == .downloading)
-                    .help("Update from \(check.repo): \(update.files) file\(update.files == 1 ? "" : "s"), \(ByteCountFormatter.string(fromByteCount: update.bytes, countStyle: .file))")
+                    .help(L10n.format(update.files == 1
+                                      ? "Update from %@: %lld file, %@"
+                                      : "Update from %@: %lld files, %@",
+                                      check.repo, Int64(update.files),
+                                      ByteCountFormatter.string(fromByteCount: update.bytes, countStyle: .file)))
                 }
                 if model.isChatPickable {
                     Button { settings = settingsRequest } label: {

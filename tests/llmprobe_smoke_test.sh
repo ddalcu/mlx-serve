@@ -115,7 +115,7 @@ while IFS=$'\x1f' read -r family model_id model_dir cell_id cell_label expect_sp
     [[ "${SMOKE_PREFIX_CACHE:-0}" == "0" ]] && cache_flag=(--prefix-cache-entries 0)
 
     # shellcheck disable=SC2086  # cell_flags is a deliberate word-split
-    if ! boot "$server_log" --model "$model_dir" "${ctx_flag[@]}" "${cache_flag[@]}" $cell_flags; then
+    if ! boot "$server_log" --model "$model_dir" ${ctx_flag[@]+"${ctx_flag[@]}"} ${cache_flag[@]+"${cache_flag[@]}"} $cell_flags; then
         echo -e "${RED}  server failed to boot${NC}"; tail -n 12 "$server_log"
         node -e '
           const [f,m,c,l,log] = process.argv.slice(1);

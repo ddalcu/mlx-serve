@@ -10,6 +10,7 @@
 #
 # The deterministic proof of the repair is the format corpus (`zig build test -Dtest-filter="format corpus"`).
 
+T=$(mktemp -d)  # per run: another user's leftovers in /tmp are not ours to overwrite
 set -u
 source "$(dirname "$0")/lib/server.sh"
 cd "$(dirname "$0")/.."
@@ -156,7 +157,7 @@ run_model() {
     echo -e "${BLUE}=== [$logical] $display ===${NC}"
     if [ ! -d "$path" ]; then echo -e "${YELLOW}SKIP${NC}: not on any model root"; return 0; fi
 
-    local log="/tmp/test_tool_matrix_$logical.log"
+    local log="$T/test_tool_matrix_$logical.log"
     srv_preclean "$PORT"
     "$BINARY" --model "$path" --serve --port "$PORT" --ctx-size 8192 --log-level debug > "$log" 2>&1 &
     local sp=$!

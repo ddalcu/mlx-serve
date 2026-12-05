@@ -182,6 +182,13 @@ Defect: per-event clients rendered the ending twice (two "Stopped" banners in th
 chunk re-sent `finish_reason` + `finish_details`; completions put usage on the finish chunk. Fix: `sendSSEUsageChunk`:
 `"choices":[]`, `usage` + `timings` only. Guard: `tests/test_loop_stop_signal.sh` [2], [4].
 
+### `plugin check` into a log file kept only its last line
+Defect: `mlx-serve plugin check ... > log 2>&1` lost "passes the conformance suite" and the head of the stderr lines.
+Cause: `std.Io.File.stdout().writer` is POSITIONAL from byte 0; `out` opened one per line, so each line was a `pwrite`
+at offset 0 over the last. A pipe or a terminal is unseekable, so the writer fell back to streaming and hid it. Fix:
+every stdout writer is `writerStreaming` (writes at the descriptor's offset, after what stderr or the shell wrote).
+Guard: lint pins `!stdout().writer(` / `!stderr().writer(`; `tests/test_plugin_kit.sh` [2] checks into a file.
+
 ## Logprobs
 
 ### Logprobs were misleading, not missing
@@ -345,6 +352,14 @@ exists. Guard: `modelDiskBytes bills only the shards the index names`, `loadWeig
 shard on disk`.
 
 ## Memory bills and admission
+
+### A test that aimed its ceiling at a live memory reading flaked
+Defect: the peer tail-admission test admitted a tail it set no room for, once in many runs. Cause: it read MLX's active
+memory, set the ceiling one byte short of the tail, and admission read active memory again: any free in flight between
+the two reads gave the tail its room. About ten admission, ceiling and bill sites read MLX's memory themselves, so no
+test could plant it. Fix: they read `system.memoryNow()`, which `MemoryOverrides.mlx` plants (`load_available` plants
+the load figure); tests plant the box they describe. Guard: lint pins `!_memory(&` on the admission paths; the
+planted-reading test in `admission/admit.zig`.
 
 ### A gate that runs before the estimator that knows better is the estimator (#126)
 Defect: MiniMax-H3 was permanently unloadable on 48 GB Macs: an idle server answered 503 "retry after current requests

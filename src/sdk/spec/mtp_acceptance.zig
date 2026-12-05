@@ -71,7 +71,8 @@ pub fn typicalThreshold(p: []const f64, delta: f64, eps: f64) f64 {
 }
 
 pub fn typicalAccept(p_draft: f32, threshold: f32) bool {
-    return p_draft > threshold;
+    if (!std.math.isFinite(p_draft) or !std.math.isFinite(threshold)) return false;
+    return if (threshold >= 1.0) p_draft >= 1.0 else p_draft > threshold;
 }
 
 pub fn tokenV3Deferred(p_draft: f64, peak_p: f64, alpha: f64) bool {
@@ -95,6 +96,8 @@ pub fn tokenV3Target(p: []const f64, q: []const f64, alpha: f64, pi: []f64) !voi
 }
 
 pub fn specAcceptProb(p_draft: f32, q_draft: f32) f32 {
+    if (!std.math.isFinite(p_draft) or p_draft <= 0) return 0;
+    if (!std.math.isFinite(q_draft)) return 0;
     return @min(1.0, p_draft / @max(q_draft, 1e-12));
 }
 
@@ -202,4 +205,24 @@ test "TokenV3 deferred path uses pi over q and stops at first rejection" {
     var rng = std.Random.DefaultPrng.init(1);
     const accepted = tokenV3Prefix(&.{ 0.66, 0.007, 0.8 }, &.{ 0.1, 0.7, 0.1 }, &.{ false, true, false }, &rng);
     try testing.expectEqual(@as(u32, 1), accepted);
+}
+
+test "specAcceptProb and typicalAccept guard non-finite inputs and eps=1.0 boundary" {
+    const nan32 = std.math.nan(f32);
+    const inf32 = std.math.inf(f32);
+    try testing.expectEqual(@as(f32, 0), specAcceptProb(nan32, 0.5));
+    try testing.expectEqual(@as(f32, 0), specAcceptProb(0.5, nan32));
+    try testing.expectEqual(@as(f32, 0), specAcceptProb(0.0, 0.5));
+    try testing.expectEqual(@as(f32, 0), specAcceptProb(-0.1, 0.5));
+    try testing.expectEqual(@as(f32, 0), specAcceptProb(inf32, 0.5));
+    try testing.expectEqual(@as(f32, 0), specAcceptProb(0.5, inf32));
+
+    try testing.expect(!typicalAccept(nan32, 0.5));
+    try testing.expect(!typicalAccept(0.5, nan32));
+    try testing.expect(!typicalAccept(inf32, 0.5));
+    try testing.expect(!typicalAccept(0.5, inf32));
+    try testing.expect(typicalAccept(1.0, 1.0));
+    try testing.expect(!typicalAccept(0.9999, 1.0));
+    try testing.expect(!typicalAccept(0.5, 0.5));
+    try testing.expect(typicalAccept(0.5001, 0.5));
 }

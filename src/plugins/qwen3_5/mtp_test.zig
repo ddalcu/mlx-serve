@@ -445,3 +445,84 @@ test "qwen3_5 MTP head: an image turn's steps rope as the legacy arm ropes them,
     try served_test.checkRows(&p, &outs, xs.len);
     try p.oracle.done();
 }
+
+fn expectCloseArrays(a_arr: Array, b_arr: Array, tol: f32) !void {
+    const s = fixture.stream();
+    var af = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(af);
+    try mlx.check(mlx.mlx_astype(&af, a_arr, .float32, s));
+    var bf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bf);
+    try mlx.check(mlx.mlx_astype(&bf, b_arr, .float32, s));
+    var diff = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(diff);
+    try mlx.check(mlx.mlx_subtract(&diff, af, bf, s));
+    var abs_d = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(abs_d);
+    try mlx.check(mlx.mlx_abs(&abs_d, diff, s));
+    var mx = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(mx);
+    try mlx.check(mlx.mlx_max(&mx, abs_d, false, s));
+    try mlx.check(mlx.mlx_array_eval(mx));
+    var val: f32 = 0;
+    try mlx.check(mlx.mlx_array_item_float32(&val, mx));
+    try testing.expect(val <= tol);
+}
+
+test "qwen3_5 MTP head: forwardLanes with dynamic NTK matches N solo steps at distinct positions past max_position_embeddings" {
+    const a = testing.allocator;
+    const s = fixture.stream();
+    var pk = fixture.Pack.init(0x47a8);
+    defer pk.deinit();
+    try pack.writePack(&pk, false, true, 8);
+    const dyn_json = "{\"model_type\":\"qwen3_5\",\"text_config\":{\"model_type\":\"qwen3_5\",\"hidden_size\":256,\"intermediate_size\":512,\"num_hidden_layers\":4,\"num_attention_heads\":4,\"num_key_value_heads\":2,\"head_dim\":256,\"vocab_size\":256,\"rms_norm_eps\":1e-6,\"full_attention_interval\":2,\"linear_num_key_heads\":2,\"linear_num_value_heads\":8,\"linear_key_head_dim\":128,\"linear_value_head_dim\":128,\"linear_conv_kernel_dim\":4,\"max_position_embeddings\":4,\"rope_parameters\":{\"rope_theta\":100000.0,\"partial_rotary_factor\":0.25,\"rope_type\":\"dynamic\",\"factor\":4.0},\"tie_word_embeddings\":false},\"tie_word_embeddings\":false,\"quantization\":{\"group_size\":64,\"bits\":4}}";
+    var p: served_test.Pair = undefined;
+    try p.openWith(&qwen3_5.table, &pk, dyn_json, &noCapture, .{});
+    defer p.close();
+    try writeHead(p.dir, .{});
+    var hb = try Heads.open(&p);
+    defer hb.deinit();
+    const h = hb.refs()[0];
+    const x = p.shells()[0];
+
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+    const width = p.cfg.hidden_size;
+    const dt = p.cfg.actDtype();
+
+    // Lane 0 stays at pos=2 (< max_position_embeddings=4, unscaled rope_theta),
+    // while lane 1 advances to pos=12 (> max_position_embeddings=4, dynamically scaled base).
+    const ids0 = [_]u32{ 3, 7 };
+    const ids1 = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    const hist0 = try hiddenRows(&g, ids0.len, width, dt, 101);
+    const hist1 = try hiddenRows(&g, ids1.len, width, dt, 102);
+    const hid0 = try hiddenRows(&g, 1, width, dt, 103);
+    const hid1 = try hiddenRows(&g, 1, width, dt, 104);
+    const step0_id = try idArr(&g, &.{15});
+    const step1_id = try idArr(&g, &.{29});
+
+    var lane_caches = [2]MtpCacheRef{ try h.makeCache(a), try h.makeCache(a) };
+    defer for (&lane_caches) |*c| c.deinit();
+    var solo_caches = [2]MtpCacheRef{ try h.makeCache(a), try h.makeCache(a) };
+    defer for (&solo_caches) |*c| c.deinit();
+
+    try h.appendHistory(x, &lane_caches[0], &ids0, hist0, 0, null, a);
+    try h.appendHistory(x, &lane_caches[1], &ids1, hist1, 0, null, a);
+    try h.appendHistory(x, &solo_caches[0], &ids0, hist0, 0, null, a);
+    try h.appendHistory(x, &solo_caches[1], &ids1, hist1, 0, null, a);
+
+    const laned = try g.adopt(try h.forwardLanes(x, &.{
+        .{ .cache = &lane_caches[0], .id = step0_id, .hidden = hid0, .rope_offset = @intCast(ids0.len) },
+        .{ .cache = &lane_caches[1], .id = step1_id, .hidden = hid1, .rope_offset = @intCast(ids1.len) },
+    }));
+    const solo0 = try h.forward(x, &solo_caches[0], step0_id, hid0, @intCast(ids0.len), .mixed, null, null);
+    defer _ = mlx.mlx_array_free(solo0.hidden_next);
+    const solo1 = try h.forward(x, &solo_caches[1], step1_id, hid1, @intCast(ids1.len), .mixed, null, null);
+    defer _ = mlx.mlx_array_free(solo1.hidden_next);
+
+    const hs: c_int = @intCast(width);
+    const row0 = try g.slice(laned, &.{ 0, 0, 0 }, &.{ 1, 1, hs });
+    const row1 = try g.slice(laned, &.{ 0, 1, 0 }, &.{ 1, 2, hs });
+    try expectCloseArrays(row0, solo0.hidden_next, 1e-3);
+    try expectCloseArrays(row1, solo1.hidden_next, 1e-3);
+}

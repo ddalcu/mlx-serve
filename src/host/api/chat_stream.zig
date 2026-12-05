@@ -14,6 +14,8 @@ const responses_mod = @import("responses/model.zig");
 const MediaSpan = @import("../../sdk/kv/media_span.zig").MediaSpan;
 const mlx_engine = @import("../engines/mlx.zig");
 const Stream = @import("../engines/stream.zig").Stream;
+const abi = @import("../../abi/engine.zig");
+const crt = @import("../../sdk/util/crt.zig");
 const model_registry_mod = @import("../registry/registry.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
 const LoadedModel = model_registry_mod.LoadedModel;
@@ -74,6 +76,10 @@ const beatStreamKeepalive = @import("../http/sse.zig").beatStreamKeepalive;
 /// Caller must `deinit`.
 pub const StreamMode = enum { regular, pld, drafter, mtp };
 
+/// How long a cancelled stream's numbers wait for the engine to stop: a decode round, or a prompt chunk, then the
+/// request's log line goes out with what it has.
+const CANCEL_STATS_WAIT_MS: i64 = 2000;
+
 /// The streamed tokens of one request, read from its `Stream` one at a time. Post-generation stats are copied in by
 /// `finalize()`.
 pub const StreamingTokenStream = struct {
@@ -102,6 +108,9 @@ pub const StreamingTokenStream = struct {
     /// Copies the request's numbers out of the stream; idempotent.
     pub fn finalize(self: *StreamingTokenStream) void {
         const s = self.stream;
+        // A client that left cancels the stream, which reads as done before the engine stops: its numbers come with
+        // the engine's `finished`, and read before it the request logged 0.0 tok/s after thousands of tokens.
+        if (s.cancelled.load(.acquire)) _ = s.awaitFinished(CANCEL_STATS_WAIT_MS);
         self.prompt_tokens = s.prompt_tokens;
         self.cached_tokens = s.cached_tokens;
         self.completion_tokens = s.completion_tokens;
@@ -1153,4 +1162,27 @@ test "a chat stream's usage chunk reports its reasoning tokens" {
     try testing.expectEqual(@as(usize, 2), events.len);
     const usage = events[1].object.get("usage").?.object;
     try testing.expectEqual(@as(?i64, 40), if (usage.get("completion_tokens_details")) |d| d.object.get("reasoning_tokens").?.integer else null);
+}
+
+test "StreamingTokenStream.finalize: a cancelled stream reports the timings the engine's finished brings" {
+    const s = try Stream.create(testing.allocator, testing.io);
+    defer s.release();
+    s.engineHolds();
+    var ts = StreamingTokenStream.initFromStream(s, .regular, &.{});
+    s.pushToken(7);
+    try testing.expectEqual(StreamingTokenStream.NextOrIdle{ .token = 7 }, try ts.nextOrIdle(testing.allocator, 1000));
+    s.cancel();
+    const t = try std.Thread.spawn(.{}, struct {
+        fn run(st: *Stream) void {
+            crt.sleepMs(20);
+            const stats: abi.Stats = .{ .prefill_ns = 5_000_000, .decode_ns = 40_000_000 };
+            const sk = st.sink();
+            _ = sk.event(sk.ctx, 0, &abi.Event{ .kind = .finished, .reason = .cancelled, .stats = &stats });
+        }
+    }.run, .{s});
+    defer t.join();
+    ts.finalize();
+    try testing.expectEqual(@as(u64, 40_000_000), ts.decode_ns);
+    try testing.expectEqual(@as(u64, 5_000_000), ts.prefill_ns);
+    try testing.expectEqual(@as(u32, 1), ts.completion_tokens);
 }

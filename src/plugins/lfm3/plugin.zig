@@ -160,7 +160,7 @@ fn loadLayer(m: *Loaded, r: *reader.Reader, c: *const config.Config, i: u32, ful
             var v = try proj(r, "layers.{d}.self_attn.v_proj", i, hidden);
             var gate = try proj(r, "layers.{d}.self_attn.gate_proj", i, hidden);
             const o = try proj(r, "layers.{d}.self_attn.o_proj", i, c.num_attention_heads * c.head_dim);
-            const qkv = if (q.s.ctx != null) try reader.join(&m.owned, &.{ &q, &k, &v, &gate }, r.s) else b.linear.Joined{};
+            const qkv = if (q.s.ctx != null) try reader.join(r, &m.owned, &.{ &q, &k, &v, &gate }) else b.linear.Joined{};
             for ([_]Linear{ q, k, v, gate, o }) |l| try m.owned.linear(l);
             const rope = if (kind == .full) c.full_rope else c.sliding_rope;
             break :blk .{ .second = .{
@@ -198,7 +198,7 @@ fn mlpOf(m: *Loaded, r: *reader.Reader, c: *const config.Config, i: u32) !b.mlp.
     var gate = try proj(r, "layers.{d}.feed_forward.w1", i, c.hidden_size);
     var up = try proj(r, "layers.{d}.feed_forward.w3", i, c.hidden_size);
     const down = try proj(r, "layers.{d}.feed_forward.w2", i, c.intermediate_size);
-    const gu = if (gate.s.ctx != null) try reader.join(&m.owned, &.{ &gate, &up }, r.s) else b.linear.Joined{};
+    const gu = if (gate.s.ctx != null) try reader.join(r, &m.owned, &.{ &gate, &up }) else b.linear.Joined{};
     for ([_]Linear{ gate, up, down }) |l| try m.owned.linear(l);
     return .{ .gate = gate, .up = up, .down = down, .gu = gu };
 }

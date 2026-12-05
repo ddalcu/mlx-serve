@@ -113,6 +113,17 @@ else
     echo -e "${RED}FAIL${NC} a status poll reloaded the model — eviction cannot win against it"; FAIL=1
 fi
 
+# Unload frees the tokenizer; /tokenize must reload via ensureLoaded before touching it.
+echo "  POST /tokenize on an evicted model reloads and succeeds"
+TOK_OUT=$(curl -fs -X POST "$BASE/tokenize" -H 'Content-Type: application/json' \
+    -d "{\"model\":\"$M\",\"content\":\"hello world\"}" || true)
+if echo "$TOK_OUT" | grep -q '"tokens":\[' && [ "$(resident_count)" = "1" ]; then
+    echo "    reloaded and tokenized cleanly"
+else
+    echo -e "${RED}FAIL${NC} /tokenize after eviction did not reload cleanly: $TOK_OUT"; FAIL=1
+fi
+wait_unloaded || { echo -e "${RED}FAIL${NC} model did not re-evict after /tokenize"; FAIL=1; }
+
 # A status poll must not be USE, either. /props is the only status route that
 # reaches it: the Ollama endpoints answer in handleOllamaEarly, above
 # ensureLoaded. /props shares handleConnection's

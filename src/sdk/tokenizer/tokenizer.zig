@@ -165,18 +165,17 @@ pub const Tokenizer = struct {
     bos_id: ?u32,
     eos_id: ?u32,
 
-    /// Parsed `tokenizer.json`. We keep it alive so the map keys/values
-    /// (vocab strings, merge pair halves, special-token names) can be
-    /// borrowed directly from its arena instead of duped per entry — a 30×
-    /// speedup on Gemma-class tokenizers (262k vocab + 514k merges).
-    parsed_json: ?std.json.Parsed(std.json.Value) = null,
+    /// Flat string slab holding every vocab, merge-half, and added-token string
+    /// copied out of `tokenizer.json` in one allocation so the parsed JSON DOM
+    /// is freed before load returns. Null when maps own per-entry dupes (tests).
+    string_slab: ?[]u8 = null,
 
     /// Added tokens flagged `special: true` in tokenizer.json — the
     /// candidate set for reserved-output suppression. NOT the same as
     /// `special_tokens`, which deliberately holds ALL added tokens
     /// (`special: false` entries like `<think>` are atomic-encode units but
-    /// perfectly legitimate output). Content slices borrow `parsed_json`'s
-    /// arena; the slice itself is owned and freed in deinit.
+    /// perfectly legitimate output). Content slices borrow `string_slab`;
+    /// the slice itself is owned and freed in deinit.
     flagged_specials: []const FlaggedSpecial = &.{},
 
     /// `special_tokens` bucketed for `encode`, built once by the loader. Null
@@ -264,21 +263,19 @@ pub const Tokenizer = struct {
     }
 
     pub fn deinit(self: *Tokenizer) void {
-        // Map keys/values either point into `parsed_json`'s arena (no
-        // per-entry free needed) or were duped explicitly when no parsed
-        // JSON is held (e.g., the test-only constructors). Freeing the
-        // parsed JSON deinits its arena in one shot.
+        // Map keys/values either point into `string_slab` (freed in one shot)
+        // or were duped per entry when no slab is held (test constructors).
         if (self.flagged_specials.len > 0) self.allocator.free(self.flagged_specials);
         if (self.special_index) |*x| x.deinit(self.allocator);
         if (self.marker_aliases) |*m| m.deinit();
         if (self.marker_closers) |*m| m.deinit();
-        if (self.parsed_json) |*p| {
+        if (self.string_slab) |slab| {
             self.vocab.deinit();
             self.id_to_token.deinit();
             self.merge_ranks.deinit();
             self.special_tokens.deinit();
             self.unicode_to_byte.deinit();
-            p.deinit();
+            self.allocator.free(slab);
             return;
         }
         var vit = self.vocab.iterator();

@@ -257,11 +257,11 @@ struct MusicGenView: View {
                 .overlay(
                     RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.3), lineWidth: 0.5)
                 )
-            Text(model.family == .yue2
+            Text(L10n.text(model.family == .yue2
                  ? "Comma-separated tags: language or genre, instruments, mood, lead vocal — e.g. \"English, indie pop, bright acoustic guitar, soft drums, warm lead vocal\"."
                  : model.family == .heartmula
                  ? "A few short tags, one of each kind it needs: genre (just one), timbre, gender, mood, instrument, scene, region, topic — e.g. \"pop,bright,female,happy,piano\"."
-                 : "Genre, mood, instruments — e.g. \"upbeat synthwave with driving bass and dreamy pads\".")
+                 : "Genre, mood, instruments — e.g. \"upbeat synthwave with driving bass and dreamy pads\"."))
                 .font(.app(.caption2)).foregroundStyle(.secondary)
         }
     }

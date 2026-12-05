@@ -22,6 +22,7 @@ pub fn load(allocator: std.mem.Allocator, f: *const gguf.File, out: *WeightMap, 
     var name_buf: [160]u8 = undefined;
     var it = f.tensors.iterator();
     while (it.next()) |e| {
+        if (try loadFused(allocator, f, e.key_ptr.*, e.value_ptr.*, arch, mlx_layouts, out, s)) continue;
         const mapped = arch.mapTensor(&name_buf, e.key_ptr.*) orelse return error.UnsupportedTensor;
         try loadTensor(allocator, f, e.key_ptr.*, e.value_ptr.*, mapped, arch, hp, mlx_layouts, out, s);
     }
@@ -60,9 +61,52 @@ fn loadTensor(allocator: std.mem.Allocator, f: *const gguf.File, key: []const u8
     return loadMapped(allocator, t, m, arch, hp, mlx_layouts, out, s);
 }
 
+/// The two tensors a fused one (arch/qwen4exp.zig `fused`) holds, each through its own name's mapping; false when
+/// `key` is not fused.
+fn loadFused(allocator: std.mem.Allocator, f: *const gguf.File, key: []const u8, tensor: gguf.Tensor, arch: Arch, mlx_layouts: bool, out: *WeightMap, s: mlx.mlx_stream) !bool {
+    if (arch != .qwen4exp) return false;
+    const hp = arch.qwen4exp;
+    const blk = arch_mod.splitLayer(key, hp.base.n_layers) orelse return false;
+    const pair = arch_mod.qwen4exp.fused(blk.leaf, hp) orelse return false;
+    if (tensor.n_dims != 2 or tensor.dims[1] <= pair.a_rows) return error.BadShape;
+    const uncached = try f.readUncached(allocator, key);
+    defer if (uncached) |r| allocator.free(r.buf);
+    const data = if (uncached) |r| r.data else tensor.data;
+    var whole = tensor;
+    whole.data = data;
+    for (rowHalves(whole, pair.a_rows), [_][]const u8{ pair.a, pair.b }) |half, leaf| {
+        var gguf_name: [96]u8 = undefined;
+        var name_buf: [160]u8 = undefined;
+        const mapped = arch.mapTensor(&name_buf, try std.fmt.bufPrint(&gguf_name, "blk.{d}.{s}", .{ blk.layer, leaf })) orelse return error.UnsupportedTensor;
+        try loadMapped(allocator, half, mapped, arch, arch.gdn(), mlx_layouts, out, s);
+    }
+    return true;
+}
+
+/// A 2-D tensor's first `a_rows` rows and the rest: whole rows, so each half keeps its type and bytes.
+fn rowHalves(t: gguf.Tensor, a_rows: u64) [2]gguf.Tensor {
+    const cut = a_rows * (t.data.len / @as(usize, @intCast(t.dims[1])));
+    var halves = [_]gguf.Tensor{ t, t };
+    halves[0].dims[1] = a_rows;
+    halves[0].data = t.data[0..cut];
+    halves[1].dims[1] = t.dims[1] - a_rows;
+    halves[1].data = t.data[cut..];
+    return halves;
+}
+
+test "rowHalves cuts whole rows, each half keeps its type" {
+    const bytes = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+    const halves = rowHalves(.{ .dims = .{ 32, 3, 1, 1 }, .n_dims = 2, .ty = .q8_0, .data = &bytes }, 1);
+    try std.testing.expectEqualSlices(u8, bytes[0..4], halves[0].data);
+    try std.testing.expectEqualSlices(u8, bytes[4..], halves[1].data);
+    try std.testing.expectEqual(@as(u64, 2), halves[1].dims[1]);
+    try std.testing.expect(halves[1].ty == .q8_0);
+}
+
 fn loadMapped(allocator: std.mem.Allocator, t: gguf.Tensor, mapped: arch_mod.Mapped, arch: Arch, hp: qwen35.Hparams, mlx_layouts: bool, out: *WeightMap, s: mlx.mlx_stream) !void {
     if (t.ty.isQuantized()) {
-        if (mlx_layouts and arch.loadsMlx(mapped.name, t.ty) and try (if (t.ty == .mxfp4) loadMxfp4(allocator, t, mapped, out) else loadAffine(allocator, t, mapped, hp, out))) return;
+        const widen: ?u32 = if (arch.hcAffine8(mapped.name, t.ty)) 8 else null;
+        if (mlx_layouts and arch.loadsMlx(mapped.name, t.ty) and try (if (t.ty == .mxfp4) loadMxfp4(allocator, t, mapped, out) else loadAffine(allocator, t, mapped, hp, out, widen))) return;
         try loadQuantized(allocator, t, mapped, hp, out, s);
     } else {
         try put(allocator, out, mapped.name, try loadFloat(allocator, t, mapped.transform, hp, s));
@@ -271,7 +315,7 @@ pub fn dsparkResidentBytes(f: *const gguf.File, hp: arch_mod.deepseek41.Hparams)
     var it = f.tensors.iterator();
     while (it.next()) |e| {
         const mapped = arch_mod.deepseek41.mapDsparkTensor(&name_buf, e.key_ptr.*, ds) orelse return error.UnsupportedTensor;
-        if (mapped.name.len != 0) total += loadedBytes(e.value_ptr.*, arch.loadsMlx(mapped.name, e.value_ptr.ty));
+        if (mapped.name.len != 0) total += loadedBytes(e.value_ptr.*, arch.loadsMlx(mapped.name, e.value_ptr.ty), if (arch.hcAffine8(mapped.name, e.value_ptr.ty)) 8 else null);
     }
     return total;
 }
@@ -327,7 +371,7 @@ pub fn visionResidentBytes(f: *const gguf.File, hp: arch_mod.deepseek41.Hparams)
     var buf: [96]u8 = undefined;
     for (f.tensors.keys(), f.tensors.values()) |name, t| {
         if (arch_mod.deepseek41.mapVisionTensor(&buf, name) == null) return error.UnsupportedTensor;
-        total += loadedBytes(t, false);
+        total += loadedBytes(t, false, null);
     }
     return total;
 }
@@ -401,7 +445,7 @@ pub fn loadMtp(allocator: std.mem.Allocator, f: *const gguf.File, out: *WeightMa
             // The trunk's injects are dense: the head's quantized ones join them as bf16.
             try put(allocator, out, mapped.name, try dequantized(allocator, t));
         } else if (t.ty.isQuantized()) {
-            if (affine.bitsOf(t.ty) != null and try loadAffine(allocator, t, mapped, base, out)) {
+            if (affine.bitsOf(t.ty) != null and try loadAffine(allocator, t, mapped, base, out, null)) {
                 if (headBits(mapped.name, t)) |bits| try requantHead(out, mapped.name, t, bits, s);
                 continue;
             }
@@ -567,7 +611,7 @@ pub fn residentBytes(f: *const gguf.File) !u64 {
     var it = f.tensors.iterator();
     while (it.next()) |e| {
         const mapped = arch.mapTensor(&name_buf, e.key_ptr.*) orelse return error.UnsupportedTensor;
-        if (mapped.name.len != 0) total += loadedBytes(e.value_ptr.*, arch.loadsMlx(mapped.name, e.value_ptr.ty));
+        if (mapped.name.len != 0) total += loadedBytes(e.value_ptr.*, arch.loadsMlx(mapped.name, e.value_ptr.ty), if (arch.hcAffine8(mapped.name, e.value_ptr.ty)) 8 else null);
     }
     return total;
 }
@@ -582,21 +626,21 @@ pub fn mtpResidentBytes(f: *const gguf.File) !u64 {
         const mapped = arch_mod.qwen4exp.mapMtpTensor(&name_buf, e.key_ptr.*, base) orelse return error.UnsupportedTensor;
         if (mapped.name.len == 0) continue;
         const t = e.value_ptr.*;
-        total += if (headBits(mapped.name, t)) |bits| t.elems() * bits / 8 + t.elems() / 64 * 4 else loadedBytes(t, affine.bitsOf(t.ty) != null);
+        total += if (headBits(mapped.name, t)) |bits| t.elems() * bits / 8 + t.elems() / 64 * 4 else loadedBytes(t, affine.bitsOf(t.ty) != null, null);
     }
     return total;
 }
 
 /// A tensor's bytes as loaded: an affine copy is the codes plus a bf16 scale and bias per group.
-fn loadedBytes(t: gguf.Tensor, transcoded: bool) u64 {
-    const bits = if (transcoded) affine.layoutBits(t.ty) else null;
+fn loadedBytes(t: gguf.Tensor, transcoded: bool, widen: ?u32) u64 {
+    const bits = if (transcoded) (widen orelse affine.layoutBits(t.ty)) else null;
     return if (bits) |b| t.elems() * b / 8 + t.elems() / affine.groupOf(t.ty) * 4 else t.data.len;
 }
 
 /// A tensor of an affine-coded type (affine.zig) in MLX's layout: `<base>.weight` u32 codes, `.scales` and `.biases`
 /// bf16, one per `affine.groupOf` weights. False when its type or transform keeps the ggml blocks.
-fn loadAffine(allocator: std.mem.Allocator, t: gguf.Tensor, mapped: arch_mod.Mapped, hp: qwen35.Hparams, out: *WeightMap) !bool {
-    const bits = affine.layoutBits(t.ty) orelse return false;
+fn loadAffine(allocator: std.mem.Allocator, t: gguf.Tensor, mapped: arch_mod.Mapped, hp: qwen35.Hparams, out: *WeightMap, widen: ?u32) !bool {
+    const bits = widen orelse (affine.layoutBits(t.ty) orelse return false);
     if (!std.mem.endsWith(u8, mapped.name, ".weight") or t.n_dims < 2 or t.n_dims > 3) return false;
     const in: usize = @intCast(t.dims[0]);
     const rows: usize = @intCast(t.elems() / t.dims[0]);
@@ -1178,7 +1222,7 @@ test "the MTP head loads in our packs' head layout: experts 4-bit g64, the rest 
             }
             map.deinit();
         }
-        try std.testing.expect(try loadAffine(a, t, .{ .name = c.name, .transform = .none }, std.mem.zeroes(qwen35.Hparams), &map));
+        try std.testing.expect(try loadAffine(a, t, .{ .name = c.name, .transform = .none }, std.mem.zeroes(qwen35.Hparams), &map, null));
         try std.testing.expectEqual(c.bits, headBits(c.name, t));
         if (c.bits) |bits| try requantHead(&map, c.name, t, bits, s);
         const stem = c.name[0 .. c.name.len - "weight".len];
@@ -1279,7 +1323,7 @@ test "an affine-coded tensor loads as MLX affine: mlx's dequant equals ggml's, v
                 }
                 map.deinit();
             }
-            try std.testing.expect(try loadAffine(a, t, .{ .name = "x.weight", .transform = tr }, hp, &map));
+            try std.testing.expect(try loadAffine(a, t, .{ .name = "x.weight", .transform = tr }, hp, &map, null));
             // f32 scales: mlx's dequant computes in the scales' dtype, the matmul kernels in f32.
             var sc32 = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(sc32);
@@ -1645,6 +1689,11 @@ test "real model loads into a weight map (a real GGUF, env-gated)" {
             const qk = map.get(try std.fmt.bufPrint(&nb, p ++ "layers.{d}.self_attn.indexer.index_qk_proj.weight", .{li})).?;
             try std.testing.expectEqual(@as(c_int, @intCast((hp.idx_heads + 1) * hp.idx_dim)), mlx.getShape(qk)[0]);
             try std.testing.expect(map.get(arch_mod.qwen4exp.table_name) == null);
+            // A file that fuses the projections (llama.cpp's newer converter) lands under the unfused names.
+            if (f.tensors.get("blk.0.ssm_beta_alpha.weight") != null) {
+                try std.testing.expectEqual(@as(c_int, @intCast(hp.base.nv)), mlx.getShape(map.get(p ++ "layers.0.linear_attn.in_proj_b.weight").?)[0]);
+                try std.testing.expectEqual(@as(c_int, @intCast(hp.hc_count)), mlx.getShape(map.get(p ++ "layers.0.attn_hyper_connection.block_inject_weight.weight").?)[0]);
+            }
         },
         inline .gemma3, .qwen3, .muse_glimmer => |hp| {
             const q = map.get("model.layers.0.self_attn.q_proj.weight").?;

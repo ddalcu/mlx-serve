@@ -1,12 +1,8 @@
-// Inkling 2, a prompt's rows on the NAX tensor unit: relattn.metal's causal flash read (on-the-fly relative bias from
-// rel_states . rproj, a sink logit per row, no mask or bias matrix built), a SIMD group a tile of 16 rows of one head.
-// S = Q K^T is one 16 x 32 x D matmul2d and P V one 16 x D x 32, both reading K and V from device memory, P entering in
-// T straight from the score tile's registers; the scores, the online softmax and the sums stay in f32.
-// q [1, HQ, L, D] and k, v [1, HKV, S, D] (T, any strides over a unit last axis), the rows at the last L of the S keys;
-// rel [1, L, HQ, DREL] (T, contiguous) each row's clipped relative state, rproj [R, DREL] (T, contiguous) the transposed
-// projection; sinks [1, L, HQ] f32; sizes = { L, S }. WINDOW > 0 keeps the keys fewer than WINDOW behind a row.
-// grid (ceil(L / 64) * 128, HQ, 1), threadgroup (128, 1, 1); out [1, L, HQ, D] (T).
-// Global layers run a separate plain loop past distance R so long-context tiles carry zero bias registers or branches.
+// Inkling 2, a prompt's rows on the NAX tensor unit: causal flash read with on-the-fly relative bias from
+// rel_states . rproj, per-row sink logit, optional inline log-scaling (GLOBAL) and fused output gate (GATED).
+// q [1, HQ, L, D] and k, v [1, HKV, S, D] (T, any strides over unit last axis); rel [1, L, HQ, DREL] (T, contiguous);
+// rproj [R, DREL] (T, contiguous); sinks [1, L, HQ] (ST, strided); GATE [L * HQ * D] f32; sizes = { L, S, offset, floor };
+// params = { scale, log_alpha }. grid (ceil(L / 64) * 128, HQ, 1), threadgroup (128, 1, 1); out [1, L, HQ, D] (or [1, L, HQ * D]).
 using ext = metal::dextents<int32_t, 2>;
 using strides = metal::array<int32_t, 2>;
 using dtensor = metal::tensor<device T, ext, metal::tensor_inline>;
@@ -14,6 +10,8 @@ constexpr int BK = 32;
 constexpr float LOG2E = 1.4426950408889634f;
 const int L = sizes[0];
 const int S = sizes[1];
+const int offset = sizes[2];
+const int log_n_floor = sizes[3];
 const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
 const int head = threadgroup_position_in_grid.y;
 const int kvh = head / (HQ / HKV);
@@ -23,7 +21,8 @@ if (row0 >= L) return;
 // The lane holds columns fn..fn + 3 of each 16-wide piece of the tile, of rows fm and fm + 8.
 const short fm = ((lane >> 2) & 4) | ((lane >> 1) & 3);
 const short fn = (((lane >> 2) & 2) | (lane & 1)) * 4;
-const float sc = scale * LOG2E;
+const float sc = params[0] * LOG2E;
+const float log_alpha = params[1];
 
 dtensor tQ((device T*)q + head * q_strides[1], ext(D, L), strides{1, int(q_strides[2])});
 dtensor tK((device T*)k + kvh * k_strides[1], ext(D, S), strides{1, int(k_strides[2])});
@@ -51,8 +50,20 @@ for (uint16_t i = 0; i < Oc.get_capacity(); i++) Oc[i] = 0;
 const int ra = row0 + fm, rb = row0 + fm + 8;
 const bool oka = ra < L, okb = rb < L;
 const int dga = S - L + ra, dgb = S - L + rb;
+float tau[2] = {1.0f, 1.0f};
+if constexpr (GLOBAL) {
+    const int ta = offset + 1 + ra;
+    const int tb = offset + 1 + rb;
+    if (oka && ta > log_n_floor) tau[0] = 1.0f + log_alpha * metal::log(float(ta) / float(log_n_floor));
+    if (okb && tb > log_n_floor) tau[1] = 1.0f + log_alpha * metal::log(float(tb) / float(log_n_floor));
+}
+const float sct[2] = {sc * tau[0], sc * tau[1]};
+const float bt[2] = {LOG2E * tau[0], LOG2E * tau[1]};
 // Each row's softmax starts from its sink logit: sum 1, output 0, the sink's value being zero.
-float m[2] = {sinks[(oka ? ra : 0) * HQ + head] * LOG2E, sinks[(okb ? rb : 0) * HQ + head] * LOG2E};
+float m[2] = {
+    float(sinks[(oka ? ra : 0) * sinks_strides[1] + head * sinks_strides[2]]) * LOG2E,
+    float(sinks[(okb ? rb : 0) * sinks_strides[1] + head * sinks_strides[2]]) * LOG2E,
+};
 float den[2] = {1.0f, 1.0f};
 
 const int d0 = S - L + row0;
@@ -72,7 +83,7 @@ if constexpr (WINDOW == 0) {
 #pragma clang loop unroll(full)
         for (int i = 0; i < BK / 2; i++) {
             const int h = (i / 4) % 2;
-            const float e = Sc[i] * sc;
+            const float e = Sc[i] * sct[h];
             Sc[i] = e;
             mx_[h] = metal::max(mx_[h], e);
         }
@@ -131,7 +142,7 @@ if (k0 <= d_last) {
             const bool ok = (h ? okb : oka) && dist >= 0 && (WINDOW == 0 || dist < WINDOW);
             float e = -INFINITY;
             if (ok) {
-                e = Sc[i] * sc;
+                e = Sc[i] * sct[h];
                 if (dist < R) {
                     const device T* rp = rproj + size_t(dist) * DREL;
                     float b = 0.0f;
@@ -144,7 +155,7 @@ if (k0 <= d_last) {
 #pragma clang loop unroll(full)
                         for (int d = 0; d < DREL; d++) b += float(rv[d]) * float(rp[d]);
                     }
-                    e += b * LOG2E;
+                    e += b * bt[h];
                 }
             }
             Sc[i] = e;
@@ -180,6 +191,15 @@ if (k0 <= d_last) {
 
 const float inv[2] = {1.0f / den[0], 1.0f / den[1]};
 auto Oh = pv.template get_destination_cooperative_tensor<metal::remove_addrspace_t<pct_t>, vslice_t, T>();
+if constexpr (GATED) {
+    using gtensor = metal::tensor<device float, ext, metal::tensor_inline>;
+    gtensor tG((device float*)GATE + head * D, ext(D, L), strides{1, HQ * D});
+    auto Gc = pv.template get_destination_cooperative_tensor<metal::remove_addrspace_t<pct_t>, vslice_t, float>();
+    if (qfull) Gc.load(tG.template slice<D, 16>(0, row0)); else Gc.load(tG.slice(0, row0));
 #pragma clang loop unroll(full)
-for (int i = 0; i < D / 2; i++) Oh[i] = T(Oc[i] * inv[(i / 4) % 2]);
+    for (int i = 0; i < D / 2; i++) Oh[i] = T(float(T(Oc[i] * inv[(i / 4) % 2])) * Gc[i]);
+} else {
+#pragma clang loop unroll(full)
+    for (int i = 0; i < D / 2; i++) Oh[i] = T(Oc[i] * inv[(i / 4) % 2]);
+}
 if (qfull) { auto os = tO.template slice<D, 16>(0, row0); Oh.store(os); } else { auto os = tO.slice(0, row0); Oh.store(os); }

@@ -30,6 +30,7 @@ test {
     _ = @import("sdk/blocks/attention/kv_quant_attn_test.zig");
     _ = @import("sdk/blocks/attention/sdpa_test.zig");
     _ = @import("sdk/blocks/gdn/decode_fused_test.zig");
+    _ = @import("sdk/blocks/ssm/mamba2_decode.zig");
     _ = @import("sdk/blocks/hc/hc_decode2_test.zig");
     _ = @import("sdk/blocks/linear/qmatmul_test.zig");
     _ = @import("sdk/blocks/linear/qmv_rows_test.zig");

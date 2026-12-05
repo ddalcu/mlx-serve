@@ -913,10 +913,9 @@ pub fn acceptRead(self: *Generator, p: *PendingAccept, accepted_cap: u32) !Verdi
 
 /// A draft's acceptance: min(1, p/q) for one drawn from law q (0 where q gave it none), p for a point mass.
 pub fn acceptProb(p: f32, q: ?f32) f32 {
-    if (!std.math.isFinite(p) or p <= 0) return 0;
-    const law = q orelse return @min(1.0, p);
-    if (!std.math.isFinite(law) or law <= 0) return 0;
-    return @min(1.0, p / law);
+    const law = q orelse return mtp_acceptance.specAcceptProb(p, 1.0);
+    if (law <= 0) return 0;
+    return mtp_acceptance.specAcceptProb(p, law);
 }
 
 /// Whether a sampled request's rounds accept serially: its draws are keyed (`sampling.keyed`, its seed set), as

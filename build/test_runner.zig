@@ -59,6 +59,7 @@ fn belongsToSuite(name: []const u8, media_plugins: []const u8) Suite {
     if (std.mem.startsWith(u8, name, "plugins.registry_test_media.") or
         std.mem.startsWith(u8, name, "sdk.media.") or
         std.mem.startsWith(u8, name, "sdk.mesh.") or
+        std.mem.startsWith(u8, name, "sdk.decision.") or
         std.mem.startsWith(u8, name, "sdk.vision.dinov3.") or
         std.mem.startsWith(u8, name, "sdk.bases.dit.") or
         std.mem.startsWith(u8, name, "sdk.blocks.dit.linear.") or
@@ -519,7 +520,7 @@ pub fn mainSimple() anyerror!void {
         passed += 1;
     }
     if (enable_print) {
-        var unbuffered_stdout_writer = stdout.writer(runner_threaded_io, &.{});
+        var unbuffered_stdout_writer = stdout.writerStreaming(runner_threaded_io, &.{});
         unbuffered_stdout_writer.interface.print(
             "{} passed, {} skipped, {} failed\n",
             .{ passed, skipped, failed },

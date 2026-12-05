@@ -66,6 +66,7 @@ pub const Calibration = struct {
 
     /// 0 at a coin flip's confidence, 1 at 0.9, 2 at 0.99, capped at 3.
     fn axis(conf: f32) f32 {
+        if (!std.math.isFinite(conf)) return 0;
         return -std.math.log10(@max(1 - std.math.clamp(conf, 0, 1), 1e-3));
     }
 
@@ -74,7 +75,7 @@ pub const Calibration = struct {
     }
 
     fn prior(self: *const Calibration, conf: f32) f32 {
-        if (self.head) return std.math.clamp(conf, 0, 1);
+        if (self.head) return if (std.math.isFinite(conf)) std.math.clamp(conf, 0, 1) else 0;
         return 1 / (1 + @exp(-(-1.15 + 1.58 * axis(conf))));
     }
 
@@ -270,7 +271,7 @@ pub const Timing = struct {
     pub fn ladder(t: *const Timing) ?Ladder {
         if (t.next() != null) return null;
         var l: Ladder = .{ .plain = t.plain, .copies = t.copies, .drafts = t.drafts, .block = t.block };
-        var drafter = std.math.inf(f32);
+        var drafter: f32 = if (t.block == 0) 0 else std.math.inf(f32);
         for (1..t.block + 1) |k| drafter = @min(drafter, t.drafts[k] - t.copies[k]);
         l.drafts[0] = t.copies[0] + @max(drafter, 0);
         for ([_]f32{ l.plain, l.drafts[0] } ++ l.copies) |ms| if (!std.math.isFinite(ms)) return null;
@@ -468,4 +469,35 @@ test "Calibration: a head prior reads the drafter's confidence as its acceptance
     try testing.expect(fitted.probability(0.93) < 0.7);
     for (0..60) |_| head.observe(0.93, false);
     try testing.expect(head.probability(0.93) < 0.2);
+}
+
+test "Calibration: non-finite confidence gives head prior 0 instead of 1" {
+    const nan32 = std.math.nan(f32);
+    const inf32 = std.math.inf(f32);
+    var head: Calibration = .{ .head = true };
+    var fitted: Calibration = .{};
+    for ([_]f32{ nan32, inf32, -inf32 }) |bad| {
+        try testing.expectEqual(@as(f32, 0), head.probability(bad));
+        try testing.expect(std.math.isFinite(fitted.probability(bad)));
+        head.observe(bad, false);
+        fitted.observe(bad, true);
+    }
+    try testing.expect(head.seen[0] > 0);
+    try testing.expect(fitted.seen[0] > 0);
+}
+
+test "Timing: block == 0 yields a finite ladder with drafts[0] == copies[0]" {
+    var t: Timing = .{ .block = 0 };
+    while (t.next()) |r| {
+        t.took(switch (r.kind) {
+            .plain => 10,
+            .copy => 15 + @as(f32, @floatFromInt(r.drafts)),
+            .draft => unreachable,
+        });
+    }
+    const l = t.ladder().?;
+    try testing.expectEqual(@as(u32, 0), l.block);
+    try testing.expectEqual(@as(f32, 10), l.plain);
+    try testing.expectEqual(@as(f32, 15), l.copies[0]);
+    try testing.expectEqual(@as(f32, 15), l.drafts[0]);
 }

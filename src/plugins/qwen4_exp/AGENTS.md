@@ -66,6 +66,10 @@ attention past `indexer_budget`, an in-checkpoint MTP layer, a Qwen3-VL tower. P
 - A GGUF (`--mlx-gguf`, arch `qwen4exp`) loads affine-coded blocks as affine g32 (`sdk/quant/gguf/affine.zig`), so these
   kernels serve it (the grouped-verify arms keyed on 4-bit g64 still decline it); the table reads in place; its
   `mtp-*.gguf` head loads in our packs' head layout (experts 4-bit g64, the rest 8-bit g64: `requantHead`).
+  Qwen4-35B-A3B's set (unsloth, 2 shards): the PLE table is the whole second shard, read in place from the page cache
+  (never VRAM; same bytes in every quant, so a second quant's dir can symlink it); llama.cpp's fused `hc_*_down_inject`,
+  `attn_qkv_gate` and `ssm_beta_alpha` split by rows at load (`qwen4exp.fused`); its own MTP block (`blk.<n_layers>`)
+  is skipped. Fits a 16 GB card at 16k context: UD-IQ2_XXS and UD-IQ2_S (trunk 11 / 14 GB).
 - Decode is kernel-time and dispatch bound: a kernel that replaces ONE dispatch loses to MLX's qmv; rows per simdgroup
   is an occupancy decision (sweep in situ). Meters: `tests/fwd_ubench.sh`, `MLX_SERVE_DIAG=step-trace`.
 

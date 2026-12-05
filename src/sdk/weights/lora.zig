@@ -1520,7 +1520,7 @@ const LaunchState = struct {
     module_count: usize = 0,
 };
 
-pub const launch_shared = @import("../util/shared.zig").Shared(LaunchState, "lora_launch", .{});
+pub const launch_shared = @import("../util/shared.zig").Shared(LaunchState, "lora_launch", .{}, @This());
 
 /// Startup (main.zig): store the parsed launch. The paths and the module slice are argv-backed and
 /// process-lifetime; nothing here is freed.
@@ -1591,7 +1591,7 @@ pub const AdapterMeta = struct { alias: []const u8, name: []const u8, scale: f32
 
 const PropsState = struct { model_dir: []const u8 = "", adapters: []const AdapterMeta = &.{} };
 
-pub const props_shared = @import("../util/shared.zig").Shared(PropsState, "lora_props", .{});
+pub const props_shared = @import("../util/shared.zig").Shared(PropsState, "lora_props", .{}, @This());
 
 /// Publish a load's adapter identity. The published slice and names are NOT freed (bounded by
 /// `MAX_LORAS` + 1 per load, process-lifetime): a `/props` read between an unload and the next
@@ -1618,12 +1618,27 @@ pub fn launchNamespace(buf: []u8, model_dir: []const u8) ?[]const u8 {
     if (st.module_count == 0 and st.single == null) return null;
     if (!dirMatches(st.model_dir, model_dir)) return null;
     var h = std.hash.Wyhash.init(0x6c6f_7261_6e73);
-    if (st.single) |s| h.update(s.path);
+    if (st.single) |s| hashAdapter(&h, s.path, s.scale);
     for (st.modules[0..st.module_count]) |m| {
         h.update(m.alias);
-        h.update(m.path);
+        hashAdapter(&h, m.path, m.scale);
     }
     return std.fmt.bufPrint(buf, "lora-launch-{x:0>16}", .{h.final()}) catch null;
+}
+
+/// An adapter's cache identity: its spec, the CLI scale, the config digest and the weights file's mtime, so a
+/// rescaled or retrained adapter at the same path never reads another's K/V. An unreadable one fails its load.
+fn hashAdapter(h: *std.hash.Wyhash, path: []const u8, scale: ?f32) void {
+    h.update(path);
+    h.update(&std.mem.toBytes(scale orelse 0));
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const a = std.heap.c_allocator;
+    const weights = resolveAdapterWeights(io, a, path) catch return;
+    defer a.free(weights);
+    const peeked = peekAdapterConfig(io, a, weights) catch return;
+    const st = std.Io.Dir.cwd().statFile(io, weights, .{}) catch return;
+    h.update(&std.mem.toBytes(peeked.digest));
+    h.update(&std.mem.toBytes(st.mtime.nanoseconds));
 }
 
 // ════════════════════════════════════════════════════════════════════════
@@ -2837,6 +2852,34 @@ test "launchNamespace keys a launch's adapters per model and propsFor matches th
     try testing.expectEqual(@as(usize, 1), propsFor("/models/base").len);
     try testing.expectEqual(@as(usize, 0), propsFor("/models/other").len);
     try testing.expectEqualStrings("pi", propsFor("/models/base")[0].name);
+}
+
+test "launchNamespace changes with the adapter's scale and with a rewritten weights file at the same path" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "adapter_config.json", .data = "{\"fine_tune_type\":\"lora\",\"lora_parameters\":{\"rank\":2,\"scale\":20.0}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "adapters.safetensors", .data = "aaaa" });
+    defer setLaunch("", null, &.{});
+    var b0: [64]u8 = undefined;
+    var b1: [64]u8 = undefined;
+    var b2: [64]u8 = undefined;
+    var b3: [64]u8 = undefined;
+    setLaunch("/models/base", .{ .path = root }, &.{});
+    const first = launchNamespace(&b0, "/models/base").?;
+    try testing.expectEqualStrings(first, launchNamespace(&b1, "/models/base").?);
+    setLaunch("/models/base", .{ .path = root, .scale = 2 }, &.{});
+    try testing.expect(!std.mem.eql(u8, first, launchNamespace(&b2, "/models/base").?));
+    // Retrained in place: same path, same size, new bytes and a later mtime.
+    setLaunch("/models/base", .{ .path = root }, &.{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "adapters.safetensors", .data = "bbbb" });
+    const f = try tmp.dir.openFile(io, "adapters.safetensors", .{ .mode = .read_write });
+    defer f.close(io);
+    const st = try f.stat(io);
+    try f.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = st.mtime.nanoseconds + std.time.ns_per_s } } });
+    try testing.expect(!std.mem.eql(u8, first, launchNamespace(&b3, "/models/base").?));
 }
 
 test "aliasShadows: the primary model's id and any discovered id refuse an equal alias" {

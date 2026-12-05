@@ -37,7 +37,7 @@ const decodeShareCapped = @import("prefill_chunk.zig").decodeShareCapped;
 const dsparkArmFor = @import("../spec/dspark.zig").dsparkArmFor;
 const dsparkEnabled = @import("../spec/dspark.zig").dsparkEnabled;
 const dsparkPolicy = @import("../spec/dspark.zig").dsparkPolicy;
-const effectiveMtpHistoryWindow = @import("prefill_chunk.zig").effectiveMtpHistoryWindow;
+const effectiveMtpHistoryWindowFor = @import("prefill_chunk.zig").effectiveMtpHistoryWindowFor;
 const effectivePrefillChunk = @import("prefill_chunk.zig").effectivePrefillChunk;
 const effectiveSsmCheckpointStride = @import("prefill_chunk.zig").effectiveSsmCheckpointStride;
 const firstTokenLogprobs = @import("../sampling/logprobs.zig").firstTokenLogprobs;
@@ -410,7 +410,7 @@ pub fn initWithOptions(
         // Last-window MTP history: chunks entirely before the window skip
         // the full-hidden capture AND the head forward (see
         // mtp.SUGGESTED_HISTORY_WINDOW). 0 = capture every chunk.
-        const mtp_hist_window = effectiveMtpHistoryWindow(prefix_len, generate_mod.mtp_history_window_override);
+        const mtp_hist_window = effectiveMtpHistoryWindowFor(prefix_len, generate_mod.mtp_history_window_override, xfm.config.indexer_budget > 0);
 
         // Reserve the whole request's cache capacity before the first chunk writes: a grow
         // is not in place, so a long prefill's peak carried a second copy of everything so
@@ -494,15 +494,25 @@ pub fn initWithOptions(
             const mtp_capture = mtp_active and chunkNeedsMtpHistory(pos, end, prefix_len, mtp_hist_window);
             var chunk_hidden_all = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(chunk_hidden_all);
-            if (dflash_active) {
+            // Sliding-only DFlash drafters (every layer is sliding_attention with window W) never attend
+            // context earlier than `prefix_len - W`: skip layer capture and appendContext before the window.
+            const dflash_win_start: usize = if (dflash_active) blk_dw: {
+                const dcfg = &options.dflash.?.config;
+                if (dcfg.sliding_window == 0 or options.dflash.?.lilicorr != null) break :blk_dw 0;
+                for (dcfg.layer_types) |lt| if (lt != .sliding_attention) break :blk_dw 0;
+                const keep: usize = @as(usize, dcfg.sliding_window);
+                break :blk_dw if (prefix_len > keep) prefix_len - keep else 0;
+            } else 0;
+            const dflash_capture = dflash_active and (dflash_ctx.?.cache.step > 0 or end > dflash_win_start);
+            if (dflash_capture) {
                 for (dfl_out_buf) |*a| a.* = mlx.mlx_array_new();
                 ctx.capture_layers = &dfl_cl;
             }
-            errdefer if (dflash_active) {
+            errdefer if (dflash_capture) {
                 for (dfl_out_buf) |a| _ = mlx.mlx_array_free(a);
             };
             errdefer ctx.no_logits = false;
-            ctx.no_logits = options.prompt_logprobs == null and !mtp_capture and !dflash_active and end < loop_end;
+            ctx.no_logits = options.prompt_logprobs == null and !mtp_capture and end < loop_end;
             const chunk_logits = if (mtp_capture) blk: {
                 var last_unused = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(last_unused);
@@ -514,13 +524,29 @@ pub fn initWithOptions(
                 return err;
             };
             _ = mlx.mlx_array_free(chunk_logits);
-            if (dflash_active) {
+            if (dflash_capture) {
                 ctx.capture_layers = null;
-                try dflash_mod.appendContext(options.dflash.?, &dflash_ctx.?, dfl_out_buf, ssm_cp_offset + pos);
+                if (dflash_ctx.?.cache.step == 0 and pos < dflash_win_start) {
+                    const skip: c_int = @intCast(dflash_win_start - pos);
+                    const clen: c_int = @intCast(end - pos);
+                    for (dfl_out_buf) |*a| {
+                        const sh = mlx.getShape(a.*);
+                        var sl = mlx.mlx_array_new();
+                        try mlx.check(mlx.mlx_slice(&sl, a.*, &.{ 0, skip, 0 }, 3, &.{ sh[0], clen, sh[2] }, 3, &.{ 1, 1, 1 }, 3, xfm.s));
+                        _ = mlx.mlx_array_free(a.*);
+                        a.* = sl;
+                    }
+                    dflash_ctx.?.base_pos = ssm_cp_offset + dflash_win_start;
+                    try dflash_mod.appendContext(options.dflash.?, &dflash_ctx.?, dfl_out_buf, ssm_cp_offset + dflash_win_start);
+                } else {
+                    try dflash_mod.appendContext(options.dflash.?, &dflash_ctx.?, dfl_out_buf, ssm_cp_offset + pos);
+                }
                 for (dfl_out_buf) |*a| {
                     _ = mlx.mlx_array_free(a.*);
                     a.* = .{ .ctx = null };
                 }
+            } else if (dflash_active) {
+                dflash_ctx.?.base_pos = ssm_cp_offset + end;
             }
             if (trace_enabled) chunked_ns += prefill_sw.read() - chunk_start_ns;
 
@@ -846,7 +872,7 @@ pub fn initWithOptions(
     if (tail_mtp_capture) {
         const prefix_len = prompt_ids.len - 1;
         const ends: []const u64 = if (whole_plan) |wp| wp.spans else &.{};
-        const hist_window = effectiveMtpHistoryWindow(prefix_len, generate_mod.mtp_history_window_override);
+        const hist_window = effectiveMtpHistoryWindowFor(prefix_len, generate_mod.mtp_history_window_override, xfm.config.indexer_budget > 0);
         var lo: usize = final_start;
         var k: usize = 0;
         while (lo < prefix_len) : (k += 1) {
@@ -1075,7 +1101,7 @@ pub fn initWithOptions(
             .dflash = if (dflash_active) options.dflash else null,
             .dflash_ctx = dflash_ctx,
             .dflash_block_size = dflash_bs,
-            .dflash_pol = if (dflash_active and options.dflash_policy) .{} else null,
+            .dflash_pol = if (dflash_active and options.dflash_policy) .{ .plain = .seeded } else null,
             .dflash_min_accepted_per_round = options.dflash_min_accepted_per_round,
             .mtp = if (mtp_active) options.mtp else null,
             .mtp_accept_graph = accept_route.graph,

@@ -15,6 +15,7 @@ const bases = @import("../../sdk/bases/bases.zig");
 const block = @import("../../sdk/bases/block.zig");
 const run_mod = @import("../../sdk/bases/run.zig");
 const loader = @import("../llama/load.zig");
+const fused_rows = @import("../../sdk/blocks/linear/fused_rows.zig");
 const layers = @import("layers.zig");
 const kernels = @import("kernels.zig");
 const vision = @import("vision.zig");
@@ -309,7 +310,8 @@ pub const Model = struct {
                     loop_stack = blocks;
                     loop_blocks = n_blocks;
                 } else {
-                    bank = try g.sliceAxis(blocks.?, 2, loop_blocks + 1, n_blocks);
+                    // Materialize the axis-2 slice once per pass so `pre_kernel` sees a dense bank on every visit.
+                    bank = try g.contiguous(try g.sliceAxis(blocks.?, 2, loop_blocks + 1, n_blocks));
                     bank_partial = try layers.passOutput(g, &w.body, h);
                     if (h.ctx != loop_in.ctx) g.drop(h);
                     h = loop_in;
@@ -1632,7 +1634,8 @@ const At = struct {
         defer _ = mlx.mlx_array_free(raw);
         var g = ops.Graph.init(gpa, a.r.s);
         defer g.deinit();
-        return a.keep(&g, try g.transpose(raw, axes));
+        // Materialize transposed weights dense at load so `.contiguous = false` Metal kernels can read linear rows.
+        return a.keep(&g, try g.contiguous(try g.transpose(raw, axes)));
     }
 
     /// A depthwise conv kernel `[C, K, 1]`; the release stores `[C, 1, K]`, oQ `[C, K]`.
@@ -1711,7 +1714,7 @@ const At = struct {
     fn joinQuant(a: At, parts: []const *Linear) !b.linear.Joined {
         const q0 = parts[0].*;
         for (parts) |p| if (p.s.ctx == null or p.mode == .gguf or p.bits != q0.bits or p.group_size != q0.group_size or p.mode != q0.mode or (p.b.ctx == null) != (q0.b.ctx == null) or ops.dtype(p.w) != ops.dtype(q0.w) or ops.dtype(p.s) != ops.dtype(q0.s)) {
-            return loader.join(a.o, parts, a.r.s);
+            return loader.join(a.r, a.o, parts);
         };
         var g = ops.Graph.init(gpa, a.r.s);
         defer g.deinit();
@@ -1737,6 +1740,9 @@ const At = struct {
         for (&fused, &triples, [_]Array{ q0.w, q0.s, q0.b }) |*f, *t, like| {
             if (like.ctx != null) f.* = try a.keep(&g, try g.contiguous(try g.concat(t[0..count], 0)));
         }
+        var orig: [4][3]Array = undefined;
+        for (parts, 0..) |p, i| orig[i] = .{ p.w, p.s, p.b };
+        try fused_rows.releaseJoined(a.r.src, &a.r.links, orig[0..parts.len], j.widths[0..parts.len], 0, fused, a.r.s);
         var start: c_int = 0;
         for (parts, j.widths[0..parts.len]) |p, n| {
             for ([_]*Array{ &p.w, &p.s, &p.b }, fused) |x, f| if (f.ctx != null) {
@@ -1784,6 +1790,10 @@ const At = struct {
             if (like.ctx != null) f.* = try a.keep(&g, try g.contiguous(try g.concat(t[0..count], 0)));
         }
         const total = sum + pad;
+        var orig: [6][3]Array = undefined;
+        for (parts, 0..) |p, i| orig[i] = .{ p.w, p.s, p.b };
+        try fused_rows.releaseJoined(a.r.src, &a.r.links, orig[0..3], j6.widths[0..3], 0, fused, a.r.s);
+        try fused_rows.releaseJoined(a.r.src, &a.r.links, orig[3..6], j6.widths[3..6], j6.widths[0] + j6.widths[1] + j6.widths[2], fused, a.r.s);
         var start: c_int = 0;
         for (parts, j6.widths) |p, n| {
             for ([_]*Array{ &p.w, &p.s, &p.b }, fused) |x, f| if (f.ctx != null) {
@@ -2240,7 +2250,8 @@ fn loadLayer(at: At, c: *const config.Config, i: u32) !layers.Layer {
     defer g.deinit();
     const extent = ops.shape(rel_proj)[1];
     const rel_proj_t = try at.keep(&g, try g.contiguous(try g.transpose(rel_proj, &.{ 1, 0 })));
-    const rel_proj_rev = try at.keep(&g, try g.take(try g.astype(rel_proj, .float32), try g.arange(@floatFromInt(extent - 1), -1, -1, .int32), 1));
+    // Keep reversed relative projections dense at load for `.contiguous = false` `prep.metal` reads.
+    const rel_proj_rev = try at.keep(&g, try g.contiguous(try g.take(try g.astype(rel_proj, .float32), try g.arange(@floatFromInt(extent - 1), -1, -1, .int32), 1)));
     var L: layers.Layer = .{
         .global = global,
         .boundary = i % c.block_every == 0,

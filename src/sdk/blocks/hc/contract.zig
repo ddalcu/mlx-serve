@@ -640,12 +640,16 @@ const Nd = struct {
     }
 
     pub fn geometry(self: *const Nd, shape: Shape) ?metal.Geometry {
+        return self.geometryWith(shape, @import("../../../mlx/device.zig").naxAvailable());
+    }
+
+    fn geometryWith(self: *const Nd, shape: Shape, loop_rows: bool) ?metal.Geometry {
         const c = self.cfg;
         const rows: c_int = @intCast(shape.rows);
         if (shape.rows < 1 or shape.rows > 16) return null;
         const inj: c_int = @intFromBool(c.inj);
         const groups = @divExact(R, 8) + inj;
-        var g = metal.Geometry{ .grid = .{ 256, groups * HC, rows }, .tg = .{ 256, 1, 1 } };
+        var g = metal.Geometry{ .grid = .{ 256, groups * HC, if (loop_rows) 1 else rows }, .tg = .{ 256, 1, 1 } };
         g.out(&.{rows * K}, .bfloat16);
         g.out(&.{rows * HC * (R + HC)}, .float32);
         g.out(&.{if (c.wr) rows * K else 1}, .bfloat16);
@@ -660,6 +664,7 @@ const Nd = struct {
         g.int("WR", @intFromBool(c.wr));
         g.int("RPS", 1);
         g.int("ROWS_TG", 8);
+        g.int("ROWS", if (loop_rows) rows else 1);
         return g;
     }
 
@@ -1170,5 +1175,61 @@ test "kernel contract hc: each declared launch is the shipped wrapper's, byte fo
         var up = Up.init(a, case[2], case[0], case[3]);
         defer up.deinit();
         try decodeDrift(a, &nd, &up, case[4]);
+    }
+}
+
+test "kernel contract hc: hc_decode2_nd multi-row outputs match row-by-row single-row launches bit for bit" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const Case = struct { cfg: Cfg, launch: *const metal.Launch, rows: usize };
+    inline for (.{
+        Case{ .cfg = .{ .bits = 8, .wr = false }, .launch = &nd8, .rows = 3 },
+        Case{ .cfg = .{ .bits = 8, .wr = true }, .launch = &nd8, .rows = 8 },
+        Case{ .cfg = .{ .bits = 4, .wr = false }, .launch = &nd4, .rows = 4 },
+    }) |case| {
+        for ([_]NdPart{ .streams, .partials }) |part| {
+            var nd = Nd.init(a, case.launch, case.cfg, part);
+            defer nd.deinit();
+            try std.testing.expect(try nd.prepare(.{ .rows = case.rows, .n = R, .k = K }, .random, 17));
+            // Exercise the in-threadgroup row loop (`grid.z = 1, ROWS = case.rows`) on every GPU,
+            // including non-NAX hardware, and verify bit-equality against `ROWS = 1` row by row.
+            const geo_multi = nd.geometryWith(.{ .rows = case.rows, .n = R, .k = K }, true).?;
+            try nd.rig.launch(case.launch, geo_multi, &nd.args);
+            const multi = try a.dupe(u8, nd.rig.outputBytes());
+            defer a.free(multi);
+
+            // Re-run each row independently with ROWS = 1 using the exact same weights.
+            const geo1 = nd.geometry(.{ .rows = 1, .n = R, .k = K }).?;
+            const row_elems: usize = switch (part) {
+                .streams => K,
+                .partials => HC * (R + HC),
+            };
+            const elem_bytes: usize = switch (part) {
+                .streams => 2, // bfloat16
+                .partials => 4, // float32
+            };
+            const row_bytes = row_elems * elem_bytes;
+            for (0..case.rows) |r| {
+                var rig1 = metal.Rig.init(a);
+                defer rig1.deinit();
+                var args1 = nd.args;
+                args1[0] = try rig1.input(.bfloat16, &.{ 1, 1, K }, nd.x[r * K .. (r + 1) * K]);
+                if (case.cfg.wr) {
+                    args1[4] = try rig1.input(.bfloat16, &.{ 1, 1, HID }, nd.wo[r * HID .. (r + 1) * HID]);
+                    args1[5] = try rig1.input(.bfloat16, &.{ 1, 1, HC, 1 }, nd.wi[r * HC .. (r + 1) * HC]);
+                }
+                try rig1.launch(case.launch, geo1, &args1);
+                const single = rig1.outputBytes();
+                if (part == .streams and case.cfg.wr) {
+                    // outputBytes() concatenates [xn_out (rows*K), xs_out (rows*K)].
+                    const multi_xn = multi[r * row_bytes .. (r + 1) * row_bytes];
+                    const multi_xs = multi[(case.rows + r) * row_bytes .. (case.rows + r + 1) * row_bytes];
+                    try std.testing.expectEqualSlices(u8, single[0..row_bytes], multi_xn);
+                    try std.testing.expectEqualSlices(u8, single[row_bytes .. 2 * row_bytes], multi_xs);
+                } else {
+                    try std.testing.expectEqualSlices(u8, single[0..row_bytes], multi[r * row_bytes .. (r + 1) * row_bytes]);
+                }
+            }
+        }
     }
 }
