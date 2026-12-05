@@ -250,8 +250,7 @@ fn submit(sch: *Scheduler, entry: *LoadedModel, cache: ?*prefix_cache_mod.HotPre
     const cfg = entry.config.?;
     // The request-level defaults of `host/api/request_options.zig`; the engine picks one mode from them.
     const sidecar = entry.dflash != null or (entry.drafter != null and !cfg.isMoe() and !cfg.has_hybrid_layers);
-    const kv_attn_fused = request_options.resolveKvAttnFused(cfg, null, ids.len, null);
-    const kv_attn_verify_fused = request_options.resolveKvAttnVerifyFused(cfg, null, ids.len, null);
+    const kv_attn = request_options.resolveKvAttnFlags(cfg, null, ids.len, null);
     const slot = try scheduler_mod.submitNow(sch, .{
         .model = entry,
         .prefix_cache = cache,
@@ -268,8 +267,8 @@ fn submit(sch: *Scheduler, entry: *LoadedModel, cache: ?*prefix_cache_mod.HotPre
         .enable_mtp = true,
         .mtp = entry.mtp,
         .mtp_depth = entry.mtp_depth,
-        .kv_attn_fused = kv_attn_fused,
-        .kv_attn_verify_fused = kv_attn_verify_fused,
+        .kv_attn_fused = kv_attn.fused,
+        .kv_attn_verify_fused = kv_attn.verify_fused,
     });
     slot.metrics_recorded = true;
     slot.warm = true;
