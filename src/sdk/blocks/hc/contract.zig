@@ -645,7 +645,7 @@ const Nd = struct {
         if (shape.rows < 1 or shape.rows > 16) return null;
         const inj: c_int = @intFromBool(c.inj);
         const groups = @divExact(R, 8) + inj;
-        var g = metal.Geometry{ .grid = .{ 256, groups * HC, rows }, .tg = .{ 256, 1, 1 } };
+        var g = metal.Geometry{ .grid = .{ 256, groups * HC, 1 }, .tg = .{ 256, 1, 1 } };
         g.out(&.{rows * K}, .bfloat16);
         g.out(&.{rows * HC * (R + HC)}, .float32);
         g.out(&.{if (c.wr) rows * K else 1}, .bfloat16);
@@ -660,6 +660,7 @@ const Nd = struct {
         g.int("WR", @intFromBool(c.wr));
         g.int("RPS", 1);
         g.int("ROWS_TG", 8);
+        g.int("ROWS", rows);
         return g;
     }
 
