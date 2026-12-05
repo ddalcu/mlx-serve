@@ -494,15 +494,25 @@ pub fn initWithOptions(
             const mtp_capture = mtp_active and chunkNeedsMtpHistory(pos, end, prefix_len, mtp_hist_window);
             var chunk_hidden_all = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(chunk_hidden_all);
-            if (dflash_active) {
+            // Sliding-only DFlash drafters (every layer is sliding_attention with window W) never attend
+            // context earlier than `prefix_len - W`: skip layer capture and appendContext before the window.
+            const dflash_win_start: usize = if (dflash_active) blk_dw: {
+                const dcfg = &options.dflash.?.config;
+                if (dcfg.sliding_window == 0 or options.dflash.?.lilicorr != null) break :blk_dw 0;
+                for (dcfg.layer_types) |lt| if (lt != .sliding_attention) break :blk_dw 0;
+                const keep: usize = @as(usize, dcfg.sliding_window);
+                break :blk_dw if (prefix_len > keep) prefix_len - keep else 0;
+            } else 0;
+            const dflash_capture = dflash_active and (dflash_ctx.?.cache.step > 0 or end > dflash_win_start);
+            if (dflash_capture) {
                 for (dfl_out_buf) |*a| a.* = mlx.mlx_array_new();
                 ctx.capture_layers = &dfl_cl;
             }
-            errdefer if (dflash_active) {
+            errdefer if (dflash_capture) {
                 for (dfl_out_buf) |a| _ = mlx.mlx_array_free(a);
             };
             errdefer ctx.no_logits = false;
-            ctx.no_logits = options.prompt_logprobs == null and !mtp_capture and !dflash_active and end < loop_end;
+            ctx.no_logits = options.prompt_logprobs == null and !mtp_capture;
             const chunk_logits = if (mtp_capture) blk: {
                 var last_unused = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(last_unused);
@@ -514,13 +524,29 @@ pub fn initWithOptions(
                 return err;
             };
             _ = mlx.mlx_array_free(chunk_logits);
-            if (dflash_active) {
+            if (dflash_capture) {
                 ctx.capture_layers = null;
-                try dflash_mod.appendContext(options.dflash.?, &dflash_ctx.?, dfl_out_buf, ssm_cp_offset + pos);
+                if (dflash_ctx.?.cache.step == 0 and pos < dflash_win_start) {
+                    const skip: c_int = @intCast(dflash_win_start - pos);
+                    const clen: c_int = @intCast(end - pos);
+                    for (dfl_out_buf) |*a| {
+                        const sh = mlx.getShape(a.*);
+                        var sl = mlx.mlx_array_new();
+                        try mlx.check(mlx.mlx_slice(&sl, a.*, &.{ 0, skip, 0 }, 3, &.{ sh[0], clen, sh[2] }, 3, &.{ 1, 1, 1 }, 3, xfm.s));
+                        _ = mlx.mlx_array_free(a.*);
+                        a.* = sl;
+                    }
+                    dflash_ctx.?.base_pos = ssm_cp_offset + dflash_win_start;
+                    try dflash_mod.appendContext(options.dflash.?, &dflash_ctx.?, dfl_out_buf, ssm_cp_offset + dflash_win_start);
+                } else {
+                    try dflash_mod.appendContext(options.dflash.?, &dflash_ctx.?, dfl_out_buf, ssm_cp_offset + pos);
+                }
                 for (dfl_out_buf) |*a| {
                     _ = mlx.mlx_array_free(a.*);
                     a.* = .{ .ctx = null };
                 }
+            } else if (dflash_active) {
+                dflash_ctx.?.base_pos = ssm_cp_offset + end;
             }
             if (trace_enabled) chunked_ns += prefill_sw.read() - chunk_start_ns;
 
@@ -1075,7 +1101,7 @@ pub fn initWithOptions(
             .dflash = if (dflash_active) options.dflash else null,
             .dflash_ctx = dflash_ctx,
             .dflash_block_size = dflash_bs,
-            .dflash_pol = if (dflash_active and options.dflash_policy) .{} else null,
+            .dflash_pol = if (dflash_active and options.dflash_policy) .{ .plain = .seeded } else null,
             .dflash_min_accepted_per_round = options.dflash_min_accepted_per_round,
             .mtp = if (mtp_active) options.mtp else null,
             .mtp_accept_graph = accept_route.graph,

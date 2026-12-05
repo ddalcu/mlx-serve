@@ -42,6 +42,7 @@ const simd_qmm = @import("../../../../sdk/blocks/qmm/simd_qmm.zig");
 const lane_qmm = @import("../../../../sdk/blocks/qmm/lane_qmm.zig");
 const ane_mod = @import("../../../../sdk/ane/offload.zig");
 const lilicorr_mod = @import("lilicorr.zig");
+const qmatmulBits = @import("../../../../sdk/blocks/linear/qmatmul.zig").qmatmulBits;
 
 const Weights = model_mod.Weights;
 const ModelConfig = model_mod.ModelConfig;
@@ -57,6 +58,12 @@ pub const LayerType = enum {
         if (std.mem.eql(u8, s, "full_attention")) return .full_attention;
         return error.UnknownLayerType;
     }
+};
+
+pub const TargetHiddenReduction = enum {
+    none,
+    stream_mean,
+    next_layer_mix,
 };
 
 pub const DflashConfig = struct {
@@ -106,6 +113,9 @@ pub const DflashConfig = struct {
     /// RadixArk/Qwen4-35B-A3B-Dflash2). Context rows remain fully attended (within
     /// `sliding_window` on SWA layers); block row `i` attends block rows `0..=i`.
     is_causal: bool = false,
+    /// How a multi-stream (hyper-connection) target reduces its captured layers for this
+    /// drafter: declared via `target_hidden_reduction` in the sidecar config.
+    target_hidden_reduction: TargetHiddenReduction = .none,
     /// Bolt LiLiCorr head. Capture ids are the declared targets minus one:
     /// this engine stores a layer's output, and the head was trained on its input.
     lilicorr: bool = false,
@@ -327,6 +337,24 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !D
     if (root.get("is_causal")) |ic| {
         if (ic == .bool) is_causal = ic.bool;
     }
+    var target_hidden_reduction: TargetHiddenReduction = .none;
+    if (contract.get("target_hidden_reduction") orelse root.get("target_hidden_reduction")) |thr| {
+        if (thr == .string) {
+            if (std.mem.eql(u8, thr.string, "next_layer_mix")) {
+                target_hidden_reduction = .next_layer_mix;
+            } else if (std.mem.eql(u8, thr.string, "stream_mean")) {
+                target_hidden_reduction = .stream_mean;
+            } else if (std.mem.eql(u8, thr.string, "none")) {
+                target_hidden_reduction = .none;
+            } else {
+                return error.UnsupportedDflashCapture;
+            }
+        } else if (thr != .null) {
+            return error.UnsupportedDflashCapture;
+        }
+    } else if (is_causal) {
+        target_hidden_reduction = .next_layer_mix;
+    }
 
     const selector_rank: u32 = if (contract.get("selector_rank")) |v| try jsonU32(v) else 0;
     const selector_top_k: u32 = if (contract.get("selector_top_k")) |v| try jsonU32(v) else 0;
@@ -446,6 +474,7 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !D
         .logit_softcap = logit_softcap,
         .output_multiplier = output_multiplier,
         .is_causal = is_causal,
+        .target_hidden_reduction = target_hidden_reduction,
         .markov_rank = markov_rank,
         .rope_traditional = rope_traditional,
         .anchor_row_drafts = anchor_row_drafts,
@@ -950,6 +979,14 @@ pub const DflashModel = struct {
             });
             return error.DflashTargetMismatch;
         }
+        if (target.config.hc_count > 1 and self.config.target_hidden_reduction != .next_layer_mix) {
+            log.err("[dflash] multi-stream target '{s}' (hc={d}) captures next_layer_mix, but drafter declares '{s}'\n", .{
+                target.config.model_type,
+                target.config.hc_count,
+                @tagName(self.config.target_hidden_reduction),
+            });
+            return error.UnsupportedDflashCapture;
+        }
         target.config.dflash_bound = true;
         self.buildDraftHead(target, DEFAULT_DRAFT_HEAD_BITS) catch |err| {
             log.warn("[dflash] draft lm_head build failed ({s}) — drafts use the trunk head\n", .{@errorName(err)});
@@ -1034,20 +1071,7 @@ pub const DflashModel = struct {
         if (self.own_lm_head) |*head| {
             out = try head.apply(x, self.s);
         } else if (self.draft_head) |*dh| {
-            out = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(out);
-            try mlx.check(mlx.mlx_quantized_matmul(
-                &out,
-                x,
-                dh.w,
-                dh.s,
-                dh.b,
-                true,
-                mlx.mlx_optional_int.some(@intCast(self.draft_head_group)),
-                mlx.mlx_optional_int.some(@intCast(self.draft_head_bits)),
-                "affine",
-                self.s,
-            ));
+            out = try qmatmulBits(x, dh.w, dh.s, dh.b, self.draft_head_bits, self.draft_head_group, .affine, self.s);
         } else if (target.config.draftVocab() > 0) {
             out = try target.lmHeadRowsForDraft(x, target.config.draftVocab());
         } else if (target.rht != null) {
@@ -3016,6 +3040,27 @@ test "dflash: a config declaring is_causal true parses and enables block-causal 
     var cfg = try parseConfigFromJson(allocator, causal_json);
     defer cfg.deinit(allocator);
     try testing.expect(cfg.is_causal);
+    try testing.expectEqual(TargetHiddenReduction.next_layer_mix, cfg.target_hidden_reduction);
+
+    const stream_mean_json =
+        \\{"model_type":"qwen3","is_causal":false,
+        \\ "dflash_config":{"block_size":4,"mask_token_id":7,"target_layer_ids":[1,3],"target_hidden_reduction":"stream_mean"},
+        \\ "hidden_size":64,"num_hidden_layers":1,"num_attention_heads":4,"head_dim":16,
+        \\ "intermediate_size":128,"rms_norm_eps":1e-5,
+        \\ "layer_types":["full_attention"]}
+    ;
+    var sm = try parseConfigFromJson(allocator, stream_mean_json);
+    defer sm.deinit(allocator);
+    try testing.expectEqual(TargetHiddenReduction.stream_mean, sm.target_hidden_reduction);
+
+    const bad_thr_json =
+        \\{"model_type":"qwen3","is_causal":false,
+        \\ "dflash_config":{"block_size":4,"mask_token_id":7,"target_layer_ids":[1,3],"target_hidden_reduction":"unknown_mode"},
+        \\ "hidden_size":64,"num_hidden_layers":1,"num_attention_heads":4,"head_dim":16,
+        \\ "intermediate_size":128,"rms_norm_eps":1e-5,
+        \\ "layer_types":["full_attention"]}
+    ;
+    try testing.expectError(error.UnsupportedDflashCapture, parseConfigFromJson(allocator, bad_thr_json));
 }
 
 test "dflash: gemma assistant config is NOT detected as DFlash" {

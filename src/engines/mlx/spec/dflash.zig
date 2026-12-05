@@ -61,6 +61,8 @@ pub const DflashPol = struct {
     /// The shared round-cost table is no source: its plain cell folds transition ticks and, once stale,
     /// takes one outlier at half weight.
     plain: dflash_policy.PlainCost = .{},
+    /// Measured wall time of the assistant draft + head + selector (sunk before verify width R is chosen).
+    draft: dflash_policy.PlainCost = .{ .ms = 0, .seed = 3, .replace_prior = true },
     /// How copied continuations have fared.
     copy: dflash_policy.CopyStats = .{},
     /// Since the last pipelined plain tick ended; null once any other kind of round has run.
@@ -430,7 +432,9 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
             s,
         );
         // The policy verifies the rows the selector's confidence pays for; none at all makes this a plain round.
-        if (self.dflash_pol != null) {
+        if (self.dflash_pol) |*pol| {
+            const draft_ms = @as(f32, @floatFromInt(dflash_kv_watch.read())) / @as(f32, std.time.ns_per_ms);
+            pol.draft.sample(draft_ms);
             m = self.dflashPolicyRows(&sel_path.?, m_draft) - 1;
             self.dflash_round_width = m;
             if (m == 0) {
@@ -1062,7 +1066,14 @@ pub fn dflashPolicyRows(self: *Generator, sel: *const dflash_mod.SelectedPath, m
     const pol = &self.dflash_pol.?;
     var p: [dflash_policy.MAX_DRAFTS]f32 = undefined;
     for (sel.conf[0..m_draft], p[0..m_draft]) |c, *out| out.* = pol.calib.probability(c);
-    const costs = dflash_policy.priorCosts(self.dflashPlainMs());
+    var costs = dflash_policy.priorCosts(self.dflashPlainMs());
+    // The assistant draft forward + head + selector is already paid on this round:
+    // include the measured sunk draft time when choosing R so we maximize
+    // E[tokens(R)] / (draft_ms + verify_ms(R)) instead of discarding usable drafts for R=1.
+    const draft_sunk = pol.draft.ms;
+    if (draft_sunk > 0) for (1..costs.len) |r| {
+        costs[r] += draft_sunk;
+    };
     return self.dflashRowsFor(p[0..m_draft], &costs);
 }
 
