@@ -512,7 +512,7 @@ pub fn initWithOptions(
                 for (dfl_out_buf) |a| _ = mlx.mlx_array_free(a);
             };
             errdefer ctx.no_logits = false;
-            ctx.no_logits = options.prompt_logprobs == null and !mtp_capture;
+            ctx.no_logits = options.prompt_logprobs == null and !mtp_capture and end < loop_end;
             const chunk_logits = if (mtp_capture) blk: {
                 var last_unused = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(last_unused);
