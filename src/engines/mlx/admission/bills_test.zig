@@ -1648,7 +1648,7 @@ test "a WARM append bills the checkpoints its prefill CAPTURES, not the prompt's
     defer generate_mod.prefillCli().override = saved_override;
     generate_mod.prefillCli().override = 8192;
     const stride: u64 = 8192;
-    try t.expectEqual(stride, generate_mod.prefillSsmCheckpointStride(http_server.launch().ssm_checkpoint_stride, chunk, 8192));
+    try t.expectEqual(stride, generate_mod.prefillSsmCheckpointStride(http_server.launch().ssm_checkpoint_stride, chunk, 8192, cfg.pass_pinned));
 
     // Cold: `seq / stride` saturates at --ssm-checkpoint-max as before.
     try t.expectEqual(@as(u64, http_server.launch().ssm_checkpoint_max) * per_cp, retainedSsmCheckpointBytes(&cfg, seq, 0, chunk));

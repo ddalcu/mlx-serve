@@ -377,6 +377,7 @@ pub fn retainedSsmCheckpointBytes(config: *const model_mod.ModelConfig, seq: u64
         http_server.launch().ssm_checkpoint_stride,
         @intCast(chunk),
         generate_mod.prefillCli().override,
+        config.pass_pinned,
     );
     if (stride == 0) return 0;
     // Stride-aligned capture positions in `(matched, seq]` plus the always-on end-of-prompt

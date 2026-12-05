@@ -1046,6 +1046,12 @@ pub const ModelConfig = struct {
         return b.table.passHooks();
     }
 
+    /// The narrowest pass a model that declares its passes runs beside decoding streams (`PassHooks.floor`); 0 = none.
+    pub fn passFloor(self: *const ModelConfig) u32 {
+        const b = self.plugin orelse return 0;
+        return b.table.passFloor();
+    }
+
     /// At load, under `passHooks`: the pass the model declares for a `context`-token context (`PassHooks.widest`), `budget`
     /// the serving budget, `explicit` the launch's `--prefill-chunk` (0 = none) and `ladder` the engine's fallback rung;
     /// 0 = the ladder stands.

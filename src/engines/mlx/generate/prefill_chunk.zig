@@ -353,12 +353,31 @@ pub fn effectiveSsmCheckpointStride(base: usize, prefill_chunk: usize) usize {
 }
 
 /// The SSM checkpoint stride a prefill of `chunk`-row passes runs at, for the loop and its bill alike: the launch stride
-/// `base` coarsened against the widest of the pass and the launch width `launch` (`effectiveSsmCheckpointStride`), then
-/// rounded up to a whole number of passes, so a stride boundary always lands on a pass's end and never cuts a pass short.
-pub fn prefillSsmCheckpointStride(base: usize, chunk: usize, launch: usize) usize {
+/// `base` coarsened against the widest of the pass and the launch width `launch` (`effectiveSsmCheckpointStride`). For
+/// a model whose own passes govern (`passes`, `ModelConfig.pass_pinned`) it is then rounded up to a whole number of
+/// passes, so on a cold prompt a stride boundary lands on a pass's end and never cuts a pass short; every other model
+/// keeps its stride.
+pub fn prefillSsmCheckpointStride(base: usize, chunk: usize, launch: usize, passes: bool) usize {
     const stride = effectiveSsmCheckpointStride(base, @max(chunk, launch));
-    if (stride == 0 or chunk == 0) return stride;
+    if (!passes or stride == 0 or chunk == 0) return stride;
     return (stride + chunk - 1) / chunk * chunk;
+}
+
+/// The width the chunk loop runs a prompt of `rows` rows at, its keys ending at `total_ctx`: the width the owner
+/// published (`pinned`, `cap`: `admission.concurrentWidth`), cut as a model that declares its passes says
+/// (`passPrefillChunk`), else through the launch width and the score cap (`effectivePrefillChunk`). It applies no yield
+/// cap of its own.
+pub fn promptChunkWidth(config: *const model_mod.ModelConfig, pinned: usize, cap: usize, rows: usize, total_ctx: usize) usize {
+    return config.passPrefillChunk(decodeShareCapped(pinned, cap), rows) orelse
+        decodeShareCapped(config.cappedPrefillChunk(effectivePrefillChunk(
+            config.prefillScoreHeadDim(),
+            config.num_attention_heads,
+            total_ctx,
+            config.has_sliding_window,
+            config.isMoe(),
+            config.longCtxGated(),
+            pinned,
+        )), cap);
 }
 
 /// Tokens of KV capacity this prefill reserves up front (#353). A multi-chunk prompt reserves
@@ -1058,17 +1077,17 @@ test "effectiveSsmCheckpointStride: checkpointing never sub-divides the prefill 
 
 // Bar: a stride boundary lands on a pass's end at every width, so no pass is cut short, including a pass that does not
 // divide the coarsened launch stride (a declared 3,584 or 1,536, a score-capped width).
-test "prefillSsmCheckpointStride: the stride is a whole number of passes, at every width" {
+test "prefillSsmCheckpointStride: under a model's own passes the stride is a whole number of passes; every other model keeps its stride" {
     const t = testing;
     // A 17,492-token prompt's loop (17,461 rows) at 3,584-row passes under the 8,192 launch width: 3,584 x 4 and 3,125.
-    try t.expectEqual(@as(usize, 10_752), prefillSsmCheckpointStride(256, 3584, 8192));
-    try t.expectEqual(@as(usize, 5), prefillChunkCount(17_461, 3584, true, prefillSsmCheckpointStride(256, 3584, 8192), 0, false, false));
+    try t.expectEqual(@as(usize, 10_752), prefillSsmCheckpointStride(256, 3584, 8192, true));
+    try t.expectEqual(@as(usize, 5), prefillChunkCount(17_461, 3584, true, prefillSsmCheckpointStride(256, 3584, 8192, true), 0, false, false));
     // An explicit 3,584 and a 1,536-row pass: no piece either.
-    try t.expectEqual(@as(usize, 5), prefillChunkCount(17_461, 3584, true, prefillSsmCheckpointStride(256, 3584, 3584), 0, false, false));
-    try t.expectEqual(@as(usize, 12), prefillChunkCount(17_461, 1536, true, prefillSsmCheckpointStride(256, 1536, 8192), 0, false, false));
-    // Every pass ends on a boundary or the prompt's end, warm offsets included.
+    try t.expectEqual(@as(usize, 5), prefillChunkCount(17_461, 3584, true, prefillSsmCheckpointStride(256, 3584, 3584, true), 0, false, false));
+    try t.expectEqual(@as(usize, 12), prefillChunkCount(17_461, 1536, true, prefillSsmCheckpointStride(256, 1536, 8192, true), 0, false, false));
+    // On a cold prompt every pass ends on a boundary or the prompt's end.
     for ([_]usize{ 512, 1536, 1792, 3584, 4096, 8192, 16_384 }) |w| {
-        const stride = prefillSsmCheckpointStride(256, w, 8192);
+        const stride = prefillSsmCheckpointStride(256, w, 8192, true);
         try t.expectEqual(@as(usize, 0), stride % w);
         try t.expect(stride >= effectiveSsmCheckpointStride(256, @max(w, 8192)));
         var pos: usize = 0;
@@ -1078,10 +1097,10 @@ test "prefillSsmCheckpointStride: the stride is a whole number of passes, at eve
             pos = end;
         }
     }
-    // A width that divides the coarsened stride keeps it; checkpoints off stays off.
-    for ([_]usize{ 512, 1024, 2048, 4096, 8192 }) |w| try t.expectEqual(effectiveSsmCheckpointStride(256, 8192), prefillSsmCheckpointStride(256, w, 8192));
-    try t.expectEqual(@as(usize, 16_384), prefillSsmCheckpointStride(16_384, 4096, 8192));
-    try t.expectEqual(@as(usize, 0), prefillSsmCheckpointStride(0, 3584, 8192));
+    // Every other model keeps the coarsened stride, a width that does not divide it included; checkpoints off stays off.
+    for ([_]usize{ 512, 1536, 3072, 4096, 8192 }) |w| try t.expectEqual(effectiveSsmCheckpointStride(256, @max(w, 8192)), prefillSsmCheckpointStride(256, w, 8192, false));
+    try t.expectEqual(@as(usize, 10_000), prefillSsmCheckpointStride(10_000, 4096, 8192, false));
+    try t.expectEqual(@as(usize, 0), prefillSsmCheckpointStride(0, 3584, 8192, true));
 }
 
 test "a vision prefill checkpoints SSM state like text" {

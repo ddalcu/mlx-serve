@@ -1157,14 +1157,18 @@ pub const PassHooks = extern struct {
     size: u32 = @sizeOf(PassHooks),
     /// At load: the widest prompt pass the model declares for a context of `context` tokens. A model whose pass is a
     /// fixed width returns it and reads nothing else; one whose pass grows with memory sizes it to `budget` with its own
-    /// `Bill.prefill_bytes`. `budget` is the serving budget: the ceiling less the weights, the served context's KV and
-    /// the hot cache. `explicit` is the launch's `--prefill-chunk` (0 = none): return it as given, lower only where the
-    /// forward cannot run it, never for memory. `ladder` is the widest rung of the engine's ladder whose pass fits
-    /// `budget`. The engine runs a declared width exactly when its pass fits `budget`, else the widest rung below it that
-    /// does. 0 = no passes of its own on this load: the ladder's chunk stands.
+    /// `Bill.prefill_bytes`. `budget` is the serving budget: the ceiling less the weights, the served context's KV (a
+    /// floor context's under an auto context) and the hot cache. `explicit` is the launch's `--prefill-chunk` (0 =
+    /// none), and with it `budget` is the largest u64: return it as given, lower only where the forward cannot run it.
+    /// `ladder` is the widest rung of the engine's ladder whose pass fits `budget`. The engine runs a declared width
+    /// exactly when its pass fits `budget`, else the widest rung below it that does. 0 = no passes of its own on this
+    /// load: the ladder's chunk stands.
     widest: *const fn (p: *const Parsed, budget: u64, context: u64, explicit: u32, ladder: u32) callconv(.c) u32,
     /// The chunk a prompt of `rows` rows runs at under the pinned pass `widest`; 0 = the engine's chunk.
     chunk: *const fn (p: *const Parsed, rows: u64, widest: u32) callconv(.c) u32,
+    /// The narrowest pass the model runs beside decoding streams: the engine's yield caps stop here (never above the
+    /// pin). 0 = none. Read it only when `size` reaches it (`ModelTable.passFloor`).
+    floor: u32 = 0,
 };
 
 /// A trunk tensor a drafter reads beside the trunk's forward.
@@ -1351,11 +1355,17 @@ pub const ModelTable = extern struct {
     /// it (`passHooks`).
     passes: ?*const PassHooks = null,
 
-    /// `passes`, or null from a plugin whose table ends before it.
+    /// `passes`, or null from a plugin whose table ends before it. A hook table from before `PassHooks.floor` serves.
     pub fn passHooks(t: *const ModelTable) ?*const PassHooks {
         if (t.size < @offsetOf(ModelTable, "passes") + @sizeOf(?*const PassHooks)) return null;
         const h = t.passes orelse return null;
-        return if (h.size >= @sizeOf(PassHooks)) h else null;
+        return if (h.size >= @offsetOf(PassHooks, "floor")) h else null;
+    }
+
+    /// `PassHooks.floor`, 0 from a model without passes or a hook table that ends before it.
+    pub fn passFloor(t: *const ModelTable) u32 {
+        const h = t.passHooks() orelse return 0;
+        return if (h.size >= @offsetOf(PassHooks, "floor") + @sizeOf(u32)) h.floor else 0;
     }
 };
 
@@ -1456,6 +1466,14 @@ test "abi plugin: a table that ends before passes, or leaves it null, plans no p
     t.size = @sizeOf(ModelTable);
     t.passes = null;
     try testing.expect(t.passHooks() == null);
+    // A hook table from before `floor` still serves, with no floor; one that sets it has it.
+    var old: PassHooks = .{ .widest = &H.widest, .chunk = &H.chunk, .floor = 3072 };
+    old.size = @offsetOf(PassHooks, "floor");
+    t.passes = &old;
+    try testing.expect(t.passHooks() == &old);
+    try testing.expectEqual(@as(u32, 0), t.passFloor());
+    old.size = @sizeOf(PassHooks);
+    try testing.expectEqual(@as(u32, 3072), t.passFloor());
 }
 
 test "abi plugin: unset generation defaults read as unset" {

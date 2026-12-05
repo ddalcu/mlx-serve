@@ -40,6 +40,7 @@ const dsparkPolicy = @import("../spec/dspark.zig").dsparkPolicy;
 const effectiveMtpHistoryWindow = @import("prefill_chunk.zig").effectiveMtpHistoryWindow;
 const effectivePrefillChunk = @import("prefill_chunk.zig").effectivePrefillChunk;
 const prefillSsmCheckpointStride = @import("prefill_chunk.zig").prefillSsmCheckpointStride;
+const promptChunkWidth = @import("prefill_chunk.zig").promptChunkWidth;
 const firstTokenLogprobs = @import("../sampling/logprobs.zig").firstTokenLogprobs;
 const lazyForward = @import("step.zig").lazyForward;
 const mtpBatchedExactGraph = @import("../spec/mtp/batched_graph.zig").mtpBatchedExactGraph;
@@ -232,16 +233,7 @@ pub fn initWithOptions(
     const total_ctx_for_chunk = options.ssm_checkpoint_pos_offset + prompt_ids.len;
     // A model that sizes its own prompt passes cuts the chunk loop's rows (the prompt less its logits row) at the width the
     // request was admitted at (`ModelTable.passes`).
-    const PREFILL_CHUNK: usize = xfm.config.passPrefillChunk(decodeShareCapped(options.pinned_prefill_chunk, options.decode_share_width_cap), prompt_ids.len -| 1) orelse
-        decodeShareCapped(xfm.config.cappedPrefillChunk(effectivePrefillChunk(
-            xfm.config.prefillScoreHeadDim(),
-            xfm.config.num_attention_heads,
-            total_ctx_for_chunk,
-            xfm.config.has_sliding_window,
-            xfm.config.isMoe(),
-            xfm.config.longCtxGated(),
-            options.pinned_prefill_chunk,
-        )), options.decode_share_width_cap);
+    const PREFILL_CHUNK: usize = promptChunkWidth(&xfm.config, options.pinned_prefill_chunk, options.decode_share_width_cap, prompt_ids.len -| 1, total_ctx_for_chunk);
     // Phase-level prefill instrumentation. Enabled at debug level OR via
     // diag prefill-trace (which forces the trace line at info).
     // Phase 0 of plan 04 — gives us a decomposed view of where cold prefill
@@ -283,10 +275,10 @@ pub fn initWithOptions(
     // llmprobe's cache-hit tests pin — verified green at coarse strides).
     // Coarsen against the UNCAPPED base chunk: the head_dim safety cap
     // above must not densify checkpoint spacing (16× more captures at
-    // 255K ctx otherwise). The stride is then a whole number of passes
-    // (`prefillSsmCheckpointStride`), so no boundary cuts a pass short.
+    // 255K ctx otherwise). Under a model's own passes the stride is then a
+    // whole number of passes (`prefillSsmCheckpointStride`).
     const ssm_cp_stride: usize = if (want_ssm_cp)
-        prefillSsmCheckpointStride(@intCast(options.ssm_checkpoint_stride), PREFILL_CHUNK, generate_mod.prefillCli().override)
+        prefillSsmCheckpointStride(@intCast(options.ssm_checkpoint_stride), PREFILL_CHUNK, generate_mod.prefillCli().override, xfm.config.pass_pinned)
     else
         0;
     // Absolute KV position of `prompt_ids[0]`. Warm-path callers (the

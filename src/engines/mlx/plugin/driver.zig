@@ -619,7 +619,7 @@ fn enginePlanned(cfg: *const ModelConfig, seq: usize, offset: usize, chunk: usiz
     const plan = @import("../generate/prefill_chunk.zig");
     const l = @import("../../../host/http/server.zig").launch();
     const model_stride = @import("../admission/hot_cache_plan.zig").effectiveSsmCheckpointStride(l.ssm_checkpoint_stride, l.prefix_cache_capacity, l.prefix_cache_ram_enabled, l.prefix_cache_disk_bytes);
-    const stride = plan.prefillSsmCheckpointStride(model_stride, chunk, gen.prefillCli().override);
+    const stride = plan.prefillSsmCheckpointStride(model_stride, chunk, gen.prefillCli().override, cfg.pass_pinned);
     var p = try plan.wholePromptPlan(std.testing.allocator, seq - offset, chunk, stride > 0, stride, offset, false, cfg.longCtxGated(), .{ .max = l.ssm_checkpoint_max });
     defer p.deinit(std.testing.allocator);
     return p.checkpoints.len;

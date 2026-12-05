@@ -45,6 +45,7 @@ pub const ssmCapturePos = @import("generate/prefill_chunk.zig").ssmCapturePos;
 pub const ssmLowAnchorEnd = @import("generate/prefill_chunk.zig").ssmLowAnchorEnd;
 pub const effectiveSsmCheckpointStride = @import("generate/prefill_chunk.zig").effectiveSsmCheckpointStride;
 pub const prefillSsmCheckpointStride = @import("generate/prefill_chunk.zig").prefillSsmCheckpointStride;
+pub const promptChunkWidth = @import("generate/prefill_chunk.zig").promptChunkWidth;
 pub const reservedPrefillTokens = @import("generate/prefill_chunk.zig").reservedPrefillTokens;
 pub const shouldCheckpointSsmPrefill = @import("generate/prefill_chunk.zig").shouldCheckpointSsmPrefill;
 pub const countSpliceRows = @import("generate/prefill_chunk.zig").countSpliceRows;

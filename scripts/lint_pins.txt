@@ -51,7 +51,10 @@ src/engines/mlx/admission/*.zig	    const seq: u64 = @max(kv_len, chunk);	the tr
 src/sdk/bill/prefill.zig	const kv_bytes: u64 = seq * kvBytesPerTokenAtBits(kv_per_tok, kv_bits);	the guard and auto-context bill KV through kvBytesPerTokenAtBits
 src/engines/mlx/admission/*.zig	(kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) *| ctx)	the guard and auto-context bill KV through kvBytesPerTokenAtBits
 src/engines/mlx/admission/*.zig	ctxCacheShare(ctxSizingCacheReserve(config), ceiling, active_mem, transient) +| transient	auto-context reserves the prefill transient once, never per token
-src/engines/mlx/prefill.zig	.pinned_prefill_chunk = companyPrefillChunk(req_prefill_chunk,	the prefill loop's width comes from the request's chosen chunk, never xfm.config
+src/engines/mlx/prefill.zig	const running = concurrentWidth(slot.model.config, req_prefill_chunk,	the prefill loop's width is the owner's running width of the request's chosen chunk, never xfm.config
+src/engines/mlx/prefill.zig	!companyPrefillChunk(	the running width has one owner (concurrentWidth): no reader applies a yield cap itself
+src/engines/mlx/generate/init.zig	!companyPrefillChunk(	the running width has one owner (concurrentWidth): no reader applies a yield cap itself
+src/engines/mlx/generate/prefill_chunk.zig	!companyPrefillChunk(	the running width has one owner (concurrentWidth): no reader applies a yield cap itself
 src/engines/mlx/prefill.zig	const pin = cfg.pinned_prefill_chunk;	the prefill width falls back to the model config's pin the guard billed
 src/engines/mlx/generate.zig	!xfm.config.pinned_prefill_chunk	the Transformer's config copy predates the pin; never read it there
 src/engines/mlx/admission/context.zig	pinPrefillChunk(config)	the prefill width is frozen before the static memory limit bills it
