@@ -729,6 +729,138 @@ fn matvecSpec(comptime kind: kernels.Kind, comptime ty: GgmlType, comptime out: 
     };
 }
 
+/// `runStarts`' kernel over sorted expert ids: shape (ids, experts, rows a tile). Integer in and out: each expert's
+/// first row (`offs`) and first tile (`tiles`), [experts + 1] each, exact against the counts.
+const RunStarts = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch,
+    shape: Shape = undefined,
+    ids: []u32 = &.{},
+    args: [1]mlx.mlx_array = undefined,
+
+    fn init(a: std.mem.Allocator, launch: *const metal.Launch) RunStarts {
+        return .{ .rig = metal.Rig.init(a), .launch = launch };
+    }
+
+    pub fn deinit(self: *RunStarts) void {
+        self.rig.a.free(self.ids);
+        self.rig.deinit();
+    }
+
+    /// `runStarts`' dispatch: one 256-thread group, both outputs int32 [E + 1], template args E then PER.
+    pub fn geometry(_: *const RunStarts, shape: Shape) ?metal.Geometry {
+        if (shape.n == 0 or shape.k == 0) return null;
+        const e1: c_int = @intCast(shape.n + 1);
+        var g = metal.Geometry{ .grid = .{ 256, 1, 1 }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{e1}, .int32);
+        g.out(&.{e1}, .int32);
+        g.int("E", shape.n);
+        g.int("PER", shape.k);
+        return g;
+    }
+
+    /// Sorted ids: spread over every expert (`.random`), piled into the last expert with the rest empty
+    /// (`.nonfinite`: the ids are integers, so the gate checks the empty-run edge), or every run a whole number
+    /// of tiles with empty experts between them (`.stress`).
+    pub fn prepare(self: *RunStarts, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        const a = self.rig.a;
+        self.shape = shape;
+        a.free(self.ids);
+        self.ids = &.{};
+        self.ids = try a.alloc(u32, shape.rows);
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const e: u32 = @intCast(shape.n);
+        for (self.ids, 0..) |*o, i| o.* = switch (fill) {
+            .random => rng.uintLessThan(u32, e),
+            .nonfinite => e - 1,
+            .stress => @intCast(@min(shape.n - 1, 2 * (i / shape.k))),
+        };
+        std.mem.sort(u32, self.ids, {}, std.sort.asc(u32));
+        self.rig.reset();
+        const v = try a.alloc(f64, shape.rows);
+        defer a.free(v);
+        for (v, self.ids) |*o, id| o.* = @floatFromInt(id);
+        self.args[0] = try self.rig.input(.uint32, &.{@intCast(shape.rows)}, v);
+        return true;
+    }
+
+    pub fn run(self: *RunStarts) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const RunStarts) usize {
+        return 2 * (self.shape.n + 1);
+    }
+
+    pub fn reference(self: *const RunStarts, want: []f64, mag: []f64) !void {
+        const e = self.shape.n;
+        const offs = want[0 .. e + 1];
+        const tiles = want[e + 1 ..];
+        offs[0] = 0;
+        tiles[0] = 0;
+        for (0..e) |x| {
+            var c: usize = 0;
+            for (self.ids) |id| c += @intFromBool(id == x);
+            offs[x + 1] = offs[x] + @as(f64, @floatFromInt(c));
+            tiles[x + 1] = tiles[x] + @as(f64, @floatFromInt((c + self.shape.k - 1) / self.shape.k));
+        }
+        @memcpy(mag, want);
+    }
+
+    /// The stated rule's proof on the `.nonfinite` fill (every id in the last expert): each output exactly its count.
+    pub fn check(self: *RunStarts, gate: spec.Gate) !?[]const u8 {
+        if (gate != .nonfinite) return null;
+        const a = self.rig.a;
+        const want = try a.alloc(f64, self.count());
+        defer a.free(want);
+        const mag = try a.alloc(f64, want.len);
+        defer a.free(mag);
+        try self.reference(want, mag);
+        const got = self.rig.outputBytes();
+        for (want, 0..) |w, i| if (spec.read(.u32, got, i) != w) return "an offset or tile count differs from the ids' counts";
+        return null;
+    }
+
+    /// The shipped wrapper on the same ids (the declared launch must be its launch).
+    fn wrapper(self: *RunStarts) ![]const u8 {
+        const idv = mlx.mlx_array_new_data(self.ids.ptr, &[_]c_int{@intCast(self.ids.len)}, 1, .uint32);
+        defer _ = mlx.mlx_array_free(idv);
+        var out: [2]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new() };
+        defer for (out) |o| {
+            _ = mlx.mlx_array_free(o);
+        };
+        try kernels.runStarts(idv, @intCast(self.shape.n), @intCast(self.shape.k), &out, self.rig.stream());
+        return self.rig.bytesOf(&out);
+    }
+};
+
+const run_starts_launch: metal.Launch = .{
+    .name = "gguf_run_starts",
+    .inputs = &.{"ids"},
+    .outputs = &.{ "offs", "tiles" },
+    .source = kernels.run_starts_source,
+    .tg_bytes = 0,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+const run_starts_name = "gguf run_starts";
+
+/// Served: a short prefill and a 2048-token chunk at Qwen4-35B-A3B's 256 experts, top-8; the gather fixtures' 8 experts.
+const run_starts_spec: spec.Spec = .{
+    .name = run_starts_name,
+    .accum = .none,
+    .depth = none,
+    .out = .u32,
+    .nan = .{ .stated = "integer ids in, integer offsets out: no output can be non-finite" },
+    .served = &.{
+        .{ .rows = 512, .n = 256, .k = kernels.RUN_TILE_ROWS },
+        .{ .rows = 16384, .n = 256, .k = kernels.RUN_TILE_ROWS },
+        .{ .rows = 125, .n = GATHER_EXPERTS, .k = kernels.RUN_TILE_ROWS },
+    },
+};
+
 pub fn register(set: *kc.Set) !void {
     const a = set.a;
     inline for (kernels.all_types) |ty| {
@@ -742,6 +874,7 @@ pub fn register(set: *kc.Set) !void {
     inline for (gather_types) |ty| inline for (.{ kernels.Kind.gather, kernels.Kind.gather_down_reduce, kernels.Kind.gather_nax, kernels.Kind.gather_nax_gu }) |kind| {
         try set.add(Gather, .init(a, &GatherLaunch(kind, ty).launch, kind, ty), gatherSpec(kind, ty), null);
     };
+    try set.add(RunStarts, .init(a, &run_starts_launch), run_starts_spec, null);
 }
 
 // ── tests ──
@@ -753,7 +886,7 @@ test "kernel contract gguf: each declared launch is the shipped wrapper's, byte 
     defer set.deinit();
     try register(&set);
     for (set.kernels.items) |k| {
-        if (std.mem.startsWith(u8, k.spec.name, "gguf gather")) continue;
+        if (std.mem.startsWith(u8, k.spec.name, "gguf gather") or std.mem.eql(u8, k.spec.name, run_starts_name)) continue;
         const g: *Gguf = @ptrCast(@alignCast(k.ctx));
         try std.testing.expect(try g.prepare(k.spec.served[0], .random, 7));
         try g.run();
@@ -782,5 +915,19 @@ test "kernel contract gguf gathers: each declared launch is the shipped wrapper'
         const theirs = try g.wrapper();
         if (!std.mem.eql(u8, ours, theirs)) std.debug.print("{s}: the declared launch differs from the wrapper's\n", .{k.spec.name});
         try std.testing.expectEqualSlices(u8, theirs, ours);
+    }
+}
+
+test "kernel contract gguf run_starts: the declared launch is the shipped wrapper's, byte for byte" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var rs = RunStarts.init(a, &run_starts_launch);
+    defer rs.deinit();
+    for (run_starts_spec.served) |shape| {
+        try std.testing.expect(try rs.prepare(shape, .random, 7));
+        try rs.run();
+        const ours = try a.dupe(u8, rs.rig.outputBytes());
+        defer a.free(ours);
+        try std.testing.expectEqualSlices(u8, try rs.wrapper(), ours);
     }
 }

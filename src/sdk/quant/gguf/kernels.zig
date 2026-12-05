@@ -564,7 +564,7 @@ fn gatherNax(ty: GgmlType, x_in: mlx.mlx_array, w: mlx.mlx_array, ids: mlx.mlx_a
     defer for (runs) |a| {
         _ = mlx.mlx_array_free(a);
     };
-    try runStarts(ids, e, 64, &runs, s);
+    try runStarts(ids, e, RUN_TILE_ROWS, &runs, s);
     const groups = @divFloor(n + 63, 64) + e;
     const x2 = try pairRows(x_in, n, in, s);
     defer _ = mlx.mlx_array_free(x2);
@@ -581,7 +581,7 @@ fn pairRows(x: mlx.mlx_array, n: c_int, in: c_int, s: mlx.mlx_stream) !mlx.mlx_a
 
 /// Over sorted expert ids [n] of a bank of e experts: `out[0]` [e + 1] each expert's first row, `out[1]` [e + 1] its
 /// first `per`-row piece (int32). On Metal, one 256-thread binary-search kernel avoids materializing an [n, e] bool matrix.
-fn runStarts(ids: mlx.mlx_array, e: c_int, per: c_int, out: *[2]mlx.mlx_array, s: mlx.mlx_stream) !void {
+pub fn runStarts(ids: mlx.mlx_array, e: c_int, per: c_int, out: *[2]mlx.mlx_array, s: mlx.mlx_stream) !void {
     if (mlx.metalKernelsAvailable() and e > 0 and per > 0) {
         const k = try runStartsKernel();
         const config = mlx.mlx_fast_metal_kernel_config_new();
@@ -643,6 +643,11 @@ fn runStarts(ids: mlx.mlx_array, e: c_int, per: c_int, out: *[2]mlx.mlx_array, s
     try mlx.check(mlx.mlx_array_set(&out[1], tiles.*));
 }
 
+/// `runStarts`' kernel source (the contract declares its launch from it).
+pub const run_starts_source = @embedFile("metal/kernels/run_starts.metal");
+/// The rows a `runStarts` tile covers: the NAX gathers' 64-row tile.
+pub const RUN_TILE_ROWS: c_int = 64;
+
 fn runStartsKernel() Error!mlx.mlx_fast_metal_kernel {
     const Cache = struct {
         var kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -654,7 +659,7 @@ fn runStartsKernel() Error!mlx.mlx_fast_metal_kernel {
     defer _ = mlx.mlx_vector_string_free(in_vec);
     const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
-    const k = mlx.mlx_fast_metal_kernel_new("gguf_run_starts", in_vec, out_vec, @embedFile("metal/kernels/run_starts.metal"), "", true, false);
+    const k = mlx.mlx_fast_metal_kernel_new("gguf_run_starts", in_vec, out_vec, run_starts_source, "", true, false);
     if (k.ctx == null) return error.MetalKernelCompileFailed;
     Cache.kernel = k;
     return k;
@@ -793,7 +798,7 @@ pub fn gatherNaxSwiGLU(gate: Info, up: Info, x: mlx.mlx_array, wg: mlx.mlx_array
     var ids32 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ids32);
     try mlx.check(mlx.mlx_astype(&ids32, ids, .uint32, s));
-    try runStarts(ids32, ws[0], 64, &runs, s);
+    try runStarts(ids32, ws[0], RUN_TILE_ROWS, &runs, s);
     const groups = @divFloor(n + 63, 64) + ws[0];
     const x2 = try pairRows(x, n, in, s);
     defer _ = mlx.mlx_array_free(x2);
