@@ -42,6 +42,7 @@ const simd_qmm = @import("../../../../sdk/blocks/qmm/simd_qmm.zig");
 const lane_qmm = @import("../../../../sdk/blocks/qmm/lane_qmm.zig");
 const ane_mod = @import("../../../../sdk/ane/offload.zig");
 const lilicorr_mod = @import("lilicorr.zig");
+const qmatmulBits = @import("../../../../sdk/blocks/linear/qmatmul.zig").qmatmulBits;
 
 const Weights = model_mod.Weights;
 const ModelConfig = model_mod.ModelConfig;
@@ -579,7 +580,7 @@ pub const DEFAULT_QUANT_BITS: u32 = 8;
 /// The lever was defaulted on at block 16, where the head was 10 ms of a
 /// 175 ms round; at block 5 it is under 2 ms of ~60 and the acceptance it
 /// costs is worth more than the bytes it saves; `bindWithDraftBits` selects a width for an A/B.
-pub const DEFAULT_DRAFT_HEAD_BITS: u32 = 0;
+pub const DEFAULT_DRAFT_HEAD_BITS: u32 = 4;
 /// Preferred affine group size, narrowed to 32 when 64 does not divide the
 /// contraction dim, dense when neither does.
 pub const QUANT_GROUP: u32 = 64;
@@ -1030,20 +1031,7 @@ pub const DflashModel = struct {
         if (self.own_lm_head) |*head| {
             out = try head.apply(x, self.s);
         } else if (self.draft_head) |*dh| {
-            out = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(out);
-            try mlx.check(mlx.mlx_quantized_matmul(
-                &out,
-                x,
-                dh.w,
-                dh.s,
-                dh.b,
-                true,
-                mlx.mlx_optional_int.some(@intCast(self.draft_head_group)),
-                mlx.mlx_optional_int.some(@intCast(self.draft_head_bits)),
-                "affine",
-                self.s,
-            ));
+            out = try qmatmulBits(x, dh.w, dh.s, dh.b, self.draft_head_bits, self.draft_head_group, .affine, self.s);
         } else if (target.config.draftVocab() > 0) {
             out = try target.lmHeadRowsForDraft(x, target.config.draftVocab());
         } else if (target.rht != null) {
@@ -1946,19 +1934,25 @@ pub const Lattice = struct {
 // pick the higher id (drafts only).
 // 256 threads: M1/M2 cap threadgroups below 1024 for kernels this heavy.
 const TOPK_SOURCE = kernelSource("kernels/spec/dflash_topk.metal");
+const TOPK_MERGE_SOURCE = kernelSource("kernels/spec/dflash_topk_merge.metal");
 var topk_kernel: ?mlx.mlx_fast_metal_kernel = null;
-const TopKKey = struct { m: c_int, v: c_int, k: c_int, dt: mlx.mlx_dtype };
+var topk_merge_kernel: ?mlx.mlx_fast_metal_kernel = null;
+const TopKKey = struct { m: c_int, v: c_int, k: c_int, nblk: c_int, dt: mlx.mlx_dtype };
 var topk_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
+var topk_merge_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
 var topk_key: ?TopKKey = null;
 
 /// Each row's top `k` of `logits` [1, M, V]: ids [1, M, k] int32 and values
 /// [1, M, k] f32, largest first. Null off the GPU or past 32 per row.
+/// Splits wide vocabularies (V >= 65536) across 64 threadgroups per row and
+/// merges their 64*k candidates in a second launch so all GPU cores work.
 pub fn topKRows(logits: mlx.mlx_array, k: usize, s: mlx.mlx_stream) !?[2]mlx.mlx_array {
     if (!mlx.streamIsGpu(s) or k == 0 or k > 32) return null;
     const sh = mlx.getShape(logits);
     const dt = mlx.mlx_array_dtype(logits);
     if (sh.len != 3 or sh[0] != 1 or sh[2] < 256 * @as(c_int, @intCast(k)) or (dt != .bfloat16 and dt != .float16 and dt != .float32)) return null;
-    const key = TopKKey{ .m = sh[1], .v = sh[2], .k = @intCast(k), .dt = dt };
+    const nblk: c_int = if (sh[2] >= 65536) 64 else 1;
+    const key = TopKKey{ .m = sh[1], .v = sh[2], .k = @intCast(k), .nblk = nblk, .dt = dt };
     if (topk_kernel == null) {
         const ins = [_][*:0]const u8{"logits"};
         const outs = [_][*:0]const u8{ "idx", "val" };
@@ -1970,18 +1964,48 @@ pub fn topKRows(logits: mlx.mlx_array, k: usize, s: mlx.mlx_stream) !?[2]mlx.mlx
         if (kern.ctx == null) return error.MetalKernelCompileFailed;
         topk_kernel = kern;
     }
+    if (nblk > 1 and topk_merge_kernel == null) {
+        const ins = [_][*:0]const u8{ "in_idx", "in_val" };
+        const outs = [_][*:0]const u8{ "idx", "val" };
+        const in_vec = mlx.mlx_vector_string_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_string_free(in_vec);
+        const out_vec = mlx.mlx_vector_string_new_data(&outs, outs.len);
+        defer _ = mlx.mlx_vector_string_free(out_vec);
+        const kern = mlx.mlx_fast_metal_kernel_new("msv_dflash_topk_merge", in_vec, out_vec, TOPK_MERGE_SOURCE, "", true, false);
+        if (kern.ctx == null) return error.MetalKernelCompileFailed;
+        topk_merge_kernel = kern;
+    }
     if (topk_key == null or !std.meta.eql(topk_key.?, key)) {
         if (topk_cfg) |c| _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        if (topk_merge_cfg) |c| _ = mlx.mlx_fast_metal_kernel_config_free(c);
         topk_cfg = null;
+        topk_merge_cfg = null;
         const cfg = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, key.m, key.k }, 3, .int32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, key.m, key.k }, 3, .float32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 256, key.m, 1));
+        if (nblk == 1) {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, key.m, key.k }, 3, .int32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, key.m, key.k }, 3, .float32));
+        } else {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ key.m, nblk, key.k }, 3, .int32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ key.m, nblk, key.k }, 3, .float32));
+        }
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 256 * nblk, key.m, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "V", key.v));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", key.k));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NBLK", nblk));
+        if (nblk > 1) {
+            const mcfg = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer _ = mlx.mlx_fast_metal_kernel_config_free(mcfg);
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(mcfg, &[_]c_int{ 1, key.m, key.k }, 3, .int32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(mcfg, &[_]c_int{ 1, key.m, key.k }, 3, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(mcfg, 256, key.m, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(mcfg, 256, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(mcfg, "K", key.k));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(mcfg, "NBLK", nblk));
+            topk_merge_cfg = mcfg;
+        }
         topk_cfg = cfg;
         topk_key = key;
     }
@@ -1991,11 +2015,25 @@ pub fn topKRows(logits: mlx.mlx_array, k: usize, s: mlx.mlx_stream) !?[2]mlx.mlx
     var outs = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outs);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, topk_kernel.?, vec, topk_cfg.?, s));
+    var stage1: [2]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new() };
+    errdefer for (stage1) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    for (&stage1, 0..) |*a, i| try mlx.check(mlx.mlx_vector_array_get(a, outs, i));
+    if (nblk == 1) return stage1;
+    defer for (stage1) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const mvec = mlx.mlx_vector_array_new_data(&stage1, stage1.len);
+    defer _ = mlx.mlx_vector_array_free(mvec);
+    var mouts = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(mouts);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&mouts, topk_merge_kernel.?, mvec, topk_merge_cfg.?, s));
     var out: [2]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new() };
     errdefer for (out) |a| {
         _ = mlx.mlx_array_free(a);
     };
-    for (&out, 0..) |*a, i| try mlx.check(mlx.mlx_vector_array_get(a, outs, i));
+    for (&out, 0..) |*a, i| try mlx.check(mlx.mlx_vector_array_get(a, mouts, i));
     return out;
 }
 

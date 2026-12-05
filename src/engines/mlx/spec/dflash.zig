@@ -1062,7 +1062,12 @@ pub fn dflashPolicyRows(self: *Generator, sel: *const dflash_mod.SelectedPath, m
     const pol = &self.dflash_pol.?;
     var p: [dflash_policy.MAX_DRAFTS]f32 = undefined;
     for (sel.conf[0..m_draft], p[0..m_draft]) |c, *out| out.* = pol.calib.probability(c);
-    const costs = dflash_policy.priorCosts(self.dflashPlainMs());
+    var costs = dflash_policy.priorCosts(self.dflashPlainMs());
+    // The assistant draft forward + head + selector is already paid on this round:
+    // include that sunk draft cost when choosing R so we don't discard usable drafts
+    // for R=1 (which still pays draft_ms + plain_ms for 1 token).
+    const draft_sunk = 0.30 * self.dflashPlainMs();
+    for (1..costs.len) |r| costs[r] += draft_sunk;
     return self.dflashRowsFor(p[0..m_draft], &costs);
 }
 

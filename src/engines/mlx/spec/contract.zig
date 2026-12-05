@@ -35,6 +35,16 @@ const topk_launch: metal.Launch = .{
     .m2 = 704,
 };
 
+const topk_merge_launch: metal.Launch = .{
+    .name = "msv_dflash_topk_merge",
+    .inputs = &.{ "in_idx", "in_val" },
+    .outputs = &.{ "idx", "val" },
+    .source = kernelSource("kernels/spec/dflash_topk_merge.metal"),
+    .tg_bytes = 2 * 8 * 32 * 4,
+    .m1 = 704,
+    .m2 = 704,
+};
+
 /// Threadgroup bytes: `sc_ord`, `sc_idx` [8 * 32].
 const top32_partial_launch: metal.Launch = .{
     .name = "msv_mtp_top32_partial",
@@ -188,12 +198,29 @@ const TopK = struct {
     pub fn geometry(self: *const TopK, shape: Shape) ?metal.Geometry {
         if (shape.k < 256 * self.kk) return null;
         const m: c_int = @intCast(shape.rows);
-        var g = metal.Geometry{ .grid = .{ 256, m, 1 }, .tg = .{ 256, 1, 1 } };
-        g.out(&.{ 1, m, @intCast(self.kk) }, .int32);
-        g.out(&.{ 1, m, @intCast(self.kk) }, .float32);
+        const nblk: c_int = if (shape.k >= 65536) 64 else 1;
+        var g = metal.Geometry{ .grid = .{ 256 * nblk, m, 1 }, .tg = .{ 256, 1, 1 } };
+        if (nblk == 1) {
+            g.out(&.{ 1, m, @intCast(self.kk) }, .int32);
+            g.out(&.{ 1, m, @intCast(self.kk) }, .float32);
+        } else {
+            g.out(&.{ m, nblk, @intCast(self.kk) }, .int32);
+            g.out(&.{ m, nblk, @intCast(self.kk) }, .float32);
+        }
         g.dtype("T", self.dt);
         g.int("V", shape.k);
         g.int("K", self.kk);
+        g.int("NBLK", nblk);
+        return g;
+    }
+
+    pub fn mergeGeometry(self: *const TopK, shape: Shape) metal.Geometry {
+        const m: c_int = @intCast(shape.rows);
+        var g = metal.Geometry{ .grid = .{ 256, m, 1 }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{ 1, m, @intCast(self.kk) }, .int32);
+        g.out(&.{ 1, m, @intCast(self.kk) }, .float32);
+        g.int("K", self.kk);
+        g.int("NBLK", 64);
         return g;
     }
 
@@ -213,6 +240,16 @@ const TopK = struct {
 
     pub fn run(self: *TopK) !void {
         try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+        if (self.shape.k >= 65536) {
+            var s0 = mlx.mlx_array_new();
+            var s1 = mlx.mlx_array_new();
+            _ = mlx.mlx_array_set(&s0, self.rig.outs.items[0]);
+            _ = mlx.mlx_array_set(&s1, self.rig.outs.items[1]);
+            defer _ = mlx.mlx_array_free(s0);
+            defer _ = mlx.mlx_array_free(s1);
+            const stage1 = [_]mlx.mlx_array{ s0, s1 };
+            try self.rig.launch(&topk_merge_launch, self.mergeGeometry(self.shape), &stage1);
+        }
     }
 
     pub fn count(self: *const TopK) usize {
