@@ -2968,7 +2968,7 @@ pub const HotPrefixCache = struct {
     fn cancelPendingModule(self: *HotPrefixCache, slot: *?PendingDiskFlush, reason: kv_disk_cache.DiskTier.ModuleCancellation) void {
         const p = if (slot.*) |*pp| pp else return;
         const m = p.module orelse return;
-        self.cancelModule(m, reason);
+        if (self.moduleExportOwed(m)) self.cancelModule(m, reason);
         p.deinit(self.allocator);
         slot.* = null;
     }
@@ -4796,10 +4796,6 @@ pub const HotPrefixCache = struct {
     }
 
     fn evictForAdmission(self: *HotPrefixCache, protect: ?u64) bool {
-        if (self.lruIndexWithFilter(protect, null, true)) |idx| {
-            self.evictAtWithCancellation(idx, "admitting a long prefill", .memory_pressure);
-            return true;
-        }
         if (self.finishing_disk) |p| if (p.module != null) {
             self.cancelPendingModule(&self.finishing_disk, .memory_pressure);
             self.disk_dirty = self.flushOwed();
@@ -4810,24 +4806,65 @@ pub const HotPrefixCache = struct {
             self.disk_dirty = self.flushOwed();
             return true;
         };
-        const idx = self.lruIndexWithFilter(protect, null, false) orelse return false;
+        const idx = self.lruIndexExcluding(protect, null) orelse return false;
         self.evictAtWithCancellation(idx, "admitting a long prefill", .memory_pressure);
         return true;
     }
 
-    /// Least-recently-used entry index, skipping the one whose `last_used` equals `protect`.
-    /// Prefers entries whose SSD module export is not in progress so count-cap and budget
-    /// evictions do not drop an active export while persisted entries remain.
+    const OwedMask = struct {
+        bits: [256]bool = @splat(false),
+        any: bool = false,
+
+        fn build(hc: *const HotPrefixCache) OwedMask {
+            var m: OwedMask = .{};
+            if (hc.disk == null) return m;
+            const n = @min(hc.entries.items.len, m.bits.len);
+            for (hc.entries.items[0..n], 0..) |*e, i| {
+                if (hc.entryExportOwed(e)) {
+                    m.bits[i] = true;
+                    m.any = true;
+                }
+            }
+            if (hc.entries.items.len > m.bits.len and !m.any) {
+                for (hc.entries.items[m.bits.len..]) |*e| {
+                    if (hc.entryExportOwed(e)) {
+                        m.any = true;
+                        break;
+                    }
+                }
+            }
+            return m;
+        }
+
+        fn isOwed(self: *const OwedMask, hc: *const HotPrefixCache, i: usize) bool {
+            if (!self.any) return false;
+            if (i < self.bits.len) return self.bits[i];
+            return hc.entryExportOwed(&hc.entries.items[i]);
+        }
+    };
+
+    /// Least-recently-used entry index, preferring non-exporting entries before
+    /// falling back to entries with an active SSD module export.
+    fn lruIndexExcluding(self: *const HotPrefixCache, protect: ?u64, incoming_key: ?u64) ?usize {
+        const owed = OwedMask.build(self);
+        if (!owed.any) return self.lruIndexWithMask(protect, incoming_key, false, &owed);
+        return self.lruIndexWithMask(protect, incoming_key, true, &owed) orelse
+            self.lruIndexWithMask(protect, incoming_key, false, &owed);
+    }
+
+    fn lruIndexWithFilter(self: *const HotPrefixCache, protect: ?u64, incoming_key: ?u64, skip_exporting: bool) ?usize {
+        const owed = if (skip_exporting) OwedMask.build(self) else OwedMask{};
+        return self.lruIndexWithMask(protect, incoming_key, skip_exporting, &owed);
+    }
+
+    /// Least-recently-used entry index, skipping the one whose `last_used` equals `protect`,
+    /// and (when `skip_exporting` is true) skipping entries whose SSD module export is still
+    /// `.registered` or `.exporting`.
     /// Workload-fair: only entries of the `cache_key` holding the most eligible entries
     /// (`incoming_key` counts as one more) are candidates, so a sweep evicts its own
     /// documents before another workload's conversation. One key = plain LRU. An entry idle past
     /// `stale_after_ms` goes first: a finished session's lone entry must not shield itself forever.
-    fn lruIndexExcluding(self: *const HotPrefixCache, protect: ?u64, incoming_key: ?u64) ?usize {
-        return self.lruIndexWithFilter(protect, incoming_key, true) orelse
-            self.lruIndexWithFilter(protect, incoming_key, false);
-    }
-
-    fn lruIndexWithFilter(self: *const HotPrefixCache, protect: ?u64, incoming_key: ?u64, skip_exporting: bool) ?usize {
+    fn lruIndexWithMask(self: *const HotPrefixCache, protect: ?u64, incoming_key: ?u64, skip_exporting: bool, owed: *const OwedMask) ?usize {
         var best: ?usize = null;
         var best_used: u64 = std.math.maxInt(u64);
         var max_count: usize = 0;
@@ -4835,7 +4872,7 @@ pub const HotPrefixCache = struct {
             const now = crt.monotonicMs();
             for (self.entries.items, 0..) |*e, i| {
                 if (e.checked_out_by != null) continue;
-                if (skip_exporting and self.entryExportOwed(e)) continue;
+                if (skip_exporting and owed.isOwed(self, i)) continue;
                 if (protect) |p| if (e.last_used == p) continue;
                 if (now - e.touched_ms > self.stale_after_ms and e.last_used < best_used) {
                     best_used = e.last_used;
@@ -4848,7 +4885,7 @@ pub const HotPrefixCache = struct {
         // checkpoint while rungs remain.
         for (self.entries.items, 0..) |*e, i| {
             if (e.checked_out_by != null) continue;
-            if (skip_exporting and self.entryExportOwed(e)) continue;
+            if (skip_exporting and owed.isOwed(self, i)) continue;
             if (protect) |p| if (e.last_used == p) continue;
             if (e.last_used >= best_used or !self.isModuleRung(i)) continue;
             if (e.last_used < best_used) {
@@ -4860,14 +4897,14 @@ pub const HotPrefixCache = struct {
         for (self.entries.items, 0..) |*e, i| {
             // Held by a live slot that owns its buffers: evicting it frees nothing.
             if (e.checked_out_by != null) continue;
-            if (skip_exporting and self.entryExportOwed(e)) continue;
+            if (skip_exporting and owed.isOwed(self, i)) continue;
             if (protect) |p| {
                 if (e.last_used == p) continue;
             }
             var count: usize = if (incoming_key != null and incoming_key.? == e.cache_key) 1 else 0;
-            for (self.entries.items) |*o| {
+            for (self.entries.items, 0..) |*o, j| {
                 if (o.checked_out_by != null or o.cache_key != e.cache_key) continue;
-                if (skip_exporting and self.entryExportOwed(o)) continue;
+                if (skip_exporting and owed.isOwed(self, j)) continue;
                 if (protect) |p| {
                     if (o.last_used == p) continue;
                 }
@@ -14063,8 +14100,8 @@ test "shutdown counts published module records" {
     try testing.expect(hc.disk.?.entryWholeOnDisk(id));
 }
 
-test "module eviction under byte budget and count cap prefers persisted entries over in-flight exports" {
-    // Bar: an entry already committed on SSD is evicted before an older entry whose module export is still in progress.
+test "module eviction under byte budget and count cap prefers non-exporting entries over in-flight exports" {
+    // Bar: a non-exporting entry (e.g. already committed on SSD) is evicted before an older entry whose module export is still in progress.
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var fake: ModuleFake = .{};
@@ -14135,8 +14172,7 @@ test "budget shrink and byte-budget commit keep parked exports when persisted en
     _ = try snap_b.put(&hc, binding, &.{});
     try ModuleDiskTest.finish(&hc, cpu);
 
-    // Commit P (in-flight export) and manually park it into finishing_disk via count-cap eviction of a 3rd entry?
-    // Simpler: evict P via evictAt so P moves into finishing_disk while A stays committed in entries.
+    // Park P into finishing_disk while one committed entry stays in RAM.
     _ = try snap_p.put(&hc, binding, &.{});
     const p_idx = hc.entries.items.len - 1;
     const id_p = hc.entries.items[p_idx].module.?.disk_id.?;
@@ -14173,42 +14209,52 @@ test "budget shrink and byte-budget commit keep parked exports when persisted en
     try testing.expect(hc.disk.?.entryWholeOnDisk(id_p2));
 }
 
-test "evictForAdmission evicts persisted entries before cancelling parked module exports" {
+test "evictForAdmission cancels parked holders first, then prefers non-exporting live entries" {
+    // Bar: admission drops already-evicted parked holders before reusable RAM entries,
+    // and among live entries evicts non-exporting ones before in-flight exports.
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var fake: ModuleFake = .{};
     var bound: plugin_driver.Bound = undefined;
     var xfm: transformer_mod.Transformer = undefined;
     const binding = fake.bind(&bound, &xfm);
-    var hc = try ModuleDiskTest.init(&tmp, 2);
+    var hc = try ModuleDiskTest.init(&tmp, 3);
     defer hc.deinit();
 
     const ids_a = ModuleDiskTest.ids(700);
+    const ids_b = ModuleDiskTest.ids(750);
     const ids_p = ModuleDiskTest.ids(800);
     var snap_a = ModuleDiskTest.snap(&fake, ids_a[0..512]);
+    var snap_b = ModuleDiskTest.snap(&fake, ids_b[0..512]);
     var snap_p = ModuleDiskTest.snap(&fake, ids_p[0..512]);
 
     const cpu = mlx.weightLoadStream();
     defer _ = mlx.mlx_stream_free(cpu);
 
+    // Persist A on SSD, leave B exporting in RAM, and park P in finishing_disk.
     _ = try snap_a.put(&hc, binding, &.{});
     try ModuleDiskTest.finish(&hc, cpu);
+    _ = try snap_b.put(&hc, binding, &.{});
+    const id_b = hc.entries.items[1].module.?.disk_id.?;
+    hc.entries.items[0].last_used = hc.bumpCounter();
     _ = try snap_p.put(&hc, binding, &.{});
-    const id_p = hc.entries.items[1].module.?.disk_id.?;
-    hc.evictAt(1, "test: park exporting entry");
+    const id_p = hc.entries.items[2].module.?.disk_id.?;
+    hc.evictAt(2, "test: park exporting entry");
     try testing.expect(hc.finishing_disk != null);
 
-    // First admission eviction takes persisted A and spares parked P.
-    try testing.expect(hc.evictForAdmission(null));
-    try testing.expectEqual(@as(usize, 0), hc.entries.items.len);
-    try testing.expect(hc.finishing_disk != null);
-    try testing.expectEqual(@as(u64, 0), hc.module_export_losses_total);
-
-    // Second admission eviction has no persisted entry left and cancels parked P.
+    // First admission eviction frees parked P before touching reusable RAM entries.
     try testing.expect(hc.evictForAdmission(null));
     try testing.expect(hc.finishing_disk == null);
-    try testing.expectEqual(@as(u64, 1), hc.module_export_losses_total);
+    try testing.expectEqual(@as(usize, 2), hc.entries.items.len);
     try testing.expect(!hc.disk.?.entryWholeOnDisk(id_p));
+
+    // Second admission eviction takes non-exporting A even though B has an older last_used.
+    try testing.expect(hc.evictForAdmission(null));
+    try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
+    try testing.expectEqual(@as(usize, 1), snap_a.frees);
+    try testing.expectEqual(@as(usize, 0), snap_b.frees);
+    try ModuleDiskTest.finish(&hc, cpu);
+    try testing.expect(hc.disk.?.entryWholeOnDisk(id_b));
 }
 
 const PromptCheckpoints = @import("../ssm/checkpoint.zig").PromptCheckpoints;
