@@ -71,6 +71,11 @@ struct ModelOverride: Equatable {
     /// `engine`: what serves the model ("mlx", "ane", "ds4", "llama"; the row's
     /// `engines` lists the choices). nil leaves it to the server.
     var engine: String?
+    /// `loop`: the sidecar folder the server loads the loop adapter from — "off", "auto", or a
+    /// folder (absolute, or relative to the model folder). `false` in the file reads as "off", like the server.
+    var loop: String?
+    /// `loop_depth`: the looped depth T (1–8); nil = the manifest's own.
+    var loopDepth: Int?
     /// `loopcd` as stored: a mode name (`LoopCdChoice`) or a tuned `{mode, omega, ref_pass}` object, kept as written.
     var loopCd: Any?
     /// `chat_template_kwargs`: variables handed to the model's Jinja template
@@ -123,6 +128,13 @@ struct ModelOverride: Equatable {
             if let b = a as? Bool { ane = b }
         }
         if let e = rest.removeValue(forKey: "engine") { engine = e as? String }
+        if let l = rest.removeValue(forKey: "loop") {
+            if let s = l as? String, !s.isEmpty { loop = s }
+            else if let b = l as? Bool, !b { loop = "off" }
+        }
+        if let d = rest.removeValue(forKey: "loop_depth") {
+            if let n = d as? Int, (1...8).contains(n) { loopDepth = n }
+        }
         loopCd = rest.removeValue(forKey: "loopcd")
         if let kw = rest.removeValue(forKey: "chat_template_kwargs") as? [String: Any] { templateKwargs = kw }
         // Only an object is the server's key; another shape stays in `extra` and survives untouched.
@@ -154,7 +166,7 @@ struct ModelOverride: Equatable {
     }
     /// True when any field the sheet edits is set.
     var hasSettings: Bool {
-        alias != nil || ctxSize != nil || kvQuant != nil || mtp != nil || mtpAcceptance != nil || mtpGreedyTail != nil || drafter != nil || int8Prefill != nil || ane != nil || engine != nil || loopCd != nil
+        alias != nil || ctxSize != nil || kvQuant != nil || mtp != nil || mtpAcceptance != nil || mtpGreedyTail != nil || drafter != nil || int8Prefill != nil || ane != nil || engine != nil || loop != nil || loopDepth != nil || loopCd != nil
             || !templateKwargs.isEmpty || configOverrides != nil || !generationDefaults.rules.isEmpty
     }
     var sortedKwargKeys: [String] { templateKwargs.keys.sorted() }
@@ -171,6 +183,8 @@ struct ModelOverride: Equatable {
         if let int8Prefill { out["int8_prefill"] = int8Prefill }
         if let ane { out["ane"] = ane }
         if let engine { out["engine"] = engine }
+        if let loop { out["loop"] = loop }
+        if let loopDepth { out["loop_depth"] = loopDepth }
         if let loopCd { out["loopcd"] = loopCd }
         if !templateKwargs.isEmpty { out["chat_template_kwargs"] = templateKwargs }
         if let c = configOverrides, let o = ConfigOverrides.object(c) { out["config_overrides"] = o }
@@ -206,7 +220,7 @@ struct ModelOverride: Equatable {
 
     static func == (a: ModelOverride, b: ModelOverride) -> Bool {
         a.alias == b.alias && a.ctxSize == b.ctxSize && a.kvQuant == b.kvQuant && a.mtp == b.mtp && a.mtpAcceptance == b.mtpAcceptance && a.mtpGreedyTail == b.mtpGreedyTail && a.drafter == b.drafter
-            && a.int8Prefill == b.int8Prefill && a.ane == b.ane && a.engine == b.engine && (a.loopCd as? NSObject) == (b.loopCd as? NSObject) && a.generationDefaults == b.generationDefaults
+            && a.int8Prefill == b.int8Prefill && a.ane == b.ane && a.engine == b.engine && a.loop == b.loop && a.loopDepth == b.loopDepth && (a.loopCd as? NSObject) == (b.loopCd as? NSObject) && a.generationDefaults == b.generationDefaults
             && a.configOverrides == b.configOverrides
             && NSDictionary(dictionary: a.templateKwargs).isEqual(to: b.templateKwargs)
             && NSDictionary(dictionary: a.extra).isEqual(to: b.extra)

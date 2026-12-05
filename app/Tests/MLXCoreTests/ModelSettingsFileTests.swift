@@ -222,6 +222,61 @@ final class ModelSettingsFileTests: XCTestCase {
         XCTAssertEqual(ContextIncreaseTarget.resolve(hasOverride: true), .modelSettings)
         XCTAssertEqual(ContextIncreaseTarget.resolve(hasOverride: false), .appSettings)
     }
+
+    /// The loop keys are the server's: `loop` (off/auto/a folder), `loop_depth` (T, 1–8) and
+    /// `loopcd` ride together; nil keys are absent from the written JSON.
+    func testLoopKeysRoundTripAndNilKeysStayAbsent() throws {
+        let path = tempPath()
+        var file = ModelSettingsFile()
+        var o = ModelOverride(ctxSize: 8192)
+        o.loop = "auto"
+        o.loopDepth = 3
+        o.loopCd = ["omega": 0.15, "ref": "first"]
+        file.set(o, for: "/m/a")
+        try file.save(path: path)
+
+        let text = try String(contentsOfFile: path, encoding: .utf8)
+        XCTAssertTrue(text.contains("\"loop\" : \"auto\""), text)
+        XCTAssertTrue(text.contains("\"loop_depth\" : 3"), text)
+        XCTAssertTrue(text.contains("\"loopcd\""), text)
+        XCTAssertTrue(text.contains("\"ref\" : \"first\""), text)
+
+        let loaded = try XCTUnwrap(ModelSettingsFile.load(path: path).override(for: "/m/a"))
+        XCTAssertEqual(loaded.loop, "auto")
+        XCTAssertEqual(loaded.loopDepth, 3)
+        let cd = try XCTUnwrap(loaded.loopCd as? [String: Any])
+        XCTAssertEqual(cd["omega"] as? Double, 0.15)
+        XCTAssertEqual(cd["ref"] as? String, "first")
+
+        var file2 = ModelSettingsFile()
+        file2.set(ModelOverride(ctxSize: 4096), for: "/m/b")
+        let path2 = tempPath()
+        try file2.save(path: path2)
+        let text2 = try String(contentsOfFile: path2, encoding: .utf8)
+        XCTAssertFalse(text2.contains("\"loop\""), text2)
+        XCTAssertFalse(text2.contains("\"loop_depth\""), text2)
+        XCTAssertFalse(text2.contains("\"loopcd\""), text2)
+    }
+
+    /// The loop keys decode like the server's (`model_settings.zig`): `false` reads as "off",
+    /// `true`, an empty string and an out-of-range depth read as unset, and a modeled key never
+    /// stays in `extra` beside its field.
+    func testLoopKeysDecodeLikeTheServerAndLeaveExtraAlone() throws {
+        XCTAssertEqual(ModelOverride(json: ["loop": "off"]).loop, "off")
+        XCTAssertEqual(ModelOverride(json: ["loop": "/packs/loop"]).loop, "/packs/loop")
+        XCTAssertEqual(ModelOverride(json: ["loop": false]).loop, "off", "false reads as off, like the server")
+        XCTAssertNil(ModelOverride(json: ["loop": true]).loop, "true finds no sidecar and reads as unset")
+        XCTAssertNil(ModelOverride(json: ["loop": ""]).loop)
+        XCTAssertEqual(ModelOverride(json: ["loop_depth": 8]).loopDepth, 8)
+        XCTAssertNil(ModelOverride(json: ["loop_depth": 0]).loopDepth)
+        XCTAssertNil(ModelOverride(json: ["loop_depth": 9]).loopDepth)
+        XCTAssertNil(ModelOverride(json: ["loop_depth": "3"]).loopDepth)
+
+        let o = ModelOverride(json: ["loop": "auto", "loop_depth": 2, "future_key": 7])
+        XCTAssertEqual(o.extra["future_key"] as? Int, 7, "an unknown key rides extra untouched")
+        XCTAssertNil(o.extra["loop"], "a modeled key must not stay in extra")
+        XCTAssertNil(o.extra["loop_depth"])
+    }
 }
 
 /// The gauge and the turn budget read the context the SERVER advertises for

@@ -83,6 +83,10 @@ struct ModelSettingsSheet: View {
     @State private var customValue = ""
     /// The `config_overrides` box, as typed; `override.configOverrides` only takes it while it is valid.
     @State private var configText = ""
+    /// The Loops section's ω field, as typed; `loopcd` takes it only while it is valid.
+    @State private var loopOmegaText = ""
+    /// The Loops section's ref picker: "" default, "first", "prev".
+    @State private var loopRef = ""
     @State private var busy = false
     /// The save reloads the model; the sheet stays up and shows the load until it is ready.
     @State private var reloading = false
@@ -147,6 +151,34 @@ struct ModelSettingsSheet: View {
     private var int8PrefillByDefault: Bool { ModelSettingsApply.int8PrefillByDefault(modelType: modelType) }
 
     private var hasLoopCdRoute: Bool { ModelSettingsApply.hasLoopCdRoute(modelType: modelType) }
+
+    /// The Loops section shows when the server's row advertises the loop adapter, or — when the
+    /// row has no capability (an older server, an unloaded stub) — the model is a Qwen4.
+    private var showsLoops: Bool {
+        ModelSettingsApply.loopGate(capabilities: live?.capabilities ?? [], modelType: modelType)
+    }
+
+    private var loopSidecar: Bool {
+        ModelSettingsApply.loopSidecarPresent(modelDir: request.path)
+    }
+
+    private var loopsEnabled: Bool {
+        ModelSettingsApply.loopControlsEnabled(sidecar: loopSidecar, loopSetting: override.loop)
+    }
+
+    private var loopReason: String? {
+        ModelSettingsApply.loopDisabledReason(sidecar: loopSidecar, loopSetting: override.loop)
+    }
+
+    private var omegaError: String? { ModelSettingsApply.loopOmegaRejection(loopOmegaText) }
+
+    private var loopPickerLabel: String {
+        switch override.loop {
+        case nil, "auto": "Auto-detect (loop/)"
+        case "off": "Off"
+        case let path?: (path as NSString).lastPathComponent
+        }
+    }
     private var rows: (mtp: Bool, acceptance: Bool) {
         if isGguf { return (false, false) }
         return ModelSettingsApply.mtpRows(available: mtpAvailable, mtp: override.mtp, dflash: bindsDflash)
@@ -174,6 +206,7 @@ struct ModelSettingsSheet: View {
         var n = isGguf ? 2 : 3
         if hasInt8PrefillRoute { n += 1 }
         if hasLoopCdRoute { n += 1 }
+        if showsLoops { n += 4 + (loopsEnabled ? 0 : 1) }
         if !engineChoices.isEmpty { n += 1 }
         if !isGguf { n += 2 + (specLine == nil ? 0 : 1) }
         if rows.acceptance { n += 2 }
@@ -219,6 +252,16 @@ struct ModelSettingsSheet: View {
         guard !key.isEmpty, let v = TemplateKwargs.parse(customValue) else { return }
         override.templateKwargs[key] = v
         customKey = ""; customValue = ""; addingCustom = false
+    }
+
+    private func pickLoopFolder() {
+        let panel = OpenPanel.make()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.message = "Choose the folder the model's loop sidecar lives in"
+        guard AppActivation.runModal(panel) == .OK, let url = panel.url else { return }
+        override.loop = url.path
     }
 
     private var footnote: String {
@@ -269,6 +312,58 @@ struct ModelSettingsSheet: View {
                         if let specLine {
                             Text(specLine).font(.app(.caption)).foregroundStyle(.secondary)
                         }
+                    }
+                }
+                if showsLoops {
+                    Section {
+                        LabeledContent("Loop adapter") {
+                            // Never disabled: the picker is how a custom folder gets set; the
+                            // reason row explains the inert rows below it.
+                            Menu(loopPickerLabel) {
+                                Button { override.loop = nil } label: { Text("Auto-detect (loop/)").font(.app(.body)) }
+                                Button { override.loop = "off" } label: { Text("Off").font(.app(.body)) }
+                                Button { pickLoopFolder() } label: { Text("Custom…").font(.app(.body)) }
+                            }
+                            .fixedSize()
+                        }
+                        if let loopReason {
+                            Text(verbatim: loopReason).font(.app(.caption)).foregroundStyle(.secondary)
+                        }
+                        LabeledContent {
+                            Stepper(value: Binding(
+                                get: { override.loopDepth ?? 0 },
+                                set: { override.loopDepth = $0 == 0 ? nil : $0 }), in: 0...8) {
+                                Text(override.loopDepth.map { String($0) } ?? "Manifest default").font(.app(.body))
+                            }
+                            .fixedSize()
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Loop depth (T)").font(.app(.body))
+                                Text("1–8 · unset uses the manifest").font(.app(.caption2)).foregroundStyle(.secondary)
+                            }
+                        }
+                        .disabled(!loopsEnabled)
+                        LabeledContent {
+                            TextField("value", text: $loopOmegaText, prompt: Text("Manifest default"))
+                                .font(.app(.body)).frame(width: 140)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("LoopCD ω").font(.app(.body))
+                                Text("≥ 0 · 0 = off · blank = manifest").font(.app(.caption2)).foregroundStyle(.secondary)
+                            }
+                        }
+                        .disabled(!loopsEnabled)
+                        Picker("LoopCD ref", selection: $loopRef) {
+                            Text("Default").tag("").font(.app(.body))
+                            ForEach(ModelSettingsApply.LoopRefChoice.allCases, id: \.rawValue) {
+                                Text($0.label).font(.app(.body)).tag($0.rawValue)
+                            }
+                        }
+                        .disabled(!loopsEnabled)
+                    } header: {
+                        Text("Loops").font(.app(.body))
+                    } footer: {
+                        Text("Auto-detect reads the model's loop/ folder; Off disables; a custom path points at another sidecar folder. ω pushes the final loop pass away from the reference pass and changes output. Applies on the next load (unload + reload, no restart).").font(.app(.body))
                     }
                 }
                 if rows.acceptance {
@@ -427,6 +522,9 @@ struct ModelSettingsSheet: View {
             if let configError {
                 Text(verbatim: configError).font(.app(.caption)).foregroundStyle(.red).padding(.horizontal, 16)
             }
+            if let omegaError {
+                Text(verbatim: omegaError).font(.app(.caption)).foregroundStyle(.red).padding(.horizontal, 16)
+            }
             if let error {
                 Text(error).font(.app(.caption)).foregroundStyle(.red).padding(.horizontal, 16)
             }
@@ -442,7 +540,7 @@ struct ModelSettingsSheet: View {
                 Button { Task { await save() } } label: { Text(L10n.text(plan == .restart ? "Save & Restart" : "Save"))
                     .font(.app(.body)) }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(busy || aliasError != nil || configError != nil)
+                    .disabled(busy || aliasError != nil || configError != nil || omegaError != nil)
             }
             .padding(16)
         }
@@ -452,6 +550,9 @@ struct ModelSettingsSheet: View {
             override = settingsFile.override(for: request.path) ?? ModelOverride()
             initialOverride = override
             configText = override.configOverrides ?? ""
+            let loopFields = ModelSettingsApply.loopCdFields(override.loopCd)
+            loopOmegaText = loopFields.omegaText
+            loopRef = loopFields.ref
             inheritedGeneration = (try? GenerationDefaultsFile.load()) ?? .init()
             packDrafter = DrafterGems.packDrafterFolder(modelDir: request.path)
             let gems = SpeculationSocketRow.gems(repoId: repoId, packDrafter: packDrafter, mtpAvailable: rows.mtp,
@@ -471,6 +572,14 @@ struct ModelSettingsSheet: View {
             socket.write(into: &override, gemPath: gemPath)
         }
         if bindsDflash { override.mtpAcceptance = nil; override.mtpGreedyTail = nil }
+        if showsLoops {
+            // Only the keys the fields set; an untouched save keeps a stored loopcd as written.
+            let ref = ModelSettingsApply.LoopRefChoice(rawValue: loopRef)?.rawValue
+            let omega: Double? = if case .set(let v) = ModelSettingsApply.loopOmegaEdit(loopOmegaText) { v } else { nil }
+            if omega != nil || ref != nil {
+                override.loopCd = ModelSettingsApply.loopCdObject(omega: omega, ref: ref)
+            }
+        }
         var file = ModelSettingsFile.load()
         file.set(override, for: request.path)
         do {
