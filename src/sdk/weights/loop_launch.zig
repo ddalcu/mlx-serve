@@ -120,6 +120,13 @@ pub fn launchNamespace(buf: []u8, model_dir: []const u8) ?[]const u8 {
     if (off or depth == 1) return null;
     const path = path_buf[0..path_len];
     if (path.len == 0 and depth == null and cd_omega == null and cd_ref == null) return null;
+    if (path.len == 0) {
+        if (model_dir.len == 0) return null;
+        var m_buf: [MAX_PATH + 32]u8 = undefined;
+        const manifest = std.fmt.bufPrint(&m_buf, "{s}/loop/loop_adapter_mlx.json", .{trimSlash(model_dir)}) catch return null;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        std.Io.Dir.cwd().access(io, manifest, .{}) catch return null;
+    }
 
     var h = std.hash.Wyhash.init(0x6c6f_6f70_6e73);
     h.update(path);
@@ -234,13 +241,17 @@ test "loop_launch: launchNamespace changes with depth, omega, and rewritten weig
     const root = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
     try tmp.dir.createDirPath(io, "a");
     try tmp.dir.createDirPath(io, "b");
+    try tmp.dir.createDirPath(io, "model_with_sidecar/loop");
     try tmp.dir.writeFile(io, .{ .sub_path = "a/loop_adapter_mlx.json", .data = "{\"format\":\"mlx_serve_looped_qwen4_exp_v1\"}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "a/loop_adapter_mlx.safetensors", .data = "aaaa" });
     try tmp.dir.writeFile(io, .{ .sub_path = "b/loop_adapter_mlx.safetensors", .data = "aaaa" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model_with_sidecar/loop/loop_adapter_mlx.json", .data = "{\"format\":\"mlx_serve_looped_qwen4_exp_v1\"}" });
     const dir_a = try std.fs.path.join(testing.allocator, &.{ root, "a" });
     defer testing.allocator.free(dir_a);
     const dir_b = try std.fs.path.join(testing.allocator, &.{ root, "b" });
     defer testing.allocator.free(dir_b);
+    const model_with_sidecar = try std.fs.path.join(testing.allocator, &.{ root, "model_with_sidecar" });
+    defer testing.allocator.free(model_with_sidecar);
     defer setLaunch("", .{});
 
     var b0: [64]u8 = undefined;
@@ -278,12 +289,18 @@ test "loop_launch: launchNamespace changes with depth, omega, and rewritten weig
     setLaunch("/models/base", .{ .path = dir_b, .depth = 3, .cd_omega = 0.15, .cd_ref = .first });
     try testing.expect(!std.mem.eql(u8, ns0, launchNamespace(&b5, "/models/base").?));
 
-    // Partial CLI override without --loop (path == "") produces non-null namespace when depth != 1 or cd_* set.
+    // Partial CLI override without --loop (path == "") returns null when no <model>/loop/loop_adapter_mlx.json exists,
+    // and non-null when the in-dir sidecar exists.
     setLaunch("/models/base", .{ .depth = 3 });
-    const ns_partial = launchNamespace(&b6, "/models/base") orelse return error.TestUnexpectedResult;
-    try testing.expect(std.mem.startsWith(u8, ns_partial, "loop-launch-"));
+    try testing.expect(launchNamespace(&b6, "/models/base") == null);
     setLaunch("/models/base", .{ .cd_omega = 0.2 });
-    try testing.expect(launchNamespace(&b6, "/models/base") != null);
+    try testing.expect(launchNamespace(&b6, "/models/base") == null);
+
+    setLaunch(model_with_sidecar, .{ .depth = 3 });
+    const ns_partial = launchNamespace(&b6, model_with_sidecar) orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.startsWith(u8, ns_partial, "loop-launch-"));
+    setLaunch(model_with_sidecar, .{ .cd_omega = 0.2 });
+    try testing.expect(launchNamespace(&b6, model_with_sidecar) != null);
 
     // Weights size change with unchanged mtime moves namespace.
     setLaunch("/models/base", .{ .path = dir_a, .depth = 3, .cd_omega = 0.15, .cd_ref = .first });

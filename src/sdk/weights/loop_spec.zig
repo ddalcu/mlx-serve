@@ -97,24 +97,6 @@ pub fn parseForwarded(arena_alloc: std.mem.Allocator, settings_json: []const u8)
     return out;
 }
 
-/// Return whether CLI or settings explicitly disabled loop auto-detection.
-pub fn isExplicitlyOff(cli: ?LaunchConfig, settings_json: []const u8) !bool {
-    if (cli) |c| if (c.off) return true;
-    const cli_path = if (cli) |c| c.path else "";
-    if (cli_path.len > 0) return false;
-    if (settings_json.len == 0) return false;
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const doc = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), settings_json, .{}) catch return error.InvalidLoopSetting;
-    if (doc != .object) return error.InvalidLoopSetting;
-    if (doc.object.get("loop")) |lv| switch (lv) {
-        .bool => |b| return !b,
-        .string => |s| return std.mem.eql(u8, s, "off"),
-        else => {},
-    };
-    return false;
-}
-
 pub const LoopOverrides = struct {
     off: bool = false,
     settings_path: ?[]const u8 = null,

@@ -246,16 +246,6 @@ pub const LoadedHost = struct {
     pub fn digest(self: *const LoadedHost) u64 {
         return self.meta.digest();
     }
-
-    pub fn digestAt(self: *const LoadedHost, depth: u32) u64 {
-        var h = std.crypto.hash.sha2.Sha256.init(.{});
-        const base = self.digest();
-        h.update(std.mem.asBytes(&base));
-        h.update(std.mem.asBytes(&depth));
-        var out: [32]u8 = undefined;
-        h.final(&out);
-        return std.mem.readInt(u64, out[0..8], .little) | 1;
-    }
 };
 
 pub fn parseManifest(a: std.mem.Allocator, json_bytes: []const u8, geom: Geometry) Error!Meta {
@@ -1251,7 +1241,6 @@ test "qwen4 loop manifest: valid v4 and sushi_compat bundles parse and map visit
     try testing.expectEqual(l_sushi.residentBytes(), l_rev.residentBytes());
     try testing.expectEqual(l_sushi.residentBytes(), l_raw.residentBytes());
     try testing.expect(l_sushi.digest() != l_mlx.digest());
-    try testing.expect(l_mlx.digestAt(2) != l_mlx.digestAt(3));
     for (0..2) |ps| {
         try testing.expectEqualSlices(f32, l_sushi.entry.gm[ps], l_mlx.entry.gm[ps]);
         try testing.expectEqualSlices(f32, l_sushi.entry.gm[ps], l_rev.entry.gm[ps]);

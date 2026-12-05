@@ -1506,6 +1506,8 @@ test "prefillRequestTerms: qwen4 MTP head KV is billed when MTP is on and zero w
     var cfg = qwen4ExpOomConfig();
     cfg.mtp_override = false;
     try t.expect(!mtpHeadBilled(&cfg));
+    cfg.mtp_override = null;
+    try t.expect(mtpHeadBilled(&cfg));
     const seq: u64 = 200_000;
     const chunk: u64 = 4096;
     const max_tokens: u64 = 8192;
@@ -1719,4 +1721,80 @@ test "a plugin's state per token joins the session and admission bills" {
     const own = statePerTokenBilled(&qwen4);
     qwen4.plugin = &binding;
     try t.expectEqual(own, statePerTokenBilled(&qwen4));
+}
+
+test "prefillRequestTerms: looped qwen4_exp charges zero MTP bytes even with mtp_on and scales head helpers by billedAttnLayerCount" {
+    const qsa_fused_off = qsaScoreFusedOffGuard();
+    defer qsa_fused_off.deinit();
+    const t = std.testing;
+    const saved_ov = transformer_mod.Transformer.mtp_head_kv_quant_override;
+    defer transformer_mod.Transformer.mtp_head_kv_quant_override = saved_ov;
+    transformer_mod.Transformer.mtp_head_kv_quant_override = false;
+    const saved_boot = http_server.launch().configured_kv_quant;
+    defer http_server.launch().configured_kv_quant = saved_boot;
+    http_server.launch().configured_kv_quant = transformer_mod.KVQuantConfig.affine(8);
+
+    const abi = @import("../../../abi/plugin.zig");
+    var base = qwen4ExpOomConfig();
+    base.mtp_override = null;
+    const stock_kv_per_tok = base.kvBytesPerToken();
+    const stock_ring = base.qsaRingBytes();
+    const stock_state = statePerTokenBilled(&base);
+    const stock_head_kv = mtpHeadKvBytesPerToken(&base);
+    const stock_head_ring = @import("bills.zig").mtpHeadQsaRingBytes(&base);
+    const stock_head_state = @import("bills.zig").mtpHeadStateBytesPerToken(&base);
+
+    const LoopMock = struct {
+        fn bill(_: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
+            const b = qwen4ExpOomConfig();
+            out.* = .{
+                .kv_per_token = b.kvBytesPerToken() * 2,
+                .fixed_slot_bytes = b.qsaRingBytes() * 2,
+                .state_per_token = statePerTokenBilled(&b) * 2,
+            };
+        }
+        fn layout(_: *const abi.Parsed, _: ?*const abi.LayerSpan, out: [*]abi.LayerCache, cap: u32) callconv(.c) u32 {
+            // 2x physical attn layers (24 instead of 12) across 96 visits.
+            const n = @min(cap, 96);
+            for (0..n) |i| {
+                out[i] = .{ .kind = if (i % 4 == 3) .full else .linear };
+            }
+            return n;
+        }
+    };
+    const cache_hooks: abi.CacheHooks = .{ .layout = &LoopMock.layout };
+    var table: abi.ModelTable = undefined;
+    table.size = @sizeOf(abi.ModelTable);
+    table.passes = null;
+    table.bill = &LoopMock.bill;
+    table.cache = &cache_hooks;
+
+    var binding: @import("../plugin/config.zig").Binding = .{ .table = &table };
+    binding.parsed.caps.long_ctx = true;
+    binding.parsed.shell.num_hidden_layers = 96;
+    binding.parsed.spec.mtp_layout = .none;
+    binding.readBillTerms();
+
+    var looped = base;
+    looped.plugin = &binding;
+    try t.expect(!mtpHeadBilled(&looped));
+
+    // Even if mtpHead* helpers are queried directly, dividing by billedAttnLayerCount avoids 2x inflation.
+    try t.expectEqual(stock_kv_per_tok * 2, looped.kvBytesPerToken());
+    try t.expectEqual(stock_ring * 2, looped.qsaRingBytes());
+    try t.expectEqual(stock_state * 2, statePerTokenBilled(&looped));
+    try t.expectEqual(stock_head_kv, mtpHeadKvBytesPerToken(&looped));
+    try t.expectEqual(stock_head_ring, @import("bills.zig").mtpHeadQsaRingBytes(&looped));
+    try t.expectEqual(stock_head_state, @import("bills.zig").mtpHeadStateBytesPerToken(&looped));
+
+    const seq: u64 = 200_000;
+    const chunk: u64 = 4096;
+    const max_tokens: u64 = 8192;
+    const kv_bits: u64 = 8;
+    const off = prefillRequestTerms(&looped, seq, max_tokens, kv_bits, chunk, .{ .mtp_on = false });
+    const on = prefillRequestTerms(&looped, seq, max_tokens, kv_bits, chunk, .{ .mtp_on = true });
+    try t.expectEqual(@as(u64, 0), on.mtp_head_kv_bytes);
+    try t.expectEqual(off.slot_fixed_kv_bytes, on.slot_fixed_kv_bytes);
+    try t.expectEqual(off.state_bytes, on.state_bytes);
+    try t.expectEqual(off.reserved_kv_bytes, on.reserved_kv_bytes);
 }

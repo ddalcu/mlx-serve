@@ -63,7 +63,7 @@ fn isPluginOnly(comptime name: []const u8) bool {
         "ngram_file",       "ngram_file_len",    "scaling_overrides",
         "scaling_window",   "thinks_by_default", "loop_path",
         "loop_configured",  "loop_depth",        "loop_cd_omega",
-        "loop_cd_ref",      "loop_meta",         "loop_digest",
+        "loop_cd_ref",      "loop_meta",
         "total_visits",     "loop_resident_bytes", "cache_ns_buf",
         "cache_ns_len",
     }) |n| {

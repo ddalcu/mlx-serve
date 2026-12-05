@@ -170,28 +170,18 @@ fn appendSettingsFields(w: *std.Io.Writer, o: model_settings.Override, emit_comm
     }
 }
 
-/// The `settings_json` a plugin's parse reads, from the pack's model settings it was looked up under:
-/// `stream_experts`, `loop`, `loop_depth`, and `loopcd`. Caller frees.
-fn parseSettingsOf(a: std.mem.Allocator, o: model_settings.Override) ![]const u8 {
-    var w: std.Io.Writer.Allocating = .init(a);
-    defer w.deinit();
-    var emit_comma = false;
-    try appendSettingsFields(&w.writer, o, &emit_comma);
-    if (!emit_comma) return a.dupe(u8, "");
-    return std.fmt.allocPrint(a, "{{{s}}}", .{w.written()});
-}
-
-/// Extends `parseSettingsOf` with `"model_dir"` and CLI `"cli_loop"` when loop configuration or
-/// an auto-detected `<model>/loop/loop_adapter_mlx.json` sidecar may apply. Caller frees `json`.
+/// The `settings_json` a plugin's parse reads, from the pack's model settings (`stream_experts`, `loop`,
+/// `loop_depth`, `loopcd`), plus `"model_dir"` and CLI `"cli_loop"` when loop configuration or an
+/// auto-detected `<model>/loop/loop_adapter_mlx.json` sidecar may apply. Caller frees `json`.
 fn parseSettingsFor(
     a: std.mem.Allocator,
     o: model_settings.Override,
     model_dir: []const u8,
-    dir: *const abi.PackDir,
+    dir: ?*const abi.PackDir,
 ) !struct { json: []const u8, has_user_settings: bool } {
     var loop_buf: [4096]u8 = undefined;
     const cli = if (model_dir.len > 0) loop_launch.launchFor(&loop_buf, model_dir) else null;
-    const has_dir_loop = dir.has("loop/loop_adapter_mlx.json");
+    const has_dir_loop = if (dir) |d| d.has("loop/loop_adapter_mlx.json") else false;
     const need_loop = (o.loop != null or o.loop_depth != null or o.loopcd != null or cli != null or has_dir_loop) and model_dir.len > 0;
 
     var w: std.Io.Writer.Allocating = .init(a);
@@ -550,22 +540,22 @@ test "plugin parse settings: the pack's stream_experts and loopcd, as the plugin
         .{ .o = .{ .loopcd = "\"hidden\"" }, .want = "{\"loopcd\":\"hidden\"}" },
         .{ .o = .{ .stream_experts = .on, .loopcd = "{\"mode\":\"logits\"}" }, .want = "{\"stream_experts\":true,\"loopcd\":{\"mode\":\"logits\"}}" },
     }) |k| {
-        const got = try parseSettingsOf(a, k.o);
-        defer a.free(got);
-        try testing.expectEqualStrings(k.want, got);
+        const got = try parseSettingsFor(a, k.o, "", null);
+        defer a.free(got.json);
+        try testing.expectEqualStrings(k.want, got.json);
     }
 }
 
 test "plugin parse settings: loop and loop_depth forward alongside loopcd with JSON escaping and CLI overrides" {
     const a = testing.allocator;
     const loop_path = "/tmp/my \"quoted\" \\adapter/with/very/long/path/past/128/bytes/0123456789012345678901234567890123456789012345678901234567890123456789";
-    const s = try parseSettingsOf(a, .{
+    const s = try parseSettingsFor(a, .{
         .loop = loop_path,
         .loop_depth = 3,
         .loopcd = "{\"mode\":\"hidden\",\"omega\":0.25,\"ref\":\"first\"}",
-    });
-    defer a.free(s);
-    const parsed = try std.json.parseFromSlice(std.json.Value, a, s, .{});
+    }, "", null);
+    defer a.free(s.json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, s.json, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings(loop_path, parsed.value.object.get("loop").?.string);
     try testing.expectEqual(@as(i64, 3), parsed.value.object.get("loop_depth").?.integer);

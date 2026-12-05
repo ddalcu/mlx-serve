@@ -746,7 +746,9 @@ test "qwen4_exp plugin: looped pack layout maps visits, sizes OwnSlot to visits,
     // residentBytes adds sidecar GPU resident bytes.
     var out: u64 = 0;
     try t.expect(residentBytes(&p, .{}, .{}, 1000, &out).isOk());
-    try t.expect(out > 1000);
+    // norm_s + norm_a + entry_a_t + entry_b_t + 2 * (gs_tanh + gm), each uploaded as F32.
+    const expected_loop_resident_bytes: u64 = (2 * hc_d + 2 * hc_d * rank + rank * hc_d + 2 * 2 * hc_d) * @sizeOf(f32);
+    try t.expectEqual(@as(u64, 1000) + expected_loop_resident_bytes, out);
 
     // OwnSlot and slotCaches size to m.visits (8) while m.cfg.num_hidden_layers remains physical (4).
     var m: Model = .{

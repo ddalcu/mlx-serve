@@ -262,7 +262,7 @@ fn submit(sch: *Scheduler, entry: *LoadedModel, cache: ?*prefix_cache_mod.HotPre
         .drafter = if (sidecar) entry.drafter else null,
         .dflash = if (sidecar) entry.dflash else null,
         .drafter_block_size = entry.drafter_block_size,
-        .enable_mtp = true,
+        .enable_mtp = entry.mtp != null,
         .mtp = entry.mtp,
         .mtp_depth = entry.mtp_depth,
     });

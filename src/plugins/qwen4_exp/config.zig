@@ -183,7 +183,6 @@ pub const Config = struct {
     loop_cd_omega: f32 = 0.0,
     loop_cd_ref: loop.CdRef = .prev,
     loop_meta: loop.Meta = .{},
-    loop_digest: u64 = 0,
     total_visits: u32 = 0,
     loop_resident_bytes: u64 = 0,
     cache_ns_buf: [96]u8 = @splat(0),
@@ -859,16 +858,6 @@ fn readDiskManifest(io: std.Io, dir_path: []const u8, geom: loop.Geometry) Parse
     return loop.loadManifestHost(io, gpa, dir_path, geom) catch |e| return mapLoopFsError(e);
 }
 
-fn loopDigestAtMeta(meta: loop.Meta, depth: u32) u64 {
-    var h = std.crypto.hash.sha2.Sha256.init(.{});
-    const base = meta.digest();
-    h.update(std.mem.asBytes(&base));
-    h.update(std.mem.asBytes(&depth));
-    var out: [32]u8 = undefined;
-    h.final(&out);
-    return std.mem.readInt(u64, out[0..8], .little) | 1;
-}
-
 fn formatLoopCacheNamespace(c: *Config) void {
     const ssm_prefix = if (c.ssm_state_f32) "gdn-f32-state-v1:" else "";
     const sha_prefix = std.fmt.bytesToHex(c.loop_meta.sha256[0..4], .lower);
@@ -932,8 +921,14 @@ fn parseLoop(c: *Config, dir: *const abi.PackDir, settings_json: []const u8, has
                 meta = host.meta;
                 resident_bytes = host.gpuResidentBytes();
             }
-        } else return;
-    } else return;
+        } else {
+            if (ov.depth != null or ov.cd_omega != null or ov.cd_ref != null) return error.LoopManifestInvalid;
+            return;
+        }
+    } else {
+        if (ov.depth != null or ov.cd_omega != null or ov.cd_ref != null) return error.LoopManifestInvalid;
+        return;
+    }
 
     const eff_depth = resolved_depth_ov orelse meta.num_passes;
     const total_visits = try loop.totalVisits(meta, c.num_hidden_layers, eff_depth);
@@ -949,7 +944,6 @@ fn parseLoop(c: *Config, dir: *const abi.PackDir, settings_json: []const u8, has
     c.loop_cd_omega = eff_omega;
     c.loop_cd_ref = eff_ref;
     c.loop_meta = meta;
-    c.loop_digest = loopDigestAtMeta(meta, eff_depth);
     c.total_visits = total_visits;
     c.loop_resident_bytes = if (eff_depth >= 2) resident_bytes else 0;
     if (c.isLoopActive()) formatLoopCacheNamespace(c);
@@ -1009,6 +1003,7 @@ pub fn facts(c: *Config) abi.Parsed {
         .spec_rollback = true,
         .images = c.qwen_vision,
         .video = c.qwen_vision,
+        .loop_adapter = true,
     };
     const s = &p.shell;
     s.* = .{
@@ -1200,7 +1195,8 @@ test "qwen4_exp config: the flat text pack parses with the family defaults and i
     try testing.expectEqual(@as(?u32, 20), c.gen_top_k);
     try testing.expect(!c.qwen_vision and !c.isFullLayer(0) and c.isFullLayer(1) and c.attnLayers() == 2);
     const p = facts(c);
-    try testing.expect(p.caps.batches_decode and p.caps.long_ctx and p.caps.moe and !p.caps.images and !p.caps.batch_per_slot_attn);
+    try testing.expect(p.caps.batches_decode and p.caps.long_ctx and p.caps.moe and !p.caps.images and !p.caps.batch_per_slot_attn and p.caps.loop_adapter);
+    try testing.expect(!(abi.Caps{}).loop_adapter);
     try testing.expectEqual(@as(u32, 1), p.shell.eos_count);
     try testing.expectEqual(@as(f32, 1.0), p.spec.policy.draft_temperature);
 }
@@ -1438,4 +1434,77 @@ test "qwen4_exp config: looped pack reports totalVisits layout, cache namespace,
     defer freeParsed(&p_off);
     try testing.expectEqual(@as(u32, 4), p_off.shell.num_hidden_layers);
     try testing.expect(p_off.caps.batches_decode);
+
+    // stub = true active loop reads manifest without loading safetensors (loop_resident_bytes == 0, visits == 8).
+    var p_stub: abi.Parsed = .{};
+    try testing.expect(parse(&pd, .of(tiny_text), .of(s_auto), null, true, &p_stub).isOk());
+    defer freeParsed(&p_stub);
+    try testing.expectEqual(@as(u32, 8), p_stub.shell.num_hidden_layers);
+    try testing.expectEqual(@as(u32, 8), p_stub.cache.ssm_state.entries);
+    try testing.expect(!p_stub.caps.batches_decode);
+    try testing.expect(p_stub.caps.loop_adapter);
+    try testing.expectEqual(abi.MtpLayout.none, p_stub.spec.mtp_layout);
+    try testing.expect(p_stub.cache.layout_namespace.len > "gdn-f32-state-v1".len);
+    try testing.expectEqual(@as(u64, 0), of(&p_stub).loop_resident_bytes);
+}
+
+test "qwen4_exp config: explicit loop overrides without sidecar fail with LoopManifestInvalid, and >128 visits fails" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const bare: fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = tiny_text }} };
+    const bare_dir = bare.packDir();
+
+    for ([_][]const u8{
+        "{\"loop_depth\":3}",
+        "{\"loopcd\":{\"omega\":0.15}}",
+        "{\"loopcd\":{\"ref\":\"first\"}}",
+        "{\"cli_loop\":{\"depth\":3}}",
+        "{\"cli_loop\":{\"cd_omega\":0.15}}",
+        "{\"cli_loop\":{\"cd_ref\":\"prev\"}}",
+    }) |bad_settings| {
+        var p: abi.Parsed = .{};
+        const v = parse(&bare_dir, .of(tiny_text), .of(bad_settings), null, false, &p);
+        try testing.expect(v.code == .failed and std.mem.indexOf(u8, v.why.slice(), "LoopManifestInvalid") != null and p.private == null);
+    }
+
+    // Explicit off still wins over loop_depth without a sidecar.
+    var p_off: abi.Parsed = .{};
+    try testing.expect(parse(&bare_dir, .of(tiny_text), .of("{\"loop\":\"off\",\"loop_depth\":3}"), null, false, &p_off).isOk());
+    defer freeParsed(&p_off);
+    try testing.expectEqual(@as(u32, 4), p_off.shell.num_hidden_layers);
+
+    // totalVisits > 128 through config.parse fails with LoopVisitsExceedLimit.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "wide_pack/loop");
+    const sidecar_144 = try makeTestLoopSidecar(a, 4, 64, 12, 36, 5, 0.0, "first");
+    defer {
+        a.free(sidecar_144.json);
+        a.free(sidecar_144.st);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "wide_pack/loop/loop_adapter_mlx.json", .data = sidecar_144.json });
+    try tmp.dir.writeFile(io, .{ .sub_path = "wide_pack/loop/loop_adapter_mlx.safetensors", .data = sidecar_144.st });
+    var rbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = rbuf[0..try tmp.dir.realPath(io, &rbuf)];
+    const wide_dir = try std.fs.path.join(a, &.{ root, "wide_pack" });
+    defer a.free(wide_dir);
+
+    const wide_cfg =
+        \\{"model_type":"qwen4_exp_text","vocab_size":128,"hidden_size":64,"num_hidden_layers":48,
+        \\ "num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"full_attention_interval":4,
+        \\ "linear_num_key_heads":2,"linear_num_value_heads":4,"linear_key_head_dim":16,"linear_value_head_dim":16,
+        \\ "num_experts":4,"num_experts_per_tok":2,"moe_intermediate_size":32,"shared_expert_intermediate_size":32,
+        \\ "eos_token_id":1,"max_position_embeddings":4096}
+    ;
+    const wide_mem: fixture.MemDir = .{ .files = &.{
+        .{ .name = "config.json", .bytes = wide_cfg },
+        .{ .name = "loop/loop_adapter_mlx.json", .bytes = sidecar_144.json },
+        .{ .name = "loop/loop_adapter_mlx.safetensors", .bytes = sidecar_144.st },
+    } };
+    const wide_pd = wide_mem.packDir();
+    const wide_settings = try std.fmt.allocPrint(a, "{{\"model_dir\":\"{s}\"}}", .{wide_dir});
+    defer a.free(wide_settings);
+    var p_wide: abi.Parsed = .{};
+    const v_wide = parse(&wide_pd, .of(wide_cfg), .of(wide_settings), null, true, &p_wide);
+    try testing.expect(v_wide.code == .failed and std.mem.indexOf(u8, v_wide.why.slice(), "LoopVisitsExceedLimit") != null and p_wide.private == null);
 }

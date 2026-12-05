@@ -157,7 +157,11 @@ pub const Caps = packed struct(u64) {
     /// `launchFor`) and fails when it cannot. Without it the host refuses a model the launch names adapters for, by
     /// name, before reading a weight: never served bare.
     lora: bool = false,
-    _: u29 = 0,
+    /// The load serves a looped-depth adapter (`--loop`, `--loop-depth`, `--loopcd-*`,
+    /// `sdk/weights/loop_launch.zig`). Without it the host refuses a model the launch names
+    /// loop flags for, by name, before reading a weight.
+    loop_adapter: bool = false,
+    _: u28 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -1413,7 +1417,7 @@ const testing = std.testing;
 test "abi plugin: caps fit one word with the generic defaults" {
     try testing.expectEqual(@as(usize, 8), @sizeOf(Caps));
     const c: Caps = .{};
-    try testing.expect(c.prefix_cache and c.batch_per_slot_attn and c.batch_pads_kv and !c.batches_decode);
+    try testing.expect(c.prefix_cache and c.batch_per_slot_attn and c.batch_pads_kv and !c.batches_decode and !c.loop_adapter);
 }
 
 test "abi plugin: an older plugin's caps word ends before prompt_last_row, which it reads unset" {

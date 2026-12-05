@@ -402,13 +402,17 @@ fn loadLoopRuntime(
     if (maybe_spec) |sp| {
         host = try loop.loadSidecarHost(io, a, sp.path, geom);
     } else if (cli == null or cli.?.path.len == 0) {
-        if (ov.settings_path != null) return null;
         const pdir = if (ctx) |c| c.dir else null;
-        if (pdir) |pd| {
-            if (!pd.has("loop/" ++ loop.manifest_filename)) return null;
-            host = try loop.loadSidecarFromPackDir(a, pd, geom);
-        } else return null;
-    } else return null;
+        if (ov.settings_path == null and pdir != null and pdir.?.has("loop/" ++ loop.manifest_filename)) {
+            host = try loop.loadSidecarFromPackDir(a, pdir.?, geom);
+        } else {
+            if (ov.depth != null or ov.cd_omega != null or ov.cd_ref != null) return error.LoopManifestInvalid;
+            return null;
+        }
+    } else {
+        if (ov.depth != null or ov.cd_omega != null or ov.cd_ref != null) return error.LoopManifestInvalid;
+        return null;
+    }
     defer host.deinit();
 
     const eff_depth = ov.depth orelse host.meta.num_passes;
@@ -728,4 +732,29 @@ test "qwen4_exp trunk_load: active loop uploads runtime and skips MTP; T=1 valid
     // 3. T=1 still rejects a corrupt sidecar.
     try writeTestLoopSidecar(io, a, tmp.dir, "loop", true);
     try testing.expectError(error.LoopSha256Mismatch, load(io, a, &cfg_t1, &w_t1, .{ .ctx = &ctx_t1 }));
+
+    // 4. Explicit loop override without any sidecar fails with LoopManifestInvalid.
+    var bare_tmp = testing.tmpDir(.{});
+    defer bare_tmp.cleanup();
+    for (pack_files) |f| try bare_tmp.dir.writeFile(io, .{ .sub_path = f.name, .data = f.bytes });
+    var bare_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const bare_dir = bare_buf[0..try bare_tmp.dir.realPath(io, &bare_buf)];
+    var bare_fs = try FsPackDir.open(io, bare_dir);
+    defer bare_fs.close();
+    const bare_pd = bare_fs.packDir();
+    var p_bare: plugin_abi.Parsed = .{};
+    try testing.expect(qconfig.parse(&bare_pd, .of(pack_files[0].bytes), .of("{}"), null, false, &p_bare).isOk());
+    defer qconfig.freeParsed(&p_bare);
+    var cfg_bare = try toModelConfig(a, qconfig.of(&p_bare), bare_dir);
+    defer cfg_bare.deinit(a);
+    var w_bare = try model.loadModelWeights(io, a, bare_dir, &cfg_bare, false);
+    defer w_bare.deinit();
+    model.resolveWeightPrefix(&cfg_bare, &w_bare);
+    const ctx_bare: plugin_abi.LoadCtx = .{
+        .model_dir = .of(bare_dir),
+        .dir = &bare_pd,
+        .parsed = &p_bare,
+        .settings_json = .of("{\"loop_depth\":3}"),
+    };
+    try testing.expectError(error.LoopManifestInvalid, load(io, a, &cfg_bare, &w_bare, .{ .ctx = &ctx_bare }));
 }

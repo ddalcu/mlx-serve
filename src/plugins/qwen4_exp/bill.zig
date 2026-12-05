@@ -239,4 +239,9 @@ test "qwen4_exp bill: looped pack scales slot billing by visits" {
     try t.expectEqual(b_loop.state_per_token, bills.statePerTokenBilled(&mc));
     try t.expectEqual(b_loop.ssm_checkpoint, mc.ssmCheckpointBytes());
     try t.expect(!bills.mtpHeadBilled(&mc));
+    const loop_terms_off = bills.prefillRequestTerms(&mc, 4096, 1024, 8, 2048, .{});
+    const loop_terms_on = bills.prefillRequestTerms(&mc, 4096, 1024, 8, 2048, .{ .mtp_on = true });
+    try t.expectEqual(@as(u64, 0), loop_terms_on.mtp_head_kv_bytes);
+    try t.expectEqual(loop_terms_off.slot_fixed_kv_bytes, loop_terms_on.slot_fixed_kv_bytes);
+    try t.expectEqual(loop_terms_off.state_bytes, loop_terms_on.state_bytes);
 }

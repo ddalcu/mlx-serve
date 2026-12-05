@@ -349,6 +349,7 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
             defer _ = mlx.mlx_array_free(full);
             const sh = mlx.getShape(full);
             var last = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(last);
             try mlx.check(mlx.mlx_slice(&last, full, &.{ 0, sh[1] - 1, 0 }, 3, &.{ 1, sh[1], sh[2] }, 3, &.{ 1, 1, 1 }, 3, self.s));
             out_logits[i] = last;
             done += 1;
@@ -764,6 +765,8 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     const total_visits: usize = if (lp_opt) |lp| try loop_mod.totalVisits(lp.meta, @intCast(n_layers), lp.effective_depth) else n_layers;
     if (entries.len < total_visits) return error.MissingSsmEntries;
 
+    var prof_linear_visits: u32 = 0;
+    var prof_attn_visits: u32 = 0;
     for (0..total_visits) |visit_idx| {
         const vi = loopVisitInfo(lp_opt, n_layers, visit_idx);
         const layer_idx = vi.layer_idx;
@@ -771,6 +774,10 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         const cache_li: u32 = @intCast(visit_idx);
         const lw = &ml[layer_idx];
         const entry = &entries[visit_idx];
+        switch (lw.attn) {
+            .linear => prof_linear_visits += 1,
+            .full => prof_attn_visits += 1,
+        }
 
         if (lp_opt) |lp| try loopBeforeVisit(self, lp, vi, &loop_st, &h, &pending, batch, seq_len);
 
@@ -876,7 +883,9 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     if (ctx.capture_stream_all != null or ctx.capture_hidden != null or ctx.capture_hidden_all != null) try self.hcFlush(&h, batch, seq_len, &pending);
     ctx.moe_seq_offset.* += @intCast(seq_len);
     dt.end(h);
-    prof.report(seq_len, @as(usize, @intCast(offset)) + @as(usize, @intCast(seq_len)), ctx.capture_ssm_seq, cfg.num_hidden_layers - cfg.attnCacheLayerCount(), cfg.attnCacheLayerCount());
+    const prof_linear: u32 = if (lp_opt != null) prof_linear_visits else cfg.num_hidden_layers - cfg.attnCacheLayerCount();
+    const prof_attn: u32 = if (lp_opt != null) prof_attn_visits else cfg.attnCacheLayerCount();
+    prof.report(seq_len, @as(usize, @intCast(offset)) + @as(usize, @intCast(seq_len)), ctx.capture_ssm_seq, prof_linear, prof_attn);
     Qwen4AttnProf.flush(seq_len, @as(usize, @intCast(offset)) + @as(usize, @intCast(seq_len)));
     if (ctx.capture_stream_all) |target| _ = mlx.mlx_array_set(target, h);
     // On this arch the spec "hidden" IS the pre-mixer stream: the MTP head

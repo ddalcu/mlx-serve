@@ -854,51 +854,54 @@ test "qwen4 loop ops: workspace entry v3 and v4 delta_rms_match match f64 refere
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
 
-    const b: c_int = 2;
-    const l: c_int = 3;
     const hc: u32 = 4;
     const d: u32 = 8;
-    const rows: usize = @intCast(b * l);
-    const shape = [_]c_int{ b, l, @intCast(hc * d) };
 
-    const anchor_raw = try a.alloc(f32, rows * hc * d);
-    defer a.free(anchor_raw);
-    fillPatternF32(anchor_raw, 11, 2.5);
-    const prev_raw = try a.alloc(f32, rows * hc * d);
-    defer a.free(prev_raw);
-    fillPatternF32(prev_raw, 22, 3.0);
+    for ([_][2]c_int{ .{ 1, 1 }, .{ 2, 3 } }) |bl| {
+        const b = bl[0];
+        const l = bl[1];
+        const rows: usize = @intCast(b * l);
+        const shape = [_]c_int{ b, l, @intCast(hc * d) };
 
-    for ([_]bool{ false, true }) |drm| {
-        for ([_]loop.SHatMode{ .rms_match, .mul_ref_rms }) |s_mode| {
-            for ([_]loop.WeightDtype{ .bfloat16, .float16 }) |wdt| {
-                var host = try makeTestHost(a, hc, d, 4, 3, s_mode, drm, .per_stream, wdt);
-                defer host.deinit();
+        const anchor_raw = try a.alloc(f32, rows * hc * d);
+        defer a.free(anchor_raw);
+        fillPatternF32(anchor_raw, 11, 2.5);
+        const prev_raw = try a.alloc(f32, rows * hc * d);
+        defer a.free(prev_raw);
+        fillPatternF32(prev_raw, 22, 3.0);
 
-                var rt = try LoopRuntime.loadFromHost(s, &host, 3, 0.15, .first);
-                defer rt.deinit();
-                try testing.expect(rt.isActive());
-                try testing.expect(rt.residentBytes() > 0);
+        for ([_]bool{ false, true }) |drm| {
+            for ([_]loop.SHatMode{ .rms_match, .mul_ref_rms }) |s_mode| {
+                for ([_]loop.WeightDtype{ .bfloat16, .float16 }) |wdt| {
+                    var host = try makeTestHost(a, hc, d, 4, 3, s_mode, drm, .per_stream, wdt);
+                    defer host.deinit();
 
-                for ([_]mlx.mlx_dtype{ .float32, .bfloat16 }) |dt| {
-                    const anc = try makeInputArray(a, s, &shape, anchor_raw, dt);
-                    defer _ = mlx.mlx_array_free(anc.arr);
-                    defer a.free(anc.ref_f64);
-                    const prv = try makeInputArray(a, s, &shape, prev_raw, dt);
-                    defer _ = mlx.mlx_array_free(prv.arr);
-                    defer a.free(prv.ref_f64);
+                    var rt = try LoopRuntime.loadFromHost(s, &host, 3, 0.15, .first);
+                    defer rt.deinit();
+                    try testing.expect(rt.isActive());
+                    try testing.expect(rt.residentBytes() > 0);
 
-                    for ([_]usize{ 1, 2 }) |pass| {
-                        const out = try rt.applyWorkspaceEntry(s, anc.arr, prv.arr, pass);
-                        defer _ = mlx.mlx_array_free(out);
+                    for ([_]mlx.mlx_dtype{ .float32, .bfloat16 }) |dt| {
+                        const anc = try makeInputArray(a, s, &shape, anchor_raw, dt);
+                        defer _ = mlx.mlx_array_free(anc.arr);
+                        defer a.free(anc.ref_f64);
+                        const prv = try makeInputArray(a, s, &shape, prev_raw, dt);
+                        defer _ = mlx.mlx_array_free(prv.arr);
+                        defer a.free(prv.ref_f64);
 
-                        try testing.expectEqual(dt, mlx.mlx_array_dtype(out));
-                        try testing.expectEqualSlices(c_int, &shape, mlx.getShape(out));
+                        for ([_]usize{ 1, 2 }) |pass| {
+                            const out = try rt.applyWorkspaceEntry(s, anc.arr, prv.arr, pass);
+                            defer _ = mlx.mlx_array_free(out);
 
-                        const got = try readAsF32(a, s, out);
-                        defer a.free(got);
-                        const want = try refWorkspaceEntry(a, &host, anc.ref_f64, prv.ref_f64, rows, pass);
-                        defer a.free(want);
-                        try checkParity(got, want, dt);
+                            try testing.expectEqual(dt, mlx.mlx_array_dtype(out));
+                            try testing.expectEqualSlices(c_int, &shape, mlx.getShape(out));
+
+                            const got = try readAsF32(a, s, out);
+                            defer a.free(got);
+                            const want = try refWorkspaceEntry(a, &host, anc.ref_f64, prv.ref_f64, rows, pass);
+                            defer a.free(want);
+                            try checkParity(got, want, dt);
+                        }
                     }
                 }
             }
@@ -912,56 +915,59 @@ test "qwen4 loop ops: cross pass mixer v3 and v4 delta_rms_match match f64 refer
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
 
-    const b: c_int = 2;
-    const l: c_int = 3;
     const hc: u32 = 4;
     const d: u32 = 8;
-    const rows: usize = @intCast(b * l);
-    const shape = [_]c_int{ b, l, @intCast(hc * d) };
 
-    const h_raw = try a.alloc(f32, rows * hc * d);
-    defer a.free(h_raw);
-    fillPatternF32(h_raw, 33, 2.0);
-    const m_raw = try a.alloc(f32, rows * hc * d);
-    defer a.free(m_raw);
-    fillPatternF32(m_raw, 44, 3.5);
+    for ([_][2]c_int{ .{ 1, 1 }, .{ 2, 3 } }) |bl| {
+        const b = bl[0];
+        const l = bl[1];
+        const rows: usize = @intCast(b * l);
+        const shape = [_]c_int{ b, l, @intCast(hc * d) };
 
-    for ([_]bool{ false, true }) |drm| {
-        var host = try makeTestHost(a, hc, d, 4, 3, .rms_match, drm, .per_stream, .bfloat16);
-        defer host.deinit();
+        const h_raw = try a.alloc(f32, rows * hc * d);
+        defer a.free(h_raw);
+        fillPatternF32(h_raw, 33, 2.0);
+        const m_raw = try a.alloc(f32, rows * hc * d);
+        defer a.free(m_raw);
+        fillPatternF32(m_raw, 44, 3.5);
 
-        var rt = try LoopRuntime.loadFromHost(s, &host, 3, 0.15, .first);
-        defer rt.deinit();
+        for ([_]bool{ false, true }) |drm| {
+            var host = try makeTestHost(a, hc, d, 4, 3, .rms_match, drm, .per_stream, .bfloat16);
+            defer host.deinit();
 
-        for ([_]mlx.mlx_dtype{ .float32, .bfloat16 }) |dt| {
-            const h_in = try makeInputArray(a, s, &shape, h_raw, dt);
-            defer _ = mlx.mlx_array_free(h_in.arr);
-            defer a.free(h_in.ref_f64);
-            const m_in = try makeInputArray(a, s, &shape, m_raw, dt);
-            defer _ = mlx.mlx_array_free(m_in.arr);
-            defer a.free(m_in.ref_f64);
+            var rt = try LoopRuntime.loadFromHost(s, &host, 3, 0.15, .first);
+            defer rt.deinit();
 
-            for ([_]usize{ 1, 2 }) |pass| {
-                const out = try rt.applyCrossPassMixer(s, h_in.arr, m_in.arr, 15, pass);
-                defer _ = mlx.mlx_array_free(out);
-                try testing.expectEqual(dt, mlx.mlx_array_dtype(out));
-                try testing.expectEqualSlices(c_int, &shape, mlx.getShape(out));
+            for ([_]mlx.mlx_dtype{ .float32, .bfloat16 }) |dt| {
+                const h_in = try makeInputArray(a, s, &shape, h_raw, dt);
+                defer _ = mlx.mlx_array_free(h_in.arr);
+                defer a.free(h_in.ref_f64);
+                const m_in = try makeInputArray(a, s, &shape, m_raw, dt);
+                defer _ = mlx.mlx_array_free(m_in.arr);
+                defer a.free(m_in.ref_f64);
 
-                const got = try readAsF32(a, s, out);
-                defer a.free(got);
-                const want = try refCrossPassMixer(a, &host, h_in.ref_f64, m_in.ref_f64, rows, 15, pass);
-                defer a.free(want);
-                try checkParity(got, want, dt);
+                for ([_]usize{ 1, 2 }) |pass| {
+                    const out = try rt.applyCrossPassMixer(s, h_in.arr, m_in.arr, 15, pass);
+                    defer _ = mlx.mlx_array_free(out);
+                    try testing.expectEqual(dt, mlx.mlx_array_dtype(out));
+                    try testing.expectEqualSlices(c_int, &shape, mlx.getShape(out));
+
+                    const got = try readAsF32(a, s, out);
+                    defer a.free(got);
+                    const want = try refCrossPassMixer(a, &host, h_in.ref_f64, m_in.ref_f64, rows, 15, pass);
+                    defer a.free(want);
+                    try checkParity(got, want, dt);
+                }
+
+                // Non-mixer layer passes through unchanged.
+                const passthrough = try rt.applyCrossPassMixer(s, h_in.arr, m_in.arr, 14, 1);
+                defer _ = mlx.mlx_array_free(passthrough);
+                const got_pt = try readAsF32(a, s, passthrough);
+                defer a.free(got_pt);
+                const h_f32 = try readAsF32(a, s, h_in.arr);
+                defer a.free(h_f32);
+                try testing.expectEqualSlices(f32, h_f32, got_pt);
             }
-
-            // Non-mixer layer passes through unchanged.
-            const passthrough = try rt.applyCrossPassMixer(s, h_in.arr, m_in.arr, 14, 1);
-            defer _ = mlx.mlx_array_free(passthrough);
-            const got_pt = try readAsF32(a, s, passthrough);
-            defer a.free(got_pt);
-            const h_f32 = try readAsF32(a, s, h_in.arr);
-            defer a.free(h_f32);
-            try testing.expectEqualSlices(f32, h_f32, got_pt);
         }
     }
 }

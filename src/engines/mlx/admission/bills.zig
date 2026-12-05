@@ -431,23 +431,23 @@ pub fn retainedSsmCheckpointBytes(config: *const model_mod.ModelConfig, seq: u64
 /// billed once per request when MTP is on. It was resident and unbilled before.
 pub fn mtpHeadKvBytesPerToken(config: *const model_mod.ModelConfig) u64 {
     if (!config.longCtxGated()) return 0;
-    const n = config.attnCacheLayerCount();
+    const n = billedAttnLayerCount(config);
     if (n == 0) return 0;
     const head_cfg = transformer_mod.Transformer.qwen4MtpHeadKvConfig(configuredKvQuantFor(config));
     const bits: u64 = if (head_cfg.scheme == .off) 16 else head_cfg.bits;
     return kvBytesPerTokenAtBits(config.kvBytesPerToken() / n, bits);
 }
 
-fn mtpHeadQsaRingBytes(config: *const model_mod.ModelConfig) u64 {
+pub fn mtpHeadQsaRingBytes(config: *const model_mod.ModelConfig) u64 {
     if (!config.longCtxGated()) return 0;
-    const n = config.attnCacheLayerCount();
+    const n = billedAttnLayerCount(config);
     if (n == 0) return 0;
     return config.qsaRingBytes() / n;
 }
 
-fn mtpHeadStateBytesPerToken(config: *const model_mod.ModelConfig) u64 {
+pub fn mtpHeadStateBytesPerToken(config: *const model_mod.ModelConfig) u64 {
     if (!config.longCtxGated()) return 0;
-    const n = config.attnCacheLayerCount();
+    const n = billedAttnLayerCount(config);
     if (n == 0) return 0;
     return statePerTokenBilled(config) / n;
 }
@@ -488,7 +488,7 @@ pub fn prefillRequestTerms(config: *const model_mod.ModelConfig, seq: u64, max_t
     const reserved = @max(reservedCacheTokens(seq, max_tokens, chunk, getEffectiveContextLength(config)), seq);
     // Only the headroom is new here: the prompt's own rows are already billed.
     const kv_per_tok = kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits);
-    const mtp_on = warm.mtp_on;
+    const mtp_on = warm.mtp_on and mtpHeadBilled(config);
     const head_per_tok: u64 = if (mtp_on) mtpHeadKvBytesPerToken(config) else 0;
     const head_qsa_ring: u64 = if (mtp_on) mtpHeadQsaRingBytes(config) else 0;
     const head_state_per_tok: u64 = if (mtp_on) mtpHeadStateBytesPerToken(config) else 0;
