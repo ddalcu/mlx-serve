@@ -39,7 +39,7 @@ const dsparkEnabled = @import("../spec/dspark.zig").dsparkEnabled;
 const dsparkPolicy = @import("../spec/dspark.zig").dsparkPolicy;
 const effectiveMtpHistoryWindow = @import("prefill_chunk.zig").effectiveMtpHistoryWindow;
 const effectivePrefillChunk = @import("prefill_chunk.zig").effectivePrefillChunk;
-const effectiveSsmCheckpointStride = @import("prefill_chunk.zig").effectiveSsmCheckpointStride;
+const prefillSsmCheckpointStride = @import("prefill_chunk.zig").prefillSsmCheckpointStride;
 const firstTokenLogprobs = @import("../sampling/logprobs.zig").firstTokenLogprobs;
 const lazyForward = @import("step.zig").lazyForward;
 const mtpBatchedExactGraph = @import("../spec/mtp/batched_graph.zig").mtpBatchedExactGraph;
@@ -283,10 +283,10 @@ pub fn initWithOptions(
     // llmprobe's cache-hit tests pin — verified green at coarse strides).
     // Coarsen against the UNCAPPED base chunk: the head_dim safety cap
     // above must not densify checkpoint spacing (16× more captures at
-    // 255K ctx otherwise). nextChunkEnd already shortens a chunk to land
-    // on stride boundaries, so a capped chunk stays compatible.
+    // 255K ctx otherwise). The stride is then a whole number of passes
+    // (`prefillSsmCheckpointStride`), so no boundary cuts a pass short.
     const ssm_cp_stride: usize = if (want_ssm_cp)
-        effectiveSsmCheckpointStride(@intCast(options.ssm_checkpoint_stride), @max(PREFILL_CHUNK, generate_mod.prefillCli().override))
+        prefillSsmCheckpointStride(@intCast(options.ssm_checkpoint_stride), PREFILL_CHUNK, generate_mod.prefillCli().override)
     else
         0;
     // Absolute KV position of `prompt_ids[0]`. Warm-path callers (the
