@@ -2856,11 +2856,9 @@ pub const HotPrefixCache = struct {
         }
         if (self.residentBytes() > limit) {
             self.cancelPendingModule(&self.finishing_disk, .memory_pressure);
-            self.disk_dirty = self.flushOwed();
         }
         if (self.residentBytes() > limit) {
             self.cancelPendingModule(&self.pending_disk, .memory_pressure);
-            self.disk_dirty = self.flushOwed();
         }
         while (self.residentBytes() > limit) {
             const idx = self.lruIndexWithFilter(null, incoming_key, false) orelse return false;
@@ -2972,12 +2970,13 @@ pub const HotPrefixCache = struct {
         self.cancelModule(m, reason);
         p.deinit(self.allocator);
         slot.* = null;
+        // A cancelled export is no longer owed: the idle loop must not keep a write it cannot make.
+        self.disk_dirty = self.flushOwed();
     }
 
     fn cancelPendingModules(self: *HotPrefixCache, reason: kv_disk_cache.DiskTier.ModuleCancellation) void {
         self.cancelPendingModule(&self.finishing_disk, reason);
         self.cancelPendingModule(&self.pending_disk, reason);
-        self.disk_dirty = self.flushOwed();
     }
 
     fn cancelModuleExports(self: *HotPrefixCache, reason: kv_disk_cache.DiskTier.ModuleCancellation) void {
@@ -4799,12 +4798,10 @@ pub const HotPrefixCache = struct {
     fn evictForAdmission(self: *HotPrefixCache, protect: ?u64) bool {
         if (self.finishing_disk) |p| if (p.module != null) {
             self.cancelPendingModule(&self.finishing_disk, .memory_pressure);
-            self.disk_dirty = self.flushOwed();
             return true;
         };
         if (self.pending_disk) |p| if (p.module != null) {
             self.cancelPendingModule(&self.pending_disk, .memory_pressure);
-            self.disk_dirty = self.flushOwed();
             return true;
         };
         const idx = self.lruIndexExcluding(protect, null) orelse return false;
@@ -4812,51 +4809,11 @@ pub const HotPrefixCache = struct {
         return true;
     }
 
-    /// Bitmask of entries with an in-flight SSD module export; entries past 256 fall back to live lookup.
-    const OwedMask = struct {
-        bits: [256]bool = @splat(false),
-        any: bool = false,
-
-        fn build(hc: *const HotPrefixCache) OwedMask {
-            var m: OwedMask = .{};
-            if (hc.disk == null) return m;
-            const n = @min(hc.entries.items.len, m.bits.len);
-            for (hc.entries.items[0..n], 0..) |*e, i| {
-                if (hc.entryExportOwed(e)) {
-                    m.bits[i] = true;
-                    m.any = true;
-                }
-            }
-            if (hc.entries.items.len > m.bits.len and !m.any) {
-                for (hc.entries.items[m.bits.len..]) |*e| {
-                    if (hc.entryExportOwed(e)) {
-                        m.any = true;
-                        break;
-                    }
-                }
-            }
-            return m;
-        }
-
-        fn isOwed(self: *const OwedMask, hc: *const HotPrefixCache, i: usize) bool {
-            if (!self.any) return false;
-            if (i < self.bits.len) return self.bits[i];
-            return hc.entryExportOwed(&hc.entries.items[i]);
-        }
-    };
-
     /// Least-recently-used entry index, preferring non-exporting entries before
     /// falling back to entries with an active SSD module export.
     fn lruIndexExcluding(self: *const HotPrefixCache, protect: ?u64, incoming_key: ?u64) ?usize {
-        const owed = OwedMask.build(self);
-        if (!owed.any) return self.lruIndexWithMask(protect, incoming_key, false, &owed);
-        return self.lruIndexWithMask(protect, incoming_key, true, &owed) orelse
-            self.lruIndexWithMask(protect, incoming_key, false, &owed);
-    }
-
-    fn lruIndexWithFilter(self: *const HotPrefixCache, protect: ?u64, incoming_key: ?u64, skip_exporting: bool) ?usize {
-        const owed = if (skip_exporting) OwedMask.build(self) else OwedMask{};
-        return self.lruIndexWithMask(protect, incoming_key, skip_exporting, &owed);
+        return self.lruIndexWithFilter(protect, incoming_key, true) orelse
+            self.lruIndexWithFilter(protect, incoming_key, false);
     }
 
     /// Least-recently-used entry index, skipping the one whose `last_used` equals `protect`,
@@ -4866,7 +4823,7 @@ pub const HotPrefixCache = struct {
     /// (`incoming_key` counts as one more) are candidates, so a sweep evicts its own
     /// documents before another workload's conversation. One key = plain LRU. An entry idle past
     /// `stale_after_ms` goes first: a finished session's lone entry must not shield itself forever.
-    fn lruIndexWithMask(self: *const HotPrefixCache, protect: ?u64, incoming_key: ?u64, skip_exporting: bool, owed: *const OwedMask) ?usize {
+    fn lruIndexWithFilter(self: *const HotPrefixCache, protect: ?u64, incoming_key: ?u64, skip_exporting: bool) ?usize {
         var best: ?usize = null;
         var best_used: u64 = std.math.maxInt(u64);
         var max_count: usize = 0;
@@ -4874,7 +4831,7 @@ pub const HotPrefixCache = struct {
             const now = crt.monotonicMs();
             for (self.entries.items, 0..) |*e, i| {
                 if (e.checked_out_by != null) continue;
-                if (skip_exporting and owed.isOwed(self, i)) continue;
+                if (skip_exporting and self.entryExportOwed(e)) continue;
                 if (protect) |p| if (e.last_used == p) continue;
                 if (now - e.touched_ms > self.stale_after_ms and e.last_used < best_used) {
                     best_used = e.last_used;
@@ -4887,7 +4844,7 @@ pub const HotPrefixCache = struct {
         // checkpoint while rungs remain.
         for (self.entries.items, 0..) |*e, i| {
             if (e.checked_out_by != null) continue;
-            if (skip_exporting and owed.isOwed(self, i)) continue;
+            if (skip_exporting and self.entryExportOwed(e)) continue;
             if (protect) |p| if (e.last_used == p) continue;
             if (e.last_used >= best_used or !self.isModuleRung(i)) continue;
             if (e.last_used < best_used) {
@@ -4899,14 +4856,14 @@ pub const HotPrefixCache = struct {
         for (self.entries.items, 0..) |*e, i| {
             // Held by a live slot that owns its buffers: evicting it frees nothing.
             if (e.checked_out_by != null) continue;
-            if (skip_exporting and owed.isOwed(self, i)) continue;
+            if (skip_exporting and self.entryExportOwed(e)) continue;
             if (protect) |p| {
                 if (e.last_used == p) continue;
             }
             var count: usize = if (incoming_key != null and incoming_key.? == e.cache_key) 1 else 0;
-            for (self.entries.items, 0..) |*o, j| {
+            for (self.entries.items) |*o| {
                 if (o.checked_out_by != null or o.cache_key != e.cache_key) continue;
-                if (skip_exporting and owed.isOwed(self, j)) continue;
+                if (skip_exporting and self.entryExportOwed(o)) continue;
                 if (protect) |p| {
                     if (o.last_used == p) continue;
                 }
