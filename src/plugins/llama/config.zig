@@ -1,6 +1,6 @@
-//! Llama, Mistral and Qwen2 packs (mlx-lm's `llama`/`mistral`/`qwen2` layouts): the claim, and the parse into
-//! `Parsed` plus this plugin's own fields. MLX-free. A config this plugin does not model the way the engine always
-//! served it is refused `unsupported` (the legacy path keeps it until the plugin learns it).
+//! Llama, Mistral, Qwen2 and Ministral 3 packs (mlx-lm's `llama`/`mistral`/`qwen2`/`mistral3`/`ministral3` layouts):
+//! the claim, and the parse into `Parsed` plus this plugin's own fields. MLX-free. A config this plugin does not model
+//! the way the engine always served it is refused `unsupported` (the legacy path keeps it until the plugin learns it).
 
 const std = @import("std");
 const abi = @import("../../abi/plugin.zig");
@@ -17,7 +17,7 @@ pub const plugin = @import("../../sdk/plugin.zig").Plugin{
     .gate_models = &.{"mlx-community/Llama-3.2-3B-Instruct-4bit"},
 };
 
-pub const model_types = [_][]const u8{ "llama", "mistral", "qwen2" };
+pub const model_types = [_][]const u8{ "llama", "mistral", "qwen2", "mistral3", "ministral3" };
 
 pub const claims = sdk.claimsByType(&model_types);
 
@@ -47,6 +47,8 @@ pub const Config = struct {
     rope_theta: f32,
     /// The `rope_scaling` block (mlx-lm's `initialize_rope`).
     rope: rope_scaling.Scaling = .none,
+    /// Ministral 3's query temperature (`llama_4_scaling_beta`).
+    q_temp: ?rope_scaling.QueryTemp = null,
     max_position_embeddings: u32 = 0,
     tie_word_embeddings: bool = false,
     /// Channel groups each residual-width RMS norm normalizes apart; 1 = a plain norm.
@@ -128,6 +130,11 @@ pub fn parseFamily(comptime fam: Family, dir: *const abi.PackDir, config_json: a
         if (std.mem.eql(u8, t, mt.string)) break t;
     } else return unsupported("another model_type");
     const cfg = if (field(root, "text_config")) |tc| (if (tc == .object) tc.object else return unsupported("text_config")) else root;
+    // Mistral 3 serves its language model alone, as mlx-lm does (no vision tower, no projector).
+    const wrapper = std.mem.eql(u8, type_name, "mistral3");
+    const text_type = if (field(cfg, "model_type")) |v| (if (v == .string) v.string else "") else type_name;
+    const ministral3 = std.mem.eql(u8, text_type, "ministral3");
+    if (wrapper and !ministral3) return unsupported("a mistral3 language model other than ministral3");
     if (fam.grouped_norms) {
         // K2-Horizon's MoVA sizes run another attention; its dense configs ship these keys idle.
         inline for (.{ "mova_num_experts", "num_experts" }) |k| if (field(cfg, k)) |v| if (v != .integer or v.integer != 0) return unsupported("a MoVA / MoE size");
@@ -137,7 +144,8 @@ pub fn parseFamily(comptime fam: Family, dir: *const abi.PackDir, config_json: a
     if (quant_config.foreign(root)) return unsupported("a quantization_config naming a quant_method");
     for (foreign_keys) |k| {
         if (fam.grouped_norms and std.mem.eql(u8, k, "num_experts")) continue;
-        if (field(cfg, k) != null or field(root, k) != null) return unsupported("a key this plugin does not model");
+        const tower = wrapper and std.mem.eql(u8, k, "vision_config");
+        if (field(cfg, k) != null or (!tower and field(root, k) != null)) return unsupported("a key this plugin does not model");
     }
     if (!json_read.allFullAttention(cfg)) return unsupported("layer_types other than full attention");
     // A sentence-transformers pooling sidecar makes the pack an embedding model.
@@ -175,6 +183,8 @@ pub fn parseFamily(comptime fam: Family, dir: *const abi.PackDir, config_json: a
         if ((float(v) orelse return unsupported("a partial rotary factor")) != 1.0) return unsupported("a partial rotary factor");
     };
     c.rope = rope_scaling.parse(cfg);
+    if (ministral3) c.q_temp = (rope_scaling.queryTemp(cfg) catch return unsupported("llama_4_scaling_beta")) orelse
+        return unsupported("ministral3 without llama_4_scaling_beta");
     if (fam.grouped_norms) if (field(cfg, "layernorm_num_groups")) |v| if (v == .integer and v.integer > 1) {
         c.norm_groups = int(v) orelse return unsupported("layernorm_num_groups");
         if (c.hidden_size % c.norm_groups != 0) return unsupported("layernorm_num_groups");
@@ -361,4 +371,50 @@ test "llama config: a --mlx-gguf rebuilt block reads as gguf, the format the sha
     try testing.expectEqual(abi.QuantMode.gguf, q.mode);
     try testing.expectEqual(@as(u8, 4), q.bits);
     try testing.expectEqual(@as(u32, 32), q.group_size);
+}
+
+/// mistralai/Ministral-3-8B-Instruct-2512-BF16's config.json (its vision_config shortened), and its text model.
+const ministral3_text =
+    \\"attention_dropout":0.0,"head_dim":128,"hidden_act":"silu","hidden_size":4096,"initializer_range":0.02,
+    \\ "intermediate_size":14336,"max_position_embeddings":262144,"model_type":"ministral3","num_attention_heads":32,
+    \\ "num_hidden_layers":34,"num_key_value_heads":8,"rms_norm_eps":1e-05,"rope_parameters":{"beta_fast":32.0,
+    \\ "beta_slow":1.0,"factor":16.0,"llama_4_scaling_beta":0.1,"mscale":1.0,"mscale_all_dim":1.0,
+    \\ "original_max_position_embeddings":16384,"rope_theta":1000000.0,"rope_type":"yarn","type":"yarn"},
+    \\ "sliding_window":null,"use_cache":true,"vocab_size":131072
+;
+const ministral3_8b = "{\"architectures\":[\"Mistral3ForConditionalGeneration\"],\"dtype\":\"bfloat16\",\"image_token_index\":10," ++
+    "\"model_type\":\"mistral3\",\"multimodal_projector_bias\":false,\"projector_hidden_act\":\"gelu\",\"spatial_merge_size\":2," ++
+    "\"tie_word_embeddings\":false,\"text_config\":{" ++ ministral3_text ++ "},\"transformers_version\":\"5.0.0.dev0\"," ++
+    "\"vision_config\":{\"head_dim\":64,\"hidden_size\":1024,\"model_type\":\"pixtral\",\"num_hidden_layers\":24},\"vision_feature_layer\":-1}";
+
+test "llama config: Ministral 3's release serves its language model with YaRN and the query temperature, text only" {
+    const text_only = "{\"tie_word_embeddings\":false," ++ ministral3_text ++ "}";
+    inline for (.{ ministral3_8b, text_only }, .{ "mistral3", "ministral3" }) |json, mt| {
+        var p: abi.Parsed = .{};
+        try testing.expect(parseJson(json, true, &p).isOk());
+        defer freeParsed(&p);
+        const c = of(&p);
+        try testing.expectEqualStrings(mt, p.shell.model_type.slice());
+        try testing.expectEqual(@as(u32, 34), p.shell.num_hidden_layers);
+        try testing.expectEqual(@as(u32, 128), p.shell.head_dim);
+        try testing.expectEqual(@as(u64, 262144), p.shell.max_position_embeddings);
+        try testing.expectEqual(@as(f32, 1e6), c.rope_theta);
+        try testing.expectEqual(rope_scaling.Yarn{ .factor = 16, .original_max_position_embeddings = 16384, .mscale_all_dim = 1 }, c.rope.yarn);
+        try testing.expectEqual(rope_scaling.QueryTemp{ .beta = 0.1, .window = 16384 }, c.q_temp.?);
+        try testing.expect(!c.tie_word_embeddings and p.caps.batches_decode);
+        try testing.expectEqualStrings("scaled-rope-v1", p.cache.layout_namespace.slice());
+    }
+}
+
+test "llama config: a mistral3 around another language model, a ministral3 without its temperature, a llama with a tower: refused" {
+    const mistral4 = try std.mem.replaceOwned(u8, testing.allocator, ministral3_8b, "\"model_type\":\"ministral3\"", "\"model_type\":\"mistral4\"");
+    defer testing.allocator.free(mistral4);
+    const no_beta = try std.mem.replaceOwned(u8, testing.allocator, ministral3_8b, "\"llama_4_scaling_beta\":0.1,", "");
+    defer testing.allocator.free(no_beta);
+    const llama_tower = llama32[0 .. llama32.len - 1] ++ ",\"vision_config\":{\"model_type\":\"pixtral\"}}";
+    for ([_][]const u8{ mistral4, no_beta, llama_tower }) |json| {
+        var p: abi.Parsed = .{};
+        const v = parseJson(json, true, &p);
+        try testing.expect(v.code == .unsupported and p.private == null);
+    }
 }

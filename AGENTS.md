@@ -135,7 +135,7 @@ DSpark arms with `--dspark` when a `-DSpark-` GGUF sits beside the model (`mtpDr
 | `gemma3`, `gemma3_text` | `gemma3` | + EmbeddingGemma encoder when `use_bidirectional_attention` (`embedding_gemma`) |
 | `embedding_gemma2` | `embedding_gemma2` | Gemma 4 trunk trained bidirectional; images + video frames on `/v1/embeddings` `messages` |
 | `bert` | `bert` | Embedding encoder, per-checkpoint pooling |
-| `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3_moe(_text)`, `qwen3_next` | `llama`, `qwen3`, `qwen3_next` | Standard dense / DeltaNet |
+| `llama`, `mistral`, `qwen2`, `mistral3`/`ministral3`, `qwen3`, `qwen3_moe(_text)`, `qwen3_next` | `llama`, `qwen3`, `qwen3_next` | Standard dense (Ministral 3 text only) / DeltaNet |
 | `qwen3_5(_text)`, `qwen3_5_moe(_text)`, `minicpmv4_7` | `qwen3_5` | GDN + optional MoE; Qwen3-VL vision; Qwen3.8 packs; MiniCPM-V 4.7 tower + canvas M-RoPE; native MTP |
 | `prism_hadamard_qwen35` | `prism_hadamard_qwen35` | Bonsai 2: qwen3_5 behind block Hadamard rotations, f16 activations, exact 2-bit GEMVs |
 | `qwen4_exp(_text)`, `qwen4(_text)`, `qwen4_moe(_text)` | `qwen4_exp` | Qwen3.8-Flash-Next + Qwen4: hyper-connections, n-gram PLE (none on dense Qwen4), QSA; batched text, exclusive MTP slot |

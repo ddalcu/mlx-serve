@@ -182,6 +182,29 @@ pub fn layoutNamespace(s: Scaling) ?[]const u8 {
     };
 }
 
+/// Llama 4's query temperature (Ministral 3's `llama_4_scaling_beta`): the rotated queries times
+/// `1 + beta * ln(1 + floor(p / window))` at position p, the window being `original_max_position_embeddings`.
+pub const QueryTemp = struct {
+    beta: f32,
+    window: u32,
+
+    /// The factor at position `p`, in f32 as mlx-lm computes it.
+    pub fn at(t: QueryTemp, p: u64) f32 {
+        const k: f32 = @floatFromInt(p / t.window);
+        return 1 + t.beta * @log(1 + k);
+    }
+};
+
+/// The rope block's query temperature; null when it names no `llama_4_scaling_beta`.
+pub fn queryTemp(cfg: std.json.ObjectMap) error{Unsupported}!?QueryTemp {
+    const rs = field(cfg, "rope_scaling") orelse field(cfg, "rope_parameters") orelse return null;
+    if (rs != .object) return null;
+    const beta = float(field(rs.object, "llama_4_scaling_beta") orelse return null) orelse return error.Unsupported;
+    const window = float(field(rs.object, "original_max_position_embeddings")) orelse return error.Unsupported;
+    if (beta < 0 or window < 1 or window > std.math.maxInt(u32)) return error.Unsupported;
+    return .{ .beta = @floatCast(beta), .window = @intFromFloat(window) };
+}
+
 // ── tests ──
 
 const testing = std.testing;
@@ -274,4 +297,25 @@ test "rope scaling: linear scales positions, dynamic NTK grows the base only pas
     try testing.expectEqual(@as(f64, 10000), ntkBase(10000, 128, 2, 4096, 100));
     const want = 10000 * std.math.pow(f64, 2.0 * 8192.0 / 4096.0 - 1.0, 128.0 / 126.0);
     try testing.expectApproxEqRel(want, ntkBase(10000, 128, 2, 4096, 8192), 1e-12);
+}
+
+test "rope scaling: Ministral 3's llama_4_scaling_beta is a query temperature of 1 inside each window, ln-growing past it" {
+    const doc = try std.json.parseFromSlice(std.json.Value, testing.allocator,
+        \\{"rope_parameters":{"beta_fast":32.0,"beta_slow":1.0,"factor":16.0,"llama_4_scaling_beta":0.1,"mscale":1.0,
+        \\ "mscale_all_dim":1.0,"original_max_position_embeddings":16384,"rope_theta":1000000.0,"rope_type":"yarn","type":"yarn"}}
+    , .{});
+    defer doc.deinit();
+    const t = (try queryTemp(doc.value.object)).?;
+    try testing.expectEqual(QueryTemp{ .beta = 0.1, .window = 16384 }, t);
+    try testing.expectEqual(@as(f32, 1), t.at(0));
+    try testing.expectEqual(@as(f32, 1), t.at(16383));
+    try testing.expectApproxEqRel(@as(f32, 1 + 0.1 * @log(2.0)), t.at(16384), 1e-7);
+    try testing.expectApproxEqRel(@as(f32, 1 + 0.1 * @log(4.0)), t.at(3 * 16384 + 5), 1e-7);
+    // No beta: none; a beta with no window to divide by: refused.
+    const plain = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":4}}", .{});
+    defer plain.deinit();
+    try testing.expectEqual(@as(?QueryTemp, null), try queryTemp(plain.value.object));
+    const bad = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"rope_parameters\":{\"llama_4_scaling_beta\":0.1}}", .{});
+    defer bad.deinit();
+    try testing.expectError(error.Unsupported, queryTemp(bad.value.object));
 }

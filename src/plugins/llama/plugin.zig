@@ -1,4 +1,4 @@
-//! Llama, Mistral and Qwen2: the dense decoder base over the engine's loaded tensors. The forward is
+//! Llama, Mistral, Qwen2 and Ministral 3: the dense decoder base over the engine's loaded tensors. The forward is
 //! `Decoder(TableEmbed, RmsNorm, Attention, SwiGlu, ResidualTail, LmHead)`; the load reads each projection through the
 //! pack's quant format, joins q|k|v and gate|up rows of quantized layers (as the engine's loader did) and builds the
 //! scaled rope (`sdk/config/rope_scaling.zig`). Every layer is full attention at the shell's geometry (no cache layout hook).
@@ -149,6 +149,7 @@ pub fn loadDense(comptime D: type, ctx: *const abi.LoadCtx, comptime normOf: any
                     .freqs = freqs,
                     .mscale = @floatCast(rope_scaling.mscale(c.rope)),
                     .ntk = rope_scaling.ntk(c.rope, c.max_position_embeddings),
+                    .q_temp = c.q_temp,
                 },
             },
             .mlp = .{ .gate = gate, .up = up, .down = down, .gu = gu, .rows_joined = qkv.built() },

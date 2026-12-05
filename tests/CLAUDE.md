@@ -197,7 +197,7 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
   embeddinggemma (+ 2, 2 media), flint, glm5_next (+ vision), h3_vsa, hunyuan3d (+ paint), idol, inkling2_dflash2, kokoro, krea,
   laguna, latent_rgb_factors, lfm2_vision, lilicorr, ltx (audio, audio encoder, diffvae, upsampler, vae
   encoder), mageflow (dit, e2e, edit e2e, te, te edit, vae, vae encoder, vit), ming_image, minicpmv4_7_vision, minimax_h3
-  (+ layout, vision, vision tower, vae encoder, audio encoder, flash), moss_image, muse_vision, music3, nemotron_diarization,
+  (+ layout, vision, vision tower, vae encoder, audio encoder, flash), ministral3, moss_image, muse_vision, music3, nemotron_diarization,
   pixal3d, qwen3_aligner, qwen3_asr, qwen3_embedding, qwen3_tts (voice), qwen4_dense, qwen4_exp, qwen4_yarn, qwen_image21, radio (full, vision),
   stable_audio, tokenizer_parity, trellis2, yue2, heartmula
 - `build_qwen_preprocess_fixture.py`, `build_qwen_vision_fixture.py` Qwen3-VL fixtures · `dsv4_mlx_ref.py` MLX reference

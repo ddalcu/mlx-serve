@@ -1,7 +1,7 @@
 # llama plugin
 
-Owns `llama`, `mistral`, `qwen2` (mlx-lm's layouts), all three served by the MLX engine through this table
-(`src/engines/mlx/plugin/served.zig`).
+Owns `llama`, `mistral`, `qwen2`, `mistral3` and `ministral3` (mlx-lm's layouts), all served by the MLX engine
+through this table (`src/engines/mlx/plugin/served.zig`).
 
 - Forward: `Decoder(TableEmbed, RmsNorm, Attention, SwiGlu, ResidualTail, LmHead)` from `sdk/bases`. Qwen2's q/k/v
   biases ride `Linear.bias` (a biased layer never joins q|k|v, as the legacy loader). Bit-equal to the legacy
@@ -15,6 +15,10 @@ Owns `llama`, `mistral`, `qwen2` (mlx-lm's layouts), all three served by the MLX
   base lacks the fused hd-256 norm+RoPE decode kernel), any rope scaling but llama3, `layer_types`,
   `query_pre_attn_scalar`, vision/MoE/pooling packs, `quantization_config.quant_method` (the Mistral fixture's
   bitsandbytes block), 2-bit group-128 (possible ternary kernels), a `1_Pooling` sidecar, missing core dimensions.
+- Ministral 3 (`mistral3` around a `ministral3` language model, or `ministral3` alone): text only, as mlx-lm serves
+  it (the Pixtral tower loads but nothing reads it; images are refused by name). YaRN rope plus Llama 4's query
+  temperature (`llama_4_scaling_beta`, `Geo.q_temp`), 1 inside the first window. Parity vs mlx-lm:
+  `ministral3_fixtures.zig` (`tests/dump_ministral3_fixtures.py`); a `mistral3` around another model is refused.
 - Mistral's `sliding_window` and Qwen2's `use_sliding_window` are ignored, as the legacy did (every layer attends the
   whole context, mlx-lm's reading).
 - The engine refuses by name on this path: a drafter sidecar (DFlash/Gemma need embed+head hooks), int8 prefill,

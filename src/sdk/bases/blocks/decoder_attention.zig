@@ -51,6 +51,8 @@ pub const Geo = struct {
     mscale: f32 = 1.0,
     /// Dynamic NTK: past the window the base grows with the sequence; null = the static base.
     ntk: ?rope_scaling.Ntk = null,
+    /// Llama 4's per-position factor on the rotated queries (Ministral 3); null = none.
+    q_temp: ?rope_scaling.QueryTemp = null,
 };
 
 pub const Gate = enum { none, channel, head };
@@ -165,10 +167,10 @@ pub fn DecoderAttention(comptime opts: Options) type {
                 fused = try qk_rope.fused256(g, q_r, try g.reshape(own_k, &kv_shape), v_r, w.q_norm, w.k_norm, v_norm, ang, c.shared.eps_arr, geo.heads, geo.kv_heads, 1, geo.rope_dims);
             }
 
-            const q_rope = if (fused) |f| f[0] else blk: {
+            const q_rope = try tempered(g, if (fused) |f| f[0] else blk: {
                 const q_n = if (w.q_norm.ctx != null) try g.rmsNorm(q_r, w.q_norm, c.shared.eps) else q_r;
                 break :blk try ropeAt(g, try g.transpose(q_n, &perm), geo, offset);
-            };
+            }, geo, &.{@intCast(offset)});
 
             const total_kv = offset + s;
             const sv = sliding.view(window, geo.head_dim, total_kv, s);
@@ -255,7 +257,7 @@ pub fn DecoderAttention(comptime opts: Options) type {
             const own_v = if (fused_rows) try w.qkv.part(g, all, 2) else try w.v.forward(g, x);
             const q_r = try g.reshape(q, &.{ n, s, geo.heads, geo.head_dim });
             const q_n = if (w.q_norm.ctx != null) try g.rmsNorm(q_r, w.q_norm, c.shared.eps) else q_r;
-            const q_rope = try ropeAt(g, try g.transpose(q_n, &perm), geo, 0);
+            const q_rope = try tempered(g, try ropeAt(g, try g.transpose(q_n, &perm), geo, 0), geo, &.{0});
             const kvs = try ownKv(w, c, n, own_k, own_v, Roper{ .geo = geo, .offset = 0 });
             var out: ?Array = if (s == 1) try sdpaRaw(g, q_rope, kvs[0], kvs[1], geo.scale, "", .{}, false) else null;
             if (out == null) out = try own(g, try attn256.fusedSdpa256Prefill(g.s, q_rope, kvs[0], kvs[1], geo.scale, 0));
@@ -280,7 +282,7 @@ pub fn DecoderAttention(comptime opts: Options) type {
 
             const q_r = try g.reshape(try w.q.forward(g, x), &.{ n, s, geo.heads, geo.head_dim });
             const q_n = if (w.q_norm.ctx != null) try g.rmsNorm(q_r, w.q_norm, c.shared.eps) else q_r;
-            const q_rope = try ropeDyn(g, try g.transpose(q_n, &perm), geo, offsets);
+            const q_rope = try tempered(g, try ropeDyn(g, try g.transpose(q_n, &perm), geo, offsets), geo, c.positions);
 
             if (src == null) {
                 const own_k = try w.k.forward(g, x);
@@ -363,6 +365,24 @@ pub fn ropeDyn(g: *Graph, x: Array, geo: *const Geo, offsets: Array) !Array {
     return if (geo.mscale == 1.0) r else g.mulScalar(r, geo.mscale);
 }
 
+/// Rotated queries `[N, H, S, D]` times `geo.q_temp` at each row's position, slot i's rows starting at `starts[i]`
+/// (one start for every slot); `q` itself while every position is inside the first window, where the factor is 1.
+pub fn tempered(g: *Graph, q: Array, geo: *const Geo, starts: []const u32) !Array {
+    const t = geo.q_temp orelse return q;
+    const s: u32 = @intCast(ops.shape(q)[2]);
+    var reach: u64 = 0;
+    for (starts) |p| reach = @max(reach, @as(u64, p) + s);
+    if (reach <= t.window) return q;
+    const a = std.heap.c_allocator;
+    const f = try a.alloc(f32, starts.len * s);
+    defer a.free(f);
+    for (starts, 0..) |p, i| for (f[i * s ..][0..s], 0..) |*v, j| {
+        v.* = t.at(@as(u64, p) + j);
+    };
+    const table = try g.fromSlice(f32, f, &.{ @intCast(starts.len), 1, @intCast(s), 1 });
+    return g.mul(q, try g.astype(table, ops.dtype(q)));
+}
+
 pub fn sdpaRaw(g: *Graph, q: Array, k: Array, v: Array, scale: f32, mode: [*:0]const u8, mask: Array, force: bool) !Array {
     return sdpaSinks(g, q, k, v, scale, mode, mask, .{}, force);
 }
@@ -433,4 +453,32 @@ test "decoder and gated attention: each rope scaling ropes as mlx-lm's initializ
             for (want, d[0 .. S * D]) |w, v| try std.testing.expectApproxEqAbs(w, @as(f64, v), 2e-3);
         }
     };
+}
+
+// Bar: mlx-lm's ministral3 attention multiplies the rotated queries by `1 + beta * ln(1 + floor(p / window))`, p each
+// row's own position; inside the first window the queries pass through untouched.
+test "decoder attention: Llama 4's query temperature scales each row at its own position, only past the window" {
+    const a = std.testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+    const D = 4;
+    const S = 3;
+    var xs: [2 * S * D]f32 = undefined;
+    for (&xs, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) * 0.25 - 3;
+    const q = try g.adopt(mlx.mlx_array_new_data(&xs, &[_]c_int{ 2, 1, S, D }, 4, .float32));
+    const t: rope_scaling.QueryTemp = .{ .beta = 0.1, .window = 4 };
+    const geo: Geo = .{ .heads = 1, .kv_heads = 1, .head_dim = D, .scale = 1, .rope_dims = D, .rope_base = 10000, .rope_scale = 1, .q_temp = t };
+    try std.testing.expect((try tempered(&g, q, &geo, &.{ 0, 1 })).ctx == q.ctx);
+    for ([_][]const u32{ &.{ 2, 11 }, &.{3} }) |starts| {
+        const got = try tempered(&g, q, &geo, starts);
+        try mlx.check(mlx.mlx_array_eval(got));
+        const d = mlx.mlx_array_data_float32(got).?;
+        for (0..2) |n| for (0..S) |r| for (0..D) |k| {
+            const i = (n * S + r) * D + k;
+            const p = starts[if (starts.len == 1) 0 else n] + r;
+            try std.testing.expectEqual(xs[i] * t.at(p), d[i]);
+        };
+    }
 }

@@ -6,6 +6,8 @@ const std = @import("std");
 pub const types = [_][]const u8{
     "llama",
     "mistral",
+    "mistral3",
+    "ministral3",
     "qwen2",
     "qwen3",
     "k2_horizon",
