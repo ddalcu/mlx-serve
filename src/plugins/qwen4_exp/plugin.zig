@@ -50,7 +50,6 @@ pub const table = abi.ModelTable{
 fn trunkWeight(mp: *anyopaque, which: abi.TrunkWeight, out: *quant_abi.Weight) callconv(.c) abi.Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
     const t = &m.trunk;
-    t.config.dflash_bound = true;
     const w = switch (which) {
         .embed => t.emb_w,
         .head => t.lm_head_w,
@@ -77,13 +76,13 @@ fn trunkWeight(mp: *anyopaque, which: abi.TrunkWeight, out: *quant_abi.Weight) c
 pub fn engineCtx() *?*const ForwardCtx {
     return EngineCtx.get();
 }
-pub const EngineCtx = @import("../../sdk/util/shared.zig").SharedThreadLocal(?*const ForwardCtx, "qwen4_engine_ctx", null, @This());
+pub const EngineCtx = @import("../../sdk/util/shared.zig").SharedThreadLocal(?*const ForwardCtx, "qwen4_engine_ctx", null);
 
 /// Each slot's engine context of the batched forward in flight (`intree.enterBatch`), else empty.
 pub fn engineBatch() *[]const *const ForwardCtx {
     return EngineBatch.get();
 }
-pub const EngineBatch = @import("../../sdk/util/shared.zig").SharedThreadLocal([]const *const ForwardCtx, "qwen4_engine_batch", &.{}, @This());
+pub const EngineBatch = @import("../../sdk/util/shared.zig").SharedThreadLocal([]const *const ForwardCtx, "qwen4_engine_batch", &.{});
 
 /// Slot `i`'s cache position in a batched forward. An M-RoPE slot's `Forward.positions` entry carries its delta, so
 /// the slot's engine context gives the cache position back and lends its table to `ctx`; the trunk re-adds the delta
@@ -369,6 +368,9 @@ fn runOne(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
         r.arms.add(ctx.qsa_arms);
     }
     try m.trunk.ssmGroupRelease(&ctx);
+    const saved_dflash_bound = m.trunk.config.dflash_bound;
+    m.trunk.config.dflash_bound = f.row_exact;
+    defer m.trunk.config.dflash_bound = saved_dflash_bound;
     const res = m.trunk.forwardQwen4With(&ctx, ids) catch |e| {
         ple.discardDeferredPle(&m.trunk, &ctx);
         return e;

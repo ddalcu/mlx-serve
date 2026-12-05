@@ -699,6 +699,12 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     h = .{ .ctx = null };
     if (mix.inj.ctx != null) _ = mlx.mlx_array_free(mix.inj);
     const final = mix.mixed;
+    if (self.config.dflash_bound) if (ctx.capture_layers) |cl| {
+        const n_cap = layerCap(cfg.num_hidden_layers);
+        for (cl.ids, cl.out) |cid, *slot| {
+            if (cid + 1 == n_cap) _ = mlx.mlx_array_set(slot, final);
+        }
+    };
     if (ctx.skip_lm_head) return final;
     errdefer _ = mlx.mlx_array_free(final);
     const logits = try self.lmHeadProject(final);
