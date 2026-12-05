@@ -1,12 +1,14 @@
 constexpr uint NSG = (uint)NSGVAL;
 constexpr uint TGN = NSG * 32u;
-static_assert(2048u % TGN == 0);
+constexpr uint SLAB = (uint)SLABVAL;
+constexpr uint TSTRIDE = (uint)TSTRIDEVAL;
+static_assert(SLAB == 64u);
+static_assert((SLAB * 32u) % TGN == 0);
 constexpr uint USEH4 = (uint)USEH4VAL;
 constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
     16, 32, 16, false, false, true,
     mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
 mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
-constexpr uint TSTRIDE = 68u;
 threadgroup bfloat tile[128*TSTRIDE];
 const uint nb   = (uint)POOL_shape[1];
 const uint rows = (uint)Q_shape[2];
@@ -19,7 +21,7 @@ const uint NSH  = (uint)threadgroups_per_grid.x;
 const short qid = lane >> 2;
 const short fm  = ((qid & 4) | ((lane >> 1) & 3));
 const short fn  = ((qid & 2) | (lane & 1)) * 4;
-const uint nslab = (nb + 63u) / 64u;
+const uint nslab = (nb + SLAB - 1u) / SLAB;
 auto ct_a  = op.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
 auto ct_b0 = op.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
 auto ct_b1 = op.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
@@ -48,10 +50,10 @@ if (USEH4 != 0u) {
   }
   float acc0[16], acc1[16];
   for (uint sl = gsh; sl < nslab; sl += NSH) {
-    const uint n0 = sl * 64u;
+    const uint n0 = sl * SLAB;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     #pragma unroll
-    for (uint i = 0; i < 2048u/TGN; i++) {
+    for (uint i = 0; i < (SLAB * 32u)/TGN; i++) {
       const uint vidx = tid + i*TGN;
       const uint n = vidx >> 5;
       const uint k4 = (vidx & 31u) << 2;
@@ -93,7 +95,7 @@ if (USEH4 != 0u) {
         acc1[e] += metal::max(ct_c1[e], 0.0f);
       }
     }
-    if (n0 + 64u <= nb && (nb & 3u) == 0u) {
+    if (n0 + SLAB <= nb && (nb & 3u) == 0u) {
       #pragma unroll
       for (short i = 0; i < 2; i++) {
         const uint qr = qrow0 + (uint)(fm + i*8);
@@ -130,10 +132,10 @@ if (USEH4 != 0u) {
   LOADA(0u,a0) LOADA(1u,a1) LOADA(2u,a2) LOADA(3u,a3)
   LOADA(4u,a4) LOADA(5u,a5) LOADA(6u,a6) LOADA(7u,a7)
   for (uint sl = gsh; sl < nslab; sl += NSH) {
-    const uint n0 = sl * 64u;
+    const uint n0 = sl * SLAB;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     #pragma unroll
-    for (uint i = 0; i < 2048u/TGN; i++) {
+    for (uint i = 0; i < (SLAB * 32u)/TGN; i++) {
       const uint vidx = tid + i*TGN;
       const uint n = vidx >> 5;
       const uint k4 = (vidx & 31u) << 2;
@@ -163,7 +165,7 @@ if (USEH4 != 0u) {
       sv1[e] = v1;
     }
     if ((fm & 3) == 0) {
-      if (n0 + 64u <= nb && (nb & 3u) == 0u) {
+      if (n0 + SLAB <= nb && (nb & 3u) == 0u) {
         #pragma unroll
         for (short i = 0; i < 2; i++) {
           const uint qr = qrow0 + (uint)(fm + i*8) / 4u;
