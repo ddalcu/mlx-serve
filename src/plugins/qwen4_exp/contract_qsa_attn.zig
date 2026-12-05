@@ -58,6 +58,18 @@ fn bitsOf(kv: Kv) u32 {
 
 const split_tg = (BK + 8) * BD * 2;
 
+const nax_split_launch: metal.Launch = .{
+    .name = "msv_qsa_nax_split",
+    .inputs = &.{ "q", "k", "v", "scl", "blocks" },
+    .outputs = &.{ "pacc", "pml" },
+    .source = gather.QSA_NAX_SOURCE,
+    .header = sparse.QSA_NAX_SPLIT_HEADER,
+    .contiguous = false,
+    .tg_bytes = sparse.qsa_nax_split_tg_bytes,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
 const split_launches = [_]metal.Launch{
     .{ .name = "msv_attn_qsa256_dsplit", .inputs = &.{ "q", "scl", "blocks", "kq", "vq" }, .outputs = &.{ "pacc", "pml" }, .source = sparse.QSA_ATTN_D_SOURCE, .header = gather.ATTN_QSA256_KERNEL_HEADER, .contiguous = false, .tg_bytes = split_tg, .m1 = 1024, .m2 = 1024 },
     .{ .name = "msv_attn_qsa256_qsplit", .inputs = &.{ "q", "scl", "blocks", "kq", "ksc", "kbi", "vq", "vsc", "vbi" }, .outputs = &.{ "pacc", "pml" }, .source = sparse.QSA_ATTN_Q_SOURCE, .header = gather.ATTN_QSA256_KERNEL_HEADER, .contiguous = false, .tg_bytes = split_tg, .m1 = 1024, .m2 = 1024 },
@@ -919,14 +931,54 @@ pub fn register(set: *kc.Set) !void {
 test "kernel contract qwen4_exp: the qsa_attn launches, chained over strided cache views, are qsaSparseAttn's bytes" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = std.testing.allocator;
-    inline for (.{ Kv.dense, Kv.q8, Kv.q4 }) |kv| {
-        var p = Split.init(a, kv);
-        defer p.deinit();
-        for (served) |shape| {
-            try std.testing.expect(try p.prepare(shape, .random, shape.n));
-            const got = try p.chained();
-            defer a.free(got[0]);
-            try std.testing.expectEqualSlices(u8, got[1], got[0]);
+    {
+        // Stock dsplit / qsplit launches match `qsaSparseAttn` byte for byte when NAX split is off.
+        const prev_nax = gather.qsa_nax_override;
+        gather.qsa_nax_override = false;
+        defer gather.qsa_nax_override = prev_nax;
+        inline for (.{ Kv.dense, Kv.q8, Kv.q4 }) |kv| {
+            var p = Split.init(a, kv);
+            defer p.deinit();
+            for (served) |shape| {
+                try std.testing.expect(try p.prepare(shape, .random, shape.n));
+                const got = try p.chained();
+                defer a.free(got[0]);
+                try std.testing.expectEqualSlices(u8, got[1], got[0]);
+            }
+        }
+    }
+    // On M5+ NAX, chained `msv_qsa_nax_split` + `msv_attn_qsa256_qmerge` matches `qsaSparseAttn` byte for byte
+    // across narrow (NSPLIT=32) and wide (NSPLIT=16) verify shapes.
+    if (gather.qsaNaxReady()) {
+        for ([_]Shape{
+            .{ .rows = 3, .n = 4096, .k = 512 },
+            .{ .rows = 8, .n = 9000, .k = 512 },
+        }) |shape| {
+            var p = Split.init(a, .dense);
+            defer p.deinit();
+            try std.testing.expect(try p.prepare(shape, .random, shape.n + shape.rows));
+            const s = p.rig.stream();
+            const q_len: c_int = @intCast(shape.rows);
+            const nsplit = sparse.qsaNaxSplitNSplit(q_len);
+            var sg = metal.Geometry{ .grid = .{ q_len * 32, HK * 2, nsplit }, .tg = .{ 32, 2, 1 } };
+            sg.out(&.{ HQ, q_len, nsplit, BD }, .float32);
+            sg.out(&.{ HQ, q_len, nsplit, 2 }, .float32);
+            sg.int("GQA", GQA);
+            sg.int("PAIR", 0);
+            sg.int("NSPLIT", nsplit);
+            try p.rig.launch(&nax_split_launch, sg, &.{ p.args[0], p.args[3], p.args[4], p.args[1], p.args[2] });
+            var mg = metal.Geometry{ .grid = .{ BD, q_len, HQ }, .tg = .{ BD, 1, 1 } };
+            mg.out(&.{ 1, HQ, q_len, BD }, .bfloat16);
+            mg.dtype("T", .bfloat16);
+            var m = metal.Rig.init(a);
+            defer m.deinit();
+            try m.launch(&merge_launch, mg, &.{ p.rig.output(0), p.rig.output(1) });
+            const ours = try a.dupe(u8, m.outputBytes());
+            defer a.free(ours);
+            const dv = DenseKVView{ .k = p.args[3], .v = p.args[4], .owned = false };
+            const got = (try sparse.qsaSparseAttn(s, p.args[0], &dv, p.args[2], RATIO, SCALE)) orelse return error.Declined;
+            defer _ = mlx.mlx_array_free(got);
+            try std.testing.expectEqualSlices(u8, try m.bytesOf(&.{got}), ours);
         }
     }
     inline for (.{ Kv.q8, Kv.q4 }) |kv| {

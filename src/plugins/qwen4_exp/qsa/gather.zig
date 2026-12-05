@@ -365,6 +365,25 @@ fn qsaNaxProbeHeads(s: mlx.mlx_stream, hq: c_int) bool {
     return true;
 }
 
+/// Whether the M5+ NAX QSA kernel is armed and ready for split-K verify (`S = 2..15`).
+pub fn qsaNaxReady() bool {
+    qsaNaxArm();
+    return qsaNaxEnabled() and qsaNaxOsOk() and verifyQmmNaxAvailable() and !qsaNaxProbeFailed();
+}
+
+/// Alignment check for `qsa_nax.metal`'s 16-byte `vec<bfloat, 8>` loads on `q`, `k`, `v` and contiguous `blocks`.
+pub fn qsaNaxAligned(q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_array, blocks: mlx.mlx_array) bool {
+    if (!attn256Base16Aligned(q) or !attn256Base16Aligned(k) or !attn256Base16Aligned(v)) return false;
+    const qst = mlx.mlx_array_strides(q);
+    const kst = mlx.mlx_array_strides(k);
+    const vst = mlx.mlx_array_strides(v);
+    const bst = mlx.mlx_array_strides(blocks);
+    return qst[3] == 1 and kst[3] == 1 and vst[3] == 1 and bst[2] == 1 and
+        @rem(qst[1], 8) == 0 and @rem(qst[2], 8) == 0 and
+        @rem(kst[1], 8) == 0 and @rem(kst[2], 8) == 0 and
+        @rem(vst[1], 8) == 0 and @rem(vst[2], 8) == 0;
+}
+
 pub const QSA_NAX_SOURCE = kernelSource("plugins/qwen4_exp/kernels/qsa_nax.metal");
 pub const QSA_NAX_HEADER = kernelSource("plugins/qwen4_exp/kernels/qsa_nax_header.metal");
 
