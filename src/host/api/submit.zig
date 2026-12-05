@@ -17,6 +17,7 @@ const http_server = @import("../http/server.zig");
 
 const Conn = @import("../http/conn.zig").Conn;
 const resolveKvAttnFused = @import("request_options.zig").resolveKvAttnFused;
+const resolveKvAttnVerifyFused = @import("request_options.zig").resolveKvAttnVerifyFused;
 const mtpCapable = @import("request_options.zig").mtpCapable;
 const decodeTokens = @import("tokenize.zig").decodeTokens;
 const loopTrimmedIds = @import("../chat/tools/pipeline.zig").loopTrimmedIds;
@@ -92,6 +93,7 @@ pub fn nonStreamingViaScheduler(
         .pld_draft_len = http_server.serverState().server_config.default_pld_draft_len,
         .pld_key_len = http_server.serverState().server_config.default_pld_key_len,
         .kv_attn_fused = resolveKvAttnFused(lm.config.?, kv_attn_explicit, prompt_ids.len, kv_quant_override),
+        .kv_attn_verify_fused = resolveKvAttnVerifyFused(lm.config.?, kv_attn_explicit, prompt_ids.len, kv_quant_override),
         .vision_embeddings = vision_embeddings,
         .media = media,
         .cache_key = cache_key,
