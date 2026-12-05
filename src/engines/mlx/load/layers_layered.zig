@@ -187,6 +187,16 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
                     var parts = [_][3]*mlx.mlx_array{ .{ &la.qkv_w, &la.qkv_s, &la.qkv_b }, .{ &la.z_w, &la.z_s, &la.z_b }, .{ &la.a_w, &la.a_s, &la.a_b }, .{ &la.b_w, &la.b_s, &la.b_b } };
                     const names = [_][]const u8{ "linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.in_proj_a", "linear_attn.in_proj_b" };
                     la.in = try fuseRowsInPlace(&parts, 0, &names, weights, name_buf, prefix, li, &owned_bf16, allocator, s);
+                    if (la.in.w.ctx == null) {
+                        var qz_parts = [_][3]*mlx.mlx_array{ .{ &la.qkv_w, &la.qkv_s, &la.qkv_b }, .{ &la.z_w, &la.z_s, &la.z_b } };
+                        const qz_names = [_][]const u8{ "linear_attn.in_proj_qkv", "linear_attn.in_proj_z" };
+                        la.in_qz = try fuseRowsInPlace(&qz_parts, 0, &qz_names, weights, name_buf, prefix, li, &owned_bf16, allocator, s);
+                        if (la.a_s.ctx != null) {
+                            var ab_parts = [_][3]*mlx.mlx_array{ .{ &la.a_w, &la.a_s, &la.a_b }, .{ &la.b_w, &la.b_s, &la.b_b } };
+                            const ab_names = [_][]const u8{ "linear_attn.in_proj_a", "linear_attn.in_proj_b" };
+                            la.in_ab = try fuseRowsInPlace(&ab_parts, 0, &ab_names, weights, name_buf, prefix, li, &owned_bf16, allocator, s);
+                        }
+                    }
                 }
             }
         } else {
@@ -267,7 +277,7 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
                 // Row-exact archs on NAX: one lane matmul serves q|k|v at every
                 // width (a column's bits follow the joined shape, the same at 1 row and 16).
                 const lane_join = naxAvailable() and config.rowExactArch();
-                if ((is_gemma4 or lane_join) and !v_aliases_k and fa.q_s.ctx != null) {
+                if ((is_gemma4 or is_qwen4 or lane_join) and !v_aliases_k and fa.q_s.ctx != null) {
                     var parts = [_][3]*mlx.mlx_array{ .{ &fa.q_w, &fa.q_s, &fa.q_b }, .{ &fa.k_w, &fa.k_s, &fa.k_b }, .{ &fa.v_w, &fa.v_s, &fa.v_b } };
                     const names = [_][]const u8{ "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj" };
                     fa.qkv = try fuseRowsInPlace(&parts, 0, &names, weights, name_buf, prefix, li, &owned_bf16, allocator, s);
@@ -446,6 +456,11 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
                 try maybeTransposeForBf16(&mw.shared_gate_w, mw.shared_gate_s, &owned_bf16, allocator, s);
                 try maybeTransposeForBf16(&mw.shared_up_w, mw.shared_up_s, &owned_bf16, allocator, s);
                 try maybeTransposeForBf16(&mw.shared_down_w, mw.shared_down_s, &owned_bf16, allocator, s);
+                if (config.exl3 == null and mw.shared_gate_w.ctx != null and mw.shared_gate_s.ctx != null and mw.shared_up_w.ctx != null and mw.shared_up_s.ctx != null) {
+                    var parts = [_][3]*mlx.mlx_array{ .{ &mw.shared_gate_w, &mw.shared_gate_s, &mw.shared_gate_b }, .{ &mw.shared_up_w, &mw.shared_up_s, &mw.shared_up_b } };
+                    const names = [_][]const u8{ "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj" };
+                    mw.shared_gu = try fuseRowsInPlace(&parts, 0, &names, weights, name_buf, prefix, li, &owned_bf16, allocator, s);
+                }
                 if (mw.shared_expert_gate_w) |*seg_w_ptr| {
                     try dequantizeSmall(seg_w_ptr, &mw.shared_expert_gate_s.?, &mw.shared_expert_gate_b.?, config.hidden_size, &owned_bf16, allocator, s);
                     try maybeTransposeForBf16(seg_w_ptr, mw.shared_expert_gate_s.?, &owned_bf16, allocator, s);

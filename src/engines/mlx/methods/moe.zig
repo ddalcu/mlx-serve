@@ -69,9 +69,25 @@ pub fn moeRouterLogits(self: *Transformer, router_x: mlx.mlx_array, mw: *const M
 /// Gate/up/geglu/down of the shared expert. Only `.verify_rows` declines (null);
 /// the other primitives always project.
 pub fn moeSharedDown(self: *Transformer, comptime proj: SharedProjKind, x: mlx.mlx_array, mw: *const MoeMlpWeights, widths: []const c_int) !?mlx.mlx_array {
-    const gate = (try self.moeSharedProject(proj, x, mw.shared_gate_w, mw.shared_gate_s, mw.shared_gate_b, widths)) orelse return null;
+    var gate: mlx.mlx_array = undefined;
+    var up: mlx.mlx_array = undefined;
+    const rows: c_int = if (lastDim(x)) |d| @divExact(@as(c_int, @intCast(mlx.mlx_array_size(x))), @as(c_int, @intCast(d))) else 0;
+    if (proj == .qmatmul and mw.shared_gu.w.ctx != null and rows > 0 and self.rowGroupServes(rows)) {
+        const both = try self.qmatmul(x, mw.shared_gu.w, mw.shared_gu.s, mw.shared_gu.b);
+        defer _ = mlx.mlx_array_free(both);
+        gate = mlx.mlx_array_new();
+        up = mlx.mlx_array_new();
+        try mw.shared_gu.part(&gate, both, 0, self.s);
+        try mw.shared_gu.part(&up, both, 1, self.s);
+    } else {
+        gate = (try self.moeSharedProject(proj, x, mw.shared_gate_w, mw.shared_gate_s, mw.shared_gate_b, widths)) orelse return null;
+        errdefer _ = mlx.mlx_array_free(gate);
+        up = (try self.moeSharedProject(proj, x, mw.shared_up_w, mw.shared_up_s, mw.shared_up_b, widths)) orelse {
+            _ = mlx.mlx_array_free(gate);
+            return null;
+        };
+    }
     defer _ = mlx.mlx_array_free(gate);
-    const up = (try self.moeSharedProject(proj, x, mw.shared_up_w, mw.shared_up_s, mw.shared_up_b, widths)) orelse return null;
     defer _ = mlx.mlx_array_free(up);
     const act = try self.computeGeglu(gate, up);
     defer _ = mlx.mlx_array_free(act);
