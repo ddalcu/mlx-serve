@@ -522,7 +522,7 @@ Valid during `load` only: the model keeps none of its pointers.
 | `settings_json` | `Str` | `.{}` |  |
 | `span` | `?*const LayerSpan` | `null` |  |
 | `stream` | `Stream` | `.{}` |  |
-| `host` | `?*const Host` | `null` | The process's host table (`host/plugin_host_impl.zig`); null outside a server. |
+| `host` | `?*const Host` | `null` | The process's host table (`sdk/host_process.zig`). |
 | `weights` | `?*const Source` | `null` | The pack's tensors as the engine loaded them (`sdk/weights/resident.zig`); null = the plugin reads its own. |
 | `stream_room` | `u64` | `0` | GPU bytes a streamed expert bank may fill (with what is resident): the GPU ceiling less one prompt's bill at 16K + 1K and the wired margin; 0 = none. |
 | `pair_remote` | `LayerSpan` | `.{}` | A two-Mac pair's layers on the other Mac (DeepSeek-V4.1's worker run); `count` 0 = no pair. |
@@ -1640,6 +1640,7 @@ The C API below MLX's kernel API: one implementation in the host against MLX's i
 | `buffer_addresses` | `*const fn (ctx: ?*anyopaque, arrays: [*]const Array, n: usize, out: [*]u64) callconv(.c) Verdict` |  | Each evaluated, row-contiguous GPU array's buffer address + offset, for kernels reading sources from a table. |
 | `alias` | `*const fn (ctx: ?*anyopaque, base: Array, offset: u64, shape: [*]const i32, ndim: usize, dtype: i32, out: *Array) callconv(.c) Verdict` |  | `out` (a fresh handle) becomes an evaluated [shape] array of `dtype` (mlx-c's `mlx_dtype` value) over `base`'s bytes from `offset`, an MTLBuffer of its own over the same pages: MLX orders its work apart from `base`'s. Refused unless `base` is evaluated at its buffer's start, `offset` is page-aligned and the range fits. It holds `base` and adds no active memory; MLX cannot see aliases overlap, so tensors alive at once take disjoint ranges. |
 | `command_buffer_limits` | `*const fn (ctx: ?*anyopaque, ops: i32, mb: i32, prev_ops: *i32, prev_mb: *i32) callconv(.c) Verdict` |  | MLX's command-buffer split: the operations (`ops`) and MB of bound arrays (`mb`) a command buffer takes before it is committed, from each stream's next commit check (below 1 keeps the current value); the previous pair back. The words are the same at any split. Optional: read it only when `size` reaches it (`gpu_min_size`). |
+| `row_qmv` | `*const fn (ctx: ?*anyopaque, x: Array, w: Array, scales: Array, biases: Array, group_size: i32, bits: i32, mode: Str, stream: Stream, out: *Array) callconv(.c) Verdict` |  | `out` (a fresh handle) = `x` [.., M, K] (bf16, M 1..16) times the quantized `w` (MLX's `quantized_matmul` layout, `mode` "affine" with `biases`, an fp mode without) through MLX's one-row `qmv_fast` once per row: each row bit-equal to that row's product alone. Refused where a shape or mode is outside the kernel (the reason goes to the host's log). Optional (`gpuHas`). |
 
 ### `gpuHas(g: *const HostGpu, comptime name: []const u8) bool`
 
