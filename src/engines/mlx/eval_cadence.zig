@@ -134,12 +134,12 @@ test "prefillEvalCadence: small transients keep the coarse cadence" {
     try t.expectEqual(@as(u32, 48), Transformer.prefillEvalCadence(48, 128, 128, 8, 8, 8192, 500_000, false));
 }
 
-test "prefillEvalCadenceFor: MiMo bills no score tensor, so a long chunk keeps the coarse cadence" {
+test "prefillEvalCadenceFor: an arch with no score tensor, so a long chunk keeps the coarse cadence" {
     const t = std.testing;
     attn256_vars.fused256_override = false;
     defer attn256_vars.fused256_override = null;
-    const mimo: ModelConfig = .{ .model_type = "mimo_v2", .head_dim = 192, .num_attention_heads = 64, .num_key_value_heads = 8 };
-    try t.expectEqual(@as(u32, 4), Transformer.prefillEvalCadenceFor(4, &mimo, 8192, 32768, false));
+    const glm: ModelConfig = .{ .model_type = "glm5_next", .head_dim = 192, .num_attention_heads = 64, .num_key_value_heads = 8 };
+    try t.expectEqual(@as(u32, 4), Transformer.prefillEvalCadenceFor(4, &glm, 8192, 32768, false));
     // An unfused wide head still drops to per-layer evals.
     const wide: ModelConfig = .{ .model_type = "qwen3_5", .head_dim = 256, .num_attention_heads = 64, .num_key_value_heads = 8 };
     try t.expectEqual(@as(u32, 1), Transformer.prefillEvalCadenceFor(4, &wide, 8192, 32768, false));

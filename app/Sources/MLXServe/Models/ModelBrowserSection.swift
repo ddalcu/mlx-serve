@@ -240,7 +240,7 @@ enum ModelBrowserUse {
         return selected.map(normalize) == normalize(only) ? nil : only
     }
 
-    /// The decision checkpoint (Laya, Kev, D1) at `path`: My Models offers it a
+    /// The decision checkpoint (d1, Clef) at `path`: My Models offers it a
     /// Use that opens Decisions, so Discover does too.
     static func decisionModel(atPath path: String?, in models: [LocalModel]) -> LocalModel? {
         guard let path, !path.isEmpty else { return nil }

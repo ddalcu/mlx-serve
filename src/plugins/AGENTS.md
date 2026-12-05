@@ -17,7 +17,7 @@ Configs, templates, tokenizers:
 - **A sampler never draws a RESERVED special or a PADDING row** (`reservedOutputIds` + `definedVocabSize` → `installSuppressMask`; `unpadded_vocab_size` = ONE trim); logprobs stay RAW.
 - **A media placeholder is never sampled, and spelled in any turn's text or reasoning it is text** (`mediaPlaceholderIds` → `reservedOutputIds`, though the template spells them; `ChatConfig.media_ids` → `markUntrustedContent`): one sampled into reasoning made every later prompt a placeholder-count 400. Guard: corpus `a media placeholder spelled`.
 - **WordPiece honours `max_input_chars_per_word`** (`Tokenizer.wordpiece_max_chars`, HF: a longer word is one `[UNK]`): the greedy longest-match is cubic in the word, and a 200k-char word pinned an embeddings connection thread for good.
-- **Metaspace `prepend_scheme` is THREE-valued** (`MetaspacePrepend`): `first` prepends ▁ only at offset 0, never after a special token (Mistral `[INST]Use`); `always` prepends per segment (laya). Diff `/tokenize` vs HF on a prompt WITH specials.
+- **Metaspace `prepend_scheme` is THREE-valued** (`MetaspacePrepend`): `first` prepends ▁ only at offset 0, never after a special token (Mistral `[INST]Use`); `always` prepends per segment. Diff `/tokenize` vs HF on a prompt WITH specials.
 - **Digit GROUPING is per-model** (`Tokenizer.digit_group`; a COMBINED Split regex hides it); the CASED grammar (`\p{Lu}` + attached contractions) is `.llama3` (Muse, `[\r\n/]*` tail) or `.cased` (Flint: `[\p{P}\p{S}]` punct, newline-only tail, an unmatched `\p{C}` run kept whole), the plain Llama-3 regex is `.gpt2` + 3-digit groups; `ignore_merges` emits a vocab word whole; `\s` is Unicode White_Space (U+3000, NBSP), `\s*[\r\n]+` BACKTRACKS to a run's last newline, and a Split entry of its OWN (DeepSeek's and Flint's digits, CJK) cuts the text first under EITHER grammar (`isolated_runs`). Guard: `tests/test_tokenizer_hf_parity.sh`. The degenerate-tail guard has a LONG-period tier (`isDegenerateTailLoopRange`).
 
 Weights, quant, loading:
@@ -26,12 +26,12 @@ Weights, quant, loading:
 - **A quant triple can straddle two shards** (mlx-lm shards by size: a `.biases` in shard 2, its `.weight` in shard 1):
   per-shard load logic never takes a lone leaf for a duplicate (`shardCarries`). Guard: `loadWeights keeps a quant
   triple the shards split, with no key duplicated`.
-- **Tree, prefix and axis order are CONVERTER choices — probe** (`resolveWeightPrefix`, `lagunaRouterBase`, `hy3ExpertContainer`, `resolveVisionPrefix` + `patchProjLayout`). A family's geometry comes from the CHECKPOINT once a second size exists (FLUX klein 4B/9B).
+- **Tree, prefix and axis order are CONVERTER choices — probe** (`resolveWeightPrefix`, `lagunaRouterBase`, `resolveVisionPrefix` + `patchProjLayout`). A family's geometry comes from the CHECKPOINT once a second size exists (FLUX klein 4B/9B).
 - **Quant resolves PER WEIGHT** (`computeQuantParams`; scales dtype decides fp8 vs affine; overrides can hide inside the fp family, `fpParamsFromGeometry`); affine bits outside {2,3,4,5,6,8} rejected at PARSE; no engine hardcodes a width (`affineParamsFromGeometry`, scan-pinned). A table or projection loaded WITHOUT its input width (hint 0, config gs) reads another group size: Gemma 4 E4B mixed 4/6-bit declares gs 32, stores gs 64 (`tests/test_gemma4_mixed_quant.sh`).
 - **An MoE plugin streams its experts with two SDK calls and one cap** (`Streamed.forLoad`, `moe.bindStreamed`,
   `Caps.experts_stream`): conformance serves its fixture streamed vs in memory (1e-3 of the top logit, one slot and 16
   batched) and fails a load that reads them. Several lazy passes evaluate each before the next fetch rewrites the rows.
-  An MoE on its own block (inkling) leaves the cap off.
+  An MoE on its own block (inkling2) leaves the cap off.
 - **A load-time view kept past its source pins the source** (a transpose or slice in a long-lived `Graph`): build
   derived weights in a child scope and keep only the result. Ming-Image held its 30 GB of per-expert tensors twice.
   Guard: `ming_image llm: a stacked expert bank holds no reference to the per-expert tensors`.

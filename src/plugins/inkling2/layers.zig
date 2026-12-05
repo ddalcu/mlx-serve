@@ -19,7 +19,7 @@ const Bank = @import("../../sdk/bases/blocks/moe.zig").Bank;
 const gatherExpertMm = @import("../../sdk/blocks/moe/experts.zig").gatherExpertMm;
 const device = @import("../../mlx/device.zig");
 const QuantMode = @import("../../sdk/quant/params.zig").QuantMode;
-const rel = @import("../inkling/attention.zig");
+const rel = @import("rel.zig");
 const Config = @import("config.zig").Config;
 const lora_stack = @import("../../sdk/weights/lora.zig");
 

@@ -442,12 +442,13 @@ test "prefix cache default capacity covers interleaved agent flows" {
 
 test "ungatedHotCacheAsk: a sliding-ring or hybrid arch asks for one whole session, every other arch keeps its ask" {
     const t = std.testing;
-    const mimo: model_mod.ModelConfig = .{ .model_type = "mimo_v2", .num_hidden_layers = 4, .head_dim = 192, .v_head_dim = 128, .num_key_value_heads = 8, .num_global_key_value_heads = 4, .sliding_window = 128, .sliding_window_pattern = 4 };
-    const session = oneSessionEntryBytes(&mimo, 16, 1_000_000, 8192);
-    try t.expect(session > PREFIX_CACHE_MEM_DEFAULT);
-    try t.expectEqual(session, ungatedHotCacheAsk(&mimo, PREFIX_CACHE_MEM_DEFAULT, false, 16, 1_000_000, 8192));
-    // An operator's number stands.
-    try t.expectEqual(@as(u64, 1 << 30), ungatedHotCacheAsk(&mimo, 1 << 30, true, 16, 100_000, 8192));
+    // A sliding-ring entry restores only above its ring, so it asks for one whole session too.
+    var ring = try @import("../plugin/both.zig").servedUnderOverrides(@embedFile("../plugin/fixtures/mlx_lm/mlx-community_gpt-oss-20b-MXFP4-Q8.json"));
+    defer ring.deinit(t.allocator);
+    try t.expect(ring.slidingRing());
+    const ring_session = oneSessionEntryBytes(&ring, 16, 1_000_000, 8192);
+    try t.expect(ring_session > PREFIX_CACHE_MEM_DEFAULT);
+    try t.expectEqual(ring_session, ungatedHotCacheAsk(&ring, PREFIX_CACHE_MEM_DEFAULT, false, 16, 1_000_000, 8192));
     const llama: model_mod.ModelConfig = .{ .model_type = "llama" };
     try t.expectEqual(PREFIX_CACHE_MEM_DEFAULT, ungatedHotCacheAsk(&llama, PREFIX_CACHE_MEM_DEFAULT, false, 16, 100_000, 8192));
     // A hybrid entry restores only at a checkpoint, so a budget under one session keeps a stale prefix.
@@ -455,6 +456,8 @@ test "ungatedHotCacheAsk: a sliding-ring or hybrid arch asks for one whole sessi
     const qwen_session = oneSessionEntryBytes(&qwen, 16, 262_144, 8192);
     try t.expect(qwen_session > PREFIX_CACHE_MEM_DEFAULT);
     try t.expectEqual(qwen_session, ungatedHotCacheAsk(&qwen, PREFIX_CACHE_MEM_DEFAULT, false, 16, 262_144, 8192));
+    // An operator's number stands.
+    try t.expectEqual(@as(u64, 1 << 30), ungatedHotCacheAsk(&qwen, 1 << 30, true, 16, 100_000, 8192));
 }
 
 test "ssdFirstPrefixCacheMem: the active session's KV is billed ONCE and is the floor" {

@@ -33,6 +33,16 @@ final class D1ModelTests: XCTestCase {
         XCTAssertTrue(isDecisionModelType(m.modelType), "gets the Decisions Use button")
     }
 
+    func testTheLFM3CardsAreD1TooAndPlainLFM3StaysChat() throws {
+        for (cls, want) in [("modeling_d1_lfm3_vl.D1Model", "d1"), ("modeling_d1_lfm3_omni.D1Model", "d1"), ("modeling_lfm3.Model", "lfm3_vl")] {
+            let (root, dir) = try makeDir(config: #"{"model_type": "lfm3_vl", "auto_map": {"AutoModel": "\#(cls)"}}"#)
+            defer { try? FileManager.default.removeItem(atPath: root) }
+            let m = try XCTUnwrap(DownloadManager.makeLocalModels(
+                atDir: dir, displayName: "LiquidAI/d1-2B", idKey: "LiquidAI/d1-2B", source: .mlxServe).first)
+            XCTAssertEqual(m.modelType, want, cls)
+        }
+    }
+
     func testAPlainLFM2VLPackStaysAChatModel() throws {
         let (root, dir) = try makeDir(config: #"{"model_type": "lfm2_vl"}"#)
         defer { try? FileManager.default.removeItem(atPath: root) }
