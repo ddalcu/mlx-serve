@@ -442,6 +442,13 @@ test "prefix cache default capacity covers interleaved agent flows" {
 
 test "ungatedHotCacheAsk: a sliding-ring or hybrid arch asks for one whole session, every other arch keeps its ask" {
     const t = std.testing;
+    // A sliding-ring entry restores only above its ring, so it asks for one whole session too.
+    var ring = try @import("../plugin/both.zig").servedUnderOverrides(@embedFile("../plugin/fixtures/mlx_lm/mlx-community_gpt-oss-20b-MXFP4-Q8.json"));
+    defer ring.deinit(t.allocator);
+    try t.expect(ring.slidingRing());
+    const ring_session = oneSessionEntryBytes(&ring, 16, 1_000_000, 8192);
+    try t.expect(ring_session > PREFIX_CACHE_MEM_DEFAULT);
+    try t.expectEqual(ring_session, ungatedHotCacheAsk(&ring, PREFIX_CACHE_MEM_DEFAULT, false, 16, 1_000_000, 8192));
     const llama: model_mod.ModelConfig = .{ .model_type = "llama" };
     try t.expectEqual(PREFIX_CACHE_MEM_DEFAULT, ungatedHotCacheAsk(&llama, PREFIX_CACHE_MEM_DEFAULT, false, 16, 100_000, 8192));
     // A hybrid entry restores only at a checkpoint, so a budget under one session keeps a stale prefix.

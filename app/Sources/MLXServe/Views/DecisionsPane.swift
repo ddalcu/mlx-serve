@@ -214,7 +214,7 @@ struct DecisionsPane: View {
             case .clef:
                 Text("Clef reads the state and all questions together, then scores their allowed options jointly. It returns probabilities for routing, triage, labeling and scoring.")
             case .d1:
-                Text("d1 is not a chat model. It is LiquidAI's decision model: it scores each question's options from the next-token distribution at the answer, writing no output tokens. d1-2B reads up to 16 questions in one pass and also answers multiple choice and number estimates; D1-3B reads one question at a time. This build takes text only; pictures and audio are refused.")
+                Text("d1 is not a chat model. It is LiquidAI's decision model: it scores each question's options from the next-token distribution at the answer, writing no output tokens. d1-2B reads up to 16 questions in one pass and also answers multiple choice and number estimates; D1-3B reads one question at a time. d1-2B also reads pictures; audio is refused.")
             }
             Text("Question types").font(.app(.headline))
             Text("**choice** picks one of your options.\n`\(Question.choiceCriteriaExample(forClef: family == .clef))`")

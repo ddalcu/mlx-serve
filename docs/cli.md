@@ -98,7 +98,7 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 | `--max-concurrent N` | `1` | Sizes the request queue (N + 32 wait before a new one blocks) and caps how many decoders a long prefill admits a newcomer beside; concurrent requests batch-decode either way |
 | `--prefill-decode-share S` | `0.25` | Wall-time fraction (0..0.9) decoding streams keep during another request's prefill; the prefill runs 1024-token chunks meanwhile and admits small newcomers at its chunk boundaries (`X-MLX-Priority: high` requests from this machine up to 8192 uncached tokens). `0` = the old schedule. |
 | `--prefix-cache-entries N` | auto | Shared-prefix KV cache entry cap |
-| `--prefix-cache-mem N{KB,MB,GB}` | `2 GB`, or one session at the working context on hybrid (Qwen3.5+, GLM-5.3-Flash, Nemotron-H, LFM2, Ling), sliding-ring (MiMo) and qwen4_exp models when larger | Shared-prefix KV cache memory cap |
+| `--prefix-cache-mem N{KB,MB,GB}` | `2 GB`, or one session at the working context on hybrid (Qwen3.5+, GLM-5.3-Flash, Nemotron-H, LFM2, Ling), sliding-ring (Laguna, gpt-oss, Gemma 4) and qwen4_exp models when larger | Shared-prefix KV cache memory cap |
 | `--prefix-cache-disk N{MB,GB}` | off | SSD tier: prefixes survive restarts (11K-token restart TTFT 5.9 s → 0.7 s) |
 | `--cache-transfer` | off | Opt-in peer KV-cache export/import over HTTP and macOS Thunderbolt 5 RDMA ([api.md](api.md#kv-cache-transfer)) for loopback peers only; respects `--api-key-strict` |
 | `--cache-transfer-key-file PATH` | off | Opt-in peer KV-cache transfer from any IP via `Authorization: Bearer <key>` ([api.md](api.md#kv-cache-transfer)). Same file rules as `--ablation-key-file` (owner, mode 0600, at least 32 bytes), must differ from `--api-key`, never loopback-exempt |

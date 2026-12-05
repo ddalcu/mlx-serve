@@ -7,7 +7,7 @@ the CPU over the lfm3 plugin's tiny pack (`src/plugins/lfm3/fixtures/tiny`, slid
 - `lone`: the state and one question: full layers attend every token (no mask).
 
 Writes each row's final-normed hidden states as raw little-endian f32 and `rows.json` (ids, state length, groups),
-for `src/plugins/d1/set_test.zig`.
+for `src/plugins/d1/set.zig`'s set attention test.
 
   <venv with mlx-vlm>/bin/python -I tests/dump_d1_set_fixtures.py src/plugins/lfm3/fixtures/tiny src/plugins/d1/fixtures/set
 """

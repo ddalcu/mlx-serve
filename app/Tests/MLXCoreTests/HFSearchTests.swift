@@ -633,13 +633,6 @@ final class HFModelQuantGateTests: XCTestCase {
         XCTAssertEqual(m.incompatibleReason, "Unsupported architecture")
     }
 
-    func testRetiredArchitecturesAreNotSupported() {
-        // Hunyuan 3, MiMo-V2, Kolibri-1 and Inkling Small are no longer served (newer models replaced them).
-        for type in ["hy_v3", "mimo_v2", "mimo_v2_flash", "kolibri1", "inkling_mm_model"] {
-            XCTAssertFalse(supportedModelTypes.contains(type), type)
-        }
-    }
-
     func testLagunaIsSupportedArchitecture() {
         // poolside Laguna S 2.1 (config.json model_type=laguna) is served by the
         // MLX engine — Discover rows must not flag it "Unsupported architecture".

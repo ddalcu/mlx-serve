@@ -12,33 +12,79 @@ const S = mlx.mlx_stream;
 
 /// `set_masks`' full-layer term over a row's groups (-1 = the state, k = question k) as an additive `[1, 1, T, T]` in
 /// bf16: 0 where a token reads the state, is the state, or shares its question; -1e9 elsewhere. One question: all 0.
-pub fn setMask(a: std.mem.Allocator, groups: []const i32, s: S) !A {
-    const n = groups.len;
+/// Built on the device from the `[T]` groups: the host never holds the square.
+pub fn setMask(groups: []const i32, s: S) !A {
+    const n: c_int = @intCast(groups.len);
+    const square = [_]c_int{ 1, 1, n, n };
     var several = false;
     for (groups) |g| several = several or g > 1;
-    const buf = try a.alloc(f32, n * n);
-    defer a.free(buf);
-    for (groups, 0..) |gi, i| for (groups, 0..) |gj, j| {
-        buf[i * n + j] = if (!several or gi < 0 or gj < 0 or gi == gj) 0 else -1e9;
-    };
-    const shape = [_]c_int{ 1, 1, @intCast(n), @intCast(n) };
-    const m32 = mlx.mlx_array_new_data(buf.ptr, &shape, 4, .float32);
-    defer _ = mlx.mlx_array_free(m32);
     var out = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_astype(&out, m32, .bfloat16, s));
+    if (!several) {
+        try mlx.check(mlx.mlx_zeros(&out, &square, 4, .bfloat16, s));
+        return out;
+    }
+    const g = mlx.mlx_array_new_data(groups.ptr, &[_]c_int{n}, 1, .int32);
+    defer free(g);
+    const gi = try reshape(g, &.{ n, 1 }, s);
+    defer free(gi);
+    const gj = try reshape(g, &.{ 1, n }, s);
+    defer free(gj);
+    const zero = mlx.mlx_array_new_int(0);
+    defer free(zero);
+    var same = mlx.mlx_array_new();
+    defer free(same);
+    try mlx.check(mlx.mlx_equal(&same, gi, gj, s));
+    var state_i = mlx.mlx_array_new();
+    defer free(state_i);
+    try mlx.check(mlx.mlx_less(&state_i, gi, zero, s));
+    var state_j = mlx.mlx_array_new();
+    defer free(state_j);
+    try mlx.check(mlx.mlx_less(&state_j, gj, zero, s));
+    var either = mlx.mlx_array_new();
+    defer free(either);
+    try mlx.check(mlx.mlx_logical_or(&either, same, state_i, s));
+    var allowed = mlx.mlx_array_new();
+    defer free(allowed);
+    try mlx.check(mlx.mlx_logical_or(&allowed, either, state_j, s));
+    const open_ = try bf16(0, s);
+    defer free(open_);
+    const shut = try bf16(-1e9, s);
+    defer free(shut);
+    var flat = mlx.mlx_array_new();
+    defer free(flat);
+    try mlx.check(mlx.mlx_where(&flat, allowed, open_, shut, s));
+    try mlx.check(mlx.mlx_reshape(&out, flat, &square, 4, s));
     return out;
 }
 
+fn bf16(x: f32, s: S) !A {
+    const f = mlx.mlx_array_new_float(x);
+    defer free(f);
+    var out = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_astype(&out, f, .bfloat16, s));
+    return out;
+}
+
+fn reshape(x: A, shape: []const c_int, s: S) !A {
+    var out = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_reshape(&out, x, shape.ptr, shape.len, s));
+    return out;
+}
+
+fn free(x: A) void {
+    _ = mlx.mlx_array_free(x);
+}
+
 /// The final-normed hidden rows `[1, T, H]` of one packed row under set attention, evaluated.
-pub fn forwardRow(a: std.mem.Allocator, trunk: *trunk_mod.Trunk, ids: []const u32, groups: []const i32) !A {
+pub fn forwardRow(a: std.mem.Allocator, trunk: *trunk_mod.Trunk, ids: []const u32, groups: []const i32, media: A) !A {
     var cache = try trunk_mod.Cache.init(a, trunk.parsed.shell.num_hidden_layers);
     defer cache.deinit();
-    const mask = try setMask(a, groups, trunk.s);
+    const mask = try setMask(groups, trunk.s);
     defer _ = mlx.mlx_array_free(mask);
     const shape = [_]c_int{ 1, @intCast(ids.len) };
     const arr = mlx.mlx_array_new_data(ids.ptr, &shape, 2, .uint32);
     defer _ = mlx.mlx_array_free(arr);
-    const h = try trunk.forward(&cache, arr, .{ .mask_add = mask, .mask_add_global_only = true });
+    const h = try trunk.forward(&cache, arr, .{ .mask_add = mask, .mask_add_global_only = true, .media = media });
     errdefer _ = mlx.mlx_array_free(h);
     try mlx.check(mlx.mlx_array_eval(h));
     return h;
@@ -135,8 +181,8 @@ pub const Grid = struct {
     low: f64,
     high: f64,
     size: u32,
-    /// `high` came as a JSON integer: Python keeps it an int, so the last value prints as one.
-    high_int: bool = false,
+    /// `high` as the request wrote it: the last value prints as Python prints that number (an int stays one).
+    high_text: []const u8 = "",
 
     pub fn step(g: Grid) f64 {
         return (g.high - g.low) / @as(f64, @floatFromInt(g.size - 1));
@@ -182,7 +228,7 @@ pub fn plain(a: std.mem.Allocator, tok: *const tokenizer_mod.Tokenizer, text: []
             var best: []const u8 = "";
             for (tok.flagged_specials) |f| {
                 const c = f.content;
-                if (c.len > 1 and c.len > best.len and std.mem.indexOf(u8, c, ZWSP) == null and std.mem.startsWith(u8, cur[i..], c)) best = c;
+                if ((std.unicode.utf8CountCodepoints(c) catch c.len) > 1 and c.len > best.len and std.mem.indexOf(u8, c, ZWSP) == null and std.mem.startsWith(u8, cur[i..], c)) best = c;
             }
             if (best.len == 0) {
                 try out.append(a, cur[i]);
@@ -260,11 +306,10 @@ fn trimZeros(s: []const u8) []const u8 {
 const testing = std.testing;
 
 test "d1 set mask: the state and each question see each other, questions not each other; one question sees all" {
-    const a = testing.allocator;
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     const groups = [_]i32{ -1, -1, 1, 2 };
-    const m = try setMask(a, &groups, s);
+    const m = try setMask(&groups, s);
     defer _ = mlx.mlx_array_free(m);
     var f = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(f);
@@ -273,7 +318,7 @@ test "d1 set mask: the state and each question see each other, questions not eac
     const v = mlx.mlx_array_data_float32(f).?[0..16];
     const want = [_]f32{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1e9, 0, 0, -1e9, 0 };
     for (want, v) |w, g| try testing.expectApproxEqRel(w, g, 1e-2);
-    const lone = try setMask(a, &[_]i32{ -1, 1, 1 }, s);
+    const lone = try setMask(&[_]i32{ -1, 1, 1 }, s);
     defer _ = mlx.mlx_array_free(lone);
     var lf = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(lf);
@@ -376,7 +421,7 @@ test "d1 set attention: the tiny LFM3's packed and lone rows match mlx-vlm's set
         const row = rows.value.map.get(name).?;
         const bytes = @embedFile("fixtures/set/" ++ name ++ "_hidden.f32");
         const ref = @as([*]const f32, @ptrCast(@alignCast(bytes.ptr)))[0 .. bytes.len / 4];
-        const h = try forwardRow(a, &trunk, row.ids, row.groups);
+        const h = try forwardRow(a, &trunk, row.ids, row.groups, .{ .ctx = null });
         defer _ = mlx.mlx_array_free(h);
         try testing.expect(try worstRowCos(a, h, ref, row.ids.len) > 0.999);
 
@@ -388,4 +433,15 @@ test "d1 set attention: the tiny LFM3's packed and lone rows match mlx-vlm's set
         defer _ = mlx.mlx_array_free(causal);
         try testing.expect(try worstRowCos(a, causal, ref, row.ids.len) < 0.99);
     }
+}
+
+test "d1 plain: a special of two or more characters is broken; a one-character special stays, however many bytes" {
+    const a = testing.allocator;
+    var tok = tokenizer_mod.Tokenizer.initEmptyForTests(a, .byte_level_bpe);
+    tok.flagged_specials = &.{ .{ .id = 1, .content = "<|im_end|>" }, .{ .id = 2, .content = "\u{2581}" } };
+    defer tok.deinit();
+    defer tok.flagged_specials = &.{};
+    const got = try plain(a, &tok, "a<|im_end|>\u{2581}b");
+    defer a.free(got);
+    try testing.expectEqualStrings("a<\u{200b}|im_end|>\u{2581}b", got);
 }

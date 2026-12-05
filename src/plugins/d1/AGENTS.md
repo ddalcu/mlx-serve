@@ -16,7 +16,8 @@ in mlx-vlm's layout, an LFM3 trunk, `d1_attention: set`). Oracles: `tests/dump_d
 ## Request contract
 `{"state", "questions": {id: {"type", "instructions", "criteria"}}}` (`sdk/decision/job.zig`); noul, choice, score on
 both; d1-2B adds `"multiple": true` on a choice and `number` with a `range` (estimate). `text`, `date`, `box(es)`, a
-number read without a range, and `images`/`audio`/`video` are refused by name.
+number read without a range, `audio`/`video(s)`, and `images` on D1-3B are refused by name. d1-2B takes up to 16
+`images` (base64 or data URIs).
 
 ## Rules
 - D1-3B: the state runs once (`dtrunk.scoreBranches`); each question from its snapshot, read at the LM head.
@@ -28,6 +29,9 @@ number read without a range, and `images`/`audio`/`video` are refused by name.
 - Option codes need single tokens (a letter and its spaced form, digits, yes/no): a tokenizer without them is refused
   by name (`D1NoSingleToken`), never answered from a multi-token readout.
 - A torchao int8 pack (`quantization_config` without MLX's `quantization`) is refused by name.
+- d1-2B's pictures run through lfm3's own `MediaHooks` (prepare at `d1_vision_max_pixels`, tower) once per request;
+  their `<|vision_start|>` + rows + `<|vision_end|>` head the user turn, before the state (`media.Reader`). The trunk
+  parses as `lfm3_vl` (tower, never Omni's speech stack) and loads the tower's weights, which the trunk's load skips.
 
 ## Fixtures
 - `conformanceFixture`: two LFM2 layers (gated conv, attention) at 128 under an LFM2-VL config with D1-3B's

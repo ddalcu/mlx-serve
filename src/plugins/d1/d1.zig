@@ -16,6 +16,9 @@ const sushi_pack = @import("../../sdk/quant/exl3/sushi_pack.zig");
 const qmatmulBits = @import("../../sdk/blocks/linear/qmatmul.zig").qmatmulBits;
 const array = @import("../../mlx/array.zig");
 const set = @import("set.zig");
+const abi = @import("../../abi/plugin.zig");
+const image_pixels = @import("../../sdk/media/image_pixels.zig");
+const weights_load = @import("../../sdk/weights/load.zig");
 const testing = std.testing;
 
 const A = mlx.mlx_array;
@@ -67,12 +70,63 @@ const FALLBACK_POOL: [POOL_LEN][]const u8 = blk: {
 pub const Variant = struct {
     /// `d1_attention: set` (d1-2B): one row per group of questions, read at their slots.
     set: bool = false,
+    /// A d1-2B pack with a `vision_config`: its tower reads pictures.
+    vision: bool = false,
     set_size: u32 = 4,
     /// `d1_codes`: past 26 options, 00.. (1) or AA, AB.. (2).
     codes: u8 = 1,
     /// `d1_numbers`: a grid reads the tokenizer's own number tokens where every value is one.
     numbers: bool = false,
+    /// `d1_vision_max_pixels`: a picture's pixel budget before the processor (`cap_pixels`); 0 = the processor's own.
+    vision_max_pixels: u32 = 0,
 };
+
+/// One request picture, RGB8 with any alpha dropped (PIL's `convert("RGB")`).
+pub const Image = struct {
+    rgb: []u8,
+    w: u32,
+    h: u32,
+};
+
+/// The most pictures one request carries.
+const MAX_IMAGES = 16;
+
+/// A request's `images` (data URIs or bare base64), decoded; `vision`: the pack reads pictures (d1-2B).
+pub fn decodeImages(a: std.mem.Allocator, value: ?std.json.Value, vision: bool) ![]Image {
+    const v = value orelse return a.alloc(Image, 0);
+    if (v == .null) return a.alloc(Image, 0);
+    if (v != .array or v.array.items.len > MAX_IMAGES) return error.D1BadImages;
+    if (v.array.items.len != 0 and !vision) return error.D1TextOnly;
+    const out = try a.alloc(Image, v.array.items.len);
+    var done: usize = 0;
+    errdefer {
+        for (out[0..done]) |im| a.free(im.rgb);
+        a.free(out);
+    }
+    for (v.array.items, out) |item, *im| {
+        if (item != .string) return error.D1BadImages;
+        var b64 = item.string;
+        if (std.mem.startsWith(u8, b64, "http:") or std.mem.startsWith(u8, b64, "https:")) return error.D1ImageUrlUnsupported;
+        if (std.mem.startsWith(u8, b64, "data:")) b64 = b64[(std.mem.indexOfScalar(u8, b64, ',') orelse return error.D1BadImages) + 1 ..];
+        const dec = std.base64.standard.Decoder;
+        const bytes = try a.alloc(u8, dec.calcSizeForSlice(b64) catch return error.D1BadImages);
+        defer a.free(bytes);
+        dec.decode(bytes, b64) catch return error.D1BadImages;
+        const rgba = image_pixels.decodeRgba(a, bytes) orelse return error.D1BadImages;
+        defer rgba.deinit(a);
+        const n = @as(usize, rgba.w) * rgba.h;
+        const rgb = try a.alloc(u8, n * 3);
+        for (0..n) |i| @memcpy(rgb[i * 3 ..][0..3], rgba.pix[i * 4 ..][0..3]);
+        im.* = .{ .rgb = rgb, .w = rgba.w, .h = rgba.h };
+        done += 1;
+    }
+    return out;
+}
+
+pub fn freeImages(a: std.mem.Allocator, images: []Image) void {
+    for (images) |im| a.free(im.rgb);
+    a.free(images);
+}
 
 /// `number` is an estimate over a range; a number READ from the state (no `range`) is one of the typed reads.
 pub const Kind = enum { noul, choice, score, number };
@@ -237,7 +291,8 @@ fn parseGrid(o: std.json.ObjectMap) !set.Grid {
         if (!(step > 0) or !std.math.approxEqRel(f64, n, @round(n), 1e-9)) return error.D1BadRange;
         size = @intFromFloat(@min(@as(f64, MAX_GRID), @round(n) + 1));
     };
-    return .{ .low = low, .high = high, .size = size, .high_int = isInt(r.array.items[1]) };
+    const hv = r.array.items[1];
+    return .{ .low = low, .high = high, .size = size, .high_text = if (hv == .number_string) hv.number_string else "" };
 }
 
 /// A request number (kept as its text by `parseRequestJson`) as a finite f64.
@@ -249,11 +304,6 @@ fn numberValue(v: std.json.Value) ?f64 {
         else => return null,
     };
     return if (std.math.isFinite(x)) x else null;
-}
-
-/// A JSON number Python reads as an int.
-fn isInt(v: std.json.Value) bool {
-    return v == .integer or (v == .number_string and std.mem.indexOfAny(u8, v.number_string, ".eE") == null);
 }
 
 /// `prompt.question_block`'s option text: a non-empty description, else the label (`_` read as spaces in a single
@@ -685,9 +735,9 @@ fn appendLabelled(a: std.mem.Allocator, out: *std.ArrayList(u8), labels: []const
     try out.append(a, '}');
 }
 
-/// A grid value as Python prints it: the last one keeps the integer the request gave for `high`.
+/// A grid value as Python prints it: the last one is the request's own `high`.
 fn appendGridValue(a: std.mem.Allocator, out: *std.ArrayList(u8), g: set.Grid, i: usize) !void {
-    if (i + 1 == g.size and g.high_int) return out.print(a, "{d}", .{@as(i64, @intFromFloat(g.high))});
+    if (i + 1 == g.size and g.high_text.len > 0) return json.pyNumber(a, out, g.high_text);
     try json.pyFloat(a, out, g.value(i));
 }
 
@@ -724,9 +774,9 @@ pub const Engine = struct {
         const self = try allocator.create(Engine);
         errdefer allocator.destroy(self);
         self.* = .{ .allocator = allocator, .stream = s, .trunk = undefined, .head = undefined, .tok = undefined, .variant = variant };
-        // The trunk is bound here, never by the LM's served path; d1-2B's is the text trunk alone (its towers unread).
+        // The trunk is bound here, never by the LM's served path; d1-2B's with its vision tower, never Omni's speech stack.
         self.trunk = (if (variant.set)
-            dtrunk.Trunk.parse(io, allocator, dir, &.{&lfm3.table}, "{\"model_type\":\"lfm3\"}")
+            dtrunk.Trunk.parse(io, allocator, dir, &.{&lfm3.table}, if (variant.vision) "{\"model_type\":\"lfm3_vl\"}" else "{\"model_type\":\"lfm3\"}")
         else
             dtrunk.Trunk.parse(io, allocator, dir, &.{&lfm2.table}, "{}")) catch |e| return if (e == error.TrunkUnsupported) error.D1UnsupportedBase else e;
         var loaded = false;
@@ -738,7 +788,9 @@ pub const Engine = struct {
         if (variant.set) self.calibration = try loadCalibration(io, allocator, dir);
         errdefer self.calibration.deinit();
         // The thread's default GPU stream, as the engine's own load takes.
-        try self.trunk.load(io, allocator, dir, mlx.gpuStream(), null);
+        // d1-2B keeps the tower's weights, which the trunk's own load leaves out.
+        const weights = if (variant.set) try weights_load.loadWeightsOpt(io, allocator, dir, .{ .vision = true }) else null;
+        try self.trunk.load(io, allocator, dir, mlx.gpuStream(), weights);
         loaded = true;
         self.head = try self.trunk.weight(.head);
         return self;
@@ -780,7 +832,7 @@ pub const Engine = struct {
     }
 
     /// The response JSON for one request: `{"model", "answers", "usage"}`.
-    pub fn predict(self: *Engine, a: std.mem.Allocator, model_id: []const u8, state: std.json.Value, questions: *const Questions, max_input_tokens: usize) ![]u8 {
+    pub fn predict(self: *Engine, a: std.mem.Allocator, model_id: []const u8, state: std.json.Value, questions: *const Questions, images: []const Image, max_input_tokens: usize) ![]u8 {
         var tv: TokVocab = .{ .tok = &self.tok, .a = a };
         const vocab: Vocab = .{ .ctx = &tv, .single_fn = TokVocab.single };
         const n = questions.qs.len;
@@ -801,7 +853,7 @@ pub const Engine = struct {
             a.free(probs);
         }
         const input_tokens = if (self.variant.set)
-            try self.readSet(a, state, questions.qs, plans, probs, &done, max_input_tokens)
+            try self.readSet(a, state, questions.qs, plans, probs, &done, images, max_input_tokens)
         else
             try self.readBranches(a, state, questions.qs, plans, probs, &done, max_input_tokens);
 
@@ -846,17 +898,21 @@ pub const Engine = struct {
 
     /// d1-2B (`SystemOne.run` for one request): the state and up to `set_size` questions a row (`pack_set`), each
     /// question read at its slots, untyped ones through the calibration's temperature.
-    fn readSet(self: *Engine, a: std.mem.Allocator, state: std.json.Value, qs: []const Question, plans: []const Plan, probs: [][]f64, done: *usize, max_input_tokens: usize) !usize {
+    fn readSet(self: *Engine, a: std.mem.Allocator, state: std.json.Value, qs: []const Question, plans: []const Plan, probs: [][]f64, done: *usize, images: []const Image, max_input_tokens: usize) !usize {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const ar = arena.allocator();
+        // The pictures' rows, encoded once for every row; their markup heads the user turn (`media.Reader`).
+        var markup: std.ArrayList(u8) = .empty;
+        const media = try self.encodeImages(ar, images, &markup);
+        defer if (media.ctx != null) free(media);
         // `prefix_text` and `question_header`: a null state is media alone, no header.
         const has_state = state != .null;
         const header: []const u8 = if (has_state) "QUESTION:\n" else "";
         const prefix = if (has_state)
-            try std.fmt.allocPrint(ar, BOS ++ IM_START ++ "user\n{s}\n{s}", .{ try set.plain(ar, &self.tok, try stateBlock(ar, state)), header })
+            try std.fmt.allocPrint(ar, BOS ++ IM_START ++ "user\n{s}{s}\n{s}", .{ markup.items, try set.plain(ar, &self.tok, try stateBlock(ar, state)), header })
         else
-            BOS ++ IM_START ++ "user\n";
+            try std.fmt.allocPrint(ar, BOS ++ IM_START ++ "user\n{s}", .{markup.items});
         const suffixes = try ar.alloc([]const u8, qs.len);
         const offsets = try ar.alloc([]const i32, qs.len);
         for (qs, plans, suffixes, offsets) |*q, *p, *sfx, *off| {
@@ -911,7 +967,7 @@ pub const Engine = struct {
             input_tokens += ids.items.len;
             if (input_tokens > max_input_tokens) return error.TooManyInputTokens;
 
-            const h = try set.forwardRow(ar, &self.trunk, ids.items, groups.items);
+            const h = try set.forwardRow(ar, &self.trunk, ids.items, groups.items, media);
             defer free(h);
             const logits = try self.slotLogits(ar, h, slots.items);
             const vocab_n = logits.len / slots.items.len;
@@ -938,6 +994,37 @@ pub const Engine = struct {
             }
         }
         return input_tokens;
+    }
+
+    /// Each picture through the trunk's tower (lfm3's processor and encoder): their rows `[1, n, hidden]` in order
+    /// (none without pictures), and `<|vision_start|>`, a placeholder per row and `<|vision_end|>` each into `markup`.
+    fn encodeImages(self: *Engine, a: std.mem.Allocator, images: []const Image, markup: *std.ArrayList(u8)) !A {
+        if (images.len == 0) return .{ .ctx = null };
+        const hooks = self.trunk.table.media orelse return error.D1TextOnly;
+        const parts = try a.alloc(A, images.len);
+        var made: usize = 0;
+        defer for (parts[0..made]) |p| free(p);
+        for (images, parts) |im, *part| {
+            const in: abi.MediaInput = .{ .kind = .image, .rgb = .of(im.rgb), .width = im.w, .height = im.h, .frames = 1 };
+            var item: abi.MediaItem = .{};
+            const budget: u64 = if (self.variant.vision_max_pixels > 0) self.variant.vision_max_pixels else std.math.maxInt(u32);
+            if (!hooks.prepare(&self.trunk.parsed, &in, budget, &item).isOk()) return error.D1BadImages;
+            defer if (item.pixels.ctx != null) free(.{ .ctx = item.pixels.ctx });
+            var out: abi.Array = .{};
+            if (!hooks.tower(self.trunk.model, &item, &out).isOk() or out.ctx == null) return error.D1VisionFailed;
+            const rows: A = .{ .ctx = out.ctx };
+            defer free(rows);
+            part.* = try dtrunk.reshape(rows, &.{ 1, @intCast(item.rows), -1 }, self.trunk.s);
+            made += 1;
+            try markup.appendSlice(a, "<|vision_start|>");
+            for (0..item.rows) |_| try markup.appendSlice(a, "<|image|>");
+            try markup.appendSlice(a, "<|vision_end|>");
+        }
+        const vec = mlx.mlx_vector_array_new_data(parts.ptr, parts.len);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        var cat = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 1, self.trunk.s));
+        return cat;
     }
 
     /// The f32 logits `[slots, vocab]` of `h`'s rows at `slots`, through the tied head.
@@ -998,7 +1085,7 @@ fn variantOf(cfg: std.json.ObjectMap) !Variant {
     if (cls != .string or std.mem.eql(u8, cls.string, "modeling_d1.D1Model")) return .{};
     const attention = cfg.get("d1_attention");
     if (attention == null or attention.? != .string or !std.mem.eql(u8, attention.?.string, "set")) return error.D1UnsupportedAttention;
-    var v: Variant = .{ .set = true };
+    var v: Variant = .{ .set = true, .vision = cfg.get("vision_config") != null };
     if (cfg.get("d1_set_size")) |x| if (x == .integer) {
         if (x.integer < 2 or x.integer > 128) return error.D1UnsupportedAttention;
         v.set_size = @intCast(x.integer);
@@ -1007,6 +1094,9 @@ fn variantOf(cfg: std.json.ObjectMap) !Variant {
         v.codes = if (x.integer == 2) 2 else 1;
     };
     if (cfg.get("d1_numbers")) |x| v.numbers = x == .bool and x.bool;
+    if (cfg.get("d1_vision_max_pixels")) |x| if (x == .integer and x.integer > 0) {
+        v.vision_max_pixels = @intCast(@min(x.integer, std.math.maxInt(u32)));
+    };
     return v;
 }
 
@@ -1048,6 +1138,9 @@ const TokVocab = struct {
 /// The message for a 400 this file raises, or null for the generic ones the server words itself.
 pub fn errorMessage(err: anyerror) ?[]const u8 {
     return switch (err) {
+        error.D1BadImages => "\"images\" must be an array of up to 16 base64 or data-URI pictures (PNG, JPEG, GIF, BMP)",
+        error.D1ImageUrlUnsupported => "an image URL is not fetched; send the picture as base64 or a data URI",
+        error.D1VisionFailed => "the vision tower failed on a picture",
         error.D1NoQuestions => "\"questions\" must be a non-empty object",
         error.D1BadQuestion => "each question must be an object",
         error.D1BadType => "\"type\" must be one of: choice, score, noul, number",
@@ -1337,4 +1430,52 @@ test "d1 variant: D1-3B is the defaults; an LFM3 d1 reads set attention or is re
 
 test {
     _ = set;
+}
+
+test "d1 images: a PNG data URI decodes to its RGB; D1-3B and junk are refused by name" {
+    const a = testing.allocator;
+    const rgb = [_]u8{ 255, 0, 0, 0, 128, 255 };
+    const png = try @import("../../sdk/media/png.zig").encodeRgb(a, &rgb, 2, 1);
+    defer a.free(png);
+    const enc = std.base64.standard.Encoder;
+    const uri = try a.alloc(u8, "data:image/png;base64,".len + enc.calcSize(png.len));
+    defer a.free(uri);
+    @memcpy(uri[0..22], "data:image/png;base64,");
+    _ = enc.encode(uri[22..], png);
+    var arr: std.json.Value = .{ .array = .init(a) };
+    defer arr.array.deinit();
+    try arr.array.append(.{ .string = uri });
+    const ims = try decodeImages(a, arr, true);
+    defer freeImages(a, ims);
+    try testing.expectEqual(@as(usize, 1), ims.len);
+    try testing.expectEqual(@as(u32, 2), ims[0].w);
+    try testing.expectEqualSlices(u8, &rgb, ims[0].rgb);
+    try testing.expectError(error.D1TextOnly, decodeImages(a, arr, false));
+    var junk: std.json.Value = .{ .array = .init(a) };
+    defer junk.array.deinit();
+    try junk.array.append(.{ .string = "data:image/png;base64,AAAA" });
+    try testing.expectError(error.D1BadImages, decodeImages(a, junk, true));
+    const none = try decodeImages(a, null, false);
+    defer a.free(none);
+    try testing.expectEqual(@as(usize, 0), none.len);
+}
+
+test "d1 answers: an estimate's last value prints the request's own high, past i64 too" {
+    const a = testing.allocator;
+    const req = try json.parseRequestJson(a,
+        \\{"big":{"type":"number","instructions":"How many?","range":[0,100000000000000000000],"step":50000000000000000000},
+        \\ "f":{"type":"number","instructions":"How much?","range":[0,2.0],"step":1}}
+    );
+    defer req.deinit();
+    var qs = try Questions.init(a, req.value, 4);
+    defer qs.deinit(a);
+    var p0 = [_]f64{ 0.0, 0.0, 1.0 };
+    var p1 = [_]f64{ 0.0, 0.0, 1.0 };
+    var probs = [_][]f64{ &p0, &p1 };
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    const none: set.Calibration = .{};
+    try appendAnswers(a, &out, qs.qs, &probs, &none);
+    try testing.expect(std.mem.indexOf(u8, out.items, "\"number\":100000000000000000000,") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "\"number\":2.0,") != null);
 }

@@ -4,7 +4,7 @@
 
 ### Highlights
 
-- **LiquidAI d1-2B and d1-Omni-2B on `/v1/decisions`.** They read up to 16 questions in one pass, return calibrated probabilities, and add multiple-choice and number-estimate questions; D1-3B keeps working as before.
+- **LiquidAI d1-2B and d1-Omni-2B on `/v1/decisions`.** They read up to 16 questions in one pass, return calibrated probabilities, add multiple-choice and number-estimate questions, and d1-2B reads pictures too (`demo/d1-webcam.html` reads your webcam); D1-3B keeps working as before.
 
 ### Removed
 

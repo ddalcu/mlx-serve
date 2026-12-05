@@ -11,8 +11,8 @@ Two families share this endpoint (also available as `POST /v1/systemone`):
 - **d1** (model type `d1`): LiquidAI's decision models. `LiquidAI/d1-2B-MLX-8bit`
   (~2.5 GB, LFM3) reads up to 16 questions in one forward and adds multiple
   choice and number estimates; `LiquidAI/d1-3B` (bf16, ~6 GB, LFM2.5-VL) reads
-  one question at a time. This build takes text only (`images`, `audio` or
-  `video` is a 400). A choice's or score's `confidence` is the chosen option's
+  one question at a time. d1-2B also takes up to 16 `images` (base64 or data
+  URIs); `audio` and `video` are a 400, and so are images on D1-3B. A choice's or score's `confidence` is the chosen option's
   probability. Int8 (torchao) packs are refused by name.
 - **Clef / Clef-Flash** (model type `clef`): jointly score all questions over
   text and optional images. MLX 4-bit and 8-bit packs are supported.

@@ -737,9 +737,9 @@ pub const Forward = extern struct {
     /// A verify hands the residual built so far to the GPU every this many layers (0 = never), so the GPU runs while
     /// the rest of the graph is built.
     pipeline_every: u32 = 0,
-    /// An additive attention mask `[1, 1, rows, rows]` over a prompt forwarded whole from position 0 (causal itself,
-    /// finite: a left-padded prompt's pads masked), summed into every layer's scores (`Caps.prefill_mask`); empty =
-    /// none.
+    /// An additive attention mask `[1, 1, rows, rows]` over a prompt forwarded whole from position 0 (finite: a
+    /// left-padded prompt's pads masked, or d1's set attention, not causal), summed into every layer's scores, or the
+    /// full-attention layers' only (`mask_add_global_only`) (`Caps.prefill_mask`); empty = none.
     mask_add: Array = .{},
     /// A native drafter's round (`NativeDrafter.step`): the most drafts it may keep, the tokens still allowed less one.
     accept_cap: u32 = 0,

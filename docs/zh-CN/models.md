@@ -15,7 +15,7 @@
 | **LFM2 / LFM2.5** | `lfm2`, `lfm2_vl` | LFM2.5-2.6B（8-bit、bf16、nvfp4、mxfp4），LFM2.5-VL 3B / 1.6B | ChatML，Python 风格工具调用 | SigLIP2，大图切片 |
 | **Llama** | `llama` | Llama 3、Llama 3.1、Llama 3.2 | Llama-3 | -- |
 | **Mistral** | `mistral` | Mistral 7B Instruct v0.3 | Mistral 轮次 | -- |
-| **d1**（类型化决策） | `d1` | `LiquidAI/d1-2B-MLX-8bit` 与 d1-Omni-2B（LFM3，一次前向最多 16 个问题，支持多选与数值估计）、`LiquidAI/d1-3B`（bf16，LFM2.5-VL）；`POST /v1/decisions`，仅文本 | n/a | -- |
+| **d1**（类型化决策） | `d1` | `LiquidAI/d1-2B-MLX-8bit` 与 d1-Omni-2B（LFM3，一次前向最多 16 个问题，支持多选与数值估计）、`LiquidAI/d1-3B`（bf16，LFM2.5-VL）；`POST /v1/decisions`，文本，d1-2B 还支持图片 | n/a | -- |
 | **嵌入** | `bert`, `gemma3_text`, `embedding_gemma2`, `qwen3` | bge、mxbai、EmbeddingGemma 1 和 2（2：768 维，`dimensions` 可低至 128，8192 个 token，文本、图片和视频）、Qwen3-Embedding（池化方式从检查点读取） | n/a | EmbeddingGemma 2：SigLIP（图片、视频） |
 | **其它一切以 GGUF 形式** | 通过内置 llama.cpp | HuggingFace 上任何 `.gguf` | 按模板 | -- |
 
