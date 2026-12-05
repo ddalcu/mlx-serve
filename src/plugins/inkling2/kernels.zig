@@ -146,7 +146,8 @@ pub var markov_fold_batch_kernel: Kernel = .{ .name = "msv_inkling2_markov_fold_
 pub var markov_pick_batch_kernel: Kernel = .{ .name = "msv_inkling2_markov_pick_batch", .ins = &.{ "PM", "PI", "PS", "P", "ST", "CAP" }, .outs = &.{ "TOKN", "CONF", "NST" }, .source = kernelSource("plugins/inkling2/kernels/markov_pick_batch.metal"), .header = markov_header };
 pub var markov_pick_sample_kernel: Kernel = .{ .name = "msv_inkling2_markov_pick_sample", .ins = &.{ "PM", "PI", "P", "ST", "CAP", "LPARAMS", "SEEDS", "AT" }, .outs = &.{ "TOKN", "CANDS", "PROBS", "DRAW", "NST" }, .source = kernelSource("plugins/inkling2/kernels/markov_pick_sample.metal"), .header = markov_header };
 pub var markov_pick_rnn_kernel: Kernel = .{ .name = "msv_inkling2_markov_pick_rnn", .ins = &.{ "PM", "PI", "PS", "GM", "P", "ST", "CAP", "W", "B", "PREV", "ROWS", "NEW", "AT" }, .outs = &.{ "TOKN", "CONF", "NST", "PN", "LSE" }, .source = kernelSource("plugins/inkling2/kernels/markov_pick_rnn.metal"), .header = markov_header };
-pub var relslots_kernel: Kernel = .{ .name = "msv_inkling2_relslots", .ins = &.{ "q", "k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "rel", "sinks", "GATE", "sizes" }, .outs = &.{ "PART", "ML" }, .source = kernelSource("plugins/inkling2/kernels/relslots.metal"), .contiguous = false };
+pub var relslots_kernel: Kernel = .{ .name = "msv_inkling2_relslots", .ins = &.{ "q", "k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "rel", "sinks", "KEYS", "scale" }, .outs = &.{ "PART", "ML" }, .source = kernelSource("plugins/inkling2/kernels/relslots.metal"), .contiguous = false };
+pub var relslots_nax_kernel: Kernel = .{ .name = "msv_inkling2_relslots_nax", .ins = &.{ "q", "k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "rel", "sinks", "GATE", "sizes" }, .outs = &.{ "PART", "ML" }, .source = kernelSource("plugins/inkling2/kernels/relslots_nax.metal"), .contiguous = false };
 pub var relmask_kernel: Kernel = .{ .name = "msv_inkling2_relmask", .ins = &.{ "rel", "sinks", "sizes" }, .outs = &.{"M"}, .source = kernelSource("plugins/inkling2/kernels/relmask.metal") };
 pub var sum_kernel: Kernel = .{ .name = "msv_inkling2_sum", .ins = &.{ "DN", "IDX", "INV", "SC", "WTS", "RES", "ST", "MW", "PR", "PARENT" }, .outs = &.{ "HOUT", "XM" }, .source = kernelSource("plugins/inkling2/kernels/sum.metal") };
 pub var few_tail_kernel: Kernel = .{ .name = "msv_inkling2_few_tail", .ins = &.{ "DN", "IDX", "SC", "WTS", "RES", "ST", "MW", "PR", "KP", "VP", "OP", "PARENT" }, .outs = &.{ "HOUT", "XM", "WIN" }, .source = kernelSource("plugins/inkling2/kernels/few_tail.metal") };
@@ -1506,7 +1507,7 @@ pub fn batches(g: *const Graph, w: *const Body, h: Array, slots: c_int) bool {
 
 /// `attend` for batched slots: row i of the visit's q, k, v and relative states is slot i's, appended to its own
 /// cache and read through its own view under its own bias and sink.
-fn attendSlots(c: *block.Ctx, L: *const Layer, cfg: *const Config, p: *const Prep, sinks: Array) !Array {
+fn attendSlots(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*const layers.Consts, p: *const Prep, sinks: Array) !Array {
     const g = c.g;
     const n = c.caches.len;
     const hd: c_int = @intCast(cfg.head_dim);
@@ -1553,7 +1554,8 @@ fn attendSlots(c: *block.Ctx, L: *const Layer, cfg: *const Config, p: *const Pre
     if (use_slots) {
         const sink_rows = try g.contiguous(try g.astype(sinks, .float32));
         if (use_quant) return slotsReadQuant(g, q, views[0..n], bias, sink_rows, @intCast(span), p.gate);
-        return slotsRead(g, q, ks[0..n], vs[0..n], bias, sink_rows, @intCast(span), p.gate);
+        if (@import("../../mlx/device.zig").naxAvailable()) return slotsReadNax(g, q, ks[0..n], vs[0..n], bias, sink_rows, @intCast(span), p.gate);
+        return slotsReadWithConsts(g, consts, q, ks[0..n], vs[0..n], bias, sink_rows, @intCast(span), p.gate);
     }
     return slotsChain(g, q, ks[0..n], vs[0..n], bias, sinks, @intCast(span), p.gate);
 }
@@ -1573,16 +1575,18 @@ pub fn slotsChain(g: *Graph, q: Array, ks: []const Array, vs: []const Array, bia
     return gated(g, try g.transpose(try g.concat(outs[0..ks.len], 2), &.{ 0, 2, 1, 3 }), gate_sigmoid, @intCast(ks.len));
 }
 
-/// Slots one launch of `relslots.metal` reads: 8 dense (K, V per slot) or 2 quantized (6 packed KV buffers per slot).
+/// Slots one launch of `relslots.metal` reads: each slot's K, V and K's strides take a buffer, and a kernel has 31.
 pub const slots_per_read = 8;
 pub const slots_quant_per_read = 2;
+/// Its keys a threadgroup and SIMD groups a threadgroup.
+const slot_keys = 256;
 const slot_groups = 8;
 
-/// Quantized dispatch count of `relslots.metal` (test seam).
+/// Quantized dispatch count of `relslots_nax.metal` (test seam).
 pub var slots_quant_calls: usize = 0;
 var slots_quant_engaged: bool = false;
 
-/// Runtime keys-per-split for `relslots.metal`: keeps `splits == 1` (`DIRECT`) up to 256 keys and keeps splits
+/// Runtime keys-per-split for `relslots_nax.metal`: keeps `splits == 1` (`DIRECT`) up to 256 keys and keeps splits
 /// bounded (`splits * here <= 128`, staying on `relcomb.metal`'s cached `sw[128]` fast path).
 pub fn slotKps(most: c_int, here: usize) c_int {
     std.debug.assert(here >= 1);
@@ -1637,19 +1641,85 @@ const SlotsSource = union(enum) {
 
 /// One row a slot read behind its own cache view (`ks[i]`, `vs[i]` `[1, Hkv, keys_i, hd]`, the row at its last key,
 /// V laid out as K) under its bias rows `bias` `[1, n, H, R]` and sinks `[1, n, H]` f32, `q` `[1, n, H, hd]`
-/// contiguous: `relslots.metal` for up to `slots_per_read` slots a launch (direct gated when `splits == 1`, else
-/// joined by `relcomb.metal`), `[1, n, H * hd]`.
+/// contiguous: `relslots.metal` for up to `slots_per_read` slots a launch, joined under the output gate by
+/// `relcomb.metal`, `[1, n, H * hd]`.
 pub fn slotsRead(g: *Graph, q: Array, ks: []const Array, vs: []const Array, bias: Array, sinks: Array, window: c_int, gate_sigmoid: Array) !Array {
-    return slotsReadImpl(g, q, .{ .dense = .{ .ks = ks, .vs = vs } }, bias, sinks, window, gate_sigmoid);
+    return slotsReadWithConsts(g, null, q, ks, vs, bias, sinks, window, gate_sigmoid);
 }
 
-/// `slotsRead` reading affine-quantized KV views (`4|8`-bit, `g32|64|128`; `v_q` laid out as `k_q`, `k_biases` as
-/// `k_scales`, `v_biases` as `v_scales`) in place, up to 2 slots a launch.
+fn slotsReadWithConsts(g: *Graph, consts: ?*const layers.Consts, q: Array, ks: []const Array, vs: []const Array, bias: Array, sinks: Array, window: c_int, gate_sigmoid: Array) !Array {
+    const n = ks.len;
+    const width = ops.shape(q)[2] * ops.shape(q)[3];
+    var outs: [max_slots / slots_per_read]Array = undefined;
+    var groups: usize = 0;
+    var from: usize = 0;
+    while (from < n) : (groups += 1) {
+        const to = @min(n, from + slots_per_read);
+        const whole = from == 0 and to == n;
+        const lo: c_int = @intCast(from);
+        const hi: c_int = @intCast(to);
+        const qg = if (whole) q else try g.sliceAxis(q, 1, lo, hi);
+        const bg = if (whole) bias else try g.sliceAxis(bias, 1, lo, hi);
+        const sg = if (whole) sinks else try g.sliceAxis(sinks, 1, lo, hi);
+        const gg = if (whole) gate_sigmoid else try g.sliceAxis(gate_sigmoid, 0, lo * width, hi * width);
+        const part = try slotPartsWithConsts(g, consts, qg, ks[from..to], vs[from..to], bg, sg, window);
+        outs[groups] = try splitJoin(g, part, gg, hi - lo, ops.dtype(q));
+        from = to;
+    }
+    return if (groups == 1) outs[0] else g.concat(outs[0..groups], 1);
+}
+
+/// `relslots.metal` for up to `slots_per_read` slots: each split's unnormalised sums `[splits, n * H, hd]` and (max,
+/// sum) `[splits, n * H, 2]`, f32, as `splitParts`'.
+pub fn slotParts(g: *Graph, q: Array, ks: []const Array, vs: []const Array, bias: Array, sinks: Array, window: c_int) ![2]Array {
+    return slotPartsWithConsts(g, null, q, ks, vs, bias, sinks, window);
+}
+
+fn slotPartsWithConsts(g: *Graph, consts: ?*const layers.Consts, q: Array, ks: []const Array, vs: []const Array, bias: Array, sinks: Array, window: c_int) ![2]Array {
+    const ng: c_int = @intCast(ks.len);
+    const heads = ops.shape(q)[2];
+    const hd = ops.shape(q)[3];
+    var inputs: [21]Array = undefined;
+    inputs[0] = q;
+    var keys: [slots_per_read]i32 = undefined;
+    var splits: c_int = 1;
+    for (0..slots_per_read) |j| {
+        // A launch binds every slot input; the slots past the group read the first one's, unused.
+        const at = if (j < ks.len) j else 0;
+        inputs[1 + j] = ks[at];
+        inputs[1 + slots_per_read + j] = vs[at];
+        if (j >= ks.len) continue;
+        const len = ops.shape(ks[j])[2];
+        keys[j] = len;
+        const seen = if (window > 0) @min(len, window) else len;
+        splits = @max(splits, @divTrunc(seen + slot_keys - 1, slot_keys));
+    }
+    inputs[17] = bias;
+    inputs[18] = sinks;
+    inputs[19] = try g.fromSlice(i32, keys[0..ks.len], &.{ng});
+    inputs[20] = if (consts != null and consts.?.attn_scale.ctx != null) consts.?.attn_scale else try g.scalar(1.0 / @sqrt(@as(f32, @floatFromInt(hd))), .float32);
+    return launchGrid(g, &relslots_kernel, &inputs, 2, .{
+        .{ .shape = &.{ splits, ng * heads, hd }, .dtype = .float32 },
+        .{ .shape = &.{ splits, ng * heads, 2 }, .dtype = .float32 },
+    }, .{ splits * 32 * slot_groups, ops.shape(ks[0])[1], ng }, .{ 32 * slot_groups, 1, 1 }, &.{
+        .{ "T", .{ .dtype = ops.dtype(q) } },        .{ "D", .{ .int = hd } },                 .{ "HQ", .{ .int = heads } },
+        .{ "HKV", .{ .int = ops.shape(ks[0])[1] } }, .{ "R", .{ .int = ops.shape(bias)[3] } }, .{ "NS", .{ .int = ng } },
+        .{ "NSG", .{ .int = slot_groups } },         .{ "KB", .{ .int = slot_keys } },         .{ "WINDOW", .{ .int = window } },
+    });
+}
+
+/// NAX dense batched slot read (`relslots_nax.metal`, runtime `slotKps`, `DIRECT=1` when 1 split).
+pub fn slotsReadNax(g: *Graph, q: Array, ks: []const Array, vs: []const Array, bias: Array, sinks: Array, window: c_int, gate_sigmoid: Array) !Array {
+    return slotsReadNaxImpl(g, q, .{ .dense = .{ .ks = ks, .vs = vs } }, bias, sinks, window, gate_sigmoid);
+}
+
+/// NAX batched slot read over affine-quantized KV views (`4|8`-bit, `g32|64|128`; `v_q` laid out as `k_q`,
+/// `k_biases` as `k_scales`, `v_biases` as `v_scales`) in place, up to 2 slots a launch.
 pub fn slotsReadQuant(g: *Graph, q: Array, views: []const abi.KvView, bias: Array, sinks: Array, window: c_int, gate_sigmoid: Array) !Array {
-    return slotsReadImpl(g, q, .{ .quant = views }, bias, sinks, window, gate_sigmoid);
+    return slotsReadNaxImpl(g, q, .{ .quant = views }, bias, sinks, window, gate_sigmoid);
 }
 
-fn slotsReadImpl(g: *Graph, q: Array, source: SlotsSource, bias: Array, sinks: Array, window: c_int, gate_sigmoid: Array) !Array {
+fn slotsReadNaxImpl(g: *Graph, q: Array, source: SlotsSource, bias: Array, sinks: Array, window: c_int, gate_sigmoid: Array) !Array {
     const n: usize = switch (source) {
         .dense => |d| d.ks.len,
         .quant => |vs| vs.len,
@@ -1672,24 +1742,24 @@ fn slotsReadImpl(g: *Graph, q: Array, source: SlotsSource, bias: Array, sinks: A
             .dense => |d| .{ .dense = .{ .ks = d.ks[from..to], .vs = d.vs[from..to] } },
             .quant => |vs| .{ .quant = vs[from..to] },
         };
-        const r = try slotLaunch(g, qg, sub, bg, sg, gg, window, true);
+        const r = try slotLaunchNax(g, qg, sub, bg, sg, gg, window, true);
         outs[groups] = if (r.direct) r.out[0] else try splitJoin(g, r.out, gg, hi - lo, ops.dtype(q));
         from = to;
     }
     return if (groups == 1) outs[0] else g.concat(outs[0..groups], 1);
 }
 
-/// `relslots.metal` (`DIRECT=0`) for up to `slots_per_read` dense slots: `[splits, n * H, hd]` and `[splits, n * H, 2]` f32.
-pub fn slotParts(g: *Graph, q: Array, ks: []const Array, vs: []const Array, bias: Array, sinks: Array, window: c_int) ![2]Array {
-    return (try slotLaunch(g, q, .{ .dense = .{ .ks = ks, .vs = vs } }, bias, sinks, null, window, false)).out;
+/// `relslots_nax.metal` (`DIRECT=0`) for up to `slots_per_read` dense slots: `[splits, n * H, hd]` and `[splits, n * H, 2]` f32.
+pub fn slotPartsNax(g: *Graph, q: Array, ks: []const Array, vs: []const Array, bias: Array, sinks: Array, window: c_int) ![2]Array {
+    return (try slotLaunchNax(g, q, .{ .dense = .{ .ks = ks, .vs = vs } }, bias, sinks, null, window, false)).out;
 }
 
-/// `relslots.metal` (`DIRECT=0`) for up to 2 quantized KV views: `[splits, n * H, hd]` and `[splits, n * H, 2]` f32.
+/// `relslots_nax.metal` (`DIRECT=0`) for up to 2 quantized KV views: `[splits, n * H, hd]` and `[splits, n * H, 2]` f32.
 pub fn slotPartsQuant(g: *Graph, q: Array, views: []const abi.KvView, bias: Array, sinks: Array, window: c_int) ![2]Array {
-    return (try slotLaunch(g, q, .{ .quant = views }, bias, sinks, null, window, false)).out;
+    return (try slotLaunchNax(g, q, .{ .quant = views }, bias, sinks, null, window, false)).out;
 }
 
-fn slotLaunch(g: *Graph, q: Array, source: SlotsSource, bias: Array, sinks: Array, gate_sigmoid: ?Array, window: c_int, allow_direct: bool) !struct { out: [2]Array, direct: bool } {
+fn slotLaunchNax(g: *Graph, q: Array, source: SlotsSource, bias: Array, sinks: Array, gate_sigmoid: ?Array, window: c_int, allow_direct: bool) !struct { out: [2]Array, direct: bool } {
     const dt = ops.dtype(q);
     const heads = ops.shape(q)[2];
     const hd = ops.shape(q)[3];
@@ -1741,10 +1811,9 @@ fn slotLaunch(g: *Graph, q: Array, source: SlotsSource, bias: Array, sinks: Arra
             }
         },
     }
-    const nax = @import("../../mlx/device.zig").naxAvailable();
-    const kps: c_int = if (nax) slotKps(most, n) else 256;
+    const kps = slotKps(most, n);
     const splits: c_int = @max(1, @divTrunc(most + kps - 1, kps));
-    const direct = nax and allow_direct and gate_sigmoid != null and splits == 1;
+    const direct = allow_direct and gate_sigmoid != null and splits == 1;
     const scale_f32: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
     sizes[8] = kps;
     sizes[9] = @bitCast(scale_f32);
@@ -1753,7 +1822,7 @@ fn slotLaunch(g: *Graph, q: Array, source: SlotsSource, bias: Array, sinks: Arra
     inputs[18] = sinks;
     inputs[19] = gate_sigmoid orelse sinks;
     inputs[20] = try g.fromSlice(i32, &sizes, &.{11});
-    const o = try launchGrid(g, &relslots_kernel, &inputs, 2, .{
+    const o = try launchGrid(g, &relslots_nax_kernel, &inputs, 2, .{
         if (direct) .{ .shape = &.{ 1, ng, heads * hd }, .dtype = dt } else .{ .shape = &.{ splits, ng * heads, hd }, .dtype = .float32 },
         if (direct) unused else .{ .shape = &.{ splits, ng * heads, 2 }, .dtype = .float32 },
     }, .{ splits * 32 * slot_groups, kv_heads, ng }, .{ 32 * slot_groups, 1, 1 }, &.{
@@ -2213,7 +2282,7 @@ pub fn visit(c: *block.Ctx, L: *const Layer, w: *const Body, h: Array, blocks: ?
     const tree_parent: ?Array = if (open) |o| (if (o.tree) |t| t.parent else null) else null;
     const p = (try prepWithConsts(g, L, cfg, &w.consts, &f.proj, f.dyn, st, if (one and L.global) layers.stepTau(cfg, total) else 1.0, if (one) keysSeen(L, cfg, total) else 0, tree_parent)) orelse return null;
     const fuse = one and open == null and oFormat(&L.o, ops.dtype(h)) != null;
-    const read = if (batch) try attendSlots(c, L, cfg, &p, f.proj[3]) else try attend(c, L, cfg, &w.consts, &p, f.proj[3], open, fuse);
+    const read = if (batch) try attendSlots(c, L, cfg, &w.consts, &p, f.proj[3]) else try attend(c, L, cfg, &w.consts, &p, f.proj[3], open, fuse);
     const m = try midWith(g, L, w, read, if (fuse) p.gate else null, h, f.normed, blocks, st, f.messages, tree_parent);
     const t = try expertsWithConsts(g, L, cfg, &w.consts, &m, f.proj[4], f.proj[5], st, open);
     if (open == null) {

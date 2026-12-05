@@ -2193,7 +2193,7 @@ const RelSplitNax = struct {
 
 const slots_launch = metal.Launch{
     .name = "msv_inkling2_relslots",
-    .inputs = &.{ "q", "k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "rel", "sinks", "GATE", "sizes" },
+    .inputs = &.{ "q", "k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "rel", "sinks", "KEYS", "scale" },
     .outputs = &.{ "PART", "ML" },
     .source = source("plugins/inkling2/kernels/relslots.metal"),
     .contiguous = false,
@@ -2202,18 +2202,30 @@ const slots_launch = metal.Launch{
     .m1 = 1024,
     .m2 = 1024,
 };
-/// The KV heads and SIMD groups.
+const slots_nax_launch = metal.Launch{
+    .name = "msv_inkling2_relslots_nax",
+    .inputs = &.{ "q", "k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "rel", "sinks", "GATE", "sizes" },
+    .outputs = &.{ "PART", "ML" },
+    .source = source("plugins/inkling2/kernels/relslots_nax.metal"),
+    .contiguous = false,
+    .tg_bytes = 4 * (2 * 8 * SG + 8 * SG * SD),
+    .m1 = 1024,
+    .m2 = 1024,
+};
+/// The KV heads, the non-NAX kernel's keys a threadgroup, and SIMD groups.
 const SHKV = 8;
+const SLOT_KB = 256;
 const SLOT_NSG = 8;
 
 /// Batched slots' one-row reads, each behind its own cache: dense (`bits == 0`) takes `rows` = slots (1..8),
 /// `n` = slot 0's keys; quantized (`bits > 0`) swaps `rows` = slot 0's keys, `n` = slots (1..2) so Gate 1's row clamp
 /// stays within 2 slots; slot i holds `37 * i` more keys, `k` = window (0 global). Multi-split emits PART + ML f32;
-/// `direct` emits gated PART `[1, slots, HQ * SD]` bf16 with ML unread.
+/// `direct` (NAX only) emits gated PART `[1, slots, HQ * SD]` bf16 with ML unread.
 const RelSlots = struct {
     rig: metal.Rig,
     launch: *const metal.Launch = &slots_launch,
     arena: std.heap.ArenaAllocator,
+    nax: bool = false,
     bits: u32 = 0,
     gs: usize = 1,
     direct: bool = false,
@@ -2238,8 +2250,8 @@ const RelSlots = struct {
         return .{ .rig = metal.Rig.init(a), .arena = .init(a) };
     }
 
-    fn initMode(a: std.mem.Allocator, bits: u32, gs: usize, direct: bool) Self {
-        return .{ .rig = metal.Rig.init(a), .arena = .init(a), .bits = bits, .gs = gs, .direct = direct };
+    fn initNax(a: std.mem.Allocator, bits: u32, gs: usize, direct: bool) Self {
+        return .{ .rig = metal.Rig.init(a), .launch = &slots_nax_launch, .arena = .init(a), .nax = true, .bits = bits, .gs = gs, .direct = direct };
     }
 
     fn freeOwned(self: *Self) void {
@@ -2276,7 +2288,7 @@ const RelSlots = struct {
     }
 
     fn kpsOf(self: *const Self, shape: Shape) usize {
-        if (self.bits == 0 and !self.direct and !@import("../../mlx/device.zig").naxAvailable()) return 256;
+        if (!self.nax) return SLOT_KB;
         return @intCast(kernels.slotKps(@intCast(self.mostSeen(shape)), self.nsOf(shape)));
     }
 
@@ -2305,22 +2317,33 @@ const RelSlots = struct {
             g.out(&.{ ns, lh, 2 }, .float32);
         }
         g.dtype("T", .bfloat16);
-        g.dtype("ST", .bfloat16);
-        g.int("D", @as(c_int, SD));
-        g.int("HQ", @as(c_int, HQS));
-        g.int("HKV", @as(c_int, SHKV));
-        g.int("R", @as(c_int, R));
-        g.int("NSG", @as(c_int, SLOT_NSG));
-        g.int("WINDOW", cint(shape.k));
-        g.int("BITS", cint(self.bits));
-        g.int("GS", cint(self.gs));
-        g.int("DIRECT", @as(c_int, @intFromBool(self.direct)));
+        if (self.nax) {
+            g.dtype("ST", .bfloat16);
+            g.int("D", @as(c_int, SD));
+            g.int("HQ", @as(c_int, HQS));
+            g.int("HKV", @as(c_int, SHKV));
+            g.int("R", @as(c_int, R));
+            g.int("NSG", @as(c_int, SLOT_NSG));
+            g.int("WINDOW", cint(shape.k));
+            g.int("BITS", cint(self.bits));
+            g.int("GS", cint(self.gs));
+            g.int("DIRECT", @as(c_int, @intFromBool(self.direct)));
+        } else {
+            g.int("D", @as(c_int, SD));
+            g.int("HQ", @as(c_int, HQS));
+            g.int("HKV", @as(c_int, SHKV));
+            g.int("R", @as(c_int, R));
+            g.int("NS", cint(ns_u));
+            g.int("NSG", @as(c_int, SLOT_NSG));
+            g.int("KB", @as(c_int, SLOT_KB));
+            g.int("WINDOW", cint(shape.k));
+        }
         return g;
     }
 
     pub fn prepare(self: *Self, shape: Shape, fill: spec.Fill, seed: u64) !bool {
         if (self.geometry(shape) == null) return false;
-        if ((self.bits > 0 or self.direct) and !@import("../../mlx/device.zig").naxAvailable()) return error.NaxOnly;
+        if (self.nax and !@import("../../mlx/device.zig").naxAvailable()) return error.NaxOnly;
         self.shape = shape;
         _ = self.arena.reset(.retain_capacity);
         self.freeOwned();
@@ -2399,16 +2422,23 @@ const RelSlots = struct {
             self.args[1..9].* = .{ kq_a[0], kq_a[1], ks_a[0], ks_a[1], vs_a[0], vs_a[1], kq_a[0], kq_a[0] };
             self.args[9..17].* = .{ vq_a[0], vq_a[1], kb_a[0], kb_a[1], vb_a[0], vb_a[1], vq_a[0], vq_a[0] };
         }
-        var sizes: [11]f64 = @splat(0);
-        for (0..ns) |i| sizes[i] = @floatFromInt(self.keys(shape, i));
-        sizes[8] = @floatFromInt(self.kpsOf(shape));
-        const sc_bits: i32 = @bitCast(@as(f32, @floatCast(self.scale)));
-        sizes[9] = @floatFromInt(sc_bits);
-        sizes[10] = @floatFromInt(ns);
         self.args[17] = try self.rig.input(.bfloat16, &.{ 1, cint(ns), HQS, R }, self.rel);
         self.args[18] = try self.rig.input(.float32, &.{ 1, cint(ns), HQS }, self.sinks);
-        self.args[19] = try self.rig.input(.float32, &.{cint(ns * HQS * SD)}, self.gate);
-        self.args[20] = try self.rig.input(.int32, &.{11}, &sizes);
+        if (self.nax) {
+            var sizes: [11]f64 = @splat(0);
+            for (0..ns) |i| sizes[i] = @floatFromInt(self.keys(shape, i));
+            sizes[8] = @floatFromInt(self.kpsOf(shape));
+            const sc_bits: i32 = @bitCast(@as(f32, @floatCast(self.scale)));
+            sizes[9] = @floatFromInt(sc_bits);
+            sizes[10] = @floatFromInt(ns);
+            self.args[19] = try self.rig.input(.float32, &.{cint(ns * HQS * SD)}, self.gate);
+            self.args[20] = try self.rig.input(.int32, &.{11}, &sizes);
+        } else {
+            var ks_f: [8]f64 = undefined;
+            for (0..ns) |i| ks_f[i] = @floatFromInt(self.keys(shape, i));
+            self.args[19] = try self.rig.input(.int32, &.{cint(ns)}, ks_f[0..ns]);
+            self.args[20] = try self.rig.scalar(@floatCast(self.scale));
+        }
         return true;
     }
 
@@ -2530,12 +2560,16 @@ const RelSlots = struct {
         defer g.deinit();
         const x = self.args;
         const ns = self.nsOf(self.shape);
+        if (!self.nax) {
+            const parts = try kernels.slotParts(&g, x[0], x[1 .. 1 + ns], x[9 .. 9 + ns], x[17], x[18], @intCast(self.shape.k));
+            return self.rig.bytesOf(&parts);
+        }
         if (self.bits == 0) {
             if (self.direct) {
-                const out = try kernels.slotsRead(&g, x[0], x[1 .. 1 + ns], x[9 .. 9 + ns], x[17], x[18], @intCast(self.shape.k), x[19]);
+                const out = try kernels.slotsReadNax(&g, x[0], x[1 .. 1 + ns], x[9 .. 9 + ns], x[17], x[18], @intCast(self.shape.k), x[19]);
                 return self.rig.bytesOf(&.{out});
             }
-            const parts = try kernels.slotParts(&g, x[0], x[1 .. 1 + ns], x[9 .. 9 + ns], x[17], x[18], @intCast(self.shape.k));
+            const parts = try kernels.slotPartsNax(&g, x[0], x[1 .. 1 + ns], x[9 .. 9 + ns], x[17], x[18], @intCast(self.shape.k));
             return self.rig.bytesOf(&parts);
         }
         var views: [2]abi.KvView = undefined;
@@ -4536,10 +4570,20 @@ pub fn register(set: *kc.Set) !void {
             .served = if (c[0] == 0) &dense_served else &qkv_served,
         }, null);
     }
-    // Direct single-split and affine-quantized KV batched slot reads (`relslots.metal`, NAX-gated, every width g32/64/128).
+    // NAX batched slot reads (`relslots_nax.metal`): dense multi-split, dense direct, and affine-quantized 4/8-bit g32/64/128.
+    const nax_dense_served = [_]Shape{ .{ .rows = 8, .n = 300, .k = 1024 }, .{ .rows = 2, .n = 300, .k = 0 } };
+    try set.add(RelSlots, .initNax(set.a, 0, 1, false), .{
+        .name = "inkling2 relslots_nax bf16 (dense)",
+        .accum = .f32,
+        .depth = host.depthOne,
+        .out = .f32,
+        .nax = true,
+        .served = &nax_dense_served,
+        .sums = split_sums,
+    }, null);
     const direct_dense_served = [_]Shape{ .{ .rows = 8, .n = 300, .k = 200 }, .{ .rows = 2, .n = 120, .k = 0 } };
-    try set.add(RelSlots, .initMode(set.a, 0, 1, true), .{
-        .name = "inkling2 relslots bf16 (dense, direct)",
+    try set.add(RelSlots, .initNax(set.a, 0, 1, true), .{
+        .name = "inkling2 relslots_nax bf16 (dense, direct)",
         .accum = .f32,
         .depth = host.depthOne,
         .ops = 1,
@@ -4559,8 +4603,8 @@ pub fn register(set: *kc.Set) !void {
         .{ 8, 64, "8-bit g64" },
         .{ 8, 128, "8-bit g128" },
     }) |c| {
-        try set.add(RelSlots, .initMode(set.a, c[0], c[1], false), .{
-            .name = "inkling2 relslots bf16 (" ++ c[2] ++ ")",
+        try set.add(RelSlots, .initNax(set.a, c[0], c[1], false), .{
+            .name = "inkling2 relslots_nax bf16 (" ++ c[2] ++ ")",
             .accum = .f32,
             .depth = host.depthOne,
             .out = .f32,
@@ -4568,8 +4612,8 @@ pub fn register(set: *kc.Set) !void {
             .served = &qslot_multi_served,
             .sums = split_sums,
         }, null);
-        try set.add(RelSlots, .initMode(set.a, c[0], c[1], true), .{
-            .name = "inkling2 relslots bf16 (" ++ c[2] ++ ", direct)",
+        try set.add(RelSlots, .initNax(set.a, c[0], c[1], true), .{
+            .name = "inkling2 relslots_nax bf16 (" ++ c[2] ++ ", direct)",
             .accum = .f32,
             .depth = host.depthOne,
             .ops = 1,
@@ -4658,8 +4702,9 @@ test "kernel contract inkling2: each declared launch is the shipped wrapper's, b
         }
     }
     var rend = lend;
-    while (rend < set.kernels.items.len and std.mem.startsWith(u8, set.kernels.items[rend].spec.name, "inkling2 relslots")) rend += 1;
-    if (@import("../../mlx/device.zig").naxAvailable()) for (set.kernels.items[lend..rend]) |k| {
+    while (rend < set.kernels.items.len and std.mem.startsWith(u8, set.kernels.items[rend].spec.name, "inkling2 relslots_nax")) rend += 1;
+    for (set.kernels.items[lend..rend]) |k| {
+        if (k.spec.nax and !@import("../../mlx/device.zig").naxAvailable()) continue;
         const p: *RelSlots = @ptrCast(@alignCast(k.ctx));
         for (k.spec.served) |shape| {
             try std.testing.expect(try p.prepare(shape, .random, 7));
@@ -4668,7 +4713,7 @@ test "kernel contract inkling2: each declared launch is the shipped wrapper's, b
             defer a.free(ours);
             try std.testing.expectEqualSlices(u8, try p.wrapper(), ours);
         }
-    };
+    }
     try vision_contract.checkWrappers(a, set.kernels.items[rend..]);
 }
 

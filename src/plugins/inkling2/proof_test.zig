@@ -4847,9 +4847,9 @@ test "inkling2 kernels: slotKps bounds splits and enables DIRECT on short contex
     }
 }
 
-// Bar: quantized in-place `relslots.metal` (`BITS = 4|8`, `GS = 32|64|128`, `D = 128` & `D = 64`, bf16 & f16,
+// Bar: NAX `relslots_nax.metal` (`BITS = 0|4|8`, `GS = 32|64|128`, `D = 128` & `D = 64`, bf16 & f16,
 // `DIRECT = 0|1` & mixed-chunk, sliding `max_seq` offset, 1..5 slots) over real strided `KVCache` affine triples
-// matches dense `slotsRead` on dequantized K/V; declines invalid views/geometries.
+// matches untouched dense `slotsRead` (`relslots.metal`) on dequantized K/V; declines invalid views/geometries.
 test "inkling2 kernels: quantized relslots matches dense over strided 4-bit and 8-bit KVCache" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (!@import("../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
@@ -4931,7 +4931,11 @@ test "inkling2 kernels: quantized relslots matches dense over strided 4-bit and 
         const got = try kernels.slotsReadQuant(&g, q, views[0..n], bias, sinks, tc.window, gate);
         try testing.expect(kernels.slots_quant_calls > before);
         const want = try kernels.slotsRead(&g, q, dks[0..n], dvs[0..n], bias, sinks, tc.window, gate);
-        try expectClose(got, want, 2e-2, "relslots quant vs dense");
+        try expectClose(got, want, 2e-2, "relslots_nax quant vs dense");
+        if (w.bits == 4 and w.gs == 64 and w.dt == .bfloat16) {
+            const got_nax_dense = try kernels.slotsReadNax(&g, q, dks[0..n], dvs[0..n], bias, sinks, tc.window, gate);
+            try expectClose(got_nax_dense, want, 1e-2, "relslots_nax dense vs dense");
+        }
 
         // Guard checks on first production case.
         if (w.bits == 4 and w.gs == 64 and w.dt == .bfloat16 and ci == 1) {
