@@ -7,7 +7,7 @@ for (uint u = lid; u < nu; u += threads_per_simdgroup) {
     float4 xr[M * (UNIT / 4)];
     for (uint m = 0; m < M; m++) {
         const device T *xm = GG_X + m * K + u * UNIT;
-        for (uint i = 0; i < UNIT / 4; i++) xr[m * (UNIT / 4) + i] = float4(xm[4 * i], xm[4 * i + 1], xm[4 * i + 2], xm[4 * i + 3]);
+        for (uint i = 0; i < UNIT / 4; i++) xr[m * (UNIT / 4) + i] = float4(*(const device vec<T, 4> *)(xm + 4 * i));
     }
     for (uint r = 0; r < RPT; r++) {
         if (r0 + r >= N) break;

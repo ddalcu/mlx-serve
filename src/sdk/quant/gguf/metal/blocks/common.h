@@ -34,7 +34,7 @@ struct GgDot {
     void emit(uint i, float4 v) {
         for (uint m = 0; m < M; m++) {
             const device T *xm = x + m * K + 4 * i;
-            acc[m] += v * float4(xm[0], xm[1], xm[2], xm[3]);
+            acc[m] += v * float4(*(const device vec<T, 4> *)xm);
         }
     }
 };
@@ -68,6 +68,14 @@ struct GgDotR {
     float4 x[8];
     float4 acc;
     void emit(uint i, float4 v) { acc += v * x[i]; }
+};
+
+// One unit against activations kept in registers in their native 16-bit dtype (halves register count for 64-weight units).
+template <typename T, uint G>
+struct GgDotT {
+    vec<T, 4> x[G];
+    float4 acc;
+    void emit(uint i, float4 v) { acc += v * float4(x[i]); }
 };
 
 // Weights of one row into its row of a threadgroup tile, four at a store: the right operand `gather_nax`'s matrix

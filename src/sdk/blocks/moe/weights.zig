@@ -3,6 +3,7 @@
 
 const mlx = @import("../../../mlx/ffi.zig");
 const moe_affine4 = @import("moe_affine4.zig");
+const FusedRows = @import("../linear/fused_rows.zig").FusedRows;
 
 pub const MoeMlpWeights = struct {
     router_w: mlx.mlx_array,
@@ -26,6 +27,8 @@ pub const MoeMlpWeights = struct {
     shared_down_w: mlx.mlx_array,
     shared_down_s: mlx.mlx_array,
     shared_down_b: mlx.mlx_array,
+    /// Row-joined [shared_gate | shared_up]; `shared_gate_*` and `shared_up_*` are views once built.
+    shared_gu: FusedRows = .{},
     // The dense shared-expert gate as one contiguous [hidden] vector (null-ctx otherwise): the softmax
     // router kernel dots it with x.
     shared_gate_vec: mlx.mlx_array = .{ .ctx = null },
