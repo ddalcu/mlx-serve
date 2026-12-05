@@ -445,3 +445,146 @@ test "qwen3_5 MTP head: an image turn's steps rope as the legacy arm ropes them,
     try served_test.checkRows(&p, &outs, xs.len);
     try p.oracle.done();
 }
+
+fn expectCloseArrays(a_arr: Array, b_arr: Array, tol: f32) !void {
+    const s = fixture.stream();
+    var af = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(af);
+    try mlx.check(mlx.mlx_astype(&af, a_arr, .float32, s));
+    var bf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bf);
+    try mlx.check(mlx.mlx_astype(&bf, b_arr, .float32, s));
+    var diff = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(diff);
+    try mlx.check(mlx.mlx_subtract(&diff, af, bf, s));
+    var abs_d = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(abs_d);
+    try mlx.check(mlx.mlx_abs(&abs_d, diff, s));
+    var mx = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(mx);
+    try mlx.check(mlx.mlx_max(&mx, abs_d, false, s));
+    try mlx.check(mlx.mlx_array_eval(mx));
+    var val: f32 = 0;
+    try mlx.check(mlx.mlx_array_item_float32(&val, mx));
+    try testing.expect(val <= tol);
+}
+
+test "qwen3_5 MTP head: multi-row .logits and .mixed with M-RoPE angles match row-by-row steps" {
+    const abi = @import("../../abi/plugin.zig");
+    const cache_ops = @import("../../engines/mlx/kv/cache_ops.zig");
+    const a = testing.allocator;
+    const s = fixture.stream();
+    var pk = fixture.Pack.init(0x47a9);
+    defer pk.deinit();
+    try pack.writePack(&pk, false, true, 8);
+    var p: served_test.Pair = undefined;
+    try p.openWith(&qwen3_5.table, &pk, pack.config(false, true, 8), &noCapture, .{});
+    defer p.close();
+    try writeHead(p.dir, .{});
+    var hb = try Heads.open(&p);
+    defer hb.deinit();
+    const h = hb.refs()[0];
+    const x = p.shells()[0];
+
+    // Image rows at positions 2..4 share t=2 in M-RoPE rather than incrementing 1, 2, 3.
+    const table = [_]i32{ 0, 1, 2, 2, 2, 3 } ++ [_]i32{ 0, 1, 2, 3, 3, 4 } ++ [_]i32{ 0, 1, 2, 3, 4, 5 };
+    const mctx: mtp_mod.MropeContext = .{ .pos = &table, .total = 6, .delta = -2 };
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+    const width = p.cfg.hidden_size;
+    const hs: c_int = @intCast(width);
+    const dt = p.cfg.actDtype();
+    const row_tokens = [_]u32{ 11, 12, 13 };
+    const row_tokens_i32 = [_]i32{ 11, 12, 13 };
+    const hist_hid = try hiddenRows(&g, 1, width, dt, 201);
+    const rows_hid = try hiddenRows(&g, 3, width, dt, 202);
+    const rows_ids = try idArr(&g, &row_tokens_i32);
+
+    // Row-by-row references starting at rope_offset=1 inside the M-RoPE table.
+    var ref_logits_c = try h.makeCache(a);
+    defer ref_logits_c.deinit();
+    try h.appendHistory(x, &ref_logits_c, &.{5}, hist_hid, 0, mctx, a);
+    var ref_mixed_c = try h.makeCache(a);
+    defer ref_mixed_c.deinit();
+    try h.appendHistory(x, &ref_mixed_c, &.{5}, hist_hid, 0, mctx, a);
+    for (0..2) |idx| {
+        const rid = try idArr(&g, &.{row_tokens_i32[idx]});
+        const rh = try g.slice(rows_hid, &.{ 0, @intCast(idx), 0 }, &.{ 1, @intCast(idx + 1), hs });
+        try h.appendHistory(x, &ref_logits_c, &.{row_tokens[idx]}, rh, @intCast(1 + idx), mctx, a);
+        try h.appendHistory(x, &ref_mixed_c, &.{row_tokens[idx]}, rh, @intCast(1 + idx), mctx, a);
+        _ = rid;
+    }
+    const last_id = try idArr(&g, &.{row_tokens_i32[2]});
+    const last_hid = try g.slice(rows_hid, &.{ 0, 2, 0 }, &.{ 1, 3, hs });
+    const ref_logits = try h.forward(x, &ref_logits_c, last_id, last_hid, 3, .logits, mctx, null);
+    defer {
+        _ = mlx.mlx_array_free(ref_logits.logits);
+        _ = mlx.mlx_array_free(ref_logits.hidden_next);
+    }
+    const ref_mixed = try h.forward(x, &ref_mixed_c, last_id, last_hid, 3, .mixed, mctx, null);
+    defer _ = mlx.mlx_array_free(ref_mixed.hidden_next);
+
+    // Multi-row .mixed goes straight into qwen3_5/mtp.zig forwardRows with M-RoPE angles.
+    var multi_mixed_c = try h.makeCache(a);
+    defer multi_mixed_c.deinit();
+    try h.appendHistory(x, &multi_mixed_c, &.{5}, hist_hid, 0, mctx, a);
+    const multi_mixed = try h.forward(x, &multi_mixed_c, rows_ids, rows_hid, 1, .mixed, mctx, null);
+    defer _ = mlx.mlx_array_free(multi_mixed.hidden_next);
+    try testing.expectEqual(ref_mixed_c.step(), multi_mixed_c.step());
+    try expectCloseArrays(multi_mixed.hidden_next, ref_mixed.hidden_next, 5e-2);
+
+    // Multi-row .logits through HeadRef matches row-by-row.
+    var multi_logits_c = try h.makeCache(a);
+    defer multi_logits_c.deinit();
+    try h.appendHistory(x, &multi_logits_c, &.{5}, hist_hid, 0, mctx, a);
+    const multi_logits = try h.forward(x, &multi_logits_c, rows_ids, rows_hid, 1, .logits, mctx, null);
+    defer {
+        _ = mlx.mlx_array_free(multi_logits.logits);
+        _ = mlx.mlx_array_free(multi_logits.hidden_next);
+    }
+    try testing.expectEqual(ref_logits_c.step(), multi_logits_c.step());
+    try expectCloseArrays(multi_logits.hidden_next, ref_logits.hidden_next, 5e-2);
+    try expectCloseArrays(multi_logits.logits, ref_logits.logits, 5e-2);
+
+    // Direct plugin head call with f.logits = .last_row, f.rows = 3, and f.mrope != null
+    // (returned UnsupportedMropeSplit before sliceAngles handled multi-row M-RoPE splits).
+    var direct_c = try h.makeCache(a);
+    defer direct_c.deinit();
+    try h.appendHistory(x, &direct_c, &.{5}, hist_hid, 0, mctx, a);
+    const cs = try x.buildMropeCosSin(mctx, 1, 3);
+    defer _ = mlx.mlx_array_free(cs.cos);
+    defer _ = mlx.mlx_array_free(cs.sin);
+    const halves = [_]Array{ cs.cos, cs.sin };
+    const vec = mlx.mlx_vector_array_new_data(&halves, 2);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var angles = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(angles);
+    try mlx.check(mlx.mlx_stack_axis(&angles, vec, 0, s));
+    var ids_2d = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ids_2d);
+    try mlx.check(mlx.mlx_reshape(&ids_2d, rows_ids, &[_]c_int{ 1, 3 }, 2, s));
+    var slot: cache_ops.Slot = .{ .kv = &direct_c.plugin.kv, .ssm = direct_c.plugin.ssm };
+    const handles = [_]abi.Handle{slot.handle()};
+    const pos = [_]u32{1};
+    var out: abi.ForwardOut = .{};
+    const v = qwen3_5.table.spec.?.head.?.forward(x.plugin.?.model, &.{
+        .mrope = .{ .ctx = angles.ctx },
+        .mode = .prefill,
+        .logits = .last_row,
+        .want_hidden = true,
+        .rows = 3,
+        .tokens = .{},
+        .ids = .{ .ctx = ids_2d.ctx },
+        .positions = .of(&pos),
+        .caches = .of(&handles),
+        .cache_ops = &cache_ops.ops,
+        .hidden_in = .{ .ctx = rows_hid.ctx },
+    }, &out);
+    if (out.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
+    const direct_h: Array = .{ .ctx = out.hidden.ctx };
+    defer if (direct_h.ctx != null) {
+        _ = mlx.mlx_array_free(direct_h);
+    };
+    try testing.expect(v.isOk());
+    try expectCloseArrays(direct_h, ref_logits.hidden_next, 5e-2);
+}

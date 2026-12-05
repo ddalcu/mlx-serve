@@ -2749,6 +2749,8 @@ pub fn appendKvOnly(
     kv_view.deinit();
 }
 
+var kv_only_rerank_logged = std.atomic.Value(bool).init(false);
+
 pub fn forwardWithMrope(
     self: *const MtpModel,
     target: anytype,
@@ -2771,6 +2773,9 @@ pub fn forwardWithMrope(
     // alone — it attends the whole cache, so the math it feeds the draft
     // chain sees the same history.
     if (seq_len > 1 and mtpKvOnlyEnabled()) {
+        if (!want_logits and !kv_only_rerank_logged.swap(true, .monotonic)) {
+            log.info("[mtp] rerank kv-only split engaged\n", .{});
+        }
         const strides1 = [_]c_int{1};
         var ids_head = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(ids_head);

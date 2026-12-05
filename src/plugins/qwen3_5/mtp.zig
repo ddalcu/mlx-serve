@@ -22,6 +22,7 @@ const rht = @import("../../sdk/quant/hadamard/rht.zig");
 const gguf_kernels = @import("../../sdk/quant/gguf/kernels.zig");
 const axisView = @import("../../mlx/array.zig").axisView;
 const gated_attention = @import("../../sdk/bases/blocks/gated_attention.zig");
+const log = @import("../../sdk/util/log.zig");
 
 const Array = mlx.mlx_array;
 const Verdict = abi.Verdict;
@@ -138,8 +139,6 @@ pub fn forward(h: *const Head, f: *const abi.Forward, out: *abi.ForwardOut) !voi
     const kv: Kv = .{ .ops = f.cache_ops orelse return error.NoCacheOps, .cache = f.caches.slice()[0], .s = s };
     var mr: ?[2]Array = null;
     if (f.mrope.ctx != null) {
-        // The engine splits a merged `.last_row` step itself, each part roped on its own side of the table's end.
-        if (f.logits == .last_row and f.rows > 1) return error.UnsupportedMropeSplit;
         mr = .{ try angleHalf(.{ .ctx = f.mrope.ctx }, 0, s), try angleHalf(.{ .ctx = f.mrope.ctx }, 1, s) };
     }
     defer if (mr) |m| for (m) |x| {
@@ -471,6 +470,8 @@ fn sliceAngles(mr: ?[2]Array, start: c_int, stop: c_int, s: mlx.mlx_stream) !?[2
     return out;
 }
 
+var kv_only_rerank_logged = std.atomic.Value(bool).init(false);
+
 /// The head layer over `n` rows at `off`; the last row's normed output.
 fn forwardRows(h: *const Head, kv: Kv, ids: Array, hidden: Array, off: c_int, want_logits: bool, mr: ?[2]Array) !Array {
     const m = &h.m;
@@ -479,6 +480,9 @@ fn forwardRows(h: *const Head, kv: Kv, ids: Array, hidden: Array, off: c_int, wa
     const n: c_int = mlx.getShape(hidden)[1];
     const hs: c_int = @intCast(c.hidden_size);
     if (n > 1) {
+        if (!want_logits and !kv_only_rerank_logged.swap(true, .monotonic)) {
+            log.info("[mtp] rerank kv-only split engaged\n", .{});
+        }
         const ids_head = try sliceRows(ids, 0, n - 1, s);
         defer _ = mlx.mlx_array_free(ids_head);
         const ids_last = try sliceRows(ids, n - 1, n, s);
