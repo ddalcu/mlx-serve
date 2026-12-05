@@ -2056,6 +2056,7 @@ Runs on the engine's thread; returns at once. `stop` ends the request as `finish
 | `render` | `?*const fn (e: *anyopaque, chat_json: Str, out: [*]u32, cap: usize) callconv(.c) usize` |  |  |
 | `admission` | `?*const Admission` | `null` |  |
 | `context_for` | `?*const fn (o: *const Open, out: *u32) callconv(.c) Verdict` | `null` | The context `o` would open, prompt + reply, before any open: pure, no GPU, no memory read (`o.context` 0 = the engine's own). Null = known only once it opens. |
+| `image_placeholder` | `?*const fn (e: *anyopaque) callconv(.c) Str` | `null` | The atom a host-rendered template writes for an image, borrowed until close. An engine that expands its own image atoms declares `Caps.images` and provides this hook, `tokenize` and `token_bytes`. |
 
 ### `Admission` (extern struct)
 
