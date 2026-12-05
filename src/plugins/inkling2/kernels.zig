@@ -990,6 +990,52 @@ pub fn splitJoin(g: *Graph, parts: [2]Array, gate_sigmoid: Array, s: c_int, dt: 
     return o[0];
 }
 
+const QuantViews = struct { bits: c_int, gs: c_int, q_w: c_int, sc_w: c_int, s_dt: Dtype };
+
+/// Validates affine-quantized KV views (`4|8`-bit, `g32|64|128`, matching shapes/dtypes across all six handles and
+/// >= 8 elements so MLX binds in `device` address space). Shared by `splitReadNaxImpl` and `slotsQuantRuns`.
+fn quantViews(cfg: *const Config, views: []const abi.KvView) ?QuantViews {
+    if (views.len == 0 or cfg.head_dim == 0 or cfg.num_key_value_heads == 0) return null;
+    const kv_heads: c_int = @intCast(cfg.num_key_value_heads);
+    const hd: c_int = @intCast(cfg.head_dim);
+    const b = views[0].bits;
+    const gs = views[0].group_size;
+    if ((b != 4 and b != 8) or (gs != 32 and gs != 64 and gs != 128)) return null;
+    const bits: c_int = @intCast(b);
+    const gs_c: c_int = @intCast(gs);
+    if (@rem(hd, gs_c) != 0 or views[0].k_scales.ctx == null) return null;
+    const s_dt = ops.dtype(.{ .ctx = views[0].k_scales.ctx });
+    if (!floating(s_dt)) return null;
+    const q_w: c_int = @divExact(hd, @divExact(@as(c_int, 32), bits));
+    const sc_w: c_int = @divExact(hd, gs_c);
+    for (views) |v| {
+        if (!v.packed_reads or v.bits != b or v.group_size != gs) return null;
+        if (v.k_q.ctx == null or v.k_scales.ctx == null or v.k_biases.ctx == null or
+            v.v_q.ctx == null or v.v_scales.ctx == null or v.v_biases.ctx == null) return null;
+        const kq: Array = .{ .ctx = v.k_q.ctx };
+        const ks: Array = .{ .ctx = v.k_scales.ctx };
+        const kb_: Array = .{ .ctx = v.k_biases.ctx };
+        const vq: Array = .{ .ctx = v.v_q.ctx };
+        const vs: Array = .{ .ctx = v.v_scales.ctx };
+        const vb_: Array = .{ .ctx = v.v_biases.ctx };
+        if (ops.dtype(kq) != .uint32 or ops.dtype(vq) != .uint32) return null;
+        if (ops.dtype(ks) != s_dt or ops.dtype(kb_) != s_dt or ops.dtype(vs) != s_dt or ops.dtype(vb_) != s_dt) return null;
+        const ksh = ops.shape(kq);
+        const vsh = ops.shape(vq);
+        const ssh = ops.shape(ks);
+        const bsh = ops.shape(kb_);
+        const vssh = ops.shape(vs);
+        const vbsh = ops.shape(vb_);
+        if (ksh.len != 4 or vsh.len != 4 or ssh.len != 4 or bsh.len != 4 or vssh.len != 4 or vbsh.len != 4) return null;
+        if (ksh[0] != 1 or ksh[1] != kv_heads or ksh[3] != q_w or vsh[0] != 1 or vsh[1] != kv_heads or vsh[2] != ksh[2] or vsh[3] != q_w) return null;
+        if (ssh[0] != 1 or ssh[1] != kv_heads or ssh[2] != ksh[2] or ssh[3] != sc_w or bsh[0] != 1 or bsh[1] != kv_heads or bsh[2] != ksh[2] or bsh[3] != sc_w) return null;
+        if (vssh[0] != 1 or vssh[1] != kv_heads or vssh[2] != ksh[2] or vssh[3] != sc_w or vbsh[0] != 1 or vbsh[1] != kv_heads or vbsh[2] != ksh[2] or vbsh[3] != sc_w) return null;
+        // MLX binds inputs with < 8 elements in `constant` address space; require `device` for all KV buffers.
+        if (ksh[2] <= 0 or @as(i64, ksh[2]) * @as(i64, kv_heads) * @as(i64, sc_w) < 8) return null;
+    }
+    return .{ .bits = bits, .gs = gs_c, .q_w = q_w, .sc_w = sc_w, .s_dt = s_dt };
+}
+
 /// Lanes one launch of `relsplit_nax.metal` reads: 4 dense (K, V per lane) or 2 quantized (6 packed KV buffers per lane,
 /// 30 buffers <= 31).
 pub const nax_lanes = 4;
@@ -1086,38 +1132,14 @@ fn splitReadNaxImpl(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*co
         },
         .quant => |views| {
             if (2 * 32 * hd * 2 > 32768) return null;
-            const b = views[0].bits;
-            const gs = views[0].group_size;
-            if ((b != 4 and b != 8) or (gs != 32 and gs != 64 and gs != 128)) return null;
-            gs_c = @intCast(gs);
-            if (@rem(hd, gs_c) != 0 or views[0].k_scales.ctx == null) return null;
-            s_dt = ops.dtype(.{ .ctx = views[0].k_scales.ctx });
-            if (!floating(s_dt)) return null;
-            bits = @intCast(b);
+            const qv = quantViews(cfg, views) orelse return null;
+            bits = qv.bits;
+            gs_c = qv.gs;
+            s_dt = qv.s_dt;
             const li: c_int = @as(c_int, @intCast(n)) * s;
             if (li * heads * hd * 2 < 4096 or (own != null and li * kv_heads * hd * 2 < 4096)) return null;
-            const q_w: c_int = @divExact(hd, @divExact(@as(c_int, 32), bits));
-            const sc_w: c_int = @divExact(hd, gs_c);
             for (views, 0..) |v, i| {
-                if (!v.packed_reads or v.bits != b or v.group_size != gs) return null;
-                if (v.k_q.ctx == null or v.k_scales.ctx == null or v.k_biases.ctx == null or
-                    v.v_q.ctx == null or v.v_scales.ctx == null or v.v_biases.ctx == null) return null;
-                const kq: Array = .{ .ctx = v.k_q.ctx };
-                const ks: Array = .{ .ctx = v.k_scales.ctx };
-                const kb_: Array = .{ .ctx = v.k_biases.ctx };
-                const vq: Array = .{ .ctx = v.v_q.ctx };
-                const vs: Array = .{ .ctx = v.v_scales.ctx };
-                const vb_: Array = .{ .ctx = v.v_biases.ctx };
-                if (ops.dtype(kq) != .uint32 or ops.dtype(vq) != .uint32) return null;
-                if (ops.dtype(ks) != s_dt or ops.dtype(kb_) != s_dt or ops.dtype(vs) != s_dt or ops.dtype(vb_) != s_dt) return null;
-                const ksh = ops.shape(kq);
-                const vsh = ops.shape(vq);
-                const ssh = ops.shape(ks);
-                if (ksh.len != 4 or vsh.len != 4 or ssh.len != 4) return null;
-                if (ksh[1] != kv_heads or ksh[3] != q_w or vsh[1] != kv_heads or vsh[2] != ksh[2] or vsh[3] != q_w or ssh[2] != ksh[2] or ssh[3] != sc_w) return null;
-                const cached = ksh[2];
-                // MLX binds inputs with < 8 elements in `constant` address space; require `device` for all KV buffers.
-                if (cached <= 0 or cached * kv_heads * sc_w < 8) return null;
+                const cached = ops.shape(.{ .ctx = v.k_q.ctx })[2];
                 cached_arr[i] = cached;
                 keys[i] = cached + own_rows;
                 first[i] = if (window > 0) @max(0, keys[i] - s - window + 1) else 0;
@@ -1600,48 +1622,12 @@ pub fn slotsRuns(g: *const Graph, cfg: *const Config, dt: Dtype, ks: []const Arr
     return true;
 }
 
-/// Whether `slotsReadQuant` serves affine-quantized KV views (4/8-bit, g32/64/128) in place on `g`'s stream.
+/// Whether `slotsReadQuant` serves affine-quantized KV views (4/8-bit, g32/64/128) in place on NAX GPUs.
 pub fn slotsQuantRuns(g: *const Graph, cfg: *const Config, dt: Dtype, views: []const abi.KvView) bool {
-    if (!mlx.streamIsGpu(g.s) or !enabled() or !floating(dt)) return false;
+    if (!mlx.streamIsGpu(g.s) or !enabled() or !floating(dt) or !@import("../../mlx/device.zig").naxAvailable()) return false;
     if (views.len == 0 or views.len > max_slots) return false;
     if (!slotsGeoOk(cfg)) return false;
-    const kv_heads: c_int = @intCast(cfg.num_key_value_heads);
-    const hd: c_int = @intCast(cfg.head_dim);
-    const b = views[0].bits;
-    const gs = views[0].group_size;
-    if ((b != 4 and b != 8) or (gs != 32 and gs != 64 and gs != 128)) return false;
-    const gs_c: c_int = @intCast(gs);
-    if (@rem(hd, gs_c) != 0 or views[0].k_scales.ctx == null) return false;
-    const s_dt = ops.dtype(.{ .ctx = views[0].k_scales.ctx });
-    if (!floating(s_dt)) return false;
-    const q_w: c_int = @divExact(hd, @divExact(@as(c_int, 32), @as(c_int, @intCast(b))));
-    const sc_w: c_int = @divExact(hd, gs_c);
-    for (views) |v| {
-        if (!v.packed_reads or v.bits != b or v.group_size != gs) return false;
-        if (v.k_q.ctx == null or v.k_scales.ctx == null or v.k_biases.ctx == null or
-            v.v_q.ctx == null or v.v_scales.ctx == null or v.v_biases.ctx == null) return false;
-        const kq: Array = .{ .ctx = v.k_q.ctx };
-        const ks: Array = .{ .ctx = v.k_scales.ctx };
-        const kb_: Array = .{ .ctx = v.k_biases.ctx };
-        const vq: Array = .{ .ctx = v.v_q.ctx };
-        const vs: Array = .{ .ctx = v.v_scales.ctx };
-        const vb_: Array = .{ .ctx = v.v_biases.ctx };
-        if (ops.dtype(kq) != .uint32 or ops.dtype(vq) != .uint32) return false;
-        if (ops.dtype(ks) != s_dt or ops.dtype(kb_) != s_dt or ops.dtype(vs) != s_dt or ops.dtype(vb_) != s_dt) return false;
-        const ksh = ops.shape(kq);
-        const vsh = ops.shape(vq);
-        const ssh = ops.shape(ks);
-        const bsh = ops.shape(kb_);
-        const vssh = ops.shape(vs);
-        const vbsh = ops.shape(vb_);
-        if (ksh.len != 4 or vsh.len != 4 or ssh.len != 4 or bsh.len != 4 or vssh.len != 4 or vbsh.len != 4) return false;
-        if (ksh[0] != 1 or ksh[1] != kv_heads or ksh[3] != q_w or vsh[0] != 1 or vsh[1] != kv_heads or vsh[2] != ksh[2] or vsh[3] != q_w) return false;
-        if (ssh[0] != 1 or ssh[1] != kv_heads or ssh[2] != ksh[2] or ssh[3] != sc_w or bsh[0] != 1 or bsh[1] != kv_heads or bsh[2] != ksh[2] or bsh[3] != sc_w) return false;
-        if (vssh[0] != 1 or vssh[1] != kv_heads or vssh[2] != ksh[2] or vssh[3] != sc_w or vbsh[0] != 1 or vbsh[1] != kv_heads or vbsh[2] != ksh[2] or vbsh[3] != sc_w) return false;
-        // MLX binds inputs with < 8 elements in `constant` address space; require `device` for all KV buffers.
-        if (ksh[2] <= 0 or @as(i64, ksh[2]) * @as(i64, kv_heads) * @as(i64, sc_w) < 8) return false;
-    }
-    return true;
+    return quantViews(cfg, views) != null;
 }
 
 const SlotsSource = union(enum) {
@@ -1755,9 +1741,10 @@ fn slotLaunch(g: *Graph, q: Array, source: SlotsSource, bias: Array, sinks: Arra
             }
         },
     }
-    const kps = slotKps(most, n);
+    const nax = @import("../../mlx/device.zig").naxAvailable();
+    const kps: c_int = if (nax) slotKps(most, n) else 256;
     const splits: c_int = @max(1, @divTrunc(most + kps - 1, kps));
-    const direct = allow_direct and gate_sigmoid != null and splits == 1;
+    const direct = nax and allow_direct and gate_sigmoid != null and splits == 1;
     const scale_f32: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
     sizes[8] = kps;
     sizes[9] = @bitCast(scale_f32);

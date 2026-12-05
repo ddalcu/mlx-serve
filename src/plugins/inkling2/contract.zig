@@ -2276,6 +2276,7 @@ const RelSlots = struct {
     }
 
     fn kpsOf(self: *const Self, shape: Shape) usize {
+        if (self.bits == 0 and !self.direct and !@import("../../mlx/device.zig").naxAvailable()) return 256;
         return @intCast(kernels.slotKps(@intCast(self.mostSeen(shape)), self.nsOf(shape)));
     }
 
@@ -2319,6 +2320,7 @@ const RelSlots = struct {
 
     pub fn prepare(self: *Self, shape: Shape, fill: spec.Fill, seed: u64) !bool {
         if (self.geometry(shape) == null) return false;
+        if ((self.bits > 0 or self.direct) and !@import("../../mlx/device.zig").naxAvailable()) return error.NaxOnly;
         self.shape = shape;
         _ = self.arena.reset(.retain_capacity);
         self.freeOwned();
@@ -4534,7 +4536,7 @@ pub fn register(set: *kc.Set) !void {
             .served = if (c[0] == 0) &dense_served else &qkv_served,
         }, null);
     }
-    // Direct single-split and affine-quantized KV batched slot reads (`relslots.metal`, every width g32/64/128).
+    // Direct single-split and affine-quantized KV batched slot reads (`relslots.metal`, NAX-gated, every width g32/64/128).
     const direct_dense_served = [_]Shape{ .{ .rows = 8, .n = 300, .k = 200 }, .{ .rows = 2, .n = 120, .k = 0 } };
     try set.add(RelSlots, .initMode(set.a, 0, 1, true), .{
         .name = "inkling2 relslots bf16 (dense, direct)",
@@ -4543,6 +4545,7 @@ pub fn register(set: *kc.Set) !void {
         .ops = 1,
         .mids = 1,
         .out = .bf16,
+        .nax = true,
         .served = &direct_dense_served,
         .sums = split_sums,
     }, null);
@@ -4561,6 +4564,7 @@ pub fn register(set: *kc.Set) !void {
             .accum = .f32,
             .depth = host.depthOne,
             .out = .f32,
+            .nax = true,
             .served = &qslot_multi_served,
             .sums = split_sums,
         }, null);
@@ -4571,6 +4575,7 @@ pub fn register(set: *kc.Set) !void {
             .ops = 1,
             .mids = 1,
             .out = .bf16,
+            .nax = true,
             .served = &qslot_direct_served,
             .sums = split_sums,
         }, null);
@@ -4654,7 +4659,7 @@ test "kernel contract inkling2: each declared launch is the shipped wrapper's, b
     }
     var rend = lend;
     while (rend < set.kernels.items.len and std.mem.startsWith(u8, set.kernels.items[rend].spec.name, "inkling2 relslots")) rend += 1;
-    for (set.kernels.items[lend..rend]) |k| {
+    if (@import("../../mlx/device.zig").naxAvailable()) for (set.kernels.items[lend..rend]) |k| {
         const p: *RelSlots = @ptrCast(@alignCast(k.ctx));
         for (k.spec.served) |shape| {
             try std.testing.expect(try p.prepare(shape, .random, 7));
@@ -4663,7 +4668,7 @@ test "kernel contract inkling2: each declared launch is the shipped wrapper's, b
             defer a.free(ours);
             try std.testing.expectEqualSlices(u8, try p.wrapper(), ours);
         }
-    }
+    };
     try vision_contract.checkWrappers(a, set.kernels.items[rend..]);
 }
 

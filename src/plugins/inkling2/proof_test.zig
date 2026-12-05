@@ -4852,6 +4852,7 @@ test "inkling2 kernels: slotKps bounds splits and enables DIRECT on short contex
 // matches dense `slotsRead` on dequantized K/V; declines invalid views/geometries.
 test "inkling2 kernels: quantized relslots matches dense over strided 4-bit and 8-bit KVCache" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (!@import("../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
     const KVCache = @import("../../engines/mlx/kv/cache.zig").KVCache;
     const KVQuantConfig = @import("../../engines/mlx/cache/kv_quant.zig").KVQuantConfig;
     const cache_ops = @import("../../engines/mlx/kv/cache_ops.zig");
