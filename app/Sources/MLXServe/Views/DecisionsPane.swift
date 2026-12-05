@@ -25,7 +25,8 @@ struct DecisionsPane: View {
     @EnvironmentObject var server: ServerManager
 
     enum Family: String {
-        case laya, kev, d1, clef
+        /// `other`: a decision pack an outside plugin serves.
+        case laya, kev, d1, clef, other
 
         var title: String {
             switch self {
@@ -33,13 +34,14 @@ struct DecisionsPane: View {
             case .kev: return "Kev Decisions"
             case .d1: return "D1 Decisions"
             case .clef: return "Clef Decisions"
+            case .other: return "Decisions"
             }
         }
     }
 
     init(modelPath: String) {
         self.modelPath = modelPath
-        family = Family(rawValue: DownloadManager.markerModelType(inDir: modelPath) ?? "") ?? .laya
+        family = Family(rawValue: DownloadManager.markerModelType(inDir: modelPath) ?? "") ?? .other
     }
 
     @State private var state = "Refund me now or I cancel my subscription. Second time this month your app charged me twice."
@@ -219,6 +221,8 @@ struct DecisionsPane: View {
                 Text("Kev is not a chat model. It reads the state once, then scores every option of each question with a small head on a Qwen3.5 model. About 60 ms per question on an M4 Max: slower than Laya, and often more accurate on nuanced text. Suits triage, routing and labeling where getting it right matters more than speed.")
             case .d1:
                 Text("D1 is not a chat model. It is LiquidAI's decision model on LFM2.5-VL-3B: it reads the state once and scores each question's options from the next-token distribution at the answer, writing no output tokens. This build takes text only; pictures are refused.")
+            case .other:
+                Text("A decision model an outside plugin serves. It is not a chat model: it answers typed questions about the state with calibrated probabilities.")
             case .laya:
                 Text("Laya is not a chat model. It reads a piece of text (the state) and answers typed questions about it in one forward pass, with calibrated probabilities. A few milliseconds per request, so it suits routing, triage, moderation and scoring.")
             }

@@ -74,6 +74,8 @@ pub const Ctx = struct {
     mask: Array = .{},
     /// An additive mask `[1, 1, T, T]` summed into a whole prompt's scores (`Forward.mask_add`); null = none.
     mask_add: Array = .{},
+    /// Full-attention layers read every row of a prompt from position 0, not causally (`Forward.bidirectional`).
+    bidirectional: bool = false,
     /// A prompt chunk's M-RoPE `cos`/`sin` rows, roped by in place of `positions`; null = 1-D positions (which
     /// carry the slot's M-RoPE delta).
     mrope: ?[2]Array = null,
@@ -194,6 +196,12 @@ pub fn allBatch(comptime blocks: anytype) bool {
     return true;
 }
 
+/// A block honours `Ctx.bidirectional`: an attention block reads every prompt row, a recurrent one stays causal as
+/// the flag allows. A base serves the flag only when every mixer does.
+pub fn servesBidirectional(comptime B: type) bool {
+    return @hasDecl(B, "serves_bidirectional") and B.serves_bidirectional;
+}
+
 /// One of two blocks per layer (a mixer or an MLP each): a switch, never an indirect call. Nest for more kinds.
 pub fn Either(comptime A: type, comptime B: type) type {
     check(A, &.{ .mixer, .mlp });
@@ -201,6 +209,7 @@ pub fn Either(comptime A: type, comptime B: type) type {
     return struct {
         pub const kind: Kind = .mixer;
         pub const supports_batched_rows = A.supports_batched_rows and B.supports_batched_rows;
+        pub const serves_bidirectional = servesBidirectional(A) and servesBidirectional(B);
         pub const Weights = union(enum) { first: A.Weights, second: B.Weights };
         pub const First = A;
         pub const Second = B;

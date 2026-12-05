@@ -98,6 +98,7 @@ pub fn compileGate(state_dtype: Dtype, s: ops.Stream) compiled.Closure {
 pub const Gdn = struct {
     pub const kind: block.Kind = .mixer;
     pub const supports_batched_rows = true;
+    pub const serves_bidirectional = true;
     pub const Weights = struct {
         /// The separate projections; `qkv` is null when q/k/v ship at different widths (`qkv_parts`).
         qkv: Linear = .{},

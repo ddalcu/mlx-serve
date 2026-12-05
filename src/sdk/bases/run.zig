@@ -34,6 +34,8 @@ pub const Run = struct {
     mask: Array = .{},
     /// `Ctx.mask_add` (`Forward.mask_add`).
     mask_add: Array = .{},
+    /// `Ctx.bidirectional` (`Forward.bidirectional`).
+    bidirectional: bool = false,
     /// Evaluate the residual after every this many layers and after the last (0 = never; `Forward.eval_every`).
     eval_every: u32 = 0,
     /// `Ctx.capture_spec`.
@@ -59,7 +61,7 @@ pub const Run = struct {
     offload: ?*const abi.Offload = null,
 
     pub fn ctx(r: *const Run, g: *Graph, shared: *const block.Shared) Ctx {
-        return .{ .g = g, .mode = r.mode, .rows = r.rows, .slots = r.slots, .positions = r.positions, .caches = r.caches, .cache_ops = r.cache_ops, .shared = shared, .mask = r.mask, .mask_add = r.mask_add, .capture_spec = r.capture_spec, .mrope = r.mrope, .row_exact = r.row_exact, .offload = r.offload, .tree = r.tree };
+        return .{ .g = g, .mode = r.mode, .rows = r.rows, .slots = r.slots, .positions = r.positions, .caches = r.caches, .cache_ops = r.cache_ops, .shared = shared, .mask = r.mask, .mask_add = r.mask_add, .bidirectional = r.bidirectional, .capture_spec = r.capture_spec, .mrope = r.mrope, .row_exact = r.row_exact, .offload = r.offload, .tree = r.tree };
     }
 
     /// The embedded rows `h` with the media rows at their placeholders (a prompt chunk only, as the engine splices).
@@ -204,6 +206,11 @@ fn mropeHalf(g: *Graph, x: Array, i: c_int) !Array {
 }
 
 fn run(comptime Base: type, m: *Model(Base), f: *const abi.Forward, out: *abi.ForwardOut, slots: usize) !void {
+    const bidirectional = f.size >= @offsetOf(abi.Forward, "bidirectional") + @sizeOf(bool) and f.bidirectional;
+    if (bidirectional) {
+        if (!(@hasDecl(Base, "serves_bidirectional") and Base.serves_bidirectional)) return error.BidirectionalUnsupported;
+        if (slots != 1 or f.positions.slice()[0] != 0 or f.mode == .verify or f.row_exact) return error.BidirectionalNeedsWholePrompt;
+    }
     var g = Graph.init(m.a, m.s);
     defer g.deinit();
     const ids = try tokenIds(&g, m.a, f, slots);
@@ -230,6 +237,7 @@ fn run(comptime Base: type, m: *Model(Base), f: *const abi.Forward, out: *abi.Fo
         .media = .{ .ctx = f.media.ctx },
         .mask = if (f.key_mask.ctx != null) try g.reshape(.{ .ctx = f.key_mask.ctx }, &.{ @intCast(slots), 1, 1, @intCast(f.rows) }) else .{},
         .mask_add = .{ .ctx = f.mask_add.ctx },
+        .bidirectional = bidirectional,
         .media_offset = f.media_offset,
         .placeholders = m.placeholders,
         .embeds = .{ .ctx = f.embeds.ctx },

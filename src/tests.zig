@@ -25,6 +25,7 @@ test {
     _ = @import("sdk/blocks/hc/hc_cuda_test.zig");
     _ = @import("plugins/stable_audio3/plugin.zig");
     _ = @import("host/media_jobs/plugin/served.zig");
+    _ = @import("host/media_jobs/plugin/engine.zig");
     _ = @import("host/media_jobs/plugin/flip_test.zig");
     _ = @import("host/media_jobs/plugin/clef_flip_test.zig");
     _ = @import("host/media_jobs/plugin/flip_image_test.zig");
@@ -88,6 +89,7 @@ test {
     _ = @import("plugins/qwen3_asr/proof_test.zig");
     _ = @import("plugins/qwen3_5/proof_test.zig");
     _ = @import("plugins/qwen3_5/served_test.zig");
+    _ = @import("plugins/qwen3_5/bidirectional_test.zig");
     _ = @import("plugins/qwen3_5/mtp_test.zig");
     _ = @import("plugins/qwen3_5/ane_test.zig");
     _ = @import("plugins/qwen3_5/streamed_test.zig");

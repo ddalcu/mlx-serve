@@ -7,6 +7,7 @@ const mlx = @import("../../mlx/ffi.zig");
 const abi = @import("../../abi/plugin.zig");
 const common = @import("../../abi/common.zig");
 const quant_abi = @import("../../abi/quant.zig");
+const host_abi = @import("../../abi/host.zig");
 const run = @import("run.zig");
 const kv_cache = @import("../kv/cache.zig");
 const cache_ops = @import("../kv/cache_ops.zig");
@@ -26,10 +27,40 @@ pub const Trunk = struct {
     /// No recurrent layer: a cache's position is its KV step, else its own count (the driver's `Positions`).
     kv_step: bool = true,
     next_slot: u32 = 0,
+    /// The load's settings (`LoadCtx.settings_json`): `{"int8_prefill":false}` keeps a readout off the lossy arm.
+    settings_json: []const u8 = "{}",
 
     /// The pack at `dir` parsed by the one of `tables` that claims it (as the registry picks), `overrides`
     /// deep-merged into its config.json first; `load` loads it.
     pub fn parse(io: std.Io, a: std.mem.Allocator, dir: []const u8, tables: []const *const abi.ModelTable, overrides: []const u8) !Trunk {
+        const Pick = struct {
+            tables: []const *const abi.ModelTable,
+            fn table(self: @This(), model_type: []const u8, cfg: []const u8, pd: *const common.PackDir) ?*const abi.ModelTable {
+                var claims: [8]common.Claim = undefined;
+                if (self.tables.len > claims.len) return null;
+                for (self.tables, claims[0..self.tables.len]) |tb, *c| c.* = tb.claims(.of(model_type), .of(cfg), pd);
+                const i = (common.pick(claims[0..self.tables.len]) catch return null) orelse return null;
+                return self.tables[i];
+            }
+        };
+        return parseWith(io, a, dir, overrides, Pick{ .tables = tables });
+    }
+
+    /// The pack at `dir` parsed by the model table the host serves it with (`Host.model_claimant`): an outside
+    /// plugin runs a built-in trunk through it. `error.HostHasNoModelClaimant` on a host older than that member.
+    pub fn parseVia(io: std.Io, a: std.mem.Allocator, dir: []const u8, host: *const host_abi.Host, overrides: []const u8) !Trunk {
+        const Pick = struct {
+            host: *const host_abi.Host,
+            claimant: *const fn (?*anyopaque, common.Str, common.Str, *const common.PackDir) callconv(.c) ?*const abi.ModelTable,
+            fn table(self: @This(), model_type: []const u8, cfg: []const u8, pd: *const common.PackDir) ?*const abi.ModelTable {
+                return self.claimant(self.host.ctx, .of(model_type), .of(cfg), pd);
+            }
+        };
+        const claimant = host_abi.modelClaimantOf(host) orelse return error.HostHasNoModelClaimant;
+        return parseWith(io, a, dir, overrides, Pick{ .host = host, .claimant = claimant });
+    }
+
+    fn parseWith(io: std.Io, a: std.mem.Allocator, dir: []const u8, overrides: []const u8, pick: anytype) !Trunk {
         var fs = try FsPackDir.open(io, dir);
         defer fs.close();
         const pd = fs.packDir();
@@ -42,9 +73,7 @@ pub const Trunk = struct {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const model_type = try @import("../plugin.zig").modelTypeOf(arena.allocator(), cfg);
-        var claims: [8]common.Claim = undefined;
-        for (tables, claims[0..tables.len]) |tb, *c| c.* = tb.claims(.of(model_type), .of(cfg), &pd);
-        const table = tables[(common.pick(claims[0..tables.len]) catch return error.TrunkUnsupported) orelse return error.TrunkUnsupported];
+        const table = pick.table(model_type, cfg, &pd) orelse return error.TrunkUnsupported;
         var t: Trunk = .{ .table = table, .s = undefined };
         if (!table.parse(&pd, .of(cfg), .{}, null, false, &t.parsed).isOk()) return error.TrunkUnsupported;
         t.kv_step = t.parsed.cache.ssm_state.entries == 0;
@@ -66,7 +95,7 @@ pub const Trunk = struct {
             .model_dir = .of(dir),
             .dir = &pd,
             .parsed = &self.parsed,
-            .settings_json = .of("{}"),
+            .settings_json = .of(self.settings_json),
             .stream = .{ .ctx = s.ctx },
             .weights = &src,
         }, &why) orelse return if (std.mem.eql(u8, why.why.slice(), "MissingWeight")) error.MissingWeight else error.TrunkLoadFailed;
@@ -94,6 +123,8 @@ pub const Trunk = struct {
         /// Filled with each captured layer's rows (new references), `capture_layers.len` of them.
         captured: []Array = &.{},
         mask_add: Array = .{ .ctx = null },
+        /// `Forward.bidirectional`: a prompt from an empty cache whose full-attention layers read every row.
+        bidirectional: bool = false,
     };
 
     /// One forward of `ids` (`[1, rows]`) after what `cache` holds: the hidden rows `[1, rows, hidden]` (or the
@@ -127,6 +158,7 @@ pub const Trunk = struct {
             .cache_ops = &Ops.ops,
             .eval_every = self.evalEvery(rows, base + rows),
             .mask_add = .{ .ctx = step.mask_add.ctx },
+            .bidirectional = step.bidirectional,
         };
         var out: abi.ForwardOut = .{ .captured = &captured };
         const v = self.table.forward(self.model, &f, &out);
