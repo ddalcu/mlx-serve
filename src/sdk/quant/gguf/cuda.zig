@@ -29,7 +29,7 @@ pub const DEQUANT_BLOCK: c_int = 32;
 /// MEASURED on sm_120 (diag `gguf-q8-ubench`).
 pub fn matvecShape(rows: c_int, per: c_int) struct { rpt: c_int, warps: c_int } {
     const warps: c_int = 4;
-    const min_blocks: c_int = 64;
+    const min_blocks: c_int = 32;
     var rpt: c_int = 16;
     while (rpt > 1 and rpt * per > 16) rpt = @divExact(rpt, 2);
     while (rpt > 1 and @divFloor(rows + rpt * warps - 1, rpt * warps) < min_blocks) rpt = @divExact(rpt, 2);
@@ -172,8 +172,12 @@ pub fn gatherSwiGLU(ty: GgmlType, x: mlx.mlx_array, wg: mlx.mlx_array, wu: mlx.m
     return out;
 }
 
-/// Rows per token tile of `gatherMma`, what `runStarts` is asked to cut runs by.
-pub const MMA_TILE_ROWS: c_int = 16;
+/// Rows per token tile of `gatherMma` (16, 32 or 64), what `runStarts` is asked to cut runs by: a tile pays one decode
+/// of the expert's weights, so the taller the better until the runs are shorter than the tile.
+pub fn mmaTileRows(pairs: c_int, experts: c_int) c_int {
+    const per = @divFloor(pairs, experts);
+    return if (per >= 48) 64 else if (per >= 24) 32 else 16;
+}
 
 /// Whether `gatherMma` decodes `ty`: a unit that divides the kernel's 64-weight K step, bf16 activations.
 pub fn mmaServes(ty: GgmlType, in: c_int, rows: c_int, dt: mlx.mlx_dtype) bool {
@@ -181,26 +185,26 @@ pub fn mmaServes(ty: GgmlType, in: c_int, rows: c_int, dt: mlx.mlx_dtype) bool {
 }
 
 /// Sorted MoE prefill on compressed banks: x [n, in] rows sorted by expert, `offs` / `tiles` from `runStarts` cut by
-/// `MMA_TILE_ROWS`, w [experts, rows, row_bytes]. [n, rows] in x's dtype.
-pub fn gatherMma(ty: GgmlType, x: mlx.mlx_array, w: mlx.mlx_array, offs: mlx.mlx_array, tiles: mlx.mlx_array, in: c_int, row_bytes: c_int, rows: c_int, experts: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
-    const n: c_int = @intCast(mlx.mlx_array_size(x) / @as(usize, @intCast(in)));
+/// the tile height, w [experts, rows, row_bytes]. `lhs` [n] (null: none) names each sorted row's row of x. [n, rows] in x's dtype.
+pub fn gatherMma(ty: GgmlType, x: mlx.mlx_array, w: mlx.mlx_array, offs: mlx.mlx_array, tiles: mlx.mlx_array, lhs: ?mlx.mlx_array, in: c_int, row_bytes: c_int, rows: c_int, experts: c_int, bm: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    const n: c_int = if (lhs) |l| @intCast(mlx.mlx_array_size(l)) else @intCast(mlx.mlx_array_size(x) / @as(usize, @intCast(in)));
     const dt = mlx.mlx_array_dtype(x);
     const out_shape = [_]c_int{ n, rows };
     var key = cfgKey(.gather_mma, ty, in, row_bytes, rows, experts, dt, &out_shape);
-    key.extra = 0;
+    key.extra = bm * 2 + @intFromBool(lhs != null);
     const config = cachedCfg(key) orelse blk: {
         const c = mlx.mlx_fast_cuda_kernel_config_new();
         try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(c, &out_shape, out_shape.len, dt));
-        for (kernels.layoutConsts(ty, in, row_bytes) ++ [_]kernels.Const{ .{ "N", rows }, .{ "E", experts } }) |cst|
+        for (kernels.layoutConsts(ty, in, row_bytes) ++ [_]kernels.Const{ .{ "N", rows }, .{ "E", experts }, .{ "BM", bm }, .{ "LHS", @intFromBool(lhs != null) } }) |cst|
             try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, cst[0], cst[1]));
-        const max_tiles = @divFloor(n + MMA_TILE_ROWS - 1, MMA_TILE_ROWS) + experts;
+        const max_tiles = @divFloor(n + bm - 1, bm) + experts;
         try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(c, @divFloor(rows + 63, 64) * 128, max_tiles, 1));
         try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_thread_group(c, 128, 1, 1));
         try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_dtype(c, "T", dt));
         rememberCfg(key, c);
         break :blk c;
     };
-    const inputs = [_]mlx.mlx_array{ x, w, offs, tiles };
+    const inputs = [_]mlx.mlx_array{ x, w, offs, tiles, lhs orelse offs };
     const in_vec = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
     defer _ = mlx.mlx_vector_array_free(in_vec);
     var outs = mlx.mlx_vector_array_new();
@@ -440,7 +444,7 @@ fn kernelFor(comptime kind: Kind, comptime ty: GgmlType) Error!mlx.mlx_fast_cuda
         .matvec, .matvec_q8, .matvec_iq4nl, .matvec_q4k, .matvec_q6k, .matvec_q5k, .matvec_iq4xs => [_][*:0]const u8{ "x", "w" },
         .gather => [_][*:0]const u8{ "x", "w", "ids" },
         .gather_swiglu => [_][*:0]const u8{ "x", "wg", "wu", "ids", "sigtab" },
-        .gather_mma => [_][*:0]const u8{ "x", "w", "offs", "tiles" },
+        .gather_mma => [_][*:0]const u8{ "x", "w", "offs", "tiles", "lhs" },
         .quant_q8_1 => [_][*:0]const u8{"x"},
         .matvec_q4k_dp4a, .matvec_q8_dp4a, .matvec_q6k_dp4a, .matvec_q5k_dp4a, .matvec_iq4nl_dp4a, .matvec_iq4xs_dp4a, .mmq_mma => [_][*:0]const u8{ "xq", "w" },
     };
@@ -612,33 +616,33 @@ pub fn matvec(ty: GgmlType, x: mlx.mlx_array, w: mlx.mlx_array, in: c_int, row_b
     const cached = cachedCfg(mkey);
     const config = cached orelse mlx.mlx_fast_cuda_kernel_config_new();
     if (cached == null) {
-    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(config, out_shape.ptr, out_shape.len, dt));
-    if (q8) {
-        for (kernels.layoutConsts(ty, in, row_bytes) ++ [_]kernels.Const{.{ "N", rows }}) |c|
-            try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(config, c[0], c[1]));
-        {
-            // Lane per unit, RPT rows per warp: x is staged once and reused down the rows.
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(config, out_shape.ptr, out_shape.len, dt));
+        if (q8) {
+            for (kernels.layoutConsts(ty, in, row_bytes) ++ [_]kernels.Const{.{ "N", rows }}) |c|
+                try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(config, c[0], c[1]));
+            {
+                // Lane per unit, RPT rows per warp: x is staged once and reused down the rows.
+                const sh = matvecShape(rows, per);
+                const r = q8_rpt_force orelse sh.rpt;
+                const warps = q8_warps_force orelse sh.warps;
+                const g = @divFloor(rows + r * warps - 1, r * warps);
+                try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(config, "M", per));
+                try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(config, "RPT", r));
+                try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(config, kernels.SIMD_WIDTH, warps * g, @divExact(m, per)));
+                try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_thread_group(config, kernels.SIMD_WIDTH, warps, 1));
+            }
+        } else {
+            // The generic kernels take the same measured shape; `matvecRpt`'s is tuned for Metal's simdgroups.
             const sh = matvecShape(rows, per);
-            const r = q8_rpt_force orelse sh.rpt;
-            const warps = q8_warps_force orelse sh.warps;
-            const g = @divFloor(rows + r * warps - 1, r * warps);
-            try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(config, "M", per));
-            try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(config, "RPT", r));
+            const warps = sh.warps;
+            const g = @divFloor(rows + sh.rpt * warps - 1, sh.rpt * warps);
+            for (kernels.layoutConsts(ty, in, row_bytes) ++ [_]kernels.Const{ .{ "N", rows }, .{ "M", per }, .{ "RPT", sh.rpt } }) |c|
+                try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(config, c[0], c[1]));
             try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(config, kernels.SIMD_WIDTH, warps * g, @divExact(m, per)));
             try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_thread_group(config, kernels.SIMD_WIDTH, warps, 1));
         }
-    } else {
-        // The generic kernels take the same measured shape; `matvecRpt`'s is tuned for Metal's simdgroups.
-        const sh = matvecShape(rows, per);
-        const warps = sh.warps;
-        const g = @divFloor(rows + sh.rpt * warps - 1, sh.rpt * warps);
-        for (kernels.layoutConsts(ty, in, row_bytes) ++ [_]kernels.Const{ .{ "N", rows }, .{ "M", per }, .{ "RPT", sh.rpt } }) |c|
-            try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(config, c[0], c[1]));
-        try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(config, kernels.SIMD_WIDTH, warps * g, @divExact(m, per)));
-        try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_thread_group(config, kernels.SIMD_WIDTH, warps, 1));
-    }
-    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_dtype(config, "T", dt));
-    rememberCfg(mkey, config);
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_dtype(config, "T", dt));
+        rememberCfg(mkey, config);
     }
 
     // The dp4a arm takes q8_1 activations in place of x.
@@ -829,6 +833,59 @@ test "gguf k-quant decode matvec ubench: GB/s of the per-type kernels over the Q
         const secs = @as(f64, @floatFromInt(nowNs() - t0)) / 1e9 / @as(f64, ITERS);
         for (ys) |y| _ = mlx.mlx_array_free(y);
         std.debug.print("[gguf-kq-ubench] {s:<5} K={d:>5} N={d:>6}  {d:>6.1} GB/s  {d:>7.1} us\n", .{ @tagName(sh.ty), sh.k, sh.n, @as(f64, @floatFromInt(bytes)) / secs / 1e9, secs * 1e6 });
+    }
+}
+
+test "gguf gather_mma ubench: the compressed-bank prefill GEMM at 16 and 64 rows per expert (diag gguf-q8-ubench)" {
+    if (env.get(.GGUF_Q8_UBENCH) == null) return error.SkipZigTest;
+    if (!mlx.cudaAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const s = mlx.gpuStream();
+    try rampClocks(s);
+    const E: c_int = 256;
+    const shapes = [_]struct { ty: GgmlType, k: c_int, n: c_int }{
+        .{ .ty = .iq2_s, .k = 2048, .n = 512 },
+        .{ .ty = .iq3_xxs, .k = 512, .n = 2048 },
+        .{ .ty = .iq2_xxs, .k = 2048, .n = 512 },
+    };
+    for ([_]c_int{ 16, 64 }) |per| {
+        for (shapes) |sh| {
+            const rb = kernels.rowBytes(sh.ty, @intCast(sh.k));
+            const bytes = @as(usize, @intCast(E)) * @as(usize, @intCast(sh.n)) * rb;
+            const raw = try a.alloc(u8, bytes);
+            defer a.free(raw);
+            var prng = std.Random.DefaultPrng.init(0x9E3);
+            prng.random().bytes(raw);
+            const w = mlx.mlx_array_new_data(raw.ptr, &[_]c_int{ E, sh.n, @intCast(rb) }, 3, .uint8);
+            defer _ = mlx.mlx_array_free(w);
+            var x = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x);
+            try mlx.check(mlx.mlx_zeros(&x, &[_]c_int{ E * per, sh.k }, 2, .bfloat16, s));
+            // One tile per expert: `per` rows each.
+            const offs_v = try a.alloc(i32, @intCast(E + 1));
+            defer a.free(offs_v);
+            for (offs_v, 0..) |*o, i| o.* = @intCast(i * @as(usize, @intCast(per)));
+            const offs = mlx.mlx_array_new_data(offs_v.ptr, &[_]c_int{E + 1}, 1, .int32);
+            defer _ = mlx.mlx_array_free(offs);
+            const tv = try a.alloc(i32, @intCast(E + 1));
+            defer a.free(tv);
+            for (tv, 0..) |*o, i| o.* = @intCast(i);
+            const tiles = mlx.mlx_array_new_data(tv.ptr, &[_]c_int{E + 1}, 1, .int32);
+            defer _ = mlx.mlx_array_free(tiles);
+            for (0..3) |_| {
+                const y0 = try gatherMma(sh.ty, x, w, offs, tiles, null, sh.k, @intCast(rb), sh.n, E, per, s);
+                defer _ = mlx.mlx_array_free(y0);
+                try mlx.check(mlx.mlx_array_eval(y0));
+            }
+            const ITERS = 50;
+            var ys: [ITERS]mlx.mlx_array = undefined;
+            const t0 = nowNs();
+            for (&ys) |*y| y.* = try gatherMma(sh.ty, x, w, offs, tiles, null, sh.k, @intCast(rb), sh.n, E, per, s);
+            for (ys) |y| try mlx.check(mlx.mlx_array_eval(y));
+            const secs = @as(f64, @floatFromInt(nowNs() - t0)) / 1e9 / ITERS;
+            for (ys) |y| _ = mlx.mlx_array_free(y);
+            std.debug.print("[gguf-mma-ubench] {s:<8} rows/expert {d:>2} K={d:>5} N={d:>5} {d:>7.3} ms  {d:>6.1} GB/s of weights\n", .{ @tagName(sh.ty), per, sh.k, sh.n, secs * 1e3, @as(f64, @floatFromInt(bytes)) / secs / 1e9 });
+        }
     }
 }
 
@@ -1281,44 +1338,44 @@ test "tiled int8 GEMM agrees with materialize + GEMM at prefill widths (MLX_SERV
         defer _ = mlx.mlx_array_free(w);
 
         for ([_]c_int{ 16, 64, 130 }) |m| {
-        const xv = try a.alloc(f32, @intCast(m * K));
-        defer a.free(xv);
-        for (xv) |*v| v.* = prng.random().float(f32) * 2.0 - 1.0;
-        const x32 = mlx.mlx_array_new_data(xv.ptr, &[_]c_int{ m, K }, 2, .float32);
-        defer _ = mlx.mlx_array_free(x32);
-        var x = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(x);
-        try mlx.check(mlx.mlx_astype(&x, x32, .bfloat16, s));
+            const xv = try a.alloc(f32, @intCast(m * K));
+            defer a.free(xv);
+            for (xv) |*v| v.* = prng.random().float(f32) * 2.0 - 1.0;
+            const x32 = mlx.mlx_array_new_data(xv.ptr, &[_]c_int{ m, K }, 2, .float32);
+            defer _ = mlx.mlx_array_free(x32);
+            var x = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x);
+            try mlx.check(mlx.mlx_astype(&x, x32, .bfloat16, s));
 
-        const ref = try kernels.dequantMatmul(ty, x, w, s);
-        defer _ = mlx.mlx_array_free(ref);
-        const got = try mmq(ty, x, w, K, @intCast(rb), N, m, &[_]c_int{ m, N }, s);
-        defer _ = mlx.mlx_array_free(got);
+            const ref = try kernels.dequantMatmul(ty, x, w, s);
+            defer _ = mlx.mlx_array_free(ref);
+            const got = try mmq(ty, x, w, K, @intCast(rb), N, m, &[_]c_int{ m, N }, s);
+            defer _ = mlx.mlx_array_free(got);
 
-        var r32 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(r32);
-        var g32 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(g32);
-        try mlx.check(mlx.mlx_astype(&r32, ref, .float32, s));
-        try mlx.check(mlx.mlx_astype(&g32, got, .float32, s));
-        try mlx.check(mlx.mlx_array_eval(r32));
-        try mlx.check(mlx.mlx_array_eval(g32));
-        const n: usize = @intCast(m * N);
-        const rp = (mlx.mlx_array_data_float32(r32) orelse return error.BadShape)[0..n];
-        const gp = (mlx.mlx_array_data_float32(g32) orelse return error.BadShape)[0..n];
-        var dot: f64 = 0;
-        var nr: f64 = 0;
-        var ng: f64 = 0;
-        var se: f64 = 0;
-        for (rp, gp) |rv, gv| {
-            dot += @as(f64, rv) * @as(f64, gv);
-            nr += @as(f64, rv) * @as(f64, rv);
-            ng += @as(f64, gv) * @as(f64, gv);
-            se += (@as(f64, rv) - @as(f64, gv)) * (@as(f64, rv) - @as(f64, gv));
-        }
-        const cos = dot / (@sqrt(nr) * @sqrt(ng));
-        const rrms = @sqrt(se / @as(f64, @floatFromInt(n))) / @sqrt(nr / @as(f64, @floatFromInt(n)));
-        std.debug.print("\n[mmq {s} m={d}] cos={d:.6} relative rms={d:.4}\n", .{ @tagName(ty), m, cos, rrms });
+            var r32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(r32);
+            var g32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(g32);
+            try mlx.check(mlx.mlx_astype(&r32, ref, .float32, s));
+            try mlx.check(mlx.mlx_astype(&g32, got, .float32, s));
+            try mlx.check(mlx.mlx_array_eval(r32));
+            try mlx.check(mlx.mlx_array_eval(g32));
+            const n: usize = @intCast(m * N);
+            const rp = (mlx.mlx_array_data_float32(r32) orelse return error.BadShape)[0..n];
+            const gp = (mlx.mlx_array_data_float32(g32) orelse return error.BadShape)[0..n];
+            var dot: f64 = 0;
+            var nr: f64 = 0;
+            var ng: f64 = 0;
+            var se: f64 = 0;
+            for (rp, gp) |rv, gv| {
+                dot += @as(f64, rv) * @as(f64, gv);
+                nr += @as(f64, rv) * @as(f64, rv);
+                ng += @as(f64, gv) * @as(f64, gv);
+                se += (@as(f64, rv) - @as(f64, gv)) * (@as(f64, rv) - @as(f64, gv));
+            }
+            const cos = dot / (@sqrt(nr) * @sqrt(ng));
+            const rrms = @sqrt(se / @as(f64, @floatFromInt(n))) / @sqrt(nr / @as(f64, @floatFromInt(n)));
+            std.debug.print("\n[mmq {s} m={d}] cos={d:.6} relative rms={d:.4}\n", .{ @tagName(ty), m, cos, rrms });
             try std.testing.expect(cos > 0.999);
             try std.testing.expect(rrms < 0.05);
         }

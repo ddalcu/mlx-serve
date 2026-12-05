@@ -483,17 +483,26 @@ pub fn gatherLinear(info: Info, x: mlx.mlx_array, w: mlx.mlx_array, lhs_idx: mlx
     try mlx.check(mlx.mlx_astype(&ids, rhs_idx, .uint32, s));
 
     // CUDA: sorted prefill rows straight off the compressed bank, no bf16 copy of it (a copy pushes a model that
-    // nearly fills VRAM into managed-memory paging).
-    if (!mlx.metalKernelsAvailable() and sorted and xdiv == 1 and n_out >= 64 and cuda.mmaServes(ty, in, rows, mlx.mlx_array_dtype(x))) {
+    // nearly fills VRAM into managed-memory paging). Gathered rows are read through `lhs_idx` in the kernel.
+    if (!mlx.metalKernelsAvailable() and sorted and (xdiv == 1 or lhs_idx.ctx != null) and n_out >= 64 and cuda.mmaServes(ty, in, rows, mlx.mlx_array_dtype(x))) {
         var runs: [2]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new() };
         defer for (runs) |a| {
             _ = mlx.mlx_array_free(a);
         };
-        try runStarts(ids, ws[0], cuda.MMA_TILE_ROWS, &runs, s);
+        const bm = cuda.mmaTileRows(n_out, ws[0]);
+        try runStarts(ids, ws[0], bm, &runs, s);
         var x2 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(x2);
-        try mlx.check(mlx.mlx_reshape(&x2, x_in, &[_]c_int{ n_out, in }, 2, s));
-        const y2 = try cuda.gatherMma(ty, x2, w, runs[0], runs[1], in, ws[2], rows, ws[0], s);
+        var lhs32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(lhs32);
+        if (lhs_idx.ctx != null) {
+            try mlx.check(mlx.mlx_reshape(&x2, x, &[_]c_int{ x_rows, in }, 2, s));
+            var lhs_flat = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(lhs_flat);
+            try mlx.check(mlx.mlx_reshape(&lhs_flat, lhs_idx, &[_]c_int{n_out}, 1, s));
+            try mlx.check(mlx.mlx_astype(&lhs32, lhs_flat, .uint32, s));
+        } else try mlx.check(mlx.mlx_reshape(&x2, x_in, &[_]c_int{ n_out, in }, 2, s));
+        const y2 = try cuda.gatherMma(ty, x2, w, runs[0], runs[1], if (lhs_idx.ctx != null) lhs32 else null, in, ws[2], rows, ws[0], bm, s);
         defer _ = mlx.mlx_array_free(y2);
         var y = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(y);
@@ -1320,61 +1329,75 @@ test "CUDA compressed-bank prefill (sorted ragged runs: an empty expert, a parti
     const a = std.testing.allocator;
     const n_exp = 4;
     const n_rows = 136; // not a multiple of the 64-column tile
-    const runs = [n_exp]usize{ 37, 0, 90, 5 };
-    var m: usize = 0;
-    for (runs) |len| m += len;
-    const ids = try a.alloc(u32, m);
-    defer a.free(ids);
-    var at: usize = 0;
-    for (runs, 0..) |len, e| for (0..len) |_| {
-        ids[at] = @intCast(e);
-        at += 1;
-    };
-    inline for (all_types) |ty| for ([_]c_int{ 512, 1024 }) |k| {
-        if (!cuda.mmaServes(ty, k, n_rows, .bfloat16) or @mod(k, @as(c_int, @intCast(ty.blockElems()))) != 0) continue;
-        const bb = ty.blockBytes();
-        const be = ty.blockElems();
-        const nb: usize = @intCast(@divExact(k, @as(c_int, @intCast(be))));
-        const data = @embedFile("fixtures/" ++ @tagName(ty) ++ ".bin");
-        const raw = try a.alloc(u8, n_exp * n_rows * nb * bb);
-        defer a.free(raw);
-        for (0..n_exp) |e| for (0..n_rows) |r| for (0..nb) |j| @memcpy(raw[((e * n_rows + r) * nb + j) * bb ..][0..bb], data[((r + e + j) % 4) * bb ..][0..bb]);
-        const ku: usize = @intCast(k);
-        const rb = rowBytes(ty, ku);
-        const packed_rows = try a.alloc(u8, n_exp * n_rows * rb);
-        defer a.free(packed_rows);
-        if (isSplit(ty, ku)) packRows(ty, ku, packed_rows, raw) else @memcpy(packed_rows, raw);
-        const bank = mlx.mlx_array_new_data(packed_rows.ptr, &[_]c_int{ n_exp, n_rows, @intCast(rb) }, 3, .uint8);
-        defer _ = mlx.mlx_array_free(bank);
-        const xv = try a.alloc(f32, m * @as(usize, @intCast(k)));
-        defer a.free(xv);
-        for (xv) |*v| v.* = prng.random().float(f32) - 0.5;
-        const x32 = mlx.mlx_array_new_data(xv.ptr, &[_]c_int{ @intCast(m), 1, k }, 3, .float32);
-        defer _ = mlx.mlx_array_free(x32);
-        var x = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(x);
-        try mlx.check(mlx.mlx_astype(&x, x32, .bfloat16, s));
-        const idv = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{@intCast(m)}, 1, .uint32);
-        defer _ = mlx.mlx_array_free(idv);
-        // `sorted` takes the compressed-bank GEMM; unsorted stays on the per-pair gather, the reference.
-        const y = try gatherLinear(.{ .ty = ty }, x, bank, .{ .ctx = null }, idv, true, s);
-        defer _ = mlx.mlx_array_free(y);
-        const want = try gatherLinear(.{ .ty = ty }, x, bank, .{ .ctx = null }, idv, false, s);
-        defer _ = mlx.mlx_array_free(want);
-        const got_v = try testValues(y, s);
-        defer a.free(got_v);
-        const want_v = try testValues(want, s);
-        defer a.free(want_v);
-        try std.testing.expectEqual(want_v.len, got_v.len);
-        var worst: f32 = 0;
-        var mag: f32 = 0;
-        for (want_v, got_v) |wv, gv| {
-            worst = @max(worst, @abs(wv - gv));
-            mag = @max(mag, @abs(wv));
-        }
-        // fp32 sums in another order, then one bf16 rounding of each.
-        try std.testing.expect(worst <= 0.02 * mag + 1e-3);
-    };
+    // Runs of 16, 32 and 64-row tiles (`mmaTileRows`).
+    for ([_][n_exp]usize{ .{ 20, 0, 30, 18 }, .{ 37, 0, 90, 5 }, .{ 111, 0, 270, 15 } }) |runs| {
+        var m: usize = 0;
+        for (runs) |len| m += len;
+        const ids = try a.alloc(u32, m);
+        defer a.free(ids);
+        var at: usize = 0;
+        for (runs, 0..) |len, e| for (0..len) |_| {
+            ids[at] = @intCast(e);
+            at += 1;
+        };
+        inline for (all_types) |ty| for ([_]c_int{ 512, 1024 }) |k| {
+            if (!cuda.mmaServes(ty, k, n_rows, .bfloat16) or @mod(k, @as(c_int, @intCast(ty.blockElems()))) != 0) continue;
+            const bb = ty.blockBytes();
+            const be = ty.blockElems();
+            const nb: usize = @intCast(@divExact(k, @as(c_int, @intCast(be))));
+            const data = @embedFile("fixtures/" ++ @tagName(ty) ++ ".bin");
+            const raw = try a.alloc(u8, n_exp * n_rows * nb * bb);
+            defer a.free(raw);
+            for (0..n_exp) |e| for (0..n_rows) |r| for (0..nb) |j| @memcpy(raw[((e * n_rows + r) * nb + j) * bb ..][0..bb], data[((r + e + j) % 4) * bb ..][0..bb]);
+            const ku: usize = @intCast(k);
+            const rb = rowBytes(ty, ku);
+            const packed_rows = try a.alloc(u8, n_exp * n_rows * rb);
+            defer a.free(packed_rows);
+            if (isSplit(ty, ku)) packRows(ty, ku, packed_rows, raw) else @memcpy(packed_rows, raw);
+            const bank = mlx.mlx_array_new_data(packed_rows.ptr, &[_]c_int{ n_exp, n_rows, @intCast(rb) }, 3, .uint8);
+            defer _ = mlx.mlx_array_free(bank);
+            const xv = try a.alloc(f32, m * @as(usize, @intCast(k)));
+            defer a.free(xv);
+            for (xv) |*v| v.* = prng.random().float(f32) - 0.5;
+            const x32 = mlx.mlx_array_new_data(xv.ptr, &[_]c_int{ @intCast(m), 1, k }, 3, .float32);
+            defer _ = mlx.mlx_array_free(x32);
+            var x = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x);
+            try mlx.check(mlx.mlx_astype(&x, x32, .bfloat16, s));
+            const idv = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{@intCast(m)}, 1, .uint32);
+            defer _ = mlx.mlx_array_free(idv);
+            // `sorted` takes the compressed-bank GEMM; unsorted stays on the per-pair gather, the reference.
+            const y = try gatherLinear(.{ .ty = ty }, x, bank, .{ .ctx = null }, idv, true, s);
+            defer _ = mlx.mlx_array_free(y);
+            const want = try gatherLinear(.{ .ty = ty }, x, bank, .{ .ctx = null }, idv, false, s);
+            defer _ = mlx.mlx_array_free(want);
+            // The same rows read through `lhs_idx` (reversed), against the per-pair gather with the same indices.
+            const lhs_v = try a.alloc(u32, m);
+            defer a.free(lhs_v);
+            for (lhs_v, 0..) |*v, t| v.* = @intCast(m - 1 - t);
+            const lhs = mlx.mlx_array_new_data(lhs_v.ptr, &[_]c_int{@intCast(m)}, 1, .uint32);
+            defer _ = mlx.mlx_array_free(lhs);
+            const y_l = try gatherLinear(.{ .ty = ty }, x, bank, lhs, idv, true, s);
+            defer _ = mlx.mlx_array_free(y_l);
+            const want_l = try gatherLinear(.{ .ty = ty }, x, bank, lhs, idv, false, s);
+            defer _ = mlx.mlx_array_free(want_l);
+            for ([2][2]mlx.mlx_array{ .{ y, want }, .{ y_l, want_l } }) |pair| {
+                const got_v = try testValues(pair[0], s);
+                defer a.free(got_v);
+                const want_v = try testValues(pair[1], s);
+                defer a.free(want_v);
+                try std.testing.expectEqual(want_v.len, got_v.len);
+                var worst: f32 = 0;
+                var mag: f32 = 0;
+                for (want_v, got_v) |wv, gv| {
+                    worst = @max(worst, @abs(wv - gv));
+                    mag = @max(mag, @abs(wv));
+                }
+                // fp32 sums in another order, then one bf16 rounding of each.
+                try std.testing.expect(worst <= 0.02 * mag + 1e-3);
+            }
+        };
+    }
 }
 
 test "NAX gather (ragged sorted runs: one empty, one past a tile, gathered rows, short and long) equals a CPU dot product for every type" {
@@ -1389,72 +1412,72 @@ test "NAX gather (ragged sorted runs: one empty, one past a tile, gathered rows,
     // Expert 1's run is empty, expert 2's spans two tiles (then five), expert 3's ends a tile short (then a run of
     // three tiles whose last window is clamped to the end of x).
     for ([_][n_exp]usize{ .{ 5, 0, 45, 30 }, .{ 5, 0, 300, 150 } }) |runs| {
-    var m: usize = 0;
-    for (runs) |len| m += len;
-    const ids = try a.alloc(u32, m);
-    defer a.free(ids);
-    var at: usize = 0;
-    for (runs, 0..) |len, e| for (0..len) |_| {
-        ids[at] = @intCast(e);
-        at += 1;
-    };
-    inline for (all_types) |ty| {
-        const be = ty.blockElems();
-        const bb = ty.blockBytes();
-        const nb = k / be;
-        const data = @embedFile("fixtures/" ++ @tagName(ty) ++ ".bin");
-        var ref: [4 * 256]f32 = undefined;
-        try quants.dequantize(ty, data[0 .. 4 * bb], ref[0 .. 4 * be]);
-        // Expert e's row r, block j: fixture block (r + e + j) % 4.
-        const raw = try a.alloc(u8, n_exp * n_rows * nb * bb);
-        defer a.free(raw);
-        for (0..n_exp) |e| for (0..n_rows) |r| for (0..nb) |j| @memcpy(raw[((e * n_rows + r) * nb + j) * bb ..][0..bb], data[((r + e + j) % 4) * bb ..][0..bb]);
-        const rb = rowBytes(ty, k);
-        const packed_rows = try a.alloc(u8, n_exp * n_rows * rb);
-        defer a.free(packed_rows);
-        if (isSplit(ty, k)) packRows(ty, k, packed_rows, raw) else @memcpy(packed_rows, raw);
-        const bank = mlx.mlx_array_new_data(packed_rows.ptr, &[_]c_int{ n_exp, n_rows, @intCast(rb) }, 3, .uint8);
-        defer _ = mlx.mlx_array_free(bank);
-        // bf16 activations, the values the reference multiplies too.
-        const xv = try a.alloc(f32, m * k);
-        defer a.free(xv);
-        for (xv) |*v| v.* = @floatCast(@as(f32, @bitCast(@as(u32, @bitCast(prng.random().float(f32) - 0.5)) & 0xFFFF0000)));
-        const x32 = mlx.mlx_array_new_data(xv.ptr, &[_]c_int{ @intCast(m), 1, k }, 3, .float32);
-        defer _ = mlx.mlx_array_free(x32);
-        var x = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(x);
-        try mlx.check(mlx.mlx_astype(&x, x32, .bfloat16, s));
-        const idv = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{@intCast(m)}, 1, .uint32);
-        defer _ = mlx.mlx_array_free(idv);
-        const y = try gatherLinear(.{ .ty = ty }, x, bank, .{ .ctx = null }, idv, true, s);
-        defer _ = mlx.mlx_array_free(y);
-        try std.testing.expectEqualSlices(c_int, &.{ @intCast(m), 1, n_rows }, mlx.getShape(y));
-        const got = try testValues(y, s);
-        defer a.free(got);
-        // The same pairs behind a leading batch dim: the gather reads them as pairs all the same.
-        var x4 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(x4);
-        try mlx.check(mlx.mlx_reshape(&x4, x, &[_]c_int{ 1, @intCast(m), 1, k }, 4, s));
-        const y4 = try gatherLinear(.{ .ty = ty }, x4, bank, .{ .ctx = null }, idv, true, s);
-        defer _ = mlx.mlx_array_free(y4);
-        const got4 = try testValues(y4, s);
-        defer a.free(got4);
-        try std.testing.expectEqualSlices(f32, got, got4);
-        for (ids, 0..) |e, t| for (0..n_rows) |r| {
-            var want: f32 = 0;
-            var scale: f32 = 0;
-            for (0..nb) |j| for (0..be) |i| {
-                const prod = xv[t * k + j * be + i] * ref[((r + e + j) % 4) * be + i];
-                want += prod;
-                scale += @abs(prod);
-            };
-            // The weights round to bf16 on the matrix units, and so does the output.
-            if (@abs(want - got[t * n_rows + r]) > 8e-3 * scale) {
-                std.debug.print("{s} {d} pairs, pair {d} expert {d} row {d}: got {d} want {d}\n", .{ @tagName(ty), m, t, e, r, got[t * n_rows + r], want });
-                return error.TestUnexpectedResult;
-            }
+        var m: usize = 0;
+        for (runs) |len| m += len;
+        const ids = try a.alloc(u32, m);
+        defer a.free(ids);
+        var at: usize = 0;
+        for (runs, 0..) |len, e| for (0..len) |_| {
+            ids[at] = @intCast(e);
+            at += 1;
         };
-    }
+        inline for (all_types) |ty| {
+            const be = ty.blockElems();
+            const bb = ty.blockBytes();
+            const nb = k / be;
+            const data = @embedFile("fixtures/" ++ @tagName(ty) ++ ".bin");
+            var ref: [4 * 256]f32 = undefined;
+            try quants.dequantize(ty, data[0 .. 4 * bb], ref[0 .. 4 * be]);
+            // Expert e's row r, block j: fixture block (r + e + j) % 4.
+            const raw = try a.alloc(u8, n_exp * n_rows * nb * bb);
+            defer a.free(raw);
+            for (0..n_exp) |e| for (0..n_rows) |r| for (0..nb) |j| @memcpy(raw[((e * n_rows + r) * nb + j) * bb ..][0..bb], data[((r + e + j) % 4) * bb ..][0..bb]);
+            const rb = rowBytes(ty, k);
+            const packed_rows = try a.alloc(u8, n_exp * n_rows * rb);
+            defer a.free(packed_rows);
+            if (isSplit(ty, k)) packRows(ty, k, packed_rows, raw) else @memcpy(packed_rows, raw);
+            const bank = mlx.mlx_array_new_data(packed_rows.ptr, &[_]c_int{ n_exp, n_rows, @intCast(rb) }, 3, .uint8);
+            defer _ = mlx.mlx_array_free(bank);
+            // bf16 activations, the values the reference multiplies too.
+            const xv = try a.alloc(f32, m * k);
+            defer a.free(xv);
+            for (xv) |*v| v.* = @floatCast(@as(f32, @bitCast(@as(u32, @bitCast(prng.random().float(f32) - 0.5)) & 0xFFFF0000)));
+            const x32 = mlx.mlx_array_new_data(xv.ptr, &[_]c_int{ @intCast(m), 1, k }, 3, .float32);
+            defer _ = mlx.mlx_array_free(x32);
+            var x = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x);
+            try mlx.check(mlx.mlx_astype(&x, x32, .bfloat16, s));
+            const idv = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{@intCast(m)}, 1, .uint32);
+            defer _ = mlx.mlx_array_free(idv);
+            const y = try gatherLinear(.{ .ty = ty }, x, bank, .{ .ctx = null }, idv, true, s);
+            defer _ = mlx.mlx_array_free(y);
+            try std.testing.expectEqualSlices(c_int, &.{ @intCast(m), 1, n_rows }, mlx.getShape(y));
+            const got = try testValues(y, s);
+            defer a.free(got);
+            // The same pairs behind a leading batch dim: the gather reads them as pairs all the same.
+            var x4 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x4);
+            try mlx.check(mlx.mlx_reshape(&x4, x, &[_]c_int{ 1, @intCast(m), 1, k }, 4, s));
+            const y4 = try gatherLinear(.{ .ty = ty }, x4, bank, .{ .ctx = null }, idv, true, s);
+            defer _ = mlx.mlx_array_free(y4);
+            const got4 = try testValues(y4, s);
+            defer a.free(got4);
+            try std.testing.expectEqualSlices(f32, got, got4);
+            for (ids, 0..) |e, t| for (0..n_rows) |r| {
+                var want: f32 = 0;
+                var scale: f32 = 0;
+                for (0..nb) |j| for (0..be) |i| {
+                    const prod = xv[t * k + j * be + i] * ref[((r + e + j) % 4) * be + i];
+                    want += prod;
+                    scale += @abs(prod);
+                };
+                // The weights round to bf16 on the matrix units, and so does the output.
+                if (@abs(want - got[t * n_rows + r]) > 8e-3 * scale) {
+                    std.debug.print("{s} {d} pairs, pair {d} expert {d} row {d}: got {d} want {d}\n", .{ @tagName(ty), m, t, e, r, got[t * n_rows + r], want });
+                    return error.TestUnexpectedResult;
+                }
+            };
+        }
     }
 }
 
