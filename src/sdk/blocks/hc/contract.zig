@@ -640,12 +640,15 @@ const Nd = struct {
     }
 
     pub fn geometry(self: *const Nd, shape: Shape) ?metal.Geometry {
+        return self.geometryWith(shape, @import("../../../mlx/device.zig").naxAvailable());
+    }
+
+    fn geometryWith(self: *const Nd, shape: Shape, loop_rows: bool) ?metal.Geometry {
         const c = self.cfg;
         const rows: c_int = @intCast(shape.rows);
         if (shape.rows < 1 or shape.rows > 16) return null;
         const inj: c_int = @intFromBool(c.inj);
         const groups = @divExact(R, 8) + inj;
-        const loop_rows = @import("../../../mlx/device.zig").naxAvailable();
         var g = metal.Geometry{ .grid = .{ 256, groups * HC, if (loop_rows) 1 else rows }, .tg = .{ 256, 1, 1 } };
         g.out(&.{rows * K}, .bfloat16);
         g.out(&.{rows * HC * (R + HC)}, .float32);
@@ -1190,11 +1193,7 @@ test "kernel contract hc: hc_decode2_nd multi-row outputs match row-by-row singl
             try std.testing.expect(try nd.prepare(.{ .rows = case.rows, .n = R, .k = K }, .random, 17));
             // Exercise the in-threadgroup row loop (`grid.z = 1, ROWS = case.rows`) on every GPU,
             // including non-NAX hardware, and verify bit-equality against `ROWS = 1` row by row.
-            var geo_multi = nd.geometry(.{ .rows = case.rows, .n = R, .k = K }).?;
-            geo_multi.grid[2] = 1;
-            for (geo_multi.tmpl[0..geo_multi.nt]) |*tm| {
-                if (std.mem.eql(u8, std.mem.span(tm.name), "ROWS")) tm.val = .{ .int = @intCast(case.rows) };
-            }
+            const geo_multi = nd.geometryWith(.{ .rows = case.rows, .n = R, .k = K }, true).?;
             try nd.rig.launch(case.launch, geo_multi, &nd.args);
             const multi = try a.dupe(u8, nd.rig.outputBytes());
             defer a.free(multi);
