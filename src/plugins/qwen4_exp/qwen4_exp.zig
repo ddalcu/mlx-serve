@@ -2014,4 +2014,5 @@ test "WarmProgress emits on the byte step, on the silence timeout, and never twi
 
 test {
     _ = @import("loop.zig");
+    _ = @import("loop_ops.zig");
 }
