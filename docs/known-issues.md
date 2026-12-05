@@ -35,6 +35,9 @@ Declared today:
   `kolibri1`, `deepseek_v4` / `deepseek_v41` (DSpark), `glm5_next`, `mimo_v2`, `lfm2` (DSpark/PLD: greedy equality is
   asserted on an echo prompt only), `bailing_hybrid`, `hy_v3`, `muse_glimmer` (DFlash is byte-identical at 8 bits and
   diverges at 4, `tests/test_dflash.sh` [5]), `spark2_5`, `k2_horizon`, `gpt_oss`.
+- **Resumed, order class** (`Caps.folds_prompt_tail`: the cold tail rides the last chunk, a restore forwards it as its
+  own span): no in-tree plugin sets it; an outside plugin that does (CommunityServe's `inkling2_fast`) states its own
+  bound.
 - **Resumed, unverified** (no known divergence, no guard runs a same-prompt resume): `prism_hadamard_qwen35`,
   `qwen4_exp` (QSA/PLE state; `tests/test_prefix_inherit_qsa.sh` compares only the first greedy tokens), `qwen3`,
   `qwen3_asr`, `llama`, `gemma3`, `laguna`, `flint`, `kolibri1`, `deepseek_v41` (module-owned state resumes one

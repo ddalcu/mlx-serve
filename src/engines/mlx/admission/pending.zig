@@ -40,6 +40,23 @@ pub fn slotHoldsForMemory(sch: *Scheduler, slot: *Slot) bool {
     return true;
 }
 
+/// How long a repeatable prompt on a `repeatable_prefill` model waits for room at its pinned width before it is
+/// refused, and how often it looks: memory macOS has not yet shown free, or another process lets go of.
+pub const REPEATABLE_WAIT_MS: u32 = 10_000;
+pub const REPEATABLE_POLL_MS: u32 = 100;
+
+/// Asks `fits` every `poll_ms` until it says yes or `wait_ms` have passed, giving MLX's pool back before each
+/// look. True when it fit. The width stays as planned: a repeatable request's bytes never depend on room.
+pub fn waitForRoom(io: std.Io, ctx: ?*anyopaque, fits: *const fn (?*anyopaque) bool, wait_ms: u32, poll_ms: u32) bool {
+    var waited: u32 = 0;
+    while (waited < wait_ms) : (waited += poll_ms) {
+        std.Io.sleep(io, .fromMilliseconds(poll_ms), .real) catch {};
+        _ = mlx.mlx_clear_cache();
+        if (fits(ctx)) return true;
+    }
+    return false;
+}
+
 pub fn releasePromise(sch: *Scheduler, slot: *Slot) void {
     sch.promise_ledger.release(slot.memory_promised);
     slot.memory_promised = 0;
@@ -178,4 +195,23 @@ test "admitPendingTick: non-exclusive concurrency and queue order preserved" {
         try testing.expectEqual(@as(usize, 0), small[0]);
         try testing.expectEqual(@as(usize, 1), small[1]);
     }
+}
+
+// Bar: a wait ends at the first look that fits, and a prompt that never fits is let go after the bound.
+test "waitForRoom: returns at the first fit, gives up at the bound" {
+    const Probe = struct {
+        looks: u32 = 0,
+        fits_at: u32,
+        fn call(ctx: ?*anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.looks += 1;
+            return self.looks >= self.fits_at;
+        }
+    };
+    var soon = Probe{ .fits_at = 3 };
+    try testing.expect(waitForRoom(testing.io, &soon, Probe.call, 50, 1));
+    try testing.expectEqual(@as(u32, 3), soon.looks);
+    var never = Probe{ .fits_at = std.math.maxInt(u32) };
+    try testing.expect(!waitForRoom(testing.io, &never, Probe.call, 5, 1));
+    try testing.expectEqual(@as(u32, 5), never.looks);
 }
