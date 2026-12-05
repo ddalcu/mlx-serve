@@ -2011,3 +2011,7 @@ test "WarmProgress emits on the byte step, on the silence timeout, and never twi
     try testing.expect(!p.should(WARM_LOG_BYTES * 4 + 1, 15 * S));
     try testing.expect(p.should(WARM_LOG_BYTES * 5, 16 * S));
 }
+
+test {
+    _ = @import("loop.zig");
+}
