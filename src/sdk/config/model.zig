@@ -571,10 +571,10 @@ pub const ModelConfig = struct {
     /// `generate.effectivePrefillChunk` all read THIS field, so the bill and the
     /// forward can never disagree. Explicit `--prefill-chunk` still wins.
     pinned_prefill_chunk: u32 = 0,
-    /// The widest prompt pass a model that sizes its own passes pinned (`ModelTable.passes`, `passWidest`), from the same
-    /// share as `pinned_prefill_chunk` (which it then is); `cappedPrefillChunk` returns it uncapped and each prompt is
-    /// cut as the model says (`passPrefillChunk`). 0 = the engine's ladder and its cap.
-    pass_rows: u32 = 0,
+    /// `pinned_prefill_chunk` is the pass a model that sizes its own prompt passes declared (`ModelTable.passes`), pinned
+    /// by `pinPasses`: `cappedPrefillChunk` returns it uncapped and each prompt is cut as the model says
+    /// (`passPrefillChunk`). False = the engine's ladder and its cap.
+    pass_pinned: bool = false,
 
     // Stop tokens (populated from config.json)
     eos_token_ids: [8]u32 = @splat(0),
@@ -1033,9 +1033,9 @@ pub const ModelConfig = struct {
     }
 
     /// `width` no wider than `prefillChunkMax`, an explicit `--prefill-chunk` included. A model that sizes its own
-    /// passes (`pass_rows`) runs its pinned pass.
+    /// passes (`pass_pinned`) runs its pinned pass.
     pub fn cappedPrefillChunk(self: *const ModelConfig, width: usize) usize {
-        if (self.pass_rows > 0) return self.pass_rows;
+        if (self.pass_pinned) return self.pinned_prefill_chunk;
         const max = self.prefillChunkMax();
         return if (max == 0) width else @min(width, max);
     }
@@ -1046,8 +1046,9 @@ pub const ModelConfig = struct {
         return b.table.passHooks();
     }
 
-    /// At load, under `passHooks`: the widest pass the model takes within `budget` bytes for a `context`-token context,
-    /// `explicit` the launch's `--prefill-chunk` (0 = none) and `ladder` the engine's pin; 0 = the ladder stands.
+    /// At load, under `passHooks`: the pass the model declares for a `context`-token context (`PassHooks.widest`), `budget`
+    /// the serving budget, `explicit` the launch's `--prefill-chunk` (0 = none) and `ladder` the engine's fallback rung;
+    /// 0 = the ladder stands.
     pub fn passWidest(self: *const ModelConfig, budget: u64, context: u64, explicit: u32, ladder: u32) u32 {
         const h = self.passHooks() orelse return 0;
         return h.widest(&self.plugin.?.parsed, budget, context, explicit, ladder);

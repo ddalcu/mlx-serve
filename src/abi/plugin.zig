@@ -1150,14 +1150,18 @@ pub const NativeDrafter = extern struct {
     default_typical: ?*const fn (m: *anyopaque, delta: *f32, eps: *f32) callconv(.c) bool = null,
 };
 
-/// A model that sizes and cuts its own prompt passes (`ModelTable.passes`) in place of the engine's chunk ladder and its
-/// cap. The engine then bills every pass with the model's `Bill.prefill_bytes`, which such a model must set.
+/// A model that declares and cuts its own prompt passes (`ModelTable.passes`) in place of the engine's chunk ladder and
+/// its cap. The engine pins the declared pass once at load, priced with the model's `Bill.prefill_bytes` (which such a
+/// model must set), and bills every pass with it.
 pub const PassHooks = extern struct {
     size: u32 = @sizeOf(PassHooks),
-    /// At load: the widest prompt pass whose working set (`Bill.prefill_bytes` at that width) fits `budget` bytes, the
-    /// share the engine sizes a chunk against, for a context of `context` tokens. `explicit` is the launch's
-    /// `--prefill-chunk` (0 = none), `ladder` the chunk the engine's ladder pinned. 0 = no passes of its own on this load:
-    /// the ladder's chunk stands.
+    /// At load: the widest prompt pass the model declares for a context of `context` tokens. A model whose pass is a
+    /// fixed width returns it and reads nothing else; one whose pass grows with memory sizes it to `budget` with its own
+    /// `Bill.prefill_bytes`. `budget` is the serving budget: the ceiling less the weights, the served context's KV and
+    /// the hot cache. `explicit` is the launch's `--prefill-chunk` (0 = none): return it as given, lower only where the
+    /// forward cannot run it, never for memory. `ladder` is the widest rung of the engine's ladder whose pass fits
+    /// `budget`. The engine runs a declared width exactly when its pass fits `budget`, else the widest rung below it that
+    /// does. 0 = no passes of its own on this load: the ladder's chunk stands.
     widest: *const fn (p: *const Parsed, budget: u64, context: u64, explicit: u32, ladder: u32) callconv(.c) u32,
     /// The chunk a prompt of `rows` rows runs at under the pinned pass `widest`; 0 = the engine's chunk.
     chunk: *const fn (p: *const Parsed, rows: u64, widest: u32) callconv(.c) u32,

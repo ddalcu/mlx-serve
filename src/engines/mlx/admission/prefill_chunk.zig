@@ -187,9 +187,11 @@ pub fn sizerCtxKvBytes(config: *const model_mod.ModelConfig, kv_bits: u64) u64 {
 }
 
 /// The chunk this model is billed at, from static inputs only: the context ceiling and the model's own resident
-/// bill (`ModelConfig.resident_bill`), so a reload under other memory pins the same width.
+/// bill (`ModelConfig.resident_bill`), so a reload under other memory pins the same width. A model that declares its
+/// own prompt passes is billed at its pass (`staticPassPin`).
 pub fn staticPrefillChunk(config: *const model_mod.ModelConfig) u32 {
     if (config.pinned_prefill_chunk != 0) return config.pinned_prefill_chunk;
+    if (staticPassPin(config)) |s| return s.pin.rows;
     const kv_bits: u64 = defaultKvBits(config);
     // Which ask: the gated arch reads the resolved budget; every other arch reads the raw ask as before.
     const hot_cache_ask = if (config.longCtxGated()) resolvedPrefixCacheMem() else legacyPrefixCacheAsk();
@@ -199,49 +201,109 @@ pub fn staticPrefillChunk(config: *const model_mod.ModelConfig) u32 {
     return billedPrefillChunk(config, kv_bits, port.reading(.chunk_pin, .context, config, 0), config.resident_bill, sizerCtxKvBytes(config, kv_bits), hot_cache_ask, pin_override);
 }
 
-/// Freeze this model's prefill chunk at load (`staticPrefillChunk`). Idempotent. Runs before the served context is
-/// decided: the memory limit bills this chunk's transient reserve, and `checkAttentionMemory` and
-/// `generate.effectivePrefillChunk` then read the same frozen value, so the bill and the forward cannot drift.
+/// Freeze this model's prefill chunk at load (`staticPrefillChunk`; `staticPassPin` for a model that declares its own
+/// prompt passes). Idempotent. Runs before the served context is decided: the memory limit bills this chunk's transient
+/// reserve, and `checkAttentionMemory` and `generate.effectivePrefillChunk` then read the same frozen value, so the bill
+/// and the forward cannot drift.
 pub fn pinPrefillChunk(config: *model_mod.ModelConfig) u32 {
-    if (config.pinned_prefill_chunk == 0) {
-        config.pinned_prefill_chunk = staticPrefillChunk(config);
-        pinPasses(config);
-        // Say when the ctx bar is the binding one.
-        if (config.longCtxGated() and explicitPrefillChunk() == 0) {
-            const kv_bits: u64 = defaultKvBits(config);
-            const hot_cache_ask = resolvedPrefixCacheMem();
-            const share_only = resolvePrefillChunk(config, kv_bits, port.reading(.chunk_pin, .context, config, 0), config.resident_bill, 0, hot_cache_ask);
-            if (share_only > config.pinned_prefill_chunk) {
-                log.info("[prefill] chunk {d} (ctx bar: the --ctx-size KV bill; share-only would allow {d})\n", .{ config.pinned_prefill_chunk, share_only });
-            }
+    if (config.pinned_prefill_chunk != 0) return config.pinned_prefill_chunk;
+    if (staticPassPin(config)) |s| {
+        config.pinned_prefill_chunk = s.pin.rows;
+        config.pass_pinned = true;
+        logPassPin(config, s);
+        return s.pin.rows;
+    }
+    config.pinned_prefill_chunk = staticPrefillChunk(config);
+    // Say when the ctx bar is the binding one.
+    if (config.longCtxGated() and explicitPrefillChunk() == 0) {
+        const kv_bits: u64 = defaultKvBits(config);
+        const hot_cache_ask = resolvedPrefixCacheMem();
+        const share_only = resolvePrefillChunk(config, kv_bits, port.reading(.chunk_pin, .context, config, 0), config.resident_bill, 0, hot_cache_ask);
+        if (share_only > config.pinned_prefill_chunk) {
+            log.info("[prefill] chunk {d} (ctx bar: the --ctx-size KV bill; share-only would allow {d})\n", .{ config.pinned_prefill_chunk, share_only });
         }
-        // Say it once per model, wherever the model was pinned from: a narrowed prefill otherwise reads as an
-        // unexplained slowdown.
-        if (config.pinned_prefill_chunk < generate_mod.prefillCli().override and
-            !generate_mod.prefillCli().explicit)
-        {
-            log.info("Prefill chunk: {d} tokens (memory-sized down from {d}; --prefill-chunk overrides)\n", .{ config.pinned_prefill_chunk, generate_mod.prefillCli().override });
-        }
+    }
+    // Say it once per model, wherever the model was pinned from: a narrowed prefill otherwise reads as an
+    // unexplained slowdown.
+    if (config.pinned_prefill_chunk < generate_mod.prefillCli().override and
+        !generate_mod.prefillCli().explicit)
+    {
+        log.info("Prefill chunk: {d} tokens (memory-sized down from {d}; --prefill-chunk overrides)\n", .{ config.pinned_prefill_chunk, generate_mod.prefillCli().override });
     }
     return config.pinned_prefill_chunk;
 }
 
-/// A model that sizes its own prompt passes (`ModelTable.passes`): its widest pass within the share the ladder sizes a
-/// chunk against, for the served context (the manual one, else the model's cap), from the same static inputs as
-/// `staticPrefillChunk`. It becomes the pin every bill and the forward read (`ModelConfig.pass_rows`); 0 from the model
-/// keeps the ladder's. One line names it.
-fn pinPasses(config: *model_mod.ModelConfig) void {
-    if (config.passHooks() == null) return;
+/// The bytes one prompt pass may take at load: the ceiling less what admission serves beside it (the weights, the
+/// pinned context's KV and the hot cache). The one budget a declared pass is handed and priced against.
+pub fn passBudget(ceiling: u64, resident: u64, ctx_kv_bytes: u64, hot_cache: u64) u64 {
+    return ceiling -| resident -| ctx_kv_bytes -| hot_cache;
+}
+
+/// A declared pass's pin (`passPin`) and why it is that width; `price` is its working set at the pin.
+pub const PassPin = struct {
+    rows: u32,
+    declared: u32,
+    price: u64,
+    why: enum { declared, narrowed, explicit, explicit_held },
+};
+
+/// PURE: the pass a model that declares its own prompt passes runs (`ModelTable.passes`), priced once with its own bill
+/// (`prefillTransientReserve`) against `budget` (`passBudget`). An explicit `--prefill-chunk` is pinned as given, lower
+/// only where the model's forward cannot take it, and never priced; a declared width runs exactly when one pass fits;
+/// a declared width that does not fit narrows to the widest ladder rung below it that does. Null = the model declares
+/// no passes on this load: the ladder stands.
+pub fn passPin(config: *const model_mod.ModelConfig, kv_bits: u64, budget: u64, context: u64, explicit: u32) ?PassPin {
+    const declared = config.passWidest(budget, context, explicit, rungUnder(config, kv_bits, budget, std.math.maxInt(u32)));
+    if (declared == 0) return null;
+    if (explicit > 0) {
+        const rows = @min(explicit, declared);
+        return .{ .rows = rows, .declared = declared, .price = prefillTransientReserve(config, kv_bits, rows), .why = if (rows < explicit) .explicit_held else .explicit };
+    }
+    const price = prefillTransientReserve(config, kv_bits, declared);
+    if (price <= budget) return .{ .rows = declared, .declared = declared, .price = price, .why = .declared };
+    const rows = rungUnder(config, kv_bits, budget, declared);
+    return .{ .rows = rows, .declared = declared, .price = prefillTransientReserve(config, kv_bits, rows), .why = .narrowed };
+}
+
+/// The widest ladder rung below `below` whose pass (`prefillTransientReserve`) fits `budget`; the narrowest rung where
+/// none does.
+fn rungUnder(config: *const model_mod.ModelConfig, kv_bits: u64, budget: u64, below: u32) u32 {
+    for (PREFILL_CHUNK_LADDER) |rung| {
+        if (rung >= below) continue;
+        if (rung == generate_mod.WIDE_PREFILL_CHUNK and config.prefillScoreHeadDim() != 0) continue;
+        if (prefillTransientReserve(config, kv_bits, rung) <= budget) return rung;
+    }
+    return PREFILL_CHUNK_LADDER[PREFILL_CHUNK_LADDER.len - 1];
+}
+
+/// `staticPassPin`'s answer: the pin, the budget it was priced against and the launch's `--prefill-chunk`.
+const StaticPass = struct { pin: PassPin, budget: u64, explicit: u32 };
+
+/// The one owner of a declared pass's width (`ModelTable.passes`): `passPin` over the serving budget for the served
+/// context (the manual one, else the model's cap), from the same static inputs as the ladder. `pinPrefillChunk` freezes
+/// it; every bill, the chunk loop and its checkpoint stride read the pin. Null = no passes of its own on this load.
+fn staticPassPin(config: *const model_mod.ModelConfig) ?StaticPass {
+    if (config.passHooks() == null) return null;
     const kv_bits: u64 = defaultKvBits(config);
     const hot_cache_ask = if (config.longCtxGated()) resolvedPrefixCacheMem() else legacyPrefixCacheAsk();
-    const cap = prefillChunkCap(config, port.reading(.chunk_pin, .context, config, 0), config.resident_bill, sizerCtxKvBytes(config, kv_bits), hot_cache_ask);
+    const budget = passBudget(port.reading(.chunk_pin, .context, config, 0), config.resident_bill, sizerCtxKvBytes(config, kv_bits), hot_cache_ask);
     const manual = manualServed(config);
     const context: u64 = if (manual > 0) manual else config.contextCap();
-    const rows = config.passWidest(cap, context, explicitPrefillChunk(), config.pinned_prefill_chunk);
-    if (rows == 0) return;
-    config.pass_rows = rows;
-    config.pinned_prefill_chunk = rows;
-    log.info("[prefill] the model's own prompt passes: up to {d} rows ({s}; {d} MB of a {d} MB share)\n", .{ rows, if (explicitPrefillChunk() > 0) "--prefill-chunk" else "memory-sized", prefillTransientReserve(config, kv_bits, rows) >> 20, cap >> 20 });
+    const explicit = explicitPrefillChunk();
+    const pin = passPin(config, kv_bits, budget, context, explicit) orelse return null;
+    return .{ .pin = pin, .budget = budget, .explicit = explicit };
+}
+
+/// The pin's one line: the width and why.
+fn logPassPin(config: *const model_mod.ModelConfig, s: StaticPass) void {
+    const mb: u64 = 1 << 20;
+    const p = s.pin;
+    switch (p.why) {
+        .declared => log.info("[prefill] prompt passes of {d} rows, the model's own ({d} MB of a {d} MB serving budget)\n", .{ p.rows, p.price / mb, s.budget / mb }),
+        .narrowed => log.info("[prefill] prompt passes of {d} rows: the model's {d} do not fit ({d} MB of a {d} MB serving budget)\n", .{ p.rows, p.declared, prefillTransientReserve(config, defaultKvBits(config), p.declared) / mb, s.budget / mb }),
+        .explicit => log.info("[prefill] prompt passes of {d} rows (--prefill-chunk)\n", .{p.rows}),
+        .explicit_held => log.warn("[prefill] prompt passes of {d} rows: --prefill-chunk {d} is past the model's forward\n", .{ p.rows, s.explicit }),
+    }
 }
 
 /// The width a ladder rung actually forwards at for this prompt.
@@ -1847,16 +1909,109 @@ test "prefill chunk: a model's own prompt passes set the pin, the cut and the bi
     // The model's bill at every width, here and at admission.
     try t.expectEqual(@as(u64, 4096 * 10 + 4096 * 1000), prefillTransientReserve(&cfg, 16, 4096));
     try t.expectEqual(@as(u64, 65_536 * 10 + 4096 * 1000), prefillNeededAtChunk(&cfg, 65_536, 256, 16, 4096, .{}));
-    // Its widest pass within the share, the explicit width over it, and none from a share too small.
+    // Its widest pass within the budget, the explicit width over it, and none from a budget too small.
     try t.expectEqual(@as(u32, 40_000), cfg.passWidest(40_000_000, 1 << 20, 0, 8192));
     try t.expectEqual(@as(u32, 12_000), cfg.passWidest(40_000_000, 1 << 20, 12_000, 8192));
     try t.expectEqual(@as(u32, 0), cfg.passWidest(999, 1 << 20, 0, 8192));
     // Pinned, it runs past the cap, and a prompt is cut near-equal as the model says.
-    cfg.pass_rows = 40_000;
+    cfg.pinned_prefill_chunk = 40_000;
+    cfg.pass_pinned = true;
     try t.expectEqual(@as(usize, 40_000), cfg.cappedPrefillChunk(8192));
     try t.expectEqual(@as(?usize, 33_334), cfg.passPrefillChunk(40_000, 100_000));
     try t.expect(cfg.passPrefillChunk(0, 100_000) == null);
     // A table from before the field plans nothing and bills nothing of its own.
     table.size = @offsetOf(abi.ModelTable, "passes");
     try t.expect(cfg.passHooks() == null and cfg.passPromptBill(4096, 4096, 16) == null);
+}
+
+/// A model that declares a 3,584-row pass whose bill jumps at 2,048 rows (a cache-limit raise, as hy4f's does). Its
+/// `widest` records the budget it was handed and declares only: the explicit width as given (held at its forward's
+/// limit), else 3,584. Bytes are scaled down a thousandfold so the pin fits any machine.
+const DeclaredPass = struct {
+    const abi = @import("../../../abi/plugin.zig");
+    const width: u32 = 3584;
+    const limit: u32 = 65_280;
+    const raise: u64 = 5_000_000;
+    var budget_seen: u64 = 0;
+    fn prefill(_: *const abi.Parsed, _: u64, rows: u32, _: u8, _: u64) callconv(.c) u64 {
+        return @as(u64, rows) * 1000 + (if (rows >= 2048) raise else 0);
+    }
+    fn bill(_: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
+        out.* = .{ .prefill_bytes = &prefill };
+    }
+    fn widest(_: *const abi.Parsed, budget: u64, _: u64, explicit: u32, _: u32) callconv(.c) u32 {
+        budget_seen = budget;
+        return if (explicit > 0) @min(explicit, limit) else width;
+    }
+    fn chunk(_: *const abi.Parsed, _: u64, pinned: u32) callconv(.c) u32 {
+        return pinned;
+    }
+    const hooks: abi.PassHooks = .{ .widest = &widest, .chunk = &chunk };
+};
+
+// Bar: the load pin is the one owner of a declared pass's width. The model is handed the whole serving budget, never a
+// share of it; its width is priced once, with its own bill, against that same budget, and runs exactly when it fits,
+// never rounded to a ladder rung; where it does not fit the pin narrows it, not the model; an explicit
+// `--prefill-chunk` is never priced; before the pin the static width is already the pass.
+test "prefill chunk: a declared pass runs exactly when one pass fits the serving budget; the pin prices it once" {
+    const t = std.testing;
+    const plugin_config = @import("../plugin/config.zig");
+    var table: DeclaredPass.abi.ModelTable = undefined;
+    table.size = @sizeOf(DeclaredPass.abi.ModelTable);
+    table.bill = &DeclaredPass.bill;
+    table.passes = &DeclaredPass.hooks;
+    var binding: plugin_config.Binding = .{ .table = &table };
+    var cfg = try model_mod.parseConfigFromJson(t.allocator, model_mod.dsv41_release_config);
+    const own = cfg.plugin;
+    defer {
+        cfg.plugin = own;
+        cfg.deinit(t.allocator);
+    }
+    cfg.plugin = &binding;
+    const mb: u64 = 1_000_000;
+    const ctx: u64 = 19_456;
+    const price = prefillTransientReserve(&cfg, 16, DeclaredPass.width);
+    // One price: the model's own bill at the pass (a pass's rows are its keys), the jump included.
+    try t.expectEqual(@as(u64, 3584) * 1000 + DeclaredPass.raise, price);
+
+    // The serving budget: the ceiling less the weights, the pinned context's KV and the hot cache. No share of it.
+    const budget = passBudget(70 * mb, 48 * mb, 1 * mb, 1 * mb);
+    try t.expectEqual(20 * mb, budget);
+    // Fits the budget but not a quarter of it: pinned exactly, between two rungs, at the price the pin reports, and the
+    // model was handed that same budget.
+    try t.expect(price <= budget and price > budget / PREFILL_RESERVE_BUDGET_SHARE);
+    const fits = passPin(&cfg, 16, budget, ctx, 0).?;
+    try t.expectEqual(@as(u32, 3584), fits.rows);
+    try t.expect(fits.why == .declared);
+    try t.expectEqual(price, fits.price);
+    try t.expectEqual(budget, DeclaredPass.budget_seen);
+
+    // Does not fit: the pin narrows it to the widest rung below whose pass fits (2,048 rows with the jump: 7.05 MB).
+    const tight = passPin(&cfg, 16, 8 * mb, ctx, 0).?;
+    try t.expectEqual(@as(u32, 2048), tight.rows);
+    try t.expect(tight.why == .narrowed);
+    try t.expect(tight.price <= 8 * mb);
+
+    // An explicit width is the pin at any budget, wider or narrower than the declared one; past the forward's own limit
+    // the model holds it, and the pin says so.
+    for ([_]u32{ 3584, 8192, 1536 }) |explicit| {
+        const e = passPin(&cfg, 16, 1, ctx, explicit).?;
+        try t.expectEqual(explicit, e.rows);
+        try t.expect(e.why == .explicit);
+    }
+    const held = passPin(&cfg, 16, 1, ctx, 100_000).?;
+    try t.expectEqual(DeclaredPass.limit, held.rows);
+    try t.expect(held.why == .explicit_held);
+
+    // Before the pin, the static width every pre-load reader takes is the pass, not the ladder's chunk; pinned, the
+    // forward's width at any prompt length, the admission width and the chunk loop's cut read the pin.
+    try t.expectEqual(@as(u32, 0), cfg.pinned_prefill_chunk);
+    try t.expectEqual(@as(u32, 3584), staticPrefillChunk(&cfg));
+    try t.expectEqual(@as(u32, 3584), pinPrefillChunk(&cfg));
+    try t.expect(cfg.pass_pinned);
+    for ([_]usize{ 0, 3000, 17_492, 1 << 20 }) |total| {
+        try t.expectEqual(@as(usize, 3584), cfg.cappedPrefillChunk(generate_mod.effectivePrefillChunk(cfg.prefillScoreHeadDim(), cfg.num_attention_heads, total, cfg.has_sliding_window, cfg.isMoe(), cfg.longCtxGated(), cfg.pinned_prefill_chunk)));
+    }
+    try t.expectEqual(@as(u32, 3584), chooseRequestPrefillChunk(&cfg, 17_492, 1024, 16, 1, cfg.pinned_prefill_chunk, 0, .{}));
+    try t.expectEqual(@as(?usize, 3584), cfg.passPrefillChunk(cfg.pinned_prefill_chunk, 17_491));
 }
