@@ -525,10 +525,12 @@ pub fn forwardLanes(h: *const Head, f: *const abi.Forward, out: *abi.ForwardOut)
     defer fr.deinit();
 
     var offsets: [mtp_mod.MAX_LANES]i32 = undefined;
-    var max_pos: usize = 0;
+    var bases: [mtp_mod.MAX_LANES]mlx.mlx_optional_float = undefined;
+    var same_base = true;
     for (positions, 0..) |p, k| {
         offsets[k] = @intCast(p);
-        max_pos = @max(max_pos, p);
+        bases[k] = ropeBase(h, @intCast(p + 1));
+        if (k > 0 and (bases[k].has_value != bases[0].has_value or bases[k].value != bases[0].value)) same_base = false;
     }
     const off_arr = mlx.mlx_array_new_data(&offsets, &[_]c_int{nc}, 1, .int32);
     defer _ = mlx.mlx_array_free(off_arr);
@@ -536,13 +538,38 @@ pub fn forwardLanes(h: *const Head, f: *const abi.Forward, out: *abi.ForwardOut)
     defer for (roped) |a| {
         _ = mlx.mlx_array_free(a);
     };
+    const pos_scale = rope_scaling.positionScale(c.rope);
     for ([_]Array{ fr.q, fr.k }, &roped) |x, *o| {
         var by_lane = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(by_lane);
         try mlx.check(mlx.mlx_transpose_axes(&by_lane, x, &[_]c_int{ 2, 1, 0, 3 }, 4, s));
         var r = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(r);
-        try mlx.check(mlx.mlx_fast_rope_dynamic(&r, by_lane, ropeDims(c), false, ropeBase(h, @intCast(max_pos + 1)), rope_scaling.positionScale(c.rope), off_arr, h.rope.freqs, s));
+        if (same_base) {
+            try mlx.check(mlx.mlx_fast_rope_dynamic(&r, by_lane, ropeDims(c), false, bases[0], pos_scale, off_arr, h.rope.freqs, s));
+        } else {
+            const bsh = mlx.getShape(by_lane);
+            var lane_r: [mtp_mod.MAX_LANES]Array = undefined;
+            var lane_built: usize = 0;
+            defer for (lane_r[0..lane_built]) |la| {
+                _ = mlx.mlx_array_free(la);
+            };
+            for (0..n) |k| {
+                const kc: c_int = @intCast(k);
+                var sub_x = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(sub_x);
+                try mlx.check(mlx.mlx_slice(&sub_x, by_lane, &[_]c_int{ kc, 0, 0, 0 }, 4, &[_]c_int{ kc + 1, bsh[1], bsh[2], bsh[3] }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+                var sub_off = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(sub_off);
+                try mlx.check(mlx.mlx_slice(&sub_off, off_arr, &[_]c_int{kc}, 1, &[_]c_int{kc + 1}, 1, &[_]c_int{1}, 1, s));
+                lane_r[k] = mlx.mlx_array_new();
+                lane_built = k + 1;
+                try mlx.check(mlx.mlx_fast_rope_dynamic(&lane_r[k], sub_x, ropeDims(c), false, bases[k], pos_scale, sub_off, h.rope.freqs, s));
+            }
+            const vec = mlx.mlx_vector_array_new_data(&lane_r, n);
+            defer _ = mlx.mlx_vector_array_free(vec);
+            try mlx.check(mlx.mlx_concatenate_axis(&r, vec, 0, s));
+        }
         _ = mlx.mlx_array_free(o.*);
         o.* = try mscaled(h, r, s);
     }

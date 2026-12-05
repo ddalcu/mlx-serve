@@ -471,19 +471,19 @@ test "Calibration: a head prior reads the drafter's confidence as its acceptance
     try testing.expect(head.probability(0.93) < 0.2);
 }
 
-test "Calibration: non-finite confidence does not panic and stays finite" {
+test "Calibration: non-finite confidence gives head prior 0 instead of 1" {
     const nan32 = std.math.nan(f32);
     const inf32 = std.math.inf(f32);
-    var fitted: Calibration = .{};
     var head: Calibration = .{ .head = true };
+    var fitted: Calibration = .{};
     for ([_]f32{ nan32, inf32, -inf32 }) |bad| {
+        try testing.expectEqual(@as(f32, 0), head.probability(bad));
         try testing.expect(std.math.isFinite(fitted.probability(bad)));
-        try testing.expect(std.math.isFinite(head.probability(bad)));
-        fitted.observe(bad, true);
         head.observe(bad, false);
+        fitted.observe(bad, true);
     }
-    try testing.expect(fitted.seen[0] > 0);
     try testing.expect(head.seen[0] > 0);
+    try testing.expect(fitted.seen[0] > 0);
 }
 
 test "Timing: block == 0 yields a finite ladder with drafts[0] == copies[0]" {
