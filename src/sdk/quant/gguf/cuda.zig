@@ -12,7 +12,7 @@ const GgmlType = quants.GgmlType;
 const kernels = @import("kernels.zig");
 const env = @import("../../../env.zig");
 
-pub const Kind = enum { dequant, matvec, gather, gather_swiglu, matvec_q8, matvec_iq4nl, matvec_q4k, matvec_q6k, matvec_q5k, matvec_iq4xs, quant_q8_1, matvec_q4k_dp4a, matvec_q8_dp4a, matvec_q6k_dp4a, matvec_q5k_dp4a, matvec_iq4nl_dp4a, matvec_iq4xs_dp4a, mmq_mma };
+pub const Kind = enum { dequant, matvec, gather, gather_swiglu, gather_mma, matvec_q8, matvec_iq4nl, matvec_q4k, matvec_q6k, matvec_q5k, matvec_iq4xs, quant_q8_1, matvec_q4k_dp4a, matvec_q8_dp4a, matvec_q6k_dp4a, matvec_q5k_dp4a, matvec_iq4nl_dp4a, matvec_iq4xs_dp4a, mmq_mma };
 
 /// Warps per block of the matvec arms.
 pub const MATVEC_WARPS: c_int = 4;
@@ -166,6 +166,46 @@ pub fn gatherSwiGLU(ty: GgmlType, x: mlx.mlx_array, wg: mlx.mlx_array, wu: mlx.m
     var outs = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outs);
     try mlx.check(mlx.mlx_fast_cuda_kernel_apply(&outs, try kernel(.gather_swiglu, ty), in_vec, config, s));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, outs, 0));
+    return out;
+}
+
+/// Rows per token tile of `gatherMma`, what `runStarts` is asked to cut runs by.
+pub const MMA_TILE_ROWS: c_int = 16;
+
+/// Whether `gatherMma` decodes `ty`: a unit that divides the kernel's 64-weight K step, bf16 activations.
+pub fn mmaServes(ty: GgmlType, in: c_int, rows: c_int, dt: mlx.mlx_dtype) bool {
+    return serves(ty) and dt == .bfloat16 and @mod(in, 64) == 0 and @mod(rows, 8) == 0 and (ty.unitElems() == 32 or ty.unitElems() == 64);
+}
+
+/// Sorted MoE prefill on compressed banks: x [n, in] rows sorted by expert, `offs` / `tiles` from `runStarts` cut by
+/// `MMA_TILE_ROWS`, w [experts, rows, row_bytes]. [n, rows] in x's dtype.
+pub fn gatherMma(ty: GgmlType, x: mlx.mlx_array, w: mlx.mlx_array, offs: mlx.mlx_array, tiles: mlx.mlx_array, in: c_int, row_bytes: c_int, rows: c_int, experts: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    const n: c_int = @intCast(mlx.mlx_array_size(x) / @as(usize, @intCast(in)));
+    const dt = mlx.mlx_array_dtype(x);
+    const out_shape = [_]c_int{ n, rows };
+    var key = cfgKey(.gather_mma, ty, in, row_bytes, rows, experts, dt, &out_shape);
+    key.extra = 0;
+    const config = cachedCfg(key) orelse blk: {
+        const c = mlx.mlx_fast_cuda_kernel_config_new();
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(c, &out_shape, out_shape.len, dt));
+        for (kernels.layoutConsts(ty, in, row_bytes) ++ [_]kernels.Const{ .{ "N", rows }, .{ "E", experts } }) |cst|
+            try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, cst[0], cst[1]));
+        const max_tiles = @divFloor(n + MMA_TILE_ROWS - 1, MMA_TILE_ROWS) + experts;
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(c, @divFloor(rows + 63, 64) * 128, max_tiles, 1));
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_thread_group(c, 128, 1, 1));
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_dtype(c, "T", dt));
+        rememberCfg(key, c);
+        break :blk c;
+    };
+    const inputs = [_]mlx.mlx_array{ x, w, offs, tiles };
+    const in_vec = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
+    defer _ = mlx.mlx_vector_array_free(in_vec);
+    var outs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outs);
+    try mlx.check(mlx.mlx_fast_cuda_kernel_apply(&outs, try kernel(.gather_mma, ty), in_vec, config, s));
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_vector_array_get(&out, outs, 0));
@@ -329,6 +369,7 @@ fn source(comptime kind: Kind, comptime ty: GgmlType) [:0]const u8 {
         // once for both kinds and both backends.
         .gather => "#define GG_W (w + (size_t)ids[z] * N * ROWB)\n#define GG_X (x + (size_t)(z / XDIV) * K)\n" ++ stagedGrid(ty) ++ gatherBody(ty),
         .gather_swiglu => stagedGrid(ty) ++ @embedFile("cuda/gather_swiglu.cu"),
+        .gather_mma => stagedGrid(ty) ++ @embedFile("cuda/gather_mma.cu"),
         .matvec_q8 => "#define GG_W w\n#define GG_X (x + (size_t)z * M * K)\n" ++ @embedFile("cuda/matvec_q8.cu"),
         .matvec_iq4nl => "#define GG_W w\n#define GG_X (x + (size_t)z * M * K)\n" ++ @embedFile("cuda/matvec_iq4nl.cu"),
         .matvec_q4k => "#define GG_W w\n#define GG_X (x + (size_t)z * M * K)\n" ++ @embedFile("cuda/matvec_q4k.cu"),
@@ -399,6 +440,7 @@ fn kernelFor(comptime kind: Kind, comptime ty: GgmlType) Error!mlx.mlx_fast_cuda
         .matvec, .matvec_q8, .matvec_iq4nl, .matvec_q4k, .matvec_q6k, .matvec_q5k, .matvec_iq4xs => [_][*:0]const u8{ "x", "w" },
         .gather => [_][*:0]const u8{ "x", "w", "ids" },
         .gather_swiglu => [_][*:0]const u8{ "x", "wg", "wu", "ids", "sigtab" },
+        .gather_mma => [_][*:0]const u8{ "x", "w", "offs", "tiles" },
         .quant_q8_1 => [_][*:0]const u8{"x"},
         .matvec_q4k_dp4a, .matvec_q8_dp4a, .matvec_q6k_dp4a, .matvec_q5k_dp4a, .matvec_iq4nl_dp4a, .matvec_iq4xs_dp4a, .mmq_mma => [_][*:0]const u8{ "xq", "w" },
     };

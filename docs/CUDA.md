@@ -139,6 +139,9 @@ mlx-serve on NVIDIA GPUs: MLX's CUDA backend on Linux (x86_64 and aarch64) and W
   over the generic IQ gathers (`cuda/gather_swiglu.cu`, `gatherShape` floor 256 blocks: 64 was SLOWER than two gathers),
   and the score-weighted K-sum + gated shared add (`sdk/blocks/moe/expert_sum.zig`, each add rounds to bf16 like MLX's reduce).
   1,776 -> 1,091 launches/token, IQ2_S ~84, IQ2_XXS ~88 tok/s. The router matches the chain within one bf16 step, not bit for bit.
+  Sorted MoE prefill reads the compressed bank in place (`cuda/gather_mma.cu`: decode a [64, 64] weight tile into shared memory, bf16
+  `mma.sync`, fp32 accumulate). The old arm dequantized a whole bank to bf16 per layer and chunk, which pushed a 12.9 GB model on a 16 GB card into
+  managed-memory paging (12 GB each way and 540k GPU page faults per 4k prompt; the dequant ran at 9 GB/s). Cold 4k prefill: ~550 -> ~1,900 tok/s.
 - **Prefill on the MLX GGUF path is the GEMM, not the materialize**: at one 2048-token chunk the
   dequantize is 0.19-0.41 ms, the transpose 0.00-0.02 (MLX keeps it lazy) and MLX's bf16 matmul
   1.90-1.95 ms at 47.5 TFLOP/s. Avoiding the materialize at all (a `matmat` port) is worth ~+10%;

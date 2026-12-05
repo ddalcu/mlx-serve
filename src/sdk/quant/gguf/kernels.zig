@@ -482,6 +482,25 @@ pub fn gatherLinear(info: Info, x: mlx.mlx_array, w: mlx.mlx_array, lhs_idx: mlx
     defer _ = mlx.mlx_array_free(ids);
     try mlx.check(mlx.mlx_astype(&ids, rhs_idx, .uint32, s));
 
+    // CUDA: sorted prefill rows straight off the compressed bank, no bf16 copy of it (a copy pushes a model that
+    // nearly fills VRAM into managed-memory paging).
+    if (!mlx.metalKernelsAvailable() and sorted and xdiv == 1 and n_out >= 64 and cuda.mmaServes(ty, in, rows, mlx.mlx_array_dtype(x))) {
+        var runs: [2]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new() };
+        defer for (runs) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        try runStarts(ids, ws[0], cuda.MMA_TILE_ROWS, &runs, s);
+        var x2 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x2);
+        try mlx.check(mlx.mlx_reshape(&x2, x_in, &[_]c_int{ n_out, in }, 2, s));
+        const y2 = try cuda.gatherMma(ty, x2, w, runs[0], runs[1], in, ws[2], rows, ws[0], s);
+        defer _ = mlx.mlx_array_free(y2);
+        var y = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(y);
+        try mlx.check(mlx.mlx_reshape(&y, y2, &out_shape, os.len + 2, s));
+        return y;
+    }
+
     // Long prefills: materialize the bank once and let MLX's gather_mm do the
     // GEMMs. The decode costs one pass over the bank, the tile kernel one per
     // (expert, token tile); past ~16 pairs per expert the pass is cheaper
@@ -1292,6 +1311,70 @@ test "gathered tile path (sorted and unsorted prefill rows, padded tile) equals 
             }
         }
     }
+}
+
+test "CUDA compressed-bank prefill (sorted ragged runs: an empty expert, a partial tile, K 512 and 1024) matches the per-pair gather" {
+    if (!mlx.cudaAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(47);
+    const a = std.testing.allocator;
+    const n_exp = 4;
+    const n_rows = 136; // not a multiple of the 64-column tile
+    const runs = [n_exp]usize{ 37, 0, 90, 5 };
+    var m: usize = 0;
+    for (runs) |len| m += len;
+    const ids = try a.alloc(u32, m);
+    defer a.free(ids);
+    var at: usize = 0;
+    for (runs, 0..) |len, e| for (0..len) |_| {
+        ids[at] = @intCast(e);
+        at += 1;
+    };
+    inline for (all_types) |ty| for ([_]c_int{ 512, 1024 }) |k| {
+        if (!cuda.mmaServes(ty, k, n_rows, .bfloat16) or @mod(k, @as(c_int, @intCast(ty.blockElems()))) != 0) continue;
+        const bb = ty.blockBytes();
+        const be = ty.blockElems();
+        const nb: usize = @intCast(@divExact(k, @as(c_int, @intCast(be))));
+        const data = @embedFile("fixtures/" ++ @tagName(ty) ++ ".bin");
+        const raw = try a.alloc(u8, n_exp * n_rows * nb * bb);
+        defer a.free(raw);
+        for (0..n_exp) |e| for (0..n_rows) |r| for (0..nb) |j| @memcpy(raw[((e * n_rows + r) * nb + j) * bb ..][0..bb], data[((r + e + j) % 4) * bb ..][0..bb]);
+        const ku: usize = @intCast(k);
+        const rb = rowBytes(ty, ku);
+        const packed_rows = try a.alloc(u8, n_exp * n_rows * rb);
+        defer a.free(packed_rows);
+        if (isSplit(ty, ku)) packRows(ty, ku, packed_rows, raw) else @memcpy(packed_rows, raw);
+        const bank = mlx.mlx_array_new_data(packed_rows.ptr, &[_]c_int{ n_exp, n_rows, @intCast(rb) }, 3, .uint8);
+        defer _ = mlx.mlx_array_free(bank);
+        const xv = try a.alloc(f32, m * @as(usize, @intCast(k)));
+        defer a.free(xv);
+        for (xv) |*v| v.* = prng.random().float(f32) - 0.5;
+        const x32 = mlx.mlx_array_new_data(xv.ptr, &[_]c_int{ @intCast(m), 1, k }, 3, .float32);
+        defer _ = mlx.mlx_array_free(x32);
+        var x = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x);
+        try mlx.check(mlx.mlx_astype(&x, x32, .bfloat16, s));
+        const idv = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{@intCast(m)}, 1, .uint32);
+        defer _ = mlx.mlx_array_free(idv);
+        // `sorted` takes the compressed-bank GEMM; unsorted stays on the per-pair gather, the reference.
+        const y = try gatherLinear(.{ .ty = ty }, x, bank, .{ .ctx = null }, idv, true, s);
+        defer _ = mlx.mlx_array_free(y);
+        const want = try gatherLinear(.{ .ty = ty }, x, bank, .{ .ctx = null }, idv, false, s);
+        defer _ = mlx.mlx_array_free(want);
+        const got_v = try testValues(y, s);
+        defer a.free(got_v);
+        const want_v = try testValues(want, s);
+        defer a.free(want_v);
+        try std.testing.expectEqual(want_v.len, got_v.len);
+        var worst: f32 = 0;
+        var mag: f32 = 0;
+        for (want_v, got_v) |wv, gv| {
+            worst = @max(worst, @abs(wv - gv));
+            mag = @max(mag, @abs(wv));
+        }
+        // fp32 sums in another order, then one bf16 rounding of each.
+        try std.testing.expect(worst <= 0.02 * mag + 1e-3);
+    };
 }
 
 test "NAX gather (ragged sorted runs: one empty, one past a tile, gathered rows, short and long) equals a CPU dot product for every type" {
