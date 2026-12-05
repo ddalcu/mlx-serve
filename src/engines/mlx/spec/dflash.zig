@@ -61,6 +61,8 @@ pub const DflashPol = struct {
     /// The shared round-cost table is no source: its plain cell folds transition ticks and, once stale,
     /// takes one outlier at half weight.
     plain: dflash_policy.PlainCost = .{},
+    /// Measured wall time of the assistant draft + head + selector (sunk before verify width R is chosen).
+    draft: dflash_policy.PlainCost = .{ .ms = 0, .seed = 3, .replace_prior = true },
     /// How copied continuations have fared.
     copy: dflash_policy.CopyStats = .{},
     /// Since the last pipelined plain tick ended; null once any other kind of round has run.
@@ -430,7 +432,9 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
             s,
         );
         // The policy verifies the rows the selector's confidence pays for; none at all makes this a plain round.
-        if (self.dflash_pol != null) {
+        if (self.dflash_pol) |*pol| {
+            const draft_ms = @as(f32, @floatFromInt(dflash_kv_watch.read())) / @as(f32, std.time.ns_per_ms);
+            pol.draft.sample(draft_ms);
             m = self.dflashPolicyRows(&sel_path.?, m_draft) - 1;
             self.dflash_round_width = m;
             if (m == 0) {
@@ -1062,7 +1066,14 @@ pub fn dflashPolicyRows(self: *Generator, sel: *const dflash_mod.SelectedPath, m
     const pol = &self.dflash_pol.?;
     var p: [dflash_policy.MAX_DRAFTS]f32 = undefined;
     for (sel.conf[0..m_draft], p[0..m_draft]) |c, *out| out.* = pol.calib.probability(c);
-    const costs = dflash_policy.priorCosts(self.dflashPlainMs());
+    var costs = dflash_policy.priorCosts(self.dflashPlainMs());
+    // The assistant draft forward + head + selector is already paid on this round:
+    // include the measured sunk draft time when choosing R so we maximize
+    // E[tokens(R)] / (draft_ms + verify_ms(R)) instead of discarding usable drafts for R=1.
+    const draft_sunk = pol.draft.ms;
+    if (draft_sunk > 0) for (1..costs.len) |r| {
+        costs[r] += draft_sunk;
+    };
     return self.dflashRowsFor(p[0..m_draft], &costs);
 }
 
@@ -1076,6 +1087,77 @@ pub fn logDflashRound(self: *const Generator, conf: []const f32, rows_drafts: u3
 }
 
 // ── tests ──
+
+test "dflash sliding-window prefill skip matches full capture on first draft block" {
+    if (mlx.noGpuBackend()) return;
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var trunk_tmp = testing.tmpDir(.{});
+    defer trunk_tmp.cleanup();
+    var asst_tmp = testing.tmpDir(.{});
+    defer asst_tmp.cleanup();
+    var trunk_buf: [512]u8 = undefined;
+    const trunk_len = try trunk_tmp.dir.realPath(io, &trunk_buf);
+    const trunk_path = trunk_buf[0..trunk_len];
+    var asst_buf: [512]u8 = undefined;
+    const asst_len = try asst_tmp.dir.realPath(io, &asst_buf);
+    const asst_path = asst_buf[0..asst_len];
+    try dflash_mod.TinyFix.writeTrunk(io, trunk_tmp.dir, trunk_path, s);
+    try dflash_mod.TinyFix.writeAssistant(io, asst_tmp.dir, asst_path, s);
+    var cfg = try model_mod.parseConfig(io, a, trunk_path);
+    defer cfg.deinit(a);
+    var xfm = try plugin_driver.load(io, a, &cfg, trunk_path, s);
+    defer xfm.deinit();
+    var dm = try dflash_mod.loadDflash(io, a, s, asst_path);
+    defer dm.deinit();
+    try dm.bind(&xfm);
+
+    // Force every layer of the assistant to sliding_attention with window 6 (smaller than the 16-token prompt).
+    for (dm.config.layer_types) |*lt| lt.* = .sliding_attention;
+    const prompt = [_]u32{ 3, 7, 1, 12, 30, 5, 9, 14, 2, 18, 25, 6, 11, 4, 21, 8 };
+    var tok: Tokenizer = undefined;
+
+    // 1) Sliding-window skip active (sliding_window = 6, prefill_chunk = 4 -> chunks 0..4 and 4..8 skipped, 8..12 sliced).
+    var skip_toks: []const u32 = undefined;
+    var skip_acc: u32 = 0;
+    {
+        dm.config.sliding_window = 6;
+        var gen_skip = try Generator.initWithOptions(io, a, &xfm, &tok, &prompt, 8, .{ .temperature = 0 }, &.{}, .{
+            .dflash_enabled = true,
+            .dflash = &dm,
+            .dflash_min_accepted_per_round = 0,
+            .pinned_prefill_chunk = 4,
+        });
+        defer gen_skip.deinit(a);
+        try testing.expectEqual(@as(usize, prompt.len), gen_skip.dflash_ctx.?.absLen());
+        try testing.expect(gen_skip.dflash_ctx.?.base_pos > 0);
+        const step_skip = (try gen_skip.nextDflash(a)).?;
+        skip_toks = step_skip.tokens;
+        skip_acc = step_skip.accepted_tokens;
+    }
+    defer a.free(skip_toks);
+
+    // 2) Reference: full capture (window = 64 during prefill so nothing is skipped, then restore window = 6 before drafting).
+    try xfm.resetCache();
+    dm.config.sliding_window = 64;
+    var gen_full = try Generator.initWithOptions(io, a, &xfm, &tok, &prompt, 8, .{ .temperature = 0 }, &.{}, .{
+        .dflash_enabled = true,
+        .dflash = &dm,
+        .dflash_min_accepted_per_round = 0,
+        .pinned_prefill_chunk = 4,
+    });
+    defer gen_full.deinit(a);
+    try testing.expectEqual(@as(usize, 0), gen_full.dflash_ctx.?.base_pos);
+    try testing.expectEqual(@as(usize, prompt.len), gen_full.dflash_ctx.?.absLen());
+    try testing.expectEqual(@as(usize, prompt.len), gen_full.ctx.cache.step);
+    dm.config.sliding_window = 6;
+    const step_full = (try gen_full.nextDflash(a)).?;
+    defer a.free(step_full.tokens);
+
+    try testing.expectEqualSlices(u32, step_full.tokens, skip_toks);
+    try testing.expectEqual(step_full.accepted_tokens, skip_acc);
+}
 
 
 test "lilicorr missing restored anchor takes a plain round and recovers it" {

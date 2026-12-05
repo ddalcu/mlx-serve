@@ -815,6 +815,8 @@ pub fn facts(c: *Config) abi.Parsed {
         // Each slot's QSA keys are read per slot inside one stacked forward; the per-slot attention arm declines.
         .batch_per_slot_attn = false,
         .shared_readonly_state = true,
+        .dflash_capture = true,
+        .dflash_policy = true,
         .long_ctx = true,
         .moe = c.num_experts > 0,
         .spec_rollback = true,
