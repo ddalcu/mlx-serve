@@ -739,4 +739,33 @@ test "qwen4_exp plugin: DFlash next_layer_mix capture fills every slot including
     };
     try testing.expect(cap_raw[0].ctx != null);
     try testing.expectEqualSlices(c_int, &.{ 1, toks.len, hc * hidden }, mlx.getShape(.{ .ctx = cap_raw[0].ctx }));
+
+    // Capturing prefill with logits kept (`.all_rows`) vs dropped (`.none`): every captured slot matches bit for bit.
+    var cap_with_logits: [cap_ids.len]abi.Array = @splat(.{});
+    var out_with_logits: abi.ForwardOut = .{ .captured = &cap_with_logits };
+    var c_with = try Caches.init(n_layers);
+    defer c_with.deinit(&t.xfm);
+    const h_with = [_]abi.Handle{c_with.handle()};
+    const vw = q4.table.forward(t.m, &.{
+        .mode = .prefill,
+        .row_exact = true,
+        .logits = .all_rows,
+        .rows = toks.len,
+        .tokens = .of(&toks),
+        .positions = .of(&.{0}),
+        .caches = .of(&h_with),
+        .cache_ops = &engine_cache_ops.ops,
+        .capture_layers = .of(&cap_ids),
+    }, &out_with_logits);
+    try testing.expect(vw.isOk());
+    defer if (out_with_logits.logits.ctx != null) {
+        _ = mlx.mlx_array_free(.{ .ctx = out_with_logits.logits.ctx });
+    };
+    defer for (cap_with_logits) |h| if (h.ctx != null) {
+        _ = mlx.mlx_array_free(.{ .ctx = h.ctx });
+    };
+    for (cap_bound, cap_with_logits) |a_drop, a_keep| {
+        try testing.expect(a_keep.ctx != null);
+        try testing.expectEqual(@as(f32, 0.0), try relErr(.{ .ctx = a_drop.ctx }, .{ .ctx = a_keep.ctx }));
+    }
 }
