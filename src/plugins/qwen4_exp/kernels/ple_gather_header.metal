@@ -4,6 +4,10 @@ template <typename P, typename I>
 static inline uint ple_tok(P prev, I ids, long ctx, long c) {
   return c < ctx ? uint(prev[c]) : uint(ids[c - ctx]);
 }
+template <typename P, typename I>
+static inline uint ple_tok_at(P prev, long prev_off, I ids, long ids_off, long ctx, long c) {
+  return c < ctx ? uint(prev[prev_off + c]) : uint(ids[ids_off + c - ctx]);
+}
 // Little-endian reads at byte offsets: no region of ngram_table.bin is promised any alignment.
 static inline ushort ple_u16(const device uint8_t* b, ulong o) {
   return ushort(b[o]) | ushort(ushort(b[o + 1]) << 8);

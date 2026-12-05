@@ -115,6 +115,7 @@ pub fn forwardMoeBatchedRows(self: *Trunk, token_arr: mlx.mlx_array, ctxs: []con
         _ = mlx.mlx_array_free(logits);
     }
     try ple.flushDeferredPle(self, &bctx);
+    try asyncEvalQsaHistory(self, ctxs, logits);
 
     if (persist) {
         if (capture_ssm) {
@@ -128,6 +129,36 @@ pub fn forwardMoeBatchedRows(self: *Trunk, token_arr: mlx.mlx_array, ctxs: []con
         try group.ssmSplitAll(self.s, merged, ctxs, kinds);
     }
     return logits;
+}
+
+/// Schedule evaluation of the per-slot QSA key ring and pooled-block updates created during
+/// `forwardQwen4With`. While `kv <= budget + ratio - 1`, `qsaMaskBatched` returns a null mask so
+/// `logits` has no dependency on these arrays; without an explicit eval they chain lazy graphs
+/// across batched decode steps until Metal hits its 499k resource limit.
+pub fn asyncEvalQsaHistory(self: *const Trunk, ctxs: []const *ForwardCtx, extra: mlx.mlx_array) !void {
+    const vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var count: usize = 0;
+    for (self.moe_layers, 0..) |*lw, li| {
+        if (lw.is_linear or lw.ple != null) continue;
+        for (ctxs) |sc| {
+            const entries = sc.ssm_entries orelse continue;
+            if (li >= entries.len) continue;
+            const e = &entries[li];
+            inline for (.{ e.qsa_key_buf, e.aux_state, e.qsa_pooled_buf, e.qsa_pooled }) |arr| {
+                if (arr.ctx != null) {
+                    _ = mlx.mlx_vector_array_append_value(vec, arr);
+                    count += 1;
+                }
+            }
+        }
+    }
+    if (extra.ctx != null) {
+        _ = mlx.mlx_vector_array_append_value(vec, extra);
+        count += 1;
+    }
+    if (count == 0) return;
+    try mlx.check(mlx.mlx_async_eval(vec));
 }
 
 /// Can these slots take one batched tick? Every slot must carry live state on every linear layer and its PLE
