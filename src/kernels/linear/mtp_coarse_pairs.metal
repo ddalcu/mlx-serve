@@ -31,11 +31,15 @@ for (int k = 0; k < K; k += 512) {
   }
   for (uint r = 0; r < 4; ++r) {
     const device uint8_t* packed = w8 + size_t(out_row+r) * (K*3/8) + k*3/8 + lane*6;
+    const device ushort* p16 = (const device ushort*)packed;
+    const ushort u0 = p16[0], u1 = p16[1], u2 = p16[2];
     float scale = float(sc[size_t(out_row+r) * (K/64) + k/64 + lane/4]);
     float bias = float(bi[size_t(out_row+r) * (K/64) + k/64 + lane/4]);
     float2 accum = float2(0);
     for (uint i = 0; i < 2; ++i) {
-      uint a = packed[3*i], b = packed[3*i+1], c = packed[3*i+2];
+      uint a = (i == 0) ? (u0 & 0xFFu) : (u1 >> 8);
+      uint b = (i == 0) ? (u0 >> 8) : (u2 & 0xFFu);
+      uint c = (i == 0) ? (u1 & 0xFFu) : (u2 >> 8);
       accum += float(a & 0x07) * xt[8*i];
       accum += float(a & 0x38) * xt[8*i+1];
       accum += float(a & 0xc0) * xt[8*i+2];

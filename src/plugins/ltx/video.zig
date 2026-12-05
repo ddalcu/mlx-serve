@@ -6619,6 +6619,8 @@ test "loadComponent releases every tensor on deinit (phantom-ref leak class)" {
     defer allocator.free(path);
     try mlx.check(mlx.mlx_save_safetensors(path.ptr, save_map, meta));
 
+    // An earlier test's GPU work still in flight frees its buffers late and would land inside `before`.
+    _ = mlx.mlx_synchronize(mlx.gpuStream());
     _ = mlx.mlx_clear_cache();
     var before: usize = 0;
     _ = mlx.mlx_get_active_memory(&before);

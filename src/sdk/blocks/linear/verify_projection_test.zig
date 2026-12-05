@@ -410,3 +410,87 @@ test "MTP coarse pairs preserve row-kernel logits (MTP_LMHEAD_TEST_FILE)" {
         }
     }
 }
+
+test "MTP coarse pairs parity vs mlx_quantized_matmul on K=2560,N=248320 and K=1024,N=1024" {
+    if (mlx.noGpuBackend() or !verify_projection.verifySharedCapable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const outer = verify_projection.verify_group_rows;
+    verify_projection.verify_group_rows = 2;
+    defer verify_projection.verify_group_rows = outer;
+
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 0xC0A45E));
+
+    const lo = mlx.mlx_array_new_float(0.001);
+    defer _ = mlx.mlx_array_free(lo);
+    const hi = mlx.mlx_array_new_float(0.02);
+    defer _ = mlx.mlx_array_free(hi);
+    const xlo = mlx.mlx_array_new_float(-2.0);
+    defer _ = mlx.mlx_array_free(xlo);
+    const xhi = mlx.mlx_array_new_float(2.0);
+    defer _ = mlx.mlx_array_free(xhi);
+    const m4 = mlx.mlx_array_new_float(-4.0);
+    defer _ = mlx.mlx_array_free(m4);
+
+    const shapes = [_]struct { k: c_int, n: c_int }{
+        .{ .k = 1024, .n = 1024 },
+        .{ .k = 2560, .n = 248320 },
+    };
+    for (shapes) |sh| {
+        const w_cols = @divExact(sh.k * 3, 32);
+        const groups = @divExact(sh.k, 64);
+        var w = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w);
+        try mlx.check(mlx.mlx_random_bits(&w, &[_]c_int{ sh.n, w_cols }, 2, 4, key, s));
+
+        var su = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(su);
+        try mlx.check(mlx.mlx_random_uniform(&su, lo, hi, &[_]c_int{ sh.n, groups }, 2, .float32, key, s));
+        var sc = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sc);
+        try mlx.check(mlx.mlx_astype(&sc, su, .bfloat16, s));
+
+        var bi_f = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(bi_f);
+        try mlx.check(mlx.mlx_multiply(&bi_f, su, m4, s));
+        var bi = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(bi);
+        try mlx.check(mlx.mlx_astype(&bi, bi_f, .bfloat16, s));
+
+        for ([_]c_int{ 2, 3, 4 }) |batch| {
+            var xu = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(xu);
+            try mlx.check(mlx.mlx_random_uniform(&xu, xlo, xhi, &[_]c_int{ batch, 1, sh.k }, 3, .float32, key, s));
+            var x = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x);
+            try mlx.check(mlx.mlx_astype(&x, xu, .bfloat16, s));
+
+            const actual = (try mtpCoarsePairs(s, x, w, sc, bi, 3, 64)) orelse return error.CoarsePairsDeclined;
+            defer _ = mlx.mlx_array_free(actual);
+            const msv_ref = (try msvQmvRows(s, x, w, sc, bi, 3, 64)) orelse return error.HeadRowsDeclined;
+            defer _ = mlx.mlx_array_free(msv_ref);
+            try testing.expect(try qsaArraysAllEqual(msv_ref, actual, s));
+
+            var reference = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(reference);
+            try mlx.check(mlx.mlx_quantized_matmul(&reference, x, w, sc, bi, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(3), "affine", s));
+            var diff = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(diff);
+            try mlx.check(mlx.mlx_subtract(&diff, actual, reference, s));
+            var abs_diff = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(abs_diff);
+            try mlx.check(mlx.mlx_abs(&abs_diff, diff, s));
+            var max_err = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(max_err);
+            try mlx.check(mlx.mlx_max(&max_err, abs_diff, false, s));
+            var max_f32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(max_f32);
+            try mlx.check(mlx.mlx_astype(&max_f32, max_err, .float32, s));
+            try mlx.check(mlx.mlx_array_eval(max_f32));
+            var err_val: f32 = 0;
+            try mlx.check(mlx.mlx_array_item_float32(&err_val, max_f32));
+            try testing.expect(err_val < 0.05);
+        }
+    }
+}

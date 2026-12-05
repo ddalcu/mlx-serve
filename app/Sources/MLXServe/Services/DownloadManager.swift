@@ -396,20 +396,10 @@ class DownloadManager: ObservableObject {
         return fm.fileExists(atPath: (dir as NSString).appendingPathComponent(marker))
     }
 
-    /// Laya typed-decision checkpoints ship no root config.json; these two
-    /// files identify one. Twin of the laya plugin's `claims`.
-    nonisolated static let layaMarkers = ["rl_agent_config.json", "encoder/config.json"]
-
-    /// The model_type a marker file decides, or nil. Laya has no root config.json;
-    /// a Kev pack's names its Qwen trunk, so `kev_config.json` wins. Twin of
-    /// the kev plugin's `claims`.
+    /// The model_type a marker file decides, or nil (a pack whose config.json names a trunk it is not served as).
     nonisolated static func markerModelType(inDir dir: String) -> String? {
         let fm = FileManager.default
         if fm.fileExists(atPath: (dir as NSString).appendingPathComponent("joint_head_config.json")) { return "clef" }
-        if layaMarkers.allSatisfy({ fm.fileExists(atPath: (dir as NSString).appendingPathComponent($0)) }) {
-            return "laya"
-        }
-        if fm.fileExists(atPath: (dir as NSString).appendingPathComponent("kev_config.json")) { return "kev" }
         if isD1Config(atPath: (dir as NSString).appendingPathComponent("config.json")) { return "d1" }
         if isStableAudio3Config(atPath: (dir as NSString).appendingPathComponent("model_config.json")) { return "stable_audio3" }
         if isIdolConfig(atPath: (dir as NSString).appendingPathComponent("config.json")) { return "idol" }
@@ -419,13 +409,14 @@ class DownloadManager: ObservableObject {
         return nil
     }
 
-    /// A D1 decision checkpoint (LiquidAI/d1-3B): its LFM2-VL config's `auto_map` names the card's own class,
-    /// which is what tells it from a chat LFM2.5-VL. Twin of the d1 plugin's `claims`.
+    /// A d1 decision checkpoint (D1-3B, d1-2B, d1-Omni-2B): its config's `auto_map` names one of the cards' own
+    /// classes, which is what tells it from the chat LFM2.5-VL / LFM3 it is built on. Twin of the d1 plugin's `claims`.
     nonisolated static func isD1Config(atPath path: String) -> Bool {
         guard let data = FileManager.default.contents(atPath: path),
               let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let map = cfg["auto_map"] as? [String: Any] else { return false }
-        return map["AutoModel"] as? String == "modeling_d1.D1Model"
+        return ["modeling_d1.D1Model", "modeling_d1_lfm3_vl.D1Model", "modeling_d1_lfm3_omni.D1Model"]
+            .contains(map["AutoModel"] as? String ?? "")
     }
 
     /// speridlabs' Idol release: its config.json has no `model_type`, its denoiser's class name tells it. Twin of the
@@ -1448,7 +1439,7 @@ class DownloadManager: ObservableObject {
         for marker in comp.readyMarkers {
             guard fm.fileExists(atPath: (dir as NSString).appendingPathComponent(marker)) else { return false }
         }
-        // A pack that names its weight index as a marker (Kev) is ready only
+        // A pack that names its weight index as a marker is ready only
         // with every shard the index declares; its head alone is a .safetensors.
         if comp.readyMarkers.contains("model.safetensors.index.json"), missingIndexedShards(inDir: dir) != false {
             return false

@@ -447,6 +447,7 @@ fn mediaTestFilters(b: *std.Build, pure_media: []const []const u8) []const []con
         "plugins.registry_test_media.",
         "sdk.media.",
         "sdk.mesh.",
+        "sdk.decision.",
         "sdk.vision.dinov3.",
         "sdk.bases.dit.",
         "sdk.blocks.dit.linear.",

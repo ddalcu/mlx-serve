@@ -62,6 +62,8 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
 - **Non-NAX wide-tile sorted MoE prefill (`moeWide`, `tile_scan.metal` + `moe_wide.metal`)**: serves non-NAX Apple9+
   from `moe_wide_min_rows` (1536, covering 2048/4096 chunks) with fused soft-capped SwiGLU and direct `rmap` reads;
   below 1536 per-expert tiles underfill and stock sorted `gather_qmm` is faster.
+- **NAX prefill MoE (`moeNaxPrefill`, `sort_inv.metal` + `moe_nax_up.metal`)**: serves NAX past `packed_rows` with one
+  sort+invert, direct `rmap` + fused soft-capped SwiGLU `gate_up`, and shared `Tiles` into `down`.
 - **2 to 16 rows read the keys on the NAX tensor unit in one pass** (`relsplit_nax.metal`, `splitReadNax`; up to 4
   dense lanes a launch, or 2 affine-quantized 4/8-bit g32/64/128 lanes in place via `BITS > 0`, 30 buffers <= 31).
   Without NAX an open verify reads the same quantized triples in place through `relsplit_lanes.metal` (`BITS > 0`, 2
@@ -142,8 +144,8 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
   the layers to affine 8-bit g64; `fold` is group-64 uint8+f16 (`markov_fold_q8.metal`, `~55 MB < 96 MB` SLC) and
   `markov_pick_rnn.metal` fuses pick + next-step RNN (`LAW=0` greedy, `LAW=1` Gumbel-max + parallel law probs). `draft.markov`'s op chain is the proof reference.
 - **Batched decode**: slots are rows with their own cache and conv state (`attendSlots`, `state.get`/`put`); their
-  reads run as one `relslots` launch per 8 slots (each slot's K, V and K's strides a buffer: a kernel takes 31) into
-  `relcomb`. A CPU stream or several rows a slot run a slot at a time.
+  reads run as `relslots` (8 dense slots) or on NAX as `relslots_nax` (8 dense or 2 affine-quantized 4/8-bit
+  g32/64/128 slots in place, runtime `slotKps` capped to `relcomb`'s 128 splits, `DIRECT=1` when 1 split) into `relcomb`. CPU or multi-row runs serial.
 - **LoopCD** (arXiv:2610.02185) is the model setting `loopcd`, read at parse: `off|hidden|logits|adaptive`, or
   `{mode, omega, ref_pass}`, at the checkpoint's passes. `hidden` extrapolates before the coda (no extra caches);
   `logits`/`adaptive` add `coda()` reference entries (`visits()..cacheEntries()`), billed as any visit (`bill_test.zig`).
@@ -196,7 +198,7 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
   splice, a verified block's commit, batched slots against each slot alone (CPU) or reordered and re-neighboured
   (GPU), and each kernel against its chain.
 - `contract.zig`: `gated`, `state`, `relmask`, `act`, `sum`, `topk`, `gate` (its one-row arm), `relsplit`, `relattn_nax`,
-  `relsplit_nax`, `relsplit_lanes`, `relcomb`, `relslots`, `markov_rnn`, `markov_fold`, `markov_pick`, `markov_fold_batch`,
+  `relsplit_nax`, `relsplit_lanes`, `relcomb`, `relslots`, `sort_inv`, `moe_nax_up`, `markov_rnn`, `markov_fold`, `markov_pick`, `markov_fold_batch`,
   `markov_pick_batch`, `markov_pick_sample`, `oproj`, `router`, `norm`, `dflash_attn`.
 - Contract entries owed (GPU proofs in `proof_test.zig` cover each): `pre`, `prep`, `mid`, `ups`, `downs`, `relattn`,
   `gate`'s prompt arm, `group`, `ups_grp`, `downs_grp`, `few_tail`, `topk_group`, `tile_scan`, `moe_wide`,

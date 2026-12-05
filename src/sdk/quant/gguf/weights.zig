@@ -110,7 +110,8 @@ fn loadMapped(allocator: std.mem.Allocator, t: gguf.Tensor, mapped: arch_mod.Map
         // raw k-quant kernels were not worth it, and the affine form is BIGGER (20 bytes per 32
         // weights against q4_k's 144 per 256, 11% more to stream on a bandwidth-bound decode).
         const mlx_layout = arch.loadsMlx(mapped.name, t.ty) and (arch.hcAffine8(mapped.name, t.ty) or !cuda.rawPreferred(t.ty));
-        if (mlx_layouts and mlx_layout and try (if (t.ty == .mxfp4) loadMxfp4(allocator, t, mapped, out) else loadAffine(allocator, t, mapped, hp, out, if (arch.hcAffine8(mapped.name, t.ty)) 8 else null))) return;
+        const widen: ?u32 = if (arch.hcAffine8(mapped.name, t.ty)) 8 else null;
+        if (mlx_layouts and mlx_layout and try (if (t.ty == .mxfp4) loadMxfp4(allocator, t, mapped, out) else loadAffine(allocator, t, mapped, hp, out, widen))) return;
         try loadQuantized(allocator, t, mapped, hp, out, s);
     } else {
         try put(allocator, out, mapped.name, try loadFloat(allocator, t, mapped.transform, hp, s));
@@ -319,7 +320,7 @@ pub fn dsparkResidentBytes(f: *const gguf.File, hp: arch_mod.deepseek41.Hparams)
     var it = f.tensors.iterator();
     while (it.next()) |e| {
         const mapped = arch_mod.deepseek41.mapDsparkTensor(&name_buf, e.key_ptr.*, ds) orelse return error.UnsupportedTensor;
-        if (mapped.name.len != 0) total += loadedBytes(e.value_ptr.*, arch.loadsMlx(mapped.name, e.value_ptr.ty));
+        if (mapped.name.len != 0) total += loadedBytes(e.value_ptr.*, arch.loadsMlx(mapped.name, e.value_ptr.ty), if (arch.hcAffine8(mapped.name, e.value_ptr.ty)) 8 else null);
     }
     return total;
 }
@@ -375,7 +376,7 @@ pub fn visionResidentBytes(f: *const gguf.File, hp: arch_mod.deepseek41.Hparams)
     var buf: [96]u8 = undefined;
     for (f.tensors.keys(), f.tensors.values()) |name, t| {
         if (arch_mod.deepseek41.mapVisionTensor(&buf, name) == null) return error.UnsupportedTensor;
-        total += loadedBytes(t, false);
+        total += loadedBytes(t, false, null);
     }
     return total;
 }
@@ -615,7 +616,7 @@ pub fn residentBytes(f: *const gguf.File) !u64 {
     var it = f.tensors.iterator();
     while (it.next()) |e| {
         const mapped = arch.mapTensor(&name_buf, e.key_ptr.*) orelse return error.UnsupportedTensor;
-        if (mapped.name.len != 0) total += loadedBytes(e.value_ptr.*, arch.loadsMlx(mapped.name, e.value_ptr.ty));
+        if (mapped.name.len != 0) total += loadedBytes(e.value_ptr.*, arch.loadsMlx(mapped.name, e.value_ptr.ty), if (arch.hcAffine8(mapped.name, e.value_ptr.ty)) 8 else null);
     }
     return total;
 }
@@ -630,21 +631,21 @@ pub fn mtpResidentBytes(f: *const gguf.File) !u64 {
         const mapped = arch_mod.qwen4exp.mapMtpTensor(&name_buf, e.key_ptr.*, base) orelse return error.UnsupportedTensor;
         if (mapped.name.len == 0) continue;
         const t = e.value_ptr.*;
-        total += if (headBits(mapped.name, t)) |bits| t.elems() * bits / 8 + t.elems() / 64 * 4 else loadedBytes(t, affine.bitsOf(t.ty) != null);
+        total += if (headBits(mapped.name, t)) |bits| t.elems() * bits / 8 + t.elems() / 64 * 4 else loadedBytes(t, affine.bitsOf(t.ty) != null, null);
     }
     return total;
 }
 
 /// A tensor's bytes as loaded: an affine copy is the codes plus a bf16 scale and bias per group.
-fn loadedBytes(t: gguf.Tensor, transcoded: bool) u64 {
-    const bits = if (transcoded) affine.layoutBits(t.ty) else null;
+fn loadedBytes(t: gguf.Tensor, transcoded: bool, widen: ?u32) u64 {
+    const bits = if (transcoded) (widen orelse affine.layoutBits(t.ty)) else null;
     return if (bits) |b| t.elems() * b / 8 + t.elems() / affine.groupOf(t.ty) * 4 else t.data.len;
 }
 
 /// A tensor of an affine-coded type (affine.zig) in MLX's layout: `<base>.weight` u32 codes, `.scales` and `.biases`
 /// bf16, one per `affine.groupOf` weights. False when its type or transform keeps the ggml blocks.
 fn loadAffine(allocator: std.mem.Allocator, t: gguf.Tensor, mapped: arch_mod.Mapped, hp: qwen35.Hparams, out: *WeightMap, widen: ?u32) !bool {
-    const bits = widen orelse affine.layoutBits(t.ty) orelse return false;
+    const bits = widen orelse (affine.layoutBits(t.ty) orelse return false);
     if (!std.mem.endsWith(u8, mapped.name, ".weight") or t.n_dims < 2 or t.n_dims > 3) return false;
     const in: usize = @intCast(t.dims[0]);
     const rows: usize = @intCast(t.elems() / t.dims[0]);

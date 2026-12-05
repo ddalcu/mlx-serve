@@ -72,15 +72,16 @@ Thousands more run too: any MLX model with a supported architecture, and any GGU
 
 ## Speed
 
-Decode speed in v26.11.4 on an M5 Ultra with 256 GB, on a code prompt, with speculative decoding on:
+Decode speed in v26.12.2 on an M5 Ultra with 256 GB, on a code prompt, with speculative decoding on:
 
 | Model | Tokens per second |
 |---|---:|
-| Qwen3.6 35B-A3B, 4-bit | 436 |
-| Qwen3.8 27B, 4-bit | 250 |
-| Gemma 4 E4B, 4-bit | 197 |
-| Gemma 4 26B-A4B, 4-bit | 186 |
-| Qwen3.8-Flash-Next, 4.7 bits | 164 |
+| Qwen3.6 35B-A3B, 4-bit | 457 |
+| Qwen3.8 27B, 4-bit | 252 |
+| Qwen4 35B-A3B, 8-bit | 236 |
+| Gemma 4 E4B, 4-bit | 199 |
+| Gemma 4 26B-A4B, 4-bit | 188 |
+| Qwen3.8-Flash-Next, 4.7 bits | 155 |
 
 On an M4 Max, the same models decode 10% to 47% faster than they did in v26.8. Every release is measured the same way in [benchmarks.md](benchmarks.md); speculative decoding and tuning are in [docs/performance.md](docs/performance.md).
 

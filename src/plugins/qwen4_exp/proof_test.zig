@@ -664,3 +664,108 @@ test "qwen4_exp plugin: a GDN projection op that fails returns MlxError and free
         try testing.expectError(error.MlxError, r);
     }
 }
+
+test "qwen4_exp plugin: DFlash next_layer_mix capture fills every slot including the last layer" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const files = try fixture.files(arena.allocator(), 73, .bf16);
+    var t = try Twin.open(files);
+    defer t.close();
+
+    const toks = [_]u32{ 3, 17, 42, 9 };
+    const n_layers = t.xfm.config.num_hidden_layers;
+    const hidden: c_int = @intCast(t.xfm.config.hidden_size);
+    const hc: c_int = @intCast(t.xfm.config.hc_count);
+    const cap_ids = [_]u32{ 0, n_layers - 2, n_layers - 1 };
+
+    // Bound DFlash (`row_exact = true`): every requested slot (including the last layer) is filled
+    // with single-stream `[1, S, hidden]` (`pre.mixed` of layer `cid + 1`, or `qwen4_mixer` for last).
+    var cap_bound: [cap_ids.len]abi.Array = @splat(.{});
+    var out_bound: abi.ForwardOut = .{ .captured = &cap_bound };
+    var c_bound = try Caches.init(n_layers);
+    defer c_bound.deinit(&t.xfm);
+    const h_bound = [_]abi.Handle{c_bound.handle()};
+    const vb = q4.table.forward(t.m, &.{
+        .mode = .prefill,
+        .row_exact = true,
+        .logits = .none,
+        .rows = toks.len,
+        .tokens = .of(&toks),
+        .positions = .of(&.{0}),
+        .caches = .of(&h_bound),
+        .cache_ops = &engine_cache_ops.ops,
+        .capture_layers = .of(&cap_ids),
+    }, &out_bound);
+    try testing.expect(vb.isOk());
+    defer if (out_bound.hidden.ctx != null) {
+        _ = mlx.mlx_array_free(.{ .ctx = out_bound.hidden.ctx });
+    };
+    defer for (cap_bound) |h| if (h.ctx != null) {
+        _ = mlx.mlx_array_free(.{ .ctx = h.ctx });
+    };
+    for (cap_bound) |h| {
+        try testing.expect(h.ctx != null);
+        const arr: Array = .{ .ctx = h.ctx };
+        try testing.expectEqualSlices(c_int, &.{ 1, toks.len, hidden }, mlx.getShape(arr));
+    }
+    // Last layer's next_layer_mix capture equals the final `qwen4_mixer` output bit for bit.
+    try testing.expect(out_bound.hidden.ctx != null);
+    try testing.expectEqual(@as(f32, 0.0), try relErr(.{ .ctx = cap_bound[cap_ids.len - 1].ctx }, .{ .ctx = out_bound.hidden.ctx }));
+
+    // Unbound (`row_exact = false`): preserves the 4-stream `[1, S, hc * hidden]` capture.
+    var cap_raw: [1]abi.Array = .{.{}};
+    var out_raw: abi.ForwardOut = .{ .captured = &cap_raw };
+    var c_raw = try Caches.init(n_layers);
+    defer c_raw.deinit(&t.xfm);
+    const h_raw = [_]abi.Handle{c_raw.handle()};
+    const vr = q4.table.forward(t.m, &.{
+        .mode = .prefill,
+        .row_exact = false,
+        .logits = .last_row,
+        .rows = toks.len,
+        .tokens = .of(&toks),
+        .positions = .of(&.{0}),
+        .caches = .of(&h_raw),
+        .cache_ops = &engine_cache_ops.ops,
+        .capture_layers = .of(&.{2}),
+    }, &out_raw);
+    try testing.expect(vr.isOk());
+    defer if (out_raw.logits.ctx != null) {
+        _ = mlx.mlx_array_free(.{ .ctx = out_raw.logits.ctx });
+    };
+    defer if (cap_raw[0].ctx != null) {
+        _ = mlx.mlx_array_free(.{ .ctx = cap_raw[0].ctx });
+    };
+    try testing.expect(cap_raw[0].ctx != null);
+    try testing.expectEqualSlices(c_int, &.{ 1, toks.len, hc * hidden }, mlx.getShape(.{ .ctx = cap_raw[0].ctx }));
+
+    // Capturing prefill with logits kept (`.all_rows`) vs dropped (`.none`): every captured slot matches bit for bit.
+    var cap_with_logits: [cap_ids.len]abi.Array = @splat(.{});
+    var out_with_logits: abi.ForwardOut = .{ .captured = &cap_with_logits };
+    var c_with = try Caches.init(n_layers);
+    defer c_with.deinit(&t.xfm);
+    const h_with = [_]abi.Handle{c_with.handle()};
+    const vw = q4.table.forward(t.m, &.{
+        .mode = .prefill,
+        .row_exact = true,
+        .logits = .all_rows,
+        .rows = toks.len,
+        .tokens = .of(&toks),
+        .positions = .of(&.{0}),
+        .caches = .of(&h_with),
+        .cache_ops = &engine_cache_ops.ops,
+        .capture_layers = .of(&cap_ids),
+    }, &out_with_logits);
+    try testing.expect(vw.isOk());
+    defer if (out_with_logits.logits.ctx != null) {
+        _ = mlx.mlx_array_free(.{ .ctx = out_with_logits.logits.ctx });
+    };
+    defer for (cap_with_logits) |h| if (h.ctx != null) {
+        _ = mlx.mlx_array_free(.{ .ctx = h.ctx });
+    };
+    for (cap_bound, cap_with_logits) |a_drop, a_keep| {
+        try testing.expect(a_keep.ctx != null);
+        try testing.expectEqual(@as(f32, 0.0), try relErr(.{ .ctx = a_drop.ctx }, .{ .ctx = a_keep.ctx }));
+    }
+}

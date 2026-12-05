@@ -41,7 +41,7 @@ src/engines/mlx/generate/init.zig	ctx.vision_splice_offset = vision_rows_consume
 src/engines/mlx/generate/init.zig	vision_rows_consumed += countSpliceRows(	the chunk loop advances the consumed vision-row count
 # Admission bills (were source-scan tests in admission/admit.zig and admission/prefill_chunk.zig).
 src/engines/mlx/admission/prefill_chunk.zig	dsv4PrefillMemoryNeeded(seq, layers, kv_heads * hdim, hidden, ffn, dsv4_mod.prefillSub(), config.prefillAttnKeys(seq))	the admission guard bills deepseek_v4 through its own estimator at the real sub-chunk
-src/engines/mlx/admission/admit.zig	_ = mlx.mlx_get_active_memory(&active_mem);	the admission bill reads live MLX memory, which already holds a restored hot-cache entry
+src/engines/mlx/admission/admit.zig	const active_mem = system.memoryNow().active;	the admission bill reads MLX memory now, which already holds a restored hot-cache entry
 src/engines/mlx/admission/admit.zig	resident_hot_cache_bytes.load(.monotonic)	the hot cache enters the bill once, as the published evictable bytes
 src/engines/mlx/admission/admit.zig	!largestEntryBytes	a restored hot-cache entry is never billed twice
 src/engines/mlx/admission/admit.zig	!.hot_prefix_cache.?	the bill reads the published hot-cache number, never the inference-thread pointer
@@ -146,6 +146,14 @@ src/kernels/quant/norm_rotate.metal	!(thread const T*)&	a kernel reinterprets a 
 tests/*.sh	!-f "mlx-serve	a test script frees its port with srv_preclean, never a pkill pattern (it takes a server the script did not start)
 app/Sources/MLXServe/MLXServeApp.swift	.windowManagerRole(.principal)	resizable window scenes are principal windows, or an LSUIElement app cannot take them full screen
 src/host/api/*.zig	!get("tools") != null	tool mode and the tools thinking default need a non-empty top-level tools array (declaresTools)
+src/engines/mlx/admission/*.zig	!_memory(&	an admission, ceiling or bill reads MLX memory through system.memoryNow(), the one reading a test plants
+src/host/registry/*.zig	!_memory(&	an admission, ceiling or bill reads MLX memory through system.memoryNow(), the one reading a test plants
+src/host/http/request.zig	!_memory(&	an admission, ceiling or bill reads MLX memory through system.memoryNow(), the one reading a test plants
+src/host/plugin_host_impl.zig	!_memory(&	an admission, ceiling or bill reads MLX memory through system.memoryNow(), the one reading a test plants
+src/sdk/media/job.zig	!_memory(&	an admission, ceiling or bill reads MLX memory through system.memoryNow(), the one reading a test plants
+src/engines/mlx/runtime/preflight.zig	!_memory(&	an admission, ceiling or bill reads MLX memory through system.memoryNow(), the one reading a test plants
+src/engines/mlx/cache/peer_transfer.zig	!_memory(&	an admission, ceiling or bill reads MLX memory through system.memoryNow(), the one reading a test plants
+src/engines/mlx/prefill.zig	!_memory(&	an admission, ceiling or bill reads MLX memory through system.memoryNow(), the one reading a test plants
 src/*.zig	!stdout().writer(	stdout is written with writerStreaming: a positional File.Writer starts at byte 0, so in a redirected file it overwrites what is already there
 src/*.zig	!stderr().writer(	stderr is written with writerStreaming: a positional File.Writer starts at byte 0, so in a redirected file it overwrites what is already there
 src/engines/mlx/spec/*.zig	![0].io)	a spec decision times rounds on the generator's clock (timer.io), which a tape test freezes, never a slot's

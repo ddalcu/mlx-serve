@@ -141,7 +141,7 @@ const apiReference = [
     method: "POST",
     path: "/v1/decisions",
     description: N(
-      "Laya, Kev and Clef typed decisions \u00b7 choice / score / noul questions over a JSON state",
+      "d1 and Clef typed decisions \u00b7 choice / score / noul questions over a JSON state",
     ),
   },
   {

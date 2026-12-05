@@ -6,7 +6,7 @@ const io_util = @import("../../sdk/util/io_util.zig");
 const nowMsMonotonic = io_util.nowMsMonotonic;
 const testing = std.testing;
 const http_server = @import("server.zig");
-const mlx = @import("../../mlx/ffi.zig");
+const system = @import("../../sdk/util/system.zig");
 const memory_ceiling = @import("../registry/memory_ceiling.zig");
 
 const Conn = @import("conn.zig").Conn;
@@ -282,8 +282,7 @@ pub fn cacheImportPeakFits(io: std.Io, peak: u64, already_reserved: u64, request
     if (import_headroom_override) |headroom| return peak <= headroom;
     const scheduler = http_server.launch().global_scheduler orelse return true;
     const reg = scheduler.registry;
-    var active_mem: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active_mem);
+    const active_mem = system.memoryNow().active;
     const ceiling: u64 = blk: {
         const entry = if (requested_model) |req_id|
             (reg.resolveEntry(req_id) catch null)

@@ -142,10 +142,14 @@ enum SystemMetrics {
             }
         }
         guard result == KERN_SUCCESS else { return 0 }
+        return availableBytes(free: UInt64(stats.free_count), speculative: UInt64(stats.speculative_count),
+                              inactive: UInt64(stats.inactive_count), pageSize: UInt64(vm_kernel_page_size))
+    }
 
-        let free = UInt64(stats.free_count) &- UInt64(stats.speculative_count)
-        let inactive = UInt64(stats.inactive_count)
-        return (free &+ inactive) &* UInt64(vm_kernel_page_size)
+    /// `vm_stat`'s `Pages free` is `free_count - speculative_count`: the kernel's `free_count` includes the pages
+    /// it holds speculatively, often gigabytes.
+    static func availableBytes(free: UInt64, speculative: UInt64, inactive: UInt64, pageSize: UInt64) -> UInt64 {
+        ((free &- speculative) &+ inactive) &* pageSize
     }
 
     /// The GPU working-set cap: `iogpu.wired_limit_mb` when set (readable

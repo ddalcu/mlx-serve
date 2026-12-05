@@ -78,8 +78,8 @@ if constexpr (OPEN) {
     const uint col = re % OFF;
     const uint C = KP_shape[2];
     float val;
-    if (col < C) val = float(KP[r * C + col]);
-    else if (col < 2 * C) val = float(VP[r * C + col - C]);
+    if (col < C) val = float(KP[size_t(r) * KP_strides[1] + col]);
+    else if (col < 2 * C) val = float(VP[size_t(r) * VP_strides[1] + col - C]);
     else val = float(OP[r * D + col - 2 * C]);
     WIN[((r / RPS) * (KT - 1 + RPS) + KT - 1 + r % RPS) * SW + col] = val;
 } else if constexpr (STATE) {
@@ -95,8 +95,8 @@ if constexpr (OPEN) {
     } else {
         const uint r = slot * RPS + at - (KT - 1);
         const uint C = KP_shape[2];
-        if (col < C) val = float(KP[r * C + col]);
-        else if (col < 2 * C) val = float(VP[r * C + col - C]);
+        if (col < C) val = float(KP[size_t(r) * KP_strides[1] + col]);
+        else if (col < 2 * C) val = float(VP[size_t(r) * VP_strides[1] + col - C]);
         else val = float(OP[r * D + col - 2 * C]);
     }
     WIN[(slot * (KT - 1) + j) * SW + col] = val;

@@ -5,6 +5,7 @@
 #
 #   ./tests/test_disconnect_cancel.sh [model_dir] [port]   # starts its own server; default Gemma 4 E4B 8-bit
 
+T=$(mktemp -d)  # per run: another user's leftovers in /tmp are not ours to overwrite
 set -u
 source "$(dirname "$0")/lib/server.sh"
 
@@ -14,7 +15,7 @@ MODEL="${1:-$(MODEL_HEADROOM_GB=6 find_fitting_model mlx-community/gemma-4-e4b-i
 PORT="${2:-11264}"
 BASE="http://127.0.0.1:$PORT"
 BINARY="${BINARY:-./zig-out/bin/mlx-serve}"
-LOG=/tmp/test_disconnect_cancel.log
+LOG=$T/test_disconnect_cancel.log
 PASS=0
 FAIL=0
 
@@ -73,27 +74,27 @@ print(json.dumps({
 }))
 EOF
 }
-big_body 7 > /tmp/disconnect_cancel_big.json
-big_body 1234 > /tmp/disconnect_cancel_big2.json
+big_body 7 > $T/disconnect_cancel_big.json
+big_body 1234 > $T/disconnect_cancel_big2.json
 
 echo "1. keepalive pings flow during a long prefill (/v1/messages stream)"
 T0=$(date +%s)
 curl -sN -m 120 "$BASE/v1/messages" -H 'Content-Type: application/json' \
-    -d @/tmp/disconnect_cancel_big.json > /tmp/disconnect_keepalive.sse
+    -d @$T/disconnect_cancel_big.json > $T/disconnect_keepalive.sse
 DUR=$(( $(date +%s) - T0 ))
 # Under two 5 s keepalive periods the stream carries only the initial ping, and check 2's client (gone at 3 s)
 # leaves after the ghost already prefilled, so nothing here can be observed: SKIP, never a vacuous PASS or FAIL.
 FAST=$(( DUR < 10 ? 1 : 0 ))
-PINGS=$(grep -c '"type":"ping"' /tmp/disconnect_keepalive.sse)
+PINGS=$(grep -c '"type":"ping"' $T/disconnect_keepalive.sse)
 echo "    -> $PINGS ping event(s) over ${DUR}s"
 check_timed "≥2 ping events (initial + ≥1 during prefill)" "$([ "$PINGS" -ge 2 ] && echo 1 || echo 0)"
-grep -q '"type":"message_stop"' /tmp/disconnect_keepalive.sse
+grep -q '"type":"message_stop"' $T/disconnect_keepalive.sse
 check "request still completes normally" "$([ $? -eq 0 ] && echo 1 || echo 0)"
 
 echo "2. disconnect mid-prefill cancels the ghost; next request not blocked"
 # Client gives up after 3s — mirrors Claude Code's timeout+retry behavior.
 curl -sN -m 3 "$BASE/v1/messages" -H 'Content-Type: application/json' \
-    -d @/tmp/disconnect_cancel_big2.json > /dev/null 2>&1
+    -d @$T/disconnect_cancel_big2.json > /dev/null 2>&1
 START=$(date +%s)
 SMALL=$(curl -s -m 60 "$BASE/v1/messages" -H 'Content-Type: application/json' \
     -d '{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"Say OK."}]}')

@@ -48,21 +48,16 @@ pub fn specInitWiring(
     has_dflash: bool,
     enable_pld: bool,
 ) SpecInitWiring {
-    if (owns_module_state) return .{
-        // A module-owned arch that CAN rewind its state across a verify runs
-        // its own MTP head like any other target. PLD and the drafters
-        // stay off regardless: the drafters need a bound sidecar (DflashModel
-        // .bind refuses these archs anyway), and PLD's win case is
-        // echo-shaped traffic the n-gram gate rarely opens on a
-        // head this cheap — neither has been measured on this family, and an
-        // unmeasured spec mode is worse than none. Image requests ride the
-        // head too: `qwen4MtpForward` takes the slot's M-RoPE table.
-        .use_mtp = module_spec_rollback and enable_mtp and has_mtp,
-        .use_drafter = false,
-        .use_dflash = false,
-        .use_pld = false,
-        .native_intent = has_native_draft and enable_mtp,
-    };
+    if (owns_module_state) {
+        const use_dflash_mod = module_spec_rollback and enable_drafter and has_dflash;
+        return .{
+            .use_mtp = !use_dflash_mod and module_spec_rollback and enable_mtp and has_mtp,
+            .use_drafter = false,
+            .use_dflash = use_dflash_mod,
+            .use_pld = false,
+            .native_intent = has_native_draft and enable_mtp,
+        };
+    }
     // A plugin's own block drafter over the shell's caches verifies and commits by itself: no shell mode beside it.
     if (has_native_draft) return .{ .use_mtp = false, .use_drafter = false, .use_dflash = false, .use_pld = false, .native_intent = enable_mtp };
     // enable_drafter is the request-level "assistant sidecar" switch for BOTH
@@ -323,15 +318,20 @@ test "specInitWiring: a module-owned arch only gets the spec modes it can roll b
         try testing.expect(!w.use_mtp and !w.use_drafter and !w.use_dflash and !w.use_pld and !w.native_intent);
     }
 
-    // Module-owned WITH rollback: its own MTP head arms; the shell
-    // spec modes stay off because none has been measured on this family.
+    // Module-owned WITH rollback: its own MTP head arms when no DFlash
+    // sidecar is bound; a bound DFlash sidecar takes priority over MTP
+    // (same dflash > MTP order as non-module targets).
+    {
+        const w = specInitWiring(true, true, false, true, true, true, true, false, true);
+        try testing.expect(w.use_mtp and !w.use_drafter and !w.use_dflash and !w.use_pld and !w.native_intent);
+    }
     {
         const w = specInitWiring(true, true, false, true, true, true, true, true, true);
-        try testing.expect(w.use_mtp and !w.use_drafter and !w.use_dflash and !w.use_pld and !w.native_intent);
+        try testing.expect(!w.use_mtp and !w.use_drafter and w.use_dflash and !w.use_pld and !w.native_intent);
     }
     // Rollback capability alone never arms a head that is not loaded.
     {
-        const w = specInitWiring(true, true, false, true, false, true, true, true, true);
+        const w = specInitWiring(true, true, false, true, false, true, true, false, true);
         try testing.expect(!w.use_mtp and !w.use_drafter and !w.use_dflash and !w.use_pld);
     }
     // ...nor one the request opted out of.
@@ -342,7 +342,7 @@ test "specInitWiring: a module-owned arch only gets the spec modes it can roll b
     // An image request keeps the head (the qwen4 head takes the slot's
     // M-RoPE table); the drafters stay off.
     {
-        const w = specInitWiring(true, true, false, true, true, true, true, true, true);
+        const w = specInitWiring(true, true, false, true, true, true, false, false, true);
         try testing.expect(w.use_mtp and !w.use_drafter and !w.use_dflash and !w.use_pld);
     }
 

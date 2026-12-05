@@ -69,8 +69,8 @@ for name in candidates(root):
     dc = data.get("dflash_config") if isinstance(data.get("dflash_config"), dict) else {}
     if all(k in data or k in dc for k in ("block_size", "mask_token_id", "target_layer_ids")):
         continue
-    # Decision packs answer /v1/decisions only: a D1 root names its own class, a Kev pack ships kev_config.json.
-    if (data.get("auto_map") or {}).get("AutoModel") == "modeling_d1.D1Model" or os.path.isfile(os.path.join(root, name, "kev_config.json")):
+    # Decision packs answer /v1/decisions only: a d1 root names its own class.
+    if str((data.get("auto_map") or {}).get("AutoModel", "")).startswith("modeling_d1"):
         continue
     # If quantized, only affine is supported. Skips nvfp4 / other non-MLX
     # quants — they share the gemma/qwen model_type but use a weight layout

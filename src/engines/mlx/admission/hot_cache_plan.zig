@@ -1,7 +1,7 @@
 //! prefix-cache and SSM checkpoint settings; hot-cache plan, SSD-first budgets, prefixCacheMemForLoad
 
 const std = @import("std");
-const mlx = @import("../../../mlx/ffi.zig");
+const system = @import("../../../sdk/util/system.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
 const log = @import("../../../sdk/util/log.zig");
 const shared = @import("../../../sdk/util/shared.zig");
@@ -325,8 +325,7 @@ fn ramFirstContextForLoad(config: *const model_mod.ModelConfig, kv_bits: u64, ac
 pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, revise: scheduler_mod.BudgetRevise, idle_out: *u64) u64 {
     // RAM-first default: no idle allowance. Written first so every early return carries it.
     idle_out.* = 0;
-    var active_mem: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active_mem);
+    var active_mem: usize = @intCast(system.memoryNow().active);
     active_mem -|= @as(usize, @intCast(@min(revise.exclude_bytes, std.math.maxInt(usize))));
     const kv_bits: u64 = defaultKvBits(config);
     // Arch gate: the budget resolver changed three inputs at once (static ceiling, the
@@ -443,12 +442,13 @@ test "prefix cache default capacity covers interleaved agent flows" {
 
 test "ungatedHotCacheAsk: a sliding-ring or hybrid arch asks for one whole session, every other arch keeps its ask" {
     const t = std.testing;
-    const mimo: model_mod.ModelConfig = .{ .model_type = "mimo_v2", .num_hidden_layers = 4, .head_dim = 192, .v_head_dim = 128, .num_key_value_heads = 8, .num_global_key_value_heads = 4, .sliding_window = 128, .sliding_window_pattern = 4 };
-    const session = oneSessionEntryBytes(&mimo, 16, 1_000_000, 8192);
-    try t.expect(session > PREFIX_CACHE_MEM_DEFAULT);
-    try t.expectEqual(session, ungatedHotCacheAsk(&mimo, PREFIX_CACHE_MEM_DEFAULT, false, 16, 1_000_000, 8192));
-    // An operator's number stands.
-    try t.expectEqual(@as(u64, 1 << 30), ungatedHotCacheAsk(&mimo, 1 << 30, true, 16, 100_000, 8192));
+    // A sliding-ring entry restores only above its ring, so it asks for one whole session too.
+    var ring = try @import("../plugin/both.zig").servedUnderOverrides(@embedFile("../plugin/fixtures/mlx_lm/mlx-community_gpt-oss-20b-MXFP4-Q8.json"));
+    defer ring.deinit(t.allocator);
+    try t.expect(ring.slidingRing());
+    const ring_session = oneSessionEntryBytes(&ring, 16, 1_000_000, 8192);
+    try t.expect(ring_session > PREFIX_CACHE_MEM_DEFAULT);
+    try t.expectEqual(ring_session, ungatedHotCacheAsk(&ring, PREFIX_CACHE_MEM_DEFAULT, false, 16, 1_000_000, 8192));
     const llama: model_mod.ModelConfig = .{ .model_type = "llama" };
     try t.expectEqual(PREFIX_CACHE_MEM_DEFAULT, ungatedHotCacheAsk(&llama, PREFIX_CACHE_MEM_DEFAULT, false, 16, 100_000, 8192));
     // A hybrid entry restores only at a checkpoint, so a budget under one session keeps a stale prefix.
@@ -456,6 +456,8 @@ test "ungatedHotCacheAsk: a sliding-ring or hybrid arch asks for one whole sessi
     const qwen_session = oneSessionEntryBytes(&qwen, 16, 262_144, 8192);
     try t.expect(qwen_session > PREFIX_CACHE_MEM_DEFAULT);
     try t.expectEqual(qwen_session, ungatedHotCacheAsk(&qwen, PREFIX_CACHE_MEM_DEFAULT, false, 16, 262_144, 8192));
+    // An operator's number stands.
+    try t.expectEqual(@as(u64, 1 << 30), ungatedHotCacheAsk(&qwen, 1 << 30, true, 16, 100_000, 8192));
 }
 
 test "ssdFirstPrefixCacheMem: the active session's KV is billed ONCE and is the floor" {
@@ -638,6 +640,7 @@ test "the hot cache is sized against memory nobody holds, while requests may cou
     defer clearResolvedPrefixCacheMem();
     memory_ceiling.overrides().static_ceiling = 400 * GB;
     memory_ceiling.overrides().device_working_set = 400 * GB;
+    memory_ceiling.overrides().mlx = .{ .active = 0, .pool = 0 };
 
     var idle: u64 = 0;
     memory_ceiling.overrides().machine_free = .{ .idle = 80 * GB, .request = 80 * GB };
@@ -674,7 +677,6 @@ test "an auto context leaves its hot cache the share it was sized beside" {
     defer http_server.serverState().server_config.max_context_size = orig_ctx;
     defer clearResolvedPrefixCacheMem();
     // The context is sized under the static ceiling (no OS reserve here): the box the request ceiling describes.
-    const system = @import("../../../sdk/util/system.zig");
     const orig_reserve = system.osReserveOverride().*;
     defer system.osReserveOverride().* = orig_reserve;
     system.osReserveOverride().* = 0;
@@ -682,6 +684,7 @@ test "an auto context leaves its hot cache the share it was sized beside" {
     memory_ceiling.overrides().device_working_set = 16 * GB;
     memory_ceiling.overrides().wired_limit_mb = 0;
     memory_ceiling.overrides().machine_free = .{ .idle = 5 * GB, .request = 16 * GB };
+    memory_ceiling.overrides().mlx = .{ .active = 0, .pool = 0 };
 
     var idle: u64 = 0;
     http_server.serverState().server_config.max_context_size = 0;
