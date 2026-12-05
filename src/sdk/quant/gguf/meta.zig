@@ -10,7 +10,8 @@ pub const Error = error{ UnsupportedArch, UnsupportedTokenizer, UnsupportedTenso
 
 /// Why we can't serve this file, null when we can. The caller falls back to
 /// another engine on a non-null answer, so this has to be cheap and complete.
-pub fn unsupportedReason(f: *const gguf.File, buf: []u8) ?[]const u8 {
+/// `served`: whether the engine has kernels for a ggml type on THIS backend (null = every type).
+pub fn unsupportedReason(f: *const gguf.File, buf: []u8, served: ?*const fn (@import("quants.zig").GgmlType) bool) ?[]const u8 {
     const arch = Arch.read(f) catch |err| return switch (err) {
         error.UnsupportedArch => std.fmt.bufPrint(buf, "arch {s}", .{f.getString("general.architecture").?}) catch "arch",
         else => "metadata",
@@ -23,11 +24,13 @@ pub fn unsupportedReason(f: *const gguf.File, buf: []u8) ?[]const u8 {
         // A tensor the arch skips is never loaded, whatever its type (DeepSeek-V4.1's I32/I64 hash tables), unless
         // the model reads it in place.
         const t = e.value_ptr;
-        const served = if (mapped.name.len > 0)
+        const type_ok = if (mapped.name.len > 0)
             arch.serves(mapped.name, t.ty) and (t.ty != .nvfp4 or @import("arch.zig").nvfp4Loads(mapped, t.n_dims))
         else
             arch.readsInPlace(e.key_ptr.*, t.ty);
-        if (!served) return std.fmt.bufPrint(buf, "tensor type of {s}", .{e.key_ptr.*}) catch "tensor type";
+        if (!type_ok) return std.fmt.bufPrint(buf, "tensor type of {s}", .{e.key_ptr.*}) catch "tensor type";
+        if (mapped.name.len > 0 and arch.needsRawKernel(t.ty)) if (served) |ok| if (!ok(t.ty))
+            return std.fmt.bufPrint(buf, "{s} weights: no kernel on this backend", .{@tagName(t.ty)}) catch "tensor type on this backend";
     }
     return null;
 }
@@ -423,10 +426,10 @@ test "unsupportedReason serves DeepSeek-V4.1's DS4 layout: IQ2_XXS / Q2_K expert
     };
     for (tensors) |t| try f.tensors.put(a, t[0], .{ .dims = .{ t[1][0], t[1][1], t[1][2], 1 }, .n_dims = if (t[1][2] > 1) 3 else 2, .ty = t[2], .data = &.{} });
     var buf: [200]u8 = undefined;
-    try std.testing.expectEqual(@as(?[]const u8, null), unsupportedReason(&f, &buf));
+    try std.testing.expectEqual(@as(?[]const u8, null), unsupportedReason(&f, &buf, null));
     // A raw Q2_K bank outside the routed experts has no kernel in the forward.
     try f.tensors.put(a, "blk.0.ffn_down_shexp.weight", .{ .dims = .{ 2304, 5120, 1, 1 }, .n_dims = 2, .ty = .q2_k, .data = &.{} });
-    try std.testing.expectEqualStrings("tensor type of blk.0.ffn_down_shexp.weight", unsupportedReason(&f, &buf).?);
+    try std.testing.expectEqualStrings("tensor type of blk.0.ffn_down_shexp.weight", unsupportedReason(&f, &buf, null).?);
 }
 
 test "unsupportedReason: a DeepSeek-V4.1 set's Q6_K head and Engram projection are served; its in-set Engram table only as IQ4_NL" {
@@ -448,7 +451,7 @@ test "unsupportedReason: a DeepSeek-V4.1 set's Q6_K head and Engram projection a
     var buf: [200]u8 = undefined;
     for ([_]Ty{ .iq4_nl, .q5_k, .q6_k }) |table| {
         try f.tensors.put(a, ds41.ple_table, .{ .dims = .{ 256, 768022850, 1, 1 }, .n_dims = 2, .ty = table, .data = &.{} });
-        const why = unsupportedReason(&f, &buf);
+        const why = unsupportedReason(&f, &buf, null);
         if (table == .iq4_nl) try std.testing.expectEqual(@as(?[]const u8, null), why) else try std.testing.expectEqualStrings("tensor type of " ++ ds41.ple_table, why.?);
     }
 }
@@ -459,7 +462,7 @@ test "real model: synthesized JSON parses and matches the GGUF (a real GGUF, env
     var f = try gguf.File.open(a, path);
     defer f.deinit();
     var buf: [200]u8 = undefined;
-    try std.testing.expectEqual(@as(?[]const u8, null), unsupportedReason(&f, &buf));
+    try std.testing.expectEqual(@as(?[]const u8, null), unsupportedReason(&f, &buf, null));
 
     const cfg = try configJson(a, &f);
     defer a.free(cfg);
