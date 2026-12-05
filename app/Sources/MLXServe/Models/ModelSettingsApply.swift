@@ -10,9 +10,8 @@ extension ModelSettingsApply {
         capabilities.contains("loop_adapter") || modelType?.hasPrefix("qwen4") == true
     }
 
-    /// The default location the `loop` setting auto-detects: `<model>/loop/loop_adapter_mlx.json`
-    /// (the server's `loop_sidecar`). The sheet probes the pack folder itself, so the rows work
-    /// with the server stopped too.
+    /// The default location the `loop` setting auto-detects: `<model>/loop/loop_adapter_mlx.json`.
+    /// Fallback for rows from a pre-feature server; the row's `loop_sidecar` is the primary signal.
     static func loopSidecarPresent(modelDir: String) -> Bool {
         FileManager.default.fileExists(atPath: (modelDir as NSString).appendingPathComponent("loop/loop_adapter_mlx.json"))
     }

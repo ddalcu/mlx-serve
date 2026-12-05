@@ -259,4 +259,16 @@ final class APIClientLoadModelTests: XCTestCase {
         let sideLoad = APIClient.loadModelBody(id: path, setDefault: false)
         XCTAssertNil(sideLoad["default"])
     }
+
+    func testParseModelInfoReadsLoopSidecar() {
+        // The server's row discloses whether the pack folder holds the loop
+        // sidecar; the settings sheet gates its Loops controls on it. A
+        // pre-feature server omits the key → nil (the sheet falls back to probing).
+        let withSidecar = APIClient.parseModelInfo(["id": "Qwen4-30B", "loop_sidecar": true])
+        XCTAssertEqual(withSidecar.loopSidecar, true)
+        let without = APIClient.parseModelInfo(["id": "Qwen4-30B", "loop_sidecar": false])
+        XCTAssertEqual(without.loopSidecar, false)
+        let legacy = APIClient.parseModelInfo(["id": "x"])
+        XCTAssertNil(legacy.loopSidecar)
+    }
 }

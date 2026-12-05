@@ -265,6 +265,7 @@ class APIClient {
             speaks: speaks,
             voices: first["voices"] as? [String] ?? [],
             capabilities: caps,
+            loopSidecar: first["loop_sidecar"] as? Bool,
             drafterLoaded: meta["drafter_loaded"] as? Bool ?? false,
             drafterPath: meta["drafter_path"] as? String,
             drafterStone: (meta["drafter_path"] as? String).flatMap { DrafterGems.readConfig($0) }.flatMap { DrafterGems.stone(drafterConfig: $0) },

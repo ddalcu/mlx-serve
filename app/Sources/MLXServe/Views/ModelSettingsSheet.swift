@@ -159,7 +159,7 @@ struct ModelSettingsSheet: View {
     }
 
     private var loopSidecar: Bool {
-        ModelSettingsApply.loopSidecarPresent(modelDir: request.path)
+        live?.loopSidecar ?? ModelSettingsApply.loopSidecarPresent(modelDir: request.path)
     }
 
     private var loopsEnabled: Bool {

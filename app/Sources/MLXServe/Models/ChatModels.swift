@@ -496,6 +496,9 @@ struct ModelInfo {
     /// "image", "video", "audio", "embeddings", …). `slotKind` classifies a
     /// registry entry into a tray slot from these.
     var capabilities: [String] = []
+    /// Whether the server's row found the loop sidecar `<model>/loop/loop_adapter_mlx.json`
+    /// (the `loop` setting's auto-detect). nil on rows from a pre-feature server.
+    var loopSidecar: Bool? = nil
     /// True when the running server was launched with `--drafter <dir>` and
     /// the drafter+target pair validated. Drives the green status pill.
     var drafterLoaded: Bool = false
