@@ -194,7 +194,7 @@ fn aliasOf(v: std.json.Value) ?[]const u8 {
     return a.string;
 }
 
-fn trimSlash(p: []const u8) []const u8 {
+pub fn trimSlash(p: []const u8) []const u8 {
     var s = p;
     while (s.len > 1 and s[s.len - 1] == '/') s = s[0 .. s.len - 1];
     return s;

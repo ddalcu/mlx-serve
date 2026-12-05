@@ -111,6 +111,8 @@ const ReadyCaps = struct {
     has_speech: bool = false,
     /// It speaks its reply to a request with tools (`SpeechFacts.tools`).
     has_speech_tools: bool = false,
+    /// The plugin declares looped-depth serving (`abi.Caps.loop_adapter`).
+    has_loop_adapter: bool = false,
 };
 
 /// Chat capability for a READY entry. Template presence is NOT the gate for
@@ -161,8 +163,26 @@ fn readyCapsJson(allocator: std.mem.Allocator, c: ReadyCaps) !std.ArrayList(u8) 
     if (c.has_video_engine) try append_cap(allocator, &caps, &n_caps, "video");
     if (c.has_mesh_engine) try append_cap(allocator, &caps, &n_caps, "3d");
     if (c.has_decision_engine) try append_cap(allocator, &caps, &n_caps, "decisions");
+    if (c.has_loop_adapter) try append_cap(allocator, &caps, &n_caps, "loop_adapter");
     try caps.append(allocator, ']');
     return caps;
+}
+
+/// The folder spelling for a row's facts: the registry-resolved real path when
+/// there is one (the settings-key spelling), else the registered path.
+fn rowModelDir(entry: *const LoadedModel) []const u8 {
+    return if (entry.real_path.len > 0) entry.real_path else entry.path;
+}
+
+/// A row's `loop_sidecar`: whether the pack folder holds the looped-depth
+/// sidecar `<model>/loop/loop_adapter_mlx.json` the `loop` setting auto-detects.
+/// Any stat error (missing folder, a GGUF's file path) reads false: the
+/// disclosure never fails the row.
+fn loopSidecarExists(io: std.Io, model_dir: []const u8) bool {
+    var buf: [std.fs.max_path_bytes + 32]u8 = undefined;
+    const manifest = std.fmt.bufPrint(&buf, "{s}/loop/loop_adapter_mlx.json", .{model_settings_mod.trimSlash(model_dir)}) catch return false;
+    std.Io.Dir.cwd().access(io, manifest, .{}) catch return false;
+    return true;
 }
 
 pub fn loadedSupportsVideo(entry: *const LoadedModel) bool {
@@ -243,6 +263,7 @@ pub fn renderModelEntry(
             .has_diarization = PluginEngine.serves(entry.media_plugin, media_mod.Modality.diarization),
             .has_speech = config.speech() != null,
             .has_speech_tools = if (config.speech()) |f| f.tools else false,
+            .has_loop_adapter = config.caps().loop_adapter,
         });
         defer caps.deinit(allocator);
         // A model that speaks answers in audio too (`modalities` on chat, `/v1/audio/speech` in its voices).
@@ -305,12 +326,19 @@ pub fn renderModelEntry(
         else
             "";
         defer if (yarn_str.len > 0) allocator.free(yarn_str);
+        const loop_sidecar_str = if (loopSidecarExists(io, rowModelDir(entry))) "true" else "false";
+
+        // Zig caps a format call at 32 arguments; the row composes its trailing
+        // generation slots into one fragment to stay under the ceiling.
+        const gen_tail = try std.fmt.allocPrint(allocator, "{s}{s}", .{ gen_top_k_str, yarn_str });
+        defer allocator.free(gen_tail);
 
         return std.fmt.allocPrint(allocator,
-            \\{{"id":{s},"object":"model","created":{d},"owned_by":"mlx-serve","loaded":true,"state":"ready","bytes_resident":{d},"bytes_on_disk":{s},"context_length":{s},"max_model_len":{s},"batched_decode":{s},"capabilities":{s},"input_modalities":{s}{s}{s},"meta":{{"architecture":"{s}","engine":"{s}","vocab_size":{d},"hidden_size":{d},"num_layers":{d},"quantization":{s},"context_length":{s},{s}"model_max_tokens":{d},"embedding_max_length":{s},"is_moe":{s},"drafter_loaded":{s},"drafter_path":{s},"mtp_loaded":{s},"mtp_available":{s},"spec_exact":{s},"kv_quant":"{s}","gen_temperature":{s},"gen_top_p":{s},"gen_top_k":{s}{s}}}}}
+            \\{{"id":{s},"object":"model","created":{d},"owned_by":"mlx-serve","loaded":true,"loop_sidecar":{s},"state":"ready","bytes_resident":{d},"bytes_on_disk":{s},"context_length":{s},"max_model_len":{s},"batched_decode":{s},"capabilities":{s},"input_modalities":{s}{s}{s},"meta":{{"architecture":"{s}","engine":"{s}","vocab_size":{d},"hidden_size":{d},"num_layers":{d},"quantization":{s},"context_length":{s},{s}"model_max_tokens":{d},"embedding_max_length":{s},"is_moe":{s},"drafter_loaded":{s},"drafter_path":{s},"mtp_loaded":{s},"mtp_available":{s},"spec_exact":{s},"kv_quant":"{s}","gen_temperature":{s},"gen_top_p":{s},"gen_top_k":{s}}}}}
         , .{
             model_id_json,
             nowSecs(io),
+            loop_sidecar_str,
             entry.bytes_resident,
             bytes_on_disk_str,
             // Top-level twins of meta.context_length: openai-models-list
@@ -343,8 +371,7 @@ pub fn renderModelEntry(
             configuredKvQuantFor(config).wireName(),
             gen_temp_str,
             gen_top_p_str,
-            gen_top_k_str,
-            yarn_str,
+            gen_tail,
         });
     }
 
@@ -508,9 +535,10 @@ pub fn renderModelEntry(
 
     const id_json = try jsonEscape(allocator, id_override orelse entry.id);
     defer allocator.free(id_json);
+    const loop_sidecar_str = if (loopSidecarExists(io, rowModelDir(entry))) "true" else "false";
     return std.fmt.allocPrint(allocator,
-        \\{{"id":{s},"object":"model","created":0,"owned_by":"mlx-serve","loaded":false,"state":"{s}","bytes_resident":0,"bytes_on_disk":{s}{s}{s}{s}{s}{s}{s},"meta":{{{s}{s}{s}"bytes_on_disk":{s}}}}}
-    , .{ id_json, state_str, bytes_on_disk_str, err_part, top_ctx_part, caps_part, mods_part, stub_speech, facts, arch_part, engine_part, dims_part, bytes_on_disk_str });
+        \\{{"id":{s},"object":"model","created":0,"owned_by":"mlx-serve","loaded":false,"loop_sidecar":{s},"state":"{s}","bytes_resident":0,"bytes_on_disk":{s}{s}{s}{s}{s}{s}{s},"meta":{{{s}{s}{s}"bytes_on_disk":{s}}}}}
+    , .{ id_json, loop_sidecar_str, state_str, bytes_on_disk_str, err_part, top_ctx_part, caps_part, mods_part, stub_speech, facts, arch_part, engine_part, dims_part, bytes_on_disk_str });
 }
 
 pub fn handleModels(
@@ -1645,4 +1673,47 @@ test "modelEngineName: native dsv4 reports mlx, embedded engines report themselv
     try testing.expectEqualStrings("gguf", modelEngineName(null, false, "/m/x.gguf", ""));
     try testing.expectEqualStrings("gguf", modelEngineName(null, false, "/m/dir", "gguf"));
     try testing.expectEqualStrings("mlx", modelEngineName(null, false, "/m/gemma-4-12b", "gemma4"));
+}
+
+test "models: the loop_adapter capability rides a ready row only when the plugin declares it" {
+    const a = std.testing.allocator;
+    var caps = try readyCapsJson(a, .{ .has_chat = true, .has_loop_adapter = true });
+    defer caps.deinit(a);
+    try std.testing.expectEqualStrings(
+        "[\"chat\",\"tool_use\",\"streaming\",\"json_schema\",\"loop_adapter\"]",
+        caps.items,
+    );
+    var off = try readyCapsJson(a, .{ .has_chat = true });
+    defer off.deinit(a);
+    try std.testing.expectEqualStrings(
+        "[\"chat\",\"tool_use\",\"streaming\",\"json_schema\"]",
+        off.items,
+    );
+}
+
+test "models: loop_sidecar is true only when <model>/loop/loop_adapter_mlx.json exists, false on any stat error" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+    // No loop/ folder at all.
+    try std.testing.expect(!loopSidecarExists(io, root));
+    // The sidecar manifest present.
+    try tmp.dir.createDirPath(io, "loop");
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/loop_adapter_mlx.json", .data = "{}" });
+    try std.testing.expect(loopSidecarExists(io, root));
+    // The trailing-slash spelling a settings key trims.
+    var sbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const slashed = std.fmt.bufPrint(&sbuf, "{s}/", .{root}) catch @panic("path too long");
+    try std.testing.expect(loopSidecarExists(io, slashed));
+    // Any stat error reads false, never crashes: a missing folder, and a GGUF
+    // pack spelled by its file (a file, not a folder).
+    var mbuf: [std.fs.max_path_bytes + 16]u8 = undefined;
+    const missing = std.fmt.bufPrint(&mbuf, "{s}/no-such-pack", .{root}) catch @panic("path too long");
+    try std.testing.expect(!loopSidecarExists(io, missing));
+    try tmp.dir.writeFile(io, .{ .sub_path = "m.gguf", .data = "gguf" });
+    var gbuf: [std.fs.max_path_bytes + 8]u8 = undefined;
+    const gguf = std.fmt.bufPrint(&gbuf, "{s}/m.gguf", .{root}) catch @panic("path too long");
+    try std.testing.expect(!loopSidecarExists(io, gguf));
 }
