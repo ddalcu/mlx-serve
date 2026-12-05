@@ -205,6 +205,12 @@ pub const Arch = union(enum) {
         return ty != .q8_0 or self == .qwen4exp or self == .deepseek41;
     }
 
+    /// Whether a tensor of `ty` reaches the raw-ggml kernels at all: a plain dtype loads as an array, and a type this
+    /// arch transcodes goes to MLX's own affine layout and kernels. Only the rest needs a decoder per backend.
+    pub fn needsRawKernel(self: Arch, ty: @import("quants.zig").GgmlType) bool {
+        return ty.blockElems() > 1 and !self.transcodes(ty);
+    }
+
     /// The GatedDeltaNet geometry the un-tiling transforms read (zeroes for an arch that has none).
     pub fn gdn(self: Arch) qwen35.Hparams {
         return switch (self) {

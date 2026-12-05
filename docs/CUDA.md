@@ -140,7 +140,7 @@ mlx-serve on NVIDIA GPUs: MLX's CUDA backend on Linux (x86_64 and aarch64) and W
   and the score-weighted K-sum + gated shared add (`sdk/blocks/moe/expert_sum.zig`, each add rounds to bf16 like MLX's reduce).
   1,776 -> 1,091 launches/token, IQ2_S ~84, IQ2_XXS ~88 tok/s. The router matches the chain within one bf16 step, not bit for bit.
   Sorted MoE prefill reads the compressed bank in place (`cuda/gather_mma.cu`: decode a [64, 64] weight tile into shared memory, bf16
-  `mma.sync`, fp32 accumulate). The old arm dequantized a whole bank to bf16 per layer and chunk, which pushed a 12.9 GB model on a 16 GB card into
+  `mma.sync`, fp32 accumulate, 16/32/64 token rows per tile by pairs per expert). The old arm dequantized a whole bank to bf16 per layer and chunk, which pushed a 12.9 GB model on a 16 GB card into
   managed-memory paging (12 GB each way and 540k GPU page faults per 4k prompt; the dequant ran at 9 GB/s). Cold 4k prefill: ~550 -> ~1,900 tok/s.
 - **Prefill on the MLX GGUF path is the GEMM, not the materialize**: at one 2048-token chunk the
   dequantize is 0.19-0.41 ms, the transpose 0.00-0.02 (MLX keeps it lazy) and MLX's bf16 matmul
@@ -156,6 +156,8 @@ mlx-serve on NVIDIA GPUs: MLX's CUDA backend on Linux (x86_64 and aarch64) and W
 - **Correct is not fast yet**: on gemma-4-E4B Q4_K_M the MLX path matched llama.cpp's output byte for byte at 21.5 against 97.3 tok/s decode and 204 against 5420 tok/s prefill, in half the VRAM (3.65 vs 7.19 GB) since the weights stay quantized. Port `matmat` before quoting the MLX path for prompt-heavy work.
 - **A kernel microbench must rotate its weights past L2.** The 5060 Ti's L2 held a 28 MB matrix and read it at 760 GB/s on a 448 GB/s card. Rotate copies that total more than ~5x L2.
 - **The forward ladder is the in-situ meter**: `MLX_SERVE_DIAG=decode-fwd-ubench-s=<rows>,decode-fwd-ubench-kv=2048 tests/fwd_ubench.sh <model> 30`. `MLX_CUDA_QMV_MAX_ROWS=1` plus `MLX_SERVE_CUDA_QMV_TC=0` is MLX's stock path.
+- **A `gguf-q8-ubench` row under ~50 us times the host, not the kernel** (a `matvec` call costs ~35 us of host work): run the test binary under `nsys profile --cuda-graph-trace=node` and read `cuda_gpu_kern_sum`.
+- **Judge a decode fusion by the UNION of kernel time in a token, not the sum**: kernels on parallel streams overlap, so fusing launches that already ran concurrently (the row-joined projections) shrinks the sum and leaves the token as long as it was.
 - **Tok/s comes from llmprobe** (`tests/bench.sh --url`, `/bench`), with each arm proven by its own log: `[spec-stats] mode=` and `[qmv-cuda] tensor-core rows kernel engaged`.
 
 ## Tests

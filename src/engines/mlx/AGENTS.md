@@ -281,3 +281,4 @@ Kernels + numerics:
 - **A default-on kill switch is read with `env.notOff`**: `env.on` is false when the variable is unset (the group rounds ran in no server that did not set it).
 - A GGUF CUDA K-quant body indexes lanes by `gg_row_groups` (small K shares the warp across rows) and an IQ type stages its codebook in shared memory; a new body keeps both.
 - **On CUDA a prefill never materializes a whole expert bank**: a bf16 copy of a 12.9 GB model's bank pushes a 16 GB card into managed-memory paging (9 GB/s, 540k page faults a 4k prompt); `cuda/gather_mma.cu` decodes tiles in place. Check `um_total_sum` in nsys when prefill rates scatter.
+- **`gather_mma`'s tile rows come from `cuda.mmaTileRows` (16/32/64 by pairs per expert) and `runStarts` must be built with the SAME value**: the kernel finds a tile's run by `tiles`/`offs`, so a mismatch reads another expert's rows with no error.
