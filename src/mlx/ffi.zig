@@ -969,6 +969,11 @@ pub fn check(ret: c_int) !void {
 // headroom: weights migrate into the set in one resize commit, and every later
 // transient FAILS the fit test and stays on the commit-free unwired path.
 // Re-applied after every load/unload so the capacity tracks the live set.
+// Every apply reports the bytes MLX's residency sets hold wired of the bytes they
+// track (`wired W of T MB tracked`) and warns when W < T: a buffer the GPU reads
+// outside every set is paged back in on use, which only prefill time shows. A
+// no-copy wrap is tracked and wired for its whole life
+// (patches/mlx-metal-wire-user-buffers.patch).
 
 pub const WiredMode = enum {
     off, // wire nothing (MLX default behavior)
@@ -1009,7 +1014,47 @@ pub fn wiredCap(device_working_set: u64, active_bytes: u64, prev_wired_limit: u6
     return @intCast(@min(cap, std.math.maxInt(usize)));
 }
 
-pub const WiredPolicyResult = struct { mode: WiredMode, target: ?usize };
+pub const WiredPolicyResult = struct { mode: WiredMode, target: ?usize, residency: ?WiredResidency = null };
+
+/// MLX's residency sets after an apply: every tracked buffer's bytes, the bytes placed in a set, and the limit.
+pub const WiredResidency = struct {
+    tracked: usize,
+    wired: usize,
+    limit: usize,
+
+    /// Tracked bytes outside every set: the GPU's reads of them page back in after idle.
+    pub fn unwired(self: WiredResidency) usize {
+        return self.tracked -| self.wired;
+    }
+};
+
+/// `mlx_metal_residency_stats` (patches/mlx-metal-wire-user-buffers.patch); null off Metal or on a libmlx without it.
+pub fn wiredResidency() ?WiredResidency {
+    if (comptime !builtin.os.tag.isDarwin()) return null;
+    const self = std.c.dlopen(null, .{ .LAZY = true }) orelse return null;
+    const sym = std.c.dlsym(self, "mlx_metal_residency_stats") orelse return null;
+    const stats: *const fn ([*]usize, usize) callconv(.c) void = @ptrCast(@alignCast(sym));
+    var v = [3]usize{ 0, 0, 0 };
+    stats(&v, v.len);
+    return .{ .tracked = v[0], .wired = v[1], .limit = v[2] };
+}
+
+/// The `[wired]` line after an apply; a shortfall (wired below tracked) is warned by name. Returns the unwired bytes.
+pub fn logWired(r: WiredPolicyResult) usize {
+    const MB = 1024 * 1024;
+    const t = r.target orelse {
+        log.debug("[wired] mode={s} declined (no gpu / empty live set)\n", .{@tagName(r.mode)});
+        return 0;
+    };
+    const res = r.residency orelse {
+        log.info("[wired] mode={s} limit={d} MB (this libmlx reports no residency)\n", .{ @tagName(r.mode), t / MB });
+        return 0;
+    };
+    log.info("[wired] mode={s} limit={d} MB, wired {d} of {d} MB tracked\n", .{ @tagName(r.mode), t / MB, res.wired / MB, res.tracked / MB });
+    const short = res.unwired();
+    if (short > 0) log.warn("[wired] residency shortfall: {d} MB tracked are not wired (mode={s}, limit {d} MB); the GPU pages them back in on use\n", .{ short / MB, @tagName(r.mode), res.limit / MB });
+    return short;
+}
 
 pub fn maxRecommendedWorkingSet() usize {
     const v = defaultDeviceInfoSize("max_recommended_working_set_size");
@@ -1073,11 +1118,17 @@ fn wiredLimitCap(active: usize) ?usize {
     return wiredCap(device_ws, @as(u64, active), @as(u64, prev_wired), system.tryGetLoadRoomBytes());
 }
 
-/// Apply the wired-residency policy, clamping `.max` and `.fit` targets to `wiredCap`.
+/// Apply the wired-residency policy, clamping `.max` and `.fit` targets to `wiredCap`, then report it (`logWired`).
 /// Call on the inference thread after a model load or unload completes (and mid-load from
 /// `wireLoaded` / offline) so residency tracks the live set without starving the OS reserve.
 pub fn applyWiredPolicy() WiredPolicyResult {
-    const mode = WiredMode.fromEnv(env.span(.MLX_SERVE_WIRED));
+    var r = setWiredPolicy(WiredMode.fromEnv(env.span(.MLX_SERVE_WIRED)));
+    if (r.target != null) r.residency = wiredResidency();
+    _ = logWired(r);
+    return r;
+}
+
+fn setWiredPolicy(mode: WiredMode) WiredPolicyResult {
     if (noGpuBackend()) return .{ .mode = mode, .target = null };
     switch (mode) {
         .off => {
@@ -1183,6 +1234,61 @@ test "applyWiredPolicy reads load room, honors os-reserve and gpu-ceiling overri
     system.memoryOverrides().static_ceiling = ceil;
     const capped = applyWiredPolicy();
     try std.testing.expectEqual(@as(?usize, @intCast(ceil)), capped.target);
+}
+
+fn keepCallerMemory(_: ?*anyopaque) callconv(.c) void {}
+
+test "wired residency: a no-copy wrap is wired for its whole life" {
+    // Bar: a no-copy wrap's bytes join MLX's tracked and wired bytes at the wrap and leave both at its release.
+    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    if (noGpuBackend() or virtualGpu()) return error.SkipZigTest;
+    const start = wiredResidency() orelse return error.NoResidencyStats;
+    const saved_limit = setWiredLimit(start.tracked + (256 << 20));
+    defer _ = setWiredLimit(saved_limit);
+    const before = wiredResidency().?;
+
+    const len: usize = 4 << 20;
+    const mem = try std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(mem);
+    @memset(mem, 0);
+    const shape = [_]c_int{@intCast(len / 4)};
+    const a = mlx_array_new_data_managed_payload(mem.ptr, &shape, 1, .float32, null, keepCallerMemory);
+    const in_place = @intFromPtr(mlx_array_data_float32(a)) == @intFromPtr(mem.ptr);
+    const wrapped = wiredResidency().?;
+    _ = mlx_array_free(a);
+    const released = wiredResidency().?;
+
+    try std.testing.expect(in_place);
+    try std.testing.expectEqual(before.tracked + len, wrapped.tracked);
+    try std.testing.expectEqual(before.wired + len, wrapped.wired);
+    try std.testing.expectEqual(before.tracked, released.tracked);
+    try std.testing.expectEqual(before.wired, released.wired);
+}
+
+test "wired residency: an apply whose limit is below the tracked bytes reports the shortfall" {
+    // Bar: a wired limit under what MLX tracks leaves bytes unwired, and the apply's [wired] report warns with them.
+    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    if (noGpuBackend() or virtualGpu()) return error.SkipZigTest;
+    const saved_env = env.override(.MLX_SERVE_WIRED, "max");
+    defer saved_env.restore();
+    const saved_ov = system.memoryOverrides().*;
+    defer system.memoryOverrides().* = saved_ov;
+    const saved_limit = setWiredLimit(0);
+    defer _ = setWiredLimit(saved_limit);
+
+    var probe = mlx_array_new();
+    defer _ = mlx_array_free(probe);
+    try check(mlx_arange(&probe, 0, 32 << 20, 1, .float32, gpuStream()));
+    try check(mlx_array_eval(probe));
+    const limit: usize = 64 << 20;
+    system.memoryOverrides().static_ceiling = limit;
+    const r = applyWiredPolicy();
+
+    try std.testing.expectEqual(@as(?usize, limit), r.target);
+    const res = r.residency orelse return error.NoResidencyStats;
+    try std.testing.expect(res.tracked >= 128 << 20);
+    try std.testing.expect(res.wired <= limit);
+    try std.testing.expectEqual(res.tracked - res.wired, logWired(r));
 }
 
 test "custom Metal kernels run on the Metal backend only" {

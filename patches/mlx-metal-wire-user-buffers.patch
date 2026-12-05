@@ -1,0 +1,136 @@
+mlx_metal_residency_stats + no-copy buffers wired (mlx-serve): the inverse of upstream MLX #4883 ("Do not wire user
+provided buffers"). make_buffer inserts a no-copy buffer into the residency sets and release erases it, so a wrapped
+table the GPU reads on every request stays resident for its whole life, as before MLX 0.33. upstream's test "a user
+buffer is not wired" is inverted ("a user buffer is wired for its whole life"); its python doc line goes back.
+mlx_metal_residency_stats(out, n) reads the sets' tracked bytes, wired bytes and wired limit under one lock (the first n
+of the three; 0 without residency sets): mlx-serve's wired apply logs wired of tracked and warns when it is short.
+
+Used by mlx-serve's wired-residency policy (src/mlx/ffi.zig) for every model; DeepSeek-V4.1 holds its Engram tables
+(~105 GB) as no-copy buffers. Not reported upstream.
+
+diff --git a/mlx/backend/metal/allocator.cpp b/mlx/backend/metal/allocator.cpp
+index 80a3f72ba..fd7420328 100644
+--- a/mlx/backend/metal/allocator.cpp
++++ b/mlx/backend/metal/allocator.cpp
+@@ -230,9 +230,10 @@ Buffer MetalAllocator::make_buffer(void* ptr, size_t size) {
+   if (!buf) {
+     return Buffer{nullptr};
+   }
+-  // The caller owns this memory, so it is not wired. Wiring a file-backed
+-  // mapping would read the whole file and keep it in memory.
++  // mlx-serve: a no-copy buffer is wired like MLX's own for its whole life (the
++  // inverse of upstream #4883). Wrap only memory the GPU reads on every use.
+   std::unique_lock lk(mutex_);
++  residency_sets_.insert(buf);
+   assert(buf->length() <= std::numeric_limits<size_t>::max() - active_memory_);
+   active_memory_ += buf->length();
+   peak_memory_ = std::max(peak_memory_, active_memory_);
+@@ -249,6 +250,7 @@ void MetalAllocator::release(Buffer buffer) {
+   assert(buf->length() <= active_memory_);
+   active_memory_ -= buf->length();
+   num_resources_--;
++  residency_sets_.erase(buf);
+   lk.unlock();
+   auto pool = metal::new_scoped_memory_pool();
+   buf->release();
+diff --git a/mlx/backend/metal/resident.cpp b/mlx/backend/metal/resident.cpp
+index 01a1b6fb4..ab3f42f23 100644
+--- a/mlx/backend/metal/resident.cpp
++++ b/mlx/backend/metal/resident.cpp
+@@ -272,3 +272,21 @@ void ResidencySets::attach_new_sets(MTL::CommandQueue* q, uint64_t& attached) {
+ }
+ 
+ } // namespace mlx::core::metal
++
++// mlx-serve: the residency sets' tracked bytes, wired bytes and wired limit, the
++// first n of the three (0 when residency sets are unavailable). Every buffer the
++// GPU reads is tracked; wired < tracked means some of it is not resident.
++extern "C" __attribute__((visibility("default"))) void
++mlx_metal_residency_stats(size_t* out, size_t n) {
++  size_t v[3] = {0, 0, 0};
++  try {
++    auto& r = mlx::core::metal::device(mlx::core::Device::gpu).residency_sets();
++    if (r.enabled()) {
++      r.stats(&v[0], &v[1], &v[2]);
++    }
++  } catch (...) {
++  }
++  for (size_t i = 0; i < n && i < 3; i++) {
++    out[i] = v[i];
++  }
++}
+diff --git a/mlx/backend/metal/resident.h b/mlx/backend/metal/resident.h
+index df2fe3352..d3f806a0c 100644
+--- a/mlx/backend/metal/resident.h
++++ b/mlx/backend/metal/resident.h
+@@ -58,6 +58,18 @@ class ResidencySets {
+   size_t num_sets() const {
+     return num_sets_.load(std::memory_order_acquire);
+   }
++  // mlx-serve: every tracked allocation's bytes, the wired bytes and the wired
++  // limit, read under one lock (mlx_metal_residency_stats).
++  void stats(size_t* tracked, size_t* wired, size_t* limit) const {
++    std::lock_guard<std::mutex> lk(mtx_);
++    size_t t = 0;
++    for (const auto& [buf, at] : buf_to_set_) {
++      t += at.bytes;
++    }
++    *tracked = t;
++    *wired = total_wired_;
++    *limit = capacity_;
++  }
+ 
+   // Testing only: sets the per-set cap for subsequent inserts, bypassing the
+   // size floor so tests can reach the multi-set paths cheaply. 0 selects the
+diff --git a/python/src/memory.cpp b/python/src/memory.cpp
+index cefe8054e..571944953 100644
+--- a/python/src/memory.cpp
++++ b/python/src/memory.cpp
+@@ -127,8 +127,7 @@ void init_memory(nb::module_& m) {
+            memory size.
+ 
+       The wired limit is the total size in bytes of memory that will be kept
+-      resident. The default value is ``0``. It applies to memory MLX allocates;
+-      arrays that wrap caller-owned memory without a copy are not wired.
++      resident. The default value is ``0``.
+ 
+       Setting a wired limit larger than system wired limit is an error. You can
+       increase the system wired limit with:
+diff --git a/tests/residency_tests.cpp b/tests/residency_tests.cpp
+index 78cd30437..b728e8f2a 100644
+--- a/tests/residency_tests.cpp
++++ b/tests/residency_tests.cpp
+@@ -299,7 +299,7 @@ TEST_CASE("test the wired limit is used up to its boundary") {
+   CHECK_EQ(residency().wired_size(), baseline);
+ }
+ 
+-TEST_CASE("test a user buffer is not wired") {
++TEST_CASE("test a user buffer is wired for its whole life") {
+   if (!residency().enabled()) {
+     return;
+   }
+@@ -318,19 +318,20 @@ TEST_CASE("test a user buffer is not wired") {
+   {
+     auto a = array(data.get(), Shape{size}, float32, [](void*) {});
+     REQUIRE_EQ(a.data<float>(), data.get());
+-    CHECK_EQ(residency().wired_size(), baseline);
++    CHECK_EQ(residency().wired_size(), baseline + 4 * MB);
+ 
+-    // Raising the limit wires MLX's own allocations, but not this buffer.
++    // Raising the limit keeps it wired beside MLX's own allocations.
+     auto own = allocator::allocator().malloc(4 * MB);
+     set_wired_limit(512 * MB);
+-    CHECK_EQ(residency().wired_size(), baseline + 4 * MB);
++    CHECK_EQ(residency().wired_size(), baseline + 8 * MB);
+ 
+     auto b = sum(a);
+     eval(b);
+     CHECK_EQ(b.item<float>(), static_cast<float>(size));
+     synchronize();
+     allocator::allocator().free(own);
++    CHECK_EQ(residency().wired_size(), baseline + 4 * MB);
+   }
+-  // Releasing the buffer must not touch the residency accounting.
++  // Releasing the buffer unwires it.
+   CHECK_EQ(residency().wired_size(), baseline);
+ }

@@ -21,25 +21,6 @@ const loadRequirementBytes = @import("preflight.zig").loadRequirementBytes;
 const scheduler_mod = @import("../scheduler.zig");
 const warm_requests = @import("../warm_requests.zig");
 
-/// Plan 05 Phase D: service a cold-load work item on the inference thread.
-/// Conn thread has already:
-///   * Marked `req.entry.state = .loading` (transitioned from .unloaded).
-///   * (Optionally) marked `req.evict_entry.state = .evicting` and drained
-///     its refcount to 0.
-///   * Parsed CPU-only state (config/tok/chat_config) and handed pointers
-///     in via the request.
-/// We unload the victim (if any), run the load body, install everything on
-/// `req.entry`, mark ready, and broadcast `req.done_cond` so the conn
-/// thread wakes. On failure, mark `.error_state` so future ensureLoaded
-/// calls fail fast; the conn thread surfaces a 500.
-pub fn logWiredPolicy(r: mlx.WiredPolicyResult) void {
-    if (r.target) |t| {
-        log.info("[wired] mode={s} limit={d} MB\n", .{ @tagName(r.mode), t / (1024 * 1024) });
-    } else {
-        log.debug("[wired] mode={s} declined (no gpu / empty live set)\n", .{@tagName(r.mode)});
-    }
-}
-
 /// Free `victims` (each marked `.evicting`, nobody holding it) on this thread.
 fn evictResident(sch: *Scheduler, victims: []const *LoadedModel) void {
     for (victims) |victim| {
@@ -82,6 +63,17 @@ pub fn makeRoomInRam(sch: *Scheduler, keep_id: []const u8, weights: u64) void {
     evictResident(sch, victims[0..n]);
 }
 
+/// Plan 05 Phase D: service a cold-load work item on the inference thread.
+/// Conn thread has already:
+///   * Marked `req.entry.state = .loading` (transitioned from .unloaded).
+///   * (Optionally) marked `req.evict_entry.state = .evicting` and drained
+///     its refcount to 0.
+///   * Parsed CPU-only state (config/tok/chat_config) and handed pointers
+///     in via the request.
+/// We unload the victim (if any), run the load body, install everything on
+/// `req.entry`, mark ready, and broadcast `req.done_cond` so the conn
+/// thread wakes. On failure, mark `.error_state` so future ensureLoaded
+/// calls fail fast; the conn thread surfaces a 500.
 pub fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) void {
     // Step 1: evict victims (if any) BEFORE the load, so peak GPU residency
     // never holds the old + new model at once. unloadResident() drops
@@ -115,7 +107,7 @@ pub fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) void {
     };
     // Re-apply so `fit` capacity covers everything this load brought in
     // (MTP head / drafter / vision land after the mid-load apply).
-    logWiredPolicy(mlx.applyWiredPolicy());
+    _ = mlx.applyWiredPolicy();
     readyLoadRequest(sch, req);
 }
 
@@ -233,7 +225,7 @@ pub fn unloadEntry(sch: *Scheduler, entry: *LoadedModel) void {
     // Shrink `fit` capacity back to the surviving live set — leaving the
     // freed model's headroom in place is exactly the per-transient-commit
     // configuration the policy exists to avoid.
-    logWiredPolicy(mlx.applyWiredPolicy());
+    _ = mlx.applyWiredPolicy();
 }
 
 test "a load refused for memory or an absent worker Mac is retried by the next request; a broken pack stays failed" {
