@@ -144,8 +144,8 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
   the layers to affine 8-bit g64; `fold` is group-64 uint8+f16 (`markov_fold_q8.metal`, `~55 MB < 96 MB` SLC) and
   `markov_pick_rnn.metal` fuses pick + next-step RNN (`LAW=0` greedy, `LAW=1` Gumbel-max + parallel law probs). `draft.markov`'s op chain is the proof reference.
 - **Batched decode**: slots are rows with their own cache and conv state (`attendSlots`, `state.get`/`put`); their
-  reads run as one `relslots` launch per 8 slots (each slot's K, V and K's strides a buffer: a kernel takes 31) into
-  `relcomb`. A CPU stream or several rows a slot run a slot at a time.
+  reads run as `relslots` (8 dense slots) or on NAX as `relslots_nax` (8 dense or 2 affine-quantized 4/8-bit
+  g32/64/128 slots in place, runtime `slotKps` capped to `relcomb`'s 128 splits, `DIRECT=1` when 1 split) into `relcomb`. CPU or multi-row runs serial.
 - **LoopCD** (arXiv:2610.02185) is the model setting `loopcd`, read at parse: `off|hidden|logits|adaptive`, or
   `{mode, omega, ref_pass}`, at the checkpoint's passes. `hidden` extrapolates before the coda (no extra caches);
   `logits`/`adaptive` add `coda()` reference entries (`visits()..cacheEntries()`), billed as any visit (`bill_test.zig`).
