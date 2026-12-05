@@ -1863,3 +1863,40 @@ test "prefill chunk: a model's own prompt passes set the pin, the cut and the bi
     table.size = @offsetOf(abi.ModelTable, "passes");
     try t.expect(cfg.passHooks() == null and cfg.passPromptBill(4096, 4096, 16) == null);
 }
+
+// Bar: a `repeatable_prefill` model (Inkling 2) pins one width whatever free memory reads at load, the static pin
+// main gives a model without the cap, at a small, a mid and a large forced ceiling.
+test "pinPrefillChunk: a repeatable_prefill model pins from the machine and its weights, never live memory" {
+    const t = std.testing;
+    const GB: u64 = 1 << 30;
+    var cfg = model_mod.ModelConfig{};
+    cfg.num_hidden_layers = 28;
+    cfg.num_attention_heads = 24;
+    cfg.num_key_value_heads = 8;
+    cfg.head_dim = 128;
+    cfg.hidden_size = 3072;
+    cfg.intermediate_size = 8192;
+    cfg.max_position_embeddings = 131072;
+    cfg.resident_bill = 4 * GB;
+    cfg.legacy.caps.repeatable_prefill = true;
+    try t.expect(cfg.repeatablePrefill() and !cfg.longCtxGated());
+    const saved = memory_ceiling.overrides().*;
+    defer memory_ceiling.overrides().* = saved;
+    const capacity = http_server.launch().prefix_cache_capacity;
+    defer http_server.launch().prefix_cache_capacity = capacity;
+    http_server.launch().prefix_cache_capacity = 0;
+    memory_ceiling.overrides().device_working_set = 128 * GB;
+    memory_ceiling.overrides().wired_limit_mb = 0;
+    for ([_]u64{ 5 * GB, 30 * GB, 90 * GB }) |forced| {
+        memory_ceiling.overrides().static_ceiling = forced;
+        cfg.legacy.caps.repeatable_prefill = false;
+        cfg.pinned_prefill_chunk = 0;
+        const main_width = staticPrefillChunk(&cfg);
+        cfg.legacy.caps.repeatable_prefill = true;
+        for ([_]u64{ 2 * GB, 24 * GB }) |free| {
+            memory_ceiling.overrides().machine_free = .{ .idle = free, .request = free };
+            cfg.pinned_prefill_chunk = 0;
+            try t.expectEqual(main_width, pinPrefillChunk(&cfg));
+        }
+    }
+}

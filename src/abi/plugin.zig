@@ -168,7 +168,11 @@ pub const Caps = packed struct(u64) {
     /// finishes the chunk, then clears once more after the wait. The same kernels run in the same order, so every value
     /// is unchanged. The host honors it only where the NAX verify kernels are available (M5 and later).
     clears_pool_early: bool = false,
-    _: u27 = 0,
+    /// A repeatable (greedy or seeded) request's bytes depend on nothing a boot measures: the prompt chunk is pinned
+    /// from the machine and the pack, never live memory, and a prompt that does not fit waits for room, then is
+    /// refused by name, instead of running at another width.
+    repeatable_prefill: bool = false,
+    _: u26 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };

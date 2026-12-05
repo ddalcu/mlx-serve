@@ -176,6 +176,7 @@ test {
     _ = @import("engines/mlx/admission/bills.zig");
     _ = @import("engines/mlx/admission/bills_test.zig");
     _ = @import("engines/mlx/admission/context.zig");
+    _ = @import("engines/mlx/admission/pending.zig");
     _ = @import("engines/mlx/admission/glm5_bill.zig");
     _ = @import("engines/mlx/admission/hot_cache_plan.zig");
     _ = @import("engines/mlx/admission/prefill_chunk.zig");
