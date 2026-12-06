@@ -243,7 +243,7 @@ fn bf(v: f64) f64 {
     return spec.roundTo(.bf16, v);
 }
 
-/// An e4m3 byte's value (the OCP fn variant); the kernel reads S.1111.111, MLX's NaN, as 480, so fills never draw it.
+/// An e4m3 byte's value (the OCP fn variant); the kernel reads S.1111.111 as NaN, as MLX does, so fills never draw it.
 fn e4m3(b: u8) f64 {
     const sign: f64 = if (b & 0x80 != 0) -1 else 1;
     const e: i32 = (b >> 3) & 15;
