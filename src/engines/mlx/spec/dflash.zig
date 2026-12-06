@@ -52,10 +52,23 @@ fn embedTrunk(ctx: *const anyopaque, ids: mlx.mlx_array) anyerror!mlx.mlx_array 
 /// Uses a fully-lazy async pipeline matching mlx-lm: sample + next forward are
 /// built as a single lazy computation graph, async_eval'd together. The GPU
 /// never idles between token generation steps.
+/// Initial per-position acceptance prior for zero-sync lazy rounds: sits between
+/// prose and structured code so round 0 starts mid-block and adapts within 2-3 rounds.
+pub const DFLASH_LAZY_PRIOR: f32 = 0.78;
+/// Share of a plain step priced as sunk draft work on lazy rounds (which do not sync
+/// mid-round to time the assistant forward separately).
+pub const DFLASH_LAZY_DRAFT_SUNK_SHARE: f32 = 0.25;
+/// Consecutive full-block accepts needed before probing a wider draft width.
+pub const DFLASH_PROBE_STREAK: u8 = 2;
+/// Minimum current draft width and overall acceptance EMA to jump straight to `m_draft`
+/// on a full-accept streak (unlocks full block width quickly on code without widening prose).
+pub const DFLASH_WIDE_JUMP_MIN_M: u32 = 3;
+pub const DFLASH_WIDE_JUMP_MIN_ACC: f32 = 0.70;
+
 /// A request's round-policy state (`dflash_policy.zig`).
 pub const DflashPol = struct {
     calib: dflash_policy.Calibration = .{},
-    acc: spec_rounds.Acceptance = .{ .prior = 0.78 },
+    acc: spec_rounds.Acceptance = .{ .prior = DFLASH_LAZY_PRIOR },
     probe_m: u32 = 0,
     full_streak: u8 = 0,
     drafting: dflash_policy.Drafting = .{},
@@ -289,20 +302,7 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
         model.lilicorr == null and !model.config.anchor_row_drafts and mlx.streamIsGpu(s);
     var m_plan: u32 = m_draft;
     if (lazy_rerank) {
-        const pol = &self.dflash_pol.?;
-        var p_acc: [dflash_policy.MAX_DRAFTS]f32 = undefined;
-        pol.acc.fill(p_acc[0..m_draft]);
-        var costs = dflash_policy.priorCosts(self.dflashPlainMs());
-        const plain_ms = self.dflashPlainMs();
-        const draft_sunk: f32 = if (pol.draft.ms > 0) pol.draft.ms else 0.25 * plain_ms;
-        if (draft_sunk > 0) for (1..costs.len) |r| { costs[r] += draft_sunk; };
-        costs[1] = std.math.inf(f32);
-        var chosen = if (pol.pin_rows > 0) @min(pol.pin_rows, m_draft + 1) else dflash_policy.chooseRows(p_acc[0..m_draft], &costs).rows;
-        if (pol.pin_rows == 0 and pol.probe_m > 0) {
-            chosen = @max(chosen, @min(pol.probe_m, m_draft) + 1);
-            pol.probe_m = 0;
-        }
-        m_plan = @max(@as(u32, 1), chosen - 1);
+        m_plan = dflashLazyPlanWidth(&self.dflash_pol.?, m_draft, self.dflashPlainMs());
         m = m_plan;
         self.dflash_round_width = m;
     }
@@ -341,6 +341,11 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
         defer _ = mlx.mlx_vector_array_free(kick);
         _ = mlx.mlx_vector_array_append_value(kick, lazy_ids);
         try mlx.check(mlx.mlx_async_eval(kick));
+        if (tracing) {
+            try mlx.check(mlx.mlx_array_eval(lazy_ids));
+            self.dflash_trace.add(.head, ph.read());
+            ph.reset();
+        }
         return try self.dflashVerify(allocator, .{
             .t1 = t1,
             .m = m_plan,
@@ -730,9 +735,10 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
     _ = mlx.mlx_array_free(verify_logits);
     verify_logits = .{ .ctx = null };
 
-    // Append all 1+m verify captures into the assistant cache lazily inside the same
-    // dispatch as verify_argmax; partial accept trims the tail with an O(1) truncate.
-    const pre_append = model.lilicorr == null and !tracing;
+    // Append all 1+m verify captures into the assistant cache inside the verify
+    // dispatch; partial accept trims the tail with an O(1) truncate (same path
+    // under tracing).
+    const pre_append = model.lilicorr == null;
     const dctx_step_snap = dctx.cache.step;
     if (pre_append) {
         try dflash_mod.appendContext(model, dctx, cap_out, anchor_pos);
@@ -859,6 +865,10 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
     }
     if (pre_append) {
         if (accepted < m) try dctx.cache.truncate(dctx_step_snap + n_commit, s);
+        if (tracing) {
+            self.dflash_trace.add(.append, ph.read());
+            ph.reset();
+        }
     } else {
         if (accepted == m) {
             try dflash_mod.appendContext(model, dctx, cap_out, anchor_pos);
@@ -880,8 +890,6 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
             }
             try dflash_mod.appendContext(model, dctx, sliced, anchor_pos);
         }
-        // Materialize the appended context off the critical path so next
-        // round's assistant forward doesn't drag this round's verify graph.
         const eval_vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(eval_vec);
         dctx.appendEvalArrays(eval_vec);
@@ -906,15 +914,7 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
     self.advanceStep(@intCast(n_commit));
     self.dflash_stats.record(m, accepted);
     if (self.dflash_pol) |*pol| {
-        pol.acc.observe(m, accepted);
-        if (accepted == m and m < m_draft) {
-            pol.full_streak +|= 1;
-            if (pol.full_streak >= 2) {
-                pol.probe_m = if (m >= 3 and pol.acc.overall() >= 0.70) m_draft else @min(m_draft, m + 1);
-            }
-        } else {
-            pol.full_streak = 0;
-        }
+        dflashLazyObserve(pol, m, m_draft, accepted);
         if (sel_path) |sp| {
             for (sp.conf[0..m], 0..) |c, k| {
                 if (k > accepted) break;
@@ -1237,6 +1237,42 @@ pub fn dflashRowsFor(self: *const Generator, p: []const f32, costs: *const dflas
 fn pinnedRows(pol: *const DflashPol, drafts: usize) ?u32 {
     if (pol.pin_rows == 0) return null;
     return @min(pol.pin_rows, @as(u32, @intCast(drafts)) + 1);
+}
+
+/// Draft count `m` (`1..m_draft`) for a zero-sync lazy round, chosen from the request's
+/// online acceptance EMA and verify ladder without a mid-round GPU sync.
+pub fn dflashLazyPlanWidth(pol: *DflashPol, m_draft: u32, plain_ms: f32) u32 {
+    if (pol.pin_rows > 0) return @max(@as(u32, 1), @min(pol.pin_rows, m_draft + 1) - 1);
+    var p_acc: [dflash_policy.MAX_DRAFTS]f32 = undefined;
+    pol.acc.fill(p_acc[0..m_draft]);
+    var costs = dflash_policy.priorCosts(plain_ms);
+    const draft_sunk: f32 = if (pol.draft.ms > 0) pol.draft.ms else DFLASH_LAZY_DRAFT_SUNK_SHARE * plain_ms;
+    for (1..costs.len) |r| costs[r] += draft_sunk;
+    // Once drafting is committed for this round, verify at least one draft row (R >= 2).
+    costs[1] = std.math.inf(f32);
+    var chosen = dflash_policy.chooseRows(p_acc[0..m_draft], &costs).rows;
+    if (pol.probe_m > 0) {
+        chosen = @max(chosen, @min(pol.probe_m, m_draft) + 1);
+        pol.probe_m = 0;
+    }
+    return @max(@as(u32, 1), chosen - 1);
+}
+
+/// Record a lazy round's outcome and arm a width probe after `DFLASH_PROBE_STREAK`
+/// consecutive full-block accepts.
+pub fn dflashLazyObserve(pol: *DflashPol, m: u32, m_draft: u32, accepted: u32) void {
+    pol.acc.observe(m, accepted);
+    if (accepted == m and m < m_draft) {
+        pol.full_streak +|= 1;
+        if (pol.full_streak >= DFLASH_PROBE_STREAK) {
+            pol.probe_m = if (m >= DFLASH_WIDE_JUMP_MIN_M and pol.acc.overall() >= DFLASH_WIDE_JUMP_MIN_ACC)
+                m_draft
+            else
+                @min(m_draft, m + 1);
+        }
+    } else {
+        pol.full_streak = 0;
+    }
 }
 
 /// Rows to verify (t1 included) for a draft whose per-position confidence the selector reports.
@@ -1740,4 +1776,126 @@ test "dflash: the round policy runs plain rounds between drafted ones, the strea
     // Sampled requests: the Leviathan accept reads q at the draft's own stride, whatever was kept.
     _ = try policyArm(.{ .v2 = true, .pin_rows = 2, .sampled = true }, &serial);
     _ = try policyArm(.{ .v2 = true, .trust = true, .sampled = true }, &serial);
+}
+
+
+test "dflash: lazy width planner probes wider on full-accept streak and jumps to m_draft on high acceptance" {
+    var pol: DflashPol = .{};
+    const m_draft: u32 = 7;
+    const plain_ms: f32 = 17.7;
+
+    // A single full accept does not arm a probe yet.
+    dflashLazyObserve(&pol, 2, m_draft, 2);
+    try testing.expectEqual(@as(u8, 1), pol.full_streak);
+    try testing.expectEqual(@as(u32, 0), pol.probe_m);
+
+    // Second consecutive full accept at m=2 (< DFLASH_WIDE_JUMP_MIN_M) steps up by +1.
+    dflashLazyObserve(&pol, 2, m_draft, 2);
+    try testing.expectEqual(@as(u8, 2), pol.full_streak);
+    try testing.expectEqual(@as(u32, 3), pol.probe_m);
+    const w_step = dflashLazyPlanWidth(&pol, m_draft, plain_ms);
+    try testing.expect(w_step >= 3);
+    try testing.expectEqual(@as(u32, 0), pol.probe_m); // probe consumed
+
+    // Consecutive full accepts at m >= 3 with high overall EMA jump straight to m_draft.
+    pol.full_streak = 0;
+    dflashLazyObserve(&pol, 3, m_draft, 3);
+    dflashLazyObserve(&pol, 3, m_draft, 3);
+    try testing.expectEqual(m_draft, pol.probe_m);
+    try testing.expectEqual(m_draft, dflashLazyPlanWidth(&pol, m_draft, plain_ms));
+
+    // Any partial accept resets the streak and clears widening.
+    dflashLazyObserve(&pol, 7, m_draft, 1);
+    try testing.expectEqual(@as(u8, 0), pol.full_streak);
+    try testing.expectEqual(@as(u32, 0), pol.probe_m);
+}
+
+test "dflash: pre-append plus truncate rollback leaves assistant cache bit-identical to sliced append" {
+    if (mlx.noGpuBackend()) return;
+    const allocator = testing.allocator;
+    const s = mlx.gpuStream();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [512]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const dir_path = dir_buf[0..dir_len];
+    try dflash_mod.TinyFix.writeAssistant(io, tmp.dir, dir_path, s);
+
+    var dm = try dflash_mod.loadDflash(io, allocator, s, dir_path);
+    defer dm.deinit();
+
+    var ctx_pre = try dflash_mod.DflashCtx.init(allocator, &dm, 0);
+    defer ctx_pre.deinit();
+    var ctx_ref = try dflash_mod.DflashCtx.init(allocator, &dm, 0);
+    defer ctx_ref.deinit();
+
+    const n_t = dm.config.target_layer_ids.len;
+    const bs: c_int = 5;
+    const n_commit: c_int = 2;
+    const h: c_int = @intCast(dm.config.hidden_size);
+    const caps = try allocator.alloc(mlx.mlx_array, n_t);
+    defer {
+        for (caps) |a| _ = mlx.mlx_array_free(a);
+        allocator.free(caps);
+    }
+    const sliced = try allocator.alloc(mlx.mlx_array, n_t);
+    defer {
+        for (sliced) |a| _ = mlx.mlx_array_free(a);
+        allocator.free(sliced);
+    }
+    const vals = try allocator.alloc(f32, @intCast(bs * h));
+    defer allocator.free(vals);
+    for (0..n_t) |ti| {
+        for (vals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i + ti * 7) % 19)) - 9)) * 0.1;
+        const raw = mlx.mlx_array_new_data(vals.ptr, &[_]c_int{ 1, bs, h }, 3, .float32);
+        defer _ = mlx.mlx_array_free(raw);
+        caps[ti] = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_astype(&caps[ti], raw, .bfloat16, s));
+        sliced[ti] = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_slice(&sliced[ti], caps[ti], &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, n_commit, h }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+    }
+
+    // Path A: pre-append all bs rows, eval, then O(1) truncate to n_commit.
+    try dflash_mod.appendContext(&dm, &ctx_pre, caps, 0);
+    {
+        const ev = mlx.mlx_vector_array_new(); defer _ = mlx.mlx_vector_array_free(ev);
+        ctx_pre.appendEvalArrays(ev);
+        try mlx.check(mlx.mlx_eval(ev));
+    }
+    try ctx_pre.cache.truncate(@intCast(n_commit), s);
+
+    // Path B: reference sliced append of only n_commit rows.
+    try dflash_mod.appendContext(&dm, &ctx_ref, sliced, 0);
+    {
+        const ev = mlx.mlx_vector_array_new(); defer _ = mlx.mlx_vector_array_free(ev);
+        ctx_ref.appendEvalArrays(ev);
+        try mlx.check(mlx.mlx_eval(ev));
+    }
+
+    try testing.expectEqual(ctx_ref.absLen(), ctx_pre.absLen());
+    // Forward the same block against both contexts and verify identical hidden states.
+    const noise_ids = [_]i32{ 1, 2, 3, 4 };
+    const noise_f = try allocator.alloc(f32, @intCast(noise_ids.len * @as(usize, @intCast(h))));
+    defer allocator.free(noise_f);
+    for (noise_f, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 11)) - 5)) * 0.1;
+    const n_raw = mlx.mlx_array_new_data(noise_f.ptr, &[_]c_int{ 1, noise_ids.len, h }, 3, .float32);
+    defer _ = mlx.mlx_array_free(n_raw);
+    var noise = mlx.mlx_array_new(); defer _ = mlx.mlx_array_free(noise);
+    try mlx.check(mlx.mlx_astype(&noise, n_raw, .bfloat16, s));
+
+    const y_pre = try dflash_mod.forwardBlock(&dm, &ctx_pre, noise, @intCast(n_commit));
+    defer _ = mlx.mlx_array_free(y_pre);
+    const y_ref = try dflash_mod.forwardBlock(&dm, &ctx_ref, noise, @intCast(n_commit));
+    defer _ = mlx.mlx_array_free(y_ref);
+    var a32 = mlx.mlx_array_new(); defer _ = mlx.mlx_array_free(a32);
+    var b32 = mlx.mlx_array_new(); defer _ = mlx.mlx_array_free(b32);
+    try mlx.check(mlx.mlx_astype(&a32, y_pre, .float32, s));
+    try mlx.check(mlx.mlx_astype(&b32, y_ref, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(a32));
+    try mlx.check(mlx.mlx_array_eval(b32));
+    const n_el = mlx.mlx_array_size(a32);
+    const ap = mlx.mlx_array_data_float32(a32).?[0..n_el];
+    const bp = mlx.mlx_array_data_float32(b32).?[0..n_el];
+    for (ap, bp) |av, bv| try testing.expectEqual(bv, av);
 }

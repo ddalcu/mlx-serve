@@ -710,6 +710,21 @@ pub const DflashLinear = struct {
         return .{ .w = out_w, .scales = out_s, .biases = out_b, .bits = bits, .group_size = gs };
     }
 
+    /// Zero-copy row view `[row0..row1)` into a fused quantized linear (`w`/`scales`/`biases`).
+    fn sliceRows(self: *const DflashLinear, row0: c_int, row1: c_int, s: mlx.mlx_stream) !DflashLinear {
+        var out_w = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out_w);
+        var out_s = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out_s);
+        var out_b = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out_b);
+        inline for (.{ .{ self.w, &out_w }, .{ self.scales, &out_s }, .{ self.biases, &out_b } }) |pair| {
+            const cols = mlx.getShape(pair[0])[1];
+            try mlx.check(mlx.mlx_slice(pair[1], pair[0], &[_]c_int{ row0, 0 }, 2, &[_]c_int{ row1, cols }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        }
+        return .{ .w = out_w, .scales = out_s, .biases = out_b, .bits = self.bits, .group_size = self.group_size };
+    }
+
     fn appendEval(self: *const DflashLinear, vec: mlx.mlx_vector_array) void {
         _ = mlx.mlx_vector_array_append_value(vec, self.w);
         if (!self.isQuantized()) return;
@@ -841,9 +856,12 @@ pub const DflashLayer = struct {
     gate: DflashLinear, // [hidden → intermediate]
     up: DflashLinear, // [hidden → intermediate]
     down: DflashLinear, // [intermediate → hidden]
+    /// Fused [Q; K; V] weights when quantized with matching params; `q`/`k`/`v`/`kv` are row views into it.
     qkv: ?DflashLinear = null,
-    gate_up: ?DflashLinear = null,
+    /// Row view `[K; V]` into `qkv` for `appendContext` (zero extra weight bytes).
     kv: ?DflashLinear = null,
+    /// Fused [gate; up] weights when quantized with matching params; `gate`/`up` are row views into it.
+    gate_up: ?DflashLinear = null,
 
     // DFlash2 only — null on a v1 assistant.
     attention_conv: ?DynConv = null,
@@ -866,9 +884,9 @@ pub const DflashLayer = struct {
         self.gate.deinit();
         self.up.deinit();
         self.down.deinit();
+        if (self.kv) |*kv| kv.deinit();
         if (self.qkv) |*qkv| qkv.deinit();
         if (self.gate_up) |*gu| gu.deinit();
-        if (self.kv) |*kv| kv.deinit();
     }
 
     fn appendEval(self: *const DflashLayer, vec: mlx.mlx_vector_array) void {
@@ -883,8 +901,8 @@ pub const DflashLayer = struct {
         if (self.mlp_conv) |*c| c.appendEval(vec);
         if (self.attn_sink.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, self.attn_sink);
         if (self.qkv) |*qkv| qkv.appendEval(vec);
-        if (self.gate_up) |*gu| gu.appendEval(vec);
         if (self.kv) |*kv| kv.appendEval(vec);
+        if (self.gate_up) |*gu| gu.appendEval(vec);
     }
 };
 
@@ -954,15 +972,18 @@ pub const DflashModel = struct {
         };
         bytes += try Tile.one(owner, &self.fc, s);
         for (self.layers) |*lw| {
-            if (lw.qkv) |*qkv| bytes += try Tile.one(owner, qkv, s) else {
+            if (lw.qkv) |*qkv| {
+                const q_dim: c_int = @intCast(self.config.num_attention_heads * self.config.head_dim);
+                const kv_dim: c_int = @intCast(self.config.num_key_value_heads * self.config.head_dim);
+                bytes += try lane_qmm.tileInPlace(owner, qkv.w, qkv.scales, qkv.biases, qkv.bits, qkv.group_size, &.{ q_dim, 2 * kv_dim }, s);
+            } else {
                 bytes += try Tile.one(owner, &lw.q, s);
-                if (lw.kv == null) {
-                    bytes += try Tile.one(owner, &lw.k, s);
-                    bytes += try Tile.one(owner, &lw.v, s);
-                }
+                bytes += try Tile.one(owner, &lw.k, s);
+                bytes += try Tile.one(owner, &lw.v, s);
             }
-            if (lw.kv) |*kv| bytes += try Tile.one(owner, kv, s);
-            if (lw.gate_up) |*gu| bytes += try Tile.one(owner, gu, s) else {
+            if (lw.gate_up) |*gu| {
+                bytes += try Tile.one(owner, gu, s);
+            } else {
                 bytes += try Tile.one(owner, &lw.gate, s);
                 bytes += try Tile.one(owner, &lw.up, s);
             }
@@ -1403,9 +1424,29 @@ pub fn loadDflashQuant(
             .down = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.mlp.down_proj", .{li}), cfg.intermediate_size, bits, s),
         };
         layers_inited += 1;
-        layers[li].qkv = try DflashLinear.concatRows(&.{ &layers[li].q, &layers[li].k, &layers[li].v }, s);
-        layers[li].gate_up = try DflashLinear.concatRows(&.{ &layers[li].gate, &layers[li].up }, s);
-        layers[li].kv = try DflashLinear.concatRows(&.{ &layers[li].k, &layers[li].v }, s);
+        if (try DflashLinear.concatRows(&.{ &layers[li].q, &layers[li].k, &layers[li].v }, s)) |fused_qkv| {
+            const q_rows = mlx.getShape(layers[li].q.w)[0];
+            const k_rows = mlx.getShape(layers[li].k.w)[0];
+            const v_rows = mlx.getShape(layers[li].v.w)[0];
+            layers[li].qkv = fused_qkv;
+            // Free the separate copies and rebind q/k/v/kv as zero-copy row views into `qkv`.
+            layers[li].q.deinit();
+            layers[li].k.deinit();
+            layers[li].v.deinit();
+            layers[li].q = try layers[li].qkv.?.sliceRows(0, q_rows, s);
+            layers[li].k = try layers[li].qkv.?.sliceRows(q_rows, q_rows + k_rows, s);
+            layers[li].v = try layers[li].qkv.?.sliceRows(q_rows + k_rows, q_rows + k_rows + v_rows, s);
+            layers[li].kv = try layers[li].qkv.?.sliceRows(q_rows, q_rows + k_rows + v_rows, s);
+        }
+        if (try DflashLinear.concatRows(&.{ &layers[li].gate, &layers[li].up }, s)) |fused_gu| {
+            const g_rows = mlx.getShape(layers[li].gate.w)[0];
+            const u_rows = mlx.getShape(layers[li].up.w)[0];
+            layers[li].gate_up = fused_gu;
+            layers[li].gate.deinit();
+            layers[li].up.deinit();
+            layers[li].gate = try layers[li].gate_up.?.sliceRows(0, g_rows, s);
+            layers[li].up = try layers[li].gate_up.?.sliceRows(g_rows, g_rows + u_rows, s);
+        }
         if (cfg.conv_kernel_size > 0) {
             layers[li].attention_conv = try loadDynConv(&weights, li, "attention_conv", hidden, bits, s);
             layers[li].mlp_conv = try loadDynConv(&weights, li, "mlp_conv", hidden, bits, s);
@@ -1615,51 +1656,10 @@ fn swiglu(gate: mlx.mlx_array, up: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_ar
     return out;
 }
 
-/// Project x through `w_t`, reshape to heads, apply optional per-head RMS
-/// norm, transpose to `[B, heads, L, hd]`, RoPE at `offset`.
-
+/// Reshape a projected Q/K tensor to heads, apply per-head RMS norm, transpose
+/// to `[B, heads, L, hd]`, and optionally apply RoPE at `rope_offset`.
 fn finishHeads(
     proj: mlx.mlx_array,
-    norm_w: mlx.mlx_array,
-    n_heads: u32,
-    head_dim: u32,
-    eps: f32,
-    rope_theta: f32,
-    rope_offset: usize,
-    apply_rope: bool,
-    traditional: bool,
-    s: mlx.mlx_stream,
-) !mlx.mlx_array {
-    const seq = mlx.getShape(proj)[1];
-    var reshaped = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(reshaped);
-    try mlx.check(mlx.mlx_reshape(&reshaped, proj, &[_]c_int{ 1, seq, @intCast(n_heads), @intCast(head_dim) }, 4, s));
-    const normed = try rmsNormFn(reshaped, norm_w, eps, s);
-    defer _ = mlx.mlx_array_free(normed);
-    var transposed = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_transpose_axes(&transposed, normed, &[_]c_int{ 0, 2, 1, 3 }, 4, s));
-    if (!apply_rope) return transposed;
-    defer _ = mlx.mlx_array_free(transposed);
-    var roped = mlx.mlx_array_new();
-    const none = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(none);
-    try mlx.check(mlx.mlx_fast_rope(&roped, transposed, @intCast(head_dim), traditional, mlx.mlx_optional_float.some(rope_theta), 1.0, @intCast(rope_offset), none, s));
-    return roped;
-}
-
-fn finishHeadsNoNorm(proj: mlx.mlx_array, n_heads: u32, head_dim: u32, s: mlx.mlx_stream) !mlx.mlx_array {
-    const seq = mlx.getShape(proj)[1];
-    var reshaped = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(reshaped);
-    try mlx.check(mlx.mlx_reshape(&reshaped, proj, &[_]c_int{ 1, seq, @intCast(n_heads), @intCast(head_dim) }, 4, s));
-    var transposed = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_transpose_axes(&transposed, reshaped, &[_]c_int{ 0, 2, 1, 3 }, 4, s));
-    return transposed;
-}
-
-fn projectHeads(
-    x: mlx.mlx_array,
-    lin: *const DflashLinear,
     norm_w: mlx.mlx_array,
     n_heads: u32,
     head_dim: u32,
@@ -1670,10 +1670,8 @@ fn projectHeads(
     rope_traditional: bool,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
-    const proj = try lin.apply(x, s);
-    defer _ = mlx.mlx_array_free(proj);
-    const xsh = mlx.getShape(x);
-    const hs = [_]c_int{ xsh[0], xsh[1], @intCast(n_heads), @intCast(head_dim) };
+    const psh = mlx.getShape(proj);
+    const hs = [_]c_int{ psh[0], psh[1], @intCast(n_heads), @intCast(head_dim) };
     var reshaped = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(reshaped);
     try mlx.check(mlx.mlx_reshape(&reshaped, proj, &hs, 4, s));
@@ -1700,6 +1698,25 @@ fn projectHeads(
         s,
     ));
     return roped;
+}
+
+/// Project x through `lin`, then reshape, norm, transpose, and RoPE via `finishHeads`.
+fn projectHeads(
+    x: mlx.mlx_array,
+    lin: *const DflashLinear,
+    norm_w: mlx.mlx_array,
+    n_heads: u32,
+    head_dim: u32,
+    eps: f32,
+    theta: f32,
+    rope_offset: usize,
+    apply_rope: bool,
+    rope_traditional: bool,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    const proj = try lin.apply(x, s);
+    defer _ = mlx.mlx_array_free(proj);
+    return finishHeads(proj, norm_w, n_heads, head_dim, eps, theta, rope_offset, apply_rope, rope_traditional, s);
 }
 
 /// Additive attention bias `[1, 1, q_len, kv_len]` for one assistant layer,
@@ -2506,6 +2523,90 @@ fn softmaxShare(scores: []const f32, i: usize) f32 {
 /// `blk_hidden` is the POST-final-norm block hidden `[1, bs, H]` (row 0 =
 /// anchor, dropped here — the reference's `logits_start=1`); `draft_logits`
 /// already has the anchor row dropped (`[1, m, V]`).
+pub fn selectPath(
+    allocator: std.mem.Allocator,
+    sel: *const Selector,
+    top_k: u32,
+    blk_hidden: mlx.mlx_array,
+    draft_logits: mlx.mlx_array,
+    anchor_id: u32,
+    temperature: f32,
+    rand: std.Random,
+    s: mlx.mlx_stream,
+) !SelectedPath {
+    var lat = try lattice(allocator, sel, top_k, blk_hidden, draft_logits, anchor_id, s);
+    defer lat.deinit(allocator);
+    const m = lat.m;
+    const k = lat.k;
+    const cand_data = lat.cands;
+    const unary_data = lat.unary;
+    const e0_data = lat.e0;
+    const e_data: ?[]const f32 = if (lat.e.len > 0) lat.e else null;
+
+    const stochastic = temperature > 0;
+    var out = SelectedPath{
+        .ids = try allocator.alloc(u32, m),
+        .chosen_idx = undefined,
+        .cand_ids = undefined,
+        .q = null,
+        .conf = undefined,
+    };
+    errdefer allocator.free(out.ids);
+    out.chosen_idx = try allocator.alloc(u32, m);
+    errdefer allocator.free(out.chosen_idx);
+    out.cand_ids = try allocator.alloc(i32, m * k);
+    errdefer allocator.free(out.cand_ids);
+    @memcpy(out.cand_ids, cand_data[0 .. m * k]);
+    out.conf = try allocator.alloc(f32, m);
+    errdefer allocator.free(out.conf);
+    if (stochastic) out.q = try allocator.alloc(f32, m * k);
+
+    var scores_buf: [64]f32 = undefined; // top_k is 16 on the real checkpoint
+    std.debug.assert(k <= scores_buf.len);
+    var prev_idx: usize = 0;
+    var t: usize = 0;
+    while (t < m) : (t += 1) {
+        const scores = scores_buf[0..k];
+        for (scores, 0..) |*sc, j| {
+            const edge = if (t == 0) e0_data[j] else e_data.?[(t - 1) * k * k + prev_idx * k + j];
+            sc.* = unary_data[t * k + j] + edge;
+        }
+        var choice: usize = 0;
+        if (!stochastic) {
+            for (scores, 0..) |sc, j| {
+                if (sc > scores[choice]) choice = j;
+            }
+        } else {
+            // Reference `_sampling_probs(scores, temperature)`: f32 softmax
+            // over the candidate set — no top-p/top-k inside the selector.
+            var mx: f32 = -std.math.inf(f32);
+            for (scores) |sc| mx = @max(mx, sc);
+            var total: f32 = 0;
+            const q_row = out.q.?[t * k .. (t + 1) * k];
+            for (scores, q_row) |sc, *qv| {
+                qv.* = @exp((sc - mx) / temperature);
+                total += qv.*;
+            }
+            for (q_row) |*qv| qv.* /= total;
+            const u = rand.float(f32);
+            var acc: f32 = 0;
+            choice = k - 1;
+            for (q_row, 0..) |qv, j| {
+                acc += qv;
+                if (u < acc) {
+                    choice = j;
+                    break;
+                }
+            }
+        }
+        out.ids[t] = @intCast(cand_data[t * k + choice]);
+        out.chosen_idx[t] = @intCast(choice);
+        out.conf[t] = if (stochastic) out.q.?[t * k + choice] else softmaxShare(scores, choice);
+        prev_idx = choice;
+    }
+    return out;
+}
+
 
 pub const RERANK_SELECT_SOURCE = kernelSource("kernels/spec/dflash_rerank_select.metal");
 pub const RERANK_SHORTLIST_K: usize = 32;
@@ -2513,6 +2614,9 @@ var rerank_select_kernel: ?mlx.mlx_fast_metal_kernel = null;
 const RerankSelectKey = struct { m: c_int, k: c_int, rk: c_int, h: c_int, rank: c_int, bits: c_int, gs: c_int, dt: mlx.mlx_dtype };
 var rerank_select_cfgs: std.AutoHashMapUnmanaged(RerankSelectKey, mlx.mlx_fast_metal_kernel_config) = .{};
 
+/// Fused 1-launch exact trunk lm_head rescore of `rk` coarse candidates, top-`k`
+/// selection, selector codebook edge scoring against the chosen predecessor, and
+/// greedy path trace into `[1, m]` int32.
 pub fn rerankSelectApply(
     x: mlx.mlx_array,
     hp: mlx.mlx_array,
@@ -2618,90 +2722,6 @@ pub fn selectPathLazyRerank(
     return rerankSelectApply(hidden_rows, hp, cands, target.lm_head_w, target.lm_head_s, target.lm_head_b, sel.pred_codebook, sel.succ_codebook, aid_arr, m, k, RERANK_SHORTLIST_K, hidden, rank, head_qp.bits, head_qp.group_size, s);
 }
 
-pub fn selectPath(
-    allocator: std.mem.Allocator,
-    sel: *const Selector,
-    top_k: u32,
-    blk_hidden: mlx.mlx_array,
-    draft_logits: mlx.mlx_array,
-    anchor_id: u32,
-    temperature: f32,
-    rand: std.Random,
-    s: mlx.mlx_stream,
-) !SelectedPath {
-    var lat = try lattice(allocator, sel, top_k, blk_hidden, draft_logits, anchor_id, s);
-    defer lat.deinit(allocator);
-    const m = lat.m;
-    const k = lat.k;
-    const cand_data = lat.cands;
-    const unary_data = lat.unary;
-    const e0_data = lat.e0;
-    const e_data: ?[]const f32 = if (lat.e.len > 0) lat.e else null;
-
-    const stochastic = temperature > 0;
-    var out = SelectedPath{
-        .ids = try allocator.alloc(u32, m),
-        .chosen_idx = undefined,
-        .cand_ids = undefined,
-        .q = null,
-        .conf = undefined,
-    };
-    errdefer allocator.free(out.ids);
-    out.chosen_idx = try allocator.alloc(u32, m);
-    errdefer allocator.free(out.chosen_idx);
-    out.cand_ids = try allocator.alloc(i32, m * k);
-    errdefer allocator.free(out.cand_ids);
-    @memcpy(out.cand_ids, cand_data[0 .. m * k]);
-    out.conf = try allocator.alloc(f32, m);
-    errdefer allocator.free(out.conf);
-    if (stochastic) out.q = try allocator.alloc(f32, m * k);
-
-    var scores_buf: [64]f32 = undefined; // top_k is 16 on the real checkpoint
-    std.debug.assert(k <= scores_buf.len);
-    var prev_idx: usize = 0;
-    var t: usize = 0;
-    while (t < m) : (t += 1) {
-        const scores = scores_buf[0..k];
-        for (scores, 0..) |*sc, j| {
-            const edge = if (t == 0) e0_data[j] else e_data.?[(t - 1) * k * k + prev_idx * k + j];
-            sc.* = unary_data[t * k + j] + edge;
-        }
-        var choice: usize = 0;
-        if (!stochastic) {
-            for (scores, 0..) |sc, j| {
-                if (sc > scores[choice]) choice = j;
-            }
-        } else {
-            // Reference `_sampling_probs(scores, temperature)`: f32 softmax
-            // over the candidate set — no top-p/top-k inside the selector.
-            var mx: f32 = -std.math.inf(f32);
-            for (scores) |sc| mx = @max(mx, sc);
-            var total: f32 = 0;
-            const q_row = out.q.?[t * k .. (t + 1) * k];
-            for (scores, q_row) |sc, *qv| {
-                qv.* = @exp((sc - mx) / temperature);
-                total += qv.*;
-            }
-            for (q_row) |*qv| qv.* /= total;
-            const u = rand.float(f32);
-            var acc: f32 = 0;
-            choice = k - 1;
-            for (q_row, 0..) |qv, j| {
-                acc += qv;
-                if (u < acc) {
-                    choice = j;
-                    break;
-                }
-            }
-        }
-        out.ids[t] = @intCast(cand_data[t * k + choice]);
-        out.chosen_idx[t] = @intCast(choice);
-        out.conf[t] = if (stochastic) out.q.?[t * k + choice] else softmaxShare(scores, choice);
-        prev_idx = choice;
-    }
-    return out;
-}
-
 // ── Context append + block forward ──
 
 /// Project trunk captures through the encoder and append per-layer K/V for
@@ -2799,6 +2819,24 @@ pub fn encodeContext(model: *const DflashModel, captures: []const mlx.mlx_array)
     return rmsNormFn(projected, model.enc_norm, model.config.rms_norm_eps, s);
 }
 
+/// V path on an already-projected tensor: reshape + transpose, no norm, no RoPE.
+fn finishHeadsNoNorm(
+    proj: mlx.mlx_array,
+    n_heads: u32,
+    head_dim: u32,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    const psh = mlx.getShape(proj);
+    const hs = [_]c_int{ psh[0], psh[1], @intCast(n_heads), @intCast(head_dim) };
+    var reshaped = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(reshaped);
+    try mlx.check(mlx.mlx_reshape(&reshaped, proj, &hs, 4, s));
+    const perm = [_]c_int{ 0, 2, 1, 3 };
+    var transposed = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_transpose_axes(&transposed, reshaped, &perm, 4, s));
+    return transposed;
+}
+
 /// V path: project + reshape + transpose, no norm, no RoPE.
 fn projectHeadsNoNorm(
     x: mlx.mlx_array,
@@ -2809,15 +2847,7 @@ fn projectHeadsNoNorm(
 ) !mlx.mlx_array {
     const proj = try lin.apply(x, s);
     defer _ = mlx.mlx_array_free(proj);
-    const xsh = mlx.getShape(x);
-    const hs = [_]c_int{ xsh[0], xsh[1], @intCast(n_heads), @intCast(head_dim) };
-    var reshaped = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(reshaped);
-    try mlx.check(mlx.mlx_reshape(&reshaped, proj, &hs, 4, s));
-    const perm = [_]c_int{ 0, 2, 1, 3 };
-    var transposed = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_transpose_axes(&transposed, reshaped, &perm, 4, s));
-    return transposed;
+    return finishHeadsNoNorm(proj, n_heads, head_dim, s);
 }
 
 /// One assistant forward over the noise block. `noise_embeds` is the RAW
@@ -2846,6 +2876,21 @@ pub fn forwardBlock(
 
     var x = try toDrafterDtype(noise_embeds, model.enc_norm, s);
     errdefer _ = mlx.mlx_array_free(x);
+
+    // Build the exact sliding-window mask once for all sliding layers in the block.
+    const swa_skip: usize = @min(ctx_len, (anchor_pos -| (cfg.sliding_window - 1)) -| ctx.base_pos);
+    var has_swa = false;
+    for (model.layers) |*lw| if (lw.layer_type == .sliding_attention) {
+        has_swa = true;
+        break;
+    };
+    const shared_swa_mask: ?mlx.mlx_array = if (has_swa)
+        try buildBlockMask(.sliding_attention, ctx.base_pos + swa_skip, ctx_len - swa_skip, anchor_pos, q_len, cfg.sliding_window, cfg.is_causal, s)
+    else
+        null;
+    defer if (shared_swa_mask) |m| {
+        _ = mlx.mlx_array_free(m);
+    };
 
     for (model.layers, 0..) |*lw, li| {
         const normed = try rmsNormFn(x, lw.input_norm, cfg.rms_norm_eps, s);
@@ -2896,12 +2941,10 @@ pub fn forwardBlock(
 
         // Append block K/V into spare capacity; the view spans ctx + block.
         const view = try ctx.cache.update(@intCast(li), bk, bv, s, 0);
-        // A sliding layer never sees context before the window start. When causal,
-        // starting at `anchor_pos - (window - q_len)` keeps every block query inside
-        // `sliding_window` so SDPA runs its native `"causal"` path with no mask array.
-        const win_back: usize = if (cfg.is_causal and cfg.sliding_window > q_len) cfg.sliding_window - q_len else cfg.sliding_window - 1;
+        // A sliding layer never sees context before the first query's window:
+        // attend over the rest, so the cost stops growing with the context.
         const skip: usize = if (lw.layer_type == .sliding_attention)
-            @min(ctx_len, (anchor_pos -| win_back) -| ctx.base_pos)
+            @min(ctx_len, (anchor_pos -| (cfg.sliding_window - 1)) -| ctx.base_pos)
         else
             0;
         var kv_k = view.k;
@@ -2921,10 +2964,7 @@ pub fn forwardBlock(
             kv_v = cut[1];
         }
 
-        const mask = try buildBlockMask(lw.layer_type, ctx.base_pos + skip, ctx_len - skip, anchor_pos, q_len, cfg.sliding_window, cfg.is_causal, s);
-        defer if (mask) |m| {
-            _ = mlx.mlx_array_free(m);
-        };
+        const mask = if (lw.layer_type == .sliding_attention) shared_swa_mask else null;
 
         var attn_out = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(attn_out);
@@ -5237,4 +5277,187 @@ test "dflash topKRows: split-K takes the draft widths that fit in half the GPU's
     try testing.expect(!splitTopKWins(10, 16));
     try testing.expect(splitTopKWins(15, 40));
     try testing.expect(splitTopKWins(15, 0));
+}
+
+
+test "dflash: fused qkv, kv, and gate_up row views match separate projections" {
+    if (mlx.noGpuBackend()) return;
+    const allocator = testing.allocator;
+    const s = mlx.gpuStream();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [512]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const dir_path = dir_buf[0..dir_len];
+    try TinyFix.writeAssistant(io, tmp.dir, dir_path, s);
+
+    var m = try loadDflashQuant(io, allocator, s, dir_path, 4);
+    defer m.deinit();
+
+    const lw = &m.layers[0];
+    try testing.expect(lw.qkv != null);
+    try testing.expect(lw.kv != null);
+    try testing.expect(lw.gate_up != null);
+
+    var x = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x);
+    var seed_vals: [4 * TinyFix.HIDDEN]f32 = undefined;
+    for (&seed_vals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 17)) - 8)) * 0.1;
+    const x_f32 = mlx.mlx_array_new_data(&seed_vals, &[_]c_int{ 1, 4, TinyFix.HIDDEN }, 3, .float32);
+    defer _ = mlx.mlx_array_free(x_f32);
+    try mlx.check(mlx.mlx_astype(&x, x_f32, .bfloat16, s));
+
+    // Fused qkv slices equal separate q/k/v views; kv slices equal separate k/v views.
+    const qkv_all = try lw.qkv.?.apply(x, s);
+    defer _ = mlx.mlx_array_free(qkv_all);
+    const kv_all = try lw.kv.?.apply(x, s);
+    defer _ = mlx.mlx_array_free(kv_all);
+    const q_sep = try lw.q.apply(x, s);
+    defer _ = mlx.mlx_array_free(q_sep);
+    const k_sep = try lw.k.apply(x, s);
+    defer _ = mlx.mlx_array_free(k_sep);
+    const v_sep = try lw.v.apply(x, s);
+    defer _ = mlx.mlx_array_free(v_sep);
+
+    const q_dim: c_int = @intCast(m.config.num_attention_heads * m.config.head_dim);
+    const kv_dim: c_int = @intCast(m.config.num_key_value_heads * m.config.head_dim);
+    var q_sl = mlx.mlx_array_new(); defer _ = mlx.mlx_array_free(q_sl);
+    var k_sl = mlx.mlx_array_new(); defer _ = mlx.mlx_array_free(k_sl);
+    var v_sl = mlx.mlx_array_new(); defer _ = mlx.mlx_array_free(v_sl);
+    var k_kv = mlx.mlx_array_new(); defer _ = mlx.mlx_array_free(k_kv);
+    var v_kv = mlx.mlx_array_new(); defer _ = mlx.mlx_array_free(v_kv);
+    try mlx.check(mlx.mlx_slice(&q_sl, qkv_all, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, 4, q_dim }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+    try mlx.check(mlx.mlx_slice(&k_sl, qkv_all, &[_]c_int{ 0, 0, q_dim }, 3, &[_]c_int{ 1, 4, q_dim + kv_dim }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+    try mlx.check(mlx.mlx_slice(&v_sl, qkv_all, &[_]c_int{ 0, 0, q_dim + kv_dim }, 3, &[_]c_int{ 1, 4, q_dim + 2 * kv_dim }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+    try mlx.check(mlx.mlx_slice(&k_kv, kv_all, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, 4, kv_dim }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+    try mlx.check(mlx.mlx_slice(&v_kv, kv_all, &[_]c_int{ 0, 0, kv_dim }, 3, &[_]c_int{ 1, 4, 2 * kv_dim }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+
+    const gu_all = try lw.gate_up.?.apply(x, s);
+    defer _ = mlx.mlx_array_free(gu_all);
+    const g_sep = try lw.gate.apply(x, s);
+    defer _ = mlx.mlx_array_free(g_sep);
+    const u_sep = try lw.up.apply(x, s);
+    defer _ = mlx.mlx_array_free(u_sep);
+    const inter: c_int = @intCast(m.config.intermediate_size);
+    var g_sl = mlx.mlx_array_new(); defer _ = mlx.mlx_array_free(g_sl);
+    var u_sl = mlx.mlx_array_new(); defer _ = mlx.mlx_array_free(u_sl);
+    try mlx.check(mlx.mlx_slice(&g_sl, gu_all, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, 4, inter }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+    try mlx.check(mlx.mlx_slice(&u_sl, gu_all, &[_]c_int{ 0, 0, inter }, 3, &[_]c_int{ 1, 4, 2 * inter }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+
+    inline for (.{
+        .{ q_sl, q_sep },
+        .{ k_sl, k_sep },
+        .{ v_sl, v_sep },
+        .{ k_kv, k_sep },
+        .{ v_kv, v_sep },
+        .{ g_sl, g_sep },
+        .{ u_sl, u_sep },
+    }) |pair| {
+        var a32 = mlx.mlx_array_new(); defer _ = mlx.mlx_array_free(a32);
+        var b32 = mlx.mlx_array_new(); defer _ = mlx.mlx_array_free(b32);
+        try mlx.check(mlx.mlx_astype(&a32, pair[0], .float32, s));
+        try mlx.check(mlx.mlx_astype(&b32, pair[1], .float32, s));
+        try mlx.check(mlx.mlx_array_eval(a32));
+        try mlx.check(mlx.mlx_array_eval(b32));
+        const n_el = mlx.mlx_array_size(a32);
+        const ap = mlx.mlx_array_data_float32(a32).?[0..n_el];
+        const bp = mlx.mlx_array_data_float32(b32).?[0..n_el];
+        var max_d: f32 = 0;
+        for (ap, bp) |av, bv| max_d = @max(max_d, @abs(av - bv));
+        try testing.expect(max_d < 1e-2);
+    }
+}
+
+test "dflash: rerankSelectApply matches CPU selectPath when true top-K lies inside the shortlist" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const s = mlx.gpuStream();
+    const M: usize = 4;
+    const V: usize = 32;
+    const K: usize = 8;
+    const RK: usize = 32;
+    const H: usize = 128;
+    const RANK: usize = 32;
+    var prng = std.Random.DefaultPrng.init(42);
+    const rng = prng.random();
+
+    // Random bf16 lm_head [V, H], quantized to 6-bit/gs64 so trunk logits are exact quantized_matmul.
+    var w_f32: [V * H]f32 = undefined;
+    for (&w_f32) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 0.2;
+    const w_raw = mlx.mlx_array_new_data(&w_f32, &[_]c_int{ V, H }, 2, .float32);
+    defer _ = mlx.mlx_array_free(w_raw);
+    var w_bf = mlx.mlx_array_new(); defer _ = mlx.mlx_array_free(w_bf);
+    try mlx.check(mlx.mlx_astype(&w_bf, w_raw, .bfloat16, s));
+    var qparts = mlx.mlx_vector_array_new(); defer _ = mlx.mlx_vector_array_free(qparts);
+    try mlx.check(mlx.mlx_quantize(&qparts, w_bf, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(6), "affine", .{ .ctx = null }, s));
+    var lm_w = mlx.mlx_array_new(); defer _ = mlx.mlx_array_free(lm_w);
+    var lm_s = mlx.mlx_array_new(); defer _ = mlx.mlx_array_free(lm_s);
+    var lm_b = mlx.mlx_array_new(); defer _ = mlx.mlx_array_free(lm_b);
+    try mlx.check(mlx.mlx_vector_array_get(&lm_w, qparts, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&lm_s, qparts, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&lm_b, qparts, 2));
+
+    var blk_f32: [(M + 1) * H]f32 = undefined;
+    for (&blk_f32) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 0.5;
+    const blk_raw = mlx.mlx_array_new_data(&blk_f32, &[_]c_int{ 1, M + 1, H }, 3, .float32);
+    defer _ = mlx.mlx_array_free(blk_raw);
+    var blk_h = mlx.mlx_array_new(); defer _ = mlx.mlx_array_free(blk_h);
+    try mlx.check(mlx.mlx_astype(&blk_h, blk_raw, .bfloat16, s));
+
+    var x_rows = mlx.mlx_array_new(); defer _ = mlx.mlx_array_free(x_rows);
+    try mlx.check(mlx.mlx_slice(&x_rows, blk_h, &[_]c_int{ 0, 1, 0 }, 3, &[_]c_int{ 1, M + 1, H }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+    var logits = mlx.mlx_array_new(); defer _ = mlx.mlx_array_free(logits);
+    try mlx.check(mlx.mlx_quantized_matmul(&logits, x_rows, lm_w, lm_s, lm_b, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(6), "affine", s));
+
+    var cb_f32: [V * RANK]f32 = undefined;
+    for (&cb_f32) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 0.3;
+    const pred_raw = mlx.mlx_array_new_data(&cb_f32, &[_]c_int{ V, RANK }, 2, .float32);
+    defer _ = mlx.mlx_array_free(pred_raw);
+    var pred_cb = mlx.mlx_array_new(); defer _ = mlx.mlx_array_free(pred_cb);
+    try mlx.check(mlx.mlx_astype(&pred_cb, pred_raw, .bfloat16, s));
+
+    for (&cb_f32) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 0.3;
+    const succ_raw = mlx.mlx_array_new_data(&cb_f32, &[_]c_int{ V, RANK }, 2, .float32);
+    defer _ = mlx.mlx_array_free(succ_raw);
+    var succ_cb = mlx.mlx_array_new(); defer _ = mlx.mlx_array_free(succ_cb);
+    try mlx.check(mlx.mlx_astype(&succ_cb, succ_raw, .bfloat16, s));
+
+    var hp_w_f32: [H * RANK]f32 = undefined;
+    for (&hp_w_f32) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 0.1;
+    const hp_raw = mlx.mlx_array_new_data(&hp_w_f32, &[_]c_int{ H, RANK }, 2, .float32);
+    defer _ = mlx.mlx_array_free(hp_raw);
+    var hp_w = mlx.mlx_array_new(); defer _ = mlx.mlx_array_free(hp_w);
+    try mlx.check(mlx.mlx_astype(&hp_w, hp_raw, .bfloat16, s));
+
+    const sel = Selector{
+        .pred_codebook = pred_cb,
+        .succ_codebook = succ_cb,
+        .hidden_projection = .{ .w = hp_w, .scales = mlx.mlx_array_new(), .biases = mlx.mlx_array_new() },
+    };
+    defer {
+        _ = mlx.mlx_array_free(sel.hidden_projection.scales);
+        _ = mlx.mlx_array_free(sel.hidden_projection.biases);
+    }
+
+    const anchor_id: u32 = 5;
+    var cpu = try selectPath(allocator, &sel, K, blk_h, logits, anchor_id, 0.0, rng, s);
+    defer cpu.deinit(allocator);
+
+    // Shortlist containing all V = 32 vocab ids so the true top-K is guaranteed inside RK = 32.
+    var cands_data: [M * RK]i32 = undefined;
+    for (0..M) |t| for (0..RK) |j| { cands_data[t * RK + j] = @intCast(j); };
+    const cands = mlx.mlx_array_new_data(&cands_data, &[_]c_int{ 1, M, RK }, 3, .int32);
+    defer _ = mlx.mlx_array_free(cands);
+    const hp = try sel.hidden_projection.apply(x_rows, s);
+    defer _ = mlx.mlx_array_free(hp);
+    const aid: i32 = @intCast(anchor_id);
+    const aid_arr = mlx.mlx_array_new_data(&aid, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(aid_arr);
+
+    const gpu = try rerankSelectApply(x_rows, hp, cands, lm_w, lm_s, lm_b, pred_cb, succ_cb, aid_arr, M, K, RK, H, RANK, 6, 64, s);
+    defer _ = mlx.mlx_array_free(gpu);
+    try mlx.check(mlx.mlx_array_eval(gpu));
+    const got = mlx.mlx_array_data_int32(gpu).?[0..M];
+    for (0..M) |t| try testing.expectEqual(@as(i32, @intCast(cpu.ids[t])), got[t]);
 }

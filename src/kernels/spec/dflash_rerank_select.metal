@@ -1,9 +1,10 @@
 // Fused exact trunk lm_head rescore + exact top-K + DFlash2 selector edge dot + greedy path trace.
 // 1 threadgroup of K * 32 threads (K simdgroups of 32 lanes, K <= 32, RK <= 32):
 //   1. Rescore all RK coarse candidates through the quantized trunk lm_head (arbitrary BITS, GS).
-//   2. Select the exact top-K candidates by trunk unary logit.
+//   2. Select the exact top-K distinct candidates by trunk unary logit (NaNs lose to finite values;
+//      ties break to the lowest candidate slot; all-NaN falls back to lowest unused slot).
 //   3. Compute exact selector edge dot product against the single chosen previous token only.
-//   4. Emit greedy token id for each block position t = 0..M-1.
+//   4. Emit greedy token id for each block position t = 0..M-1 (NaNs lose; ties break to lowest slot).
 uint sg = simdgroup_index_in_threadgroup;
 uint lane = thread_index_in_simdgroup;
 threadgroup float sh_unary[32];
@@ -51,16 +52,25 @@ for (uint t = 0; t < M; ++t) {
         uint used = 0;
         for (uint out_i = 0; out_i < K; ++out_i) {
             uint bi = 0;
+            bool has_unused = false;
+            bool has_valid = false;
             float bv = -INFINITY;
             for (uint j = 0; j < RK; ++j) {
-                if (((used >> j) & 1u) == 0 && sh_unary[j] > bv) {
-                    bv = sh_unary[j];
+                if (((used >> j) & 1u) != 0) continue;
+                if (!has_unused) {
                     bi = j;
+                    has_unused = true;
+                }
+                float v = sh_unary[j];
+                if (!isnan(v) && (!has_valid || v > bv)) {
+                    bv = v;
+                    bi = j;
+                    has_valid = true;
                 }
             }
             used |= (1u << bi);
             sh_top[out_i] = cands[t * RK + bi];
-            sh_top_u[out_i] = bv;
+            sh_top_u[out_i] = has_valid ? bv : -INFINITY;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -82,11 +92,14 @@ for (uint t = 0; t < M; ++t) {
 
     if (sg == 0 && lane == 0) {
         uint win = 0;
-        float best = sh_scores[0];
-        for (uint j = 1; j < K; ++j) {
-            if (sh_scores[j] > best) {
-                best = sh_scores[j];
+        bool has_valid = false;
+        float best = -INFINITY;
+        for (uint j = 0; j < K; ++j) {
+            float v = sh_scores[j];
+            if (!isnan(v) && (!has_valid || v > best)) {
+                best = v;
                 win = j;
+                has_valid = true;
             }
         }
         int tok = sh_top[win];
