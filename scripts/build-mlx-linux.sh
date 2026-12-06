@@ -79,19 +79,6 @@ done
 }
 mkdir -p "$WORK"
 
-# ── libjinja for Linux (ELF objects; the committed libjinja.a is Mach-O) ──
-echo "== build lib/jinja_cpp/libjinja-linux.a"
-mkdir -p "$WORK/jinja"
-for f in caps lexer parser runtime jinja_string value jinja_wrapper; do
-  "$ZIG" c++ -std=c++17 -O2 -DNDEBUG ${ZIG_CPU:+-mcpu=$ZIG_CPU} -I "$ROOT/lib/jinja_cpp" \
-    -c "$ROOT/lib/jinja_cpp/$f.cpp" -o "$WORK/jinja/$f.o"
-done
-# Deterministic, and replaced only when its bytes change: zig keys a linked archive on the
-# file itself, so rewriting an identical one recompiles all of mlx-serve.
-rm -f "$WORK/libjinja-linux.a"
-ar rcsD "$WORK/libjinja-linux.a" "$WORK/jinja/"*.o
-cmp -s "$WORK/libjinja-linux.a" "$ROOT/lib/jinja_cpp/libjinja-linux.a" || cp "$WORK/libjinja-linux.a" "$ROOT/lib/jinja_cpp/"
-
 # Idempotent: the stage stamp names every input (pins, backend, GPU targets, the
 # patches and this script), so a matching stage (a CI cache hit) skips the build.
 WANT="mlx=$MLX_COMMIT mlxc=$(git -C "$MLXC_SRC" rev-parse HEAD) target=$MLX_VERSION backend=$MLX_BACKEND cuda_arch=${MLX_CUDA_ARCHITECTURES:-native} inputs=$(cat "$ROOT"/patches/mlx*.patch "${BASH_SOURCE[0]}" | sha256sum | cut -c1-12)"

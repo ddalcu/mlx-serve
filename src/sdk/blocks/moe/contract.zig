@@ -21,6 +21,8 @@
 //! takes 16 rows or more, so the registration's mapped rows are tokens of four routed rows.
 //! `ubench_stream_wide` (a read-ceiling probe, not served) is held exact as integers.
 //! Known issues: e4m3_nan_code (the NVFP4 kernels whose x feeds every output), act2_drops_nan, limit_drops_nan.
+//! CUDA twins (`router_softmax.cu`, `expert_sum.cu`, `gguf/cuda/gather_swiglu.cu`): no rig yet, not registered; their tests
+//! (`router_kernel.zig`, `expert_sum.zig`, `gatherSwiGLU` in `gguf/kernels.zig`) pin them to the op chain on CUDA.
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");

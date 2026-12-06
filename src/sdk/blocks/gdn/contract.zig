@@ -5,7 +5,8 @@
 //! forward-error allowance (`host.Val`): the reference rounds the conv, MLX's sigmoid, the norms, the gate and the
 //! state where the kernels round, and carries the fast-math exp / log and fp32 errors. A kernel writing two dtypes
 //! registers once per dtype. M1 and up; K1S's 1024-thread build runs on NAX only, the fold probes its limit.
-//! CUDA twins (`gated_delta*.cu`): no rig yet, not registered.
+//! CUDA twins (`gated_delta*.cu`, `gdn_prework.cu`, `gdn_normgate.cu`): no rig yet, not registered; `decode_fused_test.zig`
+//! holds the prework and norm-gate to one rounding step of the op chain on CUDA.
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");

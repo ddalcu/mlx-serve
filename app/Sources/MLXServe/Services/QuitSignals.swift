@@ -8,7 +8,7 @@ enum QuitSignals {
 
     /// Keep the returned sources alive: a released source stops delivering.
     static func install(_ signals: [Int32] = quitting,
-                        onSignal: @escaping () -> Void = { NSApp.terminate(nil) }) -> [DispatchSourceSignal] {
+                        onSignal: @escaping () -> Void = { quit() }) -> [DispatchSourceSignal] {
         signals.map { sig in
             signal(sig, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
@@ -16,5 +16,14 @@ enum QuitSignals {
             source.resume()
             return source
         }
+    }
+
+    /// `terminate` returns only when AppKit refused it (an open sheet blocks it without asking the delegate); a
+    /// signal is not a request the UI can turn down, so run the teardown `terminate` would have and exit.
+    static func quit(terminate: () -> Void = { NSApp.terminate(nil) },
+                     exit: () -> Void = { Darwin.exit(0) }) {
+        terminate()
+        NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: NSApp)
+        exit()
     }
 }

@@ -480,20 +480,6 @@ test "auto-context never sizes past the ceiling as weights grow" {
     try t.expectEqual(@as(u32, 1024), safeContextForBudget(ceiling, ceiling, reserve, per_tok, 262144));
 }
 
-test "slotFixedKvBytes: a MiMo slot bills its sliding rings at keep + one chunk of rows, and the window it keeps at the prompt's end" {
-    const t = std.testing;
-    // Layer 3 global (4 KV heads), layers 0-2 sliding (8 KV heads).
-    const mimo: model_mod.ModelConfig = .{ .model_type = "mimo_v2", .num_hidden_layers = 4, .head_dim = 192, .v_head_dim = 128, .num_key_value_heads = 8, .num_global_key_value_heads = 4, .sliding_window = 128, .sliding_window_pattern = 4 };
-    const rows: u64 = 128 + model_mod.ModelConfig.SLIDING_RING_SLACK + 8192 + @import("../../../sdk/config/sliding_ring.zig").tailRows(128);
-    try t.expectEqual(3 * 8 * (192 + 128) * 2 * rows, slotFixedKvBytes(&mimo, 16, 8192));
-    try t.expectEqual(kvBytesPerTokenAtBits(3 * 8 * (192 + 128) * 2, 8) * rows, slotFixedKvBytes(&mimo, 8, 8192));
-    // The admission guard bills them on an ungated arch too.
-    try t.expectEqual(slotFixedKvBytes(&mimo, 16, 8192), prefillRequestTerms(&mimo, 50_000, 1024, 16, 8192, .{}).slot_fixed_kv_bytes);
-    // Every other arch keeps its old fixed term.
-    const llama: model_mod.ModelConfig = .{ .model_type = "llama" };
-    try t.expectEqual(llama.qsaRingBytes(), slotFixedKvBytes(&llama, 16, 8192));
-}
-
 test "sliding layers keep a ring: released laguna, gpt_oss and gemma4 configs bill their full layers per token, the rings per slot" {
     const t = std.testing;
     const both = @import("../plugin/both.zig");

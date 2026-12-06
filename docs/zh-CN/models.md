@@ -10,15 +10,12 @@
 | **Muse-Glimmer** | `muse_glimmer` | Meta 的 Muse-Glimmer-30B（[4-bit](https://huggingface.co/ddalcu/Muse-Glimmer-30B-MLX-Serve-4bit) / [8-bit](https://huggingface.co/ddalcu/Muse-Glimmer-30B-MLX-Serve-8bit)，内置 DFlash 配套草稿模型，M4 Max 上最高 75 tok/s） | Harmony 频道 + ATEM 工具 | Muse ViT（图像） |
 | **Ling 3.0** | `bailing_hybrid` | inclusionAI Ling 3.0，例如 `rapid-mlx/Ling-3.0-tiny-MLX-4bit`（4.2 GB，KDA + MLA 混合 MoE） | GLM 标签，思考默认开启 | -- |
 | **DeepSeek V4 Flash** | `deepseek_v4` | DeepSeek-V4-Flash-0731（284B-A13B，1M ctx）—— safetensors 版本用**原生 MLX**，`.gguf` 用内置 [ds4](https://github.com/antirez/ds4) | DSV4 + DSML 工具 | -- |
-| **Inkling Small** | `inkling_mm_model` | Thinking Machines Inkling Small（276B-A12B MoE，2-bit） | 无 role 的频道消息 | -- |
-| **Hunyuan 3** | `hy_v3` | `Hy3-295B-Instruct`（295B-A21B MoE，2-bit） | Hunyuan 标签 | -- |
 | **Laguna** | `laguna` | poolside Laguna S 2.1 / XS（117.6B-A8.5B MoE 编码模型，nvfp4） | GLM 标签，预先打开的 think | -- |
 | **Nemotron-H** | `nemotron_h` | Nemotron-3-Nano-4B | ChatML | -- |
 | **LFM2 / LFM2.5** | `lfm2`, `lfm2_vl` | LFM2.5-2.6B（8-bit、bf16、nvfp4、mxfp4），LFM2.5-VL 3B / 1.6B | ChatML，Python 风格工具调用 | SigLIP2，大图切片 |
 | **Llama** | `llama` | Llama 3、Llama 3.1、Llama 3.2 | Llama-3 | -- |
 | **Mistral** | `mistral` | Mistral 7B Instruct v0.3 | Mistral 轮次 | -- |
-| **Laya**（类型化决策） | `laya` | `aac6fef/laya-multilingual-mlx`（mmBERT-base 编码器 + 决策头；`POST /v1/decisions`） | n/a | -- |
-| **Kev**（类型化决策） | `kev` | `aselea/Kev-4B-MLX-Serve-8bit`（Qwen3.5-4B + 指针头；`POST /v1/decisions`；由 `tests/convert_kev_weights.py` 生成） | n/a | -- |
+| **d1**（类型化决策） | `d1` | `LiquidAI/d1-2B-MLX-8bit` 与 d1-Omni-2B（LFM3，一次前向最多 16 个问题，支持多选与数值估计）、`LiquidAI/d1-3B`（bf16，LFM2.5-VL）；`POST /v1/decisions`，文本，d1-2B 还支持图片 | n/a | -- |
 | **嵌入** | `bert`, `gemma3_text`, `embedding_gemma2`, `qwen3` | bge、mxbai、EmbeddingGemma 1 和 2（2：768 维，`dimensions` 可低至 128，8192 个 token，文本、图片和视频）、Qwen3-Embedding（池化方式从检查点读取） | n/a | EmbeddingGemma 2：SigLIP（图片、视频） |
 | **其它一切以 GGUF 形式** | 通过内置 llama.cpp | HuggingFace 上任何 `.gguf` | 按模板 | -- |
 

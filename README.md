@@ -72,15 +72,16 @@ Thousands more run too: any MLX model with a supported architecture, and any GGU
 
 ## Speed
 
-Decode speed in v26.11.4 on an M5 Ultra with 256 GB, on a code prompt, with speculative decoding on:
+Decode speed in v26.12.2 on an M5 Ultra with 256 GB, on a code prompt, with speculative decoding on:
 
 | Model | Tokens per second |
 |---|---:|
-| Qwen3.6 35B-A3B, 4-bit | 436 |
-| Qwen3.8 27B, 4-bit | 250 |
-| Gemma 4 E4B, 4-bit | 197 |
-| Gemma 4 26B-A4B, 4-bit | 186 |
-| Qwen3.8-Flash-Next, 4.7 bits | 164 |
+| Qwen3.6 35B-A3B, 4-bit | 457 |
+| Qwen3.8 27B, 4-bit | 252 |
+| Qwen4 35B-A3B, 8-bit | 236 |
+| Gemma 4 E4B, 4-bit | 199 |
+| Gemma 4 26B-A4B, 4-bit | 188 |
+| Qwen3.8-Flash-Next, 4.7 bits | 155 |
 
 On an M4 Max, the same models decode 10% to 47% faster than they did in v26.8. Every release is measured the same way in [benchmarks.md](benchmarks.md); speculative decoding and tuning are in [docs/performance.md](docs/performance.md).
 
@@ -119,7 +120,7 @@ Thank you also to everyone who sends code, reports and ideas. The [contributors 
 
 ## Acknowledgements
 
-mlx-serve builds on [MLX](https://github.com/ml-explore/mlx), [mlx-c](https://github.com/ml-explore/mlx-c), [mlx-lm](https://github.com/ml-explore/mlx-lm), [llama.cpp](https://github.com/ggerganov/llama.cpp), [antirez/ds4](https://github.com/antirez/ds4), [mlx-stream](https://github.com/davidtai/mlx-stream), [Sushi](https://github.com/beamivalice/sushi), [jinja.cpp](https://github.com/wangzhaode/jinja.cpp), [nlohmann/json](https://github.com/nlohmann/json), [stb_image](https://github.com/nothings/stb), [libwebp](https://chromium.googlesource.com/webm/libwebp), [Hugging Face tokenizers](https://github.com/huggingface/tokenizers) and [Zig](https://ziglang.org). It runs the open models their authors published, and the app uses the [Anthropic](https://github.com/anthropics/swift-sdk) and [MCP](https://github.com/modelcontextprotocol/swift-sdk) Swift SDKs.
+mlx-serve builds on [MLX](https://github.com/ml-explore/mlx), [mlx-c](https://github.com/ml-explore/mlx-c), [mlx-lm](https://github.com/ml-explore/mlx-lm), [llama.cpp](https://github.com/ggerganov/llama.cpp), [antirez/ds4](https://github.com/antirez/ds4), [mlx-stream](https://github.com/davidtai/mlx-stream), [Sushi](https://github.com/beamivalice/sushi), [nlohmann/json](https://github.com/nlohmann/json), [stb_image](https://github.com/nothings/stb), [libwebp](https://chromium.googlesource.com/webm/libwebp), [Hugging Face tokenizers](https://github.com/huggingface/tokenizers) and [Zig](https://ziglang.org). It runs the open models their authors published, and the app uses the [Anthropic](https://github.com/anthropics/swift-sdk) and [MCP](https://github.com/modelcontextprotocol/swift-sdk) Swift SDKs.
 
 Licenses and required notices are in [NOTICE](NOTICE). If we missed you, please open a PR.
 

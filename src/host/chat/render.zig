@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const env = @import("../../env.zig");
-const jinja_c = @import("jinja_c");
+const template = @import("template/template.zig");
 const log = @import("../../sdk/util/log.zig");
 const os_mutex = @import("../../sdk/util/os_mutex.zig");
 const testing = std.testing;
@@ -61,14 +61,15 @@ pub fn renderChatTemplate(
     const in = try engineInput(arena, msgs, chat_config, tools_json, tool_choice_instruction, enable_thinking, effort);
     const tpl = chat_config.chat_template;
 
-    if (try renderJinja(allocator, in.messages, chat_config, in.tools_json, in.extra_json, in.empty_content)) |rendered| {
+    var diag = template.Diagnostic{};
+    if (try renderJinjaAt(allocator, in.messages, chat_config, in.tools_json, in.extra_json, in.empty_content, null, &diag)) |rendered| {
         defer allocator.free(rendered);
         return finishRendered(allocator, rendered, tpl, prefill, enable_thinking, tools_json != null);
     }
     // A template that rejects a system turn (Mistral v0.3's `default`: roles alternate from user) gets it inside the
     // first user turn: the generic format below speaks another family's turn markers.
     if (try systemInFirstUser(arena, in.messages)) |folded| {
-        if (try renderJinja(allocator, folded, chat_config, in.tools_json, in.extra_json, in.empty_content)) |rendered| {
+        if (try renderJinjaAt(allocator, folded, chat_config, in.tools_json, in.extra_json, in.empty_content, null, &diag)) |rendered| {
             defer allocator.free(rendered);
             if (lateFoldWarningId(tpl)) |id| log.warn("chat template {x:0>16} rejects a system turn; it is rendered inside the first user turn\n", .{id});
             return finishRendered(allocator, rendered, tpl, prefill, enable_thinking, tools_json != null);
@@ -80,8 +81,8 @@ pub fn renderChatTemplate(
     // tokens differ (Gemma 4's <|turn> vs the fallback's <start_of_turn>)
     // that means degenerate generation, so the downgrade must be visible
     // at the default log level.
-    if (jinja_c.jinja_last_error()) |e| {
-        log.warn("jinja render failed ({s}), falling back to generic chat format\n", .{std.mem.span(e)});
+    if (diag.len > 0) {
+        log.warn("jinja render failed ({s}), falling back to generic chat format\n", .{diag.message()});
     }
     const base = try fallbackFormatChat(allocator, msgs, chat_config, tools_json, tool_choice_instruction, enable_thinking);
     if (prefill) |partial| {
@@ -91,7 +92,7 @@ pub fn renderChatTemplate(
     return base;
 }
 
-/// What the engine renders for one request, after every host transform. `jinja_render_chat` gets `messages`
+/// What the engine renders for one request, after every host transform. `renderJinja` gets `messages`
 /// serialized with `empty_content`, `tools_json` and `extra_json`.
 pub const EngineInput = struct {
     messages: []const Message,
@@ -248,12 +249,12 @@ fn qwenLateSystemTemplate(allocator: std.mem.Allocator, tpl: []const u8) !?[]con
         \\            {{- raise_exception('System message must be at the beginning.') }}
         \\        {%- endif %}
     ;
-    for (templates) |template| {
-        if (!std.mem.eql(u8, tpl, template.source)) continue;
+    for (templates) |entry| {
+        if (!std.mem.eql(u8, tpl, entry.source)) continue;
         if (std.mem.count(u8, tpl, branch) != 1) return null;
         const replacement = try std.mem.concat(allocator, u8, &.{
             "{%- if message.role == \"system\" %}{%- if not loop.first %}{{- '<|im_start|>system\\n' + (",
-            template.content,
+            entry.content,
             ") + '<|im_end|>\\n' }}{%- endif %}",
         });
         defer allocator.free(replacement);
@@ -270,22 +271,40 @@ pub fn renderJinja(
     extra_json: []const u8,
     empty_content: EmptyContent,
 ) !?[]const u8 {
-    const json = try serializeMessagesJsonFor(allocator, messages, empty_content, config);
-    defer allocator.free(json);
-    const adapted = if (hasExtraSystemMessages(messages)) try qwenLateSystemTemplate(allocator, config.chat_template) else null;
-    defer if (adapted) |t| allocator.free(t);
-    const tpl = try allocator.dupeSentinel(u8, adapted orelse config.chat_template, 0);
-    defer allocator.free(tpl);
-    const msgs = try allocator.dupeSentinel(u8, json, 0);
-    defer allocator.free(msgs);
-    const extra = try allocator.dupeSentinel(u8, extra_json, 0);
-    defer allocator.free(extra);
-    const tools = if (tools_json) |t| try allocator.dupeSentinel(u8, t, 0) else null;
-    defer if (tools) |t| allocator.free(t);
-    var len: usize = 0;
-    const ptr = jinja_c.jinja_render_chat(tpl.ptr, msgs.ptr, if (tools) |t| t.ptr else null, extra.ptr, 1, &len) orelse return null;
-    defer jinja_c.jinja_str_free(ptr);
-    return try allocator.dupe(u8, ptr[0..len]);
+    return renderJinjaAt(allocator, messages, config, tools_json, extra_json, empty_content, null, null);
+}
+
+pub fn renderJinjaAt(
+    allocator: std.mem.Allocator,
+    messages: []const Message,
+    config: *const ChatConfig,
+    tools_json: ?[]const u8,
+    extra_json: []const u8,
+    empty_content: EmptyContent,
+    now_unix: ?i64,
+    diag_out: ?*template.Diagnostic,
+) !?[]const u8 {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const json = try serializeMessagesJsonFor(arena, messages, empty_content, config);
+    const adapted = if (hasExtraSystemMessages(messages)) try qwenLateSystemTemplate(arena, config.chat_template) else null;
+    var diag = template.Diagnostic{};
+    const rendered = template.renderJson(arena, .{
+        .template = adapted orelse config.chat_template,
+        .messages_json = json,
+        .tools_json = tools_json,
+        .extra_json = extra_json,
+        .add_generation_prompt = true,
+        .now_unix = now_unix,
+    }, &diag) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.TemplateSyntax, error.TemplateRaised, error.TemplateRuntime => {
+            if (diag_out) |d| d.* = diag;
+            return null;
+        },
+    };
+    return try allocator.dupe(u8, rendered);
 }
 
 /// Probe each distinct late-system boundary with the request's tools and kwargs.
@@ -429,12 +448,20 @@ fn templateReferencesToolRole(tpl: []const u8) bool {
 pub fn templateRendersToolTurn(allocator: std.mem.Allocator, tpl: []const u8) !bool {
     if (std.mem.indexOf(u8, tpl, "tool_calls") == null) return false;
     const marker = "__mlx_serve_tool_turn_probe__";
-    const tpl_z = try allocator.dupeSentinel(u8, tpl, 0);
-    defer allocator.free(tpl_z);
-    var len: usize = 0;
-    const out = jinja_c.jinja_render_chat(tpl_z.ptr, "[{\"role\":\"tool\",\"content\":\"" ++ marker ++ "\"}]", null, "{}", 0, &len) orelse return false;
-    defer jinja_c.jinja_str_free(out);
-    return std.mem.indexOf(u8, out[0..len], marker) != null;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    var diag = template.Diagnostic{};
+    const out = template.renderJson(arena_state.allocator(), .{
+        .template = tpl,
+        .messages_json = "[{\"role\":\"tool\",\"content\":\"" ++ marker ++ "\"}]",
+        .tools_json = null,
+        .extra_json = "{}",
+        .add_generation_prompt = false,
+    }, &diag) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.TemplateSyntax, error.TemplateRaised, error.TemplateRuntime => return false,
+    };
+    return std.mem.indexOf(u8, out, marker) != null;
 }
 
 /// True if any message has `role: "tool"` or an assistant message with tool_calls.
@@ -2379,64 +2406,65 @@ test "renderChatTemplate: GLM-5-Next tool history renders natively (jinja `obj.0
     try testing.expect(std.mem.indexOf(u8, out, "<start_of_turn>") == null);
 }
 
-test "chat: the embedded V4.1 template renders through jinja.cpp byte-exact with DeepSeek's encoder" {
+test "chat: the embedded V4.1 template renders byte-exact with DeepSeek's encoder" {
     // Cases and reference bytes from tests/dsv41_template_ab.py (the release's
-    // encoding/encoding.py); a construct jinja.cpp renders differently than
-    // jinja2 shows up here, never as a silent fallback in production.
+    // encoding/encoding.py); a construct rendered differently than jinja2
+    // shows up here, never as a silent fallback in production.
     const a = testing.allocator;
     const tpl = @embedFile("../../fixtures/dsv41_chat_template.jinja");
     const parsed = try std.json.parseFromSlice(std.json.Value, a, @embedFile("../../fixtures/dsv41_template_cases.json"), .{});
     defer parsed.deinit();
     for (parsed.value.array.items) |case| {
         const o = case.object;
-        const msgs = try std.json.Stringify.valueAlloc(a, o.get("messages").?, .{});
-        defer a.free(msgs);
-        const tools: ?[]u8 = if (o.get("tools").? == .null) null else try std.json.Stringify.valueAlloc(a, o.get("tools").?, .{});
-        defer if (tools) |t| a.free(t);
-        const extra = try std.fmt.allocPrint(a, "{{\"thinking_mode\":\"{s}\",\"reasoning_effort\":\"{s}\"}}", .{ o.get("thinking_mode").?.string, o.get("reasoning_effort").?.string });
-        defer a.free(extra);
-        const tpl_z = try a.dupeSentinel(u8, tpl, 0);
-        defer a.free(tpl_z);
-        const msgs_z = try a.dupeSentinel(u8, msgs, 0);
-        defer a.free(msgs_z);
-        const extra_z = try a.dupeSentinel(u8, extra, 0);
-        defer a.free(extra_z);
-        const tools_z = if (tools) |t| try a.dupeSentinel(u8, t, 0) else null;
-        defer if (tools_z) |t| a.free(t);
-        var len: usize = 0;
-        const ptr = jinja_c.jinja_render_chat(tpl_z.ptr, msgs_z.ptr, if (tools_z) |t| t.ptr else null, extra_z.ptr, 1, &len) orelse {
-            std.debug.print("{s}: {s}\n", .{ o.get("label").?.string, if (jinja_c.jinja_last_error()) |e| std.mem.span(e) else "render failed" });
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        const msgs = try std.json.Stringify.valueAlloc(aa, o.get("messages").?, .{});
+        const tools: ?[]u8 = if (o.get("tools").? == .null) null else try std.json.Stringify.valueAlloc(aa, o.get("tools").?, .{});
+        const extra = try std.fmt.allocPrint(aa, "{{\"thinking_mode\":\"{s}\",\"reasoning_effort\":\"{s}\"}}", .{ o.get("thinking_mode").?.string, o.get("reasoning_effort").?.string });
+        var diag = template.Diagnostic{};
+        const out = template.renderJson(aa, .{
+            .template = tpl,
+            .messages_json = msgs,
+            .tools_json = tools,
+            .extra_json = extra,
+            .add_generation_prompt = true,
+        }, &diag) catch {
+            std.debug.print("{s}: {s}\n", .{ o.get("label").?.string, if (diag.len > 0) diag.message() else "render failed" });
             return error.RenderFailed;
         };
-        defer jinja_c.jinja_str_free(ptr);
-        testing.expectEqualStrings(o.get("expected").?.string, ptr[0..len]) catch |e| {
+        testing.expectEqualStrings(o.get("expected").?.string, out) catch |e| {
             std.debug.print("case: {s}\n", .{o.get("label").?.string});
             return e;
         };
     }
 }
 
-test "chat: the embedded Nemotron Transcribe template renders through jinja.cpp byte-exact with NVIDIA's" {
+test "chat: the embedded Nemotron Transcribe template renders byte-exact with NVIDIA's" {
     // Cases and reference bytes from tests/nemo_speechlm_template_ab.py (the original template under jinja2).
     const a = testing.allocator;
-    const tpl_z = try a.dupeSentinel(u8, @embedFile("../../fixtures/nemo_speechlm_chat_template.jinja"), 0);
-    defer a.free(tpl_z);
+    const tpl = @embedFile("../../fixtures/nemo_speechlm_chat_template.jinja");
     const parsed = try std.json.parseFromSlice(std.json.Value, a, @embedFile("../../fixtures/nemo_speechlm_template_cases.json"), .{});
     defer parsed.deinit();
     for (parsed.value.array.items) |case| {
         const o = case.object;
-        const msgs = try std.json.Stringify.valueAlloc(a, o.get("messages").?, .{});
-        defer a.free(msgs);
-        const msgs_z = try a.dupeSentinel(u8, msgs, 0);
-        defer a.free(msgs_z);
-        const extra: [:0]const u8 = if (o.get("thinking").?.bool) "{}" else "{\"enable_thinking\":false}";
-        var len: usize = 0;
-        const ptr = jinja_c.jinja_render_chat(tpl_z.ptr, msgs_z.ptr, null, extra.ptr, 1, &len) orelse {
-            std.debug.print("{s}: {s}\n", .{ o.get("label").?.string, if (jinja_c.jinja_last_error()) |e| std.mem.span(e) else "render failed" });
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        const msgs = try std.json.Stringify.valueAlloc(aa, o.get("messages").?, .{});
+        const extra: []const u8 = if (o.get("thinking").?.bool) "{}" else "{\"enable_thinking\":false}";
+        var diag = template.Diagnostic{};
+        const out = template.renderJson(aa, .{
+            .template = tpl,
+            .messages_json = msgs,
+            .tools_json = null,
+            .extra_json = extra,
+            .add_generation_prompt = true,
+        }, &diag) catch {
+            std.debug.print("{s}: {s}\n", .{ o.get("label").?.string, if (diag.len > 0) diag.message() else "render failed" });
             return error.RenderFailed;
         };
-        defer jinja_c.jinja_str_free(ptr);
-        testing.expectEqualStrings(o.get("expected").?.string, ptr[0..len]) catch |e| {
+        testing.expectEqualStrings(o.get("expected").?.string, out) catch |e| {
             std.debug.print("case: {s}\n", .{o.get("label").?.string});
             return e;
         };

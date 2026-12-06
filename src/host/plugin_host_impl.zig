@@ -257,9 +257,7 @@ fn memoryCeiling(ctx: ?*anyopaque) callconv(.c) u64 {
 
 /// The default ceiling: the working-set limit (`memory_ceiling.deviceWorkingSet`) less MLX's active bytes.
 fn workingSetHeadroom(_: ?*anyopaque) u64 {
-    var active: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active);
-    return @import("registry/memory_ceiling.zig").deviceWorkingSet() -| active;
+    return @import("registry/memory_ceiling.zig").deviceWorkingSet() -| @import("../sdk/util/system.zig").memoryNow().active;
 }
 
 // ── HostGpu ──

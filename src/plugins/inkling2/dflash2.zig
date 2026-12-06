@@ -1542,3 +1542,424 @@ test "inkling2 dflash2: GPU draft tree builder builds valid greedy, copy-merged,
         }
     }
 }
+
+test "inkling2 dflash2: GPU dflash_tree sampled expansion matches reference with lazy sibling queue and leaf zeroing" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const gs_s = mlx.gpuStream();
+    var g = Graph.init(a, gs_s);
+    defer g.deinit();
+
+    const B: usize = 3;
+    const W: usize = 16;
+    const R: usize = 7;
+    const K: usize = 16;
+    const MAX_CH: usize = 4;
+    const MAX_COPY: usize = Drafter.max_copy;
+
+    var t1: [B]i32 = .{ 5, 9, 13 };
+    var temps: [B]f32 = .{ 0.0, 0.85, 1.6 };
+    var seeds: [B * 2]u32 = .{ 1, 0, 0x12345, 0, 0x9e3779b9, 7 };
+    var copy_ids: [B * MAX_COPY]i32 = @splat(0);
+    var copy_len: [B]i32 = .{ 12, 12, 0 };
+    var copy_rate: [B]f32 = .{ 0.90, 0.99, 0.0 };
+    for (0..12) |j| {
+        const tok: i32 = @intCast(500 + j);
+        copy_ids[0 * MAX_COPY + j] = tok;
+        copy_ids[1 * MAX_COPY + j] = tok;
+    }
+    var stops: [16]i32 = @splat(-1);
+    stops[0] = 2;
+
+    var calib = try a.alloc(f32, B * (1 + R));
+    defer a.free(calib);
+    for (0..B) |b| {
+        calib[b * (1 + R) + 0] = 1.0;
+        for (0..R) |pos| calib[b * (1 + R) + 1 + pos] = -0.1 * @as(f32, @floatFromInt(pos));
+    }
+
+    const cands = try a.alloc(i32, B * R * K);
+    defer a.free(cands);
+    const probs = try a.alloc(f32, B * R * K * K);
+    defer a.free(probs);
+
+    var prng = std.Random.DefaultPrng.init(0x2026);
+    const rng = prng.random();
+    for (0..B) |b| {
+        for (0..R) |pos| {
+            for (0..K) |k| {
+                // Include stop id 2 in lane 0/2 pos 0 to exercise stop handling in greedy and sampled modes.
+                cands[(b * R + pos) * K + k] = if ((b == 0 or b == 2) and pos == 0 and k == 1) 2 else @intCast(100 + pos * 20 + k);
+            }
+            for (0..K) |pred| {
+                var sum: f32 = 0.0;
+                for (0..K) |k| {
+                    const base: f32 = @exp(-0.35 * @as(f32, @floatFromInt(k)) + 0.05 * rng.float(f32));
+                    probs[((b * R + pos) * K + pred) * K + k] = base;
+                    sum += base;
+                }
+                for (0..K) |k| probs[((b * R + pos) * K + pred) * K + k] /= sum;
+            }
+        }
+    }
+
+    const t1_arr = try g.fromSlice(i32, &t1, &.{B});
+    const cands_arr = try g.fromSlice(i32, cands, &.{ B, R, K });
+    const probs_arr = try g.fromSlice(f32, probs, &.{ B, R, K, K });
+    const calib_arr = try g.fromSlice(f32, calib, &.{ B, 1 + R });
+    const temps_arr = try g.fromSlice(f32, &temps, &.{B});
+    const seeds_arr = try g.fromSlice(u32, &seeds, &.{ B, 2 });
+    const copy_ids_arr = try g.fromSlice(i32, &copy_ids, &.{ B, MAX_COPY });
+    const copy_len_arr = try g.fromSlice(i32, &copy_len, &.{B});
+    const copy_rate_arr = try g.fromSlice(f32, &copy_rate, &.{B});
+    const stops_arr = try g.fromSlice(i32, &stops, &.{16});
+    const params_arr = try g.fromSlice(i32, &.{ 1, MAX_CH, W }, &.{3});
+
+    const out = try kernels.launchGrid(&g, &dflash_tree_kernel, &.{
+        t1_arr, cands_arr, probs_arr, calib_arr, temps_arr, seeds_arr, copy_ids_arr, copy_len_arr, copy_rate_arr, stops_arr, params_arr,
+    }, 6, .{
+        .{ .shape = &.{ B, W }, .dtype = .int32 },
+        .{ .shape = &.{ B, W }, .dtype = .int32 },
+        .{ .shape = &.{ B * W, 2 }, .dtype = .int32 },
+        .{ .shape = &.{ B, W, K }, .dtype = .float32 },
+        .{ .shape = &.{ B, W, 4 }, .dtype = .uint8 },
+        .{ .shape = &.{ B, W }, .dtype = .float32 },
+    }, .{ B, 1, 1 }, .{ 1, 1, 1 }, &.{
+        .{ "W", .{ .int = W } },
+        .{ "R", .{ .int = R } },
+        .{ "K", .{ .int = K } },
+        .{ "MAX_COPY", .{ .int = MAX_COPY } },
+    });
+    const out2 = try kernels.launchGrid(&g, &dflash_tree_kernel, &.{
+        t1_arr, cands_arr, probs_arr, calib_arr, temps_arr, seeds_arr, copy_ids_arr, copy_len_arr, copy_rate_arr, stops_arr, params_arr,
+    }, 6, .{
+        .{ .shape = &.{ B, W }, .dtype = .int32 },
+        .{ .shape = &.{ B, W }, .dtype = .int32 },
+        .{ .shape = &.{ B * W, 2 }, .dtype = .int32 },
+        .{ .shape = &.{ B, W, K }, .dtype = .float32 },
+        .{ .shape = &.{ B, W, 4 }, .dtype = .uint8 },
+        .{ .shape = &.{ B, W }, .dtype = .float32 },
+    }, .{ B, 1, 1 }, .{ 1, 1, 1 }, &.{
+        .{ "W", .{ .int = W } },
+        .{ "R", .{ .int = R } },
+        .{ "K", .{ .int = K } },
+        .{ "MAX_COPY", .{ .int = MAX_COPY } },
+    });
+    try ops.evalMany(&out);
+    try ops.evalMany(&out2);
+
+    const g_tok = mlx.mlx_array_data_int32(out[0]).?;
+    const g_par = mlx.mlx_array_data_int32(out[1]).?;
+    const g_meta = mlx.mlx_array_data_int32(out[2]).?;
+    const g_nq = mlx.mlx_array_data_float32(out[3]).?;
+    const g_draws = mlx.mlx_array_data_uint8(out[4]).?;
+    const g_scores = mlx.mlx_array_data_float32(out[5]).?;
+
+    // Determinism across repeated launches.
+    try testing.expectEqualSlices(i32, g_tok[0 .. B * W], mlx.mlx_array_data_int32(out2[0]).?[0 .. B * W]);
+    try testing.expectEqualSlices(i32, g_par[0 .. B * W], mlx.mlx_array_data_int32(out2[1]).?[0 .. B * W]);
+    try testing.expectEqualSlices(u8, g_draws[0 .. B * W * 4], mlx.mlx_array_data_uint8(out2[4]).?[0 .. B * W * 4]);
+
+    const Ref = struct {
+        fn mix64(v_in: u64) u64 {
+            var v = (v_in ^ (v_in >> 30)) *% 0xbf58476d1ce4e5b9;
+            v = (v ^ (v >> 27)) *% 0x94d049bb133111eb;
+            return v ^ (v >> 31);
+        }
+        fn nodeKey(par_key: u64, tok: u32) u64 {
+            return mix64(par_key +% 0x9e3779b97f4a7c15 *% (@as(u64, tok) + 1));
+        }
+        fn gumbel(key: u64, tok: u32) f64 {
+            const h = mix64(key ^ (0xd1b54a32d192ed03 *% (@as(u64, tok) + 1)));
+            const u = (@as(f64, @floatFromInt(h >> 41)) + 0.5) * 0x1p-23;
+            return -@log(-@log(u));
+        }
+        fn estProb(q: f64, slope: f64, inter: f64) f64 {
+            const qc = std.math.clamp(q, 1e-6, 1.0 - 1e-6);
+            const z = slope * @log(qc / (1.0 - qc)) + inter;
+            return 1.0 / (1.0 + @exp(-z));
+        }
+    };
+
+    for (0..B) |b| {
+        const temp = @as(f64, temps[b]);
+        const sampled = temp > 0.0;
+        const slope = @as(f64, calib[b * (1 + R) + 0]);
+        const seed0: u64 = (@as(u64, seeds[b * 2 + 1]) << 32) | @as(u64, seeds[b * 2 + 0]);
+        const copy_n: usize = @intCast(@max(0, copy_len[b]));
+        const copy_r: f64 = copy_rate[b];
+
+        var r_tok: [W]i32 = @splat(t1[b]);
+        var r_par: [W]i32 = @splat(-1);
+        var r_dep: [W]i32 = @splat(0);
+        var r_anc: [W]u32 = @splat(1);
+        var r_on_copy: [W]bool = @splat(false);
+        var r_expanded: [W]bool = @splat(false);
+        var r_q: [W]f64 = @splat(-1.0);
+        var r_key: [W]u64 = @splat(seed0);
+        var r_draw: [W][4]u8 = @splat(.{ 255, 255, 255, 255 });
+        var r_placed: [W]u8 = @splat(0);
+        var r_next: [W][K]f64 = @splat(@splat(0.0));
+        var c_idx: [W][K]u8 = undefined;
+        var c_score: [W][K]f64 = undefined;
+        var c_q: [W][K]f64 = undefined;
+        var c_len: [W]u8 = @splat(0);
+        var c_next: [W]u8 = @splat(0);
+
+        const Heap = struct {
+            score: [2 * W + 8]f64 = undefined,
+            parent: [2 * W + 8]usize = undefined,
+            pos: [2 * W + 8]usize = undefined,
+            idx: [2 * W + 8]usize = undefined,
+            ord: [2 * W + 8]usize = undefined,
+            pq: [2 * W + 8]f64 = undefined,
+            size: usize = 0,
+            fn push(h: *@This(), sc: f64, par: usize, pos: usize, idx: usize, ord: usize, pq: f64) void {
+                var cur = h.size;
+                h.size += 1;
+                while (cur > 0) {
+                    const p = (cur - 1) >> 1;
+                    if (h.score[p] >= sc) break;
+                    h.score[cur] = h.score[p];
+                    h.parent[cur] = h.parent[p];
+                    h.pos[cur] = h.pos[p];
+                    h.idx[cur] = h.idx[p];
+                    h.ord[cur] = h.ord[p];
+                    h.pq[cur] = h.pq[p];
+                    cur = p;
+                }
+                h.score[cur] = sc;
+                h.parent[cur] = par;
+                h.pos[cur] = pos;
+                h.idx[cur] = idx;
+                h.ord[cur] = ord;
+                h.pq[cur] = pq;
+            }
+        };
+        var heap: Heap = .{};
+
+        const Ctx = struct {
+            fn pushNext(h: *Heap, dep: *const [W]i32, ci: *const [W][K]u8, cs: *const [W][K]f64, cq: *const [W][K]f64, cl: *const [W]u8, cn: *[W]u8, par: usize) void {
+                const ord = cn[par];
+                if (ord >= cl[par]) return;
+                cn[par] = ord + 1;
+                h.push(cs[par][ord], par, @intCast(dep[par]), ci[par][ord], ord, cq[par][ord]);
+            }
+        };
+
+        const expand = struct {
+            fn run(
+                lane_b: usize,
+                row: usize,
+                pos: usize,
+                pred_i: usize,
+                path_score: f64,
+                p_probs: []const f32,
+                p_cands: []const i32,
+                p_calib: []const f32,
+                p_copy_ids: []const i32,
+                p_temp: f64,
+                p_sampled: bool,
+                p_slope: f64,
+                p_copy_n: usize,
+                p_copy_r: f64,
+                p_stops: []const i32,
+                p_dep: *const [W]i32,
+                p_on_copy: *const [W]bool,
+                p_expanded: *[W]bool,
+                p_key: *const [W]u64,
+                p_next: *[W][K]f64,
+                p_ci: *[W][K]u8,
+                p_cs: *[W][K]f64,
+                p_cq: *[W][K]f64,
+                p_cl: *[W]u8,
+                p_cn: *[W]u8,
+                p_heap: *Heap,
+            ) void {
+                if (pos >= R) return;
+                p_expanded[row] = true;
+                const p_off = ((lane_b * R + pos) * K + pred_i) * K;
+                const c_off = (lane_b * R + pos) * K;
+                var q: [K]f64 = undefined;
+                var top: f64 = 0.0;
+                for (0..K) |i| {
+                    q[i] = p_probs[p_off + i];
+                    top = @max(top, q[i]);
+                }
+                const log_top = if (p_sampled and top > 0.0) @log(top) else 0.0;
+                var mass: f64 = 0.0;
+                for (0..K) |i| {
+                    const wt = if (!p_sampled or !(q[i] > 0.0)) q[i] else @exp((@log(q[i]) - log_top) / p_temp);
+                    p_next[row][i] = wt;
+                    mass += wt;
+                }
+                if (mass > 0.0) {
+                    for (0..K) |i| p_next[row][i] /= mass;
+                }
+                var gkey: [K]f64 = undefined;
+                var q_desc: [4]f64 = @splat(0.0);
+                if (p_sampled) {
+                    for (0..K) |i| {
+                        gkey[i] = if (p_next[row][i] > 0.0) @log(p_next[row][i]) + Ref.gumbel(p_key[row], @bitCast(p_cands[c_off + i])) else -std.math.inf(f64);
+                    }
+                    var qt: u32 = 0;
+                    for (0..MAX_CH) |ch| {
+                        var qp: usize = K;
+                        for (0..K) |i| {
+                            if ((qt & (@as(u32, 1) << @intCast(i))) == 0 and p_next[row][i] > 0.0) {
+                                if (qp == K or p_next[row][i] > p_next[row][qp]) qp = i;
+                            }
+                        }
+                        if (qp < K) {
+                            qt |= @as(u32, 1) << @intCast(qp);
+                            q_desc[ch] = p_next[row][qp];
+                        }
+                    }
+                }
+                const pos_inter: f64 = p_calib[lane_b * (1 + R) + 1 + pos];
+                const has_copy = !p_sampled and p_on_copy[row] and pos < p_copy_n;
+                const copy_tok: i32 = if (has_copy) p_copy_ids[lane_b * MAX_COPY + pos] else -1;
+                const cr: f64 = if (has_copy) p_copy_r else 0.0;
+                var taken: u32 = 0;
+                var bound = path_score;
+                var left = 1.0 - cr;
+                var reserved = cr;
+                var copy_joined = false;
+                var n_cand: usize = 0;
+                for (0..MAX_CH) |ch| {
+                    var picked: usize = K;
+                    if (!p_sampled) {
+                        for (0..K) |i| {
+                            if ((taken & (@as(u32, 1) << @intCast(i))) == 0 and q[i] > 0.0) {
+                                if (picked == K or q[i] > q[picked]) picked = i;
+                            }
+                        }
+                    } else {
+                        for (0..K) |i| {
+                            if ((taken & (@as(u32, 1) << @intCast(i))) == 0 and gkey[i] > -std.math.inf(f64)) {
+                                if (picked == K or gkey[i] > gkey[picked]) picked = i;
+                            }
+                        }
+                    }
+                    if (picked == K) break;
+                    taken |= @as(u32, 1) << @intCast(picked);
+                    const tok = p_cands[c_off + picked];
+                    if (!p_sampled and tok == p_stops[0]) continue;
+                    const joins = has_copy and tok == copy_tok;
+                    if (joins) copy_joined = true;
+                    const q_prob = if (p_sampled) q_desc[ch] else p_next[row][picked];
+                    const p_est = Ref.estProb(q_prob, p_slope, pos_inter);
+                    const cap = if (joins) left + reserved else left;
+                    const own = @min(p_est, @max(cap, 0.0));
+                    const eff = if (joins) @max(own, reserved) else own;
+                    left = if (joins) @max(0.0, cap - eff) else @max(0.0, left - own);
+                    if (joins) reserved = 0.0;
+                    bound = @min(bound, path_score * eff);
+                    p_ci[row][n_cand] = @intCast(picked);
+                    p_cs[row][n_cand] = bound;
+                    p_cq[row][n_cand] = p_next[row][picked];
+                    n_cand += 1;
+                }
+                p_cl[row] = @intCast(n_cand);
+                p_cn[row] = 0;
+                Ctx.pushNext(p_heap, p_dep, p_ci, p_cs, p_cq, p_cl, p_cn, row);
+                if (has_copy and !copy_joined and copy_tok != p_stops[0]) {
+                    p_heap.push(path_score * cr, row, pos, 255, 255, -1.0);
+                }
+            }
+        }.run;
+
+        r_on_copy[0] = copy_n > 0;
+        r_q[0] = 1.0;
+        var made: usize = 1;
+        expand(b, 0, 0, 0, 1.0, probs, cands, calib, &copy_ids, temp, sampled, slope, copy_n, copy_r, &stops, &r_dep, &r_on_copy, &r_expanded, &r_key, &r_next, &c_idx, &c_score, &c_q, &c_len, &c_next, &heap);
+        while (heap.size > 0 and made < W) {
+            const sc = heap.score[0];
+            const par = heap.parent[0];
+            const pos = heap.pos[0];
+            const idx = heap.idx[0];
+            const ord = heap.ord[0];
+            const pq = heap.pq[0];
+            heap.size -= 1;
+            if (heap.size > 0) {
+                const ls = heap.score[heap.size];
+                const lp = heap.parent[heap.size];
+                const lpos = heap.pos[heap.size];
+                const li = heap.idx[heap.size];
+                const lo = heap.ord[heap.size];
+                const lq = heap.pq[heap.size];
+                var cur: usize = 0;
+                while (true) {
+                    const l = cur * 2 + 1;
+                    if (l >= heap.size) break;
+                    const r = l + 1;
+                    const best = if (r < heap.size and heap.score[r] > heap.score[l]) r else l;
+                    if (ls >= heap.score[best]) break;
+                    heap.score[cur] = heap.score[best];
+                    heap.parent[cur] = heap.parent[best];
+                    heap.pos[cur] = heap.pos[best];
+                    heap.idx[cur] = heap.idx[best];
+                    heap.ord[cur] = heap.ord[best];
+                    heap.pq[cur] = heap.pq[best];
+                    cur = best;
+                }
+                heap.score[cur] = ls;
+                heap.parent[cur] = lp;
+                heap.pos[cur] = lpos;
+                heap.idx[cur] = li;
+                heap.ord[cur] = lo;
+                heap.pq[cur] = lq;
+            }
+            if (ord != 255) {
+                Ctx.pushNext(&heap, &r_dep, &c_idx, &c_score, &c_q, &c_len, &c_next, par);
+                const pl = r_placed[par];
+                if (pl < 4) r_draw[par][pl] = @intCast(idx);
+                r_placed[par] = pl + 1;
+            }
+            const row = made;
+            made += 1;
+            const is_copy = idx == 255;
+            const tok: i32 = if (is_copy) copy_ids[b * MAX_COPY + pos] else cands[(b * R + pos) * K + idx];
+            r_tok[row] = tok;
+            r_par[row] = @intCast(par);
+            r_dep[row] = @intCast(pos + 1);
+            r_anc[row] = r_anc[par] | (@as(u32, 1) << @intCast(row));
+            r_on_copy[row] = r_on_copy[par] and pos < copy_n and tok == copy_ids[b * MAX_COPY + pos];
+            r_q[row] = if (is_copy) -1.0 else pq;
+            r_key[row] = Ref.nodeKey(r_key[par], @bitCast(tok));
+            if (tok != stops[0]) {
+                if (!is_copy and pos + 1 < R) {
+                    expand(b, row, pos + 1, idx, sc, probs, cands, calib, &copy_ids, temp, sampled, slope, copy_n, copy_r, &stops, &r_dep, &r_on_copy, &r_expanded, &r_key, &r_next, &c_idx, &c_score, &c_q, &c_len, &c_next, &heap);
+                } else if (r_on_copy[row] and pos + 1 < copy_n and !sampled) {
+                    const ntok = copy_ids[b * MAX_COPY + pos + 1];
+                    if (ntok != stops[0]) heap.push(sc * copy_r, row, pos + 1, 255, 255, -1.0);
+                }
+            }
+        }
+
+        try testing.expectEqual(W, made);
+        for (0..W) |row| {
+            const at = b * W + row;
+            try testing.expectEqual(r_tok[row], g_tok[at]);
+            try testing.expectEqual(r_par[row], g_par[at]);
+            try testing.expectEqual(r_dep[row], g_meta[at * 2 + 0]);
+            try testing.expectEqual(@as(i32, @bitCast(r_anc[row])), g_meta[at * 2 + 1]);
+            try testing.expect(std.math.isFinite(g_scores[at]));
+            try testing.expectApproxEqAbs(@as(f32, @floatCast(r_q[row])), g_scores[at], 1e-4);
+            if (sampled and row > 0) try testing.expect(g_scores[at] > 0.0);
+            for (0..4) |ch| {
+                const want_draw: u8 = if (ch < r_placed[row]) r_draw[row][ch] else 255;
+                try testing.expectEqual(want_draw, g_draws[at * 4 + ch]);
+            }
+            for (0..K) |k| {
+                const got_nq = g_nq[at * K + k];
+                try testing.expect(std.math.isFinite(got_nq));
+                if (!r_expanded[row]) {
+                    try testing.expectEqual(@as(f32, 0.0), got_nq);
+                } else {
+                    try testing.expectApproxEqAbs(@as(f32, @floatCast(r_next[row][k])), got_nq, 1e-4);
+                }
+            }
+        }
+    }
+}

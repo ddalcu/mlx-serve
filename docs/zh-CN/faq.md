@@ -38,11 +38,7 @@
 
 ## 支持哪些模型？
 
-原生 MLX 调度支持 Gemma 3/4、Qwen 3 / 3.5 / 3.6 / 3.8 / 3-Next、Meta 的 Muse-Glimmer-30B、inclusionAI Ling 3.0、腾讯混元 3（295B）、Thinking Machines Inkling Small（276B）、poolside Laguna S 2.1、Llama 3.x、Mistral、Nemotron-H、LFM2.5（包括 VL 视觉版本）以及 DeepSeek V4 Flash。其他一切都可以作为 GGUF 通过内置的 llama.cpp 运行 —— Qwen、Llama、Mistral、Gemma、DeepSeek、Phi、Yi 以及 HuggingFace 上可用的数千个模型。完整表格：[models.md](models.md)。
-
-## mlx-serve 能在本地运行腾讯混元 3（295B）吗？
-
-能 —— mlx-serve 运行的最大开源模型。2-bit 混合精度版本（`mlx-serve run hy3`，磁盘上约 105 GB）在 M4 Max 上解码约 26 tok/s、预填充约 235 tok/s，思考、工具调用与全部四个 API 接口面都能工作。推荐用在统一内存 **超过 128 GB** 的 Mac 上；在 128 GB 的 Mac 上它能加载并正确作答，但权重旁边只放得下极小的上下文窗口（约 3K Token） —— 做短对话没问题，跑 Agent 任务就吃紧。检查点自带的多 Token 预测头也受支持（每次请求 `enable_mtp: true`，配合 `--mtp-max-depth 1` 最佳）。
+原生 MLX 调度支持 Gemma 3/4、Qwen 3 / 3.5 / 3.6 / 3.8 / 3-Next、Meta 的 Muse-Glimmer-30B、inclusionAI Ling 3.0、poolside Laguna S 2.1、Llama 3.x、Mistral、Nemotron-H、LFM2.5（包括 VL 视觉版本）以及 DeepSeek V4 Flash。其他一切都可以作为 GGUF 通过内置的 llama.cpp 运行 —— Qwen、Llama、Mistral、Gemma、DeepSeek、Phi、Yi 以及 HuggingFace 上可用的数千个模型。完整表格：[models.md](models.md)。
 
 ## 与 MTPLX 在 Qwen MTP 模型上相比如何？
 

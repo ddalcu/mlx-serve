@@ -18,7 +18,7 @@ Native Zig server running MLX-format LMs on Apple Silicon; OpenAI/Anthropic/Olla
 
 ## Stack
 
-Zig 0.17.0 (pinned via `scripts/fetch-zig.sh`); mlx + mlx-c PINNED SUBMODULES (`lib/mlx-src`, `lib/mlxc-src`; the patches in `patches/` applied by the build scripts) self-built NAX-enabled by `scripts/build-mlx.sh` into `lib/mlx/` (FFI `src/mlx/ffi.zig`); jinja.cpp (wangzhaode, Apache-2.0, NOT llama.cpp's) as `lib/jinja_cpp/libjinja.a`; stb_image + libwebp; safetensors; BPE. Embedded engines: ds4 (`lib/ds4`, DSV4-Flash GGUF), libllama (`lib/llama`, generic GGUF), the Neural Engine runtime (`lib/ane`). Absorbed in-tree: sushi's EXL3 + STQ (`src/sdk/quant/exl3/sushi/`, module `sushi_exl3`, `zig build exl3-test`) and davidtai's mlx-stream expert streamer (`src/sdk/weights/streamed/`, shipped in the kit as `kit.streamed`).
+Zig 0.17.0 (pinned via `scripts/fetch-zig.sh`); mlx + mlx-c PINNED SUBMODULES (`lib/mlx-src`, `lib/mlxc-src`; the patches in `patches/` applied by the build scripts) self-built NAX-enabled by `scripts/build-mlx.sh` into `lib/mlx/` (FFI `src/mlx/ffi.zig`); pure-Zig Jinja2 template engine (`src/host/chat/template/`, ported from Sushi); stb_image + libwebp; safetensors; BPE. Embedded engines: ds4 (`lib/ds4`, DSV4-Flash GGUF), libllama (`lib/llama`, generic GGUF), the Neural Engine runtime (`lib/ane`). Absorbed in-tree: sushi's EXL3 + STQ (`src/sdk/quant/exl3/sushi/`, module `sushi_exl3`, `zig build exl3-test`) and davidtai's mlx-stream expert streamer (`src/sdk/weights/streamed/`, shipped in the kit as `kit.streamed`).
 
 ## Layout (`src/`)
 
@@ -64,7 +64,6 @@ Generation defaults for omitted fields: body > model `generation_defaults` > glo
 - mlx + mlx-c: submodules built by `scripts/build-mlx.sh` (deployment target 26.2 → NAX kernels; script + `tests/test_mlx_staged_nax.sh` ASSERT `*_nax` in the metallib). Min macOS 26.2. Bump = checkout tag → rerun → re-diff `src/mlx/ffi.zig` externs. Brew: webp ≥ 1.6.0.
 - **An MLX bump must not turn every proof tape red**: stamp the MLX build in the tape header, and on a different MLX drop a tape to a tolerance check against an f32 reference (as dsv41 `expectNoWorse` does) that asks for a re-record (`MLX_SERVE_TAPE_RECORD`).
 - **Linux/Windows CUDA**: build with `./scripts/build-linux.sh` / `scripts\build-windows.ps1`; MLX's JIT needs `CUDA_HOME`; custom MSL runs on Metal only. Kernels, per-device defaults, memory, measuring, and its rules (GPU-pool loads, graphs, kernel cache, matching MLX's bits): `docs/CUDA.md`.
-- Rebuild Jinja after `lib/jinja_cpp/*.cpp` changes: compile the 7 `.cpp` (`clang++ -std=c++17 -O2 -DNDEBUG -I .`) into `obj/` and `ar rcs libjinja.a obj/*.o`.
 
 ## Testing — TDD is mandatory
 
@@ -131,7 +130,7 @@ DSpark arms with `--dspark` when a `-DSpark-` GGUF sits beside the model (`mtpDr
 | `gemma3`, `gemma3_text` | `gemma3` | + EmbeddingGemma encoder when `use_bidirectional_attention` (`embedding_gemma`) |
 | `embedding_gemma2` | `embedding_gemma2` | Gemma 4 trunk trained bidirectional; images + video frames on `/v1/embeddings` `messages` |
 | `bert` | `bert` | Embedding encoder, per-checkpoint pooling |
-| `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3_moe(_text)`, `qwen3_next`, `hy_v3` | `llama`, `qwen3`, `qwen3_next`, `hy_v3` | Standard dense / DeltaNet / Hunyuan 3 MoE |
+| `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3_moe(_text)`, `qwen3_next` | `llama`, `qwen3`, `qwen3_next` | Standard dense / DeltaNet |
 | `qwen3_5(_text)`, `qwen3_5_moe(_text)`, `minicpmv4_7` | `qwen3_5` | GDN + optional MoE; Qwen3-VL vision; Qwen3.8 packs; MiniCPM-V 4.7 tower + canvas M-RoPE; native MTP |
 | `prism_hadamard_qwen35` | `prism_hadamard_qwen35` | Bonsai 2: qwen3_5 behind block Hadamard rotations, f16 activations, exact 2-bit GEMVs |
 | `qwen4_exp(_text)`, `qwen4(_text)`, `qwen4_moe(_text)` | `qwen4_exp` | Qwen3.8-Flash-Next + Qwen4: hyper-connections, n-gram PLE (none on dense Qwen4), QSA; batched text, exclusive MTP slot |
@@ -139,15 +138,13 @@ DSpark arms with `--dspark` when a `-DSpark-` GGUF sits beside the model (`mtpDr
 | `nemo_speechlm` | `nemotron_transcribe` | Nemotron 3.5 Transcribe: the Nemotron-H trunk (weights under `llm.`) + ASR and speaker encoders via `MediaHooks`; `/v1/audio/transcriptions` and chat `input_audio` |
 | `lfm2`, `lfm2_moe`, `lfm2_vl` (`lfm2-vl`) | `lfm2` | Gated conv + attention hybrid; SigLIP2 NaFlex tower with tiling |
 | `lfm3`, `lfm3_vl`, `lfm3_audio`, `lfm3_omni` | `lfm3` | Gated conv + full/sliding gated attention, sandwich norms, zero-tail partial RoPE; VL + speech towers via `MediaHooks`; speech OUT via `SpeechHooks` (OpenAI `modalities`, `/v1/audio/speech`) |
-| `laguna`, `kolibri1`, `flint` | same | Sliding + NoPE attention arms with sigmoid MoE and an UNGATED shared expert |
+| `laguna`, `flint` | same | Sliding + NoPE attention arms with sigmoid MoE and an UNGATED shared expert |
 | `gpt_oss`, `spark2_5`, `k2_horizon`, `muse_glimmer(_text)` | same | Sink attention / sliding dense / grouped-RMS Llama / Muse VL (Harmony channels, ATEM tools) |
-| `mimo_v2`, `mimo_v2_flash` | `mimo_v2` | MiMo-V2.6-Flash, mlx-lm's layout (release refused by name); legacy forward deleted; MTP = 3 heads (`mtp_head.zig`); stream packs (`expert_streaming`) refused by name |
-| `inkling_mm_model` | `inkling` | NO RoPE (relative-logit bias + short convs); serial, spec off |
 | `inkling2_loop` | `inkling2` | Inkling 2 Mini, as released or in mlx-lm's layout: 24 layers run as 48 visits (the middle 12 three times), depth attention in place of the residual; images, its bundled draft head, batched decode |
 | `deepseek_v4`, `deepseek_v41` | `deepseek_v4`, `deepseek_v41` | 1M ctx, module-owned state (V4 single-flight; V4.1 one state per slot, decode and DSpark rounds batched), DSML tools on our byte-pinned templates, DSpark; V4.1 images; EXL3 stream packs through a quant plugin's bank; `stream_experts` streams an MLX pack's experts |
 | `bailing_hybrid` | `bailing_hybrid` | Ling 3.0: KDA + MLA hybrid MoE |
 | `glm5_next(_text)` | `glm5_next` | GLM-5.3-Flash: KDA + DSA inside mHC, 288-expert MoE, batched decode, `mtp.0` head, vision |
-| `kev`, `laya`, `d1`, `clef` | same | Typed decisions (`POST /v1/decisions`) |
+| `d1`, `clef` | same | Typed decisions (`POST /v1/decisions`); d1-2B/Omni (LFM3) read set attention |
 | `qwen3_asr` | `qwen3_asr` | `/v1/audio/transcriptions` only, + the forced aligner (`qwen3_forced_aligner`) |
 | `nemotron_diarization` | `nemotron_diarization` | `diarized_json` speakers, run once over the whole clip |
 | `*.gguf` | engines | ds4 / llama.cpp (above); GGUF presence WINS over a stray config.json |

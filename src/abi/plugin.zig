@@ -752,9 +752,9 @@ pub const Forward = extern struct {
     /// A verify hands the residual built so far to the GPU every this many layers (0 = never), so the GPU runs while
     /// the rest of the graph is built.
     pipeline_every: u32 = 0,
-    /// An additive attention mask `[1, 1, rows, rows]` over a prompt forwarded whole from position 0 (causal itself,
-    /// finite: a left-padded prompt's pads masked), summed into every layer's scores (`Caps.prefill_mask`); empty =
-    /// none.
+    /// An additive attention mask `[1, 1, rows, rows]` over a prompt forwarded whole from position 0 (finite: a
+    /// left-padded prompt's pads masked, or d1's set attention, not causal), summed into every layer's scores, or the
+    /// full-attention layers' only (`mask_add_global_only`) (`Caps.prefill_mask`); empty = none.
     mask_add: Array = .{},
     /// A native drafter's round (`NativeDrafter.step`): the most drafts it may keep, the tokens still allowed less one.
     accept_cap: u32 = 0,
@@ -817,6 +817,13 @@ pub const Forward = extern struct {
     /// Read it only when `size` reaches it: a host whose `Forward` ends before it does not settle, and a model that
     /// appends every verified row must not draft there.
     settles_round: bool = false,
+    /// `mask_add` reaches the full-attention layers only; a sliding layer keeps its own causal band (d1's set
+    /// attention). Read it through `maskAddGlobalOnly`: an older host's `Forward` ends before it.
+    mask_add_global_only: bool = false,
+
+    pub fn maskAddGlobalOnly(f: *const Forward) bool {
+        return f.size >= @offsetOf(Forward, "mask_add_global_only") + @sizeOf(bool) and f.mask_add_global_only;
+    }
 };
 
 /// Directional ablation (Arditi et al. 2024): slot i's forward removes `strengths[i]` times the component along its

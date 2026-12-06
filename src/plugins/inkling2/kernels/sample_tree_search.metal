@@ -108,7 +108,7 @@ for (uint i = tid; i < NBINS; i += 256u) {
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-const float mscale = 16777216.0f / rsum;
+const float mscale = 536870912.0f / rsum;
 for (uint col = tid; col < uint(V); col += 256u) {
     if constexpr (MASK != 0) if (SUPPRESS[col]) continue;
     const float raw = float(src[col]);
@@ -121,7 +121,7 @@ for (uint col = tid; col < uint(V); col += 256u) {
     else if (diff >= SPAN) bin = NBINS - 1u;
     else bin = min(NBINS - 2u, 1u + uint(diff * INV_STEP));
     atomic_fetch_add_explicit(&bin_cnt[bin], 1u, memory_order_relaxed);
-    const uint mq = uint(metal::exp(-diff) * mscale);
+    const uint mq = uint(metal::exp(-diff) * mscale + 0.5f);
     if (mq > 0u) atomic_fetch_add_explicit(&bin_mass[bin], mq, memory_order_relaxed);
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -139,7 +139,7 @@ if (tid == 0u) {
     uint cb = NBINS - 1u;
     for (uint i = 0u; i < NBINS; ++i) {
         const uint bc = atomic_load_explicit(&bin_cnt[i], memory_order_relaxed);
-        const float bm = float(atomic_load_explicit(&bin_mass[i], memory_order_relaxed)) / 16777216.0f;
+        const float bm = float(atomic_load_explicit(&bin_mass[i], memory_order_relaxed)) / 536870912.0f;
         if (bc > 0u && (cc + bc >= k_lim || cm + bm >= p_lim)) {
             cb = i;
             break;
@@ -169,6 +169,9 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 
 const uint cb = cut_bin;
 float loc_above = 0.0f;
+float loc_in_bin = 0.0f;
+float loc_min_above = INFINITY;
+float loc_min_in_bin = INFINITY;
 for (uint col = tid; col < uint(V); col += 256u) {
     if constexpr (MASK != 0) if (SUPPRESS[col]) continue;
     const float raw = float(src[col]);
@@ -182,7 +185,10 @@ for (uint col = tid; col < uint(V); col += 256u) {
     else bin = min(NBINS - 2u, 1u + uint(diff * INV_STEP));
     if (bin < cb) {
         loc_above += metal::exp(v - rmax);
+        loc_min_above = min(loc_min_above, v);
     } else if (bin == cb) {
+        loc_in_bin += metal::exp(v - rmax);
+        loc_min_in_bin = min(loc_min_in_bin, v);
         const uint pos = atomic_fetch_add_explicit(&b_n, 1u, memory_order_relaxed);
         if (pos < BCAP) {
             b_val[pos] = v;
@@ -191,25 +197,50 @@ for (uint col = tid; col < uint(V); col += 256u) {
     }
 }
 loc_above = simd_sum(loc_above);
+loc_in_bin = simd_sum(loc_in_bin);
+loc_min_above = simd_min(loc_min_above);
+loc_min_in_bin = simd_min(loc_min_in_bin);
 threadgroup float sg_above[8];
-if (thread_index_in_simdgroup == 0u) sg_above[simdgroup_index_in_threadgroup] = loc_above;
+threadgroup float sg_in_bin[8];
+threadgroup float sg_min_above[8];
+threadgroup float sg_min_in_bin[8];
+if (thread_index_in_simdgroup == 0u) {
+    sg_above[simdgroup_index_in_threadgroup] = loc_above;
+    sg_in_bin[simdgroup_index_in_threadgroup] = loc_in_bin;
+    sg_min_above[simdgroup_index_in_threadgroup] = loc_min_above;
+    sg_min_in_bin[simdgroup_index_in_threadgroup] = loc_min_in_bin;
+}
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
 if (tid == 0u) {
     float exact_above = 0.0f;
-    for (uint s = 0u; s < 8u; ++s) exact_above += sg_above[s];
+    float exact_in_bin = 0.0f;
+    float min_above = INFINITY;
+    float min_in_bin = INFINITY;
+    for (uint s = 0u; s < 8u; ++s) {
+        exact_above += sg_above[s];
+        exact_in_bin += sg_in_bin[s];
+        min_above = min(min_above, sg_min_above[s]);
+        min_in_bin = min(min_in_bin, sg_min_in_bin[s]);
+    }
     const uint bn = atomic_load_explicit(&b_n, memory_order_relaxed);
     const uint k_lim = has_k ? top_k : radm;
     const float p_lim_sum = has_p ? (top_p * rsum) : (rsum * 2.0f);
     if (bn == 0u || bn > BCAP) {
-        // Fallback when >512 ties/tokens fall in cut_bin: keep everything down to bin_lo (or exact_above if already enough).
-        const float cl = (exact_above > 0.0f && (prev_cnt >= k_lim || exact_above >= p_lim_sum)) ? bin_hi : max(bin_lo, min_p_cut);
-        const float km = (exact_above > 0.0f) ? exact_above : rsum;
+        // Fallback when >512 ties/tokens fall in cut_bin: match exact_above (bin < cb) or exact_above + exact_in_bin (bin <= cb).
         const size_t o = size_t(row) * 4u;
         VROW[o + 0u] = rmax;
-        VROW[o + 1u] = cl;
-        VROW[o + 2u] = as_type<float>(int(V));
-        VROW[o + 3u] = km;
+        if (exact_above > 0.0f && (prev_cnt >= k_lim || exact_above >= p_lim_sum)) {
+            VROW[o + 1u] = (min_above < INFINITY) ? min_above : bin_hi;
+            VROW[o + 2u] = as_type<float>(int(V));
+            VROW[o + 3u] = exact_above;
+        } else {
+            const float min_le = min(min_above, min_in_bin);
+            const float exact_le = exact_above + exact_in_bin;
+            VROW[o + 1u] = (min_le < INFINITY) ? min_le : max(bin_lo, min_p_cut);
+            VROW[o + 2u] = as_type<float>(int(V));
+            VROW[o + 3u] = (exact_le > 0.0f) ? exact_le : rsum;
+        }
         return;
     }
     // Insertion sort bn <= 512 items descending by (val, -id).

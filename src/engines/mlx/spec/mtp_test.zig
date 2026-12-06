@@ -1085,6 +1085,7 @@ test "mtp: row-axis coarse logits equal each solo readout" {
     var rc = mtp.buildRerankCoarse(s, &fx.xfm, 3) orelse return error.CoarseBuildDeclined;
     defer rc.deinit();
     const tx = @import("../../../sdk/blocks/linear/qmv_rows.zig");
+    const vp = @import("../../../sdk/blocks/linear/verify_projection.zig");
     {
         for ([_]usize{ 2, 4, 8, 17 }) |n| {
             var parts: [32]mlx.mlx_array = @splat(.{ .ctx = null });
@@ -1097,10 +1098,19 @@ test "mtp: row-axis coarse logits equal each solo readout" {
             var x = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(x);
             try mlx.check(mlx.mlx_concatenate_axis(&x, vec, 0, s));
-            const before = tx.mtp_head_row_dispatches;
+            const before_row = tx.mtp_head_row_dispatches;
+            const before_pair = vp.mtp_coarse_pair_dispatches;
             const got = try mtp.rerankCoarseRows(s, x, &rc);
             defer _ = mlx.mlx_array_free(got);
-            try testing.expectEqual(@as(usize, if (n <= 16) 1 else 0), tx.mtp_head_row_dispatches - before);
+            const row_delta = tx.mtp_head_row_dispatches - before_row;
+            const pair_delta = vp.mtp_coarse_pair_dispatches - before_pair;
+            if (n <= 8 and vp.verifySharedHardware()) {
+                try testing.expectEqual(@as(u64, 1), pair_delta);
+                try testing.expectEqual(@as(usize, 0), row_delta);
+            } else {
+                try testing.expectEqual(@as(usize, if (n <= 16) 1 else 0), row_delta);
+                try testing.expectEqual(@as(u64, 0), pair_delta);
+            }
             for (parts[0..n], 0..) |input, i| {
                 var want = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(want);

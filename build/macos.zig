@@ -170,17 +170,11 @@ const Shared = struct {
                 .{ .name = "mlx_steel_sources", .module = s.embedded.mlx_steel_sources },
                 .{ .name = "opencode2_plugin", .module = s.embedded.opencode2_plugin },
                 .{ .name = "agent_skills", .module = s.embedded.agent_skills },
-                .{ .name = "jinja_c", .module = s.c_modules.jinja_c },
                 .{ .name = "stb", .module = s.c_modules.stb },
                 .{ .name = "webp", .module = s.c_modules.webp },
             },
         });
 
-        // Jinja2 template engine (from llama.cpp's common/jinja + nlohmann/json).
-        // Pre-compiled as a static library with system clang++ (C++17 requires system libc++).
-        // Rebuild with: cd lib/jinja_cpp && for f in jinja_wrapper caps lexer parser runtime jinja_string value; do clang++ -std=c++17 -O2 -DNDEBUG -I . -c $f.cpp -o obj/$f.o; done && ar rcs libjinja.a obj/*.o
-        mod.addObjectFile(b.path("lib/jinja_cpp/libjinja.a"));
-        mod.addIncludePath(b.path("lib/jinja_cpp"));
         libs.addImageVendorSources(b, mod);
         if (deps.mesh) libs.addMeshVendorSources(b, mod);
 
@@ -447,6 +441,7 @@ fn mediaTestFilters(b: *std.Build, pure_media: []const []const u8) []const []con
         "plugins.registry_test_media.",
         "sdk.media.",
         "sdk.mesh.",
+        "sdk.decision.",
         "sdk.vision.dinov3.",
         "sdk.bases.dit.",
         "sdk.blocks.dit.linear.",

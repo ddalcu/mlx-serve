@@ -208,6 +208,50 @@ test "joined swiglu is bit-identical to fusedSwiGLU over the two halves" {
     }
 }
 
+test "joined swiglu is bit-identical to the slice + sigmoid + multiply chain on this backend" {
+    // The bar for the CUDA arm: `fusedSwiGLU` (the other test's reference) is Metal-only, so compare
+    // against the ops the unfused path issues, which is what the kernel has to reproduce bit for bit.
+    const s = mlx.gpuStream();
+    const allocator = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x30117);
+    const rnd = prng.random();
+    fused_activations.swiglu_fused_override = true;
+    defer fused_activations.swiglu_fused_override = null;
+    for ([_]c_int{ 1, 16, 33 }) |rows| {
+        for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |dt| {
+            const f: c_int = 1088;
+            const both = try gdnParityRand(rnd, &.{ 1, rows, 2 * f }, 6.0, dt, s);
+            defer _ = mlx.mlx_array_free(both);
+            var gate = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(gate);
+            var up = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(up);
+            try sliceQkvPart(&gate, both, 0, f, s);
+            try sliceQkvPart(&up, both, f, f, s);
+            var sig = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(sig);
+            try mlx.check(mlx.mlx_sigmoid(&sig, gate, s));
+            var act = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(act);
+            try mlx.check(mlx.mlx_multiply(&act, gate, sig, s));
+            var ref = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ref);
+            try mlx.check(mlx.mlx_multiply(&ref, act, up, s));
+
+            const got = (try swigluJoined(s, both)) orelse return error.SwigluJoinedDeclined;
+            defer _ = mlx.mlx_array_free(got);
+            const cnt: usize = @intCast(rows * f);
+            const ref_host = try allocator.alloc(f32, cnt);
+            defer allocator.free(ref_host);
+            const got_host = try allocator.alloc(f32, cnt);
+            defer allocator.free(got_host);
+            try testReadF32(ref, ref_host, s);
+            try testReadF32(got, got_host, s);
+            try testing.expectEqualSlices(f32, ref_host, got_host);
+        }
+    }
+}
+
 test "fused GELU-tanh gate is bit-identical to the current GELU path times up" {
     // The table is built from `Transformer.gelu` itself, so the bar is the
     // multiply: table[x] * up over every bf16 x and a few up values.

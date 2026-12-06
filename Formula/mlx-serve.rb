@@ -1,8 +1,8 @@
 class MlxServe < Formula
   desc "Native LLM server for Apple Silicon with OpenAI & Anthropic compatible APIs"
   homepage "https://github.com/ddalcu/mlx-serve"
-  version "26.12.1"
-  sha256 "f1ee80f296ff004de2f43b13973230267f620a7eecd5a30d0c502df1765a4978"
+  version "26.12.2"
+  sha256 "1a51266901f533323d1167437d9bbc1c26b1b83beb55b8c3347eee6b11c01689"
   url "https://github.com/ddalcu/mlx-serve/releases/download/v#{version}/mlx-serve-bin-macos-arm64.tar.gz"
 
   depends_on macos: :sonoma
@@ -14,7 +14,7 @@ class MlxServe < Formula
 
     # Apache-2.0 section 4 wants the license text and the NOTICE attributions to
     # reach whoever receives the binary, and the binary links Apache-2.0 Metal
-    # kernels plus jinja.cpp. Guarded so an older tarball still installs.
+    # kernels. Guarded so an older tarball still installs.
     %w[LICENSE LICENSE-APACHE-2.0 NOTICE].each do |f|
       doc.install f if File.exist?(f)
     end

@@ -38,7 +38,7 @@ pub const Modality = enum {
             .audio => "qwen3_tts",
             .video => "AudioVideo",
             .mesh => "hunyuan3d_2_1",
-            .decision => "laya",
+            .decision => "d1",
             .diarization => "nemotron_diarization",
         };
     }

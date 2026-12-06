@@ -155,20 +155,6 @@ pub fn splitKvB(weights: *Weights, d: KvB, s: mlx.mlx_stream) !void {
 
 pub const FP8_BLOCK = 128;
 
-/// The tensor-parallel rank count whose slabs `[q|k|v]` tile into exactly `scale_rows` grid rows
-/// (each slab tiles its own rows, so a slab's last tile may be partial).
-fn solveQkvTp(q: u64, k: u64, v: u64, scale_rows: u64) !u32 {
-    var found: ?u32 = null;
-    for ([_]u64{ 8, 4 }) |tp| {
-        if (q % tp != 0 or k % tp != 0 or v % tp != 0) continue;
-        const per = (q + k + v) / tp;
-        if (scale_rows != tp * ((per + FP8_BLOCK - 1) / FP8_BLOCK)) continue;
-        if (found != null) return error.AmbiguousQkvTensorParallelism;
-        found = @intCast(tp);
-    }
-    return found orelse error.InvalidQkvGeometry;
-}
-
 /// e4m3 codes `[tp * per, K]` with their 128x128 f32 tile scales, as bf16 `[tp, per, K]`.
 pub fn dequantSlabs(codes: mlx.mlx_array, scales: mlx.mlx_array, tp: u32, per: u32, s: mlx.mlx_stream) !mlx.mlx_array {
     const sh = mlx.getShape(codes);
@@ -213,121 +199,6 @@ pub fn dequantSlabs(codes: mlx.mlx_array, scales: mlx.mlx_array, tp: u32, per: u
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_astype(&out, kept, .bfloat16, s));
-    return out;
-}
-
-/// Rows `[from, to)` of each slab, the slabs stacked: one of Q, K or V as `[tp * (to - from), K]`.
-fn slabPart(slabs: mlx.mlx_array, tp: u32, from: u32, to: u32, s: mlx.mlx_stream) !mlx.mlx_array {
-    const k = mlx.getShape(slabs)[2];
-    const t: c_int = @intCast(tp);
-    var part = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(part);
-    try mlx.check(mlx.mlx_slice(&part, slabs, &[_]c_int{ 0, @intCast(from), 0 }, 3, &[_]c_int{ t, @intCast(to), k }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-    var flat = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(flat);
-    try mlx.check(mlx.mlx_reshape(&flat, part, &[_]c_int{ t * @as(c_int, @intCast(to - from)), k }, 2, s));
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_contiguous(&out, flat, false, s));
-    return out;
-}
-
-fn takeKey(weights: *Weights, key: []const u8) ?mlx.mlx_array {
-    const kv = weights.map.fetchRemove(key) orelse return null;
-    weights.allocator.free(kv.key);
-    return kv.value;
-}
-
-fn putOwned(weights: *Weights, key: []const u8, arr: mlx.mlx_array) !void {
-    try weights.map.put(try weights.allocator.dupe(u8, key), arr);
-}
-
-/// MiMo's MTP heads (`model.mtp.layers.{k}`) as the trunk's loader leaves them, for a loader holding them apart:
-/// `qkv` the q/k/v rows of a sliding layer.
-pub fn adaptMimoHeads(weights: *Weights, qkv: [3]u64, s: mlx.mlx_stream) !void {
-    var buf: [160]u8 = undefined;
-    var k: u32 = 0;
-    while (true) : (k += 1) {
-        const base = try std.fmt.bufPrint(&buf, "model.mtp.layers.{d}", .{k});
-        var probe: [200]u8 = undefined;
-        if (weights.get(try std.fmt.bufPrint(&probe, "{s}.eh_proj.weight", .{base})) == null) break;
-        try splitFusedQkv(weights, base, qkv, s);
-        try decodeDenseMlp(weights, base, s);
-    }
-}
-
-/// A dense e4m3 MLP decoded to bf16 once; the loader reads it as a plain projection.
-pub fn decodeDenseMlp(weights: *Weights, base: []const u8, s: mlx.mlx_stream) !void {
-    for ([_][]const u8{ "gate_proj", "up_proj", "down_proj" }) |proj| {
-        var k1: [200]u8 = undefined;
-        var k2: [200]u8 = undefined;
-        const wk = try std.fmt.bufPrint(&k1, "{s}.mlp.{s}.weight", .{ base, proj });
-        const sk = try std.fmt.bufPrint(&k2, "{s}.mlp.{s}.weight_scale_inv", .{ base, proj });
-        const codes = takeKey(weights, wk) orelse continue;
-        defer _ = mlx.mlx_array_free(codes);
-        const scales = takeKey(weights, sk) orelse return error.MissingFp8Scale;
-        defer _ = mlx.mlx_array_free(scales);
-        const rows: u32 = @intCast(mlx.getShape(codes)[0]);
-        const dense = try dequantSlabs(codes, scales, 1, rows, s);
-        defer _ = mlx.mlx_array_free(dense);
-        var flat = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(flat);
-        try mlx.check(mlx.mlx_reshape(&flat, dense, &[_]c_int{ @intCast(rows), mlx.getShape(codes)[1] }, 2, s));
-        try mlx.check(mlx.mlx_array_eval(flat));
-        try putOwned(weights, wk, flat);
-    }
-}
-
-/// A part of the fused QKV stays e4m3 as stored: its `.weight` holds the code rows and its `.scales`
-/// one f32 scale row per code row (the source's tile scale, repeated), which is what `fp8Linear` reads.
-pub fn splitFusedQkv(weights: *Weights, base: []const u8, rows_qkv: [3]u64, s: mlx.mlx_stream) !void {
-    var k1: [200]u8 = undefined;
-    var k2: [200]u8 = undefined;
-    const wk = try std.fmt.bufPrint(&k1, "{s}.self_attn.qkv_proj.weight", .{base});
-    const sk = try std.fmt.bufPrint(&k2, "{s}.self_attn.qkv_proj.weight_scale_inv", .{base});
-    const codes = takeKey(weights, wk) orelse return;
-    defer _ = mlx.mlx_array_free(codes);
-    const scales = takeKey(weights, sk) orelse return error.MissingFp8Scale;
-    defer _ = mlx.mlx_array_free(scales);
-
-    const q, const k, const v = rows_qkv;
-    const sh = mlx.getShape(codes);
-    if (sh.len != 2 or @as(u64, @intCast(sh[0])) != q + k + v) return error.InvalidQkvGeometry;
-    const tp = try solveQkvTp(q, k, v, @intCast(mlx.getShape(scales)[0]));
-    const per: u32 = @intCast((q + k + v) / tp);
-
-    var slabs = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(slabs);
-    try mlx.check(mlx.mlx_reshape(&slabs, codes, &[_]c_int{ @intCast(tp), @intCast(per), sh[1] }, 3, s));
-    const cuts = [_]u32{ 0, @intCast(q / tp), @intCast((q + k) / tp), per };
-    inline for (.{ "q_proj", "k_proj", "v_proj" }, 0..) |name, n| {
-        const rows = try slabPart(slabs, tp, cuts[n], cuts[n + 1], s);
-        errdefer _ = mlx.mlx_array_free(rows);
-        const row_scales = try rowScales(scales, tp, per, cuts[n], cuts[n + 1], s);
-        errdefer _ = mlx.mlx_array_free(row_scales);
-        try mlx.check(mlx.mlx_array_eval(rows));
-        try mlx.check(mlx.mlx_array_eval(row_scales));
-        var key: [200]u8 = undefined;
-        try putOwned(weights, try std.fmt.bufPrint(&key, "{s}.self_attn.{s}.weight", .{ base, name }), rows);
-        try putOwned(weights, try std.fmt.bufPrint(&key, "{s}.self_attn.{s}.scales", .{ base, name }), row_scales);
-    }
-}
-
-/// The tile scale of every row in `[from, to)` of each slab, slabs stacked: `[tp * (to - from), K / 128]`.
-fn rowScales(scales: mlx.mlx_array, tp: u32, per: u32, from: u32, to: u32, s: mlx.mlx_stream) !mlx.mlx_array {
-    const nb = (per + FP8_BLOCK - 1) / FP8_BLOCK;
-    const idx = try std.heap.page_allocator.alloc(i32, @as(usize, tp) * (to - from));
-    defer std.heap.page_allocator.free(idx);
-    var at: usize = 0;
-    for (0..tp) |r| for (from..to) |row| {
-        idx[at] = @intCast(r * nb + row / FP8_BLOCK);
-        at += 1;
-    };
-    const ids = mlx.mlx_array_new_data(idx.ptr, &[_]c_int{@intCast(idx.len)}, 1, .int32);
-    defer _ = mlx.mlx_array_free(ids);
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_take_axis(&out, scales, ids, 0, s));
     return out;
 }
 
@@ -566,13 +437,6 @@ fn e4m3(code: u8) f32 {
     return sign * (1 + m / 8) * std.math.pow(f32, 2, @floatFromInt(e - 7));
 }
 
-test "sushi pack: the rank-local QKV tensor-parallel count is solved from the scale grid" {
-    // MiMo's sliding layers (116 scale rows) and global layers (108) are both TP 4.
-    try testing.expectEqual(@as(u32, 4), try solveQkvTp(64 * 192, 8 * 192, 8 * 128, 116));
-    try testing.expectEqual(@as(u32, 4), try solveQkvTp(64 * 192, 4 * 192, 4 * 128, 108));
-    try testing.expectError(error.InvalidQkvGeometry, solveQkvTp(64 * 192, 4 * 192, 4 * 128, 109));
-}
-
 test "sushi pack: block-FP8 slabs dequantize with their own partial last tile" {
     const s = cpuStream();
     defer _ = mlx.mlx_stream_free(s);
@@ -602,95 +466,6 @@ test "sushi pack: block-FP8 slabs dequantize with their own partial last tile" {
         const want = e4m3(codes[r * k + at[2]]) * scales[tile_row * 2 + at[2] / 128];
         try testing.expectApproxEqRel(want, got[(at[0] * per + at[1]) * k + at[2]], 1e-2);
     }
-}
-
-test "sushi pack: a QKV part keeps its e4m3 rows and decodes as the slab dequantization does" {
-    const s = cpuStream();
-    defer _ = mlx.mlx_stream_free(s);
-    const tp = 2;
-    const per = 130;
-    const k = 256;
-    var codes: [tp * per * k]u8 = undefined;
-    for (&codes, 0..) |*c, i| c.* = @intCast((i * 29 + 5) % 0x78);
-    var scales: [tp * 2 * 2]f32 = undefined;
-    for (&scales, 0..) |*sc, i| sc.* = 0.25 + @as(f32, @floatFromInt(i)) * 0.125;
-    const c_arr = mlx.mlx_array_new_data(&codes, &[_]c_int{ tp * per, k }, 2, .uint8);
-    defer _ = mlx.mlx_array_free(c_arr);
-    const s_arr = mlx.mlx_array_new_data(&scales, &[_]c_int{ tp * 2, 2 }, 2, .float32);
-    defer _ = mlx.mlx_array_free(s_arr);
-    const ref = try dequantSlabs(c_arr, s_arr, tp, per, s);
-    defer _ = mlx.mlx_array_free(ref);
-
-    // Rows [100, 130) of each slab straddle the tile edge at 128.
-    var slabs = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(slabs);
-    try mlx.check(mlx.mlx_reshape(&slabs, c_arr, &[_]c_int{ tp, per, k }, 3, s));
-    const part = try slabPart(slabs, tp, 100, 130, s);
-    defer _ = mlx.mlx_array_free(part);
-    const row_scales = try rowScales(s_arr, tp, per, 100, 130, s);
-    defer _ = mlx.mlx_array_free(row_scales);
-    try testing.expectEqualSlices(c_int, &.{ tp * 30, k }, mlx.getShape(part));
-    try testing.expectEqualSlices(c_int, &.{ tp * 30, 2 }, mlx.getShape(row_scales));
-    try testing.expect(isRowScaledFp8(part, row_scales));
-
-    const got = try dequantRows(part, row_scales, s);
-    defer _ = mlx.mlx_array_free(got);
-    // The projection itself: x @ W^T over the decoded rows (GPU, as served), at both GEMV shapes.
-    const gs = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(gs);
-    var dense_f = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(dense_f);
-    try mlx.check(mlx.mlx_astype(&dense_f, got, .float32, s));
-    try mlx.check(mlx.mlx_array_eval(dense_f));
-    const dv = mlx.mlx_array_data_float32(dense_f).?;
-    var xs: [5 * k]f32 = undefined;
-    for (&xs, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 7)) - 3)) * 0.25;
-    for ([_]c_int{ 2, 5 }) |rows| {
-        const x32 = mlx.mlx_array_new_data(&xs, &[_]c_int{ 1, rows, k }, 3, .float32);
-        defer _ = mlx.mlx_array_free(x32);
-        var xb = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(xb);
-        try mlx.check(mlx.mlx_astype(&xb, x32, .bfloat16, gs));
-        const y = try fp8Linear(xb, part, row_scales, gs);
-        defer _ = mlx.mlx_array_free(y);
-        var yf = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(yf);
-        try mlx.check(mlx.mlx_astype(&yf, y, .float32, gs));
-        try mlx.check(mlx.mlx_array_eval(yf));
-        const yv = mlx.mlx_array_data_float32(yf).?;
-        for (0..@intCast(rows)) |row| for (0..tp * 30) |r| {
-            var acc: f64 = 0;
-            var mag: f64 = 0;
-            for (0..k) |c| {
-                acc += @as(f64, xs[row * k + c]) * dv[r * k + c];
-                mag += @abs(@as(f64, xs[row * k + c]) * dv[r * k + c]);
-            }
-            try testing.expectApproxEqAbs(@as(f32, @floatCast(acc)), yv[row * tp * 30 + r], @as(f32, @floatCast(0.02 * mag + 1e-3)));
-        };
-    }
-
-    var want_slab = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(want_slab);
-    try mlx.check(mlx.mlx_slice(&want_slab, ref, &[_]c_int{ 0, 100, 0 }, 3, &[_]c_int{ tp, per, k }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-    var want = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(want);
-    try mlx.check(mlx.mlx_reshape(&want, want_slab, &[_]c_int{ tp * 30, k }, 2, s));
-    var gf = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(gf);
-    var wf = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(wf);
-    try mlx.check(mlx.mlx_astype(&gf, got, .float32, s));
-    try mlx.check(mlx.mlx_astype(&wf, want, .float32, s));
-    try mlx.check(mlx.mlx_array_eval(gf));
-    try mlx.check(mlx.mlx_array_eval(wf));
-    const g = mlx.mlx_array_data_float32(gf).?;
-    const w = mlx.mlx_array_data_float32(wf).?;
-    for (0..tp * 30 * k) |i| testing.expectApproxEqAbs(w[i], g[i], 0.02 * @abs(w[i]) + 1e-6) catch |e| {
-        std.debug.print("at row {d} col {d}\n", .{ i / k, i % k });
-        std.debug.print("want {any}\ngot {any}\n", .{ w[0..6], g[0..6] });
-        std.debug.print("codes {any} {d}\n", .{ codes[100 * k .. 100 * k + 6], 100 * k });
-        return e;
-    };
 }
 
 test "sushi pack: hyper-connection tensors take the loader's names" {

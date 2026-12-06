@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const abi = @import("../../abi/plugin.zig");
+const quant_abi = @import("../../abi/quant.zig");
 const sdk = @import("../../sdk/root.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../../sdk/util/log.zig");
@@ -42,8 +43,33 @@ pub const table = abi.ModelTable{
     .release_slot = &releaseSlot,
     .meters = &meters,
     .cache = &.{ .layout = &layout },
+    .spec = &.{ .trunk_weight = &trunkWeight },
     .weights = &.{ .resident_bytes = &residentBytes },
 };
+
+fn trunkWeight(mp: *anyopaque, which: abi.TrunkWeight, out: *quant_abi.Weight) callconv(.c) abi.Verdict {
+    const m: *Model = @ptrCast(@alignCast(mp));
+    const t = &m.trunk;
+    const w = switch (which) {
+        .embed => t.emb_w,
+        .head => t.lm_head_w,
+    };
+    const sc = switch (which) {
+        .embed => t.emb_s,
+        .head => t.lm_head_s,
+    };
+    const bi = switch (which) {
+        .embed => t.emb_b,
+        .head => t.lm_head_b,
+    };
+    if (sc.ctx != null) {
+        const qp = t.quantParamsFor(w, sc);
+        out.* = .{ .w = .{ .ctx = w.ctx }, .scales = .{ .ctx = sc.ctx }, .biases = .{ .ctx = bi.ctx }, .bits = @intCast(qp.bits), .group_size = qp.group_size };
+    } else {
+        out.* = .{ .w = .{ .ctx = w.ctx }, .scales = .{ .ctx = null }, .biases = .{ .ctx = null }, .bits = 0, .group_size = 0 };
+    }
+    return .ok;
+}
 
 /// P8 debt (`engines/mlx/plugin/intree.zig`): the engine's context of the serial forward in flight when the MLX
 /// engine serves this plugin in-tree; the slot's M-RoPE table rides it.
@@ -342,6 +368,9 @@ fn runOne(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
         r.arms.add(ctx.qsa_arms);
     }
     try m.trunk.ssmGroupRelease(&ctx);
+    const saved_dflash_bound = m.trunk.config.dflash_bound;
+    m.trunk.config.dflash_bound = f.row_exact;
+    defer m.trunk.config.dflash_bound = saved_dflash_bound;
     const res = m.trunk.forwardQwen4With(&ctx, ids) catch |e| {
         ple.discardDeferredPle(&m.trunk, &ctx);
         return e;
