@@ -392,6 +392,25 @@ const Bell = struct {
             return error.DistPeerGone;
         }
     }
+
+    /// Blocks until the peer is gone (closed or errored: true) or this side closed the fd (false). It only peeks, so
+    /// the rings stay for `wait`.
+    fn untilGone(b: Bell) bool {
+        var fds = [_]std.posix.pollfd{.{ .fd = b.fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        while (true) {
+            _ = std.posix.poll(&fds, -1) catch return false;
+            if (fds[0].revents & std.posix.POLL.NVAL != 0) return false;
+            var x: [1]u8 = undefined;
+            const n = std.c.recv(b.fd, &x, 1, std.c.MSG.PEEK);
+            if (n < 0) switch (std.c._errno().*) {
+                @backingInt(std.c.E.INTR) => continue,
+                @backingInt(std.c.E.BADF), @backingInt(std.c.E.NOTSOCK) => return false,
+                else => return true,
+            };
+            if (n == 0) return true;
+            crt.sleepMs(20); // a ring the inference thread has yet to read
+        }
+    }
 };
 
 /// Rank 0's side of the bells while the group forms: files each connection under the rank it names, a
@@ -2254,8 +2273,8 @@ pub fn cmdWorker(io: std.Io, allocator: std.mem.Allocator, args: []const []const
         while (true) _ = try link.bells[0].wait();
     }
     log.info("[dist] worker: joined, waiting for the host to load a model\n", .{});
-    // Past a pair a worker can wait in a sum on a rank that died, where no bell reaches it: it leaves with rank 0.
-    if (link.size > 2) if (std.Thread.spawn(.{ .stack_size = 1 << 16 }, watchHost, .{link.bells[0]})) |t| t.detach() else |_| {};
+    // A worker can wait inside JACCL on a host that died, where no bell reaches it: it leaves with rank 0.
+    if (std.Thread.spawn(.{ .stack_size = 1 << 16 }, watchHost, .{link.bells[0]})) |t| t.detach() else |_| {}
     // The host rings when it reads the hello, which it does when it first loads the model.
     _ = try link.bells[0].wait();
     try sendMsg(&link, Hello.here(short.len).msg(), 0);
@@ -2267,24 +2286,10 @@ pub fn cmdWorker(io: std.Io, allocator: std.mem.Allocator, args: []const []const
     }
 }
 
-/// A worker past a pair: exits when rank 0's bell closes, even while the inference thread waits inside a sum. It only
-/// peeks, so the rings stay for `Bell.wait`.
+/// A worker: exits when rank 0's bell closes, even while the inference thread waits inside JACCL (a sum past a pair, a
+/// pair's send or receive after a half-open bell).
 fn watchHost(b: Bell) void {
-    var fds = [_]std.posix.pollfd{.{ .fd = b.fd, .events = std.posix.POLL.IN, .revents = 0 }};
-    while (true) {
-        _ = std.posix.poll(&fds, -1) catch return;
-        // The worker closed the bell itself (a clean stop): nothing to watch.
-        if (fds[0].revents & std.posix.POLL.NVAL != 0) return;
-        var x: [1]u8 = undefined;
-        const n = std.c.recv(b.fd, &x, 1, std.c.MSG.PEEK);
-        if (n < 0) switch (std.c._errno().*) {
-            @backingInt(std.c.E.INTR) => continue,
-            @backingInt(std.c.E.BADF), @backingInt(std.c.E.NOTSOCK) => return,
-            else => break,
-        };
-        if (n == 0) break;
-        crt.sleepMs(20); // a ring the inference thread has yet to read
-    }
+    if (!b.untilGone()) return;
     // Rank 0 exits right behind its stop message, which this worker's loop may not have read yet.
     var waited: u32 = 0;
     while (waited < 2000 and !cluster().stopping.load(.acquire)) : (waited += 20) crt.sleepMs(20);
@@ -3506,6 +3511,30 @@ test "the bell wakes rank 1 once per ring, says which ring, and reports a host t
     _ = std.c.close(host.fd);
     try std.testing.expectError(error.DistPeerGone, worker.wait());
     _ = std.c.close(worker.fd);
+}
+
+test "the worker's watcher leaves the rings to wait and ends when rank 0's bell closes" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    var sv: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+    const host: Bell = .{ .fd = sv[0] };
+    const worker: Bell = .{ .fd = sv[1] };
+    defer _ = std.c.close(worker.fd);
+    try host.ring();
+    const Watch = struct {
+        fn run(b: Bell, gone: *std.atomic.Value(bool)) void {
+            gone.store(b.untilGone(), .release);
+        }
+    };
+    var gone = std.atomic.Value(bool).init(false);
+    const t = try std.Thread.spawn(.{}, Watch.run, .{ worker, &gone });
+    crt.sleepMs(100);
+    var fds = [_]std.posix.pollfd{.{ .fd = worker.fd, .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&fds, 2000));
+    try std.testing.expectEqual(Bell.msg_byte, try worker.wait());
+    _ = std.c.close(host.fd);
+    t.join();
+    try std.testing.expect(gone.load(.acquire));
 }
 
 test "an idle bell notices a peer that vanished within a minute, on both ends" {
