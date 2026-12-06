@@ -15,7 +15,6 @@ const loadHcWeights = @import("../../../plugins/qwen4_exp/load.zig").loadHcWeigh
 const loadPleWeights = @import("../../../plugins/qwen4_exp/load.zig").loadPleWeights;
 const fuseRowsInPlace = @import("../../../sdk/blocks/linear/fused_rows.zig").fuseRowsInPlace;
 const joinableCols = @import("../../../sdk/blocks/linear/fused_rows.zig").joinableCols;
-const checkExl3Bank = @import("exl3_bank.zig").checkExl3Bank;
 const MoeLayerWeights = @import("../layer_weights.zig").MoeLayerWeights;
 const QW = @import("../layer_weights.zig").QW;
 const SSMCacheEntry = @import("../ssm/entry.zig").SSMCacheEntry;
@@ -414,8 +413,8 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
             // `maybeTransposeForBf16` calls below pre-transpose bf16 weights from
             // `[out, in]` → `[in, out]` so `qmatmulBits` can dispatch to plain
             // `mlx_matmul`; they no-op on already-quantized AND on empty handles.
-            // An EXL3 pack (src/sdk/quant/exl3) binds trellis/suh/svh in the same slots.
-            const leaf: [3][]const u8 = if (config.exl3 != null) .{ "trellis", "suh", "svh" } else .{ "weight", "scales", "biases" };
+            // An `expert_quant` pack binds its EXL3 leaves in the same slots, for the outside plugin's banks.
+            const leaf: [3][]const u8 = if (config.expert_quant) .{ "trellis", "suh", "svh" } else .{ "weight", "scales", "biases" };
             var exbuf: [64]u8 = undefined;
             lw.mlp = .{ .moe = .{
                 .router_w = try getLayerWeight(weights, name_buf, prefix, li, "mlp.gate.weight"),
@@ -446,7 +445,6 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
                 .gate_expert_scale = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.switch_mlp.gate_proj.expert_scale") orelse .{ .ctx = null },
                 .up_expert_scale = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.switch_mlp.up_proj.expert_scale") orelse .{ .ctx = null },
             } };
-            if (config.exl3) |spec| try checkExl3Bank(&lw.mlp.moe, config, spec);
             {
                 const mw = &lw.mlp.moe;
                 try maybeTransposeForBf16(&mw.router_w, mw.router_s, &owned_bf16, allocator, s);
@@ -456,7 +454,7 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
                 try maybeTransposeForBf16(&mw.shared_gate_w, mw.shared_gate_s, &owned_bf16, allocator, s);
                 try maybeTransposeForBf16(&mw.shared_up_w, mw.shared_up_s, &owned_bf16, allocator, s);
                 try maybeTransposeForBf16(&mw.shared_down_w, mw.shared_down_s, &owned_bf16, allocator, s);
-                if (config.exl3 == null and mw.shared_gate_w.ctx != null and mw.shared_gate_s.ctx != null and mw.shared_up_w.ctx != null and mw.shared_up_s.ctx != null) {
+                if (!config.expert_quant and mw.shared_gate_w.ctx != null and mw.shared_gate_s.ctx != null and mw.shared_up_w.ctx != null and mw.shared_up_s.ctx != null) {
                     var parts = [_][3]*mlx.mlx_array{ .{ &mw.shared_gate_w, &mw.shared_gate_s, &mw.shared_gate_b }, .{ &mw.shared_up_w, &mw.shared_up_s, &mw.shared_up_b } };
                     const names = [_][]const u8{ "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj" };
                     mw.shared_gu = try fuseRowsInPlace(&parts, 0, &names, weights, name_buf, prefix, li, &owned_bf16, allocator, s);

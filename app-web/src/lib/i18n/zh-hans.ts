@@ -488,6 +488,8 @@ const ZH: Record<string, string> = {
   "Embeddings, current shape (input string or array)":
     "嵌入，当前形状（input 为字符串或数组）",
   "Embeddings, legacy shape (prompt)": "嵌入，旧版形状（prompt）",
+  "Empty the record: every stored prompt and reply, as token ids (a read-only or held record refuses)":
+    "清空记录：所有以 token id 存储的提示词与回复（只读或被占用的记录会拒绝）",
   "Encoder returned no video frames.": "编码器未返回视频帧。",
   "Encoding video…": "正在编码视频…",
   English: "英语",
@@ -838,6 +840,8 @@ const ZH: Record<string, string> = {
   "Pending image %@": "待发送图像 %@",
   People: "人物",
   Percussion: "打击乐",
+  "Persistent token-id record that drafts repeated text (enable with --recall): ids held, landing rates, read-only state":
+    "持久的 token id 记录，用于起草重复文本（用 --recall 启用）：持有的 id、命中率、只读状态",
   Phase: "阶段",
   "Phase / observation": "阶段 / 观测",
   "Photographic portrait": "摄影人像",
@@ -1033,8 +1037,8 @@ const ZH: Record<string, string> = {
   "Settings categories": "设置分类",
   "Several changes at once": "一次多处修改",
   "Sharpen (deblur)": "锐化（去模糊）",
-  "Shell script that configures a coding agent for this server and starts it (?agent=claude|pi|omp|opencode2|grok&model=<id>&base=<url>)":
-    "配置编码智能体连接此服务器并启动它的 Shell 脚本（?agent=claude|pi|omp|opencode2|grok&model=<id>&base=<url>）",
+  "Shell script that configures a coding agent for this server and starts it (?agent=claude|pi|omp|opencode|grok&model=<id>&base=<url>)":
+    "配置编码智能体连接此服务器并启动它的 Shell 脚本（?agent=claude|pi|omp|opencode|grok&model=<id>&base=<url>）",
   "Show live preview while generating (~1% slower)":
     "生成时显示实时预览（约慢 1%）",
   "Show more": "展开",

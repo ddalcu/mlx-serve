@@ -1,35 +1,34 @@
 # glm5_next plugin
 
-Owns `glm5_next`, `glm5_next_text` (GLM-5.3-Flash: mlx-community, NVIDIA ModelOpt FP4 and Sushi EXL3 packs). It and
+Owns `glm5_next`, `glm5_next_text` (GLM-5.3-Flash: mlx-community, NVIDIA ModelOpt FP4 and streaming packs). It and
 Ling 3.0 (`plugins/bailing_hybrid`) run on the KDA-hybrid base, `sdk/bases/kda_hybrid/` (the kit's
 `kit.bases.kda_hybrid`): the family config and readers (`config.zig`), the trunk (`trunk.zig`), the KDA layer
 (`kda.zig`), slot access (`slots.zig`), the table glue (`host.zig`), the MoE layers (`moe.zig`) and the fixture writer
-(`fixture.zig`). `builtin_formats.zig` beside them is the trunk's `Hooks.exl3` for Sushi packs, which only the
-server's own plugins pass (the kit does not ship it). Below, those six file names are the base's.
+(`fixture.zig`). Below, those six file names are the base's.
 
 - Parse: this plugin's `config.zig` (MLX-free) claims GLM packs and reads every key the engine's GLM arm reads into
   the family's `Config`; `model_config.zig` maps it to the engine's `ModelConfig` field for field
-  (`expectEngineParse`: equal on the three GLM fixtures, a flat pack, the refusals, and the file parse with processor
-  + generation config). Refuses: a streaming pack without its `experts.bin`, `qk_rope_head_dim`, any
-  Gemma/BERT/sliding key (`foreign_keys`).
+  (`expectEngineParse`: equal on the two GLM fixtures, a flat pack, the refusals, and the file parse with processor
+  + generation config). Refuses: a streaming pack without its `experts.bin`, `qk_rope_head_dim`, EXL3
+  experts (`expert_quant`), any Gemma/BERT/sliding key (`foreign_keys`).
 - Streaming pack (`Config.streamed_bank`): its claiming outside quant plugin runs the projections it stores and the
   head's experts (`sdk/quant/outside_model.zig`); its bank opens per phase (`Budget.fit`: `stream_room`, `decodeRoom()`,
   the pack's fit for this server's key, `bank-fit/<id>.json`, on its ceiling), binds each routed layer
   (`moe.bindRouted`), takes each forward's phase and settles after its eval. Serial decode, no images (`bankFacts`).
-- Load (`trunk.zig`): reads the driver's resident source (`LoadCtx.weights`: the engine's map with the Sushi and
-  ModelOpt adapters applied) in the layout the deleted legacy load built: q|k|v and the convs joined, GLM's decode row
+- Load (`trunk.zig`): reads the driver's resident source (`LoadCtx.weights`: the engine's map with the GLM
+  adapter applied, `engines/mlx/load/glm_adapt.zig`) in the layout the deleted legacy load built: q|k|v and the convs joined, GLM's decode row
   group `[qkv | z | a | b]`, f32 KDA tables, DSA and MLA projections, the MoE block's weights, the `mtp.0` head.
   Quant params resolve per weight at load (`resolve`, the legacy `computeQuantParams` over known input widths).
   `Model` carries the helpers the forwards took from `Transformer` (`mm`, `rmsNorm`, `narrowAddNorm`, `embedding`,
   `lmHead`, `denseMlp`), same op order; `headMm` is `table_forward.zig`'s. The load takes `trunk.Hooks`: this plugin
-  passes `exl3` (Sushi packs, `builtin_formats.zig`) and `fused_decode` (`moe_fused.zig`); `router` (a routed layer's
+  passes `fused_decode` (`moe_fused.zig`); `router` (a routed layer's
   own router) and the model's KDA stages (`KdaConsts.stages`) are for an outside plugin's own kernels.
 - KDA (`kda.zig`): the per-channel-gate arms of the legacy `gatedDeltaNetProjected` on a slot's `Entry`: GLM's
   one-dispatch decode/verify (`kda_recurrence.decodeStep`), low-rank gates, the fused prework, the per-core prompt
   recurrence; Ling's softplus gate (compiled at load) and the stock vector-gate kernels.
 - MoE (`moe.zig`, Ling's too, the MTP head's): the shared `sdk/bases/blocks/moe.zig` block; GLM's one-kernel decode
   (`glm5.moeDecode`, affine, up to 16 rows) is the block's `fused` arm, ModelOpt's per-expert up x down scale its
-  `route_scale`, Sushi's EXL3 banks its `format_banks`.
+  `route_scale`.
 - Forward (`table_forward.zig`): the [B,S,4,D] stream through KDA / DSA sublayers inside mHC; KV and recurrent state
   only through `CacheOps` (`slots.kda` writes conv, ssm and a verify's per-row capture back); positions from
   `Forward.positions`; captures = the stream MEAN; batched rows in groups of 8 (`MOE_DECODE_BATCH_MAX`), each slot's
@@ -41,8 +40,7 @@ server's own plugins pass (the kit does not ship it). Below, those six file name
 - Proof (`proof_test.zig`, tiny random pack at the release's DSA geometry, `fixture.zig`): every row's logits, both
   captured layers, every KDA state and verify capture bit-equal to the deleted legacy forward's tapes
   (`fixtures/*.tape`, same-device digests) over prefill, decodes, verify windows past the indexer budget, a later
-  chunk; batched rows (two row groups); a device token; media rows over two chunks; the `mtp.0` head; a Sushi pack
-  (EXL3 experts through `sdk/quant/exl3/format.zig`). Served (`served_test.zig`, the driver on the legacy config via
+  chunk; batched rows (two row groups); a device token; media rows over two chunks; the `mtp.0` head. Served (`served_test.zig`, the driver on the legacy config via
   `both.zig`): steps, pipelined greedy, media; the head through `MtpHeadRef.plugin` incl. a pinned-depth round loop.
 - Bill: `kv_per_token` (latent + indexer key and gate per DSA layer), `ssm_checkpoint` (f32). The prefill bill stays
   `bill.zig`'s `glm5PrefillMemoryNeeded` (the served config is the legacy parse, so `isGlm5()` arms still read it).

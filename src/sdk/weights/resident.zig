@@ -1,5 +1,5 @@
 //! The resident weights: a pack's tensors held whole in one map by name (`Weights`, filled by the engine's loader with
-//! the adaptations ModelOpt and Sushi packs need), the source the quant formats read it through (`abi.Source`), and
+//! the adaptations ModelOpt packs need), the source the quant formats read it through (`abi.Source`), and
 //! the shard set a safetensors index names.
 
 const std = @import("std");

@@ -423,8 +423,6 @@ fn fpFromGeometry(c: *const Config, w_cols: u32, s_cols: u32, in_dim: u32) ?Quan
 /// The pack formats and the model's own kernels the trunk calls but does not import (a base imports no format), given
 /// at load (`load`). Null fields: the trunk's own arms; a pack that needs a missing one is refused by name.
 pub const Hooks = struct {
-    /// A Sushi pack's EXL3 routed experts (`expert_quant`).
-    exl3: ?*const Exl3 = null,
     /// The model's own one-kernel routed decode: each routed layer's `fused` arm, up to `rows` rows (GLM's).
     fused_decode: ?FusedDecode = null,
 
@@ -439,32 +437,7 @@ pub const Hooks = struct {
 
     pub const FusedDecode = struct { rows: c_int, run: @FieldType(moe.Fused, "run") };
     pub const Router = struct { ctx: ?*anyopaque = null, fill: *const fn (ctx: ?*anyopaque, stored: Array) anyerror!?moe.RouterHook };
-
-    /// EXL3 routed experts through their format, which the trunk never names: the spec rides inline in `Spec`, written
-    /// and read by the hook alone.
-    pub const Exl3 = struct {
-        pub const spec_bytes = 64;
-        pub const Spec = struct { bytes: [spec_bytes]u8 align(16) = undefined };
-        /// The pack's `expert_quant` block (JSON) for `top_k` routed experts, once per load.
-        parse: *const fn (gpa: std.mem.Allocator, expert_quant_json: []const u8, top_k: u32, out: *Spec) anyerror!void,
-        /// One bank (its trellis, suh, svh) checked against the spec at its geometry.
-        admit: *const fn (spec: *const Spec, trellis: Array, suh: Array, svh: Array, experts: u32, in_dim: u32, out_dim: u32) anyerror!void,
-        /// The bank as the format's table loads one.
-        wrap: *const fn (spec: *const Spec, trellis: Array, suh: Array, svh: Array) quant_abi.Weight,
-        /// The format's table the banks run through.
-        table: *const quant_abi.QuantTable,
-    };
 };
-
-/// The pack's EXL3 spec from its `expert_quant` block (empty: none); a pack that declares one without the format's
-/// hook is refused by name.
-pub fn exl3Spec(hooks: Hooks, expert_quant_json: []const u8, top_k: u32) !?Hooks.Exl3.Spec {
-    if (expert_quant_json.len == 0) return null;
-    const x = hooks.exl3 orelse return error.Exl3ExpertsNeedTheBuiltinFormat;
-    var sp: Hooks.Exl3.Spec = .{};
-    try x.parse(gpa, expert_quant_json, top_k, &sp);
-    return sp;
-}
 
 /// A weight triple as stored (`<base>.{weight,scales,biases}`), scales and biases absent on a dense weight; or a
 /// projection the pack's outside quant plugin loaded (`ext`, `w` its first array). `stored`: the `w` a view replaced
@@ -486,7 +459,6 @@ const Loader = struct {
     s: mlx.mlx_stream,
     prefix: []const u8,
     owned: *std.ArrayList(Array),
-    exl3: ?Hooks.Exl3.Spec,
     hooks: Hooks = .{},
     experts: ?*streamed.Streamed = null,
     /// The outside quant plugin claiming the pack (`format` null: none).
@@ -867,8 +839,8 @@ const Loader = struct {
     }
 
     /// The routed MoE under `<base>.mlp` (a trunk layer, or the MTP head's block) as the shared block reads it: the
-    /// sigmoid router with its selection bias, the ungated shared expert, ModelOpt's per-expert scales, a Sushi
-    /// pack's EXL3 banks through the format table, GLM's one-kernel decode as the `fused` arm.
+    /// sigmoid router with its selection bias, the ungated shared expert, ModelOpt's per-expert scales, GLM's
+    /// one-kernel decode as the `fused` arm.
     /// `banked`: the layer's experts are the streaming pack's bank's, bound after the load (`bindBank`).
     fn routed(l: *Loader, base: []const u8, banked: bool, trunk_layer: bool) !moe.Moe.Weights {
         const c = l.c;
@@ -877,8 +849,7 @@ const Loader = struct {
         // mlx-lm quantizes the router under its module (`mlp.gate.gate_proj`); the reference keeps `mlp.gate`.
         const rt = if (!l.has(try std.fmt.bufPrint(&nb, "{s}.mlp.gate.weight", .{base})) and l.has(try std.fmt.bufPrint(&nb, "{s}.mlp.gate.gate_proj.weight", .{base}))) "mlp.gate.gate_proj" else "mlp.gate";
         const ex = if (l.has(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_proj.weight", .{base}))) "mlp.experts" else "mlp.switch_mlp";
-        const spec: ?Hooks.Exl3.Spec = if (glm) l.exl3 else null;
-        const lf: [3][]const u8 = if (spec != null) .{ "trellis", "suh", "svh" } else .{ "weight", "scales", "biases" };
+        const lf: [3][]const u8 = .{ "weight", "scales", "biases" };
         var banks: [3]Triple = @splat(.{ .w = .{} });
         // An outside plugin's resident experts (a streaming pack's head) run as the block's format banks.
         const outside_banks: ?moe.FormatBanks = if (banked or l.has(try std.fmt.bufPrint(&nb, "{s}.{s}.gate_proj.weight", .{ base, ex }))) null else try l.quant.experts(try std.fmt.bufPrint(&nb, "{s}.mlp.experts", .{base}), c.hidden_size, c.moe_intermediate_size);
@@ -925,8 +896,6 @@ const Loader = struct {
             t.* = try l.kept(t.*);
         };
         for (&shared) |*t| try l.transposed(t);
-        if (spec) |sp| for (banks, [_][2]u32{ .{ c.hidden_size, c.moe_intermediate_size }, .{ c.hidden_size, c.moe_intermediate_size }, .{ c.moe_intermediate_size, c.hidden_size } }) |t, io|
-            try l.hooks.exl3.?.admit(&sp, t.w, t.s, t.b, c.num_experts, io[0], io[1]);
 
         const inter: ?u32 = if (c.moe_intermediate_size > 0) c.moe_intermediate_size else null;
         const shared_inter: ?u32 = if (c.shared_expert_intermediate_size > 0) c.shared_expert_intermediate_size else null;
@@ -959,9 +928,6 @@ const Loader = struct {
             w.format_banks = fb;
         } else if (banked) {
             // Bound to the bank after the load.
-        } else if (spec) |sp| {
-            const x = l.hooks.exl3.?;
-            w.format_banks = .{ .table = x.table, .gate = x.wrap(&sp, banks[0].w, banks[0].s, banks[0].b), .up = x.wrap(&sp, banks[1].w, banks[1].s, banks[1].b), .down = x.wrap(&sp, banks[2].w, banks[2].s, banks[2].b) };
         } else if (glm) {
             if (l.hooks.fused_decode) |fd| w.fused = .{ .rows = fd.rows, .limit = c.swiglu_limit, .run = fd.run };
         }
@@ -1118,11 +1084,10 @@ pub fn load(ctx: *const abi.LoadCtx, hooks: Hooks) !*Model {
     // The table is the load's: the weights it loaded stay the model's.
     defer m.quant.close();
     if (c.streamed_bank and m.quant.format == null) return error.StreamedBankUnclaimed;
-    var l: Loader = .{ .src = src, .c = c, .s = s, .prefix = prefix, .owned = &m.owned, .exl3 = null, .hooks = hooks, .quant = &m.quant };
+    var l: Loader = .{ .src = src, .c = c, .s = s, .prefix = prefix, .owned = &m.owned, .hooks = hooks, .quant = &m.quant };
     defer l.f16_sources.deinit(gpa);
     if (c.num_experts > 0 and !c.streamed_bank) m.experts = try streamed.Streamed.forLoad(gpa, ctx, c.num_experts, s);
     if (m.experts) |*x| l.experts = x;
-    l.exl3 = try exl3Spec(hooks, c.expert_quant_json, c.num_experts_per_tok);
     var nb: [256]u8 = undefined;
     m.rms_eps = mlx.mlx_array_new_float(c.rms_norm_eps);
     m.kda.gate_fn = gdn_base.compileGate(m.ssmStateDtype(), s);

@@ -639,7 +639,6 @@
 "quantum-leaping" = "생각을 도약하는 중";
 "Be the first to share a result." = "처음으로 결과를 공유해 보세요.";
 "Guidance strength — how closely the video follows your prompt. 1.0 = off: fastest and most natural-looking. Higher sticks to the prompt more strictly but is slower and can look over-saturated. LTX default is 3.0." = "가이던스 강도 — 비디오가 프롬프트를 얼마나 충실히 따를지 정합니다. 1.0 = 끔: 가장 빠르고 가장 자연스럽습니다. 값이 높을수록 프롬프트를 더 엄격히 따르지만 느려지고 채도가 과해 보일 수 있습니다. LTX 기본값은 3.0입니다.";
-"Requires the opencode2 CLI: npm install -g @opencode/cli" = "opencode2 CLI 필요: npm install -g @opencode/cli";
 "View Releases ↗" = "릴리스 보기 ↗";
 "synthesizing" = "종합 중";
 "Text-to-music, with optional lyrics." = "텍스트로 음악 생성, 가사 추가 가능.";

@@ -69,31 +69,6 @@ fn renderStep(
     return encodeLatent(&pg, map, lat, opts);
 }
 
-/// Encode `[1, C, H, W]` or `[1, C, T, H, W]` predicted clean latent `x0` into a JPEG preview and
-/// emit it on `p`. Returns `true` when emitted, `false` when disabled or invalid so callers fall
-/// back to `p.emit(stage, step, total)`.
-pub fn emitImage2d(
-    allocator: std.mem.Allocator,
-    p: sdk_progress.Progress,
-    map: preview.Map,
-    x0_nchw: ops.Array,
-    stage: []const u8,
-    step_num: u32,
-    total: u32,
-    s: mlx.mlx_stream,
-) bool {
-    if (!p.wantsPreview()) return false;
-    var g = ops.Graph.init(allocator, s);
-    defer g.deinit();
-    const enc = encodeLatent(&g, map, x0_nchw, p.preview_opts) catch |err| {
-        log.warn("[preview] failed to encode {s} step preview: {any}\n", .{ map.name, err });
-        return false;
-    };
-    defer allocator.free(enc.jpeg);
-    p.emitPreview(stage, step_num, total, enc);
-    return true;
-}
-
 fn encodeLatent(
     g: *ops.Graph,
     map: preview.Map,
@@ -169,70 +144,6 @@ test "preview_mlx predictedClean recovers x0 at sigma_next > 0 and sigma_next ==
     for (x_next_data, 0..) |want, i| try testing.expectApproxEqAbs(want, got_zero[i], 1e-5);
 }
 
-test "preview_mlx emitImage2d encodes JPEG on 4D and 5D latents and skips when disabled" {
-    const a = testing.allocator;
-    const s = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
-
-    const State = struct {
-        alloc: std.mem.Allocator,
-        count: u32 = 0,
-        last_w: u32 = 0,
-        last_h: u32 = 0,
-        last_step: u32 = 0,
-        last_total: u32 = 0,
-        plain_count: u32 = 0,
-        first_bytes: [2]u8 = .{ 0, 0 },
-
-        fn onPlain(ctx: ?*anyopaque, _: []const u8, _: u32, _: u32) void {
-            const st: *@This() = @ptrCast(@alignCast(ctx.?));
-            st.plain_count += 1;
-        }
-        fn onPreview(ctx: ?*anyopaque, _: []const u8, step_num: u32, total: u32, frame: preview.Encoded) void {
-            const st: *@This() = @ptrCast(@alignCast(ctx.?));
-            st.count += 1;
-            st.last_w = frame.w;
-            st.last_h = frame.h;
-            st.last_step = step_num;
-            st.last_total = total;
-            if (frame.jpeg.len >= 2) st.first_bytes = .{ frame.jpeg[0], frame.jpeg[1] };
-        }
-    };
-
-    const c = preview.wan21.channels();
-    const h: u32 = 8;
-    const w: u32 = 12;
-    const buf = try a.alloc(f32, @as(usize, c) * h * w);
-    defer a.free(buf);
-    for (buf, 0..) |*slot, i| slot.* = @as(f32, @floatFromInt(@as(u32, @intCast(i % 17)))) * 0.05;
-
-    var g = ops.Graph.init(a, s);
-    defer g.deinit();
-    const arr4 = try g.adopt(mlx.mlx_array_new_data(buf.ptr, &.{ 1, @intCast(c), @intCast(h), @intCast(w) }, 4, .float32));
-    const arr5 = try g.adopt(mlx.mlx_array_new_data(buf.ptr, &.{ 1, @intCast(c), 1, @intCast(h), @intCast(w) }, 5, .float32));
-
-    var st = State{ .alloc = a };
-    const off: sdk_progress.Progress = .{ .ctx = &st, .cb = State.onPlain };
-    try testing.expect(!emitImage2d(a, off, preview.wan21, arr4, "Generating", 1, 4, s));
-    try testing.expectEqual(@as(u32, 0), st.count);
-
-    const on: sdk_progress.Progress = .{
-        .ctx = &st,
-        .cb = State.onPlain,
-        .preview_cb = State.onPreview,
-        .preview_opts = .{ .enabled = true, .max_side = 0 },
-    };
-    try testing.expect(emitImage2d(a, on, preview.wan21, arr4, "Generating", 2, 4, s));
-    try testing.expect(emitImage2d(a, on, preview.wan21, arr5, "Generating", 3, 4, s));
-    try testing.expectEqual(@as(u32, 2), st.count);
-    try testing.expectEqual(@as(u32, 0), st.plain_count);
-    try testing.expectEqual(w, st.last_w);
-    try testing.expectEqual(h, st.last_h);
-    try testing.expectEqual(@as(u32, 3), st.last_step);
-    try testing.expectEqual(@as(u32, 4), st.last_total);
-    try testing.expectEqualSlices(u8, &.{ 0xFF, 0xD8 }, &st.first_bytes);
-}
-
 test "preview_mlx step emits plain when disabled, unpacks via ctx with or without v, and falls back on errors" {
     const a = testing.allocator;
     const s = mlx.mlx_default_cpu_stream_new();
@@ -285,6 +196,7 @@ test "preview_mlx step emits plain when disabled, unpacks via ctx with or withou
     const flat = try g.adopt(mlx.mlx_array_new_data(buf.ptr, &.{ 1, @intCast(h * w), @intCast(c) }, 3, .float32));
     const v = try g.adopt(mlx.mlx_array_new_data(buf.ptr, &.{ 1, @intCast(h * w), @intCast(c) }, 3, .float32));
     const nchw = try g.adopt(mlx.mlx_array_new_data(buf.ptr, &.{ 1, @intCast(c), @intCast(h), @intCast(w) }, 4, .float32));
+    const ncthw = try g.adopt(mlx.mlx_array_new_data(buf.ptr, &.{ 1, @intCast(c), 1, @intCast(h), @intCast(w) }, 5, .float32));
 
     var st = State{};
     const off: sdk_progress.Progress = .{ .ctx = &st, .cb = State.onPlain };
@@ -314,14 +226,21 @@ test "preview_mlx step emits plain when disabled, unpacks via ctx with or withou
     try testing.expectEqual(@as(u32, 1), st.plain_count);
     try testing.expectEqual(@as(u32, 2), st.preview_count);
 
+    // A video latent [1, C, T, H, W] previews at the same H x W.
+    step(on, &g, ncthw, null, 0.0, preview.wan21, {}, identity, "Generating", 3, 4);
+    try testing.expectEqual(@as(u32, 1), st.plain_count);
+    try testing.expectEqual(@as(u32, 3), st.preview_count);
+    try testing.expectEqual(w, st.last_w);
+    try testing.expectEqual(h, st.last_h);
+
     var ctx_fail = Unpack{ .fail = true, .h = @intCast(h), .w = @intCast(w), .c = @intCast(c) };
     step(on, &g, flat, v, 0.5, preview.wan21, &ctx_fail, Unpack.run, "Generating", 4, 4);
     try testing.expect(ctx_fail.called);
     try testing.expectEqual(@as(u32, 2), st.plain_count);
-    try testing.expectEqual(@as(u32, 2), st.preview_count);
+    try testing.expectEqual(@as(u32, 3), st.preview_count);
 
     // Channel mismatch (wan21 has 16 channels, flux2 expects 32) falls back to plain progress.
     step(on, &g, nchw, null, 0.0, preview.flux2, {}, identity, "Generating", 4, 4);
     try testing.expectEqual(@as(u32, 3), st.plain_count);
-    try testing.expectEqual(@as(u32, 2), st.preview_count);
+    try testing.expectEqual(@as(u32, 3), st.preview_count);
 }

@@ -67,6 +67,8 @@ pub const Options = struct {
     ctx: ?*const plugin_abi.LoadCtx = null,
     /// The pack names `trunk_quant` (`Config.trunk_quant`): only the outside plugin claiming it reads its linears.
     trunk_quant: bool = false,
+    /// The pack names `expert_quant` (`Config.expert_quant`): only the outside plugin claiming it reads its experts.
+    expert_quant: bool = false,
 };
 
 /// `config` is borrowed for the trunk's life; `weights` must outlive it.
@@ -87,7 +89,7 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
     const ext: ?*outside_mod.Outside = if (opts.ctx) |ctx| try outside_mod.Outside.open(a, ctx, weights, s) else null;
     errdefer if (ext) |o| o.destroy();
     defer if (ext) |o| o.load.close();
-    try bindOutside(ext, config, weights, opts.trunk_quant, s);
+    try bindOutside(ext, config, weights, opts, s);
 
     // Dense tables (float dtype) carry no scales; bias-less quant modes carry no biases.
     const bias_mandatory = config.quant_bits > 0 and config.quant_mode.hasBiases();
@@ -344,11 +346,15 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
 
 /// A pack only an outside quant plugin reads, refused by name when none claims it (its EXL3 weights would bind as
 /// affine); a claimed pack's f16 tables narrowed and its linears loaded on the table.
-fn bindOutside(ext: ?*outside_mod.Outside, config: *const model.ModelConfig, weights: *model.Weights, trunk_quant: bool, s: mlx.mlx_stream) !void {
+fn bindOutside(ext: ?*outside_mod.Outside, config: *const model.ModelConfig, weights: *model.Weights, opts: Options, s: mlx.mlx_stream) !void {
     const o = ext orelse {
-        if (trunk_quant) {
+        if (opts.trunk_quant) {
             log.err("[qwen4] the pack's trunk_quant linears need the outside quant plugin that claims it, and none is loaded\n", .{});
             return error.Qwen4TrunkQuantUnclaimed;
+        }
+        if (opts.expert_quant) {
+            log.err("[qwen4] the pack's expert_quant experts need the outside quant plugin that claims it, and none is loaded\n", .{});
+            return error.Qwen4ExpertQuantUnclaimed;
         }
         if (outside_mod.firstUnencoded(weights)) |name| {
             log.err("[qwen4] {s} is in no MLX encoding, and no loaded quant plugin claims the pack\n", .{name});
@@ -438,10 +444,71 @@ test "qwen4_exp trunk: a pack in an outside plugin's format that no loaded plugi
     var plain = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_zeros(&plain, &[_]c_int{ 4, 4 }, 2, .bfloat16, s));
     try w.put("m.layers.0.self_attn.q_proj.weight", plain);
-    try bindOutside(null, &c, &w, false, s);
-    try testing.expectError(error.Qwen4TrunkQuantUnclaimed, bindOutside(null, &c, &w, true, s));
+    try bindOutside(null, &c, &w, .{}, s);
+    try testing.expectError(error.Qwen4TrunkQuantUnclaimed, bindOutside(null, &c, &w, .{ .trunk_quant = true }, s));
+    try testing.expectError(error.Qwen4ExpertQuantUnclaimed, bindOutside(null, &c, &w, .{ .expert_quant = true }, s));
     var trellis = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_zeros(&trellis, &[_]c_int{ 4, 4, 32 }, 3, .uint16, s));
     try w.put("m.layers.0.self_attn.k_proj.weight", trellis);
-    try testing.expectError(error.Qwen4OutsideFormatUnclaimed, bindOutside(null, &c, &w, false, s));
+    try testing.expectError(error.Qwen4OutsideFormatUnclaimed, bindOutside(null, &c, &w, .{}, s));
+}
+
+test "qwen4_exp trunk: an expert_quant pack binds its experts' trellis leaves, where the outside plugin keys its banks" {
+    const testing = std.testing;
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (try @import("fixture.zig").files(aa, 3, .bf16)) |f| try tmp.dir.writeFile(io, .{ .sub_path = f.name, .data = f.bytes });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = buf[0..try tmp.dir.realPath(io, &buf)];
+    var c = try model.parseConfigLegacy(io, testing.allocator, path);
+    defer c.deinit(testing.allocator);
+    var w = try model.loadModelWeights(io, testing.allocator, path, &c, false);
+    defer w.deinit();
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    // The pack stores its routed experts as EXL3 leaves: uint16 trellis codes and the f16 sign vectors.
+    var experts: std.ArrayList([]const u8) = .empty;
+    var it = w.map.keyIterator();
+    while (it.next()) |k| if (std.mem.indexOf(u8, k.*, ".mlp.switch_mlp.") != null and std.mem.endsWith(u8, k.*, "_proj.weight"))
+        try experts.append(aa, try aa.dupe(u8, k.*));
+    try testing.expect(experts.items.len > 0);
+    for (experts.items) |k| {
+        const sh = mlx.getShape(w.get(k).?); // [experts, out, in]
+        const base = k[0 .. k.len - "weight".len];
+        var codes = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_zeros(&codes, sh.ptr, sh.len, .uint16, s));
+        var suh = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_ones(&suh, &[_]c_int{ sh[0], sh[2] }, 2, .float16, s));
+        var svh = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_ones(&svh, &[_]c_int{ sh[0], sh[1] }, 2, .float16, s));
+        w.remove(k);
+        try w.put(try std.mem.concat(aa, u8, &.{ base, "trellis" }), codes);
+        try w.put(try std.mem.concat(aa, u8, &.{ base, "suh" }), suh);
+        try w.put(try std.mem.concat(aa, u8, &.{ base, "svh" }), svh);
+    }
+    var name_buf: [256]u8 = undefined;
+    c.expert_quant = true;
+    const ml = try initMoeLayers(testing.allocator, c, &w, &name_buf, s);
+    defer {
+        for (ml.owned_bf16) |arr| _ = mlx.mlx_array_free(arr);
+        testing.allocator.free(ml.owned_bf16);
+        for (ml.ssm_entries) |*e| {
+            _ = mlx.mlx_array_free(e.conv_state);
+            _ = mlx.mlx_array_free(e.ssm_state);
+            ssmFreeQsaState(e);
+        }
+        testing.allocator.free(ml.ssm_entries);
+        testing.allocator.free(ml.moe_layers);
+    }
+    var bound: usize = 0;
+    for (ml.moe_layers, 0..) |*lw, li| if (lw.mlp == .moe) {
+        const key = try std.fmt.allocPrint(aa, "language_model.model.layers.{d}.mlp.switch_mlp.gate_proj.trellis", .{li});
+        try testing.expectEqual(w.get(key).?.ctx, lw.mlp.moe.switch_gate_w.ctx);
+        bound += 1;
+    };
+    try testing.expect(bound > 0);
 }
