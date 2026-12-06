@@ -1,5 +1,7 @@
 #!/bin/bash
 # The Swift suite, ~18s on an M5 Ultra once built.
+# `--skip-build` runs the bundle already in `.build` without rebuilding: after a source edit it
+# tests stale code. Use the full `swift build && bash test.sh` after editing sources.
 #
 # One process, deliberately not `swift test --parallel`: SwiftPM's parallel
 # mode launches a fresh xctest process per TEST, ~3500 of them, and that
