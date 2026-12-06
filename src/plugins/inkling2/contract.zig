@@ -4348,7 +4348,7 @@ fn NormEx(comptime dt: mlx.mlx_dtype, comptime routed: bool, comptime gated_in: 
             const one_tg = if (gated_in)
                 @divExact(d, tg) <= 4
             else
-                shape.rows >= 64 and !routed and @divExact(d, tg) <= 4;
+                shape.rows >= 64 and !routed and @divExact(d, tg) <= 4 and @import("../../mlx/device.zig").naxAvailable();
             const extra: c_int = if (routed) @divTrunc(@as(c_int, E) * 32 + tg - 1, tg) * tg else 0;
             var geo = metal.Geometry{ .grid = .{ if (one_tg) tg else d + extra, @intCast(shape.rows), 1 }, .tg = .{ tg, 1, 1 } };
             geo.out(&.{ @intCast(J), @intCast(shape.rows), d }, dt);

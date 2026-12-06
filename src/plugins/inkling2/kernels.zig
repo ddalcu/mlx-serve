@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
+const KernelCfgCache = @import("../../mlx/kernel_cache.zig").KernelCfgCache;
 const ops = @import("../../mlx/ops.zig");
 const kernelSource = @import("../../mlx/kernels.zig").source;
 const block = @import("../../sdk/bases/block.zig");
@@ -38,14 +39,7 @@ const CfgKey = struct {
     n_targs: u8 = 0,
     targ_kind: u16 = 0,
     targ_vals: [16]c_int = @splat(0),
-    targ_names: [16]usize = @splat(0),
-};
-
-const CfgEntry = struct {
-    hash: u64 = 0,
-    key: CfgKey = .{},
-    cfg: ?mlx.mlx_fast_metal_kernel_config = null,
-    proven_at: c_int = std.math.maxInt(c_int),
+    targ_names_hash: u64 = 0,
 };
 
 pub const Kernel = struct {
@@ -59,9 +53,7 @@ pub const Kernel = struct {
     built: ?mlx.mlx_fast_metal_kernel = null,
     host_built: ?*anyopaque = null,
     host_src: ?*const sdk_host.abi.Host = null,
-    cfg_entries: [24]CfgEntry = @splat(.{}),
-    cfg_len: u8 = 0,
-    cfg_next: u8 = 0,
+    cfg_cache: KernelCfgCache(CfgKey, 1, 24) = .{},
 };
 
 /// Active host table for cached Metal kernel launches (`Host.kernel` + `HostGpu.launch`), bound at load.
@@ -205,8 +197,10 @@ fn buildCfgKey(comptime n: usize, outs: [n]Out, grid: [3]c_int, tg: [3]c_int, ta
         for (o.shape, 0..) |dim, d| key.out_shapes[i][d] = dim;
         key.out_dtypes[i] = o.dtype;
     }
+    var nh = std.hash.Wyhash.init(0);
     for (targs, 0..) |t, i| {
-        key.targ_names[i] = @intFromPtr(t[0]);
+        nh.update(std.mem.span(t[0]));
+        nh.update(&.{0});
         switch (t[1]) {
             .dtype => |d| {
                 key.targ_kind |= @as(u16, 1) << @intCast(i);
@@ -215,56 +209,37 @@ fn buildCfgKey(comptime n: usize, outs: [n]Out, grid: [3]c_int, tg: [3]c_int, ta
             .int => |v| key.targ_vals[i] = v,
         }
     }
+    key.targ_names_hash = nh.final();
     return key;
 }
 
+fn buildConfig(comptime n: usize, outs: [n]Out, grid: [3]c_int, tg: [3]c_int, targs: TArgs) !mlx.mlx_fast_metal_kernel_config {
+    const c = mlx.mlx_fast_metal_kernel_config_new();
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+    for (outs) |o| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, o.shape.ptr, o.shape.len, o.dtype));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, grid[0], grid[1], grid[2]));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, tg[0], tg[1], tg[2]));
+    for (targs) |t| switch (t[1]) {
+        .dtype => |d| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, t[0], d)),
+        .int => |v| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, t[0], v)),
+    };
+    return c;
+}
+
 pub fn launchGrid(g: *Graph, k: *Kernel, inputs: []const Array, comptime n: usize, outs: [n]Out, grid: [3]c_int, tg: [3]c_int, targs: TArgs) ![n]Array {
-    var cached_entry: ?*CfgEntry = null;
     var owned_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
     defer if (owned_cfg) |c| {
         _ = mlx.mlx_fast_metal_kernel_config_free(c);
     };
     const cfg: mlx.mlx_fast_metal_kernel_config = blk: {
         if (buildCfgKey(n, outs, grid, tg, targs)) |key| {
-            const h = std.hash.Wyhash.hash(0, std.mem.asBytes(&key)) | 1;
-            for (k.cfg_entries[0..k.cfg_len]) |*e| {
-                if (e.hash == h and std.meta.eql(e.key, key)) {
-                    cached_entry = e;
-                    break :blk e.cfg.?;
-                }
-            }
-            const c = mlx.mlx_fast_metal_kernel_config_new();
-            errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
-            for (outs) |o| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, o.shape.ptr, o.shape.len, o.dtype));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, grid[0], grid[1], grid[2]));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, tg[0], tg[1], tg[2]));
-            for (targs) |t| switch (t[1]) {
-                .dtype => |d| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, t[0], d)),
-                .int => |v| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, t[0], v)),
-            };
-            const slot: usize = if (k.cfg_len < k.cfg_entries.len) s: {
-                const idx = k.cfg_len;
-                k.cfg_len += 1;
-                break :s idx;
-            } else s: {
-                const idx = k.cfg_next;
-                if (k.cfg_entries[idx].cfg) |old| _ = mlx.mlx_fast_metal_kernel_config_free(old);
-                k.cfg_next = @intCast((@as(usize, k.cfg_next) + 1) % k.cfg_entries.len);
-                break :s idx;
-            };
-            k.cfg_entries[slot] = .{ .hash = h, .key = key, .cfg = c, .proven_at = std.math.maxInt(c_int) };
-            cached_entry = &k.cfg_entries[slot];
+            if (k.cfg_cache.get(key)) |hit| break :blk hit[0];
+            const c = try buildConfig(n, outs, grid, tg, targs);
+            k.cfg_cache.put(key, .{c});
             break :blk c;
         }
-        const c = mlx.mlx_fast_metal_kernel_config_new();
+        const c = try buildConfig(n, outs, grid, tg, targs);
         owned_cfg = c;
-        for (outs) |o| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, o.shape.ptr, o.shape.len, o.dtype));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, grid[0], grid[1], grid[2]));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, tg[0], tg[1], tg[2]));
-        for (targs) |t| switch (t[1]) {
-            .dtype => |d| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, t[0], d)),
-            .int => |v| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, t[0], v)),
-        };
         break :blk c;
     };
     const iv = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
@@ -326,21 +301,15 @@ pub fn launchGrid(g: *Graph, k: *Kernel, inputs: []const Array, comptime n: usiz
         };
         try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kernel, iv, cfg, g.s));
     }
-    const already_proven = if (cached_entry) |e| e.proven_at <= prove_past else false;
-    if (!already_proven) {
-        if (unproven(k, tg, targs)) |key| if (!mlx.errorPending()) {
-            _ = mlx.mlx_eval(ov);
-            if (mlx.takeErrorIf("maximum allowed threads per threadgroup")) return error.ThreadLimit;
-            // A full table re-proves: correct, one evaluation a launch.
-            if (!mlx.errorPending() and probed_n < probed.len) {
-                probed[probed_n] = key;
-                probed_n += 1;
-            }
-        };
-        if (cached_entry) |e| if (!mlx.errorPending()) {
-            e.proven_at = prove_past;
-        };
-    }
+    if (unproven(k, tg, targs)) |key| if (!mlx.errorPending()) {
+        _ = mlx.mlx_eval(ov);
+        if (mlx.takeErrorIf("maximum allowed threads per threadgroup")) return error.ThreadLimit;
+        // A full table re-proves: correct, one evaluation a launch.
+        if (!mlx.errorPending() and probed_n < probed.len) {
+            probed[probed_n] = key;
+            probed_n += 1;
+        }
+    };
     var res: [n]Array = undefined;
     for (&res, 0..) |*r, i| {
         var o = mlx.mlx_array_new();
@@ -575,7 +544,7 @@ fn normWithConsts(g: *Graph, cfg: *const Config, consts: ?*const layers.Consts, 
     const eps = if (consts != null and consts.?.eps.ctx != null) consts.?.eps else try g.fromSlice(f32, &.{cfg.rms_norm_eps}, &.{1});
     while (true) {
         const tg = streamGroup(cfg.hidden_size) orelse return error.ThreadLimit;
-        const one_tg = s >= 64 and router == null and @divExact(d, tg) <= 4;
+        const one_tg = s >= 64 and router == null and @divExact(d, tg) <= 4 and @import("../../mlx/device.zig").naxAvailable();
         return launchGrid(g, &norm_kernel, &.{ y, nw[0], nw[1], nw[2], router orelse y, eps, y, y, y, y }, 2, .{
             .{ .shape = &.{ n, s, d }, .dtype = dt },
             if (router != null) .{ .shape = &.{ s, experts_n }, .dtype = .float32 } else unused,
@@ -1800,7 +1769,7 @@ pub fn batches(g: *const Graph, w: *const Body, h: Array, slots: c_int) bool {
 
 /// `attend` for batched slots: row i of the visit's q, k, v and relative states is slot i's, appended to its own
 /// cache and read through its own view under its own bias and sink.
-fn attendSlots(c: *block.Ctx, L: *const Layer, cfg: *const Config, p: *const Prep, sinks: Array) !Array {
+fn attendSlots(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*const layers.Consts, p: *const Prep, sinks: Array) !Array {
     const g = c.g;
     const n = c.caches.len;
     const hd: c_int = @intCast(cfg.head_dim);
@@ -1847,7 +1816,8 @@ fn attendSlots(c: *block.Ctx, L: *const Layer, cfg: *const Config, p: *const Pre
     if (use_slots) {
         const sink_rows = try g.contiguous(try g.astype(sinks, .float32));
         if (use_quant) return slotsReadQuant(g, q, views[0..n], bias, sink_rows, @intCast(span), p.gate);
-        return slotsReadNax(g, q, ks[0..n], vs[0..n], bias, sink_rows, @intCast(span), p.gate);
+        if (@import("../../mlx/device.zig").naxAvailable()) return slotsReadNax(g, q, ks[0..n], vs[0..n], bias, sink_rows, @intCast(span), p.gate);
+        return slotsReadWithConsts(g, consts, q, ks[0..n], vs[0..n], bias, sink_rows, @intCast(span), p.gate);
     }
     return slotsChain(g, q, ks[0..n], vs[0..n], bias, sinks, @intCast(span), p.gate);
 }
@@ -1918,9 +1888,9 @@ pub fn slotsRuns(g: *const Graph, cfg: *const Config, dt: Dtype, ks: []const Arr
     return true;
 }
 
-/// Whether `slotsReadQuant` serves affine-quantized KV views (4/8-bit, g32/64/128) in place on Metal GPUs.
+/// Whether `slotsReadQuant` serves affine-quantized KV views (4/8-bit, g32/64/128) in place on NAX GPUs.
 pub fn slotsQuantRuns(g: *const Graph, cfg: *const Config, dt: Dtype, views: []const abi.KvView) bool {
-    if (!mlx.streamIsGpu(g.s) or !enabled() or !floating(dt)) return false;
+    if (!mlx.streamIsGpu(g.s) or !enabled() or !floating(dt) or !@import("../../mlx/device.zig").naxAvailable()) return false;
     if (views.len == 0 or views.len > max_slots) return false;
     if (!slotsGeoOk(cfg)) return false;
     return quantViews(cfg, views) != null;
@@ -2741,7 +2711,7 @@ pub fn visit(c: *block.Ctx, L: *const Layer, w: *const Body, h: Array, blocks: ?
     const tree_parent: ?Array = if (open) |o| (if (o.tree) |t| t.parent else null) else null;
     const p = (try prepWithConsts(g, L, cfg, &w.consts, &f.proj, f.dyn, st, if (one and L.global) layers.stepTau(cfg, total) else 1.0, if (one) keysSeen(L, cfg, total) else 0, tree_parent, open == null and !batch)) orelse return null;
     const fuse = one and open == null and oFormat(&L.o, ops.dtype(h)) != null;
-    const read = if (batch) try attendSlots(c, L, cfg, &p, f.proj[3]) else try attend(c, L, cfg, &w.consts, &p, f.proj[3], open, fuse);
+    const read = if (batch) try attendSlots(c, L, cfg, &w.consts, &p, f.proj[3]) else try attend(c, L, cfg, &w.consts, &p, f.proj[3], open, fuse);
     const m = try midWith(g, L, w, read, if (fuse) p.gate else null, h, f.normed, blocks, st, f.messages, tree_parent);
     const t = try expertsWithConsts(g, L, cfg, &w.consts, &m, f.proj[4], f.proj[5], st, open);
     if (open == null) {
@@ -2843,4 +2813,38 @@ test "inkling2 kernels: a threadgroup past the pipeline's limit is refused by na
 test {
     _ = @import("moe_verify_nax.zig");
     _ = @import("vsample.zig");
+}
+
+// Bar: repeated launches of the same kernel and shape reuse the cached config (`cfg_cache.builds` does not increment),
+// while a new shape builds once and subsequent hits on either shape build nothing.
+test "inkling2 kernels: launchGrid caches configs across repeated launches" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var g = Graph.init(a, mlx.gpuStream());
+    defer g.deinit();
+    const targs: TArgs = &.{.{ "T", .{ .dtype = .float32 } }};
+    const n1: c_int = 128;
+    const n2: c_int = 192;
+    const x1 = try g.ones(&.{n1}, .float32);
+    const x2 = try g.ones(&.{n2}, .float32);
+    const out1: [1]Out = .{.{ .shape = &.{n1}, .dtype = .float32 }};
+    const out2: [1]Out = .{.{ .shape = &.{n2}, .dtype = .float32 }};
+
+    const y1a = try launch(&g, &gated_kernel, &.{ x1, x1 }, 1, out1, n1, 64, targs);
+    try ops.eval(y1a[0]);
+    const after_first = gated_kernel.cfg_cache.builds;
+
+    const y1b = try launch(&g, &gated_kernel, &.{ x1, x1 }, 1, out1, n1, 64, targs);
+    try ops.eval(y1b[0]);
+    try std.testing.expectEqual(after_first, gated_kernel.cfg_cache.builds);
+
+    const y2a = try launch(&g, &gated_kernel, &.{ x2, x2 }, 1, out2, n2, 64, targs);
+    try ops.eval(y2a[0]);
+    const after_second = gated_kernel.cfg_cache.builds;
+    try std.testing.expectEqual(after_first + 1, after_second);
+
+    const y1c = try launch(&g, &gated_kernel, &.{ x1, x1 }, 1, out1, n1, 64, targs);
+    const y2b = try launch(&g, &gated_kernel, &.{ x2, x2 }, 1, out2, n2, 64, targs);
+    try ops.evalMany(&.{ y1c[0], y2b[0] });
+    try std.testing.expectEqual(after_second, gated_kernel.cfg_cache.builds);
 }

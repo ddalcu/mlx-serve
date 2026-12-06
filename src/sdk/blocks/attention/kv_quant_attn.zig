@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
+const KernelCfgCache = @import("../../../mlx/kernel_cache.zig").KernelCfgCache;
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../util/log.zig");
 const env = @import("../../../env.zig");
@@ -168,11 +169,9 @@ fn qkvDecMmaEnabled() bool {
 var qkv_dec_mma_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var qkv_merge_kernel: ?mlx.mlx_fast_metal_kernel = null;
 const QkvDecMmaCfgKey = struct { hq: c_int, hkv: c_int, dk: c_int, dv: c_int, bits: u8, gs: u32, gqa: c_int, nsplit: c_int, mask: u8, dtype: mlx.mlx_dtype };
-const QkvDecMmaCfgEntry = struct { key: QkvDecMmaCfgKey = std.mem.zeroes(QkvDecMmaCfgKey), cfg: ?mlx.mlx_fast_metal_kernel_config = null };
 const QkvMergeCfgKey = struct { rows: c_int, ns: c_int, dv: c_int, has_sink: bool, dtype: mlx.mlx_dtype };
-const QkvMergeCfgEntry = struct { key: QkvMergeCfgKey = std.mem.zeroes(QkvMergeCfgKey), cfg: ?mlx.mlx_fast_metal_kernel_config = null };
-var qkv_dec_mma_cfg_cache: struct { entries: [8]QkvDecMmaCfgEntry = @splat(.{}), len: u8 = 0, next: u8 = 0 } = .{};
-var qkv_merge_cfg_cache: struct { entries: [8]QkvMergeCfgEntry = @splat(.{}), len: u8 = 0, next: u8 = 0 } = .{};
+pub var qkv_dec_mma_cfg_cache: KernelCfgCache(QkvDecMmaCfgKey, 1, 8) = .{};
+pub var qkv_merge_cfg_cache: KernelCfgCache(QkvMergeCfgKey, 1, 8) = .{};
 var qkv_dec_mma_zero: ?mlx.mlx_array = null;
 var qkv_dec_mma_engaged: bool = false;
 
@@ -200,10 +199,7 @@ fn qkvAttnDecodeMma(s: mlx.mlx_stream, q: mlx.mlx_array, view: *const DenseKVVie
     const gqa = @divExact(h_q, h_kv);
     const nsplit = qkvDecMmaSplits(t_k);
     const key = QkvDecMmaCfgKey{ .hq = h_q, .hkv = h_kv, .dk = dk, .dv = dv, .bits = view.bits, .gs = view.group_size, .gqa = gqa, .nsplit = nsplit, .mask = mask_kind, .dtype = qdt };
-    const dec_cfg: mlx.mlx_fast_metal_kernel_config = blk: {
-        for (qkv_dec_mma_cfg_cache.entries[0..qkv_dec_mma_cfg_cache.len]) |e| {
-            if (std.meta.eql(e.key, key)) break :blk e.cfg.?;
-        }
+    const dec_cfg: mlx.mlx_fast_metal_kernel_config = if (qkv_dec_mma_cfg_cache.get(key)) |hit| hit[0] else blk: {
         const config = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
         const ml_shape = [_]c_int{ h_q, nsplit };
@@ -220,17 +216,7 @@ fn qkvAttnDecodeMma(s: mlx.mlx_stream, q: mlx.mlx_array, view: *const DenseKVVie
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DV", dv));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GQA", gqa));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "HAS_MASK", mask_kind));
-        const slot: usize = if (qkv_dec_mma_cfg_cache.len < qkv_dec_mma_cfg_cache.entries.len) s: {
-            const i = qkv_dec_mma_cfg_cache.len;
-            qkv_dec_mma_cfg_cache.len += 1;
-            break :s i;
-        } else s: {
-            const i = qkv_dec_mma_cfg_cache.next;
-            if (qkv_dec_mma_cfg_cache.entries[i].cfg) |old| _ = mlx.mlx_fast_metal_kernel_config_free(old);
-            qkv_dec_mma_cfg_cache.next = @intCast((@as(usize, qkv_dec_mma_cfg_cache.next) + 1) % qkv_dec_mma_cfg_cache.entries.len);
-            break :s i;
-        };
-        qkv_dec_mma_cfg_cache.entries[slot] = .{ .key = key, .cfg = config };
+        qkv_dec_mma_cfg_cache.put(key, .{config});
         break :blk config;
     };
     const one = [_]c_int{1};
@@ -272,10 +258,7 @@ fn mergeFusedSinks(s: mlx.mlx_stream, m_b: mlx.mlx_array, l_b: mlx.mlx_array, o_
     const os = mlx.getShape(o_b);
     const kernel = try kernelNamed(&qkv_merge_kernel, "qkv_merge_partials", &.{ "m_in", "l_in", "o_in", "sink" }, &.{"out"}, QKV_MERGE_KERNEL_SOURCE, "", true);
     const mkey = QkvMergeCfgKey{ .rows = os[0], .ns = os[1], .dv = os[2], .has_sink = sinks != null, .dtype = qdt };
-    const config: mlx.mlx_fast_metal_kernel_config = blk: {
-        for (qkv_merge_cfg_cache.entries[0..qkv_merge_cfg_cache.len]) |e| {
-            if (std.meta.eql(e.key, mkey)) break :blk e.cfg.?;
-        }
+    const config: mlx.mlx_fast_metal_kernel_config = if (qkv_merge_cfg_cache.get(mkey)) |hit| hit[0] else blk: {
         const c = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ os[0], os[2] }, 2, qdt));
@@ -285,17 +268,7 @@ fn mergeFusedSinks(s: mlx.mlx_stream, m_b: mlx.mlx_array, l_b: mlx.mlx_array, o_
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NS", os[1]));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "DV", os[2]));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HAS_SINK", @intFromBool(sinks != null)));
-        const slot: usize = if (qkv_merge_cfg_cache.len < qkv_merge_cfg_cache.entries.len) sl: {
-            const i = qkv_merge_cfg_cache.len;
-            qkv_merge_cfg_cache.len += 1;
-            break :sl i;
-        } else sl: {
-            const i = qkv_merge_cfg_cache.next;
-            if (qkv_merge_cfg_cache.entries[i].cfg) |old| _ = mlx.mlx_fast_metal_kernel_config_free(old);
-            qkv_merge_cfg_cache.next = @intCast((@as(usize, qkv_merge_cfg_cache.next) + 1) % qkv_merge_cfg_cache.entries.len);
-            break :sl i;
-        };
-        qkv_merge_cfg_cache.entries[slot] = .{ .key = mkey, .cfg = c };
+        qkv_merge_cfg_cache.put(mkey, .{c});
         break :blk c;
     };
     const inputs_arr = [_]mlx.mlx_array{ m_b, l_b, o_b, sinks orelse cachedZeroF32() };
