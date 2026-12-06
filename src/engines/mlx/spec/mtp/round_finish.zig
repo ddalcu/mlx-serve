@@ -382,17 +382,21 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
     }
 
     const stop_prefix = mtpStopPrefix(drafts, accepted, if (self.mtp_planner_owned) self.eos_token_ids else &.{});
-    // t1 sits at generated index G, the kept drafts after it, the pending
-    // token next: the serial sampler's next draw is the one after that.
-    if (self.mtp_serial_accept) self.sampling.draw = self.generated_ids.items.len + stop_prefix.accepted + 2;
     if (stop_prefix.stop) |token| log.debug("[mtp-stop] accepted EOS token={d} accepted={d}->{d}\n", .{ token, accepted, stop_prefix.accepted });
     accepted = stop_prefix.accepted;
+    var boundary_token: ?u32 = stop_prefix.stop;
+    if (self.thinkingTempBoundary(t1, drafts[0..accepted])) |idx| {
+        accepted = @intCast(idx);
+        boundary_token = drafts[idx];
+    }
+    // t1 sits at generated index G, the kept drafts after it, the pending
+    // token next: the serial sampler's next draw is the one after that.
+    if (self.mtp_serial_accept) self.sampling.draw = self.generated_ids.items.len + accepted + 2;
     const next_pending: u32 = blk: {
-        if (stop_prefix.stop) |stop| break :blk stop;
+        if (boundary_token) |tok_id| break :blk tok_id;
         if (stochastic) {
+            // Pre-sampled [1+m] batch; index at the realized accept.
             if (corr_batch.ctx != null) {
-                // Pre-sampled [1+m] batch; index at the realized accept.
-                try mlx.check(mlx.mlx_array_eval(corr_batch));
                 const d = mlx.mlx_array_data_int32(corr_batch) orelse {
                     return error.MlxArrayDataNull;
                 };
@@ -503,7 +507,7 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
             self.mtp_trace.add(.commit, ph.read());
             ph.reset();
         }
-        try self.mtpPreDraftResolve(allocator, &lazy, accepted == greedy_raw, lazy_planned);
+        try self.mtpPreDraftResolve(allocator, &lazy, accepted == greedy_raw and !self.thinkingTempChangesOn(next_pending), lazy_planned);
         if (tracing) {
             self.mtp_trace.add(.predraft, ph.read());
             self.mtp_gap_watch = io_util.Stopwatch.init(self.timer.io);
@@ -600,7 +604,7 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
     self.advanceStep(1 + accepted);
 
     if (!chain.lookup) {
-        self.mtpPlannerObserve(if (stop_prefix.stop != null) accepted else observed_limit, accepted);
+        self.mtpPlannerObserve(if (boundary_token != null) accepted else observed_limit, accepted);
         if (!group_planner.enabled() or self.mtp_planner_width == null) {
             self.updateMtpEvRound(m, accepted);
         }
