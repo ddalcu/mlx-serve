@@ -75,7 +75,7 @@ fn parkLocked(sch: *Scheduler, wake_ms: ?u32) void {
     if (hasWorkPendingLocked(sch) or sch.shutdown.load(.acquire)) return;
     // No later tick runs while parked, so release here.
     sleep_inhibit.setActive(holdsSleepWhileParked(sch));
-    keep_awake.setActive(sch.io, false);
+    keep_awake.park(sch.io);
     if (wake_ms) |ms| return waitForDiskRetryLocked(sch, ms);
     sch.queue_cond.waitUncancelable(sch.io, &sch.queue_mu);
 }

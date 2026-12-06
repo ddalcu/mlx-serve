@@ -61,7 +61,7 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
     defer sch.inference_done.store(true, .release);
     // Covers shutdown and startup-load failure.
     defer sleep_inhibit.release();
-    defer keep_awake.setActive(sch.io, false);
+    defer keep_awake.park(sch.io);
 
     // ── Phase A1 → Plan 05: load runs on this thread (mlx GPU stream
     //    binding). On failure, mark the entry `.error_state` in the
