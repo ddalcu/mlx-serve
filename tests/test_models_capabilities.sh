@@ -212,7 +212,7 @@ run_test "top-level context_length/max_model_len mirror meta" \
 BUDGET=$(echo "$RESULT" | python3 -c '
 import sys, json
 r = json.loads(sys.stdin.read())
-floors = {"claude": 65536, "opencode": 32768, "opencode2": 32768, "default": 16384}
+floors = {"claude": 65536, "opencode": 32768, "default": 16384}
 for m in r["data"]:
     if m.get("lan_peer") or m.get("provider"):
         continue

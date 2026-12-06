@@ -25,7 +25,7 @@ TOTAL=0
 
 T=$(mktemp -d)
 mkdir -p "$T/root/org/chat-a" "$T/empty" "$T/server-home" "$T/base" "$T/agents" "$T/opencode"
-printf '{"model_type":"qwen3"}' > "$T/root/org/chat-a/config.json"
+printf '{"model_type":"qwen3","max_position_embeddings":32768}' > "$T/root/org/chat-a/config.json"
 
 # $T/base: what every run gets — a login shell that keeps PATH, and a curl that serves the agents'
 # installers (each one records itself and drops its agent into a user bin dir that is NOT on PATH).
@@ -59,8 +59,7 @@ cp "$T/agent" "$T/agents/pi"
 cp "$T/agent" "$T/agents/claude"
 cat > "$T/opencode/opencode" <<'EOF'
 #!/bin/sh
-[ "$1" = --version ] && { echo "2.1.0"; exit 0; }
-echo "opencode xdg=$XDG_CONFIG_HOME args=$*" > "$HOME/agent.out"
+echo "opencode args=$*" > "$HOME/agent.out"
 EOF
 chmod +x "$T/agent" "$T"/base/* "$T"/agents/* "$T"/opencode/*
 
@@ -180,17 +179,17 @@ cp "$T/agent" "$T/agents/pi"
 
 echo "[6] an agent with no installer here is offered only once installed"
 fresh
-install "$T/agents" "127.0.0.1:$PORT" opencode2; CODE=$?
-if [ "$CODE" != 0 ] && grep -q 'opencode2' "$T/run.log" && grep -q 'pi' "$T/run.log" && [ ! -f "$T/home/agent.out" ]; then
-    run_test "absent OpenCode 2 is refused, naming the agents on offer" PASS
+install "$T/agents" "127.0.0.1:$PORT" opencode; CODE=$?
+if [ "$CODE" != 0 ] && grep -q "'opencode' is not on offer" "$T/run.log" && grep -q 'pi' "$T/run.log" && [ ! -f "$T/home/agent.out" ]; then
+    run_test "absent OpenCode is refused, naming the agents on offer" PASS
 else
-    run_test "absent OpenCode 2 is refused, naming the agents on offer" FAIL "exit $CODE: $(cat "$T/run.log")"
+    run_test "absent OpenCode is refused, naming the agents on offer" FAIL "exit $CODE: $(cat "$T/run.log")"
 fi
-install "$T/agents:$T/opencode" "127.0.0.1:$PORT" opencode2; CODE=$?
-if [ "$CODE" = 0 ] && grep -q '^opencode xdg=.*/.mlx-serve/opencode2 ' "$T/home/agent.out" 2>/dev/null; then
-    run_test "an opencode answering 2.x is OpenCode 2, and starts" PASS
+install "$T/agents:$T/opencode" "127.0.0.1:$PORT" opencode; CODE=$?
+if [ "$CODE" = 0 ] && grep -q '^opencode args=--standalone' "$T/home/agent.out" 2>/dev/null; then
+    run_test "an installed OpenCode starts standalone" PASS
 else
-    run_test "an opencode answering 2.x is OpenCode 2, and starts" FAIL "exit $CODE: $(cat "$T/run.log")"
+    run_test "an installed OpenCode starts standalone" FAIL "exit $CODE: $(cat "$T/run.log")"
 fi
 
 echo "[7] the server's refusal reaches the user"

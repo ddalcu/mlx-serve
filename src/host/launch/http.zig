@@ -24,7 +24,7 @@ pub fn handleLaunchScript(allocator: std.mem.Allocator, stream: *Conn, raw_path:
         return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
     const kind = launch_mod.AgentKind.fromName(queryParamValue(raw_path, "agent") orelse "");
     if (kind == null or !launch_mod.webLaunchable(kind.?))
-        return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "agent must be one of: claude, pi, omp, opencode2, grok", 400);
+        return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "agent must be one of: claude, pi, omp, opencode, grok", 400);
     var url_buf: [300]u8 = undefined;
     var base_buf: [300]u8 = undefined;
     const base_url = launchBaseUrl(&url_buf, queryDecoded(&base_buf, raw_path, "base"), findHeaderValueCI(raw_headers, "host") orelse "") orelse

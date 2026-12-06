@@ -5,7 +5,6 @@ const std = @import("std");
 const mtp_mod = @import("../../sdk/spec/mtp/mtp.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const mrope = @import("../../sdk/vision/mrope.zig");
-const exl3 = @import("../../sdk/quant/exl3/format.zig");
 const outside_quant = @import("../../sdk/quant/outside.zig");
 const outside_model = @import("../../sdk/quant/outside_model.zig");
 const kv_quant = @import("../../engines/mlx/cache/kv_quant.zig");
@@ -624,9 +623,6 @@ pub fn mtpHeadForceBatched() bool {
 }
 
 pub fn mtpMoeRows(self: *Trunk, x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx.mlx_array {
-    // EXL3 head rows ride the decode chain only.
-    if (self.config.exl3 != null and exl3.kernels.usesPrefillArm(exl3.kernels.rowsOfShape(mlx.getShape(x))))
-        return error.Exl3MtpRowsExceedDecode;
     if (mw.shared_ungated or mw.shared_expert_gate_w == null or qwen4Standin().moe_shared) return self.moeMLP(x, mw);
     var routed = mw.*;
     routed.shared_expert_gate_w = null;

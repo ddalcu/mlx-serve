@@ -160,7 +160,7 @@ fn glmFacts(c: *const Config, p: *abi.Parsed) void {
     p.spec = .{ .mtp_default_depth = 3, .mtp_layout = .in_checkpoint, .head_reads_final_norm = true, .policy = .{ .mtp_group_solo = true } };
     p.placeholder_ids.image = c.image_token_id;
     p.weights.prefix = abi.Str.of(c.weight_prefix);
-    if (c.modelopt) p.weights.quant_layout = abi.Str.of("modelopt") else if (c.expert_quant_json.len > 0) p.weights.quant_layout = abi.Str.of("exl3");
+    if (c.modelopt) p.weights.quant_layout = abi.Str.of("modelopt");
 }
 
 pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.Str, span: ?*const abi.LayerSpan, stub: bool, out: *abi.Parsed) callconv(.c) abi.Verdict {
@@ -228,4 +228,15 @@ test "glm5_next config: a streamed pack, a RoPE'd sparse attention and broken JS
     }
     var p: abi.Parsed = .{};
     try testing.expectEqual(abi.Verdict.Code.failed, parseJson("{", true, &p).code);
+}
+
+test "glm5_next config: a pack with EXL3 experts (expert_quant) is refused by name" {
+    const base = @embedFile("../../fixtures/model-configs/glm5_next-mlx-community-4bit.json");
+    const eq = "{\"expert_quant\":{\"format\":\"exl3\",\"k\":2.5,\"codebook\":\"mcg\",\"window\":14},";
+    const json = try std.mem.concat(testing.allocator, u8, &.{ eq, std.mem.trimStart(u8, base, " \n{") });
+    defer testing.allocator.free(json);
+    var p: abi.Parsed = .{};
+    const v = parseJson(json, false, &p);
+    try testing.expect(v.code == .unsupported and p.private == null);
+    try testing.expect(std.mem.indexOf(u8, v.why.slice(), "expert_quant") != null);
 }

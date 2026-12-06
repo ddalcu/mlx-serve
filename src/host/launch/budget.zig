@@ -17,7 +17,7 @@ pub fn budgetForContext(ctx: u64) Budget {
 }
 
 /// Room an agent keeps free before compacting, and what it keeps after: a quarter of the window, capped where pi's and
-/// opencode2's own 20000-token defaults (sized for 200k windows) take over.
+/// opencode's own 20000-token defaults (sized for 200k windows) take over.
 pub fn compactionReserve(ctx: u64) u64 {
     return @min(20000, @max(1024, ctx / 4));
 }
@@ -28,7 +28,6 @@ const Floor = struct { []const u8, u64 };
 const floors = [_]Floor{
     .{ "claude", 65536 },
     .{ "opencode", 32768 },
-    .{ "opencode2", 32768 },
 };
 pub const default_floor: u64 = 16384;
 
@@ -90,9 +89,9 @@ test "budgetForContext: ctx/2 clamped to [1024, 65536], 0 = fallback" {
 }
 
 test "compactionReserve: a quarter of the window, capped where the agents' own defaults take over" {
-    // pi keeps 20000 recent tokens and opencode2 reserves a 20000 buffer by
+    // pi keeps 20000 recent tokens and opencode reserves a 20000 buffer by
     // default; both assume a 200k window. A 24k window compacted before its
-    // first reply (opencode2) or never (pi).
+    // first reply (opencode) or never (pi).
     try t.expectEqual(@as(u64, 6144), compactionReserve(24576));
     try t.expectEqual(@as(u64, 2048), compactionReserve(8192));
     try t.expectEqual(@as(u64, 1024), compactionReserve(2048));
@@ -102,15 +101,14 @@ test "compactionReserve: a quarter of the window, capped where the agents' own d
 test "contextFloor: claude 64k, opencode 32k, every other agent 16k" {
     try t.expectEqual(@as(u64, 65536), contextFloor("claude"));
     try t.expectEqual(@as(u64, 32768), contextFloor("opencode"));
-    try t.expectEqual(@as(u64, 32768), contextFloor("opencode2"));
     try t.expectEqual(@as(u64, 16384), contextFloor("pi"));
     try t.expectEqual(@as(u64, 16384), contextFloor("hermes"));
 }
 
 test "json: the served budget names the agents its window is too small for" {
     var buf: [256]u8 = undefined;
-    try t.expectEqualStrings("{\"context\":24576,\"output\":12288,\"compaction_reserve\":6144,\"too_small_for\":{\"claude\":65536,\"opencode\":32768,\"opencode2\":32768}}", json(&buf, 24576));
-    try t.expectEqualStrings("{\"context\":8192,\"output\":4096,\"compaction_reserve\":2048,\"too_small_for\":{\"claude\":65536,\"opencode\":32768,\"opencode2\":32768,\"default\":16384}}", json(&buf, 8192));
+    try t.expectEqualStrings("{\"context\":24576,\"output\":12288,\"compaction_reserve\":6144,\"too_small_for\":{\"claude\":65536,\"opencode\":32768}}", json(&buf, 24576));
+    try t.expectEqualStrings("{\"context\":8192,\"output\":4096,\"compaction_reserve\":2048,\"too_small_for\":{\"claude\":65536,\"opencode\":32768,\"default\":16384}}", json(&buf, 8192));
     try t.expectEqualStrings("{\"context\":32768,\"output\":8192,\"compaction_reserve\":8192,\"too_small_for\":{\"claude\":65536}}", json(&buf, 0));
     try t.expectEqualStrings("{\"context\":1048576,\"output\":65536,\"compaction_reserve\":20000,\"too_small_for\":{}}", json(&buf, 1048576));
 }

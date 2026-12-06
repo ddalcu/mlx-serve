@@ -1,6 +1,6 @@
 //! The module archs as a compile unit of their own under `-Dunits`, beside the MLX engine, which calls them by symbol
 //! (`engines/mlx/modules/split.zig`): the functions in `engines/mlx/modules/call.zig` (DeepSeek's DSpark rounds and V4.1's tower,
-//! the cluster worker, Sushi's EXL3 experts, qwen4_exp's MTP head and grouped verify).
+//! the cluster worker, qwen4_exp's MTP head and grouped verify).
 
 comptime {
     @import("engines/mlx/modules/call.zig").exportAll();

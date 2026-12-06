@@ -61,14 +61,12 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
                 .{ .name = "build_options", .module = build_options.createModule() },
                 .{ .name = "mlx_stamp", .module = mlx_stamp },
                 .{ .name = "mlx_steel_sources", .module = embedded.mlx_steel_sources },
-                .{ .name = "opencode2_plugin", .module = embedded.opencode2_plugin },
                 .{ .name = "agent_skills", .module = embedded.agent_skills },
                 .{ .name = "stb", .module = c_modules.stb },
                 .{ .name = "webp", .module = c_modules.webp },
             },
         });
 
-        _ = libs.addExl3Module(b, mod, target, optimize);
         libs.addVendoredSources(b, mod);
 
         // ANE offload C ABI → unavailable stubs on Linux (src/ane_stub.c); ane.zig
@@ -177,8 +175,8 @@ fn addUnit(b: *std.Build, mod: *std.Build.Module, units_step: *std.Build.Step, u
     units_step.dependOn(&b.addInstallFile(obj.getEmittedBin(), b.fmt("units/{s}.o", .{file})).step);
 }
 
-/// A unit's module rooted at `root`: the exe module's imports and include dirs, its own absorbed EXL3 module, and no C
-/// sources or system libraries (the exe links those once).
+/// A unit's module rooted at `root`: the exe module's imports and include dirs, and no C sources or system libraries
+/// (the exe links those once).
 fn unitModule(
     b: *std.Build,
     exe_mod: *std.Build.Module,
@@ -190,10 +188,9 @@ fn unitModule(
 ) *std.Build.Module {
     const m = b.createModule(.{ .root_source_file = b.path(root), .target = target, .optimize = optimize, .strip = strip, .link_libcpp = true });
     var it = exe_mod.import_table.iterator();
-    while (it.next()) |e| if (!std.mem.eql(u8, e.key_ptr.*, "sushi_exl3")) m.addImport(e.key_ptr.*, e.value_ptr.*);
+    while (it.next()) |e| m.addImport(e.key_ptr.*, e.value_ptr.*);
     m.include_dirs.appendSlice(b.allocator, includes) catch @panic("OOM");
     if (target.result.os.tag != .windows) libs.addMlxLib(b, m);
-    _ = libs.addExl3Module(b, m, target, optimize);
     return m;
 }
 
@@ -215,17 +212,6 @@ fn verifyMlxStageLinux(b: *std.Build) void {
         );
         std.process.exit(1);
     }
-    // The server embeds files from the opencode2 submodule
-    // (lib/opencode2_plugin.zig @embedFile). A missing checkout surfaces as a
-    // cryptic FileNotFound mid-compile, so check it at configure time.
-    root.access(b.graph.io, "lib/opencode2-mlx-serve/LICENSE", .{}) catch {
-        std.debug.print(
-            "\n[mlx-serve] lib/opencode2-mlx-serve is not checked out. Run:\n" ++
-                "  git submodule update --init lib/opencode2-mlx-serve\n\n",
-            .{},
-        );
-        std.process.exit(1);
-    };
     // The embedded engines (ds4 on CUDA, llama.cpp's CUDA release).
     for ([_][2][]const u8{
         .{ "lib/ds4-linux/libds4.so", "git submodule update --init lib/ds4 && ./scripts/build-ds4-linux.sh" },

@@ -1,10 +1,9 @@
 //! The engine's `ModelConfig` from the family's `Config`, for the layered loader and the forward helpers that still
-//! read it: the same names one to one, the pack's sampling defaults, the Sushi EXL3 spec. Pinned field for field
-//! against the engine's own parse (both plugins).
+//! read it: the same names one to one, the pack's sampling defaults. Pinned field for field against the engine's own
+//! parse (both plugins).
 
 const std = @import("std");
 const model = @import("../../sdk/config/model.zig");
-const exl3 = @import("../../sdk/quant/exl3/format.zig");
 const Config = @import("config.zig").Config;
 
 fn opt(x: f32) ?f32 {
@@ -14,7 +13,7 @@ fn opt(x: f32) ?f32 {
 pub fn toModelConfig(c: *const Config) !model.ModelConfig {
     var m: model.ModelConfig = .{};
     inline for (@typeInfo(Config).@"struct".field_names) |name| {
-        if (comptime std.mem.eql(u8, name, "gen") or std.mem.eql(u8, name, "expert_quant_json") or std.mem.eql(u8, name, "streamed_bank") or std.mem.endsWith(u8, name, "_limit_out") or std.mem.eql(u8, name, "nextn_layers") or std.mem.startsWith(u8, name, "advertises_")) continue;
+        if (comptime std.mem.eql(u8, name, "gen") or std.mem.eql(u8, name, "streamed_bank") or std.mem.endsWith(u8, name, "_limit_out") or std.mem.eql(u8, name, "nextn_layers") or std.mem.startsWith(u8, name, "advertises_")) continue;
         const src = @field(c, name);
         const Dst = @TypeOf(@field(m, name));
         @field(m, name) = if (@TypeOf(src) == Dst) src else std.meta.stringToEnum(Dst, @tagName(src)).?;
@@ -38,13 +37,6 @@ pub fn toModelConfig(c: *const Config) !model.ModelConfig {
         .on => true,
         .off => false,
     };
-    if (c.expert_quant_json.len > 0) {
-        var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
-        defer arena.deinit();
-        const text = try std.fmt.allocPrint(arena.allocator(), "{{\"expert_quant\":{s}}}", .{c.expert_quant_json});
-        const root = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), text, .{});
-        m.exl3 = try exl3.parse(root.object, m.num_experts_per_tok);
-    }
     return m;
 }
 
@@ -99,7 +91,6 @@ test "glm plugins: discovery reads every fixture pack as the legacy stub reading
     for ([_][]const u8{
         @embedFile("../../fixtures/model-configs/glm5_next-mlx-community-4bit.json"),
         @embedFile("../../fixtures/model-configs/glm5_next-nvidia-fp4-local.json"),
-        @embedFile("../../fixtures/model-configs/glm5_next-sushi-2.4bpw.json"),
     }) |json| try expectDiscoveryStub(json, &glm_config.parse);
     // A `_text` pack keeping its vestigial vision block reads as text only.
     const text = try std.mem.replaceOwned(u8, testing.allocator, @embedFile("../../fixtures/model-configs/glm5_next-mlx-community-4bit.json"), "\"model_type\": \"glm5_next\"", "\"model_type\": \"glm5_next_text\"");
@@ -113,10 +104,9 @@ test "glm plugins: discovery reads every fixture pack as the legacy stub reading
     }) |json| try expectDiscoveryStub(json, &ling_config.parse);
 }
 
-test "glm5_next parse: equals the engine's ModelConfig on every GLM-5.3-Flash fixture (MLX, ModelOpt FP4, Sushi)" {
+test "glm5_next parse: equals the engine's ModelConfig on every GLM-5.3-Flash fixture (MLX, ModelOpt FP4)" {
     try expectEngineParse(@embedFile("../../fixtures/model-configs/glm5_next-mlx-community-4bit.json"), &glm_config.parse);
     try expectEngineParse(@embedFile("../../fixtures/model-configs/glm5_next-nvidia-fp4-local.json"), &glm_config.parse);
-    try expectEngineParse(@embedFile("../../fixtures/model-configs/glm5_next-sushi-2.4bpw.json"), &glm_config.parse);
     // Flat text-only, explicit kda bound and conv width, nulls read as omitted keys.
     try expectEngineParse(
         \\{"model_type":"glm5_next_text","hidden_size":64,"num_hidden_layers":8,"num_attention_heads":4,
@@ -199,7 +189,6 @@ test "glm plugins bill: per-token KV, the SSM checkpoint and the score width equ
     const ling = @import("../bailing_hybrid/plugin.zig");
     try expectBill(@embedFile("../../fixtures/model-configs/glm5_next-mlx-community-4bit.json"), glm);
     try expectBill(@embedFile("../../fixtures/model-configs/glm5_next-nvidia-fp4-local.json"), glm);
-    try expectBill(@embedFile("../../fixtures/model-configs/glm5_next-sushi-2.4bpw.json"), glm);
     try expectBill(@embedFile("../../fixtures/model-configs/bailing_hybrid-ling-3.0-tiny-4bit.json"), ling);
     try expectBill(@embedFile("../../fixtures/model-configs/bailing_hybrid-ling-3.0-flash-oq4e-mtp.json"), ling);
 }
