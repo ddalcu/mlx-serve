@@ -40,7 +40,7 @@ pub fn applyLever() void {
         if (asked) log.warn("[accounts] the allocator accounts lever is set, but this build has no recorder: it stays off\n", .{});
         return;
     }
-    if (mlx_account_enable() != 0) {
+    if (shim.mlx_account_enable() != 0) {
         log.err("[accounts] the allocator accounts are asked for, but MLX buffers are already live: the recorder stays off\n", .{});
         return;
     }
@@ -63,38 +63,85 @@ pub const Stat = extern struct {
     }
 };
 
-pub extern "c" fn mlx_account_enable() c_int;
-pub extern "c" fn mlx_account_enabled() c_int;
-extern "c" fn mlx_account_scope_set(id: u32) u32;
-pub extern "c" fn mlx_account_scope_get() u32;
-extern "c" fn mlx_account_move_arrays(arrs: [*]const ffi.mlx_array, n: usize, to: u32, moved: ?*u64) c_int;
-extern "c" fn mlx_account_close(id: u32, heir: u32) u64;
-pub extern "c" fn mlx_account_snapshot(out: [*]Stat, n: usize) usize;
-extern "c" fn mlx_account_reset_peak(id: u32) void;
-pub extern "c" fn mlx_account_owner(a: ffi.mlx_array, out: *u32) c_int;
-pub extern "c" fn mlx_account_totals(accounts: ?*u64, active: ?*u64) void;
-pub extern "c" fn mlx_account_sized_bytes(bytes: u64) u64;
-pub extern "c" fn mlx_account_stat_of(id: u32) Stat;
-pub extern "c" fn mlx_account_misses() u64;
+/// The shim's C entry points, the one place they are declared. Only the macOS graph links the shim, so every other
+/// build gets stand-ins that answer as a recorder that is off: no reference to a symbol those builds do not have
+/// reaches their link. The writes (scope_set, move_arrays, close, reset_peak) are for the engine's recorder
+/// (`engines/mlx/admission/recorder_mlx.zig`) and the tests of the patch (`raw`).
+pub const shim = if (available) struct {
+    pub extern "c" fn mlx_account_enable() c_int;
+    pub extern "c" fn mlx_account_enabled() c_int;
+    pub extern "c" fn mlx_account_scope_set(id: u32) u32;
+    pub extern "c" fn mlx_account_scope_get() u32;
+    pub extern "c" fn mlx_account_move_arrays(arrs: [*]const ffi.mlx_array, n: usize, to: u32, moved: ?*u64) c_int;
+    pub extern "c" fn mlx_account_close(id: u32, heir: u32) u64;
+    pub extern "c" fn mlx_account_snapshot(out: [*]Stat, n: usize) usize;
+    pub extern "c" fn mlx_account_reset_peak(id: u32) void;
+    pub extern "c" fn mlx_account_owner(a: ffi.mlx_array, out: *u32) c_int;
+    pub extern "c" fn mlx_account_totals(accounts: ?*u64, active: ?*u64) void;
+    pub extern "c" fn mlx_account_sized_bytes(bytes: u64) u64;
+    pub extern "c" fn mlx_account_stat_of(id: u32) Stat;
+    pub extern "c" fn mlx_account_misses() u64;
+} else struct {
+    pub fn mlx_account_enable() c_int {
+        return -1;
+    }
+    pub fn mlx_account_enabled() c_int {
+        return 0;
+    }
+    pub fn mlx_account_scope_set(_: u32) u32 {
+        return unscoped;
+    }
+    pub fn mlx_account_scope_get() u32 {
+        return unscoped;
+    }
+    pub fn mlx_account_move_arrays(_: [*]const ffi.mlx_array, _: usize, _: u32, moved: ?*u64) c_int {
+        if (moved) |m| m.* = 0;
+        return 0;
+    }
+    pub fn mlx_account_close(_: u32, _: u32) u64 {
+        return 0;
+    }
+    pub fn mlx_account_snapshot(out: [*]Stat, n: usize) usize {
+        @memset(out[0..@min(n, max)], .{});
+        return max;
+    }
+    pub fn mlx_account_reset_peak(_: u32) void {}
+    pub fn mlx_account_owner(_: ffi.mlx_array, _: *u32) c_int {
+        return -1;
+    }
+    pub fn mlx_account_totals(accounts: ?*u64, active: ?*u64) void {
+        if (accounts) |a| a.* = 0;
+        if (active) |a| a.* = 0;
+    }
+    pub fn mlx_account_sized_bytes(bytes: u64) u64 {
+        return bytes;
+    }
+    pub fn mlx_account_stat_of(_: u32) Stat {
+        return .{};
+    }
+    pub fn mlx_account_misses() u64 {
+        return 0;
+    }
+};
 
 /// The calling thread's account.
 pub fn current() u32 {
-    return mlx_account_scope_get();
+    return shim.mlx_account_scope_get();
 }
 
 /// The account the buffer behind an evaluated array is tagged with; null when it has none.
 pub fn owner(a: ffi.mlx_array) ?u32 {
     var id: u32 = 0;
-    return if (mlx_account_owner(a, &id) == 0) id else null;
+    return if (shim.mlx_account_owner(a, &id) == 0) id else null;
 }
 
 /// Copies the slots [0, out.len).
 pub fn snapshot(out: []Stat) void {
-    _ = mlx_account_snapshot(out.ptr, out.len);
+    _ = shim.mlx_account_snapshot(out.ptr, out.len);
 }
 
 pub fn stat(id: u32) Stat {
-    return mlx_account_stat_of(id);
+    return shim.mlx_account_stat_of(id);
 }
 
 /// The sum over all accounts and MLX's active memory, read together. With the recorder on they are equal unless an
@@ -103,18 +150,18 @@ pub const Totals = struct { accounts: u64, active: u64 };
 
 pub fn totals() Totals {
     var t: Totals = .{ .accounts = 0, .active = 0 };
-    mlx_account_totals(&t.accounts, &t.active);
+    shim.mlx_account_totals(&t.accounts, &t.active);
     return t;
 }
 
 /// The backend's fresh-allocation size for a request of `bytes`.
 pub fn sizedBytes(bytes: u64) u64 {
-    return mlx_account_sized_bytes(bytes);
+    return shim.mlx_account_sized_bytes(bytes);
 }
 
 /// Frees of buffers the table did not hold: zero unless an allocator path is not recorded.
 pub fn misses() u64 {
-    return mlx_account_misses();
+    return shim.mlx_account_misses();
 }
 
 /// The recorder's writes, for the tests of the patch itself; the engine writes through its ledger alone.
@@ -123,30 +170,30 @@ pub const raw = if (builtin.is_test) struct {
     pub fn enter(id: u32) u32 {
         if (!on()) return unscoped;
         std.debug.assert(id < max);
-        return mlx_account_scope_set(id);
+        return shim.mlx_account_scope_set(id);
     }
 
     /// Restores the account `enter` returned.
     pub fn leave(prev: u32) void {
         if (!on()) return;
-        _ = mlx_account_scope_set(prev);
+        _ = shim.mlx_account_scope_set(prev);
     }
 
     /// Moves the buffers behind evaluated arrays to account `to`. Returns the sized + slack that changed account.
     pub fn moveArrays(arrs: []const ffi.mlx_array, to: u32) error{AccountMove}!u64 {
         if (!on()) return 0;
         var moved: u64 = 0;
-        if (mlx_account_move_arrays(arrs.ptr, arrs.len, to, &moved) != 0) return error.AccountMove;
+        if (shim.mlx_account_move_arrays(arrs.ptr, arrs.len, to, &moved) != 0) return error.AccountMove;
         return moved;
     }
 
     /// Moves every buffer of `id` to `heir` and empties `id`'s slot. Returns the moved sized + slack.
     pub fn close(id: u32, heir: u32) u64 {
         if (!on()) return 0;
-        return mlx_account_close(id, heir);
+        return shim.mlx_account_close(id, heir);
     }
 
     pub fn resetPeak(id: u32) void {
-        mlx_account_reset_peak(id);
+        shim.mlx_account_reset_peak(id);
     }
 } else @compileError("the recorder's writes outside its tests go through engines/mlx/admission/ledger.zig");

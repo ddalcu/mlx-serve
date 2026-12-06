@@ -337,7 +337,7 @@ test "mlx accounts: with the accounts lever off, the allocator records nothing" 
     if (comptime !metal) return error.SkipZigTest;
     if (env.on(.MLX_SERVE_ACCOUNTS)) return error.SkipZigTest;
     try testing.expect(!accounts.on());
-    try testing.expectEqual(@as(c_int, 0), accounts.mlx_account_enabled());
+    try testing.expectEqual(@as(c_int, 0), accounts.shim.mlx_account_enabled());
     const id: u32 = 151;
     const prev = accounts.raw.enter(id);
     try testing.expectEqual(accounts.unscoped, accounts.current());

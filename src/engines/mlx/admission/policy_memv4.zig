@@ -51,15 +51,34 @@ pub fn wanted(raw: ?[*:0]const u8) bool {
     return env.notOffValue(raw);
 }
 
+/// What `install` does at process start.
+pub const Install = enum {
+    /// main's policy, with no line: the lever is off, or the build has no allocator accounts (Linux, Windows), so the
+    /// default can never be met there.
+    main_quiet,
+    /// main's policy, with a warning: a build that has the accounts asked for memv4, but the recorder is off.
+    main_warn,
+    /// memv4 decides.
+    memv4,
+};
+
+/// The one decision behind `install`: `asked` is the lever, `available` whether the build has the accounts, `recording`
+/// whether the recorder is on.
+pub fn installs(asked: bool, available: bool, recording: bool) Install {
+    if (!asked or !available) return .main_quiet;
+    return if (recording) .memv4 else .main_warn;
+}
+
 /// At process start, after the accounts lever: memv4 decides when the lever asks for it and the accounts record.
 pub fn install() void {
-    if (!wanted(env.get(.MLX_SERVE_MEMV4))) return;
-    if (!mlx_accounts.on()) {
-        log.warn("[admission] memv4 needs the allocator accounts, which this process does not record: main's policy decides\n", .{});
-        return;
+    switch (installs(wanted(env.get(.MLX_SERVE_MEMV4)), mlx_accounts.available, mlx_accounts.on())) {
+        .main_quiet => {},
+        .main_warn => log.warn("[admission] memv4 needs the allocator accounts, which this process does not record: main's policy decides\n", .{}),
+        .memv4 => {
+            port.usePolicy(&policy);
+            log.info("[admission] memv4: an admitted prompt's price that its accounts do not hold yet counts as used (MLX_SERVE_MEMV4=0: main's policy)\n", .{});
+        },
     }
-    port.usePolicy(&policy);
-    log.info("[admission] memv4: an admitted prompt's price that its accounts do not hold yet counts as used (MLX_SERVE_MEMV4=0: main's policy)\n", .{});
 }
 
 /// The inference thread, at its start.
@@ -250,4 +269,15 @@ test "memv4: the lever is on by default; MLX_SERVE_MEMV4=0 keeps main's policy" 
     try testing.expect(!wanted("0"));
     try testing.expect(wanted("1"));
     try testing.expectEqualStrings("on", env.info(.MLX_SERVE_MEMV4).default);
+}
+
+test "memv4: a build without the allocator accounts keeps main's policy with no warning; a recorder that is off warns" {
+    // Linux and Windows: the lever is on by default, but the build has no accounts, so no start warns.
+    try testing.expectEqual(Install.main_quiet, installs(true, false, false));
+    try testing.expectEqual(Install.main_quiet, installs(false, false, false));
+    // macOS: memv4 asked for and the recorder off (an allocation came first) is the one case that warns.
+    try testing.expectEqual(Install.main_warn, installs(true, true, false));
+    try testing.expectEqual(Install.memv4, installs(true, true, true));
+    try testing.expectEqual(Install.main_quiet, installs(false, true, true));
+    try testing.expectEqual(Install.main_quiet, installs(false, true, false));
 }

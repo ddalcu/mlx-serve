@@ -8,11 +8,8 @@ const accounts = @import("accounts.zig");
 
 const rec = @import("../../../mlx/accounts.zig");
 
-// The recorder's writes, declared here for the interface alone (`mlx/accounts.zig` keeps them to its tests).
-extern "c" fn mlx_account_scope_set(id: u32) u32;
-extern "c" fn mlx_account_move_arrays(arrs: [*]const ops.Array, n: usize, to: u32, moved: ?*u64) c_int;
-extern "c" fn mlx_account_close(id: u32, heir: u32) u64;
-extern "c" fn mlx_account_reset_peak(id: u32) void;
+// The recorder's writes, through the shim's one declaration (`mlx/accounts.zig` `shim`: stand-ins off macOS).
+const shim = rec.shim;
 
 pub fn recorder() accounts.Recorder {
     return .{ .ctx = null, .vt = &vt };
@@ -32,7 +29,7 @@ const vt: accounts.Recorder.VTable = .{
 
 fn scopeSet(_: ?*anyopaque, id: u32) u32 {
     if (!rec.on()) return accounts.unscoped;
-    return mlx_account_scope_set(id);
+    return shim.mlx_account_scope_set(id);
 }
 fn scopeGet(_: ?*anyopaque) u32 {
     return rec.current();
@@ -47,21 +44,21 @@ fn moveArrays(_: ?*anyopaque, arrays: []const accounts.Recorder.Array, to: u32) 
         const k = @min(chunk.len, arrays.len - i);
         for (chunk[0..k], arrays[i..][0..k]) |*dst, a| dst.* = .{ .ctx = a };
         var m: u64 = 0;
-        if (mlx_account_move_arrays(&chunk, k, to, &m) != 0) return moved;
+        if (shim.mlx_account_move_arrays(&chunk, k, to, &m) != 0) return moved;
         moved += m;
     }
     return moved;
 }
 fn close(_: ?*anyopaque, id: u32, heir: u32) u64 {
     if (!rec.on()) return 0;
-    return mlx_account_close(id, heir);
+    return shim.mlx_account_close(id, heir);
 }
 fn snapshot(_: ?*anyopaque, out: []accounts.Stat) void {
     rec.snapshot(out);
 }
 fn resetPeak(_: ?*anyopaque, id: u32) void {
     if (!rec.on()) return;
-    mlx_account_reset_peak(id);
+    shim.mlx_account_reset_peak(id);
 }
 fn sizedBytes(_: ?*anyopaque, bytes: u64) u64 {
     return rec.sizedBytes(bytes);
