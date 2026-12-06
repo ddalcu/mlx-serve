@@ -560,8 +560,8 @@ pub const Dsv41Model = struct {
     /// Tensor parallel: every rank holds its slice of the DSpark stages and its rows of the Markov head, and drafts with
     /// rank 0 (`InitOpts.draft_shard`).
     draft_shard: bool = false,
-    /// `moeFused`'s unit expand at rows 1..`dkern.max_rows` (`.pre` the zero stream), made once at load.
-    tp_units: [dkern.max_rows]Split = undefined,
+    /// `moeFused`'s unit expand at rows 1..`dkern.moe_fp4.max_rows` (`.pre` the zero stream), made once at load.
+    tp_units: [dkern.moe_fp4.max_rows]Split = undefined,
     /// `dec_state`'s identity: a snapshot names the state it was taken of. Set from `gens` whenever `dec_state` is
     /// replaced, so a state parked by its slot and swapped back in keeps its own.
     state_gen: u64 = 0,
@@ -711,8 +711,8 @@ pub const Dsv41Model = struct {
 /// CED (the tech report's causal encoder-decoder): the decoder's first layer, when the layout has one. Every layer from
 /// the last KV source on reads ratio-1 rows, so a prefill chunk runs them over its last `sliding_window` rows only.
 /// Engram layers must sit in the encoder and the DSpark targets in the decoder, where the rows they read exist.
-/// The fused decode kernels a layer's rows (up to `dkern.max_rows`) take where they serve the shapes and formats; a null
-/// kernel keeps today's chain for its stretch.
+/// The fused decode kernels a layer's rows (up to `dkern.max_rows`; the mxfp4 MoE on a tensor rank up to `region_rows`)
+/// take where they serve the shapes and formats; a null kernel keeps today's chain for its stretch.
 pub const Dec = struct {
     in_proj: ?dkern.in_proj.Kernels = null,
     idx_score: ?dkern.idx_score.Kernels = null,
@@ -4284,7 +4284,8 @@ pub fn ffnDecode(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, h: A, idx: 
     const sgu = ly.shared_gu orelse return null;
     const dn = &ly.experts.down;
     const sdn = &ly.shared[2];
-    if (m.dec.moe_fp4) |kf| if (try dkern.moe_fp4.moeUp(sc, m, kf, ly, h, idx, wts)) |act|
+    // One Mac keeps its compiled chain past a verify block's rows: the launches are measured wider only on a tensor rank.
+    if (m.dec.moe_fp4) |kf| if (dim(h, 0) <= dkern.max_rows) if (try dkern.moe_fp4.moeUp(sc, m, kf, ly, h, idx, wts)) |act|
         if (try dkern.moe_fp4.moeDown(sc, kf, ly, act, idx, x1, sp)) |y| return y;
     if (m.dec.moe_up) |ku| if (m.dec.moe_down) |kd| if (ly.experts.views) |v| if (try dkern.moe_up.moeUp(sc, m, ku, ly, h, idx, wts)) |act|
         if (try dkern.moe_down.moeDown(sc, kd, m.dec.moe_down_rb, &v[1], sdn, act, idx, x1, sp)) |y| return y;
@@ -4929,7 +4930,7 @@ pub fn tpSum(sc: *Scope, m: *const Dsv41Model, x: A) !A {
 
 /// The routed and shared experts this process holds over routed rows: the whole MoE, or one rank's slice of it. f32
 /// at decode width, so the ranks' sum rounds once; the activation dtype past it.
-fn moePartial(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, wts: A) !A {
+pub fn moePartial(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, wts: A) !A {
     if (dim(x, 0) > region_rows) return moePrefill(sc, m, ly, x, idx, wts, try shared(sc, m, ly, x));
     return sc.add(try routed(sc, m, ly, x, idx, wts), try sc.astype(try shared(sc, m, ly, x), .float32));
 }
@@ -5456,7 +5457,7 @@ fn ffnStretch(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, ao: A, sa: *con
 
 /// The routed and shared rows this rank holds on the fused mxfp4 launches (`[R, dim]`), or null where they decline:
 /// the down launch's hc expand over one copy with no residual and a unit post is the MoE output itself.
-fn moeFused(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, h: A, idx: A, wts: A) !?A {
+pub fn moeFused(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, h: A, idx: A, wts: A) !?A {
     const kf = m.dec.moe_fp4 orelse return null;
     const act = try dkern.moe_fp4.moeUp(sc, m, kf, ly, h, idx, wts) orelse return null;
     const R = dim(h, 0);

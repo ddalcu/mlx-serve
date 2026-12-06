@@ -504,7 +504,7 @@ test "dsv41 tensor parallel: the ranks on the fused decode kernels decode no fur
     const gpa = std.testing.allocator;
     // A bf16 rounding can flip a near-tie route and move one seed's stream by percents, the chain's too: the bar is the
     // median over seeds.
-    for ([_]usize{ 1, decode.max_rows }) |rows| {
+    for ([_]usize{ 1, decode.max_rows, dsv41.region_rows }) |rows| {
         var tp: [5]f64 = undefined;
         var chain: [5]f64 = undefined;
         for (&tp, &chain, 1..) |*e_tp, *e_chain, seed| {

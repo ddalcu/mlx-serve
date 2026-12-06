@@ -1,6 +1,6 @@
-//! The MoE for decode rows (R = 1..6) over mxfp4 routed experts, in two launches: gate/up with the clamped SwiGLU and the
-//! shared expert's, then the down projections, the combine and the hc expand. `moe_up.zig` and `moe_down.zig` serve the
-//! affine 2- and 3-bit packs; this serves the pack that keeps the release's experts as shipped.
+//! The MoE for decode rows (R = 1..`max_rows`) over mxfp4 routed experts, in two launches: gate/up with the clamped
+//! SwiGLU and the shared expert's, then the down projections, the combine and the hc expand. `moe_up.zig` and
+//! `moe_down.zig` serve the affine 2- and 3-bit packs; this serves the pack that keeps the release's experts as shipped.
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
@@ -15,6 +15,10 @@ const A = mlx.mlx_array;
 pub const UP_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_up.metal");
 pub const DOWN_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_down.metal");
 pub const HEADER = moe_up.HEADER ++ kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_header.metal");
+/// Rows the two launches take: a tensor rank's whole decode batch (`region_rows`, `moeFused`); one Mac stops at a verify
+/// block (`decode.max_rows`, `ffnDecode`), where its chain runs compiled.
+pub const max_rows = dsv41.region_rows;
+
 pub const UP_INS = [_][*:0]const u8{ "x", "w", "scales", "sw", "sscales", "inds", "wts", "lim" };
 pub const DOWN_INS = [_][*:0]const u8{ "x", "w", "scales", "sw", "sscales", "inds", "res", "post", "comb" };
 
@@ -49,7 +53,7 @@ fn dims(a: A, axis: usize) usize {
     return @intCast(mlx.getShape(a)[axis]);
 }
 
-/// The gate/up half of `h2`'s MoE (`h2` `[R, K]`, `idx` `[R, k]` u32, `wts` `[R, k]` f32; R <= `decode.max_rows`) as
+/// The gate/up half of `h2`'s MoE (`h2` `[R, K]`, `idx` `[R, k]` u32, `wts` `[R, k]` f32; R <= `max_rows`) as
 /// `[R, k + 1, N]`: slot j < k the clamped SwiGLU of row r's j-th expert times its weight, slot k the shared expert's.
 /// Null where the layer's formats are not the served ones (routed mxfp4 group 32 with no biases, shared mxfp8, a bf16
 /// stream) or the shape is not.
@@ -62,7 +66,7 @@ pub fn moeUp(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels, ly: *c
     const k = dims(h2, 1);
     const topk = dims(idx, 1);
     const n2 = dims(gu.w, 1);
-    if (rows < 1 or rows > decode.max_rows or topk < 1 or topk > 16 or k == 0 or k % 1024 != 0 or n2 % 2 != 0) return null;
+    if (rows < 1 or rows > max_rows or topk < 1 or topk > 16 or k == 0 or k % 1024 != 0 or n2 % 2 != 0) return null;
     if (dims(idx, 0) != rows or !std.mem.eql(c_int, mlx.getShape(idx), mlx.getShape(wts))) return null;
     if (gu.qp.mode != .mxfp4 or gu.qp.bits != 4 or gu.qp.group_size != 32 or dims(gu.w, 2) != k / 8 or dims(gu.s, 1) != n2 or dims(gu.s, 2) != k / 32) return null;
     if (sgu.qp.mode != .mxfp8 or sgu.qp.bits != 8 or sgu.qp.group_size != 32) return null;
@@ -121,7 +125,7 @@ pub fn moeDown(sc: *dsv41.Scope, kern: Kernels, ly: *const dsv41.Layer, act: A, 
     const N = dims(x1, 2);
     const hc = dims(x1, 1);
     const topk = dims(idx, 1);
-    if (R < 1 or R > decode.max_rows or dims(act, 1) != topk + 1 or dims(x1, 0) != R or dims(idx, 0) != R or topk < 1 or topk > 16 or hc < 1 or hc > 32) return null;
+    if (R < 1 or R > max_rows or dims(act, 1) != topk + 1 or dims(x1, 0) != R or dims(idx, 0) != R or topk < 1 or topk > 16 or hc < 1 or hc > 32) return null;
     if (K == 0 or K % 32 != 0 or sp.post.ctx == null or sp.comb.ctx == null) return null;
     if (down.qp.mode != .mxfp4 or down.qp.bits != 4 or down.qp.group_size != 32 or down.s.ctx == null or down.b.ctx != null) return null;
     if (shared.qp.mode != .mxfp8 or shared.qp.bits != 8 or shared.qp.group_size != 32 or shared.s.ctx == null) return null;
@@ -323,7 +327,7 @@ const UpK = struct {
     pub const Params = struct { experts: usize = 8, lim: f64 = 10 };
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
-        if (s.rows == 0 or s.rows > decode.max_rows or s.n == 0 or s.k == 0 or s.k % 1024 != 0 or p.experts < TOPK or p.experts > 64) return null;
+        if (s.rows == 0 or s.rows > max_rows or s.n == 0 or s.k == 0 or s.k % 1024 != 0 or p.experts < TOPK or p.experts > 64) return null;
         var g = metal.Geometry{ .grid = .{ ci(32 * s.n * (TOPK * s.rows + 1)), 1, 1 }, .tg = .{ up_threads, 1, 1 } };
         g.out(&.{ ci(s.rows), TOPK + 1, ci(s.n) }, adt);
         g.int("R", s.rows);
@@ -438,7 +442,7 @@ const DownK = struct {
     pub const Params = struct { experts: usize = 8 };
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
-        if (s.rows < 1 or s.rows > decode.max_rows or s.n == 0 or s.k == 0 or s.k % 32 != 0 or p.experts < TOPK or p.experts > 64) return null;
+        if (s.rows < 1 or s.rows > max_rows or s.n == 0 or s.k == 0 or s.k % 32 != 0 or p.experts < TOPK or p.experts > 64) return null;
         const nc = downCols(s.k, s.n, HC) orelse return null;
         const tg = 32 * (TOPK + 1);
         var g = metal.Geometry{ .grid = .{ ci(s.n / nc * tg), ci(s.rows), 1 }, .tg = .{ tg, 1, 1 } };
@@ -550,7 +554,7 @@ const DownK = struct {
 };
 
 /// Served shapes cut the output width to a few columns: each runs the same code at its own index; the reduction length
-/// and the rows (R = 1..6, over 8 experts so the rows share most of them) are the release's.
+/// and the rows (R = 1..`max_rows`, over 8 experts so the rows share most of them) are the release's.
 pub fn register(set: *kc.Set) !void {
     try kit.add(set, UpK, &up_l, .{}, .{
         .name = "dsv41 dec moe_fp4 up (mxfp4 routed + mxfp8 shared)",
@@ -560,7 +564,7 @@ pub fn register(set: *kc.Set) !void {
         .mids = 1,
         .out = .bf16,
         .tiles = .{ .{}, .{}, .{ .size = 1024, .step = 1024, .min = 1024 } },
-        .served = &.{ .{ .rows = 1, .n = 64, .k = 5120 }, .{ .rows = 3, .n = 17, .k = 5120 }, .{ .rows = decode.max_rows, .n = 64, .k = 5120 } },
+        .served = &.{ .{ .rows = 1, .n = 64, .k = 5120 }, .{ .rows = 3, .n = 17, .k = 5120 }, .{ .rows = max_rows, .n = 64, .k = 5120 } },
         .sums = .{ .f16 = 30, .bf16 = 30, .why = "a wrong sum's activation tends to 0, so a miss tops out near 1 / the bound" },
     });
     try kit.add(set, DownK, &down_l, .{}, .{
@@ -571,7 +575,7 @@ pub fn register(set: *kc.Set) !void {
         .mids = 1,
         .out = .bf16,
         .tiles = .{ .{}, .{}, .{ .size = 32, .step = 32, .min = 32 } },
-        .served = &.{ .{ .rows = 1, .n = 64, .k = 2304 }, .{ .rows = decode.max_rows, .n = 64, .k = 2304 }, .{ .rows = 2, .n = 32, .k = 32 } },
+        .served = &.{ .{ .rows = 1, .n = 64, .k = 2304 }, .{ .rows = max_rows, .n = 64, .k = 2304 }, .{ .rows = 2, .n = 32, .k = 32 } },
     });
 }
 
@@ -643,7 +647,7 @@ fn truthUp(gpa: std.mem.Allocator, sc: *dsv41.Scope, m: *const dsv41.Dsv41Model,
     return out;
 }
 
-test "dsv41 dec moe_fp4: gate/up over mxfp4 experts, rows 1 2 4 6, against today's path and f32 truth" {
+test "dsv41 dec moe_fp4: gate/up over mxfp4 experts, rows 1 to a decode batch, against today's path and f32 truth" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     const fx = try fp4Fixture(gpa);
@@ -655,12 +659,12 @@ test "dsv41 dec moe_fp4: gate/up over mxfp4 experts, rows 1 2 4 6, against today
     var prng = std.Random.DefaultPrng.init(0xf04);
     const topk = ly.top_k;
     const k = m.cfg.hidden_size;
-    for ([_]usize{ 1, 2, 4, 6 }) |rows| for ([_]moe_up.Routing{ .random, .shared_all, .disjoint }) |how| {
+    for ([_]usize{ 1, 2, 4, 6, 7, 12, 16 }) |rows| for ([_]moe_up.Routing{ .random, .shared_all, .disjoint }) |how| {
         var sc = dsv41.Scope.init(gpa, mlx.gpuStream());
         defer sc.deinit();
         const h2 = try sc.keep(try fx.normal(&.{ ci(rows), ci(k) }, .bfloat16, 0, 1));
-        var ids: [64]u32 = undefined;
-        var ws: [64]f32 = undefined;
+        var ids: [16 * 16]u32 = undefined;
+        var ws: [16 * 16]f32 = undefined;
         moe_up.route(prng.random(), how, rows, topk, 16, &ids, &ws);
         const idx = try sc.keep(mlx.mlx_array_new_data(&ids, &[_]c_int{ ci(rows), ci(topk) }, 2, .uint32));
         const wts = try sc.keep(mlx.mlx_array_new_data(&ws, &[_]c_int{ ci(rows), ci(topk) }, 2, .float32));
@@ -760,7 +764,7 @@ fn truthDown(gpa: std.mem.Allocator, sc: *dsv41.Scope, ly: *const dsv41.Layer, a
     return out;
 }
 
-test "dsv41 dec moe_fp4: down over mxfp4 experts, rows 1 2 4 6, against today's path and f32 truth" {
+test "dsv41 dec moe_fp4: down over mxfp4 experts, rows 1 to a decode batch, against today's path and f32 truth" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     const fx = try fp4Fixture(gpa);
@@ -773,12 +777,12 @@ test "dsv41 dec moe_fp4: down over mxfp4 experts, rows 1 2 4 6, against today's 
     const topk = ly.top_k;
     const inter = m.cfg.moe_intermediate_size;
     const hc = m.cfg.dsv4_hc_mult;
-    for ([_]usize{ 1, 2, 4, 6 }) |rows| for ([_]moe_up.Routing{ .random, .shared_all, .disjoint }) |how| {
+    for ([_]usize{ 1, 2, 4, 6, 7, 12, 16 }) |rows| for ([_]moe_up.Routing{ .random, .shared_all, .disjoint }) |how| {
         var sc = dsv41.Scope.init(gpa, mlx.gpuStream());
         defer sc.deinit();
         const act = try sc.keep(try fx.normal(&.{ ci(rows), ci(topk + 1), ci(inter) }, .bfloat16, 0, 0.5));
-        var ids: [64]u32 = undefined;
-        var ws: [64]f32 = undefined;
+        var ids: [16 * 16]u32 = undefined;
+        var ws: [16 * 16]f32 = undefined;
         moe_up.route(prng.random(), how, rows, topk, 16, &ids, &ws);
         const idx = try sc.keep(mlx.mlx_array_new_data(&ids, &[_]c_int{ ci(rows), ci(topk) }, 2, .uint32));
         const x1 = try sc.keep(try fx.stream(rows));
@@ -808,6 +812,30 @@ test "dsv41 dec moe_fp4: down over mxfp4 experts, rows 1 2 4 6, against today's 
     };
 }
 
+test "dsv41 dec moe_fp4: one Mac takes the launches up to a verify block, its compiled chain past it" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 20, .hi = 21, .experts = 16, .ctx = 0, .experts_fp4 = true, .fused = true });
+    defer fx.deinit();
+    const m = fx.m;
+    const ly = fx.layer(20);
+    const hc = m.cfg.dsv4_hc_mult;
+    var ids: [16 * 6]u32 = undefined;
+    for (&ids, 0..) |*e, i| e.* = @intCast(i % 6);
+    const ws: [16 * 6]f32 = @splat(0.1);
+    for ([_]usize{ decode.max_rows, decode.max_rows + 1 }) |rows| {
+        var sc = dsv41.Scope.init(gpa, mlx.gpuStream());
+        defer sc.deinit();
+        const h = try sc.keep(try fx.normal(&.{ ci(rows), ci(m.cfg.hidden_size) }, .bfloat16, 0, 1));
+        const idx = try sc.keep(mlx.mlx_array_new_data(&ids, &[_]c_int{ ci(rows), 6 }, 2, .uint32));
+        const wts = try sc.keep(mlx.mlx_array_new_data(&ws, &[_]c_int{ ci(rows), 6 }, 2, .float32));
+        const x1 = try sc.keep(try fx.stream(rows));
+        const sp: dsv41.Split = .{ .pre = none, .post = try sc.keep(try fx.uniform(&.{ ci(rows), ci(hc) }, 0.05, 1.5)), .comb = try sc.keep(try fx.uniform(&.{ ci(rows), ci(hc), ci(hc) }, -0.5, 0.5)) };
+        const y = try dsv41.ffnDecode(&sc, m, ly, h, idx, wts, x1, &sp);
+        try testing.expectEqual(rows <= decode.max_rows, y != null);
+    }
+}
+
 test "dsv41 dec moe_fp4: formats and shapes it does not serve are declined" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -819,17 +847,17 @@ test "dsv41 dec moe_fp4: formats and shapes it does not serve are declined" {
     var sc = dsv41.Scope.init(gpa, mlx.gpuStream());
     defer sc.deinit();
     const k = m.cfg.hidden_size;
-    var ids: [42]u32 = undefined;
+    var ids: [17 * 6]u32 = undefined;
     for (&ids, 0..) |*e, i| e.* = @intCast(i % 6);
-    const ws: [42]f32 = @splat(0.1);
+    const ws: [17 * 6]f32 = @splat(0.1);
     var served: ?A = null;
-    for ([_]usize{ 2, 7 }) |rows| {
+    for ([_]usize{ 2, 17 }) |rows| {
         const h2 = try sc.keep(try fx.normal(&.{ ci(rows), ci(k) }, .bfloat16, 0, 1));
         const idx = try sc.keep(mlx.mlx_array_new_data(&ids, &[_]c_int{ ci(rows), 6 }, 2, .uint32));
         const wts = try sc.keep(mlx.mlx_array_new_data(&ws, &[_]c_int{ ci(rows), 6 }, 2, .float32));
         var ly = fx.layer(20).*;
         const out = try moeUp(&sc, m, kern, &ly, h2, idx, wts);
-        if (rows == 2) served = out else try testing.expect(out == null); // more rows than decode runs
+        if (rows == 2) served = out else try testing.expect(out == null); // more rows than a decode batch
         if (rows != 2) continue;
         ly.experts.gu.?.qp.mode = .affine;
         try testing.expect(try moeUp(&sc, m, kern, &ly, h2, idx, wts) == null);
@@ -850,7 +878,7 @@ test "dsv41 dec moe_fp4: the declared launches are the wrappers', byte for byte"
     const a = testing.allocator;
     const kern = try build(10);
     defer kern.deinit();
-    for ([_]usize{ 1, 2, 6 }) |rows| {
+    for ([_]usize{ 1, 2, decode.max_rows, max_rows }) |rows| {
         {
             const c = try a.create(kit.Case(UpK));
             defer {
@@ -1097,4 +1125,68 @@ test "dsv41 dec moe_fp4: ubench, one row at widths 2304 1152 576, hc 4 and 1 (DS
         const up_floor = b.upBytes() / decode.stream_bytes_per_us;
         std.debug.print("[dec-ubench] moe_fp4 w={d} hc={d} R=1 (dependency op {d:.1} us taken off, first calls {d:.0} ms): up {d:.1} us ({d:.0}% of floor {d:.1}), down {d:.1} us ({d:.0}% of floor {d:.1})\n", .{ w, hc, dep_us, first_ms, up_us, 100 * up_floor / up_us, up_floor, down_us, 50 * up_floor / down_us, up_floor / 2 });
     };
+}
+
+/// One rank's MoE over `rows` rows as `tpFfn` runs it: the launches (`moeFused`), the routed and shared chain
+/// (`moePartial`), or the dependency op alone; each step fed by the one before.
+const RowsCtx = struct {
+    sc: *dsv41.Scope,
+    m: *const dsv41.Dsv41Model,
+    ly: *const dsv41.Layer,
+    what: enum { launches, chain, dependency },
+    h: A,
+    zero: A,
+    idx: []const A,
+    wts: []const A,
+    prev: A,
+
+    pub fn step(c: *RowsCtx, i: usize) !A {
+        const h = try FpBench.dep(c.sc, c.h, c.prev, c.zero);
+        const idx = c.idx[i % c.idx.len];
+        const wts = c.wts[i % c.wts.len];
+        c.prev = switch (c.what) {
+            .dependency => h,
+            .launches => (try dsv41.moeFused(c.sc, c.m, c.ly, h, idx, wts)).?,
+            .chain => try dsv41.moePartial(c.sc, c.m, c.ly, h, idx, wts),
+        };
+        return c.prev;
+    }
+};
+
+test "dsv41 dec moe_fp4: ubench, rows 1 to a decode batch on one rank of two, the launches against the routed chain (DSV41_DEC_UBENCH)" {
+    if (!decode.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const fx = try fixture.Fixture.init(gpa, .{ .lo = 20, .hi = 21, .experts = 384, .ctx = 0, .experts_fp4 = true, .fused = true, .tp = .{ .rank = 0, .size = 2 } });
+    defer fx.deinit();
+    const m = fx.m;
+    const ly = fx.layer(20);
+    var prng = std.Random.DefaultPrng.init(7);
+    for ([_]usize{ 1, 4, 6, 7, 8, 12, 16 }) |rows| {
+        var sc = dsv41.Scope.init(gpa, mlx.gpuStream());
+        defer sc.deinit();
+        var idx: [bench_steps]A = undefined;
+        var wts: [bench_steps]A = undefined;
+        for (&idx, &wts) |*i, *w| {
+            var ids: [max_rows * TOPK]u32 = undefined;
+            var ws: [max_rows * TOPK]f32 = undefined;
+            moe_up.route(prng.random(), .random, rows, TOPK, 384, &ids, &ws);
+            i.* = try sc.keep(mlx.mlx_array_new_data(&ids, &[_]c_int{ ci(rows), TOPK }, 2, .uint32));
+            w.* = try sc.keep(mlx.mlx_array_new_data(&ws, &[_]c_int{ ci(rows), TOPK }, 2, .float32));
+        }
+        const h = try sc.keep(try fx.normal(&.{ ci(rows), ci(m.cfg.hidden_size) }, .bfloat16, 0, 1));
+        const zero = try sc.keep(mlx.mlx_array_new_data(&[_]f32{0}, &[_]c_int{1}, 1, .float32));
+        var ctx: [3]RowsCtx = undefined;
+        for (&ctx, [_]@FieldType(RowsCtx, "what"){ .launches, .chain, .dependency }) |*c, what|
+            c.* = .{ .sc = &sc, .m = m, .ly = ly, .what = what, .h = h, .zero = zero, .idx = &idx, .wts = &wts, .prev = h };
+        const first_ms = try moe_up.firstCallMs(&ctx[0]);
+        _ = try moe_up.firstCallMs(&ctx[1]);
+        const dep_us = try moe_up.deviceUs(&ctx[2], bench_steps);
+        var f_us: f64 = std.math.inf(f64);
+        var c_us: f64 = std.math.inf(f64);
+        for (0..3) |_| {
+            f_us = @min(f_us, try moe_up.deviceUs(&ctx[0], bench_steps) - dep_us);
+            c_us = @min(c_us, try moe_up.deviceUs(&ctx[1], bench_steps) - dep_us);
+        }
+        std.debug.print("[dec-ubench] moe_fp4 rows R={d} (rank 0 of 2, 384 experts; dependency op {d:.1} us taken off, first launches {d:.0} ms): launches {d:.1} us, routed chain {d:.1} us ({d:.2}x)\n", .{ rows, dep_us, first_ms, f_us, c_us, c_us / f_us });
+    }
 }
