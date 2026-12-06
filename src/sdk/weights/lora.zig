@@ -2735,7 +2735,9 @@ test "loadFile: a file that is not safetensors fails without leaving an MLX erro
     const root_len = try tmp.dir.realPath(io, &pbuf);
     const path = try std.fmt.allocPrint(a, "{s}/not.safetensors", .{pbuf[0..root_len]});
     defer a.free(path);
-    try std.testing.expectError(error.MlxError, loadFile(a, path, .flux2));
+    // On macOS the weight reader rejects a header that runs past the file before MLX parses it; elsewhere MLX's reader does.
+    const want = if (comptime @import("builtin").os.tag.isDarwin()) error.TruncatedShard else error.MlxError;
+    try std.testing.expectError(want, loadFile(a, path, .flux2));
     try std.testing.expect(!mlx.errorPending());
 }
 
