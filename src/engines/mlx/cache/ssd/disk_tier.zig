@@ -113,36 +113,8 @@ pub fn diskBudgetFromFreeSpace(operator_cap: u64, free_bytes: u64, volume_bytes:
     return budget;
 }
 
-/// macOS `struct statfs`, leading fields only; the rest is slack. std has no binding for it.
-const DarwinStatfs = extern struct {
-    f_bsize: u32,
-    f_iosize: i32,
-    f_blocks: u64,
-    f_bfree: u64,
-    f_bavail: u64,
-    f_files: u64,
-    f_ffree: u64,
-    tail: [4096]u8,
-};
-
-/// Linux glibc `struct statfs` (LP64: __fsword_t = long, fsblkcnt_t = unsigned long).
-const LinuxStatfs = extern struct {
-    f_type: i64,
-    f_bsize: i64,
-    f_blocks: u64,
-    f_bfree: u64,
-    f_bavail: u64,
-    f_files: u64,
-    f_ffree: u64,
-    f_fsid: extern struct { val: [2]i32 },
-    f_namelen: i64,
-    f_frsize: i64,
-    f_flags: i64,
-    f_spare: [4]i64,
-};
-
-const StatfsBuf = if (builtin.os.tag.isDarwin()) DarwinStatfs else LinuxStatfs;
-extern "c" fn statfs(path: [*:0]const u8, buf: *StatfsBuf) c_int;
+const StatfsBuf = @import("../../../../sdk/util/statfs.zig").Statfs;
+const statfs = @import("../../../../sdk/util/statfs.zig").statfs;
 extern "kernel32" fn GetDiskFreeSpaceExA(path: [*:0]const u8, avail: *u64, total: *u64, free: ?*u64) callconv(.winapi) i32;
 extern fn msv_volume_free_for_use(path: [*:0]const u8) u64;
 
