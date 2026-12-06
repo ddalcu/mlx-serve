@@ -280,21 +280,6 @@ test "glm5_next plugin: batched rows equal the legacy batched decode bit for bit
     try t.tape.expectDone();
 }
 
-// Bar: a Sushi pack (EXL3 routed experts through `sdk/quant/exl3/format.zig`) runs as the legacy forward runs it,
-// per slot and batched.
-test "glm5_next plugin: a Sushi pack's EXL3 experts equal the legacy forward bit for bit" {
-    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const t = try Twin(glm).open(try fixture.glmSushiFiles(arena.allocator(), 7), "glm5_next/fixtures/sushi.tape");
-    defer t.close();
-    try testing.expect(t.cfg.exl3 != null);
-    try expectSteps(glm, t);
-    try expectBatched(t);
-    try t.tape.expectDone();
-}
-
 /// The plugin's batched tick over `ps` (`toks`, one next token per slot): logits `[N, V]`.
 fn pluginTick(t: *Twin(glm), ps: []Slot, toks: []const u32) !Array {
     var handles: [16]abi.Handle = undefined;

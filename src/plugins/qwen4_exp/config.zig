@@ -67,7 +67,8 @@ pub const Config = struct {
 
     num_experts: u32 = 0,
     num_experts_per_tok: u32 = 0,
-    /// A Sushi pack: routed experts in EXL3 (`expert_quant`, read by `toModelConfig`).
+    /// The pack names `expert_quant`: its routed experts are in a format only the outside quant plugin claiming the
+    /// pack reads (`outside.zig`).
     expert_quant: bool = false,
     /// The pack names `trunk_quant`: its trunk linears are in a format only the outside quant plugin claiming the
     /// pack reads (`outside.zig`).

@@ -360,8 +360,6 @@ test "build kit: the kit stages the blocks, bills and kernels the Ling and GLM r
         }
     }
     for (staged.files) |f| try testing.expect(std.mem.startsWith(u8, f, "src/") and !kitDenied(f));
-    // The KDA-hybrid base ships without its Sushi format hook, which reaches the `sushi_exl3` module.
-    for (staged.files) |f| try testing.expect(!std.mem.eql(u8, f, "src/sdk/bases/kda_hybrid/builtin_formats.zig"));
     // A staged kernel ships with its digest line (`mlx/kernels.zig` embeds every file the list names).
     try testing.expect(std.mem.indexOf(u8, staged.digests, "  kernels/kda/qmv_header.metal\n") != null);
     // The GGUF kernels embed their block headers by a computed name: their folder ships whole, with its digest lines.
@@ -389,10 +387,9 @@ test "build kit: a source that reaches the plugins, the engine, the host or a mo
         "src/kit.zig -> src/engines/mlx/plugin/driver.zig: the kit must not reach the engine, the host or the plugins",
         try refusalOf(try kitClosure(a, engine, "src/kit.zig")),
     );
-    // `sdk/quant/exl3/format.zig` is such a source: Sushi is a module the kit does not ship.
-    const module: plugins.MapReader = .{ .files = &.{.{ "src/kit.zig", "pub const sushi = @import(\"sushi_exl3\");" }} };
+    const module: plugins.MapReader = .{ .files = &.{.{ "src/kit.zig", "pub const m = @import(\"some_module\");" }} };
     try testing.expectEqualStrings(
-        "src/kit.zig imports the module \"sushi_exl3\"; the kit's module reaches src/ files only",
+        "src/kit.zig imports the module \"some_module\"; the kit's module reaches src/ files only",
         try refusalOf(try kitClosure(a, module, "src/kit.zig")),
     );
     const outside: plugins.MapReader = .{ .files = &.{.{ "src/kit.zig", "const x = @import(\"../lib/x.zig\");" }} };

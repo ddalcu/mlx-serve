@@ -361,13 +361,11 @@ Sushi commit feb9ed7d92149e7ebc46a34595e19d440a929a0a.
 The CLI depth-range helpers in `src/engines/mlx/spec/mtp_depth_bounds.zig`, planner clamping
 and associated regression tests in `src/engines/mlx/generate.zig` and `src/engines/mlx/scheduler.zig`
 are adapted from Sushi commit 09e6d4792e6178b864b809299d53dbd05cd054cd.
-The e4m3 GEMV in `src/sdk/quant/exl3/sushi_pack.zig` is adapted from `src/fp8_block.zig` of
+The e4m3 GEMV in `src/sdk/quant/fp8_rows.zig` is adapted from `src/fp8_block.zig` of
 Sushi v1.2.3 (commit 2c602b9e).
-`src/sdk/quant/exl3/sushi/` is Sushi v1.3.0's `src/exl3` (commit 8e4c0af1): the EXL3 and STQ
-decoders, kernels, codebook tables and test fixtures, with its Metal kernel text moved into
-`kernels/*.metal`. It re-implements turboderp/exllamav3's EXL3 format (MIT) from that reference:
-the 16x16 trellis packing, the MCG and MUL1 decodes, the tensor-core permutation and the suh/svh
-Hadamard. No exllamav3 code is shipped.
+The MUL1 trellis decode in `src/plugins/qwen4_exp/qwen4_exp.zig` is adapted from Sushi v1.3.0's
+`src/exl3` (commit 8e4c0af1), which re-implements turboderp/exllamav3's EXL3 format (MIT) from
+that reference. No exllamav3 code is shipped.
 
 --------------------------------------------------------------------------------
 mlx-stream

@@ -625,7 +625,6 @@ struct ModelInfo {
     var engineBadge: String {
         switch engineName {
         case "ane": return "ANE"
-        case "sushi": return "Sushi"
         case "plugin": return "Plugin"
         default: break
         }
