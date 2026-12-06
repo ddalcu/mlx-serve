@@ -191,7 +191,12 @@ pub const Engine = struct {
         for (paths, scales) |p, sc| {
             const dup_p = try self.allocator.dupe(u8, p);
             errdefer self.allocator.free(dup_p);
-            const lf = try lora_mod.loadFile(self.allocator, p, .flux2);
+            var lf = try lora_mod.loadFile(self.allocator, p, .flux2);
+            // LTX builds its own `Ref`s (`video.loraRefsFor`), which carry no LoKr factor.
+            if (lf.hasLokr()) {
+                lf.deinit();
+                return error.LokrUnsupported;
+            }
             stack.files[stack.count] = lf;
             stack.paths[stack.count] = dup_p;
             stack.scales[stack.count] = sc;
