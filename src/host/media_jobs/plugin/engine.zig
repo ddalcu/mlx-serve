@@ -87,6 +87,7 @@ pub const Engine = struct {
             .dir = &pd,
             .settings_json = .of(settings),
             .stream = .{ .ctx = s.ctx },
+            .host = @import("../../host_table.zig").get(),
             .machine = &m,
         }, &why) orelse {
             log.err("[gen] {s} does not load: {s}\n", .{ t.name.slice(), why.why.slice() });
@@ -126,3 +127,51 @@ pub const Engine = struct {
         return p.table.modality == .audio and @field(p.caps.routes, route);
     }
 };
+
+// Bar: a media plugin's load gets the process's `Host` table, so an outside decision plugin can ask it for a trunk.
+test "media engine: a plugin's load is handed the published Host table" {
+    const host_abi = @import("../../../abi/host.zig");
+    const host_table = @import("../../host_table.zig");
+    const Fake = struct {
+        var seen: ?*const host_abi.Host = null;
+        var byte: u8 = 0;
+        fn claims(_: abi.Str, _: *const abi.PackDir) callconv(.c) abi.Claim {
+            return .no;
+        }
+        fn capsOf(_: *const abi.PackDir, out: *abi.MediaCaps) callconv(.c) void {
+            out.* = .{};
+        }
+        fn bill(_: *const abi.PackDir, _: *const abi.Machine) callconv(.c) u64 {
+            return 1;
+        }
+        fn billReq(_: *const abi.PackDir, _: *const abi.Machine, _: abi.Str) callconv(.c) u64 {
+            return 0;
+        }
+        fn load(ctx: *const abi.LoadCtx, _: *abi.Verdict) callconv(.c) ?*anyopaque {
+            seen = ctx.host;
+            return &byte;
+        }
+        fn unload(_: *anyopaque) callconv(.c) void {}
+        fn step(_: *anyopaque, _: *const abi.Request, _: *const abi.Progress) callconv(.c) abi.Verdict {
+            return .ok;
+        }
+        fn encode(_: *anyopaque, _: *abi.Str) callconv(.c) abi.Verdict {
+            return .ok;
+        }
+        const table: MediaTable = .{ .name = .of("fake"), .claims = &claims, .required_file = .{}, .modality = .audio, .caps = &capsOf, .bill_load = &bill, .bill_request = &billReq, .load = &load, .unload = &unload, .step = &step, .encode = &encode };
+    };
+    var b: @import("../../plugin_host_impl.zig").Builtin = undefined;
+    b.init(.{ .allocator = std.testing.allocator });
+    defer b.deinit();
+    const saved = host_table.published.get().host;
+    defer host_table.published.get().host = saved;
+    host_table.published.get().host = b.host();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(std.testing.io, &buf)];
+    const e = try Engine.load(std.testing.io, std.testing.allocator, dir, &Fake.table, mlx.gpuStream());
+    defer e.deinit();
+    try std.testing.expectEqual(@as(?*const host_abi.Host, b.host()), Fake.seen);
+}

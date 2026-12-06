@@ -81,9 +81,7 @@ fn addLib(b: *std.Build, version: []const u8, ios_include: []const u8, slice: Sl
     mod.addFrameworkPath(.{ .cwd_relative = b.fmt("{s}/System/Library/Frameworks", .{ios_sdk}) });
 
     const c_modules: libs.CModules = .init(b, ios_target, .ReleaseFast);
-    mod.addIncludePath(b.path("lib/jinja_cpp"));
     mod.addIncludePath(.{ .cwd_relative = ios_include });
-    mod.addImport("jinja_c", c_modules.jinja_c);
     mod.addImport("stb", c_modules.stb);
     mod.addImport("webp", c_modules.webp);
     libs.addVendoredSources(b, mod);

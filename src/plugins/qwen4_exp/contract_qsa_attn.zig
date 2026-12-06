@@ -58,6 +58,18 @@ fn bitsOf(kv: Kv) u32 {
 
 const split_tg = (BK + 8) * BD * 2;
 
+const nax_split_launch: metal.Launch = .{
+    .name = "msv_qsa_nax_split",
+    .inputs = &.{ "q", "k", "v", "scl", "blocks" },
+    .outputs = &.{ "pacc", "pml" },
+    .source = gather.QSA_NAX_SOURCE,
+    .header = sparse.QSA_NAX_SPLIT_HEADER,
+    .contiguous = false,
+    .tg_bytes = sparse.qsa_nax_split_tg_bytes,
+    .offline = false,
+    .min_gen = 17,
+};
+
 const split_launches = [_]metal.Launch{
     .{ .name = "msv_attn_qsa256_dsplit", .inputs = &.{ "q", "scl", "blocks", "kq", "vq" }, .outputs = &.{ "pacc", "pml" }, .source = sparse.QSA_ATTN_D_SOURCE, .header = gather.ATTN_QSA256_KERNEL_HEADER, .contiguous = false, .tg_bytes = split_tg, .m1 = 1024, .m2 = 1024 },
     .{ .name = "msv_attn_qsa256_qsplit", .inputs = &.{ "q", "scl", "blocks", "kq", "ksc", "kbi", "vq", "vsc", "vbi" }, .outputs = &.{ "pacc", "pml" }, .source = sparse.QSA_ATTN_Q_SOURCE, .header = gather.ATTN_QSA256_KERNEL_HEADER, .contiguous = false, .tg_bytes = split_tg, .m1 = 1024, .m2 = 1024 },
@@ -97,6 +109,7 @@ const Split = struct {
     rig: metal.Rig,
     launch: *const metal.Launch,
     kv: Kv,
+    nax: bool = false,
     arena: std.heap.ArenaAllocator,
     shape: Shape = undefined,
     q: []f64 = &.{},
@@ -118,6 +131,18 @@ const Split = struct {
         return .{ .rig = metal.Rig.init(a), .launch = &split_launches[@intFromBool(kv != .dense)], .kv = kv, .arena = .init(a) };
     }
 
+    fn initNax(a: std.mem.Allocator) Split {
+        return .{ .rig = metal.Rig.init(a), .launch = &nax_split_launch, .kv = .dense, .nax = true, .arena = .init(a) };
+    }
+
+    fn nsFor(self: *const Split, rows: usize) usize {
+        return if (self.nax) @intCast(sparse.qsaNaxSplitNSplit(@intCast(rows))) else NS;
+    }
+
+    fn tileK(self: *const Split) usize {
+        return if (self.nax) gather.QSA_NAX_TILE_KEYS else BK;
+    }
+
     pub fn deinit(self: *Split) void {
         self.dropViews();
         self.rig.deinit();
@@ -135,13 +160,24 @@ const Split = struct {
         return self.shape.n + SPARE;
     }
 
-    /// The wrapper's split pass: one threadgroup a (token, kv head, split), NSG simdgroups of 8 heads.
+    /// The wrapper's split pass: one threadgroup a (token, kv head, split), NSG simdgroups of 8 heads (or 2 halves for NAX).
     pub fn geometry(self: *const Split, shape: Shape) ?metal.Geometry {
         if (shape.rows < 1 or shape.rows > 15 or shape.n < shape.rows or shape.k < 1 or shape.rows * shape.k < 8) return null;
+        if (self.nax and (shape.rows < 2 or shape.k != gather.QSA_NAX_TOPK)) return null;
         const s: c_int = @intCast(shape.rows);
-        var g = metal.Geometry{ .grid = .{ s * 32, HK * NSG, NS }, .tg = .{ 32, NSG, 1 } };
-        g.out(&.{ HQ, s, NS, BD }, .float32);
-        g.out(&.{ HQ, s, NS, 2 }, .float32);
+        const nsp: c_int = @intCast(self.nsFor(shape.rows));
+        if (self.nax) {
+            var g = metal.Geometry{ .grid = .{ s * 32, HK * 2, nsp }, .tg = .{ 32, 2, 1 } };
+            g.out(&.{ HQ, s, nsp, BD }, .float32);
+            g.out(&.{ HQ, s, nsp, 2 }, .float32);
+            g.int("GQA", GQA);
+            g.int("PAIR", 0);
+            g.int("NSPLIT", nsp);
+            return g;
+        }
+        var g = metal.Geometry{ .grid = .{ s * 32, HK * NSG, nsp }, .tg = .{ 32, NSG, 1 } };
+        g.out(&.{ HQ, s, nsp, BD }, .float32);
+        g.out(&.{ HQ, s, nsp, 2 }, .float32);
         g.dtype("T", .bfloat16);
         g.int("NSG", NSG);
         g.int("BK", @as(c_int, BK));
@@ -150,7 +186,7 @@ const Split = struct {
             g.int("BITS", bitsOf(self.kv));
             g.int("GS", GS);
         }
-        g.int("NSPLIT", @as(c_int, NS));
+        g.int("NSPLIT", nsp);
         return g;
     }
 
@@ -352,17 +388,23 @@ const Split = struct {
     }
 
     pub fn run(self: *Split) !void {
+        if (self.nax) {
+            try self.rig.launch(self.launch, self.geometry(self.shape).?, &.{ self.args[0], self.args[3], self.args[4], self.args[1], self.args[2] });
+            return;
+        }
         try self.rig.launch(self.launch, self.geometry(self.shape).?, self.args[0..self.n_args]);
     }
 
     pub fn count(self: *const Split) usize {
-        return HQ * self.shape.rows * NS * (BD + 2);
+        return HQ * self.shape.rows * self.nsFor(self.shape.rows) * (BD + 2);
     }
 
-    /// Split j of token s: its virtual keys [lo, hi) (empty when lo >= hi), whole BK tiles but the last.
+    /// Split j of token s: its virtual keys [lo, hi) (empty when lo >= hi), whole tileK tiles but the last.
     fn range(self: *const Split, s: usize, j: usize) [2]usize {
         const L = self.off[s + 1] - self.off[s];
-        const per = ((L + BK - 1) / BK + NS - 1) / NS * BK;
+        const tk = self.tileK();
+        const nsp = self.nsFor(self.shape.rows);
+        const per = ((L + tk - 1) / tk + nsp - 1) / nsp * tk;
         return .{ j * per, @min(L, j * per + per) };
     }
 
@@ -374,11 +416,13 @@ const Split = struct {
     fn exact(self: *Split, acc: ?spec.Accum, order: spec.Order, out: []f64) !void {
         const a = self.rig.a;
         const total = self.off[self.shape.rows];
-        const n_acc = HQ * self.shape.rows * NS * BD;
-        const buf = try a.alloc(f64, 2 * BK * NS);
+        const nsp = self.nsFor(self.shape.rows);
+        const n_acc = HQ * self.shape.rows * nsp * BD;
+        const max_split = @max(2 * BK * NS, 2 * gather.QSA_NAX_TILE_KEYS * nsp);
+        const buf = try a.alloc(f64, max_split);
         defer a.free(buf);
-        for (0..HQ) |h| for (0..self.shape.rows) |s| for (0..NS) |j| {
-            const row = (h * self.shape.rows + s) * NS + j;
+        for (0..HQ) |h| for (0..self.shape.rows) |s| for (0..nsp) |j| {
+            const row = (h * self.shape.rows + s) * nsp + j;
             const r = self.range(s, j);
             const o = out[row * BD ..][0..BD];
             if (r[0] >= r[1]) {
@@ -422,13 +466,15 @@ const Split = struct {
     /// `check` on `out`, this split pass's outputs (acc, then the m and l pairs).
     fn checkBytes(self: *Split, out: []const u8, at: spec.Gate) !?[]const u8 {
         const total = self.off[self.shape.rows];
-        const n_acc = HQ * self.shape.rows * NS * BD;
+        const nsp = self.nsFor(self.shape.rows);
+        const tk = self.tileK();
+        const n_acc = HQ * self.shape.rows * nsp * BD;
         var got: [BD + 2]f64 = undefined;
         var want: [BD + 2]f64 = undefined;
         var allow: [BD + 2]f64 = undefined;
         var planted: usize = 0;
-        for (0..HQ) |h| for (0..self.shape.rows) |s| for (0..NS) |j| {
-            const row = (h * self.shape.rows + s) * NS + j;
+        for (0..HQ) |h| for (0..self.shape.rows) |s| for (0..nsp) |j| {
+            const row = (h * self.shape.rows + s) * nsp + j;
             for (got[0..BD], 0..) |*g, d| g.* = spec.read(.f32, out, row * BD + d);
             got[BD] = spec.read(.f32, out, n_acc + 2 * row);
             got[BD + 1] = spec.read(.f32, out, n_acc + 2 * row + 1);
@@ -456,9 +502,11 @@ const Split = struct {
                 want[BD] = if (nan) std.math.nan(f64) else hi;
                 allow[BD] = dmax;
                 const mk = got[BD];
-                const tiles: f64 = @floatFromInt((t.len + BK - 1) / BK);
+                const tiles: f64 = @floatFromInt((t.len + tk - 1) / tk);
                 const eta = std.math.exp2(2 * U * (hi - lo + 2 * dmax)) * std.math.pow(f64, 1 + EXP2_ERR, tiles + 1) * std.math.pow(f64, 1 + U, tiles) - 1;
                 const g = spec.gamma(@as(f64, @floatFromInt(t.len)) + 2 * tiles + 2, U);
+                // NAX splits P into two fp16 pieces (residual <= 2^-21 of p).
+                const piece_err: f64 = if (self.nax) 0x1p-21 else 0;
                 var acc: [BD / 8]V8 = @splat(@splat(0));
                 var err: [BD / 8]V8 = @splat(@splat(0));
                 var mag: [BD / 8]V8 = @splat(@splat(0));
@@ -472,7 +520,7 @@ const Split = struct {
                     le += p * delta;
                     const v = self.vrow(h, kr);
                     const pv: V8 = @splat(p);
-                    const pd: V8 = @splat(p * delta);
+                    const pd: V8 = @splat(p * (delta + piece_err));
                     for (&acc, &err, &mag, &vmx, 0..) |*y, *ye, *ym, *ymx, i| {
                         const x8 = lanes(v, i);
                         y.* += pv * x8;
@@ -878,7 +926,22 @@ const nan_split: spec.Known = .{ .gate = .nonfinite, .finding = "a split's runni
 /// a short cache (every complete block selected); each token's tail 0..3 keys.
 const served: []const Shape = &.{ .{ .rows = 8, .n = 2100, .k = 512 }, .{ .rows = 2, .n = 9000, .k = 512 }, .{ .rows = 15, .n = 700, .k = 512 } };
 
+const nax_split_served: []const Shape = &.{
+    .{ .rows = 3, .n = 2100, .k = 512 }, // narrow verify (NSPLIT=32, full 512-block selection)
+    .{ .rows = 8, .n = 2100, .k = 512 }, // wide verify (NSPLIT=16, full 512-block selection)
+    .{ .rows = 3, .n = 128, .k = 512 },  // short cache: exercises empty splits (-INFINITY, 0)
+};
+
 pub fn register(set: *kc.Set) !void {
+    try set.add(Split, .initNax(set.a), .{
+        .name = "qsa_nax_split bf16 cache (verify widths, NAX split-K)",
+        .accum = .f32,
+        .depth = noDepth,
+        .out = .f32,
+        .served = nax_split_served,
+        .known = nan_split,
+        .nax = true,
+    }, null);
     inline for (.{ Kv.dense, Kv.q8, Kv.q4 }) |kv| {
         try set.add(Split, .init(set.a, kv), .{
             .name = "qsa_attn split " ++ switch (kv) {
@@ -919,14 +982,54 @@ pub fn register(set: *kc.Set) !void {
 test "kernel contract qwen4_exp: the qsa_attn launches, chained over strided cache views, are qsaSparseAttn's bytes" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = std.testing.allocator;
-    inline for (.{ Kv.dense, Kv.q8, Kv.q4 }) |kv| {
-        var p = Split.init(a, kv);
-        defer p.deinit();
-        for (served) |shape| {
-            try std.testing.expect(try p.prepare(shape, .random, shape.n));
-            const got = try p.chained();
-            defer a.free(got[0]);
-            try std.testing.expectEqualSlices(u8, got[1], got[0]);
+    {
+        // Stock dsplit / qsplit launches match `qsaSparseAttn` byte for byte when NAX split is off.
+        const prev_nax = gather.qsa_nax_override;
+        gather.qsa_nax_override = false;
+        defer gather.qsa_nax_override = prev_nax;
+        inline for (.{ Kv.dense, Kv.q8, Kv.q4 }) |kv| {
+            var p = Split.init(a, kv);
+            defer p.deinit();
+            for (served) |shape| {
+                try std.testing.expect(try p.prepare(shape, .random, shape.n));
+                const got = try p.chained();
+                defer a.free(got[0]);
+                try std.testing.expectEqualSlices(u8, got[1], got[0]);
+            }
+        }
+    }
+    // On M5+ NAX, chained `msv_qsa_nax_split` + `msv_attn_qsa256_qmerge` matches `qsaSparseAttn` byte for byte
+    // across narrow (NSPLIT=32) and wide (NSPLIT=16) verify shapes.
+    if (gather.qsaNaxReady()) {
+        for ([_]Shape{
+            .{ .rows = 3, .n = 4096, .k = 512 },
+            .{ .rows = 8, .n = 9000, .k = 512 },
+        }) |shape| {
+            var p = Split.init(a, .dense);
+            defer p.deinit();
+            try std.testing.expect(try p.prepare(shape, .random, shape.n + shape.rows));
+            const s = p.rig.stream();
+            const q_len: c_int = @intCast(shape.rows);
+            const nsplit = sparse.qsaNaxSplitNSplit(q_len);
+            var sg = metal.Geometry{ .grid = .{ q_len * 32, HK * 2, nsplit }, .tg = .{ 32, 2, 1 } };
+            sg.out(&.{ HQ, q_len, nsplit, BD }, .float32);
+            sg.out(&.{ HQ, q_len, nsplit, 2 }, .float32);
+            sg.int("GQA", GQA);
+            sg.int("PAIR", 0);
+            sg.int("NSPLIT", nsplit);
+            try p.rig.launch(&nax_split_launch, sg, &.{ p.args[0], p.args[3], p.args[4], p.args[1], p.args[2] });
+            var mg = metal.Geometry{ .grid = .{ BD, q_len, HQ }, .tg = .{ BD, 1, 1 } };
+            mg.out(&.{ 1, HQ, q_len, BD }, .bfloat16);
+            mg.dtype("T", .bfloat16);
+            var m = metal.Rig.init(a);
+            defer m.deinit();
+            try m.launch(&merge_launch, mg, &.{ p.rig.output(0), p.rig.output(1) });
+            const ours = try a.dupe(u8, m.outputBytes());
+            defer a.free(ours);
+            const dv = DenseKVView{ .k = p.args[3], .v = p.args[4], .owned = false };
+            const got = (try sparse.qsaSparseAttn(s, p.args[0], &dv, p.args[2], RATIO, SCALE)) orelse return error.Declined;
+            defer _ = mlx.mlx_array_free(got);
+            try std.testing.expectEqualSlices(u8, try m.bytesOf(&.{got}), ours);
         }
     }
     inline for (.{ Kv.q8, Kv.q4 }) |kv| {

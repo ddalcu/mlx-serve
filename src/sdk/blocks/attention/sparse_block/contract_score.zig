@@ -22,8 +22,8 @@ const launch: metal.Launch = .{
     .outputs = &.{"OUT"},
     .source = score.QSA_SCORE_KERNEL_SOURCE,
     .header = score.QSA_SCORE_KERNEL_HEADER,
-    // The bf16 pooled-key tile, 128 x 32.
-    .tg_bytes = 128 * 32 * 2,
+    // The bf16 pooled-key tile, 128 x QSA_SCORE_TILE_STRIDE.
+    .tg_bytes = 128 * @as(usize, @intCast(score.QSA_SCORE_TILE_STRIDE)) * 2,
     .offline = false,
     .min_gen = 17,
 };
@@ -56,12 +56,14 @@ pub const Score = struct {
         const nsg = score.qsaScoreNsg(layout);
         const r_tg = score.qsaScoreRowsPerTg(layout, nsg);
         const ngrp: c_int = @divTrunc(rows + r_tg - 1, r_tg);
-        const nslab: u32 = @intCast(@divTrunc(nb + 31, 32));
+        const nslab: u32 = score.qsaScoreNslab(nb);
         const nsh: c_int = @intCast(score.qsaScoreNsh(nslab, @intCast(ngrp), layout));
         var g = metal.Geometry{ .grid = .{ nsh * nsg * 32, ngrp, 1 }, .tg = .{ nsg * 32, 1, 1 } };
         g.out(&.{ 1, rows, nb }, .float32);
         g.int("NSGVAL", nsg);
         g.int("USEH4VAL", @intFromBool(layout == .h4));
+        g.int("SLABVAL", score.QSA_SCORE_SLAB_BLOCKS);
+        g.int("TSTRIDEVAL", score.QSA_SCORE_TILE_STRIDE);
         return g;
     }
 

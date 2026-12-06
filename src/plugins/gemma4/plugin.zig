@@ -265,9 +265,6 @@ pub fn unload(mp: *anyopaque) callconv(.c) void {
 
 pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
     const m: *Loaded = @ptrCast(@alignCast(mp));
-    // Packs with experts decode serial: their parse declares no batched rows.
-    if (f.mode == .batched_rows and m.layers.len > 0 and m.layers[0].moe != null)
-        return Verdict.refuse(.unsupported, "forward mode not declared");
     return run_mod.tableForward(decoder, &m.base, f, out);
 }
 

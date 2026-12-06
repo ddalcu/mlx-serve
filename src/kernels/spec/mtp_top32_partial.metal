@@ -2,10 +2,11 @@ constexpr uint REAL_COUNT = (uint)RC;
 constexpr uint TG_SIZE    = 256;
 constexpr uint STRIDE     = 64u * 256u;
 constexpr uint PER_THREAD = (REAL_COUNT + STRIDE - 1u) / STRIDE;
-constexpr uint TOPK       = 32;
+constexpr uint TOPK       = (uint)KV;
 constexpr uint SIMD_SIZE  = 32;
 constexpr uint NSIMD      = TG_SIZE / SIMD_SIZE;
-constexpr uint PB         = (NSIMD * TOPK) / SIMD_SIZE;
+constexpr uint PB         = (NSIMD * TOPK + SIMD_SIZE - 1u) / SIMD_SIZE;
+static_assert(TOPK >= 1u && TOPK <= 32u, "TOPK out of range");
 static_assert(PER_THREAD <= 32, "PER_THREAD exceeds taken-bitmask width");
 static_assert(PB <= 32, "PB exceeds tk2-bitmask width");
 
@@ -23,7 +24,8 @@ uint idx[PER_THREAD];
 for (uint t = 0; t < PER_THREAD; ++t) { ord[t] = 0u; idx[t] = 0u; }
 uint n = 0;
 for (uint i = tile * TG_SIZE + tid; i < REAL_COUNT; i += STRIDE) {
-    ord[n] = msv_top32_ordinal(float(logits[row_off + i]));
+    ord[n] = (SKIP_NAN != 0) ? msv_top32_ordinal_nonan(float(logits[row_off + i]))
+                             : msv_top32_ordinal(float(logits[row_off + i]));
     idx[n] = i;
     n++;
 }
@@ -63,8 +65,8 @@ if (sg == 0) {
     uint i2[PB];
     for (uint t = 0; t < PB; ++t) {
         uint p = t * SIMD_SIZE + lane;
-        o2[t] = sc_ord[p];
-        i2[t] = sc_idx[p];
+        o2[t] = (p < NSIMD * TOPK) ? sc_ord[p] : 0u;
+        i2[t] = (p < NSIMD * TOPK) ? sc_idx[p] : 0u;
     }
     uint tk2 = 0u;
     uint bo2 = 0u, bi2 = 0u, bs2 = 0xFFFFFFFFu;

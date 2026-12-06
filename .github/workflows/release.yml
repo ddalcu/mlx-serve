@@ -287,7 +287,7 @@ jobs:
           cp zig-out/bin/mlx-serve "$STAGING/"
 
           # License + third-party attributions. The tarball links Apache-2.0
-          # code (MTPLX/dflash/oMLX kernels, jinja.cpp) whose section 4 wants
+          # code (MTPLX/dflash/oMLX kernels) whose section 4 wants
           # the license text and the NOTICE attributions to reach whoever
           # receives the binary — a NOTICE that only lives in the git repo
           # reaches nobody who downloads a release.
@@ -388,7 +388,7 @@ jobs:
 
           # License + third-party attributions inside the bundle (same reason
           # as the CLI tarball above: the .app embeds the same Apache-2.0
-          # kernels and jinja.cpp). Mirrors app/build.sh.
+          # kernels). Mirrors app/build.sh.
           cp LICENSE LICENSE-APACHE-2.0 NOTICE "$CONTENTS/Resources/"
 
           # vz-agent guest binary — required in EVERY build variant or the

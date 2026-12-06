@@ -44,6 +44,10 @@ if (progress.boundary(progress.ctx)) return error.ClientLeft;       // chat runs
 - Parse the body defensively and refuse a bad one by name (`req.refuseFmt`). Unhonored fields are a named 400, never
   silently ignored.
 - Bill honestly. Admission uses `bill_request` to decide whether a job fits next to a loaded chat model.
+- A backend on a language model the server already serves (a decision readout on a qwen3_5 trunk) runs that model's
+  own table: `kit.bases.trunk.Trunk.parseVia(io, a, dir, ctx.host, "{}")` asks `Host.model_claimant` for it, then
+  `load` and `forward` (`.bidirectional = true` reads the prompt both ways). Load the tokenizer with `kit.tokenizer`.
+  A host older than the member answers `error.HostHasNoModelClaimant`; refuse the load by that name.
 
 ## Check and try it
 

@@ -245,7 +245,7 @@
       <details id="image-advanced" bind:open={ws.d.advanced}>
         <summary>{t("Advanced options")}</summary>
         <div class="image-advanced-body">
-          {#if p}{@render slider("steps", t("Steps"), 1, 50, 1)}{/if}
+          {#if p}{@render slider("steps", t("Steps"), 1, p.maxSteps, 1)}{/if}
           {#if p?.fixed}<p class="field-note">{t("This model is distilled for %@ steps; other values cost time without adding detail.", [p.quality[0]])}</p>{/if}
           {#if p?.guidance}
             <h3>{t("Classifier-free guidance")}</h3>

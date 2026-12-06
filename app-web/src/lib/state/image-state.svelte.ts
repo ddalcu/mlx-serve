@@ -9,7 +9,7 @@ import type { Model } from "../core/models";
 import { MediaRun } from "./media-run.svelte";
 export type Canvas = { width: number; height: number; label: string; };
 /** `guidanceDefault`/`negativeDefault`: the server's CFG when omitted, and the tags the authors recommend. */
-export type Profile = { family: string; edit: boolean; variation: boolean; guidance: boolean; guidanceDefault: number; negativeDefault: string; transparent: boolean; weights: number; fixed: boolean; quality: number[]; defaultSteps: number; alignment: number; min: number; max: number; resolutions: Canvas[]; };
+export type Profile = { family: string; edit: boolean; variation: boolean; guidance: boolean; guidanceDefault: number; negativeDefault: string; transparent: boolean; weights: number; fixed: boolean; quality: number[]; defaultSteps: number; maxSteps: number; alignment: number; min: number; max: number; resolutions: Canvas[]; };
 /**
  * Pinned Swift presets win over broad family metadata (notably undistilled base Klein).
  * Unknown architectures retain basic generation only, never guessed controls.
@@ -38,10 +38,13 @@ function imageProfile(model: Model | undefined): Profile | null {
   const mage = family === "mage",
     qwen = family === "qwen",
     moss = family === "moss",
-    flux = family === "flux";
+    flux = family === "flux",
+    raw = arch === "krea2_raw"; // Krea 2's undistilled base: real CFG over Krea's 52 steps
   const quality = mage
     ? [4, 4, 4, 4]
-    : base || qwen || moss
+    : raw
+      ? [28, 52, 64, 80]
+      : base || qwen || moss
       ? [20, 30, 40, 50]
       : flux
         ? [4, 8, 12, 20]
@@ -50,14 +53,15 @@ function imageProfile(model: Model | undefined): Profile | null {
     family,
     edit: flux || (mage && /mage-?flow-edit/.test(id)),
     variation: !mage && !moss,
-    guidance: base || qwen || moss,
-    guidanceDefault: moss ? 3 : 1,
+    guidance: base || qwen || moss || raw,
+    guidanceDefault: moss ? 3 : raw ? 4.5 : 1,
     negativeDefault: moss ? "nsfw, worst quality, bad anatomy, watermark, jpeg artifact" : "",
     transparent: qwen,
     weights: flux ? 3 : family === "krea" ? 12 : 0,
     fixed: mage,
     quality,
     defaultSteps: quality[moss ? 3 : qwen ? 2 : 1],
+    maxSteps: raw ? 100 : 50,
     alignment: flux ? 32 : 16,
     min: 256,
     max: flux ? 1536 : 2048,
@@ -203,7 +207,7 @@ function buildImageRequest(model: Model, d: ImageDraft, refs: { base64: string; 
     throw Error(t("Use at most four images (source plus three references)."));
    const request: ImageRequest = {
     ...body,
-    steps: bounded(d.steps, 1, 50, t("Steps")),
+    steps: bounded(d.steps, 1, p.maxSteps, t("Steps")),
   };
   if (!Number.isInteger(d.steps))
     throw Error(t("Steps must be a whole number."));

@@ -2455,6 +2455,10 @@
 "Quit MLX-Serve" = "MLX-Serve 종료";
 "Keep running when I press ⌘Q" = "⌘Q를 눌러도 계속 실행";
 "⌘Q closes the window and the server keeps running. Quit in the menu bar still stops both." = "⌘Q는 창을 닫고 서버는 계속 실행됩니다. 메뉴 막대의 종료는 여전히 둘 다 중지합니다.";
+"Restart the server if it exits on its own" = "서버가 스스로 종료되면 다시 시작";
+"Starts it again with the same settings, up to five times, before showing the crash report." = "충돌 보고서를 표시하기 전에 같은 설정으로 최대 다섯 번까지 다시 시작합니다.";
+"Restarting after a crash (try %lld of %lld): %@" = "충돌 후 다시 시작하는 중(%lld/%lld회): %@";
+"Restarting it: %@" = "다시 시작하는 중: %@";
 
 /* MiniMax-H3-Image */
 "MiniMax's H3 image model — photoreal detail and sharp in-image text from 4 to 16 megapixels, and edits that combine up to 16 pictures, in six steps. MiniMax-H3-Image Community License (not for use in the EU, UK, South Korea or the US)." = "MiniMax의 H3 이미지 모델 — 400만~1600만 화소에서 사실적인 디테일과 선명한 이미지 속 글자를 만들고, 최대 16장의 그림을 조합해 편집하며, 6단계로 끝납니다. MiniMax-H3-Image 커뮤니티 라이선스(EU, 영국, 한국, 미국에서는 사용할 수 없음).";
@@ -2499,3 +2503,4 @@
 "Off (Default)" = "끔(기본값)";
 "Custom (kept)" = "사용자 지정(유지됨)";
 "d1 is not a chat model. It is LiquidAI's decision model: it scores each question's options from the next-token distribution at the answer, writing no output tokens. d1-2B reads up to 16 questions in one pass and also answers multiple choice and number estimates; D1-3B reads one question at a time. d1-2B also reads pictures; audio is refused." = "d1은 채팅 모델이 아닙니다. LiquidAI의 의사결정 모델로, 답변 위치의 다음 토큰 분포로 각 질문의 선택지에 점수를 매기며 출력 토큰은 생성하지 않습니다. d1-2B는 한 번의 패스로 최대 16개 질문을 읽고 다중 선택과 수치 추정에도 답합니다. D1-3B는 질문을 하나씩 읽습니다. d1-2B는 이미지도 읽으며 오디오는 거부됩니다.";
+"A decision model an outside plugin serves. It is not a chat model: it answers typed questions about the state with calibrated probabilities." = "외부 플러그인이 제공하는 의사결정 모델입니다. 채팅 모델이 아니며, 상태에 대한 유형이 지정된 질문에 보정된 확률과 함께 답합니다.";

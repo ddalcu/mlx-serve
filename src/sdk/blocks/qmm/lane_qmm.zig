@@ -268,7 +268,7 @@ fn overwrite(dst: mlx.mlx_array, a: mlx.mlx_array, offset: usize, bytes: usize) 
 
 fn rowContiguous(a: mlx.mlx_array) bool {
     const sh = mlx.getShape(a);
-    const st = mlx.mlx_array_strides(a);
+    const st = mlx.arrayStridesIfAvailable(a) orelse return false;
     return sh.len == 2 and st[1] == 1 and st[0] == @as(usize, @intCast(sh[1]));
 }
 
@@ -287,6 +287,9 @@ pub fn tileInPlace(owner: usize, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.ml
     const wpg: c_int = @intCast(2 * bits); // words per column per group
     const kg = mlx.getShape(sc)[1];
     if (@rem(n, 32) != 0 or kg * wpg != kw or @rem(kg, 2) != 0) return 0;
+    try mlx.check(mlx.mlx_array_eval(w));
+    try mlx.check(mlx.mlx_array_eval(sc));
+    try mlx.check(mlx.mlx_array_eval(bi));
     if (!rowContiguous(w) or !rowContiguous(sc) or !rowContiguous(bi)) return 0;
     if (try tiledEntry(w) != null) return 0;
     const nt: c_int = if (bits == 4 and coopFor(n)) 64 else 32;
@@ -956,6 +959,29 @@ test "lane_qmm: releasing one model's tiled weights keeps another's" {
     const got = (try tiledQmm(x, b[0], s)).?;
     defer _ = mlx.mlx_array_free(got);
     try testing.expect(try bitEqual(got, want, s));
+}
+
+test "tileInPlace: declines an unevaluated strided slice view instead of overwriting its parent" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer release(0);
+    // [256, 1024] quantized (w: [256, 128] u32, sc/bi: [256, 16] bf16); slice first half of K
+    // along axis 1 without evaluating — mlx_array_strides reports contiguous until eval.
+    const big = try quantized(256, 1024, 502, s);
+    defer for (big) |h| {
+        _ = mlx.mlx_array_free(h);
+    };
+    var w_view = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w_view);
+    var sc_view = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sc_view);
+    var bi_view = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bi_view);
+    try mlx.check(mlx.mlx_slice(&w_view, big[0], &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 256, 64 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+    try mlx.check(mlx.mlx_slice(&sc_view, big[1], &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 256, 8 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+    try mlx.check(mlx.mlx_slice(&bi_view, big[2], &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 256, 8 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+    try testing.expectEqual(@as(u64, 0), try tileInPlace(0, w_view, sc_view, bi_view, 4, 64, &.{}, s));
+    try testing.expect(try tiledEntry(w_view) == null);
 }
 
 fn meanSquare(a: mlx.mlx_array, s: mlx.mlx_stream) !f32 {

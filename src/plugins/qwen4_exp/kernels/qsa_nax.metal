@@ -26,7 +26,12 @@
     const short fn = ((qid & 2) | (lane & 1)) * 4;
 
     const int qL = q_shape[2], kL = k_shape[2];
+#ifdef QSA_NAX_SPLIT
+    const int bb = int(threadgroup_position_in_grid.z) / NSPLIT;
+    const int jsp = int(threadgroup_position_in_grid.z) % NSPLIT;
+#else
     const int bb = int(threadgroup_position_in_grid.z);
+#endif
     const float scale2 = scl[0] * 1.44269504089f;
     const int t0 = PAIR ? 2 * tq : tq;           // the tile's (first) query
     const bool has1 = PAIR && t0 + 1 < qL;       // a paired tile's second query (an odd S's last row has none)
@@ -180,9 +185,18 @@
         }
       }
     };
+#ifdef QSA_NAX_SPLIT
+    const int steps_per = (nsteps + NSPLIT - 1) / NSPLIT;
+    const int s_lo = jsp * steps_per;
+    const int s_hi = min(nsteps, s_lo + steps_per);
+    if (s_lo < s_hi) fetch(s_lo * SB);
+
+    for (int step = s_lo; step < s_hi; ++step) {
+#else
     fetch(0);
 
     for (int step = 0; step < nsteps; ++step) {
+#endif
       // The tail block can extend up to three rows past kL: those keys are
       // masked, but P = 0 must never meet unwritten V (0 * NaN = NaN), so
       // they re-read the last valid row instead.
@@ -195,7 +209,11 @@
         nvis[f][0] = ncol_n[f][0];
         nvis[f][1] = ncol_n[f][1];
       }
+#ifdef QSA_NAX_SPLIT
+      if (step + 1 < s_hi) {
+#else
       if (step + 1 < nsteps) {
+#endif
         fetch((step + 1) * SB);
       }
 
@@ -344,6 +362,34 @@
       }
     }
 
+#ifdef QSA_NAX_SPLIT
+    const bool empty = (s_lo >= s_hi);
+    UNROLL for (short i = 0; i < 2; ++i) {
+      if (i == 1 && !r1_ok) {
+        continue;
+      }
+      const size_t pidx = ((size_t(bb) * q_shape[1] + size_t(i == 0 ? h0 : h1)) * size_t(qL) + size_t(i == 0 ? t0 : t1)) * size_t(NSPLIT) + size_t(jsp);
+      device float* o = pacc + pidx * D + dh * 128 + fcol;
+      if (dh == 0 && fn == 0) {
+        pml[pidx * 2]     = empty ? -INFINITY : max_s[i];
+        pml[pidx * 2 + 1] = empty ? 0.0f      : sum_s[i];
+      }
+      UNROLL for (short jj = 0; jj < TDH / 2; ++jj) {
+        float4 w0, w1;
+        UNROLL for (short j = 0; j < 4; ++j) {
+          float e0, e1;
+          if (jj == 0) { e0 = of0[4 * i + j]; e1 = of0[8 + 4 * i + j]; }
+          else if (jj == 1) { e0 = of1[4 * i + j]; e1 = of1[8 + 4 * i + j]; }
+          else if (jj == 2) { e0 = of2[4 * i + j]; e1 = of2[8 + 4 * i + j]; }
+          else { e0 = of3[4 * i + j]; e1 = of3[8 + 4 * i + j]; }
+          w0[j] = empty ? 0.0f : e0;
+          w1[j] = empty ? 0.0f : e1;
+        }
+        *(device float4*)(o + 32 * jj)     = w0;
+        *(device float4*)(o + 32 * jj + 4) = w1;
+      }
+    }
+#else
     UNROLL for (short i = 0; i < 2; ++i) {
       if (i == 1 && !r1_ok) {
         continue;
@@ -373,3 +419,4 @@
         *(device vec<bfloat, 8>*)(o + 32 * jj) = w;
       }
     }
+#endif

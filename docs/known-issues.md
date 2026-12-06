@@ -55,8 +55,6 @@ Declared today:
 - **Mistral-7B-Instruct-v0.3**: the streamed reply starts with a space the non-streamed one trims (stream and
   non-stream must be the same bytes); tools render through the `default` template as injected text, not the pack's
   named `tool_use` template (`[AVAILABLE_TOOLS]`, which transformers picks but which drops the system turn).
-- **A bare `Infinity` in config.json** (`mlx-community/NVIDIA-Nemotron-Nano-9B-v2-4bits`, `time_step_limit`) is a JSON
-  syntax error, so the pack is refused; sanitize bare `Infinity`/`NaN` at the config read.
 - **`gpt_oss` YaRN `truncate: false`** is ignored; check against mlx-lm.
 - **A loop cut inside a buffered tool call delivers nothing** on a tools request (the cut lands before the call
   resolves).

@@ -14,8 +14,9 @@ pub const examples = [_][]const u8{ "_example", "_example_media", "_example_quan
 
 /// The kit's own check plugins (`build/kit/<folder>/`, shipped as `checks/<folder>`): built from the staged kit for the
 /// unit tests beside the examples, never copied by `plugin new`. `_outside_probe` opens its pack through the outside
-/// quant table the host names (`host/plugins/kit_test.zig`).
-const check_plugins = [_]struct { folder: []const u8, name: []const u8 }{.{ .folder = "outside_probe", .name = "_outside_probe" }};
+/// quant table the host names (`host/plugins/kit_test.zig`); `_trunk_probe` runs a built-in trunk through the model
+/// table the host names (`plugins/qwen3_5/bidirectional_test.zig`).
+const check_plugins = [_]struct { folder: []const u8, name: []const u8 }{ .{ .folder = "outside_probe", .name = "_outside_probe" }, .{ .folder = "trunk_probe", .name = "_trunk_probe" } };
 
 /// `optimize`: the unit tests'; the kit-built dylibs they load are built in its safety mode (a `Shared` cell's layout
 /// follows it, `sdk/util/shared.zig`), and the outside probe once more in the other, which the tests see refused.

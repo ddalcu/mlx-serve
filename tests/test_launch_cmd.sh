@@ -130,7 +130,7 @@ else
     run_test "extra args after -- ride the agent invocation" FAIL "$OUT"
 fi
 
-# ── [7] launch opencode --print: model pinned inline, standalone, no files ──
+# ── [7] launch opencode --print: model pinned inline, standalone, no ~/.mlx-serve/opencode dir ──
 OUT=$("$BIN" launch opencode --print --url "$BASE" 2>&1)
 OK=1
 echo "$OUT" | grep -q 'export OPENCODE_CONFIG_CONTENT=' || OK=0
@@ -139,9 +139,9 @@ echo "$OUT" | grep -q -- '--model mlx/' && OK=0
 echo "$OUT" | grep -q "\"model\": \"mlx/$MODEL_ID\"" || OK=0
 [ -e "$HOME/.mlx-serve/opencode" ] && OK=0
 if [ "$OK" = 1 ]; then
-    run_test "launch opencode: model pinned inline, standalone, no files written" PASS
+    run_test "launch opencode: model pinned inline, standalone, no ~/.mlx-serve/opencode dir" PASS
 else
-    run_test "launch opencode: model pinned inline, standalone, no files written" FAIL "$OUT"
+    run_test "launch opencode: model pinned inline, standalone, no ~/.mlx-serve/opencode dir" FAIL "$OUT"
 fi
 
 # ── [8] zcode --print ──

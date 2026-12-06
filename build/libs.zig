@@ -48,16 +48,14 @@ pub const Embedded = struct {
     }
 };
 
-/// Static C extern modules (`@import("jinja_c")`, `@import("stb")`, `@import("webp")`),
+/// Static C extern modules (`@import("stb")`, `@import("webp")`),
 /// avoiding `addTranslateC` invocations on every graph.
 pub const CModules = struct {
-    jinja_c: *std.Build.Module,
     stb: *std.Build.Module,
     webp: *std.Build.Module,
 
     pub fn init(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) CModules {
         return .{
-            .jinja_c = b.createModule(.{ .root_source_file = b.path("src/ffi/jinja_c.zig"), .target = target, .optimize = optimize }),
             .stb = b.createModule(.{ .root_source_file = b.path("src/ffi/stb.zig"), .target = target, .optimize = optimize }),
             .webp = b.createModule(.{ .root_source_file = b.path("src/ffi/webp.zig"), .target = target, .optimize = optimize }),
         };

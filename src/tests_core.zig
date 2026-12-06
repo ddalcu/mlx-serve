@@ -19,6 +19,7 @@ export fn msv_test_process_init() void {
 test {
     _ = @import("test_process.zig");
     _ = @import("host/media_jobs/plugin/served.zig");
+    _ = @import("host/media_jobs/plugin/engine.zig");
     _ = @import("sdk/vision/qwen_vision_test.zig");
     _ = @import("sdk/vision/splice_test.zig");
     _ = @import("engines/mlx/kv/cache_ops.zig");

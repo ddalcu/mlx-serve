@@ -35,6 +35,8 @@ const areas = .{
     @import("../../blocks/dit/contract.zig"),
     @import("../../blocks/linear/contract.zig"),
     @import("../../blocks/moe/contract.zig"),
+    @import("../../../plugins/inkling2/moe_verify_nax/contract.zig"),
+    @import("../../../plugins/inkling2/vsample/contract.zig"),
     @import("../../../plugins/deepseek_v4/contract.zig"),
     @import("../../../plugins/deepseek_v41/contract.zig"),
     @import("../../../plugins/idol/contract.zig"),
