@@ -723,27 +723,51 @@ test "weights load: every load reads past the page cache on macOS; the frozen De
     try t.expect(!readsUncached(&deepseek, .{}));
 }
 
-/// Bytes of `path` in the page cache: `mincore` over a read-only map, which faults nothing in.
-fn residentBytesForTest(path: [:0]const u8) !u64 {
+/// Which pages of `path` are in the page cache (caller frees): `mincore` over a read-only map, which faults nothing in.
+/// `evict` first drops the file's clean pages (msync MS_SYNC | MS_INVALIDATE over the map, as the box's eviction tool
+/// does).
+fn residentPagesForTest(path: [:0]const u8, evict: bool) ![]bool {
     const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(std.c.mode_t, 0));
     if (fd < 0) return error.FileNotFound;
     defer _ = std.c.close(fd);
     const end = std.c.lseek(fd, 0, std.c.SEEK.END);
-    if (end <= 0) return 0;
+    if (end <= 0) return try std.testing.allocator.alloc(bool, 0);
     const size: usize = @intCast(end);
     const map = try std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .SHARED }, fd, 0);
     defer std.posix.munmap(map);
+    if (evict) try std.posix.msync(map, std.c.MSF.SYNC | std.c.MSF.INVALIDATE);
     const page = std.heap.pageSize();
     const vec = try std.testing.allocator.alloc(u8, (size + page - 1) / page);
     defer std.testing.allocator.free(vec);
     if (std.c.mincore(@ptrCast(map.ptr), size, vec.ptr) != 0) return error.MincoreFailed;
-    var pages: u64 = 0;
-    for (vec) |v| pages += @intFromBool(v & 1 != 0);
-    return pages * page;
+    const out = try std.testing.allocator.alloc(bool, vec.len);
+    for (out, vec) |*o, v| o.* = v & 1 != 0;
+    return out;
+}
+
+/// Bytes of `path` in the page cache.
+fn residentBytesForTest(path: [:0]const u8) !u64 {
+    const pages = try residentPagesForTest(path, false);
+    defer std.testing.allocator.free(pages);
+    return std.mem.count(bool, pages, &.{true}) * std.heap.pageSize();
+}
+
+/// Prints the cached pages among `pages[from..]` by index, and returns how many there are.
+fn cachedPagesForTest(what: []const u8, pages: []const bool, from: usize) usize {
+    var n: usize = 0;
+    for (pages[from..], from..) |p, i| if (p) {
+        if (n == 0) std.debug.print("weights load test: {s}: cached pages", .{what});
+        std.debug.print(" {d}", .{i});
+        n += 1;
+    };
+    if (n > 0) std.debug.print(" (of {d})\n", .{pages.len});
+    return n;
 }
 
 /// `n` f32 tensors `layers.<i>.w` of [256, 4096] (4 MiB each) written to `path` past the page cache, in whole pages: the
-/// header is padded with spaces (the format allows it) so the data starts on a 16 KiB boundary. Returns the file size.
+/// header is padded with spaces (the format allows it) so the data starts on a 64 KiB boundary. Another process may
+/// read a new file's head after it closes (a managed Mac's endpoint security reads its first 32 KiB); the padding keeps
+/// those pages in the header, apart from the tensor data. Returns the file size.
 fn writeUncachedFixtureForTest(path: [:0]const u8, n: usize) !u64 {
     const a = std.testing.allocator;
     const tensor_bytes: usize = 256 * 4096 * 4;
@@ -752,7 +776,7 @@ fn writeUncachedFixtureForTest(path: [:0]const u8, n: usize) !u64 {
     try hdr.writer.writeAll("{");
     for (0..n) |i| try hdr.writer.print("{s}\"layers.{d}.w\":{{\"dtype\":\"F32\",\"shape\":[256,4096],\"data_offsets\":[{d},{d}]}}", .{ if (i > 0) "," else "", i, i * tensor_bytes, (i + 1) * tensor_bytes });
     try hdr.writer.writeAll("}");
-    const align_to: usize = 16384;
+    const align_to: usize = 65536;
     const header_len = std.mem.alignForward(usize, 8 + hdr.written().len, align_to) - 8;
     const size = 8 + header_len + n * tensor_bytes;
     const image = try std.heap.page_allocator.alloc(u8, size);
@@ -787,14 +811,20 @@ test "weights load: a pack read through the weight reader leaves none of its pag
     const n = 16;
     const size = try writeUncachedFixtureForTest(path, n);
     const page = std.heap.pageSize();
-    // Precondition: the fixture starts out of the page cache, so a cached page found below came from the read under test.
-    const before = try residentBytesForTest(path);
-    if (before != 0) {
-        std.debug.print("weights load test: the fixture written past the page cache has {d} B cached before any read\n", .{before});
-        return error.FixtureCachedBeforeRead;
+    // The tensor data's first page. The header's pages are the reader's own (it reads the header with `read`), and
+    // another process may read them (see the fixture), so the test checks the data's pages only.
+    const data = (size - n * 256 * 4096 * 4) / page;
+    {
+        const found = try residentPagesForTest(path, false);
+        defer t.allocator.free(found);
+        _ = cachedPagesForTest("after the write, before any read here", found, 0);
     }
     // A pack directory (the served path), one file (sidecars and drafters, kit.weights.load), one file as stored (media).
     for (0..3) |which| {
+        // Each reader starts from a fixture with no data page cached: a data page found after it is its own.
+        const before = try residentPagesForTest(path, true);
+        defer t.allocator.free(before);
+        if (cachedPagesForTest("data still cached after the eviction", before, data) > 0) return error.FixtureCachedBeforeRead;
         var w = switch (which) {
             0 => try loadWeightsOpt(io, t.allocator, dir, .{}),
             1 => try loadWeightsSingleFile(t.allocator, path),
@@ -804,9 +834,12 @@ test "weights load: a pack read through the weight reader leaves none of its pag
         try t.expectEqual(@as(u32, n), w.count());
         var it = w.map.valueIterator();
         while (it.next()) |x| try mlx.check(mlx.mlx_array_eval(x.*));
-        const cached = try residentBytesForTest(path);
-        if (cached > page) std.debug.print("weights load test: reader {d} left {d} B of {d} cached\n", .{ which, cached, size });
-        try t.expect(cached <= page);
+        const after = try residentPagesForTest(path, false);
+        defer t.allocator.free(after);
+        var label: [64]u8 = undefined;
+        const left = cachedPagesForTest(try std.fmt.bufPrint(&label, "reader {d}'s data pages", .{which}), after, data);
+        if (left > 0) std.debug.print("weights load test: reader {d} left {d} B of tensor data cached\n", .{ which, left * page });
+        try t.expectEqual(@as(usize, 0), left);
     }
     // The frozen DeepSeek runner's reader is MLX's cached one: the probe sees what a cached read leaves.
     var w = Weights.init(t.allocator);
