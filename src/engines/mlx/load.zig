@@ -216,7 +216,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     {
         var loop_buf: [4096]u8 = undefined;
         if (loop_launch.launchFor(&loop_buf, params.model_dir)) |lc| {
-            if (!lc.off and (lc.path.len > 0 or lc.depth != null or lc.cd_omega != null or lc.cd_ref != null)) {
+            if (!lc.off and (lc.path.len > 0 or lc.depth != null)) {
                 const pb = params.config.plugin.?;
                 if (!pb.parsed.caps.loop_adapter) {
                     log.err("[loop] {s} ({s}): this model does not support looped-depth adapters\n", .{ params.model_dir, pb.table.name.slice() });

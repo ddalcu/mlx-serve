@@ -1391,7 +1391,7 @@ test "qwen4_exp config: looped pack reports totalVisits layout, cache namespace,
     try testing.expect(p3.cache.layout_namespace.len > "gdn-f32-state-v1".len);
 
     // Partial depth override (T=2) via forwarded cli_loop changes totalVisits and cache namespace.
-    const s_cli2 = try std.fmt.allocPrint(a, "{{\"model_dir\":\"{s}\",\"cli_loop\":{{\"depth\":2,\"cd_omega\":0.15,\"cd_ref\":\"prev\"}}}}", .{pack_dir});
+    const s_cli2 = try std.fmt.allocPrint(a, "{{\"model_dir\":\"{s}\",\"cli_loop\":{{\"depth\":2}}}}", .{pack_dir});
     defer a.free(s_cli2);
     var p2: abi.Parsed = .{};
     try testing.expect(parse(&pd, .of(tiny_text), .of(s_cli2), null, false, &p2).isOk());
@@ -1459,8 +1459,6 @@ test "qwen4_exp config: explicit loop overrides without sidecar fail with LoopMa
         "{\"loopcd\":{\"omega\":0.15}}",
         "{\"loopcd\":{\"ref\":\"first\"}}",
         "{\"cli_loop\":{\"depth\":3}}",
-        "{\"cli_loop\":{\"cd_omega\":0.15}}",
-        "{\"cli_loop\":{\"cd_ref\":\"prev\"}}",
     }) |bad_settings| {
         var p: abi.Parsed = .{};
         const v = parse(&bare_dir, .of(tiny_text), .of(bad_settings), null, false, &p);

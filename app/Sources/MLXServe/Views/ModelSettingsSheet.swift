@@ -357,27 +357,27 @@ struct ModelSettingsSheet: View {
                         .disabled(!loopEffortEnabled)
                     } header: {
                         Text("Loops").font(.app(.body))
-                    } footer: {
-                        Text("Auto-detect reads the model's loop/ folder; Off disables; a custom path points at another sidecar folder. Applies on the next load (unload + reload, no restart).").font(.app(.body))
                     }
                 }
                 if rows.acceptance {
-                Picker("MTP acceptance", selection: Binding(
-                    get: { override.mtpAcceptance?.rawValue ?? "" },
-                    set: { override.mtpAcceptance = MtpAcceptanceChoice(rawValue: $0) })) {
-                    Text("Default").tag("").font(.app(.body))
-                    ForEach(MtpAcceptanceChoice.allCases, id: \.rawValue) { Text(L10n.text($0.label)).tag($0.rawValue) }
-                }
-                }
-                if rows.acceptance {
-                Picker("MTP greedy tail", selection: Binding(
-                    get: { override.mtpGreedyTail.map { $0 ? 1 : 0 } ?? -1 },
-                    set: { override.mtpGreedyTail = $0 < 0 ? nil : $0 == 1 })) {
-                    Text("Default").font(.app(.body)).tag(-1)
-                    Text("On").font(.app(.body)).tag(1)
-                    Text("Off").font(.app(.body)).tag(0)
-                }
-                .help("Sampled requests draft only the first MTP token from the sampler and take the head's argmax after it. Pays with Typical acceptance.")
+                    Section {
+                        Picker("MTP acceptance", selection: Binding(
+                            get: { override.mtpAcceptance?.rawValue ?? "" },
+                            set: { override.mtpAcceptance = MtpAcceptanceChoice(rawValue: $0) })) {
+                            Text("Default").tag("").font(.app(.body))
+                            ForEach(MtpAcceptanceChoice.allCases, id: \.rawValue) { Text(L10n.text($0.label)).tag($0.rawValue) }
+                        }
+                        Picker("MTP greedy tail", selection: Binding(
+                            get: { override.mtpGreedyTail.map { $0 ? 1 : 0 } ?? -1 },
+                            set: { override.mtpGreedyTail = $0 < 0 ? nil : $0 == 1 })) {
+                            Text("Default").font(.app(.body)).tag(-1)
+                            Text("On").font(.app(.body)).tag(1)
+                            Text("Off").font(.app(.body)).tag(0)
+                        }
+                        .help("Sampled requests draft only the first MTP token from the sampler and take the head's argmax after it. Pays with Typical acceptance.")
+                    } header: {
+                        Text("MTP").font(.app(.body))
+                    }
                 }
                 if hasInt8PrefillRoute {
                 Picker("Int8 prefill (lossy)", selection: Binding(

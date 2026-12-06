@@ -57,8 +57,6 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 | `--lora-module ALIAS=SPEC` | off (repeatable) | Serve an adapter as its own model named `ALIAS` beside the base — one resident base model, each alias its own request-time adapter (vLLM-style). Request `"model": "ALIAS"`; aliases appear in `/v1/models`. Same `SPEC[:SCALE]` shape as `--lora`. Adapter requests skip the KV prefix cache and speculative decoding |
 | `--loop DIR\|off` | auto (`<model>/loop/`) | Apply a `qwen4_exp` recurrent-depth loop adapter directory (`loop_adapter_mlx.json` + `.safetensors`), or `off` to disable `<model>/loop/` auto-detection |
 | `--loop-depth N` | sidecar's `num_passes` | Override recurrent loop depth (`1`..`8`); `1` validates the sidecar and runs the stock path; `>= 2` disables batched decode and distributed runs (in-checkpoint MTP still drafts and verifies solo) |
-| `--loopcd-omega F` | sidecar's `loop_cd_omega` | Override `LoopCD-Hidden` extrapolation weight (`>= 0`, `0` disables) |
-| `--loopcd-ref {first,prev}` | sidecar's `loop_cd_ref` | Override `LoopCD-Hidden` reference pass (`first` = pass 0 core exit, `prev` = pass `T-2` core exit) |
 | `--serve` | on unless `--prompt` | Start the HTTP server (implied; kept for older scripts) |
 | `--host ADDR` | `0.0.0.0` | Bind address: an IPv4 address or `localhost` (`0.0.0.0` = all interfaces, `127.0.0.1` = strictly local) |
 | `--port N` | `11234` | Port for the HTTP server |

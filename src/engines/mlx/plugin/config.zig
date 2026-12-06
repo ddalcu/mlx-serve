@@ -566,8 +566,6 @@ test "plugin parse settings: loop and loop_depth forward alongside loopcd with J
     loop_launch.setLaunch("/models/q4", .{
         .path = loop_path,
         .depth = 4,
-        .cd_omega = 0.4,
-        .cd_ref = .prev,
     });
     defer loop_launch.setLaunch("", .{});
 
@@ -582,7 +580,6 @@ test "plugin parse settings: loop and loop_depth forward alongside loopcd with J
     const cli_obj = pf.value.object.get("cli_loop").?.object;
     try testing.expectEqualStrings(loop_path, cli_obj.get("path").?.string);
     try testing.expectEqual(@as(i64, 4), cli_obj.get("depth").?.integer);
-    try testing.expectEqualStrings("prev", cli_obj.get("cd_ref").?.string);
 }
 
 test "plugin claimant: a served type goes to its one claimant; an unserved type or two claimants to legacy" {

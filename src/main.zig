@@ -181,9 +181,6 @@ fn printUsage(io: std.Io) void {
         \\                      (loop_adapter_mlx.json), or "off" to disable
         \\                      auto-detection of <model>/loop/
         \\  --loop-depth <T>    Override recurrent loop depth (1..8)
-        \\  --loopcd-omega <f>  Override LoopCD-Hidden extrapolation weight (>= 0)
-        \\  --loopcd-ref <first|prev>
-        \\                      Override LoopCD-Hidden reference pass
         \\  --serve             Start HTTP server mode (the default unless --prompt)
         \\  --host <ip>         IPv4 bind address or localhost (default: 0.0.0.0 —
         \\                      open to the local network; a future version will
@@ -825,8 +822,6 @@ pub fn main(init: std.process.Init) !void {
     var loop_path_arg: ?[]const u8 = null;
     var loop_off = false;
     var loop_depth_arg: ?u32 = null;
-    var loopcd_omega_arg: ?f32 = null;
-    var loopcd_ref_arg: ?loop_launch.CdRef = null;
     var model_explicit = false;
     // Additional `--model-dir` folders, scanned after the first. Fixed-size:
     // a handful of library folders is the shape this serves, and a bound the
@@ -982,18 +977,6 @@ pub fn main(init: std.process.Init) !void {
             i += 1;
             loop_depth_arg = loop_launch.parseDepth(args[i]) catch {
                 log.err("--loop-depth: expected integer in 1..8, got '{s}'\n", .{args[i]});
-                std.process.exit(1);
-            };
-        } else if (std.mem.eql(u8, args[i], "--loopcd-omega") and i + 1 < args.len) {
-            i += 1;
-            loopcd_omega_arg = loop_launch.parseCdOmega(args[i]) catch {
-                log.err("--loopcd-omega: expected finite number >= 0, got '{s}'\n", .{args[i]});
-                std.process.exit(1);
-            };
-        } else if (std.mem.eql(u8, args[i], "--loopcd-ref") and i + 1 < args.len) {
-            i += 1;
-            loopcd_ref_arg = loop_launch.parseCdRef(args[i]) catch {
-                log.err("--loopcd-ref: expected 'first' or 'prev', got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             };
         } else if (std.mem.eql(u8, args[i], "--port") and i + 1 < args.len) {
@@ -1611,13 +1594,13 @@ pub fn main(init: std.process.Init) !void {
         for (lora_modules[0..lora_module_n]) |m| loraAdmit(io, allocator, m.path) catch |e| loraRefuse(e, m.path);
         lora_stack.setLaunch(model_dir, lora_single, lora_modules[0..lora_module_n]);
     }
-    if (loop_off or loop_path_arg != null or loop_depth_arg != null or loopcd_omega_arg != null or loopcd_ref_arg != null) {
+    if (loop_off or loop_path_arg != null or loop_depth_arg != null) {
         if ((!model_explicit and run_model_dir == null) or model_dir.len == 0) {
-            log.err("--loop / --loop-depth / --loopcd-* need --model <dir> to adapt\n", .{});
+            log.err("--loop / --loop-depth need --model <dir> to adapt\n", .{});
             std.process.exit(1);
         }
-        if (loop_off and (loop_depth_arg != null or loopcd_omega_arg != null or loopcd_ref_arg != null)) {
-            log.warn("--loop off disables the loop adapter; ignoring --loop-depth / --loopcd-*\n", .{});
+        if (loop_off and loop_depth_arg != null) {
+            log.warn("--loop off disables the loop adapter; ignoring --loop-depth\n", .{});
         }
         var resolved_loop_owned: ?[]u8 = null;
         defer if (resolved_loop_owned) |p| allocator.free(p);
@@ -1637,8 +1620,6 @@ pub fn main(init: std.process.Init) !void {
             .path = resolved_loop_path,
             .off = loop_off,
             .depth = loop_depth_arg,
-            .cd_omega = loopcd_omega_arg,
-            .cd_ref = loopcd_ref_arg,
         });
     }
     if (use_default_models_root) serve_mode = true;

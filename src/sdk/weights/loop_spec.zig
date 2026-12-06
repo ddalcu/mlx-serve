@@ -9,8 +9,6 @@ pub const LaunchConfig = struct {
     path: []const u8 = "",
     off: bool = false,
     depth: ?u32 = null,
-    cd_omega: ?f32 = null,
-    cd_ref: ?CdRef = null,
 };
 
 pub const LoopSpec = struct {
@@ -36,12 +34,6 @@ pub fn parseDepth(raw: []const u8) !u32 {
     const d = std.fmt.parseInt(u32, raw, 10) catch return error.LoopDepthInvalid;
     if (d < 1 or d > 8) return error.LoopDepthInvalid;
     return d;
-}
-
-pub fn parseCdOmega(raw: []const u8) !f32 {
-    const w = std.fmt.parseFloat(f32, raw) catch return error.InvalidLoopCd;
-    if (!std.math.isFinite(w) or w < 0) return error.InvalidLoopCd;
-    return w;
 }
 
 pub fn parseCdRef(raw: []const u8) !CdRef {
@@ -79,19 +71,6 @@ pub fn parseForwarded(arena_alloc: std.mem.Allocator, settings_json: []const u8)
             if (dv.integer < 1 or dv.integer > 8) return error.LoopDepthInvalid;
             cli.depth = @intCast(dv.integer);
         };
-        if (co.get("cd_omega")) |wv| {
-            const w: f32 = switch (wv) {
-                .float => |f| @floatCast(f),
-                .integer => |i| @floatFromInt(i),
-                else => return error.InvalidLoopCd,
-            };
-            if (!std.math.isFinite(w) or w < 0) return error.InvalidLoopCd;
-            cli.cd_omega = w;
-        }
-        if (co.get("cd_ref")) |rv| {
-            if (rv != .string) return error.InvalidLoopCd;
-            cli.cd_ref = try parseCdRef(rv.string);
-        }
         out.cli = cli;
     }
     return out;
@@ -209,14 +188,14 @@ pub fn parseSettingsAndCli(
         .off = settings_off and cli_path.len == 0,
         .settings_path = settings_path,
         .depth = (if (cli) |c| c.depth else null) orelse settings_depth,
-        .cd_omega = (if (cli) |c| c.cd_omega else null) orelse settings_omega,
-        .cd_ref = (if (cli) |c| c.cd_ref else null) orelse settings_ref,
+        .cd_omega = settings_omega,
+        .cd_ref = settings_ref,
     };
 }
 
 /// Resolve the active loop adapter spec with precedence:
 /// CLI (`cli`) > `settings_json` (`"loop"`, `"loop_depth"`, `"loopcd"`) > `<model_dir>/loop/loop_adapter_mlx.json`.
-/// Partial CLI overrides (`depth`, `cd_omega`, `cd_ref`) apply even when `--loop` is omitted.
+/// Partial CLI overrides (`depth`) apply even when `--loop` is omitted.
 /// Relative `"loop"` paths in `settings_json` resolve against `model_dir`.
 pub fn resolveLoopSpec(
     allocator: std.mem.Allocator,

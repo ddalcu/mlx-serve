@@ -1,4 +1,4 @@
-//! Shared CLI launch state and spec resolution for looped-depth adapters (`--loop`, `--loop-depth`, `--loopcd-*`).
+//! Shared CLI launch state and spec resolution for looped-depth adapters (`--loop`, `--loop-depth`).
 //! Strictly MLX-free so the host, engine, and MLX-free plugin config units can read it.
 
 const std = @import("std");
@@ -6,12 +6,9 @@ const os_mutex = @import("../util/os_mutex.zig");
 const shared = @import("../util/shared.zig");
 const loop_spec = @import("loop_spec.zig");
 
-pub const CdRef = loop_spec.CdRef;
 pub const LaunchConfig = loop_spec.LaunchConfig;
 pub const LoopSpec = loop_spec.LoopSpec;
 pub const parseDepth = loop_spec.parseDepth;
-pub const parseCdOmega = loop_spec.parseCdOmega;
-pub const parseCdRef = loop_spec.parseCdRef;
 pub const resolveLoopSpec = loop_spec.resolveLoopSpec;
 
 const MAX_PATH = 4096;
@@ -24,8 +21,6 @@ const LaunchState = struct {
     path_len: usize = 0,
     off: bool = false,
     depth: ?u32 = null,
-    cd_omega: ?f32 = null,
-    cd_ref: ?CdRef = null,
 };
 
 pub const launch_shared = shared.Shared(LaunchState, "loop_launch", .{}, @This());
@@ -41,8 +36,6 @@ pub fn setLaunch(model_dir: []const u8, cfg: LaunchConfig) void {
         st.path_len = 0;
         st.off = false;
         st.depth = null;
-        st.cd_omega = null;
-        st.cd_ref = null;
         return;
     }
     if (model_dir.len > MAX_PATH or cfg.path.len > MAX_PATH) @panic("loop_launch: path exceeds MAX_PATH");
@@ -52,8 +45,6 @@ pub fn setLaunch(model_dir: []const u8, cfg: LaunchConfig) void {
     st.path_len = cfg.path.len;
     st.off = cfg.off;
     st.depth = cfg.depth;
-    st.cd_omega = cfg.cd_omega;
-    st.cd_ref = cfg.cd_ref;
 }
 
 /// What the launch configured for a load of `model_dir`, copying `path` into caller-owned `buf`
@@ -64,8 +55,6 @@ pub fn launchFor(buf: []u8, model_dir: []const u8) ?LaunchConfig {
     var path_len: usize = 0;
     var off: bool = false;
     var depth: ?u32 = null;
-    var cd_omega: ?f32 = null;
-    var cd_ref: ?CdRef = null;
     {
         const st = launch_shared.get();
         st.mu.lock();
@@ -78,16 +67,12 @@ pub fn launchFor(buf: []u8, model_dir: []const u8) ?LaunchConfig {
         @memcpy(buf[0..path_len], st.path_buf[0..path_len]);
         off = st.off;
         depth = st.depth;
-        cd_omega = st.cd_omega;
-        cd_ref = st.cd_ref;
     }
     if (!dirMatches(stored_buf[0..stored_len], model_dir)) return null;
     return .{
         .path = buf[0..path_len],
         .off = off,
         .depth = depth,
-        .cd_omega = cd_omega,
-        .cd_ref = cd_ref,
     };
 }
 
@@ -100,8 +85,6 @@ pub fn launchNamespace(buf: []u8, model_dir: []const u8) ?[]const u8 {
     var path_len: usize = 0;
     var off: bool = false;
     var depth: ?u32 = null;
-    var cd_omega: ?f32 = null;
-    var cd_ref: ?CdRef = null;
     {
         const st = launch_shared.get();
         st.mu.lock();
@@ -113,13 +96,11 @@ pub fn launchNamespace(buf: []u8, model_dir: []const u8) ?[]const u8 {
         @memcpy(path_buf[0..path_len], st.path_buf[0..path_len]);
         off = st.off;
         depth = st.depth;
-        cd_omega = st.cd_omega;
-        cd_ref = st.cd_ref;
     }
     if (!dirMatches(stored_buf[0..stored_len], model_dir)) return null;
     if (off or depth == 1) return null;
     const path = path_buf[0..path_len];
-    if (path.len == 0 and depth == null and cd_omega == null and cd_ref == null) return null;
+    if (path.len == 0 and depth == null) return null;
     if (path.len == 0) {
         if (model_dir.len == 0) return null;
         var m_buf: [MAX_PATH + 32]u8 = undefined;
@@ -134,19 +115,6 @@ pub fn launchNamespace(buf: []u8, model_dir: []const u8) ?[]const u8 {
     if (depth) |d| {
         h.update(&.{1});
         h.update(&std.mem.toBytes(d));
-    } else {
-        h.update(&.{0});
-    }
-    if (cd_omega) |w| {
-        // Normalize -0.0 to +0.0 so both hash identically.
-        const nw: f32 = if (w == 0) 0 else w;
-        h.update(&.{1});
-        h.update(&std.mem.toBytes(nw));
-    } else {
-        h.update(&.{0});
-    }
-    if (cd_ref) |r| {
-        h.update(&.{ 1, @intFromEnum(r) });
     } else {
         h.update(&.{0});
     }
@@ -206,15 +174,11 @@ test "loop_launch: setLaunch keys per model_dir" {
         .path = "/abs/loop",
         .off = false,
         .depth = 3,
-        .cd_omega = 0.15,
-        .cd_ref = .first,
     });
     const got = launchFor(&buf1, "/models/base") orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("/abs/loop", got.path);
     try testing.expect(!got.off);
     try testing.expectEqual(@as(?u32, 3), got.depth);
-    try testing.expectEqual(@as(?f32, 0.15), got.cd_omega);
-    try testing.expectEqual(@as(?CdRef, .first), got.cd_ref);
     try testing.expect(launchFor(&buf2, "/models/base/") != null);
     try testing.expect(launchFor(&buf2, "/models/other") == null);
     try testing.expect(launchFor(&small_buf, "/models/base") == null);
@@ -233,7 +197,7 @@ test "loop_launch: setLaunch keys per model_dir" {
     try testing.expect(launchFor(&buf2, "/models/base") == null);
 }
 
-test "loop_launch: launchNamespace changes with depth, omega, and rewritten weights" {
+test "loop_launch: launchNamespace changes with depth and rewritten weights" {
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -257,14 +221,12 @@ test "loop_launch: launchNamespace changes with depth, omega, and rewritten weig
     var b0: [64]u8 = undefined;
     var b1: [64]u8 = undefined;
     var b2: [64]u8 = undefined;
-    var b3: [64]u8 = undefined;
-    var b4: [64]u8 = undefined;
     var b5: [64]u8 = undefined;
     var b6: [64]u8 = undefined;
     var b7: [64]u8 = undefined;
     var b8: [64]u8 = undefined;
 
-    setLaunch("/models/base", .{ .path = dir_a, .depth = 3, .cd_omega = 0.15, .cd_ref = .first });
+    setLaunch("/models/base", .{ .path = dir_a, .depth = 3 });
     const ns0 = launchNamespace(&b0, "/models/base") orelse return error.TestUnexpectedResult;
     try testing.expect(std.mem.startsWith(u8, ns0, "loop-launch-"));
     try testing.expectEqual(@as(usize, "loop-launch-".len + 16), ns0.len);
@@ -274,36 +236,24 @@ test "loop_launch: launchNamespace changes with depth, omega, and rewritten weig
     try testing.expectEqualStrings(ns0, launchNamespace(&b1, "/models/base").?);
 
     // Depth change moves namespace.
-    setLaunch("/models/base", .{ .path = dir_a, .depth = 2, .cd_omega = 0.15, .cd_ref = .first });
+    setLaunch("/models/base", .{ .path = dir_a, .depth = 2 });
     try testing.expect(!std.mem.eql(u8, ns0, launchNamespace(&b2, "/models/base").?));
 
-    // Omega change moves namespace.
-    setLaunch("/models/base", .{ .path = dir_a, .depth = 3, .cd_omega = 0.30, .cd_ref = .first });
-    try testing.expect(!std.mem.eql(u8, ns0, launchNamespace(&b3, "/models/base").?));
-
-    // CdRef change moves namespace.
-    setLaunch("/models/base", .{ .path = dir_a, .depth = 3, .cd_omega = 0.15, .cd_ref = .prev });
-    try testing.expect(!std.mem.eql(u8, ns0, launchNamespace(&b4, "/models/base").?));
-
     // Path change moves namespace.
-    setLaunch("/models/base", .{ .path = dir_b, .depth = 3, .cd_omega = 0.15, .cd_ref = .first });
+    setLaunch("/models/base", .{ .path = dir_b, .depth = 3 });
     try testing.expect(!std.mem.eql(u8, ns0, launchNamespace(&b5, "/models/base").?));
 
     // Partial CLI override without --loop (path == "") returns null when no <model>/loop/loop_adapter_mlx.json exists,
     // and non-null when the in-dir sidecar exists.
     setLaunch("/models/base", .{ .depth = 3 });
     try testing.expect(launchNamespace(&b6, "/models/base") == null);
-    setLaunch("/models/base", .{ .cd_omega = 0.2 });
-    try testing.expect(launchNamespace(&b6, "/models/base") == null);
 
     setLaunch(model_with_sidecar, .{ .depth = 3 });
     const ns_partial = launchNamespace(&b6, model_with_sidecar) orelse return error.TestUnexpectedResult;
     try testing.expect(std.mem.startsWith(u8, ns_partial, "loop-launch-"));
-    setLaunch(model_with_sidecar, .{ .cd_omega = 0.2 });
-    try testing.expect(launchNamespace(&b6, model_with_sidecar) != null);
 
     // Weights size change with unchanged mtime moves namespace.
-    setLaunch("/models/base", .{ .path = dir_a, .depth = 3, .cd_omega = 0.15, .cd_ref = .first });
+    setLaunch("/models/base", .{ .path = dir_a, .depth = 3 });
     const orig_mtime = blk: {
         const f0 = try tmp.dir.openFile(io, "a/loop_adapter_mlx.safetensors", .{ .mode = .read_only });
         defer f0.close(io);
@@ -386,16 +336,14 @@ test "loop_launch: resolveLoopSpec precedence, partial CLI overrides, relative s
     }
 
     // 2. Plain model with no sidecar -> null even with partial CLI overrides.
-    try testing.expect((try resolveLoopSpec(a, .{ .depth = 3, .cd_omega = 0.2 }, "", plain_dir)) == null);
+    try testing.expect((try resolveLoopSpec(a, .{ .depth = 3 }, "", plain_dir)) == null);
 
     // 3. Partial CLI overrides apply over auto-detect when --loop is omitted.
     {
-        var spec = (try resolveLoopSpec(a, .{ .depth = 2, .cd_omega = 0.25, .cd_ref = .prev }, "", model_dir)) orelse return error.TestUnexpectedResult;
+        var spec = (try resolveLoopSpec(a, .{ .depth = 2 }, "", model_dir)) orelse return error.TestUnexpectedResult;
         defer spec.deinit(a);
         try testing.expectEqualStrings(expected_auto, spec.path);
         try testing.expectEqual(@as(?u32, 2), spec.depth);
-        try testing.expectEqual(@as(?f32, 0.25), spec.cd_omega);
-        try testing.expectEqual(@as(?CdRef, .prev), spec.cd_ref);
     }
 
     // 4. Relative path in model-settings.json resolves against model_dir and beats auto-detect; CLI partial overrides win.
@@ -406,14 +354,13 @@ test "loop_launch: resolveLoopSpec precedence, partial CLI overrides, relative s
         try testing.expectEqualStrings(expected_alt, s1.path);
         try testing.expectEqual(@as(?u32, 2), s1.depth);
         try testing.expectEqual(@as(?f32, 0.1), s1.cd_omega);
-        try testing.expectEqual(@as(?CdRef, .prev), s1.cd_ref);
+        try testing.expectEqual(@as(?loop_spec.CdRef, .prev), s1.cd_ref);
 
-        var s2 = (try resolveLoopSpec(a, .{ .depth = 3, .cd_omega = 0.15 }, settings, model_dir)) orelse return error.TestUnexpectedResult;
+        var s2 = (try resolveLoopSpec(a, .{ .depth = 3 }, settings, model_dir)) orelse return error.TestUnexpectedResult;
         defer s2.deinit(a);
         try testing.expectEqualStrings(expected_alt, s2.path);
         try testing.expectEqual(@as(?u32, 3), s2.depth);
-        try testing.expectEqual(@as(?f32, 0.15), s2.cd_omega);
-        try testing.expectEqual(@as(?CdRef, .prev), s2.cd_ref);
+        try testing.expectEqual(@as(?loop_spec.CdRef, .prev), s2.cd_ref);
     }
 
     // 5. settings "loop": "off" / false suppress auto-detect; "auto" falls back; "/abs/path" stays verbatim; CLI --loop beats settings "off".
@@ -454,7 +401,7 @@ test "loop_launch: resolveLoopSpec precedence, partial CLI overrides, relative s
         var s_hid = (try resolveLoopSpec(a, null, "{\"loopcd\":\"hidden\"}", model_dir)) orelse return error.TestUnexpectedResult;
         defer s_hid.deinit(a);
         try testing.expectEqual(@as(?f32, null), s_hid.cd_omega);
-        try testing.expectEqual(@as(?CdRef, null), s_hid.cd_ref);
+        try testing.expectEqual(@as(?loop_spec.CdRef, null), s_hid.cd_ref);
 
         var s_moff = (try resolveLoopSpec(a, null, "{\"loopcd\":{\"mode\":\"off\"}}", model_dir)) orelse return error.TestUnexpectedResult;
         defer s_moff.deinit(a);
@@ -474,22 +421,10 @@ test "loop_launch: resolveLoopSpec precedence, partial CLI overrides, relative s
     try testing.expectError(error.InvalidLoopCd, resolveLoopSpec(a, null, "{\"loopcd\":{\"ref\":\"first\",\"mode\":\"off\"}}", model_dir));
 }
 
-test "loop_launch: CLI flag parsers validate bounds and syntax" {
+test "loop_launch: parseDepth validates bounds and syntax" {
     try testing.expectEqual(@as(u32, 1), try parseDepth("1"));
     try testing.expectEqual(@as(u32, 8), try parseDepth("8"));
     try testing.expectError(error.LoopDepthInvalid, parseDepth("0"));
     try testing.expectError(error.LoopDepthInvalid, parseDepth("9"));
     try testing.expectError(error.LoopDepthInvalid, parseDepth("abc"));
-
-    try testing.expectEqual(@as(f32, 0.0), try parseCdOmega("0"));
-    try testing.expectEqual(@as(f32, 0.15), try parseCdOmega("0.15"));
-    try testing.expectError(error.InvalidLoopCd, parseCdOmega("-0.1"));
-    try testing.expectError(error.InvalidLoopCd, parseCdOmega("nan"));
-    try testing.expectError(error.InvalidLoopCd, parseCdOmega("inf"));
-    try testing.expectError(error.InvalidLoopCd, parseCdOmega("bad"));
-
-    try testing.expectEqual(CdRef.first, try parseCdRef("first"));
-    try testing.expectEqual(CdRef.prev, try parseCdRef("prev"));
-    try testing.expectError(error.InvalidLoopCd, parseCdRef("last"));
-    try testing.expectError(error.InvalidLoopCd, parseCdRef(""));
 }

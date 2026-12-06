@@ -157,7 +157,7 @@ pub const Caps = packed struct(u64) {
     /// `launchFor`) and fails when it cannot. Without it the host refuses a model the launch names adapters for, by
     /// name, before reading a weight: never served bare.
     lora: bool = false,
-    /// The load serves a looped-depth adapter (`--loop`, `--loop-depth`, `--loopcd-*`,
+    /// The load serves a looped-depth adapter (`--loop`, `--loop-depth`,
     /// `sdk/weights/loop_launch.zig`). Without it the host refuses a model the launch names
     /// loop flags for, by name, before reading a weight.
     loop_adapter: bool = false,
