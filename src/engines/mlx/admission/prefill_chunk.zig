@@ -2026,7 +2026,6 @@ fn declaredPrice(rows: u64) u64 {
 // the static width is already the pass.
 test "prefill chunk: a declared pass runs exactly when one pass fits the serving budget; the pin prices it once" {
     const t = std.testing;
-    const system = @import("../../../sdk/util/system.zig");
     var cfg = try model_mod.parseConfigFromJson(t.allocator, model_mod.dsv41_release_config);
     const own = cfg.plugin;
     defer {
