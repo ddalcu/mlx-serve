@@ -1076,11 +1076,31 @@ pub const Generator = struct {
 
     /// Keep `sampling.temperature` aligned with `think_bound` (including a materialized `next_token_id`).
     pub fn syncThinkingTemperature(self: *Generator) void {
+        const pending: ?u32 = if (!self.has_pending_token) self.next_token_id else null;
+        self.syncThinkingTemperatureWithPending(pending);
+    }
+
+    /// Keep `sampling.temperature` aligned with `think_bound` right after `next_token_id` was appended to `generated_ids`.
+    pub fn syncThinkingTemperatureCommitted(self: *Generator) void {
+        self.syncThinkingTemperatureWithPending(null);
+    }
+
+    fn syncThinkingTemperatureWithPending(self: *Generator, pending: ?u32) void {
         const tt = self.sampling.thinking_temperature orelse return;
         const tb = self.sampling.think_bound orelse return;
         tb.observe(self.generated_ids.items);
-        const pending: ?u32 = if (!self.has_pending_token) self.next_token_id else null;
         self.sampling.temperature = if (tb.inThinkAfter(pending)) tt else self.answer_temperature;
+    }
+
+    pub const PipelinedPhaseSplit = struct { trigger_id: u32, alt_temp: f32 };
+
+    /// Trigger token and alternate temperature for the pipelined GPU `where`, or null when inactive.
+    pub fn pipelinedPhaseSplit(self: *const Generator) ?PipelinedPhaseSplit {
+        const tt = self.sampling.thinking_temperature orelse return null;
+        if (tt == self.answer_temperature) return null;
+        const tb = self.sampling.think_bound orelse return null;
+        const trigger_id = tb.flipTriggerId() orelse return null;
+        return .{ .trigger_id = trigger_id, .alt_temp = if (tb.in_think) self.answer_temperature else tt };
     }
 
     /// First index in `drafts` that crosses a thinking-temperature phase boundary, or null.

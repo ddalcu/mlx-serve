@@ -24,7 +24,33 @@ const probsAllPositions = @import("../../sampling/spec_sampling.zig").probsAllPo
 const guardedResidualRows = @import("../../sampling/spec_sampling.zig").guardedResidualRows;
 const seedKey = @import("../../sampling/lazy.zig").seedKey;
 const verifyArgmax = @import("../verify.zig").verifyArgmax;
+const RoundBoundary = struct {
+    accepted: u32,
+    boundary_token: ?u32,
+    observed_limit: u32,
+};
 
+fn mtpRoundBoundary(
+    self: *const Generator,
+    t1: u32,
+    drafts: []const u32,
+    raw_accepted: u32,
+    observed_limit: u32,
+) RoundBoundary {
+    const stop_prefix = mtpStopPrefix(drafts, raw_accepted, if (self.mtp_planner_owned) self.eos_token_ids else &.{});
+    if (stop_prefix.stop) |token| log.debug("[mtp-stop] accepted EOS token={d} accepted={d}->{d}\n", .{ token, raw_accepted, stop_prefix.accepted });
+    var accepted = stop_prefix.accepted;
+    var boundary_token: ?u32 = stop_prefix.stop;
+    if (self.thinkingTempBoundary(t1, drafts[0..accepted])) |idx| {
+        accepted = @intCast(idx);
+        boundary_token = drafts[idx];
+    }
+    return .{
+        .accepted = accepted,
+        .boundary_token = boundary_token,
+        .observed_limit = if (boundary_token != null) accepted else observed_limit,
+    };
+}
 
 pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRoundState) !?DrafterStepResult {
     var failed = false;
@@ -381,22 +407,18 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         greedy_raw = mtpGreedyPrefix(try verify_argmax.ids(st.verify_len), drafts[0..m]);
     }
 
-    const stop_prefix = mtpStopPrefix(drafts, accepted, if (self.mtp_planner_owned) self.eos_token_ids else &.{});
-    if (stop_prefix.stop) |token| log.debug("[mtp-stop] accepted EOS token={d} accepted={d}->{d}\n", .{ token, accepted, stop_prefix.accepted });
-    accepted = stop_prefix.accepted;
-    var boundary_token: ?u32 = stop_prefix.stop;
-    if (self.thinkingTempBoundary(t1, drafts[0..accepted])) |idx| {
-        accepted = @intCast(idx);
-        boundary_token = drafts[idx];
-    }
+    const rb = mtpRoundBoundary(self, t1, drafts, accepted, observed_limit);
+    accepted = rb.accepted;
+    const boundary_token = rb.boundary_token;
     // t1 sits at generated index G, the kept drafts after it, the pending
     // token next: the serial sampler's next draw is the one after that.
     if (self.mtp_serial_accept) self.sampling.draw = self.generated_ids.items.len + accepted + 2;
     const next_pending: u32 = blk: {
         if (boundary_token) |tok_id| break :blk tok_id;
         if (stochastic) {
-            // Pre-sampled [1+m] batch; index at the realized accept.
             if (corr_batch.ctx != null) {
+                // Pre-sampled [1+m] batch; index at the realized accept.
+                try mlx.check(mlx.mlx_array_eval(corr_batch));
                 const d = mlx.mlx_array_data_int32(corr_batch) orelse {
                     return error.MlxArrayDataNull;
                 };
@@ -599,21 +621,21 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
     self.has_last_hidden = true;
     re_new_hidden = .{ .ctx = null };
 
-    self.mtpRoundAcceptObserve(chain.lookup, m, accepted);
+    self.mtpRoundAcceptObserve(chain.lookup, if (boundary_token != null) accepted else m, accepted);
     self.next_token_id = next_pending;
     self.advanceStep(1 + accepted);
 
     if (!chain.lookup) {
-        self.mtpPlannerObserve(if (boundary_token != null) accepted else observed_limit, accepted);
+        self.mtpPlannerObserve(rb.observed_limit, accepted);
         if (!group_planner.enabled() or self.mtp_planner_width == null) {
-            self.updateMtpEvRound(m, accepted);
+            self.updateMtpEvRound(if (boundary_token != null) accepted else m, accepted);
         }
     }
     if (tracing) {
         self.mtp_trace.add(.commit, ph.read());
         ph.reset();
     }
-    try self.mtpPreDraftResolve(allocator, &lazy, accepted == greedy_raw, lazy_planned);
+    try self.mtpPreDraftResolve(allocator, &lazy, accepted == greedy_raw and !self.thinkingTempChangesOn(next_pending), lazy_planned);
     if (tracing) {
         self.mtp_trace.add(.predraft, ph.read());
         self.mtp_gap_watch = io_util.Stopwatch.init(self.timer.io);
@@ -630,4 +652,64 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         .tokens = tokens,
         .accepted_tokens = accepted,
     };
+}
+
+test "mtpRoundBoundary: truncates at thinking phase change and does not score the cut as a planner rejection" {
+    const testing = std.testing;
+    const previous = group_planner.enabled_override;
+    group_planner.enabled_override = true;
+    defer group_planner.enabled_override = previous;
+
+    const OPEN: u32 = 10;
+    const CLOSE: u32 = 11;
+    const EOS: u32 = 2;
+    const forced = [_]u32{CLOSE};
+    const eos_ids = [_]u32{EOS};
+    var tb = @import("../../../../sdk/request/forced.zig").ThinkBound{
+        .budget = std.math.maxInt(u32),
+        .opener_id = OPEN,
+        .closer_id = CLOSE,
+        .forced = &forced,
+        .in_think = true,
+    };
+    var xfm: Transformer = undefined;
+    xfm.mtp_group_calibration = .{};
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.warm = false;
+    gen.sampling = .{ .temperature = 0.9, .thinking_temperature = 0.9, .think_bound = &tb };
+    gen.answer_temperature = 0.6;
+    gen.eos_token_ids = &eos_ids;
+    gen.mtp_planner_width = 4;
+    gen.mtp_planner_owned = true;
+    gen.mtp_planner_probe = false;
+    gen.mtp_planner_probes = 0;
+    gen.mtp_planner_recovery = .{};
+    gen.mtp_planner_recovering = false;
+    gen.completion_tokens = 20;
+    gen.mtp_planner_spec_rounds = 0;
+    gen.mtp_planner_history = .{};
+    gen.mtp_hidden_stale = false;
+
+    // Drafts cross `</think>` at index 1: accepted stops at 1, next_pending becomes `</think>`,
+    // and the planner observes 1/1 (not 1/4), recording zero rejections.
+    const drafts = [_]u32{ 6, CLOSE, 7, 8 };
+    const rb = mtpRoundBoundary(&gen, 5, &drafts, 4, 4);
+    try testing.expectEqual(@as(u32, 1), rb.accepted);
+    try testing.expectEqual(@as(?u32, CLOSE), rb.boundary_token);
+    try testing.expectEqual(@as(u32, 1), rb.observed_limit);
+
+    gen.mtpPlannerObserve(rb.observed_limit, rb.accepted);
+    try testing.expectEqual(@as(u16, 1), gen.mtp_planner_history.trials[0]);
+    try testing.expectEqual(@as(u16, 1), gen.mtp_planner_history.accepted[0]);
+    try testing.expectEqual(@as(u16, 0), gen.mtp_planner_history.trials[1]);
+    try testing.expectEqual(@as(u16, 0), gen.mtp_planner_history.accepted[1]);
+
+    // Earlier `</think>` beats a later EOS in the same chunk; earlier EOS beats a later `</think>`.
+    const close_before_eos = mtpRoundBoundary(&gen, 5, &.{ 6, CLOSE, 7, EOS }, 4, 4);
+    try testing.expectEqual(@as(u32, 1), close_before_eos.accepted);
+    try testing.expectEqual(@as(?u32, CLOSE), close_before_eos.boundary_token);
+    const eos_before_close = mtpRoundBoundary(&gen, 5, &.{ 6, EOS, CLOSE, 8 }, 4, 4);
+    try testing.expectEqual(@as(u32, 1), eos_before_close.accepted);
+    try testing.expectEqual(@as(?u32, EOS), eos_before_close.boundary_token);
 }

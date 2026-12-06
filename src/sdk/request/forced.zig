@@ -79,6 +79,14 @@ pub const ThinkBound = struct {
         return null;
     }
 
+    /// Single token ID that flips `in_think` on the very next token, or null if no single token can.
+    pub fn flipTriggerId(self: *const ThinkBound) ?u32 {
+        if (self.in_think) return self.closer_id;
+        if (self.opener_seen) return self.opener_next;
+        if (self.opener_next == null) return self.opener_id;
+        return null;
+    }
+
     pub fn due(self: *const ThinkBound) bool {
         return !self.fired and self.in_think and self.count >= self.budget;
     }
@@ -207,4 +215,10 @@ test "ThinkBound: inThinkAfter and phaseChangeIndex track bare and two-token pha
     try testing.expect(!gemma.inThinkAfter(null));
     try testing.expect(gemma.inThinkAfter(THOUGHT));
     try testing.expect(!gemma.inThinkAfter(9));
+    try testing.expectEqual(@as(?u32, CLOSE), bare.flipTriggerId());
+    bare.in_think = false;
+    try testing.expectEqual(@as(?u32, OPEN), bare.flipTriggerId());
+    try testing.expectEqual(@as(?u32, THOUGHT), gemma.flipTriggerId());
+    gemma.opener_seen = false;
+    try testing.expectEqual(@as(?u32, null), gemma.flipTriggerId());
 }
