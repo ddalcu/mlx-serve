@@ -40,7 +40,7 @@ pub const LoraSet = struct {
                 stack.deinit();
                 return switch (e) {
                     error.BadLoraPath => Verdict.refuse(.unsupported, "'lora_path'/'lora_paths' must be absolute path(s) to .safetensors file(s)"),
-                    else => Verdict.refuse(.unsupported, "failed to load a LoRA file"),
+                    else => if (lora.lokrRefusal(e)) |why| Verdict.named(.unsupported, why) else Verdict.refuse(.unsupported, "failed to load a LoRA file"),
                 };
             };
             stack.files[stack.count] = file;

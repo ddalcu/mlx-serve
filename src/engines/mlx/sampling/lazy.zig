@@ -135,6 +135,58 @@ pub fn sampleTokenLazy(logits_in: mlx.mlx_array, sampling: SamplingParams, s: ml
     return sampled; // Shape [1], lazy
 }
 
+/// Lazy sample that switches temperature on the GPU if `pending_token == trigger_id`,
+/// keeping the pipelined serial step stall-free across thinking-phase boundaries.
+pub fn sampleTokenLazySplit(
+    logits_in: mlx.mlx_array,
+    cur_sampling: SamplingParams,
+    alt_temp: f32,
+    pending_token: mlx.mlx_array,
+    trigger_id: u32,
+    s: mlx.mlx_stream,
+) mlx.mlx_array {
+    var alt_sampling = cur_sampling;
+    alt_sampling.temperature = alt_temp;
+    const cur_raw = sampleTokenLazy(logits_in, cur_sampling, s);
+    defer _ = mlx.mlx_array_free(cur_raw);
+    const alt_raw = sampleTokenLazy(logits_in, alt_sampling, s);
+    defer _ = mlx.mlx_array_free(alt_raw);
+
+    const one = [_]c_int{1};
+    var cur_1d = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cur_1d);
+    _ = mlx.mlx_reshape(&cur_1d, cur_raw, &one, 1, s);
+    var cur_u32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cur_u32);
+    _ = mlx.mlx_astype(&cur_u32, cur_1d, .uint32, s);
+
+    var alt_1d = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(alt_1d);
+    _ = mlx.mlx_reshape(&alt_1d, alt_raw, &one, 1, s);
+    var alt_u32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(alt_u32);
+    _ = mlx.mlx_astype(&alt_u32, alt_1d, .uint32, s);
+
+    var pend_1d = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pend_1d);
+    _ = mlx.mlx_reshape(&pend_1d, pending_token, &one, 1, s);
+    var pend_u32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pend_u32);
+    _ = mlx.mlx_astype(&pend_u32, pend_1d, .uint32, s);
+
+    const trig_val: u32 = trigger_id;
+    const trig_arr = mlx.mlx_array_new_data(&trig_val, &one, 1, .uint32);
+    defer _ = mlx.mlx_array_free(trig_arr);
+
+    var is_flip = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(is_flip);
+    _ = mlx.mlx_equal(&is_flip, pend_u32, trig_arr, s);
+
+    var out = mlx.mlx_array_new();
+    _ = mlx.mlx_where(&out, is_flip, alt_u32, cur_u32, s);
+    return out;
+}
+
 pub var sample_rows_evals: u64 = 0;
 
 /// One sampling eval for every row of a batched tick. Homogeneous unseeded rows
@@ -553,4 +605,61 @@ test "keyed sampling draws the softmax distribution" {
         counts[@intCast(v)] += 1;
     }
     for (probs, counts) |p, c| try testing.expect(@abs(@as(f32, @floatFromInt(c)) / @as(f32, @floatFromInt(n)) - p) < 0.03);
+}
+
+test "sampleTokenLazySplit: selects answer temperature on the GPU when pending_token closes thinking" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const CLOSE: u32 = 11;
+    // Token 0 leads slightly so greedy always picks 0, while T=2.0 spreads across all 32 tokens.
+    var logv: [32]f32 = @splat(1.9);
+    logv[0] = 2.0;
+    const logits = mlx.mlx_array_new_data(&logv, &[_]c_int{ 1, 1, 32 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(logits);
+
+    const think_tok: u32 = 5;
+    const pend_think = mlx.mlx_array_new_data(&think_tok, &[_]c_int{1}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(pend_think);
+    const pend_close = mlx.mlx_array_new_data(&CLOSE, &[_]c_int{1}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(pend_close);
+
+    // Thinking T=2.0 -> Answer T=0.0 (greedy): inside think draws non-zero; right after </think> always picks 0.
+    var non_zero_think: u32 = 0;
+    for (0..64) |d| {
+        const sp: SamplingParams = .{ .temperature = 2.0, .seed = 7, .draw = d };
+        const tok_think = sampleTokenLazySplit(logits, sp, 0.0, pend_think, CLOSE, s);
+        defer _ = mlx.mlx_array_free(tok_think);
+        try mlx.check(mlx.mlx_array_eval(tok_think));
+        var vt: i32 = -1;
+        try mlx.check(mlx.mlx_array_item_int32(&vt, tok_think));
+        if (vt != 0) non_zero_think += 1;
+
+        const tok_ans = sampleTokenLazySplit(logits, sp, 0.0, pend_close, CLOSE, s);
+        defer _ = mlx.mlx_array_free(tok_ans);
+        try mlx.check(mlx.mlx_array_eval(tok_ans));
+        var va: i32 = -1;
+        try mlx.check(mlx.mlx_array_item_int32(&va, tok_ans));
+        try testing.expectEqual(@as(i32, 0), va);
+    }
+    try testing.expect(non_zero_think > 20);
+
+    // Reverse: Thinking T=0.0 (greedy) -> Answer T=2.0: inside think always picks 0; right after </think> draws non-zero.
+    var non_zero_ans: u32 = 0;
+    for (0..64) |d| {
+        const sp: SamplingParams = .{ .temperature = 0.0, .seed = 19, .draw = d };
+        const tok_think = sampleTokenLazySplit(logits, sp, 2.0, pend_think, CLOSE, s);
+        defer _ = mlx.mlx_array_free(tok_think);
+        try mlx.check(mlx.mlx_array_eval(tok_think));
+        var vt: i32 = -1;
+        try mlx.check(mlx.mlx_array_item_int32(&vt, tok_think));
+        try testing.expectEqual(@as(i32, 0), vt);
+
+        const tok_ans = sampleTokenLazySplit(logits, sp, 2.0, pend_close, CLOSE, s);
+        defer _ = mlx.mlx_array_free(tok_ans);
+        try mlx.check(mlx.mlx_array_eval(tok_ans));
+        var va: i32 = -1;
+        try mlx.check(mlx.mlx_array_item_int32(&va, tok_ans));
+        if (va != 0) non_zero_ans += 1;
+    }
+    try testing.expect(non_zero_ans > 20);
 }

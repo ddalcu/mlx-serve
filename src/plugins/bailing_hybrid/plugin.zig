@@ -8,7 +8,6 @@ const abi = @import("../../abi/plugin.zig");
 const sdk = @import("../../sdk/root.zig");
 const host = @import("../../sdk/bases/kda_hybrid/host.zig");
 const trunk = @import("../../sdk/bases/kda_hybrid/trunk.zig");
-const builtin_formats = @import("../../sdk/bases/kda_hybrid/builtin_formats.zig");
 const sdk_bill = @import("../../sdk/bill/prefill.zig");
 const dq_gemm = @import("../../sdk/blocks/linear/prefill_dq_gemm.zig");
 const residual_norm = @import("../../sdk/blocks/norms/residual_norm.zig");
@@ -102,7 +101,7 @@ pub fn prefillBytes(p: *const abi.Parsed, seq: u64, chunk: u32, kv_bits: u8, _: 
 
 /// The trunk, then the launch's `--lora` adapter on it (`lora.zig`); an adapter that does not fit fails the load.
 fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque {
-    const mp = host.load(plugin.name, ctx, .{ .exl3 = &builtin_formats.exl3 }, out) orelse return null;
+    const mp = host.load(plugin.name, ctx, .{}, out) orelse return null;
     ling_lora.attach(host.of(mp), ctx.model_dir.slice()) catch |e| {
         out.* = abi.Verdict.named(.failed, @errorName(e));
         host.unload(mp);

@@ -9,11 +9,16 @@ import type { Model } from "../core/models";
 import { MediaRun } from "./media-run.svelte";
 export type Canvas = { width: number; height: number; label: string; };
 /** `guidanceDefault`/`negativeDefault`: the server's CFG when omitted, and the tags the authors recommend. */
-export type Profile = { family: string; edit: boolean; variation: boolean; guidance: boolean; guidanceDefault: number; negativeDefault: string; transparent: boolean; weights: number; fixed: boolean; quality: number[]; defaultSteps: number; alignment: number; min: number; max: number; resolutions: Canvas[]; };
+export type Profile = { family: string; edit: boolean; variation: boolean; guidance: boolean; guidanceDefault: number; negativeDefault: string; transparent: boolean; weights: number; fixed: boolean; quality: number[]; defaultSteps: number; maxSteps: number; alignment: number; min: number; max: number; resolutions: Canvas[]; };
 /**
  * Pinned Swift presets win over broad family metadata (notably undistilled base Klein).
  * Unknown architectures retain basic generation only, never guessed controls.
  */
+function supportsImagePreview(model: Model | undefined): boolean {
+  if (!model?.capabilities.includes("image")) return false;
+  const arch = model.architecture ?? "";
+  return !arch.startsWith("mage_flow") && arch !== "mageflow";
+}
 function imageProfile(model: Model | undefined): Profile | null {
   if (!model?.capabilities.includes("image")) return null;
   const arch = model.architecture ?? "";
@@ -38,10 +43,13 @@ function imageProfile(model: Model | undefined): Profile | null {
   const mage = family === "mage",
     qwen = family === "qwen",
     moss = family === "moss",
-    flux = family === "flux";
+    flux = family === "flux",
+    raw = arch === "krea2_raw"; // Krea 2's undistilled base: real CFG over Krea's 52 steps
   const quality = mage
     ? [4, 4, 4, 4]
-    : base || qwen || moss
+    : raw
+      ? [28, 52, 64, 80]
+      : base || qwen || moss
       ? [20, 30, 40, 50]
       : flux
         ? [4, 8, 12, 20]
@@ -50,14 +58,15 @@ function imageProfile(model: Model | undefined): Profile | null {
     family,
     edit: flux || (mage && /mage-?flow-edit/.test(id)),
     variation: !mage && !moss,
-    guidance: base || qwen || moss,
-    guidanceDefault: moss ? 3 : 1,
+    guidance: base || qwen || moss || raw,
+    guidanceDefault: moss ? 3 : raw ? 4.5 : 1,
     negativeDefault: moss ? "nsfw, worst quality, bad anatomy, watermark, jpeg artifact" : "",
     transparent: qwen,
     weights: flux ? 3 : family === "krea" ? 12 : 0,
     fixed: mage,
     quality,
     defaultSteps: quality[moss ? 3 : qwen ? 2 : 1],
+    maxSteps: raw ? 100 : 50,
     alignment: flux ? 32 : 16,
     min: 256,
     max: flux ? 1536 : 2048,
@@ -88,6 +97,7 @@ function imageDefaults(model: Model | undefined) {
     guidance: p?.guidanceDefault ?? 1,
     negative: p?.negativeDefault ?? "",
     transparent: false,
+    preview: false,
     advanced: false,
   };
 }
@@ -195,7 +205,11 @@ function buildImageRequest(model: Model, d: ImageDraft, refs: { base64: string; 
     throw Error(
       t("Seed must be a non-negative whole number, or empty for random."),
     );
-  const body = { model: model.id, prompt: d.prompt, seed };
+  const body: ImageRequest = { model: model.id, prompt: d.prompt, seed };
+  if (supportsImagePreview(model) && d.preview) {
+    body.preview = true;
+    body.preview_max_side = 256;
+  }
   const p = imageProfile(model);
   if (!p) return body;
   const editing = p.edit && (d.mode === "edit" || !p.variation);
@@ -203,7 +217,7 @@ function buildImageRequest(model: Model, d: ImageDraft, refs: { base64: string; 
     throw Error(t("Use at most four images (source plus three references)."));
    const request: ImageRequest = {
     ...body,
-    steps: bounded(d.steps, 1, 50, t("Steps")),
+    steps: bounded(d.steps, 1, p.maxSteps, t("Steps")),
   };
   if (!Number.isInteger(d.steps))
     throw Error(t("Steps must be a whole number."));
@@ -248,6 +262,7 @@ function buildImageRequest(model: Model, d: ImageDraft, refs: { base64: string; 
 class ImageController extends MediaRun<LibraryInput & { id?: string; elapsedMs: number }> {
   protected readonly busy = t("An image request is already running.");
   protected readonly saveFailed = N("Not saved in this browser: %@. Download the image or retry saving.");
+  preview = $state<Record<string, unknown> | null>(null);
   request: typeof generateImage;
 
   constructor(library: Pick<Library, "add">, generate: typeof generateImage = generateImage) {
@@ -255,15 +270,28 @@ class ImageController extends MediaRun<LibraryInput & { id?: string; elapsedMs: 
     this.request = generate;
   }
 
+  cancel() {
+    super.cancel();
+    this.preview = null;
+  }
+
   async generate(client: Client, body: ImageRequest, server: string) {
     const run = this.begin(Number(body.steps) || 0);
+    this.preview = null;
     try {
-      const result = await this.request(client, body, { signal: run.signal, onProgress: this.progress(run) });
+      const result = await this.request(client, body, {
+        signal: run.signal,
+        onProgress: this.progress(run, (e) => {
+          if (typeof e.preview === "string") this.preview = e;
+        }),
+      });
       if (this.run !== run || run.signal.aborted) return;
+      this.preview = null;
       await this.complete({ type: "image", model: body.model ?? "", server, prompt: body.prompt, blob: result.blob, createdAt: Date.now(), elapsedMs: result.elapsedMs });
     } catch (e) {
       this.fail(run, e);
     } finally {
+      if (this.run === run) this.preview = null;
       this.end(run);
     }
   }
@@ -279,4 +307,4 @@ function insertImageMarker(marker: string, text: string, start: number = text.le
   return { text: prefix + after, cursor: prefix.length };
 }
 
-export { imageProfile, imageDefaults, resolveCanvas, sourceCanvases, randomSeed, buildImageRequest, ImageController, insertImageMarker };
+export { imageProfile, supportsImagePreview, imageDefaults, resolveCanvas, sourceCanvases, randomSeed, buildImageRequest, ImageController, insertImageMarker };

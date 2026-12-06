@@ -60,6 +60,10 @@ pub fn dsparkArmFor(sampling: SamplingParams, logprobs_n: u32) DsparkArm {
         logprobs_n == 0;
     if (!clean) return .off;
     const greedy = sampling.temperature < 0.01 or sampling.top_k == 1;
+    // DSpark latches greedy vs stochastic once at init, so an armed phase temp that crosses 0.01 stays serial.
+    if (sampling.think_bound != null) if (sampling.thinking_temperature) |tt| {
+        if (sampling.top_k != 1 and (tt < 0.01) != (sampling.temperature < 0.01)) return .off;
+    };
     if (greedy) return .greedy;
     return .stochastic;
 }
@@ -1281,6 +1285,14 @@ test "dsparkArmFor: greedy and stochastic arms gate on clean sampling" {
     try testing.expectEqual(Generator.DsparkArm.off, Generator.dsparkArmFor(.{ .temperature = 0.6 }, 5));
     var c: Constraint = undefined;
     try testing.expectEqual(Generator.DsparkArm.off, Generator.dsparkArmFor(.{ .temperature = 0.6, .constraint = &c }, 0));
+    // Phase temperature stays stochastic when both phases are sampled, falls back serial if armed and crossing 0.01,
+    // and leaves greedy requests unaffected when no think bound is armed.
+    const forced = [_]u32{11};
+    var tb = @import("../../../sdk/request/forced.zig").ThinkBound{ .budget = 100, .opener_id = 10, .closer_id = 11, .forced = &forced, .in_think = true };
+    try testing.expectEqual(Generator.DsparkArm.stochastic, Generator.dsparkArmFor(.{ .temperature = 0.6, .thinking_temperature = 0.9, .think_bound = &tb }, 0));
+    try testing.expectEqual(Generator.DsparkArm.off, Generator.dsparkArmFor(.{ .temperature = 0.6, .thinking_temperature = 0.0, .think_bound = &tb }, 0));
+    try testing.expectEqual(Generator.DsparkArm.off, Generator.dsparkArmFor(.{ .temperature = 0.0, .thinking_temperature = 0.9, .think_bound = &tb }, 0));
+    try testing.expectEqual(Generator.DsparkArm.greedy, Generator.dsparkArmFor(.{ .temperature = 0.0, .thinking_temperature = 0.9 }, 0));
 }
 
 test "dsv4: stochastic dspark engages at sampled temperature and keeps the exit invariant (DSV4_MINI)" {

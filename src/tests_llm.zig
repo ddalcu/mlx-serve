@@ -1,6 +1,5 @@
 //! Split unit-test root: LLM model plugins, clef, proof/served tests and model conformance.
 
-// pub: Sushi's EXL3 module (src/sdk/quant/exl3/sushi) reaches these through its host root.
 pub const mlx = @import("mlx/ffi.zig");
 pub const io_util = @import("sdk/util/io_util.zig");
 pub const log = @import("sdk/util/log.zig");
@@ -51,6 +50,7 @@ test {
     _ = @import("plugins/qwen3_asr/proof_test.zig");
     _ = @import("plugins/qwen3_5/proof_test.zig");
     _ = @import("plugins/qwen3_5/served_test.zig");
+    _ = @import("plugins/qwen3_5/bidirectional_test.zig");
     _ = @import("plugins/qwen3_5/mtp_test.zig");
     _ = @import("plugins/qwen3_5/ane_test.zig");
     _ = @import("plugins/qwen3_5/streamed_test.zig");

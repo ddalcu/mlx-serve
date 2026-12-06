@@ -5,6 +5,7 @@
   import ModelChooser from "../components/ModelChooser.svelte";
   import RewriteDialog from "../components/RewriteDialog.svelte";
   import type { App } from "../lib/app.svelte";
+  import { livePreviewUrl } from "../lib/core/media";
   import { download } from "../lib/download";
   import { t } from "../lib/i18n/i18n";
   import { videoPrompts } from "../lib/state/video-presets";
@@ -39,10 +40,7 @@
   let audioUrl = $state("");
   let now = $state(Date.now());
   const mp4 = $derived(!!c.result?.blob.type.includes("mp4"));
-  const live = $derived.by(() => {
-    const preview = c.preview?.preview;
-    return typeof preview === "string" && preview.length < 2 * 1024 * 1024 && /^[A-Za-z0-9+/]+=*$/.test(preview) ? "data:image/jpeg;base64," + preview : "";
-  });
+  const live = $derived(livePreviewUrl(c.preview));
   const elapsed = $derived.by(() => {
     const seconds = (now - c.started) / 1000;
     return t("%@ s elapsed%@", [Math.floor(seconds), c.step > 0 && c.total > c.step ? t(" · ~%@ s remaining", [Math.ceil((seconds / c.step) * (c.total - c.step))]) : ""]);

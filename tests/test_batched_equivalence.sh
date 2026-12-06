@@ -275,10 +275,10 @@ if [ "$up" != "1" ]; then
 fi
 
 # A raw prompt (no chat template, so a thinking model answers in text whose logprobs are reported): the serial
-# reference first, alone, with its top-2 logprobs for the near-tie acquittal; then the same prompt twice at once.
+# reference first, alone, with its top-10 logprobs for the near-tie acquittal; then the same prompt twice at once.
 RAW_PAYLOAD=$(python3 -c "import json; print(json.dumps({'prompt': 'The river Po rises in the Cottian Alps and flows east across northern Italy, through Turin, past Piacenza and Cremona, and on to the Adriatic. Along its banks', 'max_tokens': $FIRST_N_TOKENS + 10, 'temperature': 0, 'stream': False}))")
 RAW_SERIAL=$(mktemp)
-python3 -c "import json,sys; d=json.loads(sys.argv[1]); d['logprobs']=2; print(json.dumps(d))" "$RAW_PAYLOAD" |
+python3 -c "import json,sys; d=json.loads(sys.argv[1]); d['logprobs']=10; print(json.dumps(d))" "$RAW_PAYLOAD" |
     curl -s -m 180 -X POST -H "Content-Type: application/json" -d @- "$BASE/v1/completions" > "$RAW_SERIAL"
 CONC_A=$(mktemp); CONC_B=$(mktemp)
 echo "$RAW_PAYLOAD" | curl -s -m 180 -X POST -H "Content-Type: application/json" -d @- "$BASE/v1/completions" > "$CONC_A" &
@@ -300,30 +300,37 @@ fi
 # hybrid's prefix-cache restore adds its own class): a divergence at a serial near-tie is acquitted, wider is a bug.
 TIE_NATS=0.15
 # inkling2's batched rows round apart from a solo row upstream of its experts (its verify rows' class): its parity bar.
-[ "$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]+'/config.json')).get('model_type',''))" "$MODEL")" = "inkling2_loop" ] && TIE_NATS=0.75
+# A Gemma 4 pack with experts too: two rows take other matmul kernels than one, ahead of its router.
+[ "$(python3 -c "import json,sys; c=json.load(open(sys.argv[1]+'/config.json')); t=c.get('text_config') or c; print(int(c.get('model_type')=='inkling2_loop' or (c.get('model_type','').startswith('gemma4') and (t.get('num_experts') or 0) > 0)))" "$MODEL")" = 1 ] && TIE_NATS=0.75
 
 check_conc_against_serial() {
     local label="$1" serial_file="$2" conc_file="$3"
     local verdict
-    verdict=$(python3 - "$serial_file" "$conc_file" "$FIRST_N_TOKENS" "$TIE_NATS" "$BASE" <<'PYEOF'
-import json, sys, urllib.request
+    verdict=$(python3 - "$serial_file" "$conc_file" "$FIRST_N_TOKENS" "$TIE_NATS" <<'PYEOF'
+import json, sys
 serial = json.load(open(sys.argv[1]))["choices"][0]
-conc = json.load(open(sys.argv[2]))["choices"][0]["text"]
-n, tie, base = int(sys.argv[3]), float(sys.argv[4]), sys.argv[5]
-def toks(text):
-    req = urllib.request.Request(base + "/tokenize", json.dumps({"content": text}).encode(), {"Content-Type": "application/json"})
-    return json.load(urllib.request.urlopen(req))["tokens"]
-a, b = toks(serial["text"]), toks(conc)
-if not a or not b:
+conc = json.load(open(sys.argv[2]))["choices"][0]["text"].encode()
+n, tie = int(sys.argv[3]), float(sys.argv[4])
+lp = serial["logprobs"]
+st, offs = serial["text"].encode(), lp["text_offset"]
+if not st or not conc:
     print("EMPTY"); raise SystemExit
-for i in range(min(n, len(a), len(b))):
-    if a[i] != b[i]:
-        top = sorted((serial["logprobs"]["top_logprobs"][i] or {}).values(), reverse=True)
-        gap = top[0] - top[1] if len(top) > 1 else 99.0
-        print(f"{'TIE' if gap <= tie else 'DIFF'} at index {i}: single={a[i]} concurrent={b[i]} (serial top-2 gap {gap:.3f} nats, bound {tie})")
-        break
-else:
-    print("OK")
+# The first n generated tokens, read on the serial run's own token boundaries (re-tokenizing merges a token the
+# concurrent run took with the next one).
+end = offs[n] if len(offs) > n else len(st)
+c = next((k for k in range(min(end, len(conc))) if st[k] != conc[k]), None)
+if c is None and len(conc) >= end:
+    print("OK"); raise SystemExit
+c = len(conc) if c is None else c
+i = max(k for k in range(len(offs)) if offs[k] <= c)
+alts = lp["top_logprobs"][i] or {}
+rest = conc[offs[i]:]
+# Acquitted only when the concurrent text takes another of serial's candidates there, within the bound of its top.
+cands = [t for t in alts if t != lp["tokens"][i] and rest.startswith(t.encode())]
+alt = max(cands, key=lambda t: len(t.encode()), default=None)
+gap = max(alts.values()) - alts[alt] if alt is not None else 99.0
+why = f"took {alt!r}, {gap:.3f} nats under serial's top" if alt is not None else "took none of serial's top 10"
+print(f"{'TIE' if gap <= tie else 'DIFF'} at token {i}: serial {lp['tokens'][i]!r}, concurrent {rest[:12].decode(errors='replace')!r} ({why}, bound {tie})")
 PYEOF
 )
     case "$verdict" in
@@ -463,9 +470,9 @@ pathlib.Path(out_a).write_text(json.dumps({"prompt": make_prompt(2100, "Along it
 pathlib.Path(out_b).write_text(json.dumps({"prompt": make_prompt(2350, "Past its quiet reeds"), "max_tokens": max_toks, "temperature": 0, "stream": False}))
 PYEOF
 
-    python3 -c "import json,sys; d=json.load(open(sys.argv[1])); d['logprobs']=2; print(json.dumps(d))" "$pa" |
+    python3 -c "import json,sys; d=json.load(open(sys.argv[1])); d['logprobs']=10; print(json.dumps(d))" "$pa" |
         curl -s -m 240 -X POST -H "Content-Type: application/json" -d @- "$BASE/v1/completions" > "$sa"
-    python3 -c "import json,sys; d=json.load(open(sys.argv[1])); d['logprobs']=2; print(json.dumps(d))" "$pb" |
+    python3 -c "import json,sys; d=json.load(open(sys.argv[1])); d['logprobs']=10; print(json.dumps(d))" "$pb" |
         curl -s -m 240 -X POST -H "Content-Type: application/json" -d @- "$BASE/v1/completions" > "$sb"
 
     curl -s -m 240 -X POST -H "Content-Type: application/json" -d @"$pa" "$BASE/v1/completions" > "$ca" &

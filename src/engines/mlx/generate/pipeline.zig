@@ -10,7 +10,7 @@ const ssmRestore = transformer_mod.ssmRestore;
 const Generator = @import("generator.zig").Generator;
 const applyPenalties = @import("../sampling/filters.zig").applyPenalties;
 const sampleTokenLazy = @import("../sampling/lazy.zig").sampleTokenLazy;
-
+const sampleTokenLazySplit = @import("../sampling/lazy.zig").sampleTokenLazySplit;
 
 /// One pipelined step's recurrent state: the position it describes and a refcount snapshot per layer.
 pub const SsmLag = struct {
@@ -59,6 +59,7 @@ pub fn drainPipelineForBatch(self: *Generator, allocator: std.mem.Allocator) !?u
     const token = self.next_token_id;
     self.advanceStep(1);
     try self.generated_ids.append(allocator, token);
+    self.syncThinkingTemperatureCommitted();
 
     const step_logits = self.pending_logits;
     self.has_pending_logits = false;
@@ -78,14 +79,25 @@ pub fn drainPipelineForBatch(self: *Generator, allocator: std.mem.Allocator) !?u
 /// The ONE lazy sampler for a slot's own draws: advances the seed draw index.
 pub fn sampleLazy(self: *Generator, logits: mlx.mlx_array) mlx.mlx_array {
     defer self.sampling.draw +%= 1;
-    if (self.sampling.penalized() and self.generated_ids.items.len > 0) {
-        var pen = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(pen);
+    var pen: mlx.mlx_array = .{ .ctx = null };
+    defer if (pen.ctx != null) {
+        _ = mlx.mlx_array_free(pen);
+    };
+    const effective = if (self.sampling.penalized() and self.generated_ids.items.len > 0) blk: {
+        pen = mlx.mlx_array_new();
         if (applyPenalties(&pen, logits, self.generated_ids.items, self.sampling, self.xfm.s)) |_| {
-            return sampleTokenLazy(pen, self.sampling, self.xfm.s);
-        } else |err| log.warn("[sampling] repeat penalty failed ({s}); this draw is unpenalized\n", .{@errorName(err)});
-    }
-    return sampleTokenLazy(logits, self.sampling, self.xfm.s);
+            break :blk pen;
+        } else |err| {
+            _ = mlx.mlx_array_free(pen);
+            pen = .{ .ctx = null };
+            log.warn("[sampling] repeat penalty failed ({s}); this draw is unpenalized\n", .{@errorName(err)});
+            break :blk logits;
+        }
+    } else logits;
+    if (self.has_pending_token) if (self.pipelinedPhaseSplit()) |split| {
+        return sampleTokenLazySplit(effective, self.sampling, split.alt_temp, self.pending_token, split.trigger_id, self.xfm.s);
+    };
+    return sampleTokenLazy(effective, self.sampling, self.xfm.s);
 }
 
 /// The token the next publish emits; a pipelined one is resolved now (one sync).
@@ -136,6 +148,7 @@ pub fn drainPipelineForSpec(self: *Generator, allocator: std.mem.Allocator) !Dra
     const token = self.next_token_id;
     self.advanceStep(1);
     try self.generated_ids.append(allocator, token);
+    self.syncThinkingTemperatureCommitted();
 
     const step_logits = self.pending_logits;
     self.has_pending_logits = false;
@@ -288,4 +301,72 @@ pub fn rollbackSsmTo(self: *Generator, pos: usize) bool {
         return true;
     }
     return false;
+}
+
+test "Generator.sampleLazy: scripted think block samples first answer token at answer temperature while pipelined" {
+    const testing = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const OPEN: u32 = 10;
+    const CLOSE: u32 = 11;
+    const forced = [_]u32{CLOSE};
+    var tb = @import("../../../sdk/request/forced.zig").ThinkBound{
+        .budget = std.math.maxInt(u32),
+        .opener_id = OPEN,
+        .closer_id = CLOSE,
+        .forced = &forced,
+        .in_think = true,
+    };
+    var xfm: transformer_mod.Transformer = undefined;
+    xfm.s = s;
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.sampling = .{ .temperature = 2.0, .thinking_temperature = 2.0, .think_bound = &tb, .seed = 41 };
+    gen.answer_temperature = 0.0;
+    gen.generated_ids = .empty;
+    defer gen.generated_ids.deinit(testing.allocator);
+    gen.has_pending_token = true;
+    gen.next_token_id = 0;
+
+    var logv: [32]f32 = @splat(1.9);
+    logv[0] = 2.0;
+    const logits = mlx.mlx_array_new_data(&logv, &[_]c_int{ 1, 1, 32 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(logits);
+
+    // Scripted think tokens [5, 6, 7] followed by lazy pending_token = </think>:
+    // while still inside thinking, draws spread across the vocab at T=2.0; on the tick where
+    // `pending_token` is lazy `</think>`, the first answer token switches to greedy T=0.0 and picks 0.
+    try gen.generated_ids.appendSlice(testing.allocator, &.{ 5, 6 });
+    const tok_think: u32 = 7;
+    gen.pending_token = mlx.mlx_array_new_data(&tok_think, &[_]c_int{1}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(gen.pending_token);
+    gen.syncThinkingTemperature();
+    var non_zero_think: u32 = 0;
+    for (0..48) |_| {
+        const arr = gen.sampleLazy(logits);
+        defer _ = mlx.mlx_array_free(arr);
+        try mlx.check(mlx.mlx_array_eval(arr));
+        var v: i32 = -1;
+        try mlx.check(mlx.mlx_array_item_int32(&v, arr));
+        if (v != 0) non_zero_think += 1;
+    }
+    try testing.expect(non_zero_think > 15);
+
+    // Now `pending_token` holds `</think>` lazily on the GPU (unresolved on host):
+    // `sampleLazy` must sample the very first answer token at `answer_temperature` (0.0 -> token 0).
+    try gen.generated_ids.append(testing.allocator, tok_think);
+    const close_pending = mlx.mlx_array_new_data(&CLOSE, &[_]c_int{1}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(close_pending);
+    const saved = gen.pending_token;
+    gen.pending_token = close_pending;
+    defer gen.pending_token = saved;
+    gen.syncThinkingTemperature();
+    for (0..48) |_| {
+        const arr = gen.sampleLazy(logits);
+        defer _ = mlx.mlx_array_free(arr);
+        try mlx.check(mlx.mlx_array_eval(arr));
+        var v: i32 = -1;
+        try mlx.check(mlx.mlx_array_item_int32(&v, arr));
+        try testing.expectEqual(@as(i32, 0), v);
+    }
 }

@@ -4,7 +4,7 @@
 const mlx = @import("../../mlx/ffi.zig");
 const gguf = @import("gguf/root.zig");
 const fp8_block128 = @import("fp8_block128.zig");
-const sushi_pack = @import("exl3/sushi_pack.zig");
+const fp8_rows = @import("fp8_rows.zig");
 const Format = @import("foreign.zig").Format;
 
 const Gguf = struct {
@@ -25,14 +25,14 @@ const Fp8Block128 = struct {
     }
 };
 
-const SushiRowFp8 = struct {
+const Fp8Rows = struct {
     fn linear(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, s: mlx.mlx_stream) anyerror!mlx.mlx_array {
-        return sushi_pack.fp8Linear(x, w, sc, s);
+        return fp8_rows.fp8Linear(x, w, sc, s);
     }
 };
 
 pub const formats = [_]Format{
     .{ .name = "gguf", .claims = &Gguf.claims, .linear = &Gguf.linear, .gather = &Gguf.gather },
     .{ .name = "fp8_block128", .claims = &fp8_block128.isBlockScaled, .linear = &Fp8Block128.linear },
-    .{ .name = "sushi_row_fp8", .claims = &sushi_pack.isRowScaledFp8, .linear = &SushiRowFp8.linear },
+    .{ .name = "fp8_rows", .claims = &fp8_rows.isRowScaledFp8, .linear = &Fp8Rows.linear },
 };

@@ -97,6 +97,8 @@ pub fn initWithOptions(
     // stochastic-verify filters, batched decode via `gen.sampling`)
     // inherits the model's mask without per-site wiring.
     var sampling = sampling_in;
+    const answer_temperature = sampling_in.temperature;
+    sampling.temperature = SamplingParams.phaseTemperature(answer_temperature, sampling.thinking_temperature, sampling.think_bound);
     sampling.suppress_mask = if (sampling_in.suppress_cjk)
         xfm.suppress_mask_cjk orelse return error.SuppressCjkUnavailable
     else
@@ -107,7 +109,8 @@ pub fn initWithOptions(
     sampling.position_base = pickLookupPromptSource(prompt_ids, options_in.lookup_prompt).len;
     // Spec drafts and verify rows share the serial sampler's keys, so an
     // unseeded sampled request gets its own random seed.
-    if (sampling.keyed and sampling.seed == null and sampling.temperature > 0.01) {
+    const think_stochastic = sampling.think_bound != null and (sampling.thinking_temperature orelse 0) > 0.01;
+    if (sampling.keyed and sampling.seed == null and (sampling.temperature > 0.01 or answer_temperature > 0.01 or think_stochastic)) {
         var prng = std.Random.DefaultPrng.init(@truncate(@as(u96, @bitCast(std.Io.Timestamp.now(io, .real).toNanoseconds())) ^ @intFromPtr(xfm)));
         sampling.seed = prng.random().int(u64);
     }
@@ -142,10 +145,10 @@ pub fn initWithOptions(
         // A plugin whose drafter cannot hand the verify back accepts greedily: a sampled request runs serial.
         const arm = if (!options.mtp_enabled or xfm.config.mtp_override == false)
             DsparkArm.off
-        else if (native and !plugin_driver.nativeSplit(xfm) and dsparkArmFor(sampling, options.logprobs_n) == .stochastic)
+        else if (native and !plugin_driver.nativeSplit(xfm) and dsparkArmFor(sampling_in, options.logprobs_n) == .stochastic)
             DsparkArm.off
         else
-            dsparkArmFor(sampling, options.logprobs_n);
+            dsparkArmFor(sampling_in, options.logprobs_n);
         if (xfm.dsparkStages() > 0 and !dspark_env_off and arm != .off) {
             dspark_active = true;
             dspark_stochastic = arm == .stochastic;
@@ -1024,6 +1027,7 @@ pub fn initWithOptions(
             .step = 0,
             .max_tokens = max_tokens,
             .sampling = sampling,
+            .answer_temperature = answer_temperature,
             .prompt_tokens = @intCast(prompt_ids.len),
             .completion_tokens = 0,
             .finish_reason = "length",
@@ -1084,6 +1088,7 @@ pub fn initWithOptions(
                 sp.draw = 1; // t1 above was draw 0
                 break :blk sp;
             },
+            .answer_temperature = answer_temperature,
             .prompt_tokens = @intCast(prompt_ids.len),
             .completion_tokens = 0,
             .finish_reason = "length",
@@ -1159,6 +1164,7 @@ pub fn initWithOptions(
             .step = 0,
             .max_tokens = max_tokens,
             .sampling = sampling,
+            .answer_temperature = answer_temperature,
             .prompt_tokens = @intCast(prompt_ids.len),
             .completion_tokens = 0,
             .finish_reason = "length",
@@ -1205,6 +1211,7 @@ pub fn initWithOptions(
                 sp.draw = 1; // t1 above was draw 0
                 break :blk sp;
             },
+            .answer_temperature = answer_temperature,
             .prompt_tokens = @intCast(prompt_ids.len),
             .completion_tokens = 0,
             .finish_reason = "length",
@@ -1262,6 +1269,7 @@ pub fn initWithOptions(
             sp.draw = 1; // t1 above was draw 0
             break :blk sp;
         },
+        .answer_temperature = answer_temperature,
         .prompt_tokens = @intCast(prompt_ids.len),
         .completion_tokens = 0,
         .finish_reason = "length",

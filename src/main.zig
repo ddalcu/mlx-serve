@@ -7,7 +7,6 @@ const err_name = @import("sdk/util/err_name.zig");
 pub const env = @import("env.zig");
 const crt = @import("sdk/util/crt.zig");
 const build_options = @import("build_options");
-// pub: Sushi's EXL3 module (src/sdk/quant/exl3/sushi) reaches these through its host root.
 pub const mlx = @import("mlx/ffi.zig");
 const mtp_acceptance = @import("sdk/spec/mtp_acceptance.zig");
 pub const io_util = @import("sdk/util/io_util.zig");
@@ -208,6 +207,9 @@ fn printUsage(io: std.Io) void {
         \\  --temp <f>          Temperature. Offline: sampling temp (default 0.0).
         \\                      Serve: default for requests that omit `temperature`
         \\                      (otherwise the model's generation_config.json, then 1.0)
+        \\  --thinking-temp <f> Serve-mode default thinking_temperature inside
+        \\                      thinking blocks (`--temp` / `temperature` applies
+        \\                      to the answer)
         \\  --top-p <f>         Serve-mode default top_p for requests that omit it
         \\                      (otherwise generation_config.json, then 1.0 = off)
         \\  --top-k <n>         Serve-mode default top_k for requests that omit it
@@ -781,6 +783,8 @@ pub fn main(init: std.process.Init) !void {
             if (mlx_engine.api().cluster_probe(io, args[2..]) != null) std.process.exit(1);
             return;
         } else if (std.mem.eql(u8, cmd, "plugin")) {
+            // `plugin check` hands a media plugin the host table, whose model claimant asks the built-ins.
+            @import("host/plugins/loader.zig").process.get().builtins = &@import("plugins/registry.zig").entries;
             @import("host/plugins/cli.zig").cmdPlugin(allocator, io, args[2..]) catch std.process.exit(1);
             return;
         } else if (std.mem.eql(u8, cmd, "launch")) {
@@ -830,6 +834,7 @@ pub fn main(init: std.process.Init) !void {
     // doubles as the offline --prompt sampling temp, so track whether it was
     // explicitly given — only then does it become the serve default.
     var temp_explicit = false;
+    var thinking_temp_flag: ?f32 = null;
     var top_p_flag: ?f32 = null;
     var top_k_flag: ?u32 = null;
     var ctx_size: u32 = 0; // 0 = use model default
@@ -967,6 +972,11 @@ pub fn main(init: std.process.Init) !void {
             i += 1;
             temperature = try std.fmt.parseFloat(f32, args[i]);
             temp_explicit = true;
+        } else if (std.mem.eql(u8, args[i], "--thinking-temp") and i + 1 < args.len) {
+            i += 1;
+            const v = try std.fmt.parseFloat(f32, args[i]);
+            if (!std.math.isFinite(v) or v < 0.0 or v > 2.0) return error.InvalidThinkingTemperature;
+            thinking_temp_flag = v;
         } else if (std.mem.eql(u8, args[i], "--top-p") and i + 1 < args.len) {
             i += 1;
             top_p_flag = try std.fmt.parseFloat(f32, args[i]);
@@ -1734,7 +1744,7 @@ pub fn main(init: std.process.Init) !void {
         if (serve_mode) {
             const discovery_for_registry = discovery_storage;
             discovery_storage = null; // ownership moves to the registry
-            try runGgufServe(io, allocator, model_dir, chosen, discovery_for_registry, host, port, ctx_size, timeout, reasoning_budget, if (temp_explicit) temperature else null, top_p_flag, top_k_flag, max_resident_models, max_resident_mem, max_resident_mem_explicit, idle_evict_secs, kv_quant_config, cli_pld, spec_flags);
+            try runGgufServe(io, allocator, model_dir, chosen, discovery_for_registry, host, port, ctx_size, timeout, reasoning_budget, if (temp_explicit) temperature else null, thinking_temp_flag, top_p_flag, top_k_flag, max_resident_models, max_resident_mem, max_resident_mem_explicit, idle_evict_secs, kv_quant_config, cli_pld, spec_flags);
             return;
         }
         // Offline mode only runs with --prompt.
@@ -1817,7 +1827,7 @@ pub fn main(init: std.process.Init) !void {
         if (model_dir.len == 0) {
             const discovery_for_registry = discovery_storage;
             discovery_storage = null; // ownership moves to the registry
-            try runHeadlessServe(io, allocator, discovery_for_registry, dist_model orelse "", drafter_dir orelse "", host, port, ctx_size, timeout, reasoning_budget, max_resident_models, max_resident_mem, max_resident_mem_explicit, idle_evict_secs, kv_quant_config, cli_pld, spec_flags);
+            try runHeadlessServe(io, allocator, discovery_for_registry, dist_model orelse "", drafter_dir orelse "", host, port, ctx_size, timeout, reasoning_budget, thinking_temp_flag, max_resident_models, max_resident_mem, max_resident_mem_explicit, idle_evict_secs, kv_quant_config, cli_pld, spec_flags);
             return;
         }
 
@@ -1993,6 +2003,7 @@ pub fn main(init: std.process.Init) !void {
             .default_reasoning_budget = reasoning_budget,
             .default_max_tokens = serve_default_max_tokens,
             .default_temperature = if (temp_explicit) temperature else null,
+            .default_thinking_temperature = thinking_temp_flag,
             .default_top_p = top_p_flag,
             .default_top_k = top_k_flag,
             .default_enable_pld = cli_pld.enable,
@@ -2201,6 +2212,7 @@ fn runHeadlessServe(
     ctx_size: u32,
     timeout: u32,
     reasoning_budget: i32,
+    default_thinking_temperature: ?f32,
     max_resident_models: u32,
     max_resident_mem: u64,
     max_resident_mem_explicit: bool,
@@ -2281,6 +2293,7 @@ fn runHeadlessServe(
         .default_reasoning_budget = reasoning_budget,
         .default_max_tokens = serve_default_max_tokens,
         .default_temperature = null,
+        .default_thinking_temperature = default_thinking_temperature,
         .default_top_p = null,
         .default_top_k = null,
         // Honor the whole --pld/--pld-draft-len/--pld-key-len trio in headless
@@ -2321,6 +2334,7 @@ fn runGgufServe(
     timeout: u32,
     reasoning_budget: i32,
     default_temperature: ?f32,
+    default_thinking_temperature: ?f32,
     default_top_p: ?f32,
     default_top_k: ?u32,
     max_resident_models: u32,
@@ -2404,6 +2418,7 @@ fn runGgufServe(
         .default_reasoning_budget = reasoning_budget,
         .default_max_tokens = serve_default_max_tokens,
         .default_temperature = default_temperature,
+        .default_thinking_temperature = default_thinking_temperature,
         .default_top_p = default_top_p,
         .default_top_k = default_top_k,
         .default_enable_pld = pld.enable,
