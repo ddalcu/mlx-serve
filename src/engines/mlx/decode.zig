@@ -1,6 +1,7 @@
 //! The decode tick: grouping, single-slot ticks.
 
 const std = @import("std");
+const keep_awake = @import("runtime/keep_awake.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const transformer_mod = @import("transformer.zig");
 const generate_mod = @import("generate.zig");
@@ -52,6 +53,7 @@ fn guardSpentTick(sch: *Scheduler, s: *Slot) !bool {
 }
 
 pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
+    keep_awake.tick(sch.io, active.len);
     if (active.len == 0) return;
 
     // Publish the in-flight generated-token aggregate for the gauge sampler.
