@@ -23,7 +23,7 @@ const DflashModel = dflash_mod.DflashModel;
 
 const SubmitParams = @import("scheduler/params.zig").SubmitParams;
 const assistantSidecarEnabledForRequest = @import("spec/wiring.zig").assistantSidecarEnabledForRequest;
-const AblationRequest = @import("../../sdk/request/ablation.zig").Request;
+const ablation_req = @import("../../sdk/request/ablation.zig");
 
 pub const SlotState = enum { pending_prefill, decoding, finished, errored };
 
@@ -79,8 +79,8 @@ pub const Slot = struct {
     restored_entry: u64 = 0,
     skip_prefix_cache: bool = false,
     /// What the request changes about the model's state (`ModuleBinding.variant`; a directional ablation's key): a
-    /// module-owned cache keys its entries by it, the KV prefix cache is neither read nor written. 0 for a `shared`
-    /// ablation (`ablation.Prefix`), which reads and writes the one cache.
+    /// module-owned cache keys its entries by it, the KV prefix cache is neither read nor written. A `shared` ablation
+    /// (`ablation.Prefix`) takes its adapter's variant, as an unablated request does (`ablation_req.cacheVariant`).
     cache_variant: u64 = 0,
     /// Set while the slot is prefilled at another prefill's chunk boundary: the most uncached tokens it
     /// may forward there. A restore that covers less than the pre-filter peeked hands the request back.
@@ -395,7 +395,7 @@ pub const Slot = struct {
             .prompt_logprobs = params.prompt_logprobs,
             .prompt_logprobs_buf = .empty,
             .skip_prefix_cache = params.prompt_logprobs,
-            .cache_variant = cacheVariant(params.ablation, params.adapter_id),
+            .cache_variant = ablation_req.cacheVariant(params.ablation, params.adapter_id),
             .priority = params.priority,
         };
 
@@ -748,13 +748,6 @@ pub const Slot = struct {
     }
 };
 
-/// The prefix-cache variant a request runs under (`Slot.cache_variant`): an isolated ablation's key, else its adapter's
-/// variant, the one a `shared` ablation joins.
-pub fn cacheVariant(ablation: ?AblationRequest, adapter_id: u64) u64 {
-    const a = ablation orelse return adapter_id;
-    return if (a.prefix == .shared) adapter_id else a.key;
-}
-
 // ── tests ──
 
 test "a slot reads and writes its model's prefix cache, or the one its request brought" {
@@ -782,14 +775,4 @@ test "a slot reads and writes its model's prefix cache, or the one its request b
     const none = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
     defer none.deinit();
     try testing.expect(none.prefix_cache == null);
-}
-
-test "slot: an ablated request keys the prefix cache by its ablation unless it shares its adapter's cache" {
-    const dir = [_]f32{ 1, 0 };
-    try std.testing.expectEqual(@as(u64, 0), cacheVariant(null, 0));
-    try std.testing.expectEqual(@as(u64, 5), cacheVariant(null, 5));
-    inline for (.{ .{ .isolated, 9 }, .{ .shared, 5 } }) |c| {
-        const r: AblationRequest = .{ .direction = &dir, .strength = 1, .key = 9, .prefix = c[0] };
-        try std.testing.expectEqual(@as(u64, c[1]), cacheVariant(r, 5));
-    }
 }
