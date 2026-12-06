@@ -50,6 +50,7 @@ const mtpDraftGreedyFor = @import("../spec/mtp/depth.zig").mtpDraftGreedyFor;
 const mtpEvCosts = @import("../spec/mtp/ev_costs.zig").mtpEvCosts;
 const nextChunkEnd = @import("prefill_chunk.zig").nextChunkEnd;
 const pickLookupPromptSource = @import("../spec/pld.zig").pickLookupPromptSource;
+const promptChunk = @import("prefill_chunk.zig").promptChunk;
 const promptLogprobs = @import("../sampling/logprobs.zig").promptLogprobs;
 const reservedPrefillTokens = @import("prefill_chunk.zig").reservedPrefillTokens;
 const resolveMtpDepthCapForProfile = @import("../spec/mtp/ev_plan.zig").resolveMtpDepthCapForProfile;
@@ -244,15 +245,7 @@ pub fn initWithOptions(
     // A model that sizes its own prompt passes cuts the chunk loop's rows (the prompt less its logits row) at the width the
     // request was admitted at (`ModelTable.passes`).
     const PREFILL_CHUNK: usize = xfm.config.passPrefillChunk(decodeShareCapped(options.pinned_prefill_chunk, options.decode_share_width_cap), prompt_ids.len -| 1) orelse
-        decodeShareCapped(xfm.config.cappedPrefillChunk(effectivePrefillChunk(
-            xfm.config.prefillScoreHeadDim(),
-            xfm.config.num_attention_heads,
-            total_ctx_for_chunk,
-            xfm.config.has_sliding_window,
-            xfm.config.isMoe(),
-            xfm.config.longCtxGated(),
-            options.pinned_prefill_chunk,
-        )), options.decode_share_width_cap);
+        decodeShareCapped(promptChunk(&xfm.config, total_ctx_for_chunk, options.pinned_prefill_chunk), options.decode_share_width_cap);
     // Phase-level prefill instrumentation. Enabled at debug level OR via
     // diag prefill-trace (which forces the trace line at info).
     // Phase 0 of plan 04 — gives us a decomposed view of where cold prefill
@@ -682,7 +675,7 @@ pub fn initWithOptions(
             var widen_confirm: ?*const fn (*anyopaque, usize, u32) bool = null;
             var widen_ctx: ?*anyopaque = null;
             if (pos < loop_end) {
-                if (options.chunk_width_hook) |hk| {
+                if (options.chunk_width_hook) |hk| if (!hk.after_tick) {
                     const next_w = hk.call(hk.ctx, ssm_cp_offset + pos, @intCast(cur_chunk), cap_adapt, &adapt_state);
                     if (next_w != 0 and next_w != cur_chunk) {
                         if (next_w < cur_chunk) {
@@ -693,12 +686,17 @@ pub fn initWithOptions(
                             widen_ctx = hk.ctx;
                         }
                     }
-                }
+                };
             }
             // Yield to the scheduler between chunks — never after the
             // last (the post-prefill decode tick covers that boundary).
             if (pos < loop_end) {
                 if (options.interleave_hook) |hk| hk.call(hk.ctx);
+                // A width that follows who decodes is asked once the tick has admitted and finished streams.
+                if (options.chunk_width_hook) |hk| if (hk.after_tick) {
+                    const next_w = hk.call(hk.ctx, ssm_cp_offset + pos, @intCast(cur_chunk), cap_adapt, &adapt_state);
+                    if (next_w != 0 and next_w != cur_chunk) commitAdaptiveWidth(&cur_chunk, &adapt_state, next_w);
+                };
             }
             // The tick allocated for co-tenant slots; re-price the widen against what is left.
             if (pending_widen != 0) {

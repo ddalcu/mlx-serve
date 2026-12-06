@@ -35,6 +35,8 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         // Every pass that writes the residual stream ablates under its state's direction, the DSpark rounds included
         // (plugin.zig, ablation.zig); a model split across two Macs refuses an ablated forward by name.
         out.caps.ablation = true;
+        // Each prefill chunk reads all experts.
+        out.caps.prefill_width_follows_company = true;
     }
     return result;
 }
@@ -192,6 +194,7 @@ test "deepseek_v41 config: the release pack parses with its sources, Engram, DSp
     try testing.expect(p.caps.prefix_cache);
     // Every pass that writes the residual stream ablates (plugin.zig, ablation.zig).
     try testing.expect(p.caps.ablation);
+    try testing.expect(p.caps.prefill_width_follows_company);
     try testing.expectEqual(@as(u32, 129264), p.placeholder_ids.image);
     try testing.expectEqual(abi.ThinkingDefault.on, p.chat.thinking_default);
     try testing.expectEqual(abi.EffortVocab.dsv41, p.chat.effort_vocab);

@@ -132,6 +132,40 @@ pub const Fixture = struct {
         return fx;
     }
 
+    /// One rank of a two-Mac tensor split at the release's widths and expert count (its half of every expert and head,
+    /// summing nothing), one encoder layer deep (a KV and index source, as layer 2) and `dec` decoder layers past the
+    /// CED split (the first a KV, index and candidate source, as layer 20), over a small vocabulary.
+    pub fn initCedRank(gpa: std.mem.Allocator, dec: usize) !*Fixture {
+        const fx = try gpa.create(Fixture);
+        errdefer gpa.destroy(fx);
+        var cfg = try releaseConfig();
+        const n = 1 + dec;
+        cfg.num_hidden_layers = @intCast(n);
+        cfg.vocab_size = 1024;
+        cfg.dsv41_n_engram_layers = 0;
+        cfg.dsv4_n_compress_ratios = @intCast(n);
+        cfg.dsv4_compress_ratios = @splat(1);
+        cfg.dsv4_compress_ratios[0] = 2;
+        cfg.dsv41_kv_sources = 0b11;
+        cfg.dsv41_index_sources = 0b11;
+        cfg.dsv41_candidate_source = 1;
+        cfg.num_attention_heads /= 2;
+        cfg.dsv4_o_groups /= 2;
+        cfg.moe_intermediate_size /= 2;
+        fx.* = .{ .gpa = gpa, .m = undefined, .w = resident.Weights.init(gpa), .seed = 1 };
+        errdefer fx.w.deinit();
+        const d: c_int = @intCast(cfg.hidden_size);
+        const v: c_int = @intCast(cfg.vocab_size);
+        try fx.putVec("embed.weight", .{}, &.{ v, d }, .bfloat16, 0, 1);
+        try fx.putVec("head.weight", .{}, &.{ v, d }, .bfloat16, 0, 0.05);
+        try fx.putVec("norm.weight", .{}, &.{d}, .bfloat16, 1, 0.1);
+        for (0..n) |li| try fx.putLayer(&cfg, "layers.{d}.", li, cfg.num_experts, true, null);
+        fx.m = try dsv41.init(gpa, &cfg, &fx.w, mlx.gpuStream(), .{});
+        errdefer fx.m.deinit();
+        if ((fx.m.ced_split orelse 0) != 1) return error.TestUnexpectedResult;
+        return fx;
+    }
+
     /// `st` at `n` committed positions, random rows in every stage's window ring.
     pub fn fillWindows(fx: *Fixture, st: *dsv41.State, n: usize) !void {
         st.n = n;
@@ -1045,16 +1079,16 @@ pub const Group = struct {
 /// What rank 0 hands the other ranks in order (its `tp_step` and `tp_pipe` hooks), for them to replay, and the state
 /// they last stepped as distributed.zig keeps it (`TpLive`).
 const Ops = struct {
-    const Step = struct { ids: []u32, p0: usize, snap: bool, all: bool, verify: bool, gen: u64 };
+    const Step = struct { ids: []u32, p0: usize, snap: bool, want: dsv41.Want, replay: bool, verify: bool, gen: u64, next_rows: ?usize };
     const Op = union(enum) { step: Step, pipe };
     var list: std.ArrayList(Op) = .empty;
     var live: ?struct { gen: u64, n: usize } = null;
 
-    fn step(ids: []const u32, p0: usize, snap: bool, all: bool, verify: bool, gen: u64, images: ?A) anyerror!void {
-        if (images != null) return error.TestUnexpectedResult;
+    fn step(ids: []const u32, p0: usize, snap: bool, want: dsv41.Want, replay: bool, verify: bool, gen: u64, vision: bool, images: ?A, next_rows: ?usize) anyerror!void {
+        if (vision or images != null) return error.TestUnexpectedResult;
         const own = try std.testing.allocator.dupe(u32, ids);
         errdefer std.testing.allocator.free(own);
-        try list.append(std.testing.allocator, .{ .step = .{ .ids = own, .p0 = p0, .snap = snap, .all = all, .verify = verify, .gen = gen } });
+        try list.append(std.testing.allocator, .{ .step = .{ .ids = own, .p0 = p0, .snap = snap, .want = want, .replay = replay, .verify = verify, .gen = gen, .next_rows = next_rows } });
         live = if (verify) null else .{ .gen = gen, .n = p0 + ids.len };
     }
 
@@ -1151,7 +1185,7 @@ fn followDecode(m: *dsv41.Dsv41Model) !void {
     var parked: dsv41.Parked = .init(gpa);
     defer dsv41.dropParked(&parked);
     for (Ops.list.items) |op| switch (op) {
-        .step => |s| try dsv41.tpWorkerStep(m, gpa, &parked, s.gen, s.ids, s.p0, s.snap, @as(dsv41.Want, if (s.all) .all else .last), s.verify, null),
+        .step => |s| try dsv41.tpWorkerStep(m, gpa, &parked, s.gen, s.ids, s.p0, s.snap, s.want, s.replay, s.verify, false, null, s.next_rows),
         .pipe => try dsv41.tpWorkerPipe(m, gpa),
     };
 }
@@ -1249,4 +1283,52 @@ test "dist N-rank: four ranks decode with the token on the GPU as with its id in
     try std.testing.expectEqual(@as(usize, 2), piped_eos.steps);
     try std.testing.expectEqual(ref_eos.steps - 2, piped_eos.pipes);
     try expectSameF32s(ref_eos.caches, piped_eos.caches);
+}
+
+test "dsv41 prefill ubench: one tensor rank's 8192-row chunk with its decoder replay and encoder-only (DSV41_DEC_UBENCH)" {
+    if (!decode.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const dec = 4;
+    const fx = try Fixture.initCedRank(gpa, dec);
+    defer fx.deinit();
+    const m = fx.m;
+    const L = 8192;
+    const ids = try gpa.alloc(u32, 2 * L);
+    defer gpa.free(ids);
+    for (ids, 0..) |*t, k| t.* = @intCast((k * 7919 + 13) % m.vocab);
+    // Each run a fresh state: its first chunk encoder-only off the clock, the buffer cache released after each chunk as
+    // the engine does, then the second chunk timed with the replay or without, the arms in turn; the first run warms.
+    const reps = 15;
+    var ms: [2][reps]f64 = undefined;
+    for (0..reps + 1) |rep| for (0..2) |k| {
+        const arm = (rep + k) % 2;
+        var st = try dsv41.initState(m, gpa);
+        defer st.deinit();
+        _ = try dsv41.extend(m, gpa, &st, ids[0..L], .encode);
+        _ = mlx.mlx_synchronize(mlx.gpuStream());
+        _ = mlx.mlx_clear_cache();
+        const t0 = nowUs();
+        const out = try dsv41.extend(m, gpa, &st, ids[L..], if (arm == 0) .last else .encode);
+        if (out.ctx != null) {
+            defer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_array_eval(out));
+        }
+        _ = mlx.mlx_synchronize(mlx.gpuStream());
+        if (rep > 0) ms[arm][rep - 1] = @as(f64, @floatFromInt(nowUs() - t0)) / 1e3;
+        _ = mlx.mlx_clear_cache();
+        try std.testing.expectEqual(arm == 1, st.decoder_stale);
+    };
+    // A run's two arms ran back to back: the median of their differences.
+    var diff: [reps]f64 = undefined;
+    for (&diff, ms[0], ms[1]) |*o, a, b| o.* = a - b;
+    std.mem.sort(f64, &diff, {}, std.sort.asc(f64));
+    for (&ms, [_][]const u8{ "with the replay", "encoder-only" }) |*arm, name| {
+        std.mem.sort(f64, arm, {}, std.sort.asc(f64));
+        std.debug.print("[prefill-ubench] {s}: median {d:.1} ms (min {d:.1}, max {d:.1}) of {d}\n", .{ name, arm[reps / 2], arm[0], arm[reps - 1], reps });
+    }
+    std.debug.print("[prefill-ubench] one rank of two, 1 encoder + {d} decoder layers, {d} experts, an {d}-row chunk at {d}: the replay {d:.1} ms (run differences {d:.1}..{d:.1}), {d:.2} ms a decoder layer\n", .{ dec, m.cfg.num_experts, L, L, diff[reps / 2], diff[0], diff[reps - 1], diff[reps / 2] / dec });
+}
+
+fn nowUs() i64 {
+    return @import("../../../sdk/util/io_util.zig").nowUsMonotonic(std.Io.Threaded.global_single_threaded.io());
 }

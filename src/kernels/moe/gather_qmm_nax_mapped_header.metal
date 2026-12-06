@@ -105,7 +105,7 @@ METAL_FUNC void map_rows(
   }
 }
 
-template <typename T, int EPI, bool WEIGHTED = false, typename DTile>
+template <typename T, int EPI, bool WEIGHTED = false, bool F32ACT = false, typename DTile>
 METAL_FUNC void store_act(thread DTile& D, device T* y, const int ld,
                           const int rows, const device T* sigtab,
                           const device float* row_wt);
@@ -123,7 +123,8 @@ template <
     bool ALIGN_K,
     int EPI = 0,
     bool MAP = false,
-    bool WEIGHTED = false>
+    bool WEIGHTED = false,
+    bool F32ACT = false>
 METAL_FUNC void gather_mapped_seg(
     const device T* x,
     const device uint32_t* rmap,
@@ -248,7 +249,7 @@ METAL_FUNC void gather_mapped_seg(
 
     if constexpr (kPair) {
       if (sg_active) {
-        store_act<T, EPI, WEIGHTED>(
+        store_act<T, EPI, WEIGHTED, F32ACT>(
             Dtile, y + tm * ldy + tn / 2, ldy, int(sgp_sm), sigtab,
             WEIGHTED ? (row_wt + row_start + tm) : row_wt);
       }
@@ -265,7 +266,7 @@ METAL_FUNC void gather_mapped_seg(
   });
 }
 
-template <typename T, typename Q, typename G, int EPI = 0, bool MAP = false, bool WEIGHTED = false>
+template <typename T, typename Q, typename G, int EPI = 0, bool MAP = false, bool WEIGHTED = false, bool F32ACT = false>
 METAL_FUNC void gather_mapped_db(
     const device T* x,
     const device uint32_t* rmap,
@@ -392,7 +393,7 @@ METAL_FUNC void gather_mapped_db(
 
   if constexpr (kPair) {
     if (rows > 0) {
-      store_act<T, EPI, WEIGHTED>(
+      store_act<T, EPI, WEIGHTED, F32ACT>(
           D,
           y + size_t(row_start + m0) * half_n + w_col + (kSN / 2) * (sgid % kWN),
           half_n,
@@ -425,7 +426,9 @@ METAL_FUNC void gather_mapped_db(
 // EPI 1: silu(g) * u. EPI = 1 + L: the gate clamped above at L and u to [-L, L] first
 // (a `swiglu_limit`), on the rounded values like the split path's ops; WEIGHTED adds the
 // per-row routing weight on the rounded activation, bit-identical to a separate pass.
-template <typename T, int EPI, bool WEIGHTED, typename DTile>
+// F32ACT: the clamp, SwiGLU and weight in f32 on the two rounded products, rounded once
+// (MLX's f32 ops on the two bf16 gathers, cast back at the end).
+template <typename T, int EPI, bool WEIGHTED, bool F32ACT, typename DTile>
 METAL_FUNC void store_act(
     thread DTile& D, device T* y, const int ld, const int rows,
     const device T* sigtab, const device float* row_wt) {
@@ -442,6 +445,17 @@ METAL_FUNC void store_act(
         STEEL_PRAGMA_UNROLL
         for (short j = 0; j < 4; j++) {
           const short e = h * 4 + j;
+          if constexpr (F32ACT) {
+            float g = float(T(D.frag_at(i, 0)[e]));
+            float u = float(T(D.frag_at(i, 1)[e]));
+            if constexpr (EPI > 1) {
+              g = metal::min(g, float(EPI - 1));
+              u = metal::clamp(u, float(1 - EPI), float(EPI - 1));
+            }
+            const float s = 1.0f / (1.0f + metal::precise::exp(metal::abs(g)));
+            v[j] = T(g * (g < 0.0f ? s : 1.0f - s) * u * wt);
+            continue;
+          }
           T g = T(D.frag_at(i, 0)[e]);
           T u = T(D.frag_at(i, 1)[e]);
           if constexpr (EPI > 1) {

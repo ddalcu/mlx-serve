@@ -157,7 +157,10 @@ pub const Caps = packed struct(u64) {
     /// `launchFor`) and fails when it cannot. Without it the host refuses a model the launch names adapters for, by
     /// name, before reading a weight: never served bare.
     lora: bool = false,
-    _: u29 = 0,
+    /// Re-pick the prefill chunk width at every chunk boundary (`prefill_interleave.companyWidth`). Set it when each
+    /// chunk reads all experts, so narrow chunks cost almost as much as wide ones.
+    prefill_width_follows_company: bool = false,
+    _: u28 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };

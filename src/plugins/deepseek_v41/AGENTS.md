@@ -77,6 +77,12 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
   ranks' caches are equal (`tpStream`), so the SSD tier writes rank 0's and a disk import sends its tensors (`tpLoad`).
 - Under `tp` rank 0 alone holds the vision tower: a chunk's image rows ride with its step (`tp_step` `images`), the
   worker splices them at offset 0, so a rank's splice must depend only on the chunk's own rows (`chunkImageRows`).
+- Under `tp` rank 0 alone decides a prompt chunk's passes (`canEncodeChunk`, `leadRows`, `cedTail`): its step header
+  carries `Want.encode`, whether the chunk replays its decoder tail (flag bit 6) and the width its read-ahead expects
+  next; the worker runs exactly those whatever its own CED settings, or the ranks' sums part.
+- A chunk reads the next one's Engram rows ahead from its state's armed prompt (`Armed`, by gen, freed in `tpFree`;
+  no other state's step takes or drops it) and adopts a grid only if it holds the chunk's own ids (`Prefetch.matches`).
+  Under `tp` rank 0 sends it with the gen before the state's step (`tpPrompt`); a worker hashes with rank 0's `vision`.
 - Thinking default ON; effort vocabulary `dsv41`; DSML tools on OUR byte-pinned template.
 - Metal only: a CPU host stream loads on this thread's GPU stream; no GPU = refused by name.
 
@@ -125,6 +131,9 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
 - A cut restore is as far from a cold prompt as another prefill chunk width is, never bit-equal past one window: its
   proof is the state (`proof_test`: a whole-prefix replay is the cold state bit for bit, the global rows are the
   snapshot's own), its quality a live pair of answers with logprobs.
+- A prompt's chunk width is re-asked at every boundary (`Caps.prefill_width_follows_company`, `companyWidth`): the
+  decode share's width only while another stream decodes, the billed width once none does; fixed at its start, a
+  prompt begun beside a short decode read its whole length at 1024 rows. Under `tp` the worker runs rank 0's chunks.
 - A prompt chunk of 4096 rows or more that nothing read ahead runs as its first half, then the rest (`extendCold`,
   `leadRows`; the lead is `Want.encode`: no decoder replay, which the rest makes): the drive reads the rest's Engram
   rows behind the lead. The log's `waited ... ms` is the meter.

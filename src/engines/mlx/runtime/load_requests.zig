@@ -171,7 +171,7 @@ fn loadFailureCause(err: anyerror, had_error: bool) anyerror {
 fn failureRetries(name: []const u8) bool {
     return switch (model_registry_mod.ModelRegistry.loadErrorFromName(name)) {
         error.InsufficientMemory, error.DistWorkerNotJoined, error.GpuTimeout => true,
-        error.LoadFailed => false,
+        error.LoadFailed, error.DistLinkBroken => false,
     };
 }
 
@@ -242,6 +242,8 @@ test "a load refused for memory or an absent worker Mac is retried by the next r
     try std.testing.expect(failureRetries("DistWorkerNotJoined"));
     try std.testing.expect(!failureRetries("MissingWeight"));
     try std.testing.expect(!failureRetries("DistWorkerMissingModel"));
+    // A broken tensor link stays failed until the servers restart.
+    try std.testing.expect(!failureRetries("DistLinkBroken"));
     try std.testing.expect(failureRetries("GpuTimeout"));
     try std.testing.expect(!failureRetries("PluginLoadFailed"));
 }

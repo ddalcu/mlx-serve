@@ -1059,6 +1059,11 @@ pub const ModelConfig = struct {
         return f(&b.parsed, seq, std.math.cast(u32, chunk) orelse std.math.maxInt(u32), std.math.cast(u8, kv_bits) orelse 16, 0);
     }
 
+    /// Re-pick the prefill chunk width at every chunk boundary (`Caps.prefill_width_follows_company`).
+    pub fn prefillWidthFollowsCompany(self: *const ModelConfig) bool {
+        return self.caps().prefill_width_follows_company;
+    }
+
     /// Rows a sliding layer keeps past its window on an arch that caches only the window
     /// (`slidingRing`): spec rollback plus the prefix-cache matches that land near an entry's end.
     pub const SLIDING_RING_SLACK: u32 = @import("sliding_ring.zig").slack;
@@ -4668,6 +4673,15 @@ test "a V4.1 pair serves one request at a time: no per-slot state, no batched de
     var c: ModelConfig = .{ .plugin = &b };
     c.pairDsv41(.{ .lo = 20, .hi = 43, .worker = false });
     try std.testing.expect(c.dist_dsv41 != null and !b.parsed.caps.slot_state and !b.parsed.caps.batches_decode);
+}
+
+test "prefillWidthFollowsCompany comes from the plugin caps" {
+    var b: plugin_config.Binding = .{ .table = undefined, .parsed = .{} };
+    const named: ModelConfig = .{ .plugin = &b, .model_type = "deepseek_v41" };
+    try std.testing.expect(!named.prefillWidthFollowsCompany());
+    b.parsed.caps.prefill_width_follows_company = true;
+    const other: ModelConfig = .{ .plugin = &b, .model_type = "qwen3_5" };
+    try std.testing.expect(other.prefillWidthFollowsCompany());
 }
 
 test "isNemoSpeech names the Transcribe plugin, not any Nemotron-H trunk that hears" {

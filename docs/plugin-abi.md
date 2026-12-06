@@ -167,7 +167,8 @@ Model facts the host keeps once at load. Defaults are the generic model's.
 | `experts_stream` | `bool` | `false` | The load streams an MLX pack's routed experts on the `stream_experts` setting (`sdk/weights/streamed.zig`): the preflight bills their slot rows, not the experts. Without it the setting is refused by name. |
 | `served_context` | `bool` | `false` | The load reports the context it serves (`LoadCtx.reportGrant`), and the host holds it to that. A model that streams its weights should: one that does not serves the context it was asked for, and the host warns. |
 | `lora` | `bool` | `false` | The load serves the launch's adapters for its model dir (`--lora` / `--lora-module`, `sdk/weights/lora.zig` `launchFor`) and fails when it cannot. Without it the host refuses a model the launch names adapters for, by name, before reading a weight: never served bare. |
-| `_` | `u29` | `0` |  |
+| `prefill_width_follows_company` | `bool` | `false` | Re-pick the prefill chunk width at every chunk boundary (`prefill_interleave.companyWidth`). Set it when each chunk reads all experts, so narrow chunks cost almost as much as wide ones. |
+| `_` | `u28` | `0` |  |
 
 ### `ThinkingDefault` (enum(u8))
 
