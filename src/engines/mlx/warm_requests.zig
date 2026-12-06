@@ -1,9 +1,9 @@
 //! The requests a model serves itself the first time a build loads it on a machine. A kernel compiles at its first
 //! use, and the variant a forward selects follows the prompt's size class, the cache it lands on and the speculative
 //! mode: the bare forwards of `warmup.zig` reach a fraction of them, and the rest compiled inside the first prompts
-//! someone sent. Metal keeps what it compiled, so later loads owe nothing. By default the model reports ready first
-//! and serves a few short ones while nothing else is asked of the server (`tick`); under `--warmup-full` it serves
-//! them and a ladder of prompt sizes before it reports ready (`run`), which is what a benchmark wants.
+//! someone sent. Metal keeps what it compiled, so later loads owe nothing. By default the model loads first and
+//! serves a few short ones while nothing else is asked of the server (`tick`), `/health` answering `warming` until
+//! they end (`startup_work`); under `--warmup-full` it serves them and a ladder of prompt sizes inside the load (`run`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -21,6 +21,7 @@ const Scheduler = scheduler_mod.Scheduler;
 const Slot = @import("slot.zig").Slot;
 const chatPass = @import("step.zig").chatPass;
 const drainSideQueues = @import("runtime/loop.zig").drainSideQueues;
+const startup_work = @import("../../sdk/util/startup_work.zig");
 
 /// A prompt of `len` synthetic ids and `gen` tokens generated from it. The ids are the start of sequence `base`,
 /// but for the last `own`: a request with some lands on what the one before it left in the cache, and forks.
@@ -338,6 +339,7 @@ pub fn owe(sch: *Scheduler, entry: *LoadedModel, marker: ?[]const u8, verify_row
     w.* = .{ .entry = entry, .marker_len = path.len, .verify_rows = if (marker != null) verify_rows else 0, .requests = if (chat and marker != null) MINIMAL.len else 0, .rounds = rounds, .twin = twinOf(entry) };
     @memcpy(w.marker_buf[0..path.len], path);
     w.marker_buf[path.len] = 0;
+    startup_work.begin();
 }
 
 /// Requests in flight beside the warm one, on this thread's engine. Caller holds `queue_mu`.
@@ -463,6 +465,7 @@ fn end(sch: *Scheduler, w: *Idle, mark: bool) void {
     }
     _ = sch.warm_queue.orderedRemove(std.mem.indexOfScalar(*Idle, sch.warm_queue.items, w).?);
     sch.allocator.destroy(w);
+    startup_work.end();
 }
 
 /// `entry` is about to be unloaded (every unload runs on this thread, between passes): its warm-up goes first, the
@@ -679,6 +682,38 @@ test "an idle warm-up waits beside a real request without holding its model, the
     try testing.expectEqual(@as(usize, 0), f.sch.warm_queue.items.len);
     try testing.expect(served(f.marker));
     try testing.expect(!owesStepLocked(&f.sch));
+}
+
+test "a warm-up owed after the load holds the start-up count (/health warming) until it ends, whichever way it ends" {
+    const base = startup_work.pending();
+    var f: IdleFixture = .{ .tmp = undefined, .reg = undefined };
+    try f.init();
+    defer f.deinit();
+    // Owed and not served: a request sent now would wait behind it.
+    try testing.expectEqual(base + 1, startup_work.pending());
+    f.sch.in_flight = 1;
+    tick(&f.sch);
+    try testing.expectEqual(base + 1, startup_work.pending());
+    // Served: ok.
+    f.sch.in_flight = 0;
+    tick(&f.sch);
+    try testing.expectEqual(base, startup_work.pending());
+    // Forgotten, dropped at shutdown or abandoned by a leaving model: never stuck at warming.
+    const other = try f.reg.registerStub("b", "/b", 1);
+    other.state = .ready;
+    owe(&f.sch, f.entry, f.marker, 0, false);
+    owe(&f.sch, other, f.marker, 0, false);
+    try testing.expectEqual(base + 2, startup_work.pending());
+    forget(&f.sch, other);
+    try testing.expectEqual(base + 1, startup_work.pending());
+    f.entry.state = .evicting;
+    tick(&f.sch);
+    try testing.expectEqual(base, startup_work.pending());
+    owe(&f.sch, other, f.marker, 0, false);
+    try testing.expectEqual(base + 1, startup_work.pending());
+    stop(&f.sch);
+    f.sch.warm_queue = .empty;
+    try testing.expectEqual(base, startup_work.pending());
 }
 
 test "forget: a model being unloaded takes its warm-up with it, unmarked, wherever it stands in the queue" {
