@@ -1104,9 +1104,22 @@ private struct ThunderboltClusterSectionContent: View {
         ServerLaunchDirty(current: appState.serverOptions, last: server.liveLaunchedOptions)
     }
     private var options: ServerOptions { appState.serverOptions }
-    private var port: RdmaPort? {
-        let dev = ClusterSetup.device(options, ports: { ports })
-        return ports.first { $0.device == dev }
+    /// The ports this Mac uses, cable by cable.
+    private var devices: [String] { ClusterSetup.devices(options.clusterDevice, ports: { ports }) }
+    private var port: RdmaPort? { ports.first { $0.device == devices.first } }
+    private var unplugged: [String] { ClusterSetup.unplugged(options.clusterDevice, ports: ports) }
+
+    /// Choices of several cables: every port with one in, and the saved choice when it is another set.
+    private var cableSets: [String] {
+        let up = ports.filter(\.active).map(\.device)
+        var sets = up.count > 1 ? [up.joined(separator: "+")] : []
+        let saved = options.clusterDevice
+        if ClusterSetup.chosen(saved).count > 1, !sets.contains(saved) { sets.append(saved) }
+        return sets
+    }
+
+    private func interfaces(_ devices: [String]) -> String {
+        devices.map(RdmaPort.interface).joined(separator: " + ")
     }
 
     var body: some View {
@@ -1133,9 +1146,9 @@ private struct ThunderboltClusterSectionContent: View {
     }
 
     private var pair: ThunderboltPair {
-        let up = ports.first(where: \.active)
-        let addressed = up.map { ClusterSetup.ipv4(on: $0.interface) == ClusterSetup.linkAddress(options.clusterRole) } ?? false
-        return .of(ports: ports, role: options.clusterRole, hasAddress: addressed, cluster: server.cluster, leader: leader)
+        let addressed = ClusterSetup.addressed(options.clusterRole, devices: devices)
+        return .of(ports: ports, role: options.clusterRole, hasAddress: addressed, cluster: server.cluster, leader: leader,
+                   unplugged: unplugged)
     }
 
     /// The models a pair can run, video first.
@@ -1173,7 +1186,12 @@ private struct ThunderboltClusterSectionContent: View {
                 Text("To turn it on, on both Macs: shut down, then hold the power button until Options appears and open it. Choose Utilities ▸ Terminal, type rdma_ctl enable, press Return, and restart.")
                     .font(.app(.caption2)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             case .noCable:
-                status(L10n.text("Connect the other Mac to this one with a Thunderbolt 5 cable."), "cable.connector", .secondary)
+                if unplugged.isEmpty {
+                    status(L10n.text("Connect the other Mac to this one with a Thunderbolt 5 cable."), "cable.connector", .secondary)
+                } else {
+                    status(L10n.format("No cable in %@.", interfaces(unplugged)), "cable.connector", .orange)
+                    unpairButton
+                }
             case .ready(let leader):
                 if let leader, !leadInstead {
                     let model = server.lanPeers[leader]?.leads ?? ""
@@ -1343,6 +1361,10 @@ private struct ThunderboltClusterSectionContent: View {
                         ForEach(ports, id: \.device) { p in
                             Text(verbatim: "\(p.interface)\(p.active ? "" : " (no cable)")").tag(p.device)
                         }
+                        ForEach(cableSets, id: \.self) { set in
+                            let missing = !ClusterSetup.unplugged(set, ports: ports).isEmpty
+                            Text(verbatim: interfaces(ClusterSetup.chosen(set)) + (missing ? " (no cable)" : "")).tag(set)
+                        }
                     }
                     .labelsHidden().frame(width: 200)
                 }
@@ -1356,18 +1378,21 @@ private struct ThunderboltClusterSectionContent: View {
     @ViewBuilder private var linkRow: some View {
         SettingsRow(title: L10n.text("Link"), explainer: L10n.text("A Thunderbolt 5 cable straight between the two Macs, with RDMA turned on.")) {
             if let p = port, p.active {
-                if let ip = ClusterSetup.ipv4(on: p.interface) {
-                    Label(L10n.format("%@ connected · %@", p.interface, ip), systemImage: "checkmark.circle.fill")
+                if ClusterSetup.addressed(options.clusterRole, devices: devices) {
+                    let ips = devices.compactMap { ClusterSetup.ipv4(on: RdmaPort.interface($0)) }
+                    Label(L10n.format("%@ connected · %@", interfaces(devices), ips.joined(separator: ", ")), systemImage: "checkmark.circle.fill")
                         .foregroundStyle(.green).font(.app(.caption))
                 } else {
-                    Button(L10n.format("Set up %@…", p.interface)) {
-                        setupError = ThunderboltAddressJob.apply(options.clusterRole)
+                    Button(L10n.format("Set up %@…", interfaces(devices))) {
+                        setupError = ThunderboltAddressJob.apply(options.clusterRole, devices: ClusterSetup.chosen(options.clusterDevice))
                         ports = ClusterSetup.ports()
                     }
                     .help(L10n.text("Gives the port its cluster address; the first time macOS asks for your password, and it stays set up after restarts."))
                 }
             } else if ports.isEmpty {
                 Text("RDMA is off: run `rdma_ctl enable` in Recovery").font(.app(.caption)).foregroundStyle(.orange)
+            } else if !unplugged.isEmpty {
+                Text(L10n.format("No cable in %@.", interfaces(unplugged))).font(.app(.caption)).foregroundStyle(.orange)
             } else {
                 Text("No cable on a Thunderbolt 5 port").font(.app(.caption)).foregroundStyle(.orange)
             }

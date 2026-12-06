@@ -66,6 +66,45 @@ final class ClusterSetupTests: XCTestCase {
         XCTAssertNil(ClusterSetup.workerArgs(o, modelDirs: [], ports: { [] }))
     }
 
+    /// Both launches name every cable; each Mac reads the host's address off the first one (set by hand here).
+    func testSeveralCablesReachBothLaunches() {
+        let up = [RdmaPort(device: "rdma_en3", active: true), RdmaPort(device: "rdma_en4", active: true)]
+        var o = ServerOptions()
+        o.clusterRole = .host
+        o.clusterModelPath = "/m/Flash"
+        o.clusterMode = .tensor
+        o.clusterDevice = "rdma_en3+rdma_en4"
+        let host = ["en3": "192.168.0.1", "en4": "192.168.0.5"]
+        XCTAssertEqual(ClusterSetup.hostArgs(o, ports: { up }, address: { host[$0] }),
+                       ["--dist", "tensor", "--dist-coordinator", "192.168.0.1:32323",
+                        "--dist-device", "rdma_en3+rdma_en4", "--dist-model", "/m/Flash"])
+        o.clusterRole = .worker
+        let worker = ["en3": "192.168.0.2", "en4": "192.168.0.6"]
+        XCTAssertEqual(ClusterSetup.workerArgs(o, modelDirs: [], ports: { up }, address: { worker[$0] }),
+                       ["worker", "--coordinator", "192.168.0.1:32323", "--device", "rdma_en3+rdma_en4"])
+        XCTAssertNil(ClusterSetup.workerArgs(o, modelDirs: [], ports: { [up[0]] }, address: { worker[$0] }), "en4 has no cable")
+    }
+
+    /// A pair is set up when every port it uses carries this Mac's address on its own cable's subnet.
+    func testEveryCableNeedsItsOwnAddress() {
+        let addr = ["en3": "10.254.77.1", "en4": "10.254.78.1"]
+        XCTAssertTrue(ClusterSetup.addressed(.host, devices: ["rdma_en3", "rdma_en4"], address: { addr[$0] }))
+        XCTAssertFalse(ClusterSetup.addressed(.host, devices: ["rdma_en4", "rdma_en3"], address: { addr[$0] }), "cables swapped")
+        XCTAssertFalse(ClusterSetup.addressed(.worker, devices: ["rdma_en3"], address: { addr[$0] }), "the other role's address")
+        XCTAssertFalse(ClusterSetup.addressed(.host, devices: ["rdma_en3", "rdma_en5"], address: { addr[$0] }), "a cable without one")
+        XCTAssertFalse(ClusterSetup.addressed(.host, devices: [], address: { addr[$0] }))
+    }
+
+    /// Chosen ports count only while each has a cable in; with none chosen, the first port that is up.
+    func testChosenPortsNeedEveryCablePluggedIn() {
+        let ports = { [RdmaPort(device: "rdma_en5", active: false), RdmaPort(device: "rdma_en3", active: true),
+                       RdmaPort(device: "rdma_en4", active: true)] }
+        XCTAssertEqual(ClusterSetup.devices(" rdma_en4 + rdma_en3 ", ports: ports), ["rdma_en4", "rdma_en3"])
+        XCTAssertEqual(ClusterSetup.devices("rdma_en3+rdma_en5", ports: ports), [], "en5 has no cable")
+        XCTAssertEqual(ClusterSetup.devices("", ports: ports), ["rdma_en3"])
+        XCTAssertEqual(ClusterSetup.unplugged("rdma_en3+rdma_en5+rdma_en6", ports: ports()), ["rdma_en5", "rdma_en6"])
+    }
+
     /// Joining or leaving as the worker changes no server flag, so it asks for no restart;
     /// becoming or changing the host does.
     func testOnlyTheHostsClusterFieldsNeedARestart() {

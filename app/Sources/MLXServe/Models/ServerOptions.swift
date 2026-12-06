@@ -1189,7 +1189,7 @@ extension ServerOptions {
             needsRestart: true),
         "clusterDevice": .init(
             title: "Thunderbolt port",
-            explainer: "The port the cable to the other Mac is in.",
+            explainer: "The port the cable to the other Mac is in. With several cables, each joins the same port on both Macs (en3 to en3), and both Macs choose the same set.",
             needsRestart: true),
         "clusterCoordinator": .init(
             title: "Host address",
