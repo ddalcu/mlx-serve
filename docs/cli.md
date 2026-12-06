@@ -61,6 +61,7 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 | `--prompt TEXT` | `"Hello"` | Prompt for interactive mode |
 | `--max-tokens N` | `100` | Maximum tokens to generate |
 | `--temp F` | `0.0` | Sampling temperature (0 = greedy) |
+| `--thinking-temp F` | none | Serve-mode sampling temperature inside thinking blocks (`--temp` / `temperature` applies to the answer; `[0, 2]`) |
 | `--ctx-size N` | auto | Context window size, prompt + reply (auto = the largest the model serves under the GPU ceiling, `--gpu-ceiling-gib` / `--memory-preset` included, less the OS reserve). Above a model's limit it is clamped with a warning naming both numbers; a per-model `ctx_size` above it refuses that load. `/v1/models` shows each model's served context, and a longer prompt is a 400 before any prefill |
 | `--embedding-max-length N` | auto | Per-input token ceiling for `/v1/embeddings` (auto = the model's declared window; over-limit inputs get a 400, never silent truncation) |
 | `--timeout N` | `300` | Stall timeout — seconds *without a new token* (a request that keeps producing never times out) |

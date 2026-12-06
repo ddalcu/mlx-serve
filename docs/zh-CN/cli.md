@@ -51,6 +51,7 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 | `--prompt TEXT` | `"Hello"` | 交互模式的提示词 |
 | `--max-tokens N` | `100` | 最多生成多少 Token |
 | `--temp F` | `0.0` | 采样温度（0 = 贪心） |
+| `--thinking-temp F` | 无 | 服务模式下思考块内的采样温度（`--temp` / `temperature` 应用于正式回答；`[0, 2]`） |
 | `--ctx-size N` | 自动 | 上下文窗口大小（自动 = 依据 GPU 内存计算） |
 | `--embedding-max-length N` | 自动 | `/v1/embeddings` 每个输入的 Token 上限（自动 = 模型声明的窗口；超限输入返回 400，绝不静默截断） |
 | `--timeout N` | `300` | 停滞超时 —— *没有新 Token* 的秒数（持续有产出的请求永不超时） |

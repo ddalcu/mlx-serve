@@ -9,6 +9,8 @@ const Bias = @import("../../abi/engine.zig").Bias;
 /// Sampling parameters for token generation.
 pub const SamplingParams = struct {
     temperature: f32 = 1.0,
+    /// Temperature while inside an open think block (`think_bound.in_think`); null = always `temperature`.
+    thinking_temperature: ?f32 = null,
     top_p: f32 = 1.0,
     top_k: u32 = 0, // 0 = disabled
     min_p: ?f32 = null,
@@ -64,10 +66,31 @@ pub const SamplingParams = struct {
         return self.constraint != null or self.penalized();
     }
 
+    /// Effective temperature for the current thinking phase, given the request's answer temperature.
+    pub fn phaseTemperature(answer_temp: f32, thinking_temp: ?f32, tb: ?*const ThinkBound) f32 {
+        const tt = thinking_temp orelse return answer_temp;
+        const b = tb orelse return answer_temp;
+        return if (b.in_think) tt else answer_temp;
+    }
+
     /// Whether the same request must answer the same twice: greedy, or sampled under a seed. Such a request takes
     /// nothing an earlier request left (a drafter's state, its answer): rounds that line up otherwise verify rows
     /// whose logits part in the low bits, and a near-tie token flips.
     pub fn repeats(self: SamplingParams) bool {
-        return self.seed != null or self.temperature < 0.01 or self.top_k == 1;
+        const think_stochastic = self.think_bound != null and (self.thinking_temperature orelse 0) >= 0.01;
+        return self.seed != null or (self.temperature < 0.01 and !think_stochastic) or self.top_k == 1;
     }
 };
+
+test "SamplingParams: phaseTemperature and repeats respect thinking_temperature" {
+    const testing = @import("std").testing;
+    const forced = [_]u32{11};
+    var tb = ThinkBound{ .budget = 100, .opener_id = 10, .closer_id = 11, .forced = &forced, .in_think = true };
+    try testing.expectApproxEqAbs(@as(f32, 0.9), SamplingParams.phaseTemperature(0.6, 0.9, &tb), 1e-6);
+    tb.in_think = false;
+    try testing.expectApproxEqAbs(@as(f32, 0.6), SamplingParams.phaseTemperature(0.6, 0.9, &tb), 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.6), SamplingParams.phaseTemperature(0.6, null, &tb), 1e-6);
+    try testing.expect(!(SamplingParams{ .temperature = 0.0, .thinking_temperature = 0.9, .think_bound = &tb }).repeats());
+    try testing.expect((SamplingParams{ .temperature = 0.0, .thinking_temperature = 0.9 }).repeats());
+    try testing.expect((SamplingParams{ .temperature = 0.0, .thinking_temperature = 0.0, .think_bound = &tb }).repeats());
+}
