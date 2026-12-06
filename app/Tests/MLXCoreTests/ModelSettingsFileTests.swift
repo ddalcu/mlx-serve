@@ -278,6 +278,31 @@ final class ModelSettingsFileTests: XCTestCase {
         XCTAssertNil(o.extra["loop_depth"])
     }
 
+    /// A stored `loopcd` object survives verbatim through a load, an edit of another field and a
+    /// save: T2 removes the sheet's only writer of the key, and the server still reads what is stored.
+    func testStoredLoopCdObjectSurvivesASaveThatChangesAnotherField() throws {
+        let path = tempPath()
+        var file = ModelSettingsFile()
+        file.set(ModelOverride(json: ["loopcd": ["omega": 0.15, "ref": "first"]]), for: "/m/a")
+        try file.save(path: path)
+
+        var loaded = ModelSettingsFile.load(path: path)
+        var entry = try XCTUnwrap(loaded.override(for: "/m/a"))
+        let stored = try XCTUnwrap(entry.loopCd as? [String: Any])
+        XCTAssertEqual(stored["omega"] as? Double, 0.15)
+        XCTAssertEqual(stored["ref"] as? String, "first")
+
+        entry.ctxSize = 4096
+        loaded.set(entry, for: "/m/a")
+        try loaded.save(path: path)
+
+        let after = try XCTUnwrap(ModelSettingsFile.load(path: path).override(for: "/m/a"))
+        XCTAssertEqual(after.ctxSize, 4096)
+        let kept = try XCTUnwrap(after.loopCd as? [String: Any])
+        XCTAssertEqual(kept["omega"] as? Double, 0.15)
+        XCTAssertEqual(kept["ref"] as? String, "first")
+    }
+
     /// `loop_effort_depth` is the live effort-mapping switch the server reads per request: a
     /// strict bool (JSON 0/1 numbers and strings are ignored, never coerced), nil/true/false
     /// round-trip, and toggling it alone is save-only — the model never reloads for it.
