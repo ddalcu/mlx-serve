@@ -738,7 +738,7 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
     // Append all 1+m verify captures into the assistant cache inside the verify
     // dispatch; partial accept trims the tail with an O(1) truncate (same path
     // under tracing).
-    const pre_append = model.lilicorr == null;
+    const pre_append = model.lilicorr == null and sel_path == null;
     const dctx_step_snap = dctx.cache.step;
     if (pre_append) {
         try dflash_mod.appendContext(model, dctx, cap_out, anchor_pos);
