@@ -1328,6 +1328,118 @@ test "wired residency: a [wired] line prints only for another mode or a figure m
     try std.testing.expect(!off.moved(off));
 }
 
+/// patches/mlx-metal-wide-reserve.patch's C entry points, looked up by name as `wiredResidency` looks up its own.
+const WideReserve = struct {
+    arm: *const fn (usize, ?[*]const usize, usize) callconv(.c) c_int,
+    read: *const fn ([*]usize, usize) callconv(.c) void,
+    plant: *const fn (c_int) callconv(.c) void,
+
+    const Stats = struct { floor: usize, buffers: usize, bytes: usize, idle: usize, hits: usize, misses: usize, miss_bytes: usize };
+
+    fn lookup() ?WideReserve {
+        if (comptime !builtin.os.tag.isDarwin()) return null;
+        const self = std.c.dlopen(null, .{ .LAZY = true }) orelse return null;
+        return .{
+            .arm = @ptrCast(@alignCast(std.c.dlsym(self, "mlx_metal_wide_reserve") orelse return null)),
+            .read = @ptrCast(@alignCast(std.c.dlsym(self, "mlx_metal_wide_reserve_stats") orelse return null)),
+            .plant = @ptrCast(@alignCast(std.c.dlsym(self, "mlx_metal_wide_reserve_plant") orelse return null)),
+        };
+    }
+
+    fn stats(self: WideReserve) Stats {
+        var v: [7]usize = @splat(0);
+        self.read(&v, v.len);
+        return .{ .floor = v[0], .buffers = v[1], .bytes = v[2], .idle = v[3], .hits = v[4], .misses = v[5], .miss_bytes = v[6] };
+    }
+};
+
+fn activeBytes() !usize {
+    var v: usize = 0;
+    try check(mlx_get_active_memory(&v));
+    return v;
+}
+
+/// An evaluated float32 arange of `bytes` bytes: one MLX allocation of exactly that size.
+fn evaluatedBytes(bytes: usize) !mlx_array {
+    var a = mlx_array_new();
+    errdefer _ = mlx_array_free(a);
+    try check(mlx_arange(&a, 0, @floatFromInt(bytes / 4), 1, .float32, gpuStream()));
+    try check(mlx_array_eval(a));
+    try check(mlx_synchronize(gpuStream())); // the command buffer done, so a free returns the buffer at once
+    return a;
+}
+
+/// The reserve's round trip; `plant` arms the patch's planted aliasing bug (every hit shares the largest buffer)
+/// right after the arming, and the round trip must then fail.
+fn wideReserveRoundTrip(w: WideReserve, plant: bool) !void {
+    const MiB: usize = 1 << 20;
+    const floor = 16 * MiB;
+    const sizes = [_]usize{ 16 * MiB, 32 * MiB };
+    const reserve = sizes[0] + sizes[1];
+    defer w.plant(0);
+    defer _ = w.arm(0, null, 0);
+    try check(mlx_clear_cache()); // a cached buffer of the size would serve the request before the reserve
+    const unarmed = try activeBytes();
+
+    if (w.arm(floor, &sizes, sizes.len) != 0) return error.WideReserveArmFailed;
+    if (plant) w.plant(1);
+    const armed = w.stats();
+    try std.testing.expectEqual(WideReserve.Stats{ .floor = floor, .buffers = 2, .bytes = reserve, .idle = reserve, .hits = 0, .misses = 0, .miss_bytes = 0 }, armed);
+    try std.testing.expectEqual(unarmed + reserve, try activeBytes()); // active from the arming on, idle or in use
+
+    {
+        // At the floor: the 16 MiB buffer. Above it: 24 MiB takes the smallest idle buffer at least its size, 32 MiB.
+        const at = try evaluatedBytes(16 * MiB);
+        defer _ = mlx_array_free(at);
+        const above = try evaluatedBytes(24 * MiB);
+        defer _ = mlx_array_free(above);
+        const both = w.stats();
+        if (@intFromPtr(mlx_array_data_float32(at).?) == @intFromPtr(mlx_array_data_float32(above).?)) return error.WideReserveAliased;
+        try std.testing.expectEqual(@as(usize, 2), both.hits);
+        try std.testing.expectEqual(@as(usize, 0), both.idle);
+        try std.testing.expectEqual(unarmed + reserve, try activeBytes());
+
+        // Below the floor: never the reserve. At the floor with the reserve empty: a miss, served by MLX.
+        const below = try evaluatedBytes(8 * MiB);
+        _ = mlx_array_free(below);
+        const empty = try evaluatedBytes(16 * MiB);
+        _ = mlx_array_free(empty);
+        const after = w.stats();
+        try std.testing.expectEqual(@as(usize, 2), after.hits);
+        try std.testing.expectEqual(@as(usize, 1), after.misses);
+        try std.testing.expectEqual(16 * MiB, after.miss_bytes);
+    }
+    // Their frees put both buffers back: idle again, still active.
+    const freed = w.stats();
+    try std.testing.expectEqual(reserve, freed.idle);
+    try std.testing.expectEqual(@as(usize, 2), freed.hits);
+    try std.testing.expectEqual(unarmed + reserve, try activeBytes());
+
+    // Re-arming starts from a fresh reserve of the same bytes; disarming releases the idle buffers from active memory.
+    if (w.arm(floor, &sizes, sizes.len) != 0) return error.WideReserveArmFailed;
+    try std.testing.expectEqual(WideReserve.Stats{ .floor = floor, .buffers = 2, .bytes = reserve, .idle = reserve, .hits = 0, .misses = 0, .miss_bytes = 0 }, w.stats());
+    try std.testing.expectEqual(unarmed + reserve, try activeBytes());
+    try std.testing.expectEqual(@as(c_int, 0), w.arm(0, null, 0));
+    try std.testing.expectEqual(WideReserve.Stats{ .floor = 0, .buffers = 0, .bytes = 0, .idle = 0, .hits = 0, .misses = 0, .miss_bytes = 0 }, w.stats());
+    try std.testing.expectEqual(unarmed, try activeBytes());
+}
+
+test "wired residency: the wide reserve serves an allocation at or above its floor, takes it back at its free and releases it disarmed" {
+    // Bar: live allocations at and above the floor take distinct reserve buffers, frees return them, disarming frees the bytes.
+    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    if (noGpuBackend() or virtualGpu()) return error.SkipZigTest;
+    const w = WideReserve.lookup() orelse return error.NoWideReserve;
+    try wideReserveRoundTrip(w, false);
+}
+
+test "wired residency: the wide reserve round trip fails with the patch's planted aliasing bug" {
+    // Bar: with mlx_metal_wide_reserve_plant(1) every hit shares one buffer, and the round trip above catches it.
+    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    if (noGpuBackend() or virtualGpu()) return error.SkipZigTest;
+    const w = WideReserve.lookup() orelse return error.NoWideReserve;
+    try std.testing.expectError(error.WideReserveAliased, wideReserveRoundTrip(w, true));
+}
+
 test "custom Metal kernels run on the Metal backend only" {
     try std.testing.expectEqual(builtin.os.tag.isDarwin(), metalKernelsAvailable());
 }
