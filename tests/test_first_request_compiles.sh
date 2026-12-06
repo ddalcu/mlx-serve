@@ -1,8 +1,8 @@
 #!/bin/bash
 # test_first_request_compiles.sh — the first time a build loads a model it warms its Metal kernels with requests of
 # its own, so the prompts someone sends add next to nothing to Metal's shader cache; a later load owes nothing and
-# serves none. By default the model is ready first and warms when idle (short prompts only); with --warmup-full it
-# warms before it reports ready, long prompts included. The server runs as a copy of the binary under its own bundle
+# serves none. By default the model loads first and warms when idle (short prompts only), /health answering warming
+# until that ends; with --warmup-full it warms before it reports ready, long prompts included. The server runs as a copy of the binary under its own bundle
 # id, so its shader cache starts EMPTY (a build's first run on a machine), and the cache index is sized around a short
 # chat, a short prompt and another question under it, then a long prompt and another question under that. A copy with
 # --no-warmup-eager is the control: there the first prompts compile what the load did not, and the test must see it.
@@ -62,6 +62,7 @@ done
 
 READY="Model ready (loaded on inference thread)"
 DONE="Warm requests complete"
+HEALTH_OK="Start-up work done: /health reports ok"
 line_of() { grep -a -n -m1 -F "$1" "$2" | cut -d: -f1; }
 
 # compiled <binary> <log> <keep|empty> <idle|ready> [flag]: bytes the shader-library index gained over the short
@@ -118,6 +119,9 @@ FAIL=0
 fail() { echo -e "${RED}FAIL${NC} $1"; FAIL=1; }
 # Default: ready first, the warm requests after it. --warmup-full: the warm requests first.
 [ "$(line_of "$READY" "$SCRATCH/idle.log")" -lt "$(line_of "$DONE" "$SCRATCH/idle.log")" ] || fail "the default load served its warm requests before it reported ready"
+# /health answers ok only once the idle warm-up has ended, so a client that waits for it measures no warm request.
+OK_AT=$(line_of "$HEALTH_OK" "$SCRATCH/idle.log")
+[ -n "$OK_AT" ] && [ "$(line_of "$DONE" "$SCRATCH/idle.log")" -lt "$OK_AT" ] || fail "/health answered ok before the idle warm-up ended"
 FULL_DONE=$(line_of "$DONE" "$SCRATCH/full.log")
 [ -n "$FULL_DONE" ] && [ "$FULL_DONE" -lt "$(line_of "$READY" "$SCRATCH/full.log")" ] || fail "--warmup-full reported ready before it had served its warm requests"
 for log in idle2 full2 cold; do

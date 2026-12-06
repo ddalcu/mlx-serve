@@ -36,6 +36,9 @@ pub const mlx_ops = @import("mlx/ops.zig");
 pub const mlx_array = @import("mlx/array.zig");
 /// The server's leveled log: a plugin's lines go to stderr and the server's log file like the blocks' own.
 pub const log = @import("sdk/util/log.zig");
+/// Start-up work a plugin runs after its load (a background warm): `begin` before it, `end` once it stops, and
+/// `/health` answers `warming` in between (`sdk/util/startup_work.zig`).
+pub const startup_work = @import("sdk/util/startup_work.zig");
 /// The op scope over mlx-c (`mlx/scope.zig`): a forward's intermediates kept in the scope and freed together.
 pub const mlx_scope = @import("mlx/scope.zig");
 /// What the machine has and how loaded it is (`sdk/util/system.zig`): memory, memory pressure, CPU and GPU load, GPU
