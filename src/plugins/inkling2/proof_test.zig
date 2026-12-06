@@ -4022,29 +4022,73 @@ test "inkling2 draft: stepGroupBundled matches plain decode on the release pack"
     }
     try testing.expect(s_accepted >= 4);
 
-    // Copy drafts (mixed copy+drafter and all-copy) and per-lane `accept_cap == 0` stay on `stepGroupBundled`.
-    var copy_buf = [7]u32{ 1, 2, 3, 4, 5, 6, 7 };
-    for ([_]bool{ false, true }) |all_copy| {
-        var fs: [B]abi.Forward = undefined;
-        var outs: [B]abi.ForwardOut = @splat(.{});
-        var h_arr: [B]abi.Handle = undefined;
-        var s_arr: [B]u32 = undefined;
-        for (0..B) |i| {
-            h_arr[i] = caches[i].handle();
-            s_arr[i] = @intCast(300 + i);
-            fs[i] = .{
-                .mode = .verify, .logits = .all_rows, .rows = 1, .cache_ops = &test_cache.ops,
-                .tokens = .of(scur_tok[i .. i + 1]), .slots = .of(s_arr[i .. i + 1]),
-                .positions = .of(cur_pos[i .. i + 1]), .caches = .of(h_arr[i .. i + 1]),
-                .accept_cap = if (i == 0) 0 else 7,
-                .draft_ids = if (all_copy) .of(&copy_buf) else if (i == 1) .of(copy_buf[0..3]) else .{},
-            };
+    // Copy drafts (mixed copy+drafter and all-copy) and per-lane `accept_cap == 0` stay on `stepGroupBundled`
+    // and match plain greedy decode's `tokens`, `next_token`, and `position` across every lane.
+    const expectMatchesPlain = struct {
+        fn check(got: u32, want: u32, lg: []const f32) !void {
+            if (got == want) return;
+            const gap = lg[want] - lg[got];
+            try testing.expect(gap <= 0.01 * @abs(lg[want]));
         }
-        try testing.expect(step_group(rel.m, &fs, &outs, B).isOk());
-        try testing.expectEqual(@as(u32, 0), outs[0].round.accepted);
+    }.check;
+    for ([_]bool{ false, true }, 0..) |all_copy, mode_i| {
+        var copy_bufs: [B][3]u32 = undefined;
         for (0..B) |i| {
-            scur_tok[i] = outs[i].round.next_token;
-            cur_pos[i] = @intCast(outs[i].round.position);
+            caches[i].deinit();
+            caches[i] = try test_cache.TestCache.init(std.heap.c_allocator, n_layers);
+            cur_pos[i] = @intCast(prompts[i].len);
+            scur_tok[i] = first_toks[i];
+            copy_bufs[i] = .{ want_toks[i][1], want_toks[i][2], if (want_toks[i][3] == 1) 2 else 1 };
+            var h = [_]abi.Handle{caches[i].handle()};
+            var out: abi.ForwardOut = .{};
+            try testing.expect(plugin.table.forward(rel.m, &.{ .mode = .prefill, .logits = .last_row, .rows = @intCast(prompts[i].len), .tokens = .of(prompts[i]), .slots = .of(&[_]u32{@intCast(400 + mode_i * 10 + i)}), .positions = .of(&[_]u32{0}), .caches = .of(&h), .cache_ops = &test_cache.ops }, &out).isOk());
+            try ops.eval(.{ .ctx = out.logits.ctx });
+            _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
+        }
+        var off: [B]usize = @splat(0);
+        var exact: [B]bool = @splat(true);
+        for (0..2) |round_i| {
+            var fs: [B]abi.Forward = undefined;
+            var outs: [B]abi.ForwardOut = @splat(.{});
+            var h_arr: [B]abi.Handle = undefined;
+            var s_arr: [B]u32 = undefined;
+            for (0..B) |i| {
+                h_arr[i] = caches[i].handle();
+                s_arr[i] = @intCast(400 + mode_i * 10 + i);
+                const rem: u32 = @intCast(gen_n - 1 - off[i]);
+                fs[i] = .{
+                    .mode = .verify, .logits = .all_rows, .rows = 1, .cache_ops = &test_cache.ops,
+                    .tokens = .of(scur_tok[i .. i + 1]), .slots = .of(s_arr[i .. i + 1]),
+                    .positions = .of(cur_pos[i .. i + 1]), .caches = .of(h_arr[i .. i + 1]),
+                    .accept_cap = if (round_i == 0 and i == 0) 0 else @min(@as(u32, 7), rem),
+                    .draft_ids = if (round_i == 0 and (all_copy or i == 1)) .of(&copy_bufs[i]) else .{},
+                };
+            }
+            try testing.expect(step_group(rel.m, &fs, &outs, B).isOk());
+            if (round_i == 0) {
+                try testing.expectEqual(@as(u32, 0), outs[0].round.accepted);
+                try testing.expectEqual(@as(u32, 1), outs[0].round.n);
+                try testing.expect(outs[1].round.accepted <= 3);
+            }
+            for (0..B) |i| {
+                const rd = outs[i].round;
+                try testing.expect(rd.n >= 1);
+                try testing.expectEqual(@as(u64, cur_pos[i]) + @as(u64, rd.n), rd.position);
+                try testing.expectEqual(scur_tok[i], rd.tokens[0]);
+                for (0..rd.n) |j| {
+                    if (exact[i] and off[i] + j < gen_n and rd.tokens[j] != want_toks[i][off[i] + j]) {
+                        try expectMatchesPlain(rd.tokens[j], want_toks[i][off[i] + j], step_logits[i][off[i] + j]);
+                        exact[i] = false;
+                    }
+                }
+                if (exact[i] and off[i] + rd.n < gen_n) {
+                    try expectMatchesPlain(rd.next_token, want_toks[i][off[i] + rd.n], step_logits[i][off[i] + rd.n]);
+                    if (rd.next_token != want_toks[i][off[i] + rd.n]) exact[i] = false;
+                }
+                off[i] += rd.n;
+                scur_tok[i] = rd.next_token;
+                cur_pos[i] = @intCast(rd.position);
+            }
         }
     }
 }
@@ -5587,4 +5631,60 @@ test "inkling2 draft: appendFullBatch matches per-lane appendFull across lanes" 
         try testing.expect((try parity.maxAbsDiffF32(try g.sliceAxis(cc_b[i].fk[0], 2, 0, tot), try g.sliceAxis(cc_s[i].fk[0], 2, 0, tot), s)) <= 1e-2);
         try testing.expect((try parity.maxAbsDiffF32(try g.sliceAxis(cc_b[i].fv[0], 2, 0, tot), try g.sliceAxis(cc_s[i].fv[0], 2, 0, tot), s)) <= 1e-2);
     }
+    // Solo `appendFullBatch` (1 lane) is bit-identical to `appendFull`.
+    var solo_b: draft.ContextKv = .{};
+    var solo_s: draft.ContextKv = .{};
+    defer { solo_b.release(); solo_s.release(); }
+    const st0 = try randomRow(&g, a, 23300, &.{ 1, 5, @as(c_int, TAPS) * H }, 0.5, .bfloat16);
+    const st1 = try randomRow(&g, a, 23301, &.{ 1, 3, @as(c_int, TAPS) * H }, 0.5, .bfloat16);
+    try d.appendFull(&g, &solo_s, &.{st0}, 0);
+    try d.appendFull(&g, &solo_s, &.{st1}, 5);
+    const sc0 = try d.appendFullBatch(&g, &.{.{ .cc = &solo_b, .taps = st0, .first = 0 }}, &held);
+    try ops.asyncMany(held[0..sc0]);
+    const sc1 = try d.appendFullBatch(&g, &.{.{ .cc = &solo_b, .taps = st1, .first = 5 }}, &held);
+    try ops.asyncMany(held[0..sc1]);
+    try testing.expectEqual(@as(f32, 0.0), try parity.maxAbsDiffF32(try g.sliceAxis(solo_b.fk[0], 2, 0, 8), try g.sliceAxis(solo_s.fk[0], 2, 0, 8), s));
+    try testing.expectEqual(@as(f32, 0.0), try parity.maxAbsDiffF32(try g.sliceAxis(solo_b.fv[0], 2, 0, 8), try g.sliceAxis(solo_s.fv[0], 2, 0, 8), s));
+}
+
+// Bar: solo Q8 Markov with native bf16 `base` produces bit-identical tokens and confidence to f32-cast `base`.
+test "inkling2 draft: solo Q8 markov with native bf16 base is bit-identical to f32 base" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+
+    const R: c_int = 128;
+    const H: c_int = 128;
+    const V: c_int = 2048;
+    const vocab: c_int = 2000;
+    const steps: c_int = 7;
+    var d: draft.Drafter = .{
+        .cfg = .{ .layers = 0, .heads = 1, .kv_heads = 1, .head_dim = 64, .intermediate = 1, .window = 4, .block = steps + 1, .rank = R, .tap_count = 1 },
+        .hidden = H, .s = s,
+        .norm = try randomRow(&g, a, 24000, &.{H}, 0.5, .bfloat16),
+        .prev_rows = try randomRow(&g, a, 24001, &.{ V, R }, 0.3, .bfloat16),
+        .rnn = .{ .w = try randomRow(&g, a, 24002, &.{ 3 * R, 2 * R + 2 * H }, 0.08, .bfloat16) },
+        .rnn_bias = try randomRow(&g, a, 24003, &.{3 * R}, 0.05, .bfloat16),
+        .fold = try randomRow(&g, a, 24004, &.{ R, V }, 0.15, .bfloat16),
+        .fold_bias = try randomRow(&g, a, 24005, &.{ 1, 1, V }, 0.1, .bfloat16),
+    };
+    const qf = try draft.quantizeFold(&g, d.fold, 64);
+    d.fold_q = qf[0];
+    d.fold_s = qf[1];
+    d.fold_qb = qf[2];
+    const t1 = try g.fromSlice(i32, &.{42}, &.{1});
+    const rows = try randomRow(&g, a, 24010, &.{ 1, steps, H }, 0.5, .bfloat16);
+    const newest = try randomRow(&g, a, 24020, &.{ 1, 1, H }, 0.5, .bfloat16);
+    const base_bf16 = try randomRow(&g, a, 24030, &.{ 1, steps, V }, 3.0, .bfloat16);
+    const base_f32 = try g.astype(base_bf16, .float32);
+
+    const got = try d.markov(&g, t1, rows, newest, base_bf16, vocab, 30.0, true, null);
+    const want = try d.markov(&g, t1, rows, newest, base_f32, vocab, 30.0, true, null);
+    try ops.evalMany(&.{ got.tokens, got.confidence, want.tokens, want.confidence });
+    const n: usize = @intCast(steps);
+    try testing.expectEqualSlices(i32, mlx.mlx_array_data_int32(want.tokens).?[0..n], mlx.mlx_array_data_int32(got.tokens).?[0..n]);
+    try testing.expectEqualSlices(f32, mlx.mlx_array_data_float32(want.confidence).?[0..n], mlx.mlx_array_data_float32(got.confidence).?[0..n]);
 }
