@@ -58,7 +58,7 @@ struct QuickLauncherView: View {
                 .foregroundStyle(Color.accentColor)
             TextField("Ask the local model anything…", text: $query)
                 .textFieldStyle(.plain)
-                .font(.app(.title2, weight: .regular))
+                .font(.app(.title, weight: .regular))
                 .focused($focused)
                 .onSubmit {
                     if controller.submit(query) { query = "" }
