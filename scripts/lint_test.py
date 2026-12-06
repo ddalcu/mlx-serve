@@ -75,6 +75,18 @@ class OneWay(unittest.TestCase):
         llama = 'const ffi = @import("ffi.zig");\nconst r = ffi.mlx_llama_open(p);\n'
         self.assertEqual(count("raw-mlx-c", {"src/engines/llama/bridge.zig": HDR + llama}), 0)
 
+    def test_cached_pack_read(self):
+        read = HDR + "fn f() !void {\n    try mlx.check(mlx.mlx_load_safetensors(&t, &m, p, s));\n    _ = c.mlx_load_safetensors_reader(&t, &m, r, s);\n}\n"
+        self.assertEqual(count("cached-pack-read", {"src/plugins/krea/x.zig": read}), 2)
+        self.assertEqual(count("cached-pack-read", {"src/sdk/weights/lora.zig": read}), 2)
+        for ok in ("src/sdk/weights/load.zig", "src/sdk/weights/nocache_reader.zig", "src/engines/mlx/cache/ssd/disk_tier.zig",
+                   "src/sdk/testing/golden.zig", "src/plugins/krea/served_test.zig", "src/plugins/deepseek_v41/x.zig"):
+            self.assertEqual(count("cached-pack-read", {ok: read}), 0, ok)
+        in_test = HDR + 'test "t" {\n    try mlx.check(mlx.mlx_load_safetensors(&t, &m, p, s));\n}\n'
+        self.assertEqual(count("cached-pack-read", {"src/plugins/krea/x.zig": in_test}), 0)
+        routed = HDR + "// not mlx_load_safetensors: the reader\ntry load.readSafetensors(&t, &m, p, s);\n"
+        self.assertEqual(count("cached-pack-read", {"src/plugins/krea/x.zig": routed}), 0)
+
     def test_env_read(self):
         reads = HDR + 'const v = std.c.getenv("HOME");\nconst n = readEnvUsize("MLX_SERVE_X", 0);\n_ = setenv("MLX_SERVE_Y", "1", 1);\n'
         self.assertEqual(count("env-read", {"src/host/x.zig": reads}), 3)

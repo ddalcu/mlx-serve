@@ -56,6 +56,8 @@ RULES = [
     ("file-over-cap", f"a file over {SOFT_CAP} production lines"),
     ("extern-twin", "a second Zig type for one C value: an extern struct repeating another's fields outside the ABI's "
                     "two sides, a C function type naming MLX's array, or a @ptrCast between array-handle slices"),
+    ("cached-pack-read", "a safetensors read (`mlx_load_safetensors`, `_reader`) outside the weight reader "
+                         "(sdk/weights/load.zig `readSafetensors`), a test or SAFETENSORS_READERS"),
 ]
 RULE_IDS = [r for r, _ in RULES]
 
@@ -504,6 +506,30 @@ def r_extern_twin(f, ctx):
             yield i, "@ptrCast between array-handle slices: copy `.ctx` per value"
 
 
+# The files that may call MLX's safetensors readers, each with its reason. Every other pack read goes through
+# sdk/weights/load.zig, which reads past the page cache on macOS: a cached read leaves each pack byte in the page cache
+# beside the MLX buffer that keeps it, up to twice the pack at the load's peak.
+SAFETENSORS_READERS = {
+    "src/mlx/ffi.zig": "the extern declarations",
+    "src/sdk/weights/load.zig": "the weight reader (Linux and Windows read cached)",
+    "src/sdk/weights/nocache_reader.zig": "the reader past the page cache, and its byte-identity test against MLX's",
+    "src/mlx/array.zig": "the slow-reader guard of the waits-for-reads patch: a test reader, not a pack",
+    "src/engines/mlx/cache/ssd/disk_tier.zig": "KV-cache files the engine wrote, not pack bytes",
+    "src/engines/mlx/cache/prefix_cache.zig": "KV-cache files the engine wrote, not pack bytes",
+}
+# Test fixtures (outside test blocks too) and the frozen in-tree DeepSeek runner, which keeps its own reads.
+SAFETENSORS_READER_GLOBS = ("src/sdk/testing/*", "src/*_test.zig", "src/plugins/deepseek_v4*/*")
+SAFETENSORS_READ = re.compile(r'\bmlx_load_safetensors(?:_reader)?\b')
+
+
+def r_cached_pack_read(f, ctx):
+    if f.path in SAFETENSORS_READERS or any(fnmatch.fnmatch(f.path, g) for g in SAFETENSORS_READER_GLOBS):
+        return
+    for i, c in enumerate(f.code):
+        if not f.is_test[i] and SAFETENSORS_READ.search(c):
+            yield i, f"{f.lines[i].strip()[:100]}: read it through sdk/weights/load.zig (kit.weights.load)"
+
+
 def r_file_over_cap(f, ctx):
     if f.prod_lines > SOFT_CAP:
         yield 0, f"{f.prod_lines} production lines"
@@ -528,6 +554,7 @@ FILE_RULES = {
     "graph-scope": r_graph_scope,
     "file-over-cap": r_file_over_cap,
     "extern-twin": r_extern_twin,
+    "cached-pack-read": r_cached_pack_read,
 }
 
 
