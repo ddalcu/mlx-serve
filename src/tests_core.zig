@@ -157,6 +157,7 @@ test {
     _ = @import("host/cli/cli.zig");
     _ = @import("host/cli/slide.zig");
     _ = @import("sdk/weights/slide.zig");
+    _ = @import("sdk/living.zig");
     _ = @import("host/launch/launch.zig");
     _ = @import("host/lan/lan.zig");
     _ = @import("host/api/providers.zig");

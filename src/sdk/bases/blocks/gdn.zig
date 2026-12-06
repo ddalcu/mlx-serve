@@ -17,6 +17,7 @@ const compiled = @import("compiled.zig");
 const gdn_decode = @import("../../blocks/gdn/decode.zig");
 const fused = @import("../../blocks/gdn/decode_fused.zig");
 const kernels = @import("../../blocks/gdn/kernels.zig");
+const slide_hook = @import("../../living/hook.zig");
 const gate_mod = @import("../../blocks/gdn/gate.zig");
 const row_exact = @import("row_exact.zig");
 
@@ -210,7 +211,8 @@ fn mix(w: *const Gdn.Weights, c: *Ctx, x: Array) !Array {
 
     // A Hadamard pack, one decode token: prework, recurrence, norm-gate and the out projection's input rotation in two
     // dispatches, the rotation seeded so the projection reads it as rotated.
-    if (w.out.rht) |reg| if (batch == 1 and seq == 1 and !capture and conv != null and ssm != null and geo.kernel == 4 and w.out.signs.ctx != null) fast: {
+    const grad_mode = slide_hook.gradMode();
+    if (!grad_mode) if (w.out.rht) |reg| if (batch == 1 and seq == 1 and !capture and conv != null and ssm != null and geo.kernel == 4 and w.out.signs.ctx != null) fast: {
         var ins = gdnInputs(w, p, conv.?, ssm.?, eps);
         ins.signs = w.out.signs;
         const r = (try gdn_decode.step(geo.dec(), reg.block, ins, g.s)) orelse break :fast;
@@ -222,7 +224,7 @@ fn mix(w: *const Gdn.Weights, c: *Ctx, x: Array) !Array {
     };
 
     // One decode token: prework and recurrence in one dispatch, then the norm-gate.
-    if (w.out.rht == null and batch == 1 and seq == 1 and !capture and conv != null and ssm != null and geo.kernel == 4 and fused.gdnDecodeRecurEnabled()) fast: {
+    if (!grad_mode and w.out.rht == null and batch == 1 and seq == 1 and !capture and conv != null and ssm != null and geo.kernel == 4 and fused.gdnDecodeRecurEnabled()) fast: {
         const r = (try gdn_decode.recur(geo.dec(), gdnInputs(w, p, conv.?, ssm.?, eps), g.s)) orelse break :fast;
         try adopt3(g, .{ r.y, r.conv_state, r.ssm_state });
         const flat = (try fused.gdnNormGateFused(g.s, r.y, p.z, 0, value_dim, w.norm_w, eps, swish, geo.hv, geo.dv, 1, 1)) orelse break :fast;
@@ -236,7 +238,7 @@ fn mix(w: *const Gdn.Weights, c: *Ctx, x: Array) !Array {
     }
 
     // Verify rows: the same kernel over S tokens, keeping every row's state for the rollback.
-    if (w.out.rht == null and batch == 1 and seq >= 1 and seq <= gdn_decode.MAX_SEQ and capture and conv != null and ssm != null and geo.kernel == 4 and fused.gdnDecodeRecurEnabled()) fast: {
+    if (!grad_mode and w.out.rht == null and batch == 1 and seq >= 1 and seq <= gdn_decode.MAX_SEQ and capture and conv != null and ssm != null and geo.kernel == 4 and fused.gdnDecodeRecurEnabled()) fast: {
         const ins = gdnInputs(w, p, conv.?, ssm.?, eps);
         if (c.tree) |t| return treeVerify(w, c, p, ins, ssm.?, t.table);
         if (fused.gdnVerifyFoldEnabled()) fold: {
@@ -276,7 +278,7 @@ fn mix(w: *const Gdn.Weights, c: *Ctx, x: Array) !Array {
     var beta_fused: ?Array = null;
 
     const prefill_fused = geo.wide_prework and seq > 1 and fused.gdnPrefillFusedFor(seq, batch);
-    if ((batch * seq <= fused.GDN_FUSED_MAX_ROWS or prefill_fused) and geo.kernel == 4 and (conv != null or prefill_fused)) blk: {
+    if (!grad_mode and (batch * seq <= fused.GDN_FUSED_MAX_ROWS or prefill_fused) and geo.kernel == 4 and (conv != null or prefill_fused)) blk: {
         const incoming = conv orelse try g.zeros(&.{ batch, 3, conv_dim }, ops.dtype(p.qkv));
         const pre = (fused.gdnPreworkFused(g.s, .{
             .qkv = p.qkv,
@@ -348,7 +350,7 @@ fn mix(w: *const Gdn.Weights, c: *Ctx, x: Array) !Array {
     const out_dtype: Dtype = if (in_dtype == .float16) .float16 else .bfloat16;
     var y: Array = undefined;
 
-    if (!mlx.streamIsGpu(g.s)) {
+    if (!mlx.streamIsGpu(g.s) or grad_mode) {
         const r = (try kernels.gdnRecurCuda(g.s, q_scaled, k_scaled, v_heads, gate, beta, ssm_in, false, capture, out_dtype)) orelse
             try kernels.gdnRecurOps(g.s, q_scaled, k_scaled, v_heads, gate, beta, ssm_in, false, capture, out_dtype);
         y = try g.adopt(r.y);

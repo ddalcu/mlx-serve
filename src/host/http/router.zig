@@ -144,6 +144,8 @@ const ROUTE_PATHS = [_][]const u8{
     "/v1/recall",
     "/v1/responses",
     "/v1/responses/compact",
+    "/v1/slide/graph",
+    "/v1/slide/learn",
     "/v1/unload-model",
     "/v1/video/generations",
 };
@@ -152,6 +154,7 @@ const ROUTE_PATHS = [_][]const u8{
 fn routeExists(path: []const u8) bool {
     // `/v1/responses/{id}` (GET/DELETE) is matched by prefix, not by a literal.
     if (std.mem.startsWith(u8, path, "/v1/responses/")) return true;
+    if (std.mem.startsWith(u8, path, "/v1/slide/fact/")) return true;
     for (ROUTE_PATHS) |p| if (std.mem.eql(u8, path, p)) return true;
     return false;
 }
@@ -496,6 +499,33 @@ pub fn handleConnection(
             return;
         }
         try sendErrorResponse(allocator, stream, "405 Method Not Allowed", "method_not_allowed", "GET or DELETE /v1/recall", 405);
+        return;
+    }
+    if (isRoute(path, "/v1/slide/learn")) {
+        const slide_api = @import("../api/slide.zig");
+        if (std.mem.eql(u8, method, "POST")) {
+            try slide_api.handleLearn(allocator, stream, registry, request_body);
+            return;
+        }
+        try sendErrorResponse(allocator, stream, "405 Method Not Allowed", "method_not_allowed", "POST /v1/slide/learn", 405);
+        return;
+    }
+    if (isRoute(path, "/v1/slide/graph")) {
+        const slide_api = @import("../api/slide.zig");
+        if (std.mem.eql(u8, method, "GET")) {
+            try slide_api.handleGraph(allocator, stream, registry);
+            return;
+        }
+        try sendErrorResponse(allocator, stream, "405 Method Not Allowed", "method_not_allowed", "GET /v1/slide/graph", 405);
+        return;
+    }
+    if (std.mem.startsWith(u8, path, "/v1/slide/fact/")) {
+        const slide_api = @import("../api/slide.zig");
+        if (std.mem.eql(u8, method, "DELETE")) {
+            try slide_api.handleDeleteFact(allocator, stream, registry, path["/v1/slide/fact/".len..]);
+            return;
+        }
+        try sendErrorResponse(allocator, stream, "405 Method Not Allowed", "method_not_allowed", "DELETE /v1/slide/fact/{id}", 405);
         return;
     }
     if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/models/rescan")) {

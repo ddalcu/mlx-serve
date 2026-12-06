@@ -414,6 +414,21 @@ pub extern "c" fn mlx_closure_apply(res: *mlx_vector_array, cls: mlx_closure, in
 pub extern "c" fn mlx_compile(res: *mlx_closure, fun: mlx_closure, shapeless: bool) c_int;
 pub const mlx_compile_cache = extern struct { ctx: ?*anyopaque = null };
 pub extern "c" fn mlx_detail_compile_clear_cache(cache: mlx_compile_cache) c_int;
+pub const mlx_closure_value_and_grad = extern struct { ctx: ?*anyopaque = null };
+pub extern "c" fn mlx_closure_value_and_grad_free(cls: mlx_closure_value_and_grad) c_int;
+pub extern "c" fn mlx_closure_value_and_grad_apply(
+    res_0: *mlx_vector_array,
+    res_1: *mlx_vector_array,
+    cls: mlx_closure_value_and_grad,
+    inputs: mlx_vector_array,
+) c_int;
+pub extern "c" fn mlx_value_and_grad(
+    res: *mlx_closure_value_and_grad,
+    fun: mlx_closure,
+    argnums: [*]const c_int,
+    argnums_num: usize,
+) c_int;
+pub extern "c" fn mlx_stop_gradient(res: *mlx_array, a: mlx_array, s: mlx_stream) c_int;
 
 // Map string -> array
 pub extern "c" fn mlx_map_string_to_array_new() mlx_map_string_to_array;

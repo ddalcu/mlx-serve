@@ -36,6 +36,7 @@ const sigmoidTable = @import("../../blocks/hc/hc_prefill.zig").sigmoidTable;
 const routed = @import("../../weights/routed.zig");
 const streamed = @import("../../weights/streamed.zig");
 const HiddenAct = @import("../../blocks/mlp/activations.zig").HiddenAct;
+const slide_hook = @import("../../living/hook.zig");
 
 const Array = ops.Array;
 const Graph = ops.Graph;
@@ -243,21 +244,27 @@ fn routerLogits(w: *const Moe.Weights, parent: *Graph, x: Array) !Array {
     return parent.keep(try t.matmul(try t.astype(x, .float32), w.router.w));
 }
 
-fn route(w: *const Moe.Weights, g: *Graph, logits: Array, fold: ?router_kernel.RouterGate) !Routed {
+fn route(w: *const Moe.Weights, g: *Graph, logits_in: Array, fold: ?router_kernel.RouterGate) !Routed {
+    const grad_mode = slide_hook.gradMode();
+    const logits = if (grad_mode) try g.call(mlx.mlx_stop_gradient, .{logits_in}) else logits_in;
     switch (w.route) {
         .logit_bias => |bias| {
-            if (try router_kernel.moeRouterTopK(g.s, logits, bias, w.top_k, .logit_bias, false, 1.0, .float32, 0, 0, null)) |r| return adoptRouting(g, r);
+            if (!grad_mode) if (try router_kernel.moeRouterTopK(g.s, logits, bias, w.top_k, .logit_bias, false, 1.0, .float32, 0, 0, null)) |r| return adoptRouting(g, r);
             return adoptRouting(g, try routing.kolibriRoutingChain(logits, bias, w.top_k, g.s));
         },
         .sigmoid_bias => |r| {
             if (r.n_group > 1) return adoptRouting(g, try routing.groupLimitedRouting(logits, r.expert_bias, w.top_k, r.n_group, r.topk_group, r.norm, r.scale, g.s));
-            if (try router_kernel.moeRouterTopK(g.s, logits, r.expert_bias, w.top_k, .sigmoid_bias, r.norm, r.scale, .bfloat16, 0, 0, null)) |f| return adoptRouting(g, f);
-            if (w.route_fn.ctx != null) if (try compiled.apply(g, w.route_fn, &.{ logits, r.expert_bias }, 2)) |o| return .{ .inds = o[0], .scores = o[1] };
+            if (!grad_mode) {
+                if (try router_kernel.moeRouterTopK(g.s, logits, r.expert_bias, w.top_k, .sigmoid_bias, r.norm, r.scale, .bfloat16, 0, 0, null)) |f| return adoptRouting(g, f);
+                if (w.route_fn.ctx != null) if (try compiled.apply(g, w.route_fn, &.{ logits, r.expert_bias }, 2)) |o| return .{ .inds = o[0], .scores = o[1] };
+            }
             return adoptRouting(g, try routing.hy3RoutingChain(logits, r.expert_bias, w.top_k, r.norm, r.scale, g.s));
         },
         .softmax => {
-            if (try router_kernel.moeRouterTopK(g.s, logits, .{ .ctx = null }, w.top_k, .softmax, true, 1.0, ops.dtype(logits), 0, 0, fold)) |r| return adoptRouting(g, r);
-            if (w.route_fn.ctx != null) if (try compiled.apply(g, w.route_fn, &.{logits}, 2)) |o| return .{ .inds = o[0], .scores = o[1] };
+            if (!grad_mode) {
+                if (try router_kernel.moeRouterTopK(g.s, logits, .{ .ctx = null }, w.top_k, .softmax, true, 1.0, ops.dtype(logits), 0, 0, fold)) |r| return adoptRouting(g, r);
+                if (w.route_fn.ctx != null) if (try compiled.apply(g, w.route_fn, &.{logits}, 2)) |o| return .{ .inds = o[0], .scores = o[1] };
+            }
             return adoptRouting(g, try routing.moeRoutingChain(logits, w.top_k, g.s));
         },
     }
@@ -275,11 +282,12 @@ fn geglu(w: *const Moe.Weights, parent: *Graph, gate: Array, up: Array) !Array {
 fn swigluAct(w: *const Moe.Weights, parent: *Graph, gate: Array, up: Array, limit_out: f32) !Array {
     const s = parent.s;
     if (limit_out > 0) return parent.adopt(try swigluClampOut(s, gate, up, limit_out));
+    const grad_mode = slide_hook.gradMode();
     if (w.clamp_limit > 0) {
-        if (try fused_act.fusedClampedSwiGLU(s, gate, up, w.clamp_limit)) |y| return parent.adopt(y);
+        if (!grad_mode) if (try fused_act.fusedClampedSwiGLU(s, gate, up, w.clamp_limit)) |y| return parent.adopt(y);
         return parent.adopt(try clampedSwiGLU(s, gate, up, w.clamp_limit));
     }
-    if (try fused_act.fusedSwiGLU(s, gate, up)) |y| return parent.adopt(y);
+    if (!grad_mode) if (try fused_act.fusedSwiGLU(s, gate, up)) |y| return parent.adopt(y);
     var t = parent.scope();
     defer t.deinit();
     return parent.keep(try t.mul(try t.mul(gate, try t.sigmoid(gate)), up));
@@ -530,7 +538,14 @@ fn routedExperts(w: *const Moe.Weights, g: *Graph, x: Array, r: Routed, shared_d
     const ungated_a4: ?moe_affine4.Ungated = if (B * S != 1) null else ungatedA4(w, gq.bits, gq.group_size);
     const fp4_shared: ?moe_affine4.Shared = if (B * S == 1) if (shared_down) |sd| .{ .down = sd, .logit = r.gate_logit.? } else null else null;
     const cuda_fmt = if (mlx.cudaAvailable()) gather_qmv_rows.moeCudaFormat(B * S, gq.mode, uq.mode, dq.mode, true, false, w.up.expert_scale.ctx != null, w.clamp_limit > 0) else null;
-    if (w.format_banks) |fb| {
+    if (slide_hook.gradMode()) {
+        const inds = try g.call(mlx.mlx_stop_gradient, .{r.inds});
+        const x5 = try g.reshape(x, &.{ B, S, 1, 1, D });
+        const gate = try g.call(mlx.mlx_squeeze, .{try expertMm(g, x5, &w.gate, .{ .ctx = null }, inds, false)});
+        const up = try g.call(mlx.mlx_squeeze, .{try expertMm(g, x5, &w.up, .{ .ctx = null }, inds, false)});
+        const act = try g.expandDims(try geglu(w, g, gate, up), -2);
+        out = try g.call(mlx.mlx_squeeze, .{try expertMm(g, act, &w.down, .{ .ctx = null }, inds, false)});
+    } else if (w.format_banks) |fb| {
         out = try formatSwiglu(w, &fb, g, x, r);
         reduced = true;
     } else if (w.streamed) |*st| {
@@ -594,8 +609,14 @@ fn sharedDown(w: *const Moe.Weights, parent: *Graph, se: *const SharedExpert, x:
     var t = parent.scope();
     defer t.deinit();
     const g = &t;
-    if (!rows) return parent.keep(try se.down.forward(g, try swigluAct(w, g, try se.gate.forward(g, x), try se.up.forward(g, x), w.shared_limit_out)));
-    return parent.keep(try se.down.forwardRows(g, try swigluAct(w, g, try se.gate.forwardRows(g, x), try se.up.forwardRows(g, x), w.shared_limit_out)));
+    var out = if (!rows)
+        try se.down.forward(g, try swigluAct(w, g, try se.gate.forward(g, x), try se.up.forward(g, x), w.shared_limit_out))
+    else
+        try se.down.forwardRows(g, try swigluAct(w, g, try se.gate.forwardRows(g, x), try se.up.forwardRows(g, x), w.shared_limit_out));
+    if (slide_hook.current()) |hook| if (hook.inject_fn) |inj| {
+        out = try inj(hook.inject_ctx.?, g, hook.current_layer, x, out);
+    };
+    return parent.keep(out);
 }
 
 /// min(silu(g), L) * clamp(u, -L, L) in f32, cast back to `gate`'s dtype: Ling-3.1's SwiGLU on a clamped layer

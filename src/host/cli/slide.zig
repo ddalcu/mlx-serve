@@ -1,7 +1,9 @@
-//! `mlx-serve slide status|init`: inspect or widen MoE shared-expert pockets for Living Weights.
+//! `mlx-serve slide status|init|learn|rollback`: Living Weights checkpoint surgery, offline learning, and rollback.
 
 const std = @import("std");
 const slide = @import("../../sdk/weights/slide.zig");
+const pocket_io = @import("../../sdk/living/pocket_io.zig");
+const mlx_engine = @import("../engines/mlx.zig");
 const log = @import("../../sdk/util/log.zig");
 
 const Allocator = std.mem.Allocator;
@@ -9,11 +11,16 @@ const Allocator = std.mem.Allocator;
 pub const usage =
     \\usage: mlx-serve slide status <model-dir>
     \\       mlx-serve slide init <model-dir> [--neurons N] [--dry-run]
+    \\       mlx-serve slide learn <model-dir> --text <fact> [--question <q>]... [--neurons N] [--layers K] [--max-steps S] [--graph <path>]
+    \\       mlx-serve slide rollback <model-dir>
     \\
-    \\  status  Report shared-expert pocket state (width, learned neurons, quant, experts, shards).
-    \\  init    Widen every MoE shared expert in <model-dir> by +N zero-initialized neurons
-    \\          (default: 64) and stamp `mlx_learned_neurons` into config.json.
-    \\          Always run on a copy (e.g. `cp -cRL` on APFS); symlinks and hardlinks are refused.
+    \\  status    Report shared-expert pocket state (width, learned neurons, quant, experts, shards).
+    \\  init      Widen every MoE shared expert in <model-dir> by +N zero-initialized neurons
+    \\            (default: 64) and stamp `mlx_learned_neurons` into config.json.
+    \\            Always run on a copy (e.g. `cp -cRL` on APFS); symlinks and hardlinks are refused.
+    \\  learn     Teach <model-dir> a new fact directly into its shared-expert pocket weights,
+    \\            verify held-out recall and steady non-drift, and persist in place.
+    \\  rollback  Restore the original checkpoint files from `.mlx-slide-original/`.
     \\
 ;
 
@@ -77,6 +84,72 @@ pub fn cmdSlide(gpa: Allocator, io: std.Io, args: []const []const u8) !void {
                 rep.bytes_added,
             });
         }
+    } else if (std.mem.eql(u8, sub, "learn")) {
+        var fact_text: ?[]const u8 = null;
+        var graph_path: ?[]const u8 = null;
+        var neurons: usize = slide.default_neurons;
+        var per_fact: usize = 10;
+        var max_steps: usize = 36;
+        var qs: std.ArrayList([]const u8) = .empty;
+        var i: usize = 2;
+        while (i < args.len) : (i += 1) {
+            if (std.mem.eql(u8, args[i], "--text") and i + 1 < args.len) {
+                i += 1;
+                fact_text = args[i];
+            } else if (std.mem.eql(u8, args[i], "--question") and i + 1 < args.len) {
+                i += 1;
+                try qs.append(a, args[i]);
+            } else if (std.mem.eql(u8, args[i], "--graph") and i + 1 < args.len) {
+                i += 1;
+                graph_path = args[i];
+            } else if (std.mem.eql(u8, args[i], "--neurons") and i + 1 < args.len) {
+                i += 1;
+                neurons = std.fmt.parseInt(usize, args[i], 10) catch return fail("slide learn: invalid --neurons '{s}'\n", .{args[i]});
+            } else if (std.mem.eql(u8, args[i], "--layers") and i + 1 < args.len) {
+                i += 1;
+                per_fact = std.fmt.parseInt(usize, args[i], 10) catch return fail("slide learn: invalid --layers '{s}'\n", .{args[i]});
+            } else if (std.mem.eql(u8, args[i], "--max-steps") and i + 1 < args.len) {
+                i += 1;
+                max_steps = std.fmt.parseInt(usize, args[i], 10) catch return fail("slide learn: invalid --max-steps '{s}'\n", .{args[i]});
+            } else {
+                return fail("slide learn: unknown argument '{s}'\n{s}", .{ args[i], usage });
+            }
+        }
+        const text = fact_text orelse return fail("slide learn: --text <fact> is required\n{s}", .{usage});
+        const req: mlx_engine.SlideLearnReq = .{
+            .io = io,
+            .allocator = gpa,
+            .model_dir = dir,
+            .fact_text = text,
+            .questions = qs.items,
+            .graph_path = graph_path,
+            .neurons_on_init = neurons,
+            .per_fact = per_fact,
+            .max_steps = max_steps,
+        };
+        var out: mlx_engine.SlideLearnOut = .{};
+        if (mlx_engine.api().slide_learn_offline(&req, &out)) |err_name| {
+            return fail("slide learn: {s}\n", .{err_name});
+        }
+        defer {
+            if (out.subject.len > 0) gpa.free(out.subject);
+            if (out.expected_value.len > 0) gpa.free(out.expected_value);
+            if (out.message.len > 0) gpa.free(out.message);
+        }
+        try writeOut(io, "recalled:  {} (saved: {}, fact_id: {d})\n", .{ out.recalled, out.saved, out.fact_id });
+        try writeOut(io, "subject:   {s}  |  expected_value: {s}\n", .{ out.subject, out.expected_value });
+        try writeOut(io, "checks:    held {d}/{d}, steady {d}/{d}, layers {d}, final_loss {d:.4}\n", .{
+            out.held_passed, out.held_total, out.steady_passed, out.steady_total, out.layers_used, out.final_loss,
+        });
+        try writeOut(io, "timings:   read={d}ms fit={d}ms values={d}ms check={d}ms save={d}ms\n", .{
+            out.read_ms, out.fit_ms, out.values_ms, out.check_ms, out.save_ms,
+        });
+        try writeOut(io, "message:   {s}\n", .{out.message});
+        if (!out.recalled) return error.SlideCliFailed;
+    } else if (std.mem.eql(u8, sub, "rollback")) {
+        if (args.len > 2) return fail("slide rollback: unexpected argument '{s}'\n{s}", .{ args[2], usage });
+        const n = pocket_io.rollback(gpa, io, dir) catch |e| return fail("slide rollback: {s}\n", .{describeError(e)});
+        try writeOut(io, "rolled back {d} original file(s) in {s}\n", .{ n, dir });
     } else {
         return fail("{s}", .{usage});
     }
@@ -95,6 +168,7 @@ fn describeError(e: anyerror) []const u8 {
         error.MixedExpertQuant => "shared-expert projections have mismatched quantization settings",
         error.UnexpectedShape => "shared-expert tensor shape does not match config width/quantization",
         error.UnsupportedDtype => "unsupported tensor dtype (expected U32 weights and BF16/F16 scales/biases)",
+        error.NoSnapshot => "no .mlx-slide-original/ rollback snapshot found",
         else => @errorName(e),
     };
 }

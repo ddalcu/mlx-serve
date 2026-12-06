@@ -1281,6 +1281,12 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(1);
             }
             engine_flags.recall = true;
+        } else if (std.mem.eql(u8, args[i], "--slide")) {
+            @import("host/api/slide.zig").enabled = true;
+        } else if (std.mem.eql(u8, args[i], "--slide-graph") and i + 1 < args.len) {
+            i += 1;
+            @import("host/api/slide.zig").graph_override = args[i];
+            @import("host/api/slide.zig").enabled = true;
         } else if (std.mem.eql(u8, args[i], "--shutdown-persist-secs") and i + 1 < args.len) {
             i += 1;
             server_mod.shutdown_persist_secs = std.fmt.parseInt(u32, args[i], 10) catch {
@@ -1499,6 +1505,10 @@ pub fn main(init: std.process.Init) !void {
         }
         // Allocated for the process, like the argv borrow --api-key uses.
         server_mod.g_api_key = key;
+    }
+    if (@import("host/api/slide.zig").enabled and server_mod.g_api_key == null) {
+        log.err("--slide requires an API key (--api-key, --api-key-env, or --api-key-file)\n", .{});
+        std.process.exit(1);
     }
     if (!server_mod.mtpAllowedByDefault(mtp_forced, mlx.metalKernelsAvailable(), mlx.cudaAvailable())) enable_mtp = false;
 

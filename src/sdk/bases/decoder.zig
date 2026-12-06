@@ -9,6 +9,7 @@ const ops = @import("../../mlx/ops.zig");
 const abi = @import("../../abi/plugin.zig");
 const block = @import("block.zig");
 const run_mod = @import("run.zig");
+const slide_hook = @import("../living/hook.zig");
 
 const Array = ops.Array;
 const Graph = ops.Graph;
@@ -77,6 +78,8 @@ pub fn Decoder(comptime spec: anytype) type {
             if (@hasDecl(Hooks, "afterEmbed")) h = try Hooks.afterEmbed(&w.extra, &c, h);
             var dt = mlx.DtypeTrace.begin("decoder", h, null);
 
+            const sh = slide_hook.current();
+            const has_inject = sh != null and sh.?.inject_fn != null;
             var carried: ?Array = null;
             for (w.layers, 0..) |*L, i| {
                 var lg = g.scope();
@@ -86,11 +89,18 @@ pub fn Decoder(comptime spec: anytype) type {
                 const normed = carried orelse try Norm.forward(&L.input_norm, &c, h);
                 const mixed = try blockOut(Mixer, &L.mixer, &c, normed);
                 const mid = try Seam.mid(&c, h, mixed.x, mixed.norm, Norm, &L.post_norm);
+                if (sh) |hook| {
+                    hook.current_layer = @intCast(i);
+                    if (hook.capture_mlp_in) |dst| if (i < dst.len) {
+                        var own = mlx.mlx_array_new();
+                        try mlx.check(mlx.mlx_array_set(&own, mid.normed));
+                        dst[i] = own;
+                    };
+                }
                 const m = try blockOut(Mlp, &L.mlp, &c, mid.normed);
-                const next: ?*const Norm.Weights = if (per_layer) null else if (i + 1 < w.layers.len) &w.layers[i + 1].input_norm else &w.final_norm;
+                const next: ?*const Norm.Weights = if (per_layer or has_inject) null else if (i + 1 < w.layers.len) &w.layers[i + 1].input_norm else &w.final_norm;
                 var end = try Seam.end(&c, mid.h, m.x, m.norm, Norm, next);
                 if (per_layer) end.h = try Hooks.perLayer(&w.extra, &c, end.h);
-
                 c.g = g;
                 const old_h = h;
                 h = try g.keep(end.h);

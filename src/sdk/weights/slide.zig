@@ -22,15 +22,7 @@ pub const single_name = "model.safetensors";
 pub const config_name = "config.json";
 pub const save_pending_name = ".mlx-slide-save-pending";
 pub const default_neurons: usize = 64;
-
-pub const Quant = struct {
-    bits: u8,
-    group: usize,
-
-    pub fn perWord(q: Quant) usize {
-        return 32 / @as(usize, q.bits);
-    }
-};
+pub const Quant = @import("../living/affine.zig").Quant;
 
 pub const Status = struct {
     width_key: []const u8,
@@ -63,7 +55,7 @@ pub const InitReport = struct {
     dry_run: bool,
 };
 
-const ConfigInfo = struct {
+pub const ConfigInfo = struct {
     scope: ?[]const u8,
     width_key: []const u8,
     width: usize,
@@ -72,7 +64,7 @@ const ConfigInfo = struct {
     quant_obj: ?std.json.ObjectMap,
 };
 
-const ExpertSpec = struct {
+pub const ExpertSpec = struct {
     /// Prefix ending with '.', e.g. "language_model.model.layers.0.mlp.shared_expert."
     base: []const u8,
     /// Input projection names present: e.g. &{"gate_proj", "up_proj"} or &{"up_proj"} or &{"w1", "w3"}
@@ -82,7 +74,7 @@ const ExpertSpec = struct {
     quant: Quant,
 };
 
-const TensorMeta = struct {
+pub const TensorMeta = struct {
     name: []const u8,
     dtype: []const u8,
     shape: []usize,
@@ -97,7 +89,7 @@ const Replacement = struct {
     bytes: []u8,
 };
 
-const ShardHeader = struct {
+pub const ShardHeader = struct {
     data_start: usize,
     metadata_json: ?Value,
     tensors: []TensorMeta,
@@ -370,7 +362,7 @@ pub fn init(gpa: Allocator, io: Io, dir_path: []const u8, opts: InitOpts) !InitR
 
 // ── discovery & inspection ──────────────────────────────────────────────────────────────────
 
-const Discovery = struct {
+pub const Discovery = struct {
     experts: []ExpertSpec,
     touched_shards: [][]const u8,
     has_index: bool,
@@ -384,7 +376,7 @@ const Discovery = struct {
     }
 };
 
-fn inspectConfig(arena: Allocator, io: Io, dir_path: []const u8) !ConfigInfo {
+pub fn inspectConfig(arena: Allocator, io: Io, dir_path: []const u8) !ConfigInfo {
     var dir = try Io.Dir.cwd().openDir(io, dir_path, .{});
     defer dir.close(io);
     const raw = try dir.readFileAlloc(io, config_name, arena, .limited(8 << 20));
@@ -441,7 +433,7 @@ fn inspectConfig(arena: Allocator, io: Io, dir_path: []const u8) !ConfigInfo {
     };
 }
 
-fn discoverExperts(arena: Allocator, io: Io, dir_path: []const u8, cfg: ConfigInfo) !Discovery {
+pub fn discoverExperts(arena: Allocator, io: Io, dir_path: []const u8, cfg: ConfigInfo) !Discovery {
     var dir = try Io.Dir.cwd().openDir(io, dir_path, .{});
     defer dir.close(io);
 
@@ -613,7 +605,7 @@ fn isFloat16Dtype(dtype: []const u8) bool {
 
 // ── symlink / hardlink & save-pending guards ────────────────────────────────────────────────
 
-fn findLinked(arena: Allocator, io: Io, dir_path: []const u8) !?[]const u8 {
+pub fn findLinked(arena: Allocator, io: Io, dir_path: []const u8) !?[]const u8 {
     var dir = try Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
     defer dir.close(io);
     var it = dir.iterate();
@@ -631,7 +623,7 @@ fn findLinked(arena: Allocator, io: Io, dir_path: []const u8) !?[]const u8 {
     return null;
 }
 
-fn hasSavePending(io: Io, dir_path: []const u8) !bool {
+pub fn hasSavePending(io: Io, dir_path: []const u8) !bool {
     var dir = try Io.Dir.cwd().openDir(io, dir_path, .{});
     defer dir.close(io);
     _ = dir.statFile(io, save_pending_name, .{ .follow_symlinks = false }) catch |e| switch (e) {
@@ -641,7 +633,7 @@ fn hasSavePending(io: Io, dir_path: []const u8) !bool {
     return true;
 }
 
-fn savePendingBegin(io: Io, dir_path: []const u8) !void {
+pub fn savePendingBegin(io: Io, dir_path: []const u8) !void {
     var dir = try Io.Dir.cwd().openDir(io, dir_path, .{});
     defer dir.close(io);
     var f = try dir.createFile(io, save_pending_name, .{ .exclusive = true });
@@ -650,7 +642,7 @@ fn savePendingBegin(io: Io, dir_path: []const u8) !void {
     try f.sync(io);
 }
 
-fn savePendingFinish(io: Io, dir_path: []const u8) !void {
+pub fn savePendingFinish(io: Io, dir_path: []const u8) !void {
     var dir = try Io.Dir.cwd().openDir(io, dir_path, .{});
     defer dir.close(io);
     dir.deleteFile(io, save_pending_name) catch |e| switch (e) {
@@ -661,7 +653,7 @@ fn savePendingFinish(io: Io, dir_path: []const u8) !void {
 
 // ── safetensors header read, streaming rewrite, index & config atomic update ────────────────
 
-fn readShardHeader(arena: Allocator, io: Io, dir_path: []const u8, shard_name: []const u8) !ShardHeader {
+pub fn readShardHeader(arena: Allocator, io: Io, dir_path: []const u8, shard_name: []const u8) !ShardHeader {
     var dir = try Io.Dir.cwd().openDir(io, dir_path, .{});
     defer dir.close(io);
     var file = try dir.openFile(io, shard_name, .{});
@@ -725,12 +717,12 @@ fn readShardHeader(arena: Allocator, io: Io, dir_path: []const u8, shard_name: [
     };
 }
 
-fn findTensor(hdr: ShardHeader, name: []const u8) ?TensorMeta {
+pub fn findTensor(hdr: ShardHeader, name: []const u8) ?TensorMeta {
     for (hdr.tensors) |t| if (std.mem.eql(u8, t.name, name)) return t;
     return null;
 }
 
-fn readTensorBytes(io: Io, dir_path: []const u8, shard_name: []const u8, data_start: usize, meta: TensorMeta, out: []u8) !void {
+pub fn readTensorBytes(io: Io, dir_path: []const u8, shard_name: []const u8, data_start: usize, meta: TensorMeta, out: []u8) !void {
     var dir = try Io.Dir.cwd().openDir(io, dir_path, .{});
     defer dir.close(io);
     var file = try dir.openFile(io, shard_name, .{});
@@ -867,7 +859,7 @@ fn updateConfigWidth(arena: Allocator, io: Io, dir_path: []const u8, scope: ?[]c
     try writeAtomic(arena, io, dir, config_name, text);
 }
 
-fn writeAtomic(arena: Allocator, io: Io, dir: Io.Dir, name: []const u8, bytes: []const u8) !void {
+pub fn writeAtomic(arena: Allocator, io: Io, dir: Io.Dir, name: []const u8, bytes: []const u8) !void {
     const tmp = try std.fmt.allocPrint(arena, "{s}.mlx-slide.tmp", .{name});
     {
         var f = try dir.createFile(io, tmp, .{ .truncate = true });

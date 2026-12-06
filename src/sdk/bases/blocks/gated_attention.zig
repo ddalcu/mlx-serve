@@ -25,6 +25,7 @@ const dq = @import("../../blocks/attention/decode_attn_quant.zig");
 const qk_norm_rope = @import("../../blocks/rope/qk_norm_rope.zig");
 const residual_norm = @import("../../blocks/norms/residual_norm.zig");
 const decode_fused = @import("../../blocks/gdn/decode_fused.zig");
+const slide_hook = @import("../../living/hook.zig");
 const DenseKVView = @import("../../blocks/attention/kv_view.zig").DenseKVView;
 const rope_scaling = @import("../../config/rope_scaling.zig");
 
@@ -173,7 +174,7 @@ fn mix(w: *const GatedAttention.Weights, c: *Ctx, x: Array) !Array {
     const off: c_int = @intCast(c.offset());
     var q_rope: ?Array = null;
     var k_rope: Array = undefined;
-    const fusable = b == 1 and c.mrope == null and geo.ntk == null and w.q_norm.ctx != null and w.k_norm.ctx != null and qk_norm_rope.qkNormRopeFusedEnabled();
+    const fusable = !slide_hook.gradMode() and b == 1 and c.mrope == null and geo.ntk == null and w.q_norm.ctx != null and w.k_norm.ctx != null and qk_norm_rope.qkNormRopeFusedEnabled();
     if (fusable and s == 1 and hd == 128) blk: {
         const ang = qk_rope.angles(c, w.angles, family, rd, geo.base(), geo.yarn_freqs, off, 1, 1.0, geo.rope_scale) catch break :blk;
         const ms: ?Array = if (geo.yarn_mscale.ctx != null) geo.yarn_mscale else null;
@@ -251,11 +252,13 @@ fn soloRead(c: *Ctx, q: Array, k: Array, v: Array, s: c_int, scale: f32) !Array 
     if (try row_exact.attendFixed(c.row_exact, g, q, dv.k, dv.v, scale, s, null)) |o| return o;
     if (try row_exact.attend(c.row_exact, g, q, dv.k, dv.v, scale, s)) |o| return o;
     if (causal) {
-        if (try own(g, try attn256.fusedSdpa256Prefill(g.s, q, dv.k, dv.v, scale, 0))) |o| return o;
-        if (try own(g, try sdpa.splitCausalSdpa(g.s, q, dv.k, dv.v, scale))) |o| return o;
-        return g.call(mlx.mlx_fast_scaled_dot_product_attention, .{ q, dv.k, dv.v, scale, "causal", none, none, sdpa.sdpaForceFused(q, dv.k) });
+        if (!slide_hook.gradMode()) {
+            if (try own(g, try attn256.fusedSdpa256Prefill(g.s, q, dv.k, dv.v, scale, 0))) |o| return o;
+            if (try own(g, try sdpa.splitCausalSdpa(g.s, q, dv.k, dv.v, scale))) |o| return o;
+        }
+        return g.call(mlx.mlx_fast_scaled_dot_product_attention, .{ q, dv.k, dv.v, scale, "causal", none, none, !slide_hook.gradMode() and sdpa.sdpaForceFused(q, dv.k) });
     }
-    return g.call(mlx.mlx_fast_scaled_dot_product_attention, .{ q, dv.k, dv.v, scale, "", none, none, c.wide() and sdpa.sdpaForceFused(q, dv.k) });
+    return g.call(mlx.mlx_fast_scaled_dot_product_attention, .{ q, dv.k, dv.v, scale, "", none, none, !slide_hook.gradMode() and c.wide() and sdpa.sdpaForceFused(q, dv.k) });
 }
 
 fn batchedRead(c: *Ctx, q: Array, k: Array, v: Array, s: c_int, scale: f32) !Array {
@@ -282,7 +285,7 @@ fn tail(w: *const GatedAttention.Weights, lane: row_exact.Lane, parent: *Graph, 
     const g = &t;
     const flat = [_]c_int{ b, s, w.geo.heads * w.geo.head_dim };
     const attn_t = try g.transpose(attn, &perm);
-    if (w.geo.output_gate and b * s <= residual_norm.add_norm_max_rows) {
+    if (!slide_hook.gradMode() and w.geo.output_gate and b * s <= residual_norm.add_norm_max_rows) {
         if (try own(g, try gates.stridedSigmoidGateMul(g.s, attn_t, gate))) |gated|
             return parent.keep(try w.o.onLane(lane, g, try g.reshape(gated, &flat), decode_shape));
     }

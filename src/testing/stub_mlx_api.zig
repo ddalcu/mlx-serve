@@ -279,6 +279,16 @@ pub const api: host_mlx.Api = .{
             unreached();
         }
     }.call,
+    .slide_learn_offline = struct {
+        fn call(_: *const host_mlx.SlideLearnReq, _: *host_mlx.SlideLearnOut) host_mlx.Err {
+            unreached();
+        }
+    }.call,
+    .slide_delete_fact = struct {
+        fn call(_: std.mem.Allocator, _: std.Io, _: []const u8, _: []const u8, _: u32, _: *bool) host_mlx.Err {
+            unreached();
+        }
+    }.call,
 };
 
 pub fn ptr() *const anyopaque {
