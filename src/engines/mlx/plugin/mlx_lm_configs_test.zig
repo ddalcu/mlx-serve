@@ -33,6 +33,7 @@ fn pinned(comptime file: []const u8) Case {
 const cases = [_]Case{
     case("mlx-community_Llama-3.2-1B-Instruct-4bit"),
     case("mlx-community_Mistral-7B-Instruct-v0.3-4bit"),
+    case("mistralai_Ministral-3-8B-Instruct-2512-BF16"),
     case("mlx-community_Qwen2.5-0.5B-Instruct-4bit"),
     case("mlx-community_Qwen3-0.6B-4bit"),
     case("mlx-community_Qwen3-30B-A3B-4bit"),
@@ -88,6 +89,8 @@ const uncovered = [_][]const u8{
     // Qwen4: pinned by the plugin's own configs (`tiny_dense`).
     "qwen4",            "qwen4_text",
     "qwen4_moe",        "qwen4_moe_text",
+    // No released pack here names Ministral 3's text model alone (its release is the `mistral3` wrapper).
+    "ministral3",
     // mlx-community's Nemotron-Nano-9B-v2 has a bare `Infinity`, which the legacy parse refuses too.
     "nemotron_h",
 };
