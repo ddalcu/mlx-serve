@@ -188,6 +188,16 @@ size later; chunked prefills free a different size every chunk. Fix: `mlx_clear_
 once per emitted block, un-skippable. The repro must vary the shape that drives allocation size, and sample the
 footprint during the request (`vmmap -summary`, `Physical footprint (peak)`).
 
+### A wrapped table left the wired set, and every prompt paged it back in
+Defect: on MLX 0.33 DeepSeek-V4.1 NVFP4 read its prompt about 17% slower (TTFT +0.67 s) with the same decode and text.
+The GPU memory trace showed ~105 GB leaving residency about 2 s after each request and returning during the next prompt.
+Cause: the runner holds its two Engram tables (104.5 GB) as no-copy buffers, and MLX 0.33 (upstream #4883) stopped
+adding no-copy buffers to its residency set. Nothing compared what MLX tracks with what it wires, so only prefill time
+showed it; a capped wired limit (#1447) had hit the same class before.
+Fix: `patches/mlx-metal-wire-user-buffers.patch` wires every no-copy wrap for its life again and exports
+`mlx_metal_residency_stats`; every `applyWiredPolicy` logs `wired W of T MB tracked` and warns when W < T.
+Guards: the `wired residency` tests in `src/mlx/ffi.zig`; the patch inverts upstream's "user buffer is not wired" test.
+
 ### SSM state init, the parameter-free norm, Nemotron's dt limit
 Defect: three load-time traps on hybrid trunks. Fix: init checks `ssm_state.ctx == null` (`initialized` is set after
 the conv update, before the recurrence exists); a parameter-free RMS norm passes `ones([dim])` (mlx-c crashes on a
