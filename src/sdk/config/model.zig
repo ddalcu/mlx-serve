@@ -557,7 +557,7 @@ pub const ModelConfig = struct {
     /// forward can never disagree. Explicit `--prefill-chunk` still wins.
     pinned_prefill_chunk: u32 = 0,
     /// `pinned_prefill_chunk` is the pass a model that sizes its own prompt passes declared (`ModelTable.passes`), pinned
-    /// by `pinPasses`: `cappedPrefillChunk` returns it uncapped and each prompt is cut as the model says
+    /// by `pinPrefillChunk`: `cappedPrefillChunk` returns it uncapped and each prompt is cut as the model says
     /// (`passPrefillChunk`). False = the engine's ladder and its cap.
     pass_pinned: bool = false,
 

@@ -121,7 +121,7 @@ pub const Site = enum {
     chunk_room,
     /// The static room the served context is decided under (`memoryLimitAt`).
     served_context,
-    /// The static room the load-time prefill width and pass rows are pinned under (`pinPrefillChunk`, `pinPasses`).
+    /// The static room the load-time prefill width and a model's own pass are pinned under (`pinPrefillChunk`).
     chunk_pin,
     /// The live room the largest context fits now (`computeMemoryContext`, `/props`).
     memory_context,
