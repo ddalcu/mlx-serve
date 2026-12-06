@@ -131,7 +131,7 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
 - A cut restore is as far from a cold prompt as another prefill chunk width is, never bit-equal past one window: its
   proof is the state (`proof_test`: a whole-prefix replay is the cold state bit for bit, the global rows are the
   snapshot's own), its quality a live pair of answers with logprobs.
-- A prompt's chunk width is re-asked at every boundary (`ModelConfig.prefillWidthFollowsCompany`, `companyWidth`): the
+- A prompt's chunk width is re-asked at every boundary (`Caps.prefill_width_follows_company`, `companyWidth`): the
   decode share's width only while another stream decodes, the billed width once none does; fixed at its start, a
   prompt begun beside a short decode read its whole length at 1024 rows. Under `tp` the worker runs rank 0's chunks.
 - A prompt chunk of 4096 rows or more that nothing read ahead runs as its first half, then the rest (`extendCold`,

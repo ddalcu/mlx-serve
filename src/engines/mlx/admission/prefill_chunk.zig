@@ -1614,7 +1614,10 @@ test "prefillHeadroomNow subtracts the SSD writer's staged HOST bytes" {
 
 test "chunk width: a DeepSeek-V4.1 widen is priced against the live headroom less staged bytes" {
     const t = std.testing;
-    const cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41" };
+    const cfg: model_mod.ModelConfig = .{
+        .model_type = "deepseek_v41",
+        .legacy = .{ .caps = .{ .prefill_width_follows_company = true } },
+    };
     const asked = prefillChunkCost(&cfg, 16, 8192, 4096) *| 5 / 4;
     const room = prefillHeadroomNow(&cfg, 0);
     if (room < 2 * asked) return error.SkipZigTest;

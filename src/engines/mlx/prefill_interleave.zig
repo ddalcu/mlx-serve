@@ -1123,6 +1123,12 @@ fn decodingScheduler(sch: *Scheduler, slots: []*Slot, reg: *ModelRegistry) void 
     }
 }
 
+/// A config with `prefill_width_follows_company` set.
+const follows_cfg: model_mod.ModelConfig = .{
+    .model_type = "deepseek_v41",
+    .legacy = .{ .caps = .{ .prefill_width_follows_company = true } },
+};
+
 /// The live headroom check (`prefill_chunk_widen_ok`) as a test sets it: every widen fits, or none does.
 const TestHeadroom = struct {
     var fits = true;
@@ -1145,7 +1151,7 @@ test "chunk width: a DeepSeek-V4.1 prompt begun beside a decoder takes its bille
     const reg = try ModelRegistry.init(testing.allocator, testing.io, null, 1, 0, null);
     defer reg.deinit();
     decodingScheduler(&sch, &slots, reg);
-    var cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41" };
+    var cfg = follows_cfg;
     var wc: ChunkWidthCtx = .{ .sch = &sch, .cfg = &cfg, .kv_bits = 16, .pin = 8192, .seq = 100_000 };
     var st: generate_mod.AdaptiveWidthState = .{};
     const narrow = DECODE_SHARE_PREFILL_CHUNK;
@@ -1168,8 +1174,8 @@ test "chunk width: a DeepSeek-V4.1 prompt begun beside a decoder takes its bille
     generate_mod.prefillCli().* = .{ .override = 16384, .explicit = true };
     try testing.expectEqual(@as(u32, 8192), companyWidth(&cfg, wc.seq, 8192, 0, DEFAULT_DECODE_SHARE));
     try testing.expectEqual(narrow, companyWidth(&cfg, wc.seq, 8192, 1, DEFAULT_DECODE_SHARE));
-    // Another model's width stands where no adaptive hook moves it, asked before the tick.
-    cfg.model_type = "qwen3_5";
+    // Without the cap the width does not change, and it is asked before the tick.
+    cfg.legacy.caps.prefill_width_follows_company = false;
     decoder.finished = true;
     try testing.expectEqual(narrow, chunkWidthCb(&wc, 2048, narrow, 16384, &st));
     try testing.expect(!chunkWidthHook(&wc).after_tick);
@@ -1220,7 +1226,7 @@ test "chunk width: the prefill loop forwards a DeepSeek-V4.1 prompt at its bille
     const reg = try ModelRegistry.init(testing.allocator, testing.io, null, 1, 0, null);
     defer reg.deinit();
     decodingScheduler(&sch, &none, reg);
-    const cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41" };
+    const cfg = follows_cfg;
     var prompt: [3073]u32 = undefined;
     for (&prompt, 0..) |*p, i| p.* = @intCast((i * 7 + 3) % 60);
     var wc: ChunkWidthCtx = .{ .sch = &sch, .cfg = &cfg, .kv_bits = 16, .pin = 2048, .seq = prompt.len };
@@ -1249,7 +1255,7 @@ test "chunk width: a DeepSeek-V4.1 prompt's next chunk follows the streams its b
             d.finished = !d.finished;
         }
     };
-    const cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41" };
+    const cfg = follows_cfg;
     var prompt: [5121]u32 = undefined;
     for (&prompt, 0..) |*p, i| p.* = @intCast((i * 7 + 3) % 60);
     var wc: ChunkWidthCtx = .{ .sch = &sch, .cfg = &cfg, .kv_bits = 16, .pin = 2048, .seq = prompt.len };
