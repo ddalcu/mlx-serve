@@ -614,8 +614,10 @@ extension Array where Element == RecommendedModelPick {
 enum CapabilityTip {
     static func lines(for pick: RecommendedModelPick) -> [String] {
         [
-            "Intelligence: \(pick.intelligence)" + (pick.intelligenceIsEstimated ? " (our estimate)" : ""),
-            "Speed: \(pick.speed)" + (pick.speedIsWithMtp ? " (with its built-in draft head)" : ""),
+            L10n.format("Intelligence: %lld", Int64(pick.intelligence))
+                + (pick.intelligenceIsEstimated ? L10n.text(" (our estimate)") : ""),
+            L10n.format("Speed: %lld", Int64(pick.speed))
+                + (pick.speedIsWithMtp ? L10n.text(" (with its built-in draft head)") : ""),
         ]
     }
 }

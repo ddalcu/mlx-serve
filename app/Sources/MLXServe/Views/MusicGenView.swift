@@ -1326,7 +1326,7 @@ struct RadioLockBanner: View {
     var body: some View {
         Label("AI Radio is running. Settings are locked until you stop it.", systemImage: "lock.fill")
             .font(.app(.caption)).padding(8).frame(maxWidth: .infinity)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+            .glassEffect(.regular, in: .rect(cornerRadius: 8))
             .padding([.horizontal, .top], 16)
     }
 }
