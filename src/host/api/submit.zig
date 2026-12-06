@@ -67,6 +67,8 @@ pub fn nonStreamingViaScheduler(
     /// wait — a vanished client cancels the slot (aborting its prefill)
     /// instead of grinding out a ghost generation nobody will read.
     conn: ?*Conn,
+    /// Per-request loop depth (0 = the model's loaded default).
+    loop_depth: u32,
 ) !request_mod.GenerationResult {
     const running = try mlx_engine.Running.submit(sch, .{
         .model = lm,
@@ -92,6 +94,7 @@ pub fn nonStreamingViaScheduler(
         .pld_draft_len = http_server.serverState().server_config.default_pld_draft_len,
         .pld_key_len = http_server.serverState().server_config.default_pld_key_len,
         .kv_attn_fused = resolveKvAttnFused(lm.config.?, kv_attn_explicit, prompt_ids.len, kv_quant_override),
+        .loop_depth = loop_depth,
         .vision_embeddings = vision_embeddings,
         .media = media,
         .cache_key = cache_key,

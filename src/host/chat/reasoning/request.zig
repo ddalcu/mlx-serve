@@ -376,6 +376,21 @@ fn parseReasoningEffort(root: std.json.ObjectMap, default_budget: i32) ?Reasonin
     return reasoningEffortFromWord(v.string, default_budget);
 }
 
+/// The client's raw effort word exactly as sent (`"low"`, `"none"`, …): the loop-depth
+/// mapping matches the word itself, never the enum a profile resolves it to.
+pub fn requestEffortWord(root: std.json.ObjectMap) ?[]const u8 {
+    const v = requestField(root, "reasoning_effort") orelse return null;
+    return if (v == .string) v.string else null;
+}
+
+/// An explicit client opt-out: `enable_thinking: false` at the top level, else inside
+/// vLLM's `chat_template_kwargs`. The arch default, a schema fallback and a speech ask
+/// never reach here — this reads the request body only.
+pub fn explicitThinkingOff(root: std.json.ObjectMap) bool {
+    const v = requestField(root, "enable_thinking") orelse return false;
+    return v == .bool and !v.bool;
+}
+
 /// One effort word → one thinking config, whatever field carried the word —
 /// OpenAI's flat `reasoning_effort` and Anthropic's `output_config.effort`
 /// must not drift on what "low" means. A word reaches the template and never caps thinking (other engines cut no

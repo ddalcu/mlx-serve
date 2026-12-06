@@ -119,6 +119,55 @@ pub fn parseKvAttnExplicit(root: std.json.ObjectMap) ?bool {
     }
 }
 
+/// Per-request `loop_depth` body field: an integer ask, absent or JSON `null`
+/// "unspecified" (null); any other shape is a 400 the endpoint sends.
+pub fn parseLoopDepthField(root: std.json.ObjectMap) error{InvalidLoopDepth}!?i64 {
+    const v = root.get("loop_depth") orelse return null;
+    return switch (v) {
+        .null => null,
+        .integer => |i| i,
+        else => error.InvalidLoopDepth,
+    };
+}
+
+/// Resolve the loop depth a request runs at: `0` = the model's loaded default
+/// (`max_depth`, or stock when `max_depth <= 1`), `1..max_depth - 1` = shallower.
+///
+/// Precedence: an explicit `loop_depth` beats everything; then the client's raw
+/// effort word (exact lowercase none/off/minimal/low -> 1, medium -> min(2,
+/// max_depth); any other word keeps the default); then an explicit thinking
+/// opt-out -> 1. `map_effort` false (the live `loop_effort_depth: false`) keeps
+/// the default for words and opt-outs; an explicit depth still runs. Depth
+/// outside 1..max_depth is `error.InvalidLoopDepth` (the endpoint's 400).
+pub fn resolveRequestLoopDepth(max_depth: u32, req_loop_depth: ?i64, effort_word: ?[]const u8, explicit_thinking_off: bool, map_effort: bool) error{InvalidLoopDepth}!u32 {
+    if (req_loop_depth) |d| {
+        if (d < 1) return error.InvalidLoopDepth;
+        if (max_depth <= 1) return if (d == 1) 0 else error.InvalidLoopDepth;
+        if (d > max_depth) return error.InvalidLoopDepth;
+        return if (d == max_depth) 0 else @intCast(d);
+    }
+    if (max_depth <= 1 or !map_effort) return 0;
+    if (effort_word) |w| {
+        if (std.mem.eql(u8, w, "none") or std.mem.eql(u8, w, "off") or std.mem.eql(u8, w, "minimal") or std.mem.eql(u8, w, "low")) return 1;
+        if (std.mem.eql(u8, w, "medium")) {
+            const d = @min(@as(u32, 2), max_depth);
+            return if (d == max_depth) 0 else d;
+        }
+        return 0;
+    }
+    return if (explicit_thinking_off) 1 else 0;
+}
+
+/// The 400 body for a refused `loop_depth`: `req` is the ask that failed (null
+/// when the field itself is not an integer).
+pub fn loopDepthRejectMessage(buf: []u8, max_depth: u32, req: ?i64) []const u8 {
+    if (max_depth <= 1) {
+        if (req) |d| if (d > 1) return std.fmt.bufPrint(buf, "loop_depth > 1 requires a loaded loop adapter", .{}) catch "loop_depth must be an integer";
+        return std.fmt.bufPrint(buf, "loop_depth must be an integer between 1 and 1", .{}) catch "loop_depth must be an integer";
+    }
+    return std.fmt.bufPrint(buf, "loop_depth must be an integer between 1 and {d}", .{max_depth}) catch "loop_depth must be an integer";
+}
+
 /// The per-request `enable_mtp` default, for a request that omitted the field.
 /// The ONE place this policy lives — every HTTP surface calls it, so a new
 /// surface can't silently ship a different default (the drafter-dispatch-hole
@@ -485,4 +534,79 @@ test "requestHasCompany: a second generation request still before its submit is 
     try std.testing.expect(!requestHasCompany());
     text_gen_live.store(2, .monotonic);
     try std.testing.expect(requestHasCompany());
+}
+
+test "loop_depth: parseLoopDepthField and resolveRequestLoopDepth cover all spec rows and 400 bounds" {
+    const t = testing.allocator;
+    // Parse: absent / JSON null are "unspecified"; .integer is the value; everything else is a 400.
+    const parse_ok = [_]struct { body: []const u8, expect: ?i64 }{
+        .{ .body = "{}", .expect = null },
+        .{ .body = "{\"other\": 1}", .expect = null },
+        .{ .body = "{\"loop_depth\": null}", .expect = null },
+        .{ .body = "{\"loop_depth\": 1}", .expect = 1 },
+        .{ .body = "{\"loop_depth\": 2}", .expect = 2 },
+        .{ .body = "{\"loop_depth\": 8}", .expect = 8 },
+    };
+    for (parse_ok) |c| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, t, c.body, .{});
+        defer parsed.deinit();
+        try testing.expectEqual(c.expect, try parseLoopDepthField(parsed.value.object));
+    }
+    for ([_][]const u8{
+        "{\"loop_depth\": \"2\"}", "{\"loop_depth\": 2.5}", "{\"loop_depth\": true}",
+        "{\"loop_depth\": []}",   "{\"loop_depth\": {}}",
+        "{\"loop_depth\": 9223372036854775808}", // past i64: arrives as .number_string
+    }) |body| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, t, body, .{});
+        defer parsed.deinit();
+        try testing.expectError(error.InvalidLoopDepth, parseLoopDepthField(parsed.value.object));
+    }
+
+    // Resolve: every row of the story spec's tables.
+    const rows = [_]struct { max: u32, req: ?i64, word: ?[]const u8, off: bool, map: bool, expect: u32 }{
+        .{ .max = 0, .req = null, .word = "low", .off = false, .map = true, .expect = 0 },    // no adapter: stock
+        .{ .max = 0, .req = 1, .word = null, .off = false, .map = true, .expect = 0 },       // explicit 1 on a non-looped model
+        .{ .max = 1, .req = 1, .word = null, .off = false, .map = true, .expect = 0 },       // stock depth on a non-looped model
+        .{ .max = 3, .req = 1, .word = "high", .off = false, .map = true, .expect = 1 },     // explicit loop_depth beats effort
+        .{ .max = 3, .req = 2, .word = "low", .off = true, .map = true, .expect = 2 },       // explicit loop_depth beats the opt-out
+        .{ .max = 3, .req = 3, .word = "low", .off = false, .map = true, .expect = 0 },      // == T_max: the default path
+        .{ .max = 3, .req = null, .word = null, .off = true, .map = true, .expect = 1 },     // explicit thinking-off maps to T=1
+        .{ .max = 3, .req = null, .word = null, .off = false, .map = true, .expect = 0 },    // omitted keeps T_max
+        .{ .max = 3, .req = null, .word = "none", .off = false, .map = true, .expect = 1 },
+        .{ .max = 3, .req = null, .word = "off", .off = false, .map = true, .expect = 1 },
+        .{ .max = 3, .req = null, .word = "minimal", .off = false, .map = true, .expect = 1 },
+        .{ .max = 3, .req = null, .word = "low", .off = false, .map = true, .expect = 1 },
+        .{ .max = 3, .req = null, .word = "medium", .off = false, .map = true, .expect = 2 }, // min(2, T_max)
+        .{ .max = 3, .req = null, .word = "medium", .off = true, .map = true, .expect = 2 }, // word beats the opt-out
+        .{ .max = 2, .req = null, .word = "medium", .off = false, .map = true, .expect = 0 }, // min(2, 2) == T_max
+        .{ .max = 3, .req = null, .word = "high", .off = false, .map = true, .expect = 0 },
+        .{ .max = 3, .req = null, .word = "high", .off = true, .map = true, .expect = 0 },   // word beats the opt-out
+        .{ .max = 3, .req = null, .word = "xhigh", .off = false, .map = true, .expect = 0 },
+        .{ .max = 3, .req = null, .word = "max", .off = false, .map = true, .expect = 0 },
+        .{ .max = 3, .req = null, .word = "ultra", .off = false, .map = true, .expect = 0 },
+        .{ .max = 3, .req = null, .word = "custom_unknown", .off = false, .map = true, .expect = 0 },
+        .{ .max = 3, .req = null, .word = "low", .off = false, .map = false, .expect = 0 },  // mapping off keeps T_max
+        .{ .max = 3, .req = 1, .word = "high", .off = false, .map = false, .expect = 1 },    // explicit works with mapping off
+    };
+    for (rows) |r| {
+        try testing.expectEqual(r.expect, try resolveRequestLoopDepth(r.max, r.req, r.word, r.off, r.map));
+    }
+    // 400 bounds: a non-positive depth is refused before the non-looped case, and any ask
+    // past the model's ceiling is refused.
+    const bad = [_]struct { max: u32, req: ?i64 }{
+        .{ .max = 0, .req = 0 }, .{ .max = 0, .req = -1 },
+        .{ .max = 1, .req = 0 }, .{ .max = 1, .req = -1 },
+        .{ .max = 0, .req = 2 }, .{ .max = 1, .req = 2 },
+        .{ .max = 3, .req = 0 }, .{ .max = 3, .req = -1 }, .{ .max = 3, .req = 4 },
+    };
+    for (bad) |b| {
+        try testing.expectError(error.InvalidLoopDepth, resolveRequestLoopDepth(b.max, b.req, null, false, true));
+    }
+    // The 400 bodies the endpoints send.
+    var mbuf: [128]u8 = undefined;
+    try testing.expectEqualStrings("loop_depth must be an integer between 1 and 3", loopDepthRejectMessage(&mbuf, 3, null));
+    try testing.expectEqualStrings("loop_depth must be an integer between 1 and 3", loopDepthRejectMessage(&mbuf, 3, 4));
+    try testing.expectEqualStrings("loop_depth must be an integer between 1 and 3", loopDepthRejectMessage(&mbuf, 3, 0));
+    try testing.expectEqualStrings("loop_depth > 1 requires a loaded loop adapter", loopDepthRejectMessage(&mbuf, 0, 2));
+    try testing.expectEqualStrings("loop_depth > 1 requires a loaded loop adapter", loopDepthRejectMessage(&mbuf, 1, 2));
 }

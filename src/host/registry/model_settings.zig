@@ -153,6 +153,17 @@ pub const Settings = struct {
         return ctxSizeValue(c);
     }
 
+    /// Whether `model_path`'s entry maps effort words to loop depth
+    /// (`loop_effort_depth`). Only a bool turns it off; an absent key, `null`
+    /// or a non-bool keeps the mapping on. A live switch, not a load-time
+    /// override: `Override` and `settingsKey` stay untouched.
+    pub fn loopEffortDepth(self: *const Settings, model_path: []const u8) bool {
+        const e = self.entry(model_path) orelse return true;
+        if (e != .object) return true;
+        const v = e.object.get("loop_effort_depth") orelse return true;
+        return if (v == .bool) v.bool else true;
+    }
+
     pub const Duplicate = struct { alias: []const u8, a: []const u8, b: []const u8 };
 
     /// The first alias that two model paths both claim, if any.
@@ -368,6 +379,15 @@ pub const Cache = struct {
         defer self.mutex.unlock(io);
         self.refresh(io);
         return self.settings.ctxSize(self.settings.keyOf(model));
+    }
+
+    /// Whether `model`'s entry maps effort words to loop depth. Read per
+    /// request, so an app edit applies to the next request.
+    pub fn loopEffortDepthFor(self: *Cache, io: std.Io, model: ModelPath) bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.refresh(io);
+        return self.settings.loopEffortDepth(self.settings.keyOf(model));
     }
 
     /// `model_path`'s whole entry, as a load reads it (`lookupPack`), from the kept file; the caller owns it.
@@ -937,4 +957,57 @@ test "model_settings: an alias two models claim is named with both paths" {
     );
     defer one.deinit();
     try std.testing.expect(one.duplicateAlias() == null);
+}
+
+test "loop_depth: Settings.loopEffortDepth and Cache.loopEffortDepthFor parse bool, handle symlinks, ignore invalid, and leave Override unchanged" {
+    const t = std.testing.allocator;
+    const io = std.testing.io;
+    var s = try parse(t,
+        \\{"/m/on": {"loop_effort_depth": true}, "/m/off": {"loop_effort_depth": false},
+        \\ "/m/absent": {"ctx_size": 4096}, "/m/null": {"loop_effort_depth": null},
+        \\ "/m/str": {"loop_effort_depth": "no"}, "/m/num": {"loop_effort_depth": 0},
+        \\ "/m/scalar": 3, "/m/both": {"loop_depth": 3, "loop_effort_depth": false}}
+    );
+    defer s.deinit();
+    try std.testing.expect(s.loopEffortDepth("/m/on"));
+    try std.testing.expect(!s.loopEffortDepth("/m/off"));
+    try std.testing.expect(s.loopEffortDepth("/m/absent"));
+    try std.testing.expect(s.loopEffortDepth("/m/null"));
+    try std.testing.expect(s.loopEffortDepth("/m/str"));
+    try std.testing.expect(s.loopEffortDepth("/m/num"));
+    try std.testing.expect(s.loopEffortDepth("/m/scalar"));
+    try std.testing.expect(s.loopEffortDepth("/m/unknown"));
+    // The live switch is not a load-time override: the entry parses to an empty Override,
+    // and the load-time `loop_depth` key beside it parses exactly as before.
+    try std.testing.expect(s.lookup(t, "/m/off").isEmpty());
+    var both = s.lookup(t, "/m/both");
+    defer both.deinit(t);
+    try std.testing.expectEqual(@as(?u32, 3), both.loop_depth);
+
+    // Cache: the same rules through the request path, keyed by the model's own key or its
+    // stored real path (the app keys a folder reached through a symlink by its resolution).
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "real/m");
+    try tmp.dir.symLink(io, "real/m", "link", .{ .is_directory = true });
+    var rbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = rbuf[0 .. try tmp.dir.realPath(io, &rbuf)];
+    const link = try std.fs.path.join(t, &.{ root, "link" });
+    defer t.free(link);
+    const real_m = try std.fs.path.join(t, &.{ root, "real", "m" });
+    defer t.free(real_m);
+    const real_only = try std.fmt.allocPrint(t, "{{\"{s}\": {{\"loop_effort_depth\": false}}}}", .{real_m});
+    defer t.free(real_only);
+    var c: Cache = .{ .path = "", .settings = try parse(t, real_only) };
+    defer c.deinit();
+    // The registered path is a symlink; the entry is keyed by its real path.
+    try std.testing.expect(!c.loopEffortDepthFor(io, .{ .path = link, .real = real_m }));
+    // No entry: the mapping stays on.
+    try std.testing.expect(c.loopEffortDepthFor(io, .{ .path = "/models/unregistered" }));
+    // Both keys present: the model's own key wins over the stored real path.
+    const both_keys = try std.fmt.allocPrint(t, "{{\"{s}\": {{\"loop_effort_depth\": false}}, \"{s}\": {{\"loop_effort_depth\": true}}}}", .{ real_m, link });
+    defer t.free(both_keys);
+    var c2: Cache = .{ .path = "", .settings = try parse(t, both_keys) };
+    defer c2.deinit();
+    try std.testing.expect(c2.loopEffortDepthFor(io, .{ .path = link, .real = real_m }));
 }

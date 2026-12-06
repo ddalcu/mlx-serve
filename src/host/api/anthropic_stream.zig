@@ -85,6 +85,8 @@ pub fn handleAnthropicStreaming(
     /// Wave 1.A: per-request KV-quant override.
     kv_quant_override: ?kv_quant.KVQuantConfig,
     kv_attn_explicit: ?bool,
+    /// Per-request loop depth (0 = the model's loaded default).
+    loop_depth: u32,
     /// tokenize_ns from the parent handler, for the `timings` extension on message_delta.
     tokenize_ns: u64,
 ) !void {
@@ -135,6 +137,7 @@ pub fn handleAnthropicStreaming(
         .pld_draft_len = http_server.serverState().server_config.default_pld_draft_len,
         .pld_key_len = http_server.serverState().server_config.default_pld_key_len,
         .kv_attn_fused = resolveKvAttnFused(config, kv_attn_explicit, prompt_ids.len, kv_quant_override),
+        .loop_depth = loop_depth,
         .logprobs_n = 0,
         .vision_embeddings = slot_ve_anth,
         .media = media,

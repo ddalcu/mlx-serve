@@ -62,6 +62,10 @@ const schemaMasksThinking = @import("../../chat/reasoning/request.zig").schemaMa
 const requestCacheKey = @import("../request_text.zig").requestCacheKey;
 const echoModelName = @import("../request_text.zig").echoModelName;
 const requestPld = @import("../request_options.zig").requestPld;
+const request_model = @import("../request_model.zig");
+const parseLoopDepthField = @import("../request_options.zig").parseLoopDepthField;
+const resolveRequestLoopDepth = @import("../request_options.zig").resolveRequestLoopDepth;
+const loopDepthRejectMessage = @import("../request_options.zig").loopDepthRejectMessage;
 const StopStream = @import("../../chat/stops.zig").StopStream;
 const answerStopCut = @import("../../chat/stops.zig").answerStopCut;
 const nonStreamingViaScheduler = @import("../submit.zig").nonStreamingViaScheduler;
@@ -111,6 +115,15 @@ const emitResponsesMessageDelta = @import("envelope.zig").emitResponsesMessageDe
 const emitResponsesMessageEnd = @import("envelope.zig").emitResponsesMessageEnd;
 const emitResponsesMessageEvents = @import("envelope.zig").emitResponsesMessageEvents;
 const storeResponse = @import("envelope.zig").storeResponse;
+
+/// An explicit client opt-out on this surface: `reasoning` named as an object and
+/// resolving off (`reasoning_named and !reasoning_cfg.enable`). An absent or
+/// non-object `reasoning` is the arch default's territory, never an opt-out.
+pub fn responsesThinkingOff(root: std.json.ObjectMap) bool {
+    const reasoning = root.get("reasoning") orelse return false;
+    if (reasoning != .object) return false;
+    return !responses_mod.parseReasoning(reasoning, 0).enable;
+}
 
 /// Pull the value of the first `"id":"resp_..."` field out of a JSON
 /// payload. Returns an owned copy or null. Used by `WsBridge.sendText` to
@@ -527,6 +540,24 @@ fn handleResponsesInner(
         .integer => |i| clampJsonI32(i),
         else => default_budget,
     } else default_budget);
+
+    // Per-request loop depth: an explicit ask, else the raw effort word, else an
+    // explicit thinking opt-out, mapped through the live `loop_effort_depth`.
+    const loop_depth = blk: {
+        const max_depth = config.loopMaxDepth();
+        const req = parseLoopDepthField(root) catch {
+            var mbuf: [128]u8 = undefined;
+            log.warn("POST /v1/responses -> 400 (invalid loop_depth)\n", .{});
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", loopDepthRejectMessage(&mbuf, max_depth, null), 400);
+            return;
+        };
+        break :blk resolveRequestLoopDepth(max_depth, req, reasoning_cfg.effort, responsesThinkingOff(root), request_model.loopEffortDepthEnabled(stream.io, .{ .path = lm.path, .real = lm.real_path })) catch {
+            var mbuf: [128]u8 = undefined;
+            log.warn("POST /v1/responses -> 400 (invalid loop_depth)\n", .{});
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", loopDepthRejectMessage(&mbuf, max_depth, req), 400);
+            return;
+        };
+    };
 
     // ── tools ──
     const tool_choice = try responses_mod.parseToolChoice(allocator, root.get("tool_choice"), root.get("tools"));
@@ -949,6 +980,7 @@ fn handleResponsesInner(
             .pld_draft_len = http_server.serverState().server_config.default_pld_draft_len,
             .pld_key_len = http_server.serverState().server_config.default_pld_key_len,
             .kv_attn_fused = resolveKvAttnFused(config, kv_attn_explicit, prompt_ids.len, kv_quant_override),
+            .loop_depth = loop_depth,
             .logprobs_n = 0,
             .kv_quant_config = kv_quant_override,
         });
@@ -1276,7 +1308,7 @@ fn handleResponsesInner(
         const slot_mrope = mm.mrope;
         mm.mrope = .{};
         // Propagates to `handleResponses`' one error arm, shared with the streaming half.
-        result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, effective_max_tokens, sampling, eos_slice, 0, active_has_tools, enable_thinking, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve_ns, mm.media, cache_key, slot_mrope, 0, false, kv_quant_override, kv_attn_explicit, null, stream);
+        result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, effective_max_tokens, sampling, eos_slice, 0, active_has_tools, enable_thinking, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve_ns, mm.media, cache_key, slot_mrope, 0, false, kv_quant_override, kv_attn_explicit, null, stream, loop_depth);
     }
     defer allocator.free(result.text);
     defer allocator.free(result.token_ids);
@@ -1613,4 +1645,80 @@ test "completedEventPayload leaves timings out when there are none" {
     defer parsed.deinit();
     try testing.expect(parsed.value.object.get("timings") == null);
     try testing.expectEqualStrings("response.completed", parsed.value.object.get("type").?.string);
+}
+
+test "loop_depth: HTTP handlers reject invalid loop_depth with 400, keep loop_depth out of chat template, and resolve omitted/explicit/live opt-out depths" {
+    const t = testing.allocator;
+    // The surface's explicit opt-out: `reasoning` named as an object and resolving off
+    // (`reasoning_named and !reasoning_cfg.enable`); an absent or non-object `reasoning`
+    // is the arch default's territory.
+    const off_rows = [_]struct { body: []const u8, off: bool, word: ?[]const u8 }{
+        .{ .body = "{}", .off = false, .word = null },
+        .{ .body = "{\"reasoning\": {\"effort\": \"none\"}}", .off = true, .word = "none" },
+        .{ .body = "{\"reasoning\": {\"effort\": \"high\"}}", .off = false, .word = "high" },
+        .{ .body = "{\"reasoning\": {}}", .off = false, .word = null },
+        .{ .body = "{\"reasoning\": \"high\"}", .off = false, .word = null },
+        .{ .body = "{\"reasoning\": null}", .off = false, .word = null },
+    };
+    for (off_rows) |r| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, t, r.body, .{});
+        defer parsed.deinit();
+        const root = parsed.value.object;
+        try testing.expectEqual(r.off, responsesThinkingOff(root));
+        if (r.word) |w| try testing.expectEqualStrings(w, responses_mod.parseReasoning(root.get("reasoning"), -1).effort.?) else try testing.expect(responses_mod.parseReasoning(root.get("reasoning"), -1).effort == null);
+    }
+
+    // The chain the handler runs (T_max=3, mapping on).
+    const rows = [_]struct { body: []const u8, expect: u32 }{
+        .{ .body = "{\"input\":[]}", .expect = 0 },
+        .{ .body = "{\"input\":[],\"loop_depth\":2}", .expect = 2 },
+        .{ .body = "{\"input\":[],\"loop_depth\":3}", .expect = 0 },
+        .{ .body = "{\"input\":[],\"reasoning\":{\"effort\":\"none\"}}", .expect = 1 },
+        .{ .body = "{\"input\":[],\"reasoning\":{\"effort\":\"medium\"}}", .expect = 2 },
+        .{ .body = "{\"input\":[],\"reasoning\":{\"effort\":\"high\"}}", .expect = 0 },
+    };
+    for (rows) |r| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, t, r.body, .{});
+        defer parsed.deinit();
+        const root = parsed.value.object;
+        const depth = try resolveRequestLoopDepth(3, try parseLoopDepthField(root), responses_mod.parseReasoning(root.get("reasoning"), -1).effort, responsesThinkingOff(root), true);
+        try testing.expectEqual(r.expect, depth);
+    }
+
+    // Live `loop_effort_depth: false` (mapping off): the opt-out keeps T_max; an explicit
+    // loop_depth still runs.
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, t, "{\"input\":[],\"reasoning\":{\"effort\":\"none\"}}", .{});
+        defer parsed.deinit();
+        const root = parsed.value.object;
+        try testing.expectEqual(@as(u32, 0), try resolveRequestLoopDepth(3, try parseLoopDepthField(root), responses_mod.parseReasoning(root.get("reasoning"), -1).effort, responsesThinkingOff(root), false));
+    }
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, t, "{\"input\":[],\"loop_depth\":2}", .{});
+        defer parsed.deinit();
+        const root = parsed.value.object;
+        try testing.expectEqual(@as(u32, 2), try resolveRequestLoopDepth(3, try parseLoopDepthField(root), responses_mod.parseReasoning(root.get("reasoning"), -1).effort, responsesThinkingOff(root), false));
+    }
+
+    // Invalid depths are 400s.
+    for ([_][]const u8{
+        "{\"input\":[],\"loop_depth\":\"2\"}",
+        "{\"input\":[],\"loop_depth\":2.5}",
+    }) |body| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, t, body, .{});
+        defer parsed.deinit();
+        try testing.expectError(error.InvalidLoopDepth, parseLoopDepthField(parsed.value.object));
+    }
+    for ([_][]const u8{
+        "{\"input\":[],\"loop_depth\":0}",
+        "{\"input\":[],\"loop_depth\":4}",
+    }) |body| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, t, body, .{});
+        defer parsed.deinit();
+        const req = try parseLoopDepthField(parsed.value.object);
+        try testing.expectError(error.InvalidLoopDepth, resolveRequestLoopDepth(3, req, null, false, true));
+    }
+    var mbuf: [128]u8 = undefined;
+    try testing.expectEqualStrings("loop_depth must be an integer between 1 and 3", loopDepthRejectMessage(&mbuf, 3, null));
+    try testing.expectEqualStrings("loop_depth > 1 requires a loaded loop adapter", loopDepthRejectMessage(&mbuf, 0, 2));
 }

@@ -65,6 +65,10 @@ const joinedTextParts = @import("request_text.zig").joinedTextParts;
 const requestCacheKey = @import("request_text.zig").requestCacheKey;
 const echoModelName = @import("request_text.zig").echoModelName;
 const requestPld = @import("request_options.zig").requestPld;
+const request_model = @import("request_model.zig");
+const parseLoopDepthField = @import("request_options.zig").parseLoopDepthField;
+const resolveRequestLoopDepth = @import("request_options.zig").resolveRequestLoopDepth;
+const loopDepthRejectMessage = @import("request_options.zig").loopDepthRejectMessage;
 const answerStopCut = @import("../chat/stops.zig").answerStopCut;
 const visibleToolPreamble = @import("../chat/stops.zig").visibleToolPreamble;
 const nonStreamingViaScheduler = @import("submit.zig").nonStreamingViaScheduler;
@@ -93,6 +97,31 @@ const appendAnthropicImageBlock = @import("../media/request_media.zig").appendAn
 const IMAGE_DECODE_REJECT = @import("../media/request_media.zig").IMAGE_DECODE_REJECT;
 const handleAnthropicStreaming = @import("anthropic_stream.zig").handleAnthropicStreaming;
 const countTextTokens = @import("tokenize.zig").countTextTokens;
+
+/// The `thinking` field parsed once: `on` is the explicit decision (null when the
+/// field is absent — the arch default's territory), `budget` the explicit token
+/// budget, `off` an explicit opt-out (a present field resolving to off).
+pub const AnthropicThinking = struct {
+    on: ?bool = null,
+    budget: ?i32 = null,
+    off: bool = false,
+};
+
+pub fn parseAnthropicThinking(root: std.json.ObjectMap) AnthropicThinking {
+    var out: AnthropicThinking = .{};
+    const think_val = root.get("thinking") orelse return out;
+    out.on = false;
+    out.off = true;
+    if (think_val == .object) {
+        const think_type = if (think_val.object.get("type")) |t| (if (t == .string) t.string else "") else "";
+        out.on = std.mem.eql(u8, think_type, "enabled") or std.mem.eql(u8, think_type, "adaptive");
+        out.off = !out.on.?;
+        if (think_val.object.get("budget_tokens")) |bt| {
+            if (bt == .integer) out.budget = clampJsonI32(bt.integer);
+        }
+    }
+    return out;
+}
 
 pub fn sendAnthropicError(allocator: std.mem.Allocator, stream: *Conn, err_type: []const u8, message: []const u8, status_code: u32) !void {
     return sendAnthropicErrorWithReason(allocator, stream, err_type, message, status_code, null);
@@ -586,18 +615,9 @@ pub fn handleAnthropicMessages(
     // than paying for it and discarding it); a PRESENT object decides
     // explicitly, exactly as before.
     const default_budget = defaultReasoningBudget(gen);
-    var thinking_on: ?bool = null;
-    var budget_tokens: ?i32 = null;
-    if (root.get("thinking")) |think_val| {
-        thinking_on = false;
-        if (think_val == .object) {
-            const think_type = if (think_val.object.get("type")) |t| (if (t == .string) t.string else "") else "";
-            thinking_on = std.mem.eql(u8, think_type, "enabled") or std.mem.eql(u8, think_type, "adaptive");
-            if (think_val.object.get("budget_tokens")) |bt| {
-                if (bt == .integer) budget_tokens = clampJsonI32(bt.integer);
-            }
-        }
-    }
+    const anth_thinking = parseAnthropicThinking(root);
+    const thinking_on = anth_thinking.on;
+    const budget_tokens = anth_thinking.budget;
 
     // `output_config` (Claude Code's spelling; see parseAnthropicOutputConfig).
     // The effort word is an explicit thinking signal, so it displaces the arch
@@ -619,6 +639,24 @@ pub fn handleAnthropicMessages(
     var enable_thinking = thinking.enable;
     const effort_word: ?[]const u8 = if (thinking.effort) |cfg| cfg.effort else null;
     const reasoning_budget = forcedReasoningBudget(gen, budget_tokens orelse default_budget);
+
+    // Per-request loop depth: an explicit ask, else the raw effort word, else an
+    // explicit thinking opt-out, mapped through the live `loop_effort_depth`.
+    const loop_depth = blk: {
+        const max_depth = config.loopMaxDepth();
+        const req = parseLoopDepthField(root) catch {
+            var mbuf: [128]u8 = undefined;
+            log.warn("POST /v1/messages -> 400 (invalid loop_depth)\n", .{});
+            try sendAnthropicError(allocator, stream, "invalid_request_error", loopDepthRejectMessage(&mbuf, max_depth, null), 400);
+            return;
+        };
+        break :blk resolveRequestLoopDepth(max_depth, req, output_cfg.effort, anth_thinking.off, request_model.loopEffortDepthEnabled(stream.io, .{ .path = lm.path, .real = lm.real_path })) catch {
+            var mbuf: [128]u8 = undefined;
+            log.warn("POST /v1/messages -> 400 (invalid loop_depth)\n", .{});
+            try sendAnthropicError(allocator, stream, "invalid_request_error", loopDepthRejectMessage(&mbuf, max_depth, req), 400);
+            return;
+        };
+    };
     const is_stream = if (root.get("stream")) |v| v == .bool and v.bool else false;
     const model_name = echoModelName(root, config.model_type);
 
@@ -874,12 +912,12 @@ pub fn handleAnthropicMessages(
     const sub_mrope = mm.mrope;
     mm.mrope = .{}; // ownership transferred to the sub-handler → slot
     if (is_stream) {
-        handleAnthropicStreaming(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, has_tools, tools_json, allow_parallel_tools, enable_thinking, surface_budget, @intCast(prompt_ids.len), enable_pld, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, mm.media, sub_mrope, cache_key, kv_quant_override, kv_attn_explicit, tokenize_ns) catch |err| {
+        handleAnthropicStreaming(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, has_tools, tools_json, allow_parallel_tools, enable_thinking, surface_budget, @intCast(prompt_ids.len), enable_pld, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, mm.media, sub_mrope, cache_key, kv_quant_override, kv_attn_explicit, loop_depth, tokenize_ns) catch |err| {
             logStreamError(err);
             sendGenerationError(allocator, stream, err, .anthropic) catch {};
         };
     } else {
-        handleAnthropicNonStreaming(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, has_tools, tools_json, allow_parallel_tools, enable_thinking, surface_budget, @intCast(prompt_ids.len), enable_pld, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, mm.media, sub_mrope, cache_key, kv_quant_override, kv_attn_explicit, tokenize_ns) catch |err| {
+        handleAnthropicNonStreaming(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, has_tools, tools_json, allow_parallel_tools, enable_thinking, surface_budget, @intCast(prompt_ids.len), enable_pld, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, mm.media, sub_mrope, cache_key, kv_quant_override, kv_attn_explicit, loop_depth, tokenize_ns) catch |err| {
             log.err("  -> {s}\n", .{@errorName(err)});
             sendGenerationError(allocator, stream, err, .anthropic) catch {};
         };
@@ -918,6 +956,8 @@ fn handleAnthropicNonStreaming(
     /// Wave 1.A: per-request KV-quant override.
     kv_quant_override: ?kv_quant.KVQuantConfig,
     kv_attn_explicit: ?bool,
+    /// Per-request loop depth (0 = the model's loaded default).
+    loop_depth: u32,
     /// Iteration 1 instrumentation: nanoseconds of render+tokenize measured
     /// by the parent handleAnthropicMessages. Threaded through so the
     /// non-streaming response carries `timings.tokenize_ms`.
@@ -951,7 +991,7 @@ fn handleAnthropicNonStreaming(
     // wired for /v1/chat/completions; see computeQwenMrope). Qwen image requests
     // still decode correctly — M-RoPE refines spatial grounding only.
     // Propagates to `handleAnthropicMessages`' one error arm, shared with the streaming twin.
-    const result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve, media, cache_key, mrope, 0, false, kv_quant_override, kv_attn_explicit, null, stream);
+    const result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve, media, cache_key, mrope, 0, false, kv_quant_override, kv_attn_explicit, null, stream, loop_depth);
     defer allocator.free(result.text);
     defer allocator.free(result.token_ids);
 
@@ -1185,4 +1225,85 @@ test "anthropicRunFinish: a slot aborted under a connected client is a shutdown,
     try std.testing.expectEqualStrings("stop", try anthropicRunFinish(false, true, "abort"));
     try std.testing.expectEqualStrings("stop", try anthropicRunFinish(false, false, "stop"));
     try std.testing.expectEqualStrings("length", try anthropicRunFinish(false, false, "length"));
+}
+
+test "loop_depth: HTTP handlers reject invalid loop_depth with 400, keep loop_depth out of chat template, and resolve omitted/explicit/live opt-out depths" {
+    const t = std.testing.allocator;
+    // The surface's thinking parse: an explicit opt-out is a PRESENT `thinking` resolving
+    // off; an absent field (the arch default's territory) is never one.
+    const think_rows = [_]struct { body: []const u8, on: ?bool, budget: ?i32, off: bool }{
+        .{ .body = "{}", .on = null, .budget = null, .off = false },
+        .{ .body = "{\"thinking\": {\"type\": \"enabled\"}}", .on = true, .budget = null, .off = false },
+        .{ .body = "{\"thinking\": {\"type\": \"adaptive\"}}", .on = true, .budget = null, .off = false },
+        .{ .body = "{\"thinking\": {\"type\": \"disabled\"}}", .on = false, .budget = null, .off = true },
+        .{ .body = "{\"thinking\": {}}", .on = false, .budget = null, .off = true },
+        .{ .body = "{\"thinking\": {\"budget_tokens\": 512}}", .on = false, .budget = 512, .off = true },
+        .{ .body = "{\"thinking\": \"off\"}", .on = false, .budget = null, .off = true },
+    };
+    for (think_rows) |r| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, t, r.body, .{});
+        defer parsed.deinit();
+        const th = parseAnthropicThinking(parsed.value.object);
+        try std.testing.expectEqual(r.on, th.on);
+        try std.testing.expectEqual(r.budget, th.budget);
+        try std.testing.expectEqual(r.off, th.off);
+    }
+
+    // The chain the handler runs (T_max=3, mapping on): `output_config.effort` is the
+    // client's raw word and beats an explicit `thinking` opt-out; omitted keeps T_max.
+    const rows = [_]struct { body: []const u8, expect: u32 }{
+        .{ .body = "{\"max_tokens\":64}", .expect = 0 },
+        .{ .body = "{\"max_tokens\":64,\"loop_depth\":2}", .expect = 2 },
+        .{ .body = "{\"max_tokens\":64,\"loop_depth\":3}", .expect = 0 },
+        .{ .body = "{\"max_tokens\":64,\"thinking\":{\"type\":\"disabled\"}}", .expect = 1 },
+        .{ .body = "{\"max_tokens\":64,\"thinking\":{\"type\":\"enabled\"}}", .expect = 0 },
+        .{ .body = "{\"max_tokens\":64,\"output_config\":{\"effort\":\"medium\"}}", .expect = 2 },
+        .{ .body = "{\"max_tokens\":64,\"thinking\":{\"type\":\"disabled\"},\"output_config\":{\"effort\":\"medium\"}}", .expect = 2 },
+        .{ .body = "{\"max_tokens\":64,\"output_config\":{\"effort\":\"high\"}}", .expect = 0 },
+    };
+    for (rows) |r| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, t, r.body, .{});
+        defer parsed.deinit();
+        const root = parsed.value.object;
+        const depth = try resolveRequestLoopDepth(3, try parseLoopDepthField(root), parseAnthropicOutputConfig(root).effort, parseAnthropicThinking(root).off, true);
+        try std.testing.expectEqual(r.expect, depth);
+    }
+
+    // Live `loop_effort_depth: false` (mapping off): the opt-out keeps T_max; an explicit
+    // loop_depth still runs.
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, t, "{\"max_tokens\":64,\"thinking\":{\"type\":\"disabled\"}}", .{});
+        defer parsed.deinit();
+        const root = parsed.value.object;
+        try std.testing.expectEqual(@as(u32, 0), try resolveRequestLoopDepth(3, try parseLoopDepthField(root), parseAnthropicOutputConfig(root).effort, parseAnthropicThinking(root).off, false));
+    }
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, t, "{\"max_tokens\":64,\"loop_depth\":2}", .{});
+        defer parsed.deinit();
+        const root = parsed.value.object;
+        try std.testing.expectEqual(@as(u32, 2), try resolveRequestLoopDepth(3, try parseLoopDepthField(root), parseAnthropicOutputConfig(root).effort, parseAnthropicThinking(root).off, false));
+    }
+
+    // Invalid depths are 400s.
+    for ([_][]const u8{
+        "{\"max_tokens\":64,\"loop_depth\":\"2\"}",
+        "{\"max_tokens\":64,\"loop_depth\":2.5}",
+        "{\"max_tokens\":64,\"loop_depth\":9223372036854775808}",
+    }) |body| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, t, body, .{});
+        defer parsed.deinit();
+        try std.testing.expectError(error.InvalidLoopDepth, parseLoopDepthField(parsed.value.object));
+    }
+    for ([_][]const u8{
+        "{\"max_tokens\":64,\"loop_depth\":0}",
+        "{\"max_tokens\":64,\"loop_depth\":4}",
+    }) |body| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, t, body, .{});
+        defer parsed.deinit();
+        const req = try parseLoopDepthField(parsed.value.object);
+        try std.testing.expectError(error.InvalidLoopDepth, resolveRequestLoopDepth(3, req, null, false, true));
+    }
+    var mbuf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("loop_depth must be an integer between 1 and 3", loopDepthRejectMessage(&mbuf, 3, 4));
+    try std.testing.expectEqualStrings("loop_depth > 1 requires a loaded loop adapter", loopDepthRejectMessage(&mbuf, 0, 2));
 }

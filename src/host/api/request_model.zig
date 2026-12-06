@@ -69,6 +69,13 @@ pub var g_model_aliases_path: [std.fs.max_path_bytes]u8 = undefined;
 
 pub var g_model_aliases: model_settings_mod.Cache = .{ .path = "" };
 
+/// Whether `model`'s entry maps effort words to loop depth (the live
+/// `loop_effort_depth` setting). Read per request, so an app edit applies to
+/// the next request.
+pub fn loopEffortDepthEnabled(io: std.Io, model: model_settings_mod.ModelPath) bool {
+    return g_model_aliases.loopEffortDepthFor(io, model);
+}
+
 /// Which model a request's `model` field names: an id, a path, a Model Settings
 /// alias, then on `/api/` the untagged alias and Ollama's short name. Dispatch,
 /// the LAN gate, load, unload and `/api/show` all read this. The registry is
