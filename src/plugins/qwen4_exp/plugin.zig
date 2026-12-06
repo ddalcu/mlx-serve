@@ -235,6 +235,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         .head_mxfp8 = lmHeadMxfp8On(headMxfp8Setting(ctx.settings_json.slice()), null, mlx.cudaIntegrated(), true, m.cfg.quant_bits),
         .ctx = ctx,
         .trunk_quant = config.of(ctx.parsed).trunk_quant,
+        .expert_quant = config.of(ctx.parsed).expert_quant,
     });
     m.trunk.prepare();
     return m;

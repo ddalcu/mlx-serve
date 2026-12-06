@@ -1,6 +1,6 @@
 //! What a graph compiles in and links: the vendored C/C++ sources, the embedded engines (ds4, llama.cpp, ANE), the
-//! staged mlx + mlx-c, the modules the engine imports by name (C headers, embedded sources, Sushi's EXL3), the expert
-//! stream's C sources.
+//! staged mlx + mlx-c, the modules the engine imports by name (C headers, embedded sources), the expert stream's C
+//! sources.
 
 const std = @import("std");
 
@@ -34,17 +34,15 @@ pub fn addVendoredSources(b: *std.Build, mod: *std.Build.Module) void {
     addMeshVendorSources(b, mod);
 }
 
-/// The embedded files the engine imports by name on every platform: MLX's steel NAX tile headers, the opencode2
-/// plugin and the agent skill.
+/// The embedded files the engine imports by name on every platform: MLX's steel NAX tile headers and the agent
+/// skill.
 pub const Embedded = struct {
     mlx_steel_sources: *std.Build.Module,
-    opencode2_plugin: *std.Build.Module,
     agent_skills: *std.Build.Module,
 
     pub fn init(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) Embedded {
         return .{
             .mlx_steel_sources = b.createModule(.{ .root_source_file = b.path("lib/mlx_steel_sources.zig"), .target = target, .optimize = optimize }),
-            .opencode2_plugin = b.createModule(.{ .root_source_file = b.path("lib/opencode2_plugin.zig"), .target = target, .optimize = optimize }),
             .agent_skills = b.createModule(.{ .root_source_file = b.path("skills/agent_skills.zig"), .target = target, .optimize = optimize }),
         };
     }
@@ -236,20 +234,6 @@ pub fn addAccountShim(b: *std.Build, m: *std.Build.Module) void {
     });
     m.addIncludePath(b.path("src/mlx/csrc"));
     m.linkSystemLibrary("mlx", .{ .use_pkg_config = .no });
-}
-
-/// `src/sdk/quant/exl3/sushi/`: Sushi's EXL3 + STQ module (`sushi_exl3`), kept as upstream ships it. It reaches
-/// mlx, log and io_util through `mlx_host`, so the host root exposes them.
-pub fn addExl3Module(b: *std.Build, host: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
-    const exl3 = b.createModule(.{
-        .root_source_file = b.path("src/sdk/quant/exl3/sushi/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{.{ .name = "mlx_host", .module = host }},
-    });
-    host.addImport("sushi_exl3", exl3);
-    return exl3;
 }
 
 /// The expert stream's C side (`src/sdk/weights/streamed/csrc/`, absorbed from davidtai/mlx-stream): the read pool

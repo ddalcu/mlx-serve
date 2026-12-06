@@ -1,6 +1,5 @@
 //! Split unit-test root: host, engines, non-contract SDK and ABI.
 
-// pub: Sushi's EXL3 module (src/sdk/quant/exl3/sushi) reaches these through its host root.
 pub const mlx = @import("mlx/ffi.zig");
 pub const io_util = @import("sdk/util/io_util.zig");
 pub const log = @import("sdk/util/log.zig");
@@ -99,7 +98,7 @@ test {
     _ = @import("sdk/vision/mrope.zig");
     _ = @import("engines/ane/engine.zig");
     _ = @import("engines/mlx/plugin/fit_key.zig");
-    _ = @import("engines/mlx/load/sushi_adapt.zig");
+    _ = @import("engines/mlx/load/glm_adapt.zig");
     _ = @import("engines/mlx/sampling/keyed_sample.zig");
     _ = @import("sdk/tokenizer/regex.zig");
     _ = @import("sdk/grammar/json_schema.zig");

@@ -20,7 +20,6 @@ const log = @import("../../sdk/util/log.zig");
 const ple_gpu = @import("ple_gpu.zig");
 const embedded_ple = @import("ple_table.zig");
 const gguf = @import("../../sdk/quant/gguf/core.zig");
-const exl3_codebook = @import("../../sdk/quant/exl3/format.zig").sushi.format;
 pub const EmbeddedSpec = embedded_ple.EmbeddedSpec;
 pub const EmbeddedInfo = embedded_ple.EmbeddedInfo;
 pub const inspectEmbedded = embedded_ple.inspectEmbedded;
@@ -749,7 +748,7 @@ const max_trellis_dim = 1024;
 /// bit 0 and cut to 16 bits.
 fn trellisRow(raw: []const u8, k: u32, out: []f32) void {
     const dim = out.len;
-    const scale: f32 = exl3_codebook.f16BitsToF32(std.mem.readInt(u16, raw[0..2], .little));
+    const scale: f32 = @as(f16, @bitCast(std.mem.readInt(u16, raw[0..2], .little)));
     const stream = raw[2..][0 .. dim * k / 8];
     const mask: u32 = (@as(u32, 1) << @intCast(k)) - 1;
     var syms: [max_trellis_dim]u32 = undefined;
@@ -764,8 +763,18 @@ fn trellisRow(raw: []const u8, k: u32, out: []f32) void {
     for (out, 0..) |*o, i| {
         var state: u32 = 0;
         for (0..stack) |j| state |= syms[(i + dim * stack - j) % dim] << @intCast(j * k);
-        o.* = exl3_codebook.f16BitsToF32(exl3_codebook.decodeMul1(@truncate(state))) * scale;
+        o.* = mul1(@truncate(state)) * scale;
     }
+}
+
+/// EXL3's MUL1 codebook: a 16-bit trellis state as the f16 value it decodes to.
+fn mul1(state: u16) f32 {
+    var byte_sum: u16 = 0;
+    for (std.mem.toBytes(@as(u32, state) *% 0x83DCD12D)) |b| byte_sum += b;
+    const h: f32 = @as(f16, @bitCast(0x6400 + byte_sum));
+    const inverse: f32 = @as(f16, @bitCast(@as(u16, 0x1EEE)));
+    const bias: f32 = @as(f16, @bitCast(@as(u16, 0xC931)));
+    return @as(f16, @floatCast(@mulAdd(f32, h, inverse, bias)));
 }
 
 const E2M1 = [16]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6 };
@@ -1809,7 +1818,7 @@ fn trellisTestTable(comptime k: u32, comptime dim: u32, rows: []const struct { s
 }
 
 fn mul1Value(state: u32) f32 {
-    return exl3_codebook.f16BitsToF32(exl3_codebook.decodeMul1(@truncate(state)));
+    return mul1(@truncate(state));
 }
 
 test "ngram trellis table: each value is MUL1 of the ring's stacked symbols times the row scale, plus its head's bias" {

@@ -58,14 +58,10 @@ const jsonEscape = @import("format.zig").jsonEscape;
 /// `architecture`: a NATIVE deepseek_v4 safetensors dir and a DeepSeek GGUF
 /// on the embedded ds4 engine report the SAME model_type. "gguf" = an
 /// unloaded GGUF stub whose engine (llama vs ds4) is only known once the
-/// header is read at load time. A loaded model's `config` names the MLX path's own engine: a Sushi
-/// pack's EXL3 experts.
-fn modelEngineName(engine: ?EngineKind, mlx_gguf_served: bool, config: ?*const model_mod.ModelConfig, path: []const u8, arch_hint: []const u8) []const u8 {
+/// header is read at load time.
+fn modelEngineName(engine: ?EngineKind, mlx_gguf_served: bool, path: []const u8, arch_hint: []const u8) []const u8 {
     if (engine) |k| return @tagName(k);
     if (@import("../plugins/loader.zig").engineServes(path)) return "plugin";
-    if (config) |c| {
-        if (c.exl3 != null) return "sushi";
-    }
     if (mlx_gguf_served) return "mlx-gguf";
     if (std.mem.endsWith(u8, path, ".gguf") or std.mem.eql(u8, arch_hint, "gguf")) return "gguf";
     return "mlx";
@@ -329,7 +325,7 @@ pub fn renderModelEntry(
             speech_part,
             facts,
             arch_label,
-            modelEngineName(if (entry.engine) |e| e.kind else null, entry.config != null and entry.config.?.quant_mode == .gguf, entry.config, entry.path, entry.arch_hint),
+            modelEngineName(if (entry.engine) |e| e.kind else null, entry.config != null and entry.config.?.quant_mode == .gguf, entry.path, entry.arch_hint),
             config.vocab_size,
             config.hidden_size,
             config.num_hidden_layers,
@@ -479,7 +475,7 @@ pub fn renderModelEntry(
     // MLX GGUF engine would claim the file, else "gguf" (undetermined
     // llama-vs-ds4) for GGUF paths/stubs, "mlx" for everything else.
     const engine_part = try std.fmt.allocPrint(allocator, "\"engine\":\"{s}\",", .{
-        modelEngineName(null, mlxGgufClaims(io, entry), null, entry.path, entry.arch_hint),
+        modelEngineName(null, mlxGgufClaims(io, entry), entry.path, entry.arch_hint),
     });
     defer allocator.free(engine_part);
 
@@ -1636,22 +1632,17 @@ test "readyHasChat: embedded-engine GGUF without a chat template still advertise
 
 test "modelEngineName: native dsv4 reports mlx, embedded engines report themselves" {
     // Loaded entries: the attached engine pointer decides.
-    try testing.expectEqualStrings("ds4", modelEngineName(.ds4, false, null, "/m/DeepSeek-V4-Flash.gguf", ""));
-    try testing.expectEqualStrings("llama", modelEngineName(.llama, false, null, "/m/qwen.gguf", ""));
-    try testing.expectEqualStrings("ane", modelEngineName(.ane, false, null, "/m/Qwen3.8-27B-MLX-Serve-4bit", "qwen3_5"));
+    try testing.expectEqualStrings("ds4", modelEngineName(.ds4, false, "/m/DeepSeek-V4-Flash.gguf", ""));
+    try testing.expectEqualStrings("llama", modelEngineName(.llama, false, "/m/qwen.gguf", ""));
+    try testing.expectEqualStrings("ane", modelEngineName(.ane, false, "/m/Qwen3.8-27B-MLX-Serve-4bit", "qwen3_5"));
     // A GGUF on the MLX path (src/sdk/quant/gguf) is its own engine: the app
     // reads "gguf" as llama.cpp.
-    try testing.expectEqualStrings("mlx-gguf", modelEngineName(null, true, null, "/m/qwen.gguf", ""));
-    // The MLX path's own engines, from a loaded model's config.
-    var sushi: model_mod.ModelConfig = .{};
-    sushi.exl3 = @as(@typeInfo(@TypeOf(sushi.exl3)).optional.child, undefined);
-    try testing.expectEqualStrings("sushi", modelEngineName(null, false, &sushi, "/m/GLM-5.3-Flash-Sushi", "glm5_next"));
-    try testing.expectEqualStrings("mlx", modelEngineName(null, false, &(model_mod.ModelConfig{}), "/m/gemma-4-12b", "gemma4"));
+    try testing.expectEqualStrings("mlx-gguf", modelEngineName(null, true, "/m/qwen.gguf", ""));
     // NATIVE deepseek_v4 (safetensors dir): architecture alone can't
     // distinguish it from the ds4 GGUF — meta.engine must.
-    try testing.expectEqualStrings("mlx", modelEngineName(null, false, null, "/m/ddalcu/DeepSeek-V4-Flash-MLX-Serve", "deepseek_v4"));
+    try testing.expectEqualStrings("mlx", modelEngineName(null, false, "/m/ddalcu/DeepSeek-V4-Flash-MLX-Serve", "deepseek_v4"));
     // Unloaded GGUF stubs: engine undetermined until the header is read.
-    try testing.expectEqualStrings("gguf", modelEngineName(null, false, null, "/m/x.gguf", ""));
-    try testing.expectEqualStrings("gguf", modelEngineName(null, false, null, "/m/dir", "gguf"));
-    try testing.expectEqualStrings("mlx", modelEngineName(null, false, null, "/m/gemma-4-12b", "gemma4"));
+    try testing.expectEqualStrings("gguf", modelEngineName(null, false, "/m/x.gguf", ""));
+    try testing.expectEqualStrings("gguf", modelEngineName(null, false, "/m/dir", "gguf"));
+    try testing.expectEqualStrings("mlx", modelEngineName(null, false, "/m/gemma-4-12b", "gemma4"));
 }

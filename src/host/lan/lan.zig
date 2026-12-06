@@ -1213,6 +1213,9 @@ pub fn tunnel(remote: Remote, method: []const u8, raw_path: []const u8, body: []
     // client-disconnect probe so an abandoned generation is torn down on the
     // peer too (its own disconnect-cancel machinery fires when we close).
     var buf: [16 * 1024]u8 = undefined;
+    var resp_head_buf: [8192]u8 = undefined;
+    var resp_head_len: usize = 0;
+    var resp_head_checked: bool = false;
     while (true) {
         var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
         const ready = std.posix.poll(&fds, 1000) catch return;
@@ -1222,6 +1225,19 @@ pub fn tunnel(remote: Remote, method: []const u8, raw_path: []const u8, body: []
         }
         const n = readFd(fd, &buf) catch return;
         if (n == 0) return;
+        if (!resp_head_checked) {
+            const take = @min(n, resp_head_buf.len - resp_head_len);
+            @memcpy(resp_head_buf[resp_head_len .. resp_head_len + take], buf[0..take]);
+            resp_head_len += take;
+            if (std.mem.indexOf(u8, resp_head_buf[0..resp_head_len], "\r\n\r\n")) |he| {
+                resp_head_checked = true;
+                if (headerValueCI(resp_head_buf[0..he], "content-length") != null) {
+                    conn.length_framed = true;
+                }
+            } else if (resp_head_len == resp_head_buf.len) {
+                resp_head_checked = true;
+            }
+        }
         conn.writeAll(buf[0..n]) catch return;
     }
 }
@@ -1535,6 +1551,7 @@ test "lan: a peer that answered 401 is listed as needing a key" {
 const TestSink = struct {
     alloc: std.mem.Allocator,
     buf: std.ArrayList(u8) = .empty,
+    length_framed: bool = false,
 
     pub fn writeAll(self: *TestSink, data: []const u8) !void {
         try self.buf.appendSlice(self.alloc, data);
@@ -1608,6 +1625,44 @@ test "lan: tunnel forwards the rewritten request and pumps a chunked streaming r
     try t.expect(std.mem.indexOf(u8, sink.buf.items, "data: ok") != null);
     try t.expect(std.mem.indexOf(u8, sink.buf.items, "data: [DONE]") != null);
     try t.expect(std.mem.indexOf(u8, sink.buf.items, "WRONG-REQUEST") == null);
+    try t.expect(!sink.length_framed);
+}
+
+test "lan: tunnel marks conn length_framed when peer reply has Content-Length" {
+    const a = t.allocator;
+    var port: u16 = 0;
+    const lst = try testListener(&port);
+    defer _ = std.c.close(lst);
+
+    const FakePeer = struct {
+        fn run(listener: fd_t) void {
+            const c = std.c.accept(listener, null, null);
+            if (c < 0) return;
+            defer _ = std.c.close(c);
+            var req: [4096]u8 = undefined;
+            var got: usize = 0;
+            while (got < req.len) {
+                const n = readFd(c, req[got..]) catch return;
+                if (n == 0) break;
+                got += n;
+                if (std.mem.indexOf(u8, req[0..got], "\r\n\r\n") != null) break;
+            }
+            const part1 = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n";
+            const part2 = "Content-Length: 13\r\nConnection: close\r\n\r\n{\"done\":true}";
+            _ = std.c.write(c, part1.ptr, part1.len);
+            const ts = std.c.timespec{ .sec = 0, .nsec = 20_000_000 };
+            _ = std.c.nanosleep(&ts, null);
+            _ = std.c.write(c, part2.ptr, part2.len);
+        }
+    };
+    const th = try std.Thread.spawn(.{}, FakePeer.run, .{lst});
+    defer th.join();
+
+    var sink = TestSink{ .alloc = a };
+    defer sink.buf.deinit(a);
+    try tunnel(.{ .ip4 = .{ 127, 0, 0, 1 }, .port = port }, "POST", "/api/chat", "{\"model\":\"m\",\"stream\":false}", null, &sink);
+    try t.expect(sink.length_framed);
+    try t.expect(std.mem.indexOf(u8, sink.buf.items, "{\"done\":true}") != null);
 }
 
 test "lan: tunnel to a dead peer fails before writing anything to the client" {

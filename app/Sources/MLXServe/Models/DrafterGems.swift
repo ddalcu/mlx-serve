@@ -163,15 +163,13 @@ extension DrafterGems {
     }
 
     /// The pack's own drafter folder, found as the server finds it (`dflash.resolveInDirDrafter`):
-    /// `drafter/`, else the one subfolder holding a DFlash drafter the server serves (Sushi's GLM
-    /// ships `GLM-5.3-Flash-DFlash2/`). Two candidates is a guess: nil. Standalone sushi's derived
-    /// copy (`sushi-runtime-cache.json`) is that engine's cache, never a candidate.
+    /// `drafter/`, else the one subfolder holding a DFlash drafter the server serves (such as
+    /// `GLM-5.3-Flash-DFlash2/`). Two candidates is a guess: nil.
     static func packDrafterFolder(modelDir: String, config: (String) -> [String: Any]? = readConfig) -> String? {
         func dir(_ name: String) -> String { (modelDir as NSString).appendingPathComponent(name) }
         if config(dir(packFolder)) != nil { return packFolder }
         let served = ((try? FileManager.default.contentsOfDirectory(atPath: modelDir)) ?? []).filter { name in
-            guard let root = config(dir(name)), let s = stone(drafterConfig: root), s != .ruby,
-                  !FileManager.default.fileExists(atPath: dir(name) + "/sushi-runtime-cache.json") else { return false }
+            guard let root = config(dir(name)), let s = stone(drafterConfig: root), s != .ruby else { return false }
             return servable(drafterConfig: root)
         }
         return served.count == 1 ? served[0] : nil

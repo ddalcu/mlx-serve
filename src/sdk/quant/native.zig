@@ -7,7 +7,7 @@ const abi = @import("../../abi/quant.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const block = @import("block.zig");
 const params = @import("params.zig");
-const sushi_pack = @import("exl3/sushi_pack.zig");
+const fp8_rows = @import("fp8_rows.zig");
 const modelopt_pack = @import("nvfp4/modelopt_pack.zig");
 const fp8_block128 = @import("fp8_block128.zig");
 const qmatmulBits = @import("../blocks/linear/qmatmul.zig").qmatmulBits;
@@ -118,7 +118,7 @@ pub fn loadInto(ctx: *const abi.LoadCtx, base: []const u8, in_dim: u32, out: *ab
     out.w = wrap(try share(w));
     out.scales = wrap(try share(sc));
     out.biases = wrap(try share(bi));
-    if (sushi_pack.isRowScaledFp8(w, sc)) {
+    if (fp8_rows.isRowScaledFp8(w, sc)) {
         out.layout = @intFromEnum(Layout.fp8_rows);
         out.bits = 8;
         return;
@@ -415,7 +415,7 @@ test "quant nvfp4: ModelOpt's weight_scale_2 reaches MLX as amax / (448 * 6)" {
     try expectParity(&nvfp4, &r, "{\"quant_method\":\"modelopt\"}", &.{.{ .base = base, .layout = .dense }}, K, s);
 }
 
-/// A row-scaled e4m3 weight as Sushi's adaptation leaves a QKV part: codes `[n, k]` (finite, both signs) and one f32
+/// A row-scaled e4m3 QKV part: codes `[n, k]` (finite, both signs) and one f32
 /// scale row per code row.
 fn rowScaledFp8(rnd: std.Random, n: c_int, k: c_int) !Triple {
     const codes = try testing.allocator.alloc(u8, @intCast(n * k));
@@ -430,7 +430,7 @@ fn rowScaledFp8(rnd: std.Random, n: c_int, k: c_int) !Triple {
     };
 }
 
-// Bar: Sushi's row-scaled e4m3 QKV parts load as fp8 rows and multiply bit-equal to the direct path at GEMV widths
+// Bar: row-scaled e4m3 QKV parts load as fp8 rows and multiply bit-equal to the direct path at GEMV widths
 // and past them, beside the layer-0 MLP the adaptation decoded dense.
 test "quant fp8: row-scaled e4m3 weights load and multiply bit-equal to the direct path" {
     if (mlx.noGpuBackend()) return error.SkipZigTest;

@@ -7,7 +7,6 @@ const err_name = @import("sdk/util/err_name.zig");
 pub const env = @import("env.zig");
 const crt = @import("sdk/util/crt.zig");
 const build_options = @import("build_options");
-// pub: Sushi's EXL3 module (src/sdk/quant/exl3/sushi) reaches these through its host root.
 pub const mlx = @import("mlx/ffi.zig");
 const mtp_acceptance = @import("sdk/spec/mtp_acceptance.zig");
 pub const io_util = @import("sdk/util/io_util.zig");

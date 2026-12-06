@@ -33,7 +33,6 @@ const build_options = @import("build_options");
 // engine panics (ds4/llama unavailable on iOS) are never reached at runtime
 // anyway; this only governs how an unexpected panic terminates.
 pub const panic = std.debug.simple_panic;
-// pub: Sushi's EXL3 module (src/sdk/quant/exl3/sushi) reaches mlx, log, io_util and env through its host root (`mlx_host`).
 pub const mlx = @import("mlx/ffi.zig");
 pub const mlx_state = @import("mlx/state.zig");
 pub const io_util = @import("sdk/util/io_util.zig");

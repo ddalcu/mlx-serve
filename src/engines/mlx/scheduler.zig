@@ -47,7 +47,6 @@ const mtp_graft = @import("../../plugins/prism_hadamard_qwen35/mtp_graft.zig");
 const mtp_mod = @import("../../sdk/spec/mtp/mtp.zig");
 const ane_mod = @import("../../sdk/ane/offload.zig");
 const model_mod = @import("../../sdk/config/model.zig");
-const sushi_pack = @import("../../sdk/quant/exl3/sushi_pack.zig");
 const modelopt_pack = @import("../../sdk/quant/nvfp4/modelopt_pack.zig");
 const vision_mod = @import("vision_encoder.zig");
 const radio_vision = @import("../../plugins/nemotron_h/radio_vision.zig");

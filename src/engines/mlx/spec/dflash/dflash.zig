@@ -211,8 +211,8 @@ fn readConfigFile(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u
 pub const IN_DIR_SUBDIR = "drafter";
 
 /// `<model_dir>/drafter` when it declares the DFlash contract, else the pack's one subfolder
-/// holding a drafter we can serve (Sushi's GLM ships `GLM-5.3-Flash-DFlash2/`; MiMo's `dflash/`
-/// is refused at parse and passed over); two candidates is a guess, so neither. Caller owns the
+/// holding a drafter we can serve (`GLM-5.3-Flash-DFlash2/`; a `dflash/` we cannot serve is
+/// refused at parse and passed over); two candidates is a guess, so neither. Caller owns the
 /// returned path. Only ever consulted when no explicit `--drafter` was given — an explicit flag
 /// always wins, so an external sidecar can still be pointed at a merged checkpoint.
 pub fn resolveInDirDrafter(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) ?[]u8 {
@@ -241,14 +241,8 @@ pub fn resolveInDirDrafter(io: std.Io, allocator: std.mem.Allocator, model_dir: 
     return pick;
 }
 
-/// Standalone sushi writes a quantized copy of a pack's drafter beside it, marked by this manifest.
-const SUSHI_RUNTIME_CACHE = "sushi-runtime-cache.json";
-
 fn servesAsDrafter(io: std.Io, allocator: std.mem.Allocator, dir: []const u8) bool {
     if (!probeIsDflash(io, allocator, dir)) return false;
-    var sub = std.Io.Dir.openDirAbsolute(io, dir, .{}) catch return false;
-    defer sub.close(io);
-    if (sub.access(io, SUSHI_RUNTIME_CACHE, .{})) |_| return false else |_| {}
     var cfg = parseConfig(io, allocator, dir) catch return false;
     cfg.deinit(allocator);
     return true;
@@ -3471,18 +3465,11 @@ test "dflash: a pack's one servable drafter subfolder stands in for drafter/" {
     try writeConfig(tmp.dir, "dflash", unservable);
     try testing.expectEqual(@as(?[]u8, null), resolveInDirDrafter(io, allocator, model_dir));
 
-    // Sushi's GLM ships its DFlash2 as `GLM-5.3-Flash-DFlash2/`.
+    // A pack shipping its DFlash2 as `GLM-5.3-Flash-DFlash2/`.
     try writeConfig(tmp.dir, "GLM-5.3-Flash-DFlash2", DFLASH2_CONFIG_JSON);
     const found = resolveInDirDrafter(io, allocator, model_dir) orelse return error.TestExpectedInDirDrafter;
     defer allocator.free(found);
     try testing.expect(std.mem.endsWith(u8, found, "/GLM-5.3-Flash-DFlash2"));
-
-    // Standalone sushi's derived 4-bit copy of that drafter is its own cache, not a second candidate.
-    try writeConfig(tmp.dir, "dflash2", DFLASH2_CONFIG_JSON);
-    try tmp.dir.writeFile(io, .{ .sub_path = "dflash2/" ++ SUSHI_RUNTIME_CACHE, .data = "{}" });
-    const beside_cache = resolveInDirDrafter(io, allocator, model_dir) orelse return error.TestExpectedInDirDrafter;
-    defer allocator.free(beside_cache);
-    try testing.expect(std.mem.endsWith(u8, beside_cache, "/GLM-5.3-Flash-DFlash2"));
 
     // Two candidates is a guess: neither is taken.
     try writeConfig(tmp.dir, "Other-DFlash2", DFLASH2_CONFIG_JSON);

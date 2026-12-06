@@ -9,6 +9,8 @@
 ### Removed
 
 - **Hunyuan 3, MiMo-V2.6-Flash, Kolibri-1, Inkling Small, Laya and Kev are no longer supported.** Newer models replace them: Qwen4 and GLM-5.3-Flash for chat, Inkling 2 Mini for Inkling, and d1 or Clef for typed decisions. Hunyuan 3 GGUFs still run through llama.cpp.
+- **Sushi's EXL3 packs for Qwen3.8-Flash-Next and GLM-5.3-Flash are refused by name.** Both models' MLX and ModelOpt packs, and Qwen's EXL3 packs an outside plugin serves, still load.
+- **One OpenCode.** `mlx-serve launch opencode`, the app and the web console start OpenCode 2 or newer standalone, with the model pinned in its inline config; the `opencode2` agent, OpenCode 1.x support and the OpenCode 2 monitor plugin (sidebar stats, footer turn meter) are gone.
 
 ---
 

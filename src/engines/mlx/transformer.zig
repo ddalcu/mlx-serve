@@ -19,7 +19,6 @@ const lane_attn = @import("../../sdk/blocks/attention/lane_attn.zig");
 const simd_qmm = @import("../../sdk/blocks/qmm/simd_qmm.zig");
 const row_attn = @import("../../sdk/blocks/attention/row_attn.zig");
 const mlx_gguf = @import("../../sdk/quant/gguf/claim.zig");
-const sushi_pack = @import("../../sdk/quant/exl3/sushi_pack.zig");
 const qmv_nax2 = @import("../../sdk/blocks/qmm/qmv_nax2.zig");
 const gather_qmm_nax = @import("../../sdk/blocks/moe/gather_qmm_nax.zig");
 const qmm_int8 = @import("../../sdk/blocks/qmm/qmm_int8.zig");
@@ -1041,7 +1040,6 @@ test {
     _ = @import("../../sdk/blocks/linear/qmv_rows.zig");
     _ = @import("../../sdk/blocks/linear/prefill_dq_gemm.zig");
     _ = @import("../../sdk/blocks/moe/verify_kernels.zig");
-    _ = @import("load/exl3_bank.zig");
     _ = @import("modules/shell.zig");
     _ = @import("../../plugins/flint/fixtures.zig");
 }
