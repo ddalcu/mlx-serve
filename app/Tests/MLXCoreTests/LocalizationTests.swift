@@ -849,6 +849,22 @@ final class LocalizationTests: XCTestCase {
         }
     }
 
+    /// The capability tooltip's lines: the number formats at the producer and the
+    /// suffix is a lookup of its own, so each half needs an entry.
+    func testCapabilityTipLinesResolveInTheCatalog() throws {
+        let keys = Set(try catalog().map(\.key))
+        let suffixes = [" (our estimate)", " (with its built-in draft head)"]
+        for suffix in suffixes {
+            XCTAssertTrue(keys.contains(suffix), "capability tip suffix \"\(suffix)\" has no entry")
+        }
+        for pick in RecommendedModelPick.allCatalogs {
+            for line in CapabilityTip.lines(for: pick) {
+                let head = suffixes.reduce(line) { $0.replacingOccurrences(of: $1, with: "") }
+                assertResolves(head, "capability tip (\(pick.id))", keys: keys)
+            }
+        }
+    }
+
     private static func specs(_ text: String) -> [String] {
         let range = NSRange(text.startIndex..., in: text)
         return specifier.matches(in: text, range: range).compactMap {

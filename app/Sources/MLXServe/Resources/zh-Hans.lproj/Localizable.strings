@@ -3091,3 +3091,5 @@
 "1.8x slower" = "慢 1.8 倍";
 "2.9x slower" = "慢 2.9 倍";
 "d1 is not a chat model. It is LiquidAI's decision model: it scores each question's options from the next-token distribution at the answer, writing no output tokens. d1-2B reads up to 16 questions in one pass and also answers multiple choice and number estimates; D1-3B reads one question at a time. d1-2B also reads pictures; audio is refused." = "d1 不是聊天模型。它是 LiquidAI 的决策模型：根据答案位置的下一个 Token 分布为每个问题的选项打分，不生成任何输出 Token。d1-2B 一次前向最多读取 16 个问题，还能回答多选与数值估计；D1-3B 一次读取一个问题。d1-2B 还能读取图片；音频会被拒绝。";
+"Intelligence: %lld" = "智能：%lld";
+"Speed: %lld" = "速度：%lld";

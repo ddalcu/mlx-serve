@@ -348,7 +348,7 @@ private struct MiniCapability: View {
     private var tip: some View {
         VStack(alignment: .leading, spacing: 3) {
             ForEach(CapabilityTip.lines(for: pick), id: \.self) { line in
-                Text(L10n.text(line)).font(.app(.caption))
+                Text(verbatim: line).font(.app(.caption))
             }
         }
         .padding(.horizontal, 8)
