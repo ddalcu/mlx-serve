@@ -56,6 +56,7 @@ enum SettingsReset {
                 f("apiKeyStrict") { $0.apiKeyStrict = $1.apiKeyStrict },
                 f("toolAutocorrect") { $0.toolAutocorrect = $1.toolAutocorrect },
                 f("quitKeepsRunning") { $0.quitKeepsRunning = $1.quitKeepsRunning },
+                f("restartOnCrash") { $0.restartOnCrash = $1.restartOnCrash },
             ]
 
         case .lanSharing:
