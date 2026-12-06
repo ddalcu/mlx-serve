@@ -5694,3 +5694,87 @@ test "inkling2 draft: solo Q8 markov with native bf16 base is bit-identical to f
     try testing.expectEqualSlices(i32, mlx.mlx_array_data_int32(want.tokens).?[0..n], mlx.mlx_array_data_int32(got.tokens).?[0..n]);
     try testing.expectEqualSlices(f32, mlx.mlx_array_data_float32(want.confidence).?[0..n], mlx.mlx_array_data_float32(got.confidence).?[0..n]);
 }
+
+// Bar: NAX wide-prefill `streamsNax` + `normGatedNax` matches `layers` reference, and `prepNax` + `relattn_nax (GATED=2)`
+// matches `prep` (`prep.metal`) + `relativeWith`.
+test "inkling2 kernels: NAX wide-prefill streams/norm/prep/raw-gate parity" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable() or !device.naxAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+
+    var cfg = std.mem.zeroes(@import("config.zig").Config);
+    cfg.hidden_size = 256;
+    cfg.num_attention_heads = 6;
+    cfg.num_key_value_heads = 2;
+    cfg.head_dim = 128;
+    cfg.d_rel = 16;
+    cfg.sconv_kernel = 4;
+    cfg.sliding_window = 64;
+    cfg.qk_clip = 22.627417;
+    cfg.rel_clip = 8.0;
+    cfg.rms_norm_eps = 1e-6;
+    const S: c_int = 70;
+
+    // 1) streamsNax (compact A, MSG=1) -> normGatedNax vs float op-chain reference (`layers.depthMix` + gated norm).
+    const h = try randomRow(&g, a, 7700, &.{ 1, S, 256 }, 0.5, .bfloat16);
+    const blk = try randomRow(&g, a, 7701, &.{ 1, S, 2, 256 }, 0.5, .float32);
+    const qy = try randomRow(&g, a, 7702, &.{ 256, 1 }, 0.1, .float32);
+    const nw = [3]ops.Array{
+        try randomRow(&g, a, 7703, &.{256}, 0.5, .bfloat16),
+        try randomRow(&g, a, 7704, &.{256}, 0.5, .bfloat16),
+        try randomRow(&g, a, 7705, &.{256}, 0.5, .bfloat16),
+    };
+    const bank = try randomRow(&g, a, 7706, &.{ 1, S, 2, 256 }, 0.5, .float32);
+    const bpart = try randomRow(&g, a, 7707, &.{ 1, S, 256 }, 0.5, .float32);
+    const mq = try randomRow(&g, a, 7708, &.{ 256, 4 }, 0.1, .float32);
+    const f_g = try randomRow(&g, a, 7709, &.{ 3, S, 256 }, 0.5, .float32);
+    const g_g = try randomRow(&g, a, 7710, &.{ 3, S, 256 }, 0.5, .float32);
+    const cmp = (try kernels.streamsNax(&g, &cfg, null, h, blk, qy, nw, 3, .{ .bank = bank, .partial = bpart, .query = mq, .gt = .bfloat16 }, false, true)).?;
+    const nax_x = (try kernels.normGatedNax(&g, &cfg, null, cmp[2], cmp[3], f_g, g_g, nw, 3, .bfloat16)).?;
+    // Non-NAX reference via `g.rmsNorm` + softmax depth/message mix + `normGated`.
+    const h32 = try g.astype(h, .float32);
+    const hn = try g.rmsNorm(h32, .{}, 1e-6);
+    const a_stack = try g.concat(&.{ blk, try g.expandDims(hn, 2) }, 2);
+    const aw = try g.softmax(try g.matmul(a_stack, qy), 2, true);
+    const a1 = try g.reshape(try g.sum(try g.mul(a_stack, aw), 2, false), &.{ 1, S, 256 });
+    const a_ref = try g.concat(&.{ a1, a1, a1 }, 0);
+    const m_stack = try g.concat(&.{ bank, try g.expandDims(bpart, 2) }, 2);
+    const mw = try g.softmax(try g.matmul(m_stack, mq), 2, true);
+    const m_ref = try g.transpose(try g.sum(try g.mul(try g.expandDims(m_stack, 4), try g.expandDims(mw, 3)), 2, false), &.{ 0, 3, 1, 2 });
+    const ref_x = try kernels.normGated(&g, &cfg, null, a_ref, try g.reshape(m_ref, &.{ 4, S, 256 }), f_g, g_g, nw, 3, .bfloat16);
+    try testing.expect((try parity.maxAbsDiffF32(nax_x, ref_x, s)) <= 2e-2);
+
+    // 2) prepNax (sliding raw GP) -> naxReadFullMode(GATED=2) vs prep (`prep.metal`, f32 GATE) -> relativeWith.
+    const qd: c_int = 6 * 128;
+    const cdim: c_int = 2 * 128;
+    const rdim: c_int = 6 * 16;
+    const joined = try randomRow(&g, a, 7720, &.{ 1, S, 2 * qd + rdim + 6 + 2 * cdim }, 0.4, .bfloat16);
+    const proj = [6]ops.Array{
+        try g.sliceAxis(joined, 2, 0, qd),
+        try g.sliceAxis(joined, 2, qd, 2 * qd),
+        try g.sliceAxis(joined, 2, 2 * qd, 2 * qd + rdim),
+        try g.sliceAxis(joined, 2, 2 * qd + rdim, 2 * qd + rdim + 6),
+        try g.sliceAxis(joined, 2, 2 * qd + rdim + 6, 2 * qd + rdim + 6 + cdim),
+        try g.sliceAxis(joined, 2, 2 * qd + rdim + 6 + cdim, 2 * qd + rdim + 6 + 2 * cdim),
+    };
+    const st = try randomRow(&g, a, 7721, &.{ 1, 3, 2 * cdim + 256 }, 0.3, .float32);
+    var L: layers.Layer = undefined;
+    L.global = false;
+    L.q_scale = try randomRow(&g, a, 7722, &.{ 6, 128 }, 0.5, .bfloat16);
+    L.rel_scale = try randomRow(&g, a, 7723, &.{ 6, 16 }, 0.5, .bfloat16);
+    L.k_conv = .{ .static = try randomRow(&g, a, 7724, &.{ cdim, 4, 1 }, 0.2, .bfloat16) };
+    L.v_conv = .{ .static = try randomRow(&g, a, 7725, &.{ cdim, 4, 1 }, 0.2, .bfloat16) };
+    L.rel_proj = try randomRow(&g, a, 7726, &.{ 16, 64 }, 0.1, .float32);
+    L.rel_proj_rev = L.rel_proj;
+    L.rel_proj_t = try g.contiguous(try g.astype(try g.transpose(L.rel_proj, &.{ 1, 0 }), .bfloat16));
+    const pn = (try kernels.prepNax(&g, &L, &cfg, null, &proj, null, st, 1.0)).?;
+    try testing.expect(pn.q_head_major and pn.gate_raw);
+    const out_nax = try kernels.naxReadFullMode(&g, null, pn.q, pn.k, pn.v, pn.rel, L.rel_proj_t, proj[3], pn.gate, true, 64, false, 0, 0, 0.0);
+    const pr = (try kernels.prep(&g, &L, &cfg, &proj, null, st, 1.0, 0)).?;
+    try testing.expect(!pr.q_head_major and !pr.gate_raw);
+    const out_ref = try kernels.relativeWith(&g, &L, &cfg, pr.q, pr.rel, proj[3], pr.k, pr.v, 0, false, pr.gate);
+    try testing.expect((try parity.maxAbsDiffF32(out_nax, out_ref, s)) <= 2e-2);
+}

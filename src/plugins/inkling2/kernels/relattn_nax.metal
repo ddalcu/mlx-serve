@@ -1,8 +1,9 @@
 // Inkling 2, a prompt's rows on the NAX tensor unit: causal flash read with on-the-fly relative bias from
-// rel_states . rproj, per-row sink logit, optional inline log-scaling (GLOBAL) and fused output gate (GATED).
+// rel_states . rproj, per-row sink logit, optional inline log-scaling (GLOBAL) and fused output gate (GATED: 1 = f32
+// sigmoid GATE [L * HQ * D], 2 = raw T pre-sigmoid GP [1, L, HQ * D] with stride GATE_strides[1]).
 // q [1, HQ, L, D] and k, v [1, HKV, S, D] (T, any strides over unit last axis); rel [1, L, HQ, DREL] (T, contiguous);
-// rproj [R, DREL] (T, contiguous); sinks [1, L, HQ] (ST, strided); GATE [L * HQ * D] f32; sizes = { L, S, offset, floor };
-// params = { scale, log_alpha }. grid (ceil(L / 64) * 128, HQ, 1), threadgroup (128, 1, 1); out [1, L, HQ, D] (or [1, L, HQ * D]).
+// rproj [R, DREL] (T, contiguous); sinks [1, L, HQ] (ST, strided); GATE ([L * HQ * D] f32 when GATED=1, or strided
+// [1, L, HQ * D] T when GATED=2); sizes = { L, S, offset, floor }; params = { scale, log_alpha }.
 using ext = metal::dextents<int32_t, 2>;
 using strides = metal::array<int32_t, 2>;
 using dtensor = metal::tensor<device T, ext, metal::tensor_inline>;
@@ -191,7 +192,16 @@ if (k0 <= d_last) {
 
 const float inv[2] = {1.0f / den[0], 1.0f / den[1]};
 auto Oh = pv.template get_destination_cooperative_tensor<metal::remove_addrspace_t<pct_t>, vslice_t, T>();
-if constexpr (GATED) {
+if constexpr (GATED == 2) {
+    dtensor tG((device T*)GATE + head * D, ext(D, L), strides{1, int(GATE_strides[1])});
+    auto Gc = pv.template get_destination_cooperative_tensor<metal::remove_addrspace_t<pct_t>, vslice_t, T>();
+    if (qfull) Gc.load(tG.template slice<D, 16>(0, row0)); else Gc.load(tG.slice(0, row0));
+#pragma clang loop unroll(full)
+    for (int i = 0; i < D / 2; i++) {
+        const float g = 1.0f / (1.0f + fast::exp(-float(Gc[i])));
+        Oh[i] = T(float(T(Oc[i] * inv[(i / 4) % 2])) * g);
+    }
+} else if constexpr (GATED == 1) {
     using gtensor = metal::tensor<device float, ext, metal::tensor_inline>;
     gtensor tG((device float*)GATE + head * D, ext(D, L), strides{1, HQ * D});
     auto Gc = pv.template get_destination_cooperative_tensor<metal::remove_addrspace_t<pct_t>, vslice_t, float>();
