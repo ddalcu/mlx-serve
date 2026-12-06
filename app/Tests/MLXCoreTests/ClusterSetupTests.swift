@@ -142,6 +142,17 @@ final class ClusterSetupTests: XCTestCase {
         XCTAssertEqual(CableList.removing(["rdma_en4"], at: 0), [""])
     }
 
+    /// A pairing click while another waits for its address (the invite's Join beside a Settings click) is refused.
+    @MainActor
+    func testOnlyOnePairingWaitsAtATime() {
+        XCTAssertTrue(ThunderboltPairing.claimWait())
+        XCTAssertFalse(ThunderboltPairing.claimWait())
+        XCTAssertTrue(ThunderboltPairing.waiting, "the refused claim must not end the first wait")
+        ThunderboltPairing.endWait()
+        XCTAssertTrue(ThunderboltPairing.claimWait())
+        ThunderboltPairing.endWait()
+    }
+
     /// Joining or leaving as the worker changes no server flag, so it asks for no restart;
     /// becoming or changing the host does.
     func testOnlyTheHostsClusterFieldsNeedARestart() {

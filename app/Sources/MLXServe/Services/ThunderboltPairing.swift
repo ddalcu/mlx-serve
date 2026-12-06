@@ -50,13 +50,23 @@ enum ThunderboltPairing {
     /// True while a pairing click waits for the addresses: the background sync would write the old role back.
     private(set) static var waiting = false
 
+    /// Takes the one wait pairing allows. A second would write the other role into the same file, and its
+    /// timeout would put back the line the first one replaced.
+    static func claimWait() -> Bool {
+        if waiting { return false }
+        waiting = true
+        return true
+    }
+
+    static func endWait() { waiting = false }
+
     /// Sets the role on the cables `device` names (the first with one in when it names none) and waits for
     /// the job to give each port its address: the server listens on the first as soon as it restarts. launchd
     /// runs the job at most every 10 s, so this can take that long; on failure the cables go back to the app's role.
     private static func giveAddress(_ role: ClusterRole, device: String, ports: [RdmaPort], appState: AppState) async -> String? {
         guard !ClusterSetup.devices(device, ports: { ports }).isEmpty else { return L10n.text("Connect the Thunderbolt cable first.") }
-        waiting = true
-        defer { waiting = false }
+        guard claimWait() else { return L10n.text("Another pairing is still waiting for its cable address. Try again when it is done.") }
+        defer { endWait() }
         let before = ThunderboltAddressJob.line
         if let err = ThunderboltAddressJob.apply(role, devices: ClusterSetup.chosen(device)) { return err }
         for _ in 0..<120 {
