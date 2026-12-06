@@ -153,6 +153,47 @@ enum ClusterSetup {
     }
 }
 
+/// The Settings list of cables to the other Mac, one row per cable in cable order, saved as `clusterDevice`'s
+/// `+`-joined ports. A single Automatic row ("") is the empty choice: the first port with a cable in.
+enum CableList {
+    static func rows(_ device: String) -> [String] {
+        let chosen = ClusterSetup.chosen(device)
+        return chosen.isEmpty ? [""] : chosen
+    }
+
+    static func device(_ rows: [String]) -> String {
+        rows.filter { !$0.isEmpty }.joined(separator: "+")
+    }
+
+    /// The ports row `index` can show: its own and every port no other row has.
+    static func choices(row index: Int, rows: [String], ports: [RdmaPort]) -> [RdmaPort] {
+        let taken = Set(rows.indices.filter { $0 != index }.map { rows[$0] })
+        return ports.filter { !taken.contains($0.device) }
+    }
+
+    static func setting(_ rows: [String], at index: Int, to port: String) -> [String] {
+        var out = rows
+        out[index] = port
+        return out
+    }
+
+    static func removing(_ rows: [String], at index: Int) -> [String] {
+        var out = rows
+        out.remove(at: index)
+        return out.isEmpty ? [""] : out
+    }
+
+    /// `rows` with one more cable: the next port with a cable in that no row has, else the next free port. An
+    /// Automatic row first becomes the port it stands for. Nil when every port is in a row.
+    static func adding(_ rows: [String], ports: [RdmaPort]) -> [String]? {
+        var out = rows.filter { !$0.isEmpty }
+        if out.isEmpty, let first = ports.first(where: \.active) ?? ports.first { out = [first.device] }
+        let free = ports.filter { !out.contains($0.device) }
+        guard out.count < ClusterSetup.maxCables, let next = free.first(where: \.active) ?? free.first else { return nil }
+        return out + [next.device]
+    }
+}
+
 /// What keeps the cables' addresses across restarts: a launchd job that runs as root and gives
 /// each Thunderbolt port of the pair this Mac's address on its cable (or takes them away), at boot,
 /// when the role file changes and every 30 s. One password prompt installs it; after that pairing

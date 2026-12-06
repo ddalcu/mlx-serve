@@ -1188,8 +1188,8 @@ extension ServerOptions {
             explainer: "The model both Macs serve together; the other Mac needs the same model in its library.",
             needsRestart: true),
         "clusterDevice": .init(
-            title: "Thunderbolt port",
-            explainer: "The port the cable to the other Mac is in. With several cables, each joins the same port on both Macs (en3 to en3), and both Macs choose the same set.",
+            title: "Thunderbolt cables",
+            explainer: "The ports the cables to the other Mac are in, one row per cable. Cable 1 here is cable 1 on the other Mac, so list the cables in the same order on both Macs.",
             needsRestart: true),
         "clusterCoordinator": .init(
             title: "Host address",

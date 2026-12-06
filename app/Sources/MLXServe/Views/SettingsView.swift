@@ -1109,15 +1109,6 @@ private struct ThunderboltClusterSectionContent: View {
     private var port: RdmaPort? { ports.first { $0.device == devices.first } }
     private var unplugged: [String] { ClusterSetup.unplugged(options.clusterDevice, ports: ports) }
 
-    /// Choices of several cables: every port with one in, and the saved choice when it is another set.
-    private var cableSets: [String] {
-        let up = ports.filter(\.active).map(\.device)
-        var sets = up.count > 1 ? [up.joined(separator: "+")] : []
-        let saved = options.clusterDevice
-        if ClusterSetup.chosen(saved).count > 1, !sets.contains(saved) { sets.append(saved) }
-        return sets
-    }
-
     private func interfaces(_ devices: [String]) -> String {
         devices.map(RdmaPort.interface).joined(separator: " + ")
     }
@@ -1356,22 +1347,44 @@ private struct ThunderboltClusterSectionContent: View {
             linkRow
             if let m = meta["clusterDevice"], ports.count > 1 {
                 SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.clusterDevice)) {
-                    Picker("", selection: $appState.serverOptions.clusterDevice) {
-                        Text("Automatic").tag("")
-                        ForEach(ports, id: \.device) { p in
-                            Text(verbatim: "\(p.interface)\(p.active ? "" : " (no cable)")").tag(p.device)
-                        }
-                        ForEach(cableSets, id: \.self) { set in
-                            let missing = !ClusterSetup.unplugged(set, ports: ports).isEmpty
-                            Text(verbatim: interfaces(ClusterSetup.chosen(set)) + (missing ? " (no cable)" : "")).tag(set)
-                        }
-                    }
-                    .labelsHidden().frame(width: 200)
+                    cableList
                 }
             }
         }
         if options.clusterRole == .host { hostRows }
         if options.clusterRole == .worker { workerRows }
+    }
+
+    /// One row per cable, in cable order: cable k here is cable k on the other Mac.
+    @ViewBuilder private var cableList: some View {
+        let rows = CableList.rows(options.clusterDevice)
+        VStack(alignment: .trailing, spacing: 6) {
+            ForEach(Array(rows.enumerated()), id: \.element) { index, port in
+                HStack(spacing: 6) {
+                    Text(L10n.format("Cable %d", index + 1)).font(.app(.caption)).foregroundStyle(.secondary)
+                    Picker("", selection: Binding(get: { port }, set: { chosen in
+                        appState.serverOptions.clusterDevice = CableList.device(CableList.setting(rows, at: index, to: chosen))
+                    })) {
+                        if rows.count == 1 { Text("Automatic").tag("") }
+                        ForEach(CableList.choices(row: index, rows: rows, ports: ports), id: \.device) { p in
+                            Text(verbatim: "\(p.interface)\(p.active ? "" : " (no cable)")").tag(p.device)
+                        }
+                    }
+                    .labelsHidden().frame(width: 150)
+                    if rows.count > 1 {
+                        Button {
+                            appState.serverOptions.clusterDevice = CableList.device(CableList.removing(rows, at: index))
+                        } label: { Image(systemName: "minus.circle") }
+                        .buttonStyle(.borderless).foregroundStyle(.secondary)
+                        .help("Remove this cable")
+                    }
+                }
+            }
+            if let more = CableList.adding(rows, ports: ports) {
+                Button("Add cable") { appState.serverOptions.clusterDevice = CableList.device(more) }
+                    .buttonStyle(.borderless).font(.app(.caption))
+            }
+        }
     }
 
     /// The cable and its address: RDMA carries nothing until the port has one.

@@ -105,6 +105,43 @@ final class ClusterSetupTests: XCTestCase {
         XCTAssertEqual(ClusterSetup.unplugged("rdma_en3+rdma_en5+rdma_en6", ports: ports()), ["rdma_en5", "rdma_en6"])
     }
 
+    /// The cable list shows the saved ports in cable order. No saved port is one Automatic row.
+    func testCableListRowsFollowTheSavedOrder() {
+        XCTAssertEqual(CableList.rows(""), [""])
+        XCTAssertEqual(CableList.rows("rdma_en4+rdma_en3"), ["rdma_en4", "rdma_en3"])
+        XCTAssertEqual(CableList.device(["rdma_en4", "rdma_en3"]), "rdma_en4+rdma_en3")
+        XCTAssertEqual(CableList.device([""]), "")
+    }
+
+    /// A row offers its own port and every port no other row has, so no port is in two rows.
+    func testACableRowOffersOnlyPortsNoOtherRowHas() {
+        let ports = [RdmaPort(device: "rdma_en3", active: true), RdmaPort(device: "rdma_en4", active: true),
+                     RdmaPort(device: "rdma_en5", active: false)]
+        let rows = ["rdma_en3", "rdma_en4"]
+        XCTAssertEqual(CableList.choices(row: 0, rows: rows, ports: ports).map(\.device), ["rdma_en3", "rdma_en5"])
+        XCTAssertEqual(CableList.choices(row: 1, rows: rows, ports: ports).map(\.device), ["rdma_en4", "rdma_en5"])
+    }
+
+    /// A new row takes the next port with a cable in, else the next free port. An Automatic row first becomes the
+    /// port it stands for, and with every port in a row there is nothing to add.
+    func testAddingACableTakesTheNextPluggedPort() {
+        let ports = [RdmaPort(device: "rdma_en2", active: false), RdmaPort(device: "rdma_en3", active: true),
+                     RdmaPort(device: "rdma_en4", active: true)]
+        XCTAssertEqual(CableList.adding([""], ports: ports), ["rdma_en3", "rdma_en4"])
+        XCTAssertEqual(CableList.adding(["rdma_en4"], ports: ports), ["rdma_en4", "rdma_en3"])
+        XCTAssertEqual(CableList.adding(["rdma_en4", "rdma_en3"], ports: ports), ["rdma_en4", "rdma_en3", "rdma_en2"])
+        XCTAssertNil(CableList.adding(["rdma_en4", "rdma_en3", "rdma_en2"], ports: ports))
+        XCTAssertNil(CableList.adding([""], ports: [RdmaPort(device: "rdma_en3", active: true)]), "one port is one cable")
+    }
+
+    /// Changing or removing a row keeps the others in their order. Removing the last row leaves Automatic.
+    func testEditingTheCableListKeepsTheOrder() {
+        XCTAssertEqual(CableList.setting(["rdma_en3", "rdma_en4"], at: 0, to: "rdma_en5"), ["rdma_en5", "rdma_en4"])
+        XCTAssertEqual(CableList.setting([""], at: 0, to: "rdma_en4"), ["rdma_en4"])
+        XCTAssertEqual(CableList.removing(["rdma_en3", "rdma_en4"], at: 0), ["rdma_en4"])
+        XCTAssertEqual(CableList.removing(["rdma_en4"], at: 0), [""])
+    }
+
     /// Joining or leaving as the worker changes no server flag, so it asks for no restart;
     /// becoming or changing the host does.
     func testOnlyTheHostsClusterFieldsNeedARestart() {
