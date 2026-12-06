@@ -11,6 +11,7 @@ const mlx = @import("../../../mlx/ffi.zig");
 const down_reduce = @import("down_reduce.zig");
 const gather_qmv = @import("gather_qmv.zig");
 const gather_qmv_rows = @import("gather_qmv_rows.zig");
+const grouped_qmv8 = @import("grouped_qmv8.zig");
 const io_util = @import("../../util/io_util.zig");
 
 const E: c_int = 512;
@@ -679,4 +680,135 @@ test "stream read peak: reduction over 2 GiB (MOE_UBENCH=1)" {
         bytes / 1073741824.0, med / 1e6, bytes / med, best / 1e6, bytes / best,
     });
     try std.testing.expect(!mlx.errorPending());
+}
+
+fn benchQwen4Pair(s: mlx.mlx_stream, x: mlx.mlx_array, inds: mlx.mlx_array, scores: mlx.mlx_array, gw: mlx.mlx_array, gsc: mlx.mlx_array, gbi: mlx.mlx_array, uw: mlx.mlx_array, usc: mlx.mlx_array, ubi: mlx.mlx_array, dw: mlx.mlx_array, dsc: mlx.mlx_array, dbi: mlx.mlx_array, grouped: bool, n_calls: usize) !void {
+    var prev: mlx.mlx_array = x;
+    var have = false;
+    defer if (have) {
+        _ = mlx.mlx_array_free(prev);
+    };
+    for (0..n_calls) |_| {
+        const cur = if (have) prev else x;
+        const s_zero = mlx.mlx_array_new_float(0.0);
+        defer _ = mlx.mlx_array_free(s_zero);
+        var b0 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(b0);
+        try mlx.check(mlx.mlx_astype(&b0, s_zero, .bfloat16, s));
+        var mul0 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(mul0);
+        try mlx.check(mlx.mlx_multiply(&mul0, cur, b0, s));
+        var xk = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(xk);
+        try mlx.check(mlx.mlx_add(&xk, x, mul0, s));
+
+        var out: mlx.mlx_array = undefined;
+        if (grouped) {
+            const g3 = (try grouped_qmv8.moeGrouped8bit(s, xk, inds, scores, gw, gsc, gbi, uw, usc, ubi, dw, dsc, dbi, 8, 64, .affine)) orelse return error.GroupedDeclined;
+            defer _ = mlx.mlx_array_free(g3);
+            out = mlx.mlx_array_new();
+            const sh = mlx.getShape(x);
+            try mlx.check(mlx.mlx_reshape(&out, g3, &[_]c_int{ sh[0], sh[1] }, 2, s));
+        } else {
+            const gu = (try gather_qmv_rows.gatherQmvGateUpRows(s, xk, gw, gsc, gbi, uw, usc, ubi, inds, 8, 64, .affine, null)) orelse return error.RowsGuDeclined;
+            defer _ = mlx.mlx_array_free(gu);
+            out = (try down_reduce.gatherQmvDownReduceRows(s, gu, dw, dsc, dbi, inds, scores, 8, 64, .affine)) orelse return error.RowsDnDeclined;
+        }
+        if (have) _ = mlx.mlx_array_free(prev);
+        prev = out;
+        have = true;
+    }
+    try mlx.check(mlx.mlx_array_eval(prev));
+}
+
+test "moe grouped 8-bit Qwen4: microbench (MOE_UBENCH=1)" {
+    if (env.get(.MOE_UBENCH) == null) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    gather_qmv.gqmv_gateup_override = true;
+    defer gather_qmv.gqmv_gateup_override = null;
+    down_reduce.downred_override = true;
+    defer down_reduce.downred_override = null;
+    gather_qmv_rows.moe_rows_fused_override = true;
+    defer gather_qmv_rows.moe_rows_fused_override = null;
+    grouped_qmv8.setGrouped8Override(true);
+    defer grouped_qmv8.setGrouped8Override(null);
+
+    const s = mlx.gpuStream();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const qe: c_int = 256;
+    const qk: c_int = 8;
+    const qh: c_int = 2048;
+    const qi: c_int = 512;
+    const words_h = @divExact(qh, 4);
+    const words_i = @divExact(qi, 4);
+    const grps_h = @divExact(qh, 64);
+    const grps_i = @divExact(qi, 64);
+
+    var prng = std.Random.DefaultPrng.init(0x9408);
+    const rnd = prng.random();
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, rnd.int(u64)));
+    var gw = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gw);
+    try mlx.check(mlx.mlx_random_bits(&gw, &[_]c_int{ qe, qi, words_h }, 3, 4, key, s));
+    var uw = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(uw);
+    try mlx.check(mlx.mlx_random_bits(&uw, &[_]c_int{ qe, qi, words_h }, 3, 4, key, s));
+    var dw = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(dw);
+    try mlx.check(mlx.mlx_random_bits(&dw, &[_]c_int{ qe, qh, words_i }, 3, 4, key, s));
+    const gsc = try randUniformBf16(rnd, &[_]c_int{ qe, qi, grps_h }, 0.01, 0.06, s);
+    defer _ = mlx.mlx_array_free(gsc);
+    const gbi = try randUniformBf16(rnd, &[_]c_int{ qe, qi, grps_h }, -0.5, 0.5, s);
+    defer _ = mlx.mlx_array_free(gbi);
+    const usc = try randUniformBf16(rnd, &[_]c_int{ qe, qi, grps_h }, 0.01, 0.06, s);
+    defer _ = mlx.mlx_array_free(usc);
+    const ubi = try randUniformBf16(rnd, &[_]c_int{ qe, qi, grps_h }, -0.5, 0.5, s);
+    defer _ = mlx.mlx_array_free(ubi);
+    const dsc = try randUniformBf16(rnd, &[_]c_int{ qe, qh, grps_i }, 0.01, 0.06, s);
+    defer _ = mlx.mlx_array_free(dsc);
+    const dbi = try randUniformBf16(rnd, &[_]c_int{ qe, qh, grps_i }, -0.5, 0.5, s);
+    defer _ = mlx.mlx_array_free(dbi);
+    try evalAll(&.{ gw, gsc, gbi, uw, usc, ubi, dw, dsc, dbi });
+
+    std.debug.print("\n[grouped8-ubench] Qwen4 E={d} topk={d} H={d} I={d} 8-bit g64\n", .{ qe, qk, qh, qi });
+    for ([_]c_int{ 4, 8, 12, 16, 24 }) |b| {
+        const x = try randUniformBf16(rnd, &.{ b, qh }, -1.0, 1.0, s);
+        defer _ = mlx.mlx_array_free(x);
+        const scores = try randUniformBf16(rnd, &.{ b, qk }, 0.05, 0.3, s);
+        defer _ = mlx.mlx_array_free(scores);
+        const h_inds = try std.testing.allocator.alloc(u32, @intCast(b * qk));
+        defer std.testing.allocator.free(h_inds);
+        for (h_inds) |*v| v.* = rnd.uintLessThan(u32, qe);
+        var seen: [256]bool = @splat(false);
+        var uniq: usize = 0;
+        for (h_inds) |e_id| if (!seen[e_id]) {
+            seen[e_id] = true;
+            uniq += 1;
+        };
+        const inds = mlx.mlx_array_new_data(h_inds.ptr, &.{ b, qk }, 2, .uint32);
+        defer _ = mlx.mlx_array_free(inds);
+        try evalAll(&.{ x, scores, inds });
+
+        const expert_bytes: f64 = @as(f64, @floatFromInt(uniq)) * 3.0 * @as(f64, qi) * (@as(f64, qh) + @as(f64, grps_h) * 4.0);
+        for ([_]bool{ false, true }) |grouped| {
+            var small: [BATCHES]u64 = undefined;
+            var large: [BATCHES]u64 = undefined;
+            for ([_]usize{ CALLS_SMALL, MAX_CALLS }, [_]*[BATCHES]u64{ &small, &large }) |nc, dst| {
+                for (0..WARM + BATCHES) |it| {
+                    var sw = io_util.Stopwatch.init(io);
+                    try benchQwen4Pair(s, x, inds, scores, gw, gsc, gbi, uw, usc, ubi, dw, dsc, dbi, grouped, nc);
+                    if (it >= WARM) dst[it - WARM] = sw.read();
+                }
+                std.mem.sort(u64, dst, {}, std.sort.asc(u64));
+            }
+            const span: f64 = @floatFromInt(MAX_CALLS - CALLS_SMALL);
+            const med_us = (@as(f64, @floatFromInt(large[BATCHES / 2])) - @as(f64, @floatFromInt(small[BATCHES / 2]))) / span / 1000.0;
+            const min_us = (@as(f64, @floatFromInt(large[0])) - @as(f64, @floatFromInt(small[0]))) / span / 1000.0;
+            std.debug.print("[grouped8-ubench] B={d:2} uniq={d:3}/{d:3} {s:<12} med={d:6.1} us ({d:5.1} ms x40) min={d:6.1} us | {d:5.0} GB/s med\n", .{
+                b, uniq, b * qk, if (grouped) "grouped8" else "rows_qmv", med_us, med_us * 40.0 / 1000.0, min_us, expert_bytes / (med_us * 1e3),
+            });
+        }
+    }
 }

@@ -305,7 +305,7 @@ pub fn gatherQmvDownReduceRows(
     if (ish.len != 2) return null;
     const nrows: c_int = ish[0];
     const topk: c_int = ish[1];
-    if (nrows < 1 or nrows > 8 or topk <= 0 or topk > 32) return null;
+    if (nrows < 1 or nrows > 64 or topk <= 0 or topk > 32) return null;
     const ssh = mlx.getShape(scores);
     if (ssh.len != 2 or ssh[0] != nrows or ssh[1] != topk) return null;
     const xsh = mlx.getShape(x);
