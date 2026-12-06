@@ -4,7 +4,6 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 #define UNROLL _Pragma("clang loop unroll(full)")
-constant int GQA = 12;
 constant int TOPK = 512;
 constant int PV_TERMS = 2;
 using PT = half;

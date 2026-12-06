@@ -116,12 +116,9 @@ pub fn upVectorized(rows: c_int, hc: c_int, r: c_int, bits: u32, gs: c_int) bool
     return true;
 }
 
-/// Simdgroups per threadgroup of the vectorized up launch, two columns each. One row has the least work per column, so the
-/// widest threadgroup hides the weight loads best there; more rows already fill the time. The arithmetic order does not
-/// depend on this, so a row sums the same at every row count whichever width serves it.
-fn upvSgs(rows: c_int) c_int {
-    return if (rows == 1) 16 else 8;
-}
+/// Simdgroups per threadgroup of the vectorized up launch, two columns each, at every row count: a wider threadgroup is
+/// slower even at one row. The arithmetic order does not depend on it.
+pub const UPV_SGS: c_int = 8;
 
 /// The up launch's 16-byte weight loads need a 16-byte-aligned buffer. A lazy weight has no data pointer yet, so it is
 /// evaluated here: the launch must not depend on whether an earlier read already did, or one row would sum in
@@ -203,12 +200,17 @@ pub fn read(
         if (a != null and std.meta.eql(a.?.key, key)) break a.?;
     } else blk: {
         const groups = @divExact(R, ROWS_TG) + inj;
-        const nd = try config(&.{ .{ rows * K, dt }, .{ rows * hc * pr, .float32 }, .{ if (wr == 1) rows * K else 1, dt } }, .{ 256, groups * hc, rows }, 256, &.{ .{ "HC", hc }, .{ "H", hidden }, .{ "R", R }, .{ "GS", gs }, .{ "BITS", @intCast(bits) }, .{ "INJ", inj }, .{ "WR", wr }, .{ "RPS", RPS }, .{ "ROWS_TG", ROWS_TG } }, dt);
+        // Reuse `down_w` across rows in-threadgroup on M5+ (NAX); on M1–M4 keep `grid.z = rows`
+        // for the extra threadgroup parallelism older GPUs need to hide DRAM latency.
+        const loop_rows = @import("../../../mlx/device.zig").naxAvailable();
+        const nd_grid_z: c_int = if (loop_rows) 1 else rows;
+        const nd_rows_tmpl: c_int = if (loop_rows) rows else 1;
+        const nd = try config(&.{ .{ rows * K, dt }, .{ rows * hc * pr, .float32 }, .{ if (wr == 1) rows * K else 1, dt } }, .{ 256, groups * hc, nd_grid_z }, 256, &.{ .{ "HC", hc }, .{ "H", hidden }, .{ "R", R }, .{ "GS", gs }, .{ "BITS", @intCast(bits) }, .{ "INJ", inj }, .{ "WR", wr }, .{ "RPS", RPS }, .{ "ROWS_TG", ROWS_TG }, .{ "ROWS", nd_rows_tmpl } }, dt);
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(nd);
         const up = try config(&.{ .{ rows * hidden, dt }, .{ rows * hc, dt } }, .{ 32 * COLS_TG, @divExact(hidden, COLS_TG), rows }, 32 * COLS_TG, &.{ .{ "HC", hc }, .{ "H", hidden }, .{ "R", R }, .{ "GS", gs }, .{ "BITS", @intCast(bits) }, .{ "INJ", inj }, .{ "COLS", COLS_TG } }, dt);
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(up);
         const upv: ?mlx.mlx_fast_metal_kernel_config = if (upVectorized(rows, hc, R, bits, gs))
-            try config(&.{ .{ rows * hidden, dt }, .{ rows * hc, dt } }, .{ 32 * upvSgs(rows) * @divExact(hidden, 2 * upvSgs(rows)), 1, 1 }, 32 * upvSgs(rows), &.{ .{ "HC", hc }, .{ "H", hidden }, .{ "R", R }, .{ "GS", gs }, .{ "BITS", @intCast(bits) }, .{ "INJ", inj }, .{ "ROWS", rows }, .{ "SGS", upvSgs(rows) } }, dt)
+            try config(&.{ .{ rows * hidden, dt }, .{ rows * hc, dt } }, .{ 32 * UPV_SGS * @divExact(hidden, 2 * UPV_SGS), 1, 1 }, 32 * UPV_SGS, &.{ .{ "HC", hc }, .{ "H", hidden }, .{ "R", R }, .{ "GS", gs }, .{ "BITS", @intCast(bits) }, .{ "INJ", inj }, .{ "ROWS", rows }, .{ "SGS", UPV_SGS } }, dt)
         else
             null;
         if (armed[armed_next]) |old| {

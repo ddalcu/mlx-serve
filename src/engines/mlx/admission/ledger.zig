@@ -151,7 +151,7 @@ pub const Scope = struct {
 };
 
 /// The model account of the forward the calling thread runs (handle bits; 0 = none), for `Host.model_scope`.
-pub const model_mark = @import("../../../sdk/util/shared.zig").SharedThreadLocal(u64, "admission_model_mark", 0);
+pub const model_mark = @import("../../../sdk/util/shared.zig").SharedThreadLocal(u64, "admission_model_mark", 0, @This());
 
 const no_prev: u32 = std.math.maxInt(u32);
 
@@ -173,7 +173,7 @@ fn modelScopeC(enter: bool, prev: *u32) callconv(.c) void {
 }
 
 /// The server's ledger, over MLX's recorder.
-pub const ledger_shared = @import("../../../sdk/util/shared.zig").Shared(Ledger, "admission_ledger", .{ .rec = recorder_mlx.recorder() });
+pub const ledger_shared = @import("../../../sdk/util/shared.zig").Shared(Ledger, "admission_ledger", .{ .rec = recorder_mlx.recorder() }, @This());
 
 pub fn live() *Ledger {
     return ledger_shared.get();

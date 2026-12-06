@@ -49,27 +49,30 @@ inline void gg_scale_min_k4(uint j, const device uint8_t *q, thread float &sc, t
     }
 }
 
-// Q4_K and Q5_K share the layout, Q5_K adds a high-bit plane (qh, bit 2j+h of
-// qh[l]). Unit j: weight (h, l) = nibble h of qs[32j + l].
+// Q4_K (144 B) and Q5_K (176 B) are 16-byte aligned: d, mn, qh and qs load aligned.
+// Unit j: weight (h, l) = nibble h of qs[32j + l].
 template <typename O>
 inline void deq_q45_k(const device uint8_t *b, uint j, thread O &o, bool five) {
-    const float d = gg_half(b, 0);
-    const float mn = gg_half(b, 2);
-    const device uint8_t *qs = b + (five ? 48 : 16) + 32 * j;
+    const float d = float(*(const device half *)b);
+    const float mn = float(*(const device half *)(b + 2));
+    const device uchar4 *qs = (const device uchar4 *)(b + (five ? 48 : 16) + 32 * j);
+    const device uchar4 *qh = (const device uchar4 *)(b + 16);
     float s0, m0, s1, m1;
     gg_scale_min_k4(2 * j, b + 4, s0, m0);
     gg_scale_min_k4(2 * j + 1, b + 4, s1, m1);
+    const float ds0 = d * s0, mm0 = mn * m0;
+    const float ds1 = d * s1, mm1 = mn * m1;
     for (uint c = 0; c < 8; c++) {
-        const uint4 q = GG_U4(qs + 4 * c);
+        const uint4 q = uint4(qs[c]);
         uint4 lo = q & 0xF;
         uint4 hi = q >> 4;
         if (five) {
-            const uint4 qh = GG_U4(b + 16 + 4 * c) >> (2 * j);
-            lo += (qh & 1) * 16;
-            hi += ((qh >> 1) & 1) * 16;
+            const uint4 hb = uint4(qh[c]) >> (2 * j);
+            lo += (hb & 1) * 16;
+            hi += ((hb >> 1) & 1) * 16;
         }
-        o.emit(c, d * s0 * float4(lo) - mn * m0);
-        o.emit(8 + c, d * s1 * float4(hi) - mn * m1);
+        o.emit(c, ds0 * float4(lo) - mm0);
+        o.emit(8 + c, ds1 * float4(hi) - mm1);
     }
 }
 
@@ -160,15 +163,17 @@ inline void deq_q3_k_s(const device uint8_t *b, uint u, thread O &o) {
 template <typename O>
 inline void deq_q45_k_s(const device uint8_t *b, uint u, thread O &o, bool five) {
     const uint j = u / 2, hi = u % 2;
-    const float d = gg_half(b, 0);
-    const float mn = gg_half(b, 2);
-    const device uint8_t *qs = b + (five ? 48 : 16) + 32 * j;
+    const float d = float(*(const device half *)b);
+    const float mn = float(*(const device half *)(b + 2));
+    const device uchar4 *qs = (const device uchar4 *)(b + (five ? 48 : 16) + 32 * j);
+    const device uchar4 *qh = (const device uchar4 *)(b + 16);
     float sc, m;
     gg_scale_min_k4(u, b + 4, sc, m);
+    const float ds = d * sc, mm = mn * m;
     for (uint c = 0; c < 8; c++) {
-        uint4 v = (GG_U4(qs + 4 * c) >> (4 * hi)) & 0xF;
-        if (five) v += ((GG_U4(b + 16 + 4 * c) >> u) & 1) * 16;
-        o.emit(c, d * sc * float4(v) - mn * m);
+        uint4 v = (uint4(qs[c]) >> (4 * hi)) & 0xF;
+        if (five) v += ((uint4(qh[c]) >> u) & 1) * 16;
+        o.emit(c, ds * float4(v) - mm);
     }
 }
 

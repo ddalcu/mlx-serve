@@ -234,12 +234,12 @@ pub const Launch = struct {
     /// `--ane`: serve dense qwen3_5 and Qwen3 MLX packs on the Neural Engine.
     ane: bool = false,
 };
-pub const launch_shared = @import("../../sdk/util/shared.zig").Shared(Launch, "launch", .{});
+pub const launch_shared = @import("../../sdk/util/shared.zig").Shared(Launch, "launch", .{}, @This());
 pub inline fn launch() *Launch {
     return launch_shared.get();
 }
 
-pub const serverState_shared = @import("../../sdk/util/shared.zig").Shared(ServerState, "server_config", .{});
+pub const serverState_shared = @import("../../sdk/util/shared.zig").Shared(ServerState, "server_config", .{}, @This());
 pub inline fn serverState() *ServerState {
     return serverState_shared.get();
 }
@@ -961,6 +961,7 @@ test {
     _ = @import("../api/models.zig");
     _ = @import("../api/ollama_routes.zig");
     _ = @import("../api/props.zig");
+    _ = @import("../api/recall.zig");
     _ = @import("../api/request_model.zig");
     _ = @import("../api/request_text.zig");
     _ = @import("../api/responses/envelope.zig");

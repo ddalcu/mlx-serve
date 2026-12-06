@@ -21,6 +21,7 @@ const env = @import("../../../env.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const port = @import("../admission/port.zig");
 const ledger = @import("../admission/ledger.zig");
+const system = @import("../../../sdk/util/system.zig");
 const transformer_mod = @import("../transformer.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
 const kv_quant = @import("kv_quant.zig");
@@ -667,6 +668,8 @@ const PendingDiskFlush = struct {
     module: ?ModulePayload = null,
     /// The holder's memory account (`admission/ledger.zig`).
     account: ledger.Handle = .none,
+    /// When the commit captured it: a native record waits out `native_quiet_ms` from here.
+    captured_ms: i64 = 0,
 
     fn deinit(self: *PendingDiskFlush, allocator: std.mem.Allocator) void {
         defer ledger.closeCacheAccount(self.account);
@@ -757,6 +760,9 @@ pub const HotPrefixCache = struct {
     /// A module tip is written once it has gone this long without a turn, when it leaves RAM, or at shutdown: a
     /// conversation taking turns wrote its whole state after every one (~550 GB a day of SSD writes, #1124).
     module_quiet_ms: i64 = MODULE_QUIET_MS,
+    /// The same quiet period for a native (KV + SSM) record; the server sets it to `MODULE_QUIET_MS`, 0 writes each
+    /// turn as it finishes. A conversation taking turns wrote its checkpoints after every one (~720 GB a day, #1439).
+    native_quiet_ms: i64 = 0,
     incoming_tip: ?struct { binding: ModuleBinding, ids: []const u32, media: []const MediaSpan, has_tools: bool, quant_config: kv_quant.KVQuantConfig } = null,
     /// Wave 1.B: total KV bytes the cache is allowed to keep resident across
     /// all entries. 0 disables the byte budget (count cap still applies).
@@ -1129,6 +1135,10 @@ pub const HotPrefixCache = struct {
     /// Load-time gate after the plugin has loaded. Auxiliary-only caches use the module
     /// commit/restore functions; their disk tier, if any, is a module tier (`DiskTier.initWithModule`).
     pub fn shouldUseInstance(config: *const model_mod.ModelConfig, enable_ssm_checkpoints: bool, xfm: *const transformer_mod.Transformer) bool {
+        // Generic `ModelTable.dist` tensor workers hold only their live KV cache at the current step (not
+        // mirrored snapshots): restoring a hot prefix-cache entry on rank 0 would advance `cache.step` past
+        // the workers' offset and diverge on the next forward.
+        if (xfm.plugin) |b| if (b.dist_peer) |p| if (p.mode == .tensor) return false;
         // A module snapshot holds this rank's state only: a pipeline worker holds the rest at the live position, and a
         // tensor split's plugin says through its enabled hook whether its workers keep their halves of each snapshot.
         // Other models keep `shouldUse` exactly (a tensor-parallel rank 0 keeps its KV cache: the worker is stateless).
@@ -2911,10 +2921,26 @@ pub const HotPrefixCache = struct {
             if (!self.evictOneLruProgress("count cap", cache_key)) return false;
         }
         if (self.max_kv_bytes == 0) return true;
-        if (self.residentBytes() > self.max_kv_bytes - bytes) self.cancelPendingModules(.memory_pressure);
-        while (self.residentBytes() > self.max_kv_bytes - bytes) {
-            const idx = self.lruIndexExcluding(null, cache_key) orelse return false;
-            self.evictAtWithCancellation(idx, "byte budget", .memory_pressure);
+        return self.evictModuleBytesToFit(self.max_kv_bytes - bytes, "byte budget", cache_key);
+    }
+
+    /// Free bytes down to `limit` without losing in-flight SSD module exports when
+    /// already-persisted or non-exporting entries can cover the room. Parked holders
+    /// are cancelled one at a time only after non-exporting entries are exhausted.
+    fn evictModuleBytesToFit(self: *HotPrefixCache, limit: u64, reason: []const u8, incoming_key: ?u64) bool {
+        while (self.residentBytes() > limit) {
+            const idx = self.lruIndexWithFilter(null, incoming_key, true) orelse break;
+            self.evictAtWithCancellation(idx, reason, .memory_pressure);
+        }
+        if (self.residentBytes() > limit) {
+            self.cancelPendingModule(&self.finishing_disk, .memory_pressure);
+        }
+        if (self.residentBytes() > limit) {
+            self.cancelPendingModule(&self.pending_disk, .memory_pressure);
+        }
+        while (self.residentBytes() > limit) {
+            const idx = self.lruIndexWithFilter(null, incoming_key, false) orelse return false;
+            self.evictAtWithCancellation(idx, reason, .memory_pressure);
         }
         return true;
     }
@@ -2972,6 +2998,12 @@ pub const HotPrefixCache = struct {
         return state == .registered or state == .exporting;
     }
 
+    fn entryExportOwed(self: *const HotPrefixCache, e: *const Entry) bool {
+        if (!e.disk_dirty) return false;
+        const m = e.module orelse return false;
+        return self.moduleExportOwed(m);
+    }
+
     /// A removal moves its bill into a free holder; pressure and holder exhaustion cancel only it.
     fn releaseModuleEntry(self: *HotPrefixCache, e: *Entry, cancellation: ?kv_disk_cache.DiskTier.ModuleCancellation) void {
         defer freeEntryOwnedState(self.allocator, e);
@@ -3018,12 +3050,13 @@ pub const HotPrefixCache = struct {
         self.cancelModule(m, reason);
         p.deinit(self.allocator);
         slot.* = null;
+        // A cancelled export is no longer owed: the idle loop must not keep a write it cannot make.
+        self.disk_dirty = self.flushOwed();
     }
 
     fn cancelPendingModules(self: *HotPrefixCache, reason: kv_disk_cache.DiskTier.ModuleCancellation) void {
         self.cancelPendingModule(&self.finishing_disk, reason);
         self.cancelPendingModule(&self.pending_disk, reason);
-        self.disk_dirty = self.flushOwed();
     }
 
     fn cancelModuleExports(self: *HotPrefixCache, reason: kv_disk_cache.DiskTier.ModuleCancellation) void {
@@ -3731,6 +3764,7 @@ pub const HotPrefixCache = struct {
                 };
             } else |_| {}
         }
+        rec.captured_ms = crt.monotonicMs();
         self.pending_disk = rec;
     }
 
@@ -3998,7 +4032,7 @@ pub const HotPrefixCache = struct {
         const now = if (past_quiet) crt.monotonicMs() else 0;
         for (self.entries.items, 0..) |*e, i| {
             if (!e.disk_dirty or e.checked_out_by != null) continue;
-            if (past_quiet and e.module != null and now - e.touched_ms < self.module_quiet_ms) continue;
+            if (past_quiet and now - e.touched_ms < if (e.module != null) self.module_quiet_ms else self.native_quiet_ms) continue;
             const b = best orelse {
                 best = i;
                 continue;
@@ -4050,14 +4084,43 @@ pub const HotPrefixCache = struct {
             self.disk_dirty = self.indexRetryOwed();
             return null;
         }
+        if (self.native_quiet_ms > 0) self.dropSupersededNative();
         defer self.disk_dirty = self.flushOwed();
         if (self.sliceStagedModule(d, s)) |r| return r;
-        if (self.finishing_disk != null) return self.slicePending(d, &self.finishing_disk, s);
+        const quiet = order == .oldest_quiet;
+        if (self.finishing_disk != null and !(quiet and self.nativeFresh(self.finishing_disk.?)))
+            return self.slicePending(d, &self.finishing_disk, s);
         // The live state captured at commit, not what the RAM entry kept after its trim.
         if (order == .newest_first and self.pending_disk != null) return self.slicePending(d, &self.pending_disk, s);
         if (self.owedEntryIndex(order == .newest_first, order == .oldest_quiet)) |i| return self.sliceEntry(d, &self.entries.items[i], s);
-        if (self.slicePending(d, &self.pending_disk, s)) |r| return r;
+        if (!(quiet and self.pending_disk != null and self.nativeFresh(self.pending_disk.?)))
+            if (self.slicePending(d, &self.pending_disk, s)) |r| return r;
         return if (self.modulePublicationPending()) .busy else null;
+    }
+
+    /// Only a conversation's latest native record is owed: one a longer resident record extends is restored from that.
+    fn dropSupersededNative(self: *HotPrefixCache) void {
+        for (self.entries.items) |*e| {
+            if (e.disk_dirty and e.checked_out_by == null and self.supersededNative(e)) e.disk_dirty = false;
+        }
+    }
+
+    /// A later turn re-renders the previous answer, so its record shares all but that record's tail: superseded when
+    /// what the older one adds is under one chunk (a retry of its request prefills less than that).
+    fn supersededNative(self: *const HotPrefixCache, e: *const Entry) bool {
+        if (e.module != null or e.media.len != 0) return false;
+        const chunk: usize = if (self.disk) |d| d.chunk_tokens else return false;
+        for (self.entries.items) |*o| {
+            if (o == e or o.module != null or o.has_tools != e.has_tools or o.last_used < e.last_used) continue;
+            if (o.tokens.len < e.tokens.len) continue;
+            if ((std.mem.indexOfDiff(u32, o.tokens, e.tokens) orelse e.tokens.len) + chunk > e.tokens.len) return true;
+        }
+        return false;
+    }
+
+    /// A native record still inside its quiet period: the conversation's next turn would supersede it.
+    fn nativeFresh(self: *const HotPrefixCache, p: PendingDiskFlush) bool {
+        return p.module == null and crt.monotonicMs() - p.captured_ms < self.native_quiet_ms;
     }
 
     fn sliceStagedModule(self: *HotPrefixCache, d: *kv_disk_cache.DiskTier, s: mlx.mlx_stream) ?SliceResult {
@@ -4080,6 +4143,8 @@ pub const HotPrefixCache = struct {
     /// A new module part stages host bytes, so only the idle loop's admitted flush starts one.
     pub fn flushPendingDisk(self: *HotPrefixCache, s: mlx.mlx_stream) void {
         if (self.nextSliceStartsModulePart(.newest_first)) return;
+        // A native record waits for the idle loop's quiet period; only a staged module part continues here.
+        if (self.native_quiet_ms > 0 and (self.disk == null or self.disk.?.pending_module == null)) return;
         _ = self.flushSlice(s, .newest_first);
     }
 
@@ -4472,11 +4537,7 @@ pub const HotPrefixCache = struct {
         if (max_kv_bytes == 0 or max_kv_bytes >= self.squeezed_from / 4 * 3) self.squeezed_from = 0;
         self.max_kv_bytes = max_kv_bytes;
         if (!shrank) return;
-        if (self.residentBytes() > max_kv_bytes) self.cancelPendingModules(.memory_pressure);
-        while (self.residentBytes() > max_kv_bytes) {
-            const idx = self.lruIndexExcluding(null, null) orelse break;
-            self.evictAtWithCancellation(idx, "budget revised", .memory_pressure);
-        }
+        _ = self.evictModuleBytesToFit(max_kv_bytes, "budget revised", null);
         self.shedCheckpointsToFit();
         self.logResident();
     }
@@ -4553,6 +4614,10 @@ pub const HotPrefixCache = struct {
     }
 
     fn evictAtWithCancellation(self: *HotPrefixCache, lru_idx: usize, reason: []const u8, cancellation: ?kv_disk_cache.DiskTier.ModuleCancellation) void {
+        // A native record still waiting out its quiet period is written as it leaves RAM.
+        const e = &self.entries.items[lru_idx];
+        if (self.native_quiet_ms > 0 and e.disk_dirty and e.module == null and e.checked_out_by == null and !self.supersededNative(e))
+            self.spillDeclinedToDisk(&e.snapshot, e.tokens, e.has_tools, e.media, e.ssm_checkpoints, if (e.media.len == 0) specCommits(&e.dflash, &e.mtp) else .{});
         var evicted = self.entries.swapRemove(lru_idx);
         const tokens_len = evicted.tokens.len;
         const kv_mb = @as(f64, @floatFromInt(evicted.kv_bytes)) / (1024.0 * 1024.0);
@@ -4825,12 +4890,21 @@ pub const HotPrefixCache = struct {
         return true;
     }
 
-    /// Least-recently-used entry index, skipping the one whose `last_used` equals `protect`.
+    /// Least-recently-used entry index, preferring non-exporting entries before
+    /// falling back to entries with an active SSD module export.
+    fn lruIndexExcluding(self: *const HotPrefixCache, protect: ?u64, incoming_key: ?u64) ?usize {
+        return self.lruIndexWithFilter(protect, incoming_key, true) orelse
+            self.lruIndexWithFilter(protect, incoming_key, false);
+    }
+
+    /// Least-recently-used entry index, skipping the one whose `last_used` equals `protect`,
+    /// and (when `skip_exporting` is true) skipping entries whose SSD module export is still
+    /// `.registered` or `.exporting`.
     /// Workload-fair: only entries of the `cache_key` holding the most eligible entries
     /// (`incoming_key` counts as one more) are candidates, so a sweep evicts its own
     /// documents before another workload's conversation. One key = plain LRU. An entry idle past
     /// `stale_after_ms` goes first: a finished session's lone entry must not shield itself forever.
-    fn lruIndexExcluding(self: *const HotPrefixCache, protect: ?u64, incoming_key: ?u64) ?usize {
+    fn lruIndexWithFilter(self: *const HotPrefixCache, protect: ?u64, incoming_key: ?u64, skip_exporting: bool) ?usize {
         var best: ?usize = null;
         var best_used: u64 = std.math.maxInt(u64);
         var max_count: usize = 0;
@@ -4838,6 +4912,7 @@ pub const HotPrefixCache = struct {
             const now = crt.monotonicMs();
             for (self.entries.items, 0..) |*e, i| {
                 if (e.checked_out_by != null) continue;
+                if (skip_exporting and self.entryExportOwed(e)) continue;
                 if (protect) |p| if (e.last_used == p) continue;
                 if (now - e.touched_ms > self.stale_after_ms and e.last_used < best_used) {
                     best_used = e.last_used;
@@ -4850,6 +4925,7 @@ pub const HotPrefixCache = struct {
         // checkpoint while rungs remain.
         for (self.entries.items, 0..) |*e, i| {
             if (e.checked_out_by != null) continue;
+            if (skip_exporting and self.entryExportOwed(e)) continue;
             if (protect) |p| if (e.last_used == p) continue;
             if (e.last_used >= best_used or !self.isModuleRung(i)) continue;
             if (e.last_used < best_used) {
@@ -4861,12 +4937,14 @@ pub const HotPrefixCache = struct {
         for (self.entries.items, 0..) |*e, i| {
             // Held by a live slot that owns its buffers: evicting it frees nothing.
             if (e.checked_out_by != null) continue;
+            if (skip_exporting and self.entryExportOwed(e)) continue;
             if (protect) |p| {
                 if (e.last_used == p) continue;
             }
             var count: usize = if (incoming_key != null and incoming_key.? == e.cache_key) 1 else 0;
             for (self.entries.items) |*o| {
                 if (o.checked_out_by != null or o.cache_key != e.cache_key) continue;
+                if (skip_exporting and self.entryExportOwed(o)) continue;
                 if (protect) |p| {
                     if (o.last_used == p) continue;
                 }
@@ -5536,6 +5614,60 @@ test "HotPrefixCache: disk tier restores across a fresh cache instance (restart 
         // shared prefix makes a diverged "hit" slower than a cold prefill.
         try testing.expectEqual(@as(u32, 4), hc2.disk.?.chunks_loaded_last);
     }
+}
+
+test "HotPrefixCache: a native record is written once its conversation goes quiet or leaves RAM, not after every turn" {
+    // Bar: inside the quiet period neither the finish nor the idle flush writes; past it the idle flush lands the
+    // latest of a conversation's records only; a conversation evicted inside it is written on its way out of RAM.
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 2, 0);
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-hc", 0, 128);
+    defer hc.deinit();
+    hc.native_quiet_ms = 60_000;
+    var cache = try KVCache.init(testing.allocator, 2);
+    defer cache.deinit();
+    try testFillCache(&cache, s, 2, 600);
+    var a: [600]u32 = undefined;
+    var b: [600]u32 = undefined;
+    for (&a, &b, 0..) |*x, *y, i| {
+        x.* = @intCast(i + 7);
+        y.* = @intCast(i + 900_000);
+    }
+
+    // Two turns of one conversation: the second re-renders the first's answer (its last 10 tokens differ), so only the
+    // second is owed.
+    var a2: [600]u32 = undefined;
+    for (&a2, 0..) |*x, i| x.* = if (i < 590) a[i] else @intCast(i + 400_000);
+    _ = try hc.commit(&cache, &a, false);
+    _ = try hc.commit(&cache, &a2, false);
+    try testing.expectEqual(@as(usize, 2), hc.entries.items.len);
+    hc.flushPendingDisk(s);
+    try testing.expectEqual(FlushResult.quiet, hc.flushOwedSlice(s));
+    try testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
+
+    for (hc.entries.items) |*e| e.touched_ms -= 60_001;
+    if (hc.pending_disk) |*p| p.captured_ms -= 60_001;
+    var n: usize = 0;
+    while (hc.disk_dirty and n < 16) : (n += 1) _ = hc.flushOwedSlice(s);
+    try testing.expect(!hc.disk_dirty);
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+
+    // Two more conversations push the written one out; a third, still fresh, is written as it leaves RAM.
+    _ = try hc.commit(&cache, &b, false);
+    var c = b;
+    c[0] = 5;
+    _ = try hc.commit(&cache, &c, false);
+    try testing.expectEqual(FlushResult.quiet, hc.flushOwedSlice(s));
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+    var d = b;
+    d[0] = 6;
+    _ = try hc.commit(&cache, &d, false);
+    try testing.expectEqual(@as(usize, 2), hc.disk.?.entryCount());
 }
 
 test "HotPrefixCache: a disk restore leaves room for the token it re-forwards" {
@@ -13170,6 +13302,46 @@ test "HotPrefixCache module: loaded instance gate keeps pipeline and streamed pa
     cfg.dist_shard = null;
 }
 
+test "HotPrefixCache: shouldUseInstance disables hot cache for tensor-parallel plugins with dist_peer" {
+    const distributed = @import("../cluster/distributed.zig");
+    var cfg = model_mod.ModelConfig{};
+    cfg.legacy.caps.prefix_cache = true;
+    cfg.dist_shard = .{ .rank = 0, .size = 4 };
+    var fake_peer: distributed.Peer = undefined;
+    fake_peer.mode = .tensor;
+    const cache_hooks: plugin_abi.CacheHooks = .{};
+    const weights: plugin_abi.WeightHooks = .{};
+    const table: plugin_abi.ModelTable = .{
+        .name = .of("tp_plugin_fixture"),
+        .claims = undefined,
+        .parse = undefined,
+        .free_parsed = undefined,
+        .bill = undefined,
+        .load = undefined,
+        .unload = undefined,
+        .forward = undefined,
+        .cache = &cache_hooks,
+        .weights = &weights,
+    };
+    var bound: plugin_driver.Bound = .{
+        .table = &table,
+        .model = @ptrFromInt(0x1000),
+        .dist_peer = &fake_peer,
+    };
+    var xfm: transformer_mod.Transformer = undefined;
+    xfm.plugin = &bound;
+    // Tensor-parallel plugin with `dist_peer.mode == .tensor`: workers hold live KV only, no snapshots.
+    try testing.expect(!HotPrefixCache.shouldUseInstance(&cfg, false, &xfm));
+    // Single-node plugin (`dist_peer == null`) keeps hot prefix cache enabled.
+    bound.dist_peer = null;
+    try testing.expect(HotPrefixCache.shouldUseInstance(&cfg, false, &xfm));
+    // Aux-cache plugin bound to a generic tensor peer is also disabled.
+    var fake: ModuleFake = .{};
+    _ = fake.bind(&bound, &xfm);
+    bound.dist_peer = &fake_peer;
+    try testing.expect(!HotPrefixCache.shouldUseInstance(&cfg, true, &xfm));
+}
+
 test "HotPrefixCache module: incoming workload pays for eviction before an older conversation" {
     var fake: ModuleFake = .{};
     var bound: plugin_driver.Bound = undefined;
@@ -13966,6 +14138,163 @@ test "shutdown counts published module records" {
     try testing.expectEqual(@as(u64, 0), t.failures);
     try testing.expectEqual(@as(u64, 0), hc.module_export_losses_total);
     try testing.expect(hc.disk.?.entryWholeOnDisk(id));
+}
+
+test "module eviction under byte budget and count cap prefers non-exporting entries over in-flight exports" {
+    // Bar: a non-exporting entry (e.g. already committed on SSD) is evicted before an older entry whose module export is still in progress.
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var hc = try ModuleDiskTest.init(&tmp, 2);
+    defer hc.deinit();
+    hc.max_kv_bytes = 80;
+
+    const ids_a = ModuleDiskTest.ids(100);
+    const ids_b = ModuleDiskTest.ids(200);
+    const ids_c = ModuleDiskTest.ids(300);
+    var snap_a = ModuleDiskTest.snap(&fake, ids_a[0..512]);
+    var snap_b = ModuleDiskTest.snap(&fake, ids_b[0..512]);
+    var snap_c = ModuleDiskTest.snap(&fake, ids_c[0..512]);
+
+    const cpu = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(cpu);
+
+    // Commit A and finish persisting it to SSD, then commit B (export stays in progress).
+    _ = try snap_a.put(&hc, binding, &.{});
+    const id_a = hc.entries.items[0].module.?.disk_id.?;
+    try ModuleDiskTest.finish(&hc, cpu);
+    try testing.expect(hc.disk.?.entryWholeOnDisk(id_a));
+
+    _ = try snap_b.put(&hc, binding, &.{});
+    const id_b = hc.entries.items[1].module.?.disk_id.?;
+    // Touch A so A has a newer last_used than B; plain LRU would pick exporting B.
+    hc.entries.items[0].last_used = hc.bumpCounter();
+    try testing.expect(hc.entries.items[0].last_used > hc.entries.items[1].last_used);
+
+    // Commit C (40 B) at capacity 2 / 80 B: must evict persisted A, never cancelling B's export.
+    _ = try snap_c.put(&hc, binding, &.{});
+    const id_c = hc.entries.items[hc.entries.items.len - 1].module.?.disk_id.?;
+    try testing.expectEqual(@as(u64, 0), hc.module_export_losses_total);
+    try testing.expectEqual(@as(usize, 1), snap_a.frees);
+    try testing.expectEqual(@as(usize, 0), snap_b.frees);
+    try ModuleDiskTest.finish(&hc, cpu);
+    try testing.expect(hc.disk.?.entryWholeOnDisk(id_b));
+    try testing.expect(hc.disk.?.entryWholeOnDisk(id_c));
+}
+
+test "budget shrink and byte-budget commit keep parked exports when persisted entries cover the room" {
+    // Bar: parked exports in finishing_disk/pending_disk are cancelled only after non-exporting entries are exhausted.
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var hc = try ModuleDiskTest.init(&tmp, 2);
+    defer hc.deinit();
+    hc.max_kv_bytes = 120;
+
+    const ids_p = ModuleDiskTest.ids(400);
+    const ids_a = ModuleDiskTest.ids(500);
+    const ids_b = ModuleDiskTest.ids(600);
+    var snap_p = ModuleDiskTest.snap(&fake, ids_p[0..512]);
+    var snap_a = ModuleDiskTest.snap(&fake, ids_a[0..512]);
+    var snap_b = ModuleDiskTest.snap(&fake, ids_b[0..512]);
+
+    const cpu = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(cpu);
+
+    // Commit A and B and persist both on SSD.
+    _ = try snap_a.put(&hc, binding, &.{});
+    _ = try snap_b.put(&hc, binding, &.{});
+    try ModuleDiskTest.finish(&hc, cpu);
+
+    // Park P into finishing_disk while one committed entry stays in RAM.
+    _ = try snap_p.put(&hc, binding, &.{});
+    const p_idx = hc.entries.items.len - 1;
+    const id_p = hc.entries.items[p_idx].module.?.disk_id.?;
+    hc.evictAt(p_idx, "test: park exporting entry");
+    try testing.expect(hc.finishing_disk != null);
+    try testing.expectEqual(@as(u64, 80), hc.residentBytes());
+
+    // Budget shrink to 40 B must evict the committed entry in RAM and keep P parked.
+    hc.setBudget(port.test_grant, 40);
+    try testing.expectEqual(@as(u64, 40), hc.residentBytes());
+    try testing.expect(hc.finishing_disk != null);
+    try testing.expectEqual(@as(u64, 0), hc.module_export_losses_total);
+    try ModuleDiskTest.finish(&hc, cpu);
+    try testing.expect(hc.disk.?.entryWholeOnDisk(id_p));
+
+    // Byte-budget commit (makeModuleRoom): parked export survives when a persisted entry covers the room.
+    hc.max_kv_bytes = 80;
+    const ids_c = ModuleDiskTest.ids(650);
+    const ids_d = ModuleDiskTest.ids(660);
+    var snap_c = ModuleDiskTest.snap(&fake, ids_c[0..512]);
+    var snap_d = ModuleDiskTest.snap(&fake, ids_d[0..512]);
+    var snap_p2 = ModuleDiskTest.snap(&fake, ids_p[0..512]);
+    _ = try snap_c.put(&hc, binding, &.{});
+    try ModuleDiskTest.finish(&hc, cpu);
+    _ = try snap_p2.put(&hc, binding, &.{});
+    const id_p2 = hc.entries.items[hc.entries.items.len - 1].module.?.disk_id.?;
+    hc.evictAt(hc.entries.items.len - 1, "test: park second exporting entry");
+    try testing.expect(hc.finishing_disk != null);
+    try testing.expectEqual(@as(u64, 80), hc.residentBytes());
+    _ = try snap_d.put(&hc, binding, &.{});
+    try testing.expect(hc.finishing_disk != null);
+    try testing.expectEqual(@as(u64, 0), hc.module_export_losses_total);
+    try ModuleDiskTest.finish(&hc, cpu);
+    try testing.expect(hc.disk.?.entryWholeOnDisk(id_p2));
+}
+
+test "evictForAdmission cancels parked holders first, then prefers non-exporting live entries" {
+    // Bar: admission drops already-evicted parked holders before reusable RAM entries,
+    // and among live entries evicts non-exporting ones before in-flight exports.
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var hc = try ModuleDiskTest.init(&tmp, 3);
+    defer hc.deinit();
+
+    const ids_a = ModuleDiskTest.ids(700);
+    const ids_b = ModuleDiskTest.ids(750);
+    const ids_p = ModuleDiskTest.ids(800);
+    var snap_a = ModuleDiskTest.snap(&fake, ids_a[0..512]);
+    var snap_b = ModuleDiskTest.snap(&fake, ids_b[0..512]);
+    var snap_p = ModuleDiskTest.snap(&fake, ids_p[0..512]);
+
+    const cpu = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(cpu);
+
+    // Persist A on SSD, leave B exporting in RAM, and park P in finishing_disk.
+    _ = try snap_a.put(&hc, binding, &.{});
+    try ModuleDiskTest.finish(&hc, cpu);
+    _ = try snap_b.put(&hc, binding, &.{});
+    const id_b = hc.entries.items[1].module.?.disk_id.?;
+    hc.entries.items[0].last_used = hc.bumpCounter();
+    _ = try snap_p.put(&hc, binding, &.{});
+    const id_p = hc.entries.items[2].module.?.disk_id.?;
+    hc.evictAt(2, "test: park exporting entry");
+    try testing.expect(hc.finishing_disk != null);
+
+    // First admission eviction frees parked P before touching reusable RAM entries.
+    try testing.expect(hc.evictForAdmission(null));
+    try testing.expect(hc.finishing_disk == null);
+    try testing.expectEqual(@as(usize, 2), hc.entries.items.len);
+    try testing.expect(!hc.disk.?.entryWholeOnDisk(id_p));
+
+    // Second admission eviction takes non-exporting A even though B has an older last_used.
+    try testing.expect(hc.evictForAdmission(null));
+    try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
+    try testing.expectEqual(@as(usize, 1), snap_a.frees);
+    try testing.expectEqual(@as(usize, 0), snap_b.frees);
+    try ModuleDiskTest.finish(&hc, cpu);
+    try testing.expect(hc.disk.?.entryWholeOnDisk(id_b));
 }
 
 const PromptCheckpoints = @import("../ssm/checkpoint.zig").PromptCheckpoints;

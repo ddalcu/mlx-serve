@@ -13,18 +13,16 @@ comptime {
     @import("plugin_host_check.zig").reexports(@This());
 }
 
-/// The test process caps MLX's buffer pool as the server's `main` does; `build/test_runner.zig` calls it first.
+/// The test process's setup (`test_process.zig`); `build/test_runner.zig` calls it first.
 export fn msv_test_process_init() void {
-    // MLX v0.33 routes a large affine qmm to an int8 MMA path; the kernel contract's `replaced` baselines
-    // are byte-equal to the fp NAX qmm, so pin MLX to the fp path for the whole test process.
-    env.set(.MLX_ENABLE_INT8_QMM, "0");
+    @import("test_process.zig").init();
     // Every `Shared` cell, which the kit-built dylibs the tests load bind to.
     @import("shared_all.zig").keep();
-    @import("mlx/accounts.zig").applyLever();
-    @import("mlx/state.zig").applyMlxCacheLimit();
 }
 
 test {
+    _ = @import("engines/mlx/spec/recall.zig");
+    _ = @import("test_process.zig");
     _ = @import("sdk/blocks/hc/hc_cuda_test.zig");
     _ = @import("plugins/stable_audio3/plugin.zig");
     _ = @import("host/media_jobs/plugin/served.zig");
@@ -38,6 +36,7 @@ test {
     _ = @import("sdk/blocks/attention/kv_quant_attn_test.zig");
     _ = @import("sdk/blocks/attention/sdpa_test.zig");
     _ = @import("sdk/blocks/gdn/decode_fused_test.zig");
+    _ = @import("sdk/blocks/ssm/mamba2_decode.zig");
     _ = @import("sdk/blocks/hc/hc_decode2_test.zig");
     _ = @import("sdk/blocks/linear/qmatmul_test.zig");
     _ = @import("sdk/blocks/linear/qmv_rows_test.zig");
@@ -56,13 +55,9 @@ test {
     _ = @import("plugins/spark2_5/bases_test.zig");
     _ = @import("plugins/laguna/proof_test.zig");
     _ = @import("plugins/embedding_gemma/proof_test.zig");
-    _ = @import("plugins/kolibri1/proof_test.zig");
     _ = @import("plugins/gpt_oss/proof_test.zig");
     _ = @import("plugins/qwen3_next/proof_test.zig");
-    _ = @import("plugins/hy_v3/proof_test.zig");
-    _ = @import("plugins/hy_v3/mtp_head_test.zig");
     _ = @import("plugins/gemma3/proof_test.zig");
-    _ = @import("plugins/inkling/proof_test.zig");
     _ = @import("plugins/inkling2/proof_test.zig");
     _ = @import("plugins/inkling2/bill_test.zig");
     _ = @import("plugins/inkling2/served_test.zig");
@@ -77,9 +72,6 @@ test {
     _ = @import("plugins/nemotron_transcribe/proof_test.zig");
     _ = @import("plugins/qwen3/proof_test.zig");
     _ = @import("plugins/prism_hadamard_qwen35/proof_test.zig");
-    _ = @import("plugins/mimo_v2/proof_test.zig");
-    _ = @import("plugins/mimo_v2/mtp_head_test.zig");
-    _ = @import("plugins/mimo_v2/sushi_test.zig");
     _ = @import("plugins/bert/proof_test.zig");
     _ = @import("plugins/deepseek_v4/proof_test.zig");
     _ = @import("plugins/deepseek_v4/served_test.zig");
@@ -104,30 +96,31 @@ test {
     _ = @import("host/plugin_ane.zig");
     _ = @import("sdk/util/os_mutex.zig");
     _ = @import("sdk/util/crt.zig");
+    _ = @import("sdk/util/large_page_allocator.zig");
     _ = @import("sdk/util/rtfmt.zig");
     _ = @import("env.zig");
     _ = @import("sdk/util/win_io.zig");
     _ = @import("sdk/quant/gguf/claim.zig");
-    _ = @import("sdk/weights/streamed/expert.zig");
-    _ = @import("sdk/weights/streamed/expert/io.zig");
-    _ = @import("sdk/weights/streamed/expert/policy.zig");
-    _ = @import("sdk/weights/streamed/expert/routes.zig");
-    _ = @import("sdk/weights/streamed/expert/usage.zig");
-    _ = @import("sdk/weights/streamed/expert/tally.zig");
-    _ = @import("sdk/weights/streamed/expert/stream.zig");
-    _ = @import("sdk/weights/streamed/expert/bank_pool.zig");
-    _ = @import("sdk/weights/streamed/expert/stage.zig");
-    _ = @import("sdk/weights/streamed/expert/stage_votes.zig");
-    _ = @import("sdk/weights/streamed/expert/stage_trim.zig");
-    _ = @import("sdk/weights/streamed/expert/la_wide.zig");
-    _ = @import("sdk/weights/streamed/expert/io_test.zig");
-    _ = @import("sdk/weights/streamed/expert/event_test.zig");
-    _ = @import("sdk/weights/streamed/expert/policy_test.zig");
-    _ = @import("sdk/weights/streamed/expert/stream_of_test.zig");
-    _ = @import("sdk/weights/streamed/expert/seed_free_test.zig");
-    _ = @import("sdk/weights/streamed/expert/stage_test.zig");
-    _ = @import("sdk/weights/streamed/expert/direct_parts_test.zig");
-    _ = @import("sdk/weights/streamed/expert/demand_first_test.zig");
+    if (comptime @import("builtin").os.tag == .macos) _ = @import("sdk/weights/streamed/expert.zig"); // its C side is built on macOS only
+    if (comptime @import("builtin").os.tag == .macos) _ = @import("sdk/weights/streamed/expert/io.zig"); // its C side is built on macOS only
+    if (comptime @import("builtin").os.tag == .macos) _ = @import("sdk/weights/streamed/expert/policy.zig"); // its C side is built on macOS only
+    if (comptime @import("builtin").os.tag == .macos) _ = @import("sdk/weights/streamed/expert/routes.zig"); // its C side is built on macOS only
+    if (comptime @import("builtin").os.tag == .macos) _ = @import("sdk/weights/streamed/expert/usage.zig"); // its C side is built on macOS only
+    if (comptime @import("builtin").os.tag == .macos) _ = @import("sdk/weights/streamed/expert/tally.zig"); // its C side is built on macOS only
+    if (comptime @import("builtin").os.tag == .macos) _ = @import("sdk/weights/streamed/expert/stream.zig"); // its C side is built on macOS only
+    if (comptime @import("builtin").os.tag == .macos) _ = @import("sdk/weights/streamed/expert/bank_pool.zig"); // its C side is built on macOS only
+    if (comptime @import("builtin").os.tag == .macos) _ = @import("sdk/weights/streamed/expert/stage.zig"); // its C side is built on macOS only
+    if (comptime @import("builtin").os.tag == .macos) _ = @import("sdk/weights/streamed/expert/stage_votes.zig"); // its C side is built on macOS only
+    if (comptime @import("builtin").os.tag == .macos) _ = @import("sdk/weights/streamed/expert/stage_trim.zig"); // its C side is built on macOS only
+    if (comptime @import("builtin").os.tag == .macos) _ = @import("sdk/weights/streamed/expert/la_wide.zig"); // its C side is built on macOS only
+    if (comptime @import("builtin").os.tag == .macos) _ = @import("sdk/weights/streamed/expert/io_test.zig"); // its C side is built on macOS only
+    if (comptime @import("builtin").os.tag == .macos) _ = @import("sdk/weights/streamed/expert/event_test.zig"); // its C side is built on macOS only
+    if (comptime @import("builtin").os.tag == .macos) _ = @import("sdk/weights/streamed/expert/policy_test.zig"); // its C side is built on macOS only
+    if (comptime @import("builtin").os.tag == .macos) _ = @import("sdk/weights/streamed/expert/stream_of_test.zig"); // its C side is built on macOS only
+    if (comptime @import("builtin").os.tag == .macos) _ = @import("sdk/weights/streamed/expert/seed_free_test.zig"); // its C side is built on macOS only
+    if (comptime @import("builtin").os.tag == .macos) _ = @import("sdk/weights/streamed/expert/stage_test.zig"); // its C side is built on macOS only
+    if (comptime @import("builtin").os.tag == .macos) _ = @import("sdk/weights/streamed/expert/direct_parts_test.zig"); // its C side is built on macOS only
+    if (comptime @import("builtin").os.tag == .macos) _ = @import("sdk/weights/streamed/expert/demand_first_test.zig"); // its C side is built on macOS only
     _ = @import("sdk/weights/streamed/mlx_pack_test.zig");
     _ = @import("plugins/deepseek_v41/streamed_test.zig");
     _ = @import("version.zig");
@@ -136,6 +129,8 @@ test {
     _ = @import("mlx/pool.zig");
     _ = @import("sdk/bases/bases.zig");
     _ = @import("engines/mlx/plugin/proof.zig");
+    _ = @import("plugins/qwen3_5/load_join_test.zig");
+    _ = @import("plugins/glm5_next/load_join_test.zig");
     _ = @import("engines/mlx/plugin/audit.zig");
     _ = @import("plugins/qwen3/plugin.zig");
     _ = @import("plugins/qwen3_5/plugin.zig");
@@ -215,6 +210,7 @@ test {
     _ = @import("sdk/blocks/moe/moe_affine4.zig");
     _ = @import("sdk/blocks/hc/hc_decode2.zig");
     _ = @import("sdk/blocks/hc/hc_cuda.zig");
+    _ = @import("sdk/blocks/hc/hc_prefill.zig");
     _ = @import("sdk/blocks/moe/moe_cuda.zig");
     _ = @import("sdk/blocks/moe/moe_prefill_cuda.zig");
     _ = @import("sdk/blocks/attention/sparse_block/block_test.zig");
@@ -290,9 +286,10 @@ test {
     _ = @import("plugins/qwen4_exp/qwen4_exp.zig");
     _ = @import("plugins/qwen4_exp/ple_gpu.zig");
     _ = @import("plugins/kokoro/kokoro.zig");
-    _ = @import("plugins/laya/laya.zig");
-    _ = @import("plugins/kev/kev.zig");
     _ = @import("plugins/d1/d1.zig");
+    _ = @import("sdk/decision/json.zig");
+    _ = @import("sdk/decision/job.zig");
+    _ = @import("sdk/decision/trunk.zig");
     _ = @import("plugins/clef/clef.zig");
     _ = @import("plugins/clef/http_test.zig");
     _ = @import("plugins/kokoro/g2p.zig");

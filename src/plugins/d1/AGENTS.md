@@ -1,32 +1,39 @@
 # d1
 
-LiquidAI D1-3B typed decisions on `POST /v1/decisions` (bf16, the card's own layout): an LFM2-VL trunk whose answer
-is a softmax over each option's token group at the LM head; no new weights. Oracle: `tests/dump_d1_fixtures.py`.
+LiquidAI d1 typed decisions on `POST /v1/decisions`: the answer is a softmax over each option's token group at its
+answer slot; no new weights. D1-3B (bf16, the card's own layout, an LFM2-VL trunk) and d1-2B / d1-Omni-2B (MLX packs
+in mlx-vlm's layout, an LFM3 trunk, `d1_attention: set`). Oracles: `tests/dump_d1_fixtures.py` (D1-3B),
+`tests/dump_d1_set_fixtures.py` (set attention on lfm3's tiny pack), mlx-vlm's `d1_lfm3_vl` (d1-2B's prompt).
 
 ## Files
-- `plugin.zig`: the media table (through `laya/decision_job.Single`, one request at a time) and the tiny pack.
-- `config.zig`: claims by marker (root `config.json` `auto_map` names `modeling_d1.D1Model`; app twin
+- `plugin.zig`: the media table (through `sdk/decision/job.Single`, one request at a time) and the tiny pack.
+- `config.zig`: claims by marker (root `config.json` `auto_map` names one of the cards' `D1Model`s; app twin
   `DownloadManager.markerModelType`), bills.
-- `d1.zig`: the prompt (state block, question text, option codes), the readout groups, the answers.
+- `d1.zig`: the questions, the prompt (state block, question text, option codes), the readout groups, the answers,
+  the engine (both variants).
+- `set.zig`: d1-2B's set mask and row forward, calibration, number grids, `plain` escaping, slot markers.
 
 ## Request contract
-As Laya's (`laya/AGENTS.md`); `images` is refused by name (text only in this build).
+`{"state", "questions": {id: {"type", "instructions", "criteria"}}}` (`sdk/decision/job.zig`); noul, choice, score on
+both; d1-2B adds `"multiple": true` on a choice and `number` with a `range` (estimate). `text`, `date`, `box(es)`, a
+number read without a range, `audio`/`video(s)`, and `images` on D1-3B are refused by name. d1-2B takes up to 16
+`images` (base64 or data URIs).
 
 ## Rules
-- The state runs once (via `kev.scoreBranches`); each question from its snapshot. The trunk is the lfm2 plugin's,
-  bound here (`bindTrunk`: the D1 marker keeps the registry's claim off the pack) and loaded by the served driver;
-  `plugin.zig` proves its branch logits bit-equal to the engine's own trunk (`fixtures/trunk.tape` once it is gone).
+- D1-3B: the state runs once (`dtrunk.scoreBranches`); each question from its snapshot, read at the LM head.
+- d1-2B: the state and up to `d1_set_size` questions share ONE row. `mask_add` reaches the full layers only
+  (`Forward.mask_add_global_only`): sliding layers keep their causal band, conv layers stay causal. A lone question
+  gets no mask (bidirectional), as the reference does. The state reads the questions, so nothing is cached across rows.
+- d1-2B reads through `calibration.json`: a temperature per bucket on noul/choice/score, tables on typed answers.
+- A caller's special-token text is broken with U+200B (`plain`), as the reference does; never tokenized as a special.
 - Option codes need single tokens (a letter and its spaced form, digits, yes/no): a tokenizer without them is refused
   by name (`D1NoSingleToken`), never answered from a multi-token readout.
-- A torchao int8 pack (`quantization_config`) is refused by name: only the bf16 pack is served.
+- A torchao int8 pack (`quantization_config` without MLX's `quantization`) is refused by name.
+- d1-2B's pictures run through lfm3's own `MediaHooks` (prepare at `d1_vision_max_pixels`, tower) once per request;
+  their `<|vision_start|>` + rows + `<|vision_end|>` head the user turn, before the state (`media.Reader`). The trunk
+  parses as `lfm3_vl` (tower, never Omni's speech stack) and loads the tower's weights, which the trunk's load skips.
 
 ## Fixtures
-- `conformanceFixture`: two LFM2 layers (gated conv, attention) at 128 under an LFM2-VL config with the card's
+- `conformanceFixture`: two LFM2 layers (gated conv, attention) at 128 under an LFM2-VL config with D1-3B's
   `auto_map`, byte tokenizer; choice and score questions (bytes hold no single-token "yes").
-
-## The row from the root architecture table
-
-LiquidAI D1-3B decision packs (bf16, the card's own layout): LFM2-VL trunk whose root config.json `auto_map` names
-`modeling_d1.D1Model` (this plugin's `claims`, app twin `DownloadManager.markerModelType`); the answer is a softmax over
-each option's token group at the LM head, no new weights (`d1.zig`, state runs once via `kev.scoreBranches`); text
-only, torchao int8 refused by name. Oracle: `tests/dump_d1_fixtures.py`
+- `fixtures/set/`: a packed and a lone row's hidden states from mlx-vlm's set masks over lfm3's tiny pack.

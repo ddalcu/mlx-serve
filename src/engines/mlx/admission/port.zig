@@ -309,9 +309,7 @@ pub const Reader = struct {
 };
 
 fn machineActive() u64 {
-    var n: usize = 0;
-    _ = mlx.mlx_get_active_memory(&n);
-    return n;
+    return system.memoryNow().active;
 }
 
 /// The machine's own readings.
@@ -359,7 +357,7 @@ const State = struct {
 pub const state_shared = @import("../../../sdk/util/shared.zig").Shared(State, "admission_port", .{
     .policy = &@import("policy_main.zig").policy,
     .reader = &machine,
-});
+}, @This());
 
 fn st() *State {
     return state_shared.get();

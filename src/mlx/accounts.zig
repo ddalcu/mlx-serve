@@ -25,7 +25,7 @@ pub const process: u32 = 1;
 pub const available = builtin.os.tag == .macos;
 
 /// Whether the recorder is on: set once by `applyLever`, before any thread allocates.
-pub const on_shared = @import("../sdk/util/shared.zig").Shared(bool, "mlx_accounts", false);
+pub const on_shared = @import("../sdk/util/shared.zig").Shared(bool, "mlx_accounts", false, @This());
 
 pub fn on() bool {
     return on_shared.get().*;

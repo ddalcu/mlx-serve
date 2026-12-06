@@ -618,7 +618,7 @@ pub fn buildStubCpuState(allocator: std.mem.Allocator, modality: Modality) !Stub
         .unicode_to_byte = std.AutoHashMap(u21, u8).init(allocator),
         .bos_id = null,
         .eos_id = null,
-        .parsed_json = null,
+        .string_slab = null,
     };
     errdefer tok.deinit();
 

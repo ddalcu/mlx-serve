@@ -4,6 +4,7 @@
 const std = @import("std");
 const abi = @import("../../abi/media.zig");
 const mlx = @import("../../mlx/ffi.zig");
+const system = @import("../util/system.zig");
 const progress = @import("progress.zig");
 const webp = @import("webp");
 const png = @import("png.zig");
@@ -100,9 +101,7 @@ pub const Body = struct {
 /// host did.
 pub fn gpuHeadroom(req: *const abi.Request) u64 {
     if (req.roomOf()) |room| return room();
-    var active: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active);
-    return mlx.maxRecommendedWorkingSet() -| @as(u64, active);
+    return mlx.maxRecommendedWorkingSet() -| system.memoryNow().active;
 }
 
 /// Metal's working set as the host read it for this job (`Machine.gpu_working_set`); a request from no host reads it.

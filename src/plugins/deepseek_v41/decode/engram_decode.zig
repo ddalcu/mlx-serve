@@ -27,7 +27,7 @@ const State = struct {
     pool: Pool = .{},
     early_jobs: [max_tables]Early = @splat(.{}),
 };
-pub const shared_state = @import("../../../sdk/util/shared.zig").Shared(State, "dsv41_engram_decode", .{});
+pub const shared_state = @import("../../../sdk/util/shared.zig").Shared(State, "dsv41_engram_decode", .{}, @This());
 pub inline fn ps() *State {
     return shared_state.get();
 }
@@ -336,7 +336,7 @@ pub fn parallel(ctx: *const anyopaque, n: usize, f: *const fn (ctx: *const anyop
     defer ps().pool.gate.unlock();
     if (!ps().pool.started) startPool();
     var job: Job = .{ .ctx = ctx, .f = f, .n = n };
-    const k = @min(n - 1, ps().pool.width);
+    const k = if (comptime builtin.os.tag.isDarwin()) @min(n - 1, ps().pool.width) else 0;
     if (k > 0) {
         ps().pool.current.store(&job, .seq_cst);
         for (0..k) |_| _ = dispatch_semaphore_signal(ps().pool.wake);

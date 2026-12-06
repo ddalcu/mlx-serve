@@ -61,7 +61,7 @@ var int8_header: ?[:0]const u8 = null;
 
 /// Owners whose tiled weights take the int8 prefill. Shared: the engine keys the SSD cache root on it
 /// (`int8Armed`), and under `-Dunits` the plugin that arms it is another unit.
-pub const int8_owners_shared = @import("../../util/shared.zig").Shared(std.AutoHashMapUnmanaged(usize, void), "lane_qmm_int8_owners", .{});
+pub const int8_owners_shared = @import("../../util/shared.zig").Shared(std.AutoHashMapUnmanaged(usize, void), "lane_qmm_int8_owners", .{}, @This());
 
 /// Test seam: prompt-width calls the int8 prefill served.
 pub var int8_prefill_engaged: u64 = 0;

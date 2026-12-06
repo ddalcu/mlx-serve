@@ -3,4 +3,6 @@
 # A patch only macOS builds goes under patches/macos/: the Linux and Windows MLX builds and their CI cache keys take
 # every patches/mlx*.patch at the top level.
 lib/mlxc-src patches/mlxc-sdpa-window-size.patch
+lib/mlx-src patches/mlx-cpu-bnns-accumulate-copy.patch
+lib/mlx-src patches/mlx-gpu-waits-for-reads.patch
 lib/mlx-src patches/macos/mlx-allocator-accounts.patch

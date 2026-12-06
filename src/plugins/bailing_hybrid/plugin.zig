@@ -17,6 +17,7 @@ const run = @import("../../sdk/bases/run.zig");
 const fwd = @import("table_forward.zig");
 const head = @import("head.zig");
 const fixture = @import("../../sdk/bases/kda_hybrid/fixture.zig");
+const ling_lora = @import("lora.zig");
 pub const config = @import("config.zig");
 
 pub const plugin = config.plugin;
@@ -99,8 +100,15 @@ pub fn prefillBytes(p: *const abi.Parsed, seq: u64, chunk: u32, kv_bits: u8, _: 
     return sdk_bill.prefillMemoryNeeded(seq, c.num_attention_heads, c.num_key_value_heads, kv_per_tok, c.head_dim, if (mla) qk else c.head_dim, c.hidden_size, ffn, kv_bits, chunk, seq, stream, dq, .{ .dq_min_rows = dq_gemm.prefillDqGemmMinRows(c.quant_bits) });
 }
 
+/// The trunk, then the launch's `--lora` adapter on it (`lora.zig`); an adapter that does not fit fails the load.
 fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque {
-    return host.load(plugin.name, ctx, .{ .exl3 = &builtin_formats.exl3 }, out);
+    const mp = host.load(plugin.name, ctx, .{ .exl3 = &builtin_formats.exl3 }, out) orelse return null;
+    ling_lora.attach(host.of(mp), ctx.model_dir.slice()) catch |e| {
+        out.* = abi.Verdict.named(.failed, @errorName(e));
+        host.unload(mp);
+        return null;
+    };
+    return mp;
 }
 
 pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
@@ -132,6 +140,7 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
 
 test {
     _ = config;
+    _ = ling_lora;
 }
 
 test "bailing_hybrid serial verify: a streaming pack's verify of up to 16 rows; never a prompt, a decode or an MLX pack" {

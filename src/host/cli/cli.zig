@@ -100,10 +100,6 @@ pub const aliases = [_]Alias{
     .{ .name = "qwen3.6", .tag = "27b", .repo = "ddalcu/Qwen3.6-27B-4bit-MTP-MLX-Serve", .is_default = true },
     .{ .name = "qwen3.5", .tag = "0.8b", .repo = "mlx-community/Qwen3.5-0.8B-MLX-4bit", .is_default = true },
     .{ .name = "deepseek-v4", .tag = "flash", .repo = "antirez/deepseek-v4-gguf", .is_default = true, .gguf_file = "DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2.gguf" },
-    // Tencent Hunyuan 3 (hy_v3, 295B-A21B MoE) — mixed 2/3-bit experts +
-    // 8-bit attention/router/shared, MTP layer included. ~110 GB on disk;
-    // needs a 128 GB Mac.
-    .{ .name = "hy3", .tag = "295b", .repo = "mlx-community/Hy3-oQ2e", .is_default = true },
     // OpenAI gpt-oss. The MXFP4-Q8 conversions keep the native mxfp4 expert
     // banks (what the model was released in) and put attention/embeddings at
     // affine 8-bit: ~12 GB for the 20B, ~63 GB for the 120B.
@@ -702,7 +698,7 @@ pub fn cmdList(allocator: std.mem.Allocator, io: std.Io) !void {
     defer allocator.free(root);
 
     var out_buf: [4096]u8 = undefined;
-    var stdout_w = std.Io.File.stdout().writer(io, &out_buf);
+    var stdout_w = std.Io.File.stdout().writerStreaming(io, &out_buf);
     const w = &stdout_w.interface;
     defer w.flush() catch {};
 
@@ -931,7 +927,7 @@ pub fn runRepl(allocator: std.mem.Allocator, io: std.Io, port: u16) !void {
     defer allocator.free(chat_url);
 
     var out_buf: [4096]u8 = undefined;
-    var stdout_w = std.Io.File.stdout().writer(io, &out_buf);
+    var stdout_w = std.Io.File.stdout().writerStreaming(io, &out_buf);
     const w = &stdout_w.interface;
     try w.writeAll("\n>>> chat is live — /bye to exit\n");
     try w.flush();
@@ -1345,14 +1341,6 @@ test "cli: isModelDir accepts a configless media pack (MageFlow, Laya), not a st
     var other = try tmp.dir.openDir(io, "other", .{ .iterate = true });
     defer other.close(io);
     try testing.expect(!isModelDir(io, &other));
-
-    // Every configless pack a media plugin claims counts, a Laya checkpoint too.
-    try tmp.dir.createDirPath(io, "laya/encoder");
-    try tmp.dir.writeFile(io, .{ .sub_path = "laya/rl_agent_config.json", .data = "{}" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "laya/encoder/config.json", .data = "{}" });
-    var laya = try tmp.dir.openDir(io, "laya", .{ .iterate = true });
-    defer laya.close(io);
-    try testing.expect(isModelDir(io, &laya));
 
     // An org dir (no config, no index, no gguf) stays a directory to descend.
     try tmp.dir.createDirPath(io, "org/repo");

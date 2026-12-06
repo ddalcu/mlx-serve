@@ -41,9 +41,10 @@ pub const Hparams = struct {
     pub fn read(f: *const gguf.File) !Hparams {
         const base = try qwen35.Hparams.read(f, arch_name);
         const ratios = f.getArray(p ++ "attention.compress_ratios") orelse return error.MissingMetadata;
-        if (ratios.len != base.n_layers) return error.BadMetadata;
+        // A file that carries its own MTP block lists it after the trunk's layers.
+        if (ratios.len < base.n_layers) return error.BadMetadata;
         var compress: u32 = 0;
-        for (0..ratios.len) |i| {
+        for (0..base.n_layers) |i| {
             const want_full = (i + 1) % base.full_attn_interval == 0;
             const v = std.math.cast(u32, ratios.int(i)) orelse return error.BadMetadata;
             if (want_full != (v != 0) or (compress != 0 and v != 0 and v != compress)) return error.BadMetadata;
@@ -187,6 +188,23 @@ pub fn configJson(allocator: std.mem.Allocator, hp: Hparams) ![]u8 {
 pub const idx_q = "self_attn.indexer.index_q_proj.weight";
 pub const idx_k = "self_attn.indexer.index_k_proj.weight";
 
+/// A tensor llama.cpp's converter wrote as two projections of one input, rows `a` then rows `b`.
+pub const Fused = struct { a: []const u8, b: []const u8, a_rows: u32 };
+
+/// `leaf` (`blk.N.<leaf>`) as the two tensors the unfused layout names, null for any other tensor. Whole rows
+/// separate, so each half keeps its type and every transform of its own name.
+pub fn fused(leaf: []const u8, hp: Hparams) ?Fused {
+    const b = hp.base;
+    const rows = [_]struct { []const u8, []const u8, []const u8, u32 }{
+        .{ "hc_attn_down_inject.weight", "hc_attn_down.weight", "hc_attn_inject.weight", hp.hc_lowrank },
+        .{ "hc_ffn_down_inject.weight", "hc_ffn_down.weight", "hc_ffn_inject.weight", hp.hc_lowrank },
+        .{ "attn_qkv_gate.weight", "attn_qkv.weight", "attn_gate.weight", 2 * b.nk * b.dk + b.nv * b.dv },
+        .{ "ssm_beta_alpha.weight", "ssm_beta.weight", "ssm_alpha.weight", b.nv },
+    };
+    for (rows) |r| if (std.mem.eql(u8, leaf, r[0])) return .{ .a = r[1], .b = r[2], .a_rows = r[3] };
+    return null;
+}
+
 /// HF name + load transform for a GGUF tensor, null when the tensor is unknown.
 pub fn mapTensor(buf: []u8, name: []const u8, hp: Hparams) ?arch.Mapped {
     const globals = [_]struct { []const u8, []const u8 }{
@@ -198,6 +216,11 @@ pub fn mapTensor(buf: []u8, name: []const u8, hp: Hparams) ?arch.Mapped {
     if (std.mem.eql(u8, name, table_name)) return arch.skip;
 
     const blk = arch.splitLayer(name, hp.base.n_layers) orelse return qwen35.mapTensor(buf, name, hp.base);
+    // A fused tensor sizes and types like its first half (the loader splits it, `fused`).
+    if (fused(blk.leaf, hp)) |fz| {
+        var first: [96]u8 = undefined;
+        return mapTensor(buf, std.fmt.bufPrint(&first, "blk.{d}.{s}", .{ blk.layer, fz.a }) catch return null, hp);
+    }
     const table = [_]struct { []const u8, []const u8, arch.Transform }{
         .{ "hc_attn_norm.weight", "attn_hyper_connection.hc_norm.weight", .none },
         .{ "hc_attn_up.weight", "attn_hyper_connection.input_mix_weight_up.weight", .none },
@@ -320,4 +343,19 @@ test "configJson parses with the qwen4_exp geometry" {
     try std.testing.expectEqual(@as(i64, 2560), tc.get("ple_embed_dim").?.integer);
     try std.testing.expectEqual(@as(i64, 2), tc.get("ple_layer_ids").?.array.items[0].integer);
     try std.testing.expectEqualStrings("full_attention", tc.get("layer_types").?.array.items[7].string);
+}
+
+test "fused: the merged projections split into the unfused names, rows a then b" {
+    var hp = std.mem.zeroes(Hparams);
+    hp.hc_lowrank = 256;
+    hp.base.nk = 16;
+    hp.base.dk = 128;
+    hp.base.nv = 32;
+    hp.base.dv = 128;
+    const dn = fused("hc_ffn_down_inject.weight", hp).?;
+    try std.testing.expectEqualStrings("hc_ffn_inject.weight", dn.b);
+    try std.testing.expectEqual(@as(u32, 256), dn.a_rows);
+    try std.testing.expectEqual(@as(u32, 8192), fused("attn_qkv_gate.weight", hp).?.a_rows);
+    try std.testing.expectEqual(@as(u32, 32), fused("ssm_beta_alpha.weight", hp).?.a_rows);
+    try std.testing.expect(fused("ssm_out.weight", hp) == null);
 }

@@ -1,7 +1,7 @@
 //! Admission of pending requests: the live-memory hold and the single-flight pending tick.
 
 const std = @import("std");
-const mlx = @import("../../../mlx/ffi.zig");
+const system = @import("../../../sdk/util/system.zig");
 const generate_mod = @import("../generate.zig");
 const log = @import("../../../sdk/util/log.zig");
 const testing = std.testing;

@@ -5,7 +5,8 @@
 //! forward-error allowance (`host.Val`): the reference rounds the conv, MLX's sigmoid, the norms, the gate and the
 //! state where the kernels round, and carries the fast-math exp / log and fp32 errors. A kernel writing two dtypes
 //! registers once per dtype. M1 and up; K1S's 1024-thread build runs on NAX only, the fold probes its limit.
-//! CUDA twins (`gated_delta*.cu`): no rig yet, not registered.
+//! CUDA twins (`gated_delta*.cu`, `gdn_prework.cu`, `gdn_normgate.cu`): no rig yet, not registered; `decode_fused_test.zig`
+//! holds the prework and norm-gate to one rounding step of the op chain on CUDA.
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
@@ -345,7 +346,7 @@ const Cfg = struct {
     }
 
     /// The dtype of each output, in the launch's order.
-    fn outDtypes(c: Cfg, buf: *[6]mlx.mlx_dtype) []const mlx.mlx_dtype {
+    fn outDtypes(c: Cfg, buf: *[metal.max_buffers]mlx.mlx_dtype) []const mlx.mlx_dtype {
         const d = c.dt;
         const list: []const mlx.mlx_dtype = switch (c.kind) {
             .prework => &.{ d, d, d, d, c.gt(), d },
@@ -371,7 +372,7 @@ const Cfg = struct {
 
     fn outElem(c: Cfg) spec.Elem {
         if (c.reads != .wide) return host.elemOf(c.dt);
-        var buf: [6]mlx.mlx_dtype = undefined;
+        var buf: [metal.max_buffers]mlx.mlx_dtype = undefined;
         for (c.outDtypes(&buf)) |d| if (d != c.dt) return host.elemOf(d);
         unreachable;
     }
@@ -579,7 +580,7 @@ const Dec = struct {
                 g.int("GATE", @intFromBool(c.gate));
             },
             .normgate => {
-                g = .{ .grid = .{ 32, @intCast(S), NV }, .tg = .{ 32, 1, 1 } };
+                g = .{ .grid = .{ 32, @intCast(S), NV }, .tg = .{ 32, if (S >= 17) 2 else 1, 1 } };
                 g.out(&.{ 1, S, VD }, d);
                 g.dtype("T", d);
                 inline for (.{ .{ "HV", NV }, .{ "DV", DV }, .{ "ZSTRIDE", VD }, .{ "ZOFF", 0 } }) |kv| g.int(kv[0], kv[1]);
@@ -664,10 +665,10 @@ const Dec = struct {
                 inline for (.{ .{ "HK", NK }, .{ "HV", NV }, .{ "DK", DK }, .{ "DV", DV }, .{ "C", CH } }) |kv| g.int(kv[0], kv[1]);
             },
         }
-        var buf: [6]mlx.mlx_dtype = undefined;
+        var buf: [metal.max_buffers]mlx.mlx_dtype = undefined;
         g.unread = 0;
         for (c.outDtypes(&buf), 0..) |dt, i| if (!c.reads_(i, dt)) {
-            g.unread |= @as(u8, 1) << @intCast(i);
+            g.unread |= @as(u32, 1) << @intCast(i);
         };
         return g;
     }
@@ -830,8 +831,8 @@ const Dec = struct {
     }
 
     pub fn count(self: *const Dec) usize {
-        var buf: [6]mlx.mlx_dtype = undefined;
-        var lens: [6]usize = undefined;
+        var buf: [metal.max_buffers]mlx.mlx_dtype = undefined;
+        var lens: [metal.max_buffers]usize = undefined;
         const outs = self.cfg.outDtypes(&buf);
         self.lengths(&lens);
         var n: usize = 0;
@@ -841,7 +842,7 @@ const Dec = struct {
         return n;
     }
 
-    fn lengths(self: *const Dec, lens: *[6]usize) void {
+    fn lengths(self: *const Dec, lens: *[metal.max_buffers]usize) void {
         const S = self.toks(self.shape);
         const l: []const usize = switch (self.cfg.kind) {
             .prework => &.{ S * NK * DK, S * NK * DK, S * VD, 3 * CH, S * NV, S * NV },
@@ -998,10 +999,10 @@ const Dec = struct {
     }
 
     /// Every output, in the launch's order (unread ones too), as the device should leave them.
-    fn outputs(self: *const Dec, a: std.mem.Allocator, acc: ?spec.Accum, order: spec.Order) ![6][]Val {
+    fn outputs(self: *const Dec, a: std.mem.Allocator, acc: ?spec.Accum, order: spec.Order) ![metal.max_buffers][]Val {
         const S = self.toks(self.shape);
         const c = self.cfg;
-        var o: [6][]Val = @splat(&.{});
+        var o: [metal.max_buffers][]Val = @splat(&.{});
         const pre_acc = if (c.kind == .prework or c.kind == .k1p) acc else null;
         const win = try a.alloc(usize, S * 4);
         for (0..S) |t| for (0..4) |tap| {
@@ -1104,7 +1105,7 @@ const Dec = struct {
         var arena = std.heap.ArenaAllocator.init(self.rig.a);
         defer arena.deinit();
         const outs = try self.outputs(arena.allocator(), acc, order);
-        var buf: [6]mlx.mlx_dtype = undefined;
+        var buf: [metal.max_buffers]mlx.mlx_dtype = undefined;
         var at: usize = 0;
         for (self.cfg.outDtypes(&buf), 0..) |dt, i| if (self.cfg.reads_(i, dt)) {
             for (outs[i]) |v| {

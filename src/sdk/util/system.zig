@@ -234,16 +234,13 @@ pub const ReturnLag = struct {
 };
 
 const ReturnLagState = struct { mtx: os_mutex.Mutex = .{}, lag: ReturnLag = .{} };
-pub const return_lag_shared = @import("shared.zig").Shared(ReturnLagState, "mem_return_lag", .{});
+pub const return_lag_shared = @import("shared.zig").Shared(ReturnLagState, "mem_return_lag", .{}, @This());
 
 fn returnedNotShown(os_free: u64) u64 {
     if (comptime !is_macos) return 0;
     if (os_free == 0) return 0;
-    var active: usize = 0;
-    var pool: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active);
-    _ = mlx.mlx_get_cache_memory(&pool);
-    var footprint: u64 = @as(u64, active) +| pool;
+    const m = memoryNow();
+    var footprint: u64 = m.active +| m.pool;
     var now_ms = crt.monotonicMs();
     if (reading_override) |r| {
         footprint = r.footprint;
@@ -264,10 +261,31 @@ pub const MachineFree = struct { idle: u64, request: u64 };
 /// Operator and test overrides of the machine's memory limits, shared across `-Dunits` so
 /// `mlx.applyWiredPolicy` (called from plugins too) honors `--gpu-ceiling-gib`, `--memory-preset`,
 /// and `MLX_SERVE_GPU_CEILING_MB`.
-pub const MemoryOverrides = struct { wired_limit_mb: ?u64 = null, static_ceiling: ?u64 = null, machine_free: ?MachineFree = null, device_working_set: ?u64 = null };
-pub const memory_overrides_shared = @import("shared.zig").Shared(MemoryOverrides, "memory_overrides", .{});
+pub const MemoryOverrides = struct {
+    wired_limit_mb: ?u64 = null,
+    static_ceiling: ?u64 = null,
+    machine_free: ?MachineFree = null,
+    device_working_set: ?u64 = null,
+    mlx: ?MlxMemory = null,
+    load_available: ?u64 = null,
+};
+pub const memory_overrides_shared = @import("shared.zig").Shared(MemoryOverrides, "memory_overrides", .{}, @This());
 pub inline fn memoryOverrides() *MemoryOverrides {
     return memory_overrides_shared.get();
+}
+
+/// MLX's own memory: bytes live arrays hold (`active`) and freed buffers its pool keeps for reuse (`pool`).
+pub const MlxMemory = struct { active: u64, pool: u64 };
+
+/// THE reading of MLX's memory every admission, ceiling and bill takes, or a test's planted one
+/// (`MemoryOverrides.mlx`): a test that read the live figure itself raced every free still in flight.
+pub fn memoryNow() MlxMemory {
+    if (memoryOverrides().mlx) |m| return m;
+    var active: usize = 0;
+    var pool: usize = 0;
+    _ = mlx.mlx_get_active_memory(&active);
+    _ = mlx.mlx_get_cache_memory(&pool);
+    return .{ .active = active, .pool = pool };
 }
 
 /// Metal's recommended working set, or a test's stand-in for it (`MemoryOverrides.device_working_set`).
@@ -293,6 +311,7 @@ pub fn deviceWorkingSet() u64 {
 /// `getAvailableMemBytes` for a model load (`computeLoadAvailableBytes`). Other hosts' readings
 /// already count what their OS reclaims (Linux `MemAvailable`, Windows `ullAvailPhys`).
 pub fn getLoadAvailableMemBytes() u64 {
+    if (memoryOverrides().load_available) |v| return v;
     return memoryPool(mlx.weightsInDeviceMemory(), mlx.freeDeviceMemory(), hostLoadAvailableMemBytes());
 }
 
@@ -370,7 +389,7 @@ pub fn osReserveBytes(total_ram: u64, device_pool: bool) u64 {
 
 /// `--os-reserve-gib N` in bytes; 0 turns the reserve off. Null = the automatic eighth.
 /// Shared: the host parses the flag, the engine's admission reads it.
-pub const os_reserve_shared = @import("shared.zig").Shared(?u64, "os_reserve_override", null);
+pub const os_reserve_shared = @import("shared.zig").Shared(?u64, "os_reserve_override", null, @This());
 pub inline fn osReserveOverride() *?u64 {
     return os_reserve_shared.get();
 }

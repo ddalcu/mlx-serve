@@ -1,6 +1,6 @@
 ---
 name: mlx-serve
-description: Hook an app, game or script up to the local mlx-serve server for LLM chat, embeddings, image, speech, music, sound effect, video and 3D generation, and Laya/Kev/Clef typed decisions, or make a whole film or music video on this Mac. Use when code should call mlx-serve or the user wants a video, song, pictures or game assets made locally.
+description: Hook an app, game or script up to the local mlx-serve server for LLM chat, embeddings, image, speech, music, sound effect, video and 3D generation, and d1/Clef typed decisions, or make a whole film or music video on this Mac. Use when code should call mlx-serve or the user wants a video, song, pictures or game assets made locally.
 ---
 
 # mlx-serve
@@ -50,6 +50,19 @@ download one in the MLX Core app (Models). Do not invent an id.
 names another 3D model. If no listed `3d` model is Idol, stop and tell the user to download it (MLX Core:
 Models > Media > 3D, or `mlx-serve pull ddalcu/Idol-MLX-Serve-8bit` and then `POST /v1/models/rescan`);
 do not substitute another 3D model.
+
+## Recall (`--recall`, optional)
+
+Some servers run with `--recall`: a persistent record of the token ids of what
+the server has read and written, so re-sent prompts, regenerated replies and
+re-copied boilerplate decode faster. THE RECORD STORES EVERY PROMPT AND REPLY
+— token ids decode back into their exact text, so treat it like the
+conversations themselves. If the user asks about it: `GET /v1/recall` reports
+each record (ids held, landing rates, whether it is writing or read-only);
+`DELETE /v1/recall` empties the records (a record another server holds, or a
+`--recall-read-only` server, refuses). With an API key active the record
+serves loopback requests only, unless the operator passed `--recall-shared`.
+It is OFF unless the operator started the server with the flag.
 
 ## Loading and memory
 

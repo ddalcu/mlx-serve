@@ -11,28 +11,21 @@ comptime {
     @import("plugin_host_check.zig").reexports(@This());
 }
 
-/// The test process caps MLX's buffer pool as the server's `main` does; `build/test_runner.zig` calls it first.
+/// The test process's setup (`test_process.zig`); `build/test_runner.zig` calls it first.
 export fn msv_test_process_init() void {
-    // MLX v0.33 routes a large affine qmm to an int8 MMA path; the kernel contract's `replaced` baselines
-    // are byte-equal to the fp NAX qmm, so pin MLX to the fp path for the whole test process.
-    env.set(.MLX_ENABLE_INT8_QMM, "0");
-    @import("mlx/accounts.zig").applyLever();
-    @import("mlx/state.zig").applyMlxCacheLimit();
+    @import("test_process.zig").init();
 }
 
 test {
+    _ = @import("test_process.zig");
     _ = @import("host/media_jobs/plugin/clef_flip_test.zig");
     _ = @import("plugins/spark2_5/proof_test.zig");
     _ = @import("plugins/spark2_5/bases_test.zig");
     _ = @import("plugins/laguna/proof_test.zig");
     _ = @import("plugins/embedding_gemma/proof_test.zig");
-    _ = @import("plugins/kolibri1/proof_test.zig");
     _ = @import("plugins/gpt_oss/proof_test.zig");
     _ = @import("plugins/qwen3_next/proof_test.zig");
-    _ = @import("plugins/hy_v3/proof_test.zig");
-    _ = @import("plugins/hy_v3/mtp_head_test.zig");
     _ = @import("plugins/gemma3/proof_test.zig");
-    _ = @import("plugins/inkling/proof_test.zig");
     _ = @import("plugins/inkling2/proof_test.zig");
     _ = @import("plugins/inkling2/bill_test.zig");
     _ = @import("plugins/inkling2/served_test.zig");
@@ -47,9 +40,6 @@ test {
     _ = @import("plugins/nemotron_transcribe/proof_test.zig");
     _ = @import("plugins/qwen3/proof_test.zig");
     _ = @import("plugins/prism_hadamard_qwen35/proof_test.zig");
-    _ = @import("plugins/mimo_v2/proof_test.zig");
-    _ = @import("plugins/mimo_v2/mtp_head_test.zig");
-    _ = @import("plugins/mimo_v2/sushi_test.zig");
     _ = @import("plugins/bert/proof_test.zig");
     _ = @import("plugins/deepseek_v4/proof_test.zig");
     _ = @import("plugins/deepseek_v4/served_test.zig");
@@ -68,6 +58,8 @@ test {
     _ = @import("plugins/llama/proof_test.zig");
     _ = @import("plugins/registry.zig");
     _ = @import("engines/mlx/plugin/proof.zig");
+    _ = @import("plugins/qwen3_5/load_join_test.zig");
+    _ = @import("plugins/glm5_next/load_join_test.zig");
     _ = @import("plugins/qwen3/plugin.zig");
     _ = @import("plugins/qwen3_5/plugin.zig");
     _ = @import("plugins/qwen3_next/plugin.zig");

@@ -21,6 +21,8 @@ const parity = @import("../../sdk/testing/parity.zig");
 const glm = @import("plugin.zig");
 const ling = @import("../bailing_hybrid/plugin.zig");
 const fwd = @import("table_forward.zig");
+const lora = @import("../../sdk/weights/lora.zig");
+const Tensors = @import("../../sdk/testing/tensors.zig").Tensors;
 
 const testing = std.testing;
 const Array = mlx.mlx_array;
@@ -48,6 +50,9 @@ const Slot = struct {
     }
 };
 
+/// The launch's `--lora` for the next `Twin.open`: a file among the pack's (its name), set for the load only.
+var launch_adapter: ?[]const u8 = null;
+
 /// A pack on disk served by plugin `P` over the engine's resident source, checked against the tape `tape` (under
 /// `src/plugins/`; none for a proof comparing the plugin with itself).
 fn Twin(comptime P: type) type {
@@ -71,6 +76,9 @@ fn Twin(comptime P: type) type {
             for (files) |f| try t.tmp.dir.writeFile(io, .{ .sub_path = f.name, .data = f.bytes });
             var buf: [512]u8 = undefined;
             const dir = buf[0..try t.tmp.dir.realPath(io, &buf)];
+            var apath: [600]u8 = undefined;
+            if (launch_adapter) |name| lora.setLaunch(dir, .{ .path = try std.fmt.bufPrint(&apath, "{s}/{s}", .{ dir, name }) }, &.{});
+            defer if (launch_adapter != null) lora.setLaunch("", null, &.{});
             t.cfg = try model.parseConfigLegacy(io, a, dir);
             errdefer t.cfg.deinit(a);
             t.res = Resident.adopt(try model.loadModelWeights(io, a, dir, &t.cfg, false));
@@ -527,5 +535,125 @@ test "glm5_next plugin: a decode token on the device equals the host token's dec
         defer _ = mlx.mlx_array_free(got);
         try settle(&ds, &.{got});
         try ops.expectBitEqual(got, want);
+    }
+}
+
+// ── bailing_hybrid --lora (mlx-lm adapters, served unfused) ──
+
+/// Which projections a fixture adapter names: every one mlx-lm wraps (the KDA q/k/v/f/g/b/o, the MLA query pair,
+/// kv_a/kv_b, dense and head gate, the dense first layer's MLP, the shared experts), or the shared experts alone.
+const LingAdapter = enum { all, shared };
+
+/// The Ling fixture pack plus an mlx-lm adapter (`adapters.safetensors` + `adapter_config.json`, rank 4, scale 2);
+/// `zero_b` writes every B as zeros.
+fn lingAdapted(a: std.mem.Allocator, which: LingAdapter, zero_b: bool) ![]const sdk.fixture.File {
+    const g = fixture.ling;
+    const C = g.HEADS * g.HD;
+    const qk = g.NOPE + g.ROPE;
+    const R = 4;
+    var t = Tensors.init(a, 29);
+    const P = struct {
+        fn pair(tt: *Tensors, li: usize, comptime m: []const u8, in: u64, out: u64, zb: bool) !void {
+            try tt.rand("model.layers.{d}." ++ m ++ ".lora_a", .{li}, &.{ in, R }, .BF16, 0.1);
+            try tt.rand("model.layers.{d}." ++ m ++ ".lora_b", .{li}, &.{ R, out }, .BF16, if (zb) 0 else 0.1);
+        }
+    };
+    for (0..g.LAYERS) |li| {
+        if (which == .all) {
+            if (li == 3) {
+                try P.pair(&t, li, "attention.q_a_proj", g.H, g.Q_LORA, zero_b);
+                try P.pair(&t, li, "attention.q_b_proj", g.Q_LORA, g.HEADS * qk, zero_b);
+                try P.pair(&t, li, "attention.kv_a_proj_with_mqa", g.H, g.KV_LORA + g.ROPE, zero_b);
+                try P.pair(&t, li, "attention.kv_b_proj", g.KV_LORA, g.HEADS * (g.NOPE + g.VD), zero_b);
+                try P.pair(&t, li, "attention.dense", g.HEADS * g.VD, g.H, zero_b);
+                try P.pair(&t, li, "attention.g_proj", g.H, g.HEADS, zero_b);
+            } else {
+                inline for (.{ "q_proj", "k_proj", "v_proj", "f_proj", "g_proj" }) |m| try P.pair(&t, li, "attention." ++ m, g.H, C, zero_b);
+                try P.pair(&t, li, "attention.b_proj", g.H, g.HEADS, zero_b);
+                try P.pair(&t, li, "attention.o_proj", C, g.H, zero_b);
+            }
+            if (li == 0) {
+                try P.pair(&t, li, "mlp.gate_proj", g.H, g.INTER, zero_b);
+                try P.pair(&t, li, "mlp.up_proj", g.H, g.INTER, zero_b);
+                try P.pair(&t, li, "mlp.down_proj", g.INTER, g.H, zero_b);
+            }
+        }
+        if (li > 0) {
+            try P.pair(&t, li, "mlp.shared_experts.gate_proj", g.H, g.M, zero_b);
+            try P.pair(&t, li, "mlp.shared_experts.up_proj", g.H, g.M, zero_b);
+            try P.pair(&t, li, "mlp.shared_experts.down_proj", g.M, g.H, zero_b);
+        }
+    }
+    const pack = try fixture.lingFiles(a, 11);
+    const files = try a.alloc(sdk.fixture.File, pack.len + 2);
+    @memcpy(files[0..pack.len], pack);
+    files[pack.len] = .{ .name = "adapters.safetensors", .bytes = try t.bytes() };
+    files[pack.len + 1] = .{ .name = "adapter_config.json", .bytes = "{\"fine_tune_type\":\"lora\",\"lora_parameters\":{\"rank\":4,\"scale\":2.0}}" };
+    return files;
+}
+
+/// The last row's logits (f32, host) after `steps` (the first a prefill, the rest one-row decodes) on a fresh slot of
+/// the pack `files`, served with `--lora <adapter>` when one is named.
+fn lingLast(a: std.mem.Allocator, files: []const sdk.fixture.File, adapter: ?[]const u8, steps: []const []const u32) ![]f32 {
+    launch_adapter = adapter;
+    defer launch_adapter = null;
+    const t = try Twin(ling).open(files, null);
+    defer t.close();
+    var ps: Slot = undefined;
+    try ps.init(t.layers());
+    defer ps.deinit();
+    var out: []f32 = &.{};
+    for (steps, 0..) |ids, i| {
+        var pc: [2]Array = undefined;
+        const got = try t.plugin(&ps, if (i == 0) .prefill else .decode, ids, &pc);
+        defer freeAll(&.{ got, pc[0], pc[1] });
+        var f = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(f);
+        try mlx.check(mlx.mlx_astype(&f, got, .float32, t.s));
+        try mlx.check(mlx.mlx_array_eval(f));
+        const n: usize = mlx.mlx_array_size(f);
+        const v = fixture.ling.V;
+        out = try a.dupe(f32, mlx.mlx_array_data_float32(f).?[n - v .. n]);
+    }
+    return out;
+}
+
+fn l2(x: []const f32, y: []const f32) f32 {
+    var acc: f64 = 0;
+    for (x, y) |p, q| acc += @as(f64, p - q) * @as(f64, p - q);
+    return @floatCast(@sqrt(acc));
+}
+
+// A live adapter moves one-row decode as it moves prefill, which catches a decode arm that reads raw weights.
+test "bailing_hybrid lora: --lora adapts every projection it names, prefill and decode; a zero-B adapter changes nothing" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prompt = [_]u32{ 5, 17, 42, 101, 7 };
+    const next = [_]u32{300};
+    const six = [_]u32{ 5, 17, 42, 101, 7, 300 };
+    const split = [_][]const u32{ &prompt, &next };
+    const whole = [_][]const u32{&six};
+    const bare = try fixture.lingFiles(a, 11);
+    const bare_pre = try lingLast(a, bare, null, &whole);
+    const bare_dec = try lingLast(a, bare, null, &split);
+
+    const zero = try lingAdapted(a, .all, true);
+    const z_pre = try lingLast(a, zero, "adapters.safetensors", &whole);
+    const z_dec = try lingLast(a, zero, "adapters.safetensors", &split);
+    // Prefill takes the same arms adapted or bare: bit-equal. A one-row decode of an adapted shared expert leaves the
+    // fused affine-4 kernel for the composed chain (moe.zig `ungatedA4`), so it rounds as that chain does.
+    try testing.expectEqual(@as(f32, 0), l2(z_pre, bare_pre));
+    try testing.expect(l2(z_dec, bare_dec) < 0.25);
+
+    for ([_]LingAdapter{ .all, .shared }) |which| {
+        const files = try lingAdapted(a, which, false);
+        const pre = try lingLast(a, files, "adapters.safetensors", &whole);
+        const dec = try lingLast(a, files, "adapters.safetensors", &split);
+        const effect = l2(pre, bare_pre);
+        try testing.expect(effect > 1.0);
+        try testing.expect(l2(dec, pre) < 0.25 * effect);
+        try testing.expect(l2(dec, bare_dec) > 0.75 * effect);
     }
 }

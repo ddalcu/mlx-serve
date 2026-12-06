@@ -1,4 +1,4 @@
-//! Split unit-test root: pure-SDK media/3D/audio/image/video plugins, sdk/media and sdk/mesh.
+//! Split unit-test root: pure-SDK media/3D/audio/image/video/decision plugins, sdk/media, sdk/mesh and sdk/decision.
 
 // pub: Sushi's EXL3 module (src/sdk/quant/exl3/sushi) reaches these through its host root.
 pub const mlx = @import("mlx/ffi.zig");
@@ -16,24 +16,22 @@ export fn mlx_serve_mlx_api() callconv(.c) *const anyopaque {
     return stub_mlx_api.ptr();
 }
 
-/// The test process caps MLX's buffer pool as the server's `main` does; `build/test_runner.zig` calls it first.
+/// The test process's setup (`test_process.zig`); `build/test_runner.zig` calls it first.
 export fn msv_test_process_init() void {
-    // MLX v0.33 routes a large affine qmm to an int8 MMA path; the kernel contract's `replaced` baselines
-    // are byte-equal to the fp NAX qmm, so pin MLX to the fp path for the whole test process.
-    env.set(.MLX_ENABLE_INT8_QMM, "0");
-    @import("mlx/accounts.zig").applyLever();
-    @import("mlx/state.zig").applyMlxCacheLimit();
+    @import("test_process.zig").init();
 }
 
 test {
+    _ = @import("test_process.zig");
     _ = @import("plugins/stable_audio3/plugin.zig");
     _ = @import("host/media_jobs/plugin/flip_test.zig");
     _ = @import("host/media_jobs/plugin/flip_image_test.zig");
     _ = @import("plugins/nemotron_diarization/diarization.zig");
     _ = @import("plugins/kokoro/kokoro.zig");
-    _ = @import("plugins/laya/laya.zig");
-    _ = @import("plugins/kev/kev.zig");
     _ = @import("plugins/d1/d1.zig");
+    _ = @import("sdk/decision/json.zig");
+    _ = @import("sdk/decision/job.zig");
+    _ = @import("sdk/decision/trunk.zig");
     _ = @import("plugins/kokoro/g2p.zig");
     _ = @import("sdk/media/wav.zig");
     _ = @import("sdk/media/bill.zig");

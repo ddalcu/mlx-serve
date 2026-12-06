@@ -13,7 +13,7 @@ const sliding = @import("../../sdk/bases/blocks/sliding.zig");
 const attention = @import("../../sdk/bases/blocks/attention.zig");
 const da = @import("../../sdk/bases/blocks/decoder_attention.zig");
 const attn256 = @import("../../sdk/blocks/attention/attn256.zig");
-const dec_attn = @import("../mimo_v2/dec_attn.zig");
+const dec_attn = @import("../../sdk/blocks/attention/dec_attn.zig");
 
 const Array = ops.Array;
 const Ctx = block.Ctx;

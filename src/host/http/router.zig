@@ -140,6 +140,7 @@ const ROUTE_PATHS = [_][]const u8{
     "/v1/models/rescan",
     "/v1/providers",
     "/v1/providers/reload",
+    "/v1/recall",
     "/v1/responses",
     "/v1/responses/compact",
     "/v1/unload-model",
@@ -471,6 +472,22 @@ pub fn handleConnection(
         const body = if (http_server.g_providers) |p| try p.statusJson(allocator) else try allocator.dupe(u8, "{\"providers\":[]}");
         defer allocator.free(body);
         try sendResponse(stream, "200 OK", "application/json", body);
+        return;
+    }
+    if (isRoute(path, "/v1/recall")) {
+        // A status read over the persistent token-id records: dispatched
+        // before any model resolution (like /v1/providers) so a poll never
+        // cold-loads a model, and answers with no model at all.
+        const recall_api = @import("../api/recall.zig");
+        if (std.mem.eql(u8, method, "GET")) {
+            try recall_api.handleGet(allocator, stream);
+            return;
+        }
+        if (std.mem.eql(u8, method, "DELETE")) {
+            try recall_api.handleDelete(allocator, stream);
+            return;
+        }
+        try sendErrorResponse(allocator, stream, "405 Method Not Allowed", "method_not_allowed", "GET or DELETE /v1/recall", 405);
         return;
     }
     if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/models/rescan")) {
@@ -1126,4 +1143,94 @@ test "cache export takes a JSON request under the normal body cap, and every /v1
 test "cache import route allows bounded headers around a 4 GiB body" {
     try std.testing.expectEqual(max_cache_transfer_body_bytes + 16 * 1024, maxRequestBytesFor("/v1/cache/import"));
     try std.testing.expectEqual(max_cache_transfer_body_bytes, max_cache_export_bytes);
+}
+
+test "POST /tokenize on an evicted model reloads via ensureLoaded before touching tokenizer" {
+    // Bar: after unload drops `entry.tokenizer`, a request must go through `ensureLoaded`
+    // rather than reaching `handleTokenize` with a null tokenizer.
+    const mlx_engine = @import("../engines/mlx.zig");
+    const cpu_state = @import("../registry/cpu_state.zig");
+    const tokenizer_mod = @import("../../sdk/tokenizer/tokenizer.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var reg = try ModelRegistry.init(a, io, null, 3, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("m", "/nonexistent/evicted-model", 1024);
+    try reg.setDefault("m");
+
+    const tok = try a.create(tokenizer_mod.Tokenizer);
+    tok.* = tokenizer_mod.Tokenizer.initEmptyForTests(a, .byte_level_bpe);
+    entry.tokenizer = tok;
+    entry.state = .ready;
+
+    var stub = try cpu_state.buildGgufStubCpuState(a, .llama, 0);
+    defer cpu_state.freeCpuState(a, &stub);
+
+    const sch = try mlx_engine.start(a, io, .{
+        .registry = reg,
+        .entry = entry,
+        .config = stub.config,
+        .tok = stub.tok,
+        .chat_config = stub.chat_config,
+        .model_dir = "",
+        .no_initial_load = true,
+        .warmup_eager = false,
+    }, 1);
+    defer sch.deinit();
+
+    // Evict the model: `unloadModel` drops the tokenizer and marks the entry `.unloaded`.
+    try sch.unloadModel("m");
+    try std.testing.expect(entry.state == .unloaded);
+    try std.testing.expect(entry.tokenizer == null);
+
+    const prev_reg = http_server.global_registry;
+    const prev_sch = http_server.launch().global_scheduler;
+    const prev_key = http_server.g_api_key;
+    defer {
+        http_server.global_registry = prev_reg;
+        http_server.launch().global_scheduler = prev_sch;
+        http_server.g_api_key = prev_key;
+    }
+    http_server.global_registry = reg;
+    http_server.launch().global_scheduler = sch;
+    http_server.g_api_key = null;
+
+    var sv: [2]std.posix.fd_t = undefined;
+    try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) } } }, io);
+
+    const req_body = "{\"model\":\"m\",\"content\":\"hello\"}";
+    var req_buf: [256]u8 = undefined;
+    const req = try std.fmt.bufPrint(
+        &req_buf,
+        "POST /tokenize HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+        .{ req_body.len, req_body },
+    );
+    _ = std.c.send(sv[1], req.ptr, req.len, 0);
+
+    const server = try std.Thread.spawn(.{}, struct {
+        fn run(c: *Conn) void {
+            handleConnection(std.testing.allocator, c) catch {};
+            c.close();
+        }
+    }.run, .{&conn});
+
+    var resp: [2048]u8 = undefined;
+    var total: usize = 0;
+    while (total < resp.len) {
+        const n = std.c.recv(sv[1], resp[total..].ptr, resp.len - total, 0);
+        if (n <= 0) break;
+        total += @intCast(n);
+    }
+    _ = std.c.close(sv[1]);
+    server.join();
+
+    // `ensureLoaded` tried to reload `/nonexistent/evicted-model` (500 from
+    // `preloadCpuState`) rather than falling through to `handleTokenize` with a null tokenizer.
+    try std.testing.expect(total > 0);
+    const out = resp[0..total];
+    try std.testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 500"));
+    try std.testing.expect(std.mem.indexOf(u8, out, "model_load_failed") != null);
 }

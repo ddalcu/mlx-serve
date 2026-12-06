@@ -1347,7 +1347,11 @@ test "selected depth bypasses legacy planning and keeps acceptance private" {
     const previous = group_planner.enabled_override;
     group_planner.enabled_override = true;
     defer group_planner.enabled_override = previous;
+    var xfm: Transformer = undefined;
+    xfm.mtp_group_calibration = .{};
     var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.warm = false;
     gen.mtp_planner_width = 2;
     gen.mtp_planner_owned = true;
     gen.mtp_planner_probe = true;
@@ -1367,12 +1371,20 @@ test "selected depth bypasses legacy planning and keeps acceptance private" {
     try testing.expectEqual(@as(u16, 0), gen.mtp_planner_history.accepted[1]);
     try testing.expectEqual(@as(u8, 1), gen.mtp_planner_probes);
     try testing.expect(!gen.mtp_hidden_stale);
+    // The model's calibration pools the round.
+    try testing.expectEqual(@as(u16, 1), xfm.mtp_group_calibration.history.trials[0]);
+    try testing.expectEqual(@as(u8, 1), xfm.mtp_group_calibration.probes);
     gen.mtp_planner_recovering = true;
     gen.completion_tokens = 12;
     gen.mtpPlannerObserve(2, 2);
     try testing.expectEqual(@as(u8, 1), gen.mtp_planner_probes);
     try testing.expectEqual(@as(u8, 1), gen.mtp_planner_recovery.rounds);
     try testing.expectEqual(@as(u32, 12), gen.mtp_planner_recovery.last_spec_tokens);
+    // A warm-up's rounds teach the model's calibration nothing.
+    const pooled = xfm.mtp_group_calibration.history.trials[0];
+    gen.warm = true;
+    gen.mtpPlannerObserve(2, 2);
+    try testing.expectEqual(pooled, xfm.mtp_group_calibration.history.trials[0]);
 }
 
 test "MTP detaching a pre-draft preserves the committed head boundary" {

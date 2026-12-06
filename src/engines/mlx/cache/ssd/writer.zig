@@ -31,6 +31,9 @@ pub const MAX_RECORDED_FAILURES: usize = 256;
 
 pub const Writer = struct {
     allocator: std.mem.Allocator,
+    /// Allocator used for staged `Blob.bytes` (page-backed on macOS Release so
+    /// freed safetensors staging buffers return to the OS immediately).
+    blob_allocator: std.mem.Allocator,
     io: std.Io,
     mutex: std.Io.Mutex = .init,
     work: std.Io.Condition = .init,
@@ -61,7 +64,11 @@ pub const Writer = struct {
     write_errors: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io) Writer {
-        return .{ .allocator = allocator, .io = io };
+        return .{ .allocator = allocator, .blob_allocator = allocator, .io = io };
+    }
+
+    pub fn initWithBlobAllocator(allocator: std.mem.Allocator, blob_allocator: std.mem.Allocator, io: std.Io) Writer {
+        return .{ .allocator = allocator, .blob_allocator = blob_allocator, .io = io };
     }
 
     pub fn start(self: *Writer) !void {
@@ -115,7 +122,7 @@ pub const Writer = struct {
 
     fn freeBlob(self: *Writer, b: *Blob) void {
         self.allocator.free(b.path);
-        self.allocator.free(b.bytes);
+        self.blob_allocator.free(b.bytes);
     }
 
     /// Stage one file. Takes ownership of both slices on every path, including errors.
@@ -128,7 +135,7 @@ pub const Writer = struct {
         if (!self.running) {
             // No writer: dropping is correct, the index file rides the same queue.
             self.allocator.free(path);
-            self.allocator.free(bytes);
+            self.blob_allocator.free(bytes);
             self.files_dropped += 1;
             return;
         }
@@ -136,7 +143,7 @@ pub const Writer = struct {
             log.warn("  [disk-cache] background write failed: {s} ({s})\n", .{ "InjectedSubmitFailure", path });
             self.noteFailureLocked(path, "InjectedSubmitFailure");
             self.allocator.free(path);
-            self.allocator.free(bytes);
+            self.blob_allocator.free(bytes);
             self.files_dropped += 1;
             return;
         }
@@ -151,7 +158,7 @@ pub const Writer = struct {
             .epoch = self.epoch,
         }) catch {
             self.allocator.free(path);
-            self.allocator.free(bytes);
+            self.blob_allocator.free(bytes);
             self.files_dropped += 1;
             return;
         };

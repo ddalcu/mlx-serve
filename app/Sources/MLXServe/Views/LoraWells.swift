@@ -82,9 +82,10 @@ struct LoraAdapterRow: View {
                     .multilineTextAlignment(.trailing)
                     .font(.app(.caption).monospacedDigit())
                     .frame(width: 64)
-                    .help(negative
-                          ? "Strength. Negative values reverse the effect; type a value to go past the slider (±\(Int(LoraScale.limit)) max)."
-                          : "Strength. Type a value to go past the slider (\(Int(LoraScale.limit)) max); tick Negative to go below 0.")
+                    .help(L10n.format(negative
+                          ? "Strength. Negative values reverse the effect; type a value to go past the slider (±%lld max)."
+                          : "Strength. Type a value to go past the slider (%lld max); tick Negative to go below 0.",
+                          Int64(LoraScale.limit)))
             }
             .onChange(of: lora.scale) { _, value in bound = max(bound, LoraScale.sliderBound(for: value)) }
         }

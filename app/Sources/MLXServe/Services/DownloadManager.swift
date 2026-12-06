@@ -78,18 +78,21 @@ class DownloadManager: ObservableObject {
     /// by whatever the developer happens to have configured.
     private let pinnedRoot: String?
     private let retryBaseDelay: TimeInterval
+    private let availableDiskSpace: (String) -> Int64?
 
     /// `modelsRoot` exists so the download loop can be driven against a temp
     /// dir in tests; the app takes the configured destination. Kept in sync
     /// with the Zig resolver via `ModelRoots`, which is the single source of
     /// truth for both this and what the server is told to scan.
-    init(modelsRoot: String? = nil, retryBaseDelay: TimeInterval = 2.0) {
+    init(modelsRoot: String? = nil, retryBaseDelay: TimeInterval = 2.0,
+         availableDiskSpace: @escaping (String) -> Int64? = VolumeCapacity.available(atPath:)) {
         if modelsRoot == nil { Self.reactivateDownloadFolderAccess() }
         let root = modelsRoot ?? ModelRoots().downloadRoot
         try? FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
         modelsDir = root
         pinnedRoot = modelsRoot
         self.retryBaseDelay = retryBaseDelay
+        self.availableDiskSpace = availableDiskSpace
     }
 
     /// Security-scoped bookmark for the chosen download folder, re-armed at the
@@ -393,20 +396,10 @@ class DownloadManager: ObservableObject {
         return fm.fileExists(atPath: (dir as NSString).appendingPathComponent(marker))
     }
 
-    /// Laya typed-decision checkpoints ship no root config.json; these two
-    /// files identify one. Twin of the laya plugin's `claims`.
-    nonisolated static let layaMarkers = ["rl_agent_config.json", "encoder/config.json"]
-
-    /// The model_type a marker file decides, or nil. Laya has no root config.json;
-    /// a Kev pack's names its Qwen trunk, so `kev_config.json` wins. Twin of
-    /// the kev plugin's `claims`.
+    /// The model_type a marker file decides, or nil (a pack whose config.json names a trunk it is not served as).
     nonisolated static func markerModelType(inDir dir: String) -> String? {
         let fm = FileManager.default
         if fm.fileExists(atPath: (dir as NSString).appendingPathComponent("joint_head_config.json")) { return "clef" }
-        if layaMarkers.allSatisfy({ fm.fileExists(atPath: (dir as NSString).appendingPathComponent($0)) }) {
-            return "laya"
-        }
-        if fm.fileExists(atPath: (dir as NSString).appendingPathComponent("kev_config.json")) { return "kev" }
         if isD1Config(atPath: (dir as NSString).appendingPathComponent("config.json")) { return "d1" }
         if isStableAudio3Config(atPath: (dir as NSString).appendingPathComponent("model_config.json")) { return "stable_audio3" }
         if isIdolConfig(atPath: (dir as NSString).appendingPathComponent("config.json")) { return "idol" }
@@ -416,13 +409,14 @@ class DownloadManager: ObservableObject {
         return nil
     }
 
-    /// A D1 decision checkpoint (LiquidAI/d1-3B): its LFM2-VL config's `auto_map` names the card's own class,
-    /// which is what tells it from a chat LFM2.5-VL. Twin of the d1 plugin's `claims`.
+    /// A d1 decision checkpoint (D1-3B, d1-2B, d1-Omni-2B): its config's `auto_map` names one of the cards' own
+    /// classes, which is what tells it from the chat LFM2.5-VL / LFM3 it is built on. Twin of the d1 plugin's `claims`.
     nonisolated static func isD1Config(atPath path: String) -> Bool {
         guard let data = FileManager.default.contents(atPath: path),
               let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let map = cfg["auto_map"] as? [String: Any] else { return false }
-        return map["AutoModel"] as? String == "modeling_d1.D1Model"
+        return ["modeling_d1.D1Model", "modeling_d1_lfm3_vl.D1Model", "modeling_d1_lfm3_omni.D1Model"]
+            .contains(map["AutoModel"] as? String ?? "")
     }
 
     /// speridlabs' Idol release: its config.json has no `model_type`, its denoiser's class name tells it. Twin of the
@@ -876,13 +870,17 @@ class DownloadManager: ObservableObject {
             if destDirOverride == nil { PackSource(repo: repoId, subfolder: selection.subfolder).write(dir: destDir) }
 
             let totalSize = neededFiles.reduce(Int64(0)) { $0 + $1.1 }
+            let remainingSize = Self.remainingBytesToDownload(
+                files: neededFiles.map { (selection.localPath(forRemote: $0.0), $0.1) },
+                in: destDir
+            )
             var downloadedSize: Int64 = 0
 
-            // Pre-check disk space
-            if let available = VolumeCapacity.available(atPath: destDir),
-               available < totalSize {
+            // Pre-check disk space against only what is left to write
+            if let available = availableDiskSpace(destDir),
+               remainingSize > 0, available < remainingSize {
                 throw NSError(domain: NSCocoaErrorDomain, code: NSFileWriteOutOfSpaceError, userInfo: [
-                    NSLocalizedDescriptionKey: "Not enough disk space. Need \(formatBytes(totalSize)) but only \(formatBytes(Int64(available))) available."
+                    NSLocalizedDescriptionKey: "Not enough disk space. Need \(formatBytes(remainingSize)) but only \(formatBytes(available)) available."
                 ])
             }
 
@@ -1441,7 +1439,7 @@ class DownloadManager: ObservableObject {
         for marker in comp.readyMarkers {
             guard fm.fileExists(atPath: (dir as NSString).appendingPathComponent(marker)) else { return false }
         }
-        // A pack that names its weight index as a marker (Kev) is ready only
+        // A pack that names its weight index as a marker is ready only
         // with every shard the index declares; its head alone is a .safetensors.
         if comp.readyMarkers.contains("model.safetensors.index.json"), missingIndexedShards(inDir: dir) != false {
             return false
@@ -1780,11 +1778,15 @@ class DownloadManager: ObservableObject {
                 sizes.append(sz)
             }
             let totalSize = max(sizes.reduce(Int64(0), +), 1)
+            let remainingSize = Self.remainingBytesToDownload(
+                files: zip(shards, sizes).map { ($0, $1) },
+                in: destDir
+            )
 
-            if let available = VolumeCapacity.available(atPath: destDir),
-               totalSize > 1, available < totalSize {
+            if let available = availableDiskSpace(destDir),
+               remainingSize > 0, available < remainingSize {
                 throw NSError(domain: NSCocoaErrorDomain, code: NSFileWriteOutOfSpaceError, userInfo: [
-                    NSLocalizedDescriptionKey: "Not enough disk space. Need \(formatBytes(totalSize)) but only \(formatBytes(Int64(available))) available."
+                    NSLocalizedDescriptionKey: "Not enough disk space. Need \(formatBytes(remainingSize)) but only \(formatBytes(available)) available."
                 ])
             }
 
@@ -2658,6 +2660,31 @@ class DownloadManager: ObservableObject {
         var request = URLRequest(url: url)
         for (key, value) in hfHeaders(for: url) { request.setValue(value, forHTTPHeaderField: key) }
         return request
+    }
+
+    /// Bytes still needed on disk for `files` under `destDir`, excluding files
+    /// already complete at their expected size and resumable `.partial` bytes.
+    nonisolated static func remainingBytesToDownload(
+        files: [(localPath: String, size: Int64)],
+        in destDir: String
+    ) -> Int64 {
+        let fm = FileManager.default
+        var remaining: Int64 = 0
+        for (localPath, fileSize) in files where fileSize > 0 {
+            let destPath = (destDir as NSString).appendingPathComponent(localPath)
+            if let attrs = try? fm.attributesOfItem(atPath: destPath),
+               let existingSize = attrs[.size] as? Int64,
+               existingSize == fileSize {
+                continue
+            }
+            let partialPath = destPath + ".partial"
+            let banked = min(
+                max(ChunkedFileDownloader.resumableBytes(partialPath: partialPath, fileSize: fileSize), 0),
+                fileSize
+            )
+            remaining += fileSize - banked
+        }
+        return remaining
     }
 
     private func formatBytes(_ bytes: Int64) -> String {
