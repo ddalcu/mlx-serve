@@ -191,4 +191,13 @@ async function audioRequest(client: Client, path: string, body: Record<string, u
 const imageData = (payload: Record<string, unknown>) =>
   Array.isArray(payload.data) ? record(payload.data[0]).b64_json : payload.data;
 
-export { decodeBase64, pngBlob, wavBlob, mediaPayload, audioRequest, imageData };
+function livePreviewUrl(preview: Record<string, unknown> | null): string {
+  const raw = preview?.preview;
+  if (typeof raw !== "string" || raw.length >= 2 * 1024 * 1024 || !/^[A-Za-z0-9+/]+=*$/.test(raw)) {
+    return "";
+  }
+  const mime = preview?.mime === "image/png" || preview?.mime === "image/webp" ? preview.mime : "image/jpeg";
+  return `data:${mime};base64,${raw}`;
+}
+
+export { decodeBase64, pngBlob, wavBlob, mediaPayload, audioRequest, imageData, livePreviewUrl };

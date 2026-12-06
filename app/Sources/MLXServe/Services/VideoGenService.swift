@@ -245,7 +245,7 @@ final class VideoGenService: ObservableObject {
                    eta > 0 {
                     message += " \(L10n.format("%@ left", H3TimeEstimate.duration(eta)))"
                 }
-                if let data = MediaSSE.previewJPEG(ev), let img = NSImage(data: data) {
+                if let img = MediaSSE.previewImage(ev) {
                     setLivePreview(img, for: gen)
                 }
                 if let onStep { onStep(step, max(total, 1)) } else {
@@ -576,7 +576,7 @@ final class VideoGenService: ObservableObject {
                 port: port, path: "/v1/video/generations", json: body) {
                 switch MediaSSE.classify(ev) {
                 case .progress(let step, let total, let stage):
-                    if let onPreview, let jpeg = MediaSSE.previewJPEG(ev), let img = NSImage(data: jpeg) {
+                    if let onPreview, let img = MediaSSE.previewImage(ev) {
                         onPreview(img)
                     }
                     report(step, total == 0 ? steps : total, MediaSSE.stageLabel(stage))

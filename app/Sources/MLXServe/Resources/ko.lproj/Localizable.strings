@@ -1681,6 +1681,7 @@
 "Download v%lld, install, and relaunch" = "v%lld 다운로드, 설치 및 다시 실행";
 "Download Models" = "모델 다운로드";
 "On: each denoising step sends a small still built by projecting the latent straight to RGB — enough to see the shot taking form, but flat and soft compared with the finished clip, which is decoded by the VAE. Off (default): no preview. It is not free — every step solves for the clean latent and copies the previewed frame to the CPU." = "켬: 각 디노이징 스텝마다 잠재 표현을 RGB로 바로 투영한 작은 정지 이미지를 보냅니다 — 장면이 형태를 갖춰 가는 모습을 보기에는 충분하지만, VAE로 디코딩되는 완성 클립에 비해 밋밋하고 흐릿합니다. 끔(기본값): 미리보기 없음. 비용이 없는 것은 아닙니다 — 매 스텝마다 깨끗한 잠재 표현을 계산하고 미리보기 프레임을 CPU로 복사합니다.";
+"On: each denoising step sends a small still built by projecting the latent straight to RGB — enough to see the image taking form, but flat and soft compared with the finished image, which is decoded by the VAE. Off (default): no preview." = "켬: 각 디노이징 스텝마다 잠재 표현을 RGB로 바로 투영한 작은 정지 이미지를 보냅니다 — 이미지가 형태를 갖춰 가는 모습을 보기에는 충분하지만, VAE로 디코딩되는 완성 이미지에 비해 밋밋하고 흐릿합니다. 끔(기본값): 미리보기 없음.";
 "No settings match “%@”" = "“%@”과(와) 일치하는 설정 없음";
 "Tool-call auto-correct" = "도구 호출 자동 수정";
 "Getting your model ready" = "모델 준비 중";

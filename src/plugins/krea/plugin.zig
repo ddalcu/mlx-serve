@@ -401,3 +401,11 @@ test "krea CFG: scale 1 is the prompt's own run, scale 0 the negative prompt's" 
     try testing.expect(try parity.maxAbsDiffF32(out[4], out[0], pack.stream) > 1e-3);
     try testing.expect(try parity.maxAbsDiffF32(out[4], out[1], pack.stream) > 1e-3);
 }
+
+test "krea: live preview emits one JPEG per denoise step when opted in" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try MediaPack(@This()).open(arena.allocator());
+    defer pack.close();
+    try pack.expectLivePreview(pack.fx.body);
+}

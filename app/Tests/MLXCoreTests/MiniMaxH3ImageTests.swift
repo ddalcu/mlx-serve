@@ -23,6 +23,7 @@ final class MiniMaxH3ImageTests: XCTestCase {
         XCTAssertEqual(preset.capabilityLabel, "Best for creating images")
         XCTAssertEqual(preset.defaultResolution.width, 2048)
         XCTAssertEqual(preset.defaultResolution.height, 2048)
+        XCTAssertTrue(preset.supportsLivePreview)
     }
 
     /// The server returns exactly the requested size (it generates on its own 32-pixel canvas and resizes back), so

@@ -1894,13 +1894,22 @@ body[data-workspace="chat"] .session-entry .nav-row.active {
   overflow-wrap: anywhere;
 }
 .image-progress {
-  width: min(240px, calc(100% - 32px));
+  width: min(90%, 380px);
   text-align: center;
   color: var(--text-secondary);
 }
 .image-progress progress {
-  width: 100%;
+  width: min(240px, 100%);
   accent-color: var(--accent);
+}
+#image-live-preview img {
+  display: block;
+  margin: 0 auto 12px;
+  width: min(240px, 100%);
+  height: auto;
+  max-height: 300px;
+  object-fit: contain;
+  border-radius: 6px;
 }
 .image-progress p {
   font-size: 0.75rem;

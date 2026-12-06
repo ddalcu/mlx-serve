@@ -368,7 +368,7 @@ function systemPrompt(baseUrl: string, models: Model[], tools: { function: { nam
 
 const REQUEST_FIELDS = `Request fields (JSON unless noted):
 POST /v1/chat/completions — model, messages[{role,content}], stream, max_tokens, temperature, top_p, top_k, tools, tool_choice, response_format, reasoning_effort or enable_thinking, stream_options.include_usage.
-POST /v1/images/generations — model, prompt, size ("1024x1024"), steps, seed, stream; mode:"edit"|"variation" with image (base64) and ref_images[]; returns {data:[{b64_json}]}.
+POST /v1/images/generations — model, prompt, size ("1024x1024"), steps, seed, stream; optional preview, preview_max_side; mode:"edit"|"variation" with image (base64) and ref_images[]; returns {data:[{b64_json}]}.
 POST /v1/images/edits — multipart/form-data, NOT JSON: model, prompt, image[] repeated once per reference file, size. Editors are maskless: no mask, n greater than 1, response_format:"url", output_format other than png, or stream:true. Omit stream or use false.
 POST /v1/audio/speech — model, input, optional ref_audio (base64 WAV), stream; returns audio/wav.
 POST /v1/audio/music-generations — model, prompt (style/genre/mood, required), lyrics, instrumental, duration_seconds (10–600; MiniMax maximum 360), vocal_language, bpm, seed, stream; returns audio/wav.
@@ -376,6 +376,6 @@ POST /v1/audio/sound-generations — model, prompt (required), duration_seconds 
 POST /v1/video/generations — model, prompt, width, height, num_frames, steps, seed, stream; optional preview, preview_frames, preview_max_side. LTX: pipeline, first_frame_image, last_frame_image, audio, cfg_scale, stg_scale. H3: turbo, fast, chain_windows, first_frame_image / last_frame_image or ref_images / ref_videos / ref_audios.
 POST /v1/embeddings — model, input (string or array), optional dimensions.
 POST /v1/load-model and /v1/unload-model — model (discovered ID or absolute path); these are API reference only, never browser tools.
-Media endpoints with stream:true emit SSE progress/complete/error events. Video progress can include JPEG base64 previews with preview:true.`;
+Media endpoints with stream:true emit SSE progress/complete/error events. Image and video progress can include JPEG base64 previews with preview:true.`;
 
 export { browserTools, chatImageReferences };
