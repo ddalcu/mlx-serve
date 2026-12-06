@@ -6,6 +6,7 @@ const std = @import("std");
 const abi = @import("../../abi/plugin.zig");
 const generation = @import("generation.zig");
 const fp8_grid = @import("../quant/fp8_block128_gemv.zig");
+const json_text = @import("../util/json_text.zig");
 
 pub const Object = std.json.ObjectMap;
 pub const Value = std.json.Value;
@@ -156,7 +157,7 @@ pub fn blockJson(q: abi.Quant) ![]u8 {
 
 /// Parses `config_json` into `arena`; the root object.
 pub fn parseRoot(arena: std.mem.Allocator, config_json: []const u8) error{ Malformed, NotObject }!Object {
-    const doc = std.json.parseFromSliceLeaky(Value, arena, config_json, .{}) catch return error.Malformed;
+    const doc = json_text.parseValue(arena, config_json) catch return error.Malformed;
     if (doc != .object) return error.NotObject;
     return doc.object;
 }
@@ -186,4 +187,14 @@ test "plugin json: rope_theta resolves through rope_parameters, later wins" {
     const a = arena.allocator();
     try testing.expectEqual(@as(f64, 5), try ropeTheta(try parseRoot(a, "{\"rope_theta\":1,\"rope_parameters\":{\"rope_theta\":5}}"), 9));
     try testing.expectEqual(@as(f64, 9), try ropeTheta(try parseRoot(a, "{}"), 9));
+}
+
+test "plugin json: parseRoot sanitizes bare Infinity, -Infinity and NaN" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const obj = try parseRoot(a, "{\"time_step_limit\":[0.0,Infinity],\"neg\":-Infinity,\"nan\":NaN,\"s\":\"Infinity NaN\"}");
+    try testing.expectEqualStrings("Infinity NaN", obj.get("s").?.string);
+    try testing.expectEqualStrings("NaN", obj.get("nan").?.string);
+    try testing.expectEqualStrings("-Infinity", obj.get("neg").?.string);
 }
