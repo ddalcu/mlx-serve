@@ -118,6 +118,91 @@ pub fn sortedGather(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: m
     return out;
 }
 
+const AFFINE_SOURCE = kernelSource("kernels/moe/moe_prefill_cuda_affine.cu");
+
+var affine_kernel: ?mlx.mlx_fast_cuda_kernel = null;
+var affine_engaged = false;
+/// Affine gathers served (the tests assert the path engaged).
+pub var affine_served: u64 = 0;
+
+/// The affine layouts this kernel takes: every width MLX packs, in groups of whole 32-value units. MLX's sorted
+/// expert GEMM is for the fp formats only; an affine bank's sorted gather is its per-pair mat-vec at any width.
+pub fn affineWidth(bits: u32, group: u32) bool {
+    return (bits >= 2 and bits <= 6 or bits == 8) and (group == 32 or group == 64 or group == 128);
+}
+
+/// `gather_qmm(x, w, s, z, rhs_indices=inds, sorted)` over an affine bank for bf16 rows: x [R, 1, K] or [R, K], w
+/// [E, N, K * bits / 32] uint32, scales and biases [E, N, K / group] of one float dtype, inds [R] uint32 sorted.
+/// Returns [R, 1, N] (x's rank), or null outside the kernel's envelope (MLX's gather serves).
+pub fn sortedGatherAffine(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, inds: mlx.mlx_array, bits: u32, group: u32) !?mlx.mlx_array {
+    if (!mlx.cudaAvailable() or !mlx.streamOnGpuDevice(s) or !affineWidth(bits, group)) return null;
+    if (mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(inds) != .uint32 or mlx.mlx_array_dtype(w) != .uint32) return null;
+    const sd = mlx.mlx_array_dtype(sc);
+    if (mlx.mlx_array_dtype(bi) != sd or (sd != .bfloat16 and sd != .float16 and sd != .float32)) return null;
+    const xs = mlx.getShape(x);
+    const ws = mlx.getShape(w);
+    const is = mlx.getShape(inds);
+    if (is.len != 1 or ws.len != 3 or (xs.len != 2 and !(xs.len == 3 and xs[1] == 1))) return null;
+    const R = is[0];
+    const K = xs[xs.len - 1];
+    const E = ws[0];
+    const N = ws[1];
+    const b: c_int = @intCast(bits);
+    const gs: c_int = @intCast(group);
+    if (xs[0] != R or ws[2] * 32 != K * b or !mlxTakesExpertPath(R, E)) return null;
+    if (@rem(K, BK) != 0 or @rem(N, BN) != 0) return null;
+    const ss = mlx.getShape(sc);
+    if (ss.len != 3 or ss[2] * gs != K or !std.mem.eql(c_int, ss, mlx.getShape(bi))) return null;
+
+    const kernel = affine_kernel orelse blk: {
+        const ins = [_][*:0]const u8{ "x", "w", "s", "z", "inds" };
+        const in_vec = mlx.mlx_vector_string_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_string_free(in_vec);
+        const outs = [_][*:0]const u8{"y"};
+        const out_vec = mlx.mlx_vector_string_new_data(&outs, 1);
+        defer _ = mlx.mlx_vector_string_free(out_vec);
+        const k = mlx.mlx_fast_cuda_kernel_new("msv_moe_prefill_affine", in_vec, out_vec, AFFINE_SOURCE, HEADER, true, sharedBytes());
+        if (k.ctx == null) return error.CudaKernelCreateFailed;
+        affine_kernel = k;
+        break :blk k;
+    };
+    const n_tiles = @divExact(N, BN);
+    const tiles_m = @divTrunc(R + BM - 1, BM);
+    const splits = std.math.clamp(@divTrunc(16384, n_tiles * E), 1, 8);
+    const c = mlx.mlx_fast_cuda_kernel_config_new();
+    defer mlx.mlx_fast_cuda_kernel_config_free(c);
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(c, &[_]c_int{ R, N }, 2, .bfloat16));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(c, THREADS * n_tiles, E, @min(splits, tiles_m)));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_thread_group(c, THREADS, 1, 1));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_dtype(c, "T", .bfloat16));
+    // MLX keys the compiled module by these alone: the scales' dtype has to be among them.
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_dtype(c, "S", sd));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "BITS", b));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "GS", gs));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "K", K));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "N", N));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "STG", STAGES));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "BDEP", PREFETCH));
+    const ins = [_]mlx.mlx_array{ x, w, sc, bi, inds };
+    const v = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(v);
+    var o = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(o);
+    try mlx.check(mlx.mlx_fast_cuda_kernel_apply(&o, kernel, v, c, s));
+    var y = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(y);
+    try mlx.check(mlx.mlx_vector_array_get(&y, o, 0));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    if (xs.len == 3) try mlx.check(mlx.mlx_reshape(&out, y, &[_]c_int{ R, 1, N }, 3, s)) else try mlx.check(mlx.mlx_reshape(&out, y, &[_]c_int{ R, N }, 2, s));
+    if (!affine_engaged) {
+        affine_engaged = true;
+        log.info("[moe] CUDA prefill expert GEMM engaged: affine {d}-bit g{d} K={d} N={d} experts={d}\n", .{ bits, group, K, N, E });
+    }
+    affine_served += 1;
+    return out;
+}
+
 var gu_kernels: [2]?mlx.mlx_fast_cuda_kernel = .{ null, null };
 var gu_engaged = false;
 /// Fused gate+up launches served (the tests assert the path engaged).
@@ -309,6 +394,117 @@ test "moe_prefill_cuda: the sorted expert GEMM is bit-identical to gather_qmm (n
         if (!same) std.debug.print("moe_prefill_cuda {s} K={d} N={d} rows={d}: differs from gather_qmm\n", .{ cs.mode, cs.k, cs.n, cs.rows });
         try testing.expect(same);
     }
+}
+
+/// `words` (rows of `k` codes, `from` bits each, MLX's little-endian bit stream) with every code in `to` bits.
+fn repack(a: std.mem.Allocator, words: []const u32, k: usize, from: u5, to: u5) ![]u32 {
+    const in_row = k * from / 32;
+    const out_row = k * to / 32;
+    const rows = words.len / in_row;
+    const out = try a.alloc(u32, rows * out_row);
+    @memset(out, 0);
+    for (0..rows) |r| for (0..k) |i| {
+        const at = i * from;
+        var code: u64 = words[r * in_row + at / 32] >> @intCast(at % 32);
+        if (at % 32 + from > 32) code |= @as(u64, words[r * in_row + at / 32 + 1]) << @intCast(32 - at % 32);
+        code &= (@as(u64, 1) << from) - 1;
+        out[r * out_row + i * to / 32] |= @as(u32, @intCast(code)) << @intCast(i * to % 32);
+    };
+    return out;
+}
+
+/// How far `a` is from `b`: the elements that differ, the largest difference and `b`'s largest magnitude.
+const Apart = struct { differing: usize, total: usize, worst: f32, largest: f32 };
+
+fn apart(s: mlx.mlx_stream, a: mlx.mlx_array, b: mlx.mlx_array) !Apart {
+    var af = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(af);
+    var bf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bf);
+    try mlx.check(mlx.mlx_astype(&af, a, .float32, s));
+    try mlx.check(mlx.mlx_astype(&bf, b, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(af));
+    try mlx.check(mlx.mlx_array_eval(bf));
+    const n = mlx.mlx_array_size(af);
+    const ap = (mlx.mlx_array_data_float32(af) orelse return error.TestUnexpectedResult)[0..n];
+    const bp = (mlx.mlx_array_data_float32(bf) orelse return error.TestUnexpectedResult)[0..n];
+    var out: Apart = .{ .differing = 0, .total = n, .worst = 0, .largest = 0 };
+    for (ap, bp) |x, y| {
+        if (x != y) out.differing += 1;
+        out.worst = @max(out.worst, @abs(x - y));
+        out.largest = @max(out.largest, @abs(y));
+    }
+    return out;
+}
+
+// Bar: at every width (2 to 6 and 8 bits; groups 32, 64, 128) the kernel against MLX's own gather on the same codes
+// stored in 8 bits, which rounds a dequantized weight once as this kernel does (at 4 bits its gather rounds another
+// way, so the 8-bit one is the reference for all): no output more than one bf16 step away, and under 0.5% of them a
+// step away at all (the two sum their products in f32 in their own order).
+test "moe_prefill_cuda: an affine expert GEMM at every width is MLX's 8-bit gather on the same codes, to a bf16 step" {
+    if (!mlx.cudaAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    const E: c_int = 32;
+    var seed: u64 = 40;
+    for ([_]u5{ 2, 3, 4, 5, 6, 8 }) |bits| for ([_]c_int{ 32, 64, 128 }) |group| for ([_][3]c_int{ .{ 2560, 640, 1300 }, .{ 640, 1280, 700 } }) |shape| {
+        const k = shape[0];
+        const n = shape[1];
+        const rows = shape[2];
+        seed += 1;
+        var key = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(key);
+        try mlx.check(mlx.mlx_random_key(&key, seed));
+        var wf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(wf);
+        try mlx.check(mlx.mlx_random_normal(&wf, &[_]c_int{ E, n, k }, 3, .bfloat16, 0, 0.05, key, s));
+        var q = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(q);
+        try mlx.check(mlx.mlx_quantize(&q, wf, mlx.mlx_optional_int.some(group), mlx.mlx_optional_int.some(bits), "affine", .{}, s));
+        var w = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w);
+        var sc = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sc);
+        var bi = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(bi);
+        try mlx.check(mlx.mlx_vector_array_get(&w, q, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&sc, q, 1));
+        try mlx.check(mlx.mlx_vector_array_get(&bi, q, 2));
+        try mlx.check(mlx.mlx_array_eval(w));
+        const words = mlx.mlx_array_data_uint32(w) orelse return error.TestUnexpectedResult;
+        const wide = try repack(a, words[0..@intCast(E * n * @divExact(k * bits, 32))], @intCast(k), bits, 8);
+        defer a.free(wide);
+        const w_wide = mlx.mlx_array_new_data(wide.ptr, &[_]c_int{ E, n, @divExact(k, 4) }, 3, .uint32);
+        defer _ = mlx.mlx_array_free(w_wide);
+        var x = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x);
+        try mlx.check(mlx.mlx_random_normal(&x, &[_]c_int{ rows, 1, k }, 3, .bfloat16, 0, 1, key, s));
+        const ids = try sortedIds(a, @intCast(rows), E, seed);
+        defer a.free(ids);
+        const inds = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{rows}, 1, .uint32);
+        defer _ = mlx.mlx_array_free(inds);
+
+        const before = affine_served;
+        const got = (try sortedGatherAffine(s, x, w, sc, bi, inds, bits, @intCast(group))) orelse return error.Declined;
+        defer _ = mlx.mlx_array_free(got);
+        try testing.expectEqual(before + 1, affine_served);
+        var ref = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref);
+        try mlx.check(mlx.mlx_gather_qmm(&ref, x, w_wide, sc, bi, .{}, inds, true, mlx.mlx_optional_int.some(group), mlx.mlx_optional_int.some(8), "affine", mlx.mlx_array_new(), true, s));
+        const d = try apart(s, got, ref);
+        const step = std.math.pow(f32, 2, @floor(@log2(d.largest)) - 7);
+        if (d.worst > step or d.differing * 200 > d.total)
+            std.debug.print("moe_prefill_cuda affine {d}-bit g{d} K={d} N={d} rows={d}: {d} of {d} outputs differ from MLX's 8-bit gather, by up to {d} (a step is {d})\n", .{ bits, group, k, n, rows, d.differing, d.total, d.worst, step });
+        try testing.expect(d.worst <= step);
+        try testing.expect(d.differing * 200 <= d.total);
+    };
+}
+
+// Bar: the kernel's own width check names every layout an affine bank ships in, and no other.
+test "moe_prefill_cuda: the affine kernel takes 2 to 6 and 8 bits in groups of 32, 64 and 128, and only those" {
+    for ([_]u32{ 2, 3, 4, 5, 6, 8 }) |bits| for ([_]u32{ 32, 64, 128 }) |group| try testing.expect(affineWidth(bits, group));
+    for ([_]u32{ 1, 7, 9, 16 }) |bits| try testing.expect(!affineWidth(bits, 64));
+    for ([_]u32{ 16, 48, 256 }) |group| try testing.expect(!affineWidth(3, group));
 }
 
 test "moe_prefill_cuda: below 4 rows per expert MLX's sorted mat-vec is bit-identical to its per-row one (nvfp4, mxfp8)" {

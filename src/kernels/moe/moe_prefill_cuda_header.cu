@@ -54,11 +54,14 @@ __device__ __forceinline__ void msv_expert_range(const uint32_t* inds, int R, ui
 // `wrow(r)` / `srow(r)` (codes, scales). Weights stream through registers BD 128-wide K stages ahead,
 // each warp load reading whole 64+ byte row pieces; the CTA turns a stage into one bf16 tile that
 // ldmatrix feeds to mma.m16n8k16, K in order, as qmm_sm80 does. Leaves smem free for the caller.
-template <int FMT, int K, int BD, int ST, typename T, typename ARow, typename WRow, typename SRow>
+// FMT 4 is an affine bank of AB bits in groups of AG (a multiple of 32): `srow(r)` is then the row's scales and
+// biases (`msv_affine_row`), and a thread takes 32 values at a time, AB whole words of the row's bit stream, so no
+// width splits a value across two loads. Each weight is its code times the scale plus the bias, rounded to T once.
+template <int FMT, int K, int BD, int ST, typename T, int AB = 4, int AG = 32, typename ARow, typename WRow, typename SRow>
 __device__ __forceinline__ void msv_expert_tile(uint8_t* smem, const uint32_t* lut, int mv, ARow arow, WRow wrow, SRow srow, float (&acc)[2][4][4]) {
   constexpr int BM = 64, BN = 128, KS = 128;
-  constexpr int BITS = FMT == 1 ? 8 : 4;
-  constexpr int GROUP = FMT == 3 ? 16 : 32;
+  constexpr int BITS = FMT == 4 ? AB : (FMT == 1 ? 8 : 4);
+  constexpr int GROUP = FMT == 4 ? AG : (FMT == 3 ? 16 : 32);
   constexpr int RB = KS * BITS / 8;
   constexpr int KT = K / KS;
   constexpr int A_ST = BM * KS * 2;
@@ -83,6 +86,7 @@ __device__ __forceinline__ void msv_expert_tile(uint8_t* smem, const uint32_t* l
   uint4 braw[BD][NL];
   uint32_t bsc[BD][NL];
   auto load_b = [&](int t, uint4 (&dst)[NL], uint32_t (&sc)[NL]) {
+    if constexpr (FMT != 4) {
     #pragma unroll
     for (int i = 0; i < NL; ++i) {
       const int r = (i * 256 + tid) / CPR;
@@ -90,6 +94,26 @@ __device__ __forceinline__ void msv_expert_tile(uint8_t* smem, const uint32_t* l
       const uint8_t* sp = srow(r) + (t * KS + cc * CV) / GROUP;
       if constexpr (FMT == 3) sc[i] = __ldcg(reinterpret_cast<const unsigned short*>(sp));
       else sc[i] = __ldcg(sp);
+    }
+    }
+  };
+  // Unit i: 32 values of B row (i * 256 + tid) / 4, their scale and bias as two T side by side.
+  constexpr int WPU = FMT == 4 ? BITS : 1;
+  uint32_t araw[BD][2][WPU];
+  uint32_t asz[BD][2];
+  auto load_q = [&](int t, uint32_t (&dst)[2][WPU], uint32_t (&sz)[2]) {
+    if constexpr (FMT == 4) {
+      #pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const int id = i * 256 + tid, r = id >> 2, u = id & 3;
+        const uint32_t* wp = reinterpret_cast<const uint32_t*>(wrow(r)) + (long)t * (4 * BITS) + u * BITS;
+        #pragma unroll
+        for (int j = 0; j < WPU; ++j) dst[i][j] = __ldcg(wp + j);
+        const auto sz_row = srow(r);
+        const int g = (t * KS + u * 32) / GROUP;
+        const __nv_bfloat162 p = __floats2bfloat162_rn(static_cast<float>(sz_row.s[g]), static_cast<float>(sz_row.z[g]));
+        sz[i] = *reinterpret_cast<const uint32_t*>(&p);
+      }
     }
   };
   #pragma unroll
@@ -101,7 +125,10 @@ __device__ __forceinline__ void msv_expert_tile(uint8_t* smem, const uint32_t* l
   #pragma unroll
   for (int i = 0; i < ST - 1; ++i) { if (i < KT) load_a(i); msv_commit(); }
   #pragma unroll
-  for (int i = 0; i < BD; ++i) if (i < KT) load_b(i, braw[i], bsc[i]);
+  for (int i = 0; i < BD; ++i) if (i < KT) {
+    if constexpr (FMT == 4) load_q(i, araw[i], asz[i]);
+    else load_b(i, braw[i], bsc[i]);
+  }
   for (int t0 = 0; t0 < KT; t0 += BD) {
     #pragma unroll
     for (int j = 0; j < BD; ++j) {
@@ -111,6 +138,35 @@ __device__ __forceinline__ void msv_expert_tile(uint8_t* smem, const uint32_t* l
         __syncthreads();
         if (t + ST - 1 < KT) load_a(t + ST - 1);
         msv_commit();
+        if constexpr (FMT == 4) {
+          #pragma unroll
+          for (int i = 0; i < 2; ++i) {
+            const int id = i * 256 + tid, r = id >> 2, u = id & 3;
+            const uint32_t* w = araw[j][i];
+            const __nv_bfloat162 sz = *reinterpret_cast<const __nv_bfloat162*>(&asz[j][i]);
+            const float fs = __bfloat162float(sz.x), fz = __bfloat162float(sz.y);
+            uint32_t out[16];
+            #pragma unroll
+            for (int v = 0; v < 16; ++v) {
+              float q[2];
+              #pragma unroll
+              for (int h = 0; h < 2; ++h) {
+                const int off = (2 * v + h) * BITS, wi = off >> 5, sh = off & 31;
+                uint32_t c = w[wi] >> sh;
+                if (sh + BITS > 32) c |= w[wi + 1] << (32 - sh);
+                q[h] = static_cast<float>(c & ((1u << BITS) - 1u));
+              }
+              const __nv_bfloat162 p = __floats2bfloat162_rn(q[0] * fs + fz, q[1] * fs + fz);
+              out[v] = *reinterpret_cast<const uint32_t*>(&p);
+            }
+            #pragma unroll
+            for (int q4 = 0; q4 < 4; ++q4) {
+              const int c = u * 4 + q4;
+              *reinterpret_cast<uint4*>(sw + r * 256 + ((c ^ (r & 7)) << 4)) = make_uint4(out[4 * q4], out[4 * q4 + 1], out[4 * q4 + 2], out[4 * q4 + 3]);
+            }
+          }
+          if (t + BD < KT) load_q(t + BD, araw[j], asz[j]);
+        } else {
         // The product of two bf16 values is exact here, so the bf16x2 multiply rounds it as qmm_sm80's does.
         #pragma unroll
         for (int i = 0; i < NL; ++i) {
@@ -146,6 +202,7 @@ __device__ __forceinline__ void msv_expert_tile(uint8_t* smem, const uint32_t* l
           }
         }
         if (t + BD < KT) load_b(t + BD, braw[j], bsc[j]);
+        }
         __syncthreads();
         if (wm * 32 < mv) {
           const uint8_t* at = sa + (t % ST) * A_ST;
@@ -180,6 +237,28 @@ __device__ __forceinline__ void msv_expert_tile(uint8_t* smem, const uint32_t* l
     }
   }
   __syncthreads();
+}
+// An affine row's group scales and biases, in the bank's float dtype.
+template <typename S>
+struct msv_affine_row {
+  const S* s;
+  const S* z;
+};
+// The accumulators of one BM x 128 tile to y rows [r0, r0 + mv), columns [col0, col0 + 128) of N, rounded to bf16.
+__device__ __forceinline__ void msv_tile_store(__nv_bfloat16* y, const float (&acc)[2][4][4], int r0, int mv, long N, int col0) {
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, wm = warp >> 2, wn = warp & 3;
+  #pragma unroll
+  for (int a = 0; a < 2; ++a)
+    #pragma unroll
+    for (int j = 0; j < 4; ++j)
+      #pragma unroll
+      for (int hlf = 0; hlf < 2; ++hlf) {
+        const int row = wm * 32 + a * 16 + hlf * 8 + (lane >> 2);
+        if (row < mv) {
+          const int col = col0 + wn * 32 + j * 8 + (lane & 3) * 2;
+          *reinterpret_cast<__nv_bfloat162*>(y + (long)(r0 + row) * N + col) = __floats2bfloat162_rn(acc[a][j][2 * hlf], acc[a][j][2 * hlf + 1]);
+        }
+      }
 }
 // Code -> bf16 table after the tiles: nvfp4 maps a byte to two bf16 (low nibble first), mxfp8 to one.
 template <int FMT, int ST>

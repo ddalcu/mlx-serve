@@ -8,8 +8,13 @@ const std = @import("std");
 const builtin = @import("builtin");
 const mlx = @import("../../mlx/ffi.zig");
 
-/// One read's staging buffer: page-aligned (the page allocator), a multiple of every page size.
-const stage_bytes: usize = 8 << 20;
+/// Per-worker staging buffer: page-aligned (the page allocator), a multiple of every page size.
+const stage_bytes: usize = 4 << 20;
+/// Stack staging ceiling for tiny tensors (norms, biases, scales) to avoid per-tensor mmap/munmap.
+const small_stage_bytes: usize = 32 << 10;
+/// Tensors at or above this size fan out across `parallel_workers` concurrent `pread` calls (>= 2 MiB/worker).
+const parallel_threshold: usize = 8 << 20;
+const parallel_workers: usize = 4;
 
 /// The reader's state, freed by MLX (`free`) once no array it loaded needs it. C allocator: MLX may free it
 /// from an IO thread.
@@ -35,36 +40,120 @@ const Desc = struct {
         return d;
     }
 
-    /// `buf.len` bytes at `off` through a page-aligned stage: macOS honours F_NOCACHE only for page-aligned
-    /// reads (offset, length and destination), and safetensors offsets and MLX buffers are not aligned.
-    fn readAt(d: *const Desc, buf: []u8, off: u64) void {
+    fn preadAligned(d: *const Desc, dst: [*]u8, len: usize, need: usize, off: u64) void {
+        var got: usize = 0;
+        while (got < need) {
+            const n = std.c.pread(d.fd, dst + got, len - got, @intCast(off + got));
+            if (n < 0) {
+                if (std.c._errno().* == @backingInt(std.posix.E.INTR)) continue;
+                std.debug.panic("nocache reader: {s}: pread of {d} B at {d} failed, errno {d}", .{ d.label, len - got, off + got, std.c._errno().* });
+            }
+            if (n == 0) std.debug.panic("nocache reader: {s}: short read at {d} ({d} B file)", .{ d.label, off + got, d.size });
+            got += @intCast(n);
+        }
+    }
+
+    /// Isolated (`noinline`) so non-tiny `readRange` calls never reserve a 32 KiB frame on MLX's pthread stack.
+    noinline fn readSmall(d: *const Desc, buf: []u8, off: u64, a0: u64, need: usize, page_usize: usize) void {
+        var stack_stage: [small_stage_bytes]u8 align(16384) = undefined;
+        const len = std.mem.alignForward(usize, need, page_usize);
+        d.preadAligned(&stack_stage, len, need, a0);
+        const s0: usize = @intCast(off - a0);
+        @memcpy(buf, stack_stage[s0..][0..buf.len]);
+    }
+
+    /// Single-threaded uncached read of `buf.len` bytes at `off` into `buf`.
+    /// macOS honours F_NOCACHE only for page-aligned reads (offset, length and destination).
+    fn readRange(d: *const Desc, buf: []u8, off: u64) void {
         if (buf.len == 0) return;
-        const page: u64 = std.heap.pageSize();
-        const stage = std.heap.page_allocator.alloc(u8, stage_bytes) catch
-            std.debug.panic("nocache reader: {s}: no {d} B staging buffer", .{ d.label, stage_bytes });
-        defer std.heap.page_allocator.free(stage);
+        const page_usize = std.heap.pageSize();
+        const page: u64 = page_usize;
+
+        const a0_first = off - off % page;
+        const span_first = (off + buf.len) - a0_first;
+        if (page <= 16384 and span_first <= small_stage_bytes) {
+            d.readSmall(buf, off, a0_first, @intCast(span_first), page_usize);
+            return;
+        }
+
+        const alloc_len = @min(stage_bytes, std.mem.alignForward(usize, @intCast(@min(span_first, stage_bytes)), page_usize));
+        var stage: ?[]u8 = null;
+        defer if (stage) |s| std.heap.page_allocator.free(s);
+
         var pos = off;
         const end = off + buf.len;
         var out: usize = 0;
         while (pos < end) {
-            const a0 = pos - pos % page;
-            const want_end = @min(end, a0 + stage_bytes);
-            const need: usize = @intCast(want_end - a0);
-            const len = std.mem.alignForward(usize, need, @intCast(page));
-            var got: usize = 0;
-            while (got < need) {
-                const n = std.c.pread(d.fd, stage[got..].ptr, len - got, @intCast(a0 + got));
-                if (n < 0) {
-                    if (std.c._errno().* == @backingInt(std.posix.E.INTR)) continue;
-                    std.debug.panic("nocache reader: {s}: pread of {d} B at {d} failed, errno {d}", .{ d.label, len - got, a0 + got, std.c._errno().* });
-                }
-                if (n == 0) std.debug.panic("nocache reader: {s}: short read at {d} ({d} B file)", .{ d.label, a0 + got, d.size });
-                got += @intCast(n);
+            const rem: usize = @intCast(end - pos);
+            if (pos % page == 0 and @intFromPtr(buf.ptr + out) % page_usize == 0 and rem >= page_usize) {
+                const direct_len = @min(stage_bytes, rem - (rem % page_usize));
+                d.preadAligned(buf.ptr + out, direct_len, direct_len, pos);
+                out += direct_len;
+                pos += direct_len;
+                continue;
             }
+            const s = stage orelse blk: {
+                const buf_stage = std.heap.page_allocator.alloc(u8, alloc_len) catch
+                    std.debug.panic("nocache reader: {s}: no {d} B staging buffer", .{ d.label, alloc_len });
+                stage = buf_stage;
+                break :blk buf_stage;
+            };
+            const a0 = pos - pos % page;
+            const want_end = @min(end, a0 + alloc_len);
+            const need: usize = @intCast(want_end - a0);
+            const len = std.mem.alignForward(usize, need, page_usize);
+            d.preadAligned(s.ptr, len, need, a0);
             const s0: usize = @intCast(pos - a0);
-            @memcpy(buf[out..][0 .. need - s0], stage[s0..need]);
+            @memcpy(buf[out..][0 .. need - s0], s[s0..need]);
             out += need - s0;
             pos = want_end;
+        }
+    }
+
+    /// `buf.len` bytes at `off` through page-aligned uncached reads; large tensors fan out across
+    /// `parallel_workers` threads so NVMe queue depth saturates multi-GB/s Apple Silicon SSDs.
+    fn readAt(d: *const Desc, buf: []u8, off: u64) void {
+        if (buf.len == 0) return;
+        if (buf.len < parallel_threshold) {
+            d.readRange(buf, off);
+            return;
+        }
+
+        const page: u64 = std.heap.pageSize();
+        const chunk_raw = buf.len / parallel_workers;
+        var slices: [parallel_workers]struct { buf: []u8, off: u64 } = undefined;
+        var n_slices: usize = 0;
+        var cur_out: usize = 0;
+        for (0..parallel_workers) |i| {
+            if (cur_out >= buf.len) break;
+            const slice_off = off + cur_out;
+            var next_out = if (i + 1 == parallel_workers) buf.len else @min(buf.len, cur_out + chunk_raw);
+            if (next_out < buf.len) {
+                const aligned_off = std.mem.alignForward(u64, off + next_out, page);
+                next_out = @min(buf.len, @as(usize, @intCast(aligned_off - off)));
+            }
+            if (next_out <= cur_out) continue;
+            slices[n_slices] = .{ .buf = buf[cur_out..next_out], .off = slice_off };
+            n_slices += 1;
+            cur_out = next_out;
+        }
+
+        if (n_slices <= 1) {
+            d.readRange(buf, off);
+            return;
+        }
+
+        var threads: [parallel_workers - 1]?std.Thread = @splat(null);
+        for (1..n_slices) |i| {
+            threads[i - 1] = std.Thread.spawn(.{ .stack_size = 256 << 10 }, Desc.readRange, .{ d, slices[i].buf, slices[i].off }) catch null;
+        }
+        d.readRange(slices[0].buf, slices[0].off);
+        for (1..n_slices) |i| {
+            if (threads[i - 1]) |th| {
+                th.join();
+            } else {
+                d.readRange(slices[i].buf, slices[i].off);
+            }
         }
     }
 };
@@ -183,4 +272,50 @@ test "nocache reader: tensors load byte-identical to MLX's own reader, across un
         try t.expectEqual(n, mlx.mlx_array_size(b));
         try t.expectEqualSlices(u8, mlx.mlx_array_data_uint8(a).?[0..n], mlx.mlx_array_data_uint8(b).?[0..n]);
     }
+}
+
+test "nocache reader: Desc.readAt matches across stack, medium, and parallel multi-threaded paths" {
+    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const t = std.testing;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = t.tmpDir(.{});
+    defer td.cleanup();
+
+    const total_len: usize = (10 << 20) + 777;
+    const image = try t.allocator.alloc(u8, total_len);
+    defer t.allocator.free(image);
+    for (image, 0..) |*b, i| b.* = @truncate((i *% 2654435761) >> 7);
+    try td.dir.writeFile(io, .{ .sub_path = "blob.bin", .data = image });
+
+    var path_buf: [512]u8 = undefined;
+    const dir = path_buf[0..try td.dir.realPath(io, &path_buf)];
+    const path = try std.fmt.allocPrintSentinel(t.allocator, "{s}/blob.bin", .{dir}, 0);
+    defer t.allocator.free(path);
+
+    const d = try Desc.open(path);
+    defer free(d);
+
+    const cases = [_]struct { off: usize, len: usize }{
+        .{ .off = 0, .len = 0 },
+        .{ .off = 13, .len = 3 },
+        .{ .off = 4093, .len = 5000 },
+        .{ .off = 777, .len = 128 << 10 },
+        .{ .off = 123, .len = stage_bytes + 4099 },
+        .{ .off = 0, .len = total_len },
+        .{ .off = 12345, .len = parallel_threshold + 54321 },
+        .{ .off = total_len - (parallel_threshold + 111), .len = parallel_threshold + 111 },
+    };
+
+    for (cases) |c| {
+        const got = try t.allocator.alloc(u8, c.len);
+        defer t.allocator.free(got);
+        d.readAt(got, c.off);
+        try t.expectEqualSlices(u8, image[c.off..][0..c.len], got);
+    }
+
+    // Page-aligned destination at offset 0 exercises the direct zero-copy pread path.
+    const aligned_got = try std.heap.page_allocator.alloc(u8, total_len);
+    defer std.heap.page_allocator.free(aligned_got);
+    d.readAt(aligned_got, 0);
+    try t.expectEqualSlices(u8, image, aligned_got);
 }

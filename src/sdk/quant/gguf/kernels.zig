@@ -4,6 +4,7 @@ const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const device = @import("../../../mlx/device.zig");
 const quants = @import("quants.zig");
+const cuda = @import("cuda.zig");
 pub const GgmlType = quants.GgmlType;
 
 pub const Error = error{ UnsupportedType, BadShape, MetalKernelCompileFailed, MetalKernelBadOutputCount };
@@ -76,7 +77,7 @@ pub const TILE_MAX_ROWS = 384;
 /// The emitters, the decoder of one type and its codebooks: MLX hashes a
 /// kernel's whole source on every dispatch (~6 us for the 90 KB of every
 /// table and decoder together, measured), so a kernel carries only its own.
-pub fn headerFor(comptime ty: GgmlType) [:0]const u8 {
+pub fn blocksFor(comptime ty: GgmlType) [:0]const u8 {
     const parts: []const []const u8 = switch (ty) {
         .q4_0, .q4_1, .q5_0, .q5_1 => &.{"blocks/q4_legacy"},
         .q8_0 => &.{"blocks/q8_0"},
@@ -91,9 +92,14 @@ pub fn headerFor(comptime ty: GgmlType) [:0]const u8 {
         .iq1_s, .iq1_m => &.{ "tables/iq1s_grid_gpu", "blocks/iq1" },
         else => unreachable,
     };
-    comptime var h: [:0]const u8 = @embedFile("metal/blocks/common.h");
+    comptime var h: [:0]const u8 = "";
     inline for (parts) |p| h = h ++ @embedFile("metal/" ++ p ++ ".h");
     return h;
+}
+
+/// The emitters and helpers of the Metal dialect, in front of the type's own decoders.
+pub fn headerFor(comptime ty: GgmlType) [:0]const u8 {
+    return @embedFile("metal/blocks/common.h") ++ blocksFor(ty);
 }
 
 /// The matrix units' tensor ops, for `gather_nax`.
@@ -190,7 +196,7 @@ fn colsServes(ty: GgmlType, in: c_int, per: c_int) bool {
 
 /// An IQ type's codebook, read at data-dependent indices: from `constant` memory those reads serialize, so the
 /// matvec and tile kinds stage it in threadgroup memory first (as ggml's own Metal kernels do).
-fn gridOf(ty: GgmlType) ?struct { table: []const u8, elem: []const u8, len: u32, halves: bool = false, halves4: bool = false } {
+pub fn gridOf(ty: GgmlType) ?struct { table: []const u8, elem: []const u8, len: u32, halves: bool = false, halves4: bool = false } {
     // IQ1's 8 KB grid stays in `constant`: staged, it costs the tile kernels more occupancy than its reads cost. The
     // IQ2/IQ3 grids stage as half4 (exact): a lookup skips the byte unpack; IQ2_S's 1024-entry table stays uint64_t so
     // it fits beside `gather_nax`'s 18 KB staging tile in 32 KB threadgroup memory.
@@ -231,6 +237,11 @@ fn prelude(comptime ty: GgmlType, comptime slice: bool) [:0]const u8 {
     else
         std.fmt.comptimePrint(@embedFile("metal/kernels/deq_at.fmt.metal"), .{name});
     return std.fmt.comptimePrint(@embedFile("metal/kernels/prelude.fmt.metal"), .{ ty.blockElems(), ty.blockBytes(), if (sliced) 32 else ty.unitElems(), tileRows(ty), TILE_TOKENS }) ++ deq_at;
+}
+
+/// `prelude` for a kernel on the type's own units: the CUDA arm shares it (the shim spells `uint`).
+pub fn preludeFor(comptime ty: GgmlType) [:0]const u8 {
+    return prelude(ty, false);
 }
 
 /// The kinds built on 32-weight units (the decode gather keeps a wide unit's own matvec, the proof tapes' order).
@@ -478,6 +489,34 @@ pub fn gatherLinear(info: Info, x: mlx.mlx_array, w: mlx.mlx_array, lhs_idx: mlx
     defer _ = mlx.mlx_array_free(ids);
     try mlx.check(mlx.mlx_astype(&ids, rhs_idx, .uint32, s));
 
+    // CUDA: sorted prefill rows straight off the compressed bank, no bf16 copy of it (a copy pushes a model that
+    // nearly fills VRAM into managed-memory paging). Gathered rows are read through `lhs_idx` in the kernel.
+    if (!mlx.metalKernelsAvailable() and sorted and (xdiv == 1 or lhs_idx.ctx != null) and n_out >= 64 and cuda.mmaServes(ty, in, rows, mlx.mlx_array_dtype(x))) {
+        var runs: [2]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new() };
+        defer for (runs) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        const bm = cuda.mmaTileRows(n_out, ws[0]);
+        try runStarts(ids, ws[0], bm, &runs, s);
+        var x2 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x2);
+        var lhs32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(lhs32);
+        if (lhs_idx.ctx != null) {
+            try mlx.check(mlx.mlx_reshape(&x2, x, &[_]c_int{ x_rows, in }, 2, s));
+            var lhs_flat = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(lhs_flat);
+            try mlx.check(mlx.mlx_reshape(&lhs_flat, lhs_idx, &[_]c_int{n_out}, 1, s));
+            try mlx.check(mlx.mlx_astype(&lhs32, lhs_flat, .uint32, s));
+        } else try mlx.check(mlx.mlx_reshape(&x2, x_in, &[_]c_int{ n_out, in }, 2, s));
+        const y2 = try cuda.gatherMma(ty, x2, w, runs[0], runs[1], if (lhs_idx.ctx != null) lhs32 else null, in, ws[2], rows, ws[0], bm, s);
+        defer _ = mlx.mlx_array_free(y2);
+        var y = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(y);
+        try mlx.check(mlx.mlx_reshape(&y, y2, &out_shape, os.len + 2, s));
+        return y;
+    }
+
     // On NAX Macs, the matrix-unit gather reads quantized weights directly without materializing a BF16 bank;
     // run it ahead of `dequant_bank` (which stays the non-NAX prefill path).
     if (sorted and xdiv == 1 and n_out >= @max(64, NAX_PAIRS_PER_EXPERT * ws[0]) and naxGathers(rows, in, mlx.mlx_array_dtype(x))) {
@@ -526,7 +565,7 @@ pub fn gatherLinear(info: Info, x: mlx.mlx_array, w: mlx.mlx_array, lhs_idx: mlx
     // The tile kernel pays one weight decode per (expert, token tile) but runs
     // few threadgroups; it wins once an expert averages a whole 8-token group
     // per tile (256 experts: ~256 prompt tokens, measured, see bench).
-    if (xdiv == 1 and n_out >= 8 * ws[0] and @mod(rows, tileRows(ty)) == 0) {
+    if (mlx.metalKernelsAvailable() and xdiv == 1 and n_out >= 8 * ws[0] and @mod(rows, tileRows(ty)) == 0) {
         var x2 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(x2);
         try mlx.check(mlx.mlx_reshape(&x2, x_in, &[_]c_int{ n_out, in }, 2, s));
@@ -539,6 +578,11 @@ pub fn gatherLinear(info: Info, x: mlx.mlx_array, w: mlx.mlx_array, lhs_idx: mlx
         errdefer _ = mlx.mlx_array_free(y);
         try mlx.check(mlx.mlx_reshape(&y, y2, &out_shape, os.len + 2, s));
         return y;
+    }
+
+    if (!mlx.metalKernelsAvailable()) {
+        if (!cuda.serves(ty)) return error.UnsupportedType;
+        return cuda.gather(ty, x_in, w, ids, in, ws[2], rows, n_out, xdiv, out_shape[0 .. os.len + 2], s);
     }
 
     const groups = @divFloor(rows + GATHER_RPT * GATHER_SIMDGROUPS - 1, GATHER_RPT * GATHER_SIMDGROUPS);
@@ -701,6 +745,9 @@ fn pairsOf(ty: GgmlType, x: mlx.mlx_array, w: mlx.mlx_array, rhs_idx: mlx.mlx_ar
 /// lhs indices. Null where `gatherLinear` would not run its matvec (prefill-sized pair counts), or the banks differ.
 pub fn gatherSwiGLU(gate: Info, up: Info, x: mlx.mlx_array, wg: mlx.mlx_array, wu: mlx.mlx_array, rhs_idx: mlx.mlx_array, sigtab: mlx.mlx_array, s: mlx.mlx_stream) !?mlx.mlx_array {
     const ty = gate.ty;
+    // Declining lets the caller run the two gathers and the activation instead, which `gatherLinear` serves on both backends.
+    const on_cuda = !mlx.metalKernelsAvailable();
+    if (on_cuda and !cuda.swigluFusable(ty)) return null;
     if (up.ty != ty or !ty.isQuantized() or gate.tiled != null or up.tiled != null) return null;
     const dt = mlx.mlx_array_dtype(x);
     if (dt != .bfloat16 and dt != .float16) return null;
@@ -713,8 +760,9 @@ pub fn gatherSwiGLU(gate: Info, up: Info, x: mlx.mlx_array, wg: mlx.mlx_array, w
     var ids = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ids);
     try mlx.check(mlx.mlx_astype(&ids, rhs_idx, .uint32, s));
-    const groups = @divFloor(p.rows + GATHER_RPT * GATHER_SIMDGROUPS - 1, GATHER_RPT * GATHER_SIMDGROUPS);
     const nd = mlx.getShape(rhs_idx).len + 2;
+    if (on_cuda) return try cuda.gatherSwiGLU(ty, x, wg, wu, ids, sigtab, p.in, ws[2], p.rows, p.n_out, xdiv, p.out_shape[0..nd], s);
+    const groups = @divFloor(p.rows + GATHER_RPT * GATHER_SIMDGROUPS - 1, GATHER_RPT * GATHER_SIMDGROUPS);
     return try apply(try kernel(.gather_swiglu, ty), &.{ x, wg, wu, ids, sigtab }, p.out_shape[0..nd], dt, .{ SIMD_WIDTH, GATHER_SIMDGROUPS * groups, p.n_out }, .{ SIMD_WIDTH, GATHER_SIMDGROUPS, 1 }, &(layoutConsts(ty, p.in, ws[2]) ++ [_]Const{ .{ "N", p.rows }, .{ "RPT", GATHER_RPT }, .{ "XDIV", xdiv } }), s);
 }
 
@@ -775,6 +823,7 @@ pub fn gatherDownReduce(info: Info, x: mlx.mlx_array, w: mlx.mlx_array, rhs_idx:
         return try apply(try kernel(.gather_down_reduce_shared, ty), &.{ x, w, ids, wts_t, sh.down, sh.logit }, out_shape[0..is.len], dt, .{ SIMD_WIDTH, GATHER_DOWN_SG * groups, tokens }, .{ SIMD_WIDTH, GATHER_DOWN_SG, 1 }, &consts, s);
     }
     return try apply(try kernel(.gather_down_reduce, ty), &.{ x, w, ids, wts_t }, out_shape[0..is.len], dt, .{ SIMD_WIDTH, GATHER_DOWN_SG * groups, tokens }, .{ SIMD_WIDTH, GATHER_DOWN_SG, 1 }, &consts, s);
+
 }
 
 /// A sorted MoE call's gate and up on the matrix units with the clipped SwiGLU fused: x [n, (1,) in] each pair's row
@@ -808,12 +857,25 @@ pub fn gatherNaxSwiGLU(gate: Info, up: Info, x: mlx.mlx_array, wg: mlx.mlx_array
 /// w [rows, row_bytes] -> [rows, in_features] in `dtype`.
 pub fn dequantize(ty: GgmlType, w: mlx.mlx_array, dtype: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
     const g = try geometry(ty, w);
+    if (cuda.serves(ty)) return cuda.dequantize(ty, w, g.in, g.row_bytes, g.rows, dtype, s);
     const n_units = g.rows * @divExact(g.in, @as(c_int, @intCast(ty.unitElems())));
     return apply(try kernel(.dequant, ty), &.{w}, &.{ g.rows, g.in }, dtype, .{ n_units, 1, 1 }, .{ @min(n_units, 64), 1, 1 }, &layoutConsts(ty, g.in, g.row_bytes), s);
 }
 
+/// Whether THIS backend has kernels for `ty`: Metal serves every type, CUDA the ported decoders.
+pub fn available(ty: GgmlType) bool {
+    return mlx.metalKernelsAvailable() or cuda.serves(ty);
+}
+
+/// Whether this backend serves GGUFs at all: Metal every type, CUDA the ported decoders, nothing else.
+/// A file holding a type the backend has no decoder for is declined by name (`meta.unsupportedReason`).
+pub fn backendHasKernels() bool {
+    return mlx.metalKernelsAvailable() or mlx.cudaAvailable();
+}
+
 /// x [..., in_features] times w^T -> [..., rows], straight off the blocks.
 pub fn matvec(ty: GgmlType, x: mlx.mlx_array, w: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
+    if (cuda.serves(ty)) return cudaMatvec(ty, x, w, s);
     const g = try geometry(ty, w);
     const xs = mlx.getShape(x);
     var out_shape: [8]c_int = undefined;
@@ -827,6 +889,18 @@ pub fn matvec(ty: GgmlType, x: mlx.mlx_array, w: mlx.mlx_array, s: mlx.mlx_strea
     const groups = @divFloor(g.rows + rpt * SIMDGROUPS - 1, rpt * SIMDGROUPS);
     const k = try kernel(if (cols) .matvec_cols else .matvec, ty);
     return apply(k, &.{ x, w }, out_shape[0..xs.len], mlx.mlx_array_dtype(x), .{ SIMD_WIDTH, SIMDGROUPS * groups, @divExact(m, per) }, .{ SIMD_WIDTH, SIMDGROUPS, 1 }, &(layoutConsts(ty, g.in, g.row_bytes) ++ [_]Const{ .{ "N", g.rows }, .{ "M", per }, .{ "RPT", rpt } }), s);
+}
+
+/// `matvec` on CUDA: same geometry, the kernel from `cuda.zig`.
+fn cudaMatvec(ty: GgmlType, x: mlx.mlx_array, w: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
+    const g = try geometry(ty, w);
+    const xs = mlx.getShape(x);
+    var out_shape: [8]c_int = undefined;
+    if (xs.len == 0 or xs.len > out_shape.len or xs[xs.len - 1] != g.in) return error.BadShape;
+    @memcpy(out_shape[0 .. xs.len - 1], xs[0 .. xs.len - 1]);
+    out_shape[xs.len - 1] = g.rows;
+    const m: c_int = @intCast(@divExact(mlx.mlx_array_size(x), @as(usize, @intCast(g.in))));
+    return cuda.matvec(ty, x, w, g.in, g.row_bytes, g.rows, m, out_shape[0..xs.len], s);
 }
 
 /// Weight rows per simdgroup of the matvec (`cols`: the column kernel) for `per` activation rows into `n` outputs;
@@ -956,7 +1030,7 @@ pub fn linear(info: Info, x: mlx.mlx_array, w: mlx.mlx_array, s: mlx.mlx_stream)
         try mlx.check(mlx.mlx_reshape(&xt, swapped, xs.ptr, xs.len, s));
     }
     const xin = if (info.tiled != null) xt else x;
-    if (m <= MATVEC_MAX_ROWS) return matvec(info.ty, xin, w, s);
+    if (m <= MATVEC_MAX_ROWS and (mlx.metalKernelsAvailable() or cuda.serves(info.ty))) return matvec(info.ty, xin, w, s);
 
     var x2 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(x2);
@@ -976,6 +1050,14 @@ pub fn linear(info: Info, x: mlx.mlx_array, w: mlx.mlx_array, s: mlx.mlx_stream)
 
 /// x [m, in] for m past the matvec range.
 fn wide(ty: GgmlType, x: mlx.mlx_array, w: mlx.mlx_array, rows: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    // CUDA: the tiled int8 GEMM where it serves (opt-in, lossy), else materialize + MLX's GEMM.
+    if (!mlx.metalKernelsAvailable()) {
+        const g = try geometry(ty, w);
+        const m = mlx.getShape(x)[0];
+        if (cuda.mmqServes(ty, g.in, m))
+            return cuda.mmq(ty, x, w, g.in, g.row_bytes, g.rows, m, &[_]c_int{ m, g.rows }, s);
+        return dequantMatmul(ty, x, w, s);
+    }
     if (mlx.getShape(x)[0] > TILE_MAX_ROWS or @mod(rows, tileRows(ty)) != 0) return dequantMatmul(ty, x, w, s);
     return matmat(ty, x, w, s);
 }
@@ -1025,30 +1107,34 @@ fn readF32(arr: mlx.mlx_array, n: usize) ![]const f32 {
     return (mlx.mlx_array_data_float32(arr) orelse return error.BadShape)[0..n];
 }
 
-test "GPU dequant equals the CPU reference for every type" {
-    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+test "GPU dequant equals the CPU reference for every type this backend serves" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.mlx_default_gpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     inline for (all_types) |ty| {
-        const w = try TestWeight.init(ty);
-        defer w.deinit();
-        const got = try dequantize(ty, w.arr, .float32, s);
-        defer _ = mlx.mlx_array_free(got);
-        for (try readF32(got, w.ref.len), w.ref, 0..) |g, r, i| {
-            if (!std.math.approxEqRel(f32, r, g, 1e-5)) {
-                std.debug.print("{s}[{d}]: gpu {d} cpu {d}\n", .{ @tagName(ty), i, g, r });
-                return error.TestUnexpectedResult;
+        if (available(ty)) {
+            const w = try TestWeight.init(ty);
+            defer w.deinit();
+            const got = try dequantize(ty, w.arr, .float32, s);
+            defer _ = mlx.mlx_array_free(got);
+            for (try readF32(got, w.ref.len), w.ref, 0..) |g, r, i| {
+                if (!std.math.approxEqRel(f32, r, g, 1e-5)) {
+                    std.debug.print("{s}[{d}]: gpu {d} cpu {d}\n", .{ @tagName(ty), i, g, r });
+                    return error.TestUnexpectedResult;
+                }
             }
         }
     }
 }
 
 test "linear equals a CPU dot product on the matvec (1 and several rows) and the 2-row fallback path" {
-    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.mlx_default_gpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     var prng = std.Random.DefaultPrng.init(7);
-    inline for (all_types) |ty| {
+    // Past the matvec range every backend materializes and takes MLX's GEMM, whose bar is that GEMM itself.
+    const gemm_path = false;
+    inline for (all_types) |ty| if (available(ty)) {
         const w = try TestWeight.init(ty);
         defer w.deinit();
         for ([_]usize{ 1, 2, 3, 5, 6, 7, MATVEC_MAX_ROWS, MATVEC_MAX_ROWS + 3, 16 }) |m| {
@@ -1067,7 +1153,7 @@ test "linear equals a CPU dot product on the matvec (1 and several rows) and the
             // a full-f32 dot on every GPU (NAX): there the bar is that GEMM over the reference weights.
             var gemm = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(gemm);
-            if (m > MATVEC_MAX_ROWS) {
+            if (m > MATVEC_MAX_ROWS or gemm_path) {
                 const wref = mlx.mlx_array_new_data(w.ref.ptr, &[_]c_int{ 2, @intCast(w.in) }, 2, .float32);
                 defer _ = mlx.mlx_array_free(wref);
                 var wt = mlx.mlx_array_new();
@@ -1075,7 +1161,7 @@ test "linear equals a CPU dot product on the matvec (1 and several rows) and the
                 try mlx.check(mlx.mlx_transpose(&wt, wref, s));
                 try mlx.check(mlx.mlx_matmul(&gemm, x, wt, s));
             }
-            const ref_gemm = if (m > MATVEC_MAX_ROWS) try readF32(gemm, m * 2) else &.{};
+            const ref_gemm = if (m > MATVEC_MAX_ROWS or gemm_path) try readF32(gemm, m * 2) else &.{};
             for (0..m) |mi| for (0..2) |r| {
                 var want: f32 = 0;
                 var scale: f32 = 0;
@@ -1083,11 +1169,11 @@ test "linear equals a CPU dot product on the matvec (1 and several rows) and the
                     want += a * b;
                     scale += @abs(a * b);
                 }
-                if (m > MATVEC_MAX_ROWS) want = ref_gemm[mi * 2 + r];
+                if (m > MATVEC_MAX_ROWS or gemm_path) want = ref_gemm[mi * 2 + r];
                 try std.testing.expectApproxEqAbs(want, got[mi * 2 + r], 1e-5 * scale);
             };
         }
-    }
+    };
 }
 
 test "the column-major matvec (32-weight units, rows of 1024 weights and a ragged 1280, 1-2 rows) equals a CPU dot product" {
@@ -1183,7 +1269,8 @@ test "tile mat-mat kernel (32 rows, whole and padded token tiles) equals a CPU d
 }
 
 test "gatherLinear routes every output to its expert, with and without lhs indices" {
-    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() and !mlx.cudaAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.mlx_default_gpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     var prng = std.Random.DefaultPrng.init(5);
@@ -1237,7 +1324,8 @@ test "gatherLinear routes every output to its expert, with and without lhs indic
 }
 
 test "the decode gather (rows of whole 32-unit strides and not, a partial row tile) equals a CPU dot product for every type" {
-    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() and !mlx.cudaAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.mlx_default_gpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     var prng = std.Random.DefaultPrng.init(17);
@@ -1347,6 +1435,84 @@ test "gathered tile path (sorted and unsorted prefill rows, padded tile) equals 
     }
 }
 
+test "CUDA compressed-bank prefill (sorted ragged runs: an empty expert, a partial tile, K 512 and 1024) matches the per-pair gather" {
+    if (!mlx.cudaAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(47);
+    const a = std.testing.allocator;
+    const n_exp = 4;
+    const n_rows = 136; // not a multiple of the 64-column tile
+    // Runs of 16, 32 and 64-row tiles (`mmaTileRows`).
+    for ([_][n_exp]usize{ .{ 20, 0, 30, 18 }, .{ 37, 0, 90, 5 }, .{ 111, 0, 270, 15 } }) |runs| {
+        var m: usize = 0;
+        for (runs) |len| m += len;
+        const ids = try a.alloc(u32, m);
+        defer a.free(ids);
+        var at: usize = 0;
+        for (runs, 0..) |len, e| for (0..len) |_| {
+            ids[at] = @intCast(e);
+            at += 1;
+        };
+        inline for (all_types) |ty| for ([_]c_int{ 512, 1024 }) |k| {
+            if (!cuda.mmaServes(ty, k, n_rows, .bfloat16) or @mod(k, @as(c_int, @intCast(ty.blockElems()))) != 0) continue;
+            const bb = ty.blockBytes();
+            const be = ty.blockElems();
+            const nb: usize = @intCast(@divExact(k, @as(c_int, @intCast(be))));
+            const data = @embedFile("fixtures/" ++ @tagName(ty) ++ ".bin");
+            const raw = try a.alloc(u8, n_exp * n_rows * nb * bb);
+            defer a.free(raw);
+            for (0..n_exp) |e| for (0..n_rows) |r| for (0..nb) |j| @memcpy(raw[((e * n_rows + r) * nb + j) * bb ..][0..bb], data[((r + e + j) % 4) * bb ..][0..bb]);
+            const ku: usize = @intCast(k);
+            const rb = rowBytes(ty, ku);
+            const packed_rows = try a.alloc(u8, n_exp * n_rows * rb);
+            defer a.free(packed_rows);
+            if (isSplit(ty, ku)) packRows(ty, ku, packed_rows, raw) else @memcpy(packed_rows, raw);
+            const bank = mlx.mlx_array_new_data(packed_rows.ptr, &[_]c_int{ n_exp, n_rows, @intCast(rb) }, 3, .uint8);
+            defer _ = mlx.mlx_array_free(bank);
+            const xv = try a.alloc(f32, m * @as(usize, @intCast(k)));
+            defer a.free(xv);
+            for (xv) |*v| v.* = prng.random().float(f32) - 0.5;
+            const x32 = mlx.mlx_array_new_data(xv.ptr, &[_]c_int{ @intCast(m), 1, k }, 3, .float32);
+            defer _ = mlx.mlx_array_free(x32);
+            var x = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x);
+            try mlx.check(mlx.mlx_astype(&x, x32, .bfloat16, s));
+            const idv = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{@intCast(m)}, 1, .uint32);
+            defer _ = mlx.mlx_array_free(idv);
+            // `sorted` takes the compressed-bank GEMM; unsorted stays on the per-pair gather, the reference.
+            const y = try gatherLinear(.{ .ty = ty }, x, bank, .{ .ctx = null }, idv, true, s);
+            defer _ = mlx.mlx_array_free(y);
+            const want = try gatherLinear(.{ .ty = ty }, x, bank, .{ .ctx = null }, idv, false, s);
+            defer _ = mlx.mlx_array_free(want);
+            // The same rows read through `lhs_idx` (reversed), against the per-pair gather with the same indices.
+            const lhs_v = try a.alloc(u32, m);
+            defer a.free(lhs_v);
+            for (lhs_v, 0..) |*v, t| v.* = @intCast(m - 1 - t);
+            const lhs = mlx.mlx_array_new_data(lhs_v.ptr, &[_]c_int{@intCast(m)}, 1, .uint32);
+            defer _ = mlx.mlx_array_free(lhs);
+            const y_l = try gatherLinear(.{ .ty = ty }, x, bank, lhs, idv, true, s);
+            defer _ = mlx.mlx_array_free(y_l);
+            const want_l = try gatherLinear(.{ .ty = ty }, x, bank, lhs, idv, false, s);
+            defer _ = mlx.mlx_array_free(want_l);
+            for ([2][2]mlx.mlx_array{ .{ y, want }, .{ y_l, want_l } }) |pair| {
+                const got_v = try testValues(pair[0], s);
+                defer a.free(got_v);
+                const want_v = try testValues(pair[1], s);
+                defer a.free(want_v);
+                try std.testing.expectEqual(want_v.len, got_v.len);
+                var worst: f32 = 0;
+                var mag: f32 = 0;
+                for (want_v, got_v) |wv, gv| {
+                    worst = @max(worst, @abs(wv - gv));
+                    mag = @max(mag, @abs(wv));
+                }
+                // fp32 sums in another order, then one bf16 rounding of each.
+                try std.testing.expect(worst <= 0.02 * mag + 1e-3);
+            }
+        };
+    }
+}
+
 test "NAX gather (ragged sorted runs: one empty, one past a tile, gathered rows, short and long) equals a CPU dot product for every type" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     const s = mlx.mlx_default_gpu_stream_new();
@@ -1359,72 +1525,72 @@ test "NAX gather (ragged sorted runs: one empty, one past a tile, gathered rows,
     // Expert 1's run is empty, expert 2's spans two tiles (then five), expert 3's ends a tile short (then a run of
     // three tiles whose last window is clamped to the end of x).
     for ([_][n_exp]usize{ .{ 5, 0, 45, 30 }, .{ 5, 0, 300, 150 } }) |runs| {
-    var m: usize = 0;
-    for (runs) |len| m += len;
-    const ids = try a.alloc(u32, m);
-    defer a.free(ids);
-    var at: usize = 0;
-    for (runs, 0..) |len, e| for (0..len) |_| {
-        ids[at] = @intCast(e);
-        at += 1;
-    };
-    inline for (all_types) |ty| {
-        const be = ty.blockElems();
-        const bb = ty.blockBytes();
-        const nb = k / be;
-        const data = @embedFile("fixtures/" ++ @tagName(ty) ++ ".bin");
-        var ref: [4 * 256]f32 = undefined;
-        try quants.dequantize(ty, data[0 .. 4 * bb], ref[0 .. 4 * be]);
-        // Expert e's row r, block j: fixture block (r + e + j) % 4.
-        const raw = try a.alloc(u8, n_exp * n_rows * nb * bb);
-        defer a.free(raw);
-        for (0..n_exp) |e| for (0..n_rows) |r| for (0..nb) |j| @memcpy(raw[((e * n_rows + r) * nb + j) * bb ..][0..bb], data[((r + e + j) % 4) * bb ..][0..bb]);
-        const rb = rowBytes(ty, k);
-        const packed_rows = try a.alloc(u8, n_exp * n_rows * rb);
-        defer a.free(packed_rows);
-        if (isSplit(ty, k)) packRows(ty, k, packed_rows, raw) else @memcpy(packed_rows, raw);
-        const bank = mlx.mlx_array_new_data(packed_rows.ptr, &[_]c_int{ n_exp, n_rows, @intCast(rb) }, 3, .uint8);
-        defer _ = mlx.mlx_array_free(bank);
-        // bf16 activations, the values the reference multiplies too.
-        const xv = try a.alloc(f32, m * k);
-        defer a.free(xv);
-        for (xv) |*v| v.* = @floatCast(@as(f32, @bitCast(@as(u32, @bitCast(prng.random().float(f32) - 0.5)) & 0xFFFF0000)));
-        const x32 = mlx.mlx_array_new_data(xv.ptr, &[_]c_int{ @intCast(m), 1, k }, 3, .float32);
-        defer _ = mlx.mlx_array_free(x32);
-        var x = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(x);
-        try mlx.check(mlx.mlx_astype(&x, x32, .bfloat16, s));
-        const idv = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{@intCast(m)}, 1, .uint32);
-        defer _ = mlx.mlx_array_free(idv);
-        const y = try gatherLinear(.{ .ty = ty }, x, bank, .{ .ctx = null }, idv, true, s);
-        defer _ = mlx.mlx_array_free(y);
-        try std.testing.expectEqualSlices(c_int, &.{ @intCast(m), 1, n_rows }, mlx.getShape(y));
-        const got = try testValues(y, s);
-        defer a.free(got);
-        // The same pairs behind a leading batch dim: the gather reads them as pairs all the same.
-        var x4 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(x4);
-        try mlx.check(mlx.mlx_reshape(&x4, x, &[_]c_int{ 1, @intCast(m), 1, k }, 4, s));
-        const y4 = try gatherLinear(.{ .ty = ty }, x4, bank, .{ .ctx = null }, idv, true, s);
-        defer _ = mlx.mlx_array_free(y4);
-        const got4 = try testValues(y4, s);
-        defer a.free(got4);
-        try std.testing.expectEqualSlices(f32, got, got4);
-        for (ids, 0..) |e, t| for (0..n_rows) |r| {
-            var want: f32 = 0;
-            var scale: f32 = 0;
-            for (0..nb) |j| for (0..be) |i| {
-                const prod = xv[t * k + j * be + i] * ref[((r + e + j) % 4) * be + i];
-                want += prod;
-                scale += @abs(prod);
-            };
-            // The weights round to bf16 on the matrix units, and so does the output.
-            if (@abs(want - got[t * n_rows + r]) > 8e-3 * scale) {
-                std.debug.print("{s} {d} pairs, pair {d} expert {d} row {d}: got {d} want {d}\n", .{ @tagName(ty), m, t, e, r, got[t * n_rows + r], want });
-                return error.TestUnexpectedResult;
-            }
+        var m: usize = 0;
+        for (runs) |len| m += len;
+        const ids = try a.alloc(u32, m);
+        defer a.free(ids);
+        var at: usize = 0;
+        for (runs, 0..) |len, e| for (0..len) |_| {
+            ids[at] = @intCast(e);
+            at += 1;
         };
-    }
+        inline for (all_types) |ty| {
+            const be = ty.blockElems();
+            const bb = ty.blockBytes();
+            const nb = k / be;
+            const data = @embedFile("fixtures/" ++ @tagName(ty) ++ ".bin");
+            var ref: [4 * 256]f32 = undefined;
+            try quants.dequantize(ty, data[0 .. 4 * bb], ref[0 .. 4 * be]);
+            // Expert e's row r, block j: fixture block (r + e + j) % 4.
+            const raw = try a.alloc(u8, n_exp * n_rows * nb * bb);
+            defer a.free(raw);
+            for (0..n_exp) |e| for (0..n_rows) |r| for (0..nb) |j| @memcpy(raw[((e * n_rows + r) * nb + j) * bb ..][0..bb], data[((r + e + j) % 4) * bb ..][0..bb]);
+            const rb = rowBytes(ty, k);
+            const packed_rows = try a.alloc(u8, n_exp * n_rows * rb);
+            defer a.free(packed_rows);
+            if (isSplit(ty, k)) packRows(ty, k, packed_rows, raw) else @memcpy(packed_rows, raw);
+            const bank = mlx.mlx_array_new_data(packed_rows.ptr, &[_]c_int{ n_exp, n_rows, @intCast(rb) }, 3, .uint8);
+            defer _ = mlx.mlx_array_free(bank);
+            // bf16 activations, the values the reference multiplies too.
+            const xv = try a.alloc(f32, m * k);
+            defer a.free(xv);
+            for (xv) |*v| v.* = @floatCast(@as(f32, @bitCast(@as(u32, @bitCast(prng.random().float(f32) - 0.5)) & 0xFFFF0000)));
+            const x32 = mlx.mlx_array_new_data(xv.ptr, &[_]c_int{ @intCast(m), 1, k }, 3, .float32);
+            defer _ = mlx.mlx_array_free(x32);
+            var x = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x);
+            try mlx.check(mlx.mlx_astype(&x, x32, .bfloat16, s));
+            const idv = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{@intCast(m)}, 1, .uint32);
+            defer _ = mlx.mlx_array_free(idv);
+            const y = try gatherLinear(.{ .ty = ty }, x, bank, .{ .ctx = null }, idv, true, s);
+            defer _ = mlx.mlx_array_free(y);
+            try std.testing.expectEqualSlices(c_int, &.{ @intCast(m), 1, n_rows }, mlx.getShape(y));
+            const got = try testValues(y, s);
+            defer a.free(got);
+            // The same pairs behind a leading batch dim: the gather reads them as pairs all the same.
+            var x4 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x4);
+            try mlx.check(mlx.mlx_reshape(&x4, x, &[_]c_int{ 1, @intCast(m), 1, k }, 4, s));
+            const y4 = try gatherLinear(.{ .ty = ty }, x4, bank, .{ .ctx = null }, idv, true, s);
+            defer _ = mlx.mlx_array_free(y4);
+            const got4 = try testValues(y4, s);
+            defer a.free(got4);
+            try std.testing.expectEqualSlices(f32, got, got4);
+            for (ids, 0..) |e, t| for (0..n_rows) |r| {
+                var want: f32 = 0;
+                var scale: f32 = 0;
+                for (0..nb) |j| for (0..be) |i| {
+                    const prod = xv[t * k + j * be + i] * ref[((r + e + j) % 4) * be + i];
+                    want += prod;
+                    scale += @abs(prod);
+                };
+                // The weights round to bf16 on the matrix units, and so does the output.
+                if (@abs(want - got[t * n_rows + r]) > 8e-3 * scale) {
+                    std.debug.print("{s} {d} pairs, pair {d} expert {d} row {d}: got {d} want {d}\n", .{ @tagName(ty), m, t, e, r, got[t * n_rows + r], want });
+                    return error.TestUnexpectedResult;
+                }
+            };
+        }
     }
 }
 
@@ -1685,7 +1851,7 @@ fn testValues(y: mlx.mlx_array, s: mlx.mlx_stream) ![]f32 {
 
 // Bar: one pass over both banks writes exactly what the two gathers and MLX's SwiGLU chain write.
 test "gatherSwiGLU equals two gathers and MLX's SwiGLU bit for bit, at the decode and the sorted verify layouts" {
-    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const fused_activations = @import("../../blocks/mlp/fused_activations.zig");
     const s = mlx.mlx_default_gpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
@@ -1705,6 +1871,7 @@ test "gatherSwiGLU equals two gathers and MLX's SwiGLU bit for bit, at the decod
             .{ .x_shape = &.{ 5, 1, k }, .ids = &.{ 0, 0, 1, 3, 3 }, .ids_shape = &.{5} },
         };
         for (cases) |c| for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |dt| {
+            if (!mlx.metalKernelsAvailable() and !cuda.swigluFusable(ty)) continue;
             var n_x: usize = 1;
             for (c.x_shape) |d| n_x *= @intCast(d);
             const xv = try std.testing.allocator.alloc(f32, n_x);

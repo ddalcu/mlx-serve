@@ -654,6 +654,15 @@ test "llama adapter: the contract holds on a real GGUF" {
     try contract.run(&R.table, .{ .model_dir = path, .model_type = "gguf", .config_json = "", .prompt = &.{ 1, 2, 3 }, .settings_json = "{\"seqs\":4}", .timeout_ms = 120_000, .gate_ms = 10_000 });
 }
 
+test "llama adapter: the contract holds on a real GGUF drafting with an MTP head" {
+    // The draft round feeds the trunk's NextN hidden as the batch's STATE embedding; llama.cpp asserts
+    // (and takes the process down) when a draft graph is handed none.
+    if (!build_options.llama_engine) return error.SkipZigTest;
+    const path = realGguf() orelse return error.SkipZigTest;
+    const R = Adapter(bridge, testing.allocator);
+    try contract.run(&R.table, .{ .model_dir = path, .model_type = "gguf", .config_json = "", .prompt = &.{ 1, 2, 3 }, .settings_json = "{\"seqs\":1,\"mtp_drafts\":2}", .timeout_ms = 120_000, .gate_ms = 10_000 });
+}
+
 test "llama bridge: a channel marker renders its text and end of generation renders nothing on a real GGUF" {
     if (!build_options.llama_engine) return error.SkipZigTest;
     const path = realGguf() orelse return error.SkipZigTest;

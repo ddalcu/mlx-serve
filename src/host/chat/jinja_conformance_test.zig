@@ -1,6 +1,6 @@
-//! Jinja conformance: every `src/fixtures/*.jinja` template and the construct corpus render through jinja.cpp to the
-//! same bytes as Python Jinja2 (transformers' chat-template environment). The references are Jinja2's renders,
-//! checked in under `src/fixtures/jinja_conformance/`; `tests/jinja_conformance_ref.py` regenerates them.
+//! Jinja conformance: every `src/fixtures/*.jinja` template and the construct corpus render through the pure-Zig
+//! template engine to the same bytes as Python Jinja2 (transformers' chat-template environment). The references are
+//! Jinja2's renders, checked in under `src/fixtures/jinja_conformance/`; `tests/jinja_conformance_ref.py` regenerates them.
 //!
 //! A template case is built exactly as the server builds it (`render.engineInput`, then `renderJinja`): its inputs
 //! are stored in the reference and must still match, so a host change that alters what a template sees is caught
@@ -11,7 +11,7 @@
 
 const std = @import("std");
 const testing = std.testing;
-const jinja_c = @import("jinja_c");
+const template = @import("template/template.zig");
 const data = @import("jinja_conformance");
 const env = @import("../../env.zig");
 const render = @import("render.zig");
@@ -24,15 +24,7 @@ const ToolCall = types.ToolCall;
 /// Cases that differ from Jinja2 on purpose or until the engine learns the construct. A listed case that matches
 /// fails too, so the list cannot go stale.
 const known_differences = [_]struct { id: []const u8, reason: []const u8 }{
-    .{ .id = "constructs/o03_tilde_none", .reason = "`~` drops None where Jinja2 writes \"None\"; no fixture concatenates a None" },
-    .{ .id = "constructs/i06_slice_utf8", .reason = "strings are bytes: a slice cuts UTF-8 bytes, not code points" },
-    .{ .id = "constructs/i09_len_utf8", .reason = "strings are bytes: `length` counts UTF-8 bytes, not code points" },
-    .{ .id = "constructs/f02_default_none", .reason = "`default` replaces None too; the server sends no null context key, and keeping None turns renders into raises" },
-    .{ .id = "constructs/f19_string_list_newline", .reason = "`string` of a list does not escape control characters as Python's repr does" },
     .{ .id = "constructs/f23_upper_unicode", .reason = "case mapping is ASCII only" },
-    .{ .id = "constructs/f43_sort_case_default", .reason = "`sort` compares case-sensitively by default; Jinja2 folds case" },
-    .{ .id = "constructs/t03_dict_iterable_sequence", .reason = "a dict is neither `iterable` nor `sequence`; every fixture tests `is mapping` first" },
-    .{ .id = "constructs/p02_print_list", .reason = "`{{ list }}` prints the items joined, not Python's repr" },
 };
 
 const tools_json =
@@ -99,7 +91,7 @@ const axes = [_]Axis{
 
 /// "Now" for every render here, 2026-01-15T12:00:00Z (`CLOCK` in tests/jinja_conformance_ref.py): templates that print
 /// `strftime_now` (Muse's "Current date") render the same bytes on every day and in every time zone.
-const clock_unix_seconds: c_longlong = 1768478400;
+const clock_unix_seconds: i64 = 1768478400;
 
 const bos = "<bos>";
 const eos = "<eos>";
@@ -166,7 +158,7 @@ const Tally = struct {
     }
 
     /// One case's verdict against the known-differences table.
-    fn check(self: *Tally, id: []const u8, expected: ?[]const u8, got: ?[]const u8) void {
+    fn check(self: *Tally, id: []const u8, expected: ?[]const u8, got: ?[]const u8, err_msg: []const u8) void {
         self.cases += 1;
         const same = if (expected) |e| (got != null and std.mem.eql(u8, e, got.?)) else got == null;
         if (known(id)) |_| {
@@ -177,13 +169,13 @@ const Tally = struct {
             return;
         }
         if (same) return;
-        if (expected == null) return self.fail(id, "Jinja2 raises, jinja.cpp renders", .{});
-        if (got == null) return self.fail(id, "jinja.cpp raises: {s}", .{if (jinja_c.jinja_last_error()) |e| std.mem.span(e) else "?"});
+        if (expected == null) return self.fail(id, "Jinja2 raises, engine renders", .{});
+        if (got == null) return self.fail(id, "engine raises: {s}", .{if (err_msg.len > 0) err_msg else "?"});
         const e = expected.?;
         const g = got.?;
         const at = std.mem.findDiff(u8, e, g) orelse 0;
         const lo = at -| 40;
-        self.fail(id, "bytes differ at {d}\n  jinja2:    {f}\n  jinja.cpp: {f}", .{
+        self.fail(id, "bytes differ at {d}\n  jinja2: {f}\n  engine: {f}", .{
             at, std.zig.fmtString(e[lo..@min(e.len, at + 40)]), std.zig.fmtString(g[lo..@min(g.len, at + 40)]),
         });
     }
@@ -231,7 +223,9 @@ fn checkTemplate(a: std.mem.Allocator, tally: *Tally, name: []const u8, tpl: []c
             tally.fail(id, "Jinja2 raises on a shape the server sends: {s}", .{so.get("raises").?.string});
             continue;
         }
-        tally.check(id, expected, try render.renderJinja(a, c.in.messages, &config, c.in.tools_json, c.extra, c.in.empty_content));
+        var diag = template.Diagnostic{};
+        const got = try render.renderJinjaAt(a, c.in.messages, &config, c.in.tools_json, c.extra, c.in.empty_content, clock_unix_seconds, &diag);
+        tally.check(id, expected, got, diag.message());
     }
 }
 
@@ -241,13 +235,19 @@ fn checkConstructs(a: std.mem.Allocator, tally: *Tally) !void {
     for (ref.object.get("cases").?.array.items) |s| {
         const so = s.object;
         const id = try std.fmt.allocPrint(a, "constructs/{s}", .{so.get("id").?.string});
-        const tpl = try a.dupeSentinel(u8, so.get("template").?.string, 0);
-        const ctx = try a.dupeSentinel(u8, so.get("context").?.string, 0);
-        var len: usize = 0;
-        const ptr = jinja_c.jinja_render_chat(tpl.ptr, "[]", null, ctx.ptr, 0, &len);
-        defer if (ptr) |p| jinja_c.jinja_str_free(p);
-        const got: ?[]const u8 = if (ptr) |p| try a.dupe(u8, p[0..len]) else null;
-        tally.check(id, if (so.get("expected")) |e| e.string else null, got);
+        var diag = template.Diagnostic{};
+        const got: ?[]const u8 = template.renderJson(a, .{
+            .template = so.get("template").?.string,
+            .messages_json = "[]",
+            .tools_json = null,
+            .extra_json = so.get("context").?.string,
+            .add_generation_prompt = false,
+            .now_unix = clock_unix_seconds,
+        }, &diag) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.TemplateSyntax, error.TemplateRaised, error.TemplateRuntime => null,
+        };
+        tally.check(id, if (so.get("expected")) |e| e.string else null, got, diag.message());
     }
 }
 
@@ -255,8 +255,6 @@ test "jinja conformance: every fixture template and the construct corpus render 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    jinja_c.jinja_set_clock(clock_unix_seconds);
-    defer jinja_c.jinja_set_clock(-1);
     var tally: Tally = .{};
     for (data.templates) |t| try checkTemplate(a, &tally, t.name, t.bytes);
     if (env.span(.MLX_SERVE_JINJA_CONFORMANCE_DUMP) != null) return;

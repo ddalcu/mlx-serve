@@ -120,7 +120,7 @@ git clone --recurse-submodules https://github.com/ddalcu/mlx-serve && cd mlx-ser
 
 ## 致谢
 
-mlx-serve 构建于 [MLX](https://github.com/ml-explore/mlx)、[mlx-c](https://github.com/ml-explore/mlx-c)、[mlx-lm](https://github.com/ml-explore/mlx-lm)、[llama.cpp](https://github.com/ggerganov/llama.cpp)、[antirez/ds4](https://github.com/antirez/ds4)、[mlx-stream](https://github.com/davidtai/mlx-stream)、[Sushi](https://github.com/beamivalice/sushi)、[jinja.cpp](https://github.com/wangzhaode/jinja.cpp)、[nlohmann/json](https://github.com/nlohmann/json)、[stb_image](https://github.com/nothings/stb)、[libwebp](https://chromium.googlesource.com/webm/libwebp)、[Hugging Face tokenizers](https://github.com/huggingface/tokenizers) 与 [Zig](https://ziglang.org) 之上。它运行的是各位作者公开发布的开源模型，应用里还用到了 [Anthropic](https://github.com/anthropics/swift-sdk) 与 [MCP](https://github.com/modelcontextprotocol/swift-sdk) 的 Swift SDK。
+mlx-serve 构建于 [MLX](https://github.com/ml-explore/mlx)、[mlx-c](https://github.com/ml-explore/mlx-c)、[mlx-lm](https://github.com/ml-explore/mlx-lm)、[llama.cpp](https://github.com/ggerganov/llama.cpp)、[antirez/ds4](https://github.com/antirez/ds4)、[mlx-stream](https://github.com/davidtai/mlx-stream)、[Sushi](https://github.com/beamivalice/sushi)、[nlohmann/json](https://github.com/nlohmann/json)、[stb_image](https://github.com/nothings/stb)、[libwebp](https://chromium.googlesource.com/webm/libwebp)、[Hugging Face tokenizers](https://github.com/huggingface/tokenizers) 与 [Zig](https://ziglang.org) 之上。它运行的是各位作者公开发布的开源模型，应用里还用到了 [Anthropic](https://github.com/anthropics/swift-sdk) 与 [MCP](https://github.com/modelcontextprotocol/swift-sdk) 的 Swift SDK。
 
 引擎里一些最快的 Metal 路径最初出自别人之手，源码在每一处都注明了出处：
 

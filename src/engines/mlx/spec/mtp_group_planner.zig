@@ -390,6 +390,8 @@ pub fn shouldProbe(decision: Decision, rounds: u8) bool {
     return true;
 }
 
+const RECOVERY_GAP: u32 = 48;
+
 pub const Recovery = struct {
     last_spec_tokens: u32 = 0,
     rounds: u8 = 0,
@@ -397,7 +399,9 @@ pub const Recovery = struct {
 
     pub fn width(self: Recovery, completed: u32, remaining: u32, cap: u8, probes: u8) ?u8 {
         if (probes < PROBES_NARROW or remaining < 96 or cap == 0 or self.rounds >= 8) return null;
-        if (self.burst == 0 and completed -| self.last_spec_tokens < 48) return null;
+        // A burst that lost measured the same acceptance four times: retry once the output has moved on.
+        const gap: u32 = RECOVERY_GAP << @intCast(3 * (self.rounds / 4));
+        if (self.burst == 0 and completed -| self.last_spec_tokens < gap) return null;
         return @min(2, cap);
     }
 
@@ -450,8 +454,10 @@ test "group recovery retries narrow depths after ordinary output and bounds its 
         recovery.observe(completed + 2, true);
     }
     try testing.expect(recovery.width(86, 200, 4, 12) == null);
-    try testing.expectEqual(@as(?u8, 2), recovery.width(134, 160, 4, 12));
-    for (0..4) |round| recovery.observe(136 + @as(u32, @intCast(round)) * 2, true);
+    try testing.expect(recovery.width(134, 160, 4, 12) == null);
+    try testing.expect(recovery.width(469, 160, 4, 12) == null);
+    try testing.expectEqual(@as(?u8, 2), recovery.width(470, 160, 4, 12));
+    for (0..4) |round| recovery.observe(472 + @as(u32, @intCast(round)) * 2, true);
     try testing.expect(recovery.width(200, 100, 4, 12) == null);
 }
 
