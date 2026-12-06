@@ -54,6 +54,8 @@ const residentModelDiskBytes = @import("runtime/preflight.zig").residentModelDis
 const residentGateBytes = @import("runtime/preflight.zig").residentGateBytes;
 const committedTextBytes = @import("runtime/preflight.zig").committedTextBytes;
 const availForLoad = @import("runtime/preflight.zig").availForLoad;
+const memInsufficientForLoad = @import("runtime/preflight.zig").memInsufficientForLoad;
+const declineAccel = @import("runtime/preflight.zig").declineAccel;
 const mtpSidecarDiskBytes = @import("runtime/preflight.zig").mtpSidecarDiskBytes;
 const mtpCoarseBytes = @import("runtime/preflight.zig").mtpCoarseBytes;
 const drafterResidentBytes = @import("runtime/preflight.zig").drafterResidentBytes;
@@ -101,11 +103,12 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         try doLoadGenOnInferenceThread(sch, params, modality);
         return;
     }
-    const model_bytes = params.resident_model_bytes orelse blk: {
+    const model_bytes = try fitAccel(sch, params, params.resident_model_bytes orelse blk: {
         const scanned = try residentModelDiskBytes(sch.allocator, sch.io, params.model_dir, params.config);
         break :blk residentGateBytes(scanned, params.entry.bytes_on_disk, true).?;
-    };
+    });
     try decideServedContext(params, model_bytes, ane_declined or (params.gguf == null and engines_served.aneWanted(params.config, params.ane)));
+    params.config.repro_inputs = @import("repro.zig").inputsDigest(sch.io, sch.allocator, params.model_dir);
 
     // GPU-memory pre-flight (MLX path). A Metal OOM during weight load / warmup
     // is thrown by MLX as a C++ exception that can't be caught across the C ABI,
@@ -131,9 +134,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         const gb = 1024.0 * 1024.0 * 1024.0;
         const sidecar: []const u8 = chosen_drafter orelse in_dir_drafter orelse "";
         const drafter_bytes: u64 = if (sidecar.len == 0) 0 else drafterResidentBytes(modelDiskBytes(sch.io, sidecar), dflash_mod.sidecarQuantBits(sch.io, sch.allocator, sidecar));
-        const mtp_on = params.config.mtp_override orelse params.mtp_enabled;
-        const mtp_bytes = mtpSidecarDiskBytes(sch.io, sch.allocator, params.model_dir, mtp_on);
-        const coarse_bytes = if (mtp_on) mtpCoarseBytes(params.config, mtp_mod.hasMtpHead(sch.io, sch.allocator, params.model_dir)) else 0;
+        const mtp_bytes, const coarse_bytes = mtpBill(sch, params);
         const weights_bytes = model_bytes + drafter_bytes + mtp_bytes + coarse_bytes;
         const avail_bytes = availForLoad(sch.io, weights_bytes);
         log.info("[preflight] weights ~{d:.2} GB, available {d:.2} GB\n", .{
@@ -1013,6 +1014,8 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         }
         warm_requests.timeRounds(sch, entry);
     }
+    // Everything the load serves itself has run: what follows is served to whoever asks.
+    if (entry.transformer) |xfm| plugin_driver.ready(xfm);
 
     sch.registry.mutex.lockUncancelable(sch.io);
     entry.bytes_live = bytes_live;
@@ -1026,6 +1029,27 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             log.warn("[hot-cache] pack identity not started: {s}\n", .{@errorName(err)});
         };
     }
+}
+
+/// `billed` where it fits, with the MTP terms, what the load can use once idle models make room for it, else the bill
+/// without the plugin's accelerators (`declineAccel`); before anything reads the bill. An optional drafter is the
+/// preflight's to drop.
+fn fitAccel(sch: *Scheduler, params: anytype, billed: u64) !u64 {
+    const b = params.config.plugin orelse return billed;
+    if (scheduler_mod.skip_mem_preflight or params.config.accel_declined or b.table.weights.resident_bytes == null) return billed;
+    makeRoomInRam(sch, params.entry.id, billed);
+    const mtp_bytes, const coarse_bytes = mtpBill(sch, params);
+    const with = billed + mtp_bytes + coarse_bytes;
+    if (!memInsufficientForLoad(with, availForLoad(sch.io, with))) return billed;
+    return (try declineAccel(sch.allocator, sch.io, params.model_dir, params.config, billed)) orelse billed;
+}
+
+/// The preflight's MTP terms beside the weights: the head's sidecar and its coarse shortlist head.
+fn mtpBill(sch: *Scheduler, params: anytype) struct { u64, u64 } {
+    const mtp_on = params.config.mtp_override orelse params.mtp_enabled;
+    const mtp_bytes = mtpSidecarDiskBytes(sch.io, sch.allocator, params.model_dir, mtp_on);
+    const coarse_bytes = if (mtp_on) mtpCoarseBytes(params.config, mtp_mod.hasMtpHead(sch.io, sch.allocator, params.model_dir)) else 0;
+    return .{ mtp_bytes, coarse_bytes };
 }
 
 /// The served context of an MLX load, before the plugin opens: from static inputs (the model's own resident bill

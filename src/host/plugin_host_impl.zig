@@ -48,6 +48,7 @@ pub const Builtin = struct {
             .gpu = &gpu_table,
             .ane = @import("plugin_ane.zig").table(),
             .quant_claimant = quantClaimant,
+            .format_claimant = formatClaimant,
         } };
     }
 
@@ -71,21 +72,34 @@ pub const Builtin = struct {
 const Process = struct { builtin: Builtin = undefined, ready: bool = false };
 pub const process_shared = @import("../sdk/util/shared.zig").Shared(Process, "plugin_host_table", .{}, @This());
 
-/// The process's `Host` table, built on the first call and published (`host_table.zig`), where every model load reads
-/// it for its plugin (`LoadCtx.host`). The host's plugin startup calls it, before any model loads.
-pub fn processHost() *const abi.Host {
+/// The process's `Host` table, built on the first call: the one a served load and `plugin check` hand a plugin.
+pub fn processTable() *const abi.Host {
     const p = process_shared.get();
     if (!p.ready) {
         p.builtin.init(.{ .allocator = std.heap.c_allocator });
         p.ready = true;
     }
-    @import("host_table.zig").published.get().host = p.builtin.host();
     return p.builtin.host();
+}
+
+/// The process's `Host` table (`processTable`), published (`host_table.zig`), where every model load reads it for its
+/// plugin (`LoadCtx.host`). The host's plugin startup calls it, before any model loads.
+pub fn processHost() *const abi.Host {
+    const h = processTable();
+    @import("host_table.zig").published.get().host = h;
+    return h;
 }
 
 /// The quant plugins the host loaded (`outside.register`, at startup): the one claiming `block_json`.
 fn quantClaimant(_: ?*anyopaque, block_json: abi.Str, config_json: abi.Str) callconv(.c) ?*const @import("../abi/quant.zig").QuantTable {
     return @import("../sdk/quant/outside.zig").claimant(block_json.slice(), config_json.slice());
+}
+
+/// The host's own quant format for `block_json`, as its in-tree models open it (`sdk/bases/reader.zig` `Reader.open`):
+/// the built-in format that claims the block, else MLX's affine (a dense pack included).
+fn formatClaimant(_: ?*anyopaque, block_json: abi.Str, config_json: abi.Str) callconv(.c) ?*const @import("../abi/quant.zig").QuantTable {
+    const formats = @import("../sdk/quant/formats.zig");
+    return (formats.claimant(block_json.slice(), config_json.slice()) catch null) orelse &@import("../sdk/quant/native.zig").affine;
 }
 
 fn self_(ctx: ?*anyopaque) *Builtin {
@@ -448,6 +462,22 @@ test "builtin host: quant_claimant answers the registered table that claims a bl
     try testing.expect(claimant(h.ctx, .of("{\"mode\":\"affine\"}"), .of("{}")) == null);
     outside.register(&two);
     try testing.expect(claimant(h.ctx, .of("{\"mode\":\"q\"}"), .of("{}")) == null);
+}
+
+// Bar: the host's format for a block is the one its own models open: a GGUF block reads through the GGUF format, an
+// MLX block and a dense pack through MLX's affine.
+test "builtin host: format_claimant answers the built-in format its own models open a block with" {
+    var b: Builtin = undefined;
+    b.init(.{ .allocator = testing.allocator });
+    defer b.deinit();
+    const h = b.host();
+    const claimant = abi.formatClaimantOf(h).?;
+    const gguf = claimant(h.ctx, .of("{\"group_size\":32,\"bits\":4,\"mode\":\"gguf\"}"), .of("{}")).?;
+    try testing.expectEqualStrings("gguf", gguf.name.slice());
+    try testing.expect(gguf == &@import("../sdk/quant/gguf/format.zig").table);
+    const affine = &@import("../sdk/quant/native.zig").affine;
+    try testing.expect(claimant(h.ctx, .of("{\"group_size\":64,\"bits\":8}"), .of("{}")).? == affine);
+    try testing.expect(claimant(h.ctx, .of("{}"), .of("{}")).? == affine);
 }
 
 test "builtin host: a log line reaches the log sink at its level" {

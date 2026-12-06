@@ -39,17 +39,32 @@ Memory bills + admission:
 - **macOS shows memory MLX returned about a second late** (`system.ReturnLag`, added in both figures and always fed the free one): the re-check right after an eviction or an unload read the old figure and refused a prompt that fit (#987); a new allocation takes that memory at once, so it is credited until the OS shows it.
 - **macOS also shows MLX's NEW buffers late** (`outside_model.settled`): a streamed bank's open read non-file memory below the server's own footprint and took the trunk's size as room. The open takes in use as at least what was outside the server at the load's start plus its footprint now; a reading still below the footprint is refused by name.
 - **A streamed bank's rooms are billed at the 16K + 1K cell, so every budget gives up the bills' growth to the context limit** (`Fit.grow_*`, `billsBudget`): the bills-only arm ignored it and billed no KV past the cell.
+- **A model hears once that its load is ready** (`ModelTable.ready`, `driver.ready`): after the load's own requests
+  (`--warmup-full`), before it is marked ready; work it does only while warming (a record of first launches) stops
+  there. A table built before the hook loads (`ModelTable.min_size`) and is never called. Guard: `plugin load: the
+  ready hook reaches the model once`.
+- **Two prompt-chunk caps a model asks for, honored on NAX only** (`dispatch.foldsPromptTail`, `clearsPoolEarly`):
+  `Caps.folds_prompt_tail` stops the chunk loop before its last chunk and forwards it with the tail span, the backoff
+  checkpoint filed from inside (`Forward.ssm_checkpoints`, `Run.prompt_checkpoints`): order class against a restore;
+  `Caps.clears_pool_early` releases the pool while the GPU finishes a chunk, the same kernels in the same order. A
+  parse cannot ask the device, so the engine adds the NAX check (M5, where both were measured); elsewhere it runs its
+  own chunks and clear. Guards: the two `plugin forward` proofs.
 - **Every request is re-billed against LIVE memory before prefill** (`slotHoldsForMemory`): no fit + company = back to `pending`; alone it proceeds. Guard: `tests/test_memory_pressure_4way.sh`.
 - **A held slot never holds back its batch, until it has waited `HELD_DRAIN_AFTER_NS`** (`prefillBatch`): only it returns to `pending` and the rest prefill; past the bound the rest go back with it so the live set drains (#1399). Guard: `tests/test_admission_held_batch.sh`.
 - **A generation's growth is billed to the KV reserve's HEADROOM, never the auto budget** (`glm5PrefillMemoryNeeded`): an omitted `max_tokens` is the rest of a 1M window, and pricing that answer refused a 431-token prompt at 43 GB beside 36 GB free.
 - **Siblings are billed against un-allocated promises and the plan leaves the OS an eighth of RAM** (`PromiseLedger`, 2 GB `SIBLING_MARGIN_BYTES`; `osReserveBytes` 2..8 GB, `--os-reserve-gib 0` / app toggle).
 - **A long prefill EVICTS the hot cache to be admitted, on the inference thread** (#353, `evictLruToAdmit`); refusals by NAME (`PrefillDoesNotFit` → 400); warm prompts bill via `WarmPrefix`; ONE `[admission]` line.
+- **A `repeatable_prefill` model's greedy or seeded prompt that does not fit waits for room at its static pin**
+  (`waitForRoom`, `REPEATABLE_WAIT_MS`), then is refused (`PrefillDoesNotFit`): another width moved a request's bytes.
 - **A prompt that does not fit UNLOADS idle resident models before it is refused** (`fitAfterUnloadingIdle`, LRU, never its own model): an image model idle beside GLM-5.3 held the memory an agent turn needed, and the 400 ended the agent's session. A load refused for memory does the same and retries (`loadAfterUnloadingIdle`): a plugin sizes its own caches from what is free, past the gate.
 - **A hot cache a revise cut by over a quarter unloads ONE idle media model before its model's next prefill**
   (`reclaimSqueezedCache`, `squeezed_from`); a media job that grew active memory re-checks the budgets, since a media
   model's weights land at its first job, after its load's re-check. Idle ACE-Step held DeepSeek-V4.1's budget at 0.
 - **A multi-chunk prompt RESERVES its KV up front** (`reservedPrefillTokens`: a grow copies the cache); qwen4_exp past 32k pre-buys generation headroom (`KVCache.reservedTokens`); `max_tokens` clamped FIRST. A decode-billed bill that sets `reserves_request` (streamed Ling) reserves its whole request to the context, and its decode bill prices that KV once.
 - **Long-context mechanisms of #363 gate on ONE predicate** (`ModelConfig.longCtxGated()`, qwen4_exp).
+- **A plugin's optional accelerators ride its `resident_bytes` and are declined, never the load** (`declineAccel`): a bill
+  that does not fit (live memory at load, the resident cap at the gate) is re-billed under `"accel":false` and the load
+  serves without them, logged by name; a plugin that bills no less keeps its bill.
 - **Gates, preflight and COMMIT read ONE estimator** (#126, `estimatePeakResidentBytes` → `gateEstimateBytes`); a refusal quotes the number it COMPARED (`loadRequirementBytes`); staged bills are per-STAGE and a residency bill is a PLAN (`stagedPeakBytes`, `ltxPeakBytes`).
 - **An H3 request is billed on its OWN sequence** (`h3ActivationBytes`: `h3RequestRows` x `H3_ROW_BYTES` + the fast recipe's per-block attention cache; it prices the resident plan too, and `handleVideoH3` refuses the staged one by NAME before any stage loads, #764): the per-model peak bills one canvas, and a 1536x672 x 124f run died in an uncatchable Metal OOM on its first step.
 - **A video response is ONE JSON body**: the transport cap bills DELIVERED frames incl. chain windows (#283, `videoRgbTransportReason`, 768 MB).
@@ -124,6 +139,9 @@ Attention + KV:
 - **A fallible re-init BEHIND a `deinit` leaves a freed object** — build first, then swap (`KVCache.reinit`). A handle freed before a fallible op is reset AT the free (`updateDense`). Guard: `KVCache dense update` fault sweep.
 - **KV growth is PROPORTIONAL** (`nextCapacity` +25%, floor one chunk, cap 8192) and stops at the context plus the widest verify (`limitGrowth`, set per request). `active` flat while phys climbs = the POOL (`/props` `memory.cache_bytes`).
 - **Allocator cache**: `mlx_clear_cache()` per CHUNK and per emitted block, un-skippable (#110): `applyMlxCacheLimit` once in `main()`; cadence interval-based; `Generator.advanceStep` is the one step mover; `finishSlot` clears the tail once nobody else decodes (`finishReturnsPool`: company would re-allocate it next tick).
+- **Every prompt logs one `[repro]` line** (`repro.zig`: `inputs=` the build, OS build, machine, pack and `MLX_` set; `plan=`
+  the pinned width, KV, sampling key, spec mode, solo rounds; `company=` where another request narrowed the width): equal
+  digests with different bytes are a kernel's defect (an unwritten read or a race), never a decision.
 - **Hybrid-SSM prefix cache retains ~3.4× what it reports** (lever = ENTRY COUNT, `ramCappedPrefixCacheEntries`). SSM-checkpoint stride never sub-divides the chunk; dense hd-256 chunk cap 8192, MoE 4096.
 - **Hybrid prefix candidates rank by RESTORABLE SSM position** (`findBestRestorableMatch`). The always-on SSM snapshot sits `SSM_SNAPSHOT_BACKOFF` (30) tokens BEFORE prompt end.
 - **A re-rendered answer re-tokenizes, and a sampled answer need not be canonical** (`" ----" "--------"` against

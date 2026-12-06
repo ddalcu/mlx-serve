@@ -145,7 +145,9 @@ pub const Caps = packed struct(u64) {
     ablation: bool = false,
     /// A prompt forward asked for `Logits.last_row` returns its last row's logits alone, bit-identical to that row of
     /// its `.all_rows` result, and still every hidden and captured row it is asked for. The host asks for it on the
-    /// prefill's prompt forwards unless the request echoes prompt logprobs.
+    /// prefill's prompt forwards unless the request echoes prompt logprobs. The SDK's bases slice the head's call over
+    /// every row of the forward, so the bytes do not depend on the mode; a plugin that runs its own head owns the same
+    /// contract.
     prompt_last_row: bool = false,
     /// The load streams an MLX pack's routed experts on the `stream_experts` setting (`sdk/weights/streamed.zig`):
     /// the preflight bills their slot rows, not the experts. Without it the setting is refused by name.
@@ -157,7 +159,20 @@ pub const Caps = packed struct(u64) {
     /// `launchFor`) and fails when it cannot. Without it the host refuses a model the launch names adapters for, by
     /// name, before reading a weight: never served bare.
     lora: bool = false,
-    _: u29 = 0,
+    /// The prefill's last chunk and its final span (the last token, and the snapshot backoff's rows) are one forward,
+    /// which files the backoff checkpoint inside its rows (`Forward.ssm_checkpoints`, `CacheOps.checkpoint`): a prompt
+    /// costs one forward fewer, and its rows then agree with a restore of it in the order class, not bit for bit. The
+    /// host honors it only where the NAX verify kernels are available (M5 and later): a parse cannot ask the device.
+    folds_prompt_tail: bool = false,
+    /// A prompt chunk's boundary schedules the chunk's arrays and releases the pool's free buffers while the GPU
+    /// finishes the chunk, then clears once more after the wait. The same kernels run in the same order, so every value
+    /// is unchanged. The host honors it only where the NAX verify kernels are available (M5 and later).
+    clears_pool_early: bool = false,
+    /// A repeatable (greedy or seeded) request's bytes depend on nothing a boot measures: the prompt chunk is pinned
+    /// from the machine and the pack, never live memory, and a prompt that does not fit waits for room, then is
+    /// refused by name, instead of running at another width.
+    repeatable_prefill: bool = false,
+    _: u26 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -1384,12 +1399,26 @@ pub const ModelTable = extern struct {
     /// it (`passHooks`).
     passes: ?*const PassHooks = null,
 
+    /// The load's own warm-up has run and the model serves requests from now on: work the plugin does only while it
+    /// warms stops here. Once per load, on the inference thread, after the load's own requests (`--warmup-full`) and
+    /// before the first one it serves. Read it through `readyOf`.
+    ready: ?*const fn (m: *anyopaque) callconv(.c) void = null,
+
     /// `passes`, or null from a plugin whose table ends before it.
     pub fn passHooks(t: *const ModelTable) ?*const PassHooks {
         if (t.size < @offsetOf(ModelTable, "passes") + @sizeOf(?*const PassHooks)) return null;
         const h = t.passes orelse return null;
         return if (h.size >= @sizeOf(PassHooks)) h else null;
     }
+
+    /// `ready`, null on a table whose `size` ends before it.
+    pub fn readyOf(t: *const ModelTable) ?*const fn (m: *anyopaque) callconv(.c) void {
+        if (t.size < @offsetOf(ModelTable, "ready") + @sizeOf(@FieldType(ModelTable, "ready"))) return null;
+        return t.ready;
+    }
+
+    /// The smallest table the loader admits: one built before `ready`, which reads as absent.
+    pub const min_size: u32 = @offsetOf(ModelTable, "ready");
 };
 
 /// The modes a model serves: prefill, decode and verify always; the rest as its caps declare. An encoder (`embed`)
@@ -1410,6 +1439,15 @@ test "abi plugin: caps fit one word with the generic defaults" {
     try testing.expectEqual(@as(usize, 8), @sizeOf(Caps));
     const c: Caps = .{};
     try testing.expect(c.prefix_cache and c.batch_per_slot_attn and c.batch_pads_kv and !c.batches_decode);
+}
+
+// Bar: the two prompt-chunk caps follow `lora`, so a caps word from a plugin built before them reads both unset (the
+// engine then runs its chunks, the tail span and the plain pool clear).
+test "abi plugin: an older plugin's caps word ends at lora, and reads folds_prompt_tail and clears_pool_early unset" {
+    try testing.expectEqual(@bitOffsetOf(Caps, "lora") + 1, @bitOffsetOf(Caps, "folds_prompt_tail"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "folds_prompt_tail") + 1, @bitOffsetOf(Caps, "clears_pool_early"));
+    const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "folds_prompt_tail")) - 1);
+    try testing.expect(older.lora and !older.folds_prompt_tail and !older.clears_pool_early);
 }
 
 test "abi plugin: an older plugin's caps word ends before prompt_last_row, which it reads unset" {
@@ -1489,6 +1527,16 @@ test "abi plugin: a table that ends before passes, or leaves it null, plans no p
     t.size = @sizeOf(ModelTable);
     t.passes = null;
     try testing.expect(t.passHooks() == null);
+}
+
+test "abi plugin: a model table built before `ready` reads it as absent" {
+    // Bar: a table whose size ends at `min_size` has no ready hook; a full one has the hook it set.
+    var t: ModelTable = .{ .name = .of("toy"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = undefined, .weights = undefined, .ready = &struct {
+        fn f(_: *anyopaque) callconv(.c) void {}
+    }.f };
+    try testing.expect(t.readyOf() != null);
+    t.size = ModelTable.min_size;
+    try testing.expect(t.readyOf() == null);
 }
 
 test "abi plugin: unset generation defaults read as unset" {
