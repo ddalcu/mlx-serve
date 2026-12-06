@@ -176,14 +176,6 @@ pub fn exportPtxCacheDir(stamp: []const u8) void {
     if (ptxCacheDir(&buf, tmp, stampId(&id_buf, stamp))) |dir| env.set(.MLX_PTX_CACHE_DIR, dir.ptr);
 }
 
-/// macOS drops Metal residency ~2 s after the GPU idles and MLX requests it once per set, so
-/// between requests a near-RAM model is compressed until the machine panics. Must run before
-/// MLX builds its device.
-pub fn exportResidencyRefresh() void {
-    if (comptime builtin.os.tag != .macos) return;
-    if (env.get(.MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS) == null) env.set(.MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS, "1000");
-}
-
 var cuda_cache: ?bool = null;
 
 /// The stream weight files load on. A CPU-stream load allocates host memory: on a discrete
@@ -972,8 +964,10 @@ pub fn check(ret: c_int) !void {
 // Every apply reports the bytes MLX's residency sets hold wired of the bytes they
 // track (`wired W of T MB tracked`) and warns when W < T: a buffer the GPU reads
 // outside every set is paged back in on use, which only prefill time shows. A
-// no-copy wrap is tracked and wired for its whole life
-// (patches/mlx-metal-wire-user-buffers.patch).
+// no-copy wrap is tracked and wired for its whole life, an apply at an unchanged
+// limit still wires what fits, and on macOS MLX re-requests the sets' residency
+// every 1000 ms unless MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS=0, which the
+// report warns (patches/mlx-metal-wire-user-buffers.patch).
 
 pub const WiredMode = enum {
     off, // wire nothing (MLX default behavior)
@@ -1016,15 +1010,23 @@ pub fn wiredCap(device_working_set: u64, active_bytes: u64, prev_wired_limit: u6
 
 pub const WiredPolicyResult = struct { mode: WiredMode, target: ?usize, residency: ?WiredResidency = null };
 
-/// MLX's residency sets after an apply: every tracked buffer's bytes, the bytes placed in a set, and the limit.
+/// MLX's residency sets after an apply: every tracked buffer's bytes, the bytes placed in a set, the limit, and the
+/// interval at which MLX re-requests the sets' residency (null on a libmlx that does not report it).
 pub const WiredResidency = struct {
     tracked: usize,
     wired: usize,
     limit: usize,
+    refresh_ms: ?usize = null,
 
     /// Tracked bytes outside every set: the GPU's reads of them page back in after idle.
     pub fn unwired(self: WiredResidency) usize {
         return self.tracked -| self.wired;
+    }
+
+    /// True on macOS when MLX reports its residency refresh off: macOS then drops the sets' residency ~2 s after
+    /// the GPU idles, and the next request pages them back in.
+    pub fn refreshOff(self: WiredResidency) bool {
+        return builtin.os.tag == .macos and self.refresh_ms == 0;
     }
 };
 
@@ -1034,9 +1036,10 @@ pub fn wiredResidency() ?WiredResidency {
     const self = std.c.dlopen(null, .{ .LAZY = true }) orelse return null;
     const sym = std.c.dlsym(self, "mlx_metal_residency_stats") orelse return null;
     const stats: *const fn ([*]usize, usize) callconv(.c) void = @ptrCast(@alignCast(sym));
-    var v = [3]usize{ 0, 0, 0 };
+    const unreported = std.math.maxInt(usize);
+    var v = [4]usize{ 0, 0, 0, unreported };
     stats(&v, v.len);
-    return .{ .tracked = v[0], .wired = v[1], .limit = v[2] };
+    return .{ .tracked = v[0], .wired = v[1], .limit = v[2], .refresh_ms = if (v[3] == unreported) null else v[3] };
 }
 
 /// A `[wired]` line's figures, in MB (`limit`, `wired`, `tracked`; the last two 0 on a libmlx without residency stats).
@@ -1058,8 +1061,9 @@ pub const WiredLine = struct {
 /// The last `[wired]` line printed (one per process: a plugin's applies and the server's share it).
 pub const wired_line_shared = @import("../sdk/util/shared.zig").Shared(?WiredLine, "mlx_wired_line", null, @This());
 
-/// The `[wired]` line after an apply, printed only when it `moved` from the last one printed; a shortfall (wired
-/// below tracked) is always warned by name. Returns the unwired bytes.
+/// The `[wired]` line after an apply, printed only when it `moved` from the last one printed, with a warning when
+/// MLX's residency refresh is off; a shortfall (wired below tracked) is always warned by name. Returns the unwired
+/// bytes.
 pub fn logWired(r: WiredPolicyResult) usize {
     const MB = 1024 * 1024;
     const t = r.target orelse {
@@ -1075,6 +1079,7 @@ pub fn logWired(r: WiredPolicyResult) usize {
             log.info("[wired] mode={s} limit={d} MB (this libmlx reports no residency)\n", .{ @tagName(r.mode), line.limit })
         else
             log.info("[wired] mode={s} limit={d} MB, wired {d} of {d} MB tracked\n", .{ @tagName(r.mode), line.limit, line.wired, line.tracked });
+        if (res.refreshOff()) log.warn("[wired] residency refresh off (MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS=0): macOS drops the wired sets' residency ~2 s after the GPU idles, and the next request pages them back in\n", .{});
     }
     const short = res.unwired();
     if (short > 0) log.warn("[wired] residency shortfall: {d} MB tracked are not wired (mode={s}, limit {d} MB); the GPU pages them back in on use\n", .{ short / MB, @tagName(r.mode), res.limit / MB });
@@ -1316,6 +1321,55 @@ test "wired residency: an apply whose limit is below the tracked bytes reports t
     try std.testing.expectEqual(res.tracked - res.wired, logWired(r));
 }
 
+test "wired residency: MLX re-requests residency every 1000 ms on macOS, whoever built the device first" {
+    // Bar: the test process builds MLX's device before any test (test_process.zig) and exports nothing, yet the sets
+    // report the user's MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS, else 1000 ms; a 0 (the opt-out) is warned.
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (noGpuBackend() or virtualGpu()) return error.SkipZigTest;
+    const want: usize = if (env.span(.MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS)) |v|
+        @intCast(@max(std.fmt.parseInt(i64, v, 10) catch return error.SkipZigTest, 0))
+    else
+        1000;
+    const res = wiredResidency() orelse return error.NoResidencyStats;
+    try std.testing.expectEqual(@as(?usize, want), res.refresh_ms);
+    try std.testing.expectEqual(want == 0, res.refreshOff());
+    try std.testing.expect(!(WiredResidency{ .tracked = 1, .wired = 1, .limit = 1, .refresh_ms = 1000 }).refreshOff());
+    try std.testing.expect((WiredResidency{ .tracked = 1, .wired = 1, .limit = 1, .refresh_ms = 0 }).refreshOff());
+    try std.testing.expect(!(WiredResidency{ .tracked = 1, .wired = 1, .limit = 1 }).refreshOff());
+}
+
+test "wired residency: an apply at an unchanged limit wires a buffer made while cached buffers filled the set" {
+    // Bar: a buffer allocated while cached buffers fill the set stays unwired; once the cache is cleared, re-applying
+    // the SAME limit wires it, so every apply wires what fits since the last one.
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    if (noGpuBackend() or virtualGpu()) return error.SkipZigTest;
+    try check(mlx_clear_cache());
+    const start = wiredResidency() orelse return error.NoResidencyStats;
+    const big: usize = 32 << 20;
+    const limit = start.tracked + big + (1 << 20);
+    const saved_limit = setWiredLimit(0);
+    defer _ = setWiredLimit(saved_limit);
+    _ = setWiredLimit(limit);
+
+    var a = mlx_array_new();
+    try check(mlx_arange(&a, 0, @floatFromInt(big / 4), 1, .float32, gpuStream()));
+    try check(mlx_array_eval(a));
+    _ = mlx_array_free(a);
+    const cached = wiredResidency().?;
+    var b = mlx_array_new();
+    defer _ = mlx_array_free(b);
+    try check(mlx_arange(&b, 0, @floatFromInt(big / 8), 1, .float32, gpuStream()));
+    try check(mlx_array_eval(b));
+    const full = wiredResidency().?;
+    try check(mlx_clear_cache());
+    _ = setWiredLimit(limit);
+    const reapplied = wiredResidency().?;
+
+    try std.testing.expect(cached.tracked >= start.tracked + big); // the freed buffer stayed in MLX's cache
+    try std.testing.expect(full.unwired() >= big / 2); // the new buffer did not fit beside it
+    try std.testing.expectEqual(reapplied.tracked, reapplied.wired);
+}
+
 test "wired residency: a [wired] line prints only for another mode or a figure moved by more than 1%" {
     // Bar: a load's per-layer applies (each ~100 MB more of ~310 GB) print no line; a new mode, a 1%+ move or an unload does.
     const a = WiredLine{ .mode = .max, .limit = 499642, .wired = 309370, .tracked = 309370 };
@@ -1554,17 +1608,6 @@ test "cudaHomeDefault: export /opt/cuda only when nothing else names a toolkit" 
     try std.testing.expect(cudaHomeDefault(true, false, true) == null);
     try std.testing.expect(cudaHomeDefault(false, true, true) == null);
     try std.testing.expect(cudaHomeDefault(false, false, false) == null);
-}
-
-test "exportResidencyRefresh: defaults to 1000 ms on macOS, keeps a value the user set (0 opts out)" {
-    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
-    const saved = env.override(.MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS, null);
-    defer saved.restore();
-    exportResidencyRefresh();
-    try std.testing.expectEqualStrings("1000", env.span(.MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS).?);
-    env.set(.MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS, "0");
-    exportResidencyRefresh();
-    try std.testing.expectEqualStrings("0", env.span(.MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS).?);
 }
 
 test "ptxCacheDir: each staged MLX build compiles into its own kernel cache" {

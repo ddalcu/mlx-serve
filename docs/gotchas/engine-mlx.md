@@ -198,6 +198,20 @@ Fix: `patches/mlx-metal-wire-user-buffers.patch` wires every no-copy wrap for it
 `mlx_metal_residency_stats`; every `applyWiredPolicy` logs `wired W of T MB tracked` and warns when W < T.
 Guards: the `wired residency` tests in `src/mlx/ffi.zig`; the patch inverts upstream's "user buffer is not wired" test.
 
+### A start-up call built MLX's device first, and the residency refresh latched off
+Defect: with the allocator accounts on, DeepSeek-V4.1 NVFP4 read its prompt 43% slower (TTFT +2.4 s) with the same
+decode and text. The GPU memory trace showed all ~447 GB leaving residency about 2 s after the GPU idled, while
+`[wired]` still said every byte was wired.
+Cause: macOS drops a residency set's standing request after GPU idle; MLX re-requests it only when
+`MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS` is above 0, read once when the device is built. mlx-serve exported 1000 from
+`main` with a "must run before MLX builds its device" comment; the accounts' enable built the device above it, so MLX
+latched 0. The `[wired]` check compares MLX's bookkeeping with itself and could not see it.
+Fix: `patches/mlx-metal-wire-user-buffers.patch` makes 1000 MLX's own default on macOS (a user's 0 still opts out),
+reports the interval the sets read as `mlx_metal_residency_stats`' fourth field, and `[wired]` warns when it is 0. The
+same patch lets an apply at an unchanged limit wire buffers that did not fit at their allocation.
+Guards: the `wired residency` tests in `src/mlx/ffi.zig` (the refresh read after the test process built the device
+first, and an equal-limit apply that must wire a buffer made while cached buffers filled the set).
+
 ### SSM state init, the parameter-free norm, Nemotron's dt limit
 Defect: three load-time traps on hybrid trunks. Fix: init checks `ssm_state.ctx == null` (`initialized` is set after
 the conv update, before the recurrence exists); a parameter-free RMS norm passes `ones([dim])` (mlx-c crashes on a
