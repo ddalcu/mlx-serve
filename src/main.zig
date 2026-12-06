@@ -775,6 +775,8 @@ pub fn main(init: std.process.Init) !void {
             if (mlx_engine.api().cluster_probe(io, args[2..]) != null) std.process.exit(1);
             return;
         } else if (std.mem.eql(u8, cmd, "plugin")) {
+            // `plugin check` hands a media plugin the host table, whose model claimant asks the built-ins.
+            @import("host/plugins/loader.zig").process.get().builtins = &@import("plugins/registry.zig").entries;
             @import("host/plugins/cli.zig").cmdPlugin(allocator, io, args[2..]) catch std.process.exit(1);
             return;
         } else if (std.mem.eql(u8, cmd, "launch")) {

@@ -271,7 +271,14 @@ pub fn write(a: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
     inline for (types) |T| switch (@typeInfo(T)) {
         inline .@"struct", .@"union" => |s, tag| if (s.layout == .@"extern") {
             try out.print(a, "{s} {s} {{\n", .{ if (tag == .@"union") "union" else "struct", cName(T) });
-            inline for (s.field_names, s.field_types) |n, F| try writeField(a, out, cName(T), n, F);
+            comptime var end: usize = 0;
+            inline for (s.field_names, s.field_types) |n, F| {
+                // A field aligned past its natural offset (`align(N)`) gets the gap as bytes C would not insert.
+                const gap = if (tag == .@"struct") @offsetOf(T, n) - std.mem.alignForward(usize, end, @alignOf(F)) else 0;
+                if (gap > 0) try out.print(a, "    uint8_t _pad_{s}[{d}];\n", .{ n, gap });
+                try writeField(a, out, cName(T), n, F);
+                end = @offsetOf(T, n) + @sizeOf(F);
+            }
             try out.appendSlice(a, "};\n");
             try out.print(a, "MLXS_ASSERT(sizeof({0s}) == {1d}, \"{0s} size\");\n", .{ cName(T), @sizeOf(T) });
             if (tag == .@"struct") inline for (s.field_names) |n| try out.print(a, "MLXS_ASSERT(offsetof({0s}, {1s}) == {2d}, \"{0s}.{1s} offset\");\n", .{ cName(T), fieldName(n), @offsetOf(T, n) });
