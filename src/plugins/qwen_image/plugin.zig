@@ -227,18 +227,27 @@ const vae_cfg =
     \\"latents_mean":[0.1,-0.2,0.3,0,0.05,-0.1,0.2,0,0.1,-0.3,0,0.2,-0.05,0.1,0,-0.1],
     \\"latents_std":[1.5,2,1.2,1,1.8,2.2,1.1,1.4,1.6,2.4,1.3,1,1.9,2.1,1.2,1.7]}
 ;
+const zeros64 = "0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0," ++ "0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0," ++ "0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0," ++ "0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0";
+const ones64 = "1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1," ++ "1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1," ++ "1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1," ++ "1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1";
+const vae_cfg_64 =
+    \\{"base_dim":8,"decoder_base_dim":8,"z_dim":64,"num_res_blocks":1,"dim_mult":[1,1,2,2,2],"temperal_downsample":[false,true,true,false],"latents_mean":[
+++ zeros64 ++ "],\"latents_std\":[" ++ ones64 ++ "]}";
 
 /// A seeded random pack in the diffusers layout: the 64-wide Qwen3-VL text stack (mage_flow's tiny encoder), a
 /// 2-block DiT (hidden 64, two heads of 32, a 4-bit MLP) and the VAE at 8/16 channels, encoder included (variation).
 /// A 256x256 canvas is 16x16 latent tokens.
 pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
+    return fixtureForZ(a, z);
+}
+
+fn fixtureForZ(a: std.mem.Allocator, comptime z_ch: u64) !sdk.fixture.Fixture {
     const T = sdk.tensors.Tensors;
     var te = T.init(a, 51);
     try mf_plugin.textEncoder(&te, "model.language_model.", 256 + specials.len, 64);
 
     const d = 64;
     var dit = T.init(a, 52);
-    try linear(&dit, "img_in", .{}, d, z);
+    try linear(&dit, "img_in", .{}, d, z_ch);
     try dit.fill("txt_in.text_norm.weight", .{}, &.{64}, .BF16, 0);
     try linear(&dit, "txt_in.in_layer", .{}, d, 64);
     try linear(&dit, "txt_in.out_layer", .{}, d, d);
@@ -246,7 +255,7 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
     try linear(&dit, "time_text_embed.timestep_embedder.linear_2", .{}, d, d);
     try linear(&dit, "modulation.1", .{}, 4 * d, d);
     try linear(&dit, "norm_out.linear", .{}, d, d);
-    try linear(&dit, "proj_out", .{}, z, d);
+    try linear(&dit, "proj_out", .{}, z_ch, d);
     for (0..2) |i| {
         inline for (.{ "attn.to_q", "attn.to_k", "attn.to_v", "attn.to_out.0" }) |n| try linear(&dit, "transformer_blocks.{d}." ++ n, .{i}, d, d);
         inline for (.{ "attn.norm_q", "attn.norm_k" }) |n| try dit.fill("transformer_blocks.{d}." ++ n ++ ".weight", .{i}, &.{32}, .BF16, 1);
@@ -257,8 +266,8 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
 
     var vae = T.init(a, 53);
     const dec = 8;
-    try conv(&vae, "post_quant_conv", .{}, z, z, 1);
-    try conv(&vae, "decoder.conv_in", .{}, dec * mult[4], z, 3);
+    try conv(&vae, "post_quant_conv", .{}, z_ch, z_ch, 1);
+    try conv(&vae, "decoder.conv_in", .{}, dec * mult[4], z_ch, 3);
     try mid(&vae, "decoder", dec * mult[4]);
     var c_in: u64 = dec * mult[4];
     for (0..5) |i| {
@@ -280,18 +289,22 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
     }
     try mid(&vae, "encoder", c_in);
     try vae.fill("encoder.norm_out.gamma", .{}, &.{c_in}, .F32, 1);
-    try conv(&vae, "encoder.conv_out", .{}, 2 * z, c_in, 3);
-    try conv(&vae, "quant_conv", .{}, 2 * z, 2 * z, 1);
+    try conv(&vae, "encoder.conv_out", .{}, 2 * z_ch, c_in, 3);
+    try conv(&vae, "quant_conv", .{}, 2 * z_ch, 2 * z_ch, 1);
 
+    const dit_cfg = std.fmt.comptimePrint(
+        "{{\"num_layers\":2,\"num_attention_heads\":2,\"attention_head_dim\":32,\"in_channels\":{d},\"out_channels\":{d},\"context_in_dim\":64,\"mlp_ratio\":3,\"axes_dims_rope\":[8,12,12]}}",
+        .{ z_ch, z_ch },
+    );
     return .{
         .files = try a.dupe(sdk.fixture.File, &.{
             .{ .name = "model_index.json", .bytes = "{\"_class_name\":\"QwenImage21Pipeline\"}" },
             .{ .name = "processor/tokenizer.json", .bytes = try sdk.byte_tokenizer.json(a, &specials) },
             .{ .name = "text_encoder/config.json", .bytes = "{}" },
             .{ .name = "text_encoder/model.safetensors", .bytes = try te.bytes() },
-            .{ .name = "transformer/config.json", .bytes = "{\"num_layers\":2,\"num_attention_heads\":2,\"attention_head_dim\":32,\"in_channels\":16,\"out_channels\":16,\"context_in_dim\":64,\"mlp_ratio\":3,\"axes_dims_rope\":[8,12,12]}" },
+            .{ .name = "transformer/config.json", .bytes = dit_cfg },
             .{ .name = "transformer/model.safetensors", .bytes = try dit.bytes() },
-            .{ .name = "vae/config.json", .bytes = vae_cfg },
+            .{ .name = "vae/config.json", .bytes = if (z_ch == 64) vae_cfg_64 else vae_cfg },
             .{ .name = "vae/model.safetensors", .bytes = try vae.bytes() },
         }),
         .body = "{\"prompt\":\"a red cat\",\"size\":\"256x256\",\"steps\":2,\"seed\":3,\"guidance_scale\":2.5,\"negative_prompt\":\"blurry\"}",
@@ -341,4 +354,20 @@ test "qwen_image: the tiny pack's pipeline (CFG, variation) is bit-equal to its 
     try mlx.check(mlx.mlx_array_eval(t2i));
     try mlx.check(mlx.mlx_array_eval(v));
     try golden.expect("qwen_image_pipeline", &.{ .{ .name = "t2i", .array = t2i }, .{ .name = "variation", .array = v } });
+}
+
+test "qwen_image: live preview emits one JPEG per denoise step when opted in on a 16-ch pack" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try MediaPack(@This()).open(arena.allocator());
+    defer pack.close();
+    try pack.expectLivePreview(pack.fx.body);
+}
+
+test "qwen_image: live preview emits one JPEG per denoise step when opted in" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try MediaPack(@This()).openFixture(arena.allocator(), try fixtureForZ(arena.allocator(), 64));
+    defer pack.close();
+    try pack.expectLivePreview(pack.fx.body);
 }

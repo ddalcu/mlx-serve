@@ -117,5 +117,47 @@ if [ -f "$OUT/t2i.png" ]; then
     && echo "PASS: edit keeps 1024x768, encodes one reference, a picture (seam ratio $SEAM)" || { echo "FAIL: edit -> $d (seam ratio ${SEAM:-n/a})"; rc=1; }
 fi
 
+# [6] live SSE per-step previews (`"stream": true, "preview": true`).
+sse_out="$OUT/preview.sse"
+code=$(curl -sS --no-buffer --max-time 1800 -o "$sse_out" -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/v1/images/generations" \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"a red apple on a wooden table, studio light","size":"768x768","seed":11,"min_generation_area":589824,"stream":true,"preview":true,"preview_max_side":256}')
+if [ "$code" = "200" ] && python3 - "$sse_out" "${DUMP_PREVIEW_DIR:-}" <<'PY'
+import base64, json, os, sys
+sse_path, dump_dir = sys.argv[1], sys.argv[2]
+if dump_dir:
+    os.makedirs(dump_dir, exist_ok=True)
+previews = 0
+completed_png = None
+for line in open(sse_path, "r", encoding="utf-8"):
+    if not line.startswith("data: "):
+        continue
+    raw = line[6:].strip()
+    if raw == "[DONE]":
+        continue
+    ev = json.loads(raw)
+    if ev.get("type") == "progress" and "preview" in ev:
+        jpg = base64.b64decode(ev["preview"])
+        assert jpg[:2] == b"\xff\xd8", f"bad JPEG SOI: {jpg[:4]!r}"
+        assert ev.get("mime") == "image/jpeg"
+        assert ev.get("w", 0) > 0 and ev.get("h", 0) > 0
+        previews += 1
+        if dump_dir:
+            open(os.path.join(dump_dir, f"step_{ev.get('step', previews):02d}.jpg"), "wb").write(jpg)
+    elif ev.get("type") == "complete":
+        completed_png = base64.b64decode(ev["data"][0]["b64_json"])
+        assert completed_png[:8] == b"\x89PNG\r\n\x1a\n"
+        if dump_dir:
+            open(os.path.join(dump_dir, "final.png"), "wb").write(completed_png)
+assert previews == 6, f"expected 6 per-step previews, got {previews}"
+assert completed_png is not None, "missing final complete PNG"
+print(f"PASS: streamed {previews} valid step JPEGs + final PNG")
+PY
+then
+  :
+else
+  echo "FAIL: live SSE preview check (http=$code)"; rc=1
+fi
+
 echo "outputs: $OUT"
 exit $rc

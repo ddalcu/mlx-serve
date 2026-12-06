@@ -2,7 +2,7 @@ import { imageReference, type Reference } from "../core/image-reference";
 import { Library, type LibraryItem } from "../core/library";
 import { t } from "../i18n/i18n";
 import type { Connection } from "./connection.svelte";
-import { buildImageRequest, ImageController, imageDefaults, imageProfile, resolveCanvas, sourceCanvases } from "./image-state.svelte";
+import { buildImageRequest, ImageController, imageDefaults, imageProfile, resolveCanvas, sourceCanvases, supportsImagePreview } from "./image-state.svelte";
 
 const finite = (v: unknown): v is Reference =>
   !!v &&
@@ -48,6 +48,9 @@ export class ImageWorkspace {
   }
   get profile() {
     return imageProfile(this.model);
+  }
+  get supportsPreview() {
+    return supportsImagePreview(this.model);
   }
   get editing() {
     const p = this.profile;

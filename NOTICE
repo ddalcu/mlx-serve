@@ -826,8 +826,9 @@ and they are listed because they made that work possible.
     fixtures it produces are golden values, not source.
   * ComfyUI's `comfy/latent_formats.py` and `latent_preview.py` (GPL-3.0), the
     reference for the per-step denoise preview: the published latent-to-RGB
-    fits `LTXAV` (128 channels) and `MiniMaxH3Video` (24), and the
-    `Latent2RGBPreviewer` + `preview_to_image` arithmetic they are applied
+    fits `LTXAV` (128 channels), `MiniMaxH3Video` (24), `Flux2` (32 after 2x2
+    spatial unpatchify), `Wan21` (16), `QwenImage21` (64), and `MingImage` (16),
+    and the `Latent2RGBPreviewer` + `preview_to_image` arithmetic they are applied
     with. `tests/dump_latent_rgb_factors.py` EXECUTES those classes to emit
     `src/sdk/media/latent_rgb.zig` and `src/fixtures/latent_rgb.json`; the coefficients
     and reference outputs it produces are golden values, not source, and no

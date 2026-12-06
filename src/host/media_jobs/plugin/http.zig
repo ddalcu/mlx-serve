@@ -561,6 +561,37 @@ test "plugin arm: a served job counts once in its model's usage row and the medi
     try testing.expectEqual(@as(i64, 1), media.get("count").?.integer);
 }
 
+fn imageRoute(conn: *Conn, a: std.mem.Allocator, body: []const u8, e: *Engine) !void {
+    return handle(a, conn, body, e, .image, "img");
+}
+
+test "plugin arm: an image job forwards SSE preview frames when preview:true and omits them otherwise" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const t = Fake.table(.image, false);
+    const e = try fakeEngine(&tmp, &t);
+    defer e.deinit();
+    Fake.result = "png-bytes";
+
+    const enc = std.base64.standard.Encoder;
+    const b64_jpg = try a.alloc(u8, enc.calcSize(Fake.jpeg.len));
+    defer a.free(b64_jpg);
+    _ = enc.encode(b64_jpg, Fake.jpeg);
+    const preview_needle = try std.fmt.allocPrint(a, "\"preview\":\"{s}\"", .{b64_jpg});
+    defer a.free(preview_needle);
+
+    const with_prev = try capture(a, imageRoute, .{ a, "{\"stream\":true,\"preview\":true,\"preview_max_side\":256}", e });
+    defer a.free(with_prev);
+    try testing.expect(std.mem.indexOf(u8, with_prev, preview_needle) != null);
+    try testing.expect(std.mem.indexOf(u8, with_prev, "\"mime\":\"image/jpeg\"") != null);
+
+    const no_prev = try capture(a, imageRoute, .{ a, "{\"stream\":true}", e });
+    defer a.free(no_prev);
+    try testing.expect(std.mem.indexOf(u8, no_prev, "\"preview\":") == null);
+    try testing.expect(std.mem.indexOf(u8, no_prev, "\"stage\":\"denoise\"") != null);
+}
+
 fn audioRoute(conn: *Conn, a: std.mem.Allocator, body: []const u8, e: *Engine) !void {
     return handle(a, conn, body, e, .speech, "w");
 }
