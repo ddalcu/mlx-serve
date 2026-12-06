@@ -14,6 +14,8 @@ const ops = @import("../../mlx/ops.zig");
 const log = @import("../../sdk/util/log.zig");
 const model_mod = @import("../../sdk/weights/load.zig");
 const sse = @import("../../sdk/media/progress.zig");
+const preview = @import("../../sdk/media/preview.zig");
+const preview_mlx = @import("../../sdk/media/preview_mlx.zig");
 const png = @import("../../sdk/media/png.zig");
 const tok_mod = @import("../../sdk/tokenizer/tokenizer.zig");
 const lora_mod = @import("../../sdk/weights/lora.zig");
@@ -1648,7 +1650,27 @@ pub const Engine = struct {
             g.drop(img);
             img = next;
             try ops.eval(img);
-            if (progress) |p| p.emit("Generating", @intCast(i + 1 - start_step), run_steps);
+            if (progress) |p| {
+                const step_n: u32 = @intCast(i + 1 - start_step);
+                preview_mlx.step(
+                    p,
+                    &sg,
+                    img,
+                    v,
+                    tp,
+                    preview.wan21,
+                    KreaPreviewCtx{
+                        .patch = @intCast(cfg.patch),
+                        .h = @intCast(h_),
+                        .w = @intCast(w_),
+                        .ch = @intCast(cfg.channels),
+                    },
+                    unpackKreaPreview,
+                    "Generating",
+                    step_n,
+                    run_steps,
+                );
+            }
         }
         const denoise_ms = stageMs(self.dit.io, &stage_t0);
         if (progress) |p| p.emit("Decoding image", steps, steps);
@@ -1664,6 +1686,17 @@ pub const Engine = struct {
         const clipped = try g.minimum(try g.maximum(decoded, try g.scalar(-1.0, .float32)), try g.scalar(1.0, .float32));
         const half = try g.scalar(0.5, .float32);
         return g.escape(try g.add(try g.mul(clipped, half), half));
+    }
+
+    const KreaPreviewCtx = struct {
+        patch: c_int,
+        h: c_int,
+        w: c_int,
+        ch: c_int,
+    };
+
+    fn unpackKreaPreview(pg: *Graph, x0: Array, ctx: KreaPreviewCtx) !Array {
+        return unpatchify(pg, x0, ctx.patch, ctx.h, ctx.w, ctx.ch);
     }
 
     /// Tokenize + run the pipeline → image [1,3,H,W] f32 [0,1] (owned mlx array;

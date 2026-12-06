@@ -65,40 +65,17 @@ fn hc(t: *Tensors, li: usize, comptime which: []const u8) !void {
     try t.fill("model.layers.{d}." ++ which ++ ".scale", .{li}, &.{3}, .F32, 0.5);
 }
 
-fn routed(t: *Tensors, comptime base: []const u8, args: anytype, E: u64, M: u64, H: u64, exl3: bool) !void {
-    if (exl3) {
-        try exl3Bank(t, base ++ ".switch_mlp.gate_proj", args, E, H, M);
-        try exl3Bank(t, base ++ ".switch_mlp.up_proj", args, E, H, M);
-        try exl3Bank(t, base ++ ".switch_mlp.down_proj", args, E, M, H);
-    } else {
-        try q4(t, base ++ ".switch_mlp.gate_proj", args, &.{ E, M }, H);
-        try q4(t, base ++ ".switch_mlp.up_proj", args, &.{ E, M }, H);
-        try q4(t, base ++ ".switch_mlp.down_proj", args, &.{ E, H }, M);
-    }
+fn routed(t: *Tensors, comptime base: []const u8, args: anytype, E: u64, M: u64, H: u64) !void {
+    try q4(t, base ++ ".switch_mlp.gate_proj", args, &.{ E, M }, H);
+    try q4(t, base ++ ".switch_mlp.up_proj", args, &.{ E, M }, H);
+    try q4(t, base ++ ".switch_mlp.down_proj", args, &.{ E, H }, M);
     try q4(t, base ++ ".shared_experts.gate_proj", args, &.{M}, H);
     try q4(t, base ++ ".shared_experts.up_proj", args, &.{M}, H);
     try q4(t, base ++ ".shared_experts.down_proj", args, &.{H}, M);
 }
 
-/// One EXL3 expert bank as a Sushi pack stores it: `trellis` codes at `EXL3_N` halfwords per 16x16 tile and the
-/// input/output sign vectors `suh`/`svh` (f16, +-1/8).
-fn exl3Bank(t: *Tensors, comptime base: []const u8, args: anytype, E: u64, in: u64, out: u64) !void {
-    try t.halfwords(base ++ ".trellis", args, &.{ E, in / 16, out / 16, EXL3_N });
-    try t.values(base ++ ".suh", args, &.{ E, in }, .F16, try signs(t, E * in));
-    try t.values(base ++ ".svh", args, &.{ E, out }, .F16, try signs(t, E * out));
-}
-
-fn signs(t: *Tensors, n: u64) ![]const f32 {
-    const vs = try t.a.alloc(f32, n);
-    for (vs) |*v| v.* = if (t.prng.random().boolean()) 0.125 else -0.125;
-    return vs;
-}
-
-/// Halfwords per tile at the Sushi GLM pack's rate (k 2.5).
-const EXL3_N = 40;
-
 /// A sparse-attention layer and its routed MoE under `base` (a trunk layer, or the MTP head's block).
-fn dsaMoe(t: *Tensors, comptime base: []const u8, args: anytype, exl3: bool) !void {
+fn dsaMoe(t: *Tensors, comptime base: []const u8, args: anytype) !void {
     const g = glm;
     try q4(t, base ++ ".self_attn.q_a_proj", args, &.{g.Q_LORA}, g.H);
     try norm(t, base ++ ".self_attn.q_a_layernorm.weight", args, g.Q_LORA);
@@ -117,7 +94,7 @@ fn dsaMoe(t: *Tensors, comptime base: []const u8, args: anytype, exl3: bool) !vo
     try t.rand(base ++ ".self_attn.indexer.index_kpool_compress_ape", args, &.{ g.KPOOL, g.IHD }, .BF16, 0.5);
     try t.rand(base ++ ".mlp.gate.weight", args, &.{ g.E, g.H }, .BF16, 0.1);
     try t.rand(base ++ ".mlp.gate.e_score_correction_bias", args, &.{g.E}, .F32, 0.1);
-    try routed(t, base ++ ".mlp", args, g.E, g.M, g.H, exl3);
+    try routed(t, base ++ ".mlp", args, g.E, g.M, g.H);
 }
 
 fn dense(t: *Tensors, li: usize, inter: u64, H: u64) !void {
@@ -126,7 +103,7 @@ fn dense(t: *Tensors, li: usize, inter: u64, H: u64) !void {
     try q4(t, "model.layers.{d}.mlp.down_proj", .{li}, &.{H}, inter);
 }
 
-pub fn glmTensors(a: std.mem.Allocator, seed: u64, exl3: bool) ![]u8 {
+pub fn glmTensors(a: std.mem.Allocator, seed: u64) ![]u8 {
     const g = glm;
     var t = Tensors.init(a, seed);
     try q4(&t, "model.embed_tokens", .{}, &.{g.V}, g.H);
@@ -138,7 +115,7 @@ pub fn glmTensors(a: std.mem.Allocator, seed: u64, exl3: bool) ![]u8 {
         try hc(&t, li, "attn_hc");
         try hc(&t, li, "ffn_hc");
         if (li == 3) {
-            try dsaMoe(&t, "model.layers.{d}", .{li}, exl3);
+            try dsaMoe(&t, "model.layers.{d}", .{li});
         } else {
             const C = g.HV * g.DK;
             inline for (.{ "q", "k", "v" }) |p| {
@@ -160,7 +137,7 @@ pub fn glmTensors(a: std.mem.Allocator, seed: u64, exl3: bool) ![]u8 {
         } else if (li != 3) {
             try t.rand("model.layers.{d}.mlp.gate.weight", .{li}, &.{ g.E, g.H }, .BF16, 0.1);
             try t.rand("model.layers.{d}.mlp.gate.e_score_correction_bias", .{li}, &.{g.E}, .F32, 0.1);
-            try routed(&t, "model.layers.{d}.mlp", .{li}, g.E, g.M, g.H, exl3);
+            try routed(&t, "model.layers.{d}.mlp", .{li}, g.E, g.M, g.H);
         }
     }
     // The MTP head (`mtp.0`): eh_proj over [enorm(embed), hnorm(hidden)], one plain DSA + MoE block, its norm.
@@ -170,25 +147,14 @@ pub fn glmTensors(a: std.mem.Allocator, seed: u64, exl3: bool) ![]u8 {
     try q4(&t, "model.mtp.0.eh_proj", .{}, &.{g.H}, 2 * g.H);
     try norm(&t, "model.mtp.0.block.input_layernorm.weight", .{}, g.H);
     try norm(&t, "model.mtp.0.block.post_attention_layernorm.weight", .{}, g.H);
-    try dsaMoe(&t, "model.mtp.0.block", .{}, exl3);
+    try dsaMoe(&t, "model.mtp.0.block", .{});
     return t.bytes();
 }
 
 pub fn glmFiles(a: std.mem.Allocator, seed: u64) ![]const File {
     const files = try a.alloc(File, 2);
     files[0] = .{ .name = "config.json", .bytes = glm_config };
-    files[1] = .{ .name = "model.safetensors", .bytes = try glmTensors(a, seed, false) };
-    return files;
-}
-
-/// The Sushi pack's `expert_quant` block (`beamster/GLM-5.3-Flash-Sushi-*`).
-pub const sushi_config = "{\"expert_quant\":{\"format\":\"exl3\",\"k\":2.5,\"codebook\":\"mcg\",\"window\":14}," ++ glm_config[1..];
-
-/// The same pack with its routed experts in EXL3, as a Sushi pack stores them.
-pub fn glmSushiFiles(a: std.mem.Allocator, seed: u64) ![]const File {
-    const files = try a.alloc(File, 2);
-    files[0] = .{ .name = "config.json", .bytes = sushi_config };
-    files[1] = .{ .name = "model.safetensors", .bytes = try glmTensors(a, seed, true) };
+    files[1] = .{ .name = "model.safetensors", .bytes = try glmTensors(a, seed) };
     return files;
 }
 
@@ -268,7 +234,7 @@ pub fn lingMtpFiles(a: std.mem.Allocator, seed: u64) ![]const File {
     try lingMla(&t, li);
     try t.rand("model.layers.{d}.mlp.gate.weight", .{li}, &.{ g.E, g.H }, .BF16, 0.1);
     try t.rand("model.layers.{d}.mlp.gate.expert_bias", .{li}, &.{g.E}, .F32, 0.1);
-    try routed(&t, "model.layers.{d}.mlp", .{li}, g.E, g.M, g.H, false);
+    try routed(&t, "model.layers.{d}.mlp", .{li}, g.E, g.M, g.H);
     const files = try a.alloc(File, 2);
     files[0] = .{ .name = "config.json", .bytes = ling_mtp_config };
     files[1] = .{ .name = "model.safetensors", .bytes = try t.bytes() };
@@ -317,7 +283,7 @@ fn lingTrunk(t: *Tensors) !void {
         } else {
             try t.rand("model.layers.{d}.mlp.gate.weight", .{li}, &.{ g.E, g.H }, .BF16, 0.1);
             try t.rand("model.layers.{d}.mlp.gate.expert_bias", .{li}, &.{g.E}, .F32, 0.1);
-            try routed(t, "model.layers.{d}.mlp", .{li}, g.E, g.M, g.H, false);
+            try routed(t, "model.layers.{d}.mlp", .{li}, g.E, g.M, g.H);
         }
     }
 }

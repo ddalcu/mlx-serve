@@ -60,8 +60,6 @@ Declared today:
   resolves).
 - **Streaming gate gaps**: a bare Hermes `<function=` opener with no `<tool_call>` can leak through the stream gate,
   and a re-opened `<|channel>thought` inside reasoning is not re-latched.
-- **Ollama sink**: SSE keepalive comments are dropped, and a LAN-tunnelled reply is not marked `length_framed`, so
-  its close waits for the peer.
 - **K2-Horizon** with a JSON schema keeps thinking off.
 - **A sliding ring drops rows past window + 2048** (`laguna`, `flint`, `gpt_oss`, `gemma4`): a
   prefix-cache hit restores only where the entry still holds the window behind the match (`ringFloor`); on the SSD
@@ -83,8 +81,7 @@ classes the composed chain treats differently):
 - `ltx` `ltx_na3d_*`: a +Inf score returns that key's value where a float64 softmax gives NaN.
 - `deepseek_v41` `moe_dn_gguf` at Q3_K: a planted infinite block scale gives +Inf on 4 of 1280 outputs where float64
   gives NaN (the gathers' Q3_K slice passes); Q3_K expert banks decode on `routed` until it is explained.
-- No registered contract (`src/sdk/testing/kernel_contract/REGISTERING.md`) for the 20 `glm5_next` kernels and sushi's
-  EXL3 kernels (`src/sdk/quant/exl3/`).
+- No registered contract (`src/sdk/testing/kernel_contract/REGISTERING.md`) for the 20 `glm5_next` kernels.
 - `msv_simd_qmm` 3-row 4-bit launches 256 threads where M1/M2 build 224 at K 4096, unprobed.
 - `add_norm` / `gate_norm_mod` looped-width probe hole and the Gemma 4 MoE seam's unprobed 1024-thread launch: confirm
   on M1/M2, then probe per arm and width.

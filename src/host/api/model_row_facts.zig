@@ -93,7 +93,7 @@ test "write: the budget on chat rows, the modality on media rows, the engines on
     two.insert(.ane);
     two.insert(.mlx);
     try write(t.allocator, &out, 24576, null, two, null);
-    try t.expectEqualStrings(",\"agent_budget\":{\"context\":24576,\"output\":12288,\"compaction_reserve\":6144,\"too_small_for\":{\"claude\":65536,\"opencode\":32768,\"opencode2\":32768}},\"engines\":[\"mlx\",\"ane\"]", out.items);
+    try t.expectEqualStrings(",\"agent_budget\":{\"context\":24576,\"output\":12288,\"compaction_reserve\":6144,\"too_small_for\":{\"claude\":65536,\"opencode\":32768}},\"engines\":[\"mlx\",\"ane\"]", out.items);
     out.clearRetainingCapacity();
     try write(t.allocator, &out, null, "3d", Engines.initOne(.mlx), "toy_3d");
     try t.expectEqualStrings(",\"modality\":\"3d\",\"engines\":[\"mlx\"],\"plugin\":\"toy_3d\"", out.items);

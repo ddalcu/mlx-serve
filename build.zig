@@ -68,8 +68,6 @@ pub fn build(b: *std.Build) void {
     // `kit`, and the kit's example plugins built from it as dylibs the unit tests load; its closure's tests join `test`.
     kit.add(b, graph.version, graph.optimize, tests.runs);
     kit.addTests(b, tests.host_step);
-    // `exl3-test`.
-    macos.addPluginTests(&graph, tests);
     // `check`.
     macos.addCheck(&graph, plugin_names);
     // `vz-agent`, `vz-agent-host`; its host-side tests join `test`.

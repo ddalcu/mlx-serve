@@ -8,7 +8,7 @@ final class ModelFormatTests: XCTestCase {
     // MARK: - Format → HF filter tags
 
     func testFilterTagsPerFormat() {
-        // Sushi's EXL3 packs are MLX-served but tagged `sushi`, not `mlx`.
+        // Sushi's DeepSeek packs are MLX-served (the `sushi_ds41` plugin) but tagged `sushi`, not `mlx`.
         XCTAssertEqual(ModelFormat.mlx.filterTags, ["mlx", "sushi"])
         XCTAssertEqual(ModelFormat.gguf.filterTags, ["gguf"])
         // Other: packs served as published that are neither, NVIDIA ModelOpt today.

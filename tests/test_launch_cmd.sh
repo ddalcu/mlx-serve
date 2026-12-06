@@ -1,7 +1,7 @@
 #!/bin/bash
 # test_launch_cmd.sh — `mlx-serve launch <agent>`: an unknown agent errors naming the choices; no server + --no-start
-# prints how to start one (exit 1, never a hang); against a live server `--print` for omp, codex, claude, opencode2,
-# opencode (2.x detected by `--version`) and zcode writes configs that carry the server's ADVERTISED context, never a
+# prints how to start one (exit 1, never a hang); against a live server `--print` for omp, codex, claude, opencode
+# and zcode writes configs that carry the server's ADVERTISED context, never a
 # hardcoded one (omp contextWindow + PI_CODING_AGENT_DIR; codex `-c model_context_window` + wire_api "responses" on
 # the launch line, nothing in CODEX_HOME; claude CLAUDE_CODE_MAX_CONTEXT_TOKENS + the derived output budget; zcode
 # provider_config.json contextWindow + baseUrl); extras after `--` ride the invocation line shell-quoted. Configs land
@@ -130,68 +130,21 @@ else
     run_test "extra args after -- ride the agent invocation" FAIL "$OUT"
 fi
 
-# ── [7] launch opencode2 --print (compatibility alias) ──
-# The alias forces the v2 profile and resolves the binary the same way:
-# `opencode` when it is major >= 2, else a legacy `opencode2` on PATH.
-OC_VER=$(opencode --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+[0-9.]*' | head -1)
-OC_MAJOR=${OC_VER%%.*}
-EXPECTED_BIN=""
-if [ "${OC_MAJOR:-0}" -ge 2 ] 2>/dev/null; then EXPECTED_BIN=opencode; fi
-if [ -z "$EXPECTED_BIN" ] && command -v opencode2 >/dev/null 2>&1; then EXPECTED_BIN=opencode2; fi
-if [ -z "$EXPECTED_BIN" ]; then
-    echo "  SKIP: no OpenCode v2 binary on PATH for [7]/[8]"
-else
-OUT=$("$BIN" launch opencode2 --print --url "$BASE" 2>&1)
-OK=1
-echo "$OUT" | grep -q 'export XDG_CONFIG_HOME="$HOME/.mlx-serve/opencode2"' || OK=0
-echo "$OUT" | grep -q 'export OPENCODE_CONFIG_CONTENT=' || OK=0
-echo "$OUT" | grep -q "^$EXPECTED_BIN --standalone\$" || OK=0
-echo "$OUT" | grep -q "\"model\": \"mlx/$MODEL_ID\"" || OK=0
-CLI_JSON="$HOME/.mlx-serve/opencode2/opencode/cli.json"
-if [ ! -f "$CLI_JSON" ]; then
-    OK=0
-else
-    python3 -c "
-import json, sys
-with open(sys.argv[1]) as f:
-    d = json.load(f)
-want = sys.argv[2] + '/metrics.json'
-plugins = d.get('plugins') or []
-# a user's own plugins ride through the merge as plain strings
-mlx = [p for p in plugins if isinstance(p, dict) and (p.get('package') or '').endswith('mlx-serve')]
-assert len(mlx) == 1, mlx
-assert mlx[0].get('options', {}).get('metricsUrl') == want, mlx[0]
-assert 'metricsToken' not in (mlx[0].get('options') or {})
-" "$CLI_JSON" "$BASE" || OK=0
-fi
-[ -f "$HOME/.mlx-serve/opencode2/opencode/plugins/mlx-serve/tui.tsx" ] || OK=0
-if [ "$OK" = 1 ]; then
-    run_test "opencode2 alias: v2 script via the resolved binary + cli.json + plugin tui.tsx" PASS
-else
-    run_test "opencode2 alias: v2 script via the resolved binary + cli.json + plugin tui.tsx" FAIL "$OUT"
-fi
-
-# ── [8] launch opencode --print routes on the detected version ──
+# ── [7] launch opencode --print: model pinned inline, standalone, no ~/.mlx-serve/opencode dir ──
 OUT=$("$BIN" launch opencode --print --url "$BASE" 2>&1)
 OK=1
-if [ "${OC_MAJOR:-0}" -ge 2 ] 2>/dev/null; then
-    # A v2 install under the canonical name: standalone, no --model flag,
-    # the detection names the real version and the profile it picked.
-    echo "$OUT" | grep -q '^opencode --standalone$' || OK=0
-    echo "$OUT" | grep -q -- '--model mlx/' && OK=0
-    echo "$OUT" | grep -q "using the v2 integration" || OK=0
-else
-    echo "$OUT" | grep -q '^opencode --model mlx/' || OK=0
-    echo "$OUT" | grep -q "using the v1 integration" || OK=0
-fi
+echo "$OUT" | grep -q 'export OPENCODE_CONFIG_CONTENT=' || OK=0
+echo "$OUT" | grep -q '^opencode --standalone$' || OK=0
+echo "$OUT" | grep -q -- '--model mlx/' && OK=0
+echo "$OUT" | grep -q "\"model\": \"mlx/$MODEL_ID\"" || OK=0
+[ -e "$HOME/.mlx-serve/opencode" ] && OK=0
 if [ "$OK" = 1 ]; then
-    run_test "launch opencode --print routes the detected version" PASS
+    run_test "launch opencode: model pinned inline, standalone, no ~/.mlx-serve/opencode dir" PASS
 else
-    run_test "launch opencode --print routes the detected version" FAIL "$OUT"
-fi
+    run_test "launch opencode: model pinned inline, standalone, no ~/.mlx-serve/opencode dir" FAIL "$OUT"
 fi
 
-# ── [9] zcode --print ──
+# ── [8] zcode --print ──
 OUT=$("$BIN" launch zcode --print --url "$BASE" 2>&1)
 OK=1
 echo "$OUT" | grep -q 'export ZCODE_DATA_BASE_DIR="$HOME/.mlx-serve/zcode"' || OK=0

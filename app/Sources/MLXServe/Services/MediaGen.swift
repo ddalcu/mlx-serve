@@ -2562,6 +2562,9 @@ struct ImageGenRequest {
     /// What to steer AWAY from — only meaningful alongside `guidanceScale`
     /// != 1.0. Empty = the server's own unconditioning (empty-string prompt).
     var negativePrompt: String = ""
+    /// Per-step latent previews (`preview`). Off by default so clients that never
+    /// opt in pay no per-step x0 solve or host copy.
+    var livePreview: Bool = false
 }
 
 extension ImageModelPreset {
@@ -2695,6 +2698,14 @@ extension ImageModelPreset {
 
     /// An edit is sized from the picture (Ming-Image: its aspect at about 1 MP); the server refuses a `size`.
     var editSizedBySource: Bool { variant == .mingImage }
+
+    /// Per-step Latent2RGB previews during sampling (all families except Mage-Flow).
+    var supportsLivePreview: Bool {
+        switch variant {
+        case .mageFlowTurbo, .mageFlowEditTurbo: return false
+        default: return true
+        }
+    }
 
     /// The fixed step count for a distilled preset (its `.good` profile).
     var fixedSteps: Int { settings(.good).steps }

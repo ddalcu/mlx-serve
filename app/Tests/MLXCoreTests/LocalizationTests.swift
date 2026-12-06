@@ -832,6 +832,10 @@ final class LocalizationTests: XCTestCase {
         assertResolves("Could not reset generation defaults: %@", "reset failure", keys: keys)
         assertResolves("Update failed: %@", "update failed", keys: keys)
         assertResolves("Releases are published at github.com/%@/releases.", "releases url note", keys: keys)
+        assertResolves("templates.next", "quick-create next button", keys: keys)
+        let rows = Dictionary(uniqueKeysWithValues: try catalog().map { ($0.key, $0.value) })
+        XCTAssertEqual(rows["templates.next"], "下一步")
+        XCTAssertEqual(rows["Next"], "下一首")
         for copy in ["orientation.landscape", "Square", "Portrait",
                      "Matching %@", "the source image", "source size",
                      "largest", "large", "medium", "small", "smallest"] {
@@ -845,6 +849,22 @@ final class LocalizationTests: XCTestCase {
                 if let note = r.note {
                     assertResolves(note, "video resolution note (\(preset.id))", keys: keys)
                 }
+            }
+        }
+    }
+
+    /// The capability tooltip's lines: the number formats at the producer and the
+    /// suffix is a lookup of its own, so each half needs an entry.
+    func testCapabilityTipLinesResolveInTheCatalog() throws {
+        let keys = Set(try catalog().map(\.key))
+        let suffixes = [" (our estimate)", " (with its built-in draft head)"]
+        for suffix in suffixes {
+            XCTAssertTrue(keys.contains(suffix), "capability tip suffix \"\(suffix)\" has no entry")
+        }
+        for pick in RecommendedModelPick.allCatalogs {
+            for line in CapabilityTip.lines(for: pick) {
+                let head = suffixes.reduce(line) { $0.replacingOccurrences(of: $1, with: "") }
+                assertResolves(head, "capability tip (\(pick.id))", keys: keys)
             }
         }
     }

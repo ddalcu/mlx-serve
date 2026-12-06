@@ -225,11 +225,6 @@ struct ComposerTipCard: View {
         .multilineTextAlignment(.leading)
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(Color.secondary.opacity(0.25), lineWidth: 0.5)
-        )
-        .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
+        .glassEffect(.regular, in: .rect(cornerRadius: 10))
     }
 }
