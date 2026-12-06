@@ -365,6 +365,32 @@ fn qsaNaxProbeHeads(s: mlx.mlx_stream, hq: c_int) bool {
     return true;
 }
 
+/// Kernel geometry constants for `qsa_nax.metal` / `qsa_nax_header.metal`.
+pub const QSA_NAX_RATIO: c_int = 4; // 4 tokens per block (fm & 3 / shift >> 2)
+pub const QSA_NAX_TOPK: c_int = 512; // `constant int TOPK = 512` in qsa_nax_header.metal
+pub const QSA_NAX_GQA_MIN: c_int = 8; // one 16-row tensor-unit tile holds 8..16 grouped heads
+pub const QSA_NAX_GQA_MAX: c_int = 16;
+pub const QSA_NAX_TILE_KEYS: usize = 32; // SB=8 blocks x 4 tokens/block per loop step
+
+/// Whether the M5+ NAX QSA kernel is armed and ready for split-K verify (`S = 2..15`).
+pub fn qsaNaxReady() bool {
+    qsaNaxArm();
+    return qsaNaxEnabled() and qsaNaxOsOk() and verifyQmmNaxAvailable() and !qsaNaxProbeFailed();
+}
+
+/// Alignment check for `qsa_nax.metal`'s 16-byte `vec<bfloat, 8>` loads on `q`, `k`, `v` and contiguous `blocks`.
+pub fn qsaNaxAligned(q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_array, blocks: mlx.mlx_array) bool {
+    if (!attn256Base16Aligned(q) or !attn256Base16Aligned(k) or !attn256Base16Aligned(v)) return false;
+    const qst = mlx.mlx_array_strides(q);
+    const kst = mlx.mlx_array_strides(k);
+    const vst = mlx.mlx_array_strides(v);
+    const bst = mlx.mlx_array_strides(blocks);
+    return qst[3] == 1 and kst[3] == 1 and vst[3] == 1 and bst[2] == 1 and
+        @rem(qst[1], 8) == 0 and @rem(qst[2], 8) == 0 and
+        @rem(kst[1], 8) == 0 and @rem(kst[2], 8) == 0 and
+        @rem(vst[1], 8) == 0 and @rem(vst[2], 8) == 0;
+}
+
 pub const QSA_NAX_SOURCE = kernelSource("plugins/qwen4_exp/kernels/qsa_nax.metal");
 pub const QSA_NAX_HEADER = kernelSource("plugins/qwen4_exp/kernels/qsa_nax_header.metal");
 
@@ -448,7 +474,7 @@ pub fn gatherQsa256(
         qst[1] % 8 == 0 and qst[2] % 8 == 0 and
         kst[1] % 8 == 0 and kst[2] % 8 == 0 and
         vst[1] % 8 == 0 and vst[2] % 8 == 0;
-    var use_nax = nax_aligned and ratio == 4 and qs[0] == 1 and ks[1] == 2 and bs[2] == 512 and
+    var use_nax = nax_aligned and ratio == QSA_NAX_RATIO and qs[0] == 1 and ks[1] == 2 and bs[2] == QSA_NAX_TOPK and
         qsaNaxEnabled() and qsaNaxEligible(
         mlx.mlx_array_dtype(q),
         mlx.mlx_array_dtype(k),
