@@ -14,4 +14,5 @@ if (nsl <= KTOP) {
 }
 #define SEL_LO lo
 #define SEL_HI hi
+#define SEL_CONTIG 1
 #define SEL_LOAD(i, u, out_idx, ok) { ok = 0u; out_idx = SENTINEL; if ((i) < SEL_HI) { out_idx = int(i); u = msv_qsa_ord(sc[i]); ok = 1u; } }

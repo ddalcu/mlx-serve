@@ -117,8 +117,15 @@ pub fn qsaScoreRowsPerTg(layout: QsaScoreLayout, nsg: c_int) c_int {
     return nsg * (if (layout == .h4) @as(c_int, 16) else 4);
 }
 
+pub const QSA_SCORE_SLAB_BLOCKS: c_int = 64;
+pub const QSA_SCORE_TILE_STRIDE: c_int = QSA_SCORE_SLAB_BLOCKS + 4;
+
+pub fn qsaScoreNslab(nb: c_int) u32 {
+    return @intCast(@divTrunc(nb + QSA_SCORE_SLAB_BLOCKS - 1, QSA_SCORE_SLAB_BLOCKS));
+}
+
 pub fn qsaScoreNsh(nslab: u32, ngrp: u32, layout: QsaScoreLayout) u32 {
-    const slabs_per: u32 = if (layout == .h4) 32 else 1;
+    const slabs_per: u32 = if (layout == .h4) @divExact(@as(u32, 1024), @as(u32, @intCast(QSA_SCORE_SLAB_BLOCKS))) else 1;
     var nsh: u32 = @max(@as(u32, 1), nslab / slabs_per);
     const min_nsh: u32 = @max(@as(u32, 1), (256 + ngrp - 1) / ngrp);
     if (nsh < min_nsh) nsh = min_nsh;
@@ -202,6 +209,8 @@ fn qsaScoreFusedFillConfig(config: mlx.mlx_fast_metal_kernel_config, rows: c_int
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, nsg * 32, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NSGVAL", nsg));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "USEH4VAL", if (layout == .h4) 1 else 0));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "SLABVAL", QSA_SCORE_SLAB_BLOCKS));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "TSTRIDEVAL", QSA_SCORE_TILE_STRIDE));
 }
 
 fn qsaScoreFusedDispatch(s: mlx.mlx_stream, q: mlx.mlx_array, pooled: mlx.mlx_array) !mlx.mlx_array {
@@ -213,7 +222,7 @@ fn qsaScoreFusedDispatch(s: mlx.mlx_stream, q: mlx.mlx_array, pooled: mlx.mlx_ar
     const nsg = qsaScoreNsg(layout);
     const r_tg = qsaScoreRowsPerTg(layout, nsg);
     const ngrp: c_int = @divTrunc(rows + r_tg - 1, r_tg);
-    const nslab: u32 = @intCast(@divTrunc(nb + 31, 32));
+    const nslab: u32 = qsaScoreNslab(nb);
     const nsh: c_int = @intCast(qsaScoreNsh(nslab, @intCast(ngrp), layout));
     const kernel = try getQsaScoreKernel();
     const key = QsaScoreCfgKey{
@@ -731,7 +740,7 @@ test "qsa score fused: sizing policy" {
     try testing.expectEqual(@as(c_int, 16), qsaScoreRowsPerTg(.base, 4));
     try testing.expectEqual(@as(c_int, 128), qsaScoreRowsPerTg(.h4, 8));
     try testing.expectEqual(@as(u32, 64), qsaScoreNsh(64, 1, .base));
-    try testing.expectEqual(@as(u32, 32), qsaScoreNsh(1024, 8, .h4));
+    try testing.expectEqual(@as(u32, 64), qsaScoreNsh(1024, 8, .h4));
     const saved_fused = qsa_score_fused_override;
     const saved_nax = verify_qmm_nax_vars.vqmm_nax_probe_override;
     const saved_sheet = qsa_score_sheet_mb_override;
@@ -786,3 +795,7 @@ test "qsa score fused: the argpartition decline arm consumes the fused sheet" {
     defer _ = mlx.mlx_array_free(ids_a);
     try testing.expect(try qsaArraysAllEqual(ids_k, ids_a, s));
 }
+
+
+
+
