@@ -332,21 +332,24 @@ pub fn persistAtShutdown(sch: *Scheduler) void {
     });
 }
 
-/// Bounded SSD flush before unloading/evicting a resident model (ms).
-pub const UNLOAD_PERSIST_MS: i64 = 45_000;
+// Leave room for a long prefix write while keeping RAM reclamation responsive.
+const unload_persist_budget_ms: i64 = 1_000;
+
+pub fn unloadPersistDeadline(io: std.Io) i64 {
+    return io_util.nowMsMonotonic(io) + unload_persist_budget_ms;
+}
 
 /// Flush `entry`'s owed prefix-cache entries to its SSD tier before `unloadResident()` frees RAM,
 /// so idle eviction / model switches shorter than the 60 s quiet window still preserve warm reuse.
 /// Inference thread only.
-pub fn persistForUnload(sch: *Scheduler, entry: *LoadedModel) void {
+pub fn persistForUnload(sch: *Scheduler, entry: *LoadedModel, deadline_ms: i64) void {
     const hc = entry.prefix_cache orelse return;
     if (hc.disk == null or !hc.diskOwed()) return;
     const xf = entry.transformer orelse return;
-    const deadline_ms = io_util.nowMsMonotonic(sch.io) + UNLOAD_PERSIST_MS;
     const sw = io_util.Stopwatch.init(sch.io);
     const t = prefix_cache_mod.unloadPersist(hc, xf.s, io_util.MonotonicClock{ .io = sch.io }, deadline_ms, &sch.shutdown_deadline_ms);
     const mb = 1024.0 * 1024.0;
-    log.info("[disk-cache] unload persist (id={s}): {d} written ({d:.1} MB), {d} left (deadline), {d} left (store declined), {d} failures, {d:.1} MB dropped at the deadline, {d:.1} s\n", .{
+    log.info("[disk-cache] unload persist (id={s}): {d} written ({d:.1} MB), {d} left (deadline), {d} left (store declined), {d} failures, {d:.1} MB dropped at the deadline, {d:.3} s\n", .{
         entry.id,
         t.written,
         @as(f64, @floatFromInt(t.bytes)) / mb,
