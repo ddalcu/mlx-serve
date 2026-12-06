@@ -10,6 +10,7 @@ const std = @import("std");
 const mlx = @import("../../../../mlx/ffi.zig");
 const kc = @import("../../../testing/kernel_contract/root.zig");
 const select = @import("select.zig");
+const naxAvailable = @import("../../../../mlx/device.zig").naxAvailable;
 
 const spec = kc.spec;
 const metal = kc.metal;
@@ -72,7 +73,7 @@ const Select = struct {
         const rows: c_int = @intCast(shape.rows);
         const nb: c_int = @intCast(shape.n);
         const k: c_int = @intCast(shape.k);
-        const nax = select.qsaSelectNaxAvailable();
+        const nax = naxAvailable();
         const tg: c_int = switch (self.mode) {
             .single => select.qsaSelectTgForSheet(rows, nb, nax),
             .local => SLICE_TG,

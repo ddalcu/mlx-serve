@@ -10,7 +10,7 @@ const attn256MaxDiff = @import("../attn256.zig").attn256MaxDiff;
 const OneShotBits = @import("one_shot.zig").OneShotBits;
 const qsaWidthBucket = @import("one_shot.zig").widthBucket;
 const Blocks = @import("params.zig").Blocks;
-const verifyQmmNaxAvailable = @import("../../linear/verify_qmm_nax.zig").verifyQmmNaxAvailable;
+const naxAvailable = @import("../../../../mlx/device.zig").naxAvailable;
 const ops = @import("../../../../mlx/ops.zig");
 const Graph = ops.Graph;
 const testing = std.testing;
@@ -109,10 +109,6 @@ pub fn qsaSelectCompactFor(rows: c_int, nb: c_int, nax: bool) c_int {
     return if (nax and qsaSelectDigitBits(rows) != 8 and nb >= QSA_SELECT_COMPACT_MIN_NB) 1 else 0;
 }
 
-pub fn qsaSelectNaxAvailable() bool {
-    return verifyQmmNaxAvailable();
-}
-
 /// Keyed on what the config reads: output `[1, rows, kb]`, grid `(tg, rows, 1)`, templates
 /// TGS, K, DIGITS, and COMPACT. `nb` is a runtime shape (it advances every `ratio` decode tokens).
 const QsaSelectCfgKey = struct { rows: c_int, k: c_int, tg: c_int, digits: c_int, compact: c_int };
@@ -157,7 +153,7 @@ pub fn qsaSelectTopBlocks(
     }
 
     const kernel = getQsaSelectKernel() catch return null;
-    const nax = verifyQmmNaxAvailable();
+    const nax = naxAvailable();
     const tg = qsaSelectTgForSheet(rows, nb, nax);
     const digits = qsaSelectDigitBits(rows);
     const compact = qsaSelectCompactFor(rows, nb, nax);
