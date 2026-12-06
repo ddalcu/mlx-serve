@@ -6,7 +6,7 @@
     const int c8 = i & 31;
     uint4 w = uint4(0);
     if (r < rows_k) {
-      const int pos = msv_qsa_pos(blk, t0 + r, sel_len, tail_start, RATIO);
+      const int pos = msv_qsa_pos(blk, t0 + r, sel_len, tail_start, RATIO, blS[2]);
       const long rb = vq_base + (long)pos * vqS[2];
       if (v_vec) {
         w = *((const device uint4*)(vq + rb) + c8);
