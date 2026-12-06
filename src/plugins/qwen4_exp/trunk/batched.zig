@@ -140,6 +140,9 @@ pub fn asyncEvalQsaHistory(self: *const Trunk, ctxs: []const *ForwardCtx, extra:
     defer _ = mlx.mlx_vector_array_free(vec);
     var count: usize = 0;
     for (self.moe_layers, 0..) |*lw, li| {
+        // Skip linear (GDN) and PLE layers: only full-attention (QSA) layers own QSA history
+        // (`qsa_key_buf`, `qsa_pooled*`); PLE layers store their conv window in `entry.aux_state`,
+        // which `ssm_group` merges and evaluates on its own path.
         if (lw.is_linear or lw.ple != null) continue;
         for (ctxs) |sc| {
             const entries = sc.ssm_entries orelse continue;

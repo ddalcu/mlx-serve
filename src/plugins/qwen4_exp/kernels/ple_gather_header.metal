@@ -1,10 +1,6 @@
 // Token c of `prev ++ ids`, the history the n-gram hash walks. MLX binds a small input in the
 // `constant` address space, so the pointer types are left open.
 template <typename P, typename I>
-static inline uint ple_tok(P prev, I ids, long ctx, long c) {
-  return c < ctx ? uint(prev[c]) : uint(ids[c - ctx]);
-}
-template <typename P, typename I>
 static inline uint ple_tok_at(P prev, long prev_off, I ids, long ids_off, long ctx, long c) {
   return c < ctx ? uint(prev[prev_off + c]) : uint(ids[ids_off + c - ctx]);
 }

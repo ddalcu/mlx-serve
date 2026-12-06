@@ -9,6 +9,7 @@ const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../../sdk/util/log.zig");
 const qwen4 = @import("qwen4_exp.zig");
 const qwen4_ple = @import("ple_table.zig");
+const MAX_BATCH_ROWS = @import("../../engines/mlx/batched/layered.zig").MAX_BATCH_ROWS;
 
 /// Why the loader picked its arm. Everything but `.gpu` serves the host gather.
 pub const Arm = enum { gpu, off, bits, misaligned, too_large, low_memory };
@@ -248,7 +249,7 @@ pub fn embedBatched(s: mlx.mlx_stream, tbl: Table, h: *const qwen4.NgramHash, t:
     const p = paramsBatched(tbl, h, t, batch, seq_len);
     const params_arr = mlx.mlx_array_new_data(&p, &[_]c_int{P_LEN}, 1, .int64);
     defer _ = mlx.mlx_array_free(params_arr);
-    var prev_buf: [64 * qwen4.MAX_NGRAM_SIZE]i32 = undefined;
+    var prev_buf: [MAX_BATCH_ROWS * qwen4.MAX_NGRAM_SIZE]i32 = undefined;
     if (prev.len > prev_buf.len) return error.PleGroupTooWide;
     for (prev, 0..) |v, k| prev_buf[k] = @intCast(v);
     const prev_arr = mlx.mlx_array_new_data(&prev_buf, &[_]c_int{@intCast(prev.len)}, 1, .int32);

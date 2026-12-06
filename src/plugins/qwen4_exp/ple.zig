@@ -247,11 +247,7 @@ pub fn flushDeferredPleGroup(self: *Trunk, ctxs: []const *ForwardCtx) !void {
         if (p.gpu) {
             const host = try self.pleHostIds(ids[k]);
             defer self.allocator.free(host);
-            if (ctx.batch_slots) |slots| {
-                pleSettleBatchedHost(self.qwen4.?, slots, p.layer, @intCast(p.seq_len), p.capture, host);
-            } else {
-                _ = pleAdvanceSerial(self.qwen4.?, p.entry, host, p.capture);
-            }
+            _ = pleAdvanceSerial(self.qwen4.?, p.entry, host, p.capture);
         } else {
             const dst = mlx.mlx_array_data_bfloat16(p.emb) orelse return error.PleLeafUnreadable;
             const out: [*]u16 = @constCast(dst);
@@ -272,13 +268,8 @@ pub fn flushDeferredPleGroup(self: *Trunk, ctxs: []const *ForwardCtx) !void {
 pub fn settleDeferredPle(self: *Trunk, ctx: *ForwardCtx, ids: []const u32) !void {
     const p = ctx.ple_pending orelse return;
     if (!p.gpu) return error.PleLeafUnfilled;
-    if (ctx.batch_slots) |slots| {
-        if (ids.len != slots.len * @as(usize, @intCast(p.seq_len))) return error.PleSettleWidth;
-        pleSettleBatchedHost(self.qwen4.?, slots, p.layer, @intCast(p.seq_len), p.capture, ids);
-    } else {
-        if (ids.len != @as(usize, @intCast(p.seq_len))) return error.PleSettleWidth;
-        _ = pleAdvanceSerial(self.qwen4.?, p.entry, ids, p.capture);
-    }
+    if (ids.len != @as(usize, @intCast(p.seq_len))) return error.PleSettleWidth;
+    _ = pleAdvanceSerial(self.qwen4.?, p.entry, ids, p.capture);
     ctx.ple_pending = null;
     releasePlePending(p);
 }
@@ -1422,7 +1413,7 @@ test "qwen4 PLE gpu arm: MTP rounds with partial accepts leave the host gather's
 }
 
 test "qwen4 PLE gpu arm: batched and serial forwards dispatch the kernel bit-equal to host gather" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var fx: PleArmFixture = undefined;
     try fx.init(null);
     defer fx.deinit();
@@ -1480,6 +1471,73 @@ test "qwen4 PLE gpu arm: batched and serial forwards dispatch the kernel bit-equ
     const got = try pleArmEmbed(&fx, &serial, &e0[0], &[_]u32{13}, true);
     defer testing.allocator.free(got);
     try testing.expectEqual(d0 + 2, ple_gpu.dispatches);
+}
+
+test "qwen4 PLE gpu arm: deferred batched forward settles history and spec capture bit-equal to host gather" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var fx: PleArmFixture = undefined;
+    try fx.init(null);
+    defer fx.deinit();
+    const x = fx.xfm();
+    x.spec_capture_ssm = true;
+
+    var e0_h = [_]SSMCacheEntry{pleArmEntry()};
+    var e1_h = [_]SSMCacheEntry{pleArmEntry()};
+    e0_h[0].ple_prev = .{ 5, 6, 0, 0, 0, 0, 0, 0 };
+    e0_h[0].ple_prev_valid = true;
+    e1_h[0].ple_prev = .{ 7, 999, 0, 0, 0, 0, 0, 0 };
+    e1_h[0].ple_prev_valid = true;
+    var s0_h = fx.ctx();
+    s0_h.ssm_entries = &e0_h;
+    var s1_h = fx.ctx();
+    s1_h.ssm_entries = &e1_h;
+    const slots_h = [_]*ForwardCtx{ &s0_h, &s1_h };
+    var bctx_h = fx.ctx();
+    bctx_h.batch_slots = &slots_h;
+    bctx_h.ple_defer = false;
+    var merged_h = pleArmEntry();
+
+    var e0 = [_]SSMCacheEntry{pleArmEntry()};
+    var e1 = [_]SSMCacheEntry{pleArmEntry()};
+    e0[0].ple_prev = .{ 5, 6, 0, 0, 0, 0, 0, 0 };
+    e0[0].ple_prev_valid = true;
+    e1[0].ple_prev = .{ 7, 999, 0, 0, 0, 0, 0, 0 };
+    e1[0].ple_prev_valid = true;
+    var s0 = fx.ctx();
+    s0.ssm_entries = &e0;
+    var s1 = fx.ctx();
+    s1.ssm_entries = &e1;
+    const slots = [_]*ForwardCtx{ &s0, &s1 };
+    var bctx = fx.ctx();
+    bctx.batch_slots = &slots;
+    bctx.ple_defer = true;
+    var merged = pleArmEntry();
+
+    const ids = pleArmIds(&[_]u32{ 11, 999, 12, 13 }, 2);
+    defer _ = mlx.mlx_array_free(ids);
+
+    try fx.arm(false);
+    const eh = try x.pleEmbedding(&bctx_h, ids, &merged_h, 0, 2);
+    defer _ = mlx.mlx_array_free(eh);
+    const want = try pleArmRead(eh);
+    defer testing.allocator.free(want);
+
+    try fx.arm(true);
+    const d0 = ple_gpu.dispatches;
+    const eb = try x.pleEmbedding(&bctx, ids, &merged, 0, 2);
+    defer _ = mlx.mlx_array_free(eb);
+    try testing.expect(bctx.ple_pending != null and bctx.ple_pending.?.gpu);
+    try testing.expectEqual(d0 + 1, ple_gpu.dispatches);
+    try x.flushDeferredPle(&bctx);
+    try testing.expect(bctx.ple_pending == null);
+
+    const got = try pleArmRead(eb);
+    defer testing.allocator.free(got);
+    try testing.expectEqualSlices(u16, want, got);
+    try expectPleHistoryEqual(&e0_h[0], &e0[0]);
+    try expectPleHistoryEqual(&e1_h[0], &e1[0]);
+    try testing.expect(e0[0].spec_ple_len > 0);
+    try testing.expect(e1[0].spec_ple_len > 0);
 }
 
 test "qwen4 PLE gpu arm: without --ple-gpu the load wraps no table buffer and a forward never dispatches" {
