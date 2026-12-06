@@ -85,7 +85,8 @@ const LADDER_BUDGET_NS: u64 = 10 * std.time.ns_per_s;
 
 /// Longer than any of them takes with every kernel still to compile; past it the load goes on without the rest.
 const LIMIT_NS: u64 = 120 * std.time.ns_per_s;
-/// How long a real request waits behind an idle warm request before the warm-up gives way for good.
+/// How long real requests run beside an idle warm-up (behind its request, or keeping its next step from starting)
+/// before it gives way for good.
 const WAITED_ON_NS: u64 = 15 * std.time.ns_per_s;
 
 /// Ordinary vocabulary ids, clear of the special ids at either end of a vocabulary. `salt` names the sequence.
@@ -323,7 +324,7 @@ pub const Idle = struct {
     step: u32 = 0,
     slot: ?*Slot = null,
     asked: io_util.Stopwatch = undefined,
-    /// Since a real request began to wait behind `slot`.
+    /// Since real requests have been in flight without a break, behind `slot` or keeping the next step from starting.
     waited_on: ?io_util.Stopwatch = null,
     spent_ns: u64 = 0,
 };
@@ -386,12 +387,18 @@ pub fn tick(sch: *Scheduler) void {
     const others = othersLocked(sch);
     const idle = others == 0 and sch.load_queue.items.len + sch.unload_queue.items.len + sch.gen_queue.items.len == 0;
     sch.queue_mu.unlock(sch.io);
+    // The clock runs with or without a request of its own: a server that is never idle ends the warm-up here.
+    if (others == 0) w.waited_on = null else if (w.waited_on == null) w.waited_on = io_util.Stopwatch.init(sch.io);
+    const gave_way = if (w.waited_on) |sw| sw.read() > WAITED_ON_NS else false;
     const slot = w.slot orelse {
+        if (gave_way) {
+            if (w.rounds) log.warn("[rounds] the server stayed busy: the drafter's rounds are not timed and it stays off until the model loads again\n", .{});
+            if (w.step < w.verify_rows + w.requests) log.warn("The warm-up gave way to requests; the first prompts compile what is left.\n", .{});
+            return end(sch, w, true);
+        }
         if (!idle) return;
         return start(sch, w);
     };
-    if (others == 0) w.waited_on = null else if (w.waited_on == null) w.waited_on = io_util.Stopwatch.init(sch.io);
-    const gave_way = if (w.waited_on) |sw| sw.read() > WAITED_ON_NS else false;
     const now = outcome(slot, w.asked, LIMIT_NS);
     switch (if (now == .running and gave_way) Outcome.timed_out else now) {
         .running => {},
@@ -714,6 +721,39 @@ test "a warm-up owed after the load holds the start-up count (/health warming) u
     stop(&f.sch);
     f.sch.warm_queue = .empty;
     try testing.expectEqual(base, startup_work.pending());
+}
+
+test "a warm-up the server never leaves idle gives way after WAITED_ON_NS and ends its start-up count" {
+    const base = startup_work.pending();
+    var f: IdleFixture = .{ .tmp = undefined, .reg = undefined };
+    try f.init();
+    defer f.deinit();
+    // Before its first step and between two steps (a sweep width done while idle): neither holds a slot.
+    const other = try f.reg.registerStub("b", "/b", 1);
+    other.state = .ready;
+    owe(&f.sch, other, f.marker, 2, false);
+    try testing.expectEqual(base + 2, startup_work.pending());
+    for (0..2) |_| {
+        // Real requests from the moment it is owed: it never takes a slot, so nothing waits behind it.
+        f.sch.in_flight = 1;
+        tick(&f.sch);
+        const w = f.sch.warm_queue.items[0];
+        try testing.expect(w.slot == null);
+        try testing.expectEqual(@as(u32, 0), f.sch.warm_in_flight);
+        // Still busy past the bound (the clock moved back, not slept): it gives way through its one exit.
+        if (w.waited_on) |*sw| sw.started_at = sw.started_at.subDuration(.{ .nanoseconds = WAITED_ON_NS + 1 });
+        tick(&f.sch);
+        if (f.sch.warm_queue.items.len == 1) {
+            // The second one: a step while idle, then busy again.
+            try testing.expectEqual(base + 1, startup_work.pending());
+            try testing.expect(served(f.marker));
+            f.sch.in_flight = 0;
+            tick(&f.sch);
+            try testing.expectEqual(@as(u32, 1), f.sch.warm_queue.items[0].step);
+        }
+    }
+    try testing.expectEqual(base, startup_work.pending());
+    try testing.expectEqual(@as(usize, 0), f.sch.warm_queue.items.len);
 }
 
 test "forget: a model being unloaded takes its warm-up with it, unmarked, wherever it stands in the queue" {

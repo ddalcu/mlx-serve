@@ -943,5 +943,7 @@ model; a request that waited out a 40 C cool gate did not). Cause: the load mark
 start-up work (the first-load warm requests, the native drafter's round timing); the request queued behind the timing
 until `WAITED_ON_NS` cut it, and every client guessed readiness from log lines that differ by build. Fix: one count,
 `startup_work` (a `Shared` cell plugins reach too): whoever starts such work holds it until the work ends, and `/health`
-answers 503 `warming` while it is held. Guards: `/health answers warming while start-up work is owed...`, `a warm-up
-owed after the load holds the start-up count...`, the qwen4 n-gram warm test.
+answers 503 `warming` while it is held. A warm-up starts only while the server is idle, so its give-way clock runs
+with or without a request of its own: a server busy from the moment it was ready would answer `warming` for good.
+Guards: `/health answers warming while start-up work is owed...`, `a warm-up owed after the load holds the start-up
+count...`, `a warm-up the server never leaves idle gives way...`, the qwen4 n-gram warm test.
