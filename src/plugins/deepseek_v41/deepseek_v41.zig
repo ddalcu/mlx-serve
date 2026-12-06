@@ -7115,8 +7115,8 @@ pub fn visionKey(rows: ?A, n: usize) !u64 {
 
 fn restore(m: *Dsv41Model, prompt: []const u32, vision_rows: ?A) !usize {
     const st = if (m.dec_state) |*st| st else return 0;
-    // Rows an ablation wrote (or a disk-tier entry of unknown variant) resume no request: the host resumes only
-    // unablated prompts (`abl.fits`).
+    // Rows an isolated ablation wrote (or a disk-tier entry of unknown variant) resume no request: the host resumes
+    // only plain and `shared` prompts (`abl.fits`), whose rows count as plain.
     switch (st.variant orelse return 0) {
         .none => {},
         .keyed, .unkeyed => return 0,

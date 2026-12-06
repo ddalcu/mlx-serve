@@ -141,7 +141,7 @@ pub const Caps = packed struct(u64) {
     slot_state: bool = false,
     /// The forward honours `Forward.ablation` on every pass that writes the residual stream (a native drafter's
     /// rounds included). A plugin that resumes its own state across requests (`CacheHooks.resume_prompt`) resumes
-    /// only under the same `Ablation.keys` entry.
+    /// only under the same `Ablation.keys` entry, or plain state for a slot that is plain or `Ablation.shared`.
     ablation: bool = false,
     /// A prompt forward asked for `Logits.last_row` returns its last row's logits alone, bit-identical to that row of
     /// its `.all_rows` result, and still every hidden and captured row it is asked for. The host asks for it on the
@@ -812,7 +812,7 @@ pub const Ablation = extern struct {
     size: u32 = @sizeOf(Ablation),
     /// Unit directions `[slots, hidden]` f32, one row per `Forward.slots` entry.
     directions: Array = .{},
-    /// One per slot, in [0, 1]; 0 = that slot is not ablated.
+    /// One per slot, in [0, 30] (the host's `max_strength`); 0 = that slot is not ablated.
     strengths: Span(f32) = .{},
     /// One per slot: the profile's identity with the strength folded in (equal keys ablate identically); 0 = none.
     keys: Span(u64) = .{},
@@ -824,6 +824,9 @@ pub const Ablation = extern struct {
     reads: Array = .{},
     /// One per slot: the writes it ablates (`ablation_site_*` bits); empty or 0 = every write.
     sites: Span(u8) = .{},
+    /// One per slot: 1 when it shares the unablated requests' cache (a model setting's `prefix_cache: shared`): its
+    /// state continues plain rows, never an isolated slot's, and its own rows count as plain; empty or 0 = isolated.
+    shared: Span(u8) = .{},
 };
 
 pub const ablation_site_embed: u8 = 1;
