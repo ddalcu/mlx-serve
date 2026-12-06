@@ -3115,14 +3115,24 @@ const TOP32_CANDS: c_int = TOP32_TILES * TOP32_K;
 /// Minimum row count: below TILES*TG some simdgroups hold fewer than 32 real
 /// candidates and the zero-initialized empty slots become reachable.
 pub const TOP32_MIN_ROWS: c_int = TOP32_TILES * TOP32_TG;
+pub const TOP32_MAX_ROWS: c_int = TOP32_TILES * TOP32_TG * 32;
+
+const TOPK_VALS_FINAL_HEADER =
+    "#define TOP32_EMIT(row, r, mo, mi) do { out_idx[size_t(row) * TOPK + r] = int(mi); out_val[size_t(row) * TOPK + r] = msv_top32_from_ordinal(mo); } while (0)\n" ++
+    TOP32_ORDINAL_HEADER;
 
 var top32_partial_cached: ?mlx.mlx_fast_metal_kernel = null;
 var top32_final_cached: ?mlx.mlx_fast_metal_kernel = null;
+var topk_vals_final_cached: ?mlx.mlx_fast_metal_kernel = null;
 const Top32CfgKey = struct { batch: c_int, rows: c_int };
+const TopKValPartialKey = struct { batch: c_int, rows: c_int, k: c_int };
+const TopKValFinalKey = struct { batch: c_int, k: c_int };
 var top32_partial_1d_cfgs = QsaCfgCache(c_int, 1){};
 var top32_final_1d_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
 var top32_partial_batched_cfgs = QsaCfgCache(Top32CfgKey, 1){};
 var top32_final_batched_cfgs = QsaCfgCache(c_int, 1){};
+var topk_val_partial_cfgs = QsaCfgCache(TopKValPartialKey, 1){};
+var topk_val_final_cfgs = QsaCfgCache(TopKValFinalKey, 1){};
 
 fn getTop32Partial() !mlx.mlx_fast_metal_kernel {
     if (top32_partial_cached) |k| return k;
@@ -3159,12 +3169,34 @@ fn getTop32Final() !mlx.mlx_fast_metal_kernel {
         in_vec,
         out_vec,
         TOP32_FINAL_SRC,
-        "",
+        TOP32_ORDINAL_HEADER,
         true,
         false,
     );
     if (kernel.ctx == null) return error.MetalKernelCompileFailed;
     top32_final_cached = kernel;
+    return kernel;
+}
+
+fn getTopKFinalVals() !mlx.mlx_fast_metal_kernel {
+    if (topk_vals_final_cached) |k| return k;
+    const input_names = [_][*:0]const u8{ "cand_ord", "cand_idx" };
+    const output_names = [_][*:0]const u8{ "out_idx", "out_val" };
+    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new(
+        "msv_mtp_topk_vals_finalize",
+        in_vec,
+        out_vec,
+        TOP32_FINAL_SRC,
+        TOPK_VALS_FINAL_HEADER,
+        true,
+        false,
+    );
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    topk_vals_final_cached = kernel;
     return kernel;
 }
 
@@ -3196,6 +3228,8 @@ fn getTop32Partial1dCfg(rows: c_int) !mlx.mlx_fast_metal_kernel_config {
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, TOP32_TILES * TOP32_TG, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, TOP32_TG, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RC", rows));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KV", TOP32_K));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SKIP_NAN", 0));
     top32_partial_1d_cfgs.put(rows, .{cfg});
     return cfg;
 }
@@ -3208,6 +3242,7 @@ fn getTop32Final1dCfg() !mlx.mlx_fast_metal_kernel_config {
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &out_shape, 1, .uint32));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, TOP32_TG, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, TOP32_TG, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KV", TOP32_K));
     top32_final_1d_cfg = cfg;
     return cfg;
 }
@@ -3223,6 +3258,8 @@ fn getTop32PartialBatchedCfg(batch: c_int, rows: c_int) !mlx.mlx_fast_metal_kern
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, TOP32_TILES * TOP32_TG, batch, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, TOP32_TG, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RC", rows));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KV", TOP32_K));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SKIP_NAN", 0));
     top32_partial_batched_cfgs.put(key, .{cfg});
     return cfg;
 }
@@ -3235,8 +3272,82 @@ fn getTop32FinalBatchedCfg(batch: c_int) !mlx.mlx_fast_metal_kernel_config {
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &out_shape, 2, .uint32));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, TOP32_TG, batch, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, TOP32_TG, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KV", TOP32_K));
     top32_final_batched_cfgs.put(batch, .{cfg});
     return cfg;
+}
+
+fn getTopKValPartialCfg(batch: c_int, rows: c_int, k: c_int) !mlx.mlx_fast_metal_kernel_config {
+    const key = TopKValPartialKey{ .batch = batch, .rows = rows, .k = k };
+    if (topk_val_partial_cfgs.get(key)) |hit| return hit[0];
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const cand_shape = [_]c_int{ batch, TOP32_TILES * k };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &cand_shape, 2, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &cand_shape, 2, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, TOP32_TILES * TOP32_TG, batch, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, TOP32_TG, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RC", rows));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KV", k));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SKIP_NAN", 1));
+    topk_val_partial_cfgs.put(key, .{cfg});
+    return cfg;
+}
+
+fn getTopKValFinalCfg(batch: c_int, k: c_int) !mlx.mlx_fast_metal_kernel_config {
+    const key = TopKValFinalKey{ .batch = batch, .k = k };
+    if (topk_val_final_cfgs.get(key)) |hit| return hit[0];
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const out_shape = [_]c_int{ 1, batch, k };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &out_shape, 3, .int32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &out_shape, 3, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, TOP32_TG, batch, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, TOP32_TG, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KV", k));
+    topk_val_final_cfgs.put(key, .{cfg});
+    return cfg;
+}
+
+/// Wide-vocab 2-stage split-K top-k (`1 <= k <= 32`) with values, sharing the
+/// winning-lane partial/final kernels with `draftTop32`: returns `[1, batch, k]`
+/// int32 ids and f32 values descending (NaN and -Inf never selected). Null
+/// outside the 64-tile envelope (`TOP32_MIN_ROWS..TOP32_MAX_ROWS`) or off GPU.
+pub fn draftTopKWithValues(s: mlx.mlx_stream, logits: mlx.mlx_array, batch: c_int, rows: c_int, k: c_int) !?[2]mlx.mlx_array {
+    if (!mlx.streamIsGpu(s) or batch <= 0 or k < 1 or k > TOP32_K) return null;
+    if (rows < TOP32_MIN_ROWS or rows > TOP32_MAX_ROWS) return null;
+    const pk = try getTop32Partial();
+    const pcfg = try getTopKValPartialCfg(batch, rows, k);
+    var cand_ord = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cand_ord);
+    var cand_idx = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cand_idx);
+    {
+        const inputs = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(inputs);
+        _ = mlx.mlx_vector_array_append_value(inputs, logits);
+        var outputs = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(outputs);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, pk, inputs, pcfg, s));
+        try mlx.check(mlx.mlx_vector_array_get(&cand_ord, outputs, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&cand_idx, outputs, 1));
+    }
+    const fk = try getTopKFinalVals();
+    const fcfg = try getTopKValFinalCfg(batch, k);
+    const inputs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(inputs);
+    _ = mlx.mlx_vector_array_append_value(inputs, cand_ord);
+    _ = mlx.mlx_vector_array_append_value(inputs, cand_idx);
+    var outputs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, fk, inputs, fcfg, s));
+    var out: [2]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new() };
+    errdefer for (out) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    try mlx.check(mlx.mlx_vector_array_get(&out[0], outputs, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&out[1], outputs, 1));
+    return out;
 }
 
 fn runTop32(s: mlx.mlx_stream, input_row: mlx.mlx_array, pcfg: mlx.mlx_fast_metal_kernel_config, fcfg: mlx.mlx_fast_metal_kernel_config) !mlx.mlx_array {

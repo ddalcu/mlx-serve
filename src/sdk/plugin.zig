@@ -8,6 +8,7 @@ const media_abi = @import("../abi/media.zig");
 const quant_abi = @import("../abi/quant.zig");
 const engine_abi = @import("../abi/engine.zig");
 const dylib_abi = @import("../abi/dylib.zig");
+const json_text = @import("util/json_text.zig");
 
 const Str = common.Str;
 const Claim = common.Claim;
@@ -254,7 +255,8 @@ pub fn claimsOf(list: []const Entry, model_type: []const u8, config_json: []cons
 /// The root `model_type` of a config.json; empty when it has none or is not JSON.
 pub fn modelTypeOf(a: std.mem.Allocator, config_json: []const u8) ![]const u8 {
     const C = struct { model_type: []const u8 = "" };
-    const parsed = std.json.parseFromSliceLeaky(C, a, config_json, .{ .ignore_unknown_fields = true }) catch |e| switch (e) {
+    const clean = try json_text.quoteNonFiniteIfNeeded(a, config_json);
+    const parsed = std.json.parseFromSliceLeaky(C, a, clean, .{ .ignore_unknown_fields = true }) catch |e| switch (e) {
         error.OutOfMemory => return e,
         else => return "",
     };
@@ -279,6 +281,7 @@ test "sdk plugin: the root model_type of a config, empty for none or for a broke
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     try testing.expectEqualStrings("laguna", try modelTypeOf(arena.allocator(), "{\"model_type\":\"laguna\",\"x\":[1]}"));
+    try testing.expectEqualStrings("nemotron_h", try modelTypeOf(arena.allocator(), "{\"time_step_limit\":[0.0,Infinity],\"x\":NaN,\"model_type\":\"nemotron_h\"}"));
     try testing.expectEqualStrings("", try modelTypeOf(arena.allocator(), "{\"text_config\":{\"model_type\":\"q\"}}"));
     try testing.expectEqualStrings("", try modelTypeOf(arena.allocator(), "{"));
 }

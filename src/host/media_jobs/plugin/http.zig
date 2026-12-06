@@ -11,6 +11,7 @@ const gen = @import("../gen.zig");
 const sse = @import("../sse.zig");
 const media_progress = @import("../../../sdk/media/progress.zig");
 const log = @import("../../../sdk/util/log.zig");
+const io_util = @import("../../../sdk/util/io_util.zig");
 const server_mod = @import("../../http/server.zig");
 const engine = @import("engine.zig");
 const Engine = engine.Engine;
@@ -205,6 +206,7 @@ const Job = struct {
     msg_buf: [512]u8 = undefined,
     msg_len: usize = 0,
     mach: abi.Machine = .{},
+    started: io_util.Stopwatch,
 
     /// `streams`: the modality answers `"stream": true` with SSE (decisions never do).
     fn init(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, model_id: []const u8, streams: bool) Job {
@@ -212,6 +214,7 @@ const Job = struct {
             .allocator = allocator,
             .req = .{ .body = .of(body), .model_id = .of(model_id) },
             .sink = .{ .sctx = gen.videoStreamCtx(conn, allocator, body, streams and sse.bodyWantsTrue(body, "stream")) },
+            .started = io_util.Stopwatch.init(conn.io),
         };
     }
 
@@ -243,12 +246,13 @@ const Job = struct {
         return gen.sendError(conn, status, msg);
     }
 
-    /// The modality's response for `bytes` (as `encode` defines them); `extra` = the table's `extras`.
+    /// The modality's response for `bytes` (as `encode` defines them); `extra` = the table's `extras`. A job that
+    /// answered counts in its model's usage row.
     fn send(self: *Job, modality: abi.Modality, bytes: []const u8, extra: []const u8) !void {
         try self.sink.begin();
         const conn = self.sink.sctx.conn;
         const stream = self.sink.sctx.stream;
-        return switch (modality) {
+        try switch (modality) {
             .audio => gen.sendWavWith(self.allocator, conn, bytes, stream, extra),
             .image => gen.sendPngResult(self.allocator, conn, bytes, stream),
             .mesh => gen.sendGlbResult(self.allocator, conn, bytes, stream),
@@ -257,6 +261,7 @@ const Job = struct {
             // No route reaches a diarizer (`diarize` serves the transcription companion).
             .diarization => unreachable,
         };
+        if (server_mod.g_metrics) |m| m.recordMediaJob(self.req.model_id.slice(), self.started.read());
     }
 };
 
@@ -316,6 +321,7 @@ const Sink = struct {
 
 const testing = std.testing;
 const test_conn = @import("test_conn.zig");
+const metrics_mod = @import("../../metrics/metrics.zig");
 
 const capture = test_conn.capture;
 const captureMany = test_conn.captureMany;
@@ -454,6 +460,9 @@ test "plugin arm: merged decision requests run as one batch, each answered with 
     const t = Fake.table(.decision, true);
     const e = try fakeEngine(&tmp, &t);
     defer e.deinit();
+    var m = metrics_mod.Metrics.init();
+    server_mod.g_metrics = &m;
+    defer server_mod.g_metrics = null;
     const bodies = [_][]const u8{ "{\"questions\":{\"a\":{},\"b\":{}}}", "{\"bad\":1}" };
     const Run = struct {
         fn f(conns: *[2]Conn, eng: *Engine, al: std.mem.Allocator, bs: []const []const u8) void {
@@ -470,6 +479,15 @@ test "plugin arm: merged decision requests run as one batch, each answered with 
     defer a.free(bad);
     try testing.expectEqualStrings(ok, got[0]);
     try testing.expectEqualStrings(bad, got[1]);
+    // The pass answered one of its two requests: one media job on the model's row.
+    var buf: [64 * 1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try metrics_mod.renderJson(&m, &.{}, &w);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, buf[0..w.end], .{});
+    defer parsed.deinit();
+    const row = parsed.value.object.get("usage").?.array.items[0].object;
+    try testing.expectEqualStrings("laya-x", row.get("model").?.string);
+    try testing.expectEqual(@as(i64, 1), row.get("media_requests").?.integer);
     try testing.expectEqual(@as(u32, 2), questionCount(bodies[0]));
     try testing.expectEqual(@as(u32, 1), questionCount("{\"questions\":[]}"));
 }
@@ -514,6 +532,33 @@ test "plugin arm: a video job writes the legacy bytes, previews and JSON members
     const parts = try capture(a, legacyVideo, .{ a, "{}", Fake.result });
     defer a.free(parts);
     try testing.expectEqualStrings(one, parts);
+}
+
+test "plugin arm: a served job counts once in its model's usage row and the media histogram; a refused one does not" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const t = Fake.table(.video, false);
+    const e = try fakeEngine(&tmp, &t);
+    defer e.deinit();
+    Fake.result = "\"frames\":1,\"height\":2,\"width\":4,\"fps\":24,\"format\":\"rgb8\",\"data\":\"AAAA\"";
+    var m = metrics_mod.Metrics.init();
+    server_mod.g_metrics = &m;
+    defer server_mod.g_metrics = null;
+    for ([_][]const u8{ "{}", "{\"bad\":1}" }) |body| a.free(try capture(a, videoRoute, .{ a, body, e }));
+
+    var buf: [64 * 1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try metrics_mod.renderJson(&m, &.{}, &w);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, buf[0..w.end], .{});
+    defer parsed.deinit();
+    const rows = parsed.value.object.get("usage").?.array.items;
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    try testing.expectEqualStrings("v", rows[0].object.get("model").?.string);
+    try testing.expectEqual(@as(i64, 1), rows[0].object.get("media_requests").?.integer);
+    try testing.expect(rows[0].object.get("media_ns").?.integer > 0);
+    const media = parsed.value.object.get("histograms").?.object.get("media_job_seconds").?.object;
+    try testing.expectEqual(@as(i64, 1), media.get("count").?.integer);
 }
 
 fn audioRoute(conn: *Conn, a: std.mem.Allocator, body: []const u8, e: *Engine) !void {

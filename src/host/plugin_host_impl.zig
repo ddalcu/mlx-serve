@@ -1,5 +1,6 @@
 //! The server's `Host` table: the process's table (`sdk/host_process.zig`, its one builder) with what only the server
-//! has: `--metrics`' counters and the Neural Engine (`plugin_ane.zig`).
+//! has: `--metrics`' counters, the Neural Engine (`plugin_ane.zig`) and the model table that serves a pack
+//! (`model_claimant`).
 
 const std = @import("std");
 const abi = @import("../abi/host.zig");
@@ -8,12 +9,23 @@ const metrics = @import("metrics/metrics.zig");
 
 /// The table's options in the server: `m` = `--metrics` (null = off).
 pub fn options(allocator: std.mem.Allocator, m: ?*metrics.Metrics) table.Options {
-    return .{ .allocator = allocator, .counter = if (m != null) &counter else null, .counter_ctx = m, .ane = @import("plugin_ane.zig").table() };
+    return .{
+        .allocator = allocator,
+        .counter = if (m != null) &counter else null,
+        .counter_ctx = m,
+        .ane = @import("plugin_ane.zig").table(),
+        .model_claimant = modelClaimant,
+    };
 }
 
 /// The process's `Host` table, built and published at the server's start, before any plugin code runs.
 pub fn processHost() *const abi.Host {
     return table.install(options(std.heap.c_allocator, null));
+}
+
+/// The model table serving a pack: a loaded outside plugin's that wins it, else the built-in that claims it.
+fn modelClaimant(_: ?*anyopaque, model_type: abi.Str, config_json: abi.Str, dir: *const @import("../abi/common.zig").PackDir) callconv(.c) ?*const @import("../abi/plugin.zig").ModelTable {
+    return @import("plugins/loader.zig").modelClaimant(model_type.slice(), config_json.slice(), dir);
 }
 
 fn counter(ctx: ?*anyopaque, name: []const u8) ?*u64 {

@@ -107,12 +107,12 @@ fn peekConfig(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, entry_n
     var rs = file.reader(io, &rbuf);
     const raw = rs.interface.allocRemaining(allocator, .limited(4 * 1024 * 1024)) catch return .missing_or_unparseable;
     defer allocator.free(raw);
-    const bytes = json_text.quoteInfinity(allocator, raw) catch return .missing_or_unparseable;
-    defer allocator.free(bytes);
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return .missing_or_unparseable;
-    defer parsed.deinit();
-    if (parsed.value != .object) return .missing_or_unparseable;
-    const root = parsed.value.object;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const bytes = json_text.quoteNonFiniteIfNeeded(arena.allocator(), raw) catch return .missing_or_unparseable;
+    const val = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), bytes, .{}) catch return .missing_or_unparseable;
+    if (val != .object) return .missing_or_unparseable;
+    const root = val.object;
     const declared: []const u8 = if (root.get("model_type")) |v| (if (v == .string) v.string else "") else "";
     // `/v1/models` writes the type unescaped.
     if (!plainModelType(declared)) return .missing_or_unparseable;
@@ -872,10 +872,11 @@ pub fn hasRadioVision(root: std.json.ObjectMap) bool {
 /// `.found=false` on any parse failure.
 pub fn parseStubMeta(allocator: std.mem.Allocator, config_json: []const u8, has_chat_template: bool) StubMeta {
     var meta: StubMeta = .{};
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, config_json, .{}) catch return meta;
-    defer parsed.deinit();
-    if (parsed.value != .object) return meta;
-    const root = parsed.value.object;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const val = json_text.parseValue(arena.allocator(), config_json) catch return meta;
+    if (val != .object) return meta;
+    const root = val.object;
     meta.found = true;
 
     // A multimodal checkpoint puts EVERY text dim under `text_config` and
@@ -1004,7 +1005,7 @@ pub fn readStubMeta(io: std.Io, allocator: std.mem.Allocator, abs_path: []const 
     var rs = file.reader(io, &rbuf);
     const raw = rs.interface.allocRemaining(allocator, .limited(4 * 1024 * 1024)) catch return .{};
     defer allocator.free(raw);
-    const bytes = json_text.quoteInfinity(allocator, raw) catch return .{};
+    const bytes = json_text.quoteNonFinite(allocator, raw) catch return .{};
     defer allocator.free(bytes);
 
     const sniff = sniffChatTemplate(io, allocator, dir);

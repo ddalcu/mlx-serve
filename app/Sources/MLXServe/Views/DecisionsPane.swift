@@ -25,19 +25,21 @@ struct DecisionsPane: View {
     @EnvironmentObject var server: ServerManager
 
     enum Family: String {
-        case d1, clef
+        /// `other`: a decision pack an outside plugin serves.
+        case d1, clef, other
 
         var title: String {
             switch self {
             case .d1: return "D1 Decisions"
             case .clef: return "Clef Decisions"
+            case .other: return "Decisions"
             }
         }
     }
 
     init(modelPath: String) {
         self.modelPath = modelPath
-        family = Family(rawValue: DownloadManager.markerModelType(inDir: modelPath) ?? "") ?? .d1
+        family = Family(rawValue: DownloadManager.markerModelType(inDir: modelPath) ?? "") ?? .other
     }
 
     @State private var state = "Refund me now or I cancel my subscription. Second time this month your app charged me twice."
@@ -215,6 +217,8 @@ struct DecisionsPane: View {
                 Text("Clef reads the state and all questions together, then scores their allowed options jointly. It returns probabilities for routing, triage, labeling and scoring.")
             case .d1:
                 Text("d1 is not a chat model. It is LiquidAI's decision model: it scores each question's options from the next-token distribution at the answer, writing no output tokens. d1-2B reads up to 16 questions in one pass and also answers multiple choice and number estimates; D1-3B reads one question at a time. d1-2B also reads pictures; audio is refused.")
+            case .other:
+                Text("A decision model an outside plugin serves. It is not a chat model: it answers typed questions about the state with calibrated probabilities.")
             }
             Text("Question types").font(.app(.headline))
             Text("**choice** picks one of your options.\n`\(Question.choiceCriteriaExample(forClef: family == .clef))`")

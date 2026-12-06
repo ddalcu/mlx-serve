@@ -25,6 +25,9 @@ pub const Options = struct {
     ceiling: *const fn (ctx: ?*anyopaque) u64 = workingSetHeadroom,
     ceiling_ctx: ?*anyopaque = null,
     ane: ?*const abi.HostAne = null,
+    /// The model table that serves a pack (`Host.model_claimant`): the server's outside plugins and built-ins
+    /// (`host/plugin_host_impl.zig`); null where the process has none (the kit reaches no model registry).
+    model_claimant: @FieldType(abi.Host, "model_claimant") = null,
 };
 
 /// Lives as long as any plugin holds its table: `ctx` points at it, so it is initialised in place.
@@ -53,6 +56,7 @@ pub const Builtin = struct {
             .gpu = &gpu_table,
             .ane = opts.ane,
             .quant_claimant = quantClaimant,
+            .model_claimant = opts.model_claimant,
         } };
     }
 

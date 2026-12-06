@@ -43,8 +43,24 @@ for (int bi = 0; bi < CH / 8; ++bi) {
       const int jj = bi * 8 + i;
       const int j = j_lo + jj;
       const int pos = (j >= j_hi) ? 0 : ((j < sel_len) ? bp[jj / RATIO] + jj % RATIO : tail_start + (j - sel_len));
-      kr[i] = *((const uint4*)(Kp + (long)pos * k_strides[2]) + lane);
-      vr[i] = *((const uint4*)(Vp + (long)pos * v_strides[2]) + lane);
+      if (k_strides[3] == 1) {
+        kr[i] = *((const uint4*)(Kp + (long)pos * k_strides[2]) + lane);
+      } else {
+        const T* kp = Kp + (long)pos * k_strides[2];
+        unsigned short* dst = (unsigned short*)&kr[i];
+        const long d0 = (long)lane * 8;
+        #pragma unroll
+        for (int d = 0; d < 8; ++d) dst[d] = *((const unsigned short*)(kp + (d0 + d) * k_strides[3]));
+      }
+      if (v_strides[3] == 1) {
+        vr[i] = *((const uint4*)(Vp + (long)pos * v_strides[2]) + lane);
+      } else {
+        const T* vp = Vp + (long)pos * v_strides[2];
+        unsigned short* dst = (unsigned short*)&vr[i];
+        const long d0 = (long)lane * 8;
+        #pragma unroll
+        for (int d = 0; d < 8; ++d) dst[d] = *((const unsigned short*)(vp + (d0 + d) * v_strides[3]));
+      }
     }
     float part[8];
     #pragma unroll

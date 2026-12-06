@@ -8,7 +8,7 @@ Reference environment, pinned exactly (refuses to run on anything else):
   sandbox, trim_blocks, lstrip_blocks, loopcontrols, tojson, raise_exception, strftime_now), with ONE deviation:
   `finalize` prints None as "". jinja.cpp prints `{{ none }}` as nothing on purpose: the server sends `content: null`
   for a text-less tool-call turn, and Jinja2's "None" there is a prompt the model never saw.
-  `strftime_now` reads the fixed clock CLOCK in UTC, as the Zig test pins jinja.cpp's (`jinja_set_clock`), so a
+  `strftime_now` reads the fixed clock CLOCK in UTC, as the Zig test passes `now_unix`, so a
   template that prints the date (Muse's "Current date") has the same reference on every day.
 
   1. MLX_SERVE_JINJA_CONFORMANCE_DUMP=<abs dir> zig build test -Dtest-filter="jinja conformance"
@@ -121,7 +121,7 @@ def fixtures(inputs_dir):
         template = compile_template(src)
         cases = []
         for c in doc["cases"]:
-            # jinja_render_chat's context: messages, add_generation_prompt, tools when sent, then the extra keys.
+            # renderJinja's context: messages, add_generation_prompt, tools when sent, then the extra keys.
             ctx = {"messages": c["messages"], "add_generation_prompt": True}
             if c["tools"] is not None:
                 ctx["tools"] = c["tools"]

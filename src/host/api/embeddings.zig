@@ -181,12 +181,12 @@ pub fn handleEmbeddings(
         }
     }
 
-    const embeddings = (try embeddingRows(allocator, stream, lm, seqs.items, null)) orelse return;
+    const out = (try embeddingRows(allocator, stream, lm, seqs.items, null)) orelse return;
     defer {
-        for (embeddings) |e| allocator.free(e);
-        allocator.free(embeddings);
+        for (out.rows) |e| allocator.free(e);
+        allocator.free(out.rows);
     }
-    try sendEmbeddings(allocator, stream, embeddings, req_dims, model_name, total_tokens);
+    try sendEmbeddings(allocator, stream, out, req_dims, model_name, total_tokens, lm.id);
 }
 
 /// A tokenized input as the model's pipeline feeds it: bidirectional embedding models (EmbeddingGemma) declare
@@ -218,6 +218,9 @@ fn embeddingLimitReject(buf: []u8, config: *const model_mod.ModelConfig, index: 
     return embedOverflowMessage(buf, index, tokens, limit);
 }
 
+/// A request's pooled rows and the forward's wall time.
+const Rows = struct { rows: [][]f32, forward_ns: u64 };
+
 /// The encoder forward runs on the GPU thread (the one MLX caller); every sub-batch resets the KV cache. `vision` (one
 /// prompt's soft tokens) passes to the request, whose GPU-thread side frees it. Null after the 500.
 fn embeddingRows(
@@ -226,14 +229,14 @@ fn embeddingRows(
     lm: *LoadedModel,
     seqs: []const []const u32,
     vision: ?mlx.mlx_array,
-) !?[][]f32 {
+) !?Rows {
     var req = scheduler_mod.EmbedRequest{
         .model = lm,
         .token_seqs = seqs,
         .vision_embeddings = vision,
         .allocator = allocator,
     };
-    return http_server.launch().global_scheduler.?.computeEmbeddings(&req) catch |err| {
+    const rows = http_server.launch().global_scheduler.?.computeEmbeddings(&req) catch |err| {
         if (req.error_name) |e| {
             log.err("  embedding error: {s}\n", .{e});
             allocator.free(e);
@@ -243,16 +246,20 @@ fn embeddingRows(
         try sendErrorResponse(allocator, stream, "500 Internal Server Error", "server_error", "Failed to compute embedding", null);
         return null;
     };
+    return .{ .rows = rows, .forward_ns = req.forward_ns };
 }
 
+/// The response for `out`; once it is written the request counts in `row`'s usage (`Metrics.recordEmbedding`).
 fn sendEmbeddings(
     allocator: std.mem.Allocator,
     stream: *Conn,
-    embeddings: []const []f32,
+    out: Rows,
     req_dims: ?usize,
     model_name: []const u8,
     total_tokens: usize,
+    row: []const u8,
 ) !void {
+    const embeddings = out.rows;
     if (req_dims) |d| {
         const native = if (embeddings.len > 0) embeddings[0].len else 0;
         if (d > native) {
@@ -304,6 +311,7 @@ fn sendEmbeddings(
     try resp_buf.appendSlice(allocator, "}}");
 
     try sendResponse(stream, "200 OK", "application/json", resp_buf.items);
+    if (http_server.g_metrics) |m| m.recordEmbedding(row, total_tokens, out.forward_ns);
     log.info("  <- {d} embeddings ({d} tokens)\n", .{ embeddings.len, total_tokens });
 }
 
@@ -368,12 +376,12 @@ fn handleMessagesEmbedding(
     // The request owns the soft tokens from here on: its inference-thread side frees them.
     const vision = mm.embeddings;
     mm.embeddings = null;
-    const embeddings = (try embeddingRows(allocator, stream, lm, &seqs, vision)) orelse return;
+    const out = (try embeddingRows(allocator, stream, lm, &seqs, vision)) orelse return;
     defer {
-        for (embeddings) |e| allocator.free(e);
-        allocator.free(embeddings);
+        for (out.rows) |e| allocator.free(e);
+        allocator.free(out.rows);
     }
-    try sendEmbeddings(allocator, stream, embeddings, req_dims, model_name, ids.len);
+    try sendEmbeddings(allocator, stream, out, req_dims, model_name, ids.len, lm.id);
 }
 
 /// OpenAI `dimensions` semantics (text-embedding-3 class): keep the first
@@ -526,6 +534,31 @@ fn appendEmbeddingText(allocator: std.mem.Allocator, tok: anytype, ids: *std.Arr
 }
 
 // ── tests ──
+
+test "sendEmbeddings counts a request once its 200 is written, a dimensions refusal nowhere" {
+    const a = testing.allocator;
+    const metrics_mod = @import("../metrics/metrics.zig");
+    const test_conn = @import("../media_jobs/plugin/test_conn.zig");
+    var m = metrics_mod.Metrics.init();
+    http_server.g_metrics = &m;
+    defer http_server.g_metrics = null;
+    var row = [_]f32{ 0.6, 0.8 };
+    var rows = [_][]f32{&row};
+    const out: Rows = .{ .rows = &rows, .forward_ns = 7 };
+    const Run = struct {
+        fn f(conn: *Conn, al: std.mem.Allocator, o: Rows, dims: ?usize) !void {
+            return sendEmbeddings(al, conn, o, dims, "e", 3, "org/e");
+        }
+    };
+    const ok = try test_conn.capture(a, Run.f, .{ a, out, null });
+    defer a.free(ok);
+    try testing.expect(std.mem.startsWith(u8, ok, "HTTP/1.1 200"));
+    const refused = try test_conn.capture(a, Run.f, .{ a, out, 3 });
+    defer a.free(refused);
+    try testing.expect(std.mem.startsWith(u8, refused, "HTTP/1.1 400"));
+    try testing.expectEqual(@as(u64, 1), m.embedding_ns.count.load(.monotonic));
+    try testing.expectEqual(@as(u64, 3), m.embedding_tokens_total.load());
+}
 
 test "wrapEncoderIds: <bos> … <eos> wrapping for embedding models" {
     const a = testing.allocator;

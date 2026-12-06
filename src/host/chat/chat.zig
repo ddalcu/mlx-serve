@@ -91,6 +91,7 @@ test {
     _ = @import("reasoning/think_tags.zig");
     _ = @import("render.zig");
     _ = @import("serialize.zig");
+    _ = @import("template/template.zig");
     _ = @import("template_load.zig");
     _ = @import("tools/ctrl_tags.zig");
     _ = @import("tools/dsml.zig");

@@ -67,6 +67,14 @@ pub const ModelUsage = struct {
     generation_tokens: Counter,
     prefill_ns: Counter,
     decode_ns: Counter,
+    /// Embedding requests, their input tokens and forward time: apart from the generation counters, whose prefill
+    /// speed an encoder would skew.
+    embedding_requests: Counter,
+    embedding_tokens: Counter,
+    embedding_ns: Counter,
+    /// Media jobs (image, video, audio, 3D, decision) and their wall time.
+    media_requests: Counter,
+    media_ns: Counter,
 
     fn init(name: []const u8) ModelUsage {
         var u: ModelUsage = .{
@@ -78,6 +86,11 @@ pub const ModelUsage = struct {
             .generation_tokens = Counter.init(),
             .prefill_ns = Counter.init(),
             .decode_ns = Counter.init(),
+            .embedding_requests = Counter.init(),
+            .embedding_tokens = Counter.init(),
+            .embedding_ns = Counter.init(),
+            .media_requests = Counter.init(),
+            .media_ns = Counter.init(),
         };
         @memcpy(u.name[0..name.len], name);
         return u;
@@ -96,6 +109,8 @@ pub const Metrics = struct {
     e2e_latency_ns: Histogram(LATENCY_BUCKETS), // end-to-end request latency
     prefill_time_ns: Histogram(LATENCY_BUCKETS), // prefill phase
     decode_time_ns: Histogram(LATENCY_BUCKETS), // decode phase
+    embedding_ns: Histogram(LATENCY_BUCKETS), // an embedding request's forward
+    media_job_ns: Histogram(LATENCY_BUCKETS), // a media job, from its start to its response
 
     // Per-request token histograms (raw counts)
     prompt_tokens_hist: Histogram(8),
@@ -122,6 +137,7 @@ pub const Metrics = struct {
     requests_rejected_total: Counter,
     prefix_cache_queries_total: Counter,
     prefix_cache_hits_total: Counter,
+    embedding_tokens_total: Counter,
 
     // Gauges (sampled by the background sampler thread; single writer)
     requests_running: Gauge,
@@ -199,6 +215,8 @@ pub const Metrics = struct {
             .e2e_latency_ns = Histogram(LATENCY_BUCKETS).init(LATENCY_BOUNDS_NS),
             .prefill_time_ns = Histogram(LATENCY_BUCKETS).init(LATENCY_BOUNDS_NS),
             .decode_time_ns = Histogram(LATENCY_BUCKETS).init(LATENCY_BOUNDS_NS),
+            .embedding_ns = Histogram(LATENCY_BUCKETS).init(LATENCY_BOUNDS_NS),
+            .media_job_ns = Histogram(LATENCY_BUCKETS).init(LATENCY_BOUNDS_NS),
             .prompt_tokens_hist = Histogram(8).init(TOKEN_BOUNDS),
             .output_tokens_hist = Histogram(8).init(TOKEN_BOUNDS),
             .prompt_tokens_total = Counter.init(),
@@ -211,6 +229,7 @@ pub const Metrics = struct {
             .requests_rejected_total = Counter.init(),
             .prefix_cache_queries_total = Counter.init(),
             .prefix_cache_hits_total = Counter.init(),
+            .embedding_tokens_total = Counter.init(),
             .requests_running = Gauge.init(),
             .requests_waiting = Gauge.init(),
             .gpu_utilization_pct = Gauge.init(),
@@ -364,6 +383,25 @@ pub const Metrics = struct {
         return true;
     }
 
+    /// An embedding request that answered: its tokens and forward time in the embedding counters and its model's row,
+    /// never in the generation counters.
+    pub fn recordEmbedding(self: *Metrics, model: []const u8, tokens: u64, forward_ns: u64) void {
+        self.embedding_ns.observe(forward_ns);
+        self.embedding_tokens_total.add(tokens);
+        const u = self.usageFor(model);
+        u.embedding_requests.inc();
+        u.embedding_tokens.add(tokens);
+        u.embedding_ns.add(forward_ns);
+    }
+
+    /// A media job that answered: its wall time in the media histogram and its model's row.
+    pub fn recordMediaJob(self: *Metrics, model: []const u8, ns: u64) void {
+        self.media_job_ns.observe(ns);
+        const u = self.usageFor(model);
+        u.media_requests.inc();
+        u.media_ns.add(ns);
+    }
+
     pub fn beginTokenMove(self: *Metrics) void {
         _ = self.token_moves_begun.fetchAdd(1, .seq_cst);
     }
@@ -411,6 +449,7 @@ pub fn renderPrometheus(m: *const Metrics, w: *std.Io.Writer) !void {
     try writeCounter(w, "mlx_serve:request_rejected_total", "Requests refused before a slot existed (context overflow, memory preflight)", m.requests_rejected_total.load());
     try writeCounter(w, "vllm:prefix_cache_queries_total", "Prefix cache lookup count", m.prefix_cache_queries_total.load());
     try writeCounter(w, "vllm:prefix_cache_hits_total", "Prefix cache hit count", m.prefix_cache_hits_total.load());
+    try writeCounter(w, "mlx_serve:embedding_tokens_total", "Input tokens of the embedding requests answered", m.embedding_tokens_total.load());
 
     // --- Gauges ---
     try writeGauge(w, "vllm:num_requests_running", "Number of requests currently being processed", m.requests_running.load());
@@ -448,6 +487,8 @@ pub fn renderPrometheus(m: *const Metrics, w: *std.Io.Writer) !void {
     try writeHistogram(w, "vllm:e2e_request_latency_seconds", "End-to-end request latency in seconds", &m.e2e_latency_ns, ns_to_s);
     try writeHistogram(w, "vllm:request_prefill_time_seconds", "Prefill phase latency in seconds", &m.prefill_time_ns, ns_to_s);
     try writeHistogram(w, "vllm:request_decode_time_seconds", "Decode phase latency in seconds", &m.decode_time_ns, ns_to_s);
+    try writeHistogram(w, "mlx_serve:embedding_seconds", "Embedding request forward latency in seconds", &m.embedding_ns, ns_to_s);
+    try writeHistogram(w, "mlx_serve:media_job_seconds", "Media job (image, video, audio, 3D, decision) latency in seconds", &m.media_job_ns, ns_to_s);
 
     // --- Token-count histograms (raw counts, scale = 1.0) ---
     try writeHistogram(w, "vllm:request_prompt_tokens", "Per-request prompt token count distribution", &m.prompt_tokens_hist, 1.0);
@@ -559,7 +600,8 @@ pub fn renderJson(m: *const Metrics, sessions: []const Session, w: *std.Io.Write
             "\"requests_failed_total\":{d}," ++
             "\"requests_rejected_total\":{d}," ++
             "\"prefix_cache_queries_total\":{d}," ++
-            "\"prefix_cache_hits_total\":{d}" ++
+            "\"prefix_cache_hits_total\":{d}," ++
+            "\"embedding_tokens_total\":{d}" ++
             "}},\"gauges\":{{" ++
             "\"requests_running\":{d}," ++
             "\"requests_waiting\":{d}," ++
@@ -586,6 +628,7 @@ pub fn renderJson(m: *const Metrics, sessions: []const Session, w: *std.Io.Write
             m.requests_rejected_total.load(),
             m.prefix_cache_queries_total.load(),
             m.prefix_cache_hits_total.load(),
+            m.embedding_tokens_total.load(),
             m.requests_running.load(),
             m.requests_waiting.load(),
             m.gpu_utilization_pct.load(),
@@ -643,6 +686,10 @@ pub fn renderJson(m: *const Metrics, sessions: []const Session, w: *std.Io.Write
     try w.print(",", .{});
     try writeHistogramJson(w, "decode_time_seconds", &m.decode_time_ns, ns_to_s);
     try w.print(",", .{});
+    try writeHistogramJson(w, "embedding_seconds", &m.embedding_ns, ns_to_s);
+    try w.print(",", .{});
+    try writeHistogramJson(w, "media_job_seconds", &m.media_job_ns, ns_to_s);
+    try w.print(",", .{});
     try writeHistogramJson(w, "prompt_tokens", &m.prompt_tokens_hist, 1.0);
     try w.print(",", .{});
     try writeHistogramJson(w, "output_tokens", &m.output_tokens_hist, 1.0);
@@ -659,7 +706,8 @@ pub fn renderJson(m: *const Metrics, sessions: []const Session, w: *std.Io.Write
     try w.print("],\"usage\":[", .{});
     var first_row = true;
     for (m.usage[0..m.usage_count.load(.acquire)]) |*u| try writeUsageRow(w, u, &first_row);
-    if (m.usage_other.requests.load() > 0) try writeUsageRow(w, &m.usage_other, &first_row);
+    const o = &m.usage_other;
+    if (o.requests.load() > 0 or o.embedding_requests.load() > 0 or o.media_requests.load() > 0) try writeUsageRow(w, o, &first_row);
     try w.print("]}}", .{});
 }
 
@@ -667,8 +715,18 @@ fn writeUsageRow(w: *std.Io.Writer, u: *const ModelUsage, first: *bool) !void {
     try w.print("{s}{{\"model\":", .{if (first.*) "" else ","});
     first.* = false;
     try std.json.Stringify.encodeJsonString(u.name[0..u.name_len], .{}, w);
-    try w.print(",\"requests\":{d},\"prompt_tokens\":{d},\"cached_tokens\":{d},\"generation_tokens\":{d},\"prefill_ns\":{d},\"decode_ns\":{d}}}", .{
-        u.requests.load(), u.prompt_tokens.load(), u.cached_tokens.load(), u.generation_tokens.load(), u.prefill_ns.load(), u.decode_ns.load(),
+    try w.print(",\"requests\":{d},\"prompt_tokens\":{d},\"cached_tokens\":{d},\"generation_tokens\":{d},\"prefill_ns\":{d},\"decode_ns\":{d},\"embedding_requests\":{d},\"embedding_tokens\":{d},\"embedding_ns\":{d},\"media_requests\":{d},\"media_ns\":{d}}}", .{
+        u.requests.load(),
+        u.prompt_tokens.load(),
+        u.cached_tokens.load(),
+        u.generation_tokens.load(),
+        u.prefill_ns.load(),
+        u.decode_ns.load(),
+        u.embedding_requests.load(),
+        u.embedding_tokens.load(),
+        u.embedding_ns.load(),
+        u.media_requests.load(),
+        u.media_ns.load(),
     });
 }
 
@@ -1382,6 +1440,9 @@ test "per-model usage rows carry each model's tokens and add up to the global co
     _ = m.recordRequest(.cancelled, 1, 1, 1, 999, 999, 0, "org/a");
     _ = m.recordRequest(.failed, 1, 1, 1, 999, 999, 0, "org/c");
     m.generation_tokens_total.add(64 + 10 + 6);
+    m.recordEmbedding("org/e", 25, 1_000_000);
+    m.recordMediaJob("org/i", 2_000_000_000);
+    m.recordMediaJob("org/i", 1_000_000_000);
 
     var buf: [64 * 1024]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
@@ -1389,7 +1450,7 @@ test "per-model usage rows carry each model's tokens and add up to the global co
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, buf[0..w.end], .{});
     defer parsed.deinit();
     const rows = parsed.value.object.get("usage").?.array.items;
-    try testing.expectEqual(@as(usize, 2), rows.len);
+    try testing.expectEqual(@as(usize, 4), rows.len);
     const a = rows[0].object;
     try testing.expectEqualStrings("org/a", a.get("model").?.string);
     try testing.expectEqual(@as(i64, 2), a.get("requests").?.integer);
@@ -1404,15 +1465,90 @@ test "per-model usage rows carry each model's tokens and add up to the global co
     var prompt: i64 = 0;
     var generated: i64 = 0;
     var requests: i64 = 0;
+    var media: i64 = 0;
+    var embeds: i64 = 0;
+    var embed_tokens: i64 = 0;
     for (rows) |r| {
         prompt += r.object.get("prompt_tokens").?.integer;
         generated += r.object.get("generation_tokens").?.integer;
         requests += r.object.get("requests").?.integer;
+        media += r.object.get("media_requests").?.integer;
+        embeds += r.object.get("embedding_requests").?.integer;
+        embed_tokens += r.object.get("embedding_tokens").?.integer;
     }
     const counters = parsed.value.object.get("counters").?.object;
     try testing.expectEqual(counters.get("prompt_tokens_total").?.integer, prompt);
     try testing.expectEqual(counters.get("generation_tokens_total").?.integer, generated);
     try testing.expectEqual(counters.get("requests_success_total").?.integer, requests);
+    const hists = parsed.value.object.get("histograms").?.object;
+    try testing.expectEqual(hists.get("media_job_seconds").?.object.get("count").?.integer, media);
+    try testing.expectEqual(hists.get("embedding_seconds").?.object.get("count").?.integer, embeds);
+    try testing.expectEqual(counters.get("embedding_tokens_total").?.integer, embed_tokens);
+}
+
+test "an embedding counts in its model's row and the embedding counters, never in the generation counters" {
+    const testing = std.testing;
+    var m = Metrics.init();
+    m.recordEmbedding("org/embed", 300, 40_000_000);
+    m.recordEmbedding("org/embed", 100, 10_000_000);
+
+    var buf: [64 * 1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try renderJson(&m, &.{}, &w);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, buf[0..w.end], .{});
+    defer parsed.deinit();
+    const row = parsed.value.object.get("usage").?.array.items[0].object;
+    try testing.expectEqualStrings("org/embed", row.get("model").?.string);
+    try testing.expectEqual(@as(i64, 2), row.get("embedding_requests").?.integer);
+    try testing.expectEqual(@as(i64, 400), row.get("embedding_tokens").?.integer);
+    try testing.expectEqual(@as(i64, 50_000_000), row.get("embedding_ns").?.integer);
+    try testing.expectEqual(@as(i64, 0), row.get("requests").?.integer);
+    try testing.expectEqual(@as(i64, 0), row.get("prompt_tokens").?.integer);
+    try testing.expectEqual(@as(i64, 0), row.get("prefill_ns").?.integer);
+    const counters = parsed.value.object.get("counters").?.object;
+    try testing.expectEqual(@as(i64, 400), counters.get("embedding_tokens_total").?.integer);
+    // An encoder's speed stays out of every prefill rate and request count a chat dashboard reads.
+    for ([_][]const u8{ "requests_success_total", "prompt_tokens_total", "prefill_tokens_total", "prefix_cache_queries_total" }) |k|
+        try testing.expectEqual(@as(i64, 0), counters.get(k).?.integer);
+    const hists = parsed.value.object.get("histograms").?.object;
+    try testing.expectEqual(@as(i64, 2), hists.get("embedding_seconds").?.object.get("count").?.integer);
+    try testing.expectEqual(@as(i64, 0), hists.get("prefill_time_seconds").?.object.get("count").?.integer);
+
+    var pbuf: [64 * 1024]u8 = undefined;
+    var pw: std.Io.Writer = .fixed(&pbuf);
+    try renderPrometheus(&m, &pw);
+    try testing.expect(std.mem.indexOf(u8, pbuf[0..pw.end], "mlx_serve:embedding_tokens_total 400\n") != null);
+    try testing.expect(std.mem.indexOf(u8, pbuf[0..pw.end], "mlx_serve:embedding_seconds_count 2\n") != null);
+}
+
+test "a media job counts in its model's row and the media histogram, never in the token counters" {
+    const testing = std.testing;
+    var m = Metrics.init();
+    m.recordMediaJob("org/image", 3_000_000_000);
+    m.recordMediaJob("org/image", 5_000_000_000);
+
+    var buf: [64 * 1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try renderJson(&m, &.{}, &w);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, buf[0..w.end], .{});
+    defer parsed.deinit();
+    const row = parsed.value.object.get("usage").?.array.items[0].object;
+    try testing.expectEqualStrings("org/image", row.get("model").?.string);
+    try testing.expectEqual(@as(i64, 2), row.get("media_requests").?.integer);
+    try testing.expectEqual(@as(i64, 8_000_000_000), row.get("media_ns").?.integer);
+    try testing.expectEqual(@as(i64, 0), row.get("requests").?.integer);
+    try testing.expectEqual(@as(i64, 0), row.get("embedding_requests").?.integer);
+    const counters = parsed.value.object.get("counters").?.object;
+    try testing.expectEqual(@as(i64, 0), counters.get("requests_success_total").?.integer);
+    try testing.expectEqual(@as(i64, 0), counters.get("prompt_tokens_total").?.integer);
+    const media = parsed.value.object.get("histograms").?.object.get("media_job_seconds").?.object;
+    try testing.expectEqual(@as(i64, 2), media.get("count").?.integer);
+
+    var pbuf: [64 * 1024]u8 = undefined;
+    var pw: std.Io.Writer = .fixed(&pbuf);
+    try renderPrometheus(&m, &pw);
+    try testing.expect(std.mem.indexOf(u8, pbuf[0..pw.end], "mlx_serve:media_job_seconds_count 2\n") != null);
+    try testing.expect(std.mem.indexOf(u8, pbuf[0..pw.end], "mlx_serve:media_job_seconds_sum 8") != null);
 }
 
 test "a model past the table's capacity folds into an other row, so the split still adds up" {

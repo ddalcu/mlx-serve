@@ -7,9 +7,7 @@
 //!   - no IOKit/Metal frameworks, no metallib fingerprint (round_cost mixes
 //!     exe bytes only when git_sha is empty, and mixMlxArtifacts no-ops
 //!     without dyld);
-//!   - system libwebp instead of Homebrew;
-//!   - libjinja built for the host by the same staging script (the committed
-//!     libjinja.a holds Mach-O objects).
+//!   - system libwebp instead of Homebrew.
 //! Windows reuses this graph without ds4, libwebp or Bonjour (src/windows_stubs.c), linking the
 //! MSVC-built mlx + mlx-c staged in lib/mlx-win/{include,lib} and llama.cpp's release DLLs.
 //! `-Dunits` compiles the host, the MLX engine and the plugin groups as parallel objects, as on macOS
@@ -48,11 +46,6 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
 
     const embedded: libs.Embedded = .init(b, target, optimize);
     const c_modules: libs.CModules = .init(b, target, optimize);
-    if (windows) b.dependOnDirectoryContents(b.path("lib/jinja_cpp"));
-    const has_win_jinja = windows and blk: {
-        config.buildRootHandle(b).access(b.graph.io, "lib/jinja_cpp/libjinja-windows.a", .{}) catch break :blk false;
-        break :blk true;
-    };
 
     // The server and its unit tests (`zig build test`, root src/tests.zig) share one module setup.
     const mlx_stamp = config.mlxStampModule(b, if (windows) "lib/mlx-win/.version" else "lib/mlx/.version");
@@ -70,25 +63,12 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
                 .{ .name = "mlx_steel_sources", .module = embedded.mlx_steel_sources },
                 .{ .name = "opencode2_plugin", .module = embedded.opencode2_plugin },
                 .{ .name = "agent_skills", .module = embedded.agent_skills },
-                .{ .name = "jinja_c", .module = c_modules.jinja_c },
                 .{ .name = "stb", .module = c_modules.stb },
                 .{ .name = "webp", .module = c_modules.webp },
             },
         });
 
-        // Jinja2 template engine — same vendored sources as the macOS graph, built
-        // as an ELF static lib by scripts/build-mlx-linux.sh (zig c++).
         _ = libs.addExl3Module(b, mod, target, optimize);
-        if (has_win_jinja) {
-            mod.addObjectFile(b.path("lib/jinja_cpp/libjinja-windows.a"));
-        } else if (windows) {
-            mod.addCSourceFiles(.{
-                .root = b.path("lib/jinja_cpp"),
-                .files = &.{ "caps.cpp", "jinja_string.cpp", "jinja_wrapper.cpp", "lexer.cpp", "parser.cpp", "runtime.cpp", "value.cpp" },
-                .flags = &.{ "-std=c++17", "-O2", "-DNDEBUG" },
-            });
-        } else mod.addObjectFile(b.path("lib/jinja_cpp/libjinja-linux.a"));
-        mod.addIncludePath(b.path("lib/jinja_cpp"));
         libs.addVendoredSources(b, mod);
 
         // ANE offload C ABI → unavailable stubs on Linux (src/ane_stub.c); ane.zig

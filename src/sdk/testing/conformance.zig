@@ -66,6 +66,8 @@ pub const Subject = struct {
     claims: []const []const u8 = &.{},
     table: Table,
     fixture: fixture.Fixture,
+    /// The `Host` table a media load is handed (`LoadCtx.host`); null = none, as a test host has.
+    host: ?*const @import("../../abi/host.zig").Host = null,
 
     pub const Table = union(sdk_plugin.Kind) {
         model: *const model_abi.ModelTable,
@@ -652,7 +654,7 @@ fn expectMedia(io: std.Io, a: Allocator, subject: Subject, t: *const media_abi.M
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     var why: Verdict = .{};
-    const e = t.load(&.{ .model_dir = .of(staged.path), .dir = dir, .stream = .{ .ctx = s.ctx } }, &why) orelse return fail(name, "load of its fixture", why.why);
+    const e = t.load(&.{ .model_dir = .of(staged.path), .dir = dir, .stream = .{ .ctx = s.ctx }, .host = subject.host }, &why) orelse return fail(name, "load of its fixture", why.why);
     defer t.unload(e);
     if (t.set_loras) |f| try expectOk(name, "clearing the LoRA stack", f(e, .{}));
 
