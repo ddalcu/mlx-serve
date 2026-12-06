@@ -342,11 +342,9 @@ pub fn persistForUnload(sch: *Scheduler, entry: *LoadedModel) void {
     const hc = entry.prefix_cache orelse return;
     if (hc.disk == null or !hc.diskOwed()) return;
     const xf = entry.transformer orelse return;
-    var deadline_ms = io_util.nowMsMonotonic(sch.io) + UNLOAD_PERSIST_MS;
-    const shutdown_deadline = sch.shutdown_deadline_ms.load(.acquire);
-    if (shutdown_deadline > 0) deadline_ms = @min(deadline_ms, shutdown_deadline);
+    const deadline_ms = io_util.nowMsMonotonic(sch.io) + UNLOAD_PERSIST_MS;
     const sw = io_util.Stopwatch.init(sch.io);
-    const t = prefix_cache_mod.unloadPersist(hc, xf.s, io_util.MonotonicClock{ .io = sch.io }, deadline_ms);
+    const t = prefix_cache_mod.unloadPersist(hc, xf.s, io_util.MonotonicClock{ .io = sch.io }, deadline_ms, &sch.shutdown_deadline_ms);
     const mb = 1024.0 * 1024.0;
     log.info("[disk-cache] unload persist (id={s}): {d} written ({d:.1} MB), {d} left (deadline), {d} left (store declined), {d} failures, {d:.1} MB dropped at the deadline, {d:.1} s\n", .{
         entry.id,

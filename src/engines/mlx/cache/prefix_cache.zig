@@ -585,21 +585,21 @@ pub const FlushTarget = struct { hc: *HotPrefixCache, s: mlx.mlx_stream };
 /// A slice that the longest one so far says would overrun the deadline is not started.
 /// Inference thread only.
 pub fn shutdownPersist(targets: []const FlushTarget, clock: anytype, deadline_ms: i64) ShutdownTally {
-    return persistTargets(targets, clock, deadline_ms, .shutdown_expiry);
+    return persistTargets(targets, clock, .{ .limit_ms = deadline_ms }, .shutdown_expiry);
 }
 
 /// Model unload / eviction: flush owed entries to the SSD tier before freeing the model's RAM
 /// cache, bypassing the quiet window so short idle-eviction timeouts still preserve warm reuse.
 /// Inference thread only.
-pub fn unloadPersist(hc: *HotPrefixCache, s: mlx.mlx_stream, clock: anytype, deadline_ms: i64) ShutdownTally {
+pub fn unloadPersist(hc: *HotPrefixCache, s: mlx.mlx_stream, clock: anytype, deadline_ms: i64, shutdown_ms: ?*const std.atomic.Value(i64)) ShutdownTally {
     if (!hc.diskOwed()) return .{};
-    return persistTargets(&.{.{ .hc = hc, .s = s }}, clock, deadline_ms, .unload);
+    return persistTargets(&.{.{ .hc = hc, .s = s }}, clock, .{ .limit_ms = deadline_ms, .shutdown_ms = shutdown_ms }, .unload);
 }
 
 fn persistTargets(
     targets: []const FlushTarget,
     clock: anytype,
-    deadline_ms: i64,
+    deadline: kv_disk_cache.DiskTier.PersistDeadline,
     cancel_reason: kv_disk_cache.DiskTier.ModuleCancellation,
 ) ShutdownTally {
     var t: ShutdownTally = .{};
@@ -619,13 +619,14 @@ fn persistTargets(
         for (targets) |x| {
             if (!x.hc.diskOwed()) continue;
             const start = clock.nowMs();
+            const deadline_ms = deadline.untilMs();
             if (start >= deadline_ms or start + longest > deadline_ms) {
                 cut = true;
                 break;
             }
             const r = x.hc.shutdownSlice(x.s, &t);
             longest = @max(longest, clock.nowMs() - start);
-            if (r == .busy) shutdownWaitForWriter(x.hc, clock, deadline_ms);
+            if (r == .busy) shutdownWaitForWriter(x.hc, clock, deadline);
             sliced = true;
         }
         if (!sliced) break;
@@ -639,7 +640,7 @@ fn persistTargets(
         const committed = x.hc.moduleCommittedCount();
         if (cut) t.left_deadline += x.hc.owedKvCount();
         t.checked_out += x.hc.checkedOutOwed();
-        t.dropped_bytes += d.drainWriterUntil(clock, deadline_ms);
+        t.dropped_bytes += d.drainWriterUntil(clock, deadline);
         d.pollModuleWrites();
         x.hc.persistDurableTips();
         modules_after += x.hc.moduleCommittedCount();
@@ -652,8 +653,9 @@ fn persistTargets(
     return t;
 }
 
-fn shutdownWaitForWriter(hc: *HotPrefixCache, clock: anytype, deadline_ms: i64) void {
-    const left = deadline_ms - clock.nowMs();
+fn shutdownWaitForWriter(hc: *HotPrefixCache, clock: anytype, deadline: kv_disk_cache.DiskTier.PersistDeadline) void {
+    const now = clock.nowMs();
+    const left = deadline.untilMs() - now;
     if (left <= 0) return;
     const d = if (hc.disk) |*dd| dd else return;
     const w = d.writer orelse return;
@@ -15125,7 +15127,7 @@ test "HotPrefixCache module: unloadPersist flushes a quiet-window tip to SSD so 
         try testing.expectEqual(@as(u32, 0), hc.moduleCommittedCount());
 
         var now: i64 = 0;
-        const t = unloadPersist(&hc, cpu, TestStepClock{ .now = &now, .step = 0 }, 1_000_000);
+        const t = unloadPersist(&hc, cpu, TestStepClock{ .now = &now, .step = 0 }, 1_000_000, null);
         try testing.expectEqual(@as(u32, 1), t.written);
         try testing.expectEqual(@as(u64, 0), t.failures);
         try testing.expect(!hc.diskOwed());
@@ -15162,7 +15164,7 @@ test "HotPrefixCache: unloadPersist flushes a quiet-window native entry to SSD s
         try testing.expectEqual(FlushResult.quiet, hc.flushOwedSlice(s));
 
         var now: i64 = 0;
-        const t = unloadPersist(&hc, s, TestStepClock{ .now = &now, .step = 1 }, 1_000_000);
+        const t = unloadPersist(&hc, s, TestStepClock{ .now = &now, .step = 1 }, 1_000_000, null);
         try testing.expectEqual(@as(u32, 3), t.written);
         try testing.expectEqual(@as(u64, 0), t.failures);
         try testing.expect(!hc.diskOwed());
@@ -15171,4 +15173,41 @@ test "HotPrefixCache: unloadPersist flushes a quiet-window native entry to SSD s
     var reopened = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-unload-native", 0, 128);
     defer reopened.deinit();
     for (&toks) |*k| try testing.expect(testWholeOnDisk(&reopened, &cache, k));
+}
+
+test "unload stops after a shutdown deadline arrives mid-flush" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var hc = try ModuleDiskTest.init(&tmp, 1);
+    defer hc.deinit();
+    const ids = ModuleDiskTest.ids(7);
+    var snap = ModuleDiskTest.snap(&fake, ids[0..512]);
+    _ = try snap.put(&hc, binding, &.{});
+    hc.disk.?.writer.?.setPaused(true);
+    const cpu = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var deadline = std.atomic.Value(i64).init(0);
+    const Clock = struct {
+        now: i64 = 0,
+        deadline: *std.atomic.Value(i64),
+
+        pub fn nowMs(self: *@This()) i64 {
+            defer self.now += 10;
+            if (self.now == 10) self.deadline.store(15, .release);
+            return self.now;
+        }
+    };
+    var clock: Clock = .{ .deadline = &deadline };
+    const t = unloadPersist(&hc, cpu, &clock, 45_000, &deadline);
+    try testing.expect(clock.now < 100);
+    try testing.expectEqual(@as(u32, 0), t.written);
+    try testing.expectEqual(@as(u32, 1), t.left_deadline);
+    try testing.expectEqual(@as(u64, 512 * 4), hc.disk.?.bytes_persisted);
+    try testing.expectEqual(@as(u64, 1), hc.module_export_losses_total);
+    try testing.expect(!hc.disk_dirty);
+    hc.disk.?.writer.?.setPaused(false);
 }
