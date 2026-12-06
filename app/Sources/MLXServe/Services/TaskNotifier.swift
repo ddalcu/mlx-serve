@@ -74,10 +74,19 @@ final class TaskNotifier: NSObject, UNUserNotificationCenterDelegate {
 
     /// A model that took a while to load is ready (`LoadProgress.notifiesReady`).
     func notifyModelReady(name: String) {
+        postPlain(title: L10n.format("%@ is ready", name), body: L10n.text("The model finished loading."))
+    }
+
+    /// The server exited on its own and is being restarted (`ServerOptions.restartOnCrash`): once per streak.
+    func notifyServerRestarting(reason: String) {
+        postPlain(title: L10n.text("mlx-serve exited unexpectedly"), body: L10n.format("Restarting it: %@", reason))
+    }
+
+    private func postPlain(title: String, body: String) {
         guard available else { return }
         let content = UNMutableNotificationContent()
-        content.title = L10n.format("%@ is ready", name)
-        content.body = L10n.text("The model finished loading.")
+        content.title = title
+        content.body = String(body.prefix(240))
         content.sound = .default
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
     }
