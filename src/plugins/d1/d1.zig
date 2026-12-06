@@ -12,7 +12,7 @@ const lfm2 = @import("../lfm2/plugin.zig");
 const lfm3 = @import("../lfm3/plugin.zig");
 const quant_abi = @import("../../abi/quant.zig");
 const params = @import("../../sdk/quant/params.zig");
-const sushi_pack = @import("../../sdk/quant/exl3/sushi_pack.zig");
+const fp8_rows = @import("../../sdk/quant/fp8_rows.zig");
 const qmatmulBits = @import("../../sdk/blocks/linear/qmatmul.zig").qmatmulBits;
 const array = @import("../../mlx/array.zig");
 const set = @import("set.zig");
@@ -816,7 +816,7 @@ pub const Engine = struct {
             try mlx.check(mlx.mlx_matmul(&out, x, wt, s));
             return out;
         }
-        if (sushi_pack.isRowScaledFp8(w, sc)) return sushi_pack.fp8Linear(x, w, sc, s);
+        if (fp8_rows.isRowScaledFp8(w, sc)) return fp8_rows.fp8Linear(x, w, sc, s);
         const q = self.trunk.parsed.shell.quant;
         const base: params.QuantParams = .{ .bits = q.bits, .group_size = q.group_size, .mode = std.meta.stringToEnum(params.QuantMode, @tagName(q.mode)) orelse .affine };
         const qp = params.computeQuantParams(base, w, sc, array.lastDim(x));

@@ -69,8 +69,7 @@ mlx-serve plugin check ./myquant
 mlx-serve plugin check ./myquant --model <pack dir>
 ```
 
-In-tree examples to copy from: affine, fp8, nvfp4 in `src/sdk/quant/`, sushi's EXL3 in `src/sdk/quant/exl3/`, GGUF in
-`src/sdk/quant/gguf/` (a format seam: see [plugins.md](plugins.md) "Pick the shallowest seam").
+In-tree examples to copy from: affine, fp8, nvfp4 in `src/sdk/quant/`, GGUF in `src/sdk/quant/gguf/` (a format seam: see [plugins.md](plugins.md) "Pick the shallowest seam").
 
 ## Read these in the kit
 

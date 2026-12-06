@@ -3,7 +3,6 @@
 
 const std = @import("std");
 const model = @import("../../sdk/config/model.zig");
-const exl3 = @import("../../sdk/quant/exl3/format.zig");
 const qwen4_exp = @import("qwen4_exp.zig");
 const Config = @import("config.zig").Config;
 const gguf_files = @import("../../sdk/quant/gguf/files.zig");
@@ -52,7 +51,6 @@ pub fn toModelConfig(a: std.mem.Allocator, c: *const Config, dir: ?[]const u8) !
             m.ngram_table_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ d, c.ngramTableFile() });
             if (try qwen4_exp.inspectEmbedded(d, try model.qwen4EmbeddedSpec(&m))) |info| m.embedded_ple_payload_bytes = info.payload_bytes;
         }
-        if (c.expert_quant) m.exl3 = try sushiSpec(a, d, m.num_experts_per_tok);
     }
     return m;
 }
@@ -60,23 +58,10 @@ pub fn toModelConfig(a: std.mem.Allocator, c: *const Config, dir: ?[]const u8) !
 /// The family's fields the engine's config has no slot for.
 fn isPluginOnly(comptime name: []const u8) bool {
     @setEvalBranchQuota(10_000);
-    for ([_][]const u8{ "embedded_ngram", "mrope_inv_freq", "expert_quant", "trunk_quant", "ngram_file", "ngram_file_len", "scaling_overrides", "scaling_window", "thinks_by_default" }) |n| {
+    for ([_][]const u8{ "embedded_ngram", "mrope_inv_freq", "trunk_quant", "ngram_file", "ngram_file_len", "scaling_overrides", "scaling_window", "thinks_by_default" }) |n| {
         if (std.mem.eql(u8, name, n)) return true;
     }
     return false;
-}
-
-/// A Sushi pack's `expert_quant` (config.json in `dir`): its EXL3 banks' codebook, window and rate.
-fn sushiSpec(a: std.mem.Allocator, dir: []const u8, top_k: u32) !exl3.Spec {
-    const io = std.Io.Threaded.global_single_threaded.io();
-    var d = try std.Io.Dir.cwd().openDir(io, dir, .{});
-    defer d.close(io);
-    const bytes = try d.readFileAlloc(io, "config.json", a, .limited(16 * 1024 * 1024));
-    defer a.free(bytes);
-    const doc = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
-    defer doc.deinit();
-    if (doc.value != .object) return error.InvalidConfigJson;
-    return exl3.parse(doc.value.object, top_k);
 }
 
 // ── tests ──
@@ -197,9 +182,9 @@ test "qwen4_exp model config: an index naming n-gram shards measures the embedde
     try testing.expectEqualDeep(want, got);
 }
 
-test "qwen4_exp model config: a Sushi pack's EXL3 experts equal the engine's parse" {
-    const sushi = "{\"expert_quant\":{\"format\":\"exl3\",\"k\":2,\"codebook\":\"mcg\",\"window\":15}," ++ config.tiny_text[1..];
-    try expectEngineParse(&.{.{ .name = "config.json", .bytes = sushi }});
+test "qwen4_exp model config: a pack's expert_quant equals the engine's parse" {
+    const k = "{\"expert_quant\":{\"format\":\"exl3\",\"k\":5,\"codebook\":\"mul1\"}," ++ config.tiny_text[1..];
+    try expectEngineParse(&.{.{ .name = "config.json", .bytes = k }});
 }
 
 test "qwen4_exp model config: a pack naming its n-gram table's file places that file beside the weights" {

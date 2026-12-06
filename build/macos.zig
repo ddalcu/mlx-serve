@@ -1,6 +1,5 @@
 //! The macOS graph: the engine module (the server's root and the unit tests' share one setup), the executable and its
-//! `-Dunits` objects, the unit tests run as shards, the artifact Zig collects tests from on its own (Sushi's EXL3), and
-//! the type check.
+//! `-Dunits` objects, the unit tests run as shards, and the type check.
 
 const std = @import("std");
 const config = @import("config.zig");
@@ -168,7 +167,6 @@ const Shared = struct {
                 .{ .name = "mlx_stamp", .module = s.mlx_stamp },
                 .{ .name = "ds4_metal_sources", .module = s.ds4_metal_sources },
                 .{ .name = "mlx_steel_sources", .module = s.embedded.mlx_steel_sources },
-                .{ .name = "opencode2_plugin", .module = s.embedded.opencode2_plugin },
                 .{ .name = "agent_skills", .module = s.embedded.agent_skills },
                 .{ .name = "jinja_c", .module = s.c_modules.jinja_c },
                 .{ .name = "stb", .module = s.c_modules.stb },
@@ -204,7 +202,6 @@ const Shared = struct {
         // Staged by `scripts/fetch-llama.sh` into lib/llama/ (a single self-contained
         // dylib + headers extracted from the pinned XCFramework). See src/engines/llama/bridge.zig.
         if (deps.llama) libs.addLlamaLib(b, mod);
-        _ = libs.addExl3Module(b, mod, target, optimize);
         libs.addStreamSources(b, mod, std.mem.startsWith(u8, root, "src/tests"));
         if (std.mem.eql(u8, root, "src/tests.zig") or std.mem.eql(u8, root, "src/tests_core.zig")) mod.addImport("jinja_conformance", config.jinjaConformanceModule(b));
 
@@ -288,16 +285,15 @@ pub fn addServer(g: *const Graph, plugin_names: []const []const u8) void {
     run_step.dependOn(&run_cmd.step);
 }
 
-/// A `-Dunits` object's module rooted at `root`: the exe module's imports and include dirs, its own pair of absorbed
-/// modules (they import their host root), and no C sources (the exe links those once).
+/// A `-Dunits` object's module rooted at `root`: the exe module's imports and include dirs, and no C sources (the exe
+/// links those once).
 fn unitModule(g: *const Graph, includes: []const std.Build.Module.IncludeDir, root: []const u8) *std.Build.Module {
     const b = g.b;
     const m = b.createModule(.{ .root_source_file = b.path(root), .target = g.target, .optimize = g.optimize, .link_libcpp = true, .strip = g.exe_mod.strip });
     var it = g.exe_mod.import_table.iterator();
-    while (it.next()) |e| if (!std.mem.eql(u8, e.key_ptr.*, "sushi_exl3")) m.addImport(e.key_ptr.*, e.value_ptr.*);
+    while (it.next()) |e| m.addImport(e.key_ptr.*, e.value_ptr.*);
     m.include_dirs.appendSlice(b.allocator, includes) catch @panic("OOM");
     libs.addMlxLib(b, m);
-    _ = libs.addExl3Module(b, m, g.target, g.optimize);
     return m;
 }
 
@@ -306,11 +302,8 @@ pub const Tests = struct {
     step: *std.Build.Step,
     /// Step owning the host/build-graph sub-tests (`test-host` under `-Dunits`, else `test`).
     host_step: *std.Build.Step,
-    /// `zig build test-build`.
-    build: *std.Build.Step,
     /// The unit-test binary's shard runs.
     runs: []const *std.Build.Step.Run,
-    filter: ?[]const u8,
 };
 
 /// `test-build` and `test`: the unit tests, plus the plugins' own tests, the lint's and the import closure check.
@@ -401,7 +394,7 @@ pub fn addUnitTests(g: *const Graph, plugin_names: []const []const u8) Tests {
     config.addTests(b, host_step);
     host_step.dependOn(&b.top_level_steps.get("lint-test").?.step);
     host_step.dependOn(&b.top_level_steps.get("unit-closure").?.step);
-    return .{ .step = test_step, .host_step = host_step, .build = test_build, .runs = test_runs, .filter = test_filter };
+    return .{ .step = test_step, .host_step = host_step, .runs = test_runs };
 }
 
 fn addShardedRuns(
@@ -541,24 +534,6 @@ fn contractTestFilters() []const []const u8 {
 fn defaultShards() u32 {
     const gib = (std.process.totalSystemMemory() catch return 8) >> 30;
     return @intCast(std.math.clamp((gib -| 16) / 16, 1, 8));
-}
-
-/// `exl3-test`: Zig collects tests from an artifact's root module only, so the module over the plugin host surface
-/// (`src/plugin_host.zig`) is an artifact of its own.
-pub fn addPluginTests(g: *const Graph, tests: Tests) void {
-    const b = g.b;
-    {
-        // The EXL3 module's CPU references run for hours unoptimized, so Debug runs it as ReleaseSafe.
-        const opt: std.builtin.OptimizeMode = if (g.optimize == .debug) .safe else g.optimize;
-        const host = b.createModule(.{ .root_source_file = b.path("src/plugin_host.zig"), .target = g.target, .optimize = opt, .link_libc = true, .link_libcpp = true });
-        libs.addMlxLib(b, host);
-        if (g.host.frameworks) |fw| host.addFrameworkPath(.{ .cwd_relative = fw });
-        for ([_][]const u8{ "IOKit", "CoreFoundation", "Foundation", "Metal", "IOSurface" }) |f| host.linkFramework(f, .{});
-        const t = b.addTest(.{ .name = "exl3-test", .root_module = libs.addExl3Module(b, host, g.target, opt), .filters = if (tests.filter) |f| &.{f} else &.{} });
-        tests.build.dependOn(&b.addInstallArtifact(t, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
-        // ~13 min and 14 GB: its own step, run at phase gates, outside `zig build test`.
-        b.step("exl3-test", "Run the in-tree EXL3/STQ (sushi) tests").dependOn(&b.addRunArtifact(t).step);
-    }
 }
 
 /// `zig build check`: type-check the engine and its tests without generating

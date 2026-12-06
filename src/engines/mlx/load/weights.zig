@@ -14,7 +14,6 @@ const loadHcWeights = @import("../../../plugins/qwen4_exp/load.zig").loadHcWeigh
 const LinearAttnWeights = @import("../../../sdk/blocks/gdn/gated_delta_net.zig").LinearAttnWeights;
 const DenseMlpWeights = @import("../../../sdk/blocks/mlp/dense.zig").DenseMlpWeights;
 const MoeMlpWeights = @import("../../../sdk/blocks/moe/weights.zig").MoeMlpWeights;
-const checkExl3Bank = @import("exl3_bank.zig").checkExl3Bank;
 const affineParamsFromGeometry = @import("../../../sdk/quant/params.zig").affineParamsFromGeometry;
 const weights_load = @import("../../../sdk/weights/load.zig");
 const maxAbsDiffF32 = @import("../../../sdk/testing/parity.zig").maxAbsDiffF32;
@@ -394,7 +393,7 @@ pub fn getLayerScaleOrEmpty(weights: *const Weights, buf: *[256]u8, prefix: []co
 ///   to affine (e.g. shared MLP at 8-bit/gs64) and those overrides DO carry
 ///   biases that the affine matmul needs.
 pub fn getLayerBias(weights: *const Weights, buf: *[256]u8, prefix: []const u8, layer: u32, suffix: []const u8, config: *const ModelConfig) error{MissingWeight}!mlx.mlx_array {
-    // A pack with no `quantization` block (Sushi's) still stores affine trunk linears beside dense ones.
+    // A pack with no `quantization` block may still store affine trunk linears beside dense ones.
     if (config.quant_bits == 0) return getLayerWeightOpt(weights, buf, prefix, layer, suffix) orelse mlx.mlx_array_new();
     if (config.quant_mode.hasBiases() and !rawGgmlAt(weights, prefix, layer, suffix)) return try getLayerWeight(weights, buf, prefix, layer, suffix);
     return getLayerWeightOpt(weights, buf, prefix, layer, suffix) orelse mlx.mlx_array_new();
