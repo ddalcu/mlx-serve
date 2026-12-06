@@ -55,6 +55,9 @@ fn embedTrunk(ctx: *const anyopaque, ids: mlx.mlx_array) anyerror!mlx.mlx_array 
 /// A request's round-policy state (`dflash_policy.zig`).
 pub const DflashPol = struct {
     calib: dflash_policy.Calibration = .{},
+    acc: spec_rounds.Acceptance = .{ .prior = 0.78 },
+    probe_m: u32 = 0,
+    full_streak: u8 = 0,
     drafting: dflash_policy.Drafting = .{},
     /// Verify exactly this many rows (t1 included) whenever the draft has them; 0 = the policy chooses.
     pin_rows: u32 = 0,
@@ -281,10 +284,35 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     // DFlash reads mask rows 1..bs-1 (anchor row dropped), DSpark reads
     // ALL rows starting at the anchor — so DSpark needs only m noise rows
     // for the same m drafts and the same verify width.
+    const lazy_rerank = use_selector and !use_markov and !stochastic and !serial and
+        self.dflash_pol != null and model.rerank_coarse != null and
+        model.lilicorr == null and !model.config.anchor_row_drafts and mlx.streamIsGpu(s);
+    var m_plan: u32 = m_draft;
+    if (lazy_rerank) {
+        const pol = &self.dflash_pol.?;
+        var p_acc: [dflash_policy.MAX_DRAFTS]f32 = undefined;
+        pol.acc.fill(p_acc[0..m_draft]);
+        var costs = dflash_policy.priorCosts(self.dflashPlainMs());
+        const plain_ms = self.dflashPlainMs();
+        const draft_sunk: f32 = if (pol.draft.ms > 0) pol.draft.ms else 0.25 * plain_ms;
+        if (draft_sunk > 0) for (1..costs.len) |r| { costs[r] += draft_sunk; };
+        costs[1] = std.math.inf(f32);
+        var chosen = if (pol.pin_rows > 0) @min(pol.pin_rows, m_draft + 1) else dflash_policy.chooseRows(p_acc[0..m_draft], &costs).rows;
+        if (pol.pin_rows == 0 and pol.probe_m > 0) {
+            chosen = @max(chosen, @min(pol.probe_m, m_draft) + 1);
+            pol.probe_m = 0;
+        }
+        m_plan = @max(@as(u32, 1), chosen - 1);
+        m = m_plan;
+        self.dflash_round_width = m;
+    }
+
     const noise_rows: u32 = if (model.lilicorr != null)
         model.config.block_size
     else if (model.config.anchor_row_drafts)
         m_draft
+    else if (lazy_rerank and model.config.is_causal)
+        m_plan + 1
     else
         m_draft + 1;
     const noise_ids = try allocator.alloc(i32, noise_rows);
@@ -305,7 +333,40 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
         self.dflash_trace.add(.assist, ph.read());
         ph.reset();
     }
-    const draft_logits_all = try model.draftLogits(xfm, blk_hidden);
+    if (lazy_rerank) {
+        const lazy_ids = try dflash_mod.selectPathLazyRerank(model, xfm, blk_hidden, m_plan, t1, s);
+        defer _ = mlx.mlx_array_free(lazy_ids);
+        // Kick off assist + 4-bit NAX rerank + fused selector immediately so it overlaps CPU verify graph build.
+        const kick = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(kick);
+        _ = mlx.mlx_vector_array_append_value(kick, lazy_ids);
+        try mlx.check(mlx.mlx_async_eval(kick));
+        return try self.dflashVerify(allocator, .{
+            .t1 = t1,
+            .m = m_plan,
+            .m_draft = m_draft,
+            .anchor_pos = anchor_pos,
+            .kv_step_snap = kv_step_snap,
+            .serial = serial,
+            .stochastic = stochastic,
+            .tracing = tracing,
+            .ph = &ph,
+            .watch = dflash_kv_watch,
+            .draft_ids = lazy_ids,
+            .sel_path = null,
+            .draft_q = .{ .ctx = null },
+        });
+    }
+    const pre_sliced = model.lilicorr == null and !model.config.anchor_row_drafts;
+    var blk_for_head = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(blk_for_head);
+    if (pre_sliced) {
+        const bsh = mlx.getShape(blk_hidden);
+        try mlx.check(mlx.mlx_slice(&blk_for_head, blk_hidden, &[_]c_int{ 0, 1, 0 }, 3, &[_]c_int{ 1, 1 + @as(c_int, @intCast(m_draft)), bsh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+    } else {
+        try mlx.check(mlx.mlx_array_set(&blk_for_head, blk_hidden));
+    }
+    const draft_logits_all = try model.draftLogits(xfm, blk_for_head);
     defer _ = mlx.mlx_array_free(draft_logits_all);
 
     if (model.lilicorr) |*hd| {
@@ -356,7 +417,9 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     const dl_shape = mlx.getShape(draft_logits_all);
     var draft_logits = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(draft_logits);
-    {
+    if (pre_sliced) {
+        try mlx.check(mlx.mlx_array_set(&draft_logits, draft_logits_all));
+    } else {
         const row0: c_int = if (model.config.anchor_row_drafts) 0 else 1;
         const start = [_]c_int{ 0, row0, 0 };
         const stop = [_]c_int{ 1, row0 + @as(c_int, @intCast(m_draft)), dl_shape[2] };
@@ -576,10 +639,18 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
     defer self.ctx.capture_layers = null;
     // Per-position SSM capture on a GDN trunk so partial accept can roll
     // back the recurrent state without re-forwarding (mirrors nextMtp).
+    self.ctx.ple_defer = true;
     self.ctx.capture_ssm_seq = self.ctx.ssm_entries != null;
-    var verify_logits = try xfm.forwardWith(&self.ctx, verify_input);
+    var verify_logits = xfm.forwardWith(&self.ctx, verify_input) catch |e| {
+        self.ctx.ple_defer = false;
+        self.ctx.capture_ssm_seq = false;
+        xfm.discardDeferredPle(&self.ctx);
+        return e;
+    };
     errdefer _ = mlx.mlx_array_free(verify_logits);
+    self.ctx.ple_defer = false;
     self.ctx.capture_ssm_seq = false;
+    if (!Transformer.deferredPleOnGpu(&self.ctx)) try xfm.flushDeferredPle(&self.ctx);
     defer if (self.ctx.ssm_entries) |entries| {
         for (entries) |*entry| transformer_mod.ssmFreeSpecCapture(entry);
     };
@@ -659,6 +730,14 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
     _ = mlx.mlx_array_free(verify_logits);
     verify_logits = .{ .ctx = null };
 
+    // Append all 1+m verify captures into the assistant cache lazily inside the same
+    // dispatch as verify_argmax; partial accept trims the tail with an O(1) truncate.
+    const pre_append = model.lilicorr == null and !tracing;
+    const dctx_step_snap = dctx.cache.step;
+    if (pre_append) {
+        try dflash_mod.appendContext(model, dctx, cap_out, anchor_pos);
+    }
+
     // One batched dispatch, then read (drafts branch + verify branch are
     // separate graphs — eval BOTH before reading either; the v26.5.6
     // 0%-acceptance class).
@@ -666,6 +745,7 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
         const eval_vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(eval_vec);
         _ = mlx.mlx_vector_array_append_value(eval_vec, draft_ids);
+        if (pre_append) dctx.appendEvalArrays(eval_vec);
         if (batched_accept) |*bg| {
             _ = mlx.mlx_vector_array_append_value(eval_vec, bg.accept_p);
             if (bg.accept_q.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, bg.accept_q);
@@ -683,6 +763,13 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
         try mlx.check(mlx.mlx_array_eval(draft_ids));
         const draft_data = mlx.mlx_array_data_int32(draft_ids) orelse return error.MlxArrayDataNull;
         for (drafts, 0..) |*d, idx| d.* = @intCast(draft_data[idx]);
+    }
+    if (Transformer.deferredPleOnGpu(&self.ctx)) {
+        const verify_ids = try allocator.alloc(u32, 1 + m);
+        defer allocator.free(verify_ids);
+        verify_ids[0] = t1;
+        @memcpy(verify_ids[1..], drafts[0..m]);
+        try xfm.settleDeferredPle(&self.ctx, verify_ids);
     }
     if (!stochastic) try mlx.check(mlx.mlx_array_eval(verify_argmax.lazy()));
 
@@ -770,29 +857,31 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
             self.ctx.moe_seq_offset.* = anchor_pos + n_commit;
         }
     }
-    if (accepted == m) {
-        try dflash_mod.appendContext(model, dctx, cap_out, anchor_pos);
+    if (pre_append) {
+        if (accepted < m) try dctx.cache.truncate(dctx_step_snap + n_commit, s);
     } else {
-        const sliced = try allocator.alloc(mlx.mlx_array, cap_out.len);
-        var sliced_n: usize = 0;
-        defer {
-            for (sliced[0..sliced_n]) |a| _ = mlx.mlx_array_free(a);
-            allocator.free(sliced);
+        if (accepted == m) {
+            try dflash_mod.appendContext(model, dctx, cap_out, anchor_pos);
+        } else {
+            const sliced = try allocator.alloc(mlx.mlx_array, cap_out.len);
+            var sliced_n: usize = 0;
+            defer {
+                for (sliced[0..sliced_n]) |a| _ = mlx.mlx_array_free(a);
+                allocator.free(sliced);
+            }
+            for (cap_out, sliced) |full, *out| {
+                out.* = mlx.mlx_array_new();
+                sliced_n += 1;
+                const fsh = mlx.getShape(full);
+                const start = [_]c_int{ 0, 0, 0 };
+                const stop = [_]c_int{ 1, @intCast(n_commit), fsh[2] };
+                const strides = [_]c_int{ 1, 1, 1 };
+                try mlx.check(mlx.mlx_slice(out, full, &start, 3, &stop, 3, &strides, 3, s));
+            }
+            try dflash_mod.appendContext(model, dctx, sliced, anchor_pos);
         }
-        for (cap_out, sliced) |full, *out| {
-            out.* = mlx.mlx_array_new();
-            sliced_n += 1;
-            const fsh = mlx.getShape(full);
-            const start = [_]c_int{ 0, 0, 0 };
-            const stop = [_]c_int{ 1, @intCast(n_commit), fsh[2] };
-            const strides = [_]c_int{ 1, 1, 1 };
-            try mlx.check(mlx.mlx_slice(out, full, &start, 3, &stop, 3, &strides, 3, s));
-        }
-        try dflash_mod.appendContext(model, dctx, sliced, anchor_pos);
-    }
-    // Materialize the appended context off the critical path so next
-    // round's assistant forward doesn't drag this round's verify graph.
-    {
+        // Materialize the appended context off the critical path so next
+        // round's assistant forward doesn't drag this round's verify graph.
         const eval_vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(eval_vec);
         dctx.appendEvalArrays(eval_vec);
@@ -817,6 +906,15 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
     self.advanceStep(@intCast(n_commit));
     self.dflash_stats.record(m, accepted);
     if (self.dflash_pol) |*pol| {
+        pol.acc.observe(m, accepted);
+        if (accepted == m and m < m_draft) {
+            pol.full_streak +|= 1;
+            if (pol.full_streak >= 2) {
+                pol.probe_m = if (m >= 3 and pol.acc.overall() >= 0.70) m_draft else @min(m_draft, m + 1);
+            }
+        } else {
+            pol.full_streak = 0;
+        }
         if (sel_path) |sp| {
             for (sp.conf[0..m], 0..) |c, k| {
                 if (k > accepted) break;

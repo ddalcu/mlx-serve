@@ -71,6 +71,18 @@ const topk_vals_final_launch: metal.Launch = .{
     .m2 = 1024,
 };
 
+
+/// Threadgroup bytes: `sh_unary`, `sh_scores`, `sh_top`, `sh_top_u` [32] + `shared_prev`.
+const rerank_select_launch: metal.Launch = .{
+    .name = "msv_dflash_rerank_select",
+    .inputs = &.{ "x", "hp", "cands", "lm_w", "lm_s", "lm_b", "pred_cb", "succ_cb", "anchor" },
+    .outputs = &.{"out_ids"},
+    .source = kernelSource("kernels/spec/dflash_rerank_select.metal"),
+    .tg_bytes = (32 * 4 + 1) * 4,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
 // ── grouped dynamic conv ──
 
 /// A shape's rows are the block rows L, `n` the hidden width, `k` the taps; channel groups of GS share a dynamic
@@ -462,6 +474,205 @@ const draft_vocab: []const Shape = &.{ .{ .rows = 8, .n = 1, .k = 248320 }, .{ .
 const vocab_row: []const Shape = &.{.{ .rows = 1, .n = 1, .k = 248320 }};
 const qwen3_row: []const Shape = &.{.{ .rows = 1, .n = 1, .k = 151936 }};
 
+
+// ── DFlash2 fused exact rerank + greedy path selector ──
+
+/// A shape's `rows` are the draft positions M, `n` the hidden width H, `k` the selector rank.
+const RerankSelect = struct {
+    const V: usize = 64;
+    const K: usize = 16;
+    const RK: usize = 32;
+    const BITS: usize = 6;
+    const GS: usize = 64;
+
+    rig: metal.Rig,
+    launch: *const metal.Launch,
+    dt: mlx.mlx_dtype,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    x: []f64 = &.{},
+    hp: []f64 = &.{},
+    cands: []i32 = &.{},
+    lm_w: []u32 = &.{},
+    lm_s: []f64 = &.{},
+    lm_b: []f64 = &.{},
+    pred_cb: []f64 = &.{},
+    succ_cb: []f64 = &.{},
+    anchor: i32 = 0,
+    args: [9]mlx.mlx_array = undefined,
+    msg: [160]u8 = undefined,
+
+    fn init(a: std.mem.Allocator, dt: mlx.mlx_dtype) RerankSelect {
+        return .{ .rig = metal.Rig.init(a), .launch = &rerank_select_launch, .dt = dt, .arena = .init(a) };
+    }
+
+    pub fn deinit(self: *RerankSelect) void {
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    pub fn geometry(self: *const RerankSelect, shape: Shape) ?metal.Geometry {
+        if (shape.rows == 0 or shape.n % GS != 0 or (shape.n * BITS) % 32 != 0) return null;
+        const m: c_int = @intCast(shape.rows);
+        const tg: c_int = @intCast(K * 32);
+        var g = metal.Geometry{ .grid = .{ tg, 1, 1 }, .tg = .{ tg, 1, 1 } };
+        g.out(&.{ 1, m }, .int32);
+        g.dtype("T", self.dt);
+        g.int("M", shape.rows);
+        g.int("K", K);
+        g.int("RK", RK);
+        g.int("H", shape.n);
+        g.int("RANK", shape.k);
+        g.int("BITS", BITS);
+        g.int("GS", GS);
+        return g;
+    }
+
+    pub fn prepare(self: *RerankSelect, shape: Shape, _: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const m = shape.rows;
+        const h = shape.n;
+        const rank = shape.k;
+        const w_words = (h * BITS) / 32;
+        const n_grp = h / GS;
+
+        self.x = try host.uniform(a, rng, m * h, -1.0, 1.0, self.dt);
+        self.hp = try host.uniform(a, rng, m * rank, -0.5, 0.5, self.dt);
+        self.cands = try a.alloc(i32, m * RK);
+        for (0..m) |t| {
+            // Distinct candidate ids in [0, V) per row.
+            var perm: [V]i32 = undefined;
+            for (0..V) |i| perm[i] = @intCast(i);
+            rng.shuffle(i32, &perm);
+            @memcpy(self.cands[t * RK .. (t + 1) * RK], perm[0..RK]);
+        }
+        self.lm_w = try a.alloc(u32, V * w_words);
+        for (self.lm_w) |*w| w.* = rng.int(u32);
+        self.lm_s = try host.uniform(a, rng, V * n_grp, 0.01, 0.1, self.dt);
+        self.lm_b = try host.uniform(a, rng, V * n_grp, -0.5, 0.5, self.dt);
+        self.pred_cb = try host.uniform(a, rng, V * rank, -0.5, 0.5, self.dt);
+        self.succ_cb = try host.uniform(a, rng, V * rank, -0.5, 0.5, self.dt);
+        self.anchor = @intCast(rng.intRangeLessThan(usize, 0, V));
+
+        self.rig.reset();
+        const anchor_arr = [_]i32{self.anchor};
+        self.args = .{
+            try self.rig.input(self.dt, &.{ 1, @intCast(m), @intCast(h) }, self.x),
+            try self.rig.input(self.dt, &.{ 1, @intCast(m), @intCast(rank) }, self.hp),
+            try self.rig.inputRaw(.int32, &.{ 1, @intCast(m), @intCast(RK) }, std.mem.sliceAsBytes(self.cands)),
+            try self.rig.inputRaw(.uint32, &.{ @intCast(V), @intCast(w_words) }, std.mem.sliceAsBytes(self.lm_w)),
+            try self.rig.input(self.dt, &.{ @intCast(V), @intCast(n_grp) }, self.lm_s),
+            try self.rig.input(self.dt, &.{ @intCast(V), @intCast(n_grp) }, self.lm_b),
+            try self.rig.input(self.dt, &.{ @intCast(V), @intCast(rank) }, self.pred_cb),
+            try self.rig.input(self.dt, &.{ @intCast(V), @intCast(rank) }, self.succ_cb),
+            try self.rig.inputRaw(.int32, &.{1}, std.mem.sliceAsBytes(&anchor_arr)),
+        };
+        return true;
+    }
+
+    pub fn run(self: *RerankSelect) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const RerankSelect) usize {
+        return self.shape.rows;
+    }
+
+    pub fn reference(_: *const RerankSelect, want: []f64, mag: []f64) !void {
+        @memset(want, 0);
+        @memset(mag, 0);
+    }
+
+    fn fail(self: *RerankSelect, comptime fmt: []const u8, args: anytype) ?[]const u8 {
+        return std.fmt.bufPrint(&self.msg, fmt, args) catch "check failed";
+    }
+
+    pub fn check(self: *RerankSelect, _: spec.Gate) !?[]const u8 {
+        const out_ids = std.mem.bytesAsSlice(i32, self.rig.outputBytes());
+        const m = self.shape.rows;
+        const h = self.shape.n;
+        const rank = self.shape.k;
+        const w_words = (h * BITS) / 32;
+        const n_grp = h / GS;
+        const mask: u32 = (1 << BITS) - 1;
+        var prev: usize = @intCast(self.anchor);
+
+        for (0..m) |t| {
+            var unary: [RK]f64 = undefined;
+            for (0..RK) |cj| {
+                const cand: usize = @intCast(self.cands[t * RK + cj]);
+                const lw = self.lm_w[cand * w_words .. (cand + 1) * w_words];
+                var u: f64 = 0;
+                for (0..n_grp) |g| {
+                    const sc = self.lm_s[cand * n_grp + g];
+                    const bi = self.lm_b[cand * n_grp + g];
+                    var dot: f64 = 0;
+                    var xsum: f64 = 0;
+                    for (0..GS) |i| {
+                        const col = g * GS + i;
+                        const bit = col * BITS;
+                        const wi = bit >> 5;
+                        const off: u5 = @intCast(bit & 31);
+                        const q: u32 = (if (off + BITS <= 32) (lw[wi] >> off) else ((lw[wi] >> off) | (lw[wi + 1] << @intCast(32 - @as(u32, off))))) & mask;
+                        const xv = self.x[t * h + col];
+                        dot += xv * @as(f64, @floatFromInt(q));
+                        xsum += xv;
+                    }
+                    u += sc * dot + bi * xsum;
+                }
+                unary[cj] = u;
+            }
+            var used: u32 = 0;
+            var top_tok: [K]i32 = undefined;
+            var top_u: [K]f64 = undefined;
+            for (0..K) |oi| {
+                var bi_idx: usize = 0;
+                var bv: f64 = -std.math.inf(f64);
+                for (0..RK) |j| if (((used >> @intCast(j)) & 1) == 0 and unary[j] > bv) {
+                    bv = unary[j];
+                    bi_idx = j;
+                };
+                used |= @as(u32, 1) << @intCast(bi_idx);
+                top_tok[oi] = self.cands[t * RK + bi_idx];
+                top_u[oi] = bv;
+            }
+            var best_tok: i32 = top_tok[0];
+            var best_sc: f64 = -std.math.inf(f64);
+            var got_sc: f64 = -std.math.inf(f64);
+            for (0..K) |j| {
+                const cand: usize = @intCast(top_tok[j]);
+                var edge: f64 = 0;
+                for (0..rank) |d| edge += self.pred_cb[prev * rank + d] * self.hp[t * rank + d] * self.succ_cb[cand * rank + d];
+                const sc = top_u[j] + edge;
+                if (sc > best_sc) {
+                    best_sc = sc;
+                    best_tok = top_tok[j];
+                }
+                if (top_tok[j] == out_ids[t]) got_sc = sc;
+            }
+            if (out_ids[t] != best_tok and !(got_sc > best_sc - 1e-3))
+                return self.fail("t={d}: got {d} (sc={d:.4}) want {d} (sc={d:.4})", .{ t, out_ids[t], got_sc, best_tok, best_sc });
+            prev = @intCast(out_ids[t]);
+        }
+        return null;
+    }
+
+    fn wrapper(self: *RerankSelect) ![]const u8 {
+        const y = try dflash.rerankSelectApply(
+            self.args[0], self.args[1], self.args[2], self.args[3], self.args[4], self.args[5],
+            self.args[6], self.args[7], self.args[8],
+            self.shape.rows, K, RK, @intCast(self.shape.n), @intCast(self.shape.k), BITS, GS, self.rig.stream(),
+        );
+        defer _ = mlx.mlx_array_free(y);
+        return self.rig.bytesOf(&.{y});
+    }
+};
+
 pub fn register(set: *kc.Set) !void {
     const a = set.a;
     try set.add(DynConv, .init(a, 16), .{
@@ -478,6 +689,12 @@ pub fn register(set: *kc.Set) !void {
     try set.add(Top32, .init(a, false, .bfloat16), selection("mtp_top32_partial bf16", top32_rule, vocab_row), null);
     try set.add(Top32, .init(a, false, .float32), selection("mtp_top32_partial f32", top32_rule, qwen3_row), null);
     try set.add(Top32, .init(a, true, .bfloat16), selection("mtp_top32_final", top32_rule, vocab_row), null);
+    const rerank_shapes: []const Shape = &.{
+        .{ .rows = 1, .n = 2048, .k = 256 },
+        .{ .rows = 3, .n = 2048, .k = 256 },
+        .{ .rows = 7, .n = 2048, .k = 256 },
+    };
+    try set.add(RerankSelect, .init(a, .bfloat16), selection("dflash_rerank_select bf16 (6-bit, K=16, RK=32)", "exact 6-bit trunk rescore of RK=32 -> top-16 -> codebook edge dot -> greedy argmax", rerank_shapes), null);
 }
 
 // ── tests ──
@@ -550,4 +767,14 @@ test "kernel contract spec: each declared launch is the shipped wrapper's, byte 
     const ids = try mtp.draftTop32(p.rig.stream(), p.args[0], 248320);
     defer _ = mlx.mlx_array_free(ids);
     try std.testing.expectEqualSlices(u8, try f.rig.bytesOf(&.{ids}), ours);
+    {
+        var r = RerankSelect.init(a, .bfloat16);
+        defer r.deinit();
+        try std.testing.expect(try r.prepare(.{ .rows = 7, .n = 2048, .k = 256 }, .random, 9));
+        try r.run();
+        if (try r.check(undefined)) |msg| return std.testing.expectEqualStrings("", msg);
+        const r_ours = try a.dupe(u8, r.rig.outputBytes());
+        defer a.free(r_ours);
+        try std.testing.expectEqualSlices(u8, try r.wrapper(), r_ours);
+    }
 }
