@@ -6,7 +6,7 @@ const round_cost = @import("round_cost.zig");
 const Generator = @import("../generate/generator.zig").Generator;
 const StepTrace = @import("../generate/step.zig").StepTrace;
 const mtpDepthPolicy = @import("mtp/ev_plan.zig").mtpDepthPolicy;
-const mtpDepthPolicyForArch = @import("mtp/ev_plan.zig").mtpDepthPolicyForArch;
+const mtpDepthPolicyFor = @import("mtp/ev_plan.zig").mtpDepthPolicyFor;
 
 
 /// Emit a stable, easy-to-grep one-line summary of spec-decode acceptance
@@ -119,7 +119,7 @@ pub fn logSpecStats(self: *const Generator) void {
                 self.xfm.round_cost.serial_dropped_transition,
                 self.xfm.round_cost.serial_dropped_contended,
                 self.xfm.round_cost.serial_dropped_bad,
-                @tagName(mtpDepthPolicyForArch(mtpDepthPolicy(), self.mtpKvLen(), self.xfm.config.indexer_budget > 0)),
+                @tagName(mtpDepthPolicyFor(mtpDepthPolicy(), self.mtpKvLen(), self.xfm.config.indexer_budget > 0)),
                 self.mtp_lookup_rounds,
                 self.mtp_lookup_drafted,
                 self.mtp_lookup_accepted,
