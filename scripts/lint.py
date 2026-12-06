@@ -15,7 +15,7 @@ import census  # noqa: E402
 # reach only sdk/, mlx/, abi/. Moves to src/abi/media.zig's registry once plugins register (P3).
 MEDIA_PLUGINS = {"flux2", "krea", "mage_flow", "qwen_image", "moss_image", "ltx", "minimax_h3", "hunyuan3d",
                  "trellis2", "pixal3d", "idol", "acestep", "music3", "stable_audio3", "yue2", "heartmula", "qwen3_tts", "kokoro",
-                 "laya", "kev", "d1", "clef", "nemotron_diarization"}
+                 "d1", "clef", "nemotron_diarization"}
 
 SRC = "src"
 SOFT_CAP = census.SOFT_CAP
@@ -27,11 +27,11 @@ ENFORCED = "scripts/lint_enforced.txt"
 
 # Spellings of a plugin's model in code besides its folder name (compared as lowercase word runs).
 PLUGIN_ALIASES = {"qwen4_exp": ["qwen4"], "glm5_next": ["glm5", "glm"], "deepseek_v41": ["dsv41", "deepseek41"],
-                  "deepseek_v4": ["dsv4", "deepseek"], "mimo_v2": ["mimo"], "nemotron_h": ["nemotron"],
+                  "deepseek_v4": ["dsv4", "deepseek"], "nemotron_h": ["nemotron"],
                   "minimax_h3": ["h3"], "prism_hadamard_qwen35": ["prism", "bonsai"], "muse_glimmer": ["muse"],
                   "flux2": ["flux"], "moss_image": ["moss"]}
 # Model names with no plugin folder yet: they still make an `is<Model>()` call a model-identity check.
-EXTRA_MODELS = ["inkling", "embeddinggemma", "embeddinggemma2", "gemma3", "qwen3", "laguna", "kolibri1", "flint",
+EXTRA_MODELS = ["inkling", "embeddinggemma", "embeddinggemma2", "gemma3", "qwen3", "laguna", "kolibri1", "mimo", "flint",
                 "spark25", "k2horizon", "hyv3", "bailing", "minicpm", "gptoss", "mistral"]
 
 RULES = [

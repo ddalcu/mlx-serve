@@ -123,6 +123,10 @@ pub const Trunk = struct {
         /// Filled with each captured layer's rows (new references), `capture_layers.len` of them.
         captured: []Array = &.{},
         mask_add: Array = .{ .ctx = null },
+        /// `mask_add` reaches the full-attention layers only (`Forward.mask_add_global_only`).
+        mask_add_global_only: bool = false,
+        /// Media rows `[1, n, hidden]` spliced at the placeholder ids in token order (`Forward.media`).
+        media: Array = .{ .ctx = null },
         /// `Forward.bidirectional`: a prompt from an empty cache whose full-attention layers read every row.
         bidirectional: bool = false,
     };
@@ -158,6 +162,8 @@ pub const Trunk = struct {
             .cache_ops = &Ops.ops,
             .eval_every = self.evalEvery(rows, base + rows),
             .mask_add = .{ .ctx = step.mask_add.ctx },
+            .mask_add_global_only = step.mask_add_global_only,
+            .media = .{ .ctx = step.media.ctx },
             .bidirectional = step.bidirectional,
         };
         var out: abi.ForwardOut = .{ .captured = &captured };

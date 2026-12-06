@@ -178,14 +178,14 @@ in `csrc/`) serves a source's fetches behind `Moe.Weights.streamed` (a `Routed` 
   `Streamed.forLoad(gpa, ctx, n_experts, s)` at load (null when the setting is off) and `moe.bindStreamed(&w, &x,
   "<prefix>.layers.<i>.mlp")` per trunk layer, and declares `Caps.experts_stream` (without it the setting is refused
   by name). The conformance suite then checks the streamed logits against the in-memory ones. In-tree: qwen3_moe,
-  qwen3_5/qwen3_next, lfm2_moe, laguna, kolibri1, flint, hy_v3, glm5_next, bailing_hybrid, and deepseek_v41 (its own
+  qwen3_5/qwen3_next, lfm2_moe, laguna, flint, glm5_next, bailing_hybrid, and deepseek_v41 (its own
   trunk).
 - `deepseek_v41`: V4.1's EXL3 repack, through the bank its outside quant plugin opens (`QuantTable.open_bank`, an
   `abi.Bank` wrapped as the trunk's `Routed` by `sdk/quant/outside.zig`). `turboexl3_ds41` streams its EXL3 records
   over the kit's stream (`kit.streamed.expert.stream.StreamOf` over its own bank; the kit's `build.zig`
   `streamSources` compiles the read pool into the plugin).
 
-A pack whose config declares `expert_streaming` (MiMo's and GLM-5.3-Flash's `experts.bin` banks) is refused by name:
+A pack whose config declares `expert_streaming` (GLM-5.3-Flash's `experts.bin` bank) is refused by name:
 its bank format streams through a plugin. The stream is macOS only; Linux and iOS refuse a streamed load by name.
 
 ## Rules for plugin code

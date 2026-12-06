@@ -454,7 +454,7 @@ class AppState: ObservableObject {
         pendingChatOpenTick += 1
     }
 
-    /// The checkpoint dir the Laya Decisions window shows.
+    /// The checkpoint dir the Decisions window shows.
     @Published var decisionsModelPath: String?
 
     /// Show a sandbox terminal — the one way in, same shape as `showTasks()`.

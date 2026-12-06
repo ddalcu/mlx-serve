@@ -11,6 +11,7 @@ const DrafterStepResult = @import("drafter.zig").DrafterStepResult;
 const Generator = @import("../generate/generator.zig").Generator;
 const capAcceptedForTokenBudget = @import("verify.zig").capAcceptedForTokenBudget;
 const dflashTraceEnabled = @import("mtp/trace.zig").dflashTraceEnabled;
+const isEosId = @import("../../../sdk/request/stops.zig").isEosId;
 const verifyArgmax = @import("verify.zig").verifyArgmax;
 
 
@@ -164,20 +165,7 @@ pub fn dflashTreeRound(
 
     // Walk the target's tokens down the tree.
     var path_rows: [MAX_W]u32 = undefined;
-    path_rows[0] = 0;
-    var accepted: u32 = 0;
-    walk: while (true) {
-        const cur = path_rows[accepted];
-        const want: i32 = ids[cur];
-        for (1..w) |c| {
-            if (parents[c] == @as(i32, @intCast(cur)) and toks[c] == want) {
-                accepted += 1;
-                path_rows[accepted] = @intCast(c);
-                continue :walk;
-            }
-        }
-        break;
-    }
+    var accepted: u32 = walkTree(parents[0..w], toks[0..w], ids[0..w], self.eos_token_ids, &path_rows);
     accepted = capAcceptedForTokenBudget(accepted, self.completion_tokens, self.max_tokens);
     const next_pending: u32 = @intCast(ids[path_rows[accepted]]);
     if (serial) self.sampling.draw = self.generated_ids.items.len + accepted + 2;
@@ -262,4 +250,56 @@ pub fn dflashTreeRound(
         self.dflash_gap_watch = io_util.Stopwatch.init(self.timer.io);
     }
     return DrafterStepResult{ .tokens = tokens, .accepted_tokens = accepted };
+}
+
+/// Walk the target's predicted tokens down the verified tree from row 0,
+/// stopping before any EOS token so `accepted` never walks past EOS and
+/// `ids[path_rows[accepted]]` becomes `next_pending`.
+pub fn walkTree(
+    parents: []const i32,
+    toks: []const i32,
+    ids: []const i32,
+    eos_token_ids: []const u32,
+    path_rows: *[DFLASH_TREE_W]u32,
+) u32 {
+    path_rows[0] = 0;
+    var accepted: u32 = 0;
+    walk: while (true) {
+        const cur = path_rows[accepted];
+        const want: i32 = ids[cur];
+        if (want >= 0 and isEosId(@intCast(want), eos_token_ids)) break;
+        for (1..parents.len) |c| {
+            if (parents[c] == @as(i32, @intCast(cur)) and toks[c] == want) {
+                accepted += 1;
+                path_rows[accepted] = @intCast(c);
+                continue :walk;
+            }
+        }
+        break;
+    }
+    return accepted;
+}
+
+test "walkTree stops before EOS and leaves next_pending on the EOS token" {
+    const testing = std.testing;
+    // Tree: 0(root=10) -> 1(20) -> 2(EOS=2) -> 3(30); also 1(20) -> 4(40).
+    const parents = [_]i32{ -1, 0, 1, 2, 1 };
+    const toks = [_]i32{ 10, 20, 2, 30, 40 };
+    const ids = [_]i32{ 20, 2, 30, 99, 99 };
+    const eos = [_]u32{2};
+    var path_rows: [DFLASH_TREE_W]u32 = undefined;
+    const accepted = walkTree(&parents, &toks, &ids, &eos, &path_rows);
+    try testing.expectEqual(@as(u32, 1), accepted);
+    try testing.expectEqual(@as(u32, 0), path_rows[0]);
+    try testing.expectEqual(@as(u32, 1), path_rows[1]);
+    try testing.expectEqual(@as(i32, 2), ids[path_rows[accepted]]);
+
+    // Immediate EOS after root: accepted stays 0 and next_pending is EOS.
+    const ids_root_eos = [_]i32{ 2, 30, 30, 99, 99 };
+    const parents_root_eos = [_]i32{ -1, 0, 1, 2, 1 };
+    const toks_root_eos = [_]i32{ 10, 2, 30, 40, 50 };
+    const accepted0 = walkTree(&parents_root_eos, &toks_root_eos, &ids_root_eos, &eos, &path_rows);
+    try testing.expectEqual(@as(u32, 0), accepted0);
+    try testing.expectEqual(@as(u32, 0), path_rows[0]);
+    try testing.expectEqual(@as(i32, 2), ids_root_eos[path_rows[accepted0]]);
 }

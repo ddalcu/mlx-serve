@@ -7,7 +7,7 @@ const abi = @import("../abi/host.zig");
 pub const Published = struct { host: ?*const abi.Host = null };
 
 /// Process-wide under `-Dunits` (`sdk/util/shared.zig`); set once by the host.
-pub const published = @import("../sdk/util/shared.zig").Shared(Published, "plugin_host_published", .{});
+pub const published = @import("../sdk/util/shared.zig").Shared(Published, "plugin_host_published", .{}, @This());
 
 /// The process's table, or null where no server published one (tests, commands that serve no model).
 pub fn get() ?*const abi.Host {

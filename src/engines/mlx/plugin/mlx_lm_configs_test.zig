@@ -47,12 +47,10 @@ const cases = [_]Case{
     case("abenzerps_Spark-X2.5-4B-MLX-4bit"),
     case("poolside_Laguna-XS-2.1-NVFP4-mlx"),
     case("RecursiveSI_flint-int4"),
-    case("here-be-dragons-ai_Kolibri-1-MLX-3bit"),
     case("mlx-community_Laguna-S-2.1-oQ4e-fast"),
     case("ddalcu_Muse-Glimmer-30B-MLX-Serve-4bit"),
     case("ddalcu_Muse-Glimmer-30B-text"),
     case("mlx-community_gpt-oss-20b-MXFP4-Q8"),
-    case("mlx-community_MiMo-V2-Flash-4bit"),
     case("mlx-community_all-MiniLM-L6-v2-4bit"),
     case("mlx-community_LFM2-1.2B-4bit"),
     case("mlx-community_LFM2-8B-A1B-4bit"),
@@ -62,11 +60,9 @@ const cases = [_]Case{
     case("LiquidAI_LFM3-Omni-2B-MLX-8bit"),
     case("mlx-community_LFM2.5-VL-1.6B-4bit"),
     case("mlx-community_LFM2-VL-1.6B-4bit"),
-    case("mlx-community_Hy3-oQ2e"),
     case("mlx-community_DeepSeek-V4.1-Flash-1017-oQ4e-mtp"),
     // DeepSeek-V4-Flash-4bit is the withdrawn preview, refused by both parses (`deepseek_v4/config.zig`).
     deepseek("mlx-community_DeepSeek-V4-Flash-0731-2.4bit-mixed"),
-    case("mlx-community_Inkling-Small-mlx-2bit"),
     case("mlx-community_Inkling-2-Mini-4bit"),
     case("mlx-community_Qwen3.8-Flash-Next-4bit"),
     case("Jundot_Qwen3.8-Flash-Next-oQ4e-mtp"),
@@ -81,8 +77,8 @@ const cases = [_]Case{
 
 /// Served types no released mlx-lm config here reaches yet.
 const uncovered = [_][]const u8{
-    // No mlx-lm pack of these: the original release (refused by name), and the configs the families pin themselves.
-    "mimo_v2",          "nemotron_h_puzzle",
+    // No mlx-lm pack of these: the configs the families pin themselves.
+    "nemotron_h_puzzle",
     "nemotron_h_omni",  "gemma4_text",
     "embedding_gemma2", "gemma4_unified_text",
     "qwen3_moe_text",   "qwen4_exp_text",

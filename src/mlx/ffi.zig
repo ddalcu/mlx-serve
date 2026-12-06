@@ -1052,6 +1052,7 @@ pub const wired_limit_shared = @import("../sdk/util/shared.zig").Shared(
     std.atomic.Value(usize),
     "mlx_wired_limit",
     std.atomic.Value(usize).init(0),
+    @This(),
 );
 
 fn setWiredLimit(limit: usize) usize {
@@ -1084,8 +1085,7 @@ pub fn applyWiredPolicy() WiredPolicyResult {
             return .{ .mode = mode, .target = 0 };
         },
         .max => {
-            var active: usize = 0;
-            _ = mlx_get_active_memory(&active);
+            const active: usize = @intCast(system.memoryNow().active);
             const target = wiredLimitCap(active) orelse return .{ .mode = mode, .target = null };
             _ = setWiredLimit(target);
             return .{ .mode = mode, .target = target };
@@ -1094,8 +1094,7 @@ pub fn applyWiredPolicy() WiredPolicyResult {
             // Drop cached (free) buffers first so the resize walk wires only
             // live weights and the capacity leaves no headroom for scratch.
             _ = mlx_clear_cache();
-            var active: usize = 0;
-            _ = mlx_get_active_memory(&active);
+            const active: usize = @intCast(system.memoryNow().active);
             const cap = wiredLimitCap(active) orelse return .{ .mode = mode, .target = null };
             const target = wiredFitTarget(active, WIRED_SLACK_BYTES, cap) orelse
                 return .{ .mode = mode, .target = null };
@@ -1147,16 +1146,10 @@ test "applyWiredPolicy reads load room, honors os-reserve and gpu-ceiling overri
     const saved_limit = setWiredLimit(0);
     defer _ = setWiredLimit(saved_limit);
 
-    var probe = mlx_array_new();
-    defer _ = mlx_array_free(probe);
-    try check(mlx_arange(&probe, 0, 4 << 20, 1, .float32, gpuStream()));
-    try check(mlx_array_eval(probe));
-    var active: usize = 0;
-    _ = mlx_get_active_memory(&active);
-    try std.testing.expect(active >= (16 << 20));
-    if (max_rec <= @as(usize, @intCast(@min(@as(u64, active) +| 2 * GiB, std.math.maxInt(usize))))) return error.SkipZigTest;
+    if (max_rec <= 3 * GiB) return error.SkipZigTest;
 
     system.memoryOverrides().static_ceiling = null;
+    system.memoryOverrides().mlx = .{ .active = 1 * GiB, .pool = 0 };
     system.osReserveOverride().* = null;
     lag_st.lag = .{};
 
@@ -1166,7 +1159,7 @@ test "applyWiredPolicy reads load room, honors os-reserve and gpu-ceiling overri
     try std.testing.expect(low_file.target.? < max_rec);
 
     const reapplied = applyWiredPolicy();
-    const expected_reapplied: usize = @intCast(@min(@as(u64, low_file.target.?), @as(u64, active)) + 2 * GiB);
+    const expected_reapplied: usize = @intCast(@min(@as(u64, low_file.target.?), 1 * GiB) + 2 * GiB);
     try std.testing.expectEqual(@as(?usize, expected_reapplied), reapplied.target);
     try std.testing.expect(reapplied.target.? > low_file.target.?);
 
@@ -1481,7 +1474,7 @@ const LatchState = struct {
     mlx_error_mtx: os_mutex.Mutex = .{},
     gpu_context_lost: std.atomic.Value(bool) = .init(false),
 };
-pub const latch_shared = @import("../sdk/util/shared.zig").Shared(LatchState, "mlx_error_latch", .{});
+pub const latch_shared = @import("../sdk/util/shared.zig").Shared(LatchState, "mlx_error_latch", .{}, @This());
 inline fn latch() *LatchState {
     return latch_shared.get();
 }
@@ -1677,8 +1670,8 @@ fn FaultSite(comptime name: @EnumLiteral()) type {
 
 /// Process-wide under `-Dunits` (sdk/util/shared.zig): the host's plugin table and the engine count one checkpoint
 /// sequence.
-pub const fault_chunk = @import("../sdk/util/shared.zig").Shared(FaultSite(.MLX_FAULT_CHUNK), "mlx_fault_chunk", .{ .msg = FAULT_CHUNK_MSG });
-pub const fault_step = @import("../sdk/util/shared.zig").Shared(FaultSite(.MLX_FAULT_STEP), "mlx_fault_step", .{ .msg = FAULT_STEP_MSG });
+pub const fault_chunk = @import("../sdk/util/shared.zig").Shared(FaultSite(.MLX_FAULT_CHUNK), "mlx_fault_chunk", .{ .msg = FAULT_CHUNK_MSG }, @This());
+pub const fault_step = @import("../sdk/util/shared.zig").Shared(FaultSite(.MLX_FAULT_STEP), "mlx_fault_step", .{ .msg = FAULT_STEP_MSG }, @This());
 
 /// Consume a latched failure: `error.OutOfMemory` for the memory class, else `error.MlxFailure`.
 fn consumeLatch() !void {

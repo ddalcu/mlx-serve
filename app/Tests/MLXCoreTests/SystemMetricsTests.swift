@@ -6,9 +6,9 @@ import XCTest
 /// none of which is reachable inside the App Sandbox container, and each of
 /// which is a host escape from the Agent Sandbox.
 ///
-/// The tests are differential: they run the tool being removed and require the
-/// in-process implementation to agree. If they ever disagree, the replacement
-/// is wrong, not the tool.
+/// The ps and lsof tests are differential: they run the tool being removed and
+/// require the in-process implementation to agree. If they ever disagree, the
+/// replacement is wrong, not the tool.
 final class SystemMetricsTests: XCTestCase {
 
     private func shell(_ path: String, _ args: [String]) throws -> String {
@@ -26,48 +26,19 @@ final class SystemMetricsTests: XCTestCase {
 
     // MARK: - vm_stat
 
-    func testAvailableBytesMatchesVmStat() throws {
-        let text = try shell("/usr/bin/vm_stat", [])
-
-        var pageSize = 4096
-        if let m = text.range(of: #"page size of (\d+)"#, options: .regularExpression) {
-            pageSize = Int(String(text[m]).filter(\.isNumber)) ?? 4096
-        }
-        func pages(_ key: String) -> Int {
-            guard let line = text.split(separator: "\n").first(where: { $0.contains(key) }) else { return 0 }
-            return Int(line.filter(\.isNumber)) ?? 0
-        }
-        let expected = UInt64((pages("Pages free") + pages("Pages inactive")) * pageSize)
-        let actual = SystemMetrics.availableBytes()
-
-        XCTAssertGreaterThan(actual, 0, "availableBytes returned 0")
-        // Memory moves between the two samples; allow 5% or 256 MB, whichever is larger.
-        let tolerance = max(UInt64(Double(expected) * 0.05), 256 * 1024 * 1024)
-        let delta = actual > expected ? actual - expected : expected - actual
-        XCTAssertLessThan(delta, tolerance,
-                          "vm_stat says \(expected / (1 << 20)) MB, host_statistics64 says \(actual / (1 << 20)) MB")
+    /// Planted counts, not a second sample of a box whose memory moves between the two.
+    func testAvailableBytesIsFreePlusInactivePages() {
+        XCTAssertEqual(SystemMetrics.availableBytes(free: 1_000, speculative: 0, inactive: 500, pageSize: 16_384),
+                       1_500 * 16_384)
     }
 
-    /// `vm_stat`'s `Pages free` is `free_count - speculative_count`. Forgetting
-    /// the subtraction over-reports free memory by however many pages the
-    /// kernel is speculatively holding — often gigabytes.
-    func testAvailableBytesSubtractsSpeculativePages() throws {
-        let text = try shell("/usr/bin/vm_stat", [])
-        func pages(_ key: String) -> Int {
-            guard let line = text.split(separator: "\n").first(where: { $0.contains(key) }) else { return 0 }
-            return Int(line.filter(\.isNumber)) ?? 0
-        }
-        let pageSize = Int(vm_kernel_page_size)
-        // Half the speculative bytes must clear the drift between the two samples
-        // (the 256 MB floor above), else the assertion below measures the drift.
-        try XCTSkipIf(pages("Pages speculative") * pageSize < 512 * 1024 * 1024,
-                      "too few speculative pages to distinguish the two formulas")
+    func testAvailableBytesSubtractsSpeculativePages() {
+        XCTAssertEqual(SystemMetrics.availableBytes(free: 1_000, speculative: 300, inactive: 500, pageSize: 16_384),
+                       1_200 * 16_384)
+    }
 
-        let naive = UInt64((pages("Pages free") + pages("Pages speculative") + pages("Pages inactive")) * pageSize)
-        let actual = SystemMetrics.availableBytes()
-        let delta = actual > naive ? actual - naive : naive - actual
-        XCTAssertGreaterThan(delta, UInt64(500 * pages("Pages speculative") * pageSize) / 1000,
-                             "availableBytes looks like it included speculative pages")
+    func testAvailableBytesReadsTheMachine() {
+        XCTAssertGreaterThan(SystemMetrics.availableBytes(), 0, "availableBytes returned 0")
     }
 
     // MARK: - ps

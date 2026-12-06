@@ -633,28 +633,10 @@ final class HFModelQuantGateTests: XCTestCase {
         XCTAssertEqual(m.incompatibleReason, "Unsupported architecture")
     }
 
-    func testHunyuan3IsSupportedArchitecture() {
-        // Tencent Hunyuan 3 (config.json model_type=hy_v3) is served by the MLX
-        // engine since the HY3 release — the search/recommended rows must not
-        // flag the real repo "Unsupported architecture". Its HF tags carry no
-        // gemma/qwen/llama family prefix, only hunyuan/hy_v3/hy3 (verified live
-        // against the shipped default mlx-community/Hy3-oQ2e), so the tag gate
-        // has to know them.
-        let m = mlx(id: "mlx-community/Hy3-oQ2e",
-                    tags: ["mlx", "safetensors", "hy_v3", "oq", "oqe", "imatrix",
-                           "quantized", "moe", "hunyuan", "text-generation", "conversational"])
-        XCTAssertTrue(m.isSupportedArchitecture,
-                      "hy_v3 is served (supportedModelTypes + Zig supported_model_types) — the HF tag gate must accept it")
-        XCTAssertNil(m.incompatibleReason)
-        // Keep the tag gate in lockstep with the model_type gate the local
-        // (downloaded) rows use — both must agree hy_v3 is supported.
-        XCTAssertTrue(supportedModelTypes.contains("hy_v3"))
-    }
-
     func testLagunaIsSupportedArchitecture() {
         // poolside Laguna S 2.1 (config.json model_type=laguna) is served by the
         // MLX engine — Discover rows must not flag it "Unsupported architecture".
-        // Same class as hy_v3: the HF tag gate never learned the family. Tags
+        // The HF tag gate has to know the family. Tags
         // verified live 2026-07-29: poolside/Laguna-S-2.1 carries
         // ["laguna", "laguna-s-2.1", ...], the mlx-community oQ quants carry
         // ["laguna", ...] — no gemma/qwen/llama prefix anywhere.
@@ -684,7 +666,7 @@ final class HFModelQuantGateTests: XCTestCase {
 
     func testMuseGlimmerIsSupportedArchitecture() {
         // meta-models Muse-Glimmer-30B (config.json model_type=muse_glimmer) is
-        // served by the MLX engine — same class as hy_v3/laguna: the model_type
+        // served by the MLX engine — same class as laguna: the model_type
         // gate learned it, the HF tag gate never did. Tags verified live
         // 2026-08-11: our 8-bit mirror carries ["mlx", "muse_glimmer", ...] and
         // upstream carries ["transformers", "muse_glimmer", ...] — no
@@ -759,17 +741,6 @@ final class HFModelQuantGateTests: XCTestCase {
         // GLM-5 (glm_moe_dsa) and GLM-4 MoE are not served.
         XCTAssertFalse(mlx(id: "mlx-community/GLM-5-4bit", tags: ["mlx", "safetensors", "glm_moe_dsa", "glm"]).isSupportedArchitecture)
         XCTAssertFalse(mlx(id: "mlx-community/GLM-4.6-4bit", tags: ["mlx", "safetensors", "glm4_moe", "glm"]).isSupportedArchitecture)
-    }
-
-    func testMimoV2IsSupportedButMimoV1IsNot() {
-        // MiMo-V2.6-Flash packs carry model_type mimo_v2 (TensorFold/Vontra: mimo_v2_flash).
-        for type in ["mimo_v2", "mimo_v2_flash"] {
-            XCTAssertTrue(supportedModelTypes.contains(type))
-            XCTAssertTrue(mlx(id: "mlx-community/MiMo-V2.6-Flash-mxfp4-q8",
-                              tags: ["mlx", "safetensors", type, "text-generation"]).isSupportedArchitecture)
-        }
-        // The MiMo-7B family (model_type mimo) is a different architecture we do not serve.
-        XCTAssertFalse(mlx(id: "XiaomiMiMo/MiMo-7B-RL", tags: ["safetensors", "mimo", "text-generation"]).isSupportedArchitecture)
     }
 
     /// HF tags a repo with its config.json model_type, so a served model_type

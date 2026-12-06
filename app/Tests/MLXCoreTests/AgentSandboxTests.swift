@@ -240,7 +240,7 @@ final class AgentSandboxTests: XCTestCase {
                     lock.lock(); events.append("stopped"); lock.unlock()
                     stopped.fulfill()
                 },
-                deleteImageDir: { _ in
+                deleteImage: { _ in
                     lock.lock(); events.append("deleted"); lock.unlock()
                 })
             returned.fulfill()

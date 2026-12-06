@@ -16,7 +16,7 @@ const A = mlx.mlx_array;
 const State = struct {
     x1: scratch.Region = .{},
 };
-pub const shared_state = @import("../../../sdk/util/shared.zig").Shared(State, "dsv41_scratch_x1", .{});
+pub const shared_state = @import("../../../sdk/util/shared.zig").Shared(State, "dsv41_scratch_x1", .{}, @This());
 pub inline fn ps() *State {
     return shared_state.get();
 }

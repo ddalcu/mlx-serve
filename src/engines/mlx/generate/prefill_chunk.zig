@@ -967,13 +967,6 @@ test "boundedPrefillChunk: fused-causal (default) non-sliding hd-256 — MoE cap
     try testing.expectEqual(@as(usize, 8192), boundedPrefillChunk(8192, 128, 24, 1_000_000, false, false, false));
 }
 
-test "boundedPrefillChunk: MiMo builds no prefill score tensor, so its chunk never shrinks with the prompt" {
-    const cfg: model_mod.ModelConfig = .{ .model_type = "mimo_v2", .head_dim = 192, .num_attention_heads = 64, .has_sliding_window = true };
-    try testing.expectEqual(@as(u32, 0), cfg.prefillScoreHeadDim());
-    for ([_]usize{ 8192, 32768, 262_144 }) |ctx| try testing.expectEqual(@as(usize, 8192), boundedPrefillChunk(8192, cfg.prefillScoreHeadDim(), 64, ctx, true, true, false));
-    try testing.expect(transformer_mod.prefillHeadDimFused(cfg.prefillScoreHeadDim()));
-}
-
 test "boundedPrefillChunk: DeepSeek-V4.1 attends a window plus its index picks, so its chunk never shrinks with the prompt" {
     const cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .head_dim = 512, .num_attention_heads = 64 };
     try testing.expectEqual(@as(u32, 0), cfg.prefillScoreHeadDim());
@@ -1156,7 +1149,7 @@ test "reservedPrefillTokens: every arch reserves its prompt; only qwen4_exp pre-
     );
     try t.expect(reservedPrefillTokens(&qwen4, seq, max_tokens, chunk) > seq);
 
-    for ([_][]const u8{ "qwen3_5", "qwen3_5_moe", "lfm2", "nemotron_h", "bailing_hybrid", "llama", "mimo_v2" }) |mt| {
+    for ([_][]const u8{ "qwen3_5", "qwen3_5_moe", "lfm2", "nemotron_h", "bailing_hybrid", "llama" }) |mt| {
         var cfg = model_mod.ModelConfig{ .model_type = mt, .max_position_embeddings = 262_144 };
         try t.expectEqual(seq + chunk, reservedPrefillTokens(&cfg, seq, max_tokens, chunk));
         // One chunk never grows mid-prefill: nothing to reserve.

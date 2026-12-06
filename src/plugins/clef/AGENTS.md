@@ -5,13 +5,13 @@ trunk (+ its Qwen3-VL tower when the pack ships one) and the joint head (`joint_
 schema decided jointly.
 
 ## Files
-- `plugin.zig`: the media table (through `laya/decision_job.Single`, one request at a time) and the tiny pack.
+- `plugin.zig`: the media table (through `sdk/decision/job.Single`, one request at a time) and the tiny pack.
 - `config.zig`: claims by marker (`joint_head_config.json`), bills.
 - `clef.zig`: the rendering (sorted-key JSON, the system/suffix prompt), images, the trunk readout, the joint head.
 - `http_test.zig`: the live HTTP suite (`CLEF_HTTP_URL`).
 
 ## Request contract
-Laya's shape (`laya/AGENTS.md`) plus `truncate` (bool, default true; checked before the rest) and `images` (up to 16
+`{"state", "questions": {id: {"type": choice|score|noul, "instructions", "criteria"}}}` (`sdk/decision/job.zig`) plus `truncate` (bool, default true; checked before the rest) and `images` (up to 16
 base64 images or data URLs; remote URLs, `videos` and `media_kwargs` are refused by name). The context is
 `min(16384, max_input_tokens)`; past it the refusal names the limit.
 

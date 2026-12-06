@@ -170,6 +170,62 @@ pub fn sliceLastDim(arr: mlx.mlx_array, start: c_int, stop: c_int, s: mlx.mlx_st
     return out;
 }
 
+test "a CPU f16 addmm reads nothing past its output: C ends flush against a PROT_NONE page" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const page = std.heap.pageSize();
+    // y = C + x @ w^T, C the last 33 rows of a one-page [4096, 2] f16 buffer, donated to y.
+    const rows = 4096;
+    const m = 33;
+    const n = 2;
+    const k = 64;
+    var ones: [m * k]f16 = undefined;
+    @memset(&ones, 1);
+    var zeros: [rows * n]f16 = undefined;
+    @memset(&zeros, 0);
+    const x = mlx.mlx_array_new_data(&ones, &[_]c_int{ m, k }, 2, .float16);
+    defer _ = mlx.mlx_array_free(x);
+    const w = mlx.mlx_array_new_data(&ones, &[_]c_int{ n, k }, 2, .float16);
+    defer _ = mlx.mlx_array_free(w);
+    var wt = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wt);
+    try mlx.check(mlx.mlx_transpose(&wt, w, s));
+    // A buffer whose next page is taken stays alive, so the next try gets another address.
+    var taken: [64]mlx.mlx_array = undefined;
+    var n_taken: usize = 0;
+    defer for (taken[0..n_taken]) |t| {
+        _ = mlx.mlx_array_free(t);
+    };
+    while (n_taken < taken.len) {
+        const whole = mlx.mlx_array_new_data(&zeros, &[_]c_int{ rows, n }, 2, .float16);
+        const end = @intFromPtr(mlx.mlx_array_data_float16(whole).?) + rows * n * 2;
+        const hint: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(end);
+        const guard = try std.posix.mmap(hint, page, .{}, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        defer std.posix.munmap(guard);
+        if (guard.ptr != hint) {
+            taken[n_taken] = whole;
+            n_taken += 1;
+            continue;
+        }
+        var c = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_slice(&c, whole, &[_]c_int{ rows - m, 0 }, 2, &[_]c_int{ rows, n }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        try mlx.check(mlx.mlx_array_eval(c));
+        _ = mlx.mlx_array_free(whole);
+        const c_data = @intFromPtr(mlx.mlx_array_data_float16(c).?);
+        var y = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(y);
+        try mlx.check(mlx.mlx_addmm(&y, c, x, wt, 1, 1, s));
+        _ = mlx.mlx_array_free(c);
+        try mlx.check(mlx.mlx_array_eval(y));
+        // y took C's buffer, so the GEMM accumulated in the rows that end at the guard.
+        try testing.expectEqual(c_data, @intFromPtr(mlx.mlx_array_data_float16(y).?));
+        try testing.expectEqual(@as(f16, k), mlx.mlx_array_data_float16(y).?[m * n - 1]);
+        return;
+    }
+    return error.NoFreePageAfterC;
+}
+
 test "takeContig releases `view` exactly once on every faulted op (CPU stream, no GPU)" {
     // Driven with the fault injector at `mlx.check`: `arm(k)` fails the k-th checked call, so
     // the sweep walks every error path. On the pre-fix shape k = 2 double-frees and aborts.
@@ -331,4 +387,104 @@ test "mlx check fault injection: the ownership shape releases its array on every
     }
     std.debug.print("[fault] ownership shape: {d} checked ops, {d} faulted cleanly, leak oracle caught {d}\n", .{ n_ops, fired, caught });
     try testing.expect(caught >= 1);
+}
+
+/// An in-memory file whose tensor reads (`read_at_offset`, what a lazy `Load` calls) take `delay_s`.
+const SlowReader = struct {
+    bytes: []const u8,
+    pos: usize = 0,
+    delay_s: isize,
+
+    fn of(ctx: ?*anyopaque) *SlowReader {
+        return @ptrCast(@alignCast(ctx.?));
+    }
+    fn yes(_: ?*anyopaque) callconv(.c) bool {
+        return true;
+    }
+    fn tell(ctx: ?*anyopaque) callconv(.c) usize {
+        return of(ctx).pos;
+    }
+    fn seek(ctx: ?*anyopaque, off: i64, whence: c_int) callconv(.c) c_int {
+        const r = of(ctx);
+        const base: i64 = switch (whence) {
+            0 => 0,
+            1 => @intCast(r.pos),
+            else => @intCast(r.bytes.len),
+        };
+        r.pos = @intCast(base + off);
+        return 0;
+    }
+    fn read(ctx: ?*anyopaque, data: [*]u8, n: usize) callconv(.c) usize {
+        const r = of(ctx);
+        @memcpy(data[0..n], r.bytes[r.pos..][0..n]);
+        r.pos += n;
+        return n;
+    }
+    fn readAt(ctx: ?*anyopaque, data: [*]u8, n: usize, off: usize) callconv(.c) usize {
+        const r = of(ctx);
+        const ts: std.c.timespec = .{ .sec = r.delay_s, .nsec = 0 };
+        _ = std.c.nanosleep(&ts, null);
+        @memcpy(data[0..n], r.bytes[off..][0..n]);
+        return n;
+    }
+    fn write(_: ?*anyopaque, _: [*]const u8, _: usize) callconv(.c) usize {
+        return 0;
+    }
+    fn label(_: ?*anyopaque) callconv(.c) [*:0]const u8 {
+        return "slow";
+    }
+    fn free(_: ?*anyopaque) callconv(.c) void {}
+
+    const vtable: mlx.mlx_io_vtable = .{ .is_open = yes, .good = yes, .tell = tell, .seek = seek, .read = read, .read_at_offset = readAt, .write = write, .label = label, .free = free };
+};
+
+test "a GPU op on a tensor read slower than Metal's ~5 s watchdog waits for the read on the host" {
+    if (!@import("build_options").slow_tests) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/w.safetensors", .{dir}, 0);
+    defer testing.allocator.free(path);
+    const n = 1 << 20;
+    {
+        const ones = try testing.allocator.alloc(f32, n);
+        defer testing.allocator.free(ones);
+        @memset(ones, 1);
+        const arr = mlx.mlx_array_new_data(ones.ptr, &[_]c_int{n}, 1, .float32);
+        defer _ = mlx.mlx_array_free(arr);
+        const map = mlx.mlx_map_string_to_array_new();
+        defer _ = mlx.mlx_map_string_to_array_free(map);
+        const meta = mlx.mlx_map_string_to_string_new();
+        defer _ = mlx.mlx_map_string_to_string_free(meta);
+        _ = mlx.mlx_map_string_to_array_insert(map, "w", arr);
+        try mlx.check(mlx.mlx_save_safetensors(path.ptr, map, meta));
+    }
+    const bytes = try tmp.dir.readFileAlloc(io, "w.safetensors", testing.allocator, .unlimited);
+    defer testing.allocator.free(bytes);
+    var slow: SlowReader = .{ .bytes = bytes, .delay_s = 6 };
+    const reader = mlx.mlx_io_reader_new(&slow, SlowReader.vtable);
+    defer _ = mlx.mlx_io_reader_free(reader);
+
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    const gpu = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(gpu);
+    var tensors = mlx.mlx_map_string_to_array_new();
+    defer _ = mlx.mlx_map_string_to_array_free(tensors);
+    var meta = mlx.mlx_map_string_to_string_new();
+    defer _ = mlx.mlx_map_string_to_string_free(meta);
+    try mlx.check(mlx.mlx_load_safetensors_reader(&tensors, &meta, reader, cpu));
+    var w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w);
+    try mlx.check(mlx.mlx_map_string_to_array_get(&w, tensors, "w"));
+    var sum = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sum);
+    try mlx.check(mlx.mlx_sum(&sum, w, false, gpu));
+    try mlx.check(mlx.mlx_array_eval(sum));
+    var got: f32 = 0;
+    try mlx.check(mlx.mlx_array_item_float32(&got, sum));
+    try testing.expectEqual(@as(f32, n), got);
 }

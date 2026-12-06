@@ -14,9 +14,9 @@ struct DecisionsWindow: View {
     }
 }
 
-/// Demo page for a typed-decision model (Laya, Kev, D1 or Clef): a state, a few questions, one
+/// Demo page for a typed-decision model (d1 or Clef): a state, a few questions, one
 /// `POST /v1/decisions`, the answers as probability bars. Opened by the Use button on a decision row;
-/// loads the model the way the gen panes do. All four take the same request; only the docs differ,
+/// loads the model the way the gen panes do. Both take the same request; only the docs differ,
 /// and Clef alone wants the object form of `choice` criteria.
 struct DecisionsPane: View {
     let modelPath: String
@@ -26,12 +26,10 @@ struct DecisionsPane: View {
 
     enum Family: String {
         /// `other`: a decision pack an outside plugin serves.
-        case laya, kev, d1, clef, other
+        case d1, clef, other
 
         var title: String {
             switch self {
-            case .laya: return "Laya Decisions"
-            case .kev: return "Kev Decisions"
             case .d1: return "D1 Decisions"
             case .clef: return "Clef Decisions"
             case .other: return "Decisions"
@@ -217,14 +215,10 @@ struct DecisionsPane: View {
             switch family {
             case .clef:
                 Text("Clef reads the state and all questions together, then scores their allowed options jointly. It returns probabilities for routing, triage, labeling and scoring.")
-            case .kev:
-                Text("Kev is not a chat model. It reads the state once, then scores every option of each question with a small head on a Qwen3.5 model. About 60 ms per question on an M4 Max: slower than Laya, and often more accurate on nuanced text. Suits triage, routing and labeling where getting it right matters more than speed.")
             case .d1:
-                Text("D1 is not a chat model. It is LiquidAI's decision model on LFM2.5-VL-3B: it reads the state once and scores each question's options from the next-token distribution at the answer, writing no output tokens. This build takes text only; pictures are refused.")
+                Text("d1 is not a chat model. It is LiquidAI's decision model: it scores each question's options from the next-token distribution at the answer, writing no output tokens. d1-2B reads up to 16 questions in one pass and also answers multiple choice and number estimates; D1-3B reads one question at a time. d1-2B also reads pictures; audio is refused.")
             case .other:
                 Text("A decision model an outside plugin serves. It is not a chat model: it answers typed questions about the state with calibrated probabilities.")
-            case .laya:
-                Text("Laya is not a chat model. It reads a piece of text (the state) and answers typed questions about it in one forward pass, with calibrated probabilities. A few milliseconds per request, so it suits routing, triage, moderation and scoring.")
             }
             Text("Question types").font(.app(.headline))
             Text("**choice** picks one of your options.\n`\(Question.choiceCriteriaExample(forClef: family == .clef))`")
@@ -234,11 +228,7 @@ struct DecisionsPane: View {
             Text("API").font(.app(.headline))
             Text("`POST /v1/decisions` with `model`, `state` and `questions`. Chat endpoints refuse this model and point here.")
             codeBlock("curl -X POST http://localhost:\(server.port)/v1/decisions \\\n  -H 'content-type: application/json' \\\n  -d '\(requestJSON.replacingOccurrences(of: "\n", with: "").replacingOccurrences(of: "  ", with: ""))'")
-            if family == .laya {
-                Text("Answers carry the chosen value, per-option `probabilities`, a `confidence` and an `action.act_probability` (how sure the model is that acting on the answer is right).")
-            } else {
-                Text("Answers carry the chosen value and per-option `probabilities`; choice and score add a `confidence`.")
-            }
+            Text("Answers carry the chosen value and per-option `probabilities`; choice and score add a `confidence`.")
         }
         .font(.app(.callout))
         .frame(maxWidth: .infinity, alignment: .leading)

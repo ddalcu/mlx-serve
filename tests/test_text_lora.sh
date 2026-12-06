@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# test_text_lora.sh — LoRA adapters on a TEXT model over the API: Inkling 2 (PEFT, folded or per-alias) and
-# qwen3_5 (an mlx-lm adapter served unfused, arms [Q]).
+# test_text_lora.sh — LoRA adapters on a TEXT model over the API: Inkling 2 (PEFT, folded or per-alias),
+# qwen3_5 (an mlx-lm adapter served unfused, arms [Q]) and bailing_hybrid (Ling 3.0, the same, arms [L]).
 # Proven exactly: a synthetic rank-4 PEFT adapter (release key spelling, read off the checkpoint's own
 # safetensors header) (a) serves through `--lora-module <alias>=…` as its own /v1/models row whose
 # /props fragment names identity and never a path, (b) moves the base model's greedy answer and repeats
@@ -48,20 +48,30 @@ if [ $? -eq 1 ] && grep -q "adapter not found" "$LOG"; then ok "[0b] a relative 
 # each pack's safetensors header; greedy parity against mlx-lm itself needs mlx-lm and is not this script's.
 MODELS="${MLX_SERVE_MODELS:-$HOME/.mlx-serve/models}"
 q_stop() { [ -n "$SRV" ] && srv_stop "$SRV"; SRV=""; }
-q_emit() { # q_emit <pack dir> <out dir> <zero|random|stray>
-  python3 - "$1" "$2" "$3" <<'PY'
+q_emit() { # q_emit <pack dir> <out dir> <zero|random|stray|expert|zero-noshared> [qwen|ling]
+  python3 - "$1" "$2" "$3" "${4:-qwen}" <<'PY'
 import glob, json, os, random, struct, sys
-pack, out, mode = sys.argv[1:]
+pack, out, mode, arch = sys.argv[1:]
 os.makedirs(out, exist_ok=True)
 cfg = json.load(open(os.path.join(pack, "config.json")))
 quant = cfg.get("quantization") or cfg.get("quantization_config") or {}
-targets = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
-           "linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.out_proj")
-shapes = {}
+if arch == "ling":
+    # Every projection mlx-lm's LoRA wraps on Ling 3.0: KDA, MLA, the dense first layer's MLP, the shared experts.
+    targets = tuple("attention." + t for t in ("q_proj", "k_proj", "v_proj", "g_proj", "f_proj", "b_proj", "o_proj",
+                    "q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "kv_b_proj", "dense")) + \
+              ("mlp.gate_proj", "mlp.up_proj", "mlp.down_proj", "mlp.shared_experts.gate_proj",
+               "mlp.shared_experts.up_proj", "mlp.shared_experts.down_proj")
+    if mode == "zero-noshared":
+        targets = tuple(t for t in targets if "shared_experts" not in t)
+else:
+    targets = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+               "linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.out_proj")
+shapes, keys = {}, set()
 for f in sorted(glob.glob(os.path.join(pack, "*.safetensors"))):
     with open(f, "rb") as h:
         n = struct.unpack("<Q", h.read(8))[0]
         for k, v in json.loads(h.read(n)).items():
+            keys.add(k)
             # The trunk only: an MTP head's layers (`*.mtp.layers.*`) take no adapter.
             trunk = k.startswith(("language_model.model.layers.", "model.layers.", "model.language_model.layers."))
             if trunk and k.endswith(".weight") and k[:-7].split(".layers.", 1)[1].split(".", 1)[1] in targets:
@@ -73,11 +83,18 @@ def put(name, shape, vals):
     header[name] = {"dtype": "F32", "shape": shape, "data_offsets": [len(blob), len(blob) + len(data)]}
     blob += data
 for m, (rows, cols) in sorted(shapes.items()):
-    bits = (quant.get(m) or {}).get("bits", quant.get("bits"))
+    # Quantized only where the pack stores scales: a dense projection's columns are its input width.
+    bits = (quant.get(m) or {}).get("bits", quant.get("bits")) if m + ".scales" in keys else None
     d_in = cols * 32 // bits if bits else cols
     put(m + ".lora_a", [d_in, r], [rng.gauss(0, 0.02) for _ in range(d_in * r)])
-    put(m + ".lora_b", [r, rows], [0.0] * (r * rows) if mode == "zero" else [rng.gauss(0, 0.02) for _ in range(r * rows)])
-if mode == "stray":
+    put(m + ".lora_b", [r, rows], [0.0] * (r * rows) if mode.startswith("zero") else [rng.gauss(0, 0.02) for _ in range(r * rows)])
+if mode == "expert":   # a routed expert: never a target (lora.zig's bailing_hybrid table)
+    put("model.layers.1.mlp.switch_mlp.gate_proj.lora_a", [8, r], [0.0] * (8 * r))
+    put("model.layers.1.mlp.switch_mlp.gate_proj.lora_b", [r, 8], [0.0] * (8 * r))
+if mode == "stray" and arch == "ling":
+    put("model.layers.0.mlp.not_a_projection.lora_a", [8, r], [0.0] * (8 * r))
+    put("model.layers.0.mlp.not_a_projection.lora_b", [r, 8], [0.0] * (8 * r))
+elif mode == "stray":
     put("language_model.model.layers.0.mlp.not_a_projection.lora_a", [8, r], [0.0] * (8 * r))
     put("language_model.model.layers.0.mlp.not_a_projection.lora_b", [r, 8], [0.0] * (8 * r))
 hj = json.dumps(header).encode()
@@ -147,6 +164,44 @@ if [ -n "${TEXT_LORA_MOE:-}" ] && [ -f "$Q_PLAIN/config.json" ]; then
     && ok "[Q] a routed-expert pack is refused by name before its weights load" || bad "[Q] MoE refusal" "$(tail -3 "$LOG")"
   q_stop
 else skip "[Q] MoE (set TEXT_LORA_MOE to a qwen3_5_moe pack)"; fi
+
+# ── [L] bailing_hybrid (Ling 3.0): an mlx-lm adapter through `--lora`, served unfused ──
+# [Q]'s bars on a Ling pack. Zero-B is byte-identical only without the shared experts: adapted, they leave the fused
+# affine-4 MoE kernel (moe.zig `ungatedA4`), so that arm checks only that it attaches and answers.
+l_pack() {
+  local dir="$1" name; name="$(basename "$1")"
+  echo "== [L] $name"
+  [ -f "$dir/config.json" ] || { skip "[L] $name (not at $dir; set TEXT_LORA_LING)"; return; }
+  Q_ID="$name"
+  local n; n="$(q_emit "$dir" "$TMP/lzero" zero-noshared ling)" && q_emit "$dir" "$TMP/lzall" zero ling >/dev/null &&
+    q_emit "$dir" "$TMP/lrand" random ling >/dev/null && q_emit "$dir" "$TMP/lstray" stray ling >/dev/null &&
+    q_emit "$dir" "$TMP/lexpert" expert ling >/dev/null || { bad "[L] $name: could not write the adapters"; return; }
+  q_boot "$dir" || { bad "[L] $name: bare server did not start" "$(tail -3 "$LOG")"; return; }
+  local bare; bare="$(q_greedy "$Q_ID")"; q_stop
+  q_boot "$dir" --lora "$TMP/lzero" || { bad "[L] $name: zero-B adapter did not load" "$(tail -3 "$LOG")"; return; }
+  grep -q '\[lora\] attached' "$LOG" && ok "[L] $name: zero-B adapter attaches ($n projections in the file, shared experts out)" || bad "[L] $name: no attach line"
+  [ "$(q_greedy "$Q_ID")" = "$bare" ] && ok "[L] $name: zero-B output is byte-identical to bare" || bad "[L] $name: zero-B output differs from bare"
+  q_stop
+  q_boot "$dir" --lora "$TMP/lzall" || { bad "[L] $name: zero-B adapter with the shared experts did not load" "$(tail -3 "$LOG")"; return; }
+  [ -n "$(q_greedy "$Q_ID")" ] && ok "[L] $name: zero-B on the shared experts too attaches and answers" || bad "[L] $name: zero-B with shared experts gave no answer"
+  q_stop
+  q_boot "$dir" --lora "$TMP/lrand" || { bad "[L] $name: random adapter did not load" "$(tail -3 "$LOG")"; return; }
+  local r1; r1="$(q_greedy "$Q_ID")"; q_stop
+  [ "$r1" != "$bare" ] && ok "[L] $name: a random adapter changes the output" || bad "[L] $name: a random adapter left the output unchanged"
+  q_boot "$dir" --lora "$TMP/lrand" || { bad "[L] $name: random adapter did not reload"; return; }
+  [ "$(q_greedy "$Q_ID")" = "$r1" ] && ok "[L] $name: a second server over it gives the same bytes" || bad "[L] $name: adapted output not repeatable"
+  q_stop
+  q_boot "$dir" --lora "$TMP/lstray"
+  q_refused 'UnknownAdapterModule' && ok "[L] $name: a tensor naming no projection fails the load by name" || bad "[L] $name: stray tensor" "$(grep -i lora "$LOG" | tail -2)"
+  q_stop
+  q_boot "$dir" --lora "$TMP/lexpert"
+  q_refused 'UnknownAdapterModule' && ok "[L] $name: a routed expert's tensor fails the load by name" || bad "[L] $name: routed expert" "$(grep -i lora "$LOG" | tail -2)"
+  q_stop
+  q_boot "$dir" --lora-module "la=$TMP/lrand"
+  q_refused 'not served on bailing_hybrid' && ok "[L] $name: --lora-module is refused by name" || bad "[L] $name: --lora-module" "$(grep -i lora "$LOG" | tail -2)"
+  q_stop
+}
+l_pack "${TEXT_LORA_LING:-$MODELS/rapid-mlx/Ling-3.0-tiny-MLX-4bit}"
 
 if [ ! -d "$MODEL" ]; then skip "arms [1]-[5] (no model at $MODEL)"; exit $rc; fi
 

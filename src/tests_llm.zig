@@ -23,13 +23,9 @@ test {
     _ = @import("plugins/spark2_5/bases_test.zig");
     _ = @import("plugins/laguna/proof_test.zig");
     _ = @import("plugins/embedding_gemma/proof_test.zig");
-    _ = @import("plugins/kolibri1/proof_test.zig");
     _ = @import("plugins/gpt_oss/proof_test.zig");
     _ = @import("plugins/qwen3_next/proof_test.zig");
-    _ = @import("plugins/hy_v3/proof_test.zig");
-    _ = @import("plugins/hy_v3/mtp_head_test.zig");
     _ = @import("plugins/gemma3/proof_test.zig");
-    _ = @import("plugins/inkling/proof_test.zig");
     _ = @import("plugins/inkling2/proof_test.zig");
     _ = @import("plugins/inkling2/bill_test.zig");
     _ = @import("plugins/inkling2/served_test.zig");
@@ -44,9 +40,6 @@ test {
     _ = @import("plugins/nemotron_transcribe/proof_test.zig");
     _ = @import("plugins/qwen3/proof_test.zig");
     _ = @import("plugins/prism_hadamard_qwen35/proof_test.zig");
-    _ = @import("plugins/mimo_v2/proof_test.zig");
-    _ = @import("plugins/mimo_v2/mtp_head_test.zig");
-    _ = @import("plugins/mimo_v2/sushi_test.zig");
     _ = @import("plugins/bert/proof_test.zig");
     _ = @import("plugins/deepseek_v4/proof_test.zig");
     _ = @import("plugins/deepseek_v4/served_test.zig");

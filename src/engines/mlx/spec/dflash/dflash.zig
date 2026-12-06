@@ -42,6 +42,7 @@ const simd_qmm = @import("../../../../sdk/blocks/qmm/simd_qmm.zig");
 const lane_qmm = @import("../../../../sdk/blocks/qmm/lane_qmm.zig");
 const ane_mod = @import("../../../../sdk/ane/offload.zig");
 const lilicorr_mod = @import("lilicorr.zig");
+const qmatmulBits = @import("../../../../sdk/blocks/linear/qmatmul.zig").qmatmulBits;
 
 const Weights = model_mod.Weights;
 const ModelConfig = model_mod.ModelConfig;
@@ -57,6 +58,11 @@ pub const LayerType = enum {
         if (std.mem.eql(u8, s, "full_attention")) return .full_attention;
         return error.UnknownLayerType;
     }
+};
+
+pub const TargetHiddenReduction = enum {
+    none,
+    next_layer_mix,
 };
 
 pub const DflashConfig = struct {
@@ -102,6 +108,13 @@ pub const DflashConfig = struct {
     /// v1/v2 sidecar so far is neox (half-split); DSpark's is not, and the
     /// wrong half rotates silently.
     rope_traditional: bool = false,
+    /// Block-causal attention inside the drafted block (`is_causal: true`, e.g.
+    /// RadixArk/Qwen4-35B-A3B-Dflash2). Context rows remain fully attended (within
+    /// `sliding_window` on SWA layers); block row `i` attends block rows `0..=i`.
+    is_causal: bool = false,
+    /// How a multi-stream (hyper-connection) target reduces its captured layers for this
+    /// drafter: declared via `target_hidden_reduction` in the sidecar config.
+    target_hidden_reduction: TargetHiddenReduction = .none,
     /// Bolt LiLiCorr head. Capture ids are the declared targets minus one:
     /// this engine stores a layer's output, and the head was trained on its input.
     lilicorr: bool = false,
@@ -319,11 +332,25 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !D
     if (block_size < 2) return error.InvalidDflashBlockSize;
     const mask_token_id: u32 = try jsonU32(contract.get("mask_token_id").?);
 
-    // Our block forward is bidirectional-only (v1 parity-pinned); the z-lab
-    // reference defaults sliding layers CAUSAL inside the block. DFlash2
-    // ships an explicit false — a true must refuse, not silently mis-attend.
+    var is_causal = false;
     if (root.get("is_causal")) |ic| {
-        if (ic == .bool and ic.bool) return error.DflashCausalBlockUnsupported;
+        if (ic == .bool) is_causal = ic.bool;
+    }
+    var target_hidden_reduction: TargetHiddenReduction = .none;
+    if (contract.get("target_hidden_reduction") orelse root.get("target_hidden_reduction")) |thr| {
+        if (thr == .string) {
+            if (std.mem.eql(u8, thr.string, "next_layer_mix")) {
+                target_hidden_reduction = .next_layer_mix;
+            } else if (std.mem.eql(u8, thr.string, "none")) {
+                target_hidden_reduction = .none;
+            } else {
+                return error.UnsupportedDflashCapture;
+            }
+        } else if (thr != .null) {
+            return error.UnsupportedDflashCapture;
+        }
+    } else if (is_causal) {
+        target_hidden_reduction = .next_layer_mix;
     }
 
     const selector_rank: u32 = if (contract.get("selector_rank")) |v| try jsonU32(v) else 0;
@@ -410,7 +437,8 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !D
     if (contract.get("add_swa_attention_sink_bias")) |v| {
         if (v == .bool and v.bool) swa_sinks = true;
     }
-    if (partial != 1.0 or swa_sinks or contract.get("attention_value_scale") != null) return error.UnsupportedDflashAttention;
+    const has_val_scale = if (contract.get("attention_value_scale")) |v| v != .null else false;
+    if (partial != 1.0 or swa_sinks or has_val_scale) return error.UnsupportedDflashAttention;
 
     const lt_val = root.get("layer_types") orelse return error.IncompleteDflashConfig;
     if (lt_val != .array or lt_val.array.items.len != num_layers) return error.LayerTypesLengthMismatch;
@@ -442,6 +470,8 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !D
         .conv_group_size = conv_group_size,
         .logit_softcap = logit_softcap,
         .output_multiplier = output_multiplier,
+        .is_causal = is_causal,
+        .target_hidden_reduction = target_hidden_reduction,
         .markov_rank = markov_rank,
         .rope_traditional = rope_traditional,
         .anchor_row_drafts = anchor_row_drafts,
@@ -946,6 +976,14 @@ pub const DflashModel = struct {
             });
             return error.DflashTargetMismatch;
         }
+        if (target.config.hc_count > 1 and self.config.target_hidden_reduction != .next_layer_mix) {
+            log.err("[dflash] multi-stream target '{s}' (hc={d}) captures next_layer_mix, but drafter declares '{s}'\n", .{
+                target.config.model_type,
+                target.config.hc_count,
+                @tagName(self.config.target_hidden_reduction),
+            });
+            return error.UnsupportedDflashCapture;
+        }
         target.config.dflash_bound = true;
         self.buildDraftHead(target, DEFAULT_DRAFT_HEAD_BITS) catch |err| {
             log.warn("[dflash] draft lm_head build failed ({s}) — drafts use the trunk head\n", .{@errorName(err)});
@@ -1030,20 +1068,7 @@ pub const DflashModel = struct {
         if (self.own_lm_head) |*head| {
             out = try head.apply(x, self.s);
         } else if (self.draft_head) |*dh| {
-            out = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(out);
-            try mlx.check(mlx.mlx_quantized_matmul(
-                &out,
-                x,
-                dh.w,
-                dh.s,
-                dh.b,
-                true,
-                mlx.mlx_optional_int.some(@intCast(self.draft_head_group)),
-                mlx.mlx_optional_int.some(@intCast(self.draft_head_bits)),
-                "affine",
-                self.s,
-            ));
+            out = try qmatmulBits(x, dh.w, dh.s, dh.b, self.draft_head_bits, self.draft_head_group, .affine, self.s);
         } else if (target.config.draftVocab() > 0) {
             out = try target.lmHeadRowsForDraft(x, target.config.draftVocab());
         } else if (target.rht != null) {
@@ -1584,11 +1609,13 @@ fn buildBlockMask(
     anchor_pos: usize,
     q_len: u32,
     window: u32,
+    is_causal: bool,
     s: mlx.mlx_stream,
 ) !?mlx.mlx_array {
     if (layer_type == .full_attention) return null;
     std.debug.assert(q_len <= window);
-    // No context row falls outside the LAST query's back-window → nothing masked.
+    // No context row falls outside the LAST query's back-window → nothing masked
+    // (when `is_causal`, the caller passes SDPA's native `"causal"` mask).
     const max_dist = anchor_pos + q_len - 1 - base_pos;
     if (max_dist < window) return null;
 
@@ -1617,18 +1644,30 @@ fn buildBlockMask(
     const q_shape = [_]c_int{ @intCast(q_len), 1 };
     try mlx.check(mlx.mlx_reshape(&q_col, q_abs, &q_shape, 2, s));
 
-    // diff = q - k; allowed iff |diff| < window.
+    // diff = q - k; bidirectional allows |diff| < window, causal allows 0 <= diff < window.
     var diff = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(diff);
     try mlx.check(mlx.mlx_subtract(&diff, q_col, k_abs, s));
-    var abs_diff = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(abs_diff);
-    try mlx.check(mlx.mlx_abs(&abs_diff, diff, s));
     const win_arr = mlx.mlx_array_new_float(@floatFromInt(window));
     defer _ = mlx.mlx_array_free(win_arr);
     var allowed = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(allowed);
-    try mlx.check(mlx.mlx_less(&allowed, abs_diff, win_arr, s));
+    if (is_causal) {
+        const zero_cmp = mlx.mlx_array_new_float(0.0);
+        defer _ = mlx.mlx_array_free(zero_cmp);
+        var ge_zero = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ge_zero);
+        try mlx.check(mlx.mlx_greater_equal(&ge_zero, diff, zero_cmp, s));
+        var lt_win = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(lt_win);
+        try mlx.check(mlx.mlx_less(&lt_win, diff, win_arr, s));
+        try mlx.check(mlx.mlx_logical_and(&allowed, ge_zero, lt_win, s));
+    } else {
+        var abs_diff = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(abs_diff);
+        try mlx.check(mlx.mlx_abs(&abs_diff, diff, s));
+        try mlx.check(mlx.mlx_less(&allowed, abs_diff, win_arr, s));
+    }
 
     const zero = mlx.mlx_array_new_float(0.0);
     defer _ = mlx.mlx_array_free(zero);
@@ -2613,7 +2652,7 @@ pub fn forwardBlock(
             kv_v = cut[1];
         }
 
-        const mask = try buildBlockMask(lw.layer_type, ctx.base_pos + skip, ctx_len - skip, anchor_pos, q_len, cfg.sliding_window, s);
+        const mask = try buildBlockMask(lw.layer_type, ctx.base_pos + skip, ctx_len - skip, anchor_pos, q_len, cfg.sliding_window, cfg.is_causal, s);
         defer if (mask) |m| {
             _ = mlx.mlx_array_free(m);
         };
@@ -2622,6 +2661,8 @@ pub fn forwardBlock(
         defer _ = mlx.mlx_array_free(attn_out);
         if (mask) |m| {
             try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q, kv_k, kv_v, attn_scale, "array", m, lw.attn_sink, false, s));
+        } else if (cfg.is_causal) {
+            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q, kv_k, kv_v, attn_scale, "causal", none_mask, lw.attn_sink, false, s));
         } else {
             try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q, kv_k, kv_v, attn_scale, "", none_mask, lw.attn_sink, false, s));
         }
@@ -2984,20 +3025,28 @@ test "dflash2: muse sidecar's softcap + output_multiplier parse and transform th
     }
 }
 
-test "dflash: a config declaring is_causal true is refused by name" {
-    // Our block forward is bidirectional-only (v1 parity-pinned); the z-lab
-    // reference defaults sliding layers CAUSAL inside the block, so a future
-    // checkpoint shipping is_causal:true must refuse rather than silently
-    // draft against the wrong attention pattern. DFlash2 ships false.
+test "dflash: a config declaring is_causal true parses and enables block-causal attention" {
     const allocator = testing.allocator;
     const causal_json =
         \\{"model_type":"qwen3","is_causal":true,
-        \\ "dflash_config":{"block_size":4,"mask_token_id":7,"target_layer_ids":[1,3]},
+        \\ "dflash_config":{"block_size":4,"mask_token_id":7,"target_layer_ids":[1,3],"attention_value_scale":null},
         \\ "hidden_size":64,"num_hidden_layers":1,"num_attention_heads":4,"head_dim":16,
         \\ "intermediate_size":128,"rms_norm_eps":1e-5,
         \\ "layer_types":["full_attention"]}
     ;
-    try testing.expectError(error.DflashCausalBlockUnsupported, parseConfigFromJson(allocator, causal_json));
+    var cfg = try parseConfigFromJson(allocator, causal_json);
+    defer cfg.deinit(allocator);
+    try testing.expect(cfg.is_causal);
+    try testing.expectEqual(TargetHiddenReduction.next_layer_mix, cfg.target_hidden_reduction);
+
+    const bad_thr_json =
+        \\{"model_type":"qwen3","is_causal":false,
+        \\ "dflash_config":{"block_size":4,"mask_token_id":7,"target_layer_ids":[1,3],"target_hidden_reduction":"unknown_mode"},
+        \\ "hidden_size":64,"num_hidden_layers":1,"num_attention_heads":4,"head_dim":16,
+        \\ "intermediate_size":128,"rms_norm_eps":1e-5,
+        \\ "layer_types":["full_attention"]}
+    ;
+    try testing.expectError(error.UnsupportedDflashCapture, parseConfigFromJson(allocator, bad_thr_json));
 }
 
 test "dflash: gemma assistant config is NOT detected as DFlash" {
@@ -3713,14 +3762,16 @@ test "dflash: buildBlockMask sliding/full arms and window edges" {
     const allocator = testing.allocator;
     const s = mlx.gpuStream();
 
-    // Full layer: never a mask.
-    try testing.expectEqual(@as(?mlx.mlx_array, null), try buildBlockMask(.full_attention, 0, 100, 100, 4, 8, s));
+    // Full layer: never a mask (causal uses SDPA's native "causal" mode).
+    try testing.expectEqual(@as(?mlx.mlx_array, null), try buildBlockMask(.full_attention, 0, 100, 100, 4, 8, false, s));
+    try testing.expectEqual(@as(?mlx.mlx_array, null), try buildBlockMask(.full_attention, 0, 100, 100, 4, 8, true, s));
     // Sliding, everything inside the window: no mask needed.
-    try testing.expectEqual(@as(?mlx.mlx_array, null), try buildBlockMask(.sliding_attention, 0, 4, 4, 4, 8, s));
+    try testing.expectEqual(@as(?mlx.mlx_array, null), try buildBlockMask(.sliding_attention, 0, 4, 4, 4, 8, false, s));
+    try testing.expectEqual(@as(?mlx.mlx_array, null), try buildBlockMask(.sliding_attention, 0, 4, 4, 4, 8, true, s));
 
     // Sliding, ctx_len 10, anchor 10, block 4, window 8: rows are queries at
     // abs 10..13, cols are ctx abs 0..9 then block abs 10..13.
-    const mask = (try buildBlockMask(.sliding_attention, 0, 10, 10, 4, 8, s)).?;
+    const mask = (try buildBlockMask(.sliding_attention, 0, 10, 10, 4, 8, false, s)).?;
     defer _ = mlx.mlx_array_free(mask);
     const msh = mlx.getShape(mask);
     try testing.expectEqualSlices(c_int, &[_]c_int{ 1, 1, 4, 14 }, msh);
@@ -3738,9 +3789,23 @@ test "dflash: buildBlockMask sliding/full arms and window edges" {
     // q=13: k=5 masked (dist 8), k=6 allowed (dist 7).
     try testing.expect(std.math.isNegativeInf(at(vals, 3, 5)));
     try testing.expectEqual(@as(f32, 0.0), at(vals, 3, 6));
-    // Block ↔ block always visible (|q-k| ≤ 3 < 8).
+    // Bidirectional: block ↔ block always visible (|q-k| ≤ 3 < 8).
     try testing.expectEqual(@as(f32, 0.0), at(vals, 0, 13));
     try testing.expectEqual(@as(f32, 0.0), at(vals, 3, 10));
+
+    // Causal: context window still enforced, and future block positions (k > q) masked.
+    const cmask = (try buildBlockMask(.sliding_attention, 0, 10, 10, 4, 8, true, s)).?;
+    defer _ = mlx.mlx_array_free(cmask);
+    const cvals = try TinyFix.readF32(cmask, allocator, s);
+    defer allocator.free(cvals);
+    try testing.expect(std.math.isNegativeInf(at(cvals, 0, 2)));
+    try testing.expectEqual(@as(f32, 0.0), at(cvals, 0, 3));
+    try testing.expectEqual(@as(f32, 0.0), at(cvals, 0, 10));
+    try testing.expect(std.math.isNegativeInf(at(cvals, 0, 11)));
+    try testing.expect(std.math.isNegativeInf(at(cvals, 0, 13)));
+    try testing.expect(std.math.isNegativeInf(at(cvals, 3, 5)));
+    try testing.expectEqual(@as(f32, 0.0), at(cvals, 3, 6));
+    try testing.expectEqual(@as(f32, 0.0), at(cvals, 3, 13));
 }
 
 test "dflash: appendContext grows the cache; forwardBlock evicts its block K/V" {

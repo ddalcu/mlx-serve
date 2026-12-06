@@ -30,6 +30,7 @@ ENTRIES=(
     "mlx-community/gemma-4-e4b-it-4bit"
     "mlx-community/gemma-4-E4B-it-assistant-bf16"
     "mlx-community/gemma-4-e2b-it-4bit"
+    "mlx-community/gemma-4-E2B-it-qat-4bit"
     "mlx-community/Qwen3.5-0.8B-MLX-4bit"
     "lmstudio-community/Qwen3.5-2B-MLX-4bit"
     "lmstudio-community/Qwen3.5-4B-MLX-4bit|mlx-community/Qwen3.5-4B-MLX-4bit"

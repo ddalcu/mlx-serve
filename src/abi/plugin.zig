@@ -737,9 +737,9 @@ pub const Forward = extern struct {
     /// A verify hands the residual built so far to the GPU every this many layers (0 = never), so the GPU runs while
     /// the rest of the graph is built.
     pipeline_every: u32 = 0,
-    /// An additive attention mask `[1, 1, rows, rows]` over a prompt forwarded whole from position 0 (causal itself,
-    /// finite: a left-padded prompt's pads masked), summed into every layer's scores (`Caps.prefill_mask`); empty =
-    /// none.
+    /// An additive attention mask `[1, 1, rows, rows]` over a prompt forwarded whole from position 0 (finite: a
+    /// left-padded prompt's pads masked, or d1's set attention, not causal), summed into every layer's scores, or the
+    /// full-attention layers' only (`mask_add_global_only`) (`Caps.prefill_mask`); empty = none.
     mask_add: Array = .{},
     /// A native drafter's round (`NativeDrafter.step`): the most drafts it may keep, the tokens still allowed less one.
     accept_cap: u32 = 0,
@@ -802,10 +802,17 @@ pub const Forward = extern struct {
     /// Read it only when `size` reaches it: a host whose `Forward` ends before it does not settle, and a model that
     /// appends every verified row must not draft there.
     settles_round: bool = false,
+    /// `mask_add` reaches the full-attention layers only; a sliding layer keeps its own causal band (d1's set
+    /// attention). Read it through `maskAddGlobalOnly`: an older host's `Forward` ends before it.
+    mask_add_global_only: bool = false,
     /// A whole prompt from position 0 whose full-attention layers read every row, not causally (a decision readout's
     /// bidirectional prompt); recurrent layers stay causal. Read it only when `size` reaches it. Aligned past the
-    /// older struct's end: in `settles_round`'s padding an older host's `size` would already reach it.
+    /// older struct's end: in `mask_add_global_only`'s padding an older host's `size` would already reach it.
     bidirectional: bool align(8) = false,
+
+    pub fn maskAddGlobalOnly(f: *const Forward) bool {
+        return f.size >= @offsetOf(Forward, "mask_add_global_only") + @sizeOf(bool) and f.mask_add_global_only;
+    }
 };
 
 /// Directional ablation (Arditi et al. 2024): slot i's forward removes `strengths[i]` times the component along its
@@ -1416,8 +1423,8 @@ test "abi plugin: an older plugin's caps word ends before prompt_last_row, which
 }
 
 test "abi plugin: a Forward of an older size ends before bidirectional, which it reads unset" {
-    // An older host's Forward ends at settles_round's padded end; the new field must lie past it.
-    const older = std.mem.alignForward(usize, @offsetOf(Forward, "settles_round") + 1, @alignOf(Forward));
+    // An older host's Forward ends at mask_add_global_only's padded end; the new field must lie past it.
+    const older = std.mem.alignForward(usize, @offsetOf(Forward, "mask_add_global_only") + 1, @alignOf(Forward));
     try testing.expect(@offsetOf(Forward, "bidirectional") >= older);
 }
 
