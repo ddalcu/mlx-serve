@@ -2920,7 +2920,7 @@ fn markovLaunch(comptime file: [:0]const u8, comptime ins: []const [*:0]const u8
 const mk_rnn_launch = markovLaunch("markov_rnn", &.{ "W", "B", "ST", "PREV", "ROWS", "NEW", "TOK", "AT" }, &.{"P"}, false, 0);
 const mk_fold_launch = markovLaunch("markov_fold", &.{ "P", "FOLD", "FB", "BASE", "AT", "CAP" }, &.{ "PM", "PI", "PS" }, true, 4 * (256 + 3 * 8));
 const mk_pick_launch = markovLaunch("markov_pick", &.{ "PM", "PI", "PS", "P", "ST", "CAP" }, &.{ "TOKN", "CONF", "NST" }, true, 4 * 3 * 8);
-const mk_fold_batch_launch = markovLaunch("markov_fold_batch", &.{ "P", "FOLD", "FB", "BASE", "AT", "CAP" }, &.{ "PM", "PI", "PS" }, true, 4 * (8 * 256 + 3 * 8));
+const mk_fold_batch_launch = markovLaunch("markov_fold_batch", &.{ "P", "FOLD", "FB", "BASE", "AT", "CAP", "FS", "FQB" }, &.{ "PM", "PI", "PS" }, true, 4 * (8 * 256 + 8 * 4 + 3 * 8));
 const mk_pick_batch_launch = markovLaunch("markov_pick_batch", &.{ "PM", "PI", "PS", "P", "ST", "CAP" }, &.{ "TOKN", "CONF", "NST" }, true, 4 * 3 * 8);
 const mk_pick_sample_launch = markovLaunch("markov_pick_sample", &.{ "PM", "PI", "P", "ST", "CAP", "LPARAMS", "SEEDS", "AT" }, &.{ "TOKN", "CANDS", "PROBS", "DRAW", "NST" }, true, 4 * (2 * 8 + 2 * 16 + 2));
 
@@ -3406,49 +3406,51 @@ const MarkovPick = struct {
     }
 };
 
-fn foldBatchVpt(comptime B: usize) usize {
-    return if (B <= 4) 4 else 2;
+fn foldBatchVpt(comptime B: usize, comptime q8: bool) usize {
+    return if (q8 or B <= 4) 4 else 2;
 }
 
-fn foldBatchNb(comptime B: usize) usize {
-    return if (B <= 2) 2 else if (B <= 4) 4 else 8;
+fn foldBatchNb(comptime B: usize, comptime q8: bool) usize {
+    return if (B <= 2) 2 else if (q8 or B <= 4) 4 else 8;
 }
 
-fn foldBatchCols(comptime B: usize) usize {
-    return 256 * foldBatchVpt(B);
+fn foldBatchCols(comptime B: usize, comptime q8: bool) usize {
+    return 256 * foldBatchVpt(B, q8);
 }
 
-fn foldBatchGroups(comptime B: usize, shape: Shape) usize {
-    const cols = foldBatchCols(B);
+fn foldBatchGroups(comptime B: usize, comptime q8: bool, shape: Shape) usize {
+    const cols = foldBatchCols(B, q8);
     return (shape.k + cols - 1) / cols;
 }
 
-fn foldBatchCount(comptime B: usize) fn (Shape) usize {
+fn foldBatchCount(comptime B: usize, comptime q8: bool) fn (Shape) usize {
     return struct {
         fn f(shape: Shape) usize {
-            return B * foldBatchGroups(B, shape);
+            return B * foldBatchGroups(B, q8, shape);
         }
     }.f;
 }
 
 /// Batched Markov fold over `B` lanes: rows = rank, n = fold columns, k = real vocab. PM, PI, PS [B, groups].
-fn MarkovFoldBatch(comptime B: usize) type {
+fn MarkovFoldBatch(comptime B: usize, comptime q8: bool, comptime base_dt: mlx.mlx_dtype) type {
     return struct {
-        const VPT_B = foldBatchVpt(B);
-        const NB_B = foldBatchNb(B);
-        const MCOLS_B = foldBatchCols(B);
+        const VPT_B = foldBatchVpt(B, q8);
+        const NB_B = foldBatchNb(B, q8);
+        const MCOLS_B = foldBatchCols(B, q8);
+        const GS_B: usize = 64;
         rig: metal.Rig,
         launch: *const metal.Launch = &mk_fold_batch_launch,
         arena: std.heap.ArenaAllocator,
         shape: Shape = undefined,
         p: []f64 = &.{},
         fold: []f64 = &.{},
+        fold_abs: []f64 = &.{},
         fb: []f64 = &.{},
         base: []f64 = &.{},
         at: usize = 0,
         logit: []host.Val = &.{},
         note: [200]u8 = undefined,
-        args: [6]mlx.mlx_array = undefined,
+        args: [8]mlx.mlx_array = undefined,
 
         const Self = @This();
 
@@ -3461,21 +3463,30 @@ fn MarkovFoldBatch(comptime B: usize) type {
             self.arena.deinit();
         }
 
+        fn groupSize(r: usize) usize {
+            return if (r >= GS_B) GS_B else r;
+        }
+
         pub fn geometry(_: *const Self, shape: Shape) ?metal.Geometry {
             if (shape.rows == 0 or shape.k == 0 or shape.k > shape.n or shape.n % 8 != 0) return null;
-            const ng = cint(foldBatchGroups(B, shape));
+            const gs = if (q8) groupSize(shape.rows) else GS_B;
+            if (q8 and shape.rows % gs != 0) return null;
+            const ng = cint(foldBatchGroups(B, q8, shape));
             const bg: c_int = @intCast((B + NB_B - 1) / NB_B);
             var g = metal.Geometry{ .grid = .{ ng * 256, bg, 1 }, .tg = .{ 256, 1, 1 } };
             g.out(&.{ cint(B), ng }, .float32);
             g.out(&.{ cint(B), ng }, .uint32);
             g.out(&.{ cint(B), ng }, .float32);
             g.dtype("T", .bfloat16);
+            g.dtype("BT", base_dt);
             g.int("R", cint(shape.rows));
             g.int("TG", @as(c_int, 256));
             g.int("VPT", cint(VPT_B));
             g.int("VOCAB", cint(shape.k));
             g.int("NB", cint(NB_B));
             g.int("SG_OUT", @as(c_int, 0));
+            g.int("Q8", @as(c_int, @intFromBool(q8)));
+            g.int("GS", cint(gs));
             return g;
         }
 
@@ -3489,9 +3500,8 @@ fn MarkovFoldBatch(comptime B: usize) type {
             const r = shape.rows;
             const v = shape.n;
             self.p = try host.uniform(a, rng, B * 3 * r, -2, 2, .float32);
-            self.fold = try host.uniform(a, rng, r * v, -0.3, 0.3, .bfloat16);
             self.fb = try host.uniform(a, rng, v, -0.5, 0.5, .bfloat16);
-            self.base = try host.uniform(a, rng, B * MSTEPS * v, -8, 8, .float32);
+            self.base = try host.uniform(a, rng, B * MSTEPS * v, -8, 8, base_dt);
             self.at = rng.uintLessThan(usize, MSTEPS);
             switch (fill) {
                 .random => {},
@@ -3503,20 +3513,53 @@ fn MarkovFoldBatch(comptime B: usize) type {
                 },
                 .stress => for (0..B) |b| {
                     const row = self.base[(b * MSTEPS + self.at) * v ..][0..v];
-                    for (0..foldBatchGroups(B, shape)) |g| {
+                    for (0..foldBatchGroups(B, q8, shape)) |g| {
                         row[@min(shape.k - 1, g * MCOLS_B + rng.uintLessThan(usize, MCOLS_B))] = 48;
                     }
                 },
             }
             self.logit = try a.alloc(host.Val, B * shape.k);
             self.rig.reset();
+            var fold_a: mlx.mlx_array = undefined;
+            var fs_a: mlx.mlx_array = undefined;
+            var fqb_a: mlx.mlx_array = undefined;
+            if (q8) {
+                const gs = groupSize(r);
+                const ng_r = r / gs;
+                const fq = try a.alloc(f64, r * v);
+                for (fq) |*x| x.* = @floatFromInt(rng.uintLessThan(u16, 256));
+                const fs = try host.uniform(a, rng, ng_r * v, 0.001, 0.005, .float16);
+                const fqb = try host.uniform(a, rng, ng_r * v, -0.3, 0.3, .float16);
+                self.fold = try a.alloc(f64, r * v);
+                self.fold_abs = try a.alloc(f64, r * v);
+                for (0..r) |i| {
+                    const gr = i / gs;
+                    for (0..v) |c| {
+                        const qterm = fq[i * v + c] * fs[gr * v + c];
+                        const bterm = fqb[gr * v + c];
+                        self.fold[i * v + c] = qterm + bterm;
+                        self.fold_abs[i * v + c] = @abs(qterm) + @abs(bterm);
+                    }
+                }
+                fold_a = try self.rig.input(.uint8, &.{ cint(r), cint(v) }, fq);
+                fs_a = try self.rig.input(.float16, &.{ cint(ng_r), cint(v) }, fs);
+                fqb_a = try self.rig.input(.float16, &.{ cint(ng_r), cint(v) }, fqb);
+            } else {
+                self.fold = try host.uniform(a, rng, r * v, -0.3, 0.3, .bfloat16);
+                self.fold_abs = &.{};
+                fold_a = try self.rig.input(.bfloat16, &.{ cint(r), cint(v) }, self.fold);
+                fs_a = fold_a;
+                fqb_a = fold_a;
+            }
             self.args = .{
                 try self.rig.input(.float32, &.{ cint(B), cint(3 * r) }, self.p),
-                try self.rig.input(.bfloat16, &.{ cint(r), cint(v) }, self.fold),
+                fold_a,
                 try self.rig.input(.bfloat16, &.{ 1, 1, cint(v) }, self.fb),
-                try self.rig.input(.float32, &.{ cint(B), MSTEPS, cint(v) }, self.base),
+                try self.rig.input(base_dt, &.{ cint(B), MSTEPS, cint(v) }, self.base),
                 try self.rig.input(.int32, &.{1}, &.{@floatFromInt(self.at)}),
                 try self.rig.input(.float32, &.{1}, &.{MCAP}),
+                fs_a,
+                fqb_a,
             };
             return true;
         }
@@ -3526,7 +3569,7 @@ fn MarkovFoldBatch(comptime B: usize) type {
         }
 
         pub fn count(self: *const Self) usize {
-            return 3 * B * foldBatchGroups(B, self.shape);
+            return 3 * B * foldBatchGroups(B, q8, self.shape);
         }
 
         fn logits(self: *Self, sim: attn.Sim) !void {
@@ -3547,9 +3590,11 @@ fn MarkovFoldBatch(comptime B: usize) type {
                     var abs: f64 = 0;
                     var flips: f64 = 0;
                     for (t, lat, 0..) |*x, l, i| {
-                        x.* = l.v * self.fold[i * v + c];
-                        abs += @abs(x.*);
-                        flips += l.e * @abs(self.fold[i * v + c]);
+                        const w = self.fold[i * v + c];
+                        const wa = if (q8) self.fold_abs[i * v + c] else @abs(w);
+                        x.* = l.v * w;
+                        abs += @abs(l.v) * wa;
+                        flips += l.e * wa;
                     }
                     const s = if (sim) |x| spec.sumIn(x.acc, x.order, t) else host.sum(t);
                     const r1 = bf(.{ .v = s, .e = spec.gamma(@floatFromInt(r), host.U) * abs + flips });
@@ -3578,7 +3623,7 @@ fn MarkovFoldBatch(comptime B: usize) type {
 
         fn emit(self: *Self, want: []f64, mag: ?[]f64, sim: attn.Sim) !void {
             try self.logits(sim);
-            const ng = foldBatchGroups(B, self.shape);
+            const ng = foldBatchGroups(B, q8, self.shape);
             const tot = B * ng;
             const k = self.shape.k;
             for (0..B) |b| for (0..ng) |g| {
@@ -3610,7 +3655,7 @@ fn MarkovFoldBatch(comptime B: usize) type {
         pub fn check(self: *Self, _: spec.Gate) !?[]const u8 {
             try self.logits(null);
             const bytes = self.rig.outputBytes();
-            const ng = foldBatchGroups(B, self.shape);
+            const ng = foldBatchGroups(B, q8, self.shape);
             const tot = B * ng;
             const k = self.shape.k;
             for (0..B) |b| {
@@ -3644,6 +3689,7 @@ fn MarkovFoldBatch(comptime B: usize) type {
             var g = ops.Graph.init(self.rig.a, self.rig.stream());
             defer g.deinit();
             const x = self.args;
+            if (q8) return self.rig.bytesOf(&(try kernels.markovFoldBatchQ8(&g, x[0], x[1], x[6], x[7], x[2], x[3], x[4], @intCast(self.shape.k), x[5], .bfloat16)));
             return self.rig.bytesOf(&(try kernels.markovFoldBatch(&g, x[0], x[1], x[2], x[3], x[4], @intCast(self.shape.k), x[5])));
         }
     };
@@ -5144,36 +5190,27 @@ pub fn register(set: *kc.Set) !void {
         .served = &.{ .{ .rows = 256, .n = 98, .k = 1 }, .{ .rows = 256, .n = 8, .k = 1 } },
         .sums = markov_sums,
     }, null);
-    try set.add(MarkovFoldBatch(2), .init(set.a), .{
-        .name = "inkling2 markov_fold_batch bf16 (2 lanes)",
-        .accum = .f32,
-        .depth = host.depthOne,
-        .out = .f32,
-        .outs = &.{ .{ .elem = .f32, .count = foldBatchCount(2) }, .{ .elem = .u32, .count = foldBatchCount(2) }, .{ .elem = .f32, .count = foldBatchCount(2) } },
-        .nan = .{ .stated = "MLX's argmax order: a NaN logit is a group's pick, its max and sum NaN" },
-        .served = &.{ .{ .rows = 256, .n = 4096, .k = 4000 }, .{ .rows = 256, .n = 2048, .k = 2048 } },
-        .sums = markov_sums,
-    }, null);
-    try set.add(MarkovFoldBatch(4), .init(set.a), .{
-        .name = "inkling2 markov_fold_batch bf16 (4 lanes)",
-        .accum = .f32,
-        .depth = host.depthOne,
-        .out = .f32,
-        .outs = &.{ .{ .elem = .f32, .count = foldBatchCount(4) }, .{ .elem = .u32, .count = foldBatchCount(4) }, .{ .elem = .f32, .count = foldBatchCount(4) } },
-        .nan = .{ .stated = "MLX's argmax order: a NaN logit is a group's pick, its max and sum NaN" },
-        .served = &.{ .{ .rows = 256, .n = 4096, .k = 4000 }, .{ .rows = 256, .n = 1024, .k = 1024 } },
-        .sums = markov_sums,
-    }, null);
-    try set.add(MarkovFoldBatch(9), .init(set.a), .{
-        .name = "inkling2 markov_fold_batch bf16 (9 lanes)",
-        .accum = .f32,
-        .depth = host.depthOne,
-        .out = .f32,
-        .outs = &.{ .{ .elem = .f32, .count = foldBatchCount(9) }, .{ .elem = .u32, .count = foldBatchCount(9) }, .{ .elem = .f32, .count = foldBatchCount(9) } },
-        .nan = .{ .stated = "MLX's argmax order: a NaN logit is a group's pick, its max and sum NaN" },
-        .served = &.{.{ .rows = 256, .n = 1024, .k = 1000 }},
-        .sums = markov_sums,
-    }, null);
+    const mfb_cases = .{
+        .{ 2, false, .float32, "inkling2 markov_fold_batch bf16 (2 lanes)", &[_]Shape{ .{ .rows = 256, .n = 4096, .k = 4000 }, .{ .rows = 256, .n = 2048, .k = 2048 } } },
+        .{ 4, false, .float32, "inkling2 markov_fold_batch bf16 (4 lanes)", &[_]Shape{ .{ .rows = 256, .n = 4096, .k = 4000 }, .{ .rows = 256, .n = 1024, .k = 1024 } } },
+        .{ 9, false, .float32, "inkling2 markov_fold_batch bf16 (9 lanes)", &[_]Shape{.{ .rows = 256, .n = 1024, .k = 1000 }} },
+        .{ 2, true, .bfloat16, "inkling2 markov_fold_batch q8 bf16-base (2 lanes)", &[_]Shape{ .{ .rows = 256, .n = 4096, .k = 4000 }, .{ .rows = 256, .n = 2048, .k = 2048 } } },
+        .{ 4, true, .bfloat16, "inkling2 markov_fold_batch q8 bf16-base (4 lanes)", &[_]Shape{ .{ .rows = 256, .n = 4096, .k = 4000 }, .{ .rows = 256, .n = 1024, .k = 1024 } } },
+        .{ 6, true, .bfloat16, "inkling2 markov_fold_batch q8 bf16-base (6 lanes)", &[_]Shape{.{ .rows = 256, .n = 1024, .k = 1000 }} },
+    };
+    inline for (mfb_cases) |mc| {
+        const cnt = foldBatchCount(mc[0], mc[1]);
+        try set.add(MarkovFoldBatch(mc[0], mc[1], mc[2]), .init(set.a), .{
+            .name = mc[3],
+            .accum = .f32,
+            .depth = host.depthOne,
+            .out = .f32,
+            .outs = &.{ .{ .elem = .f32, .count = cnt }, .{ .elem = .u32, .count = cnt }, .{ .elem = .f32, .count = cnt } },
+            .nan = .{ .stated = "MLX's argmax order: a NaN logit is a group's pick, its max and sum NaN" },
+            .served = mc[4],
+            .sums = markov_sums,
+        }, null);
+    }
     try set.add(MarkovPickBatch(4), .init(set.a), .{
         .name = "inkling2 markov_pick_batch bf16 (4 lanes)",
         .accum = .f32,
@@ -5436,7 +5473,7 @@ test "kernel contract inkling2: each declared launch is the shipped wrapper's, b
             try std.testing.expectEqualSlices(u8, try p.wrapper(), ours);
         }
     };
-    inline for (.{ RelSplit, RelSplit, RelSplit, RelSplit, DflashAttn, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelComb, RelSlots, MarkovRnn, MarkovFold, MarkovPick, MarkovFoldBatch(2), MarkovFoldBatch(4), MarkovFoldBatch(9), MarkovPickBatch(4), MarkovPickSample(4), Gate, Router, Norm(.bfloat16, false, false, 3), Norm(.bfloat16, true, false, 1), Norm(.bfloat16, false, true, 3), Norm(.bfloat16, false, true, 1), Norm(.float32, false, false, 3), Norm(.float32, true, false, 1), Norm(.float32, false, true, 3), Norm(.float32, false, true, 1) }) |T| {
+    inline for (.{ RelSplit, RelSplit, RelSplit, RelSplit, DflashAttn, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelNax, RelComb, RelSlots, MarkovRnn, MarkovFold, MarkovPick, MarkovFoldBatch(2, false, .float32), MarkovFoldBatch(4, false, .float32), MarkovFoldBatch(9, false, .float32), MarkovFoldBatch(2, true, .bfloat16), MarkovFoldBatch(4, true, .bfloat16), MarkovFoldBatch(6, true, .bfloat16), MarkovPickBatch(4), MarkovPickSample(4), Gate, Router, Norm(.bfloat16, false, false, 3), Norm(.bfloat16, true, false, 1), Norm(.bfloat16, false, true, 3), Norm(.bfloat16, false, true, 1), Norm(.float32, false, false, 3), Norm(.float32, true, false, 1), Norm(.float32, false, true, 3), Norm(.float32, false, true, 1) }) |T| {
         const k = set.kernels.items[at];
         at += 1;
         // Off NAX the tensor-unit read is not dispatched.

@@ -226,6 +226,43 @@ pub const Drafter = struct {
         return if (at) |p| g.rope(h, @intCast(d.cfg.head_dim), d.cfg.theta, p) else h;
     }
 
+    fn projectKvCtx(d: *const Drafter, lg: *Graph, L: *const Layer, context: Array) ![2]Array {
+        const kv_dim: c_int = @intCast(d.cfg.kv_heads * d.cfg.head_dim);
+        if (L.kv_ctx.w.ctx != null) {
+            const kv_c = try project(lg, &L.kv_ctx, context);
+            return .{ try lg.sliceAxis(kv_c, 2, 0, kv_dim), try lg.sliceAxis(kv_c, 2, kv_dim, 2 * kv_dim) };
+        }
+        return .{ try project(lg, &L.k_ctx, context), try project(lg, &L.v_ctx, context) };
+    }
+
+    fn ensureFullBufs(d: *const Drafter, lg: *Graph, cc: *const ContextKv, layer_idx: usize, restart: bool, at: c_int, need: c_int, dt: ops.Dtype) ![2]Array {
+        const kv: c_int = @intCast(d.cfg.kv_heads);
+        const hd: c_int = @intCast(d.cfg.head_dim);
+        const chunk = cc.chunk;
+        var bufs = [2]Array{ cc.fk[layer_idx], cc.fv[layer_idx] };
+        for (&bufs) |*buf| {
+            if (restart and buf.ctx != null) buf.* = .{};
+            const cap: c_int = if (buf.ctx != null) ops.shape(buf.*)[2] else 0;
+            // Room past the rows for a draft's block keys (`draft` writes them there, then reads one view).
+            const room = need + @as(c_int, @intCast(d.cfg.block));
+            if (room > cap) {
+                const grown = try lg.zeros(&.{ 1, kv, @divTrunc(room + chunk - 1, chunk) * chunk, hd }, dt);
+                buf.* = if (at > 0) try lg.sliceUpdate(grown, try lg.sliceAxis(buf.*, 2, 0, at), &.{ 0, 0, 0, 0 }, &.{ 1, kv, at, hd }) else grown;
+            }
+        }
+        return bufs;
+    }
+
+    fn commitFullBufs(lg: *Graph, cc: *ContextKv, layer_idx: usize, bufs: [2]Array, out_held: []Array, count: *usize) void {
+        for (bufs, [2]*Array{ &cc.fk[layer_idx], &cc.fv[layer_idx] }) |buf, dst| {
+            const next = lg.escape(buf);
+            if (dst.ctx != null) _ = mlx.mlx_array_free(dst.*);
+            dst.* = next;
+            out_held[count.*] = next;
+            count.* += 1;
+        }
+    }
+
     /// Appends the full layers' context keys and values of the taps at positions `first`.. to `cc` (restarted when it
     /// ends elsewhere), queued on the GPU. `parts` side by side are the taps `[1, n, taps * hidden]`: a prompt's are
     /// joined a slice of rows at a time, never whole.
@@ -235,60 +272,114 @@ pub const Drafter = struct {
         const restart = cc.full_end != first;
         if (restart) cc.full_from = first;
         // Rows land in buffers grown a chunk at a time; the write is in place (the old handle is freed before it runs).
-        const chunk = cc.chunk;
         const at: c_int = @intCast(first - cc.full_from);
         const need = at + n;
         var held: [2 * max_layers]Array = undefined;
         var count: usize = 0;
         const kv: c_int = @intCast(d.cfg.kv_heads);
         const hd: c_int = @intCast(d.cfg.head_dim);
+        const dt = ops.dtype(d.norm);
         for (d.layers, 0..) |*L, i| {
             if (!d.cfg.full(i)) continue;
             var lg = g.scope();
             defer lg.deinit();
-            var bufs = [2]Array{ cc.fk[i], cc.fv[i] };
-            for (&bufs) |*buf| {
-                if (restart and buf.ctx != null) buf.* = .{};
-                const cap: c_int = if (buf.ctx != null) ops.shape(buf.*)[2] else 0;
-                // Room past the rows for a draft's block keys (`draft` writes them there, then reads one view).
-                const room = need + @as(c_int, @intCast(d.cfg.block));
-                if (room > cap) {
-                    const grown = try lg.zeros(&.{ 1, kv, @divTrunc(room + chunk - 1, chunk) * chunk, hd }, ops.dtype(d.norm));
-                    buf.* = if (at > 0) try lg.sliceUpdate(grown, try lg.sliceAxis(buf.*, 2, 0, at), &.{ 0, 0, 0, 0 }, &.{ 1, kv, at, hd }) else grown;
-                }
-            }
+            var bufs = try d.ensureFullBufs(&lg, cc, i, restart, at, need, dt);
             // A prompt's rows a slice at a time, so the f32 tap mix stays small.
-            const kv_dim: c_int = @intCast(d.cfg.kv_heads * d.cfg.head_dim);
             var r0: c_int = 0;
             while (r0 < n) : (r0 += 1024) {
                 const r1 = @min(n, r0 + 1024);
                 const rows32 = try lg.astype(try lg.reshape(try sideBySide(&lg, parts, r0, r1), &.{ 1, r1 - r0, @intCast(d.cfg.tap_count), @intCast(d.hidden) }), .float32);
                 const context = try d.mix(&lg, rows32, @intCast(i), L.mix_norm);
-                const k, const v = if (L.kv_ctx.w.ctx != null) blk: {
-                    const kv_c = try project(&lg, &L.kv_ctx, context);
-                    break :blk .{
-                        try d.heads(&lg, try lg.sliceAxis(kv_c, 2, 0, kv_dim), d.cfg.kv_heads, L.k_norm_ctx, @as(c_int, @intCast(first)) + r0),
-                        try d.heads(&lg, try lg.sliceAxis(kv_c, 2, kv_dim, 2 * kv_dim), d.cfg.kv_heads, null, null),
-                    };
-                } else .{
-                    try d.heads(&lg, try project(&lg, &L.k_ctx, context), d.cfg.kv_heads, L.k_norm_ctx, @as(c_int, @intCast(first)) + r0),
-                    try d.heads(&lg, try project(&lg, &L.v_ctx, context), d.cfg.kv_heads, null, null),
-                };
-                for ([2]Array{ k, v }, &bufs) |x, *buf| buf.* = try lg.sliceUpdate(buf.*, try lg.astype(x, ops.dtype(d.norm)), &.{ 0, 0, at + r0, 0 }, &.{ 1, kv, at + r1, hd });
+                const k_raw, const v_raw = try d.projectKvCtx(&lg, L, context);
+                const k = try d.heads(&lg, k_raw, d.cfg.kv_heads, L.k_norm_ctx, @as(c_int, @intCast(first)) + r0);
+                const v = try d.heads(&lg, v_raw, d.cfg.kv_heads, null, null);
+                for ([2]Array{ k, v }, &bufs) |x, *buf| buf.* = try lg.sliceUpdate(buf.*, try lg.astype(x, dt), &.{ 0, 0, at + r0, 0 }, &.{ 1, kv, at + r1, hd });
             }
-            for (bufs, [2]*Array{ &cc.fk[i], &cc.fv[i] }) |buf, dst| {
-                const next = lg.escape(buf);
-                if (dst.ctx != null) _ = mlx.mlx_array_free(dst.*);
-                dst.* = next;
-                held[count] = next;
-                count += 1;
-            }
+            commitFullBufs(&lg, cc, i, bufs, &held, &count);
         }
         cc.full_end = first + @as(u64, @intCast(n));
         if (count == 0) return;
         const vec = mlx.mlx_vector_array_new_data(&held, count);
         defer _ = mlx.mlx_vector_array_free(vec);
         try mlx.check(mlx.mlx_async_eval(vec));
+    }
+
+    pub const FullLane = struct {
+        cc: *ContextKv,
+        taps: Array,
+        first: u64,
+    };
+
+    /// Batched `appendFull` for accepted verify paths across `lanes`: runs one `kv_ctx` projection per full layer and
+    /// appends updated `fk`/`fv` handles into `out_held` so the caller flushes rings and full KV in one `asyncMany`.
+    pub fn appendFullBatch(d: *const Drafter, g: *Graph, lanes: []const FullLane, out_held: []Array) !usize {
+        if (lanes.len == 0) return 0;
+        var has_full = false;
+        for (0..d.layers.len) |i| has_full = has_full or d.cfg.full(i);
+        var total_rows: c_int = 0;
+        for (lanes) |lane| total_rows += ops.shape(lane.taps)[1];
+        if (!has_full or total_rows > 1024 or lanes.len > max_lanes) {
+            for (lanes) |lane| try d.appendFull(g, lane.cc, &.{lane.taps}, lane.first);
+            return 0;
+        }
+        var ns: [max_lanes]c_int = undefined;
+        var restarts: [max_lanes]bool = undefined;
+        var ats: [max_lanes]c_int = undefined;
+        var needs: [max_lanes]c_int = undefined;
+        var active: [max_lanes]usize = undefined;
+        var n_active: usize = 0;
+        for (lanes, 0..) |lane, j| {
+            const n = ops.shape(lane.taps)[1];
+            ns[j] = n;
+            if (n == 0) continue;
+            restarts[j] = lane.cc.full_end != lane.first;
+            if (restarts[j]) lane.cc.full_from = lane.first;
+            ats[j] = @intCast(lane.first - lane.cc.full_from);
+            needs[j] = ats[j] + n;
+            active[n_active] = j;
+            n_active += 1;
+        }
+        if (n_active == 0) return 0;
+
+        var rows32: [max_lanes]Array = undefined;
+        for (active[0..n_active]) |j| {
+            rows32[j] = try g.astype(try g.reshape(lanes[j].taps, &.{ 1, ns[j], @intCast(d.cfg.tap_count), @intCast(d.hidden) }), .float32);
+        }
+        const kv: c_int = @intCast(d.cfg.kv_heads);
+        const hd: c_int = @intCast(d.cfg.head_dim);
+        const dt = ops.dtype(d.norm);
+        var count: usize = 0;
+        for (d.layers, 0..) |*L, i| {
+            if (!d.cfg.full(i)) continue;
+            var lg = g.scope();
+            defer lg.deinit();
+            var ctx_parts: [max_lanes]Array = undefined;
+            for (active[0..n_active], 0..) |j, k| {
+                ctx_parts[k] = try d.mix(&lg, rows32[j], @intCast(i), L.mix_norm);
+            }
+            const all_ctx = if (n_active == 1) ctx_parts[0] else try lg.concat(ctx_parts[0..n_active], 1);
+            const k_all, const v_all = try d.projectKvCtx(&lg, L, all_ctx);
+            var off: c_int = 0;
+            for (active[0..n_active]) |j| {
+                const cc = lanes[j].cc;
+                const n = ns[j];
+                const at = ats[j];
+                const kj = if (n_active == 1) k_all else try lg.sliceAxis(k_all, 1, off, off + n);
+                const vj = if (n_active == 1) v_all else try lg.sliceAxis(v_all, 1, off, off + n);
+                off += n;
+                const k = try d.heads(&lg, kj, d.cfg.kv_heads, L.k_norm_ctx, @intCast(lanes[j].first));
+                const v = try d.heads(&lg, vj, d.cfg.kv_heads, null, null);
+                var bufs = try d.ensureFullBufs(&lg, cc, i, restarts[j], at, needs[j], dt);
+                for ([2]Array{ k, v }, &bufs) |x, *buf| {
+                    buf.* = try lg.sliceUpdate(buf.*, try lg.astype(x, dt), &.{ 0, 0, at, 0 }, &.{ 1, kv, at + n, hd });
+                }
+                commitFullBufs(&lg, cc, i, bufs, out_held, &count);
+            }
+        }
+        for (active[0..n_active]) |j| {
+            lanes[j].cc.full_end = lanes[j].first + @as(u64, @intCast(ns[j]));
+        }
+        return count;
     }
 
     /// Rows `r0` to `r1` of `parts`, side by side.
@@ -528,7 +619,7 @@ pub const Drafter = struct {
         };
         const rows = try g.sliceAxis(try g.rmsNorm(h, d.norm, cfg.eps), 1, 1, 1 + drafts);
         const flat_rows = try g.reshape(rows, &.{ 1, @as(c_int, @intCast(count)) * drafts, hidden });
-        const base_flat = try g.astype(try project(g, if (d.head) |*own| own else head, flat_rows), .float32);
+        const base_flat = try project(g, if (d.head) |*own| own else head, flat_rows);
         const base = try g.reshape(base_flat, &.{ @intCast(count), drafts, -1 });
 
         const newest_in = if (count == 1) last_taps[0] else try g.concat(last_taps[0..count], 0);
@@ -574,8 +665,12 @@ pub const Drafter = struct {
         var cands: [abi.max_round_tokens]Array = undefined;
         var probs: [abi.max_round_tokens]Array = undefined;
         var draws: [abi.max_round_tokens]Array = undefined;
+        const q8 = d.fold_q.ctx != null;
         for (0..steps) |i| {
-            const st = try kernels.markovStepBatchSampled(g, d.rnn.w, d.rnn_bias, state, d.prev_rows, dense_rows, dense_new, prev, d.fold, d.fold_bias, dense_base, @intCast(i), vocab, cap, lparams, seeds_arr);
+            const st = if (q8)
+                try kernels.markovStepBatchSampledQ8(g, d.rnn.w, d.rnn_bias, state, d.prev_rows, dense_rows, dense_new, prev, d.fold_q, d.fold_s, d.fold_qb, d.fold_bias, dense_base, @intCast(i), vocab, cap, lparams, seeds_arr, dt)
+            else
+                try kernels.markovStepBatchSampled(g, d.rnn.w, d.rnn_bias, state, d.prev_rows, dense_rows, dense_new, prev, d.fold, d.fold_bias, dense_base, @intCast(i), vocab, cap, lparams, seeds_arr);
             state = st.state;
             prev = st.token;
             toks[i] = try g.expandDims(st.token, 1);
@@ -625,6 +720,37 @@ pub const Drafter = struct {
         const dense_rows = try g.contiguous(rows);
         const dense_new = try g.contiguous(newest);
         const dense_base = try g.contiguous(base);
+        if (fused and draws == null and steps > 0) {
+            const cap = try g.fromSlice(f32, &.{softcap}, &.{1});
+            const q8 = d.fold_q.ctx != null;
+            const step0 = try g.fromSlice(i32, &.{0}, &.{1});
+            var p = try kernels.markovRnnBatch(g, d.rnn.w, d.rnn_bias, state, d.prev_rows, dense_rows, dense_new, prev, step0);
+            var part = if (q8)
+                try kernels.markovFoldBatchQ8(g, p, d.fold_q, d.fold_s, d.fold_qb, d.fold_bias, dense_base, step0, vocab, cap, dt)
+            else
+                try kernels.markovFoldBatch(g, p, d.fold, d.fold_bias, dense_base, step0, vocab, cap);
+            for (1..steps) |i| {
+                const step = try g.fromSlice(i32, &.{@intCast(i)}, &.{1});
+                const pr = try kernels.markovPickRnnBatch(g, part, p, state, cap, d.rnn.w, d.rnn_bias, d.prev_rows, dense_rows, dense_new, step);
+                drafted[i - 1] = try g.expandDims(pr[0], 1);
+                sure[i - 1] = try g.expandDims(pr[1], 1);
+                state = pr[2];
+                p = pr[3];
+                part = if (q8)
+                    try kernels.markovFoldBatchQ8(g, p, d.fold_q, d.fold_s, d.fold_qb, d.fold_bias, dense_base, step, vocab, cap, dt)
+                else
+                    try kernels.markovFoldBatch(g, p, d.fold, d.fold_bias, dense_base, step, vocab, cap);
+            }
+            const last = try kernels.markovPickBatch(g, part, p, state, cap);
+            drafted[steps - 1] = try g.expandDims(last[0], 1);
+            sure[steps - 1] = try g.expandDims(last[1], 1);
+            return .{
+                .tokens = try g.concat(drafted[0..steps], 1),
+                .confidence = try g.concat(sure[0..steps], 1),
+                .probs = .{},
+            };
+        }
+        const base32 = if (ops.dtype(base) == .float32) base else try g.astype(base, .float32);
         var inv_temp: Array = .{};
         if (draws) |dr| {
             var inv: [max_lanes]f32 = undefined;
@@ -633,14 +759,6 @@ pub const Drafter = struct {
         }
         for (0..steps) |i| {
             const at: c_int = @intCast(i);
-            if (fused and draws == null) {
-                const st = try kernels.markovStepBatch(g, d.rnn.w, d.rnn_bias, state, d.prev_rows, dense_rows, dense_new, prev, d.fold, d.fold_bias, dense_base, at, vocab, softcap);
-                state = st.state;
-                prev = st.token;
-                drafted[i] = try g.expandDims(st.token, 1);
-                sure[i] = try g.expandDims(st.confidence, 1);
-                continue;
-            }
             const last = try g.astype(try g.reshape(try g.take(d.prev_rows, prev, 0), &.{ count, 1, rank }), dt);
             const fed = try g.concat(&.{ state, last, try g.sliceAxis(rows, 1, at, at + 1), newest }, 2);
             const p = try g.astype(try g.add(try project(g, &d.rnn, fed), d.rnn_bias), .float32);
@@ -649,7 +767,7 @@ pub const Drafter = struct {
             state = try g.add(try g.mul(keep, state), blend);
             const latent = try g.astype(try g.tanh(try g.sliceAxis(p, 2, 2 * rank, 3 * rank)), dt);
             const bias = try g.astype(try g.add(try g.matmul(latent, d.fold), d.fold_bias), .float32);
-            const logits = try g.sliceAxis(try g.add(try g.sliceAxis(base, 1, at, at + 1), bias), 2, 0, vocab);
+            const logits = try g.sliceAxis(try g.add(try g.sliceAxis(base32, 1, at, at + 1), bias), 2, 0, vocab);
             const capped = if (softcap > 0) try g.mulScalar(try g.tanh(try g.mulScalar(logits, 1.0 / softcap)), softcap) else logits;
             if (draws) |dr| {
                 const scaled = try g.mul(capped, inv_temp);
@@ -730,12 +848,13 @@ pub const Drafter = struct {
                 };
             };
             if (law == null) {
+                const base_fold = if (q8 or ops.dtype(base) == .float32) base else try g.astype(base, .float32);
                 const step0 = try g.fromSlice(i32, &.{0}, &.{1});
                 var p = try kernels.markovRnn(g, d.rnn.w, d.rnn_bias, state, d.prev_rows, dense_rows, newest, prev, step0);
                 var part = if (q8)
-                    try kernels.markovFoldQ8(g, p, d.fold_q, d.fold_s, d.fold_qb, d.fold_bias, base, step0, vocab, cap, dt)
+                    try kernels.markovFoldQ8(g, p, d.fold_q, d.fold_s, d.fold_qb, d.fold_bias, base_fold, step0, vocab, cap, dt)
                 else
-                    try kernels.markovFold(g, p, d.fold, d.fold_bias, base, step0, vocab, cap);
+                    try kernels.markovFold(g, p, d.fold, d.fold_bias, base_fold, step0, vocab, cap);
                 for (1..steps) |i| {
                     const step = try g.fromSlice(i32, &.{@intCast(i)}, &.{1});
                     const pr = try kernels.markovPickRnn(g, part, p, state, cap, d.rnn.w, d.rnn_bias, d.prev_rows, dense_rows, newest, step);
@@ -744,9 +863,9 @@ pub const Drafter = struct {
                     state = pr[2];
                     p = pr[3];
                     part = if (q8)
-                        try kernels.markovFoldQ8(g, p, d.fold_q, d.fold_s, d.fold_qb, d.fold_bias, base, step, vocab, cap, dt)
+                        try kernels.markovFoldQ8(g, p, d.fold_q, d.fold_s, d.fold_qb, d.fold_bias, base_fold, step, vocab, cap, dt)
                     else
-                        try kernels.markovFold(g, p, d.fold, d.fold_bias, base, step, vocab, cap);
+                        try kernels.markovFold(g, p, d.fold, d.fold_bias, base_fold, step, vocab, cap);
                 }
                 const last = try kernels.markovPick(g, part, p, state, cap);
                 drafted[steps - 1] = last[0];
@@ -758,6 +877,7 @@ pub const Drafter = struct {
                 };
             }
         }
+        const base32 = if (ops.dtype(base) == .float32) base else try g.astype(base, .float32);
         for (0..steps) |i| {
             const at: c_int = @intCast(i);
             const last = try g.astype(try g.reshape(try g.take(d.prev_rows, prev, 0), &.{ 1, 1, rank }), dt);
@@ -769,7 +889,7 @@ pub const Drafter = struct {
             const latent = try g.astype(try g.tanh(try g.sliceAxis(p, 2, 2 * rank, 3 * rank)), dt);
             const bias = try g.astype(try g.add(try g.matmul(latent, d.fold), d.fold_bias), .float32);
             // The soft cap is monotonic: the pick over the real rows is the capped logits'; the probability is not.
-            const logits = try g.sliceAxis(try g.add(try g.sliceAxis(base, 1, at, at + 1), bias), 2, 0, vocab);
+            const logits = try g.sliceAxis(try g.add(try g.sliceAxis(base32, 1, at, at + 1), bias), 2, 0, vocab);
             const capped = if (softcap > 0) try g.mulScalar(try g.tanh(try g.mulScalar(logits, 1.0 / softcap)), softcap) else logits;
             if (law) |l| {
                 const scaled = try g.mulScalar(capped, 1.0 / l.temperature);

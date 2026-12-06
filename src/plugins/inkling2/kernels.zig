@@ -145,7 +145,7 @@ pub var markov_rnn_kernel: Kernel = .{ .name = "msv_inkling2_markov_rnn", .ins =
 pub var markov_fold_kernel: Kernel = .{ .name = "msv_inkling2_markov_fold", .ins = &.{ "P", "FOLD", "FB", "BASE", "AT", "CAP" }, .outs = &.{ "PM", "PI", "PS" }, .source = kernelSource("plugins/inkling2/kernels/markov_fold.metal"), .header = markov_header };
 pub var markov_fold_q8_kernel: Kernel = .{ .name = "msv_inkling2_markov_fold_q8", .ins = &.{ "P", "FQ", "FS", "FQB", "FB", "BASE", "AT", "CAP", "LPARAMS" }, .outs = &.{ "PM", "PI", "PS", "GM", "SCALED" }, .source = kernelSource("plugins/inkling2/kernels/markov_fold_q8.metal"), .header = markov_header };
 pub var markov_pick_kernel: Kernel = .{ .name = "msv_inkling2_markov_pick", .ins = &.{ "PM", "PI", "PS", "P", "ST", "CAP" }, .outs = &.{ "TOKN", "CONF", "NST" }, .source = kernelSource("plugins/inkling2/kernels/markov_pick.metal"), .header = markov_header };
-pub var markov_fold_batch_kernel: Kernel = .{ .name = "msv_inkling2_markov_fold_batch", .ins = &.{ "P", "FOLD", "FB", "BASE", "AT", "CAP" }, .outs = &.{ "PM", "PI", "PS" }, .source = kernelSource("plugins/inkling2/kernels/markov_fold_batch.metal"), .header = markov_header };
+pub var markov_fold_batch_kernel: Kernel = .{ .name = "msv_inkling2_markov_fold_batch", .ins = &.{ "P", "FOLD", "FB", "BASE", "AT", "CAP", "FS", "FQB" }, .outs = &.{ "PM", "PI", "PS" }, .source = kernelSource("plugins/inkling2/kernels/markov_fold_batch.metal"), .header = markov_header };
 pub var markov_pick_batch_kernel: Kernel = .{ .name = "msv_inkling2_markov_pick_batch", .ins = &.{ "PM", "PI", "PS", "P", "ST", "CAP" }, .outs = &.{ "TOKN", "CONF", "NST" }, .source = kernelSource("plugins/inkling2/kernels/markov_pick_batch.metal"), .header = markov_header };
 pub var markov_pick_sample_kernel: Kernel = .{ .name = "msv_inkling2_markov_pick_sample", .ins = &.{ "PM", "PI", "P", "ST", "CAP", "LPARAMS", "SEEDS", "AT" }, .outs = &.{ "TOKN", "CANDS", "PROBS", "DRAW", "NST" }, .source = kernelSource("plugins/inkling2/kernels/markov_pick_sample.metal"), .header = markov_header };
 pub var markov_pick_rnn_kernel: Kernel = .{ .name = "msv_inkling2_markov_pick_rnn", .ins = &.{ "PM", "PI", "PS", "GM", "P", "ST", "CAP", "W", "B", "PREV", "ROWS", "NEW", "AT" }, .outs = &.{ "TOKN", "CONF", "NST", "PN", "LSE" }, .source = kernelSource("plugins/inkling2/kernels/markov_pick_rnn.metal"), .header = markov_header };
@@ -783,8 +783,8 @@ pub fn markovFoldQ8(g: *Graph, p: Array, fq: Array, fs: Array, fqb: Array, fold_
     const o = try launch(g, &markov_fold_q8_kernel, &.{ p, fq, fs, fqb, fold_bias, base, step, cap, step }, 5, .{
         .{ .shape = &.{groups}, .dtype = .float32 }, .{ .shape = &.{groups}, .dtype = .uint32 }, .{ .shape = &.{groups}, .dtype = .float32 }, unused, unused,
     }, groups * markov_tg, markov_tg, &.{
-        .{ "T", .{ .dtype = dt } },          .{ "R", .{ .int = rank } },      .{ "GS", .{ .int = gs } }, .{ "TG", .{ .int = markov_tg } },
-        .{ "VPT", .{ .int = markov_cols } }, .{ "VOCAB", .{ .int = vocab } }, .{ "LAW", .{ .int = 0 } },
+        .{ "T", .{ .dtype = dt } },          .{ "BT", .{ .dtype = ops.dtype(base) } }, .{ "R", .{ .int = rank } }, .{ "GS", .{ .int = gs } },
+        .{ "TG", .{ .int = markov_tg } },    .{ "VPT", .{ .int = markov_cols } },      .{ "VOCAB", .{ .int = vocab } }, .{ "LAW", .{ .int = 0 } },
     });
     return .{ o[0], o[1], o[2] };
 }
@@ -801,8 +801,8 @@ pub fn markovFoldQ8Law(g: *Graph, p: Array, fq: Array, fs: Array, fqb: Array, fo
         .{ .shape = &.{groups}, .dtype = .float32 },
         .{ .shape = &.{ 1, vocab }, .dtype = .float32 },
     }, groups * markov_tg, markov_tg, &.{
-        .{ "T", .{ .dtype = dt } },          .{ "R", .{ .int = rank } },      .{ "GS", .{ .int = gs } }, .{ "TG", .{ .int = markov_tg } },
-        .{ "VPT", .{ .int = markov_cols } }, .{ "VOCAB", .{ .int = vocab } }, .{ "LAW", .{ .int = 1 } },
+        .{ "T", .{ .dtype = dt } },          .{ "BT", .{ .dtype = ops.dtype(base) } }, .{ "R", .{ .int = rank } }, .{ "GS", .{ .int = gs } },
+        .{ "TG", .{ .int = markov_tg } },    .{ "VPT", .{ .int = markov_cols } },      .{ "VOCAB", .{ .int = vocab } }, .{ "LAW", .{ .int = 1 } },
     });
 }
 
@@ -820,40 +820,57 @@ fn foldBatchTile(b: c_int) struct { nb: c_int, vpt: c_int } {
     return .{ .nb = 8, .vpt = 2 };
 }
 
+/// Q8 tile keeps `VPT=4` (`uchar4` 32-bit loads) and `NB <= 4` (low register pressure; `fold_q` stays SLC-resident across `grid.y`).
+fn foldBatchTileQ8(b: c_int) struct { nb: c_int, vpt: c_int } {
+    if (b <= 2) return .{ .nb = 2, .vpt = 4 };
+    return .{ .nb = 4, .vpt = 4 };
+}
+
+fn launchFoldBatch(g: *Graph, p: Array, fold: Array, fs: Array, fqb: Array, fold_bias: Array, base: Array, step: Array, vocab: c_int, cap: Array, dt: Dtype, comptime q8: bool, comptime sg_out: bool) ![3]Array {
+    const b = ops.shape(p)[0];
+    const rank = ops.shape(fold)[0];
+    const gs: c_int = if (q8) @divExact(rank, ops.shape(fs)[0]) else 64;
+    const tile = if (q8) foldBatchTileQ8(b) else foldBatchTile(b);
+    const groups = @divTrunc(vocab + markov_tg * tile.vpt - 1, markov_tg * tile.vpt);
+    const nt: c_int = if (sg_out) groups * @divExact(markov_tg, 32) * 4 else groups;
+    const bg = @divTrunc(b + tile.nb - 1, tile.nb);
+    return launchGrid(g, &markov_fold_batch_kernel, &.{ p, fold, fold_bias, base, step, cap, fs, fqb }, 3, .{
+        .{ .shape = &.{ b, nt }, .dtype = .float32 },
+        .{ .shape = &.{ b, nt }, .dtype = .uint32 },
+        if (sg_out) unused else .{ .shape = &.{ b, nt }, .dtype = .float32 },
+    }, .{ groups * markov_tg, bg, 1 }, .{ markov_tg, 1, 1 }, &.{
+        .{ "T", .{ .dtype = dt } },
+        .{ "BT", .{ .dtype = ops.dtype(base) } },
+        .{ "R", .{ .int = rank } },
+        .{ "TG", .{ .int = markov_tg } },
+        .{ "VPT", .{ .int = tile.vpt } },
+        .{ "VOCAB", .{ .int = vocab } },
+        .{ "NB", .{ .int = tile.nb } },
+        .{ "SG_OUT", .{ .int = @intFromBool(sg_out) } },
+        .{ "Q8", .{ .int = @intFromBool(q8) } },
+        .{ "GS", .{ .int = gs } },
+    });
+}
+
 /// `markov_fold_batch.metal`: batched fold over `B` lanes (`P [B, 3R]`, `BASE [B, steps, V]`).
 pub fn markovFoldBatch(g: *Graph, p: Array, fold: Array, fold_bias: Array, base: Array, step: Array, vocab: c_int, cap: Array) ![3]Array {
-    const b = ops.shape(p)[0];
-    const tile = foldBatchTile(b);
-    const groups = @divTrunc(vocab + markov_tg * tile.vpt - 1, markov_tg * tile.vpt);
-    const bg = @divTrunc(b + tile.nb - 1, tile.nb);
-    return launchGrid(g, &markov_fold_batch_kernel, &.{ p, fold, fold_bias, base, step, cap }, 3, .{
-        .{ .shape = &.{ b, groups }, .dtype = .float32 },
-        .{ .shape = &.{ b, groups }, .dtype = .uint32 },
-        .{ .shape = &.{ b, groups }, .dtype = .float32 },
-    }, .{ groups * markov_tg, bg, 1 }, .{ markov_tg, 1, 1 }, &.{
-        .{ "T", .{ .dtype = ops.dtype(fold) } }, .{ "R", .{ .int = ops.shape(fold)[0] } }, .{ "TG", .{ .int = markov_tg } },
-        .{ "VPT", .{ .int = tile.vpt } },        .{ "VOCAB", .{ .int = vocab } },          .{ "NB", .{ .int = tile.nb } },
-        .{ "SG_OUT", .{ .int = 0 } },
-    });
+    return launchFoldBatch(g, p, fold, fold, fold, fold_bias, base, step, vocab, cap, ops.dtype(fold), false, false);
+}
+
+/// `markov_fold_batch.metal` (`Q8 = 1`): 8-bit group-64 batched fold over `B` lanes (54.7 MB fits in SLC).
+pub fn markovFoldBatchQ8(g: *Graph, p: Array, fq: Array, fs: Array, fqb: Array, fold_bias: Array, base: Array, step: Array, vocab: c_int, cap: Array, dt: Dtype) ![3]Array {
+    return launchFoldBatch(g, p, fq, fs, fqb, fold_bias, base, step, vocab, cap, dt, true, false);
 }
 
 /// `markov_fold_batch.metal` (`SG_OUT = 1`): emits exact top-4 candidates per simdgroup (`groups * (TG/32) * 4` per lane)
 /// so dense common-token BPE blocks retain competing candidates for top-K sampling.
 pub fn markovFoldBatchSg(g: *Graph, p: Array, fold: Array, fold_bias: Array, base: Array, step: Array, vocab: c_int, cap: Array) ![3]Array {
-    const b = ops.shape(p)[0];
-    const tile = foldBatchTile(b);
-    const groups = @divTrunc(vocab + markov_tg * tile.vpt - 1, markov_tg * tile.vpt);
-    const nt = groups * @divExact(markov_tg, 32) * 4;
-    const bg = @divTrunc(b + tile.nb - 1, tile.nb);
-    return launchGrid(g, &markov_fold_batch_kernel, &.{ p, fold, fold_bias, base, step, cap }, 3, .{
-        .{ .shape = &.{ b, nt }, .dtype = .float32 },
-        .{ .shape = &.{ b, nt }, .dtype = .uint32 },
-        unused,
-    }, .{ groups * markov_tg, bg, 1 }, .{ markov_tg, 1, 1 }, &.{
-        .{ "T", .{ .dtype = ops.dtype(fold) } }, .{ "R", .{ .int = ops.shape(fold)[0] } }, .{ "TG", .{ .int = markov_tg } },
-        .{ "VPT", .{ .int = tile.vpt } },        .{ "VOCAB", .{ .int = vocab } },          .{ "NB", .{ .int = tile.nb } },
-        .{ "SG_OUT", .{ .int = 1 } },
-    });
+    return launchFoldBatch(g, p, fold, fold, fold, fold_bias, base, step, vocab, cap, ops.dtype(fold), false, true);
+}
+
+/// `markov_fold_batch.metal` (`SG_OUT = 1, Q8 = 1`): 8-bit SLC batched fold emitting exact top-4 candidates per simdgroup.
+pub fn markovFoldBatchSgQ8(g: *Graph, p: Array, fq: Array, fs: Array, fqb: Array, fold_bias: Array, base: Array, step: Array, vocab: c_int, cap: Array, dt: Dtype) ![3]Array {
+    return launchFoldBatch(g, p, fq, fs, fqb, fold_bias, base, step, vocab, cap, dt, true, true);
 }
 
 /// `markov_pick_batch.metal`: batched pick over `B` lanes returning `{ token [B], confidence [B], state [B, 1, R] }`.
@@ -893,48 +910,58 @@ pub fn markovPickSample(g: *Graph, pm: Array, pi: Array, p: Array, state: Array,
     return .{ .token = o[0], .cands = o[1], .probs = o[2], .draw = o[3], .state = o[4] };
 }
 
-/// Batched Markov step for `B` lanes: reads `fold` once per 8 lanes. `state` `[B, 1, R]`, `rows` `[B, steps, H]`,
-/// `newest` `[B, 1, H]`, `tokens` `[B]` int32, `base` `[B, steps, V]` f32; returns `{ token [B], confidence [B], state [B, 1, R] }`.
-pub fn markovStepBatch(g: *Graph, rnn: Array, rnn_bias: Array, state: Array, prev_rows: Array, rows: Array, newest: Array, tokens: Array, fold: Array, fold_bias: Array, base: Array, at: c_int, vocab: c_int, softcap: f32) !MarkovStep {
+/// `markov_rnn.metal` for `B` lanes: returns `P [B, 3 * R]` f32.
+pub fn markovRnnBatch(g: *Graph, rnn: Array, rnn_bias: Array, state: Array, prev_rows: Array, rows: Array, newest: Array, tokens: Array, step: Array) !Array {
     const b = ops.shape(state)[0];
     const rank = @divExact(ops.shape(rnn)[0], 3);
-    const step = try g.fromSlice(i32, &.{at}, &.{1});
-    const cap = try g.fromSlice(f32, &.{softcap}, &.{1});
-    const p = (try launchGrid(g, &markov_rnn_kernel, &.{ rnn, rnn_bias, state, prev_rows, rows, newest, tokens, step }, 1, .{.{ .shape = &.{ b, 3 * rank }, .dtype = .float32 }}, .{ 32 * 3 * rank, b, 1 }, .{ 256, 1, 1 }, &.{
+    const o = try launchGrid(g, &markov_rnn_kernel, &.{ rnn, rnn_bias, state, prev_rows, rows, newest, tokens, step }, 1, .{.{ .shape = &.{ b, 3 * rank }, .dtype = .float32 }}, .{ 32 * 3 * rank, b, 1 }, .{ 256, 1, 1 }, &.{
         .{ "T", .{ .dtype = ops.dtype(rnn) } }, .{ "R", .{ .int = rank } }, .{ "H", .{ .int = ops.shape(rows)[2] } },
-    }))[0];
-    const part = try markovFoldBatch(g, p, fold, fold_bias, base, step, vocab, cap);
-    const o = try markovPickBatch(g, part, p, state, cap);
-    return .{ .token = o[0], .confidence = o[1], .state = o[2] };
+    });
+    return o[0];
 }
 
 /// Batched sampled Markov step for `B` lanes: shares one `fold` read per tile and emits a top-K sparse proposal for
 /// `sampleAndAcceptTree` (`K = markov_sample_k`, `lparams` `[B, 4]` `{ temp, top_k, top_p, min_p }`).
 pub fn markovStepBatchSampled(g: *Graph, rnn: Array, rnn_bias: Array, state: Array, prev_rows: Array, rows: Array, newest: Array, tokens: Array, fold: Array, fold_bias: Array, base: Array, at: c_int, vocab: c_int, cap: Array, lparams: Array, seeds: Array) !MarkovSampledStep {
-    const b = ops.shape(state)[0];
-    const rank = @divExact(ops.shape(rnn)[0], 3);
     const step = try g.fromSlice(i32, &.{at}, &.{1});
-    const p = (try launchGrid(g, &markov_rnn_kernel, &.{ rnn, rnn_bias, state, prev_rows, rows, newest, tokens, step }, 1, .{.{ .shape = &.{ b, 3 * rank }, .dtype = .float32 }}, .{ 32 * 3 * rank, b, 1 }, .{ 256, 1, 1 }, &.{
-        .{ "T", .{ .dtype = ops.dtype(rnn) } }, .{ "R", .{ .int = rank } }, .{ "H", .{ .int = ops.shape(rows)[2] } },
-    }))[0];
+    const p = try markovRnnBatch(g, rnn, rnn_bias, state, prev_rows, rows, newest, tokens, step);
     const part = try markovFoldBatchSg(g, p, fold, fold_bias, base, step, vocab, cap);
     return markovPickSample(g, part[0], part[1], p, state, cap, lparams, seeds, step, markov_sample_k);
 }
 
-/// `markov_pick_rnn.metal`: fused pick of step `at - 1` + RNN projection of step `at` in one launch.
-pub fn markovPickRnn(g: *Graph, part: [3]Array, p: Array, state: Array, cap: Array, rnn: Array, rnn_bias: Array, prev_rows: Array, rows: Array, newest: Array, next_step: Array) ![4]Array {
-    const rank = @divExact(ops.shape(p)[0], 3);
-    const o = try launch(g, &markov_pick_rnn_kernel, &.{ part[0], part[1], part[2], part[0], p, state, cap, rnn, rnn_bias, prev_rows, rows, newest, next_step }, 5, .{
-        .{ .shape = &.{1}, .dtype = .int32 },
-        .{ .shape = &.{1}, .dtype = .float32 },
-        .{ .shape = &.{ 1, 1, rank }, .dtype = ops.dtype(state) },
-        .{ .shape = &.{3 * rank}, .dtype = .float32 },
+/// Batched sampled Markov step with 8-bit group-64 quantized fold (54.7 MB fits in SLC).
+pub fn markovStepBatchSampledQ8(g: *Graph, rnn: Array, rnn_bias: Array, state: Array, prev_rows: Array, rows: Array, newest: Array, tokens: Array, fq: Array, fs: Array, fqb: Array, fold_bias: Array, base: Array, at: c_int, vocab: c_int, cap: Array, lparams: Array, seeds: Array, dt: Dtype) !MarkovSampledStep {
+    const step = try g.fromSlice(i32, &.{at}, &.{1});
+    const p = try markovRnnBatch(g, rnn, rnn_bias, state, prev_rows, rows, newest, tokens, step);
+    const part = try markovFoldBatchSgQ8(g, p, fq, fs, fqb, fold_bias, base, step, vocab, cap, dt);
+    return markovPickSample(g, part[0], part[1], p, state, cap, lparams, seeds, step, markov_sample_k);
+}
+
+fn launchPickRnn(g: *Graph, part: [3]Array, p: Array, state: Array, cap: Array, rnn: Array, rnn_bias: Array, prev_rows: Array, rows: Array, newest: Array, next_step: Array, comptime batched: bool) ![4]Array {
+    const b: c_int = if (batched) ops.shape(state)[0] else 1;
+    const rank = @divExact(ops.shape(p)[if (batched) 1 else 0], 3);
+    const pn_out: Out = if (batched) .{ .shape = &.{ b, 3 * rank }, .dtype = .float32 } else .{ .shape = &.{3 * rank}, .dtype = .float32 };
+    const o = try launchGrid(g, &markov_pick_rnn_kernel, &.{ part[0], part[1], part[2], part[0], p, state, cap, rnn, rnn_bias, prev_rows, rows, newest, next_step }, 5, .{
+        .{ .shape = &.{b}, .dtype = .int32 },
+        .{ .shape = &.{b}, .dtype = .float32 },
+        .{ .shape = &.{ b, 1, rank }, .dtype = ops.dtype(state) },
+        pn_out,
         unused,
-    }, 32 * 3 * rank, 256, &.{
+    }, .{ 32 * 3 * rank, b, 1 }, .{ 256, 1, 1 }, &.{
         .{ "T", .{ .dtype = ops.dtype(state) } }, .{ "R", .{ .int = rank } },   .{ "H", .{ .int = ops.shape(rows)[2] } },
-        .{ "LAW", .{ .int = 0 } },                .{ "DO_RNN", .{ .int = 1 } },
+        .{ "LAW", .{ .int = 0 } },                .{ "DO_RNN", .{ .int = 1 } }, .{ "BATCHED", .{ .int = @intFromBool(batched) } },
     });
     return .{ o[0], o[1], o[2], o[3] };
+}
+
+/// `markov_pick_rnn.metal`: fused pick of step `at - 1` + RNN projection of step `at` in one launch.
+pub fn markovPickRnn(g: *Graph, part: [3]Array, p: Array, state: Array, cap: Array, rnn: Array, rnn_bias: Array, prev_rows: Array, rows: Array, newest: Array, next_step: Array) ![4]Array {
+    return launchPickRnn(g, part, p, state, cap, rnn, rnn_bias, prev_rows, rows, newest, next_step, false);
+}
+
+/// `markov_pick_rnn.metal` (`BATCHED=1`): fused pick of step `at - 1` + RNN projection of step `at` across `B` lanes.
+pub fn markovPickRnnBatch(g: *Graph, part: [3]Array, p: Array, state: Array, cap: Array, rnn: Array, rnn_bias: Array, prev_rows: Array, rows: Array, newest: Array, next_step: Array) ![4]Array {
+    return launchPickRnn(g, part, p, state, cap, rnn, rnn_bias, prev_rows, rows, newest, next_step, true);
 }
 
 /// `markov_pick_rnn.metal` (`LAW=1`): reduces Gumbel-max pick + softmax LSE, optionally running next-step RNN (`do_rnn`).
@@ -948,7 +975,7 @@ pub fn markovPickRnnLaw(g: *Graph, part: [4]Array, p: Array, state: Array, cap: 
         .{ .shape = &.{1}, .dtype = .float32 },
     }, if (do_rnn) 32 * 3 * rank else 256, 256, &.{
         .{ "T", .{ .dtype = ops.dtype(state) } }, .{ "R", .{ .int = rank } },                      .{ "H", .{ .int = ops.shape(rows)[2] } },
-        .{ "LAW", .{ .int = 1 } },                .{ "DO_RNN", .{ .int = @intFromBool(do_rnn) } },
+        .{ "LAW", .{ .int = 1 } },                .{ "DO_RNN", .{ .int = @intFromBool(do_rnn) } }, .{ "BATCHED", .{ .int = 0 } },
     });
 }
 
