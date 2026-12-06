@@ -16,7 +16,7 @@ curl http://localhost:11234/v1/chat/completions \
   }'
 ```
 
-Supports `messages`, `max_tokens`, `temperature`, `top_p`, `top_k`, `stream`, `stream_options`, `tools`, `response_format`, `repetition_penalty`, `presence_penalty`, `logprobs` / `top_logprobs`, `reasoning_effort` / `enable_thinking` / `reasoning_budget_tokens`, plus per-request `kv_quant`, `kv_attn_mode` and `suppress_cjk` overrides. Messages can include `image_url` content blocks (base64 or URL) for vision-capable models. Usage always carries `prompt_tokens_details.cached_tokens`, and `completion_tokens_details.reasoning_tokens` when the reply reasoned (streamed on the `stream_options.include_usage` chunk). A reply cut short because the model went in circles reports `finish_details: {"type": "repetition_loop"}` beside `finish_reason`.
+Supports `messages`, `max_tokens`, `temperature`, `top_p`, `top_k`, `stream`, `stream_options`, `tools`, `response_format`, `repetition_penalty`, `presence_penalty`, `logprobs` / `top_logprobs`, `reasoning_effort` / `enable_thinking` / `reasoning_budget_tokens`, plus per-request `kv_quant`, `kv_attn_mode`, `suppress_cjk` and `loop_depth` overrides. Messages can include `image_url` content blocks (base64 or URL) for vision-capable models. Usage always carries `prompt_tokens_details.cached_tokens`, and `completion_tokens_details.reasoning_tokens` when the reply reasoned (streamed on the `stream_options.include_usage` chunk). A reply cut short because the model went in circles reports `finish_details: {"type": "repetition_loop"}` beside `finish_reason`.
 
 `"suppress_cjk": true` keeps every token that writes CJK (Han, kana, Hangul, CJK punctuation, fullwidth forms) out of sampling, drafts included, on `/v1/messages`, `/v1/responses` and `/v1/completions` too. A non-boolean is a 400, `null` leaves it off, and a model whose engine samples elsewhere (GGUF, Neural Engine) refuses it by name.
 
@@ -47,6 +47,25 @@ prompt has read for as long as the priority requests it already hosted plus this
 tokens): the long prompt keeps at least half its speed, and a shorter one never hosts it. A small request arriving
 meanwhile waits for it, up to about eight chunks. `--prefill-decode-share 0` turns it off with the rest of the
 chunk-boundary admission; any other value of the header is a normal request.
+
+### Dynamic loop depth
+
+On models loaded with a looped-depth sidecar (`T_max >= 2`), `POST /v1/chat/completions`, `POST /v1/messages`, and `POST /v1/responses` accept an optional integer `"loop_depth"` (`1..T_max`) to pick how many core loop passes that request runs (`1` runs stock without looping; `T_max` runs the loaded default). `loop_depth` is never passed into `chat_template_kwargs` or the formatted prompt, and non-default depths (`1..T_max - 1`) bypass the prefix cache.
+
+When `"loop_depth"` is omitted or `null`, the server maps the request's effort / thinking signal to a depth by default (explicit `"loop_depth"` always wins; a non-null effort word takes precedence over an explicit thinking opt-out):
+
+| Signal (exact lowercase effort word or explicit opt-out) | Resolved depth `T` |
+|---|---|
+| `"none"`, `"off"`, `"minimal"`, `"low"` | `1` |
+| `"medium"` | `min(2, T_max)` |
+| `"high"`, `"xhigh"`, `"max"`, `"ultra"`, unknown word, or omitted | `T_max` (loaded default) |
+| Explicit thinking opt-out (`enable_thinking: false`, `thinking` off, or `reasoning` off) with no effort word | `1` |
+
+Validation (`400 Bad Request`): `"loop_depth"` must be a JSON integer (or `null`/omitted) within `1..T_max`. Strings, floats, booleans, arrays, objects, overflowing numbers, or out-of-range values return `400`:
+- Looped model (`T_max >= 2`): `"loop_depth must be an integer between 1 and <T_max>"`.
+- Non-looped model (`T_max <= 1`): `"loop_depth": 1` is accepted (stock); `> 1` returns `"loop_depth > 1 requires a loaded loop adapter"`, and `< 1` or non-integer returns `"loop_depth must be an integer between 1 and 1"`.
+
+Live model setting: `"loop_effort_depth"` (boolean, default `true`; absent, `null`, or non-boolean keeps mapping enabled) in `~/.mlx-serve/model-settings.json` (and the macOS **Model Settings** toggle **Map effort to loop count**) is read live per request without reloading the model. Setting `"loop_effort_depth": false` disables automatic effort and thinking-opt-out mapping so requests stay at `T_max` unless they specify `"loop_depth"` explicitly.
 
 ## POST /v1/messages (Anthropic)
 

@@ -75,6 +75,7 @@ attention past `indexer_budget`, an in-checkpoint MTP layer, a Qwen3-VL tower. P
 
 - MTP specifics: the head projects only the consumed row (`Qwen4MtpProject`) and rides the slot's M-RoPE table on image turns; the grouped-expert NAX tile is a LOSS; solo greedy rounds pad the head history and pre-draft lazily, lagging one round at auto depth BY DESIGN.
 - Looped-depth sidecar (`loop_adapter_mlx.json` + `.safetensors` in `<model>/loop/` or `--loop`): `totalVisits` sizes `KVCache`/`SSMCacheEntry`, `forwardQwen4With` flushes `pending` HC before core entry/mixers/exit and applies `LoopCD-Hidden` on final core exit when `cd_omega > 0`; `T = 1` runs stock, `T >= 2` disables batched decode, grouped MTP verify, and distributed split (in-checkpoint MTP runs solo with visit-sized warmup and final-pass tap capture).
+  Per-request `loop_depth` (`1..=T_max`, `0` = loaded default) threads through `abi.Forward`/`ForwardCtx` without mutating `LoopRuntime`; non-default depths set `Slot.cache_variant` to bypass prefix cache.
 
 ## Nulls (measured, reverted)
 
