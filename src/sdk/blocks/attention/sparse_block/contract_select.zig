@@ -70,9 +70,11 @@ const Select = struct {
     pub fn geometry(self: *const Select, shape: Shape) ?metal.Geometry {
         if (shape.rows < 1 or shape.k < 1 or shape.k > shape.n) return null;
         const rows: c_int = @intCast(shape.rows);
+        const nb: c_int = @intCast(shape.n);
         const k: c_int = @intCast(shape.k);
+        const nax = select.qsaSelectNaxAvailable();
         const tg: c_int = switch (self.mode) {
-            .single => select.qsaSelectTgFor(rows),
+            .single => select.qsaSelectTgForSheet(rows, nb, nax),
             .local => SLICE_TG,
             .merge => select.QSA_SELECT_TG_DEFAULT,
         };
@@ -82,7 +84,7 @@ const Select = struct {
         g.int("TGS", tg);
         g.int("K", k);
         g.int("DIGITS", select.qsaSelectDigitBits(rows));
-        g.int("COMPACT", if (self.mode == .single) select.qsaSelectCompactFor(rows, @intCast(shape.n)) else 0);
+        g.int("COMPACT", if (self.mode == .single) select.qsaSelectCompactFor(rows, nb, nax) else 0);
         return g;
     }
 
@@ -257,7 +259,7 @@ test "kernel contract sparse_block: qsa_select's declared launches, chained, are
     const a = std.testing.allocator;
     var single = Select.init(a, .single);
     defer single.deinit();
-    for ([_]Shape{ .{ .rows = 1, .n = 700, .k = KB }, .{ .rows = 64, .n = 2048, .k = KB } }) |shape| {
+    for ([_]Shape{ .{ .rows = 1, .n = 700, .k = KB }, .{ .rows = 64, .n = 2048, .k = KB }, .{ .rows = 256, .n = 40960, .k = KB } }) |shape| {
         try std.testing.expect(try single.prepare(shape, .random, 5));
         try single.run();
         const ours = try a.dupe(u8, single.rig.outputBytes());

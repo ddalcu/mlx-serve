@@ -10,6 +10,7 @@ const attn256MaxDiff = @import("../attn256.zig").attn256MaxDiff;
 const OneShotBits = @import("one_shot.zig").OneShotBits;
 const qsaWidthBucket = @import("one_shot.zig").widthBucket;
 const Blocks = @import("params.zig").Blocks;
+const verifyQmmNaxAvailable = @import("../../linear/verify_qmm_nax.zig").verifyQmmNaxAvailable;
 const ops = @import("../../../../mlx/ops.zig");
 const Graph = ops.Graph;
 const testing = std.testing;
@@ -58,15 +59,22 @@ pub const QSA_SELECT_SPLIT_MERGE_SOURCE = std.fmt.comptimePrint("{s}{s}{s}", .{ 
 pub const QSA_SELECT_TG_DEFAULT: c_int = 1024;
 pub var qsa_select_tg_override: ?c_int = null;
 
-// A row's threadgroup is a per-shape choice: very wide prefill chunks (>=1024 rows) run
-// more rows concurrently at 256 threads; long-context chunks (64..1023 rows, e.g. 512 rows
-// at 512K and 256 rows at 1M) use 512 threads so DRAM walks stay saturated; decode widths
-// keep 1024 (the split kernels size their own slices). Outputs are identical at every width.
+// A row's threadgroup is a per-shape choice: the wide passes of a prefill chunk run more
+// rows concurrently at 256 threads, a narrow pass wants 512, and the decode widths keep
+// 1024 (the split kernels size their own slices). Outputs are identical at every width.
 pub fn qsaSelectTgFor(rows: c_int) c_int {
     if (qsa_select_tg_override) |forced| return forced;
-    if (rows >= 1024) return 256;
+    if (rows >= 256) return 256;
     if (rows >= 64) return 512;
     return QSA_SELECT_TG_DEFAULT;
+}
+
+/// Long-context NAX compact sheets (nb >= QSA_SELECT_COMPACT_MIN_NB, 64..1023 rows) use 512
+/// threads so DRAM walks stay saturated; shorter contexts and non-NAX chips keep `qsaSelectTgFor`.
+pub fn qsaSelectTgForSheet(rows: c_int, nb: c_int, nax: bool) c_int {
+    if (qsa_select_tg_override) |forced| return forced;
+    if (qsaSelectCompactFor(rows, nb, nax) != 0 and rows >= 64 and rows < 1024) return 512;
+    return qsaSelectTgFor(rows);
 }
 
 var qsa_select_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
@@ -93,13 +101,16 @@ fn getQsaSelectKernel() !mlx.mlx_fast_metal_kernel {
     return kernel;
 }
 
-/// Minimum pooled block count where early threadgroup compaction engages on 11-bit prefill
-/// sheets (~160K context at block size 4, where the f32 score sheet spills L2 into DRAM and
-/// trading half the threadgroups/core for 2 DRAM passes instead of 4 becomes a net win).
+/// Minimum pooled block count where early threadgroup compaction engages on NAX 11-bit
+/// prefill sheets (~160K context at block size 4, where the f32 score sheet spills L2).
 pub const QSA_SELECT_COMPACT_MIN_NB: c_int = 40960;
 
-pub fn qsaSelectCompactFor(rows: c_int, nb: c_int) c_int {
-    return if (qsaSelectDigitBits(rows) != 8 and nb >= QSA_SELECT_COMPACT_MIN_NB) 1 else 0;
+pub fn qsaSelectCompactFor(rows: c_int, nb: c_int, nax: bool) c_int {
+    return if (nax and qsaSelectDigitBits(rows) != 8 and nb >= QSA_SELECT_COMPACT_MIN_NB) 1 else 0;
+}
+
+pub fn qsaSelectNaxAvailable() bool {
+    return verifyQmmNaxAvailable();
 }
 
 /// Keyed on what the config reads: output `[1, rows, kb]`, grid `(tg, rows, 1)`, templates
@@ -146,9 +157,10 @@ pub fn qsaSelectTopBlocks(
     }
 
     const kernel = getQsaSelectKernel() catch return null;
-    const tg = qsaSelectTgFor(rows);
+    const nax = verifyQmmNaxAvailable();
+    const tg = qsaSelectTgForSheet(rows, nb, nax);
     const digits = qsaSelectDigitBits(rows);
-    const compact = qsaSelectCompactFor(rows, nb);
+    const compact = qsaSelectCompactFor(rows, nb, nax);
     const key = QsaSelectCfgKey{ .rows = rows, .k = kb, .tg = tg, .digits = digits, .compact = compact };
     const sel_cfgs: [1]mlx.mlx_fast_metal_kernel_config = qsa_select_cfgs.get(key) orelse blk: {
         const config = mlx.mlx_fast_metal_kernel_config_new();
@@ -1270,9 +1282,20 @@ test "qsa select tg policy: a pure function of rows, forced width wins" {
     qsa_select_tg_override = null;
     try testing.expectEqual(@as(c_int, 256), qsaSelectTgFor(4096));
     try testing.expectEqual(@as(c_int, 256), qsaSelectTgFor(1024));
-    try testing.expectEqual(@as(c_int, 512), qsaSelectTgFor(512));
-    try testing.expectEqual(@as(c_int, 512), qsaSelectTgFor(256));
+    try testing.expectEqual(@as(c_int, 256), qsaSelectTgFor(256));
+    try testing.expectEqual(@as(c_int, 512), qsaSelectTgFor(255));
     try testing.expectEqual(@as(c_int, 512), qsaSelectTgFor(64));
+    // Compact mode and 512-thread long-context width require both NAX and nb >= 40960.
+    try testing.expectEqual(@as(c_int, 0), qsaSelectCompactFor(256, 40959, true));
+    try testing.expectEqual(@as(c_int, 1), qsaSelectCompactFor(256, 40960, true));
+    try testing.expectEqual(@as(c_int, 0), qsaSelectCompactFor(256, 40960, false));
+    try testing.expectEqual(@as(c_int, 0), qsaSelectCompactFor(8, 65536, true));
+    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(256, 40959, true));
+    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(512, 40959, true));
+    try testing.expectEqual(@as(c_int, 512), qsaSelectTgForSheet(256, 40960, true));
+    try testing.expectEqual(@as(c_int, 512), qsaSelectTgForSheet(512, 40960, true));
+    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(1024, 40960, true));
+    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(256, 40960, false));
     try testing.expectEqual(@as(c_int, 1024), qsaSelectTgFor(63));
     try testing.expectEqual(@as(c_int, 1024), qsaSelectTgFor(16));
     try testing.expectEqual(@as(c_int, 1024), qsaSelectTgFor(1));
