@@ -774,12 +774,14 @@ pub fn binary(r: *Renderer, op: ast.BinOp, a: Value, b: Value) Failure!Value {
                     const rt = try markupOperand(r, b);
                     return .{ .markup = try joined(r, &.{ l, rt }) };
                 }
-                return .{ .string = try joined(r, &.{ a.string, b.string }) };
+                try r.charge(a.string.bytes.len + b.string.bytes.len);
+                var out = try r.textAfter(a.string);
+                try out.append(r.arena, b.string);
+                r.tail = out;
+                return .{ .string = out.str() };
             }
-            if (a == .list and b == .list and a.list.kind == b.list.kind and (a.list.kind == .list or a.list.kind == .tuple)) {
-                const items = try std.mem.concat(r.arena, Value, &.{ a.list.items.items, b.list.items.items });
-                return r.newList(items, a.list.kind);
-            }
+            if (a == .list and b == .list and a.list.kind == b.list.kind and (a.list.kind == .list or a.list.kind == .tuple))
+                return concatLists(r, a.list, b.list.items.items);
         },
         .mul => {
             const seq, const n_v = if (asInt(b) != null) .{ a, b } else .{ b, a };
@@ -811,6 +813,30 @@ fn joined(r: *Renderer, parts: []const Str) Failure!Str {
     var out: value.Builder = .{};
     for (parts) |p| try out.append(r.arena, p);
     return out.str();
+}
+
+/// `a + tail` as a new list. The render arena frees nothing, so copying `a` on every `x = x + [y]` of a loop would
+/// make the render's memory quadratic in the loop's length (a chat template collecting its messages). When `a`
+/// owns spare room past its items, the new list takes that room and `a` gives it up: `a` keeps seeing only its own
+/// items, and a later `a.append` or `a + ...` copies, because `a` no longer has room.
+fn concatLists(r: *Renderer, a: *value.List, tail: []const Value) Failure!Value {
+    @setRuntimeSafety(true);
+    const n = a.items.items.len;
+    const len = n + tail.len;
+    var items: std.ArrayListUnmanaged(Value) = .empty;
+    if (a.items.capacity - n >= tail.len) {
+        items.items = a.items.items.ptr[0..len];
+        items.capacity = a.items.capacity;
+        a.items.capacity = n;
+    } else {
+        items = try .initCapacity(r.arena, len + len / 2);
+        items.appendSliceAssumeCapacity(a.items.items);
+        items.items.len = len;
+    }
+    @memcpy(items.items[n..], tail);
+    const l = try r.arena.create(value.List);
+    l.* = .{ .kind = a.kind, .items = items };
+    return .{ .list = l };
 }
 
 // ── Generators ──
@@ -2092,7 +2118,10 @@ fn strftimeNow(r: *Renderer, fmt: []const u8) Failure![]const u8 {
     }
     const fmt_z = try r.arena.dupeSentinel(u8, fmt, 0);
     const max_buf: usize = r.limits.max_string +| 1;
-    var size: usize = @min(256 +| fmt.len *| 8, max_buf);
+    // C's 0 means "did not fit" and also "the time formats to nothing" (`%p` where the locale has no AM/PM).
+    // CPython tells them apart the same way: a buffer of 256 bytes per format byte that still yields 0 is ''.
+    const python_cap = 256 *| fmt.len;
+    var size: usize = @min(1024, max_buf);
     while (true) {
         const buf = try r.arena.alloc(u8, size);
         const n = c_time.strftime(buf.ptr, buf.len, fmt_z.ptr, &tm);
@@ -2100,8 +2129,9 @@ fn strftimeNow(r: *Renderer, fmt: []const u8) Failure![]const u8 {
             try r.charge(n);
             return buf[0..n];
         }
+        if (size >= python_cap) return "";
         if (size >= max_buf) break;
-        size = @min(size *| 4, max_buf);
+        size = @min(size *| 2, max_buf);
     }
     return r.fail("strftime_now: the formatted time exceeds the render's limit", .{});
 }

@@ -192,6 +192,9 @@ pub const Str = struct {
 pub const Builder = struct {
     bytes: std.ArrayListUnmanaged(u8) = .empty,
     runs: std.ArrayListUnmanaged(Run) = .empty,
+    /// The leading runs a string already handed out references (`Renderer.textAfter`): they are never extended,
+    /// so a byte appended with the last one's origin starts a run of its own.
+    sealed: usize = 0,
 
     pub fn append(self: *Builder, gpa: Allocator, piece: Str) error{OutOfMemory}!void {
         @setRuntimeSafety(true);
@@ -256,7 +259,7 @@ pub const Builder = struct {
     fn markTo(self: *Builder, gpa: Allocator, end: usize, origin: Origin) error{OutOfMemory}!void {
         @setRuntimeSafety(true);
         const runs = self.runs.items;
-        if (runs.len > 0 and runs[runs.len - 1].origin == origin) {
+        if (runs.len > self.sealed and runs[runs.len - 1].origin == origin) {
             runs[runs.len - 1].end = end;
             return;
         }
@@ -448,7 +451,8 @@ pub const Method = enum {
     keys,
     values,
     items,
-    // list: jinja.cpp's, not the sandbox's (which refuses a mutator).
+    // list: `append` alone, because chat templates in the wild call it. The sandbox refuses every list mutator, and
+    // so does this engine for the rest: `pop`, `extend`, `insert` and the others read as undefined.
     append,
 };
 
@@ -1268,7 +1272,7 @@ test "template value: the stable sort survives a comparator that lies or fails, 
     }
 }
 
-test "M-45: Str.originOf binary searches runs and originOfFrom scans monotonically in linear work" {
+test "Str.originOf binary searches runs and originOfFrom scans monotonically in linear work" {
     @setRuntimeSafety(true);
     const a = testing.allocator;
     const n_runs: usize = 2000;

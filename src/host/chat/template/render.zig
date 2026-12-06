@@ -106,6 +106,8 @@ pub const Renderer = struct {
     largest_string: usize = 0,
     /// When set, `strftime_now` formats this UTC timestamp instead of the local wall clock.
     now_unix: ?i64 = null,
+    /// The builder of the last string a concatenation made, while nothing has taken it (`textAfter`).
+    tail: value.Builder = .{},
 
     pub fn fail(self: *Renderer, comptime fmt: []const u8, args: anytype) Failure {
         @setRuntimeSafety(true);
@@ -169,6 +171,26 @@ pub const Renderer = struct {
         try self.charge(text.bytes.len);
         if (self.out.bytes.items.len + text.bytes.len > self.limits.max_string) return self.fail("the render builds more text than its limit", .{});
         try self.out.append(self.arena, text);
+    }
+
+    /// A builder that starts with `head`. The render arena frees nothing, so copying `head` on every `x = x ~ y`
+    /// of a loop would make the render's memory quadratic in the loop's length. When `head` is the last string a
+    /// concatenation made, this takes that string's builder instead: `head` keeps seeing only its own bytes, its
+    /// runs are sealed, and a second concatenation onto `head` copies, because the builder is gone.
+    pub fn textAfter(self: *Renderer, head: Str) error{OutOfMemory}!value.Builder {
+        @setRuntimeSafety(true);
+        const t = self.tail.str();
+        if (head.bytes.len > 0 and head.bytes.ptr == t.bytes.ptr and head.bytes.len == t.bytes.len and
+            head.origin == t.origin and head.runs.len == t.runs.len and (head.runs.len == 0 or head.runs.ptr == t.runs.ptr))
+        {
+            var b = self.tail;
+            self.tail = .{};
+            b.sealed = head.runs.len;
+            return b;
+        }
+        var b: value.Builder = .{};
+        try b.append(self.arena, head);
+        return b;
     }
 
     pub fn newList(self: *Renderer, items: []const Value, kind: value.List.Kind) Failure!Value {
@@ -582,13 +604,14 @@ pub const Renderer = struct {
             },
             .concat => |parts| blk: {
                 var buf: value.Builder = .{};
-                for (parts) |p| {
+                for (parts, 0..) |p, i| {
                     const v = try self.eval(p, frame);
                     const s = try self.toText(v);
                     try self.scan(s.bytes.len);
                     try self.charge(buf.bytes.items.len + s.bytes.len);
-                    try buf.append(self.arena, s);
+                    if (i == 0) buf = try self.textAfter(s) else try buf.append(self.arena, s);
                 }
+                self.tail = buf;
                 break :blk .{ .string = buf.str() };
             },
             .compare => |c| try self.evalCompare(c, frame),

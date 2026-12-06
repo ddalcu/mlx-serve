@@ -563,6 +563,39 @@ test "template: a loop's iterations reuse their scope, so memory follows what th
     try testing.expectEqualStrings("ok", out);
 }
 
+test "template: a loop that grows a list or a string by concatenation uses memory linear in its length" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var diag = Diagnostic{};
+    const limits: Limits = .{ .max_memory = 16 << 20 };
+    try testing.expectEqualStrings("20000 19999", try renderForTest(arena.allocator(), "{% set ns = namespace(xs=[]) %}{% for i in range(20000) %}{% set ns.xs = ns.xs + [i] %}{% endfor %}{{ ns.xs|length }} {{ ns.xs[-1] }}", "[]", "{}", limits, &diag));
+    try testing.expectEqualStrings("80000", try renderForTest(arena.allocator(), "{% set ns = namespace(s='') %}{% for i in range(20000) %}{% set ns.s = ns.s ~ 'abcd' %}{% endfor %}{{ ns.s|length }}", "[]", "{}", limits, &diag));
+    try testing.expectEqualStrings("80000", try renderForTest(arena.allocator(), "{% set ns = namespace(s='') %}{% for i in range(20000) %}{% set ns.s = ns.s + 'abcd' %}{% endfor %}{{ ns.s|length }}", "[]", "{}", limits, &diag));
+}
+
+test "template: a value another concatenation grew keeps its own items and text" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var diag = Diagnostic{};
+    const cases = [_][2][]const u8{
+        .{ "{% set a = [1, 2] %}{% set b = a + [3] %}{% set c = a + [4] %}{{ a }} {{ b }} {{ c }}", "[1, 2] [1, 2, 3] [1, 2, 4]" },
+        .{ "{% set a = [1, 2] %}{% set b = a + [3] %}{% set _ = a.append(9) %}{% set c = b + [5] %}{{ a }} {{ b }} {{ c }}", "[1, 2, 9] [1, 2, 3] [1, 2, 3, 5]" },
+        .{ "{% set a = [1] %}{% set b = a + a %}{% set c = b + b %}{{ a }} {{ b }} {{ c }}", "[1] [1, 1] [1, 1, 1, 1]" },
+        .{ "{% set a = 'x' ~ 'y' %}{% set b = a ~ '1' %}{% set c = a ~ '2' %}{{ a }} {{ b }} {{ c }}", "xy xy1 xy2" },
+        .{ "{% set a = 'x' ~ 'y' %}{% set b = a ~ (a ~ '1') %}{{ a }} {{ b }}", "xy xyxy1" },
+    };
+    for (cases) |c| try testing.expectEqualStrings(c[1], try renderForTest(arena.allocator(), c[0], "[]", "{}", .{}, &diag));
+}
+
+test "template: lstrip_blocks strips only spaces and tabs before a block tag, as Jinja2 does" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var diag = Diagnostic{};
+    try testing.expectEqualStrings("a\nx", try renderForTest(arena.allocator(), "a\n \t{% if true %}x{% endif %}", "[]", "{}", .{}, &diag));
+    try testing.expectEqualStrings("a\n\x0cx", try renderForTest(arena.allocator(), "a\n\x0c{% if true %}x{% endif %}", "[]", "{}", .{}, &diag));
+    try testing.expectEqualStrings("a\n\u{a0}x", try renderForTest(arena.allocator(), "a\n\u{a0}{% if true %}x{% endif %}", "[]", "{}", .{}, &diag));
+}
+
 test "template: a macro kept past the scope that defined it renders, never reads a dead frame" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -766,8 +799,7 @@ test "template: a render at every depth limit at once returns on a request threa
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     // 100 macro calls (the whole call depth), and at the bottom an expression nested to the parser's limit printing
-    // a value nested near the value limit. Measured peak: about 0.9 MiB of the 16 MiB a request thread has, and 4.7 MiB
-    // in a Debug build, whose frames are several times larger.
+    // a value nested near the value limit. A Debug build's frames are several times larger, so it gets a larger share.
     const stack_share: usize = if (@import("builtin").mode == .debug) 2 else 4;
     const deep_value = try repeated(arena, "{\"d\": ", "[", 500, try repeated(arena, "1", "]", 500, "}"));
     var nesting: usize = parser.max_nesting;
@@ -907,6 +939,9 @@ test "template: every string builtin keeps each byte's origin, the template's an
         .{ .tpl = "<{{ c }}>", .want = "<«xy»>" },
         .{ .tpl = "{{ '<' ~ c ~ '>' }}", .want = "<«xy»>", .covers = &.{"~"} },
         .{ .tpl = "{{ '<' + c + '>' }}", .want = "<«xy»>", .covers = &.{"+"} },
+        .{ .tpl = "{% set ns = namespace(s='<') %}{% for i in range(3) %}{% set ns.s = ns.s ~ c ~ '-' %}{% endfor %}{{ ns.s }}", .want = "<«xy»-«xy»-«xy»-" },
+        .{ .tpl = "{% set a = '<' ~ c %}{% set b = a ~ c %}{% set d = a ~ '>' %}{{ a }}|{{ b }}|{{ d }}", .want = "<«xy»|<«xyxy»|<«xy»>" },
+        .{ .tpl = "{% set a = c ~ '<' %}{% set b = a + '>' %}{% set d = a + c %}{{ a }}|{{ b }}|{{ d }}", .want = "«xy»<|«xy»<>|«xy»<«xy»" },
         .{ .tpl = "{{ c * 2 }}", .want = "«xyxy»", .covers = &.{"*"} },
         .{ .tpl = "{{ '<%s>' % c }}", .want = "<«xy»>", .covers = &.{"%"} },
         .{ .tpl = "{{ '<%s>'|format(c) }}", .want = "<«xy»>", .covers = &.{"format"} },

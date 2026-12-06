@@ -74,7 +74,7 @@ pub const Lexer = struct {
                 text = rstripSpace(text);
             } else if (sign != '+' and kind != '{') {
                 const l_pos = if (std.mem.lastIndexOfScalar(u8, text, '\n')) |nl| nl + 1 else 0;
-                if ((l_pos > 0 or line_starting) and l_pos < text.len and allSpace(text[l_pos..])) text = text[0..l_pos];
+                if ((l_pos > 0 or line_starting) and l_pos < text.len and std.mem.trimStart(u8, text[l_pos..], " \t").len == 0) text = text[0..l_pos];
             }
             if (text.len > 0) try self.emit(.data, text, self.pos);
             const body = open + 2 + @intFromBool(sign != 0);
@@ -429,11 +429,6 @@ pub fn rstripSpace(s: []const u8) []const u8 {
         } else break;
     }
     return s[0..end];
-}
-
-fn allSpace(s: []const u8) bool {
-    @setRuntimeSafety(true);
-    return skipSpace(s, 0) == s.len;
 }
 
 pub fn tokenize(arena: Allocator, src: []const u8, err: *SyntaxError) Error![]const Token {
