@@ -4029,24 +4029,15 @@ test "inkling2 draft: stepGroupBundled matches plain decode on the release pack"
         var outs: [B]abi.ForwardOut = @splat(.{});
         var h_arr: [B]abi.Handle = undefined;
         var s_arr: [B]u32 = undefined;
-        var p_arr: [B]u32 = undefined;
-        var t_arr: [B]u32 = undefined;
         for (0..B) |i| {
             h_arr[i] = caches[i].handle();
             s_arr[i] = @intCast(300 + i);
-            p_arr[i] = cur_pos[i];
-            t_arr[i] = scur_tok[i];
             fs[i] = .{
-                .mode = .verify,
-                .logits = .all_rows,
-                .rows = 1,
-                .tokens = .of(t_arr[i .. i + 1]),
-                .slots = .of(s_arr[i .. i + 1]),
-                .positions = .of(p_arr[i .. i + 1]),
-                .caches = .of(h_arr[i .. i + 1]),
-                .cache_ops = &test_cache.ops,
+                .mode = .verify, .logits = .all_rows, .rows = 1, .cache_ops = &test_cache.ops,
+                .tokens = .of(scur_tok[i .. i + 1]), .slots = .of(s_arr[i .. i + 1]),
+                .positions = .of(cur_pos[i .. i + 1]), .caches = .of(h_arr[i .. i + 1]),
                 .accept_cap = if (i == 0) 0 else 7,
-                .draft_ids = if (all_copy or i == 1) .of(&copy_buf) else .{},
+                .draft_ids = if (all_copy) .of(&copy_buf) else if (i == 1) .of(copy_buf[0..3]) else .{},
             };
         }
         try testing.expect(step_group(rel.m, &fs, &outs, B).isOk());
@@ -5564,32 +5555,25 @@ test "inkling2 draft: appendFullBatch matches per-lane appendFull across lanes" 
     }};
     var d: draft.Drafter = .{
         .cfg = .{ .layers = 1, .heads = 1, .kv_heads = 1, .head_dim = H, .intermediate = H, .window = 16, .block = 5, .rank = 64, .tap_count = TAPS, .local = 0 },
-        .hidden = H,
-        .s = s,
-        .layers = &lay,
+        .hidden = H, .s = s, .layers = &lay,
         .norm = try randomRow(&g, a, 23016, &.{H}, 0.5, .bfloat16),
         .alpha = try randomRow(&g, a, 23018, &.{ 2, TAPS, 1 }, 0.5, .float32),
     };
     var cc_b: [3]draft.ContextKv = .{ .{}, .{}, .{} };
     var cc_s: [3]draft.ContextKv = .{ .{}, .{}, .{} };
-    defer for (&cc_b, &cc_s) |*cb, *cs| {
-        cb.release();
-        cs.release();
-    };
+    defer for (&cc_b, &cc_s) |*cb, *cs| { cb.release(); cs.release(); };
     const firsts = [3]u64{ 0, 5, 12 };
     const lens0 = [3]c_int{ 4, 6, 3 };
     const lens1 = [3]c_int{ 5, 2, 7 };
-    var t0: [3]ops.Array = undefined;
-    var t1: [3]ops.Array = undefined;
     var lanes0: [3]draft.Drafter.FullLane = undefined;
     var lanes1: [3]draft.Drafter.FullLane = undefined;
     for (0..3) |i| {
-        t0[i] = try randomRow(&g, a, 23100 + i, &.{ 1, lens0[i], @as(c_int, TAPS) * H }, 0.5, .bfloat16);
-        t1[i] = try randomRow(&g, a, 23200 + i, &.{ 1, lens1[i], @as(c_int, TAPS) * H }, 0.5, .bfloat16);
-        lanes0[i] = .{ .cc = &cc_b[i], .taps = t0[i], .first = firsts[i] };
-        lanes1[i] = .{ .cc = &cc_b[i], .taps = t1[i], .first = firsts[i] + @as(u64, @intCast(lens0[i])) };
-        try d.appendFull(&g, &cc_s[i], &.{t0[i]}, firsts[i]);
-        try d.appendFull(&g, &cc_s[i], &.{t1[i]}, firsts[i] + @as(u64, @intCast(lens0[i])));
+        const t0 = try randomRow(&g, a, 23100 + i, &.{ 1, lens0[i], @as(c_int, TAPS) * H }, 0.5, .bfloat16);
+        const t1 = try randomRow(&g, a, 23200 + i, &.{ 1, lens1[i], @as(c_int, TAPS) * H }, 0.5, .bfloat16);
+        lanes0[i] = .{ .cc = &cc_b[i], .taps = t0, .first = firsts[i] };
+        lanes1[i] = .{ .cc = &cc_b[i], .taps = t1, .first = firsts[i] + @as(u64, @intCast(lens0[i])) };
+        try d.appendFull(&g, &cc_s[i], &.{t0}, firsts[i]);
+        try d.appendFull(&g, &cc_s[i], &.{t1}, firsts[i] + @as(u64, @intCast(lens0[i])));
     }
     var held: [16]ops.Array = undefined;
     const c0 = try d.appendFullBatch(&g, &lanes0, &held);

@@ -632,7 +632,12 @@ pub const Drafter = struct {
     /// Markov `fold` read across lanes while each lane attends its own context KV.
     pub fn draftBatchPacked(d: *const Drafter, g: *Graph, lanes: []const DraftLane, head: *const Linear, vocab: c_int, softcap: f32, draws: ?Draws) !BatchBlock {
         const b = try d.draftBatchBase(g, lanes, head);
-        return d.markovBatch(g, b.t1s, b.rows, b.newest, b.base, vocab, softcap, kernels.markovRuns(g, d.rnn.w, d.fold, @intCast(d.cfg.rank)), draws);
+        const fused = kernels.markovRuns(g, d.rnn.w, d.fold, @intCast(d.cfg.rank));
+        if (lanes.len == 1 and draws == null) {
+            const solo = try d.markov(g, b.t1s, b.rows, b.newest, b.base, vocab, softcap, fused, null);
+            return .{ .tokens = try g.expandDims(solo.tokens, 0), .confidence = try g.expandDims(solo.confidence, 0) };
+        }
+        return d.markovBatch(g, b.t1s, b.rows, b.newest, b.base, vocab, softcap, fused, draws);
     }
 
     /// GPU-fused batched sampled/mixed draft across `lanes.len` (1..16) slots: shares one `fold` read per tile and

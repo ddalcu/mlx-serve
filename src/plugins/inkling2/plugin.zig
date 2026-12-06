@@ -1109,7 +1109,7 @@ fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut)
     var draft_t1_ids: [max_open]i32 = undefined;
     var n_draft: usize = 0;
     for (0..n) |i| {
-        if (!sampled and given_slices[i].len >= drafts) {
+        if (!sampled and given_slices[i].len > 0) {
             is_copy[i] = true;
         } else {
             draft_idx[i] = n_draft;
@@ -1173,7 +1173,7 @@ fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut)
             var ids_buf: [max_open * kernels.open_rows]i32 = undefined;
             for (0..n) |i| {
                 ids_buf[i * w_rows] = t1_ids[i];
-                for (0..drafts) |k| ids_buf[i * w_rows + 1 + k] = @intCast(given_slices[i][k]);
+                for (0..drafts) |k| ids_buf[i * w_rows + 1 + k] = if (k < given_slices[i].len) @intCast(given_slices[i][k]) else 0;
             }
             break :blk try g.fromSlice(i32, ids_buf[0 .. n * w_rows], &.{@intCast(n * w_rows)});
         }
@@ -1187,7 +1187,7 @@ fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut)
             if (is_copy[i]) {
                 var cb: [kernels.open_rows]i32 = undefined;
                 cb[0] = t1_ids[i];
-                for (0..drafts) |k| cb[1 + k] = @intCast(given_slices[i][k]);
+                for (0..drafts) |k| cb[1 + k] = if (k < given_slices[i].len) @intCast(given_slices[i][k]) else 0;
                 row_parts[i] = try g.fromSlice(i32, cb[0..w_rows], &.{ 1, @intCast(w_rows) });
             } else {
                 const di: c_int = @intCast(draft_idx[i]);
@@ -1269,7 +1269,8 @@ fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut)
         for (fs, 0..) |*f, i| {
             const lane_stops = stopIds(f);
             const lane_want = want_data[i * w_rows .. (i + 1) * w_rows];
-            const lane_cap = @min(drafts, f.accept_cap);
+            const copy_lim: u32 = if (is_copy[i]) @intCast(given_slices[i].len) else drafts;
+            const lane_cap = @min(copy_lim, @min(drafts, f.accept_cap));
             var accepted: u32 = 0;
             if (is_copy[i]) {
                 const given = given_slices[i];
@@ -1333,7 +1334,8 @@ fn stepGroupBundled(m: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut)
             if (kept > w_rows or kept > abi.max_round_tokens) return error.Inkling2DraftRound;
 
             sp.select(slot_ids[i]);
-            const lane_cap = @min(drafts, f.accept_cap);
+            const copy_lim: u32 = if (is_copy[i]) @intCast(given_slices[i].len) else drafts;
+            const lane_cap = @min(copy_lim, @min(drafts, f.accept_cap));
             const tested = @min(lane_cap, accepted + 1);
             if (tested > 0) {
                 sp.group_hit = sp.group_hit * 0.92 + @as(f32, @floatFromInt(accepted));
