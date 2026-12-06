@@ -395,10 +395,12 @@ HANDLE_SLICE_CAST = re.compile(r'@ptrCast\b.*\[\*?\](?:const\s+)?(?:\w+\.)*(?:Ar
 # A name declared as a slice, many-pointer or fixed array of array handles (`out: []Array`, `var buf: [64]ops.Array`).
 HANDLE_SLICE_DECL = re.compile(r'(\w+)\s*:\s*\[[*\d\w]*\](?:const\s+)?(?:\w+\.)*(?:Array|mlx_array)\b')
 MLX_ARRAY_MODULES = ("src/mlx/ops.zig", "src/sdk/bases/block.zig")
-# Twins main already holds, listed until their owners fold them: the ANE engine's copy of abi's AneIo, and two copies
-# of macOS's struct statfs. A new twin is not added here; it gets one type.
+# Twins main already holds, listed until their owners fold them: the ANE engine's copy of abi's AneIo, and two pairs
+# of macOS's struct statfs (Recall's mirrors the SSD tier's). A new twin is not added here; it gets one type.
 EXTERN_TWIN_KNOWN = {("src/engines/ane/rt.zig", "Io"), ("src/plugins/deepseek_v41/prompt/engram_direct.zig", "Statfs"),
-                     ("src/sdk/weights/streamed/expert/io.zig", "Statfs")}
+                     ("src/sdk/weights/streamed/expert/io.zig", "Statfs"),
+                     ("src/engines/mlx/cache/ssd/disk_tier.zig", "DarwinStatfs"),
+                     ("src/engines/mlx/spec/recall.zig", "(anonymous)")}
 # Slice casts main already holds, by enclosing fn: HostGpu's shim calls in the host.
 EXTERN_TWIN_KNOWN_CASTS = {("src/host/plugin_host_impl.zig", "arrays"), ("src/host/plugin_host_impl.zig", "wait"),
                            ("src/host/plugin_host_impl.zig", "signal")}
