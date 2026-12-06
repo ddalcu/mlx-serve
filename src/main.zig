@@ -169,6 +169,8 @@ fn printUsage(io: std.Io) void {
         \\  plugin new|check|fixture|install
         \\                      Outside plugins (dylibs built with the plugin kit):
         \\                      `mlx-serve plugin` for usage
+        \\  slide status|init   Living Weights pocket surgery (widen MoE shared
+        \\                      experts by +N zero neurons): `mlx-serve slide` for usage
         \\
         \\Options:
         \\  --model <dir>       Path to MLX model directory
@@ -787,6 +789,9 @@ pub fn main(init: std.process.Init) !void {
             @import("host/plugins/loader.zig").process.get().builtins = &@import("plugins/registry.zig").entries;
             @import("host/plugins/cli.zig").cmdPlugin(allocator, io, args[2..]) catch std.process.exit(1);
             return;
+        } else if (std.mem.eql(u8, cmd, "slide")) {
+            @import("host/cli/slide.zig").cmdSlide(allocator, io, args[2..]) catch std.process.exit(1);
+            return;
         } else if (std.mem.eql(u8, cmd, "launch")) {
             if (args.len < 3) {
                 log.err("usage: mlx-serve launch <agent> — supported: {s}\n", .{launch_mod.AgentKind.names});
@@ -795,7 +800,7 @@ pub fn main(init: std.process.Init) !void {
             try launch_mod.cmdLaunch(allocator, io, args[2..]);
             return;
         } else {
-            log.err("unknown command '{s}' (expected run, pull, list, launch, serve, plugin, worker, or dist-probe)\n", .{cmd});
+            log.err("unknown command '{s}' (expected run, pull, list, launch, serve, plugin, slide, worker, or dist-probe)\n", .{cmd});
             std.process.exit(1);
         }
     }
