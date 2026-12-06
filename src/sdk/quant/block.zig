@@ -5,7 +5,6 @@ const std = @import("std");
 const abi = @import("../../abi/quant.zig");
 const common = @import("../../abi/common.zig");
 const fp8_grid = @import("fp8_block128_gemv.zig");
-const sushi_exl3 = @import("sushi_exl3");
 
 const Str = abi.Str;
 const Claim = abi.Claim;
@@ -100,7 +99,6 @@ pub const builtins = [_]Builtin{
     .{ .name = "mxfp8", .claims = &claimsMxfp8, .validate = &validateMlx },
     .{ .name = "nvfp4", .claims = &claimsNvfp4, .validate = &validateMlx },
     .{ .name = "hadamard", .claims = &claimsHadamard, .validate = &validateHadamard },
-    .{ .name = "exl3", .claims = &claimsExl3, .validate = &validateExl3 },
     .{ .name = "gguf", .claims = &claimsGguf, .validate = &validateGguf },
 };
 
@@ -151,7 +149,7 @@ fn claimsNvfp4(block_json: Str, _: Str) callconv(.c) Claim {
     return if (mlxBlockOf(block_json, &.{ "nvfp4", "mxfp4" }) or methodIs(block_json, "modelopt")) .by_type else .no;
 }
 
-/// Row-scaled e4m3 (Sushi's MiMo trunk, `quant_method: fp8`).
+/// Row-scaled e4m3 (`quant_method: fp8`).
 fn claimsFp8(block_json: Str, _: Str) callconv(.c) Claim {
     return if (methodIs(block_json, "fp8")) .by_type else .no;
 }
@@ -182,7 +180,7 @@ fn validateMlx(block_json: Str, _: Str, _: *const abi.PackDir) callconv(.c) Verd
     return .ok;
 }
 
-/// Sushi's adaptation reads e4m3 in 128x128 tiles.
+/// e4m3 in 128x128 tiles only.
 fn validateFp8(block_json: Str, _: Str, _: *const abi.PackDir) callconv(.c) Verdict {
     var sc: Scratch = .{};
     defer sc.arena.deinit();
@@ -198,33 +196,6 @@ fn validateHadamard(block_json: Str, config_json: Str, dir: *const abi.PackDir) 
     var sc: Scratch = .{};
     defer sc.arena.deinit();
     return if (hadamardBlock(sc.a(), config_json.slice()) != null) .ok else Verdict.refuse(.unsupported, "hadamard: modules without one shared rotation block");
-}
-
-/// Sushi's `expert_quant`: EXL3 (MCG, MUL1) and its STQ codebook family (a named codebook table).
-fn claimsExl3(block_json: Str, _: Str) callconv(.c) Claim {
-    var sc: Scratch = .{};
-    defer sc.arena.deinit();
-    const o = parseObject(sc.a(), block_json.slice()) orelse return .no;
-    return if (eqlField(o, "format", "exl3") or eqlField(o, "format", "stq")) .by_type else .no;
-}
-
-/// Sushi's own parse: a codebook, window or table this build does not decode, and a top-k past the reduce bank.
-fn validateExl3(block_json: Str, config_json: Str, _: *const abi.PackDir) callconv(.c) Verdict {
-    var sc: Scratch = .{};
-    defer sc.arena.deinit();
-    const root = expertQuantRoot(sc.a(), block_json.slice()) orelse return Verdict.refuse(.failed, "expert_quant block does not parse");
-    _ = sushi_exl3.parseExpertQuant(root) catch |e| return Verdict.named(.unsupported, @errorName(e));
-    const cfg = parseObject(sc.a(), config_json.slice()) orelse return .ok;
-    const text = if (cfg.get("text_config")) |t| (if (t == .object) t.object else cfg) else cfg;
-    const topk = uintField(cfg, "num_experts_per_tok") orelse uintField(text, "num_experts_per_tok") orelse return .ok;
-    sushi_exl3.admitTopK(topk) catch |e| return Verdict.named(.unsupported, @errorName(e));
-    return .ok;
-}
-
-/// `{"expert_quant": block}`: the root Sushi's parse reads.
-pub fn expertQuantRoot(a: std.mem.Allocator, block_json: []const u8) ?std.json.ObjectMap {
-    const wrapped = std.fmt.allocPrint(a, "{{\"expert_quant\":{s}}}", .{block_json}) catch return null;
-    return parseObject(a, wrapped);
 }
 
 /// A GGUF file's rebuilt config (`mode: gguf`); its tensor types were vetted when the file was found servable.

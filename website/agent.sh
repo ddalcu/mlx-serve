@@ -17,7 +17,7 @@ CONF=$HOME/.mlx-serve/agent.conf
 AGENTS='pi|pi|pi|https://pi.dev/install.sh|sh
 claude|Claude Code|claude|https://claude.ai/install.sh|bash
 omp|oh-my-pi|omp|https://omp.sh/install|sh
-opencode2|OpenCode 2|opencode2||
+opencode|OpenCode|opencode||
 grok|Grok|grok||'
 
 die() {
@@ -34,16 +34,6 @@ normalize() {
     *) u=http://$1:11234 ;;
   esac
   printf '%s' "${u%/}"
-}
-
-# OpenCode 2 may answer to `opencode`: the same version probe the server's setup script runs.
-installed() {
-  command -v "$2" >/dev/null 2>&1 && return 0
-  [ "$1" = opencode2 ] || return 1
-  case $(opencode --version 2>/dev/null) in
-    [2-9].* | v[2-9].* | [1-9][0-9].* | v[1-9][0-9].*) return 0 ;;
-  esac
-  return 1
 }
 
 # Installers put commands in user bin dirs that this shell may not have on PATH yet.
@@ -85,7 +75,7 @@ main() {
   # else the first one installed, else the first on offer
   offered='' ids='' n=0 last_n='' installed_n=''
   while IFS='|' read -r id name cmd installer shell; do
-    if installed "$id" "$cmd"; then
+    if command -v "$cmd" >/dev/null 2>&1; then
       state=installed
     elif [ -n "$installer" ]; then
       state="not installed: its installer runs first"

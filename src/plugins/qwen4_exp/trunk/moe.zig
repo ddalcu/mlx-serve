@@ -1,5 +1,5 @@
 //! The trunk's MoE: router logits, top-k routing (fused kernel, compiled closure or chain), the routed experts
-//! (fp4 and affine-4 decode kernels, gather-qmv rows, CUDA banks, the sorted NAX prefill, EXL3 banks), the gated
+//! (fp4 and affine-4 decode kernels, gather-qmv rows, CUDA banks, the sorted NAX prefill, outside banks), the gated
 //! shared expert, grouped verify rows and the tensor-parallel split.
 //! copied_from: sdk/blocks/moe/{moe,decode,experts,routing}.zig (the qwen4_exp arms: no GLM decode, Hy3 sigmoid
 //! routing, sigma-MoE scales, clamped SwiGLU, ungated shared expert or fp32 logit select).
@@ -7,7 +7,6 @@
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../../sdk/util/log.zig");
-const exl3 = @import("../../../sdk/quant/exl3/format.zig");
 const outside_mod = @import("../outside.zig");
 const distributed_mod = @import("../../../engines/mlx/cluster/distributed.zig");
 const gather_qmm_nax = @import("../../../sdk/blocks/moe/gather_qmm_nax.zig");
@@ -417,7 +416,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         norm_scores = scaled_scores;
     }
 
-    // The outside quant plugin's banks, where it loaded the block's, ahead of Sushi's.
+    // The outside quant plugin's banks, where it loaded the block's.
     if (self.outside) |o| if (o.banksOf(mw)) |fb| {
         const y = try outside_mod.routed(fb, expert_x, inds, norm_scores, self.s);
         if (skip_shared) return y;
@@ -425,20 +424,6 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         defer _ = mlx.mlx_array_free(y);
         return self.moeAddGatedShared(y, expert_x, mw, null);
     };
-    if (cfg.exl3) |spec| {
-        const bank: exl3.Bank = .{
-            .gate = .{ .trellis = mw.switch_gate_w, .suh = mw.switch_gate_s, .svh = mw.switch_gate_b },
-            .up = .{ .trellis = mw.switch_up_w, .suh = mw.switch_up_s, .svh = mw.switch_up_b },
-            .down = .{ .trellis = mw.switch_down_w, .suh = mw.switch_down_s, .svh = mw.switch_down_b },
-        };
-        const clamp = swigluClampLimit(cfg.swiglu_limit, cfg.swiglu_clamp) orelse return error.Exl3SwigluLimitUnsupported;
-        const y = try exl3.routed(self.s, expert_x, bank, inds, norm_scores, spec, .{ .limit = @intCast(clamp), .verify_rows = skip_shared and router_override != null });
-        if (skip_shared) return y;
-        if (mw.shared_expert_gate_w == null or qwen4Standin().moe_shared) return y;
-        defer _ = mlx.mlx_array_free(y);
-        return self.moeAddGatedShared(y, expert_x, mw, null);
-    }
-
     // Expert computation. Two paths:
     //
     //   Decode (S=1): per-expert gather_qmm with `rhs_indices=inds` shape

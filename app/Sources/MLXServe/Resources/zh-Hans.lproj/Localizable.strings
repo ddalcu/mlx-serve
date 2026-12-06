@@ -1382,7 +1382,6 @@
 "Requires the hermes CLI: curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash" = "需要 hermes CLI：curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash";
 "Requires the omp CLI: curl -fsSL https://omp.sh/install | sh" = "需要 omp CLI：curl -fsSL https://omp.sh/install | sh";
 "Requires the opencode CLI: curl -fsSL https://opencode.ai/install | bash" = "需要 opencode CLI：curl -fsSL https://opencode.ai/install | bash";
-"Requires the opencode2 CLI: npm install -g @opencode/cli" = "需要 opencode2 CLI：npm install -g @opencode/cli";
 "Requires the pi CLI (pi.dev): curl -fsSL https://pi.dev/install.sh | sh" = "需要 pi CLI（pi.dev）：curl -fsSL https://pi.dev/install.sh | sh";
 "Researcher" = "研究员";
 "Reset" = "重置";
@@ -2229,6 +2228,7 @@
 "A star helps other people find mlx-serve." = "点个星标能帮助更多人发现 mlx-serve。";
 "News, benchmarks and plans, with questions and bug reports welcome." = "新闻、基准测试和计划，也欢迎提问和报告问题。";
 "Next" = "下一首";
+"templates.next" = "下一步";
 "Web UI" = "网页界面";
 "Open the web UI in your browser" = "在浏览器中打开网页界面";
 "Language" = "语言";
@@ -2867,8 +2867,6 @@
 "Our smartest model, for 256 GB" = "旗舰级最强模型，面向 256 GB 内存";
 "DeepSeek's newest frontier model, running natively on Apple Silicon through MLX, for top-tier reasoning, coding and agent work. It wakes only a fraction of itself per word (mixture of experts), holds around a million words of context, and reads images. This is our own iQ-MLX conversion at 3 bits per weight: about 224 GB that stays in memory plus a 203 GB lookup table read from disk as it runs, so it wants a Mac with 256 GB of memory and the 427 GB download on a fast SSD (raise the GPU wired limit and close other apps to fit a useful context)." = "DeepSeek 最新前沿模型，通过 MLX 在 Apple Silicon 上原生运行，适用于顶级推理、编程和 Agent 任务。每词元仅激活一小部分参数（混合专家），支持约百万词上下文并支持识图。此版本为我们的 iQ-MLX 3-bit 量化转换版：约 224 GB 常驻内存，另有 203 GB 查找表在运行时从磁盘读取，因此建议配备 256 GB 内存的 Mac 及高速 SSD（约 427 GB 下载体积；请提高 GPU wired limit 并关闭其他应用以腾出充足上下文空间）。";
 "Qwen's largest model here — 125 billion parameters, of which it wakes only about 6 billion per word (mixture of experts), so it answers at a pace closer to a mid-size model than to one this big. Reasoning, coding and agent work at the same level as DeepSeek-V4-Flash, it reads images, and it ships with a built-in speed trick that drafts and double-checks several words at once. This is our own calibrated build at 4.7 bits per weight, about 100 GB on disk, of which a 32 GB lookup table stays on disk while it runs, so it fits a Mac with 96 GB of memory." = "这里体积最大的 Qwen 模型 —— 1250 亿参数，每词元仅激活约 60 亿（混合专家），因此响应速度接近中型模型。推理、编程与 Agent 能力与 DeepSeek-V4-Flash 同级，支持识图，并自带多词元并行草稿与校验加速。此版本为我们的 4.7-bit 校准量化版，磁盘占用约 100 GB，其中 32 GB 查找表在运行时保留于磁盘，因此可在 96 GB 内存的 Mac 上运行。";
-"EXL3 Variant for 64 GB Macs" = "面向 64 GB Mac 的 EXL3 变体";
-"The same 125 billion parameter Qwen 3.8 Flash-Next, packed by the Sushi project to about 2 bits per weight so it fits a Mac with 64 GB of memory. Fewer bits means a smaller download and less memory, at a small cost in answer quality. Part of the download is a lookup table that stays on disk while it runs." = "同款 1250 亿参数 Qwen 3.8 Flash-Next，由 Sushi 项目压缩至约 2-bit 每权重，使其可在 64 GB 内存的 Mac 上运行。更低位数意味着下载更小、内存占用更低，但回答质量略有取舍。部分下载内容为运行时保留在磁盘的查找表。";
 "Our smartest model: deep reasoning, coding and agent work." = "旗舰级最强模型：深度推理、编程与 Agent 任务。";
 "MTP head (built in)" = "MTP 预测头（内置）";
 "DFlash2 drafter" = "DFlash2 草稿模型";
@@ -3095,4 +3093,6 @@
 "1.8x slower" = "慢 1.8 倍";
 "2.9x slower" = "慢 2.9 倍";
 "d1 is not a chat model. It is LiquidAI's decision model: it scores each question's options from the next-token distribution at the answer, writing no output tokens. d1-2B reads up to 16 questions in one pass and also answers multiple choice and number estimates; D1-3B reads one question at a time. d1-2B also reads pictures; audio is refused." = "d1 不是聊天模型。它是 LiquidAI 的决策模型：根据答案位置的下一个 Token 分布为每个问题的选项打分，不生成任何输出 Token。d1-2B 一次前向最多读取 16 个问题，还能回答多选与数值估计；D1-3B 一次读取一个问题。d1-2B 还能读取图片；音频会被拒绝。";
+"Intelligence: %lld" = "智能：%lld";
+"Speed: %lld" = "速度：%lld";
 "A decision model an outside plugin serves. It is not a chat model: it answers typed questions about the state with calibrated probabilities." = "由外部插件提供的决策模型。它不是聊天模型：它针对状态回答带类型的问题，并给出校准后的概率。";

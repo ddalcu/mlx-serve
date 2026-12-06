@@ -1,6 +1,5 @@
 //! Split unit-test root: kernel contracts, sdk/blocks, sdk/quant and sdk/weights.
 
-// pub: Sushi's EXL3 module (src/sdk/quant/exl3/sushi) reaches these through its host root.
 pub const mlx = @import("mlx/ffi.zig");
 pub const io_util = @import("sdk/util/io_util.zig");
 pub const log = @import("sdk/util/log.zig");
@@ -95,7 +94,7 @@ test {
     _ = @import("sdk/blocks/attention/lane_attn.zig");
     _ = @import("sdk/blocks/norms/add_norm.zig");
     _ = @import("sdk/blocks/moe/moe_fp4.zig");
-    _ = @import("sdk/quant/exl3/sushi_pack.zig");
+    _ = @import("sdk/quant/fp8_rows.zig");
     _ = @import("sdk/quant/outside_model.zig");
     _ = @import("sdk/quant/bank_fit_key.zig");
     _ = @import("sdk/quant/nvfp4/modelopt_pack.zig");

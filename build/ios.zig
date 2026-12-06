@@ -57,11 +57,9 @@ fn addLib(b: *std.Build, version: []const u8, ios_include: []const u8, slice: Sl
         .imports = &.{
             .{ .name = "build_options", .module = ios_options.createModule() },
             .{ .name = "mlx_steel_sources", .module = embedded.mlx_steel_sources },
-            .{ .name = "opencode2_plugin", .module = embedded.opencode2_plugin },
             .{ .name = "agent_skills", .module = embedded.agent_skills },
         },
     });
-    _ = libs.addExl3Module(b, mod, ios_target, .ReleaseFast);
 
     // Apple cross-compiles don't auto-resolve the SDK's libc/frameworks from
     // --sysroot alone, so wire them explicitly (resolved per slice via xcrun).
