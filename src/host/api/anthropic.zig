@@ -69,6 +69,7 @@ const request_model = @import("request_model.zig");
 const parseLoopDepthField = @import("request_options.zig").parseLoopDepthField;
 const resolveRequestLoopDepth = @import("request_options.zig").resolveRequestLoopDepth;
 const loopDepthRejectMessage = @import("request_options.zig").loopDepthRejectMessage;
+const logRequestLoopDepth = @import("request_options.zig").logRequestLoopDepth;
 const answerStopCut = @import("../chat/stops.zig").answerStopCut;
 const visibleToolPreamble = @import("../chat/stops.zig").visibleToolPreamble;
 const nonStreamingViaScheduler = @import("submit.zig").nonStreamingViaScheduler;
@@ -650,12 +651,15 @@ pub fn handleAnthropicMessages(
             try sendAnthropicError(allocator, stream, "invalid_request_error", loopDepthRejectMessage(&mbuf, max_depth, null), 400);
             return;
         };
-        break :blk resolveRequestLoopDepth(max_depth, req, output_cfg.effort, anth_thinking.off, request_model.loopEffortDepthEnabled(stream.io, .{ .path = lm.path, .real = lm.real_path })) catch {
+        const map_effort = request_model.loopEffortDepthEnabled(stream.io, .{ .path = lm.path, .real = lm.real_path });
+        const resolved = resolveRequestLoopDepth(max_depth, req, output_cfg.effort, anth_thinking.off, map_effort) catch {
             var mbuf: [128]u8 = undefined;
             log.warn("POST /v1/messages -> 400 (invalid loop_depth)\n", .{});
             try sendAnthropicError(allocator, stream, "invalid_request_error", loopDepthRejectMessage(&mbuf, max_depth, req), 400);
             return;
         };
+        logRequestLoopDepth(max_depth, resolved, req, output_cfg.effort, map_effort);
+        break :blk resolved;
     };
     const is_stream = if (root.get("stream")) |v| v == .bool and v.bool else false;
     const model_name = echoModelName(root, config.model_type);

@@ -66,6 +66,7 @@ const request_model = @import("../request_model.zig");
 const parseLoopDepthField = @import("../request_options.zig").parseLoopDepthField;
 const resolveRequestLoopDepth = @import("../request_options.zig").resolveRequestLoopDepth;
 const loopDepthRejectMessage = @import("../request_options.zig").loopDepthRejectMessage;
+const logRequestLoopDepth = @import("../request_options.zig").logRequestLoopDepth;
 const StopStream = @import("../../chat/stops.zig").StopStream;
 const answerStopCut = @import("../../chat/stops.zig").answerStopCut;
 const nonStreamingViaScheduler = @import("../submit.zig").nonStreamingViaScheduler;
@@ -551,12 +552,15 @@ fn handleResponsesInner(
             try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", loopDepthRejectMessage(&mbuf, max_depth, null), 400);
             return;
         };
-        break :blk resolveRequestLoopDepth(max_depth, req, reasoning_cfg.effort, responsesThinkingOff(root), request_model.loopEffortDepthEnabled(stream.io, .{ .path = lm.path, .real = lm.real_path })) catch {
+        const map_effort = request_model.loopEffortDepthEnabled(stream.io, .{ .path = lm.path, .real = lm.real_path });
+        const resolved = resolveRequestLoopDepth(max_depth, req, reasoning_cfg.effort, responsesThinkingOff(root), map_effort) catch {
             var mbuf: [128]u8 = undefined;
             log.warn("POST /v1/responses -> 400 (invalid loop_depth)\n", .{});
             try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", loopDepthRejectMessage(&mbuf, max_depth, req), 400);
             return;
         };
+        logRequestLoopDepth(max_depth, resolved, req, reasoning_cfg.effort, map_effort);
+        break :blk resolved;
     };
 
     // ── tools ──

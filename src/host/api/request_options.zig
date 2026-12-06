@@ -168,6 +168,30 @@ pub fn loopDepthRejectMessage(buf: []u8, max_depth: u32, req: ?i64) []const u8 {
     return std.fmt.bufPrint(buf, "loop_depth must be an integer between 1 and {d}", .{max_depth}) catch "loop_depth must be an integer";
 }
 
+/// Per-request loop-depth log line when a loop adapter is active (`max_depth >= 2`),
+/// or null on a non-looped model. `resolved == 0` is the loaded default (`max_depth`).
+pub fn formatLoopDepthLog(buf: []u8, max_depth: u32, resolved: u32, req_loop_depth: ?i64, effort_word: ?[]const u8, map_effort: bool) ?[]const u8 {
+    if (max_depth < 2) return null;
+    const eff: u32 = if (resolved == 0) max_depth else resolved;
+    const src: []const u8 = if (req_loop_depth != null)
+        "explicit"
+    else if (map_effort and effort_word != null)
+        "effort"
+    else if (resolved != 0)
+        "thinking-off"
+    else
+        "default";
+    return std.fmt.bufPrint(buf, "  loop_depth=T{d}/{d} ({s})\n", .{ eff, max_depth, src }) catch null;
+}
+
+/// Logs the resolved per-request loop depth at info level when a loop adapter is active.
+pub fn logRequestLoopDepth(max_depth: u32, resolved: u32, req_loop_depth: ?i64, effort_word: ?[]const u8, map_effort: bool) void {
+    var lbuf: [64]u8 = undefined;
+    if (formatLoopDepthLog(&lbuf, max_depth, resolved, req_loop_depth, effort_word, map_effort)) |line| {
+        log.info("{s}", .{line});
+    }
+}
+
 /// The per-request `enable_mtp` default, for a request that omitted the field.
 /// The ONE place this policy lives — every HTTP surface calls it, so a new
 /// surface can't silently ship a different default (the drafter-dispatch-hole
@@ -609,4 +633,18 @@ test "loop_depth: parseLoopDepthField and resolveRequestLoopDepth cover all spec
     try testing.expectEqualStrings("loop_depth must be an integer between 1 and 3", loopDepthRejectMessage(&mbuf, 3, 0));
     try testing.expectEqualStrings("loop_depth > 1 requires a loaded loop adapter", loopDepthRejectMessage(&mbuf, 0, 2));
     try testing.expectEqualStrings("loop_depth > 1 requires a loaded loop adapter", loopDepthRejectMessage(&mbuf, 1, 2));
+}
+
+test "loop_depth: formatLoopDepthLog formats active T/T_max and source, silent off-loop" {
+    var buf: [64]u8 = undefined;
+    try testing.expectEqual(@as(?[]const u8, null), formatLoopDepthLog(&buf, 0, 0, null, "low", true));
+    try testing.expectEqual(@as(?[]const u8, null), formatLoopDepthLog(&buf, 1, 0, 1, null, true));
+    try testing.expectEqualStrings("  loop_depth=T3/3 (default)\n", formatLoopDepthLog(&buf, 3, 0, null, null, true).?);
+    try testing.expectEqualStrings("  loop_depth=T1/3 (effort)\n", formatLoopDepthLog(&buf, 3, 1, null, "low", true).?);
+    try testing.expectEqualStrings("  loop_depth=T2/3 (effort)\n", formatLoopDepthLog(&buf, 3, 2, null, "medium", true).?);
+    try testing.expectEqualStrings("  loop_depth=T3/3 (effort)\n", formatLoopDepthLog(&buf, 3, 0, null, "high", true).?);
+    try testing.expectEqualStrings("  loop_depth=T3/3 (default)\n", formatLoopDepthLog(&buf, 3, 0, null, "low", false).?);
+    try testing.expectEqualStrings("  loop_depth=T1/3 (thinking-off)\n", formatLoopDepthLog(&buf, 3, 1, null, null, true).?);
+    try testing.expectEqualStrings("  loop_depth=T2/3 (explicit)\n", formatLoopDepthLog(&buf, 3, 2, 2, "low", true).?);
+    try testing.expectEqualStrings("  loop_depth=T3/3 (explicit)\n", formatLoopDepthLog(&buf, 3, 0, 3, "low", true).?);
 }
