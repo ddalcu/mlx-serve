@@ -1732,14 +1732,15 @@ fn attendOpen(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*cons
     return if (n == 1) outs[0] else g.concat(outs[0..n], 1);
 }
 
-/// A few rows' router logits `[S, E]` f32: `x` `[1, S, D]` (any float dtype) over the router's rows `[E, D]` f32.
-/// Each SIMD group owns one expert over up to 8 rows, reading the router weights once per tile.
+/// A few rows' router logits `[S, E]` f32: `x` `[1, S, D]` over the router's rows `[E, D]` f32.
+/// On NAX (`TILED = 1`), each SIMD group owns one expert over up to 8 rows (`float4` loads, any float `T`).
 pub fn routerRows(g: *Graph, x: Array, router: Array) !Array {
     const sh = ops.shape(router);
     const s = ops.shape(x)[1];
-    const rtiles: c_int = @divTrunc(s + 7, 8);
-    const o = try launchGrid(g, &router_kernel, &.{ x, router }, 1, .{.{ .shape = &.{ s, sh[0] }, .dtype = .float32 }}, .{ 32 * sh[0], rtiles, 1 }, .{ 32, 1, 1 }, &.{
-        .{ "T", .{ .dtype = ops.dtype(x) } }, .{ "D", .{ .int = sh[1] } }, .{ "E", .{ .int = sh[0] } },
+    const tiled = @import("../../mlx/device.zig").naxAvailable();
+    const gy: c_int = if (tiled) @divTrunc(s + 7, 8) else s;
+    const o = try launchGrid(g, &router_kernel, &.{ x, router }, 1, .{.{ .shape = &.{ s, sh[0] }, .dtype = .float32 }}, .{ 32 * sh[0], gy, 1 }, .{ 32, 1, 1 }, &.{
+        .{ "T", .{ .dtype = ops.dtype(x) } }, .{ "D", .{ .int = sh[1] } }, .{ "E", .{ .int = sh[0] } }, .{ "TILED", .{ .int = @intFromBool(tiled) } },
     });
     return o[0];
 }
@@ -2135,7 +2136,8 @@ pub fn midWith(g: *Graph, L: *const Layer, w: *const Body, attn: Array, out_gate
     const pr = if (w.consts.mid_pr.ctx != null) w.consts.mid_pr else try g.fromSlice(f32, &.{ 1.0 / @sqrt(@as(f32, @floatFromInt(kt + 1))), cfg.rms_norm_eps }, &.{2});
     const par = parent orelse (if (w.consts.zero_i32.ctx != null) w.consts.zero_i32 else try g.zeros(&.{1}, .int32));
     const on = gates != null;
-    const want_x32 = !on and (s == 1 or s > packed_rows);
+    const nax = @import("../../mlx/device.zig").naxAvailable();
+    const want_x32 = !on and (!nax or s == 1 or s > packed_rows);
     const o = while (true) {
         const tg = streamGroup(cfg.hidden_size) orelse return error.ThreadLimit;
         const one_tg = s >= 64 and @divExact(d, tg) <= 4;
@@ -2156,7 +2158,7 @@ pub fn midWith(g: *Graph, L: *const Layer, w: *const Body, attn: Array, out_gate
         }) catch |e| if (e == error.ThreadLimit and narrow(cfg.hidden_size)) continue else return e;
     };
     var x = o[1];
-    // Wide forwards route through MLX's GEMM; S=1 looped visits fuse router into `norm`; S=2..64 use row-tiled `routerRows`.
+    // Wide forwards route through MLX's GEMM; looped S=1..64 fuse router into `norm`; non-looped S=2..64 use `routerRows`.
     var scores: Array = undefined;
     if (gates) |gs| {
         const state = try gateDowns(g, o[4], gs, 3, 1);
@@ -2169,7 +2171,7 @@ pub fn midWith(g: *Graph, L: *const Layer, w: *const Body, attn: Array, out_gate
             x = xs[0];
             scores = xs[1];
         }
-    } else scores = if (s > 1 and s <= packed_rows) try routerRows(g, x, L.router) else try g.matmul(o[2], try g.transpose(L.router, &.{ 1, 0 }));
+    } else scores = if (s > 1 and s <= packed_rows) try routerRows(g, if (nax) x else o[2], L.router) else try g.matmul(o[2], try g.transpose(L.router, &.{ 1, 0 }));
     var opened: ?Array = null;
     if (L.boundary) {
         const saved = try g.expandDims(normed, 2);
@@ -2514,7 +2516,8 @@ pub fn topKGroup(g: *Graph, scores: Array, bias: Array, scale: Array, k: c_int, 
     const e: c_int = @intCast(num_experts);
     const sc2 = if (sh.len == 2) scores else try g.reshape(scores, &.{ s, e });
     const n = s * k;
-    const bm = groupTileWidth(n);
+    const wide = @import("../../mlx/device.zig").naxAvailable() and (s > 8 or groupTileWidth(n) != 4);
+    const bm: c_int = if (wide) groupTileWidth(n) else 4;
     const max_tiles: c_int = @min(n, e + @divTrunc(n - 1, bm));
     const rpar: c_int = @min(s, @divTrunc(512, e));
     const tg: c_int = rpar * e;
@@ -2525,7 +2528,7 @@ pub fn topKGroup(g: *Graph, scores: Array, bias: Array, scale: Array, k: c_int, 
         .{ .shape = &.{max_tiles}, .dtype = .uint32 },
         .{ .shape = &.{max_tiles * bm}, .dtype = .uint32 },
     }, tg, tg, &.{
-        .{ "E", .{ .int = e } }, .{ "KSEL", .{ .int = k } }, .{ "MAXN", .{ .int = 512 } }, .{ "TG", .{ .int = tg } }, .{ "BM", .{ .int = bm } },
+        .{ "E", .{ .int = e } }, .{ "KSEL", .{ .int = k } }, .{ "MAXN", .{ .int = if (wide) 512 else 8 * k } }, .{ "TG", .{ .int = tg } }, .{ "BM", .{ .int = bm } },
     });
 }
 
@@ -2537,6 +2540,49 @@ pub fn topKGroup(g: *Graph, scores: Array, bias: Array, scale: Array, k: c_int, 
 /// expert is read once for up to eight picks), then `few_tail` sums, convolves and adds, and in a verify keeps the conv
 /// window. Another bank, or more rows (their pairs sorted by expert), go through `topK` and MLX's gather, with the
 /// SwiGLU and the sum, conv and add as launches of their own.
+/// Shared `few_tail_kernel` launch (used by `expertsWithConsts` and `moe_verify_nax.forward`).
+/// On NAX (`PAR = 1`), slots run in parallel across `NSLOT * D` threads with an in-register conv window.
+pub fn fewTail(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*const layers.Consts, m: *const Middle, dn: Array, sel: Array, weights: Array, kp: Array, vp: Array, st: Array, open: ?*Open) !Tail {
+    const dt = ops.dtype(m.x);
+    const s = ops.shape(m.x)[1];
+    const top_k: c_int = @intCast(cfg.top_k);
+    const hidden: c_int = @intCast(cfg.hidden_size);
+    const kt: c_int = @intCast(cfg.sconv_kernel);
+    const conv_scale = if (consts != null and consts.?.conv_scale.ctx != null) consts.?.conv_scale else try g.fromSlice(f32, &.{1.0 / @sqrt(@as(f32, @floatFromInt(kt + 1)))}, &.{1});
+    const dn_scale = if (L.down_scale.ctx != null) L.down_scale else weights;
+    const sw = ops.shape(st)[2];
+    const nslot = ops.shape(st)[0];
+    const rps = @divExact(s, nslot);
+    const is_open = open != null;
+    const tree_parent: ?Array = if (open) |o| (if (o.tree) |t| t.parent else null) else null;
+    const par = tree_parent orelse (if (consts != null and consts.?.zero_i32.ctx != null) consts.?.zero_i32 else try g.zeros(&.{1}, .int32));
+    const off = sw - hidden;
+    const par_tail = @import("../../mlx/device.zig").naxAvailable();
+    const total_threads = (if (par_tail) nslot else 1) * hidden + if (is_open) nslot * (kt - 1) * sw + s * off else nslot * (kt - 1) * off;
+    const need_xm = !par_tail or (tree_parent != null and rps > 16);
+    const row_out: Out = .{ .shape = &.{ 1, s, hidden }, .dtype = dt };
+    const ft = try launch(g, &few_tail_kernel, &.{ dn, sel, dn_scale, weights, m.residual, st, L.mlp_conv, conv_scale, kp, vp, m.op, par }, 3, .{
+        row_out,
+        if (need_xm) row_out else unused,
+        if (is_open) .{ .shape = &.{ nslot, kt - 1 + rps, sw }, .dtype = .float32 } else .{ .shape = &.{ nslot, kt - 1, sw }, .dtype = .float32 },
+    }, total_threads, 64, &.{
+        .{ "T", .{ .dtype = dt } },
+        .{ "WT", .{ .dtype = ops.dtype(L.mlp_conv) } },
+        .{ "KSEL", .{ .int = top_k } },
+        .{ "KT", .{ .int = kt } },
+        .{ "SCALED", .{ .int = @intFromBool(L.down_scale.ctx != null) } },
+        .{ "OPEN", .{ .int = @intFromBool(is_open) } },
+        .{ "STATE", .{ .int = @intFromBool(!is_open) } },
+        .{ "TREE", .{ .int = @intFromBool(tree_parent != null) } },
+        .{ "PAR", .{ .int = @intFromBool(par_tail) } },
+    });
+    if (open) |v| {
+        v.window = try v.g.keep(ft[2]);
+        return .{ .h = ft[0], .state = st };
+    }
+    return .{ .h = ft[0], .state = ft[2] };
+}
+
 pub fn experts(g: *Graph, L: *const Layer, cfg: *const Config, m: *const Middle, kp: Array, vp: Array, st: Array, open: ?*Open) !Tail {
     return expertsWithConsts(g, L, cfg, null, m, kp, vp, st, open);
 }
@@ -2552,8 +2598,9 @@ fn expertsWithConsts(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*c
     const n = s * top_k;
     const gu_fmt = packedFormat(&L.gate_up, hidden);
     const dn_fmt = packedFormat(&L.down, inter);
+    const is_nax = @import("../../mlx/device.zig").naxAvailable();
     const few = s > 1 and s <= packed_rows and n <= 512 and gu_fmt != null and dn_fmt != null;
-    const fused_tkg = few and cfg.num_experts <= 128 and @rem(cfg.num_experts, 32) == 0;
+    const fused_tkg = few and cfg.num_experts <= 128 and @rem(cfg.num_experts, 32) == 0 and (is_nax or (s <= 8 and groupTileWidth(n) == 4));
     const route_scale = if (consts != null and consts.?.route_scale.ctx != null) consts.?.route_scale else try g.fromSlice(f32, &.{cfg.route_scale}, &.{1});
     const tkg: ?[5]Array = if (fused_tkg) try topKGroup(g, m.scores, L.router_bias, route_scale, top_k, cfg.num_experts) else null;
     const up = if (s == 1 and gu_fmt != null) try upsWithConsts(g, L, cfg, consts, m.x, .{ .scores = m.scores }) else null;
@@ -2588,34 +2635,7 @@ fn expertsWithConsts(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*c
             .{ "GS", .{ .int = @intCast(L.down.qp.group_size) } }, .{ "FMT", .{ .int = dn_fmt.? } }, .{ "BITS", .{ .int = @intCast(L.down.qp.bits) } },
             .{ "S", .{ .dtype = ops.dtype(L.down.s) } },           .{ "BM", .{ .int = bm } },
         });
-        const sw = ops.shape(st)[2];
-        const nslot = ops.shape(st)[0];
-        const rps = @divExact(s, nslot);
-        const is_open = open != null;
-        const tree_parent: ?Array = if (open) |o| (if (o.tree) |t| t.parent else null) else null;
-        const par = tree_parent orelse (if (consts != null and consts.?.zero_i32.ctx != null) consts.?.zero_i32 else try g.zeros(&.{1}, .int32));
-        const off = sw - hidden;
-        const total_threads = nslot * hidden + if (is_open) nslot * (kt - 1) * sw + s * off else nslot * (kt - 1) * off;
-        const need_xm = tree_parent != null and rps > 16;
-        const ft = try launch(g, &few_tail_kernel, &.{ dn[0], sel, dn_scale, weights, m.residual, st, L.mlp_conv, conv_scale, kp, vp, m.op, par }, 3, .{
-            tail_out[0],
-            if (need_xm) tail_out[1] else unused,
-            if (is_open) .{ .shape = &.{ nslot, kt - 1 + rps, sw }, .dtype = .float32 } else .{ .shape = &.{ nslot, kt - 1, sw }, .dtype = .float32 },
-        }, total_threads, 64, &.{
-            .{ "T", .{ .dtype = dt } },
-            .{ "WT", .{ .dtype = ops.dtype(L.mlp_conv) } },
-            .{ "KSEL", .{ .int = top_k } },
-            .{ "KT", .{ .int = kt } },
-            .{ "SCALED", dn_scaled },
-            .{ "OPEN", .{ .int = @intFromBool(is_open) } },
-            .{ "STATE", .{ .int = @intFromBool(!is_open) } },
-            .{ "TREE", .{ .int = @intFromBool(tree_parent != null) } },
-        });
-        if (open) |v| {
-            v.window = try v.g.keep(ft[2]);
-            return .{ .h = ft[0], .state = st };
-        }
-        return .{ .h = ft[0], .state = ft[2] };
+        return fewTail(g, L, cfg, consts, m, dn[0], sel, weights, kp, vp, st, open);
     }
 
     if (s > packed_rows and open == null) if (try moeNaxPrefill(g, L, cfg, m.x, picks[0], caps)) |nax| {
@@ -2658,7 +2678,7 @@ fn expertsWithConsts(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*c
     if (if (s == 1 and open == null and 32 * top_k <= sure_threads) dn_fmt else null) |fmt| {
         const st_sh = ops.shape(st);
         const o = try launchGrid(g, &downs_kernel, &.{ act[0], L.down.w, L.down.s, biasesOf(&L.down), sel, dn_scale, weights, m.residual, st, L.mlp_conv, conv_scale, kp, vp, m.op }, 3, .{
-            tail_out[0], unused, .{ .shape = &.{ st_sh[0], st_sh[1], st_sh[2] }, .dtype = .float32 },
+            tail_out[0], tail_out[1], .{ .shape = &.{ st_sh[0], st_sh[1], st_sh[2] }, .dtype = .float32 },
         }, .{ 32, top_k, @divExact(hidden, downRows(hidden)) }, .{ 32, top_k, 1 }, &.{
             .{ "T", .{ .dtype = dt } },                        .{ "WT", .{ .dtype = ops.dtype(L.mlp_conv) } },        .{ "I", .{ .int = inter } },
             .{ "D", .{ .int = hidden } },                      .{ "GS", .{ .int = @intCast(L.down.qp.group_size) } }, .{ "FMT", .{ .int = fmt } },
