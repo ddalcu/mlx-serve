@@ -15086,3 +15086,141 @@ test "HotPrefixCache module: sessions that claim one resident checkpoint below t
     for (8..20) |session| try testing.expect(cache.claimCovering(binding, &.{ 1, 2, 3, 4 }, &.{}, false, dense, session) != null);
     for (7..20) |session| try testing.expect(cache.findSessionTip(session) != null);
 }
+
+test "prefix_cache loop_depth: non-default depth bypasses HotPrefixCache lookup and commit" {
+    const s = mlx.gpuStream();
+    const SlotMod = @import("../slot.zig").Slot;
+    const SubmitParams = @import("../../../host/gpu_thread/params.zig").SubmitParams;
+    const LoadedModel = @import("../../../host/registry/registry.zig").LoadedModel;
+    const SchedulerMod = @import("../scheduler.zig").Scheduler;
+    const commitSlotIfApplicable = @import("../commit.zig").commitSlotIfApplicable;
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+
+    var lm: LoadedModel = undefined;
+    lm.engine = null;
+    lm.transformer = null;
+    lm.prefix_cache = &hc;
+
+    const cfg: model_mod.ModelConfig = .{ .num_hidden_layers = 3 };
+    var prompt_a: [300]u32 = undefined;
+    var prompt_b: [300]u32 = undefined;
+    for (0..300) |i| {
+        prompt_a[i] = @intCast(100 + i);
+        prompt_b[i] = @intCast(1000 + i);
+    }
+
+    var sch: SchedulerMod = undefined;
+    sch.allocator = testing.allocator;
+    sch.io = testing.io;
+    sch.hot_prefix_cache = &hc;
+    sch.metrics = null;
+    sch.digest_mu = .init;
+    sch.hot_cache_digests = &.{};
+    sch.resident_hot_cache_bytes = .init(0);
+    sch.reclaimable_hot_cache_bytes = .init(0);
+    sch.hot_cache_parked_bytes = .init(0);
+    sch.hot_cache_checked_out_bytes = .init(0);
+    sch.hot_cache_evicted_billed_bytes = .init(0);
+    sch.hot_cache_evicted_live_bytes = .init(0);
+    sch.digest_residency = 0;
+    defer if (sch.hot_cache_digests.len > 0) testing.allocator.free(sch.hot_cache_digests);
+
+    const base_a: SubmitParams = .{
+        .model = &lm,
+        .prompt_ids = &prompt_a,
+        .sampling = .{ .temperature = 0 },
+        .eos_token_ids = &.{},
+        .max_tokens = 1,
+    };
+
+    // Commit prompt_a under default depth (loop_depth = 0).
+    const slot_a_commit = try SlotMod.init(testing.allocator, testing.io, &cfg, base_a, .dense);
+    defer slot_a_commit.deinit();
+    try testFillCache(&slot_a_commit.cache, s, 3, prompt_a.len);
+    slot_a_commit.cancelled_prefill.forwarded = prompt_a.len;
+    commitSlotIfApplicable(&sch, slot_a_commit);
+    try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
+
+    // Default depth lookup hits the committed prefix.
+    const slot_a_hit = try SlotMod.init(testing.allocator, testing.io, &cfg, base_a, .dense);
+    defer slot_a_hit.deinit();
+    const hit_res = try hc.lookupAndRestoreWithMedia(
+        &slot_a_hit.cache,
+        &slot_a_hit.moe_seq_offset,
+        slot_a_hit.ssm_entries,
+        s,
+        slot_a_hit.full_prompt,
+        slot_a_hit.has_tools,
+        slot_a_hit.media,
+        null,
+        null,
+        null,
+        slot_a_hit.skip_prefix_cache or slot_a_hit.cache_variant != 0,
+    );
+    try testing.expect(hit_res.matched > 0);
+
+    // Non-default depths bypass lookup cleanly even for an exact prompt match.
+    for ([_]u32{ 1, 2 }) |d| {
+        var params_d = base_a;
+        params_d.loop_depth = d;
+        const slot_d = try SlotMod.init(testing.allocator, testing.io, &cfg, params_d, .dense);
+        defer slot_d.deinit();
+        try testing.expect(slot_d.cache_variant != 0);
+        const res = try hc.lookupAndRestoreWithMedia(
+            &slot_d.cache,
+            &slot_d.moe_seq_offset,
+            slot_d.ssm_entries,
+            s,
+            slot_d.full_prompt,
+            slot_d.has_tools,
+            slot_d.media,
+            null,
+            null,
+            null,
+            slot_d.skip_prefix_cache or slot_d.cache_variant != 0,
+        );
+        try testing.expectEqual(@as(usize, 0), res.matched);
+    }
+
+    // Committing a distinct prompt under non-default depth must not pollute the cache.
+    const params_b_t1: SubmitParams = .{
+        .model = &lm,
+        .prompt_ids = &prompt_b,
+        .sampling = .{ .temperature = 0 },
+        .eos_token_ids = &.{},
+        .max_tokens = 1,
+        .loop_depth = 1,
+    };
+    const slot_b_t1 = try SlotMod.init(testing.allocator, testing.io, &cfg, params_b_t1, .dense);
+    defer slot_b_t1.deinit();
+    try testFillCache(&slot_b_t1.cache, s, 3, prompt_b.len);
+    slot_b_t1.cancelled_prefill.forwarded = prompt_b.len;
+    commitSlotIfApplicable(&sch, slot_b_t1);
+    try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
+
+    const params_b_0: SubmitParams = .{
+        .model = &lm,
+        .prompt_ids = &prompt_b,
+        .sampling = .{ .temperature = 0 },
+        .eos_token_ids = &.{},
+        .max_tokens = 1,
+    };
+    const slot_b_0 = try SlotMod.init(testing.allocator, testing.io, &cfg, params_b_0, .dense);
+    defer slot_b_0.deinit();
+    const res_b = try hc.lookupAndRestoreWithMedia(
+        &slot_b_0.cache,
+        &slot_b_0.moe_seq_offset,
+        slot_b_0.ssm_entries,
+        s,
+        slot_b_0.full_prompt,
+        slot_b_0.has_tools,
+        slot_b_0.media,
+        null,
+        null,
+        null,
+        slot_b_0.skip_prefix_cache or slot_b_0.cache_variant != 0,
+    );
+    try testing.expectEqual(@as(usize, 0), res_b.matched);
+}

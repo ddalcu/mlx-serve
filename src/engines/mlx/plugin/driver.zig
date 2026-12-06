@@ -1641,6 +1641,7 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
         .adopt_slot = if (ctx.prefill) ctx.adopt_slot else 0,
         .adopt_len = if (ctx.prefill) ctx.adopt_len else 0,
         .adapter_id = ctx.adapter_id,
+        .loop_depth = ctx.loop_depth,
     };
     if (ctx.prefill) ctx.adopt_slot = 0;
     var out: abi.ForwardOut = .{ .captured = &captured };
@@ -1774,6 +1775,7 @@ pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) 
         .draft_ids = .of(ask.copy),
         .round_ms = .of(ask.round_ms),
         .settles_round = true,
+        .loop_depth = ctx.loop_depth,
     };
     var out: abi.ForwardOut = .{};
     intree.enter(ctx);
@@ -1906,6 +1908,7 @@ pub fn nativeVerify(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk)
         .draft_seed = if (ask.law) |l| l.seed else 0,
         .round_ms = .of(ask.round_ms),
         .settles_round = true,
+        .loop_depth = ctx.loop_depth,
     };
     var out: abi.ForwardOut = .{};
     intree.enter(ctx);
@@ -2003,6 +2006,7 @@ pub fn nativeStepGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []cons
             .top_p = ask.top_p,
             .min_p = ask.min_p,
             .settles_round = true,
+            .loop_depth = ctx.loop_depth,
         };
     }
     if (n == 1) intree.enter(ctxs[0]);
@@ -2076,6 +2080,7 @@ pub fn nativeVerifyGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []co
             .draft_seed = if (ask.law) |l| l.seed else 0,
             .round_ms = .of(ask.round_ms),
             .settles_round = true,
+            .loop_depth = ctx.loop_depth,
         };
     }
     const v = nd.verify_group.?(b.model, &fs, &outs, @intCast(n));
@@ -2137,6 +2142,7 @@ fn forwardEncoderBatch(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids
         .key_mask = .{ .ctx = if (ctx.key_pad_mask != null) mask.ctx else null },
         .media = .{ .ctx = if (ctx.vision_embeddings) |ve| ve.ctx else null },
         .eval_every = evalEvery(&xfm.config, b.positions, rows, rows, false),
+        .loop_depth = ctx.loop_depth,
     };
     var out: abi.ForwardOut = .{};
     const v = b.table.forward(b.model, &f, &out);
@@ -2298,6 +2304,12 @@ fn batchAdapter(ctxs: []const *const ForwardCtx) u64 {
     return a;
 }
 
+fn batchLoopDepth(ctxs: []const *const ForwardCtx) u32 {
+    const d = ctxs[0].loop_depth;
+    for (ctxs) |c| std.debug.assert(c.loop_depth == d);
+    return d;
+}
+
 pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ctxs: []const *ForwardCtx, rope_offsets: []const u32, hidden_rows: ?*?[]Array) ![]Array {
     const n = next_tokens.len;
     if (n > MAX_BATCH_ROWS) return error.PluginForwardUnsupported;
@@ -2335,6 +2347,7 @@ pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ct
         .cache_ops = &cache_ops.ops,
         .ablation = try ablated.init(ctxs),
         .adapter_id = batchAdapter(ctxs),
+        .loop_depth = batchLoopDepth(ctxs),
     };
     var out: abi.ForwardOut = .{};
     intree.enterBatch(ctxs);
@@ -2407,6 +2420,7 @@ pub fn forwardBatchedVerify(xfm: *Transformer, b: *Bound, token_arr: Array, ctxs
         .cache_ops = &cache_ops.ops,
         .ablation = try ablated.init(ctxs),
         .adapter_id = batchAdapter(ctxs),
+        .loop_depth = batchLoopDepth(ctxs),
     };
     var out: abi.ForwardOut = .{};
     intree.enterBatch(ctxs);

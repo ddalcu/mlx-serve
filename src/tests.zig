@@ -404,5 +404,6 @@ test {
     _ = @import("mlx/ffi.zig");
     _ = @import("testing/fake_engine.zig"); // the engine contract suite against the fake engines
     _ = @import("kit_header.zig"); // the C names a released header had
+    _ = @import("abi/plugin.zig");
     _ = @import("abi/exactness_test.zig"); // the exactness contracts (run on the fakes from fake_engine.zig)
 }

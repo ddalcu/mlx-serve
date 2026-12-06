@@ -243,6 +243,8 @@ pub const SubmitParams = struct {
     /// The request's LoRA adapter (`--lora-module` alias, `sdk/weights/lora.zig` `serverAdapterId`): the
     /// engine stamps it onto the plugin forward, and it keys the slot's cache variant. 0 = the base model.
     adapter_id: u64 = 0,
+    /// Per-request loop pass depth (`0` = trunk default `T_max`, `1..T_max` = requested depth).
+    loop_depth: u32 = 0,
     /// A spoken reply (the model's `SpeechFacts`); null = text only.
     speech: ?@import("../../sdk/request/speech.zig").Request = null,
     /// Wave 1.A: per-request override of the process-default KV-cache quant

@@ -989,7 +989,7 @@ pub fn freeParsed(p: *abi.Parsed) callconv(.c) void {
 
 /// What the host reads off a parsed pack.
 pub fn facts(c: *Config) abi.Parsed {
-    var p: abi.Parsed = .{ .private = c };
+    var p: abi.Parsed = .{ .private = c, .loop_max_depth = if (c.isLoopActive()) c.loop_depth else 0 };
     if (c.scaling_overrides) |doc| p.scaling = .{ .overrides = abi.Str.of(doc), .window = c.scaling_window };
     p.caps = .{
         .batches_decode = !c.isLoopActive(),

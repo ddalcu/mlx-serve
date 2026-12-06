@@ -533,6 +533,8 @@ pub const ModelConfig = struct {
     loop_override: ?[]const u8 = null,
     loop_depth_override: ?u32 = null,
     loopcd_override: ?[]const u8 = null,
+    /// Loaded loop depth cap (`T_max`, >= 2 when looped; 0 = non-looped or single-pass).
+    loop_max_depth: u32 = 0,
     /// The pack's `config_overrides` document that was deep-merged into the bytes this config was parsed
     /// from. The SSD KV root hashes THIS, so a stored cache is never filed under a rope the load did not use. Owned.
     config_overrides_applied: ?[]const u8 = null,
@@ -1718,6 +1720,11 @@ pub const ModelConfig = struct {
         return sc;
     }
 
+    /// Loaded loop depth cap (`T_max` from the bound plugin when present, else `loop_max_depth`); 0 = non-looped.
+    pub fn loopMaxDepth(self: *const ModelConfig) u32 {
+        return if (self.plugin) |b| b.parsed.loopMaxDepth() else self.loop_max_depth;
+    }
+
     /// Free the allocator-owned fields (`ngram_table_path`, allocPrint'd by
     /// `parseConfig`, and `drafter_override`); everything else is plain data or a borrowed slice. Every
     /// `destroy` of a parsed config pairs with this, or a qwen4 load leaks the
@@ -1948,6 +1955,7 @@ fn parseConfigWith(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
         log.info("[vision] EmbeddingGemma 2 processors: {d} soft tokens per image, {d} per video frame, at most {d} frames\n", .{ config.gv_image_tokens, config.gv_video_tokens, config.gv_video_frames });
     }
 
+    if (binding) |b| config.loop_max_depth = b.parsed.loopMaxDepth();
     config.plugin = binding;
     return stamped(config, &per_model);
 }

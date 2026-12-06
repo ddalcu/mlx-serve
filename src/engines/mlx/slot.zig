@@ -80,6 +80,8 @@ pub const Slot = struct {
     /// What the request changes about the model's state (`ModuleBinding.variant`; a directional ablation's key): a
     /// module-owned cache keys its entries by it, the KV prefix cache is neither read nor written.
     cache_variant: u64 = 0,
+    /// Per-request loop pass depth (`0` = trunk default `T_max`, `1..T_max` = requested depth).
+    loop_depth: u32 = 0,
     /// Set while the slot is prefilled at another prefill's chunk boundary: the most uncached tokens it
     /// may forward there. A restore that covers less than the pre-filter peeked hands the request back.
     boundary_max_tail: ?usize = null,
@@ -309,6 +311,15 @@ pub const Slot = struct {
         const eos_owned = try allocator.dupe(u32, params.eos_token_ids);
         errdefer allocator.free(eos_owned);
 
+        var cache_variant: u64 = if (params.ablation) |a| a.key else params.adapter_id;
+        if (params.loop_depth != 0) {
+            var h = std.hash.Wyhash.init(cache_variant);
+            h.update("loop_depth");
+            h.update(std.mem.asBytes(&params.loop_depth));
+            const mixed = h.final();
+            cache_variant = if (mixed == 0) 1 else mixed;
+        }
+
         slot.* = .{
             .allocator = allocator,
             .io = io,
@@ -391,7 +402,8 @@ pub const Slot = struct {
             .prompt_logprobs = params.prompt_logprobs,
             .prompt_logprobs_buf = .empty,
             .skip_prefix_cache = params.prompt_logprobs,
-            .cache_variant = if (params.ablation) |a| a.key else params.adapter_id,
+            .cache_variant = cache_variant,
+            .loop_depth = params.loop_depth,
             .priority = params.priority,
         };
 
@@ -411,6 +423,7 @@ pub const Slot = struct {
             .kv_attn_fused = params.kv_attn_fused,
             .ablation = params.ablation,
             .adapter_id = params.adapter_id,
+            .loop_depth = params.loop_depth,
         };
 
         return slot;
@@ -807,4 +820,51 @@ test "Slot.init sizes KVCache and SSMCacheEntry from bound parsed.shell.num_hidd
     try testing.expectEqual(@as(u32, 40), cfg.num_hidden_layers);
     try testing.expectEqual(@as(usize, 72), slot.cache.entries.len);
     try testing.expectEqual(@as(usize, 72), slot.ssm_entries.?.len);
+}
+
+test "slot loop_depth: non-default depth sets distinct non-zero cache_variant" {
+    const testing = std.testing;
+    var lm: model_registry_mod.LoadedModel = undefined;
+    lm.engine = null;
+    lm.transformer = null;
+    lm.prefix_cache = null;
+    const cfg: ModelConfig = .{ .num_hidden_layers = 0 };
+    const base_params: SubmitParams = .{
+        .model = &lm,
+        .prompt_ids = &.{ 1, 2 },
+        .sampling = .{ .temperature = 0 },
+        .eos_token_ids = &.{},
+        .max_tokens = 1,
+    };
+
+    const s0 = try Slot.init(testing.allocator, testing.io, &cfg, base_params, .dense);
+    defer s0.deinit();
+    try testing.expectEqual(@as(u32, 0), s0.loop_depth);
+    try testing.expectEqual(@as(u32, 0), s0.ctx.loop_depth);
+    try testing.expectEqual(@as(u64, 0), s0.cache_variant);
+
+    var p1 = base_params;
+    p1.loop_depth = 1;
+    const s1 = try Slot.init(testing.allocator, testing.io, &cfg, p1, .dense);
+    defer s1.deinit();
+    try testing.expectEqual(@as(u32, 1), s1.loop_depth);
+    try testing.expectEqual(@as(u32, 1), s1.ctx.loop_depth);
+    try testing.expect(s1.cache_variant != 0);
+
+    var p2 = base_params;
+    p2.loop_depth = 2;
+    const s2 = try Slot.init(testing.allocator, testing.io, &cfg, p2, .dense);
+    defer s2.deinit();
+    try testing.expectEqual(@as(u32, 2), s2.loop_depth);
+    try testing.expectEqual(@as(u32, 2), s2.ctx.loop_depth);
+    try testing.expect(s2.cache_variant != 0);
+    try testing.expect(s2.cache_variant != s1.cache_variant);
+
+    var p_ada = p1;
+    p_ada.adapter_id = 0x1234;
+    const s_ada = try Slot.init(testing.allocator, testing.io, &cfg, p_ada, .dense);
+    defer s_ada.deinit();
+    try testing.expect(s_ada.cache_variant != 0);
+    try testing.expect(s_ada.cache_variant != 0x1234);
+    try testing.expect(s_ada.cache_variant != s1.cache_variant);
 }

@@ -20,8 +20,21 @@ const Transformer = @import("../../engines/mlx/transformer.zig").Transformer;
 const ForwardCtx = @import("../../engines/mlx/forward_ctx.zig").ForwardCtx;
 const KVCache = @import("../../engines/mlx/kv/cache.zig").KVCache;
 const SSMCacheEntry = @import("../../engines/mlx/ssm/entry.zig").SSMCacheEntry;
+const ssmRollbackFromCapture = @import("../../engines/mlx/ssm/entry.zig").ssmRollbackFromCapture;
+const ssmFreeSpecCapture = @import("../../engines/mlx/ssm/entry.zig").ssmFreeSpecCapture;
 const nextSsmMemberGen = @import("../../engines/mlx/ssm/group.zig").nextSsmMemberGen;
 const ssmFreeQsaState = @import("qsa/history.zig").ssmFreeQsaState;
+const decode_attn_quant = @import("../../sdk/blocks/attention/decode_attn_quant.zig");
+const plugin_abi = @import("../../abi/plugin.zig");
+const plugin_config = @import("../../engines/mlx/plugin/config.zig");
+const FsPackDir = @import("../../host/registry/pack_dir.zig").FsPackDir;
+const qwen4CompareRows = @import("../../sdk/testing/parity.zig").qwen4CompareRows;
+const qwen4ReadF32 = @import("../../sdk/testing/parity.zig").qwen4ReadF32;
+const qconfig = @import("config.zig");
+const toModelConfig = @import("model_config.zig").toModelConfig;
+const trunk_load = @import("trunk_load.zig");
+const forward_mod = @import("forward.zig");
+const Trunk = @import("trunk.zig").Trunk;
 const qwen4 = @import("plugin.zig");
 const ple_gpu = @import("ple_gpu.zig");
 const fixture = @import("fixture.zig");
@@ -358,4 +371,357 @@ test "qwen4_exp served: an image prompt (M-RoPE table, rows spliced across a chu
         try oracle.check(try g.adopt(try x.forwardWith(&slot.ctx, try tokens(&g, ch.ids))), null, false);
     }
     try oracle.close();
+}
+
+const LoadedTrunkPack = struct {
+    fs: FsPackDir,
+    parsed: plugin_abi.Parsed,
+    cfg: model.ModelConfig,
+    weights: model.Weights,
+    tr: Trunk,
+
+    fn open(a: std.mem.Allocator, io: std.Io, dir: []const u8, config_bytes: []const u8, settings_json: []const u8) !LoadedTrunkPack {
+        var fs = try FsPackDir.open(io, dir);
+        errdefer fs.close();
+        const pd = fs.packDir();
+        const full_settings = if (std.mem.eql(u8, settings_json, "{}"))
+            try std.fmt.allocPrint(a, "{{\"model_dir\":\"{s}\"}}", .{dir})
+        else
+            try std.fmt.allocPrint(a, "{{\"model_dir\":\"{s}\",{s}", .{ dir, settings_json[1..] });
+        defer a.free(full_settings);
+
+        var parsed: plugin_abi.Parsed = .{};
+        try testing.expect(qconfig.parse(&pd, .of(config_bytes), .of(full_settings), null, false, &parsed).isOk());
+        errdefer qconfig.freeParsed(&parsed);
+
+        var cfg = try toModelConfig(a, qconfig.of(&parsed), dir);
+        errdefer cfg.deinit(a);
+        var weights = try model.loadModelWeights(io, a, dir, &cfg, false);
+        errdefer weights.deinit();
+        model.resolveWeightPrefix(&cfg, &weights);
+
+        const load_ctx: plugin_abi.LoadCtx = .{
+            .model_dir = .of(dir),
+            .dir = &pd,
+            .parsed = &parsed,
+            .settings_json = .of(settings_json),
+        };
+        var tr = try trunk_load.load(io, a, &cfg, &weights, .{ .ctx = &load_ctx });
+        errdefer tr.deinit();
+        return .{ .fs = fs, .parsed = parsed, .cfg = cfg, .weights = weights, .tr = tr };
+    }
+
+    fn deinit(self: *LoadedTrunkPack, a: std.mem.Allocator) void {
+        self.tr.deinit();
+        self.weights.deinit();
+        self.cfg.deinit(a);
+        qconfig.freeParsed(&self.parsed);
+        self.fs.close();
+    }
+};
+
+fn runServedSequence(a: std.mem.Allocator, x: *Transformer, layers: u32, req_depth: u32, prompt: []const i32, dec: []const i32) ![]f32 {
+    var slot: Slot = undefined;
+    try slot.init(layers);
+    defer slot.deinit(x);
+    slot.ctx.loop_depth = req_depth;
+
+    var out = std.ArrayList(f32).empty;
+    errdefer out.deinit(a);
+    {
+        var g = ops.Graph.init(a, mlx.gpuStream());
+        defer g.deinit();
+        const l = try g.adopt(try x.forwardWith(&slot.ctx, try tokens(&g, prompt)));
+        const part = try qwen4ReadF32(a, l, x.s);
+        defer a.free(part);
+        try out.appendSlice(a, part);
+    }
+    for (dec) |tok| {
+        var g = ops.Graph.init(a, mlx.gpuStream());
+        defer g.deinit();
+        const one = [_]i32{tok};
+        const l = try g.adopt(try x.forwardWith(&slot.ctx, try tokens(&g, &one)));
+        const part = try qwen4ReadF32(a, l, x.s);
+        defer a.free(part);
+        try out.appendSlice(a, part);
+    }
+    return out.toOwnedSlice(a);
+}
+
+test "qwen4 loop_depth: per-request T=1, T=2, T=3 on T_max=3 trunk are bit-equal across core_exit and layer_tap" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const prev_dq = decode_attn_quant.decode_attn_quant_override;
+    decode_attn_quant.decode_attn_quant_override = false;
+    defer decode_attn_quant.decode_attn_quant_override = prev_dq;
+    const a = testing.allocator;
+    const io = testing.io;
+
+    const prompt = [_]i32{ 3, 7, 1, 12, 30, 5, 9, 22, 4, 17, 2, 28 };
+    const dec = [_]i32{ 40, 41 };
+    const whole_chunks = [_]usize{prompt.len};
+    const split_chunks = [_]usize{ 5, 5, 2 };
+
+    const arms = .{
+        .{ "core_exit", "first" },
+        .{ "layer_tap", "prev" },
+    };
+    inline for (arms) |arm| {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const pack_files = try fixture.files(arena.allocator(), 7, .bf16);
+
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        for (pack_files) |f| try tmp.dir.writeFile(io, .{ .sub_path = f.name, .data = f.bytes });
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+        var stock = try LoadedTrunkPack.open(a, io, dir, pack_files[0].bytes, "{}");
+        defer stock.deinit(a);
+        try testing.expect(stock.tr.loop == null);
+        const ref_t1_whole = try forward_mod.runForwardLoopSequence(a, &stock.tr, stock.parsed.shell.num_hidden_layers, &prompt, &whole_chunks, &dec);
+        defer a.free(ref_t1_whole);
+        const ref_t1_split = try forward_mod.runForwardLoopSequence(a, &stock.tr, stock.parsed.shell.num_hidden_layers, &prompt, &split_chunks, &dec);
+        defer a.free(ref_t1_split);
+
+        try forward_mod.writeForwardLoopSidecar(io, a, tmp.dir, "loop", arm[0], 0.15, arm[1]);
+
+        var t2_pack = try LoadedTrunkPack.open(a, io, dir, pack_files[0].bytes, "{\"loop_depth\":2}");
+        defer t2_pack.deinit(a);
+        try testing.expectEqual(@as(u32, 2), t2_pack.tr.loop.?.effective_depth);
+        const ref_t2_whole = try forward_mod.runForwardLoopSequence(a, &t2_pack.tr, t2_pack.parsed.shell.num_hidden_layers, &prompt, &whole_chunks, &dec);
+        defer a.free(ref_t2_whole);
+        const ref_t2_split = try forward_mod.runForwardLoopSequence(a, &t2_pack.tr, t2_pack.parsed.shell.num_hidden_layers, &prompt, &split_chunks, &dec);
+        defer a.free(ref_t2_split);
+
+        var t3_pack = try LoadedTrunkPack.open(a, io, dir, pack_files[0].bytes, "{}");
+        defer t3_pack.deinit(a);
+        const t_max_visits = t3_pack.parsed.shell.num_hidden_layers;
+        try testing.expectEqual(@as(u32, 8), t_max_visits);
+        try testing.expectEqual(@as(u32, 3), t3_pack.tr.loop.?.effective_depth);
+
+        const dyn_t0 = try forward_mod.runForwardLoopSequenceWithDepth(a, &t3_pack.tr, t_max_visits, 0, &prompt, &whole_chunks, &dec);
+        defer a.free(dyn_t0);
+        const dyn_t3 = try forward_mod.runForwardLoopSequenceWithDepth(a, &t3_pack.tr, t_max_visits, 3, &prompt, &whole_chunks, &dec);
+        defer a.free(dyn_t3);
+        try forward_mod.expectLogitBitsEqual(dyn_t0, dyn_t3);
+        try testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(ref_t1_whole), std.mem.sliceAsBytes(dyn_t0)));
+        try testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(ref_t2_whole), std.mem.sliceAsBytes(dyn_t0)));
+
+        const dyn_t1_whole = try forward_mod.runForwardLoopSequenceWithDepth(a, &t3_pack.tr, t_max_visits, 1, &prompt, &whole_chunks, &dec);
+        defer a.free(dyn_t1_whole);
+        try forward_mod.expectLogitBitsEqual(ref_t1_whole, dyn_t1_whole);
+        const dyn_t1_split = try forward_mod.runForwardLoopSequenceWithDepth(a, &t3_pack.tr, t_max_visits, 1, &prompt, &split_chunks, &dec);
+        defer a.free(dyn_t1_split);
+        try forward_mod.expectLogitBitsEqual(ref_t1_split, dyn_t1_split);
+
+        const dyn_t2_whole = try forward_mod.runForwardLoopSequenceWithDepth(a, &t3_pack.tr, t_max_visits, 2, &prompt, &whole_chunks, &dec);
+        defer a.free(dyn_t2_whole);
+        try forward_mod.expectLogitBitsEqual(ref_t2_whole, dyn_t2_whole);
+        const dyn_t2_split = try forward_mod.runForwardLoopSequenceWithDepth(a, &t3_pack.tr, t_max_visits, 2, &prompt, &split_chunks, &dec);
+        defer a.free(dyn_t2_split);
+        try forward_mod.expectLogitBitsEqual(ref_t2_split, dyn_t2_split);
+
+        const dyn_clamped = try forward_mod.runForwardLoopSequenceWithDepth(a, &t3_pack.tr, t_max_visits, 9, &prompt, &whole_chunks, &dec);
+        defer a.free(dyn_clamped);
+        try forward_mod.expectLogitBitsEqual(dyn_t0, dyn_clamped);
+        try testing.expectEqual(@as(u32, 3), t3_pack.tr.loop.?.effective_depth);
+    }
+}
+
+test "qwen4 loop_depth: solo MTP verify succeeds at eff_depth 1 and 2 on T_max=3 trunk" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const prev_dq = decode_attn_quant.decode_attn_quant_override;
+    decode_attn_quant.decode_attn_quant_override = false;
+    defer decode_attn_quant.decode_attn_quant_override = prev_dq;
+    const a = testing.allocator;
+    const io = testing.io;
+    const pack = try forward_mod.ForwardLoopMtpPack.init(a, io);
+    defer pack.deinit(a);
+    const s = pack.tr.s;
+
+    try testing.expect(pack.tr.isLoopActive());
+    try testing.expect(pack.tr.qwen4_mtp != null);
+    const visits = pack.tr.visitCount();
+    try testing.expectEqual(@as(u32, 8), visits);
+
+    const vocab: usize = @intCast(pack.cfg.vocab_size);
+    const prompt = [_]i32{ 3, 7, 1, 12, 30, 5, 9, 22, 4, 17 };
+    const cont_tokens = [_]i32{ 40, 41, 42 };
+    const verify_len: usize = 4;
+
+    const whole_chunks = [_]usize{prompt.len};
+    const t3_prefill = try forward_mod.runForwardLoopSequenceWithDepth(a, &pack.tr, visits, 3, &prompt, &whole_chunks, &.{});
+    defer a.free(t3_prefill);
+
+    for ([_]u32{ 1, 2 }) |eff_depth| {
+        const eff_prefill = try forward_mod.runForwardLoopSequenceWithDepth(a, &pack.tr, visits, eff_depth, &prompt, &whole_chunks, &.{});
+        defer a.free(eff_prefill);
+        try testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(t3_prefill), std.mem.sliceAsBytes(eff_prefill)));
+
+        for ([_]u32{ 2, 0 }) |accepted| {
+            const sl = try forward_mod.Qwen4TestSlot.init(a, visits);
+            defer sl.deinit(a);
+            sl.ctx.loop_depth = eff_depth;
+
+            var h_all = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(h_all);
+            sl.ctx.capture_stream_all = &h_all;
+            const p_logits_arr = try sl.forward(&pack.tr, &prompt);
+            sl.ctx.capture_stream_all = null;
+            defer _ = mlx.mlx_array_free(p_logits_arr);
+            const p_logits = try qwen4ReadF32(a, p_logits_arr, s);
+            defer a.free(p_logits);
+            const t1 = forward_mod.argmaxRowF32(p_logits[(prompt.len - 1) * vocab ..]);
+
+            try pack.tr.qwen4MtpReset();
+            const h_shape = mlx.getShape(h_all);
+            {
+                var h_prefix = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(h_prefix);
+                try mlx.check(mlx.mlx_slice(&h_prefix, h_all, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ h_shape[0], @intCast(prompt.len - 1), h_shape[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+                const prime_ids = mlx.mlx_array_new_data(@ptrCast(prompt[1..].ptr), &[_]c_int{ 1, @intCast(prompt.len - 1) }, 2, .int32);
+                defer _ = mlx.mlx_array_free(prime_ids);
+                const po = try pack.tr.qwen4MtpForward(h_prefix, prime_ids, 1, null, .all_rows);
+                _ = mlx.mlx_array_free(po.logits);
+                _ = mlx.mlx_array_free(po.stream);
+            }
+            var drafts: [verify_len - 1]i32 = undefined;
+            var cur_h = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cur_h);
+            try mlx.check(mlx.mlx_slice(&cur_h, h_all, &[_]c_int{ 0, @intCast(prompt.len - 1), 0 }, 3, &[_]c_int{ h_shape[0], @intCast(prompt.len), h_shape[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+            var cur_tok = t1;
+            for (0..drafts.len) |d| {
+                const one = [_]i32{cur_tok};
+                const tid = mlx.mlx_array_new_data(@ptrCast(&one), &[_]c_int{ 1, 1 }, 2, .int32);
+                defer _ = mlx.mlx_array_free(tid);
+                const mo = try pack.tr.qwen4MtpForward(cur_h, tid, @intCast(prompt.len + d), null, .last_row);
+                defer _ = mlx.mlx_array_free(mo.logits);
+                const m_logits = try qwen4ReadF32(a, mo.logits, s);
+                defer a.free(m_logits);
+                drafts[d] = forward_mod.argmaxRowF32(m_logits);
+                cur_tok = drafts[d];
+                _ = mlx.mlx_array_free(cur_h);
+                cur_h = mo.stream;
+            }
+
+            const verify_tokens = [_]i32{ t1, drafts[0], drafts[1], drafts[2] };
+            const kv_step_snap = sl.cache.step;
+            const base = sl.off;
+            sl.ctx.capture_ssm_seq = true;
+            const v_logits = try sl.forward(&pack.tr, &verify_tokens);
+            sl.ctx.capture_ssm_seq = false;
+            _ = mlx.mlx_array_free(v_logits);
+
+            try sl.cache.truncate(base + 1 + accepted, s);
+            sl.cache.step = kv_step_snap;
+            for (sl.entries) |*e| try ssmRollbackFromCapture(e, accepted, @intCast(verify_len), s);
+            for (sl.entries) |*e| ssmFreeSpecCapture(e);
+            sl.off = base + 1 + accepted;
+
+            var got = std.ArrayList(f32).empty;
+            defer got.deinit(a);
+            for (cont_tokens) |tok| {
+                const one = [_]i32{tok};
+                const part = try forward_mod.forwardLoopSlice(a, &pack.tr, sl, &one);
+                defer a.free(part);
+                try got.appendSlice(a, part);
+            }
+
+            const ref_sl = try forward_mod.Qwen4TestSlot.init(a, visits);
+            defer ref_sl.deinit(a);
+            ref_sl.ctx.loop_depth = eff_depth;
+            const ref_prefill = try forward_mod.forwardLoopSlice(a, &pack.tr, ref_sl, &prompt);
+            a.free(ref_prefill);
+            for (verify_tokens[0 .. 1 + accepted]) |tok| {
+                const one = [_]i32{tok};
+                const part = try forward_mod.forwardLoopSlice(a, &pack.tr, ref_sl, &one);
+                a.free(part);
+            }
+            var want = std.ArrayList(f32).empty;
+            defer want.deinit(a);
+            for (cont_tokens) |tok| {
+                const one = [_]i32{tok};
+                const part = try forward_mod.forwardLoopSlice(a, &pack.tr, ref_sl, &one);
+                defer a.free(part);
+                try want.appendSlice(a, part);
+            }
+
+            const cmp = qwen4CompareRows(got.items, want.items, cont_tokens.len, vocab);
+            try testing.expect(cmp.min_cos > 0.999);
+            try testing.expectEqual(cont_tokens.len, cmp.argmax_agree);
+        }
+    }
+    try testing.expectEqual(@as(u32, 3), pack.tr.loop.?.effective_depth);
+}
+
+test "qwen4 loop_depth: parseConfig exposes loopMaxDepth and driver/plugin.runOne forward honors abi.Forward.loop_depth" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const pack_files = try fixture.files(arena.allocator(), 7, .bf16);
+
+    var tmp_stock = testing.tmpDir(.{});
+    defer tmp_stock.cleanup();
+    for (pack_files) |f| try tmp_stock.dir.writeFile(io, .{ .sub_path = f.name, .data = f.bytes });
+    var sbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_stock = sbuf[0..try tmp_stock.dir.realPath(io, &sbuf)];
+
+    var scfg_stock = try model.parseConfig(io, a, dir_stock);
+    defer scfg_stock.deinit(a);
+    try testing.expectEqual(@as(u32, 0), scfg_stock.loopMaxDepth());
+
+    var tmp_loop = testing.tmpDir(.{});
+    defer tmp_loop.cleanup();
+    for (pack_files) |f| try tmp_loop.dir.writeFile(io, .{ .sub_path = f.name, .data = f.bytes });
+    try forward_mod.writeForwardLoopSidecar(io, a, tmp_loop.dir, "loop", "core_exit", 0.15, "first");
+    var lbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_loop = lbuf[0..try tmp_loop.dir.realPath(io, &lbuf)];
+
+    var scfg_looped = try model.parseConfig(io, a, dir_loop);
+    defer scfg_looped.deinit(a);
+    try testing.expect(scfg_looped.plugin != null);
+    try testing.expectEqual(@as(u32, 3), scfg_looped.loopMaxDepth());
+    try testing.expectEqual(@as(u32, 3), scfg_looped.plugin.?.parsed.loopMaxDepth());
+    try testing.expectEqual(@as(u32, 8), scfg_looped.cacheLayerCount());
+    const mc_from_parsed = plugin_config.modelConfig(&scfg_looped.plugin.?.parsed);
+    try testing.expectEqual(@as(u32, 3), mc_from_parsed.loopMaxDepth());
+
+    var pd_fs = try FsPackDir.open(io, dir_loop);
+    defer pd_fs.close();
+    const pd = pd_fs.packDir();
+    var p_t1: plugin_abi.Parsed = .{};
+    try testing.expect(qconfig.parse(&pd, .of(pack_files[0].bytes), .of("{\"loop_depth\":1}"), null, false, &p_t1).isOk());
+    defer qconfig.freeParsed(&p_t1);
+    try testing.expectEqual(@as(u32, 0), p_t1.loopMaxDepth());
+
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+
+    var served_stock = try driver.load(io, a, &scfg_stock, dir_stock, mlx.gpuStream());
+    defer served_stock.deinit();
+    var served_looped = try driver.load(io, a, &scfg_looped, dir_loop, mlx.gpuStream());
+    defer served_looped.deinit();
+
+    const prompt = [_]i32{ 3, 7, 1, 12, 30, 5, 9, 22 };
+    const dec = [_]i32{ 40, 41 };
+
+    const stock_logits = try runServedSequence(a, &served_stock, scfg_stock.cacheLayerCount(), 0, &prompt, &dec);
+    defer a.free(stock_logits);
+
+    const looped_t1 = try runServedSequence(a, &served_looped, scfg_looped.cacheLayerCount(), 1, &prompt, &dec);
+    defer a.free(looped_t1);
+    try forward_mod.expectLogitBitsEqual(stock_logits, looped_t1);
+
+    const looped_t0 = try runServedSequence(a, &served_looped, scfg_looped.cacheLayerCount(), 0, &prompt, &dec);
+    defer a.free(looped_t0);
+    const looped_t3 = try runServedSequence(a, &served_looped, scfg_looped.cacheLayerCount(), 3, &prompt, &dec);
+    defer a.free(looped_t3);
+    try forward_mod.expectLogitBitsEqual(looped_t0, looped_t3);
+    try testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(stock_logits), std.mem.sliceAsBytes(looped_t0)));
+
+    const looped_t2 = try runServedSequence(a, &served_looped, scfg_looped.cacheLayerCount(), 2, &prompt, &dec);
+    defer a.free(looped_t2);
+    try testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(stock_logits), std.mem.sliceAsBytes(looped_t2)));
+    try testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(looped_t0), std.mem.sliceAsBytes(looped_t2)));
 }

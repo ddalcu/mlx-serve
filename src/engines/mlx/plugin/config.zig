@@ -339,6 +339,7 @@ pub fn modelConfig(p: *const abi.Parsed) ModelConfig {
             .cls => .cls,
             .last_token => .last_token,
         },
+        .loop_max_depth = p.loopMaxDepth(),
     };
     if (s.quant.bits > 0) {
         c.quant_bits = s.quant.bits;
@@ -447,6 +448,7 @@ pub fn reparseWithSpan(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, 
     if (b.parsed.weights.prefix.len > 0) config.weight_prefix = b.parsed.weights.prefix.slice();
     config.has_hybrid_layers = b.parsed.cache.ssm_state.entries > 0;
     config.ssm_state_f32 = b.parsed.cache.ssm_state.dtype == .f32;
+    config.loop_max_depth = b.parsed.loopMaxDepth();
     if (b.table.cache.layout != null) {
         config.layer_is_global = @splat(false);
         config.num_kv_shared_layers = 0;

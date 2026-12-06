@@ -378,6 +378,7 @@ fn runOne(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
         .skip_lm_head = f.logits == .none,
         .ple_defer = f.defer_host,
         .ple_pending = r.pending,
+        .loop_depth = f.loopDepth(),
     };
     r.pending = null;
     defer {
@@ -425,9 +426,10 @@ fn runBatched(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     var cpos: [MAX_BATCH_ROWS]u32 = undefined;
     var ctxs: [MAX_BATCH_ROWS]ForwardCtx = undefined;
     var ptrs: [MAX_BATCH_ROWS]*ForwardCtx = undefined;
+    const req_depth = f.loopDepth();
     for (0..n) |i| {
         caches[i] = try slotCaches(m, f, i);
-        ctxs[i] = .{ .cache = caches[i].kv, .moe_seq_offset = &offsets[i], .ssm_entries = caches[i].ssm, .capture_hidden = null, .vision_embeddings = null, .kv_attn_fused = caches[i].packed_reads };
+        ctxs[i] = .{ .cache = caches[i].kv, .moe_seq_offset = &offsets[i], .ssm_entries = caches[i].ssm, .capture_hidden = null, .vision_embeddings = null, .kv_attn_fused = caches[i].packed_reads, .loop_depth = req_depth };
         cpos[i] = batchedCachePos(f, i, &ctxs[i]);
         offsets[i] = cpos[i];
         ptrs[i] = &ctxs[i];
@@ -492,9 +494,10 @@ fn runBatchedVerify(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !voi
     var cpos: [MAX_BATCH_ROWS]u32 = undefined;
     var ctxs: [MAX_BATCH_ROWS]ForwardCtx = undefined;
     var ptrs: [MAX_BATCH_ROWS]*ForwardCtx = undefined;
+    const req_depth = f.loopDepth();
     for (0..n) |i| {
         caches[i] = try slotCaches(m, f, i);
-        ctxs[i] = .{ .cache = caches[i].kv, .moe_seq_offset = &offsets[i], .ssm_entries = caches[i].ssm, .capture_hidden = null, .vision_embeddings = null, .kv_attn_fused = caches[i].packed_reads };
+        ctxs[i] = .{ .cache = caches[i].kv, .moe_seq_offset = &offsets[i], .ssm_entries = caches[i].ssm, .capture_hidden = null, .vision_embeddings = null, .kv_attn_fused = caches[i].packed_reads, .loop_depth = req_depth };
         cpos[i] = batchedCachePos(f, i, &ctxs[i]);
         offsets[i] = cpos[i];
         ptrs[i] = &ctxs[i];

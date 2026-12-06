@@ -543,7 +543,7 @@ const LoopVisit = struct {
     mixer_idx: ?usize,
 };
 
-fn loopVisitInfo(lp_opt: ?*const loop_ops.LoopRuntime, n_layers: usize, visit: usize) LoopVisit {
+fn loopVisitInfo(lp_opt: ?*const loop_ops.LoopRuntime, eff_depth: u32, n_layers: usize, visit: usize) LoopVisit {
     const lp = lp_opt orelse return .{
         .layer_idx = visit,
         .pass = 0,
@@ -552,10 +552,10 @@ fn loopVisitInfo(lp_opt: ?*const loop_ops.LoopRuntime, n_layers: usize, visit: u
         .in_core = false,
         .mixer_idx = null,
     };
-    const info = loop_mod.visitInfo(lp.meta, @intCast(n_layers), lp.effective_depth, @intCast(visit));
+    const info = loop_mod.visitInfo(lp.meta, @intCast(n_layers), eff_depth, @intCast(visit));
     const cs: usize = lp.meta.core_start;
     const ce: usize = lp.meta.core_end;
-    const in_core = visit >= cs and visit < cs + @as(usize, lp.effective_depth) * @as(usize, lp.meta.coreLen());
+    const in_core = visit >= cs and visit < cs + @as(usize, eff_depth) * @as(usize, lp.meta.coreLen());
     return .{
         .layer_idx = info.layer,
         .pass = info.pass,
@@ -654,6 +654,7 @@ fn loopBeforeVisit(
 fn loopAfterVisit(
     self: *Trunk,
     lp: *const loop_ops.LoopRuntime,
+    eff_depth: u32,
     vi: LoopVisit,
     st: *LoopState,
     h: *mlx.mlx_array,
@@ -662,7 +663,7 @@ fn loopAfterVisit(
     seq_len: c_int,
 ) !void {
     if (!vi.in_core) return;
-    const depth: usize = lp.effective_depth;
+    const depth: usize = eff_depth;
     if (lp.meta.mixer_source == .layer_tap and vi.pass + 1 < depth) {
         if (vi.mixer_idx) |midx| {
             try self.hcFlush(h, batch, seq_len, pending);
@@ -757,19 +758,24 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
 
     const ladder = if (ctx.batch_slots != null) self.decode_async_ladder_qwen4 else self.decode_async_ladder;
     var ladder_blocked = false;
-    const lp_opt: ?*const loop_ops.LoopRuntime = if (self.loop) |*lp| (if (lp.isActive()) lp else null) else null;
-    const loop_depth: usize = if (lp_opt) |lp| lp.effective_depth else 1;
+    const req_depth = ctx.loop_depth;
+    const eff_depth: u32 = if (self.loop) |*lp|
+        (if (lp.isActive()) (if (req_depth == 0) lp.effective_depth else @min(req_depth, lp.effective_depth)) else 1)
+    else
+        1;
+    const lp_opt: ?*const loop_ops.LoopRuntime = if (eff_depth >= 2) &self.loop.? else null;
+    const loop_depth: usize = eff_depth;
     var loop_st: LoopState = .{};
     defer if (lp_opt != null) loop_st.deinit();
     const n_layers = layerCap(cfg.num_hidden_layers);
     if (lp_opt) |lp| if (n_layers < lp.meta.core_end) return error.LoopBoundsInvalid;
-    const total_visits: usize = if (lp_opt) |lp| try loop_mod.totalVisits(lp.meta, @intCast(n_layers), lp.effective_depth) else n_layers;
+    const total_visits: usize = if (lp_opt) |lp| try loop_mod.totalVisits(lp.meta, @intCast(n_layers), eff_depth) else n_layers;
     if (entries.len < total_visits) return error.MissingSsmEntries;
 
     var prof_linear_visits: u32 = 0;
     var prof_attn_visits: u32 = 0;
     for (0..total_visits) |visit_idx| {
-        const vi = loopVisitInfo(lp_opt, n_layers, visit_idx);
+        const vi = loopVisitInfo(lp_opt, eff_depth, n_layers, visit_idx);
         const layer_idx = vi.layer_idx;
         const li: u32 = @intCast(layer_idx);
         const cache_li: u32 = @intCast(visit_idx);
@@ -832,8 +838,8 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
             Qwen4Trace.set(&tr.inj_mlp, pre2.inj);
             Qwen4Trace.set(&tr.mlp_out, mlp_out);
         };
-        const next_vi: ?LoopVisit = if (visit_idx + 1 < total_visits) loopVisitInfo(lp_opt, n_layers, visit_idx + 1) else null;
-        const need_flush_after = lp_opt != null and ((vi.in_core and (vi.is_core_exit or (lp_opt.?.meta.mixer_source == .layer_tap and vi.mixer_idx != null and vi.pass + 1 < lp_opt.?.effective_depth))) or
+        const next_vi: ?LoopVisit = if (visit_idx + 1 < total_visits) loopVisitInfo(lp_opt, eff_depth, n_layers, visit_idx + 1) else null;
+        const need_flush_after = lp_opt != null and ((vi.in_core and (vi.is_core_exit or (lp_opt.?.meta.mixer_source == .layer_tap and vi.mixer_idx != null and vi.pass + 1 < loop_depth))) or
             (next_vi != null and next_vi.?.in_core and (next_vi.?.is_core_entry or (next_vi.?.pass >= 1 and next_vi.?.mixer_idx != null))));
         const next_inject = if (next_vi != null and !need_flush_after)
             (if (ml[next_vi.?.layer_idx].hc_attn) |ha| ha.inject_flat else mlx.mlx_array{ .ctx = null })
@@ -842,7 +848,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         if (si.hc) h = try self.hcWrite(h, mlp_out, pre2.inj, batch, seq_len) else try self.hcWriteOrDefer(&h, mlp_out, pre2.inj, batch, seq_len, next_inject, &pending);
         if (prof.timing) try self.hcFlush(&h, batch, seq_len, &pending);
         try prof.lap(h, .hc_write);
-        if (lp_opt) |lp| try loopAfterVisit(self, lp, vi, &loop_st, &h, &pending, batch, seq_len);
+        if (lp_opt) |lp| try loopAfterVisit(self, lp, eff_depth, vi, &loop_st, &h, &pending, batch, seq_len);
         prof.endLayer(if (lw.ple != null) .ple else if (lw.attn == .linear) .gdn else .attn);
         if (ladder != 0 and seq_len == 1 and (visit_idx + 1) % ladder == 0 and !ladder_blocked) {
             // A host-filled PLE leaf reads as zeros until `flushDeferredPle`, so fill it before the first early
@@ -2543,7 +2549,7 @@ const Qwen4LadderRig = struct {
     }
 };
 
-fn expectLogitBitsEqual(want: []const f32, got: []const f32) !void {
+pub fn expectLogitBitsEqual(want: []const f32, got: []const f32) !void {
     try testing.expectEqual(want.len, got.len);
     if (std.mem.eql(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got))) return;
     var n: usize = 0;
@@ -2676,7 +2682,7 @@ fn fillLoopTestBf16(dst: []u16, seed: u64, scale: f64) void {
     }
 }
 
-fn writeForwardLoopSidecar(
+pub fn writeForwardLoopSidecar(
     io: std.Io,
     a: std.mem.Allocator,
     dir: std.Io.Dir,
@@ -2804,7 +2810,7 @@ fn writeForwardLoopSidecar(
     try dir.writeFile(io, .{ .sub_path = spath, .data = st });
 }
 
-fn forwardLoopSlice(
+pub fn forwardLoopSlice(
     a: std.mem.Allocator,
     xfm: *Trunk,
     sl: *Qwen4TestSlot,
@@ -2819,7 +2825,7 @@ fn forwardLoopSlice(
     return qwen4ReadF32(a, logits, xfm.s);
 }
 
-fn runForwardLoopSequence(
+pub fn runForwardLoopSequence(
     a: std.mem.Allocator,
     xfm: *Trunk,
     visits: u32,
@@ -2827,8 +2833,21 @@ fn runForwardLoopSequence(
     chunks: []const usize,
     decode_tokens: []const i32,
 ) ![]f32 {
+    return runForwardLoopSequenceWithDepth(a, xfm, visits, 0, prompt, chunks, decode_tokens);
+}
+
+pub fn runForwardLoopSequenceWithDepth(
+    a: std.mem.Allocator,
+    xfm: *Trunk,
+    visits: u32,
+    req_depth: u32,
+    prompt: []const i32,
+    chunks: []const usize,
+    decode_tokens: []const i32,
+) ![]f32 {
     const sl = try Qwen4TestSlot.init(a, visits);
     defer sl.deinit(a);
+    sl.ctx.loop_depth = req_depth;
     var out = std.ArrayList(f32).empty;
     errdefer out.deinit(a);
 
@@ -3022,7 +3041,7 @@ test "qwen4 forward loop: T=3 prompt, chunked, and token-by-token agree" {
     }
 }
 
-const ForwardLoopMtpPack = struct {
+pub const ForwardLoopMtpPack = struct {
     arena: std.heap.ArenaAllocator,
     tmp: testing.TmpDir,
     dir_buf: [std.fs.max_path_bytes]u8 = undefined,
@@ -3033,7 +3052,7 @@ const ForwardLoopMtpPack = struct {
     weights: model_mod.Weights,
     tr: Trunk,
 
-    fn init(a: std.mem.Allocator, io: std.Io) !*ForwardLoopMtpPack {
+    pub fn init(a: std.mem.Allocator, io: std.Io) !*ForwardLoopMtpPack {
         const fixture_mod = @import("fixture.zig");
         const qconfig = @import("config.zig");
         const toModelConfig = @import("model_config.zig").toModelConfig;
@@ -3075,7 +3094,7 @@ const ForwardLoopMtpPack = struct {
         return self;
     }
 
-    fn deinit(self: *ForwardLoopMtpPack, a: std.mem.Allocator) void {
+    pub fn deinit(self: *ForwardLoopMtpPack, a: std.mem.Allocator) void {
         const qconfig = @import("config.zig");
         self.tr.deinit();
         self.weights.deinit();
@@ -3088,7 +3107,7 @@ const ForwardLoopMtpPack = struct {
     }
 };
 
-fn argmaxRowF32(logits: []const f32) i32 {
+pub fn argmaxRowF32(logits: []const f32) i32 {
     var best: usize = 0;
     for (logits, 0..) |v, i| if (v > logits[best]) {
         best = i;

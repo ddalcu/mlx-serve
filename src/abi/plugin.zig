@@ -374,6 +374,8 @@ pub const Parsed = extern struct {
     engine_config: bool = false,
     /// The rope scaling this pack can be booted into, for a client that offers it. Read through `scalingOf`.
     scaling: ScalingFacts = .{},
+    /// Loaded loop depth cap (`T_max`, >= 2 when looped; 0 = non-looped or single-pass). Read through `loopMaxDepth`.
+    loop_max_depth: u32 = 0,
 
     /// `engine_config`; false for a plugin built before it (its `size` ends before the field).
     pub fn wantsEngineConfig(p: *const Parsed) bool {
@@ -384,6 +386,12 @@ pub const Parsed = extern struct {
     pub fn scalingOf(p: *const Parsed) ScalingFacts {
         if (p.size < @offsetOf(Parsed, "scaling") + @sizeOf(ScalingFacts)) return .{};
         return p.scaling;
+    }
+
+    /// Loaded loop depth cap (`loop_max_depth`), or 0 for an older plugin whose `Parsed` ends before it.
+    pub fn loopMaxDepth(p: *const Parsed) u32 {
+        if (p.size < @offsetOf(Parsed, "loop_max_depth") + @sizeOf(u32)) return 0;
+        return p.loop_max_depth;
     }
 };
 
@@ -813,9 +821,18 @@ pub const Forward = extern struct {
     /// bidirectional prompt); recurrent layers stay causal. Read it only when `size` reaches it. Aligned past the
     /// older struct's end: in `mask_add_global_only`'s padding an older host's `size` would already reach it.
     bidirectional: bool align(8) = false,
+    /// Per-request loop pass depth (`0` = trunk default `T_max`, `1..T_max` = requested depth). Read through `loopDepth`.
+    /// Aligned past `bidirectional`'s padded struct end so an older host's `size` never reaches it.
+    loop_depth: u32 align(8) = 0,
 
     pub fn maskAddGlobalOnly(f: *const Forward) bool {
         return f.size >= @offsetOf(Forward, "mask_add_global_only") + @sizeOf(bool) and f.mask_add_global_only;
+    }
+
+    /// Requested loop depth (`loop_depth`), or 0 for an older host whose `Forward` ends before it.
+    pub fn loopDepth(f: *const Forward) u32 {
+        if (f.size < @offsetOf(Forward, "loop_depth") + @sizeOf(u32)) return 0;
+        return f.loop_depth;
     }
 };
 
@@ -1514,4 +1531,21 @@ test "abi plugin: prefill, decode and verify are always declared; batched rows f
     try testing.expect(declaresMode(.{}, .verify) and !declaresMode(.{}, .batched_rows));
     try testing.expect(declaresMode(.{ .batches_decode = true }, .batched_rows));
     try testing.expect(declaresMode(.{ .embed = true }, .prefill) and !declaresMode(.{ .embed = true }, .decode));
+}
+
+test "abi loop_depth: Parsed.loopMaxDepth and Forward.loopDepth return 0 on truncated size" {
+    const older_forward = std.mem.alignForward(usize, @offsetOf(Forward, "bidirectional") + 1, @alignOf(Forward));
+    try testing.expect(@offsetOf(Forward, "loop_depth") >= older_forward);
+    try testing.expectEqual(@as(usize, 432), @offsetOf(Forward, "loop_depth"));
+    var p: Parsed = .{ .loop_max_depth = 3 };
+    try testing.expectEqual(@as(u32, 3), p.loopMaxDepth());
+    p.size = @offsetOf(Parsed, "loop_max_depth");
+    try testing.expectEqual(@as(u32, 0), p.loopMaxDepth());
+    try testing.expectEqual(@as(u32, 0), (Parsed{}).loopMaxDepth());
+
+    var f: Forward = .{ .mode = .decode, .rows = 1, .tokens = .{}, .loop_depth = 2 };
+    try testing.expectEqual(@as(u32, 2), f.loopDepth());
+    f.size = @intCast(older_forward);
+    try testing.expectEqual(@as(u32, 0), f.loopDepth());
+    try testing.expectEqual(@as(u32, 0), (Forward{ .mode = .decode, .rows = 1, .tokens = .{} }).loopDepth());
 }
