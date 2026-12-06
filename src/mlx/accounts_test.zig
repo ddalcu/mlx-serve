@@ -1,8 +1,9 @@
 //! The account recorder (`accounts.zig`) against the patched MLX allocator on Metal. Off (the default) it records
-//! nothing. On (`MLX_SERVE_ACCOUNTS=1` in the test process): the accounts always sum to MLX's active memory, a buffer
-//! stays in the account it was allocated or last moved to, a reused pool buffer's extra length is slack, the CPU
-//! stream's dispatched tasks allocate in the caller's account, a free on another thread leaves the right account,
-//! and buffers MLX did not allocate are skipped by a move. Each test skips under the other setting.
+//! nothing. On (`MLX_SERVE_ACCOUNTS=1` in the test process): the accounts always sum to MLX's active memory less the
+//! wide reserve's idle buffers, a buffer stays in the account it was allocated or last moved to, a reused pool
+//! buffer's extra length is slack, the CPU stream's dispatched tasks allocate in the caller's account, a free on another
+//! thread leaves the right account, buffers MLX did not allocate are skipped by a move, and a wide reserve buffer
+//! counts in an account only while a request holds it. Each test skips under the other setting.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -309,6 +310,62 @@ test "mlx accounts: a move skips a no-copy alias that MLX's allocator did not ma
     try testing.expectEqual(@as(?u32, null), accounts.owner(lazy));
     try testing.expectEqual(@as(u64, 0), try accounts.raw.moveArrays(&.{lazy}, id));
     try expectBalanced();
+}
+
+test "mlx accounts: a wide reserve buffer counts in its user's account while in use and in no account while idle" {
+    if (comptime !metal) return error.SkipZigTest;
+    if (!accounts.on()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const w = mlx.WideReserve.lookup() orelse return error.NoWideReserve;
+    const MiB: usize = 1 << 20;
+    const sizes = [_]usize{16 * MiB};
+    const id: u32 = 152;
+    _ = accounts.raw.close(id, accounts.unscoped);
+    const misses0 = accounts.misses();
+    try mlx.check(mlx.mlx_clear_cache()); // a cached buffer of the size would serve the request before the reserve
+    defer _ = w.arm(0, null, 0);
+    if (w.arm(16 * MiB, &sizes, sizes.len) != 0) return error.WideReserveArmFailed;
+
+    // Armed and idle: active to MLX, in no account.
+    try testing.expectEqual(16 * MiB, w.stats().idle);
+    try expectBalanced();
+    {
+        const prev = accounts.raw.enter(id);
+        const a = uninit(16 * MiB);
+        accounts.raw.leave(prev);
+        const x = try a;
+        defer _ = mlx.mlx_array_free(x);
+        // In use: the account that took it holds it.
+        try testing.expectEqual(@as(usize, 1), w.stats().hits);
+        try testing.expectEqual(@as(usize, 0), w.stats().idle);
+        try testing.expectEqual(@as(?u32, id), accounts.owner(x));
+        try testing.expectEqual(@as(u64, 16 * MiB), accounts.stat(id).held());
+        try expectBalanced();
+    }
+    // Back in the reserve: idle, so out of the account that used it.
+    try testing.expectEqual(16 * MiB, w.stats().idle);
+    try testing.expectEqual(@as(u64, 0), accounts.stat(id).held());
+    try testing.expectEqual(@as(u64, 0), accounts.stat(id).buffers);
+    try expectBalanced();
+    // Taken again by another account: only that one holds it.
+    const other: u32 = 153;
+    _ = accounts.raw.close(other, accounts.unscoped);
+    {
+        const prev = accounts.raw.enter(other);
+        const a = uninit(16 * MiB);
+        accounts.raw.leave(prev);
+        const x = try a;
+        defer _ = mlx.mlx_array_free(x);
+        try testing.expectEqual(@as(usize, 2), w.stats().hits);
+        try testing.expectEqual(@as(u64, 16 * MiB), accounts.stat(other).held());
+        try testing.expectEqual(@as(u64, 0), accounts.stat(id).held());
+        try expectBalanced();
+    }
+    // Disarmed: the idle buffer leaves active memory; no free was a miss.
+    try testing.expectEqual(@as(c_int, 0), w.arm(0, null, 0));
+    try testing.expectEqual(@as(u64, 0), accounts.stat(other).held());
+    try expectBalanced();
+    try testing.expectEqual(misses0, accounts.misses());
 }
 
 test "mlx accounts: with the accounts lever on, an allocation counts in the account its thread entered" {

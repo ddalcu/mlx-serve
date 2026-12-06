@@ -1395,14 +1395,14 @@ test "wired residency: a [wired] line prints only for another mode or a figure m
 }
 
 /// patches/mlx-metal-wide-reserve.patch's C entry points, looked up by name as `wiredResidency` looks up its own.
-const WideReserve = struct {
+pub const WideReserve = struct {
     arm: *const fn (usize, ?[*]const usize, usize) callconv(.c) c_int,
     read: *const fn ([*]usize, usize) callconv(.c) void,
     plant: *const fn (c_int) callconv(.c) void,
 
-    const Stats = struct { floor: usize, buffers: usize, bytes: usize, idle: usize, hits: usize, misses: usize, miss_bytes: usize };
+    pub const Stats = struct { floor: usize, buffers: usize, bytes: usize, idle: usize, hits: usize, misses: usize, miss_bytes: usize };
 
-    fn lookup() ?WideReserve {
+    pub fn lookup() ?WideReserve {
         if (comptime !builtin.os.tag.isDarwin()) return null;
         const self = std.c.dlopen(null, .{ .LAZY = true }) orelse return null;
         return .{
@@ -1412,7 +1412,7 @@ const WideReserve = struct {
         };
     }
 
-    fn stats(self: WideReserve) Stats {
+    pub fn stats(self: WideReserve) Stats {
         var v: [7]usize = @splat(0);
         self.read(&v, v.len);
         return .{ .floor = v[0], .buffers = v[1], .bytes = v[2], .idle = v[3], .hits = v[4], .misses = v[5], .miss_bytes = v[6] };

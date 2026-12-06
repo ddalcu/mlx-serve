@@ -1,5 +1,5 @@
 diff --git a/mlx/allocator.cpp b/mlx/allocator.cpp
-index b91d6909..6da9008b 100644
+index b91d69099..6da9008b6 100644
 --- a/mlx/allocator.cpp
 +++ b/mlx/allocator.cpp
 @@ -1,9 +1,12 @@
@@ -262,7 +262,7 @@ index b91d6909..6da9008b 100644
 +
 +} // extern "C"
 diff --git a/mlx/allocator.h b/mlx/allocator.h
-index 760bf208..78f475c1 100644
+index 760bf2086..a6b19a583 100644
 --- a/mlx/allocator.h
 +++ b/mlx/allocator.h
 @@ -2,6 +2,8 @@
@@ -274,7 +274,7 @@ index 760bf208..78f475c1 100644
  #include <cstdlib>
  #include <functional>
  #include <utility>
-@@ -146,4 +148,98 @@ inline void release(Buffer buffer) {
+@@ -146,4 +148,99 @@ inline void release(Buffer buffer) {
  
  MLX_API bool can_reuse_alien_buffer(void* ptr);
  
@@ -350,8 +350,9 @@ index 760bf208..78f475c1 100644
 +// when it is not in the table.
 +MLX_API int mlx_core_account_owner(const void* buffer, uint32_t* out);
 +MLX_API int mlx_core_account_array_owner(const void* array, uint32_t* out);
-+// The sum over all accounts and the backend's active memory, read together
-+// under the backend allocator's lock.
++// The sum over all accounts and the backend's active memory less the bytes of
++// buffers it holds idle for reuse outside its cache (Metal's wide reserve),
++// read together under the backend allocator's lock.
 +MLX_API void mlx_core_account_totals(uint64_t* accounts, uint64_t* active);
 +// The backend's fresh-allocation size for a request of `bytes`.
 +MLX_API uint64_t mlx_core_account_sized_bytes(uint64_t bytes);
@@ -374,7 +375,7 @@ index 760bf208..78f475c1 100644
 +};
  } // namespace mlx::core::allocator
 diff --git a/mlx/backend/cpu/encoder.h b/mlx/backend/cpu/encoder.h
-index eb45d64c..b2f0ab42 100644
+index eb45d64ca..b2f0ab42e 100644
 --- a/mlx/backend/cpu/encoder.h
 +++ b/mlx/backend/cpu/encoder.h
 @@ -46,12 +46,23 @@ struct MLX_API CommandEncoder {
@@ -404,7 +405,7 @@ index eb45d64c..b2f0ab42 100644
    }
  
 diff --git a/mlx/backend/cuda/allocator.cpp b/mlx/backend/cuda/allocator.cpp
-index ff755c0f..3d5d6d09 100644
+index ff755c0f8..3d5d6d090 100644
 --- a/mlx/backend/cuda/allocator.cpp
 +++ b/mlx/backend/cuda/allocator.cpp
 @@ -246,6 +246,7 @@ CudaAllocator::malloc_async(size_t size, int device, cudaStream_t stream) {
@@ -461,7 +462,7 @@ index ff755c0f..3d5d6d09 100644
 +  return page_size * ((bytes + page_size - 1) / page_size);
 +}
 diff --git a/mlx/backend/cuda/allocator.h b/mlx/backend/cuda/allocator.h
-index dc71086a..c24c1ed0 100644
+index dc71086a6..c24c1ed0a 100644
 --- a/mlx/backend/cuda/allocator.h
 +++ b/mlx/backend/cuda/allocator.h
 @@ -59,6 +59,7 @@ class CudaAllocator : public allocator::Allocator {
@@ -473,26 +474,36 @@ index dc71086a..c24c1ed0 100644
    void reset_peak_memory();
    size_t get_memory_limit();
 diff --git a/mlx/backend/metal/allocator.cpp b/mlx/backend/metal/allocator.cpp
-index 80a3f72b..7eb68553 100644
+index bee7ca387..52552124e 100644
 --- a/mlx/backend/metal/allocator.cpp
 +++ b/mlx/backend/metal/allocator.cpp
-@@ -173,6 +173,7 @@ Buffer MetalAllocator::malloc(size_t size) {
-   assert(buf->length() <= std::numeric_limits<size_t>::max() - active_memory_);
-   active_memory_ += buf->length();
+@@ -241,6 +241,7 @@ Buffer MetalAllocator::malloc(size_t size) {
+     active_memory_ += buf->length();
+   }
    peak_memory_ = std::max(peak_memory_, active_memory_);
 +  allocator::accounts::on_alloc(buf, size, buf->length());
  
    // Maintain the cache below the requested limit
    if (buffer_cache_.cache_size() > max_pool_size_) {
-@@ -205,6 +206,7 @@ void MetalAllocator::free(Buffer buffer) {
-   std::unique_lock lk(mutex_);
+@@ -275,6 +276,9 @@ void MetalAllocator::free(Buffer buffer) {
+   auto& w = wide();
+   if (w.min_bytes && w.owned.count(buf)) {
+     if (!w.plant_alias) {
++      // Idle again, so it leaves the account that used it: the reserve's idle
++      // buffers count against no owner.
++      allocator::accounts::on_free(buf);
+       w.idle.emplace(buf->length(), buf);
+       w.idle_bytes += buf->length();
+     }
+@@ -282,6 +286,7 @@ void MetalAllocator::free(Buffer buffer) {
+   }
    assert(buf->length() <= active_memory_);
    active_memory_ -= buf->length();
 +  allocator::accounts::on_free(buf);
    if (buffer_cache_.cache_size() < max_pool_size_) {
      buffer_cache_.recycle_to_cache(buf);
    } else {
-@@ -236,6 +238,7 @@ Buffer MetalAllocator::make_buffer(void* ptr, size_t size) {
+@@ -410,6 +415,7 @@ Buffer MetalAllocator::make_buffer(void* ptr, size_t size) {
    assert(buf->length() <= std::numeric_limits<size_t>::max() - active_memory_);
    active_memory_ += buf->length();
    peak_memory_ = std::max(peak_memory_, active_memory_);
@@ -500,30 +511,33 @@ index 80a3f72b..7eb68553 100644
    num_resources_++;
    return Buffer{static_cast<void*>(buf)};
  }
-@@ -248,12 +251,19 @@ void MetalAllocator::release(Buffer buffer) {
+@@ -422,6 +428,7 @@ void MetalAllocator::release(Buffer buffer) {
    std::unique_lock lk(mutex_);
    assert(buf->length() <= active_memory_);
    active_memory_ -= buf->length();
 +  allocator::accounts::on_free(buf);
    num_resources_--;
+   residency_sets_.erase(buf);
    lk.unlock();
-   auto pool = metal::new_scoped_memory_pool();
+@@ -429,6 +436,14 @@ void MetalAllocator::release(Buffer buffer) {
    buf->release();
  }
  
 +void MetalAllocator::account_totals(uint64_t* sum, uint64_t* active) {
 +  std::unique_lock lk(mutex_);
 +  *sum = allocator::accounts::total();
-+  *active = active_memory_;
++  // The wide reserve's idle buffers are active (wired since the arming) but
++  // belong to no account; a buffer counts in one only while it is in use.
++  *active = active_memory_ - wide().idle_bytes;
 +}
 +
  MetalAllocator& allocator() {
    // By creating the |allocator_| on heap, the destructor of MetalAllocator
    // will not be called on exit and buffers in the cache will be leaked. This
-@@ -308,3 +318,15 @@ void clear_cache() {
+@@ -507,3 +522,15 @@ extern "C" __attribute__((visibility("default"))) void
+ mlx_metal_wide_reserve_plant(int alias) {
+   mlx::core::metal::allocator().wide_plant(alias != 0);
  }
- 
- } // namespace mlx::core
 +
 +extern "C" void mlx_core_account_totals(uint64_t* accounts, uint64_t* active) {
 +  mlx::core::metal::allocator().account_totals(accounts, active);
@@ -537,19 +551,19 @@ index 80a3f72b..7eb68553 100644
 +      : bytes;
 +}
 diff --git a/mlx/backend/metal/allocator.h b/mlx/backend/metal/allocator.h
-index 251d67a2..bdc2117b 100644
+index e0e4d8572..2705d7069 100644
 --- a/mlx/backend/metal/allocator.h
 +++ b/mlx/backend/metal/allocator.h
-@@ -48,6 +48,7 @@ class MetalAllocator : public allocator::Allocator {
-   size_t get_memory_limit();
-   size_t set_wired_limit(size_t limit);
-   void clear_cache();
+@@ -52,6 +52,7 @@ class MetalAllocator : public allocator::Allocator {
+   int wide_reserve(size_t min_bytes, const size_t* sizes, size_t n);
+   void wide_stats(size_t* out, size_t n);
+   void wide_plant(bool alias);
 +  void account_totals(uint64_t* sum, uint64_t* active);
  
   private:
    MTL::Device* device_;
 diff --git a/mlx/backend/no_gpu/allocator.cpp b/mlx/backend/no_gpu/allocator.cpp
-index b89e2bf6..ca6ad1fc 100644
+index b89e2bf63..ca6ad1fc1 100644
 --- a/mlx/backend/no_gpu/allocator.cpp
 +++ b/mlx/backend/no_gpu/allocator.cpp
 @@ -70,6 +70,11 @@ class CommonAllocator : public Allocator {
@@ -606,7 +620,7 @@ index b89e2bf6..ca6ad1fc 100644
 +  return bytes;
 +}
 diff --git a/mlx/memory.cpp b/mlx/memory.cpp
-index 700cc272..aa5f7848 100644
+index 700cc2729..aa5f7848f 100644
 --- a/mlx/memory.cpp
 +++ b/mlx/memory.cpp
 @@ -27,4 +27,48 @@ size_t get_array_buffer_size(const std::vector<array>& arrays) {

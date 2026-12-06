@@ -42,7 +42,8 @@ size_t mlx_account_snapshot(mlx_account_stat *out, size_t n);
 void mlx_account_reset_peak(uint32_t id);
 /* The account a buffer behind an evaluated array is tagged with; -1 if none (not evaluated, or not in the table). */
 int mlx_account_owner(const mlx_array a, uint32_t *out);
-/* Σ sized+slack over all slots, and the backend's active memory, read under the allocator's lock together. */
+/* Σ sized+slack over all slots, and the backend's active memory less the wide reserve's idle bytes, read under the
+   allocator's lock together. */
 void mlx_account_totals(uint64_t *accounts, uint64_t *active);
 /* The backend's fresh-allocation size for `bytes` (the sized rule): what mlxAllocBytes must agree with. */
 uint64_t mlx_account_sized_bytes(uint64_t bytes);

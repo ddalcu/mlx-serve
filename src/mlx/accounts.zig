@@ -144,8 +144,9 @@ pub fn stat(id: u32) Stat {
     return shim.mlx_account_stat_of(id);
 }
 
-/// The sum over all accounts and MLX's active memory, read together. With the recorder on they are equal unless an
-/// allocator path is not recorded.
+/// The sum over all accounts and MLX's active memory less the wide reserve's idle buffers (active since the arming, in
+/// no account until a request takes one), read together. With the recorder on they are equal unless an allocator path
+/// is not recorded.
 pub const Totals = struct { accounts: u64, active: u64 };
 
 pub fn totals() Totals {
