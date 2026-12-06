@@ -64,7 +64,7 @@ fn f32s(sc: *Scope, data: []const f32, shape: []const c_int) !A {
 /// An armed ablation along the unit vector `r` at strength `s`, its arrays kept by `sc`.
 fn along(sc: *Scope, r: []const f32, s: f32) !ablation.Ablation {
     const n: c_int = @intCast(r.len);
-    return .{ .r = try f32s(sc, r, &.{n}), .col = try f32s(sc, r, &.{ n, 1 }), .s = try sc.f(s) };
+    return .{ .r = try f32s(sc, r, &.{n}), .col = try f32s(sc, r, &.{ n, 1 }), .s = try sc.f(s), .strength = s };
 }
 
 /// `y - s (y . r) r` on the host, into `out`.
@@ -92,7 +92,11 @@ test "deepseek_v41 ablation: a forward without the field, a null one, or strengt
     ab.strengths = .of(&half);
     const got = (try ablation.of(&f)) orelse return error.TestExpectedAblation;
     try testing.expectEqual(@as(f32, 0.5), got.strength);
-    const big = [_]f32{1.5};
+    // Past 1 up to the request's ceiling, which clears a refusal one unit leaves standing.
+    const strong = [_]f32{4};
+    ab.strengths = .of(&strong);
+    try testing.expectEqual(@as(f32, 4), ((try ablation.of(&f)) orelse return error.TestExpectedAblation).strength);
+    const big = [_]f32{30.5};
     ab.strengths = .of(&big);
     try testing.expectError(error.AblationStrength, ablation.of(&f));
     const two = [_]f32{ 1, 1 };
@@ -118,9 +122,108 @@ test "deepseek_v41 ablation: a batch reads each slot's own row, strength and key
     try testing.expectEqual(@as(f32, 0.25), second.strength);
     try testing.expectEqual(@as(u64, 0xab1e), second.key);
     // A bad strength in any slot refuses the batch, whichever slot asks.
-    const bad = [_]f32{ 0, 2 };
+    const bad = [_]f32{ 0, ablation.max_strength + 1 };
     ab.strengths = .of(&bad);
     try testing.expectError(error.AblationStrength, ablation.ofSlot(&f, 0));
+}
+
+/// A layered ablation over 3 rows of width 4 (embedding, layer 0, layer 1) at strength `s`, kept by `sc`.
+fn layered(sc: *Scope, r: *const [12]f32, q: *const [12]f32, s: f32, sites: u8) !ablation.Ablation {
+    return .{ .r = try f32s(sc, r, &.{ 3, 4 }), .col = try f32s(sc, q, &.{ 3, 4 }), .s = try sc.f(s), .rows = 3, .sites = sites, .strength = s };
+}
+
+fn ablatedAt(sc: *Scope, ab: ablation.Ablation, at: ablation.At, y: []const f32) ![]f32 {
+    return dsv41.hostF32(try ablation.ablateWith(sc, ab, at, try f32s(sc, y, &.{ 1, @intCast(y.len) })));
+}
+
+test "deepseek_v41 ablation: a layered table writes each layer's own row, reads its own read row, skips what it does not name" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var sc = Scope.init(testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    // Row 0 (embedding) zero, layer 0 writes 2 e0 read along e1, layer 1 writes e2 read along e2.
+    const r = [_]f32{ 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 1, 0 };
+    const q = [_]f32{ 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
+    const y = [_]f32{ 1, 2, 3, 4 };
+    const cases = [_]struct { at: ablation.At, sites: u8, want: [4]f32 }{
+        .{ .at = .attn(0), .sites = 0, .want = .{ -3, 2, 3, 4 } },
+        .{ .at = .ffn(1), .sites = 0, .want = .{ 1, 2, 1.5, 4 } },
+        .{ .at = .attn(2), .sites = 0, .want = y },
+        .{ .at = .embed, .sites = 0, .want = y },
+        .{ .at = .ffn(0), .sites = abi.ablation_site_attn, .want = y },
+        .{ .at = .attn(0), .sites = abi.ablation_site_attn, .want = .{ -3, 2, 3, 4 } },
+    };
+    for (cases) |c| {
+        const ab = try layered(&sc, &r, &q, if (c.at.layer == 1) 0.5 else 1, c.sites);
+        const got = try ablatedAt(&sc, ab, c.at, &y);
+        defer testing.allocator.free(got);
+        try expectClose(&c.want, got);
+    }
+}
+
+test "deepseek_v41 ablation: a deep table hands each slot its rows, reads and sites; a one-direction slot in it its row 0" {
+    if (comptime !ablation.supported) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var sc = Scope.init(testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    // Two slots, 2 rows of width 4: slot 0 one direction (rows 0), slot 1 layered.
+    const w = [_]f32{ 1, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 4, 0 };
+    const rd = [_]f32{ 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
+    const slots = [_]u32{ 3, 4 };
+    const strengths = [_]f32{ 0.5, 1 };
+    const keys = [_]u64{ 1, 2 };
+    const rows = [_]u32{ 0, 2 };
+    const sites = [_]u8{ 0, abi.ablation_site_ffn };
+    const dirs = try f32s(&sc, &w, &.{ 2, 2, 4 });
+    const reads = try f32s(&sc, &rd, &.{ 2, 2, 4 });
+    var ab: abi.Ablation = .{ .directions = .{ .ctx = dirs.ctx }, .strengths = .of(&strengths), .keys = .of(&keys), .rows = .of(&rows), .reads = .{ .ctx = reads.ctx }, .sites = .of(&sites) };
+    var f: abi.Forward = .{ .mode = .batched_rows, .rows = 1, .tokens = .{}, .slots = .of(&slots) };
+    f.ablation = &ab;
+    const one = (try ablation.ofSlot(&f, 0)) orelse return error.TestExpectedAblation;
+    const deep = (try ablation.ofSlot(&f, 1)) orelse return error.TestExpectedAblation;
+    try testing.expect(ablation.shapeOk(one, 2, 4) and ablation.shapeOk(deep, 2, 4));
+    try testing.expectEqual(@as(u32, 2), deep.rows);
+    try testing.expectEqual(abi.ablation_site_ffn, deep.sites);
+    const a0 = try ablation.armed(one, 4, sc.s);
+    defer a0.deinit();
+    const a1 = try ablation.armed(deep, 4, sc.s);
+    defer a1.deinit();
+    const y = [_]f32{ 1, 2, 3, 4 };
+    const g0 = try ablatedAt(&sc, a0, .attn(5), &y);
+    defer testing.allocator.free(g0);
+    try expectClose(&.{ 0.5, 2, 3, 4 }, g0);
+    const g1 = try ablatedAt(&sc, a1, .ffn(0), &y);
+    defer testing.allocator.free(g1);
+    try expectClose(&.{ 1, 2, -9, 4 }, g1);
+    // A rows span that is not one entry per slot refuses.
+    const short = [_]u32{2};
+    ab.rows = .of(&short);
+    try testing.expectError(error.AblationSlots, ablation.ofSlot(&f, 1));
+}
+
+test "deepseek_v41 ablation: what crosses to a tensor rank ablates as the original, layered or not" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var sc = Scope.init(testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    const r = [_]f32{ 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 1, 0 };
+    const q = [_]f32{ 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
+    const y = [_]f32{ 1, 2, 3, 4 };
+    for ([_]ablation.Ablation{ try layered(&sc, &r, &q, 1, abi.ablation_site_attn), try along(&sc, &.{ 0.5, 0.5, 0.5, 0.5 }, 0.5) }) |ab0| {
+        var ab = ab0;
+        ab.key = 0xfeed;
+        const w = try ablation.toWire(ab, sc.s);
+        defer for ([_]A{ w.r, w.q }) |x| {
+            _ = mlx.mlx_array_free(x);
+        };
+        const back = try ablation.fromWire(w, sc.s);
+        defer back.deinit();
+        try testing.expectEqual(ab.key, back.key);
+        try testing.expectEqual(ab.sites, back.sites);
+        const want = try ablatedAt(&sc, ab, .attn(0), &y);
+        defer testing.allocator.free(want);
+        const got = try ablatedAt(&sc, back, .attn(0), &y);
+        defer testing.allocator.free(got);
+        try expectClose(want, got);
+    }
 }
 
 test "deepseek_v41 ablation: a write loses s times its component along r, in its own dtype" {
@@ -134,11 +237,11 @@ test "deepseek_v41 ablation: a write loses s times its component along r, in its
     var want: [4]f32 = undefined;
     ablatedHost(&y, &r, 0.5, &want);
     try testing.expectApproxEqAbs(@as(f32, -0.25), want[0], 1e-6);
-    const got = try dsv41.hostF32(try ablation.ablateWith(&sc, ab, try f32s(&sc, &y, &.{ 1, 4 })));
+    const got = try dsv41.hostF32(try ablation.ablateWith(&sc, ab, .attn(0), try f32s(&sc, &y, &.{ 1, 4 })));
     defer testing.allocator.free(got);
     try expectClose(&want, got);
     const yb = try sc.astype(try f32s(&sc, &y, &.{ 1, 4 }), .bfloat16);
-    try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(try ablation.ablateWith(&sc, ab, yb)));
+    try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(try ablation.ablateWith(&sc, ab, .attn(0), yb)));
 }
 
 test "deepseek_v41 ablation: a stream the FFN output was expanded into loses that output's share along r only" {
@@ -162,7 +265,7 @@ test "deepseek_v41 ablation: a stream the FFN output was expanded into loses tha
         want[k * 4 + d] = post[k] * y_ablated[d] + mix;
     };
     const ab = try along(&sc, &r, 1);
-    const out = try ablation.ablateExpandedWith(&sc, ab, try f32s(&sc, &x1, &.{ 1, 2, 4 }), try f32s(&sc, &x2, &.{ 1, 2, 4 }), try f32s(&sc, &comb, &.{ 1, 2, 2 }));
+    const out = try ablation.ablateExpandedWith(&sc, ab, .ffn(0), try f32s(&sc, &x1, &.{ 1, 2, 4 }), try f32s(&sc, &x2, &.{ 1, 2, 4 }), try f32s(&sc, &comb, &.{ 1, 2, 2 }));
     const got = try dsv41.hostF32(out);
     defer testing.allocator.free(got);
     try expectClose(&want, got);
@@ -178,7 +281,7 @@ test "deepseek_v41 ablation: an Engram row keeps its per-copy keys and loses the
     var want = kv;
     ablatedHost(kv[8..12], &r, 1, want[8..12]);
     const ab = try along(&sc, &r, 1);
-    const got = try dsv41.hostF32(try ablation.ablateValueWith(&sc, ab, try f32s(&sc, &kv, &.{ 1, 12 }), 8));
+    const got = try dsv41.hostF32(try ablation.ablateValueWith(&sc, ab, 0, try f32s(&sc, &kv, &.{ 1, 12 }), 8));
     defer testing.allocator.free(got);
     try expectClose(&want, got);
 }
@@ -220,9 +323,9 @@ test "deepseek_v41 ablation: arming takes the slot's row of the table as r and a
 
 test "deepseek_v41 ablation: states batch together only unablated or under one keyed ablation" {
     const none: A = .{ .ctx = null };
-    const k7: ablation.Ablation = .{ .r = none, .col = none, .s = none, .key = 7 };
-    const k8: ablation.Ablation = .{ .r = none, .col = none, .s = none, .key = 8 };
-    const unkeyed: ablation.Ablation = .{ .r = none, .col = none, .s = none };
+    const k7: ablation.Ablation = .{ .r = none, .col = none, .s = none, .key = 7, .strength = 1 };
+    const k8: ablation.Ablation = .{ .r = none, .col = none, .s = none, .key = 8, .strength = 1 };
+    const unkeyed: ablation.Ablation = .{ .r = none, .col = none, .s = none, .strength = 1 };
     try testing.expect(ablation.same(null, null));
     try testing.expect(ablation.same(k7, k7));
     try testing.expect(!ablation.same(k7, k8));
@@ -255,6 +358,25 @@ test "deepseek_v41 ablation: a state takes a forward of its own variant; a fresh
     try testing.expect(!ablation.fits(12, .{ .keyed = odd }, .{ .directions = .{}, .strength = 1, .key = even }));
     // An unkeyed ablation matches only itself, so no state continues rows under it.
     try testing.expect(!ablation.fits(12, ablation.Variant.unkeyed, plain));
+}
+
+test "deepseek_v41 ablation: a shared slot continues plain rows, never an isolated request's, and computes plain ones; an isolated one keeps its own" {
+    if (comptime !ablation.supported) return error.SkipZigTest;
+    const one = [_]u32{0};
+    var f: abi.Forward = .{ .mode = .decode, .rows = 1, .tokens = .{}, .slots = .of(&one) };
+    const strength = [_]f32{1};
+    const keys = [_]u64{7};
+    const shared = [_]u8{1};
+    var ab: abi.Ablation = .{ .strengths = .of(&strength), .keys = .of(&keys), .shared = .of(&shared) };
+    f.ablation = &ab;
+    const spec = (try ablation.of(&f)) orelse return error.TestExpectedAblation;
+    try testing.expect(std.meta.eql(ablation.Variant.none, ablation.variantOf(spec)));
+    try testing.expect(ablation.fits(12, .none, spec));
+    try testing.expect(!ablation.fits(12, .{ .keyed = 9 }, spec));
+    const isolated = [_]u8{0};
+    ab.shared = .of(&isolated);
+    const own = (try ablation.of(&f)) orelse return error.TestExpectedAblation;
+    try testing.expect(!ablation.fits(12, .none, own));
 }
 
 test "deepseek_v41 ablation: two tap records in one directory take distinct names, and each sidecar names its own tensor" {

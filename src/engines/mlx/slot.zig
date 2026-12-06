@@ -23,6 +23,7 @@ const DflashModel = dflash_mod.DflashModel;
 
 const SubmitParams = @import("scheduler/params.zig").SubmitParams;
 const assistantSidecarEnabledForRequest = @import("spec/wiring.zig").assistantSidecarEnabledForRequest;
+const ablation_req = @import("../../sdk/request/ablation.zig");
 
 pub const SlotState = enum { pending_prefill, decoding, finished, errored };
 
@@ -78,7 +79,8 @@ pub const Slot = struct {
     restored_entry: u64 = 0,
     skip_prefix_cache: bool = false,
     /// What the request changes about the model's state (`ModuleBinding.variant`; a directional ablation's key): a
-    /// module-owned cache keys its entries by it, the KV prefix cache is neither read nor written.
+    /// module-owned cache keys its entries by it, the KV prefix cache is neither read nor written. A `shared` ablation
+    /// (`ablation.Prefix`) takes its adapter's variant, as an unablated request does (`ablation_req.cacheVariant`).
     cache_variant: u64 = 0,
     /// Set while the slot is prefilled at another prefill's chunk boundary: the most uncached tokens it
     /// may forward there. A restore that covers less than the pre-filter peeked hands the request back.
@@ -391,7 +393,7 @@ pub const Slot = struct {
             .prompt_logprobs = params.prompt_logprobs,
             .prompt_logprobs_buf = .empty,
             .skip_prefix_cache = params.prompt_logprobs,
-            .cache_variant = if (params.ablation) |a| a.key else params.adapter_id,
+            .cache_variant = ablation_req.cacheVariant(params.ablation, params.adapter_id),
             .priority = params.priority,
         };
 

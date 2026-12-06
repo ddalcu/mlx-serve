@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const ablation = @import("ablation.zig");
+const request_ablation = @import("../../sdk/request/ablation.zig");
 const schema_check = @import("schema_check.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const kv_quant = @import("../../sdk/blocks/attention/kv_quant.zig");
@@ -161,7 +162,7 @@ pub fn handleChatCompletions(
     const root = parsed.value.object;
     if (ablation.forRequest(stream, root, lm)) |r| {
         log.warn("POST /v1/chat/completions -> {d} (ablation)\n", .{r.code});
-        try sendErrorResponse(allocator, stream, r.status, if (r.code == 401) "authentication_error" else "invalid_request_error", r.msg, r.code);
+        try sendErrorResponse(allocator, stream, r.status, r.errorType(), r.msg, r.code);
         return;
     }
     var suppress_cjk = false;
@@ -802,7 +803,7 @@ pub fn handleChatCompletions(
             prompt_ids_raw,
             has_tools,
             kv_quant_override,
-            if (stream.ablation) |a| a.key else 0,
+            request_ablation.cacheVariant(stream.ablation, stream.adapter_id),
             cache_key,
             stream.cache_deadline_ms,
         );
