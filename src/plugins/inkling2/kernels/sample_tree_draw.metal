@@ -1,35 +1,53 @@
 // Inkling 2: exact GPU sampling + multi-child sparse-16 tree rejection sampling per verify row.
+// Supports optional inline softcap (SCAP != 0) and fast-path short-circuit (FAST != 0: copies SELECTED_FAST[row] when >= 0).
 // grid (256, B * W, 1), threadgroup (256, 1, 1).
 // Uses VROW [B * W, 4] from sample_tree_search, plus CANDS [B, R, K], NEXT_Q [B, W, K], DRAWS [B, W, 4], TMETA [B * W, 2].
 // Output: SELECTED [B * W] int32.
 const uint row = threadgroup_position_in_grid.y;
 const uint tid = thread_position_in_threadgroup.x;
+if constexpr (FAST != 0) {
+    const int fast_sel = SELECTED_FAST[row];
+    if (fast_sel >= 0) {
+        if (tid == 0u) SELECTED[row] = fast_sel;
+        return;
+    }
+}
+
 const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
 const uint b = row / uint(W);
-const uint r = row % uint(W);
-
 const float temp = LPARAMS[b * 4u + 0u];
 const uint top_k = uint(LPARAMS[b * 4u + 1u]);
 const float rmax = VROW[size_t(row) * 4u + 0u];
 const float cut_l = VROW[size_t(row) * 4u + 1u];
 const int cut_id = as_type<int>(VROW[size_t(row) * 4u + 2u]);
+const int fallback_id = (cut_id >= 0 && cut_id < int(V)) ? cut_id : 0;
 const float kept_mass = VROW[size_t(row) * 4u + 3u];
+const float sc_cap = (SCAP != 0) ? SC_PARAM[0] : 1.0f;
+const float sc_inv = (SCAP != 0) ? SC_PARAM[1] : 1.0f;
 
 if (temp <= 0.0f || top_k == 1u) {
-    if (tid == 0u) SELECTED[row] = cut_id;
+    if (tid == 0u) SELECTED[row] = fallback_id;
     return;
 }
 
 const float inv_t = 1.0f / temp;
 const device T* src = LOGITS + size_t(row) * size_t(STRIDE);
 
+auto read_scaled = [&](uint col, thread bool& ok) -> float {
+    if constexpr (MASK != 0) if (SUPPRESS[col]) { ok = false; return 0.0f; }
+    float raw = float(src[col]);
+    if (isnan(raw) || raw == -INFINITY) { ok = false; return 0.0f; }
+    if constexpr (SCAP != 0) raw = sc_cap * metal::precise::tanh(raw * sc_inv);
+    ok = true;
+    return raw * inv_t;
+};
+
 auto admitted_prob = [&](uint col) -> float {
     if (col >= uint(V)) return 0.0f;
-    if constexpr (MASK != 0) if (SUPPRESS[col]) return 0.0f;
-    const float raw = float(src[col]);
-    if (isnan(raw) || raw == -INFINITY) return 0.0f;
-    const float v = raw * inv_t;
+    bool ok;
+    const float v = read_scaled(col, ok);
+    if (!ok) return 0.0f;
     if (v > cut_l || (v == cut_l && int(col) <= cut_id)) return metal::exp(v - rmax) / kept_mass;
     return 0.0f;
 };
@@ -78,7 +96,7 @@ if (tid == 0u) {
         float outside_scale = 1.0f;
         float q_mass = 1.0f;
         bool accepted = false;
-        int picked_tok = cut_id;
+        int picked_tok = fallback_id;
 
         for (uint ch = 0u; ch < 4u; ++ch) {
             const uint di = uint(DRAWS[draw_off + ch]);
@@ -120,7 +138,7 @@ if (tid == 0u) {
             if (u_res < cand_res || !(outside_mass * outside_scale > 1e-12f)) {
                 float acc = 0.0f;
                 const float target = (u_res < cand_res) ? u_res : (u_res * cand_res);
-                int last_pos = cut_id;
+                int last_pos = fallback_id;
                 int chosen = -1;
                 for (uint i = 0u; i < uint(K); ++i) {
                     const float pr = p_rem[i];
@@ -155,10 +173,9 @@ auto is_excluded = [&](uint col) -> bool {
 float my_sum = 0.0f;
 int my_last = -1;
 for (uint col = tid; col < uint(V); col += 256u) {
-    if constexpr (MASK != 0) if (SUPPRESS[col]) continue;
-    const float raw = float(src[col]);
-    if (isnan(raw) || raw == -INFINITY) continue;
-    const float v = raw * inv_t;
+    bool ok;
+    const float v = read_scaled(col, ok);
+    if (!ok) continue;
     if (v > cut_l || (v == cut_l && int(col) <= cut_id)) {
         if (is_excluded(col)) continue;
         my_sum += metal::exp(v - rmax);
@@ -190,10 +207,9 @@ if (my_sum > 0.0f && target >= before && target < after) {
     float acc = before;
     int hit = my_last;
     for (uint col = tid; col < uint(V); col += 256u) {
-        if constexpr (MASK != 0) if (SUPPRESS[col]) continue;
-        const float raw = float(src[col]);
-        if (isnan(raw) || raw == -INFINITY) continue;
-        const float v = raw * inv_t;
+        bool ok;
+        const float v = read_scaled(col, ok);
+        if (!ok) continue;
         if (v > cut_l || (v == cut_l && int(col) <= cut_id)) {
             if (is_excluded(col)) continue;
             acc += metal::exp(v - rmax);
@@ -210,7 +226,7 @@ if (tid == 0u) {
         for (int t = 255; t >= 0; --t) {
             if (tg_last[t] >= 0) { tok = tg_last[t]; break; }
         }
-        if (tok < 0) tok = cut_id;
+        if (tok < 0) tok = fallback_id;
     }
     SELECTED[row] = tok;
 }

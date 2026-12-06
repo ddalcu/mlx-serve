@@ -1765,7 +1765,7 @@ fn parseConfigWith(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
         break :blk try reader_state.interface.allocRemaining(allocator, .limited(10 * 1024 * 1024));
     };
     defer allocator.free(raw);
-    const content = try json_text.quoteInfinity(allocator, raw);
+    const content = try json_text.quoteNonFinite(allocator, raw);
     defer allocator.free(content);
 
     // The pack's per-model `config_overrides` land before both parses, so the window the plugin's rope builds, the
@@ -2485,10 +2485,11 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
     } else null;
     defer if (merged) |m| allocator.free(m);
 
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, merged orelse content, .{});
-    defer parsed.deinit();
+    var parse_arena = std.heap.ArenaAllocator.init(allocator);
+    defer parse_arena.deinit();
+    const val = try json_text.parseValue(parse_arena.allocator(), merged orelse content);
 
-    const outer = try jsonValue(.object, parsed.value);
+    const outer = try jsonValue(.object, val);
     const root = qwenAsrThinker(outer) orelse outer;
     var config = ModelConfig{};
 
@@ -9136,6 +9137,11 @@ test "parseConfig: a config.json with Python's bare Infinity (mlx-lm's Nemotron-
     const dir = buf[0..try tmp.dir.realPath(io, &buf)];
     var cfg = try parseConfigLegacy(io, testing.allocator, dir);
     defer cfg.deinit(testing.allocator);
+    try testing.expectEqual(std.math.inf(f32), cfg.time_step_max);
+}
+
+test "parseConfigFromJson: sanitizes bare Infinity and NaN" {
+    const cfg = try parseConfigFromJson(testing.allocator, "{\"model_type\":\"nemotron_h\",\"time_step_limit\":[0.0,Infinity],\"extra\":NaN}");
     try testing.expectEqual(std.math.inf(f32), cfg.time_step_max);
 }
 

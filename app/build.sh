@@ -388,7 +388,7 @@ cp "$PROJECT_ROOT/src/assets/codex_model_instructions.md" "$CONTENTS/Resources/c
 cp -R "$SWATEX_RESOURCE_BUNDLE" "$CONTENTS/Resources/"
 
 # License + third-party attributions. The bundled mlx-serve binary links
-# Apache-2.0 code (MTPLX/dflash/oMLX Metal kernels, jinja.cpp) whose section 4
+# Apache-2.0 code (MTPLX/dflash/oMLX Metal kernels) whose section 4
 # wants the license text and NOTICE attributions to travel with the binary, not
 # just live in the git repo. Mirrors release.yml.
 cp "$PROJECT_ROOT/LICENSE" "$PROJECT_ROOT/LICENSE-APACHE-2.0" "$PROJECT_ROOT/NOTICE" "$CONTENTS/Resources/"

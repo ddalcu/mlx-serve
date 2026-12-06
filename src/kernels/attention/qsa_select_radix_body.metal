@@ -16,6 +16,29 @@ for (uint lv = 0u; lv < NLEV; ++lv) {
 
   uint last_d = 0xFFFFFFFFu;
   uint run = 0u;
+#if SEL_CONTIG
+  // Vectorized float4 walk over contiguous scores (4x fewer load ops; exact alignment handling).
+  const ulong row_el0 = (ulong)row * (ulong)nb;
+  const uint rem0 = (uint)((4ul - ((row_el0 + SEL_LO) & 3ul)) & 3ul);
+  const uint vec_lo = metal::min(SEL_LO + rem0, SEL_HI);
+  const uint vec_hi = vec_lo + ((SEL_HI - vec_lo) & ~3u);
+  if (SEL_LO + tid < vec_lo) {
+    msv_qsa_hist_push(msv_qsa_ord(sc[SEL_LO + tid]), fixed, hi_b, pref, shift, nbins, last_d, run, hist);
+  }
+  const auto sc4_base = scores + row_el0 + vec_lo;
+  const uint nvec = (vec_hi - vec_lo) >> 2;
+  for (uint v = tid; v < nvec; v += TGN) {
+    const float4 fv = msv_qsa_load4(sc4_base + (ulong)v * 4ul);
+    const float arr[4] = { fv.x, fv.y, fv.z, fv.w };
+    #pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      msv_qsa_hist_push(msv_qsa_ord(arr[e]), fixed, hi_b, pref, shift, nbins, last_d, run, hist);
+    }
+  }
+  if (vec_hi + tid < SEL_HI) {
+    msv_qsa_hist_push(msv_qsa_ord(sc[vec_hi + tid]), fixed, hi_b, pref, shift, nbins, last_d, run, hist);
+  }
+#else
   for (uint base = SEL_LO; base < SEL_HI; base += TGN) {
     const uint i = base + tid;
     uint u = 0u;
@@ -23,17 +46,10 @@ for (uint lv = 0u; lv < NLEV; ++lv) {
     uint ok = 0u;
     SEL_LOAD(i, u, out_idx, ok)
     if (ok != 0u) {
-      if (!(fixed != 0u && (u >> hi_b) != pref)) {
-        const uint d = (u >> shift) & (nbins - 1u);
-        if (d == last_d) { run += 1u; }
-        else {
-          if (run != 0u) metal::atomic_fetch_add_explicit(&hist[last_d], run, metal::memory_order_relaxed);
-          last_d = d;
-          run = 1u;
-        }
-      }
+      msv_qsa_hist_push(u, fixed, hi_b, pref, shift, nbins, last_d, run, hist);
     }
   }
+#endif
   if (run != 0u) metal::atomic_fetch_add_explicit(&hist[last_d], run, metal::memory_order_relaxed);
   threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
@@ -75,24 +91,58 @@ for (uint base = 0u; base < KTOP; base += TGN) {
 }
 threadgroup_barrier(metal::mem_flags::mem_device);
 
+constexpr uint EPT = SEL_CONTIG ? 4u : 1u;
 uint run_gt = 0u;
 uint run_eq = 0u;
-for (uint base = SEL_LO; base < SEL_HI; base += TGN) {
-  const uint i = base + tid;
-  uint gtf = 0u;
-  uint e = 0u;
-  int out_idx = SENTINEL;
-  uint u = 0u;
-  uint ok = 0u;
-  SEL_LOAD(i, u, out_idx, ok)
-  if (ok != 0u) {
-    gtf = (u > T) ? 1u : 0u;
-    e = (u == T) ? 1u : 0u;
+#if SEL_CONTIG
+const ulong c_row_el0 = (ulong)row * (ulong)nb;
+#endif
+for (uint base = SEL_LO; base < SEL_HI; base += TGN * EPT) {
+  const uint i0 = base + tid * EPT;
+  uint gmask = 0u;
+  uint emask = 0u;
+  int out_ids[EPT];
+#if SEL_CONTIG
+  if (i0 + 4u <= SEL_HI && ((c_row_el0 + i0) & 3ul) == 0ul) {
+    const float4 fv = msv_qsa_load4(scores + c_row_el0 + i0);
+    const float arr[4] = { fv.x, fv.y, fv.z, fv.w };
+    #pragma unroll
+    for (uint e = 0u; e < 4u; ++e) {
+      const uint u = msv_qsa_ord(arr[e]);
+      out_ids[e] = int(i0 + e);
+      if (u > T) gmask |= (1u << e);
+      else if (u == T) emask |= (1u << e);
+    }
+  } else {
+    #pragma unroll
+    for (uint e = 0u; e < 4u; ++e) {
+      out_ids[e] = int(i0 + e);
+      if (i0 + e < SEL_HI) {
+        const uint u = msv_qsa_ord(sc[i0 + e]);
+        if (u > T) gmask |= (1u << e);
+        else if (u == T) emask |= (1u << e);
+      }
+    }
   }
+#else
+  {
+    uint u = 0u;
+    int out_idx = SENTINEL;
+    uint ok = 0u;
+    SEL_LOAD(i0, u, out_idx, ok)
+    out_ids[0] = out_idx;
+    if (ok != 0u) {
+      if (u > T) gmask = 1u;
+      else if (u == T) emask = 1u;
+    }
+  }
+#endif
+  const uint gtf = metal::popcount(gmask);
+  const uint ec  = metal::popcount(emask);
   const uint pg = metal::simd_prefix_exclusive_sum(gtf);
-  const uint pe = metal::simd_prefix_exclusive_sum(e);
+  const uint pe = metal::simd_prefix_exclusive_sum(ec);
   const uint sg_g = metal::simd_sum(gtf);
-  const uint sg_e = metal::simd_sum(e);
+  const uint sg_e = metal::simd_sum(ec);
   if (lane == 0u) { sgs[sg] = sg_g; sgs[NSIMD + sg] = sg_e; }
   threadgroup_barrier(metal::mem_flags::mem_threadgroup);
   uint off_g = 0u, off_e = 0u, tot_g = 0u, tot_e = 0u;
@@ -106,15 +156,22 @@ for (uint base = SEL_LO; base < SEL_HI; base += TGN) {
     tot_g = metal::simd_sum(a);
     tot_e = metal::simd_sum(b);
   }
-  const uint gb = run_gt + off_g + pg;
-  const uint eb = run_eq + off_e + pe;
-  if (ok != 0u) {
-    if (gtf != 0u) {
-      const uint pos = gb + metal::min(eb, need_eq);
-      if (pos < KTOP) outp[pos] = out_idx;
-    } else if (e != 0u && eb < need_eq) {
-      const uint pos = gb + eb;
-      if (pos < KTOP) outp[pos] = out_idx;
+  if ((gmask | emask) != 0u) {
+    uint gb = run_gt + off_g + pg;
+    uint eb = run_eq + off_e + pe;
+    #pragma unroll
+    for (uint e = 0u; e < EPT; ++e) {
+      if ((gmask & (1u << e)) != 0u) {
+        const uint pos = gb + metal::min(eb, need_eq);
+        if (pos < KTOP) outp[pos] = out_ids[e];
+        gb += 1u;
+      } else if ((emask & (1u << e)) != 0u) {
+        if (eb < need_eq) {
+          const uint pos = gb + eb;
+          if (pos < KTOP) outp[pos] = out_ids[e];
+        }
+        eb += 1u;
+      }
     }
   }
   run_gt += tot_g;

@@ -9,7 +9,7 @@
     const int cb = c8 * 8;
     T ev[8];
     if (r < rows_k) {
-      const int pos = msv_qsa_pos(blk, t0 + r, sel_len, tail_start, RATIO);
+      const int pos = msv_qsa_pos(blk, t0 + r, sel_len, tail_start, RATIO, blS[2]);
       const long wrow = kq_base + (long)pos * kqS[2];
       const int g = cb / GS;
       const float sj = float(ksc[ksc_base + (long)pos * kscS[2] + (long)g]);

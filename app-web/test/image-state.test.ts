@@ -6,6 +6,7 @@ const model = (id: string, architecture: string): Model => ({ id, capabilities: 
 const chat: Model = { id: "c", capabilities: ["chat"], meta: {} };
 const flux = model("org/flux2-klein-4b", "flux2");
 const krea = model("org/krea-2", "krea");
+const kreaRaw = model("local/krea-2-raw", "krea2_raw");
 const mage = model("org/Mage-Flow-Turbo", "mage_flow");
 const mageEdit = model("org/Mage-Flow-Edit-Turbo", "mage_flow");
 const qwen = model("org/qwen-image", "qwen_image21");
@@ -13,6 +14,14 @@ const draft = (m: Model, patch: Record<string, unknown> = {}) => ({ ...imageDefa
 const ref = { base64: "AAAA" };
 
 describe("imageProfile", () => {
+  it("runs Krea 2 Raw with real CFG at its own step count, Turbo without", () => {
+    expect(imageProfile(kreaRaw)).toMatchObject({ family: "krea", guidance: true, guidanceDefault: 4.5, defaultSteps: 52, maxSteps: 100, weights: 12 });
+    expect(imageProfile(krea)).toMatchObject({ guidance: false, maxSteps: 50 });
+    const body = buildImageRequest(kreaRaw, draft(kreaRaw, { negative: "blurry" }), []);
+    expect(body).toMatchObject({ steps: 52, negative_prompt: "blurry" });
+    expect(body).not.toHaveProperty("guidance_scale");
+    expect(buildImageRequest(kreaRaw, draft(kreaRaw, { steps: 80, guidance: 6 }), [])).toMatchObject({ steps: 80, guidance_scale: 6 });
+  });
   it("knows each family's controls", () => {
     expect(imageProfile(flux)).toMatchObject({ family: "flux", edit: true, variation: true, guidance: false, weights: 3, alignment: 32, max: 1536 });
     expect(imageProfile(krea)).toMatchObject({ family: "krea", edit: false, variation: true, weights: 12, alignment: 16, max: 2048 });

@@ -12,6 +12,7 @@ const plugin_media = @import("plugin/media.zig");
 const abi = @import("../../abi/plugin.zig");
 const model_registry_mod = @import("../../host/registry/registry.zig");
 const log = @import("../../sdk/util/log.zig");
+const io_util = @import("../../sdk/util/io_util.zig");
 const VisionEncoder = vision_mod.VisionEncoder;
 
 const Scheduler = @import("scheduler.zig").Scheduler;
@@ -290,12 +291,14 @@ pub fn runEmbedRequest(sch: *Scheduler, req: *EmbedRequest) void {
     defer if (vision) |v| {
         _ = mlx.mlx_array_free(v);
     };
+    const sw = io_util.Stopwatch.init(sch.io);
     const results = generate_mod.computeEmbeddingsBatchWith(req.allocator, xfm_ptr, req.token_seqs, vision) catch |err| {
         finishEmbedRequest(sch, req, @errorName(err));
         return;
     };
     req.done_mu.lockUncancelable(sch.io);
     defer req.done_mu.unlock(sch.io);
+    req.forward_ns = sw.read();
     req.results = results;
     req.done = true;
     req.done_cond.broadcast(sch.io);

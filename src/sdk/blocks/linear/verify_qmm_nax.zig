@@ -10,6 +10,7 @@ const verify_qmm = @import("verify_qmm.zig");
 const computeNaxAvailable = @import("../../../mlx/device.zig").computeNaxAvailable;
 const gpuArchitecture = @import("../../../mlx/device.zig").gpuArchitecture;
 const macosProductVersion = @import("../../../mlx/device.zig").macosProductVersion;
+const KernelCfgCache = @import("../../../mlx/kernel_cache.zig").KernelCfgCache;
 const VqmmTile = @import("verify_qmm.zig").VqmmTile;
 const cachedScalarInt = @import("verify_qmm.zig").cachedScalarInt;
 const verifyQmmEnabled = @import("verify_qmm.zig").verifyQmmEnabled;
@@ -169,6 +170,9 @@ pub fn naxSliceRows(s: mlx.mlx_stream, y16: mlx.mlx_array, m: c_int, tile: c_int
     return ym;
 }
 
+const VqmmNaxKey = struct { tile: c_int, k: c_int, n: c_int, gs: u32, bits: u32, dtype: mlx.mlx_dtype };
+var vqmm_nax_cfgs = KernelCfgCache(VqmmNaxKey, 1, 64){};
+
 /// Run the NAX m16 tile: pad the activations to the fixed [16, K] tile
 /// ("weight streaming dominates so padded rows are nearly free" — the
 /// source ledger), grid (256, N/32), slice y back to the caller's M rows.
@@ -196,17 +200,22 @@ pub fn runVerifyQmmNax(
 
     const N_arr = cachedScalarInt(N);
 
-    const config = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(config);
-    const y_shape = [_]c_int{ tile, N };
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &y_shape, 2, xd));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 256, @divExact(N, 32), 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 256, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", xd));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BITS", @intCast(bits)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GS", @intCast(group_size)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "KCONST", K));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BMT", tile));
+    const key = VqmmNaxKey{ .tile = tile, .k = K, .n = N, .gs = group_size, .bits = bits, .dtype = xd };
+    const config = if (vqmm_nax_cfgs.get(key)) |hit| hit[0] else blk: {
+        const cfg = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+        const y_shape = [_]c_int{ tile, N };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &y_shape, 2, xd));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 256, @divExact(N, 32), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", xd));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BITS", @intCast(bits)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "GS", @intCast(group_size)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KCONST", K));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BMT", tile));
+        vqmm_nax_cfgs.put(key, .{cfg});
+        break :blk cfg;
+    };
 
     const inputs_arr = [_]mlx.mlx_array{ x16, w, sc, bi, N_arr };
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);

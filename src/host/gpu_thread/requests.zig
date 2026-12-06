@@ -353,6 +353,8 @@ pub const EmbedRequest = struct {
     results: ?[][]f32 = null,
     /// Output: error name on failure. Owned by `allocator`; caller frees.
     error_name: ?[]const u8 = null,
+    /// Output: the forward's wall time on success.
+    forward_ns: u64 = 0,
     done: bool = false,
     allocator: std.mem.Allocator,
     done_mu: std.Io.Mutex = .init,

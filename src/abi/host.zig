@@ -8,6 +8,7 @@ const std = @import("std");
 
 const common = @import("common.zig");
 const quant = @import("quant.zig");
+const model = @import("plugin.zig");
 pub const Span = common.Span;
 pub const Str = common.Str;
 pub const Verdict = common.Verdict;
@@ -96,6 +97,12 @@ pub const Host = extern struct {
     /// also answers null for a host older than this field. Any thread.
     quant_claimant: ?*const fn (ctx: ?*anyopaque, block_json: Str, config_json: Str) callconv(.c) ?*const quant.QuantTable = null,
 
+    /// The model table that serves the pack in `dir` (its `model_type` and `config_json`): a loaded outside model
+    /// plugin that wins it over the built-ins, else the built-in that claims it; null when none claims or two tie. A
+    /// plugin that runs another model's trunk itself (`Trunk.parseVia`) asks here: its own dylib holds no model table.
+    /// Read it through `modelClaimantOf`, which also answers null for a host older than this field. Any thread.
+    model_claimant: ?*const fn (ctx: ?*anyopaque, model_type: Str, config_json: Str, dir: *const common.PackDir) callconv(.c) ?*const model.ModelTable = null,
+
     /// Allocates in the model's own memory account: `enter` makes what the calling thread allocates from here on the
     /// account of the model whose forward runs, and writes the account it left to `prev`; `enter` false with that
     /// `prev` goes back. For a model-level build inside a forward (a cache the model keeps for every request); outside
@@ -103,6 +110,12 @@ pub const Host = extern struct {
     /// null for a host older than this field. GPU thread.
     model_scope: ?*const fn (ctx: ?*anyopaque, enter: bool, prev: *u32) callconv(.c) void = null,
 };
+
+/// `h.model_claimant`, or null where the host has none or predates it (its `size` ends before the field).
+pub fn modelClaimantOf(h: *const Host) ?*const fn (ctx: ?*anyopaque, model_type: Str, config_json: Str, dir: *const common.PackDir) callconv(.c) ?*const model.ModelTable {
+    if (h.size < @offsetOf(Host, "model_claimant") + @sizeOf(@FieldType(Host, "model_claimant"))) return null;
+    return h.model_claimant;
+}
 
 /// `h.model_scope`, or null where the host has none or predates it (its `size` ends before the field).
 pub fn modelScopeOf(h: *const Host) @FieldType(Host, "model_scope") {
@@ -366,10 +379,11 @@ test "abi host: the table layouts are pinned (size first, offsets fixed, growth 
         .{ "latch_pending", 64 },    .{ "latch_check", 72 },     .{ "latch_drop_unless", 80 },
         .{ "gpu_context_lost", 88 }, .{ "kernel", 96 },          .{ "lever", 104 },
         .{ "counter", 112 },         .{ "memory_ceiling", 120 }, .{ "gpu", 128 },
-        .{ "ane", 136 },             .{ "quant_claimant", 144 }, .{ "model_scope", 152 },
+        .{ "ane", 136 },             .{ "quant_claimant", 144 }, .{ "model_claimant", 152 },
+        .{ "model_scope", 160 },
     };
     inline for (host_fields) |f| try t.expectEqual(f[1], @offsetOf(Host, f[0]));
-    try t.expectEqual(@as(usize, 160), @sizeOf(Host));
+    try t.expectEqual(@as(usize, 168), @sizeOf(Host));
     try t.expectEqual(host_fields.len, @typeInfo(Host).@"struct".field_names.len);
 
     const gpu_fields = [_]struct { []const u8, usize }{

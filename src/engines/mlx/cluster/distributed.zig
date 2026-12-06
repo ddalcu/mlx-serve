@@ -333,6 +333,14 @@ const Bell = struct {
     fn noDelay(fd: std.c.fd_t) std.c.fd_t {
         const one: c_int = 1;
         _ = std.c.setsockopt(fd, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, &one, @sizeOf(c_int));
+        // An idle bell is read only by its watcher or `wait`: without probes a peer that vanished (a dropped link, the
+        // worker's macOS dropping its traffic) leaves it half-open until a request rings it. Probes end it in ~60 s.
+        if (comptime builtin.os.tag == .macos) {
+            const T = std.posix.TCP;
+            _ = std.c.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.KEEPALIVE, &one, @sizeOf(c_int));
+            for ([_][2]c_int{ .{ T.KEEPALIVE, 30 }, .{ T.KEEPINTVL, 10 }, .{ T.KEEPCNT, 3 } }) |o|
+                _ = std.c.setsockopt(fd, std.posix.IPPROTO.TCP, @intCast(o[0]), &o[1], @sizeOf(c_int));
+        }
         return fd;
     }
 
@@ -3499,6 +3507,34 @@ test "the bell wakes rank 1 once per ring, says which ring, and reports a host t
     _ = std.c.close(host.fd);
     try std.testing.expectError(error.DistPeerGone, worker.wait());
     _ = std.c.close(worker.fd);
+}
+
+test "an idle bell notices a peer that vanished within a minute, on both ends" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const coord: Coordinator = .{ .ip4 = .{ 127, 0, 0, 1 }, .port = 39441 };
+    const listener = Bell.listen(coord, 1);
+    try std.testing.expect(listener >= 0);
+    defer _ = std.c.close(listener);
+    const worker = Bell.connect(coord, 1);
+    try std.testing.expect(worker.open());
+    defer _ = std.c.close(worker.fd);
+    const host = Bell.acceptRank(listener, 10_000).?.bell;
+    defer _ = std.c.close(host.fd);
+    for ([_]Bell{ host, worker }) |b| {
+        var v: [4]c_int = .{ 0, 0, 0, 0 };
+        const opts = [_][2]i32{
+            .{ std.posix.SOL.SOCKET, std.posix.SO.KEEPALIVE },
+            .{ std.posix.IPPROTO.TCP, std.posix.TCP.KEEPALIVE },
+            .{ std.posix.IPPROTO.TCP, std.posix.TCP.KEEPINTVL },
+            .{ std.posix.IPPROTO.TCP, std.posix.TCP.KEEPCNT },
+        };
+        for (opts, &v) |o, *out| {
+            var len: std.posix.socklen_t = @sizeOf(c_int);
+            try std.testing.expectEqual(@as(c_int, 0), std.c.getsockopt(b.fd, o[0], @intCast(o[1]), out, &len));
+        }
+        try std.testing.expect(v[0] != 0);
+        try std.testing.expect(v[1] + v[2] * v[3] <= 60);
+    }
 }
 
 test "the worker answers whether it has the host's copy of the model when it joins" {

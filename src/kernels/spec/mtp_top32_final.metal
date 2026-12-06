@@ -1,23 +1,27 @@
 constexpr uint TG_SIZE    = 256;
-constexpr uint PER_THREAD = 8;
-constexpr uint TOPK       = 32;
+constexpr uint TOPK       = (uint)KV;
+constexpr uint CAND_COUNT = 64u * TOPK;
+constexpr uint PER_THREAD = (CAND_COUNT + TG_SIZE - 1u) / TG_SIZE;
 constexpr uint SIMD_SIZE  = 32;
 constexpr uint NSIMD      = TG_SIZE / SIMD_SIZE;
-constexpr uint PB         = (NSIMD * TOPK) / SIMD_SIZE;
+constexpr uint PB         = (NSIMD * TOPK + SIMD_SIZE - 1u) / SIMD_SIZE;
+static_assert(TOPK >= 1u && TOPK <= 32u, "TOPK out of range");
+static_assert(PER_THREAD <= 32, "PER_THREAD exceeds taken-bitmask width");
+static_assert(PB <= 32, "PB exceeds tk2-bitmask width");
 
 uint row  = threadgroup_position_in_grid.y;
 uint tid  = thread_position_in_threadgroup.x;
 uint lane = thread_index_in_simdgroup;
 uint sg   = simdgroup_index_in_threadgroup;
 
-size_t cand_off = size_t(row) * (TG_SIZE * PER_THREAD);
+size_t cand_off = size_t(row) * CAND_COUNT;
 
 uint ord[PER_THREAD];
 uint idx[PER_THREAD];
 for (uint t = 0; t < PER_THREAD; ++t) {
     uint p = t * TG_SIZE + tid;
-    ord[t] = cand_ord[cand_off + p];
-    idx[t] = cand_idx[cand_off + p];
+    ord[t] = (p < CAND_COUNT) ? cand_ord[cand_off + p] : 0u;
+    idx[t] = (p < CAND_COUNT) ? cand_idx[cand_off + p] : 0u;
 }
 
 threadgroup uint sc_ord[NSIMD * TOPK];
@@ -55,8 +59,8 @@ if (sg == 0) {
     uint i2[PB];
     for (uint t = 0; t < PB; ++t) {
         uint p = t * SIMD_SIZE + lane;
-        o2[t] = sc_ord[p];
-        i2[t] = sc_idx[p];
+        o2[t] = (p < NSIMD * TOPK) ? sc_ord[p] : 0u;
+        i2[t] = (p < NSIMD * TOPK) ? sc_idx[p] : 0u;
     }
     uint tk2 = 0u;
     uint bo2 = 0u, bi2 = 0u, bs2 = 0xFFFFFFFFu;
@@ -78,6 +82,6 @@ if (sg == 0) {
                 }
             }
         }
-        if (lane == 0) { token_ids[size_t(row) * TOPK + TOPK - 1u - r] = mi; }
+        if (lane == 0) { TOP32_EMIT(row, r, mo, mi); }
     }
 }

@@ -38,6 +38,12 @@
 //! mapping, `Stack.findAll` collects every file's `Ref` for a given module,
 //! and `deltaSum` adds their deltas — the same "sum, don't merge" semantics
 //! as mflux's `FusedLoRALinear`.
+//!
+//! A LoKr module (LyCORIS / PEFT `lokr_w1`, `lokr_w2` or `lokr_w2_a`/`_b`)
+//! is the delta `kron(W1, W2)`, applied by `delta` without forming the product.
+//! Its scale (`lokrEntry`): its `.alpha` as LyCORIS reads it, else its PEFT config's
+//! `alpha / r`, else the file's alpha on a decomposed factor.
+//! FLUX.2 and Krea 2 load one; every other arch refuses it by name.
 
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
@@ -52,11 +58,15 @@ pub const Ref = struct {
     at: mlx.mlx_array, // [in, r]
     bt: mlx.mlx_array, // [r, out]
     scale: f32,
+    /// A LoKr's W1ᵀ [q, p]: then `at`/`bt` are W2 [m, n] as W2ᵀ = at·bt, or `at` alone when `bt` is null. Only `delta`
+    /// applies it: a caller that builds its own `Ref`s or reaches `addTo`/`stackRanks` refuses a LoKr at load.
+    kron: mlx.mlx_array = .{ .ctx = null },
 };
 
-pub const Role = enum { a, b, alpha };
+/// `w1*` and `w2` are a LoKr's factors; its `lokr_w2_b`/`lokr_w2_a` are W2's down/up, so they parse as `a`/`b`.
+pub const Role = enum { a, b, alpha, w1, w1_a, w1_b, w2, tucker, dora };
 /// `mlx_lm`: the key is mlx-lm's own (`lora_a` `[in, r]`, `lora_b` `[r, out]`), already in `Ref`'s orientation.
-pub const KeyInfo = struct { module: []const u8, role: Role, flat: bool = false, mlx_lm: bool = false };
+pub const KeyInfo = struct { module: []const u8, role: Role, flat: bool = false, mlx_lm: bool = false, lokr: bool = false };
 
 /// The empty `Ref` a linear's runtime slot holds where no adapter is attached.
 pub const no_ref: Ref = .{ .at = .{ .ctx = null }, .bt = .{ .ctx = null }, .scale = 0 };
@@ -67,19 +77,19 @@ pub const no_ref: Ref = .{ .at = .{ .ctx = null }, .bt = .{ .ctx = null }, .scal
 /// Dotted wrapper prefixes (`base_model.model.`, `transformer.`,
 /// `diffusion_model.`) leave a dot-joined module name behind, e.g.
 /// `transformer_blocks.3.attn.to_q`. Kohya's flat prefixes (`lora_unet_`,
-/// `lora_transformer_`) leave an underscore-joined module name behind
+/// `lora_transformer_`, SimpleTuner's `lycoris_`) leave an underscore-joined module name behind
 /// instead (`flat = true`) — those two are never mixed, since a flat
 /// export never uses dots in the module portion of the key.
 ///
 /// Suffixes accept diffusers (`lora_A`/`lora_B`), Kohya (`lora_down`/
 /// `lora_up`), and the dotted `lora.down`/`lora.up` variant, each with an
-/// optional PEFT `.default.` adapter-name infix. `to_out.0` is normalized to
+/// optional PEFT `.default.` adapter-name infix, and LoKr's `lokr_*` factors. `to_out.0` is normalized to
 /// `to_out` (dotted keys) / `to_out_0` is normalized to `to_out` (flat keys)
 /// so both forms line up with the single `to_out` linear on every backend.
 pub fn parseKey(key: []const u8) ?KeyInfo {
     var k = key;
     var flat = false;
-    inline for (.{ "lora_unet_", "lora_transformer_" }) |fpfx| {
+    inline for (.{ "lora_unet_", "lora_transformer_", "lycoris_" }) |fpfx| {
         if (std.mem.startsWith(u8, k, fpfx)) {
             k = k[fpfx.len..];
             flat = true;
@@ -104,22 +114,29 @@ pub fn parseKey(key: []const u8) ?KeyInfo {
         .{ ".lora.up.default.weight", Role.b },
         .{ ".lora.up.weight", Role.b },
         .{ ".alpha", Role.alpha },
+        .{ ".dora_scale", Role.dora },
+    };
+    const lokr_suffixes = .{
+        .{ ".lokr_w1", Role.w1 },     .{ ".lokr_w1_a", Role.w1_a }, .{ ".lokr_w1_b", Role.w1_b },
+        .{ ".lokr_w2", Role.w2 },     .{ ".lokr_w2_a", Role.b },    .{ ".lokr_w2_b", Role.a },
+        .{ ".lokr_t1", Role.tucker }, .{ ".lokr_t2", Role.tucker },
     };
     if (!flat) inline for (.{ .{ ".lora_a", Role.a }, .{ ".lora_b", Role.b } }) |sf| {
         if (std.mem.endsWith(u8, k, sf[0])) return .{ .module = k[0 .. k.len - sf[0].len], .role = sf[1], .mlx_lm = true };
     };
+    inline for (lokr_suffixes) |sf| {
+        if (std.mem.endsWith(u8, k, sf[0])) return .{ .module = moduleOf(k, sf[0].len, flat), .role = sf[1], .flat = flat, .lokr = true };
+    }
     inline for (suffixes) |sf| {
-        if (std.mem.endsWith(u8, k, sf[0])) {
-            var m = k[0 .. k.len - sf[0].len];
-            if (flat) {
-                if (std.mem.endsWith(u8, m, "_to_out_0")) m = m[0 .. m.len - 2];
-            } else {
-                if (std.mem.endsWith(u8, m, ".to_out.0")) m = m[0 .. m.len - 2];
-            }
-            return .{ .module = m, .role = sf[1], .flat = flat };
-        }
+        if (std.mem.endsWith(u8, k, sf[0])) return .{ .module = moduleOf(k, sf[0].len, flat), .role = sf[1], .flat = flat };
     }
     return null;
+}
+
+/// `k` less its role suffix, `to_out.0` (`to_out_0` flat) read as `to_out`.
+fn moduleOf(k: []const u8, suffix_len: usize, flat: bool) []const u8 {
+    const m = k[0 .. k.len - suffix_len];
+    return if (std.mem.endsWith(u8, m, if (flat) "_to_out_0" else ".to_out.0")) m[0 .. m.len - 2] else m;
 }
 
 // ════════════════════════════════════════════════════════════════════════
@@ -505,15 +522,19 @@ pub fn canonicalize(
     return out[0..n];
 }
 
-/// y_delta = scale · (x @ at) @ bt, returned in x's dtype.
+/// y_delta = scale · (x @ at) @ bt (a LoKr: scale · kron(W1, W2) x), returned in x's dtype.
 pub fn delta(x: mlx.mlx_array, ref: Ref, s: mlx.mlx_stream) !mlx.mlx_array {
     const dt = mlx.mlx_array_dtype(x);
-    var xa = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(xa);
-    try mlx.check(mlx.mlx_matmul(&xa, x, ref.at, s));
-    var xb = mlx.mlx_array_new();
+    const xb = if (ref.kron.ctx != null) try kronApply(x, ref, s) else blk: {
+        var xa = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(xa);
+        try mlx.check(mlx.mlx_matmul(&xa, x, ref.at, s));
+        var y = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(y);
+        try mlx.check(mlx.mlx_matmul(&y, xa, ref.bt, s));
+        break :blk y;
+    };
     defer _ = mlx.mlx_array_free(xb);
-    try mlx.check(mlx.mlx_matmul(&xb, xa, ref.bt, s));
     const sc = mlx.mlx_array_new_float(ref.scale);
     defer _ = mlx.mlx_array_free(sc);
     var scaled = mlx.mlx_array_new();
@@ -527,6 +548,39 @@ pub fn delta(x: mlx.mlx_array, ref: Ref, s: mlx.mlx_stream) !mlx.mlx_array {
         return back;
     }
     return scaled;
+}
+
+/// kron(W1, W2) x without the product: x's last axis read as [q, n] (kron's column order j·n + l), W2 takes n to m
+/// and W1 takes q to p, so [p, m] flattens onto kron's row order i·m + k.
+fn kronApply(x: mlx.mlx_array, ref: Ref, s: mlx.mlx_stream) !mlx.mlx_array {
+    const xs = mlx.getShape(x);
+    const nd = xs.len;
+    const q = mlx.getShape(ref.kron)[0];
+    const p = mlx.getShape(ref.kron)[1];
+    const n = mlx.getShape(ref.at)[0];
+    const m = mlx.getShape(if (ref.bt.ctx != null) ref.bt else ref.at)[1];
+    var sh: [8]c_int = undefined;
+    if (nd == 0 or nd >= sh.len or xs[nd - 1] != q * n) return error.BadLoraShape;
+    var tmp: [6]mlx.mlx_array = undefined;
+    for (&tmp) |*h| h.* = mlx.mlx_array_new();
+    defer for (tmp) |h| {
+        _ = mlx.mlx_array_free(h);
+    };
+    @memcpy(sh[0 .. nd - 1], xs[0 .. nd - 1]);
+    sh[nd - 1] = q;
+    sh[nd] = n;
+    const ax: c_int = @intCast(nd);
+    try mlx.check(mlx.mlx_reshape(&tmp[0], x, &sh, nd + 1, s));
+    try mlx.check(mlx.mlx_matmul(&tmp[1], tmp[0], ref.at, s));
+    if (ref.bt.ctx != null) try mlx.check(mlx.mlx_matmul(&tmp[2], tmp[1], ref.bt, s));
+    try mlx.check(mlx.mlx_swapaxes(&tmp[3], if (ref.bt.ctx != null) tmp[2] else tmp[1], ax - 1, ax, s));
+    try mlx.check(mlx.mlx_matmul(&tmp[4], tmp[3], ref.kron, s));
+    try mlx.check(mlx.mlx_swapaxes(&tmp[5], tmp[4], ax - 1, ax, s));
+    sh[nd - 1] = p * m;
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_reshape(&out, tmp[5], &sh, nd, s));
+    return out;
 }
 
 /// Does any attached adapter contribute (a nonzero scale)? A stack of strength-0 adapters leaves
@@ -794,8 +848,16 @@ pub fn addSlot(y: mlx.mlx_array, x: mlx.mlx_array, slot: *const Slot, s: mlx.mlx
 pub const Entry = struct {
     module: []u8, // owned
     at: mlx.mlx_array, // [in, r] bf16
-    bt: mlx.mlx_array, // [r, out] bf16
+    bt: mlx.mlx_array, // [r, out] bf16; null for a LoKr whose W2 is whole
     scale: f32, // the file's own alpha ratio, or the net scaling `loadPeft` stamps on a text adapter
+    kron: mlx.mlx_array = .{ .ctx = null }, // a LoKr's W1ᵀ (`Ref.kron`)
+
+    fn deinit(e: *Entry, a: std.mem.Allocator) void {
+        a.free(e.module);
+        for ([_]mlx.mlx_array{ e.at, e.bt, e.kron }) |h| if (h.ctx != null) {
+            _ = mlx.mlx_array_free(h);
+        };
+    }
 };
 
 /// All adapters from one safetensors file. Owns the arrays the installed
@@ -809,11 +871,7 @@ pub const File = struct {
     incomplete: u32 = 0,
 
     pub fn deinit(self: *File) void {
-        for (self.entries) |*e| {
-            self.allocator.free(e.module);
-            _ = mlx.mlx_array_free(e.at);
-            _ = mlx.mlx_array_free(e.bt);
-        }
+        for (self.entries) |*e| e.deinit(self.allocator);
         self.allocator.free(self.entries);
     }
 
@@ -823,7 +881,26 @@ pub const File = struct {
         }
         return null;
     }
+
+    /// Whether any module is a LoKr (`Entry.kron`).
+    pub fn hasLokr(self: *const File) bool {
+        for (self.entries) |e| if (e.kron.ctx != null) return true;
+        return false;
+    }
 };
+
+/// The named refusal of a LoKr this loader will not serve, or null for any other error.
+pub fn lokrRefusal(err: anyerror) ?[]const u8 {
+    return switch (err) {
+        error.LokrUnsupported => "LoKr adapters are served on FLUX.2 and Krea 2 only",
+        error.LokrFusedSource => "a LoKr over a fused QKV linear is not supported (export it on split q/k/v)",
+        error.LokrPeftPattern => "a PEFT LoKr with per-module rank or alpha patterns is not supported",
+        error.LokrTucker => "a LoKr with a Tucker core (conv) is not supported",
+        error.LokrDora => "a LoKr with DoRA weight decomposition (dora_scale) is not supported",
+        error.LokrBadConfig => "a PEFT LoKr's adapter_config.json must be a readable LOKR config with r and alpha",
+        else => null,
+    };
+}
 
 /// A bounded set of simultaneously-attached LoRA adapters (mflux's
 /// `lora_paths`/`lora_scales` lists). Owns every loaded `File` plus a copy
@@ -863,7 +940,7 @@ pub const Stack = struct {
         var n: usize = 0;
         for (self.files[0..self.count], self.scales[0..self.count]) |*f, user_scale| {
             if (f.find(module)) |e| {
-                out[n] = .{ .at = e.at, .bt = e.bt, .scale = e.scale * user_scale };
+                out[n] = .{ .at = e.at, .bt = e.bt, .kron = e.kron, .scale = e.scale * user_scale };
                 n += 1;
             }
         }
@@ -881,9 +958,34 @@ pub const Stack = struct {
 const Partial = struct {
     a: mlx.mlx_array = .{ .ctx = null },
     b: mlx.mlx_array = .{ .ctx = null },
+    w1: mlx.mlx_array = .{ .ctx = null },
+    w1_a: mlx.mlx_array = .{ .ctx = null },
+    w1_b: mlx.mlx_array = .{ .ctx = null },
+    w2: mlx.mlx_array = .{ .ctx = null },
     alpha: ?f32 = null,
     flat: bool = false,
     mlx_lm: bool = false,
+    lokr: bool = false,
+    tucker: bool = false,
+    dora: bool = false,
+
+    fn slot(p: *Partial, role: Role) *mlx.mlx_array {
+        return switch (role) {
+            .a => &p.a,
+            .b => &p.b,
+            .w1 => &p.w1,
+            .w1_a => &p.w1_a,
+            .w1_b => &p.w1_b,
+            .w2 => &p.w2,
+            .alpha, .tucker, .dora => unreachable,
+        };
+    }
+
+    fn deinit(p: *Partial) void {
+        for ([_]mlx.mlx_array{ p.a, p.b, p.w1, p.w1_a, p.w1_b, p.w2 }) |h| if (h.ctx != null) {
+            _ = mlx.mlx_array_free(h);
+        };
+    }
 };
 
 fn metaGet(meta: mlx.mlx_map_string_to_string, key: [*:0]const u8) ?[]const u8 {
@@ -1034,8 +1136,7 @@ pub fn loadFile(allocator: std.mem.Allocator, path: []const u8, arch: Arch) !Fil
     defer {
         var it = partials.iterator();
         while (it.next()) |e| {
-            if (e.value_ptr.a.ctx != null) _ = mlx.mlx_array_free(e.value_ptr.a);
-            if (e.value_ptr.b.ctx != null) _ = mlx.mlx_array_free(e.value_ptr.b);
+            e.value_ptr.deinit();
             allocator.free(e.key_ptr.*);
         }
         partials.deinit();
@@ -1060,35 +1161,61 @@ pub fn loadFile(allocator: std.mem.Allocator, path: []const u8, arch: Arch) !Fil
             gop.key_ptr.* = try allocator.dupe(u8, info.module);
             gop.value_ptr.* = .{ .flat = info.flat, .mlx_lm = info.mlx_lm };
         }
+        gop.value_ptr.lokr = gop.value_ptr.lokr or info.lokr;
         switch (info.role) {
-            .a => {
-                if (gop.value_ptr.a.ctx != null) _ = mlx.mlx_array_free(gop.value_ptr.a);
-                gop.value_ptr.a = value;
-            },
-            .b => {
-                if (gop.value_ptr.b.ctx != null) _ = mlx.mlx_array_free(gop.value_ptr.b);
-                gop.value_ptr.b = value;
-            },
             .alpha => {
                 gop.value_ptr.alpha = scalarValue(value, s);
                 _ = mlx.mlx_array_free(value);
+            },
+            .tucker => {
+                gop.value_ptr.tucker = true;
+                _ = mlx.mlx_array_free(value);
+            },
+            .dora => {
+                gop.value_ptr.dora = true;
+                _ = mlx.mlx_array_free(value);
+            },
+            else => |role| {
+                const dst = gop.value_ptr.slot(role);
+                if (dst.ctx != null) _ = mlx.mlx_array_free(dst.*);
+                dst.* = value;
             },
         }
     }
 
     var entries: std.ArrayList(Entry) = .empty;
     errdefer {
-        for (entries.items) |*e| {
-            allocator.free(e.module);
-            _ = mlx.mlx_array_free(e.at);
-            _ = mlx.mlx_array_free(e.bt);
-        }
+        for (entries.items) |*e| e.deinit(allocator);
         entries.deinit(allocator);
     }
     var it = partials.iterator();
     var incomplete: u32 = 0;
+    var lokr_modules: u32 = 0;
+    var lokr_scale: ?f32 = null; // the modules' scale while they share one, NaN once they differ
+    var lokr_dflt: ?LokrDefaults = null; // read at the first LoKr module without an `.alpha`, the only ones it scales
     while (it.next()) |e| {
         const p = e.value_ptr;
+        if (p.lokr) {
+            if (arch != .flux2 and arch != .krea2) return error.LokrUnsupported;
+            if (p.tucker) return error.LokrTucker;
+            if (p.dora) return error.LokrDora;
+            if (!lokrComplete(p)) {
+                incomplete += 1;
+                continue;
+            }
+            var canon_bufs: [MAX_FANOUT]CanonBuf = undefined;
+            var canon_out: [MAX_FANOUT]CanonMatch = undefined;
+            for (canonicalize(e.key_ptr.*, p.flat, arch, &canon_bufs, &canon_out)) |m| {
+                if (m.split != .none) return error.LokrFusedSource;
+                try entries.ensureUnusedCapacity(allocator, 1);
+                if (p.alpha == null and lokr_dflt == null) lokr_dflt = .{ .peft = try peftLokrScale(allocator, path), .file = file_scale };
+                entries.appendAssumeCapacity(try lokrEntry(allocator, p, m.canon, s, lokr_dflt orelse .{ .peft = null, .file = file_scale }));
+                const sc = entries.items[entries.items.len - 1].scale;
+                lokr_scale = if (lokr_scale) |v| (if (v == sc) v else std.math.nan(f32)) else sc;
+            }
+            lokr_modules += 1;
+            continue;
+        }
         if (p.a.ctx == null or p.b.ctx == null) {
             incomplete += 1;
             continue; // incomplete pair
@@ -1139,7 +1266,88 @@ pub fn loadFile(allocator: std.mem.Allocator, path: []const u8, arch: Arch) !Fil
             });
         }
     }
+    if (lokr_modules > 0) log.info("[lora] {s}: {d} LoKr module(s) at scale {d:.4}\n", .{ std.fs.path.basename(path), lokr_modules, lokr_scale orelse std.math.nan(f32) });
     return .{ .allocator = allocator, .entries = try entries.toOwnedSlice(allocator), .incomplete = incomplete };
+}
+
+fn lokrComplete(p: *const Partial) bool {
+    const w1 = p.w1.ctx != null or (p.w1_a.ctx != null and p.w1_b.ctx != null);
+    const w2 = p.w2.ctx != null or (p.a.ctx != null and p.b.ctx != null);
+    return w1 and w2;
+}
+
+/// A LoKr module's scale when it carries no `.alpha` tensor: a PEFT config's `alpha / r` scales every module (PEFT's
+/// `make_kron`), else the file's declared alpha scales a decomposed factor.
+const LokrDefaults = struct { peft: ?f32, file: ?f32 };
+
+/// A PEFT LoKr's `alpha / r`, from the `adapter_config.json` PEFT saves beside its `adapter_model.safetensors` (beside
+/// any other file the config is another adapter's); null without one. A config it cannot use, or one scaling modules
+/// apart (rank or alpha patterns), is refused by name.
+fn peftLokrScale(a: std.mem.Allocator, path: []const u8) !?f32 {
+    if (!std.mem.eql(u8, std.fs.path.basename(path), "adapter_model.safetensors")) return null;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const body = (siblingConfig(io, a, path) catch return error.LokrBadConfig) orelse return null;
+    defer a.free(body);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const doc = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), body, .{}) catch return error.LokrBadConfig;
+    if (doc != .object) return error.LokrBadConfig;
+    const o = doc.object;
+    if (!std.ascii.eqlIgnoreCase(cfgString(o, "peft_type") orelse "", "LOKR")) return error.LokrBadConfig;
+    if (hasPeftPatterns(o)) return error.LokrPeftPattern;
+    return alphaRatio(cfgFloat(o, "alpha"), if (cfgInt(o, "r")) |r| @floatFromInt(r) else null) orelse return error.LokrBadConfig;
+}
+
+/// The `adapter_config.json` beside `path`, null when there is none. One that is there but is not a regular file
+/// (opening a FIFO blocks) or cannot be read is an error, never a missing config.
+fn siblingConfig(io: std.Io, a: std.mem.Allocator, path: []const u8) !?[]u8 {
+    var dir = std.Io.Dir.openDirAbsolute(io, std.fs.path.dirname(path) orelse return null, .{}) catch return error.BadAdapterConfig;
+    defer dir.close(io);
+    const st = dir.statFile(io, "adapter_config.json", .{}) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return error.BadAdapterConfig,
+    };
+    if (st.kind != .file) return error.BadAdapterConfig;
+    return dir.readFileAlloc(io, "adapter_config.json", a, .limited(1 << 20)) catch return error.BadAdapterConfig;
+}
+
+/// PEFT's per-module `rank_pattern` / `alpha_pattern`: modules scaled apart, which no one net scale serves.
+fn hasPeftPatterns(o: std.json.ObjectMap) bool {
+    inline for (.{ "rank_pattern", "alpha_pattern" }) |k| if (o.get(k)) |v| {
+        if (v == .object and v.object.count() > 0) return true;
+    };
+    return false;
+}
+
+/// One LoKr module as an `Entry`: W1ᵀ in `kron`, W2 in `at`/`bt` like a LoRA pair (`at` alone when W2 is whole).
+/// The scale is LyCORIS's: `alpha / rank` of the decomposed factor (W2's first), 1 when both factors are whole;
+/// without an `.alpha` tensor, `d`'s.
+fn lokrEntry(a: std.mem.Allocator, p: *const Partial, canon: []const u8, s: mlx.mlx_stream, d: LokrDefaults) !Entry {
+    var e: Entry = .{ .module = try a.dupe(u8, canon), .at = .{ .ctx = null }, .bt = .{ .ctx = null }, .scale = 1.0 };
+    errdefer e.deinit(a);
+    if (p.w1.ctx != null) {
+        e.kron = try prep(p.w1, true, s);
+    } else {
+        var w1 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w1);
+        try mlx.check(mlx.mlx_matmul(&w1, p.w1_a, p.w1_b, s));
+        e.kron = try prep(w1, true, s);
+    }
+    if (p.w2.ctx != null) {
+        e.at = try prep(p.w2, true, s);
+    } else {
+        e.at = try prep(p.a, true, s);
+        e.bt = try prep(p.b, true, s);
+    }
+    const rank: ?c_int = if (p.w2.ctx == null) mlx.getShape(p.a)[0] else if (p.w1.ctx == null) mlx.getShape(p.w1_b)[0] else null;
+    if (p.alpha) |al| {
+        if (rank) |r| e.scale = al / @as(f32, @floatFromInt(r));
+    } else if (d.peft) |sc| {
+        e.scale = sc;
+    } else if (rank != null) {
+        if (d.file) |sc| e.scale = sc;
+    }
+    return e;
 }
 
 const SplitPiece = struct { idx: u2, parts: u2 };
@@ -1270,9 +1478,7 @@ pub fn parseAdapterConfig(a: std.mem.Allocator, json: []const u8) (AdapterConfig
     if (r == 0 or r > 4096 or !std.math.isFinite(alpha) or alpha <= 0) return error.BadAdapterConfig;
     // A trainable-exponent scaling would change every delta's magnitude; refuse rather than serve it at alpha/r.
     if (cfgBool(o, "use_dora") == true) return error.UnsupportedPeftOption;
-    inline for (.{ "rank_pattern", "alpha_pattern" }) |k| if (o.get(k)) |v| {
-        if (v == .object and v.object.count() > 0) return error.UnsupportedPeftOption;
-    };
+    if (hasPeftPatterns(o)) return error.UnsupportedPeftOption;
     const scale: f32 = if (cfgBool(o, "use_rslora") == true)
         alpha / @sqrt(@as(f32, @floatFromInt(r)))
     else
@@ -1328,10 +1534,7 @@ pub fn resolveAdapterWeights(io: std.Io, a: std.mem.Allocator, spec: []const u8)
 /// the config's net scale, and a digest over the config body and the weights file's size (stable for
 /// metadata and cache keys; secrets never enter it).
 pub fn peekAdapterConfig(io: std.Io, a: std.mem.Allocator, weights_path: []const u8) !struct { scale: f32, digest: u64 } {
-    const dir_path = std.fs.path.dirname(weights_path) orelse return error.AdapterConfigMissing;
-    var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{}) catch return error.AdapterConfigMissing;
-    defer dir.close(io);
-    const body = dir.readFileAlloc(io, "adapter_config.json", a, .limited(1 << 20)) catch return error.AdapterConfigMissing;
+    const body = (siblingConfig(io, a, weights_path) catch return error.AdapterConfigMissing) orelse return error.AdapterConfigMissing;
     defer a.free(body);
     var cfg = try parseAdapterConfig(a, body);
     defer cfg.deinit();
@@ -1788,6 +1991,13 @@ test "parseKey classifies diffusers + kohya LoRA keys and strips wrappers" {
     // non-LoRA keys are ignored
     try testing.expect(parseKey("blocks.2.mlp.gate.weight") == null);
     try testing.expect(parseKey("bn.running_mean") == null);
+    // LoKr: W2's down/up parse as a/b, flagged; SimpleTuner's flat `lycoris_` prefix
+    const w2b = parseKey("transformer_blocks.0.attn.to_out.0.lokr_w2_b").?;
+    try testing.expect(w2b.role == .a and w2b.lokr);
+    try testing.expectEqualStrings("transformer_blocks.0.attn.to_out", w2b.module);
+    const ly = parseKey("lycoris_transformer_blocks_0_ff_context_linear_in.lokr_w1").?;
+    try testing.expect(ly.role == .w1 and ly.flat and ly.lokr);
+    try testing.expectEqualStrings("transformer_blocks_0_ff_context_linear_in", ly.module);
 }
 
 /// A shard neighbour's latched MLX error would otherwise fail this test's first op and read as our
@@ -1822,6 +2032,81 @@ test "delta computes scale·(x@Aᵀ)@Bᵀ" {
     const dd = mlx.mlx_array_data_float32(d) orelse return error.NoData;
     try testing.expectApproxEqAbs(@as(f32, 110), dd[0], 1e-4);
     try testing.expectApproxEqAbs(@as(f32, 132), dd[1], 1e-4);
+}
+
+test "delta applies a LoKr as kron(W1, W2) without forming it, W2 whole or low-rank" {
+    try clearMlxError();
+    const s = mlx.mlx_default_cpu_stream_new(); // exact f32 matmuls: the bar is the product, not TF32
+    defer _ = mlx.mlx_stream_free(s);
+    const p = 2;
+    const q = 3;
+    const m = 4;
+    const n = 5;
+    const r = 2;
+    const rows = 2;
+    var w1: [p * q]f32 = undefined;
+    var up: [m * r]f32 = undefined;
+    var down: [r * n]f32 = undefined;
+    var xv: [rows * q * n]f32 = undefined;
+    for (&w1, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 5)) * 0.5 - 1.0;
+    for (&up, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 3)) - 0.75;
+    for (&down, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 4)) * 0.25 + 0.5;
+    for (&xv, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 7)) * 0.125 - 0.25;
+    var w2: [m * n]f32 = undefined;
+    for (0..m) |k| for (0..n) |l| {
+        var acc: f32 = 0;
+        for (0..r) |z| acc += up[k * r + z] * down[z * n + l];
+        w2[k * n + l] = acc;
+    };
+    var want: [rows * p * m]f32 = undefined;
+    for (0..rows) |row| for (0..p) |i| for (0..m) |k| {
+        var acc: f32 = 0;
+        for (0..q) |j| for (0..n) |l| {
+            acc += w1[i * q + j] * w2[k * n + l] * xv[row * q * n + j * n + l];
+        };
+        want[row * p * m + i * m + k] = 0.5 * acc;
+    };
+    var w1t: [q * p]f32 = undefined;
+    for (0..p) |i| for (0..q) |j| {
+        w1t[j * p + i] = w1[i * q + j];
+    };
+    var w2t: [n * m]f32 = undefined;
+    for (0..m) |k| for (0..n) |l| {
+        w2t[l * m + k] = w2[k * n + l];
+    };
+    var downt: [n * r]f32 = undefined;
+    for (0..r) |z| for (0..n) |l| {
+        downt[l * r + z] = down[z * n + l];
+    };
+    var upt: [r * m]f32 = undefined;
+    for (0..m) |k| for (0..r) |z| {
+        upt[z * m + k] = up[k * r + z];
+    };
+    const kron = mlx.mlx_array_new_data(&w1t, &[_]c_int{ q, p }, 2, .float32);
+    defer _ = mlx.mlx_array_free(kron);
+    const whole = mlx.mlx_array_new_data(&w2t, &[_]c_int{ n, m }, 2, .float32);
+    defer _ = mlx.mlx_array_free(whole);
+    const at = mlx.mlx_array_new_data(&downt, &[_]c_int{ n, r }, 2, .float32);
+    defer _ = mlx.mlx_array_free(at);
+    const bt = mlx.mlx_array_new_data(&upt, &[_]c_int{ r, m }, 2, .float32);
+    defer _ = mlx.mlx_array_free(bt);
+    const x = mlx.mlx_array_new_data(&xv, &[_]c_int{ 1, rows, q * n }, 3, .float32);
+    defer _ = mlx.mlx_array_free(x);
+    const refs = [_]Ref{
+        .{ .at = whole, .bt = .{ .ctx = null }, .kron = kron, .scale = 0.5 },
+        .{ .at = at, .bt = bt, .kron = kron, .scale = 0.5 },
+    };
+    for (refs) |ref| {
+        const d = try delta(x, ref, s);
+        defer _ = mlx.mlx_array_free(d);
+        try testing.expectEqualSlices(c_int, &.{ 1, rows, p * m }, mlx.getShape(d));
+        _ = mlx.mlx_array_eval(d);
+        const got = mlx.mlx_array_data_float32(d) orelse return error.NoData;
+        for (want, 0..) |w, i| try testing.expectApproxEqAbs(w, got[i], 1e-4);
+    }
+    const narrow = mlx.mlx_array_new_data(&xv, &[_]c_int{ 1, q * n - 1 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(narrow);
+    try testing.expectError(error.BadLoraShape, delta(narrow, refs[0], s));
 }
 
 test "anyActive: a stack is active only through a nonzero scale" {
@@ -2454,6 +2739,235 @@ test "loadFile: a per-module .alpha tensor outranks the file-level metadata" {
     };
     const got = try testLoraScale(a, path, 32, &meta, 16.0); // 16/32
     try testing.expectApproxEqAbs(@as(f32, 0.5), got, 1e-6);
+}
+
+pub const TestTensor = struct { key: [*:0]const u8, vals: []const f32, shape: []const c_int };
+
+pub fn writeTestAdapter(a: std.mem.Allocator, path: []const u8, tensors: []const TestTensor) !void {
+    return writeTestAdapterMeta(a, path, tensors, &.{});
+}
+
+/// `writeTestAdapter` with the file's metadata pairs (name, value).
+pub fn writeTestAdapterMeta(a: std.mem.Allocator, path: []const u8, tensors: []const TestTensor, meta: []const [2][*:0]const u8) !void {
+    const tmap = mlx.mlx_map_string_to_array_new();
+    defer _ = mlx.mlx_map_string_to_array_free(tmap);
+    for (tensors) |tt| {
+        const arr = mlx.mlx_array_new_data(tt.vals.ptr, tt.shape.ptr, @intCast(tt.shape.len), .float32);
+        defer _ = mlx.mlx_array_free(arr);
+        _ = mlx.mlx_map_string_to_array_insert(tmap, tt.key, arr);
+    }
+    const mmap = mlx.mlx_map_string_to_string_new();
+    defer _ = mlx.mlx_map_string_to_string_free(mmap);
+    for (meta) |kv| _ = mlx.mlx_map_string_to_string_insert(mmap, kv[0], kv[1]);
+    const pathz = try a.dupeSentinel(u8, path, 0);
+    defer a.free(pathz);
+    try mlx.check(mlx.mlx_save_safetensors(pathz, tmap, mmap));
+}
+
+test "loadFile reads a LoKr in LyCORIS, SimpleTuner and PEFT spellings, at LyCORIS's scale" {
+    try clearMlxError();
+    const a = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &pbuf);
+    const path = try std.fmt.allocPrint(a, "{s}/lokr.safetensors", .{pbuf[0..root_len]});
+    defer a.free(path);
+    const ones: [64]f32 = @splat(1);
+    try writeTestAdapter(a, path, &.{
+        // LyCORIS: both factors whole, so its alpha is not a ratio and the scale is 1
+        .{ .key = "single_transformer_blocks.0.attn.to_out.lokr_w1", .vals = &.{ 1, 2, 3, 4 }, .shape = &.{ 2, 2 } },
+        .{ .key = "single_transformer_blocks.0.attn.to_out.lokr_w2", .vals = ones[0..12], .shape = &.{ 3, 4 } },
+        .{ .key = "single_transformer_blocks.0.attn.to_out.alpha", .vals = &.{8}, .shape = &.{} },
+        // W1 decomposed at rank 1, W2 whole: alpha divides by W1's rank
+        .{ .key = "single_transformer_blocks.1.attn.to_out.lokr_w1_a", .vals = ones[0..2], .shape = &.{ 2, 1 } },
+        .{ .key = "single_transformer_blocks.1.attn.to_out.lokr_w1_b", .vals = ones[0..2], .shape = &.{ 1, 2 } },
+        .{ .key = "single_transformer_blocks.1.attn.to_out.lokr_w2", .vals = ones[0..12], .shape = &.{ 3, 4 } },
+        .{ .key = "single_transformer_blocks.1.attn.to_out.alpha", .vals = &.{2}, .shape = &.{} },
+        // SimpleTuner: W2 at rank 2, alpha 1
+        .{ .key = "lycoris_transformer_blocks_0_attn_to_out_0.lokr_w1", .vals = ones[0..4], .shape = &.{ 2, 2 } },
+        .{ .key = "lycoris_transformer_blocks_0_attn_to_out_0.lokr_w2_a", .vals = ones[0..6], .shape = &.{ 3, 2 } },
+        .{ .key = "lycoris_transformer_blocks_0_attn_to_out_0.lokr_w2_b", .vals = ones[0..8], .shape = &.{ 2, 4 } },
+        .{ .key = "lycoris_transformer_blocks_0_attn_to_out_0.alpha", .vals = &.{1}, .shape = &.{} },
+        // PEFT: both factors decomposed (W1 at rank 1, W2 at rank 2): alpha divides by W2's rank
+        .{ .key = "transformer_blocks.0.attn.to_q.lokr_w1_a", .vals = &.{ 1, 2 }, .shape = &.{ 2, 1 } },
+        .{ .key = "transformer_blocks.0.attn.to_q.lokr_w1_b", .vals = &.{ 3, 4 }, .shape = &.{ 1, 2 } },
+        .{ .key = "transformer_blocks.0.attn.to_q.lokr_w2_a", .vals = ones[0..6], .shape = &.{ 3, 2 } },
+        .{ .key = "transformer_blocks.0.attn.to_q.lokr_w2_b", .vals = ones[0..8], .shape = &.{ 2, 4 } },
+        .{ .key = "transformer_blocks.0.attn.to_q.alpha", .vals = &.{1}, .shape = &.{} },
+        .{ .key = "transformer_blocks.0.attn.to_k.lokr_w1", .vals = ones[0..4], .shape = &.{ 2, 2 } },
+        .{ .key = "transformer_blocks.0.attn.to_v.lora_A.weight", .vals = ones[0..8], .shape = &.{ 1, 8 } },
+        .{ .key = "transformer_blocks.0.attn.to_v.lora_B.weight", .vals = ones[0..6], .shape = &.{ 6, 1 } },
+    });
+    var file = try loadFile(a, path, .flux2);
+    defer file.deinit();
+    try testing.expectEqual(@as(usize, 5), file.entries.len);
+    try testing.expectEqual(@as(u32, 1), file.incomplete); // to_k: a W1 with no W2
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    const host = struct {
+        fn f32s(x: mlx.mlx_array, st: mlx.mlx_stream, out: []f32) !void {
+            var c = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(c);
+            try mlx.check(mlx.mlx_astype(&c, x, .float32, st));
+            _ = mlx.mlx_array_eval(c);
+            @memcpy(out, (mlx.mlx_array_data_float32(c) orelse return error.NoData)[0..out.len]);
+        }
+    }.f32s;
+
+    const whole = file.find("single_transformer_blocks.0.attn.to_out").?;
+    try testing.expect(whole.kron.ctx != null and whole.bt.ctx == null);
+    try testing.expectEqualSlices(c_int, &.{ 4, 3 }, mlx.getShape(whole.at));
+    try testing.expectEqual(@as(f32, 1.0), whole.scale);
+    var w1t: [4]f32 = undefined;
+    try host(whole.kron, cpu, &w1t);
+    try testing.expectEqualSlices(f32, &.{ 1, 3, 2, 4 }, &w1t); // W1ᵀ
+    try testing.expectEqual(@as(f32, 2.0), file.find("single_transformer_blocks.1.attn.to_out").?.scale);
+    const flat = file.find("transformer_blocks.0.attn.to_out").?;
+    try testing.expect(flat.kron.ctx != null and flat.bt.ctx != null);
+    try testing.expectEqualSlices(c_int, &.{ 4, 2 }, mlx.getShape(flat.at)); // w2_b [2, 4] down, transposed
+    try testing.expectEqualSlices(c_int, &.{ 2, 3 }, mlx.getShape(flat.bt)); // w2_a [3, 2] up, transposed
+    try testing.expectEqual(@as(f32, 0.5), flat.scale);
+    const peft = file.find("transformer_blocks.0.attn.to_q").?;
+    try testing.expectEqual(@as(f32, 0.5), peft.scale);
+    try host(peft.kron, cpu, &w1t);
+    try testing.expectEqualSlices(f32, &.{ 3, 6, 4, 8 }, &w1t);
+    try testing.expect(file.find("transformer_blocks.0.attn.to_v").?.kron.ctx == null);
+
+    var stack: Stack = .{ .allocator = a };
+    stack.files[0] = file;
+    stack.scales[0] = 2.0;
+    stack.count = 1;
+    var rbuf: [MAX_LORAS]Ref = undefined;
+    const refs = stack.findAll("transformer_blocks.0.attn.to_out", &rbuf);
+    try testing.expect(refs.len == 1 and refs[0].kron.ctx != null and refs[0].scale == 1.0);
+}
+
+test "loadFile scales a LoKr with no alpha tensor by its PEFT config, else a decomposed factor by the file's alpha" {
+    try clearMlxError();
+    const a = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &pbuf);
+    const path = try std.fmt.allocPrint(a, "{s}/adapter_model.safetensors", .{pbuf[0..root_len]});
+    defer a.free(path);
+    const ones: [12]f32 = @splat(1);
+    // to_q: both factors whole; to_k: W2 at rank 2.
+    const tensors = [_]TestTensor{
+        .{ .key = "transformer_blocks.0.attn.to_q.lokr_w1", .vals = ones[0..4], .shape = &.{ 2, 2 } },
+        .{ .key = "transformer_blocks.0.attn.to_q.lokr_w2", .vals = ones[0..12], .shape = &.{ 3, 4 } },
+        .{ .key = "transformer_blocks.0.attn.to_k.lokr_w1", .vals = ones[0..4], .shape = &.{ 2, 2 } },
+        .{ .key = "transformer_blocks.0.attn.to_k.lokr_w2_a", .vals = ones[0..6], .shape = &.{ 3, 2 } },
+        .{ .key = "transformer_blocks.0.attn.to_k.lokr_w2_b", .vals = ones[0..8], .shape = &.{ 2, 4 } },
+    };
+    const meta = [_][2][*:0]const u8{ .{ "ss_network_alpha", "4" }, .{ "ss_network_dim", "16" } };
+    try writeTestAdapterMeta(a, path, &tensors, &meta);
+    // kohya's network alpha 4 over dim 16 scales the decomposed factor; whole factors stay at 1, as LyCORIS keeps them.
+    {
+        var file = try loadFile(a, path, .flux2);
+        defer file.deinit();
+        try testing.expectEqual(@as(f32, 1.0), file.find("transformer_blocks.0.attn.to_q").?.scale);
+        try testing.expectEqual(@as(f32, 0.25), file.find("transformer_blocks.0.attn.to_k").?.scale);
+    }
+    // PEFT scales every LoKr module by its config's alpha / r, whole factors included.
+    try tmp.dir.writeFile(io, .{ .sub_path = "adapter_config.json", .data = "{\"peft_type\":\"LOKR\",\"r\":16,\"alpha\":8}" });
+    {
+        var file = try loadFile(a, path, .flux2);
+        defer file.deinit();
+        try testing.expectEqual(@as(f32, 0.5), file.find("transformer_blocks.0.attn.to_q").?.scale);
+        try testing.expectEqual(@as(f32, 0.5), file.find("transformer_blocks.0.attn.to_k").?.scale);
+    }
+    // The config is PEFT's own file's: beside any other name it belongs to another adapter.
+    const other = try std.fmt.allocPrint(a, "{s}/other-lokr.safetensors", .{pbuf[0..root_len]});
+    defer a.free(other);
+    try writeTestAdapterMeta(a, other, &tensors, &meta);
+    {
+        var file = try loadFile(a, other, .flux2);
+        defer file.deinit();
+        try testing.expectEqual(@as(f32, 0.25), file.find("transformer_blocks.0.attn.to_k").?.scale);
+    }
+    // A module's own `.alpha` outranks the config: to_k at alpha 2 over rank 2.
+    const to_k_alpha = [_]TestTensor{.{ .key = "transformer_blocks.0.attn.to_k.alpha", .vals = &.{2}, .shape = &.{} }};
+    try writeTestAdapterMeta(a, path, &(tensors ++ to_k_alpha), &meta);
+    {
+        var file = try loadFile(a, path, .flux2);
+        defer file.deinit();
+        try testing.expectEqual(@as(f32, 0.5), file.find("transformer_blocks.0.attn.to_q").?.scale);
+        try testing.expectEqual(@as(f32, 1.0), file.find("transformer_blocks.0.attn.to_k").?.scale);
+    }
+    // A config there but unusable, or scaling modules apart, is refused by name.
+    for ([_][]const u8{ "{\"peft_type\":\"LOKR\",\"r\":16", "{\"peft_type\":\"LOKR\",\"r\":16}", "{\"peft_type\":\"LORA\",\"r\":16,\"alpha\":8}" }) |body| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "adapter_config.json", .data = body });
+        try testing.expectError(error.LokrBadConfig, loadFile(a, path, .flux2));
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "adapter_config.json", .data = "{\"peft_type\":\"LOKR\",\"r\":16,\"alpha\":8,\"alpha_pattern\":{\"to_q\":4}}" });
+    try testing.expectError(error.LokrPeftPattern, loadFile(a, path, .flux2));
+    try testing.expect(lokrRefusal(error.LokrPeftPattern) != null and lokrRefusal(error.LokrBadConfig) != null);
+    // Only a module without `.alpha` reads the config.
+    const to_q_alpha = [_]TestTensor{.{ .key = "transformer_blocks.0.attn.to_q.alpha", .vals = &.{2}, .shape = &.{} }};
+    try writeTestAdapterMeta(a, path, &(tensors ++ to_k_alpha ++ to_q_alpha), &meta);
+    var file = try loadFile(a, path, .flux2);
+    file.deinit();
+}
+
+test "loadFile reads a Krea 2 LoKr in ComfyUI's spelling onto Krea's own module" {
+    try clearMlxError();
+    const a = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &pbuf);
+    const path = try std.fmt.allocPrint(a, "{s}/krea-lokr.safetensors", .{pbuf[0..root_len]});
+    defer a.free(path);
+    const ones: [12]f32 = @splat(1);
+    try writeTestAdapter(a, path, &.{
+        .{ .key = "diffusion_model.blocks.0.attn.wq.lokr_w1", .vals = ones[0..4], .shape = &.{ 2, 2 } },
+        .{ .key = "diffusion_model.blocks.0.attn.wq.lokr_w2", .vals = ones[0..12], .shape = &.{ 3, 4 } },
+        .{ .key = "diffusion_model.blocks.0.attn.wq.alpha", .vals = &.{16}, .shape = &.{} },
+    });
+    var file = try loadFile(a, path, .krea2);
+    defer file.deinit();
+    const e = file.find("blocks.0.attn.wq") orelse return error.NotFound;
+    try testing.expect(e.kron.ctx != null and e.bt.ctx == null);
+    try testing.expectEqual(@as(f32, 1.0), e.scale);
+}
+
+test "loadFile refuses a LoKr it would not apply as one, by name" {
+    try clearMlxError();
+    const a = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &pbuf);
+    const path = try std.fmt.allocPrint(a, "{s}/lokr.safetensors", .{pbuf[0..root_len]});
+    defer a.free(path);
+    const ones: [12]f32 = @splat(1);
+    const Case = struct { module: []const u8, extra: ?[*:0]const u8, arch: Arch, want: anyerror };
+    const cases = [_]Case{
+        .{ .module = "transformer_blocks.0.attn.to_q", .extra = null, .arch = .qwen_image21, .want = error.LokrUnsupported },
+        .{ .module = "double_blocks.0.img_attn.qkv", .extra = null, .arch = .flux2, .want = error.LokrFusedSource },
+        .{ .module = "transformer_blocks.0.attn.to_q", .extra = "transformer_blocks.0.attn.to_q.lokr_t2", .arch = .flux2, .want = error.LokrTucker },
+        .{ .module = "transformer_blocks.0.attn.to_q", .extra = "transformer_blocks.0.attn.to_q.dora_scale", .arch = .flux2, .want = error.LokrDora },
+    };
+    for (cases) |c| {
+        var k1: [96]u8 = undefined;
+        var k2: [96]u8 = undefined;
+        const w1 = try std.fmt.bufPrintSentinel(&k1, "{s}.lokr_w1", .{c.module}, 0);
+        const w2 = try std.fmt.bufPrintSentinel(&k2, "{s}.lokr_w2", .{c.module}, 0);
+        var tensors: [3]TestTensor = .{
+            .{ .key = w1.ptr, .vals = ones[0..4], .shape = &.{ 2, 2 } },
+            .{ .key = w2.ptr, .vals = ones[0..12], .shape = &.{ 3, 4 } },
+            undefined,
+        };
+        if (c.extra) |e| tensors[2] = .{ .key = e, .vals = ones[0..4], .shape = &.{ 2, 2 } };
+        try writeTestAdapter(a, path, tensors[0..if (c.extra == null) 2 else 3]);
+        try testing.expectError(c.want, loadFile(a, path, c.arch));
+    }
 }
 
 test "canonicalize: a flat key naming our OWN module resolves ONCE, never a split alias" {
