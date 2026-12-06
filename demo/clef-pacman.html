@@ -1,6 +1,6 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>Clef vs Laya Pac-Man Duel</title>
+<title>Clef vs d1 Pac-Man Duel</title>
 <style>
   :root { --bg:#0b0d17; --panel:#151a2e; --fg:#e6e8f2; --dim:#8a90a8; --wall:#2740c9; --p1:#ffd23f; --p2:#3fe0ff; }
   * { box-sizing:border-box; }
@@ -27,7 +27,7 @@
   .err { color:#ff6b6b; }
 </style>
 
-<h1>MLX-Serve - Clef vs Laya Pac-Man Duel</h1>
+<h1>MLX-Serve - Clef vs d1 Pac-Man Duel</h1>
 <div class="sub">Two Pac-Men and no humans, each driven by its own decision model. The model scores every open direction (typed <code>score</code>, 0 to 3) and the Pac-Man takes the best one via <code>POST /v1/decisions</code>. Same rules and question format for both; only the model differs.</div>
 
 <div class="bar">
@@ -318,16 +318,16 @@ async function loop() {
 // Server and URL text is shown as text, never parsed as HTML.
 function say(text, err = false) { $("msg").textContent = text; $("msg").classList.toggle("err", err); }
 
-// P1 starts on a Clef model and P2 on a Laya one; either picker takes any decision model.
+// P1 starts on a Clef model and P2 on a d1 one; either picker takes any decision model.
 async function loadModels() {
   try {
     const j = await (await fetch(api() + "/v1/models")).json();
     const ms = j.data.filter(m => (m.capabilities || []).includes("decisions"));
-    ["clef", "laya"].forEach((arch, i) => {
+    ["clef", "d1"].forEach((arch, i) => {
       const ids = ms.map(m => m.id), pref = ms.find(m => m.meta?.architecture === arch)?.id;
       $("model" + i).replaceChildren(...ids.map(id => new Option(id, id, false, id === pref)));
     });
-    say(ms.length ? "" : "No decision model (Clef or Laya) found on this server.");
+    say(ms.length ? "" : "No decision model (Clef or d1) found on this server.");
     panels();
   } catch (e) { say(`Cannot reach ${api()}: ${e.message}`, true); }
 }

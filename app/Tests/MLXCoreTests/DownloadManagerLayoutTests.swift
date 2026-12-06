@@ -402,9 +402,9 @@ final class DownloadManagerLayoutTests: XCTestCase {
         XCTAssertFalse(unknown.isChatPickable)
     }
 
-    func testLfm2MoeKolibriAndFlintAreChatPickable() {
-        // LFM2.5-8B-A1B / 24B-A2B ship "lfm2_moe", Kolibri-1 "kolibri1", Recursive Flint "flint"; the server serves all three.
-        for mt in ["lfm2_moe", "kolibri1", "flint"] {
+    func testLfm2MoeAndFlintAreChatPickable() {
+        // LFM2.5-8B-A1B / 24B-A2B ship "lfm2_moe", Recursive Flint "flint"; the server serves both.
+        for mt in ["lfm2_moe", "flint"] {
             let m = LocalModel(
                 id: "test:\(mt)", name: mt, path: "/tmp/\(mt)",
                 sizeFormatted: "1 GB", modelType: mt, source: .custom, kind: .base

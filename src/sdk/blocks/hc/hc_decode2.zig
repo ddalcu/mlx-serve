@@ -200,7 +200,12 @@ pub fn read(
         if (a != null and std.meta.eql(a.?.key, key)) break a.?;
     } else blk: {
         const groups = @divExact(R, ROWS_TG) + inj;
-        const nd = try config(&.{ .{ rows * K, dt }, .{ rows * hc * pr, .float32 }, .{ if (wr == 1) rows * K else 1, dt } }, .{ 256, groups * hc, rows }, 256, &.{ .{ "HC", hc }, .{ "H", hidden }, .{ "R", R }, .{ "GS", gs }, .{ "BITS", @intCast(bits) }, .{ "INJ", inj }, .{ "WR", wr }, .{ "RPS", RPS }, .{ "ROWS_TG", ROWS_TG } }, dt);
+        // Reuse `down_w` across rows in-threadgroup on M5+ (NAX); on M1–M4 keep `grid.z = rows`
+        // for the extra threadgroup parallelism older GPUs need to hide DRAM latency.
+        const loop_rows = @import("../../../mlx/device.zig").naxAvailable();
+        const nd_grid_z: c_int = if (loop_rows) 1 else rows;
+        const nd_rows_tmpl: c_int = if (loop_rows) rows else 1;
+        const nd = try config(&.{ .{ rows * K, dt }, .{ rows * hc * pr, .float32 }, .{ if (wr == 1) rows * K else 1, dt } }, .{ 256, groups * hc, nd_grid_z }, 256, &.{ .{ "HC", hc }, .{ "H", hidden }, .{ "R", R }, .{ "GS", gs }, .{ "BITS", @intCast(bits) }, .{ "INJ", inj }, .{ "WR", wr }, .{ "RPS", RPS }, .{ "ROWS_TG", ROWS_TG }, .{ "ROWS", nd_rows_tmpl } }, dt);
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(nd);
         const up = try config(&.{ .{ rows * hidden, dt }, .{ rows * hc, dt } }, .{ 32 * COLS_TG, @divExact(hidden, COLS_TG), rows }, 32 * COLS_TG, &.{ .{ "HC", hc }, .{ "H", hidden }, .{ "R", R }, .{ "GS", gs }, .{ "BITS", @intCast(bits) }, .{ "INJ", inj }, .{ "COLS", COLS_TG } }, dt);
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(up);

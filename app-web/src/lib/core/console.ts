@@ -141,7 +141,7 @@ const apiReference = [
     method: "POST",
     path: "/v1/decisions",
     description: N(
-      "Laya, Kev and Clef typed decisions \u00b7 choice / score / noul questions over a JSON state",
+      "d1 and Clef typed decisions \u00b7 choice / score / noul questions over a JSON state",
     ),
   },
   {
@@ -246,6 +246,18 @@ const apiReference = [
     method: "POST",
     path: "/v1/providers/reload",
     description: N("Re-read providers.json and re-probe now"),
+  },
+  {
+    method: "GET",
+    path: "/v1/recall",
+    description: N(
+      "Persistent token-id record that drafts repeated text (enable with --recall): ids held, landing rates, read-only state",
+    ),
+  },
+  {
+    method: "DELETE",
+    path: "/v1/recall",
+    description: N("Empty the record: every stored prompt and reply, as token ids (a read-only or held record refuses)"),
   },
   {
     method: "GET",

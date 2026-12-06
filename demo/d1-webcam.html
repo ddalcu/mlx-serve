@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>d1 Webcam - mlx-serve</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { color-scheme: dark; --bg: #0f1115; --card: #181b22; --fg: #e8eaf0; --dim: #8b91a0; --bar: #4f8cff; --hit: #3ecf8e; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 1rem/1.4 -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; background: var(--bg); color: var(--fg); }
+  header { display: flex; gap: 1rem; align-items: center; padding: 0.9rem 1.25rem; border-bottom: 1px solid #262a33; }
+  header h1 { font-size: 1.1rem; margin: 0; }
+  header input { background: var(--card); color: var(--fg); border: 1px solid #2c313c; border-radius: 0.4rem; padding: 0.35rem 0.5rem; font: inherit; width: 16rem; }
+  header button { background: var(--bar); color: #fff; border: 0; border-radius: 0.4rem; padding: 0.4rem 0.9rem; font: inherit; cursor: pointer; }
+  header .stat { margin-left: auto; color: var(--dim); font-size: 0.9rem; }
+  main { display: grid; grid-template-columns: minmax(0, 3fr) minmax(18rem, 2fr); gap: 1.25rem; padding: 1.25rem; }
+  .cam { position: relative; background: #000; border-radius: 0.8rem; overflow: hidden; aspect-ratio: 4 / 3; }
+  video { width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
+  .verdict { position: absolute; left: 1rem; bottom: 1rem; right: 1rem; display: flex; gap: 0.6rem; flex-wrap: wrap; }
+  .tag { background: rgba(0,0,0,0.65); border-radius: 2rem; padding: 0.35rem 0.85rem; font-size: 1.15rem; backdrop-filter: blur(6px); }
+  .big { position: absolute; top: 0.8rem; right: 1rem; font-size: 4.5rem; filter: drop-shadow(0 0.2rem 0.4rem #000); }
+  .panel { background: var(--card); border-radius: 0.8rem; padding: 1rem 1.1rem; }
+  .q { margin-bottom: 1rem; }
+  .q h2 { font-size: 0.95rem; margin: 0 0 0.4rem; color: var(--dim); font-weight: 500; }
+  .row { display: grid; grid-template-columns: 7.5rem 1fr 3.2rem; gap: 0.5rem; align-items: center; font-size: 0.9rem; margin: 0.15rem 0; }
+  .track { background: #262a33; border-radius: 0.3rem; height: 0.7rem; overflow: hidden; }
+  .fill { background: var(--bar); height: 100%; width: 0; transition: width 0.25s; }
+  .row.top .fill { background: var(--hit); }
+  .row span:last-child { text-align: right; color: var(--dim); font-variant-numeric: tabular-nums; }
+  .err { color: #ff7b72; white-space: pre-wrap; font-size: 0.9rem; }
+  @media (max-width: 52rem) { main { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>d1 Webcam</h1>
+  <input id="url" value="http://127.0.0.1:8097" aria-label="Server URL">
+  <button id="toggle">Start</button>
+  <span class="stat" id="stat">idle</span>
+</header>
+<main>
+  <div class="cam">
+    <video id="video" autoplay playsinline muted></video>
+    <div class="big" id="big"></div>
+    <div class="verdict" id="verdict"></div>
+  </div>
+  <div class="panel">
+    <div id="answers"></div>
+    <div class="err" id="err"></div>
+  </div>
+</main>
+<script>
+// One POST /v1/decisions per webcam frame: the frame as a data URI, typed questions about it, probabilities back.
+const QUESTIONS = {
+  smiling: { type: "noul", instructions: "Is the person smiling?" },
+  thumbs_up: { type: "noul", instructions: "Is the person giving a thumbs up?" },
+  expression: { type: "choice", instructions: "What is the person's facial expression?",
+    criteria: { happy: null, sad: null, neutral: null, surprised: null, angry: null } },
+  gesture: { type: "choice", instructions: "What is the person doing with their hands?",
+    criteria: { "no hand visible": null, "thumbs up": null, "thumbs down": null, "peace sign": null,
+                "waving": null, "pointing": null, "hand on face": null } },
+  eyes_closed: { type: "noul", instructions: "Are the person's eyes closed?" },
+};
+const EMOJI = { happy: "😄", sad: "😢", neutral: "😐", surprised: "😮", angry: "😠",
+  "thumbs up": "👍", "thumbs down": "👎", "peace sign": "✌️", waving: "👋", pointing: "👉", "hand on face": "🤔" };
+const WIDTH = 448; // frame width sent; a smaller frame is fewer vision tokens and a faster answer
+
+const $ = id => document.getElementById(id);
+const video = $("video"), canvas = document.createElement("canvas");
+let running = false, model = null;
+
+function frame() {
+  const h = Math.round(WIDTH * video.videoHeight / video.videoWidth);
+  canvas.width = WIDTH; canvas.height = h;
+  const g = canvas.getContext("2d");
+  g.translate(WIDTH, 0); g.scale(-1, 1); // what the user sees (mirrored)
+  g.drawImage(video, 0, 0, WIDTH, h);
+  return canvas.toDataURL("image/jpeg", 0.85);
+}
+
+function bars(name, probs) {
+  const entries = Object.entries(probs);
+  const top = entries.reduce((a, b) => (b[1] > a[1] ? b : a))[0];
+  const box = document.createElement("div"); box.className = "q";
+  const h = document.createElement("h2"); h.textContent = name.replace("_", " "); box.append(h);
+  for (const [label, p] of entries) {
+    const row = document.createElement("div"); row.className = "row" + (label === top ? " top" : "");
+    const l = document.createElement("span"); l.textContent = label;
+    const t = document.createElement("div"); t.className = "track";
+    const f = document.createElement("div"); f.className = "fill"; f.style.width = (p * 100).toFixed(1) + "%"; t.append(f);
+    const v = document.createElement("span"); v.textContent = (p * 100).toFixed(0) + "%";
+    row.append(l, t, v); box.append(row);
+  }
+  return box;
+}
+
+function show(answers) {
+  const panel = $("answers"); panel.replaceChildren();
+  const tags = [];
+  for (const [name, a] of Object.entries(answers)) {
+    const probs = a.type === "noul" ? { yes: a.noul, no: 1 - a.noul } : a.probabilities;
+    panel.append(bars(name, probs));
+    if (a.type === "noul" && a.noul >= 0.5) tags.push(name.replace("_", " "));
+  }
+  const expr = answers.expression?.choice, gesture = answers.gesture?.choice;
+  if (expr) tags.unshift(expr);
+  if (gesture && gesture !== "no hand visible") tags.push(gesture);
+  $("verdict").replaceChildren(...[...new Set(tags)].map(t => Object.assign(document.createElement("span"), { className: "tag", textContent: t })));
+  $("big").textContent = answers.thumbs_up?.noul >= 0.5 ? "👍" : (EMOJI[gesture] && gesture !== "no hand visible" ? EMOJI[gesture] : EMOJI[expr] || "");
+}
+
+async function pickModel(base) {
+  const j = await (await fetch(base + "/v1/models")).json();
+  const m = j.data.find(m => (m.capabilities || []).includes("decisions")) || j.data[0];
+  if (!m) throw new Error("no model on " + base);
+  return m.id;
+}
+
+async function loop() {
+  const base = $("url").value.replace(/\/$/, "");
+  while (running) {
+    if (!video.videoWidth) { await new Promise(r => setTimeout(r, 100)); continue; }
+    try {
+      model ??= await pickModel(base);
+      const t0 = performance.now();
+      const r = await fetch(base + "/v1/decisions", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model, state: null, questions: QUESTIONS, images: [frame()] }),
+      });
+      const j = await r.json();
+      if (!r.ok || j.error) throw new Error(j.error?.message || r.statusText);
+      const ms = performance.now() - t0;
+      $("stat").textContent = `${model} · ${ms.toFixed(0)} ms · ${j.usage?.input_tokens ?? "?"} tokens`;
+      $("err").textContent = "";
+      show(j.answers);
+    } catch (e) {
+      $("err").textContent = String(e.message || e);
+      await new Promise(r => setTimeout(r, 1000));
+    }
+  }
+}
+
+$("toggle").onclick = async () => {
+  if (running) { running = false; $("toggle").textContent = "Start"; $("stat").textContent = "paused"; return; }
+  try {
+    if (!video.srcObject) video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 }, audio: false });
+    running = true; $("toggle").textContent = "Stop"; model = null; loop();
+  } catch (e) { $("err").textContent = "Camera: " + (e.message || e); }
+};
+</script>
+</body>
+</html>

@@ -74,6 +74,8 @@ pub const Ctx = struct {
     mask: Array = .{},
     /// An additive mask `[1, 1, T, T]` summed into a whole prompt's scores (`Forward.mask_add`); null = none.
     mask_add: Array = .{},
+    /// `mask_add` skips the sliding layers (`Forward.mask_add_global_only`).
+    mask_add_global_only: bool = false,
     /// A prompt chunk's M-RoPE `cos`/`sin` rows, roped by in place of `positions`; null = 1-D positions (which
     /// carry the slot's M-RoPE delta).
     mrope: ?[2]Array = null,

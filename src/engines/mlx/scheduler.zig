@@ -1379,7 +1379,7 @@ test "a load refused for memory leaves the registry unlocked and the entry unloa
     const io = t.io;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"laya\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"lfm2_vl\",\"auto_map\":{\"AutoModel\":\"modeling_d1.D1Model\"}}" });
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
     const path = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
 

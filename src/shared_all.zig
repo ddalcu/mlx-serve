@@ -7,6 +7,8 @@ const std = @import("std");
 
 pub const cells = .{
     @import("sdk/util/err_name.zig").last_tls,
+    @import("engines/mlx/spec/recall.zig").shared_state,
+    @import("engines/mlx/spec/recall.zig").worker_state,
     @import("sdk/weights/streamed/expert.zig").expertState_shared,
     @import("host/plugins/loader.zig").process,
     @import("sdk/quant/outside.zig").tables,

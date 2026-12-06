@@ -633,7 +633,7 @@ test "supportsBatchedGdnDecode refuses every arch the batched GDN path does not 
     // a kernel that never modelled its state.
     {
         var moe = std.mem.zeroes(model_mod.ModelConfig);
-        moe.model_type = "hy_v3";
+        moe.model_type = "new_moe";
         moe.full_attention_interval = 4;
         moe.num_experts = 128;
         moe.num_experts_per_tok = 8;

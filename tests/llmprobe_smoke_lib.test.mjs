@@ -83,7 +83,7 @@ test("selectRepresentatives picks one model per family, skipping the giants", ()
     model("mlx-community/gemma-4-e4b-it-4bit", "gemma4", { bytes_on_disk: 4e9 }),
     model("mlx-community/gemma-4-31b-it-4bit", "gemma4", { bytes_on_disk: 18e9 }),
     model("mlx-community/gemma-3-12b-it-4bit", "gemma3", { bytes_on_disk: 7e9 }),
-    model("ox-ox/Hy3-295B", "hy_v3", { bytes_on_disk: 180e9 }),
+    model("x/Qwen4-397B", "qwen4_exp", { bytes_on_disk: 180e9 }),
     model("x/gguf-thing", "gguf"),
   ];
   const reps = selectRepresentatives(models, { maxBytes: 60e9 });
@@ -99,7 +99,7 @@ test("selectRepresentatives picks one model per family, skipping the giants", ()
   // The giant is excluded by size, not by arch — it must be reported as
   // skipped, never silently dropped (no-silent-caps rule).
   const skipped = selectRepresentatives(models, { maxBytes: 60e9, collectSkipped: true }).skipped;
-  assert.ok(skipped.some((s) => s.id === "ox-ox/Hy3-295B" && /too large/.test(s.reason)));
+  assert.ok(skipped.some((s) => s.id === "x/Qwen4-397B" && /too large/.test(s.reason)));
 });
 
 test("selectRepresentatives prefers a model that ships an MTP head", () => {

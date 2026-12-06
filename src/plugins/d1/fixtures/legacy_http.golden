@@ -30,13 +30,13 @@ Connection: close
 Access-Control-Allow-Origin: *
 
 {"error":{"message":"missing 'state'"}}
-== decision 4 193 c42002eb19e5be96b84ed12b145a184d4fc6565281c0d497921ce014a3d9fc8a
+== decision 4 201 8697ade103b39ca7c648d34034c9a39a48cde5f8e8912294755b63071ddba908
 HTTP/1.1 400 Error
 Content-Type: application/json
-Content-Length: 68
+Content-Length: 76
 Connection: close
 Access-Control-Allow-Origin: *
 
-{"error":{"message":"\"type\" must be one of: choice, score, noul"}}
+{"error":{"message":"\"type\" must be one of: choice, score, noul, number"}}
 == row 685 ceb6f9faaeb697360a378986816eaca63111c11105e586d9ed23d5b954832d74
 {"id":"m","object":"model","created":0000000000,"owned_by":"mlx-serve","loaded":true,"state":"ready","bytes_resident":0,"bytes_on_disk":null,"context_length":4096,"max_model_len":4096,"batched_decode":true,"capabilities":["decisions"],"input_modalities":["text"],"modality":"decisions","engines":["mlx"],"meta":{"architecture":"d1","engine":"mlx","vocab_size":262208,"hidden_size":1,"num_layers":1,"quantization":null,"context_length":4096,"model_max_tokens":4096,"embedding_max_length":null,"is_moe":false,"drafter_loaded":false,"drafter_path":null,"mtp_loaded":false,"mtp_available":false,"spec_exact":false,"kv_quant":"off","gen_temperature":null,"gen_top_p":null,"gen_top_k":null}}

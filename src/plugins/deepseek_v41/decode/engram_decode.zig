@@ -336,7 +336,7 @@ pub fn parallel(ctx: *const anyopaque, n: usize, f: *const fn (ctx: *const anyop
     defer ps().pool.gate.unlock();
     if (!ps().pool.started) startPool();
     var job: Job = .{ .ctx = ctx, .f = f, .n = n };
-    const k = @min(n - 1, ps().pool.width);
+    const k = if (comptime builtin.os.tag.isDarwin()) @min(n - 1, ps().pool.width) else 0;
     if (k > 0) {
         ps().pool.current.store(&job, .seq_cst);
         for (0..k) |_| _ = dispatch_semaphore_signal(ps().pool.wake);

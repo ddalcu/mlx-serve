@@ -8,6 +8,7 @@ const kernelSource = @import("../../../mlx/kernels.zig").source;
 const kc = @import("../../../sdk/testing/kernel_contract/root.zig");
 const dflash = @import("dflash/dflash.zig");
 const mtp = @import("../../../sdk/spec/mtp/mtp.zig");
+const device = @import("../../../mlx/device.zig").device;
 
 const spec = kc.spec;
 const metal = kc.metal;
@@ -52,6 +53,19 @@ const top32_final_launch: metal.Launch = .{
     .inputs = &.{ "cand_ord", "cand_idx" },
     .outputs = &.{"token_ids"},
     .source = kernelSource("kernels/spec/mtp_top32_final.metal"),
+    .header = kernelSource("kernels/spec/mtp_top32_ordinal_header.metal"),
+    .tg_bytes = 2 * 8 * 32 * 4,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+const topk_vals_final_launch: metal.Launch = .{
+    .name = "msv_mtp_topk_vals_finalize",
+    .inputs = &.{ "cand_ord", "cand_idx" },
+    .outputs = &.{ "out_idx", "out_val" },
+    .source = kernelSource("kernels/spec/mtp_top32_final.metal"),
+    .header = "#define TOP32_EMIT(row, r, mo, mi) do { out_idx[size_t(row) * TOPK + r] = int(mi); out_val[size_t(row) * TOPK + r] = msv_top32_from_ordinal(mo); } while (0)\n" ++
+        kernelSource("kernels/spec/mtp_top32_ordinal_header.metal"),
     .tg_bytes = 2 * 8 * 32 * 4,
     .m1 = 1024,
     .m2 = 1024,
@@ -319,6 +333,7 @@ const Top32 = struct {
         if (self.final) {
             var g = metal.Geometry{ .grid = .{ 256, 1, 1 }, .tg = .{ 256, 1, 1 } };
             g.out(&.{TOPK32}, .uint32);
+            g.int("KV", TOPK32);
             return g;
         }
         if (shape.k < TILES * 256 or (shape.k + TILES * 256 - 1) / (TILES * 256) > 32) return null;
@@ -326,6 +341,8 @@ const Top32 = struct {
         g.out(&.{CANDS}, .uint32);
         g.out(&.{CANDS}, .uint32);
         g.int("RC", shape.k);
+        g.int("KV", TOPK32);
+        g.int("SKIP_NAN", 0);
         return g;
     }
 
@@ -478,10 +495,43 @@ test "kernel contract spec: each declared launch is the shipped wrapper's, byte 
         try std.testing.expectEqualSlices(u8, try t.wrapper(), ours);
     }
     {
+        // Narrow vocab (< TOP32_MIN_ROWS): single-TG `dflash_topk_rows` fallback.
         var t = TopK.init(a, 16, .bfloat16);
         defer t.deinit();
-        try std.testing.expect(try t.prepare(draft_vocab[0], .random, 6));
+        try std.testing.expect(try t.prepare(.{ .rows = 8, .n = 1, .k = 8192 }, .random, 6));
         try t.run();
+        const ours = try a.dupe(u8, t.rig.outputBytes());
+        defer a.free(ours);
+        try std.testing.expectEqualSlices(u8, try t.wrapper(), ours);
+    }
+    {
+        // Wide vocab (TOP32_MIN_ROWS..TOP32_MAX_ROWS): the launch `dflash.topKRows` takes on this GPU, byte for byte.
+        var t = TopK.init(a, 16, .bfloat16);
+        defer t.deinit();
+        try std.testing.expect(try t.prepare(draft_vocab[0], .nonfinite, 7));
+        const rows: c_int = @intCast(t.shape.rows);
+        var p_rig = metal.Rig.init(a);
+        defer p_rig.deinit();
+        if (dflash.splitTopKWins(rows, device().gpu_cores)) {
+            const v: c_int = @intCast(t.shape.k);
+            const kk: c_int = @intCast(t.kk);
+            var pg = metal.Geometry{ .grid = .{ TILES * 256, rows, 1 }, .tg = .{ 256, 1, 1 } };
+            pg.out(&.{ rows, TILES * kk }, .uint32);
+            pg.out(&.{ rows, TILES * kk }, .uint32);
+            pg.int("RC", v);
+            pg.int("KV", kk);
+            pg.int("SKIP_NAN", 1);
+            try p_rig.launch(&top32_partial_launch, pg, &t.args);
+            var fg = metal.Geometry{ .grid = .{ 256, rows, 1 }, .tg = .{ 256, 1, 1 } };
+            fg.out(&.{ 1, rows, kk }, .int32);
+            fg.out(&.{ 1, rows, kk }, .float32);
+            fg.int("KV", kk);
+            try t.rig.launch(&topk_vals_final_launch, fg, &.{ p_rig.output(0), p_rig.output(1) });
+        } else {
+            // A GPU too small for these rows keeps one threadgroup a row, so that is the launch the wrapper ships.
+            try t.run();
+        }
+        if (try t.check(undefined)) |msg| return std.testing.expectEqualStrings("", msg);
         const ours = try a.dupe(u8, t.rig.outputBytes());
         defer a.free(ours);
         try std.testing.expectEqualSlices(u8, try t.wrapper(), ours);
