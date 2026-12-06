@@ -162,6 +162,7 @@
 "Modern" = "모던";
 "Mono" = "모노";
 "Next" = "다음";
+"templates.next" = "다음";
 "Playlist" = "재생 목록";
 "Previous" = "이전";
 "Radio" = "라디오";
@@ -2503,4 +2504,7 @@
 "Off (Default)" = "끔(기본값)";
 "Custom (kept)" = "사용자 지정(유지됨)";
 "d1 is not a chat model. It is LiquidAI's decision model: it scores each question's options from the next-token distribution at the answer, writing no output tokens. d1-2B reads up to 16 questions in one pass and also answers multiple choice and number estimates; D1-3B reads one question at a time. d1-2B also reads pictures; audio is refused." = "d1은 채팅 모델이 아닙니다. LiquidAI의 의사결정 모델로, 답변 위치의 다음 토큰 분포로 각 질문의 선택지에 점수를 매기며 출력 토큰은 생성하지 않습니다. d1-2B는 한 번의 패스로 최대 16개 질문을 읽고 다중 선택과 수치 추정에도 답합니다. D1-3B는 질문을 하나씩 읽습니다. d1-2B는 이미지도 읽으며 오디오는 거부됩니다.";
+"Intelligence: %lld" = "지능: %lld";
+"Speed: %lld" = "속도: %lld";
+"Quick Create" = "빠른 창작";
 "A decision model an outside plugin serves. It is not a chat model: it answers typed questions about the state with calibrated probabilities." = "외부 플러그인이 제공하는 의사결정 모델입니다. 채팅 모델이 아니며, 상태에 대한 유형이 지정된 질문에 보정된 확률과 함께 답합니다.";

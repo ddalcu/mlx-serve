@@ -24,8 +24,12 @@ final class RadioLockBannerTests: XCTestCase {
         func alpha(_ x: CGFloat, _ y: CGFloat) -> CGFloat {
             rep.colorAt(x: Int(x * scale), y: Int(y * scale))?.alphaComponent ?? 0
         }
-        XCTAssertGreaterThan(alpha(180, 20), 0, "the banner draws in the column")
-        XCTAssertEqual(alpha(20, 20), 0, "the banner fills the safe area the sidebar covers")
-        XCTAssertEqual(alpha(68, 20), 0, "the banner fills the column's margin")
+        // A glass card paints no fill into a cached bitmap, so the bar's own ink
+        // is what says where it landed.
+        let inked = (0 ..< 300).filter { x in (0 ..< 80).contains { y in alpha(CGFloat(x), CGFloat(y)) > 0.05 } }
+        let left = try XCTUnwrap(inked.min(), "the banner draws in the column")
+        let right = try XCTUnwrap(inked.max(), "the banner draws in the column")
+        XCTAssertGreaterThanOrEqual(left, 76, "the banner starts inside the column's margin")
+        XCTAssertGreaterThan((left + right) / 2, 165, "the banner centres in the column, not the window")
     }
 }
